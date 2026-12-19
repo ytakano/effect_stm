@@ -5,3 +5,172 @@
 
 #[cfg(not(target_has_atomic = "32"))]
 compile_error!("EffectSTM requires 32-bit atomic operations");
+
+/// The stage at which an attempt encountered contention.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConflictReason {
+    Begin,
+    Read,
+    WriteLock,
+    ClockReservation,
+    Validation,
+}
+
+/// A failure of one attempt, including failures in the transaction body.
+/// Only `Conflict` allows another attempt with the same input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fault {
+    Conflict(ConflictReason),
+    /// An explicit abort with an application-defined code.
+    Aborted(u32),
+    /// A retry request or failed condition returned to the caller.
+    WouldBlock,
+    ReadFull,
+    WriteFull,
+    Arithmetic,
+    Budget,
+    /// A new version cannot be issued without wrapping.
+    VersionExhausted,
+    /// The requested slot is outside the store.
+    OutOfBounds,
+}
+
+/// Per-worker diagnostics. Each `None` denotes a missing measurement.
+/// A measured count of zero is `Some(0)`. The default has no measurements.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Counters {
+    /// Compare-and-swap operations, including unsuccessful ones.
+    pub cas_attempts: Option<u64>,
+    /// Validation passes, including those stopped by a conflict.
+    pub validations: Option<u64>,
+    /// Individual entries examined during scans.
+    pub scanned_entries: Option<u64>,
+}
+
+/// A trusted implementation of the STM protocol.
+///
+/// Shared values use `AtomicU32`. All atomic accesses to values and metadata
+/// use sequential consistency. Implementations must bound retries internally
+/// and keep observations consistent even for attempts that later abort.
+///
+/// Ending an attempt releases both borrows, allowing the worker to reuse its
+/// scratch space and the caller to recover the store.
+///
+/// ```
+/// use stm_spi::{Attempt, Backend, Fault};
+///
+/// fn run<B: Backend>() -> Result<[u32; 1], Fault> {
+///     let store = B::init([0]);
+///     let mut scratch = B::scratch::<1, 1>();
+///     B::begin(&store, &mut scratch)?.abort();
+///     B::begin(&store, &mut scratch)?.commit()?;
+///     Ok(B::into_values(store))
+/// }
+/// ```
+pub trait Backend: Sized + Send + Sync + 'static {
+    /// Unique identifier for backend selection and measurement.
+    const ID: &'static str;
+    /// The store must have nonzero size even for zero cells so that references
+    /// to distinct live stores have distinct addresses.
+    type Store<const N: usize>: Send + Sync + 'static;
+    /// Reusable worker state with capacities for R distinct shared reads and
+    /// W distinct writes. Neither capacity has a positive minimum.
+    type Scratch<const R: usize, const W: usize>: Send + 'static;
+    /// Borrows the store and exclusively borrows the worker's scratch space.
+    ///
+    /// ```compile_fail,E0499
+    /// use stm_spi::{Attempt, Backend, Fault};
+    /// fn overlap<B: Backend>(s: &B::Store<1>, cx: &mut B::Scratch<1, 1>) -> Result<(), Fault> {
+    ///     let tx = B::begin(s, cx)?;
+    ///     B::begin(s, cx)?.abort();
+    ///     tx.commit()
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0505
+    /// use stm_spi::{Attempt, Backend, Fault};
+    /// fn recover<B: Backend>(s: B::Store<1>, cx: &mut B::Scratch<1, 1>) -> Result<(), Fault> {
+    ///     let tx = B::begin(&s, cx)?;
+    ///     let _ = B::into_values(s);
+    ///     tx.commit()
+    /// }
+    /// ```
+    type Tx<'a, const N: usize, const R: usize, const W: usize>: Attempt
+    where
+        Self: 'a;
+
+    /// Creates the shared store from the given slot values.
+    fn init<const N: usize>(initial: [u32; N]) -> Self::Store<N>;
+
+    /// Consumes the store and returns its committed values in slot order.
+    fn into_values<const N: usize>(store: Self::Store<N>) -> [u32; N];
+
+    /// Creates idle worker state with supported counters initialized to zero.
+    fn scratch<const R: usize, const W: usize>() -> Self::Scratch<R, W>;
+
+    /// Returns accumulated measurements and resets supported counters to zero.
+    /// Include failed starts, aborts, successful commits and failed commits.
+    /// Starting a new attempt must preserve the totals since the last reset.
+    /// Return `None` when diagnostics are unavailable. For partial coverage
+    /// leave each unsupported field of [`Counters`] as `None`.
+    fn take_counters<const R: usize, const W: usize>(
+        _scratch: &mut Self::Scratch<R, W>,
+    ) -> Option<Counters> {
+        None
+    }
+
+    /// Starts one attempt with empty logs. Even a failed start counts as an
+    /// attempt. On failure, release all acquired resources before returning,
+    /// leaving shared values unchanged and scratch immediately reusable.
+    fn begin<'a, const N: usize, const R: usize, const W: usize>(
+        store: &'a Self::Store<N>,
+        scratch: &'a mut Self::Scratch<R, W>,
+    ) -> Result<Self::Tx<'a, N, R, W>, Fault>;
+}
+
+/// A single live attempt. Implementations must prevent duplication of the
+/// guard. The caller commits only after a successful body and aborts on any
+/// body failure, including read and write errors.
+///
+/// Both operations release acquired resources exactly once and leave scratch
+/// reusable. Dropping an unfinished guard must have the same cleanup effect
+/// as aborting. Normal failures must be handled explicitly because destructors
+/// need not run when a panic terminates the process.
+///
+/// ```compile_fail,E0382
+/// use stm_spi::Attempt;
+/// fn reuse<T: Attempt>(tx: T) {
+///     let _ = tx.commit();
+///     tx.abort();
+/// }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use stm_spi::Attempt;
+/// fn reuse<T: Attempt>(tx: T) {
+///     tx.abort();
+///     let _ = tx.commit();
+/// }
+/// ```
+pub trait Attempt: Sized {
+    /// Reads the latest pending write first, without using read capacity.
+    /// Shared reads count distinct slots and must remain mutually consistent.
+    /// Return [`Fault::ReadFull`] for a new shared read beyond capacity and
+    /// [`Fault::OutOfBounds`] for any slot outside the store without panicking.
+    fn read(&mut self, slot: usize) -> Result<u32, Fault>;
+
+    /// Buffers a write, replacing any earlier write to this slot while
+    /// retaining the obligation to validate any earlier shared read.
+    /// Return [`Fault::WriteFull`] for a new slot beyond capacity and
+    /// [`Fault::OutOfBounds`] for any slot outside the store without panicking.
+    fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault>;
+
+    /// Publishes all writes atomically or discards them all on failure.
+    /// Complete all fallible checks before writing the first shared value.
+    /// Only bounded, infallible stores and releases may follow that point.
+    /// A read-only success consumes no update version.
+    fn commit(self) -> Result<(), Fault>;
+
+    /// Discards all pending writes without changing shared values.
+    fn abort(self);
+}
