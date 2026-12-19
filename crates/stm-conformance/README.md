@@ -260,3 +260,73 @@ cargo +stable test --locked -p stm-conformance --test pool_faults
 別の試験では折返し直前に優先リストを空から非空に変えて再試行を確認する。
 観測フックを使わない4ワーカー試験は、確定した値と世代数の合計、到達可能性、
 空きリストの所属と全ノードの被覆を検査する。
+
+## 固定プールの4構造
+
+[取引ソース](../stm-workloads/src/structures.rs)は全方式で共通。
+`stm_workloads::structures` で、構造ごとに空の専用プールを1つ作り、対応する組の
+取引だけを使う。スタック、FIFO、リストは形が同じなので、操作の組を混在させないことは
+呼出し側の責任になる。各操作は空き管理、世代、構造を1取引でまとめて確定する。
+
+| 構造 | プール | 追加 | 削除 | 境界と順序 |
+|---|---|---|---|---|
+| スタック | `Pool<4, 1>` | `push` | `pop` | 最後に追加した値を返す |
+| FIFO | `Pool<4, 1>` | `enqueue` | `dequeue` | 最初に追加した値を返す。空からの追加と最後の削除では root と tail を同時更新 |
+| 単方向リスト | `Pool<4, 1>` | `prepend` | `erase` | 先頭に追加。先頭から最大3件で最初の一致を1件削除。未探索の4件目が残れば `Aborted(3)` |
+| 二分探索木 | `Pool<3, 2>` | `insert` | `remove` | 根と左右の葉まで。孫の追加が必要なら `Aborted(3)`。2子の根を消すときは右部分木の最小キーを根に移し、元の右の葉を外して解放 |
+
+追加とキー指定の削除は変更したときに1を返す。リストと木で調べ終えた不在、木の重複挿入は
+変更せずに0を返す。木は重複判定、探索境界の判定、確保の順。空の取出しと確保時の枯渇は
+`WouldBlock`。0と `u32::MAX` も通常の値・キーとして扱う。
+木では左リンクを0、右リンクを1とする。両子が常に葉であることは空から帰納的に保たれる。
+リストの4件目の探索や孫の挿入と後継の探索を同じ手順で展開すると64レジスタを超える。
+この境界を越える入力で失敗しても、探索した部分の変更は残らない。
+
+### 方式別の上限
+
+各欄は `I / regs / K / R / W`。I は全分岐と管理操作を含む展開命令数、regs は内部の一時値を
+含む仮想レジスタ数。K は静的な最長経路、R・W は異なる読取・書込セル数の上限で、
+同じセルを繰り返し読むときの SPI 呼出回数とは区別する。WorkerFreeList は木で3分割、
+他は4分割。追加の `push` と `prepend` は同じ補助関数を展開する。
+
+| 取引 | FreeList | Bitmap | HierarchicalBitmap | WorkerFreeList |
+|---|---|---|---|---|
+| push, prepend | 43 / 17 / 43 / 11 / 7 | 42 / 19 / 42 / 10 / 7 | 42 / 17 / 42 / 10 / 7 | 49 / 21 / 49 / 14 / 7 |
+| pop | 35 / 15 / 34 / 10 / 4 | 34 / 15 / 33 / 10 / 3 | 34 / 15 / 33 / 10 / 3 | 35 / 15 / 34 / 10 / 4 |
+| enqueue | 50 / 20 / 50 / 12 / 8 | 49 / 22 / 49 / 11 / 8 | 49 / 20 / 49 / 11 / 8 | 56 / 24 / 56 / 15 / 8 |
+| dequeue | 42 / 18 / 41 / 11 / 5 | 41 / 18 / 40 / 11 / 4 | 41 / 18 / 40 / 11 / 4 | 42 / 18 / 41 / 11 / 5 |
+| erase | 144 / 62 / 78 / 15 / 12 | 141 / 62 / 77 / 15 / 9 | 141 / 62 / 77 / 15 / 9 | 144 / 62 / 78 / 18 / 12 |
+| insert | 130 / 54 / 73 / 15 / 15 | 128 / 58 / 72 / 15 / 15 | 128 / 54 / 72 / 15 / 15 | 138 / 60 / 77 / 17 / 15 |
+| remove | 161 / 62 / 68 / 15 / 15 | 156 / 62 / 67 / 15 / 15 | 156 / 62 / 67 / 15 / 15 | 161 / 62 / 68 / 17 / 17 |
+
+### 構造ごとの照合と再生
+
+```sh
+cargo +stable test --locked -p stm-conformance --test structures -- --show-output
+cargo +stable test --locked -p stm-conformance --test sequential extensions::structures
+cargo +stable test --locked -p stm-conformance --test differential structure_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential structure_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --test pool_faults structure_faults
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+```
+
+逐次試験では全12組に同じ100 seedを使う。各seedで追加1,000件と削除1,000件の順を混ぜる。
+独立モデルでは列を `VecDeque`、木を根のキーと `BTreeMap` で表す。
+各要求の後、戻り値、全セル、空き情報と世代を照合し、実際のルートから全使用中ノードをたどる。
+使用中と空きの重複・欠落を検出し、木では中間順巡回の結果をキーの昇順と照合する。
+管理方式間ではノード番号を除いた論理状態と結果を比べる。書込を記録する操作では、記録ごとに
+失敗を注入し、中止直後の全セルと同じ作業領域での再実行を検査する。
+
+`structures-<方式ID>.txt` の有限探索は18セル、2ワーカー、各1試行、途中交代2回まで。
+4管理方式ごとに、同じ先頭の取出し、空・満杯のFIFO、リストの重複追加と削除、隣接削除、
+探索境界を変える削除、後継の競合、木の挿入境界を変える削除、同じキーの重複挿入と削除の9組を検査する。
+試行ごとの読書き合計はスタック14、FIFO 21、リスト26、木24回以内。
+別途、書込後の競合で検索先や終了理由が変わる再試行と、観測フックを使わない4ワーカーでの
+確定値・世代・構造の照合を行う。後者では各構造の追加・削除の成功件数がどちらも容量を超えたことを検査する。
+この試験の結果は実行時に生じた履歴の範囲に限られる。
+
+```sh
+STM_REPLAY="$(grep '^worker-successor ' target/stm-opacity/structures-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```

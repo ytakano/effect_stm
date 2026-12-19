@@ -135,3 +135,8 @@ mod inspect;
 
 #[path = "oracle/pool.rs"]
 pub mod pool_oracle;
+#[path = "oracle/structures.rs"]
+pub mod structure_oracle;
+
+#[path = "support/structure_calls.rs"]
+mod structure_calls;

@@ -26,6 +26,15 @@ pub use node_transactions::nodes;
 mod pool_transactions;
 pub use pool_transactions::pools;
 
+#[path = "structures.rs"]
+mod structure_transactions;
+/// Bounded stack, queue, list and search tree operations. Use a separate
+/// empty pool for each structure and keep its operation pair fixed.
+/// The list searches up to three nodes. The tree permits only a root and
+/// two leaves. Continuing a search or insertion past these limits returns
+/// `Error::Aborted(3)`.
+pub use structure_transactions::structures;
+
 #[path = "layout.rs"]
 mod layout_transactions;
 pub use layout_transactions::layout;

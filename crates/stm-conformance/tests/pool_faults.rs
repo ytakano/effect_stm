@@ -17,6 +17,8 @@ use stm_backends::{GlobalLock, Norec, Tl2};
 use stm_workloads::{pools, words};
 #[path = "oracle/pool.rs"]
 pub mod pool_oracle;
+#[path = "oracle/structures.rs"]
+pub mod structure_oracle;
 use pool_oracle::{Request, Stack, Strategy, for_managers};
 
 fn once(result: Result<u32, Error>) -> Report<u32> {
@@ -525,3 +527,6 @@ fn circular_scans_preserve_the_failure_reason_and_reuse_logs() {
     circular_scan::<Tl2>();
     circular_scan::<Norec>();
 }
+
+#[path = "pool_faults/structures.rs"]
+mod structure_faults;

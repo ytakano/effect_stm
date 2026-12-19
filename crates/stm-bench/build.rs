@@ -1,5 +1,34 @@
 use sha2::{Digest, Sha256};
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const GENERATOR_ROOTS: [&str; 3] = ["../stm-ir/src", "../stm-compiler/src", "../stm-macros/src"];
+
+fn hash_sources(dir: &Path, sources: &mut Sha256) {
+    let mut entries = fs::read_dir(dir)
+        .unwrap()
+        .collect::<std::io::Result<Vec<_>>>()
+        .unwrap();
+    entries.sort_by_cached_key(|entry| entry.file_name());
+    for entry in entries {
+        // DirEntry::file_type does not follow symlinks to directories.
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            hash_sources(&path, sources);
+        } else if path.extension().is_some_and(|ext| ext == "rs")
+            && fs::metadata(&path).unwrap().is_file()
+        {
+            let name = path.to_string_lossy();
+            #[cfg(windows)]
+            let name = name.replace('\\', "/");
+            sources.update(name.as_bytes());
+            sources.update(fs::read(path).unwrap());
+        }
+    }
+}
 
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -19,11 +48,11 @@ fn main() {
         "../../.git/packed-refs",
         "../../Cargo.toml",
         "../../Cargo.lock",
-        "../stm-ir/src",
-        "../stm-compiler/src",
-        "../stm-macros/src",
-    ] {
-        let path = std::path::Path::new(file);
+    ]
+    .into_iter()
+    .chain(GENERATOR_ROOTS)
+    {
+        let path = Path::new(file);
         if path.exists() {
             println!("cargo:rerun-if-changed={file}");
         }
@@ -76,19 +105,8 @@ fn main() {
         ));
     }
     let mut sources = Sha256::new();
-    for dir in ["../stm-ir/src", "../stm-compiler/src", "../stm-macros/src"] {
-        let mut files = fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect::<Vec<_>>();
-        files.sort();
-        for file in files
-            .into_iter()
-            .filter(|file| file.extension().is_some_and(|ext| ext == "rs"))
-        {
-            sources.update(file.to_string_lossy().as_bytes());
-            sources.update(fs::read(file).unwrap());
-        }
+    for dir in GENERATOR_ROOTS {
+        hash_sources(Path::new(dir), &mut sources);
     }
     let mut checksum = String::new();
     for b in sources.finalize() {

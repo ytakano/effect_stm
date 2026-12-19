@@ -489,3 +489,6 @@ mod words;
 
 #[path = "workers.rs"]
 mod workers;
+
+#[path = "structures.rs"]
+mod structure_cases;

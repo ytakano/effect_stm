@@ -464,6 +464,8 @@ mod arena_races;
 
 #[path = "oracle/pool.rs"]
 pub mod pool_oracle;
+#[path = "oracle/structures.rs"]
+pub mod structure_oracle;
 
 #[path = "opacity/pool_races.rs"]
 mod pool_races;
@@ -471,3 +473,9 @@ mod pool_races;
 #[cfg(feature = "model")]
 #[path = "support/fixture.rs"]
 mod fixture;
+
+#[path = "support/structure_calls.rs"]
+mod structure_calls;
+
+#[path = "opacity/structure_races.rs"]
+mod structure_races;

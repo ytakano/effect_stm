@@ -156,7 +156,7 @@ impl Build {
     fn inspect() -> Result<Self> {
         let generator_revision = env!("GENERATOR_REVISION").to_owned();
         let generator_settings = String::from(
-            "stm_module! v1; verified forward TIR; inline helpers; dual budget; u32 checked; linear logs; no external backoff",
+            "stm_module! AOT; verified forward TIR; inline helpers; unrolled loops; static and metered budgets; checked u32 arithmetic; linear logs; no external backoff",
         );
         let generator_id = hash(&(&generator_revision, &generator_settings))?;
         #[cfg(target_os = "linux")]
@@ -185,6 +185,27 @@ impl Build {
             transactions,
         })
     }
+}
+
+#[test]
+fn generator_revision_includes_nested_pool_codegen() {
+    // Keep this inventory independent of the build script's directory walk.
+    // Order is by crate, then by sorted path components within each crate.
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut sources = Vec::new();
+    for path in [
+        "../stm-ir/src/hash.rs",
+        "../stm-ir/src/lib.rs",
+        "../stm-ir/src/pool.rs",
+        "../stm-compiler/src/generate/pool.rs",
+        "../stm-compiler/src/generate.rs",
+        "../stm-compiler/src/lib.rs",
+        "../stm-macros/src/lib.rs",
+    ] {
+        sources.extend_from_slice(path.as_bytes());
+        sources.extend(fs::read(base.join(path)).unwrap());
+    }
+    assert_eq!(env!("GENERATOR_REVISION"), digest(sources));
 }
 
 #[derive(Debug, Deserialize, Serialize)]

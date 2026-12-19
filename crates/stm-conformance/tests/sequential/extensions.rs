@@ -301,3 +301,6 @@ mod pool_cases;
 
 #[path = "words.rs"]
 mod words;
+
+#[path = "structures.rs"]
+mod structures;

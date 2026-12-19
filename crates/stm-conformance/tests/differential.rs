@@ -468,3 +468,5 @@ fn counterexample_includes_first_difference_and_reproduction_data() {
 mod fixture;
 #[path = "oracle/pool.rs"]
 pub mod pool_oracle;
+#[path = "oracle/structures.rs"]
+pub mod structure_oracle;
