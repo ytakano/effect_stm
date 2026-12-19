@@ -226,7 +226,46 @@ fn main() {{}}
         );
         package.check_source(name, &source, Some((code, reason)));
     }
+    package.check_source(
+        "loop_helper_limit",
+        r#"::renamed::stm_module! {
+    pub mod bad {
+        fn helper() -> u32 {
+            for i in 0..32 {
+                let x = i;
+                let y = x;
+            }
+            0
+        }
+        pub transaction f() -> u32 { helper() }
+    }
+}
+fn main() {}"#,
+        Some((":6:17:", "too many registers (limit 64) in iteration 32")),
+    );
+
     for (case, signature, body, location, message) in [
+        (
+            "loop_bound",
+            "f()",
+            "for i in 0..33 {} 0",
+            ":4:25:",
+            "expected loop bound in 1..=32",
+        ),
+        (
+            "loop_nested",
+            "f()",
+            "for i in 0..1 { for j in 0..1 {} } 0",
+            ":4:29:",
+            "nested loops are not supported",
+        ),
+        (
+            "loop_instructions",
+            "f(a:Var)",
+            "for i in 0..32 { write(a,i);write(a,i);write(a,i);write(a,i);write(a,i);write(a,i);write(a,i);write(a,i);write(a,i); } 0",
+            ":4:74:",
+            "too many instructions (limit 256) in iteration 29",
+        ),
         (
             "reserved_array",
             "TArray()",
@@ -277,7 +316,14 @@ fn main() {{}}
     );
 
     let too_many_negations = "!".repeat(65) + "n";
+    let loop_negations = format!("for i in 0..1 {{ return {too_many_negations}; }}");
     for (case, body, location, message) in [
+        (
+            "loop_unary_limit",
+            loop_negations.as_str(),
+            ":4:100:",
+            "too many unary operators (limit 64) in iteration 1",
+        ),
         ("unknown", "mystery", ":4:13:", "unknown DSL name"),
         (
             "type_mismatch",

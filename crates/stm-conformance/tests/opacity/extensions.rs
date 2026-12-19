@@ -86,11 +86,15 @@ impl Scenario<1> for Flip {
 pub(super) fn check<B: Backend>() {
     exhaust::<B, _>("bits-", &[Flip]);
     exhaust::<B, _>("ring-", QUEUES);
+    exhaust::<B, _>("loops-", &[SumFill]);
 }
 
 pub(super) fn replay<B: Backend>(name: &str, choices: &str) {
     if let Some(&q) = QUEUES.iter().find(|q| q.name() == name) {
         return replay_one::<B, _>(q, choices);
+    }
+    if name == SumFill.name() {
+        return replay_one::<B, _>(SumFill, choices);
     }
     assert_eq!(name, Flip.name(), "unknown case");
     replay_one::<B, _>(Flip, choices);
@@ -170,6 +174,59 @@ impl Scenario<5> for Queue {
                 }
             }
             run.values == model.cells
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SumFill;
+
+impl Scenario<8> for SumFill {
+    fn name(self) -> &'static str {
+        "sum8-fill8"
+    }
+    fn initial(self) -> [u32; 8] {
+        [0; 8]
+    }
+    fn max_ops(self) -> usize {
+        8
+    }
+    fn execute<B: Backend>(
+        self,
+        drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
+    ) -> ([Report<u32>; 2], [u32; 8]) {
+        use stm_workloads::loops;
+        let db = loops::Stm::<B, _>::new(self.initial());
+        let reports = drive(&|id| {
+            let mut cx = loops::Context::<_, 8, 8>::new();
+            let p = Policy::max_attempts(1).unwrap();
+            let a = db.array(0).unwrap();
+            if id == 0 {
+                loops::sum8::bind(&db, a).unwrap().run(&mut cx, p)
+            } else {
+                loops::fill8::bind(&db, a, 1).unwrap().run(&mut cx, p)
+            }
+        });
+        (reports, db.into_values())
+    }
+
+    fn valid(self, run: &Run<8>) -> bool {
+        serial(self.initial(), run, |order| {
+            let mut cells = self.initial();
+            for id in order {
+                let result = if id == 0 {
+                    cells.iter().sum()
+                } else {
+                    if run.reports[id].conflicts == 0 {
+                        cells = [1, 2, 3, 4, 5, 6, 7, 8];
+                    }
+                    8
+                };
+                if !report_matches(run, id, Ok(result)) {
+                    return false;
+                }
+            }
+            run.values == cells
         })
     }
 }

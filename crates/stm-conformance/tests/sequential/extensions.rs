@@ -289,3 +289,6 @@ fn c09_overlapping_arrays_and_indirect_copy() {
     aliases::<Tl2>();
     aliases::<Norec>();
 }
+
+#[path = "loops.rs"]
+mod loop_cases;

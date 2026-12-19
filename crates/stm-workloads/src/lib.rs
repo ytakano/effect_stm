@@ -13,3 +13,7 @@ pub use bit_transactions::bits;
 #[path = "ring.rs"]
 mod ring_transactions;
 pub use ring_transactions::ring;
+
+#[path = "loops.rs"]
+mod loop_transactions;
+pub use loop_transactions::loops;

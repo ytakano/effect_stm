@@ -7,6 +7,7 @@ pub use generate::{expand, generated_source};
 
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
+use stm_ir::Type;
 use stm_ir::{
     Argument, Expression, Instruction, Location, MAX_CELLS, MAX_INSTRUCTIONS, MAX_REGISTERS,
     MAX_SCALARS, Program, Value, VerifiedProgram,
@@ -227,7 +228,7 @@ fn parse_module(input: ParseStream) -> Result<Module> {
     let transactions = transactions
         .into_iter()
         .map(|def| {
-            let program = def.lower(&programs, &indices)?;
+            let program = def.lower(&programs, &indices)?.program;
             Ok(Transaction {
                 name: def.name,
                 program,
@@ -240,17 +241,25 @@ fn parse_module(input: ParseStream) -> Result<Module> {
     })
 }
 
-type Helpers = HashMap<Ident, VerifiedProgram>;
+struct Lowered {
+    program: VerifiedProgram,
+    spans: Vec<(Span, Option<u32>)>,
+    contains_loop: bool,
+}
+
+type Helpers = HashMap<Ident, Lowered>;
 
 impl Definition {
-    fn lower(&self, helpers: &Helpers, indices: &HashMap<Ident, usize>) -> Result<VerifiedProgram> {
+    fn lower(&self, helpers: &Helpers, indices: &HashMap<Ident, usize>) -> Result<Lowered> {
         let builder = Builder {
             helpers,
             indices,
             program: Program::default(),
             names: Vec::new(),
             spans: Vec::new(),
-            bools: Vec::new(),
+            types: Vec::new(),
+            iteration: None,
+            contains_loop: false,
             call_depth: 0,
             diverging_result: None,
         };
@@ -271,9 +280,11 @@ struct Builder<'a> {
     call_depth: usize,
     diverging_result: Option<usize>,
     program: Program,
-    spans: Vec<Span>,
+    spans: Vec<(Span, Option<u32>)>,
     names: Vec<(Ident, Binding)>,
-    bools: Vec<bool>,
+    types: Vec<Type>,
+    iteration: Option<u32>,
+    contains_loop: bool,
 }
 
 impl Builder<'_> {
@@ -326,7 +337,7 @@ impl Builder<'_> {
         }
     }
 
-    fn transaction(mut self, input: ParseStream) -> Result<VerifiedProgram> {
+    fn transaction(mut self, input: ParseStream) -> Result<Lowered> {
         let args;
         parenthesized!(args in input);
         let mut cells = 0;
@@ -376,40 +387,133 @@ impl Builder<'_> {
         }
         let body;
         let braces = braced!(body in input);
-        self.block(&body, true)?;
-        self.program.verify().map_err(|error| {
-            let span = error.pc.map_or(braces.span.close(), |pc| self.spans[pc]);
-            Error::new(span, format!("invalid transaction: {:?}", error.reason))
+        self.block(&body, true, None)?;
+        let program = self.program.verify().map_err(|error| {
+            let (span, iteration) = error
+                .pc
+                .map_or((braces.span.close(), None), |pc| self.spans[pc]);
+            let context = iteration.map_or_else(String::new, |n| format!(" in iteration {n}"));
+            Error::new(
+                span,
+                format!("invalid transaction{context}: {:?}", error.reason),
+            )
+        })?;
+        Ok(Lowered {
+            program,
+            spans: self.spans,
+            contains_loop: self.contains_loop,
         })
+    }
+
+    fn limit_error(&self, span: Span, resource: &str, limit: usize) -> Error {
+        let context = match self.iteration {
+            Some(n) => format!(" (limit {limit}) in iteration {n}"),
+            None if self.contains_loop => format!(" (limit {limit}) after loop expansion"),
+            None => String::new(),
+        };
+        Error::new(span, format!("too many {resource}{context}"))
     }
 
     fn emit(&mut self, span: Span, op: Instruction) -> Result<()> {
         if self.program.instructions.len() == MAX_INSTRUCTIONS {
-            return Err(Error::new(span, "too many instructions"));
+            return Err(self.limit_error(span, "instructions", MAX_INSTRUCTIONS));
         }
-        self.spans.push(span);
+        self.spans.push((span, self.iteration));
         self.program.instructions.push(op);
         Ok(())
     }
 
     fn assign(&mut self, span: Span, expr: Expression) -> Result<Value> {
-        let dst = self.bools.len();
+        let dst = self.types.len();
         if dst == MAX_REGISTERS {
-            return Err(Error::new(span, "too many registers"));
+            return Err(self.limit_error(span, "registers", MAX_REGISTERS));
         }
         self.emit(span, Instruction::Let(dst, expr))?;
-        self.bools.push(match expr {
-            Expression::Copy(v) | Expression::Not(v) => self.is_bool(v),
+        self.types.push(match expr {
+            Expression::Copy(v) | Expression::Not(v) => self.value_type(v),
+            Expression::Resolve(i, _) => Type::Slot(i),
             Expression::SameAt(..)
             | Expression::SameSlot(..)
             | Expression::Less(..)
-            | Expression::Equal(..) => true,
-            _ => false,
+            | Expression::Equal(..) => Type::Bool,
+            _ => Type::U32,
         });
         Ok(Value::Register(dst))
     }
 
-    fn block(&mut self, input: ParseStream, outer: bool) -> Result<()> {
+    fn binding_value(&mut self, span: Span, input: ParseStream) -> Result<Value> {
+        let before = self.types.len();
+        let value = self.expression(input)?;
+        if self.types.len() == before {
+            self.assign(span, Expression::Copy(value))
+        } else {
+            Ok(value)
+        }
+    }
+
+    fn unroll(&mut self, input: ParseStream, carry: Option<usize>) -> Result<()> {
+        if self.iteration.is_some() {
+            return Err(input.error("nested loops are not supported"));
+        }
+        self.contains_loop = true;
+        input.parse::<Token![for]>()?;
+        let index = name(input)?;
+        input.parse::<Token![in]>()?;
+        let start: Literal = input.parse()?;
+        if integer(&start.to_string()) != Some(0) {
+            return Err(Error::new(start.span(), "loop must start at zero"));
+        }
+        input.parse::<Token![..]>()?;
+        let bound: Literal = input.parse()?;
+        let count = integer(&bound.to_string())
+            .filter(|n| (1..=32).contains(n))
+            .ok_or_else(|| Error::new(bound.span(), "expected loop bound in 1..=32"))?;
+        let body;
+        braced!(body in input);
+        let scope = self.names.len();
+        for i in 0..count {
+            self.iteration = Some(i + 1);
+            self.bind(index.clone(), Binding::Value(Value::Constant(i)))?;
+            // Reuse the same token buffer. Only the last pass consumes it.
+            let fork;
+            let pass = if i + 1 == count {
+                &body
+            } else {
+                fork = body.fork();
+                &fork
+            };
+            self.block(pass, false, carry)?;
+            self.names.truncate(scope);
+        }
+        self.iteration = None;
+        Ok(())
+    }
+
+    fn update_carry(&mut self, input: ParseStream, carry: Option<usize>) -> Result<()> {
+        let id = name(input)?;
+        let Some(slot) = carry.filter(|&slot| self.names[slot].0 == id) else {
+            return Err(Error::new(
+                id.span(),
+                "only the loop carry may be assigned at the end of an iteration",
+            ));
+        };
+        input.parse::<Token![=]>()?;
+        let value = self.binding_value(id.span(), input)?;
+        let Binding::Value(previous) = self.names[slot].1 else {
+            unreachable!()
+        };
+        if self.value_type(value) != self.value_type(previous) {
+            return Err(Error::new(id.span(), "loop carry type mismatch"));
+        }
+        input.parse::<Token![;]>()?;
+        if !input.is_empty() {
+            return Err(input.error("carry assignment must be the last statement"));
+        }
+        self.names[slot].1 = Binding::Value(value);
+        Ok(())
+    }
+
+    fn block(&mut self, input: ParseStream, outer: bool, mut carry: Option<usize>) -> Result<()> {
         let scope = self.names.len();
         while !input.is_empty() {
             let span = input.span();
@@ -420,21 +524,34 @@ impl Builder<'_> {
                 self.emit(span, Instruction::If { condition, end: 0 })?;
                 let body;
                 braced!(body in input);
-                self.block(&body, false)?;
+                self.block(&body, false, None)?;
                 let end = self.program.instructions.len();
                 self.program.instructions[pc] = Instruction::If { condition, end };
                 continue;
             }
+            if input.peek(Token![for]) {
+                self.unroll(input, None)?;
+                continue;
+            }
+            if input.peek(Ident) && input.peek2(Token![=]) && !input.peek2(Token![==]) {
+                self.update_carry(input, carry.take())?;
+                continue;
+            }
             if input.peek(Token![let]) {
                 input.parse::<Token![let]>()?;
+                let mutable = input.parse::<Option<Token![mut]>>()?.is_some();
                 let id = name(input)?;
                 input.parse::<Token![=]>()?;
-                let before = self.bools.len();
-                let mut value = self.expression(input)?;
-                if self.bools.len() == before {
-                    value = self.assign(span, Expression::Copy(value))?;
-                }
+                let value = self.binding_value(span, input)?;
                 self.bind(id, Binding::Value(value))?;
+                input.parse::<Token![;]>()?;
+                if mutable {
+                    if !input.peek(Token![for]) {
+                        return Err(input.error("let mut must immediately precede a for loop"));
+                    }
+                    self.unroll(input, Some(self.names.len() - 1))?;
+                }
+                continue;
             } else if input.peek(Token![return]) {
                 input.parse::<Token![return]>()?;
                 self.return_expression(span, input)?;
@@ -482,6 +599,9 @@ impl Builder<'_> {
                 return Err(input.error("expected DSL statement"));
             }
             input.parse::<Token![;]>()?;
+        }
+        if carry.is_some() {
+            return Err(input.error("missing loop carry assignment"));
         }
         self.names.truncate(scope);
         Ok(())
@@ -531,7 +651,7 @@ impl Builder<'_> {
         let mut negations = Vec::new();
         while input.peek(Token![!]) {
             if negations.len() == MAX_REGISTERS {
-                return Err(input.error("too many unary operators"));
+                return Err(self.limit_error(input.span(), "unary operators", MAX_REGISTERS));
             }
             negations.push(input.span());
             input.parse::<Token![!]>()?;
@@ -543,8 +663,11 @@ impl Builder<'_> {
         Ok(lhs)
     }
 
-    fn is_bool(&self, v: Value) -> bool {
-        matches!(v, Value::Register(i) if self.bools[i])
+    fn value_type(&self, v: Value) -> Type {
+        match v {
+            Value::Register(i) => self.types[i],
+            _ => Type::U32,
+        }
     }
 
     fn call(&mut self, id: Ident, input: ParseStream) -> Result<Value> {
@@ -553,10 +676,16 @@ impl Builder<'_> {
             .helpers
             .get(&id)
             .ok_or_else(|| Error::new(span, "unknown DSL function"))?;
+        if self.iteration.is_some() && helper.contains_loop {
+            return Err(Error::new(span, "nested loop through helper"));
+        }
+        self.contains_loop |= helper.contains_loop;
+        let spans = &helper.spans;
+        let helper = &helper.program;
         // Even before actual arguments are lowered, each pending call will
         // require a result register. Bound recursion for nested call syntax.
-        if self.call_depth + self.bools.len() >= MAX_REGISTERS {
-            return Err(Error::new(span, "too many registers"));
+        if self.call_depth + self.types.len() >= MAX_REGISTERS {
+            return Err(self.limit_error(span, "registers", MAX_REGISTERS));
         }
         self.call_depth += 1;
         let args;
@@ -581,7 +710,7 @@ impl Builder<'_> {
                     let at = args.span();
                     let v = self.expression(&args)?;
                     // Check even unused parameters before substitution.
-                    if self.is_bool(v) {
+                    if self.value_type(v) != Type::U32 {
                         return Err(Error::new(at, "expected u32 argument"));
                     }
                     Binding::Value(v)
@@ -593,13 +722,10 @@ impl Builder<'_> {
         }
         self.call_depth -= 1;
         let base = self.program.instructions.len() + 1;
-        let dst = self.bools.len();
+        let dst = self.types.len();
         let end = base + helper.instructions().len();
-        if end > MAX_INSTRUCTIONS {
-            return Err(Error::new(span, "too many instructions"));
-        }
-        if dst + 1 + helper.registers().len() > MAX_REGISTERS {
-            return Err(Error::new(span, "too many registers"));
+        if dst == MAX_REGISTERS {
+            return Err(self.limit_error(span, "registers", MAX_REGISTERS));
         }
         if can_return(helper) {
             self.emit(span, Instruction::Inline { dst, end })?;
@@ -612,16 +738,32 @@ impl Builder<'_> {
                 Instruction::Let(dst, Expression::Copy(Value::Constant(0))),
             )?;
         }
-        self.bools.push(false);
-        self.bools.extend(
-            helper
-                .registers()
-                .iter()
-                .map(|ty| *ty == stm_ir::Type::Bool),
-        );
-        for &op in helper.instructions() {
-            self.emit(span, substitute(op, &bindings, base, dst + 1))?;
+        // Preserve source iterations through transitive inlining. Check each
+        // destination before appending any types from the callee.
+        let caller_iteration = self.iteration;
+        for (&op, &(origin, iteration)) in helper.instructions().iter().zip(spans) {
+            self.iteration = iteration.or(caller_iteration);
+            let at = if iteration.is_some() { origin } else { span };
+            let op = substitute(op, &bindings, base, dst + 1);
+            if let Instruction::Let(reg, _) | Instruction::Inline { dst: reg, .. } = op
+                && reg >= MAX_REGISTERS
+            {
+                return Err(self.limit_error(at, "registers", MAX_REGISTERS));
+            }
+            self.emit(at, op)?;
         }
+        self.iteration = caller_iteration;
+        self.types.push(Type::U32);
+        self.types
+            .extend(helper.registers().iter().map(|&ty| match ty {
+                Type::Slot(i) => {
+                    let Binding::Array(actual, _) = bindings[i] else {
+                        unreachable!()
+                    };
+                    Type::Slot(actual)
+                }
+                _ => ty,
+            }));
         Ok(Value::Register(dst))
     }
 

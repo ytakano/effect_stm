@@ -371,3 +371,90 @@ fn ring_fifo_without_an_observer() {
     ring_stream::<Tl2>();
     ring_stream::<Norec>();
 }
+
+// Stop immediately before the eighth array read. On optimistic backends a
+// complete replacement now invalidates the seven observed values.
+fn final_iteration<B: Backend>(exclusive: bool) {
+    use stm_workloads::loops;
+    let db = loops::Stm::<Observed<B>, 8>::new([0; 8]);
+    let mut cx = loops::Context::<_, 8, 8>::new();
+    let policy = Policy::max_attempts(2).unwrap();
+    let (sum, fill) = thread::scope(|scope| {
+        let (gate, port) = Gate::new();
+        let reader = scope.spawn(|| {
+            port.run(|| {
+                loops::sum8::bind(&db, db.array(0).unwrap())
+                    .unwrap()
+                    .run(&mut cx, policy)
+            })
+        });
+        loop {
+            let event = gate.next();
+            if event == Event::Read(7) {
+                break;
+            }
+            assert!(!event.terminal(), "last iteration missing");
+        }
+        let fill = loops::fill8::bind(&db, db.array(0).unwrap(), 1)
+            .unwrap()
+            .run(&mut loops::Context::<_, 0, 8>::new(), policy);
+        drop(gate);
+        (reader.join().unwrap(), fill)
+    });
+    if exclusive {
+        assert_eq!(
+            sum,
+            Report {
+                result: Ok(0),
+                attempts: 1,
+                conflicts: 0
+            }
+        );
+        assert_eq!(
+            fill,
+            Report {
+                result: Err(Error::RetryLimit {
+                    last: ConflictReason::Begin
+                }),
+                attempts: 2,
+                conflicts: 2
+            }
+        );
+    } else {
+        assert_eq!(
+            sum,
+            Report {
+                result: Ok(36),
+                attempts: 2,
+                conflicts: 1
+            }
+        );
+        assert_eq!(
+            fill,
+            Report {
+                result: Ok(8),
+                attempts: 1,
+                conflicts: 0
+            }
+        );
+    }
+    let again = loops::sum8::bind(&db, db.array(0).unwrap())
+        .unwrap()
+        .run(&mut cx, policy);
+    assert_eq!(again.result, sum.result);
+    assert_eq!(
+        db.into_values(),
+        if exclusive {
+            [0; 8]
+        } else {
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        }
+    );
+}
+
+#[test]
+fn update_before_the_final_iteration() {
+    final_iteration::<Global<Recorder>>(true);
+    final_iteration::<ModelTl2<Recorder>>(false);
+    final_iteration::<ModelNorec<Recorder>>(false);
+}

@@ -554,3 +554,6 @@ fn g03_recompute_index_after_a_conflict() {
         d.program().effects().write_bound()
     );
 }
+
+#[path = "loops.rs"]
+mod loop_cases;

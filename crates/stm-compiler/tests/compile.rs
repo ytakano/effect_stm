@@ -653,3 +653,168 @@ fn g01_array_syntax_limits_and_types() {
         "too many registers"
     );
 }
+
+#[test]
+fn sum8_is_normalized_like_explicit_ssa() {
+    let expanded = (0..8).fold("let t0=0;".to_string(), |mut source, i| {
+        source.push_str(&format!("let t{}=t{i}+read(a[{i}]);", i + 1));
+        source
+    }) + "t8";
+    let manual = transaction("a:Array<8>", &expanded).unwrap();
+    let looped = transaction(
+        "a:Array<8>",
+        "let mut total=0; for i in 0..8 { total=total+read(a[i]); } total",
+    )
+    .unwrap();
+    assert_eq!(looped.instructions(), manual.instructions());
+    assert_eq!(looped.program_hash(), manual.program_hash());
+    assert_eq!(
+        (
+            looped.longest_path(),
+            looped.registers().len(),
+            looped.effects().read_bound(),
+            looped.effects().write_bound()
+        ),
+        (26, 25, 8, 0)
+    );
+    let p = transaction("a:Var", "let mut n=0; for i in 0..1 { n=i; } write(a,n); n").unwrap();
+    assert_eq!(
+        p.instructions(),
+        &[
+            Let(0, Copy(Constant(0))),
+            Let(1, Copy(Constant(0))),
+            Write(0, Register(1)),
+            Return(Register(1))
+        ]
+    );
+    let p = transaction(
+        "",
+        "let mut b=0<1; for i in 0..2 { let local=!b; b=local; } check(b); 0",
+    )
+    .unwrap();
+    assert_eq!(p.registers(), &[stm_ir::Type::Bool; 5]);
+}
+
+#[test]
+fn loop_expansion_charges_per_iteration_and_stops_at_limits() {
+    let body = |n| format!("for i in 0..{n} {{ let x=i+1; let y=x+1; }} 0");
+    let p = transaction("", &body(32)).unwrap();
+    assert_eq!((p.registers().len(), p.longest_path()), (64, 65));
+    let err = transaction("", &("let z=0;".to_owned() + &body(32))).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "too many registers (limit 64) in iteration 32"
+    );
+    let writes = |n| format!("for i in 0..32 {{ {} }}", "write(a,i);".repeat(n));
+    let exactly = writes(7) + &"write(a,0);".repeat(31) + "0";
+    assert_eq!(transaction("a:Var", &exactly).unwrap().longest_path(), 256);
+    assert_eq!(
+        transaction("a:Var", &(writes(9) + "0"))
+            .unwrap_err()
+            .to_string(),
+        "too many instructions (limit 256) in iteration 29"
+    );
+    assert_eq!(
+        transaction("a:Var", &(writes(8) + "0"))
+            .unwrap_err()
+            .to_string(),
+        "too many instructions (limit 256) after loop expansion"
+    );
+    assert_eq!(
+        with_helpers(
+            "fn f(v:u32)->u32{v+1}",
+            "let x=0; for i in 0..32 { f(i); } x"
+        )
+        .unwrap_err()
+        .to_string(),
+        "too many registers (limit 64) in iteration 32"
+    );
+    assert!(transaction("", "for i in 0..1 { return i; }").is_ok());
+    assert_eq!(
+        transaction("", "for i in 0..2 { return i; }")
+            .unwrap_err()
+            .to_string(),
+        "invalid transaction in iteration 2: Unreachable"
+    );
+}
+
+#[test]
+fn g01_loop_scope_and_carry_rules() {
+    for body in [
+        "for i in 0..0 {} 0",
+        "for i in 0..33 {} 0",
+        "for i in 0..=1 {} 0",
+        "for i in 1..2 {} 0",
+        "for i in 0..n {} 0",
+        "for i in 0..1+1 {} 0",
+        "for i in 0..2 {i=1;} 0",
+        "for n in 0..1 {} 0",
+        "for i in 0..2 { let i=0; } 0",
+        "for i in 0..2 {} i",
+        "for i in 0..2 { let local=1; } local",
+        "for i in 0..1 { break; } 0",
+        "for i in 0..1 { continue; } 0",
+        "loop {} 0",
+        "while n<1 {} 0",
+        "let mut x=0; x",
+        "let mut x=0; let y=1; for i in 0..1 {x=y;} x",
+        "let mut x=0; let mut y=1; for i in 0..1 {x=y;} x",
+        "let x=0; for i in 0..1 {x=i;} x",
+        "let mut x=0; for i in 0..1 {} x",
+        "let mut x=0; for i in 0..1 {if n<1{x=i;}} x",
+        "let mut x=0; for i in 0..1 {x=i;x=1;} x",
+        "let mut x=0; for i in 0..1 {x=i;let y=1;} x",
+        "let mut x=0; for i in 0..1 {x=i;} x=1; x",
+        "let mut x=0; for i in 0..1 {x=i<n;} 0",
+        "let mut x=n<1; for i in 0..1 {x=i;} 0",
+        "for i in 0..2 { if n<i {for j in 0..2 {return j;}} } 0",
+    ] {
+        assert!(transaction("n:u32", body).is_err(), "{body}");
+    }
+}
+
+#[test]
+fn g01_loops_follow_helper_calls_including_arguments() {
+    let defs = "fn inner()->u32{for i in 0..1 {return i;}} fn id(x:u32)->u32{x} fn middle()->u32{id(inner())} fn outer()->u32{middle()}";
+    for expr in [
+        "inner()",
+        "middle()",
+        "outer()",
+        "id(inner())",
+        "id(id(outer()))",
+    ] {
+        let body = format!("for i in 0..1 {{ return {expr}; }}");
+        assert_eq!(
+            with_helpers(defs, &body).unwrap_err().to_string(),
+            "nested loop through helper"
+        );
+    }
+    assert!(with_helpers(defs, "let x=outer(); for i in 0..2 { write(a,id(i)); } x").is_ok());
+    assert!(
+        with_helpers(
+            &format!("{defs} fn unused()->u32{{for i in 0..1 {{return outer();}}}}"),
+            "0"
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn inlining_keeps_iteration_diagnostics_across_helper_boundaries() {
+    let defs = "fn inner()->u32{for i in 0..31 {let x=i;let y=x;} 0} fn middle()->u32{inner()}";
+    assert!(with_helpers(defs, "middle()").is_ok());
+    let err = with_helpers(defs, "let x=0; middle()").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "too many registers (limit 64) in iteration 31"
+    );
+    let defs = format!(
+        "fn inner(a:Var)->u32{{for i in 0..32 {{ {} }} 0}} fn middle(a:Var)->u32{{inner(a)}}",
+        "write(a,i);".repeat(7)
+    );
+    let err = with_helpers(&defs, &("write(a,0);".repeat(31) + "middle(a)")).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "too many instructions (limit 256) in iteration 32"
+    );
+}

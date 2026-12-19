@@ -21,7 +21,7 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// booleans), comparisons `<` and `==`, and the built-ins `same_slot`, `read`,
 /// `write`, `abort(code)`, `check(condition)` and `retry()`. A false check or
 /// `retry()` returns [`Error::WouldBlock`]. Arbitrary Rust calls, macros,
-/// external state and loops are forbidden. Division or remainder by zero,
+/// external state and unbounded loops are forbidden. Division or remainder by zero,
 /// arithmetic overflow and shifts by 32 or more return [`Error::Arithmetic`].
 /// Valid shifts discard displaced bits and shift in zeroes.
 ///
@@ -30,6 +30,12 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// the index is checked against the array length on each attempt. A write
 /// resolves its destination before evaluating the value. Overlapping handles
 /// use the same log entry for the same absolute slot.
+///
+/// A `for i in 0..B` loop requires a literal bound from 1 through 32.
+/// The compiler unrolls all iterations and substitutes the constant index.
+/// A single `let mut` immediately before the loop may carry a value across
+/// iterations. Assign it once at the end of the body. After the loop it
+/// becomes immutable. Nested loops, including those in helpers, are rejected.
 ///
 /// Private `fn` definitions use the same argument and result types. Calls
 /// evaluate arguments once from left to right and inline the helper body.
