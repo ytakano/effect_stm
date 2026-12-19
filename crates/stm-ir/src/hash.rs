@@ -1,9 +1,12 @@
 //! Version 2 fingerprint for matching generated code to its normalized program.
 //! FNV-1a-64 is only an identity check for accidental changes. It provides no
 //! authentication. Indices fit in one byte after verification (including PC 255).
-use crate::{Argument, Expression, Instruction, Location, Value, VerifiedProgram};
+use crate::{
+    Argument, Expression, Instruction, Location, PoolPolicy, PoolStep, Value, VerifiedProgram,
+};
 
-// Version 2 adds arithmetic and bitwise expression tags 14 through 22.
+// Existing instructions keep their encodings and costs. Tags 33 through 36
+// identify new pool operations and their policy-specific step sequences.
 const INSTRUCTION_VERSION: u8 = 2;
 
 struct Fingerprint(u64);
@@ -32,6 +35,45 @@ impl Fingerprint {
         }
     }
 
+    fn pool_step(&mut self, step: PoolStep) {
+        use PoolStep::*;
+        let tag = match step {
+            ReadHead => 0,
+            RequireCandidate => 1,
+            ReadState => 2,
+            RequireFree => 3,
+            ReadNext => 4,
+            CheckNext => 5,
+            PopHead => 6,
+            AdvanceGeneration => 7,
+            MarkUsed => 8,
+            Clear(i) => {
+                self.byte(9);
+                self.byte(i as u8);
+                return;
+            }
+            Decode {
+                reference,
+                nullable,
+            } => {
+                self.byte(10);
+                self.value(reference);
+                self.byte(u8::from(nullable));
+                return;
+            }
+            ReadLiveState => 11,
+            RequireLive => 12,
+            MarkFree => 13,
+            CheckHead => 14,
+            PushLink => 15,
+            PushHead => 16,
+            ResolveField => 17,
+            ReadField => 18,
+            WriteField => 19,
+        };
+        self.byte(tag);
+    }
+
     fn location(&mut self, loc: Location) {
         let (tag, i) = match loc {
             Location::Cell(i) => (0, i),
@@ -57,6 +99,21 @@ impl VerifiedProgram {
             match arg {
                 Argument::Cell => hash.byte(0),
                 Argument::Scalar => hash.byte(1),
+                Argument::Pool(len, links) => {
+                    hash.byte(4);
+                    let (policy, split) = match self.pool_policy() {
+                        PoolPolicy::FreeList => (0, 1u32),
+                    };
+                    hash.byte(policy);
+                    for byte in len
+                        .to_le_bytes()
+                        .into_iter()
+                        .chain(links.to_le_bytes())
+                        .chain(split.to_le_bytes())
+                    {
+                        hash.byte(byte);
+                    }
+                }
                 Argument::Arena(len, links) => {
                     hash.byte(3);
                     for byte in len.to_le_bytes().into_iter().chain(links.to_le_bytes()) {
@@ -72,7 +129,17 @@ impl VerifiedProgram {
             }
         }
         // Destinations and result types are determined by the instruction stream.
-        for &op in self.instructions() {
+        for (pc, &op) in self.instructions().iter().enumerate() {
+            if let Some(block) = self.pool_operation(pc) {
+                hash.byte(33);
+                hash.byte(block.argument as u8);
+                for byte in (block.steps.len() as u16).to_le_bytes() {
+                    hash.byte(byte);
+                }
+                for &step in &block.steps {
+                    hash.pool_step(step);
+                }
+            }
             match op {
                 Instruction::Let(_, expr) => match expr {
                     Expression::Copy(v) => {
@@ -93,6 +160,14 @@ impl VerifiedProgram {
                         hash.value(v);
                     }
                     Expression::SameRef(a, b) => hash.pair(30, a, b),
+                    Expression::Tail(i) => {
+                        hash.byte(34);
+                        hash.byte(i as u8);
+                    }
+                    Expression::Alloc(i) => {
+                        hash.byte(35);
+                        hash.byte(i as u8);
+                    }
                     Expression::Root(i) => {
                         hash.byte(31);
                         hash.byte(i as u8);
@@ -143,6 +218,11 @@ impl VerifiedProgram {
                     Expression::Less(a, b) => hash.pair(5, a, b),
                     Expression::Equal(a, b) => hash.pair(6, a, b),
                 },
+                Instruction::Free(i, v) => {
+                    hash.byte(36);
+                    hash.byte(i as u8);
+                    hash.value(v);
+                }
                 Instruction::WriteAt(reg, v) => {
                     hash.byte(26);
                     hash.byte(reg as u8);

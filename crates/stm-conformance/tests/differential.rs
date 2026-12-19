@@ -452,3 +452,8 @@ fn counterexample_includes_first_difference_and_reproduction_data() {
         bank::increment::K
     )));
 }
+
+#[path = "support/fixture.rs"]
+mod fixture;
+#[path = "oracle/pool.rs"]
+pub mod pool_oracle;

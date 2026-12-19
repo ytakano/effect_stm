@@ -928,3 +928,152 @@ fn arena_helpers_preserve_shape_provenance_effects_and_hash() {
         (3, 3)
     );
 }
+
+#[test]
+fn pool_shape_provenance_and_reserved_names() {
+    let args = "p:Pool<2,1>, q:Pool<2,1>, a:Arena<2,1>, x:Var";
+    for body in [
+        "let i=node(p,0); 1",
+        "let i=alloc(a); 1",
+        "let i=read(p.root); free(a,i); 1",
+        "free(p,0); 1",
+        "free(p,alloc(q)); 1",
+        "write(q.tail,read(p.root)); 1",
+        "write(p.root,node(a,0)); 1",
+        "write(x,alloc(p)); 1",
+        "read(p[alloc(q)].value)",
+        "read(p[alloc(p)].link[1])",
+        "read(p[alloc(p)].state)",
+        "read(p.head)",
+        "read(p[0])",
+        "let i=alloc(p); if same_ref(i,null(q)) {retry();} 1",
+        "alloc(p)",
+        "let free=0; free",
+    ] {
+        assert!(transaction(args, body).is_err(), "{body}");
+    }
+    for invalid in [
+        "Pool<0,1>",
+        "Pool<2147483648,1>",
+        "Pool<4,0>",
+        "Pool<4,3>",
+        "Ref<p>",
+    ] {
+        assert!(transaction(&format!("p:{invalid}"), "1").is_err());
+    }
+    transaction("p:Pool<2147483647,2>", "let q=alloc(p); free(p,q); 0").unwrap();
+    transaction(
+        &(0..32)
+            .map(|i| format!("p{i}:Pool<1,1>"))
+            .collect::<Vec<_>>()
+            .join(","),
+        "0",
+    )
+    .unwrap();
+    let args = (0..33)
+        .map(|i| format!("p{i}:Pool<1,1>"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(
+        transaction(&args, "0")
+            .unwrap_err()
+            .to_string()
+            .contains("too many cell arguments")
+    );
+}
+
+#[test]
+fn pool_helpers_remap_regions_and_keep_private_registers_local() {
+    let source = |actual: &str| {
+        format!(
+            "pub mod m {{
+            fn set(p:Pool<4,1>)->u32 {{
+                let q=alloc(p); write(p.tail,q); free(p,q); 1
+            }}
+            pub transaction f(a:Pool<4,1>, b:Pool<4,1>, c:Pool<4,2>, d:Arena<4,1>)->u32 {{
+                let x=set({actual}); let y=set({actual}); x+y
+            }}
+        }}"
+        )
+    };
+    let compile_at = |actual| compile(source(actual).parse().unwrap());
+    for invalid in ["c", "d"] {
+        assert!(
+            compile_at(invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("matching shape")
+        );
+    }
+    let a = compile_at("a").unwrap().transactions.remove(0).program;
+    let b = compile_at("b").unwrap().transactions.remove(0).program;
+    assert_ne!(a.program_hash(), b.program_hash());
+    assert_eq!((b.effects().reads, b.effects().writes), (2, 2));
+    assert!(b.effects().may_block);
+    assert_eq!(b.outer_registers().len(), 7);
+    assert_eq!(b.registers().len(), 19);
+    let hash = |args, body| transaction(args, body).unwrap().program_hash();
+    let base = hash("p:Pool<4,1>", "write(p.root,alloc(p));1");
+    assert_eq!(base, hash("x:Pool<4,1>", "write(x.root,alloc(x));1"));
+    assert_ne!(base, hash("p:Pool<4,1>", "write(p.tail,alloc(p));1"));
+    assert_ne!(base, hash("p:Pool<5,1>", "write(p.root,alloc(p));1"));
+    assert_ne!(base, hash("p:Pool<4,2>", "write(p.root,alloc(p));1"));
+    assert_ne!(hash("p:Pool<4,1>", "0"), hash("p:Arena<4,1>", "0"));
+}
+
+#[test]
+fn pool_expansion_limits_count_internal_steps_and_temporaries() {
+    let compile = |n| {
+        transaction(
+            "p:Pool<1,1>",
+            &format!("for i in 0..{n} {{let r=alloc(p);}} 0"),
+        )
+    };
+    assert_eq!(compile(16).unwrap().registers().len(), 64);
+    let error = compile(17).unwrap_err().to_string();
+    assert!(
+        error.contains("limit 64") && error.contains("iteration 17") && error.contains("FreeList"),
+        "{error}"
+    );
+    let prefix = "let q=null(p);";
+    let body = format!("{prefix}{} 0", "free(p,q);".repeat(32));
+    let error = transaction("p:Pool<1,1>", &body).unwrap_err().to_string();
+    assert!(
+        error.contains("limit 256") && error.contains("FreeList"),
+        "{error}"
+    );
+    let body = format!(
+        "{prefix}{}{} 0",
+        "free(p,q);".repeat(31),
+        "write(x,0);".repeat(6)
+    );
+    let p = transaction("p:Pool<1,1>,x:Var", &body).unwrap();
+    assert_eq!(p.expanded_len(), 256);
+    assert_eq!(p.longest_path(), 256);
+    assert_eq!(
+        (p.effects().read_bound(), p.effects().write_bound()),
+        (6, 7)
+    );
+}
+
+#[test]
+fn pool_decode_has_no_result_register_across_steps() {
+    let repeated_reads = |n| {
+        transaction(
+            "p:Pool<1,1>",
+            &format!("let q=alloc(p); for i in 0..{n} {{let v=read(p[q].value);}} 0"),
+        )
+    };
+    let p = repeated_reads(20).unwrap();
+    // Allocation needs four registers. Each read adds a field slot, a
+    // private live-state register and the public value read from that slot.
+    assert_eq!(
+        (p.expanded_len(), p.longest_path(), p.registers().len()),
+        (112, 112, 64)
+    );
+    let error = repeated_reads(21).unwrap_err().to_string();
+    assert!(
+        error.contains("limit 64") && error.contains("iteration 21") && error.contains("FreeList"),
+        "{error}"
+    );
+}

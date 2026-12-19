@@ -295,3 +295,6 @@ mod loop_cases;
 
 #[path = "nodes.rs"]
 mod node_cases;
+
+#[path = "pools.rs"]
+mod pool_cases;

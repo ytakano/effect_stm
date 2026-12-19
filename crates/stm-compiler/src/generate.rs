@@ -2,7 +2,9 @@
 use crate::{Module, Transaction, compile};
 use proc_macro2::{Ident, Span, TokenStream, TokenTree};
 use quote::{format_ident, quote};
-use stm_ir::{Argument, Expression, Instruction, Location, Type, Value, VerifiedProgram};
+use stm_ir::{
+    Argument, Expression, Instruction, Location, PoolPolicy, Type, Value, VerifiedProgram,
+};
 use syn::{Error, Result};
 
 /// The public macro forwards its hygienic `$crate` token before the DSL.
@@ -24,7 +26,7 @@ pub fn generated_source(module: &Module) -> TokenStream {
 
 fn emit(Module { name, transactions }: &Module, runtime: TokenStream) -> TokenStream {
     let transactions = transactions.iter().map(|Transaction { name, program }| {
-        let api = transaction(program);
+        let api = transaction(program,&runtime);
         quote! {
             pub mod #name {
                 use #runtime::{Attempt, AttemptState, Backend, Error, Fault, Policy, Report};
@@ -41,24 +43,31 @@ fn emit(Module { name, transactions }: &Module, runtime: TokenStream) -> TokenSt
     quote! {
         pub mod #name {
             // Keep the backend layout for benchmark address checks.
-            #[repr(transparent)]
-            pub struct Stm<B: #runtime::Backend, const N: #usize> {
+            #[repr(C)]
+            pub struct Stm<B: #runtime::Backend, const N: #usize, P=()> {
                 store: B::Store<{ N }>,
+                reservation:P,
             }
 
             pub struct TVar<'s, B: #runtime::Backend, const N: #usize> {
-                owner: &'s Stm<B, { N }>,
+                owner: &'s B::Store<{ N }>,
                 slot: #usize,
             }
 
             pub struct TArray<'s, B: #runtime::Backend, const N: #usize, const L: #u32> {
-                owner: &'s Stm<B, { N }>,
+                owner: &'s B::Store<{ N }>,
                 slot: #usize,
             }
 
             pub struct TArena<'s,B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32> {
-                owner: &'s Stm<B,{N}>,
+                owner: &'s B::Store<{ N }>,
                 slot:#usize,
+            }
+
+            pub struct TPool<'s,B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,P> {
+                owner:&'s Stm<B,{N},P>,
+                slot:#usize,
+                worker:#usize,
             }
 
             pub struct Context<B: #runtime::Backend, const R: #usize, const W: #usize> {
@@ -67,23 +76,47 @@ fn emit(Module { name, transactions }: &Module, runtime: TokenStream) -> TokenSt
 
             impl<B: #runtime::Backend, const N: #usize> Stm<B, { N }> {
                 pub fn new(initial: [#u32; N]) -> Self {
-                    Self { store: B::init(initial) }
+                    Self { store: B::init(initial),reservation:() }
                 }
 
-                pub fn tvar(&self, slot: #usize) -> #result<TVar<'_, B, { N }>, #runtime::Error> {
-                    if slot >= N {
+                pub fn with_pool<const L:#u32,const D:#u32,M:#runtime::PoolPolicy>(base:#usize)
+                    ->#result<Stm<B,{N},#runtime::Pool<{L},{D},M>>,#runtime::Error>
+                {
+                    let mut initial=[0u32;N];
+                    let reservation=#runtime::Pool::<{L},{D},M>::initialize(&mut initial,base)?;
+                    #result::Ok(Stm{store:B::init(initial),reservation})
+                }
+            }
+
+            impl<B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,M:#runtime::PoolPolicy>
+                Stm<B,{N},#runtime::Pool<{L},{D},M>>
+            {
+                pub fn pool_for_worker(&self,worker:#usize)
+                    ->#result<TPool<'_,B,{N},{L},{D},#runtime::Pool<{L},{D},M>>,#runtime::Error>
+                {
+                    #result::Ok(TPool{owner:self,slot:self.reservation.base(),worker})
+                }
+            }
+
+            impl<B:#runtime::Backend,const N:#usize,P:#runtime::Reservation> Stm<B,{N},P> {
+                fn check_region(&self,base:#usize,len:#usize)->#result<(),#runtime::Error> {
+                    let end=base.checked_add(len).ok_or(#runtime::Error::OutOfBounds)?;
+                    if len==0 || end>N || #runtime::Reservation::overlaps(&self.reservation,base,end) {
                         return #result::Err(#runtime::Error::OutOfBounds);
                     }
-                    #result::Ok(TVar { owner: self, slot })
+                    #result::Ok(())
                 }
 
-                pub fn array<const L: #u32>(&self, base: #usize) -> #result<TArray<'_, B, { N }, { L }>, #runtime::Error> {
+                pub fn tvar(&self, slot: #usize) -> #result<TVar<'_,B,{N}>, #runtime::Error> {
+                    self.check_region(slot,1)?;
+                    #result::Ok(TVar { owner: &self.store, slot })
+                }
+
+                pub fn array<const L: #u32>(&self, base: #usize) -> #result<TArray<'_,B,{N},{L}>, #runtime::Error> {
                     let len = <#usize as #runtime::__core::convert::TryFrom<#u32>>::try_from(L)
                         .map_err(|_| #runtime::Error::OutOfBounds)?;
-                    if len == 0 || base.checked_add(len).ok_or(#runtime::Error::OutOfBounds)? > N {
-                        return #result::Err(#runtime::Error::OutOfBounds);
-                    }
-                    #result::Ok(TArray { owner:self, slot:base })
+                    self.check_region(base,len)?;
+                    #result::Ok(TArray { owner: &self.store, slot:base })
                 }
 
                 pub fn arena<const L:#u32,const D:#u32>(&self,base:#usize)
@@ -96,8 +129,8 @@ fn emit(Module { name, transactions }: &Module, runtime: TokenStream) -> TokenSt
                     let stride=<#usize as #runtime::__core::convert::TryFrom<#u32>>::try_from(D)
                         .map_err(|_|invalid)?.checked_add(1).ok_or(invalid)?;
                     let size=len.checked_mul(stride).ok_or(invalid)?.checked_add(1).ok_or(invalid)?;
-                    if base.checked_add(size).ok_or(invalid)? > N {return #result::Err(invalid);}
-                    #result::Ok(TArena{owner:self,slot:base})
+                    self.check_region(base,size)?;
+                    #result::Ok(TArena{owner: &self.store,slot:base})
                 }
 
                 pub fn into_values(self) -> [#u32; N] {
@@ -134,7 +167,36 @@ fn register(i: usize) -> Ident {
     format_ident!("_reg{i}")
 }
 
-fn transaction(program: &VerifiedProgram) -> TokenStream {
+fn transaction(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream {
+    let pool = program.arguments().iter().find_map(|arg| match arg {
+        Argument::Pool(l, d) => Some((*l, *d)),
+        _ => None,
+    });
+    let policy = match program.pool_policy() {
+        PoolPolicy::FreeList => quote!(#runtime::FreeList),
+    };
+    // Only pool calls need their concrete reservation type. Ordinary calls
+    // borrow the backend store, preserving bind::<B, N> and Call<'s, B, N>.
+    let (param, reservation, specialization, owner, borrow, begin) =
+        if let Some((len, links)) = pool {
+            (
+                quote!(, P),
+                quote!(P),
+                quote!(, #runtime::Pool<#len, #links, #policy>),
+                quote!(super::Stm<B, { N }, P>),
+                quote!(db),
+                quote!(self.db.begin(cx)),
+            )
+        } else {
+            (
+                quote!(),
+                quote!(impl #runtime::Reservation),
+                quote!(),
+                quote!(B::Store<{ N }>),
+                quote!(&db.store),
+                quote!(B::begin::<{ N }, { R }, { W }>(self.db, &mut cx.scratch)),
+            )
+        };
     let k = program.longest_path() as u32;
     let reads = program.effects().read_bound();
     let writes = program.effects().write_bound();
@@ -146,17 +208,28 @@ fn transaction(program: &VerifiedProgram) -> TokenStream {
     for (i, kind) in program.arguments().iter().enumerate() {
         let arg = argument(i);
         match kind {
-            Argument::Cell | Argument::Array(_) | Argument::Arena(..) => {
+            Argument::Cell | Argument::Array(_) | Argument::Arena(..) | Argument::Pool(..) => {
                 fields.extend(quote!(#arg: primitive::usize,));
-                if let Argument::Arena(len, links) = kind {
+                if let Argument::Pool(len, links) = kind {
+                    let worker = format_ident!("_worker{i}");
+                    fields.extend(quote!(#worker:primitive::usize,));
+                    params.extend(quote!(#arg:super::TPool<'s,B,{N},#len,#links,P>,));
+                    bindings.extend(quote!(#worker:#arg.worker,));
+                } else if let Argument::Arena(len, links) = kind {
                     params.extend(quote!(#arg: super::TArena<'s,B,{N},#len,#links>,));
                 } else if let Argument::Array(len) = kind {
                     params.extend(quote!(#arg: super::TArray<'s,B,{N},#len>,));
                 } else {
-                    params.extend(quote!(#arg: super::TVar<'s, B, { N }>,));
+                    params.extend(quote!(#arg: super::TVar<'s,B,{N}>,));
                 }
+                let identity = if matches!(kind, Argument::Pool(..)) {
+                    quote!(db)
+                } else {
+                    // The SPI requires the store to have nonzero size.
+                    quote!(&db.store)
+                };
                 checks.extend(quote! {
-                    if !ptr::eq(db, #arg.owner) {
+                    if !ptr::eq(#identity, #arg.owner) {
                         return Err(Error::ForeignStore);
                     }
                 });
@@ -181,20 +254,28 @@ fn transaction(program: &VerifiedProgram) -> TokenStream {
         pub const WRITE_BOUND: primitive::u32 = #writes;
         pub const PROGRAM_HASH: primitive::u64 = #hash;
 
-        pub struct Call<'s, B: Backend, const N: primitive::usize> {
-            db: &'s super::Stm<B, { N }>,
+        pub struct Bounds<M>(#runtime::__core::marker::PhantomData<M>);
+        impl Bounds<#policy> {
+            pub const K:primitive::u32=#k;
+            pub const READ_BOUND:primitive::u32=#reads;
+            pub const WRITE_BOUND:primitive::u32=#writes;
+            pub const PROGRAM_HASH:primitive::u64=#hash;
+        }
+
+        pub struct Call<'s, B: Backend, const N: primitive::usize #param> {
+            db: &'s #owner,
             #fields
         }
 
         #bind_lint
-        pub fn bind<'s, B: Backend, const N: primitive::usize>(
-            db: &'s super::Stm<B, { N }>, #params
-        ) -> Result<Call<'s, B, { N }>, Error> {
+        pub fn bind<'s, B: Backend, const N: primitive::usize #param>(
+            db: &'s super::Stm<B, { N }, #reservation>, #params
+        ) -> Result<Call<'s, B, { N } #param>, Error> {
             #checks
-            Ok(Call { db, #bindings })
+            Ok(Call { db: #borrow, #bindings })
         }
 
-        impl<B: Backend, const N: primitive::usize> Call<'_, B, { N }> {
+        impl<B: Backend, const N: primitive::usize> Call<'_, B, { N } #specialization> {
             pub fn run<const R: primitive::usize, const W: primitive::usize>(
                 self, cx: &mut super::Context<B, { R }, { W }>, policy: Policy,
             ) -> Report<primitive::u32> {
@@ -210,7 +291,7 @@ fn transaction(program: &VerifiedProgram) -> TokenStream {
             ) -> Report<primitive::u32> {
                 let mut state = policy.start();
                 loop {
-                    let outcome = match self.db.begin(cx) {
+                    let outcome = match #begin {
                         Err(fault) => Err(fault),
                         Ok(mut tx) => match self.body::<{ METERED }>(&mut tx, &mut state) {
                             Ok(value) => Attempt::commit(tx).map(|()| value),
@@ -285,6 +366,11 @@ fn expression(program: &VerifiedProgram, expr: Expression) -> TokenStream {
         Expression::SameRef(a, b) => {
             let (a, b) = (value(a), value(b));
             quote!(#a == #b)
+        }
+        Expression::Alloc(_) => unreachable!("verified pool expansion"),
+        Expression::Tail(i) => {
+            let arg = argument(i);
+            quote!(self.#arg.checked_add(1).ok_or(Fault::OutOfBounds)?)
         }
         Expression::Root(i) => {
             let arg = argument(i);
@@ -404,6 +490,10 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             }
             code = parent;
         }
+        if let Some(block) = program.pool_operation(pc) {
+            code.extend(pool::emit(program, op, block));
+            continue;
+        }
         code.extend(quote!(if METERED {
             state.charge()?;
         }));
@@ -425,6 +515,7 @@ fn body(program: &VerifiedProgram) -> TokenStream {
                 let expr = expression(program, expr);
                 code.extend(quote!(let #reg: #ty = #expr;));
             }
+            Instruction::Free(..) => unreachable!("verified pool expansion"),
             Instruction::WriteAt(r, v) => {
                 let (reg, v) = (register(r), value(v));
                 code.extend(quote!(Attempt::write(_tx,#reg,#v)?;));
@@ -461,3 +552,5 @@ fn body(program: &VerifiedProgram) -> TokenStream {
     }
     code
 }
+
+mod pool;

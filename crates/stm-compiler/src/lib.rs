@@ -7,10 +7,9 @@ pub use generate::{expand, generated_source};
 
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
-use stm_ir::Type;
 use stm_ir::{
-    Argument, Expression, Instruction, Location, MAX_CELLS, MAX_INSTRUCTIONS, MAX_REGISTERS,
-    MAX_SCALARS, Program, Value, VerifiedProgram,
+    Argument, ExpansionLimits, Expression, Instruction, Location, MAX_CELLS, MAX_INSTRUCTIONS,
+    MAX_REGISTERS, MAX_SCALARS, PoolPolicy, Program, Type, Value, VerifiedProgram,
 };
 use syn::{
     Error, Ident, Result, Token, braced, parenthesized,
@@ -38,6 +37,11 @@ pub struct Transaction {
 /// The limit of 256 groups includes the module and transaction braces, leaving
 /// room for 253 nested branches and a call in a full 256-instruction program.
 pub fn compile(tokens: TokenStream) -> Result<Module> {
+    compile_for(tokens, PoolPolicy::FreeList)
+}
+
+/// Build the policy-specific program used for differential checks.
+pub fn compile_for(tokens: TokenStream, policy: PoolPolicy) -> Result<Module> {
     let mut stack = vec![tokens.clone().into_iter()];
     while let Some(iter) = stack.last_mut() {
         match iter.next() {
@@ -58,7 +62,7 @@ pub fn compile(tokens: TokenStream) -> Result<Module> {
             }
         }
     }
-    parse_module.parse2(tokens)
+    (|input: ParseStream| parse_module(input, policy)).parse2(tokens)
 }
 
 // Read the original token once with bounded arithmetic. Parsing a wide
@@ -94,7 +98,9 @@ fn name(input: ParseStream) -> Result<Ident> {
 fn builtin(id: &Ident) -> bool {
     matches!(
         id.to_string().as_str(),
-        "node"
+        "alloc"
+            | "free"
+            | "node"
             | "null"
             | "is_null"
             | "same_ref"
@@ -143,7 +149,7 @@ fn dependencies(tokens: TokenStream) -> Vec<Ident> {
     calls
 }
 
-fn parse_module(input: ParseStream) -> Result<Module> {
+fn parse_module(input: ParseStream, policy: PoolPolicy) -> Result<Module> {
     input.parse::<Token![pub]>()?;
     input.parse::<Token![mod]>()?;
     let module = name(input)?;
@@ -163,7 +169,7 @@ fn parse_module(input: ParseStream) -> Result<Module> {
         let id = name(&body)?;
         if matches!(
             id.to_string().as_str(),
-            "Stm" | "Context" | "TVar" | "TArray" | "TArena"
+            "Stm" | "Context" | "TVar" | "TArray" | "TArena" | "TPool"
         ) || builtin(&id)
             || !names.insert(id.clone())
         {
@@ -219,7 +225,7 @@ fn parse_module(input: ParseStream) -> Result<Module> {
     let mut programs = HashMap::new();
     while let Some(i) = ready.pop() {
         let def = &helpers[i];
-        let program = def.lower(&programs, &indices)?;
+        let program = def.lower(&programs, &indices, policy)?;
         programs.insert(def.name.clone(), program);
         for &caller in &callers[i] {
             pending[caller] -= 1;
@@ -237,7 +243,7 @@ fn parse_module(input: ParseStream) -> Result<Module> {
     let transactions = transactions
         .into_iter()
         .map(|def| {
-            let program = def.lower(&programs, &indices)?.program;
+            let program = def.lower(&programs, &indices, policy)?.program;
             Ok(Transaction {
                 name: def.name,
                 program,
@@ -259,11 +265,18 @@ struct Lowered {
 type Helpers = HashMap<Ident, Lowered>;
 
 impl Definition {
-    fn lower(&self, helpers: &Helpers, indices: &HashMap<Ident, usize>) -> Result<Lowered> {
+    fn lower(
+        &self,
+        helpers: &Helpers,
+        indices: &HashMap<Ident, usize>,
+        policy: PoolPolicy,
+    ) -> Result<Lowered> {
         let builder = Builder {
             helpers,
             indices,
+            policy,
             program: Program::default(),
+            limits: None,
             names: Vec::new(),
             spans: Vec::new(),
             types: Vec::new(),
@@ -281,13 +294,14 @@ enum Binding {
     Cell(usize),
     Array(usize, u32),
     Arena(usize, u32, u32),
+    Pool(usize, u32, u32),
     Value(Value),
 }
 
 impl Binding {
     fn region(self) -> usize {
         match self {
-            Self::Cell(i) | Self::Array(i, _) | Self::Arena(i, _, _) => i,
+            Self::Cell(i) | Self::Array(i, _) | Self::Arena(i, _, _) | Self::Pool(i, _, _) => i,
             Self::Value(_) => unreachable!("verified region argument"),
         }
     }
@@ -295,10 +309,12 @@ impl Binding {
 
 struct Builder<'a> {
     helpers: &'a Helpers,
+    policy: PoolPolicy,
     indices: &'a HashMap<Ident, usize>,
     call_depth: usize,
     diverging_result: Option<usize>,
     program: Program,
+    limits: Option<ExpansionLimits>,
     spans: Vec<(Span, Option<u32>)>,
     names: Vec<(Ident, Binding)>,
     types: Vec<Type>,
@@ -338,14 +354,25 @@ impl Builder<'_> {
         let id = name(input)?;
         match self.resolve(&id)? {
             Binding::Cell(i) => Ok(Location::Cell(i)),
-            Binding::Arena(i, _, links) => {
+            Binding::Arena(i, _, links) | Binding::Pool(i, _, links) => {
+                let is_pool = matches!(self.program.arguments[i], Argument::Pool(..));
                 let (span, expr) = if input.peek(Token![.]) {
                     input.parse::<Token![.]>()?;
                     let field = name(input)?;
-                    if field != "root" {
-                        return Err(Error::new(field.span(), "expected root"));
+                    if field == "root" {
+                        (field.span(), Expression::Root(i))
+                    } else if is_pool && field == "tail" {
+                        (field.span(), Expression::Tail(i))
+                    } else {
+                        return Err(Error::new(
+                            field.span(),
+                            if is_pool {
+                                "expected root or tail"
+                            } else {
+                                "expected root"
+                            },
+                        ));
                     }
-                    (field.span(), Expression::Root(i))
                 } else {
                     let index;
                     let brackets = syn::bracketed!(index in input);
@@ -364,7 +391,14 @@ impl Builder<'_> {
                         let j = integer(&token.to_string())
                             .filter(|&n| n < links)
                             .ok_or_else(|| {
-                                Error::new(token.span(), "link index outside arena shape")
+                                Error::new(
+                                    token.span(),
+                                    if is_pool {
+                                        "link index outside pool shape"
+                                    } else {
+                                        "link index outside arena shape"
+                                    },
+                                )
                             })?;
                         if !args.is_empty() {
                             return Err(args.error("expected literal link index"));
@@ -408,18 +442,25 @@ impl Builder<'_> {
             args.parse::<Token![:]>()?;
             let ty: Ident = args.parse()?;
             let i = self.program.arguments.len();
-            let (kind, binding) = if ty == "Var" || ty == "Array" || ty == "Arena" {
+            let (kind, binding) = if ty == "Var" || ty == "Array" || ty == "Arena" || ty == "Pool" {
                 if cells == MAX_CELLS {
                     return Err(Error::new(id.span(), "too many cell arguments"));
                 }
                 cells += 1;
-                if ty == "Arena" {
+                if ty == "Arena" || ty == "Pool" {
                     args.parse::<Token![<]>()?;
                     let token: Literal = args.parse()?;
                     let len = integer(&token.to_string())
-                        .filter(|&n| n > 0)
+                        .filter(|&n| n > 0 && (ty == "Arena" || n <= 0x7fff_ffff))
                         .ok_or_else(|| {
-                            Error::new(token.span(), "expected positive u32 arena length")
+                            Error::new(
+                                token.span(),
+                                if ty == "Pool" {
+                                    "expected pool length in 1..=2147483647"
+                                } else {
+                                    "expected positive u32 arena length"
+                                },
+                            )
                         })?;
                     args.parse::<Token![,]>()?;
                     let token: Literal = args.parse()?;
@@ -427,7 +468,11 @@ impl Builder<'_> {
                         .filter(|&n| matches!(n, 1 | 2))
                         .ok_or_else(|| Error::new(token.span(), "expected 1 or 2 links"))?;
                     args.parse::<Token![>]>()?;
-                    (Argument::Arena(len, links), Binding::Arena(i, len, links))
+                    if ty == "Pool" {
+                        (Argument::Pool(len, links), Binding::Pool(i, len, links))
+                    } else {
+                        (Argument::Arena(len, links), Binding::Arena(i, len, links))
+                    }
                 } else if ty == "Array" {
                     args.parse::<Token![<]>()?;
                     let token: Literal = args.parse()?;
@@ -448,9 +493,15 @@ impl Builder<'_> {
                 scalars += 1;
                 (Argument::Scalar, Binding::Value(Value::Scalar(i)))
             } else {
-                return Err(Error::new(ty.span(), "expected u32, Var, Array or Arena"));
+                return Err(Error::new(
+                    ty.span(),
+                    "expected u32, Var, Array, Arena or Pool",
+                ));
             };
             self.bind(id, binding)?;
+            if matches!(kind, Argument::Pool(..)) {
+                self.limits = Some(ExpansionLimits::default());
+            }
             self.program.arguments.push(kind);
             if !args.is_empty() {
                 args.parse::<Token![,]>()?;
@@ -464,15 +515,22 @@ impl Builder<'_> {
         let body;
         let braces = braced!(body in input);
         self.block(&body, true, None)?;
-        let program = self.program.verify().map_err(|error| {
+        let policy = self.policy_suffix();
+        let program = self.program.verify_for(self.policy).map_err(|error| {
             let (span, iteration) = error
                 .pc
                 .map_or((braces.span.close(), None), |pc| self.spans[pc]);
             let context = iteration.map_or_else(String::new, |n| format!(" in iteration {n}"));
-            Error::new(
-                span,
-                format!("invalid transaction{context}: {:?}", error.reason),
-            )
+            let message = match error.reason {
+                stm_ir::Error::TooManyInstructions => {
+                    format!("too many instructions (limit {MAX_INSTRUCTIONS}){context}{policy}")
+                }
+                stm_ir::Error::TooManyRegisters => {
+                    format!("too many registers (limit {MAX_REGISTERS}){context}{policy}")
+                }
+                _ => format!("invalid transaction{context}: {:?}", error.reason),
+            };
+            Error::new(span, message)
         })?;
         Ok(Lowered {
             program,
@@ -481,18 +539,43 @@ impl Builder<'_> {
         })
     }
 
+    fn policy_suffix(&self) -> String {
+        if self.limits.is_some() {
+            format!(" for {:?}", self.policy)
+        } else {
+            String::new()
+        }
+    }
+
     fn limit_error(&self, span: Span, resource: &str, limit: usize) -> Error {
         let context = match self.iteration {
             Some(n) => format!(" (limit {limit}) in iteration {n}"),
             None if self.contains_loop => format!(" (limit {limit}) after loop expansion"),
+            None if self.limits.is_some() => format!(" (limit {limit})"),
             None => String::new(),
         };
-        Error::new(span, format!("too many {resource}{context}"))
+        Error::new(
+            span,
+            format!("too many {resource}{context}{}", self.policy_suffix()),
+        )
     }
 
     fn emit(&mut self, span: Span, op: Instruction) -> Result<()> {
         if self.program.instructions.len() == MAX_INSTRUCTIONS {
             return Err(self.limit_error(span, "instructions", MAX_INSTRUCTIONS));
+        }
+        if let Some(limits) = &mut self.limits
+            && let Err(reason) = limits.charge(&self.program.arguments, self.policy, op)
+        {
+            return Err(match reason {
+                stm_ir::Error::TooManyInstructions => {
+                    self.limit_error(span, "instructions", MAX_INSTRUCTIONS)
+                }
+                stm_ir::Error::TooManyRegisters => {
+                    self.limit_error(span, "registers", MAX_REGISTERS)
+                }
+                _ => Error::new(span, format!("invalid transaction: {reason:?}")),
+            });
         }
         self.spans.push((span, self.iteration));
         self.program.instructions.push(op);
@@ -507,8 +590,10 @@ impl Builder<'_> {
         self.emit(span, Instruction::Let(dst, expr))?;
         self.types.push(match expr {
             Expression::Copy(v) | Expression::Not(v) => self.value_type(v),
-            Expression::Null(i) | Expression::Node(i, _) => Type::Ref(i),
-            Expression::Root(i) | Expression::Field(i, _, Some(_)) => Type::RefSlot(i),
+            Expression::Alloc(i) | Expression::Null(i) | Expression::Node(i, _) => Type::Ref(i),
+            Expression::Root(i) | Expression::Tail(i) | Expression::Field(i, _, Some(_)) => {
+                Type::RefSlot(i)
+            }
             Expression::Resolve(i, _) | Expression::Field(i, _, None) => Type::Slot(i),
             Expression::ReadAt(r) => match self.types[r] {
                 Type::RefSlot(i) => Type::Ref(i),
@@ -641,7 +726,7 @@ impl Builder<'_> {
             } else if input.peek(Ident)
                 && matches!(
                     input.fork().parse::<Ident>()?.to_string().as_str(),
-                    "write" | "abort" | "retry" | "check"
+                    "write" | "abort" | "retry" | "check" | "free"
                 )
             {
                 let op: Ident = input.parse()?;
@@ -655,6 +740,13 @@ impl Builder<'_> {
                         Location::Cell(i) => Instruction::Write(i, rhs),
                         Location::Slot(reg) => Instruction::WriteAt(reg, rhs),
                     }
+                } else if op == "free" {
+                    let id = name(&args)?;
+                    let Binding::Pool(i, _, _) = self.resolve(&id)? else {
+                        return Err(Error::new(id.span(), "expected pool argument"));
+                    };
+                    args.parse::<Token![,]>()?;
+                    Instruction::Free(i, self.expression(&args)?)
                 } else if op == "abort" {
                     Instruction::Abort(self.expression(&args)?)
                 } else if op == "check" {
@@ -780,6 +872,13 @@ impl Builder<'_> {
             }
             bindings.push(match kind {
                 Argument::Cell => Binding::Cell(self.cell(&args)?),
+                Argument::Pool(len, links) => {
+                    let id = name(&args)?;
+                    match self.resolve(&id)? {
+                        actual @ Binding::Pool(_, n, d) if n == len && d == links => actual,
+                        _ => return Err(Error::new(id.span(), "expected pool of matching shape")),
+                    }
+                }
                 Argument::Arena(len, links) => {
                     let id = name(&args)?;
                     match self.resolve(&id)? {
@@ -845,7 +944,7 @@ impl Builder<'_> {
         self.iteration = caller_iteration;
         self.types.push(Type::U32);
         self.types
-            .extend(helper.registers().iter().map(|&ty| match ty {
+            .extend(helper.outer_registers().iter().map(|&ty| match ty {
                 Type::Slot(i) => Type::Slot(bindings[i].region()),
                 Type::Ref(i) => Type::Ref(bindings[i].region()),
                 Type::RefSlot(i) => Type::RefSlot(bindings[i].region()),
@@ -873,14 +972,22 @@ impl Builder<'_> {
         let id = name(input)?;
         if matches!(
             id.to_string().as_str(),
-            "node" | "null" | "same_ref" | "is_null"
+            "node" | "null" | "same_ref" | "is_null" | "alloc"
         ) {
             let args;
             parenthesized!(args in input);
-            let expr = if id == "node" || id == "null" {
+            let expr = if id == "alloc" {
                 let arg = name(&args)?;
-                let Binding::Arena(i, _, _) = self.resolve(&arg)? else {
-                    return Err(Error::new(arg.span(), "expected arena argument"));
+                let Binding::Pool(i, _, _) = self.resolve(&arg)? else {
+                    return Err(Error::new(arg.span(), "expected pool argument"));
+                };
+                Expression::Alloc(i)
+            } else if id == "node" || id == "null" {
+                let arg = name(&args)?;
+                let i = match self.resolve(&arg)? {
+                    Binding::Arena(i, _, _) => i,
+                    Binding::Pool(i, _, _) if id == "null" => i,
+                    _ => return Err(Error::new(arg.span(), "expected arena argument")),
                 };
                 if id == "null" {
                     Expression::Null(i)
@@ -1001,6 +1108,8 @@ fn substitute(op: Instruction, args: &[Binding], pc: usize, reg: usize) -> Instr
                 Null(i) => Null(cell(i)),
                 Node(i, v) => Node(cell(i), val(v)),
                 Root(i) => Root(cell(i)),
+                Tail(i) => Tail(cell(i)),
+                Alloc(i) => Alloc(cell(i)),
                 Field(i, r, j) => Field(cell(i), val(r), j),
                 SameRef(a, b) => SameRef(val(a), val(b)),
                 IsNull(v) => IsNull(val(v)),
@@ -1026,6 +1135,7 @@ fn substitute(op: Instruction, args: &[Binding], pc: usize, reg: usize) -> Instr
                 Less(a, b) => Less(val(a), val(b)),
             },
         ),
+        Free(i, v) => Free(cell(i), val(v)),
         Write(i, v) => Write(cell(i), val(v)),
         WriteAt(r, v) => WriteAt(reg + r, val(v)),
         If { condition, end } => If {

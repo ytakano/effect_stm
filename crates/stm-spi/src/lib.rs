@@ -34,6 +34,10 @@ pub enum Fault {
     Budget,
     /// A new version cannot be issued without wrapping.
     VersionExhausted,
+    /// A malformed, stale or disallowed null pool reference.
+    InvalidRef,
+    /// The selected free node has no unused generation.
+    GenerationExhausted,
     /// The requested slot is outside the store.
     OutOfBounds,
 }

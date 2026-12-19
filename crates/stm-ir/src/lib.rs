@@ -2,6 +2,8 @@
 //! Arguments retain declaration order, including when cell and scalar inputs mix.
 #![forbid(unsafe_code)]
 mod hash;
+mod pool;
+pub use pool::{ExpansionLimits, PoolOperation, PoolPolicy, PoolStep};
 
 pub const MAX_INSTRUCTIONS: usize = 256;
 pub const MAX_REGISTERS: usize = 64;
@@ -13,6 +15,7 @@ pub enum Argument {
     Cell,
     Array(u32),
     Arena(u32, u32),
+    Pool(u32, u32),
     Scalar,
 }
 
@@ -20,7 +23,7 @@ pub enum Argument {
 pub enum Type {
     U32,
     Bool,
-    /// Relative reference encoded as null or a one-based index.
+    /// Null or a one-based node number, with generation bits for a pool.
     Ref(usize),
     /// Absolute slot of a root or link storing a reference to this argument.
     RefSlot(usize),
@@ -52,6 +55,8 @@ pub enum Expression {
     IsNull(Value),
     SameRef(Value, Value),
     Root(usize),
+    Tail(usize),
+    Alloc(usize),
     /// Resolve a value (None) or a literal link (Some) through a checked reference.
     Field(usize, Value, Option<u32>),
     ReadAt(usize),
@@ -78,6 +83,7 @@ pub enum Instruction {
     Let(usize, Expression),
     Write(usize, Value),
     WriteAt(usize, Value),
+    Free(usize, Value),
     /// Execute the following block only on true. The target is its exclusive end.
     If {
         condition: Value,
@@ -144,17 +150,36 @@ pub struct VerifiedProgram {
     registers: Vec<Type>,
     longest_path: usize,
     effects: Effects,
+    policy: PoolPolicy,
+    operations: Vec<Option<PoolOperation>>,
+    expanded_len: usize,
+    public_registers: usize,
 }
 
 impl VerifiedProgram {
     pub fn arguments(&self) -> &[Argument] {
         &self.program.arguments
     }
+    /// Outer instructions. If `pool_operation(pc)` is present, execute that
+    /// block in place of the instruction at `pc`, charging its steps separately.
     pub fn instructions(&self) -> &[Instruction] {
         &self.program.instructions
     }
     pub fn registers(&self) -> &[Type] {
         &self.registers
+    }
+    /// Registers addressable by the outer program, excluding block-private temporaries.
+    pub fn outer_registers(&self) -> &[Type] {
+        &self.registers[..self.public_registers]
+    }
+    pub fn expanded_len(&self) -> usize {
+        self.expanded_len
+    }
+    pub fn pool_policy(&self) -> PoolPolicy {
+        self.policy
+    }
+    pub fn pool_operation(&self, pc: usize) -> Option<&PoolOperation> {
+        self.operations.get(pc)?.as_ref()
     }
     pub fn longest_path(&self) -> usize {
         self.longest_path
@@ -202,13 +227,17 @@ fn merge(entry: &mut Option<Path>, incoming: Path) {
 
 impl Program {
     pub fn verify(self) -> Result<VerifiedProgram, VerificationError> {
+        self.verify_for(PoolPolicy::FreeList)
+    }
+
+    pub fn verify_for(self, policy: PoolPolicy) -> Result<VerifiedProgram, VerificationError> {
         let fail = |reason| VerificationError { pc: None, reason };
         let mut cells = 0;
         let mut scalars = 0;
         for argument in &self.arguments {
             match argument {
-                Argument::Arena(1.., 1 | 2) => cells += 1,
-                Argument::Arena(..) | Argument::Array(0) => {
+                Argument::Arena(1.., 1 | 2) | Argument::Pool(1..=0x7fff_ffff, 1 | 2) => cells += 1,
+                Argument::Arena(..) | Argument::Pool(..) | Argument::Array(0) => {
                     return Err(fail(Error::InvalidArgument));
                 }
                 Argument::Cell | Argument::Array(_) => cells += 1,
@@ -227,6 +256,11 @@ impl Program {
         }
 
         let mut registers = Vec::new();
+        let mut operations = Vec::new();
+        let mut expanded_len = 0;
+        let mut temporaries = 0;
+        // A pool field slot remembers its defining reference for revalidation.
+        let mut fields = [None; MAX_REGISTERS];
         let mut effects = Effects::default();
         let mut reads = vec![0u32; self.arguments.len()];
         let mut writes = vec![0u32; self.arguments.len()];
@@ -252,6 +286,15 @@ impl Program {
             }
             let mut path = entries[pc].ok_or_else(|| at(Error::Unreachable))?;
             path.length += 1;
+            expanded_len += 1;
+            if expanded_len > MAX_INSTRUCTIONS {
+                return Err(at(Error::TooManyInstructions));
+            }
+            let mut expansion = None;
+            let pool = |i: usize| match self.arguments.get(i) {
+                Some(Argument::Pool(_, links)) => Ok(*links),
+                _ => Err(at(Error::InvalidArgument)),
+            };
             let argument = |index: usize, expected| {
                 if self.arguments.get(index) == Some(&expected) {
                     Ok(())
@@ -277,8 +320,8 @@ impl Program {
                     Err(at(Error::TypeMismatch))
                 }
             };
-            let arena = |i: usize| match self.arguments.get(i) {
-                Some(Argument::Arena(_, links)) => Ok(*links),
+            let region = |i: usize| match self.arguments.get(i) {
+                Some(Argument::Arena(_, links) | Argument::Pool(_, links)) => Ok(*links),
                 _ => Err(at(Error::InvalidArgument)),
             };
             let slot_origin = |reg| match ty(Value::Register(reg))? {
@@ -300,8 +343,11 @@ impl Program {
                     }
                     let result = match expr {
                         Expression::Null(i) | Expression::Node(i, _) => {
-                            arena(i)?;
+                            region(i)?;
                             if let Expression::Node(_, index) = expr {
+                                if pool(i).is_ok() {
+                                    return Err(at(Error::InvalidArgument));
+                                }
                                 expect(index, Type::U32)?;
                             }
                             Type::Ref(i)
@@ -316,11 +362,24 @@ impl Program {
                             Type::Bool
                         }
                         Expression::Root(i) => {
-                            arena(i)?;
+                            region(i)?;
                             Type::RefSlot(i)
                         }
+                        Expression::Tail(i) => {
+                            pool(i)?;
+                            Type::RefSlot(i)
+                        }
+                        Expression::Alloc(i) => {
+                            expansion = Some(PoolOperation::allocate(i, pool(i)?, policy));
+                            effects.may_block = true;
+                            Type::Ref(i)
+                        }
                         Expression::Field(i, r, link) => {
-                            let links = arena(i)?;
+                            let links = region(i)?;
+                            if pool(i).is_ok() {
+                                fields[dst] = Some((pc, r));
+                                expansion = Some(PoolOperation::resolve(i, r));
+                            }
                             expect(r, Type::Ref(i))?;
                             match link {
                                 Some(j) if j >= links => return Err(at(Error::InvalidArgument)),
@@ -346,8 +405,17 @@ impl Program {
                         }
                         Expression::ReadAt(reg) => {
                             let (i, stored) = slot_origin(reg)?;
-                            reads[i] += 1;
-                            effects.reads |= 1 << i;
+                            // A field read must immediately follow its resolution.
+                            // A forged reuse could otherwise follow a free.
+                            if fields[reg].is_some_and(|(resolved, _)| resolved + 1 != pc) {
+                                return Err(at(Error::InvalidRegister));
+                            }
+                            if pool(i).is_ok() && matches!(stored, Type::Ref(_)) {
+                                expansion = Some(PoolOperation::read(i, dst));
+                            } else {
+                                reads[i] += 1;
+                                effects.reads |= 1 << i;
+                            }
                             stored
                         }
                         Expression::SameAt(a, b) => {
@@ -392,8 +460,21 @@ impl Program {
                 Instruction::WriteAt(reg, v) => {
                     let (i, stored) = slot_origin(reg)?;
                     expect(v, stored)?;
-                    writes[i] += 1;
-                    effects.writes |= 1 << i;
+                    if pool(i).is_ok() {
+                        expansion = Some(PoolOperation::write(
+                            i,
+                            fields[reg].map(|(_, r)| r),
+                            matches!(stored, Type::Ref(_)).then_some(v),
+                        ));
+                    } else {
+                        writes[i] += 1;
+                        effects.writes |= 1 << i;
+                    }
+                }
+                Instruction::Free(i, r) => {
+                    pool(i)?;
+                    expect(r, Type::Ref(i))?;
+                    expansion = Some(PoolOperation::free(i, r, policy));
                 }
                 Instruction::Write(i, v) => {
                     argument(i, Argument::Cell)?;
@@ -454,6 +535,32 @@ impl Program {
                     continue;
                 }
             }
+            if let Some(op) = expansion {
+                let delta = op.steps.len() - 1;
+                expanded_len += delta;
+                path.length += delta;
+                if expanded_len > MAX_INSTRUCTIONS {
+                    return Err(at(Error::TooManyInstructions));
+                }
+                let (r, w, t) = op.counts();
+                let i = op.argument;
+                reads[i] += r;
+                writes[i] += w;
+                if r > 0 {
+                    effects.reads |= 1 << i;
+                }
+                if w > 0 {
+                    effects.writes |= 1 << i;
+                }
+                temporaries += t;
+                if operations.is_empty() {
+                    operations.resize_with(len, || None);
+                }
+                operations[pc] = Some(op);
+            }
+            if registers.len() + temporaries > MAX_REGISTERS {
+                return Err(at(Error::TooManyRegisters));
+            }
             if frames.last().is_some_and(|&(end, _)| end == pc + 1) {
                 return Err(at(Error::MissingExit));
             }
@@ -465,6 +572,9 @@ impl Program {
         for (i, arg) in self.arguments.iter().enumerate() {
             let size = match *arg {
                 Argument::Array(len) => u64::from(len),
+                Argument::Pool(len, links) => {
+                    2 + u64::from(len) * (2 + u64::from(links)) + policy.management_cells(len)
+                }
                 Argument::Arena(len, links) => 1 + u64::from(len) * (1 + u64::from(links)),
                 _ => continue,
             };
@@ -473,8 +583,14 @@ impl Program {
             effects.extra_reads += extra(reads[i]);
             effects.extra_writes += extra(writes[i]);
         }
+        let public_registers = registers.len();
+        registers.resize(public_registers + temporaries, Type::U32);
         Ok(VerifiedProgram {
             program: self,
+            policy,
+            operations,
+            expanded_len,
+            public_registers,
             registers,
             longest_path,
             effects,

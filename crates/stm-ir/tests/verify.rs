@@ -402,3 +402,178 @@ fn g01_arena_slots_and_references_cannot_be_forged_or_converted() {
         ]
     );
 }
+
+#[test]
+fn g01_pool_provenance_and_private_slots() {
+    use stm_ir::{
+        Argument::{Arena, Pool},
+        Location,
+    };
+    for invalid in [Pool(0, 1), Pool(0x8000_0000, 1), Pool(2, 0), Pool(2, 3)] {
+        let p = Program {
+            arguments: vec![invalid],
+            instructions: vec![Retry],
+        };
+        assert_eq!(p.verify().unwrap_err().reason, Error::InvalidArgument);
+    }
+    let verify = |instructions| {
+        Program {
+            arguments: vec![Pool(2, 1), Pool(2, 1), Arena(2, 1), Cell],
+            instructions,
+        }
+        .verify()
+    };
+    let r = Register(0);
+    let prefix = [
+        Let(0, Alloc(0)),
+        Let(1, Tail(1)),
+        Let(2, Field(0, r, None)),
+        Let(3, Root(0)),
+    ];
+    for op in [
+        Let(4, Node(0, ZERO)),
+        Let(4, Alloc(2)),
+        Let(4, Alloc(usize::MAX)),
+        Let(4, Tail(2)),
+        Let(4, Field(0, r, Some(1))),
+        Let(4, Read(0)),
+        Let(4, Resolve(0, ZERO)),
+        Let(4, SameAt(Location::Cell(0), Location::Cell(3))),
+        Write(1, ZERO),
+        Free(2, r),
+    ] {
+        let code = prefix.into_iter().chain([op, Retry]).collect();
+        assert_eq!(
+            verify(code).unwrap_err().reason,
+            Error::InvalidArgument,
+            "{op:?}"
+        );
+    }
+    for op in [
+        WriteAt(1, r),
+        WriteAt(2, r),
+        WriteAt(3, ZERO),
+        Write(3, r),
+        Let(4, Field(1, r, None)),
+        Let(4, Field(0, ZERO, Some(0))),
+        Free(0, ZERO),
+        Free(1, r),
+        Free(0, Register(3)),
+        Return(r),
+        Abort(r),
+    ] {
+        let code = prefix.into_iter().chain([op, Retry]).collect();
+        assert_eq!(
+            verify(code).unwrap_err().reason,
+            Error::TypeMismatch,
+            "{op:?}"
+        );
+    }
+    // An old slot cannot be read after its node became free. A write
+    // to it must instead include a fresh live-state check after the RHS.
+    let code = prefix
+        .into_iter()
+        .chain([Free(0, r), Let(4, ReadAt(2)), Retry])
+        .collect();
+    assert_eq!(verify(code).unwrap_err().reason, Error::InvalidRegister);
+    let code = prefix
+        .into_iter()
+        .chain([Free(0, r), WriteAt(2, ZERO), Retry])
+        .collect();
+    let p = verify(code).unwrap();
+    use stm_ir::PoolStep::*;
+    assert_eq!(
+        p.pool_operation(5).unwrap().steps,
+        [
+            Decode {
+                reference: r,
+                nullable: false
+            },
+            ReadLiveState,
+            RequireLive,
+            WriteField
+        ]
+    );
+}
+
+#[test]
+fn free_list_expansion_is_closed_ordered_and_costed() {
+    use stm_ir::{Argument::Pool, PoolStep::*};
+    let p = Program {
+        arguments: vec![Pool(8, 2)],
+        instructions: vec![Let(0, Alloc(0)), Free(0, Register(0)), Return(ZERO)],
+    }
+    .verify()
+    .unwrap();
+    assert_eq!(
+        p.pool_operation(0).unwrap().steps,
+        [
+            ReadHead,
+            RequireCandidate,
+            ReadState,
+            RequireFree,
+            ReadNext,
+            CheckNext,
+            PopHead,
+            AdvanceGeneration,
+            MarkUsed,
+            Clear(0),
+            Clear(1),
+            Clear(2)
+        ]
+    );
+    assert_eq!(
+        p.pool_operation(1).unwrap().steps,
+        [
+            Decode {
+                reference: Register(0),
+                nullable: false
+            },
+            ReadLiveState,
+            RequireLive,
+            MarkFree,
+            ReadHead,
+            CheckHead,
+            PushLink,
+            PushHead
+        ]
+    );
+    assert_eq!(
+        (p.expanded_len(), p.longest_path(), p.registers().len()),
+        (21, 21, 6)
+    );
+    assert_eq!(
+        (p.effects().read_bound(), p.effects().write_bound()),
+        (5, 8)
+    );
+    assert!(p.effects().may_block);
+    // The private management temporaries cannot be used as DSL values.
+    let p = Program {
+        arguments: vec![Pool(8, 2)],
+        instructions: vec![Let(0, Alloc(0)), Return(Register(1))],
+    };
+    assert_eq!(p.verify().unwrap_err().reason, Error::InvalidRegister);
+}
+
+#[test]
+fn streaming_expansion_counter_is_bounded_on_unverified_input() {
+    use stm_ir::{Argument::Pool, ExpansionLimits, PoolPolicy};
+    let mut counter = ExpansionLimits::default();
+    let mut charge = |args: &[stm_ir::Argument], op| counter.charge(args, PoolPolicy::FreeList, op);
+    assert_eq!(
+        charge(&[], Let(usize::MAX, Alloc(0))),
+        Err(Error::InvalidRegister)
+    );
+    assert_eq!(
+        charge(&[], Let(0, Alloc(usize::MAX))),
+        Err(Error::InvalidArgument)
+    );
+    assert_eq!(
+        charge(&[Pool(1, u32::MAX)], Let(0, Alloc(0))),
+        Err(Error::InvalidArgument)
+    );
+    // The counter never follows an unchecked index. Operand provenance
+    // and other semantic errors are the final verifier's responsibility.
+    charge(&[], Let(0, ReadAt(usize::MAX))).unwrap();
+    charge(&[], WriteAt(usize::MAX, ZERO)).unwrap();
+}

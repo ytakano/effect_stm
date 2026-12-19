@@ -461,3 +461,9 @@ fn update_before_the_final_iteration() {
 
 #[path = "opacity/arena_races.rs"]
 mod arena_races;
+
+#[path = "oracle/pool.rs"]
+pub mod pool_oracle;
+
+#[path = "opacity/pool_races.rs"]
+mod pool_races;

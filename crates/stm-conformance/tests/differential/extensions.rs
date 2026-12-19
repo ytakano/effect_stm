@@ -125,10 +125,11 @@ fn exercise<const R: usize, const W: usize, const S: usize>(
     // The verification log retains distinct observed triples, including
     // partial attempts, for an exact comparison with the static bounds.
     println!(
-        "bounds {}::{} hash={:016x} regs={} K/R/W={bounds:?} cap={R}/{W} baseline={expected:?} k={k} observed={usage:?}",
+        "bounds {}::{} hash={:016x} I={} regs={} K/R/W={bounds:?} cap={R}/{W} baseline={expected:?} k={k} observed={usage:?}",
         d.module.name,
         d.name,
         d.hash,
+        p.expanded_len(),
         p.registers().len()
     );
     baseline
@@ -560,3 +561,6 @@ mod loop_cases;
 
 #[path = "nodes.rs"]
 mod node_cases;
+
+#[path = "pools.rs"]
+mod pool_cases;

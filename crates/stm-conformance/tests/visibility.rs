@@ -190,6 +190,15 @@ fn public_call_compiles_but_internal_state_and_live_borrows_are_protected() {
             check(same_ref(read(a.root),p));
             read(a[p].value)
         }}
+        pub transaction pool_node(p:Pool<1,1>) -> u32 {{
+            let q=alloc(p);
+            write(p.tail,q);
+            write(p[q].value,5);
+            let n=read(p[q].value);
+            write(p.tail,null(p));
+            free(p,q);
+            n
+        }}
         pub transaction operators(n: u32) -> u32 {{
             check(!(n < 1));
             !n * 2 / 3 % 4 << 5 >> 6 & 7 ^ 8 | 9
@@ -207,6 +216,58 @@ fn main() {{}}
         " }".repeat(253),
     );
     package.check_source("names_and_depth", &nested, None);
+    for (name, body, expected) in [
+        (
+            "pool_api",
+            "let _=root::pool_node::bind(&db,db.pool_for_worker(0)?)?;",
+            None,
+        ),
+        (
+            "pool_base",
+            "let _=db.pool_for_worker(0)?.slot;",
+            Some(("E0616", "`slot`")),
+        ),
+        (
+            "pool_worker",
+            "let _=db.pool_for_worker(0)?.worker;",
+            Some(("E0616", "`worker`")),
+        ),
+        (
+            "pool_owner",
+            "let _=db.pool_for_worker(0)?.owner;",
+            Some(("E0616", "`owner`")),
+        ),
+        (
+            "pool_reservation",
+            "let _=db.reservation;",
+            Some(("E0616", "`reservation`")),
+        ),
+        (
+            "pool_length",
+            "let db=root::Stm::<B,12>::with_pool::<2,1,::renamed::FreeList>(0)?; let _=root::pool_node::bind(&db,db.pool_for_worker(0)?);",
+            Some(("E0308", "expected `1`, found `2`")),
+        ),
+        (
+            "pool_shape",
+            "let db=root::Stm::<B,12>::with_pool::<1,2,::renamed::FreeList>(0)?; let _=root::pool_node::bind(&db,db.pool_for_worker(0)?);",
+            Some(("E0308", "expected `1`, found `2`")),
+        ),
+        (
+            "pool_policy",
+            "struct Other; let _=root::Stm::<B,12>::with_pool::<1,1,Other>(0);",
+            Some(("E0277", "PoolPolicy")),
+        ),
+        (
+            "pool_plain",
+            "let _=root::Stm::<B,12>::new([0;12]).pool_for_worker(0);",
+            Some(("E0599", "pool_for_worker")),
+        ),
+    ] {
+        let source = format!(
+            "{nested}\nfn attempt<B: ::renamed::Backend>()->::core::result::Result<(),::renamed::Error>{{ let db=root::Stm::<B,12>::with_pool::<1,1,::renamed::FreeList>(0)?; {body} ::core::result::Result::Ok(()) }}"
+        );
+        package.check_source(name, &source, expected);
+    }
     for (name, body, code, reason) in [
         (
             "arena_shape",
@@ -275,6 +336,55 @@ fn main() {}"#,
     );
 
     for (case, signature, body, location, message) in [
+        (
+            "pool_reserved",
+            "TPool()",
+            "0",
+            ":3:25:",
+            "duplicate or reserved definition name",
+        ),
+        (
+            "pool_node_forbidden",
+            "f(a:Pool<3,1>)",
+            "let p=node(a,0); 0",
+            ":4:24:",
+            "expected arena argument",
+        ),
+        (
+            "pool_invalid_length",
+            "f(a:Pool<2147483648,1>)",
+            "0",
+            ":3:34:",
+            "expected pool length",
+        ),
+        (
+            "pool_foreign_ref",
+            "f(a:Pool<3,1>,b:Pool<3,1>)",
+            "free(a,alloc(b)); 0",
+            ":4:13:",
+            "TypeMismatch",
+        ),
+        (
+            "pool_internal",
+            "f(a:Pool<3,1>)",
+            "read(a.head)",
+            ":4:20:",
+            "expected root or tail",
+        ),
+        (
+            "pool_registers",
+            "f(a:Pool<3,1>)",
+            "for i in 0..17 {let r=alloc(a);} 0",
+            ":4:35:",
+            "too many registers (limit 64) in iteration 17 for FreeList",
+        ),
+        (
+            "pool_instructions",
+            "f(a:Pool<3,1>)",
+            "let q=null(a); for i in 0..32 { free(a,q); } 0",
+            ":4:45:",
+            "too many instructions (limit 256) in iteration 32 for FreeList",
+        ),
         (
             "arena_reserved",
             "TArena()",
@@ -432,4 +542,76 @@ fn main() {{}}
         );
         package.check_source(case, &source, Some((location, message)));
     }
+}
+
+#[test]
+fn first_pool_limit_is_reported_during_lowering() {
+    let package = Package::new();
+    for (name, body, offender, diagnostic) in [
+        (
+            "pool_mixed_registers",
+            "for i in 0..32 { let q=alloc(p); let a=i; let b=i; } 0",
+            "let a=",
+            "too many registers (limit 64) in iteration 11 for FreeList",
+        ),
+        (
+            "pool_alloc_registers",
+            "for i in 0..32 {let a=alloc(p);let b=alloc(p);let c=alloc(p);} 0",
+            "alloc(p);let c=",
+            "too many registers (limit 64) in iteration 6 for FreeList",
+        ),
+        (
+            "pool_early_branch",
+            "if 1==1 { for i in 0..32 { let q=alloc(p); let a=i; let b=i; } } 0",
+            "alloc(p)",
+            "too many registers (limit 64) in iteration 11 for FreeList",
+        ),
+        (
+            "pool_early_instructions",
+            "let q=null(p); for i in 0..32 { free(p,q); write(x,1); write(x,2); write(x,3); write(x,4); write(x,5); write(x,6); write(x,7); write(x,8); } 0",
+            "write(x,8)",
+            "too many instructions (limit 256) in iteration 16 for FreeList",
+        ),
+        (
+            "pool_inlined_slots",
+            "for i in 0..32 { helper(p); } 0",
+            "helper(p)",
+            "too many registers (limit 64) in iteration 7 for FreeList",
+        ),
+    ] {
+        let source = format!(
+            r#"::renamed::stm_module! {{
+    pub mod bad {{
+        fn helper(p:Pool<32,1>) -> u32 {{
+            let q=alloc(p); let a=read(p[q].value); write(p.root,q); 0
+        }}
+        pub transaction f(p:Pool<32,1>,x:Var) -> u32 {{
+            {body}
+        }}
+    }}
+}}
+fn main() {{}}"#
+        );
+        let location = format!(":7:{}:", 13 + body.find(offender).unwrap());
+        package.check_source(name, &source, Some((&location, diagnostic)));
+    }
+    package.check_source(
+        "pool_entry_plus_loop",
+        r#"::renamed::stm_module! {
+    pub mod bad {
+        fn helper(p:Pool<32,1>) -> u32 {
+            for i in 0..16 {
+                let x=alloc(p);
+            }
+            0
+        }
+        pub transaction f(p:Pool<32,1>) -> u32 { helper(p) }
+    }
+}
+fn main() {}"#,
+        Some((
+            ":5:23:",
+            "too many registers (limit 64) in iteration 16 for FreeList",
+        )),
+    );
 }

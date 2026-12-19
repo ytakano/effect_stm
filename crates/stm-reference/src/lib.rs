@@ -2,6 +2,8 @@
 //! the SPI fault vocabulary. The store supplies independent observations.
 #![forbid(unsafe_code)]
 
+mod pool;
+
 use std::num::NonZeroU32;
 use stm_ir::{Argument, Expression, Instruction, Location, Value, VerifiedProgram};
 use stm_spi::Fault;
@@ -12,6 +14,7 @@ pub enum Input {
     Slot(usize),
     Array(usize),
     Arena(usize),
+    Pool { base: usize, worker: usize },
     Scalar(u32),
 }
 
@@ -50,6 +53,7 @@ pub fn run(
         (Input::Slot(_), Argument::Cell)
             | (Input::Array(_), Argument::Array(_))
             | (Input::Arena(_), Argument::Arena(..))
+            | (Input::Pool { .. }, Argument::Pool(..))
             | (Input::Scalar(_), Argument::Scalar)
     )));
 
@@ -83,7 +87,7 @@ fn evaluate(
     program: &VerifiedProgram,
     inputs: &[Input],
     store: &mut impl Store,
-    budget: u32,
+    mut budget: u32,
 ) -> Result<u32, Fault> {
     let slot = |i: usize| match inputs[i] {
         Input::Slot(s) => s,
@@ -98,7 +102,27 @@ fn evaluate(
     let mut slots = vec![0usize; program.registers().len()];
     let mut returns = Vec::new();
     let mut pc = 0;
-    for _ in 0..budget {
+    while budget > 0 {
+        if let Some(block) = program.pool_operation(pc) {
+            let i = block.argument;
+            let (Input::Pool { base, worker: _ }, Argument::Pool(len, links)) =
+                (inputs[i], program.arguments()[i])
+            else {
+                unreachable!()
+            };
+            pool::Frame {
+                base,
+                len,
+                links,
+                registers: &mut registers,
+                slots: &mut slots,
+                inputs,
+            }
+            .execute(program.instructions()[pc], block, store, &mut budget)?;
+            pc += 1;
+            continue;
+        }
+        budget -= 1;
         store.instruction();
         let value = |operand| match operand {
             Value::Constant(n) => n,
@@ -111,7 +135,18 @@ fn evaluate(
         let instruction = program.instructions()[pc];
         pc += 1;
         match instruction {
-            Instruction::Let(dst, Expression::Root(i)) => slots[dst] = arena(i).0,
+            Instruction::Free(..) => unreachable!("verified pool expansion"),
+            Instruction::Let(dst, Expression::Root(i) | Expression::Tail(i)) => {
+                let base = match inputs[i] {
+                    Input::Arena(base) | Input::Pool { base, .. } => base,
+                    _ => unreachable!(),
+                };
+                let offset = usize::from(matches!(
+                    instruction,
+                    Instruction::Let(_, Expression::Tail(_))
+                ));
+                slots[dst] = base.checked_add(offset).ok_or(Fault::OutOfBounds)?;
+            }
             Instruction::Let(dst, Expression::Field(i, r, link)) => {
                 let (base, _, links) = arena(i);
                 let code = value(r);
@@ -139,7 +174,11 @@ fn evaluate(
                 registers[dst] = match expr {
                     Expression::Copy(v) => value(v),
                     Expression::Read(i) => store.read(slot(i))?,
-                    Expression::Resolve(..) | Expression::Root(_) | Expression::Field(..) => {
+                    Expression::Resolve(..)
+                    | Expression::Root(_)
+                    | Expression::Tail(_)
+                    | Expression::Alloc(_)
+                    | Expression::Field(..) => {
                         unreachable!()
                     }
                     Expression::Null(_) => 0,

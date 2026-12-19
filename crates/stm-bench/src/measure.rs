@@ -271,7 +271,7 @@ fn measure<B: Backend>(
     env: &Environment,
 ) -> Result<Measurement> {
     let db = bank::Stm::<B, N>::new(input.initial.as_slice().try_into()?);
-    // Stm is transparent over B::Store. Keep this exact place borrowed
+    // The first field of repr(C) Stm is B::Store. Keep this place borrowed
     // through the last worker and consume it only after all joins.
     let layout = registration.layout(group, std::ptr::from_ref(&db).addr(), env.line_bytes)?;
     let gate = RwLock::new(false);
@@ -324,4 +324,47 @@ fn measure<B: Backend>(
             .collect(),
         final_cells: db.into_values().into(),
     })
+}
+
+#[test]
+fn pool_failures_are_distinct_terminal_reasons() {
+    let mut output = Output::new(0, 3);
+    for (index, error) in [
+        Error::InvalidRef,
+        Error::GenerationExhausted,
+        Error::InvalidRef,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        output.reports[index] = Report {
+            result: Err(error),
+            attempts: 1,
+            conflicts: 0,
+        };
+    }
+    let stats = output.stats(0);
+    assert_eq!(
+        stats.errors,
+        BTreeMap::from([
+            (String::from("InvalidRef"), 2),
+            (String::from("GenerationExhausted"), 1)
+        ])
+    );
+    assert_eq!((stats.commits, stats.retry_limit), (0, 0));
+    assert!(stats.last_conflicts.is_empty());
+    assert_eq!(stats.attempts, [1, 1, 1]);
+    assert_eq!(stats.conflicts, [0, 0, 0]);
+    assert_eq!(stats.values, [None; 3]);
+}
+
+#[test]
+fn an_unreserved_store_preserves_the_measured_backend_layout() {
+    fn check<B: Backend>() {
+        assert_eq!(size_of::<bank::Stm<B, N>>(), size_of::<B::Store<N>>());
+        assert_eq!(align_of::<bank::Stm<B, N>>(), align_of::<B::Store<N>>());
+    }
+    check::<GlobalLock>();
+    check::<Tl2>();
+    check::<Norec>();
 }

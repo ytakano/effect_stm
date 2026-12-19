@@ -1,0 +1,126 @@
+//! Emit direct Rust statements for each verified pool micro-operation.
+use super::{argument, register, value};
+use proc_macro2::TokenStream;
+use quote::quote;
+use stm_ir::{Argument, Expression, Instruction, PoolOperation, PoolStep::*, VerifiedProgram};
+
+pub(super) fn emit(
+    program: &VerifiedProgram,
+    op: Instruction,
+    block: &PoolOperation,
+) -> TokenStream {
+    let Argument::Pool(len, links) = program.arguments()[block.argument] else {
+        unreachable!()
+    };
+    let base = argument(block.argument);
+    let bits = len.ilog2() + 1;
+    let mask = (1u32 << bits) - 1;
+    let max = u32::MAX >> bits;
+    let stride = 2 + links as usize;
+    let management = 2 + u64::from(len) * (2 + u64::from(links));
+    let head_slot = quote!(self.#base.checked_add(
+        <primitive::usize as TryFrom<primitive::u64>>::try_from(#management).map_err(|_|Fault::OutOfBounds)?
+    ).ok_or(Fault::OutOfBounds)?);
+    // A validated number is in 1..=L and the entire reservation was checked
+    // against N at construction. Every offset and its sum with base fit usize.
+    // Inline the number at each use. Decode checks the reference without
+    // defining a temporary that would survive across instruction boundaries.
+    let number = if matches!(op, Instruction::Let(_, Expression::Alloc(_))) {
+        quote!(head)
+    } else {
+        quote!((encoded & #mask))
+    };
+    let state_slot = quote!((self.#base+2+(#number as primitive::usize-1)*#stride));
+    let charge = quote!(if METERED {
+        state.charge()?;
+    });
+    let mut code = TokenStream::new();
+    for &step in &block.steps {
+        // Nullable references short-circuit the two live-state steps.
+        if !matches!(step, ReadLiveState | RequireLive) {
+            code.extend(charge.clone());
+        }
+        code.extend(match step {
+            ReadHead => quote!(let head=Attempt::read(_tx,#head_slot)?;),
+            RequireCandidate => quote!(
+                if head==0 {return Err(Fault::WouldBlock);}
+                if head>#len {return Err(Fault::InvalidRef);}
+            ),
+            ReadState => quote!(let status=Attempt::read(_tx,#state_slot)?;),
+            RequireFree => {
+                quote!(if status&1!=0 || (status>>1)>#max {return Err(Fault::InvalidRef);})
+            }
+            ReadNext => quote!(let next=Attempt::read(_tx,#state_slot+2)?;),
+            CheckNext => quote!(if next>#len || next==#number {return Err(Fault::InvalidRef);}),
+            PopHead => quote!(Attempt::write(_tx,#head_slot,next)?;),
+            AdvanceGeneration => {
+                let Instruction::Let(dst, Expression::Alloc(_)) = op else {
+                    unreachable!()
+                };
+                let dst = register(dst);
+                quote!(
+                    if (status>>1)==#max {return Err(Fault::GenerationExhausted);}
+                    let #dst=(((status>>1)+1)<<#bits)|#number;
+                )
+            }
+            MarkUsed => quote!(Attempt::write(_tx,#state_slot,status+3)?;),
+            Clear(index) => {
+                let offset = index as usize + 1;
+                quote!(Attempt::write(_tx,#state_slot+#offset,0)?;)
+            }
+            Decode {
+                reference,
+                nullable,
+            } => {
+                let r = value(reference);
+                quote!(
+                    let encoded=#r;
+                    if encoded==0 {
+                        if !#nullable {return Err(Fault::InvalidRef);}
+                    } else if #number==0 || #number>#len || (encoded>>#bits)==0 {
+                        return Err(Fault::InvalidRef);
+                    }
+                )
+            }
+            ReadLiveState => quote!(
+                let status=if encoded!=0 {
+                    #charge
+                    Attempt::read(_tx,#state_slot)?
+                } else {0};
+            ),
+            RequireLive => quote!(
+                if encoded!=0 {
+                    #charge
+                    if status!=(((encoded>>#bits)<<1)|1) {return Err(Fault::InvalidRef);}
+                }
+            ),
+            MarkFree => quote!(Attempt::write(_tx,#state_slot,status&!1u32)?;),
+            CheckHead => quote!(if head>#len || head==#number {return Err(Fault::InvalidRef);}),
+            PushLink => quote!(Attempt::write(_tx,#state_slot+2,head)?;),
+            PushHead => quote!(Attempt::write(_tx,#head_slot,#number)?;),
+            ResolveField => {
+                let Instruction::Let(dst, Expression::Field(_, _, link)) = op else {
+                    unreachable!()
+                };
+                let dst = register(dst);
+                let offset = link.map_or(1, |j| j as usize + 2);
+                quote!(let #dst=#state_slot+#offset;)
+            }
+            ReadField => {
+                let Instruction::Let(dst, Expression::ReadAt(r)) = op else {
+                    unreachable!()
+                };
+                let (dst, r) = (register(dst), register(r));
+                quote!(let #dst=Attempt::read(_tx,#r)?;)
+            }
+            WriteField => {
+                let Instruction::WriteAt(r, v) = op else {
+                    unreachable!()
+                };
+                let (r, v) = (register(r), value(v));
+                quote!(Attempt::write(_tx,#r,#v)?;)
+            }
+        });
+    }
+    code
+}

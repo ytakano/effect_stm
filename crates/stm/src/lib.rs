@@ -5,6 +5,11 @@
 
 use core::ops::ControlFlow;
 
+mod pool;
+#[doc(hidden)]
+pub use pool::PoolKind;
+pub use pool::{FreeList, Pool, PoolPolicy, Reservation};
+
 pub use stm_spi::{self as spi, Attempt, Backend, ConflictReason, Counters, Fault};
 
 #[cfg(feature = "macros")]
@@ -14,7 +19,7 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Compile a module of bounded transactions and its typed store API.
 ///
 /// A `pub mod` contains one or more `pub transaction` definitions taking
-/// `Var`, `Array<L>` and `Arena<L, D>` handles and `u32` scalars and returning `u32`.
+/// `Var`, `Array<L>`, `Arena<L, D>` and `Pool<L, D>` handles and `u32` scalars and returning `u32`.
 /// The DSL supports immutable
 /// `let` bindings, `if` without `else`, `return` or a final expression, checked
 /// `+`, `-`, `*`, `/`, `%`, shifts, bitwise `&`, `^`, `|`, unary `!` (also on
@@ -47,6 +52,19 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// codes, invalid indices and null dereferences give [`Error::OutOfBounds`].
 /// Detaching a node leaves it allocated. Keep aliases consistent with the
 /// layout, since ordinary handles may also write arena cells.
+///
+/// Use `Stm::<B, N>::with_pool::<L, D, FreeList>(base)` to reserve a
+/// fixed pool, then obtain a handle with `db.pool_for_worker(worker_id)`.
+/// The pool has both `root` and `tail`. Use `alloc(p)` to obtain a fresh,
+/// zeroed node, and `free(p, q)` after unlinking it. Allocation in a full
+/// pool gives [`Error::WouldBlock`]. An invalid or stale reference gives
+/// [`Error::InvalidRef`]. Generations never wrap. All pool changes commit
+/// or roll back with the enclosing transaction. A store reserves one pool.
+/// Multiple pool arguments in one call must have the same shape and
+/// refer to that reservation. The DSL still distinguishes their references.
+/// All other handles must be disjoint from the reservation. `bind` infers the
+/// reservation type from the store and verifies ownership. For a pool
+/// transaction, `Bounds::<FreeList>` exposes its specialized constants.
 ///
 /// Private `fn` definitions use the same argument and result types. Calls
 /// evaluate arguments once from left to right and inline the helper body.
@@ -108,6 +126,8 @@ pub enum Error {
     Arithmetic,
     Budget,
     VersionExhausted,
+    InvalidRef,
+    GenerationExhausted,
 }
 
 /// Outcome of a bound request. Only a successful commit yields a value.
@@ -205,6 +225,8 @@ impl AttemptState {
                 Fault::Arithmetic => Error::Arithmetic,
                 Fault::Budget => Error::Budget,
                 Fault::VersionExhausted => Error::VersionExhausted,
+                Fault::InvalidRef => Error::InvalidRef,
+                Fault::GenerationExhausted => Error::GenerationExhausted,
                 Fault::OutOfBounds => Error::OutOfBounds,
             }),
         };

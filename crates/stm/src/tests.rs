@@ -86,6 +86,8 @@ fn non_conflicts_stop_even_with_attempts_left() {
         (Fault::Budget, Error::Budget),
         (Fault::VersionExhausted, Error::VersionExhausted),
         (Fault::OutOfBounds, Error::OutOfBounds),
+        (Fault::InvalidRef, Error::InvalidRef),
+        (Fault::GenerationExhausted, Error::GenerationExhausted),
     ] {
         let state = retry(
             Policy::max_attempts(3).unwrap().start(),
