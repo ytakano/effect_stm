@@ -160,7 +160,7 @@ impl Trial<'_> {
                     && w.longest_retry_limit_streak == longest,
                 "worker totals"
             );
-            check_terminal_conflicts(&self.backend, w, n)?;
+            check_conflicts(&self.backend, self.group.workload, w, n)?;
         }
         ensure!(data.final_cells == cells, "final cell mismatch");
         if self.group.workload == Workload::HotInc {
@@ -293,12 +293,26 @@ impl Trial<'_> {
     }
 }
 
-fn check_terminal_conflicts(backend: &Registration, worker: &Worker, n: usize) -> Result<()> {
+fn check_conflicts(
+    backend: &Registration,
+    workload: Workload,
+    worker: &Worker,
+    n: usize,
+) -> Result<()> {
+    let allowed = (backend.terminal_conflicts)(workload);
+    // A successful request can still have retried. Its attempt count
+    // was checked against the per-request conflict count above.
+    if allowed.is_empty() {
+        ensure!(
+            worker.conflicts.iter().all(|&count| count == 0),
+            "unexpected conflict for {}",
+            workload.name()
+        );
+    }
     let mut limits = 0u64;
     for (reason, &count) in &worker.last_conflicts {
         ensure!(
-            backend
-                .terminal_conflicts
+            allowed
                 .iter()
                 .any(|allowed| format!("{allowed:?}") == *reason)
                 && (1..=n as u64).contains(&count),
@@ -369,10 +383,64 @@ mod tests {
             last_conflicts: [("Begin".to_owned(), 1)].into(),
             ..Worker::default()
         };
-        check_terminal_conflicts(&backend, &committed, 2).unwrap();
-        check_terminal_conflicts(&backend, &contender, 2).unwrap();
+        check_conflicts(&backend, Workload::Read8, &committed, 2).unwrap();
+        check_conflicts(&backend, Workload::Read8, &contender, 2).unwrap();
         contender.last_conflicts = [("Read".to_owned(), 1)].into();
-        assert!(check_terminal_conflicts(&backend, &contender, 2).is_err());
+        assert!(check_conflicts(&backend, Workload::Read8, &contender, 2).is_err());
+    }
+
+    #[test]
+    fn tl2_read_only_workload_forbids_even_successful_retries() {
+        let tl2 = lookup("tl2-bounded").unwrap();
+        let mut worker = Worker {
+            commits: 2,
+            conflicts: vec![0, 0],
+            attempts: vec![1, 1],
+            ..Worker::default()
+        };
+        check_conflicts(&tl2, Workload::Read8, &worker, 2).unwrap();
+        worker.conflicts[1] = 1;
+        worker.attempts[1] = 2;
+        assert!(check_conflicts(&tl2, Workload::Read8, &worker, 2).is_err());
+        check_conflicts(&tl2, Workload::Mixed, &worker, 2).unwrap();
+        check_conflicts(&lookup("global-try").unwrap(), Workload::Read8, &worker, 2).unwrap();
+    }
+
+    #[test]
+    fn tl2_terminal_conflicts_depend_on_the_shared_cells() {
+        use Workload::*;
+        let tl2 = lookup("tl2-bounded").unwrap();
+        for reason in [
+            "Begin",
+            "Read",
+            "WriteLock",
+            "Validation",
+            "ClockReservation",
+        ] {
+            let worker = Worker {
+                retry_limit: 1,
+                last_conflicts: [(reason.to_owned(), 1)].into(),
+                conflicts: vec![1],
+                attempts: vec![1],
+                ..Worker::default()
+            };
+            for (workload, valid) in [
+                (Read8, false),
+                (PrivateInc, reason == "ClockReservation"),
+                (
+                    HotInc,
+                    matches!(reason, "Read" | "WriteLock" | "Validation"),
+                ),
+                (Transfer, reason != "Begin"),
+                (Mixed, reason != "Begin"),
+            ] {
+                assert_eq!(
+                    check_conflicts(&tl2, workload, &worker, 1).is_ok(),
+                    valid,
+                    "{workload:?} {reason}"
+                );
+            }
+        }
     }
 
     #[test]

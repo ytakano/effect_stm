@@ -6,8 +6,10 @@
 #[cfg(all(feature = "version64", not(target_has_atomic = "64")))]
 compile_error!("version64 requires 64-bit atomic operations");
 
-#[cfg(feature = "global-try")]
+#[cfg(any(feature = "global-try", feature = "tl2-bounded"))]
 mod atomic;
+#[cfg(feature = "tl2-bounded")]
+mod diagnostics;
 #[cfg(feature = "global-try")]
 mod global;
 #[cfg(feature = "norec-bounded")]
@@ -17,10 +19,18 @@ mod tl2;
 
 #[cfg(feature = "global-try")]
 pub use global::GlobalLock;
+#[cfg(feature = "tl2-bounded")]
+pub use tl2::{Tl2, Tl2WithCounters};
 
 /// Instrumented backend types for deterministic host tests only.
-#[cfg(all(feature = "test-hooks", feature = "global-try"))]
+#[cfg(all(
+    feature = "test-hooks",
+    any(feature = "global-try", feature = "tl2-bounded")
+))]
 pub mod model {
     pub use super::atomic::{Observer, Step};
+    #[cfg(feature = "global-try")]
     pub use super::global::Global;
+    #[cfg(feature = "tl2-bounded")]
+    pub type Tl2<H> = super::tl2::Bounded<H, ()>;
 }

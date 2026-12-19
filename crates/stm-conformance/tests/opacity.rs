@@ -13,8 +13,8 @@ use observe::{Gate, Observed, Recorder};
 use std::thread;
 use stm::{Backend, ConflictReason, Error, Policy, Report};
 use stm_backends::{
-    GlobalLock,
-    model::{Global, Step},
+    GlobalLock, Tl2,
+    model::{Global, Step, Tl2 as ModelTl2},
 };
 
 stm::stm_module! {
@@ -283,4 +283,14 @@ fn concurrent<B: Backend>() {
 #[test]
 fn c07_global_without_a_shared_log() {
     concurrent::<GlobalLock>();
+}
+
+#[test]
+fn c05_c06_c07_c10_tl2() {
+    contention::<ModelTl2<Recorder>>(false, ConflictReason::Read);
+}
+
+#[test]
+fn c07_tl2_without_a_shared_log() {
+    concurrent::<Tl2>();
 }

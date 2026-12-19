@@ -55,17 +55,43 @@ impl<const R: usize, const W: usize, RM: Copy + Default, WM: Copy + Default> Log
         &self.writes[..self.write_len]
     }
 
+    /// Sorts the active write set in place. Only metadata is mutable so a
+    /// backend can save lock versions without invalidating slot uniqueness.
+    /// The order persists in [`Self::writes`] until another write or reset.
+    pub fn sorted_write_metadata(&mut self) -> impl Iterator<Item = (usize, &mut WM)> {
+        let entries = &mut self.writes[..self.write_len];
+        entries.sort_unstable_by_key(|e| e.slot);
+        entries.iter_mut().map(|e| (e.slot, &mut e.metadata))
+    }
+
     /// Scans the write set once before any shared access. On a miss the
     /// backend validates a shared observation and calls [`SharedRead::record`].
     /// Rejects a new slot beyond capacity before the shared access.
     pub fn read(&mut self, slot: usize) -> Result<Read<'_, RM>, Fault> {
-        if let Some(entry) = self.writes().iter().find(|e| e.slot == slot) {
+        self.read_with_scan(slot, || {})
+    }
+
+    /// Like [`Self::read`], reporting each entry examined in either lookup
+    /// to the backend's diagnostics, including misses and capacity errors.
+    #[inline]
+    pub fn read_with_scan(
+        &mut self,
+        slot: usize,
+        mut scan: impl FnMut(),
+    ) -> Result<Read<'_, RM>, Fault> {
+        if let Some(entry) = self.writes().iter().find(|e| {
+            scan();
+            e.slot == slot
+        }) {
             return Ok(Read::Pending(entry.value));
         }
         let original = self
             .reads()
             .iter()
-            .find(|e| e.slot == slot)
+            .find(|e| {
+                scan();
+                e.slot == slot
+            })
             .map(|e| e.value);
         if original.is_none() && self.read_len == R {
             return Err(Fault::ReadFull);
@@ -81,15 +107,27 @@ impl<const R: usize, const W: usize, RM: Copy + Default, WM: Copy + Default> Log
     /// Replaces both value and metadata on a duplicate, even at capacity.
     /// The read set remains untouched.
     pub fn write(&mut self, slot: usize, value: u32, metadata: WM) -> Result<(), Fault> {
+        self.write_with_scan(slot, value, metadata, || {})
+    }
+
+    /// Like [`Self::write`], reporting each entry examined in the lookup.
+    #[inline]
+    pub fn write_with_scan(
+        &mut self,
+        slot: usize,
+        value: u32,
+        metadata: WM,
+        mut scan: impl FnMut(),
+    ) -> Result<(), Fault> {
         let entry = Entry {
             slot,
             value,
             metadata,
         };
-        if let Some(previous) = self.writes[..self.write_len]
-            .iter_mut()
-            .find(|e| e.slot == slot)
-        {
+        if let Some(previous) = self.writes[..self.write_len].iter_mut().find(|e| {
+            scan();
+            e.slot == slot
+        }) {
             *previous = entry;
             return Ok(());
         }
@@ -302,5 +340,67 @@ mod tests {
         assert_eq!(shared(log.read(4)).record(99, 8), Ok(99));
         log.write(5, 1, false).unwrap();
         assert!(matches!(log.read(5), Ok(Read::Pending(1))));
+    }
+
+    #[test]
+    fn sorting_mutates_only_the_active_prefix_and_preserves_last_writes() {
+        let mut log = Log::<1, 4, (), usize>::new();
+        for slot in [0, 1, 2, 3] {
+            log.write(slot, 0, 0).unwrap();
+        }
+        log.reset();
+        shared(log.read(4)).record(5, ()).unwrap();
+        for (slot, value) in [(7, 12), (4, 13), (7, 14)] {
+            log.write(slot, value, 0).unwrap();
+        }
+        for (slot, meta) in log.sorted_write_metadata() {
+            *meta = slot + 1;
+        }
+        assert_eq!(log.writes().len(), 2);
+        assert_eq!(
+            log.writes()[0],
+            Entry {
+                slot: 4,
+                value: 13,
+                metadata: 5
+            }
+        );
+        assert_eq!(
+            log.writes()[1],
+            Entry {
+                slot: 7,
+                value: 14,
+                metadata: 8
+            }
+        );
+        assert_eq!(log.reads()[0].value, 5);
+    }
+
+    #[test]
+    fn diagnostics_count_only_examined_entries_even_on_failure() {
+        let mut log = Log::<1, 2>::new();
+        let mut scans = 0;
+        shared(log.read_with_scan(2, || scans += 1))
+            .record(1, ())
+            .unwrap();
+        for slot in [0, 1, 0] {
+            log.write_with_scan(slot, 3, (), || scans += 1).unwrap();
+        }
+        assert_eq!(scans, 2);
+        assert_eq!(
+            log.write_with_scan(2, 4, (), || scans += 1),
+            Err(Fault::WriteFull)
+        );
+        assert_eq!(scans, 4);
+        assert!(matches!(
+            log.read_with_scan(0, || scans += 1),
+            Ok(Read::Pending(3))
+        ));
+        assert_eq!(scans, 5);
+        assert!(matches!(
+            log.read_with_scan(3, || scans += 1),
+            Err(Fault::ReadFull)
+        ));
+        assert_eq!(scans, 8);
     }
 }

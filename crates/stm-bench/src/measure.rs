@@ -12,14 +12,15 @@ use std::{
     time::Instant,
 };
 use stm::{Backend, ConflictReason, Error, Policy, Report};
-use stm_backends::GlobalLock;
+use stm_backends::{GlobalLock, Tl2};
 use stm_workloads::bank;
 
 type Offsets = fn(usize) -> Option<(usize, Option<usize>)>;
+type Conflicts = fn(Workload) -> &'static [ConflictReason];
 pub struct Registration {
     pub id: &'static str,
     pub config: &'static str,
-    pub terminal_conflicts: &'static [ConflictReason],
+    pub terminal_conflicts: Conflicts,
     offsets: Offsets,
     pub measure: fn(&Registration, Group, &Input, Policy, &Environment) -> Result<Measurement>,
 }
@@ -27,7 +28,7 @@ pub struct Registration {
 fn registration<B: Backend>(
     offsets: Offsets,
     config: &'static str,
-    terminal_conflicts: &'static [ConflictReason],
+    terminal_conflicts: Conflicts,
 ) -> Registration {
     Registration {
         id: B::ID,
@@ -39,11 +40,31 @@ fn registration<B: Backend>(
 }
 
 pub fn lookup(id: &str) -> Result<Registration> {
-    [registration::<GlobalLock>(
-        GlobalLock::cell_offsets::<N>,
-        "1 strong begin CAS, no revalidation",
-        &[ConflictReason::Begin],
-    )]
+    use ConflictReason::*;
+    [
+        registration::<GlobalLock>(
+            GlobalLock::cell_offsets::<N>,
+            "1 strong begin CAS, no revalidation",
+            |_| &[Begin],
+        ),
+        registration::<Tl2>(
+            Tl2::cell_offsets::<N>,
+            concat!(
+                "u32 clock (max 2^31-1), versioned locks in slot order, ",
+                "at most 1 strong CAS per lock and 1 for clock, 1 validation after reservation",
+            ),
+            |workload| match workload {
+                Workload::Read8 => &[],
+                // Private writers share only the clock. Hot writers must
+                // already hold the same cell lock to reserve the clock.
+                Workload::PrivateInc => &[ClockReservation],
+                Workload::HotInc => &[Read, WriteLock, Validation],
+                Workload::Transfer | Workload::Mixed => {
+                    &[Read, WriteLock, ClockReservation, Validation]
+                }
+            },
+        ),
+    ]
     .into_iter()
     .find(|r| r.id == id)
     .context("unregistered backend")

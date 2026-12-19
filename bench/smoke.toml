@@ -1,7 +1,7 @@
 execution = "aot"
 budget_mode = "static"
 instruction_budget = 256
-backends = ["global-try"]
+backends = ["global-try", "tl2-bounded"]
 workloads = ["read8", "private-inc", "hot-inc", "transfer", "mixed"]
 workers = [1, 2]
 requests_per_worker = 1000

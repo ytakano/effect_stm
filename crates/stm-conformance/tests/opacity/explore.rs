@@ -267,3 +267,14 @@ fn exhaustive_global() {
 fn replay_global() {
     replay::<Global<Recorder>>();
 }
+
+#[test]
+fn exhaustive_tl2() {
+    exhaustive::<ModelTl2<Recorder>>();
+}
+
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/tl2-bounded.txt"]
+fn replay_tl2() {
+    replay::<ModelTl2<Recorder>>();
+}
