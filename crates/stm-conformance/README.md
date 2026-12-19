@@ -25,10 +25,15 @@ STM_REPLAY="$(grep '^c05 ' target/stm-opacity/global-try.txt | head -n 1)" \
 STM_REPLAY="$(grep '^c05 ' target/stm-opacity/tl2-bounded.txt | head -n 1)" \
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_tl2 -- --ignored --nocapture
+STM_REPLAY="$(grep '^c05 ' target/stm-opacity/norec-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_norec -- --ignored --nocapture
 ```
 
 TL2 では時計と版付きロックの読取も `Load` として 1 ステップずつ実行する。
 C10 では更新先のロック取得直後に保持者を止め、同じセルの読取競合を確認する。
+NOrec では番号の読取を `Load`、既読値の再検証と候補の再読をそれぞれ `Candidate` として記録する。
+C10 では更新者が CAS で奇数を取得した直後に止め、競合側が開始時に試行上限に達することを確認する。
 
 検査器は各接頭辞で両方の逐次順を試し、実時間順と本体に返した値を照合する。
 `Candidate` は未検証の値で、読取値としては `ReadOut(Ok(...))` を使う。

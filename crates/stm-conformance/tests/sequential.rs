@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use stm::{Backend, Error, Policy, Report};
-use stm_backends::{GlobalLock, Tl2};
+use stm_backends::{GlobalLock, Norec, Tl2};
 use stm_workloads::bank::{Context, Stm, increment, read_one, read8, transfer};
 
 // Hot and private counters, eight accounts, then maximum and empty balances.
@@ -124,5 +124,6 @@ fn sequential<B: Backend>() -> Result<(), Error> {
 #[test]
 fn c09_all_requests_and_full_snapshots_match_the_array_model() -> Result<(), Error> {
     sequential::<GlobalLock>()?;
-    sequential::<Tl2>()
+    sequential::<Tl2>()?;
+    sequential::<Norec>()
 }

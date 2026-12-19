@@ -1,5 +1,10 @@
 # 短縮スイートと G05
 
+`smoke.toml` は Global Lock、TL2、NOrec の3方式で5負荷、ワーカー数1・2、
+試行上限1・8、seed 11・29 の全120行を生成する。
+NOrec は読取ごとに再検証1回、更新時に再検証1回と強い CAS 2回を上限とする。
+診断用の `NorecWithCounters` は計測に使用しない。
+
 Linux で、ルートから実行する。Stable Rust の標準 release プロファイルを使う。
 G05 の収集には Python 3.11 以上、cargo-expand、LLD 形式のリンクマップ、
 Rust 名を復元できる GNU nm と objdump を使う。

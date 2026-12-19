@@ -278,3 +278,14 @@ fn exhaustive_tl2() {
 fn replay_tl2() {
     replay::<ModelTl2<Recorder>>();
 }
+
+#[test]
+fn exhaustive_norec() {
+    exhaustive::<ModelNorec<Recorder>>();
+}
+
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/norec-bounded.txt"]
+fn replay_norec() {
+    replay::<ModelNorec<Recorder>>();
+}

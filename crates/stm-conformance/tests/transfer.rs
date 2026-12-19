@@ -4,7 +4,7 @@ mod probe;
 
 use probe::{Event::*, Probe, TRACE};
 use stm::{Backend, ConflictReason, Error, Policy, Report};
-use stm_backends::{GlobalLock, Tl2};
+use stm_backends::{GlobalLock, Norec, Tl2};
 use stm_workloads::bank::{Context, Stm, transfer};
 
 #[test]
@@ -68,13 +68,15 @@ fn example<B: Backend>() -> Result<(), Error> {
 #[test]
 fn c01_transfer_example() -> Result<(), Error> {
     example::<GlobalLock>()?;
-    example::<Tl2>()
+    example::<Tl2>()?;
+    example::<Norec>()
 }
 
 #[test]
 fn transfer_charges_before_branch_exits_arithmetic_and_return() -> Result<(), Error> {
     transfer_budget::<GlobalLock>()?;
-    transfer_budget::<Tl2>()
+    transfer_budget::<Tl2>()?;
+    transfer_budget::<Norec>()
 }
 
 fn transfer_budget<B: Backend>() -> Result<(), Error> {
@@ -146,7 +148,8 @@ fn rollbacks<B: Backend>() -> Result<(), Error> {
 #[test]
 fn c01_transfer_rollbacks_and_reuse() -> Result<(), Error> {
     rollbacks::<GlobalLock>()?;
-    rollbacks::<Tl2>()
+    rollbacks::<Tl2>()?;
+    rollbacks::<Norec>()
 }
 
 #[test]
@@ -193,6 +196,7 @@ fn foreign_handles<B: Backend>() -> Result<(), Error> {
 fn c02_foreign_handles_rejected_in_either_position_before_begin() -> Result<(), Error> {
     foreign_handles::<GlobalLock>()?;
     foreign_handles::<Tl2>()?;
+    foreign_handles::<Norec>()?;
     TRACE.set(Some(Vec::with_capacity(12)));
     foreign_handles::<Probe>()?;
     let events = TRACE.take().unwrap();

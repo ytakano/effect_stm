@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 pub enum Step {
     // Value loads are tentative until read() returns to the body.
     Candidate(usize, u32),
-    #[cfg(feature = "tl2-bounded")]
+    #[cfg(any(feature = "tl2-bounded", feature = "norec-bounded"))]
     Load(u32),
     Store(u32),
     Cas(Result<u32, u32>),
@@ -35,7 +35,7 @@ pub fn candidate<H: Observer>(slot: usize, cell: &AtomicU32) -> u32 {
     value
 }
 
-#[cfg(feature = "tl2-bounded")]
+#[cfg(any(feature = "tl2-bounded", feature = "norec-bounded"))]
 #[inline]
 pub fn load<H: Observer>(word: &AtomicU32) -> u32 {
     let value = word.load(SeqCst);

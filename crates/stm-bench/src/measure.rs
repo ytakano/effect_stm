@@ -12,7 +12,7 @@ use std::{
     time::Instant,
 };
 use stm::{Backend, ConflictReason, Error, Policy, Report};
-use stm_backends::{GlobalLock, Tl2};
+use stm_backends::{GlobalLock, Norec, Tl2};
 use stm_workloads::bank;
 
 type Offsets = fn(usize) -> Option<(usize, Option<usize>)>;
@@ -21,6 +21,7 @@ pub struct Registration {
     pub id: &'static str,
     pub config: &'static str,
     pub terminal_conflicts: Conflicts,
+    pub update_only_conflicts: &'static [ConflictReason],
     offsets: Offsets,
     pub measure: fn(&Registration, Group, &Input, Policy, &Environment) -> Result<Measurement>,
 }
@@ -29,11 +30,13 @@ fn registration<B: Backend>(
     offsets: Offsets,
     config: &'static str,
     terminal_conflicts: Conflicts,
+    update_only_conflicts: &'static [ConflictReason],
 ) -> Registration {
     Registration {
         id: B::ID,
         config,
         terminal_conflicts,
+        update_only_conflicts,
         offsets,
         measure: measure::<B>,
     }
@@ -46,6 +49,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
             GlobalLock::cell_offsets::<N>,
             "1 strong begin CAS, no revalidation",
             |_| &[Begin],
+            &[],
         ),
         registration::<Tl2>(
             Tl2::cell_offsets::<N>,
@@ -63,6 +67,25 @@ pub fn lookup(id: &str) -> Result<Registration> {
                     &[Read, WriteLock, ClockReservation, Validation]
                 }
             },
+            &[WriteLock, ClockReservation, Validation],
+        ),
+        registration::<Norec>(
+            Norec::cell_offsets::<N>,
+            concat!(
+                "u32 sequence (max 2^32-2), at most 1 revalidation per shared read ",
+                "and 1 per update, at most 2 strong CAS per update",
+            ),
+            |workload| match workload {
+                Workload::Read8 => &[],
+                // Every hot update increments the observed cell. A lost
+                // first CAS cannot pass validation to reach the second.
+                Workload::HotInc => &[Begin, Read, Validation],
+                Workload::PrivateInc | Workload::Transfer | Workload::Mixed => {
+                    &[Begin, Read, WriteLock, Validation]
+                }
+            },
+            // A NOrec reader can lose a revalidation race.
+            &[WriteLock],
         ),
     ]
     .into_iter()
