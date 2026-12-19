@@ -1,1 +1,143 @@
-//! Sequential TIR interpreter for differential testing on the host.
+//! Host-only sequential TIR evaluator. The only runtime types used here are
+//! the SPI fault vocabulary. The store supplies independent observations.
+#![forbid(unsafe_code)]
+
+use std::num::NonZeroU32;
+use stm_ir::{Argument, Expression, Instruction, Value, VerifiedProgram};
+use stm_spi::Fault;
+
+/// Arguments in declaration order, after checking handle ownership and bounds.
+#[derive(Clone, Copy, Debug)]
+pub enum Input {
+    Slot(usize),
+    Scalar(u32),
+}
+
+/// A sequential model. Each begin starts fresh and commit and abort consume
+/// the pending changes. A failed begin or commit handles its own cleanup.
+pub trait Store {
+    fn begin(&mut self) -> Result<(), Fault>;
+    fn read(&mut self, slot: usize) -> Result<u32, Fault>;
+    fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault>;
+    fn abort(&mut self, fault: Fault);
+    fn commit(&mut self) -> Result<(), Fault>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Outcome {
+    /// A terminal Conflict denotes retry limit exhaustion with that reason.
+    pub result: Result<u32, Fault>,
+    pub attempts: u32,
+    pub conflicts: u32,
+}
+
+/// Evaluate a request, charging every instruction even above the static bound.
+/// Panics for an input signature that does not match the verified program.
+pub fn run(
+    program: &VerifiedProgram,
+    inputs: &[Input],
+    store: &mut impl Store,
+    limit: NonZeroU32,
+    budget: u32,
+) -> Outcome {
+    assert_eq!(inputs.len(), program.arguments().len());
+    assert!(inputs.iter().zip(program.arguments()).all(|pair| matches!(
+        pair,
+        (Input::Slot(_), Argument::Cell) | (Input::Scalar(_), Argument::Scalar)
+    )));
+
+    let mut conflicts = 0;
+    for attempts in 1..=limit.get() {
+        let result = store
+            .begin()
+            .and_then(|()| match evaluate(program, inputs, store, budget) {
+                Ok(value) => store.commit().map(|()| value),
+                Err(fault) => {
+                    store.abort(fault);
+                    Err(fault)
+                }
+            });
+        if matches!(result, Err(Fault::Conflict(_))) {
+            conflicts += 1;
+            if attempts < limit.get() {
+                continue;
+            }
+        }
+        return Outcome {
+            result,
+            attempts,
+            conflicts,
+        };
+    }
+    unreachable!("the attempt limit is positive")
+}
+
+fn evaluate(
+    program: &VerifiedProgram,
+    inputs: &[Input],
+    store: &mut impl Store,
+    budget: u32,
+) -> Result<u32, Fault> {
+    let slot = |i: usize| match inputs[i] {
+        Input::Slot(s) => s,
+        _ => unreachable!("verified cell argument"),
+    };
+    // Verified booleans occupy their own registers and are encoded as 0/1.
+    let mut registers = vec![0; program.registers().len()];
+    let mut returns = Vec::new();
+    let mut pc = 0;
+    for _ in 0..budget {
+        let value = |operand| match operand {
+            Value::Constant(n) => n,
+            Value::Scalar(i) => match inputs[i] {
+                Input::Scalar(n) => n,
+                _ => unreachable!("verified scalar argument"),
+            },
+            Value::Register(i) => registers[i],
+        };
+        let instruction = program.instructions()[pc];
+        pc += 1;
+        match instruction {
+            Instruction::Let(dst, expr) => {
+                registers[dst] = match expr {
+                    Expression::Copy(v) => value(v),
+                    Expression::Read(i) => store.read(slot(i))?,
+                    Expression::SameSlot(a, b) => u32::from(slot(a) == slot(b)),
+                    Expression::Less(a, b) => u32::from(value(a) < value(b)),
+                    Expression::Equal(a, b) => u32::from(value(a) == value(b)),
+                    Expression::CheckedAdd(a, b) => {
+                        u32::try_from(u64::from(value(a)) + u64::from(value(b)))
+                            .map_err(|_| Fault::Arithmetic)?
+                    }
+                    Expression::CheckedSub(a, b) => {
+                        u32::try_from(i64::from(value(a)) - i64::from(value(b)))
+                            .map_err(|_| Fault::Arithmetic)?
+                    }
+                }
+            }
+            Instruction::Write(i, v) => store.write(slot(i), value(v))?,
+            Instruction::If { condition, end } => {
+                if value(condition) == 0 {
+                    pc = end;
+                }
+            }
+            Instruction::Inline { dst, end } => returns.push((dst, end)),
+            Instruction::Check(v) => {
+                if value(v) == 0 {
+                    return Err(Fault::WouldBlock);
+                }
+            }
+            Instruction::Return(v) => {
+                let result = value(v);
+                let Some((dst, end)) = returns.pop() else {
+                    return Ok(result);
+                };
+                registers[dst] = result;
+                pc = end;
+            }
+            Instruction::Abort(v) => return Err(Fault::Aborted(value(v))),
+            Instruction::Retry => return Err(Fault::WouldBlock),
+        }
+    }
+    Err(Fault::Budget)
+}

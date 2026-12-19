@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 stm-ir.workspace = true
+stm-spi.workspace = true
 
 [lints]
 workspace = true

@@ -84,6 +84,7 @@ name = "stm-reference"
 version = "0.1.0"
 dependencies = [
  "stm-ir",
+ "stm-spi",
 ]
 
 [[package]]
