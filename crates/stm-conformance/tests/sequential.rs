@@ -127,3 +127,8 @@ fn c09_all_requests_and_full_snapshots_match_the_array_model() -> Result<(), Err
     sequential::<Tl2>()?;
     sequential::<Norec>()
 }
+
+#[path = "sequential/extensions.rs"]
+mod extensions;
+#[path = "sequential/inspect.rs"]
+mod inspect;

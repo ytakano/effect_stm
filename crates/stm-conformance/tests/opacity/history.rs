@@ -43,7 +43,7 @@ struct Attempt {
 }
 
 impl Attempt {
-    fn accept(&mut self, event: Event, other_finished: bool) -> bool {
+    fn accept(&mut self, event: Event, other_finished: bool, size: usize) -> bool {
         if self.committed.is_some() {
             return false;
         }
@@ -60,7 +60,8 @@ impl Attempt {
                     self.committed = Some(false);
                 }
             }
-            (None, Read(0..2) | Write(0..2, _) | Commit | Abort)
+            (None, Read(i) | Write(i, _)) if i >= size => return false,
+            (None, Read(_) | Write(_, _) | Commit | Abort)
                 if self.started && (!self.failed || event == Abort) =>
             {
                 self.pending = Some(event);
@@ -92,7 +93,7 @@ impl Attempt {
         true
     }
 
-    fn execute(&self, mut cells: [u32; 2]) -> Option<[u32; 2]> {
+    fn execute<const N: usize>(&self, mut cells: [u32; N]) -> Option<[u32; N]> {
         for op in &self.operations {
             match *op {
                 Op::Read(i, v) if cells[i] != v => return None,
@@ -104,7 +105,11 @@ impl Attempt {
     }
 }
 
-fn possible(attempts: &[Attempt; 2], initial: [u32; 2], expected: Option<[u32; 2]>) -> bool {
+fn possible<const N: usize>(
+    attempts: &[Attempt; 2],
+    initial: [u32; N],
+    expected: Option<[u32; N]>,
+) -> bool {
     for i in 0..2 {
         let first = &attempts[i];
         let second = &attempts[1 - i];
@@ -142,10 +147,10 @@ fn possible(attempts: &[Attempt; 2], initial: [u32; 2], expected: Option<[u32; 2
 }
 
 /// One-based prefix length, with the final store as an optional extra observation.
-pub fn failure(
-    initial: [u32; 2],
+pub fn failure<const N: usize>(
+    initial: [u32; N],
     events: &[(usize, Event)],
-    final_store: Option<[u32; 2]>,
+    final_store: Option<[u32; N]>,
 ) -> Option<usize> {
     let mut attempts = [Attempt::default(), Attempt::default()];
     for (n, &(id, event)) in events.iter().enumerate() {
@@ -153,7 +158,7 @@ pub fn failure(
             return Some(n + 1);
         }
         let other_finished = attempts[1 - id].committed.is_some();
-        if !attempts[id].accept(event, other_finished) || !possible(&attempts, initial, None) {
+        if !attempts[id].accept(event, other_finished, N) || !possible(&attempts, initial, None) {
             return Some(n + 1);
         }
     }

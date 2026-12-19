@@ -189,7 +189,7 @@ fn lowering_stops_at_limits_before_verification() {
 }
 
 #[test]
-fn fingerprint_version_one_covers_each_instruction_and_operand() {
+fn fingerprint_version_two_preserves_existing_tags_and_adds_operators() {
     let p = transaction(
         "a:Var,b:Var,n:u32",
         "
@@ -203,7 +203,9 @@ fn fingerprint_version_one_covers_each_instruction_and_operand() {
     ",
     )
     .unwrap();
-    assert_eq!(p.program_hash(), 0x84c9_d6e1_258f_415a);
+    assert_eq!(p.program_hash(), 0x82db_fb3d_8025_9cfd);
+    let operators = transaction("", "!1 * 2 / 3 % 4 << 5 >> 6 & 7 ^ 8 | 9").unwrap();
+    assert_eq!(operators.program_hash(), 0xfffe_3886_2882_0a61);
 }
 
 #[test]
@@ -438,5 +440,94 @@ fn inline_and_check_fingerprints_track_semantics_without_source_names() {
     assert_ne!(
         hash(defs, "first(put(a,1),put(a,2))"),
         hash(defs, "first(put(a,2),put(a,1))")
+    );
+}
+
+#[test]
+fn operator_precedence_order_and_fingerprints() {
+    let plain = transaction(
+        "",
+        "check(1 | 2 ^ 3 & 4 << 5 + !6 * 7 / 8 % 9 >> 10 == 11); 0",
+    )
+    .unwrap();
+    let grouped = transaction(
+        "",
+        "check((1 | (2 ^ (3 & ((4 << (5 + (((!6 * 7) / 8) % 9))) >> 10)))) == 11); 0",
+    )
+    .unwrap();
+    assert_eq!(plain.instructions(), grouped.instructions());
+    assert_eq!(plain.program_hash(), grouped.program_hash());
+    assert_eq!(plain.longest_path(), 13);
+    let mut hashes = std::collections::HashSet::new();
+    for op in ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"] {
+        for (left, right) in [(1, 2), (2, 1)] {
+            let p = transaction("", &format!("{left}{op}{right}")).unwrap();
+            assert!(hashes.insert(p.program_hash()));
+        }
+    }
+    assert_ne!(
+        transaction("", "!1").unwrap().program_hash(),
+        transaction("", "let x=1; x").unwrap().program_hash()
+    );
+    let p = transaction("a:Var,b:Var", "read(a) / 0 + !read(b)").unwrap();
+    assert_eq!(
+        p.instructions(),
+        &[
+            Let(0, Read(0)),
+            Let(1, CheckedDiv(Register(0), Constant(0))),
+            Let(2, Read(1)),
+            Let(3, Not(Register(2))),
+            Let(4, CheckedAdd(Register(1), Register(3))),
+            Return(Register(4))
+        ]
+    );
+    let p = with_helpers("fn f(x:u32)->u32{check(!(x<1)); !x << 1}", "f(n)").unwrap();
+    assert!(p.effects().may_block);
+    assert!(p.instructions().contains(&Let(3, Not(Scalar(1)))));
+}
+
+#[test]
+fn g01_operator_limits_and_invalid_types() {
+    assert_eq!(
+        transaction("", &("!".repeat(64) + "0"))
+            .unwrap()
+            .longest_path(),
+        65
+    );
+    for n in [65, 10000] {
+        assert_eq!(
+            transaction("", &("!".repeat(n) + "0"))
+                .unwrap_err()
+                .to_string(),
+            "too many unary operators"
+        );
+    }
+    for bad in ["1<2<3", "1==2<3", "1<2==3", "1==2==3"] {
+        assert_eq!(
+            transaction("", bad).unwrap_err().to_string(),
+            "chained comparison"
+        );
+    }
+    for bad in [
+        "1< <2",
+        "1> >2",
+        "1&&2",
+        "1||2",
+        "1!=2",
+        "1<<=2",
+        "!a",
+        "!(1<2)",
+        "check(!1);0",
+        "(1<2)*1",
+        "1 ^ (1<2)",
+        "1 << !same_slot(a,a)",
+        "!external()",
+    ] {
+        assert!(transaction("a:Var", bad).is_err(), "{bad}");
+    }
+    let deep = "1<1|1^1&1<<1+1*(".repeat(254) + "1" + &")".repeat(254);
+    assert_eq!(
+        transaction("", &deep).unwrap_err().to_string(),
+        "too many registers"
     );
 }

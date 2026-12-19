@@ -4,15 +4,16 @@ use stm_ir::VerifiedProgram;
 use stm_reference::{Input, Store};
 use stm_spi::{ConflictReason, Fault};
 
-struct Model<'a> {
-    cells: [u32; N],
+struct Model<'a, const S: usize> {
+    cells: [u32; S],
+    steps: Vec<u32>,
     read_cap: usize,
     write_cap: usize,
     script: &'a Script,
     attempts: Vec<History>,
 }
 
-impl Model<'_> {
+impl<const S: usize> Model<'_, S> {
     fn action(&self) -> Option<Action> {
         self.script
             .get(&(
@@ -59,6 +60,7 @@ fn scripted_read_respects_store_bounds_and_aborts_without_recording_a_slot() {
         read_cap: 1,
         write_cap: 1,
         script: &script,
+        steps: Vec::new(),
         attempts: Vec::new(),
     };
     model.begin().unwrap();
@@ -71,9 +73,14 @@ fn scripted_read_respects_store_bounds_and_aborts_without_recording_a_slot() {
     model.commit().unwrap();
 }
 
-impl Store for Model<'_> {
+impl<const S: usize> Store for Model<'_, S> {
+    fn instruction(&mut self) {
+        *self.steps.last_mut().unwrap() += 1;
+    }
+
     fn begin(&mut self) -> Result<(), Fault> {
         self.attempts.push(History::default());
+        self.steps.push(0);
         let result = match self.action() {
             Some(Action::Conflict(reason)) => Err(Fault::Conflict(reason)),
             _ => Ok(()),
@@ -91,7 +98,7 @@ impl Store for Model<'_> {
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
         let result = if let Some(Action::Conflict(reason)) = self.action() {
             Err(Fault::Conflict(reason))
-        } else if slot >= N {
+        } else if slot >= S {
             Err(Fault::OutOfBounds)
         } else if self.current().writes.len() == self.write_cap
             && !self.current().writes.contains_key(&slot)
@@ -131,11 +138,20 @@ pub(super) fn execute<const R: usize, const W: usize>(
     inputs: &[Input],
     case: &super::Case,
 ) -> Trace {
+    counted::<R, W, N>(program, inputs, case).0
+}
+
+pub(super) fn counted<const R: usize, const W: usize, const S: usize>(
+    program: &VerifiedProgram,
+    inputs: &[Input],
+    case: &super::Case<S, impl std::fmt::Debug>,
+) -> (Trace<S>, Vec<u32>) {
     let mut model = Model {
         cells: case.initial,
         read_cap: R,
         write_cap: W,
         script: &case.script,
+        steps: Vec::new(),
         attempts: Vec::new(),
     };
     let outcome = stm_reference::run(
@@ -145,9 +161,12 @@ pub(super) fn execute<const R: usize, const W: usize>(
         case.limit.try_into().unwrap(),
         case.budget,
     );
-    Trace {
-        attempts: model.attempts,
-        cells: model.cells,
-        outcome,
-    }
+    (
+        Trace {
+            attempts: model.attempts,
+            cells: model.cells,
+            outcome,
+        },
+        model.steps,
+    )
 }

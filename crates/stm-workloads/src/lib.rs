@@ -5,3 +5,7 @@
 
 mod transactions;
 pub use transactions::bank;
+
+#[path = "bits.rs"]
+mod bit_transactions;
+pub use bit_transactions::bits;

@@ -16,6 +16,8 @@ pub enum Input {
 /// A sequential model. Each begin starts fresh and commit and abort consume
 /// the pending changes. A failed begin or commit handles its own cleanup.
 pub trait Store {
+    /// Called once per charged instruction, including the one that fails.
+    fn instruction(&mut self) {}
     fn begin(&mut self) -> Result<(), Fault>;
     fn read(&mut self, slot: usize) -> Result<u32, Fault>;
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault>;
@@ -87,6 +89,7 @@ fn evaluate(
     let mut returns = Vec::new();
     let mut pc = 0;
     for _ in 0..budget {
+        store.instruction();
         let value = |operand| match operand {
             Value::Constant(n) => n,
             Value::Scalar(i) => match inputs[i] {
@@ -105,6 +108,39 @@ fn evaluate(
                     Expression::SameSlot(a, b) => u32::from(slot(a) == slot(b)),
                     Expression::Less(a, b) => u32::from(value(a) < value(b)),
                     Expression::Equal(a, b) => u32::from(value(a) == value(b)),
+                    Expression::Not(v) => match program.registers()[dst] {
+                        stm_ir::Type::Bool => u32::from(value(v) == 0),
+                        stm_ir::Type::U32 => !value(v),
+                    },
+                    Expression::BitAnd(a, b) => value(a) & value(b),
+                    Expression::BitOr(a, b) => value(a) | value(b),
+                    Expression::BitXor(a, b) => value(a) ^ value(b),
+                    Expression::CheckedMul(a, b) => {
+                        u32::try_from(u64::from(value(a)) * u64::from(value(b)))
+                            .map_err(|_| Fault::Arithmetic)?
+                    }
+                    Expression::CheckedDiv(a, b) | Expression::CheckedRem(a, b) => {
+                        let (a, b) = (value(a), value(b));
+                        if b == 0 {
+                            return Err(Fault::Arithmetic);
+                        }
+                        if matches!(expr, Expression::CheckedDiv(..)) {
+                            a / b
+                        } else {
+                            a % b
+                        }
+                    }
+                    Expression::CheckedShl(a, b) | Expression::CheckedShr(a, b) => {
+                        let (a, b) = (value(a), value(b));
+                        if b >= u32::BITS {
+                            return Err(Fault::Arithmetic);
+                        }
+                        if matches!(expr, Expression::CheckedShl(..)) {
+                            a << b
+                        } else {
+                            a >> b
+                        }
+                    }
                     Expression::CheckedAdd(a, b) => {
                         u32::try_from(u64::from(value(a)) + u64::from(value(b)))
                             .map_err(|_| Fault::Arithmetic)?

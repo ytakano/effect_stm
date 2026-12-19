@@ -27,12 +27,12 @@ fn record(event: Event) {
     ATTEMPTS.with_borrow_mut(|attempts| attempts.last_mut().unwrap().events.push(event));
 }
 
-struct Mock;
-struct Store<const N: usize> {
+pub(super) struct Mock;
+pub(super) struct Store<const N: usize> {
     cells: [AtomicU32; N],
     busy: AtomicBool,
 }
-struct Tx<'a, const N: usize, const R: usize, const W: usize> {
+pub(super) struct Tx<'a, const N: usize, const R: usize, const W: usize> {
     store: &'a Store<N>,
     log: &'a mut Log<R, W>,
 }
@@ -151,39 +151,48 @@ fn fault(error: Error) -> Fault {
 }
 
 pub(super) fn execute<const R: usize, const W: usize>(case: &Case) -> Trace {
+    capture(case, |policy| {
+        if let Request::Probe(i, n, j) = case.request {
+            let store = paths::Stm::<Mock, _>::new(case.initial);
+            let mut cx = paths::Context::<Mock, R, W>::new();
+            let call =
+                paths::probe::bind(&store, store.tvar(i).unwrap(), n, store.tvar(j).unwrap())
+                    .unwrap();
+            (call.run(&mut cx, policy), store.into_values())
+        } else {
+            let store = bank::Stm::<Mock, _>::new(case.initial);
+            let mut cx = bank::Context::<Mock, R, W>::new();
+            let slot = |i| store.tvar(i).unwrap();
+            let report = match case.request {
+                Request::Increment(i) => bank::increment::bind(&store, slot(i))
+                    .unwrap()
+                    .run(&mut cx, policy),
+                Request::Read8(slots) => {
+                    let [a, b, c, d, e, f, g, h] = slots.map(slot);
+                    bank::read8::bind(&store, a, b, c, d, e, f, g, h)
+                        .unwrap()
+                        .run(&mut cx, policy)
+                }
+                Request::Transfer(i, j, n) => bank::transfer::bind(&store, slot(i), slot(j), n)
+                    .unwrap()
+                    .run(&mut cx, policy),
+                Request::Probe(..) => unreachable!(),
+            };
+            (report, store.into_values())
+        }
+    })
+}
+
+pub(super) fn capture<const S: usize>(
+    case: &Case<S, impl std::fmt::Debug>,
+    run: impl FnOnce(Policy) -> (stm::Report<u32>, [u32; S]),
+) -> Trace<S> {
     SCRIPT.set(case.script.clone());
     ATTEMPTS.set(Vec::new());
     let policy = Policy::max_attempts(case.limit)
         .unwrap()
         .with_instruction_budget(case.budget);
-    let (report, cells) = if let Request::Probe(i, n, j) = case.request {
-        let store = paths::Stm::<Mock, _>::new(case.initial);
-        let mut cx = paths::Context::<Mock, R, W>::new();
-        let call =
-            paths::probe::bind(&store, store.tvar(i).unwrap(), n, store.tvar(j).unwrap()).unwrap();
-        (call.run(&mut cx, policy), store.into_values())
-    } else {
-        let store = bank::Stm::<Mock, _>::new(case.initial);
-        let mut cx = bank::Context::<Mock, R, W>::new();
-        let slot = |i| store.tvar(i).unwrap();
-        let report = match case.request {
-            Request::Increment(i) => bank::increment::bind(&store, slot(i))
-                .unwrap()
-                .run(&mut cx, policy),
-            Request::Read8(slots) => {
-                let [a, b, c, d, e, f, g, h] = slots.map(slot);
-                bank::read8::bind(&store, a, b, c, d, e, f, g, h)
-                    .unwrap()
-                    .run(&mut cx, policy)
-            }
-            Request::Transfer(i, j, n) => bank::transfer::bind(&store, slot(i), slot(j), n)
-                .unwrap()
-                .run(&mut cx, policy),
-            Request::Probe(..) => unreachable!(),
-        };
-        (report, store.into_values())
-    };
-
+    let (report, cells) = run(policy);
     let outcome = Outcome {
         result: report.result.map_err(fault),
         attempts: report.attempts,

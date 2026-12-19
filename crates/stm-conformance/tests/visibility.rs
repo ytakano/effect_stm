@@ -182,6 +182,10 @@ fn public_call_compiles_but_internal_state_and_live_borrows_are_protected() {
         pub transaction R() -> u32 {{ 1 }}
         pub transaction W() -> u32 {{ 2 }}
         pub transaction u32() -> u32 {{ 3 }}
+        pub transaction operators(n: u32) -> u32 {{
+            check(!(n < 1));
+            !n * 2 / 3 % 4 << 5 >> 6 & 7 ^ 8 | 9
+        }}
         pub transaction deep(n: u32) -> u32 {{
             let c = n < 2;
             {}retry(); {}
@@ -202,6 +206,7 @@ fn main() {{}}
         Some(("E0425", "helper")),
     );
 
+    let too_many_negations = "!".repeat(65) + "n";
     for (case, body, location, message) in [
         ("unknown", "mystery", ":4:13:", "unknown DSL name"),
         (
@@ -210,6 +215,14 @@ fn main() {{}}
             ":4:13:",
             "TypeMismatch",
         ),
+        (
+            "unary_limit",
+            too_many_negations.as_str(),
+            ":4:77:",
+            "too many unary operators",
+        ),
+        ("chained", "n < 1 == 2", ":4:19:", "chained comparison"),
+        ("bool_shift", "n << (n < 1)", ":4:15:", "TypeMismatch"),
         ("missing_exit", "let x = n;", ":5:9:", "MissingExit"),
         (
             "method",

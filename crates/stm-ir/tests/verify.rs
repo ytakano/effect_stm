@@ -195,3 +195,36 @@ fn g01_inline_results_require_a_scoped_initialized_return() {
         Error::Uninitialized,
     );
 }
+
+#[test]
+fn g01_forged_operator_operands() {
+    for op in [
+        CheckedMul, CheckedDiv, CheckedRem, CheckedShl, CheckedShr, BitAnd, BitOr, BitXor,
+    ] {
+        for expr in [op(Register(0), ZERO), op(ZERO, Register(0))] {
+            reject(vec![FLAG, Let(1, expr), Retry], Error::TypeMismatch);
+        }
+        reject(
+            vec![Let(0, op(Scalar(0), ZERO)), Retry],
+            Error::InvalidArgument,
+        );
+    }
+    reject(
+        vec![Let(0, Not(Register(usize::MAX))), Retry],
+        Error::InvalidRegister,
+    );
+    reject(
+        vec![FLAG, Let(1, Not(Register(0))), Return(Register(1))],
+        Error::TypeMismatch,
+    );
+    reject(
+        vec![
+            FLAG,
+            branch(3),
+            Let(1, Read(0)),
+            Let(2, Not(Register(1))),
+            Retry,
+        ],
+        Error::Uninitialized,
+    );
+}

@@ -1,7 +1,7 @@
-use super::{Case, Definition, Trace};
+use super::{Definition, Trace};
 use std::{fs, io, path::PathBuf};
 
-pub(super) fn difference(expected: &Trace, actual: &Trace) -> String {
+pub(super) fn difference<const S: usize>(expected: &Trace<S>, actual: &Trace<S>) -> String {
     for i in 0..expected.attempts.len().max(actual.attempts.len()) {
         let (Some(a), Some(b)) = (expected.attempts.get(i), actual.attempts.get(i)) else {
             return format!("attempt={} operation=0 (missing attempt)", i + 1);
@@ -28,11 +28,11 @@ pub(super) fn difference(expected: &Trace, actual: &Trace) -> String {
     )
 }
 
-pub(super) fn save<const R: usize, const W: usize>(
+pub(super) fn save<const R: usize, const W: usize, const S: usize>(
     definition: &Definition,
-    case: &Case,
-    expected: &Trace,
-    actual: &Trace,
+    case: &impl std::fmt::Debug,
+    expected: &Trace<S>,
+    actual: &Trace<S>,
 ) -> io::Result<PathBuf> {
     let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/counterexamples");
     fs::create_dir_all(&directory)?;

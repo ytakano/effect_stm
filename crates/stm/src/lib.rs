@@ -16,10 +16,13 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// A `pub mod` contains one or more `pub transaction` definitions taking
 /// `Var` handles and `u32` scalars and returning `u32`. The DSL supports immutable
 /// `let` bindings, `if` without `else`, `return` or a final expression, checked
-/// `+` and `-`, comparisons `<` and `==`, and the built-ins `same_slot`, `read`,
+/// `+`, `-`, `*`, `/`, `%`, shifts, bitwise `&`, `^`, `|`, unary `!` (also on
+/// booleans), comparisons `<` and `==`, and the built-ins `same_slot`, `read`,
 /// `write`, `abort(code)`, `check(condition)` and `retry()`. A false check or
 /// `retry()` returns [`Error::WouldBlock`]. Arbitrary Rust calls, macros,
-/// external state and loops are forbidden.
+/// external state and loops are forbidden. Division or remainder by zero,
+/// arithmetic overflow and shifts by 32 or more return [`Error::Arithmetic`].
+/// Valid shifts discard displaced bits and shift in zeroes.
 ///
 /// Private `fn` definitions use the same argument and result types. Calls
 /// evaluate arguments once from left to right and inline the helper body.

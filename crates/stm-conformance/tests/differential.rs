@@ -5,6 +5,8 @@
 mod aot;
 #[path = "differential/diagnostics.rs"]
 mod diagnostics;
+#[path = "differential/extensions.rs"]
+mod extensions;
 #[path = "differential/model.rs"]
 mod model;
 include!("differential/fixtures.rs");
@@ -43,16 +45,16 @@ enum Action {
 type Script = BTreeMap<(usize, usize), Action>;
 
 #[derive(Debug, Clone)]
-struct Case {
-    initial: [u32; N],
-    request: Request,
+struct Case<const S: usize = N, Q = Request> {
+    initial: [u32; S],
+    request: Q,
     script: Script,
     limit: u32,
     budget: u32,
 }
 
-impl Case {
-    fn new(initial: [u32; N], request: Request) -> Self {
+impl<const S: usize, Q> Case<S, Q> {
+    fn new(initial: [u32; S], request: Q) -> Self {
         Self {
             initial,
             request,
@@ -80,10 +82,10 @@ struct History {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Trace {
+struct Trace<const S: usize = N> {
     attempts: Vec<History>,
     outcome: Outcome,
-    cells: [u32; N],
+    cells: [u32; S],
 }
 
 struct Definition {
@@ -103,8 +105,6 @@ impl Definition {
             Probe(..) => include_str!("differential/fixtures.rs"),
             _ => include_str!("../../stm-workloads/src/transactions.rs"),
         };
-        let invocation: syn::Macro = syn::parse_str(dsl).unwrap();
-        let module = stm_compiler::compile(invocation.tokens).unwrap();
         let (name, hash, k, inputs) = match request {
             Increment(i) => (
                 "increment",
@@ -131,6 +131,18 @@ impl Definition {
                 vec![Slot(i), Scalar(n), Slot(j)],
             ),
         };
+        Self::compile(dsl, name, hash, k, inputs)
+    }
+
+    fn compile(
+        dsl: &'static str,
+        name: &'static str,
+        hash: u64,
+        k: u32,
+        inputs: Vec<Input>,
+    ) -> Self {
+        let invocation: syn::Macro = syn::parse_str(dsl).unwrap();
+        let module = stm_compiler::compile(invocation.tokens).unwrap();
         let transaction = module
             .transactions
             .iter()
@@ -157,7 +169,7 @@ impl Definition {
         let reference = model::execute::<R, W>(program, &self.inputs, case);
         let actual = aot::execute::<R, W>(case);
         if self.metadata_mismatch.is_some() || reference != actual {
-            let path = diagnostics::save::<R, W>(self, case, &reference, &actual).unwrap();
+            let path = diagnostics::save::<R, W, N>(self, case, &reference, &actual).unwrap();
             panic!("differential mismatch saved in {}", path.display());
         }
         actual
@@ -401,7 +413,7 @@ fn counterexample_includes_first_difference_and_reproduction_data() {
     assert!(diagnostics::difference(&expected, &changed).starts_with("attempt=2 operation=<end>"));
     changed.outcome.result = expected.outcome.result;
     changed.attempts[1].events[2] = Event::Write(1, 999, Ok(()));
-    let path = diagnostics::save::<1, 1>(&definition, &case, &expected, &changed).unwrap();
+    let path = diagnostics::save::<1, 1, N>(&definition, &case, &expected, &changed).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     for field in [
@@ -429,7 +441,7 @@ fn counterexample_includes_first_difference_and_reproduction_data() {
     stale.metadata_mismatch = Some((stale.hash, stale.k as usize));
     stale.hash ^= 1;
     stale.k += 1;
-    let path = diagnostics::save::<1, 1>(&stale, &case, &expected, &expected).unwrap();
+    let path = diagnostics::save::<1, 1, N>(&stale, &case, &expected, &expected).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     assert!(text.contains("program metadata before begin"));

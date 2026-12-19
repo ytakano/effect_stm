@@ -209,6 +209,11 @@ fn value(v: Value) -> TokenStream {
     }
 }
 
+fn checked(a: Value, b: Value, op: TokenStream) -> TokenStream {
+    let (a, b) = (value(a), value(b));
+    quote!(primitive::u32::#op(#a, #b).ok_or(Fault::Arithmetic)?)
+}
+
 fn expression(expr: Expression) -> TokenStream {
     match expr {
         Expression::Copy(v) => value(v),
@@ -220,14 +225,28 @@ fn expression(expr: Expression) -> TokenStream {
             let (a, b) = (argument(a), argument(b));
             quote!(self.#a == self.#b)
         }
-        Expression::CheckedAdd(a, b) | Expression::CheckedSub(a, b) => {
+        Expression::CheckedAdd(a, b) => checked(a, b, quote!(checked_add)),
+        Expression::CheckedSub(a, b) => checked(a, b, quote!(checked_sub)),
+        Expression::CheckedMul(a, b) => checked(a, b, quote!(checked_mul)),
+        Expression::CheckedDiv(a, b) => checked(a, b, quote!(checked_div)),
+        Expression::CheckedRem(a, b) => checked(a, b, quote!(checked_rem)),
+        Expression::CheckedShl(a, b) => checked(a, b, quote!(checked_shl)),
+        Expression::CheckedShr(a, b) => checked(a, b, quote!(checked_shr)),
+        Expression::BitAnd(a, b) => {
             let (a, b) = (value(a), value(b));
-            let op = if matches!(expr, Expression::CheckedAdd(..)) {
-                quote!(checked_add)
-            } else {
-                quote!(checked_sub)
-            };
-            quote!(primitive::u32::#op(#a, #b).ok_or(Fault::Arithmetic)?)
+            quote!(#a & #b)
+        }
+        Expression::BitXor(a, b) => {
+            let (a, b) = (value(a), value(b));
+            quote!(#a ^ #b)
+        }
+        Expression::BitOr(a, b) => {
+            let (a, b) = (value(a), value(b));
+            quote!(#a | #b)
+        }
+        Expression::Not(v) => {
+            let v = value(v);
+            quote!(!#v)
         }
         Expression::Less(a, b) => {
             let (a, b) = (value(a), value(b));

@@ -12,7 +12,7 @@ use stm::Fault;
 
 const LIMIT: usize = 2;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Case(&'static str, [u32; 2], [Program; 2]);
 
 const CASES: &[Case] = &[
@@ -25,10 +25,10 @@ const CASES: &[Case] = &[
 ];
 
 #[derive(Debug, Eq, PartialEq)]
-struct Run {
+struct Run<const N: usize> {
     trace: Vec<(usize, Event)>,
     choices: String,
-    values: [u32; 2],
+    values: [u32; N],
     reports: [Report<u32>; 2],
     switches: usize,
 }
@@ -73,18 +73,62 @@ fn matches_report(
     false
 }
 
-impl Run {
-    fn failure(&self, Case(_, initial, programs): Case) -> Option<usize> {
-        history::failure(initial, &self.trace, Some(self.values)).or_else(|| {
-            let valid = programs.into_iter().enumerate().all(|(id, program)| {
-                let events = self
-                    .trace
-                    .iter()
-                    .filter_map(|&(worker, e)| (id == worker).then_some(e));
-                matches_report(program, events, &self.reports[id])
+type Workers<'a> = &'a (dyn Fn(usize) -> Report<u32> + Sync + 'a);
+
+trait Scenario<const N: usize>: std::fmt::Debug + Copy {
+    fn name(self) -> &'static str;
+    fn initial(self) -> [u32; N];
+    fn max_ops(self) -> usize;
+    fn execute<B: Backend>(
+        self,
+        drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
+    ) -> ([Report<u32>; 2], [u32; N]);
+    fn valid(self, run: &Run<N>) -> bool;
+}
+
+impl Scenario<2> for Case {
+    fn name(self) -> &'static str {
+        self.0
+    }
+    fn initial(self) -> [u32; 2] {
+        self.1
+    }
+    fn max_ops(self) -> usize {
+        3
+    }
+    fn execute<B: Backend>(
+        self,
+        drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
+    ) -> ([Report<u32>; 2], [u32; 2]) {
+        let db = Db::<B>::new(self.1);
+        let reports = drive(&|id| self.2[id].run(&db, &mut Cx::new(), 1));
+        (reports, db.into_values())
+    }
+    fn valid(self, run: &Run<2>) -> bool {
+        self.2
+            .into_iter()
+            .enumerate()
+            .all(|(id, program)| matches_report(program, run.events(id), &run.reports[id]))
+    }
+}
+
+impl<const N: usize> Run<N> {
+    fn events(&self, id: usize) -> impl Iterator<Item = Event> + '_ {
+        self.trace
+            .iter()
+            .filter_map(move |&(worker, e)| (id == worker).then_some(e))
+    }
+
+    fn failure(&self, case: impl Scenario<N>) -> Option<usize> {
+        history::failure(case.initial(), &self.trace, Some(self.values)).or_else(|| {
+            // Check the observed operation bound and reports after the final store.
+            let bounded = (0..2).all(|id| {
+                self.events(id)
+                    .filter(|e| matches!(e, Event::Read(_) | Event::Write(..)))
+                    .count()
+                    <= case.max_ops()
             });
-            // The reports are checked after the final store.
-            (!valid).then_some(self.trace.len() + 2)
+            (!(bounded && case.valid(self))).then_some(self.trace.len() + 2)
         })
     }
 }
@@ -138,80 +182,87 @@ fn terminal_responses_reject_mismatched_reports() {
     ));
 }
 
-fn run<B: Backend>(
-    Case(_, initial, programs): Case,
+fn run<B: Backend, const N: usize>(
+    case: impl Scenario<N>,
     prefix: &str,
     mut branches: Option<&mut Vec<String>>,
-) -> Run {
-    let db = Db::<Observed<B>>::new(initial);
+) -> Run<N> {
     let mut trace = Vec::new();
     let mut choices = String::new();
     let mut switches = 0;
-    let reports = thread::scope(|s| {
-        let worker = |program: Program| {
-            let (gate, port) = Gate::new();
-            let store = &db;
-            let handle = s.spawn(move || port.run(|| program.run(store, &mut Cx::new(), 1)));
-            (gate, handle)
-        };
-        let [(a, first), (b, second)] = programs.map(worker);
-        let gates = [a, b];
-        let mut prev = 0;
-        let mut done = [false; 2];
-        while done != [true; 2] {
-            let forced = done[prev];
-            let can_switch = !choices.is_empty() && !done[0] && !done[1];
-            let default = if forced { 1 - prev } else { prev };
-            let id = if let Some(next) = prefix.as_bytes().get(choices.len()) {
-                assert!(matches!(next, b'0' | b'1'));
-                usize::from(next - b'0')
-            } else {
-                // Only branch at new nodes. The default edge continues
-                // this run; enqueue the other edge once for DFS replay.
-                if (choices.is_empty() || (can_switch && switches < LIMIT))
-                    && let Some(queue) = branches.as_deref_mut()
-                {
-                    queue.push(format!("{choices}{}", 1 - default));
-                }
-                default
+    let (reports, values) = case.execute::<Observed<B>>(|request| {
+        thread::scope(|s| {
+            let worker = |id| {
+                let (gate, port) = Gate::new();
+                let handle = s.spawn(move || port.run(|| request(id)));
+                (gate, handle)
             };
-            assert!(!done[id], "replay selected a finished worker");
-            if can_switch && prev != id {
-                switches += 1;
-                assert!(switches <= LIMIT);
+            let [(a, first), (b, second)] = [0, 1].map(worker);
+            let gates = [a, b];
+            let mut prev = 0;
+            let mut done = [false; 2];
+            while done != [true; 2] {
+                let forced = done[prev];
+                let can_switch = !choices.is_empty() && !done[0] && !done[1];
+                let default = if forced { 1 - prev } else { prev };
+                let id = if let Some(next) = prefix.as_bytes().get(choices.len()) {
+                    assert!(matches!(next, b'0' | b'1'));
+                    usize::from(next - b'0')
+                } else {
+                    // Only branch at new nodes. The default edge continues
+                    // this run; enqueue the other edge once for DFS replay.
+                    if (choices.is_empty() || (can_switch && switches < LIMIT))
+                        && let Some(queue) = branches.as_deref_mut()
+                    {
+                        queue.push(format!("{choices}{}", 1 - default));
+                    }
+                    default
+                };
+                assert!(!done[id], "replay selected a finished worker");
+                if can_switch && prev != id {
+                    switches += 1;
+                    assert!(switches <= LIMIT);
+                }
+                let event = gates[id].next();
+                done[id] = event.terminal();
+                trace.push((id, event));
+                choices.push(if id == 0 { '0' } else { '1' });
+                prev = id;
             }
-            let event = gates[id].next();
-            done[id] = event.terminal();
-            trace.push((id, event));
-            choices.push(if id == 0 { '0' } else { '1' });
-            prev = id;
-        }
-        [first.join().unwrap(), second.join().unwrap()]
+            [first.join().unwrap(), second.join().unwrap()]
+        })
     });
     assert!(choices.starts_with(prefix));
     Run {
         trace,
         choices,
-        values: db.into_values(),
+        values,
         reports,
         switches,
     }
 }
 
-fn exhaustive<B: Backend>() {
+fn exhaust<B: Backend, const N: usize>(suite: &str, cases: &[impl Scenario<N>]) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/stm-opacity");
     fs::create_dir_all(&dir).unwrap();
-    let file = dir.join(format!("{}.txt", B::ID));
+    let file = dir.join(format!("{suite}{}.txt", B::ID));
     let mut log = BufWriter::new(fs::File::create(&file).unwrap());
-    writeln!(log, "# {} SeqCst workers=2 cells=2 attempts=1 retries=0 max_reads_plus_writes=3 max_preemptions={LIMIT} forced_switches_excluded=true", B::ID).unwrap();
+    writeln!(log, "# {} SeqCst workers=2 cells={N} attempts=1 retries=0 max_preemptions={LIMIT} forced_switches_excluded=true", B::ID).unwrap();
     let mut total = 0;
     let mut shortest = None;
-    for &case @ Case(name, initial, programs) in CASES {
+    for &case in cases {
+        let name = case.name();
+        let initial = case.initial();
         let mut queue = vec![String::new()];
         let mut counts = [0; LIMIT + 1];
-        writeln!(log, "# {name} initial={initial:?} programs={programs:?}").unwrap();
+        writeln!(
+            log,
+            "# {name} initial={initial:?} programs={case:?} max_reads_plus_writes={}",
+            case.max_ops()
+        )
+        .unwrap();
         while let Some(prefix) = queue.pop() {
-            let result = run::<B>(case, &prefix, Some(&mut queue));
+            let result = run::<B, _>(case, &prefix, Some(&mut queue));
             let choices = &result.choices;
             writeln!(log, "{name} {choices}").unwrap();
             if let Some(n) = result.failure(case)
@@ -224,7 +275,7 @@ fn exhaustive<B: Backend>() {
             }
             let count = &mut counts[result.switches];
             if *count == 0 {
-                assert_eq!(run::<B>(case, choices, None), result);
+                assert_eq!(run::<B, _>(case, choices, None), result);
             }
             *count += 1;
         }
@@ -250,11 +301,26 @@ fn replay<B: Backend>() {
     let selection =
         std::env::var("STM_REPLAY").expect("set STM_REPLAY to one case and choice line");
     let (name, choices) = selection.trim().split_once(' ').unwrap();
-    let &case = CASES.iter().find(|c| c.0 == name).expect("unknown case");
-    let result = run::<B>(case, choices, None);
+    if let Some(&case) = CASES.iter().find(|c| c.0 == name) {
+        replay_one::<B, _>(case, choices);
+    } else {
+        extensions::replay::<B>(name, choices);
+    }
+}
+
+fn replay_one<B: Backend, const N: usize>(case: impl Scenario<N>, choices: &str) {
+    let result = run::<B, _>(case, choices, None);
     eprintln!("{result:#?}");
     assert_eq!(result.choices, choices, "incomplete schedule");
     assert_eq!(result.failure(case), None);
+}
+
+#[path = "extensions.rs"]
+mod extensions;
+
+fn exhaustive<B: Backend>() {
+    exhaust::<B, _>("", CASES);
+    extensions::check::<B>();
 }
 
 #[test]

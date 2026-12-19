@@ -34,6 +34,15 @@ pub enum Expression {
     SameSlot(usize, usize),
     CheckedAdd(Value, Value),
     CheckedSub(Value, Value),
+    CheckedMul(Value, Value),
+    CheckedDiv(Value, Value),
+    CheckedRem(Value, Value),
+    CheckedShl(Value, Value),
+    CheckedShr(Value, Value),
+    BitAnd(Value, Value),
+    BitXor(Value, Value),
+    BitOr(Value, Value),
+    Not(Value),
     Less(Value, Value),
     Equal(Value, Value),
 }
@@ -242,7 +251,7 @@ impl Program {
                         return Err(at(Error::InvalidRegister));
                     }
                     let result = match expr {
-                        Expression::Copy(v) => ty(v)?,
+                        Expression::Copy(v) | Expression::Not(v) => ty(v)?,
                         Expression::Read(i) => {
                             argument(i, Argument::Cell)?;
                             effects.reads |= 1 << i;
@@ -255,6 +264,14 @@ impl Program {
                         }
                         Expression::CheckedAdd(a, b)
                         | Expression::CheckedSub(a, b)
+                        | Expression::CheckedMul(a, b)
+                        | Expression::CheckedDiv(a, b)
+                        | Expression::CheckedRem(a, b)
+                        | Expression::CheckedShl(a, b)
+                        | Expression::CheckedShr(a, b)
+                        | Expression::BitAnd(a, b)
+                        | Expression::BitXor(a, b)
+                        | Expression::BitOr(a, b)
                         | Expression::Less(a, b)
                         | Expression::Equal(a, b) => {
                             expect(a, Type::U32)?;

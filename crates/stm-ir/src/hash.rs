@@ -1,7 +1,10 @@
-//! Version 1 fingerprint for matching generated code to its normalized program.
+//! Version 2 fingerprint for matching generated code to its normalized program.
 //! FNV-1a-64 is only an identity check for accidental changes. It provides no
 //! authentication. Indices fit in one byte after verification (including PC 255).
 use crate::{Argument, Expression, Instruction, Value, VerifiedProgram};
+
+// Version 2 adds arithmetic and bitwise expression tags 14 through 22.
+const INSTRUCTION_VERSION: u8 = 2;
 
 struct Fingerprint(u64);
 
@@ -39,7 +42,7 @@ impl Fingerprint {
 impl VerifiedProgram {
     pub fn program_hash(&self) -> u64 {
         let mut hash = Fingerprint(0xcbf29ce484222325);
-        hash.byte(1);
+        hash.byte(INSTRUCTION_VERSION);
         hash.byte(self.arguments().len() as u8);
         for arg in self.arguments() {
             hash.byte(match arg {
@@ -66,6 +69,18 @@ impl VerifiedProgram {
                     }
                     Expression::CheckedAdd(a, b) => hash.pair(3, a, b),
                     Expression::CheckedSub(a, b) => hash.pair(4, a, b),
+                    Expression::CheckedMul(a, b) => hash.pair(14, a, b),
+                    Expression::CheckedDiv(a, b) => hash.pair(15, a, b),
+                    Expression::CheckedRem(a, b) => hash.pair(16, a, b),
+                    Expression::CheckedShl(a, b) => hash.pair(17, a, b),
+                    Expression::CheckedShr(a, b) => hash.pair(18, a, b),
+                    Expression::BitAnd(a, b) => hash.pair(19, a, b),
+                    Expression::BitXor(a, b) => hash.pair(20, a, b),
+                    Expression::BitOr(a, b) => hash.pair(21, a, b),
+                    Expression::Not(v) => {
+                        hash.byte(22);
+                        hash.value(v);
+                    }
                     Expression::Less(a, b) => hash.pair(5, a, b),
                     Expression::Equal(a, b) => hash.pair(6, a, b),
                 },

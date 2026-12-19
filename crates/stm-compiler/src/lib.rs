@@ -362,7 +362,7 @@ impl Builder<'_> {
         }
         self.emit(span, Instruction::Let(dst, expr))?;
         self.bools.push(match expr {
-            Expression::Copy(v) => self.is_bool(v),
+            Expression::Copy(v) | Expression::Not(v) => self.is_bool(v),
             Expression::SameSlot(..) | Expression::Less(..) | Expression::Equal(..) => true,
             _ => false,
         });
@@ -457,34 +457,44 @@ impl Builder<'_> {
     }
 
     fn expression(&mut self, input: ParseStream) -> Result<Value> {
-        let lhs = self.sum(input)?;
-        let span = input.span();
-        if input.peek(Token![<]) {
-            input.parse::<Token![<]>()?;
-            let rhs = self.sum(input)?;
-            self.assign(span, Expression::Less(lhs, rhs))
-        } else if input.peek(Token![==]) {
-            input.parse::<Token![==]>()?;
-            let rhs = self.sum(input)?;
-            self.assign(span, Expression::Equal(lhs, rhs))
-        } else {
-            Ok(lhs)
+        // Strictly increasing precedence bounds this stack to seven entries.
+        // Reduce equal precedence left to right before parsing the next operand.
+        let mut pending: Vec<(u8, Span, Binary, Value)> = Vec::new();
+        let mut result = self.unary(input)?;
+        loop {
+            let span = input.span();
+            let next = operator(input)?;
+            let precedence = next.map_or(0, |(level, _)| level);
+            while let Some(&(level, at, op, lhs)) = pending.last() {
+                if level < precedence {
+                    break;
+                }
+                if level == 1 && precedence == 1 {
+                    return Err(Error::new(span, "chained comparison"));
+                }
+                pending.pop();
+                result = self.assign(at, op(lhs, result))?;
+            }
+            let Some((_, op)) = next else {
+                return Ok(result);
+            };
+            pending.push((precedence, span, op, result));
+            result = self.unary(input)?;
         }
     }
 
-    fn sum(&mut self, input: ParseStream) -> Result<Value> {
+    fn unary(&mut self, input: ParseStream) -> Result<Value> {
+        let mut negations = Vec::new();
+        while input.peek(Token![!]) {
+            if negations.len() == MAX_REGISTERS {
+                return Err(input.error("too many unary operators"));
+            }
+            negations.push(input.span());
+            input.parse::<Token![!]>()?;
+        }
         let mut lhs = self.atom(input)?;
-        while input.peek(Token![+]) || input.peek(Token![-]) {
-            let span = input.span();
-            let op = if input.peek(Token![+]) {
-                input.parse::<Token![+]>()?;
-                Expression::CheckedAdd
-            } else {
-                input.parse::<Token![-]>()?;
-                Expression::CheckedSub
-            };
-            let rhs = self.atom(input)?;
-            lhs = self.assign(span, op(lhs, rhs))?;
+        for span in negations.into_iter().rev() {
+            lhs = self.assign(span, Expression::Not(lhs))?;
         }
         Ok(lhs)
     }
@@ -604,6 +614,33 @@ impl Builder<'_> {
     }
 }
 
+type Binary = fn(Value, Value) -> Expression;
+
+fn operator(input: ParseStream) -> Result<Option<(u8, Binary)>> {
+    macro_rules! parse_op {
+        ($token:tt, $level:literal, $op:ident) => {
+            if input.peek(Token![$token]) {
+                input.parse::<Token![$token]>()?;
+                return Ok(Some(($level, Expression::$op)));
+            }
+        };
+    }
+    // Match joint punctuation before its prefixes.
+    parse_op!(<<, 5, CheckedShl);
+    parse_op!(>>, 5, CheckedShr);
+    parse_op!(*, 7, CheckedMul);
+    parse_op!(/, 7, CheckedDiv);
+    parse_op!(%, 7, CheckedRem);
+    parse_op!(+, 6, CheckedAdd);
+    parse_op!(-, 6, CheckedSub);
+    parse_op!(&, 4, BitAnd);
+    parse_op!(^, 3, BitXor);
+    parse_op!(|, 2, BitOr);
+    parse_op!(<, 1, Less);
+    parse_op!(==, 1, Equal);
+    Ok(None)
+}
+
 // All instructions are reachable in a verified program. Returns inside
 // nested helpers belong to their own scopes and do not count here.
 fn can_return(helper: &VerifiedProgram) -> bool {
@@ -642,6 +679,16 @@ fn substitute(op: Instruction, args: &[Binding], pc: usize, reg: usize) -> Instr
                 Read(i) => Read(cell(i)),
                 SameSlot(i, j) => SameSlot(cell(i), cell(j)),
                 Copy(v) => Copy(val(v)),
+                Not(v) => Not(val(v)),
+                CheckedMul(a, b) => CheckedMul(val(a), val(b)),
+                CheckedDiv(a, b) => CheckedDiv(val(a), val(b)),
+                CheckedRem(a, b) => CheckedRem(val(a), val(b)),
+                CheckedShl(a, b) => CheckedShl(val(a), val(b)),
+                CheckedShr(a, b) => CheckedShr(val(a), val(b)),
+                BitAnd(a, b) => BitAnd(val(a), val(b)),
+                BitXor(a, b) => BitXor(val(a), val(b)),
+                BitOr(a, b) => BitOr(val(a), val(b)),
+
                 CheckedAdd(a, b) => CheckedAdd(val(a), val(b)),
                 CheckedSub(a, b) => CheckedSub(val(a), val(b)),
                 Equal(a, b) => Equal(val(a), val(b)),
