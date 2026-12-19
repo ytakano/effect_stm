@@ -6,6 +6,9 @@
 #[cfg(not(target_has_atomic = "32"))]
 compile_error!("EffectSTM requires 32-bit atomic operations");
 
+mod log;
+pub use log::{Entry, Log, Read, SharedRead};
+
 /// The stage at which an attempt encountered contention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConflictReason {
