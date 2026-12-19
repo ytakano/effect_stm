@@ -34,7 +34,7 @@ fn binding_rejects_foreign_handles_before_begin() {
 }
 
 #[test]
-fn two_commit_conflicts_reuse_one_input_and_notify_only_on_success() {
+fn c04_two_commit_conflicts_reuse_one_input_and_notify_only_on_success() {
     let exhausted = Error::RetryLimit {
         last: ConflictReason::Validation,
     };
