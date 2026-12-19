@@ -1,6 +1,5 @@
 use super::*;
-use crate::pool_oracle::{Request, Stack};
-use stm::FreeList;
+use crate::pool_oracle::{Request, Scheme, Stack, Strategy, for_managers};
 use stm_workloads::pools;
 
 #[derive(Clone, Copy, Debug)]
@@ -12,17 +11,26 @@ pub(super) enum Race {
     Discard,
 }
 
-pub(super) const CASES: &[Race] = &[
-    Race::Last,
-    Race::Empty,
-    Race::Full,
-    Race::Replace,
-    Race::Discard,
-];
+#[derive(Clone, Copy, Debug)]
+pub(super) struct One(&'static str, Scheme, Race);
+
+macro_rules! races {
+    ($($scheme:ident => $prefix:literal),+ $(,)?) => {
+        &[$(
+            One(concat!($prefix, "last-free"), Scheme::$scheme, Race::Last),
+            One(concat!($prefix, "put-take-empty"), Scheme::$scheme, Race::Empty),
+            One(concat!($prefix, "put-take-full"), Scheme::$scheme, Race::Full),
+            One(concat!($prefix, "replace-read"), Scheme::$scheme, Race::Replace),
+            One(concat!($prefix, "discard-replacement"), Scheme::$scheme, Race::Discard),
+        )+]
+    };
+}
+
+pub(super) const CASES: &[One] = races!(List => "", Bitmap => "bitmap-", Hierarchy => "hierarchy-");
 
 impl Race {
-    fn model(self) -> Stack<1> {
-        let mut model = Stack::empty();
+    fn model(self, scheme: Scheme) -> Stack<1> {
+        let mut model = Stack::new(scheme);
         if !matches!(self, Self::Last | Self::Empty) {
             assert_eq!(model.apply(Request::Put(37)), Ok(1));
         }
@@ -40,58 +48,133 @@ impl Race {
     }
 }
 
-impl Scenario<6> for Race {
+impl Scenario<6> for One {
     fn name(self) -> &'static str {
-        match self {
-            Self::Last => "last-free",
-            Self::Empty => "put-take-empty",
-            Self::Full => "put-take-full",
-            Self::Replace => "replace-read",
-            Self::Discard => "discard-replacement",
-        }
+        self.0
     }
     fn initial(self) -> [u32; 6] {
-        self.model().cells(0)
+        self.2.model(self.1).cells(0)
     }
     fn max_ops(self) -> usize {
-        match self {
-            Self::Last | Self::Empty | Self::Full => 12,
-            Self::Replace => 19,
-            Self::Discard => 17,
+        match self.2 {
+            Race::Last | Race::Empty | Race::Full => 12,
+            Race::Replace => 19,
+            Race::Discard => 17,
         }
     }
     fn execute<B: Backend>(
         self,
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 6]) {
-        let db = pools::Stm::<B, 6>::with_pool::<1, 1, FreeList>(0).unwrap();
-        let policy = Policy::max_attempts(1).unwrap();
-        if !matches!(self, Self::Last | Self::Empty) {
-            let first = pools::put::bind(&db, db.pool_for_worker(0).unwrap(), 37)
-                .unwrap()
-                .run(&mut pools::Context::<_, 6, 6>::new(), policy);
-            assert_eq!(first.result, Ok(1));
-        }
-        let reports = drive(&|id| {
-            let mut cx = pools::Context::<_, 6, 6>::new();
-            let pool = db.pool_for_worker(id).unwrap();
-            match self.requests()[id] {
-                Request::Put(x) => pools::put::bind(&db, pool, x).unwrap().run(&mut cx, policy),
-                Request::Cycle(mode) => pools::cycle::bind(&db, pool, mode)
-                    .unwrap()
-                    .run(&mut cx, policy),
-                Request::Peek => pools::peek::bind(&db, pool).unwrap().run(&mut cx, policy),
-                Request::Take => pools::take::bind(&db, pool).unwrap().run(&mut cx, policy),
+        for_managers!(1, |M| {
+            if M::SCHEME == self.1 {
+                let db = pools::Stm::<B, 6>::with_pool::<1, 1, M>(0).unwrap();
+                let policy = Policy::max_attempts(1).unwrap();
+                if !matches!(self.2, Race::Last | Race::Empty) {
+                    let first = pools::put::bind(&db, db.pool_for_worker(0).unwrap(), 37)
+                        .unwrap()
+                        .run(&mut pools::Context::<_, 6, 6>::new(), policy);
+                    assert_eq!(first.result, Ok(1));
+                }
+                let reports = drive(&|id| {
+                    let mut cx = pools::Context::<_, 6, 6>::new();
+                    let pool = db.pool_for_worker(id).unwrap();
+                    match self.2.requests()[id] {
+                        Request::Put(x) => {
+                            pools::put::bind(&db, pool, x).unwrap().run(&mut cx, policy)
+                        }
+                        Request::Cycle(mode) => pools::cycle::bind(&db, pool, mode)
+                            .unwrap()
+                            .run(&mut cx, policy),
+                        Request::Peek => pools::peek::bind(&db, pool).unwrap().run(&mut cx, policy),
+                        Request::Take => pools::take::bind(&db, pool).unwrap().run(&mut cx, policy),
+                    }
+                });
+                return (reports, db.into_values());
             }
         });
-        (reports, db.into_values())
+        unreachable!("unknown pool policy")
     }
     fn valid(self, run: &Run<6>) -> bool {
+        serial(self.initial(), run, |order| {
+            let mut model = self.2.model(self.1);
+            for id in order {
+                let expected = if run.reports[id].conflicts == 0 {
+                    model.apply(self.2.requests()[id])
+                } else {
+                    Ok(0)
+                };
+                if !report_matches(run, id, expected) {
+                    return false;
+                }
+            }
+            run.values == model.cells(0)
+        })
+    }
+}
+
+// With 31 live nodes, allocation clears bit 31 and release sets bit 30
+// in the same word. In the hierarchy, emptying that leaf changes its parent.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Word(&'static str, Scheme);
+pub(super) const WORDS: &[Word] = &[
+    Word("bitmap-same-word", Scheme::Bitmap),
+    Word("hierarchy-same-word", Scheme::Hierarchy),
+];
+
+impl Word {
+    fn model(self) -> Stack<33> {
+        let mut model = Stack::new(self.1);
+        for _ in 0..31 {
+            model.apply(Request::Put(0)).unwrap();
+        }
+        model
+    }
+}
+
+impl Scenario<104> for Word {
+    fn name(self) -> &'static str {
+        self.0
+    }
+    fn initial(self) -> [u32; 104] {
+        self.model().cells(0)
+    }
+    fn max_ops(self) -> usize {
+        17
+    }
+    fn execute<B: Backend>(
+        self,
+        drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
+    ) -> ([Report<u32>; 2], [u32; 104]) {
+        use crate::fixture::{Fixture, from_snapshot};
+        use stm_workloads::words;
+        macro_rules! run {
+            ($manager:ty) => {{
+                let db = from_snapshot(self.initial(), || {
+                    words::Stm::<Fixture<B>, 104>::with_pool::<33, 1, $manager>(0).unwrap()
+                });
+                let reports = drive(&|id| {
+                    let mut cx = words::Context::<_, 16, 16>::new();
+                    let p = db.pool_for_worker(id).unwrap();
+                    words::change33::bind(&db, p, u32::from(id == 0))
+                        .unwrap()
+                        .run(&mut cx, Policy::max_attempts(1).unwrap())
+                });
+                (reports, db.into_values())
+            }};
+        }
+        match self.1 {
+            Scheme::Bitmap => run!(stm::Bitmap),
+            Scheme::Hierarchy => run!(stm::HierarchicalBitmap),
+            _ => unreachable!(),
+        }
+    }
+    fn valid(self, run: &Run<104>) -> bool {
         serial(self.initial(), run, |order| {
             let mut model = self.model();
             for id in order {
                 let expected = if run.reports[id].conflicts == 0 {
-                    model.apply(self.requests()[id])
+                    model.apply([Request::Put(0), Request::Take][id])
                 } else {
                     Ok(0)
                 };

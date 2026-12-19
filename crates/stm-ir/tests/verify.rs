@@ -577,3 +577,138 @@ fn streaming_expansion_counter_is_bounded_on_unverified_input() {
     charge(&[], Let(0, ReadAt(usize::MAX))).unwrap();
     charge(&[], WriteAt(usize::MAX, ZERO)).unwrap();
 }
+
+#[test]
+fn bitmap_steps_are_bounded_and_cannot_be_forged() {
+    use stm_ir::{Argument::Pool, Level, PoolPolicy::*, PoolStep::*};
+    for policy in [Bitmap, HierarchicalBitmap] {
+        for op in [
+            Let(0, Read(0)),
+            Write(0, ZERO),
+            Let(0, Resolve(0, ZERO)),
+            Let(0, Node(0, ZERO)),
+            Let(0, Alloc(usize::MAX)),
+            Free(usize::MAX, ZERO),
+        ] {
+            let e = Program {
+                arguments: vec![Pool(1025, 1)],
+                instructions: vec![op, Retry],
+            }
+            .verify_for(policy)
+            .unwrap_err();
+            assert_eq!(e.reason, Error::InvalidArgument);
+        }
+        // Neither a management word nor an internal bit index is a public register.
+        let p = Program {
+            arguments: vec![Pool(1025, 1)],
+            instructions: vec![Let(0, Alloc(0)), Return(Register(1))],
+        };
+        assert_eq!(
+            p.verify_for(policy).unwrap_err().reason,
+            Error::InvalidRegister
+        );
+    }
+    let program = |n| Program {
+        arguments: vec![Pool(n, 1)],
+        instructions: vec![Let(0, Alloc(0)), Free(0, Register(0)), Return(ZERO)],
+    };
+    let leaf = Level {
+        depth: 0,
+        offset: 0,
+        bits: 1025,
+    };
+    let middle = Level {
+        depth: 1,
+        offset: 33,
+        bits: 33,
+    };
+    let top = Level {
+        depth: 2,
+        offset: 35,
+        bits: 2,
+    };
+    let h = program(1025).verify_for(HierarchicalBitmap).unwrap();
+    assert_eq!(HierarchicalBitmap.management_cells(1025), 36);
+    assert_eq!(
+        &h.pool_operation(0).unwrap().steps[..16],
+        &[
+            ReadWord(top),
+            CheckWord(top),
+            PickBit(top),
+            ReadWord(middle),
+            CheckWord(middle),
+            PickBit(middle),
+            ReadWord(leaf),
+            CheckWord(leaf),
+            PickBit(leaf),
+            ReadState,
+            RequireFree,
+            UpdateWord(leaf),
+            Propagate(leaf),
+            UpdateWord(middle),
+            Propagate(middle),
+            UpdateWord(top),
+        ]
+    );
+    assert_eq!(
+        &h.pool_operation(1).unwrap().steps[4..],
+        &[
+            ReadWord(leaf),
+            CheckWord(leaf),
+            UpdateWord(leaf),
+            Propagate(leaf),
+            ReadWord(middle),
+            CheckWord(middle),
+            UpdateWord(middle),
+            Propagate(middle),
+            ReadWord(top),
+            CheckWord(top),
+            UpdateWord(top)
+        ]
+    );
+    assert_eq!(
+        (h.expanded_len(), h.longest_path(), h.registers().len()),
+        (36, 36, 12)
+    );
+    assert_eq!(
+        (h.effects().read_bound(), h.effects().write_bound()),
+        (8, 10)
+    );
+    let b = program(1025).verify_for(Bitmap).unwrap();
+    assert_eq!(Bitmap.management_cells(1025), 33);
+    let scan = &b.pool_operation(0).unwrap().steps;
+    for i in 0..33 {
+        assert_eq!(
+            &scan[i * 2..i * 2 + 2],
+            &[ScanRead(i as u32), ScanCheck(i as u32)]
+        );
+    }
+    assert_eq!(
+        &scan[66..70],
+        &[PickBit(leaf), ReadState, RequireFree, UpdateWord(leaf)]
+    );
+    assert_eq!(
+        (b.expanded_len(), b.longest_path(), b.registers().len()),
+        (82, 82, 40)
+    );
+    assert_eq!(
+        (b.effects().read_bound(), b.effects().write_bound()),
+        (36, 6)
+    );
+    assert_ne!(b.program_hash(), h.program_hash());
+    let huge = program(0x7fff_ffff);
+    assert_eq!(
+        huge.verify_for(Bitmap).unwrap_err().reason,
+        Error::TooManyInstructions
+    );
+    let h = program(0x7fff_ffff).verify_for(HierarchicalBitmap).unwrap();
+    assert_eq!(
+        h.pool_operation(0)
+            .unwrap()
+            .steps
+            .iter()
+            .filter(|s| matches!(s, PickBit(_)))
+            .count(),
+        7
+    );
+}

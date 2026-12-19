@@ -467,3 +467,7 @@ pub mod pool_oracle;
 
 #[path = "opacity/pool_races.rs"]
 mod pool_races;
+
+#[cfg(feature = "model")]
+#[path = "support/fixture.rs"]
+mod fixture;

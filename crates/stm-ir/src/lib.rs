@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 mod hash;
 mod pool;
-pub use pool::{ExpansionLimits, PoolOperation, PoolPolicy, PoolStep};
+pub use pool::{ExpansionLimits, Level, PoolOperation, PoolPolicy, PoolStep};
 
 pub const MAX_INSTRUCTIONS: usize = 256;
 pub const MAX_REGISTERS: usize = 64;
@@ -292,7 +292,7 @@ impl Program {
             }
             let mut expansion = None;
             let pool = |i: usize| match self.arguments.get(i) {
-                Some(Argument::Pool(_, links)) => Ok(*links),
+                Some(Argument::Pool(len, links)) => Ok((*len, *links)),
                 _ => Err(at(Error::InvalidArgument)),
             };
             let argument = |index: usize, expected| {
@@ -370,7 +370,9 @@ impl Program {
                             Type::RefSlot(i)
                         }
                         Expression::Alloc(i) => {
-                            expansion = Some(PoolOperation::allocate(i, pool(i)?, policy));
+                            let (len, links) = pool(i)?;
+                            expansion =
+                                Some(PoolOperation::allocate(i, len, links, policy).map_err(at)?);
                             effects.may_block = true;
                             Type::Ref(i)
                         }
@@ -472,9 +474,9 @@ impl Program {
                     }
                 }
                 Instruction::Free(i, r) => {
-                    pool(i)?;
+                    let (len, _) = pool(i)?;
                     expect(r, Type::Ref(i))?;
-                    expansion = Some(PoolOperation::free(i, r, policy));
+                    expansion = Some(PoolOperation::free(i, len, r, policy));
                 }
                 Instruction::Write(i, v) => {
                     argument(i, Argument::Cell)?;

@@ -6,6 +6,9 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+free-list = ["stm-macros?/free-list"]
+bitmap = ["stm-macros?/bitmap"]
+hierarchical-bitmap = ["stm-macros?/hierarchical-bitmap"]
 macros = ["dep:stm-macros"]
 
 [dependencies]

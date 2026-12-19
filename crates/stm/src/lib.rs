@@ -8,7 +8,7 @@ use core::ops::ControlFlow;
 mod pool;
 #[doc(hidden)]
 pub use pool::PoolKind;
-pub use pool::{FreeList, Pool, PoolPolicy, Reservation};
+pub use pool::{Bitmap, FreeList, HierarchicalBitmap, Pool, PoolPolicy, Reservation};
 
 pub use stm_spi::{self as spi, Attempt, Backend, ConflictReason, Counters, Fault};
 
@@ -64,7 +64,16 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// refer to that reservation. The DSL still distinguishes their references.
 /// All other handles must be disjoint from the reservation. `bind` infers the
 /// reservation type from the store and verifies ownership. For a pool
-/// transaction, `Bounds::<FreeList>` exposes its specialized constants.
+/// transaction, use `Bounds::<M>` for the chosen policy. The features
+/// `free-list`, `bitmap` and `hierarchical-bitmap` select generated implementations.
+/// With no explicit selection, all policies are generated. Only selected
+/// policies get a specialized `run` and `Bounds`. Marker types remain
+/// available regardless of feature selection. Pool transactions also
+/// expose unqualified constants when a single policy is selected.
+/// Cargo unifies features requested by dependencies. Other users of the
+/// same package in your dependency graph can therefore change the selected
+/// set. Enable every policy you use explicitly and prefer `Bounds::<M>`
+/// even when building with only one policy.
 ///
 /// Private `fn` definitions use the same argument and result types. Calls
 /// evaluate arguments once from left to right and inline the helper body.

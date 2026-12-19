@@ -141,8 +141,19 @@ impl Definition {
         k: u32,
         inputs: Vec<Input>,
     ) -> Self {
+        Self::for_policy(dsl, name, hash, k, inputs, stm_ir::PoolPolicy::FreeList)
+    }
+
+    fn for_policy(
+        dsl: &'static str,
+        name: &'static str,
+        hash: u64,
+        k: u32,
+        inputs: Vec<Input>,
+        policy: stm_ir::PoolPolicy,
+    ) -> Self {
         let invocation: syn::Macro = syn::parse_str(dsl).unwrap();
-        let module = stm_compiler::compile(invocation.tokens).unwrap();
+        let module = stm_compiler::compile_for(invocation.tokens, policy).unwrap();
         let transaction = module
             .transactions
             .iter()

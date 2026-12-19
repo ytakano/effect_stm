@@ -8,6 +8,11 @@ publish.workspace = true
 [lib]
 proc-macro = true
 
+[features]
+free-list = []
+bitmap = []
+hierarchical-bitmap = []
+
 [dependencies]
 stm-compiler.workspace = true
 

@@ -1,10 +1,53 @@
-//! Independent physical model. The free order is a queue of zero-based
-//! indices. Links used by that queue are materialized only for comparison.
+//! Independent physical model. Keep zero-based free indices explicitly.
+//! Reconstruct links and every bitmap level only for comparison.
 use std::collections::VecDeque;
 use stm::Error;
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Scheme {
+    List,
+    Bitmap,
+    Hierarchy,
+}
+
+// The only link between the model and the public policy marker types.
+pub trait Strategy {
+    const SCHEME: Scheme;
+}
+
+impl Strategy for stm::FreeList {
+    const SCHEME: Scheme = Scheme::List;
+}
+impl Strategy for stm::Bitmap {
+    const SCHEME: Scheme = Scheme::Bitmap;
+}
+impl Strategy for stm::HierarchicalBitmap {
+    const SCHEME: Scheme = Scheme::Hierarchy;
+}
+
+// Use a concrete marker at the generated call site. No transaction makes
+// a runtime policy decision.
+macro_rules! for_managers {
+    ($len:literal, |$m:ident| $body:block) => {{
+        {
+            type $m = stm::FreeList;
+            $body
+        }
+        {
+            type $m = stm::Bitmap;
+            $body
+        }
+        {
+            type $m = stm::HierarchicalBitmap;
+            $body
+        }
+    }};
+}
+pub(crate) use for_managers;
+
 #[derive(Debug, Clone)]
 pub struct Allocator<const L: usize, const D: usize> {
+    scheme: Scheme,
     free: VecDeque<usize>,
     generation: [u32; L],
     pub values: [u32; L],
@@ -15,8 +58,9 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
     const STRIDE: usize = 2 + D;
     const BITS: u32 = L.ilog2() + 1;
 
-    pub fn empty() -> Self {
+    pub fn new(scheme: Scheme) -> Self {
         Self {
+            scheme,
             free: (0..L).collect(),
             generation: [0; L],
             values: [0; L],
@@ -42,7 +86,14 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
 
     pub fn release(&mut self, id: usize) {
         assert!(!self.free.contains(&id));
-        self.free.push_front(id);
+        match self.scheme {
+            Scheme::List => self.free.push_front(id),
+            // Both bitmap policies allocate the smallest available index.
+            Scheme::Bitmap | Scheme::Hierarchy => {
+                let at = self.free.partition_point(|&i| i < id);
+                self.free.insert(at, id);
+            }
+        }
     }
 
     pub fn cells<const N: usize>(&self, base: usize, root: u32, tail: u32) -> [u32; N] {
@@ -56,21 +107,41 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
             pool[node + 1] = self.values[i];
             pool[node + 2..node + Self::STRIDE].copy_from_slice(&self.links[i]);
         }
-        let mut head = 0;
-        for &i in self.free.iter().rev() {
-            let node = 2 + i * Self::STRIDE;
-            pool[node] -= 1;
-            pool[node + 2] = head;
-            head = (i + 1) as u32;
+        let (nodes, mut words) = pool.split_at_mut(2 + L * Self::STRIDE);
+        for &i in &self.free {
+            nodes[2 + i * Self::STRIDE] -= 1;
         }
-        pool[2 + L * Self::STRIDE] = head;
+        match self.scheme {
+            Scheme::List => {
+                for &i in self.free.iter().rev() {
+                    nodes[2 + i * Self::STRIDE + 2] = words[0];
+                    words[0] = (i + 1) as u32;
+                }
+            }
+            Scheme::Bitmap | Scheme::Hierarchy => {
+                for &i in &self.free {
+                    words[i / 32] |= 1 << (i % 32);
+                }
+                let mut width = L.div_ceil(32);
+                while self.scheme == Scheme::Hierarchy && width > 1 {
+                    let (children, parents) = words.split_at_mut(width);
+                    for (i, &child) in children.iter().enumerate() {
+                        if child != 0 {
+                            parents[i / 32] |= 1 << (i % 32);
+                        }
+                    }
+                    words = parents;
+                    width = width.div_ceil(32);
+                }
+            }
+        }
         cells
     }
 
     // Decode the actual image independently of the model's generation and
     // allocation data. A duplicate, a stale edge or an orphan must fail even
     // if the code constructing the expected image made the same mistake.
-    pub fn audit(cells: &[u32], base: usize) {
+    pub fn audit(&self, cells: &[u32], base: usize) {
         let pool = &cells[base..];
         let mut seen = [false; L];
         let mut todo = vec![pool[0]];
@@ -95,16 +166,49 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
             let generation = pool[1] >> Self::BITS;
             assert_eq!(pool[2 + (id - 1) * Self::STRIDE], 2 * generation + 1);
         }
-        let mut id = pool[2 + L * Self::STRIDE] as usize;
-        while id != 0 {
-            assert!(id <= L);
+        let words = &pool[2 + L * Self::STRIDE..];
+        let mut visit_free = |i: usize| {
             assert!(
-                !std::mem::replace(&mut seen[id - 1], true),
-                "duplicate free node {id}"
+                !std::mem::replace(&mut seen[i], true),
+                "duplicate free node {i}"
             );
-            let node = 2 + (id - 1) * Self::STRIDE;
-            assert_eq!(pool[node] % 2, 0);
-            id = pool[node + 2] as usize;
+            assert_eq!(pool[2 + i * Self::STRIDE] % 2, 0);
+        };
+        match self.scheme {
+            Scheme::List => {
+                let mut id = words[0] as usize;
+                while id != 0 {
+                    assert!(id <= L);
+                    visit_free(id - 1);
+                    id = pool[2 + (id - 1) * Self::STRIDE + 2] as usize;
+                }
+            }
+            Scheme::Bitmap | Scheme::Hierarchy => {
+                // Check padding explicitly, including the padding in each
+                // summary. Every parent bit must describe the actual child.
+                let mut start = 0;
+                let mut count = L;
+                let mut previous = 0;
+                loop {
+                    let width = count.div_ceil(32);
+                    for i in 0..width * 32 {
+                        let enabled = words[start + i / 32] & (1 << (i % 32)) != 0;
+                        if i >= count {
+                            assert!(!enabled, "padding bit {i} set at {start}");
+                        } else if start != 0 {
+                            assert_eq!(enabled, words[previous + i] != 0);
+                        } else if enabled {
+                            visit_free(i);
+                        }
+                    }
+                    if self.scheme == Scheme::Bitmap || width == 1 {
+                        break;
+                    }
+                    previous = start;
+                    start += width;
+                    count = width;
+                }
+            }
         }
         assert!(seen.into_iter().all(|v| v), "orphan node");
     }
@@ -126,8 +230,12 @@ pub enum Request {
 
 impl<const L: usize> Stack<L> {
     pub fn empty() -> Self {
+        Self::new(Scheme::List)
+    }
+
+    pub fn new(scheme: Scheme) -> Self {
         Self {
-            nodes: Allocator::empty(),
+            nodes: Allocator::new(scheme),
             order: Vec::new(),
         }
     }
@@ -141,7 +249,7 @@ impl<const L: usize> Stack<L> {
     }
 
     pub fn check(&self, cells: &[u32], base: usize) {
-        Allocator::<L, 1>::audit(cells, base);
+        self.nodes.audit(cells, base);
     }
 
     pub fn apply(&mut self, request: Request) -> Result<u32, Error> {

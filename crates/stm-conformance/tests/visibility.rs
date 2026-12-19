@@ -104,6 +104,7 @@ fn main() {{}}
                 errors.len() == 1 && errors[0].contains(code) && errors[0].contains(name),
                 "{case}: expected {code} for {name}\n{diagnostics}"
             );
+            println!("rejected {case} {}", errors[0]);
         } else {
             assert!(output.status.success(), "{case}\n{diagnostics}");
         }
@@ -613,5 +614,75 @@ fn main() {}"#,
             ":5:23:",
             "too many registers (limit 64) in iteration 16 for FreeList",
         )),
+    );
+}
+
+#[test]
+fn isolated_bitmap_policies_and_diagnostic_locations() {
+    let package = Package::new();
+    let path = package.0.join("Cargo.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    let source = r#"#![no_implicit_prelude]
+::renamed::stm_module! {
+    pub mod m {
+        pub transaction tx(p:Pool<33,1>) -> u32 {
+            let q=alloc(p);
+            free(p,q);
+            1
+        }
+    }
+}
+fn run<B: ::renamed::Backend>() -> ::core::result::Result<(),::renamed::Error> {
+    let db=m::Stm::<B,128>::with_pool::<33,1,::renamed::POLICY>(0)?;
+    let call=m::tx::bind(&db,db.pool_for_worker(0)?)?;
+    let policy=::renamed::Policy::max_attempts(1)?.with_instruction_budget(m::tx::K);
+    call.run(&mut m::Context::<B,16,16>::new(),policy).result?;
+    ::core::result::Result::Ok(())
+}
+fn main() {}"#;
+    let large = r#"::renamed::stm_module! {
+    pub mod m {
+        pub transaction large(p:Pool<2147483647,1>) -> u32 {
+            let q=alloc(p);
+            0
+        }
+    }
+}
+fn main() {}"#;
+    let unused = r#"::renamed::stm_module! {
+    pub mod m {
+        fn unused(p:Pool<2147483647,1>) -> u32 {
+            let q=alloc(p);
+            0
+        }
+        pub transaction f(x:Var) -> u32 { read(x) }
+    }
+}
+fn main() {}"#;
+    let limit = (":4:19:", "too many instructions (limit 256) for Bitmap");
+    for (feature, selected, disabled) in [
+        ("free-list", "FreeList", "Bitmap"),
+        ("hierarchical-bitmap", "HierarchicalBitmap", "FreeList"),
+        ("bitmap", "Bitmap", "HierarchicalBitmap"),
+    ] {
+        let features = format!(r#"["macros","{feature}"]"#);
+        fs::write(&path, manifest.replace(r#"["macros"]"#, &features)).unwrap();
+        package.check_source("selected", &source.replace("POLICY", selected), None);
+        package.check_source(
+            "disabled",
+            &source.replace("POLICY", disabled),
+            Some(("E0599", "run")),
+        );
+        let expected = (feature == "bitmap").then_some(limit);
+        package.check_source("large", large, expected);
+        package.check_source("unused", unused, expected);
+    }
+    fs::write(&path, &manifest).unwrap();
+    package.check_source("unused_all", unused, Some(limit));
+    // With multiple specializations there is no unqualified bound.
+    package.check_source(
+        "ambiguous",
+        &source.replace("POLICY", "Bitmap"),
+        Some(("E0425", "K")),
     );
 }

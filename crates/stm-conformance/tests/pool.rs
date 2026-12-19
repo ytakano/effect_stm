@@ -176,3 +176,86 @@ fn ordinary_signatures_work_on_both_stores_and_cannot_alias_a_reservation() -> R
     );
     Ok(())
 }
+
+#[test]
+fn bitmap_reservations_include_every_summary_and_exclude_adjacent_cells() -> Result<(), Error> {
+    use stm::{Bitmap, HierarchicalBitmap};
+    use stm_workloads::words;
+
+    macro_rules! check {
+        ($policy:ty, $tx:ident, $len:literal, $management:expr) => {{
+            let expected = $management;
+            let start = 1 + 2 + 3 * $len;
+            let end = start + expected.len();
+            type Db = words::Stm<GlobalLock, { 1 + 2 + 3 * $len + $management.len() + 1 }>;
+            assert_eq!(
+                Db::with_pool::<$len, 1, $policy>(3).err(),
+                Some(Error::OutOfBounds)
+            );
+            let db = Db::with_pool::<$len, 1, $policy>(1)?;
+            let _ = db.tvar(0)?;
+            let _ = db.tvar(end)?;
+            for slot in start..end {
+                assert_eq!(db.tvar(slot).err(), Some(Error::OutOfBounds));
+            }
+            assert_eq!(db.array::<2>(end - 1).err(), Some(Error::OutOfBounds));
+            let mut cx = words::Context::<GlobalLock, 64, 16>::new();
+            let policy = Policy::max_attempts(2)?;
+            let mut change = |insert| {
+                let p = db.pool_for_worker(usize::MAX)?;
+                words::$tx::bind(&db, p, insert)?
+                    .run(&mut cx, policy)
+                    .result
+            };
+            assert_eq!(change(0), Err(Error::WouldBlock));
+            for _ in 0..$len {
+                assert_eq!(change(1), Ok(1));
+            }
+            assert_eq!(change(1), Err(Error::WouldBlock));
+            for _ in 0..$len {
+                assert_eq!(change(0), Ok(0));
+            }
+            assert_eq!(change(0), Err(Error::WouldBlock));
+            let cells = db.into_values();
+            assert_eq!(&cells[start..end], &expected);
+            assert!(cells[3..start].chunks_exact(3).all(|node| node[0] == 2));
+        }};
+    }
+    const ALL: u32 = u32::MAX;
+    const LAST: u32 = ALL >> 1;
+    const FLAT_1023: [u32; 32] = {
+        let mut a = [ALL; 32];
+        a[31] = LAST;
+        a
+    };
+    const FLAT_1025: [u32; 33] = {
+        let mut a = [ALL; 33];
+        a[32] = 1;
+        a
+    };
+    const TREE_1023: [u32; 33] = {
+        let mut a = [ALL; 33];
+        a[31] = LAST;
+        a
+    };
+    const TREE_1025: [u32; 36] = {
+        let mut a = [ALL; 36];
+        a[32] = 1;
+        a[34] = 1;
+        a[35] = 3;
+        a
+    };
+    check!(Bitmap, change31, 31, [LAST]);
+    check!(Bitmap, change32, 32, [ALL]);
+    check!(Bitmap, change33, 33, [ALL, 1]);
+    check!(Bitmap, change1023, 1023, FLAT_1023);
+    check!(Bitmap, change1024, 1024, [ALL; 32]);
+    check!(Bitmap, change1025, 1025, FLAT_1025);
+    check!(HierarchicalBitmap, change31, 31, [LAST]);
+    check!(HierarchicalBitmap, change32, 32, [ALL]);
+    check!(HierarchicalBitmap, change33, 33, [ALL, 1, 3]);
+    check!(HierarchicalBitmap, change1023, 1023, TREE_1023);
+    check!(HierarchicalBitmap, change1024, 1024, [ALL; 33]);
+    check!(HierarchicalBitmap, change1025, 1025, TREE_1025);
+    Ok(())
+}

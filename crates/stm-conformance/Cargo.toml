@@ -7,13 +7,16 @@ publish.workspace = true
 
 [features]
 model = []
+# Repeat the complete C09 matrix on stores of over 3,000 cells.
+wide = []
 
 [dev-dependencies]
 stm = { workspace = true, features = ["macros"] }
 syn = "2"
 stm-spi.workspace = true
 stm-backends = { workspace = true, features = ["all-backends", "test-hooks"] }
-stm-workloads.workspace = true
+# Request every tested specialization even if another crate selects just one.
+stm-workloads = { workspace = true, features = ["free-list", "bitmap", "hierarchical-bitmap"] }
 stm-reference.workspace = true
 stm-compiler.workspace = true
 stm-ir.workspace = true

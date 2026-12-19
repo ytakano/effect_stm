@@ -7,21 +7,72 @@ use crate::{Argument, Error, Expression, Instruction, MAX_INSTRUCTIONS, MAX_REGI
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolPolicy {
     FreeList,
+    Bitmap,
+    HierarchicalBitmap,
 }
 
 impl PoolPolicy {
-    pub fn management_cells(self, _len: u32) -> u64 {
+    pub fn management_cells(self, len: u32) -> u64 {
         match self {
             Self::FreeList => 1,
+            Self::Bitmap => u64::from(len.div_ceil(32)),
+            Self::HierarchicalBitmap => levels(len, true)
+                .map(|level| u64::from(level.words()))
+                .sum(),
         }
     }
 }
 
-/// Internal instructions form a straight-line block with local temporaries.
+/// Bit ranges and word offsets are relative to the beginning of management
+/// storage. Level zero is the leaf. Each higher bit summarizes one child word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Level {
+    pub depth: u32,
+    pub offset: u32,
+    pub bits: u32,
+}
+
+impl Level {
+    pub fn words(self) -> u32 {
+        self.bits.div_ceil(32)
+    }
+}
+
+// At most seven levels, with fewer than 2^28 words in total even for u32::MAX.
+fn levels(len: u32, hierarchical: bool) -> impl Iterator<Item = Level> {
+    std::iter::successors(
+        Some(Level {
+            depth: 0,
+            offset: 0,
+            bits: len,
+        }),
+        move |&level| {
+            let words = level.words();
+            (hierarchical && words > 1).then(|| Level {
+                depth: level.depth + 1,
+                offset: level.offset + words,
+                bits: words,
+            })
+        },
+    )
+}
+
+/// Internal instructions form a bounded forward block with local temporaries.
 /// A nullable null decode skips the two following live-state instructions.
 /// The enclosing instruction supplies the public result and operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolStep {
+    /// Scan a single word. A successful check joins at PickBit with the
+    /// word index and value. The final zero check exits with WouldBlock.
+    ScanRead(u32),
+    ScanCheck(u32),
+    ReadWord(Level),
+    CheckWord(Level),
+    /// Choose a one-based child from a checked, nonempty word.
+    PickBit(Level),
+    UpdateWord(Level),
+    /// Skip the remaining ancestor updates if availability did not change.
+    Propagate(Level),
     ReadHead,
     RequireCandidate,
     ReadState,
@@ -32,7 +83,10 @@ pub enum PoolStep {
     AdvanceGeneration,
     MarkUsed,
     Clear(u32),
-    Decode { reference: Value, nullable: bool },
+    Decode {
+        reference: Value,
+        nullable: bool,
+    },
     ReadLiveState,
     RequireLive,
     MarkFree,
@@ -53,8 +107,53 @@ pub struct PoolOperation {
 }
 
 impl PoolOperation {
-    pub(super) fn allocate(argument: usize, links: u32, policy: PoolPolicy) -> Self {
+    pub(super) fn allocate(
+        argument: usize,
+        len: u32,
+        links: u32,
+        policy: PoolPolicy,
+    ) -> Result<Self, Error> {
         let mut steps = match policy {
+            PoolPolicy::Bitmap => {
+                let leaf = Level {
+                    depth: 0,
+                    offset: 0,
+                    bits: len,
+                };
+                // Reject before allocating or iterating over an unbounded L.
+                // Besides the scan, count the four selection/state/update
+                // steps, two generation steps and clearing value plus links.
+                let words = u64::from(leaf.words());
+                if 2 * words + 7 + u64::from(links) > MAX_INSTRUCTIONS as u64 {
+                    return Err(Error::TooManyInstructions);
+                }
+                // One result per read, two join results, a candidate number,
+                // the candidate state and the public reference.
+                if words + 5 > MAX_REGISTERS as u64 {
+                    return Err(Error::TooManyRegisters);
+                }
+                let mut steps = Vec::new();
+                for i in 0..leaf.words() {
+                    steps.extend([ScanRead(i), ScanCheck(i)]);
+                }
+                steps.extend([PickBit(leaf), ReadState, RequireFree, UpdateWord(leaf)]);
+                steps
+            }
+            PoolPolicy::HierarchicalBitmap => {
+                let layers = levels(len, true).collect::<Vec<_>>();
+                let mut steps = Vec::new();
+                for &layer in layers.iter().rev() {
+                    steps.extend([ReadWord(layer), CheckWord(layer), PickBit(layer)]);
+                }
+                steps.extend([ReadState, RequireFree]);
+                for layer in layers {
+                    steps.push(UpdateWord(layer));
+                    if layer.words() > 1 {
+                        steps.push(Propagate(layer));
+                    }
+                }
+                steps
+            }
             PoolPolicy::FreeList => vec![
                 ReadHead,
                 RequireCandidate,
@@ -67,10 +166,10 @@ impl PoolOperation {
         };
         steps.extend([AdvanceGeneration, MarkUsed]);
         steps.extend((0..=links).map(Clear));
-        Self { argument, steps }
+        Ok(Self { argument, steps })
     }
 
-    pub(super) fn free(argument: usize, reference: Value, policy: PoolPolicy) -> Self {
+    pub(super) fn free(argument: usize, len: u32, reference: Value, policy: PoolPolicy) -> Self {
         let mut op = Self {
             argument,
             steps: Vec::new(),
@@ -78,6 +177,16 @@ impl PoolOperation {
         op.validate(reference, false);
         op.steps.push(MarkFree);
         match policy {
+            PoolPolicy::Bitmap | PoolPolicy::HierarchicalBitmap => {
+                let hierarchical = policy == PoolPolicy::HierarchicalBitmap;
+                for layer in levels(len, hierarchical) {
+                    op.steps
+                        .extend([ReadWord(layer), CheckWord(layer), UpdateWord(layer)]);
+                    if hierarchical && layer.words() > 1 {
+                        op.steps.push(Propagate(layer));
+                    }
+                }
+            }
             PoolPolicy::FreeList => op.steps.extend([ReadHead, CheckHead, PushLink, PushHead]),
         };
         op
@@ -137,7 +246,16 @@ impl PoolOperation {
         let (mut reads, mut writes, mut registers) = (0, 0, 0);
         for step in &self.steps {
             match step {
-                ReadHead | ReadState | ReadNext | ReadLiveState => {
+                // A flat scan reads each word into a distinct register.
+                // The join at PickBit defines the selected index and word.
+                ScanRead(i) => {
+                    reads += 1;
+                    registers += 1 + if *i == 0 { 2 } else { 0 };
+                }
+                PickBit(_) => registers += 1,
+                ScanCheck(_) | CheckWord(_) | Propagate(_) => {}
+                UpdateWord(_) => writes += 1,
+                ReadWord(_) | ReadHead | ReadState | ReadNext | ReadLiveState => {
                     reads += 1;
                     registers += 1;
                 }
@@ -196,20 +314,19 @@ impl ExpansionLimits {
             return Err(Error::InvalidRegister);
         }
         let pool = |i: usize| match arguments.get(i) {
-            Some(Argument::Pool(1..=0x7fff_ffff, links @ (1 | 2))) => Some(*links),
+            Some(Argument::Pool(len @ 1..=0x7fff_ffff, links @ (1 | 2))) => Some((*len, *links)),
             _ => None,
         };
         let slot = |reg: usize| self.slots.get(reg).copied().flatten();
         let mut origin = None;
         let block = match op {
-            Let(_, Alloc(i)) => Some(PoolOperation::allocate(
-                i,
-                pool(i).ok_or(Error::InvalidArgument)?,
-                policy,
-            )),
+            Let(_, Alloc(i)) => {
+                let (len, links) = pool(i).ok_or(Error::InvalidArgument)?;
+                Some(PoolOperation::allocate(i, len, links, policy)?)
+            }
             Free(i, r) => {
-                pool(i).ok_or(Error::InvalidArgument)?;
-                Some(PoolOperation::free(i, r, policy))
+                let (len, _) = pool(i).ok_or(Error::InvalidArgument)?;
+                Some(PoolOperation::free(i, len, r, policy))
             }
             Let(_, Root(i) | Tail(i)) if pool(i).is_some() => {
                 origin = Some(PoolSlot {

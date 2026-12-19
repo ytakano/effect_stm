@@ -1,7 +1,7 @@
 //! Sequential semantics for the internal pool instructions. Use wide integer
 //! arithmetic for layout, generation and reference encoding.
 use crate::{Input, Store};
-use stm_ir::{Expression, Instruction, PoolOperation, PoolStep::*, Value};
+use stm_ir::{Expression, Instruction, Level, PoolOperation, PoolStep::*, Value};
 use stm_spi::Fault;
 
 pub(super) struct Frame<'a> {
@@ -41,17 +41,115 @@ impl Frame<'_> {
             at(first + stride * u128::from(index) + u128::from(offset))
         };
         let radix = (self.len + 1).next_power_of_two();
-        let mut head = 0;
+        let allocating = matches!(op, Instruction::Let(_, Expression::Alloc(_)));
+        let mut selected = None;
+        // The 31-bit maximum node count needs at most seven 5-bit levels.
+        let mut words = [0u32; 7];
+        let mut head = 0u32;
         let mut status = 0;
         let mut next = 0;
         let mut code = 0;
-        for &step in &block.steps {
+        // The position within an ancestor level is the leaf ordinal divided
+        // by 32 once per level. Recompute it for each update, including free.
+        let ordinal = |level: Level, head: u32, code: u32| {
+            let number = if allocating { head } else { code % radix };
+            (number - 1) / 32u32.pow(level.depth)
+        };
+        // A descending search starts at the unique top word. Each later
+        // descent uses the previous nonzero choice as a one-based word ID.
+        let descend = |level: Level, head: u32| {
+            if level.bits <= 32 {
+                Ok(0)
+            } else {
+                head.checked_sub(1).ok_or(Fault::InvalidRef)
+            }
+        };
+        let mut steps = block.steps.iter().peekable();
+        while let Some(&step) = steps.next() {
             if matches!(step, ReadLiveState | RequireLive) && code == 0 {
                 continue;
             }
             *budget = budget.checked_sub(1).ok_or(Fault::Budget)?;
             store.instruction();
             match step {
+                ScanRead(index) => words[0] = store.read(at(management + u128::from(index))?)?,
+                ScanCheck(index) => {
+                    let left = self.len - index * 32;
+                    if words[0].leading_zeros() + left.min(32) < 32 {
+                        return Err(Fault::InvalidRef);
+                    }
+                    if words[0] != 0 {
+                        selected = Some(index);
+                        while matches!(steps.peek(), Some(ScanRead(_) | ScanCheck(_))) {
+                            steps.next();
+                        }
+                    } else if left <= 32 {
+                        return Err(Fault::WouldBlock);
+                    }
+                }
+                ReadWord(level) => {
+                    let index = if allocating {
+                        descend(level, head)?
+                    } else {
+                        ordinal(level, head, code) / 32
+                    };
+                    words[level.depth as usize] = store.read(at(management
+                        + u128::from(level.offset)
+                        + u128::from(index))?)?;
+                }
+                CheckWord(level) => {
+                    let word = words[level.depth as usize];
+                    let index = if allocating {
+                        descend(level, head)?
+                    } else {
+                        ordinal(level, head, code) / 32
+                    };
+                    let width = u64::from(index) * 32 + u64::from(u32::BITS - word.leading_zeros());
+                    if width > u64::from(level.bits) {
+                        return Err(Fault::InvalidRef);
+                    }
+                    if allocating {
+                        if word == 0 {
+                            return Err(if level.bits <= 32 {
+                                Fault::WouldBlock
+                            } else {
+                                Fault::InvalidRef
+                            });
+                        }
+                    } else if word & (1u32 << (ordinal(level, head, code) % 32)) != 0 {
+                        return Err(Fault::InvalidRef);
+                    }
+                }
+                PickBit(level) => {
+                    let word = words[level.depth as usize];
+                    let index = match selected.take() {
+                        Some(index) => index,
+                        None => descend(level, head)?,
+                    };
+                    let bit = (0..32)
+                        .find(|&i| word & (1u32 << i) != 0)
+                        .ok_or(Fault::InvalidRef)?;
+                    head = index * 32 + bit + 1;
+                }
+                UpdateWord(level) => {
+                    let word = words[level.depth as usize];
+                    let position = ordinal(level, head, code);
+                    let slot =
+                        at(management + u128::from(level.offset) + u128::from(position / 32))?;
+                    // CheckWord and PickBit establish the bit's previous value.
+                    store.write(slot, word ^ (1u32 << (position % 32)))?;
+                }
+                Propagate(level) => {
+                    let count = words[level.depth as usize].count_ones();
+                    if count != u32::from(allocating) {
+                        while matches!(
+                            steps.peek(),
+                            Some(ReadWord(_) | CheckWord(_) | UpdateWord(_) | Propagate(_))
+                        ) {
+                            steps.next();
+                        }
+                    }
+                }
                 ReadHead => head = store.read(at(management)?)?,
                 RequireCandidate => {
                     if head == 0 {

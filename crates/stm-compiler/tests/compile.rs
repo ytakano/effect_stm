@@ -1077,3 +1077,64 @@ fn pool_decode_has_no_result_register_across_steps() {
         "{error}"
     );
 }
+
+#[test]
+fn bitmap_policies_are_independent_at_expansion_and_generation() {
+    use stm_ir::PoolPolicy::*;
+    let build = |len: u32, policy| {
+        let source = format!(
+            "pub mod m {{ pub transaction f(p:Pool<{len},1>) -> u32 {{let q=alloc(p); 0}} }}"
+        );
+        stm_compiler::compile_for(source.parse().unwrap(), policy)
+    };
+    let hash = |policy| {
+        build(1, policy).unwrap().transactions[0]
+            .program
+            .program_hash()
+    };
+    assert_ne!(hash(Bitmap), hash(FreeList));
+    assert_ne!(hash(HierarchicalBitmap), hash(FreeList));
+    assert_ne!(hash(HierarchicalBitmap), hash(Bitmap));
+    assert_eq!(
+        build(59 * 32, Bitmap).unwrap().transactions[0]
+            .program
+            .registers()
+            .len(),
+        64
+    );
+    for (n, limit) in [(59 * 32 + 1, "limit 64"), (0x7fff_ffff, "limit 256")] {
+        let error = build(n, Bitmap).unwrap_err().to_string();
+        assert!(
+            error.contains(limit) && error.contains("for Bitmap"),
+            "{error}"
+        );
+        let h = build(n, HierarchicalBitmap).unwrap();
+        let source = stm_compiler::generated_source(&h).to_string();
+        assert!(source.contains("HierarchicalBitmap") && source.contains("trailing_zeros"));
+        assert!(!source.contains("_scan_word") && !source.contains("FreeList"));
+    }
+    let source = stm_compiler::generated_source(&build(33, Bitmap).unwrap()).to_string();
+    assert!(source.contains("_scan_word"));
+    assert!(!source.contains("HierarchicalBitmap"));
+    let dsl =
+        syn::parse_str::<syn::Macro>(include_str!("../../stm-workloads/src/words.rs")).unwrap();
+    for (policy, expected) in [
+        (FreeList, (65, 35, 26, 17, 10)),
+        (Bitmap, (127, 98, 60, 48, 9)),
+        (HierarchicalBitmap, (81, 44, 32, 20, 13)),
+    ] {
+        let module = stm_compiler::compile_for(dsl.tokens.clone(), policy).unwrap();
+        let program = &module.transactions.last().unwrap().program;
+        assert_eq!(
+            (
+                program.expanded_len(),
+                program.longest_path(),
+                program.registers().len(),
+                program.effects().read_bound(),
+                program.effects().write_bound()
+            ),
+            expected,
+            "{policy:?}"
+        );
+    }
+}

@@ -2,9 +2,40 @@
 //! In particular, the generated call still binds the pool and the worker.
 use super::*;
 use crate::fixture::{Fixture, from_snapshot};
-use crate::pool_oracle::{Request, Stack};
+use crate::pool_oracle::{Request, Scheme, Stack, Strategy, for_managers};
 use stm::FreeList;
 use stm_workloads::pools;
+
+fn policy_for<M: Strategy>() -> stm_ir::PoolPolicy {
+    match M::SCHEME {
+        Scheme::List => stm_ir::PoolPolicy::FreeList,
+        Scheme::Bitmap => stm_ir::PoolPolicy::Bitmap,
+        Scheme::Hierarchy => stm_ir::PoolPolicy::HierarchicalBitmap,
+    }
+}
+
+macro_rules! pool_definition {
+    ($module:ident::$tx:ident, $manager:ty, $inputs:expr) => {{
+        type Bounds = $module::$tx::Bounds<$manager>;
+        let manager = policy_for::<$manager>();
+        let def = Definition::for_policy(
+            include_str!(concat!(
+                "../../../stm-workloads/src/",
+                stringify!($module),
+                ".rs"
+            )),
+            stringify!($tx),
+            Bounds::PROGRAM_HASH,
+            Bounds::K,
+            $inputs,
+            manager,
+        );
+        assert_eq!(def.program().pool_policy(), manager);
+        assert_eq!(Bounds::READ_BOUND, def.program().effects().read_bound());
+        assert_eq!(Bounds::WRITE_BOUND, def.program().effects().write_bound());
+        def
+    }};
+}
 
 macro_rules! pool_case {
     ($module:ident::$tx:ident, $manager:ty, $l:literal, $d:literal, $r:literal, $w:literal,
@@ -12,12 +43,7 @@ macro_rules! pool_case {
         let initial = $initial;
         let base = $base;
         let worker = $worker;
-        type Bounds = $module::$tx::Bounds<$manager>;
-        let def = definition!($module::$tx, vec![Input::Pool { base, worker }, $(Scalar($arg)),*]);
-        assert_eq!(Bounds::K, def.k);
-        assert_eq!(Bounds::PROGRAM_HASH, def.hash);
-        assert_eq!(Bounds::READ_BOUND, def.program().effects().read_bound());
-        assert_eq!(Bounds::WRITE_BOUND, def.program().effects().write_bound());
+        let def = pool_definition!($module::$tx, $manager, vec![Input::Pool { base, worker }, $(Scalar($arg)),*]);
         exercise::<$r, $w, _>(def, initial, |policy| {
             let db = from_snapshot(initial, || {
                 $module::Stm::<Fixture<Mock>, _>::with_pool::<$l, $d, $manager>(base).unwrap()
@@ -31,10 +57,10 @@ macro_rules! pool_case {
 
 // One-node fixtures reserve the six cells between two sentinels.
 macro_rules! one {
-    ($tx:ident, $r:literal, $w:literal, $initial:expr, $worker:expr, $args:tt, $result:expr) => {
+    ($manager:ty, $tx:ident, $r:literal, $w:literal, $initial:expr, $worker:expr, $args:tt, $result:expr) => {
         pool_case!(
             pools::$tx,
-            FreeList,
+            $manager,
             1,
             1,
             $r,
@@ -54,129 +80,125 @@ const FREE: [u32; 8] = [41, 0, 0, 2, 37, 0, 1, 42];
 
 #[test]
 fn g02_g04_last_free_node_and_reuse() {
-    use Fault::*;
-    let put = one!(put, 6, 6, EMPTY, usize::MAX, [37], Ok(1));
-    assert_eq!(put.cells, FULL);
-    one!(put, 6, 6, FULL, 1, [38], Err(WouldBlock));
-    one!(peek, 6, 0, EMPTY, 0, [], Err(WouldBlock));
-    one!(peek, 6, 0, FULL, 0, [], Ok(37));
-    one!(take, 6, 6, EMPTY, 0, [], Err(WouldBlock));
-    let take = one!(take, 6, 6, FULL, 0, [], Ok(37));
-    assert_eq!(take.cells, FREE);
-    let again = one!(put, 6, 6, FREE, 1, [99], Ok(1));
-    assert_eq!(again.cells, [41, 5, 0, 5, 99, 0, 0, 42]);
-    // The root, live state and payload occupy three distinct read entries.
-    // Repeated checks of the same generation do not require a fourth.
-    one!(peek, 2, 0, FULL, 0, [], Err(ReadFull));
-    one!(peek, 3, 0, FULL, 0, [], Ok(37));
-    one!(put, 0, 0, EMPTY, 0, [37], Err(ReadFull));
-    one!(put, 6, 1, EMPTY, 0, [37], Err(WriteFull));
-    one!(put, 6, 4, EMPTY, 0, [37], Err(WriteFull));
-    one!(take, 6, 2, FULL, 0, [], Err(WriteFull));
+    for_managers!(1, |M| {
+        use Fault::*;
+        let put = one!(M, put, 6, 6, EMPTY, usize::MAX, [37], Ok(1));
+        assert_eq!(put.cells, FULL);
+        one!(M, put, 6, 6, FULL, 1, [38], Err(WouldBlock));
+        one!(M, peek, 6, 0, EMPTY, 0, [], Err(WouldBlock));
+        one!(M, peek, 6, 0, FULL, 0, [], Ok(37));
+        one!(M, take, 6, 6, EMPTY, 0, [], Err(WouldBlock));
+        let take = one!(M, take, 6, 6, FULL, 0, [], Ok(37));
+        assert_eq!(take.cells, FREE);
+        let again = one!(M, put, 6, 6, FREE, 1, [99], Ok(1));
+        assert_eq!(again.cells, [41, 5, 0, 5, 99, 0, 0, 42]);
+        // The root, live state and payload occupy three distinct read entries.
+        // Repeated checks of the same generation do not require a fourth.
+        one!(M, peek, 2, 0, FULL, 0, [], Err(ReadFull));
+        one!(M, peek, 3, 0, FULL, 0, [], Ok(37));
+        one!(M, put, 0, 0, EMPTY, 0, [37], Err(ReadFull));
+        one!(M, put, 6, 1, EMPTY, 0, [37], Err(WriteFull));
+        one!(M, put, 6, 4, EMPTY, 0, [37], Err(WriteFull));
+        one!(M, take, 6, 2, FULL, 0, [], Err(WriteFull));
+    });
 }
 
 #[test]
 fn g02_g04_stale_reference_after_free_and_after_reallocation() {
-    use Fault::*;
-    for (mode, result) in [
-        (0, Ok(0)),
-        (1, Err(InvalidRef)), // A helper has freed the destination.
-        (2, Err(InvalidRef)), // Double free.
-        (3, Err(InvalidRef)), // Dereference a free node.
-        (4, Err(InvalidRef)), // Dereference a node in its next generation.
-        (5, Err(InvalidRef)), // Store the previous generation as a link.
-        (6, Err(Aborted(7))),
-        (7, Err(WouldBlock)),
-    ] {
-        let trace = one!(cycle, 6, 6, FULL, 3, [mode], result);
-        if mode == 0 {
-            assert_eq!(trace.cells, [41, 5, 0, 5, 0, 0, 0, 42]);
-        } else {
-            assert_eq!(trace.cells, FULL);
+    for_managers!(1, |M| {
+        use Fault::*;
+        for (mode, result) in [
+            (0, Ok(0)),
+            (1, Err(InvalidRef)), // A helper has freed the destination.
+            (2, Err(InvalidRef)), // Double free.
+            (3, Err(InvalidRef)), // Dereference a free node.
+            (4, Err(InvalidRef)), // Dereference a node in its next generation.
+            (5, Err(InvalidRef)), // Store the previous generation as a link.
+            (6, Err(Aborted(7))),
+            (7, Err(WouldBlock)),
+        ] {
+            let trace = one!(M, cycle, 6, 6, FULL, 3, [mode], result);
+            if mode == 0 {
+                assert_eq!(trace.cells, [41, 5, 0, 5, 0, 0, 0, 42]);
+            } else {
+                assert_eq!(trace.cells, FULL);
+            }
+            assert_eq!(
+                trace.attempts[0].writes.get(&6),
+                Some(&u32::from((1..=3).contains(&mode)))
+            );
         }
-        assert_eq!(
-            trace.attempts[0].writes.get(&6),
-            Some(&u32::from((1..=3).contains(&mode)))
-        );
-    }
-    one!(cycle, 6, 6, EMPTY, 0, [0], Err(InvalidRef));
-    one!(cycle, 6, 4, FULL, 0, [0], Err(WriteFull));
+        one!(M, cycle, 6, 6, EMPTY, 0, [0], Err(InvalidRef));
+        one!(M, cycle, 6, 4, FULL, 0, [0], Err(WriteFull));
+    });
 }
 
 #[test]
 fn g02_g04_bad_codes_and_generation_limit() {
-    use Fault::*;
-    for (code, state) in [(1, 3), (2, 3), (3, 2), (3, 5), (5, 3), (u32::MAX, 3)] {
-        let mut damaged = FULL;
-        damaged[1] = code;
-        damaged[3] = state;
-        one!(peek, 6, 0, damaged, 0, [], Err(InvalidRef));
-        one!(take, 6, 6, damaged, 0, [], Err(InvalidRef));
-    }
-    let mut last = FREE;
-    last[3] = u32::MAX - 3;
-    let trace = one!(put, 6, 6, last, 0, [61], Ok(1));
-    let live = [41, u32::MAX, 0, u32::MAX, 61, 0, 0, 42];
-    assert_eq!(trace.cells, live);
-    one!(cycle, 6, 6, live, 0, [0], Err(GenerationExhausted));
-    let freed = one!(take, 6, 6, live, 0, [], Ok(61));
-    assert_eq!(freed.cells, [41, 0, 0, u32::MAX - 1, 61, 0, 1, 42]);
-    one!(put, 6, 6, freed.cells, 0, [99], Err(GenerationExhausted));
+    for_managers!(1, |M| {
+        use Fault::*;
+        for (code, state) in [(1, 3), (2, 3), (3, 2), (3, 5), (5, 3), (u32::MAX, 3)] {
+            let mut damaged = FULL;
+            damaged[1] = code;
+            damaged[3] = state;
+            one!(M, peek, 6, 0, damaged, 0, [], Err(InvalidRef));
+            one!(M, take, 6, 6, damaged, 0, [], Err(InvalidRef));
+        }
+        let mut last = FREE;
+        last[3] = u32::MAX - 3;
+        let trace = one!(M, put, 6, 6, last, 0, [61], Ok(1));
+        let live = [41, u32::MAX, 0, u32::MAX, 61, 0, 0, 42];
+        assert_eq!(trace.cells, live);
+        one!(M, cycle, 6, 6, live, 0, [0], Err(GenerationExhausted));
+        let freed = one!(M, take, 6, 6, live, 0, [], Ok(61));
+        assert_eq!(freed.cells, [41, 0, 0, u32::MAX - 1, 61, 0, 1, 42]);
+        one!(M, put, 6, 6, freed.cells, 0, [99], Err(GenerationExhausted));
+    });
 }
 
 #[test]
 fn g02_g04_stack_of_four_exhaustion_and_reuse() {
-    use Request::*;
-    let mut stack = Stack::<4>::empty();
-    for request in [
-        Take,
-        Put(42),
-        Put(9),
-        Put(u32::MAX),
-        Put(0),
-        Put(2),
-        Take,
-        Take,
-        Put(3),
-        Take,
-        Take,
-        Take,
-        Take,
-    ] {
-        let cells = stack.cells::<20>(1);
-        let result = stack.apply(request).map_err(|_| Fault::WouldBlock);
-        let trace = match request {
-            Put(x) => pool_case!(
-                pools::put4,
-                FreeList,
-                4,
-                1,
-                18,
-                18,
-                cells,
-                1,
-                usize::MAX,
-                [x],
-                result
-            ),
-            Take => pool_case!(
-                pools::take4,
-                FreeList,
-                4,
-                1,
-                18,
-                18,
-                cells,
-                1,
-                2,
-                [],
-                result
-            ),
-            _ => unreachable!(),
-        };
-        assert_eq!(trace.cells, stack.cells(1));
-        stack.check(&trace.cells, 1);
-    }
+    for_managers!(4, |M| {
+        use Request::*;
+        let mut stack = Stack::<4>::new(M::SCHEME);
+        for request in [
+            Take,
+            Put(42),
+            Put(9),
+            Put(u32::MAX),
+            Put(0),
+            Put(2),
+            Take,
+            Take,
+            Put(3),
+            Take,
+            Take,
+            Take,
+            Take,
+        ] {
+            let cells = stack.cells::<20>(1);
+            let result = stack.apply(request).map_err(|_| Fault::WouldBlock);
+            let trace = match request {
+                Put(x) => pool_case!(
+                    pools::put4,
+                    M,
+                    4,
+                    1,
+                    18,
+                    18,
+                    cells,
+                    1,
+                    usize::MAX,
+                    [x],
+                    result
+                ),
+                Take => pool_case!(pools::take4, M, 4, 1, 18, 18, cells, 1, 2, [], result),
+                _ => unreachable!(),
+            };
+            assert_eq!(trace.cells, stack.cells(1));
+            stack.check(&trace.cells, 1);
+        }
+    });
 }
 
 #[test]
@@ -212,142 +234,140 @@ fn g02_g04_corrupt_free_list_and_an_exhausted_first_candidate() {
 
 #[test]
 fn g03_g04_retry_reselects_the_candidate() {
-    let initial = Stack::<4>::empty().cells::<20>(1);
-    let worker = usize::MAX;
-    let d = definition!(
-        pools::put4,
-        vec![Input::Pool { base: 1, worker }, Scalar(73)]
-    );
-    let mut case = Case::new(initial, &d.inputs);
-    let mut usage = Usage::new();
-    let run = |policy| {
-        let db = from_snapshot(initial, || {
-            pools::Stm::<Fixture<Mock>, 20>::with_pool::<4, 1, FreeList>(1).unwrap()
-        });
-        let call = pools::put4::bind(&db, db.pool_for_worker(worker).unwrap(), 73).unwrap();
-        (
-            call.run(&mut pools::Context::<_, 18, 18>::new(), policy),
-            db.into_values(),
-        )
-    };
-    let (baseline, steps) = compare::<18, 18, _>(&d, &case, run, &mut usage);
-    let commit = baseline.attempts[0].events.len() - 1;
-    assert_eq!(baseline.attempts[0].events[commit], Event::Commit(Ok(())));
-    case.script = Script::from([
-        ((1, 1), Action::Read(2)),
-        ((1, commit), Action::Conflict(ConflictReason::Validation)),
-    ]);
-    case.limit = 2;
-    for budget in 0..=d.k + 1 {
-        case.budget = budget;
-        let (trace, _) = compare::<18, 18, _>(&d, &case, run, &mut usage);
-        if budget >= steps[0] {
-            assert_eq!(
-                trace.outcome,
-                Outcome {
-                    result: Ok(1),
-                    attempts: 2,
-                    conflicts: 1
-                }
-            );
-            assert_eq!(trace.attempts[0].writes.get(&1), Some(&10));
-            assert_eq!(trace.attempts[1].writes.get(&1), Some(&9));
-            assert_eq!(trace.attempts[1], baseline.attempts[0]);
-            assert_eq!(trace.cells, baseline.cells);
-        } else {
-            assert_eq!(trace.outcome.result, Err(Fault::Budget));
+    for_managers!(4, |M| {
+        let initial = Stack::<4>::new(M::SCHEME).cells::<20>(1);
+        let worker = usize::MAX;
+        let d = pool_definition!(
+            pools::put4,
+            M,
+            vec![Input::Pool { base: 1, worker }, Scalar(73)]
+        );
+        let mut case = Case::new(initial, &d.inputs);
+        let mut usage = Usage::new();
+        let run = |policy| {
+            let db = from_snapshot(initial, || {
+                pools::Stm::<Fixture<Mock>, 20>::with_pool::<4, 1, M>(1).unwrap()
+            });
+            let call = pools::put4::bind(&db, db.pool_for_worker(worker).unwrap(), 73).unwrap();
+            (
+                call.run(&mut pools::Context::<_, 18, 18>::new(), policy),
+                db.into_values(),
+            )
+        };
+        let (baseline, steps) = compare::<18, 18, _>(&d, &case, run, &mut usage);
+        let commit = baseline.attempts[0].events.len() - 1;
+        assert_eq!(baseline.attempts[0].events[commit], Event::Commit(Ok(())));
+        case.script = Script::from([
+            ((1, 1), Action::Read(2)),
+            ((1, commit), Action::Conflict(ConflictReason::Validation)),
+        ]);
+        case.limit = 2;
+        for budget in 0..=d.k + 1 {
+            case.budget = budget;
+            let (trace, _) = compare::<18, 18, _>(&d, &case, run, &mut usage);
+            if budget >= steps[0] {
+                assert_eq!(
+                    trace.outcome,
+                    Outcome {
+                        result: Ok(1),
+                        attempts: 2,
+                        conflicts: 1
+                    }
+                );
+                assert_eq!(trace.attempts[0].writes.get(&1), Some(&10));
+                assert_eq!(trace.attempts[1].writes.get(&1), Some(&9));
+                assert_eq!(trace.attempts[1], baseline.attempts[0]);
+                assert_eq!(trace.cells, baseline.cells);
+            } else {
+                assert_eq!(trace.outcome.result, Err(Fault::Budget));
+            }
         }
-    }
-    println!("bounds pools::put4 retry K={} observed={usage:?}", d.k);
+        println!("bounds pools::put4 retry K={} observed={usage:?}", d.k);
+    });
 }
 
 #[test]
 fn g02_g04_pool_tail_and_sibling_regions() {
-    use stm_workloads::layout;
-    let initial = [0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0];
-    let ready = [0, 0, 9, 0, 5, 3, 9, 0, 5, 0, 0, 0, 0, 2, 10, 0, 0];
-    fn mixed<const W: usize>(initial: [u32; 17], x: u32, result: Result<u32, Fault>) -> Trace<17> {
-        let d = definition!(
-            layout::mixed,
-            vec![
-                Input::Pool { base: 3, worker: 1 },
-                Array(0),
-                Slot(14),
-                Scalar(x)
-            ]
-        );
-        exercise::<17, W, _>(
-            d,
-            initial,
-            |policy| {
-                let db = layout::Stm::<Mock, 17>::with_pool::<2, 2, FreeList>(3).unwrap();
-                let call = layout::mixed::bind(
-                    &db,
-                    db.pool_for_worker(1).unwrap(),
-                    db.array(0).unwrap(),
-                    db.tvar(14).unwrap(),
-                    x,
-                )
-                .unwrap();
-                (
-                    call.run(&mut layout::Context::<_, 17, W>::new(), policy),
-                    db.into_values(),
-                )
-            },
-            result,
-        )
-    }
-    let full = mixed::<7>(initial, 9, Err(Fault::WriteFull));
-    assert_eq!(full.attempts[0].writes.len(), 7);
-    for (x, result) in [(9, Ok(9)), (u32::MAX, Err(Fault::Arithmetic))] {
-        let trace = mixed::<8>(initial, x, result);
-        if result.is_ok() {
-            assert_eq!(trace.cells, ready);
+    for_managers!(2, |M| {
+        use stm_workloads::layout;
+        let initial = crate::pool_oracle::Allocator::<2, 2>::new(M::SCHEME).cells::<17>(3, 0, 0);
+        let ready = [0, 0, 9, 0, 5, 3, 9, 0, 5, 0, 0, 0, 0, 2, 10, 0, 0];
+        fn mixed<const W: usize>(
+            initial: [u32; 17],
+            x: u32,
+            result: Result<u32, Fault>,
+        ) -> Trace<17> {
+            let d = pool_definition!(
+                layout::mixed,
+                M,
+                vec![
+                    Input::Pool { base: 3, worker: 1 },
+                    Array(0),
+                    Slot(14),
+                    Scalar(x)
+                ]
+            );
+            exercise::<17, W, _>(
+                d,
+                initial,
+                |policy| {
+                    let db = layout::Stm::<Mock, 17>::with_pool::<2, 2, M>(3).unwrap();
+                    let call = layout::mixed::bind(
+                        &db,
+                        db.pool_for_worker(1).unwrap(),
+                        db.array(0).unwrap(),
+                        db.tvar(14).unwrap(),
+                        x,
+                    )
+                    .unwrap();
+                    (
+                        call.run(&mut layout::Context::<_, 17, W>::new(), policy),
+                        db.into_values(),
+                    )
+                },
+                result,
+            )
         }
-    }
-    let trace = pool_case!(
-        layout::clear,
-        FreeList,
-        2,
-        2,
-        17,
-        17,
-        ready,
-        3,
-        7,
-        [],
-        Ok(0)
-    );
-    assert_eq!(
-        trace.cells,
-        [0, 0, 9, 9, 0, 5, 0, 0, 0, 0, 0, 0, 0, 2, 10, 0, 0]
-    );
-    pool_case!(
-        layout::clear,
-        FreeList,
-        2,
-        2,
-        17,
-        17,
-        initial,
-        3,
-        7,
-        [],
-        Err(Fault::InvalidRef)
-    );
-    for (x, result) in [(10, Ok(19)), (u32::MAX, Err(Fault::Arithmetic))] {
-        let mut cells = ready;
-        cells[14] = x;
-        plain!(
-            layout::regular,
-            2,
-            0,
-            cells,
-            result,
-            [Array(0), Slot(14)],
-            |db| [db.array(0).unwrap(), db.tvar(14).unwrap()]
+        let full = mixed::<7>(initial, 9, Err(Fault::WriteFull));
+        assert_eq!(full.attempts[0].writes.len(), 7);
+        for (x, result) in [(9, Ok(9)), (u32::MAX, Err(Fault::Arithmetic))] {
+            let trace = mixed::<8>(initial, x, result);
+            if result.is_ok() {
+                assert_eq!(trace.cells, ready);
+            }
+        }
+        let trace = pool_case!(layout::clear, M, 2, 2, 17, 17, ready, 3, 7, [], Ok(0));
+        assert_eq!(
+            trace.cells,
+            [0, 0, 9, 9, 0, 5, 0, 0, 0, 0, 0, 0, 0, 2, 10, 0, 0]
         );
-    }
+        pool_case!(
+            layout::clear,
+            M,
+            2,
+            2,
+            17,
+            17,
+            initial,
+            3,
+            7,
+            [],
+            Err(Fault::InvalidRef)
+        );
+        for (x, result) in [(10, Ok(19)), (u32::MAX, Err(Fault::Arithmetic))] {
+            let mut cells = ready;
+            cells[14] = x;
+            plain!(
+                layout::regular,
+                2,
+                0,
+                cells,
+                result,
+                [Array(0), Slot(14)],
+                |db| [db.array(0).unwrap(), db.tvar(14).unwrap()]
+            );
+        }
+    });
 }
 
 #[test]
@@ -435,3 +455,6 @@ fn g02_g04_log_capacity_after_free_list_changes() {
         |db| [db.array(0).unwrap(), db.tvar(2).unwrap()]
     );
 }
+
+#[path = "words.rs"]
+mod words;

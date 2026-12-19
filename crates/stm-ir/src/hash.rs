@@ -38,6 +38,30 @@ impl Fingerprint {
     fn pool_step(&mut self, step: PoolStep) {
         use PoolStep::*;
         let tag = match step {
+            ScanRead(i) | ScanCheck(i) => {
+                self.byte(if matches!(step, ScanRead(_)) { 20 } else { 21 });
+                for byte in i.to_le_bytes() {
+                    self.byte(byte);
+                }
+                return;
+            }
+            ReadWord(layer) | CheckWord(layer) | PickBit(layer) | UpdateWord(layer)
+            | Propagate(layer) => {
+                self.byte(match step {
+                    ReadWord(_) => 22,
+                    CheckWord(_) => 23,
+                    PickBit(_) => 24,
+                    UpdateWord(_) => 25,
+                    Propagate(_) => 26,
+                    _ => unreachable!(),
+                });
+                for n in [layer.depth, layer.offset, layer.bits] {
+                    for byte in n.to_le_bytes() {
+                        self.byte(byte);
+                    }
+                }
+                return;
+            }
             ReadHead => 0,
             RequireCandidate => 1,
             ReadState => 2,
@@ -103,6 +127,8 @@ impl VerifiedProgram {
                     hash.byte(4);
                     let (policy, split) = match self.pool_policy() {
                         PoolPolicy::FreeList => (0, 1u32),
+                        PoolPolicy::Bitmap => (1, 0),
+                        PoolPolicy::HierarchicalBitmap => (2, 0),
                     };
                     hash.byte(policy);
                     for byte in len

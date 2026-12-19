@@ -1,8 +1,11 @@
 //! Emit direct Rust statements for each verified pool micro-operation.
 use super::{argument, register, value};
 use proc_macro2::TokenStream;
-use quote::quote;
-use stm_ir::{Argument, Expression, Instruction, PoolOperation, PoolStep::*, VerifiedProgram};
+use quote::{format_ident, quote};
+use stm_ir::{
+    Argument, Expression, Instruction, Level, PoolOperation, PoolPolicy, PoolStep::*,
+    VerifiedProgram,
+};
 
 pub(super) fn emit(
     program: &VerifiedProgram,
@@ -25,7 +28,8 @@ pub(super) fn emit(
     // against N at construction. Every offset and its sum with base fit usize.
     // Inline the number at each use. Decode checks the reference without
     // defining a temporary that would survive across instruction boundaries.
-    let number = if matches!(op, Instruction::Let(_, Expression::Alloc(_))) {
+    let allocating = matches!(op, Instruction::Let(_, Expression::Alloc(_)));
+    let number = if allocating {
         quote!(head)
     } else {
         quote!((encoded & #mask))
@@ -35,12 +39,123 @@ pub(super) fn emit(
         state.charge()?;
     });
     let mut code = TokenStream::new();
+    let mut outer = TokenStream::new();
+    let hierarchical = program.pool_policy() == PoolPolicy::HierarchicalBitmap;
+    let word = |level: Level| format_ident!("_word{}", level.depth);
+    // Indices in a descending search come from the checked parent. For
+    // updates derive the word and bit directly from the chosen node.
+    let index = |level: Level| {
+        if allocating {
+            if hierarchical {
+                if level.words() == 1 {
+                    quote!(0u32)
+                } else {
+                    let parent = format_ident!("_choice{}", level.depth + 1);
+                    quote!((#parent-1))
+                }
+            } else {
+                quote!(_scan_index)
+            }
+        } else {
+            let shift = level.depth * 5;
+            quote!((((#number-1)>>#shift)>>5))
+        }
+    };
+    let bit = |level: Level| {
+        let shift = level.depth * 5;
+        quote!((1u32<<(((#number-1)>>#shift)&31)))
+    };
+    let slot = |level: Level| {
+        let offset = level.offset;
+        let i = index(level);
+        quote!((#head_slot+(#offset+#i) as primitive::usize))
+    };
     for &step in &block.steps {
+        // Scans join at the first nonempty word. Updates leave the block
+        // as soon as the child retains its old availability.
+        let begin_updates = match step {
+            ReadWord(l) => !allocating && l.depth == 0 && l.words() > 1,
+            UpdateWord(l) => allocating && l.depth == 0 && l.words() > 1,
+            _ => false,
+        };
+        if matches!(step, ScanRead(0)) || (hierarchical && begin_updates) {
+            outer = core::mem::take(&mut code);
+        }
         // Nullable references short-circuit the two live-state steps.
         if !matches!(step, ReadLiveState | RequireLive) {
             code.extend(charge.clone());
         }
         code.extend(match step {
+            ScanRead(i) => {
+                quote!(let _scan_word=Attempt::read(_tx,#head_slot+(#i as primitive::usize))?;)
+            }
+            ScanCheck(i) => {
+                let last = i + 1 == len.div_ceil(32);
+                let valid = valid_mask(len);
+                if last {
+                    quote!(
+                        if _scan_word > #valid {return Err(Fault::InvalidRef);}
+                        if _scan_word==0 {return Err(Fault::WouldBlock);}
+                        break 'scan (#i,_scan_word);
+                    )
+                } else {
+                    quote!(if _scan_word!=0 {break 'scan (#i,_scan_word);})
+                }
+            }
+            ReadWord(layer) => {
+                let w = word(layer);
+                let slot = slot(layer);
+                quote!(let #w=Attempt::read(_tx,#slot)?;)
+            }
+            CheckWord(layer) => {
+                let w = word(layer);
+                let i = index(layer);
+                let last = layer.words() - 1;
+                let valid = valid_mask(layer.bits);
+                let check = if allocating {
+                    let failure = if last == 0 {
+                        quote!(Fault::WouldBlock)
+                    } else {
+                        quote!(Fault::InvalidRef)
+                    };
+                    quote!(if #w==0 {return Err(#failure);})
+                } else {
+                    let bit = bit(layer);
+                    quote!(if #w & #bit!=0 {return Err(Fault::InvalidRef);})
+                };
+                quote!(
+                    if #i==#last && #w>#valid {return Err(Fault::InvalidRef);}
+                    #check
+                )
+            }
+            PickBit(layer) => {
+                let w = word(layer);
+                let i = index(layer);
+                let dst = if layer.depth == 0 {
+                    format_ident!("head")
+                } else {
+                    format_ident!("_choice{}", layer.depth)
+                };
+                quote!(let #dst=#i*32+#w.trailing_zeros()+1;)
+            }
+            UpdateWord(layer) => {
+                let w = word(layer);
+                let slot = slot(layer);
+                let bit = bit(layer);
+                if allocating {
+                    quote!(Attempt::write(_tx,#slot,#w & !#bit)?;)
+                } else {
+                    quote!(Attempt::write(_tx,#slot,#w | #bit)?;)
+                }
+            }
+            Propagate(layer) => {
+                let w = word(layer);
+                if allocating {
+                    quote!(if !#w.is_power_of_two() {break 'updates;})
+                } else {
+                    quote!(if #w!=0 {break 'updates;})
+                }
+            }
             ReadHead => quote!(let head=Attempt::read(_tx,#head_slot)?;),
             RequireCandidate => quote!(
                 if head==0 {return Err(Fault::WouldBlock);}
@@ -121,6 +236,19 @@ pub(super) fn emit(
                 quote!(Attempt::write(_tx,#r,#v)?;)
             }
         });
+        match step {
+            ScanCheck(i) if i + 1 == len.div_ceil(32) => {
+                code = quote!(#outer let (_scan_index,_word0)='scan: {#code};);
+            }
+            UpdateWord(layer) if hierarchical && layer.words() == 1 && layer.depth > 0 => {
+                code = quote!(#outer 'updates: {#code});
+            }
+            _ => {}
+        }
     }
     code
+}
+
+fn valid_mask(bits: u32) -> u32 {
+    u32::MAX >> (31 - (bits - 1) % 32)
 }

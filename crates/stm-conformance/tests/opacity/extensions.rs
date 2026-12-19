@@ -91,6 +91,7 @@ mod pools;
 
 pub(super) fn check<B: Backend>() {
     exhaust::<B, _>("pools-", pools::CASES);
+    exhaust::<B, _>("words-", pools::WORDS);
     exhaust::<B, _>("nodes-", nodes::CASES);
     exhaust::<B, _>("bits-", &[Flip]);
     exhaust::<B, _>("ring-", QUEUES);
@@ -98,6 +99,9 @@ pub(super) fn check<B: Backend>() {
 }
 
 pub(super) fn replay<B: Backend>(name: &str, choices: &str) {
+    if let Some(&case) = pools::WORDS.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
     if let Some(&case) = pools::CASES.iter().find(|case| case.name() == name) {
         return replay_one::<B, _>(case, choices);
     }

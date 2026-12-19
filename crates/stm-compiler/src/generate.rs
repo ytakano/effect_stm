@@ -1,5 +1,5 @@
 //! Lower verified, structured TIR to ordinary Rust statements.
-use crate::{Module, Transaction, compile};
+use crate::{Module, Transaction, compile_for, compile_module};
 use proc_macro2::{Ident, Span, TokenStream, TokenTree};
 use quote::{format_ident, quote};
 use stm_ir::{
@@ -9,24 +9,51 @@ use syn::{Error, Result};
 
 /// The public macro forwards its hygienic `$crate` token before the DSL.
 pub fn expand(input: TokenStream) -> Result<TokenStream> {
+    expand_for(
+        input,
+        &[
+            PoolPolicy::FreeList,
+            PoolPolicy::Bitmap,
+            PoolPolicy::HierarchicalBitmap,
+        ],
+    )
+}
+
+/// Build one specialized implementation per selected policy. In particular,
+/// an unselected linear scan cannot make a hierarchical-only build fail.
+pub fn expand_for(input: TokenStream, policies: &[PoolPolicy]) -> Result<TokenStream> {
     let mut tokens = input.into_iter();
     let runtime = match tokens.next() {
         Some(TokenTree::Ident(id)) if id == "$crate" => id,
         _ => return Err(Error::new(Span::call_site(), "use stm::stm_module!")),
     };
-    let module = compile(tokens.collect())?;
-    Ok(emit(&module, quote!(#runtime)))
+    let tokens: TokenStream = tokens.collect();
+    let Some((&first, others)) = policies.split_first() else {
+        return Err(Error::new(Span::call_site(), "expected a pool policy"));
+    };
+    let (module, uses_pools) = compile_module(tokens.clone(), first)?;
+    let mut variants = Vec::new();
+    if uses_pools {
+        for &policy in others {
+            variants.push(compile_for(tokens.clone(), policy)?);
+        }
+    }
+    Ok(emit(&module, &variants, quote!(#runtime)))
 }
 
 /// Reproduce the generated Rust for host-side diagnostics, using the canonical
 /// runtime path in place of the hygienic macro token.
 pub fn generated_source(module: &Module) -> TokenStream {
-    emit(module, quote!(::stm))
+    emit(module, &[], quote!(::stm))
 }
 
-fn emit(Module { name, transactions }: &Module, runtime: TokenStream) -> TokenStream {
-    let transactions = transactions.iter().map(|Transaction { name, program }| {
-        let api = transaction(program,&runtime);
+fn emit(
+    Module { name, transactions }: &Module,
+    variants: &[Module],
+    runtime: TokenStream,
+) -> TokenStream {
+    let transactions = transactions.iter().enumerate().map(|(index, Transaction { name, program })| {
+        let api = transaction(program, index, variants, &runtime);
         quote! {
             pub mod #name {
                 use #runtime::{Attempt, AttemptState, Backend, Error, Fault, Policy, Report};
@@ -167,40 +194,42 @@ fn register(i: usize) -> Ident {
     format_ident!("_reg{i}")
 }
 
-fn transaction(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream {
-    let pool = program.arguments().iter().find_map(|arg| match arg {
+fn pool_shape(program: &VerifiedProgram) -> Option<(u32, u32)> {
+    program.arguments().iter().find_map(|arg| match arg {
         Argument::Pool(l, d) => Some((*l, *d)),
         _ => None,
-    });
-    let policy = match program.pool_policy() {
-        PoolPolicy::FreeList => quote!(#runtime::FreeList),
+    })
+}
+
+fn transaction(
+    program: &VerifiedProgram,
+    index: usize,
+    variants: &[Module],
+    runtime: &TokenStream,
+) -> TokenStream {
+    let pool = pool_shape(program);
+    let (param, reservation, owner, borrow) = if pool.is_some() {
+        (
+            quote!(, P),
+            quote!(P),
+            quote!(super::Stm<B,{N},P>),
+            quote!(db),
+        )
+    } else {
+        (
+            quote!(),
+            quote!(impl #runtime::Reservation),
+            quote!(B::Store<{ N }>),
+            quote!(&db.store),
+        )
     };
-    // Only pool calls need their concrete reservation type. Ordinary calls
-    // borrow the backend store, preserving bind::<B, N> and Call<'s, B, N>.
-    let (param, reservation, specialization, owner, borrow, begin) =
-        if let Some((len, links)) = pool {
-            (
-                quote!(, P),
-                quote!(P),
-                quote!(, #runtime::Pool<#len, #links, #policy>),
-                quote!(super::Stm<B, { N }, P>),
-                quote!(db),
-                quote!(self.db.begin(cx)),
-            )
-        } else {
-            (
-                quote!(),
-                quote!(impl #runtime::Reservation),
-                quote!(),
-                quote!(B::Store<{ N }>),
-                quote!(&db.store),
-                quote!(B::begin::<{ N }, { R }, { W }>(self.db, &mut cx.scratch)),
-            )
-        };
-    let k = program.longest_path() as u32;
-    let reads = program.effects().read_bound();
-    let writes = program.effects().write_bound();
-    let hash = program.program_hash();
+    let mut implementations = specialization(program, runtime);
+    if pool.is_some() {
+        for module in variants {
+            implementations.extend(specialization(&module.transactions[index].program, runtime));
+        }
+    }
+    let constants = (pool.is_none() || variants.is_empty()).then(|| bounds(program));
     let mut fields = TokenStream::new();
     let mut params = TokenStream::new();
     let mut checks = TokenStream::new();
@@ -242,25 +271,15 @@ fn transaction(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream 
             }
         }
     }
-    let body = body(program);
     let bind_lint = (program.arguments().len() >= 7).then(|| {
         quote! {
             #[allow(clippy::too_many_arguments, reason = "bind preserves the typed positional DSL signature")]
         }
     });
     quote! {
-        pub const K: primitive::u32 = #k;
-        pub const READ_BOUND: primitive::u32 = #reads;
-        pub const WRITE_BOUND: primitive::u32 = #writes;
-        pub const PROGRAM_HASH: primitive::u64 = #hash;
-
+        #constants
         pub struct Bounds<M>(#runtime::__core::marker::PhantomData<M>);
-        impl Bounds<#policy> {
-            pub const K:primitive::u32=#k;
-            pub const READ_BOUND:primitive::u32=#reads;
-            pub const WRITE_BOUND:primitive::u32=#writes;
-            pub const PROGRAM_HASH:primitive::u64=#hash;
-        }
+        #implementations
 
         pub struct Call<'s, B: Backend, const N: primitive::usize #param> {
             db: &'s #owner,
@@ -275,11 +294,51 @@ fn transaction(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream 
             Ok(Call { db: #borrow, #bindings })
         }
 
+    }
+}
+
+fn bounds(program: &VerifiedProgram) -> TokenStream {
+    let k = program.longest_path() as u32;
+    let reads = program.effects().read_bound();
+    let writes = program.effects().write_bound();
+    let hash = program.program_hash();
+    quote! {
+        pub const K:primitive::u32=#k;
+        pub const READ_BOUND:primitive::u32=#reads;
+        pub const WRITE_BOUND:primitive::u32=#writes;
+        pub const PROGRAM_HASH:primitive::u64=#hash;
+    }
+}
+
+fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream {
+    let policy = match program.pool_policy() {
+        PoolPolicy::FreeList => quote!(#runtime::FreeList),
+        PoolPolicy::Bitmap => quote!(#runtime::Bitmap),
+        PoolPolicy::HierarchicalBitmap => quote!(#runtime::HierarchicalBitmap),
+    };
+    let (bound_type, specialization, begin) = if let Some((len, links)) = pool_shape(program) {
+        (
+            quote!(impl Bounds<#policy>),
+            quote!(, #runtime::Pool<#len,#links,#policy>),
+            quote!(self.db.begin(cx)),
+        )
+    } else {
+        (
+            quote!(impl<M> Bounds<M>),
+            quote!(),
+            quote!(B::begin::<{ N }, { R }, { W }>(self.db, &mut cx.scratch)),
+        )
+    };
+    let k = program.longest_path() as u32;
+    let constants = bounds(program);
+    let body = body(program);
+    quote! {
+        #bound_type { #constants }
         impl<B: Backend, const N: primitive::usize> Call<'_, B, { N } #specialization> {
             pub fn run<const R: primitive::usize, const W: primitive::usize>(
                 self, cx: &mut super::Context<B, { R }, { W }>, policy: Policy,
             ) -> Report<primitive::u32> {
-                if policy.instruction_budget() >= K {
+                if policy.instruction_budget() >= #k {
                     self.run_inner::<false, { R }, { W }>(cx, policy)
                 } else {
                     self.run_inner::<true, { R }, { W }>(cx, policy)

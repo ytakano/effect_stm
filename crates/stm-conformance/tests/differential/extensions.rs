@@ -124,8 +124,13 @@ fn exercise<const R: usize, const W: usize, const S: usize>(
     }
     // The verification log retains distinct observed triples, including
     // partial attempts, for an exact comparison with the static bounds.
+    let manager = if d.inputs.iter().any(|i| matches!(i, Input::Pool { .. })) {
+        format!("{:?} ", p.pool_policy())
+    } else {
+        String::new()
+    };
     println!(
-        "bounds {}::{} hash={:016x} I={} regs={} K/R/W={bounds:?} cap={R}/{W} baseline={expected:?} k={k} observed={usage:?}",
+        "bounds {}::{} {manager}hash={:016x} I={} regs={} K/R/W={bounds:?} cap={R}/{W} baseline={expected:?} k={k} observed={usage:?}",
         d.module.name,
         d.name,
         d.hash,

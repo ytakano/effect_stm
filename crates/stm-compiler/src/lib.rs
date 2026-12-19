@@ -3,13 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod generate;
-pub use generate::{expand, generated_source};
+pub use generate::{expand, expand_for, generated_source};
+pub use stm_ir::PoolPolicy;
 
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
 use stm_ir::{
     Argument, ExpansionLimits, Expression, Instruction, Location, MAX_CELLS, MAX_INSTRUCTIONS,
-    MAX_REGISTERS, MAX_SCALARS, PoolPolicy, Program, Type, Value, VerifiedProgram,
+    MAX_REGISTERS, MAX_SCALARS, Program, Type, Value, VerifiedProgram,
 };
 use syn::{
     Error, Ident, Result, Token, braced, parenthesized,
@@ -42,6 +43,11 @@ pub fn compile(tokens: TokenStream) -> Result<Module> {
 
 /// Build the policy-specific program used for differential checks.
 pub fn compile_for(tokens: TokenStream, policy: PoolPolicy) -> Result<Module> {
+    compile_module(tokens, policy).map(|(module, _)| module)
+}
+
+// Report policy-dependent declarations before discarding private helpers.
+fn compile_module(tokens: TokenStream, policy: PoolPolicy) -> Result<(Module, bool)> {
     let mut stack = vec![tokens.clone().into_iter()];
     while let Some(iter) = stack.last_mut() {
         match iter.next() {
@@ -149,7 +155,7 @@ fn dependencies(tokens: TokenStream) -> Vec<Ident> {
     calls
 }
 
-fn parse_module(input: ParseStream, policy: PoolPolicy) -> Result<Module> {
+fn parse_module(input: ParseStream, policy: PoolPolicy) -> Result<(Module, bool)> {
     input.parse::<Token![pub]>()?;
     input.parse::<Token![mod]>()?;
     let module = name(input)?;
@@ -249,11 +255,24 @@ fn parse_module(input: ParseStream, policy: PoolPolicy) -> Result<Module> {
                 program,
             })
         })
-        .collect::<Result<_>>()?;
-    Ok(Module {
-        name: module,
-        transactions,
-    })
+        .collect::<Result<Vec<_>>>()?;
+    let uses_pools = programs
+        .values()
+        .map(|p| &p.program)
+        .chain(transactions.iter().map(|t| &t.program))
+        .any(|program| {
+            program
+                .arguments()
+                .iter()
+                .any(|arg| matches!(arg, Argument::Pool(..)))
+        });
+    Ok((
+        Module {
+            name: module,
+            transactions,
+        },
+        uses_pools,
+    ))
 }
 
 struct Lowered {

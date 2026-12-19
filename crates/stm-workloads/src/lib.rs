@@ -29,3 +29,7 @@ pub use pool_transactions::pools;
 #[path = "layout.rs"]
 mod layout_transactions;
 pub use layout_transactions::layout;
+
+#[path = "words.rs"]
+mod word_transactions;
+pub use word_transactions::words;

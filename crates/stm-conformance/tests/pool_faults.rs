@@ -14,7 +14,10 @@ use fixture::{Fixture, from_snapshot};
 use inspect::Inspect;
 use stm::{Backend, ConflictReason, Error, Fault, FreeList, Policy, Report};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::pools;
+use stm_workloads::{pools, words};
+#[path = "oracle/pool.rs"]
+pub mod pool_oracle;
+use pool_oracle::{Request, Stack, Strategy, for_managers};
 
 fn once(result: Result<u32, Error>) -> Report<u32> {
     Report {
@@ -115,7 +118,7 @@ macro_rules! boundaries {
             let db=from_snapshot(initial, || {
                 $module::Stm::<Fixture<AfterWrite<Inspect<$backend>>>,_>::with_pool::<$l,$d,$manager>(0).unwrap()
             });
-            let mut cx=$module::Context::<_,32,32>::new();
+            let mut cx=$module::Context::<_,64,32>::new();
             let mut run=|p| {
                 let pool=db.pool_for_worker(worker).unwrap();
                 $module::$tx::bind(&db,pool,$($arg),*).unwrap().run(&mut cx,p)
@@ -136,94 +139,89 @@ const EMPTY: [u32; 6] = [0, 0, 0, 0, 0, 1];
 const RELEASED: [u32; 6] = [0, 0, 2, 37, 0, 1];
 
 fn boundaries<B: Backend>() {
-    boundaries!(
-        B,
-        FreeList,
-        pools::put,
-        1,
-        1,
-        usize::MAX,
-        [37],
-        EMPTY,
-        FULL,
-        1
-    );
-    boundaries!(B, FreeList, pools::take, 1, 1, 3, [], FULL, RELEASED, 37);
-    boundaries!(
-        B,
-        FreeList,
-        pools::cycle,
-        1,
-        1,
-        11,
-        [0],
-        FULL,
-        [5, 0, 5, 0, 0, 0],
-        0
-    );
+    for_managers!(1, |M| {
+        boundaries!(B, M, pools::put, 1, 1, usize::MAX, [37], EMPTY, FULL, 1);
+        boundaries!(B, M, pools::take, 1, 1, 3, [], FULL, RELEASED, 37);
+        boundaries!(
+            B,
+            M,
+            pools::cycle,
+            1,
+            1,
+            11,
+            [0],
+            FULL,
+            [5, 0, 5, 0, 0, 0],
+            0
+        );
+    });
 }
 
 fn capacity<B: Backend, const W: usize>() {
-    let db = pools::Stm::<Inspect<B>, 6>::with_pool::<1, 1, FreeList>(0).unwrap();
-    let policy = Policy::max_attempts(3).unwrap();
-    let mut cx = pools::Context::<_, 6, W>::new();
-    let put = || pools::put::bind(&db, db.pool_for_worker(0).unwrap(), 37).unwrap();
-    let report = put().run(&mut cx, policy);
-    if W < 5 {
-        assert_eq!(report, once(Err(Error::WriteFull)));
-        assert_eq!(Inspect::<B>::snapshot(), EMPTY);
-        assert_eq!(
-            put().run(&mut pools::Context::<_, 6, 5>::new(), policy),
-            once(Ok(1))
-        );
-    } else {
-        assert_eq!(report, once(Ok(1)));
-    }
-    // Reuse the original scratch and read all the values again.
-    let peek = pools::peek::bind(&db, db.pool_for_worker(1).unwrap()).unwrap();
-    assert_eq!(peek.run(&mut cx, policy), once(Ok(37)));
-    assert_eq!(db.into_values(), FULL);
-}
-
-fn invalid<B: Backend>() {
-    let policy = Policy::max_attempts(3).unwrap();
-    let mut cx = pools::Context::<Fixture<Inspect<B>>, 6, 6>::new();
-    let full = [u32::MAX, 0, u32::MAX, 37, 0, 0];
-    let db = from_snapshot(full, || {
-        pools::Stm::<_, 6>::with_pool::<1, 1, FreeList>(0).unwrap()
-    });
-    let cycle = pools::cycle::bind(&db, db.pool_for_worker(0).unwrap(), 0).unwrap();
-    assert_eq!(
-        cycle.run(&mut cx, policy),
-        once(Err(Error::GenerationExhausted))
-    );
-    assert_eq!(Inspect::<B>::snapshot(), full);
-    let take = pools::take::bind(&db, db.pool_for_worker(0).unwrap()).unwrap();
-    assert_eq!(take.run(&mut cx, policy), once(Ok(37)));
-    let exhausted = [0, 0, u32::MAX - 1, 37, 0, 1];
-    assert_eq!(Inspect::<B>::snapshot(), exhausted);
-    let put = pools::put::bind(&db, db.pool_for_worker(0).unwrap(), 99).unwrap();
-    assert_eq!(
-        put.run(&mut cx, policy),
-        once(Err(Error::GenerationExhausted))
-    );
-    assert_eq!(db.into_values(), exhausted);
-    for mode in 1..=7 {
-        let db = from_snapshot(FULL, || {
-            pools::Stm::<_, 6>::with_pool::<1, 1, FreeList>(0).unwrap()
-        });
-        let expected = match mode {
-            6 => Error::Aborted(7),
-            7 => Error::WouldBlock,
-            _ => Error::InvalidRef,
-        };
-        let cycle = pools::cycle::bind(&db, db.pool_for_worker(0).unwrap(), mode).unwrap();
-        assert_eq!(cycle.run(&mut cx, policy), once(Err(expected)));
-        assert_eq!(Inspect::<B>::snapshot(), FULL);
+    for_managers!(1, |M| {
+        let db = pools::Stm::<Inspect<B>, 6>::with_pool::<1, 1, M>(0).unwrap();
+        let policy = Policy::max_attempts(3).unwrap();
+        let mut cx = pools::Context::<_, 6, W>::new();
+        let put = || pools::put::bind(&db, db.pool_for_worker(0).unwrap(), 37).unwrap();
+        let report = put().run(&mut cx, policy);
+        if W < 5 {
+            assert_eq!(report, once(Err(Error::WriteFull)));
+            assert_eq!(Inspect::<B>::snapshot(), EMPTY);
+            assert_eq!(
+                put().run(&mut pools::Context::<_, 6, 5>::new(), policy),
+                once(Ok(1))
+            );
+        } else {
+            assert_eq!(report, once(Ok(1)));
+        }
+        // Reuse the original scratch and read all the values again.
         let peek = pools::peek::bind(&db, db.pool_for_worker(1).unwrap()).unwrap();
         assert_eq!(peek.run(&mut cx, policy), once(Ok(37)));
         assert_eq!(db.into_values(), FULL);
-    }
+    });
+}
+
+fn invalid<B: Backend>() {
+    for_managers!(1, |M| {
+        let policy = Policy::max_attempts(3).unwrap();
+        let mut cx = pools::Context::<Fixture<Inspect<B>>, 6, 6>::new();
+        let full = [u32::MAX, 0, u32::MAX, 37, 0, 0];
+        let db = from_snapshot(full, || {
+            pools::Stm::<_, 6>::with_pool::<1, 1, M>(0).unwrap()
+        });
+        let cycle = pools::cycle::bind(&db, db.pool_for_worker(0).unwrap(), 0).unwrap();
+        assert_eq!(
+            cycle.run(&mut cx, policy),
+            once(Err(Error::GenerationExhausted))
+        );
+        assert_eq!(Inspect::<B>::snapshot(), full);
+        let take = pools::take::bind(&db, db.pool_for_worker(0).unwrap()).unwrap();
+        assert_eq!(take.run(&mut cx, policy), once(Ok(37)));
+        let exhausted = [0, 0, u32::MAX - 1, 37, 0, 1];
+        assert_eq!(Inspect::<B>::snapshot(), exhausted);
+        let put = pools::put::bind(&db, db.pool_for_worker(0).unwrap(), 99).unwrap();
+        assert_eq!(
+            put.run(&mut cx, policy),
+            once(Err(Error::GenerationExhausted))
+        );
+        assert_eq!(db.into_values(), exhausted);
+        for mode in 1..=7 {
+            let db = from_snapshot(FULL, || {
+                pools::Stm::<_, 6>::with_pool::<1, 1, M>(0).unwrap()
+            });
+            let expected = match mode {
+                6 => Error::Aborted(7),
+                7 => Error::WouldBlock,
+                _ => Error::InvalidRef,
+            };
+            let cycle = pools::cycle::bind(&db, db.pool_for_worker(0).unwrap(), mode).unwrap();
+            assert_eq!(cycle.run(&mut cx, policy), once(Err(expected)));
+            assert_eq!(Inspect::<B>::snapshot(), FULL);
+            let peek = pools::peek::bind(&db, db.pool_for_worker(1).unwrap()).unwrap();
+            assert_eq!(peek.run(&mut cx, policy), once(Ok(37)));
+            assert_eq!(db.into_values(), FULL);
+        }
+    });
 }
 
 fn cases<B: Backend>() {
@@ -378,4 +376,90 @@ fn small_logs_recover_after_partial_allocation_and_release() {
     small_logs::<GlobalLock>();
     small_logs::<Tl2>();
     small_logs::<Norec>();
+}
+
+// With only the last node free, both operations change all three levels.
+// The flat scan must pass 32 empty words to reach that same node.
+fn last_word<B: Backend>() {
+    for_managers!(1025, |M| {
+        let mut model = Stack::<1025>::new(M::SCHEME);
+        for _ in 0..1024 {
+            model.apply(Request::Put(0)).unwrap();
+        }
+        let last = model.cells::<3113>(0);
+        model.apply(Request::Put(0)).unwrap();
+        let full = model.cells::<3113>(0);
+        boundaries!(B, M, words::change1025, 1025, 1, 0, [1], last, full, 1);
+        model.apply(Request::Take).unwrap();
+        let released = model.cells::<3113>(0);
+        boundaries!(B, M, words::change1025, 1025, 1, 1, [0], full, released, 0);
+    });
+}
+
+#[test]
+fn rollback_every_update_in_the_last_word_and_both_summaries() {
+    last_word::<GlobalLock>();
+    last_word::<Tl2>();
+    last_word::<Norec>();
+}
+
+fn small_bitmap_logs<B: Backend>() {
+    use stm::{Bitmap, HierarchicalBitmap};
+    let policy = Policy::max_attempts(2).unwrap();
+    let mut model = Stack::<1025>::new(Bitmap::SCHEME);
+    for _ in 0..1024 {
+        model.apply(Request::Put(0)).unwrap();
+    }
+    let initial = model.cells::<3110>(0);
+    let db = from_snapshot(initial, || {
+        words::Stm::<Fixture<Inspect<B>>, 3110>::with_pool::<1025, 1, Bitmap>(0).unwrap()
+    });
+    let mut short = words::Context::<_, 32, 16>::new();
+    let call =
+        |insert| words::change1025::bind(&db, db.pool_for_worker(0).unwrap(), insert).unwrap();
+    assert_eq!(call(1).run(&mut short, policy), once(Err(Error::ReadFull)));
+    assert_eq!(Inspect::<B>::snapshot(), initial);
+    assert_eq!(call(0).run(&mut short, policy), once(Ok(0)));
+    model.apply(Request::Take).unwrap();
+    assert_eq!(db.into_values(), model.cells(0));
+
+    let mut model = Stack::<1025>::new(HierarchicalBitmap::SCHEME);
+    for _ in 0..1024 {
+        model.apply(Request::Put(0)).unwrap();
+    }
+    let initial = model.cells::<3113>(0);
+    let db = from_snapshot(initial, || {
+        words::Stm::<Fixture<Inspect<B>>, 3113>::with_pool::<1025, 1, HierarchicalBitmap>(0)
+            .unwrap()
+    });
+    let call =
+        |insert| words::change1025::bind(&db, db.pool_for_worker(0).unwrap(), insert).unwrap();
+    // The second and third management writes are separated by the W limit.
+    let mut two = words::Context::<_, 16, 2>::new();
+    let mut four = words::Context::<_, 16, 4>::new();
+    let mut enough = words::Context::<_, 16, 7>::new();
+    assert_eq!(call(1).run(&mut two, policy), once(Err(Error::WriteFull)));
+    assert_eq!(Inspect::<B>::snapshot(), initial);
+    assert_eq!(call(1).run(&mut enough, policy), once(Ok(1)));
+    model.apply(Request::Put(0)).unwrap();
+    assert_eq!(call(0).run(&mut four, policy), once(Err(Error::WriteFull)));
+    assert_eq!(Inspect::<B>::snapshot(), model.cells::<3113>(0));
+    // Both contexts must now reach the full-store check. Reopening two
+    // leaves then makes the next release fit in the four-entry context.
+    assert_eq!(call(1).run(&mut four, policy), once(Err(Error::WouldBlock)));
+    assert_eq!(call(1).run(&mut two, policy), once(Err(Error::WouldBlock)));
+    for _ in 0..2 {
+        assert_eq!(call(0).run(&mut enough, policy), once(Ok(0)));
+        model.apply(Request::Take).unwrap();
+    }
+    assert_eq!(call(0).run(&mut four, policy), once(Ok(0)));
+    model.apply(Request::Take).unwrap();
+    assert_eq!(db.into_values(), model.cells(0));
+}
+
+#[test]
+fn read_and_write_capacity_boundaries_in_the_last_words() {
+    small_bitmap_logs::<GlobalLock>();
+    small_bitmap_logs::<Tl2>();
+    small_bitmap_logs::<Norec>();
 }
