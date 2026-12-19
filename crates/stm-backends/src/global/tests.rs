@@ -160,3 +160,16 @@ fn a_forgotten_guard_cannot_carry_slots_into_an_empty_store() {
     assert_eq!(GlobalLock::into_values(empty), []);
     assert_eq!(GlobalLock::into_values(store), [10]);
 }
+
+#[test]
+fn private_counter_offsets_match_the_store() {
+    use stm_spi::Backend;
+    let store = GlobalLock::init([0; 32]);
+    for slot in 0..32 {
+        let offset =
+            core::ptr::from_ref(&store.cells[slot]).addr() - core::ptr::from_ref(&store).addr();
+        assert_eq!(GlobalLock::cell_offsets::<32>(slot), Some((offset, None)));
+    }
+    assert_eq!(GlobalLock::cell_offsets::<32>(32), None);
+    assert_eq!(GlobalLock::cell_offsets::<32>(usize::MAX), None);
+}

@@ -40,6 +40,8 @@ fn emit(Module { name, transactions }: &Module, runtime: TokenStream) -> TokenSt
     let result = quote!(#runtime::__core::result::Result);
     quote! {
         pub mod #name {
+            // Keep the backend layout for benchmark address checks.
+            #[repr(transparent)]
             pub struct Stm<B: #runtime::Backend, const N: #usize> {
                 store: B::Store<{ N }>,
             }

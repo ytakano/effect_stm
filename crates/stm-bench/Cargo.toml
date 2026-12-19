@@ -6,9 +6,20 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 stm.workspace = true
 stm-backends = { workspace = true, features = ["all-backends"] }
 stm-workloads.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["thread"] }
+
+[build-dependencies]
+sha2 = "0.11"

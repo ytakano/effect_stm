@@ -1,0 +1,283 @@
+//! Only the worker loop between the gate and its finish timestamp is timed.
+use crate::{
+    input::{Group, Input, N, Operation, R, STRIDE, W, Workload},
+    metadata::{Environment, pin},
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    sync::{RwLock, mpsc},
+    thread,
+    time::Instant,
+};
+use stm::{Backend, ConflictReason, Error, Policy, Report};
+use stm_backends::GlobalLock;
+use stm_workloads::bank;
+
+type Offsets = fn(usize) -> Option<(usize, Option<usize>)>;
+pub struct Registration {
+    pub id: &'static str,
+    pub config: &'static str,
+    pub terminal_conflicts: &'static [ConflictReason],
+    offsets: Offsets,
+    pub measure: fn(&Registration, Group, &Input, Policy, &Environment) -> Result<Measurement>,
+}
+
+fn registration<B: Backend>(
+    offsets: Offsets,
+    config: &'static str,
+    terminal_conflicts: &'static [ConflictReason],
+) -> Registration {
+    Registration {
+        id: B::ID,
+        config,
+        terminal_conflicts,
+        offsets,
+        measure: measure::<B>,
+    }
+}
+
+pub fn lookup(id: &str) -> Result<Registration> {
+    [registration::<GlobalLock>(
+        GlobalLock::cell_offsets::<N>,
+        "1 strong begin CAS, no revalidation",
+        &[ConflictReason::Begin],
+    )]
+    .into_iter()
+    .find(|r| r.id == id)
+    .context("unregistered backend")
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Layout {
+    base: usize,
+    addresses: Vec<(usize, Option<usize>)>,
+}
+
+impl Registration {
+    pub fn layout(&self, group: Group, base: usize, line: usize) -> Result<Layout> {
+        ensure!(
+            base > 0 && base.is_multiple_of(4) && line.is_power_of_two() && line >= 4,
+            "invalid cache geometry"
+        );
+        let mut addresses = vec![];
+        let mut owners = BTreeMap::new();
+        if group.workload == Workload::PrivateInc {
+            for worker in 0..group.workers {
+                let (value, lock) = (self.offsets)(worker * STRIDE).context("no private cell")?;
+                let mut address = |offset| -> Result<usize> {
+                    let addr = base.checked_add(offset).context("address overflow")?;
+                    ensure!(
+                        owners
+                            .insert(addr / line, worker)
+                            .is_none_or(|old| old == worker),
+                        "workers share a cache line"
+                    );
+                    Ok(addr)
+                };
+                addresses.push((address(value)?, lock.map(address).transpose()?));
+            }
+        }
+        Ok(Layout { base, addresses })
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
+#[serde(deny_unknown_fields)]
+pub struct Worker {
+    pub worker: usize,
+    pub cpu: usize,
+    pub successes: Vec<u64>,
+    pub values: Vec<Option<u32>>,
+    pub attempts: Vec<u32>,
+    pub conflicts: Vec<u32>,
+    pub errors: BTreeMap<String, u64>,
+    pub last_conflicts: BTreeMap<String, u64>,
+    pub commits: u64,
+    pub retry_limit: u64,
+    pub longest_retry_limit_streak: u64,
+}
+
+struct Output {
+    cpu: usize,
+    reports: Vec<Report<u32>>,
+    successes: Vec<u64>,
+}
+
+impl Output {
+    fn new(cpu: usize, count: usize) -> Self {
+        Self {
+            cpu,
+            reports: (0..count)
+                .map(|_| Report {
+                    result: Err(Error::InvalidMaxAttempts),
+                    attempts: 0,
+                    conflicts: 0,
+                })
+                .collect(),
+            successes: vec![0; count.div_ceil(64)],
+        }
+    }
+
+    fn stats(self, worker: usize) -> Worker {
+        let mut stats = Worker {
+            worker,
+            cpu: self.cpu,
+            successes: self.successes,
+            values: vec![],
+            attempts: vec![],
+            conflicts: vec![],
+            errors: BTreeMap::new(),
+            last_conflicts: BTreeMap::new(),
+            commits: 0,
+            retry_limit: 0,
+            longest_retry_limit_streak: 0,
+        };
+        let mut streak = 0;
+        for report in self.reports {
+            stats.attempts.push(report.attempts);
+            stats.conflicts.push(report.conflicts);
+            stats.values.push(report.result.ok());
+            match report.result {
+                Ok(_) => {
+                    stats.commits += 1;
+                    streak = 0;
+                }
+                Err(Error::RetryLimit { last }) => {
+                    stats.retry_limit += 1;
+                    streak += 1;
+                    stats.longest_retry_limit_streak = stats.longest_retry_limit_streak.max(streak);
+                    *stats.last_conflicts.entry(format!("{last:?}")).or_default() += 1;
+                }
+                Err(error) => {
+                    streak = 0;
+                    *stats.errors.entry(format!("{error:?}")).or_default() += 1;
+                }
+            }
+        }
+        stats
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Measurement {
+    pub elapsed_ns: u64,
+    pub layout: Layout,
+    pub workers: Vec<Worker>,
+    pub final_cells: Vec<u32>,
+}
+
+impl Measurement {
+    pub fn check_layout(
+        &self,
+        registration: &Registration,
+        group: Group,
+        env: &Environment,
+    ) -> Result<()> {
+        ensure!(
+            self.layout == registration.layout(group, self.layout.base, env.line_bytes)?,
+            "inconsistent private layout"
+        );
+        Ok(())
+    }
+}
+
+// Keep a named monomorphized entry for release disassembly. Each arm binds
+// the fixed request once. No lookup, allocation, or random generation here.
+#[inline(never)]
+fn execute<B: Backend>(
+    db: &bank::Stm<B, N>,
+    cx: &mut bank::Context<B, R, W>,
+    policy: Policy,
+    requests: &[Operation],
+    out: &mut Output,
+) {
+    let cell = |slot| db.tvar(slot).expect("validated input");
+    for (i, &request) in requests.iter().enumerate() {
+        let report = match request {
+            Operation::Increment(slot) => bank::increment::bind(db, cell(slot))
+                .expect("same store")
+                .run(cx, policy),
+            Operation::Transfer(from, to, amount) => {
+                bank::transfer::bind(db, cell(from), cell(to), amount)
+                    .expect("same store")
+                    .run(cx, policy)
+            }
+            Operation::Read8(slots) => {
+                let [a, b, c, d, e, f, g, h] = slots.map(cell);
+                bank::read8::bind(db, a, b, c, d, e, f, g, h)
+                    .expect("same store")
+                    .run(cx, policy)
+            }
+        };
+        out.successes[i / 64] |= u64::from(report.result.is_ok()) << (i % 64);
+        out.reports[i] = report;
+    }
+}
+
+fn measure<B: Backend>(
+    registration: &Registration,
+    group: Group,
+    input: &Input,
+    policy: Policy,
+    env: &Environment,
+) -> Result<Measurement> {
+    let db = bank::Stm::<B, N>::new(input.initial.as_slice().try_into()?);
+    // Stm is transparent over B::Store. Keep this exact place borrowed
+    // through the last worker and consume it only after all joins.
+    let layout = registration.layout(group, std::ptr::from_ref(&db).addr(), env.line_bytes)?;
+    let gate = RwLock::new(false);
+    let (elapsed_ns, outputs) = thread::scope(|scope| -> Result<_> {
+        let mut start = gate.write().unwrap();
+        let (tx, ready) = mpsc::channel();
+        let mut threads = Vec::new();
+        for stream in &input.streams {
+            let tx = tx.clone();
+            let db = &db;
+            let gate = &gate;
+            let cpu = env.cpus[stream.worker].id;
+            threads.push(
+                thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
+                    let mut cx = bank::Context::<B, R, W>::new();
+                    let mut output = Output::new(pin(cpu)?, stream.requests.len());
+                    tx.send(())?;
+                    drop(tx);
+                    if !*gate.read().unwrap() {
+                        anyhow::bail!("start cancelled");
+                    }
+                    execute(db, &mut cx, policy, &stream.requests, &mut output);
+                    Ok((Instant::now(), output))
+                })?,
+            );
+        }
+        drop(tx);
+        let all_ready = ready.into_iter().count() == threads.len();
+        let mut outputs = Vec::with_capacity(threads.len());
+        *start = all_ready;
+        let t0 = Instant::now();
+        drop(start);
+        let mut last = t0;
+        for handle in threads {
+            let (done, output) = handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("worker panicked"))??;
+            last = last.max(done);
+            outputs.push(output);
+        }
+        Ok((u64::try_from(last.duration_since(t0).as_nanos())?, outputs))
+    })?;
+    Ok(Measurement {
+        elapsed_ns,
+        layout,
+        workers: outputs
+            .into_iter()
+            .enumerate()
+            .map(|(i, out)| out.stats(i))
+            .collect(),
+        final_cells: db.into_values().into(),
+    })
+}

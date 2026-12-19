@@ -1,0 +1,418 @@
+//! Recompute the expected state and all run counts from the saved observations.
+use crate::{
+    hash,
+    input::{Group, Input, Operation, R, W, Workload},
+    measure::{Measurement, Registration, Worker},
+    metadata::Manifest,
+};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Run {
+    schema_version: u32,
+    pub run_id: String,
+    environment_id: String,
+    pub backend: String,
+    backend_config: String,
+    mode: String,
+    execution: String,
+    generator_id: String,
+    build_id: String,
+    program_hash: String,
+    budget_mode: String,
+    instruction_budget: u32,
+    pub workload: Workload,
+    input_hash: String,
+    pub seed: u64,
+    run_order: usize,
+    pub workers: usize,
+    read_cap: usize,
+    write_cap: usize,
+    pub max_attempts: u32,
+    pub elapsed_ns: u64,
+    pub requests: u64,
+    pub attempts: u64,
+    pub commits: u64,
+    pub conflicts: u64,
+    pub retry_limit: u64,
+    other_errors: BTreeMap<String, u64>,
+    invariant_ok: bool,
+    status: String,
+    pub read_commits: u64,
+    pub min_worker_commits: u64,
+    pub max_retry_streak: u64,
+    details_sha256: String,
+}
+
+pub struct Trial<'a> {
+    pub manifest: &'a Manifest,
+    pub group: Group,
+    pub limit: u32,
+    pub order: usize,
+    pub backend: Registration,
+    pub input: &'a Input,
+    pub input_hash: &'a str,
+}
+
+impl Trial<'_> {
+    pub fn id(&self) -> String {
+        let g = self.group;
+        format!(
+            "{}-{}-{}-{}-{}",
+            g.workload.name(),
+            g.workers,
+            g.seed,
+            self.limit,
+            self.backend.id
+        )
+    }
+
+    pub fn check(&self, data: &Measurement) -> Result<()> {
+        ensure!(data.elapsed_ns > 0, "zero elapsed time");
+        let n = self.manifest.config.requests_per_worker;
+        let mut cells = self.input.initial.clone();
+        let requests = n * self.group.workers;
+        // Successful hot increments must return a permutation of 1..=C.
+        let mut seen = if self.group.workload == Workload::HotInc {
+            vec![false; requests]
+        } else {
+            Vec::new()
+        };
+        ensure!(data.workers.len() == self.group.workers, "worker count");
+        data.check_layout(&self.backend, self.group, &self.manifest.environment)?;
+        for (id, w) in data.workers.iter().enumerate() {
+            ensure!(
+                w.worker == id && w.cpu == self.manifest.environment.cpus[id].id,
+                "worker placement"
+            );
+            ensure!(w.errors.is_empty(), "unexpected errors {:?}", w.errors);
+            ensure!(
+                w.successes.len() == n.div_ceil(64)
+                    && w.values.len() == n
+                    && w.attempts.len() == n
+                    && w.conflicts.len() == n,
+                "worker length"
+            );
+            if !n.is_multiple_of(64) {
+                ensure!(w.successes[n / 64] >> (n % 64) == 0, "success padding");
+            }
+            let (mut commits, mut streak, mut longest) = (0, 0, 0);
+            let mut last_increment = 0;
+            for (i, op) in self.input.streams[id].requests.iter().enumerate() {
+                let success = (w.successes[i / 64] >> (i % 64)) & 1 == 1;
+                ensure!(success == w.values[i].is_some(), "success bit");
+                let a = w.attempts[i];
+                ensure!(
+                    (1..=self.limit).contains(&a) && w.conflicts[i] == a - u32::from(success),
+                    "worker attempt counts"
+                );
+                if self.group.workers == 1 {
+                    ensure!(a == 1 && success, "sequential failure or conflict");
+                }
+                let Some(value) = w.values[i] else {
+                    ensure!(a == self.limit, "early retry limit");
+                    streak += 1;
+                    longest = longest.max(streak);
+                    continue;
+                };
+                streak = 0;
+                commits += 1;
+                match *op {
+                    Operation::Read8(slots) => {
+                        // Mixed transfers never cross an eight-account group.
+                        ensure!(
+                            slots.iter().map(|&j| self.input.initial[j]).sum::<u32>() == value,
+                            "read sum"
+                        );
+                    }
+                    Operation::Increment(slot) => {
+                        cells[slot] += 1;
+                        ensure!(
+                            value > last_increment && (value as usize) <= requests,
+                            "invalid increment return"
+                        );
+                        last_increment = value;
+                        if self.group.workload == Workload::HotInc {
+                            ensure!(
+                                !std::mem::replace(&mut seen[value as usize - 1], true),
+                                "duplicate counter"
+                            );
+                        }
+                        if self.group.workers == 1 || self.group.workload == Workload::PrivateInc {
+                            ensure!(value == cells[slot], "incorrect counter");
+                        }
+                    }
+                    Operation::Transfer(from, to, amount) => {
+                        cells[from] -= amount;
+                        cells[to] += amount;
+                        if self.group.workers == 1 {
+                            ensure!(value == cells[from], "sequential balance");
+                        }
+                    }
+                }
+            }
+            ensure!(
+                w.commits == commits
+                    && w.retry_limit == n as u64 - commits
+                    && w.longest_retry_limit_streak == longest,
+                "worker totals"
+            );
+            check_terminal_conflicts(&self.backend, w, n)?;
+        }
+        ensure!(data.final_cells == cells, "final cell mismatch");
+        if self.group.workload == Workload::HotInc {
+            ensure!(
+                seen[..cells[0] as usize].iter().all(|v| *v),
+                "missing counter"
+            );
+        }
+        if matches!(self.group.workload, Workload::Transfer | Workload::Mixed) {
+            if self.group.workers > 1 {
+                check_parallel_balances(self.input, &data.workers)?;
+            }
+            let sum = |a: &[u32]| a.iter().map(|&v| u64::from(v)).sum::<u64>();
+            ensure!(sum(&cells) == sum(&self.input.initial), "total balance");
+        }
+        Ok(())
+    }
+
+    // Only called with freshly measured data or after check() has bounded
+    // every per-request field. Never sum unchecked counts from a run row.
+    pub fn row(&self, data: &Measurement, ok: bool) -> Result<Run> {
+        let g = self.group;
+        let m = self.manifest;
+        let mut other_errors = BTreeMap::new();
+        let mut read_commits = 0;
+        for (worker, stream) in data.workers.iter().zip(&self.input.streams) {
+            for (key, value) in &worker.errors {
+                *other_errors.entry(key.clone()).or_default() += value;
+            }
+            read_commits += worker
+                .values
+                .iter()
+                .zip(&stream.requests)
+                .filter(|(v, op)| v.is_some() && matches!(op, Operation::Read8(_)))
+                .count() as u64;
+        }
+        Ok(Run {
+            schema_version: 1,
+            run_id: self.id(),
+            environment_id: m.environment_id.clone(),
+            backend: self.backend.id.into(),
+            backend_config: self.backend.config.into(),
+            mode: "throughput".into(),
+            execution: "aot".into(),
+            generator_id: m.build.generator_id.clone(),
+            build_id: m.build_id.clone(),
+            program_hash: g.workload.program().1,
+            budget_mode: "static".into(),
+            instruction_budget: m.config.instruction_budget,
+            workload: g.workload,
+            input_hash: self.input_hash.into(),
+            seed: g.seed,
+            run_order: self.order,
+            workers: g.workers,
+            read_cap: R,
+            write_cap: W,
+            max_attempts: self.limit,
+            elapsed_ns: data.elapsed_ns,
+            requests: (g.workers * m.config.requests_per_worker) as u64,
+            attempts: data
+                .workers
+                .iter()
+                .flat_map(|w| &w.attempts)
+                .map(|&a| u64::from(a))
+                .sum(),
+            commits: data.workers.iter().map(|w| w.commits).sum(),
+            conflicts: data
+                .workers
+                .iter()
+                .flat_map(|w| &w.conflicts)
+                .map(|&a| u64::from(a))
+                .sum(),
+            retry_limit: data.workers.iter().map(|w| w.retry_limit).sum(),
+            other_errors,
+            invariant_ok: ok,
+            status: if ok { "ok" } else { "failed" }.into(),
+            read_commits,
+            min_worker_commits: data.workers.iter().map(|w| w.commits).min().unwrap_or(0),
+            max_retry_streak: data
+                .workers
+                .iter()
+                .map(|w| w.longest_retry_limit_streak)
+                .max()
+                .unwrap_or(0),
+            details_sha256: hash(data)?,
+        })
+    }
+
+    pub fn verify(&self, run: &Run, data: &Measurement) -> Result<()> {
+        ensure!(
+            run.status == "ok" && run.invariant_ok && run.other_errors.is_empty(),
+            "unexpected status={:?}, invariant_ok={}, other_errors={:?}",
+            run.status,
+            run.invariant_ok,
+            run.other_errors
+        );
+        let q = u128::from(run.requests);
+        let a = u128::from(run.attempts);
+        let c = u128::from(run.commits);
+        ensure!(
+            q == c + u128::from(run.retry_limit)
+                && a == c + u128::from(run.conflicts)
+                && q <= a
+                && a <= q * u128::from(self.limit),
+            "count identities failed Q={q} A={a} C={c} L={} F={}",
+            run.retry_limit,
+            run.conflicts
+        );
+        self.check(data)?;
+        let expected = self.row(data, true)?;
+        ensure!(
+            run.program_hash == expected.program_hash,
+            "program hash mismatch"
+        );
+        ensure!(run.input_hash == expected.input_hash, "input hash mismatch");
+        ensure!(
+            run.generator_id == expected.generator_id,
+            "generator mismatch"
+        );
+        ensure!(run.build_id == expected.build_id, "build mismatch");
+        ensure!(
+            run.environment_id == expected.environment_id,
+            "environment mismatch"
+        );
+        ensure!(
+            *run == expected,
+            "run conditions, timing, counts or worker data mismatch"
+        );
+        Ok(())
+    }
+}
+
+fn check_terminal_conflicts(backend: &Registration, worker: &Worker, n: usize) -> Result<()> {
+    let mut limits = 0u64;
+    for (reason, &count) in &worker.last_conflicts {
+        ensure!(
+            backend
+                .terminal_conflicts
+                .iter()
+                .any(|allowed| format!("{allowed:?}") == *reason)
+                && (1..=n as u64).contains(&count),
+            "invalid terminal conflict {reason} (count {count})"
+        );
+        limits += count;
+    }
+    ensure!(limits == worker.retry_limit, "terminal conflicts");
+    Ok(())
+}
+
+// Each transfer sees all earlier successful operations of its own worker.
+// Any subset of other workers' credits and debits might precede it.
+// This necessary condition does not infer a serialization order.
+fn check_parallel_balances(input: &Input, workers: &[Worker]) -> Result<()> {
+    #[derive(Clone, Copy, Default)]
+    struct Flow {
+        credits: u32,
+        debits: u32,
+    }
+    let mut totals = vec![Flow::default(); input.initial.len()];
+    let mut by_worker = vec![totals.clone(); workers.len()];
+    for ((worker, stream), flows) in workers.iter().zip(&input.streams).zip(&mut by_worker) {
+        for (result, op) in worker.values.iter().zip(&stream.requests) {
+            if let (Some(_), &Operation::Transfer(from, to, amount)) = (result, op) {
+                totals[from].debits += amount;
+                totals[to].credits += amount;
+                flows[from].debits += amount;
+                flows[to].credits += amount;
+            }
+        }
+    }
+    for ((worker, stream), flows) in workers.iter().zip(&input.streams).zip(by_worker) {
+        let mut local = input.initial.clone();
+        for (i, (result, op)) in worker.values.iter().zip(&stream.requests).enumerate() {
+            if let (&Some(value), &Operation::Transfer(from, to, amount)) = (result, op) {
+                local[from] -= amount;
+                local[to] += amount;
+                let min = local[from] - (totals[from].debits - flows[from].debits);
+                let max = local[from] + (totals[from].credits - flows[from].credits);
+                ensure!(
+                    (min..=max).contains(&value),
+                    "worker {} request {i}: transfer balance {value} outside {min}..={max}",
+                    worker.worker
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{input::Stream, measure::lookup};
+
+    #[test]
+    fn two_workers_can_exhaust_an_allowed_conflict_only() {
+        let backend = lookup("global-try").unwrap();
+        let committed = Worker {
+            commits: 2,
+            ..Worker::default()
+        };
+        let mut contender = Worker {
+            worker: 1,
+            commits: 1,
+            retry_limit: 1,
+            last_conflicts: [("Begin".to_owned(), 1)].into(),
+            ..Worker::default()
+        };
+        check_terminal_conflicts(&backend, &committed, 2).unwrap();
+        check_terminal_conflicts(&backend, &contender, 2).unwrap();
+        contender.last_conflicts = [("Read".to_owned(), 1)].into();
+        assert!(check_terminal_conflicts(&backend, &contender, 2).is_err());
+    }
+
+    #[test]
+    fn parallel_transfer_bounds_count_own_prefix_and_only_committed_peers() {
+        use Operation::Transfer;
+        let input = Input {
+            initial: vec![100, 100, 100],
+            streams: vec![
+                Stream {
+                    worker: 0,
+                    requests: vec![Transfer(0, 1, 1), Transfer(1, 0, 1), Transfer(1, 0, 1)],
+                },
+                Stream {
+                    worker: 1,
+                    requests: vec![Transfer(2, 1, 1), Transfer(2, 1, 1), Transfer(1, 2, 1)],
+                },
+            ],
+        };
+        let mut workers = [
+            Worker {
+                values: vec![Some(99), Some(101), Some(99)],
+                ..Worker::default()
+            },
+            Worker {
+                worker: 1,
+                values: vec![Some(99), None, Some(100)],
+                ..Worker::default()
+            },
+        ];
+        check_parallel_balances(&input, &workers).unwrap();
+        // No other worker touches account zero.
+        workers[0].values[0] = Some(100);
+        assert!(check_parallel_balances(&input, &workers).is_err());
+        workers[0].values[0] = Some(99);
+        // The aborted deposit cannot fund the second debit.
+        workers[0].values[2] = Some(101);
+        assert!(check_parallel_balances(&input, &workers).is_err());
+        workers[0].values[2] = Some(97);
+        assert!(check_parallel_balances(&input, &workers).is_err());
+        workers[0].values[2] = Some(98);
+        check_parallel_balances(&input, &workers).unwrap();
+    }
+}

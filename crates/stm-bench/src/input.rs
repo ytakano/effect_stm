@@ -1,0 +1,315 @@
+//! Fixed inputs. The compact JSON representation fixes field order and uses
+//! only ASCII identifiers, integer literals, and explicitly ordered arrays.
+use crate::{digest, measure::lookup};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, path::PathBuf};
+use stm_workloads::bank;
+
+pub const N: usize = 1024;
+pub const R: usize = 16;
+pub const W: usize = 8;
+pub const STRIDE: usize = N / 32;
+const BALANCE: u32 = 10_000_000;
+pub const GENERATOR: &str = "splitmix64-v1, initial state = seed xor (worker << 32); mixed: one random update per ten requests";
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub execution: String,
+    pub budget_mode: String,
+    pub instruction_budget: u32,
+    pub backends: Vec<String>,
+    pub workloads: Vec<Workload>,
+    pub workers: Vec<usize>,
+    pub requests_per_worker: usize,
+    pub max_attempts: Vec<u32>,
+    pub seeds: Vec<u64>,
+    pub modes: Vec<String>,
+    pub cells: usize,
+    pub read_cap: usize,
+    pub write_cap: usize,
+    pub version_bits: u32,
+    pub ordering: String,
+    pub backoff: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Workload {
+    Read8,
+    PrivateInc,
+    HotInc,
+    Transfer,
+    Mixed,
+}
+
+impl Workload {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Read8 => "read8",
+            Self::PrivateInc => "private-inc",
+            Self::HotInc => "hot-inc",
+            Self::Transfer => "transfer",
+            Self::Mixed => "mixed",
+        }
+    }
+
+    pub fn program(self) -> (u32, String) {
+        let read = bank::read8::PROGRAM_HASH;
+        let transfer = bank::transfer::PROGRAM_HASH;
+        match self {
+            Self::Read8 => (bank::read8::K, format!("{read:016x}")),
+            Self::Transfer => (bank::transfer::K, format!("{transfer:016x}")),
+            Self::HotInc | Self::PrivateInc => (
+                bank::increment::K,
+                format!("{:016x}", bank::increment::PROGRAM_HASH),
+            ),
+            Self::Mixed => (
+                bank::read8::K.max(bank::transfer::K),
+                digest(format!("read8:{read:016x};transfer:{transfer:016x}")),
+            ),
+        }
+    }
+}
+
+fn unique<T: Ord>(items: &[T]) -> bool {
+    !items.is_empty() && items.iter().collect::<BTreeSet<_>>().len() == items.len()
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.execution == "aot" && self.budget_mode == "static" && self.modes == ["throughput"],
+            "expected AOT static throughput"
+        );
+        ensure!(
+            (self.cells, self.read_cap, self.write_cap) == (N, R, W)
+                && self.version_bits == 32
+                && self.ordering == "seq_cst"
+                && self.backoff == "none",
+            "unsupported storage or execution policy"
+        );
+        ensure!(
+            unique(&self.backends)
+                && unique(&self.workloads)
+                && unique(&self.seeds)
+                && unique(&self.max_attempts)
+                && unique(&self.workers),
+            "empty or duplicate axis"
+        );
+        for backend in &self.backends {
+            lookup(backend)?;
+        }
+        for &workload in &self.workloads {
+            ensure!(
+                workload.program().0 <= self.instruction_budget,
+                "budget below K for {}",
+                workload.name()
+            );
+        }
+        ensure!(
+            (1..=100_000).contains(&self.requests_per_worker)
+                && self.workers.iter().all(|n| (1..=32).contains(n)),
+            "unsupported request count or workers"
+        );
+        ensure!(
+            !self.workloads.contains(&Workload::Mixed)
+                || self.requests_per_worker.is_multiple_of(10),
+            "mixed needs a multiple of ten requests"
+        );
+        // The most skewed transfer stream can debit a single account on
+        // every request. Bound sums and aborted TL2 reservations as well.
+        let requests = (self.requests_per_worker * self.workers.iter().max().unwrap()) as u64;
+        ensure!(
+            requests <= u64::from(BALANCE)
+                && 8 * (u64::from(BALANCE) + requests) <= u64::from(u32::MAX),
+            "balance bounds"
+        );
+        ensure!(
+            self.max_attempts
+                .iter()
+                .all(|&limit| limit > 0 && requests * u64::from(limit) <= i32::MAX as u64),
+            "invalid attempt or version bound"
+        );
+        let rows = [
+            self.backends.len(),
+            self.workloads.len(),
+            self.seeds.len(),
+            self.max_attempts.len(),
+            self.workers.len(),
+        ]
+        .into_iter()
+        .fold(1usize, usize::saturating_mul);
+        ensure!(rows <= 100_000, "suite too large");
+        Ok(())
+    }
+
+    pub fn groups(&self) -> impl Iterator<Item = Group> + '_ {
+        self.workloads.iter().flat_map(move |&workload| {
+            self.workers.iter().flat_map(move |&workers| {
+                self.seeds
+                    .iter()
+                    .enumerate()
+                    .map(move |(rotation, &seed)| Group {
+                        workload,
+                        workers,
+                        seed,
+                        rotation,
+                    })
+            })
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Group {
+    pub workload: Workload,
+    pub workers: usize,
+    pub seed: u64,
+    pub rotation: usize,
+}
+
+impl Group {
+    pub fn file(self) -> PathBuf {
+        format!(
+            "inputs/{}-{}-{}.json",
+            self.workload.name(),
+            self.workers,
+            self.seed
+        )
+        .into()
+    }
+    pub fn order(self, config: &Config) -> impl Iterator<Item = (usize, &str)> {
+        config
+            .backends
+            .iter()
+            .cycle()
+            .skip(self.rotation % config.backends.len())
+            .take(config.backends.len())
+            .map(String::as_str)
+            .enumerate()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum Operation {
+    Read8([usize; 8]),
+    Increment(usize),
+    Transfer(usize, usize, u32),
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Stream {
+    pub worker: usize,
+    pub requests: Vec<Operation>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Input {
+    pub initial: Vec<u32>,
+    pub streams: Vec<Stream>,
+}
+
+struct SplitMix64(u64);
+impl SplitMix64 {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % n as u64) as usize
+    }
+}
+
+impl Group {
+    pub fn generate(self, count: usize) -> Input {
+        use Workload::*;
+        let counter = matches!(self.workload, HotInc | PrivateInc);
+        let initial = vec![if counter { 0 } else { BALANCE }; N];
+        let streams = (0..self.workers)
+            .map(|worker| {
+                let mut rng = SplitMix64(self.seed ^ ((worker as u64) << 32));
+                let mut update = 0;
+                let requests = (0..count)
+                    .map(|index| match self.workload {
+                        HotInc => Operation::Increment(0),
+                        PrivateInc => Operation::Increment(worker * STRIDE),
+                        Read8 => {
+                            let start = rng.below(N);
+                            let step = 2 * rng.below(N / 2) + 1;
+                            Operation::Read8(std::array::from_fn(|i| (start + step * i) % N))
+                        }
+                        Transfer => {
+                            let from = rng.below(N);
+                            Operation::Transfer(from, (from + 1 + rng.below(N - 1)) % N, 1)
+                        }
+                        Mixed => {
+                            if index % 10 == 0 {
+                                update = rng.below(10);
+                            }
+                            let base = 8 * rng.below(N / 8);
+                            if index % 10 == update {
+                                let i = rng.below(8);
+                                Operation::Transfer(base + i, base + (i + 1 + rng.below(7)) % 8, 1)
+                            } else {
+                                Operation::Read8(std::array::from_fn(|i| base + i))
+                            }
+                        }
+                    })
+                    .collect();
+                Stream { worker, requests }
+            })
+            .collect();
+        Input { initial, streams }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operations_match_the_workload_and_replay_is_stable() {
+        let cfg: Config = toml::from_str(include_str!("../../../bench/smoke.toml")).unwrap();
+        cfg.validate().unwrap();
+        for group in cfg.groups() {
+            let input = group.generate(100);
+            let bytes = serde_json::to_vec(&input).unwrap();
+            assert_eq!(bytes, serde_json::to_vec(&group.generate(100)).unwrap());
+            for stream in input.streams {
+                let mut transfers = 0;
+                for operation in stream.requests {
+                    match operation {
+                        Operation::Read8(slots) => {
+                            assert!(unique(&slots) && slots.iter().all(|&i| i < N));
+                            if group.workload == Workload::Mixed {
+                                assert!(slots.iter().all(|i| i / 8 == slots[0] / 8));
+                            }
+                        }
+                        Operation::Increment(slot) => {
+                            assert_eq!(
+                                slot,
+                                if group.workload == Workload::PrivateInc {
+                                    stream.worker * STRIDE
+                                } else {
+                                    0
+                                }
+                            );
+                        }
+                        Operation::Transfer(a, b, n) => {
+                            assert!(a < N && b < N && a != b && n == 1);
+                            transfers += 1;
+                            if group.workload == Workload::Mixed {
+                                assert_eq!(a / 8, b / 8);
+                            }
+                        }
+                    }
+                }
+                if group.workload == Workload::Mixed {
+                    assert_eq!(transfers, 10);
+                }
+            }
+        }
+    }
+}

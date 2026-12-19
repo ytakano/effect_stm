@@ -10,6 +10,19 @@ use stm_spi::{Attempt, Backend, ConflictReason, Fault, Log, Read};
 /// immediately before unlocking, after publishing the entire write set.
 pub struct GlobalLock;
 
+impl GlobalLock {
+    /// Byte offsets of a private counter and its optional per-cell lock.
+    /// The single shared lock intentionally remains shared by all workers.
+    pub fn cell_offsets<const N: usize>(slot: usize) -> Option<(usize, Option<usize>)> {
+        (slot < N).then(|| {
+            (
+                core::mem::offset_of!(Store<N>, cells) + slot * size_of::<AtomicU32>(),
+                None,
+            )
+        })
+    }
+}
+
 #[cfg(feature = "test-hooks")]
 pub struct Global<H>(PhantomData<H>);
 
