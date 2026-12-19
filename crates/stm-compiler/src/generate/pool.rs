@@ -110,6 +110,7 @@ pub(super) fn emit(
             code.extend(charge.clone());
         }
         code.extend(match step {
+            ReadValue(_) | WriteValue(_) => super::node_access(program, op, step),
             ListRead(i) => {
                 let index = ring(i);
                 quote!(let _candidate=Attempt::read(_tx,#head_slot+(#index as primitive::usize))?;)

@@ -248,6 +248,17 @@ impl Definitions {
 }
 
 impl Values {
+    /// Storage is defined by the DSL declaration, independently of the Rust ABI.
+    pub fn node_cells(&self, id: usize) -> Option<usize> {
+        let width = self.width(Type::Struct(id))?;
+        self.definitions
+            .structure(id)?
+            .fields
+            .iter()
+            .all(|f| f.1 == Type::U32)
+            .then_some(width)
+    }
+
     pub fn width(&self, ty: Type) -> Option<usize> {
         self.definitions.0.index.as_ref().ok()?;
         match ty {

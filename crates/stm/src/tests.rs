@@ -139,3 +139,33 @@ fn retry_restores_exact_budget() {
     state.charge().unwrap();
     assert_eq!(state.charge(), Err(Fault::Budget));
 }
+
+#[test]
+fn typed_arena_reserves_exactly_one_half_open_range() {
+    type Layout = TypedArena<2, 1, ()>;
+    let r = Layout::reserve(5, 12, 2).unwrap();
+    assert_eq!(r.base(), 5);
+    for (start, end) in [(0, 5), (4, 5), (12, 13)] {
+        assert!(!r.overlaps(start, end));
+    }
+    for (start, end) in [(0, 6), (5, 6), (5, 12), (10, 11), (11, 13), (0, usize::MAX)] {
+        assert!(r.overlaps(start, end));
+    }
+    for (base, capacity, cells) in [
+        (1, 7, 2),
+        (0, 6, 2),
+        (0, usize::MAX, 0),
+        (usize::MAX - 6, usize::MAX, 2),
+        (0, usize::MAX, usize::MAX),
+        (0, usize::MAX, usize::MAX / 2),
+    ] {
+        assert!(matches!(
+            Layout::reserve(base, capacity, cells),
+            Err(Error::OutOfBounds)
+        ));
+    }
+    assert!(TypedArena::<0, 1, ()>::reserve(0, 12, 2).is_err());
+    assert!(TypedArena::<1, 0, ()>::reserve(0, 12, 2).is_err());
+    assert!(TypedArena::<1, 3, ()>::reserve(0, 12, 2).is_err());
+    assert!(TypedArena::<1, 2, ()>::reserve(0, 5, 2).is_ok());
+}

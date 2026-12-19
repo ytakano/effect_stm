@@ -617,7 +617,32 @@ impl Builder<'_> {
                     } else {
                         return Err(Error::new(field.span(), "expected value or link"));
                     };
-                    (brackets.span.open(), Expression::Field(i, r, link))
+                    let expr = if link.is_none()
+                        && let Some(record) = self.program.arguments[i].node_id()
+                    {
+                        let component = if input.peek(Token![.]) {
+                            input.parse::<Token![.]>()?;
+                            let field = name(input)?;
+                            let j = self
+                                .values
+                                .definitions
+                                .structure(record)
+                                .unwrap()
+                                .fields
+                                .iter()
+                                .position(|(n, _)| field == n)
+                                .ok_or_else(|| {
+                                    Error::new(field.span(), "unknown node value field")
+                                })?;
+                            Some(j as u8)
+                        } else {
+                            None
+                        };
+                        Expression::NodeValue(i, r, component)
+                    } else {
+                        Expression::Field(i, r, link)
+                    };
+                    (brackets.span.open(), expr)
                 };
                 let Value::Register(reg) = self.assign(span, expr)? else {
                     unreachable!()
@@ -709,7 +734,39 @@ impl Builder<'_> {
                     let links = integer(&token.to_string())
                         .filter(|&n| matches!(n, 1 | 2))
                         .ok_or_else(|| Error::new(token.span(), "expected 1 or 2 links"))?;
+                    let mut record = None;
+                    if args.peek(Token![,]) {
+                        args.parse::<Token![,]>()?;
+                        let name = name(&args)?;
+                        match self.declared_type(&name)? {
+                            Type::U32 => {}
+                            Type::Struct(id)
+                                if ty == "Arena" && self.values.node_cells(id).is_some() =>
+                            {
+                                record = Some(id)
+                            }
+                            _ => {
+                                return Err(Error::new(
+                                    name.span(),
+                                    "expected u32 or an Arena record with only u32 fields",
+                                ));
+                            }
+                        }
+                    }
                     args.parse::<Token![>]>()?;
+                    if (record.is_some() && self.limits.is_some())
+                        || (ty == "Pool"
+                            && self
+                                .program
+                                .arguments
+                                .iter()
+                                .any(|arg| arg.node_id().is_some()))
+                    {
+                        return Err(Error::new(
+                            ty.span(),
+                            "a typed transaction allows only one reserved region",
+                        ));
+                    }
                     if ty == "Pool" {
                         if default_lists && let PoolPolicy::WorkerFreeList(s) = self.policy {
                             self.policy = PoolPolicy::WorkerFreeList(s.min(len));
@@ -722,7 +779,11 @@ impl Builder<'_> {
                         }
                         (Argument::Pool(len, links), Binding::Pool(i, len, links))
                     } else {
-                        (Argument::Arena(len, links), Binding::Arena(i, len, links))
+                        let kind = match record {
+                            Some(id) => Argument::TypedArena(len, links, id),
+                            None => Argument::Arena(len, links),
+                        };
+                        (kind, Binding::Arena(i, len, links))
                     }
                 } else if ty == "Array" {
                     args.parse::<Token![<]>()?;
@@ -763,7 +824,7 @@ impl Builder<'_> {
                 )
             };
             self.bind(id, binding)?;
-            if matches!(kind, Argument::Pool(..)) {
+            if matches!(kind, Argument::Pool(..) | Argument::TypedArena(..)) {
                 self.limits = Some(ExpansionLimits::default());
             }
             self.program.arguments.push(kind);
@@ -805,7 +866,12 @@ impl Builder<'_> {
     }
 
     fn policy_suffix(&self) -> String {
-        if self.limits.is_some() {
+        if self
+            .program
+            .arguments
+            .iter()
+            .any(|arg| matches!(arg, Argument::Pool(..)))
+        {
             format!(" for {:?}", self.policy)
         } else {
             String::new()
@@ -900,6 +966,7 @@ impl Builder<'_> {
                 Type::RefSlot(i)
             }
             Expression::Resolve(i, _) | Expression::Field(i, _, None) => Type::Slot(i),
+            Expression::NodeValue(i, _, field) => Type::NodeSlot(i, field),
             Expression::ReadAt(r) => match self.types[r] {
                 Type::RefSlot(i) => Type::Ref(i),
                 _ => Type::U32,
@@ -1109,6 +1176,12 @@ impl Builder<'_> {
             let rhs = self.expression(&args)?;
             match slot {
                 Location::Cell(i) => Instruction::Write(i, rhs),
+                Location::Slot(reg) if matches!(self.types[reg], Type::NodeSlot(..)) => {
+                    Instruction::WriteNode {
+                        slot: reg,
+                        value: rhs,
+                    }
+                }
                 Location::Slot(reg) => Instruction::WriteAt(reg, rhs),
             }
         } else if op == "free" {
@@ -1326,10 +1399,14 @@ impl Builder<'_> {
                         _ => return Err(Error::new(id.span(), "expected pool of matching shape")),
                     }
                 }
-                Argument::Arena(len, links) => {
+                Argument::Arena(len, links) | Argument::TypedArena(len, links, _) => {
                     let id = name(&args)?;
                     match self.resolve(&id)? {
-                        actual @ Binding::Arena(_, n, d) if n == len && d == links => actual,
+                        actual @ Binding::Arena(i, n, d)
+                            if n == len && d == links && self.program.arguments[i] == kind =>
+                        {
+                            actual
+                        }
                         _ => return Err(Error::new(id.span(), "expected arena of matching shape")),
                     }
                 }
@@ -1456,6 +1533,15 @@ impl Builder<'_> {
             }
             let limit = match op {
                 Instruction::Let(dst, _) | Instruction::Inline { dst, .. } => dst + 1,
+                Instruction::ReadNode { dst, slot } => {
+                    let Type::NodeSlot(i, field) = helper.outer_registers()[slot - reg] else {
+                        unreachable!("verified node slot")
+                    };
+                    let ty = helper.arguments()[i]
+                        .node_type(field, helper.values())
+                        .unwrap();
+                    dst + self.values.width(ty).unwrap()
+                }
                 Instruction::CopyEnum { dst, id, .. } | Instruction::Construct { dst, id, .. } => {
                     dst + self.values.width(Type::Enum(id)).unwrap()
                 }
@@ -1485,6 +1571,7 @@ impl Builder<'_> {
         self.types
             .extend(helper.outer_registers().iter().map(|&ty| match ty {
                 Type::Slot(i) => Type::Slot(bindings[i].region()),
+                Type::NodeSlot(i, field) => Type::NodeSlot(bindings[i].region(), field),
                 Type::Ref(i) => Type::Ref(bindings[i].region()),
                 Type::RefSlot(i) => Type::RefSlot(bindings[i].region()),
                 _ => ty,
@@ -1666,6 +1753,12 @@ impl Builder<'_> {
         let expr = if id == "read" {
             match a {
                 Location::Cell(i) => Expression::Read(i),
+                Location::Slot(slot) if matches!(self.types[slot], Type::NodeSlot(..)) => {
+                    if !args.is_empty() {
+                        return Err(args.error("unexpected argument"));
+                    }
+                    return self.read_node(id.span(), slot);
+                }
                 Location::Slot(reg) => Expression::ReadAt(reg),
             }
         } else {
@@ -1679,6 +1772,22 @@ impl Builder<'_> {
             return Err(args.error("unexpected argument"));
         }
         self.assign(id.span(), expr)
+    }
+
+    fn read_node(&mut self, span: Span, slot: usize) -> Result<Value> {
+        let Type::NodeSlot(i, field) = self.types[slot] else {
+            unreachable!()
+        };
+        let ty = self.program.arguments[i]
+            .node_type(field, &self.values)
+            .unwrap();
+        let dst = self.types.len();
+        self.allocate(span, ty)?;
+        self.emit(span, Instruction::ReadNode { dst, slot })?;
+        Ok(match ty {
+            Type::Struct(id) => self.record(id, (dst..self.types.len()).map(Value::Register)),
+            _ => Value::Register(dst),
+        })
     }
 }
 
@@ -1806,6 +1915,7 @@ fn substitute(
                 Tail(i) => Tail(cell(i)),
                 Alloc(i) => Alloc(cell(i)),
                 Field(i, r, j) => Field(cell(i), val(r), j),
+                NodeValue(i, r, j) => NodeValue(cell(i), val(r), j),
                 SameRef(a, b) => SameRef(val(a), val(b)),
                 IsNull(v) => IsNull(val(v)),
                 Read(i) => Read(cell(i)),
@@ -1833,6 +1943,14 @@ fn substitute(
             },
         ),
         Free(i, v) => Free(cell(i), val(v)),
+        ReadNode { dst, slot } => ReadNode {
+            dst: reg + dst,
+            slot: reg + slot,
+        },
+        WriteNode { slot, value } => WriteNode {
+            slot: reg + slot,
+            value: val(value),
+        },
         Write(i, v) => Write(cell(i), val(v)),
         WriteAt(r, v) => WriteAt(reg + r, val(v)),
         If { condition, end } => If {

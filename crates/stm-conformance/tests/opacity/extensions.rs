@@ -104,7 +104,11 @@ mod quota;
 #[path = "integers.rs"]
 mod integers;
 
+#[path = "readings.rs"]
+mod readings;
+
 pub(super) fn check<B: Backend>() {
+    exhaust::<B, _>("readings-", readings::CASES);
     exhaust::<B, _>("integers-", integers::CASES);
     exhaust::<B, _>("quota-", quota::CASES);
     exhaust::<B, _>("values-", values::CASES);
@@ -120,6 +124,9 @@ pub(super) fn check<B: Backend>() {
 }
 
 pub(super) fn replay<B: Backend>(name: &str, choices: &str) {
+    if let Some(&case) = readings::CASES.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
     if let Some(&case) = integers::CASES.iter().find(|case| case.name() == name) {
         return replay_one::<B, _>(case, choices);
     }

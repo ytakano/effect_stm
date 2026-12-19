@@ -95,11 +95,45 @@ fn emit(
     variants: &[Module],
     runtime: TokenStream,
 ) -> TokenStream {
-    let types = transactions
-        .first()
+    let definitions = transactions.first().map(|tx| tx.program.values());
+    let types = definitions
         .into_iter()
-        .flat_map(|tx| tx.program.values().definitions.iter())
+        .flat_map(|v| v.definitions.iter())
         .map(|def| declaration(def, &runtime));
+    let transaction_names = transactions
+        .iter()
+        .map(|tx| tx.name.to_string())
+        .collect::<std::collections::HashSet<_>>();
+    let fresh = |base: &str| {
+        let mut name = base.to_owned();
+        let mut suffix = 0usize;
+        while transaction_names.contains(&name)
+            || definitions.is_some_and(|v| v.definitions.type_id(&name).is_some())
+        {
+            name = format!("{base}{suffix}");
+            suffix += 1;
+        }
+        Ident::new(&name, Span::call_site())
+    };
+    let seal = fresh("__stm_node");
+    let node_value = fresh("NodeValue");
+    let usize = quote!(#runtime::__core::primitive::usize);
+    let node_types = definitions
+        .into_iter()
+        .flat_map(|v| {
+            v.definitions
+                .iter()
+                .enumerate()
+                .filter_map(move |(id, def)| {
+                    Some((Ident::new(def.name(), Span::call_site()), v.node_cells(id)?))
+                })
+        })
+        .map(|(ty, cells)| {
+            quote! {
+                impl #seal::Sealed for #ty {}
+                impl #node_value for #ty { const CELLS: #usize = #cells; }
+            }
+        });
     let transactions = transactions.iter().enumerate().map(|(index, Transaction { name, program })| {
         let api = transaction(program, index, variants, &runtime);
         quote! {
@@ -112,12 +146,17 @@ fn emit(
     });
     // Keep the outer scope free of imports that could collide with a
     // transaction name, including primitive names and runtime aliases.
-    let usize = quote!(#runtime::__core::primitive::usize);
     let u32 = quote!(#runtime::__core::primitive::u32);
     let result = quote!(#runtime::__core::result::Result);
     quote! {
         pub mod #name {
             #(#types)*
+            mod #seal { pub trait Sealed {} }
+            #[doc(hidden)]
+            pub trait #node_value: #seal::Sealed {
+                const CELLS: #usize;
+            }
+            #(#node_types)*
             // Keep the backend layout for benchmark address checks.
             #[repr(C)]
             pub struct Stm<B: #runtime::Backend, const N: #usize, P=()> {
@@ -135,9 +174,10 @@ fn emit(
                 slot: #usize,
             }
 
-            pub struct TArena<'s,B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32> {
+            pub struct TArena<'s,B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,T=#u32> {
                 owner: &'s B::Store<{ N }>,
                 slot:#usize,
+                record: #runtime::__core::marker::PhantomData<T>,
             }
 
             pub struct TPool<'s,B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,P> {
@@ -155,12 +195,30 @@ fn emit(
                     Self { store: B::init(initial),reservation:() }
                 }
 
+                pub fn with_typed_arena<const L:#u32,const D:#u32,T:#node_value>(base:#usize)
+                    -> #result<Stm<B,{N},#runtime::TypedArena<{L},{D},T>>,#runtime::Error>
+                {
+                    let reservation = #runtime::TypedArena::<{L},{D},T>::reserve(base,N,<T as #node_value>::CELLS)?;
+                    #result::Ok(Stm { store:B::init([0u32;N]),reservation })
+                }
+
                 pub fn with_pool<const L:#u32,const D:#u32,M:#runtime::PoolPolicy>(base:#usize)
                     ->#result<Stm<B,{N},#runtime::Pool<{L},{D},M>>,#runtime::Error>
                 {
                     let mut initial=[0u32;N];
                     let reservation=#runtime::Pool::<{L},{D},M>::initialize(&mut initial,base)?;
                     #result::Ok(Stm{store:B::init(initial),reservation})
+                }
+            }
+
+            impl<B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,T:#node_value>
+                Stm<B,{N},#runtime::TypedArena<{L},{D},T>>
+            {
+                pub fn typed_arena(&self) -> #result<TArena<'_,B,{N},{L},{D},T>,#runtime::Error> {
+                    #result::Ok(TArena {
+                        owner:&self.store,slot:self.reservation.base(),
+                        record:#runtime::__core::marker::PhantomData,
+                    })
                 }
             }
 
@@ -206,7 +264,7 @@ fn emit(
                         .map_err(|_|invalid)?.checked_add(1).ok_or(invalid)?;
                     let size=len.checked_mul(stride).ok_or(invalid)?.checked_add(1).ok_or(invalid)?;
                     self.check_region(base,size)?;
-                    #result::Ok(TArena{owner: &self.store,slot:base})
+                    #result::Ok(TArena{owner: &self.store,slot:base,record:#runtime::__core::marker::PhantomData})
                 }
 
                 pub fn into_values(self) -> [#u32; N] {
@@ -257,7 +315,7 @@ fn rust_type(program: &VerifiedProgram, ty: Type) -> TokenStream {
             let name = Ident::new(program.values().definitions[id].name(), Span::call_site());
             quote!(super::#name)
         }
-        Type::Slot(_) | Type::RefSlot(_) => quote!(primitive::usize),
+        Type::Slot(_) | Type::RefSlot(_) | Type::NodeSlot(..) => quote!(primitive::usize),
         Type::Bool => quote!(primitive::bool),
         Type::I32 => quote!(primitive::i32),
         Type::U64 => quote!(primitive::u64),
@@ -281,9 +339,21 @@ fn transaction(
             quote!(db),
         )
     } else {
+        let reservation = program
+            .arguments()
+            .iter()
+            .find_map(|arg| {
+                if let Argument::TypedArena(len, links, id) = arg {
+                    let ty = rust_type(program, Type::Struct(*id));
+                    Some(quote!(#runtime::TypedArena<#len,#links,#ty>))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| quote!(impl #runtime::Reservation));
         (
             quote!(),
-            quote!(impl #runtime::Reservation),
+            reservation,
             quote!(B::Store<{ N }>),
             quote!(&db.store),
         )
@@ -302,7 +372,11 @@ fn transaction(
     for (i, kind) in program.arguments().iter().enumerate() {
         let arg = argument(i);
         match kind {
-            Argument::Cell | Argument::Array(_) | Argument::Arena(..) | Argument::Pool(..) => {
+            Argument::Cell
+            | Argument::Array(_)
+            | Argument::Arena(..)
+            | Argument::TypedArena(..)
+            | Argument::Pool(..) => {
                 fields.extend(quote!(#arg: primitive::usize,));
                 if let Argument::Pool(len, links) = kind {
                     let worker = format_ident!("_worker{i}");
@@ -311,6 +385,9 @@ fn transaction(
                     bindings.extend(quote!(#worker:#arg.worker,));
                 } else if let Argument::Arena(len, links) = kind {
                     params.extend(quote!(#arg: super::TArena<'s,B,{N},#len,#links>,));
+                } else if let Argument::TypedArena(len, links, id) = kind {
+                    let ty = rust_type(program, Type::Struct(*id));
+                    params.extend(quote!(#arg: super::TArena<'s,B,{N},#len,#links,#ty>,));
                 } else if let Argument::Array(len) = kind {
                     params.extend(quote!(#arg: super::TArray<'s,B,{N},#len>,));
                 } else {
@@ -506,7 +583,9 @@ fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> 
         Expression::Copy(v) => value(v),
         Expression::Null(_) => quote!(0u32),
         Expression::Node(i, index) => {
-            let Argument::Arena(len, _) = program.arguments()[i] else {
+            let (Argument::Arena(len, _) | Argument::TypedArena(len, _, _)) =
+                program.arguments()[i]
+            else {
                 unreachable!()
             };
             let index = value(index);
@@ -533,14 +612,22 @@ fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> 
             let arg = argument(i);
             quote!(self.#arg)
         }
-        Expression::Field(i, r, link) => {
-            let Argument::Arena(_, links) = program.arguments()[i] else {
-                unreachable!()
+        Expression::Field(i, r, _) | Expression::NodeValue(i, r, _) => {
+            let (links, cells) = match program.arguments()[i] {
+                Argument::Arena(_, links) => (links, 1),
+                Argument::TypedArena(_, links, id) => {
+                    (links, program.values().node_cells(id).unwrap())
+                }
+                _ => unreachable!(),
             };
             let arg = argument(i);
             let r = value(r);
-            let stride = 1 + links as usize;
-            let field = link.map_or(1, |j| 2 + j as usize);
+            let stride = cells + links as usize;
+            let field = match expr {
+                Expression::Field(_, _, Some(link)) => 1 + cells + link as usize,
+                Expression::NodeValue(_, _, Some(j)) => 1 + usize::from(j),
+                _ => 1,
+            };
             quote!({
                 let index=#r.checked_sub(1).ok_or(Fault::OutOfBounds)?;
                 let offset=<primitive::usize as TryFrom<primitive::u32>>::try_from(index)
@@ -567,7 +654,9 @@ fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> 
         Expression::ReadAt(r) => {
             let reg = register(r);
             if let Type::RefSlot(i) = program.registers()[r] {
-                let Argument::Arena(len, _) = program.arguments()[i] else {
+                let (Argument::Arena(len, _) | Argument::TypedArena(len, _, _)) =
+                    program.arguments()[i]
+                else {
                     unreachable!()
                 };
                 quote!({
@@ -758,6 +847,15 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             code.extend(pool::emit(program, op, block));
             continue;
         }
+        if let Some(block) = program.node_operation(pc) {
+            for &step in &block.steps {
+                code.extend(quote!(if METERED {
+                    state.charge()?;
+                }));
+                code.extend(node_access(program, op, step));
+            }
+            continue;
+        }
         code.extend(quote!(if METERED {
             state.charge()?;
         }));
@@ -808,6 +906,9 @@ fn body(program: &VerifiedProgram) -> TokenStream {
                 code.extend(quote!(let #reg: #ty = #expr;));
             }
             Instruction::Free(..) => unreachable!("verified pool expansion"),
+            Instruction::ReadNode { .. } | Instruction::WriteNode { .. } => {
+                unreachable!("verified node expansion")
+            }
             Instruction::WriteAt(r, v) => {
                 let (reg, v) = (register(r), value(v));
                 code.extend(quote!(Attempt::write(_tx,#reg,#v)?;));
@@ -853,6 +954,28 @@ fn body(program: &VerifiedProgram) -> TokenStream {
         }
     }
     code
+}
+
+fn node_access(program: &VerifiedProgram, op: Instruction, step: stm_ir::NodeStep) -> TokenStream {
+    // The reservation fits in N, and the verifier selects a contiguous
+    // subrange of one node. Adding a relative word index cannot wrap.
+    match (op, step) {
+        (Instruction::ReadNode { dst, slot }, stm_ir::NodeStep::ReadValue(j)) => {
+            let reg = register(dst + j);
+            let slot = register(slot);
+            quote!(let #reg = Attempt::read(_tx, #slot + #j)?;)
+        }
+        (Instruction::WriteNode { slot, value: v }, stm_ir::NodeStep::WriteValue(j)) => {
+            let slot = register(slot);
+            let field = match v {
+                Value::Record(i) => program.values().records[i].fields[j].1,
+                _ => v,
+            };
+            let source = value(program, field);
+            quote!(Attempt::write(_tx, #slot + #j, #source)?;)
+        }
+        _ => unreachable!("verified value access"),
+    }
 }
 
 mod pool;

@@ -3,7 +3,7 @@
 //! authentication. v2 indices fit in one byte after verification (including PC 255).
 //! v3 adds little-endian u32 lengths and indices for new operands and types.
 use crate::{
-    Argument, Expression, Instruction, Location, PoolPolicy, PoolStep, Type, TypeDef, Value,
+    Argument, Expression, Instruction, Location, NodeStep, PoolPolicy, Type, TypeDef, Value,
     VerifiedProgram,
 };
 
@@ -115,8 +115,8 @@ impl Fingerprint {
         }
     }
 
-    fn pool_step(&mut self, step: PoolStep) {
-        use PoolStep::*;
+    fn node_step(&mut self, step: NodeStep) {
+        use NodeStep::*;
         let tag = match step {
             ScanRead(i) | ScanCheck(i) | ListRead(i) | ListCheck(i) => {
                 self.byte(match step {
@@ -180,6 +180,11 @@ impl Fingerprint {
             ResolveField => 17,
             ReadField => 18,
             WriteField => 19,
+            ReadValue(i) | WriteValue(i) => {
+                self.byte(if matches!(step, ReadValue(_)) { 29 } else { 30 });
+                self.number(i);
+                return;
+            }
         };
         self.byte(tag);
     }
@@ -243,6 +248,14 @@ impl VerifiedProgram {
                         hash.byte(byte);
                     }
                 }
+                Argument::TypedArena(len, links, id) => {
+                    hash.byte(6);
+                    hash.ty(Type::Struct(*id));
+                    for byte in len.to_le_bytes().into_iter().chain(links.to_le_bytes()) {
+                        hash.byte(byte);
+                    }
+                    hash.number(self.values().node_cells(*id).unwrap());
+                }
                 Argument::Array(len) => {
                     hash.byte(2);
                     for byte in len.to_le_bytes() {
@@ -266,14 +279,14 @@ impl VerifiedProgram {
                     hash.value(v);
                 }
             }
-            if let Some(block) = self.pool_operation(pc) {
+            if let Some(block) = self.node_operation(pc) {
                 hash.byte(33);
                 hash.byte(block.argument as u8);
                 for byte in (block.steps.len() as u16).to_le_bytes() {
                     hash.byte(byte);
                 }
                 for &step in &block.steps {
-                    hash.pool_step(step);
+                    hash.node_step(step);
                 }
             }
             match op {
@@ -358,6 +371,12 @@ impl VerifiedProgram {
                         hash.value(r);
                         hash.byte(link.map_or(0, |j| j as u8 + 1));
                     }
+                    Expression::NodeValue(i, r, field) => {
+                        hash.byte(47);
+                        hash.number(i);
+                        hash.value(r);
+                        hash.number(field.map_or(0, |j| usize::from(j) + 1));
+                    }
                     Expression::Resolve(i, v) => {
                         hash.byte(23);
                         hash.byte(i as u8);
@@ -420,6 +439,15 @@ impl VerifiedProgram {
                     hash.byte(36);
                     hash.byte(i as u8);
                     hash.value(v);
+                }
+                Instruction::ReadNode { slot, .. } => {
+                    hash.byte(48);
+                    hash.number(slot);
+                }
+                Instruction::WriteNode { slot, value } => {
+                    hash.byte(49);
+                    hash.number(slot);
+                    hash.value(value);
                 }
                 Instruction::WriteAt(reg, v) => {
                     hash.byte(26);

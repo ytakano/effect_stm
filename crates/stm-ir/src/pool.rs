@@ -1,8 +1,10 @@
-//! Closed expansions for pool operations. Only the verifier can attach one to a
+//! Closed expansions for node operations. Only the verifier can attach one to a
 //! program. No raw head, state or free-list access is an input instruction, and
 //! user branches can target only whole operations.
 
-use crate::{Argument, Error, Expression, Instruction, MAX_INSTRUCTIONS, MAX_REGISTERS, Value};
+use crate::{
+    Argument, Error, Expression, Instruction, MAX_INSTRUCTIONS, MAX_REGISTERS, Type, Value, Values,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolPolicy {
@@ -68,7 +70,7 @@ fn levels(len: u32, hierarchical: bool) -> impl Iterator<Item = Level> {
 /// A nullable null decode skips the two following live-state instructions.
 /// The enclosing instruction supplies the public result and operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PoolStep {
+pub enum NodeStep {
     /// Read and validate one head at a fixed distance from the preferred
     /// list. The first nonempty head joins at ReadState.
     ListRead(u32),
@@ -107,17 +109,37 @@ pub enum PoolStep {
     ResolveField,
     ReadField,
     WriteField,
+    /// Word index relative to the selected field or complete value.
+    ReadValue(usize),
+    WriteValue(usize),
 }
 
-use PoolStep::*;
+use NodeStep::*;
 
 #[derive(Debug)]
-pub struct PoolOperation {
+pub struct NodeOperation {
     pub argument: usize,
-    pub steps: Vec<PoolStep>,
+    pub steps: Vec<NodeStep>,
 }
 
-impl PoolOperation {
+impl NodeOperation {
+    pub(super) fn access(
+        argument: usize,
+        ty: Type,
+        read: bool,
+        values: &Values,
+    ) -> Result<Self, Error> {
+        let cells = match ty {
+            Type::U32 => 1,
+            Type::Struct(id) => values.node_cells(id).ok_or(Error::InvalidType)?,
+            _ => return Err(Error::InvalidType),
+        };
+        let steps = (0..cells)
+            .map(|i| if read { ReadValue(i) } else { WriteValue(i) })
+            .collect();
+        Ok(Self { argument, steps })
+    }
+
     pub(super) fn allocate(
         argument: usize,
         len: u32,
@@ -290,10 +312,9 @@ impl PoolOperation {
                     reads += 1;
                     registers += 1;
                 }
-                ReadField => reads += 1,
-                PopHead | MarkUsed | Clear(_) | MarkFree | PushLink | PushHead | WriteField => {
-                    writes += 1
-                }
+                ReadField | ReadValue(_) => reads += 1,
+                PopHead | MarkUsed | Clear(_) | MarkFree | PushLink | PushHead | WriteField
+                | WriteValue(_) => writes += 1,
                 RequireCandidate
                 | RequireFree
                 | CheckNext
@@ -309,10 +330,16 @@ impl PoolOperation {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct PoolSlot {
-    argument: usize,
-    node: Option<Value>,
-    reference: bool,
+enum Slot {
+    Pool {
+        argument: usize,
+        node: Option<Value>,
+        reference: bool,
+    },
+    Typed {
+        argument: usize,
+        ty: Type,
+    },
 }
 
 /// Streaming limit check used during lowering, including inlined instructions
@@ -320,7 +347,7 @@ struct PoolSlot {
 /// This checks sizes only. The final verifier must still validate the program.
 #[derive(Default, Debug)]
 pub struct ExpansionLimits {
-    slots: Vec<Option<PoolSlot>>,
+    slots: Vec<Option<Slot>>,
     instructions: usize,
     temporaries: usize,
 }
@@ -361,11 +388,12 @@ impl ExpansionLimits {
         op: Instruction,
         values: &crate::Values,
     ) -> Result<(), Error> {
-        use Expression::{Alloc, Field, ReadAt, Root, Tail};
-        use Instruction::{Free, Inline, Let, WriteAt};
+        use Expression::{Alloc, Field, NodeValue, ReadAt, Root, Tail};
+        use Instruction::{Free, Inline, Let, ReadNode, WriteAt, WriteNode};
 
         let destination = match op {
             Let(dst, _)
+            | ReadNode { dst, .. }
             | Instruction::Construct { dst, .. }
             | Instruction::CopyEnum { dst, .. }
             | Inline { dst, .. }
@@ -386,17 +414,36 @@ impl ExpansionLimits {
         };
         let slot = |reg: usize| self.slots.get(reg).copied().flatten();
         let mut origin = None;
+        let mut width = usize::from(destination.is_some());
         let block = match op {
+            Let(_, NodeValue(i, _, field)) => {
+                let ty = arguments
+                    .get(i)
+                    .and_then(|a| a.node_type(field, values))
+                    .ok_or(Error::InvalidArgument)?;
+                origin = Some(Slot::Typed { argument: i, ty });
+                None
+            }
+            ReadNode { slot: reg, .. } | WriteNode { slot: reg, .. } => {
+                let Some(Slot::Typed { argument, ty }) = slot(reg) else {
+                    return Err(Error::InvalidRegister);
+                };
+                let read = destination.is_some();
+                if read {
+                    width = values.width(ty).ok_or(Error::InvalidType)?;
+                }
+                Some(NodeOperation::access(argument, ty, read, values)?)
+            }
             Let(_, Alloc(i)) => {
                 let (len, links) = pool(i).ok_or(Error::InvalidArgument)?;
-                Some(PoolOperation::allocate(i, len, links, policy)?)
+                Some(NodeOperation::allocate(i, len, links, policy)?)
             }
             Free(i, r) => {
                 let (len, _) = pool(i).ok_or(Error::InvalidArgument)?;
-                Some(PoolOperation::free(i, len, r, policy))
+                Some(NodeOperation::free(i, len, r, policy))
             }
             Let(_, Root(i) | Tail(i)) if pool(i).is_some() => {
-                origin = Some(PoolSlot {
+                origin = Some(Slot::Pool {
                     argument: i,
                     node: None,
                     reference: true,
@@ -404,18 +451,29 @@ impl ExpansionLimits {
                 None
             }
             Let(_, Field(i, r, link)) if pool(i).is_some() => {
-                origin = Some(PoolSlot {
+                origin = Some(Slot::Pool {
                     argument: i,
                     node: Some(r),
                     reference: link.is_some(),
                 });
-                Some(PoolOperation::resolve(i, r))
+                Some(NodeOperation::resolve(i, r))
             }
-            Let(dst, ReadAt(reg)) => slot(reg)
-                .filter(|s| s.reference)
-                .map(|s| PoolOperation::read(s.argument, dst)),
-            WriteAt(reg, v) => slot(reg)
-                .map(|s| PoolOperation::write(s.argument, s.node, s.reference.then_some(v))),
+            Let(dst, ReadAt(reg)) => match slot(reg) {
+                Some(Slot::Pool {
+                    argument,
+                    reference: true,
+                    ..
+                }) => Some(NodeOperation::read(argument, dst)),
+                _ => None,
+            },
+            WriteAt(reg, v) => match slot(reg) {
+                Some(Slot::Pool {
+                    argument,
+                    node,
+                    reference,
+                }) => Some(NodeOperation::write(argument, node, reference.then_some(v))),
+                _ => None,
+            },
             _ => None,
         };
         let (steps, extra) = block.map_or((1, 0), |b| (b.steps.len(), b.counts().2));
@@ -429,7 +487,7 @@ impl ExpansionLimits {
             Instruction::TypedInline { result, .. } | Instruction::Reserve { result, .. } => {
                 values.width(result).ok_or(Error::InvalidType)?
             }
-            _ => usize::from(destination.is_some()),
+            _ => width,
         };
         if self.slots.len() + width + self.temporaries + extra > MAX_REGISTERS {
             return Err(Error::TooManyRegisters);

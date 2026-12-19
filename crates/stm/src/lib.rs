@@ -9,7 +9,7 @@ mod pool;
 #[doc(hidden)]
 pub use pool::PoolKind;
 pub use pool::{
-    Bitmap, FreeList, HierarchicalBitmap, Pool, PoolPolicy, Reservation, WorkerFreeList,
+    Bitmap, FreeList, HierarchicalBitmap, Pool, PoolPolicy, Reservation, TypedArena, WorkerFreeList,
 };
 
 pub use stm_spi::{self as spi, Attempt, Backend, ConflictReason, Counters, Fault};
@@ -76,6 +76,18 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// codes, invalid indices and null dereferences give [`Error::OutOfBounds`].
 /// Detaching a node leaves it allocated. Keep aliases consistent with the
 /// layout, since ordinary handles may also write arena cells.
+///
+/// For a module-local record with `u32` fields, e.g. `Reading`, use
+/// `Arena<L, D, Reading>` in the DSL. Create the store with
+/// `Stm::<B, N>::with_typed_arena::<L, D, Reading>(base)` and obtain the
+/// handle with `db.typed_arena()`. The root is followed by L zeroed nodes.
+/// Each node stores the fields in declaration order, then D links. Use
+/// `read(a[p].value)` to read the record or `read(a[p].value.id)` to read
+/// one field. Both forms work as write destinations. A whole write resolves
+/// the destination before evaluating the source and logs each cell in order.
+/// A failed attempt publishes none of these writes. The reservation is
+/// exclusive with a pool, and ordinary handles must lie outside its range.
+/// An explicit third `u32` type argument denotes the original scalar layout.
 ///
 /// Use `Stm::<B, N>::with_pool::<L, D, FreeList>(base)` to reserve a
 /// fixed pool, then obtain a handle with `db.pool_for_worker(worker_id)`.

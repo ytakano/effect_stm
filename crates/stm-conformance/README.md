@@ -462,3 +462,58 @@ STM_REPLAY="$(grep '^integers-i64-rem ' target/stm-opacity/integers-tl2-bounded.
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
+
+## 型付き Arena
+
+[readings](../stm-workloads/src/readings.rs) は `Reading { id: u32, value: u32 }` を
+`Arena<2, 1, Reading>` に格納する。先頭が0なら `[root, id0, value0, link0, id1, value1, link1]`
+の7セル。ゼロ初期化はストア構築時の1回だけで、`typed_arena()` は同じ予約へのハンドルを返す。
+予約は1件まで。型・所属・形の違いはコンパイル時に、別ストアのハンドルは `bind` で
+`ForeignStore` として拒否する。予約と重なる変数・配列・従来の Arena は `OutOfBounds`。
+予約領域の外では従来どおりそれらを重ねられる。
+
+```rust
+use stm_workloads::readings::{Context, Reading, Stm, replace};
+fn example<B: stm::Backend>() -> Result<(), stm::Error> {
+    let db = Stm::<B, 7>::with_typed_arena::<2, 1, Reading>(0)?;
+    let x = Reading { id: 1, value: 10 };
+    let call = replace::bind(&db, db.typed_arena()?, x)?;
+    let mut cx = Context::<_, 2, 2>::new();
+    let old = call.run(&mut cx, stm::Policy::max_attempts(3)?).result?;
+    assert_eq!(old, Reading { id: 0, value: 0 });
+    assert_eq!(db.into_values(), [0, 1, 10, 0, 0, 0, 0]);
+    Ok(())
+}
+```
+
+| 取引 | I | regs | K | R | W |
+|---|---:|---:|---:|---:|---:|
+| replace | 8 | 5 | 8 | 2 | 2 |
+| observe | 11 | 8 | 7 | 4 | 0 |
+| revise | 22 | 15 | 21 | 4 | 4 |
+| connect | 14 | 11 | 14 | 4 | 2 |
+| follow | 11 | 8 | 11 | 4 | 1 |
+
+`replace` は各アクセスで1回だけ場所を解決し、宣言順に2セルずつ読む・書く。
+予算6では第1フィールドの書込後に `Budget`、書込容量1では第2フィールドで `WriteFull` となり、
+どちらも予約領域と隣接セルは不変。`observe` は全体の読取とフィールドごとの読取を選べる。
+`read(a[p].value).id` は両セルを読み、`read(a[p].value.id)` は先頭セルだけを読む。
+`revise` は値全体を記録し、その値をフィールドごとに読み直して更新し、最後に全体を返す。
+このため読取は全て保留中の書込で満たせる。表の上限は全分岐と再アクセスを含めて算出した。
+`connect` は root とリンクを書き、`follow` はそれらをたどって次の値を得る。
+
+逐次試験は3方式で取引ごとに100 seed × 1,000要求を実行し、論理モデルから復元した
+全9セル（前後の番兵を含む）を毎回照合する。並行試験は `(1,10)` と `(2,20)` の
+混在を途中の応答で検出し、中止後にも拒否する。`readings-<方式ID>.txt` の7条件では
+7セル、2ワーカー、各1試行、割込み2回まで、各試行の読書き合計は最大8回。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test visibility typed_arena -- --nocapture
+cargo +stable test --locked -p stm-conformance --test sequential extensions::readings
+cargo +stable test --locked -p stm-conformance --test differential reading_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential reading_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+STM_REPLAY="$(grep '^readings-fields ' target/stm-opacity/readings-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```

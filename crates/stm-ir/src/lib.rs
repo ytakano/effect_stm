@@ -7,7 +7,8 @@ pub use values::{
     Arm, Definitions, EnumDef, Record, StructDef, TypeDef, Values, normalized_name, reserved_type,
 };
 mod pool;
-pub use pool::{ExpansionLimits, Level, PoolOperation, PoolPolicy, PoolStep};
+pub use pool::{ExpansionLimits, Level, NodeOperation, NodeStep, PoolPolicy};
+pub use pool::{NodeOperation as PoolOperation, NodeStep as PoolStep};
 
 pub const MAX_INSTRUCTIONS: usize = 256;
 pub const MAX_REGISTERS: usize = 64;
@@ -20,12 +21,39 @@ pub enum Argument {
     Cell,
     Array(u32),
     Arena(u32, u32),
+    /// Length, link count and nominal record ID.
+    TypedArena(u32, u32, usize),
     Pool(u32, u32),
     Scalar,
     Typed(Type),
 }
 
 impl Argument {
+    pub fn node_id(self) -> Option<usize> {
+        match self {
+            Self::TypedArena(_, _, id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Select a complete record or one declared field. No raw offsets are
+    /// accepted in the outer program.
+    pub fn node_type(self, field: Option<u8>, values: &Values) -> Option<Type> {
+        let id = self.node_id()?;
+        values.node_cells(id)?;
+        match field {
+            None => Some(Type::Struct(id)),
+            Some(j) => Some(
+                values
+                    .definitions
+                    .structure(id)?
+                    .fields
+                    .get(usize::from(j))?
+                    .1,
+            ),
+        }
+    }
+
     pub fn value_type(self) -> Option<Type> {
         match self {
             Self::Scalar => Some(Type::U32),
@@ -52,6 +80,8 @@ pub enum Type {
     RefSlot(usize),
     /// Absolute slot storing a scalar in this argument.
     Slot(usize),
+    /// Resolved node value. The optional field ordinal selects a projection.
+    NodeSlot(usize, Option<u8>),
 }
 
 impl Type {
@@ -101,6 +131,8 @@ pub enum Expression {
     Alloc(usize),
     /// Resolve a value (None) or a literal link (Some) through a checked reference.
     Field(usize, Value, Option<u32>),
+    /// Resolve a typed node value through a checked reference.
+    NodeValue(usize, Value, Option<u8>),
     ReadAt(usize),
     SameAt(Location, Location),
     SameSlot(usize, usize),
@@ -147,6 +179,15 @@ pub enum Instruction {
     Yield(Value),
     Write(usize, Value),
     WriteAt(usize, Value),
+    /// One closed block per access. Read results occupy consecutive registers.
+    ReadNode {
+        dst: usize,
+        slot: usize,
+    },
+    WriteNode {
+        slot: usize,
+        value: Value,
+    },
     Free(usize, Value),
     /// Execute the following block only on true. The target is its exclusive end.
     If {
@@ -227,7 +268,7 @@ pub struct VerifiedProgram {
     longest_path: usize,
     effects: Effects,
     policy: PoolPolicy,
-    operations: Vec<Option<PoolOperation>>,
+    operations: Vec<Option<NodeOperation>>,
     expanded_len: usize,
     public_registers: usize,
 }
@@ -245,7 +286,7 @@ impl VerifiedProgram {
     pub fn arguments(&self) -> &[Argument] {
         &self.program.arguments
     }
-    /// Outer instructions. If `pool_operation(pc)` is present, execute that
+    /// Outer instructions. If `node_operation(pc)` is present, execute that
     /// block in place of the instruction at `pc`, charging its steps separately.
     pub fn instructions(&self) -> &[Instruction] {
         &self.program.instructions
@@ -264,6 +305,10 @@ impl VerifiedProgram {
         self.policy
     }
     pub fn pool_operation(&self, pc: usize) -> Option<&PoolOperation> {
+        self.node_operation(pc)
+            .filter(|op| matches!(self.arguments()[op.argument], Argument::Pool(..)))
+    }
+    pub fn node_operation(&self, pc: usize) -> Option<&NodeOperation> {
         self.operations.get(pc)?.as_ref()
     }
     pub fn longest_path(&self) -> usize {
@@ -353,13 +398,38 @@ impl Program {
         }
         let mut cells = 0;
         let mut scalars = 0;
+        let mut typed_region = None;
+        let mut has_pool = false;
         for argument in &self.arguments {
             match argument {
                 Argument::Arena(1.., 1 | 2) => cells += 1,
+                Argument::TypedArena(len @ 1.., links @ (1 | 2), id)
+                    if typed_region.is_none() && !has_pool =>
+                {
+                    let count = values
+                        .node_cells(*id)
+                        .ok_or_else(|| fail(Error::InvalidArgument))?;
+                    typed_region = u64::try_from(count)
+                        .ok()
+                        .and_then(|c| c.checked_add(u64::from(*links)))
+                        .and_then(|stride| stride.checked_mul(u64::from(*len)))
+                        .and_then(|nodes| nodes.checked_add(1));
+                    if typed_region.is_none() {
+                        return Err(fail(Error::InvalidArgument));
+                    }
+                    cells += 1;
+                }
                 Argument::Pool(len @ 1..=0x7fff_ffff, 1 | 2) if policy.valid_for(*len) => {
+                    if typed_region.is_some() {
+                        return Err(fail(Error::InvalidArgument));
+                    }
+                    has_pool = true;
                     cells += 1
                 }
-                Argument::Arena(..) | Argument::Pool(..) | Argument::Array(0) => {
+                Argument::Arena(..)
+                | Argument::TypedArena(..)
+                | Argument::Pool(..)
+                | Argument::Array(0) => {
                     return Err(fail(Error::InvalidArgument));
                 }
                 Argument::Cell | Argument::Array(_) => cells += 1,
@@ -396,6 +466,10 @@ impl Program {
         let mut temporaries = 0;
         // A pool field slot remembers its defining reference for revalidation.
         let mut fields = [None; MAX_REGISTERS];
+        // Typed locations are linear. Nested RHS accesses must finish before
+        // the enclosing write, and helpers and branches cannot consume a
+        // location belonging to an outer scope.
+        let mut pending_slots = Vec::new();
         let mut effects = Effects::default();
         let mut reads = vec![0u32; self.arguments.len()];
         let mut writes = vec![0u32; self.arguments.len()];
@@ -551,7 +625,11 @@ impl Program {
                 }
             };
             let region = |i: usize| match self.arguments.get(i) {
-                Some(Argument::Arena(_, links) | Argument::Pool(_, links)) => Ok(*links),
+                Some(
+                    Argument::Arena(_, links)
+                    | Argument::TypedArena(_, links, _)
+                    | Argument::Pool(_, links),
+                ) => Ok(*links),
                 _ => Err(at(Error::InvalidArgument)),
             };
             let slot_origin = |reg| match ty(Value::Register(reg))? {
@@ -561,7 +639,24 @@ impl Program {
             };
             let location = |loc| match loc {
                 Location::Cell(i) => argument(i, Argument::Cell).map(|_| Type::U32),
-                Location::Slot(reg) => slot_origin(reg).map(|(_, stored)| stored),
+                Location::Slot(reg) => {
+                    let (i, stored) = slot_origin(reg)?;
+                    if self.arguments[i].node_id().is_some() {
+                        return Err(at(Error::TypeMismatch));
+                    }
+                    Ok(stored)
+                }
+            };
+            let mut consume_slot = |i: usize, reg: usize, read: bool| {
+                if self.arguments[i].node_id().is_some() {
+                    let Some((slot, resolved, depth)) = pending_slots.pop() else {
+                        return Err(at(Error::InvalidRegister));
+                    };
+                    if reg != slot || depth != ends.len() || (read && resolved + 1 != pc) {
+                        return Err(at(Error::InvalidRegister));
+                    }
+                }
+                Ok(())
             };
             // An ordinary branch cannot land in the next arm or at the
             // enclosing helper continuation. Only Yield or Return may do so.
@@ -722,6 +817,15 @@ impl Program {
                             effects.may_block = true;
                             Type::Ref(i)
                         }
+                        Expression::NodeValue(i, r, field) => {
+                            self.arguments
+                                .get(i)
+                                .and_then(|arg| arg.node_type(field, &values))
+                                .ok_or_else(|| at(Error::InvalidArgument))?;
+                            expect(r, Type::Ref(i))?;
+                            fields[dst] = Some((pc, r));
+                            Type::NodeSlot(i, field)
+                        }
                         Expression::Field(i, r, link) => {
                             let links = region(i)?;
                             if pool(i).is_ok() {
@@ -732,6 +836,9 @@ impl Program {
                             match link {
                                 Some(j) if j >= links => return Err(at(Error::InvalidArgument)),
                                 Some(_) => Type::RefSlot(i),
+                                None if self.arguments[i].node_id().is_some() => {
+                                    return Err(at(Error::InvalidArgument));
+                                }
                                 None => Type::Slot(i),
                             }
                         }
@@ -749,6 +856,7 @@ impl Program {
                         }
                         Expression::ReadAt(reg) => {
                             let (i, stored) = slot_origin(reg)?;
+                            consume_slot(i, reg, true)?;
                             // A field read must immediately follow its resolution.
                             // A forged reuse could otherwise follow a free.
                             if fields[reg].is_some_and(|(resolved, _)| resolved + 1 != pc) {
@@ -823,11 +931,39 @@ impl Program {
                             }
                         }
                     };
+                    if let Type::NodeSlot(i, _) | Type::RefSlot(i) = result
+                        && self.arguments[i].node_id().is_some()
+                    {
+                        pending_slots.push((dst, pc, ends.len()));
+                    }
                     registers.push(result);
                     path.initialized |= 1 << dst;
                 }
+                Instruction::ReadNode { slot, .. } | Instruction::WriteNode { slot, .. } => {
+                    let Type::NodeSlot(i, field) = ty(Value::Register(slot))? else {
+                        return Err(at(Error::TypeMismatch));
+                    };
+                    let stored = self.arguments[i].node_type(field, &values).unwrap();
+                    let read = matches!(instruction, Instruction::ReadNode { .. });
+                    consume_slot(i, slot, read)?;
+                    expansion = Some(NodeOperation::access(i, stored, read, &values).map_err(at)?);
+                    if let Instruction::WriteNode { value, .. } = instruction {
+                        expect(value, stored)?;
+                    } else if let Instruction::ReadNode { dst, .. } = instruction {
+                        if dst != registers.len() {
+                            return Err(at(Error::InvalidRegister));
+                        }
+                        let width = values.width(stored).unwrap();
+                        if dst + width + temporaries > MAX_REGISTERS {
+                            return Err(at(Error::TooManyRegisters));
+                        }
+                        registers.extend(values.components(stored).unwrap());
+                        path.initialized |= ((1u64 << width) - 1) << dst;
+                    }
+                }
                 Instruction::WriteAt(reg, v) => {
                     let (i, stored) = slot_origin(reg)?;
+                    consume_slot(i, reg, false)?;
                     expect(v, stored)?;
                     if pool(i).is_ok() {
                         expansion = Some(PoolOperation::write(
@@ -950,6 +1086,12 @@ impl Program {
         if arms_seen != values.arms.len() || payloads_seen != values.payloads.len() {
             return Err(fail(Error::InvalidArgument));
         }
+        if let Some((_, pc, _)) = pending_slots.pop() {
+            return Err(VerificationError {
+                pc: Some(pc),
+                reason: Error::InvalidRegister,
+            });
+        }
         if entries[len].is_some() {
             return Err(fail(Error::MissingExit));
         }
@@ -960,6 +1102,7 @@ impl Program {
                     2 + u64::from(len) * (2 + u64::from(links)) + policy.management_cells(len)
                 }
                 Argument::Arena(len, links) => 1 + u64::from(len) * (1 + u64::from(links)),
+                Argument::TypedArena(..) => typed_region.unwrap(),
                 _ => continue,
             };
             // The capped counts cannot exceed the verified instruction count.

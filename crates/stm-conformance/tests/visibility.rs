@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::SystemTime;
 
+#[path = "visibility/typed_arena.rs"]
+mod typed_arena;
+
 #[test]
 fn canonical_spelling_matches_rustc_in_the_host_compiler() {
     stm::stm_module! {

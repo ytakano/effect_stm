@@ -54,3 +54,7 @@ pub use quota_transactions::quota;
 #[path = "integers.rs"]
 mod integer_transactions;
 pub use integer_transactions::integers;
+
+#[path = "readings.rs"]
+mod reading_transactions;
+pub use reading_transactions::readings;

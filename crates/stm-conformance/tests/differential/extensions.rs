@@ -588,3 +588,6 @@ mod quota_cases;
 
 #[path = "integers.rs"]
 mod integer_cases;
+
+#[path = "readings.rs"]
+mod reading_cases;

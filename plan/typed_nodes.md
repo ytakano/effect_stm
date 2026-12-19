@@ -1,8 +1,9 @@
 # 固定長の Arena と Pool に構造体を格納する設計
 
-[Issue #3](https://github.com/ytakano/effect_stm/issues/3) の設計案。N1〜N4 は未実装。
+[Issue #3](https://github.com/ytakano/effect_stm/issues/3) の仕様。N1 の[型付き Arena](../crates/stm-workloads/src/readings.rs)を実装済み。N2〜N4 は未実装。
+[検査と再生の手順](../crates/stm-conformance/README.md#型付き-arena)を参照。
 [DSL 拡張1〜4c](dsl_extensions.md) の演算、場所の解決、上限付き探索、参照と空き管理を引き継ぐ。
-[DSL の値型](dsl_value_types.md) の V1・V2 を前提とし、V3 の列挙型と `match`、V4 の整数拡張を待たずに N1〜N3 を進める。
+[DSL の値型](dsl_value_types.md) の V1・V2 を前提とする。N4 は V4 の整数も使用する。
 
 ## DSL と型の境界
 
@@ -42,7 +43,7 @@ pub transaction replace(a: Arena<2, 1, Reading>, x: Reading) -> Reading {
 
 ## ストアの予約と配置
 
-生成する Rust API の案を示す。`Stm<B, N, P>` の予約型 `P` でストア構築時に領域を1件だけ確保する。
+生成する Rust API を示す。`Stm<B, N, P>` の予約型 `P` でストア構築時に領域を1件だけ確保する。
 以下は別々のストアで、型名は生成モジュールから取り込んだものとする。
 
 ```rust

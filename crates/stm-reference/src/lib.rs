@@ -209,7 +209,10 @@ pub fn run_typed(
             pair,
             (Input::Slot(_), Argument::Cell)
                 | (Input::Array(_), Argument::Array(_))
-                | (Input::Arena(_), Argument::Arena(..))
+                | (
+                    Input::Arena(_),
+                    Argument::Arena(..) | Argument::TypedArena(..)
+                )
                 | (Input::Pool { .. }, Argument::Pool(..))
                 | (Input::Scalar(_), Argument::Scalar)
                 | (Input::I32(_), Argument::Typed(Type::I32))
@@ -271,7 +274,11 @@ fn evaluate(
         _ => unreachable!("verified cell argument"),
     };
     let arena = |i: usize| match (&inputs[i], program.arguments()[i]) {
-        (Input::Arena(base), Argument::Arena(len, links)) => (*base, len, links),
+        (Input::Arena(base), Argument::Arena(len, links)) => (*base, len, links, 1),
+        (Input::Arena(base), Argument::TypedArena(len, links, id)) => {
+            let fields = &program.values().definitions.structure(id).unwrap().fields;
+            (*base, len, links, fields.len())
+        }
         _ => unreachable!("verified arena argument"),
     };
     // Only references use their raw u32 codes. Keep all scalar values typed.
@@ -374,15 +381,53 @@ fn evaluate(
                 ));
                 slots[dst] = base.checked_add(offset).ok_or(Fault::OutOfBounds)?;
             }
-            Instruction::Let(dst, Expression::Field(i, r, link)) => {
-                let (base, _, links) = arena(i);
+            Instruction::Let(
+                dst,
+                expr @ (Expression::Field(i, r, _) | Expression::NodeValue(i, r, _)),
+            ) => {
+                let (base, len, links, fields) = arena(i);
                 let code = word(r);
-                if code == 0 {
+                if code == 0 || code > len {
                     return Err(Fault::OutOfBounds);
                 }
-                let first = base as u128 + 1 + u128::from(code - 1) * (1 + u128::from(links));
-                let field = link.map_or(0, |j| 1 + u128::from(j));
+                let first =
+                    base as u128 + 1 + u128::from(code - 1) * (fields as u128 + u128::from(links));
+                let field = match expr {
+                    Expression::Field(_, _, Some(j)) => fields as u128 + u128::from(j),
+                    Expression::NodeValue(_, _, Some(j)) => u128::from(j),
+                    _ => 0,
+                };
                 slots[dst] = usize::try_from(first + field).map_err(|_| Fault::OutOfBounds)?;
+            }
+            Instruction::ReadNode { dst, slot } => {
+                // Derive the width independently of the generator's expansion.
+                // The dispatch loop already charged the first word.
+                let Type::NodeSlot(i, field) = program.registers()[slot] else {
+                    unreachable!()
+                };
+                let width = if field.is_some() { 1 } else { arena(i).3 };
+                for j in 0..width {
+                    if j != 0 {
+                        budget = budget.checked_sub(1).ok_or(Fault::Budget)?;
+                        store.instruction();
+                    }
+                    let at = slots[slot].checked_add(j).ok_or(Fault::OutOfBounds)?;
+                    registers[dst + j] = Scalar::U32(store.read(at)?);
+                }
+            }
+            Instruction::WriteNode { slot, value } => {
+                if let Value::Record(record) = value {
+                    for &(j, operand) in program.values().records[record].fields.iter() {
+                        if j != 0 {
+                            budget = budget.checked_sub(1).ok_or(Fault::Budget)?;
+                            store.instruction();
+                        }
+                        let at = slots[slot].checked_add(j).ok_or(Fault::OutOfBounds)?;
+                        store.write(at, word(operand))?;
+                    }
+                } else {
+                    store.write(slots[slot], word(value))?;
+                }
             }
             Instruction::Let(dst, Expression::Resolve(i, index)) => {
                 let (Input::Array(base), Argument::Array(len)) =
@@ -406,6 +451,7 @@ fn evaluate(
                     | Expression::Root(_)
                     | Expression::Tail(_)
                     | Expression::Alloc(_)
+                    | Expression::NodeValue(..)
                     | Expression::Field(..) => {
                         unreachable!()
                     }

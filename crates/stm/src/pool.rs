@@ -1,4 +1,4 @@
-//! Fixed-pool layout and initialization. The reservation travels with the store.
+//! Node layout and initialization. The reservation travels with the store.
 
 use crate::Error;
 use core::{marker::PhantomData, ops::Range};
@@ -138,6 +138,49 @@ impl<const L: u32, const D: u32, M: PoolPolicy> Pool<L, D, M> {
 #[doc(hidden)]
 pub trait Reservation: sealed::Layout {
     fn overlaps(&self, start: usize, end: usize) -> bool;
+}
+
+/// A single arena reservation tagged with its generated record type.
+pub struct TypedArena<const L: u32, const D: u32, T> {
+    range: Range<usize>,
+    record: PhantomData<T>,
+}
+
+impl<const L: u32, const D: u32, T> TypedArena<L, D, T> {
+    // Only the generated store constructor can install a reservation. It
+    // supplies the cell count from its module's sealed record definitions.
+    #[doc(hidden)]
+    pub fn reserve(base: usize, capacity: usize, cells: usize) -> Result<Self, Error> {
+        let invalid = Error::OutOfBounds;
+        if L == 0 || !matches!(D, 1 | 2) || cells == 0 {
+            return Err(invalid);
+        }
+        let len = usize::try_from(L).map_err(|_| invalid)?;
+        let stride = cells.checked_add(D as usize).ok_or(invalid)?;
+        let end = len
+            .checked_mul(stride)
+            .and_then(|size| size.checked_add(1))
+            .and_then(|size| base.checked_add(size))
+            .filter(|&end| end <= capacity)
+            .ok_or(invalid)?;
+        Ok(Self {
+            range: base..end,
+            record: PhantomData,
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn base(&self) -> usize {
+        self.range.start
+    }
+}
+
+impl<const L: u32, const D: u32, T> sealed::Layout for TypedArena<L, D, T> {}
+
+impl<const L: u32, const D: u32, T> Reservation for TypedArena<L, D, T> {
+    fn overlaps(&self, start: usize, end: usize) -> bool {
+        start < self.range.end && self.range.start < end
+    }
 }
 
 impl sealed::Layout for () {}

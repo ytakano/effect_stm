@@ -88,6 +88,7 @@ impl Frame<'_> {
             *budget = budget.checked_sub(1).ok_or(Fault::Budget)?;
             store.instruction();
             match step {
+                ReadValue(_) | WriteValue(_) => unreachable!("typed value outside pool"),
                 ListRead(distance) => {
                     head = store.read(at(management + u128::from(search(distance)))?)?;
                 }
