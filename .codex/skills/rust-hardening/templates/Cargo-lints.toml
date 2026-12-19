@@ -1,0 +1,29 @@
+# Optional lint settings. Merge selected entries with the project's existing policy.
+# For a workspace, use [workspace.lints.rust] and [workspace.lints.clippy]
+# at the root. Members can opt in with workspace = true under [lints].
+# Cargo lint settings also affect test targets. Check those before adoption.
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+# For crates that prohibit unsafe code throughout:
+# unsafe_code = "forbid"
+
+[lints.clippy]
+# Review discarded results and conversions that could change values.
+let_underscore_must_use = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+
+# Optional checks for projects with stricter panic or arithmetic policies.
+# These can flag operations with locally proven preconditions.
+# unwrap_used = "deny"
+# expect_used = "deny"
+# panic = "deny"
+# unreachable = "deny"
+# todo = "deny"
+# unimplemented = "deny"
+# indexing_slicing = "deny"
+# string_slice = "deny"
+# arithmetic_side_effects = "deny"
