@@ -1,0 +1,148 @@
+use stm_ir::{
+    Argument::{Cell, Scalar as ScalarArg},
+    Error,
+    Expression::*,
+    Instruction::{self, *},
+    Program, Type,
+    Value::*,
+};
+
+const ZERO: stm_ir::Value = Constant(0);
+const FLAG: Instruction = Let(0, Less(ZERO, Constant(1)));
+fn branch(end: usize) -> Instruction {
+    If {
+        condition: Register(0),
+        end,
+    }
+}
+
+fn reject(instructions: Vec<Instruction>, expected: Error) {
+    let program = Program {
+        arguments: vec![Cell, ScalarArg],
+        instructions,
+    };
+    assert_eq!(program.verify().unwrap_err().reason, expected);
+}
+
+#[test]
+fn invalid_operands_are_rejected_before_indexing_or_shifting() {
+    for op in [
+        Let(0, Read(usize::MAX)),
+        Let(0, SameSlot(0, 1)),
+        Write(1, ZERO),
+        Write(usize::MAX, ZERO),
+        Return(Scalar(0)),
+        Abort(Scalar(2)),
+    ] {
+        reject(vec![op, Retry], Error::InvalidArgument);
+    }
+    for op in [
+        Let(1, Copy(ZERO)),
+        Return(Register(usize::MAX)),
+        Let(0, Copy(Register(0))),
+    ] {
+        reject(vec![op, Retry], Error::InvalidRegister);
+    }
+    reject(vec![FLAG, FLAG, Retry], Error::InvalidRegister);
+    for op in [
+        Return(Register(0)),
+        Write(0, Register(0)),
+        Abort(Register(0)),
+        Let(1, CheckedSub(Register(0), ZERO)),
+        If {
+            condition: ZERO,
+            end: 3,
+        },
+    ] {
+        reject(vec![FLAG, op, Retry, Retry], Error::TypeMismatch);
+    }
+}
+
+#[test]
+fn branches_are_nested_reachable_and_terminated() {
+    reject(vec![], Error::MissingExit);
+    reject(
+        vec![FLAG, branch(3), Retry, Write(0, ZERO)],
+        Error::MissingExit,
+    );
+    reject(
+        vec![FLAG, branch(4), Retry, Retry, Retry],
+        Error::Unreachable,
+    );
+    for end in [0, 1, 2, 4, usize::MAX] {
+        reject(vec![FLAG, branch(end), Retry, Retry], Error::InvalidBranch);
+    }
+    reject(
+        vec![FLAG, branch(4), branch(5), Retry, Retry, Retry],
+        Error::InvalidBranch,
+    );
+    reject(
+        vec![FLAG, branch(3), Let(1, Read(0)), Return(Register(1))],
+        Error::Uninitialized,
+    );
+}
+
+#[test]
+fn joins_keep_only_definite_registers_and_longest_incoming_path() {
+    let p = Program {
+        arguments: vec![Cell, ScalarArg, Cell],
+        instructions: vec![
+            FLAG,
+            branch(5),
+            branch(5),
+            Write(2, ZERO),
+            Write(2, Scalar(1)),
+            branch(9),
+            Let(1, Read(2)),
+            Write(0, Register(1)),
+            Abort(ZERO),
+            Let(2, Read(0)),
+            Return(Register(2)),
+        ],
+    }
+    .verify()
+    .unwrap();
+    assert_eq!(p.longest_path(), 9);
+    assert_eq!(p.registers(), &[Type::Bool, Type::U32, Type::U32]);
+    assert_eq!((p.effects().reads, p.effects().writes), (5, 5));
+    assert!(p.effects().may_abort);
+    assert!(!p.effects().may_block);
+}
+
+#[test]
+fn verifier_checks_each_limit_independently() {
+    for (kind, max, reason) in [
+        (Cell, 32, Error::TooManyCells),
+        (ScalarArg, 16, Error::TooManyScalars),
+    ] {
+        let program = |n| Program {
+            arguments: vec![kind; n],
+            instructions: vec![Retry],
+        };
+        program(max).verify().unwrap();
+        assert_eq!(program(max + 1).verify().unwrap_err().reason, reason);
+    }
+    let registers = |n| Program {
+        arguments: vec![],
+        instructions: (0..n)
+            .map(|i| Let(i, Copy(ZERO)))
+            .chain([Return(Register(n - 1))])
+            .collect(),
+    };
+    assert_eq!(registers(64).verify().unwrap().registers().len(), 64);
+    assert_eq!(
+        registers(65).verify().unwrap_err().reason,
+        Error::TooManyRegisters
+    );
+    let writes = |n| Program {
+        arguments: vec![Cell],
+        instructions: std::iter::repeat_n(Write(0, ZERO), n)
+            .chain([Retry])
+            .collect(),
+    };
+    assert_eq!(writes(255).verify().unwrap().longest_path(), 256);
+    assert_eq!(
+        writes(256).verify().unwrap_err().reason,
+        Error::TooManyInstructions
+    );
+}

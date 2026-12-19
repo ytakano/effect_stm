@@ -1,0 +1,95 @@
+//! Version 1 fingerprint for matching generated code to its normalized program.
+//! FNV-1a-64 is only an identity check for accidental changes. It provides no
+//! authentication. Indices fit in one byte after verification (including PC 255).
+use crate::{Argument, Expression, Instruction, Value, VerifiedProgram};
+
+struct Fingerprint(u64);
+
+impl Fingerprint {
+    fn byte(&mut self, byte: u8) {
+        self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+    }
+
+    fn value(&mut self, value: Value) {
+        match value {
+            Value::Constant(n) => {
+                self.byte(0);
+                for byte in n.to_le_bytes() {
+                    self.byte(byte);
+                }
+            }
+            Value::Scalar(i) => {
+                self.byte(1);
+                self.byte(i as u8);
+            }
+            Value::Register(i) => {
+                self.byte(2);
+                self.byte(i as u8);
+            }
+        }
+    }
+
+    fn pair(&mut self, tag: u8, a: Value, b: Value) {
+        self.byte(tag);
+        self.value(a);
+        self.value(b);
+    }
+}
+
+impl VerifiedProgram {
+    pub fn program_hash(&self) -> u64 {
+        let mut hash = Fingerprint(0xcbf29ce484222325);
+        hash.byte(1);
+        hash.byte(self.arguments().len() as u8);
+        for arg in self.arguments() {
+            hash.byte(match arg {
+                Argument::Cell => 0,
+                Argument::Scalar => 1,
+            });
+        }
+        // Destinations and result types are determined by the instruction stream.
+        for &op in self.instructions() {
+            match op {
+                Instruction::Let(_, expr) => match expr {
+                    Expression::Copy(v) => {
+                        hash.byte(0);
+                        hash.value(v);
+                    }
+                    Expression::Read(i) => {
+                        hash.byte(1);
+                        hash.byte(i as u8);
+                    }
+                    Expression::SameSlot(a, b) => {
+                        hash.byte(2);
+                        hash.byte(a as u8);
+                        hash.byte(b as u8);
+                    }
+                    Expression::CheckedAdd(a, b) => hash.pair(3, a, b),
+                    Expression::CheckedSub(a, b) => hash.pair(4, a, b),
+                    Expression::Less(a, b) => hash.pair(5, a, b),
+                    Expression::Equal(a, b) => hash.pair(6, a, b),
+                },
+                Instruction::Write(i, v) => {
+                    hash.byte(7);
+                    hash.byte(i as u8);
+                    hash.value(v);
+                }
+                Instruction::If { condition, end } => {
+                    hash.byte(8);
+                    hash.value(condition);
+                    hash.byte(end as u8);
+                }
+                Instruction::Return(v) => {
+                    hash.byte(9);
+                    hash.value(v);
+                }
+                Instruction::Abort(v) => {
+                    hash.byte(10);
+                    hash.value(v);
+                }
+                Instruction::Retry => hash.byte(11),
+            }
+        }
+        hash.0
+    }
+}
