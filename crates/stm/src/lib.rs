@@ -8,7 +8,9 @@ use core::ops::ControlFlow;
 mod pool;
 #[doc(hidden)]
 pub use pool::PoolKind;
-pub use pool::{Bitmap, FreeList, HierarchicalBitmap, Pool, PoolPolicy, Reservation};
+pub use pool::{
+    Bitmap, FreeList, HierarchicalBitmap, Pool, PoolPolicy, Reservation, WorkerFreeList,
+};
 
 pub use stm_spi::{self as spi, Attempt, Backend, ConflictReason, Counters, Fault};
 
@@ -65,7 +67,8 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// All other handles must be disjoint from the reservation. `bind` infers the
 /// reservation type from the store and verifies ownership. For a pool
 /// transaction, use `Bounds::<M>` for the chosen policy. The features
-/// `free-list`, `bitmap` and `hierarchical-bitmap` select generated implementations.
+/// `free-list`, `bitmap`, `hierarchical-bitmap` and `worker-free-list` select
+/// generated implementations.
 /// With no explicit selection, all policies are generated. Only selected
 /// policies get a specialized `run` and `Bounds`. Marker types remain
 /// available regardless of feature selection. Pool transactions also
@@ -74,6 +77,13 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// same package in your dependency graph can therefore change the selected
 /// set. Enable every policy you use explicitly and prefer `Bounds::<M>`
 /// even when building with only one policy.
+///
+/// For [`WorkerFreeList<S>`](WorkerFreeList), generated code defaults to
+/// `S = min(L, 4)` per pool shape. To fix the count for the whole module,
+/// place e.g. `#[worker_lists(3)]` immediately before `pub mod` inside
+/// `stm_module!`. This requires every pool to have at least three nodes.
+/// Bind the logical worker number once. Retries search the lists anew
+/// starting at `worker_id % S`. A freed node returns to its original list.
 ///
 /// Private `fn` definitions use the same argument and result types. Calls
 /// evaluate arguments once from left to right and inline the helper body.

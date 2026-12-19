@@ -15,7 +15,7 @@ fn run<B: Backend, const L: usize, const N: usize>(
         } else {
             Request::Put(0)
         };
-        let expected = model.apply(request);
+        let expected = model.apply_for(worker, request);
         let actual = execute(worker, insert);
         assert_eq!(
             actual,

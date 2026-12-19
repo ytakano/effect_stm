@@ -712,3 +712,120 @@ fn bitmap_steps_are_bounded_and_cannot_be_forged() {
         7
     );
 }
+
+#[test]
+fn g01_worker_lists_validate_every_shape_and_bill_the_scan_join() {
+    use stm_ir::{Argument::Pool, ExpansionLimits, PoolPolicy::WorkerFreeList, PoolStep::*};
+
+    let build = |len, s| {
+        Program {
+            arguments: vec![Pool(len, 1)],
+            instructions: vec![Let(0, Alloc(0)), Return(ZERO)],
+        }
+        .verify_for(WorkerFreeList(s))
+    };
+    for s in [0, 0x8000_0000, u32::MAX] {
+        let e = Program {
+            arguments: vec![],
+            instructions: vec![Return(ZERO)],
+        }
+        .verify_for(WorkerFreeList(s))
+        .unwrap_err();
+        assert_eq!((e.pc, e.reason), (None, Error::InvalidArgument));
+    }
+    for s in [0, 8, u32::MAX] {
+        let policy = WorkerFreeList(s);
+        let args = [Pool(7, 1)];
+        for op in [Let(0, Alloc(0)), Free(0, ZERO)] {
+            assert_eq!(
+                ExpansionLimits::default().charge(&args, policy, op),
+                Err(Error::InvalidArgument)
+            );
+        }
+        let e = Program {
+            arguments: vec![Pool(10, 1), Pool(7, 1)],
+            instructions: vec![Return(ZERO)],
+        }
+        .verify_for(policy)
+        .unwrap_err();
+        assert_eq!((e.pc, e.reason), (None, Error::InvalidArgument));
+    }
+    for bad in [
+        Let(0, Read(0)),
+        Write(0, ZERO),
+        Let(0, Resolve(0, ZERO)),
+        Let(0, Alloc(usize::MAX)),
+    ] {
+        let e = Program {
+            arguments: vec![Pool(7, 1)],
+            instructions: vec![bad, Retry],
+        }
+        .verify_for(WorkerFreeList(3))
+        .unwrap_err();
+        assert_eq!(e.reason, Error::InvalidArgument);
+    }
+    let e = Program {
+        arguments: vec![Pool(7, 1)],
+        instructions: vec![Let(0, Alloc(0)), Return(Register(1))],
+    }
+    .verify_for(WorkerFreeList(3))
+    .unwrap_err();
+    assert_eq!(e.reason, Error::InvalidRegister);
+    let program = build(7, 3).unwrap();
+    assert_eq!(program.pool_policy().management_cells(7), 3);
+    assert_eq!(
+        program.pool_operation(0).unwrap().steps,
+        [
+            ListRead(0),
+            ListCheck(0),
+            ListRead(1),
+            ListCheck(1),
+            ListRead(2),
+            ListCheck(2),
+            ReadState,
+            RequireFree,
+            ReadNext,
+            CheckNext,
+            PopHead,
+            AdvanceGeneration,
+            MarkUsed,
+            Clear(0),
+            Clear(1)
+        ]
+    );
+    assert_eq!(
+        (
+            program.expanded_len(),
+            program.longest_path(),
+            program.registers().len()
+        ),
+        (16, 16, 7)
+    );
+    assert_eq!(
+        (
+            program.effects().read_bound(),
+            program.effects().write_bound()
+        ),
+        (5, 4)
+    );
+    assert_eq!(build(60, 60).unwrap().registers().len(), 64);
+    for (s, reason) in [
+        (61, Error::TooManyRegisters),
+        (0x7fff_ffff, Error::TooManyInstructions),
+    ] {
+        let e = build(0x7fff_ffff, s).unwrap_err();
+        assert_eq!((e.pc, e.reason), (Some(0), reason));
+    }
+    // The policy and split count must distinguish even programs without a scan.
+    let hash = |policy| {
+        Program {
+            arguments: vec![Pool(0x7fff_ffff, 1)],
+            instructions: vec![Return(ZERO)],
+        }
+        .verify_for(policy)
+        .unwrap()
+        .program_hash()
+    };
+    assert_ne!(hash(WorkerFreeList(1)), hash(stm_ir::PoolPolicy::FreeList));
+    assert_ne!(hash(WorkerFreeList(3)), hash(WorkerFreeList(0x7fff_ff03)));
+}

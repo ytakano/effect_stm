@@ -94,6 +94,7 @@ macro_rules! last_bit {
         #[test]
         fn $tx() {
             first_bit!($tx,$l,$n,FreeList,3,&[0]);
+            first_bit!($tx,$l,$n,stm::WorkerFreeList<4>,3,&[0]);
             first_bit!($tx,$l,$n,Bitmap,2,&[0]);
             first_bit!($tx,$l,$n,HierarchicalBitmap,$short,$reads);
             let first = 2 + 3 * $l;
@@ -123,7 +124,7 @@ macro_rules! last_bit {
                         Scheme::Hierarchy if result.is_err() => route(&trace, first, &top_down[..1], &[]),
                         Scheme::Hierarchy if insert == 0 => route(&trace, first, path, path),
                         Scheme::Hierarchy => route(&trace, first, &top_down, path),
-                        Scheme::List => (),
+                        Scheme::List | Scheme::Workers(_) => (),
                     }
                 }
             });

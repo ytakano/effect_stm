@@ -19,6 +19,7 @@ pub enum PoolKind {
     FreeList,
     Bitmap,
     HierarchicalBitmap,
+    WorkerFreeList(u32),
 }
 
 /// One shared head. Free nodes store the next one-based number in link zero.
@@ -28,6 +29,15 @@ impl sealed::Sealed for FreeList {}
 
 impl PoolPolicy for FreeList {
     const KIND: PoolKind = PoolKind::FreeList;
+}
+
+/// Partition nodes among `S` lists by zero-based index modulo `S`.
+/// Search starts at the logical worker's list and wraps around once.
+/// Initialization requires `1 <= S <= L`.
+pub struct WorkerFreeList<const S: u32>;
+impl<const S: u32> sealed::Sealed for WorkerFreeList<S> {}
+impl<const S: u32> PoolPolicy for WorkerFreeList<S> {
+    const KIND: PoolKind = PoolKind::WorkerFreeList(S);
 }
 
 /// Scan up to one word for every 32 nodes, lowest node number first.
@@ -69,6 +79,12 @@ impl<const L: u32, const D: u32, M: PoolPolicy> Pool<L, D, M> {
         let nodes = len.checked_mul(stride).ok_or(invalid)?;
         let cells = match M::KIND {
             PoolKind::FreeList => 1,
+            PoolKind::WorkerFreeList(s) => {
+                if s == 0 || s > L {
+                    return Err(invalid);
+                }
+                s as usize // L fits usize.
+            }
             PoolKind::Bitmap | PoolKind::HierarchicalBitmap => {
                 levels(len, matches!(M::KIND, PoolKind::HierarchicalBitmap))
                     .try_fold(0usize, |sum, (_, words)| sum.checked_add(words))
@@ -96,11 +112,14 @@ impl<const L: u32, const D: u32, M: PoolPolicy> Pool<L, D, M> {
                     remaining = rest;
                 }
             }
-            PoolKind::FreeList => {
-                management[0] = 1;
-                for (index, node) in data.chunks_exact_mut(stride).take(len - 1).enumerate() {
-                    // The checked node count fits in 31 bits.
-                    node[2] = index as u32 + 2;
+            PoolKind::FreeList | PoolKind::WorkerFreeList(_) => {
+                for (index, head) in management.iter_mut().enumerate() {
+                    *head = index as u32 + 1;
+                }
+                // The last S nodes terminate their respective lists. All
+                // earlier nodes link to a number no greater than L.
+                for (index, node) in data.chunks_exact_mut(stride).take(len - cells).enumerate() {
+                    node[2] = (index + cells + 1) as u32;
                 }
             }
         }

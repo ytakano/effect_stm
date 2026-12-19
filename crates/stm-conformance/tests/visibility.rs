@@ -618,7 +618,7 @@ fn main() {}"#,
 }
 
 #[test]
-fn isolated_bitmap_policies_and_diagnostic_locations() {
+fn isolated_pool_policies_and_diagnostic_locations() {
     let package = Package::new();
     let path = package.0.join("Cargo.toml");
     let manifest = fs::read_to_string(&path).unwrap();
@@ -660,10 +660,20 @@ fn main() {}"#;
 }
 fn main() {}"#;
     let limit = (":4:19:", "too many instructions (limit 256) for Bitmap");
+    let many_lists = large.replace("pub mod m", "#[worker_lists(2147483647)] pub mod m");
+    let scan_limit = (
+        ":4:19:",
+        "too many instructions (limit 256) for WorkerFreeList(2147483647)",
+    );
     for (feature, selected, disabled) in [
         ("free-list", "FreeList", "Bitmap"),
         ("hierarchical-bitmap", "HierarchicalBitmap", "FreeList"),
-        ("bitmap", "Bitmap", "HierarchicalBitmap"),
+        ("bitmap", "Bitmap", "WorkerFreeList<4>"),
+        (
+            "worker-free-list",
+            "WorkerFreeList<4>",
+            "HierarchicalBitmap",
+        ),
     ] {
         let features = format!(r#"["macros","{feature}"]"#);
         fs::write(&path, manifest.replace(r#"["macros"]"#, &features)).unwrap();
@@ -676,13 +686,128 @@ fn main() {}"#;
         let expected = (feature == "bitmap").then_some(limit);
         package.check_source("large", large, expected);
         package.check_source("unused", unused, expected);
+        package.check_source(
+            "many_lists",
+            &many_lists,
+            if feature == "worker-free-list" {
+                Some(scan_limit)
+            } else {
+                expected
+            },
+        );
+        if feature == "worker-free-list" {
+            let fixed = source.replace("pub mod m", "#[worker_lists(3)] pub mod m");
+            package.check_source(
+                "three_lists",
+                &fixed.replace("POLICY", "WorkerFreeList<3>"),
+                None,
+            );
+            package.check_source(
+                "wrong_split",
+                &fixed.replace("POLICY", selected),
+                Some(("E0599", "run")),
+            );
+        }
     }
     fs::write(&path, &manifest).unwrap();
     package.check_source("unused_all", unused, Some(limit));
+    for (count, location, message) in [
+        (0, ":2:20:", "expected worker list count in 1..=2147483647"),
+        (65, ":3:21:", "expected 1..=64 lists for WorkerFreeList(65)"),
+        (
+            61,
+            ":4:19:",
+            "too many registers (limit 64) for WorkerFreeList(61)",
+        ),
+    ] {
+        let fixture = unused
+            .replace("pub mod m", &format!("#[worker_lists({count})] pub mod m"))
+            .replace("2147483647,1", "64,1");
+        package.check_source("worker_unused", &fixture, Some((location, message)));
+    }
     // With multiple specializations there is no unqualified bound.
     package.check_source(
         "ambiguous",
         &source.replace("POLICY", "Bitmap"),
         Some(("E0425", "K")),
+    );
+}
+
+#[test]
+fn worker_only_build_runs_an_explicit_non_power_of_two_split() {
+    let package = Package::new();
+    let path = package.0.join("Cargo.toml");
+    let backends = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stm-backends");
+    let mut manifest = fs::read_to_string(&path)
+        .unwrap()
+        .replace(r#"["macros"]"#, r#"["macros","worker-free-list"]"#);
+    manifest.push_str(&format!(
+        "stm-backends = {{ path = {backends:?}, features = [\"global-try\"] }}\n"
+    ));
+    fs::write(&path, manifest).unwrap();
+
+    // Reuse the existing workload verbatim under a different specialization.
+    let mut source = include_str!("../../stm-workloads/src/words.rs").replacen(
+        "stm::stm_module! {",
+        "renamed::stm_module! { #[worker_lists(3)]",
+        1,
+    );
+    let dsl = syn::parse_str::<syn::Macro>(&source).unwrap();
+    let module =
+        stm_compiler::compile_for(dsl.tokens, stm_ir::PoolPolicy::WorkerFreeList(3)).unwrap();
+    let hash = module.transactions[0].program.program_hash();
+    source.push_str(&format!("const HASH: u64 = {hash};\n"));
+    source.push_str(
+        r#"
+fn main() {
+    use renamed::{Policy, WorkerFreeList};
+    use stm_backends::GlobalLock;
+    use words::{Stm, Context, change31};
+    type M = WorkerFreeList<3>;
+    assert_eq!(change31::Bounds::<M>::PROGRAM_HASH, HASH);
+    let db = Stm::<GlobalLock,98>::with_pool::<31,1,M>(0).unwrap();
+    let mut cx = Context::<GlobalLock,32,16>::new();
+    let mut change = |worker, insert| {
+        let p = db.pool_for_worker(worker).unwrap();
+        let call = change31::bind(&db,p,insert).unwrap();
+        assert_eq!(call.run(&mut cx,Policy::max_attempts(1).unwrap()).result,Ok(insert));
+    };
+    // Worker 2^32 prefers list 1, despite its zero low word. usize::MAX
+    // prefers list 0 on both 32-bit and 64-bit targets.
+    change(1usize.checked_shl(32).unwrap_or(1), 1);
+    change(usize::MAX, 1);
+    // Consume nodes 3,6,...,30, wrap and take 4 from list 0. Return 4
+    // and 30 from workers that do not prefer the nodes' original lists.
+    for _ in 0..11 { change(2, 1); }
+    change(1,0);
+    change(0,0);
+    let cells = db.into_values();
+    assert_eq!(cells[0], 32+27);
+    assert_eq!(&cells[95..], &[4,5,30]);
+    let node = |n: usize| &cells[2+(n-1)*3..2+n*3];
+    assert_eq!(node(1), &[3,0,32+2]);
+    assert_eq!(node(2), &[3,0,0]);
+    assert_eq!(node(4), &[2,0,7]);
+    assert_eq!(node(30), &[2,0,0]);
+}
+"#,
+    );
+    fs::write(package.0.join("src/bin/three.rs"), source).unwrap();
+    let out = Command::new(env!("CARGO"))
+        .current_dir(&package.0)
+        .args([
+            "run",
+            "--offline",
+            "--target-dir",
+            "target",
+            "--bin",
+            "three",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }

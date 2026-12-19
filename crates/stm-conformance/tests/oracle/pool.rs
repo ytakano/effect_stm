@@ -8,6 +8,7 @@ pub enum Scheme {
     List,
     Bitmap,
     Hierarchy,
+    Workers(usize),
 }
 
 // The only link between the model and the public policy marker types.
@@ -25,6 +26,14 @@ impl Strategy for stm::HierarchicalBitmap {
     const SCHEME: Scheme = Scheme::Hierarchy;
 }
 
+impl<const S: u32> Strategy for stm::WorkerFreeList<S> {
+    const SCHEME: Scheme = Scheme::Workers(S as usize);
+}
+
+pub const fn splits(nodes: u32) -> u32 {
+    if nodes < 4 { nodes } else { 4 }
+}
+
 // Use a concrete marker at the generated call site. No transaction makes
 // a runtime policy decision.
 macro_rules! for_managers {
@@ -39,6 +48,10 @@ macro_rules! for_managers {
         }
         {
             type $m = stm::HierarchicalBitmap;
+            $body
+        }
+        {
+            type $m = stm::WorkerFreeList<{ $crate::pool_oracle::splits($len) }>;
             $body
         }
     }};
@@ -59,6 +72,9 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
     const BITS: u32 = L.ilog2() + 1;
 
     pub fn new(scheme: Scheme) -> Self {
+        if let Scheme::Workers(n) = scheme {
+            assert!((1..=L).contains(&n));
+        }
         Self {
             scheme,
             free: (0..L).collect(),
@@ -68,16 +84,37 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
         }
     }
 
+    fn partitions(&self) -> usize {
+        match self.scheme {
+            Scheme::Workers(n) => n,
+            Scheme::List => 1,
+            _ => unreachable!(),
+        }
+    }
+
     pub fn code(&self, i: usize) -> u32 {
         (self.generation[i] << Self::BITS) + i as u32 + 1
     }
 
-    pub fn allocate(&mut self) -> Result<usize, Error> {
-        let &id = self.free.front().ok_or(Error::WouldBlock)?;
+    pub fn allocate(&mut self, worker: usize) -> Result<usize, Error> {
+        // Keep one interleaved order, independent of the actual heads.
+        // The first minimum wins ties, preserving the release order within
+        // each partition. Rank by circular distance from the requested one.
+        let position = match self.scheme {
+            Scheme::Workers(n) => self
+                .free
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &i)| (i % n + n - worker % n) % n)
+                .map(|(pos, _)| pos)
+                .ok_or(Error::WouldBlock)?,
+            _ => 0,
+        };
+        let &id = self.free.get(position).ok_or(Error::WouldBlock)?;
         if self.generation[id] == u32::MAX >> Self::BITS {
             return Err(Error::GenerationExhausted);
         }
-        self.free.pop_front();
+        assert_eq!(self.free.remove(position), Some(id));
         self.generation[id] += 1;
         self.values[id] = 0;
         self.links[id] = [0; D];
@@ -87,7 +124,7 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
     pub fn release(&mut self, id: usize) {
         assert!(!self.free.contains(&id));
         match self.scheme {
-            Scheme::List => self.free.push_front(id),
+            Scheme::List | Scheme::Workers(_) => self.free.push_front(id),
             // Both bitmap policies allocate the smallest available index.
             Scheme::Bitmap | Scheme::Hierarchy => {
                 let at = self.free.partition_point(|&i| i < id);
@@ -112,10 +149,11 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
             nodes[2 + i * Self::STRIDE] -= 1;
         }
         match self.scheme {
-            Scheme::List => {
+            Scheme::List | Scheme::Workers(_) => {
+                let n = self.partitions();
                 for &i in self.free.iter().rev() {
-                    nodes[2 + i * Self::STRIDE + 2] = words[0];
-                    words[0] = (i + 1) as u32;
+                    nodes[2 + i * Self::STRIDE + 2] = words[i % n];
+                    words[i % n] = (i + 1) as u32;
                 }
             }
             Scheme::Bitmap | Scheme::Hierarchy => {
@@ -175,12 +213,16 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
             assert_eq!(pool[2 + i * Self::STRIDE] % 2, 0);
         };
         match self.scheme {
-            Scheme::List => {
-                let mut id = words[0] as usize;
-                while id != 0 {
-                    assert!(id <= L);
-                    visit_free(id - 1);
-                    id = pool[2 + (id - 1) * Self::STRIDE + 2] as usize;
+            Scheme::List | Scheme::Workers(_) => {
+                let n = self.partitions();
+                for (list, &head) in words[..n].iter().enumerate() {
+                    let mut id = head as usize;
+                    while id != 0 {
+                        assert!(id <= L);
+                        assert_eq!((id - 1) % n, list, "misplaced free node {id}");
+                        visit_free(id - 1);
+                        id = pool[2 + (id - 1) * Self::STRIDE + 2] as usize;
+                    }
                 }
             }
             Scheme::Bitmap | Scheme::Hierarchy => {
@@ -253,10 +295,14 @@ impl<const L: usize> Stack<L> {
     }
 
     pub fn apply(&mut self, request: Request) -> Result<u32, Error> {
+        self.apply_for(0, request)
+    }
+
+    pub fn apply_for(&mut self, worker: usize, request: Request) -> Result<u32, Error> {
         match request {
             Request::Put(value) => {
                 let head = self.head();
-                let id = self.nodes.allocate()?;
+                let id = self.nodes.allocate(worker)?;
                 self.nodes.links[id][0] = head;
                 self.nodes.values[id] = value;
                 self.order.push(id);
@@ -282,8 +328,8 @@ impl<const L: usize> Stack<L> {
                     7 => Err(Error::WouldBlock),
                     _ => {
                         let mut updated = self.clone();
-                        updated.apply(Request::Take)?;
-                        updated.apply(Request::Put(0))?;
+                        updated.apply_for(worker, Request::Take)?;
+                        updated.apply_for(worker, Request::Put(0))?;
                         *self = updated;
                         Ok(0)
                     }

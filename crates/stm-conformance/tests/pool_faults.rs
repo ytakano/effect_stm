@@ -463,3 +463,65 @@ fn read_and_write_capacity_boundaries_in_the_last_words() {
     small_bitmap_logs::<Tl2>();
     small_bitmap_logs::<Norec>();
 }
+
+fn circular_scan<B: Backend>() {
+    use stm::WorkerFreeList;
+    type Lists = WorkerFreeList<4>;
+    let mut model = Stack::<4>::new(Lists::SCHEME);
+    for x in 1..=3 {
+        model.apply_for(3, Request::Put(x)).unwrap();
+    }
+    let initial = model.cells::<18>(0);
+    assert_eq!(&initial[14..], &[0, 0, 3, 0]);
+    let db = from_snapshot(initial, || {
+        pools::Stm::<Fixture<Inspect<B>>, 18>::with_pool::<4, 1, Lists>(0).unwrap()
+    });
+    let policy = Policy::max_attempts(3).unwrap();
+    let put = |worker| pools::put4::bind(&db, db.pool_for_worker(worker).unwrap(), 41).unwrap();
+    let take = || pools::take4::bind(&db, db.pool_for_worker(1).unwrap()).unwrap();
+    let mut small = pools::Context::<_, 3, 5>::new();
+    let mut four = pools::Context::<_, 18, 4>::new();
+    let mut normal = pools::Context::<_, 18, 5>::new();
+    // The same small log fails either during the scan or after allocation.
+    for worker in [usize::MAX, 2] {
+        assert_eq!(
+            put(worker).run(&mut small, policy),
+            once(Err(Error::ReadFull))
+        );
+        assert_eq!(Inspect::<B>::snapshot(), initial);
+    }
+    assert_eq!(put(3).run(&mut four, policy), once(Err(Error::WriteFull)));
+    assert_eq!(Inspect::<B>::snapshot(), initial);
+    assert_eq!(
+        take().run(&mut four, policy),
+        once(model.apply_for(1, Request::Take))
+    );
+    assert_eq!(Inspect::<B>::snapshot(), model.cells::<18>(0));
+    for _ in 0..2 {
+        assert_eq!(
+            put(3).run(&mut normal, policy),
+            once(model.apply_for(3, Request::Put(41)))
+        );
+    }
+    let full = model.cells::<18>(0);
+    assert_eq!(put(3).run(&mut small, policy), once(Err(Error::ReadFull)));
+    assert_eq!(
+        put(3).run(&mut normal, policy),
+        once(Err(Error::WouldBlock))
+    );
+    assert_eq!(db.into_values(), full);
+
+    let db = from_snapshot(FULL, || {
+        pools::Stm::<Fixture<Inspect<B>>, 6>::with_pool::<1, 1, WorkerFreeList<1>>(0).unwrap()
+    });
+    let peek = pools::peek::bind(&db, db.pool_for_worker(99).unwrap()).unwrap();
+    assert_eq!(peek.run(&mut small, policy), once(Ok(37)));
+    assert_eq!(db.into_values(), FULL);
+}
+
+#[test]
+fn circular_scans_preserve_the_failure_reason_and_reuse_logs() {
+    circular_scan::<GlobalLock>();
+    circular_scan::<Tl2>();
+    circular_scan::<Norec>();
+}

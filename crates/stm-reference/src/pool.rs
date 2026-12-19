@@ -1,11 +1,13 @@
 //! Sequential semantics for the internal pool instructions. Use wide integer
 //! arithmetic for layout, generation and reference encoding.
 use crate::{Input, Store};
-use stm_ir::{Expression, Instruction, Level, PoolOperation, PoolStep::*, Value};
+use stm_ir::{Expression, Instruction, Level, PoolOperation, PoolPolicy, PoolStep::*, Value};
 use stm_spi::Fault;
 
 pub(super) struct Frame<'a> {
     pub base: usize,
+    pub worker: usize,
+    pub policy: PoolPolicy,
     pub len: u32,
     pub links: u32,
     pub registers: &'a mut [u32],
@@ -41,6 +43,26 @@ impl Frame<'_> {
             at(first + stride * u128::from(index) + u128::from(offset))
         };
         let radix = (self.len + 1).next_power_of_two();
+        let lists = match self.policy {
+            PoolPolicy::WorkerFreeList(s) => s,
+            _ => 1,
+        };
+        let search = |distance: u32| {
+            let start = (self.worker as u128 % u128::from(lists)) as u32;
+            if distance < lists - start {
+                start + distance
+            } else {
+                distance - (lists - start)
+            }
+        };
+        let list_slot = |node: u32| {
+            let index = node.checked_sub(1).ok_or(Fault::InvalidRef)?;
+            at(management + u128::from(index % lists))
+        };
+        let valid_link = |node: u32, link: u32| {
+            link == 0
+                || (link <= self.len && link != node && link.abs_diff(node).is_multiple_of(lists))
+        };
         let allocating = matches!(op, Instruction::Let(_, Expression::Alloc(_)));
         let mut selected = None;
         // The 31-bit maximum node count needs at most seven 5-bit levels.
@@ -72,6 +94,21 @@ impl Frame<'_> {
             *budget = budget.checked_sub(1).ok_or(Fault::Budget)?;
             store.instruction();
             match step {
+                ListRead(distance) => {
+                    head = store.read(at(management + u128::from(search(distance)))?)?;
+                }
+                ListCheck(distance) => {
+                    if head != 0 {
+                        if head > self.len || (head - 1) % lists != search(distance) {
+                            return Err(Fault::InvalidRef);
+                        }
+                        while matches!(steps.peek(), Some(ListRead(_) | ListCheck(_))) {
+                            steps.next();
+                        }
+                    } else if distance + 1 == lists {
+                        return Err(Fault::WouldBlock);
+                    }
+                }
                 ScanRead(index) => words[0] = store.read(at(management + u128::from(index))?)?,
                 ScanCheck(index) => {
                     let left = self.len - index * 32;
@@ -150,7 +187,14 @@ impl Frame<'_> {
                         }
                     }
                 }
-                ReadHead => head = store.read(at(management)?)?,
+                ReadHead => {
+                    let slot = if allocating {
+                        at(management)?
+                    } else {
+                        list_slot(code % radix)?
+                    };
+                    head = store.read(slot)?;
+                }
                 RequireCandidate => {
                     if head == 0 {
                         return Err(Fault::WouldBlock);
@@ -168,11 +212,11 @@ impl Frame<'_> {
                 }
                 ReadNext => next = store.read(field(head, 2)?)?,
                 CheckNext => {
-                    if next == head || next > self.len {
+                    if !valid_link(head, next) {
                         return Err(Fault::InvalidRef);
                     }
                 }
-                PopHead => store.write(at(management)?, next)?,
+                PopHead => store.write(list_slot(head)?, next)?,
                 AdvanceGeneration => {
                     let Instruction::Let(dst, Expression::Alloc(_)) = op else {
                         unreachable!()
@@ -201,12 +245,12 @@ impl Frame<'_> {
                 }
                 MarkFree => store.write(field(code % radix, 0)?, status - 1)?,
                 CheckHead => {
-                    if head == code % radix || head > self.len {
+                    if !valid_link(code % radix, head) {
                         return Err(Fault::InvalidRef);
                     }
                 }
                 PushLink => store.write(field(code % radix, 2)?, head)?,
-                PushHead => store.write(at(management)?, code % radix)?,
+                PushHead => store.write(list_slot(code % radix)?, code % radix)?,
                 ResolveField => {
                     let Instruction::Let(dst, Expression::Field(_, _, link)) = op else {
                         unreachable!()

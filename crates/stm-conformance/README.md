@@ -171,7 +171,7 @@ Cargo は依存元が要求した feature を統合する。他の依存元の�
 このクレートの dev-dependencies でも試験に必要な全方式を明示している。
 
 ```sh
-for scheme in free-list bitmap hierarchical-bitmap
+for scheme in free-list bitmap hierarchical-bitmap worker-free-list
 do
   cargo +stable build --locked -p stm-workloads --no-default-features --features "$scheme"
 done
@@ -202,6 +202,7 @@ cargo +stable test --locked -p stm-conformance --release --features wide --test 
 | FreeList | 65 | 35 | 26 | 17 | 10 |
 | Bitmap | 127 | 98 | 60 | 48 | 9 |
 | HierarchicalBitmap | 81 | 44 | 32 | 20 | 13 |
+| WorkerFreeList<4> | 71 | 41 | 30 | 20 | 10 |
 
 通常の逐次試験は6容量で全ノードを使い切ってから解放し、各操作の後に全セルを照合する。
 100 seed × 1,000要求の追加の乱択試験は33以下では通常試験に含む。3,000セルを超える
@@ -212,3 +213,50 @@ cargo +stable test --locked -p stm-conformance --release --features wide --test 
 `words-<方式ID>.txt` は33ノード中31個が使用中の状態から、同じ葉のビット31を消す
 追加とビット30を立てる取出しを競合させる。階層版では親も変更し得る。
 初期状態は104セル、各試行の読書き合計の上限は17回。
+
+### WorkerFreeList と全12組の照合
+
+`stm::WorkerFreeList<S>` はノード i をリスト `(i - 1) % S` に割り当てる。
+管理領域は S 個の先頭番号。初期状態は各リスト内で昇順、返却は常に所属リストの
+先頭に行う。空きノードの第1リンクを次の番号に使う。確保は固定した
+`worker_id % S` から順に調べ、最後のリストから先頭に戻る。
+1要求の試行中も再試行間も論理ワーカー番号は変化しない。頭の番号、リンク先ともに
+範囲とリストの所属を確認し、世代を使い切った候補は飛ばさない。
+
+既定では各定義で `S = min(L, 4)`。分割数を固定するには `stm_module! {` の直後、
+`pub mod` の前に `#[worker_lists(3)]` のように書く。明示した値は対象の全プールで
+`1 <= S <= L` が必要。選択した管理方式の展開結果が命令・レジスタ上限に収まることも
+必要になる。ホストで同じ既定構成を調べるには `stm_compiler::Selection::WorkerLists`、
+固定構成を調べるには `stm_ir::PoolPolicy::WorkerFreeList(S)` を `compile_for` に渡す。
+
+確保は最大 `2S + 8 + D` 命令、読取 `S + 2` 回、書込 `3 + D` 回。
+解放は8命令、読取2回、書込3回。管理対象の探索費は確保 O(S)、解放 O(1)。
+既読ログの照合費は別途必要で、空のログから全リストを調べると最悪 O(S²) になる。
+初期化以外に S 個の先頭を丸ごとコピーする操作はない。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test pool_matrix -- --show-output
+cargo +stable test --locked -p stm-conformance --test pool_faults
+```
+
+`pool_matrix` は3つの実バックエンドで、全管理方式に同じ要求列を与える。
+容量1と4でそれぞれ17要求を実行し、各要求の戻り値、失敗理由、試行・競合回数、
+世代と管理情報を含む全セルを独立モデルと照合する。全管理方式間で論理結果を照合し、
+同じ管理方式ではバックエンド間で入力、プログラムのハッシュ、上限も照合する。
+`matrix` 行は方式、管理方式、容量、入力ハッシュ、要求列全体の成功数/要求数、
+取引名、プログラムハッシュ、K、R、W の順。入力は先頭位置、形状、初期セルと
+論理ワーカーを含む要求列から計算する。失敗を期待する要求を含む。
+
+| 管理方式 | put | take | peek | cycle | put4 | take4 |
+|---|---|---|---|---|---|---|
+| FreeList | 25/6/6 | 27/6/4 | 13/4/0 | 59/6/6 | 41/11/7 | 34/10/4 |
+| Bitmap | 24/5/6 | 26/6/3 | 13/4/0 | 57/6/6 | 40/10/7 | 33/10/3 |
+| HierarchicalBitmap | 24/5/6 | 26/6/3 | 13/4/0 | 57/6/6 | 40/10/7 | 33/10/3 |
+| WorkerFreeList | 25/6/6 | 27/6/4 | 13/4/0 | 59/6/6 | 47/14/7 | 34/10/4 |
+
+各値は `K/READ_BOUND/WRITE_BOUND`。末尾に4の付く取引だけが容量4。
+`workers-<方式ID>.txt` は4分割した18セルで、折返しと別ワーカーの解放、
+最後の空きを巡る競合、全体枯渇からの復帰を探索する。各試行の読書き合計は最大21回。
+別の試験では折返し直前に優先リストを空から非空に変えて再試行を確認する。
+観測フックを使わない4ワーカー試験は、確定した値と世代数の合計、到達可能性、
+空きリストの所属と全ノードの被覆を検査する。

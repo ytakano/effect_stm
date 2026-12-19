@@ -232,11 +232,18 @@ impl Program {
 
     pub fn verify_for(self, policy: PoolPolicy) -> Result<VerifiedProgram, VerificationError> {
         let fail = |reason| VerificationError { pc: None, reason };
+        // Even a program with no pools must not carry an impossible policy.
+        if !policy.valid_for(0x7fff_ffff) {
+            return Err(fail(Error::InvalidArgument));
+        }
         let mut cells = 0;
         let mut scalars = 0;
         for argument in &self.arguments {
             match argument {
-                Argument::Arena(1.., 1 | 2) | Argument::Pool(1..=0x7fff_ffff, 1 | 2) => cells += 1,
+                Argument::Arena(1.., 1 | 2) => cells += 1,
+                Argument::Pool(len @ 1..=0x7fff_ffff, 1 | 2) if policy.valid_for(*len) => {
+                    cells += 1
+                }
                 Argument::Arena(..) | Argument::Pool(..) | Argument::Array(0) => {
                     return Err(fail(Error::InvalidArgument));
                 }

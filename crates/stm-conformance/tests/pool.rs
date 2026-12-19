@@ -259,3 +259,64 @@ fn bitmap_reservations_include_every_summary_and_exclude_adjacent_cells() -> Res
     check!(HierarchicalBitmap, change1025, 1025, TREE_1025);
     Ok(())
 }
+
+#[test]
+fn worker_lists_initialize_uneven_partitions_and_reserve_all_heads() -> Result<(), Error> {
+    use stm::WorkerFreeList;
+    type Db = Stm<GlobalLock, 28>;
+    for e in [
+        Db::with_pool::<7, 1, WorkerFreeList<0>>(0).err(),
+        Db::with_pool::<7, 1, WorkerFreeList<8>>(0).err(),
+        Db::with_pool::<7, 1, WorkerFreeList<{ u32::MAX }>>(0).err(),
+        Db::with_pool::<7, 1, WorkerFreeList<3>>(3).err(),
+        Db::with_pool::<0x7fff_ffff, 2, WorkerFreeList<0x7fff_ffff>>(0).err(),
+    ] {
+        assert_eq!(e, Some(Error::OutOfBounds));
+    }
+    let db = Db::with_pool::<7, 1, WorkerFreeList<3>>(1)?;
+    let _ = db.tvar(0)?;
+    let _ = db.tvar(27)?;
+    for slot in 24..27 {
+        assert_eq!(db.tvar(slot).err(), Some(Error::OutOfBounds));
+    }
+    assert_eq!(db.array::<2>(26).err(), Some(Error::OutOfBounds));
+    assert_eq!(db.arena::<1, 1>(25).err(), Some(Error::OutOfBounds));
+    let cells = db.into_values();
+    assert_eq!(&cells[24..27], &[1, 2, 3]);
+    for (node, next) in cells[3..24]
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .copied()
+        .zip([4, 5, 6, 7, 0, 0, 0])
+    {
+        assert_eq!(node, [0, 0, next]);
+    }
+    let db = Stm::<GlobalLock, 774>::with_pool::<256, 1, WorkerFreeList<4>>(0)?;
+    assert_eq!(&db.into_values()[770..], &[1, 2, 3, 4]);
+    Ok(())
+}
+
+#[test]
+fn two_lists_return_to_the_original_partition_before_reallocating() -> Result<(), Error> {
+    use stm::WorkerFreeList;
+    let db = layout::Stm::<GlobalLock, 17>::with_pool::<2, 2, WorkerFreeList<2>>(3)?;
+    let mut cx = layout::Context::<GlobalLock, 17, 17>::new();
+    let policy = Policy::max_attempts(1)?;
+    let call = layout::mixed::bind(
+        &db,
+        db.pool_for_worker(usize::MAX)?,
+        db.array(0)?,
+        db.tvar(15)?,
+        9,
+    )?;
+    assert_eq!(call.run(&mut cx, policy).result, Ok(9));
+    // Worker 0 frees node 2, then allocates its own preferred node 1.
+    let call = layout::clear::bind(&db, db.pool_for_worker(0)?)?;
+    assert_eq!(call.run(&mut cx, policy).result, Ok(0));
+    assert_eq!(
+        db.into_values(),
+        [0, 0, 9, 5, 0, 3, 0, 0, 0, 2, 9, 0, 6, 0, 2, 10, 0]
+    );
+    Ok(())
+}

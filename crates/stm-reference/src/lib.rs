@@ -105,13 +105,15 @@ fn evaluate(
     while budget > 0 {
         if let Some(block) = program.pool_operation(pc) {
             let i = block.argument;
-            let (Input::Pool { base, worker: _ }, Argument::Pool(len, links)) =
+            let (Input::Pool { base, worker }, Argument::Pool(len, links)) =
                 (inputs[i], program.arguments()[i])
             else {
                 unreachable!()
             };
             pool::Frame {
                 base,
+                worker,
+                policy: program.pool_policy(),
                 len,
                 links,
                 registers: &mut registers,

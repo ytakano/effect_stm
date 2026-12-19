@@ -38,8 +38,14 @@ impl Fingerprint {
     fn pool_step(&mut self, step: PoolStep) {
         use PoolStep::*;
         let tag = match step {
-            ScanRead(i) | ScanCheck(i) => {
-                self.byte(if matches!(step, ScanRead(_)) { 20 } else { 21 });
+            ScanRead(i) | ScanCheck(i) | ListRead(i) | ListCheck(i) => {
+                self.byte(match step {
+                    ScanRead(_) => 20,
+                    ScanCheck(_) => 21,
+                    ListRead(_) => 27,
+                    ListCheck(_) => 28,
+                    _ => unreachable!(),
+                });
                 for byte in i.to_le_bytes() {
                     self.byte(byte);
                 }
@@ -129,6 +135,7 @@ impl VerifiedProgram {
                         PoolPolicy::FreeList => (0, 1u32),
                         PoolPolicy::Bitmap => (1, 0),
                         PoolPolicy::HierarchicalBitmap => (2, 0),
+                        PoolPolicy::WorkerFreeList(s) => (3, s),
                     };
                     hash.byte(policy);
                     for byte in len

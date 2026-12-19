@@ -12,6 +12,7 @@ proc-macro = true
 free-list = []
 bitmap = []
 hierarchical-bitmap = []
+worker-free-list = []
 
 [dependencies]
 stm-compiler.workspace = true

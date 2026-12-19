@@ -6,15 +6,18 @@ use proc_macro::TokenStream;
 #[proc_macro]
 pub fn stm_module(input: TokenStream) -> TokenStream {
     use stm_compiler::PoolPolicy::*;
-    let mut policies = Vec::new();
+    let mut policies = Vec::<stm_compiler::Selection>::new();
     if cfg!(feature = "free-list") {
-        policies.push(FreeList);
+        policies.push(FreeList.into());
     }
     if cfg!(feature = "bitmap") {
-        policies.push(Bitmap);
+        policies.push(Bitmap.into());
     }
     if cfg!(feature = "hierarchical-bitmap") {
-        policies.push(HierarchicalBitmap);
+        policies.push(HierarchicalBitmap.into());
+    }
+    if cfg!(feature = "worker-free-list") {
+        policies.push(stm_compiler::Selection::WorkerLists);
     }
     let result = if policies.is_empty() {
         stm_compiler::expand(input.into())

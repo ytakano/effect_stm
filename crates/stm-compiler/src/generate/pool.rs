@@ -35,6 +35,30 @@ pub(super) fn emit(
         quote!((encoded & #mask))
     };
     let state_slot = quote!((self.#base+2+(#number as primitive::usize-1)*#stride));
+    let lists = match program.pool_policy() {
+        PoolPolicy::WorkerFreeList(s) => s,
+        _ => 1,
+    };
+    let worker = format_ident!("_worker{}", block.argument);
+    // Reduce the full logical worker ID before adding a scan distance.
+    // Both residues fit in 31 bits. Do not keep a cursor across steps.
+    let ring = |distance: u32| {
+        if lists == 1 {
+            quote!(0u32)
+        } else {
+            quote!((((self.#worker % (#lists as primitive::usize)) as primitive::u32 + #distance) % #lists))
+        }
+    };
+    let list_slot = if lists == 1 {
+        head_slot.clone()
+    } else {
+        quote!((#head_slot+((#number-1)%#lists) as primitive::usize))
+    };
+    let check_link = |link: TokenStream| {
+        let foreign =
+            (lists > 1).then(|| quote!(|| (#link!=0 && (#link-1)%#lists!=(#number-1)%#lists)));
+        quote!(if #link>#len || #link==#number #foreign {return Err(Fault::InvalidRef);})
+    };
     let charge = quote!(if METERED {
         state.charge()?;
     });
@@ -78,7 +102,7 @@ pub(super) fn emit(
             UpdateWord(l) => allocating && l.depth == 0 && l.words() > 1,
             _ => false,
         };
-        if matches!(step, ScanRead(0)) || (hierarchical && begin_updates) {
+        if matches!(step, ScanRead(0) | ListRead(0)) || (hierarchical && begin_updates) {
             outer = core::mem::take(&mut code);
         }
         // Nullable references short-circuit the two live-state steps.
@@ -86,6 +110,22 @@ pub(super) fn emit(
             code.extend(charge.clone());
         }
         code.extend(match step {
+            ListRead(i) => {
+                let index = ring(i);
+                quote!(let _candidate=Attempt::read(_tx,#head_slot+(#index as primitive::usize))?;)
+            }
+            ListCheck(i) => {
+                let index = ring(i);
+                let foreign = (lists > 1).then(|| quote!(|| (_candidate-1)%#lists!=#index));
+                let exhausted = (i + 1 == lists).then(|| quote!(return Err(Fault::WouldBlock);));
+                quote!(
+                    if _candidate!=0 {
+                        if _candidate>#len #foreign {return Err(Fault::InvalidRef);}
+                        break 'lists _candidate;
+                    }
+                    #exhausted
+                )
+            }
             ScanRead(i) => {
                 quote!(let _scan_word=Attempt::read(_tx,#head_slot+(#i as primitive::usize))?;)
             }
@@ -156,7 +196,7 @@ pub(super) fn emit(
                     quote!(if #w!=0 {break 'updates;})
                 }
             }
-            ReadHead => quote!(let head=Attempt::read(_tx,#head_slot)?;),
+            ReadHead => quote!(let head=Attempt::read(_tx,#list_slot)?;),
             RequireCandidate => quote!(
                 if head==0 {return Err(Fault::WouldBlock);}
                 if head>#len {return Err(Fault::InvalidRef);}
@@ -166,8 +206,8 @@ pub(super) fn emit(
                 quote!(if status&1!=0 || (status>>1)>#max {return Err(Fault::InvalidRef);})
             }
             ReadNext => quote!(let next=Attempt::read(_tx,#state_slot+2)?;),
-            CheckNext => quote!(if next>#len || next==#number {return Err(Fault::InvalidRef);}),
-            PopHead => quote!(Attempt::write(_tx,#head_slot,next)?;),
+            CheckNext => check_link(quote!(next)),
+            PopHead => quote!(Attempt::write(_tx,#list_slot,next)?;),
             AdvanceGeneration => {
                 let Instruction::Let(dst, Expression::Alloc(_)) = op else {
                     unreachable!()
@@ -210,9 +250,9 @@ pub(super) fn emit(
                 }
             ),
             MarkFree => quote!(Attempt::write(_tx,#state_slot,status&!1u32)?;),
-            CheckHead => quote!(if head>#len || head==#number {return Err(Fault::InvalidRef);}),
+            CheckHead => check_link(quote!(head)),
             PushLink => quote!(Attempt::write(_tx,#state_slot+2,head)?;),
-            PushHead => quote!(Attempt::write(_tx,#head_slot,#number)?;),
+            PushHead => quote!(Attempt::write(_tx,#list_slot,#number)?;),
             ResolveField => {
                 let Instruction::Let(dst, Expression::Field(_, _, link)) = op else {
                     unreachable!()
@@ -237,6 +277,9 @@ pub(super) fn emit(
             }
         });
         match step {
+            ListCheck(i) if i + 1 == lists => {
+                code = quote!(#outer let head='lists: {#code};);
+            }
             ScanCheck(i) if i + 1 == len.div_ceil(32) => {
                 code = quote!(#outer let (_scan_index,_word0)='scan: {#code};);
             }

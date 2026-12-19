@@ -150,10 +150,10 @@ impl Definition {
         hash: u64,
         k: u32,
         inputs: Vec<Input>,
-        policy: stm_ir::PoolPolicy,
+        selection: impl Into<stm_compiler::Selection>,
     ) -> Self {
         let invocation: syn::Macro = syn::parse_str(dsl).unwrap();
-        let module = stm_compiler::compile_for(invocation.tokens, policy).unwrap();
+        let module = stm_compiler::compile_for(invocation.tokens, selection).unwrap();
         let transaction = module
             .transactions
             .iter()

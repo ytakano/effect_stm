@@ -1138,3 +1138,68 @@ fn bitmap_policies_are_independent_at_expansion_and_generation() {
         );
     }
 }
+
+#[test]
+fn worker_list_selection_is_explicit_and_shape_specific() {
+    use stm_compiler::{Selection::WorkerLists, compile_for};
+    use stm_ir::PoolPolicy::{FreeList, WorkerFreeList};
+
+    let dsl =
+        syn::parse_str::<syn::Macro>(include_str!("../../stm-workloads/src/pools.rs")).unwrap();
+    let module = compile_for(dsl.tokens.clone(), WorkerLists).unwrap();
+    for tx in &module.transactions {
+        let lists = if tx.name.to_string().ends_with('4') {
+            4
+        } else {
+            1
+        };
+        assert_eq!(tx.program.pool_policy(), WorkerFreeList(lists));
+    }
+    assert!(compile_for(dsl.tokens, WorkerFreeList(4)).is_err());
+
+    let body = "pub mod m {
+        fn helper(p: Pool<7, 1>) -> u32 { let q=alloc(p); free(p,q); 0 }
+        pub transaction f(p: Pool<7,1>) -> u32 { helper(p) }
+    }";
+    let annotated = |s| format!("#[worker_lists({s})] {body}").parse().unwrap();
+    let annotated_three = compile_for(annotated("3"), WorkerLists).unwrap();
+    let exact = compile_for(body.parse().unwrap(), WorkerFreeList(3)).unwrap();
+    let program = &annotated_three.transactions[0].program;
+    assert_eq!(program.pool_policy(), WorkerFreeList(3));
+    assert_eq!(
+        program.program_hash(),
+        exact.transactions[0].program.program_hash()
+    );
+    let rust = stm_compiler::generated_source(&annotated_three).to_string();
+    assert!(rust.contains("WorkerFreeList") && rust.contains("_candidate"));
+    assert!(!rust.contains("Bitmap"));
+    assert!(compile_for(annotated("3"), WorkerFreeList(2)).is_err());
+    for invalid in [
+        "0",
+        "8",
+        "4294967295",
+        "4294967296",
+        "-1",
+        "1u8",
+        "3,2",
+        "1+1",
+        "",
+    ] {
+        assert!(
+            compile_for(annotated(invalid), WorkerLists).is_err(),
+            "{invalid}"
+        );
+    }
+    assert!(compile_for(annotated("8"), FreeList).is_ok());
+
+    for (s, expected) in [(61, "limit 64"), (2147483647, "limit 256")] {
+        let large = body.replace("7,", "2147483647,");
+        let e = compile_for(large.parse().unwrap(), WorkerFreeList(s))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(expected) && e.contains(&format!("for WorkerFreeList({s})")),
+            "{e}"
+        );
+    }
+}

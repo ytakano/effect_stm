@@ -19,6 +19,22 @@ use syn::{
 
 mod kw {
     syn::custom_keyword!(transaction);
+    syn::custom_keyword!(worker_lists);
+}
+
+/// Choose one policy for host compilation. Generated code and the reference
+/// evaluator always receive a concrete policy, including the list count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    Exact(PoolPolicy),
+    /// Use the module's `#[worker_lists(S)]` or default to min(L, 4).
+    WorkerLists,
+}
+
+impl From<PoolPolicy> for Selection {
+    fn from(policy: PoolPolicy) -> Self {
+        Self::Exact(policy)
+    }
 }
 
 #[derive(Debug)]
@@ -42,12 +58,12 @@ pub fn compile(tokens: TokenStream) -> Result<Module> {
 }
 
 /// Build the policy-specific program used for differential checks.
-pub fn compile_for(tokens: TokenStream, policy: PoolPolicy) -> Result<Module> {
-    compile_module(tokens, policy).map(|(module, _)| module)
+pub fn compile_for(tokens: TokenStream, policy: impl Into<Selection>) -> Result<Module> {
+    compile_module(tokens, policy.into()).map(|(module, _)| module)
 }
 
 // Report policy-dependent declarations before discarding private helpers.
-fn compile_module(tokens: TokenStream, policy: PoolPolicy) -> Result<(Module, bool)> {
+fn compile_module(tokens: TokenStream, policy: Selection) -> Result<(Module, bool)> {
     let mut stack = vec![tokens.clone().into_iter()];
     while let Some(iter) = stack.last_mut() {
         match iter.next() {
@@ -155,7 +171,31 @@ fn dependencies(tokens: TokenStream) -> Vec<Ident> {
     calls
 }
 
-fn parse_module(input: ParseStream, policy: PoolPolicy) -> Result<(Module, bool)> {
+fn parse_module(input: ParseStream, mut policy: Selection) -> Result<(Module, bool)> {
+    if input.peek(Token![#]) {
+        input.parse::<Token![#]>()?;
+        let attr;
+        syn::bracketed!(attr in input);
+        attr.parse::<kw::worker_lists>()?;
+        let args;
+        parenthesized!(args in attr);
+        let token: Literal = args.parse()?;
+        let s = integer(&token.to_string())
+            .filter(|s| (1..=0x7fff_ffff).contains(s))
+            .ok_or_else(|| {
+                Error::new(token.span(), "expected worker list count in 1..=2147483647")
+            })?;
+        if !args.is_empty() || !attr.is_empty() {
+            return Err(Error::new(token.span(), "expected one worker list count"));
+        }
+        match policy {
+            Selection::WorkerLists => policy = PoolPolicy::WorkerFreeList(s).into(),
+            Selection::Exact(PoolPolicy::WorkerFreeList(n)) if n != s => {
+                return Err(Error::new(token.span(), "conflicting worker list counts"));
+            }
+            _ => {}
+        }
+    }
     input.parse::<Token![pub]>()?;
     input.parse::<Token![mod]>()?;
     let module = name(input)?;
@@ -288,12 +328,15 @@ impl Definition {
         &self,
         helpers: &Helpers,
         indices: &HashMap<Ident, usize>,
-        policy: PoolPolicy,
+        policy: Selection,
     ) -> Result<Lowered> {
         let builder = Builder {
             helpers,
             indices,
-            policy,
+            policy: match policy {
+                Selection::Exact(p) => p,
+                Selection::WorkerLists => PoolPolicy::WorkerFreeList(4),
+            },
             program: Program::default(),
             limits: None,
             names: Vec::new(),
@@ -304,7 +347,8 @@ impl Definition {
             call_depth: 0,
             diverging_result: None,
         };
-        (|input: ParseStream| builder.transaction(input)).parse2(self.signature_and_body.clone())
+        (|input: ParseStream| builder.transaction(input, policy == Selection::WorkerLists))
+            .parse2(self.signature_and_body.clone())
     }
 }
 
@@ -451,7 +495,7 @@ impl Builder<'_> {
         }
     }
 
-    fn transaction(mut self, input: ParseStream) -> Result<Lowered> {
+    fn transaction(mut self, input: ParseStream, default_lists: bool) -> Result<Lowered> {
         let args;
         parenthesized!(args in input);
         let mut cells = 0;
@@ -488,6 +532,15 @@ impl Builder<'_> {
                         .ok_or_else(|| Error::new(token.span(), "expected 1 or 2 links"))?;
                     args.parse::<Token![>]>()?;
                     if ty == "Pool" {
+                        if default_lists && let PoolPolicy::WorkerFreeList(s) = self.policy {
+                            self.policy = PoolPolicy::WorkerFreeList(s.min(len));
+                        }
+                        if !self.policy.valid_for(len) {
+                            return Err(Error::new(
+                                ty.span(),
+                                format!("expected 1..={len} lists for {:?}", self.policy),
+                            ));
+                        }
                         (Argument::Pool(len, links), Binding::Pool(i, len, links))
                     } else {
                         (Argument::Arena(len, links), Binding::Arena(i, len, links))

@@ -1,5 +1,5 @@
 //! Lower verified, structured TIR to ordinary Rust statements.
-use crate::{Module, Transaction, compile_for, compile_module};
+use crate::{Module, Selection, Transaction, compile_for, compile_module};
 use proc_macro2::{Ident, Span, TokenStream, TokenTree};
 use quote::{format_ident, quote};
 use stm_ir::{
@@ -12,16 +12,20 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     expand_for(
         input,
         &[
-            PoolPolicy::FreeList,
-            PoolPolicy::Bitmap,
-            PoolPolicy::HierarchicalBitmap,
+            PoolPolicy::FreeList.into(),
+            PoolPolicy::Bitmap.into(),
+            PoolPolicy::HierarchicalBitmap.into(),
+            Selection::WorkerLists,
         ],
     )
 }
 
 /// Build one specialized implementation per selected policy. In particular,
 /// an unselected linear scan cannot make a hierarchical-only build fail.
-pub fn expand_for(input: TokenStream, policies: &[PoolPolicy]) -> Result<TokenStream> {
+pub fn expand_for(
+    input: TokenStream,
+    policies: &[impl Copy + Into<Selection>],
+) -> Result<TokenStream> {
     let mut tokens = input.into_iter();
     let runtime = match tokens.next() {
         Some(TokenTree::Ident(id)) if id == "$crate" => id,
@@ -31,7 +35,7 @@ pub fn expand_for(input: TokenStream, policies: &[PoolPolicy]) -> Result<TokenSt
     let Some((&first, others)) = policies.split_first() else {
         return Err(Error::new(Span::call_site(), "expected a pool policy"));
     };
-    let (module, uses_pools) = compile_module(tokens.clone(), first)?;
+    let (module, uses_pools) = compile_module(tokens.clone(), first.into())?;
     let mut variants = Vec::new();
     if uses_pools {
         for &policy in others {
@@ -315,6 +319,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
         PoolPolicy::FreeList => quote!(#runtime::FreeList),
         PoolPolicy::Bitmap => quote!(#runtime::Bitmap),
         PoolPolicy::HierarchicalBitmap => quote!(#runtime::HierarchicalBitmap),
+        PoolPolicy::WorkerFreeList(s) => quote!(#runtime::WorkerFreeList<#s>),
     };
     let (bound_type, specialization, begin) = if let Some((len, links)) = pool_shape(program) {
         (

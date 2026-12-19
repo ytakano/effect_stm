@@ -15,18 +15,23 @@ pub(super) enum Race {
 pub(super) struct One(&'static str, Scheme, Race);
 
 macro_rules! races {
-    ($($scheme:ident => $prefix:literal),+ $(,)?) => {
+    ($($scheme:expr => $prefix:literal),+ $(,)?) => {
         &[$(
-            One(concat!($prefix, "last-free"), Scheme::$scheme, Race::Last),
-            One(concat!($prefix, "put-take-empty"), Scheme::$scheme, Race::Empty),
-            One(concat!($prefix, "put-take-full"), Scheme::$scheme, Race::Full),
-            One(concat!($prefix, "replace-read"), Scheme::$scheme, Race::Replace),
-            One(concat!($prefix, "discard-replacement"), Scheme::$scheme, Race::Discard),
+            One(concat!($prefix, "last-free"), $scheme, Race::Last),
+            One(concat!($prefix, "put-take-empty"), $scheme, Race::Empty),
+            One(concat!($prefix, "put-take-full"), $scheme, Race::Full),
+            One(concat!($prefix, "replace-read"), $scheme, Race::Replace),
+            One(concat!($prefix, "discard-replacement"), $scheme, Race::Discard),
         )+]
     };
 }
 
-pub(super) const CASES: &[One] = races!(List => "", Bitmap => "bitmap-", Hierarchy => "hierarchy-");
+pub(super) const CASES: &[One] = races!(
+    Scheme::List => "",
+    Scheme::Bitmap => "bitmap-",
+    Scheme::Hierarchy => "hierarchy-",
+    Scheme::Workers(1) => "worker-",
+);
 
 impl Race {
     fn model(self, scheme: Scheme) -> Stack<1> {

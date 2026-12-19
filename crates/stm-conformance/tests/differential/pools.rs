@@ -11,13 +11,22 @@ fn policy_for<M: Strategy>() -> stm_ir::PoolPolicy {
         Scheme::List => stm_ir::PoolPolicy::FreeList,
         Scheme::Bitmap => stm_ir::PoolPolicy::Bitmap,
         Scheme::Hierarchy => stm_ir::PoolPolicy::HierarchicalBitmap,
+        Scheme::Workers(n) => stm_ir::PoolPolicy::WorkerFreeList(n as u32),
     }
 }
 
 macro_rules! pool_definition {
     ($module:ident::$tx:ident, $manager:ty, $inputs:expr) => {{
+        // Default workloads may mix pool lengths in a single module.
+        // Check the concrete split of the selected transaction below.
+        let selection = match policy_for::<$manager>() {
+            stm_ir::PoolPolicy::WorkerFreeList(_) => stm_compiler::Selection::WorkerLists,
+            other => other.into(),
+        };
+        pool_definition!($module::$tx, $manager, $inputs, selection)
+    }};
+    ($module:ident::$tx:ident, $manager:ty, $inputs:expr, $selection:expr) => {{
         type Bounds = $module::$tx::Bounds<$manager>;
-        let manager = policy_for::<$manager>();
         let def = Definition::for_policy(
             include_str!(concat!(
                 "../../../stm-workloads/src/",
@@ -28,9 +37,9 @@ macro_rules! pool_definition {
             Bounds::PROGRAM_HASH,
             Bounds::K,
             $inputs,
-            manager,
+            $selection,
         );
-        assert_eq!(def.program().pool_policy(), manager);
+        assert_eq!(def.program().pool_policy(), policy_for::<$manager>());
         assert_eq!(Bounds::READ_BOUND, def.program().effects().read_bound());
         assert_eq!(Bounds::WRITE_BOUND, def.program().effects().write_bound());
         def
@@ -39,11 +48,11 @@ macro_rules! pool_definition {
 
 macro_rules! pool_case {
     ($module:ident::$tx:ident, $manager:ty, $l:literal, $d:literal, $r:literal, $w:literal,
-        $initial:expr, $base:expr, $worker:expr, [$($arg:expr),*], $result:expr) => {{
+        $initial:expr, $base:expr, $worker:expr, [$($arg:expr),*], $result:expr $(, $selection:expr)?) => {{
         let initial = $initial;
         let base = $base;
         let worker = $worker;
-        let def = pool_definition!($module::$tx, $manager, vec![Input::Pool { base, worker }, $(Scalar($arg)),*]);
+        let def = pool_definition!($module::$tx, $manager, vec![Input::Pool { base, worker }, $(Scalar($arg)),*] $(, $selection)?);
         exercise::<$r, $w, _>(def, initial, |policy| {
             let db = from_snapshot(initial, || {
                 $module::Stm::<Fixture<Mock>, _>::with_pool::<$l, $d, $manager>(base).unwrap()
@@ -177,7 +186,10 @@ fn g02_g04_stack_of_four_exhaustion_and_reuse() {
             Take,
         ] {
             let cells = stack.cells::<20>(1);
-            let result = stack.apply(request).map_err(|_| Fault::WouldBlock);
+            let result = stack.apply_for(usize::MAX, request).map_err(|e| {
+                assert_eq!(e, stm::Error::WouldBlock);
+                Fault::WouldBlock
+            });
             let trace = match request {
                 Put(x) => pool_case!(
                     pools::put4,
@@ -254,13 +266,20 @@ fn g03_g04_retry_reselects_the_candidate() {
                 db.into_values(),
             )
         };
-        let (baseline, steps) = compare::<18, 18, _>(&d, &case, run, &mut usage);
-        let commit = baseline.attempts[0].events.len() - 1;
-        assert_eq!(baseline.attempts[0].events[commit], Event::Commit(Ok(())));
-        case.script = Script::from([
-            ((1, 1), Action::Read(2)),
-            ((1, commit), Action::Conflict(ConflictReason::Validation)),
-        ]);
+        let (baseline, _) = compare::<18, 18, _>(&d, &case, run, &mut usage);
+        // A competing transaction can temporarily exhaust the preferred
+        // worker list. The first attempt then wraps from list 3 to list 0.
+        // Other policies simply observe node 2 as the new first candidate.
+        let (observed, aborted_root, final_root) = match M::SCHEME {
+            Scheme::Workers(4) => (0, 9, 12),
+            _ => (2, 10, 9),
+        };
+        case.script.insert((1, 1), Action::Read(observed));
+        let (first, steps) = compare::<18, 18, _>(&d, &case, run, &mut usage);
+        let commit = first.attempts[0].events.len() - 1;
+        assert_eq!(first.attempts[0].events[commit], Event::Commit(Ok(())));
+        case.script
+            .insert((1, commit), Action::Conflict(ConflictReason::Validation));
         case.limit = 2;
         for budget in 0..=d.k + 1 {
             case.budget = budget;
@@ -274,8 +293,8 @@ fn g03_g04_retry_reselects_the_candidate() {
                         conflicts: 1
                     }
                 );
-                assert_eq!(trace.attempts[0].writes.get(&1), Some(&10));
-                assert_eq!(trace.attempts[1].writes.get(&1), Some(&9));
+                assert_eq!(trace.attempts[0].writes.get(&1), Some(&aborted_root));
+                assert_eq!(trace.attempts[1].writes.get(&1), Some(&final_root));
                 assert_eq!(trace.attempts[1], baseline.attempts[0]);
                 assert_eq!(trace.cells, baseline.cells);
             } else {
@@ -290,38 +309,44 @@ fn g03_g04_retry_reselects_the_candidate() {
 fn g02_g04_pool_tail_and_sibling_regions() {
     for_managers!(2, |M| {
         use stm_workloads::layout;
-        let initial = crate::pool_oracle::Allocator::<2, 2>::new(M::SCHEME).cells::<17>(3, 0, 0);
-        let ready = [0, 0, 9, 0, 5, 3, 9, 0, 5, 0, 0, 0, 0, 2, 10, 0, 0];
+        let mut model = crate::pool_oracle::Allocator::<2, 2>::new(M::SCHEME);
+        let initial = model.cells::<18>(3, 0, 0);
+        let i = model.allocate(0).unwrap();
+        model.values[i] = 9;
+        model.links[i][1] = model.code(i);
+        let mut ready = model.cells::<18>(3, 0, model.code(i));
+        ready[2] = 9;
+        ready[15] = 10;
         fn mixed<const W: usize>(
-            initial: [u32; 17],
+            initial: [u32; 18],
             x: u32,
             result: Result<u32, Fault>,
-        ) -> Trace<17> {
+        ) -> Trace<18> {
             let d = pool_definition!(
                 layout::mixed,
                 M,
                 vec![
-                    Input::Pool { base: 3, worker: 1 },
+                    Input::Pool { base: 3, worker: 0 },
                     Array(0),
-                    Slot(14),
+                    Slot(15),
                     Scalar(x)
                 ]
             );
-            exercise::<17, W, _>(
+            exercise::<18, W, _>(
                 d,
                 initial,
                 |policy| {
-                    let db = layout::Stm::<Mock, 17>::with_pool::<2, 2, M>(3).unwrap();
+                    let db = layout::Stm::<Mock, 18>::with_pool::<2, 2, M>(3).unwrap();
                     let call = layout::mixed::bind(
                         &db,
-                        db.pool_for_worker(1).unwrap(),
+                        db.pool_for_worker(0).unwrap(),
                         db.array(0).unwrap(),
-                        db.tvar(14).unwrap(),
+                        db.tvar(15).unwrap(),
                         x,
                     )
                     .unwrap();
                     (
-                        call.run(&mut layout::Context::<_, 17, W>::new(), policy),
+                        call.run(&mut layout::Context::<_, 18, W>::new(), policy),
                         db.into_values(),
                     )
                 },
@@ -336,18 +361,21 @@ fn g02_g04_pool_tail_and_sibling_regions() {
                 assert_eq!(trace.cells, ready);
             }
         }
-        let trace = pool_case!(layout::clear, M, 2, 2, 17, 17, ready, 3, 7, [], Ok(0));
-        assert_eq!(
-            trace.cells,
-            [0, 0, 9, 9, 0, 5, 0, 0, 0, 0, 0, 0, 0, 2, 10, 0, 0]
-        );
+        let trace = pool_case!(layout::clear, M, 2, 2, 18, 18, ready, 3, 7, [], Ok(0));
+        model.release(i);
+        let j = model.allocate(7).unwrap();
+        let mut cleared = model.cells::<18>(3, model.code(j), 0);
+        cleared[2] = 9;
+        cleared[15] = 10;
+        assert_eq!(trace.cells, cleared);
+        model.audit(&trace.cells, 3);
         pool_case!(
             layout::clear,
             M,
             2,
             2,
-            17,
-            17,
+            18,
+            18,
             initial,
             3,
             7,
@@ -356,15 +384,15 @@ fn g02_g04_pool_tail_and_sibling_regions() {
         );
         for (x, result) in [(10, Ok(19)), (u32::MAX, Err(Fault::Arithmetic))] {
             let mut cells = ready;
-            cells[14] = x;
+            cells[15] = x;
             plain!(
                 layout::regular,
                 2,
                 0,
                 cells,
                 result,
-                [Array(0), Slot(14)],
-                |db| [db.array(0).unwrap(), db.tvar(14).unwrap()]
+                [Array(0), Slot(15)],
+                |db| [db.array(0).unwrap(), db.tvar(15).unwrap()]
             );
         }
     });
@@ -458,3 +486,6 @@ fn g02_g04_log_capacity_after_free_list_changes() {
 
 #[path = "words.rs"]
 mod words;
+
+#[path = "workers.rs"]
+mod workers;

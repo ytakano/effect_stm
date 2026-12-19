@@ -9,12 +9,19 @@ pub enum PoolPolicy {
     FreeList,
     Bitmap,
     HierarchicalBitmap,
+    WorkerFreeList(u32),
 }
 
 impl PoolPolicy {
+    /// Check policy parameters against a separately validated pool length.
+    pub fn valid_for(self, len: u32) -> bool {
+        !matches!(self, Self::WorkerFreeList(s) if s == 0 || s > len)
+    }
+
     pub fn management_cells(self, len: u32) -> u64 {
         match self {
             Self::FreeList => 1,
+            Self::WorkerFreeList(s) => u64::from(s),
             Self::Bitmap => u64::from(len.div_ceil(32)),
             Self::HierarchicalBitmap => levels(len, true)
                 .map(|level| u64::from(level.words()))
@@ -62,6 +69,10 @@ fn levels(len: u32, hierarchical: bool) -> impl Iterator<Item = Level> {
 /// The enclosing instruction supplies the public result and operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolStep {
+    /// Read and validate one head at a fixed distance from the preferred
+    /// list. The first nonempty head joins at ReadState.
+    ListRead(u32),
+    ListCheck(u32),
     /// Scan a single word. A successful check joins at PickBit with the
     /// word index and value. The final zero check exits with WouldBlock.
     ScanRead(u32),
@@ -154,16 +165,28 @@ impl PoolOperation {
                 }
                 steps
             }
-            PoolPolicy::FreeList => vec![
-                ReadHead,
-                RequireCandidate,
-                ReadState,
-                RequireFree,
-                ReadNext,
-                CheckNext,
-                PopHead,
-            ],
+            PoolPolicy::FreeList => vec![ReadHead, RequireCandidate],
+            PoolPolicy::WorkerFreeList(s) => {
+                // Bound the host expansion before iterating over S. Besides
+                // the scan, count five list steps, two generation steps,
+                // and clearing the value and links. Registers include S
+                // reads, one join, state, next and the public reference.
+                if 2 * u64::from(s) + 8 + u64::from(links) > MAX_INSTRUCTIONS as u64 {
+                    return Err(Error::TooManyInstructions);
+                }
+                if u64::from(s) + 4 > MAX_REGISTERS as u64 {
+                    return Err(Error::TooManyRegisters);
+                }
+                let mut steps = Vec::new();
+                for i in 0..s {
+                    steps.extend([ListRead(i), ListCheck(i)]);
+                }
+                steps
+            }
         };
+        if matches!(policy, PoolPolicy::FreeList | PoolPolicy::WorkerFreeList(_)) {
+            steps.extend([ReadState, RequireFree, ReadNext, CheckNext, PopHead]);
+        }
         steps.extend([AdvanceGeneration, MarkUsed]);
         steps.extend((0..=links).map(Clear));
         Ok(Self { argument, steps })
@@ -187,7 +210,9 @@ impl PoolOperation {
                     }
                 }
             }
-            PoolPolicy::FreeList => op.steps.extend([ReadHead, CheckHead, PushLink, PushHead]),
+            PoolPolicy::FreeList | PoolPolicy::WorkerFreeList(_) => {
+                op.steps.extend([ReadHead, CheckHead, PushLink, PushHead])
+            }
         };
         op
     }
@@ -246,6 +271,12 @@ impl PoolOperation {
         let (mut reads, mut writes, mut registers) = (0, 0, 0);
         for step in &self.steps {
             match step {
+                // Only the selected head survives the join. Its list is
+                // derived from the checked number again at each later use.
+                ListRead(i) => {
+                    reads += 1;
+                    registers += 1 + usize::from(*i == 0);
+                }
                 // A flat scan reads each word into a distinct register.
                 // The join at PickBit defines the selected index and word.
                 ScanRead(i) => {
@@ -253,7 +284,7 @@ impl PoolOperation {
                     registers += 1 + if *i == 0 { 2 } else { 0 };
                 }
                 PickBit(_) => registers += 1,
-                ScanCheck(_) | CheckWord(_) | Propagate(_) => {}
+                ListCheck(_) | ScanCheck(_) | CheckWord(_) | Propagate(_) => {}
                 UpdateWord(_) => writes += 1,
                 ReadWord(_) | ReadHead | ReadState | ReadNext | ReadLiveState => {
                     reads += 1;
@@ -314,7 +345,11 @@ impl ExpansionLimits {
             return Err(Error::InvalidRegister);
         }
         let pool = |i: usize| match arguments.get(i) {
-            Some(Argument::Pool(len @ 1..=0x7fff_ffff, links @ (1 | 2))) => Some((*len, *links)),
+            Some(Argument::Pool(len @ 1..=0x7fff_ffff, links @ (1 | 2)))
+                if policy.valid_for(*len) =>
+            {
+                Some((*len, *links))
+            }
             _ => None,
         };
         let slot = |reg: usize| self.slots.get(reg).copied().flatten();

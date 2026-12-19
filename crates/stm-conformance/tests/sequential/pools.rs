@@ -30,7 +30,7 @@ fn one<B: Backend>() {
                             pools::cycle::bind(&db, p, m).unwrap().run(&mut cx, policy),
                         ),
                     };
-                    let expected = model.apply(op);
+                    let expected = model.apply_for(worker, op);
                     counts[kind][usize::from(expected.is_ok())] += 1;
                     assert_eq!(
                         actual,
@@ -79,7 +79,7 @@ fn four<B: Backend>() {
                     Take => pools::take4::bind(&db, p).unwrap().run(&mut cx, policy),
                     _ => unreachable!(),
                 };
-                let expected = model.apply(op);
+                let expected = model.apply_for(worker, op);
                 counts[kind][usize::from(expected.is_ok())] += 1;
                 assert_eq!(
                     actual,
@@ -146,7 +146,7 @@ fn mixed<B: Backend>() {
                 .run(&mut cx, policy);
                 let mut allocated = None;
                 let expected = x.checked_add(1).ok_or(Error::Arithmetic).map(|y| {
-                    let i = model.allocate().unwrap();
+                    let i = model.allocate(worker).unwrap();
                     allocated = Some(i);
                     model.values[i] = x;
                     let code = model.code(i);
@@ -171,7 +171,7 @@ fn mixed<B: Backend>() {
                     .run(&mut cx, policy);
                 let expected = if let Some(i) = allocated {
                     model.release(i);
-                    let next = model.allocate().unwrap();
+                    let next = model.allocate(worker).unwrap();
                     cells = model.cells(3, model.code(next), 0);
                     cells[2] = x;
                     cells[15] = x + 1;
@@ -240,4 +240,19 @@ fn physical_audit_rejects_incorrect_leaf_summary_and_padding() {
             "word={word} bit={bit}"
         );
     }
+}
+
+#[test]
+fn audit_rejects_nodes_returned_to_the_wrong_list() {
+    use stm::WorkerFreeList;
+    let model = Stack::<8>::new(WorkerFreeList::<3>::SCHEME);
+    let mut cells = model.cells::<29>(0);
+    model.check(&cells, 0);
+    cells.swap(26, 27);
+    assert!(std::panic::catch_unwind(|| model.check(&cells, 0)).is_err());
+    cells.swap(26, 27);
+    // Swapping the next links preserves every free node exactly once,
+    // while violating both partitions.
+    cells.swap(4, 7);
+    assert!(std::panic::catch_unwind(|| model.check(&cells, 0)).is_err());
 }
