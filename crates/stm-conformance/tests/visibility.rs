@@ -23,7 +23,7 @@ name = "stm-visibility"
 version = "0.0.0"
 edition = "2024"
 [dependencies]
-stm = {{ path = {stm:?} }}
+renamed = {{ package = "stm", path = {stm:?}, features = ["macros"] }}
 "#
         );
         fs::write(package.0.join("Cargo.toml"), manifest).unwrap();
@@ -38,10 +38,24 @@ stm = {{ path = {stm:?} }}
 
     fn check(&self, case: &str, extra: &str, expected: Option<(&str, &str)>) {
         let source = format!(
-            r#"#[path = "../counter.rs"]
-mod counter;
+            r#"use ::renamed::{{Backend, Error, Policy, stm_module}};
+include!("../counter.rs");
 use counter::{{Context, Stm, add}};
-use stm::{{Backend, Error, Policy}};
+
+#[allow(non_camel_case_types)]
+pub struct u32;
+impl ::core::ops::Add for u32 {{
+    type Output = Self;
+    fn add(self, _: Self) -> Self {{ panic!() }}
+}}
+impl u32 {{
+    pub fn checked_add(_: Self, _: Self) -> Option<Self> {{ panic!() }}
+}}
+pub mod renamed {{}}
+pub mod stm {{}}
+pub mod core {{}}
+pub trait Attempt {{}}
+pub fn read() {{ panic!() }}
 
 pub fn example<B: Backend>() -> Result<(), Error> {{
     let db = Stm::<B, 1>::new([10]);
@@ -58,6 +72,10 @@ pub fn example<B: Backend>() -> Result<(), Error> {{
 fn main() {{}}
 "#
         );
+        self.check_source(case, &source, expected);
+    }
+
+    fn check_source(&self, case: &str, source: &str, expected: Option<(&str, &str)>) {
         fs::write(self.0.join(format!("src/bin/{case}.rs")), source).unwrap();
         let output = Command::new(env!("CARGO"))
             .current_dir(&self.0)
@@ -80,7 +98,7 @@ fn main() {{}}
             assert!(!output.status.success(), "{case} unexpectedly compiled");
             let errors: Vec<_> = diagnostics
                 .lines()
-                .filter(|line| line.contains("error["))
+                .filter(|line| line.contains("error[") || line.contains(": error:"))
                 .collect();
             assert!(
                 errors.len() == 1 && errors[0].contains(code) && errors[0].contains(name),
@@ -120,8 +138,18 @@ fn public_call_compiles_but_internal_state_and_live_borrows_are_protected() {
     );
     package.check(
         "input",
-        "let mut call = call; call.delta = 1;",
-        Some(("E0616", "`delta`")),
+        "let mut call = call; call._arg1 = 1;",
+        Some(("E0616", "`_arg1`")),
+    );
+    package.check(
+        "callback",
+        "let _ = call.run(&mut cx, Policy::max_attempts(1)?, || 0);",
+        Some(("E0061", "argument")),
+    );
+    package.check(
+        "operator",
+        "let _ = add::bind(&db, db.tvar(0)?, u32);",
+        Some(("E0308", "type")),
     );
     package.check(
         "retry_loop",
@@ -141,4 +169,66 @@ fn public_call_compiles_but_internal_state_and_live_borrows_are_protected() {
         "let db = Stm::<B, 1>::new(db.into_values());",
         Some(("E0505", "`db`")),
     );
+
+    // Exercise the deepest valid program, including shared branch ends.
+    // Module names can also occupy the type namespace of a const argument.
+    let nested = format!(
+        r#"#![no_implicit_prelude]
+#![allow(non_snake_case)]
+::renamed::stm_module! {{
+    pub mod root {{
+        pub transaction N() -> u32 {{ 0 }}
+        pub transaction R() -> u32 {{ 1 }}
+        pub transaction W() -> u32 {{ 2 }}
+        pub transaction u32() -> u32 {{ 3 }}
+        pub transaction deep(n: u32) -> u32 {{
+            let c = n < 2;
+            {}retry(); {}
+            0
+        }}
+    }}
+}}
+fn main() {{}}
+"#,
+        "if c { ".repeat(253),
+        " }".repeat(253),
+    );
+    package.check_source("names_and_depth", &nested, None);
+
+    for (case, body, location, message) in [
+        ("unknown", "mystery", ":4:13:", "unknown DSL name"),
+        (
+            "type_mismatch",
+            "if n { retry(); } 1",
+            ":4:13:",
+            "TypeMismatch",
+        ),
+        ("missing_exit", "let x = n;", ":5:9:", "MissingExit"),
+        (
+            "method",
+            "n.clone()",
+            ":4:14:",
+            "expected end of transaction",
+        ),
+        ("macro", "println!()", ":4:13:", "unknown DSL name"),
+        (
+            "external",
+            "std::process::id()",
+            ":4:13:",
+            "unknown DSL name",
+        ),
+    ] {
+        let source = format!(
+            r#"::renamed::stm_module! {{
+    pub mod bad {{
+        pub transaction f(n: u32) -> u32 {{
+            {body}
+        }}
+    }}
+}}
+fn main() {{}}
+"#
+        );
+        package.check_source(case, &source, Some((location, message)));
+    }
 }

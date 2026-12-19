@@ -49,6 +49,7 @@ name = "stm-compiler"
 version = "0.1.0"
 dependencies = [
  "proc-macro2",
+ "quote",
  "stm-ir",
  "syn",
 ]
@@ -64,6 +65,7 @@ dependencies = [
  "stm-reference",
  "stm-spi",
  "stm-workloads",
+ "syn",
 ]
 
 [[package]]

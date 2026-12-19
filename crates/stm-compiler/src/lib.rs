@@ -2,6 +2,9 @@
 //! user identifiers survive in transaction bodies.
 #![forbid(unsafe_code)]
 
+mod generate;
+pub use generate::expand;
+
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
 use std::collections::HashSet;
 use stm_ir::{

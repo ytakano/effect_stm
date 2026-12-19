@@ -6,7 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dev-dependencies]
-stm.workspace = true
+stm = { workspace = true, features = ["macros"] }
+syn = "2"
 stm-spi.workspace = true
 stm-backends = { workspace = true, features = ["all-backends"] }
 stm-workloads.workspace = true

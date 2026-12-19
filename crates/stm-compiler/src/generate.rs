@@ -1,0 +1,274 @@
+//! Lower verified, structured TIR to ordinary Rust statements.
+use crate::{Module, Transaction, compile};
+use proc_macro2::{Ident, Span, TokenStream, TokenTree};
+use quote::{format_ident, quote};
+use stm_ir::{Argument, Expression, Instruction, Type, Value, VerifiedProgram};
+use syn::{Error, Result};
+
+/// The public macro forwards its hygienic `$crate` token before the DSL.
+pub fn expand(input: TokenStream) -> Result<TokenStream> {
+    let mut tokens = input.into_iter();
+    let runtime = match tokens.next() {
+        Some(TokenTree::Ident(id)) if id == "$crate" => id,
+        _ => return Err(Error::new(Span::call_site(), "use stm::stm_module!")),
+    };
+    let Module { name, transactions } = compile(tokens.collect())?;
+    let transactions = transactions.iter().map(|Transaction { name, program }| {
+        let api = transaction(program);
+        quote! {
+            pub mod #name {
+                use #runtime::{Attempt, AttemptState, Backend, Error, Fault, Policy, Report};
+                use #runtime::__core::{ops::ControlFlow, primitive, ptr, result::Result::{self, Ok, Err}};
+                #api
+            }
+        }
+    });
+    // Keep the outer scope free of imports that could collide with a
+    // transaction name, including primitive names and runtime aliases.
+    let usize = quote!(#runtime::__core::primitive::usize);
+    let u32 = quote!(#runtime::__core::primitive::u32);
+    let result = quote!(#runtime::__core::result::Result);
+    Ok(quote! {
+        pub mod #name {
+            pub struct Stm<B: #runtime::Backend, const N: #usize> {
+                store: B::Store<{ N }>,
+            }
+
+            pub struct TVar<'s, B: #runtime::Backend, const N: #usize> {
+                owner: &'s Stm<B, { N }>,
+                slot: #usize,
+            }
+
+            pub struct Context<B: #runtime::Backend, const R: #usize, const W: #usize> {
+                scratch: B::Scratch<{ R }, { W }>,
+            }
+
+            impl<B: #runtime::Backend, const N: #usize> Stm<B, { N }> {
+                pub fn new(initial: [#u32; N]) -> Self {
+                    Self { store: B::init(initial) }
+                }
+
+                pub fn tvar(&self, slot: #usize) -> #result<TVar<'_, B, { N }>, #runtime::Error> {
+                    if slot >= N {
+                        return #result::Err(#runtime::Error::OutOfBounds);
+                    }
+                    #result::Ok(TVar { owner: self, slot })
+                }
+
+                pub fn into_values(self) -> [#u32; N] {
+                    B::into_values(self.store)
+                }
+
+                fn begin<'a, const R: #usize, const W: #usize>(
+                    &'a self, cx: &'a mut Context<B, { R }, { W }>,
+                ) -> #result<B::Tx<'a, { N }, { R }, { W }>, #runtime::Fault> {
+                    B::begin(&self.store, &mut cx.scratch)
+                }
+            }
+
+            impl<B: #runtime::Backend, const R: #usize, const W: #usize> Context<B, { R }, { W }> {
+                pub fn new() -> Self {
+                    Self { scratch: B::scratch() }
+                }
+
+                pub fn take_counters(&mut self) -> #runtime::__core::option::Option<#runtime::Counters> {
+                    B::take_counters(&mut self.scratch)
+                }
+            }
+
+            #(#transactions)*
+        }
+    })
+}
+
+fn argument(i: usize) -> Ident {
+    format_ident!("_arg{i}")
+}
+
+fn register(i: usize) -> Ident {
+    format_ident!("_reg{i}")
+}
+
+fn transaction(program: &VerifiedProgram) -> TokenStream {
+    let k = program.longest_path() as u32;
+    let reads = program.effects().read_bound();
+    let writes = program.effects().write_bound();
+    let hash = program.program_hash();
+    let mut fields = TokenStream::new();
+    let mut params = TokenStream::new();
+    let mut checks = TokenStream::new();
+    let mut bindings = TokenStream::new();
+    for (i, kind) in program.arguments().iter().enumerate() {
+        let arg = argument(i);
+        match kind {
+            Argument::Cell => {
+                fields.extend(quote!(#arg: primitive::usize,));
+                params.extend(quote!(#arg: super::TVar<'s, B, { N }>,));
+                checks.extend(quote! {
+                    if !ptr::eq(db, #arg.owner) {
+                        return Err(Error::ForeignStore);
+                    }
+                });
+                bindings.extend(quote!(#arg: #arg.slot,));
+            }
+            Argument::Scalar => {
+                fields.extend(quote!(#arg: primitive::u32,));
+                params.extend(quote!(#arg: primitive::u32,));
+                bindings.extend(quote!(#arg,));
+            }
+        }
+    }
+    let body = body(program);
+    let bind_lint = (program.arguments().len() >= 7).then(|| {
+        quote! {
+            #[allow(clippy::too_many_arguments, reason = "bind preserves the typed positional DSL signature")]
+        }
+    });
+    quote! {
+        pub const K: primitive::u32 = #k;
+        pub const READ_BOUND: primitive::u32 = #reads;
+        pub const WRITE_BOUND: primitive::u32 = #writes;
+        pub const PROGRAM_HASH: primitive::u64 = #hash;
+
+        pub struct Call<'s, B: Backend, const N: primitive::usize> {
+            db: &'s super::Stm<B, { N }>,
+            #fields
+        }
+
+        #bind_lint
+        pub fn bind<'s, B: Backend, const N: primitive::usize>(
+            db: &'s super::Stm<B, { N }>, #params
+        ) -> Result<Call<'s, B, { N }>, Error> {
+            #checks
+            Ok(Call { db, #bindings })
+        }
+
+        impl<B: Backend, const N: primitive::usize> Call<'_, B, { N }> {
+            pub fn run<const R: primitive::usize, const W: primitive::usize>(
+                self, cx: &mut super::Context<B, { R }, { W }>, policy: Policy,
+            ) -> Report<primitive::u32> {
+                if policy.instruction_budget() >= K {
+                    self.run_inner::<false, { R }, { W }>(cx, policy)
+                } else {
+                    self.run_inner::<true, { R }, { W }>(cx, policy)
+                }
+            }
+
+            fn run_inner<const METERED: primitive::bool, const R: primitive::usize, const W: primitive::usize>(
+                self, cx: &mut super::Context<B, { R }, { W }>, policy: Policy,
+            ) -> Report<primitive::u32> {
+                let mut state = policy.start();
+                loop {
+                    let outcome = match self.db.begin(cx) {
+                        Err(fault) => Err(fault),
+                        Ok(mut tx) => match self.body::<{ METERED }>(&mut tx, &mut state) {
+                            Ok(value) => Attempt::commit(tx).map(|()| value),
+                            Err(fault) => {
+                                Attempt::abort(tx);
+                                Err(fault)
+                            }
+                        },
+                    };
+                    match state.finish(outcome) {
+                        ControlFlow::Break(report) => return report,
+                        ControlFlow::Continue(next) => state = next,
+                    }
+                }
+            }
+
+            #[inline]
+            fn body<const METERED: primitive::bool>(
+                &self, _tx: &mut impl Attempt, state: &mut AttemptState,
+            ) -> Result<primitive::u32, Fault> {
+                #body
+            }
+        }
+    }
+}
+
+fn value(v: Value) -> TokenStream {
+    match v {
+        Value::Constant(n) => quote!(#n),
+        Value::Scalar(i) => {
+            let arg = argument(i);
+            quote!(self.#arg)
+        }
+        Value::Register(i) => TokenTree::Ident(register(i)).into(),
+    }
+}
+
+fn expression(expr: Expression) -> TokenStream {
+    match expr {
+        Expression::Copy(v) => value(v),
+        Expression::Read(i) => {
+            let arg = argument(i);
+            quote!(Attempt::read(_tx, self.#arg)?)
+        }
+        Expression::SameSlot(a, b) => {
+            let (a, b) = (argument(a), argument(b));
+            quote!(self.#a == self.#b)
+        }
+        Expression::CheckedAdd(a, b) | Expression::CheckedSub(a, b) => {
+            let (a, b) = (value(a), value(b));
+            let op = if matches!(expr, Expression::CheckedAdd(..)) {
+                quote!(checked_add)
+            } else {
+                quote!(checked_sub)
+            };
+            quote!(primitive::u32::#op(#a, #b).ok_or(Fault::Arithmetic)?)
+        }
+        Expression::Less(a, b) => {
+            let (a, b) = (value(a), value(b));
+            quote!(#a < #b)
+        }
+        Expression::Equal(a, b) => {
+            let (a, b) = (value(a), value(b));
+            quote!(#a == #b)
+        }
+    }
+}
+
+// Verification guarantees properly nested forward branches. Build one Rust
+// block per branch, including when several branches share a join point.
+fn body(program: &VerifiedProgram) -> TokenStream {
+    let mut blocks = Vec::new();
+    let mut code = TokenStream::new();
+    for (pc, &op) in program.instructions().iter().enumerate() {
+        while matches!(blocks.last(), Some((end, _, _)) if *end == pc) {
+            let (_, condition, mut parent): (_, _, TokenStream) = blocks.pop().unwrap();
+            parent.extend(quote!(if #condition { #code }));
+            code = parent;
+        }
+        code.extend(quote!(if METERED {
+            state.charge()?;
+        }));
+        match op {
+            Instruction::If { condition, end } => {
+                blocks.push((end, value(condition), std::mem::take(&mut code)));
+            }
+            Instruction::Let(dst, expr) => {
+                let reg = register(dst);
+                let ty = match program.registers()[dst] {
+                    Type::Bool => quote!(primitive::bool),
+                    Type::U32 => quote!(primitive::u32),
+                };
+                let expr = expression(expr);
+                code.extend(quote!(let #reg: #ty = #expr;));
+            }
+            Instruction::Write(i, v) => {
+                let (arg, v) = (argument(i), value(v));
+                code.extend(quote!(Attempt::write(_tx, self.#arg, #v)?;));
+            }
+            Instruction::Return(v) => {
+                let v = value(v);
+                code.extend(quote!(return Ok(#v);));
+            }
+            Instruction::Abort(v) => {
+                let v = value(v);
+                code.extend(quote!(return Err(Fault::Aborted(#v));));
+            }
+            Instruction::Retry => code.extend(quote!(return Err(Fault::WouldBlock);)),
+        }
+    }
+    code
+}

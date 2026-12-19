@@ -2,3 +2,6 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+mod transactions;
+pub use transactions::bank;

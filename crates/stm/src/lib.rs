@@ -7,6 +7,57 @@ use core::ops::ControlFlow;
 
 pub use stm_spi::{self as spi, Attempt, Backend, ConflictReason, Counters, Fault};
 
+#[cfg(feature = "macros")]
+#[doc(hidden)]
+pub use {core as __core, stm_macros::stm_module as __stm_module};
+
+/// Compile a module of bounded transactions and its typed store API.
+///
+/// A `pub mod` contains one or more `pub transaction` definitions taking
+/// `Var` handles and `u32` scalars and returning `u32`. M1 supports immutable
+/// `let` bindings, `if` without `else`, `return` or a final expression, checked
+/// `+` and `-`, comparisons `<` and `==`, and the built-ins `same_slot`, `read`,
+/// `write`, `abort(code)` and `retry()`. Arbitrary Rust calls, macros, external
+/// state and loops are forbidden. `retry()` returns [`Error::WouldBlock`].
+///
+/// Each transaction's `bind` checks handle ownership and fixes the inputs.
+/// `Call::run` retries only conflicts and returns a [`Report`] after cleanup.
+/// `K` bounds instructions per attempt. `READ_BOUND` and `WRITE_BOUND` bound
+/// distinct cell arguments read and written. `PROGRAM_HASH` identifies the
+/// normalized program for comparison with host-side builds.
+///
+/// ```
+/// use stm::{Backend, Error, Policy, stm_module};
+///
+/// stm_module! {
+///     pub mod counter {
+///         pub transaction increment(cell: Var) -> u32 {
+///             let next = read(cell) + 1;
+///             write(cell, next);
+///             next
+///         }
+///     }
+/// }
+///
+/// fn example<B: Backend>() -> Result<(), Error> {
+///     let db = counter::Stm::<B, 1>::new([41]);
+///     let mut cx = counter::Context::<B, 1, 1>::new();
+///     let call = counter::increment::bind(&db, db.tvar(0)?)?;
+///     let report = call.run(&mut cx, Policy::max_attempts(3)?);
+///     assert_eq!(report.result?, 42);
+///     assert_eq!(db.into_values(), [42]);
+///     Ok(())
+/// }
+/// ```
+#[cfg(feature = "macros")]
+#[macro_export]
+macro_rules! stm_module {
+    ($($input:tt)*) => {
+        // Preserve the runtime's identity even if its dependency is renamed.
+        $crate::__stm_module! { $crate $($input)* }
+    };
+}
+
 /// A rejected input or the terminal failure of a request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {

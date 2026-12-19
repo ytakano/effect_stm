@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-mod counter;
+use stm::stm_module;
+include!("counter/mod.rs");
 mod probe;
 
 use counter::{Context, Stm, add};
@@ -158,4 +159,44 @@ fn body_faults_abort_once_and_allow_immediate_reuse() {
         assert_eq!(cx.take_counters(), counts(1, 1));
         assert_eq!(db.into_values(), [11]);
     }
+}
+
+#[test]
+fn nested_scopes_and_mixed_arguments_share_the_same_store() {
+    let db = Stm::<Probe, 2>::new([10, 20]);
+    let other = Stm::<Probe, 2>::new([10, 20]);
+    let mut cx = Context::<Probe, 2, 1>::new();
+    let policy = Policy::max_attempts(2).unwrap();
+    assert!(matches!(
+        counter::nested::bind(&db, db.tvar(0).unwrap(), 1, other.tvar(1).unwrap()),
+        Err(Error::ForeignStore)
+    ));
+    for (state, result) in [(1, 20), (9, 10), (2, 3)] {
+        let call =
+            counter::nested::bind(&db, db.tvar(0).unwrap(), state, db.tvar(1).unwrap()).unwrap();
+        assert_eq!(call.run(&mut cx, policy).result, Ok(result));
+    }
+    let call = counter::usize::bind(&db).unwrap();
+    assert_eq!(call.run(&mut cx, policy).result, Err(Error::WouldBlock));
+    assert_eq!(cx.take_counters(), counts(4, 3));
+    assert_eq!(db.into_values(), [3, 20]);
+}
+
+#[test]
+fn long_bind_preserves_positional_arguments() -> Result<(), Error> {
+    let db = Stm::<Probe, 3>::new([0; 3]);
+    let mut cx = Context::<Probe, 0, 3>::new();
+    let call = counter::write_three::bind(
+        &db,
+        db.tvar(2)?,
+        17,
+        db.tvar(0)?,
+        23,
+        db.tvar(1)?,
+        5,
+        db.tvar(2)?,
+    )?;
+    assert_eq!(call.run(&mut cx, Policy::max_attempts(1)?).result, Ok(17));
+    assert_eq!(db.into_values(), [23, 5, 17]);
+    Ok(())
 }
