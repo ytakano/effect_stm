@@ -325,3 +325,6 @@ mod chains;
 
 #[path = "typed_words.rs"]
 mod typed_words;
+
+#[path = "catalog.rs"]
+mod catalog;

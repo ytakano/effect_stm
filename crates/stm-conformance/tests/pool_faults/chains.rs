@@ -11,7 +11,7 @@ const FREE: [u32; 8] = [0, 0, 2, 1, 10, 0, 0, 1];
 
 type Observed<B> = Fixture<AfterWrite<Inspect<B>>>;
 
-fn store<B: Backend, M: stm::PoolPolicy, const L: u32, const D: u32, const N: usize>(
+pub(super) fn store<B: Backend, M: stm::PoolPolicy, const L: u32, const D: u32, const N: usize>(
     cells: [u32; N],
 ) -> Stm<Observed<B>, N, stm::TypedPool<L, D, Reading, M>> {
     from_snapshot(cells, || {

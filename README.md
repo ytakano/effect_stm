@@ -9,3 +9,5 @@ EffectSTM: Software transactional memory for Rust with restricted transaction ef
 [型付きノード](plan/typed_nodes.md)では、[Arena](crates/stm-workloads/src/readings.rs) と
 [世代付き参照を持つ Pool](crates/stm-workloads/src/chains.rs) に構造体を格納し、
 全体または1フィールドずつ読み書きできます。
+[リストと二分探索木の例](crates/stm-conformance/README.md#型付きリストと二分探索木)では
+`id` だけで探索し、木から両子を持つ根を削除するときは後継の値全体を移します。

@@ -15,6 +15,10 @@ use inspect::Inspect;
 use stm::{Backend, ConflictReason, Error, Fault, FreeList, Policy, Report};
 use stm_backends::{GlobalLock, Norec, Tl2};
 use stm_workloads::{pools, words};
+#[path = "support/catalog_calls.rs"]
+mod catalog_calls;
+#[path = "oracle/catalog.rs"]
+pub mod catalog_oracle;
 #[path = "oracle/pool.rs"]
 pub mod pool_oracle;
 #[path = "oracle/structures.rs"]
@@ -537,6 +541,8 @@ fn circular_scans_preserve_the_failure_reason_and_reuse_logs() {
     circular_scan::<Norec>();
 }
 
+#[path = "pool_faults/catalog.rs"]
+mod catalog_faults;
 #[path = "pool_faults/chains.rs"]
 mod chain_faults;
 #[path = "pool_faults/structures.rs"]

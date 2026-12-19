@@ -66,6 +66,36 @@ fn typed_pool_programs_keep_their_policy_specific_v3_hashes() {
         ]
     );
     check!(
+        erase,
+        4,
+        [
+            0xb94f_5ea1_651c_c867,
+            0x8567_d1dc_b9d7_2005,
+            0x2851_967c_7ad0_7388,
+            0xce4f_27c4_8218_a0d3
+        ]
+    );
+    check!(
+        insert,
+        3,
+        [
+            0xc37a_6b33_4eb3_a40d,
+            0x53ed_635d_cd3d_45f1,
+            0x49df_442c_5b4f_a956,
+            0xeb7b_4259_7190_e1e0
+        ]
+    );
+    check!(
+        remove,
+        3,
+        [
+            0x9465_da44_56fa_f590,
+            0xd532_2c6e_03fe_45f3,
+            0x960f_bbb1_e31c_0ad2,
+            0x7617_4621_f1a4_89fd
+        ]
+    );
+    check!(
         install,
         1,
         [

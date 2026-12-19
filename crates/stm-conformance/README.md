@@ -600,3 +600,67 @@ STM_REPLAY="$(grep '^chains-worker-fields ' target/stm-opacity/chains-tl2-bounde
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
+
+## 型付きリストと二分探索木
+
+[chains](../stm-workloads/src/chains.rs) は `Reading { id: u32, value: u32 }` を格納する。
+リストは上記の `prepend` で重複する id も先頭に追加できる。`erase` は先頭3件のうち
+最初に一致した id のノードを削除して1を返す。末端まで調べて不在なら0を返す。
+4件目が残っていればその id にかかわらず `Aborted(3)` で中止する。
+
+木の `insert` と `remove` は根と左右の葉だけを探索し、成功時に1、
+重複挿入や存在しないキーの削除では無変更で0を返す。孫の位置への挿入は
+確保前に `Aborted(3)` で中止する。下の例では左右の子を持つ根を削除する。
+後継の右の葉から `id` と `value` をまとめて根に移し、右リンクを外して葉を解放する。
+根の番号は変わらない。
+
+```rust
+use stm_workloads::chains::{Context, Reading, Stm, insert, remove};
+fn example<B: stm::Backend>() -> Result<(), stm::Error> {
+    let db = Stm::<B, 18>::with_typed_pool::<3, 2, Reading, stm::FreeList>(0)?;
+    let mut cx = Context::<_, 18, 18>::new();
+    let policy = stm::Policy::max_attempts(3)?;
+    for (id, value) in [(2, 20), (1, 10), (3, 30)] {
+        let call = insert::bind(&db, db.pool_for_worker(0)?, Reading { id, value })?;
+        assert_eq!(call.run(&mut cx, policy).result?, 1);
+    }
+    let call = remove::bind(&db, db.pool_for_worker(0)?, 2)?;
+    assert_eq!(call.run(&mut cx, policy).result?, 1);
+    assert_eq!(&db.into_values()[3..5], &[3, 30]);
+    Ok(())
+}
+```
+
+各欄は I / レジスタ数 / K / R / W。WorkerFreeList はリストで4分割、木で3分割し、
+予約領域は順に22、20セル。他の3方式は19、18セル。各操作を1取引で行う。
+
+| 取引 | FreeList | Bitmap | HierarchicalBitmap | WorkerFreeList |
+|---|---|---|---|---|
+| erase | 144/62/78/19/12 | 141/62/77/19/9 | 141/62/77/19/9 | 144/62/78/22/12 |
+| insert | 134/54/75/18/18 | 132/58/74/18/18 | 132/54/74/18/18 | 142/60/79/20/19 |
+| remove | 163/63/70/18/18 | 158/63/69/18/17 | 158/63/69/18/17 | 163/63/70/20/20 |
+
+全12組で38境界例と4取引各100 seed × 1,000要求を照合する。各 seed で容量を
+超える回数の追加と削除を成功させる。リストの順序、木の中間順、全フィールド、
+到達集合、空き集合、解放済みの値や世代を含む全22セルを独立モデルと比較する。
+後継を移す途中の `ReadFull` と `WriteFull`、各書込直後の中止・競合を含め、
+失敗後は同じ作業領域を再利用する。
+
+`catalog-<方式ID>.txt` には各バックエンドで空き管理4方式 × 6場面の選択列を記録する。
+2ワーカー各1試行、割込み2回まで、各試行の読書き合計は最大26回。
+重複、隣接ノードの削除、探索の打切り、後継移動を扱う。
+新旧のフィールドが混在する履歴は実行中・中止後ともに拒否する。
+別に、読取中の解放・再確保と、実スレッドによる各場面の競合も検査する。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test visibility catalog -- --nocapture
+cargo +stable test --locked -p stm-conformance --test sequential extensions::catalog
+cargo +stable test --locked -p stm-conformance --test pool_faults catalog_faults
+cargo +stable test --locked -p stm-conformance --release --test pool_faults catalog_faults
+cargo +stable test --locked -p stm-conformance --test differential catalog_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential catalog_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+STM_REPLAY="$(grep '^catalog-worker-successor ' target/stm-opacity/catalog-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```

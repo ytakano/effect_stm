@@ -1,9 +1,10 @@
 # 固定長の Arena と Pool に構造体を格納する設計
 
 [Issue #3](https://github.com/ytakano/effect_stm/issues/3) の仕様。N1 の[型付き Arena](../crates/stm-workloads/src/readings.rs)と
-N2 の[型付き Pool](../crates/stm-workloads/src/chains.rs)を実装済み。N3・N4 は未実装。
-検査と再生の手順は [Arena](../crates/stm-conformance/README.md#型付き-arena) と
-[Pool](../crates/stm-conformance/README.md#型付き-pool) を参照。
+N2 の[型付き Pool](../crates/stm-workloads/src/chains.rs)、N3 のリストと二分探索木を実装済み。N4 は未実装。
+検査と再生の手順は [Arena](../crates/stm-conformance/README.md#型付き-arena)、
+[Pool](../crates/stm-conformance/README.md#型付き-pool)、
+[リストと二分探索木](../crates/stm-conformance/README.md#型付きリストと二分探索木) を参照。
 [DSL 拡張1〜4c](dsl_extensions.md) の演算、場所の解決、上限付き探索、参照と空き管理を引き継ぐ。
 [DSL の値型](dsl_value_types.md) の V1・V2 を前提とする。N4 は V4 の整数も使用する。
 
@@ -189,6 +190,8 @@ Arena で参照と右辺が既知の場合、全体の読取は解決1・読取3
   到達可能な使用中集合と空き集合が全ノードを重複なく覆うことを確認する。
   探索は id だけを読み、後継移動は全体操作を使う。既存の `remove` の62レジスタに読取成分1個を加えて
   63本と見積もる。全方式の実際の展開数とログ上限を記録し、単一取引に収まることを合格条件とする。
+  実装した `chains::remove` は4方式とも63本、展開後の命令数は FreeList と WorkerFreeList で163、
+  Bitmap と HierarchicalBitmap で158。最長経路はそれぞれ70、69命令。
 - **N4　他のスカラー**　V1 で公開した `bool` を構造体の共有フィールドに許し、V4 完了後に `i32, u64, i64` を加える。
   `Sample` の配置と課金、整数の境界値、不正な `bool` 符号を検査する。
   語間の失敗・競合で異なる更新の語が混在した値を返さないことを確かめる。

@@ -562,3 +562,6 @@ mod structure_cases;
 
 #[path = "chains.rs"]
 mod chain_cases;
+
+#[path = "catalog.rs"]
+mod catalog_cases;

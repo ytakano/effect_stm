@@ -110,7 +110,11 @@ mod readings;
 #[path = "chains.rs"]
 mod chains;
 
+#[path = "catalog.rs"]
+mod catalog;
+
 pub(super) fn check<B: Backend>() {
+    exhaust::<B, _>("catalog-", catalog::CASES);
     exhaust::<B, _>("chains-", chains::CASES);
     exhaust::<B, _>("chains-stack-", chains::STACKS);
     exhaust::<B, _>("readings-", readings::CASES);
@@ -129,6 +133,9 @@ pub(super) fn check<B: Backend>() {
 }
 
 pub(super) fn replay<B: Backend>(name: &str, choices: &str) {
+    if let Some(&case) = catalog::CASES.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
     if let Some(&case) = chains::CASES.iter().find(|case| case.name() == name) {
         return replay_one::<B, _>(case, choices);
     }

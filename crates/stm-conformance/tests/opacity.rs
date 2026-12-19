@@ -468,6 +468,13 @@ mod readings_races;
 #[path = "opacity/chains_races.rs"]
 mod chains_races;
 
+#[path = "support/catalog_calls.rs"]
+mod catalog_calls;
+#[path = "oracle/catalog.rs"]
+pub mod catalog_oracle;
+#[path = "opacity/catalog_races.rs"]
+mod catalog_races;
+
 #[path = "oracle/pool.rs"]
 pub mod pool_oracle;
 #[path = "oracle/structures.rs"]

@@ -61,6 +61,8 @@ pub use reading_transactions::readings;
 
 #[path = "chains.rs"]
 mod chain_transactions;
-/// A four-record chain and single-slot transactions for generation checks.
+/// A four-record list, a tree with a root and two leaves, and single-slot
+/// transactions for generation checks. List erasure examines up to three
+/// records. Tree operations compare IDs and move whole readings.
 /// Use a separate store for each pool shape.
 pub use chain_transactions::chains;

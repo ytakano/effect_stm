@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::SystemTime;
 
+#[path = "visibility/catalog.rs"]
+mod catalog;
+
 #[path = "visibility/typed_arena.rs"]
 mod typed_arena;
 

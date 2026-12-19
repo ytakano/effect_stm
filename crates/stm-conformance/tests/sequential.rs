@@ -140,3 +140,8 @@ pub mod structure_oracle;
 
 #[path = "support/structure_calls.rs"]
 mod structure_calls;
+
+#[path = "support/catalog_calls.rs"]
+mod catalog_calls;
+#[path = "oracle/catalog.rs"]
+pub mod catalog_oracle;
