@@ -12,3 +12,6 @@ mod global;
 mod norec;
 #[cfg(feature = "tl2-bounded")]
 mod tl2;
+
+#[cfg(feature = "global-try")]
+pub use global::GlobalLock;
