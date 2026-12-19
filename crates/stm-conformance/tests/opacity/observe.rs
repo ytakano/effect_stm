@@ -1,0 +1,138 @@
+//! One executing worker at a time. A permit covers one event, including
+//! exactly one backend access for an atomic step. A disconnected controller
+//! lets a worker finish without blocking, including during guard cleanup.
+
+use super::history::Event;
+use std::{
+    cell::RefCell,
+    marker::PhantomData,
+    sync::mpsc::{self, Receiver, Sender},
+    time::Duration,
+};
+use stm::{Attempt, Backend, Fault};
+use stm_backends::model::{Observer, Step};
+
+pub struct Gate {
+    resume: Sender<()>,
+    events: Receiver<Event>,
+}
+
+pub struct Port {
+    resume: Receiver<()>,
+    events: Sender<Event>,
+}
+
+thread_local! {
+    static PORT: RefCell<Option<Port>> = const { RefCell::new(None) };
+}
+
+impl Gate {
+    pub fn new() -> (Gate, Port) {
+        let (go, resume) = mpsc::channel();
+        let (send, events) = mpsc::channel();
+        (
+            Gate { resume: go, events },
+            Port {
+                resume,
+                events: send,
+            },
+        )
+    }
+
+    pub fn next(&self) -> Event {
+        self.resume.send(()).unwrap();
+        self.events
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker did not reach next step")
+    }
+}
+
+impl Port {
+    pub fn run<T>(self, f: impl FnOnce() -> T) -> T {
+        let _ = self.resume.recv();
+        PORT.set(Some(self));
+        let result = f();
+        PORT.take();
+        result
+    }
+}
+
+fn emit(event: Event) {
+    PORT.with_borrow(|port| {
+        if let Some(port) = port
+            && port.events.send(event).is_ok()
+            && !event.terminal()
+        {
+            let _ = port.resume.recv();
+        }
+    });
+}
+
+pub struct Recorder;
+
+impl Observer for Recorder {
+    fn step(step: Step) {
+        emit(Event::Atomic(step));
+    }
+}
+
+pub struct Observed<B>(PhantomData<B>);
+pub struct Tx<T>(T);
+
+impl<B: Backend> Backend for Observed<B> {
+    const ID: &'static str = B::ID;
+    type Store<const N: usize> = B::Store<N>;
+    type Scratch<const R: usize, const W: usize> = B::Scratch<R, W>;
+    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<B::Tx<'a, N, R, W>>;
+
+    fn init<const N: usize>(initial: [u32; N]) -> Self::Store<N> {
+        B::init(initial)
+    }
+
+    fn into_values<const N: usize>(store: Self::Store<N>) -> [u32; N] {
+        B::into_values(store)
+    }
+
+    fn scratch<const R: usize, const W: usize>() -> Self::Scratch<R, W> {
+        B::scratch()
+    }
+
+    fn begin<'a, const N: usize, const R: usize, const W: usize>(
+        store: &'a Self::Store<N>,
+        scratch: &'a mut Self::Scratch<R, W>,
+    ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
+        emit(Event::Begin);
+        let result = B::begin(store, scratch);
+        emit(Event::Began(result.as_ref().map(|_| ()).map_err(|e| *e)));
+        result.map(Tx)
+    }
+}
+
+impl<T: Attempt> Attempt for Tx<T> {
+    fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+        emit(Event::Read(slot));
+        let result = self.0.read(slot);
+        emit(Event::ReadOut(result));
+        result
+    }
+
+    fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        emit(Event::Write(slot, value));
+        let result = self.0.write(slot, value);
+        emit(Event::Wrote(result));
+        result
+    }
+
+    fn commit(self) -> Result<(), Fault> {
+        emit(Event::Commit);
+        let result = self.0.commit();
+        emit(Event::Committed(result));
+        result
+    }
+
+    fn abort(self) {
+        emit(Event::Abort);
+        self.0.abort();
+        emit(Event::Aborted);
+    }
+}

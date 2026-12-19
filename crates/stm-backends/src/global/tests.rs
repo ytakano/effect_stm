@@ -1,4 +1,5 @@
 use super::*;
+use core::sync::atomic::Ordering::SeqCst;
 
 fn assert_idle<const N: usize, const R: usize, const W: usize>(
     store: &Store<N>,

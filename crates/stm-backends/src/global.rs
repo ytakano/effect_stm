@@ -1,6 +1,7 @@
 //! Global lock backend (`global-try`).
 
-use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use crate::atomic::{self, Native, Observer};
+use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Fault, Log, Read};
 
 /// Takes the store lock with one strong CAS, returning a conflict if busy.
@@ -8,6 +9,9 @@ use stm_spi::{Attempt, Backend, ConflictReason, Fault, Log, Read};
 /// aborted attempts need no version checks. Successful attempts serialize
 /// immediately before unlocking, after publishing the entire write set.
 pub struct GlobalLock;
+
+#[cfg(feature = "test-hooks")]
+pub struct Global<H>(PhantomData<H>);
 
 pub struct Store<const N: usize> {
     lock: AtomicU32,
@@ -22,7 +26,8 @@ pub struct Scratch<const R: usize, const W: usize> {
     releases: usize,
 }
 
-pub struct Tx<'a, const N: usize, const R: usize, const W: usize> {
+pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer = Native> {
+    hook: PhantomData<H>,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W>,
     active: bool,
@@ -59,29 +64,59 @@ impl Backend for GlobalLock {
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W>,
     ) -> Result<Tx<'a, N, R, W>, Fault> {
+        Tx::begin(store, scratch)
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl<H: Observer> Backend for Global<H> {
+    const ID: &'static str = GlobalLock::ID;
+    type Store<const N: usize> = Store<N>;
+    type Scratch<const R: usize, const W: usize> = Scratch<R, W>;
+    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H>;
+
+    fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
+        GlobalLock::init(initial)
+    }
+
+    fn into_values<const N: usize>(store: Store<N>) -> [u32; N] {
+        GlobalLock::into_values(store)
+    }
+
+    fn scratch<const R: usize, const W: usize>() -> Scratch<R, W> {
+        GlobalLock::scratch()
+    }
+
+    fn begin<'a, const N: usize, const R: usize, const W: usize>(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W>,
+    ) -> Result<Tx<'a, N, R, W, H>, Fault> {
+        Tx::begin(store, scratch)
+    }
+}
+
+impl<'a, H: Observer, const N: usize, const R: usize, const W: usize> Tx<'a, N, R, W, H> {
+    #[inline]
+    fn begin(store: &'a Store<N>, scratch: &'a mut Scratch<R, W>) -> Result<Self, Fault> {
         // A forgotten SPI guard may have left entries for a different store.
         scratch.log.reset();
-        store
-            .lock
-            .compare_exchange(0, 1, SeqCst, SeqCst)
-            .map_err(|_| Fault::Conflict(ConflictReason::Begin))?;
+        atomic::cas::<H>(&store.lock, 0, 1).map_err(|_| Fault::Conflict(ConflictReason::Begin))?;
         #[cfg(test)]
         {
             scratch.acquisitions = scratch.acquisitions.saturating_add(1);
         }
         Ok(Tx {
+            hook: PhantomData,
             store,
             scratch,
             active: true,
         })
     }
-}
 
-impl<const N: usize, const R: usize, const W: usize> Tx<'_, N, R, W> {
     fn release(&mut self) {
         if self.active {
             self.active = false;
-            self.store.lock.store(0, SeqCst);
+            atomic::store::<H>(&self.store.lock, 0);
             self.scratch.log.reset();
             #[cfg(test)]
             {
@@ -91,18 +126,18 @@ impl<const N: usize, const R: usize, const W: usize> Tx<'_, N, R, W> {
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize> Drop for Tx<'_, N, R, W> {
+impl<H: Observer, const N: usize, const R: usize, const W: usize> Drop for Tx<'_, N, R, W, H> {
     fn drop(&mut self) {
         self.release();
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize> Attempt for Tx<'_, N, R, W> {
+impl<H: Observer, const N: usize, const R: usize, const W: usize> Attempt for Tx<'_, N, R, W, H> {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         let cell = self.store.cells.get(slot).ok_or(Fault::OutOfBounds)?;
         match self.scratch.log.read(slot)? {
             Read::Pending(value) => Ok(value),
-            Read::Shared(observation) => observation.record(cell.load(SeqCst), ()),
+            Read::Shared(observation) => observation.record(atomic::candidate::<H>(slot, cell), ()),
         }
     }
 
@@ -117,7 +152,7 @@ impl<const N: usize, const R: usize, const W: usize> Attempt for Tx<'_, N, R, W>
         // Only write() populates the private log after begin() resets it.
         // Every slot is already in bounds for this same, fixed-size store.
         for entry in self.scratch.log.writes() {
-            self.store.cells[entry.slot].store(entry.value, SeqCst);
+            atomic::store::<H>(&self.store.cells[entry.slot], entry.value);
         }
         self.release();
         Ok(())

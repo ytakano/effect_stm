@@ -1,0 +1,286 @@
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "model")]
+#[path = "opacity/explore.rs"]
+mod explore;
+#[path = "opacity/history.rs"]
+mod history;
+#[path = "opacity/observe.rs"]
+mod observe;
+
+use history::Event;
+use observe::{Gate, Observed, Recorder};
+use std::thread;
+use stm::{Backend, ConflictReason, Error, Policy, Report};
+use stm_backends::{
+    GlobalLock,
+    model::{Global, Step},
+};
+
+stm::stm_module! {
+    pub mod ops {
+        pub transaction inc(x: Var) -> u32 {
+            let n = read(x) + 1;
+            write(x, n);
+            n
+        }
+
+        pub transaction skew(own: Var, other: Var) -> u32 {
+            let was = read(own);
+            if read(other) == 1 { write(own, 0); }
+            was
+        }
+
+        pub transaction publish(x: Var, y: Var, left: u32) -> u32 {
+            write(x, left);
+            write(y, 100 - left);
+            left
+        }
+
+        pub transaction sum(x: Var, y: Var, cancel: u32) -> u32 {
+            let total = read(x) + read(y);
+            // Detect a mixed snapshot even on the explicit abort path.
+            if total == 100 {
+                if cancel == 1 { abort(7); }
+                return total;
+            }
+            abort(9);
+        }
+
+        pub transaction discard(x: Var) -> u32 {
+            write(x, 99);
+            if read(x) == 99 { abort(7); }
+            abort(9);
+        }
+    }
+}
+
+type Db<B> = ops::Stm<B, 2>;
+type Cx<B> = ops::Context<B, 2, 2>;
+
+#[derive(Clone, Copy, Debug)]
+enum Program {
+    Inc,
+    Skew(usize),
+    Publish(u32),
+    Sum(bool),
+    Discard,
+}
+use Program::*;
+
+impl Program {
+    fn run<B: Backend>(self, db: &Db<B>, cx: &mut Cx<B>, limit: u32) -> Report<u32> {
+        let policy = Policy::max_attempts(limit).unwrap();
+        let var = |i| db.tvar(i).unwrap();
+        match self {
+            Inc => ops::inc::bind(db, var(0)).unwrap().run(cx, policy),
+            Skew(i) => ops::skew::bind(db, var(i), var(1 - i))
+                .unwrap()
+                .run(cx, policy),
+            Publish(left) => ops::publish::bind(db, var(0), var(1), left)
+                .unwrap()
+                .run(cx, policy),
+            Sum(cancel) => ops::sum::bind(db, var(0), var(1), u32::from(cancel))
+                .unwrap()
+                .run(cx, policy),
+            Discard => ops::discard::bind(db, var(0)).unwrap().run(cx, policy),
+        }
+    }
+
+    fn accepts(self, report: &Report<u32>) -> bool {
+        let conflict = matches!(report.result, Err(Error::RetryLimit { .. }));
+        report.attempts == 1
+            && report.conflicts == u32::from(conflict)
+            && (conflict
+                || match self {
+                    Inc => matches!(report.result, Ok(1 | 2)),
+                    Skew(_) => report.result == Ok(1),
+                    Publish(x) => report.result == Ok(x),
+                    Sum(false) => report.result == Ok(100),
+                    Sum(true) | Discard => report.result == Err(Error::Aborted(7)),
+                })
+    }
+
+    fn check(self, report: &Report<u32>) {
+        assert!(self.accepts(report), "{self:?}: {report:?}");
+    }
+}
+
+// The second worker runs until completion, even when it cannot get past
+// begin(). Do not wait for both workers to reach an optimistic read barrier.
+fn stopped<B: Backend>(
+    initial: [u32; 2],
+    programs: [Program; 2],
+    mut stop: impl FnMut(Event) -> bool,
+    limit: u32,
+) -> ([Report<u32>; 2], [u32; 2]) {
+    let db = Db::<Observed<B>>::new(initial);
+    let mut first = Cx::new();
+    let mut second = Cx::new();
+    let reports = thread::scope(|scope| {
+        let (gate, port) = Gate::new();
+        let holder = scope.spawn(|| port.run(|| programs[0].run(&db, &mut first, 1)));
+        loop {
+            let event = gate.next();
+            if stop(event) {
+                break;
+            }
+            assert!(!event.terminal(), "missed stop before {event:?}");
+        }
+        let contender = programs[1].run(&db, &mut second, limit);
+        // Disconnecting also releases the worker during unwinding.
+        drop(gate);
+        [holder.join().unwrap(), contender]
+    });
+    if limit > 1 {
+        // C10: both contexts must be immediately reusable on this store.
+        assert_eq!(Inc.run(&db, &mut second, 1).result, Ok(2));
+        assert_eq!(Inc.run(&db, &mut first, 1).result, Ok(3));
+    }
+    (reports, db.into_values())
+}
+
+fn after_reads(n: usize) -> impl FnMut(Event) -> bool {
+    let mut seen = 0;
+    move |event| {
+        seen += usize::from(matches!(event, Event::ReadOut(Ok(_))));
+        seen == n
+    }
+}
+
+fn contention<B: Backend>(exclusive: bool, lock_conflict: ConflictReason) {
+    let busy = Err(Error::RetryLimit {
+        last: ConflictReason::Begin,
+    });
+    let ([a, b], values) = stopped::<B>([0, 0], [Inc, Inc], after_reads(1), 1);
+    Inc.check(&a);
+    Inc.check(&b);
+    if exclusive {
+        assert_eq!((a.result, b.result), (Ok(1), busy));
+    } else {
+        assert_eq!(b.result, Ok(1));
+    }
+    assert_eq!(values, [2 - a.conflicts - b.conflicts, 0]);
+
+    let ([a, b], values) = stopped::<B>([1, 1], [Skew(0), Skew(1)], after_reads(2), 1);
+    Skew(0).check(&a);
+    Skew(1).check(&b);
+    if exclusive {
+        assert_eq!((a.result, b.result), (Ok(1), busy));
+    } else {
+        assert_eq!(b.result, Ok(1));
+    }
+    assert_ne!(values, [0, 0]);
+    assert_eq!(values, [a.conflicts, b.conflicts]);
+
+    for cancel in [false, true] {
+        for (initial, left) in [([60, 40], 30), ([30, 70], 60)] {
+            let ([reader, writer], values) =
+                stopped::<B>(initial, [Sum(cancel), Publish(left)], after_reads(1), 1);
+            Sum(cancel).check(&reader);
+            Publish(left).check(&writer);
+            if exclusive {
+                assert_eq!(reader.conflicts, 0);
+                assert_eq!(writer.result, busy);
+                assert_eq!(values, initial);
+            } else {
+                assert_eq!(writer.result, Ok(left));
+                assert_eq!(values, [left, 100 - left]);
+            }
+            let ([writer, reader], values) = stopped::<B>(
+                initial,
+                [Publish(left), Sum(cancel)],
+                |e| matches!(e, Event::Atomic(Step::Store(v)) if v == left),
+                1,
+            );
+            Publish(left).check(&writer);
+            Sum(cancel).check(&reader);
+            assert_eq!(writer.result, Ok(left));
+            assert_eq!(reader.conflicts, 1);
+            if exclusive {
+                assert_eq!(reader.result, busy);
+            }
+            assert_eq!(values, [left, 100 - left]);
+        }
+    }
+
+    let ([holder, contender], values) = stopped::<B>(
+        [0, 0],
+        [Inc, Inc],
+        |e| matches!(e, Event::Atomic(Step::Cas(Ok(_)))),
+        3,
+    );
+    assert_eq!(holder.result, Ok(1));
+    assert_eq!(
+        contender,
+        Report {
+            result: Err(Error::RetryLimit {
+                last: lock_conflict
+            }),
+            attempts: 3,
+            conflicts: 3,
+        }
+    );
+    assert_eq!(values, [3, 0]);
+}
+
+#[test]
+fn global_lock_preserves_the_public_unit_struct_pattern_and_constructor() {
+    fn reconstruct(GlobalLock: GlobalLock) -> GlobalLock {
+        GlobalLock {}
+    }
+    let GlobalLock = reconstruct(GlobalLock);
+}
+
+#[test]
+fn c05_c06_c07_c10_global() {
+    contention::<Global<Recorder>>(true, ConflictReason::Begin);
+}
+
+// No observer, scheduler or shared trace. The generated body itself checks
+// the pair before it can abort or attempt a commit.
+fn concurrent<B: Backend>() {
+    let db = Db::<B>::new([60, 40]);
+    let start = std::sync::Barrier::new(2);
+    let expected = thread::scope(|s| {
+        let writer = s.spawn(|| {
+            let mut cx = Cx::new();
+            let mut left = 60;
+            start.wait();
+            for _ in 0..10_000 {
+                let publish = Publish(90 - left);
+                let result = publish.run(&db, &mut cx, 1);
+                publish.check(&result);
+                if let Ok(next) = result.result {
+                    left = next;
+                }
+            }
+            left
+        });
+        let mut cx = Cx::new();
+        start.wait();
+        for i in 0..10_000 {
+            let sum = Sum(i % 2 == 0);
+            sum.check(&sum.run(&db, &mut cx, 1));
+        }
+        writer.join().unwrap()
+    });
+    let final_values = db.into_values();
+    assert_eq!(final_values, [expected, 100 - expected]);
+    // No fairness assumption about the host scheduler. Check all outcomes
+    // uncontended as well, even if a worker repeatedly lost the race.
+    let db = Db::<B>::new(final_values);
+    let mut cx = Cx::new();
+    let next = 90 - expected;
+    assert_eq!(Publish(next).run(&db, &mut cx, 1).result, Ok(next));
+    assert_eq!(Sum(false).run(&db, &mut cx, 1).result, Ok(100));
+    for program in [Sum(true), Discard] {
+        assert_eq!(program.run(&db, &mut cx, 1).result, Err(Error::Aborted(7)));
+    }
+    assert_eq!(db.into_values(), [next, 100 - next]);
+}
+
+#[test]
+fn c07_global_without_a_shared_log() {
+    concurrent::<GlobalLock>();
+}

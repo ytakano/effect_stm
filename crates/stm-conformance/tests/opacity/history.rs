@@ -1,0 +1,251 @@
+//! The worker ID is also the attempt ID (no retries). Check both total
+//! orders independently at every prefix. A later response can never repair
+//! a prefix for which neither order had a legal completion.
+
+use stm::Fault;
+use stm_backends::model::Step;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    Begin,
+    Began(Result<(), Fault>),
+    Read(usize),
+    ReadOut(Result<u32, Fault>),
+    Write(usize, u32),
+    Wrote(Result<(), Fault>),
+    Commit,
+    Committed(Result<(), Fault>),
+    Abort,
+    Aborted,
+    Atomic(Step),
+}
+use Event::*;
+
+impl Event {
+    pub fn terminal(self) -> bool {
+        matches!(self, Began(Err(_)) | Committed(_) | Aborted)
+    }
+}
+
+enum Op {
+    Read(usize, u32),
+    Write(usize, u32),
+}
+
+#[derive(Default)]
+struct Attempt {
+    started: bool,
+    after_other: bool,
+    pending: Option<Event>,
+    failed: bool,
+    committed: Option<bool>,
+    operations: Vec<Op>,
+}
+
+impl Attempt {
+    fn accept(&mut self, event: Event, other_finished: bool) -> bool {
+        if self.committed.is_some() {
+            return false;
+        }
+        match (self.pending, event) {
+            (None, Begin) if !self.started => {
+                self.started = true;
+                self.after_other = other_finished;
+                self.pending = Some(event);
+            }
+            (Some(_), Atomic(_)) => {}
+            (Some(Begin), Began(result)) => {
+                self.pending = None;
+                if result.is_err() {
+                    self.committed = Some(false);
+                }
+            }
+            (None, Read(0..2) | Write(0..2, _) | Commit | Abort)
+                if self.started && (!self.failed || event == Abort) =>
+            {
+                self.pending = Some(event);
+            }
+            (Some(Read(slot)), ReadOut(result)) => {
+                self.pending = None;
+                match result {
+                    Ok(value) => self.operations.push(Op::Read(slot, value)),
+                    Err(_) => self.failed = true,
+                }
+            }
+            (Some(Write(slot, value)), Wrote(result)) => {
+                self.pending = None;
+                match result {
+                    Ok(()) => self.operations.push(Op::Write(slot, value)),
+                    Err(_) => self.failed = true,
+                }
+            }
+            (Some(Commit), Committed(result)) => {
+                self.pending = None;
+                self.committed = Some(result.is_ok());
+            }
+            (Some(Abort), Aborted) => {
+                self.pending = None;
+                self.committed = Some(false);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn execute(&self, mut cells: [u32; 2]) -> Option<[u32; 2]> {
+        for op in &self.operations {
+            match *op {
+                Op::Read(i, v) if cells[i] != v => return None,
+                Op::Read(..) => {}
+                Op::Write(i, v) => cells[i] = v,
+            }
+        }
+        Some(cells)
+    }
+}
+
+fn possible(attempts: &[Attempt; 2], initial: [u32; 2], expected: Option<[u32; 2]>) -> bool {
+    for i in 0..2 {
+        let first = &attempts[i];
+        let second = &attempts[1 - i];
+        if first.after_other {
+            continue;
+        }
+        let Some(tentative) = first.execute(initial) else {
+            continue;
+        };
+        // Without a commit invocation, live attempts complete by abort.
+        // Pending reads and writes have no response to justify or publish.
+        // Only the first transaction can affect another's observations.
+        let outcomes: &[bool] = match (first.committed, first.pending) {
+            (Some(true), _) => &[true],
+            (None, Some(Commit)) => &[false, true],
+            _ => &[false],
+        };
+        for &commit in outcomes {
+            let shared = if commit { tentative } else { initial };
+            let Some(next) = second.execute(shared) else {
+                continue;
+            };
+            // A final store is supplied only after both terminal responses.
+            let result = if second.committed == Some(true) {
+                next
+            } else {
+                shared
+            };
+            if expected.is_none_or(|values| values == result) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// One-based prefix length, with the final store as an optional extra observation.
+pub fn failure(
+    initial: [u32; 2],
+    events: &[(usize, Event)],
+    final_store: Option<[u32; 2]>,
+) -> Option<usize> {
+    let mut attempts = [Attempt::default(), Attempt::default()];
+    for (n, &(id, event)) in events.iter().enumerate() {
+        if id > 1 {
+            return Some(n + 1);
+        }
+        let other_finished = attempts[1 - id].committed.is_some();
+        if !attempts[id].accept(event, other_finished) || !possible(&attempts, initial, None) {
+            return Some(n + 1);
+        }
+    }
+    if final_store.is_some()
+        && (attempts.iter().any(|a| a.committed.is_none())
+            || !possible(&attempts, initial, final_store))
+    {
+        return Some(events.len() + 1);
+    }
+    None
+}
+
+const PUBLISH: [(usize, Event); 7] = [
+    (0, Begin),
+    (0, Began(Ok(()))),
+    (0, Write(0, 30)),
+    (0, Wrote(Ok(()))),
+    (0, Write(1, 70)),
+    (0, Wrote(Ok(()))),
+    (0, Commit),
+];
+
+fn observe(left: u32, right: u32) -> [(usize, Event); 9] {
+    [
+        (1, Begin),
+        (1, Began(Ok(()))),
+        (1, Read(0)),
+        (1, Atomic(Step::Candidate(0, 99))),
+        (1, ReadOut(Ok(left))),
+        (1, Read(1)),
+        (1, ReadOut(Ok(right))),
+        (1, Abort),
+        (1, Aborted),
+    ]
+}
+
+#[test]
+fn pending_commit_can_publish_but_may_still_abort() {
+    let initial = [60, 40];
+    let mut h = PUBLISH.to_vec();
+    h.extend(observe(30, 70));
+    assert_eq!(failure(initial, &h, None), None);
+    h.push((
+        0,
+        Committed(Err(Fault::Conflict(stm::ConflictReason::Validation))),
+    ));
+    assert_eq!(failure(initial, &h, None), Some(h.len()));
+    h.pop();
+    h.push((0, Committed(Ok(()))));
+    assert_eq!(failure(initial, &h, Some([30, 70])), None);
+    assert_eq!(failure(initial, &h, Some(initial)), Some(h.len() + 1));
+    let mut h = PUBLISH.to_vec();
+    h.extend(observe(60, 40));
+    h.push((
+        0,
+        Committed(Err(Fault::Conflict(stm::ConflictReason::Validation))),
+    ));
+    assert_eq!(failure(initial, &h, Some(initial)), None);
+}
+
+#[test]
+fn mixed_pair_fails_at_second_response_even_when_reader_aborts() {
+    let mut h = PUBLISH.to_vec();
+    h.extend(observe(60, 70));
+    h.push((0, Committed(Ok(()))));
+    assert_eq!(failure([60, 40], &h, None), Some(PUBLISH.len() + 7));
+}
+
+#[test]
+fn real_time_applies_to_aborted_readers_and_failed_commits_do_not_publish() {
+    let mut h = PUBLISH.to_vec();
+    h.push((0, Committed(Ok(()))));
+    h.extend(observe(60, 40));
+    assert_eq!(failure([60, 40], &h, None), Some(PUBLISH.len() + 1 + 5));
+    let mut h = PUBLISH[..6].to_vec();
+    h.extend(observe(30, 70));
+    assert_eq!(failure([60, 40], &h, None), Some(6 + 5));
+}
+
+#[test]
+fn own_last_write_is_visible_until_abort_and_private_afterward() {
+    let mut h = PUBLISH[..6].to_vec();
+    h.extend([
+        (0, Write(0, 11)),
+        (0, Wrote(Ok(()))),
+        (0, Read(0)),
+        (0, ReadOut(Ok(11))),
+        (0, Abort),
+        (0, Aborted),
+    ]);
+    h.extend(observe(60, 40));
+    assert_eq!(failure([60, 40], &h, Some([60, 40])), None);
+    h[9].1 = ReadOut(Ok(30));
+    assert_eq!(failure([60, 40], &h, None), Some(10));
+}

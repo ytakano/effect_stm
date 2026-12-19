@@ -5,11 +5,14 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+model = []
+
 [dev-dependencies]
 stm = { workspace = true, features = ["macros"] }
 syn = "2"
 stm-spi.workspace = true
-stm-backends = { workspace = true, features = ["all-backends"] }
+stm-backends = { workspace = true, features = ["all-backends", "test-hooks"] }
 stm-workloads.workspace = true
 stm-reference.workspace = true
 stm-compiler.workspace = true
