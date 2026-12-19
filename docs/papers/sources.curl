@@ -1,0 +1,83 @@
+# Run from docs/papers in a fresh checkout.
+# See README.md for the two manual ACM downloads (DCTL and TLF).
+fail
+location
+proto = "=https"
+connect-timeout = 20
+max-time = 90
+create-dirs
+
+url = "https://zenodo.org/records/7886718/files/2PLSF-zenodo.pdf"
+output = "pdf/2plsf.pdf"
+
+url = "https://users.cs.utah.edu/~regehr/papers/pldi11-preprint.pdf"
+output = "pdf/csmith.pdf"
+
+url = "https://ppl.stanford.edu/papers/iiswc10.eigenbench.pdf"
+output = "pdf/eigenbench.pdf"
+
+url = "https://timharris.uk/papers/2005-ppopp-composable.pdf"
+output = "pdf/haskell.pdf"
+
+url = "https://www.thinkmind.org/articles/icsea_2025_1_60_10048.pdf"
+output = "pdf/lee.pdf"
+
+url = "https://arxiv.org/pdf/2206.01359v2"
+output = "pdf/mapping.pdf"
+
+url = "https://arxiv.org/pdf/2608.12024v1"
+output = "pdf/measurement.pdf"
+
+url = "https://research-explorer.ista.ac.at/download/4384/5054/IST-2012-74-v1%2B1_Model_checking_transactional_memories.pdf"
+output = "pdf/model.pdf"
+
+url = "https://arxiv.org/pdf/2601.09735v5"
+output = "pdf/multiverse.pdf"
+
+url = "https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2015/n4514.pdf"
+output = "pdf/n4514.pdf"
+
+url = "https://raw.githubusercontent.com/RanjanNischay/ranjannischay.github.io/b07a5e9cad9c7fb0c62b2b78c4d63dccaeb77585/files/SSS_2025_main__.pdf"
+output = "pdf/nestedbto-sss.pdf"
+
+url = "https://www.cs.rochester.edu/u/scott/papers/2010_ppopp_NOrec.pdf"
+output = "pdf/norec.pdf"
+
+url = "https://kapalka.eu/files/opacity-ppopp08.pdf"
+output = "pdf/opacity.pdf"
+
+url = "https://timharris.uk/papers/2006-pldi.pdf"
+output = "pdf/optimize.pdf"
+
+url = "https://www.dpss.inesc-id.pt/~dcastro/assets/pdf/ASPLOS24.pdf"
+output = "pdf/pim.pdf"
+
+url = "https://transact2012.cse.lehigh.edu/papers/attiya.pdf"
+output = "pdf/prefix.pdf"
+
+url = "https://software.imdea.org/~artem/papers/ppopp18.pdf"
+output = "pdf/privatization.pdf"
+
+url = "https://ssrg.ece.vt.edu/papers/sac12.pdf"
+output = "pdf/realtime.pdf"
+
+url = "https://arxiv.org/pdf/1610.01004v1"
+output = "pdf/reduction.pdf"
+
+url = "https://cfaed.tu-dresden.de/files/Images/people/chair-cc/publications/2211_Suchert_BENCH.pdf"
+output = "pdf/stamp-rust.pdf"
+
+url = "https://csl.stanford.edu/~christos/publications/2008.stamp.iiswc.pdf"
+output = "pdf/stamp.pdf"
+
+url = "https://groups.csail.mit.edu/tds/papers/Shavit/ShavitTouitou-podc95.pdf"
+output = "pdf/stm.pdf"
+
+url = "https://people.csail.mit.edu/shanir/publications/Transactional_Locking.pdf"
+output = "pdf/tl2.pdf"
+
+url = "https://web.mit.edu/ha22286/www/papers/RTSS21.pdf"
+output = "pdf/tortis.pdf"
+
+url = "https://arxiv.org/pdf/2607.18178v1"
+output = "pdf/ustm.pdf"
