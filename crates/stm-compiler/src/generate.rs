@@ -51,11 +51,34 @@ pub fn generated_source(module: &Module) -> TokenStream {
     emit(module, &[], quote!(::stm))
 }
 
+fn declaration(def: &stm_ir::StructDef, runtime: &TokenStream) -> TokenStream {
+    let name = Ident::new(&def.name, Span::call_site());
+    let fields = def.fields.iter().map(|(name, ty)| {
+        let name = Ident::new(name, Span::call_site());
+        let ty = match ty {
+            Type::U32 => quote!(#runtime::__core::primitive::u32),
+            Type::Bool => quote!(#runtime::__core::primitive::bool),
+            _ => unreachable!(),
+        };
+        quote!(pub #name:#ty,)
+    });
+    quote! {
+        #[derive(#runtime::__core::marker::Copy, #runtime::__core::clone::Clone,
+            #runtime::__core::fmt::Debug, #runtime::__core::cmp::PartialEq, #runtime::__core::cmp::Eq)]
+        pub struct #name { #(#fields)* }
+    }
+}
+
 fn emit(
     Module { name, transactions }: &Module,
     variants: &[Module],
     runtime: TokenStream,
 ) -> TokenStream {
+    let types = transactions
+        .first()
+        .into_iter()
+        .flat_map(|tx| tx.program.values().definitions.iter())
+        .map(|def| declaration(def, &runtime));
     let transactions = transactions.iter().enumerate().map(|(index, Transaction { name, program })| {
         let api = transaction(program, index, variants, &runtime);
         quote! {
@@ -73,6 +96,7 @@ fn emit(
     let result = quote!(#runtime::__core::result::Result);
     quote! {
         pub mod #name {
+            #(#types)*
             // Keep the backend layout for benchmark address checks.
             #[repr(C)]
             pub struct Stm<B: #runtime::Backend, const N: #usize, P=()> {
@@ -205,6 +229,18 @@ fn pool_shape(program: &VerifiedProgram) -> Option<(u32, u32)> {
     })
 }
 
+fn rust_type(program: &VerifiedProgram, ty: Type) -> TokenStream {
+    match ty {
+        Type::Struct(id) => {
+            let name = Ident::new(&program.values().definitions[id].name, Span::call_site());
+            quote!(super::#name)
+        }
+        Type::Slot(_) | Type::RefSlot(_) => quote!(primitive::usize),
+        Type::Bool => quote!(primitive::bool),
+        Type::U32 | Type::Ref(_) => quote!(primitive::u32),
+    }
+}
+
 fn transaction(
     program: &VerifiedProgram,
     index: usize,
@@ -268,9 +304,10 @@ fn transaction(
                 });
                 bindings.extend(quote!(#arg: #arg.slot,));
             }
-            Argument::Scalar => {
-                fields.extend(quote!(#arg: primitive::u32,));
-                params.extend(quote!(#arg: primitive::u32,));
+            Argument::Scalar | Argument::Typed(_) => {
+                let ty = rust_type(program, kind.value_type().unwrap());
+                fields.extend(quote!(#arg: #ty,));
+                params.extend(quote!(#arg: #ty,));
                 bindings.extend(quote!(#arg,));
             }
         }
@@ -336,13 +373,14 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
     };
     let k = program.longest_path() as u32;
     let constants = bounds(program);
+    let result = rust_type(program, program.result_type());
     let body = body(program);
     quote! {
         #bound_type { #constants }
         impl<B: Backend, const N: primitive::usize> Call<'_, B, { N } #specialization> {
             pub fn run<const R: primitive::usize, const W: primitive::usize>(
                 self, cx: &mut super::Context<B, { R }, { W }>, policy: Policy,
-            ) -> Report<primitive::u32> {
+            ) -> Report<#result> {
                 if policy.instruction_budget() >= #k {
                     self.run_inner::<false, { R }, { W }>(cx, policy)
                 } else {
@@ -352,7 +390,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
 
             fn run_inner<const METERED: primitive::bool, const R: primitive::usize, const W: primitive::usize>(
                 self, cx: &mut super::Context<B, { R }, { W }>, policy: Policy,
-            ) -> Report<primitive::u32> {
+            ) -> Report<#result> {
                 let mut state = policy.start();
                 loop {
                     let outcome = match #begin {
@@ -375,16 +413,39 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
             #[inline]
             fn body<const METERED: primitive::bool>(
                 &self, _tx: &mut impl Attempt, state: &mut AttemptState,
-            ) -> Result<primitive::u32, Fault> {
+            ) -> Result<#result, Fault> {
                 #body
             }
         }
     }
 }
 
-fn value(v: Value) -> TokenStream {
+fn value(program: &VerifiedProgram, v: Value) -> TokenStream {
     match v {
+        Value::Component(i, j) => {
+            let Argument::Typed(Type::Struct(id)) = program.arguments()[i] else {
+                unreachable!()
+            };
+            let arg = argument(i);
+            let field = Ident::new(
+                &program.values().definitions[id].fields[j].0,
+                Span::call_site(),
+            );
+            quote!(self.#arg.#field)
+        }
+        Value::Record(i) => {
+            let record = &program.values().records[i];
+            let def = &program.values().definitions[record.id];
+            let ty = rust_type(program, Type::Struct(record.id));
+            let fields = record.fields.iter().map(|&(j, v)| {
+                let name = Ident::new(&def.fields[j].0, Span::call_site());
+                let operand = value(program, v);
+                quote!(#name:#operand,)
+            });
+            quote!(#ty { #(#fields)* })
+        }
         Value::Constant(n) => quote!(#n),
+        Value::Bool(b) => quote!(#b),
         Value::Scalar(i) => {
             let arg = argument(i);
             quote!(self.#arg)
@@ -393,8 +454,8 @@ fn value(v: Value) -> TokenStream {
     }
 }
 
-fn checked(a: Value, b: Value, op: TokenStream) -> TokenStream {
-    let (a, b) = (value(a), value(b));
+fn checked(program: &VerifiedProgram, a: Value, b: Value, op: TokenStream) -> TokenStream {
+    let (a, b) = (value(program, a), value(program, b));
     quote!(primitive::u32::#op(#a, #b).ok_or(Fault::Arithmetic)?)
 }
 
@@ -409,6 +470,8 @@ fn location(loc: Location) -> TokenStream {
 }
 
 fn expression(program: &VerifiedProgram, expr: Expression) -> TokenStream {
+    let value = |v| value(program, v);
+    let checked = |a, b, op| checked(program, a, b, op);
     match expr {
         Expression::Copy(v) => value(v),
         Expression::Null(_) => quote!(0u32),
@@ -535,9 +598,10 @@ fn expression(program: &VerifiedProgram, expr: Expression) -> TokenStream {
 // Verification guarantees properly nested forward branches. Build one Rust
 // block per branch, including when several branches share a join point.
 fn body(program: &VerifiedProgram) -> TokenStream {
+    let value = |v| value(program, v);
     enum Block {
         Branch(TokenStream),
-        Helper(Ident),
+        Helper(usize, Type),
     }
     let mut blocks = Vec::new();
     let mut labels: Vec<syn::Lifetime> = Vec::new();
@@ -547,9 +611,25 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             let (_, condition, mut parent): (_, _, TokenStream) = blocks.pop().unwrap();
             match condition {
                 Block::Branch(test) => parent.extend(quote!(if #test { #code })),
-                Block::Helper(reg) => {
+                Block::Helper(dst, result) => {
+                    let ty = rust_type(program, result);
+                    let reg = if let Type::Struct(id) = result {
+                        let fields = program.values().definitions[id]
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .map(|(j, (name, _))| {
+                                let name = Ident::new(name, Span::call_site());
+                                let reg = register(dst + j);
+                                quote!(#name:#reg,)
+                            });
+                        quote!(#ty {#(#fields)*})
+                    } else {
+                        let reg = register(dst);
+                        quote!(#reg)
+                    };
                     let label = labels.pop().unwrap();
-                    parent.extend(quote!(let #reg: primitive::u32 = #label: { #code };));
+                    parent.extend(quote!(let #reg: #ty = #label: { #code };));
                 }
             }
             code = parent;
@@ -562,6 +642,7 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             state.charge()?;
         }));
         match op {
+            Instruction::Reserve { .. } => {}
             Instruction::If { condition, end } => {
                 blocks.push((
                     end,
@@ -571,11 +652,7 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             }
             Instruction::Let(dst, expr) => {
                 let reg = register(dst);
-                let ty = match program.registers()[dst] {
-                    Type::Slot(_) | Type::RefSlot(_) => quote!(primitive::usize),
-                    Type::Bool => quote!(primitive::bool),
-                    Type::U32 | Type::Ref(_) => quote!(primitive::u32),
-                };
+                let ty = rust_type(program, program.registers()[dst]);
                 let expr = expression(program, expr);
                 code.extend(quote!(let #reg: #ty = #expr;));
             }
@@ -588,12 +665,22 @@ fn body(program: &VerifiedProgram) -> TokenStream {
                 let (arg, v) = (argument(i), value(v));
                 code.extend(quote!(Attempt::write(_tx, self.#arg, #v)?;));
             }
-            Instruction::Inline { dst, end } => {
+            Instruction::Inline { dst, end } | Instruction::TypedInline { dst, end, .. } => {
                 labels.push(syn::Lifetime::new(
                     &format!("'helper{dst}"),
                     Span::call_site(),
                 ));
-                blocks.push((end, Block::Helper(register(dst)), std::mem::take(&mut code)));
+                blocks.push((
+                    end,
+                    Block::Helper(
+                        dst,
+                        match op {
+                            Instruction::TypedInline { result, .. } => result,
+                            _ => Type::U32,
+                        },
+                    ),
+                    std::mem::take(&mut code),
+                ));
             }
             Instruction::Check(v) => {
                 let v = value(v);

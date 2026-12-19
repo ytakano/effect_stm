@@ -5,17 +5,46 @@
 mod pool;
 
 use std::num::NonZeroU32;
-use stm_ir::{Argument, Expression, Instruction, Location, Value, VerifiedProgram};
+use stm_ir::{Argument, Expression, Instruction, Location, Type, Value, VerifiedProgram};
 use stm_spi::Fault;
 
 /// Arguments in declaration order, after checking handle ownership and bounds.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Input {
     Slot(usize),
     Array(usize),
     Arena(usize),
     Pool { base: usize, worker: usize },
     Scalar(u32),
+    Bool(bool),
+    Struct { id: usize, fields: Vec<Scalar> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Output {
+    U32(u32),
+    Bool(bool),
+    Struct { id: usize, fields: Vec<Scalar> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scalar {
+    U32(u32),
+    Bool(bool),
+}
+impl Scalar {
+    fn ty(self) -> Type {
+        match self {
+            Self::U32(_) => Type::U32,
+            Self::Bool(_) => Type::Bool,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputError {
+    Arity,
+    Type(usize),
 }
 
 /// A sequential model. Each begin starts fresh and commit and abort consume
@@ -31,9 +60,9 @@ pub trait Store {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Outcome {
+pub struct Outcome<T = u32> {
     /// A terminal Conflict denotes retry limit exhaustion with that reason.
-    pub result: Result<u32, Fault>,
+    pub result: Result<T, Fault>,
     pub attempts: u32,
     pub conflicts: u32,
 }
@@ -47,15 +76,56 @@ pub fn run(
     limit: NonZeroU32,
     budget: u32,
 ) -> Outcome {
-    assert_eq!(inputs.len(), program.arguments().len());
-    assert!(inputs.iter().zip(program.arguments()).all(|pair| matches!(
-        pair,
-        (Input::Slot(_), Argument::Cell)
-            | (Input::Array(_), Argument::Array(_))
-            | (Input::Arena(_), Argument::Arena(..))
-            | (Input::Pool { .. }, Argument::Pool(..))
-            | (Input::Scalar(_), Argument::Scalar)
-    )));
+    assert_eq!(program.result_type(), Type::U32);
+    let typed = run_typed(program, inputs, store, limit, budget).expect("invalid inputs");
+    Outcome {
+        result: typed.result.map(|out| match out {
+            Output::U32(n) => n,
+            _ => unreachable!(),
+        }),
+        attempts: typed.attempts,
+        conflicts: typed.conflicts,
+    }
+}
+
+/// Validate every input before the first attempt.
+pub fn run_typed(
+    program: &VerifiedProgram,
+    inputs: &[Input],
+    store: &mut impl Store,
+    limit: NonZeroU32,
+    budget: u32,
+) -> Result<Outcome<Output>, InputError> {
+    if inputs.len() != program.arguments().len() {
+        return Err(InputError::Arity);
+    }
+    for (index, pair) in inputs.iter().zip(program.arguments()).enumerate() {
+        if let (Input::Struct { id, fields }, Argument::Typed(Type::Struct(expected))) = pair {
+            if id != expected
+                || !fields
+                    .iter()
+                    .map(|v| v.ty())
+                    .eq(program.values().definitions[*expected]
+                        .fields
+                        .iter()
+                        .map(|f| f.1))
+            {
+                return Err(InputError::Type(index));
+            }
+            continue;
+        }
+        if !matches!(
+            pair,
+            (Input::Slot(_), Argument::Cell)
+                | (Input::Array(_), Argument::Array(_))
+                | (Input::Arena(_), Argument::Arena(..))
+                | (Input::Pool { .. }, Argument::Pool(..))
+                | (Input::Scalar(_), Argument::Scalar)
+                | (Input::Bool(_), Argument::Typed(Type::Bool))
+        ) {
+            return Err(InputError::Type(index));
+        }
+    }
 
     let mut conflicts = 0;
     for attempts in 1..=limit.get() {
@@ -74,11 +144,11 @@ pub fn run(
                 continue;
             }
         }
-        return Outcome {
+        return Ok(Outcome {
             result,
             attempts,
             conflicts,
-        };
+        });
     }
     unreachable!("the attempt limit is positive")
 }
@@ -88,13 +158,13 @@ fn evaluate(
     inputs: &[Input],
     store: &mut impl Store,
     mut budget: u32,
-) -> Result<u32, Fault> {
+) -> Result<Output, Fault> {
     let slot = |i: usize| match inputs[i] {
         Input::Slot(s) => s,
         _ => unreachable!("verified cell argument"),
     };
-    let arena = |i: usize| match (inputs[i], program.arguments()[i]) {
-        (Input::Arena(base), Argument::Arena(len, links)) => (base, len, links),
+    let arena = |i: usize| match (&inputs[i], program.arguments()[i]) {
+        (Input::Arena(base), Argument::Arena(len, links)) => (*base, len, links),
         _ => unreachable!("verified arena argument"),
     };
     // Verified booleans occupy their own registers and are encoded as 0/1.
@@ -106,13 +176,13 @@ fn evaluate(
         if let Some(block) = program.pool_operation(pc) {
             let i = block.argument;
             let (Input::Pool { base, worker }, Argument::Pool(len, links)) =
-                (inputs[i], program.arguments()[i])
+                (&inputs[i], program.arguments()[i])
             else {
                 unreachable!()
             };
             pool::Frame {
-                base,
-                worker,
+                base: *base,
+                worker: *worker,
                 policy: program.pool_policy(),
                 len,
                 links,
@@ -126,17 +196,11 @@ fn evaluate(
         }
         budget -= 1;
         store.instruction();
-        let value = |operand| match operand {
-            Value::Constant(n) => n,
-            Value::Scalar(i) => match inputs[i] {
-                Input::Scalar(n) => n,
-                _ => unreachable!("verified scalar argument"),
-            },
-            Value::Register(i) => registers[i],
-        };
+        let value = |v| operand(v, inputs, &registers);
         let instruction = program.instructions()[pc];
         pc += 1;
         match instruction {
+            Instruction::Reserve { .. } => {}
             Instruction::Free(..) => unreachable!("verified pool expansion"),
             Instruction::Let(dst, Expression::Root(i) | Expression::Tail(i)) => {
                 let base = match inputs[i] {
@@ -161,7 +225,7 @@ fn evaluate(
             }
             Instruction::Let(dst, Expression::Resolve(i, index)) => {
                 let (Input::Array(base), Argument::Array(len)) =
-                    (inputs[i], program.arguments()[i])
+                    (&inputs[i], program.arguments()[i])
                 else {
                     unreachable!()
                 };
@@ -169,7 +233,7 @@ fn evaluate(
                 if offset >= len {
                     return Err(Fault::OutOfBounds);
                 }
-                slots[dst] = usize::try_from(base as u128 + u128::from(offset))
+                slots[dst] = usize::try_from(*base as u128 + u128::from(offset))
                     .map_err(|_| Fault::OutOfBounds)?;
             }
             Instruction::Let(dst, expr) => {
@@ -213,7 +277,10 @@ fn evaluate(
                     Expression::Less(a, b) => u32::from(value(a) < value(b)),
                     Expression::Equal(a, b) => u32::from(value(a) == value(b)),
                     Expression::Not(v) => match program.registers()[dst] {
-                        stm_ir::Type::Slot(_) | stm_ir::Type::RefSlot(_) | stm_ir::Type::Ref(_) => {
+                        stm_ir::Type::Struct(_)
+                        | stm_ir::Type::Slot(_)
+                        | stm_ir::Type::RefSlot(_)
+                        | stm_ir::Type::Ref(_) => {
                             unreachable!()
                         }
                         stm_ir::Type::Bool => u32::from(value(v) == 0),
@@ -265,16 +332,49 @@ fn evaluate(
                     pc = end;
                 }
             }
-            Instruction::Inline { dst, end } => returns.push((dst, end)),
+            Instruction::Inline { dst, end } | Instruction::TypedInline { dst, end, .. } => {
+                returns.push((dst, end))
+            }
             Instruction::Check(v) => {
                 if value(v) == 0 {
                     return Err(Fault::WouldBlock);
                 }
             }
             Instruction::Return(v) => {
+                if let Value::Record(i) = v {
+                    let record = &program.values().records[i];
+                    let words = record
+                        .fields
+                        .iter()
+                        .map(|&(_, v)| value(v))
+                        .collect::<Vec<_>>();
+                    if let Some((dst, end)) = returns.pop() {
+                        registers[dst..dst + words.len()].copy_from_slice(&words);
+                        pc = end;
+                        continue;
+                    }
+                    let fields = program.values().definitions[record.id]
+                        .fields
+                        .iter()
+                        .zip(words)
+                        .map(|(field, n)| match field.1 {
+                            Type::U32 => Scalar::U32(n),
+                            Type::Bool => Scalar::Bool(n != 0),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    return Ok(Output::Struct {
+                        id: record.id,
+                        fields,
+                    });
+                }
                 let result = value(v);
                 let Some((dst, end)) = returns.pop() else {
-                    return Ok(result);
+                    return Ok(match program.result_type() {
+                        Type::U32 => Output::U32(result),
+                        Type::Bool => Output::Bool(result != 0),
+                        _ => unreachable!(),
+                    });
                 };
                 registers[dst] = result;
                 pc = end;
@@ -284,4 +384,27 @@ fn evaluate(
         }
     }
     Err(Fault::Budget)
+}
+
+fn operand(v: Value, inputs: &[Input], registers: &[u32]) -> u32 {
+    match v {
+        Value::Constant(n) => n,
+        Value::Bool(b) => u32::from(b),
+        Value::Scalar(i) => match inputs[i] {
+            Input::Scalar(n) => n,
+            Input::Bool(b) => u32::from(b),
+            _ => unreachable!(),
+        },
+        Value::Component(i, j) => {
+            let Input::Struct { fields, .. } = &inputs[i] else {
+                unreachable!()
+            };
+            match fields[j] {
+                Scalar::U32(n) => n,
+                Scalar::Bool(b) => u32::from(b),
+            }
+        }
+        Value::Register(i) => registers[i],
+        Value::Record(_) => unreachable!("expected a scalar"),
+    }
 }

@@ -1,23 +1,85 @@
-//! Version 2 fingerprint for matching generated code to its normalized program.
+//! Versioned fingerprint for matching generated code to its normalized program.
 //! FNV-1a-64 is only an identity check for accidental changes. It provides no
-//! authentication. Indices fit in one byte after verification (including PC 255).
+//! authentication. v2 indices fit in one byte after verification (including PC 255).
+//! v3 adds little-endian u32 lengths and indices for new operands and types.
 use crate::{
-    Argument, Expression, Instruction, Location, PoolPolicy, PoolStep, Value, VerifiedProgram,
+    Argument, Expression, Instruction, Location, PoolPolicy, PoolStep, Type, Value, VerifiedProgram,
 };
 
 // Existing instructions keep their encodings and costs. Tags 33 through 36
 // identify new pool operations and their policy-specific step sequences.
-const INSTRUCTION_VERSION: u8 = 2;
+#[derive(Default)]
+struct Fingerprint {
+    v2: u64,
+    v3: u64,
+    typed: bool,
+    ids: std::collections::HashMap<usize, usize>,
+    definitions: Vec<usize>,
+}
 
-struct Fingerprint(u64);
+fn append(state: u64, byte: u8) -> u64 {
+    (state ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+}
 
 impl Fingerprint {
     fn byte(&mut self, byte: u8) {
-        self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        if !self.typed {
+            self.v2 = append(self.v2, byte);
+        }
+        self.v3 = append(self.v3, byte);
+    }
+
+    fn number(&mut self, n: usize) {
+        for byte in u32::try_from(n)
+            .expect("verified index or length")
+            .to_le_bytes()
+        {
+            self.byte(byte);
+        }
+    }
+    fn name(&mut self, name: &str) {
+        self.number(name.len());
+        for byte in name.bytes() {
+            self.byte(byte);
+        }
+    }
+
+    fn ty(&mut self, ty: Type) {
+        match ty {
+            Type::U32 => self.byte(0),
+            Type::Struct(id) => {
+                self.typed = true;
+                self.byte(2);
+                let index = *self.ids.entry(id).or_insert_with(|| {
+                    self.definitions.push(id);
+                    self.definitions.len() - 1
+                });
+                self.number(index);
+            }
+            Type::Bool => {
+                self.typed = true;
+                self.byte(1);
+            }
+            _ => unreachable!(),
+        }
     }
 
     fn value(&mut self, value: Value) {
         match value {
+            Value::Record(i) => {
+                self.byte(4);
+                self.number(i);
+            }
+            Value::Component(i, j) => {
+                self.byte(5);
+                self.number(i);
+                self.number(j);
+            }
+            Value::Bool(b) => {
+                self.typed = true;
+                self.byte(3);
+                self.byte(u8::from(b));
+            }
             Value::Constant(n) => {
                 self.byte(0);
                 for byte in n.to_le_bytes() {
@@ -122,11 +184,21 @@ impl Fingerprint {
 
 impl VerifiedProgram {
     pub fn program_hash(&self) -> u64 {
-        let mut hash = Fingerprint(0xcbf29ce484222325);
-        hash.byte(INSTRUCTION_VERSION);
+        // A typed operand can occur late in an otherwise v2 instruction stream.
+        // Stream both versions in one pass without buffering their encoding.
+        const BASIS: u64 = 0xcbf29ce484222325;
+        let mut hash = Fingerprint {
+            v2: append(BASIS, 2),
+            v3: append(BASIS, 3),
+            ..Fingerprint::default()
+        };
         hash.byte(self.arguments().len() as u8);
         for arg in self.arguments() {
             match arg {
+                Argument::Typed(t) => {
+                    hash.byte(5);
+                    hash.ty(*t);
+                }
                 Argument::Cell => hash.byte(0),
                 Argument::Scalar => hash.byte(1),
                 Argument::Pool(len, links) => {
@@ -161,8 +233,21 @@ impl VerifiedProgram {
                 }
             }
         }
-        // Destinations and result types are determined by the instruction stream.
+        // The return type was implicit in v2.
+        let signature_end = hash.v2;
+        hash.ty(self.result_type());
+        hash.v2 = signature_end;
+        let mut records = self.values().records.iter().peekable();
+        let mut mentions = self.values().mentions.iter().copied().peekable();
         for (pc, &op) in self.instructions().iter().enumerate() {
+            while let Some(record) = records.next_if(|r| r.pc == pc) {
+                hash.byte(38);
+                hash.ty(Type::Struct(record.id));
+                hash.number(record.fields.len());
+                for &(_, v) in record.fields.iter() {
+                    hash.value(v);
+                }
+            }
             if let Some(block) = self.pool_operation(pc) {
                 hash.byte(33);
                 hash.byte(block.argument as u8);
@@ -249,7 +334,12 @@ impl VerifiedProgram {
                         hash.value(v);
                     }
                     Expression::Less(a, b) => hash.pair(5, a, b),
-                    Expression::Equal(a, b) => hash.pair(6, a, b),
+                    Expression::Equal(a, b) => {
+                        if matches!(a, Value::Register(i) if self.registers()[i]==Type::Bool) {
+                            hash.typed = true;
+                        }
+                        hash.pair(6, a, b)
+                    }
                 },
                 Instruction::Free(i, v) => {
                     hash.byte(36);
@@ -284,12 +374,44 @@ impl VerifiedProgram {
                     hash.byte(12);
                     hash.value(v);
                 }
+                Instruction::Reserve { result, .. } => {
+                    hash.typed = true;
+                    hash.byte(39);
+                    hash.ty(result);
+                }
+                Instruction::TypedInline { end, result, .. } => {
+                    hash.typed = true;
+                    hash.byte(37);
+                    hash.number(end);
+                    hash.ty(result);
+                }
                 Instruction::Inline { end, .. } => {
                     hash.byte(13);
                     hash.byte(end as u8);
                 }
             }
+            while let Some((_, id)) = mentions.next_if(|&(at, _)| at == pc) {
+                hash.byte(40);
+                hash.ty(Type::Struct(id));
+            }
         }
-        hash.0
+        if hash.typed {
+            // Types are numbered at first use (arguments, result, instructions).
+            hash.byte(255);
+            hash.number(hash.definitions.len());
+            for id in std::mem::take(&mut hash.definitions) {
+                let def = &self.values().definitions[id];
+                hash.byte(0);
+                hash.name(&def.name);
+                hash.number(def.fields.len());
+                for (name, ty) in &def.fields {
+                    hash.name(name);
+                    hash.ty(*ty);
+                }
+            }
+            hash.v3
+        } else {
+            hash.v2
+        }
     }
 }

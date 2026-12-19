@@ -42,3 +42,7 @@ pub use layout_transactions::layout;
 #[path = "words.rs"]
 mod word_transactions;
 pub use word_transactions::words;
+
+#[path = "values.rs"]
+mod value_transactions;
+pub use value_transactions::values;

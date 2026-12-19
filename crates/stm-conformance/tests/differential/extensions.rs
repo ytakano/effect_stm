@@ -3,6 +3,7 @@
 use super::*;
 use aot::Mock;
 use stm::{Policy, Report};
+use stm_reference::Output;
 use stm_workloads::bits;
 
 macro_rules! definition {
@@ -25,20 +26,28 @@ macro_rules! definition {
     }};
 }
 
+fn mapped<T>(report: Report<T>, encode: impl FnOnce(T) -> Output) -> Report<Output> {
+    Report {
+        result: report.result.map(encode),
+        attempts: report.attempts,
+        conflicts: report.conflicts,
+    }
+}
+
 type Usage = std::collections::BTreeSet<[u32; 3]>;
 
-fn compare<const R: usize, const W: usize, const S: usize>(
+fn compare<const R: usize, const W: usize, const S: usize, T: model::Evaluate>(
     d: &Definition,
     case: &Case<S, &Vec<Input>>,
-    run: impl FnOnce(Policy) -> (Report<u32>, [u32; S]),
+    run: impl FnOnce(Policy) -> (Report<T>, [u32; S]),
     usage: &mut Usage,
-) -> (Trace<S>, Vec<u32>) {
+) -> (Trace<S, T>, Vec<u32>) {
     let p = d.program();
     let bounds = [d.k, p.effects().read_bound(), p.effects().write_bound()];
-    let (reference, steps) = model::counted::<R, W, S>(p, &d.inputs, case);
+    let (reference, steps) = model::counted::<R, W, S, T>(p, &d.inputs, case);
     let actual = aot::capture(case, run);
     if d.metadata_mismatch.is_some() || reference != actual {
-        let path = diagnostics::save::<R, W, S>(d, case, &reference, &actual).unwrap();
+        let path = diagnostics::save::<R, W, S, T>(d, case, &reference, &actual).unwrap();
         panic!("differential mismatch saved in {}", path.display());
     }
     assert_eq!(steps.len(), actual.attempts.len());
@@ -57,23 +66,24 @@ fn compare<const R: usize, const W: usize, const S: usize>(
     (actual, steps)
 }
 
-fn exercise<const R: usize, const W: usize, const S: usize>(
+fn exercise<const R: usize, const W: usize, const S: usize, T: model::Evaluate>(
     d: Definition,
     initial: [u32; S],
-    run: impl Fn(Policy) -> (Report<u32>, [u32; S]),
-    expected: Result<u32, Fault>,
-) -> Trace<S> {
+    run: impl Fn(Policy) -> (Report<T>, [u32; S]),
+    expected: Result<T, Fault>,
+) -> Trace<S, T> {
     let mut case = Case::new(initial, &d.inputs);
     let p = d.program();
     let bounds = [d.k, p.effects().read_bound(), p.effects().write_bound()];
     let mut usage = Usage::new();
-    let mut compare = |case: &Case<S, &Vec<Input>>| compare::<R, W, _>(&d, case, &run, &mut usage);
+    let mut compare =
+        |case: &Case<S, &Vec<Input>>| compare::<R, W, _, _>(&d, case, &run, &mut usage);
 
     let (baseline, steps) = compare(&case);
     assert_eq!(
         baseline.outcome,
         Outcome {
-            result: expected,
+            result: expected.clone(),
             attempts: 1,
             conflicts: 0
         }
@@ -151,7 +161,7 @@ fn g02_g04_bits_and_arithmetic_after_a_write() {
     ] {
         macro_rules! check {
             ($tx:ident) => {
-                exercise::<1, 1, 1>(
+                exercise::<1, 1, 1, _>(
                     definition!(bits::$tx, vec![Slot(0), Scalar(bit)]),
                     [word],
                     |policy| {
@@ -195,7 +205,7 @@ fn g02_g04_bits_and_arithmetic_after_a_write() {
         (9, 5, 5, Ok(1)),
         (9, 4, 5, Ok(0)),
     ] {
-        let trace = exercise::<0, 1, 1>(
+        let trace = exercise::<0, 1, 1, _>(
             definition!(
                 bits::after_write,
                 vec![Slot(0), Scalar(op), Scalar(a), Scalar(b)]
@@ -219,7 +229,7 @@ fn g02_g04_bits_and_arithmetic_after_a_write() {
 #[test]
 fn g02_g04_skipped_constants_and_capacity_before_arithmetic() {
     for op in 0..=5 {
-        exercise::<0, 0, 1>(
+        exercise::<0, 0, 1, _>(
             definition!(bits::guarded, vec![Scalar(op)]),
             [91],
             |policy| {
@@ -239,7 +249,7 @@ fn g02_g04_skipped_constants_and_capacity_before_arithmetic() {
     }
     macro_rules! short {
         ($tx:ident, $r:literal, $w:literal, $bit:literal, $expected:expr) => {
-            exercise::<$r, $w, 1>(
+            exercise::<$r, $w, 1, _>(
                 definition!(bits::$tx, vec![Slot(0), Scalar($bit)]),
                 [9],
                 |policy| {
@@ -260,7 +270,7 @@ fn g02_g04_skipped_constants_and_capacity_before_arithmetic() {
     short!(test_and_set, 1, 0, 31, Fault::WriteFull);
     short!(bit_flip, 0, 0, 32, Fault::Arithmetic);
     short!(test_and_set, 0, 0, 32, Fault::Arithmetic);
-    exercise::<0, 0, 1>(
+    exercise::<0, 0, 1, _>(
         definition!(
             bits::after_write,
             vec![Slot(0), Scalar(1), Scalar(13), Scalar(0)]
@@ -284,7 +294,7 @@ macro_rules! plain {
     ($module:ident::$tx:ident, $r:literal, $w:literal, $initial:expr, $result:expr,
         [$($input:expr),*], |$db:ident| [$($arg:expr),*]) => {{
         let initial = $initial;
-        exercise::<$r, $w, _>(
+        exercise::<$r, $w, _, _>(
             definition!($module::$tx, vec![$($input),*]), initial,
             |policy| {
                 let $db = $module::Stm::<Mock, _>::new(initial);
@@ -538,7 +548,7 @@ fn g03_recompute_index_after_a_conflict() {
     let mut usage = Usage::new();
     for budget in 0..=d.k + 1 {
         case.budget = budget;
-        let (actual, _) = compare::<2, 1, _>(&d, &case, call, &mut usage);
+        let (actual, _) = compare::<2, 1, _, _>(&d, &case, call, &mut usage);
         if budget >= d.k {
             assert_eq!(
                 actual.outcome,
@@ -569,3 +579,6 @@ mod node_cases;
 
 #[path = "pools.rs"]
 mod pool_cases;
+
+#[path = "values.rs"]
+mod value_cases;

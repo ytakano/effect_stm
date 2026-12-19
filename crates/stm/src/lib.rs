@@ -21,7 +21,12 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Compile a module of bounded transactions and its typed store API.
 ///
 /// A `pub mod` contains one or more `pub transaction` definitions taking
-/// `Var`, `Array<L>`, `Arena<L, D>` and `Pool<L, D>` handles and `u32` scalars and returning `u32`.
+/// `Var`, `Array<L>`, `Arena<L, D>` and `Pool<L, D>` handles. Inputs and
+/// results can be `u32`, `bool` or module-local named structs such as
+/// `pub struct Update { next: u32, enabled: bool }`. The macro generates a
+/// public Copy type with public scalar fields. Construct it by naming every
+/// field exactly once. Expressions run in source order. Access a field with
+/// `x.next`. Booleans support `true`, `false`, `!` and `==`.
 /// The DSL supports immutable
 /// `let` bindings, `if` without `else`, `return` or a final expression, checked
 /// `+`, `-`, `*`, `/`, `%`, shifts, bitwise `&`, `^`, `|`, unary `!` (also on
@@ -89,9 +94,10 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// evaluate arguments once from left to right and inline the helper body.
 /// A helper return resumes the caller. Faults terminate the entire attempt.
 /// Cycles are forbidden even in unused definitions. Each inlined entry and
-/// return costs one instruction, and each entry reserves a result register.
+/// return costs one instruction, and each entry reserves the result width.
 /// Expanded programs allow 256 instructions, 64 registers, 32 cell inputs
-/// and 16 scalar inputs.
+/// and a total value input width of 16. A scalar occupies one component.
+/// A struct occupies one component per field, up to 16.
 ///
 /// Each transaction's `bind` checks handle ownership and fixes the inputs.
 /// `Call::run` retries only conflicts and returns a [`Report`] after cleanup.

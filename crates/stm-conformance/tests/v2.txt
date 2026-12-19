@@ -1,0 +1,112 @@
+bank::read_one FreeList [Cell] e02b66e43d5237de 2 1 2 1 0
+bank::read8 FreeList [Cell, Cell, Cell, Cell, Cell, Cell, Cell, Cell] 773daa5d85395178 16 15 16 8 0
+bank::increment FreeList [Cell] 91f4aba8c6d47ce3 4 2 4 1 1
+bank::transfer FreeList [Cell, Cell, Scalar] 5d4554bfb9eb3063 13 6 11 2 2
+bits::test_and_set FreeList [Cell, Scalar] 3d16920c0d2f9da6 7 5 7 1 1
+bits::bit_flip FreeList [Cell, Scalar] 00efcc869fe2039b 7 5 7 1 1
+bits::after_write FreeList [Cell, Scalar, Scalar, Scalar] 24fc2f1490138fb7 42 20 23 0 1
+bits::guarded FreeList [Scalar] 2ceb8da0da09f28f 22 11 12 0 0
+ring::enqueue FreeList [Array(256), Cell, Cell, Scalar] ea9049c49b91149f 19 10 16 2 2
+ring::dequeue FreeList [Array(256), Cell, Cell] 7eef5d02419e7c8f 19 11 16 3 1
+ring::enqueue3 FreeList [Array(3), Cell, Cell, Scalar] ad7bfb8d023b293f 19 10 16 2 2
+ring::dequeue3 FreeList [Array(3), Cell, Cell] 372d88251ca79283 19 11 16 3 1
+ring::copy_at FreeList [Array(3), Cell, Cell] 90f9ca1f843bf382 8 6 8 3 1
+ring::alias FreeList [Array(3), Array(3), Cell, Scalar] 5dc4395642e75998 13 8 10 2 2
+loops::sum8 FreeList [Array(8)] 3136f17839b289eb 26 25 26 8 0
+loops::find8 FreeList [Array(8), Scalar] 8d25637d83b7a32b 43 25 35 8 0
+loops::stop FreeList [Array(3), Scalar] aeb4eb918c6c7e98 47 22 38 0 3
+loops::fill8 FreeList [Array(8), Scalar] 0a5ba290a30ca9c5 25 16 25 0 8
+nodes::contains8 FreeList [Arena(32, 1), Scalar] bc9fe3a8c62edb22 86 51 69 17 0
+nodes::pop_front FreeList [Arena(32, 1)] 1ff559581a4a5f59 15 10 14 3 2
+nodes::swap_front FreeList [Arena(32, 1)] d302f14b3c8f4bed 22 12 19 3 3
+nodes::edit FreeList [Arena(3, 2), Cell, Scalar, Scalar] c86feb59be5db125 17 11 16 3 3
+nodes::child FreeList [Arena(3, 2), Scalar, Scalar] cd0c80354e0faf07 15 11 10 4 0
+pools::put FreeList [Pool(1, 1), Scalar] c2da4078d07a154f 25 9 25 6 6
+pools::take FreeList [Pool(1, 1)] 1a13890d1a7d5b86 28 12 27 6 4
+pools::peek FreeList [Pool(1, 1)] 0f4a34d024192dcd 14 7 13 4 0
+pools::cycle FreeList [Pool(1, 1), Scalar] b82a74537187fc10 123 49 59 6 6
+pools::put4 FreeList [Pool(4, 1), Scalar] 9cc93c27dae0fcfc 41 16 41 11 7
+pools::take4 FreeList [Pool(4, 1)] 092f78fafe992694 35 15 34 10 4
+pools::put Bitmap [Pool(1, 1), Scalar] 0cc29042792b1d5e 24 11 24 5 6
+pools::take Bitmap [Pool(1, 1)] bcfbf4463f5d0673 27 12 26 6 3
+pools::peek Bitmap [Pool(1, 1)] 72ba2ea1be58a133 14 7 13 4 0
+pools::cycle Bitmap [Pool(1, 1), Scalar] c78ff14b02b9a900 119 51 57 6 6
+pools::put4 Bitmap [Pool(4, 1), Scalar] 44350d460c72d115 40 18 40 10 7
+pools::take4 Bitmap [Pool(4, 1)] 1381e31c5e229eb4 34 15 33 10 3
+pools::put HierarchicalBitmap [Pool(1, 1), Scalar] 6e0906b773a7a443 24 9 24 5 6
+pools::take HierarchicalBitmap [Pool(1, 1)] 8337b3ddbc7beb2c 27 12 26 6 3
+pools::peek HierarchicalBitmap [Pool(1, 1)] eff143aa9f01602e 14 7 13 4 0
+pools::cycle HierarchicalBitmap [Pool(1, 1), Scalar] 1f20365d7ac4e479 119 49 57 6 6
+pools::put4 HierarchicalBitmap [Pool(4, 1), Scalar] 13b60f06fd0a5e12 40 16 40 10 7
+pools::take4 HierarchicalBitmap [Pool(4, 1)] f3ca9f3a267a6225 34 15 33 10 3
+pools::put WorkerFreeList(1) [Pool(1, 1), Scalar] 35576053c8d6fece 25 10 25 6 6
+pools::take WorkerFreeList(1) [Pool(1, 1)] 8b4f93232d2e884b 28 12 27 6 4
+pools::peek WorkerFreeList(1) [Pool(1, 1)] 06018c2a0b621e54 14 7 13 4 0
+pools::cycle WorkerFreeList(1) [Pool(1, 1), Scalar] 6bf00f517b36f4a7 123 50 59 6 6
+pools::put4 WorkerFreeList(4) [Pool(4, 1), Scalar] b04710340333a14f 47 20 47 14 7
+pools::take4 WorkerFreeList(4) [Pool(4, 1)] b6795d835e477ee8 35 15 34 10 4
+structures::push FreeList [Pool(4, 1), Scalar] 8fc664ada336ad38 43 17 43 11 7
+structures::pop FreeList [Pool(4, 1)] 092f78fafe992694 35 15 34 10 4
+structures::enqueue FreeList [Pool(4, 1), Scalar] d21d7c34ab9f14d7 50 20 50 12 8
+structures::dequeue FreeList [Pool(4, 1)] d0fe165c113ac10b 42 18 41 11 5
+structures::prepend FreeList [Pool(4, 1), Scalar] 8fc664ada336ad38 43 17 43 11 7
+structures::erase FreeList [Pool(4, 1), Scalar] e63b138afbd3e9cc 144 62 78 15 12
+structures::insert FreeList [Pool(3, 2), Scalar] ebc906c1cba8a667 130 54 73 15 15
+structures::remove FreeList [Pool(3, 2), Scalar] 656ebe8ac41bce5d 161 62 68 15 15
+structures::push Bitmap [Pool(4, 1), Scalar] d1b4d49f3a85f68b 42 19 42 10 7
+structures::pop Bitmap [Pool(4, 1)] 1381e31c5e229eb4 34 15 33 10 3
+structures::enqueue Bitmap [Pool(4, 1), Scalar] 8ba2f8830eb3703c 49 22 49 11 8
+structures::dequeue Bitmap [Pool(4, 1)] fbc8b5ba2b993e51 41 18 40 11 4
+structures::prepend Bitmap [Pool(4, 1), Scalar] d1b4d49f3a85f68b 42 19 42 10 7
+structures::erase Bitmap [Pool(4, 1), Scalar] d3c2c0185764e5fe 141 62 77 15 9
+structures::insert Bitmap [Pool(3, 2), Scalar] 8299f6b1a7c0fb6f 128 58 72 15 15
+structures::remove Bitmap [Pool(3, 2), Scalar] d13d12914ebb1c0a 156 62 67 15 15
+structures::push HierarchicalBitmap [Pool(4, 1), Scalar] 827fd8cd3b698e4a 42 17 42 10 7
+structures::pop HierarchicalBitmap [Pool(4, 1)] f3ca9f3a267a6225 34 15 33 10 3
+structures::enqueue HierarchicalBitmap [Pool(4, 1), Scalar] 32080b24061894d1 49 20 49 11 8
+structures::dequeue HierarchicalBitmap [Pool(4, 1)] 02f38e3834ba6724 41 18 40 11 4
+structures::prepend HierarchicalBitmap [Pool(4, 1), Scalar] 827fd8cd3b698e4a 42 17 42 10 7
+structures::erase HierarchicalBitmap [Pool(4, 1), Scalar] 3f0496320e67a5a1 141 62 77 15 9
+structures::insert HierarchicalBitmap [Pool(3, 2), Scalar] 21caef55319b43a0 128 54 72 15 15
+structures::remove HierarchicalBitmap [Pool(3, 2), Scalar] db1bed5d76532b3d 156 62 67 15 15
+structures::push WorkerFreeList(4) [Pool(4, 1), Scalar] 73099915db085255 49 21 49 14 7
+structures::pop WorkerFreeList(4) [Pool(4, 1)] b6795d835e477ee8 35 15 34 10 4
+structures::enqueue WorkerFreeList(4) [Pool(4, 1), Scalar] 7d8d93ef8dab0c62 56 24 56 15 8
+structures::dequeue WorkerFreeList(4) [Pool(4, 1)] c8ca37848eb72d17 42 18 41 11 5
+structures::prepend WorkerFreeList(4) [Pool(4, 1), Scalar] 73099915db085255 49 21 49 14 7
+structures::erase WorkerFreeList(4) [Pool(4, 1), Scalar] 6cb2140861aa1448 144 62 78 18 12
+structures::insert WorkerFreeList(3) [Pool(3, 2), Scalar] d93d18c33bf57e22 138 60 77 17 15
+structures::remove WorkerFreeList(3) [Pool(3, 2), Scalar] 92c0d3e2e783679e 161 62 68 17 17
+layout::mixed FreeList [Pool(2, 2), Array(3), Cell, Scalar] 4f7a5522b7998fa7 71 32 71 12 10
+layout::clear FreeList [Pool(2, 2)] ffdbc004b97aec84 65 29 65 11 10
+layout::regular FreeList [Array(3), Cell] c1bb374781b30537 5 4 5 2 0
+layout::mixed Bitmap [Pool(2, 2), Array(3), Cell, Scalar] a115713c81571764 70 34 70 12 10
+layout::clear Bitmap [Pool(2, 2)] ea673b0b386882d9 63 31 63 11 9
+layout::mixed HierarchicalBitmap [Pool(2, 2), Array(3), Cell, Scalar] ab3b105ce217ce31 70 32 70 12 10
+layout::clear HierarchicalBitmap [Pool(2, 2)] 05dfcda683b5f8f6 63 29 63 11 9
+layout::mixed WorkerFreeList(2) [Pool(2, 2), Array(3), Cell, Scalar] 6ab90e72e574c9be 73 34 73 13 10
+layout::clear WorkerFreeList(2) [Pool(2, 2)] fb89dbc6aa814219 67 31 67 12 10
+words::change31 FreeList [Pool(31, 1), Scalar] 79dc18a142e01585 65 26 35 17 10
+words::change32 FreeList [Pool(32, 1), Scalar] b0cfc982e7b6796c 65 26 35 17 10
+words::change33 FreeList [Pool(33, 1), Scalar] 0ea713e39c35831f 65 26 35 17 10
+words::change1023 FreeList [Pool(1023, 1), Scalar] 5b5039f9d072b5b6 65 26 35 17 10
+words::change1024 FreeList [Pool(1024, 1), Scalar] 90c0b64594f3eb80 65 26 35 17 10
+words::change1025 FreeList [Pool(1025, 1), Scalar] 0d7d0f586359b9b3 65 26 35 17 10
+words::change31 Bitmap [Pool(31, 1), Scalar] f373d2a97f110b43 63 28 34 16 9
+words::change32 Bitmap [Pool(32, 1), Scalar] 624ef7dc5527680f 63 28 34 16 9
+words::change33 Bitmap [Pool(33, 1), Scalar] 6b32f662e5e2c45e 65 29 36 17 9
+words::change1023 Bitmap [Pool(1023, 1), Scalar] 06f108f7c6268694 125 59 96 47 9
+words::change1024 Bitmap [Pool(1024, 1), Scalar] 7ab9c1319be9ef50 125 59 96 47 9
+words::change1025 Bitmap [Pool(1025, 1), Scalar] f8e3e13d2959fafb 127 60 98 48 9
+words::change31 HierarchicalBitmap [Pool(31, 1), Scalar] 22a2360408ffd2ee 63 26 34 16 9
+words::change32 HierarchicalBitmap [Pool(32, 1), Scalar] 34282a4cd3b2e198 63 26 34 16 9
+words::change33 HierarchicalBitmap [Pool(33, 1), Scalar] cdf5d3fa5f897c28 72 29 39 18 11
+words::change1023 HierarchicalBitmap [Pool(1023, 1), Scalar] 1e4c846353bc6924 72 29 39 18 11
+words::change1024 HierarchicalBitmap [Pool(1024, 1), Scalar] 7013181bf58e36fc 72 29 39 18 11
+words::change1025 HierarchicalBitmap [Pool(1025, 1), Scalar] 7608728677c7830a 81 32 44 20 13
+words::change31 WorkerFreeList(4) [Pool(31, 1), Scalar] ddc0a09aa84d8fc8 71 30 41 20 10
+words::change32 WorkerFreeList(4) [Pool(32, 1), Scalar] 6f0a0af310f6219d 71 30 41 20 10
+words::change33 WorkerFreeList(4) [Pool(33, 1), Scalar] 94008a0898838536 71 30 41 20 10
+words::change1023 WorkerFreeList(4) [Pool(1023, 1), Scalar] f27d89af4e8dd65b 71 30 41 20 10
+words::change1024 WorkerFreeList(4) [Pool(1024, 1), Scalar] 219adf719daaa0e9 71 30 41 20 10
+words::change1025 WorkerFreeList(4) [Pool(1025, 1), Scalar] a71d38a7286b8d72 71 30 41 20 10

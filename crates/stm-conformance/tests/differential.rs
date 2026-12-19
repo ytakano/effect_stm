@@ -82,9 +82,9 @@ struct History {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Trace<const S: usize = N> {
+struct Trace<const S: usize = N, T = u32> {
     attempts: Vec<History>,
-    outcome: Outcome,
+    outcome: Outcome<T>,
     cells: [u32; S],
 }
 
@@ -180,7 +180,7 @@ impl Definition {
         let reference = model::execute::<R, W>(program, &self.inputs, case);
         let actual = aot::execute::<R, W>(case);
         if self.metadata_mismatch.is_some() || reference != actual {
-            let path = diagnostics::save::<R, W, N>(self, case, &reference, &actual).unwrap();
+            let path = diagnostics::save::<R, W, N, _>(self, case, &reference, &actual).unwrap();
             panic!("differential mismatch saved in {}", path.display());
         }
         actual
@@ -424,7 +424,7 @@ fn counterexample_includes_first_difference_and_reproduction_data() {
     assert!(diagnostics::difference(&expected, &changed).starts_with("attempt=2 operation=<end>"));
     changed.outcome.result = expected.outcome.result;
     changed.attempts[1].events[2] = Event::Write(1, 999, Ok(()));
-    let path = diagnostics::save::<1, 1, N>(&definition, &case, &expected, &changed).unwrap();
+    let path = diagnostics::save::<1, 1, N, _>(&definition, &case, &expected, &changed).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     for field in [
@@ -452,7 +452,7 @@ fn counterexample_includes_first_difference_and_reproduction_data() {
     stale.metadata_mismatch = Some((stale.hash, stale.k as usize));
     stale.hash ^= 1;
     stale.k += 1;
-    let path = diagnostics::save::<1, 1, N>(&stale, &case, &expected, &expected).unwrap();
+    let path = diagnostics::save::<1, 1, N, _>(&stale, &case, &expected, &expected).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     assert!(text.contains("program metadata before begin"));

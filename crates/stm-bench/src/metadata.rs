@@ -197,6 +197,7 @@ fn generator_revision_includes_nested_pool_codegen() {
         "../stm-ir/src/hash.rs",
         "../stm-ir/src/lib.rs",
         "../stm-ir/src/pool.rs",
+        "../stm-ir/src/values.rs",
         "../stm-compiler/src/generate/pool.rs",
         "../stm-compiler/src/generate.rs",
         "../stm-compiler/src/lib.rs",

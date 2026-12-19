@@ -330,3 +330,57 @@ STM_REPLAY="$(grep '^worker-successor ' target/stm-opacity/structures-tl2-bounde
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
+
+## DSL の値型
+
+[values](../stm-workloads/src/values.rs) の `enable` は変更前の真偽値を返す。
+`confirm=false` のとき、先行する書込は `WouldBlock` で破棄される。
+`advance` は `Update` を補助関数と2回の反復に渡す。更新時には指定値を記録した後、
+2を加えて同じセルを上書きする。構築式で先に書いた `previous` が更新を実行し、
+次の `current` が自己書込を読む。Rust の公開フィールドと参照実行の成分は宣言順に並ぶ。
+`scatter` は2セルの配列の先頭に真偽値を記録し、`Update.next` 番目に2を書く。
+書込容量1なら添字0は成功、1は `WriteFull`、2以上は `OutOfBounds` となる。
+失敗後に全セルが不変で、同じ `Context` を使って直後に成功することを確認する。
+
+```rust
+use stm_workloads::values::{Context, Stm, Update, advance};
+fn example<B: stm::Backend>() -> Result<(), stm::Error> {
+    let db = Stm::<B, 1>::new([13]);
+    let x = Update { next: 7, enabled: true };
+    let call = advance::bind(&db, db.tvar(0)?, x)?;
+    let report = call.run(&mut Context::<_, 1, 1>::new(), stm::Policy::max_attempts(3)?);
+    let receipt = report.result?;
+    assert_eq!((receipt.previous, receipt.current), (13, 9));
+    assert_eq!(db.into_values(), [9]);
+    Ok(())
+}
+```
+
+| 取引 | I | regs | K | R | W |
+|---|---:|---:|---:|---:|---:|
+| enable | 19 | 11 | 16 | 1 | 1 |
+| advance | 17 | 10 | 16 | 1 | 1 |
+| scatter | 13 | 7 | 12 | 1 | 2 |
+
+[上限と予算](../../plan/dsl_value_types.md#上限と予算)に従い、値引数の合計幅と1値の幅は各16、
+ハンドルは32個、展開後は256命令・64レジスタまで。`legacy` は開始点 `cf4c507` の
+[112構成](tests/v2.txt)の引数、戻り値、v2 ハッシュ、I・regs・K・R・W を照合する。
+新しい値を含む差分試験は `run_typed` で入力の型・成分を先に照合し、全予算
+`0..=K+1` と各 SPI 操作での競合を試す。逐次試験は各取引・方式で100 seed × 1,000要求。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test legacy
+cargo +stable test --locked -p stm-conformance --test sequential extensions::values
+cargo +stable test --locked -p stm-conformance --test differential value_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential value_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+STM_REPLAY="$(grep '^advance-discard ' target/stm-opacity/values-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```
+
+`values-<方式ID>.txt` は1セルで `advance` と `enable` の成功・明示的な条件不成立を競合させる。
+読書きは各試行最大4回。`scatter-<方式ID>.txt` は2セルで異なる宛先の更新と、
+同じ宛先への上書き・範囲外による中止を競合させる。読書きは各試行最大3回。
+探索中は交代位置が決まった連続区間をまとめて実行許可する。
+各イベントごとの分岐と全接頭辞の検査は維持し、自動・手動再生は1イベントずつ実行する。

@@ -1,7 +1,8 @@
 //! Reference-only mock. The logical sets themselves hold the tentative state.
 use super::{Action, Event, History, N, Script, Trace};
+use std::num::NonZeroU32;
 use stm_ir::VerifiedProgram;
-use stm_reference::{Input, Store};
+use stm_reference::{Input, Outcome, Output, Store};
 use stm_spi::{ConflictReason, Fault};
 
 struct Model<'a, const S: usize> {
@@ -138,14 +139,48 @@ pub(super) fn execute<const R: usize, const W: usize>(
     inputs: &[Input],
     case: &super::Case,
 ) -> Trace {
-    counted::<R, W, N>(program, inputs, case).0
+    counted::<R, W, N, u32>(program, inputs, case).0
 }
 
-pub(super) fn counted<const R: usize, const W: usize, const S: usize>(
+pub(super) trait Evaluate: Sized + std::fmt::Debug + Eq + Clone {
+    fn run(
+        program: &VerifiedProgram,
+        inputs: &[Input],
+        store: &mut impl Store,
+        limit: NonZeroU32,
+        budget: u32,
+    ) -> Outcome<Self>;
+}
+
+impl Evaluate for u32 {
+    fn run(
+        program: &VerifiedProgram,
+        inputs: &[Input],
+        store: &mut impl Store,
+        limit: NonZeroU32,
+        budget: u32,
+    ) -> Outcome<Self> {
+        stm_reference::run(program, inputs, store, limit, budget)
+    }
+}
+
+impl Evaluate for Output {
+    fn run(
+        program: &VerifiedProgram,
+        inputs: &[Input],
+        store: &mut impl Store,
+        limit: NonZeroU32,
+        budget: u32,
+    ) -> Outcome<Self> {
+        stm_reference::run_typed(program, inputs, store, limit, budget).unwrap()
+    }
+}
+
+pub(super) fn counted<const R: usize, const W: usize, const S: usize, T: Evaluate>(
     program: &VerifiedProgram,
     inputs: &[Input],
     case: &super::Case<S, impl std::fmt::Debug>,
-) -> (Trace<S>, Vec<u32>) {
+) -> (Trace<S, T>, Vec<u32>) {
     let mut model = Model {
         cells: case.initial,
         read_cap: R,
@@ -154,7 +189,7 @@ pub(super) fn counted<const R: usize, const W: usize, const S: usize>(
         steps: Vec::new(),
         attempts: Vec::new(),
     };
-    let outcome = stm_reference::run(
+    let outcome = T::run(
         program,
         inputs,
         &mut model,

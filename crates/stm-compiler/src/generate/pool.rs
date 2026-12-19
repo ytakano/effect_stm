@@ -227,7 +227,7 @@ pub(super) fn emit(
                 reference,
                 nullable,
             } => {
-                let r = value(reference);
+                let r = value(program, reference);
                 quote!(
                     let encoded=#r;
                     if encoded==0 {
@@ -272,7 +272,7 @@ pub(super) fn emit(
                 let Instruction::WriteAt(r, v) = op else {
                     unreachable!()
                 };
-                let (r, v) = (register(r), value(v));
+                let (r, v) = (register(r), value(program, v));
                 quote!(Attempt::write(_tx,#r,#v)?;)
             }
         });

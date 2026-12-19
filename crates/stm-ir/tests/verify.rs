@@ -829,3 +829,48 @@ fn g01_worker_lists_validate_every_shape_and_bill_the_scan_join() {
     assert_ne!(hash(WorkerFreeList(1)), hash(stm_ir::PoolPolicy::FreeList));
     assert_ne!(hash(WorkerFreeList(3)), hash(WorkerFreeList(0x7fff_ff03)));
 }
+
+#[test]
+fn typed_returns_and_aborts_are_checked_independently() {
+    use stm_ir::{Argument, PoolPolicy};
+    let check = |ops, result| {
+        Program {
+            arguments: vec![Argument::Typed(Type::Bool)],
+            instructions: ops,
+        }
+        .verify_typed(PoolPolicy::FreeList, result)
+    };
+    check(vec![Return(Scalar(0))], Type::Bool).unwrap();
+    for ops in [
+        vec![Return(ZERO)],
+        vec![Abort(Bool(true))],
+        vec![Let(0, Equal(Bool(true), ZERO)), Return(Register(0))],
+        vec![
+            TypedInline {
+                dst: 0,
+                end: 2,
+                result: Type::Bool,
+            },
+            Return(ZERO),
+            Return(Register(0)),
+        ],
+        vec![
+            TypedInline {
+                dst: 0,
+                end: 2,
+                result: Type::Ref(0),
+            },
+            Return(Bool(false)),
+            Return(Register(0)),
+        ],
+    ] {
+        assert_eq!(
+            check(ops, Type::Bool).unwrap_err().reason,
+            Error::TypeMismatch
+        );
+    }
+    assert_eq!(
+        check(vec![Retry], Type::Slot(0)).unwrap_err().reason,
+        Error::TypeMismatch
+    );
+}

@@ -334,11 +334,23 @@ impl ExpansionLimits {
         policy: PoolPolicy,
         op: Instruction,
     ) -> Result<(), Error> {
+        self.charge_values(arguments, policy, op, &crate::Values::default())
+    }
+    pub fn charge_values(
+        &mut self,
+        arguments: &[Argument],
+        policy: PoolPolicy,
+        op: Instruction,
+        values: &crate::Values,
+    ) -> Result<(), Error> {
         use Expression::{Alloc, Field, ReadAt, Root, Tail};
         use Instruction::{Free, Inline, Let, WriteAt};
 
         let destination = match op {
-            Let(dst, _) | Inline { dst, .. } => Some(dst),
+            Let(dst, _)
+            | Inline { dst, .. }
+            | Instruction::TypedInline { dst, .. }
+            | Instruction::Reserve { dst, .. } => Some(dst),
             _ => None,
         };
         if destination.is_some_and(|dst| dst != self.slots.len()) {
@@ -390,14 +402,16 @@ impl ExpansionLimits {
         if self.instructions + steps > MAX_INSTRUCTIONS {
             return Err(Error::TooManyInstructions);
         }
-        if self.slots.len() + usize::from(destination.is_some()) + self.temporaries + extra
-            > MAX_REGISTERS
-        {
+        let width = match op {
+            Instruction::TypedInline { result, .. } | Instruction::Reserve { result, .. } => {
+                values.width(result).ok_or(Error::InvalidType)?
+            }
+            _ => usize::from(destination.is_some()),
+        };
+        if self.slots.len() + width + self.temporaries + extra > MAX_REGISTERS {
             return Err(Error::TooManyRegisters);
         }
-        if destination.is_some() {
-            self.slots.push(origin);
-        }
+        self.slots.resize(self.slots.len() + width, origin);
         self.instructions += steps;
         self.temporaries += extra;
         Ok(())

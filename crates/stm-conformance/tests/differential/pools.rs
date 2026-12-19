@@ -53,7 +53,7 @@ macro_rules! pool_case {
         let base = $base;
         let worker = $worker;
         let def = pool_definition!($module::$tx, $manager, vec![Input::Pool { base, worker }, $(Scalar($arg)),*] $(, $selection)?);
-        exercise::<$r, $w, _>(def, initial, |policy| {
+        exercise::<$r, $w, _, _>(def, initial, |policy| {
             let db = from_snapshot(initial, || {
                 $module::Stm::<Fixture<Mock>, _>::with_pool::<$l, $d, $manager>(base).unwrap()
             });
@@ -266,7 +266,7 @@ fn g03_g04_retry_reselects_the_candidate() {
                 db.into_values(),
             )
         };
-        let (baseline, _) = compare::<18, 18, _>(&d, &case, run, &mut usage);
+        let (baseline, _) = compare::<18, 18, _, _>(&d, &case, run, &mut usage);
         // A competing transaction can temporarily exhaust the preferred
         // worker list. The first attempt then wraps from list 3 to list 0.
         // Other policies simply observe node 2 as the new first candidate.
@@ -275,7 +275,7 @@ fn g03_g04_retry_reselects_the_candidate() {
             _ => (2, 10, 9),
         };
         case.script.insert((1, 1), Action::Read(observed));
-        let (first, steps) = compare::<18, 18, _>(&d, &case, run, &mut usage);
+        let (first, steps) = compare::<18, 18, _, _>(&d, &case, run, &mut usage);
         let commit = first.attempts[0].events.len() - 1;
         assert_eq!(first.attempts[0].events[commit], Event::Commit(Ok(())));
         case.script
@@ -283,7 +283,7 @@ fn g03_g04_retry_reselects_the_candidate() {
         case.limit = 2;
         for budget in 0..=d.k + 1 {
             case.budget = budget;
-            let (trace, _) = compare::<18, 18, _>(&d, &case, run, &mut usage);
+            let (trace, _) = compare::<18, 18, _, _>(&d, &case, run, &mut usage);
             if budget >= steps[0] {
                 assert_eq!(
                     trace.outcome,
@@ -332,7 +332,7 @@ fn g02_g04_pool_tail_and_sibling_regions() {
                     Scalar(x)
                 ]
             );
-            exercise::<18, W, _>(
+            exercise::<18, W, _, _>(
                 d,
                 initial,
                 |policy| {

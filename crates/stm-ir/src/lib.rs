@@ -2,6 +2,8 @@
 //! Arguments retain declaration order, including when cell and scalar inputs mix.
 #![forbid(unsafe_code)]
 mod hash;
+mod values;
+pub use values::{Definitions, Record, StructDef, Values, normalized_name, reserved_type};
 mod pool;
 pub use pool::{ExpansionLimits, Level, PoolOperation, PoolPolicy, PoolStep};
 
@@ -17,12 +19,24 @@ pub enum Argument {
     Arena(u32, u32),
     Pool(u32, u32),
     Scalar,
+    Typed(Type),
+}
+
+impl Argument {
+    pub fn value_type(self) -> Option<Type> {
+        match self {
+            Self::Scalar => Some(Type::U32),
+            Self::Typed(ty) => Some(ty),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
     U32,
     Bool,
+    Struct(usize),
     /// Null or a one-based node number, with generation bits for a pool.
     Ref(usize),
     /// Absolute slot of a root or link storing a reference to this argument.
@@ -41,6 +55,10 @@ pub enum Location {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
     Constant(u32),
+    Bool(bool),
+    /// Scalar field of a struct input.
+    Component(usize, usize),
+    Record(usize),
     Scalar(usize),
     Register(usize),
 }
@@ -93,6 +111,16 @@ pub enum Instruction {
     Inline {
         dst: usize,
         end: usize,
+    },
+    TypedInline {
+        dst: usize,
+        end: usize,
+        result: Type,
+    },
+    /// Charge entry to a non-returning typed helper, leaving its result uninitialized.
+    Reserve {
+        dst: usize,
+        result: Type,
     },
     /// A false condition terminates the attempt with WouldBlock.
     Check(Value),
@@ -147,6 +175,8 @@ impl Effects {
 #[derive(Debug)]
 pub struct VerifiedProgram {
     program: Program,
+    values: Values,
+    result: Type,
     registers: Vec<Type>,
     longest_path: usize,
     effects: Effects,
@@ -157,6 +187,15 @@ pub struct VerifiedProgram {
 }
 
 impl VerifiedProgram {
+    pub fn values(&self) -> &Values {
+        &self.values
+    }
+    pub fn type_id(&self, name: &str) -> Option<usize> {
+        self.values.definitions.type_id(name)
+    }
+    pub fn result_type(&self) -> Type {
+        self.result
+    }
     pub fn arguments(&self) -> &[Argument] {
         &self.program.arguments
     }
@@ -196,6 +235,7 @@ pub enum Error {
     TooManyInstructions,
     TooManyRegisters,
     InvalidArgument,
+    InvalidType,
     InvalidRegister,
     Uninitialized,
     TypeMismatch,
@@ -231,10 +271,31 @@ impl Program {
     }
 
     pub fn verify_for(self, policy: PoolPolicy) -> Result<VerifiedProgram, VerificationError> {
+        self.verify_typed(policy, Type::U32)
+    }
+
+    pub fn verify_typed(
+        self,
+        policy: PoolPolicy,
+        result: Type,
+    ) -> Result<VerifiedProgram, VerificationError> {
+        self.verify_values(policy, result, Values::default())
+    }
+
+    pub fn verify_values(
+        self,
+        policy: PoolPolicy,
+        result: Type,
+        values: Values,
+    ) -> Result<VerifiedProgram, VerificationError> {
         let fail = |reason| VerificationError { pc: None, reason };
         // Even a program with no pools must not carry an impossible policy.
         if !policy.valid_for(0x7fff_ffff) {
             return Err(fail(Error::InvalidArgument));
+        }
+        values.validate(self.instructions.len()).map_err(fail)?;
+        if values.width(result).is_none() {
+            return Err(fail(Error::TypeMismatch));
         }
         let mut cells = 0;
         let mut scalars = 0;
@@ -249,6 +310,12 @@ impl Program {
                 }
                 Argument::Cell | Argument::Array(_) => cells += 1,
                 Argument::Scalar => scalars += 1,
+                Argument::Typed(t @ (Type::Bool | Type::Struct(_))) => {
+                    scalars += values
+                        .width(*t)
+                        .ok_or_else(|| fail(Error::InvalidArgument))?;
+                }
+                Argument::Typed(_) => return Err(fail(Error::InvalidArgument)),
             }
             if cells > MAX_CELLS {
                 return Err(fail(Error::TooManyCells));
@@ -262,6 +329,7 @@ impl Program {
             return Err(fail(Error::TooManyInstructions));
         }
 
+        let mut records = values.records.iter().enumerate().peekable();
         let mut registers = Vec::new();
         let mut operations = Vec::new();
         let mut expanded_len = 0;
@@ -275,9 +343,11 @@ impl Program {
         let mut entries = vec![None; len + 1];
         entries[0] = Some(Path::default());
         let mut ends = vec![len];
+        // Even a record containing only constants is local to its defining block.
+        let mut scope_ends = vec![len; len];
         // Each frame records the continuation and the initialized caller
         // registers visible there, including the result but no helper locals.
-        let mut frames: Vec<(usize, u64)> = Vec::new();
+        let mut frames: Vec<(usize, u64, Type)> = Vec::new();
         // Forward edges make instruction order a topological order. Every instruction
         // must be reachable, so accumulating effects here gives the union over paths.
         for (pc, &instruction) in self.instructions.iter().enumerate() {
@@ -288,9 +358,10 @@ impl Program {
             while ends.last() == Some(&pc) {
                 ends.pop();
             }
-            if frames.last().is_some_and(|&(end, _)| end == pc) {
+            if frames.last().is_some_and(|&(end, _, _)| end == pc) {
                 frames.pop();
             }
+            scope_ends[pc] = *ends.last().unwrap();
             let mut path = entries[pc].ok_or_else(|| at(Error::Unreachable))?;
             path.length += 1;
             expanded_len += 1;
@@ -309,9 +380,26 @@ impl Program {
                     Err(at(Error::InvalidArgument))
                 }
             };
-            let ty = |value| match value {
+            let scalar = |value| match value {
+                Value::Record(_) => Err(at(Error::TypeMismatch)),
+                Value::Component(i, field) => {
+                    let Some(Argument::Typed(Type::Struct(id))) = self.arguments.get(i) else {
+                        return Err(at(Error::InvalidArgument));
+                    };
+                    values.definitions[*id]
+                        .fields
+                        .get(field)
+                        .map(|f| f.1)
+                        .ok_or_else(|| at(Error::InvalidArgument))
+                }
                 Value::Constant(_) => Ok(Type::U32),
-                Value::Scalar(i) => argument(i, Argument::Scalar).map(|_| Type::U32),
+                Value::Bool(_) => Ok(Type::Bool),
+                Value::Scalar(i) => self
+                    .arguments
+                    .get(i)
+                    .and_then(|arg| arg.value_type())
+                    .filter(|t| !matches!(t, Type::Struct(_)))
+                    .ok_or_else(|| at(Error::InvalidArgument)),
                 Value::Register(i) => {
                     let result = *registers.get(i).ok_or_else(|| at(Error::InvalidRegister))?;
                     if path.initialized & (1 << i) == 0 {
@@ -320,6 +408,35 @@ impl Program {
                     Ok(result)
                 }
             };
+            let ty = |value| {
+                let Value::Record(i) = value else {
+                    return scalar(value);
+                };
+                let record = values
+                    .records
+                    .get(i)
+                    .filter(|record| record.pc <= pc)
+                    .ok_or_else(|| at(Error::InvalidArgument))?;
+                if scope_ends[record.pc] <= pc {
+                    return Err(at(Error::Uninitialized));
+                }
+                let def = values
+                    .definitions
+                    .get(record.id)
+                    .ok_or_else(|| at(Error::InvalidType))?;
+                if record.fields.len() != def.fields.len() {
+                    return Err(at(Error::TypeMismatch));
+                }
+                for (j, &(field, v)) in record.fields.iter().enumerate() {
+                    if field != j || scalar(v)? != def.fields[j].1 {
+                        return Err(at(Error::TypeMismatch));
+                    }
+                }
+                Ok(Type::Struct(record.id))
+            };
+            while let Some((i, _)) = records.next_if(|(_, r)| r.pc == pc) {
+                ty(Value::Record(i))?;
+            }
             let expect = |value, expected| {
                 if ty(value)? == expected {
                     Ok(())
@@ -400,7 +517,7 @@ impl Program {
                             Type::Ref(_) if matches!(expr, Expression::Not(_)) => {
                                 return Err(at(Error::TypeMismatch));
                             }
-                            Type::Slot(_) | Type::RefSlot(_) => {
+                            Type::Struct(_) | Type::Slot(_) | Type::RefSlot(_) => {
                                 return Err(at(Error::TypeMismatch));
                             }
                             t => t,
@@ -443,6 +560,14 @@ impl Program {
                             argument(b, Argument::Cell)?;
                             Type::Bool
                         }
+                        Expression::Equal(a, b) => {
+                            let t = ty(a)?;
+                            if !matches!(t, Type::Bool | Type::U32) {
+                                return Err(at(Error::TypeMismatch));
+                            }
+                            expect(b, t)?;
+                            Type::Bool
+                        }
                         Expression::CheckedAdd(a, b)
                         | Expression::CheckedSub(a, b)
                         | Expression::CheckedMul(a, b)
@@ -453,12 +578,11 @@ impl Program {
                         | Expression::BitAnd(a, b)
                         | Expression::BitXor(a, b)
                         | Expression::BitOr(a, b)
-                        | Expression::Less(a, b)
-                        | Expression::Equal(a, b) => {
+                        | Expression::Less(a, b) => {
                             expect(a, Type::U32)?;
                             expect(b, Type::U32)?;
                             match expr {
-                                Expression::Less(..) | Expression::Equal(..) => Type::Bool,
+                                Expression::Less(..) => Type::Bool,
                                 _ => Type::U32,
                             }
                         }
@@ -494,30 +618,48 @@ impl Program {
                     expect(condition, Type::Bool)?;
                     effects.may_block = true;
                 }
-                Instruction::Inline { dst, end } => {
-                    if registers.len() == MAX_REGISTERS {
+                Instruction::Inline { dst, .. }
+                | Instruction::TypedInline { dst, .. }
+                | Instruction::Reserve { dst, .. } => {
+                    let (output, end) = match instruction {
+                        Instruction::Inline { end, .. } => (Type::U32, Some(end)),
+                        Instruction::TypedInline { end, result, .. } => (result, Some(end)),
+                        Instruction::Reserve { result, .. } => (result, None),
+                        _ => unreachable!(),
+                    };
+                    let width = values
+                        .width(output)
+                        .ok_or_else(|| at(Error::TypeMismatch))?;
+                    if registers.len() + width > MAX_REGISTERS {
                         return Err(at(Error::TooManyRegisters));
                     }
                     if dst != registers.len() {
                         return Err(at(Error::InvalidRegister));
                     }
-                    if end <= pc + 1
-                        || end >= len
-                        || Some(&end) > ends.last()
-                        || frames.last().is_some_and(|&(exit, _)| end == exit)
-                    {
-                        return Err(at(Error::InvalidBranch));
+                    registers.extend(
+                        values
+                            .components(output)
+                            .ok_or_else(|| at(Error::InvalidType))?,
+                    );
+                    if let Some(end) = end {
+                        if end <= pc + 1
+                            || end >= len
+                            || Some(&end) > ends.last()
+                            || frames.last().is_some_and(|&(exit, _, _)| end == exit)
+                        {
+                            return Err(at(Error::InvalidBranch));
+                        }
+                        let initialized = path.initialized | (((1u64 << width) - 1) << dst);
+                        ends.push(end);
+                        frames.push((end, initialized, output));
                     }
-                    registers.push(Type::U32);
-                    ends.push(end);
-                    frames.push((end, path.initialized | (1 << dst)));
                 }
                 Instruction::If { condition, end } => {
                     expect(condition, Type::Bool)?;
                     if end <= pc + 1
                         || end >= len
                         || Some(&end) > ends.last()
-                        || frames.last().is_some_and(|&(exit, _)| end == exit)
+                        || frames.last().is_some_and(|&(exit, _, _)| end == exit)
                     {
                         return Err(at(Error::InvalidBranch));
                     }
@@ -527,8 +669,8 @@ impl Program {
                 Instruction::Return(_) | Instruction::Abort(_) | Instruction::Retry => {
                     match instruction {
                         Instruction::Return(v) => {
-                            expect(v, Type::U32)?;
-                            if let Some(&(end, initialized)) = frames.last() {
+                            expect(v, frames.last().map_or(result, |frame| frame.2))?;
+                            if let Some(&(end, initialized, _)) = frames.last() {
                                 path.initialized = initialized;
                                 merge(&mut entries[end], path);
                                 continue;
@@ -570,7 +712,7 @@ impl Program {
             if registers.len() + temporaries > MAX_REGISTERS {
                 return Err(at(Error::TooManyRegisters));
             }
-            if frames.last().is_some_and(|&(end, _)| end == pc + 1) {
+            if frames.last().is_some_and(|&(end, _, _)| end == pc + 1) {
                 return Err(at(Error::MissingExit));
             }
             merge(&mut entries[pc + 1], path);
@@ -596,6 +738,8 @@ impl Program {
         registers.resize(public_registers + temporaries, Type::U32);
         Ok(VerifiedProgram {
             program: self,
+            values,
+            result,
             policy,
             operations,
             expanded_len,

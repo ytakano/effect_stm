@@ -95,7 +95,12 @@ mod workers;
 #[path = "structures.rs"]
 mod structures;
 
+#[path = "values.rs"]
+mod values;
+
 pub(super) fn check<B: Backend>() {
+    exhaust::<B, _>("values-", values::CASES);
+    exhaust::<B, _>("scatter-", values::SCATTER);
     exhaust::<B, _>("structures-", structures::CASES);
     exhaust::<B, _>("workers-", workers::CASES);
     exhaust::<B, _>("pools-", pools::CASES);
@@ -107,6 +112,12 @@ pub(super) fn check<B: Backend>() {
 }
 
 pub(super) fn replay<B: Backend>(name: &str, choices: &str) {
+    if let Some(&case) = values::CASES.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
+    if let Some(&case) = values::SCATTER.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
     if let Some(&case) = structures::CASES.iter().find(|case| case.name() == name) {
         return replay_one::<B, _>(case, choices);
     }

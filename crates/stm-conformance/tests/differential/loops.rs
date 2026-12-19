@@ -110,7 +110,7 @@ fn g03_last_iteration_conflict_discards_the_accumulator() {
     let mut usage = Usage::new();
     for budget in 0..=27 {
         case.budget = budget;
-        let (trace, steps) = compare::<8, 0, _>(
+        let (trace, steps) = compare::<8, 0, _, _>(
             &d,
             &case,
             |policy| {

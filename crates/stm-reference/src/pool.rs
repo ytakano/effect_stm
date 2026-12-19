@@ -17,14 +17,7 @@ pub(super) struct Frame<'a> {
 
 impl Frame<'_> {
     fn operand(&self, v: Value) -> u32 {
-        match v {
-            Value::Constant(n) => n,
-            Value::Register(i) => self.registers[i],
-            Value::Scalar(i) => match self.inputs[i] {
-                Input::Scalar(n) => n,
-                _ => unreachable!(),
-            },
-        }
+        crate::operand(v, self.inputs, self.registers)
     }
 
     pub fn execute(
