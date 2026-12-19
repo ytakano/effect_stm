@@ -11,6 +11,7 @@ pub const MAX_SCALARS: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Argument {
     Cell,
+    Array(u32),
     Scalar,
 }
 
@@ -18,6 +19,15 @@ pub enum Argument {
 pub enum Type {
     U32,
     Bool,
+    /// Absolute slot resolved from the given array argument.
+    Slot(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Location {
+    Cell(usize),
+    /// Register containing a verified Slot.
+    Slot(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +41,9 @@ pub enum Value {
 pub enum Expression {
     Copy(Value),
     Read(usize),
+    Resolve(usize, Value),
+    ReadAt(usize),
+    SameAt(Location, Location),
     SameSlot(usize, usize),
     CheckedAdd(Value, Value),
     CheckedSub(Value, Value),
@@ -52,6 +65,7 @@ pub enum Instruction {
     /// Registers are assigned once, in ascending order starting at zero.
     Let(usize, Expression),
     Write(usize, Value),
+    WriteAt(usize, Value),
     /// Execute the following block only on true. The target is its exclusive end.
     If {
         condition: Value,
@@ -81,16 +95,19 @@ pub struct Program {
 pub struct Effects {
     pub reads: u64,
     pub writes: u64,
+    // Extra accesses beyond the first for each multi-cell argument.
+    extra_reads: u32,
+    extra_writes: u32,
     pub may_abort: bool,
     pub may_block: bool,
 }
 
 impl Effects {
     pub fn read_bound(&self) -> u32 {
-        self.reads.count_ones()
+        self.reads.count_ones() + self.extra_reads
     }
     pub fn write_bound(&self) -> u32 {
-        self.writes.count_ones()
+        self.writes.count_ones() + self.extra_writes
     }
     pub fn is_pure(&self) -> bool {
         self == &Self::default()
@@ -178,7 +195,8 @@ impl Program {
         let mut scalars = 0;
         for argument in &self.arguments {
             match argument {
-                Argument::Cell => cells += 1,
+                Argument::Array(0) => return Err(fail(Error::InvalidArgument)),
+                Argument::Cell | Argument::Array(_) => cells += 1,
                 Argument::Scalar => scalars += 1,
             }
             if cells > MAX_CELLS {
@@ -195,6 +213,8 @@ impl Program {
 
         let mut registers = Vec::new();
         let mut effects = Effects::default();
+        let mut reads = vec![0u32; self.arguments.len()];
+        let mut writes = vec![0u32; self.arguments.len()];
         let mut longest_path = 0;
         let mut entries = vec![None; len + 1];
         entries[0] = Some(Path::default());
@@ -242,6 +262,14 @@ impl Program {
                     Err(at(Error::TypeMismatch))
                 }
             };
+            let slot_origin = |reg| match ty(Value::Register(reg))? {
+                Type::Slot(i) => Ok(i),
+                _ => Err(at(Error::TypeMismatch)),
+            };
+            let location = |loc| match loc {
+                Location::Cell(i) => argument(i, Argument::Cell),
+                Location::Slot(reg) => slot_origin(reg).map(|_| ()),
+            };
             match instruction {
                 Instruction::Let(dst, expr) => {
                     if registers.len() == MAX_REGISTERS {
@@ -251,7 +279,28 @@ impl Program {
                         return Err(at(Error::InvalidRegister));
                     }
                     let result = match expr {
-                        Expression::Copy(v) | Expression::Not(v) => ty(v)?,
+                        Expression::Copy(v) | Expression::Not(v) => match ty(v)? {
+                            Type::Slot(_) => return Err(at(Error::TypeMismatch)),
+                            t => t,
+                        },
+                        Expression::Resolve(i, index) => {
+                            if !matches!(self.arguments.get(i), Some(Argument::Array(_))) {
+                                return Err(at(Error::InvalidArgument));
+                            }
+                            expect(index, Type::U32)?;
+                            Type::Slot(i)
+                        }
+                        Expression::ReadAt(reg) => {
+                            let i = slot_origin(reg)?;
+                            reads[i] += 1;
+                            effects.reads |= 1 << i;
+                            Type::U32
+                        }
+                        Expression::SameAt(a, b) => {
+                            location(a)?;
+                            location(b)?;
+                            Type::Bool
+                        }
                         Expression::Read(i) => {
                             argument(i, Argument::Cell)?;
                             effects.reads |= 1 << i;
@@ -284,6 +333,12 @@ impl Program {
                     };
                     registers.push(result);
                     path.initialized |= 1 << dst;
+                }
+                Instruction::WriteAt(reg, v) => {
+                    let i = slot_origin(reg)?;
+                    expect(v, Type::U32)?;
+                    writes[i] += 1;
+                    effects.writes |= 1 << i;
                 }
                 Instruction::Write(i, v) => {
                     argument(i, Argument::Cell)?;
@@ -351,6 +406,12 @@ impl Program {
         }
         if entries[len].is_some() {
             return Err(fail(Error::MissingExit));
+        }
+        for (i, arg) in self.arguments.iter().enumerate() {
+            if let Argument::Array(len) = *arg {
+                effects.extra_reads += reads[i].min(len).saturating_sub(1);
+                effects.extra_writes += writes[i].min(len).saturating_sub(1);
+            }
         }
         Ok(VerifiedProgram {
             program: self,

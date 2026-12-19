@@ -14,7 +14,8 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Compile a module of bounded transactions and its typed store API.
 ///
 /// A `pub mod` contains one or more `pub transaction` definitions taking
-/// `Var` handles and `u32` scalars and returning `u32`. The DSL supports immutable
+/// `Var` and `Array<L>` handles and `u32` scalars and returning `u32`.
+/// The DSL supports immutable
 /// `let` bindings, `if` without `else`, `return` or a final expression, checked
 /// `+`, `-`, `*`, `/`, `%`, shifts, bitwise `&`, `^`, `|`, unary `!` (also on
 /// booleans), comparisons `<` and `==`, and the built-ins `same_slot`, `read`,
@@ -23,6 +24,12 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// external state and loops are forbidden. Division or remainder by zero,
 /// arithmetic overflow and shifts by 32 or more return [`Error::Arithmetic`].
 /// Valid shifts discard displaced bits and shift in zeroes.
+///
+/// Create an array handle with `db.array::<L>(base)`. The nonempty range
+/// must fit in the store. In `read(a[i])`, `write(a[i], x)` or `same_slot`,
+/// the index is checked against the array length on each attempt. A write
+/// resolves its destination before evaluating the value. Overlapping handles
+/// use the same log entry for the same absolute slot.
 ///
 /// Private `fn` definitions use the same argument and result types. Calls
 /// evaluate arguments once from left to right and inline the helper body.
@@ -35,7 +42,7 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Each transaction's `bind` checks handle ownership and fixes the inputs.
 /// `Call::run` retries only conflicts and returns a [`Report`] after cleanup.
 /// `K` bounds instructions per attempt. `READ_BOUND` and `WRITE_BOUND` bound
-/// distinct cell arguments read and written. `PROGRAM_HASH` identifies the
+/// distinct shared cells read and written. `PROGRAM_HASH` identifies the
 /// normalized program for comparison with host-side builds.
 ///
 /// ```

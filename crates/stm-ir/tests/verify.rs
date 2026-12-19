@@ -228,3 +228,85 @@ fn g01_forged_operator_operands() {
         Error::Uninitialized,
     );
 }
+
+#[test]
+fn g01_slots_require_array_provenance_and_cannot_escape() {
+    use stm_ir::{Argument::Array, Location};
+    let verify = |instructions| {
+        Program {
+            arguments: vec![Array(3), Cell],
+            instructions,
+        }
+        .verify()
+    };
+    let slot = Let(0, Resolve(0, ZERO));
+    let r = Register(0);
+    for op in [
+        Return(r),
+        Abort(r),
+        Write(1, r),
+        WriteAt(0, r),
+        Check(r),
+        Let(1, Resolve(0, r)),
+        Let(1, Copy(r)),
+        Let(1, Not(r)),
+        Let(1, CheckedAdd(r, ZERO)),
+    ] {
+        assert_eq!(
+            verify(vec![slot, op, Retry]).unwrap_err().reason,
+            Error::TypeMismatch
+        );
+    }
+    for op in [
+        Let(1, ReadAt(0)),
+        WriteAt(0, ZERO),
+        Let(1, SameAt(Location::Slot(0), Location::Cell(1))),
+    ] {
+        assert_eq!(
+            verify(vec![Let(0, Copy(ZERO)), op, Retry])
+                .unwrap_err()
+                .reason,
+            Error::TypeMismatch
+        );
+    }
+    for op in [
+        Let(0, Resolve(1, ZERO)),
+        Let(0, Resolve(usize::MAX, ZERO)),
+        Let(0, Read(0)),
+        Let(0, SameAt(Location::Cell(0), Location::Cell(1))),
+        Write(0, ZERO),
+    ] {
+        assert_eq!(
+            verify(vec![op, Retry]).unwrap_err().reason,
+            Error::InvalidArgument
+        );
+    }
+    assert_eq!(
+        verify(vec![
+            FLAG,
+            branch(3),
+            Let(1, Resolve(0, ZERO)),
+            WriteAt(1, ZERO),
+            Retry
+        ])
+        .unwrap_err()
+        .reason,
+        Error::Uninitialized
+    );
+    assert_eq!(
+        verify(vec![Let(0, ReadAt(usize::MAX)), Retry])
+            .unwrap_err()
+            .reason,
+        Error::InvalidRegister
+    );
+    assert_eq!(
+        Program {
+            arguments: vec![Array(0)],
+            instructions: vec![Retry]
+        }
+        .verify()
+        .unwrap_err()
+        .reason,
+        Error::InvalidArgument
+    );
+}

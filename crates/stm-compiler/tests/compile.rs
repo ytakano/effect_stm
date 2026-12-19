@@ -531,3 +531,125 @@ fn g01_operator_limits_and_invalid_types() {
         "too many registers"
     );
 }
+
+#[test]
+fn arrays_resolve_before_rhs_and_track_argument_origins() {
+    let p = transaction("s:Var,q:Array<3>", "write(q[read(s)], read(s)); read(q[1])").unwrap();
+    assert_eq!(
+        p.instructions(),
+        &[
+            Let(0, Read(0)),
+            Let(1, Resolve(1, Register(0))),
+            Let(2, Read(0)),
+            WriteAt(1, Register(2)),
+            Let(3, Resolve(1, Constant(1))),
+            Let(4, ReadAt(3)),
+            Return(Register(4))
+        ]
+    );
+    assert_eq!(p.registers()[1], stm_ir::Type::Slot(1));
+    assert_eq!(
+        (
+            p.longest_path(),
+            p.effects().read_bound(),
+            p.effects().write_bound()
+        ),
+        (7, 2, 1)
+    );
+    let program = |len, base| {
+        transaction(
+            &format!("a:Array<{len}>,b:Array<{len}>"),
+            &format!("write({base}[0],1);write({base}[0],2);read({base}[0])+read({base}[0])"),
+        )
+        .unwrap()
+    };
+    let p = program(1, "a");
+    let q = program(2, "a");
+    assert_eq!(
+        (p.effects().read_bound(), p.effects().write_bound()),
+        (1, 1)
+    );
+    assert_eq!(
+        (q.effects().read_bound(), q.effects().write_bound()),
+        (2, 2)
+    );
+    assert_ne!(p.program_hash(), q.program_hash());
+    assert_ne!(p.program_hash(), program(257, "a").program_hash());
+    assert_ne!(p.program_hash(), program(1, "b").program_hash());
+    assert_eq!(program(u32::MAX, "b").effects().read_bound(), 2);
+}
+
+#[test]
+fn array_helpers_remap_slots_and_require_exact_length() {
+    let source = "pub mod m {
+        fn f(q:Array<3>,s:Var,i:u32)->u32{
+            write(q[i],5);
+            check(same_slot(q[i],s));
+            read(q[i])
+        }
+        pub transaction t(a:Var,b:Array<3>,i:u32)->u32 { f(b,a,i+1) }
+    }";
+    let module = compile(source.parse().unwrap()).unwrap();
+    let p = &module.transactions[0].program;
+    assert_eq!((p.effects().reads, p.effects().writes), (2, 2));
+    assert_eq!(p.registers()[2], stm_ir::Type::Slot(1));
+    assert!(p.instructions().contains(&WriteAt(2, Constant(5))));
+    assert!(p.instructions().contains(&Let(
+        4,
+        SameAt(stm_ir::Location::Slot(3), stm_ir::Location::Cell(0))
+    )));
+    for ty in ["Var", "Array<2>", "Array<4>", "u32"] {
+        let mismatch = source.replace("b:Array<3>", &format!("b:{ty}"));
+        assert_eq!(
+            compile(mismatch.parse().unwrap()).unwrap_err().to_string(),
+            "expected array of matching length"
+        );
+    }
+}
+
+#[test]
+fn g01_array_syntax_limits_and_types() {
+    for len in ["0", "1+1", "4294967296", "1u64", "-1", "x"] {
+        assert!(transaction(&format!("q:Array<{len}>"), "0").is_err());
+    }
+    for body in [
+        "q",
+        "q[1]",
+        "read(q)",
+        "read(q[])",
+        "read(q[0,1])",
+        "read(q[1<2])",
+        "read(q[external()])",
+        "write(q,0);0",
+        "read(a[1])",
+        "read(q[q])",
+        "same_slot(q,a)",
+    ] {
+        assert!(transaction("q:Array<2>,a:Var", body).is_err(), "{body}");
+    }
+    let args = (0..32)
+        .map(|i| format!("a{i}:Array<1>"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(transaction(&args, "0").is_ok());
+    assert_eq!(
+        transaction(&(args + ",b:Var"), "0")
+            .unwrap_err()
+            .to_string(),
+        "too many cell arguments"
+    );
+    let nested = |n| "read(q[".repeat(n) + "0" + &"])".repeat(n);
+    assert_eq!(
+        transaction("q:Array<1>", &nested(32))
+            .unwrap()
+            .registers()
+            .len(),
+        64
+    );
+    assert_eq!(
+        transaction("q:Array<1>", &nested(127))
+            .unwrap_err()
+            .to_string(),
+        "too many registers"
+    );
+}

@@ -8,8 +8,8 @@ pub use generate::{expand, generated_source};
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
 use stm_ir::{
-    Argument, Expression, Instruction, MAX_CELLS, MAX_INSTRUCTIONS, MAX_REGISTERS, MAX_SCALARS,
-    Program, Value, VerifiedProgram,
+    Argument, Expression, Instruction, Location, MAX_CELLS, MAX_INSTRUCTIONS, MAX_REGISTERS,
+    MAX_SCALARS, Program, Value, VerifiedProgram,
 };
 use syn::{
     Error, Ident, Result, Token, braced, parenthesized,
@@ -151,8 +151,10 @@ fn parse_module(input: ParseStream) -> Result<Module> {
             body.parse::<Token![fn]>()?;
         }
         let id = name(&body)?;
-        if matches!(id.to_string().as_str(), "Stm" | "Context" | "TVar")
-            || builtin(&id)
+        if matches!(
+            id.to_string().as_str(),
+            "Stm" | "Context" | "TVar" | "TArray"
+        ) || builtin(&id)
             || !names.insert(id.clone())
         {
             return Err(Error::new(
@@ -259,6 +261,7 @@ impl Definition {
 #[derive(Clone, Copy)]
 enum Binding {
     Cell(usize),
+    Array(usize, u32),
     Value(Value),
 }
 
@@ -301,6 +304,28 @@ impl Builder<'_> {
         }
     }
 
+    fn location(&mut self, input: ParseStream) -> Result<Location> {
+        let id = name(input)?;
+        match self.resolve(&id)? {
+            Binding::Cell(i) => Ok(Location::Cell(i)),
+            Binding::Array(i, _) => {
+                let index;
+                let brackets = syn::bracketed!(index in input);
+                let value = self.expression(&index)?;
+                if !index.is_empty() {
+                    return Err(index.error("expected end of index"));
+                }
+                let Value::Register(reg) =
+                    self.assign(brackets.span.open(), Expression::Resolve(i, value))?
+                else {
+                    unreachable!()
+                };
+                Ok(Location::Slot(reg))
+            }
+            _ => Err(Error::new(id.span(), "expected a location")),
+        }
+    }
+
     fn transaction(mut self, input: ParseStream) -> Result<VerifiedProgram> {
         let args;
         parenthesized!(args in input);
@@ -311,12 +336,24 @@ impl Builder<'_> {
             args.parse::<Token![:]>()?;
             let ty: Ident = args.parse()?;
             let i = self.program.arguments.len();
-            let (kind, binding) = if ty == "Var" {
+            let (kind, binding) = if ty == "Var" || ty == "Array" {
                 if cells == MAX_CELLS {
                     return Err(Error::new(id.span(), "too many cell arguments"));
                 }
                 cells += 1;
-                (Argument::Cell, Binding::Cell(i))
+                if ty == "Array" {
+                    args.parse::<Token![<]>()?;
+                    let token: Literal = args.parse()?;
+                    let len = integer(&token.to_string())
+                        .filter(|&n| n != 0)
+                        .ok_or_else(|| {
+                            Error::new(token.span(), "expected positive u32 array length")
+                        })?;
+                    args.parse::<Token![>]>()?;
+                    (Argument::Array(len), Binding::Array(i, len))
+                } else {
+                    (Argument::Cell, Binding::Cell(i))
+                }
             } else if ty == "u32" {
                 if scalars == MAX_SCALARS {
                     return Err(Error::new(id.span(), "too many scalar arguments"));
@@ -324,7 +361,7 @@ impl Builder<'_> {
                 scalars += 1;
                 (Argument::Scalar, Binding::Value(Value::Scalar(i)))
             } else {
-                return Err(Error::new(ty.span(), "expected u32 or Var"));
+                return Err(Error::new(ty.span(), "expected u32, Var or Array"));
             };
             self.bind(id, binding)?;
             self.program.arguments.push(kind);
@@ -363,7 +400,10 @@ impl Builder<'_> {
         self.emit(span, Instruction::Let(dst, expr))?;
         self.bools.push(match expr {
             Expression::Copy(v) | Expression::Not(v) => self.is_bool(v),
-            Expression::SameSlot(..) | Expression::Less(..) | Expression::Equal(..) => true,
+            Expression::SameAt(..)
+            | Expression::SameSlot(..)
+            | Expression::Less(..)
+            | Expression::Equal(..) => true,
             _ => false,
         });
         Ok(Value::Register(dst))
@@ -408,9 +448,13 @@ impl Builder<'_> {
                 let args;
                 parenthesized!(args in input);
                 let instruction = if op == "write" {
-                    let slot = self.cell(&args)?;
+                    let slot = self.location(&args)?;
                     args.parse::<Token![,]>()?;
-                    Instruction::Write(slot, self.expression(&args)?)
+                    let rhs = self.expression(&args)?;
+                    match slot {
+                        Location::Cell(i) => Instruction::Write(i, rhs),
+                        Location::Slot(reg) => Instruction::WriteAt(reg, rhs),
+                    }
                 } else if op == "abort" {
                     Instruction::Abort(self.expression(&args)?)
                 } else if op == "check" {
@@ -524,6 +568,15 @@ impl Builder<'_> {
             }
             bindings.push(match kind {
                 Argument::Cell => Binding::Cell(self.cell(&args)?),
+                Argument::Array(len) => {
+                    let id = name(&args)?;
+                    match self.resolve(&id)? {
+                        actual @ Binding::Array(_, n) if n == len => actual,
+                        _ => {
+                            return Err(Error::new(id.span(), "expected array of matching length"));
+                        }
+                    }
+                }
                 Argument::Scalar => {
                     let at = args.span();
                     let v = self.expression(&args)?;
@@ -592,12 +645,18 @@ impl Builder<'_> {
         if id == "read" || id == "same_slot" {
             let args;
             parenthesized!(args in input);
-            let a = self.cell(&args)?;
+            let a = self.location(&args)?;
             let expr = if id == "read" {
-                Expression::Read(a)
+                match a {
+                    Location::Cell(i) => Expression::Read(i),
+                    Location::Slot(reg) => Expression::ReadAt(reg),
+                }
             } else {
                 args.parse::<Token![,]>()?;
-                Expression::SameSlot(a, self.cell(&args)?)
+                match (a, self.location(&args)?) {
+                    (Location::Cell(i), Location::Cell(j)) => Expression::SameSlot(i, j),
+                    (a, b) => Expression::SameAt(a, b),
+                }
             };
             if !args.is_empty() {
                 return Err(args.error("unexpected argument"));
@@ -608,7 +667,10 @@ impl Builder<'_> {
         } else {
             match self.resolve(&id)? {
                 Binding::Value(v) => Ok(v),
-                _ => Err(Error::new(id.span(), "Var cannot be used as a scalar")),
+                _ => Err(Error::new(
+                    id.span(),
+                    "location argument cannot be used as a scalar",
+                )),
             }
         }
     }
@@ -659,8 +721,12 @@ fn can_return(helper: &VerifiedProgram) -> bool {
 // Actuals have been evaluated once, in declaration order.
 fn substitute(op: Instruction, args: &[Binding], pc: usize, reg: usize) -> Instruction {
     let cell = |i: usize| match args[i] {
-        Binding::Cell(slot) => slot,
+        Binding::Cell(slot) | Binding::Array(slot, _) => slot,
         _ => unreachable!(),
+    };
+    let loc = |v| match v {
+        Location::Cell(i) => Location::Cell(cell(i)),
+        Location::Slot(r) => Location::Slot(reg + r),
     };
     let val = |v| match v {
         Value::Scalar(i) => match args[i] {
@@ -677,6 +743,9 @@ fn substitute(op: Instruction, args: &[Binding], pc: usize, reg: usize) -> Instr
             reg + i,
             match expr {
                 Read(i) => Read(cell(i)),
+                Resolve(i, index) => Resolve(cell(i), val(index)),
+                ReadAt(r) => ReadAt(reg + r),
+                SameAt(a, b) => SameAt(loc(a), loc(b)),
                 SameSlot(i, j) => SameSlot(cell(i), cell(j)),
                 Copy(v) => Copy(val(v)),
                 Not(v) => Not(val(v)),
@@ -696,6 +765,7 @@ fn substitute(op: Instruction, args: &[Binding], pc: usize, reg: usize) -> Instr
             },
         ),
         Write(i, v) => Write(cell(i), val(v)),
+        WriteAt(r, v) => WriteAt(reg + r, val(v)),
         If { condition, end } => If {
             condition: val(condition),
             end: pc + end,

@@ -1,7 +1,7 @@
 //! Version 2 fingerprint for matching generated code to its normalized program.
 //! FNV-1a-64 is only an identity check for accidental changes. It provides no
 //! authentication. Indices fit in one byte after verification (including PC 255).
-use crate::{Argument, Expression, Instruction, Value, VerifiedProgram};
+use crate::{Argument, Expression, Instruction, Location, Value, VerifiedProgram};
 
 // Version 2 adds arithmetic and bitwise expression tags 14 through 22.
 const INSTRUCTION_VERSION: u8 = 2;
@@ -32,6 +32,15 @@ impl Fingerprint {
         }
     }
 
+    fn location(&mut self, loc: Location) {
+        let (tag, i) = match loc {
+            Location::Cell(i) => (0, i),
+            Location::Slot(i) => (1, i),
+        };
+        self.byte(tag);
+        self.byte(i as u8);
+    }
+
     fn pair(&mut self, tag: u8, a: Value, b: Value) {
         self.byte(tag);
         self.value(a);
@@ -45,10 +54,16 @@ impl VerifiedProgram {
         hash.byte(INSTRUCTION_VERSION);
         hash.byte(self.arguments().len() as u8);
         for arg in self.arguments() {
-            hash.byte(match arg {
-                Argument::Cell => 0,
-                Argument::Scalar => 1,
-            });
+            match arg {
+                Argument::Cell => hash.byte(0),
+                Argument::Scalar => hash.byte(1),
+                Argument::Array(len) => {
+                    hash.byte(2);
+                    for byte in len.to_le_bytes() {
+                        hash.byte(byte);
+                    }
+                }
+            }
         }
         // Destinations and result types are determined by the instruction stream.
         for &op in self.instructions() {
@@ -57,6 +72,20 @@ impl VerifiedProgram {
                     Expression::Copy(v) => {
                         hash.byte(0);
                         hash.value(v);
+                    }
+                    Expression::Resolve(i, v) => {
+                        hash.byte(23);
+                        hash.byte(i as u8);
+                        hash.value(v);
+                    }
+                    Expression::ReadAt(reg) => {
+                        hash.byte(24);
+                        hash.byte(reg as u8);
+                    }
+                    Expression::SameAt(a, b) => {
+                        hash.byte(25);
+                        hash.location(a);
+                        hash.location(b);
                     }
                     Expression::Read(i) => {
                         hash.byte(1);
@@ -84,6 +113,11 @@ impl VerifiedProgram {
                     Expression::Less(a, b) => hash.pair(5, a, b),
                     Expression::Equal(a, b) => hash.pair(6, a, b),
                 },
+                Instruction::WriteAt(reg, v) => {
+                    hash.byte(26);
+                    hash.byte(reg as u8);
+                    hash.value(v);
+                }
                 Instruction::Write(i, v) => {
                     hash.byte(7);
                     hash.byte(i as u8);

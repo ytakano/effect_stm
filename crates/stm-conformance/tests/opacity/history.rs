@@ -109,8 +109,9 @@ fn possible<const N: usize>(
     attempts: &[Attempt; 2],
     initial: [u32; N],
     expected: Option<[u32; N]>,
+    candidates: impl IntoIterator<Item = usize>,
 ) -> bool {
-    for i in 0..2 {
+    for i in candidates {
         let first = &attempts[i];
         let second = &attempts[1 - i];
         if first.after_other {
@@ -158,17 +159,41 @@ pub fn failure<const N: usize>(
             return Some(n + 1);
         }
         let other_finished = attempts[1 - id].committed.is_some();
-        if !attempts[id].accept(event, other_finished, N) || !possible(&attempts, initial, None) {
+        if !attempts[id].accept(event, other_finished, N)
+            || !possible(&attempts, initial, None, 0..2)
+        {
             return Some(n + 1);
         }
     }
     if final_store.is_some()
         && (attempts.iter().any(|a| a.committed.is_none())
-            || !possible(&attempts, initial, final_store))
+            || !possible(&attempts, initial, final_store, 0..2))
     {
         return Some(events.len() + 1);
     }
     None
+}
+
+/// Require the same serialization for public results and the complete SPI history.
+pub fn ordered<const N: usize>(
+    initial: [u32; N],
+    events: &[(usize, Event)],
+    values: [u32; N],
+    first: usize,
+) -> bool {
+    let mut attempts = [Attempt::default(), Attempt::default()];
+    for &(id, event) in events {
+        if id > 1 {
+            return false;
+        }
+        let other_finished = attempts[1 - id].committed.is_some();
+        if !attempts[id].accept(event, other_finished, N) {
+            return false;
+        }
+    }
+    first < 2
+        && attempts.iter().all(|a| a.committed.is_some())
+        && possible(&attempts, initial, Some(values), [first])
 }
 
 const PUBLISH: [(usize, Event); 7] = [
@@ -209,6 +234,8 @@ fn pending_commit_can_publish_but_may_still_abort() {
     h.pop();
     h.push((0, Committed(Ok(()))));
     assert_eq!(failure(initial, &h, Some([30, 70])), None);
+    assert!(ordered(initial, &h, [30, 70], 0));
+    assert!(!ordered(initial, &h, [30, 70], 1));
     assert_eq!(failure(initial, &h, Some(initial)), Some(h.len() + 1));
     let mut h = PUBLISH.to_vec();
     h.extend(observe(60, 40));

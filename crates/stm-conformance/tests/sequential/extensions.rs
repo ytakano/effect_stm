@@ -137,3 +137,155 @@ fn c09_arithmetic_after_a_tentative_write() {
     after_write::<Tl2>();
     after_write::<Norec>();
 }
+
+#[path = "../oracle/ring.rs"]
+mod fifo;
+use stm_workloads::ring;
+
+fn queues<B: Backend>() {
+    macro_rules! check {
+        ($len:literal, $push:ident, $pop:ident) => {{
+            const L: usize = $len;
+            let policy = Policy::max_attempts(3).unwrap();
+            for seed in 1..=100 {
+                let mut samples = Samples(seed);
+                let mut initial = [0; L + 2];
+                initial[L] = (L - 1) as u32;
+                initial[L + 1] = (L - 1) as u32;
+                let mut queue = fifo::Ring::new(initial);
+                let db = ring::Stm::<Inspect<B>, _>::new(initial);
+                let mut cx = ring::Context::<_, 3, 2>::new();
+                let mut left = [1000; 2];
+                for index in 0..2000 {
+                    let mut op = (samples.next() & 1) as usize;
+                    if left[op] == 0 {
+                        op = 1 - op;
+                    }
+                    left[op] -= 1;
+                    let item = (op == 0).then_some(index + 1);
+                    let expected = queue.apply(item);
+                    let q = db.array::<$len>(0).unwrap();
+                    let h = db.tvar(L).unwrap();
+                    let t = db.tvar(L + 1).unwrap();
+                    let actual = match item {
+                        Some(x) => ring::$push::bind(&db, q, h, t, x)
+                            .unwrap()
+                            .run(&mut cx, policy),
+                        None => ring::$pop::bind(&db, q, h, t).unwrap().run(&mut cx, policy),
+                    };
+                    assert_eq!(
+                        actual,
+                        single(expected),
+                        "{} L={L} seed={seed} index={index}",
+                        B::ID
+                    );
+                    assert_eq!(
+                        Inspect::<B>::snapshot(),
+                        queue.cells,
+                        "{} L={L} seed={seed} index={index}",
+                        B::ID
+                    );
+                }
+                assert_eq!(left, [0, 0]);
+                assert_eq!(db.into_values(), queue.cells);
+            }
+        }};
+    }
+    check!(3, enqueue3, dequeue3);
+    check!(256, enqueue, dequeue);
+}
+
+#[test]
+fn c09_ring_global() {
+    queues::<GlobalLock>();
+}
+#[test]
+fn c09_ring_tl2() {
+    queues::<Tl2>();
+}
+#[test]
+fn c09_ring_norec() {
+    queues::<Norec>();
+}
+
+fn aliases<B: Backend>() {
+    let policy = Policy::max_attempts(3).unwrap();
+    for seed in 1..=100 {
+        let mut sample = Samples(seed);
+        // Slots 5..8 keep all three valid indices available even after
+        // repeated writes of 7 and 8 into the overlapping arrays.
+        let mut cells = [0, 1, 2, 3, 4, 0, 1, 2, 3, u32::MAX];
+        let mut copies = [0usize; 2];
+        let db = ring::Stm::<Inspect<B>, _>::new(cells);
+        let mut cx = ring::Context::<_, 3, 2>::new();
+        for i in 0..1000 {
+            let slot = (sample.next() % 10) as usize;
+            let src = (sample.next() % 10) as usize;
+            let index = cells[slot];
+            let result = if index < 3 {
+                cells[index as usize] = cells[src];
+                let after = cells[slot];
+                if after < 3 {
+                    Ok(cells[after as usize])
+                } else {
+                    // The index cell can itself be the write destination.
+                    cells[slot] = index;
+                    Err(Error::OutOfBounds)
+                }
+            } else {
+                Err(Error::OutOfBounds)
+            };
+            copies[usize::from(result.is_ok())] += 1;
+            let actual = ring::copy_at::bind(
+                &db,
+                db.array(0).unwrap(),
+                db.tvar(slot).unwrap(),
+                db.tvar(src).unwrap(),
+            )
+            .unwrap()
+            .run(&mut cx, policy);
+            assert_eq!(actual, single(result), "{} seed={seed} index={i}", B::ID);
+            assert_eq!(
+                Inspect::<B>::snapshot(),
+                cells,
+                "{} seed={seed} index={i}",
+                B::ID
+            );
+
+            let offset = (sample.next() % 5) as usize;
+            let index = sample.next() % 4;
+            let result = if index < 3 {
+                cells[index as usize] = 7;
+                cells[offset] = 8;
+                Ok(cells[index as usize] + if slot == index as usize { 100 } else { 0 })
+            } else {
+                Err(Error::OutOfBounds)
+            };
+            let actual = ring::alias::bind(
+                &db,
+                db.array(0).unwrap(),
+                db.array(offset).unwrap(),
+                db.tvar(slot).unwrap(),
+                index,
+            )
+            .unwrap()
+            .run(&mut cx, policy);
+            assert_eq!(actual, single(result), "{} seed={seed} index={i}", B::ID);
+            assert_eq!(
+                Inspect::<B>::snapshot(),
+                cells,
+                "{} seed={seed} index={i}",
+                B::ID
+            );
+        }
+        assert!(copies.iter().all(|&n| n >= 100), "seed={seed} {copies:?}");
+        assert_eq!(db.into_values(), cells);
+    }
+}
+
+#[test]
+fn c09_overlapping_arrays_and_indirect_copy() {
+    aliases::<GlobalLock>();
+    aliases::<Tl2>();
+    aliases::<Norec>();
+}

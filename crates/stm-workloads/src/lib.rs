@@ -9,3 +9,7 @@ pub use transactions::bank;
 #[path = "bits.rs"]
 mod bit_transactions;
 pub use bit_transactions::bits;
+
+#[path = "ring.rs"]
+mod ring_transactions;
+pub use ring_transactions::ring;

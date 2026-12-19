@@ -182,6 +182,8 @@ fn public_call_compiles_but_internal_state_and_live_borrows_are_protected() {
         pub transaction R() -> u32 {{ 1 }}
         pub transaction W() -> u32 {{ 2 }}
         pub transaction u32() -> u32 {{ 3 }}
+        fn pick(a:Array<2>, i:u32) -> u32 {{ read(a[i]) }}
+        pub transaction lookup(a:Array<2>, i:u32) -> u32 {{ pick(a,i) }}
         pub transaction operators(n: u32) -> u32 {{
             check(!(n < 1));
             !n * 2 / 3 % 4 << 5 >> 6 & 7 ^ 8 | 9
@@ -199,6 +201,74 @@ fn main() {{}}
         " }".repeat(253),
     );
     package.check_source("names_and_depth", &nested, None);
+    for (name, body, code, reason) in [
+        (
+            "array_length",
+            "let _ = root::lookup::bind(db, db.array::<1>(0)?, 0);",
+            "E0308",
+            "expected `2`, found `1`",
+        ),
+        (
+            "array_base",
+            "let _ = db.array::<2>(0)?.slot;",
+            "E0616",
+            "`slot`",
+        ),
+        (
+            "array_owner",
+            "let _ = db.array::<2>(0)?.owner;",
+            "E0616",
+            "`owner`",
+        ),
+    ] {
+        let source = format!(
+            "{nested}\nfn attempt<B: ::renamed::Backend>(db:&root::Stm<B,2>)->::core::result::Result<(),::renamed::Error>{{ {body} ::core::result::Result::Ok(()) }}"
+        );
+        package.check_source(name, &source, Some((code, reason)));
+    }
+    for (case, signature, body, location, message) in [
+        (
+            "reserved_array",
+            "TArray()",
+            "0",
+            ":3:25:",
+            "duplicate or reserved definition name",
+        ),
+        (
+            "array_zero",
+            "f(a:Array<0>)",
+            "0",
+            ":3:35:",
+            "expected positive u32 array length",
+        ),
+        (
+            "array_index",
+            "f(a:Array<2>)",
+            "read(a[1 < 2])",
+            ":4:19:",
+            "TypeMismatch",
+        ),
+        (
+            "array_escape",
+            "f(a:Array<2>)",
+            "a[0]",
+            ":4:13:",
+            "cannot be used as a scalar",
+        ),
+    ] {
+        let source = format!(
+            r#"::renamed::stm_module! {{
+    pub mod bad {{
+        pub transaction {signature} -> u32 {{
+            {body}
+        }}
+    }}
+}}
+fn main() {{}}
+"#
+        );
+        package.check_source(case, &source, Some((location, message)));
+    }
 
     package.check_source(
         "private_helper",

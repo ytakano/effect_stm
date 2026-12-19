@@ -304,3 +304,70 @@ fn c05_c06_c07_c10_norec() {
 fn c07_norec_without_a_shared_log() {
     concurrent::<Norec>();
 }
+
+// A single producer and a single consumer give each stream a known order,
+// without instrumentation between the transaction's reads and writes.
+fn ring_stream<B: Backend>() {
+    use stm_workloads::ring;
+    let db = ring::Stm::<B, 5>::new([0; 5]);
+    let start = std::sync::Barrier::new(2);
+    let policy = Policy::max_attempts(3).unwrap();
+    let success = |report: Report<u32>| match report.result {
+        Ok(value) => Some(value),
+        Err(Error::WouldBlock | Error::RetryLimit { .. }) => None,
+        Err(e) => panic!("unexpected queue error {e:?}"),
+    };
+    let (inserted, mut taken) = thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut cx = ring::Context::<_, 2, 2>::new();
+            let mut sent = Vec::new();
+            start.wait();
+            for x in 1..=5000 {
+                let call = ring::enqueue3::bind(
+                    &db,
+                    db.array(0).unwrap(),
+                    db.tvar(3).unwrap(),
+                    db.tvar(4).unwrap(),
+                    x,
+                )
+                .unwrap();
+                if let Some(slot) = success(call.run(&mut cx, policy)) {
+                    assert_eq!(slot as usize, sent.len() % 3);
+                    sent.push(x);
+                }
+            }
+            sent
+        });
+        let mut cx = ring::Context::<_, 3, 1>::new();
+        let mut taken = Vec::new();
+        start.wait();
+        for _ in 0..5000 {
+            let call = ring::dequeue3::bind(
+                &db,
+                db.array(0).unwrap(),
+                db.tvar(3).unwrap(),
+                db.tvar(4).unwrap(),
+            )
+            .unwrap();
+            if let Some(x) = success(call.run(&mut cx, policy)) {
+                taken.push(x);
+            }
+        }
+        (writer.join().unwrap(), taken)
+    });
+    let cells = db.into_values();
+    assert_eq!(cells[3] as usize, taken.len() % 3);
+    assert_eq!(cells[4] as usize, inserted.len() % 3);
+    let queued = (cells[4] + 3 - cells[3]) % 3;
+    for offset in 0..queued {
+        taken.push(cells[((cells[3] + offset) % 3) as usize]);
+    }
+    assert_eq!(taken, inserted);
+}
+
+#[test]
+fn ring_fifo_without_an_observer() {
+    ring_stream::<GlobalLock>();
+    ring_stream::<Tl2>();
+    ring_stream::<Norec>();
+}

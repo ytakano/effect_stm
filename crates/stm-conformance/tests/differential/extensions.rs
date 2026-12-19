@@ -25,6 +25,38 @@ macro_rules! definition {
     }};
 }
 
+type Usage = std::collections::BTreeSet<[u32; 3]>;
+
+fn compare<const R: usize, const W: usize, const S: usize>(
+    d: &Definition,
+    case: &Case<S, &Vec<Input>>,
+    run: impl FnOnce(Policy) -> (Report<u32>, [u32; S]),
+    usage: &mut Usage,
+) -> (Trace<S>, Vec<u32>) {
+    let p = d.program();
+    let bounds = [d.k, p.effects().read_bound(), p.effects().write_bound()];
+    let (reference, steps) = model::counted::<R, W, S>(p, &d.inputs, case);
+    let actual = aot::capture(case, run);
+    if d.metadata_mismatch.is_some() || reference != actual {
+        let path = diagnostics::save::<R, W, S>(d, case, &reference, &actual).unwrap();
+        panic!("differential mismatch saved in {}", path.display());
+    }
+    assert_eq!(steps.len(), actual.attempts.len());
+    for (&k, h) in steps.iter().zip(&actual.attempts) {
+        let used = [k, h.reads.len() as u32, h.writes.len() as u32];
+        assert!(
+            k <= case.budget && used.iter().zip(bounds).all(|(&n, max)| n <= max),
+            "{} {case:?} {used:?} > {bounds:?}",
+            d.name
+        );
+        usage.insert(used);
+    }
+    if actual.outcome.result.is_err() {
+        assert_eq!(actual.cells, case.initial);
+    }
+    (actual, steps)
+}
+
 fn exercise<const R: usize, const W: usize, const S: usize>(
     d: Definition,
     initial: [u32; S],
@@ -34,29 +66,8 @@ fn exercise<const R: usize, const W: usize, const S: usize>(
     let mut case = Case::new(initial, &d.inputs);
     let p = d.program();
     let bounds = [d.k, p.effects().read_bound(), p.effects().write_bound()];
-    let mut usage = std::collections::BTreeSet::new();
-    let mut compare = |case: &Case<S, &Vec<Input>>| {
-        let (reference, steps) = model::counted::<R, W, S>(p, &d.inputs, case);
-        let actual = aot::capture(case, &run);
-        if d.metadata_mismatch.is_some() || reference != actual {
-            let path = diagnostics::save::<R, W, S>(&d, case, &reference, &actual).unwrap();
-            panic!("differential mismatch saved in {}", path.display());
-        }
-        assert_eq!(steps.len(), actual.attempts.len());
-        for (&k, h) in steps.iter().zip(&actual.attempts) {
-            let used = [k, h.reads.len() as u32, h.writes.len() as u32];
-            assert!(
-                k <= case.budget && used.iter().zip(bounds).all(|(&n, max)| n <= max),
-                "{} {case:?} {used:?} > {bounds:?}",
-                d.name
-            );
-            usage.insert(used);
-        }
-        if actual.outcome.result.is_err() {
-            assert_eq!(actual.cells, initial);
-        }
-        (actual, steps)
-    };
+    let mut usage = Usage::new();
+    let mut compare = |case: &Case<S, &Vec<Input>>| compare::<R, W, _>(&d, case, &run, &mut usage);
 
     let (baseline, steps) = compare(&case);
     assert_eq!(
@@ -258,5 +269,288 @@ fn g02_g04_skipped_constants_and_capacity_before_arithmetic() {
             )
         },
         Err(Fault::WriteFull),
+    );
+}
+
+// Inputs for the reference evaluator and handles for the generated API
+// are specified separately so a bad binding or order remains observable.
+macro_rules! plain {
+    ($module:ident::$tx:ident, $r:literal, $w:literal, $initial:expr, $result:expr,
+        [$($input:expr),*], |$db:ident| [$($arg:expr),*]) => {{
+        let initial = $initial;
+        exercise::<$r, $w, _>(
+            definition!($module::$tx, vec![$($input),*]), initial,
+            |policy| {
+                let $db = $module::Stm::<Mock, _>::new(initial);
+                let call = $module::$tx::bind(&$db, $($arg),*).unwrap();
+                (call.run(&mut $module::Context::<_,$r,$w>::new(),policy), $db.into_values())
+            }, $result,
+        )
+    }};
+}
+
+use stm_reference::Input::Array;
+use stm_workloads::ring;
+
+#[test]
+fn g02_g04_queue_boundaries() {
+    use Fault::*;
+    macro_rules! queue {
+        ($len:literal, $push:ident, $pop:ident) => {{
+            const L: usize = $len;
+            let state = |h, t| {
+                let mut data = [0; L + 2];
+                data[L - 1] = 71;
+                data[L] = h;
+                data[L + 1] = t;
+                data
+            };
+            let last = $len - 1;
+            for (h, t, insert, take) in [
+                (last, last, Ok(last), Err(WouldBlock)),
+                (last, 0, Ok(0), Ok(71)),
+                (0, last, Err(WouldBlock), Ok(0)),
+                ($len, 0, Err(Aborted(1)), Err(Aborted(1))),
+                (0, u32::MAX, Err(Aborted(1)), Err(Aborted(1))),
+            ] {
+                plain!(
+                    ring::$push,
+                    2,
+                    2,
+                    state(h, t),
+                    insert,
+                    [Array(0), Slot(L), Slot(L + 1), Scalar(13)],
+                    |db| [
+                        db.array(0).unwrap(),
+                        db.tvar(L).unwrap(),
+                        db.tvar(L + 1).unwrap(),
+                        13
+                    ]
+                );
+                plain!(
+                    ring::$pop,
+                    3,
+                    1,
+                    state(h, t),
+                    take,
+                    [Array(0), Slot(L), Slot(L + 1)],
+                    |db| [
+                        db.array(0).unwrap(),
+                        db.tvar(L).unwrap(),
+                        db.tvar(L + 1).unwrap()
+                    ]
+                );
+            }
+            plain!(
+                ring::$push,
+                2,
+                1,
+                state(last, last),
+                Err(WriteFull),
+                [Array(0), Slot(L), Slot(L + 1), Scalar(13)],
+                |db| [
+                    db.array(0).unwrap(),
+                    db.tvar(L).unwrap(),
+                    db.tvar(L + 1).unwrap(),
+                    13
+                ]
+            );
+            plain!(
+                ring::$pop,
+                2,
+                1,
+                state(last, 0),
+                Err(ReadFull),
+                [Array(0), Slot(L), Slot(L + 1)],
+                |db| [
+                    db.array(0).unwrap(),
+                    db.tvar(L).unwrap(),
+                    db.tvar(L + 1).unwrap()
+                ]
+            );
+        }};
+    }
+    queue!(3, enqueue3, dequeue3);
+    queue!(256, enqueue, dequeue);
+}
+
+#[test]
+fn g02_g04_aliases_and_write_destination_before_rhs() {
+    use Fault::*;
+    for (i, other, single, expected) in [
+        (0, 1, 1, Ok(108)),
+        (2, 3, 0, Ok(8)),
+        (1, 0, 2, Ok(107)),
+        (1, 3, 1, Ok(7)),
+        (3, 0, 0, Err(OutOfBounds)),
+        (u32::MAX, 0, 0, Err(OutOfBounds)),
+    ] {
+        plain!(
+            ring::alias,
+            0,
+            2,
+            [1, 2, 3, 4, 5, 6],
+            expected,
+            [Array(1), Array(other), Slot(single), Scalar(i)],
+            |db| [
+                db.array(1).unwrap(),
+                db.array(other).unwrap(),
+                db.tvar(single).unwrap(),
+                i
+            ]
+        );
+    }
+    plain!(
+        ring::alias,
+        0,
+        1,
+        [1, 2, 3, 4],
+        Ok(108),
+        [Array(0), Array(1), Slot(1), Scalar(1)],
+        |db| [
+            db.array(0).unwrap(),
+            db.array(1).unwrap(),
+            db.tvar(1).unwrap(),
+            1
+        ]
+    );
+    for i in [3, u32::MAX] {
+        let trace = plain!(
+            ring::copy_at,
+            1,
+            0,
+            [0, 0, 0, i, 8],
+            Err(OutOfBounds),
+            [Array(0), Slot(3), Slot(4)],
+            |db| [
+                db.array(0).unwrap(),
+                db.tvar(3).unwrap(),
+                db.tvar(4).unwrap()
+            ]
+        );
+        assert_eq!(
+            trace.attempts[0].events,
+            [
+                Event::Begin(Ok(())),
+                Event::Read(3, Ok(i)),
+                Event::Abort(Some(OutOfBounds))
+            ]
+        );
+    }
+    plain!(
+        ring::alias,
+        0,
+        1,
+        [1, 2, 3, 4],
+        Err(WriteFull),
+        [Array(0), Array(1), Slot(1), Scalar(0)],
+        |db| [
+            db.array(0).unwrap(),
+            db.array(1).unwrap(),
+            db.tvar(1).unwrap(),
+            0
+        ]
+    );
+    macro_rules! redirected {
+        ($r:literal,$w:literal,$expected:expr) => {
+            plain!(
+                ring::copy_at,
+                $r,
+                $w,
+                [0, 11, 22, 1],
+                $expected,
+                [Array(0), Slot(0), Slot(3)],
+                |db| [
+                    db.array(0).unwrap(),
+                    db.tvar(0).unwrap(),
+                    db.tvar(3).unwrap()
+                ]
+            )
+        };
+    }
+    let full = redirected!(2, 1, Err(ReadFull));
+    assert_eq!(full.attempts[0].writes[&0], 1);
+    redirected!(2, 0, Err(WriteFull));
+    let success = redirected!(3, 1, Ok(11));
+    assert_eq!(success.attempts[0].reads.len(), 3);
+    assert_eq!(success.cells, [1, 11, 22, 1]);
+    // Re-reading a pending index can itself move out of the array.
+    let trace = plain!(
+        ring::copy_at,
+        2,
+        1,
+        [0, 1, 2, 3],
+        Err(OutOfBounds),
+        [Array(0), Slot(0), Slot(3)],
+        |db| [
+            db.array(0).unwrap(),
+            db.tvar(0).unwrap(),
+            db.tvar(3).unwrap()
+        ]
+    );
+    assert_eq!(trace.attempts[0].writes[&0], 3);
+    plain!(
+        ring::copy_at,
+        2,
+        1,
+        [0, 1, 2, 2, 9],
+        Ok(9),
+        [Array(0), Slot(3), Slot(4)],
+        |db| [
+            db.array(0).unwrap(),
+            db.tvar(3).unwrap(),
+            db.tvar(4).unwrap()
+        ]
+    );
+}
+
+#[test]
+fn g03_recompute_index_after_a_conflict() {
+    let initial = [11, 22, 33, 2, 99];
+    let d = definition!(ring::copy_at, vec![Array(0), Slot(3), Slot(4)]);
+    let mut case = Case::new(initial, &d.inputs);
+    // The first snapshot selects slot zero. Fail after the tentative
+    // write. The unmodified second snapshot selects slot two.
+    case.script = Script::from([
+        ((1, 1), Action::Read(0)),
+        ((1, 4), Action::Conflict(ConflictReason::Read)),
+    ]);
+    let call = |policy| {
+        let db = ring::Stm::<Mock, _>::new(initial);
+        let call = ring::copy_at::bind(
+            &db,
+            db.array(0).unwrap(),
+            db.tvar(3).unwrap(),
+            db.tvar(4).unwrap(),
+        )
+        .unwrap();
+        (
+            call.run(&mut ring::Context::<_, 2, 1>::new(), policy),
+            db.into_values(),
+        )
+    };
+    let mut usage = Usage::new();
+    for budget in 0..=d.k + 1 {
+        case.budget = budget;
+        let (actual, _) = compare::<2, 1, _>(&d, &case, call, &mut usage);
+        if budget >= d.k {
+            assert_eq!(
+                actual.outcome,
+                Outcome {
+                    result: Ok(99),
+                    attempts: 2,
+                    conflicts: 1
+                }
+            );
+            assert_eq!(actual.attempts[0].writes, BTreeMap::from([(0, 99)]));
+            assert_eq!(actual.attempts[1].writes, BTreeMap::from([(2, 99)]));
+            assert_eq!(actual.cells, [11, 22, 99, 2, 99]);
+        }
+    }
+    println!(
+        "bounds ring::copy_at retry K/R/W={}/{}/{} observed={usage:?}",
+        d.k,
+        d.program().effects().read_bound(),
+        d.program().effects().write_bound()
     );
 }

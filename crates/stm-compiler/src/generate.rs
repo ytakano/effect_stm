@@ -2,7 +2,7 @@
 use crate::{Module, Transaction, compile};
 use proc_macro2::{Ident, Span, TokenStream, TokenTree};
 use quote::{format_ident, quote};
-use stm_ir::{Argument, Expression, Instruction, Type, Value, VerifiedProgram};
+use stm_ir::{Argument, Expression, Instruction, Location, Type, Value, VerifiedProgram};
 use syn::{Error, Result};
 
 /// The public macro forwards its hygienic `$crate` token before the DSL.
@@ -28,7 +28,7 @@ fn emit(Module { name, transactions }: &Module, runtime: TokenStream) -> TokenSt
         quote! {
             pub mod #name {
                 use #runtime::{Attempt, AttemptState, Backend, Error, Fault, Policy, Report};
-                use #runtime::__core::{ops::ControlFlow, primitive, ptr, result::Result::{self, Ok, Err}};
+                use #runtime::__core::{convert::TryFrom, ops::ControlFlow, primitive, ptr, result::Result::{self, Ok, Err}};
                 #api
             }
         }
@@ -51,6 +51,11 @@ fn emit(Module { name, transactions }: &Module, runtime: TokenStream) -> TokenSt
                 slot: #usize,
             }
 
+            pub struct TArray<'s, B: #runtime::Backend, const N: #usize, const L: #u32> {
+                owner: &'s Stm<B, { N }>,
+                slot: #usize,
+            }
+
             pub struct Context<B: #runtime::Backend, const R: #usize, const W: #usize> {
                 scratch: B::Scratch<{ R }, { W }>,
             }
@@ -65,6 +70,15 @@ fn emit(Module { name, transactions }: &Module, runtime: TokenStream) -> TokenSt
                         return #result::Err(#runtime::Error::OutOfBounds);
                     }
                     #result::Ok(TVar { owner: self, slot })
+                }
+
+                pub fn array<const L: #u32>(&self, base: #usize) -> #result<TArray<'_, B, { N }, { L }>, #runtime::Error> {
+                    let len = <#usize as #runtime::__core::convert::TryFrom<#u32>>::try_from(L)
+                        .map_err(|_| #runtime::Error::OutOfBounds)?;
+                    if len == 0 || base.checked_add(len).ok_or(#runtime::Error::OutOfBounds)? > N {
+                        return #result::Err(#runtime::Error::OutOfBounds);
+                    }
+                    #result::Ok(TArray { owner:self, slot:base })
                 }
 
                 pub fn into_values(self) -> [#u32; N] {
@@ -113,9 +127,13 @@ fn transaction(program: &VerifiedProgram) -> TokenStream {
     for (i, kind) in program.arguments().iter().enumerate() {
         let arg = argument(i);
         match kind {
-            Argument::Cell => {
+            Argument::Cell | Argument::Array(_) => {
                 fields.extend(quote!(#arg: primitive::usize,));
-                params.extend(quote!(#arg: super::TVar<'s, B, { N }>,));
+                if let Argument::Array(len) = kind {
+                    params.extend(quote!(#arg: super::TArray<'s,B,{N},#len>,));
+                } else {
+                    params.extend(quote!(#arg: super::TVar<'s, B, { N }>,));
+                }
                 checks.extend(quote! {
                     if !ptr::eq(db, #arg.owner) {
                         return Err(Error::ForeignStore);
@@ -214,9 +232,41 @@ fn checked(a: Value, b: Value, op: TokenStream) -> TokenStream {
     quote!(primitive::u32::#op(#a, #b).ok_or(Fault::Arithmetic)?)
 }
 
-fn expression(expr: Expression) -> TokenStream {
+fn location(loc: Location) -> TokenStream {
+    match loc {
+        Location::Cell(i) => {
+            let arg = argument(i);
+            quote!(self.#arg)
+        }
+        Location::Slot(r) => TokenTree::Ident(register(r)).into(),
+    }
+}
+
+fn expression(program: &VerifiedProgram, expr: Expression) -> TokenStream {
     match expr {
         Expression::Copy(v) => value(v),
+        Expression::Resolve(i, index) => {
+            let Argument::Array(len) = program.arguments()[i] else {
+                unreachable!()
+            };
+            let arg = argument(i);
+            let index = value(index);
+            quote!({
+                let index = #index;
+                if index >= #len {return Err(Fault::OutOfBounds);}
+                let offset = <primitive::usize as TryFrom<primitive::u32>>::try_from(index)
+                    .map_err(|_| Fault::OutOfBounds)?;
+                self.#arg.checked_add(offset).ok_or(Fault::OutOfBounds)?
+            })
+        }
+        Expression::ReadAt(r) => {
+            let reg = register(r);
+            quote!(Attempt::read(_tx,#reg)?)
+        }
+        Expression::SameAt(a, b) => {
+            let (a, b) = (location(a), location(b));
+            quote!(#a == #b)
+        }
         Expression::Read(i) => {
             let arg = argument(i);
             quote!(Attempt::read(_tx, self.#arg)?)
@@ -295,11 +345,16 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             Instruction::Let(dst, expr) => {
                 let reg = register(dst);
                 let ty = match program.registers()[dst] {
+                    Type::Slot(_) => quote!(primitive::usize),
                     Type::Bool => quote!(primitive::bool),
                     Type::U32 => quote!(primitive::u32),
                 };
-                let expr = expression(expr);
+                let expr = expression(program, expr);
                 code.extend(quote!(let #reg: #ty = #expr;));
+            }
+            Instruction::WriteAt(r, v) => {
+                let (reg, v) = (register(r), value(v));
+                code.extend(quote!(Attempt::write(_tx,#reg,#v)?;));
             }
             Instruction::Write(i, v) => {
                 let (arg, v) = (argument(i), value(v));

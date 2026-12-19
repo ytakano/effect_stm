@@ -85,9 +85,91 @@ impl Scenario<1> for Flip {
 
 pub(super) fn check<B: Backend>() {
     exhaust::<B, _>("bits-", &[Flip]);
+    exhaust::<B, _>("ring-", QUEUES);
 }
 
 pub(super) fn replay<B: Backend>(name: &str, choices: &str) {
+    if let Some(&q) = QUEUES.iter().find(|q| q.name() == name) {
+        return replay_one::<B, _>(q, choices);
+    }
     assert_eq!(name, Flip.name(), "unknown case");
     replay_one::<B, _>(Flip, choices);
+}
+
+// A serial order must respect non-overlapping requests. In addition to
+// prefix opacity, check public outcomes (including WouldBlock), and the
+// final store against a model that is independent of the issued SPI calls.
+fn serial<const N: usize>(
+    initial: [u32; N],
+    run: &Run<N>,
+    mut accepts: impl FnMut([usize; 2]) -> bool,
+) -> bool {
+    [[0, 1], [1, 0]]
+        .into_iter()
+        .any(|order| history::ordered(initial, &run.trace, run.values, order[0]) && accepts(order))
+}
+
+#[path = "../oracle/ring.rs"]
+mod fifo;
+use stm_workloads::ring;
+
+#[derive(Clone, Copy, Debug)]
+struct Queue(&'static str, [u32; 5]);
+
+const QUEUES: &[Queue] = &[
+    Queue("ring-empty", [0, 0, 0, 2, 2]),
+    Queue("ring-full", [0, 11, 22, 1, 0]),
+    Queue("ring-wrap", [0, 0, 22, 2, 0]),
+];
+
+impl Scenario<5> for Queue {
+    fn name(self) -> &'static str {
+        self.0
+    }
+    fn initial(self) -> [u32; 5] {
+        self.1
+    }
+    fn max_ops(self) -> usize {
+        4
+    }
+    fn execute<B: Backend>(
+        self,
+        drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
+    ) -> ([Report<u32>; 2], [u32; 5]) {
+        let db = ring::Stm::<B, _>::new(self.initial());
+        let reports = drive(&|id| {
+            let mut cx = ring::Context::<_, 3, 2>::new();
+            let policy = Policy::max_attempts(1).unwrap();
+            let q = db.array(0).unwrap();
+            let head = db.tvar(3).unwrap();
+            let tail = db.tvar(4).unwrap();
+            if id == 0 {
+                ring::enqueue3::bind(&db, q, head, tail, 99)
+                    .unwrap()
+                    .run(&mut cx, policy)
+            } else {
+                ring::dequeue3::bind(&db, q, head, tail)
+                    .unwrap()
+                    .run(&mut cx, policy)
+            }
+        });
+        (reports, db.into_values())
+    }
+
+    fn valid(self, run: &Run<5>) -> bool {
+        serial(self.initial(), run, |order| {
+            let mut model = fifo::Ring::new(self.initial());
+            for id in order {
+                let expected = if run.reports[id].conflicts == 0 {
+                    model.apply((id == 0).then_some(99))
+                } else {
+                    Ok(0)
+                };
+                if !report_matches(run, id, expected) {
+                    return false;
+                }
+            }
+            run.values == model.cells
+        })
+    }
 }

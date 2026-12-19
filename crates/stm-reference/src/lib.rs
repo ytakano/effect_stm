@@ -3,13 +3,14 @@
 #![forbid(unsafe_code)]
 
 use std::num::NonZeroU32;
-use stm_ir::{Argument, Expression, Instruction, Value, VerifiedProgram};
+use stm_ir::{Argument, Expression, Instruction, Location, Value, VerifiedProgram};
 use stm_spi::Fault;
 
 /// Arguments in declaration order, after checking handle ownership and bounds.
 #[derive(Clone, Copy, Debug)]
 pub enum Input {
     Slot(usize),
+    Array(usize),
     Scalar(u32),
 }
 
@@ -45,7 +46,9 @@ pub fn run(
     assert_eq!(inputs.len(), program.arguments().len());
     assert!(inputs.iter().zip(program.arguments()).all(|pair| matches!(
         pair,
-        (Input::Slot(_), Argument::Cell) | (Input::Scalar(_), Argument::Scalar)
+        (Input::Slot(_), Argument::Cell)
+            | (Input::Array(_), Argument::Array(_))
+            | (Input::Scalar(_), Argument::Scalar)
     )));
 
     let mut conflicts = 0;
@@ -86,6 +89,7 @@ fn evaluate(
     };
     // Verified booleans occupy their own registers and are encoded as 0/1.
     let mut registers = vec![0; program.registers().len()];
+    let mut slots = vec![0usize; program.registers().len()];
     let mut returns = Vec::new();
     let mut pc = 0;
     for _ in 0..budget {
@@ -101,14 +105,37 @@ fn evaluate(
         let instruction = program.instructions()[pc];
         pc += 1;
         match instruction {
+            Instruction::Let(dst, Expression::Resolve(i, index)) => {
+                let (Input::Array(base), Argument::Array(len)) =
+                    (inputs[i], program.arguments()[i])
+                else {
+                    unreachable!()
+                };
+                let offset = value(index);
+                if offset >= len {
+                    return Err(Fault::OutOfBounds);
+                }
+                slots[dst] = usize::try_from(base as u128 + u128::from(offset))
+                    .map_err(|_| Fault::OutOfBounds)?;
+            }
             Instruction::Let(dst, expr) => {
                 registers[dst] = match expr {
                     Expression::Copy(v) => value(v),
                     Expression::Read(i) => store.read(slot(i))?,
+                    Expression::Resolve(..) => unreachable!(),
+                    Expression::ReadAt(r) => store.read(slots[r])?,
+                    Expression::SameAt(a, b) => {
+                        let location = |loc| match loc {
+                            Location::Cell(i) => slot(i),
+                            Location::Slot(r) => slots[r],
+                        };
+                        u32::from(location(a) == location(b))
+                    }
                     Expression::SameSlot(a, b) => u32::from(slot(a) == slot(b)),
                     Expression::Less(a, b) => u32::from(value(a) < value(b)),
                     Expression::Equal(a, b) => u32::from(value(a) == value(b)),
                     Expression::Not(v) => match program.registers()[dst] {
+                        stm_ir::Type::Slot(_) => unreachable!(),
                         stm_ir::Type::Bool => u32::from(value(v) == 0),
                         stm_ir::Type::U32 => !value(v),
                     },
@@ -151,6 +178,7 @@ fn evaluate(
                     }
                 }
             }
+            Instruction::WriteAt(r, v) => store.write(slots[r], value(v))?,
             Instruction::Write(i, v) => store.write(slot(i), value(v))?,
             Instruction::If { condition, end } => {
                 if value(condition) == 0 {
