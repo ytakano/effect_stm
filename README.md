@@ -6,5 +6,6 @@ EffectSTM: Software transactional memory for Rust with restricted transaction ef
 [DSL の値型と入出力](plan/dsl_value_types.md)では、真偽値・32/64ビットの符号付き・符号なし整数・構造体・列挙型を取引の引数や戻り値に使えます。
 [予約判定の例](crates/stm-workloads/src/quota.rs)で列挙型の値に応じて処理を分ける `match` を使っています。
 [整数の例](crates/stm-workloads/src/integers.rs)では明示変換 `cast::<T>(x)` と演算を試せます。
-[型付きノード](plan/typed_nodes.md)では、[Reading の例](crates/stm-workloads/src/readings.rs)のように
-Arena に構造体を格納し、全体または1フィールドずつ読み書きできます。
+[型付きノード](plan/typed_nodes.md)では、[Arena](crates/stm-workloads/src/readings.rs) と
+[世代付き参照を持つ Pool](crates/stm-workloads/src/chains.rs) に構造体を格納し、
+全体または1フィールドずつ読み書きできます。

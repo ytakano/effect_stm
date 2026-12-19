@@ -169,3 +169,68 @@ fn typed_arena_reserves_exactly_one_half_open_range() {
     assert!(TypedArena::<1, 3, ()>::reserve(0, 12, 2).is_err());
     assert!(TypedArena::<1, 2, ()>::reserve(0, 5, 2).is_ok());
 }
+
+#[test]
+fn typed_pool_initialization_keeps_values_and_management_disjoint() {
+    type Layout<M> = TypedPool<4, 1, (), M>;
+    let mut cells = [99; 21];
+    let pool = Layout::<FreeList>::initialize_with_cells(&mut cells, 1, 2).unwrap();
+    assert_eq!(pool.base(), 1);
+    assert_eq!(
+        cells,
+        [
+            99, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0, 1, 99
+        ]
+    );
+    for (start, end) in [(0, 1), (20, 21)] {
+        assert!(!pool.overlaps(start, end));
+    }
+    for (start, end) in [(0, 2), (1, 2), (3, 7), (19, 21), (0, usize::MAX)] {
+        assert!(pool.overlaps(start, end));
+    }
+    Layout::<WorkerFreeList<2>>::initialize_with_cells(&mut cells, 1, 2).unwrap();
+    assert_eq!(
+        cells,
+        [
+            99, 0, 0, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2
+        ]
+    );
+    Layout::<Bitmap>::initialize_with_cells(&mut cells, 0, 2).unwrap();
+    assert_eq!(&cells[..18], &[0; 18]);
+    assert_eq!(&cells[18..], &[15, 1, 2]);
+
+    // 1,025 leaves span 33 words, summarized by two words and a root.
+    let mut tree = [99; 4138];
+    TypedPool::<1025, 1, (), HierarchicalBitmap>::initialize_with_cells(&mut tree, 0, 2).unwrap();
+    assert_eq!(&tree[..4102], &[0; 4102]);
+    assert_eq!(&tree[4102..4134], &[u32::MAX; 32]);
+    assert_eq!(&tree[4134..], &[1, u32::MAX, 1, 3]);
+}
+
+#[test]
+fn invalid_typed_pool_layout_does_not_start_initialization() {
+    type Layout<M> = TypedPool<2, 2, (), M>;
+    let mut cells = [99; 13];
+    for (base, width) in [
+        (1, 2),
+        (0, 0),
+        (usize::MAX - 1, 2),
+        (0, usize::MAX),
+        (0, usize::MAX / 2),
+    ] {
+        assert!(matches!(
+            Layout::<FreeList>::initialize_with_cells(&mut cells, base, width),
+            Err(Error::OutOfBounds)
+        ));
+    }
+    assert!(Layout::<WorkerFreeList<0>>::initialize_with_cells(&mut cells, 0, 2).is_err());
+    assert!(Layout::<WorkerFreeList<3>>::initialize_with_cells(&mut cells, 0, 2).is_err());
+    assert!(TypedPool::<0, 1, (), FreeList>::initialize_with_cells(&mut cells, 0, 2).is_err());
+    assert!(TypedPool::<1, 3, (), FreeList>::initialize_with_cells(&mut cells, 0, 2).is_err());
+    assert!(
+        TypedPool::<0x8000_0000, 1, (), FreeList>::initialize_with_cells(&mut cells, 0, 2).is_err()
+    );
+    assert_eq!(cells, [99; 13]);
+    Layout::<FreeList>::initialize_with_cells(&mut cells, 0, 2).unwrap();
+    assert_eq!(cells, [0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 1]);
+}

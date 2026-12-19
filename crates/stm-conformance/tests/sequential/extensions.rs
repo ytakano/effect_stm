@@ -316,3 +316,12 @@ mod integers;
 
 #[path = "readings.rs"]
 mod readings;
+
+#[path = "../support/fixture.rs"]
+mod fixture;
+
+#[path = "chains.rs"]
+mod chains;
+
+#[path = "typed_words.rs"]
+mod typed_words;

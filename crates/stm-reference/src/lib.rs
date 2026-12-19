@@ -213,7 +213,10 @@ pub fn run_typed(
                     Input::Arena(_),
                     Argument::Arena(..) | Argument::TypedArena(..)
                 )
-                | (Input::Pool { .. }, Argument::Pool(..))
+                | (
+                    Input::Pool { .. },
+                    Argument::Pool(..) | Argument::TypedPool(..)
+                )
                 | (Input::Scalar(_), Argument::Scalar)
                 | (Input::I32(_), Argument::Typed(Type::I32))
                 | (Input::U64(_), Argument::Typed(Type::U64))
@@ -296,10 +299,18 @@ fn evaluate(
     while budget > 0 {
         if let Some(block) = program.pool_operation(pc) {
             let i = block.argument;
-            let (Input::Pool { base, worker }, Argument::Pool(len, links)) =
-                (&inputs[i], program.arguments()[i])
-            else {
+            let Input::Pool { base, worker } = &inputs[i] else {
                 unreachable!()
+            };
+            // Derive the physical layout from the declaration, independently
+            // of the generator's pool layout and the clear-step count.
+            let (len, links, cells) = match program.arguments()[i] {
+                Argument::Pool(len, links) => (len, links, 1),
+                Argument::TypedPool(len, links, id) => {
+                    let record = program.values().definitions.structure(id).unwrap();
+                    (len, links, record.fields.len() as u32)
+                }
+                _ => unreachable!(),
             };
             pool::Frame {
                 base: *base,
@@ -307,6 +318,8 @@ fn evaluate(
                 policy: program.pool_policy(),
                 len,
                 links,
+                cells,
+                values: program.values(),
                 registers: &mut registers,
                 slots: &mut slots,
                 inputs,

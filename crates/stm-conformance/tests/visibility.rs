@@ -8,6 +8,9 @@ use std::time::SystemTime;
 #[path = "visibility/typed_arena.rs"]
 mod typed_arena;
 
+#[path = "visibility/typed_pool.rs"]
+mod typed_pool;
+
 #[test]
 fn canonical_spelling_matches_rustc_in_the_host_compiler() {
     stm::stm_module! {

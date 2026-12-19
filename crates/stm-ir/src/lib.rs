@@ -7,7 +7,7 @@ pub use values::{
     Arm, Definitions, EnumDef, Record, StructDef, TypeDef, Values, normalized_name, reserved_type,
 };
 mod pool;
-pub use pool::{ExpansionLimits, Level, NodeOperation, NodeStep, PoolPolicy};
+pub use pool::{ExpansionLimits, Level, NodeOperation, NodeStep, PoolLayout, PoolPolicy};
 pub use pool::{NodeOperation as PoolOperation, NodeStep as PoolStep};
 
 pub const MAX_INSTRUCTIONS: usize = 256;
@@ -24,6 +24,8 @@ pub enum Argument {
     /// Length, link count and nominal record ID.
     TypedArena(u32, u32, usize),
     Pool(u32, u32),
+    /// Length, link count and nominal record ID. The policy belongs to the program.
+    TypedPool(u32, u32, usize),
     Scalar,
     Typed(Type),
 }
@@ -31,7 +33,7 @@ pub enum Argument {
 impl Argument {
     pub fn node_id(self) -> Option<usize> {
         match self {
-            Self::TypedArena(_, _, id) => Some(id),
+            Self::TypedArena(_, _, id) | Self::TypedPool(_, _, id) => Some(id),
             _ => None,
         }
     }
@@ -306,7 +308,7 @@ impl VerifiedProgram {
     }
     pub fn pool_operation(&self, pc: usize) -> Option<&PoolOperation> {
         self.node_operation(pc)
-            .filter(|op| matches!(self.arguments()[op.argument], Argument::Pool(..)))
+            .filter(|op| self.arguments()[op.argument].is_pool())
     }
     pub fn node_operation(&self, pc: usize) -> Option<&NodeOperation> {
         self.operations.get(pc)?.as_ref()
@@ -419,17 +421,28 @@ impl Program {
                     }
                     cells += 1;
                 }
-                Argument::Pool(len @ 1..=0x7fff_ffff, 1 | 2) if policy.valid_for(*len) => {
-                    if typed_region.is_some() {
+                Argument::Pool(..) | Argument::TypedPool(..) => {
+                    let layout = argument
+                        .pool_layout(&values)
+                        .ok_or_else(|| fail(Error::InvalidArgument))?;
+                    if !policy.valid_for(layout.len) || typed_region.is_some() {
                         return Err(fail(Error::InvalidArgument));
+                    }
+                    if argument.node_id().is_some() {
+                        if has_pool {
+                            return Err(fail(Error::InvalidArgument));
+                        }
+                        typed_region = Some(
+                            layout
+                                .management
+                                .checked_add(policy.management_cells(layout.len))
+                                .ok_or_else(|| fail(Error::InvalidArgument))?,
+                        );
                     }
                     has_pool = true;
                     cells += 1
                 }
-                Argument::Arena(..)
-                | Argument::TypedArena(..)
-                | Argument::Pool(..)
-                | Argument::Array(0) => {
+                Argument::Arena(..) | Argument::TypedArena(..) | Argument::Array(0) => {
                     return Err(fail(Error::InvalidArgument));
                 }
                 Argument::Cell | Argument::Array(_) => cells += 1,
@@ -526,9 +539,11 @@ impl Program {
                 return Err(at(Error::TooManyInstructions));
             }
             let mut expansion = None;
-            let pool = |i: usize| match self.arguments.get(i) {
-                Some(Argument::Pool(len, links)) => Ok((*len, *links)),
-                _ => Err(at(Error::InvalidArgument)),
+            let pool = |i: usize| {
+                self.arguments
+                    .get(i)
+                    .and_then(|arg| arg.pool_layout(&values))
+                    .ok_or_else(|| at(Error::InvalidArgument))
             };
             let argument = |index: usize, expected| {
                 if self.arguments.get(index) == Some(&expected) {
@@ -628,6 +643,7 @@ impl Program {
                 Some(
                     Argument::Arena(_, links)
                     | Argument::TypedArena(_, links, _)
+                    | Argument::TypedPool(_, links, _)
                     | Argument::Pool(_, links),
                 ) => Ok(*links),
                 _ => Err(at(Error::InvalidArgument)),
@@ -811,9 +827,8 @@ impl Program {
                             Type::RefSlot(i)
                         }
                         Expression::Alloc(i) => {
-                            let (len, links) = pool(i)?;
                             expansion =
-                                Some(PoolOperation::allocate(i, len, links, policy).map_err(at)?);
+                                Some(PoolOperation::allocate(i, pool(i)?, policy).map_err(at)?);
                             effects.may_block = true;
                             Type::Ref(i)
                         }
@@ -823,7 +838,10 @@ impl Program {
                                 .and_then(|arg| arg.node_type(field, &values))
                                 .ok_or_else(|| at(Error::InvalidArgument))?;
                             expect(r, Type::Ref(i))?;
-                            fields[dst] = Some((pc, r));
+                            if self.arguments[i].is_pool() {
+                                fields[dst] = Some((pc, r));
+                                expansion = Some(PoolOperation::resolve(i, r));
+                            }
                             Type::NodeSlot(i, field)
                         }
                         Expression::Field(i, r, link) => {
@@ -946,7 +964,9 @@ impl Program {
                     let stored = self.arguments[i].node_type(field, &values).unwrap();
                     let read = matches!(instruction, Instruction::ReadNode { .. });
                     consume_slot(i, slot, read)?;
-                    expansion = Some(NodeOperation::access(i, stored, read, &values).map_err(at)?);
+                    let node = fields[slot].map(|(_, r)| r);
+                    expansion =
+                        Some(NodeOperation::access(i, stored, read, node, &values).map_err(at)?);
                     if let Instruction::WriteNode { value, .. } = instruction {
                         expect(value, stored)?;
                     } else if let Instruction::ReadNode { dst, .. } = instruction {
@@ -977,7 +997,7 @@ impl Program {
                     }
                 }
                 Instruction::Free(i, r) => {
-                    let (len, _) = pool(i)?;
+                    let len = pool(i)?.len;
                     expect(r, Type::Ref(i))?;
                     expansion = Some(PoolOperation::free(i, len, r, policy));
                 }
@@ -1102,7 +1122,7 @@ impl Program {
                     2 + u64::from(len) * (2 + u64::from(links)) + policy.management_cells(len)
                 }
                 Argument::Arena(len, links) => 1 + u64::from(len) * (1 + u64::from(links)),
-                Argument::TypedArena(..) => typed_region.unwrap(),
+                Argument::TypedArena(..) | Argument::TypedPool(..) => typed_region.unwrap(),
                 _ => continue,
             };
             // The capped counts cannot exceed the verified instruction count.

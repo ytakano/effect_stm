@@ -21,7 +21,7 @@ pub mod pool_oracle;
 pub mod structure_oracle;
 use pool_oracle::{Request, Stack, Strategy, for_managers};
 
-fn once(result: Result<u32, Error>) -> Report<u32> {
+fn once<T>(result: Result<T, Error>) -> Report<T> {
     Report {
         result,
         attempts: 1,
@@ -29,27 +29,31 @@ fn once(result: Result<u32, Error>) -> Report<u32> {
     }
 }
 
-struct Trial<const N: usize> {
-    report: Report<u32>,
+struct Trial<const N: usize, T> {
+    report: Report<T>,
     writes: Vec<usize>,
     cells: [u32; N],
     recovered: [u32; N],
 }
 
-// The caller supplies a successful case. Each failing run must preserve every
-// cell immediately, then succeed on the same store with the same scratch.
-fn interrupt<const N: usize>(
+// Even an unperturbed run may end in a DSL error. Every failing run must
+// preserve all cells, then allow a successful call with the same scratch.
+fn interrupt<const N: usize, T: Copy + Eq + std::fmt::Debug>(
     initial: [u32; N],
     expected: [u32; N],
-    value: u32,
+    result: Result<T, Error>,
     k: u32,
-    run: impl Fn(Policy) -> Trial<N>,
+    run: &dyn Fn(Policy) -> Trial<N, T>,
 ) {
-    let limit = Policy::max_attempts(1).unwrap();
+    let limit = Policy::max_attempts(2).unwrap();
+    if result.is_err() {
+        assert_eq!(expected, initial);
+    }
     after_write::arm(None);
     let baseline = run(limit);
-    assert_eq!(baseline.report, once(Ok(value)));
+    assert_eq!(baseline.report, once(result));
     assert_eq!(baseline.cells, expected);
+    assert_eq!(baseline.recovered, expected);
     let order = baseline.writes;
     assert!(!order.is_empty());
 
@@ -58,8 +62,8 @@ fn interrupt<const N: usize>(
         after_write::arm(None);
         let trial = run(limit.with_instruction_budget(budget));
         assert_eq!(trial.recovered, expected);
-        if trial.report.result.is_ok() {
-            assert_eq!(trial.report, once(Ok(value)));
+        if trial.report.result != Err(Error::Budget) || budget == k {
+            assert_eq!(trial.report, once(result));
             assert_eq!(trial.cells, expected);
             assert_eq!(trial.writes, order);
         } else {
@@ -89,24 +93,29 @@ fn interrupt<const N: usize>(
             ),
         ] {
             after_write::arm(Some((index, fault)));
-            let trial = run(limit);
+            let trial = run(if report.conflicts == 1 {
+                Policy::max_attempts(1).unwrap()
+            } else {
+                limit
+            });
             assert_eq!(trial.writes, order[..index]);
             assert_eq!(trial.report, report);
             assert_eq!(trial.cells, initial);
             assert_eq!(trial.recovered, expected);
         }
         after_write::arm(Some((index, Fault::Conflict(last))));
-        let trial = run(Policy::max_attempts(2).unwrap());
+        let trial = run(limit);
         assert_eq!(trial.writes, [&order[..index], &order].concat());
         assert_eq!(
             trial.report,
             Report {
-                result: Ok(value),
+                result,
                 attempts: 2,
                 conflicts: 1
             }
         );
         assert_eq!(trial.cells, expected);
+        assert_eq!(trial.recovered, expected);
     }
 }
 
@@ -116,7 +125,7 @@ macro_rules! boundaries {
         let initial=$initial;
         let worker=$worker;
         let k=$module::$tx::Bounds::<$manager>::K;
-        interrupt(initial,$expected,$result,k,|policy| {
+        interrupt(initial,$expected,Ok($result),k,&|policy| {
             let db=from_snapshot(initial, || {
                 $module::Stm::<Fixture<AfterWrite<Inspect<$backend>>>,_>::with_pool::<$l,$d,$manager>(0).unwrap()
             });
@@ -528,5 +537,9 @@ fn circular_scans_preserve_the_failure_reason_and_reuse_logs() {
     circular_scan::<Norec>();
 }
 
+#[path = "pool_faults/chains.rs"]
+mod chain_faults;
 #[path = "pool_faults/structures.rs"]
 mod structure_faults;
+#[path = "pool_faults/typed_words.rs"]
+mod typed_words;

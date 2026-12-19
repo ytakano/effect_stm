@@ -465,6 +465,9 @@ mod arena_races;
 #[path = "opacity/readings_races.rs"]
 mod readings_races;
 
+#[path = "opacity/chains_races.rs"]
+mod chains_races;
+
 #[path = "oracle/pool.rs"]
 pub mod pool_oracle;
 #[path = "oracle/structures.rs"]

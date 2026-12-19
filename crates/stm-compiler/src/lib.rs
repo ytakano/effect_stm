@@ -426,12 +426,7 @@ fn parse_module(input: ParseStream, mut policy: Selection) -> Result<(Module, bo
         .values()
         .map(|p| &p.program)
         .chain(transactions.iter().map(|t| &t.program))
-        .any(|program| {
-            program
-                .arguments()
-                .iter()
-                .any(|arg| matches!(arg, Argument::Pool(..)))
-        });
+        .any(|program| program.arguments().iter().any(|arg| arg.is_pool()));
     Ok((
         Module {
             name: module,
@@ -565,7 +560,7 @@ impl Builder<'_> {
         match self.resolve(&id)? {
             Binding::Cell(i) => Ok(Location::Cell(i)),
             Binding::Arena(i, _, links) | Binding::Pool(i, _, links) => {
-                let is_pool = matches!(self.program.arguments[i], Argument::Pool(..));
+                let is_pool = self.program.arguments[i].is_pool();
                 let (span, expr) = if input.peek(Token![.]) {
                     input.parse::<Token![.]>()?;
                     let field = name(input)?;
@@ -740,15 +735,13 @@ impl Builder<'_> {
                         let name = name(&args)?;
                         match self.declared_type(&name)? {
                             Type::U32 => {}
-                            Type::Struct(id)
-                                if ty == "Arena" && self.values.node_cells(id).is_some() =>
-                            {
+                            Type::Struct(id) if self.values.node_cells(id).is_some() => {
                                 record = Some(id)
                             }
                             _ => {
                                 return Err(Error::new(
                                     name.span(),
-                                    "expected u32 or an Arena record with only u32 fields",
+                                    "expected u32 or a node record with only u32 fields",
                                 ));
                             }
                         }
@@ -777,7 +770,11 @@ impl Builder<'_> {
                                 format!("expected 1..={len} lists for {:?}", self.policy),
                             ));
                         }
-                        (Argument::Pool(len, links), Binding::Pool(i, len, links))
+                        let kind = match record {
+                            Some(id) => Argument::TypedPool(len, links, id),
+                            None => Argument::Pool(len, links),
+                        };
+                        (kind, Binding::Pool(i, len, links))
                     } else {
                         let kind = match record {
                             Some(id) => Argument::TypedArena(len, links, id),
@@ -824,7 +821,7 @@ impl Builder<'_> {
                 )
             };
             self.bind(id, binding)?;
-            if matches!(kind, Argument::Pool(..) | Argument::TypedArena(..)) {
+            if kind.is_pool() || kind.node_id().is_some() {
                 self.limits = Some(ExpansionLimits::default());
             }
             self.program.arguments.push(kind);
@@ -866,12 +863,7 @@ impl Builder<'_> {
     }
 
     fn policy_suffix(&self) -> String {
-        if self
-            .program
-            .arguments
-            .iter()
-            .any(|arg| matches!(arg, Argument::Pool(..)))
-        {
+        if self.program.arguments.iter().any(|arg| arg.is_pool()) {
             format!(" for {:?}", self.policy)
         } else {
             String::new()
@@ -1392,10 +1384,14 @@ impl Builder<'_> {
             }
             bindings.push(match kind {
                 Argument::Cell => Binding::Cell(self.cell(&args)?),
-                Argument::Pool(len, links) => {
+                Argument::Pool(len, links) | Argument::TypedPool(len, links, _) => {
                     let id = name(&args)?;
                     match self.resolve(&id)? {
-                        actual @ Binding::Pool(_, n, d) if n == len && d == links => actual,
+                        actual @ Binding::Pool(i, n, d)
+                            if n == len && d == links && self.program.arguments[i] == kind =>
+                        {
+                            actual
+                        }
                         _ => return Err(Error::new(id.span(), "expected pool of matching shape")),
                     }
                 }

@@ -9,7 +9,8 @@ mod pool;
 #[doc(hidden)]
 pub use pool::PoolKind;
 pub use pool::{
-    Bitmap, FreeList, HierarchicalBitmap, Pool, PoolPolicy, Reservation, TypedArena, WorkerFreeList,
+    Bitmap, FreeList, HierarchicalBitmap, Pool, PoolPolicy, Reservation, TypedArena, TypedPool,
+    WorkerFreeList,
 };
 
 pub use stm_spi::{self as spi, Attempt, Backend, ConflictReason, Counters, Fault};
@@ -96,8 +97,18 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// pool gives [`Error::WouldBlock`]. An invalid or stale reference gives
 /// [`Error::InvalidRef`]. Generations never wrap. All pool changes commit
 /// or roll back with the enclosing transaction. A store reserves one pool.
-/// Multiple pool arguments in one call must have the same shape and
+/// Multiple scalar pool arguments in one call must have the same shape and
 /// refer to that reservation. The DSL still distinguishes their references.
+///
+/// Use `Pool<L, D, Reading>` for a module-local record with `u32` fields.
+/// Construct the store with `Stm::<B, N>::with_typed_pool::<L, D, Reading, M>(base)`
+/// and call `db.pool_for_worker(worker_id)` as for a scalar pool. A typed
+/// reservation takes one handle argument. Records and fields support the
+/// same operations as in a typed arena. Allocation clears every value cell
+/// and link. A write checks the original destination generation both before
+/// and after evaluating the source. Reuse of the same node number on the
+/// right-hand side therefore causes [`Error::InvalidRef`].
+///
 /// All other handles must be disjoint from the reservation. `bind` infers the
 /// reservation type from the store and verifies ownership. For a pool
 /// transaction, use `Bounds::<M>` for the chosen policy. The features

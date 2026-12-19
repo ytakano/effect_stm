@@ -10,6 +10,8 @@ pub(super) struct Frame<'a> {
     pub policy: PoolPolicy,
     pub len: u32,
     pub links: u32,
+    pub cells: u32,
+    pub values: &'a stm_ir::Values,
     pub registers: &'a mut [Scalar],
     pub slots: &'a mut [usize],
     pub inputs: &'a [Input],
@@ -28,7 +30,8 @@ impl Frame<'_> {
         store: &mut impl Store,
         budget: &mut u32,
     ) -> Result<(), Fault> {
-        let stride = 2 + u128::from(self.links);
+        let first_link = 1 + self.cells;
+        let stride = u128::from(first_link) + u128::from(self.links);
         let first = self.base as u128 + 2;
         let management = first + stride * u128::from(self.len);
         let at = |n: u128| usize::try_from(n).map_err(|_| Fault::OutOfBounds);
@@ -88,7 +91,24 @@ impl Frame<'_> {
             *budget = budget.checked_sub(1).ok_or(Fault::Budget)?;
             store.instruction();
             match step {
-                ReadValue(_) | WriteValue(_) => unreachable!("typed value outside pool"),
+                ReadValue(j) => {
+                    let Instruction::ReadNode { dst, slot } = op else {
+                        unreachable!()
+                    };
+                    let at = self.slots[slot].checked_add(j).ok_or(Fault::OutOfBounds)?;
+                    self.registers[dst + j] = Scalar::U32(store.read(at)?);
+                }
+                WriteValue(j) => {
+                    let Instruction::WriteNode { slot, value } = op else {
+                        unreachable!()
+                    };
+                    let source = match value {
+                        Value::Record(group) => self.values.records[group].fields[j].1,
+                        scalar => scalar,
+                    };
+                    let at = self.slots[slot].checked_add(j).ok_or(Fault::OutOfBounds)?;
+                    store.write(at, self.operand(source))?;
+                }
                 ListRead(distance) => {
                     head = store.read(at(management + u128::from(search(distance)))?)?;
                 }
@@ -205,7 +225,7 @@ impl Frame<'_> {
                         return Err(Fault::InvalidRef);
                     }
                 }
-                ReadNext => next = store.read(field(head, 2)?)?,
+                ReadNext => next = store.read(field(head, first_link)?)?,
                 CheckNext => {
                     if !valid_link(head, next) {
                         return Err(Fault::InvalidRef);
@@ -244,13 +264,19 @@ impl Frame<'_> {
                         return Err(Fault::InvalidRef);
                     }
                 }
-                PushLink => store.write(field(code % radix, 2)?, head)?,
+                PushLink => store.write(field(code % radix, first_link)?, head)?,
                 PushHead => store.write(list_slot(code % radix)?, code % radix)?,
                 ResolveField => {
-                    let Instruction::Let(dst, Expression::Field(_, _, link)) = op else {
-                        unreachable!()
+                    let (dst, offset) = match op {
+                        Instruction::Let(dst, Expression::Field(_, _, link)) => {
+                            (dst, link.map_or(1, |j| first_link + j))
+                        }
+                        Instruction::Let(dst, Expression::NodeValue(_, _, component)) => {
+                            (dst, 1 + u32::from(component.unwrap_or_default()))
+                        }
+                        _ => unreachable!(),
                     };
-                    self.slots[dst] = field(code % radix, link.map_or(1, |j| j + 2))?;
+                    self.slots[dst] = field(code % radix, offset)?;
                 }
                 ReadField => {
                     let Instruction::Let(dst, Expression::ReadAt(r)) = op else {

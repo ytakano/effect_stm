@@ -517,3 +517,86 @@ STM_REPLAY="$(grep '^readings-fields ' target/stm-opacity/readings-tl2-bounded.t
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
+
+## 型付き Pool
+
+[chains](../stm-workloads/src/chains.rs) の `prepend` と `pop` は
+`Pool<4, 1, Reading>` の先頭に追加・取出しを行う。空なら `pop` は `WouldBlock`。
+FreeList で先頭が0なら19セルを使う。root と tail の後に
+`[状態, id, value, link]` が4組、その後に空きリストの先頭が続く。
+使用中の参照は番号と世代を含み、空きノードの link は次の空き番号を保持する。
+
+```rust
+use stm_workloads::chains::{Context, Reading, Stm, pop, prepend};
+fn example<B: stm::Backend>() -> Result<(), stm::Error> {
+    let db = Stm::<B, 19>::with_typed_pool::<4, 1, Reading, stm::FreeList>(0)?;
+    let mut cx = Context::<_, 11, 9>::new();
+    let policy = stm::Policy::max_attempts(3)?;
+    let x = Reading { id: 1, value: 10 };
+    let add = prepend::bind(&db, db.pool_for_worker(0)?, x)?;
+    assert_eq!(add.run(&mut cx, policy).result?, 1);
+    let take = pop::bind(&db, db.pool_for_worker(1)?)?;
+    assert_eq!(take.run(&mut cx, policy).result?, x);
+    Ok(())
+}
+```
+
+`install`、`peek`、`exchange`、`cycle` は別ストアの `Pool<1, 2, Reading>` 用。
+全方式で8セルを使う。`install` は確保直後に両リンクが空であることを調べ、
+新しい値を書き込む前に読んだ初期値を返す。`peek` は全体またはフィールド単位で読む。
+`exchange` はモード0で全体、1で第2フィールドを更新し、更新後の値を返す。
+2と3では右辺で解放し、3では同じ番号を再確保する。どちらも元の宛先を
+再検査して `InvalidRef` になる。4では書込後に `Aborted(7)`。
+`cycle` はモード0で解放・再確保、7で取出しを行う。1〜4で二重解放や古い
+参照の使用、5と6で再確保後の `retry()` と `abort(7)` を検査する。
+
+表の各欄は展開命令数 I、仮想レジスタ数、K、R、W の順。WorkerFreeList は
+先頭の2取引と `visit` で4分割、容量1で1分割。各取引の `Bounds::<M>` は
+`K`、`READ_BOUND`、`WRITE_BOUND`、`PROGRAM_HASH` を公開する。
+I と仮想レジスタ数はホストで `VerifiedProgram` の `expanded_len()` と
+`registers().len()` から取得できる。
+
+| 取引 | FreeList | Bitmap | HierarchicalBitmap | WorkerFreeList |
+|---|---|---|---|---|
+| prepend | 43/16/43/11/9 | 42/18/42/10/9 | 42/16/42/10/9 | 49/20/49/14/9 |
+| pop | 36/16/35/11/4 | 35/16/34/11/3 | 35/16/34/11/3 | 36/16/35/11/4 |
+| install | 54/23/54/8/8 | 53/25/53/8/8 | 53/23/53/8/8 | 54/24/54/8/8 |
+| peek | 27/14/19/8/0 | 27/14/19/8/0 | 27/14/19/8/0 | 27/14/19/8/0 |
+| exchange | 96/41/62/8/8 | 94/43/60/8/8 | 94/41/60/8/8 | 96/42/62/8/8 |
+| cycle | 103/43/77/8/8 | 100/45/75/8/8 | 100/43/75/8/8 | 103/44/77/8/8 |
+| visit（試験専用） | 62/27/62/17/12 | 124/61/124/48/11 | 78/33/78/20/15 | 68/31/68/20/12 |
+
+全12組で公開6取引をそれぞれ100 seed × 1,000要求実行し、番兵・世代・未使用の値・
+管理情報を含む全セルを照合する。実バックエンドでは書込ごとに中止・ログ容量不足・
+競合を注入し、同じ作業領域で続けて実行する。差分試験では各操作の前と予算
+`0..=K+1` を組み合わせる。再試行で確保候補が変わる例は1回目の確定直前に
+競合させ、先頭取出し後の状態からやり直す。
+
+[visit](tests/support/typed_words.rs) は1,025ノードのうち1件だけを空けた試験用取引で、
+確保と解放に伴う管理セルの更新順、tail の書込と再読、再使用時の初期値を検査する。
+実バックエンドで各書込の直後に中断し、3段の階層ビットマップでは管理語の
+更新中に書込ログが満杯になる場合も検査する。
+`wide` で31・32・33・1023・1024・1025番のいずれかを再利用する試験を
+各組100 seed × 1,000要求に広げ、毎回4,140セルを照合する。
+WorkerFreeList は4分割である。
+
+並行探索は各方式で2ワーカー各1試行、割込み2回まで。
+`chains-<方式ID>.txt` は8セル・読書き合計が各試行最大25回の20条件で、空き・
+全体と個別の読取・再確保・右辺での解放を扱う。`chains-stack-<方式ID>.txt`
+は22セル・最大23回の12条件で、最後の空き、満杯時の取出し、同じ先頭の取出しを扱う。
+混在した値を読んだ履歴は実行中・中止後ともに拒否する。
+記録を使わない実スレッドでも、最後の空きの競合と再利用中の読取を調べる。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test visibility typed_pool -- --nocapture
+cargo +stable test --locked -p stm-conformance --test sequential extensions::chains
+cargo +stable test --locked -p stm-conformance --features wide --release --test sequential typed_words
+cargo +stable test --locked -p stm-conformance --test pool_faults
+cargo +stable test --locked -p stm-conformance --release --test pool_faults
+cargo +stable test --locked -p stm-conformance --test differential chain_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential chain_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+STM_REPLAY="$(grep '^chains-worker-fields ' target/stm-opacity/chains-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```

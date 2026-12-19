@@ -224,8 +224,14 @@ impl VerifiedProgram {
                 }
                 Argument::Cell => hash.byte(0),
                 Argument::Scalar => hash.byte(1),
-                Argument::Pool(len, links) => {
-                    hash.byte(4);
+                Argument::Pool(len, links) | Argument::TypedPool(len, links, _) => {
+                    if let Some(id) = arg.node_id() {
+                        hash.byte(7);
+                        hash.ty(Type::Struct(id));
+                        hash.number(self.values().node_cells(id).unwrap());
+                    } else {
+                        hash.byte(4);
+                    }
                     let (policy, split) = match self.pool_policy() {
                         PoolPolicy::FreeList => (0, 1u32),
                         PoolPolicy::Bitmap => (1, 0),

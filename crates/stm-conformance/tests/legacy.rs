@@ -29,6 +29,85 @@ fn fixed_workload_hashes_cover_scalar_and_typed_lowering() {
 }
 
 #[test]
+fn typed_pool_programs_keep_their_policy_specific_v3_hashes() {
+    use stm::{Bitmap, FreeList, HierarchicalBitmap, WorkerFreeList};
+    use stm_workloads::chains;
+    macro_rules! check {
+        ($tx:ident, $split:literal, $expected:expr) => {
+            assert_eq!(
+                [
+                    chains::$tx::Bounds::<FreeList>::PROGRAM_HASH,
+                    chains::$tx::Bounds::<Bitmap>::PROGRAM_HASH,
+                    chains::$tx::Bounds::<HierarchicalBitmap>::PROGRAM_HASH,
+                    chains::$tx::Bounds::<WorkerFreeList<$split>>::PROGRAM_HASH,
+                ],
+                $expected
+            );
+        };
+    }
+    check!(
+        prepend,
+        4,
+        [
+            0x1aa4_158e_3ffc_fafc,
+            0x98cd_0657_8ef6_fb25,
+            0x90ed_7062_db8f_0598,
+            0xe095_b3e8_d748_fe4d
+        ]
+    );
+    check!(
+        pop,
+        4,
+        [
+            0x7249_dc76_2a2d_2b79,
+            0x20e3_877e_9689_1583,
+            0x5b7d_6972_fd29_01d4,
+            0x5bea_9429_c44e_2b29
+        ]
+    );
+    check!(
+        install,
+        1,
+        [
+            0x1b0d_586c_c711_a63e,
+            0x8480_01d9_d7b9_eb87,
+            0x2b75_6022_271f_6a42,
+            0x3089_04af_58aa_296f
+        ]
+    );
+    check!(
+        peek,
+        1,
+        [
+            0xdaaa_02ba_508e_0e73,
+            0x1a59_5b73_9ef3_732d,
+            0xb150_2145_33a2_fcd2,
+            0xe44f_0c01_469a_0514
+        ]
+    );
+    check!(
+        exchange,
+        1,
+        [
+            0x7d02_05c9_e1d8_cd84,
+            0xea8a_1801_d63a_5af6,
+            0x650d_122c_0d7d_dfff,
+            0x5748_b44f_75a8_673b
+        ]
+    );
+    check!(
+        cycle,
+        1,
+        [
+            0xbafc_df45_8e4f_3951,
+            0x4076_1092_4dff_1d68,
+            0xab30_94b2_893b_01e5,
+            0x641f_38da_23a7_d900
+        ]
+    );
+}
+
+#[test]
 fn existing_workloads_keep_their_v2_metadata() {
     let mut actual = String::new();
     for source in [

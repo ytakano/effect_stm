@@ -6,6 +6,43 @@ use crate::{
     Argument, Error, Expression, Instruction, MAX_INSTRUCTIONS, MAX_REGISTERS, Type, Value, Values,
 };
 
+/// Checked layout relative to the beginning of a pool reservation.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolLayout {
+    pub len: u32,
+    pub links: u32,
+    pub cells: u32,
+    /// Offset of the first management cell after all node slots.
+    pub management: u64,
+}
+
+impl Argument {
+    pub fn is_pool(self) -> bool {
+        matches!(self, Self::Pool(..) | Self::TypedPool(..))
+    }
+
+    pub fn pool_layout(self, values: &Values) -> Option<PoolLayout> {
+        let (len, links, cells) = match self {
+            Self::Pool(l, d) => (l, d, 1),
+            Self::TypedPool(l, d, id) => (l, d, u32::try_from(values.node_cells(id)?).ok()?),
+            _ => return None,
+        };
+        if !(1..=0x7fff_ffff).contains(&len) || !matches!(links, 1 | 2) {
+            return None;
+        }
+        let stride = u64::from(cells)
+            .checked_add(1)?
+            .checked_add(u64::from(links))?;
+        let management = stride.checked_mul(u64::from(len))?.checked_add(2)?;
+        Some(PoolLayout {
+            len,
+            links,
+            cells,
+            management,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolPolicy {
     FreeList,
@@ -127,6 +164,7 @@ impl NodeOperation {
         argument: usize,
         ty: Type,
         read: bool,
+        node: Option<Value>,
         values: &Values,
     ) -> Result<Self, Error> {
         let cells = match ty {
@@ -134,18 +172,27 @@ impl NodeOperation {
             Type::Struct(id) => values.node_cells(id).ok_or(Error::InvalidType)?,
             _ => return Err(Error::InvalidType),
         };
-        let steps = (0..cells)
-            .map(|i| if read { ReadValue(i) } else { WriteValue(i) })
-            .collect();
-        Ok(Self { argument, steps })
+        let mut op = Self {
+            argument,
+            steps: Vec::new(),
+        };
+        // Reads immediately follow resolution. A write's RHS can release
+        // and reuse the same number, so recheck the original generation.
+        if !read && let Some(reference) = node {
+            op.validate(reference, false);
+        }
+        op.steps
+            .extend((0..cells).map(|i| if read { ReadValue(i) } else { WriteValue(i) }));
+        Ok(op)
     }
 
     pub(super) fn allocate(
         argument: usize,
-        len: u32,
-        links: u32,
+        layout: PoolLayout,
         policy: PoolPolicy,
     ) -> Result<Self, Error> {
+        let len = layout.len;
+        let clear = layout.cells + layout.links;
         let mut steps = match policy {
             PoolPolicy::Bitmap => {
                 let leaf = Level {
@@ -157,7 +204,7 @@ impl NodeOperation {
                 // Besides the scan, count the four selection/state/update
                 // steps, two generation steps and clearing value plus links.
                 let words = u64::from(leaf.words());
-                if 2 * words + 7 + u64::from(links) > MAX_INSTRUCTIONS as u64 {
+                if 2 * words + 6 + u64::from(clear) > MAX_INSTRUCTIONS as u64 {
                     return Err(Error::TooManyInstructions);
                 }
                 // One result per read, two join results, a candidate number,
@@ -193,7 +240,7 @@ impl NodeOperation {
                 // the scan, count five list steps, two generation steps,
                 // and clearing the value and links. Registers include S
                 // reads, one join, state, next and the public reference.
-                if 2 * u64::from(s) + 8 + u64::from(links) > MAX_INSTRUCTIONS as u64 {
+                if 2 * u64::from(s) + 7 + u64::from(clear) > MAX_INSTRUCTIONS as u64 {
                     return Err(Error::TooManyInstructions);
                 }
                 if u64::from(s) + 4 > MAX_REGISTERS as u64 {
@@ -210,7 +257,7 @@ impl NodeOperation {
             steps.extend([ReadState, RequireFree, ReadNext, CheckNext, PopHead]);
         }
         steps.extend([AdvanceGeneration, MarkUsed]);
-        steps.extend((0..=links).map(Clear));
+        steps.extend((0..clear).map(Clear));
         Ok(Self { argument, steps })
     }
 
@@ -339,6 +386,7 @@ enum Slot {
     Typed {
         argument: usize,
         ty: Type,
+        node: Option<Value>,
     },
 }
 
@@ -404,42 +452,45 @@ impl ExpansionLimits {
         if destination.is_some_and(|dst| dst != self.slots.len()) {
             return Err(Error::InvalidRegister);
         }
-        let pool = |i: usize| match arguments.get(i) {
-            Some(Argument::Pool(len @ 1..=0x7fff_ffff, links @ (1 | 2)))
-                if policy.valid_for(*len) =>
-            {
-                Some((*len, *links))
-            }
-            _ => None,
+        let pool = |i: usize| {
+            arguments
+                .get(i)?
+                .pool_layout(values)
+                .filter(|layout| policy.valid_for(layout.len))
         };
         let slot = |reg: usize| self.slots.get(reg).copied().flatten();
         let mut origin = None;
         let mut width = usize::from(destination.is_some());
         let block = match op {
-            Let(_, NodeValue(i, _, field)) => {
+            Let(_, NodeValue(i, r, field)) => {
                 let ty = arguments
                     .get(i)
                     .and_then(|a| a.node_type(field, values))
                     .ok_or(Error::InvalidArgument)?;
-                origin = Some(Slot::Typed { argument: i, ty });
-                None
+                let node = arguments[i].is_pool().then_some(r);
+                origin = Some(Slot::Typed {
+                    argument: i,
+                    ty,
+                    node,
+                });
+                node.map(|reference| NodeOperation::resolve(i, reference))
             }
             ReadNode { slot: reg, .. } | WriteNode { slot: reg, .. } => {
-                let Some(Slot::Typed { argument, ty }) = slot(reg) else {
+                let Some(Slot::Typed { argument, ty, node }) = slot(reg) else {
                     return Err(Error::InvalidRegister);
                 };
                 let read = destination.is_some();
                 if read {
                     width = values.width(ty).ok_or(Error::InvalidType)?;
                 }
-                Some(NodeOperation::access(argument, ty, read, values)?)
+                Some(NodeOperation::access(argument, ty, read, node, values)?)
             }
             Let(_, Alloc(i)) => {
-                let (len, links) = pool(i).ok_or(Error::InvalidArgument)?;
-                Some(NodeOperation::allocate(i, len, links, policy)?)
+                let layout = pool(i).ok_or(Error::InvalidArgument)?;
+                Some(NodeOperation::allocate(i, layout, policy)?)
             }
             Free(i, r) => {
-                let (len, _) = pool(i).ok_or(Error::InvalidArgument)?;
+                let len = pool(i).ok_or(Error::InvalidArgument)?.len;
                 Some(NodeOperation::free(i, len, r, policy))
             }
             Let(_, Root(i) | Tail(i)) if pool(i).is_some() => {

@@ -1,5 +1,5 @@
 use stm_ir::{
-    Argument::{self, Arena, Array, Cell, Pool, Typed, TypedArena},
+    Argument::{self, Arena, Array, Cell, Pool, Typed, TypedArena, TypedPool},
     Arm, Definitions, EnumDef, Error, ExpansionLimits,
     Expression::*,
     Instruction::{self, *},
@@ -9,6 +9,8 @@ use stm_ir::{
 };
 
 const A: Argument = TypedArena(2, 1, 0);
+const P: Argument = TypedPool(2, 1, 0);
+const ALLOC: Instruction = Let(0, Alloc(0));
 const POLICY: PoolPolicy = PoolPolicy::FreeList;
 const NODE: Instruction = Let(0, Node(0, Constant(0)));
 const WHOLE: Instruction = Let(1, NodeValue(0, Register(0), None));
@@ -70,6 +72,18 @@ fn g01_typed_region_shape_and_reservation_checked_without_any_access() {
         vec![A, TypedArena(2, 1, 1)],
         vec![A, Pool(2, 1)],
         vec![Pool(2, 1), A],
+        vec![TypedPool(0, 1, 0)],
+        vec![TypedPool(0x8000_0000, 1, 0)],
+        vec![TypedPool(2, 0, 0)],
+        vec![TypedPool(2, 3, 0)],
+        vec![TypedPool(2, 1, 2)],
+        vec![TypedPool(2, 1, 3)],
+        vec![TypedPool(2, 1, usize::MAX)],
+        vec![A, P],
+        vec![P, A],
+        vec![P, P],
+        vec![P, Pool(2, 1)],
+        vec![Pool(2, 1), P],
     ] {
         let e = Program {
             arguments,
@@ -79,9 +93,9 @@ fn g01_typed_region_shape_and_reservation_checked_without_any_access() {
         .unwrap_err();
         assert_eq!((e.pc, e.reason), (None, Error::InvalidArgument));
     }
-    for n in [30, 31, 32] {
+    for (n, region) in [30, 31, 32].into_iter().flat_map(|n| [(n, A), (n, P)]) {
         let mut arguments = vec![Cell; n];
-        arguments.push(A);
+        arguments.push(region);
         let p = Program {
             arguments,
             instructions: vec![DONE],
@@ -91,6 +105,198 @@ fn g01_typed_region_shape_and_reservation_checked_without_any_access() {
             p.unwrap();
         } else {
             assert_eq!(p.unwrap_err().reason, Error::TooManyCells);
+        }
+    }
+}
+
+fn pool(code: Vec<Instruction>, policy: PoolPolicy) -> Result<VerifiedProgram, VerificationError> {
+    Program {
+        arguments: vec![P, Arena(2, 1)],
+        instructions: code,
+    }
+    .verify_values(policy, Type::U32, values())
+}
+
+#[test]
+fn g01_typed_pool_checks_membership_and_keeps_management_steps_private() {
+    for op in [
+        Let(1, Node(0, Constant(0))),
+        Let(1, NodeValue(0, Register(0), Some(2))),
+        Let(1, Field(0, Register(0), Some(1))),
+        Let(1, Field(0, Register(0), None)),
+        Let(1, Resolve(0, Constant(3))),
+        Let(1, Read(0)),
+        Write(0, Constant(1)),
+    ] {
+        let e = pool(vec![ALLOC, op, DONE], POLICY).unwrap_err();
+        assert_eq!(
+            (e.pc, e.reason),
+            (Some(1), Error::InvalidArgument),
+            "{op:?}"
+        );
+    }
+    for (code, reason) in [
+        (
+            vec![Let(0, Null(1)), FIELD, WRITE, DONE],
+            Error::TypeMismatch,
+        ),
+        (
+            vec![Let(0, Null(1)), Free(0, Register(0)), DONE],
+            Error::TypeMismatch,
+        ),
+        (vec![ALLOC, WHOLE, WRITE, DONE], Error::TypeMismatch),
+        (
+            vec![ALLOC, FIELD, Let(2, ReadAt(1)), DONE],
+            Error::TypeMismatch,
+        ),
+        (
+            vec![ALLOC, FIELD, WriteAt(1, Constant(0)), DONE],
+            Error::TypeMismatch,
+        ),
+        (
+            vec![ALLOC, Let(1, Tail(0)), WRITE, DONE],
+            Error::TypeMismatch,
+        ),
+        (
+            vec![ALLOC, FIELD, Free(0, Register(0)), READ, DONE],
+            Error::InvalidRegister,
+        ),
+        (
+            vec![ALLOC, FIELD, WRITE, WRITE, DONE],
+            Error::InvalidRegister,
+        ),
+        (
+            vec![ALLOC, FIELD, READ, WRITE, DONE],
+            Error::InvalidRegister,
+        ),
+        (
+            vec![
+                ALLOC,
+                FIELD,
+                If {
+                    condition: Bool(true),
+                    end: 4,
+                },
+                WRITE,
+                DONE,
+            ],
+            Error::InvalidRegister,
+        ),
+        // Three management temporaries are private to the allocation block.
+        (vec![ALLOC, Return(Register(1))], Error::InvalidRegister),
+        (
+            vec![
+                ALLOC,
+                If {
+                    condition: Bool(true),
+                    end: 6,
+                },
+                DONE,
+            ],
+            Error::InvalidBranch,
+        ),
+    ] {
+        assert_eq!(
+            pool(code.clone(), POLICY).unwrap_err().reason,
+            reason,
+            "{code:?}"
+        );
+    }
+    assert_eq!(
+        pool(vec![DONE], PoolPolicy::WorkerFreeList(3))
+            .unwrap_err()
+            .reason,
+        Error::InvalidArgument
+    );
+    let layout = TypedPool(0x7fff_ffff, 2, 0).pool_layout(&values()).unwrap();
+    assert_eq!(layout.management, 2 + 5 * 0x7fff_ffffu64);
+}
+
+#[test]
+fn typed_pool_rechecks_the_original_reference_after_reuse() {
+    use stm_ir::NodeStep::*;
+    let p = pool(
+        vec![
+            ALLOC,
+            FIELD,
+            Free(0, Register(0)),
+            Let(2, Alloc(0)),
+            WRITE,
+            DONE,
+        ],
+        POLICY,
+    )
+    .unwrap();
+    let check = Decode {
+        reference: Register(0),
+        nullable: false,
+    };
+    assert_eq!(
+        p.pool_operation(1).unwrap().steps,
+        [check, ReadLiveState, RequireLive, ResolveField]
+    );
+    assert_eq!(
+        p.pool_operation(4).unwrap().steps,
+        [check, ReadLiveState, RequireLive, WriteValue(0)]
+    );
+    assert_eq!(p.expanded_len(), 12 + 4 + 8 + 12 + 4 + 1);
+    assert_eq!(p.effects().read_bound(), 10);
+    assert_eq!(p.effects().write_bound(), 11);
+    assert_eq!(p.registers().len(), 13);
+}
+
+#[test]
+fn typed_pool_streaming_and_final_limits_count_all_private_steps() {
+    let v = values();
+    for (policy, alloc_len, alloc_regs) in [
+        (PoolPolicy::FreeList, 12, 4),
+        (PoolPolicy::Bitmap, 11, 6),
+        (PoolPolicy::HierarchicalBitmap, 11, 4),
+        (PoolPolicy::WorkerFreeList(2), 14, 6),
+    ] {
+        for limit in [63, 64, 65, 255, 256, 257] {
+            let mut code = vec![ALLOC, FIELD];
+            if limit < 100 {
+                code.extend((0..limit - alloc_regs - 3).map(|i| Let(i + 2, Copy(Constant(1)))));
+            } else {
+                code.extend(vec![Check(Bool(true)); limit - alloc_len - 9]);
+            }
+            code.extend([WRITE, DONE]);
+            let mut limits = ExpansionLimits::default();
+            let err = code.iter().enumerate().find_map(|(pc, &op)| {
+                limits
+                    .charge_values(&[P], policy, op, &v)
+                    .err()
+                    .map(|e| (pc, e))
+            });
+            let p = pool(code, policy);
+            match limit {
+                65 | 257 => {
+                    let e = p.unwrap_err();
+                    assert_eq!(
+                        e.reason,
+                        if limit == 65 {
+                            Error::TooManyRegisters
+                        } else {
+                            Error::TooManyInstructions
+                        }
+                    );
+                    assert_eq!(err, Some((e.pc.unwrap(), e.reason)));
+                }
+                _ => {
+                    assert_eq!(err, None);
+                    let p = p.unwrap();
+                    assert_eq!(
+                        if limit <= 64 {
+                            p.registers().len()
+                        } else {
+                            p.expanded_len()
+                        },
+                        limit
+                    );
+                    assert_eq!(p.expanded_len(), p.longest_path());
+                }
+            }
         }
     }
 }

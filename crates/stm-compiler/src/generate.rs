@@ -46,8 +46,22 @@ pub fn expand_for(
 }
 
 /// Reproduce the generated Rust for host-side diagnostics, using the canonical
-/// runtime path in place of the hygienic macro token.
+/// runtime path in place of the hygienic macro token. A manually assembled
+/// module with incompatible declarations produces a compile error.
 pub fn generated_source(module: &Module) -> TokenStream {
+    // The public transaction list can combine independently verified programs.
+    // All bodies must use the declaration order and layout emitted for the first
+    // program. Normal compilation shares one immutable slice across the module.
+    if let Some((first, rest)) = module.transactions.split_first() {
+        let expected = &first.program.values().definitions[..];
+        for tx in rest {
+            let actual = &tx.program.values().definitions[..];
+            if !std::ptr::eq(actual, expected) && actual != expected {
+                return Error::new(tx.name.span(), "incompatible module type definitions")
+                    .into_compile_error();
+            }
+        }
+    }
     emit(module, &[], quote!(::stm))
 }
 
@@ -180,10 +194,11 @@ fn emit(
                 record: #runtime::__core::marker::PhantomData<T>,
             }
 
-            pub struct TPool<'s,B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,P> {
+            pub struct TPool<'s,B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,P,T=#u32> {
                 owner:&'s Stm<B,{N},P>,
                 slot:#usize,
                 worker:#usize,
+                record:#runtime::__core::marker::PhantomData<T>,
             }
 
             pub struct Context<B: #runtime::Backend, const R: #usize, const W: #usize> {
@@ -209,6 +224,16 @@ fn emit(
                     let reservation=#runtime::Pool::<{L},{D},M>::initialize(&mut initial,base)?;
                     #result::Ok(Stm{store:B::init(initial),reservation})
                 }
+
+                pub fn with_typed_pool<const L:#u32,const D:#u32,T:#node_value,M:#runtime::PoolPolicy>(base:#usize)
+                    ->#result<Stm<B,{N},#runtime::TypedPool<{L},{D},T,M>>,#runtime::Error>
+                {
+                    let mut initial=[0u32;N];
+                    let reservation=#runtime::TypedPool::<{L},{D},T,M>::initialize_with_cells(
+                        &mut initial,base,<T as #node_value>::CELLS
+                    )?;
+                    #result::Ok(Stm{store:B::init(initial),reservation})
+                }
             }
 
             impl<B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,T:#node_value>
@@ -222,13 +247,13 @@ fn emit(
                 }
             }
 
-            impl<B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,M:#runtime::PoolPolicy>
-                Stm<B,{N},#runtime::Pool<{L},{D},M>>
+            impl<B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,M:#runtime::PoolPolicy,T>
+                Stm<B,{N},#runtime::Pool<{L},{D},M,T>>
             {
                 pub fn pool_for_worker(&self,worker:#usize)
-                    ->#result<TPool<'_,B,{N},{L},{D},#runtime::Pool<{L},{D},M>>,#runtime::Error>
+                    ->#result<TPool<'_,B,{N},{L},{D},#runtime::Pool<{L},{D},M,T>,T>,#runtime::Error>
                 {
-                    #result::Ok(TPool{owner:self,slot:self.reservation.base(),worker})
+                    #result::Ok(TPool{owner:self,slot:self.reservation.base(),worker,record:#runtime::__core::marker::PhantomData})
                 }
             }
 
@@ -301,11 +326,12 @@ fn register(i: usize) -> Ident {
     format_ident!("_reg{i}")
 }
 
-fn pool_shape(program: &VerifiedProgram) -> Option<(u32, u32)> {
-    program.arguments().iter().find_map(|arg| match arg {
-        Argument::Pool(l, d) => Some((*l, *d)),
-        _ => None,
-    })
+fn pool_argument(program: &VerifiedProgram) -> Option<Argument> {
+    program
+        .arguments()
+        .iter()
+        .copied()
+        .find(|arg| arg.is_pool())
 }
 
 fn rust_type(program: &VerifiedProgram, ty: Type) -> TokenStream {
@@ -330,7 +356,7 @@ fn transaction(
     variants: &[Module],
     runtime: &TokenStream,
 ) -> TokenStream {
-    let pool = pool_shape(program);
+    let pool = pool_argument(program);
     let (param, reservation, owner, borrow) = if pool.is_some() {
         (
             quote!(, P),
@@ -376,12 +402,17 @@ fn transaction(
             | Argument::Array(_)
             | Argument::Arena(..)
             | Argument::TypedArena(..)
+            | Argument::TypedPool(..)
             | Argument::Pool(..) => {
                 fields.extend(quote!(#arg: primitive::usize,));
-                if let Argument::Pool(len, links) = kind {
+                if let Argument::Pool(len, links) | Argument::TypedPool(len, links, _) = kind {
+                    let record = kind.node_id().map(|id| {
+                        let ty = rust_type(program, Type::Struct(id));
+                        quote!(,#ty)
+                    });
                     let worker = format_ident!("_worker{i}");
                     fields.extend(quote!(#worker:primitive::usize,));
-                    params.extend(quote!(#arg:super::TPool<'s,B,{N},#len,#links,P>,));
+                    params.extend(quote!(#arg:super::TPool<'s,B,{N},#len,#links,P #record>,));
                     bindings.extend(quote!(#worker:#arg.worker,));
                 } else if let Argument::Arena(len, links) = kind {
                     params.extend(quote!(#arg: super::TArena<'s,B,{N},#len,#links>,));
@@ -393,7 +424,7 @@ fn transaction(
                 } else {
                     params.extend(quote!(#arg: super::TVar<'s,B,{N}>,));
                 }
-                let identity = if matches!(kind, Argument::Pool(..)) {
+                let identity = if kind.is_pool() {
                     quote!(db)
                 } else {
                     // The SPI requires the store to have nonzero size.
@@ -460,10 +491,18 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
         PoolPolicy::HierarchicalBitmap => quote!(#runtime::HierarchicalBitmap),
         PoolPolicy::WorkerFreeList(s) => quote!(#runtime::WorkerFreeList<#s>),
     };
-    let (bound_type, specialization, begin) = if let Some((len, links)) = pool_shape(program) {
+    let (bound_type, specialization, begin) = if let Some(arg) = pool_argument(program) {
+        let reservation = match arg {
+            Argument::Pool(len, links) => quote!(#runtime::Pool<#len,#links,#policy>),
+            Argument::TypedPool(len, links, id) => {
+                let ty = rust_type(program, Type::Struct(id));
+                quote!(#runtime::TypedPool<#len,#links,#ty,#policy>)
+            }
+            _ => unreachable!(),
+        };
         (
             quote!(impl Bounds<#policy>),
-            quote!(, #runtime::Pool<#len,#links,#policy>),
+            quote!(, #reservation),
             quote!(self.db.begin(cx)),
         )
     } else {

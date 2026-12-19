@@ -3,7 +3,7 @@ use super::{argument, register, value};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use stm_ir::{
-    Argument, Expression, Instruction, Level, PoolOperation, PoolPolicy, PoolStep::*,
+    Expression, Instruction, Level, PoolLayout, PoolOperation, PoolPolicy, PoolStep::*,
     VerifiedProgram,
 };
 
@@ -12,15 +12,20 @@ pub(super) fn emit(
     op: Instruction,
     block: &PoolOperation,
 ) -> TokenStream {
-    let Argument::Pool(len, links) = program.arguments()[block.argument] else {
-        unreachable!()
-    };
+    let PoolLayout {
+        len,
+        links,
+        cells,
+        management,
+    } = program.arguments()[block.argument]
+        .pool_layout(program.values())
+        .unwrap();
     let base = argument(block.argument);
     let bits = len.ilog2() + 1;
     let mask = (1u32 << bits) - 1;
     let max = u32::MAX >> bits;
-    let stride = 2 + links as usize;
-    let management = 2 + u64::from(len) * (2 + u64::from(links));
+    let link = 1 + cells as usize;
+    let stride = link + links as usize;
     let head_slot = quote!(self.#base.checked_add(
         <primitive::usize as TryFrom<primitive::u64>>::try_from(#management).map_err(|_|Fault::OutOfBounds)?
     ).ok_or(Fault::OutOfBounds)?);
@@ -206,7 +211,7 @@ pub(super) fn emit(
             RequireFree => {
                 quote!(if status&1!=0 || (status>>1)>#max {return Err(Fault::InvalidRef);})
             }
-            ReadNext => quote!(let next=Attempt::read(_tx,#state_slot+2)?;),
+            ReadNext => quote!(let next=Attempt::read(_tx,#state_slot+#link)?;),
             CheckNext => check_link(quote!(next)),
             PopHead => quote!(Attempt::write(_tx,#list_slot,next)?;),
             AdvanceGeneration => {
@@ -252,14 +257,19 @@ pub(super) fn emit(
             ),
             MarkFree => quote!(Attempt::write(_tx,#state_slot,status&!1u32)?;),
             CheckHead => check_link(quote!(head)),
-            PushLink => quote!(Attempt::write(_tx,#state_slot+2,head)?;),
+            PushLink => quote!(Attempt::write(_tx,#state_slot+#link,head)?;),
             PushHead => quote!(Attempt::write(_tx,#list_slot,#number)?;),
             ResolveField => {
-                let Instruction::Let(dst, Expression::Field(_, _, link)) = op else {
-                    unreachable!()
+                let (dst, offset) = match op {
+                    Instruction::Let(dst, Expression::Field(_, _, index)) => {
+                        (dst, index.map_or(1, |j| j as usize + link))
+                    }
+                    Instruction::Let(dst, Expression::NodeValue(_, _, field)) => {
+                        (dst, 1 + field.map_or(0, usize::from))
+                    }
+                    _ => unreachable!(),
                 };
                 let dst = register(dst);
-                let offset = link.map_or(1, |j| j as usize + 2);
                 quote!(let #dst=#state_slot+#offset;)
             }
             ReadField => {

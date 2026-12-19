@@ -559,3 +559,6 @@ mod workers;
 
 #[path = "structures.rs"]
 mod structure_cases;
+
+#[path = "chains.rs"]
+mod chain_cases;

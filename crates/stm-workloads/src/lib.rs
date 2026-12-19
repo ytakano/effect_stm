@@ -58,3 +58,9 @@ pub use integer_transactions::integers;
 #[path = "readings.rs"]
 mod reading_transactions;
 pub use reading_transactions::readings;
+
+#[path = "chains.rs"]
+mod chain_transactions;
+/// A four-record chain and single-slot transactions for generation checks.
+/// Use a separate store for each pool shape.
+pub use chain_transactions::chains;

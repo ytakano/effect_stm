@@ -1,7 +1,9 @@
 # 固定長の Arena と Pool に構造体を格納する設計
 
-[Issue #3](https://github.com/ytakano/effect_stm/issues/3) の仕様。N1 の[型付き Arena](../crates/stm-workloads/src/readings.rs)を実装済み。N2〜N4 は未実装。
-[検査と再生の手順](../crates/stm-conformance/README.md#型付き-arena)を参照。
+[Issue #3](https://github.com/ytakano/effect_stm/issues/3) の仕様。N1 の[型付き Arena](../crates/stm-workloads/src/readings.rs)と
+N2 の[型付き Pool](../crates/stm-workloads/src/chains.rs)を実装済み。N3・N4 は未実装。
+検査と再生の手順は [Arena](../crates/stm-conformance/README.md#型付き-arena) と
+[Pool](../crates/stm-conformance/README.md#型付き-pool) を参照。
 [DSL 拡張1〜4c](dsl_extensions.md) の演算、場所の解決、上限付き探索、参照と空き管理を引き継ぐ。
 [DSL の値型](dsl_value_types.md) の V1・V2 を前提とする。N4 は V4 の整数も使用する。
 
