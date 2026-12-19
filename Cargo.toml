@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/stm-spi",
+    "crates/stm-ir",
+    "crates/stm-compiler",
+    "crates/stm-macros",
+    "crates/stm",
+    "crates/stm-reference",
+    "crates/stm-backends",
+    "crates/stm-workloads",
+    "crates/stm-conformance",
+    "crates/stm-bench",
+]
+exclude = ["ports/baremetal", "ports/awkernel"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+stm-spi = { path = "crates/stm-spi" }
+stm-ir = { path = "crates/stm-ir" }
+stm-compiler = { path = "crates/stm-compiler" }
+stm-macros = { path = "crates/stm-macros" }
+stm = { path = "crates/stm" }
+stm-reference = { path = "crates/stm-reference" }
+stm-backends = { path = "crates/stm-backends" }
+stm-workloads = { path = "crates/stm-workloads" }
+
+[workspace.lints.rust]
+unused_must_use = "deny"
+unsafe_op_in_unsafe_fn = "deny"

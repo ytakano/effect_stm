@@ -1,0 +1,12 @@
+[package]
+name = "stm-workloads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+stm = { workspace = true, features = ["macros"] }
+
+[lints]
+workspace = true

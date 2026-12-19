@@ -1,0 +1,16 @@
+[package]
+name = "stm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+macros = ["dep:stm-macros"]
+
+[dependencies]
+stm-spi.workspace = true
+stm-macros = { workspace = true, optional = true }
+
+[lints]
+workspace = true

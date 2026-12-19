@@ -1,0 +1,19 @@
+[package]
+name = "stm-backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+global-try = []
+tl2-bounded = []
+norec-bounded = []
+all-backends = ["global-try", "tl2-bounded", "norec-bounded"]
+version64 = []
+
+[dependencies]
+stm-spi.workspace = true
+
+[lints]
+workspace = true
