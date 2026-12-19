@@ -1,0 +1,156 @@
+//! Test fixture with a single exclusive resource. One CAS per start bounds
+//! contention without waiting. The holder observes stable values and publishes
+//! its writes at release. No versions are needed. A failed attempt only has
+//! to discard the local log and return the resource.
+
+use core::mem;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read};
+
+/// Each fresh worker rejects its first FAILED_COMMITS commit attempts.
+pub struct Probe<const FAILED_COMMITS: u32 = 0>;
+
+pub struct Store<const N: usize> {
+    pub(super) cells: [AtomicU32; N],
+    pub(super) busy: AtomicBool,
+}
+
+pub struct Scratch<const R: usize, const W: usize> {
+    log: Log<R, W>,
+    pub(super) reject_start: bool,
+    commits_to_reject: u32,
+    pub(super) acquisitions: u64,
+    pub(super) releases: u64,
+    cas_attempts: u64,
+    validations: u64,
+}
+
+pub struct Tx<'a, const N: usize, const R: usize, const W: usize> {
+    store: &'a Store<N>,
+    scratch: &'a mut Scratch<R, W>,
+    active: bool,
+}
+
+impl<const FAILED_COMMITS: u32> Backend for Probe<FAILED_COMMITS> {
+    const ID: &'static str = "test-probe";
+    type Store<const N: usize> = Store<N>;
+    type Scratch<const R: usize, const W: usize> = Scratch<R, W>;
+    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W>;
+
+    fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
+        Store {
+            cells: initial.map(AtomicU32::new),
+            busy: AtomicBool::new(false),
+        }
+    }
+
+    fn into_values<const N: usize>(store: Store<N>) -> [u32; N] {
+        store.cells.map(AtomicU32::into_inner)
+    }
+
+    fn scratch<const R: usize, const W: usize>() -> Scratch<R, W> {
+        Scratch {
+            log: Log::new(),
+            reject_start: false,
+            commits_to_reject: FAILED_COMMITS,
+            acquisitions: 0,
+            releases: 0,
+            cas_attempts: 0,
+            validations: 0,
+        }
+    }
+
+    fn take_counters<const R: usize, const W: usize>(
+        scratch: &mut Scratch<R, W>,
+    ) -> Option<Counters> {
+        Some(Counters {
+            cas_attempts: Some(mem::take(&mut scratch.cas_attempts)),
+            validations: Some(mem::take(&mut scratch.validations)),
+            scanned_entries: None,
+        })
+    }
+
+    fn begin<'a, const N: usize, const R: usize, const W: usize>(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W>,
+    ) -> Result<Tx<'a, N, R, W>, Fault> {
+        scratch.log.reset();
+        scratch.cas_attempts = scratch.cas_attempts.saturating_add(1);
+        store
+            .busy
+            .compare_exchange(false, true, SeqCst, SeqCst)
+            .map_err(|_| Fault::Conflict(ConflictReason::Begin))?;
+        scratch.acquisitions = scratch.acquisitions.saturating_add(1);
+        let tx = Tx {
+            store,
+            scratch,
+            active: true,
+        };
+        if mem::take(&mut tx.scratch.reject_start) {
+            tx.abort();
+            return Err(Fault::Conflict(ConflictReason::Begin));
+        }
+        Ok(tx)
+    }
+}
+
+impl<const N: usize, const R: usize, const W: usize> Tx<'_, N, R, W> {
+    fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            self.scratch.log.reset();
+            self.scratch.releases = self.scratch.releases.saturating_add(1);
+            self.store.busy.store(false, SeqCst);
+        }
+    }
+}
+
+impl<const N: usize, const R: usize, const W: usize> Drop for Tx<'_, N, R, W> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl<const N: usize, const R: usize, const W: usize> Attempt for Tx<'_, N, R, W> {
+    fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+        let cell = self.store.cells.get(slot).ok_or(Fault::OutOfBounds)?;
+        match self.scratch.log.read(slot)? {
+            Read::Pending(value) => Ok(value),
+            Read::Shared(read) => read.record(cell.load(SeqCst), ()),
+        }
+    }
+
+    fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        if slot >= N {
+            return Err(Fault::OutOfBounds);
+        }
+        self.scratch.log.write(slot, value, ())
+    }
+
+    fn commit(mut self) -> Result<(), Fault> {
+        let scratch = &mut self.scratch;
+        scratch.validations = scratch.validations.saturating_add(1);
+        let reject = scratch.commits_to_reject > 0;
+        scratch.commits_to_reject = scratch.commits_to_reject.saturating_sub(1);
+        if reject
+            || scratch
+                .log
+                .reads()
+                .iter()
+                .any(|entry| self.store.cells[entry.slot].load(SeqCst) != entry.value)
+        {
+            self.abort();
+            return Err(Fault::Conflict(ConflictReason::Validation));
+        }
+        // Only write() can populate this attempt's log, with slots below N.
+        for entry in scratch.log.writes() {
+            self.store.cells[entry.slot].store(entry.value, SeqCst);
+        }
+        self.release();
+        Ok(())
+    }
+
+    fn abort(mut self) {
+        self.release();
+    }
+}
