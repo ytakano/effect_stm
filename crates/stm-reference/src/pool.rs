@@ -1,6 +1,6 @@
 //! Sequential semantics for the internal pool instructions. Use wide integer
 //! arithmetic for layout, generation and reference encoding.
-use crate::{Input, Store};
+use crate::{Input, Scalar, Store};
 use stm_ir::{Expression, Instruction, Level, PoolOperation, PoolPolicy, PoolStep::*, Value};
 use stm_spi::Fault;
 
@@ -10,15 +10,15 @@ pub(super) struct Frame<'a> {
     pub policy: PoolPolicy,
     pub len: u32,
     pub links: u32,
-    pub registers: &'a mut [u32],
+    pub registers: &'a mut [Scalar],
     pub slots: &'a mut [usize],
     pub inputs: &'a [Input],
-    pub payloads: &'a [Vec<crate::Scalar>],
+    pub payloads: &'a [Vec<Scalar>],
 }
 
 impl Frame<'_> {
     fn operand(&self, v: Value) -> u32 {
-        crate::operand(v, self.inputs, self.registers, self.payloads)
+        crate::operand(v, self.inputs, self.registers, self.payloads).word()
     }
 
     pub fn execute(
@@ -218,7 +218,7 @@ impl Frame<'_> {
                     let generation = u64::from(status / 2) + 1;
                     code = u32::try_from(generation * u64::from(radix) + u64::from(head))
                         .map_err(|_| Fault::GenerationExhausted)?;
-                    self.registers[dst] = code;
+                    self.registers[dst] = Scalar::U32(code);
                 }
                 MarkUsed => store.write(field(head, 0)?, (code / radix) * 2 + 1)?,
                 Clear(j) => store.write(field(head, 1 + j)?, 0)?,
@@ -255,7 +255,7 @@ impl Frame<'_> {
                     let Instruction::Let(dst, Expression::ReadAt(r)) = op else {
                         unreachable!()
                     };
-                    self.registers[dst] = store.read(self.slots[r])?;
+                    self.registers[dst] = Scalar::U32(store.read(self.slots[r])?);
                 }
                 WriteField => {
                     let Instruction::WriteAt(r, v) = op else {

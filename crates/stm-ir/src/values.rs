@@ -204,10 +204,7 @@ impl Definitions {
         let validate_fields = |def: &StructDef| {
             let mut fields = HashSet::new();
             for (field, ty) in &def.fields {
-                if !identifier(field)
-                    || !fields.insert(field)
-                    || !matches!(ty, Type::U32 | Type::Bool)
-                {
+                if !identifier(field) || !fields.insert(field) || !ty.is_scalar() {
                     return Err(Error::InvalidType);
                 }
             }
@@ -254,7 +251,7 @@ impl Values {
     pub fn width(&self, ty: Type) -> Option<usize> {
         self.definitions.0.index.as_ref().ok()?;
         match ty {
-            Type::U32 | Type::Bool => Some(1),
+            t if t.is_scalar() => Some(1),
             Type::Struct(id) => Some(self.definitions.structure(id)?.fields.len()),
             Type::Enum(id) => Some(
                 1 + self

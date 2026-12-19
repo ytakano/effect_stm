@@ -264,3 +264,128 @@ fn validate_enum_inputs_before_begin_and_discard_inner_joins_on_early_return() {
     }
     assert_eq!(store.0, 20);
 }
+
+#[test]
+fn integer_inputs_require_exact_signedness_and_width_before_begin() {
+    let mut store = Model::default();
+    let cases = [
+        (Type::I32, Input::I32(i32::MIN), Output::I32(i32::MIN)),
+        (Type::I64, Input::I64(i64::MIN), Output::I64(i64::MIN)),
+        (Type::U64, Input::U64(u64::MAX), Output::U64(u64::MAX)),
+    ];
+    for (ty, input, output) in &cases {
+        let p = Program {
+            arguments: vec![Argument::Typed(*ty)],
+            instructions: vec![Return(Scalar(0))],
+        }
+        .verify_typed(PoolPolicy::FreeList, *ty)
+        .unwrap();
+        for (other, wrong, _) in &cases {
+            if other != ty {
+                let old = store.0;
+                assert_eq!(
+                    run_typed(
+                        &p,
+                        std::slice::from_ref(wrong),
+                        &mut store,
+                        NonZeroU32::MIN,
+                        1
+                    ),
+                    Err(InputError::Type(0)),
+                );
+                assert_eq!(store.0, old);
+            }
+        }
+        assert_eq!(
+            run_typed(
+                &p,
+                std::slice::from_ref(input),
+                &mut store,
+                NonZeroU32::MIN,
+                1
+            )
+            .unwrap()
+            .result
+            .as_ref(),
+            Ok(output)
+        );
+    }
+    assert_eq!(store.0, 3);
+}
+
+#[test]
+fn wide_computations_check_mathematical_results_after_budget() {
+    use Fault::Arithmetic;
+    let cases = [
+        (
+            CheckedMul(U64(u64::MAX), U64(u64::MAX)),
+            Type::U64,
+            Err(Arithmetic),
+        ),
+        (CheckedNeg(I32(i32::MIN)), Type::I32, Err(Arithmetic)),
+        (
+            CheckedRem(I64(i64::MIN), I64(-1)),
+            Type::I64,
+            Err(Arithmetic),
+        ),
+        (
+            CheckedDiv(I32(i32::MIN), I32(-1)),
+            Type::I32,
+            Err(Arithmetic),
+        ),
+        (CheckedDiv(I64(1), I64(0)), Type::I64, Err(Arithmetic)),
+        (CheckedDiv(I64(-7), I64(3)), Type::I64, Ok(Output::I64(-2))),
+        (CheckedRem(I64(-7), I64(3)), Type::I64, Ok(Output::I64(-1))),
+        (
+            CheckedCast(Type::U32, U64(1 << 32)),
+            Type::U32,
+            Err(Arithmetic),
+        ),
+        (
+            CheckedCast(Type::I64, U64(u64::MAX)),
+            Type::I64,
+            Err(Arithmetic),
+        ),
+        (CheckedCast(Type::U64, I32(-1)), Type::U64, Err(Arithmetic)),
+        (
+            CheckedShr(I64(i64::MIN), Constant(63)),
+            Type::I64,
+            Ok(Output::I64(-1)),
+        ),
+        (
+            CheckedShl(I64(1), Constant(63)),
+            Type::I64,
+            Ok(Output::I64(i64::MIN)),
+        ),
+        (
+            CheckedShl(I32(i32::MIN), Constant(1)),
+            Type::I32,
+            Ok(Output::I32(0)),
+        ),
+        (
+            CheckedShr(U64(u64::MAX), Constant(63)),
+            Type::U64,
+            Ok(Output::U64(1)),
+        ),
+        (CheckedShl(U64(0), Constant(64)), Type::U64, Err(Arithmetic)),
+    ];
+    for (op, ty, expected) in cases {
+        let p = Program {
+            arguments: vec![],
+            instructions: vec![Let(0, op), Return(Register(0))],
+        }
+        .verify_typed(PoolPolicy::FreeList, ty)
+        .unwrap();
+        for budget in 0..=3 {
+            let actual =
+                run_typed(&p, &[], &mut Model::default(), NonZeroU32::MIN, budget).unwrap();
+            let exhausted = budget == 0 || (budget == 1 && expected.is_ok());
+            let result = if exhausted {
+                Err(Fault::Budget)
+            } else {
+                expected.clone()
+            };
+            assert_eq!(actual.result, result, "{op:?} at budget {budget}");
+        }
+    }
+}

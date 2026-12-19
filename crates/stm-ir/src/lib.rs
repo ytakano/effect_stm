@@ -38,6 +38,9 @@ impl Argument {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
     U32,
+    I32,
+    U64,
+    I64,
     Bool,
     Struct(usize),
     Enum(usize),
@@ -51,6 +54,16 @@ pub enum Type {
     Slot(usize),
 }
 
+impl Type {
+    pub fn is_integer(self) -> bool {
+        matches!(self, Self::U32 | Self::I32 | Self::U64 | Self::I64)
+    }
+
+    pub fn is_scalar(self) -> bool {
+        self == Self::Bool || self.is_integer()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Location {
     Cell(usize),
@@ -61,6 +74,9 @@ pub enum Location {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
     Constant(u32),
+    I32(i32),
+    U64(u64),
+    I64(i64),
     Bool(bool),
     /// Scalar field of a struct input.
     Component(usize, usize),
@@ -93,6 +109,8 @@ pub enum Expression {
     CheckedMul(Value, Value),
     CheckedDiv(Value, Value),
     CheckedRem(Value, Value),
+    CheckedNeg(Value),
+    CheckedCast(Type, Value),
     CheckedShl(Value, Value),
     CheckedShr(Value, Value),
     BitAnd(Value, Value),
@@ -346,7 +364,7 @@ impl Program {
                 }
                 Argument::Cell | Argument::Array(_) => cells += 1,
                 Argument::Scalar => scalars += 1,
-                Argument::Typed(t @ (Type::Bool | Type::Struct(_) | Type::Enum(_))) => {
+                Argument::Typed(t) if *t != Type::U32 => {
                     scalars += values
                         .width(*t)
                         .ok_or_else(|| fail(Error::InvalidArgument))?;
@@ -475,6 +493,9 @@ impl Program {
                         .ok_or_else(|| at(Error::InvalidArgument))
                 }
                 Value::Constant(_) => Ok(Type::U32),
+                Value::I32(_) => Ok(Type::I32),
+                Value::U64(_) => Ok(Type::U64),
+                Value::I64(_) => Ok(Type::I64),
                 Value::Bool(_) => Ok(Type::Bool),
                 Value::Scalar(i) => self
                     .arguments
@@ -715,13 +736,9 @@ impl Program {
                             }
                         }
                         Expression::Copy(v) | Expression::Not(v) => match ty(v)? {
-                            Type::Ref(_) if matches!(expr, Expression::Not(_)) => {
-                                return Err(at(Error::TypeMismatch));
-                            }
-                            Type::Enum(_) | Type::Struct(_) | Type::Slot(_) | Type::RefSlot(_) => {
-                                return Err(at(Error::TypeMismatch));
-                            }
-                            t => t,
+                            t if t.is_scalar() => t,
+                            t @ Type::Ref(_) if matches!(expr, Expression::Copy(_)) => t,
+                            _ => return Err(at(Error::TypeMismatch)),
                         },
                         Expression::Resolve(i, index) => {
                             if !matches!(self.arguments.get(i), Some(Argument::Array(_))) {
@@ -763,11 +780,21 @@ impl Program {
                         }
                         Expression::Equal(a, b) => {
                             let t = ty(a)?;
-                            if !matches!(t, Type::Bool | Type::U32) {
+                            if !t.is_scalar() {
                                 return Err(at(Error::TypeMismatch));
                             }
                             expect(b, t)?;
                             Type::Bool
+                        }
+                        Expression::CheckedNeg(v) => match ty(v)? {
+                            t @ (Type::I32 | Type::I64) => t,
+                            _ => return Err(at(Error::TypeMismatch)),
+                        },
+                        Expression::CheckedCast(target, v) => {
+                            if !target.is_integer() || !ty(v)?.is_integer() {
+                                return Err(at(Error::TypeMismatch));
+                            }
+                            target
                         }
                         Expression::CheckedAdd(a, b)
                         | Expression::CheckedSub(a, b)
@@ -780,11 +807,19 @@ impl Program {
                         | Expression::BitXor(a, b)
                         | Expression::BitOr(a, b)
                         | Expression::Less(a, b) => {
-                            expect(a, Type::U32)?;
-                            expect(b, Type::U32)?;
-                            match expr {
-                                Expression::Less(..) => Type::Bool,
-                                _ => Type::U32,
+                            let t = ty(a)?;
+                            if !t.is_integer() {
+                                return Err(at(Error::TypeMismatch));
+                            }
+                            let shift = matches!(
+                                expr,
+                                Expression::CheckedShl(..) | Expression::CheckedShr(..)
+                            );
+                            expect(b, if shift { Type::U32 } else { t })?;
+                            if matches!(expr, Expression::Less(..)) {
+                                Type::Bool
+                            } else {
+                                t
                             }
                         }
                     };

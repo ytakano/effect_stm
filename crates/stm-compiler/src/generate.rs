@@ -59,6 +59,9 @@ fn declaration(def: &stm_ir::TypeDef, runtime: &TokenStream) -> TokenStream {
             let name = Ident::new(name, Span::call_site());
             let ty = match ty {
                 Type::U32 => quote!(#runtime::__core::primitive::u32),
+                Type::I32 => quote!(#runtime::__core::primitive::i32),
+                Type::U64 => quote!(#runtime::__core::primitive::u64),
+                Type::I64 => quote!(#runtime::__core::primitive::i64),
                 Type::Bool => quote!(#runtime::__core::primitive::bool),
                 _ => unreachable!(),
             };
@@ -256,6 +259,9 @@ fn rust_type(program: &VerifiedProgram, ty: Type) -> TokenStream {
         }
         Type::Slot(_) | Type::RefSlot(_) => quote!(primitive::usize),
         Type::Bool => quote!(primitive::bool),
+        Type::I32 => quote!(primitive::i32),
+        Type::U64 => quote!(primitive::u64),
+        Type::I64 => quote!(primitive::i64),
         Type::U32 | Type::Ref(_) => quote!(primitive::u32),
     }
 }
@@ -468,6 +474,9 @@ fn value(program: &VerifiedProgram, v: Value) -> TokenStream {
             quote!(#ty { #(#fields)* })
         }
         Value::Constant(n) => quote!(#n),
+        Value::I32(n) => quote!(#n),
+        Value::U64(n) => quote!(#n),
+        Value::I64(n) => quote!(#n),
         Value::Bool(b) => quote!(#b),
         Value::Scalar(i) => {
             let arg = argument(i);
@@ -475,11 +484,6 @@ fn value(program: &VerifiedProgram, v: Value) -> TokenStream {
         }
         Value::Register(i) => TokenTree::Ident(register(i)).into(),
     }
-}
-
-fn checked(program: &VerifiedProgram, a: Value, b: Value, op: TokenStream) -> TokenStream {
-    let (a, b) = (value(program, a), value(program, b));
-    quote!(primitive::u32::#op(#a, #b).ok_or(Fault::Arithmetic)?)
 }
 
 fn location(loc: Location) -> TokenStream {
@@ -492,9 +496,12 @@ fn location(loc: Location) -> TokenStream {
     }
 }
 
-fn expression(program: &VerifiedProgram, expr: Expression) -> TokenStream {
+fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> TokenStream {
     let value = |v| value(program, v);
-    let checked = |a, b, op| checked(program, a, b, op);
+    let checked = |a, b, op: TokenStream| {
+        let (a, b) = (value(a), value(b));
+        quote!(#ty::#op(#a, #b).ok_or(Fault::Arithmetic)?)
+    };
     match expr {
         Expression::Copy(v) => value(v),
         Expression::Null(_) => quote!(0u32),
@@ -589,6 +596,14 @@ fn expression(program: &VerifiedProgram, expr: Expression) -> TokenStream {
         Expression::CheckedMul(a, b) => checked(a, b, quote!(checked_mul)),
         Expression::CheckedDiv(a, b) => checked(a, b, quote!(checked_div)),
         Expression::CheckedRem(a, b) => checked(a, b, quote!(checked_rem)),
+        Expression::CheckedNeg(v) => {
+            let v = value(v);
+            quote!(#ty::checked_neg(#v).ok_or(Fault::Arithmetic)?)
+        }
+        Expression::CheckedCast(_, v) => {
+            let v = value(v);
+            quote!(<#ty as TryFrom<_>>::try_from(#v).map_err(|_| Fault::Arithmetic)?)
+        }
         Expression::CheckedShl(a, b) => checked(a, b, quote!(checked_shl)),
         Expression::CheckedShr(a, b) => checked(a, b, quote!(checked_shr)),
         Expression::BitAnd(a, b) => {
@@ -789,7 +804,7 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             Instruction::Let(dst, expr) => {
                 let reg = register(dst);
                 let ty = rust_type(program, program.registers()[dst]);
-                let expr = expression(program, expr);
+                let expr = expression(program, expr, &ty);
                 code.extend(quote!(let #reg: #ty = #expr;));
             }
             Instruction::Free(..) => unreachable!("verified pool expansion"),

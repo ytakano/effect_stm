@@ -419,3 +419,46 @@ STM_REPLAY="$(grep '^quota-audited ' target/stm-opacity/quota-norec-bounded.txt 
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_norec -- --ignored --nocapture
 ```
+
+### 整数の演算と明示変換
+
+[integers](../stm-workloads/src/integers.rs) の4取引は先に `u32` の印を読み、
+下位1ビットを反転した値を書込ログに記録する。演算結果の `value` と、入力を比較した
+`less`、`equal` をまとめて返す。`Op::Neg` は符号付きでは単項負号、`unsigned64` では
+`0u64 - a` を選ぶ。`convert` は4型のすべての組合せで `cast::<T>(x)` による
+数値変換を行う。各整数は64ビットでも計算上は幅1。共有変数は引き続き1セル。
+
+```rust
+use stm_workloads::integers::{Context, Number, Op, Stm, Width, convert, signed64};
+fn example<B: stm::Backend>() -> Result<(), stm::Error> {
+    let db = Stm::<B, 1>::new([8]);
+    let mut cx = Context::<_, 1, 1>::new();
+    let policy = stm::Policy::max_attempts(3)?;
+    let shift = signed64::bind(&db, db.tvar(0)?, Op::Shr, -3, 0, 1)?;
+    assert_eq!(shift.run(&mut cx, policy).result?.value, -2);
+    let cast = convert::bind(&db, db.tvar(0)?, Number::I32 { n: -1 }, Width::U64)?;
+    assert_eq!(cast.run(&mut cx, policy).result, Err(stm::Error::Arithmetic));
+    assert_eq!(db.into_values(), [9]);
+    Ok(())
+}
+```
+
+| 取引 | I | regs | K | R | W | 算術失敗までの命令数 |
+|---|---:|---:|---:|---:|---:|---:|
+| signed32 / unsigned64 / signed64 | 31 | 17 | 9 | 1 | 1 | 5 |
+| convert | 61 | 60 | 10 | 1 | 1 | 6 |
+
+予算3なら印の書込記録の直後に `Budget` となる。逐次試験は広い整数で計算した値を
+変換先の範囲と照合する。差分試験では選ばれないリテラル同士の演算失敗、同名の
+補助関数 `cast(x)`、2回の反復も検査する。`integers-<方式ID>.txt` は1セル、
+各試行の読書き合計は最大2回。算術失敗、予算切れ、2件とも成功する経路を含む。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test sequential extensions::integers
+cargo +stable test --locked -p stm-conformance --test differential integer_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential integer_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+STM_REPLAY="$(grep '^integers-i64-rem ' target/stm-opacity/integers-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```

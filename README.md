@@ -3,6 +3,7 @@ EffectSTM: Software transactional memory for Rust with restricted transaction ef
 
 [実装計画](plan/rust_stm_implementation_plan.md) · [DSL拡張](plan/dsl_extensions.md) · [取引例](crates/stm-workloads/src/lib.rs) · [検証と再生](crates/stm-conformance/README.md) · [関連研究](docs/related_work.md) · [作業別の論文索引と解説](docs/papers/README.md)
 
-[DSL の値型と入出力](plan/dsl_value_types.md)では、真偽値・構造体・列挙型を取引の引数や戻り値に使えます。
+[DSL の値型と入出力](plan/dsl_value_types.md)では、真偽値・32/64ビットの符号付き・符号なし整数・構造体・列挙型を取引の引数や戻り値に使えます。
 [予約判定の例](crates/stm-workloads/src/quota.rs)で列挙型の値に応じて処理を分ける `match` を使っています。
+[整数の例](crates/stm-workloads/src/integers.rs)では明示変換 `cast::<T>(x)` と演算を試せます。
 [型付きノード](plan/typed_nodes.md)は Arena・Pool に値を格納するための仕様です。

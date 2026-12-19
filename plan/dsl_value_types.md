@@ -1,6 +1,6 @@
 # DSL の値型とトランザクションの入出力
 
-[Issue #1](https://github.com/ytakano/effect_stm/issues/1) の仕様。V1〜V3 を実装済み。V4 は未実装。
+[Issue #1](https://github.com/ytakano/effect_stm/issues/1) の仕様。V1〜V4 を実装済み。
 [実行例と再生方法](../crates/stm-conformance/README.md#dsl-の値型)を参照。
 [拡張1〜4c](dsl_extensions.md) の実行規則を引き継ぎ、引数・ローカル値・成功結果の型を広げる。
 [Issue #3 の型付きノード](typed_nodes.md) は V2 完了後に着手できる。共有セルへの配置はそちらで定める。
@@ -127,6 +127,11 @@ V1 の `bool` は `true`、`false`、`!`、同型間の `==`、条件式と `che
 負号直後の符号付きリテラルは符号込みで範囲検査し、`-2147483648i32` を許す。
 範囲外リテラルは静的に拒否し、正しいリテラル同士の演算失敗は実行時に限る。
 小幅整数は必要な取引と変換試験が揃った段階で再検討する。`usize`、`isize`、浮動小数点は対象外。
+
+[整数の取引例](../crates/stm-workloads/src/integers.rs)では、先に `u32` の印を更新する。
+例えば `signed64` の右シフトは `-3i64 >> 1` で結果の `value` が `-2i64` になり、印を確定する。
+`convert` で `Number::I32 { n: -1 }` を `Width::U64` に変換すると、
+`Arithmetic` で印も破棄する。[検証手順と上限](../crates/stm-conformance/README.md#整数の演算と明示変換)を参照。
 
 ## 4. 型検査、TIR と実行
 

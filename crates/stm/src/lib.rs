@@ -22,7 +22,7 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 ///
 /// A `pub mod` contains one or more `pub transaction` definitions taking
 /// `Var`, `Array<L>`, `Arena<L, D>` and `Pool<L, D>` handles. Inputs and
-/// results can be `u32`, `bool` or module-local named structs such as
+/// results can be `u32`, `i32`, `u64`, `i64`, `bool` or module-local structs such as
 /// `pub struct Update { next: u32, enabled: bool }`. The macro generates a
 /// public Copy type with public scalar fields. Construct it by naming every
 /// field exactly once. Expressions run in source order. Access a field with
@@ -42,9 +42,17 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// booleans), comparisons `<` and `==`, and the built-ins `same_slot`, `read`,
 /// `write`, `abort(code)`, `check(condition)` and `retry()`. A false check or
 /// `retry()` returns [`Error::WouldBlock`]. Arbitrary Rust calls, macros,
-/// external state and unbounded loops are forbidden. Division or remainder by zero,
-/// arithmetic overflow and shifts by 32 or more return [`Error::Arithmetic`].
-/// Valid shifts discard displaced bits and shift in zeroes.
+/// external state and unbounded loops are forbidden.
+///
+/// Unsuffixed integer literals are `u32`. Use suffixes for other widths and
+/// signed values, including `-2147483648i32`. Arithmetic and comparisons
+/// require matching types. Use `cast::<i64>(x)` for a checked conversion.
+/// Unary minus takes a signed integer. Shifts take a `u32` count and
+/// discard displaced bits. Signed right shifts extend the sign bit.
+/// Out-of-range conversions, arithmetic overflow, division or remainder by
+/// zero, signed minimum divided by or reduced modulo -1, and shifts by the
+/// operand width or more return [`Error::Arithmetic`]. Only executed
+/// operations can fail. Variables and arrays still contain `u32` cells.
 ///
 /// Create an array handle with `db.array::<L>(base)`. The nonempty range
 /// must fit in the store. In `read(a[i])`, `write(a[i], x)` or `same_slot`,

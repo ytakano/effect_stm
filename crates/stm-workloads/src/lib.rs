@@ -50,3 +50,7 @@ pub use value_transactions::values;
 #[path = "quota.rs"]
 mod quota_transactions;
 pub use quota_transactions::quota;
+
+#[path = "integers.rs"]
+mod integer_transactions;
+pub use integer_transactions::integers;

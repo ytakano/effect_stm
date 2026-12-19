@@ -19,6 +19,9 @@ pub enum Input {
         worker: usize,
     },
     Scalar(u32),
+    I32(i32),
+    U64(u64),
+    I64(i64),
     Bool(bool),
     Struct {
         id: usize,
@@ -34,6 +37,9 @@ pub enum Input {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output {
     U32(u32),
+    I32(i32),
+    U64(u64),
+    I64(i64),
     Bool(bool),
     Struct {
         id: usize,
@@ -49,27 +55,58 @@ pub enum Output {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scalar {
     U32(u32),
+    I32(i32),
+    U64(u64),
+    I64(i64),
     Bool(bool),
 }
 impl Scalar {
-    fn from_word(ty: Type, n: u32) -> Self {
-        match ty {
-            Type::U32 => Self::U32(n),
-            Type::Bool => Self::Bool(n != 0),
-            _ => unreachable!(),
-        }
-    }
-
     fn word(self) -> u32 {
         match self {
             Self::U32(n) => n,
-            Self::Bool(b) => u32::from(b),
+            _ => unreachable!("verified u32 or reference"),
+        }
+    }
+
+    fn number(self) -> i128 {
+        match self {
+            Self::U32(n) => n.into(),
+            Self::I32(n) => n.into(),
+            Self::U64(n) => n.into(),
+            Self::I64(n) => n.into(),
+            Self::Bool(_) => unreachable!("verified integer"),
+        }
+    }
+
+    // Arithmetic and numeric conversions require representable results.
+    fn checked(ty: Type, n: i128) -> Result<Self, Fault> {
+        match ty {
+            Type::U32 => u32::try_from(n).map(Self::U32),
+            Type::I32 => i32::try_from(n).map(Self::I32),
+            Type::U64 => u64::try_from(n).map(Self::U64),
+            Type::I64 => i64::try_from(n).map(Self::I64),
+            _ => unreachable!("verified integer"),
+        }
+        .map_err(|_| Fault::Arithmetic)
+    }
+
+    // Bit operations retain only the destination's low bits.
+    fn bits(ty: Type, n: i128) -> Self {
+        match ty {
+            Type::U32 => Self::U32(n as u32),
+            Type::I32 => Self::I32(n as i32),
+            Type::U64 => Self::U64(n as u64),
+            Type::I64 => Self::I64(n as i64),
+            _ => unreachable!("verified integer"),
         }
     }
 
     fn ty(self) -> Type {
         match self {
             Self::U32(_) => Type::U32,
+            Self::I32(_) => Type::I32,
+            Self::U64(_) => Type::U64,
+            Self::I64(_) => Type::I64,
             Self::Bool(_) => Type::Bool,
         }
     }
@@ -175,6 +212,9 @@ pub fn run_typed(
                 | (Input::Arena(_), Argument::Arena(..))
                 | (Input::Pool { .. }, Argument::Pool(..))
                 | (Input::Scalar(_), Argument::Scalar)
+                | (Input::I32(_), Argument::Typed(Type::I32))
+                | (Input::U64(_), Argument::Typed(Type::U64))
+                | (Input::I64(_), Argument::Typed(Type::I64))
                 | (Input::Bool(_), Argument::Typed(Type::Bool))
         ) {
             return Err(InputError::Type(index));
@@ -234,8 +274,8 @@ fn evaluate(
         (Input::Arena(base), Argument::Arena(len, links)) => (*base, len, links),
         _ => unreachable!("verified arena argument"),
     };
-    // Verified booleans occupy their own registers and are encoded as 0/1.
-    let mut registers = vec![0; program.registers().len()];
+    // Only references use their raw u32 codes. Keep all scalar values typed.
+    let mut registers = vec![Scalar::U32(0); program.registers().len()];
     let mut slots = vec![0usize; program.registers().len()];
     let mut enums = Vec::<Option<EnumValue>>::new();
     let mut payloads = if program.values().arms.is_empty() {
@@ -272,6 +312,8 @@ fn evaluate(
         budget -= 1;
         store.instruction();
         let value = |v| operand(v, inputs, &registers, &payloads);
+        let word = |v| value(v).word();
+        let number = |v| value(v).number();
         let enum_value = |v| match v {
             Value::Scalar(i) => {
                 let Input::Enum { tag, fields, .. } = &inputs[i] else {
@@ -290,20 +332,11 @@ fn evaluate(
         match instruction {
             Instruction::Reserve { .. } => {}
             Instruction::Construct {
-                dst,
-                id,
-                tag,
-                fields,
+                dst, tag, fields, ..
             } => {
-                let variant = &program
-                    .values()
-                    .definitions
-                    .enumeration(id)
-                    .unwrap()
-                    .variants[tag];
                 let fields = program.values().payloads[fields]
                     .iter()
-                    .map(|&(index, v)| Scalar::from_word(variant.fields[index].1, value(v)))
+                    .map(|&(_, v)| value(v))
                     .collect();
                 put_enum(&mut enums, dst, EnumValue { tag, fields });
             }
@@ -343,7 +376,7 @@ fn evaluate(
             }
             Instruction::Let(dst, Expression::Field(i, r, link)) => {
                 let (base, _, links) = arena(i);
-                let code = value(r);
+                let code = word(r);
                 if code == 0 {
                     return Err(Fault::OutOfBounds);
                 }
@@ -357,7 +390,7 @@ fn evaluate(
                 else {
                     unreachable!()
                 };
-                let offset = value(index);
+                let offset = word(index);
                 if offset >= len {
                     return Err(Fault::OutOfBounds);
                 }
@@ -365,9 +398,10 @@ fn evaluate(
                     .map_err(|_| Fault::OutOfBounds)?;
             }
             Instruction::Let(dst, expr) => {
+                let ty = program.registers()[dst];
                 registers[dst] = match expr {
                     Expression::Copy(v) => value(v),
-                    Expression::Read(i) => store.read(slot(i))?,
+                    Expression::Read(i) => Scalar::U32(store.read(slot(i))?),
                     Expression::Resolve(..)
                     | Expression::Root(_)
                     | Expression::Tail(_)
@@ -375,16 +409,16 @@ fn evaluate(
                     | Expression::Field(..) => {
                         unreachable!()
                     }
-                    Expression::Null(_) => 0,
+                    Expression::Null(_) => Scalar::U32(0),
                     Expression::Node(i, index) => {
-                        let code = u64::from(value(index)) + 1;
+                        let code = u64::from(word(index)) + 1;
                         if code > u64::from(arena(i).1) {
                             return Err(Fault::OutOfBounds);
                         }
-                        code as u32
+                        Scalar::U32(code as u32)
                     }
-                    Expression::SameRef(a, b) => u32::from(value(a) == value(b)),
-                    Expression::IsNull(r) => u32::from(value(r) == 0),
+                    Expression::SameRef(a, b) => Scalar::Bool(value(a) == value(b)),
+                    Expression::IsNull(r) => Scalar::Bool(word(r) == 0),
                     Expression::ReadAt(r) => {
                         let data = store.read(slots[r])?;
                         if let stm_ir::Type::Ref(i) = program.registers()[dst]
@@ -392,73 +426,70 @@ fn evaluate(
                         {
                             return Err(Fault::OutOfBounds);
                         }
-                        data
+                        Scalar::U32(data)
                     }
                     Expression::SameAt(a, b) => {
                         let location = |loc| match loc {
                             Location::Cell(i) => slot(i),
                             Location::Slot(r) => slots[r],
                         };
-                        u32::from(location(a) == location(b))
+                        Scalar::Bool(location(a) == location(b))
                     }
-                    Expression::SameSlot(a, b) => u32::from(slot(a) == slot(b)),
-                    Expression::Less(a, b) => u32::from(value(a) < value(b)),
-                    Expression::Equal(a, b) => u32::from(value(a) == value(b)),
-                    Expression::Not(v) => match program.registers()[dst] {
-                        stm_ir::Type::Enum(_)
-                        | stm_ir::Type::EnumPayload
-                        | stm_ir::Type::Struct(_)
-                        | stm_ir::Type::Slot(_)
-                        | stm_ir::Type::RefSlot(_)
-                        | stm_ir::Type::Ref(_) => {
-                            unreachable!()
-                        }
-                        stm_ir::Type::Bool => u32::from(value(v) == 0),
-                        stm_ir::Type::U32 => !value(v),
+                    Expression::SameSlot(a, b) => Scalar::Bool(slot(a) == slot(b)),
+                    Expression::Less(a, b) => Scalar::Bool(number(a) < number(b)),
+                    Expression::Equal(a, b) => Scalar::Bool(value(a) == value(b)),
+                    Expression::Not(v) => match value(v) {
+                        Scalar::Bool(b) => Scalar::Bool(!b),
+                        n => Scalar::bits(ty, !n.number()),
                     },
-                    Expression::BitAnd(a, b) => value(a) & value(b),
-                    Expression::BitOr(a, b) => value(a) | value(b),
-                    Expression::BitXor(a, b) => value(a) ^ value(b),
+                    Expression::BitAnd(a, b) => Scalar::bits(ty, number(a) & number(b)),
+                    Expression::BitOr(a, b) => Scalar::bits(ty, number(a) | number(b)),
+                    Expression::BitXor(a, b) => Scalar::bits(ty, number(a) ^ number(b)),
+                    Expression::CheckedNeg(v) => Scalar::checked(ty, -number(v))?,
+                    Expression::CheckedCast(_, v) => Scalar::checked(ty, number(v))?,
+                    Expression::CheckedAdd(a, b) => Scalar::checked(ty, number(a) + number(b))?,
+                    Expression::CheckedSub(a, b) => Scalar::checked(ty, number(a) - number(b))?,
                     Expression::CheckedMul(a, b) => {
-                        u32::try_from(u64::from(value(a)) * u64::from(value(b)))
-                            .map_err(|_| Fault::Arithmetic)?
+                        // A product of two u64 values may exceed even i128.
+                        let product = number(a).checked_mul(number(b)).ok_or(Fault::Arithmetic)?;
+                        Scalar::checked(ty, product)?
                     }
                     Expression::CheckedDiv(a, b) | Expression::CheckedRem(a, b) => {
-                        let (a, b) = (value(a), value(b));
+                        let (a, b) = (number(a), number(b));
                         if b == 0 {
                             return Err(Fault::Arithmetic);
                         }
+                        // Both division and remainder require a representable quotient.
+                        let quotient = Scalar::checked(ty, a / b)?;
                         if matches!(expr, Expression::CheckedDiv(..)) {
-                            a / b
+                            quotient
                         } else {
-                            a % b
+                            Scalar::checked(ty, a % b)?
                         }
                     }
                     Expression::CheckedShl(a, b) | Expression::CheckedShr(a, b) => {
-                        let (a, b) = (value(a), value(b));
-                        if b >= u32::BITS {
+                        let (a, b) = (number(a), word(b));
+                        let width = if matches!(ty, Type::I32 | Type::U32) {
+                            32
+                        } else {
+                            64
+                        };
+                        if b >= width {
                             return Err(Fault::Arithmetic);
                         }
-                        if matches!(expr, Expression::CheckedShl(..)) {
+                        let shifted = if matches!(expr, Expression::CheckedShl(..)) {
                             a << b
                         } else {
                             a >> b
-                        }
-                    }
-                    Expression::CheckedAdd(a, b) => {
-                        u32::try_from(u64::from(value(a)) + u64::from(value(b)))
-                            .map_err(|_| Fault::Arithmetic)?
-                    }
-                    Expression::CheckedSub(a, b) => {
-                        u32::try_from(i64::from(value(a)) - i64::from(value(b)))
-                            .map_err(|_| Fault::Arithmetic)?
+                        };
+                        Scalar::bits(ty, shifted)
                     }
                 }
             }
-            Instruction::WriteAt(r, v) => store.write(slots[r], value(v))?,
-            Instruction::Write(i, v) => store.write(slot(i), value(v))?,
+            Instruction::WriteAt(r, v) => store.write(slots[r], word(v))?,
+            Instruction::Write(i, v) => store.write(slot(i), word(v))?,
             Instruction::If { condition, end } => {
-                if value(condition) == 0 {
+                if value(condition) == Scalar::Bool(false) {
                     pc = end;
                 }
             }
@@ -470,7 +501,7 @@ fn evaluate(
                 returns.push(((dst, end, ty), joins.len()))
             }
             Instruction::Check(v) => {
-                if value(v) == 0 {
+                if value(v) == Scalar::Bool(false) {
                     return Err(Fault::WouldBlock);
                 }
             }
@@ -499,26 +530,16 @@ fn evaluate(
                 }
                 if let Value::Record(i) = v {
                     let record = &program.values().records[i];
-                    let words = record
+                    let fields = record
                         .fields
                         .iter()
                         .map(|&(_, v)| value(v))
                         .collect::<Vec<_>>();
                     if let Some((dst, end, _)) = target {
-                        registers[dst..dst + words.len()].copy_from_slice(&words);
+                        registers[dst..dst + fields.len()].copy_from_slice(&fields);
                         pc = end;
                         continue;
                     }
-                    let fields = program
-                        .values()
-                        .definitions
-                        .structure(record.id)
-                        .unwrap()
-                        .fields
-                        .iter()
-                        .zip(words)
-                        .map(|(field, n)| Scalar::from_word(field.1, n))
-                        .collect();
                     return Ok(Output::Struct {
                         id: record.id,
                         fields,
@@ -526,37 +547,45 @@ fn evaluate(
                 }
                 let result = value(v);
                 let Some((dst, end, _)) = target else {
-                    return Ok(match program.result_type() {
-                        Type::U32 => Output::U32(result),
-                        Type::Bool => Output::Bool(result != 0),
-                        _ => unreachable!(),
+                    return Ok(match result {
+                        Scalar::U32(n) => Output::U32(n),
+                        Scalar::I32(n) => Output::I32(n),
+                        Scalar::U64(n) => Output::U64(n),
+                        Scalar::I64(n) => Output::I64(n),
+                        Scalar::Bool(b) => Output::Bool(b),
                     });
                 };
                 registers[dst] = result;
                 pc = end;
             }
-            Instruction::Abort(v) => return Err(Fault::Aborted(value(v))),
+            Instruction::Abort(v) => return Err(Fault::Aborted(word(v))),
             Instruction::Retry => return Err(Fault::WouldBlock),
         }
     }
     Err(Fault::Budget)
 }
 
-fn operand(v: Value, inputs: &[Input], registers: &[u32], payloads: &[Vec<Scalar>]) -> u32 {
+fn operand(v: Value, inputs: &[Input], registers: &[Scalar], payloads: &[Vec<Scalar>]) -> Scalar {
     match v {
-        Value::Constant(n) => n,
-        Value::Bool(b) => u32::from(b),
+        Value::Constant(n) => Scalar::U32(n),
+        Value::I32(n) => Scalar::I32(n),
+        Value::U64(n) => Scalar::U64(n),
+        Value::I64(n) => Scalar::I64(n),
+        Value::Bool(b) => Scalar::Bool(b),
         Value::Scalar(i) => match inputs[i] {
-            Input::Scalar(n) => n,
-            Input::Bool(b) => u32::from(b),
+            Input::Scalar(n) => Scalar::U32(n),
+            Input::I32(n) => Scalar::I32(n),
+            Input::U64(n) => Scalar::U64(n),
+            Input::I64(n) => Scalar::I64(n),
+            Input::Bool(b) => Scalar::Bool(b),
             _ => unreachable!(),
         },
-        Value::Payload(start, field) => payloads[start][field].word(),
+        Value::Payload(start, field) => payloads[start][field],
         Value::Component(i, j) => {
             let Input::Struct { fields, .. } = &inputs[i] else {
                 unreachable!()
             };
-            fields[j].word()
+            fields[j]
         }
         Value::Register(i) => registers[i],
         Value::Record(_) => unreachable!("expected a scalar"),

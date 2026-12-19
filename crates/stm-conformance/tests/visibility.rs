@@ -1115,3 +1115,120 @@ fn enum_limits_include_arm_bodies_and_the_entire_join_result() {
         package.check_source(case, &(source + "\nfn main() {}"), error);
     }
 }
+
+#[test]
+fn wide_integers_use_primitive_types_and_checked_conversions() {
+    let package = Package::new();
+    let source = r#"#![no_implicit_prelude]
+pub struct u32;
+pub struct i32;
+pub struct i64;
+pub struct u64;
+pub struct Arithmetic;
+pub trait TryFrom<T> {}
+pub mod core {}
+::renamed::stm_module! {
+    pub mod wide {
+        fn cast(a: i32) -> i64 { cast::<i64>(a) }
+        pub transaction calculate(a: i32, b: u64) -> i64 {
+            if a == -2147483648i32 { return -9223372036854775808i64; }
+            cast(a) + cast::<i64>(b >> 1)
+        }
+    }
+}
+fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> {
+    let db = wide::Stm::<B,1>::new([0]);
+    let bound = wide::calculate::bind(&db, -1i32, 0xffff_ffff_ffff_ffffu64)?;
+    let _: ::renamed::Report<::core::primitive::i64> =
+        bound.run(&mut wide::Context::<B,0,0>::new(), ::renamed::Policy::max_attempts(1)?);
+    ::core::result::Result::Ok(())
+}
+fn main() {}"#;
+    package.check_source("wide_public", source, None);
+    package.check_source(
+        "unsigned_input",
+        &source.replace("-1i32,", "1u32,"),
+        Some(("E0308", "i32")),
+    );
+    for (case, expr, diagnostic) in [
+        (
+            "signed_below_min",
+            "-9223372036854775809i64",
+            "signed integer literal",
+        ),
+        (
+            "positive_min_magnitude",
+            "9223372036854775808i64",
+            "integer literal",
+        ),
+        (
+            "unsigned_too_large",
+            "18446744073709551616u64",
+            "integer literal",
+        ),
+        ("unsigned_negation", "-b", "signed integer operand"),
+        ("wide_shift", "cast::<i64>(b >> 63u64)", "TypeMismatch"),
+        ("signed_shift", "cast::<i64>(b << 1i32)", "TypeMismatch"),
+        ("implicit_cast", "cast(a) + 1", "TypeMismatch"),
+        ("bool_operand", "cast::<i64>(false)", "integer cast operand"),
+        ("bool_target", "cast::<bool>(a)", "integer cast target"),
+    ] {
+        let input = source.replace("-9223372036854775808i64", expr);
+        package.check_source(case, &input, Some((":13:", diagnostic)));
+    }
+}
+
+#[test]
+fn a_64_bit_integer_uses_one_value_slot_and_one_register_per_cast() {
+    let package = Package::new();
+    for (case, count, casts, writes, expected) in [
+        ("wide_below", 15, 63, 191, None),
+        ("wide_equal", 16, 64, 191, None),
+        (
+            "wide_args",
+            17,
+            64,
+            191,
+            Some((":3:", "too many scalar arguments")),
+        ),
+        (
+            "wide_regs",
+            16,
+            65,
+            191,
+            Some((":5:", "too many registers")),
+        ),
+        (
+            "wide_code",
+            16,
+            64,
+            192,
+            Some((":5:", "too many instructions")),
+        ),
+    ] {
+        let args = (0..count)
+            .map(|i| format!("a{i}: u64,"))
+            .collect::<String>();
+        let changes = "write(dst, 0);".repeat(writes);
+        let nested = "cast::<u64>(".repeat(casts) + "a0" + &")".repeat(casts);
+        let source = format!(
+            r#"::renamed::stm_module! {{
+    pub mod wide {{
+        pub transaction echo(dst: Var, {args}) -> u64 {{
+            {changes}
+            {nested}
+        }}
+    }}
+}}"#
+        );
+        if expected.is_none() {
+            let dsl = syn::parse_str::<syn::Macro>(&source).unwrap();
+            let m = stm_compiler::compile(dsl.tokens).unwrap();
+            let p = &m.transactions[0].program;
+            assert_eq!(p.registers().len(), casts);
+            assert_eq!(p.expanded_len(), writes + casts + 1);
+            assert_eq!(p.longest_path(), p.expanded_len());
+        }
+        package.check_source(case, &(source + "\nfn main() {}"), expected);
+    }
+}

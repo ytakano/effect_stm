@@ -89,10 +89,37 @@ fn compile_module(tokens: TokenStream, policy: Selection) -> Result<(Module, boo
     (|input: ParseStream| parse_module(input, policy)).parse2(tokens)
 }
 
+fn scalar_type(name: &str) -> Option<Type> {
+    match name {
+        "u32" => Some(Type::U32),
+        "i32" => Some(Type::I32),
+        "u64" => Some(Type::U64),
+        "i64" => Some(Type::I64),
+        "bool" => Some(Type::Bool),
+        _ => None,
+    }
+}
+
+// Shape, index and loop literals are always u32.
+fn integer(token: &str) -> Option<u32> {
+    match integer_literal(token, false)? {
+        Value::Constant(n) => Some(n),
+        _ => None,
+    }
+}
+
 // Read the original token once with bounded arithmetic. Parsing a wide
 // integer through syn::LitInt first would convert it to arbitrary precision.
-fn integer(token: &str) -> Option<u32> {
-    let text = token.strip_suffix("u32").unwrap_or(token);
+fn integer_literal(token: &str, negative: bool) -> Option<Value> {
+    let (text, ty) = if let Some(text) = token.strip_suffix("i32") {
+        (text, Type::I32)
+    } else if let Some(text) = token.strip_suffix("i64") {
+        (text, Type::I64)
+    } else if let Some(text) = token.strip_suffix("u64") {
+        (text, Type::U64)
+    } else {
+        (token.strip_suffix("u32").unwrap_or(token), Type::U32)
+    };
     let (radix, digits) = if let Some(rest) = text.strip_prefix("0x") {
         (16, rest)
     } else if let Some(rest) = text.strip_prefix("0o") {
@@ -102,13 +129,30 @@ fn integer(token: &str) -> Option<u32> {
     } else {
         (10, text)
     };
-    let mut value = 0u32;
+    let mut value = 0u64;
     let mut seen = false;
     for ch in digits.chars().filter(|&ch| ch != '_') {
-        value = value.checked_mul(radix)?.checked_add(ch.to_digit(radix)?)?;
+        value = value
+            .checked_mul(u64::from(radix))?
+            .checked_add(u64::from(ch.to_digit(radix)?))?;
         seen = true;
     }
-    seen.then_some(value)
+    if !seen {
+        return None;
+    }
+    // Apply a directly preceding sign before checking the signed range.
+    let signed = if negative {
+        -i128::from(value)
+    } else {
+        i128::from(value)
+    };
+    match ty {
+        Type::U32 if !negative => u32::try_from(value).ok().map(Value::Constant),
+        Type::U64 if !negative => Some(Value::U64(value)),
+        Type::I32 => i32::try_from(signed).ok().map(Value::I32),
+        Type::I64 => i64::try_from(signed).ok().map(Value::I64),
+        _ => None,
+    }
 }
 
 fn normalized_ident(id: Ident) -> Ident {
@@ -172,11 +216,8 @@ fn parse_fields(id: Ident, input: ParseStream, variant: bool) -> Result<StructDe
         }
         body.parse::<Token![:]>()?;
         let ty = name(&body)?;
-        let scalar = match ty.to_string().as_str() {
-            "u32" => Type::U32,
-            "bool" => Type::Bool,
-            _ => return Err(Error::new(ty.span(), "expected a scalar field type")),
-        };
+        let scalar = scalar_type(&ty.to_string())
+            .ok_or_else(|| Error::new(ty.span(), "expected a scalar field type"))?;
         fields.push((field.to_string(), scalar));
         if !body.is_empty() {
             body.parse::<Token![,]>()?;
@@ -602,19 +643,18 @@ impl Builder<'_> {
     }
 
     fn declared_type(&self, name: &Ident) -> Result<Type> {
-        match name.to_string().as_str() {
-            "u32" => Ok(Type::U32),
-            "bool" => Ok(Type::Bool),
-            _ => self
-                .values
-                .definitions
-                .type_id(&name.to_string())
-                .map(|id| match self.values.definitions[id] {
-                    TypeDef::Struct(_) => Type::Struct(id),
-                    TypeDef::Enum(_) => Type::Enum(id),
-                })
-                .ok_or_else(|| Error::new(name.span(), "unknown DSL value type")),
+        let spelling = name.to_string();
+        if let Some(ty) = scalar_type(&spelling) {
+            return Ok(ty);
         }
+        self.values
+            .definitions
+            .type_id(&spelling)
+            .map(|id| match self.values.definitions[id] {
+                TypeDef::Struct(_) => Type::Struct(id),
+                TypeDef::Enum(_) => Type::Enum(id),
+            })
+            .ok_or_else(|| Error::new(name.span(), "unknown DSL value type"))
     }
 
     fn record(&mut self, id: usize, components: impl IntoIterator<Item = Value>) -> Value {
@@ -827,6 +867,34 @@ impl Builder<'_> {
         self.emit(span, Instruction::Let(dst, expr))?;
         self.types.push(match expr {
             Expression::Copy(v) | Expression::Not(v) => self.value_type(v),
+            Expression::CheckedCast(target, value) => {
+                if !self.value_type(value).is_integer() {
+                    return Err(Error::new(span, "expected an integer cast operand"));
+                }
+                target
+            }
+            Expression::CheckedNeg(v) => match self.value_type(v) {
+                t @ (Type::I32 | Type::I64) => t,
+                _ => return Err(Error::new(span, "expected a signed integer operand")),
+            },
+            // The left operand determines the result, even for shifts.
+            // The verifier checks both operands at the original operator.
+            Expression::CheckedAdd(a, _)
+            | Expression::CheckedSub(a, _)
+            | Expression::CheckedMul(a, _)
+            | Expression::CheckedDiv(a, _)
+            | Expression::CheckedRem(a, _)
+            | Expression::CheckedShl(a, _)
+            | Expression::CheckedShr(a, _)
+            | Expression::BitAnd(a, _)
+            | Expression::BitXor(a, _)
+            | Expression::BitOr(a, _) => {
+                let ty = self.value_type(a);
+                if !ty.is_integer() {
+                    return Err(Error::new(span, "integer operand type mismatch"));
+                }
+                ty
+            }
             Expression::Alloc(i) | Expression::Null(i) | Expression::Node(i, _) => Type::Ref(i),
             Expression::Root(i) | Expression::Tail(i) | Expression::Field(i, _, Some(_)) => {
                 Type::RefSlot(i)
@@ -841,7 +909,7 @@ impl Builder<'_> {
             | Expression::SameSlot(..)
             | Expression::Less(..)
             | Expression::Equal(..) => Type::Bool,
-            _ => Type::U32,
+            Expression::Read(_) => Type::U32,
         });
         Ok(Value::Register(dst))
     }
@@ -1135,12 +1203,23 @@ impl Builder<'_> {
 
     fn unary(&mut self, input: ParseStream, allow_struct: bool) -> Result<Value> {
         let mut negations = Vec::new();
-        while input.peek(Token![!]) {
-            if negations.len() == MAX_REGISTERS {
-                return Err(self.limit_error(input.span(), "unary operators", MAX_REGISTERS));
+        while input.peek(Token![!]) || input.peek(Token![-]) {
+            let span = input.span();
+            let minus = input.parse::<Option<Token![-]>>()?.is_some();
+            if minus && input.cursor().literal().is_some() {
+                let token: Literal = input.parse()?;
+                let v = integer_literal(&token.to_string(), true).ok_or_else(|| {
+                    Error::new(span, "expected an in-range signed integer literal")
+                })?;
+                return self.postfix(input, v, negations);
             }
-            negations.push(input.span());
-            input.parse::<Token![!]>()?;
+            if negations.len() == MAX_REGISTERS {
+                return Err(self.limit_error(span, "unary operators", MAX_REGISTERS));
+            }
+            if !minus {
+                input.parse::<Token![!]>()?;
+            }
+            negations.push((span, minus));
         }
         let lhs = if input.peek(Token![match]) {
             self.match_expression(input)?
@@ -1154,7 +1233,7 @@ impl Builder<'_> {
         &mut self,
         input: ParseStream,
         mut lhs: Value,
-        negations: Vec<Span>,
+        negations: Vec<(Span, bool)>,
     ) -> Result<Value> {
         while let Value::Record(i) = lhs
             && input.peek(Token![.])
@@ -1173,8 +1252,13 @@ impl Builder<'_> {
                 .ok_or_else(|| Error::new(field.span(), "unknown struct field"))?;
             lhs = record.fields[index].1;
         }
-        for span in negations.into_iter().rev() {
-            lhs = self.assign(span, Expression::Not(lhs))?;
+        for (span, minus) in negations.into_iter().rev() {
+            let expr = if minus {
+                Expression::CheckedNeg(lhs)
+            } else {
+                Expression::Not(lhs)
+            };
+            lhs = self.assign(span, expr)?;
         }
         Ok(lhs)
     }
@@ -1200,8 +1284,11 @@ impl Builder<'_> {
             NO_JOIN => Type::U32,
             Value::Register(i) => self.types[i],
             Value::Bool(_) => Type::Bool,
+            Value::I32(_) => Type::I32,
+            Value::I64(_) => Type::I64,
+            Value::U64(_) => Type::U64,
             Value::Scalar(i) => self.program.arguments[i].value_type().unwrap(),
-            _ => Type::U32,
+            Value::Constant(_) => Type::U32,
         }
     }
 
@@ -1330,11 +1417,16 @@ impl Builder<'_> {
         for r in &helper.values().records {
             // A literal grouping needs no relocation. Share its operands
             // across callers even when each nested literal is distinct.
-            let fields = if r
-                .fields
-                .iter()
-                .all(|&(_, v)| matches!(v, Value::Constant(_) | Value::Bool(_)))
-            {
+            let fields = if r.fields.iter().all(|&(_, v)| {
+                matches!(
+                    v,
+                    Value::Constant(_)
+                        | Value::Bool(_)
+                        | Value::I32(_)
+                        | Value::U64(_)
+                        | Value::I64(_)
+                )
+            }) {
                 r.fields.clone()
             } else {
                 r.fields
@@ -1453,9 +1545,8 @@ impl Builder<'_> {
     fn atom(&mut self, input: ParseStream, allow_struct: bool) -> Result<Value> {
         if input.cursor().literal().is_some() {
             let token: Literal = input.parse()?;
-            return integer(&token.to_string())
-                .map(Value::Constant)
-                .ok_or_else(|| Error::new(token.span(), "expected u32 literal"));
+            return integer_literal(&token.to_string(), false)
+                .ok_or_else(|| Error::new(token.span(), "expected an in-range integer literal"));
         }
         if input
             .cursor()
@@ -1475,6 +1566,9 @@ impl Builder<'_> {
         }
         let id = name(input)?;
         if input.peek(Token![::]) {
+            if id == "cast" {
+                return self.cast(id.span(), input);
+            }
             return self.construct_enum(id, input, allow_struct);
         }
         if allow_struct
@@ -1503,6 +1597,28 @@ impl Builder<'_> {
                 )),
             }
         }
+    }
+
+    fn cast(&mut self, span: Span, input: ParseStream) -> Result<Value> {
+        input.parse::<Token![::]>()?;
+        input.parse::<Token![<]>()?;
+        let target = name(input)?;
+        let ty = scalar_type(&target.to_string())
+            .filter(|ty| ty.is_integer())
+            .ok_or_else(|| Error::new(target.span(), "expected an integer cast target"))?;
+        input.parse::<Token![>]>()?;
+        let args;
+        parenthesized!(args in input);
+        if self.call_depth + self.types.len() >= MAX_REGISTERS {
+            return Err(self.limit_error(span, "registers", MAX_REGISTERS));
+        }
+        self.call_depth += 1;
+        let v = self.expression(&args)?;
+        self.call_depth -= 1;
+        if !args.is_empty() {
+            return Err(args.error("expected one cast operand"));
+        }
+        self.assign(span, Expression::CheckedCast(ty, v))
     }
 
     // Keep recursive expression frames small, including in debug builds.
@@ -1631,7 +1747,7 @@ fn substitute_value(v: Value, args: &[Binding], offsets: Relocation, values: &Va
         Value::Record(i) => Value::Record(offsets.record_base + i),
         Value::Register(i) => Value::Register(offsets.reg + i),
         Value::Payload(start, field) => Value::Payload(offsets.pc + start, field),
-        Value::Constant(_) | Value::Bool(_) => v,
+        Value::Constant(_) | Value::Bool(_) | Value::I32(_) | Value::U64(_) | Value::I64(_) => v,
     }
 }
 
@@ -1699,6 +1815,8 @@ fn substitute(
                 SameSlot(i, j) => SameSlot(cell(i), cell(j)),
                 Copy(v) => Copy(val(v)),
                 Not(v) => Not(val(v)),
+                CheckedCast(ty, v) => CheckedCast(ty, val(v)),
+                CheckedNeg(v) => CheckedNeg(val(v)),
                 CheckedMul(a, b) => CheckedMul(val(a), val(b)),
                 CheckedDiv(a, b) => CheckedDiv(val(a), val(b)),
                 CheckedRem(a, b) => CheckedRem(val(a), val(b)),

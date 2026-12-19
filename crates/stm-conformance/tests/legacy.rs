@@ -7,7 +7,7 @@ use stm_ir::{Argument, PoolPolicy};
 
 #[test]
 fn fixed_workload_hashes_cover_scalar_and_typed_lowering() {
-    use stm_workloads::{quota, values};
+    use stm_workloads::{integers, quota, values};
     // The scalar equivalent uses only v2 instructions despite the enum in
     // its module. The other transactions need the v3 type/operand encoding.
     assert_eq!(quota::reserve_scalar::PROGRAM_HASH, 0x2e67_9fac_a882_1668);
@@ -17,6 +17,10 @@ fn fixed_workload_hashes_cover_scalar_and_typed_lowering() {
     assert_eq!(quota::reserve::PROGRAM_HASH, 0x676b_4343_5915_e761);
     assert_eq!(quota::record::PROGRAM_HASH, 0x8392_a24f_142e_b698);
     assert_eq!(quota::audited::PROGRAM_HASH, 0x237c_1e04_e9b6_87a0);
+    assert_eq!(integers::signed32::PROGRAM_HASH, 0x2c6b_ea1b_ef0d_eafb);
+    assert_eq!(integers::unsigned64::PROGRAM_HASH, 0xfc5c_ab0d_a298_f202);
+    assert_eq!(integers::signed64::PROGRAM_HASH, 0xe1ee_3a77_f811_57ea);
+    assert_eq!(integers::convert::PROGRAM_HASH, 0x2d99_49b7_d42b_ec84);
 }
 
 #[test]

@@ -585,3 +585,6 @@ mod value_cases;
 
 #[path = "quota.rs"]
 mod quota_cases;
+
+#[path = "integers.rs"]
+mod integer_cases;

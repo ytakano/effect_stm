@@ -310,3 +310,6 @@ mod values;
 
 #[path = "quota.rs"]
 mod quota;
+
+#[path = "integers.rs"]
+mod integers;

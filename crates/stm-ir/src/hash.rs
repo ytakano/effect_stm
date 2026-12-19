@@ -57,11 +57,25 @@ impl Fingerprint {
                 });
                 self.number(index);
             }
-            Type::Bool => {
+            Type::Bool | Type::I32 | Type::U64 | Type::I64 => {
                 self.typed = true;
-                self.byte(1);
+                self.byte(match ty {
+                    Type::Bool => 1,
+                    Type::I32 => 4,
+                    Type::U64 => 5,
+                    Type::I64 => 6,
+                    _ => unreachable!(),
+                });
             }
             _ => unreachable!(),
+        }
+    }
+
+    fn integer(&mut self, tag: u8, bytes: impl IntoIterator<Item = u8>) {
+        self.typed |= tag != 0;
+        self.byte(tag);
+        for byte in bytes {
+            self.byte(byte);
         }
     }
 
@@ -86,12 +100,10 @@ impl Fingerprint {
                 self.byte(3);
                 self.byte(u8::from(b));
             }
-            Value::Constant(n) => {
-                self.byte(0);
-                for byte in n.to_le_bytes() {
-                    self.byte(byte);
-                }
-            }
+            Value::Constant(n) => self.integer(0, n.to_le_bytes()),
+            Value::I32(n) => self.integer(7, n.to_le_bytes()),
+            Value::U64(n) => self.integer(8, n.to_le_bytes()),
+            Value::I64(n) => self.integer(9, n.to_le_bytes()),
             Value::Scalar(i) => {
                 self.byte(1);
                 self.byte(i as u8);
@@ -368,6 +380,19 @@ impl VerifiedProgram {
                         hash.byte(2);
                         hash.byte(a as u8);
                         hash.byte(b as u8);
+                    }
+                    // The verified SSA operands fix the operation width and
+                    // signedness. Only a cast needs a separate target type.
+                    Expression::CheckedNeg(v) => {
+                        hash.typed = true;
+                        hash.byte(45);
+                        hash.value(v);
+                    }
+                    Expression::CheckedCast(ty, v) => {
+                        hash.typed = true;
+                        hash.byte(46);
+                        hash.ty(ty);
+                        hash.value(v);
                     }
                     Expression::CheckedAdd(a, b) => hash.pair(3, a, b),
                     Expression::CheckedSub(a, b) => hash.pair(4, a, b),
