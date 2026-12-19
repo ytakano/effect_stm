@@ -8,7 +8,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read};
 
 /// Each fresh worker rejects its first FAILED_COMMITS commit attempts.
-pub struct Probe<const FAILED_COMMITS: u32 = 0>;
+/// Disable ALLOW_BEGIN to catch any start during input validation.
+pub struct Probe<const FAILED_COMMITS: u32 = 0, const ALLOW_BEGIN: bool = true>;
 
 pub struct Store<const N: usize> {
     pub(super) cells: [AtomicU32; N],
@@ -31,7 +32,9 @@ pub struct Tx<'a, const N: usize, const R: usize, const W: usize> {
     active: bool,
 }
 
-impl<const FAILED_COMMITS: u32> Backend for Probe<FAILED_COMMITS> {
+impl<const FAILED_COMMITS: u32, const ALLOW_BEGIN: bool> Backend
+    for Probe<FAILED_COMMITS, ALLOW_BEGIN>
+{
     const ID: &'static str = "test-probe";
     type Store<const N: usize> = Store<N>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W>;
@@ -74,6 +77,7 @@ impl<const FAILED_COMMITS: u32> Backend for Probe<FAILED_COMMITS> {
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W>,
     ) -> Result<Tx<'a, N, R, W>, Fault> {
+        assert!(ALLOW_BEGIN, "input validation must not start an attempt");
         scratch.log.reset();
         scratch.cas_attempts = scratch.cas_attempts.saturating_add(1);
         store
