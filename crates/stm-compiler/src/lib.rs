@@ -94,7 +94,16 @@ fn name(input: ParseStream) -> Result<Ident> {
 fn builtin(id: &Ident) -> bool {
     matches!(
         id.to_string().as_str(),
-        "read" | "write" | "same_slot" | "abort" | "retry" | "check"
+        "node"
+            | "null"
+            | "is_null"
+            | "same_ref"
+            | "read"
+            | "write"
+            | "same_slot"
+            | "abort"
+            | "retry"
+            | "check"
     )
 }
 
@@ -154,7 +163,7 @@ fn parse_module(input: ParseStream) -> Result<Module> {
         let id = name(&body)?;
         if matches!(
             id.to_string().as_str(),
-            "Stm" | "Context" | "TVar" | "TArray"
+            "Stm" | "Context" | "TVar" | "TArray" | "TArena"
         ) || builtin(&id)
             || !names.insert(id.clone())
         {
@@ -271,7 +280,17 @@ impl Definition {
 enum Binding {
     Cell(usize),
     Array(usize, u32),
+    Arena(usize, u32, u32),
     Value(Value),
+}
+
+impl Binding {
+    fn region(self) -> usize {
+        match self {
+            Self::Cell(i) | Self::Array(i, _) | Self::Arena(i, _, _) => i,
+            Self::Value(_) => unreachable!("verified region argument"),
+        }
+    }
 }
 
 struct Builder<'a> {
@@ -319,6 +338,48 @@ impl Builder<'_> {
         let id = name(input)?;
         match self.resolve(&id)? {
             Binding::Cell(i) => Ok(Location::Cell(i)),
+            Binding::Arena(i, _, links) => {
+                let (span, expr) = if input.peek(Token![.]) {
+                    input.parse::<Token![.]>()?;
+                    let field = name(input)?;
+                    if field != "root" {
+                        return Err(Error::new(field.span(), "expected root"));
+                    }
+                    (field.span(), Expression::Root(i))
+                } else {
+                    let index;
+                    let brackets = syn::bracketed!(index in input);
+                    let r = self.expression(&index)?;
+                    if !index.is_empty() {
+                        return Err(index.error("expected end of reference"));
+                    }
+                    input.parse::<Token![.]>()?;
+                    let field = name(input)?;
+                    let link = if field == "value" {
+                        None
+                    } else if field == "link" {
+                        let args;
+                        syn::bracketed!(args in input);
+                        let token: Literal = args.parse()?;
+                        let j = integer(&token.to_string())
+                            .filter(|&n| n < links)
+                            .ok_or_else(|| {
+                                Error::new(token.span(), "link index outside arena shape")
+                            })?;
+                        if !args.is_empty() {
+                            return Err(args.error("expected literal link index"));
+                        }
+                        Some(j)
+                    } else {
+                        return Err(Error::new(field.span(), "expected value or link"));
+                    };
+                    (brackets.span.open(), Expression::Field(i, r, link))
+                };
+                let Value::Register(reg) = self.assign(span, expr)? else {
+                    unreachable!()
+                };
+                Ok(Location::Slot(reg))
+            }
             Binding::Array(i, _) => {
                 let index;
                 let brackets = syn::bracketed!(index in input);
@@ -347,12 +408,27 @@ impl Builder<'_> {
             args.parse::<Token![:]>()?;
             let ty: Ident = args.parse()?;
             let i = self.program.arguments.len();
-            let (kind, binding) = if ty == "Var" || ty == "Array" {
+            let (kind, binding) = if ty == "Var" || ty == "Array" || ty == "Arena" {
                 if cells == MAX_CELLS {
                     return Err(Error::new(id.span(), "too many cell arguments"));
                 }
                 cells += 1;
-                if ty == "Array" {
+                if ty == "Arena" {
+                    args.parse::<Token![<]>()?;
+                    let token: Literal = args.parse()?;
+                    let len = integer(&token.to_string())
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| {
+                            Error::new(token.span(), "expected positive u32 arena length")
+                        })?;
+                    args.parse::<Token![,]>()?;
+                    let token: Literal = args.parse()?;
+                    let links = integer(&token.to_string())
+                        .filter(|&n| matches!(n, 1 | 2))
+                        .ok_or_else(|| Error::new(token.span(), "expected 1 or 2 links"))?;
+                    args.parse::<Token![>]>()?;
+                    (Argument::Arena(len, links), Binding::Arena(i, len, links))
+                } else if ty == "Array" {
                     args.parse::<Token![<]>()?;
                     let token: Literal = args.parse()?;
                     let len = integer(&token.to_string())
@@ -372,7 +448,7 @@ impl Builder<'_> {
                 scalars += 1;
                 (Argument::Scalar, Binding::Value(Value::Scalar(i)))
             } else {
-                return Err(Error::new(ty.span(), "expected u32, Var or Array"));
+                return Err(Error::new(ty.span(), "expected u32, Var, Array or Arena"));
             };
             self.bind(id, binding)?;
             self.program.arguments.push(kind);
@@ -431,7 +507,14 @@ impl Builder<'_> {
         self.emit(span, Instruction::Let(dst, expr))?;
         self.types.push(match expr {
             Expression::Copy(v) | Expression::Not(v) => self.value_type(v),
-            Expression::Resolve(i, _) => Type::Slot(i),
+            Expression::Null(i) | Expression::Node(i, _) => Type::Ref(i),
+            Expression::Root(i) | Expression::Field(i, _, Some(_)) => Type::RefSlot(i),
+            Expression::Resolve(i, _) | Expression::Field(i, _, None) => Type::Slot(i),
+            Expression::ReadAt(r) => match self.types[r] {
+                Type::RefSlot(i) => Type::Ref(i),
+                _ => Type::U32,
+            },
+            Expression::IsNull(_) | Expression::SameRef(_, _) => Type::Bool,
             Expression::SameAt(..)
             | Expression::SameSlot(..)
             | Expression::Less(..)
@@ -697,6 +780,13 @@ impl Builder<'_> {
             }
             bindings.push(match kind {
                 Argument::Cell => Binding::Cell(self.cell(&args)?),
+                Argument::Arena(len, links) => {
+                    let id = name(&args)?;
+                    match self.resolve(&id)? {
+                        actual @ Binding::Arena(_, n, d) if n == len && d == links => actual,
+                        _ => return Err(Error::new(id.span(), "expected arena of matching shape")),
+                    }
+                }
                 Argument::Array(len) => {
                     let id = name(&args)?;
                     match self.resolve(&id)? {
@@ -756,12 +846,9 @@ impl Builder<'_> {
         self.types.push(Type::U32);
         self.types
             .extend(helper.registers().iter().map(|&ty| match ty {
-                Type::Slot(i) => {
-                    let Binding::Array(actual, _) = bindings[i] else {
-                        unreachable!()
-                    };
-                    Type::Slot(actual)
-                }
+                Type::Slot(i) => Type::Slot(bindings[i].region()),
+                Type::Ref(i) => Type::Ref(bindings[i].region()),
+                Type::RefSlot(i) => Type::RefSlot(bindings[i].region()),
                 _ => ty,
             }));
         Ok(Value::Register(dst))
@@ -784,7 +871,37 @@ impl Builder<'_> {
             return Ok(value);
         }
         let id = name(input)?;
-        if id == "read" || id == "same_slot" {
+        if matches!(
+            id.to_string().as_str(),
+            "node" | "null" | "same_ref" | "is_null"
+        ) {
+            let args;
+            parenthesized!(args in input);
+            let expr = if id == "node" || id == "null" {
+                let arg = name(&args)?;
+                let Binding::Arena(i, _, _) = self.resolve(&arg)? else {
+                    return Err(Error::new(arg.span(), "expected arena argument"));
+                };
+                if id == "null" {
+                    Expression::Null(i)
+                } else {
+                    args.parse::<Token![,]>()?;
+                    Expression::Node(i, self.expression(&args)?)
+                }
+            } else {
+                let r = self.expression(&args)?;
+                if id == "is_null" {
+                    Expression::IsNull(r)
+                } else {
+                    args.parse::<Token![,]>()?;
+                    Expression::SameRef(r, self.expression(&args)?)
+                }
+            };
+            if !args.is_empty() {
+                return Err(args.error("unexpected argument"));
+            }
+            self.assign(id.span(), expr)
+        } else if id == "read" || id == "same_slot" {
             let args;
             parenthesized!(args in input);
             let a = self.location(&args)?;
@@ -862,10 +979,7 @@ fn can_return(helper: &VerifiedProgram) -> bool {
 // Remap already verified argument positions, relative PCs and SSA indices.
 // Actuals have been evaluated once, in declaration order.
 fn substitute(op: Instruction, args: &[Binding], pc: usize, reg: usize) -> Instruction {
-    let cell = |i: usize| match args[i] {
-        Binding::Cell(slot) | Binding::Array(slot, _) => slot,
-        _ => unreachable!(),
-    };
+    let cell = |i: usize| args[i].region();
     let loc = |v| match v {
         Location::Cell(i) => Location::Cell(cell(i)),
         Location::Slot(r) => Location::Slot(reg + r),
@@ -884,6 +998,12 @@ fn substitute(op: Instruction, args: &[Binding], pc: usize, reg: usize) -> Instr
         Let(i, expr) => Let(
             reg + i,
             match expr {
+                Null(i) => Null(cell(i)),
+                Node(i, v) => Node(cell(i), val(v)),
+                Root(i) => Root(cell(i)),
+                Field(i, r, j) => Field(cell(i), val(r), j),
+                SameRef(a, b) => SameRef(val(a), val(b)),
+                IsNull(v) => IsNull(val(v)),
                 Read(i) => Read(cell(i)),
                 Resolve(i, index) => Resolve(cell(i), val(index)),
                 ReadAt(r) => ReadAt(reg + r),

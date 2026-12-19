@@ -458,3 +458,6 @@ fn update_before_the_final_iteration() {
     final_iteration::<ModelTl2<Recorder>>(false);
     final_iteration::<ModelNorec<Recorder>>(false);
 }
+
+#[path = "opacity/arena_races.rs"]
+mod arena_races;

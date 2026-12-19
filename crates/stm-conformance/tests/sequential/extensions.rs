@@ -292,3 +292,6 @@ fn c09_overlapping_arrays_and_indirect_copy() {
 
 #[path = "loops.rs"]
 mod loop_cases;
+
+#[path = "nodes.rs"]
+mod node_cases;

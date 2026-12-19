@@ -57,6 +57,12 @@ impl VerifiedProgram {
             match arg {
                 Argument::Cell => hash.byte(0),
                 Argument::Scalar => hash.byte(1),
+                Argument::Arena(len, links) => {
+                    hash.byte(3);
+                    for byte in len.to_le_bytes().into_iter().chain(links.to_le_bytes()) {
+                        hash.byte(byte);
+                    }
+                }
                 Argument::Array(len) => {
                     hash.byte(2);
                     for byte in len.to_le_bytes() {
@@ -72,6 +78,30 @@ impl VerifiedProgram {
                     Expression::Copy(v) => {
                         hash.byte(0);
                         hash.value(v);
+                    }
+                    Expression::Null(i) => {
+                        hash.byte(27);
+                        hash.byte(i as u8);
+                    }
+                    Expression::Node(i, v) => {
+                        hash.byte(28);
+                        hash.byte(i as u8);
+                        hash.value(v);
+                    }
+                    Expression::IsNull(v) => {
+                        hash.byte(29);
+                        hash.value(v);
+                    }
+                    Expression::SameRef(a, b) => hash.pair(30, a, b),
+                    Expression::Root(i) => {
+                        hash.byte(31);
+                        hash.byte(i as u8);
+                    }
+                    Expression::Field(i, r, link) => {
+                        hash.byte(32);
+                        hash.byte(i as u8);
+                        hash.value(r);
+                        hash.byte(link.map_or(0, |j| j as u8 + 1));
                     }
                     Expression::Resolve(i, v) => {
                         hash.byte(23);

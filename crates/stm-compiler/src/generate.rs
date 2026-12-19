@@ -56,6 +56,11 @@ fn emit(Module { name, transactions }: &Module, runtime: TokenStream) -> TokenSt
                 slot: #usize,
             }
 
+            pub struct TArena<'s,B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32> {
+                owner: &'s Stm<B,{N}>,
+                slot:#usize,
+            }
+
             pub struct Context<B: #runtime::Backend, const R: #usize, const W: #usize> {
                 scratch: B::Scratch<{ R }, { W }>,
             }
@@ -79,6 +84,20 @@ fn emit(Module { name, transactions }: &Module, runtime: TokenStream) -> TokenSt
                         return #result::Err(#runtime::Error::OutOfBounds);
                     }
                     #result::Ok(TArray { owner:self, slot:base })
+                }
+
+                pub fn arena<const L:#u32,const D:#u32>(&self,base:#usize)
+                    -> #result<TArena<'_,B,{N},{L},{D}>,#runtime::Error>
+                {
+                    let invalid=#runtime::Error::OutOfBounds;
+                    if L==0 || (D!=1 && D!=2) {return #result::Err(invalid);}
+                    let len=<#usize as #runtime::__core::convert::TryFrom<#u32>>::try_from(L)
+                        .map_err(|_|invalid)?;
+                    let stride=<#usize as #runtime::__core::convert::TryFrom<#u32>>::try_from(D)
+                        .map_err(|_|invalid)?.checked_add(1).ok_or(invalid)?;
+                    let size=len.checked_mul(stride).ok_or(invalid)?.checked_add(1).ok_or(invalid)?;
+                    if base.checked_add(size).ok_or(invalid)? > N {return #result::Err(invalid);}
+                    #result::Ok(TArena{owner:self,slot:base})
                 }
 
                 pub fn into_values(self) -> [#u32; N] {
@@ -127,9 +146,11 @@ fn transaction(program: &VerifiedProgram) -> TokenStream {
     for (i, kind) in program.arguments().iter().enumerate() {
         let arg = argument(i);
         match kind {
-            Argument::Cell | Argument::Array(_) => {
+            Argument::Cell | Argument::Array(_) | Argument::Arena(..) => {
                 fields.extend(quote!(#arg: primitive::usize,));
-                if let Argument::Array(len) = kind {
+                if let Argument::Arena(len, links) = kind {
+                    params.extend(quote!(#arg: super::TArena<'s,B,{N},#len,#links>,));
+                } else if let Argument::Array(len) = kind {
                     params.extend(quote!(#arg: super::TArray<'s,B,{N},#len>,));
                 } else {
                     params.extend(quote!(#arg: super::TVar<'s, B, { N }>,));
@@ -245,6 +266,47 @@ fn location(loc: Location) -> TokenStream {
 fn expression(program: &VerifiedProgram, expr: Expression) -> TokenStream {
     match expr {
         Expression::Copy(v) => value(v),
+        Expression::Null(_) => quote!(0u32),
+        Expression::Node(i, index) => {
+            let Argument::Arena(len, _) = program.arguments()[i] else {
+                unreachable!()
+            };
+            let index = value(index);
+            quote!({
+                let index=#index;
+                if index>=#len {return Err(Fault::OutOfBounds);}
+                index.checked_add(1).ok_or(Fault::OutOfBounds)?
+            })
+        }
+        Expression::IsNull(v) => {
+            let v = value(v);
+            quote!(#v == 0)
+        }
+        Expression::SameRef(a, b) => {
+            let (a, b) = (value(a), value(b));
+            quote!(#a == #b)
+        }
+        Expression::Root(i) => {
+            let arg = argument(i);
+            quote!(self.#arg)
+        }
+        Expression::Field(i, r, link) => {
+            let Argument::Arena(_, links) = program.arguments()[i] else {
+                unreachable!()
+            };
+            let arg = argument(i);
+            let r = value(r);
+            let stride = 1 + links as usize;
+            let field = link.map_or(1, |j| 2 + j as usize);
+            quote!({
+                let index=#r.checked_sub(1).ok_or(Fault::OutOfBounds)?;
+                let offset=<primitive::usize as TryFrom<primitive::u32>>::try_from(index)
+                    .map_err(|_|Fault::OutOfBounds)?
+                    .checked_mul(#stride).ok_or(Fault::OutOfBounds)?
+                    .checked_add(#field).ok_or(Fault::OutOfBounds)?;
+                self.#arg.checked_add(offset).ok_or(Fault::OutOfBounds)?
+            })
+        }
         Expression::Resolve(i, index) => {
             let Argument::Array(len) = program.arguments()[i] else {
                 unreachable!()
@@ -261,7 +323,18 @@ fn expression(program: &VerifiedProgram, expr: Expression) -> TokenStream {
         }
         Expression::ReadAt(r) => {
             let reg = register(r);
-            quote!(Attempt::read(_tx,#reg)?)
+            if let Type::RefSlot(i) = program.registers()[r] {
+                let Argument::Arena(len, _) = program.arguments()[i] else {
+                    unreachable!()
+                };
+                quote!({
+                    let code=Attempt::read(_tx,#reg)?;
+                    if code>#len {return Err(Fault::OutOfBounds);}
+                    code
+                })
+            } else {
+                quote!(Attempt::read(_tx,#reg)?)
+            }
         }
         Expression::SameAt(a, b) => {
             let (a, b) = (location(a), location(b));
@@ -345,9 +418,9 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             Instruction::Let(dst, expr) => {
                 let reg = register(dst);
                 let ty = match program.registers()[dst] {
-                    Type::Slot(_) => quote!(primitive::usize),
+                    Type::Slot(_) | Type::RefSlot(_) => quote!(primitive::usize),
                     Type::Bool => quote!(primitive::bool),
-                    Type::U32 => quote!(primitive::u32),
+                    Type::U32 | Type::Ref(_) => quote!(primitive::u32),
                 };
                 let expr = expression(program, expr);
                 code.extend(quote!(let #reg: #ty = #expr;));

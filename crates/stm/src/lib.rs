@@ -14,7 +14,7 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Compile a module of bounded transactions and its typed store API.
 ///
 /// A `pub mod` contains one or more `pub transaction` definitions taking
-/// `Var` and `Array<L>` handles and `u32` scalars and returning `u32`.
+/// `Var`, `Array<L>` and `Arena<L, D>` handles and `u32` scalars and returning `u32`.
 /// The DSL supports immutable
 /// `let` bindings, `if` without `else`, `return` or a final expression, checked
 /// `+`, `-`, `*`, `/`, `%`, shifts, bitwise `&`, `^`, `|`, unary `!` (also on
@@ -36,6 +36,17 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// A single `let mut` immediately before the loop may carry a value across
 /// iterations. Assign it once at the end of the body. After the loop it
 /// becomes immutable. Nested loops, including those in helpers, are rejected.
+///
+/// An arena created by `db.arena::<L, D>(base)` has a root followed by
+/// `L` nodes. Each node holds a value and `D` links (one or two). Use
+/// `a.root`, `a[p].value` and `a[p].link[0]` as locations. Link indices
+/// must be literals. References from `node(a, i)` (zero-based), `null(a)`
+/// and reads of the root or links are local to the attempt and the arena
+/// argument. Compare them with `is_null(p)` or `same_ref(p, q)`. The stored
+/// encoding is zero for null and one plus the index otherwise. Invalid
+/// codes, invalid indices and null dereferences give [`Error::OutOfBounds`].
+/// Detaching a node leaves it allocated. Keep aliases consistent with the
+/// layout, since ordinary handles may also write arena cells.
 ///
 /// Private `fn` definitions use the same argument and result types. Calls
 /// evaluate arguments once from left to right and inline the helper body.

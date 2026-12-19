@@ -310,3 +310,95 @@ fn g01_slots_require_array_provenance_and_cannot_escape() {
         Error::InvalidArgument
     );
 }
+
+#[test]
+fn g01_arena_slots_and_references_cannot_be_forged_or_converted() {
+    use stm_ir::{Argument::Arena, Location};
+    for shape in [Arena(0, 1), Arena(1, 0), Arena(1, 3), Arena(1, u32::MAX)] {
+        assert_eq!(
+            Program {
+                arguments: vec![shape],
+                instructions: vec![Retry]
+            }
+            .verify()
+            .unwrap_err()
+            .reason,
+            Error::InvalidArgument
+        );
+    }
+    let verify = |instructions| {
+        Program {
+            arguments: vec![Arena(2, 1), Arena(2, 1), Cell],
+            instructions,
+        }
+        .verify()
+    };
+    let r = Register(0);
+    let prefix = [
+        Let(0, Null(0)),
+        Let(1, Root(1)),
+        Let(2, ReadAt(1)),
+        Let(3, Field(0, r, None)),
+    ];
+    for op in [
+        Return(r),
+        Abort(r),
+        Check(r),
+        Write(2, r),
+        WriteAt(1, ZERO),
+        WriteAt(1, r),
+        WriteAt(3, r),
+        Let(4, Copy(Register(1))),
+        Let(4, Not(r)),
+        Let(4, SameRef(r, Register(2))),
+        Let(4, IsNull(ZERO)),
+        Let(4, Equal(r, r)),
+        Let(4, CheckedAdd(r, ZERO)),
+        Let(4, Node(0, r)),
+        Let(4, Field(0, ZERO, None)),
+        Let(4, Field(1, r, Some(0))),
+        Let(4, ReadAt(0)),
+        Let(4, SameAt(Location::Slot(1), Location::Slot(3))),
+    ] {
+        let mut code = prefix.to_vec();
+        code.extend([op, Retry]);
+        assert_eq!(
+            verify(code).unwrap_err().reason,
+            Error::TypeMismatch,
+            "{op:?}"
+        );
+    }
+    for expr in [
+        Root(2),
+        Null(2),
+        Node(usize::MAX, ZERO),
+        Field(0, r, Some(1)),
+        Field(1, Register(2), Some(u32::MAX)),
+        Resolve(0, ZERO),
+    ] {
+        let mut code = prefix.to_vec();
+        code.extend([Let(4, expr), Retry]);
+        assert_eq!(verify(code).unwrap_err().reason, Error::InvalidArgument);
+    }
+    let p = verify(
+        prefix
+            .into_iter()
+            .chain([
+                Let(4, Copy(Register(2))),
+                WriteAt(1, Register(4)),
+                Return(ZERO),
+            ])
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(
+        p.registers(),
+        &[
+            Type::Ref(0),
+            Type::RefSlot(1),
+            Type::Ref(1),
+            Type::Slot(0),
+            Type::Ref(1)
+        ]
+    );
+}

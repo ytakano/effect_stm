@@ -11,6 +11,7 @@ use stm_spi::Fault;
 pub enum Input {
     Slot(usize),
     Array(usize),
+    Arena(usize),
     Scalar(u32),
 }
 
@@ -48,6 +49,7 @@ pub fn run(
         pair,
         (Input::Slot(_), Argument::Cell)
             | (Input::Array(_), Argument::Array(_))
+            | (Input::Arena(_), Argument::Arena(..))
             | (Input::Scalar(_), Argument::Scalar)
     )));
 
@@ -87,6 +89,10 @@ fn evaluate(
         Input::Slot(s) => s,
         _ => unreachable!("verified cell argument"),
     };
+    let arena = |i: usize| match (inputs[i], program.arguments()[i]) {
+        (Input::Arena(base), Argument::Arena(len, links)) => (base, len, links),
+        _ => unreachable!("verified arena argument"),
+    };
     // Verified booleans occupy their own registers and are encoded as 0/1.
     let mut registers = vec![0; program.registers().len()];
     let mut slots = vec![0usize; program.registers().len()];
@@ -105,6 +111,17 @@ fn evaluate(
         let instruction = program.instructions()[pc];
         pc += 1;
         match instruction {
+            Instruction::Let(dst, Expression::Root(i)) => slots[dst] = arena(i).0,
+            Instruction::Let(dst, Expression::Field(i, r, link)) => {
+                let (base, _, links) = arena(i);
+                let code = value(r);
+                if code == 0 {
+                    return Err(Fault::OutOfBounds);
+                }
+                let first = base as u128 + 1 + u128::from(code - 1) * (1 + u128::from(links));
+                let field = link.map_or(0, |j| 1 + u128::from(j));
+                slots[dst] = usize::try_from(first + field).map_err(|_| Fault::OutOfBounds)?;
+            }
             Instruction::Let(dst, Expression::Resolve(i, index)) => {
                 let (Input::Array(base), Argument::Array(len)) =
                     (inputs[i], program.arguments()[i])
@@ -122,8 +139,28 @@ fn evaluate(
                 registers[dst] = match expr {
                     Expression::Copy(v) => value(v),
                     Expression::Read(i) => store.read(slot(i))?,
-                    Expression::Resolve(..) => unreachable!(),
-                    Expression::ReadAt(r) => store.read(slots[r])?,
+                    Expression::Resolve(..) | Expression::Root(_) | Expression::Field(..) => {
+                        unreachable!()
+                    }
+                    Expression::Null(_) => 0,
+                    Expression::Node(i, index) => {
+                        let code = u64::from(value(index)) + 1;
+                        if code > u64::from(arena(i).1) {
+                            return Err(Fault::OutOfBounds);
+                        }
+                        code as u32
+                    }
+                    Expression::SameRef(a, b) => u32::from(value(a) == value(b)),
+                    Expression::IsNull(r) => u32::from(value(r) == 0),
+                    Expression::ReadAt(r) => {
+                        let data = store.read(slots[r])?;
+                        if let stm_ir::Type::Ref(i) = program.registers()[dst]
+                            && data > arena(i).1
+                        {
+                            return Err(Fault::OutOfBounds);
+                        }
+                        data
+                    }
                     Expression::SameAt(a, b) => {
                         let location = |loc| match loc {
                             Location::Cell(i) => slot(i),
@@ -135,7 +172,9 @@ fn evaluate(
                     Expression::Less(a, b) => u32::from(value(a) < value(b)),
                     Expression::Equal(a, b) => u32::from(value(a) == value(b)),
                     Expression::Not(v) => match program.registers()[dst] {
-                        stm_ir::Type::Slot(_) => unreachable!(),
+                        stm_ir::Type::Slot(_) | stm_ir::Type::RefSlot(_) | stm_ir::Type::Ref(_) => {
+                            unreachable!()
+                        }
                         stm_ir::Type::Bool => u32::from(value(v) == 0),
                         stm_ir::Type::U32 => !value(v),
                     },

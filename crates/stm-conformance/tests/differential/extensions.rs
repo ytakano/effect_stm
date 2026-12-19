@@ -557,3 +557,6 @@ fn g03_recompute_index_after_a_conflict() {
 
 #[path = "loops.rs"]
 mod loop_cases;
+
+#[path = "nodes.rs"]
+mod node_cases;

@@ -818,3 +818,113 @@ fn inlining_keeps_iteration_diagnostics_across_helper_boundaries() {
         "too many instructions (limit 256) in iteration 32"
     );
 }
+
+#[test]
+fn g01_arena_shape_and_reference_domains() {
+    for shape in ["0,1", "1,0", "1,3", "1,n", "n,1", "4294967296,1", "1,1+1"] {
+        assert!(transaction(&format!("a:Arena<{shape}>"), "0").is_err());
+    }
+    for body in [
+        "null(a)",
+        "node(a,0)",
+        "read(a.root)",
+        "read(a[node(a,0)].link[0])",
+        "read(a[0].value)",
+        "read(a[null(b)].value)",
+        "read(a[null(a)].link[n])",
+        "read(a[null(a)].link[1])",
+        "read(a[null(a)].link[0+0])",
+        "read(a[n].root)",
+        "write(a.root,0);0",
+        "write(a.root,null(b));0",
+        "write(a[null(a)].link[0],node(b,0));0",
+        "write(a[null(a)].value,null(a));0",
+        "check(same_ref(null(a),null(b)));0",
+        "check(same_slot(a.root,b.root));0",
+        "check(same_slot(a.root,a[null(a)].value));0",
+        "check(is_null(n));0",
+        "check(null(a)==null(a));0",
+        "!node(a,0)",
+        "node(a,1)+1",
+        "abort(null(a));",
+        "let mut p=null(a);for i in 0..1{p=null(b);}0",
+        "let mut p=null(a);for i in 0..1{p=n;}0",
+        "node(n,0)",
+        "read(a[null(a)].next)",
+    ] {
+        assert!(
+            transaction("a:Arena<3,1>,b:Arena<3,1>,n:u32", body).is_err(),
+            "{body}"
+        );
+    }
+    assert!(transaction("r:Ref<a>", "0").is_err());
+    assert!(
+        transaction(
+            "a:Arena<1,1>",
+            "let p=null(a); let q=p;check(same_ref(q,null(a)));write(a.root,p);0"
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn arena_helpers_preserve_shape_provenance_effects_and_hash() {
+    let source = "pub mod m {
+        fn set(a:Arena<3,2>,i:u32)->u32{
+            let p=node(a,i);
+            write(a.root,p);
+            write(a[p].link[1],null(a));
+            check(same_ref(read(a.root),p));
+            read(a[p].value)
+        }
+        pub transaction t(i:u32,b:Arena<3,2>)->u32{set(b,i)}
+    }";
+    let module = compile(source.parse().unwrap()).unwrap();
+    let p = &module.transactions[0].program;
+    assert_eq!((p.effects().reads, p.effects().writes), (2, 2));
+    assert_eq!(
+        (p.effects().read_bound(), p.effects().write_bound()),
+        (2, 2)
+    );
+    assert!(p.registers().contains(&stm_ir::Type::Ref(1)));
+    assert!(p.registers().contains(&stm_ir::Type::RefSlot(1)));
+    assert!(p.registers().contains(&stm_ir::Type::Slot(1)));
+    for ty in ["Arena<3,1>", "Arena<2,2>", "Array<3>", "Var"] {
+        assert!(
+            compile(
+                source
+                    .replace("b:Arena<3,2>", &format!("b:{ty}"))
+                    .parse()
+                    .unwrap()
+            )
+            .is_err()
+        );
+    }
+    let hash = |len: u32, links, region, j| {
+        transaction(
+            &format!("a:Arena<{len},{links}>,b:Arena<{len},{links}>"),
+            &format!("let r=node({region},0); write({region}[r].link[{j}],null({region}));0"),
+        )
+        .unwrap()
+        .program_hash()
+    };
+    let base = hash(3, 2, "a", 0);
+    for other in [
+        hash(3, 2, "a", 1),
+        hash(3, 2, "b", 0),
+        hash(3, 1, "a", 0),
+        hash(259, 2, "a", 0),
+        hash(u32::MAX, 2, "a", 0),
+    ] {
+        assert_ne!(base, other);
+    }
+    let p = transaction(
+        "a:Arena<1,1>",
+        "for i in 0..4 {write(a.root,read(a.root));}0",
+    )
+    .unwrap();
+    assert_eq!(
+        (p.effects().read_bound(), p.effects().write_bound()),
+        (3, 3)
+    );
+}

@@ -12,6 +12,7 @@ pub const MAX_SCALARS: usize = 16;
 pub enum Argument {
     Cell,
     Array(u32),
+    Arena(u32, u32),
     Scalar,
 }
 
@@ -19,7 +20,11 @@ pub enum Argument {
 pub enum Type {
     U32,
     Bool,
-    /// Absolute slot resolved from the given array argument.
+    /// Relative reference encoded as null or a one-based index.
+    Ref(usize),
+    /// Absolute slot of a root or link storing a reference to this argument.
+    RefSlot(usize),
+    /// Absolute slot storing a scalar in this argument.
     Slot(usize),
 }
 
@@ -42,6 +47,13 @@ pub enum Expression {
     Copy(Value),
     Read(usize),
     Resolve(usize, Value),
+    Null(usize),
+    Node(usize, Value),
+    IsNull(Value),
+    SameRef(Value, Value),
+    Root(usize),
+    /// Resolve a value (None) or a literal link (Some) through a checked reference.
+    Field(usize, Value, Option<u32>),
     ReadAt(usize),
     SameAt(Location, Location),
     SameSlot(usize, usize),
@@ -195,7 +207,10 @@ impl Program {
         let mut scalars = 0;
         for argument in &self.arguments {
             match argument {
-                Argument::Array(0) => return Err(fail(Error::InvalidArgument)),
+                Argument::Arena(1.., 1 | 2) => cells += 1,
+                Argument::Arena(..) | Argument::Array(0) => {
+                    return Err(fail(Error::InvalidArgument));
+                }
                 Argument::Cell | Argument::Array(_) => cells += 1,
                 Argument::Scalar => scalars += 1,
             }
@@ -262,13 +277,18 @@ impl Program {
                     Err(at(Error::TypeMismatch))
                 }
             };
+            let arena = |i: usize| match self.arguments.get(i) {
+                Some(Argument::Arena(_, links)) => Ok(*links),
+                _ => Err(at(Error::InvalidArgument)),
+            };
             let slot_origin = |reg| match ty(Value::Register(reg))? {
-                Type::Slot(i) => Ok(i),
+                Type::Slot(i) => Ok((i, Type::U32)),
+                Type::RefSlot(i) => Ok((i, Type::Ref(i))),
                 _ => Err(at(Error::TypeMismatch)),
             };
             let location = |loc| match loc {
-                Location::Cell(i) => argument(i, Argument::Cell),
-                Location::Slot(reg) => slot_origin(reg).map(|_| ()),
+                Location::Cell(i) => argument(i, Argument::Cell).map(|_| Type::U32),
+                Location::Slot(reg) => slot_origin(reg).map(|(_, stored)| stored),
             };
             match instruction {
                 Instruction::Let(dst, expr) => {
@@ -279,8 +299,42 @@ impl Program {
                         return Err(at(Error::InvalidRegister));
                     }
                     let result = match expr {
+                        Expression::Null(i) | Expression::Node(i, _) => {
+                            arena(i)?;
+                            if let Expression::Node(_, index) = expr {
+                                expect(index, Type::U32)?;
+                            }
+                            Type::Ref(i)
+                        }
+                        Expression::IsNull(v) | Expression::SameRef(v, _) => {
+                            let Type::Ref(i) = ty(v)? else {
+                                return Err(at(Error::TypeMismatch));
+                            };
+                            if let Expression::SameRef(_, other) = expr {
+                                expect(other, Type::Ref(i))?;
+                            }
+                            Type::Bool
+                        }
+                        Expression::Root(i) => {
+                            arena(i)?;
+                            Type::RefSlot(i)
+                        }
+                        Expression::Field(i, r, link) => {
+                            let links = arena(i)?;
+                            expect(r, Type::Ref(i))?;
+                            match link {
+                                Some(j) if j >= links => return Err(at(Error::InvalidArgument)),
+                                Some(_) => Type::RefSlot(i),
+                                None => Type::Slot(i),
+                            }
+                        }
                         Expression::Copy(v) | Expression::Not(v) => match ty(v)? {
-                            Type::Slot(_) => return Err(at(Error::TypeMismatch)),
+                            Type::Ref(_) if matches!(expr, Expression::Not(_)) => {
+                                return Err(at(Error::TypeMismatch));
+                            }
+                            Type::Slot(_) | Type::RefSlot(_) => {
+                                return Err(at(Error::TypeMismatch));
+                            }
                             t => t,
                         },
                         Expression::Resolve(i, index) => {
@@ -291,14 +345,15 @@ impl Program {
                             Type::Slot(i)
                         }
                         Expression::ReadAt(reg) => {
-                            let i = slot_origin(reg)?;
+                            let (i, stored) = slot_origin(reg)?;
                             reads[i] += 1;
                             effects.reads |= 1 << i;
-                            Type::U32
+                            stored
                         }
                         Expression::SameAt(a, b) => {
-                            location(a)?;
-                            location(b)?;
+                            if location(a)? != location(b)? {
+                                return Err(at(Error::TypeMismatch));
+                            }
                             Type::Bool
                         }
                         Expression::Read(i) => {
@@ -335,8 +390,8 @@ impl Program {
                     path.initialized |= 1 << dst;
                 }
                 Instruction::WriteAt(reg, v) => {
-                    let i = slot_origin(reg)?;
-                    expect(v, Type::U32)?;
+                    let (i, stored) = slot_origin(reg)?;
+                    expect(v, stored)?;
                     writes[i] += 1;
                     effects.writes |= 1 << i;
                 }
@@ -408,10 +463,15 @@ impl Program {
             return Err(fail(Error::MissingExit));
         }
         for (i, arg) in self.arguments.iter().enumerate() {
-            if let Argument::Array(len) = *arg {
-                effects.extra_reads += reads[i].min(len).saturating_sub(1);
-                effects.extra_writes += writes[i].min(len).saturating_sub(1);
-            }
+            let size = match *arg {
+                Argument::Array(len) => u64::from(len),
+                Argument::Arena(len, links) => 1 + u64::from(len) * (1 + u64::from(links)),
+                _ => continue,
+            };
+            // The capped counts cannot exceed the verified instruction count.
+            let extra = |n: u32| u64::from(n).min(size).saturating_sub(1) as u32;
+            effects.extra_reads += extra(reads[i]);
+            effects.extra_writes += extra(writes[i]);
         }
         Ok(VerifiedProgram {
             program: self,

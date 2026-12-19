@@ -83,13 +83,20 @@ impl Scenario<1> for Flip {
     }
 }
 
+#[path = "nodes.rs"]
+mod nodes;
+
 pub(super) fn check<B: Backend>() {
+    exhaust::<B, _>("nodes-", nodes::CASES);
     exhaust::<B, _>("bits-", &[Flip]);
     exhaust::<B, _>("ring-", QUEUES);
     exhaust::<B, _>("loops-", &[SumFill]);
 }
 
 pub(super) fn replay<B: Backend>(name: &str, choices: &str) {
+    if let Some(&case) = nodes::CASES.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
     if let Some(&q) = QUEUES.iter().find(|q| q.name() == name) {
         return replay_one::<B, _>(q, choices);
     }

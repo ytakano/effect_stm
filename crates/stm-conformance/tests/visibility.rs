@@ -184,6 +184,12 @@ fn public_call_compiles_but_internal_state_and_live_borrows_are_protected() {
         pub transaction u32() -> u32 {{ 3 }}
         fn pick(a:Array<2>, i:u32) -> u32 {{ read(a[i]) }}
         pub transaction lookup(a:Array<2>, i:u32) -> u32 {{ pick(a,i) }}
+        pub transaction arena_value(a:Arena<2,1>) -> u32 {{
+            let p = node(a,0);
+            write(a.root,p);
+            check(same_ref(read(a.root),p));
+            read(a[p].value)
+        }}
         pub transaction operators(n: u32) -> u32 {{
             check(!(n < 1));
             !n * 2 / 3 % 4 << 5 >> 6 & 7 ^ 8 | 9
@@ -202,6 +208,30 @@ fn main() {{}}
     );
     package.check_source("names_and_depth", &nested, None);
     for (name, body, code, reason) in [
+        (
+            "arena_shape",
+            "let _=root::arena_value::bind(db, db.arena::<2,2>(0)?);",
+            "E0308",
+            "expected `1`, found `2`",
+        ),
+        (
+            "arena_length",
+            "let _=root::arena_value::bind(db, db.arena::<1,1>(0)?);",
+            "E0308",
+            "expected `2`, found `1`",
+        ),
+        (
+            "arena_base",
+            "let _=db.arena::<1,1>(0)?.slot;",
+            "E0616",
+            "`slot`",
+        ),
+        (
+            "arena_owner",
+            "let _=db.arena::<1,1>(0)?.owner;",
+            "E0616",
+            "`owner`",
+        ),
         (
             "array_length",
             "let _ = root::lookup::bind(db, db.array::<1>(0)?, 0);",
@@ -245,6 +275,41 @@ fn main() {}"#,
     );
 
     for (case, signature, body, location, message) in [
+        (
+            "arena_reserved",
+            "TArena()",
+            "0",
+            ":3:25:",
+            "duplicate or reserved definition name",
+        ),
+        (
+            "arena_shape_invalid",
+            "f(a:Arena<3,3>)",
+            "0",
+            ":3:37:",
+            "expected 1 or 2 links",
+        ),
+        (
+            "arena_foreign_ref",
+            "f(a:Arena<3,1>,b:Arena<3,1>)",
+            "write(a.root,null(b)); 0",
+            ":4:13:",
+            "TypeMismatch",
+        ),
+        (
+            "arena_integer",
+            "f(a:Arena<3,1>)",
+            "read(a[0].value)",
+            ":4:19:",
+            "TypeMismatch",
+        ),
+        (
+            "arena_bad_link",
+            "f(a:Arena<3,1>)",
+            "read(a[node(a,0)].link[1])",
+            ":4:36:",
+            "link index outside arena shape",
+        ),
         (
             "loop_bound",
             "f()",
