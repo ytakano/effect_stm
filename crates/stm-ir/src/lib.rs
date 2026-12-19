@@ -48,6 +48,14 @@ pub enum Instruction {
         condition: Value,
         end: usize,
     },
+    /// Evaluate a helper. Return initializes dst and resumes at end.
+    Inline {
+        dst: usize,
+        end: usize,
+    },
+    /// A false condition terminates the attempt with WouldBlock.
+    Check(Value),
+    /// Return from the innermost helper or from the transaction.
     Return(Value),
     Abort(Value),
     Retry,
@@ -182,6 +190,9 @@ impl Program {
         let mut entries = vec![None; len + 1];
         entries[0] = Some(Path::default());
         let mut ends = vec![len];
+        // Each frame records the continuation and the initialized caller
+        // registers visible there, including the result but no helper locals.
+        let mut frames: Vec<(usize, u64)> = Vec::new();
         // Forward edges make instruction order a topological order. Every instruction
         // must be reachable, so accumulating effects here gives the union over paths.
         for (pc, &instruction) in self.instructions.iter().enumerate() {
@@ -191,6 +202,9 @@ impl Program {
             };
             while ends.last() == Some(&pc) {
                 ends.pop();
+            }
+            if frames.last().is_some_and(|&(end, _)| end == pc) {
+                frames.pop();
             }
             let mut path = entries[pc].ok_or_else(|| at(Error::Unreachable))?;
             path.length += 1;
@@ -259,9 +273,35 @@ impl Program {
                     expect(v, Type::U32)?;
                     effects.writes |= 1 << i;
                 }
+                Instruction::Check(condition) => {
+                    expect(condition, Type::Bool)?;
+                    effects.may_block = true;
+                }
+                Instruction::Inline { dst, end } => {
+                    if registers.len() == MAX_REGISTERS {
+                        return Err(at(Error::TooManyRegisters));
+                    }
+                    if dst != registers.len() {
+                        return Err(at(Error::InvalidRegister));
+                    }
+                    if end <= pc + 1
+                        || end >= len
+                        || Some(&end) > ends.last()
+                        || frames.last().is_some_and(|&(exit, _)| end == exit)
+                    {
+                        return Err(at(Error::InvalidBranch));
+                    }
+                    registers.push(Type::U32);
+                    ends.push(end);
+                    frames.push((end, path.initialized | (1 << dst)));
+                }
                 Instruction::If { condition, end } => {
                     expect(condition, Type::Bool)?;
-                    if end <= pc + 1 || end >= len || Some(&end) > ends.last() {
+                    if end <= pc + 1
+                        || end >= len
+                        || Some(&end) > ends.last()
+                        || frames.last().is_some_and(|&(exit, _)| end == exit)
+                    {
                         return Err(at(Error::InvalidBranch));
                     }
                     ends.push(end);
@@ -269,7 +309,14 @@ impl Program {
                 }
                 Instruction::Return(_) | Instruction::Abort(_) | Instruction::Retry => {
                     match instruction {
-                        Instruction::Return(v) => expect(v, Type::U32)?,
+                        Instruction::Return(v) => {
+                            expect(v, Type::U32)?;
+                            if let Some(&(end, initialized)) = frames.last() {
+                                path.initialized = initialized;
+                                merge(&mut entries[end], path);
+                                continue;
+                            }
+                        }
                         Instruction::Abort(v) => {
                             expect(v, Type::U32)?;
                             effects.may_abort = true;
@@ -279,6 +326,9 @@ impl Program {
                     longest_path = longest_path.max(path.length);
                     continue;
                 }
+            }
+            if frames.last().is_some_and(|&(end, _)| end == pc + 1) {
+                return Err(at(Error::MissingExit));
             }
             merge(&mut entries[pc + 1], path);
         }

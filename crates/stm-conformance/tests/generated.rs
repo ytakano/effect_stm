@@ -200,3 +200,120 @@ fn long_bind_preserves_positional_arguments() -> Result<(), Error> {
     assert_eq!(db.into_values(), [23, 5, 17]);
     Ok(())
 }
+
+stm_module! {
+    pub mod helpers {
+        pub transaction observe(cell:Var) -> u32 { read(cell) }
+        pub transaction run(cell:Var, n:u32) -> u32 {
+            let x = outer(cell, n);
+            if n == 0 { save(cell, x); }
+            x + 1
+        }
+
+        pub transaction fail_after_write(cell:Var, n:u32) -> u32 {
+            if n == 0 { return stop(cell); }
+            save(cell, n);
+            wait();
+        }
+
+        fn stop(cell:Var) -> u32 {
+            save(cell, 7);
+            fail()
+        }
+        fn fail() -> u32 { abort(7); }
+        fn wait() -> u32 { retry(); }
+
+        pub transaction ordered(cell:Var) -> u32 {
+            first(save(cell, 2), save(cell, 3))
+        }
+        fn first(a:u32,b:u32) -> u32 { a }
+
+        fn outer(c:Var, v:u32) -> u32 {
+            let x = save(c, v);
+            if (x < 2) { return (x + 10); }
+            check(x < 4);
+            read(c)
+        }
+
+        fn save(c:Var, v:u32) -> u32 {
+            write(c, v);
+            if v == 0 { return 1; }
+            v
+        }
+    }
+}
+
+#[test]
+fn inline_returns_resume_the_caller_and_check_rolls_back_the_attempt() -> Result<(), Error> {
+    let policy = Policy::max_attempts(3)?;
+    let db = helpers::Stm::<Probe, 1>::new([42]);
+    let mut cx = helpers::Context::<Probe, 1, 1>::new();
+    let k = helpers::run::K;
+    assert_eq!(k, 21);
+    let run = |cx: &mut _, n, budget| {
+        helpers::run::bind(&db, db.tvar(0).unwrap(), n)
+            .unwrap()
+            .run(cx, policy.with_instruction_budget(budget))
+    };
+    // The longest structural path includes both a late return from outer
+    // and a second save. For n=0 the early return skips two instructions.
+    for (n, budget, result, stored) in [
+        (4, k, Err(Error::WouldBlock), 42),
+        (4, 9, Err(Error::Budget), 42),
+        (4, 10, Err(Error::WouldBlock), 42),
+        (1, k - 1, Ok(12), 1),
+        (2, k, Ok(3), 2),
+        (0, 18, Err(Error::Budget), 2),
+        (0, 19, Ok(12), 11),
+        (0, k, Ok(12), 11),
+    ] {
+        assert_eq!(
+            run(&mut cx, n, budget),
+            Report {
+                result,
+                attempts: 1,
+                conflicts: 0
+            }
+        );
+        let read = helpers::observe::bind(&db, db.tvar(0)?)?;
+        assert_eq!(read.run(&mut cx, policy).result, Ok(stored));
+    }
+    assert_eq!(db.into_values(), [11]);
+    Ok(())
+}
+
+#[test]
+fn nested_terminal_helpers_charge_each_entry_and_discard_writes() -> Result<(), Error> {
+    let db = helpers::Stm::<Probe, 1>::new([42]);
+    let mut cx = helpers::Context::<Probe, 1, 1>::new();
+    let policy = Policy::max_attempts(2)?;
+    assert_eq!(helpers::fail_after_write::K, 10);
+    for (n, budget, fault) in [
+        (0, 9, Error::Budget),
+        (0, 10, Error::Aborted(7)),
+        (1, 8, Error::Budget),
+        (1, 9, Error::WouldBlock),
+    ] {
+        let call = helpers::fail_after_write::bind(&db, db.tvar(0)?, n)?;
+        assert_eq!(
+            call.run(&mut cx, policy.with_instruction_budget(budget)),
+            Report {
+                result: Err(fault),
+                attempts: 1,
+                conflicts: 0
+            }
+        );
+        let read = helpers::observe::bind(&db, db.tvar(0)?)?;
+        assert_eq!(read.run(&mut cx, policy).result, Ok(42));
+    }
+    use probe::{Event::*, TRACE};
+    TRACE.set(Some(Vec::new()));
+    let call = helpers::ordered::bind(&db, db.tvar(0)?)?;
+    assert_eq!(call.run(&mut cx, policy).result, Ok(2));
+    assert_eq!(
+        TRACE.take().unwrap(),
+        [Begin, Write(0, 2), Write(0, 3), Commit]
+    );
+    assert_eq!(db.into_values(), [3]);
+    Ok(())
+}

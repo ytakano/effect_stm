@@ -1,12 +1,12 @@
-//! Parse the M1 DSL directly into bounded TIR. No Rust expression trees or
+//! Parse the transaction DSL directly into bounded TIR. No Rust expression trees or
 //! user identifiers survive in transaction bodies.
 #![forbid(unsafe_code)]
 
 mod generate;
-pub use generate::expand;
+pub use generate::{expand, generated_source};
 
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use stm_ir::{
     Argument, Expression, Instruction, MAX_CELLS, MAX_INSTRUCTIONS, MAX_REGISTERS, MAX_SCALARS,
     Program, Value, VerifiedProgram,
@@ -90,6 +90,49 @@ fn name(input: ParseStream) -> Result<Ident> {
     Ok(id)
 }
 
+fn builtin(id: &Ident) -> bool {
+    matches!(
+        id.to_string().as_str(),
+        "read" | "write" | "same_slot" | "abort" | "retry" | "check"
+    )
+}
+
+struct Definition {
+    name: Ident,
+    signature_and_body: TokenStream,
+    dependencies: Vec<Ident>,
+}
+
+// Identify call sites before parsing expressions so the lowering pass can
+// inline already verified programs. Only an identifier followed by parentheses
+// in a body can name a helper. Syntax and signatures are checked during lowering.
+fn dependencies(tokens: TokenStream) -> Vec<Ident> {
+    let mut calls = Vec::new();
+    let mut groups = vec![tokens];
+    while let Some(group) = groups.pop() {
+        let mut previous = None;
+        for token in group {
+            previous = match token {
+                TokenTree::Group(g) => {
+                    if g.delimiter() == Delimiter::Parenthesis
+                        && let Some(id) = previous
+                        && !builtin(&id)
+                        && id != "if"
+                        && id != "return"
+                    {
+                        calls.push(id);
+                    }
+                    groups.push(g.stream());
+                    None
+                }
+                TokenTree::Ident(id) => Some(id),
+                _ => None,
+            };
+        }
+    }
+    calls
+}
+
 fn parse_module(input: ParseStream) -> Result<Module> {
     input.parse::<Token![pub]>()?;
     input.parse::<Token![mod]>()?;
@@ -97,29 +140,120 @@ fn parse_module(input: ParseStream) -> Result<Module> {
     let body;
     braced!(body in input);
     let mut names = HashSet::new();
+    let mut helpers = Vec::new();
     let mut transactions = Vec::new();
     while !body.is_empty() {
-        body.parse::<Token![pub]>()?;
-        body.parse::<kw::transaction>()?;
+        let public = body.peek(Token![pub]);
+        if public {
+            body.parse::<Token![pub]>()?;
+            body.parse::<kw::transaction>()?;
+        } else {
+            body.parse::<Token![fn]>()?;
+        }
         let id = name(&body)?;
         if matches!(id.to_string().as_str(), "Stm" | "Context" | "TVar")
+            || builtin(&id)
             || !names.insert(id.clone())
         {
             return Err(Error::new(
                 id.span(),
-                "duplicate or reserved transaction name",
+                "duplicate or reserved definition name",
             ));
         }
-        let program = Builder::default().transaction(&body)?;
-        transactions.push(Transaction { name: id, program });
+        let args: proc_macro2::Group = body.parse()?;
+        let arrow: Token![->] = body.parse()?;
+        let ty: Ident = body.parse()?;
+        let block: proc_macro2::Group = body.parse()?;
+        let def = Definition {
+            name: id,
+            signature_and_body: quote::quote!(#args #arrow #ty #block),
+            dependencies: if public {
+                Vec::new()
+            } else {
+                dependencies(block.stream())
+            },
+        };
+        if public {
+            transactions.push(def);
+        } else {
+            helpers.push(def);
+        }
     }
     if transactions.is_empty() {
         return Err(body.error("expected a transaction"));
     }
+    // Kahn's algorithm avoids recursing through arbitrarily long call chains.
+    // Compile every helper once, including unused definitions.
+    let indices: HashMap<_, _> = helpers
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.name.clone(), i))
+        .collect();
+    let mut callers = vec![Vec::new(); helpers.len()];
+    let mut pending = vec![0usize; helpers.len()];
+    let mut ready = Vec::new();
+    for (i, def) in helpers.iter().enumerate() {
+        for callee in &def.dependencies {
+            let &j = indices
+                .get(callee)
+                .ok_or_else(|| Error::new(callee.span(), "unknown DSL function"))?;
+            callers[j].push(i);
+            pending[i] += 1;
+        }
+        if pending[i] == 0 {
+            ready.push(i);
+        }
+    }
+    let mut programs = HashMap::new();
+    while let Some(i) = ready.pop() {
+        let def = &helpers[i];
+        let program = def.lower(&programs, &indices)?;
+        programs.insert(def.name.clone(), program);
+        for &caller in &callers[i] {
+            pending[caller] -= 1;
+            if pending[caller] == 0 {
+                ready.push(caller);
+            }
+        }
+    }
+    if let Some(i) = pending.iter().position(|&n| n != 0) {
+        return Err(Error::new(
+            helpers[i].name.span(),
+            "cyclic DSL function calls",
+        ));
+    }
+    let transactions = transactions
+        .into_iter()
+        .map(|def| {
+            let program = def.lower(&programs, &indices)?;
+            Ok(Transaction {
+                name: def.name,
+                program,
+            })
+        })
+        .collect::<Result<_>>()?;
     Ok(Module {
         name: module,
         transactions,
     })
+}
+
+type Helpers = HashMap<Ident, VerifiedProgram>;
+
+impl Definition {
+    fn lower(&self, helpers: &Helpers, indices: &HashMap<Ident, usize>) -> Result<VerifiedProgram> {
+        let builder = Builder {
+            helpers,
+            indices,
+            program: Program::default(),
+            names: Vec::new(),
+            spans: Vec::new(),
+            bools: Vec::new(),
+            call_depth: 0,
+            diverging_result: None,
+        };
+        (|input: ParseStream| builder.transaction(input)).parse2(self.signature_and_body.clone())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -128,20 +262,22 @@ enum Binding {
     Value(Value),
 }
 
-#[derive(Default)]
-struct Builder {
+struct Builder<'a> {
+    helpers: &'a Helpers,
+    indices: &'a HashMap<Ident, usize>,
+    call_depth: usize,
+    diverging_result: Option<usize>,
     program: Program,
     spans: Vec<Span>,
     names: Vec<(Ident, Binding)>,
-    registers: usize,
+    bools: Vec<bool>,
 }
 
-impl Builder {
+impl Builder<'_> {
     fn bind(&mut self, id: Ident, binding: Binding) -> Result<()> {
-        if matches!(
-            id.to_string().as_str(),
-            "read" | "write" | "same_slot" | "abort" | "retry"
-        ) || self.names.iter().any(|(other, _)| *other == id)
+        if builtin(&id)
+            || self.indices.contains_key(&id)
+            || self.names.iter().any(|(other, _)| *other == id)
         {
             return Err(Error::new(id.span(), "duplicate or reserved binding"));
         }
@@ -220,12 +356,16 @@ impl Builder {
     }
 
     fn assign(&mut self, span: Span, expr: Expression) -> Result<Value> {
-        let dst = self.registers;
+        let dst = self.bools.len();
         if dst == MAX_REGISTERS {
             return Err(Error::new(span, "too many registers"));
         }
         self.emit(span, Instruction::Let(dst, expr))?;
-        self.registers += 1;
+        self.bools.push(match expr {
+            Expression::Copy(v) => self.is_bool(v),
+            Expression::SameSlot(..) | Expression::Less(..) | Expression::Equal(..) => true,
+            _ => false,
+        });
         Ok(Value::Register(dst))
     }
 
@@ -249,20 +389,19 @@ impl Builder {
                 input.parse::<Token![let]>()?;
                 let id = name(input)?;
                 input.parse::<Token![=]>()?;
-                let before = self.registers;
+                let before = self.bools.len();
                 let mut value = self.expression(input)?;
-                if self.registers == before {
+                if self.bools.len() == before {
                     value = self.assign(span, Expression::Copy(value))?;
                 }
                 self.bind(id, Binding::Value(value))?;
             } else if input.peek(Token![return]) {
                 input.parse::<Token![return]>()?;
-                let value = self.expression(input)?;
-                self.emit(span, Instruction::Return(value))?;
+                self.return_expression(span, input)?;
             } else if input.peek(Ident)
                 && matches!(
                     input.fork().parse::<Ident>()?.to_string().as_str(),
-                    "write" | "abort" | "retry"
+                    "write" | "abort" | "retry" | "check"
                 )
             {
                 let op: Ident = input.parse()?;
@@ -274,6 +413,8 @@ impl Builder {
                     Instruction::Write(slot, self.expression(&args)?)
                 } else if op == "abort" {
                     Instruction::Abort(self.expression(&args)?)
+                } else if op == "check" {
+                    Instruction::Check(self.expression(&args)?)
                 } else {
                     Instruction::Retry
                 };
@@ -281,9 +422,14 @@ impl Builder {
                     return Err(args.error("unexpected argument"));
                 }
                 self.emit(span, instruction)?;
+            } else if input.peek(Ident)
+                && self.helpers.contains_key(&input.fork().parse::<Ident>()?)
+                && input.peek2(syn::token::Paren)
+                && input.peek3(Token![;])
+            {
+                self.call(name(input)?, input)?;
             } else if outer {
-                let result = self.expression(input)?;
-                self.emit(span, Instruction::Return(result))?;
+                self.return_expression(span, input)?;
                 if !input.is_empty() {
                     return Err(input.error("expected end of transaction"));
                 }
@@ -295,6 +441,19 @@ impl Builder {
         }
         self.names.truncate(scope);
         Ok(())
+    }
+
+    fn return_expression(&mut self, span: Span, input: ParseStream) -> Result<()> {
+        self.diverging_result = None;
+        let result = self.expression(input)?;
+        // Suppress only the return attached to this exact diverging call.
+        // Later statements still lower normally and must pass reachability.
+        if let Value::Register(dst) = result
+            && self.diverging_result == Some(dst)
+        {
+            return Ok(());
+        }
+        self.emit(span, Instruction::Return(result))
     }
 
     fn expression(&mut self, input: ParseStream) -> Result<Value> {
@@ -330,6 +489,79 @@ impl Builder {
         Ok(lhs)
     }
 
+    fn is_bool(&self, v: Value) -> bool {
+        matches!(v, Value::Register(i) if self.bools[i])
+    }
+
+    fn call(&mut self, id: Ident, input: ParseStream) -> Result<Value> {
+        let span = id.span();
+        let helper = self
+            .helpers
+            .get(&id)
+            .ok_or_else(|| Error::new(span, "unknown DSL function"))?;
+        // Even before actual arguments are lowered, each pending call will
+        // require a result register. Bound recursion for nested call syntax.
+        if self.call_depth + self.bools.len() >= MAX_REGISTERS {
+            return Err(Error::new(span, "too many registers"));
+        }
+        self.call_depth += 1;
+        let args;
+        parenthesized!(args in input);
+        let mut bindings = Vec::new();
+        for &kind in helper.arguments() {
+            if !bindings.is_empty() {
+                args.parse::<Token![,]>()?;
+            }
+            bindings.push(match kind {
+                Argument::Cell => Binding::Cell(self.cell(&args)?),
+                Argument::Scalar => {
+                    let at = args.span();
+                    let v = self.expression(&args)?;
+                    // Check even unused parameters before substitution.
+                    if self.is_bool(v) {
+                        return Err(Error::new(at, "expected u32 argument"));
+                    }
+                    Binding::Value(v)
+                }
+            });
+        }
+        if !args.is_empty() {
+            return Err(args.error("unexpected argument"));
+        }
+        self.call_depth -= 1;
+        let base = self.program.instructions.len() + 1;
+        let dst = self.bools.len();
+        let end = base + helper.instructions().len();
+        if end > MAX_INSTRUCTIONS {
+            return Err(Error::new(span, "too many instructions"));
+        }
+        if dst + 1 + helper.registers().len() > MAX_REGISTERS {
+            return Err(Error::new(span, "too many registers"));
+        }
+        if can_return(helper) {
+            self.emit(span, Instruction::Inline { dst, end })?;
+        } else {
+            // No continuation or result can be reached. Charge the entry
+            // and reserve its register without opening a return scope.
+            self.diverging_result = Some(dst);
+            self.emit(
+                span,
+                Instruction::Let(dst, Expression::Copy(Value::Constant(0))),
+            )?;
+        }
+        self.bools.push(false);
+        self.bools.extend(
+            helper
+                .registers()
+                .iter()
+                .map(|ty| *ty == stm_ir::Type::Bool),
+        );
+        for &op in helper.instructions() {
+            self.emit(span, substitute(op, &bindings, base, dst + 1))?;
+        }
+        Ok(Value::Register(dst))
+    }
+
     fn atom(&mut self, input: ParseStream) -> Result<Value> {
         if input.cursor().literal().is_some() {
             let token: Literal = input.parse()?;
@@ -361,11 +593,73 @@ impl Builder {
                 return Err(args.error("unexpected argument"));
             }
             self.assign(id.span(), expr)
+        } else if input.peek(syn::token::Paren) {
+            self.call(id, input)
         } else {
             match self.resolve(&id)? {
                 Binding::Value(v) => Ok(v),
                 _ => Err(Error::new(id.span(), "Var cannot be used as a scalar")),
             }
         }
+    }
+}
+
+// All instructions are reachable in a verified program. Returns inside
+// nested helpers belong to their own scopes and do not count here.
+fn can_return(helper: &VerifiedProgram) -> bool {
+    let mut pc = 0;
+    while let Some(op) = helper.instructions().get(pc) {
+        match op {
+            Instruction::Return(_) => return true,
+            Instruction::Inline { end, .. } => pc = *end,
+            _ => pc += 1,
+        }
+    }
+    false
+}
+
+// Remap already verified argument positions, relative PCs and SSA indices.
+// Actuals have been evaluated once, in declaration order.
+fn substitute(op: Instruction, args: &[Binding], pc: usize, reg: usize) -> Instruction {
+    let cell = |i: usize| match args[i] {
+        Binding::Cell(slot) => slot,
+        _ => unreachable!(),
+    };
+    let val = |v| match v {
+        Value::Scalar(i) => match args[i] {
+            Binding::Value(v) => v,
+            _ => unreachable!(),
+        },
+        Value::Register(i) => Value::Register(reg + i),
+        Value::Constant(_) => v,
+    };
+    use Expression::*;
+    use Instruction::*;
+    match op {
+        Let(i, expr) => Let(
+            reg + i,
+            match expr {
+                Read(i) => Read(cell(i)),
+                SameSlot(i, j) => SameSlot(cell(i), cell(j)),
+                Copy(v) => Copy(val(v)),
+                CheckedAdd(a, b) => CheckedAdd(val(a), val(b)),
+                CheckedSub(a, b) => CheckedSub(val(a), val(b)),
+                Equal(a, b) => Equal(val(a), val(b)),
+                Less(a, b) => Less(val(a), val(b)),
+            },
+        ),
+        Write(i, v) => Write(cell(i), val(v)),
+        If { condition, end } => If {
+            condition: val(condition),
+            end: pc + end,
+        },
+        Inline { dst, end } => Inline {
+            dst: reg + dst,
+            end: pc + end,
+        },
+        Abort(v) => Abort(val(v)),
+        Check(v) => Check(val(v)),
+        Return(v) => Return(val(v)),
+        Retry => Retry,
     }
 }

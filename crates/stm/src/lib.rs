@@ -14,11 +14,20 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Compile a module of bounded transactions and its typed store API.
 ///
 /// A `pub mod` contains one or more `pub transaction` definitions taking
-/// `Var` handles and `u32` scalars and returning `u32`. M1 supports immutable
+/// `Var` handles and `u32` scalars and returning `u32`. The DSL supports immutable
 /// `let` bindings, `if` without `else`, `return` or a final expression, checked
 /// `+` and `-`, comparisons `<` and `==`, and the built-ins `same_slot`, `read`,
-/// `write`, `abort(code)` and `retry()`. Arbitrary Rust calls, macros, external
-/// state and loops are forbidden. `retry()` returns [`Error::WouldBlock`].
+/// `write`, `abort(code)`, `check(condition)` and `retry()`. A false check or
+/// `retry()` returns [`Error::WouldBlock`]. Arbitrary Rust calls, macros,
+/// external state and loops are forbidden.
+///
+/// Private `fn` definitions use the same argument and result types. Calls
+/// evaluate arguments once from left to right and inline the helper body.
+/// A helper return resumes the caller. Faults terminate the entire attempt.
+/// Cycles are forbidden even in unused definitions. Each inlined entry and
+/// return costs one instruction, and each entry reserves a result register.
+/// Expanded programs allow 256 instructions, 64 registers, 32 cell inputs
+/// and 16 scalar inputs.
 ///
 /// Each transaction's `bind` checks handle ownership and fixes the inputs.
 /// `Call::run` retries only conflicts and returns a [`Report`] after cleanup.

@@ -12,7 +12,17 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         Some(TokenTree::Ident(id)) if id == "$crate" => id,
         _ => return Err(Error::new(Span::call_site(), "use stm::stm_module!")),
     };
-    let Module { name, transactions } = compile(tokens.collect())?;
+    let module = compile(tokens.collect())?;
+    Ok(emit(&module, quote!(#runtime)))
+}
+
+/// Reproduce the generated Rust for host-side diagnostics, using the canonical
+/// runtime path in place of the hygienic macro token.
+pub fn generated_source(module: &Module) -> TokenStream {
+    emit(module, quote!(::stm))
+}
+
+fn emit(Module { name, transactions }: &Module, runtime: TokenStream) -> TokenStream {
     let transactions = transactions.iter().map(|Transaction { name, program }| {
         let api = transaction(program);
         quote! {
@@ -28,7 +38,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let usize = quote!(#runtime::__core::primitive::usize);
     let u32 = quote!(#runtime::__core::primitive::u32);
     let result = quote!(#runtime::__core::result::Result);
-    Ok(quote! {
+    quote! {
         pub mod #name {
             pub struct Stm<B: #runtime::Backend, const N: #usize> {
                 store: B::Store<{ N }>,
@@ -78,7 +88,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
             #(#transactions)*
         }
-    })
+    }
 }
 
 fn argument(i: usize) -> Ident {
@@ -231,12 +241,23 @@ fn expression(expr: Expression) -> TokenStream {
 // Verification guarantees properly nested forward branches. Build one Rust
 // block per branch, including when several branches share a join point.
 fn body(program: &VerifiedProgram) -> TokenStream {
+    enum Block {
+        Branch(TokenStream),
+        Helper(Ident),
+    }
     let mut blocks = Vec::new();
+    let mut labels: Vec<syn::Lifetime> = Vec::new();
     let mut code = TokenStream::new();
     for (pc, &op) in program.instructions().iter().enumerate() {
         while matches!(blocks.last(), Some((end, _, _)) if *end == pc) {
             let (_, condition, mut parent): (_, _, TokenStream) = blocks.pop().unwrap();
-            parent.extend(quote!(if #condition { #code }));
+            match condition {
+                Block::Branch(test) => parent.extend(quote!(if #test { #code })),
+                Block::Helper(reg) => {
+                    let label = labels.pop().unwrap();
+                    parent.extend(quote!(let #reg: primitive::u32 = #label: { #code };));
+                }
+            }
             code = parent;
         }
         code.extend(quote!(if METERED {
@@ -244,7 +265,11 @@ fn body(program: &VerifiedProgram) -> TokenStream {
         }));
         match op {
             Instruction::If { condition, end } => {
-                blocks.push((end, value(condition), std::mem::take(&mut code)));
+                blocks.push((
+                    end,
+                    Block::Branch(value(condition)),
+                    std::mem::take(&mut code),
+                ));
             }
             Instruction::Let(dst, expr) => {
                 let reg = register(dst);
@@ -259,9 +284,24 @@ fn body(program: &VerifiedProgram) -> TokenStream {
                 let (arg, v) = (argument(i), value(v));
                 code.extend(quote!(Attempt::write(_tx, self.#arg, #v)?;));
             }
+            Instruction::Inline { dst, end } => {
+                labels.push(syn::Lifetime::new(
+                    &format!("'helper{dst}"),
+                    Span::call_site(),
+                ));
+                blocks.push((end, Block::Helper(register(dst)), std::mem::take(&mut code)));
+            }
+            Instruction::Check(v) => {
+                let v = value(v);
+                code.extend(quote!(if !#v { return Err(Fault::WouldBlock); }));
+            }
             Instruction::Return(v) => {
                 let v = value(v);
-                code.extend(quote!(return Ok(#v);));
+                if let Some(label) = labels.last() {
+                    code.extend(quote!(break #label #v;));
+                } else {
+                    code.extend(quote!(return Ok(#v);));
+                }
             }
             Instruction::Abort(v) => {
                 let v = value(v);

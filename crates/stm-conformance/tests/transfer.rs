@@ -14,15 +14,34 @@ fn metadata_matches_the_workload_source() {
     assert!(invocation.path.segments.last().unwrap().ident == "stm_module");
     let module = stm_compiler::compile(invocation.tokens).unwrap();
     assert_eq!(module.name, "bank");
-    let [transaction] = module.transactions.as_slice() else {
-        panic!("expected only transfer")
-    };
-    assert_eq!(transaction.name, "transfer");
-    let program = &transaction.program;
-    assert_eq!(program.program_hash(), transfer::PROGRAM_HASH);
-    assert_eq!(program.longest_path(), transfer::K as usize);
-    assert_eq!(program.effects().read_bound(), transfer::READ_BOUND);
-    assert_eq!(program.effects().write_bound(), transfer::WRITE_BOUND);
+    use stm_workloads::bank::{increment, read_one, read8};
+    macro_rules! metadata {
+        ($name:ident) => {{
+            let tx = module
+                .transactions
+                .iter()
+                .find(|tx| tx.name == stringify!($name))
+                .unwrap();
+            let program = &tx.program;
+            assert_eq!(program.program_hash(), $name::PROGRAM_HASH);
+            assert_eq!(program.longest_path(), $name::K as usize);
+            assert_eq!(program.effects().read_bound(), $name::READ_BOUND);
+            assert_eq!(program.effects().write_bound(), $name::WRITE_BOUND);
+        }};
+    }
+    assert_eq!(module.transactions.len(), 4);
+    metadata!(read_one);
+    metadata!(read8);
+    metadata!(increment);
+    metadata!(transfer);
+    assert_eq!(
+        (read8::K, read8::READ_BOUND, read8::WRITE_BOUND),
+        (16, 8, 0)
+    );
+    assert_eq!(
+        (increment::K, increment::READ_BOUND, increment::WRITE_BOUND),
+        (4, 1, 1)
+    );
     assert_eq!(
         (transfer::K, transfer::READ_BOUND, transfer::WRITE_BOUND),
         (11, 2, 2)

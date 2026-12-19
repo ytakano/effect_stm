@@ -296,3 +296,147 @@ fn delimiter_limit_accommodates_full_instruction_depth() {
     assert_eq!(p.instructions().len(), 256);
     assert_eq!(p.longest_path(), 255);
 }
+
+fn with_helpers(defs: &str, body: &str) -> syn::Result<VerifiedProgram> {
+    let source = format!(
+        "pub mod m {{ pub transaction main(a: Var, n: u32, b: Var) -> u32 {{ {body} }} {defs} }}"
+    );
+    Ok(compile(source.parse().unwrap())?
+        .transactions
+        .remove(0)
+        .program)
+}
+
+#[test]
+fn g01_helpers_are_checked_even_when_unreachable() {
+    for defs in [
+        "fn f()->u32{f()}",
+        "fn f()->u32{g()} fn g()->u32{f()}",
+        "fn f()->u32{1 + g()} fn g()->u32{external()}",
+        "fn f()->u32{read(a)}",
+        "fn f()->u32{check(1); 0}",
+        "fn f()->u32{db.store}",
+        "fn f()->u32{0} fn f()->u32{1}",
+        "fn f()->u32{1} fn g(f:u32)->u32{f}",
+        "fn g(f:u32)->u32{f} fn f()->u32{1}",
+        "fn g()->u32{let x=1;}",
+        "fn check(n:u32)->u32{n}",
+        "fn f()->u32{main(a,n,b)}",
+        "fn f()->u32{unsafe { 1 }}",
+        "fn f()->u32{format!(1)}",
+        "fn f()->u32{1 < 2}",
+    ] {
+        assert!(with_helpers(defs, "1").is_err(), "{defs}");
+    }
+    for body in [
+        "f(n,n)",
+        "f(a,a)",
+        "f(a)",
+        "f(a,1,2)",
+        "f(a, 1<2)",
+        "let c=n<1; let d=c; f(a,d)",
+        "check(n); 1",
+        "a.owner",
+        "f(a,n).clone()",
+    ] {
+        assert!(
+            with_helpers("fn f(x:Var,y:u32)->u32{0}", body).is_err(),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn transitive_effects_use_actual_cell_positions_including_aliases() {
+    let defs = "
+    fn outer(x:Var,y:Var,z:u32)->u32{inner(y,z,x)}
+    fn inner(p:Var,k:u32,q:Var)->u32{
+        if (k<3) { abort(7); }
+        check(k<10);
+        write(p,k);
+        return (read(q)+1);
+    }";
+    let p = with_helpers(defs, "outer(a,b,n)").unwrap();
+    assert_eq!((p.effects().reads, p.effects().writes), (1, 4));
+    assert!(p.effects().may_abort && p.effects().may_block);
+    assert_eq!(p.longest_path(), 12);
+    let p = with_helpers(defs, "outer(b,b,n)").unwrap();
+    assert_eq!((p.effects().reads, p.effects().writes), (4, 4));
+    let pure = with_helpers("fn id(k:u32)->u32{k}", "id(id(n))").unwrap();
+    assert!(pure.effects().is_pure());
+    assert_eq!(pure.longest_path(), 5);
+}
+
+#[test]
+fn bounded_inlining_checks_each_definition_and_stops_doubling() {
+    let writes = |n| format!("fn f(x:Var)->u32{{{}0}}", "write(x,0);".repeat(n));
+    assert_eq!(
+        with_helpers(&writes(253), "f(a)").unwrap().longest_path(),
+        256
+    );
+    assert_eq!(
+        with_helpers(&writes(254), "f(a)").unwrap_err().to_string(),
+        "too many instructions"
+    );
+    let nested = |n| "f(".repeat(n) + "1" + &")".repeat(n);
+    let id = "fn f(x:u32)->u32{x}";
+    assert_eq!(with_helpers(id, &nested(64)).unwrap().registers().len(), 64);
+    assert_eq!(
+        with_helpers(id, &nested(65)).unwrap_err().to_string(),
+        "too many registers"
+    );
+    for double in [true, false] {
+        let mut defs = "fn f0()->u32{0}".to_owned();
+        for i in 1..2001 {
+            let call = format!("f{}()", i - 1);
+            let extra = if double {
+                format!("{call};")
+            } else {
+                String::new()
+            };
+            defs.push_str(&format!("fn f{i}()->u32{{{extra}{call}}}"));
+        }
+        assert_eq!(
+            with_helpers(&defs, "1").unwrap_err().to_string(),
+            "too many registers"
+        );
+    }
+}
+
+#[test]
+fn diverging_helpers_terminate_the_attempt_without_hiding_dead_code() {
+    for exit in ["abort(7);", "retry();"] {
+        let defs = format!("fn fail()->u32{{{exit}}} fn stop()->u32{{return fail();}}");
+        for tail in ["stop()", "return stop();", "stop();"] {
+            let p = with_helpers(&defs, tail).unwrap();
+            assert_eq!(p.longest_path(), 3);
+            assert_eq!(p.effects().may_abort, exit == "abort(7);");
+            assert_eq!(p.effects().may_block, exit == "retry();");
+        }
+        for dead in [
+            "fail(); 0",
+            "let x=fail(); x",
+            "return stop(); 1",
+            "fail()+1",
+        ] {
+            let err = with_helpers(&defs, dead).unwrap_err();
+            assert!(err.to_string().contains("Unreachable"), "{dead}: {err}");
+        }
+    }
+}
+
+#[test]
+fn inline_and_check_fingerprints_track_semantics_without_source_names() {
+    let hash = |defs, body| with_helpers(defs, body).unwrap().program_hash();
+    let defs = "fn f(x:u32)->u32{check(x<2);x}";
+    let first = hash(defs, "f(n)");
+    assert_eq!(first, hash("fn g(y:u32)->u32{check(y<2);y}", "g(n)"));
+    assert_ne!(first, hash("fn g(y:u32)->u32{check(y<3);y}", "g(n)"));
+    assert_ne!(first, hash("fn g(y:u32)->u32{let c=y<2;y}", "g(n)"));
+    assert_ne!(first, hash("", "check(n<2); n"));
+    let defs = "fn put(v:Var,k:u32)->u32{write(v,k);k} fn first(x:u32,y:u32)->u32{x}";
+    assert_ne!(
+        hash(defs, "first(put(a,1),put(a,2))"),
+        hash(defs, "first(put(a,2),put(a,1))")
+    );
+}

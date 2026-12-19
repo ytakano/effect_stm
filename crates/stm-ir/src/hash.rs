@@ -88,6 +88,14 @@ impl VerifiedProgram {
                     hash.value(v);
                 }
                 Instruction::Retry => hash.byte(11),
+                Instruction::Check(v) => {
+                    hash.byte(12);
+                    hash.value(v);
+                }
+                Instruction::Inline { end, .. } => {
+                    hash.byte(13);
+                    hash.byte(end as u8);
+                }
             }
         }
         hash.0

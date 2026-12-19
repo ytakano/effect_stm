@@ -177,7 +177,8 @@ fn public_call_compiles_but_internal_state_and_live_borrows_are_protected() {
 #![allow(non_snake_case)]
 ::renamed::stm_module! {{
     pub mod root {{
-        pub transaction N() -> u32 {{ 0 }}
+        fn helper(n:u32) -> u32 {{ check(n < 3); n + 1 }}
+        pub transaction N() -> u32 {{ helper(0) }}
         pub transaction R() -> u32 {{ 1 }}
         pub transaction W() -> u32 {{ 2 }}
         pub transaction u32() -> u32 {{ 3 }}
@@ -194,6 +195,12 @@ fn main() {{}}
         " }".repeat(253),
     );
     package.check_source("names_and_depth", &nested, None);
+
+    package.check_source(
+        "private_helper",
+        &nested.replace("fn main() {}", "fn main() { let _ = root::helper(1); }"),
+        Some(("E0425", "helper")),
+    );
 
     for (case, body, location, message) in [
         ("unknown", "mystery", ":4:13:", "unknown DSL name"),

@@ -146,3 +146,52 @@ fn verifier_checks_each_limit_independently() {
         Error::TooManyInstructions
     );
 }
+
+#[test]
+fn g01_inline_results_require_a_scoped_initialized_return() {
+    let frame = |end| Inline { dst: 0, end };
+    reject(vec![Check(ZERO), Retry], Error::TypeMismatch);
+    reject(
+        vec![frame(2), Return(Register(0)), Retry],
+        Error::Uninitialized,
+    );
+    reject(
+        vec![
+            frame(3),
+            Let(1, Read(0)),
+            Return(Register(1)),
+            Return(Register(1)),
+        ],
+        Error::Uninitialized,
+    );
+    reject(vec![frame(2), Write(0, ZERO), Retry], Error::MissingExit);
+    reject(
+        vec![frame(2), Retry, Return(Register(0))],
+        Error::Unreachable,
+    );
+    reject(vec![frame(2), Return(ZERO)], Error::InvalidBranch);
+    reject(
+        vec![frame(3), Inline { dst: 1, end: 3 }, Return(ZERO), Retry],
+        Error::InvalidBranch,
+    );
+    reject(
+        vec![
+            FLAG,
+            Inline { dst: 1, end: 4 },
+            branch(4),
+            Return(ZERO),
+            Retry,
+        ],
+        Error::InvalidBranch,
+    );
+    reject(
+        vec![
+            FLAG,
+            branch(4),
+            Inline { dst: 1, end: 4 },
+            Return(ZERO),
+            Return(Register(1)),
+        ],
+        Error::Uninitialized,
+    );
+}
