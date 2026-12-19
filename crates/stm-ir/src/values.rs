@@ -1,5 +1,5 @@
 //! Nominal types and zero-cost groupings of scalar operands.
-use crate::{Error, MAX_SCALARS, Type, Value};
+use crate::{Error, MAX_SCALARS, MAX_VARIANTS, Type, Value};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -23,6 +23,35 @@ pub struct StructDef {
     pub fields: Vec<(String, Type)>,
 }
 
+/// Unit variants have no fields. Tags are indices in this declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumDef {
+    pub name: String,
+    pub variants: Vec<StructDef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeDef {
+    Struct(StructDef),
+    Enum(EnumDef),
+}
+
+impl TypeDef {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Struct(d) => &d.name,
+            Self::Enum(d) => &d.name,
+        }
+    }
+}
+
+/// One forward edge. The next start (or the match end) bounds this arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arm {
+    pub tag: usize,
+    pub start: usize,
+}
+
 /// Fields are numbered in declaration order. Grouping itself has no cost.
 /// Each group is checked at its definition and again at each use, so it
 /// cannot smuggle a register across an inline call or a conditional branch.
@@ -37,6 +66,9 @@ pub struct Record {
 pub struct Values {
     pub definitions: Definitions,
     pub records: Vec<Record>,
+    /// Variable-length operands in Construct and Match instruction order.
+    pub payloads: Vec<Vec<(usize, Value)>>,
+    pub arms: Vec<Vec<Arm>>,
     /// Nominal types of discarded groupings, after the instruction at pc.
     /// These are part of the fingerprint but never produce operands.
     pub mentions: Vec<(usize, usize)>,
@@ -116,12 +148,12 @@ pub struct Definitions(Arc<Table>);
 
 #[derive(Debug)]
 struct Table {
-    types: Vec<StructDef>,
+    types: Vec<TypeDef>,
     index: Result<HashMap<String, usize>, Error>,
 }
 
 impl Deref for Definitions {
-    type Target = [StructDef];
+    type Target = [TypeDef];
     fn deref(&self) -> &Self::Target {
         &self.0.types
     }
@@ -135,12 +167,30 @@ impl Default for Definitions {
 
 impl From<Vec<StructDef>> for Definitions {
     fn from(types: Vec<StructDef>) -> Self {
-        let index = Self::index(&types);
-        Self(Arc::new(Table { types, index }))
+        Self::new(types.into_iter().map(TypeDef::Struct).collect())
     }
 }
 
 impl Definitions {
+    pub fn new(types: Vec<TypeDef>) -> Self {
+        let index = Self::index(&types);
+        Self(Arc::new(Table { types, index }))
+    }
+
+    pub fn structure(&self, id: usize) -> Option<&StructDef> {
+        match self.get(id)? {
+            TypeDef::Struct(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    pub fn enumeration(&self, id: usize) -> Option<&EnumDef> {
+        match self.get(id)? {
+            TypeDef::Enum(d) => Some(d),
+            _ => None,
+        }
+    }
+
     pub fn type_id(&self, name: &str) -> Option<usize> {
         self.0
             .index
@@ -150,17 +200,8 @@ impl Definitions {
             .copied()
     }
 
-    fn index(types: &[StructDef]) -> Result<HashMap<String, usize>, Error> {
-        u32::try_from(types.len()).map_err(|_| Error::InvalidType)?;
-        let mut names = HashMap::new();
-        for (id, def) in types.iter().enumerate() {
-            if !identifier(&def.name)
-                || reserved_type(&def.name)
-                || names.insert(def.name.clone(), id).is_some()
-                || !(1..=MAX_SCALARS).contains(&def.fields.len())
-            {
-                return Err(Error::InvalidType);
-            }
+    fn index(types: &[TypeDef]) -> Result<HashMap<String, usize>, Error> {
+        let validate_fields = |def: &StructDef| {
             let mut fields = HashSet::new();
             for (field, ty) in &def.fields {
                 if !identifier(field)
@@ -170,8 +211,41 @@ impl Definitions {
                     return Err(Error::InvalidType);
                 }
             }
+            Ok(())
+        };
+        u32::try_from(types.len()).map_err(|_| Error::InvalidType)?;
+        let mut names = HashMap::new();
+        for (id, def) in types.iter().enumerate() {
+            if !identifier(def.name())
+                || reserved_type(def.name())
+                || names.insert(def.name().to_owned(), id).is_some()
+            {
+                return Err(Error::InvalidType);
+            }
+            match def {
+                TypeDef::Struct(d) => {
+                    if !(1..=MAX_SCALARS).contains(&d.fields.len()) {
+                        return Err(Error::InvalidType);
+                    }
+                    validate_fields(d)?;
+                }
+                TypeDef::Enum(d) => {
+                    if !(1..=MAX_VARIANTS).contains(&d.variants.len()) {
+                        return Err(Error::InvalidType);
+                    }
+                    let mut tags = HashSet::new();
+                    for variant in &d.variants {
+                        if !identifier(&variant.name)
+                            || !tags.insert(&variant.name)
+                            || variant.fields.len() >= MAX_SCALARS
+                        {
+                            return Err(Error::InvalidType);
+                        }
+                        validate_fields(variant)?;
+                    }
+                }
+            }
         }
-
         Ok(names)
     }
 }
@@ -181,7 +255,16 @@ impl Values {
         self.definitions.0.index.as_ref().ok()?;
         match ty {
             Type::U32 | Type::Bool => Some(1),
-            Type::Struct(id) => Some(self.definitions.get(id)?.fields.len()),
+            Type::Struct(id) => Some(self.definitions.structure(id)?.fields.len()),
+            Type::Enum(id) => Some(
+                1 + self
+                    .definitions
+                    .enumeration(id)?
+                    .variants
+                    .iter()
+                    .map(|v| v.fields.len())
+                    .max()?,
+            ),
             _ => None,
         }
     }
@@ -189,10 +272,14 @@ impl Values {
     pub fn components(&self, ty: Type) -> Option<impl Iterator<Item = Type> + '_> {
         let width = self.width(ty)?;
         let fields = match ty {
-            Type::Struct(id) => Some(&self.definitions[id].fields),
+            Type::Struct(id) => Some(&self.definitions.structure(id)?.fields),
             _ => None,
         };
-        Some((0..width).map(move |i| fields.map_or(ty, |f| f[i].1)))
+        Some((0..width).map(move |i| match fields {
+            Some(fields) => fields[i].1,
+            None if i > 0 => Type::EnumPayload,
+            None => ty,
+        }))
     }
 
     pub(crate) fn validate(&self, len: usize) -> Result<(), Error> {
@@ -206,7 +293,7 @@ impl Values {
             || self
                 .mentions
                 .iter()
-                .any(|&(pc, id)| pc >= len || id >= self.definitions.len())
+                .any(|&(pc, id)| pc >= len || self.definitions.structure(id).is_none())
             || !self.mentions.is_sorted_by_key(|&(pc, _)| pc)
             || self.records.last().is_some_and(|r| r.pc >= len)
             || !self.records.is_sorted_by_key(|r| r.pc)

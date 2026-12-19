@@ -13,11 +13,12 @@ pub(super) struct Frame<'a> {
     pub registers: &'a mut [u32],
     pub slots: &'a mut [usize],
     pub inputs: &'a [Input],
+    pub payloads: &'a [Vec<crate::Scalar>],
 }
 
 impl Frame<'_> {
     fn operand(&self, v: Value) -> u32 {
-        crate::operand(v, self.inputs, self.registers)
+        crate::operand(v, self.inputs, self.registers, self.payloads)
     }
 
     pub fn execute(

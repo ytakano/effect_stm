@@ -470,6 +470,9 @@ pub mod structure_oracle;
 #[path = "opacity/pool_races.rs"]
 mod pool_races;
 
+#[path = "opacity/quota_races.rs"]
+mod quota_races;
+
 #[cfg(feature = "model")]
 #[path = "support/fixture.rs"]
 mod fixture;

@@ -384,3 +384,38 @@ STM_REPLAY="$(grep '^advance-discard ' target/stm-opacity/values-tl2-bounded.txt
 同じ宛先への上書き・範囲外による中止を競合させる。読書きは各試行最大3回。
 探索中は交代位置が決まった連続区間をまとめて実行許可する。
 各イベントごとの分岐と全接頭辞の検査は維持し、自動・手動再生は1イベントずつ実行する。
+
+### 列挙型と予約判定
+
+[quota](../stm-workloads/src/quota.rs) の `reserve` は要求サイズと管理費用の合計を空き容量と比較する。
+例えば空き100で `Request { bytes: 60, own_size: 4 }` を渡すと、残量を36にして
+`Ok(Admission::Granted { remaining: 36 })` を返す。予算6では書込を記録したところで
+次の構築命令が `Budget` となる。空き63なら6命令で `Ok(Admission::Insufficient)` を返す。
+逐次試験は `reserve_scalar` の返す1と直後の残量から許可結果を復元し、0なら不足として、
+型付き版と独立した広い整数のモデルの結果・全セルを照合する。
+
+`record` は許可の場合だけ残量を書き、不足なら書込容量0でも成功する。
+`audited` は先に監査カウンタを増やす。不足のときも更新が確定するが、
+`strict=true` なら `Aborted(7)` で破棄する。これらはそれぞれ独立した取引。
+列挙型は16バリアントまで。幅はタグ1と最大ペイロードの合計で16まで。
+
+| 取引 | I | regs | K | R | W |
+|---|---:|---:|---:|---:|---:|
+| reserve | 10 | 8 | 8 | 1 | 1 |
+| reserve_scalar | 8 | 4 | 7 | 1 | 1 |
+| record | 5 | 1 | 4 | 0 | 1 |
+| audited | 20 | 14 | 15 | 2 | 2 |
+
+`quota-<方式ID>.txt` は初期値 `[100, 7]`、各試行の読書き合計は予約2回、監査付き4回、記録1回。
+競合注入で両方向の分岐変更を試す。実バックエンドのテストではコミット直前に別の予約を実行し、
+楽観的な方式では再試行が別のアームを選ぶことを検査する。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test sequential extensions::quota
+cargo +stable test --locked -p stm-conformance --test differential quota_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential quota_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+STM_REPLAY="$(grep '^quota-audited ' target/stm-opacity/quota-norec-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_norec -- --ignored --nocapture
+```

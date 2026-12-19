@@ -98,7 +98,11 @@ mod structures;
 #[path = "values.rs"]
 mod values;
 
+#[path = "quota.rs"]
+mod quota;
+
 pub(super) fn check<B: Backend>() {
+    exhaust::<B, _>("quota-", quota::CASES);
     exhaust::<B, _>("values-", values::CASES);
     exhaust::<B, _>("scatter-", values::SCATTER);
     exhaust::<B, _>("structures-", structures::CASES);
@@ -112,6 +116,9 @@ pub(super) fn check<B: Backend>() {
 }
 
 pub(super) fn replay<B: Backend>(name: &str, choices: &str) {
+    if let Some(&case) = quota::CASES.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
     if let Some(&case) = values::CASES.iter().find(|case| case.name() == name) {
         return replay_one::<B, _>(case, choices);
     }

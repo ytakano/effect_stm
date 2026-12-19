@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 mod hash;
 mod values;
-pub use values::{Definitions, Record, StructDef, Values, normalized_name, reserved_type};
+pub use values::{
+    Arm, Definitions, EnumDef, Record, StructDef, TypeDef, Values, normalized_name, reserved_type,
+};
 mod pool;
 pub use pool::{ExpansionLimits, Level, PoolOperation, PoolPolicy, PoolStep};
 
@@ -11,6 +13,7 @@ pub const MAX_INSTRUCTIONS: usize = 256;
 pub const MAX_REGISTERS: usize = 64;
 pub const MAX_CELLS: usize = 32;
 pub const MAX_SCALARS: usize = 16;
+pub const MAX_VARIANTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Argument {
@@ -37,6 +40,9 @@ pub enum Type {
     U32,
     Bool,
     Struct(usize),
+    Enum(usize),
+    /// Width accounting only. This is never an addressable operand.
+    EnumPayload,
     /// Null or a one-based node number, with generation bits for a pool.
     Ref(usize),
     /// Absolute slot of a root or link storing a reference to this argument.
@@ -58,6 +64,8 @@ pub enum Value {
     Bool(bool),
     /// Scalar field of a struct input.
     Component(usize, usize),
+    /// The scalar at a declaration index in the arm beginning at this PC.
+    Payload(usize, usize),
     Record(usize),
     Scalar(usize),
     Register(usize),
@@ -99,6 +107,26 @@ pub enum Expression {
 pub enum Instruction {
     /// Registers are assigned once, in ascending order starting at zero.
     Let(usize, Expression),
+    Construct {
+        dst: usize,
+        id: usize,
+        tag: usize,
+        fields: usize,
+    },
+    CopyEnum {
+        dst: usize,
+        id: usize,
+        value: Value,
+    },
+    /// The optional result range is assigned after all arm-local registers.
+    Match {
+        value: Value,
+        id: usize,
+        arms: usize,
+        end: usize,
+        result: Option<(usize, Type)>,
+    },
+    Yield(Value),
     Write(usize, Value),
     WriteAt(usize, Value),
     Free(usize, Value),
@@ -256,6 +284,14 @@ struct Path {
     length: usize,
 }
 
+#[derive(Clone, Copy)]
+struct ArmScope {
+    end: usize,
+    variant: (usize, usize),
+    helper_depth: usize,
+    join: Option<(usize, Type, u64)>,
+}
+
 fn merge(entry: &mut Option<Path>, incoming: Path) {
     if let Some(path) = entry {
         path.initialized &= incoming.initialized;
@@ -310,7 +346,7 @@ impl Program {
                 }
                 Argument::Cell | Argument::Array(_) => cells += 1,
                 Argument::Scalar => scalars += 1,
-                Argument::Typed(t @ (Type::Bool | Type::Struct(_))) => {
+                Argument::Typed(t @ (Type::Bool | Type::Struct(_) | Type::Enum(_))) => {
                     scalars += values
                         .width(*t)
                         .ok_or_else(|| fail(Error::InvalidArgument))?;
@@ -329,6 +365,12 @@ impl Program {
             return Err(fail(Error::TooManyInstructions));
         }
 
+        let mut arms_seen = 0;
+        let mut payloads_seen = 0;
+        let mut arm_entries: Vec<Option<ArmScope>> = vec![None; len];
+        let mut active_arms: Vec<ArmScope> = Vec::new();
+        let mut joins = vec![None; len];
+        let mut yielded = vec![false; len];
         let mut records = values.records.iter().enumerate().peekable();
         let mut registers = Vec::new();
         let mut operations = Vec::new();
@@ -361,6 +403,29 @@ impl Program {
             if frames.last().is_some_and(|&(end, _, _)| end == pc) {
                 frames.pop();
             }
+            while active_arms.last().is_some_and(|arm| arm.end == pc) {
+                active_arms.pop();
+            }
+            if let Some(arm) = arm_entries[pc] {
+                active_arms.push(arm);
+                ends.push(arm.end);
+            }
+            if let Some((dst, ty)) = joins[pc] {
+                if !yielded[pc] {
+                    return Err(at(Error::MissingExit));
+                }
+                if dst != registers.len() {
+                    return Err(at(Error::InvalidRegister));
+                }
+                registers.extend(
+                    values
+                        .components(ty)
+                        .ok_or_else(|| at(Error::InvalidType))?,
+                );
+                if registers.len() + temporaries > MAX_REGISTERS {
+                    return Err(at(Error::TooManyRegisters));
+                }
+            }
             scope_ends[pc] = *ends.last().unwrap();
             let mut path = entries[pc].ok_or_else(|| at(Error::Unreachable))?;
             path.length += 1;
@@ -386,7 +451,24 @@ impl Program {
                     let Some(Argument::Typed(Type::Struct(id))) = self.arguments.get(i) else {
                         return Err(at(Error::InvalidArgument));
                     };
-                    values.definitions[*id]
+                    values
+                        .definitions
+                        .structure(*id)
+                        .unwrap()
+                        .fields
+                        .get(field)
+                        .map(|f| f.1)
+                        .ok_or_else(|| at(Error::InvalidArgument))
+                }
+                Value::Payload(start, field) => {
+                    let arm = arm_entries
+                        .get(start)
+                        .copied()
+                        .flatten()
+                        .filter(|arm| start <= pc && pc < arm.end)
+                        .ok_or_else(|| at(Error::Uninitialized))?;
+                    let (id, tag) = arm.variant;
+                    values.definitions.enumeration(id).unwrap().variants[tag]
                         .fields
                         .get(field)
                         .map(|f| f.1)
@@ -402,6 +484,9 @@ impl Program {
                     .ok_or_else(|| at(Error::InvalidArgument)),
                 Value::Register(i) => {
                     let result = *registers.get(i).ok_or_else(|| at(Error::InvalidRegister))?;
+                    if result == Type::EnumPayload {
+                        return Err(at(Error::InvalidRegister));
+                    }
                     if path.initialized & (1 << i) == 0 {
                         return Err(at(Error::Uninitialized));
                     }
@@ -422,7 +507,7 @@ impl Program {
                 }
                 let def = values
                     .definitions
-                    .get(record.id)
+                    .structure(record.id)
                     .ok_or_else(|| at(Error::InvalidType))?;
                 if record.fields.len() != def.fields.len() {
                     return Err(at(Error::TypeMismatch));
@@ -457,7 +542,123 @@ impl Program {
                 Location::Cell(i) => argument(i, Argument::Cell).map(|_| Type::U32),
                 Location::Slot(reg) => slot_origin(reg).map(|(_, stored)| stored),
             };
+            // An ordinary branch cannot land in the next arm or at the
+            // enclosing helper continuation. Only Yield or Return may do so.
+            let escapes = |end: usize| {
+                end > scope_ends[pc]
+                    || frames.last().is_some_and(|&(exit, _, _)| end == exit)
+                    || active_arms.last().is_some_and(|arm| end == arm.end)
+            };
             match instruction {
+                Instruction::Construct { dst, id, .. } | Instruction::CopyEnum { dst, id, .. } => {
+                    let enum_type = Type::Enum(id);
+                    let width = values
+                        .width(enum_type)
+                        .ok_or_else(|| at(Error::InvalidType))?;
+                    if dst != registers.len() {
+                        return Err(at(Error::InvalidRegister));
+                    }
+                    if dst + width + temporaries > MAX_REGISTERS {
+                        return Err(at(Error::TooManyRegisters));
+                    }
+                    if let Instruction::Construct { tag, fields, .. } = instruction {
+                        let variant = values
+                            .definitions
+                            .enumeration(id)
+                            .unwrap()
+                            .variants
+                            .get(tag)
+                            .ok_or_else(|| at(Error::InvalidArgument))?;
+                        let operands = values
+                            .payloads
+                            .get(fields)
+                            .filter(|_| fields == payloads_seen)
+                            .ok_or_else(|| at(Error::InvalidArgument))?;
+                        payloads_seen += 1;
+                        if operands.len() != variant.fields.len() {
+                            return Err(at(Error::TypeMismatch));
+                        }
+                        for (i, &(field, value)) in operands.iter().enumerate() {
+                            if i != field || scalar(value)? != variant.fields[i].1 {
+                                return Err(at(Error::TypeMismatch));
+                            }
+                        }
+                    } else if let Instruction::CopyEnum { value, .. } = instruction {
+                        expect(value, enum_type)?;
+                    }
+                    registers.extend(values.components(enum_type).unwrap());
+                    path.initialized |= ((1u64 << width) - 1) << dst;
+                }
+                Instruction::Match {
+                    value,
+                    id,
+                    arms,
+                    end,
+                    result,
+                } => {
+                    expect(value, Type::Enum(id))?;
+                    let variants = &values.definitions.enumeration(id).unwrap().variants;
+                    let list = values
+                        .arms
+                        .get(arms)
+                        .filter(|_| arms == arms_seen)
+                        .ok_or_else(|| at(Error::InvalidBranch))?;
+                    arms_seen += 1;
+                    if end > scope_ends[pc]
+                        || end <= pc + 1
+                        || list.len() != variants.len()
+                        || list[0].start != pc + 1
+                    {
+                        return Err(at(Error::InvalidBranch));
+                    }
+                    let join = if let Some((dst, ty)) = result {
+                        if end >= len || escapes(end) || joins[end].is_some() {
+                            return Err(at(Error::InvalidBranch));
+                        }
+                        let width = values.width(ty).ok_or_else(|| at(Error::TypeMismatch))?;
+                        if dst > MAX_REGISTERS - width {
+                            return Err(at(Error::TooManyRegisters));
+                        }
+                        joins[end] = result;
+                        Some((end, ty, path.initialized | (((1u64 << width) - 1) << dst)))
+                    } else {
+                        None
+                    };
+                    let mut seen = 0u16;
+                    for (index, &Arm { tag, start }) in list.iter().enumerate() {
+                        let limit = list.get(index + 1).map_or(end, |a| a.start);
+                        if tag >= variants.len()
+                            || seen & (1 << tag) != 0
+                            || start >= limit
+                            || limit > end
+                            || arm_entries[start].is_some()
+                        {
+                            return Err(at(Error::InvalidBranch));
+                        }
+                        seen |= 1 << tag;
+                        arm_entries[start] = Some(ArmScope {
+                            end: limit,
+                            variant: (id, tag),
+                            helper_depth: frames.len(),
+                            join,
+                        });
+                        merge(&mut entries[start], path);
+                    }
+                    continue;
+                }
+                Instruction::Yield(value) => {
+                    let arm = active_arms
+                        .last()
+                        .filter(|arm| arm.end == pc + 1 && arm.helper_depth == frames.len())
+                        .ok_or_else(|| at(Error::InvalidBranch))?;
+                    let (end, output, initialized) =
+                        arm.join.ok_or_else(|| at(Error::InvalidBranch))?;
+                    expect(value, output)?;
+                    path.initialized = initialized;
+                    yielded[end] = true;
+                    merge(&mut entries[end], path);
+                    continue;
+                }
                 Instruction::Let(dst, expr) => {
                     if registers.len() == MAX_REGISTERS {
                         return Err(at(Error::TooManyRegisters));
@@ -517,7 +718,7 @@ impl Program {
                             Type::Ref(_) if matches!(expr, Expression::Not(_)) => {
                                 return Err(at(Error::TypeMismatch));
                             }
-                            Type::Struct(_) | Type::Slot(_) | Type::RefSlot(_) => {
+                            Type::Enum(_) | Type::Struct(_) | Type::Slot(_) | Type::RefSlot(_) => {
                                 return Err(at(Error::TypeMismatch));
                             }
                             t => t,
@@ -630,7 +831,7 @@ impl Program {
                     let width = values
                         .width(output)
                         .ok_or_else(|| at(Error::TypeMismatch))?;
-                    if registers.len() + width > MAX_REGISTERS {
+                    if registers.len() + width + temporaries > MAX_REGISTERS {
                         return Err(at(Error::TooManyRegisters));
                     }
                     if dst != registers.len() {
@@ -642,11 +843,7 @@ impl Program {
                             .ok_or_else(|| at(Error::InvalidType))?,
                     );
                     if let Some(end) = end {
-                        if end <= pc + 1
-                            || end >= len
-                            || Some(&end) > ends.last()
-                            || frames.last().is_some_and(|&(exit, _, _)| end == exit)
-                        {
+                        if end <= pc + 1 || end >= len || escapes(end) {
                             return Err(at(Error::InvalidBranch));
                         }
                         let initialized = path.initialized | (((1u64 << width) - 1) << dst);
@@ -656,11 +853,7 @@ impl Program {
                 }
                 Instruction::If { condition, end } => {
                     expect(condition, Type::Bool)?;
-                    if end <= pc + 1
-                        || end >= len
-                        || Some(&end) > ends.last()
-                        || frames.last().is_some_and(|&(exit, _, _)| end == exit)
-                    {
+                    if end <= pc + 1 || end >= len || escapes(end) {
                         return Err(at(Error::InvalidBranch));
                     }
                     ends.push(end);
@@ -712,10 +905,15 @@ impl Program {
             if registers.len() + temporaries > MAX_REGISTERS {
                 return Err(at(Error::TooManyRegisters));
             }
-            if frames.last().is_some_and(|&(end, _, _)| end == pc + 1) {
+            if frames.last().is_some_and(|&(end, _, _)| end == pc + 1)
+                || active_arms.last().is_some_and(|arm| arm.end == pc + 1)
+            {
                 return Err(at(Error::MissingExit));
             }
             merge(&mut entries[pc + 1], path);
+        }
+        if arms_seen != values.arms.len() || payloads_seen != values.payloads.len() {
+            return Err(fail(Error::InvalidArgument));
         }
         if entries[len].is_some() {
             return Err(fail(Error::MissingExit));

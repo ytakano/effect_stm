@@ -14,17 +14,36 @@ pub enum Input {
     Slot(usize),
     Array(usize),
     Arena(usize),
-    Pool { base: usize, worker: usize },
+    Pool {
+        base: usize,
+        worker: usize,
+    },
     Scalar(u32),
     Bool(bool),
-    Struct { id: usize, fields: Vec<Scalar> },
+    Struct {
+        id: usize,
+        fields: Vec<Scalar>,
+    },
+    Enum {
+        id: usize,
+        tag: usize,
+        fields: Vec<Scalar>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output {
     U32(u32),
     Bool(bool),
-    Struct { id: usize, fields: Vec<Scalar> },
+    Struct {
+        id: usize,
+        fields: Vec<Scalar>,
+    },
+    Enum {
+        id: usize,
+        tag: usize,
+        fields: Vec<Scalar>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +52,21 @@ pub enum Scalar {
     Bool(bool),
 }
 impl Scalar {
+    fn from_word(ty: Type, n: u32) -> Self {
+        match ty {
+            Type::U32 => Self::U32(n),
+            Type::Bool => Self::Bool(n != 0),
+            _ => unreachable!(),
+        }
+    }
+
+    fn word(self) -> u32 {
+        match self {
+            Self::U32(n) => n,
+            Self::Bool(b) => u32::from(b),
+        }
+    }
+
     fn ty(self) -> Type {
         match self {
             Self::U32(_) => Type::U32,
@@ -100,15 +134,35 @@ pub fn run_typed(
         return Err(InputError::Arity);
     }
     for (index, pair) in inputs.iter().zip(program.arguments()).enumerate() {
-        if let (Input::Struct { id, fields }, Argument::Typed(Type::Struct(expected))) = pair {
+        if let (Input::Enum { id, tag, fields }, Argument::Typed(Type::Enum(expected))) = pair {
+            let variant = program
+                .values()
+                .definitions
+                .enumeration(*expected)
+                .unwrap()
+                .variants
+                .get(*tag)
+                .ok_or(InputError::Type(index))?;
             if id != expected
                 || !fields
                     .iter()
                     .map(|v| v.ty())
-                    .eq(program.values().definitions[*expected]
-                        .fields
-                        .iter()
-                        .map(|f| f.1))
+                    .eq(variant.fields.iter().map(|f| f.1))
+            {
+                return Err(InputError::Type(index));
+            }
+            continue;
+        }
+        if let (Input::Struct { id, fields }, Argument::Typed(Type::Struct(expected))) = pair {
+            if id != expected
+                || !fields.iter().map(|v| v.ty()).eq(program
+                    .values()
+                    .definitions
+                    .structure(*expected)
+                    .unwrap()
+                    .fields
+                    .iter()
+                    .map(|f| f.1))
             {
                 return Err(InputError::Type(index));
             }
@@ -153,6 +207,19 @@ pub fn run_typed(
     unreachable!("the attempt limit is positive")
 }
 
+#[derive(Clone)]
+struct EnumValue {
+    tag: usize,
+    fields: Vec<Scalar>,
+}
+
+fn put_enum(enums: &mut Vec<Option<EnumValue>>, dst: usize, value: EnumValue) {
+    if enums.len() <= dst {
+        enums.resize_with(dst + 1, || None);
+    }
+    enums[dst] = Some(value);
+}
+
 fn evaluate(
     program: &VerifiedProgram,
     inputs: &[Input],
@@ -170,6 +237,13 @@ fn evaluate(
     // Verified booleans occupy their own registers and are encoded as 0/1.
     let mut registers = vec![0; program.registers().len()];
     let mut slots = vec![0usize; program.registers().len()];
+    let mut enums = Vec::<Option<EnumValue>>::new();
+    let mut payloads = if program.values().arms.is_empty() {
+        Vec::new()
+    } else {
+        vec![Vec::new(); program.instructions().len()]
+    };
+    let mut joins = Vec::new();
     let mut returns = Vec::new();
     let mut pc = 0;
     while budget > 0 {
@@ -189,6 +263,7 @@ fn evaluate(
                 registers: &mut registers,
                 slots: &mut slots,
                 inputs,
+                payloads: &payloads,
             }
             .execute(program.instructions()[pc], block, store, &mut budget)?;
             pc += 1;
@@ -196,11 +271,64 @@ fn evaluate(
         }
         budget -= 1;
         store.instruction();
-        let value = |v| operand(v, inputs, &registers);
+        let value = |v| operand(v, inputs, &registers, &payloads);
+        let enum_value = |v| match v {
+            Value::Scalar(i) => {
+                let Input::Enum { tag, fields, .. } = &inputs[i] else {
+                    unreachable!()
+                };
+                EnumValue {
+                    tag: *tag,
+                    fields: fields.clone(),
+                }
+            }
+            Value::Register(r) => enums[r].clone().unwrap(),
+            _ => unreachable!(),
+        };
         let instruction = program.instructions()[pc];
         pc += 1;
         match instruction {
             Instruction::Reserve { .. } => {}
+            Instruction::Construct {
+                dst,
+                id,
+                tag,
+                fields,
+            } => {
+                let variant = &program
+                    .values()
+                    .definitions
+                    .enumeration(id)
+                    .unwrap()
+                    .variants[tag];
+                let fields = program.values().payloads[fields]
+                    .iter()
+                    .map(|&(index, v)| Scalar::from_word(variant.fields[index].1, value(v)))
+                    .collect();
+                put_enum(&mut enums, dst, EnumValue { tag, fields });
+            }
+            Instruction::CopyEnum { dst, value: v, .. } => {
+                let result = enum_value(v);
+                put_enum(&mut enums, dst, result);
+            }
+            Instruction::Match {
+                value: v,
+                arms,
+                end,
+                result,
+                ..
+            } => {
+                let subject = enum_value(v);
+                pc = program.values().arms[arms]
+                    .iter()
+                    .find(|a| a.tag == subject.tag)
+                    .unwrap()
+                    .start;
+                payloads[pc] = subject.fields;
+                if let Some((dst, ty)) = result {
+                    joins.push((dst, end, ty));
+                }
+            }
             Instruction::Free(..) => unreachable!("verified pool expansion"),
             Instruction::Let(dst, Expression::Root(i) | Expression::Tail(i)) => {
                 let base = match inputs[i] {
@@ -277,7 +405,9 @@ fn evaluate(
                     Expression::Less(a, b) => u32::from(value(a) < value(b)),
                     Expression::Equal(a, b) => u32::from(value(a) == value(b)),
                     Expression::Not(v) => match program.registers()[dst] {
-                        stm_ir::Type::Struct(_)
+                        stm_ir::Type::Enum(_)
+                        | stm_ir::Type::EnumPayload
+                        | stm_ir::Type::Struct(_)
                         | stm_ir::Type::Slot(_)
                         | stm_ir::Type::RefSlot(_)
                         | stm_ir::Type::Ref(_) => {
@@ -333,14 +463,40 @@ fn evaluate(
                 }
             }
             Instruction::Inline { dst, end } | Instruction::TypedInline { dst, end, .. } => {
-                returns.push((dst, end))
+                let ty = match instruction {
+                    Instruction::TypedInline { result, .. } => result,
+                    _ => Type::U32,
+                };
+                returns.push(((dst, end, ty), joins.len()))
             }
             Instruction::Check(v) => {
                 if value(v) == 0 {
                     return Err(Fault::WouldBlock);
                 }
             }
-            Instruction::Return(v) => {
+            Instruction::Return(v) | Instruction::Yield(v) => {
+                let target = if matches!(instruction, Instruction::Yield(_)) {
+                    Some(joins.pop().unwrap())
+                } else {
+                    returns.pop().map(|(target, depth)| {
+                        // An early return bypasses only matches within this helper.
+                        joins.truncate(depth);
+                        target
+                    })
+                };
+                if let Type::Enum(id) = target.map_or(program.result_type(), |(_, _, ty)| ty) {
+                    let result = enum_value(v);
+                    if let Some((dst, end, _)) = target {
+                        put_enum(&mut enums, dst, result);
+                        pc = end;
+                        continue;
+                    }
+                    return Ok(Output::Enum {
+                        id,
+                        tag: result.tag,
+                        fields: result.fields,
+                    });
+                }
                 if let Value::Record(i) = v {
                     let record = &program.values().records[i];
                     let words = record
@@ -348,20 +504,20 @@ fn evaluate(
                         .iter()
                         .map(|&(_, v)| value(v))
                         .collect::<Vec<_>>();
-                    if let Some((dst, end)) = returns.pop() {
+                    if let Some((dst, end, _)) = target {
                         registers[dst..dst + words.len()].copy_from_slice(&words);
                         pc = end;
                         continue;
                     }
-                    let fields = program.values().definitions[record.id]
+                    let fields = program
+                        .values()
+                        .definitions
+                        .structure(record.id)
+                        .unwrap()
                         .fields
                         .iter()
                         .zip(words)
-                        .map(|(field, n)| match field.1 {
-                            Type::U32 => Scalar::U32(n),
-                            Type::Bool => Scalar::Bool(n != 0),
-                            _ => unreachable!(),
-                        })
+                        .map(|(field, n)| Scalar::from_word(field.1, n))
                         .collect();
                     return Ok(Output::Struct {
                         id: record.id,
@@ -369,7 +525,7 @@ fn evaluate(
                     });
                 }
                 let result = value(v);
-                let Some((dst, end)) = returns.pop() else {
+                let Some((dst, end, _)) = target else {
                     return Ok(match program.result_type() {
                         Type::U32 => Output::U32(result),
                         Type::Bool => Output::Bool(result != 0),
@@ -386,7 +542,7 @@ fn evaluate(
     Err(Fault::Budget)
 }
 
-fn operand(v: Value, inputs: &[Input], registers: &[u32]) -> u32 {
+fn operand(v: Value, inputs: &[Input], registers: &[u32], payloads: &[Vec<Scalar>]) -> u32 {
     match v {
         Value::Constant(n) => n,
         Value::Bool(b) => u32::from(b),
@@ -395,14 +551,12 @@ fn operand(v: Value, inputs: &[Input], registers: &[u32]) -> u32 {
             Input::Bool(b) => u32::from(b),
             _ => unreachable!(),
         },
+        Value::Payload(start, field) => payloads[start][field].word(),
         Value::Component(i, j) => {
             let Input::Struct { fields, .. } = &inputs[i] else {
                 unreachable!()
             };
-            match fields[j] {
-                Scalar::U32(n) => n,
-                Scalar::Bool(b) => u32::from(b),
-            }
+            fields[j].word()
         }
         Value::Register(i) => registers[i],
         Value::Record(_) => unreachable!("expected a scalar"),

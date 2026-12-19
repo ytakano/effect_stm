@@ -72,6 +72,8 @@ fn struct_input_validation_and_atomic_inline_result() {
         }]
         .into(),
         mentions: vec![],
+        arms: vec![],
+        payloads: vec![],
         records: vec![
             Group {
                 pc: 2,
@@ -126,4 +128,139 @@ fn struct_input_validation_and_atomic_inline_result() {
         })
     );
     assert_eq!(store.0, 1);
+}
+
+#[test]
+fn validate_enum_inputs_before_begin_and_discard_inner_joins_on_early_return() {
+    use stm_ir::{Arm, Definitions, EnumDef, StructDef, TypeDef, Values};
+    use stm_reference::Scalar::{Bool as Flag, U32};
+    let ty = Type::Enum(0);
+    let definition = |name: &str| {
+        TypeDef::Enum(EnumDef {
+            name: name.into(),
+            variants: vec![
+                StructDef {
+                    name: "Data".into(),
+                    fields: vec![("n".into(), Type::U32), ("flag".into(), Type::Bool)],
+                },
+                StructDef {
+                    name: "Stop".into(),
+                    fields: vec![],
+                },
+            ],
+        })
+    };
+    let values = Values {
+        definitions: Definitions::new(vec![definition("E"), definition("Other")]),
+        arms: vec![
+            vec![Arm { tag: 0, start: 1 }, Arm { tag: 1, start: 7 }],
+            vec![Arm { tag: 1, start: 3 }, Arm { tag: 0, start: 4 }],
+        ],
+        payloads: vec![vec![(0, Constant(42)), (1, Bool(false))]],
+        ..Values::default()
+    };
+    let p = Program {
+        arguments: vec![Argument::Typed(ty)],
+        instructions: vec![
+            Match {
+                value: Scalar(0),
+                id: 0,
+                arms: 0,
+                end: 9,
+                result: Some((9, ty)),
+            },
+            TypedInline {
+                dst: 0,
+                end: 6,
+                result: ty,
+            },
+            Match {
+                value: Scalar(0),
+                id: 0,
+                arms: 1,
+                end: 5,
+                result: Some((3, ty)),
+            },
+            Yield(Scalar(0)),
+            Return(Scalar(0)),
+            Return(Register(3)),
+            Yield(Register(0)),
+            Construct {
+                dst: 6,
+                id: 0,
+                tag: 0,
+                fields: 0,
+            },
+            Yield(Register(6)),
+            CopyEnum {
+                dst: 12,
+                id: 0,
+                value: Register(9),
+            },
+            Return(Register(12)),
+        ],
+    }
+    .verify_values(PoolPolicy::FreeList, ty, values)
+    .unwrap();
+    assert_eq!((p.longest_path(), p.registers().len()), (8, 15));
+    let mut store = Model::default();
+    let run =
+        |store: &mut Model, input, budget| run_typed(&p, &[input], store, NonZeroU32::MIN, budget);
+    for (id, tag, fields) in [
+        (0, 2, vec![]),
+        (0, usize::MAX, vec![]),
+        (1, 0, vec![U32(4), Flag(true)]),
+        (usize::MAX, 0, vec![U32(4), Flag(true)]),
+        (0, 1, vec![U32(1)]),
+        (0, 0, vec![U32(3)]),
+        (0, 0, vec![Flag(false), U32(4)]),
+        (0, 0, vec![U32(1), U32(0)]),
+        (0, 0, vec![U32(1), Flag(true), U32(1)]),
+    ] {
+        assert_eq!(
+            run(&mut store, Input::Enum { id, tag, fields }, 8),
+            Err(InputError::Type(0))
+        );
+    }
+    assert_eq!(
+        run(
+            &mut store,
+            Input::Struct {
+                id: 0,
+                fields: vec![U32(1), Flag(true)]
+            },
+            8
+        ),
+        Err(InputError::Type(0))
+    );
+    assert_eq!(store.0, 0);
+    for (tag, fields, result, k) in [
+        (0, vec![U32(9), Flag(true)], vec![U32(9), Flag(true)], 7),
+        (1, vec![], vec![U32(42), Flag(false)], 5),
+    ] {
+        for budget in 0..=9 {
+            let outcome = run(
+                &mut store,
+                Input::Enum {
+                    id: 0,
+                    tag,
+                    fields: fields.clone(),
+                },
+                budget,
+            )
+            .unwrap();
+            let expected = if budget < k {
+                Err(Fault::Budget)
+            } else {
+                Ok(Output::Enum {
+                    id: 0,
+                    tag: 0,
+                    fields: result.clone(),
+                })
+            };
+            assert_eq!(outcome.result, expected);
+            assert_eq!((outcome.attempts, outcome.conflicts), (1, 0));
+        }
+    }
+    assert_eq!(store.0, 20);
 }

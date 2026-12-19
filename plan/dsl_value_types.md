@@ -1,6 +1,6 @@
 # DSL の値型とトランザクションの入出力
 
-[Issue #1](https://github.com/ytakano/effect_stm/issues/1) の仕様。V1・V2 を実装済み。V3・V4 は未実装。
+[Issue #1](https://github.com/ytakano/effect_stm/issues/1) の仕様。V1〜V3 を実装済み。V4 は未実装。
 [実行例と再生方法](../crates/stm-conformance/README.md#dsl-の値型)を参照。
 [拡張1〜4c](dsl_extensions.md) の実行規則を引き継ぎ、引数・ローカル値・成功結果の型を広げる。
 [Issue #3 の型付きノード](typed_nodes.md) は V2 完了後に着手できる。共有セルへの配置はそちらで定める。
@@ -8,7 +8,7 @@
 
 ## 1. 予約判定で使う型
 
-次は V3 までの構文例。ここでは `bytes` を要求サイズ、`own_size` を予約自体の管理費用とし、
+次は [V3 の取引例](../crates/stm-workloads/src/quota.rs)の抜粋。ここでは `bytes` を要求サイズ、`own_size` を予約自体の管理費用とし、
 合計を空き容量から引く。両方ともバイト単位で、0 も有効とする。
 
 ```rust

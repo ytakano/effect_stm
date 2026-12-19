@@ -14,6 +14,8 @@ fn values(pc: usize, fields: Vec<(usize, stm_ir::Value)>) -> Values {
     Values {
         definitions: vec![definition("Pair", 2), definition("Other", 2)].into(),
         mentions: vec![],
+        arms: vec![],
+        payloads: vec![],
         records: vec![Group {
             pc,
             id: 0,
@@ -35,6 +37,8 @@ fn reject_invalid_tables_including_unused_entries() {
             Values {
                 definitions: d,
                 mentions: vec![],
+                arms: vec![],
+                payloads: vec![],
                 records: vec![],
             },
         )
@@ -190,6 +194,8 @@ fn width_and_register_range_checked_before_setting_initialization_bits() {
         let v = Values {
             definitions: vec![definition("Data", width)].into(),
             mentions: vec![],
+            arms: vec![],
+            payloads: vec![],
             records: vec![],
         };
         assert_eq!(
@@ -295,6 +301,8 @@ fn malformed_tables_and_non_values_have_no_components() {
         let values = Values {
             definitions: vec![d].into(),
             mentions: vec![],
+            arms: vec![],
+            payloads: vec![],
             records: vec![],
         };
         assert!(values.components(Type::Struct(0)).is_none());
@@ -324,6 +332,8 @@ fn discarded_type_uses_are_checked_but_never_create_operands() {
             Values {
                 definitions: vec![definition("Pair", 2)].into(),
                 mentions,
+                arms: vec![],
+                payloads: vec![],
                 records: vec![],
             },
         )

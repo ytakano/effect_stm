@@ -326,6 +326,24 @@ pub struct ExpansionLimits {
 }
 
 impl ExpansionLimits {
+    /// Reserve the join after all arms, when its result type is known.
+    pub fn finish_join(
+        &mut self,
+        dst: usize,
+        ty: crate::Type,
+        values: &crate::Values,
+    ) -> Result<(), Error> {
+        if dst != self.slots.len() {
+            return Err(Error::InvalidRegister);
+        }
+        let width = values.width(ty).ok_or(Error::InvalidType)?;
+        if dst + width + self.temporaries > MAX_REGISTERS {
+            return Err(Error::TooManyRegisters);
+        }
+        self.slots.resize(dst + width, None);
+        Ok(())
+    }
+
     /// Account for one outer instruction in SSA order. Use the same closed
     /// expansions as verification so the first excess is diagnosed at its span.
     pub fn charge(
@@ -348,6 +366,8 @@ impl ExpansionLimits {
 
         let destination = match op {
             Let(dst, _)
+            | Instruction::Construct { dst, .. }
+            | Instruction::CopyEnum { dst, .. }
             | Inline { dst, .. }
             | Instruction::TypedInline { dst, .. }
             | Instruction::Reserve { dst, .. } => Some(dst),
@@ -403,6 +423,9 @@ impl ExpansionLimits {
             return Err(Error::TooManyInstructions);
         }
         let width = match op {
+            Instruction::Construct { id, .. } | Instruction::CopyEnum { id, .. } => values
+                .width(crate::Type::Enum(id))
+                .ok_or(Error::InvalidType)?,
             Instruction::TypedInline { result, .. } | Instruction::Reserve { result, .. } => {
                 values.width(result).ok_or(Error::InvalidType)?
             }

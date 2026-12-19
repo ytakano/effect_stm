@@ -27,6 +27,15 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// public Copy type with public scalar fields. Construct it by naming every
 /// field exactly once. Expressions run in source order. Access a field with
 /// `x.next`. Booleans support `true`, `false`, `!` and `==`.
+///
+/// Enums such as `pub enum Reply { Granted { remaining: u32 }, Full }` can
+/// be passed and returned by value. Use qualified variant names and a block
+/// per arm, as in `match x { Reply::Granted { remaining: n } => { n },
+/// Reply::Full => { 0 } }`. Bind every payload field once. The subject runs
+/// once and only the selected block executes. All variants must be covered
+/// exactly once. Only values with the same public type can join. An early
+/// return exits the innermost helper or transaction.
+///
 /// The DSL supports immutable
 /// `let` bindings, `if` without `else`, `return` or a final expression, checked
 /// `+`, `-`, `*`, `/`, `%`, shifts, bitwise `&`, `^`, `|`, unary `!` (also on
@@ -97,7 +106,10 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// return costs one instruction, and each entry reserves the result width.
 /// Expanded programs allow 256 instructions, 64 registers, 32 cell inputs
 /// and a total value input width of 16. A scalar occupies one component.
-/// A struct occupies one component per field, up to 16.
+/// A struct occupies one component per field, up to 16. An enum has at
+/// most 16 variants and uses one tag plus its largest payload, up to 16
+/// components in total. Constructing or copying an enum costs one
+/// instruction, as does each match and each executed arm yield.
 ///
 /// Each transaction's `bind` checks handle ownership and fixes the inputs.
 /// `Call::run` retries only conflicts and returns a [`Report`] after cleanup.

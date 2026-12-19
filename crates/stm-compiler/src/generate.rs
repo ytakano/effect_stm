@@ -51,21 +51,39 @@ pub fn generated_source(module: &Module) -> TokenStream {
     emit(module, &[], quote!(::stm))
 }
 
-fn declaration(def: &stm_ir::StructDef, runtime: &TokenStream) -> TokenStream {
-    let name = Ident::new(&def.name, Span::call_site());
-    let fields = def.fields.iter().map(|(name, ty)| {
-        let name = Ident::new(name, Span::call_site());
-        let ty = match ty {
-            Type::U32 => quote!(#runtime::__core::primitive::u32),
-            Type::Bool => quote!(#runtime::__core::primitive::bool),
-            _ => unreachable!(),
-        };
-        quote!(pub #name:#ty,)
-    });
+fn declaration(def: &stm_ir::TypeDef, runtime: &TokenStream) -> TokenStream {
+    let name = Ident::new(def.name(), Span::call_site());
+    let fields = |d: &stm_ir::StructDef, public: bool| {
+        let visibility = public.then(|| quote!(pub));
+        let fields = d.fields.iter().map(|(name, ty)| {
+            let name = Ident::new(name, Span::call_site());
+            let ty = match ty {
+                Type::U32 => quote!(#runtime::__core::primitive::u32),
+                Type::Bool => quote!(#runtime::__core::primitive::bool),
+                _ => unreachable!(),
+            };
+            quote!(#visibility #name:#ty,)
+        });
+        quote!({#(#fields)*})
+    };
+    let declaration = match def {
+        stm_ir::TypeDef::Struct(d) => {
+            let body = fields(d, true);
+            quote!(pub struct #name #body)
+        }
+        stm_ir::TypeDef::Enum(d) => {
+            let variants = d.variants.iter().map(|variant| {
+                let name = Ident::new(&variant.name, Span::call_site());
+                let body = (!variant.fields.is_empty()).then(|| fields(variant, false));
+                quote!(#name #body,)
+            });
+            quote!(pub enum #name { #(#variants)* })
+        }
+    };
     quote! {
         #[derive(#runtime::__core::marker::Copy, #runtime::__core::clone::Clone,
             #runtime::__core::fmt::Debug, #runtime::__core::cmp::PartialEq, #runtime::__core::cmp::Eq)]
-        pub struct #name { #(#fields)* }
+        #declaration
     }
 }
 
@@ -231,8 +249,9 @@ fn pool_shape(program: &VerifiedProgram) -> Option<(u32, u32)> {
 
 fn rust_type(program: &VerifiedProgram, ty: Type) -> TokenStream {
     match ty {
-        Type::Struct(id) => {
-            let name = Ident::new(&program.values().definitions[id].name, Span::call_site());
+        Type::EnumPayload => unreachable!(),
+        Type::Struct(id) | Type::Enum(id) => {
+            let name = Ident::new(program.values().definitions[id].name(), Span::call_site());
             quote!(super::#name)
         }
         Type::Slot(_) | Type::RefSlot(_) => quote!(primitive::usize),
@@ -422,20 +441,24 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
 
 fn value(program: &VerifiedProgram, v: Value) -> TokenStream {
     match v {
+        Value::Payload(start, field) => {
+            let ident = format_ident!("_arm{start}_field{field}");
+            quote!(#ident)
+        }
         Value::Component(i, j) => {
             let Argument::Typed(Type::Struct(id)) = program.arguments()[i] else {
                 unreachable!()
             };
             let arg = argument(i);
             let field = Ident::new(
-                &program.values().definitions[id].fields[j].0,
+                &program.values().definitions.structure(id).unwrap().fields[j].0,
                 Span::call_site(),
             );
             quote!(self.#arg.#field)
         }
         Value::Record(i) => {
             let record = &program.values().records[i];
-            let def = &program.values().definitions[record.id];
+            let def = program.values().definitions.structure(record.id).unwrap();
             let ty = rust_type(program, Type::Struct(record.id));
             let fields = record.fields.iter().map(|&(j, v)| {
                 let name = Ident::new(&def.fields[j].0, Span::call_site());
@@ -595,6 +618,56 @@ fn expression(program: &VerifiedProgram, expr: Expression) -> TokenStream {
     }
 }
 
+// Use the same declaration order for constructor operands and pattern aliases.
+fn variant(
+    program: &VerifiedProgram,
+    id: usize,
+    tag: usize,
+    operand: impl Fn(usize) -> TokenStream,
+) -> TokenStream {
+    let ty = rust_type(program, Type::Enum(id));
+    let variant = &program
+        .values()
+        .definitions
+        .enumeration(id)
+        .unwrap()
+        .variants[tag];
+    let name = Ident::new(&variant.name, Span::call_site());
+    let fields = (!variant.fields.is_empty()).then(|| {
+        let bindings = variant.fields.iter().enumerate().map(|(i, (name, _))| {
+            let name = Ident::new(name, Span::call_site());
+            let v = operand(i);
+            quote!(#name:#v,)
+        });
+        quote!({#(#bindings)*})
+    });
+    quote!(#ty::#name #fields)
+}
+
+fn bind_result(program: &VerifiedProgram, dst: usize, result: Type) -> TokenStream {
+    let ty = rust_type(program, result);
+    let reg = if let Type::Struct(id) = result {
+        let fields = program
+            .values()
+            .definitions
+            .structure(id)
+            .unwrap()
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(j, (name, _))| {
+                let name = Ident::new(name, Span::call_site());
+                let reg = register(dst + j);
+                quote!(#name:#reg,)
+            });
+        quote!(#ty {#(#fields)*})
+    } else {
+        let reg = register(dst);
+        quote!(#reg)
+    };
+    quote!(let #reg: #ty =)
+}
+
 // Verification guarantees properly nested forward branches. Build one Rust
 // block per branch, including when several branches share a join point.
 fn body(program: &VerifiedProgram) -> TokenStream {
@@ -602,38 +675,70 @@ fn body(program: &VerifiedProgram) -> TokenStream {
     enum Block {
         Branch(TokenStream),
         Helper(usize, Type),
+        Arm {
+            pc: usize,
+            index: usize,
+            cases: TokenStream,
+        },
     }
     let mut blocks = Vec::new();
     let mut labels: Vec<syn::Lifetime> = Vec::new();
     let mut code = TokenStream::new();
-    for (pc, &op) in program.instructions().iter().enumerate() {
+    for pc in 0..=program.instructions().len() {
         while matches!(blocks.last(), Some((end, _, _)) if *end == pc) {
             let (_, condition, mut parent): (_, _, TokenStream) = blocks.pop().unwrap();
             match condition {
                 Block::Branch(test) => parent.extend(quote!(if #test { #code })),
                 Block::Helper(dst, result) => {
-                    let ty = rust_type(program, result);
-                    let reg = if let Type::Struct(id) = result {
-                        let fields = program.values().definitions[id]
-                            .fields
-                            .iter()
-                            .enumerate()
-                            .map(|(j, (name, _))| {
-                                let name = Ident::new(name, Span::call_site());
-                                let reg = register(dst + j);
-                                quote!(#name:#reg,)
-                            });
-                        quote!(#ty {#(#fields)*})
-                    } else {
-                        let reg = register(dst);
-                        quote!(#reg)
-                    };
+                    let binding = bind_result(program, dst, result);
                     let label = labels.pop().unwrap();
-                    parent.extend(quote!(let #reg: #ty = #label: { #code };));
+                    parent.extend(quote!(#binding #label: { #code };));
+                }
+                Block::Arm {
+                    pc: owner,
+                    index,
+                    mut cases,
+                } => {
+                    let Instruction::Match {
+                        id,
+                        value: subject,
+                        arms,
+                        end,
+                        result,
+                    } = program.instructions()[owner]
+                    else {
+                        unreachable!()
+                    };
+                    let list = &program.values().arms[arms];
+                    let arm = list[index];
+                    let pattern = variant(program, id, arm.tag, |i| {
+                        value(Value::Payload(arm.start, i))
+                    });
+                    cases.extend(quote!(#pattern => {#code},));
+                    if pc != end {
+                        let next = list.get(index + 2).map_or(end, |arm| arm.start);
+                        blocks.push((
+                            next,
+                            Block::Arm {
+                                pc: owner,
+                                index: index + 1,
+                                cases,
+                            },
+                            parent,
+                        ));
+                        code = TokenStream::new();
+                        break;
+                    }
+                    let binding = result.map(|(dst, ty)| bind_result(program, dst, ty));
+                    let subject = value(subject);
+                    parent.extend(quote!(#binding match #subject {#cases};));
                 }
             }
             code = parent;
         }
+        let Some(&op) = program.instructions().get(pc) else {
+            break;
+        };
         if let Some(block) = program.pool_operation(pc) {
             code.extend(pool::emit(program, op, block));
             continue;
@@ -643,6 +748,37 @@ fn body(program: &VerifiedProgram) -> TokenStream {
         }));
         match op {
             Instruction::Reserve { .. } => {}
+            Instruction::Match { arms, end, .. } => {
+                let next = program.values().arms[arms]
+                    .get(1)
+                    .map_or(end, |arm| arm.start);
+                blocks.push((
+                    next,
+                    Block::Arm {
+                        pc,
+                        index: 0,
+                        cases: TokenStream::new(),
+                    },
+                    std::mem::take(&mut code),
+                ));
+            }
+            Instruction::Yield(v) => code.extend(value(v)),
+            Instruction::Construct {
+                dst,
+                id,
+                tag,
+                fields,
+            } => {
+                let operands = &program.values().payloads[fields];
+                let expr = variant(program, id, tag, |i| value(operands[i].1));
+                let reg = register(dst);
+                code.extend(quote!(let #reg = #expr;));
+            }
+            Instruction::CopyEnum { dst, value: v, .. } => {
+                let reg = register(dst);
+                let expr = value(v);
+                code.extend(quote!(let #reg = #expr;));
+            }
             Instruction::If { condition, end } => {
                 blocks.push((
                     end,

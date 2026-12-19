@@ -1,9 +1,23 @@
-//! Signature, v2 hash, I, register count, K, R and W at cf4c507.
+//! Signature, v2 hash, I, register count, K, R and W at cf4c507, plus typed fixtures.
 #![forbid(unsafe_code)]
 
 use std::fmt::Write;
 use stm_compiler::{Selection, compile_for};
 use stm_ir::{Argument, PoolPolicy};
+
+#[test]
+fn fixed_workload_hashes_cover_scalar_and_typed_lowering() {
+    use stm_workloads::{quota, values};
+    // The scalar equivalent uses only v2 instructions despite the enum in
+    // its module. The other transactions need the v3 type/operand encoding.
+    assert_eq!(quota::reserve_scalar::PROGRAM_HASH, 0x2e67_9fac_a882_1668);
+    assert_eq!(values::enable::PROGRAM_HASH, 0xff0b_e0d8_0be1_32eb);
+    assert_eq!(values::advance::PROGRAM_HASH, 0x4a1d_21fb_f19f_f005);
+    assert_eq!(values::scatter::PROGRAM_HASH, 0xd192_4784_62dc_f5dd);
+    assert_eq!(quota::reserve::PROGRAM_HASH, 0x676b_4343_5915_e761);
+    assert_eq!(quota::record::PROGRAM_HASH, 0x8392_a24f_142e_b698);
+    assert_eq!(quota::audited::PROGRAM_HASH, 0x237c_1e04_e9b6_87a0);
+}
 
 #[test]
 fn existing_workloads_keep_their_v2_metadata() {

@@ -582,3 +582,6 @@ mod pool_cases;
 
 #[path = "values.rs"]
 mod value_cases;
+
+#[path = "quota.rs"]
+mod quota_cases;

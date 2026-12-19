@@ -3,7 +3,8 @@
 //! authentication. v2 indices fit in one byte after verification (including PC 255).
 //! v3 adds little-endian u32 lengths and indices for new operands and types.
 use crate::{
-    Argument, Expression, Instruction, Location, PoolPolicy, PoolStep, Type, Value, VerifiedProgram,
+    Argument, Expression, Instruction, Location, PoolPolicy, PoolStep, Type, TypeDef, Value,
+    VerifiedProgram,
 };
 
 // Existing instructions keep their encodings and costs. Tags 33 through 36
@@ -47,9 +48,9 @@ impl Fingerprint {
     fn ty(&mut self, ty: Type) {
         match ty {
             Type::U32 => self.byte(0),
-            Type::Struct(id) => {
+            Type::Struct(id) | Type::Enum(id) => {
                 self.typed = true;
-                self.byte(2);
+                self.byte(if matches!(ty, Type::Enum(_)) { 3 } else { 2 });
                 let index = *self.ids.entry(id).or_insert_with(|| {
                     self.definitions.push(id);
                     self.definitions.len() - 1
@@ -69,6 +70,11 @@ impl Fingerprint {
             Value::Record(i) => {
                 self.byte(4);
                 self.number(i);
+            }
+            Value::Payload(start, field) => {
+                self.byte(6);
+                self.number(start);
+                self.number(field);
             }
             Value::Component(i, j) => {
                 self.byte(5);
@@ -259,6 +265,50 @@ impl VerifiedProgram {
                 }
             }
             match op {
+                Instruction::Construct {
+                    id, tag, fields, ..
+                } => {
+                    hash.byte(41);
+                    hash.ty(Type::Enum(id));
+                    hash.number(tag);
+                    let operands = &self.values().payloads[fields];
+                    hash.number(operands.len());
+                    for &(_, v) in operands {
+                        hash.value(v);
+                    }
+                }
+                Instruction::CopyEnum { id, value, .. } => {
+                    hash.byte(42);
+                    hash.ty(Type::Enum(id));
+                    hash.value(value);
+                }
+                Instruction::Match {
+                    value,
+                    id,
+                    arms,
+                    end,
+                    result,
+                } => {
+                    hash.byte(43);
+                    hash.ty(Type::Enum(id));
+                    hash.value(value);
+                    let list = &self.values().arms[arms];
+                    hash.number(list.len());
+                    for arm in list {
+                        hash.number(arm.tag);
+                        hash.number(arm.start);
+                    }
+                    hash.number(end);
+                    hash.byte(u8::from(result.is_some()));
+                    if let Some((dst, ty)) = result {
+                        hash.number(dst);
+                        hash.ty(ty);
+                    }
+                }
+                Instruction::Yield(value) => {
+                    hash.byte(44);
+                    hash.value(value);
+                }
                 Instruction::Let(_, expr) => match expr {
                     Expression::Copy(v) => {
                         hash.byte(0);
@@ -401,12 +451,27 @@ impl VerifiedProgram {
             hash.number(hash.definitions.len());
             for id in std::mem::take(&mut hash.definitions) {
                 let def = &self.values().definitions[id];
-                hash.byte(0);
-                hash.name(&def.name);
-                hash.number(def.fields.len());
-                for (name, ty) in &def.fields {
-                    hash.name(name);
-                    hash.ty(*ty);
+                let fields = |hash: &mut Fingerprint, def: &crate::StructDef| {
+                    hash.name(&def.name);
+                    hash.number(def.fields.len());
+                    for (name, ty) in &def.fields {
+                        hash.name(name);
+                        hash.ty(*ty);
+                    }
+                };
+                match def {
+                    TypeDef::Struct(d) => {
+                        hash.byte(0);
+                        fields(&mut hash, d);
+                    }
+                    TypeDef::Enum(d) => {
+                        hash.byte(1);
+                        hash.name(&d.name);
+                        hash.number(d.variants.len());
+                        for variant in &d.variants {
+                            fields(&mut hash, variant);
+                        }
+                    }
                 }
             }
             hash.v3
