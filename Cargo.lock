@@ -336,6 +336,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stm-host"
+version = "0.1.0"
+dependencies = [
+ "stm-backends",
+ "stm-spi",
+]
+
+[[package]]
 name = "stm-ir"
 version = "0.1.0"
 dependencies = [

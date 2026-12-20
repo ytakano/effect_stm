@@ -1,0 +1,15 @@
+[package]
+name = "stm-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+stm-spi.workspace = true
+
+[dev-dependencies]
+stm-backends = { workspace = true, features = ["global-try", "tl2-bounded", "norec-bounded", "test-hooks"] }
+
+[lints]
+workspace = true

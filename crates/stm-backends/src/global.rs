@@ -1,8 +1,10 @@
 //! Global lock backend (`global-try`).
 
 use crate::atomic::{self, Native, Observer};
+use crate::layout::{Layout, Segments};
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Fault, Log, Read};
+use stm_spi::{SegmentGuard, SegmentedBackend};
 
 /// Takes the store lock with one strong CAS, returning a conflict if busy.
 /// The holder sees a stable snapshot plus its own buffered writes, so even
@@ -39,7 +41,8 @@ pub struct Scratch<const R: usize, const W: usize> {
     releases: usize,
 }
 
-pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer = Native> {
+pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer = Native, L = ()> {
+    layout: L,
     hook: PhantomData<H>,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W>,
@@ -77,7 +80,7 @@ impl Backend for GlobalLock {
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W>,
     ) -> Result<Tx<'a, N, R, W>, Fault> {
-        Tx::begin(store, scratch)
+        Tx::begin(store, scratch, ())
     }
 }
 
@@ -104,13 +107,72 @@ impl<H: Observer> Backend for Global<H> {
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W>,
     ) -> Result<Tx<'a, N, R, W, H>, Fault> {
-        Tx::begin(store, scratch)
+        Tx::begin(store, scratch, ())
     }
 }
 
-impl<'a, H: Observer, const N: usize, const R: usize, const W: usize> Tx<'a, N, R, W, H> {
+impl SegmentedBackend for GlobalLock {
+    type Cell = AtomicU32;
+
+    fn init_cell(value: u32) -> AtomicU32 {
+        AtomicU32::new(value)
+    }
+    fn into_value(cell: AtomicU32) -> u32 {
+        cell.into_inner()
+    }
+
+    type SegmentTx<'a, const N: usize, const R: usize, const W: usize, G: SegmentGuard<AtomicU32>> =
+        Tx<'a, N, R, W, Native, Segments<G>>;
+    fn begin_with_segments<
+        'a,
+        const N: usize,
+        const R: usize,
+        const W: usize,
+        G: SegmentGuard<AtomicU32>,
+    >(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W>,
+        guard: G,
+    ) -> Result<Self::SegmentTx<'a, N, R, W, G>, Fault> {
+        Tx::begin(store, scratch, Segments(guard))
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl<H: Observer> SegmentedBackend for Global<H> {
+    type Cell = AtomicU32;
+
+    fn init_cell(value: u32) -> AtomicU32 {
+        AtomicU32::new(value)
+    }
+    fn into_value(cell: AtomicU32) -> u32 {
+        cell.into_inner()
+    }
+
+    type SegmentTx<'a, const N: usize, const R: usize, const W: usize, G: SegmentGuard<AtomicU32>> =
+        Tx<'a, N, R, W, H, Segments<G>>;
+    fn begin_with_segments<
+        'a,
+        const N: usize,
+        const R: usize,
+        const W: usize,
+        G: SegmentGuard<AtomicU32>,
+    >(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W>,
+        guard: G,
+    ) -> Result<Self::SegmentTx<'a, N, R, W, G>, Fault> {
+        Tx::begin(store, scratch, Segments(guard))
+    }
+}
+
+impl<'a, H: Observer, L, const N: usize, const R: usize, const W: usize> Tx<'a, N, R, W, H, L> {
     #[inline]
-    fn begin(store: &'a Store<N>, scratch: &'a mut Scratch<R, W>) -> Result<Self, Fault> {
+    fn begin(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W>,
+        layout: L,
+    ) -> Result<Self, Fault> {
         // A forgotten SPI guard may have left entries for a different store.
         scratch.log.reset();
         atomic::cas::<H>(&store.lock, 0, 1).map_err(|_| Fault::Conflict(ConflictReason::Begin))?;
@@ -119,11 +181,28 @@ impl<'a, H: Observer, const N: usize, const R: usize, const W: usize> Tx<'a, N, 
             scratch.acquisitions = scratch.acquisitions.saturating_add(1);
         }
         Ok(Tx {
+            layout,
             hook: PhantomData,
             store,
             scratch,
             active: true,
         })
+    }
+
+    fn publish(&self) -> Result<(), Fault>
+    where
+        L: Layout<AtomicU32>,
+    {
+        let writes = self.scratch.log.writes();
+        if !writes.is_empty() {
+            let cell = self
+                .layout
+                .destinations::<W, _>(&self.store.cells, writes)?;
+            for (i, entry) in writes.iter().enumerate() {
+                atomic::store::<H>(cell(i, entry.slot), entry.value);
+            }
+        }
+        Ok(())
     }
 
     fn release(&mut self) {
@@ -139,15 +218,19 @@ impl<'a, H: Observer, const N: usize, const R: usize, const W: usize> Tx<'a, N, 
     }
 }
 
-impl<H: Observer, const N: usize, const R: usize, const W: usize> Drop for Tx<'_, N, R, W, H> {
+impl<H: Observer, L, const N: usize, const R: usize, const W: usize> Drop
+    for Tx<'_, N, R, W, H, L>
+{
     fn drop(&mut self) {
         self.release();
     }
 }
 
-impl<H: Observer, const N: usize, const R: usize, const W: usize> Attempt for Tx<'_, N, R, W, H> {
+impl<H: Observer, L: Layout<AtomicU32>, const N: usize, const R: usize, const W: usize> Attempt
+    for Tx<'_, N, R, W, H, L>
+{
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
-        let cell = self.store.cells.get(slot).ok_or(Fault::OutOfBounds)?;
+        let cell = self.layout.get(&self.store.cells, slot)?;
         match self.scratch.log.read(slot)? {
             Read::Pending(value) => Ok(value),
             Read::Shared(observation) => observation.record(atomic::candidate::<H>(slot, cell), ()),
@@ -155,20 +238,14 @@ impl<H: Observer, const N: usize, const R: usize, const W: usize> Attempt for Tx
     }
 
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
-        if slot >= N {
-            return Err(Fault::OutOfBounds);
-        }
+        self.layout.get(&self.store.cells, slot)?;
         self.scratch.log.write(slot, value, ())
     }
 
     fn commit(mut self) -> Result<(), Fault> {
-        // Only write() populates the private log after begin() resets it.
-        // Every slot is already in bounds for this same, fixed-size store.
-        for entry in self.scratch.log.writes() {
-            atomic::store::<H>(&self.store.cells[entry.slot], entry.value);
-        }
+        let result = self.publish();
         self.release();
-        Ok(())
+        result
     }
 
     fn abort(mut self) {
