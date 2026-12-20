@@ -86,6 +86,8 @@ pub mod model {
     pub type Norec<H> = super::norec::Bounded<H, ()>;
     #[cfg(feature = "tl2-bounded")]
     pub type Tl2<H> = super::tl2::Bounded<H, ()>;
+    #[cfg(feature = "tl2-bounded")]
+    pub use super::tl2::tl2_near_exhaustion;
     #[cfg(feature = "2plsf-bounded")]
     pub type TwoPlsf<H> = super::two_plsf::Bounded<H, ()>;
 }

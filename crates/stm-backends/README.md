@@ -55,6 +55,67 @@ CPU がその操作を実現するために要する命令数や実時間の上�
 1試行分とし、1要求ではその上限の A 倍までかかる。作業領域と実行スタックはワーカーごとに必要で、
 再試行時は同じ領域を使う。初期化と全値の回収には別に O(N) の配列を扱う。
 
+## 固定長 TL2 の排他保守
+
+`tl2-bounded` の `Tl2` と `Tl2WithCounters` は [`Rebase`](../stm-spi/src/lib.rs) を実装する。
+通常の `Backend` だけを実装した外部方式でも従来の取引を使える。
+版を発行しない `GlobalLock` と区画ストアにはこの固定長 API を使えない。
+
+1. 対象ストアへの新規要求を止める。読取専用、再試行、管理操作もすべて終え、
+   ガードとハンドルの借用を解き、全ワーカーを合流させる。一時停止した試行を後から再開してはならない。
+2. 所有者が生成型の `db.rebase()` を呼ぶ。低水準 SPI なら `Tl2::rebase(&mut store)` を使う。
+   区画ストアの固定部だけに適用してはならない。`RebaseError::Locked` は残存ロックを示す。
+   この場合はデータも版も変わらない。運用を止めて原因を調べる。破損や強制終了の復旧は対象外。
+3. 成功後にストアを再共有し、新しいハンドルで `bind` し直す。同じ `Context` を使える。
+   次の `begin` でログが空になり、診断の累積値は `take_counters` まで残る。
+
+次の例は1ワーカーで上限前に保守する。`stm`、`stm-workloads` と `stm-backends` を使う。
+
+```rust
+use stm::{Policy, RebaseError};
+use stm_backends::Tl2;
+use stm_workloads::bank::{Context, Stm, increment};
+
+fn example() -> Result<(), RebaseError> {
+    let mut db = Stm::<Tl2, 1>::new([40]);
+    let mut cx = Context::<_, 1, 1>::new();
+    let policy = Policy::max_attempts(2).unwrap();
+    {
+        let call = increment::bind(&db, db.tvar(0).unwrap()).unwrap();
+        assert_eq!(call.run(&mut cx, policy).result, Ok(41));
+    }
+    db.rebase()?;
+    let next = increment::bind(&db, db.tvar(0).unwrap()).unwrap();
+    assert_eq!(next.run(&mut cx, policy).result, Ok(42));
+    Ok(())
+}
+```
+
+[TL2](src/tl2.rs) はロック語の下位1ビットを占有表示に使う。
+版0から発行できる回数は最大 2³¹−1 回で、予約後の検証中止でも1回分を消費する。
+全ワーカーの更新要求につき最大 A 回の予約を見込んで保守間隔を決める。
+枯渇後も読取専用の試行は可能。新たな版を発行できない更新は書き戻さずロックを解放し、
+`VersionExhausted` で要求を終了する。自動保守は行わず、保守後の再投入は別要求として数える。
+
+保守は N 個のロック語を検査し、すべて未占有なら時計と全ロック語を0に戻す。
+時計だけを戻すと開始版0で既存の値が読めなくなる。旧試行は終了しているので、
+同じ版番号を再び使っても過去の読取を検証する試行は残らない。
+固定領域の配置、確定値、Pool のリンク・使用状態・空き管理・世代は維持し、
+古い参照や `GenerationExhausted` の扱いも変わらない。
+成功時は `SeqCst` 読取 N 回と格納 N+1 回、時間 O(N+1)、追加スタック O(1) で、
+配列コピーもヒープ割当もない。通常の試行に走査や CAS を追加しない。
+停止・合流待ちの時間は別であり、保持者が進まない場合の上限はない。
+
+リポジトリ直下で、[小上限・実上限と全ロック語](src/tl2/tests.rs)、
+[生成 API の再試行と型付き Pool](../stm-conformance/tests/rebase.rs)、
+[借用と対応方式](../stm-conformance/tests/visibility/rebase.rs)を検査する。
+
+```sh
+cargo +stable test --locked -p stm-backends --no-default-features --features tl2-bounded
+cargo +stable test --locked -p stm-conformance --test rebase
+cargo +stable test --locked -p stm-conformance --test visibility rebase -- --nocapture
+```
+
 ## DCTL
 
 [実装](src/dctl.rs) · [解説](../../docs/papers/dctl.md) · [保存版の原論文](../../docs/papers/pdf/dctl.pdf) Algorithms 1〜4、§4

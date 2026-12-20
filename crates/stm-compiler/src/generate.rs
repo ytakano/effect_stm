@@ -303,6 +303,15 @@ fn emit(
                 }
             }
 
+            impl<B: #runtime::Rebase, const N: #usize, P> Stm<B, { N }, P> {
+                /// Reset version metadata after all requests have ended.
+                /// On success acquire new handles and bind new calls.
+                /// On error the store is unchanged and must stay offline.
+                pub fn rebase(&mut self) -> #result<(), #runtime::RebaseError> {
+                    <B as #runtime::Rebase>::rebase::<{ N }>(&mut self.store)
+                }
+            }
+
             impl<B: #runtime::Backend, const R: #usize, const W: #usize> Context<B, { R }, { W }> {
                 pub fn new() -> Self {
                     Self { scratch: B::scratch() }

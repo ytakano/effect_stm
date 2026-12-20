@@ -10,7 +10,7 @@ use crate::{
     diagnostics::{Counts, Diagnostics},
 };
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
-use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read};
+use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Rebase, RebaseError};
 use stm_spi::{SegmentGuard, SegmentedBackend};
 
 const LOCKED: u32 = 1;
@@ -114,6 +114,32 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
         scratch: &'a mut Scratch<R, W, D>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
         Tx::begin(store, scratch, ())
+    }
+}
+
+impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
+    fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
+        for cell in &store.cells {
+            if atomic::load::<Native>(&cell.lock) & LOCKED != 0 {
+                return Err(RebaseError::Locked);
+            }
+        }
+        // All old snapshots are gone. Reset every lock word so even a
+        // reader starting at clock zero can read every committed value.
+        atomic::reset(&store.clock, 0);
+        for cell in &store.cells {
+            atomic::reset(&cell.lock, 0);
+        }
+        Ok(())
+    }
+}
+
+/// A fresh fixture with two reservations left for host conformance tests.
+#[cfg(feature = "test-hooks")]
+pub fn tl2_near_exhaustion<const N: usize>(initial: [u32; N]) -> Store<N> {
+    Store {
+        clock: AtomicU32::new(MAX_VERSION - 2),
+        cells: initial.map(Tl2::init_cell),
     }
 }
 

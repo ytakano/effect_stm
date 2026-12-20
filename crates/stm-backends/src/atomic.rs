@@ -67,6 +67,14 @@ pub fn store<H: Observer>(word: &AtomicU32, value: u32) {
     H::step(Step::Store(value));
 }
 
+/// Exclusive maintenance runs outside observed attempts. Do not call
+/// instrumentation once the first metadata word has changed.
+#[cfg(feature = "tl2-bounded")]
+#[inline]
+pub fn reset(word: &AtomicU32, value: u32) {
+    word.store(value, SeqCst);
+}
+
 #[inline]
 pub fn cas<H: Observer>(word: &AtomicU32, old: u32, new: u32) -> Result<u32, u32> {
     let result = word.compare_exchange(old, new, SeqCst, SeqCst);
