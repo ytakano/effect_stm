@@ -233,6 +233,44 @@ STM_REPLAY="$(grep -m1 '^ring-wrap ' target/stm-opacity/ring-norec-bounded.txt)"
     replay_norec -- --ignored --nocapture
 ```
 
+**array-sum8**　各セルをスロット番号で初期化する。1要求ごとに乱数を1個消費し、
+下位7ビットで128組から選んだ組の先頭 `b = 8 × (next() % 128)` を使う。
+`wide` の `m6_array_sum8` は独立した配列の `b..b+8` の総和と各戻り値を照合し、
+全セルの不変性と100 seed 全体で全128組を読んだことを確認する。
+共有履歴なしの試験では2ワーカーが seed 11・29、試行上限1・8で各1,000要求を実行し、
+成功値 `8b + 28` と終了後の全セルを検査する。Global Lock の開始競合による再試行と
+上限到達を許す。更新がないので TL2・NOrec はすべて1試行で成功する。
+
+```sh
+cargo +stable test --locked -p stm-compiler --test compile
+cargo +stable test --locked -p stm-ir --test verify
+cargo +stable test --locked -p stm-conformance --test visibility public_call_compiles_but_internal_state_and_live_borrows_are_protected -- --exact
+cargo +stable test --locked -p stm-conformance --test loops
+cargo +stable test --locked -p stm-conformance --test sequential loop_cases
+cargo +stable test --locked -p stm-conformance --test opacity -- \
+  --exact update_before_the_final_iteration m6::m6_array_sum8_without_a_shared_log
+```
+
+`loops` は `sum8` の `ReadFull`、`Arithmetic`、予算25での `Budget` と直後の再利用、
+`fill8` の先行書込後の `WriteFull`、`Arithmetic`、`Budget` での破棄を調べる。
+差分試験では予算0〜27を使う。最終反復の読取で競合を注入すると、予算24以上で
+再試行が先頭の値を99から1に読み直す。予算24・25では `Budget`、26・27では和8を返す。
+通常経路とこの再試行の観測最大値は
+`[26, 8, 0]`、静的上限との差は `[0, 0, 0]`。
+
+有限探索の `sum8-fill8` は0で初期化した8セルに対するワーカー0の総和とワーカー1の
+1〜8の一括書込を対象とする。各1試行、読書き合計最大8回、途中交代最大2回。
+全接頭辞を検査し、成功した総和は同じ逐次順で0または36になることを確認する。
+上記の全件探索後に `loops-<方式ID>.txt` の完了数と `cutoff=0 shortest_failure=None` を確認する。
+反例があれば `loops-<方式ID>.failure.txt` の先頭行を `STM_REPLAY` に渡し、
+`prefix` までの呼出しと応答を調べる。次の例は TL2 の1列を再生する。
+
+```sh
+STM_REPLAY="$(grep -m1 '^sum8-fill8 ' target/stm-opacity/loops-tl2-bounded.txt)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```
+
 ### 取引と上限
 
 表の `K` は最長経路、`R` と `W` は異なるセルの静的上限。容量が下回る場合も、

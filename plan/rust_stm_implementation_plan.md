@@ -94,7 +94,7 @@ fn example<B: Backend>() -> Result<(), Error> {
 
 設定の `backends` に[方式ごとの ID](../crates/stm-backends/README.md)を列挙する。
 [選択表](../crates/stm-bench/src/measure.rs)は計測前に ID と負荷からバックエンドと生成モジュール、セル配置、許容する競合理由を選ぶ。
-標準の `execute::<B, LATENCY>` と拡張の `execute_bit_flip::<B, LATENCY>`、`execute_ring::<B, LATENCY>` で、生成関数を方式の具体型と要求別計時の有無で単相化する。トランザクション本体、入力生成、結果の再計算、集計は共通である。
+標準の `execute::<B, LATENCY>` と拡張の `execute_bit_flip::<B, LATENCY>`、`execute_ring::<B, LATENCY>`、`execute_array_sum8::<B, LATENCY>` で、生成関数を方式の具体型と要求別計時の有無で単相化する。トランザクション本体、入力生成、結果の再計算、集計は共通である。
 計測後には実際に実行した型の `B::ID` をワーカー詳細にも記録し、設定と照合する。ベアメタルでは利用する方式だけを選択できる。
 
 ### 2.3 バックエンド実装用インターフェース
@@ -861,6 +861,11 @@ backoff = "none"
 不一致時は初期 ID 1〜128、挿入成功 ID、取出し成功 ID と有効スロットを照合し、成功数から両位置を復元する。
 `operation=enqueue` と `dequeue` の `would_block` がそれぞれ満杯・空を示す。
 [適合試験の再生](../crates/stm-conformance/README.md#m6-2-の実行条件での照合)では空・満杯・折返しの FIFO 順も確認する。
+
+[array-sum8 単独の短縮試験](../bench/README.md#array-sum8-単独の短縮試験)は `workloads = ["array-sum8"]`、
+`read_cap = 17` で各モード24行を検査する。不一致時は `Sum8` の先頭番号 b、操作 `sum8` の成功値
+`8b + 28`、全1,024セルの不変性を照合する。診断で TL2・NOrec の成功1件あたり8読取・28走査を確認する。
+更新と並行する場合は[適合試験で再生](../crates/stm-conformance/README.md#m6-2-の実行条件での照合)する。
 
 形式4では測定時の実行ファイルで `verify DIR`、`summarize DIR --out NEW` を実行する。旧形式1〜3も[測定時のバイナリで再検査](../bench/README.md#再集計と異常の調査)する。
 

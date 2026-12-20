@@ -123,7 +123,7 @@ def expected_paths(diagnostic):
         ]
     clocks = ("false",) if diagnostic else ("false", "true")
     paths = {f"{EXECUTE}::<{ty}, {clock}>" for ty in types for clock in clocks}
-    for workload in ("bit_flip", "ring"):
+    for workload in ("bit_flip", "ring", "array_sum8"):
         paths.update(f"{EXECUTE}_{workload}::<{ty}, {clock}>"
                      for ty in types[:3] for clock in clocks)
     return paths

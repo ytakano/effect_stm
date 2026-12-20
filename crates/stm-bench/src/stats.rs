@@ -15,6 +15,7 @@ pub fn operations(workload: Workload) -> &'static [Option<Kind>] {
         Workload::Transfer => &[None, Some(Transfer)],
         Workload::Mixed => &[None, Some(Read8), Some(Transfer)],
         Workload::BitFlip => &[None, Some(BitFlip)],
+        Workload::ArraySum8 => &[None, Some(Sum8)],
         Workload::Ring => &[None, Some(Enqueue), Some(Dequeue)],
     }
 }
@@ -27,6 +28,7 @@ pub fn name(operation: Option<Kind>) -> &'static str {
         Some(Kind::Transfer) => "transfer",
         Some(Kind::BitFlip) => "bit-flip",
         Some(Kind::Enqueue) => "enqueue",
+        Some(Kind::Sum8) => "sum8",
         Some(Kind::Dequeue) => "dequeue",
     }
 }

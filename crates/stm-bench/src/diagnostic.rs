@@ -183,7 +183,10 @@ impl Native {
         let [Some(cas), Some(validations), Some(scans)] = fields else {
             anyhow::bail!("missing backend counters");
         };
-        let r = if matches!(kind, Kind::BitFlip | Kind::Enqueue | Kind::Dequeue) {
+        let r = if matches!(
+            kind,
+            Kind::BitFlip | Kind::Enqueue | Kind::Dequeue | Kind::Sum8
+        ) {
             EXTENDED_R
         } else {
             R
@@ -292,7 +295,7 @@ impl Native {
 
 fn shape(kind: Kind) -> (u64, u64) {
     match kind {
-        Kind::Read8 => (8, 0),
+        Kind::Read8 | Kind::Sum8 => (8, 0),
         Kind::Transfer | Kind::Enqueue => (2, 2),
         Kind::Dequeue => (3, 1),
         Kind::Increment | Kind::BitFlip => (1, 1),
@@ -432,7 +435,8 @@ impl Summary {
             "diagnostic operation mismatch"
         );
         for (kind, counts) in by_op {
-            let sequential = trial.group.workers == 1 || trial.group.workload == Workload::Read8;
+            let sequential = trial.group.workers == 1
+                || matches!(trial.group.workload, Workload::Read8 | Workload::ArraySum8);
             self.native_by_operation[&kind].check(trial.backend.id, sequential, kind, counts)?;
         }
         Ok(())

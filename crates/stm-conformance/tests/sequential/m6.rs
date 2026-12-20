@@ -2,7 +2,7 @@
 use super::{Inspect, single};
 use stm::{Backend, Error, Report};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::{bits, ring};
+use stm_workloads::{bits, loops, ring};
 
 #[path = "../support/m6.rs"]
 mod inputs;
@@ -102,4 +102,38 @@ fn m6_ring() {
     queue::<GlobalLock>();
     queue::<Tl2>();
     queue::<Norec>();
+}
+
+fn array_sum<B: Backend>() {
+    let policy = policy(8);
+    assert!(loops::sum8::K <= policy.instruction_budget());
+    let cells = std::array::from_fn(|slot| slot as u32);
+    let mut seen = [false; N / 8];
+    for seed in 1..=100 {
+        let mut rng = SplitMix64::new(seed, 0);
+        let db = loops::Stm::<Inspect<B>, N>::new(cells);
+        let mut cx = loops::Context::<_, R, W>::new();
+        for index in 0..REQUESTS {
+            let base = rng.sum8_base();
+            seen[base / 8] = true;
+            let report = loops::sum8::bind(&db, db.array(base).unwrap())
+                .unwrap()
+                .run(&mut cx, policy);
+            let expected = cells[base..base + 8].iter().sum();
+            check::<B>(seed, index, report, Ok(expected), &cells);
+        }
+        assert_eq!(db.into_values(), cells, "{} seed={seed}", B::ID);
+    }
+    assert!(seen.into_iter().all(|visited| visited));
+    println!(
+        "array-sum8 {} seeds=1..=100 requests={REQUESTS} cells={N} R={R} W={W}",
+        B::ID
+    );
+}
+
+#[test]
+fn m6_array_sum8() {
+    array_sum::<GlobalLock>();
+    array_sum::<Tl2>();
+    array_sum::<Norec>();
 }

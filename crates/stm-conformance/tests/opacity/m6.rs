@@ -1,8 +1,8 @@
 //! Native backends with no shared history or observer.
 use std::{sync::Barrier, thread};
-use stm::{Backend, Error};
+use stm::{Backend, ConflictReason, Error};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::{bits, ring};
+use stm_workloads::{bits, loops, ring};
 
 #[path = "../support/m6.rs"]
 mod inputs;
@@ -145,6 +145,64 @@ fn m6_ring_without_a_shared_log() {
             queue::<GlobalLock>(seed, limit);
             queue::<Tl2>(seed, limit);
             queue::<Norec>(seed, limit);
+        }
+    }
+}
+
+fn array_sum<B: Backend>(seed: u64, limit: u32) {
+    let initial = std::array::from_fn(|slot| slot as u32);
+    let db = loops::Stm::<B, N>::new(initial);
+    let start = Barrier::new(2);
+    let policy = policy(limit);
+    let worker = |id| {
+        let mut rng = SplitMix64::new(seed, id);
+        let mut cx = loops::Context::<_, R, W>::new();
+        let mut commits = 0;
+        start.wait();
+        for index in 0..REQUESTS {
+            let base = rng.sum8_base();
+            let report = loops::sum8::bind(&db, db.array(base).unwrap())
+                .unwrap()
+                .run(&mut cx, policy);
+            assert!((1..=limit).contains(&report.attempts));
+            // With no writers only the global lock can cause contention.
+            assert!(report.conflicts == 0 || B::ID == GlobalLock::ID);
+            match report.result {
+                Ok(sum) if sum == 8 * base as u32 + 28 => {
+                    assert_eq!(report.conflicts, report.attempts - 1);
+                    commits += 1;
+                }
+                Err(Error::RetryLimit {
+                    last: ConflictReason::Begin,
+                }) => assert_eq!((report.attempts, report.conflicts), (limit, limit)),
+                _ => panic!(
+                    "{} seed={seed} limit={limit} worker={id} index={index} base={base} {report:?}",
+                    B::ID
+                ),
+            }
+        }
+        commits
+    };
+    let commits = thread::scope(|scope| {
+        let other = scope.spawn(|| worker(1));
+        worker(0) + other.join().unwrap()
+    });
+    assert!(commits > 0);
+    assert_eq!(
+        db.into_values(),
+        initial,
+        "{} seed={seed} limit={limit}",
+        B::ID
+    );
+}
+
+#[test]
+fn m6_array_sum8_without_a_shared_log() {
+    for seed in [11, 29] {
+        for limit in [1, 8] {
+            array_sum::<GlobalLock>(seed, limit);
+            array_sum::<Tl2>(seed, limit);
+            array_sum::<Norec>(seed, limit);
         }
     }
 }

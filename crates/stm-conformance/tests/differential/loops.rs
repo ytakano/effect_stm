@@ -150,7 +150,11 @@ fn g03_last_iteration_conflict_discards_the_accumulator() {
             );
         }
     }
-    println!("bounds loops::sum8 retry K/R/W=26/8/0 observed={usage:?}");
+    let bounds = [d.k, loops::sum8::READ_BOUND, loops::sum8::WRITE_BOUND];
+    println!(
+        "bounds loops::sum8 retry K/R/W={bounds:?} {}",
+        summary(&usage, bounds)
+    );
 }
 
 #[test]

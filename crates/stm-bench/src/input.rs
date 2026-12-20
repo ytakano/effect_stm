@@ -4,7 +4,7 @@ use crate::{digest, measure::lookup};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
-use stm_workloads::{bank, bits, ring};
+use stm_workloads::{bank, bits, loops, ring};
 
 const BASELINE: [&str; 3] = ["global-try", "tl2-bounded", "norec-bounded"];
 pub const N: usize = 1024;
@@ -17,7 +17,7 @@ pub const RING_LEN: usize = 256;
 pub const RING_INITIAL: usize = RING_LEN / 2;
 pub const HEAD: usize = RING_LEN;
 pub const TAIL: usize = HEAD + 1;
-pub const GENERATOR: &str = "splitmix64-v1, initial state = seed xor (worker << 32); mixed: one random update per ten requests; bit-flip: one draw per request, next() % 32, slot 0; ring: one draw per pair, low bit 0 enqueues first; ID = 129 + worker * pairs + pair";
+pub const GENERATOR: &str = "splitmix64-v1, initial state = seed xor (worker << 32); mixed: one random update per ten requests; bit-flip: one draw per request, next() % 32, slot 0; ring: one draw per pair, low bit 0 enqueues first; ID = 129 + worker * pairs + pair; array-sum8: one draw per request, base = 8 * (next() % 128)";
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -53,12 +53,13 @@ pub enum Workload {
     Mixed,
     BitFlip,
     Ring,
+    ArraySum8,
 }
 
 impl Workload {
     pub fn read_cap(self) -> usize {
         match self {
-            Self::BitFlip | Self::Ring => EXTENDED_R,
+            Self::BitFlip | Self::Ring | Self::ArraySum8 => EXTENDED_R,
             Self::Read8 | Self::PrivateInc | Self::HotInc | Self::Transfer | Self::Mixed => R,
         }
     }
@@ -77,6 +78,7 @@ impl Workload {
                 (ring::enqueue::READ_BOUND, ring::enqueue::WRITE_BOUND),
                 (ring::dequeue::READ_BOUND, ring::dequeue::WRITE_BOUND),
             ],
+            Self::ArraySum8 => &[(loops::sum8::READ_BOUND, loops::sum8::WRITE_BOUND)],
             Self::BitFlip => &[(bits::bit_flip::READ_BOUND, bits::bit_flip::WRITE_BOUND)],
         }
     }
@@ -90,6 +92,7 @@ impl Workload {
             Self::Mixed => "mixed",
             Self::BitFlip => "bit-flip",
             Self::Ring => "ring",
+            Self::ArraySum8 => "array-sum8",
         }
     }
 
@@ -100,6 +103,10 @@ impl Workload {
             Self::BitFlip => (
                 bits::bit_flip::K,
                 format!("{:016x}", bits::bit_flip::PROGRAM_HASH),
+            ),
+            Self::ArraySum8 => (
+                loops::sum8::K,
+                format!("{:016x}", loops::sum8::PROGRAM_HASH),
             ),
             Self::Read8 => (bank::read8::K, format!("{read:016x}")),
             Self::Transfer => (bank::transfer::K, format!("{transfer:016x}")),
@@ -371,6 +378,7 @@ pub enum Operation {
     BitFlip(usize, u32),
     Enqueue(usize, usize, usize, u32),
     Dequeue(usize, usize, usize),
+    Sum8(usize),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -382,6 +390,13 @@ pub enum Kind {
     BitFlip,
     Enqueue,
     Dequeue,
+    Sum8,
+}
+
+impl Kind {
+    pub fn is_read_only(self) -> bool {
+        matches!(self, Self::Read8 | Self::Sum8)
+    }
 }
 
 impl Operation {
@@ -393,6 +408,7 @@ impl Operation {
             Self::BitFlip(..) => Kind::BitFlip,
             Self::Enqueue(..) => Kind::Enqueue,
             Self::Dequeue(..) => Kind::Dequeue,
+            Self::Sum8(_) => Kind::Sum8,
         }
     }
 }
@@ -432,6 +448,7 @@ impl Group {
                 cells[TAIL] = RING_INITIAL as u32;
                 cells
             }
+            ArraySum8 => (0..N as u32).collect(),
             HotInc | PrivateInc | BitFlip => vec![0; N],
             _ => vec![BALANCE; N],
         };
@@ -453,6 +470,7 @@ impl Group {
                                 Operation::Dequeue(0, HEAD, TAIL)
                             }
                         }
+                        ArraySum8 => Operation::Sum8(8 * rng.below(N / 8)),
                         HotInc => Operation::Increment(0),
                         BitFlip => Operation::BitFlip(0, rng.below(32) as u32),
                         PrivateInc => Operation::Increment(worker * STRIDE),
@@ -583,7 +601,8 @@ mod tests {
                     match operation {
                         Operation::BitFlip(..)
                         | Operation::Enqueue(..)
-                        | Operation::Dequeue(..) => panic!("unexpected extended operation"),
+                        | Operation::Dequeue(..)
+                        | Operation::Sum8(_) => panic!("unexpected extended operation"),
                         Operation::Read8(slots) => {
                             assert!(unique(&slots) && slots.iter().all(|&i| i < N));
                             if group.workload == Workload::Mixed {

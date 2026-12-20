@@ -8,6 +8,8 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use stm::Backend;
+use stm_backends::GlobalLock;
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -172,7 +174,7 @@ impl Trial<'_> {
                 }
                 let Some(value) = w.values[i] else {
                     ensure!(a == self.limit, "early retry limit");
-                    if !matches!(op, Operation::Read8(_)) {
+                    if !op.kind().is_read_only() {
                         failed_updates += 1;
                     }
                     streak += 1;
@@ -196,6 +198,13 @@ impl Trial<'_> {
                         *count += 1;
                         *ones += value;
                         cells[0] ^= 1 << bit;
+                    }
+                    Operation::Sum8(base) => {
+                        // Preflight restricts the base to 0, 8, ..., 1016.
+                        ensure!(
+                            value == 8 * base as u32 + 28,
+                            "invalid sum8 result for worker {id} request {i} base {base}"
+                        );
                     }
                     Operation::Read8(slots) => {
                         // Mixed transfers never cross an eight-account group.
@@ -250,6 +259,13 @@ impl Trial<'_> {
             w.diagnostic.check(self, w, data.elapsed_ns)?;
             check_conflicts(&self.backend, self.group.workload, w, n, failed_updates)?;
         }
+        // The first strong CAS on a fresh Global Lock succeeds. Every
+        // workload can commit from its initial state, including both
+        // operations on the half-full ring. Individual workers can starve.
+        ensure!(
+            self.backend.id != GlobalLock::ID || data.workers.iter().any(|w| w.commits != 0),
+            "no Global Lock commit"
+        );
         if self.group.workload == Workload::Ring {
             return ring::check(self.input, data, cells);
         }
@@ -290,7 +306,7 @@ impl Trial<'_> {
                 .values
                 .iter()
                 .zip(&stream.requests)
-                .filter(|(v, op)| v.is_some() && matches!(op, Operation::Read8(_)))
+                .filter(|(v, op)| v.is_some() && op.kind().is_read_only())
                 .count() as u64;
         }
         Run {

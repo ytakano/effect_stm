@@ -51,8 +51,16 @@ fn read_cases<B: Backend>() -> Result<(), Error> {
     assert_eq!(call.run(&mut small, policy), once(Err(Error::ReadFull)));
     let next = find8::bind(&db, db.array::<8>(0)?, 4)?;
     assert_eq!(next.run(&mut small, policy), once(Ok(0)));
+    let short = sum8::bind(&db, db.array::<8>(0)?)?;
+    assert_eq!(
+        short.run(&mut full, policy.with_instruction_budget(sum8::K - 1)),
+        once(Err(Error::Budget))
+    );
     let sum = sum8::bind(&db, db.array::<8>(0)?)?;
-    assert_eq!(sum.run(&mut full, policy), once(Ok(initial.iter().sum())));
+    assert_eq!(
+        sum.run(&mut full, policy.with_instruction_budget(sum8::K)),
+        once(Ok(initial.iter().sum()))
+    );
     assert_eq!(db.into_values(), initial);
 
     let initial = [0, 0, 0, u32::MAX, 1, 0, 0, 0];

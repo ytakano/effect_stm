@@ -59,6 +59,10 @@ impl SplitMix64 {
         Self(seed ^ (u64::from(worker) << 32))
     }
 
+    pub fn sum8_base(&mut self) -> usize {
+        8 * (self.next() % 128) as usize
+    }
+
     pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut x = self.0;

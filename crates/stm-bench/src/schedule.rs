@@ -102,6 +102,7 @@ fn validate_input(group: Group, input: &Input, count: usize) -> Result<()> {
         "input dimensions"
     );
     let initial = |slot| match group.workload {
+        ArraySum8 => slot as u32,
         Ring if slot < RING_INITIAL => (slot + 1) as u32,
         Ring if slot == TAIL => RING_INITIAL as u32,
         PrivateInc | HotInc | BitFlip | Ring => 0,
@@ -131,6 +132,7 @@ fn validate_input(group: Group, input: &Input, count: usize) -> Result<()> {
                 (PrivateInc, Operation::Increment(slot)) => slot == worker * STRIDE && slot < N,
                 (HotInc, Operation::Increment(slot)) => slot == 0,
                 (BitFlip, Operation::BitFlip(0, bit)) => bit < 32,
+                (ArraySum8, Operation::Sum8(base)) => base.is_multiple_of(8) && base <= N - 8,
                 (Read8 | Mixed, Operation::Read8(slots)) => {
                     slots.iter().enumerate().all(|(j, &slot)| {
                         slot < N
@@ -328,5 +330,47 @@ fn ring_validates_budget_pairs_ids_and_cursor_slots() {
     ] {
         input.streams[1].requests[1] = op;
         assert!(validate_input(group, &input, 100).is_err());
+    }
+}
+
+#[test]
+fn array_sum8_checks_static_budget_and_all_aligned_bases() {
+    let mut cfg: Config = toml::from_str(include_str!("../../../bench/smoke.toml")).unwrap();
+    cfg.workloads = vec![Workload::ArraySum8];
+    assert!(cfg.validate().is_err());
+    cfg.read_cap = 17;
+    cfg.instruction_budget = 25;
+    assert!(cfg.validate().is_err());
+    cfg.instruction_budget = 26;
+    cfg.validate().unwrap();
+    let group = cfg
+        .groups()
+        .find(|g| g.workers == 2 && g.seed == 11)
+        .unwrap();
+    let mut input = group.generate(1000);
+    validate_input(group, &input, 1000).unwrap();
+    for stream in &input.streams {
+        let bases = stream
+            .requests
+            .iter()
+            .map(|op| match op {
+                Operation::Sum8(base) => *base,
+                _ => panic!("unexpected sum8 operation"),
+            })
+            .collect::<BTreeSet<_>>();
+        assert!(bases.into_iter().eq((0..1024).step_by(8)));
+    }
+    input.initial[1023] = 0;
+    assert!(validate_input(group, &input, 1000).is_err());
+    input.initial[1023] = 1023;
+    for bad in [
+        Operation::Sum8(1),
+        Operation::Sum8(1017),
+        Operation::Sum8(1024),
+        Operation::Sum8(usize::MAX - 7),
+        Operation::Read8([0, 1, 2, 3, 4, 5, 6, 7]),
+    ] {
+        input.streams[1].requests[999] = bad;
+        assert!(validate_input(group, &input, 1000).is_err());
     }
 }

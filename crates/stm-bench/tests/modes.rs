@@ -7,7 +7,7 @@ use std::{fs, path::PathBuf, process::Command};
 const BIN: &str = env!("CARGO_BIN_EXE_stm-bench");
 const DIAG: bool = cfg!(feature = "diagnostic");
 
-fn invoke(dir: &PathBuf, args: &[&str], success: bool) -> String {
+fn invoke(dir: &std::path::Path, args: &[&str], success: bool) -> String {
     let output = Command::new(BIN)
         .current_dir(dir)
         .args(args)
@@ -463,41 +463,7 @@ fn parallel_increment_rejects_an_extra_scan_even_with_a_matching_hash() {
 
 #[test]
 fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
-    let dir = PathBuf::from(BIN)
-        .parent()
-        .unwrap()
-        .join(format!("bit-flip-test-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    let base = include_str!("../../../bench/smoke.toml")
-        .replace(
-            r#""read8", "private-inc", "hot-inc", "transfer", "mixed""#,
-            r#""bit-flip""#,
-        )
-        .replace("read_cap = 16", "read_cap = 17");
-    let modes: &[&str] = if DIAG {
-        &["diagnostic"]
-    } else {
-        &["throughput", "latency"]
-    };
-    for &mode in modes {
-        let cfg = if mode == "throughput" {
-            base.clone()
-        } else {
-            base.replace("requests_per_worker = 1000", "requests_per_worker = 100")
-                .replace("throughput", mode)
-        };
-        fs::write(dir.join("flip.toml"), cfg).unwrap();
-        let plan = format!("plan-{mode}");
-        invoke(
-            &dir,
-            &["plan", "--config", "flip.toml", "--out", &plan],
-            true,
-        );
-        invoke(&dir, &["verify-plan", &plan], true);
-        invoke(&dir, &["run", "--plan", &plan, "--out", mode], true);
-        invoke(&dir, &["verify", mode], true);
-        invoke(&dir, &["summarize", mode], true);
-
+    run_extension("bit-flip", |dir, mode, _| {
         let out = dir.join(mode);
         let read = |file: &str| -> Value {
             serde_json::from_slice(&fs::read(out.join(file)).unwrap()).unwrap()
@@ -608,7 +574,7 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
             changed.push('\n');
         }
         fs::write(log, changed).unwrap();
-        let errors = invoke(&dir, &["verify", mode], false);
+        let errors = invoke(dir, &["verify", mode], false);
         for reason in [
             "sequential old bit",
             "invalid bit-flip result",
@@ -618,7 +584,7 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
             assert!(errors.contains(reason), "{errors}");
         }
         assert_eq!(errors.matches("final cell mismatch").count(), 2, "{errors}");
-        invoke(&dir, &["summarize", mode], true);
+        invoke(dir, &["summarize", mode], true);
         let report = fs::read_to_string(out.join("report.md")).unwrap();
         assert!(report.contains("6 included rows. 6 excluded seed groups affecting 18 rows"));
         assert_eq!(
@@ -628,8 +594,7 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
                 .count(),
             13
         );
-    }
-    fs::remove_dir_all(dir).unwrap();
+    });
 }
 
 #[test]
@@ -713,17 +678,16 @@ fn mixed_terminal_rules_are_operation_specific_and_rechecked_before_replay() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
+fn run_extension(workload: &str, check: impl Fn(&std::path::Path, &str, usize)) {
     let dir = PathBuf::from(BIN)
         .parent()
         .unwrap()
-        .join(format!("ring-cli-{}", std::process::id()));
+        .join(format!("{workload}-cli-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let config = include_str!("../../../bench/smoke.toml")
         .replace(
             r#""read8", "private-inc", "hot-inc", "transfer", "mixed""#,
-            r#""ring""#,
+            &format!(r#""{workload}""#),
         )
         .replace("read_cap = 16", "read_cap = 17");
     let modes: &[&str] = if DIAG {
@@ -734,22 +698,30 @@ fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
     for &mode in modes {
         let count = if mode == "throughput" { 1000 } else { 100 };
         fs::write(
-            dir.join("ring.toml"),
+            dir.join("test.toml"),
             config
                 .replace("throughput", mode)
                 .replace("1000", &count.to_string()),
         )
         .unwrap();
-        let plan = format!("ring-plan-{mode}");
+        let plan = format!("plan-{mode}");
         invoke(
             &dir,
-            &["plan", "--config", "ring.toml", "--out", &plan],
+            &["plan", "--config", "test.toml", "--out", &plan],
             true,
         );
         invoke(&dir, &["verify-plan", &plan], true);
         invoke(&dir, &["run", "--plan", &plan, "--out", mode], true);
         invoke(&dir, &["verify", mode], true);
         invoke(&dir, &["summarize", mode], true);
+        check(&dir, mode, count);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
+    run_extension("ring", |dir, mode, count| {
         let out = dir.join(mode);
         let read = |name: &str| -> Value {
             serde_json::from_slice(&fs::read(out.join(name)).unwrap()).unwrap()
@@ -880,7 +852,7 @@ fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
             changed.push('\n');
         }
         fs::write(log, changed).unwrap();
-        let errors = invoke(&dir, &["verify", mode], false);
+        let errors = invoke(dir, &["verify", mode], false);
         for reason in [
             "sequential ring FIFO",
             "sequential ring tail",
@@ -895,7 +867,7 @@ fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
         ] {
             assert!(errors.contains(reason), "{errors}");
         }
-        invoke(&dir, &["summarize", mode], true);
+        invoke(dir, &["summarize", mode], true);
         let report = fs::read_to_string(out.join("report.md")).unwrap();
         assert!(report.contains("3 included rows. 7 excluded seed groups affecting 21 rows"));
         assert_eq!(
@@ -905,6 +877,271 @@ fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
                 .count(),
             10
         );
+    });
+}
+
+#[test]
+fn array_sum8_replays_bases_and_rejects_corruption_across_whole_groups() {
+    run_extension("array-sum8", |dir, mode, count| {
+        let out = dir.join(mode);
+        let read = |name: &str| -> Value {
+            serde_json::from_slice(&fs::read(out.join(name)).unwrap()).unwrap()
+        };
+        let m = read("manifest.json");
+        assert_eq!(
+            m["build"]["transactions"]["sum8"],
+            json!([26, "3136f17839b289eb", 8, 0])
+        );
+        let rules = m["expected_terminals"].as_array().unwrap();
+        assert_eq!(rules.len(), 6);
+        for rule in rules {
+            assert_eq!(rule["workload"], "array-sum8");
+            assert_eq!(rule["operation"], "sum8");
+            let allowed = if rule["workers"] == 2 && rule["backend"] == "global-try" {
+                json!(["Committed", {"RetryLimit":"Begin"}])
+            } else {
+                json!(["Committed"])
+            };
+            assert_eq!(rule["allowed"], allowed);
+        }
+        let input = read("inputs/array-sum8-2-11.json");
+        let initial = json!((0..1024).collect::<Vec<_>>());
+        assert_eq!(input["initial"], initial);
+        for (worker, bases) in [
+            [232, 264, 872, 896, 544, 112, 800, 848],
+            [376, 288, 712, 304, 424, 24, 688, 408],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stream = &input["streams"][worker];
+            assert_eq!(stream["worker"], worker);
+            for (i, base) in bases.into_iter().enumerate() {
+                assert_eq!(stream["requests"][i], json!({"Sum8":base}));
+            }
+        }
+        let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
+        let mut samples = pairs.lines().skip(1);
+        for _ in 0..24 {
+            let all = samples.next().unwrap();
+            assert!(all.contains(",all,"));
+            assert_eq!(all.replace(",all,", ",sum8,"), samples.next().unwrap());
+        }
+        assert_eq!(samples.next(), None);
+
+        let log = out.join("runs.jsonl");
+        let rows = fs::read_to_string(&log).unwrap();
+        assert_eq!(rows.lines().count(), 24);
+        let mut changed = String::new();
+        for line in rows.lines() {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["program_hash"], "3136f17839b289eb");
+            assert_eq!(row["read_cap"], 17);
+            assert_eq!(row["read_commits"], row["commits"]);
+            let path = format!("inputs/array-sum8-{}-{}.json", row["workers"], row["seed"]);
+            assert_eq!(row["input_hash"], m["schedule"]["inputs"][&path]);
+            let input = read(&path);
+            let id = row["run_id"].as_str().unwrap();
+            let file = format!("workers/{id}.json");
+            let mut raw = read(&file);
+            assert_eq!(raw["final_cells"], initial);
+            let global = row["backend"] == "global-try";
+            if !global {
+                assert_eq!(row["conflicts"], 0);
+                assert_eq!(row["commits"], row["requests"]);
+            }
+            for (w, worker) in raw["workers"].as_array().unwrap().iter().enumerate() {
+                for i in 0..count {
+                    assert_eq!(worker["operations"][i], "sum8");
+                    if let Some(value) = worker["values"][i].as_u64() {
+                        let base = input["streams"][w]["requests"][i]["Sum8"].as_u64().unwrap();
+                        assert_eq!(value, (base..base + 8).sum::<u64>());
+                    } else {
+                        assert!(global);
+                        assert_eq!(worker["terminal"][i], json!({"RetryLimit":"Begin"}));
+                    }
+                }
+                if DIAG {
+                    let diag = &worker["diagnostic"];
+                    let successes = worker["commits"].as_u64().unwrap();
+                    assert_eq!(diag["totals"]["read_slots"], 8 * successes);
+                    assert_eq!(diag["totals"]["write_slots"], 0);
+                    assert_eq!(
+                        diag["native_by_operation"]["sum8"],
+                        json!({
+                            "cas_attempts": (!global).then_some(0),
+                            "validations": (!global).then_some(0),
+                            "scanned_entries": (!global).then_some(28 * successes)
+                        })
+                    );
+                }
+            }
+
+            // Corrupt exactly one backend per group and repair every changed hash.
+            let worker = &mut raw["workers"][0];
+            match id {
+                "array-sum8-1-11-1-global-try" => {
+                    worker["values"].as_array_mut().unwrap().swap(0, 1)
+                }
+                "array-sum8-1-11-8-tl2-bounded" => raw["final_cells"][1023] = json!(0),
+                "array-sum8-1-29-1-norec-bounded" => worker["operations"][0] = json!("read8"),
+                "array-sum8-1-29-8-global-try" => {
+                    raw = read("workers/array-sum8-1-11-8-global-try.json")
+                }
+                "array-sum8-2-11-1-norec-bounded" if DIAG => {
+                    worker["diagnostic"]["native_by_operation"]["sum8"]["validations"] = json!(1);
+                }
+                "array-sum8-2-11-8-tl2-bounded" if DIAG => {
+                    worker["diagnostic"]["native_by_operation"]["sum8"]["scanned_entries"] =
+                        json!(28 * count + 1);
+                }
+                "array-sum8-2-29-8-norec-bounded" if DIAG => {
+                    worker["diagnostic"]["requests"][0]["final_read_slots"] = json!(7);
+                }
+                "array-sum8-2-11-1-norec-bounded" => worker["values"][0] = json!(0),
+                "array-sum8-2-11-8-tl2-bounded" | "array-sum8-2-29-8-norec-bounded" => {
+                    // A successful retry would still be impossible without a writer.
+                    worker["attempts"][0] = json!(2);
+                    worker["conflicts"][0] = json!(1);
+                    worker["nonfinal_conflicts"][0] = json!(1);
+                }
+                _ => {
+                    changed.push_str(line);
+                    changed.push('\n');
+                    continue;
+                }
+            }
+            save_details(out.join(file), &raw, &mut row);
+            changed.push_str(&row.to_string());
+            changed.push('\n');
+        }
+        fs::write(log, changed).unwrap();
+        let errors = invoke(dir, &["verify", mode], false);
+        for reason in [
+            "invalid sum8 result",
+            "operation mismatch",
+            "final cell mismatch",
+            "measured run ID mismatch",
+        ] {
+            assert!(errors.contains(reason), "{errors}");
+        }
+        if DIAG {
+            for reason in [
+                "invalid NOrec diagnostics",
+                "invalid scan count",
+                "diagnostic final log usage",
+            ] {
+                assert!(errors.contains(reason), "{errors}");
+            }
+        } else {
+            assert_eq!(
+                errors.matches("unexpected conflict for array-sum8").count(),
+                2,
+                "{errors}"
+            );
+        }
+        invoke(dir, &["summarize", mode], true);
+        let report = fs::read_to_string(out.join("report.md")).unwrap();
+        assert!(report.contains("3 included rows. 7 excluded seed groups affecting 21 rows"));
+        let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
+        assert_eq!(pairs.lines().count(), 7);
+        assert!(
+            pairs
+                .lines()
+                .skip(1)
+                .all(|line| line.contains(",array-sum8,2,1,29,"))
+        );
+    });
+}
+
+#[test]
+fn array_sum8_global_lock_can_starve_one_worker_but_not_both() {
+    let dir = PathBuf::from(BIN)
+        .parent()
+        .unwrap()
+        .join(format!("array-starvation-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let cfg = include_str!("../../../bench/smoke.toml")
+        .replace(
+            r#""read8", "private-inc", "hot-inc", "transfer", "mixed""#,
+            r#""array-sum8""#,
+        )
+        .replace("read_cap = 16", "read_cap = 17")
+        .replace("workers = [1, 2]", "workers = [2]")
+        .replace("seeds = [11, 29]", "seeds = [11]")
+        .replace("max_attempts = [1, 8]", "max_attempts = [1]")
+        .replace("requests_per_worker = 1000", "requests_per_worker = 1")
+        .replace("throughput", if DIAG { "diagnostic" } else { "throughput" });
+    fs::write(dir.join("test.toml"), cfg).unwrap();
+    invoke(
+        &dir,
+        &["run", "--config", "test.toml", "--out", "out"],
+        true,
+    );
+    let out = dir.join("out");
+    let log = out.join("runs.jsonl");
+    let mut rows: Vec<Value> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let file = out.join("workers/array-sum8-2-11-1-global-try.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    // Preserve one actual successful request first, then replace it too.
+    let winner = usize::from(data["workers"][0]["commits"] == 0);
+    for (id, failed) in [(1 - winner, 1), (winner, 2)] {
+        let w = &mut data["workers"][id];
+        w["commits"] = json!(0);
+        w["successes"] = json!([0]);
+        w["terminal"] = json!([{"RetryLimit":"Begin"}]);
+        w["values"] = json!([null]);
+        w["conflicts"] = json!([1]);
+        w["last_conflicts"] = json!({"Begin":1});
+        w["retry_limit"] = json!(1);
+        w["longest_retry_limit_streak"] = json!(1);
+        if DIAG {
+            let counts = json!({
+                "begin_failures":1, "aborts":0, "commit_failures":0, "commits":0,
+                "read_calls":0, "read_slots":0, "write_calls":0, "write_slots":0,
+                "conflicts":[1,0,0,0,0], "lock_hold_ns":0
+            });
+            w["diagnostic"]["requests"] = json!([{
+                "counts": counts, "final_read_slots":0, "final_write_slots":0, "final_conflict":0
+            }]);
+            w["diagnostic"]["totals"] = counts;
+        }
+        let row = rows
+            .iter_mut()
+            .find(|r| r["backend"] == "global-try")
+            .unwrap();
+        row["commits"] = json!(2 - failed);
+        row["read_commits"] = json!(2 - failed);
+        row["retry_limit"] = json!(failed);
+        row["conflicts"] = json!(failed);
+        row["min_worker_commits"] = json!(0);
+        row["max_retry_streak"] = json!(1);
+        save_details(file.clone(), &data, row);
+        fs::write(
+            &log,
+            rows.iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let errors = invoke(&dir, &["verify", "out"], failed == 1);
+        invoke(&dir, &["summarize", "out"], true);
+        let report = fs::read_to_string(out.join("report.md")).unwrap();
+        let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
+        if failed == 1 {
+            assert!(report.contains("3 included rows. 0 excluded seed groups"));
+            assert_eq!(pairs.lines().count(), 7);
+        } else {
+            assert!(errors.contains("no Global Lock commit"), "{errors}");
+            assert!(report.contains("0 included rows. 1 excluded seed groups affecting 3 rows"));
+            assert_eq!(pairs.lines().count(), 1);
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }

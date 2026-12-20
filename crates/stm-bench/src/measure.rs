@@ -23,7 +23,7 @@ use stm_backends::{Dcotl, Dctl, Multiverse, TwoPlsf};
 use stm_backends::{GlobalLock, Norec, Tl2};
 #[cfg(feature = "diagnostic")]
 use stm_backends::{NorecWithCounters, Tl2WithCounters};
-use stm_workloads::{bank, bits, ring};
+use stm_workloads::{bank, bits, loops, ring};
 
 type Offsets = fn(usize) -> Option<(usize, Option<usize>)>;
 type Conflicts = fn(Workload) -> &'static [Reason];
@@ -73,6 +73,7 @@ impl Registration {
     fn baseline<B: Backend>(mut self) -> Self {
         self.measured_id = B::ID;
         self.measure = |trial, policy| match trial.group.workload {
+            Workload::ArraySum8 => select_mode::<loops::Stm<B, N>>(trial, policy),
             Workload::Ring => select_mode::<ring::Stm<B, N>>(trial, policy),
             Workload::BitFlip => select_mode::<bits::Stm<B, N>>(trial, policy),
             _ => select_mode::<bank::Stm<B, N>>(trial, policy),
@@ -97,7 +98,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "at most 1 strong CAS per lock and 1 for clock, 1 validation after reservation",
             ),
             |workload| match workload {
-                Workload::Read8 => &[],
+                Workload::Read8 | Workload::ArraySum8 => &[],
                 // Private writers share only the clock. Hot writers must
                 // already hold the same cell lock to reserve the clock.
                 Workload::PrivateInc => &[ClockReservation],
@@ -116,7 +117,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "1 validation, at most 1 clock CAS on conflict, nonrecycled scratch IDs",
             ),
             |workload| match workload {
-                Workload::BitFlip | Workload::Ring => &[],
+                Workload::BitFlip | Workload::Ring | Workload::ArraySum8 => &[],
                 Workload::Read8 | Workload::PrivateInc => &[],
                 // Every updating workload locks its entire read set.
                 // Stale reads fail the strict lock check before validation.
@@ -133,7 +134,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "nonrecycled scratch IDs",
             ),
             |workload| match workload {
-                Workload::BitFlip | Workload::Ring => &[],
+                Workload::BitFlip | Workload::Ring | Workload::ArraySum8 => &[],
                 Workload::Read8 | Workload::PrivateInc => &[],
                 Workload::HotInc | Workload::Transfer | Workload::Mixed => {
                     &[Read, WriteLock, Validation]
@@ -149,7 +150,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "1 lock attempt plus 4 polls, fresh priority on retry",
             ),
             |workload| match workload {
-                Workload::BitFlip | Workload::Ring => &[],
+                Workload::BitFlip | Workload::Ring | Workload::ArraySum8 => &[],
                 Workload::Read8 | Workload::PrivateInc => &[Begin],
                 Workload::HotInc | Workload::Transfer | Workload::Mixed => {
                     &[Begin, Read, WriteLock]
@@ -165,7 +166,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "2 historical values per cell, 1 strong CAS per update",
             ),
             |workload| match workload {
-                Workload::Read8 => &[],
+                Workload::Read8 | Workload::ArraySum8 => &[],
                 // Even disjoint writes share the same sequence. A reader
                 // only validates its transition to writing on an update.
                 _ => &[Begin, Read, WriteLock, Validation],
@@ -179,7 +180,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "and 1 per update, at most 2 strong CAS per update",
             ),
             |workload| match workload {
-                Workload::Read8 => &[],
+                Workload::Read8 | Workload::ArraySum8 => &[],
                 // Every hot update increments the observed cell. A lost
                 // first CAS cannot pass validation to reach the second.
                 Workload::HotInc => &[Begin, Read, Validation],
@@ -241,7 +242,7 @@ impl Registration {
                     && !(self.id == Norec::ID
                         && op == Kind::Dequeue
                         && *reason == Reason::WriteLock)
-                    && (op != Kind::Read8 || !self.update_only_conflicts.contains(reason))
+                    && (!op.is_read_only() || !self.update_only_conflicts.contains(reason))
             })
     }
 
@@ -587,7 +588,10 @@ impl<'a, B: Backend> Prepared<'a, B> {
                 .map_err(|e| anyhow::anyhow!("slot {slot}: {e:?}"))
         };
         Ok(match op {
-            Operation::BitFlip(..) | Operation::Enqueue(..) | Operation::Dequeue(..) => {
+            Operation::BitFlip(..)
+            | Operation::Enqueue(..)
+            | Operation::Dequeue(..)
+            | Operation::Sum8(_) => {
                 anyhow::bail!("unexpected extended operation")
             }
             Operation::Increment(slot) => Self::Increment(cell(slot)?),
@@ -615,6 +619,21 @@ impl<'a, B: Backend> Flip<'a, B> {
         };
         let word = db.tvar(0).map_err(|e| anyhow::anyhow!("slot 0: {e:?}"))?;
         Ok(Self(word, bit))
+    }
+}
+
+struct Sum8<'a, B: Backend>(loops::TArray<'a, B, N, 8>);
+
+impl<'a, B: Backend> Sum8<'a, B> {
+    fn new(db: &'a loops::Stm<B, N>, op: Operation) -> Result<Self> {
+        let Operation::Sum8(base) = op else {
+            anyhow::bail!("invalid array-sum8 input")
+        };
+        ensure!(base.is_multiple_of(8), "unaligned array-sum8 base");
+        Ok(Self(
+            db.array(base)
+                .map_err(|e| anyhow::anyhow!("array at {base}: {e:?}"))?,
+        ))
     }
 }
 
@@ -719,6 +738,22 @@ fn execute_bit_flip<'a, B: Backend, const LATENCY: bool>(
             policy,
             bits::bit_flip::bind(db, word, bit)
         );
+    }
+}
+
+#[inline(never)]
+fn execute_array_sum8<'a, B: Backend, const LATENCY: bool>(
+    db: &'a loops::Stm<B, N>,
+    #[cfg(not(feature = "diagnostic"))] cx: &mut loops::Context<B, EXTENDED_R, W>,
+    #[cfg(feature = "diagnostic")] contexts: &mut [loops::Context<B, EXTENDED_R, W>],
+    policy: Policy,
+    requests: &mut std::vec::IntoIter<Sum8<'a, B>>,
+    out: &mut Output,
+) {
+    #[cfg(feature = "diagnostic")]
+    let cx = &mut contexts[0];
+    for (i, Sum8(array)) in requests.enumerate() {
+        record!(out, i, LATENCY, cx, policy, loops::sum8::bind(db, array));
     }
 }
 
@@ -830,6 +865,7 @@ macro_rules! benchmark {
 
 benchmark!(bank, R, Prepared, execute, [Read8, Increment, Transfer]);
 benchmark!(bits, EXTENDED_R, Flip, execute_bit_flip, [BitFlip]);
+benchmark!(loops, EXTENDED_R, Sum8, execute_array_sum8, [Sum8]);
 benchmark!(ring, EXTENDED_R, QueueOp, execute_ring, [Enqueue, Dequeue]);
 
 fn measure<S: Benchmark, const LATENCY: bool>(
