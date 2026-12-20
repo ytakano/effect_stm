@@ -143,3 +143,51 @@ fn rollback_and_shift_boundaries() -> Result<(), Error> {
     boundaries::<Tl2>()?;
     boundaries::<Norec>()
 }
+
+fn flip_failure<B: Backend, const R: usize, const W: usize>(
+    bit: u32,
+    budget: u32,
+    error: Error,
+) -> Result<(), Error> {
+    let initial = [0x8000_0001, 7];
+    let db = Stm::<B, 2>::new(initial);
+    let mut cx = Context::<B, R, W>::new();
+    let policy = Policy::max_attempts(8)?;
+    let call = bit_flip::bind(&db, db.tvar(0)?, bit)?;
+    let single = |result| Report {
+        result,
+        attempts: 1,
+        conflicts: 0,
+    };
+    assert_eq!(
+        call.run(&mut cx, policy.with_instruction_budget(budget)),
+        single(Err(error)),
+        "{}",
+        B::ID
+    );
+    if R > 0 && W > 0 {
+        let next = bit_flip::bind(&db, db.tvar(0)?, 31)?;
+        assert_eq!(next.run(&mut cx, policy), single(Ok(1)));
+        assert_eq!(db.into_values(), [1, 7]);
+    } else {
+        // This transaction needs no log slots, even with zero capacity.
+        assert_eq!(guarded::bind(&db, 5)?.run(&mut cx, policy), single(Ok(0)));
+        assert_eq!(db.into_values(), initial);
+    }
+    Ok(())
+}
+
+fn flip_failures<B: Backend>() -> Result<(), Error> {
+    flip_failure::<B, 0, 1>(31, 256, Error::ReadFull)?;
+    flip_failure::<B, 1, 0>(31, 256, Error::WriteFull)?;
+    flip_failure::<B, 1, 1>(32, 256, Error::Arithmetic)?;
+    // The write has been logged when the final return runs out of budget.
+    flip_failure::<B, 1, 1>(31, bit_flip::K - 1, Error::Budget)
+}
+
+#[test]
+fn bit_flip_discards_writes_and_reuses_the_context_after_failure() -> Result<(), Error> {
+    flip_failures::<GlobalLock>()?;
+    flip_failures::<Tl2>()?;
+    flip_failures::<Norec>()
+}

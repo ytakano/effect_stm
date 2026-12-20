@@ -36,6 +36,12 @@ fn mapped<T>(report: Report<T>, encode: impl FnOnce(T) -> Output) -> Report<Outp
 
 type Usage = std::collections::BTreeSet<[u32; 3]>;
 
+fn summary(usage: &Usage, bounds: [u32; 3]) -> String {
+    let max: [u32; 3] = std::array::from_fn(|i| usage.iter().map(|u| u[i]).max().unwrap());
+    let gap: [u32; 3] = std::array::from_fn(|i| bounds[i] - max[i]);
+    format!("observed={usage:?} max={max:?} gap={gap:?}")
+}
+
 fn compare<const R: usize, const W: usize, const S: usize, T: model::Evaluate>(
     d: &Definition,
     case: &Case<S, &Vec<Input>>,
@@ -140,14 +146,74 @@ fn exercise<const R: usize, const W: usize, const S: usize, T: model::Evaluate>(
         String::new()
     };
     println!(
-        "bounds {}::{} {manager}hash={:016x} I={} regs={} K/R/W={bounds:?} cap={R}/{W} baseline={expected:?} k={k} observed={usage:?}",
+        "bounds {}::{} {manager}hash={:016x} I={} regs={} K/R/W={bounds:?} cap={R}/{W} baseline={expected:?} k={k} {}",
         d.module.name,
         d.name,
         d.hash,
         p.expanded_len(),
-        p.registers().len()
+        p.registers().len(),
+        summary(&usage, bounds)
     );
     baseline
+}
+
+#[test]
+fn g03_bit_flip_recomputes_the_masked_word_after_a_commit_conflict() {
+    let initial = [0x8000_0011];
+    let d = definition!(bits::bit_flip, vec![Slot(0), Scalar(31)]);
+    let mut case = Case::new(initial, &d.inputs);
+    // Change both the flipped bit and unrelated bits between the two reads.
+    case.script = Script::from([
+        ((1, 1), Action::Read(0x33)),
+        ((1, 3), Action::Conflict(ConflictReason::Validation)),
+    ]);
+    let mut usage = Usage::new();
+    for budget in 0..=d.k + 1 {
+        case.budget = budget;
+        let (actual, _) = compare::<1, 1, _, _>(
+            &d,
+            &case,
+            |policy| {
+                let db = bits::Stm::<Mock, _>::new(initial);
+                let call = bits::bit_flip::bind(&db, db.tvar(0).unwrap(), 31).unwrap();
+                (
+                    call.run(&mut bits::Context::<_, 1, 1>::new(), policy),
+                    db.into_values(),
+                )
+            },
+            &mut usage,
+        );
+        if budget < d.k {
+            assert_eq!(actual.outcome.result, Err(Fault::Budget));
+            if budget == d.k - 1 {
+                assert_eq!(
+                    actual.attempts[0].writes,
+                    BTreeMap::from([(0, 0x8000_0033)])
+                );
+            }
+        } else {
+            assert_eq!(
+                actual.outcome,
+                Outcome {
+                    result: Ok(1),
+                    attempts: 2,
+                    conflicts: 1
+                }
+            );
+            assert_eq!(
+                actual.attempts[0].writes,
+                BTreeMap::from([(0, 0x8000_0033)])
+            );
+            assert_eq!(actual.attempts[1].reads, BTreeMap::from([(0, initial[0])]));
+            assert_eq!(actual.attempts[1].writes, BTreeMap::from([(0, 0x11)]));
+            assert_eq!(actual.cells, [0x11]);
+        }
+    }
+    let bounds = [d.k, bits::bit_flip::READ_BOUND, bits::bit_flip::WRITE_BOUND];
+    println!(
+        "bounds bits::bit_flip retry K/R/W={bounds:?} {}",
+        summary(&usage, bounds)
+    );
 }
 
 #[test]

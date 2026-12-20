@@ -137,6 +137,9 @@ done
 の `bounds` 行には取引、プログラムハッシュ、展開後の全命令数、仮想レジスタ数、静的な命令・読取・書込上限、
 試験時の容量、基準経路の結果と命令数を出力する。`observed` は中止と競合を含めて
 各試行で観測した命令数・読取ログ長・書込ログ長の組で、重複を除いている。
+`tests/differential/extensions.rs` の `exercise` は各ケースの末尾に、成否・競合を含めた
+成分ごとの最大値 `max` と静的上限から最大値を引いた `gap` もこの順で記録する。
+3成分が同じ試行で最大になるとは限らない。どれか1成分でも上限を超えた試行はその場で失敗する。
 命令数は参照実行で数え、各予算で AOT の操作列と結果も照合する。
 `--release` でも同じ検査を行う。`--test sequential` は各方式と独立モデルで
 100 seed × 1,000 要求を実行し、試験専用の SPI ラッパーから毎回全セルを再読する。
@@ -146,6 +149,48 @@ done
 完了件数と打切り件数を残す。交代上限、失敗接頭辞の記録と再生は標準試験と共通。
 例えば `bits-global-try.txt` の `bit-flip` 行を `STM_REPLAY` に指定すると同じビットを
 2要求が反転する履歴を `replay_global` で再生できる。
+
+### M6-2 の実行条件での照合
+
+計測と同じ `N=1024, R=17, W=8`、予算256の AOT 取引を Global Lock、TL2、NOrec で検査する。
+`wide` の逐次試験では各方式・各 seed（1〜100）でストアを初期化し、ワーカー0が
+同じ作業領域で1,000要求を順に実行する。試行上限は8。競合なしの1試行で返る結果と、
+各要求後に `Inspect` で1セルずつ読み直した未使用域を含む全1,024セルを独立モデルと照合する。
+不一致は方式・seed・0始まりの要求番号を手掛かりに同じコマンドで再現できる。
+入力生成は計測クレートから独立しており、ワーカーごとに SplitMix64 を
+`seed ^ (worker << 32)` で初期化する。
+
+```sh
+cargo +stable test --locked -p stm-conformance --features wide --release --test sequential m6_ -- --show-output
+cargo +stable test --locked -p stm-conformance --test operators
+cargo +stable test --locked -p stm-conformance --test opacity m6_bit_flip_without_a_shared_log
+```
+
+**bit-flip**　全セルを0で初期化し、1要求につき乱数を1個消費して `next() % 32` のビットを
+スロット0で反転する。逐次モデルはビットごとの要求数の偶奇から旧値を求め、加減算で共有語を復元する。
+別の2ワーカー試験では seed 11・29、試行上限1・8、各1,000要求で、観測フックや共有履歴を使わない。
+各ワーカーが成功したマスクの XOR、各ビットの成功数、旧値1の回数を手元で数え、終了後に合算する。
+成功数 `m` に対する旧値1の回数 `⌊m/2⌋`、共有語と XOR の一致、残り1,023セルの不変性を確認する。
+交代順や競合数は固定しない。
+
+小容量の `c09_bit_flip_and_test_and_set` はシフト量32・33も含む。実方式の `operators` は
+`Arithmetic`、`ReadFull`、`WriteFull`、書込記録後の予算6での `Budget` の後に
+同じストアと作業領域で次の要求を実行する。差分試験は予算0〜8、各 SPI 境界への競合注入、
+コミット準備の競合後に別の語を再読する場合を含む。正常経路では上限と観測最大値がともに
+`[7, 1, 1]`、差が `[0, 0, 0]` になる。
+
+有限探索では初期値 `[0]` の1セルに対して2ワーカーがそれぞれビット31を反転する。
+各1試行、読書き合計最大2回、途中交代最大2回。中止・実行中を含む全接頭辞を検査する。
+上記の `--features model --test opacity` の全件実行後、`bits-<方式ID>.txt` で
+`completed`、`cutoff=0`、`shortest_failure=None` と選択列を確認する。
+反例があれば `bits-<方式ID>.failure.txt` の先頭行を `STM_REPLAY` に渡し、続く
+`prefix` と履歴から最短の失敗接頭辞を調べる。例として TL2 の1列を再生する。
+
+```sh
+STM_REPLAY="$(grep -m1 '^bit-flip ' target/stm-opacity/bits-tl2-bounded.txt)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```
 
 ### 取引と上限
 

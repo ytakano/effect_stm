@@ -72,7 +72,7 @@ out="results/replayed-smoke-$stamp"
 ## 方式ごとの計測条件
 
 NOrec は読取ごとに再検証1回、更新時に再検証1回と強い CAS 2回を上限とする。
-処理率・遅延は全7方式の通常型を使う。診断の対象は Global Lock、TL2、NOrec。
+標準負荷の処理率・遅延は全7方式の通常型を使える。拡張負荷と診断の対象は Global Lock、TL2、NOrec。
 
 [DCTL](../crates/stm-backends/README.md#dctl) は `dctl-bounded`、
 [DCOTL](../crates/stm-backends/README.md#dcotl) は `dcotl-bounded` で選択する。
@@ -117,7 +117,7 @@ diag="results/g05-diagnostic-$stamp"
 python3 bench/g05.py collect "$audit"
 python3 bench/g05.py collect "$diag" --diagnostic
 sha256sum "$audit/stm-bench" "$diag/stm-bench"
-rg 'measure::execute|bank::.*Call|AttemptState|::(begin|read|write|commit)' "$audit/symbols.txt"
+rg 'measure::execute|(bank|bits)::.*Call|AttemptState|::(begin|read|write|commit)' "$audit/symbols.txt"
 rg 'METERED|run_inner|charge|Attempt::|const K' "$audit/expanded.rs"
 ```
 
@@ -126,7 +126,9 @@ rg 'METERED|run_inner|charge|Attempt::|const K' "$audit/expanded.rs"
 通常ビルドでは Cargo が今回示した実行ファイルが `target/release/stm-bench` と異なれば収集を中止する。
 一致した場合は `artifact.json`、実行ファイルと
 同じリンクで出力した `target/release/stm-bench.map` を保存する。
-`execute` の各単相化について ELF とマップのアドレスとサイズを照合する。
+`execute` と `execute_bit_flip` の各単相化について ELF とマップのアドレスとサイズを照合する。
+LLD のシンボル名に付くことがある ` (.llvm.数字列)` は、GNU nm と照合する際だけ除く。
+正規化後の重複は拒否し、SHA-256 は接尾辞を含む元ファイルで計算する。
 マップだけを削除した場合などに対応が取れなければ、
 `touch crates/stm-bench/src/main.rs` で再リンクを促し、新しい保存先で収集し直す。
 
@@ -136,18 +138,19 @@ rg 'METERED|run_inner|charge|Attempt::|const K' "$audit/expanded.rs"
 
 1. `tree.txt` の通常依存、`link.map` の入力、`symbols.txt`、`disassembly.txt` に
    参照実装、コンパイラや TIR 実行器が入っていないことを確認する。
-2. `expanded.rs` の increment、transfer と read8 の `run`、`run_inner`、`body`
+2. `expanded.rs` の increment、transfer、read8、bit_flip の `run`、`run_inner`、`body`
    を追う。予算が K 以上の入口から `METERED=false` に進み、
    各命令の `charge` が定数条件で除去できることを確認する。
-3. `disassembly.txt` で各方式の `stm_bench::measure::execute` から、
+3. `disassembly.txt` で各方式の `stm_bench::measure::execute` と同モジュールの `execute_bit_flip` から、
    インライン化された箇所と呼出先の両方を調べる。入力の取引種別の選択と
    再試行の分岐を特定し、生成本体に TIR の命令ディスパッチがないこと、
    静的予算経路に命令ごとの減算・検査がないことを確認する。
    低予算用の分岐も残っていれば、K と入口の比較から両経路を区別する。
    読書き、CAS、間接呼出の対象、関数サイズ、スタックフレームも記録する。
 
-通常版は全7方式の処理率・遅延の14経路で、`LATENCY=false` の要求ループに時計読取がないことと、
-`LATENCY=true` の時刻取得位置を確認する。診断版は3方式の `Measured`、カウンタ・保持時間の取得箇所を追う。
+通常版は標準7方式の処理率・遅延の14経路と、bit-flip 3方式の6経路で、
+`LATENCY=false` の要求ループに時計読取がないことと、`LATENCY=true` の時刻取得位置を確認する。
+診断版は標準・bit-flip 各3方式の `Measured`、カウンタ・保持時間の取得箇所を追う。
 `private-inc` と `hot-inc` は同じ `increment`、
 `mixed` は `read8` と `transfer` を使う。コンパイラが複数の方式で同一の関数を共有する場合は、
 同じアドレスに対応するシンボルと各呼出元の両方を確認する。
@@ -207,7 +210,50 @@ done
 diff -r "results/modes-latency-$stamp/inputs" "results/modes-diagnostic-$stamp/inputs"
 ```
 
-### 計時区間と計数の定義
+## bit-flip 単独の短縮試験
+
+上で承認したバイナリを使う。拡張負荷は `N=1024, R=17, W=8` と基準3方式に固定し、
+`R=16` の標準負荷とは設定を分ける。処理率は各1,000要求、遅延・診断は各100要求とする。
+
+```sh
+set -eu
+for mode in throughput latency diagnostic
+do
+  count=100
+  bin=target/release/stm-bench
+  if [ "$mode" = throughput ]; then count=1000; fi
+  if [ "$mode" = diagnostic ]; then bin=target/diagnostic/release/stm-bench; fi
+  out="results/bit-flip-$mode-$stamp"
+  sed -e 's/^workloads = .*/workloads = ["bit-flip"]/' \
+      -e 's/^read_cap = 16/read_cap = 17/' \
+      -e "s/^requests_per_worker = .*/requests_per_worker = $count/" \
+      -e "s/throughput/$mode/" bench/smoke.toml > "$out.toml"
+  "$bin" run --config "$out.toml" --out "$out"
+  "$bin" verify "$out"
+  "$bin" summarize "$out"
+  test "$(wc -l < "$out/runs.jsonl")" -eq 24
+done
+diff -r "results/bit-flip-latency-$stamp/inputs" "results/bit-flip-diagnostic-$stamp/inputs"
+```
+
+3方式 × 1・2ワーカー × 試行上限1・8 × seed 11・29 の各24行、除外0組を確認する。
+`paired.csv` には `operation=all` と `operation=bit-flip` の各24行が入る。
+`bits::bit_flip` の `[K, program_hash, READ_BOUND, WRITE_BOUND]` は
+`[7, "00efcc869fe2039b", 1, 1]`。成功した試行では同じ語を1回ずつ読み書きし、反転前のビットを返す。
+
+初期値は全セル0。SplitMix64 v1 の初期状態を `seed xor (worker << 32)` とし、
+要求ごとに1回だけ引いた値を32で割った余りをビット番号とする。
+例えば seed 11、ワーカー0の最初の要求は `{"BitFlip":[0,29]}` で、先頭の0は共有語のスロット番号。
+試行上限に達した要求の値は `null`。ほかの失敗や `WouldBlock` は異常とする。
+Global Lock は `Begin`、TL2 は `Read`、`WriteLock`、`Validation`、NOrec はこれら4種を許す。
+NOrec では他の成功により語が元の値に戻ると、再検証後の2回目の CAS で `WriteLock` が起こり得る。
+
+不一致時は[異常の調査](#再集計と異常の調査)に従い、入力とワーカー詳細の同じ要求位置を照合する。
+成功だけでマスクの XOR を再計算し、スロット0の最終値と残り1,023セルの不変性を確認する。
+各ビットの成功が m 回なら旧値1は ⌊m/2⌋ 回。1ワーカーでは各ビットの旧値が0から交互に現れる。
+並行時の順序は[適合試験の履歴再生](../crates/stm-conformance/README.md#dsl-拡張の試験)で別途検査する。
+
+## 計時区間と計数の定義
 
 - 全モードで別ストアによるウォームアップ後に初期配列から再生成する。スレッド生成、固定、作業領域と要求数分の結果領域の確保を終えた全員が揃ってから開始ゲートを解放する。各ワーカーは計測するストア上で添字を検査し、要求順に TVar を用意してから準備完了を通知する。全ワーカーの終了後にこの配列を解放する。
   準備に失敗した場合は開始を取り消し、生成済みスレッドをすべて回収する。失敗したワーカーの番号と原因は `failure.txt` で確認できる。
@@ -226,7 +272,7 @@ diff -r "results/modes-latency-$stamp/inputs" "results/modes-diagnostic-$stamp/i
   TL2・NOrec の `cas_attempts` は失敗を含む CAS 回数、`validations` は途中で競合した検証も含む検証パス数、`scanned_entries` は検索・検証で調べたログ項目数（TL2 は所有権検索を含みソートや公開・解放を除く）。
   再検査では最後の試行を除いた競合理由・読書き件数が、途中の中止・コミット失敗回数に対応することも確認する。
   TL2 は所有権検査を含めた走査の下限、NOrec は読取競合、検証失敗、第2 CAS に必要な再検証数を調べる。
-  逐次実行では8セル読取の走査は28件、加算は TL2 で2件・NOrec で0件、振替は TL2 で8件・NOrec で2件。
+  逐次実行では8セル読取の走査は28件、加算と bit-flip は TL2 で2件・NOrec で0件、振替は TL2 で8件・NOrec で2件。
   Global Lock が提供しないこの3項目は `null`、提供する方式での実測ゼロは `0` とする。
 
 ## 保存形式と再生
@@ -234,8 +280,14 @@ diff -r "results/modes-latency-$stamp/inputs" "results/modes-diagnostic-$stamp/i
 - 元設定を `config.toml` に保存し、解決した設定、生成条件、CPU と
   `[K, program_hash, READ_BOUND, WRITE_BOUND]` を `manifest.json` に保存する。混在負荷には
   `read8:<16桁の小文字16進数>;transfer:<同形式>` の SHA-256 を使う。
+- `manifest.json` の `expected_terminals` は、設定した方式・負荷・ワーカー数・操作ごとの許容終了理由を列挙する。
+  各行の `backend`、`workload`、`workers`、`operation` で対象を特定し、`allowed` をワーカー詳細の `terminal` と照合する。
+  例えば TL2 の `mixed` で並列の `read8` が取り得る値は `["Committed",{"RetryLimit":"Read"}]`。
+  更新専用の `WriteLock`、`ClockReservation`、`Validation` は同じ負荷の `transfer` に限る。
+  1ワーカーでは競合は許容しない。上限・seed で変化しない規則は共通とする。
+  `verify-plan`、`run --plan`、`verify`、`summarize` は設定から許容一覧を再生成し、不一致なら処理を中止する。
 - `inputs/` は初期配列、ワーカー番号順の要求列を含む空白なしの UTF-8 JSON。
-  要求は `Read8` の添字列、`Increment` の添字、`Transfer` の送金元・先・額を持つ。
+  要求は `Read8` の添字列、`Increment` の添字、`Transfer` の送金元・先・額、`BitFlip` の添字・ビット番号を持つ。
   ファイル全体の SHA-256 を入力ハッシュとする。手法と試行上限をまたいで
   同じ列を再生し、検証時に生成し直したバイト列と照合する。
   混在負荷は各10件中1件を組内送金にするため10の倍数を指定する。
@@ -307,8 +359,9 @@ diff -r "results/modes-latency-$stamp/inputs" "results/modes-diagnostic-$stamp/i
 
 ### 再集計と異常の調査
 
-要求別の操作と終了理由を含む形式は manifest と測定行の `schema_version = 3`。集計列は測定時のバイナリで決まる。
-旧形式（版1・2）も含め再検査・再集計には測定時の `$audit/stm-bench` を使う。診断は `$diag/stm-bench` を使う。
+許容終了理由を保存する manifest と測定行は標準・拡張とも `schema_version = 4`。
+旧形式（版1〜3）の再検査・再集計にも測定時の `$audit/stm-bench` を使う。診断は `$diag/stm-bench` を使う。
+版番号を書き換えず、保存したバイナリで `verify DIR` を実行する。集計列と対応オプションは当時の版に従う。
 `summarize DIR` は DIR の集計3ファイルを更新する。新しい保存先を指定すると元の表も保持できる。
 
 ```sh

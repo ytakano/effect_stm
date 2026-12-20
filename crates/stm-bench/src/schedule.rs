@@ -98,7 +98,7 @@ fn validate_input(group: Group, input: &Input, count: usize) -> Result<()> {
         input.initial.len() == N && input.streams.len() == group.workers,
         "input dimensions"
     );
-    let initial = if matches!(group.workload, PrivateInc | HotInc) {
+    let initial = if matches!(group.workload, PrivateInc | HotInc | BitFlip) {
         0
     } else {
         BALANCE
@@ -117,6 +117,7 @@ fn validate_input(group: Group, input: &Input, count: usize) -> Result<()> {
             let valid = match (group.workload, *op) {
                 (PrivateInc, Operation::Increment(slot)) => slot == worker * STRIDE && slot < N,
                 (HotInc, Operation::Increment(slot)) => slot == 0,
+                (BitFlip, Operation::BitFlip(0, bit)) => bit < 32,
                 (Read8 | Mixed, Operation::Read8(slots)) => {
                     slots.iter().enumerate().all(|(j, &slot)| {
                         slot < N
@@ -232,5 +233,52 @@ mod tests {
         input.initial[15] = BALANCE;
         input.streams[1].requests[6] = Operation::Transfer(0, 8, 1);
         assert!(validate_input(group, &input, 10).is_err());
+    }
+}
+
+#[test]
+fn bit_flip_checks_budget_capacity_backend_set_and_word_layout() {
+    use Mode::*;
+    let suite = || {
+        let mut config: Config = toml::from_str(include_str!("../../../bench/smoke.toml")).unwrap();
+        config.workloads = vec![Workload::BitFlip];
+        config.read_cap = 17;
+        config.instruction_budget = 7;
+        config.modes = vec![Throughput, Latency, Diagnostic];
+        config
+    };
+    for mode in [Throughput, Latency, Diagnostic] {
+        let cfg = suite().resolve(mode, 2).unwrap();
+        assert_eq!(Schedule::generate(&cfg).unwrap().rows.len(), 24);
+        for bad in [
+            |c: &mut Config| c.instruction_budget = 6,
+            |c: &mut Config| c.read_cap = 16,
+            |c: &mut Config| c.write_cap = 1,
+            |c: &mut Config| c.cells = 1,
+            |c: &mut Config| c.workloads.push(Workload::Read8),
+            |c: &mut Config| c.backends[0] = "dctl-bounded".into(),
+            |c: &mut Config| c.backends.truncate(2),
+        ] {
+            let mut cfg = suite();
+            bad(&mut cfg);
+            assert!(cfg.resolve(mode, 2).is_err());
+        }
+    }
+    let group = suite().groups().next().unwrap();
+    let mut input = group.generate(100);
+    input.initial[0] = 1;
+    assert!(validate_input(group, &input, 100).is_err());
+    input.initial[0] = 0;
+    for op in [
+        Operation::BitFlip(1, 0),
+        Operation::BitFlip(0, 32),
+        Operation::Increment(0),
+    ] {
+        input.streams[0].requests[0] = op;
+        assert!(validate_input(group, &input, 100).is_err());
+    }
+    for bit in [0, 31] {
+        input.streams[0].requests[0] = Operation::BitFlip(0, bit);
+        validate_input(group, &input, 100).unwrap();
     }
 }

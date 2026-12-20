@@ -460,3 +460,255 @@ fn parallel_increment_rejects_an_extra_scan_even_with_a_matching_hash() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
+    let dir = PathBuf::from(BIN)
+        .parent()
+        .unwrap()
+        .join(format!("bit-flip-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let base = include_str!("../../../bench/smoke.toml")
+        .replace(
+            r#""read8", "private-inc", "hot-inc", "transfer", "mixed""#,
+            r#""bit-flip""#,
+        )
+        .replace("read_cap = 16", "read_cap = 17");
+    let modes: &[&str] = if DIAG {
+        &["diagnostic"]
+    } else {
+        &["throughput", "latency"]
+    };
+    for &mode in modes {
+        let cfg = if mode == "throughput" {
+            base.clone()
+        } else {
+            base.replace("requests_per_worker = 1000", "requests_per_worker = 100")
+                .replace("throughput", mode)
+        };
+        fs::write(dir.join("flip.toml"), cfg).unwrap();
+        let plan = format!("plan-{mode}");
+        invoke(
+            &dir,
+            &["plan", "--config", "flip.toml", "--out", &plan],
+            true,
+        );
+        invoke(&dir, &["verify-plan", &plan], true);
+        invoke(&dir, &["run", "--plan", &plan, "--out", mode], true);
+        invoke(&dir, &["verify", mode], true);
+        invoke(&dir, &["summarize", mode], true);
+
+        let out = dir.join(mode);
+        let read = |file: &str| -> Value {
+            serde_json::from_slice(&fs::read(out.join(file)).unwrap()).unwrap()
+        };
+        let m = read("manifest.json");
+        assert_eq!(m["schema_version"], 4);
+        let rules = m["expected_terminals"].as_array().unwrap();
+        assert_eq!(rules.len(), 6);
+        for rule in rules {
+            assert_eq!(rule["workload"], "bit-flip");
+            assert_eq!(rule["operation"], "bit-flip");
+            if rule["workers"] == 1 {
+                assert_eq!(rule["allowed"], json!(["Committed"]));
+            }
+        }
+        assert!(rules.contains(&json!({
+            "backend":"norec-bounded", "workload":"bit-flip", "workers":2,
+            "operation":"bit-flip", "allowed":["Committed", {"RetryLimit":"Begin"},
+                {"RetryLimit":"Read"}, {"RetryLimit":"WriteLock"}, {"RetryLimit":"Validation"}]
+        })));
+        assert_eq!(
+            m["build"]["transactions"]["bit_flip"],
+            json!([7, "00efcc869fe2039b", 1, 1])
+        );
+        assert_eq!(m["schedule"]["inputs"].as_object().unwrap().len(), 4);
+        let input = read("inputs/bit-flip-2-11.json");
+        assert_eq!(input["initial"], json!(vec![0; 1024]));
+        for (id, bits) in [[29, 1, 13, 16, 4, 14, 4], [15, 4, 25, 6, 21, 3, 22]]
+            .into_iter()
+            .enumerate()
+        {
+            let stream = &input["streams"][id];
+            assert_eq!(stream["worker"], id);
+            for (i, bit) in bits.into_iter().enumerate() {
+                assert_eq!(stream["requests"][i], json!({"BitFlip":[0,bit]}));
+            }
+        }
+        let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
+        for op in ["bit-flip", "all"] {
+            assert_eq!(
+                pairs
+                    .lines()
+                    .filter(|line| line.split(',').nth(8) == Some(op))
+                    .count(),
+                24
+            );
+        }
+        let log = out.join("runs.jsonl");
+        let rows = fs::read_to_string(&log).unwrap();
+        assert_eq!(rows.lines().count(), 24);
+        let mut changed = String::new();
+        for line in rows.lines() {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["workload"], "bit-flip");
+            assert_eq!(row["mode"], mode);
+            assert_eq!(row["schema_version"], 4);
+            assert_eq!(row["read_cap"], 17);
+            assert_eq!(row["program_hash"], "00efcc869fe2039b");
+            let path = format!("inputs/bit-flip-{}-{}.json", row["workers"], row["seed"]);
+            assert_eq!(row["input_hash"], m["schedule"]["inputs"][path]);
+            let id = row["run_id"].as_str().unwrap();
+            let file = format!("workers/{id}.json");
+            let mut raw = read(&file);
+            let workers = raw["workers"].as_array_mut().unwrap();
+            for worker in workers.iter() {
+                assert!(
+                    worker["operations"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|v| v == "bit-flip")
+                );
+                assert_eq!(worker["latency"].is_object(), mode == "latency");
+                assert_eq!(worker.get("diagnostic").is_some(), DIAG);
+            }
+            // Change one backend in each of six different groups. Recompute
+            // detail hashes so the semantic checks have to detect the errors.
+            match id {
+                "bit-flip-1-11-1-global-try" => {
+                    // Same bit, unchanged number of ones, wrong order.
+                    let values = workers[0]["values"].as_array_mut().unwrap();
+                    assert_eq!((&values[4], &values[6]), (&json!(0), &json!(1)));
+                    values.swap(4, 6);
+                }
+                "bit-flip-1-11-8-tl2-bounded" => raw["final_cells"][1023] = json!(1),
+                "bit-flip-1-29-1-norec-bounded" => workers[0]["operations"][0] = json!("increment"),
+                "bit-flip-1-29-8-global-try" => workers[0]["values"][0] = json!(2),
+                "bit-flip-2-11-1-global-try" => {
+                    let old = workers
+                        .iter_mut()
+                        .flat_map(|w| w["values"].as_array_mut().unwrap())
+                        .find(|v| v.is_number())
+                        .unwrap();
+                    *old = json!(1 - old.as_u64().unwrap());
+                }
+                "bit-flip-2-11-8-norec-bounded" => {
+                    raw["final_cells"][0] =
+                        json!(raw["final_cells"][0].as_u64().unwrap() ^ (1 << 31));
+                }
+                _ => {
+                    changed.push_str(line);
+                    changed.push('\n');
+                    continue;
+                }
+            }
+            save_details(out.join(file), &raw, &mut row);
+            changed.push_str(&row.to_string());
+            changed.push('\n');
+        }
+        fs::write(log, changed).unwrap();
+        let errors = invoke(&dir, &["verify", mode], false);
+        for reason in [
+            "sequential old bit",
+            "invalid bit-flip result",
+            "operation mismatch",
+            "old bit count mismatch",
+        ] {
+            assert!(errors.contains(reason), "{errors}");
+        }
+        assert_eq!(errors.matches("final cell mismatch").count(), 2, "{errors}");
+        invoke(&dir, &["summarize", mode], true);
+        let report = fs::read_to_string(out.join("report.md")).unwrap();
+        assert!(report.contains("6 included rows. 6 excluded seed groups affecting 18 rows"));
+        assert_eq!(
+            fs::read_to_string(out.join("paired.csv"))
+                .unwrap()
+                .lines()
+                .count(),
+            13
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mixed_terminal_rules_are_operation_specific_and_rechecked_before_replay() {
+    let dir = PathBuf::from(BIN)
+        .parent()
+        .unwrap()
+        .join(format!("terminal-rules-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mode = if DIAG { "diagnostic" } else { "throughput" };
+    let cfg = include_str!("../../../bench/smoke.toml")
+        .replace("requests_per_worker = 1000", "requests_per_worker = 10")
+        .replace("seeds = [11, 29]", "seeds = [11]")
+        .replace("max_attempts = [1, 8]", "max_attempts = [1]")
+        .replace(
+            r#""read8", "private-inc", "hot-inc", "transfer", "mixed""#,
+            r#""mixed""#,
+        )
+        .replace("throughput", mode);
+    fs::write(dir.join("mixed.toml"), cfg).unwrap();
+    invoke(
+        &dir,
+        &["plan", "--config", "mixed.toml", "--out", "plan"],
+        true,
+    );
+    let path = dir.join("plan/manifest.json");
+    let bytes = fs::read(&path).unwrap();
+    let mut m: Value = serde_json::from_slice(&bytes).unwrap();
+    let rules = m["expected_terminals"].as_array_mut().unwrap();
+    assert_eq!(rules.len(), 12);
+    for (id, read, update) in [
+        ("global-try", &["Begin"][..], &["Begin"][..]),
+        (
+            "tl2-bounded",
+            &["Read"],
+            &["Read", "WriteLock", "ClockReservation", "Validation"],
+        ),
+        (
+            "norec-bounded",
+            &["Begin", "Read", "Validation"],
+            &["Begin", "Read", "WriteLock", "Validation"],
+        ),
+    ] {
+        for (op, reasons) in [("read8", read), ("transfer", update)] {
+            for workers in [1, 2] {
+                let mut allowed = vec![json!("Committed")];
+                if workers > 1 {
+                    allowed.extend(reasons.iter().map(|r| json!({"RetryLimit":r})));
+                }
+                let rule = json!({"backend":id, "workload":"mixed", "workers":workers,
+                    "operation":op, "allowed":allowed});
+                assert!(rules.contains(&rule), "{rule}");
+            }
+        }
+    }
+    let reader = rules
+        .iter_mut()
+        .find(|r| r["backend"] == "tl2-bounded" && r["operation"] == "read8" && r["workers"] == 2)
+        .unwrap();
+    reader["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"RetryLimit":"WriteLock"}));
+    fs::write(&path, m.to_string()).unwrap();
+    let run = ["run", "--plan", "plan", "--out", "out"];
+    for cmd in [&["verify-plan", "plan"][..], &run] {
+        assert!(invoke(&dir, cmd, false).contains("changed expected terminal outcomes"));
+    }
+    assert!(!dir.join("out").exists());
+    fs::write(path, bytes).unwrap();
+    invoke(&dir, &run, true);
+    let path = dir.join("out/manifest.json");
+    let mut result: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(result["schema_version"], 4);
+    result["expected_terminals"][0]["allowed"] = json!(["Committed", {"Failed":"WouldBlock"}]);
+    fs::write(path, result.to_string()).unwrap();
+    for cmd in ["verify", "summarize"] {
+        assert!(invoke(&dir, &[cmd, "out"], false).contains("changed expected terminal outcomes"));
+    }
+    assert!(!dir.join("out/summary.csv").exists());
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -14,6 +14,7 @@ pub fn operations(workload: Workload) -> &'static [Option<Kind>] {
         Workload::PrivateInc | Workload::HotInc => &[None, Some(Increment)],
         Workload::Transfer => &[None, Some(Transfer)],
         Workload::Mixed => &[None, Some(Read8), Some(Transfer)],
+        Workload::BitFlip => &[None, Some(BitFlip)],
     }
 }
 
@@ -23,6 +24,7 @@ pub fn name(operation: Option<Kind>) -> &'static str {
         Some(Kind::Read8) => "read8",
         Some(Kind::Increment) => "increment",
         Some(Kind::Transfer) => "transfer",
+        Some(Kind::BitFlip) => "bit-flip",
     }
 }
 

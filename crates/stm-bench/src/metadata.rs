@@ -1,13 +1,15 @@
 use crate::{
     digest, hash,
-    input::{Config, GENERATOR, Mode},
+    input::{Config, GENERATOR, Kind, Mode, Workload},
+    measure::{Terminal, lookup},
     placement::{Environment, Placement},
     schedule::Schedule,
+    stats::operations,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs};
-use stm_workloads::bank;
+use stm_workloads::{bank, bits};
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -89,8 +91,8 @@ impl Build {
         let binary_sha256 = digest(fs::read(std::env::current_exe()?)?);
         let conditions = include_str!(concat!(env!("OUT_DIR"), "/build.txt")).to_owned();
         macro_rules! transaction {
-            ($name:ident) => {{
-                use bank::$name::{K, PROGRAM_HASH, READ_BOUND, WRITE_BOUND};
+            ($module:ident, $name:ident) => {{
+                use $module::$name::{K, PROGRAM_HASH, READ_BOUND, WRITE_BOUND};
                 (
                     stringify!($name).to_owned(),
                     (K, format!("{PROGRAM_HASH:016x}"), READ_BOUND, WRITE_BOUND),
@@ -98,9 +100,10 @@ impl Build {
             }};
         }
         let transactions = [
-            transaction!(read8),
-            transaction!(increment),
-            transaction!(transfer),
+            transaction!(bank, read8),
+            transaction!(bank, increment),
+            transaction!(bank, transfer),
+            transaction!(bits, bit_flip),
         ]
         .into();
         Ok(Self {
@@ -139,6 +142,42 @@ fn generator_revision_includes_nested_pool_codegen() {
     assert_eq!(env!("GENERATOR_REVISION"), digest(sources));
 }
 
+const SCHEMA_VERSION: u32 = 4;
+
+#[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct ExpectedTerminals {
+    backend: String,
+    workload: Workload,
+    workers: usize,
+    operation: Kind,
+    allowed: Vec<Terminal>,
+}
+
+impl ExpectedTerminals {
+    fn generate(cfg: &Config) -> Result<Vec<Self>> {
+        let mut rows = Vec::new();
+        for id in &cfg.backends {
+            let backend = lookup(id)?;
+            for &workload in &cfg.workloads {
+                for &workers in &cfg.workers {
+                    // The aggregate "all" scope is not an input operation.
+                    for &operation in operations(workload).iter().flatten() {
+                        rows.push(Self {
+                            backend: id.clone(),
+                            workload,
+                            workers,
+                            operation,
+                            allowed: backend.expected_terminals(workload, workers, operation),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(rows)
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -147,6 +186,7 @@ pub struct Manifest {
     source_sha256: String,
     pub mode: Mode,
     pub schedule: Schedule,
+    expected_terminals: Vec<ExpectedTerminals>,
     pub environment: Environment,
     pub build: Build,
     pub environment_id: String,
@@ -171,10 +211,11 @@ impl Manifest {
         let environment_id = hash(&environment)?;
         let build_id = hash(&(&build, &g05))?;
         Ok(Self {
-            schema_version: 3,
+            schema_version: SCHEMA_VERSION,
             source_sha256,
             mode,
             schedule: Schedule::generate(&config)?,
+            expected_terminals: ExpectedTerminals::generate(&config)?,
             config,
             environment,
             build,
@@ -218,7 +259,11 @@ impl Manifest {
             "changed configuration"
         );
         ensure!(
-            self.schema_version == 3
+            self.expected_terminals == ExpectedTerminals::generate(&resolved)?,
+            "changed expected terminal outcomes"
+        );
+        ensure!(
+            self.schema_version == SCHEMA_VERSION
                 && self.build == Build::inspect()?
                 && self.build_id == hash(&(&self.build, &self.g05))?,
             "inconsistent build, generator or audit"

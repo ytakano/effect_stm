@@ -53,7 +53,8 @@ class AuditTest(unittest.TestCase):
             backends += [f"stm_backends::{name}::Bounded<{native}, ()>" for name in ("two_plsf", "multiverse")]
         clocks = ["false"] if diagnostic else ["true", "false"]
         symbols = [f"stm_bench::measure::execute::<{b}, {clock}>" for b in backends for clock in clocks]
-        symbols.append(f"stm_bench::measure::execute_extended::<{backends[0]}, 17, false>")
+        symbols.extend(f"stm_bench::measure::execute_bit_flip::<{b}, {clock}>"
+                       for b in backends[:3] for clock in clocks)
         # Alias two entries to one address, as objdump can show only one label.
         rows = [(max(i, 1), name) for i, name in enumerate(symbols)]
         self.link.write_text("".join(f" {a:x} {a:x} 20 1   {name}\n" for a, name in rows))
@@ -141,7 +142,7 @@ class AuditTest(unittest.TestCase):
         rows = self.link.read_text().splitlines(keepends=True)
         for i, changed in enumerate([
             [], rows[:-1], rows + rows[:1], [rows[0].replace("20", "21"), *rows[1:]],
-            [*rows[:-1], "bad " + rows[-1]], [*rows[:-1], rows[-1].replace(" 17,", " 16,")],
+            [*rows[:-1], "bad " + rows[-1]], [*rows[:-1], rows[-1].replace("_bit_flip", "_unknown")],
         ]):
             self.out = Path(str(i))
             self.link.write_text("".join(changed))
@@ -152,11 +153,51 @@ class AuditTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.collect()
 
+    def test_lld_llvm_suffix_is_normalized_only_for_path_comparison(self):
+        self.fixture(True)
+        lines = self.link.read_text().splitlines()
+        suffix = " (.llvm.11564971123507938072)"
+        for i in range(3):
+            lines[i] += suffix
+        self.link.write_text("\n".join(lines) + "\n")
+        self.collect()
+        self.assertEqual((self.out / "link.map").read_bytes(), self.link.read_bytes())
+        digest = g05.sha256(self.exe)
+        self.review.write_text(f"Reviewed synthetic object {digest} and its paths.")
+        # Changing even a valid suffix after collection must invalidate the evidence.
+        updated = self.link.read_text().replace(suffix, " (.llvm.9)")
+        self.link.write_text(updated)
+        (self.out / "link.map").write_text(updated)
+        with self.assertRaisesRegex(SystemExit, "evidence changed"):
+            self.approve()
+
+    def test_invalid_llvm_suffix_and_duplicate_canonical_symbol(self):
+        lines = self.link.read_text().splitlines()
+        for i, suffix in enumerate([" (.llvm.)", " (.llvm.1a)", " (.llvm.١)", " .llvm.1",
+                                    " (.llvm.1) extra", " (.llvm.1) (.llvm.2)"]):
+            self.out = Path(f"bad-suffix-{i}")
+            self.link.write_text("\n".join([*lines[:-1], lines[-1] + suffix]))
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(SystemExit, "malformed"):
+                self.collect()
+        self.out = Path("duplicate")
+        self.link.write_text("\n".join([*lines, lines[-1] + " (.llvm.8)"]))
+        with self.assertRaisesRegex(SystemExit, "duplicate"):
+            self.collect()
+
     def test_matched_but_incomplete_paths(self):
         self.link.write_text("".join(self.link.read_text().splitlines(keepends=True)[1:]))
         self.tools["nm"] = "".join(self.tools["nm"].splitlines(keepends=True)[1:])
         with self.assertRaisesRegex(SystemExit, "coverage"):
             self.collect()
+
+    def test_bit_flip_requires_all_baseline_paths_even_when_map_and_elf_agree(self):
+        for diagnostic in (False, True):
+            self.fixture(diagnostic)
+            self.out = Path(f"flip-{diagnostic}")
+            self.link.write_text("".join(self.link.read_text().splitlines(keepends=True)[:-1]))
+            self.tools["nm"] = "".join(self.tools["nm"].splitlines(keepends=True)[:-1])
+            with self.subTest(diagnostic=diagnostic), self.assertRaisesRegex(SystemExit, "execute_bit_flip"):
+                self.collect()
 
     def test_bad_tool_output(self):
         for i, (tool, output) in enumerate([

@@ -73,6 +73,10 @@ fn c09_bit_flip_and_test_and_set() {
     operators::<Norec>();
 }
 
+#[cfg(feature = "wide")]
+#[path = "m6.rs"]
+mod m6;
+
 fn after_write<B: Backend>() {
     let policy = Policy::max_attempts(3).unwrap();
     for seed in 1..=100 {

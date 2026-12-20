@@ -4,14 +4,16 @@ use crate::{digest, measure::lookup};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
-use stm_workloads::bank;
+use stm_workloads::{bank, bits};
 
+const BASELINE: [&str; 3] = ["global-try", "tl2-bounded", "norec-bounded"];
 pub const N: usize = 1024;
 pub const R: usize = 16;
+pub const EXTENDED_R: usize = 17;
 pub const W: usize = 8;
 pub const STRIDE: usize = N / 32;
 pub const BALANCE: u32 = 10_000_000;
-pub const GENERATOR: &str = "splitmix64-v1, initial state = seed xor (worker << 32); mixed: one random update per ten requests";
+pub const GENERATOR: &str = "splitmix64-v1, initial state = seed xor (worker << 32); mixed: one random update per ten requests; bit-flip: one draw per request, next() % 32, slot 0";
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -45,9 +47,31 @@ pub enum Workload {
     HotInc,
     Transfer,
     Mixed,
+    BitFlip,
 }
 
 impl Workload {
+    pub fn read_cap(self) -> usize {
+        match self {
+            Self::BitFlip => EXTENDED_R,
+            Self::Read8 | Self::PrivateInc | Self::HotInc | Self::Transfer | Self::Mixed => R,
+        }
+    }
+
+    fn log_bounds(self) -> &'static [(u32, u32)] {
+        const READ: (u32, u32) = (bank::read8::READ_BOUND, bank::read8::WRITE_BOUND);
+        const TRANSFER: (u32, u32) = (bank::transfer::READ_BOUND, bank::transfer::WRITE_BOUND);
+        match self {
+            Self::Read8 => &[READ],
+            Self::Transfer => &[TRANSFER],
+            Self::Mixed => &[READ, TRANSFER],
+            Self::PrivateInc | Self::HotInc => {
+                &[(bank::increment::READ_BOUND, bank::increment::WRITE_BOUND)]
+            }
+            Self::BitFlip => &[(bits::bit_flip::READ_BOUND, bits::bit_flip::WRITE_BOUND)],
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Read8 => "read8",
@@ -55,6 +79,7 @@ impl Workload {
             Self::HotInc => "hot-inc",
             Self::Transfer => "transfer",
             Self::Mixed => "mixed",
+            Self::BitFlip => "bit-flip",
         }
     }
 
@@ -62,6 +87,10 @@ impl Workload {
         let read = bank::read8::PROGRAM_HASH;
         let transfer = bank::transfer::PROGRAM_HASH;
         match self {
+            Self::BitFlip => (
+                bits::bit_flip::K,
+                format!("{:016x}", bits::bit_flip::PROGRAM_HASH),
+            ),
             Self::Read8 => (bank::read8::K, format!("{read:016x}")),
             Self::Transfer => (bank::transfer::K, format!("{transfer:016x}")),
             Self::HotInc | Self::PrivateInc => (
@@ -125,7 +154,7 @@ impl Config {
             self.workers = mode.workers(available)?;
             ensure!(
                 self.modes == [Mode::Throughput, Mode::Latency, Mode::Diagnostic]
-                    && self.backends == ["global-try", "tl2-bounded", "norec-bounded"]
+                    && self.backends == BASELINE
                     && self.workloads
                         == [
                             Workload::Read8,
@@ -156,7 +185,11 @@ impl Config {
             "expected single-mode static AOT"
         );
         ensure!(
-            (self.cells, self.read_cap, self.write_cap) == (N, R, W)
+            (self.cells, self.write_cap) == (N, W)
+                && self
+                    .workloads
+                    .iter()
+                    .all(|load| load.read_cap() == self.read_cap)
                 && self.version_bits == 32
                 && self.ordering == "seq_cst"
                 && self.backoff == "none",
@@ -170,28 +203,30 @@ impl Config {
                 && unique(&self.workers),
             "empty or duplicate axis"
         );
+        if self.read_cap == EXTENDED_R {
+            ensure!(
+                self.backends.len() == BASELINE.len()
+                    && self
+                        .backends
+                        .iter()
+                        .all(|id| BASELINE.contains(&id.as_str())),
+                "extended suite requires the three baseline backends"
+            );
+        }
         for backend in &self.backends {
             lookup(backend)?;
             ensure!(
-                self.modes[0] != Mode::Diagnostic
-                    || matches!(
-                        backend.as_str(),
-                        "global-try" | "tl2-bounded" | "norec-bounded"
-                    ),
+                self.modes[0] != Mode::Diagnostic || BASELINE.contains(&backend.as_str()),
                 "unsupported diagnostic backend"
             );
         }
-        for (reads, writes) in [
-            (bank::read8::READ_BOUND, bank::read8::WRITE_BOUND),
-            (bank::increment::READ_BOUND, bank::increment::WRITE_BOUND),
-            (bank::transfer::READ_BOUND, bank::transfer::WRITE_BOUND),
-        ] {
-            ensure!(
-                reads as usize <= self.read_cap && writes as usize <= self.write_cap,
-                "static log bound exceeds configured capacity"
-            );
-        }
         for &workload in &self.workloads {
+            for &(reads, writes) in workload.log_bounds() {
+                ensure!(
+                    reads as usize <= self.read_cap && writes as usize <= self.write_cap,
+                    "static log bound exceeds configured capacity"
+                );
+            }
             ensure!(
                 workload.program().0 <= self.instruction_budget,
                 "budget below K for {}",
@@ -311,6 +346,7 @@ pub enum Operation {
     Read8([usize; 8]),
     Increment(usize),
     Transfer(usize, usize, u32),
+    BitFlip(usize, u32),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -319,6 +355,7 @@ pub enum Kind {
     Read8,
     Increment,
     Transfer,
+    BitFlip,
 }
 
 impl Operation {
@@ -327,6 +364,7 @@ impl Operation {
             Self::Read8(_) => Kind::Read8,
             Self::Increment(_) => Kind::Increment,
             Self::Transfer(..) => Kind::Transfer,
+            Self::BitFlip(..) => Kind::BitFlip,
         }
     }
 }
@@ -357,8 +395,8 @@ impl SplitMix64 {
 impl Group {
     pub fn generate(self, count: usize) -> Input {
         use Workload::*;
-        let counter = matches!(self.workload, HotInc | PrivateInc);
-        let initial = vec![if counter { 0 } else { BALANCE }; N];
+        let zeroed = matches!(self.workload, HotInc | PrivateInc | BitFlip);
+        let initial = vec![if zeroed { 0 } else { BALANCE }; N];
         let streams = (0..self.workers)
             .map(|worker| {
                 let mut rng = SplitMix64(self.seed ^ ((worker as u64) << 32));
@@ -366,6 +404,7 @@ impl Group {
                 let requests = (0..count)
                     .map(|index| match self.workload {
                         HotInc => Operation::Increment(0),
+                        BitFlip => Operation::BitFlip(0, rng.below(32) as u32),
                         PrivateInc => Operation::Increment(worker * STRIDE),
                         Read8 => {
                             let start = rng.below(N);
@@ -492,6 +531,7 @@ mod tests {
                 let mut transfers = 0;
                 for operation in stream.requests {
                     match operation {
+                        Operation::BitFlip(..) => panic!("unexpected extended operation"),
                         Operation::Read8(slots) => {
                             assert!(unique(&slots) && slots.iter().all(|&i| i < N));
                             if group.workload == Workload::Mixed {

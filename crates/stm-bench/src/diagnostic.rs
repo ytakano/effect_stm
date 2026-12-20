@@ -1,7 +1,7 @@
 //! Host-only SPI observations. One AOT request at a time runs on each
 //! worker. No shared counter or observer hook is installed in a backend.
 use crate::{
-    input::{Kind, R, W, Workload},
+    input::{EXTENDED_R, Kind, R, W, Workload},
     measure::{Terminal, Worker},
     verify::Trial,
 };
@@ -178,7 +178,8 @@ impl Native {
         let [Some(cas), Some(validations), Some(scans)] = fields else {
             anyhow::bail!("missing backend counters");
         };
-        let (r, w) = (R as u64, W as u64);
+        let r = if kind == Kind::BitFlip { EXTENDED_R } else { R } as u64;
+        let w = W as u64;
         let (reads, writes) = shape(kind);
         let committed_updates = c.commits * u64::from(writes != 0);
         let updates = committed_updates + c.commit_failures;
@@ -201,7 +202,7 @@ impl Native {
             // Standard updates own all cells read. Each validated read
             // counts once plus the comparisons in a binary search over
             // one or two owned entries. Failed passes visit at least one.
-            if kind == Kind::Increment {
+            if matches!(kind, Kind::Increment | Kind::BitFlip) {
                 // The single read is owned. Every validation, including
                 // a failed one, visits the read and the only write.
                 ensure!(scans == 2 * validations, "invalid scan count");
@@ -228,7 +229,7 @@ impl Native {
                     && (!sequential || validations == 0),
                 "invalid NOrec diagnostics"
             );
-            if kind == Kind::Increment {
+            if matches!(kind, Kind::Increment | Kind::BitFlip) {
                 // Read-side revalidation sees an empty log. Commit-side
                 // revalidation visits one entry unless it fails on an odd
                 // sequence before scanning. Every second CAS follows a scan.
@@ -255,11 +256,9 @@ fn shape(kind: Kind) -> (u64, u64) {
     match kind {
         Kind::Read8 => (8, 0),
         Kind::Transfer => (2, 2),
-        Kind::Increment => (1, 1),
+        Kind::Increment | Kind::BitFlip => (1, 1),
     }
 }
-
-pub const KINDS: [Kind; 3] = [Kind::Read8, Kind::Increment, Kind::Transfer];
 
 #[derive(Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -286,9 +285,9 @@ impl Summary {
     pub fn finish(
         &mut self,
         kinds: &[Kind],
-        counters: impl Iterator<Item = (Option<Counters>, Option<Counters>)>,
+        counters: impl Iterator<Item = (Kind, (Option<Counters>, Option<Counters>))>,
     ) -> Result<()> {
-        for (kind, (first, reset)) in KINDS.into_iter().zip(counters) {
+        for (kind, (first, reset)) in counters {
             let native = Native::checked(first, reset)?;
             if kinds.contains(&kind) {
                 self.native_by_operation.insert(kind, native);
@@ -354,7 +353,13 @@ impl Summary {
             for (&kind, n) in REASONS.iter().zip(c.conflicts) {
                 ensure!(
                     n <= attempts
-                        && (n == 0 || trial.backend.permits(trial.group.workload, op, kind.into())),
+                        && (n == 0
+                            || trial.backend.permits(
+                                trial.group.workload,
+                                trial.group.workers,
+                                op.kind(),
+                                kind.into()
+                            )),
                     "diagnostic conflict reason"
                 );
             }
@@ -627,7 +632,10 @@ mod tests {
         summary
             .finish(
                 &[Kind::Read8],
-                std::iter::once((D::take_counters(&mut cx), D::take_counters(&mut cx))),
+                std::iter::once((
+                    Kind::Read8,
+                    (D::take_counters(&mut cx), D::take_counters(&mut cx)),
+                )),
             )
             .unwrap();
         assert_eq!(D::into_values(store), [13, 20]);
@@ -666,7 +674,10 @@ mod tests {
         summary
             .finish(
                 &[Kind::Read8],
-                std::iter::once((D::take_counters(&mut cx), D::take_counters(&mut cx))),
+                std::iter::once((
+                    Kind::Read8,
+                    (D::take_counters(&mut cx), D::take_counters(&mut cx)),
+                )),
             )
             .unwrap();
         assert_eq!(summary.totals.commit_failures, 1);

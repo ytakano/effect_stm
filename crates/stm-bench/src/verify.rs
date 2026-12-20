@@ -1,6 +1,6 @@
 //! Recompute the expected state and all run counts from the saved observations.
 use crate::{
-    input::{Group, Input, Mode, Operation, R, W, Workload},
+    input::{Group, Input, Mode, Operation, Workload},
     measure::{Measurement, Registration, Terminal, Worker},
     metadata::Manifest,
 };
@@ -90,6 +90,7 @@ impl Trial<'_> {
         let n = self.manifest.config.requests_per_worker;
         let mut cells = self.input.initial.clone();
         let requests = n * self.group.workers;
+        let mut flips = [(0u32, 0u32); 32];
         // Successful hot increments must return a permutation of 1..=C.
         let mut seen = if self.group.workload == Workload::HotInc {
             vec![false; requests]
@@ -143,7 +144,12 @@ impl Trial<'_> {
                     Terminal::Committed if success => (),
                     Terminal::RetryLimit(last) if !success => {
                         ensure!(
-                            self.backend.permits(self.group.workload, *op, *last),
+                            self.backend.permits(
+                                self.group.workload,
+                                self.group.workers,
+                                op.kind(),
+                                *last
+                            ),
                             "invalid final conflict {last:?}"
                         );
                         *last_conflicts.entry(*last).or_default() += 1;
@@ -155,7 +161,10 @@ impl Trial<'_> {
                 }
                 let Some(value) = w.values[i] else {
                     ensure!(a == self.limit, "early retry limit");
-                    if matches!(op, Operation::Transfer(..) | Operation::Increment(_)) {
+                    if matches!(
+                        op,
+                        Operation::Transfer(..) | Operation::Increment(_) | Operation::BitFlip(..)
+                    ) {
                         failed_updates += 1;
                     }
                     streak += 1;
@@ -165,6 +174,19 @@ impl Trial<'_> {
                 streak = 0;
                 commits += 1;
                 match *op {
+                    Operation::BitFlip(slot, bit) => {
+                        ensure!(
+                            slot == 0 && bit < 32 && value <= 1,
+                            "invalid bit-flip result"
+                        );
+                        if self.group.workers == 1 {
+                            ensure!(value == (cells[0] >> bit) & 1, "sequential old bit");
+                        }
+                        let (count, ones) = &mut flips[bit as usize];
+                        *count += 1;
+                        *ones += value;
+                        cells[0] ^= 1 << bit;
+                    }
                     Operation::Read8(slots) => {
                         // Mixed transfers never cross an eight-account group.
                         ensure!(
@@ -213,6 +235,11 @@ impl Trial<'_> {
             check_conflicts(&self.backend, self.group.workload, w, n, failed_updates)?;
         }
         ensure!(data.final_cells == cells, "final cell mismatch");
+        if self.group.workload == Workload::BitFlip {
+            for (bit, (count, ones)) in flips.into_iter().enumerate() {
+                ensure!(ones == count / 2, "old bit count mismatch for bit {bit}");
+            }
+        }
         if self.group.workload == Workload::HotInc {
             ensure!(
                 seen[..cells[0] as usize].iter().all(|v| *v),
@@ -265,8 +292,8 @@ impl Trial<'_> {
             seed: g.seed,
             run_order: self.order,
             workers: g.workers,
-            read_cap: R,
-            write_cap: W,
+            read_cap: g.workload.read_cap(),
+            write_cap: m.config.write_cap,
             max_attempts: self.limit,
             elapsed_ns: data.elapsed_ns,
             requests: (g.workers * m.config.requests_per_worker) as u64,
@@ -664,5 +691,27 @@ mod tests {
         assert!(check_parallel_balances(&input, &workers).is_err());
         workers[0].values[2] = Some(98);
         check_parallel_balances(&input, &workers).unwrap();
+    }
+}
+
+#[test]
+fn bit_flip_retry_reasons_allow_restored_words_but_no_clock_race() {
+    use crate::measure::{Reason::*, lookup};
+    for reason in [Begin, Read, WriteLock, Validation, ClockReservation] {
+        for (id, valid) in [
+            ("global-try", reason == Begin),
+            (
+                "tl2-bounded",
+                matches!(reason, Read | WriteLock | Validation),
+            ),
+            ("norec-bounded", reason != ClockReservation),
+        ] {
+            let backend = lookup(id).unwrap();
+            assert_eq!(
+                backend.permits(Workload::BitFlip, 2, crate::input::Kind::BitFlip, reason),
+                valid,
+                "{id} {reason:?}"
+            );
+        }
     }
 }

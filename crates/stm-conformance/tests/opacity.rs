@@ -5,6 +5,8 @@
 mod explore;
 #[path = "opacity/history.rs"]
 mod history;
+#[path = "opacity/m6.rs"]
+mod m6;
 #[path = "opacity/observe.rs"]
 mod observe;
 

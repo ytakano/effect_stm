@@ -2,7 +2,7 @@
 #[cfg(feature = "diagnostic")]
 use crate::diagnostic::{self, Measured};
 use crate::{
-    input::{Group, Kind, Mode, N, Operation, R, STRIDE, Stream, W, Workload},
+    input::{EXTENDED_R, Group, Kind, Mode, N, Operation, R, STRIDE, Stream, W, Workload},
     placement::{Environment, pin},
     verify::Trial,
 };
@@ -20,7 +20,7 @@ use stm_backends::{Dcotl, Dctl, Multiverse, TwoPlsf};
 use stm_backends::{GlobalLock, Norec, Tl2};
 #[cfg(feature = "diagnostic")]
 use stm_backends::{NorecWithCounters, Tl2WithCounters};
-use stm_workloads::bank;
+use stm_workloads::{bank, bits};
 
 type Offsets = fn(usize) -> Option<(usize, Option<usize>)>;
 type Conflicts = fn(Workload) -> &'static [Reason];
@@ -48,21 +48,31 @@ fn registration<B: Backend>(
         update_only_conflicts,
         offsets,
         #[cfg(not(feature = "diagnostic"))]
-        measure: |trial, policy| match trial.manifest.mode {
-            Mode::Throughput => measure::<B, false>(trial, policy),
-            Mode::Latency => measure::<B, true>(trial, policy),
-            Mode::Diagnostic => anyhow::bail!("diagnostic requires separate build"),
-        },
+        measure: select_mode::<bank::Stm<B, N>>,
         #[cfg(feature = "diagnostic")]
         measure: |_, _| anyhow::bail!("diagnostics unavailable"),
     }
 }
 
-#[cfg(feature = "diagnostic")]
+fn select_mode<S: Benchmark>(trial: &Trial<'_>, policy: Policy) -> Result<Measurement> {
+    #[cfg(not(feature = "diagnostic"))]
+    match trial.manifest.mode {
+        Mode::Throughput => measure::<S, false>(trial, policy),
+        Mode::Latency => measure::<S, true>(trial, policy),
+        Mode::Diagnostic => anyhow::bail!("diagnostic requires separate build"),
+    }
+    #[cfg(feature = "diagnostic")]
+    measure::<S, false>(trial, policy)
+}
+
 impl Registration {
-    fn diagnostic<B: Backend>(mut self) -> Self {
+    // Instantiate extended workloads only for the three baseline backends.
+    fn baseline<B: Backend>(mut self) -> Self {
         self.measured_id = B::ID;
-        self.measure = measure::<Measured<B>, false>;
+        self.measure = |trial, policy| match trial.group.workload {
+            Workload::BitFlip => select_mode::<bits::Stm<B, N>>(trial, policy),
+            _ => select_mode::<bank::Stm<B, N>>(trial, policy),
+        };
         self
     }
 }
@@ -87,7 +97,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 // Private writers share only the clock. Hot writers must
                 // already hold the same cell lock to reserve the clock.
                 Workload::PrivateInc => &[ClockReservation],
-                Workload::HotInc => &[Read, WriteLock, Validation],
+                Workload::HotInc | Workload::BitFlip => &[Read, WriteLock, Validation],
                 Workload::Transfer | Workload::Mixed => {
                     &[Read, WriteLock, ClockReservation, Validation]
                 }
@@ -102,6 +112,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "1 validation, at most 1 clock CAS on conflict, nonrecycled scratch IDs",
             ),
             |workload| match workload {
+                Workload::BitFlip => &[],
                 Workload::Read8 | Workload::PrivateInc => &[],
                 // Every updating workload locks its entire read set.
                 // Stale reads fail the strict lock check before validation.
@@ -118,6 +129,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "nonrecycled scratch IDs",
             ),
             |workload| match workload {
+                Workload::BitFlip => &[],
                 Workload::Read8 | Workload::PrivateInc => &[],
                 Workload::HotInc | Workload::Transfer | Workload::Mixed => {
                     &[Read, WriteLock, Validation]
@@ -133,6 +145,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "1 lock attempt plus 4 polls, fresh priority on retry",
             ),
             |workload| match workload {
+                Workload::BitFlip => &[],
                 Workload::Read8 | Workload::PrivateInc => &[Begin],
                 Workload::HotInc | Workload::Transfer | Workload::Mixed => {
                     &[Begin, Read, WriteLock]
@@ -166,7 +179,9 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 // Every hot update increments the observed cell. A lost
                 // first CAS cannot pass validation to reach the second.
                 Workload::HotInc => &[Begin, Read, Validation],
-                Workload::PrivateInc | Workload::Transfer | Workload::Mixed => {
+                // Two flips of the same bit can restore the observed word,
+                // allowing revalidation and a second, failing CAS.
+                Workload::BitFlip | Workload::PrivateInc | Workload::Transfer | Workload::Mixed => {
                     &[Begin, Read, WriteLock, Validation]
                 }
             },
@@ -177,11 +192,18 @@ pub fn lookup(id: &str) -> Result<Registration> {
     .into_iter()
     .find(|r| r.id == id)
     .context("unregistered backend")?;
+    #[cfg(not(feature = "diagnostic"))]
+    let entry = match id {
+        GlobalLock::ID => entry.baseline::<GlobalLock>(),
+        Tl2::ID => entry.baseline::<Tl2>(),
+        Norec::ID => entry.baseline::<Norec>(),
+        _ => entry,
+    };
     #[cfg(feature = "diagnostic")]
     let entry = match id {
-        GlobalLock::ID => entry.diagnostic::<GlobalLock>(),
-        Tl2::ID => entry.diagnostic::<Tl2WithCounters>(),
-        Norec::ID => entry.diagnostic::<NorecWithCounters>(),
+        GlobalLock::ID => entry.baseline::<Measured<GlobalLock>>(),
+        Tl2::ID => entry.baseline::<Measured<Tl2WithCounters>>(),
+        Norec::ID => entry.baseline::<Measured<NorecWithCounters>>(),
         _ => entry,
     };
     Ok(entry)
@@ -195,9 +217,37 @@ pub struct Layout {
 }
 
 impl Registration {
-    pub fn permits(&self, workload: Workload, op: Operation, reason: Reason) -> bool {
-        (self.terminal_conflicts)(workload).contains(&reason)
-            && (!matches!(op, Operation::Read8(_)) || !self.update_only_conflicts.contains(&reason))
+    // Plans, final results and diagnostic attempts use the same conflict rules.
+    fn conflicts(
+        &self,
+        workload: Workload,
+        workers: usize,
+        op: Kind,
+    ) -> impl Iterator<Item = Reason> {
+        (self.terminal_conflicts)(workload)
+            .iter()
+            .copied()
+            .filter(move |reason| {
+                workers > 1 && (op != Kind::Read8 || !self.update_only_conflicts.contains(reason))
+            })
+    }
+
+    pub fn permits(&self, workload: Workload, workers: usize, op: Kind, reason: Reason) -> bool {
+        self.conflicts(workload, workers, op).any(|r| r == reason)
+    }
+
+    pub fn expected_terminals(
+        &self,
+        workload: Workload,
+        workers: usize,
+        op: Kind,
+    ) -> Vec<Terminal> {
+        std::iter::once(Terminal::Committed)
+            .chain(
+                self.conflicts(workload, workers, op)
+                    .map(Terminal::RetryLimit),
+            )
+            .collect()
     }
 
     pub fn layout(&self, group: Group, base: usize, line: usize) -> Result<Layout> {
@@ -498,6 +548,7 @@ impl<'a, B: Backend> Prepared<'a, B> {
                 .map_err(|e| anyhow::anyhow!("slot {slot}: {e:?}"))
         };
         Ok(match op {
+            Operation::BitFlip(..) => anyhow::bail!("unexpected extended operation"),
             Operation::Increment(slot) => Self::Increment(cell(slot)?),
             Operation::Transfer(from, to, n) => Self::Transfer(cell(from)?, cell(to)?, n),
             Operation::Read8([a, b, c, d, e, f, g, h]) => Self::Read8([
@@ -514,8 +565,36 @@ impl<'a, B: Backend> Prepared<'a, B> {
     }
 }
 
-// Keep a named monomorphized entry for release disassembly. Each arm binds
-// the fixed request once. No lookup, allocation, or random generation here.
+struct Flip<'a, B: Backend>(bits::TVar<'a, B, N>, u32);
+
+impl<'a, B: Backend> Flip<'a, B> {
+    fn new(db: &'a bits::Stm<B, N>, op: Operation) -> Result<Self> {
+        let Operation::BitFlip(0, bit @ 0..=31) = op else {
+            anyhow::bail!("invalid bit-flip input")
+        };
+        let word = db.tvar(0).map_err(|e| anyhow::anyhow!("slot 0: {e:?}"))?;
+        Ok(Self(word, bit))
+    }
+}
+
+// Keep the clock immediately around bind + run. The timing branch is
+// constant for each entry point and absent from throughput builds.
+macro_rules! record {
+    ($out:ident, $i:ident, $latency:ident, $cx:ident, $policy:ident, $bind:expr) => {{
+        let start = $latency.then(Instant::now);
+        let report = $bind.expect("same store").run($cx, $policy);
+        if let Some(t0) = start {
+            let ns = nanos(t0.elapsed());
+            $out.latency.as_mut().expect("latency buffer").ns[$i] = ns;
+        }
+        #[cfg(feature = "diagnostic")]
+        $out.diagnostic.record($i);
+        $out.successes[$i / 64] |= u64::from(report.result.is_ok()) << ($i % 64);
+        $out.reports[$i] = report;
+    }};
+}
+
+// Keep named monomorphized entries for release disassembly.
 #[inline(never)]
 fn execute<'a, B: Backend, const LATENCY: bool>(
     db: &'a bank::Stm<B, N>,
@@ -528,48 +607,133 @@ fn execute<'a, B: Backend, const LATENCY: bool>(
     for (i, request) in requests.enumerate() {
         #[cfg(feature = "diagnostic")]
         let cx = &mut contexts[out.operations[i] as usize];
-        macro_rules! run {
-            ($call:expr) => {{
-                let start = LATENCY.then(Instant::now);
-                let report = $call.expect("same store").run(cx, policy);
-                if let Some(t0) = start {
-                    let ns = nanos(t0.elapsed());
-                    out.latency.as_mut().expect("latency buffer").ns[i] = ns;
-                }
-                report
-            }};
-        }
-        let report = match request {
-            Prepared::Increment(var) => run!(bank::increment::bind(db, var)),
+        match request {
+            Prepared::Increment(var) => {
+                record!(out, i, LATENCY, cx, policy, bank::increment::bind(db, var))
+            }
             Prepared::Transfer(from, to, amount) => {
-                run!(bank::transfer::bind(db, from, to, amount))
+                record!(
+                    out,
+                    i,
+                    LATENCY,
+                    cx,
+                    policy,
+                    bank::transfer::bind(db, from, to, amount)
+                )
             }
             Prepared::Read8([a, b, c, d, e, f, g, h]) => {
-                run!(bank::read8::bind(db, a, b, c, d, e, f, g, h))
+                record!(
+                    out,
+                    i,
+                    LATENCY,
+                    cx,
+                    policy,
+                    bank::read8::bind(db, a, b, c, d, e, f, g, h)
+                )
             }
-        };
-        #[cfg(feature = "diagnostic")]
-        out.diagnostic.record(i);
-        out.successes[i / 64] |= u64::from(report.result.is_ok()) << (i % 64);
-        out.reports[i] = report;
+        }
     }
 }
 
-fn measure<B: Backend, const LATENCY: bool>(
+#[inline(never)]
+fn execute_bit_flip<'a, B: Backend, const LATENCY: bool>(
+    db: &'a bits::Stm<B, N>,
+    #[cfg(not(feature = "diagnostic"))] cx: &mut bits::Context<B, EXTENDED_R, W>,
+    #[cfg(feature = "diagnostic")] contexts: &mut [bits::Context<B, EXTENDED_R, W>],
+    policy: Policy,
+    requests: &mut std::vec::IntoIter<Flip<'a, B>>,
+    out: &mut Output,
+) {
+    #[cfg(feature = "diagnostic")]
+    let cx = &mut contexts[0];
+    for (i, Flip(word, bit)) in requests.enumerate() {
+        record!(
+            out,
+            i,
+            LATENCY,
+            cx,
+            policy,
+            bits::bit_flip::bind(db, word, bit)
+        );
+    }
+}
+
+// Generated modules have distinct store, context and handle types. Share
+// worker setup, gating and teardown without erasing the types in the loop.
+trait Benchmark: Sized + Sync + 'static {
+    type Backend: Backend;
+    type Context: Send;
+    type Request<'a>: Send;
+    fn init(values: [u32; N]) -> Self;
+    fn values(self) -> [u32; N];
+    fn context() -> Self::Context;
+    fn prepare(&self, op: Operation) -> Result<Self::Request<'_>>;
+    fn execute<'a, const LATENCY: bool>(
+        &'a self,
+        cx: &mut Self::Context,
+        policy: Policy,
+        requests: &mut std::vec::IntoIter<Self::Request<'a>>,
+        out: &mut Output,
+    );
+    #[cfg(feature = "diagnostic")]
+    fn finish(cx: Self::Context, out: &mut Output) -> Result<()>;
+}
+
+macro_rules! benchmark {
+    ($module:ident, $cap:ident, $prepared:ident, $execute:ident, [$($kind:ident),+]) => {
+        impl<B: Backend> Benchmark for $module::Stm<B, N> {
+            type Backend = B;
+            type Request<'a> = $prepared<'a, B>;
+            #[cfg(not(feature = "diagnostic"))]
+            type Context = $module::Context<B, $cap, W>;
+            #[cfg(feature = "diagnostic")]
+            type Context = [$module::Context<B, $cap, W>; [$(Kind::$kind),+].len()];
+
+            fn init(values: [u32; N]) -> Self { Self::new(values) }
+            fn values(self) -> [u32; N] { self.into_values() }
+            fn context() -> Self::Context {
+                #[cfg(not(feature = "diagnostic"))]
+                { $module::Context::new() }
+                #[cfg(feature = "diagnostic")]
+                { std::array::from_fn(|_| $module::Context::new()) }
+            }
+            fn prepare(&self, op: Operation) -> Result<Self::Request<'_>> {
+                $prepared::new(self, op)
+            }
+            fn execute<'a, const LATENCY: bool>(&'a self, cx: &mut Self::Context, policy: Policy,
+                requests: &mut std::vec::IntoIter<Self::Request<'a>>, out: &mut Output) {
+                $execute::<B, LATENCY>(self, cx, policy, requests, out);
+            }
+            #[cfg(feature = "diagnostic")]
+            fn finish(mut cx: Self::Context, out: &mut Output) -> Result<()> {
+                out.diagnostic.finish(
+                    &out.operations,
+                    [$(Kind::$kind),+].into_iter().zip(cx.iter_mut()).map(|(kind, context)|
+                        (kind, (context.take_counters(), context.take_counters()))),
+                )
+            }
+        }
+    };
+}
+
+benchmark!(bank, R, Prepared, execute, [Read8, Increment, Transfer]);
+benchmark!(bits, EXTENDED_R, Flip, execute_bit_flip, [BitFlip]);
+
+fn measure<S: Benchmark, const LATENCY: bool>(
     trial: &Trial<'_>,
     policy: Policy,
 ) -> Result<Measurement> {
     let input = trial.input;
     let env = &trial.manifest.environment;
     env.pin_control()?;
-    let db = bank::Stm::<B, N>::new(input.initial.as_slice().try_into()?);
+    let db = S::init(input.initial.as_slice().try_into()?);
     // The first field of repr(C) Stm is B::Store. Keep this place borrowed
     // through the last worker and consume it only after all joins.
     let layout =
         trial
             .backend
             .layout(trial.group, std::ptr::from_ref(&db).addr(), env.line_bytes)?;
-    let (elapsed_ns, workers) = run_workers::<B, LATENCY>(
+    let (elapsed_ns, workers) = run_workers::<S, LATENCY>(
         &db,
         policy,
         &input.streams,
@@ -579,7 +743,7 @@ fn measure<B: Backend, const LATENCY: bool>(
         // Record the type that actually ran, independently of the
         // requested registration, after the last worker has finished.
         backend: trial.backend.id.to_owned(),
-        measured_id: B::ID.to_owned(),
+        measured_id: S::Backend::ID.to_owned(),
         mode: trial.manifest.mode,
         run_id: trial.id(),
         input_hash: trial.input_hash.to_owned(),
@@ -588,12 +752,12 @@ fn measure<B: Backend, const LATENCY: bool>(
         elapsed_ns,
         layout,
         workers,
-        final_cells: db.into_values().into(),
+        final_cells: db.values().into(),
     })
 }
 
-fn run_workers<B: Backend, const LATENCY: bool>(
-    db: &bank::Stm<B, N>,
+fn run_workers<S: Benchmark, const LATENCY: bool>(
+    db: &S,
     policy: Policy,
     streams: &[Stream],
     cpus: impl Iterator<Item = usize>,
@@ -610,14 +774,11 @@ fn run_workers<B: Backend, const LATENCY: bool>(
             let worker = stream.worker;
             let spawned = thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
                 let cpu = pin(cpu)?;
-                #[cfg(not(feature = "diagnostic"))]
-                let mut cx = bank::Context::<B, R, W>::new();
-                #[cfg(feature = "diagnostic")]
-                let mut cx = diagnostic::KINDS.map(|_| bank::Context::<B, R, W>::new());
+                let mut cx = S::context();
                 let mut output = Output::new::<LATENCY>(cpu, stream.requests.len())?;
                 let mut prepared = Vec::with_capacity(stream.requests.len());
                 for (i, &op) in stream.requests.iter().enumerate() {
-                    prepared.push(Prepared::new(db, op).with_context(|| format!("request {i}"))?);
+                    prepared.push(db.prepare(op).with_context(|| format!("request {i}"))?);
                     output.operations[i] = op.kind();
                 }
                 let mut requests = prepared.into_iter();
@@ -626,7 +787,7 @@ fn run_workers<B: Backend, const LATENCY: bool>(
                 if !*gate.read().unwrap() {
                     return Ok(None);
                 }
-                execute::<B, LATENCY>(db, &mut cx, policy, &mut requests, &mut output);
+                db.execute::<LATENCY>(&mut cx, policy, &mut requests, &mut output);
                 let done = Instant::now();
                 // Retain even exhausted iterators until the last worker is done.
                 // Deallocating the backing vector can involve the OS.
@@ -681,12 +842,8 @@ fn run_workers<B: Backend, const LATENCY: bool>(
             drop(requests);
             #[cfg(feature = "diagnostic")]
             let out = {
-                let (mut out, mut cx) = (out, cx);
-                out.diagnostic.finish(
-                    &out.operations,
-                    cx.iter_mut()
-                        .map(|context| (context.take_counters(), context.take_counters())),
-                )?;
+                let mut out = out;
+                S::finish(cx, &mut out)?;
                 out
             };
             #[cfg(not(feature = "diagnostic"))]

@@ -85,9 +85,11 @@ def build(diagnostic, features, target_dir):
     return artifacts[0]
 
 
-def entries(text, columns):
-    # Keep aliases at a shared address, but never collapse duplicate names.
-    pattern = re.compile(columns + r"(stm_bench::measure::execute\w*::<.+>)")
+def entries(text, columns, *, lld=False):
+    # LLD may expose a numeric LLVM suffix that GNU nm and objdump omit.
+    # Compare the underlying name, still rejecting duplicates after normalization.
+    suffix = r"(?: \(\.llvm\.[0-9]+\))?" if lld else ""
+    pattern = re.compile(columns + r"(stm_bench::measure::execute\w*::<.+>)" + suffix)
     found = {}
     for line in text.splitlines():
         if EXECUTE not in line or not re.search(r"\bstm_bench::measure::execute\w*::", line):
@@ -102,7 +104,7 @@ def entries(text, columns):
     return found
 
 
-def standard_paths(diagnostic):
+def expected_paths(diagnostic):
     counts = "stm_backends::diagnostics::Counts" if diagnostic else "()"
     native = f"stm_backends::atomic::Native, {counts}"
     types = [
@@ -120,20 +122,23 @@ def standard_paths(diagnostic):
             f"stm_backends::multiverse::Bounded<{native}>",
         ]
     clocks = ("false",) if diagnostic else ("false", "true")
-    return {f"{EXECUTE}::<{ty}, {clock}>" for ty in types for clock in clocks}
+    paths = {f"{EXECUTE}::<{ty}, {clock}>" for ty in types for clock in clocks}
+    for workload in ("bit_flip",):
+        paths.update(f"{EXECUTE}_{workload}::<{ty}, {clock}>"
+                     for ty in types[:3] for clock in clocks)
+    return paths
 
 
 def check_paths(out, diagnostic):
     nm = entries(runtime_text(out, "symbols.txt"), r"([0-9a-f]+) +([0-9a-f]+) +[tT] +")
-    lld = entries(runtime_text(out, "link.map"), r" *([0-9a-f]+) +[0-9a-f]+ +([0-9a-f]+) +[0-9]+ +")
+    lld = entries(runtime_text(out, "link.map"),
+                  r" *([0-9a-f]+) +[0-9a-f]+ +([0-9a-f]+) +[0-9]+ +", lld=True)
     if not nm or nm != lld:
         raise SystemExit("missing or stale LLD map (check stm-bench link flags)")
-    # Standard paths must cover both clocks for every backend. Additional
-    # execute* entries (e.g. the extended suite) undergo the same ELF/map check.
+    # Require the exact backend and clock matrix for each workload family.
     if any(("stm_bench::diagnostic::Measured<" in name) != diagnostic for name in nm):
         raise SystemExit("wrong build in execute symbols")
-    standard = {name for name in nm if name.startswith(EXECUTE + "::<")}
-    unexpected = standard ^ standard_paths(diagnostic)
+    unexpected = set(nm) ^ expected_paths(diagnostic)
     if unexpected:
         raise SystemExit(f"unexpected execute coverage: {sorted(unexpected)}")
     # objdump may pick only one label for aliased functions.
