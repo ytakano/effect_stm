@@ -1,9 +1,11 @@
 //! Preflight and replay use the same group boundaries as actual measurements.
+#[cfg(test)]
+use crate::input::Mode;
 use crate::{
     details::{self, Archive},
+    estimate::{Estimate, add},
     input::{
-        BALANCE, Config, Group, HEAD, Input, Mode, N, Operation, RING_INITIAL, STRIDE, TAIL,
-        Workload,
+        BALANCE, Config, Group, HEAD, Input, N, Operation, RING_INITIAL, STRIDE, TAIL, Workload,
     },
 };
 use anyhow::{Result, ensure};
@@ -15,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Schedule {
     pub rows: Vec<String>,
     pub inputs: BTreeMap<String, Archive>,
+    pub estimates: Vec<Estimate>,
     pub estimated_bytes: u64,
 }
 
@@ -23,7 +26,8 @@ impl Schedule {
         Self {
             rows: vec![],
             inputs: BTreeMap::new(),
-            estimated_bytes: 1 << 20,
+            estimates: vec![],
+            estimated_bytes: 0,
         }
     }
 
@@ -41,19 +45,20 @@ impl Schedule {
     pub fn append(&mut self, cfg: &Config, group: Group, input: &Input) -> Result<Archive> {
         validate_input(group, input, cfg.requests_per_worker)?;
         let archive = details::write(std::io::sink(), input)?;
-        self.estimated_bytes += archive.compression.compressed_bytes;
+        self.estimated_bytes = add(
+            self.estimated_bytes,
+            Estimate::append(
+                &mut self.estimates,
+                cfg,
+                group,
+                archive.compression.compressed_bytes,
+            )?,
+        )?;
         self.inputs
             .insert(group.file().display().to_string(), archive.clone());
-        let request_bytes = match cfg.modes[0] {
-            Mode::Throughput => 256,
-            Mode::Latency => 384,
-            Mode::Diagnostic => 512,
-        };
         for limit in group.limits(cfg) {
             for (_, backend) in group.order(cfg) {
                 self.rows.push(group.id(limit, backend));
-                self.estimated_bytes +=
-                    (1 << 18) + request_bytes * (group.workers * cfg.requests_per_worker) as u64;
             }
         }
         Ok(archive)

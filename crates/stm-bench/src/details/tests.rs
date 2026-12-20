@@ -221,7 +221,7 @@ fn compare_suite(suite: &str, mode: Mode, tables: &[std::path::PathBuf; 2]) -> R
     }
     for (report, dir) in reports.iter().zip(tables) {
         assert_eq!(report.rows.len(), manifest.schedule.rows.len());
-        report.write(dir, &manifest)?;
+        report.write(dir, &manifest, &crate::budget::Budget::default())?;
     }
     for table in ["paired.csv", "summary.csv", "report.md"] {
         assert_eq!(

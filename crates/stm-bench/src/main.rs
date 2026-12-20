@@ -1,9 +1,11 @@
 //! Host-side benchmark runner, result validation, and aggregation.
 #![forbid(unsafe_code)]
 
+mod budget;
 mod details;
 #[cfg(feature = "diagnostic")]
 mod diagnostic;
+mod estimate;
 mod input;
 mod measure;
 mod metadata;
@@ -14,6 +16,7 @@ mod summary;
 mod verify;
 
 use anyhow::{Context, Result, bail, ensure};
+use budget::{Binding, Budget, RootLock};
 use input::{Config, Input, Mode};
 use measure::lookup;
 use metadata::Manifest;
@@ -86,14 +89,19 @@ fn prepare(args: &[String], plan_only: bool) -> Result<()> {
     }
     let out = Path::new(options.remove("--out").context("missing --out")?);
     ensure!(!out.try_exists()?, "use a new results directory");
-    let (source, manifest) = if let Some(plan) = options.remove("--plan") {
+    let new = !options.contains_key("--plan");
+    let (source, manifest, lock) = if let Some(plan) = options.remove("--plan") {
         ensure!(
             !plan_only && options.is_empty(),
             "--plan supplies all run parameters"
         );
+        let lock = RootLock::for_input(Path::new(plan))?;
         let (source, mut manifest) = read_manifest(Path::new(plan))?;
+        if let Some(binding) = &manifest.budget {
+            binding.check_plan(Path::new(plan))?;
+        }
         manifest.refresh_for_run()?;
-        (source, manifest)
+        (source, manifest, lock)
     } else {
         let config = options.remove("--config").context("missing --config")?;
         let source = fs::read_to_string(config)?;
@@ -101,6 +109,11 @@ fn prepare(args: &[String], plan_only: bool) -> Result<()> {
         ensure!(
             plan_only || !config.full,
             "use run --plan DIR for full suites"
+        );
+        let root = options.remove("--budget-root");
+        ensure!(
+            !config.full || root.is_some(),
+            "full suite requires --budget-root"
         );
         let mode = match options.remove("--mode") {
             Some(name) => Mode::deserialize(serde_json::Value::String(name.into()))?,
@@ -122,46 +135,64 @@ fn prepare(args: &[String], plan_only: bool) -> Result<()> {
             _ => bail!("specify both --control-cpu and --worker-cpus"),
         };
         ensure!(options.is_empty(), "unknown options: {:?}", options.keys());
-        let manifest = Manifest::new(&source, mode, placement)?;
-        (source, manifest)
+        let lock = root
+            .map(|dir| RootLock::acquire(Path::new(dir)))
+            .transpose()?;
+        let mut manifest = Manifest::new(&source, mode, placement)?;
+        if let Some(root) = root {
+            manifest.budget = Some(Binding::new(
+                Path::new(root),
+                plan_only.then_some(out),
+                &manifest,
+            )?);
+        }
+        (source, manifest, lock)
     };
+    let metadata = manifest.encode()?;
+    let budget = Budget::open(lock, &manifest, out, new)?;
+    let header = estimate::add(source.len() as u64, metadata.len() as u64)?;
+    let estimate = manifest.storage_estimate(header)?;
+    if plan_only {
+        budget.check(header)?;
+    } else {
+        budget.preflight(&manifest, estimate)?;
+    }
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent)?;
     }
     fs::create_dir(out).context("use a new results directory")?;
-    fs::write(out.join("config.toml"), source)?;
-    fs::write(
-        out.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest)?,
-    )?;
-    println!(
-        "planned {} rows, workers {:?}, estimated {} bytes, SHA-256 {}",
-        manifest.schedule.rows.len(),
-        manifest.config.workers,
-        manifest.schedule.estimated_bytes,
-        manifest.build.binary_sha256
-    );
-    if plan_only {
-        return Ok(());
-    }
-    let result = run(out, &manifest);
-    if let Err(error) = &result {
-        fs::write(out.join("failure.txt"), format!("{error:#}\n"))?;
-    }
-    result
+    budget.record_failures(out, || {
+        budget.save(&out.join("config.toml"), source.as_bytes())?;
+        budget.save(&out.join("manifest.json"), &metadata)?;
+        println!(
+            "planned {} rows, workers {:?}, estimated {} bytes, SHA-256 {}",
+            manifest.schedule.rows.len(),
+            manifest.config.workers,
+            estimate,
+            manifest.build.binary_sha256
+        );
+        if plan_only {
+            return Ok(());
+        }
+        run(out, &manifest, &budget)?;
+        if manifest.budget.is_some() {
+            budget.save(&out.join("complete"), digest(&metadata).as_bytes())?;
+        }
+        Ok(())
+    })
 }
 
-fn run(out: &Path, manifest: &Manifest) -> Result<()> {
+fn run(out: &Path, manifest: &Manifest, budget: &Budget) -> Result<()> {
     let cfg = &manifest.config;
     fs::create_dir(out.join("inputs"))?;
     fs::create_dir(out.join("workers"))?;
-    let mut rows = fs::File::create_new(out.join("runs.jsonl"))?;
-    let mut started = fs::File::create_new(out.join("started.txt"))?;
+    let mut rows = budget.create(&out.join("runs.jsonl"))?;
+    let mut started = budget.create(&out.join("started.txt"))?;
     let mut count = 0;
     let mut failures = 0;
     for group in cfg.groups() {
         let file = out.join(group.file());
-        let archive = details::save(&file, &group.generate(cfg.requests_per_worker))?;
+        let archive = details::save(budget, &file, &group.generate(cfg.requests_per_worker))?;
         ensure!(
             manifest
                 .schedule
@@ -193,17 +224,18 @@ fn run(out: &Path, manifest: &Manifest) -> Result<()> {
                     "run order differs from plan"
                 );
                 // Append before warmup. An unmatched ID identifies the interrupted row.
-                writeln!(started, "{}", trial.id())?;
+                started.write_all(format!("{}\n", trial.id()).as_bytes())?;
                 let measure = || (trial.backend.measure)(&trial, policy);
                 let warm = measure()?;
                 if let Err(error) = trial.check(&warm) {
                     let archive = details::save(
+                        budget,
                         &out.join(format!("{}-warmup-error.json.zst", trial.id())),
                         &warm,
                     )?;
-                    fs::write(
-                        out.join(format!("{}-warmup-error.json", trial.id())),
-                        serde_json::to_vec(&archive)?,
+                    budget.save(
+                        &out.join(format!("{}-warmup-error.json", trial.id())),
+                        &serde_json::to_vec(&archive)?,
                     )?;
                     return Err(error.context("warmup failed"));
                 }
@@ -214,8 +246,11 @@ fn run(out: &Path, manifest: &Manifest) -> Result<()> {
                     eprintln!("{}: {error}", trial.id());
                     failures += 1;
                 }
-                let archive =
-                    details::save(&out.join(format!("workers/{}.json.zst", trial.id())), &data)?;
+                let archive = details::save(
+                    budget,
+                    &out.join(format!("workers/{}.json.zst", trial.id())),
+                    &data,
+                )?;
                 let row = trial.row(&data, result.is_ok(), archive);
                 let mut line = serde_json::to_vec(&row)?;
                 line.push(b'\n');
@@ -235,9 +270,10 @@ fn run(out: &Path, manifest: &Manifest) -> Result<()> {
 }
 
 fn read_manifest(out: &Path) -> Result<(String, Manifest)> {
-    let m: Manifest = serde_json::from_slice(&fs::read(out.join("manifest.json"))?)?;
+    let (m, _) = Manifest::read(&out.join("manifest.json"))?;
     let source = fs::read_to_string(out.join("config.toml"))?;
     m.verify_metadata(&source)?;
+    Binding::validate(&m, out)?;
     Ok((source, m))
 }
 
@@ -255,7 +291,9 @@ fn journal(path: &Path) -> Result<Option<BufReader<fs::File>>> {
 }
 
 fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
+    let lock = RootLock::for_input(out)?;
     let (_, m) = read_manifest(out)?;
+    let budget = Budget::open(lock, &m, destination.unwrap_or(out), false)?;
     if cmd == "verify-plan" {
         m.check_schedule(Schedule::generate(&m.config)?)?;
         println!("verified {} planned rows", m.schedule.rows.len());
@@ -407,13 +445,16 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
     m.check_schedule(regenerated)?;
     ensure!(rows.is_empty(), "unexpected run IDs: {:?}", rows.keys());
     if summarize {
+        if m.budget.is_some() {
+            budget.check(report.output_bytes(&m)?)?;
+        }
         if let Some(dir) = destination {
             if let Some(parent) = dir.parent() {
                 fs::create_dir_all(parent)?;
             }
             fs::create_dir(dir).context("use a new summary directory")?;
         }
-        report.write(destination.unwrap_or(out), &m)?;
+        report.write(destination.unwrap_or(out), &m, &budget)?;
     }
     println!(
         "{} verified rows, {} excluded groups, G05 {}",
@@ -432,6 +473,7 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
+        [cmd, root] if cmd == "budget" => budget::report(Path::new(root)),
         [cmd, options @ ..] if cmd == "plan" || cmd == "run" => prepare(options, cmd == "plan"),
         [cmd, out] if matches!(cmd.as_str(), "verify-plan" | "verify" | "summarize") => {
             inspect(Path::new(out), cmd, None)
@@ -440,7 +482,7 @@ fn main() -> Result<()> {
             inspect(Path::new(out), cmd, Some(Path::new(dir)))
         }
         _ => bail!(
-            "usage: stm-bench (plan|run) --config FILE --out DIR [--mode MODE] [--control-cpu N --worker-cpus N,...] | run --plan DIR --out DIR | (verify-plan|verify) DIR | summarize DIR [--out NEW]"
+            "usage: stm-bench (plan|run) --config FILE --out DIR [--budget-root ROOT] [--mode MODE] [--control-cpu N --worker-cpus N,...] | run --plan DIR --out DIR | (verify-plan|verify) DIR | summarize DIR [--out NEW] | budget ROOT"
         ),
     }
 }

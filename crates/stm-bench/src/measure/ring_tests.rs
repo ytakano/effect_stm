@@ -154,7 +154,7 @@ fn ring_real_aot_full_and_empty_verify_and_summarize() -> Result<()> {
     let manifest = Manifest::new(&source, mode, None)?;
     fs::write(root.join("config.toml"), source)?;
     fs::write(root.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
-    crate::run(&root, &manifest)?;
+    crate::run(&root, &manifest, &crate::budget::Budget::default())?;
     let group = manifest.config.groups().next().unwrap();
     let input = group.generate(800);
     let input_hash = crate::hash(&input)?;

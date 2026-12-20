@@ -7,8 +7,7 @@ use crate::{
 use anyhow::Result;
 use std::{
     collections::BTreeMap,
-    fmt,
-    fs::{self, File},
+    fmt, fs,
     io::{BufWriter, Write},
     path::Path,
 };
@@ -338,7 +337,54 @@ impl Summary {
         ));
     }
 
-    pub fn write(&self, out: &Path, m: &Manifest) -> Result<()> {
+    pub fn write(&self, out: &Path, m: &Manifest, budget: &crate::budget::Budget) -> Result<()> {
+        // Create fresh files and replace directory entries only after all
+        // writes succeed. Never truncate an existing link to a raw file.
+        let create = |file: &str| -> Result<_> {
+            Ok(BufWriter::new(
+                budget.create(&out.join(format!("{file}.tmp")))?,
+            ))
+        };
+        let mut pairs = create("paired.csv")?;
+        let mut csv = create("summary.csv")?;
+        let mut report = create("report.md")?;
+        self.render(m, &mut pairs, &mut csv, &mut report)?;
+        for file in ["paired.csv", "summary.csv", "report.md"] {
+            fs::rename(out.join(format!("{file}.tmp")), out.join(file))?;
+        }
+        Ok(())
+    }
+
+    // Count through a sink before creating a new destination. Avoid holding
+    // even a second copy of the largest table in memory.
+    pub fn output_bytes(&self, m: &Manifest) -> Result<u64> {
+        #[derive(Default)]
+        struct Count(u64);
+        impl Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = crate::estimate::add(self.0, bytes.len() as u64)
+                    .map_err(std::io::Error::other)?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut files = [Count::default(), Count::default(), Count::default()];
+        let [pairs, csv, report] = &mut files;
+        self.render(m, pairs, csv, report)?;
+        files
+            .iter()
+            .try_fold(0, |total, file| crate::estimate::add(total, file.0))
+    }
+
+    fn render(
+        &self,
+        m: &Manifest,
+        pairs: &mut dyn Write,
+        csv: &mut dyn Write,
+        mut report: &mut dyn Write,
+    ) -> Result<()> {
         let cfg = &m.config;
         let mut conditions = BTreeMap::<Condition, Coverage>::new();
         for &workload in &cfg.workloads {
@@ -349,16 +395,6 @@ impl Summary {
             }
         }
 
-        // Create fresh files and replace directory entries only after all
-        // writes succeed. Never truncate an existing link to a raw file.
-        let create = |file: &str| -> Result<_> {
-            Ok(BufWriter::new(File::create_new(
-                out.join(format!("{file}.tmp")),
-            )?))
-        };
-        let mut pairs = create("paired.csv")?;
-        let mut csv = create("summary.csv")?;
-        let mut report = create("report.md")?;
         let max_workers = *cfg.workers.iter().max().expect("validated workers");
         let fields = metrics(m.mode, max_workers, &cfg.workloads);
         let mode = format!("{:?}", m.mode).to_ascii_lowercase();
@@ -499,9 +535,6 @@ impl Summary {
         serde_json::to_writer_pretty(&mut report, m)?;
         writeln!(report, "\n```")?;
         report.flush()?;
-        for file in ["paired.csv", "summary.csv", "report.md"] {
-            fs::rename(out.join(format!("{file}.tmp")), out.join(file))?;
-        }
         Ok(())
     }
 

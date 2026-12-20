@@ -36,6 +36,16 @@ pub struct Environment {
 }
 
 impl Environment {
+    // A refreshed frequency can occupy up to 20 decimal digits in JSON.
+    // Reserve exactly the remaining growth so plan and run agree.
+    pub fn frequency_growth(&self) -> u64 {
+        self.control
+            .iter()
+            .chain(&self.cpus)
+            .map(|cpu| 20 - cpu.frequency_khz.map_or(4, |v| v.to_string().len() as u64))
+            .sum()
+    }
+
     pub fn check(&self, full: bool) -> Result<()> {
         ensure!(!self.cpus.is_empty(), "no worker CPU");
         ensure!(

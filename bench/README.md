@@ -29,18 +29,21 @@ set -eu
 cargo +stable build --locked --release -p stm-bench
 cargo +stable build --locked --release -p stm-bench --features diagnostic --target-dir target/diagnostic
 stamp="$(date +%Y%m%d-%H%M%S)-$$"
+root="results/full-$stamp"
+mkdir -p "$root"
 for suite in full full-extended
 do
   for mode in throughput latency diagnostic
   do
     bin=target/release/stm-bench
     if [ "$mode" = diagnostic ]; then bin=target/diagnostic/release/stm-bench; fi
-    plan="results/plan-$suite-$mode-$stamp"
+    plan="$root/plan-$suite-$mode"
     "$bin" plan --config "bench/$suite.toml" --mode "$mode" --out "$plan" \
-      --control-cpu "${CONTROL:?}" --worker-cpus "${WORKERS:?}"
+      --budget-root "$root" --control-cpu "${CONTROL:?}" --worker-cpus "${WORKERS:?}"
     "$bin" verify-plan "$plan"
   done
 done
+target/release/stm-bench budget "$root"
 ```
 
 - `plan` は OS・起動時の affinity・制御と測定の CPU 番号・パッケージとコア・型番・SMT 状態と兄弟 CPU・NUMA ノード・周波数の標本・キャッシュライン幅を記録する。
@@ -54,8 +57,8 @@ done
   seed 7〜12 では同じ順列で上限8、1 の順に実行する。
 - `config.toml` の SHA-256、解決済み `config`、`mode`、対象 ELF の SHA-256 とビルド条件を `manifest.json` に保存する。
   `schedule.rows` は全実行 ID の順序付き配列、`schedule.inputs` は生成・検査済みの入力ファイル名から[圧縮前後の記録](#保存形式と再生)への対応。
-  予定表作成時は入力を1組ずつ生成・圧縮し、ファイル本体は保存しない。`schedule.estimated_bytes` は圧縮後の入力の実バイト数に固定1 MiB、1行256 KiB、
-  各要求に処理率256・遅延384・診断512バイトを足した保存量の目安。G05 証跡とファイルシステムの管理領域は別に確保し、実行前に空き容量と比較する。
+  予定表作成時は入力を1組ずつ生成・圧縮し、ファイル本体は保存しない。
+  [6設定の保存上限と見積もり](#6設定の保存上限と見積もり)で既存の証跡を含めて合算する。
 - `verify-plan` は同じバイナリで保存済みの設定から入力と実行予定を再生成する。実行時は `run --plan DIR --out NEW` で再検査し、
   CPU 配置と環境も確認する。周波数の標本は取り直す。本測定設定は予定表を経由する。通常ビルドは `throughput` と `latency`、診断ビルドは `diagnostic` 専用とする。
   配置や設定の取り違え、予定表の変更を検出したら元の出力を残し、新しいディレクトリに予定表を作り直す。
@@ -74,6 +77,82 @@ out="results/replayed-smoke-$stamp"
 "$bin" verify "$out"
 "$bin" summarize "$out"
 ```
+
+## 6設定の保存上限と見積もり
+
+Linux のローカルファイルシステムで、1回の測定に1つの専用ディレクトリを使う。
+標準・拡張各3モードに同じ `--budget-root ROOT` を指定する。本測定用の `plan` では必須。
+通常の短縮試験は共通枠の外で従来のコマンドを使える。枠内で短縮試験を行う例を示す。
+
+```sh
+set -eu
+root="results/check-budget-$(date +%Y%m%d-%H%M%S)-$$"
+mkdir -p "$root"
+bin=target/release/stm-bench
+"$bin" plan --config bench/smoke.toml --out "$root/plan" --budget-root "$root"
+"$bin" verify-plan "$root/plan"
+"$bin" budget "$root"
+"$bin" run --plan "$root/plan" --out "$root/raw"
+"$bin" verify "$root/raw"
+"$bin" summarize "$root/raw"
+"$bin" summarize "$root/raw" --out "$root/tables"
+"$bin" budget "$root"
+```
+
+最初の予定表作成時に `.stm-budget` を作る。設定から直接実行する短縮試験にも
+`run --config ... --budget-root ROOT` を使える。以降のコマンドは `manifest.json` の `budget` にある
+絶対パスを使う。予定表、結果、再集計先はルート下で別々の新しいディレクトリにする。
+同じ測定の途中でルートや実行ファイルの場所を変えない。予算なしの書込み、ルートの入れ子、
+シンボリックリンク、配下の複数リンクのファイル、別デバイス、特殊ファイルを拒否する。
+`manifest.json` と `.stm-budget` は CLI の管理用に空けておく。manifest は生成・読込みとも最大128 MiB とする。
+
+- `budget ROOT` の JSON には全予定表の `plans`、合計 `estimated_bytes`、処理時間 `wall_us`、
+  未完予定の合計 `pending_bytes`、使用済みの `used_bytes`、現在の空き `free_bytes` がある。
+  `projected_bytes = used_bytes + pending_bytes + failure_reserve_bytes` が20,000,000,000バイトを超えるか、
+  今後必要な分が空きを超えると非ゼロ終了する。6設定すべての予定表があることも確認する。
+- 使用済みは通常ファイルの論理長の合計。ディレクトリやブロックの端数などはファイルシステムの空きに反映される。
+  [G05](#証跡の収集と判定)の収集・承認は先に済ませる。ルート内にある証跡、環境記録なども数える。
+  外部にある実行ファイル、承認済みなら隣の承認記録と証跡ディレクトリ全体も予定表・結果からたどり、
+  同一パスを一度だけ数える。`external_bytes` はその内数。別の場所にコピーしたものは両方を数える。
+- 最初の予定表を作り終えるまでは同じディレクトリとその親子ディレクトリで別のコマンドを並行実行しない。
+  初期化中の別ルート作成や未登録の書込みは共通の排他対象にならない。
+  同じルートを使うコマンドは CPU 配置の検査・入力生成に入る前にルートを排他ロックする。
+  同時実行は待たずに失敗する。
+  一時ファイルや中断分、取り直し分も残ったまま計上する。実行成功時の `complete` には結果の manifest の
+  SHA-256 を保存する。予定の識別子と完了印が一致すれば、以後その予定の見込みを使用済みに重ねない。
+  再実行時はその分を改めて見積もる。完了印は容量の計算用で、データの採否は必ず `verify` で判定する。
+  ルートの準備・証跡の作成中や測定中に、別の操作でファイルを変更しない。ロックは協調的で、
+  CLI 外の書込みや生成途中のリンクの差し替えは防げない。
+- 開始前に他の未完予定を含めて残予算と空きを確認する。集計時は先に同じ3表を出力せずに整形し、
+  既存の表と一時ファイルが共存する分を含めて検査する。書込みごとに残予算と `fstatvfs` の
+  利用可能バイト数を検査し、`failure.txt` 用に4,096バイトを残す。実際のディスク障害や他の利用者による
+  空きの急減時には失敗理由を保存できない場合がある。入力と詳細は `.tmp` から改名して確定し、
+  詳細が確定した後にだけ行を追記する。中断で残った一時ファイルは採用しない。
+
+### 容量と時間の換算方法
+
+[校正値](../crates/stm-bench/src/estimate.rs) は `cb5d225` の release 版を通常起動で使った短縮試験による。
+`smoke` と `smoke-extended` の各負荷を1つずつ、各モード・並列度を1つずつに絞り、
+3方式・両試行上限、各ワーカー1万要求、seed 1 で予定表から実行した。
+処理率・遅延は1・2・4・7、診断は1・7ワーカーの計90条件、540行。入力と詳細は
+1,913,852,979 バイトから 61,750,155 バイトになり、別プロセスで順に実行した
+`plan`、`verify-plan`、`run`、`verify`、`summarize` 2回の壁時間は合計63.166秒だった。
+
+各予定表の `schedule.estimates` に負荷・モード・並列度別の内訳を保存する。入力は全 seed の圧縮後の実長。
+詳細と時間は同じ負荷・モードで最も近いワーカー数の校正値を、全行の要求数の比で換算する。
+各行に設定・実行記録・集計・再集計などの固定費128 KiB、圧縮後の入力と詳細の合計に対し
+復旧用に25%を上乗せする。`schedule.estimated_bytes` はこれらの合計。
+設定と manifest がこの固定費の合計を超えるときは、`budget` と実行前検査で差額
+`header_extra_bytes` も加える。実行時に更新される CPU 周波数の欄には各20桁分を見込む。
+P=7 の6予定表では入力 1,176,021,881 バイト、詳細 6,225,060,000 バイト、固定費 849,346,560 バイト、
+復旧余裕 1,850,270,496 バイトで **計 10,100,698,937 バイト、約126分**。これに既存ファイル・証跡・
+実行ファイル・失敗用予約を加える。圧縮率・競合・環境によって変わる試算であり、上限は実際の書込みで守る。
+校正時間には後から追加した容量検査、ビルド、G05、異常時の再測定は含まない。
+
+所要時間はプロセス起動や配置検査などの固定時間も要求数に比例させるため、校正条件から離れると
+過小・過大の両方向にずれる。通常起動の100要求の遅延試験では、標準は換算0.129秒に対して実測3.073秒、
+拡張は換算0.102秒に対して実測2.484秒だった。P=7 の本測定用6予定表の作成・検査だけを比べると、
+校正の同じ2工程を120倍した約295秒に対して実測88.36秒だった。専用起動での予備試験で再確認する。
 
 ## 方式ごとの計測条件
 
@@ -196,7 +275,10 @@ sha256sum "$audit/stm-bench" target/release/stm-bench
 3設定の `manifest.json` で `g05.result` が `pass` であり、`g05.binary_sha256`、
 `g05.hashes["stm-bench"]`、`build.binary_sha256` が上の SHA-256 と一致することを確認する。
 `run --plan` は起動時に隣の承認記録を読み直す。予定作成後に承認記録が追加・変更・削除された場合や、破損している場合は実行を中止する。
-承認内容を確認して新しい予定表を作る。`verify-plan`、`verify`、`summarize` では保存済みの承認内容を使うため、実行ファイルの隣に承認記録を置く必要はない。
+承認内容を確認して新しい予定表を作る。保存予算なしの短縮試験の `verify-plan`、`verify`、`summarize` は
+保存済みの承認内容を使うため、隣の承認記録を必要としない。保存予算を使う場合は再検査・再集計でも
+共有ファイルを数え直すため、同じ絶対パスの実行ファイルを使い、承認済みのときは隣の承認記録と
+証跡ディレクトリも元の場所に残す。
 照合は誤混入検出用で、署名による認証は行わない。
 
 ## 遅延と診断の短縮試験
@@ -603,7 +685,10 @@ cargo +stable test --locked -p stm-bench --bin stm-bench --features diagnostic d
 ### 再集計と異常の調査
 
 許容終了理由を保存する manifest と測定行は標準・拡張とも `schema_version = 5`。
-旧形式（版1〜4）の再検査・再集計にも測定時の `$audit/stm-bench` を使う。診断は `$diag/stm-bench` を使う。
+保存予算を使った場合は[共通ルートの手順](#6設定の保存上限と見積もり)に従い、予定表作成時と同じ絶対パスの
+実行ファイルを使って、再集計先もルートの下に置く。
+以下は保存予算なしの短縮試験の例。旧形式（版1〜4）の再検査・再集計にも測定時の
+`$audit/stm-bench` を使える。診断は `$diag/stm-bench` を使う。
 版番号を書き換えず、保存したバイナリで `verify DIR` を実行する。集計列と対応オプションは当時の版に従う。
 `summarize DIR` は DIR の集計3ファイルを更新する。新しい保存先を指定すると元の表も保持できる。
 

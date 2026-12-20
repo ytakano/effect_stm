@@ -23,7 +23,7 @@ stm-workloads.workspace = true
 workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["thread"] }
+rustix = { version = "1", features = ["thread", "fs"] }
 
 [build-dependencies]
 sha2 = "0.11"

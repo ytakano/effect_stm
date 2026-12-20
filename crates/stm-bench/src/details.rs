@@ -123,8 +123,12 @@ pub fn write(file: impl Write, value: &impl Serialize) -> Result<Archive> {
     })
 }
 
-pub fn save(path: &Path, value: &impl Serialize) -> Result<Archive> {
-    write(File::create_new(path)?, value)
+pub fn save(
+    budget: &crate::budget::Budget,
+    path: &Path,
+    value: &impl Serialize,
+) -> Result<Archive> {
+    budget.publish(path, |file| write(file, value))
 }
 
 fn open(path: &Path, compression: &Compression) -> Result<File> {

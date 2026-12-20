@@ -192,6 +192,7 @@ impl ExpectedTerminals {
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub schema_version: u32,
+    pub budget: Option<crate::budget::Binding>,
     pub config: Config,
     source_sha256: String,
     pub mode: Mode,
@@ -205,6 +206,42 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    const MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+    pub fn read(path: &std::path::Path) -> Result<(Self, Vec<u8>)> {
+        use std::io::Read;
+        let file = fs::File::open(path)?;
+        ensure!(
+            file.metadata()?.len() <= Self::MAX_BYTES,
+            "manifest too large"
+        );
+        let mut bytes = Vec::new();
+        file.take(Self::MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= Self::MAX_BYTES, "manifest too large");
+        Ok((serde_json::from_slice(&bytes)?, bytes))
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec_pretty(self)?;
+        ensure!(bytes.len() as u64 <= Self::MAX_BYTES, "manifest too large");
+        Ok(bytes)
+    }
+
+    // Charge only the portion of the header not covered by the fixed costs.
+    pub fn storage_estimate(&self, header: u64) -> Result<u64> {
+        use crate::estimate::add;
+        let fixed = self
+            .schedule
+            .estimates
+            .iter()
+            .try_fold(0, |n, e| add(n, e.fixed_bytes))?;
+        let max_header = add(header, self.environment.frequency_growth())?;
+        add(
+            self.schedule.estimated_bytes,
+            max_header.saturating_sub(fixed),
+        )
+    }
+
     pub fn new(source: &str, mode: Mode, placement: Option<Placement>) -> Result<Self> {
         mode.check_build()?;
         let source_sha256 = digest(source);
@@ -222,6 +259,7 @@ impl Manifest {
         let build_id = hash(&(&build, &g05))?;
         Ok(Self {
             schema_version: SCHEMA_VERSION,
+            budget: None,
             source_sha256,
             mode,
             schedule: Schedule::generate(&config)?,
@@ -233,6 +271,10 @@ impl Manifest {
             build_id,
             g05,
         })
+    }
+
+    pub fn evidence(&self) -> Option<&std::path::Path> {
+        self.g05.as_ref().map(|a| std::path::Path::new(&a.evidence))
     }
 
     pub fn audit_status(&self) -> &'static str {
