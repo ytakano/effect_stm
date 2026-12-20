@@ -31,18 +31,11 @@ CHANGES = {
 }
 
 
-def check_boot():
+def check_host():
     if os.geteuid() != 0:
         raise PermissionError("apply requires root")
     if (ROOT / "sys/devices/virtual/dmi/id/product_name").read_text().strip() != "HX90":
         raise ValueError("expected HX90")
-    args = (ROOT / "proc/cmdline").read_text().split()
-    if "--" in args:
-        args = args[:args.index("--")]
-    required = ("nosmt", "isolcpus=domain,managed_irq,2,4,6,8,10,12,14",
-                "systemd.mask=irqbalance.service", "systemd.mask=power-profiles-daemon.service")
-    if any(args.count(arg) != 1 for arg in required):
-        raise ValueError("apply requires the dedicated HX90 boot")
 
 
 def defaults(name, text):
@@ -78,8 +71,8 @@ def plan(privileged=False):
     originals = {name: read_file(name, privileged) for name in CHANGES}
     replacements = {name: defaults(name, text) for name, text in originals.items()}
     originals[MENU] = read_file(MENU, privileged)
-    expected, legacy = entries(originals[MENU])
-    update = legacy or originals[GRUB] != replacements[GRUB]
+    expected, language = restored_menu(originals[MENU])
+    update = expected != originals[MENU] or originals[GRUB] != replacements[GRUB]
     for name, text in replacements.items():
         print("".join(difflib.unified_diff(
             originals[name].splitlines(True), text.splitlines(True),
@@ -89,18 +82,26 @@ def plan(privileged=False):
         print("Generate and validate a grub-mkconfig candidate, then replace /boot/grub/grub.cfg.")
     elif originals[FREQ] == replacements[FREQ]:
         print("Settings already restored.")
-    return originals, replacements, expected, update
+    return originals, replacements, expected, language, update
 
 
-def entries(menu):
-    """Compare kernel and initrd commands, allowing only the old isolation flags to disappear."""
-    commands = []
-    normal = initrd = legacy = False
-    for line in menu.splitlines():
-        fields = line.split()
+def restored_menu(menu):
+    """Expect the entire menu to survive except for the known Ubuntu kernel arguments."""
+    lines = menu.splitlines(keepends=True)
+    language = None
+    normal = initrd = False
+    for i, line in enumerate(lines):
+        code, marker, comment = line.partition("#")
+        fields = code.split()
         if len(fields) < 2:
             continue
-        if fields[0] == "initrd":
+        if fields[0] == "set" and fields[1].startswith("lang="):
+            value = fields[1].removeprefix("lang=")
+            if (language is not None or len(fields) != 2
+                    or not re.fullmatch(r"[a-z]{2,3}(_[A-Z]{2})?", value)):
+                raise ValueError("unexpected or duplicate GRUB language")
+            language = value
+        elif fields[0] == "initrd":
             initrd = True
         elif fields[0] == "linux" and "/vmlinuz" in fields[1]:
             if "recovery" not in fields:
@@ -110,16 +111,12 @@ def entries(menu):
             flags = [arg for arg in fields if arg.partition("=")[0].replace("-", "_") in
                      ("isolcpus", "nohz_full", "rcu_nocbs", "irqaffinity", "nosmt")]
             if flags:
-                if flags != OLD_ARGS.split():
+                if flags != OLD_ARGS.split() or " " + OLD_ARGS not in code:
                     raise ValueError("unexpected persistent CPU arguments")
-                legacy = True
-                fields = [arg for arg in fields if arg not in flags]
-        else:
-            continue
-        commands.append(fields)
+                lines[i] = code.replace(" " + OLD_ARGS, "", 1) + marker + comment
     if not normal or not initrd:
         raise ValueError("missing Ubuntu kernel or initrd commands")
-    return commands, legacy
+    return "".join(lines), language
 
 
 def replace(name, text, backup, expected):
@@ -139,25 +136,28 @@ def replace(name, text, backup, expected):
             temp.unlink(missing_ok=True)
 
 
-def run(program, *args):
-    subprocess.run([program, *args], check=True, cwd="/",
-                   env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+def run(program, *args, language=None):
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+    if language is not None:
+        # Ubuntu's 00_header reads LANG directly to select the GRUB menu language.
+        env["LANG"] = language
+    subprocess.run([program, *args], check=True, cwd="/", env=env)
 
 
-def generate(backup, expected):
+def generate(backup, expected, language):
     # grub-mkconfig can truncate its output before finishing the copy.
     with tempfile.TemporaryDirectory(dir=backup) as directory:
         candidate = Path(directory) / "grub.cfg"
-        run("/usr/sbin/grub-mkconfig", "-o", candidate)
+        run("/usr/sbin/grub-mkconfig", "-o", candidate, language=language)
         run("/usr/bin/grub-script-check", candidate)
         text = read_file(candidate, True)
-        if entries(text) != (expected, False):
-            raise ValueError("unexpected kernel or initrd commands in generated grub.cfg")
+        if text != expected:
+            raise ValueError("unexpected changes in generated grub.cfg")
         return text
 
 
 def restore():
-    originals, replacements, expected, update = plan(privileged=True)
+    originals, replacements, expected, language, update = plan(privileged=True)
     changes = [name for name in replacements if originals[name] != replacements[name]]
     run("/usr/bin/grub-script-check", ROOT / MENU)
     if not changes and not update:
@@ -178,7 +178,7 @@ def restore():
     try:
         for name in changes:
             if name == MENU:
-                replacements[name] = generate(backup, expected)
+                replacements[name] = generate(backup, expected, language)
             replace(name, replacements[name], backup, current)
             current[name] = replacements[name]
             touched.append(name)
@@ -201,7 +201,7 @@ def restore():
 
 
 def apply():
-    check_boot()
+    check_host()
     lock = os.open(ROOT / "etc/default", os.O_DIRECTORY)
     # Avoid restoring files while grub-mkconfig or one of its children is still running.
     old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})

@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -37,9 +38,16 @@ MENU = f'''menuentry 'Ubuntu' {{
   initrd /boot/amd-ucode.img /boot/initrd.img-1
 }}
 '''
+LOCALE = '''  set locale_dir=$prefix/locale
+  set lang=ja_JP
+  insmod gettext
+'''
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 BOOT = ("nosmt isolcpus=domain,managed_irq,2,4,6,8,10,12,14 "
         "nohz_full=2,4,6,8,10,12,14 irqaffinity=0 systemd.unit=multi-user.target "
         "systemd.mask=irqbalance.service systemd.mask=power-profiles-daemon.service")
+UBUNTU_BOOT = "BOOT_IMAGE=/boot/vmlinuz-1 root=UUID=test ro quiet splash"
+LEGACY_BOOT = f"{UBUNTU_BOOT} {OLD} vt.handoff=7"
 
 
 class RestoreTest(unittest.TestCase):
@@ -57,6 +65,7 @@ class RestoreTest(unittest.TestCase):
         self.dmi = root / "sys/devices/virtual/dmi/id/product_name"
         self.cmdline = root / "proc/cmdline"
         self.original = {self.grub: GRUB, self.freq: FREQ, self.menu: MENU}
+        self.generated = MENU.replace(" " + OLD, "")
         for path, data in {**self.original, self.dmi: "HX90", self.cmdline: BOOT}.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(data)
@@ -71,13 +80,13 @@ class RestoreTest(unittest.TestCase):
             self.candidate = command[2]
             self.assertNotEqual(self.candidate, self.menu)
             self.assertEqual(self.candidate.parent.stat().st_mode & 0o777, 0o700)
-            self.candidate.write_text(MENU.replace(" " + OLD, ""))
+            self.candidate.write_text(self.generated)
             self.candidate.chmod(0o600)
         else:
             self.assertEqual(command[0], "/usr/bin/grub-script-check")
             if command[1] != self.menu:
                 self.assertEqual(command[1], self.candidate)
-                self.assertEqual(self.menu.read_text(), MENU)
+                self.assertEqual(self.menu.read_text(), self.original[self.menu])
 
     def test_plan_without_privileges(self):
         self.uid.return_value = 1000
@@ -88,7 +97,23 @@ class RestoreTest(unittest.TestCase):
         self.assertFalse(list(self.backups.iterdir()))
         self.run.assert_not_called()
 
-    def test_apply_backup_and_repeat(self):
+    def test_apply_from_dedicated_boot(self):
+        self.check_apply_backup_and_repeat()
+
+    def test_apply_from_legacy_boot(self):
+        self.cmdline.write_text(LEGACY_BOOT)
+        self.check_apply_backup_and_repeat()
+        self.assertEqual(self.cmdline.read_text(), LEGACY_BOOT)
+
+    def test_apply_from_ordinary_boot(self):
+        self.cmdline.write_text(f"{UBUNTU_BOOT} vt.handoff=7")
+        self.check_apply_backup_and_repeat()
+
+    def test_apply_without_proc_cmdline(self):
+        self.cmdline.unlink()
+        self.check_apply_backup_and_repeat()
+
+    def check_apply_backup_and_repeat(self):
         restore.apply()
         self.assertEqual(self.grub.read_text(), GRUB.replace(" " + OLD, ""))
         self.assertEqual(self.freq.read_text(), DEFAULT_FREQ)
@@ -99,6 +124,8 @@ class RestoreTest(unittest.TestCase):
         self.assertEqual([c.args[0][0] for c in self.run.call_args_list], [
             "/usr/bin/grub-script-check", "/usr/sbin/grub-mkconfig", "/usr/bin/grub-script-check",
         ])
+        for call in self.run.call_args_list:
+            self.assertEqual(call.kwargs["env"], ENV)
         self.assertEqual(self.run.call_args.args[0][1], self.candidate)
         self.assertFalse(self.candidate.exists())
         self.run.reset_mock()
@@ -109,7 +136,38 @@ class RestoreTest(unittest.TestCase):
         self.assertEqual(self.run.call_count, 1)
         self.assertEqual(self.run.call_args.args[0][0], "/usr/bin/grub-script-check")
 
+    def use_japanese_menu(self):
+        header = f"# Previous experiment: {OLD}\n  insmod gfxterm\n" + LOCALE
+        self.original[self.menu] = header + MENU
+        self.generated = header + self.generated
+        self.menu.chmod(0o644)
+        self.menu.write_text(self.original[self.menu])
+        self.menu.chmod(0o444)
+
+    def test_preserve_menu_language_and_comments(self):
+        self.use_japanese_menu()
+        with mock.patch.dict(os.environ, LANG="en_US.UTF-8", LANGUAGE="en"):
+            restore.apply()
+        self.assertEqual(self.menu.read_text(), self.generated)
+        self.assertEqual([call.kwargs["env"] for call in self.run.call_args_list],
+                         [ENV, {**ENV, "LANG": "ja_JP"}, ENV])
+
+    def test_rollback_when_menu_changes_outside_kernel_arguments(self):
+        self.use_japanese_menu()
+        inode = self.menu.stat().st_ino
+        for old, new in [
+            (LOCALE, ""), ("ja_JP", "en_US"), ("insmod gfxterm", ""),
+            (f"# Previous experiment: {OLD}", "# Previous experiment:"),
+        ]:
+            with self.subTest(old=old, new=new):
+                with mock.patch.object(self, "generated", self.generated.replace(old, new)):
+                    with self.assertRaisesRegex(RuntimeError, "unexpected changes.*Previous files restored"):
+                        restore.apply()
+                self.assertEqual(self.menu.stat().st_ino, inode)
+                self.assertEqual(self.original, {path: path.read_text() for path in self.original})
+
     def test_regenerate_legacy_menu_after_incomplete_restore(self):
+        self.cmdline.write_text(LEGACY_BOOT)
         self.grub.write_text(GRUB.replace(" " + OLD, ""))
         self.freq.write_text(DEFAULT_FREQ)
         restore.plan()
@@ -119,13 +177,13 @@ class RestoreTest(unittest.TestCase):
         self.assertEqual(self.menu.read_text(), MENU.replace(" " + OLD, ""))
 
     def test_reject_unexpected_settings_before_changes(self):
+        self.cmdline.write_text(LEGACY_BOOT)
         self.uid.return_value = 1000
         with self.assertRaises(PermissionError):
             restore.apply()
         self.uid.return_value = 0
         for path, data in [
-            (self.dmi, "other"), (self.cmdline, "-- " + BOOT),
-            (self.cmdline, "isolcpus=2"), (self.grub, GRUB + GRUB),
+            (self.dmi, "other"), (self.grub, GRUB + GRUB),
             (self.grub, GRUB.replace("quiet splash", "quiet custom")),
             (self.freq, FREQ.replace("3.2GHz", "2GHz")),
             (self.freq, FREQ.replace('ENABLE="true"', 'ENABLE="false"')),
@@ -133,6 +191,8 @@ class RestoreTest(unittest.TestCase):
             (self.menu, "menuentry 'no kernel' {}"),
             (self.menu, MENU.replace(OLD, "nohz-full=2")),
             (self.menu, MENU.replace(OLD, "rcu-nocbs=2")),
+            (self.menu, "set lang=../../bad\n" + MENU),
+            (self.menu, LOCALE + LOCALE + MENU),
         ]:
             with self.subTest(path=path, data=data):
                 original = path.read_text()
@@ -146,6 +206,7 @@ class RestoreTest(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_failed_generation_or_wrong_candidate_never_touches_live_menu(self):
+        self.cmdline.write_text(LEGACY_BOOT)
         inode = self.menu.stat().st_ino
         for failure in ("exit", "check", "stale", "missing", "changed"):
             with self.subTest(failure=failure):
