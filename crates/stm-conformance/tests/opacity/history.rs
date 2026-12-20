@@ -7,6 +7,10 @@ use stm_backends::model::Step;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
+    #[cfg(feature = "model")]
+    TableAcquired,
+    #[cfg(feature = "model")]
+    TableReleased(bool),
     Begin,
     Began(Result<(), Fault>),
     Read(usize),
@@ -35,6 +39,10 @@ enum Op {
 #[derive(Default)]
 struct Attempt {
     started: bool,
+    // None before acquisition (also for fixed stores), true while held,
+    // false after release. An attempt can never reacquire the table.
+    #[cfg(feature = "model")]
+    table: Option<bool>,
     after_other: bool,
     pending: Option<Event>,
     failed: bool,
@@ -54,6 +62,12 @@ impl Attempt {
                 self.pending = Some(event);
             }
             (Some(_), Atomic(_)) => {}
+            #[cfg(feature = "model")]
+            (Some(Begin), TableAcquired) if self.table.is_none() => self.table = Some(true),
+            #[cfg(feature = "model")]
+            (Some(Begin | Commit | Abort), TableReleased(_)) if self.table == Some(true) => {
+                self.table = Some(false)
+            }
             (Some(Begin), Began(result)) => {
                 self.pending = None;
                 if result.is_err() {
@@ -110,6 +124,7 @@ fn possible<const N: usize>(
     initial: [u32; N],
     expected: Option<[u32; N]>,
     candidates: impl IntoIterator<Item = usize>,
+    legal: &impl Fn(usize, &[u32; N], &[u32; N]) -> bool,
 ) -> bool {
     for i in candidates {
         let first = &attempts[i];
@@ -129,12 +144,18 @@ fn possible<const N: usize>(
             _ => &[false],
         };
         for &commit in outcomes {
+            if commit && !legal(i, &initial, &tentative) {
+                continue;
+            }
             let shared = if commit { tentative } else { initial };
             let Some(next) = second.execute(shared) else {
                 continue;
             };
             // A final store is supplied only after both terminal responses.
             let result = if second.committed == Some(true) {
+                if !legal(1 - i, &shared, &next) {
+                    continue;
+                }
                 next
             } else {
                 shared
@@ -153,6 +174,15 @@ pub fn failure<const N: usize>(
     events: &[(usize, Event)],
     final_store: Option<[u32; N]>,
 ) -> Option<usize> {
+    failure_with(initial, events, final_store, |_, _, _| true)
+}
+
+pub fn failure_with<const N: usize>(
+    initial: [u32; N],
+    events: &[(usize, Event)],
+    final_store: Option<[u32; N]>,
+    legal: impl Fn(usize, &[u32; N], &[u32; N]) -> bool,
+) -> Option<usize> {
     let mut attempts = [Attempt::default(), Attempt::default()];
     for (n, &(id, event)) in events.iter().enumerate() {
         if id > 1 {
@@ -160,14 +190,14 @@ pub fn failure<const N: usize>(
         }
         let other_finished = attempts[1 - id].committed.is_some();
         if !attempts[id].accept(event, other_finished, N)
-            || !possible(&attempts, initial, None, 0..2)
+            || !possible(&attempts, initial, None, 0..2, &legal)
         {
             return Some(n + 1);
         }
     }
     if final_store.is_some()
         && (attempts.iter().any(|a| a.committed.is_none())
-            || !possible(&attempts, initial, final_store, 0..2))
+            || !possible(&attempts, initial, final_store, 0..2, &legal))
     {
         return Some(events.len() + 1);
     }
@@ -181,6 +211,16 @@ pub fn ordered<const N: usize>(
     values: [u32; N],
     first: usize,
 ) -> bool {
+    ordered_with(initial, events, values, first, |_, _, _| true)
+}
+
+pub fn ordered_with<const N: usize>(
+    initial: [u32; N],
+    events: &[(usize, Event)],
+    values: [u32; N],
+    first: usize,
+    legal: impl Fn(usize, &[u32; N], &[u32; N]) -> bool,
+) -> bool {
     let mut attempts = [Attempt::default(), Attempt::default()];
     for &(id, event) in events {
         if id > 1 {
@@ -193,7 +233,7 @@ pub fn ordered<const N: usize>(
     }
     first < 2
         && attempts.iter().all(|a| a.committed.is_some())
-        && possible(&attempts, initial, Some(values), [first])
+        && possible(&attempts, initial, Some(values), [first], &legal)
 }
 
 const PUBLISH: [(usize, Event); 7] = [

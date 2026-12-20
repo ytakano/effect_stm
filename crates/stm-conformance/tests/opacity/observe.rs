@@ -80,7 +80,7 @@ impl Port {
     }
 }
 
-fn emit(event: Event) {
+pub(super) fn emit(event: Event) {
     PORT.with_borrow_mut(|slot| {
         let Some(port) = slot else { return };
         port.pending.push(event);
@@ -107,7 +107,7 @@ impl Observer for Recorder {
 }
 
 pub struct Observed<B>(PhantomData<B>);
-pub struct Tx<T>(T);
+pub struct Tx<T>(pub(super) T);
 
 impl<B: Backend> Backend for Observed<B> {
     const ID: &'static str = B::ID;

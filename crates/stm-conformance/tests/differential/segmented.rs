@@ -141,12 +141,22 @@ fn sweep<P, const N: usize, T>(
     ) -> SegmentedReport<T>,
     encode: impl Fn(T) -> Output,
 ) {
+    sweep_with(d, initial, grow::Context::new(), run, encode);
+}
+
+fn sweep_with<P, const N: usize, T, C>(
+    d: Definition,
+    initial: [u32; N],
+    mut cx: C,
+    run: impl Fn(&Fixture<'_, P, N>, &mut C, Policy) -> SegmentedReport<T>,
+    encode: impl Fn(T) -> Output,
+) -> (u32, usize, usize) {
     let program = d.program();
     assert_eq!(d.metadata_mismatch, None);
     let Input::SegmentedPool { base, .. } = d.inputs[0] else {
         unreachable!()
     };
-    let mut cx = grow::Context::new();
+    let mut maxima = (0, 0, 0);
     let mut compare = |case: &Case<N, ()>| {
         let (expected, outcome, cells, steps) = model::segmented(program, &d.inputs, case);
         let db = Fixture {
@@ -183,6 +193,9 @@ fn sweep<P, const N: usize, T>(
             SegmentedFailure::PoolExhausted { .. } => Fault::WouldBlock,
         });
         for (h, &k) in history.iter_mut().zip(&steps) {
+            maxima.0 = k.max(maxima.0);
+            maxima.1 = h.reads.len().max(maxima.1);
+            maxima.2 = h.writes.len().max(maxima.2);
             assert!(k <= d.k && k <= case.budget);
             assert!(h.reads.len() <= program.effects().read_bound() as usize);
             assert!(h.writes.len() <= program.effects().write_bound() as usize);
@@ -221,6 +234,7 @@ fn sweep<P, const N: usize, T>(
             }
         }
     }
+    maxima
 }
 
 macro_rules! definition{
@@ -383,4 +397,72 @@ fn mixed_module_reconstructs_fixed_bitmap_and_segmented_free_list() {
         |db, cx, p| grow::impossible::bind(db, db.pool()).unwrap().run(cx, p),
         Output::U32,
     );
+}
+
+#[test]
+fn seglist_bounds_all_budgets_and_retry_positions() {
+    use stm_workloads::seglist::{self, Record};
+    type Shape = SegmentedPool<2, 1, 1, FreeList, Record>;
+    let x = Record {
+        left: 30,
+        right: 30,
+    };
+    let y = Record {
+        left: 70,
+        right: 70,
+    };
+    let input = |v: Record| Input::Struct {
+        id: 0,
+        fields: vec![Scalar::U32(v.left), Scalar::U32(v.right)],
+    };
+    let output = |v: Record| Output::Struct {
+        id: 0,
+        fields: vec![Scalar::U32(v.left), Scalar::U32(v.right)],
+    };
+    macro_rules! check {
+        ($name:ident,$state:expr,$out:expr $(,$arg:expr=>$input:expr)*)=>{{
+            let d=Definition::compile(include_str!("../../../stm-workloads/src/seglist.rs"),stringify!($name),seglist::$name::PROGRAM_HASH,seglist::$name::K,vec![Input::SegmentedPool{base:0,owner:OWNER},$($input),*]);
+            let bounds=(d.k,d.program().effects().read_bound(),d.program().effects().write_bound());
+            assert_eq!(bounds,(seglist::$name::K,seglist::$name::READ_BOUND,seglist::$name::WRITE_BOUND));
+            let actual=sweep_with::<Shape,_,_,_>(d,$state,seglist::Context::<GlobalLock,13,10>::new(),
+                |db,cx,p|seglist::$name::bind(db,db.pool() $(,$arg)*).unwrap().run(cx,p),$out);
+            eprintln!("seglist {} line={} K/R/W={bounds:?} observed={actual:?}",stringify!($name),line!());
+        }};
+    }
+    let mut empty = [0; 21];
+    empty[2..5].copy_from_slice(&[1, 1, 1]);
+    let mut single = empty;
+    single[0] = 5;
+    single[2..4].fill(0);
+    single[13..17].copy_from_slice(&[3, 40, 40, 0]);
+    let mut grown = single;
+    grown[2..5].copy_from_slice(&[2, 1, 2]);
+    let mut pair = single;
+    pair[0] = 6;
+    pair[4] = 2;
+    pair[17..21].copy_from_slice(&[3, 60, 60, 5]);
+    for image in [empty, single, grown, pair] {
+        check!(push,image,Output::U32,x=>input(x));
+        check!(pop, image, output);
+        for cancel in [false, true] {
+            check!(replace_pair,image,Output::U32,x=>input(x),y=>input(y),cancel=>Input::Bool(cancel));
+            check!(sum,image,Output::U32,cancel=>Input::Bool(cancel));
+        }
+    }
+    for (slot, value) in [
+        (0, 10),
+        (4, 1),
+        (20, 9),
+        (20, 0),
+        (14, 41),
+        (19, 1),
+        (4, u32::MAX),
+    ] {
+        let mut malformed = pair;
+        malformed[slot] = value;
+        check!(sum,malformed,Output::U32,false=>Input::Bool(false));
+        check!(replace_pair,malformed,Output::U32,x=>input(x),y=>input(y),false=>Input::Bool(false));
+    }
+    pair[14..16].fill(u32::MAX);
+    check!(sum,pair,Output::U32,false=>Input::Bool(false));
 }

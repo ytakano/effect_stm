@@ -1029,3 +1029,129 @@ STM_REPLAY="$(grep '^samples-failure-worker-invalid ' target/stm-opacity/samples
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
+
+## 区画をまたぐ型付きリスト
+
+[seglist](../stm-workloads/src/seglist.rs) は `stm-workloads/free-list` を明示したときに使える。
+アプリでは `PoolStore<B,13,2,1,1,seglist::Record>` を1区画で初期化し、
+`seglist::Context::<B,13,10>::new()` をワーカーごとに用意する。
+両フィールドに同じ `u32` を入れ、`seglist::push::bind(&db, db.pool(), x)` で先頭に加える。
+`pop` は先頭のレコードを返す。1区画1ノードなので2件目の追加で空き不足になる。
+[ホスト側の拡張と再投入](../stm-host/README.md#空き不足からの拡張と再投入) に従い、
+実体を公開したら別要求として追加を再投入する。共有借用が連続すると、排他を取れず
+公開の試行上限に達することがある。その場合も同じ予約と初期化済み区画を保持し、
+他の利用者が終了してから別要求で公開を再開できる。再確保は行わない。
+拡張を断念するときは明示的に取消し、失敗時には取消し専用の権利を保管する。
+続く `replace_pair` は root と先頭のリンクを
+読み直し、2区画の値を一括更新する。最後の引数を真にすると1個目の記録後に `Aborted(7)` で終わる。
+`sum` は各レコードの2語を照合し、不一致で `Aborted(9)`、加算後の明示中止で `Aborted(8)` を返す。
+
+### 逐次モデルと差分試験
+
+[独立モデル](tests/seglist/model.rs) は使用中と空きの各スタック、世代、値、予約状態から
+全セルを再構成する。Global Lock、TL2、NOrec の各方式で seed 0〜99 ごとに利用者要求1,000件。
+各列の先頭7件で満杯、不足、再投入、片側記録後の中止、一括更新、読取中止、読取成功を通す。
+不足と再投入の間に予約、重複拒否、初期化、取消し、再予約、重複拒否、再初期化、
+読者保持中の公開失敗、同じ実体の公開を別に検査する。
+xorshift32 の初期値は seed + 1。先頭の固定7件も含め、1,000件の各要求の直前に
+左13、右17、左5ビットの順で更新し、8件目から更新後の値で操作と入力を選ぶ。
+各段階で結果、試行数、競合数、全確定セル、予算、世代、未公開枠の拒否を照合する。
+実データでも root と空き先頭からリストを別々にたどり、全公開ノードを重複・循環なく覆うか調べる。
+
+[差分試験](tests/differential/segmented.rs) は同じソースを再コンパイルしてハッシュと上限を比較する。
+空、単一ノード、拡張直後、満杯、古い世代、未公開範囲、不正値、加算オーバーフローを含む。
+各入力で命令予算0〜K+1、開始・各読書き・コミット準備の個別競合と試行上限1・2を検査し、
+参照実行と生成コードの順序付き操作、ログ集合、結果、試行数、競合数、最終値を照合する。
+下表の観測値はこの入力集合での最大値。読書きはログ内の異なるセル数である。
+
+| 操作 | 静的上限 K / R / W | 観測値 K / R / W |
+|---|---|---|
+| push | 53 / 13 / 10 | 53 / 7 / 7 |
+| pop | 44 / 13 / 5 | 44 / 9 / 5 |
+| replace_pair | 44 / 13 / 4 | 44 / 5 / 4 |
+| sum | 43 / 13 / 0 | 43 / 9 / 0 |
+
+通常の利用者要求は1試行で最大53命令となり、追加の区画走査や実メモリ確保はない。
+読取 r 回、書込 w 回、ログ容量 R・W のとき本体は O(53 + r(R+W) + wW)。
+方式別の CAS、再検証、表の保持と管理要求の費用は [ストアの見積もり](../stm-host/README.md) に従う。
+各要求の上限は試行上限を掛け、拡張・再投入では各要求と取引外の4セルの初期化を足す。
+共有領域は固定13セルとストア、2個の表記述子、公開分と予約分で最大8セルの実体を含む。
+利用者・管理用の作業領域、入力、スタックはワーカー別。以下の検査器が使う配列、複製、
+通信キュー、履歴、探索ファイルはホスト試験用である。
+
+```sh
+cargo +stable test --locked -p stm-host
+cargo +stable test --locked -p stm-conformance --test seglist --test segmented --test pool_matrix
+cargo +stable test --release --locked -p stm-conformance --test seglist --test segmented --test pool_matrix
+cargo +stable test --locked -p stm-conformance --test differential segmented:: -- --nocapture --test-threads=1
+cargo +stable test --release --locked -p stm-conformance --test differential segmented:: -- --nocapture --test-threads=1
+```
+
+### 区画版の有限探索
+
+[13ケース](tests/opacity/segmented.rs) で各2ワーカー、各1試行、再試行なし、
+途中交代は最大2回。初回選択と終了による交代は数えない。
+固定13セル、公開1〜2区画、各4セル、合計最大21セルを使う。
+準備で第1区画を埋め、第2区画の予約と初期化まで進める。
+2区画のケースでは公開後、満杯なら2件目を再投入し、残り1枠ならそのまま、
+空なら第1ノードを除去してから探索する。
+
+| ケース | ワーカー0、ワーカー1 |
+|---|---|
+| `pair`、`abort-reader`、`abort-writer` | 60・40を30・70に更新し、もう一方が和を読む。読者または書き手を明示中止する場合も含む |
+| `writers` | 30・70への更新と80・20への更新を競合させる |
+| `pop-pop` | 満杯の2区画から同じ先頭の取出しを競う |
+| `push-push` | 2区画の最後の空き1枠を値60と70の2要求で競う |
+| `sum-pop` | 2区画をたどる読者と、先頭を切り離してリンクを書き換える pop を競合させる |
+| `empty` | 空のリストへの push と pop を競合させる |
+| `pending-reuse` | 予約を維持した状態で既存ノードの pop と push を競合させる |
+| `publish`、`rollback` | 公開と push。後者は仮置き後のコミット直前で競合を注入する |
+| `inspect`、`inspect-rollback` | 公開と検査用 SPI 読者。読者は K を読み、2なら新区画の全4セルも読む。後者は公開を失敗させる |
+
+実際の STM の load・store・CAS、SPI の呼出しと応答、区画表の取得と解放を選択の単位にする。
+表の取得成功から実体の仮置きまでと、回収から排他解除までは他者から同じ排他状態に見えるため、
+それぞれまとめて1ステップとする。ロック実装内部の操作、外部アロケータ、ローカル計算は展開しない。
+[検査器](tests/opacity/segmented/check.rs) は各接頭辞で両方の実時間順候補を調べる。
+成功した読取応答を先行コミットと自己書込みから再現し、内部の仮読取を区別する。
+コミット応答待ちは成功・中止の両方を許し、それ以外の未完了試行は中止で補完する。
+成功候補の各変更を独立モデルの1操作と照合し、最後には同じ順序で公開結果と全セルを照合する。
+未公開領域は論理配列の末尾を0で埋めるが、別途表の借用と K を追跡し、
+排他公開者以外の未公開枠へのアクセスを拒否する。
+同一試行での表の再取得を拒否し、検査読者が成功したときは読取列が
+`[4]` または `[4,17,18,19,20]` に一致することを調べる。
+探索後には両ワーカーの利用者用作業領域でそれぞれ和を読み、結果と全セルを
+履歴に一致した逐次状態と比較する。未公開区画が残ったら同じ管理作業領域と権利で
+公開を1回だけ行い、試行数、競合数、予算を含む全21セルとノードの被覆を照合する。
+
+初期化途中の交代は別の決定的試験で扱う。第1セルの生成直後に所有者を止め、別ワーカーが
+既存ノードを解放・再確保してから初期化を完了する。
+`generated_retry_reloads_the_recycled_root` では生成された sum の試行上限を2にする。
+TL2・NOrec の読者が root の旧参照6を読んだ直後に停止し、別ワーカーが pop と push で
+同じ番号を次の世代に進める。読者の読取競合と中止を確認し、再試行で新参照10、
+リンク5、値80・40を再読して120を返すことを調べる。Global Lock は読者がロックを
+保持する間に他者が更新できないため、初回の開始を競合させ、再取得前に同じ変更を行う。
+各試行の読取応答を対応する初期状態で再生する。
+共有の履歴ログを持たない実並行試験では、2ワーカーが各5,000要求で更新と読取を実行する。
+上の13ケース、指定の境界と `SeqCst` を越える
+履歴の網羅性や弱い順序での安全性はこれらの結果から主張しない。
+
+```sh
+cargo +stable test --locked -p stm-conformance --features model --test opacity segmented::
+for entry in global:global-try tl2:tl2-bounded norec:norec-bounded
+do
+  backend=${entry%:*}
+  file=target/stm-segmented-opacity/${entry#*:}.txt
+  grep '^#' "$file"
+  STM_REPLAY="$(grep -m1 '^inspect ' "$file")" \
+    cargo +stable test --locked -p stm-conformance --features model --test opacity \
+      "replay_segmented_$backend" -- --ignored --nocapture || exit 1
+done
+```
+
+`target/stm-segmented-opacity/<方式ID>.txt` の各データ行にケース名と選択列を保存する。
+各桁はワーカー ID。再生では `STM_REPLAY` に任意の1行を指定できる。
+各ケースの交代回数ごとに最初の列を1ステップ単位でも再生し、履歴・結果・全セルを比較する。
+`#` 行に初期状態、交代別件数、接頭辞数、実際の最大読書き回数、成功・競合件数、
+書込応答後の競合件数、検査読者が観測した K 別件数を記録する。
+違反時はその方式で最短の失敗接頭辞と選択列を `<方式ID>.failure.txt` に保存する。
+3方式の完了列数は Global Lock 10,922、TL2 175,828、NOrec 101,318。境界内の打切りは全方式0件。
