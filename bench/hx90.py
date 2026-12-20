@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 import time
 
@@ -28,7 +29,7 @@ READBACK_RETRIES = 50
 TARGET = {GOV: "performance", EPP: "performance", LOW: str(KHZ), HIGH: str(KHZ)}
 
 
-def boot_parameters(cmdline, errors):
+def kernel_args(cmdline, errors):
     lexer = shlex.shlex(cmdline, posix=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -40,43 +41,97 @@ def boot_parameters(cmdline, errors):
             args.append(arg)
     except ValueError:
         errors.append("invalid kernel command line")
-        return ""
+    return args
 
-    def key(arg):
-        # Kernel parameter names also accept '-' in place of '_'.
-        return arg.partition("=")[0].replace("-", "_")
 
-    relevant = {key(arg) for arg in BOOT_ARGS} | {
+def parameter_name(arg):
+    # Kernel parameter names also accept '-' in place of '_'.
+    return arg.partition("=")[0].replace("-", "_")
+
+
+def boot_parameters(cmdline, errors):
+    args = kernel_args(cmdline, errors)
+    relevant = {parameter_name(arg) for arg in BOOT_ARGS} | {
         "rcu_nocbs", "nohz", "amd_pstate", "clocksource", "preempt",
     }
     for arg in BOOT_ARGS:
-        matches = [a for a in args if key(a) == key(arg)]
-        if key(arg) == "systemd.mask":
+        matches = [a for a in args if parameter_name(a) == parameter_name(arg)]
+        if parameter_name(arg) == "systemd.mask":
             matches = [a for a in matches if a == arg]
         if matches != [arg]:
             errors.append(f"cmdline: require exactly one {arg}")
     for arg in args:
-        if key(arg) == "rcu_nocbs" or arg == "nohz=off":
+        if parameter_name(arg) == "rcu_nocbs" or arg == "nohz=off":
             errors.append(f"cmdline: remove {arg}")
-    return " ".join(a for a in args if key(a) in relevant)
+    return " ".join(a for a in args if parameter_name(a) in relevant)
 
 
 def policy_path(cpu):
     return ROOT / CPU / "cpufreq" / f"policy{cpu}"
 
 
+def read_value(errors, path, expected=None):
+    try:
+        value = (ROOT / path).read_text().strip()
+    except (OSError, UnicodeError) as error:
+        errors.append(str(error))
+        return ""
+    if expected is not None and value != expected:
+        errors.append(f"{path}: expected {expected!r}, got {value!r}")
+    return value
+
+
+def check_ubuntu():
+    """Check the running HX90 after reboot, independent of the saved GRUB file."""
+    errors = []
+    args = kernel_args(read_value(errors, "proc/cmdline"), errors)
+    overrides = [arg for arg in args if arg in BOOT_ARGS or parameter_name(arg) in {
+        "nosmt", "isolcpus", "nohz_full", "rcu_nocbs", "irqaffinity",
+    }]
+    if overrides:
+        errors.append("experiment boot arguments are still active")
+    report = dict(
+        errors=errors, overrides=overrides,
+        product=read_value(errors, "sys/devices/virtual/dmi/id/product_name", "HX90"),
+        online=read_value(errors, f"{CPU}/online", "0-15"),
+        smt_active=read_value(errors, f"{CPU}/smt/active", "1"),
+        isolated=read_value(errors, f"{CPU}/isolated", ""),
+        nohz_full=read_value(errors, f"{CPU}/nohz_full"),
+        default_smp_affinity=read_value(errors, "proc/irq/default_smp_affinity"),
+        policies={}, power_profile=None,
+    )
+    if report["nohz_full"] not in ("", "(null)"):
+        errors.append("nohz_full CPUs are still configured")
+    if not re.fullmatch(r"(?:00000000,)*0*ffff", report["default_smp_affinity"], re.I):
+        errors.append("default IRQ affinity must allow all 16 CPUs")
+    for cpu in range(16):
+        policy = {field: read_value(errors, policy_path(cpu) / field) for field in TARGET}
+        report["policies"][str(cpu)] = policy
+        if not (policy[LOW].isdecimal() and policy[HIGH].isdecimal()
+                and 0 < int(policy[LOW]) < int(policy[HIGH])):
+            errors.append(f"policy{cpu}: expected dynamic frequency limits")
+        if policy[GOV] == policy[EPP] == "performance":
+            errors.append(f"policy{cpu}: benchmark governor and EPP are still active")
+    # Do not try to activate the power daemon during a dedicated boot.
+    if not overrides:
+        try:
+            profile = subprocess.check_output(
+                ["/usr/bin/powerprofilesctl", "get"], text=True, timeout=10
+            ).strip()
+            report["power_profile"] = profile
+            if profile != "balanced":
+                errors.append("expected the Ubuntu balanced power profile")
+        except (OSError, subprocess.SubprocessError) as error:
+            errors.append(str(error))
+    report["ok"] = not errors
+    return report
+
+
 def check(*, require_settings=True):
     errors = []
 
     def read(path, expected=None):
-        try:
-            value = (ROOT / path).read_text().strip()
-        except (OSError, UnicodeError) as error:
-            errors.append(str(error))
-            return ""
-        if expected is not None and value != expected:
-            errors.append(f"{path}: expected {expected!r}, got {value!r}")
-        return value
+        return read_value(errors, path, expected)
 
     cmdline = boot_parameters(read("proc/cmdline"), errors)
     models = re.findall(r"^model name\s*:\s*(.+)$", read("proc/cpuinfo"), re.M)
@@ -217,6 +272,7 @@ def main(argv=None):
     actions = parser.add_subparsers(required=True, dest="action")
     actions.add_parser("boot-args", help="print the dedicated boot parameters")
     actions.add_parser("check", help="check the running system without writing")
+    actions.add_parser("check-ubuntu", help="verify the Ubuntu session after restoration and reboot")
     actions.add_parser("apply", help="temporarily set CPU policies as root")
     control = actions.add_parser("control", help="run a command pinned to CPU 0")
     control.add_argument("command", nargs=argparse.REMAINDER)
@@ -236,7 +292,7 @@ def main(argv=None):
             os.execvp(args.command[1], args.command[1:])
         except OSError as error:
             parser.error(str(error))
-    report = apply() if args.action == "apply" else check()
+    report = {"apply": apply, "check": check, "check-ubuntu": check_ubuntu}[args.action]()
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 

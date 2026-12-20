@@ -65,6 +65,41 @@ class HX90Test(unittest.TestCase):
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(value + "\n")
 
+    @mock.patch("subprocess.check_output", return_value="balanced\n")
+    def test_verify_new_ubuntu_boot(self, profile):
+        self.assertFalse(hx90.check_ubuntu()["ok"])
+        profile.assert_not_called()
+        for path, value in {
+            "proc/cmdline": "quiet splash",
+            "proc/irq/default_smp_affinity": "ffff",
+            f"{hx90.CPU}/online": "0-15",
+            f"{hx90.CPU}/isolated": "",
+            f"{hx90.CPU}/nohz_full": "(null)",
+            f"{hx90.CPU}/smt/active": "1",
+        }.items():
+            (hx90.ROOT / path).write_text(value + "\n")
+        for cpu in range(16):
+            hx90.policy_path(cpu).mkdir(exist_ok=True)
+            for key, value in [(hx90.GOV, "powersave"), (hx90.EPP, "balance_performance"),
+                               (hx90.LOW, "400000"), (hx90.HIGH, "4680000")]:
+                (hx90.policy_path(cpu) / key).write_text(value)
+        with mock.patch.object(Path, "write_text") as write:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(hx90.main(["check-ubuntu"]), 0)
+            self.assertEqual(json.loads(output.getvalue())["power_profile"], "balanced")
+            write.assert_not_called()
+        profile.return_value = "performance"
+        self.assertFalse(hx90.check_ubuntu()["ok"])
+        profile.return_value = "balanced"
+        for field in (hx90.GOV, hx90.EPP):
+            (hx90.policy_path(7) / field).write_text("performance")
+        self.assertIn("policy7: benchmark governor and EPP are still active", hx90.check_ubuntu()["errors"])
+        for key in (hx90.LOW, hx90.HIGH):
+            (hx90.policy_path(15) / key).write_text("3200000")
+        self.assertIn("policy15: expected dynamic frequency limits", hx90.check_ubuntu()["errors"])
+        (hx90.ROOT / "proc/cmdline").write_text("quiet splash isolcpus=2")
+        self.assertEqual(hx90.check_ubuntu()["overrides"], ["isolcpus=2"])
+
     def test_cli_and_idempotence(self):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(hx90.main(["boot-args"]), 0)
