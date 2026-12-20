@@ -246,6 +246,46 @@ fn example() -> Result<(), Error> {
 }
 ```
 
+## 固定長 DCTL・DCOTL の排他保守
+
+`Dctl`、`Dcotl` と両診断型で[固定長 TL2 の停止・合流・再共有手順](#固定長-tl2-の排他保守)を使う。
+上限直前の更新は時計が飽和した後に書き戻しを完了することがある。
+読取専用を含む全要求が終わってから所有者が `db.rebase()` を呼ぶ。
+成功後は同じ `Context` を使い、新しく取得したハンドルで `bind` し直す。
+終了済みの要求を再投入する場合は別要求になる。
+
+時計の初期値は1で、最大 2³²−2 回の加算で読取専用の上限に達する。
+保守の間隔は最終試行の競合も含め、1要求あたり最大 A 回の加算を見込む。
+一方、ワーカー ID は両方式・全ストア共通で、作業領域を移しても変わらない。
+あるストアに以前の書き手が記録されている間にその ID を再発行すると、
+同じ版で他者の書込を自分の書込として読めてしまう。このため保守は
+`NEXT_ID` と発行済みの ID を変更しない。ID 枯渇後も既発行の作業領域を再利用できるが、
+未割当の作業領域は保守後も `begin` で `VersionExhausted` となる。
+
+保守は全セルの書き手を調べ、ロック中なら `RebaseError::Locked` を返す。
+時計・値・版・書き手を変更せず運用を停止する。成功時は対象ストアの確定値を保ち、
+時計を1、各セルの版と書き手を0に戻す。`SeqCst` 読取 N 回と格納 1+2N 回、
+時間 O(N+1)、追加スタック O(1) で、割当と配列コピーはない。
+通常試行の CAS、検証、ログ、ロック保持区間には追加がない。
+
+[共通試験](src/dctl/rebase_tests.rs)で時計の上限3と実上限を使い、最後の加算、飽和時の
+検証と書き手の復元、保守、再更新を繰り返す。小上限は試験専用の
+`Observer::COUNTER_LIMIT` で時計だけに適用する。ID 枯渇の再現には独立した発行器を使う。
+実際の発行器で別ストアの書き手が保持されることも、各方式単独と組合せで検査する。
+通常は並行試験による ID 発行を許して巻戻しを検出する。
+`STM_ISOLATED_ID_CHECK` を設定したビルドでは、保守の拒否時と成功時の両方で
+`NEXT_ID` の完全一致を検査する。同じテストバイナリ内で他の試験が並行して ID を
+発行しないよう、この設定は `--exact` で下記の1件だけを実行するときに限って使う。
+
+```sh
+for feature in dctl-bounded dcotl-bounded dctl-bounded,dcotl-bounded
+do
+  cargo +stable test --locked -p stm-backends --no-default-features --features "$feature" || exit 1
+  STM_ISOLATED_ID_CHECK=1 cargo +stable test --locked -p stm-backends --no-default-features --features "$feature" \
+    --lib -- --exact dctl::rebase_tests::global_ids_and_other_stores_survive_maintenance || exit 1
+done
+```
+
 ## 2PLSF
 
 [実装](src/two_plsf.rs) · [解説](../../docs/papers/2plsf.md) · [保存版の原論文](../../docs/papers/pdf/2plsf.pdf) Algorithms 1〜3、§2.1〜2.6

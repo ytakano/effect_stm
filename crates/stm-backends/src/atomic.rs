@@ -30,10 +30,16 @@ pub enum Step {
 /// cleanup. The public native backend has no configurable observer.
 pub trait Observer: Send + Sync + 'static {
     /// Optional inclusive test ceiling for the Multiverse sequence and
-    /// 2PLSF clock. Use the same ceiling on every attempt on the store.
+    /// 2PLSF, DCTL and DCOTL clocks. This never limits worker IDs.
+    /// Use the same ceiling on every attempt on the store.
     #[cfg(all(
         any(test, feature = "test-hooks"),
-        any(feature = "multiverse-bounded", feature = "2plsf-bounded")
+        any(
+            feature = "multiverse-bounded",
+            feature = "2plsf-bounded",
+            feature = "dctl-bounded",
+            feature = "dcotl-bounded"
+        )
     ))]
     const COUNTER_LIMIT: u64 = u64::MAX;
 
@@ -81,7 +87,9 @@ pub fn store<H: Observer>(word: &AtomicU32, value: u32) {
     feature = "tl2-bounded",
     feature = "norec-bounded",
     feature = "multiverse-bounded",
-    feature = "2plsf-bounded"
+    feature = "2plsf-bounded",
+    feature = "dctl-bounded",
+    feature = "dcotl-bounded"
 ))]
 #[inline]
 pub fn reset(word: &AtomicU32, value: u32) {
