@@ -18,7 +18,7 @@ pub(crate) const LIMIT: u64 = 20_000_000_000;
 const FAILURE: u64 = 4096;
 const MARKER: &str = ".stm-budget";
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     root: PathBuf,
@@ -98,6 +98,37 @@ impl Binding {
         };
         binding.id = binding.identity(m)?;
         Ok(binding)
+    }
+
+    pub fn plan_dir(&self) -> Result<&Path> {
+        let plan = self.plan.as_deref().context("resume requires run --plan")?;
+        ensure!(
+            plan.starts_with(&self.root) && existing(plan)? == plan,
+            "invalid budget plan"
+        );
+        Ok(plan)
+    }
+
+    pub fn result_dir(&self, dir: &Path) -> Result<PathBuf> {
+        let dir = absolute(dir)?;
+        ensure!(
+            dir.starts_with(&self.root) && dir != self.root && Some(&dir) != self.plan.as_ref(),
+            "invalid result directory in resume history"
+        );
+        existing(&dir)
+    }
+
+    pub fn check_resume_output(&self, out: &Path) -> Result<()> {
+        for dir in absolute(out)?.ancestors().skip(1) {
+            if dir == self.root {
+                return Ok(());
+            }
+            ensure!(
+                !dir.join("manifest.json").try_exists()?,
+                "resume output must be separate from existing plans and results"
+            );
+        }
+        anyhow::bail!("output outside budget root")
     }
 
     pub fn check_plan(&self, dir: &Path) -> Result<()> {

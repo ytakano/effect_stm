@@ -4,10 +4,34 @@ use std::{
     fs::{self, File},
     os::unix::fs::symlink,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output, Stdio},
+    sync::RwLock,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_stm-bench");
+
+// A fork in another test can inherit a writable executable descriptor
+// until exec, causing ETXTBSY even after the original writer has closed it.
+// Synchronize just the spawn and write phases, never the running children.
+static EXECUTABLES: RwLock<()> = RwLock::new(());
+
+fn output(command: &mut Command) -> Output {
+    let child = {
+        let _guard = EXECUTABLES.read().unwrap();
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    child.wait_with_output().unwrap()
+}
+
+fn copy_executable(from: impl AsRef<Path>, to: impl AsRef<Path>) {
+    let _guard = EXECUTABLES.write().unwrap();
+    fs::copy(from, to).unwrap();
+}
 
 struct Fixture(PathBuf);
 
@@ -48,11 +72,7 @@ impl Fixture {
         } else {
             Path::new(BIN)
         };
-        let result = Command::new(binary)
-            .current_dir(&self.0)
-            .args(args)
-            .output()
-            .unwrap();
+        let result = output(Command::new(binary).current_dir(&self.0).args(args));
         let err = String::from_utf8(result.stderr).unwrap();
         assert!(
             result.status.code().is_some() && !err.contains("panicked"),
@@ -212,6 +232,8 @@ fn root_is_exclusive_and_cannot_be_bypassed_or_rebound() {
     let manifest = fs::read(&plan).unwrap();
     fs::write(&plan, b"invalid").unwrap();
     assert!(f.invoke(&run, false).contains("budget busy"));
+    // Another parallel test may have forked with a copy of this descriptor.
+    lock.unlock().unwrap();
     drop(lock);
     File::create(&plan)
         .unwrap()
@@ -315,11 +337,7 @@ fn oversized_headers_cannot_consume_archive_estimates_before_warmup() {
     f.report();
     // The calibrated payload is a forecast. Check admission at the exact
     // boundary without depending on the actual worker compression ratio.
-    let output = Command::new(BIN)
-        .current_dir(&f.0)
-        .args(run)
-        .output()
-        .unwrap();
+    let output = output(Command::new(BIN).current_dir(&f.0).args(run));
     assert!(output.status.code().is_some());
     assert!(root.join("out/started.txt").exists(), "{output:?}");
 }
@@ -329,7 +347,7 @@ fn synthetic_approval(f: &Fixture, diagnostic: bool) -> (PathBuf, PathBuf) {
     use sha2::{Digest, Sha256};
     let exe = f.isolated();
     fs::create_dir_all(exe.parent().unwrap()).unwrap();
-    fs::copy(BIN, &exe).unwrap();
+    copy_executable(BIN, &exe);
     let hash = |bytes: &[u8]| {
         Sha256::digest(bytes)
             .iter()
@@ -340,7 +358,7 @@ fn synthetic_approval(f: &Fixture, diagnostic: bool) -> (PathBuf, PathBuf) {
     let receipt = exe.with_file_name(format!("stm-bench.{sha}.g05.json"));
     let audit = f.0.join("external-audit");
     fs::create_dir(&audit).unwrap();
-    fs::copy(&exe, audit.join("stm-bench")).unwrap();
+    copy_executable(&exe, audit.join("stm-bench"));
     let artifact = json!({
         "reason": "compiler-artifact", "target": {"name": "stm-bench", "kind": ["bin"]},
         "profile": {"test": false, "opt_level": "3"}, "executable": exe,
@@ -389,11 +407,11 @@ fn shared_external_evidence_is_counted_once_and_required_for_budgeted_rechecks()
     f.invoke(&["summarize", "store/out"], false);
     fs::rename(f.0.join("moved"), &audit).unwrap();
     f.invoke(&["summarize", "store/out"], true);
-    let other = Command::new(audit.join("stm-bench"))
-        .current_dir(&f.0)
-        .args(verify)
-        .output()
-        .unwrap();
+    let other = output(
+        Command::new(audit.join("stm-bench"))
+            .current_dir(&f.0)
+            .args(verify),
+    );
     assert_eq!(other.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&other.stderr).contains("executable path changed"));
 }
@@ -418,7 +436,7 @@ fn rejected(f: &Fixture, reason: &str) {
 fn strict_checks_require_a_budget_and_a_planned_approval() {
     let f = Fixture::new("unreviewed");
     fs::create_dir_all(f.isolated().parent().unwrap()).unwrap();
-    fs::copy(BIN, f.isolated()).unwrap();
+    copy_executable(BIN, f.isolated());
     f.invoke(&["plan", "--config", "input", "--out", "unbudgeted"], true);
     assert!(
         f.invoke(&["preflight", "unbudgeted"], false)
@@ -498,16 +516,21 @@ fn preflight_rechecks_evidence_and_plan_before_creating_output() {
     }
     let exe = f.isolated();
     let length = size(&exe);
-    let mut file = fs::OpenOptions::new().append(true).open(&exe).unwrap();
-    file.write_all(b"changed").unwrap();
-    drop(file);
+    {
+        let _guard = EXECUTABLES.write().unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&exe).unwrap();
+        file.write_all(b"changed").unwrap();
+    }
     rejected(&f, "binary SHA-256");
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&exe)
-        .unwrap()
-        .set_len(length)
-        .unwrap();
+    {
+        let _guard = EXECUTABLES.write().unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&exe)
+            .unwrap()
+            .set_len(length)
+            .unwrap();
+    }
 
     // A synthetic receipt cannot turn an actual dev binary into a release one.
     if cfg!(debug_assertions) {
@@ -633,3 +656,9 @@ fn impossible_evidence_sizes_are_rejected_before_hashing() {
         "G05 evidence too large",
     );
 }
+
+#[cfg(not(debug_assertions))]
+mod support;
+
+#[path = "storage/recovery.rs"]
+mod recovery;

@@ -385,6 +385,37 @@ impl Trial<'_> {
         }
     }
 
+    // Do not repair a run from another experiment by silently repeating
+    // the measurements under the current configuration.
+    pub fn check_origin(&self, run: &Run) -> Result<()> {
+        let m = self.manifest;
+        ensure!(
+            run.schema_version == m.schema_version
+                && run.run_id == self.id()
+                && run.mode == m.mode
+                && run.backend == self.backend.id
+                && run.backend_config == self.backend.config
+                && run.run_order == self.order
+                && run.workload == self.group.workload
+                && run.workers == self.group.workers
+                && run.seed == self.group.seed
+                && run.max_attempts == self.limit
+                && run.build_id == m.build_id
+                && run.environment_id == m.environment_id
+                && run.program_hash == self.group.workload.program().1
+                && run.input_hash == self.input_hash
+                && run.generator_id == m.build.generator_id
+                && run.execution == m.config.execution
+                && run.instruction_budget == m.config.instruction_budget
+                && run.budget_mode == m.config.budget_mode
+                && run.read_cap == m.config.read_cap
+                && run.write_cap == m.config.write_cap,
+            "run {} has incompatible build, environment, order or input",
+            run.run_id
+        );
+        Ok(())
+    }
+
     // Check the failure status before opening a potentially missing detail file.
     pub fn check_row(&self, run: &Run) -> Result<()> {
         ensure!(

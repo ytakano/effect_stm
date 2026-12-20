@@ -142,6 +142,8 @@ impl ExpectedTerminals {
 pub struct Manifest {
     pub schema_version: u32,
     pub budget: Option<crate::budget::Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<crate::recovery::History>,
     pub config: Config,
     pub source_sha256: String,
     pub mode: Mode,
@@ -231,6 +233,7 @@ impl Manifest {
         Ok(Self {
             schema_version: SCHEMA_VERSION,
             budget: None,
+            resume: None,
             source_sha256,
             mode,
             schedule: Schedule::generate(&config)?,
@@ -281,7 +284,7 @@ impl Manifest {
         Ok(())
     }
 
-    pub fn verify_metadata(&self, source: &str) -> Result<()> {
+    pub fn verify_metadata(&self, source: &str, build: Option<&Build>) -> Result<()> {
         ensure!(
             self.source_sha256 == digest(source),
             "changed configuration"
@@ -297,9 +300,18 @@ impl Manifest {
             self.expected_terminals == ExpectedTerminals::generate(&resolved)?,
             "changed expected terminal outcomes"
         );
+        // A chain of resumes shares the process image. Hash it only once.
+        let current;
+        let expected = match build {
+            Some(build) => build,
+            None => {
+                current = Build::inspect()?;
+                &current
+            }
+        };
         ensure!(
             self.schema_version == SCHEMA_VERSION
-                && self.build == Build::inspect()?
+                && &self.build == expected
                 && self.build_id == hash(&(&self.build, &self.g05))?,
             "inconsistent build, binary SHA-256, generator or G05 audit"
         );

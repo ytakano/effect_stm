@@ -638,7 +638,7 @@ cargo +stable test --locked -p stm-bench --bin stm-bench --features diagnostic d
   例えば TL2 の `mixed` で並列の `read8` が取り得る値は `["Committed",{"RetryLimit":"Read"}]`。
   更新専用の `WriteLock`、`ClockReservation`、`Validation` は同じ負荷の `transfer` に限る。
   1ワーカーでは競合は許容しない。上限・seed で変化しない規則は共通とする。
-  `verify-plan`、`run --plan`、`verify`、`summarize` は設定から許容一覧を再生成し、不一致なら処理を中止する。
+  `verify-plan`、`run --plan`、`resume`、`verify`、`summarize` は設定から許容一覧を再生成し、不一致なら処理を中止する。
 - `inputs/` の圧縮前の内容は初期配列、ワーカー番号順の要求列を含む空白なしの UTF-8 JSON。
   要求は `Read8` の添字列、`Increment` の添字、`Transfer` の送金元・先・額、`BitFlip` の添字・ビット番号を持つ。
   圧縮前の JSON 全体の SHA-256 を入力ハッシュとする。手法と試行上限をまたいで
@@ -685,7 +685,66 @@ cargo +stable test --locked -p stm-bench --bin stm-bench --features diagnostic d
   `verify` は失敗し、`summarize` は全組を除外して条件と理由を残す。
   両方ともない予定表、実績ファイルの読み取りエラー、設定・予定表の破損、予定外の ID、組を特定できない行では両コマンドとも失敗する。
   型が不正でも実行 ID が読める行は該当組を除外する。最終行の書込み中に中断された場合も、
-  それ以前が予定どおりで、開始 ID が次の予定行までちょうど1件多ければ、その組を除外して前の組を残す。
+  それ以前の ID が予定どおりで、開始 ID が次の予定行までちょうど1件多く、JSONL の末尾がその行の
+  書込み途中と判断できれば、その組を除外して前の組を残す。共通予算の対象では JSON や開始 ID が
+  完結していても末尾の改行がなければ未完とする。各ログは通常ファイルに限り、各512 MiB、20万行、
+  1行あたり開始 ID は256バイト、JSONL は1 MiB を超えると検査を中止する。
+
+### 中断した予定表の再開
+
+[本測定の事前検査](#本測定の事前検査)の例で `run --plan` が中断した場合、同じ `root` と
+承認済みの `bin` を使う。障害の原因を確認し、停止した結果ディレクトリを `prior` に指定する。
+未承認の短縮試験、共通予算のない予定表、`run --config` は再開対象外。
+
+```sh
+set -eu
+prior="$root/raw"
+next="$root/recovered-$(date +%Y%m%d-%H%M%S)-$$"
+"$bin" resume "$prior" --out "$next"
+"$bin" verify "$next"
+"$bin" summarize "$next"
+"$bin" summarize "$next" --out "$next-tables"
+for file in paired.csv summary.csv report.md
+do
+  cmp "$next/$file" "$next-tables/$file"
+done
+"$bin" budget "$root"
+```
+
+- 再中断したら、そのときの `next` を次回の `prior` にし、新しい別の保存先を使う。
+  `manifest.json` の公開より前に止まった場合、測定はまだ始まっていない。前の `prior` からやり直す。
+  初回の実行なら `run --plan` を別の保存先でやり直す。中断したディレクトリも容量に含める。
+- 短縮設定でも毎回、共通ルートを排他し、`budget.plan` の元予定表に対して G05、実行ファイル、
+  設定、モード、入力の再生成、環境と CPU 配置を検査する。周波数はその都度採取する。
+  全世代の記録から開始 ID、測定行、入力と詳細を照合して、取り直す範囲を決める。
+- **再測定の単位**は同じ負荷・ワーカー数・seed の全方式と全試行上限。基準3方式は上限1・8の計6行、
+  7方式の短縮設定は14行になる。欠落、不完全な末尾、入力や詳細の破損、検査失敗のある単位を、
+  最初の未完単位から元の予定順に全行取り直す。途中まで成功した行は採用しない。
+  欠落より後の完了単位も保持する。検査・集計の除外は従来どおり試行上限別の全方式1組で行う。
+- ID の重複や順序の矛盾、異なるビルド・環境・予定入力の識別情報、追跡できない履歴では
+  再開を拒否する。予定外の ID や組を特定できない破損では `verify` と `summarize` も両方失敗する。
+  元記録を修正して再利用せず、異常の原因を取り除いて別の保存先で実行する。
+- `budget ROOT` は未完の予定表に対して全行の実行を見込む。`resume` の事前検査では対象予定分を
+  未完単位の入力・詳細・行ごとの固定費・復旧余裕と、新規の設定・履歴込みの manifest・完了印に置き換える。
+  既存の中断分や一時ファイル、他の未完予定、失敗用予約も含め、残予算・空きが不足すれば開始しない。
+  全単位が有効なら新しい測定は行わず、履歴と空のログを持つ結果を作る。
+- 再開先の `started.txt`、`runs.jsonl`、`inputs/`、`workers/` は今回測定する分だけを持つ。
+  `manifest.json` の `schedule.rows` は元の全予定 ID。`resume.parent` は直前の保存先の絶対パス、
+  `parent_sha256` はその manifest の SHA-256。`resume.inherited` の各要素は予定 ID と同じ並びで、
+  `null` は今回測定する行、文字列は親から採用した行の照合値。開始記録と JSONL の各1行を改行込みで
+  SHA-256 にし、2つの小文字16進文字列を順に空白なしの JSON 配列にして再度 SHA-256 にかける。
+  親をたどり、その行が `null` か `resume` 欄がない世代で実測値と周波数標本を確認できる。
+  予定表と全世代を元のパスに保管する。採用元が壊れた場合も他世代の標本で補わない。
+- 再開完了時に全予定 ID の採用が各1件であることを再検査してから `complete` を保存する。
+  `verify` と `summarize` にも最新の結果を指定し、検査行数、除外0組、同じ結果から再集計した3表の一致を確認する。
+  `wc -l` で再開先のログだけを数えても採用総数にはならない。
+
+通常版・診断版の再開試験は、隔離した release バイナリのコピーと模擬証跡を使う。
+
+```sh
+cargo +stable test --locked --release -p stm-bench --target-dir target/resume-tests --test storage recovery::
+cargo +stable test --locked --release -p stm-bench --target-dir target/resume-tests --test storage --features diagnostic recovery::
+```
 
 ### 集計表の読み方
 

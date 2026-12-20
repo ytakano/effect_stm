@@ -7,9 +7,11 @@ mod details;
 mod diagnostic;
 mod estimate;
 mod input;
+mod journal;
 mod measure;
 mod metadata;
 mod placement;
+mod recovery;
 mod schedule;
 mod stats;
 mod summary;
@@ -21,16 +23,12 @@ use input::{Config, Input, Mode};
 use measure::lookup;
 use metadata::Manifest;
 use placement::Placement;
+use recovery::{Inspection, Purpose};
 use schedule::Schedule;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    env, fs,
-    io::{BufRead, BufReader, Write},
-    path::Path,
-};
-use verify::{Run, Trial};
+use std::{collections::BTreeMap, env, fs, io::Write, path::Path};
+use verify::Trial;
 
 fn digest(bytes: impl AsRef<[u8]>) -> String {
     hex(Sha256::digest(bytes))
@@ -162,7 +160,8 @@ fn prepare(args: &[String], plan_only: bool) -> Result<()> {
 
 fn replay(plan: &Path, out: Option<&Path>, strict: bool) -> Result<()> {
     let lock = RootLock::for_input(plan)?;
-    let (source, mut manifest) = read_manifest(plan)?;
+    let (source, mut manifest, _) = read_manifest(plan, None)?;
+    ensure!(manifest.resume.is_none(), "use the original plan");
     if let Some(binding) = &manifest.budget {
         binding.check_plan(plan)?;
     }
@@ -180,6 +179,7 @@ enum Action {
     Plan,
     DirectRun,
     Replay,
+    Resume,
     Preflight,
 }
 
@@ -191,11 +191,25 @@ fn prepare_output(
     action: Action,
 ) -> Result<()> {
     let new = matches!(action, Action::Plan | Action::DirectRun);
+    let budget = Budget::open(lock, &manifest, out, new)?;
+    publish(out, source, manifest, budget, action)
+}
+
+fn publish(
+    out: &Path,
+    source: String,
+    manifest: Manifest,
+    budget: Budget,
+    action: Action,
+) -> Result<()> {
     let plan_only = action == Action::Plan;
     let metadata = manifest.encode()?;
-    let budget = Budget::open(lock, &manifest, out, new)?;
     let header = estimate::add(source.len() as u64, metadata.len() as u64)?;
-    let estimate = manifest.storage_estimate(header)?;
+    let estimate = if action == Action::Resume {
+        manifest.resume_estimate(header)?
+    } else {
+        manifest.storage_estimate(header)?
+    };
     if plan_only {
         budget.check(header)?;
     } else {
@@ -216,7 +230,6 @@ fn prepare_output(
     fs::create_dir(out).context("use a new results directory")?;
     budget.record_failures(out, || {
         budget.save(&out.join("config.toml"), source.as_bytes())?;
-        budget.save(&out.join("manifest.json"), &metadata)?;
         println!(
             "planned {} rows, workers {:?}, estimated {} bytes, SHA-256 {}",
             manifest.schedule.rows.len(),
@@ -225,9 +238,19 @@ fn prepare_output(
             manifest.build.binary_sha256
         );
         if plan_only {
-            return Ok(());
+            return budget.save(&out.join("manifest.json"), &metadata);
         }
-        run(out, &manifest, &budget)?;
+        run(out, &manifest, &budget, &metadata)?;
+        if action == Action::Resume {
+            let result = Inspection::read(out, &manifest, Purpose::Final)?;
+            ensure!(
+                result.verified == manifest.schedule.rows.len()
+                    && result.report.exclusions.is_empty(),
+                "incomplete resume: {}",
+                result.report.exclusions.join("\n")
+            );
+            println!("{} verified rows, 0 excluded groups", result.verified);
+        }
         if manifest.budget.is_some() {
             budget.save(&out.join("complete"), digest(&metadata).as_bytes())?;
         }
@@ -235,15 +258,23 @@ fn prepare_output(
     })
 }
 
-fn run(out: &Path, manifest: &Manifest, budget: &Budget) -> Result<()> {
+fn run(out: &Path, manifest: &Manifest, budget: &Budget, metadata: &[u8]) -> Result<()> {
     let cfg = &manifest.config;
     fs::create_dir(out.join("inputs"))?;
     fs::create_dir(out.join("workers"))?;
     let mut rows = budget.create(&out.join("runs.jsonl"))?;
     let mut started = budget.create(&out.join("started.txt"))?;
+    // A published result manifest always has both journals, even when
+    // interrupted before the first input is written.
+    budget.save(&out.join("manifest.json"), metadata)?;
     let mut count = 0;
+    let mut saved = 0;
     let mut failures = 0;
     for group in cfg.groups() {
+        if manifest.inherited(count) {
+            count += cfg.backends.len() * cfg.max_attempts.len();
+            continue;
+        }
         let file = out.join(group.file());
         let archive = details::save(budget, &file, &group.generate(cfg.requests_per_worker))?;
         ensure!(
@@ -309,11 +340,12 @@ fn run(out: &Path, manifest: &Manifest, budget: &Budget) -> Result<()> {
                 line.push(b'\n');
                 rows.write_all(&line)?;
                 count += 1;
+                saved += 1;
             }
         }
     }
     println!(
-        "saved {count} rows, G05 {}, SHA-256 {}",
+        "saved {saved} rows, G05 {}, SHA-256 {}",
         manifest.audit_status(),
         manifest.build.binary_sha256
     );
@@ -322,30 +354,20 @@ fn run(out: &Path, manifest: &Manifest, budget: &Budget) -> Result<()> {
     Ok(())
 }
 
-fn read_manifest(out: &Path) -> Result<(String, Manifest)> {
-    let (m, _) = Manifest::read(&out.join("manifest.json"))?;
+fn read_manifest(
+    out: &Path,
+    build: Option<&metadata::Build>,
+) -> Result<(String, Manifest, String)> {
+    let (m, bytes) = Manifest::read(&out.join("manifest.json"))?;
     let source = Manifest::read_config(&out.join("config.toml"))?;
-    m.verify_metadata(&source)?;
+    m.verify_metadata(&source, build)?;
     Binding::validate(&m, out)?;
-    Ok((source, m))
-}
-
-#[derive(Deserialize)]
-struct RowId {
-    run_id: String,
-}
-
-fn journal(path: &Path) -> Result<Option<BufReader<fs::File>>> {
-    match fs::File::open(path) {
-        Ok(file) => Ok(Some(BufReader::new(file))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    Ok((source, m, digest(bytes)))
 }
 
 fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
     let lock = RootLock::for_input(out)?;
-    let (_, m) = read_manifest(out)?;
+    let (_, m, _) = read_manifest(out, None)?;
     let budget = Budget::open(lock, &m, destination.unwrap_or(out), false)?;
     if cmd == "verify-plan" {
         m.check_schedule(Schedule::generate(&m.config)?)?;
@@ -353,150 +375,14 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
         return Ok(());
     }
     let summarize = cmd == "summarize";
-    let cfg = &m.config;
-    let mut report = summary::Summary::default();
-    let mut verified = 0;
-    let mut started = Vec::new();
-    let mut starts = BTreeMap::new();
-    let mut start_log = journal(&out.join("started.txt"))?;
-    let mut run_log = journal(&out.join("runs.jsonl"))?;
-    ensure!(
-        start_log.is_some() || run_log.is_some(),
-        "no started.txt or runs.jsonl"
-    );
-
-    let mut line = String::new();
-    while let Some(reader) = &mut start_log
-        && reader.read_line(&mut line)? != 0
-    {
-        let id = line.trim_end_matches(['\r', '\n']);
-        if !line.ends_with('\n')
-            && m.schedule
-                .rows
-                .get(started.len())
-                .is_some_and(|expected| expected.starts_with(id) && id != expected)
-        {
-            break;
-        }
-        *starts.entry(id.to_owned()).or_insert(0usize) += 1;
-        started.push(id.to_owned());
-        line.clear();
-    }
-    let wrong_start = m.schedule.misplaced(&started)?;
-    let mut actual = Vec::new();
-    let mut rows = BTreeMap::new();
-    let mut bytes = Vec::new();
-    while let Some(reader) = &mut run_log
-        && reader.read_until(b'\n', &mut bytes)? != 0
-    {
-        let (id, row) = match serde_json::from_slice::<Run>(&bytes) {
-            Ok(row) => (row.run_id.clone(), Ok(row)),
-            Err(error) => {
-                // A malformed field with a usable ID invalidates just this
-                // group. A torn final append can be attributed to the next
-                // scheduled row only when the completed prefix is intact.
-                let id = match serde_json::from_slice::<RowId>(&bytes) {
-                    Ok(key) => key.run_id,
-                    Err(_)
-                        if !bytes.ends_with(b"\n")
-                            && error.is_eof()
-                            && m.schedule.rows.starts_with(&actual)
-                            && started.starts_with(&actual)
-                            && started.len() == actual.len() + 1
-                            && started.last() == m.schedule.rows.get(actual.len()) =>
-                    {
-                        started[actual.len()].clone()
-                    }
-                    Err(_) => {
-                        return Err(error)
-                            .with_context(|| format!("bad run on line {}", actual.len() + 1));
-                    }
-                };
-                (
-                    id,
-                    Err(anyhow::Error::msg(bounded_message(format_args!("{error}")))),
-                )
-            }
-        };
-        actual.push(id.clone());
-        rows.entry(id).or_insert_with(Vec::new).push(row);
-        bytes.clear();
-    }
-    let misplaced = m.schedule.misplaced(&actual)?;
-    drop(actual);
-    drop(started);
-    let mut regenerated = Schedule::new();
-    for group in cfg.groups() {
-        let input = group.generate(cfg.requests_per_worker);
-        let archive = regenerated.append(cfg, group, &input)?;
-        let input_check = details::check_input(&out.join(group.file()), &archive);
-        let input_hash = archive.sha256;
-        let detail_limit = details::worker_limit(m.mode, group.workers, cfg.requests_per_worker)?;
-        for limit in group.limits(cfg) {
-            let mut batch = vec![];
-            let mut reasons = vec![];
-            for (order, id) in group.order(cfg) {
-                let trial = Trial {
-                    manifest: &m,
-                    group,
-                    limit,
-                    order,
-                    backend: lookup(id)?,
-                    input: &input,
-                    input_hash: &input_hash,
-                };
-                let run_id = trial.id();
-                if starts.get(&run_id) != Some(&1) || wrong_start.contains(&run_id) {
-                    reasons.push(format!(
-                        "{id} started.txt missing, duplicate or misplaced ID"
-                    ));
-                }
-                let Some(mut matches) = rows.remove(&run_id) else {
-                    reasons.push(format!("{id} missing row in runs.jsonl"));
-                    continue;
-                };
-                if matches.len() != 1 {
-                    reasons.push(format!("{id} duplicate rows ({})", matches.len()));
-                    continue;
-                }
-                if misplaced.contains(&run_id) {
-                    reasons.push(format!("{id} JSONL order mismatch"));
-                }
-                let mut check = || -> Result<summary::Sample> {
-                    let row = matches.pop().unwrap().context("bad run")?;
-                    trial.check_row(&row)?;
-                    if let Err(error) = &input_check {
-                        bail!("missing or inconsistent input: {error:#}");
-                    }
-                    let (data, details_sha256) = details::load(
-                        &out.join(format!("workers/{run_id}.json.zst")),
-                        &row.details_compression,
-                        detail_limit,
-                    )?;
-                    trial.check_details(&row, &data, details_sha256)?;
-                    // Keep validating excluded groups, but avoid sorting
-                    // latency samples once no result can be published.
-                    let stats =
-                        stats::Stats::checked(&row, &data, summarize && reasons.is_empty())?;
-                    Ok(summary::Sample { row, stats })
-                };
-                match check() {
-                    Ok(sample) => batch.push(sample),
-                    Err(error) => reasons.push(bounded_message(format_args!("{id} {error:#}"))),
-                }
-            }
-            if reasons.is_empty() {
-                verified += batch.len();
-                if summarize {
-                    report.rows.extend(batch);
-                }
-            } else {
-                report.exclude(group, limit, reasons);
-            }
-        }
-    }
-    m.check_schedule(regenerated)?;
-    ensure!(rows.is_empty(), "unexpected run IDs: {:?}", rows.keys());
+    let purpose = if summarize {
+        Purpose::Summarize
+    } else {
+        Purpose::Verify
+    };
+    let Inspection {
+        report, verified, ..
+    } = Inspection::read(out, &m, purpose)?;
     if summarize {
         if m.budget.is_some() {
             budget.check(report.output_bytes(&m)?)?;
@@ -526,6 +412,9 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
+        [cmd, prior, flag, out] if cmd == "resume" && flag == "--out" => {
+            recovery::resume(Path::new(prior), Path::new(out))
+        }
         [cmd, plan] if cmd == "preflight" => replay(Path::new(plan), None, true),
         [cmd, root] if cmd == "budget" => budget::report(Path::new(root)),
         [cmd, options @ ..] if cmd == "plan" || cmd == "run" => prepare(options, cmd == "plan"),
@@ -536,7 +425,7 @@ fn main() -> Result<()> {
             inspect(Path::new(out), cmd, Some(Path::new(dir)))
         }
         _ => bail!(
-            "usage: stm-bench (plan|run) --config FILE --out DIR [--budget-root ROOT] [--mode MODE] [--control-cpu N --worker-cpus N,...] | run --plan DIR --out DIR [--preflight] | (preflight|verify-plan|verify) DIR | summarize DIR [--out NEW] | budget ROOT"
+            "usage: stm-bench (plan|run) --config FILE --out DIR [--budget-root ROOT] [--mode MODE] [--control-cpu N --worker-cpus N,...] | run --plan DIR --out DIR [--preflight] | resume PRIOR --out NEW | (preflight|verify-plan|verify) DIR | summarize DIR [--out NEW] | budget ROOT"
         ),
     }
 }

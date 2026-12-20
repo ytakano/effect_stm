@@ -67,10 +67,23 @@ impl Schedule {
     // Missing or repeated IDs have their own failures. Compare the two
     // sequences after dropping those IDs on both sides, so a single gap
     // cannot invalidate the remainder of the suite.
-    pub fn misplaced(&self, actual: &[String]) -> Result<BTreeSet<String>> {
+    pub fn misplaced(
+        &self,
+        actual: &[String],
+        inherited: impl Fn(usize) -> bool,
+    ) -> Result<BTreeSet<String>> {
         let mut counts = BTreeMap::new();
         for id in actual {
             *counts.entry(id).or_insert(0_usize) += 1;
+        }
+        // An inherited row has no local journal entry. Treat an extra
+        // copy as a duplicate, without shifting the remaining local IDs.
+        for (i, id) in self.rows.iter().enumerate() {
+            if inherited(i)
+                && let Some(count) = counts.get_mut(id)
+            {
+                *count += 1;
+            }
         }
         let once = |id: &&String| counts.get(*id) == Some(&1);
         let planned = self.rows.iter().filter(once);
