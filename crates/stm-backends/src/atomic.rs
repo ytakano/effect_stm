@@ -8,7 +8,11 @@ use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 pub enum Step {
     // Value loads are tentative until read() returns to the body.
     Candidate(usize, u32),
-    #[cfg(any(feature = "tl2-bounded", feature = "norec-bounded"))]
+    #[cfg(any(
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
+        feature = "dctl-bounded"
+    ))]
     Load(u32),
     Store(u32),
     Cas(Result<u32, u32>),
@@ -35,7 +39,11 @@ pub fn candidate<H: Observer>(slot: usize, cell: &AtomicU32) -> u32 {
     value
 }
 
-#[cfg(any(feature = "tl2-bounded", feature = "norec-bounded"))]
+#[cfg(any(
+    feature = "tl2-bounded",
+    feature = "norec-bounded",
+    feature = "dctl-bounded"
+))]
 #[inline]
 pub fn load<H: Observer>(word: &AtomicU32) -> u32 {
     let value = word.load(SeqCst);
@@ -54,4 +62,46 @@ pub fn cas<H: Observer>(word: &AtomicU32, old: u32, new: u32) -> Result<u32, u32
     let result = word.compare_exchange(old, new, SeqCst, SeqCst);
     H::step(Step::Cas(result));
     result
+}
+
+/// Keep test schedules reproducible across allocations of process-wide IDs.
+/// The observer sees 0 (initial), 1 (self), 2 (other) or MAX (locked).
+/// Only the trace is projected. All comparisons use the actual ID.
+#[cfg(feature = "dctl-bounded")]
+pub struct Writer<'a> {
+    pub word: &'a AtomicU32,
+    pub me: u32,
+}
+
+#[cfg(feature = "dctl-bounded")]
+impl Writer<'_> {
+    fn label(&self, writer: u32) -> u32 {
+        match writer {
+            0 | u32::MAX => writer,
+            id if id == self.me => 1,
+            _ => 2,
+        }
+    }
+
+    #[inline]
+    pub fn load<H: Observer>(&self) -> u32 {
+        let writer = self.word.load(SeqCst);
+        H::step(Step::Load(self.label(writer)));
+        writer
+    }
+
+    #[inline]
+    pub fn store<H: Observer>(&self, writer: u32) {
+        self.word.store(writer, SeqCst);
+        H::step(Step::Store(self.label(writer)));
+    }
+
+    #[inline]
+    pub fn cas<H: Observer>(&self, old: u32, new: u32) -> Result<u32, u32> {
+        let result = self.word.compare_exchange(old, new, SeqCst, SeqCst);
+        H::step(Step::Cas(
+            result.map(|v| self.label(v)).map_err(|v| self.label(v)),
+        ));
+        result
+    }
 }

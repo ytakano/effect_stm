@@ -12,7 +12,7 @@ use std::{
     time::Instant,
 };
 use stm::{Backend, ConflictReason, Error, Policy, Report};
-use stm_backends::{GlobalLock, Norec, Tl2};
+use stm_backends::{Dctl, GlobalLock, Norec, Tl2};
 use stm_workloads::bank;
 
 type Offsets = fn(usize) -> Option<(usize, Option<usize>)>;
@@ -68,6 +68,20 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 }
             },
             &[WriteLock, ClockReservation, Validation],
+        ),
+        registration::<Dctl>(
+            Dctl::cell_offsets::<N>,
+            concat!(
+                "u32 clock (MAX reserved for readers), 1 CAS per lock in slot order, ",
+                "1 validation, at most 1 clock CAS on conflict, nonrecycled scratch IDs",
+            ),
+            |workload| match workload {
+                Workload::Read8 | Workload::PrivateInc => &[],
+                // Every updating workload locks its entire read set.
+                // Stale reads fail the strict lock check before validation.
+                Workload::HotInc | Workload::Transfer | Workload::Mixed => &[Read, WriteLock],
+            },
+            &[WriteLock],
         ),
         registration::<Norec>(
             Norec::cell_offsets::<N>,
@@ -367,4 +381,5 @@ fn an_unreserved_store_preserves_the_measured_backend_layout() {
     check::<GlobalLock>();
     check::<Tl2>();
     check::<Norec>();
+    check::<Dctl>();
 }

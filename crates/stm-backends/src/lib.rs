@@ -9,10 +9,17 @@ compile_error!("version64 requires 64-bit atomic operations");
 #[cfg(any(
     feature = "global-try",
     feature = "tl2-bounded",
-    feature = "norec-bounded"
+    feature = "norec-bounded",
+    feature = "dctl-bounded"
 ))]
 mod atomic;
-#[cfg(any(feature = "tl2-bounded", feature = "norec-bounded"))]
+#[cfg(feature = "dctl-bounded")]
+mod dctl;
+#[cfg(any(
+    feature = "tl2-bounded",
+    feature = "norec-bounded",
+    feature = "dctl-bounded"
+))]
 mod diagnostics;
 #[cfg(feature = "global-try")]
 mod global;
@@ -21,6 +28,8 @@ mod norec;
 #[cfg(feature = "tl2-bounded")]
 mod tl2;
 
+#[cfg(feature = "dctl-bounded")]
+pub use dctl::{Dctl, DctlWithCounters};
 #[cfg(feature = "global-try")]
 pub use global::GlobalLock;
 #[cfg(feature = "norec-bounded")]
@@ -34,11 +43,14 @@ pub use tl2::{Tl2, Tl2WithCounters};
     any(
         feature = "global-try",
         feature = "tl2-bounded",
-        feature = "norec-bounded"
+        feature = "norec-bounded",
+        feature = "dctl-bounded"
     )
 ))]
 pub mod model {
     pub use super::atomic::{Observer, Step};
+    #[cfg(feature = "dctl-bounded")]
+    pub type Dctl<H> = super::dctl::Bounded<H, ()>;
     #[cfg(feature = "global-try")]
     pub use super::global::Global;
     #[cfg(feature = "norec-bounded")]

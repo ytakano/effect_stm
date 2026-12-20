@@ -13,8 +13,8 @@ use observe::{Gate, Observed, Recorder};
 use std::thread;
 use stm::{Backend, ConflictReason, Error, Policy, Report};
 use stm_backends::{
-    GlobalLock, Norec, Tl2,
-    model::{Global, Norec as ModelNorec, Step, Tl2 as ModelTl2},
+    Dctl, GlobalLock, Norec, Tl2,
+    model::{Dctl as ModelDctl, Global, Norec as ModelNorec, Step, Tl2 as ModelTl2},
 };
 
 stm::stm_module! {
@@ -134,8 +134,18 @@ fn stopped<B: Backend>(
     });
     if limit > 1 {
         // C10: both contexts must be immediately reusable on this store.
-        assert_eq!(Inc.run(&db, &mut second, 1).result, Ok(2));
-        assert_eq!(Inc.run(&db, &mut first, 1).result, Ok(3));
+        // DCTL switches writers twice at the current tick.
+        let retries = u32::from(B::ID == Dctl::ID);
+        for (cx, next) in [(&mut second, 2), (&mut first, 3)] {
+            assert_eq!(
+                Inc.run(&db, cx, 1 + retries),
+                Report {
+                    result: Ok(next),
+                    attempts: 1 + retries,
+                    conflicts: retries
+                }
+            );
+        }
     }
     (reports, db.into_values())
 }
@@ -293,6 +303,59 @@ fn c05_c06_c07_c10_tl2() {
 #[test]
 fn c07_tl2_without_a_shared_log() {
     concurrent::<Tl2>();
+}
+
+#[test]
+fn c05_c06_c07_c10_dctl() {
+    contention::<ModelDctl<Recorder>>(false, ConflictReason::Read);
+}
+
+#[test]
+fn c07_dctl_without_a_shared_log() {
+    concurrent::<Dctl>();
+}
+
+#[test]
+fn dctl_switching_workers_ticks_even_on_the_last_attempt() {
+    for limit in [1, 2] {
+        let db = Db::<Dctl>::new([0; 2]);
+        let mut first = Cx::new();
+        let mut second = Cx::new();
+        for n in [1, 2] {
+            assert_eq!(
+                Inc.run(&db, &mut first, 1),
+                Report {
+                    result: Ok(n),
+                    attempts: 1,
+                    conflicts: 0
+                }
+            );
+        }
+        let result = if limit == 1 {
+            Err(Error::RetryLimit {
+                last: ConflictReason::Read,
+            })
+        } else {
+            Ok(3)
+        };
+        assert_eq!(
+            Inc.run(&db, &mut second, limit),
+            Report {
+                result,
+                attempts: limit,
+                conflicts: 1
+            }
+        );
+        assert_eq!(
+            Inc.run(&db, &mut second, 1),
+            Report {
+                result: Ok(2 + limit),
+                attempts: 1,
+                conflicts: 0
+            }
+        );
+        assert_eq!(db.into_values(), [2 + limit, 0]);
+    }
 }
 
 #[test]
@@ -556,4 +619,52 @@ fn typed_receipts_without_an_observer() {
     run::<GlobalLock>();
     run::<Tl2>();
     run::<Norec>();
+}
+
+#[test]
+fn dctl_reader_after_a_tick_checks_a_paused_publisher_before_loading() {
+    let db = Db::<Observed<ModelDctl<Recorder>>>::new([60, 40]);
+    let mut reader = Cx::new();
+    thread::scope(|s| {
+        let (gate, port) = Gate::new();
+        let writer = s.spawn(|| port.run(|| Publish(30).run(&db, &mut Cx::new(), 1)));
+        for _ in 0..2 {
+            loop {
+                let event = gate.next();
+                if matches!(event, Event::Atomic(Step::Cas(Ok(0)))) {
+                    break;
+                }
+                assert!(!event.terminal());
+            }
+        }
+        // The second pre-lock version and the publication clock.
+        assert_eq!(gate.next(), Event::Atomic(Step::Load(0)));
+        assert_eq!(gate.next(), Event::Atomic(Step::Load(1)));
+        let conflict = Report {
+            result: Err(Error::RetryLimit {
+                last: ConflictReason::Read,
+            }),
+            attempts: 1,
+            conflicts: 1,
+        };
+        assert_eq!(Sum(false).run(&db, &mut Cx::new(), 1), conflict);
+        let (reads, recorder) = Gate::new();
+        let result = s.spawn(|| recorder.run(|| Sum(false).run(&db, &mut reader, 1)));
+        assert_eq!(reads.next(), Event::Begin);
+        assert_eq!(reads.next(), Event::Atomic(Step::Load(2)));
+        loop {
+            let event = reads.next();
+            // Loading old x here and checking it after publication would
+            // accept the earlier timestamp and allow a mixed pair.
+            assert!(!matches!(event, Event::Atomic(Step::Candidate(..))));
+            if event.terminal() {
+                break;
+            }
+        }
+        assert_eq!(result.join().unwrap(), conflict);
+        drop(gate);
+        assert_eq!(writer.join().unwrap().result, Ok(30));
+    });
+    assert_eq!(Sum(false).run(&db, &mut reader, 1).result, Ok(100));
+    assert_eq!(db.into_values(), [30, 70]);
 }

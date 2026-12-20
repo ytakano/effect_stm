@@ -414,6 +414,7 @@ mod tests {
         let backends = [
             lookup("tl2-bounded").unwrap(),
             lookup("norec-bounded").unwrap(),
+            lookup("dctl-bounded").unwrap(),
         ];
         for backend in &backends {
             check_conflicts(backend, Workload::Read8, &worker, 2, 0).unwrap();
@@ -439,6 +440,7 @@ mod tests {
         use Workload::*;
         let tl2 = lookup("tl2-bounded").unwrap();
         let norec = lookup("norec-bounded").unwrap();
+        let dctl = lookup("dctl-bounded").unwrap();
         for reason in [
             "Begin",
             "Read",
@@ -465,7 +467,13 @@ mod tests {
                 (Transfer, reason != "Begin", sequence_conflict),
                 (Mixed, reason != "Begin", sequence_conflict),
             ] {
-                for (backend, valid) in [(&tl2, valid_tl2), (&norec, valid_norec)] {
+                let valid_dctl = matches!(workload, HotInc | Transfer | Mixed)
+                    && matches!(reason, "Read" | "WriteLock");
+                for (backend, valid) in [
+                    (&tl2, valid_tl2),
+                    (&norec, valid_norec),
+                    (&dctl, valid_dctl),
+                ] {
                     assert_eq!(
                         check_conflicts(
                             backend,
@@ -488,12 +496,15 @@ mod tests {
     fn mixed_update_only_conflicts_require_distinct_failed_transfers() {
         let tl2 = lookup("tl2-bounded").unwrap();
         let norec = lookup("norec-bounded").unwrap();
+        let dctl = lookup("dctl-bounded").unwrap();
         let global = lookup("global-try").unwrap();
         let mut worker = Worker {
             retry_limit: 1,
             ..Worker::default()
         };
         for (backend, reason, valid_for_read) in [
+            (&dctl, "WriteLock", false),
+            (&dctl, "Read", true),
             (&tl2, "WriteLock", false),
             (&tl2, "ClockReservation", false),
             (&tl2, "Validation", false),

@@ -8,6 +8,13 @@
 NOrec は読取ごとに再検証1回、更新時に再検証1回と強い CAS 2回を上限とする。
 診断用の `NorecWithCounters` は計測に使用しない。
 
+[DCTL](../crates/stm-backends/README.md#dctl) は `dctl-bounded` で選択する。
+例えば `smoke.toml` のコピーで `backends` にこの ID を加えると4方式で160行になる。
+計測用のワーカーごとに作業領域と ID を開始ゲートの手前で用意する。
+`private-inc` の配置検査では値から書き手兼ロック語までの間に版がある。
+同じワーカーは同一版で連続更新できるが、別のワーカーへの交代では
+読取競合による時計の更新があり得る。試行上限1の競合も記録に含める。
+
 Linux で、ルートから実行する。Stable Rust の標準 release プロファイルを使う。
 G05 の収集には Python 3.11 以上、cargo-expand、LLD 形式のリンクマップ、
 Rust 名を復元できる GNU nm と objdump を使う。

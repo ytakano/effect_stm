@@ -322,6 +322,8 @@ fn replay<B: Backend>() {
     let (name, choices) = selection.trim().split_once(' ').unwrap();
     if let Some(&case) = CASES.iter().find(|c| c.0 == name) {
         replay_one::<B, _>(case, choices);
+    } else if let Some(&case) = DEFERRED.iter().find(|c| c.name() == name) {
+        replay_one::<B, _>(case, choices);
     } else {
         extensions::replay::<B>(name, choices);
     }
@@ -373,4 +375,79 @@ fn exhaustive_norec() {
 #[ignore = "manual replay of one line from target/stm-opacity/norec-bounded.txt"]
 fn replay_norec() {
     replay::<ModelNorec<Recorder>>();
+}
+
+// Establish the initial owner and version using real, sequential requests.
+// The recorded history starts after setup, with the same values and a live
+// scratch for each worker. Only the two requests under test are scheduled.
+#[derive(Clone, Copy, Debug)]
+struct Deferred {
+    case: Case,
+    tick: bool,
+}
+
+const DEFERRED: &[Deferred] = &[
+    Deferred {
+        case: Case("equal-writer", [60, 40], [Publish(30), Publish(70)]),
+        tick: false,
+    },
+    Deferred {
+        case: Case("writer-aba", [60, 40], [Publish(30), Sum(true)]),
+        tick: true,
+    },
+    Deferred {
+        case: Case("lock-aba", [0, 100], [Inc, Inc]),
+        tick: true,
+    },
+];
+
+impl Scenario<2> for Deferred {
+    fn name(self) -> &'static str {
+        self.case.name()
+    }
+    fn initial(self) -> [u32; 2] {
+        self.case.initial()
+    }
+    fn max_ops(self) -> usize {
+        self.case.max_ops()
+    }
+    fn execute<B: Backend>(
+        self,
+        drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
+    ) -> ([Report<u32>; 2], [u32; 2]) {
+        let db = Db::<B>::new(self.initial());
+        let mut contexts = [Cx::new(), Cx::new()];
+        let left = self.initial()[0];
+        assert_eq!(Publish(left).run(&db, &mut contexts[0], 1).result, Ok(left));
+        if self.tick {
+            assert_eq!(
+                Sum(false).run(&db, &mut contexts[1], 1),
+                Report {
+                    result: Err(Error::RetryLimit {
+                        last: ConflictReason::Read
+                    }),
+                    attempts: 1,
+                    conflicts: 1,
+                }
+            );
+        }
+        let contexts = contexts.map(std::sync::Mutex::new);
+        let reports = drive(&|id| self.case.2[id].run(&db, &mut contexts[id].lock().unwrap(), 1));
+        (reports, db.into_values())
+    }
+    fn valid(self, run: &Run<2>) -> bool {
+        self.case.valid(run)
+    }
+}
+
+#[test]
+fn exhaustive_dctl() {
+    exhaust::<ModelDctl<Recorder>, _>("", CASES);
+    exhaust::<ModelDctl<Recorder>, _>("deferred-", DEFERRED);
+}
+
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/{,deferred-}dctl-bounded.txt"]
+fn replay_dctl() {
+    replay::<ModelDctl<Recorder>>();
 }
