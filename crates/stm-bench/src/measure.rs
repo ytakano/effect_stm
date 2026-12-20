@@ -1,7 +1,7 @@
 //! Only the worker loop between the gate and its finish timestamp is timed.
 use crate::{
     input::{Group, N, Operation, R, STRIDE, W, Workload},
-    metadata::{Environment, pin},
+    placement::{Environment, pin},
     verify::Trial,
 };
 use anyhow::{Context, Result, ensure};
@@ -332,6 +332,7 @@ fn execute<B: Backend>(
 fn measure<B: Backend>(trial: &Trial<'_>, policy: Policy) -> Result<Measurement> {
     let input = trial.input;
     let env = &trial.manifest.environment;
+    env.pin_control()?;
     let db = bank::Stm::<B, N>::new(input.initial.as_slice().try_into()?);
     // The first field of repr(C) Stm is B::Store. Keep this place borrowed
     // through the last worker and consume it only after all joins.
@@ -351,8 +352,9 @@ fn measure<B: Backend>(trial: &Trial<'_>, policy: Policy) -> Result<Measurement>
             let cpu = env.cpus[stream.worker].id;
             threads.push(
                 thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
+                    let cpu = pin(cpu)?;
                     let mut cx = bank::Context::<B, R, W>::new();
-                    let mut output = Output::new(pin(cpu)?, stream.requests.len());
+                    let mut output = Output::new(cpu, stream.requests.len());
                     tx.send(())?;
                     drop(tx);
                     if !*gate.read().unwrap() {

@@ -4,13 +4,18 @@
 mod input;
 mod measure;
 mod metadata;
+mod placement;
+mod schedule;
 mod summary;
 mod verify;
 
 use anyhow::{Context, Result, bail, ensure};
-use input::{Config, Input};
+use input::{Config, Input, Mode};
 use measure::{Measurement, lookup};
 use metadata::Manifest;
+use placement::Placement;
+use schedule::Schedule;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -33,23 +38,91 @@ fn hash(value: &impl serde::Serialize) -> Result<String> {
     Ok(digest(serde_json::to_vec(value)?))
 }
 
-fn run(config: &Path, out: &Path) -> Result<()> {
-    let source = fs::read_to_string(config)?;
-    let config: Config = toml::from_str(&source)?;
-    config.validate()?;
-    let manifest = Manifest::new(config)?;
-    let cfg = &manifest.config;
+fn prepare(args: &[String], plan_only: bool) -> Result<()> {
+    let mut options = BTreeMap::new();
+    let (pairs, leftover) = args.as_chunks::<2>();
+    ensure!(leftover.is_empty(), "expected option/value pairs");
+    for [key, value] in pairs {
+        ensure!(
+            options.insert(key.as_str(), value.as_str()).is_none(),
+            "duplicate option {key}"
+        );
+    }
+    let out = Path::new(options.remove("--out").context("missing --out")?);
+    ensure!(!out.try_exists()?, "use a new results directory");
+    let (source, manifest) = if let Some(plan) = options.remove("--plan") {
+        ensure!(
+            !plan_only && options.is_empty(),
+            "--plan supplies all run parameters"
+        );
+        let (source, mut manifest) = read_manifest(Path::new(plan))?;
+        ensure!(
+            manifest.mode == Mode::Throughput,
+            "only throughput execution is supported"
+        );
+        manifest.refresh_for_run()?;
+        (source, manifest)
+    } else {
+        let config = options.remove("--config").context("missing --config")?;
+        let source = fs::read_to_string(config)?;
+        let config: Config = toml::from_str(&source)?;
+        ensure!(
+            plan_only || !config.full,
+            "use run --plan DIR for full suites"
+        );
+        let mode = match options.remove("--mode") {
+            Some(name) => Mode::deserialize(serde_json::Value::String(name.into()))?,
+            None if config.modes.len() == 1 => config.modes[0],
+            None => bail!("choose --mode"),
+        };
+        ensure!(
+            plan_only || mode == Mode::Throughput,
+            "only throughput execution is supported"
+        );
+        let placement = match (
+            options.remove("--control-cpu"),
+            options.remove("--worker-cpus"),
+        ) {
+            (None, None) => None,
+            (Some(control), Some(workers)) => Some(Placement {
+                control: control.parse()?,
+                workers: workers
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<Result<_, _>>()?,
+            }),
+            _ => bail!("specify both --control-cpu and --worker-cpus"),
+        };
+        ensure!(options.is_empty(), "unknown options: {:?}", options.keys());
+        let manifest = Manifest::new(&source, mode, placement)?;
+        (source, manifest)
+    };
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent)?;
     }
     fs::create_dir(out).context("use a new results directory")?;
-    fs::create_dir(out.join("inputs"))?;
-    fs::create_dir(out.join("workers"))?;
     fs::write(out.join("config.toml"), source)?;
     fs::write(
         out.join("manifest.json"),
         serde_json::to_vec_pretty(&manifest)?,
     )?;
+    println!(
+        "planned {} rows, workers {:?}, estimated {} bytes, SHA-256 {}",
+        manifest.schedule.rows.len(),
+        manifest.config.workers,
+        manifest.schedule.estimated_bytes,
+        manifest.build.binary_sha256
+    );
+    if plan_only {
+        return Ok(());
+    }
+    run(out, &manifest)
+}
+
+fn run(out: &Path, manifest: &Manifest) -> Result<()> {
+    let cfg = &manifest.config;
+    fs::create_dir(out.join("inputs"))?;
+    fs::create_dir(out.join("workers"))?;
     let mut rows = fs::File::create_new(out.join("runs.jsonl"))?;
     let mut count = 0;
     let mut failures = 0;
@@ -57,20 +130,28 @@ fn run(config: &Path, out: &Path) -> Result<()> {
         let file = out.join(group.file());
         let bytes = serde_json::to_vec(&group.generate(cfg.requests_per_worker))?;
         let input_hash = digest(&bytes);
+        ensure!(
+            manifest
+                .schedule
+                .inputs
+                .get(&group.file().display().to_string())
+                == Some(&input_hash),
+            "input differs from plan"
+        );
         fs::write(&file, &bytes)?;
         let saved = fs::read(file)?;
         ensure!(bytes == saved, "input changed during replay");
         drop(bytes);
         let input: Input = serde_json::from_slice(&saved)?;
         drop(saved);
-        for &limit in &cfg.max_attempts {
+        for limit in group.limits(cfg) {
             let policy = stm::Policy::max_attempts(limit)
                 .expect("validated limit")
                 .with_instruction_budget(cfg.instruction_budget);
             for (order, id) in group.order(cfg) {
                 let backend = lookup(id)?;
                 let trial = Trial {
-                    manifest: &manifest,
+                    manifest,
                     group,
                     limit,
                     order,
@@ -78,6 +159,10 @@ fn run(config: &Path, out: &Path) -> Result<()> {
                     input: &input,
                     input_hash: &input_hash,
                 };
+                ensure!(
+                    manifest.schedule.rows.get(count) == Some(&trial.id()),
+                    "run order differs from plan"
+                );
                 let measure = || (trial.backend.measure)(&trial, policy);
                 let warm = measure()?;
                 if let Err(error) = trial.check(&warm) {
@@ -108,16 +193,29 @@ fn run(config: &Path, out: &Path) -> Result<()> {
         manifest.audit_status(),
         manifest.build.binary_sha256
     );
+    ensure!(manifest.schedule.rows.len() == count, "incomplete schedule");
     ensure!(failures == 0, "{failures} failed measurements");
     Ok(())
 }
 
-fn inspect(out: &Path, summarize: bool) -> Result<()> {
+fn read_manifest(out: &Path) -> Result<(String, Manifest)> {
     let m: Manifest = serde_json::from_slice(&fs::read(out.join("manifest.json"))?)?;
-    m.verify()?;
+    let source = fs::read_to_string(out.join("config.toml"))?;
+    m.verify_metadata(&source)?;
+    Ok((source, m))
+}
+
+fn inspect(out: &Path, cmd: &str) -> Result<()> {
+    let (_, m) = read_manifest(out)?;
+    if cmd == "verify-plan" {
+        m.check_schedule(Schedule::generate(&m.config)?)?;
+        println!("verified {} planned rows", m.schedule.rows.len());
+        return Ok(());
+    }
+    ensure!(m.mode == Mode::Throughput, "unsupported execution mode");
+    let summarize = cmd == "summarize";
     let cfg = &m.config;
-    let saved: Config = toml::from_str(&fs::read_to_string(out.join("config.toml"))?)?;
-    ensure!(hash(&saved)? == hash(cfg)?, "changed configuration");
+    let mut actual = Vec::new();
     let mut rows = BTreeMap::new();
     let mut report = summary::Summary::default();
     for (i, line) in BufReader::new(fs::File::open(out.join("runs.jsonl"))?)
@@ -126,16 +224,19 @@ fn inspect(out: &Path, summarize: bool) -> Result<()> {
     {
         let row: Run =
             serde_json::from_str(&line?).with_context(|| format!("bad run on line {}", i + 1))?;
+        actual.push(row.run_id.clone());
         rows.entry(row.run_id.clone())
             .or_insert_with(Vec::new)
             .push(row);
     }
+    let misplaced = m.schedule.misplaced(&actual)?;
+    let mut regenerated = Schedule::new();
     for group in cfg.groups() {
         let input = group.generate(cfg.requests_per_worker);
         let expected = serde_json::to_vec(&input)?;
         let input_ok = fs::read(out.join(group.file())).is_ok_and(|v| v == expected);
-        let input_hash = digest(&expected);
-        for &limit in &cfg.max_attempts {
+        let input_hash = regenerated.append(cfg, group, &input, &expected)?;
+        for limit in group.limits(cfg) {
             let mut batch = vec![];
             let mut reasons = vec![];
             for (order, id) in group.order(cfg) {
@@ -156,6 +257,9 @@ fn inspect(out: &Path, summarize: bool) -> Result<()> {
                 if matches.len() != 1 {
                     reasons.push(format!("{id} duplicate rows ({})", matches.len()));
                     continue;
+                }
+                if misplaced.contains(&run_id) {
+                    reasons.push(format!("{id} JSONL order mismatch"));
                 }
                 let row = matches.pop().unwrap();
                 let check = || -> Result<()> {
@@ -182,6 +286,7 @@ fn inspect(out: &Path, summarize: bool) -> Result<()> {
             }
         }
     }
+    m.check_schedule(regenerated)?;
     ensure!(rows.is_empty(), "unexpected run IDs: {:?}", rows.keys());
     if summarize {
         report.write(out, &m)?;
@@ -203,12 +308,12 @@ fn inspect(out: &Path, summarize: bool) -> Result<()> {
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
-        [cmd, c, config, o, out] if cmd == "run" && c == "--config" && o == "--out" => {
-            run(Path::new(config), Path::new(out))
+        [cmd, options @ ..] if cmd == "plan" || cmd == "run" => prepare(options, cmd == "plan"),
+        [cmd, out] if matches!(cmd.as_str(), "verify-plan" | "verify" | "summarize") => {
+            inspect(Path::new(out), cmd)
         }
-        [cmd, out] if cmd == "verify" || cmd == "summarize" => {
-            inspect(Path::new(out), cmd == "summarize")
-        }
-        _ => bail!("usage: stm-bench run --config FILE --out DIR | verify DIR | summarize DIR"),
+        _ => bail!(
+            "usage: stm-bench (plan|run) --config FILE --out DIR [--mode MODE] [--control-cpu N --worker-cpus N,...] | run --plan DIR --out DIR | (verify-plan|verify|summarize) DIR"
+        ),
     }
 }

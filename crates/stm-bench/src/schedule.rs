@@ -1,0 +1,236 @@
+//! Preflight and replay use the same group boundaries as actual measurements.
+use crate::{
+    digest,
+    input::{BALANCE, Config, Group, Input, Mode, N, Operation, STRIDE, Workload},
+};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    pub rows: Vec<String>,
+    pub inputs: BTreeMap<String, String>,
+    pub estimated_bytes: u64,
+}
+
+impl Schedule {
+    pub fn new() -> Self {
+        Self {
+            rows: vec![],
+            inputs: BTreeMap::new(),
+            estimated_bytes: 1 << 20,
+        }
+    }
+
+    pub fn generate(cfg: &Config) -> Result<Self> {
+        let mut plan = Self::new();
+        for group in cfg.groups() {
+            let input = group.generate(cfg.requests_per_worker);
+            plan.append(cfg, group, &input, &serde_json::to_vec(&input)?)?;
+        }
+        Ok(plan)
+    }
+
+    // Reuse the input generated for run verification. Do not keep its
+    // bytes or decoded streams beyond this group.
+    pub fn append(
+        &mut self,
+        cfg: &Config,
+        group: Group,
+        input: &Input,
+        bytes: &[u8],
+    ) -> Result<String> {
+        validate_input(group, input, cfg.requests_per_worker)?;
+        let input_hash = digest(bytes);
+        self.estimated_bytes += bytes.len() as u64;
+        self.inputs
+            .insert(group.file().display().to_string(), input_hash.clone());
+        let request_bytes = match cfg.modes[0] {
+            Mode::Throughput => 256,
+            Mode::Latency => 384,
+            Mode::Diagnostic => 512,
+        };
+        for limit in group.limits(cfg) {
+            for (_, backend) in group.order(cfg) {
+                self.rows.push(group.id(limit, backend));
+                self.estimated_bytes +=
+                    (1 << 18) + request_bytes * (group.workers * cfg.requests_per_worker) as u64;
+            }
+        }
+        Ok(input_hash)
+    }
+
+    // Missing or repeated IDs have their own failures. Compare the two
+    // sequences after dropping those IDs on both sides, so a single gap
+    // cannot invalidate the remainder of the suite.
+    pub fn misplaced(&self, actual: &[String]) -> Result<BTreeSet<String>> {
+        let mut counts = BTreeMap::new();
+        for id in actual {
+            *counts.entry(id).or_insert(0_usize) += 1;
+        }
+        let once = |id: &&String| counts.get(*id) == Some(&1);
+        let planned = self.rows.iter().filter(once);
+        let observed = actual.iter().filter(once);
+        let mut errors = BTreeSet::new();
+        for (expected, found) in planned.zip(observed) {
+            if expected != found {
+                errors.insert(expected.clone());
+                errors.insert(found.clone());
+            }
+        }
+        ensure!(
+            self.rows
+                .iter()
+                .filter(|id| counts.contains_key(id))
+                .count()
+                == counts.len(),
+            "unexpected run IDs"
+        );
+        Ok(errors)
+    }
+}
+
+fn validate_input(group: Group, input: &Input, count: usize) -> Result<()> {
+    use Workload::*;
+    ensure!(
+        input.initial.len() == N && input.streams.len() == group.workers,
+        "input dimensions"
+    );
+    let initial = if matches!(group.workload, PrivateInc | HotInc) {
+        0
+    } else {
+        BALANCE
+    };
+    ensure!(
+        input.initial.iter().all(|&v| v == initial),
+        "invalid initial values"
+    );
+    for (worker, stream) in input.streams.iter().enumerate() {
+        ensure!(
+            stream.worker == worker && stream.requests.len() == count,
+            "invalid stream"
+        );
+        let mut updates = 0;
+        for (i, op) in stream.requests.iter().enumerate() {
+            let valid = match (group.workload, *op) {
+                (PrivateInc, Operation::Increment(slot)) => slot == worker * STRIDE && slot < N,
+                (HotInc, Operation::Increment(slot)) => slot == 0,
+                (Read8 | Mixed, Operation::Read8(slots)) => {
+                    slots.iter().enumerate().all(|(j, &slot)| {
+                        slot < N
+                            && !slots[..j].contains(&slot)
+                            && (group.workload != Mixed || slot / 8 == slots[0] / 8)
+                    })
+                }
+                (Transfer | Mixed, Operation::Transfer(a, b, 1)) => {
+                    updates += 1;
+                    a < N && b < N && a != b && (group.workload != Mixed || a / 8 == b / 8)
+                }
+                _ => false,
+            };
+            ensure!(valid, "invalid input for worker {worker} at {i}");
+            if group.workload == Mixed && i % 10 == 9 {
+                ensure!(updates == 1, "invalid mixed update frequency");
+                updates = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Mode::*;
+
+    fn full() -> Config {
+        toml::from_str(include_str!("../../../bench/full.toml")).unwrap()
+    }
+
+    #[test]
+    fn all_six_orders_twice_and_opposite_attempt_order_at_each_parallelism() {
+        for (cores, parallelism) in [
+            (1, vec![1]),
+            (7, vec![1, 2, 4, 7]),
+            (32, vec![1, 2, 4, 8, 16, 32]),
+            (39, vec![1, 2, 4, 8, 16, 32]),
+        ] {
+            for mode in [Throughput, Latency, Diagnostic] {
+                let mut cfg = full().resolve(mode, cores).unwrap();
+                let expected = if mode == Diagnostic && cores > 1 {
+                    vec![1, cores.min(32)]
+                } else {
+                    parallelism.clone()
+                };
+                assert_eq!(cfg.workers, expected);
+                assert_eq!(cfg.requests_per_worker, 100_000);
+                // Exercise every schedule entry with smaller input buffers.
+                cfg.requests_per_worker = 10;
+                let plan = Schedule::generate(&cfg).unwrap();
+                assert_eq!(plan.rows.len(), 360 * expected.len());
+                assert_eq!(plan.inputs.len(), 60 * expected.len());
+                assert_eq!(
+                    plan.rows.iter().collect::<BTreeSet<_>>().len(),
+                    plan.rows.len()
+                );
+                for block in plan.rows.chunks(72) {
+                    let mut orders = BTreeMap::<_, Vec<_>>::new();
+                    for (i, pair) in block.chunks(6).enumerate() {
+                        let order = |rows: &[String], limit| {
+                            rows.iter()
+                                .map(|id| {
+                                    let (_, backend) =
+                                        id.rsplit_once(&format!("-{}-{limit}-", i + 1)).unwrap();
+                                    backend.to_owned()
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        let limits = if i < 6 { [1, 8] } else { [8, 1] };
+                        let a = order(&pair[..3], limits[0]);
+                        let b = order(&pair[3..], limits[1]);
+                        assert_eq!(a, b);
+                        assert_eq!(
+                            a.iter().collect::<BTreeSet<_>>(),
+                            cfg.backends.iter().collect()
+                        );
+                        orders.entry(a).or_default().push(limits);
+                    }
+                    assert_eq!(orders.len(), 6);
+                    assert!(orders.values().all(|v| *v == [[1, 8], [8, 1]]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_full_axes_and_bad_input_are_rejected() {
+        assert!(full().resolve(Throughput, 0).is_err());
+        for bad in [
+            |c: &mut Config| c.modes.truncate(1),
+            |c: &mut Config| c.workers.push(1),
+            |c: &mut Config| c.seeds.swap(0, 1),
+            |c: &mut Config| c.instruction_budget = 255,
+            |c: &mut Config| c.read_cap = 17,
+            |c: &mut Config| c.requests_per_worker = 10,
+            |c: &mut Config| c.max_attempts = vec![8, 1],
+        ] {
+            let mut config = full();
+            bad(&mut config);
+            assert!(config.resolve(Throughput, 1).is_err());
+        }
+        let group = Group {
+            workload: Workload::Mixed,
+            workers: 2,
+            seed: 9,
+            rotation: 0,
+        };
+        let mut input = group.generate(10);
+        input.initial[15] = 0;
+        assert!(validate_input(group, &input, 10).is_err());
+        input.initial[15] = BALANCE;
+        input.streams[1].requests[6] = Operation::Transfer(0, 8, 1);
+        assert!(validate_input(group, &input, 10).is_err());
+    }
+}

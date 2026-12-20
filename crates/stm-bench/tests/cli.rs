@@ -574,3 +574,213 @@ fn worker_files_are_bound_to_the_exact_bytes_and_trial_even_for_the_same_backend
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn preflight_replays_one_plan_and_checks_physical_jsonl_order_across_limits() {
+    let dir = directory("preflight");
+    let cfg = compact(SMOKE).replace(
+        "[\"throughput\"]",
+        "[\"throughput\", \"latency\", \"diagnostic\"]",
+    );
+    fs::write(dir.join("test.toml"), &cfg).unwrap();
+    for mode in ["throughput", "latency", "diagnostic"] {
+        invoke(
+            &dir,
+            &[
+                "plan",
+                "--mode",
+                mode,
+                "--config",
+                "test.toml",
+                "--out",
+                mode,
+            ],
+            true,
+        );
+        invoke(&dir, &["verify-plan", mode], true);
+        assert!(!dir.join(mode).join("runs.jsonl").exists());
+    }
+    let path = dir.join("throughput/manifest.json");
+    let bytes = fs::read(&path).unwrap();
+    let mut plan: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(plan["mode"], "throughput");
+    assert_eq!(plan["schema_version"], 2);
+    assert_eq!(plan["source_sha256"], digest(&cfg));
+    assert_eq!(
+        plan["build"]["binary_sha256"],
+        digest(fs::read(BIN).unwrap())
+    );
+    assert_eq!(plan["schedule"]["inputs"].as_object().unwrap().len(), 10);
+    let run = ["run", "--plan", "throughput", "--out", "test"];
+    plan["schedule"]["rows"].as_array_mut().unwrap().swap(0, 1);
+    fs::write(&path, plan.to_string()).unwrap();
+    assert!(invoke(&dir, &run, false).contains("changed schedule"));
+    fs::write(&path, bytes).unwrap();
+    let config = dir.join("throughput/config.toml");
+    fs::write(&config, cfg.replace(", \"latency\"", "")).unwrap();
+    assert!(invoke(&dir, &run, false).contains("changed configuration"));
+    fs::write(&config, cfg).unwrap();
+    invoke(&dir, &run, true);
+    let verify = ["verify", "test"];
+    invoke(&dir, &verify, true);
+    let out = dir.join("test");
+    let path = out.join("runs.jsonl");
+    let raw = fs::read_to_string(&path).unwrap();
+    let mut rows = raw.lines().collect::<Vec<_>>();
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap();
+    let actual = rows
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["run_id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(manifest["schedule"]["rows"].as_array().unwrap(), &actual);
+    assert_eq!(actual.len(), 60);
+    let manifest_path = out.join("manifest.json");
+    for field in ["inputs", "estimated_bytes"] {
+        let mut bad = manifest.clone();
+        if field == "inputs" {
+            bad["schedule"]["inputs"]["inputs/read8-1-11.json"] = json!("wrong");
+        } else {
+            bad["schedule"]["estimated_bytes"] = json!(0);
+        }
+        fs::write(&manifest_path, bad.to_string()).unwrap();
+        for cmd in ["verify", "summarize"] {
+            assert!(invoke(&dir, &[cmd, "test"], false).contains("changed schedule"));
+        }
+        assert!(!out.join("summary.csv").exists());
+    }
+    fs::write(manifest_path, manifest.to_string()).unwrap();
+    // Exchange two complete batches and leave all per-row run_order fields intact.
+    rows[..6].rotate_left(3);
+    rows.remove(6);
+    rows.push(rows[8]);
+    fs::write(&path, rows.join("\n")).unwrap();
+    let errors = invoke(&dir, &verify, false);
+    assert_eq!(errors.matches("JSONL order mismatch").count(), 6);
+    assert_eq!(errors.matches("missing row").count(), 1);
+    assert_eq!(errors.matches("duplicate rows").count(), 1);
+    invoke(&dir, &["summarize", "test"], true);
+    let report = fs::read_to_string(out.join("report.md")).unwrap();
+    assert!(
+        report.contains("48 included rows. 4 excluded seed groups"),
+        "{report}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn explicit_placement_uses_physical_cores_outside_a_control_only_launcher_mask() {
+    use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
+    let dir = directory("placement");
+    fs::write(dir.join("test.toml"), compact(SMOKE)).unwrap();
+    let allowed = sched_getaffinity(None).unwrap();
+    let mut cores = std::collections::BTreeSet::new();
+    let mut ids = (0..CpuSet::MAX_CPU).filter(|&id| {
+        allowed.is_set(id)
+            && cores.insert(
+                fs::read_to_string(format!(
+                    "/sys/devices/system/cpu/cpu{id}/topology/thread_siblings_list"
+                ))
+                .unwrap(),
+            )
+    });
+    let control = ids.next().unwrap();
+    let control_str = control.to_string();
+    let plan = |worker: &str, success| {
+        invoke(
+            &dir,
+            &[
+                "plan",
+                "--config",
+                "test.toml",
+                "--out",
+                "plan",
+                "--control-cpu",
+                &control_str,
+                "--worker-cpus",
+                worker,
+            ],
+            success,
+        )
+    };
+    assert!(plan(&control_str, false).contains("duplicate CPU"));
+    plan(&usize::MAX.to_string(), false);
+    if let Some(worker) = ids.next() {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let mut mask = CpuSet::new();
+                    mask.set(control);
+                    sched_setaffinity(None, &mask).unwrap();
+                    plan(&worker.to_string(), true);
+                    invoke(&dir, &["run", "--plan", "plan", "--out", "test"], true);
+                })
+                .join()
+                .unwrap()
+        });
+        invoke(&dir, &["verify", "test"], true);
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(dir.join("test/manifest.json")).unwrap()).unwrap();
+        let env = &manifest["environment"];
+        assert_eq!(env["initial_affinity"], json!([control]));
+        assert_eq!(env["control"]["id"], control);
+        assert_eq!(env["cpus"][0]["id"], worker);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn planned_execution_rechecks_adjacent_receipt_but_archive_readers_do_not() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = directory("receipt");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let bin = dir.join("stm-bench");
+    fs::copy(BIN, &bin).unwrap();
+    let sha = digest(fs::read(&bin).unwrap());
+    let receipt = dir.join(format!("stm-bench.{sha}.g05.json"));
+    fs::write(dir.join("test.toml"), compact(SMOKE)).unwrap();
+    let run = |args: &[&str], valid: bool| {
+        let result = Command::new(&bin)
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        let errors = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.success(), valid, "{args:?}: {errors}");
+        if !valid {
+            assert!(
+                errors.contains("G05") && errors.contains("generate a new plan"),
+                "{errors}"
+            );
+            assert!(!dir.join("rejected").exists());
+        }
+    };
+    run(
+        &["plan", "--config", "test.toml", "--out", "no-audit"],
+        true,
+    );
+    // A synthetic receipt stays isolated from every actual build.
+    let mut fake = json!({
+        "binary_sha256": sha, "result": "pass", "review": "test only", "evidence": "test only",
+        "hashes": {
+            "stm-bench": sha, "artifact.json": sha, "expanded.rs": sha, "link.map": sha,
+            "tree.txt": sha, "disassembly.txt": sha, "symbols.txt": sha
+        }
+    });
+    fs::write(&receipt, fake.to_string()).unwrap();
+    run(&["run", "--plan", "no-audit", "--out", "rejected"], false);
+    run(&["plan", "--config", "test.toml", "--out", "plan"], true);
+    run(&["run", "--plan", "plan", "--out", "test"], true);
+    let reject = ["run", "--plan", "plan", "--out", "rejected"];
+    fake["review"] = json!("replaced");
+    fs::write(&receipt, fake.to_string()).unwrap();
+    run(&reject, false);
+    fs::remove_file(&receipt).unwrap();
+    run(&reject, false);
+    fs::write(&receipt, b"{").unwrap();
+    run(&reject, false);
+    run(&["verify-plan", "plan"], true);
+    run(&["verify", "test"], true);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -58,15 +58,7 @@ pub struct Trial<'a> {
 
 impl Trial<'_> {
     pub fn id(&self) -> String {
-        let g = self.group;
-        format!(
-            "{}-{}-{}-{}-{}",
-            g.workload.name(),
-            g.workers,
-            g.seed,
-            self.limit,
-            self.backend.id
-        )
+        self.group.id(self.limit, self.backend.id)
     }
 
     pub fn check(&self, data: &Measurement) -> Result<()> {
@@ -224,7 +216,7 @@ impl Trial<'_> {
                 .count() as u64;
         }
         Run {
-            schema_version: 1,
+            schema_version: m.schema_version,
             run_id: self.id(),
             environment_id: m.environment_id.clone(),
             backend: self.backend.id.into(),

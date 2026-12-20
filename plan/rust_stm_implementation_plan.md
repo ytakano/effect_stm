@@ -504,8 +504,8 @@ irqbalance による再配置を止め、実際のIRQ割当を確認する。管
 
 1. 再起動後に `lscpu -e=CPU,CORE,SOCKET,NODE,ONLINE`、SMTの有効状態、隔離・tick停止の対象、
    実効cpusetとCPU時間制限を確認する。番号が想定と異なる場合は物理コアとの対応から割当を作り直し、スクリプトと試験を更新する。
-   M6-1では制御スレッドとワーカーのCPUを別々に指定し、各スレッドで固定結果を検査する。
-   起動元の許可CPUを昇順に選ぶ現行の短縮試験だけでは、この配置を確認できない。
+   [実行予定表と明示配置](../bench/README.md#実行予定表と明示配置)の `--control-cpu` と `--worker-cpus` を使い、
+   各スレッドで affinity と現在の CPU が指定に一致することを検査する。
 2. 1・7ワーカーで予備測定し、負荷時の実効周波数、CPU温度、熱による速度低下の有無を調べる。
    3.2 GHz は調査時の上下限を引き継いだ設定値である。実効周波数は別途測り、取得できなければ欠測とする。
    [AMD P-State の制御](https://docs.kernel.org/6.8/admin-guide/pm/amd-pstate.html)と
@@ -844,7 +844,9 @@ backoff = "none"
 `summarize` は不正な組を全方式分まとめて除外し、条件ごとの件数と除外理由を報告する。全 seed を除外した条件も表に残す。
 受入には両設定で欠落・重複・除外が0件、G05 が `pass`、証跡と実行バイナリの SHA-256 が一致することを求める。
 
-**M6で追加する設定と手順**　現行の `stm-bench` は標準5負荷、`R=16`、スループット測定に対応する。以下は追加実装の受入仕様である。
+**M6で追加する設定と手順**　標準5負荷の [full.toml](../bench/full.toml) は `plan --config bench/full.toml --mode MODE --control-cpu CPU --worker-cpus LIST --out DIR` と `verify-plan DIR` で確認する。
+[事前検査と再生](../bench/README.md#実行予定表と明示配置)では元設定、解決したモード・並列度・配置、全入力の SHA-256 と実行 ID の予定順を保存する。
+`run --plan DIR --out NEW` で検査済みの条件を使う。欠落・重複を除く実績の行順も検査する。以下は各設定の受入仕様である。
 
 | 設定ファイル案 | 条件と期待行数 |
 |---|---|

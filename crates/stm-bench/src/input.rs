@@ -10,22 +10,25 @@ pub const N: usize = 1024;
 pub const R: usize = 16;
 pub const W: usize = 8;
 pub const STRIDE: usize = N / 32;
-const BALANCE: u32 = 10_000_000;
+pub const BALANCE: u32 = 10_000_000;
 pub const GENERATOR: &str = "splitmix64-v1, initial state = seed xor (worker << 32); mixed: one random update per ten requests";
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub full: bool,
     pub execution: String,
     pub budget_mode: String,
     pub instruction_budget: u32,
     pub backends: Vec<String>,
     pub workloads: Vec<Workload>,
+    #[serde(default)]
     pub workers: Vec<usize>,
     pub requests_per_worker: usize,
     pub max_attempts: Vec<u32>,
     pub seeds: Vec<u64>,
-    pub modes: Vec<String>,
+    pub modes: Vec<Mode>,
     pub cells: usize,
     pub read_cap: usize,
     pub write_cap: usize,
@@ -77,11 +80,72 @@ fn unique<T: Ord>(items: &[T]) -> bool {
     !items.is_empty() && items.iter().collect::<BTreeSet<_>>().len() == items.len()
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Throughput,
+    Latency,
+    Diagnostic,
+}
+
+impl Mode {
+    pub fn workers(self, available: usize) -> Result<Vec<usize>> {
+        let p = available.min(32);
+        ensure!(p > 0, "no measurement cores");
+        let mut workers = vec![1];
+        if self != Self::Diagnostic {
+            workers.extend([2, 4, 8, 16, 32].into_iter().filter(|&n| n < p));
+        }
+        if p > 1 {
+            workers.push(p);
+        }
+        Ok(workers)
+    }
+}
+
 impl Config {
+    pub fn resolve(mut self, mode: Mode, available: usize) -> Result<Self> {
+        ensure!(
+            unique(&self.modes) && self.modes.contains(&mode),
+            "mode not configured"
+        );
+        if self.full {
+            ensure!(
+                self.workers.is_empty(),
+                "full workers are derived from CPU placement"
+            );
+            self.workers = mode.workers(available)?;
+            ensure!(
+                self.modes == [Mode::Throughput, Mode::Latency, Mode::Diagnostic]
+                    && self.backends == ["global-try", "tl2-bounded", "norec-bounded"]
+                    && self.workloads
+                        == [
+                            Workload::Read8,
+                            Workload::PrivateInc,
+                            Workload::HotInc,
+                            Workload::Transfer,
+                            Workload::Mixed
+                        ]
+                    && self.seeds.iter().copied().eq(1..=12)
+                    && self.max_attempts == [1, 8]
+                    && self.instruction_budget == 256
+                    && self.requests_per_worker == 100_000,
+                "invalid full suite"
+            );
+        }
+        self.modes = vec![mode];
+        self.validate()?;
+        ensure!(
+            self.workers.iter().all(|&n| n <= available),
+            "insufficient distinct physical cores"
+        );
+        Ok(self)
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.execution == "aot" && self.budget_mode == "static" && self.modes == ["throughput"],
-            "expected AOT static throughput"
+            self.execution == "aot" && self.budget_mode == "static" && self.modes.len() == 1,
+            "expected single-mode static AOT"
         );
         ensure!(
             (self.cells, self.read_cap, self.write_cap) == (N, R, W)
@@ -100,6 +164,16 @@ impl Config {
         );
         for backend in &self.backends {
             lookup(backend)?;
+        }
+        for (reads, writes) in [
+            (bank::read8::READ_BOUND, bank::read8::WRITE_BOUND),
+            (bank::increment::READ_BOUND, bank::increment::WRITE_BOUND),
+            (bank::transfer::READ_BOUND, bank::transfer::WRITE_BOUND),
+        ] {
+            ensure!(
+                reads as usize <= self.read_cap && writes as usize <= self.write_cap,
+                "static log bound exceeds configured capacity"
+            );
         }
         for &workload in &self.workloads {
             ensure!(
@@ -180,15 +254,39 @@ impl Group {
         )
         .into()
     }
+    pub fn id(self, limit: u32, backend: &str) -> String {
+        format!(
+            "{}-{}-{}-{limit}-{backend}",
+            self.workload.name(),
+            self.workers,
+            self.seed
+        )
+    }
+
+    pub fn limits(self, config: &Config) -> impl Iterator<Item = u32> + '_ {
+        let reverse = config.full && self.rotation >= 6;
+        let limits = &config.max_attempts;
+        (0..limits.len()).map(move |i| limits[if reverse { limits.len() - 1 - i } else { i }])
+    }
+
     pub fn order(self, config: &Config) -> impl Iterator<Item = (usize, &str)> {
-        config
-            .backends
-            .iter()
-            .cycle()
-            .skip(self.rotation % config.backends.len())
-            .take(config.backends.len())
-            .map(String::as_str)
-            .enumerate()
+        const PERMS: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let n = config.backends.len();
+        (0..n).map(move |i| {
+            let index = if config.full {
+                PERMS[self.rotation % PERMS.len()][i]
+            } else {
+                (self.rotation + i) % n
+            };
+            (i, config.backends[index].as_str())
+        })
     }
 }
 

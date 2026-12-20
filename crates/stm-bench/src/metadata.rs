@@ -1,105 +1,13 @@
 use crate::{
     digest, hash,
-    input::{Config, GENERATOR},
+    input::{Config, GENERATOR, Mode},
+    placement::{Environment, Placement},
+    schedule::Schedule,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-};
+use std::{collections::BTreeMap, fs};
 use stm_workloads::bank;
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Cpu {
-    pub id: usize,
-    package: usize,
-    core: usize,
-    frequency_khz: Option<u64>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Environment {
-    os: String,
-    model: String,
-    policy: String,
-    pub cpus: Vec<Cpu>,
-    pub line_bytes: usize,
-}
-
-#[cfg(target_os = "linux")]
-impl Environment {
-    fn inspect(count: usize) -> Result<Self> {
-        use rustix::thread::{CpuSet, sched_getaffinity};
-        let allowed = sched_getaffinity(None)?;
-        let mut cores = BTreeSet::new();
-        let mut cpus = vec![];
-        let mut line_bytes = 0;
-        for id in (0..CpuSet::MAX_CPU).filter(|&i| allowed.is_set(i)) {
-            let read = |path: &str| -> Result<usize> {
-                Ok(
-                    fs::read_to_string(format!("/sys/devices/system/cpu/cpu{id}/{path}"))?
-                        .trim()
-                        .parse()?,
-                )
-            };
-            let package = read("topology/physical_package_id")?;
-            let core = read("topology/core_id")?;
-            if cores.insert((package, core)) {
-                let frequency_khz = read("cpufreq/scaling_cur_freq").ok().map(|v| v as u64);
-                cpus.push(Cpu {
-                    id,
-                    package,
-                    core,
-                    frequency_khz,
-                });
-                line_bytes = line_bytes.max(read("cache/index0/coherency_line_size")?);
-                if cpus.len() == count {
-                    break;
-                }
-            }
-        }
-        ensure!(cpus.len() == count, "insufficient distinct physical cores");
-        let os = fs::read_to_string("/proc/version")?.trim().to_string();
-        let model = fs::read_to_string("/proc/cpuinfo")?
-            .lines()
-            .find(|s| s.starts_with("model name"))
-            .unwrap_or("unknown")
-            .to_string();
-        let policy = "ascending allowed CPU, one per physical core, fixed across backends; default OS preemption, interrupts enabled; std::time::Instant; full separate-store warmup".to_owned();
-        Ok(Self {
-            os,
-            model,
-            cpus,
-            line_bytes,
-            policy,
-        })
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub fn pin(cpu: usize) -> Result<usize> {
-    use rustix::thread::{CpuSet, sched_getcpu, sched_setaffinity};
-    let mut set = CpuSet::new();
-    set.set(cpu);
-    sched_setaffinity(None, &set)?;
-    let actual = sched_getcpu();
-    ensure!(actual == cpu, "worker CPU mismatch");
-    Ok(actual)
-}
-
-#[cfg(not(target_os = "linux"))]
-impl Environment {
-    fn inspect(_: usize) -> Result<Self> {
-        anyhow::bail!("measurement requires Linux affinity and cache topology")
-    }
-}
-#[cfg(not(target_os = "linux"))]
-pub fn pin(_: usize) -> Result<usize> {
-    anyhow::bail!("measurement requires Linux affinity")
-}
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +20,17 @@ struct Audit {
 }
 
 impl Audit {
+    fn current(sha: &str) -> Result<Option<Self>> {
+        let path = std::env::current_exe()?.with_file_name(format!("stm-bench.{sha}.g05.json"));
+        if !path.try_exists()? {
+            eprintln!("G05 not reviewed for this binary. Diagnostic run only.");
+            return Ok(None);
+        }
+        let audit: Self = serde_json::from_slice(&fs::read(path)?)?;
+        audit.check(sha)?;
+        Ok(Some(audit))
+    }
+
     fn check(&self, sha: &str) -> Result<()> {
         ensure!(
             self.result == "pass"
@@ -149,7 +68,7 @@ pub struct Build {
     generator_revision: String,
     generator_settings: String,
     input_generator: String,
-    transactions: BTreeMap<String, (u32, String)>,
+    transactions: BTreeMap<String, (u32, String, u32, u32)>,
 }
 
 impl Build {
@@ -164,16 +83,20 @@ impl Build {
         #[cfg(not(target_os = "linux"))]
         let binary_sha256 = digest(fs::read(std::env::current_exe()?)?);
         let conditions = include_str!(concat!(env!("OUT_DIR"), "/build.txt")).to_owned();
+        macro_rules! transaction {
+            ($name:ident) => {{
+                use bank::$name::{K, PROGRAM_HASH, READ_BOUND, WRITE_BOUND};
+                (
+                    stringify!($name).to_owned(),
+                    (K, format!("{PROGRAM_HASH:016x}"), READ_BOUND, WRITE_BOUND),
+                )
+            }};
+        }
         let transactions = [
-            ("read8", bank::read8::K, bank::read8::PROGRAM_HASH),
-            (
-                "increment",
-                bank::increment::K,
-                bank::increment::PROGRAM_HASH,
-            ),
-            ("transfer", bank::transfer::K, bank::transfer::PROGRAM_HASH),
+            transaction!(read8),
+            transaction!(increment),
+            transaction!(transfer),
         ]
-        .map(|(name, k, p)| (name.to_owned(), (k, format!("{p:016x}"))))
         .into();
         Ok(Self {
             binary_sha256,
@@ -215,6 +138,9 @@ fn generator_revision_includes_nested_pool_codegen() {
 pub struct Manifest {
     pub schema_version: u32,
     pub config: Config,
+    source_sha256: String,
+    pub mode: Mode,
+    pub schedule: Schedule,
     pub environment: Environment,
     pub build: Build,
     pub environment_id: String,
@@ -223,23 +149,25 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    pub fn new(config: Config) -> Result<Self> {
-        let environment = Environment::inspect(*config.workers.iter().max().unwrap())?;
+    pub fn new(source: &str, mode: Mode, placement: Option<Placement>) -> Result<Self> {
+        let source_sha256 = digest(source);
+        let source: Config = toml::from_str(source)?;
+        ensure!(
+            !source.full || placement.is_some(),
+            "full suite requires explicit control and worker CPUs"
+        );
+        let count = source.workers.iter().copied().max().unwrap_or_default();
+        let environment = Environment::inspect(placement, count)?;
+        let config = source.resolve(mode, environment.cpus.len())?;
         let build = Build::inspect()?;
-        let receipt = std::env::current_exe()?
-            .with_file_name(format!("stm-bench.{}.g05.json", build.binary_sha256));
-        let g05 = if receipt.try_exists()? {
-            let audit: Audit = serde_json::from_slice(&fs::read(receipt)?)?;
-            audit.check(&build.binary_sha256)?;
-            Some(audit)
-        } else {
-            eprintln!("G05 not reviewed for this binary. Diagnostic run only.");
-            None
-        };
+        let g05 = Audit::current(&build.binary_sha256)?;
         let environment_id = hash(&environment)?;
         let build_id = hash(&(&build, &g05))?;
         Ok(Self {
-            schema_version: 1,
+            schema_version: 2,
+            source_sha256,
+            mode,
+            schedule: Schedule::generate(&config)?,
             config,
             environment,
             build,
@@ -257,10 +185,32 @@ impl Manifest {
         }
     }
 
-    pub fn verify(&self) -> Result<()> {
-        self.config.validate()?;
+    pub fn refresh_for_run(&mut self) -> Result<()> {
+        self.check_schedule(Schedule::generate(&self.config)?)?;
+        let current = Audit::current(&self.build.binary_sha256)
+            .context("invalid G05 receipt, check approval and generate a new plan")?;
         ensure!(
-            self.schema_version == 1
+            current == self.g05,
+            "G05 receipt changed, generate a new plan"
+        );
+        self.environment.refresh()?;
+        self.environment_id = hash(&self.environment)?;
+        Ok(())
+    }
+
+    pub fn verify_metadata(&self, source: &str) -> Result<()> {
+        ensure!(
+            self.source_sha256 == digest(source),
+            "changed configuration"
+        );
+        let source: Config = toml::from_str(source)?;
+        let resolved = source.resolve(self.mode, self.environment.cpus.len())?;
+        ensure!(
+            hash(&resolved)? == hash(&self.config)?,
+            "changed configuration"
+        );
+        ensure!(
+            self.schema_version == 2
                 && self.build == Build::inspect()?
                 && self.build_id == hash(&(&self.build, &self.g05))?,
             "inconsistent build, generator or audit"
@@ -268,20 +218,18 @@ impl Manifest {
         if let Some(audit) = &self.g05 {
             audit.check(&self.build.binary_sha256)?;
         }
-        let env = &self.environment;
-        let count = *self.config.workers.iter().max().unwrap();
+        self.environment.check(self.config.full)?;
         ensure!(
-            env.cpus.len() == count
-                && env
-                    .cpus
-                    .iter()
-                    .map(|cpu| (cpu.package, cpu.core))
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    == count
-                && env.cpus.windows(2).all(|p| p[0].id < p[1].id)
-                && self.environment_id == hash(env)?,
+            self.environment_id == hash(&self.environment)?,
             "inconsistent environment"
+        );
+        Ok(())
+    }
+
+    pub fn check_schedule(&self, regenerated: Schedule) -> Result<()> {
+        ensure!(
+            self.schedule == regenerated,
+            "changed schedule or planned inputs"
         );
         Ok(())
     }
