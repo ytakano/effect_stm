@@ -1,4 +1,4 @@
-//! D4. Each generated request and every ownership transition is checked
+//! D4 and RB5. Each generated request and every ownership transition is checked
 //! against two ordinary stacks and a reconstruction of the full store.
 #![forbid(unsafe_code)]
 #[path = "seglist/model.rs"]
@@ -7,10 +7,10 @@ mod model;
 mod run;
 use model::*;
 use run::{call, snapshot};
-use stm::{ConflictReason, Error, Policy, PoolOwner, SegmentedError};
-use stm_backends::{GlobalLock, Norec, Tl2};
+use stm::{ConflictReason, Counters, Error, Policy, PoolOwner, SegmentedError};
+use stm_backends::{GlobalLock, Norec, NorecWithCounters, Tl2, Tl2WithCounters};
 use stm_host::{CancelCause, GrowthError, Manager};
-use stm_spi::{Attempt, SegmentedBackend, SegmentedStore};
+use stm_spi::{Attempt, SegmentedBackend, SegmentedRebase, SegmentedStore};
 
 fn policy() -> Policy {
     Policy::max_attempts(2).unwrap()
@@ -69,11 +69,12 @@ fn expansion<B: SegmentedBackend>(db: &Db<B>, model: &mut State, err: SegmentedE
     }
 }
 
-fn sequential<B: SegmentedBackend>() {
+fn sequential<B: SegmentedBackend>(after: impl Fn(&mut Db<B>)) -> Vec<Option<Counters>> {
+    let mut totals = Vec::new();
     for seed in 0u32..100 {
         let mut rng = seed + 1;
         let mut model = State::new::<B>();
-        let db = Db::<B>::try_new([0; 13], 1, model.budget).unwrap();
+        let mut db = Db::<B>::try_new([0; 13], 1, model.budget).unwrap();
         let mut cx = Context::new();
         check(&db, &model, seed, 0);
         for i in 0..1000 {
@@ -114,22 +115,59 @@ fn sequential<B: SegmentedBackend>() {
                 B::ID
             );
             check(&db, &model, seed, i);
+            // Preserve the actual shortage across maintenance before using
+            // it to reserve. The ordinary operation is resubmitted at i=2.
+            after(&mut db);
             if i == 1 {
-                expansion(&db, &mut model, expected.unwrap_err(), seed)
+                expansion(&db, &mut model, r.result.unwrap_err(), seed)
             }
         }
+        totals.push(cx.take_counters());
         let (fixed, cells) = db.into_values().unwrap();
         let state = model.image();
         assert_eq!(&fixed, &state[..13]);
         assert_eq!(cells.collect::<Vec<_>>(), state[13..]);
     }
+    totals
 }
 
 #[test]
 fn independent_model() {
-    sequential::<GlobalLock>();
-    sequential::<Tl2>();
-    sequential::<Norec>();
+    sequential::<GlobalLock>(|_| {});
+    sequential::<Tl2>(|_| {});
+    sequential::<Norec>(|_| {});
+}
+
+#[test]
+fn independent_model_with_repeated_maintenance() {
+    fn maintained<B: SegmentedRebase>(diagnostics: bool) {
+        let totals = sequential::<B>(|db| {
+            let owner = db.owner_id();
+            let before = snapshot(db);
+            db.rebase().unwrap();
+            assert!(db.resume_growth().unwrap().is_none());
+            assert_eq!(db.owner_id(), owner);
+            assert_eq!(snapshot(db), before);
+        });
+        if diagnostics {
+            // Compare all three cumulative measurements to the same seed
+            // without maintenance, using a single Context for each sequence.
+            assert_eq!(totals, sequential::<B>(|_| {}));
+            for c in totals {
+                let c = c.unwrap();
+                assert!(c.cas_attempts.unwrap() > 0);
+                assert!(c.scanned_entries.unwrap() > 0);
+                assert!(c.validations.is_some());
+            }
+        } else {
+            assert!(totals.iter().all(Option::is_none));
+        }
+    }
+
+    maintained::<Tl2>(false);
+    maintained::<Tl2WithCounters>(true);
+    maintained::<Norec>(false);
+    maintained::<NorecWithCounters>(true);
 }
 
 fn native<B: SegmentedBackend>() {
@@ -236,9 +274,7 @@ fn pair_log_limits_and_reuse() {
 
 #[test]
 fn parked_publication_and_cross_segment_links_survive_rebase() {
-    use stm_backends::{NorecWithCounters, Tl2WithCounters};
     use stm_host::Resumed;
-    use stm_spi::SegmentedRebase;
 
     fn check_request<B: SegmentedRebase>(
         db: &Db<B>,
@@ -284,7 +320,9 @@ fn parked_publication_and_cross_segment_links_survive_rebase() {
         r.result.unwrap();
         state.publish();
         check_request(&db, &mut state, &mut cx, push).unwrap();
-        let old_head = snapshot(&db)[0];
+        let original = snapshot(&db);
+        let (old_head, old_link) = (original[0], original[20]);
+        assert_eq!((old_head, old_link), (6, 5));
         for n in 0..3 {
             let pair = |abort| Op::Replace(record(30 + n), record(70 - n), abort);
             db.rebase().unwrap();
@@ -296,36 +334,43 @@ fn parked_publication_and_cross_segment_links_survive_rebase() {
             check_request(&db, &mut state, &mut cx, pair(false)).unwrap();
             db.rebase().unwrap();
             check(&db, &state, 0, n);
+            let saved = snapshot(&db);
+            assert_eq!((saved[0], saved[20]), (old_head, old_link));
             assert_eq!(
                 check_request(&db, &mut state, &mut cx, Op::Sum(false)),
                 Ok(Value::Word(100))
             );
         }
-        check_request(&db, &mut state, &mut cx, Op::Pop).unwrap();
-        db.rebase().unwrap();
-        check_request(&db, &mut state, &mut cx, push).unwrap();
-        assert_ne!(old_head, snapshot(&db)[0]);
-
-        // Only this fixture may reintroduce an old, well-formed reference.
-        // The second node now has a higher generation. Rebase cannot make
-        // the old reference valid again or clear generation exhaustion.
-        let mut seed = B::scratch::<0, 1>();
-        let mut tx = db.begin(&mut seed).unwrap();
-        tx.write(0, old_head).unwrap();
-        tx.commit().unwrap();
-        let stale = snapshot(&db);
         for _ in 0..2 {
-            db.rebase().unwrap();
-            let r = call(&db, &mut cx, Op::Pop, policy());
-            assert_eq!(
-                (r.result, r.attempts, r.conflicts),
-                (Err(SegmentedError::Stm(Error::InvalidRef)), 1, 0)
-            );
-            assert_eq!(snapshot(&db), stale);
+            check_request(&db, &mut state, &mut cx, Op::Pop).unwrap();
         }
-        let mut tx = db.begin(&mut seed).unwrap();
-        tx.write(0, state.image()[0]).unwrap();
-        tx.commit().unwrap();
+        db.rebase().unwrap();
+        check_request(&db, &mut state, &mut cx, Op::Push(record(40))).unwrap();
+        check_request(&db, &mut state, &mut cx, push).unwrap();
+        assert_eq!((state.image()[0], state.image()[20]), (10, 9));
+
+        // Both node numbers have been reused. Reintroduce an old root
+        // and an old internal link separately using the trusted SPI.
+        let mut seed = B::scratch::<0, 1>();
+        for (slot, reference, op) in [(0, old_head, Op::Pop), (20, old_link, Op::Sum(false))] {
+            let mut tx = db.begin(&mut seed).unwrap();
+            tx.write(slot, reference).unwrap();
+            tx.commit().unwrap();
+            let stale = snapshot(&db);
+            for _ in 0..2 {
+                db.rebase().unwrap();
+                let r = call(&db, &mut cx, op, policy());
+                assert_eq!(
+                    (r.result, r.attempts, r.conflicts),
+                    (Err(SegmentedError::Stm(Error::InvalidRef)), 1, 0)
+                );
+                assert_eq!(snapshot(&db), stale);
+            }
+            let mut tx = db.begin(&mut seed).unwrap();
+            tx.write(slot, state.image()[slot]).unwrap();
+            tx.commit().unwrap();
+            check_request(&db, &mut state, &mut cx, Op::Sum(false)).unwrap();
+        }
         check_request(&db, &mut state, &mut cx, Op::Pop).unwrap();
         let mut tx = db.begin(&mut seed).unwrap();
         tx.write(17, (u32::MAX >> 2) << 1).unwrap();

@@ -6,13 +6,16 @@
 ストアをまたいで共有するワーカー ID の再発行は対象外とする。
 
 [区画追加の D4](segmented_pool.md#5-実装順とマージ条件) 完了後、まず32ビットの `SeqCst` 版で
-RB1〜RB5 を実装・検証する。続く[版幅切替の VW1〜VW4](version_width.md) で選択可能にする64ビット版にも
+RB1〜RB5 を実装・検証した。区画版の拡張後、[版幅切替の VW1〜VW4](version_width.md) で選択可能にする64ビット版にも
 同じ保守契約を適用し、両段階の完了後に [WM1](rust_stm_implementation_plan.md#メモリ順序の検証と最適化) へ進む。
 RB1 の[固定長 TL2 と保守 API](../crates/stm-backends/README.md#固定長-tl2-の排他保守)、
 RB2 の[固定長 NOrec](../crates/stm-backends/README.md#固定長-norec-の排他保守)と[両方式の区画版](../crates/stm-host/README.md#区画版の排他保守と再開)、
 RB3 の[固定長 Multiverse](../crates/stm-backends/README.md#multiverse-の排他保守)と[固定長 2PLSF](../crates/stm-backends/README.md#2plsf-の排他保守)、
 RB4 の[固定長 DCTL・DCOTL](../crates/stm-backends/README.md#固定長-dctldcotl-の排他保守)が完了した。
-RB5 の横断検証は未完了。以下の例は32ビット版の数値を使う。64ビット版でも方式別の上限を読み替えて全受入条件を検査する。
+RB5 では[固定長6方式の横断検査](../crates/stm-backends/README.md#固定長の排他保守を横断して検査する)と
+[区画版の保守前後の履歴検査](../crates/stm-conformance/README.md#区画版の保守を挟んだ検査)を完了した。
+[利用手順と費用の測定例](../docs/rebase.md)では停止・合流、保守、再開を分けて扱う。
+以下の例は32ビット版の数値を使う。64ビット版でも方式別の上限を読み替えて全受入条件を検査する。
 
 ## 1. 排他保守の契約
 
@@ -25,7 +28,7 @@ RB5 の横断検証は未完了。以下の例は32ビット版の数値を使�
    旧試行が再開しないため、リセット前後で同じ版番号を使っても古い読取を検証に使う試行はない。
    同じ `Context` を再利用できる。ログは次の `begin` で空にし、診断の累積値は `take_counters` まで保つ。
 
-**API 案**　[stm-spi](../crates/stm-spi/src/lib.rs) に任意実装の拡張トレイト
+**保守 API**　[stm-spi](../crates/stm-spi/src/lib.rs) に任意実装の拡張トレイト
 `Rebase: Backend` と保守専用エラーを追加する。固定長版は
 `fn rebase<const N: usize>(store: &mut Self::Store<N>) -> Result<(), RebaseError>` とし、
 [生成する](../crates/stm-compiler/src/generate.rs) `Stm<B, N, P>` は対応する `B` に限り
@@ -111,7 +114,7 @@ TL2 は固定部と公開済み全区画の全ロック語、ストア共通の�
 | [x] RB2　NOrec・両方式の区画版 | NOrec の再検証後の上限検査も試す。2区画以上をまたぐ更新と中止、予約・公開・取消しそれぞれの枯渇を再現。保守後に正しい権利で一度だけ処理を完了し、未公開領域の観測、リーク、二重解放、予算の過不足がない |
 | [x] RB3　Multiverse・2PLSF | 旧版2枠を使って読者が退出した後、同じ版番号でも古い値が復活しない。優先順位発行で枯渇させ、解放後に保守すると順位1から再び調停できる |
 | [x] RB4　DCTL・DCOTL | 時計飽和と共有 ID 枯渇を別々に再現。複数ストアで作業領域を移しても他ストアの書き手と ID が保持され、同一版の書き手交代・未読上書き・自己ロック下の検証が正しい |
-| [ ] RB5　横断検証・費用・文書 | 下記の検査に合格し、利用例、対応表、制約、理論上限と実測を記録。保守前の終了と再共有後の開始の同期を WM1 に引き継ぐ |
+| [x] RB5　横断検証・費用・文書 | 下記の検査に合格し、利用例、対応表、制約、理論上限と実測を記録。保守前の終了と再共有後の開始の同期を WM1 に引き継ぐ |
 
 保守対象の6方式で試験用の小さい上限と実際の上限付近を使い、最後の発行、次の発行の拒否、読取専用試行、
 保守、再更新を複数周期で検査する。初期状態、上限前、連続保守、空ストア、検査失敗も含める。
@@ -134,4 +137,6 @@ G05 と短縮試験の120・280・96行を確認する。
    実装 PR を既定ブランチへ提出する。`Closes #7` を記載し、レビューと必要な CI の確認後にマージする。
 3. マージ後に [Issue #7](https://github.com/ytakano/effect_stm/issues/7) のクローズを確認する。
    開いたままならマージ済み PR と検証結果を示して閉じる。PR と Issue の両方に、32ビット版の保守が完了し、
-   64ビット版は次のブランチで実装することを記す。続く VW1〜VW4 で両幅の保守を検証してから WM1〜WM2 に進む。
+   64ビット版は版幅選択の専用ブランチで実装することを記す。
+4. 版幅選択に入る前に、[区画版の7方式対応](https://github.com/ytakano/effect_stm/issues/9)、[空き管理の拡張と縮小](https://github.com/ytakano/effect_stm/issues/10)、[区画表のスナップショット](https://github.com/ytakano/effect_stm/issues/11)を順に統合する。
+   その後、VW1〜VW4 で両幅の保守を検証してから WM1〜WM2 に進む。

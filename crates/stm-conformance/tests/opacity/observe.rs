@@ -166,3 +166,17 @@ impl<T: Attempt> Attempt for Tx<T> {
         emit(Event::Aborted);
     }
 }
+
+/// Record one unscheduled request on the current thread, with no other
+/// worker admitted. The ordinary observer flushes at its terminal response.
+#[cfg(feature = "model")]
+pub(super) fn capture<T>(request: impl FnOnce() -> T) -> (T, Vec<Event>) {
+    let (gate, mut port) = Gate::new();
+    port.limit = usize::MAX;
+    assert!(PORT.replace(Some(port)).is_none());
+    let result = request();
+    assert!(PORT.take().unwrap().pending.is_empty());
+    let events = gate.events.try_recv().unwrap();
+    assert!(gate.events.try_recv().is_err());
+    (result, events)
+}

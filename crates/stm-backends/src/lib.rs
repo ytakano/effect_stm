@@ -74,6 +74,14 @@ pub use two_plsf::{TwoPlsf, TwoPlsfWithCounters};
 ))]
 pub mod model {
     pub use super::atomic::{Observer, Step};
+    /// Preserve the selected diagnostics while changing only test instrumentation.
+    /// A fresh near-boundary store has room for two real counter advances
+    /// (use the default observer limit). No live clock can be reseeded.
+    pub trait FixedFixture: stm_spi::Rebase {
+        type Instrumented<H: Observer>: FixedFixture;
+        fn near_boundary<const N: usize>(initial: [u32; N]) -> Self::Store<N>;
+    }
+
     /// Fresh boundary fixtures and read-only snapshots of quiescent
     /// storage. Each cell is (value, lock). NOrec has no locks and
     /// reports zero in that position. No live counter can be seeded.

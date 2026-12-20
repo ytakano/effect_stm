@@ -221,6 +221,19 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> Backend for Bounded<H, 
     }
 }
 
+#[cfg(feature = "test-hooks")]
+impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> crate::model::FixedFixture
+    for Bounded<H, D, OVERWRITE>
+{
+    type Instrumented<T: Observer> = Bounded<T, D, OVERWRITE>;
+
+    fn near_boundary<const N: usize>(initial: [u32; N]) -> Store<N> {
+        let store = Self::init(initial);
+        atomic::reset(&store.clock, u32::MAX - 2);
+        store
+    }
+}
+
 impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> Rebase for Bounded<H, D, OVERWRITE> {
     fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
         for cell in &store.cells {

@@ -1,11 +1,20 @@
-//! Exercise generated calls, including the real TL2 and NOrec limits and retry policy.
+//! Generated calls at short and real counter limits, before and after maintenance.
 #![forbid(unsafe_code)]
 
 use stm::{
     Attempt, Backend, ConflictReason, Counters, Error, Fault, Policy, Rebase, RebaseError, Report,
 };
-use stm_backends::{Norec, NorecWithCounters, Tl2, Tl2WithCounters, model::SegmentFixture};
-use stm_workloads::chains;
+use stm_backends::{
+    Dcotl, DcotlWithCounters, Dctl, DctlWithCounters, GlobalLock, Multiverse,
+    MultiverseWithCounters, Norec, NorecWithCounters, Tl2, Tl2WithCounters, TwoPlsf,
+    TwoPlsfWithCounters, model::FixedFixture,
+};
+use stm_workloads::{bank, chains};
+
+#[path = "rebase/cycles.rs"]
+mod cycles;
+#[path = "support/fixture.rs"]
+mod fixture;
 
 stm::stm_module! {
     pub mod pair {
@@ -21,38 +30,41 @@ stm::stm_module! {
 // Start two updates below saturation. TL2 sees the source change and
 // aborts after taking the last version. NOrec sees two unrelated updates
 // and revalidates successfully before detecting exhaustion.
-type NearLimit = Boundary<Tl2WithCounters, 0, 1>;
-type NearSequence = Boundary<NorecWithCounters, 2, 2>;
+type NearLimit = Boundary<Tl2WithCounters, true>;
+type NearSequence = Boundary<NorecWithCounters, true>;
 
-struct Boundary<B, const SLOT: usize, const UPDATES: u32>(std::marker::PhantomData<B>);
-
-struct Tx<
-    'a,
-    B: Backend,
-    const N: usize,
-    const R: usize,
-    const W: usize,
-    const SLOT: usize,
-    const UPDATES: u32,
-> {
-    inner: B::Tx<'a, N, R, W>,
-    rival: Option<&'a B::Store<N>>,
+// These are real rival attempts. A writer intervenes once, while a
+// reader blocks each upgrade until the driver disarms it.
+#[derive(Clone, Copy)]
+enum Rival {
+    None,
+    Write { slot: usize, updates: u32 },
+    Reader,
 }
 
-impl<B: SegmentFixture, const SLOT: usize, const UPDATES: u32> Backend
-    for Boundary<B, SLOT, UPDATES>
-{
-    const ID: &'static str = if SLOT == 0 {
-        "tl2-near-limit"
-    } else {
-        "norec-near-limit"
-    };
+thread_local! {
+    static RIVAL: std::cell::Cell<Rival> = const { std::cell::Cell::new(Rival::None) };
+}
+
+struct Boundary<B, const NEAR: bool>(std::marker::PhantomData<B>);
+
+struct Tx<'a, B: Backend, const N: usize, const R: usize, const W: usize> {
+    inner: B::Tx<'a, N, R, W>,
+    store: &'a B::Store<N>,
+}
+
+impl<B: FixedFixture, const NEAR: bool> Backend for Boundary<B, NEAR> {
+    const ID: &'static str = B::ID;
     type Store<const N: usize> = B::Store<N>;
-    type Scratch<const R: usize, const W: usize> = (B::Scratch<R, W>, bool);
-    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, B, N, R, W, SLOT, UPDATES>;
+    type Scratch<const R: usize, const W: usize> = B::Scratch<R, W>;
+    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, B, N, R, W>;
 
     fn init<const N: usize>(initial: [u32; N]) -> B::Store<N> {
-        B::near_limit(initial)
+        if NEAR {
+            B::near_boundary(initial)
+        } else {
+            B::init(initial)
+        }
     }
 
     fn into_values<const N: usize>(store: B::Store<N>) -> [u32; N] {
@@ -60,13 +72,13 @@ impl<B: SegmentFixture, const SLOT: usize, const UPDATES: u32> Backend
     }
 
     fn scratch<const R: usize, const W: usize>() -> Self::Scratch<R, W> {
-        (B::scratch(), true)
+        B::scratch()
     }
 
     fn take_counters<const R: usize, const W: usize>(
         scratch: &mut Self::Scratch<R, W>,
     ) -> Option<Counters> {
-        B::take_counters(&mut scratch.0)
+        B::take_counters(scratch)
     }
 
     fn begin<'a, const N: usize, const R: usize, const W: usize>(
@@ -74,29 +86,19 @@ impl<B: SegmentFixture, const SLOT: usize, const UPDATES: u32> Backend
         scratch: &'a mut Self::Scratch<R, W>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
         Ok(Tx {
-            inner: B::begin(store, &mut scratch.0)?,
-            rival: core::mem::take(&mut scratch.1).then_some(store),
+            inner: B::begin(store, scratch)?,
+            store,
         })
     }
 }
 
-impl<B: SegmentFixture, const SLOT: usize, const UPDATES: u32> Rebase
-    for Boundary<B, SLOT, UPDATES>
-{
+impl<B: FixedFixture, const NEAR: bool> Rebase for Boundary<B, NEAR> {
     fn rebase<const N: usize>(store: &mut B::Store<N>) -> Result<(), RebaseError> {
         B::rebase(store)
     }
 }
 
-impl<
-    B: Backend,
-    const N: usize,
-    const R: usize,
-    const W: usize,
-    const SLOT: usize,
-    const UPDATES: u32,
-> Attempt for Tx<'_, B, N, R, W, SLOT, UPDATES>
-{
+impl<B: Backend, const N: usize, const R: usize, const W: usize> Attempt for Tx<'_, B, N, R, W> {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         self.inner.read(slot)
     }
@@ -106,12 +108,24 @@ impl<
     }
 
     fn commit(self) -> Result<(), Fault> {
-        if let Some(store) = self.rival {
-            let mut cx = B::scratch::<0, 1>();
-            for n in 0..UPDATES {
-                let mut rival = B::begin(store, &mut cx).unwrap();
-                rival.write(SLOT, 30 + n).unwrap();
-                rival.commit().unwrap();
+        match RIVAL.get() {
+            Rival::None => (),
+            Rival::Write { slot, updates } => {
+                RIVAL.set(Rival::None);
+                let mut cx = B::scratch::<0, 1>();
+                for n in 0..updates {
+                    let mut rival = B::begin(self.store, &mut cx).unwrap();
+                    rival.write(slot, 30 + n).unwrap();
+                    rival.commit().unwrap();
+                }
+            }
+            Rival::Reader => {
+                let mut cx = B::scratch::<1, 0>();
+                let mut reader = B::begin(self.store, &mut cx).unwrap();
+                reader.read(0).unwrap();
+                let result = self.inner.commit();
+                reader.commit().unwrap();
+                return result;
             }
         }
         self.inner.commit()
@@ -141,6 +155,10 @@ fn exhausted_request_ends_before_maintenance_and_rebinding() {
                 .unwrap()
                 .run(cx, policy)
         };
+        RIVAL.set(Rival::Write {
+            slot: 0,
+            updates: 1,
+        });
         let result = copy(&db, &mut cx);
         if limit == 1 {
             assert_eq!(
@@ -200,6 +218,10 @@ fn successful_norec_revalidation_exhausts_before_a_second_cas() {
             .unwrap()
             .run(cx, policy)
     };
+    RIVAL.set(Rival::Write {
+        slot: 2,
+        updates: 2,
+    });
     assert_eq!(copy(&db, &mut cx), once(Err(Error::VersionExhausted)));
     for (slot, expected) in [10, 20, 31].into_iter().enumerate() {
         let get = pair::get::bind(&db, db.tvar(slot).unwrap()).unwrap();
@@ -216,6 +238,23 @@ fn successful_norec_revalidation_exhausts_before_a_second_cas() {
     );
     assert_eq!(copy(&db, &mut cx), once(Ok(10)));
     assert_eq!(db.into_values(), [10, 10, 31]);
+}
+
+macro_rules! fixed_backends {
+    ($run:ident) => {{
+        $run::<Tl2>().unwrap();
+        $run::<Tl2WithCounters>().unwrap();
+        $run::<Norec>().unwrap();
+        $run::<NorecWithCounters>().unwrap();
+        $run::<Multiverse>().unwrap();
+        $run::<MultiverseWithCounters>().unwrap();
+        $run::<TwoPlsf>().unwrap();
+        $run::<TwoPlsfWithCounters>().unwrap();
+        $run::<Dctl>().unwrap();
+        $run::<DctlWithCounters>().unwrap();
+        $run::<Dcotl>().unwrap();
+        $run::<DcotlWithCounters>().unwrap();
+    }};
 }
 
 #[test]
@@ -244,7 +283,10 @@ fn typed_pool_keeps_its_reservation_links_and_free_node_generation() {
         let call = prepend::bind(&db, db.pool_for_worker(0)?, third)?;
         assert_eq!(call.run(&mut cx, policy), once(Ok(1)));
         db.rebase().unwrap();
-        // The reused head has generation 2, and still links to generation 1.
+        // The missing key forces traversal into the generation-one
+        // successor of the reused generation-two head.
+        let miss = chains::erase::bind(&db, db.pool_for_worker(0)?, 99)?;
+        assert_eq!(miss.run(&mut cx, policy), once(Ok(0)));
         assert_eq!(
             db.into_values(),
             [
@@ -253,8 +295,73 @@ fn typed_pool_keeps_its_reservation_links_and_free_node_generation() {
         );
         Ok(())
     }
-    run::<Tl2>().unwrap();
-    run::<Tl2WithCounters>().unwrap();
-    run::<Norec>().unwrap();
-    run::<NorecWithCounters>().unwrap();
+    fixed_backends!(run);
+}
+
+impl<B: Rebase> Rebase for fixture::Fixture<B> {
+    fn rebase<const N: usize>(store: &mut B::Store<N>) -> Result<(), RebaseError> {
+        B::rebase(store)
+    }
+}
+
+#[test]
+fn stale_typed_references_and_exhausted_generations_stay_invalid() {
+    fn run<B: Rebase>() -> Result<(), Error> {
+        use chains::{Context, Reading, Stm, install, peek};
+        let mut cx = Context::<fixture::Fixture<B>, 8, 8>::new();
+        let policy = Policy::max_attempts(4)?;
+        // A generation-one root into a free node, then a reused node.
+        // Finally, an unreferenced free node at its generation limit.
+        for (image, error) in [
+            ([3, 0, 2, 11, 12, 0, 0, 1], Error::InvalidRef),
+            ([3, 0, 5, 21, 22, 0, 0, 0], Error::InvalidRef),
+            (
+                [0, 0, u32::MAX - 1, 31, 32, 0, 0, 1],
+                Error::GenerationExhausted,
+            ),
+        ] {
+            let mut db = fixture::from_snapshot(image, || {
+                Stm::<fixture::Fixture<B>, 8>::with_typed_pool::<1, 2, Reading, stm::FreeList>(0)
+            })?;
+            for phase in 0..=2 {
+                if phase != 0 {
+                    db.rebase().unwrap();
+                }
+                let pool = db.pool_for_worker(0)?;
+                let report = if error == Error::InvalidRef {
+                    peek::bind(&db, pool, phase == 1)?.run(&mut cx, policy)
+                } else {
+                    let x = Reading { id: 41, value: 42 };
+                    install::bind(&db, pool, x)?.run(&mut cx, policy)
+                };
+                assert_eq!(report, once(Err(error)));
+            }
+            assert_eq!(db.into_values(), image);
+        }
+        Ok(())
+    }
+    fixed_backends!(run);
+}
+
+#[test]
+fn global_lock_releases_after_a_buffered_debit_without_maintenance() {
+    let db = bank::Stm::<GlobalLock, 2>::new([1, u32::MAX]);
+    let mut cx = bank::Context::<_, 2, 2>::new();
+    let policy = Policy::max_attempts(4).unwrap();
+    let transfer = |from, to| {
+        bank::transfer::bind(&db, db.tvar(from).unwrap(), db.tvar(to).unwrap(), 1).unwrap()
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            transfer(0, 1).run(&mut cx, policy),
+            once(Err(Error::Arithmetic))
+        );
+        for (slot, x) in [1, u32::MAX].into_iter().enumerate() {
+            let read = bank::read_one::bind(&db, db.tvar(slot).unwrap()).unwrap();
+            assert_eq!(read.run(&mut cx, policy), once(Ok(x)));
+        }
+        assert_eq!(transfer(1, 0).run(&mut cx, policy), once(Ok(u32::MAX - 1)));
+        assert_eq!(transfer(0, 1).run(&mut cx, policy), once(Ok(1)));
+    }
+    assert_eq!(db.into_values(), [1, u32::MAX]);
 }

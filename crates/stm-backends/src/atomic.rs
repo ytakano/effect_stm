@@ -29,12 +29,14 @@ pub enum Step {
 /// after failed CAS, while acquiring resources, during publication and in
 /// cleanup. The public native backend has no configurable observer.
 pub trait Observer: Send + Sync + 'static {
-    /// Optional inclusive test ceiling for the Multiverse sequence and
-    /// 2PLSF, DCTL and DCOTL clocks. This never limits worker IDs.
+    /// Optional inclusive ceiling for clocks and sequences, capped by the
+    /// real field limit. It never limits participant slots or worker IDs.
     /// Use the same ceiling on every attempt on the store.
     #[cfg(all(
         any(test, feature = "test-hooks"),
         any(
+            feature = "tl2-bounded",
+            feature = "norec-bounded",
             feature = "multiverse-bounded",
             feature = "2plsf-bounded",
             feature = "dctl-bounded",

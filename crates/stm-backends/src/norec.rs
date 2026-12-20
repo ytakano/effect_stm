@@ -100,6 +100,15 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+impl<H: Observer, D: Diagnostics> crate::model::FixedFixture for Bounded<H, D> {
+    type Instrumented<T: Observer> = Bounded<T, D>;
+
+    fn near_boundary<const N: usize>(initial: [u32; N]) -> Store<N> {
+        <Self as crate::model::SegmentFixture>::near_limit(initial)
+    }
+}
+
 impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
     fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
         // Exclusive access rules out changes between inspection and reset.
@@ -321,7 +330,10 @@ impl<
     }
 
     fn commit(self) -> Result<(), Fault> {
-        self.commit_with_limit(MAX_SEQUENCE)
+        let limit = MAX_SEQUENCE;
+        #[cfg(any(test, feature = "test-hooks"))]
+        let limit = limit.min(H::COUNTER_LIMIT.try_into().unwrap_or(limit));
+        self.commit_with_limit(limit)
     }
 
     fn abort(self) {

@@ -55,6 +55,41 @@ CPU がその操作を実現するために要する命令数や実時間の上�
 1試行分とし、1要求ではその上限の A 倍までかかる。作業領域と実行スタックはワーカーごとに必要で、
 再試行時は同じ領域を使う。初期化と全値の回収には別に O(N) の配列を扱う。
 
+## 固定長の排他保守を横断して検査する
+
+[生成 API の境界試験](../stm-conformance/tests/rebase/cycles.rs)は通常型と診断型の両方で、
+最後の発行、次の発行の拒否、読取、保守、別要求としての再投入、上限前の保守を2周期ずつ実行する。
+各要求の結果、初回を含む試行数、競合数、確定値と、保守をまたぐ作業領域の累積診断値を照合する。
+上限4試行でも、競合以外はその試行で終了する。
+
+| 方式 | 小上限 | 実上限付近の開始値 | 発行を進める操作と枯渇時の結果 |
+|---|---:|---:|---|
+| [TL2](src/tl2/tests.rs) | 2 | 2³¹−3 | 2回更新。次の更新はロックを戻し、1試行で終了 |
+| [NOrec](src/norec/tests.rs) | 4 | 2³²−6 | 2回更新。次の更新は CAS 前に1試行で終了 |
+| [Multiverse](src/multiverse/tests.rs) | 6 | 2³²−6 | 2回更新。次の更新は旧版を変更せず1試行で終了 |
+| [2PLSF](src/two_plsf/tests.rs) | 3 | 2³²−3 | 別の読者が毎回昇格を阻み、2競合後の3試行目で順位発行を拒否。非競合の更新は可能 |
+| [DCTL・DCOTL](src/dctl/rebase_tests.rs) | 3 | 2³²−3 | 2人が交代して書き、各交代で1競合。2回目の交代は2試行目で公開を拒否 |
+
+小上限では同じストアを使う。実幅では、全域の周回を省くため残り2回の新規ストアを周期ごとに作り、
+前の周期の全値と同じ作業領域を引き継ぐ。試験専用の `test-hooks` にある `model::FixedFixture` は
+初期値または観測型だけを切り替え、試行と保守は元の実装に委ねる。
+`Observer::COUNTER_LIMIT` は実上限を超えられず、ワーカー ID に影響しない。
+各行のリンク先に空ストア、連続保守、保守拒否時の全メタデータ、解放すべき資源の直接検査がある。
+DCTL・DCOTL の未割当 ID の枯渇は独立した発行器で再現し、時計の保守後も `begin` が拒否されることを確認する。
+
+[型付き Pool の試験](../stm-conformance/tests/rebase.rs)は6方式の両型で、有効なリンクのたどり直し、
+解放済みと世代違いの参照の拒否、世代上限での `GenerationExhausted` を検査する。
+同じ試験群で Global Lock の中止後に再び読み書きできることを確かめ、
+[借用の試験](../stm-conformance/tests/visibility/rebase.rs)で保守の呼出しをコンパイル時に拒否する。
+[固定長12組](../stm-conformance/tests/pool_matrix.rs)は Global Lock・TL2・NOrec と4つの空き管理方式の既存回帰試験である。
+
+```sh
+cargo +stable test --locked -p stm-backends --features all-backends
+cargo +stable test --locked -p stm-conformance --test rebase --test pool_matrix -- --show-output
+cargo +stable test --release --locked -p stm-conformance --test rebase --test pool_matrix -- --show-output
+cargo +stable test --locked -p stm-conformance --test visibility rebase
+```
+
 ## 固定長 TL2 の排他保守
 
 `tl2-bounded` の `Tl2` と `Tl2WithCounters` は [`Rebase`](../stm-spi/src/lib.rs) を実装する。

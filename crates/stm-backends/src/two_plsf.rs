@@ -139,6 +139,17 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+impl<H: Observer, D: Diagnostics> crate::model::FixedFixture for Bounded<H, D> {
+    type Instrumented<T: Observer> = Bounded<T, D>;
+
+    fn near_boundary<const N: usize>(initial: [u32; N]) -> Store<N> {
+        let store = Self::init(initial);
+        atomic::reset(&store.clock, u32::MAX - 2);
+        store
+    }
+}
+
 impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
     fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
         if atomic::load::<Native>(&store.active) != 0 {
