@@ -107,6 +107,11 @@ impl Request {
                 }
             }
             (Terminal::Committed, None) if full => (),
+            (reason, None) if reason.is_blocked() && c.aborts > 0 && r == 2 && w == 0 => {
+                // Both cursor reads succeeded. The DSL condition, not a
+                // failed SPI read, ended this attempt before any write.
+                c.aborts -= 1;
+            }
             _ => anyhow::bail!("diagnostic final conflict"),
         }
         let [begin, read, lock, clock, validation] = c.conflicts;
@@ -178,7 +183,11 @@ impl Native {
         let [Some(cas), Some(validations), Some(scans)] = fields else {
             anyhow::bail!("missing backend counters");
         };
-        let r = if kind == Kind::BitFlip { EXTENDED_R } else { R } as u64;
+        let r = if matches!(kind, Kind::BitFlip | Kind::Enqueue | Kind::Dequeue) {
+            EXTENDED_R
+        } else {
+            R
+        } as u64;
         let w = W as u64;
         let (reads, writes) = shape(kind);
         let committed_updates = c.commits * u64::from(writes != 0);
@@ -190,6 +199,20 @@ impl Native {
             * (reads * (reads - 1) + writes * writes.saturating_sub(1))
             / 2;
         let mut scan_floor = lookups;
+        let mut ring_ceiling = lookups;
+        let ring = matches!(kind, Kind::Enqueue | Kind::Dequeue);
+        if ring {
+            // Completed bodies account for the lookups above. A failed
+            // read after k successes costs k*(k+1)/2 additional lookups.
+            // WouldBlock costs exactly one lookup over two cursor reads.
+            let blocked = c.aborts + c.commit_failures - (read + write_lock + clock + validation);
+            let prefix = c.read_slots - reads * updates - 2 * blocked;
+            // Only a dequeuer can fail on read 3. Every such attempt
+            // contributes one extra lookup beyond its two prior reads.
+            let failures = c.aborts - blocked;
+            scan_floor += blocked + prefix + prefix.saturating_sub(failures);
+            ring_ceiling += blocked + prefix + if kind == Kind::Dequeue { prefix / 2 } else { 0 };
+        }
         if backend == Tl2::ID {
             // A busy lock may fail before its CAS. An attempt reaching clock
             // reservation has already executed one CAS per written slot.
@@ -207,7 +230,16 @@ impl Native {
                 // a failed one, visits the read and the only write.
                 ensure!(scans == 2 * validations, "invalid scan count");
             }
-            if writes > 0 {
+            if ring {
+                // Only one cursor is owned. A failed validation must
+                // visit head first, which is owned only by a dequeuer.
+                let first = if kind == Kind::Dequeue { 2 } else { 1 };
+                scan_floor += (reads + writes) * committed_updates + first * validation;
+                // Failure may add one search for a foreign lock on an
+                // unowned read, but ends the pass at that read.
+                let last = if kind == Kind::Dequeue { 5 } else { 4 };
+                ring_ceiling += (reads + writes) * committed_updates + last * validation;
+            } else if writes > 0 {
                 let per_entry = 1 + writes;
                 scan_floor += per_entry * (committed_updates * reads + validation);
             }
@@ -222,7 +254,8 @@ impl Native {
             let second = cas - updates;
             let commit_validations = c.commit_failures - write_lock;
             ensure!(
-                second >= write_lock
+                (kind != Kind::Dequeue || second == 0)
+                    && second >= write_lock
                     && second + commit_validations <= updates
                     && (second + read + validation..=c.read_calls + second + commit_validations)
                         .contains(&validations)
@@ -239,11 +272,16 @@ impl Native {
                 );
             }
             scan_floor += second * reads;
+            if ring {
+                let commit_passes = second + commit_validations;
+                ring_ceiling += commit_passes * reads + (validations - commit_passes) * (reads - 1);
+            }
         }
         // Lookups scan at most R + W entries per read and W per write.
         // A validation may also search owned writes for each read entry.
         ensure!(
             scans >= scan_floor
+                && (!ring || scans <= ring_ceiling)
                 && (!sequential || scans == scan_floor)
                 && scans <= (r + w) * c.read_calls + w * c.write_calls + r * (1 + w) * validations,
             "invalid scan count"
@@ -255,7 +293,8 @@ impl Native {
 fn shape(kind: Kind) -> (u64, u64) {
     match kind {
         Kind::Read8 => (8, 0),
-        Kind::Transfer => (2, 2),
+        Kind::Transfer | Kind::Enqueue => (2, 2),
+        Kind::Dequeue => (3, 1),
         Kind::Increment | Kind::BitFlip => (1, 1),
     }
 }
@@ -322,15 +361,18 @@ impl Summary {
                     && c.begin_failures + c.aborts + c.commit_failures + c.commits == attempts,
                 "diagnostic attempts"
             );
+            let blocked = u64::from(worker.terminal[i].is_blocked());
+            ensure!(c.aborts >= blocked, "diagnostic missing abort");
+            let read_aborts = c.aborts - blocked;
             let executed = attempts - c.begin_failures;
             let completed = executed - c.aborts;
             ensure!(
                 c.read_calls <= reads * executed
-                    && c.read_calls >= reads * completed + c.aborts
+                    && c.read_calls >= reads * completed + read_aborts + 2 * blocked
                     && c.write_calls == writes * completed
                     && c.write_slots == c.write_calls
                     && c.read_slots <= c.read_calls
-                    && c.read_calls - c.read_slots == c.aborts,
+                    && c.read_calls - c.read_slots == read_aborts,
                 "diagnostic calls or log usage"
             );
             ensure!(
@@ -366,10 +408,10 @@ impl Summary {
             ensure!(
                 c.conflicts.iter().sum::<u64>() == u64::from(worker.conflicts[i])
                     && c.begin_failures == c.conflicts[0]
-                    && c.aborts >= c.conflicts[1]
+                    && read_aborts >= c.conflicts[1]
                     && c.commit_failures >= c.conflicts[2] + c.conflicts[3]
                     && (writes > 0 || c.commit_failures == 0)
-                    && (trial.backend.id != Tl2::ID || c.aborts == c.conflicts[1]),
+                    && (trial.backend.id != Tl2::ID || read_aborts == c.conflicts[1]),
                 "diagnostic conflict counts"
             );
             request.check_final(
@@ -564,6 +606,65 @@ mod tests {
         native.validations = Some(1);
         native.cas_attempts = Some(1);
         assert!(native.check(norec, false, Kind::Increment, writer).is_err());
+    }
+
+    #[test]
+    fn ring_abort_visits_only_the_two_cursor_reads_without_native_cas() {
+        use stm_workloads::ring;
+        fn check<B: Backend>(backend: &str, kind: Kind) {
+            let mut summary = Summary::new(1);
+            let mut cells = [0; 258];
+            if kind == Kind::Enqueue {
+                cells[257] = 255;
+            }
+            let db = ring::Stm::<Measured<B>, 258>::new(cells);
+            let mut cx = ring::Context::<_, EXTENDED_R, W>::new();
+            let q = db.array(0).unwrap();
+            let head = db.tvar(256).unwrap();
+            let tail = db.tvar(257).unwrap();
+            let policy = stm::Policy::max_attempts(8).unwrap();
+            let report = if kind == Kind::Enqueue {
+                ring::enqueue::bind(&db, q, head, tail, 9)
+                    .unwrap()
+                    .run(&mut cx, policy)
+            } else {
+                ring::dequeue::bind(&db, q, head, tail)
+                    .unwrap()
+                    .run(&mut cx, policy)
+            };
+            assert_eq!(report.result, Err(stm::Error::WouldBlock));
+            assert_eq!(db.into_values(), cells);
+            summary.record(0);
+            summary
+                .finish(
+                    &[kind],
+                    std::iter::once((kind, (cx.take_counters(), cx.take_counters()))),
+                )
+                .unwrap();
+            let counts = summary.totals;
+            assert_eq!(
+                (counts.aborts, counts.read_slots, counts.write_slots),
+                (1, 2, 0)
+            );
+            let mut native = summary.native_by_operation.remove(&kind).unwrap();
+            assert_eq!(
+                (
+                    native.cas_attempts,
+                    native.validations,
+                    native.scanned_entries
+                ),
+                (Some(0), Some(0), Some(1))
+            );
+            native.check(backend, false, kind, counts).unwrap();
+            for bad in [0, 2] {
+                native.scanned_entries = Some(bad);
+                assert!(native.check(backend, false, kind, counts).is_err());
+            }
+        }
+        for kind in [Kind::Enqueue, Kind::Dequeue] {
+            check::<Tl2WithCounters>(Tl2::ID, kind);
+            check::<NorecWithCounters>(stm_backends::Norec::ID, kind);
+        }
     }
 
     #[test]

@@ -1,7 +1,10 @@
 //! Preflight and replay use the same group boundaries as actual measurements.
 use crate::{
     digest,
-    input::{BALANCE, Config, Group, Input, Mode, N, Operation, STRIDE, Workload},
+    input::{
+        BALANCE, Config, Group, HEAD, Input, Mode, N, Operation, RING_INITIAL, STRIDE, TAIL,
+        Workload,
+    },
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -98,13 +101,18 @@ fn validate_input(group: Group, input: &Input, count: usize) -> Result<()> {
         input.initial.len() == N && input.streams.len() == group.workers,
         "input dimensions"
     );
-    let initial = if matches!(group.workload, PrivateInc | HotInc | BitFlip) {
-        0
-    } else {
-        BALANCE
+    let initial = |slot| match group.workload {
+        Ring if slot < RING_INITIAL => (slot + 1) as u32,
+        Ring if slot == TAIL => RING_INITIAL as u32,
+        PrivateInc | HotInc | BitFlip | Ring => 0,
+        _ => BALANCE,
     };
     ensure!(
-        input.initial.iter().all(|&v| v == initial),
+        input
+            .initial
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| v == initial(i)),
         "invalid initial values"
     );
     for (worker, stream) in input.streams.iter().enumerate() {
@@ -115,6 +123,11 @@ fn validate_input(group: Group, input: &Input, count: usize) -> Result<()> {
         let mut updates = 0;
         for (i, op) in stream.requests.iter().enumerate() {
             let valid = match (group.workload, *op) {
+                (Ring, Operation::Enqueue(0, HEAD, TAIL, id)) => {
+                    updates += 1;
+                    id as usize == RING_INITIAL + 1 + worker * (count / 2) + i / 2
+                }
+                (Ring, Operation::Dequeue(0, HEAD, TAIL)) => true,
                 (PrivateInc, Operation::Increment(slot)) => slot == worker * STRIDE && slot < N,
                 (HotInc, Operation::Increment(slot)) => slot == 0,
                 (BitFlip, Operation::BitFlip(0, bit)) => bit < 32,
@@ -132,6 +145,10 @@ fn validate_input(group: Group, input: &Input, count: usize) -> Result<()> {
                 _ => false,
             };
             ensure!(valid, "invalid input for worker {worker} at {i}");
+            if group.workload == Ring && i % 2 == 1 {
+                ensure!(updates == 1, "invalid ring pair");
+                updates = 0;
+            }
             if group.workload == Mixed && i % 10 == 9 {
                 ensure!(updates == 1, "invalid mixed update frequency");
                 updates = 0;
@@ -280,5 +297,36 @@ fn bit_flip_checks_budget_capacity_backend_set_and_word_layout() {
     for bit in [0, 31] {
         input.streams[0].requests[0] = Operation::BitFlip(0, bit);
         validate_input(group, &input, 100).unwrap();
+    }
+}
+
+#[test]
+fn ring_validates_budget_pairs_ids_and_cursor_slots() {
+    let mut cfg: Config = toml::from_str(include_str!("../../../bench/smoke.toml")).unwrap();
+    cfg.workloads = vec![Workload::Ring];
+    cfg.read_cap = 17;
+    cfg.instruction_budget = 15;
+    assert!(cfg.validate().is_err());
+    cfg.instruction_budget = 16;
+    cfg.requests_per_worker = 99;
+    assert!(cfg.validate().is_err());
+    cfg.requests_per_worker = 100;
+    cfg.validate().unwrap();
+    let group = cfg.groups().find(|g| g.workers == 2).unwrap();
+    let mut input = group.generate(100);
+    validate_input(group, &input, 100).unwrap();
+    for slot in [0, 127, 128, HEAD, TAIL, 1023] {
+        input.initial[slot] ^= 1;
+        assert!(validate_input(group, &input, 100).is_err());
+        input.initial[slot] ^= 1;
+    }
+    for op in [
+        Operation::Enqueue(0, HEAD, TAIL, 129),
+        Operation::Enqueue(1, HEAD, TAIL, 179),
+        Operation::Enqueue(0, TAIL, HEAD, 179),
+        Operation::Dequeue(0, HEAD, TAIL),
+    ] {
+        input.streams[1].requests[1] = op;
+        assert!(validate_input(group, &input, 100).is_err());
     }
 }

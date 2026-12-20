@@ -2,7 +2,7 @@
 use std::{sync::Barrier, thread};
 use stm::{Backend, Error};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::bits;
+use stm_workloads::{bits, ring};
 
 #[path = "../support/m6.rs"]
 mod inputs;
@@ -75,6 +75,76 @@ fn m6_bit_flip_without_a_shared_log() {
             flip::<GlobalLock>(seed, limit);
             flip::<Tl2>(seed, limit);
             flip::<Norec>(seed, limit);
+        }
+    }
+}
+
+fn queue<B: Backend>(seed: u64, limit: u32) {
+    let db = ring::Stm::<B, N>::new(inputs::ring_initial());
+    let start = Barrier::new(2);
+    let policy = policy(limit);
+    let worker = |worker| {
+        let mut cx = ring::Context::<_, R, W>::new();
+        let mut inserted = Vec::with_capacity(REQUESTS / 2);
+        let mut taken = Vec::with_capacity(REQUESTS / 2);
+        start.wait();
+        for (index, item) in inputs::ring_requests(seed, worker).enumerate() {
+            let report = inputs::run_ring(&db, &mut cx, policy, item);
+            assert!((1..=limit).contains(&report.attempts));
+            if matches!(report.result, Err(Error::RetryLimit { .. })) {
+                assert_eq!((report.attempts, report.conflicts), (limit, limit));
+                continue;
+            }
+            assert_eq!(report.conflicts, report.attempts - 1);
+            match (item, report.result) {
+                (Some(id), Ok(slot @ 0..=255)) => inserted.push((slot, id)),
+                (None, Ok(id)) => taken.push(id),
+                (_, Err(Error::WouldBlock)) => {}
+                _ => panic!(
+                    "{} seed={seed} limit={limit} worker={worker} index={index} {report:?}",
+                    B::ID
+                ),
+            }
+        }
+        (inserted, taken)
+    };
+    let ((mut inserted, mut taken), (more, rest)) = thread::scope(|scope| {
+        let other = scope.spawn(|| worker(1));
+        (worker(0), other.join().unwrap())
+    });
+    inserted.extend(more);
+    taken.extend(rest);
+    assert!(!inserted.is_empty() || !taken.is_empty());
+    let cells = db.into_values();
+    let head = taken.len() % 256;
+    let tail = (128 + inserted.len()) % 256;
+    assert_eq!(cells[256] as usize, head);
+    assert_eq!(cells[257] as usize, tail);
+    assert!(cells[258..].iter().all(|&x| x == 0));
+
+    // Successful insertions consume consecutive slots in some order.
+    let mut slots = [0i32; 256];
+    let mut sent: Vec<_> = (1..=128).collect();
+    for (index, (slot, id)) in inserted.into_iter().enumerate() {
+        slots[(128 + index) % 256] += 1;
+        slots[slot as usize] -= 1;
+        sent.push(id);
+    }
+    assert_eq!(slots, [0; 256]);
+    let count = (256 + tail - head) % 256;
+    taken.extend((0..count).map(|offset| cells[(head + offset) % 256]));
+    taken.sort_unstable();
+    sent.sort_unstable();
+    assert_eq!(taken, sent, "{} seed={seed} limit={limit}", B::ID);
+}
+
+#[test]
+fn m6_ring_without_a_shared_log() {
+    for seed in [11, 29] {
+        for limit in [1, 8] {
+            queue::<GlobalLock>(seed, limit);
+            queue::<Tl2>(seed, limit);
+            queue::<Norec>(seed, limit);
         }
     }
 }

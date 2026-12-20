@@ -1,7 +1,7 @@
 use crate::{
     input::{Group, Mode, Workload},
     metadata::Manifest,
-    stats::{Stats, name, operations, quantile, ratio},
+    stats::{Stats, name, operations, quantile, ratio, scaled_quantile},
     verify::Run,
 };
 use anyhow::Result;
@@ -33,13 +33,24 @@ pub struct Summary {
     pub exclusions: Vec<String>,
 }
 
-struct CsvValue(Option<f64>);
+enum CsvValue {
+    Number(Option<f64>),
+    // The finest output unit is one quarter of 1/100 ns.
+    Time(Option<i128>),
+}
 
 impl fmt::Display for CsvValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            Some(value) => write!(f, "{value:.9}"),
-            None => f.write_str("NA"),
+        match self {
+            Self::Number(Some(value)) => write!(f, "{value:.9}"),
+            Self::Time(Some(value)) => {
+                if *value < 0 {
+                    f.write_str("-")?;
+                }
+                let ticks = value.unsigned_abs();
+                write!(f, "{}.{:09}", ticks / 400, ticks % 400 * 2_500_000)
+            }
+            Self::Number(None) | Self::Time(None) => f.write_str("NA"),
         }
     }
 }
@@ -61,17 +72,60 @@ struct Pair<'a> {
 }
 
 impl Pair<'_> {
-    fn delta(&self, read: impl Fn(&Stats) -> Option<f64>) -> Option<f64> {
+    fn delta<T: std::ops::Sub<Output = T>>(&self, read: impl Fn(&Stats) -> Option<T>) -> Option<T> {
         Some(read(self.current)? - read(self.one?)?)
     }
 }
 
 // A single schema drives both output files, including conditions for which
 // every seed was excluded. Compute one metric at a time across the seeds.
-type ReadMetric = dyn Fn(&Pair<'_>) -> Option<f64>;
+type ReadMetric<T> = dyn Fn(&Pair<'_>) -> Option<T>;
+enum Reader {
+    Number(Box<ReadMetric<f64>>),
+    Hundredths(Box<ReadMetric<i128>>),
+}
+
 struct Metric {
     name: String,
-    read: Box<ReadMetric>,
+    read: Reader,
+}
+
+#[derive(Default)]
+struct Scratch {
+    numbers: Vec<f64>,
+    hundredths: Vec<i128>,
+}
+
+impl Metric {
+    fn value(&self, pair: &Pair<'_>) -> CsvValue {
+        match &self.read {
+            Reader::Number(read) => CsvValue::Number(read(pair)),
+            Reader::Hundredths(read) => CsvValue::Time(read(pair).map(|value| 4 * value)),
+        }
+    }
+
+    fn quartiles(&self, runs: &[Pair<'_>], scratch: &mut Scratch) -> (usize, [CsvValue; 4]) {
+        match &self.read {
+            Reader::Number(read) => {
+                let values = &mut scratch.numbers;
+                values.clear();
+                values.extend(runs.iter().filter_map(read));
+                values.sort_unstable_by(f64::total_cmp);
+                let [q1, median, q3] = [0.25, 0.5, 0.75].map(|p| quantile(values, p));
+                let iqr = q3.zip(q1).map(|(h, l)| h - l);
+                (values.len(), [q1, median, q3, iqr].map(CsvValue::Number))
+            }
+            Reader::Hundredths(read) => {
+                let values = &mut scratch.hundredths;
+                values.clear();
+                values.extend(runs.iter().filter_map(read));
+                values.sort_unstable();
+                let [q1, median, q3] = [1, 2, 3].map(|p| scaled_quantile(values, p, 4));
+                let iqr = q3.zip(q1).map(|(h, l)| h - l);
+                (values.len(), [q1, median, q3, iqr].map(CsvValue::Time))
+            }
+        }
+    }
 }
 
 fn metrics(mode: Mode, workers: usize) -> Vec<Metric> {
@@ -81,7 +135,13 @@ fn metrics(mode: Mode, workers: usize) -> Vec<Metric> {
     ) -> Metric {
         Metric {
             name: name.into(),
-            read: Box::new(read),
+            read: Reader::Number(Box::new(read)),
+        }
+    }
+    fn time(name: String, read: impl Fn(&Pair<'_>) -> Option<i128> + 'static) -> Metric {
+        Metric {
+            name,
+            read: Reader::Hundredths(Box::new(read)),
         }
     }
     let mut list = vec![
@@ -165,12 +225,20 @@ fn metrics(mode: Mode, workers: usize) -> Vec<Metric> {
                 metric(format!("{label}_samples"), move |p| {
                     Some(p.current.latency[i].samples as f64)
                 }),
-                metric(format!("{label}_p50_ns"), move |p| p.current.latency[i].p50),
-                metric(format!("{label}_p95_ns"), move |p| p.current.latency[i].p95),
-                metric(format!("{label}_p99_ns"), move |p| p.current.latency[i].p99),
-                metric(format!("{label}_max_ns"), move |p| p.current.latency[i].max),
-                metric(format!("{label}_p99_delta_ns"), move |p| {
-                    p.delta(|s| s.latency[i].p99)
+                time(format!("{label}_p50_ns"), move |p| {
+                    Some(p.current.latency[i].times?.p50)
+                }),
+                time(format!("{label}_p95_ns"), move |p| {
+                    Some(p.current.latency[i].times?.p95)
+                }),
+                time(format!("{label}_p99_ns"), move |p| {
+                    Some(p.current.latency[i].times?.p99)
+                }),
+                time(format!("{label}_max_ns"), move |p| {
+                    Some(p.current.latency[i].times?.max)
+                }),
+                time(format!("{label}_p99_delta_ns"), move |p| {
+                    p.delta(|s| Some(s.latency[i].times?.p99))
                 }),
             ]);
         }
@@ -334,11 +402,11 @@ impl Summary {
                     workload.name()
                 )?;
                 for field in &fields[..3] {
-                    write!(pairs, ",{}", CsvValue((field.read)(&pair)))?;
+                    write!(pairs, ",{}", field.value(&pair))?;
                 }
                 write!(pairs, ",{operation},{mode},{},{}", r.run_id, r.input_hash)?;
                 for field in &fields[3..] {
-                    write!(pairs, ",{}", CsvValue((field.read)(&pair)))?;
+                    write!(pairs, ",{}", field.value(&pair))?;
                 }
                 writeln!(pairs)?;
                 samples
@@ -367,7 +435,7 @@ impl Summary {
             "|---|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|"
         )?;
         let planned = cfg.seeds.len();
-        let mut values = Vec::with_capacity(planned);
+        let mut scratch = Scratch::default();
         for backend in &cfg.backends {
             for &key @ (workload, workers, limit) in conditions.keys() {
                 let workload_name = workload.name();
@@ -381,16 +449,8 @@ impl Summary {
                     // Each worker contributes the last two fields in its block.
                     for field in &fields[..fields.len() - 2 * (max_workers - workers)] {
                         let metric = &field.name;
-                        values.clear();
-                        values.extend(runs.iter().filter_map(&field.read));
-                        values.sort_unstable_by(f64::total_cmp);
-                        let n = values.len();
+                        let (n, [q1, median, q3, iqr]) = field.quartiles(runs, &mut scratch);
                         let missing = included - n;
-                        let q1 = quantile(&values, 0.25);
-                        let median = CsvValue(quantile(&values, 0.5));
-                        let q3 = quantile(&values, 0.75);
-                        let iqr = CsvValue(q3.zip(q1).map(|(h, l)| h - l));
-                        let (q1, q3) = (CsvValue(q1), CsvValue(q3));
                         writeln!(
                             csv,
                             "{backend},{workload_name},{workers},{limit},{metric},{n},{missing},{median},{q1},{q3},{iqr},{operation},{planned},{included},{excluded},{mode}"
@@ -517,8 +577,61 @@ mod tests {
             ("retry_limit_p99_ns", 100.),
         ] {
             let field = fields.iter().find(|f| f.name == name).unwrap();
-            assert_eq!((field.read)(&pair), Some(expected), "{name}");
+            assert_eq!(
+                field.value(&pair).to_string(),
+                format!("{expected:.9}"),
+                "{name}"
+            );
         }
+    }
+
+    #[test]
+    fn signed_latency_quartiles_cover_the_full_delta_range() {
+        let mut zero = Stats::default();
+        let mut high = Stats::default();
+        let absent = Stats::default();
+        let latency = |ns| crate::stats::Percentiles {
+            p50: ns,
+            p95: ns,
+            p99: ns,
+            max: ns,
+        };
+        zero.latency[0].times = Some(latency(0));
+        high.latency[0].times = Some(latency(i128::from(u64::MAX) * 100));
+        let fields = metrics(Mode::Latency, 1);
+        let metric = fields
+            .iter()
+            .find(|m| m.name == "committed_p99_delta_ns")
+            .unwrap();
+        let pairs = [
+            (&zero, &high),
+            (&high, &zero),
+            (&high, &absent),
+            (&absent, &zero),
+        ]
+        .map(|(current, one)| Pair {
+            current,
+            one: Some(one),
+            rate: None,
+            relative: None,
+        });
+        assert_eq!(
+            metric.value(&pairs[0]).to_string(),
+            "-18446744073709551615.000000000"
+        );
+        assert_eq!(
+            metric.value(&pairs[1]).to_string(),
+            "18446744073709551615.000000000"
+        );
+        assert_eq!(metric.value(&pairs[2]).to_string(), "NA");
+        assert_eq!(metric.value(&pairs[3]).to_string(), "NA");
+        let runs = [0, 0, 1, 1, 2, 3].map(|i| Pair { ..pairs[i] });
+        let (n, [q1, median, q3, iqr]) = metric.quartiles(&runs, &mut Scratch::default());
+        assert_eq!(n, 4);
+        assert_eq!(q1.to_string(), "-18446744073709551615.000000000");
+        assert_eq!(median.to_string(), "0.000000000");
+        assert_eq!(q3.to_string(), "18446744073709551615.000000000");
+        assert_eq!(iqr.to_string(), "36893488147419103230.000000000");
     }
 
     #[test]
@@ -528,8 +641,8 @@ mod tests {
         assert_eq!(relative_rate(0., Some(5.)), Some(0.));
         assert_eq!(relative_rate(4., Some(2.)), Some(2.));
         assert_eq!(quantile(&[], 0.5), None);
-        assert_eq!(CsvValue(None).to_string(), "NA");
-        assert_eq!(CsvValue(Some(2. / 3.)).to_string(), "0.666666667");
+        assert_eq!(CsvValue::Number(None).to_string(), "NA");
+        assert_eq!(CsvValue::Number(Some(2. / 3.)).to_string(), "0.666666667");
         assert_eq!(quantile(&[0.], 0.5), Some(0.));
         assert_eq!(quantile(&[1., 5.], 0.25), Some(2.));
         assert_eq!(quantile(&[1., 5.], 0.5), Some(3.));

@@ -53,8 +53,8 @@ class AuditTest(unittest.TestCase):
             backends += [f"stm_backends::{name}::Bounded<{native}, ()>" for name in ("two_plsf", "multiverse")]
         clocks = ["false"] if diagnostic else ["true", "false"]
         symbols = [f"stm_bench::measure::execute::<{b}, {clock}>" for b in backends for clock in clocks]
-        symbols.extend(f"stm_bench::measure::execute_bit_flip::<{b}, {clock}>"
-                       for b in backends[:3] for clock in clocks)
+        symbols.extend(f"stm_bench::measure::execute_{family}::<{b}, {clock}>"
+                       for family in ("bit_flip", "ring") for b in backends[:3] for clock in clocks)
         # Alias two entries to one address, as objdump can show only one label.
         rows = [(max(i, 1), name) for i, name in enumerate(symbols)]
         self.link.write_text("".join(f" {a:x} {a:x} 20 1   {name}\n" for a, name in rows))
@@ -142,7 +142,7 @@ class AuditTest(unittest.TestCase):
         rows = self.link.read_text().splitlines(keepends=True)
         for i, changed in enumerate([
             [], rows[:-1], rows + rows[:1], [rows[0].replace("20", "21"), *rows[1:]],
-            [*rows[:-1], "bad " + rows[-1]], [*rows[:-1], rows[-1].replace("_bit_flip", "_unknown")],
+            [*rows[:-1], "bad " + rows[-1]], [*rows[:-1], rows[-1].replace("_ring", "_unknown")],
         ]):
             self.out = Path(str(i))
             self.link.write_text("".join(changed))
@@ -190,14 +190,22 @@ class AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "coverage"):
             self.collect()
 
-    def test_bit_flip_requires_all_baseline_paths_even_when_map_and_elf_agree(self):
+    def test_extensions_require_all_baseline_paths_even_when_map_and_elf_agree(self):
         for diagnostic in (False, True):
-            self.fixture(diagnostic)
-            self.out = Path(f"flip-{diagnostic}")
-            self.link.write_text("".join(self.link.read_text().splitlines(keepends=True)[:-1]))
-            self.tools["nm"] = "".join(self.tools["nm"].splitlines(keepends=True)[:-1])
-            with self.subTest(diagnostic=diagnostic), self.assertRaisesRegex(SystemExit, "execute_bit_flip"):
-                self.collect()
+            for family in ("execute_bit_flip", "execute_ring"):
+                self.fixture(diagnostic)
+                self.out = Path(f"{family}-{diagnostic}")
+
+                def omit_one(source):
+                    rows = source.splitlines(keepends=True)
+                    self.assertEqual(len(rows), 9 if diagnostic else 26)
+                    rows.remove(next(row for row in rows if family in row))
+                    return "".join(rows)
+
+                self.link.write_text(omit_one(self.link.read_text()))
+                self.tools["nm"] = omit_one(self.tools["nm"])
+                with self.subTest(diagnostic=diagnostic, family=family), self.assertRaisesRegex(SystemExit, family):
+                    self.collect()
 
     def test_bad_tool_output(self):
         for i, (tool, output) in enumerate([

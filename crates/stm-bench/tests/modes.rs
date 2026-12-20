@@ -712,3 +712,199 @@ fn mixed_terminal_rules_are_operation_specific_and_rechecked_before_replay() {
     assert!(!dir.join("out/summary.csv").exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
+    let dir = PathBuf::from(BIN)
+        .parent()
+        .unwrap()
+        .join(format!("ring-cli-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let config = include_str!("../../../bench/smoke.toml")
+        .replace(
+            r#""read8", "private-inc", "hot-inc", "transfer", "mixed""#,
+            r#""ring""#,
+        )
+        .replace("read_cap = 16", "read_cap = 17");
+    let modes: &[&str] = if DIAG {
+        &["diagnostic"]
+    } else {
+        &["throughput", "latency"]
+    };
+    for &mode in modes {
+        let count = if mode == "throughput" { 1000 } else { 100 };
+        fs::write(
+            dir.join("ring.toml"),
+            config
+                .replace("throughput", mode)
+                .replace("1000", &count.to_string()),
+        )
+        .unwrap();
+        let plan = format!("ring-plan-{mode}");
+        invoke(
+            &dir,
+            &["plan", "--config", "ring.toml", "--out", &plan],
+            true,
+        );
+        invoke(&dir, &["verify-plan", &plan], true);
+        invoke(&dir, &["run", "--plan", &plan, "--out", mode], true);
+        invoke(&dir, &["verify", mode], true);
+        invoke(&dir, &["summarize", mode], true);
+        let out = dir.join(mode);
+        let read = |name: &str| -> Value {
+            serde_json::from_slice(&fs::read(out.join(name)).unwrap()).unwrap()
+        };
+        let m = read("manifest.json");
+        assert_eq!(m["schema_version"], 4);
+        assert_eq!(
+            m["build"]["transactions"]["enqueue"],
+            json!([16, "ea9049c49b91149f", 2, 2])
+        );
+        assert_eq!(
+            m["build"]["transactions"]["dequeue"],
+            json!([16, "7eef5d02419e7c8f", 3, 1])
+        );
+        let rules = m["expected_terminals"].as_array().unwrap();
+        assert_eq!(rules.len(), 12);
+        for rule in rules {
+            let mut expected = vec![json!("Committed")];
+            if rule["workers"] == 2 {
+                let conflicts: &[&str] = match rule["backend"].as_str().unwrap() {
+                    "global-try" => &["Begin"],
+                    "tl2-bounded" => &["Read", "WriteLock", "ClockReservation", "Validation"],
+                    "norec-bounded" if rule["operation"] == "dequeue" || count == 100 => {
+                        &["Begin", "Read", "Validation"]
+                    }
+                    "norec-bounded" => &["Begin", "Read", "WriteLock", "Validation"],
+                    _ => unreachable!(),
+                };
+                expected.extend(conflicts.iter().map(|reason| json!({"RetryLimit":reason})));
+                if count == 1000 {
+                    expected.push(json!({"Failed":"WouldBlock"}));
+                }
+            }
+            assert_eq!(rule["allowed"], Value::Array(expected));
+        }
+        let input = read("inputs/ring-2-11.json");
+        let mut initial = vec![0; 1024];
+        for (index, value) in initial[..128].iter_mut().enumerate() {
+            *value = index + 1;
+        }
+        initial[257] = 128;
+        assert_eq!(input["initial"], json!(initial));
+        for (worker, first) in [[1, 1, 1, 0, 0, 0, 0], [1, 0, 1, 0, 1, 1, 0]]
+            .into_iter()
+            .enumerate()
+        {
+            let stream = &input["streams"][worker];
+            assert_eq!(stream["worker"], worker);
+            for (pair, index) in first.into_iter().enumerate() {
+                let id = 129 + worker * count / 2 + pair;
+                assert_eq!(
+                    stream["requests"][pair * 2 + index],
+                    json!({"Enqueue":[0,256,257,id]})
+                );
+                assert_eq!(
+                    stream["requests"][pair * 2 + 1 - index],
+                    json!({"Dequeue":[0,256,257]})
+                );
+            }
+        }
+        let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
+        for op in ["all", "enqueue", "dequeue"] {
+            assert_eq!(
+                pairs
+                    .lines()
+                    .filter(|line| line.split(',').nth(8) == Some(op))
+                    .count(),
+                24
+            );
+        }
+        let log = out.join("runs.jsonl");
+        let rows = fs::read_to_string(&log).unwrap();
+        assert_eq!(rows.lines().count(), 24);
+        let mut changed = String::new();
+        for line in rows.lines() {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(
+                row["program_hash"],
+                "87662bd56bbe49073fa920a3f4121f609616154c7abd672b97cf09f5ec8525a4"
+            );
+            let id = row["run_id"].as_str().unwrap();
+            let file = format!("workers/{id}.json");
+            let mut raw = read(&file);
+            let worker = &mut raw["workers"][0];
+            if DIAG && row["workers"] == 1 {
+                let half = count / 2;
+                let diag = &worker["diagnostic"];
+                assert_eq!(diag["totals"]["read_slots"], 5 * half);
+                assert_eq!(diag["totals"]["write_slots"], 3 * half);
+                let native = &diag["native_by_operation"];
+                let expected = match row["backend"].as_str().unwrap() {
+                    "global-try" => [None, None],
+                    "tl2-bounded" => [Some((3, 1, 6)), Some((2, 1, 7))],
+                    "norec-bounded" => [Some((1, 0, 2)), Some((1, 0, 3))],
+                    _ => unreachable!(),
+                };
+                for (op, counters) in ["enqueue", "dequeue"].into_iter().zip(expected) {
+                    assert_eq!(
+                        native[op],
+                        json!({
+                            "cas_attempts":counters.map(|(x,_,_)|x*half),
+                            "validations":counters.map(|(_,x,_)|x*half),
+                            "scanned_entries":counters.map(|(_,_,x)|x*half),
+                        })
+                    );
+                }
+            }
+            match id {
+                "ring-1-11-1-global-try" => worker["values"].as_array_mut().unwrap().swap(0, 2),
+                "ring-1-11-8-tl2-bounded" => worker["values"][1] = json!(129),
+                "ring-1-29-1-norec-bounded" => worker["operations"][0] = json!("increment"),
+                "ring-1-29-8-tl2-bounded" if DIAG => {
+                    worker["diagnostic"]["native_by_operation"]["dequeue"]["scanned_entries"] =
+                        json!(0)
+                }
+                "ring-1-29-8-tl2-bounded" => raw["final_cells"][0] = json!(0),
+                "ring-2-11-1-global-try" => raw["final_cells"][256] = json!(256),
+                "ring-2-11-8-tl2-bounded" => raw["final_cells"][1023] = json!(1),
+                "ring-2-29-1-norec-bounded" => raw["final_cells"][0] = json!(u32::MAX),
+                _ => {
+                    changed.push_str(line);
+                    changed.push('\n');
+                    continue;
+                }
+            }
+            save_details(out.join(file), &raw, &mut row);
+            changed.push_str(&row.to_string());
+            changed.push('\n');
+        }
+        fs::write(log, changed).unwrap();
+        let errors = invoke(&dir, &["verify", mode], false);
+        for reason in [
+            "sequential ring FIFO",
+            "sequential ring tail",
+            "operation mismatch",
+            "ring positions",
+            "unused ring cells",
+            if DIAG {
+                "invalid scan count"
+            } else {
+                "final cell mismatch"
+            },
+        ] {
+            assert!(errors.contains(reason), "{errors}");
+        }
+        invoke(&dir, &["summarize", mode], true);
+        let report = fs::read_to_string(out.join("report.md")).unwrap();
+        assert!(report.contains("3 included rows. 7 excluded seed groups affecting 21 rows"));
+        assert_eq!(
+            fs::read_to_string(out.join("paired.csv"))
+                .unwrap()
+                .lines()
+                .count(),
+            10
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

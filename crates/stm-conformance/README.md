@@ -192,6 +192,47 @@ STM_REPLAY="$(grep -m1 '^bit-flip ' target/stm-opacity/bits-tl2-bounded.txt)" \
     replay_tl2 -- --ignored --nocapture
 ```
 
+**ring**　スロット0〜255を実効容量255のキュー、256・257を先頭・末尾とする。
+初期値は先頭0、末尾128、スロット0〜127に ID 1〜128、残りは0。
+ワーカーごとに500組の挿入・取出しを作る。組ごとに乱数を1個消費し、
+下位ビットが0なら挿入を先に、1なら取出しを先に行う。
+挿入 ID は `129 + worker × 500 + pair`（どちらも0始まり）。
+`wide` の `m6_ring` は `VecDeque` から取出し ID と挿入位置を求め、取出し済みの
+スロットも含めて照合する。逐次実行では要素数が127〜129なので、空・満杯は別に検査する。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test arrays
+cargo +stable test --locked -p stm-conformance --test sequential ring
+cargo +stable test --locked -p stm-conformance --test opacity -- \
+  --exact ring_fifo_without_an_observer m6::m6_ring_without_a_shared_log
+```
+
+`arrays` は空の取出しと満杯の挿入でそれぞれ `WouldBlock` を確認し、255件の挿入と
+取出しを2周行う。`ring_discards_buffered_writes_and_reuses_context` は末尾255で
+1セル目の書込後の `WriteFull`（`W=1`）と2セル目の書込後の `Budget`（予算15）を起こす。
+各失敗直後の全258セルが不変で、同じ作業領域で取出しに成功し、先頭だけが進むことを確認する。
+差分試験では予算0〜17を使う。`g03_ring_reloads_positions_and_resolves_the_new_slot` は
+コミット直前の競合を注入し、模擬ストアの読取応答で先頭・末尾が (254, 255) から
+(255, 0) に進む状況を作る。再試行時の挿入先は255から0、取出元は254から255に変わる。
+両操作の観測最大値はそれぞれ `[16, 2, 2]`、`[16, 3, 1]`、差はともに `[0, 0, 0]`。
+
+共有履歴なしの試験は長さ3での生産者・消費者間の FIFO と、長さ256での
+2ワーカーのペア列（seed 11・29、試行上限1・8）を分ける。後者では成功した挿入の
+戻り位置の度数、最終位置、初期・挿入 ID と取出し・残存 ID の多重集合、未使用域を照合する。
+FIFO の並行履歴は長さ3の有限探索で確認する。初期5セルは `ring-empty` が `[0,0,0,2,2]`、
+`ring-full` が `[0,11,22,1,0]`、`ring-wrap` が `[0,0,22,2,0]`。
+ワーカー0は99を挿入、ワーカー1は取出しを行い、各1試行、読書き合計最大4回、途中交代最大2回。
+全接頭辞の opacity と、同じ逐次順での FIFO 結果・全セルを検査する。
+全件探索後は `ring-<方式ID>.txt` の各ケースの完了数と `cutoff=0 shortest_failure=None`
+を確認する。反例は `ring-<方式ID>.failure.txt` の先頭行を再生し、`prefix` までを調べる。
+例えば NOrec の折返しの選択列を次のように再生する。
+
+```sh
+STM_REPLAY="$(grep -m1 '^ring-wrap ' target/stm-opacity/ring-norec-bounded.txt)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_norec -- --ignored --nocapture
+```
+
 ### 取引と上限
 
 表の `K` は最長経路、`R` と `W` は異なるセルの静的上限。容量が下回る場合も、

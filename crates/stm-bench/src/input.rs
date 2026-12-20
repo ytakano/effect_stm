@@ -4,7 +4,7 @@ use crate::{digest, measure::lookup};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
-use stm_workloads::{bank, bits};
+use stm_workloads::{bank, bits, ring};
 
 const BASELINE: [&str; 3] = ["global-try", "tl2-bounded", "norec-bounded"];
 pub const N: usize = 1024;
@@ -13,7 +13,11 @@ pub const EXTENDED_R: usize = 17;
 pub const W: usize = 8;
 pub const STRIDE: usize = N / 32;
 pub const BALANCE: u32 = 10_000_000;
-pub const GENERATOR: &str = "splitmix64-v1, initial state = seed xor (worker << 32); mixed: one random update per ten requests; bit-flip: one draw per request, next() % 32, slot 0";
+pub const RING_LEN: usize = 256;
+pub const RING_INITIAL: usize = RING_LEN / 2;
+pub const HEAD: usize = RING_LEN;
+pub const TAIL: usize = HEAD + 1;
+pub const GENERATOR: &str = "splitmix64-v1, initial state = seed xor (worker << 32); mixed: one random update per ten requests; bit-flip: one draw per request, next() % 32, slot 0; ring: one draw per pair, low bit 0 enqueues first; ID = 129 + worker * pairs + pair";
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -48,12 +52,13 @@ pub enum Workload {
     Transfer,
     Mixed,
     BitFlip,
+    Ring,
 }
 
 impl Workload {
     pub fn read_cap(self) -> usize {
         match self {
-            Self::BitFlip => EXTENDED_R,
+            Self::BitFlip | Self::Ring => EXTENDED_R,
             Self::Read8 | Self::PrivateInc | Self::HotInc | Self::Transfer | Self::Mixed => R,
         }
     }
@@ -68,6 +73,10 @@ impl Workload {
             Self::PrivateInc | Self::HotInc => {
                 &[(bank::increment::READ_BOUND, bank::increment::WRITE_BOUND)]
             }
+            Self::Ring => &[
+                (ring::enqueue::READ_BOUND, ring::enqueue::WRITE_BOUND),
+                (ring::dequeue::READ_BOUND, ring::dequeue::WRITE_BOUND),
+            ],
             Self::BitFlip => &[(bits::bit_flip::READ_BOUND, bits::bit_flip::WRITE_BOUND)],
         }
     }
@@ -80,6 +89,7 @@ impl Workload {
             Self::Transfer => "transfer",
             Self::Mixed => "mixed",
             Self::BitFlip => "bit-flip",
+            Self::Ring => "ring",
         }
     }
 
@@ -96,6 +106,14 @@ impl Workload {
             Self::HotInc | Self::PrivateInc => (
                 bank::increment::K,
                 format!("{:016x}", bank::increment::PROGRAM_HASH),
+            ),
+            Self::Ring => (
+                ring::enqueue::K.max(ring::dequeue::K),
+                digest(format!(
+                    "enqueue:{:016x};dequeue:{:016x}",
+                    ring::enqueue::PROGRAM_HASH,
+                    ring::dequeue::PROGRAM_HASH
+                )),
             ),
             Self::Mixed => (
                 bank::read8::K.max(bank::transfer::K),
@@ -243,6 +261,10 @@ impl Config {
                 || self.requests_per_worker.is_multiple_of(10),
             "mixed needs a multiple of ten requests"
         );
+        ensure!(
+            !self.workloads.contains(&Workload::Ring) || self.requests_per_worker.is_multiple_of(2),
+            "ring needs an even request count"
+        );
         // The most skewed transfer stream can debit a single account on
         // every request. Bound sums and aborted TL2 reservations as well.
         let requests = (self.requests_per_worker * self.workers.iter().max().unwrap()) as u64;
@@ -347,6 +369,8 @@ pub enum Operation {
     Increment(usize),
     Transfer(usize, usize, u32),
     BitFlip(usize, u32),
+    Enqueue(usize, usize, usize, u32),
+    Dequeue(usize, usize, usize),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -356,6 +380,8 @@ pub enum Kind {
     Increment,
     Transfer,
     BitFlip,
+    Enqueue,
+    Dequeue,
 }
 
 impl Operation {
@@ -365,6 +391,8 @@ impl Operation {
             Self::Increment(_) => Kind::Increment,
             Self::Transfer(..) => Kind::Transfer,
             Self::BitFlip(..) => Kind::BitFlip,
+            Self::Enqueue(..) => Kind::Enqueue,
+            Self::Dequeue(..) => Kind::Dequeue,
         }
     }
 }
@@ -395,14 +423,36 @@ impl SplitMix64 {
 impl Group {
     pub fn generate(self, count: usize) -> Input {
         use Workload::*;
-        let zeroed = matches!(self.workload, HotInc | PrivateInc | BitFlip);
-        let initial = vec![if zeroed { 0 } else { BALANCE }; N];
+        let initial = match self.workload {
+            Ring => {
+                let mut cells = vec![0; N];
+                for (i, cell) in cells[..RING_INITIAL].iter_mut().enumerate() {
+                    *cell = (i + 1) as u32;
+                }
+                cells[TAIL] = RING_INITIAL as u32;
+                cells
+            }
+            HotInc | PrivateInc | BitFlip => vec![0; N],
+            _ => vec![BALANCE; N],
+        };
         let streams = (0..self.workers)
             .map(|worker| {
                 let mut rng = SplitMix64(self.seed ^ ((worker as u64) << 32));
                 let mut update = 0;
                 let requests = (0..count)
                     .map(|index| match self.workload {
+                        Ring => {
+                            if index % 2 == 0 {
+                                update = rng.below(2);
+                            }
+                            if index % 2 == update {
+                                // Config bounds all 32 streams together to 1.6M pairs.
+                                let id = RING_INITIAL + 1 + worker * (count / 2) + index / 2;
+                                Operation::Enqueue(0, HEAD, TAIL, id as u32)
+                            } else {
+                                Operation::Dequeue(0, HEAD, TAIL)
+                            }
+                        }
                         HotInc => Operation::Increment(0),
                         BitFlip => Operation::BitFlip(0, rng.below(32) as u32),
                         PrivateInc => Operation::Increment(worker * STRIDE),
@@ -531,7 +581,9 @@ mod tests {
                 let mut transfers = 0;
                 for operation in stream.requests {
                     match operation {
-                        Operation::BitFlip(..) => panic!("unexpected extended operation"),
+                        Operation::BitFlip(..)
+                        | Operation::Enqueue(..)
+                        | Operation::Dequeue(..) => panic!("unexpected extended operation"),
                         Operation::Read8(slots) => {
                             assert!(unique(&slots) && slots.iter().all(|&i| i < N));
                             if group.workload == Workload::Mixed {

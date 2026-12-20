@@ -94,7 +94,7 @@ fn example<B: Backend>() -> Result<(), Error> {
 
 設定の `backends` に[方式ごとの ID](../crates/stm-backends/README.md)を列挙する。
 [選択表](../crates/stm-bench/src/measure.rs)は計測前に ID と負荷からバックエンドと生成モジュール、セル配置、許容する競合理由を選ぶ。
-標準の `execute::<B, LATENCY>` と拡張の `execute_bit_flip::<B, LATENCY>` で、生成関数を方式の具体型と要求別計時の有無で単相化する。トランザクション本体、入力生成、結果の再計算、集計は共通である。
+標準の `execute::<B, LATENCY>` と拡張の `execute_bit_flip::<B, LATENCY>`、`execute_ring::<B, LATENCY>` で、生成関数を方式の具体型と要求別計時の有無で単相化する。トランザクション本体、入力生成、結果の再計算、集計は共通である。
 計測後には実際に実行した型の `B::ID` をワーカー詳細にも記録し、設定と照合する。ベアメタルでは利用する方式だけを選択できる。
 
 ### 2.3 バックエンド実装用インターフェース
@@ -855,6 +855,13 @@ backoff = "none"
 `workloads = ["bit-flip"]` と `read_cap = 17` にし、処理率・遅延・診断の各24行を別々に検査・集計する。
 失敗した組は入力のスロット番号とビット番号、成功別の旧値と最終セルを照合する。
 [適合試験の再生](../crates/stm-conformance/README.md#dsl-拡張の試験)で同じビットの競合を再検査する。
+
+[ring 単独の短縮試験](../bench/README.md#ring-単独の短縮試験)も `workloads = ["ring"]` と
+`read_cap = 17` で各モード24行を検査する。各ワーカーの偶数個の要求を挿入と取出しの組に分ける。
+不一致時は初期 ID 1〜128、挿入成功 ID、取出し成功 ID と有効スロットを照合し、成功数から両位置を復元する。
+`operation=enqueue` と `dequeue` の `would_block` がそれぞれ満杯・空を示す。
+[適合試験の再生](../crates/stm-conformance/README.md#m6-2-の実行条件での照合)では空・満杯・折返しの FIFO 順も確認する。
+
 形式4では測定時の実行ファイルで `verify DIR`、`summarize DIR --out NEW` を実行する。旧形式1〜3も[測定時のバイナリで再検査](../bench/README.md#再集計と異常の調査)する。
 
 **M6で追加する設定と手順**　標準5負荷の [full.toml](../bench/full.toml) は `plan --config bench/full.toml --mode MODE --control-cpu CPU --worker-cpus LIST --out DIR` と `verify-plan DIR` で確認する。

@@ -15,6 +15,7 @@ pub fn operations(workload: Workload) -> &'static [Option<Kind>] {
         Workload::Transfer => &[None, Some(Transfer)],
         Workload::Mixed => &[None, Some(Read8), Some(Transfer)],
         Workload::BitFlip => &[None, Some(BitFlip)],
+        Workload::Ring => &[None, Some(Enqueue), Some(Dequeue)],
     }
 }
 
@@ -25,6 +26,8 @@ pub fn name(operation: Option<Kind>) -> &'static str {
         Some(Kind::Increment) => "increment",
         Some(Kind::Transfer) => "transfer",
         Some(Kind::BitFlip) => "bit-flip",
+        Some(Kind::Enqueue) => "enqueue",
+        Some(Kind::Dequeue) => "dequeue",
     }
 }
 
@@ -129,24 +132,54 @@ pub fn ratio(n: u64, d: u64) -> Option<f64> {
     (d != 0).then(|| n as f64 / d as f64)
 }
 
+// Return the interpolated quantile multiplied by the denominator. The
+// multiplier is 100 for nanosecond samples and 4 for signed hundredths
+// across seeds. Even the IQR of opposite p99 deltas fits in i128.
+pub fn scaled_quantile<T: Copy + Into<i128>>(
+    sorted: &[T],
+    numerator: usize,
+    denominator: usize,
+) -> Option<i128> {
+    debug_assert!(numerator <= denominator && denominator != 0);
+    // At most 32 * 100_000 requests or 100_000 seeds, times at most 100.
+    let position = sorted.len().checked_sub(1)? * numerator;
+    let lo = sorted[position / denominator].into();
+    let hi = sorted[position.div_ceil(denominator)].into();
+    Some(lo * denominator as i128 + (hi - lo) * (position % denominator) as i128)
+}
+
 #[derive(Default)]
 pub struct Latency {
     pub samples: usize,
-    pub p50: Option<f64>,
-    pub p95: Option<f64>,
-    pub p99: Option<f64>,
-    pub max: Option<f64>,
+    pub times: Option<Percentiles>,
+}
+
+// All four values have the same unit, 1/100 ns.
+#[derive(Clone, Copy)]
+pub struct Percentiles {
+    pub p50: i128,
+    pub p95: i128,
+    pub p99: i128,
+    pub max: i128,
+}
+
+impl Percentiles {
+    fn from_sorted(values: &[u64]) -> Option<Self> {
+        Some(Self {
+            p50: scaled_quantile(values, 50, 100)?,
+            p95: scaled_quantile(values, 95, 100)?,
+            p99: scaled_quantile(values, 99, 100)?,
+            max: i128::from(*values.last()?) * 100,
+        })
+    }
 }
 
 impl Latency {
-    fn reduce(mut values: Vec<f64>) -> Self {
-        values.sort_unstable_by(f64::total_cmp);
+    fn reduce(mut values: Vec<u64>) -> Self {
+        values.sort_unstable();
         Self {
             samples: values.len(),
-            p50: quantile(&values, 0.50),
-            p95: quantile(&values, 0.95),
-            p99: quantile(&values, 0.99),
-            max: values.last().copied(),
+            times: Percentiles::from_sorted(&values),
         }
     }
 }
@@ -195,7 +228,7 @@ impl Stats {
         latency_mode: bool,
     ) -> Result<Self> {
         let mut stats = Self::default();
-        let mut latency: [Vec<f64>; 3] = Default::default();
+        let mut latency: [Vec<u64>; 3] = Default::default();
         for worker in workers {
             let mut local = Counts::default();
             let (mut streak, mut longest) = (0, 0);
@@ -211,7 +244,7 @@ impl Stats {
                     streak = 0;
                 }
                 if latency_mode && let (Some(samples), Some(reason)) = (&worker.latency, outcome) {
-                    latency[reason].push(samples.ns[i] as f64);
+                    latency[reason].push(samples.ns[i]);
                 }
                 #[cfg(feature = "diagnostic")]
                 {
@@ -271,7 +304,7 @@ impl Stats {
                     &data.workers,
                     op,
                     row.max_attempts,
-                    false,
+                    row.workload == Workload::Ring,
                     summarize && data.mode == Mode::Latency,
                 )
             })
@@ -298,6 +331,31 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_latency_interpolation_includes_empty_and_full_width_endpoints() {
+        let empty = Latency::reduce(vec![]);
+        assert_eq!(empty.samples, 0);
+        assert!(empty.times.is_none());
+        for ns in [0, (1 << 53) + 1, u64::MAX] {
+            let single = Latency::reduce(vec![ns]);
+            assert_eq!(single.samples, 1);
+            let t = single.times.unwrap();
+            assert_eq!([t.p50, t.p95, t.p99, t.max], [100 * i128::from(ns); 4]);
+        }
+        let high = (1_u64 << 53) + 1;
+        let t = Latency::reduce(vec![high, high - 1]).times.unwrap();
+        let base = i128::from(high - 1) * 100;
+        assert_eq!(
+            [t.p50, t.p95, t.p99, t.max],
+            [base + 50, base + 95, base + 99, base + 100]
+        );
+        // Integer position with the last value excluded.
+        assert_eq!(
+            scaled_quantile(&[0_u64, high, u64::MAX], 50, 100),
+            Some(base + 100)
+        );
+    }
 
     #[test]
     fn failed_condition_is_a_non_conflicting_terminal_attempt() {

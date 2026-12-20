@@ -1,4 +1,5 @@
 //! Recompute the expected state and all run counts from the saved observations.
+mod ring;
 use crate::{
     input::{Group, Input, Mode, Operation, Workload},
     measure::{Measurement, Registration, Terminal, Worker},
@@ -104,7 +105,7 @@ impl Trial<'_> {
                 w.worker == id && w.cpu == self.manifest.environment.cpus[id].id,
                 "worker placement"
             );
-            ensure!(w.errors.is_empty(), "unexpected errors {:?}", w.errors);
+            let mut blocked = 0u64;
             ensure!(
                 w.successes.len() == n.div_ceil(64)
                     && w.values.len() == n
@@ -136,12 +137,22 @@ impl Trial<'_> {
                 let a = w.attempts[i];
                 ensure!(
                     (1..=self.limit).contains(&a)
-                        && w.conflicts[i] == a - u32::from(success)
+                        && w.conflicts[i] == a - u32::from(success || w.terminal[i].is_blocked())
                         && w.nonfinal_conflicts[i] == a - 1,
                     "worker attempt counts"
                 );
                 match &w.terminal[i] {
                     Terminal::Committed if success => (),
+                    terminal
+                        if !success
+                            && terminal.is_blocked()
+                            && self.group.workload == Workload::Ring
+                            && self.group.workers > 1 =>
+                    {
+                        blocked += 1;
+                        streak = 0;
+                        continue;
+                    }
                     Terminal::RetryLimit(last) if !success => {
                         ensure!(
                             self.backend.permits(
@@ -161,10 +172,7 @@ impl Trial<'_> {
                 }
                 let Some(value) = w.values[i] else {
                     ensure!(a == self.limit, "early retry limit");
-                    if matches!(
-                        op,
-                        Operation::Transfer(..) | Operation::Increment(_) | Operation::BitFlip(..)
-                    ) {
+                    if !matches!(op, Operation::Read8(_)) {
                         failed_updates += 1;
                     }
                     streak += 1;
@@ -174,6 +182,8 @@ impl Trial<'_> {
                 streak = 0;
                 commits += 1;
                 match *op {
+                    // Check both operations together once all worker lengths and outcomes are known.
+                    Operation::Enqueue(..) | Operation::Dequeue(..) => (),
                     Operation::BitFlip(slot, bit) => {
                         ensure!(
                             slot == 0 && bit < 32 && value <= 1,
@@ -221,8 +231,14 @@ impl Trial<'_> {
                 }
             }
             ensure!(
+                w.errors.len() == usize::from(blocked != 0)
+                    && w.errors.get("WouldBlock").copied().unwrap_or_default() == blocked,
+                "unexpected errors {:?}",
+                w.errors
+            );
+            ensure!(
                 w.commits == commits
-                    && w.retry_limit == n as u64 - commits
+                    && w.retry_limit == n as u64 - commits - blocked
                     && w.longest_retry_limit_streak == longest,
                 "worker totals"
             );
@@ -233,6 +249,9 @@ impl Trial<'_> {
             #[cfg(feature = "diagnostic")]
             w.diagnostic.check(self, w, data.elapsed_ns)?;
             check_conflicts(&self.backend, self.group.workload, w, n, failed_updates)?;
+        }
+        if self.group.workload == Workload::Ring {
+            return ring::check(self.input, data, cells);
         }
         ensure!(data.final_cells == cells, "final cell mismatch");
         if self.group.workload == Workload::BitFlip {
@@ -345,7 +364,13 @@ impl Trial<'_> {
             run.run_order
         );
         ensure!(
-            run.status == "ok" && run.invariant_ok && run.other_errors.is_empty(),
+            run.status == "ok"
+                && run.invariant_ok
+                && (run.other_errors.is_empty()
+                    || (self.group.workload == Workload::Ring
+                        && self.group.workers > 1
+                        && run.other_errors.len() == 1
+                        && run.other_errors.contains_key("WouldBlock"))),
             "unexpected status={:?}, invariant_ok={}, other_errors={:?}",
             run.status,
             run.invariant_ok,
@@ -354,12 +379,18 @@ impl Trial<'_> {
         let q = u128::from(run.requests);
         let a = u128::from(run.attempts);
         let c = u128::from(run.commits);
+        let blocked = u128::from(
+            run.other_errors
+                .get("WouldBlock")
+                .copied()
+                .unwrap_or_default(),
+        );
         ensure!(
-            q == c + u128::from(run.retry_limit)
-                && a == c + u128::from(run.conflicts)
+            q == c + u128::from(run.retry_limit) + blocked
+                && a == c + u128::from(run.conflicts) + blocked
                 && q <= a
                 && a <= q * u128::from(self.limit),
-            "count identities failed Q={q} A={a} C={c} L={} F={}",
+            "count identities failed Q={q} A={a} C={c} L={} F={} B={blocked}",
             run.retry_limit,
             run.conflicts
         );

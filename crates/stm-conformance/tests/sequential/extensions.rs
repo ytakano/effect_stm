@@ -212,6 +212,47 @@ fn c09_ring_norec() {
     queues::<Norec>();
 }
 
+fn failed_enqueue<B: Backend, const W: usize>(budget: u32, error: Error) {
+    let mut cells = [0; 258];
+    cells[254..].copy_from_slice(&[71, 99, 254, 255]);
+    let db = ring::Stm::<Inspect<B>, _>::new(cells);
+    let mut cx = ring::Context::<_, 3, W>::new();
+    let policy = Policy::max_attempts(8).unwrap();
+    let q = db.array(0).unwrap();
+    let h = db.tvar(256).unwrap();
+    let t = db.tvar(257).unwrap();
+    let push = ring::enqueue::bind(&db, q, h, t, 13).unwrap();
+    assert_eq!(
+        push.run(&mut cx, policy.with_instruction_budget(budget)),
+        single(Err(error))
+    );
+    assert_eq!(Inspect::<B>::snapshot(), cells);
+
+    // The next request fits even with W=1. It must see the old front
+    // and must not publish either write from the previous request.
+    let pop = ring::dequeue::bind(
+        &db,
+        db.array(0).unwrap(),
+        db.tvar(256).unwrap(),
+        db.tvar(257).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pop.run(&mut cx, policy), single(Ok(71)));
+    cells[256] = 255;
+    assert_eq!(db.into_values(), cells);
+}
+
+#[test]
+fn ring_discards_buffered_writes_and_reuses_context() {
+    fn check<B: Backend>() {
+        failed_enqueue::<B, 1>(256, Error::WriteFull);
+        failed_enqueue::<B, 2>(ring::enqueue::K - 1, Error::Budget);
+    }
+    check::<GlobalLock>();
+    check::<Tl2>();
+    check::<Norec>();
+}
+
 fn aliases<B: Backend>() {
     let policy = Policy::max_attempts(3).unwrap();
     for seed in 1..=100 {

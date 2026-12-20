@@ -2,7 +2,10 @@
 #[cfg(feature = "diagnostic")]
 use crate::diagnostic::{self, Measured};
 use crate::{
-    input::{EXTENDED_R, Group, Kind, Mode, N, Operation, R, STRIDE, Stream, W, Workload},
+    input::{
+        EXTENDED_R, Group, HEAD, Kind, Mode, N, Operation, R, RING_INITIAL, RING_LEN, STRIDE,
+        Stream, TAIL, W, Workload,
+    },
     placement::{Environment, pin},
     verify::Trial,
 };
@@ -20,7 +23,7 @@ use stm_backends::{Dcotl, Dctl, Multiverse, TwoPlsf};
 use stm_backends::{GlobalLock, Norec, Tl2};
 #[cfg(feature = "diagnostic")]
 use stm_backends::{NorecWithCounters, Tl2WithCounters};
-use stm_workloads::{bank, bits};
+use stm_workloads::{bank, bits, ring};
 
 type Offsets = fn(usize) -> Option<(usize, Option<usize>)>;
 type Conflicts = fn(Workload) -> &'static [Reason];
@@ -70,6 +73,7 @@ impl Registration {
     fn baseline<B: Backend>(mut self) -> Self {
         self.measured_id = B::ID;
         self.measure = |trial, policy| match trial.group.workload {
+            Workload::Ring => select_mode::<ring::Stm<B, N>>(trial, policy),
             Workload::BitFlip => select_mode::<bits::Stm<B, N>>(trial, policy),
             _ => select_mode::<bank::Stm<B, N>>(trial, policy),
         };
@@ -98,7 +102,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 // already hold the same cell lock to reserve the clock.
                 Workload::PrivateInc => &[ClockReservation],
                 Workload::HotInc | Workload::BitFlip => &[Read, WriteLock, Validation],
-                Workload::Transfer | Workload::Mixed => {
+                Workload::Transfer | Workload::Mixed | Workload::Ring => {
                     &[Read, WriteLock, ClockReservation, Validation]
                 }
             },
@@ -112,7 +116,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "1 validation, at most 1 clock CAS on conflict, nonrecycled scratch IDs",
             ),
             |workload| match workload {
-                Workload::BitFlip => &[],
+                Workload::BitFlip | Workload::Ring => &[],
                 Workload::Read8 | Workload::PrivateInc => &[],
                 // Every updating workload locks its entire read set.
                 // Stale reads fail the strict lock check before validation.
@@ -129,7 +133,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "nonrecycled scratch IDs",
             ),
             |workload| match workload {
-                Workload::BitFlip => &[],
+                Workload::BitFlip | Workload::Ring => &[],
                 Workload::Read8 | Workload::PrivateInc => &[],
                 Workload::HotInc | Workload::Transfer | Workload::Mixed => {
                     &[Read, WriteLock, Validation]
@@ -145,7 +149,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "1 lock attempt plus 4 polls, fresh priority on retry",
             ),
             |workload| match workload {
-                Workload::BitFlip => &[],
+                Workload::BitFlip | Workload::Ring => &[],
                 Workload::Read8 | Workload::PrivateInc => &[Begin],
                 Workload::HotInc | Workload::Transfer | Workload::Mixed => {
                     &[Begin, Read, WriteLock]
@@ -181,9 +185,11 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 Workload::HotInc => &[Begin, Read, Validation],
                 // Two flips of the same bit can restore the observed word,
                 // allowing revalidation and a second, failing CAS.
-                Workload::BitFlip | Workload::PrivateInc | Workload::Transfer | Workload::Mixed => {
-                    &[Begin, Read, WriteLock, Validation]
-                }
+                Workload::BitFlip
+                | Workload::Ring
+                | Workload::PrivateInc
+                | Workload::Transfer
+                | Workload::Mixed => &[Begin, Read, WriteLock, Validation],
             },
             // A NOrec reader can lose a revalidation race.
             &[WriteLock],
@@ -228,7 +234,14 @@ impl Registration {
             .iter()
             .copied()
             .filter(move |reason| {
-                workers > 1 && (op != Kind::Read8 || !self.update_only_conflicts.contains(reason))
+                // Passing NOrec revalidation after losing CAS #1 requires
+                // restored inputs. Both cursors can wrap, but a dequeuer
+                // also saw a unique ID which cannot be written again.
+                workers > 1
+                    && !(self.id == Norec::ID
+                        && op == Kind::Dequeue
+                        && *reason == Reason::WriteLock)
+                    && (op != Kind::Read8 || !self.update_only_conflicts.contains(reason))
             })
     }
 
@@ -241,12 +254,32 @@ impl Registration {
         workload: Workload,
         workers: usize,
         op: Kind,
+        requests_per_worker: usize,
     ) -> Vec<Terminal> {
+        // A second CAS requires a full turn of both cursors during
+        // this attempt. Losing it requires one more peer update.
+        let peers = (workers - 1) * requests_per_worker;
+        let can_lose_second = peers > 2 * RING_LEN;
+        // Count the request that observes the boundary as well.
+        let per_kind = workers * requests_per_worker / 2;
+        let can_block = workers > 1
+            && match op {
+                Kind::Enqueue => per_kind >= RING_LEN - RING_INITIAL,
+                Kind::Dequeue => per_kind > RING_INITIAL,
+                _ => false,
+            };
         std::iter::once(Terminal::Committed)
             .chain(
                 self.conflicts(workload, workers, op)
+                    .filter(|&reason| {
+                        !(self.id == Norec::ID
+                            && op == Kind::Enqueue
+                            && reason == Reason::WriteLock
+                            && !can_lose_second)
+                    })
                     .map(Terminal::RetryLimit),
             )
+            .chain(can_block.then(|| Terminal::Failed("WouldBlock".into())))
             .collect()
     }
 
@@ -306,6 +339,12 @@ pub enum Terminal {
     Committed,
     RetryLimit(Reason),
     Failed(String),
+}
+
+impl Terminal {
+    pub fn is_blocked(&self) -> bool {
+        matches!(self, Self::Failed(reason) if reason == "WouldBlock")
+    }
 }
 
 const CLOCK_SAMPLES: u64 = 4096;
@@ -548,7 +587,9 @@ impl<'a, B: Backend> Prepared<'a, B> {
                 .map_err(|e| anyhow::anyhow!("slot {slot}: {e:?}"))
         };
         Ok(match op {
-            Operation::BitFlip(..) => anyhow::bail!("unexpected extended operation"),
+            Operation::BitFlip(..) | Operation::Enqueue(..) | Operation::Dequeue(..) => {
+                anyhow::bail!("unexpected extended operation")
+            }
             Operation::Increment(slot) => Self::Increment(cell(slot)?),
             Operation::Transfer(from, to, n) => Self::Transfer(cell(from)?, cell(to)?, n),
             Operation::Read8([a, b, c, d, e, f, g, h]) => Self::Read8([
@@ -574,6 +615,29 @@ impl<'a, B: Backend> Flip<'a, B> {
         };
         let word = db.tvar(0).map_err(|e| anyhow::anyhow!("slot 0: {e:?}"))?;
         Ok(Self(word, bit))
+    }
+}
+
+struct QueueOp<'a, B: Backend> {
+    queue: ring::TArray<'a, B, N, 256>,
+    head: ring::TVar<'a, B, N>,
+    tail: ring::TVar<'a, B, N>,
+    enqueue: Option<u32>,
+}
+
+impl<'a, B: Backend> QueueOp<'a, B> {
+    fn new(db: &'a ring::Stm<B, N>, op: Operation) -> Result<Self> {
+        let enqueue = match op {
+            Operation::Enqueue(0, HEAD, TAIL, id) => Some(id),
+            Operation::Dequeue(0, HEAD, TAIL) => None,
+            _ => anyhow::bail!("invalid ring input"),
+        };
+        Ok(Self {
+            queue: db.array(0).map_err(|e| anyhow::anyhow!("ring: {e:?}"))?,
+            head: db.tvar(HEAD).map_err(|e| anyhow::anyhow!("head: {e:?}"))?,
+            tail: db.tvar(TAIL).map_err(|e| anyhow::anyhow!("tail: {e:?}"))?,
+            enqueue,
+        })
     }
 }
 
@@ -658,6 +722,54 @@ fn execute_bit_flip<'a, B: Backend, const LATENCY: bool>(
     }
 }
 
+#[inline(never)]
+fn execute_ring<'a, B: Backend, const LATENCY: bool>(
+    db: &'a ring::Stm<B, N>,
+    #[cfg(not(feature = "diagnostic"))] cx: &mut ring::Context<B, EXTENDED_R, W>,
+    #[cfg(feature = "diagnostic")] contexts: &mut [ring::Context<B, EXTENDED_R, W>],
+    policy: Policy,
+    requests: &mut std::vec::IntoIter<QueueOp<'a, B>>,
+    out: &mut Output,
+) {
+    for (
+        i,
+        QueueOp {
+            queue,
+            head,
+            tail,
+            enqueue,
+        },
+    ) in requests.enumerate()
+    {
+        match enqueue {
+            Some(id) => {
+                #[cfg(feature = "diagnostic")]
+                let cx = &mut contexts[0];
+                record!(
+                    out,
+                    i,
+                    LATENCY,
+                    cx,
+                    policy,
+                    ring::enqueue::bind(db, queue, head, tail, id)
+                )
+            }
+            None => {
+                #[cfg(feature = "diagnostic")]
+                let cx = &mut contexts[1];
+                record!(
+                    out,
+                    i,
+                    LATENCY,
+                    cx,
+                    policy,
+                    ring::dequeue::bind(db, queue, head, tail)
+                )
+            }
+        }
+    }
+}
+
 // Generated modules have distinct store, context and handle types. Share
 // worker setup, gating and teardown without erasing the types in the loop.
 trait Benchmark: Sized + Sync + 'static {
@@ -718,6 +830,7 @@ macro_rules! benchmark {
 
 benchmark!(bank, R, Prepared, execute, [Read8, Increment, Transfer]);
 benchmark!(bits, EXTENDED_R, Flip, execute_bit_flip, [BitFlip]);
+benchmark!(ring, EXTENDED_R, QueueOp, execute_ring, [Enqueue, Dequeue]);
 
 fn measure<S: Benchmark, const LATENCY: bool>(
     trial: &Trial<'_>,
@@ -993,3 +1106,6 @@ fn private_multiverse_layout_checks_the_last_history_word() {
     // first cell now shares a line with the second worker's value.
     assert!(backend.layout(group, aligned - 4, line).is_err());
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod ring_tests;

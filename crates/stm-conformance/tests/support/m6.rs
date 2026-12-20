@@ -1,10 +1,50 @@
 //! Reproduce the measurement inputs without depending on the bench crate.
-use stm::Policy;
+use stm::{Backend, Policy, Report};
+use stm_workloads::ring;
 
 pub const N: usize = 1024;
 pub const R: usize = 17;
 pub const W: usize = 8;
 pub const REQUESTS: usize = 1_000;
+
+pub fn ring_initial() -> [u32; N] {
+    let mut cells = [0; N];
+    for (id, slot) in (1..=128).zip(&mut cells) {
+        *slot = id;
+    }
+    cells[257] = 128;
+    cells
+}
+
+pub fn ring_requests(seed: u64, worker: u32) -> impl Iterator<Item = Option<u32>> {
+    let mut rng = SplitMix64::new(seed, worker);
+    let pairs = REQUESTS as u32 / 2;
+    (0..pairs).flat_map(move |pair| {
+        let item = Some(129 + worker * pairs + pair);
+        if rng.next() & 1 == 0 {
+            [item, None]
+        } else {
+            [None, item]
+        }
+    })
+}
+
+pub fn run_ring<B: Backend>(
+    db: &ring::Stm<B, N>,
+    cx: &mut ring::Context<B, R, W>,
+    policy: Policy,
+    item: Option<u32>,
+) -> Report<u32> {
+    let q = db.array(0).unwrap();
+    let h = db.tvar(256).unwrap();
+    let t = db.tvar(257).unwrap();
+    match item {
+        Some(id) => ring::enqueue::bind(db, q, h, t, id)
+            .unwrap()
+            .run(cx, policy),
+        None => ring::dequeue::bind(db, q, h, t).unwrap().run(cx, policy),
+    }
+}
 
 pub fn policy(limit: u32) -> Policy {
     Policy::max_attempts(limit)

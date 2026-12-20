@@ -549,6 +549,72 @@ seeds = [11, 29, 37]
         missing(metric("would_block_p99_ns"), &["q1", "median", "q3", "iqr"]);
     }
 
+    #[test]
+    fn latency_outliers_and_sub_nanosecond_deltas_print_exact_decimal_quartiles() {
+        let fixture = Fixture::run(
+            "exact",
+            "latency",
+            r#"
+backends = ["global-try"]
+workloads = ["read8"]
+workers = [1]
+requests_per_worker = 100
+max_attempts = [1, 8]
+seeds = [11, 29]
+"#,
+        );
+        let mut rows = fixture.rows();
+        for row in &mut rows {
+            let mut ns = vec![0_u64; 100];
+            if row["seed"] == 11 {
+                // At position 98.01 only the two largest measurements matter.
+                // These are the observed dequeue outliers, with the maximum
+                // lowered by 1 ns for the second attempt limit.
+                ns[0] = 2_863;
+                ns[1] = 3_362_268 - u64::from(row["max_attempts"] == 8);
+            } else {
+                ns[0] = u64::MAX;
+            }
+            let mut frequency = BTreeMap::new();
+            for &value in &ns {
+                *frequency.entry(value).or_insert(0_u64) += 1;
+            }
+            let elapsed = ns.iter().sum::<u64>();
+            row["elapsed_ns"] = json!(elapsed);
+            fixture.edit(row, |data| {
+                data["elapsed_ns"] = json!(elapsed);
+                let samples = &mut data["workers"][0]["latency"];
+                samples["ns"] = json!(ns);
+                samples["frequency"] = json!(frequency);
+            });
+        }
+        fixture.save(&rows);
+        let (pairs, summary, _) = fixture.tables("exact", &[]);
+        let sample = |limit, seed| pairs.row(GLOBAL, "1", limit, "read8", seed);
+        assert_eq!(sample("1", "11")["committed_p99_ns"], "36457.050000000");
+        assert_eq!(sample("8", "11")["committed_p99_ns"], "36457.040000000");
+        assert_eq!(sample("8", "11")["committed_p99_delta_ns"], "-0.010000000");
+        assert_eq!(
+            sample("1", "29")["committed_max_ns"],
+            "18446744073709551615.000000000"
+        );
+        assert_eq!(
+            sample("1", "29")["committed_p99_ns"],
+            "184467440737095516.150000000"
+        );
+        // Quartiles between 36457.05 and 184467440737095516.15 ns.
+        let p99 = summary.row(GLOBAL, "1", "1", "read8", "committed_p99_ns");
+        assert_eq!(p99["q1"], "46116860184301221.825000000");
+        assert_eq!(p99["median"], "92233720368565986.600000000");
+        assert_eq!(p99["q3"], "138350580552830751.375000000");
+        assert_eq!(p99["iqr"], "92233720368529529.550000000");
+        let delta = summary.row(GLOBAL, "1", "8", "read8", "committed_p99_delta_ns");
+        assert_eq!(delta["q1"], "-0.007500000");
+        assert_eq!(delta["median"], "-0.005000000");
+        assert_eq!(delta["q3"], "-0.002500000");
+        assert_eq!(delta["iqr"], "0.005000000");
+    }
+
     fn mixed(mode: &str) -> Fixture {
         let fixture = Fixture::run(
             &format!("mixed-{mode}"),

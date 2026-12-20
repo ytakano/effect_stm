@@ -2,7 +2,7 @@
 use super::{Inspect, single};
 use stm::{Backend, Error, Report};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::bits;
+use stm_workloads::{bits, ring};
 
 #[path = "../support/m6.rs"]
 mod inputs;
@@ -70,4 +70,36 @@ fn m6_bit_flip() {
     flip::<GlobalLock>();
     flip::<Tl2>();
     flip::<Norec>();
+}
+
+fn queue<B: Backend>() {
+    let policy = policy(8);
+    assert!(ring::enqueue::K.max(ring::dequeue::K) <= policy.instruction_budget());
+    for seed in 1..=100 {
+        let mut cells = inputs::ring_initial();
+        let mut fifo = super::fifo::Ring::<258>::new(cells[..258].try_into().unwrap());
+        let db = ring::Stm::<Inspect<B>, N>::new(cells);
+        let mut cx = ring::Context::<_, R, W>::new();
+        let mut requests = 0;
+        for item in inputs::ring_requests(seed, 0) {
+            let report = inputs::run_ring(&db, &mut cx, policy, item);
+            let expected = fifo.apply(item);
+            cells[..258].copy_from_slice(&fifo.cells);
+            check::<B>(seed, requests, report, expected, &cells);
+            requests += 1;
+        }
+        assert_eq!(requests, REQUESTS);
+        assert_eq!(db.into_values(), cells, "{} seed={seed}", B::ID);
+    }
+    println!(
+        "ring {} seeds=1..=100 requests={REQUESTS} cells={N} R={R} W={W}",
+        B::ID
+    );
+}
+
+#[test]
+fn m6_ring() {
+    queue::<GlobalLock>();
+    queue::<Tl2>();
+    queue::<Norec>();
 }

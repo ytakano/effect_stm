@@ -423,7 +423,7 @@ fn g02_g04_queue_boundaries() {
                     ]
                 );
             }
-            plain!(
+            let full = plain!(
                 ring::$push,
                 2,
                 1,
@@ -437,6 +437,8 @@ fn g02_g04_queue_boundaries() {
                     13
                 ]
             );
+            assert_eq!(full.attempts[0].writes, BTreeMap::from([(L - 1, 13)]));
+            assert_eq!(full.cells, state(last, last));
             plain!(
                 ring::$pop,
                 2,
@@ -454,6 +456,106 @@ fn g02_g04_queue_boundaries() {
     }
     queue!(3, enqueue3, dequeue3);
     queue!(256, enqueue, dequeue);
+}
+
+#[test]
+fn g03_ring_reloads_positions_and_resolves_the_new_slot() {
+    // The scripted snapshot has one item at 254. Between attempts another
+    // consumer and producer advance both positions, crossing the end.
+    let mut initial = [0; 258];
+    initial[254..].copy_from_slice(&[71, 83, 255, 0]);
+    for insert in [true, false] {
+        let d = if insert {
+            definition!(
+                ring::enqueue,
+                vec![Array(0), Slot(256), Slot(257), Scalar(13)]
+            )
+        } else {
+            definition!(ring::dequeue, vec![Array(0), Slot(256), Slot(257)])
+        };
+        let mut case = Case::new(initial, &d.inputs);
+        case.script = Script::from([
+            ((1, 1), Action::Read(254)),
+            ((1, 2), Action::Read(255)),
+            ((1, 5), Action::Conflict(ConflictReason::Validation)),
+        ]);
+        let mut usage = Usage::new();
+        for budget in 0..=d.k + 1 {
+            case.budget = budget;
+            let (actual, _) = compare::<3, 2, _, _>(
+                &d,
+                &case,
+                |policy| {
+                    let db = ring::Stm::<Mock, _>::new(initial);
+                    let mut cx = ring::Context::<_, 3, 2>::new();
+                    let q = db.array(0).unwrap();
+                    let h = db.tvar(256).unwrap();
+                    let t = db.tvar(257).unwrap();
+                    let report = if insert {
+                        ring::enqueue::bind(&db, q, h, t, 13)
+                            .unwrap()
+                            .run(&mut cx, policy)
+                    } else {
+                        ring::dequeue::bind(&db, q, h, t)
+                            .unwrap()
+                            .run(&mut cx, policy)
+                    };
+                    (report, db.into_values())
+                },
+                &mut usage,
+            );
+            let first = &actual.attempts[0];
+            let pending = if insert {
+                BTreeMap::from([(255, 13), (257, 0)])
+            } else {
+                BTreeMap::from([(256, 255)])
+            };
+            if budget < d.k {
+                assert_eq!(actual.outcome.result, Err(Fault::Budget));
+                if budget == d.k - 1 {
+                    assert_eq!(first.writes, pending);
+                }
+                continue;
+            }
+            assert_eq!(
+                actual.outcome,
+                Outcome {
+                    result: Ok(if insert { 0 } else { 83 }),
+                    attempts: 2,
+                    conflicts: 1
+                }
+            );
+            let second = &actual.attempts[1];
+            assert_eq!(first.writes, pending);
+            let mut expected = initial;
+            if insert {
+                assert_eq!(first.reads, BTreeMap::from([(256, 254), (257, 255)]));
+                assert_eq!(second.reads, BTreeMap::from([(256, 255), (257, 0)]));
+                assert_eq!(second.writes, BTreeMap::from([(0, 13), (257, 1)]));
+                expected[0] = 13;
+                expected[257] = 1;
+            } else {
+                assert_eq!(
+                    first.reads,
+                    BTreeMap::from([(254, 71), (256, 254), (257, 255)])
+                );
+                assert_eq!(
+                    second.reads,
+                    BTreeMap::from([(255, 83), (256, 255), (257, 0)])
+                );
+                assert_eq!(second.writes, BTreeMap::from([(256, 0)]));
+                expected[256] = 0;
+            }
+            assert_eq!(actual.cells, expected);
+        }
+        let effects = d.program().effects();
+        let bounds = [d.k, effects.read_bound(), effects.write_bound()];
+        println!(
+            "bounds ring::{} retry K/R/W={bounds:?} {}",
+            d.name,
+            summary(&usage, bounds)
+        );
+    }
 }
 
 #[test]

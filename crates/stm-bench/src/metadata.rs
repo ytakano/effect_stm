@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs};
-use stm_workloads::{bank, bits};
+use stm_workloads::{bank, bits, ring};
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +104,8 @@ impl Build {
             transaction!(bank, increment),
             transaction!(bank, transfer),
             transaction!(bits, bit_flip),
+            transaction!(ring, enqueue),
+            transaction!(ring, dequeue),
         ]
         .into();
         Ok(Self {
@@ -168,7 +170,12 @@ impl ExpectedTerminals {
                             workload,
                             workers,
                             operation,
-                            allowed: backend.expected_terminals(workload, workers, operation),
+                            allowed: backend.expected_terminals(
+                                workload,
+                                workers,
+                                operation,
+                                cfg.requests_per_worker,
+                            ),
                         });
                     }
                 }

@@ -117,7 +117,7 @@ diag="results/g05-diagnostic-$stamp"
 python3 bench/g05.py collect "$audit"
 python3 bench/g05.py collect "$diag" --diagnostic
 sha256sum "$audit/stm-bench" "$diag/stm-bench"
-rg 'measure::execute|(bank|bits)::.*Call|AttemptState|::(begin|read|write|commit)' "$audit/symbols.txt"
+rg 'measure::execute|(bank|bits|ring)::.*Call|AttemptState|::(begin|read|write|commit)' "$audit/symbols.txt"
 rg 'METERED|run_inner|charge|Attempt::|const K' "$audit/expanded.rs"
 ```
 
@@ -126,7 +126,7 @@ rg 'METERED|run_inner|charge|Attempt::|const K' "$audit/expanded.rs"
 通常ビルドでは Cargo が今回示した実行ファイルが `target/release/stm-bench` と異なれば収集を中止する。
 一致した場合は `artifact.json`、実行ファイルと
 同じリンクで出力した `target/release/stm-bench.map` を保存する。
-`execute` と `execute_bit_flip` の各単相化について ELF とマップのアドレスとサイズを照合する。
+`execute`、`execute_bit_flip`、`execute_ring` の各単相化について ELF とマップのアドレスとサイズを照合する。
 LLD のシンボル名に付くことがある ` (.llvm.数字列)` は、GNU nm と照合する際だけ除く。
 正規化後の重複は拒否し、SHA-256 は接尾辞を含む元ファイルで計算する。
 マップだけを削除した場合などに対応が取れなければ、
@@ -138,19 +138,19 @@ LLD のシンボル名に付くことがある ` (.llvm.数字列)` は、GNU nm
 
 1. `tree.txt` の通常依存、`link.map` の入力、`symbols.txt`、`disassembly.txt` に
    参照実装、コンパイラや TIR 実行器が入っていないことを確認する。
-2. `expanded.rs` の increment、transfer、read8、bit_flip の `run`、`run_inner`、`body`
+2. `expanded.rs` の increment、transfer、read8、bit_flip、enqueue、dequeue の `run`、`run_inner`、`body`
    を追う。予算が K 以上の入口から `METERED=false` に進み、
    各命令の `charge` が定数条件で除去できることを確認する。
-3. `disassembly.txt` で各方式の `stm_bench::measure::execute` と同モジュールの `execute_bit_flip` から、
+3. `disassembly.txt` で各方式の `stm_bench::measure::execute` と同モジュールの `execute_bit_flip`、`execute_ring` から、
    インライン化された箇所と呼出先の両方を調べる。入力の取引種別の選択と
    再試行の分岐を特定し、生成本体に TIR の命令ディスパッチがないこと、
    静的予算経路に命令ごとの減算・検査がないことを確認する。
    低予算用の分岐も残っていれば、K と入口の比較から両経路を区別する。
    読書き、CAS、間接呼出の対象、関数サイズ、スタックフレームも記録する。
 
-通常版は標準7方式の処理率・遅延の14経路と、bit-flip 3方式の6経路で、
+通常版は標準7方式の処理率・遅延の14経路と、bit-flip・ring 各3方式の各6経路の計26経路で、
 `LATENCY=false` の要求ループに時計読取がないことと、`LATENCY=true` の時刻取得位置を確認する。
-診断版は標準・bit-flip 各3方式の `Measured`、カウンタ・保持時間の取得箇所を追う。
+診断版は標準・bit-flip・ring 各3方式の計9経路で `Measured`、カウンタ・保持時間の取得箇所を追う。
 `private-inc` と `hot-inc` は同じ `increment`、
 `mixed` は `read8` と `transfer` を使う。コンパイラが複数の方式で同一の関数を共有する場合は、
 同じアドレスに対応するシンボルと各呼出元の両方を確認する。
@@ -253,12 +253,89 @@ NOrec では他の成功により語が元の値に戻ると、再検証後の2�
 各ビットの成功が m 回なら旧値1は ⌊m/2⌋ 回。1ワーカーでは各ビットの旧値が0から交互に現れる。
 並行時の順序は[適合試験の履歴再生](../crates/stm-conformance/README.md#dsl-拡張の試験)で別途検査する。
 
+## ring 単独の短縮試験
+
+[証跡の収集と判定](#証跡の収集と判定)で承認した実行ファイルを使う。
+各モードで3方式、1・2ワーカー、試行上限1・8、seed 11・29 の24行を検査する。
+
+```sh
+set -eu
+stamp="$(date +%Y%m%d-%H%M%S)-$$"
+for mode in throughput latency diagnostic
+do
+  count=100
+  bin=target/release/stm-bench
+  if [ "$mode" = throughput ]; then count=1000; fi
+  if [ "$mode" = diagnostic ]; then bin=target/diagnostic/release/stm-bench; fi
+  out="results/ring-$mode-$stamp"
+  sed -e 's/^workloads = .*/workloads = ["ring"]/' \
+      -e 's/^read_cap = 16/read_cap = 17/' \
+      -e "s/^requests_per_worker = .*/requests_per_worker = $count/" \
+      -e "s/throughput/$mode/" bench/smoke.toml > "$out.toml"
+  "$bin" run --config "$out.toml" --out "$out"
+  "$bin" verify "$out"
+  "$bin" summarize "$out"
+  test "$(wc -l < "$out/runs.jsonl")" -eq 24
+  test "$(wc -l < "$out/paired.csv")" -eq 73
+done
+diff -r "results/ring-latency-$stamp/inputs" "results/ring-diagnostic-$stamp/inputs"
+```
+
+- 初期配列の0〜127番は ID 1〜128、128〜255番は0。256番は先頭0、257番は末尾128、残りは0。
+  実効容量は255。要求数 q は各ワーカーで偶数とする。ワーカー・組の番号は0始まり。
+  SplitMix64 v1 を `seed xor (worker << 32)` で初期化し、2要求ごとに1回引く。
+  下位ビットが0なら挿入→取出し、1なら逆。挿入 ID は `129 + worker × (q / 2) + pair`。
+  seed 11 のワーカー0の先頭2件は `{"Dequeue":[0,256,257]}`、`{"Enqueue":[0,256,257,129]}`。
+  入力の先頭3引数は配列の基点と先頭・末尾を保管するスロット番号。
+- `enqueue` と `dequeue` の `[K, program_hash, READ_BOUND, WRITE_BOUND]` は順に
+  `[16,"ea9049c49b91149f",2,2]` と `[16,"7eef5d02419e7c8f",3,1]`。
+  `runs.jsonl` の `program_hash` は改行なしの ASCII 文字列
+  `enqueue:ea9049c49b91149f;dequeue:7eef5d02419e7c8f` の SHA-256。
+- 挿入成功時は更新前の末尾位置、取出し成功時は先頭要素の ID を返す。
+  並行時の `{"Failed":"WouldBlock"}` は値が `null`。両位置を読んで書込前に中止し、
+  最終試行は競合に含めず、連続上限到達も途切れる。ワーカーの `errors`、行の `other_errors` には
+  `WouldBlock` の件数を保存する。`paired.csv` の `would_block` と `would_block_rate` は
+  `operation=enqueue` が満杯、`dequeue` が空、`all` が両者の合計を対象にする。
+- 許容競合は Global Lock が `Begin`、TL2 が `Read`、`WriteLock`、`ClockReservation`、`Validation`。
+  NOrec は `Begin`、`Read`、`Validation` に加えて挿入だけ `WriteLock` を許す。
+  挿入が第1 CAS に失敗して再検証を通るには、他のワーカーによる挿入と取出しが各256件以上成功し、
+  両位置が元に戻る必要がある。第2 CAS の失敗（`WriteLock`）にはさらに他者の成功が1件必要。
+  取出しは一意な ID も読み、両位置が一周した後で同じ ID がその位置に戻ることはない。
+- `expected_terminals` は設定上の候補を示す。例えば2ワーカーで各512要求なら NOrec の
+  `WriteLock` は候補に入らず、各514要求なら挿入で候補に入る。全ワーカーの挿入要求が128件未満なら満杯、
+  取出し要求が129件未満なら空も候補から除く。実績はさらにワーカー別に検査する。他者の挿入成功数を I、
+  取出し成功数を D とすると、第2 CAS の回数 S とその失敗数 L₂ は
+  `256 × S ≤ min(I, D)`、`512 × S + L₂ ≤ I + D` を満たす。
+  診断版では S を CAS 総数からコミット成功数とコミット失敗数を引いて求め、L₂ に途中の競合も含める。
+  通常版では最終競合が `WriteLock` の件数を両方の下限に使う。
+- 診断の逐次成功1回の `(cas_attempts, validations, scanned_entries)` は、挿入が TL2 で
+  `(3,1,6)`、NOrec で `(1,0,2)`、取出しが順に `(2,1,7)`、`(1,0,3)`。
+  `WouldBlock` の最終試行では両方式とも2セルを読み、書込・コミット用 CAS は0回。
+  読取ログの検索で1項目を走査する。NOrec の読取中の再検証は別に加算する。
+
+不一致時は[再集計と異常の調査](#再集計と異常の調査)に従う。1ワーカーでは全要求が1試行で成功し、
+FIFO の戻り順と取出し済みスロットも含む全セルを照合する。並行時は成功数から両位置と残件数を復元し、
+各スロットへの挿入・取出し回数と、一意な ID の多重集合を照合する。未使用域や未書込のセルの不変性、
+各ワーカー内の位置の進み方、空や満杯に届く可能性も検査する。同じワーカーで未挿入の ID を
+先に取り出すことはできない。各取出しワーカーの観測した初期 ID が昇順で挿入 ID に先行し、
+同一生産者の ID は取出し順とその後に続く残存順の双方で昇順となることも確認する。これらは必要条件であり、
+並行 FIFO 順は[小規模な履歴の再生](../crates/stm-conformance/README.md#m6-2-の実行条件での照合)で確認する。
+
+通常の入力で空・満杯が生じない場合も次の試験で両方を再現できる。試験専用に Global Lock の取得を競合させ、
+2ワーカー分の固定入力で実 AOT の挿入・取出しを実行する。各操作800要求のうち満杯1件・空1件を
+検査・集計し、各操作の成功数543・655、上限到達数256・144と照合する。
+
+```sh
+cargo +stable test --locked -p stm-bench ring_
+cargo +stable test --locked -p stm-bench --features diagnostic ring_
+```
+
 ## 計時区間と計数の定義
 
-- 全モードで別ストアによるウォームアップ後に初期配列から再生成する。スレッド生成、固定、作業領域と要求数分の結果領域の確保を終えた全員が揃ってから開始ゲートを解放する。各ワーカーは計測するストア上で添字を検査し、要求順に TVar を用意してから準備完了を通知する。全ワーカーの終了後にこの配列を解放する。
+- 全モードで別ストアによるウォームアップ後に初期配列から再生成する。スレッド生成、固定、作業領域と要求数分の結果領域の確保を終えた全員が揃ってから開始ゲートを解放する。各ワーカーは計測するストア上で添字を検査し、要求順に TVar と必要な配列ハンドルを用意してから準備完了を通知する。全ワーカーの終了後にこの配列を解放する。
   準備に失敗した場合は開始を取り消し、生成済みスレッドをすべて回収する。失敗したワーカーの番号と原因は `failure.txt` で確認できる。
   `elapsed_ns` はゲート解放の直前から最後のワーカーが結果を書き終えた直後までの単調時計 `Instant` の差。処理率とその比に使うのは `throughput` の値だけ。
-- `latency` では TVar の取得後、`bind` の直前から再試行を含む `run` の戻りまでを各要求で計時する。ワーカー詳細の `latency.ns` は順番どおりのナノ秒値、`latency.frequency` はナノ秒値ごとの標本数。ゼロも保存する。
+- `latency` ではハンドルの取得後、`bind` の直前から再試行を含む `run` の戻りまでを各要求で計時する。ワーカー詳細の `latency.ns` は順番どおりのナノ秒値、`latency.frequency` はナノ秒値ごとの標本数。ゼロも保存する。
   `latency.clock` は配置後・開始前のワーカー別校正結果。`min_positive_delta_ns` は連続4,096区間の正の差の最小値（観測上の分解能）。
   `read_batch_ns / samples` は別に4,096回読み、結果を `black_box` に渡したループの1回あたりの費用（ns）。遅延標本からの差引きは行わない。
 - `diagnostic` ではワーカー別の `diagnostic.requests` に要求ごとの観測、`diagnostic.totals` に `counts` の和を保存する。
@@ -278,7 +355,7 @@ NOrec では他の成功により語が元の値に戻ると、再検証後の2�
 ## 保存形式と再生
 
 - 元設定を `config.toml` に保存し、解決した設定、生成条件、CPU と
-  `[K, program_hash, READ_BOUND, WRITE_BOUND]` を `manifest.json` に保存する。混在負荷には
+  `[K, program_hash, READ_BOUND, WRITE_BOUND]` を `manifest.json` に保存する。`mixed` には
   `read8:<16桁の小文字16進数>;transfer:<同形式>` の SHA-256 を使う。
 - `manifest.json` の `expected_terminals` は、設定した方式・負荷・ワーカー数・操作ごとの許容終了理由を列挙する。
   各行の `backend`、`workload`、`workers`、`operation` で対象を特定し、`allowed` をワーカー詳細の `terminal` と照合する。
@@ -290,7 +367,8 @@ NOrec では他の成功により語が元の値に戻ると、再検証後の2�
   要求は `Read8` の添字列、`Increment` の添字、`Transfer` の送金元・先・額、`BitFlip` の添字・ビット番号を持つ。
   ファイル全体の SHA-256 を入力ハッシュとする。手法と試行上限をまたいで
   同じ列を再生し、検証時に生成し直したバイト列と照合する。
-  混在負荷は各10件中1件を組内送金にするため10の倍数を指定する。
+  `mixed` は各10件中1件を組内送金にするため10の倍数を指定する。
+  `ring` の操作と保存引数、複合ハッシュの順序は[単独試験](#ring-単独の短縮試験)を参照。
 - ワーカーは明示指定または自動選択した各物理コアに1本ずつ固定する。
   物理コア不足時は開始しない。private-inc は32セル間隔で、
   計測対象のストアの実アドレスと各方式のセル配置から専用ラインを検査する。
@@ -354,6 +432,9 @@ NOrec では他の成功により語が元の値に戻ると、再検証後の2�
   `samples` は値のある反復数、`missing` は有効な組のうち値のない反復数を表す。
   比や差も各 seed で計算した後に等重みで集計する。反復をまたいで遅延標本を混ぜない。
   反復内と反復間で共通して、昇順の n 件の0始まり位置 `(n-1)q` を線形補間する。
+  遅延標本は `u64` のナノ秒値として保持する。反復内の百分位点は 1/100 ns、遅延についての反復間の
+  四分位点と四分位範囲は 1/400 ns 単位の整数で計算する。負の差も含め、小数点以下9桁の十進出力まで
+  補間結果を保持する。この桁数は時計の分解能を示すものではない。
   中央値と第1・第3四分位数、両四分位数の差を出す。全 seed を除外した条件も残し、
   標本数と欠測数は0、中央値・四分位数・四分位範囲は `NA` とする。`report.md` にも同じ統計と計測条件を載せる。
 
