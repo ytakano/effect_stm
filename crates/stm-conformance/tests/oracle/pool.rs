@@ -68,7 +68,6 @@ pub struct Allocator<const L: usize, const D: usize> {
 }
 
 impl<const L: usize, const D: usize> Allocator<L, D> {
-    const STRIDE: usize = 2 + D;
     const BITS: u32 = L.ilog2() + 1;
 
     pub fn new(scheme: Scheme) -> Self {
@@ -134,25 +133,37 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
     }
 
     pub fn cells<const N: usize>(&self, base: usize, root: u32, tail: u32) -> [u32; N] {
+        let (values, _) = self.values.as_chunks::<1>();
+        self.payload_cells(base, root, tail, values.try_into().unwrap())
+    }
+
+    pub fn payload_cells<const N: usize, const C: usize>(
+        &self,
+        base: usize,
+        root: u32,
+        tail: u32,
+        values: &[[u32; C]; L],
+    ) -> [u32; N] {
+        let stride = 1 + C + D;
         let mut cells = [0; N];
         let pool = &mut cells[base..];
         pool[0] = root;
         pool[1] = tail;
-        for i in 0..L {
-            let node = 2 + i * Self::STRIDE;
+        for (i, value) in values.iter().enumerate() {
+            let node = 2 + i * stride;
             pool[node] = 2 * self.generation[i] + 1;
-            pool[node + 1] = self.values[i];
-            pool[node + 2..node + Self::STRIDE].copy_from_slice(&self.links[i]);
+            pool[node + 1..node + 1 + C].copy_from_slice(value);
+            pool[node + 1 + C..node + stride].copy_from_slice(&self.links[i]);
         }
-        let (nodes, mut words) = pool.split_at_mut(2 + L * Self::STRIDE);
+        let (nodes, mut words) = pool.split_at_mut(2 + L * stride);
         for &i in &self.free {
-            nodes[2 + i * Self::STRIDE] -= 1;
+            nodes[2 + i * stride] -= 1;
         }
         match self.scheme {
             Scheme::List | Scheme::Workers(_) => {
                 let n = self.partitions();
                 for &i in self.free.iter().rev() {
-                    nodes[2 + i * Self::STRIDE + 2] = words[i % n];
+                    nodes[2 + i * stride + 1 + C] = words[i % n];
                     words[i % n] = (i + 1) as u32;
                 }
             }
@@ -180,9 +191,24 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
     // allocation data. A duplicate, a stale edge or an orphan must fail even
     // if the code constructing the expected image made the same mistake.
     pub fn audit(&self, cells: &[u32], base: usize) {
+        self.audit_payload::<1>(cells, base);
+    }
+
+    pub fn audit_payload<const C: usize>(&self, cells: &[u32], base: usize) {
+        self.audit_payload_with::<C>(cells, base, &mut Vec::with_capacity(1));
+    }
+
+    pub(crate) fn audit_payload_with<const C: usize>(
+        &self,
+        cells: &[u32],
+        base: usize,
+        todo: &mut Vec<u32>,
+    ) {
+        let stride = 1 + C + D;
         let pool = &cells[base..];
         let mut seen = [false; L];
-        let mut todo = vec![pool[0]];
+        todo.clear();
+        todo.push(pool[0]);
         while let Some(code) = todo.pop() {
             if code == 0 {
                 continue;
@@ -194,23 +220,23 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
                 !std::mem::replace(&mut seen[id - 1], true),
                 "duplicate edge to {id}"
             );
-            let node = 2 + (id - 1) * Self::STRIDE;
+            let node = 2 + (id - 1) * stride;
             assert_eq!(pool[node], 2 * generation + 1);
-            todo.extend_from_slice(&pool[node + 2..node + Self::STRIDE]);
+            todo.extend_from_slice(&pool[node + 1 + C..node + stride]);
         }
         if pool[1] != 0 {
             let id = (pool[1] % (1 << Self::BITS)) as usize;
             assert!((1..=L).contains(&id) && seen[id - 1]);
             let generation = pool[1] >> Self::BITS;
-            assert_eq!(pool[2 + (id - 1) * Self::STRIDE], 2 * generation + 1);
+            assert_eq!(pool[2 + (id - 1) * stride], 2 * generation + 1);
         }
-        let words = &pool[2 + L * Self::STRIDE..];
+        let words = &pool[2 + L * stride..];
         let mut visit_free = |i: usize| {
             assert!(
                 !std::mem::replace(&mut seen[i], true),
                 "duplicate free node {i}"
             );
-            assert_eq!(pool[2 + i * Self::STRIDE] % 2, 0);
+            assert_eq!(pool[2 + i * stride] % 2, 0);
         };
         match self.scheme {
             Scheme::List | Scheme::Workers(_) => {
@@ -221,7 +247,7 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
                         assert!(id <= L);
                         assert_eq!((id - 1) % n, list, "misplaced free node {id}");
                         visit_free(id - 1);
-                        id = pool[2 + (id - 1) * Self::STRIDE + 2] as usize;
+                        id = pool[2 + (id - 1) * stride + 1 + C] as usize;
                     }
                 }
             }

@@ -9,7 +9,8 @@ mod pool;
 #[doc(hidden)]
 pub use pool::PoolKind;
 pub use pool::{
-    Bitmap, FreeList, HierarchicalBitmap, Pool, PoolPolicy, Reservation, WorkerFreeList,
+    Bitmap, FreeList, HierarchicalBitmap, Pool, PoolPolicy, Reservation, TypedArena, TypedPool,
+    WorkerFreeList,
 };
 
 pub use stm_spi::{self as spi, Attempt, Backend, ConflictReason, Counters, Fault};
@@ -21,16 +22,38 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Compile a module of bounded transactions and its typed store API.
 ///
 /// A `pub mod` contains one or more `pub transaction` definitions taking
-/// `Var`, `Array<L>`, `Arena<L, D>` and `Pool<L, D>` handles and `u32` scalars and returning `u32`.
+/// `Var`, `Array<L>`, `Arena<L, D>` and `Pool<L, D>` handles. Inputs and
+/// results can be `u32`, `i32`, `u64`, `i64`, `bool` or module-local structs such as
+/// `pub struct Update { next: u32, enabled: bool }`. The macro generates a
+/// public Copy type with public scalar fields. Construct it by naming every
+/// field exactly once. Expressions run in source order. Access a field with
+/// `x.next`. Booleans support `true`, `false`, `!` and `==`.
+///
+/// Enums such as `pub enum Reply { Granted { remaining: u32 }, Full }` can
+/// be passed and returned by value. Use qualified variant names and a block
+/// per arm, as in `match x { Reply::Granted { remaining: n } => { n },
+/// Reply::Full => { 0 } }`. Bind every payload field once. The subject runs
+/// once and only the selected block executes. All variants must be covered
+/// exactly once. Only values with the same public type can join. An early
+/// return exits the innermost helper or transaction.
+///
 /// The DSL supports immutable
 /// `let` bindings, `if` without `else`, `return` or a final expression, checked
 /// `+`, `-`, `*`, `/`, `%`, shifts, bitwise `&`, `^`, `|`, unary `!` (also on
 /// booleans), comparisons `<` and `==`, and the built-ins `same_slot`, `read`,
 /// `write`, `abort(code)`, `check(condition)` and `retry()`. A false check or
 /// `retry()` returns [`Error::WouldBlock`]. Arbitrary Rust calls, macros,
-/// external state and unbounded loops are forbidden. Division or remainder by zero,
-/// arithmetic overflow and shifts by 32 or more return [`Error::Arithmetic`].
-/// Valid shifts discard displaced bits and shift in zeroes.
+/// external state and unbounded loops are forbidden.
+///
+/// Unsuffixed integer literals are `u32`. Use suffixes for other widths and
+/// signed values, including `-2147483648i32`. Arithmetic and comparisons
+/// require matching types. Use `cast::<i64>(x)` for a checked conversion.
+/// Unary minus takes a signed integer. Shifts take a `u32` count and
+/// discard displaced bits. Signed right shifts extend the sign bit.
+/// Out-of-range conversions, arithmetic overflow, division or remainder by
+/// zero, signed minimum divided by or reduced modulo -1, and shifts by the
+/// operand width or more return [`Error::Arithmetic`]. Only executed
+/// operations can fail. Variables and arrays still contain `u32` cells.
 ///
 /// Create an array handle with `db.array::<L>(base)`. The nonempty range
 /// must fit in the store. In `read(a[i])`, `write(a[i], x)` or `same_slot`,
@@ -55,6 +78,22 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Detaching a node leaves it allocated. Keep aliases consistent with the
 /// layout, since ordinary handles may also write arena cells.
 ///
+/// For a module-local record with scalar fields, e.g. `Reading`, use
+/// `Arena<L, D, Reading>` in the DSL. Create the store with
+/// `Stm::<B, N>::with_typed_arena::<L, D, Reading>(base)` and obtain the
+/// handle with `db.typed_arena()`. The root is followed by L zeroed nodes.
+/// Each node stores the fields in declaration order, then D links. Use
+/// `read(a[p].value)` to read the record or `read(a[p].value.id)` to read
+/// one field. Both forms work as write destinations. A whole write resolves
+/// the destination before evaluating the source and logs each cell in order.
+/// A failed attempt publishes none of these writes. The reservation is
+/// exclusive with a pool, and ordinary handles must lie outside its range.
+/// An explicit third `u32` type argument denotes the original scalar layout.
+/// In records, `bool`, `u32` and `i32` occupy one cell each. A `u64` or
+/// `i64` occupies two consecutive cells, low word first. Signed integers
+/// use two's complement. All selected cells are read before validating
+/// booleans (only 0 and 1 are valid) and reconstructing the typed values.
+///
 /// Use `Stm::<B, N>::with_pool::<L, D, FreeList>(base)` to reserve a
 /// fixed pool, then obtain a handle with `db.pool_for_worker(worker_id)`.
 /// The pool has both `root` and `tail`. Use `alloc(p)` to obtain a fresh,
@@ -62,8 +101,18 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// pool gives [`Error::WouldBlock`]. An invalid or stale reference gives
 /// [`Error::InvalidRef`]. Generations never wrap. All pool changes commit
 /// or roll back with the enclosing transaction. A store reserves one pool.
-/// Multiple pool arguments in one call must have the same shape and
+/// Multiple scalar pool arguments in one call must have the same shape and
 /// refer to that reservation. The DSL still distinguishes their references.
+///
+/// Use `Pool<L, D, Reading>` for a module-local record with scalar fields.
+/// Construct the store with `Stm::<B, N>::with_typed_pool::<L, D, Reading, M>(base)`
+/// and call `db.pool_for_worker(worker_id)` as for a scalar pool. A typed
+/// reservation takes one handle argument. Records and fields support the
+/// same operations as in a typed arena. Allocation clears every value cell
+/// and link. A write checks the original destination generation both before
+/// and after evaluating and encoding the source. Reuse of the same number on the
+/// right-hand side therefore causes [`Error::InvalidRef`].
+///
 /// All other handles must be disjoint from the reservation. `bind` infers the
 /// reservation type from the store and verifies ownership. For a pool
 /// transaction, use `Bounds::<M>` for the chosen policy. The features
@@ -89,9 +138,13 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// evaluate arguments once from left to right and inline the helper body.
 /// A helper return resumes the caller. Faults terminate the entire attempt.
 /// Cycles are forbidden even in unused definitions. Each inlined entry and
-/// return costs one instruction, and each entry reserves a result register.
+/// return costs one instruction, and each entry reserves the result width.
 /// Expanded programs allow 256 instructions, 64 registers, 32 cell inputs
-/// and 16 scalar inputs.
+/// and a total value input width of 16. A scalar occupies one component.
+/// A struct occupies one component per field, up to 16. An enum has at
+/// most 16 variants and uses one tag plus its largest payload, up to 16
+/// components in total. Constructing or copying an enum costs one
+/// instruction, as does each match and each executed arm yield.
 ///
 /// Each transaction's `bind` checks handle ownership and fixes the inputs.
 /// `Call::run` retries only conflicts and returns a [`Report`] after cleanup.

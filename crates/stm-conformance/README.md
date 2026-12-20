@@ -330,3 +330,445 @@ STM_REPLAY="$(grep '^worker-successor ' target/stm-opacity/structures-tl2-bounde
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
+
+## DSL の値型
+
+[values](../stm-workloads/src/values.rs) の `enable` は変更前の真偽値を返す。
+`confirm=false` のとき、先行する書込は `WouldBlock` で破棄される。
+`advance` は `Update` を補助関数と2回の反復に渡す。更新時には指定値を記録した後、
+2を加えて同じセルを上書きする。構築式で先に書いた `previous` が更新を実行し、
+次の `current` が自己書込を読む。Rust の公開フィールドと参照実行の成分は宣言順に並ぶ。
+`scatter` は2セルの配列の先頭に真偽値を記録し、`Update.next` 番目に2を書く。
+書込容量1なら添字0は成功、1は `WriteFull`、2以上は `OutOfBounds` となる。
+失敗後に全セルが不変で、同じ `Context` を使って直後に成功することを確認する。
+
+```rust
+use stm_workloads::values::{Context, Stm, Update, advance};
+fn example<B: stm::Backend>() -> Result<(), stm::Error> {
+    let db = Stm::<B, 1>::new([13]);
+    let x = Update { next: 7, enabled: true };
+    let call = advance::bind(&db, db.tvar(0)?, x)?;
+    let report = call.run(&mut Context::<_, 1, 1>::new(), stm::Policy::max_attempts(3)?);
+    let receipt = report.result?;
+    assert_eq!((receipt.previous, receipt.current), (13, 9));
+    assert_eq!(db.into_values(), [9]);
+    Ok(())
+}
+```
+
+| 取引 | I | regs | K | R | W |
+|---|---:|---:|---:|---:|---:|
+| enable | 19 | 11 | 16 | 1 | 1 |
+| advance | 17 | 10 | 16 | 1 | 1 |
+| scatter | 13 | 7 | 12 | 1 | 2 |
+
+[上限と予算](../../plan/dsl_value_types.md#上限と予算)に従い、値引数の合計幅と1値の幅は各16、
+ハンドルは32個、展開後は256命令・64レジスタまで。`legacy` は開始点 `cf4c507` の
+[112構成](tests/v2.txt)の引数、戻り値、v2 ハッシュ、I・regs・K・R・W を照合する。
+新しい値を含む差分試験は `run_typed` で入力の型・成分を先に照合し、全予算
+`0..=K+1` と各 SPI 操作での競合を試す。逐次試験は各取引・方式で100 seed × 1,000要求。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test legacy
+cargo +stable test --locked -p stm-conformance --test sequential extensions::values
+cargo +stable test --locked -p stm-conformance --test differential value_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential value_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+STM_REPLAY="$(grep '^advance-discard ' target/stm-opacity/values-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```
+
+`values-<方式ID>.txt` は1セルで `advance` と `enable` の成功・明示的な条件不成立を競合させる。
+読書きは各試行最大4回。`scatter-<方式ID>.txt` は2セルで異なる宛先の更新と、
+同じ宛先への上書き・範囲外による中止を競合させる。読書きは各試行最大3回。
+探索中は交代位置が決まった連続区間をまとめて実行許可する。
+各イベントごとの分岐と全接頭辞の検査は維持し、自動・手動再生は1イベントずつ実行する。
+
+### 列挙型と予約判定
+
+[quota](../stm-workloads/src/quota.rs) の `reserve` は要求サイズと管理費用の合計を空き容量と比較する。
+例えば空き100で `Request { bytes: 60, own_size: 4 }` を渡すと、残量を36にして
+`Ok(Admission::Granted { remaining: 36 })` を返す。予算6では書込を記録したところで
+次の構築命令が `Budget` となる。空き63なら6命令で `Ok(Admission::Insufficient)` を返す。
+逐次試験は `reserve_scalar` の返す1と直後の残量から許可結果を復元し、0なら不足として、
+型付き版と独立した広い整数のモデルの結果・全セルを照合する。
+
+`record` は許可の場合だけ残量を書き、不足なら書込容量0でも成功する。
+`audited` は先に監査カウンタを増やす。不足のときも更新が確定するが、
+`strict=true` なら `Aborted(7)` で破棄する。これらはそれぞれ独立した取引。
+列挙型は16バリアントまで。幅はタグ1と最大ペイロードの合計で16まで。
+
+| 取引 | I | regs | K | R | W |
+|---|---:|---:|---:|---:|---:|
+| reserve | 10 | 8 | 8 | 1 | 1 |
+| reserve_scalar | 8 | 4 | 7 | 1 | 1 |
+| record | 5 | 1 | 4 | 0 | 1 |
+| audited | 20 | 14 | 15 | 2 | 2 |
+
+`quota-<方式ID>.txt` は初期値 `[100, 7]`、各試行の読書き合計は予約2回、監査付き4回、記録1回。
+競合注入で両方向の分岐変更を試す。実バックエンドのテストではコミット直前に別の予約を実行し、
+楽観的な方式では再試行が別のアームを選ぶことを検査する。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test sequential extensions::quota
+cargo +stable test --locked -p stm-conformance --test differential quota_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential quota_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+STM_REPLAY="$(grep '^quota-audited ' target/stm-opacity/quota-norec-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_norec -- --ignored --nocapture
+```
+
+### 整数の演算と明示変換
+
+[integers](../stm-workloads/src/integers.rs) の4取引は先に `u32` の印を読み、
+下位1ビットを反転した値を書込ログに記録する。演算結果の `value` と、入力を比較した
+`less`、`equal` をまとめて返す。`Op::Neg` は符号付きでは単項負号、`unsigned64` では
+`0u64 - a` を選ぶ。`convert` は4型のすべての組合せで `cast::<T>(x)` による
+数値変換を行う。各整数は64ビットでも計算上は幅1。共有変数は引き続き1セル。
+
+```rust
+use stm_workloads::integers::{Context, Number, Op, Stm, Width, convert, signed64};
+fn example<B: stm::Backend>() -> Result<(), stm::Error> {
+    let db = Stm::<B, 1>::new([8]);
+    let mut cx = Context::<_, 1, 1>::new();
+    let policy = stm::Policy::max_attempts(3)?;
+    let shift = signed64::bind(&db, db.tvar(0)?, Op::Shr, -3, 0, 1)?;
+    assert_eq!(shift.run(&mut cx, policy).result?.value, -2);
+    let cast = convert::bind(&db, db.tvar(0)?, Number::I32 { n: -1 }, Width::U64)?;
+    assert_eq!(cast.run(&mut cx, policy).result, Err(stm::Error::Arithmetic));
+    assert_eq!(db.into_values(), [9]);
+    Ok(())
+}
+```
+
+| 取引 | I | regs | K | R | W | 算術失敗までの命令数 |
+|---|---:|---:|---:|---:|---:|---:|
+| signed32 / unsigned64 / signed64 | 31 | 17 | 9 | 1 | 1 | 5 |
+| convert | 61 | 60 | 10 | 1 | 1 | 6 |
+
+予算3なら印の書込記録の直後に `Budget` となる。逐次試験は広い整数で計算した値を
+変換先の範囲と照合する。差分試験では選ばれないリテラル同士の演算失敗、同名の
+補助関数 `cast(x)`、2回の反復も検査する。`integers-<方式ID>.txt` は1セル、
+各試行の読書き合計は最大2回。算術失敗、予算切れ、2件とも成功する経路を含む。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test sequential extensions::integers
+cargo +stable test --locked -p stm-conformance --test differential integer_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential integer_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+STM_REPLAY="$(grep '^integers-i64-rem ' target/stm-opacity/integers-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```
+
+## 型付き Arena
+
+[readings](../stm-workloads/src/readings.rs) は `Reading { id: u32, value: u32 }` を
+`Arena<2, 1, Reading>` に格納する。先頭が0なら `[root, id0, value0, link0, id1, value1, link1]`
+の7セル。ゼロ初期化はストア構築時の1回だけで、`typed_arena()` は同じ予約へのハンドルを返す。
+予約は1件まで。型・所属・形の違いはコンパイル時に、別ストアのハンドルは `bind` で
+`ForeignStore` として拒否する。予約と重なる変数・配列・従来の Arena は `OutOfBounds`。
+予約領域の外では従来どおりそれらを重ねられる。
+
+```rust
+use stm_workloads::readings::{Context, Reading, Stm, replace};
+fn example<B: stm::Backend>() -> Result<(), stm::Error> {
+    let db = Stm::<B, 7>::with_typed_arena::<2, 1, Reading>(0)?;
+    let x = Reading { id: 1, value: 10 };
+    let call = replace::bind(&db, db.typed_arena()?, x)?;
+    let mut cx = Context::<_, 2, 2>::new();
+    let old = call.run(&mut cx, stm::Policy::max_attempts(3)?).result?;
+    assert_eq!(old, Reading { id: 0, value: 0 });
+    assert_eq!(db.into_values(), [0, 1, 10, 0, 0, 0, 0]);
+    Ok(())
+}
+```
+
+| 取引 | I | regs | K | R | W |
+|---|---:|---:|---:|---:|---:|
+| replace | 8 | 5 | 8 | 2 | 2 |
+| observe | 11 | 8 | 7 | 4 | 0 |
+| revise | 22 | 15 | 21 | 4 | 4 |
+| connect | 14 | 11 | 14 | 4 | 2 |
+| follow | 11 | 8 | 11 | 4 | 1 |
+
+`replace` は各アクセスで1回だけ場所を解決し、宣言順に2セルずつ読む・書く。
+予算6では第1フィールドの書込後に `Budget`、書込容量1では第2フィールドで `WriteFull` となり、
+どちらも予約領域と隣接セルは不変。`observe` は全体の読取とフィールドごとの読取を選べる。
+`read(a[p].value).id` は両セルを読み、`read(a[p].value.id)` は先頭セルだけを読む。
+`revise` は値全体を記録し、その値をフィールドごとに読み直して更新し、最後に全体を返す。
+このため読取は全て保留中の書込で満たせる。表の上限は全分岐と再アクセスを含めて算出した。
+`connect` は root とリンクを書き、`follow` はそれらをたどって次の値を得る。
+
+逐次試験は3方式で取引ごとに100 seed × 1,000要求を実行し、論理モデルから復元した
+全9セル（前後の番兵を含む）を毎回照合する。並行試験は `(1,10)` と `(2,20)` の
+混在を途中の応答で検出し、中止後にも拒否する。`readings-<方式ID>.txt` の7条件では
+7セル、2ワーカー、各1試行、割込み2回まで、各試行の読書き合計は最大8回。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test visibility typed_arena -- --nocapture
+cargo +stable test --locked -p stm-conformance --test sequential extensions::readings
+cargo +stable test --locked -p stm-conformance --test differential reading_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential reading_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+STM_REPLAY="$(grep '^readings-fields ' target/stm-opacity/readings-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```
+
+## 型付き Pool
+
+[chains](../stm-workloads/src/chains.rs) の `prepend` と `pop` は
+`Pool<4, 1, Reading>` の先頭に追加・取出しを行う。空なら `pop` は `WouldBlock`。
+FreeList で先頭が0なら19セルを使う。root と tail の後に
+`[状態, id, value, link]` が4組、その後に空きリストの先頭が続く。
+使用中の参照は番号と世代を含み、空きノードの link は次の空き番号を保持する。
+
+```rust
+use stm_workloads::chains::{Context, Reading, Stm, pop, prepend};
+fn example<B: stm::Backend>() -> Result<(), stm::Error> {
+    let db = Stm::<B, 19>::with_typed_pool::<4, 1, Reading, stm::FreeList>(0)?;
+    let mut cx = Context::<_, 11, 9>::new();
+    let policy = stm::Policy::max_attempts(3)?;
+    let x = Reading { id: 1, value: 10 };
+    let add = prepend::bind(&db, db.pool_for_worker(0)?, x)?;
+    assert_eq!(add.run(&mut cx, policy).result?, 1);
+    let take = pop::bind(&db, db.pool_for_worker(1)?)?;
+    assert_eq!(take.run(&mut cx, policy).result?, x);
+    Ok(())
+}
+```
+
+`install`、`peek`、`exchange`、`cycle` は別ストアの `Pool<1, 2, Reading>` 用。
+全方式で8セルを使う。`install` は確保直後に両リンクが空であることを調べ、
+新しい値を書き込む前に読んだ初期値を返す。`peek` は全体またはフィールド単位で読む。
+`exchange` はモード0で全体、1で第2フィールドを更新し、更新後の値を返す。
+2と3では右辺で解放し、3では同じ番号を再確保する。どちらも元の宛先を
+再検査して `InvalidRef` になる。4では書込後に `Aborted(7)`。
+`cycle` はモード0で解放・再確保、7で取出しを行う。1〜4で二重解放や古い
+参照の使用、5と6で再確保後の `retry()` と `abort(7)` を検査する。
+
+表の各欄は展開命令数 I、仮想レジスタ数、K、R、W の順。WorkerFreeList は
+先頭の2取引と `visit` で4分割、容量1で1分割。各取引の `Bounds::<M>` は
+`K`、`READ_BOUND`、`WRITE_BOUND`、`PROGRAM_HASH` を公開する。
+I と仮想レジスタ数はホストで `VerifiedProgram` の `expanded_len()` と
+`registers().len()` から取得できる。
+
+| 取引 | FreeList | Bitmap | HierarchicalBitmap | WorkerFreeList |
+|---|---|---|---|---|
+| prepend | 43/16/43/11/9 | 42/18/42/10/9 | 42/16/42/10/9 | 49/20/49/14/9 |
+| pop | 36/16/35/11/4 | 35/16/34/11/3 | 35/16/34/11/3 | 36/16/35/11/4 |
+| install | 54/23/54/8/8 | 53/25/53/8/8 | 53/23/53/8/8 | 54/24/54/8/8 |
+| peek | 27/14/19/8/0 | 27/14/19/8/0 | 27/14/19/8/0 | 27/14/19/8/0 |
+| exchange | 96/41/62/8/8 | 94/43/60/8/8 | 94/41/60/8/8 | 96/42/62/8/8 |
+| cycle | 103/43/77/8/8 | 100/45/75/8/8 | 100/43/75/8/8 | 103/44/77/8/8 |
+| visit（試験専用） | 62/27/62/17/12 | 124/61/124/48/11 | 78/33/78/20/15 | 68/31/68/20/12 |
+
+全12組で公開6取引をそれぞれ100 seed × 1,000要求実行し、番兵・世代・未使用の値・
+管理情報を含む全セルを照合する。実バックエンドでは書込ごとに中止・ログ容量不足・
+競合を注入し、同じ作業領域で続けて実行する。差分試験では各操作の前と予算
+`0..=K+1` を組み合わせる。再試行で確保候補が変わる例は1回目の確定直前に
+競合させ、先頭取出し後の状態からやり直す。
+
+[visit](tests/support/typed_words.rs) は1,025ノードのうち1件だけを空けた試験用取引で、
+確保と解放に伴う管理セルの更新順、tail の書込と再読、再使用時の初期値を検査する。
+実バックエンドで各書込の直後に中断し、3段の階層ビットマップでは管理語の
+更新中に書込ログが満杯になる場合も検査する。
+`wide` で31・32・33・1023・1024・1025番のいずれかを再利用する試験を
+各組100 seed × 1,000要求に広げ、毎回4,140セルを照合する。
+WorkerFreeList は4分割である。
+
+並行探索は各方式で2ワーカー各1試行、割込み2回まで。
+`chains-<方式ID>.txt` は8セル・読書き合計が各試行最大25回の20条件で、空き・
+全体と個別の読取・再確保・右辺での解放を扱う。`chains-stack-<方式ID>.txt`
+は22セル・最大23回の12条件で、最後の空き、満杯時の取出し、同じ先頭の取出しを扱う。
+混在した値を読んだ履歴は実行中・中止後ともに拒否する。
+記録を使わない実スレッドでも、最後の空きの競合と再利用中の読取を調べる。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test visibility typed_pool -- --nocapture
+cargo +stable test --locked -p stm-conformance --test sequential extensions::chains
+cargo +stable test --locked -p stm-conformance --features wide --release --test sequential typed_words
+cargo +stable test --locked -p stm-conformance --test pool_faults
+cargo +stable test --locked -p stm-conformance --release --test pool_faults
+cargo +stable test --locked -p stm-conformance --test differential chain_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential chain_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+STM_REPLAY="$(grep '^chains-worker-fields ' target/stm-opacity/chains-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```
+
+## 型付きリストと二分探索木
+
+[chains](../stm-workloads/src/chains.rs) は `Reading { id: u32, value: u32 }` を格納する。
+リストは上記の `prepend` で重複する id も先頭に追加できる。`erase` は先頭3件のうち
+最初に一致した id のノードを削除して1を返す。末端まで調べて不在なら0を返す。
+4件目が残っていればその id にかかわらず `Aborted(3)` で中止する。
+
+木の `insert` と `remove` は根と左右の葉だけを探索し、成功時に1、
+重複挿入や存在しないキーの削除では無変更で0を返す。孫の位置への挿入は
+確保前に `Aborted(3)` で中止する。下の例では左右の子を持つ根を削除する。
+後継の右の葉から `id` と `value` をまとめて根に移し、右リンクを外して葉を解放する。
+根の番号は変わらない。
+
+```rust
+use stm_workloads::chains::{Context, Reading, Stm, insert, remove};
+fn example<B: stm::Backend>() -> Result<(), stm::Error> {
+    let db = Stm::<B, 18>::with_typed_pool::<3, 2, Reading, stm::FreeList>(0)?;
+    let mut cx = Context::<_, 18, 18>::new();
+    let policy = stm::Policy::max_attempts(3)?;
+    for (id, value) in [(2, 20), (1, 10), (3, 30)] {
+        let call = insert::bind(&db, db.pool_for_worker(0)?, Reading { id, value })?;
+        assert_eq!(call.run(&mut cx, policy).result?, 1);
+    }
+    let call = remove::bind(&db, db.pool_for_worker(0)?, 2)?;
+    assert_eq!(call.run(&mut cx, policy).result?, 1);
+    assert_eq!(&db.into_values()[3..5], &[3, 30]);
+    Ok(())
+}
+```
+
+各欄は I / レジスタ数 / K / R / W。WorkerFreeList はリストで4分割、木で3分割し、
+予約領域は順に22、20セル。他の3方式は19、18セル。各操作を1取引で行う。
+
+| 取引 | FreeList | Bitmap | HierarchicalBitmap | WorkerFreeList |
+|---|---|---|---|---|
+| erase | 144/62/78/19/12 | 141/62/77/19/9 | 141/62/77/19/9 | 144/62/78/22/12 |
+| insert | 134/54/75/18/18 | 132/58/74/18/18 | 132/54/74/18/18 | 142/60/79/20/19 |
+| remove | 163/63/70/18/18 | 158/63/69/18/17 | 158/63/69/18/17 | 163/63/70/20/20 |
+
+全12組で38境界例と4取引各100 seed × 1,000要求を照合する。各 seed で容量を
+超える回数の追加と削除を成功させる。リストの順序、木の中間順、全フィールド、
+到達集合、空き集合、解放済みの値や世代を含む全22セルを独立モデルと比較する。
+後継を移す途中の `ReadFull` と `WriteFull`、各書込直後の中止・競合を含め、
+失敗後は同じ作業領域を再利用する。
+
+`catalog-<方式ID>.txt` には各バックエンドで空き管理4方式 × 6場面の選択列を記録する。
+2ワーカー各1試行、割込み2回まで、各試行の読書き合計は最大26回。
+重複、隣接ノードの削除、探索の打切り、後継移動を扱う。
+新旧のフィールドが混在する履歴は実行中・中止後ともに拒否する。
+別に、読取中の解放・再確保と、実スレッドによる各場面の競合も検査する。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test visibility catalog -- --nocapture
+cargo +stable test --locked -p stm-conformance --test sequential extensions::catalog
+cargo +stable test --locked -p stm-conformance --test pool_faults catalog_faults
+cargo +stable test --locked -p stm-conformance --release --test pool_faults catalog_faults
+cargo +stable test --locked -p stm-conformance --test differential catalog_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential catalog_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+STM_REPLAY="$(grep '^catalog-worker-successor ' target/stm-opacity/catalog-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```
+
+## 複数ワードの共有フィールド
+
+[samples](../stm-workloads/src/samples.rs) の `Sample { valid: bool, count: u64 }` は
+値幅2、格納時は真偽値・カウンター下位・上位の順で3セルを使う。
+`assign` は旧値を返す。下の例では全体を書き込み、`fetch` でフィールドごとに読み直す。
+最後の引数を `true` にして `assign` を呼ぶと、両フィールドの書込記録後に `Aborted(7)` となる。
+
+```rust
+use stm_workloads::samples::{Context, Sample, Stm, assign, fetch};
+fn example<B: stm::Backend>() -> Result<(), stm::Error> {
+    let db = Stm::<B, 9>::with_typed_arena::<2, 1, Sample>(0)?;
+    let nodes = db.typed_arena()?;
+    let x = Sample { valid: true, count: 4_294_967_298 };
+    let mut cx = Context::<_, 3, 3>::new();
+    let policy = stm::Policy::max_attempts(2)?;
+    let set = assign::bind(&db, nodes, 0, x, false, false)?;
+    assert_eq!(set.run(&mut cx, policy).result?, Sample { valid: false, count: 0 });
+    let get = fetch::bind(&db, db.typed_arena()?, 0, true)?;
+    assert_eq!(get.run(&mut cx, policy).result?, x);
+    assert_eq!(db.into_values(), [0, 1, 2, 1, 0, 0, 0, 0, 0]);
+    Ok(())
+}
+```
+
+`Packet` は宣言順に `bool, i32, u32, i64, bool, u64` の6成分を8セルに格納する。
+符号付き整数は2の補数で表す。`revise_packet` は旧値を読み、root と第2リンクを対象ノードに向け、
+全体またはフィールドごとに書き込む。この Arena は21セル。単一の64ビットフィールドを
+選んだときはその2語だけを読み書きする。配置と命令の内訳は
+[符号化と課金](../../plan/typed_nodes.md#n4-の符号化と課金)を参照。
+
+| 取引 | I | regs | K | R | W |
+|---|---:|---:|---:|---:|---:|
+| assign | 29 | 17 | 28 | 3 | 6 |
+| fetch | 19 | 14 | 11 | 6 | 0 |
+| revise_packet | 61 | 38 | 44 | 8 | 18 |
+
+`Pool<1, 2, Sample>` は全方式で9セル。`start` は1件を確保し、ゼロ化された値と
+両リンクを確認してから格納する。`inspect` は値を読み、`publish` のモード0と1は
+全体またはフィールド単位で書き込んで全体を読み返す。モード2は `count` の右辺で
+解放・再確保するため、符号化後の宛先検査が `InvalidRef` を返す。モード3は書込記録後に
+`Aborted(7)` で中止する。`recycle` は値を取り出して解放し、`remove=false` なら
+再確保して初期値を返す。空の読取・更新・解放と満杯時の確保は `WouldBlock` になる。
+
+`Pool<2, 2, Packet>` のスタックは第2リンクを使う。`push_packet` は確保後の初期値を返し、
+`take_packet` は各フィールドを読んでから先頭を外す。WorkerFreeList の分割数は
+Sample で1、Packet で2。スタックの予約は WorkerFreeList で26セル、他の方式で25セル。
+各欄は I / レジスタ数 / K / R / W。分岐の組合せや同じセルへの再アクセスを含む静的上限を示す。
+
+| 取引 | FreeList | Bitmap | HierarchicalBitmap | WorkerFreeList |
+|---|---|---|---|---|
+| start | 63/29/63/9/9 | 62/31/62/9/9 | 62/29/62/9/9 | 63/30/63/9/9 |
+| inspect | 35/20/23/9/0 | 35/20/23/9/0 | 35/20/23/9/0 | 35/20/23/9/0 |
+| publish | 113/50/61/9/9 | 111/52/59/9/9 | 111/50/59/9/9 | 113/51/61/9/9 |
+| recycle | 84/39/82/9/9 | 82/41/80/9/9 | 82/39/80/9/9 | 84/40/82/9/9 |
+| push_packet | 82/38/82/20/22 | 81/40/81/19/22 | 81/38/81/19/22 | 84/40/84/21/22 |
+| take_packet | 69/37/68/22/4 | 68/37/67/22/3 | 68/37/67/22/3 | 69/37/68/22/4 |
+
+全体の読取は全語を読んでから、宣言順にすべての真偽値を検査し、各成分を復元する。
+0と1以外の符号は `OutOfBounds`。同じ値に未読の語があれば、その読取エラーが先になる。
+例の `assign` に予算17を与えると下位語の書込直後に `Budget`、書込容量2では上位語で
+`WriteFull` になる。どちらも全セルを保持する。差分試験では各 SPI 操作に競合を注入し、
+各予算で操作列と結果を照合する。独立モデルと実 STM の比較は取引・構成ごとに
+100 seed × 1,000要求、Arena 3取引 × 3方式と Pool 6取引 × 12組で計810万要求。
+
+[試験専用の2取引](tests/support/word_failures.rs)は、`count` の両語を書いた後で
+同じ `Sample` を読み、`count + 1u64` を返す。真偽値を修復するオプションを設け、
+初期符号が不正で `count = u64::MAX` の場合、修復を省くと `OutOfBounds`、
+修復すると `Arithmetic` になる順序も検査する。どちらも元の全セルを保持し、
+同一ストアと作業領域で次の要求を成功させる。両取引でさらに150万要求を照合する。
+
+| 取引 | I | regs | K | R | W |
+|---|---:|---:|---:|---:|---:|
+| adjust_arena | 19 | 13 | 19 | 3 | 3 |
+
+| 取引 | FreeList | Bitmap | HierarchicalBitmap | WorkerFreeList |
+|---|---|---|---|---|
+| adjust_pool | 38/20/38/9/3 | 38/20/38/9/3 | 38/20/38/9/3 | 38/20/38/9/3 |
+
+有限探索は各方式で2ワーカー各1試行、途中交代は最大2回。初期値・試行ごとの読書きの
+合計上限・選択列を次のファイルに記録する。上位語を読む前に相手が更新した場合や、
+旧値と新値の混在を観測して中止した場合の履歴も検査する。
+
+| ファイル名末尾が `<方式ID>.txt` の記録 | セル数 | 場面数 | 読書き合計の最大値 |
+|---|---:|---:|---:|
+| `samples-` | 9 | 42 | 32 |
+| `samples-packet-` | 21 | 1 | 18 |
+| `samples-stack-` | 26 | 4 | 43 |
+| `samples-failure-` | 9 | 10 | 13 |
+
+```sh
+cargo +stable test --locked -p stm-conformance --test visibility samples -- --nocapture
+cargo +stable test --locked -p stm-conformance --test sequential extensions::samples
+cargo +stable test --locked -p stm-conformance --test pool_faults samples
+cargo +stable test --locked -p stm-conformance --release --test pool_faults samples
+cargo +stable test --locked -p stm-conformance --test differential sample_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential sample_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+STM_REPLAY="$(grep '^samples-worker-renew ' target/stm-opacity/samples-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+STM_REPLAY="$(grep '^samples-stack-bitmap ' target/stm-opacity/samples-stack-norec-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_norec -- --ignored --nocapture
+STM_REPLAY="$(grep '^samples-failure-worker-invalid ' target/stm-opacity/samples-failure-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```

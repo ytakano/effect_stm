@@ -16,7 +16,7 @@ impl Samples {
     }
 }
 
-fn single(result: Result<u32, Error>) -> Report<u32> {
+fn single<T>(result: Result<T, Error>) -> Report<T> {
     Report {
         result,
         attempts: 1,
@@ -304,3 +304,30 @@ mod words;
 
 #[path = "structures.rs"]
 mod structures;
+
+#[path = "values.rs"]
+mod values;
+
+#[path = "quota.rs"]
+mod quota;
+
+#[path = "integers.rs"]
+mod integers;
+
+#[path = "readings.rs"]
+mod readings;
+
+#[path = "../support/fixture.rs"]
+mod fixture;
+
+#[path = "chains.rs"]
+mod chains;
+
+#[path = "typed_words.rs"]
+mod typed_words;
+
+#[path = "catalog.rs"]
+mod catalog;
+
+#[path = "samples.rs"]
+mod samples;

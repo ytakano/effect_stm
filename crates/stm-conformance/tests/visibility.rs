@@ -5,6 +5,37 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::SystemTime;
 
+#[path = "visibility/catalog.rs"]
+mod catalog;
+
+#[path = "visibility/samples.rs"]
+mod samples;
+
+#[path = "visibility/typed_arena.rs"]
+mod typed_arena;
+
+#[path = "visibility/typed_pool.rs"]
+mod typed_pool;
+
+#[test]
+fn canonical_spelling_matches_rustc_in_the_host_compiler() {
+    stm::stm_module! {
+        pub mod canonical {
+            pub struct Café { coût: u32 }
+            pub transaction relay(x: Café) -> Café { x }
+        }
+    }
+    let source = "pub mod canonical {
+        pub struct Cafe\u{301} { cou\u{302}t: u32 }
+        pub transaction relay(x: Cafe\u{301}) -> Café { x }
+    }";
+    let module = stm_compiler::compile(source.parse().unwrap()).unwrap();
+    assert_eq!(
+        module.transactions[0].program.program_hash(),
+        canonical::relay::PROGRAM_HASH
+    );
+}
+
 struct Package(PathBuf);
 
 impl Package {
@@ -527,7 +558,7 @@ fn main() {{}}
             "external",
             "std::process::id()",
             ":4:13:",
-            "unknown DSL name",
+            "unknown DSL value type",
         ),
     ] {
         let source = format!(
@@ -810,4 +841,406 @@ fn main() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn typed_values_are_nominal_and_independent_of_the_callers_prelude() {
+    let package = Package::new();
+    let source = r#"#![no_implicit_prelude]
+pub struct Packet;
+pub struct bool;
+pub struct u32;
+pub struct Copy;
+pub struct Clone;
+pub mod core {}
+::renamed::stm_module! {
+    pub mod m {
+        pub transaction echo(p: Packet) -> Packet {
+            Packet { flag: !p.flag, n: p.n + 1 }
+        }
+        pub struct Packet { n: u32, flag: bool }
+        pub struct Twin { n: u32, flag: bool }
+    }
+}
+fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> {
+    let db = m::Stm::<B, 1>::new([0]);
+    let p = m::Packet { n: 1, flag: true };
+    let bound = m::echo::bind(&db, p)?;
+    let _: ::renamed::Report<m::Packet> = bound.run(&mut m::Context::<B,0,0>::new(), ::renamed::Policy::max_attempts(1)?);
+    let _ = m::echo::bind(&db, p)?;
+    ::core::result::Result::Ok(())
+}
+fn main() {}"#;
+    package.check_source("typed_public", source, None);
+    package.check_source(
+        "dollar_crate_field",
+        r#"macro_rules! make {
+    () => {
+        ::renamed::stm_module! {
+            pub mod m {
+                pub struct X { $crate: u32 }
+                pub transaction t(x: u32) -> u32 { x }
+            }
+        }
+    }
+}
+make!();
+fn main() {}"#,
+        Some((":5:", "unsupported identifier")),
+    );
+    package.check_source(
+        "wrong_declaration",
+        &source.replace(
+            "let bound = m::echo::bind(&db, p)",
+            "let bound = m::echo::bind(&db, m::Twin { n: 1, flag: true })",
+        ),
+        Some(("E0308", "Packet")),
+    );
+}
+
+#[test]
+fn typed_limits_apply_to_expanded_copies_and_helper_results() {
+    let package = Package::new();
+    let names = |prefix: &str, ty: &str, n: usize| {
+        (0..n)
+            .map(|i| format!("{prefix}{i}:{ty},"))
+            .collect::<String>()
+    };
+    // Three copies, then an inline call, its return, and the outer return.
+    // The call reserves the full width even though the helper returns its input.
+    for (case, width, handles, extra, writes, expected) in [
+        ("below", 15, 31, 3, 204, None),
+        ("equal", 16, 32, 0, 205, None),
+        ("width", 17, 32, 0, 0, Some((":3:", "width exceeds 16"))),
+        (
+            "handles",
+            16,
+            33,
+            0,
+            0,
+            Some((":5:", "too many cell arguments")),
+        ),
+        (
+            "registers",
+            16,
+            32,
+            1,
+            0,
+            Some((":9:", "too many registers")),
+        ),
+        (
+            "instructions",
+            16,
+            32,
+            0,
+            206,
+            Some((":9:", "too many instructions")),
+        ),
+    ] {
+        let fields = names("f", "u32", width);
+        let vars = names("v", "Var", handles);
+        let locals = (0..extra)
+            .map(|i| format!("let t{i} = false;"))
+            .collect::<String>();
+        let body = "write(v0,c.f0);".repeat(writes);
+        let source = format!(
+            r#"::renamed::stm_module! {{
+    pub mod m {{
+        pub struct Packet {{ {fields} }}
+        fn pass(p: Packet) -> Packet {{ p }}
+        pub transaction tx(x: Packet, {vars}) -> Packet {{
+            let a = x; let b = a; let c = b;
+            {locals}
+            {body}
+            pass(c)
+        }}
+    }}
+}}"#
+        );
+        if expected.is_none() {
+            let dsl = syn::parse_str::<syn::Macro>(&source).unwrap();
+            let m = stm_compiler::compile(dsl.tokens).unwrap();
+            let p = &m.transactions[0].program;
+            assert_eq!(p.registers().len(), width * 4 + extra);
+            assert_eq!(p.expanded_len(), width * 3 + extra + writes + 3);
+            assert_eq!(p.longest_path(), p.expanded_len());
+            assert_eq!(p.effects().write_bound(), 1);
+        }
+        package.check_source(case, &(source + "\nfn main() {}"), expected);
+    }
+}
+
+#[test]
+fn enum_names_and_result_paths_are_hygienic() {
+    let package = Package::new();
+    let source = r#"#![no_implicit_prelude]
+pub struct Result;
+pub struct Ok;
+pub struct Err;
+pub struct u32;
+pub struct bool;
+pub mod core {}
+::renamed::stm_module! {
+    pub mod m {
+        pub enum Result { Ok { value: u32 }, Err }
+        pub enum Twin { Ok { value: u32 }, Err }
+        fn exit(x: Result) -> Result {
+            match x {
+                Result::Err => { return Result::Err; },
+                Result::Ok { value: n } => { return Result::Ok { value: n }; },
+            }
+        }
+        pub transaction echo(p: Result) -> Result { exit(p) }
+    }
+}
+fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> {
+    let db = m::Stm::<B, 1>::new([0]);
+    let p = m::Result::Ok { value: 1 };
+    let bound = m::echo::bind(&db, p)?;
+    let _: ::renamed::Report<m::Result> = bound.run(
+        &mut m::Context::<B,0,0>::new(), ::renamed::Policy::max_attempts(1)?
+    );
+    let _ = m::echo::bind(&db, p)?;
+    ::core::result::Result::Ok(())
+}
+fn main() {}"#;
+    package.check_source("enum_public", source, None);
+    package.check_source(
+        "enum_nominal",
+        &source.replace(
+            "let bound = m::echo::bind(&db, p)",
+            "let bound = m::echo::bind(&db, m::Twin::Err)",
+        ),
+        Some(("E0308", "Result")),
+    );
+    for (case, arms, location, reason) in [
+        (
+            "enum_missing",
+            "Choice::Empty => { 0 },",
+            ":7:",
+            "non-exhaustive match",
+        ),
+        (
+            "enum_duplicate",
+            "Choice::Empty => { 0 }, Choice::Empty => { 1 },",
+            ":6:",
+            "duplicate match arm",
+        ),
+        (
+            "enum_missing_field",
+            "Choice::Empty => { 0 }, Choice::Data {} => { 1 },",
+            ":6:",
+            "missing pattern field",
+        ),
+        (
+            "enum_mismatch",
+            "Choice::Empty => { 0 }, Choice::Data { n } => { true },",
+            ":6:",
+            "match arm type mismatch",
+        ),
+        (
+            "enum_ref_escape",
+            "Choice::Empty => { node(a, 0) }, Choice::Data { n } => { n },",
+            ":6:",
+            "invalid match result type",
+        ),
+    ] {
+        let input = format!(
+            r#"::renamed::stm_module! {{
+    pub mod bad {{
+        pub enum Choice {{ Empty, Data {{ n: u32 }} }}
+        pub transaction invalid(x: Choice, a: Arena<1,1>) -> u32 {{
+            match x {{
+                {arms}
+            }}
+        }}
+    }}
+}}
+fn main() {{}}"#
+        );
+        package.check_source(case, &input, Some((location, reason)));
+    }
+}
+
+#[test]
+fn enum_limits_include_arm_bodies_and_the_entire_join_result() {
+    let package = Package::new();
+    for (case, variants, width, extra, writes, error) in [
+        ("enum_below", 15, 15, 3, 232, None),
+        ("enum_equal", 16, 16, 0, 235, None),
+        ("enum_variants", 17, 16, 0, 0, Some((":3:", "16"))),
+        ("enum_payload", 16, 17, 0, 0, Some((":3:", "16"))),
+        (
+            "enum_registers",
+            16,
+            16,
+            1,
+            0,
+            Some((":7:", "too many registers")),
+        ),
+        (
+            "enum_instructions",
+            16,
+            16,
+            0,
+            236,
+            Some((":7:", "too many instructions")),
+        ),
+    ] {
+        let fields = (0..width - 1)
+            .map(|i| format!("f{i}:u32,"))
+            .collect::<String>();
+        let bindings = (0..width - 1).map(|i| format!("f{i},")).collect::<String>();
+        let tags = (1..variants).map(|i| format!("V{i},")).collect::<String>();
+        let arms = (1..variants)
+            .map(|i| format!("Choice::V{i} => {{ a }},"))
+            .collect::<String>();
+        let locals = (0..extra)
+            .map(|i| format!("let t{i} = false;"))
+            .collect::<String>();
+        let updates = "write(dst,f0);".repeat(writes);
+        let source = format!(
+            r#"::renamed::stm_module! {{
+    pub mod m {{
+        pub enum Choice {{ Data {{ {fields} }}, {tags} }}
+        pub transaction choose(x: Choice, dst: Var) -> Choice {{
+            let a = x; let b = a; let c = b;
+            {locals}
+            match c {{ Choice::Data {{ {bindings} }} => {{ {updates} x }}, {arms} }}
+        }}
+    }}
+}}"#
+        );
+        if error.is_none() {
+            let dsl = syn::parse_str::<syn::Macro>(&source).unwrap();
+            let module = stm_compiler::compile(dsl.tokens).unwrap();
+            let p = &module.transactions[0].program;
+            // Three copies, a match, one yield per arm, and a return.
+            assert_eq!(p.expanded_len(), 5 + extra + writes + variants);
+            assert_eq!(p.longest_path(), 6 + extra + writes);
+            assert_eq!(p.registers().len(), 4 * width + extra);
+            assert_eq!(
+                (p.effects().read_bound(), p.effects().write_bound()),
+                (0, 1)
+            );
+        }
+        package.check_source(case, &(source + "\nfn main() {}"), error);
+    }
+}
+
+#[test]
+fn wide_integers_use_primitive_types_and_checked_conversions() {
+    let package = Package::new();
+    let source = r#"#![no_implicit_prelude]
+pub struct u32;
+pub struct i32;
+pub struct i64;
+pub struct u64;
+pub struct Arithmetic;
+pub trait TryFrom<T> {}
+pub mod core {}
+::renamed::stm_module! {
+    pub mod wide {
+        fn cast(a: i32) -> i64 { cast::<i64>(a) }
+        pub transaction calculate(a: i32, b: u64) -> i64 {
+            if a == -2147483648i32 { return -9223372036854775808i64; }
+            cast(a) + cast::<i64>(b >> 1)
+        }
+    }
+}
+fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> {
+    let db = wide::Stm::<B,1>::new([0]);
+    let bound = wide::calculate::bind(&db, -1i32, 0xffff_ffff_ffff_ffffu64)?;
+    let _: ::renamed::Report<::core::primitive::i64> =
+        bound.run(&mut wide::Context::<B,0,0>::new(), ::renamed::Policy::max_attempts(1)?);
+    ::core::result::Result::Ok(())
+}
+fn main() {}"#;
+    package.check_source("wide_public", source, None);
+    package.check_source(
+        "unsigned_input",
+        &source.replace("-1i32,", "1u32,"),
+        Some(("E0308", "i32")),
+    );
+    for (case, expr, diagnostic) in [
+        (
+            "signed_below_min",
+            "-9223372036854775809i64",
+            "signed integer literal",
+        ),
+        (
+            "positive_min_magnitude",
+            "9223372036854775808i64",
+            "integer literal",
+        ),
+        (
+            "unsigned_too_large",
+            "18446744073709551616u64",
+            "integer literal",
+        ),
+        ("unsigned_negation", "-b", "signed integer operand"),
+        ("wide_shift", "cast::<i64>(b >> 63u64)", "TypeMismatch"),
+        ("signed_shift", "cast::<i64>(b << 1i32)", "TypeMismatch"),
+        ("implicit_cast", "cast(a) + 1", "TypeMismatch"),
+        ("bool_operand", "cast::<i64>(false)", "integer cast operand"),
+        ("bool_target", "cast::<bool>(a)", "integer cast target"),
+    ] {
+        let input = source.replace("-9223372036854775808i64", expr);
+        package.check_source(case, &input, Some((":13:", diagnostic)));
+    }
+}
+
+#[test]
+fn a_64_bit_integer_uses_one_value_slot_and_one_register_per_cast() {
+    let package = Package::new();
+    for (case, count, casts, writes, expected) in [
+        ("wide_below", 15, 63, 191, None),
+        ("wide_equal", 16, 64, 191, None),
+        (
+            "wide_args",
+            17,
+            64,
+            191,
+            Some((":3:", "too many scalar arguments")),
+        ),
+        (
+            "wide_regs",
+            16,
+            65,
+            191,
+            Some((":5:", "too many registers")),
+        ),
+        (
+            "wide_code",
+            16,
+            64,
+            192,
+            Some((":5:", "too many instructions")),
+        ),
+    ] {
+        let args = (0..count)
+            .map(|i| format!("a{i}: u64,"))
+            .collect::<String>();
+        let changes = "write(dst, 0);".repeat(writes);
+        let nested = "cast::<u64>(".repeat(casts) + "a0" + &")".repeat(casts);
+        let source = format!(
+            r#"::renamed::stm_module! {{
+    pub mod wide {{
+        pub transaction echo(dst: Var, {args}) -> u64 {{
+            {changes}
+            {nested}
+        }}
+    }}
+}}"#
+        );
+        if expected.is_none() {
+            let dsl = syn::parse_str::<syn::Macro>(&source).unwrap();
+            let m = stm_compiler::compile(dsl.tokens).unwrap();
+            let p = &m.transactions[0].program;
+            assert_eq!(p.registers().len(), casts);
+            assert_eq!(p.expanded_len(), writes + casts + 1);
+            assert_eq!(p.longest_path(), p.expanded_len());
+        }
+        package.check_source(case, &(source + "\nfn main() {}"), expected);
+    }
 }

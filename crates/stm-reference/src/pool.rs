@@ -1,6 +1,6 @@
 //! Sequential semantics for the internal pool instructions. Use wide integer
 //! arithmetic for layout, generation and reference encoding.
-use crate::{Input, Store};
+use crate::{Input, Scalar, Store};
 use stm_ir::{Expression, Instruction, Level, PoolOperation, PoolPolicy, PoolStep::*, Value};
 use stm_spi::Fault;
 
@@ -10,21 +10,17 @@ pub(super) struct Frame<'a> {
     pub policy: PoolPolicy,
     pub len: u32,
     pub links: u32,
-    pub registers: &'a mut [u32],
+    pub cells: u32,
+    pub program: &'a stm_ir::VerifiedProgram,
+    pub registers: &'a mut [Scalar],
     pub slots: &'a mut [usize],
     pub inputs: &'a [Input],
+    pub payloads: &'a [Vec<Scalar>],
 }
 
 impl Frame<'_> {
     fn operand(&self, v: Value) -> u32 {
-        match v {
-            Value::Constant(n) => n,
-            Value::Register(i) => self.registers[i],
-            Value::Scalar(i) => match self.inputs[i] {
-                Input::Scalar(n) => n,
-                _ => unreachable!(),
-            },
-        }
+        crate::operand(v, self.inputs, self.registers, self.payloads).word()
     }
 
     pub fn execute(
@@ -34,7 +30,8 @@ impl Frame<'_> {
         store: &mut impl Store,
         budget: &mut u32,
     ) -> Result<(), Fault> {
-        let stride = 2 + u128::from(self.links);
+        let first_link = 1 + self.cells;
+        let stride = u128::from(first_link) + u128::from(self.links);
         let first = self.base as u128 + 2;
         let management = first + stride * u128::from(self.len);
         let at = |n: u128| usize::try_from(n).map_err(|_| Fault::OutOfBounds);
@@ -94,6 +91,10 @@ impl Frame<'_> {
             *budget = budget.checked_sub(1).ok_or(Fault::Budget)?;
             store.instruction();
             match step {
+                ReadValue(_) | WriteValue(_) | CheckBool(_) | Restore(_) | Encode(_)
+                | EncodeHigh(_) => {
+                    unreachable!("typed accesses follow the declaration in evaluate")
+                }
                 ListRead(distance) => {
                     head = store.read(at(management + u128::from(search(distance)))?)?;
                 }
@@ -210,7 +211,7 @@ impl Frame<'_> {
                         return Err(Fault::InvalidRef);
                     }
                 }
-                ReadNext => next = store.read(field(head, 2)?)?,
+                ReadNext => next = store.read(field(head, first_link)?)?,
                 CheckNext => {
                     if !valid_link(head, next) {
                         return Err(Fault::InvalidRef);
@@ -224,7 +225,7 @@ impl Frame<'_> {
                     let generation = u64::from(status / 2) + 1;
                     code = u32::try_from(generation * u64::from(radix) + u64::from(head))
                         .map_err(|_| Fault::GenerationExhausted)?;
-                    self.registers[dst] = code;
+                    self.registers[dst] = Scalar::U32(code);
                 }
                 MarkUsed => store.write(field(head, 0)?, (code / radix) * 2 + 1)?,
                 Clear(j) => store.write(field(head, 1 + j)?, 0)?,
@@ -249,19 +250,31 @@ impl Frame<'_> {
                         return Err(Fault::InvalidRef);
                     }
                 }
-                PushLink => store.write(field(code % radix, 2)?, head)?,
+                PushLink => store.write(field(code % radix, first_link)?, head)?,
                 PushHead => store.write(list_slot(code % radix)?, code % radix)?,
                 ResolveField => {
-                    let Instruction::Let(dst, Expression::Field(_, _, link)) = op else {
-                        unreachable!()
+                    let (dst, offset) = match op {
+                        Instruction::Let(dst, Expression::Field(_, _, link)) => {
+                            (dst, link.map_or(1, |j| first_link + j))
+                        }
+                        Instruction::Let(dst, Expression::NodeValue(i, _, component)) => {
+                            // A slot has no public scalar value. Keep its original
+                            // reference here for the independent write check.
+                            self.registers[dst] = Scalar::U32(code);
+                            (
+                                dst,
+                                1 + crate::word_offset(self.program, i, component) as u32,
+                            )
+                        }
+                        _ => unreachable!(),
                     };
-                    self.slots[dst] = field(code % radix, link.map_or(1, |j| j + 2))?;
+                    self.slots[dst] = field(code % radix, offset)?;
                 }
                 ReadField => {
                     let Instruction::Let(dst, Expression::ReadAt(r)) = op else {
                         unreachable!()
                     };
-                    self.registers[dst] = store.read(self.slots[r])?;
+                    self.registers[dst] = Scalar::U32(store.read(self.slots[r])?);
                 }
                 WriteField => {
                     let Instruction::WriteAt(r, v) = op else {

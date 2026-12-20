@@ -462,6 +462,24 @@ fn update_before_the_final_iteration() {
 #[path = "opacity/arena_races.rs"]
 mod arena_races;
 
+#[path = "opacity/readings_races.rs"]
+mod readings_races;
+
+#[path = "opacity/chains_races.rs"]
+mod chains_races;
+
+#[path = "support/catalog_calls.rs"]
+mod catalog_calls;
+#[path = "oracle/catalog.rs"]
+pub mod catalog_oracle;
+#[path = "opacity/catalog_races.rs"]
+mod catalog_races;
+
+#[path = "oracle/samples.rs"]
+pub mod sample_oracle;
+#[path = "opacity/sample_races.rs"]
+mod sample_races;
+
 #[path = "oracle/pool.rs"]
 pub mod pool_oracle;
 #[path = "oracle/structures.rs"]
@@ -469,6 +487,9 @@ pub mod structure_oracle;
 
 #[path = "opacity/pool_races.rs"]
 mod pool_races;
+
+#[path = "opacity/quota_races.rs"]
+mod quota_races;
 
 #[cfg(feature = "model")]
 #[path = "support/fixture.rs"]
@@ -479,3 +500,60 @@ mod structure_calls;
 
 #[path = "opacity/structure_races.rs"]
 mod structure_races;
+
+#[test]
+fn typed_receipts_without_an_observer() {
+    use stm_workloads::values::{Context, Stm, Update, advance};
+    fn run<B: Backend>() {
+        let db = Stm::<B, 1>::new([0]);
+        let observed = thread::scope(|scope| {
+            let workers = [0, 1000].map(|offset| {
+                let db = &db;
+                scope.spawn(move || {
+                    let mut cx = Context::<_, 1, 1>::new();
+                    let mut previous = Vec::new();
+                    for i in 0..1000 {
+                        let x = Update {
+                            next: offset + i,
+                            enabled: true,
+                        };
+                        let report = advance::bind(db, db.tvar(0).unwrap(), x)
+                            .unwrap()
+                            .run(&mut cx, Policy::max_attempts(8).unwrap());
+                        match report.result {
+                            Ok(receipt) => {
+                                assert_eq!(receipt.current, x.next + 2);
+                                assert!(receipt.enabled);
+                                previous.push((receipt.previous, receipt.current));
+                            }
+                            Err(Error::RetryLimit { .. }) => assert_eq!(report.conflicts, 8),
+                            other => panic!("unexpected result {other:?}"),
+                        }
+                    }
+                    previous
+                })
+            });
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        // Follow the chain of unique committed replacements back to the initial value.
+        // A lost update or a disconnected cycle leaves at least one edge unused.
+        assert!(!observed.is_empty());
+        let [mut last] = db.into_values();
+        let mut prior = std::collections::BTreeMap::new();
+        for (old, new) in observed {
+            assert_eq!(prior.insert(new, old), None);
+        }
+        while last != 0 {
+            last = prior
+                .remove(&last)
+                .expect("unknown or repeated predecessor");
+        }
+        assert!(prior.is_empty());
+    }
+    run::<GlobalLock>();
+    run::<Tl2>();
+    run::<Norec>();
+}

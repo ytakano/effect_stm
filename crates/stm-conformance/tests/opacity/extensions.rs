@@ -95,7 +95,37 @@ mod workers;
 #[path = "structures.rs"]
 mod structures;
 
+#[path = "values.rs"]
+mod values;
+
+#[path = "quota.rs"]
+mod quota;
+
+#[path = "integers.rs"]
+mod integers;
+
+#[path = "readings.rs"]
+mod readings;
+
+#[path = "chains.rs"]
+mod chains;
+
+#[path = "catalog.rs"]
+mod catalog;
+
+#[path = "samples.rs"]
+mod samples;
+
 pub(super) fn check<B: Backend>() {
+    samples::check::<B>();
+    exhaust::<B, _>("catalog-", catalog::CASES);
+    exhaust::<B, _>("chains-", chains::CASES);
+    exhaust::<B, _>("chains-stack-", chains::STACKS);
+    exhaust::<B, _>("readings-", readings::CASES);
+    exhaust::<B, _>("integers-", integers::CASES);
+    exhaust::<B, _>("quota-", quota::CASES);
+    exhaust::<B, _>("values-", values::CASES);
+    exhaust::<B, _>("scatter-", values::SCATTER);
     exhaust::<B, _>("structures-", structures::CASES);
     exhaust::<B, _>("workers-", workers::CASES);
     exhaust::<B, _>("pools-", pools::CASES);
@@ -107,6 +137,33 @@ pub(super) fn check<B: Backend>() {
 }
 
 pub(super) fn replay<B: Backend>(name: &str, choices: &str) {
+    if name.starts_with("samples-") {
+        return samples::replay::<B>(name, choices);
+    }
+    if let Some(&case) = catalog::CASES.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
+    if let Some(&case) = chains::CASES.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
+    if let Some(&case) = chains::STACKS.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
+    if let Some(&case) = readings::CASES.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
+    if let Some(&case) = integers::CASES.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
+    if let Some(&case) = quota::CASES.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
+    if let Some(&case) = values::CASES.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
+    if let Some(&case) = values::SCATTER.iter().find(|case| case.name() == name) {
+        return replay_one::<B, _>(case, choices);
+    }
     if let Some(&case) = structures::CASES.iter().find(|case| case.name() == name) {
         return replay_one::<B, _>(case, choices);
     }

@@ -199,6 +199,7 @@ fn run<B: Backend, const N: usize>(
             };
             let [(a, first), (b, second)] = [0, 1].map(worker);
             let gates = [a, b];
+            let mut pending = Vec::new().into_iter();
             let mut prev = 0;
             let mut done = [false; 2];
             while done != [true; 2] {
@@ -223,7 +224,25 @@ fn run<B: Backend, const N: usize>(
                     switches += 1;
                     assert!(switches <= LIMIT);
                 }
-                let event = gates[id].next();
+                // Until the next prescribed switch this worker runs alone.
+                // Beyond the prefix the default edge continues it to completion.
+                // Keep branching and recording at every individual step, and
+                // replay one step at a time as an independent check of batching.
+                let event = if branches.is_none() {
+                    gates[id].next()
+                } else {
+                    if pending.len() == 0 {
+                        let limit = prefix
+                            .as_bytes()
+                            .get(choices.len()..)
+                            .and_then(|rest| rest.iter().position(|&b| b != b'0' + id as u8))
+                            .unwrap_or(usize::MAX);
+                        pending = gates[id].batch(limit).into_iter();
+                    } else {
+                        assert_eq!(prev, id);
+                    }
+                    pending.next().unwrap()
+                };
                 done[id] = event.terminal();
                 trace.push((id, event));
                 choices.push(if id == 0 { '0' } else { '1' });

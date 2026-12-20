@@ -204,7 +204,7 @@ fn g03_g04_retry_follows_a_new_root_and_discards_the_first_write() {
     ]);
     for budget in 0..=d.k + 1 {
         case.budget = budget;
-        let (trace, _) = compare::<3, 2, _>(
+        let (trace, _) = compare::<3, 2, _, _>(
             &d,
             &case,
             |policy| {

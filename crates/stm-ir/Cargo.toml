@@ -5,5 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+unicode-ident = "1"
+unicode-normalization = "0.1"
+
 [lints]
 workspace = true

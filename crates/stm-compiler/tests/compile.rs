@@ -130,7 +130,7 @@ fn rejects_rust_escapes_bad_names_types_and_unterminated_paths() {
     ] {
         assert!(transaction("x:Var,n:u32", invalid).is_err(), "{invalid}");
     }
-    for args in ["a:u32,a:Var", "x:u64", "read:u32", "r#x:Var"] {
+    for args in ["a:u32,a:Var", "x:u128", "read:u32", "r#x:Var"] {
         assert!(transaction(args, "0").is_err(), "{args}");
     }
     for invalid in [

@@ -42,3 +42,33 @@ pub use layout_transactions::layout;
 #[path = "words.rs"]
 mod word_transactions;
 pub use word_transactions::words;
+
+#[path = "values.rs"]
+mod value_transactions;
+pub use value_transactions::values;
+
+#[path = "quota.rs"]
+mod quota_transactions;
+pub use quota_transactions::quota;
+
+#[path = "integers.rs"]
+mod integer_transactions;
+pub use integer_transactions::integers;
+
+#[path = "readings.rs"]
+mod reading_transactions;
+pub use reading_transactions::readings;
+
+#[path = "chains.rs"]
+mod chain_transactions;
+/// A four-record list, a tree with a root and two leaves, and single-slot
+/// transactions for generation checks. List erasure examines up to three
+/// records. Tree operations compare IDs and move whole readings.
+/// Use a separate store for each pool shape.
+pub use chain_transactions::chains;
+
+#[path = "samples.rs"]
+mod sample_transactions;
+/// Mixed-width samples, single-slot generation checks and a two-packet stack.
+/// Use a separate store for each arena or pool shape.
+pub use sample_transactions::samples;

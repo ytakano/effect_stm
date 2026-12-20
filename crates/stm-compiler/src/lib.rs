@@ -2,6 +2,7 @@
 //! user identifiers survive in transaction bodies.
 #![forbid(unsafe_code)]
 
+mod enums;
 mod generate;
 pub use generate::{expand, expand_for, generated_source};
 pub use stm_ir::PoolPolicy;
@@ -10,7 +11,8 @@ use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
 use stm_ir::{
     Argument, ExpansionLimits, Expression, Instruction, Location, MAX_CELLS, MAX_INSTRUCTIONS,
-    MAX_REGISTERS, MAX_SCALARS, Program, Type, Value, VerifiedProgram,
+    MAX_REGISTERS, MAX_SCALARS, Program, Record, StructDef, Type, TypeDef, Value, Values,
+    VerifiedProgram,
 };
 use syn::{
     Error, Ident, Result, Token, braced, parenthesized,
@@ -87,10 +89,37 @@ fn compile_module(tokens: TokenStream, policy: Selection) -> Result<(Module, boo
     (|input: ParseStream| parse_module(input, policy)).parse2(tokens)
 }
 
+fn scalar_type(name: &str) -> Option<Type> {
+    match name {
+        "u32" => Some(Type::U32),
+        "i32" => Some(Type::I32),
+        "u64" => Some(Type::U64),
+        "i64" => Some(Type::I64),
+        "bool" => Some(Type::Bool),
+        _ => None,
+    }
+}
+
+// Shape, index and loop literals are always u32.
+fn integer(token: &str) -> Option<u32> {
+    match integer_literal(token, false)? {
+        Value::Constant(n) => Some(n),
+        _ => None,
+    }
+}
+
 // Read the original token once with bounded arithmetic. Parsing a wide
 // integer through syn::LitInt first would convert it to arbitrary precision.
-fn integer(token: &str) -> Option<u32> {
-    let text = token.strip_suffix("u32").unwrap_or(token);
+fn integer_literal(token: &str, negative: bool) -> Option<Value> {
+    let (text, ty) = if let Some(text) = token.strip_suffix("i32") {
+        (text, Type::I32)
+    } else if let Some(text) = token.strip_suffix("i64") {
+        (text, Type::I64)
+    } else if let Some(text) = token.strip_suffix("u64") {
+        (text, Type::U64)
+    } else {
+        (token.strip_suffix("u32").unwrap_or(token), Type::U32)
+    };
     let (radix, digits) = if let Some(rest) = text.strip_prefix("0x") {
         (16, rest)
     } else if let Some(rest) = text.strip_prefix("0o") {
@@ -100,21 +129,51 @@ fn integer(token: &str) -> Option<u32> {
     } else {
         (10, text)
     };
-    let mut value = 0u32;
+    let mut value = 0u64;
     let mut seen = false;
     for ch in digits.chars().filter(|&ch| ch != '_') {
-        value = value.checked_mul(radix)?.checked_add(ch.to_digit(radix)?)?;
+        value = value
+            .checked_mul(u64::from(radix))?
+            .checked_add(u64::from(ch.to_digit(radix)?))?;
         seen = true;
     }
-    seen.then_some(value)
+    if !seen {
+        return None;
+    }
+    // Apply a directly preceding sign before checking the signed range.
+    let signed = if negative {
+        -i128::from(value)
+    } else {
+        i128::from(value)
+    };
+    match ty {
+        Type::U32 if !negative => u32::try_from(value).ok().map(Value::Constant),
+        Type::U64 if !negative => Some(Value::U64(value)),
+        Type::I32 => i32::try_from(signed).ok().map(Value::I32),
+        Type::I64 => i64::try_from(signed).ok().map(Value::I64),
+        _ => None,
+    }
+}
+
+fn normalized_ident(id: Ident) -> Ident {
+    let spelling = id.to_string();
+    // Raw identifiers are rejected by name(), including those found while
+    // scanning dependencies before the full parse.
+    if spelling.starts_with("r#") {
+        return id;
+    }
+    match stm_ir::normalized_name(&spelling) {
+        std::borrow::Cow::Borrowed(_) => id,
+        std::borrow::Cow::Owned(name) => Ident::new(&name, id.span()),
+    }
 }
 
 fn name(input: ParseStream) -> Result<Ident> {
     let id: Ident = input.parse()?;
-    if id.to_string().starts_with("r#") || id == "gen" {
+    if id.to_string().starts_with("r#") || id == "gen" || id == "$crate" {
         return Err(Error::new(id.span(), "unsupported identifier"));
     }
-    Ok(id)
+    Ok(normalized_ident(id))
 }
 
 fn builtin(id: &Ident) -> bool {
@@ -133,6 +192,44 @@ fn builtin(id: &Ident) -> bool {
             | "retry"
             | "check"
     )
+}
+
+fn parse_fields(id: Ident, input: ParseStream, variant: bool) -> Result<StructDef> {
+    let body;
+    braced!(body in input);
+    let mut fields = Vec::new();
+    let mut names = HashSet::new();
+    while !body.is_empty() {
+        let field = name(&body)?;
+        if fields.len() + usize::from(variant) == MAX_SCALARS {
+            return Err(Error::new(
+                field.span(),
+                if variant {
+                    "enum width exceeds 16"
+                } else {
+                    "struct width exceeds 16"
+                },
+            ));
+        }
+        if !names.insert(field.clone()) {
+            return Err(Error::new(field.span(), "duplicate field"));
+        }
+        body.parse::<Token![:]>()?;
+        let ty = name(&body)?;
+        let scalar = scalar_type(&ty.to_string())
+            .ok_or_else(|| Error::new(ty.span(), "expected a scalar field type"))?;
+        fields.push((field.to_string(), scalar));
+        if !body.is_empty() {
+            body.parse::<Token![,]>()?;
+        }
+    }
+    if fields.is_empty() {
+        return Err(Error::new(id.span(), "expected at least one field"));
+    }
+    Ok(StructDef {
+        name: id.to_string(),
+        fields,
+    })
 }
 
 struct Definition {
@@ -155,6 +252,7 @@ fn dependencies(tokens: TokenStream) -> Vec<Ident> {
                     if g.delimiter() == Delimiter::Parenthesis
                         && let Some(id) = previous
                         && !builtin(&id)
+                        && id != "match"
                         && id != "if"
                         && id != "return"
                     {
@@ -163,7 +261,7 @@ fn dependencies(tokens: TokenStream) -> Vec<Ident> {
                     groups.push(g.stream());
                     None
                 }
-                TokenTree::Ident(id) => Some(id),
+                TokenTree::Ident(id) => Some(normalized_ident(id)),
                 _ => None,
             };
         }
@@ -204,14 +302,25 @@ fn parse_module(input: ParseStream, mut policy: Selection) -> Result<(Module, bo
     let mut names = HashSet::new();
     let mut helpers = Vec::new();
     let mut transactions = Vec::new();
+    let mut definitions = Vec::new();
     while !body.is_empty() {
         let public = body.peek(Token![pub]);
-        if public {
+        let declaration = if public {
             body.parse::<Token![pub]>()?;
-            body.parse::<kw::transaction>()?;
+            if body.peek(Token![struct]) {
+                body.parse::<Token![struct]>()?;
+                Some(false)
+            } else if body.peek(Token![enum]) {
+                body.parse::<Token![enum]>()?;
+                Some(true)
+            } else {
+                body.parse::<kw::transaction>()?;
+                None
+            }
         } else {
             body.parse::<Token![fn]>()?;
-        }
+            None
+        };
         let id = name(&body)?;
         if matches!(
             id.to_string().as_str(),
@@ -224,9 +333,20 @@ fn parse_module(input: ParseStream, mut policy: Selection) -> Result<(Module, bo
                 "duplicate or reserved definition name",
             ));
         }
+        if let Some(is_enum) = declaration {
+            if stm_ir::reserved_type(&id.to_string()) {
+                return Err(Error::new(id.span(), "reserved type name"));
+            }
+            definitions.push(if is_enum {
+                TypeDef::Enum(enums::parse(id, &body)?)
+            } else {
+                TypeDef::Struct(parse_fields(id, &body, false)?)
+            });
+            continue;
+        }
         let args: proc_macro2::Group = body.parse()?;
         let arrow: Token![->] = body.parse()?;
-        let ty: Ident = body.parse()?;
+        let ty = name(&body)?;
         let block: proc_macro2::Group = body.parse()?;
         let def = Definition {
             name: id,
@@ -268,10 +388,14 @@ fn parse_module(input: ParseStream, mut policy: Selection) -> Result<(Module, bo
             ready.push(i);
         }
     }
+    let declarations = Values {
+        definitions: stm_ir::Definitions::new(definitions),
+        ..Values::default()
+    };
     let mut programs = HashMap::new();
     while let Some(i) = ready.pop() {
         let def = &helpers[i];
-        let program = def.lower(&programs, &indices, policy)?;
+        let program = def.lower(&programs, &indices, policy, declarations.clone())?;
         programs.insert(def.name.clone(), program);
         for &caller in &callers[i] {
             pending[caller] -= 1;
@@ -289,7 +413,9 @@ fn parse_module(input: ParseStream, mut policy: Selection) -> Result<(Module, bo
     let transactions = transactions
         .into_iter()
         .map(|def| {
-            let program = def.lower(&programs, &indices, policy)?.program;
+            let program = def
+                .lower(&programs, &indices, policy, declarations.clone())?
+                .program;
             Ok(Transaction {
                 name: def.name,
                 program,
@@ -300,12 +426,7 @@ fn parse_module(input: ParseStream, mut policy: Selection) -> Result<(Module, bo
         .values()
         .map(|p| &p.program)
         .chain(transactions.iter().map(|t| &t.program))
-        .any(|program| {
-            program
-                .arguments()
-                .iter()
-                .any(|arg| matches!(arg, Argument::Pool(..)))
-        });
+        .any(|program| program.arguments().iter().any(|arg| arg.is_pool()));
     Ok((
         Module {
             name: module,
@@ -329,6 +450,7 @@ impl Definition {
         helpers: &Helpers,
         indices: &HashMap<Ident, usize>,
         policy: Selection,
+        values: Values,
     ) -> Result<Lowered> {
         let builder = Builder {
             helpers,
@@ -338,6 +460,7 @@ impl Definition {
                 Selection::WorkerLists => PoolPolicy::WorkerFreeList(4),
             },
             program: Program::default(),
+            values,
             limits: None,
             names: Vec::new(),
             spans: Vec::new(),
@@ -345,6 +468,9 @@ impl Definition {
             iteration: None,
             contains_loop: false,
             call_depth: 0,
+            subject_depth: 0,
+            payload_types: HashMap::new(),
+            result: Type::U32,
             diverging_result: None,
         };
         (|input: ParseStream| builder.transaction(input, policy == Selection::WorkerLists))
@@ -370,12 +496,28 @@ impl Binding {
     }
 }
 
+// A match with no continuation can only close a block. This index is
+// outside the verified register file and never becomes a local binding.
+const NO_JOIN: Value = Value::Register(MAX_REGISTERS);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Block {
+    Return,
+    Function,
+    Statements,
+    Arm,
+}
+
 struct Builder<'a> {
     helpers: &'a Helpers,
     policy: PoolPolicy,
     indices: &'a HashMap<Ident, usize>,
     call_depth: usize,
-    diverging_result: Option<usize>,
+    subject_depth: usize,
+    payload_types: HashMap<usize, (usize, usize)>,
+    result: Type,
+    diverging_result: Option<(Value, Type)>,
+    values: Values,
     program: Program,
     limits: Option<ExpansionLimits>,
     spans: Vec<(Span, Option<u32>)>,
@@ -418,7 +560,7 @@ impl Builder<'_> {
         match self.resolve(&id)? {
             Binding::Cell(i) => Ok(Location::Cell(i)),
             Binding::Arena(i, _, links) | Binding::Pool(i, _, links) => {
-                let is_pool = matches!(self.program.arguments[i], Argument::Pool(..));
+                let is_pool = self.program.arguments[i].is_pool();
                 let (span, expr) = if input.peek(Token![.]) {
                     input.parse::<Token![.]>()?;
                     let field = name(input)?;
@@ -470,7 +612,32 @@ impl Builder<'_> {
                     } else {
                         return Err(Error::new(field.span(), "expected value or link"));
                     };
-                    (brackets.span.open(), Expression::Field(i, r, link))
+                    let expr = if link.is_none()
+                        && let Some(record) = self.program.arguments[i].node_id()
+                    {
+                        let component = if input.peek(Token![.]) {
+                            input.parse::<Token![.]>()?;
+                            let field = name(input)?;
+                            let j = self
+                                .values
+                                .definitions
+                                .structure(record)
+                                .unwrap()
+                                .fields
+                                .iter()
+                                .position(|(n, _)| field == n)
+                                .ok_or_else(|| {
+                                    Error::new(field.span(), "unknown node value field")
+                                })?;
+                            Some(j as u8)
+                        } else {
+                            None
+                        };
+                        Expression::NodeValue(i, r, component)
+                    } else {
+                        Expression::Field(i, r, link)
+                    };
+                    (brackets.span.open(), expr)
                 };
                 let Value::Register(reg) = self.assign(span, expr)? else {
                     unreachable!()
@@ -495,6 +662,38 @@ impl Builder<'_> {
         }
     }
 
+    fn declared_type(&self, name: &Ident) -> Result<Type> {
+        let spelling = name.to_string();
+        if let Some(ty) = scalar_type(&spelling) {
+            return Ok(ty);
+        }
+        self.values
+            .definitions
+            .type_id(&spelling)
+            .map(|id| match self.values.definitions[id] {
+                TypeDef::Struct(_) => Type::Struct(id),
+                TypeDef::Enum(_) => Type::Enum(id),
+            })
+            .ok_or_else(|| Error::new(name.span(), "unknown DSL value type"))
+    }
+
+    fn record(&mut self, id: usize, components: impl IntoIterator<Item = Value>) -> Value {
+        let index = self.values.records.len();
+        let record = Record {
+            pc: self.program.instructions.len(),
+            id,
+            fields: components.into_iter().enumerate().collect(),
+        };
+        // Projections can regroup identical operands many times without
+        // emitting a single instruction. Share their verified representation
+        // before inlining, but never across a different PC or nominal type.
+        if self.values.records.last() == Some(&record) {
+            return Value::Record(index - 1);
+        }
+        self.values.records.push(record);
+        Value::Record(index)
+    }
+
     fn transaction(mut self, input: ParseStream, default_lists: bool) -> Result<Lowered> {
         let args;
         parenthesized!(args in input);
@@ -503,7 +702,7 @@ impl Builder<'_> {
         while !args.is_empty() {
             let id = name(&args)?;
             args.parse::<Token![:]>()?;
-            let ty: Ident = args.parse()?;
+            let ty = name(&args)?;
             let i = self.program.arguments.len();
             let (kind, binding) = if ty == "Var" || ty == "Array" || ty == "Arena" || ty == "Pool" {
                 if cells == MAX_CELLS {
@@ -530,7 +729,37 @@ impl Builder<'_> {
                     let links = integer(&token.to_string())
                         .filter(|&n| matches!(n, 1 | 2))
                         .ok_or_else(|| Error::new(token.span(), "expected 1 or 2 links"))?;
+                    let mut record = None;
+                    if args.peek(Token![,]) {
+                        args.parse::<Token![,]>()?;
+                        let name = name(&args)?;
+                        match self.declared_type(&name)? {
+                            Type::U32 => {}
+                            Type::Struct(id) if self.values.node_cells(id).is_some() => {
+                                record = Some(id)
+                            }
+                            _ => {
+                                return Err(Error::new(
+                                    name.span(),
+                                    "expected u32 or a DSL struct with scalar fields",
+                                ));
+                            }
+                        }
+                    }
                     args.parse::<Token![>]>()?;
+                    if (record.is_some() && self.limits.is_some())
+                        || (ty == "Pool"
+                            && self
+                                .program
+                                .arguments
+                                .iter()
+                                .any(|arg| arg.node_id().is_some()))
+                    {
+                        return Err(Error::new(
+                            ty.span(),
+                            "a typed transaction allows only one reserved region",
+                        ));
+                    }
                     if ty == "Pool" {
                         if default_lists && let PoolPolicy::WorkerFreeList(s) = self.policy {
                             self.policy = PoolPolicy::WorkerFreeList(s.min(len));
@@ -541,9 +770,17 @@ impl Builder<'_> {
                                 format!("expected 1..={len} lists for {:?}", self.policy),
                             ));
                         }
-                        (Argument::Pool(len, links), Binding::Pool(i, len, links))
+                        let kind = match record {
+                            Some(id) => Argument::TypedPool(len, links, id),
+                            None => Argument::Pool(len, links),
+                        };
+                        (kind, Binding::Pool(i, len, links))
                     } else {
-                        (Argument::Arena(len, links), Binding::Arena(i, len, links))
+                        let kind = match record {
+                            Some(id) => Argument::TypedArena(len, links, id),
+                            None => Argument::Arena(len, links),
+                        };
+                        (kind, Binding::Arena(i, len, links))
                     }
                 } else if ty == "Array" {
                     args.parse::<Token![<]>()?;
@@ -558,20 +795,33 @@ impl Builder<'_> {
                 } else {
                     (Argument::Cell, Binding::Cell(i))
                 }
-            } else if ty == "u32" {
-                if scalars == MAX_SCALARS {
+            } else {
+                let ty = self.declared_type(&ty)?;
+                let width = self
+                    .values
+                    .width(ty)
+                    .ok_or_else(|| Error::new(id.span(), "invalid argument type"))?;
+                scalars += width;
+                if scalars > MAX_SCALARS {
                     return Err(Error::new(id.span(), "too many scalar arguments"));
                 }
-                scalars += 1;
-                (Argument::Scalar, Binding::Value(Value::Scalar(i)))
-            } else {
-                return Err(Error::new(
-                    ty.span(),
-                    "expected u32, Var, Array, Arena or Pool",
-                ));
+                let value = match ty {
+                    Type::Struct(id) => {
+                        self.record(id, (0..width).map(|field| Value::Component(i, field)))
+                    }
+                    _ => Value::Scalar(i),
+                };
+                (
+                    if ty == Type::U32 {
+                        Argument::Scalar
+                    } else {
+                        Argument::Typed(ty)
+                    },
+                    Binding::Value(value),
+                )
             };
             self.bind(id, binding)?;
-            if matches!(kind, Argument::Pool(..)) {
+            if kind.is_pool() || kind.node_id().is_some() {
                 self.limits = Some(ExpansionLimits::default());
             }
             self.program.arguments.push(kind);
@@ -580,30 +830,31 @@ impl Builder<'_> {
             }
         }
         input.parse::<Token![->]>()?;
-        let ty: Ident = input.parse()?;
-        if ty != "u32" {
-            return Err(Error::new(ty.span(), "expected u32 result"));
-        }
+        let ty = name(input)?;
+        self.result = self.declared_type(&ty)?;
         let body;
         let braces = braced!(body in input);
-        self.block(&body, true, None)?;
+        self.block(&body, Block::Function, None)?;
         let policy = self.policy_suffix();
-        let program = self.program.verify_for(self.policy).map_err(|error| {
-            let (span, iteration) = error
-                .pc
-                .map_or((braces.span.close(), None), |pc| self.spans[pc]);
-            let context = iteration.map_or_else(String::new, |n| format!(" in iteration {n}"));
-            let message = match error.reason {
-                stm_ir::Error::TooManyInstructions => {
-                    format!("too many instructions (limit {MAX_INSTRUCTIONS}){context}{policy}")
-                }
-                stm_ir::Error::TooManyRegisters => {
-                    format!("too many registers (limit {MAX_REGISTERS}){context}{policy}")
-                }
-                _ => format!("invalid transaction{context}: {:?}", error.reason),
-            };
-            Error::new(span, message)
-        })?;
+        let program = self
+            .program
+            .verify_values(self.policy, self.result, self.values)
+            .map_err(|error| {
+                let (span, iteration) = error
+                    .pc
+                    .map_or((braces.span.close(), None), |pc| self.spans[pc]);
+                let context = iteration.map_or_else(String::new, |n| format!(" in iteration {n}"));
+                let message = match error.reason {
+                    stm_ir::Error::TooManyInstructions => {
+                        format!("too many instructions (limit {MAX_INSTRUCTIONS}){context}{policy}")
+                    }
+                    stm_ir::Error::TooManyRegisters => {
+                        format!("too many registers (limit {MAX_REGISTERS}){context}{policy}")
+                    }
+                    _ => format!("invalid transaction{context}: {:?}", error.reason),
+                };
+                Error::new(span, message)
+            })?;
         Ok(Lowered {
             program,
             spans: self.spans,
@@ -612,7 +863,7 @@ impl Builder<'_> {
     }
 
     fn policy_suffix(&self) -> String {
-        if self.limits.is_some() {
+        if self.program.arguments.iter().any(|arg| arg.is_pool()) {
             format!(" for {:?}", self.policy)
         } else {
             String::new()
@@ -637,7 +888,8 @@ impl Builder<'_> {
             return Err(self.limit_error(span, "instructions", MAX_INSTRUCTIONS));
         }
         if let Some(limits) = &mut self.limits
-            && let Err(reason) = limits.charge(&self.program.arguments, self.policy, op)
+            && let Err(reason) =
+                limits.charge_values(&self.program.arguments, self.policy, op, &self.values)
         {
             return Err(match reason {
                 stm_ir::Error::TooManyInstructions => {
@@ -655,6 +907,17 @@ impl Builder<'_> {
     }
 
     fn assign(&mut self, span: Span, expr: Expression) -> Result<Value> {
+        if let Expression::Not(v) = expr
+            && matches!(self.value_type(v), Type::Struct(_) | Type::Enum(_))
+        {
+            return Err(Error::new(
+                span,
+                match self.value_type(v) {
+                    Type::Struct(_) => "invalid struct operand",
+                    _ => "invalid enum operand",
+                },
+            ));
+        }
         let dst = self.types.len();
         if dst == MAX_REGISTERS {
             return Err(self.limit_error(span, "registers", MAX_REGISTERS));
@@ -662,11 +925,40 @@ impl Builder<'_> {
         self.emit(span, Instruction::Let(dst, expr))?;
         self.types.push(match expr {
             Expression::Copy(v) | Expression::Not(v) => self.value_type(v),
+            Expression::CheckedCast(target, value) => {
+                if !self.value_type(value).is_integer() {
+                    return Err(Error::new(span, "expected an integer cast operand"));
+                }
+                target
+            }
+            Expression::CheckedNeg(v) => match self.value_type(v) {
+                t @ (Type::I32 | Type::I64) => t,
+                _ => return Err(Error::new(span, "expected a signed integer operand")),
+            },
+            // The left operand determines the result, even for shifts.
+            // The verifier checks both operands at the original operator.
+            Expression::CheckedAdd(a, _)
+            | Expression::CheckedSub(a, _)
+            | Expression::CheckedMul(a, _)
+            | Expression::CheckedDiv(a, _)
+            | Expression::CheckedRem(a, _)
+            | Expression::CheckedShl(a, _)
+            | Expression::CheckedShr(a, _)
+            | Expression::BitAnd(a, _)
+            | Expression::BitXor(a, _)
+            | Expression::BitOr(a, _) => {
+                let ty = self.value_type(a);
+                if !ty.is_integer() {
+                    return Err(Error::new(span, "integer operand type mismatch"));
+                }
+                ty
+            }
             Expression::Alloc(i) | Expression::Null(i) | Expression::Node(i, _) => Type::Ref(i),
             Expression::Root(i) | Expression::Tail(i) | Expression::Field(i, _, Some(_)) => {
                 Type::RefSlot(i)
             }
             Expression::Resolve(i, _) | Expression::Field(i, _, None) => Type::Slot(i),
+            Expression::NodeValue(i, _, field) => Type::NodeSlot(i, field),
             Expression::ReadAt(r) => match self.types[r] {
                 Type::RefSlot(i) => Type::Ref(i),
                 _ => Type::U32,
@@ -676,7 +968,7 @@ impl Builder<'_> {
             | Expression::SameSlot(..)
             | Expression::Less(..)
             | Expression::Equal(..) => Type::Bool,
-            _ => Type::U32,
+            Expression::Read(_) => Type::U32,
         });
         Ok(Value::Register(dst))
     }
@@ -685,6 +977,20 @@ impl Builder<'_> {
         let before = self.types.len();
         let value = self.expression(input)?;
         if self.types.len() == before {
+            if let Value::Record(i) = value {
+                let record = self.values.records[i].clone();
+                let mut components = Vec::new();
+                for &(_, v) in record.fields.iter() {
+                    components.push(self.assign(span, Expression::Copy(v))?);
+                }
+                return Ok(self.record(record.id, components));
+            }
+            if let Type::Enum(id) = self.value_type(value) {
+                let dst = self.types.len();
+                self.allocate(span, Type::Enum(id))?;
+                self.emit(span, Instruction::CopyEnum { dst, id, value })?;
+                return Ok(Value::Register(dst));
+            }
             self.assign(span, Expression::Copy(value))
         } else {
             Ok(value)
@@ -722,7 +1028,7 @@ impl Builder<'_> {
                 fork = body.fork();
                 &fork
             };
-            self.block(pass, false, carry)?;
+            self.block(pass, Block::Statements, carry)?;
             self.names.truncate(scope);
         }
         self.iteration = None;
@@ -753,20 +1059,39 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn block(&mut self, input: ParseStream, outer: bool, mut carry: Option<usize>) -> Result<()> {
+    fn discard_branch_results(&mut self, end: usize) {
+        // An if statement cannot yield a value. Its final zero-cost
+        // groupings have no users in the branch, and the following PC is
+        // also reached when the branch was skipped. Retain the type uses
+        // at the branch tail without reading the components at the join.
+        let records = &mut self.values.records;
+        let first = records.partition_point(|r| r.pc < end);
+        self.values
+            .mentions
+            .extend(records.drain(first..).map(|r| (end - 1, r.id)));
+    }
+
+    fn block(
+        &mut self,
+        input: ParseStream,
+        kind: Block,
+        mut carry: Option<usize>,
+    ) -> Result<Option<Type>> {
+        let mut yielded = None;
         let scope = self.names.len();
         while !input.is_empty() {
             let span = input.span();
             if input.peek(Token![if]) {
                 input.parse::<Token![if]>()?;
-                let condition = self.expression(input)?;
+                let condition = self.parse_expression(input, false)?;
                 let pc = self.program.instructions.len();
                 self.emit(span, Instruction::If { condition, end: 0 })?;
                 let body;
                 braced!(body in input);
-                self.block(&body, false, None)?;
+                self.block(&body, Block::Statements, None)?;
                 let end = self.program.instructions.len();
                 self.program.instructions[pc] = Instruction::If { condition, end };
+                self.discard_branch_results(end);
                 continue;
             }
             if input.peek(Token![for]) {
@@ -794,50 +1119,27 @@ impl Builder<'_> {
                 continue;
             } else if input.peek(Token![return]) {
                 input.parse::<Token![return]>()?;
-                self.return_expression(span, input)?;
+                self.tail(span, input, Block::Return)?;
             } else if input.peek(Ident)
                 && matches!(
                     input.fork().parse::<Ident>()?.to_string().as_str(),
                     "write" | "abort" | "retry" | "check" | "free"
                 )
             {
-                let op: Ident = input.parse()?;
-                let args;
-                parenthesized!(args in input);
-                let instruction = if op == "write" {
-                    let slot = self.location(&args)?;
-                    args.parse::<Token![,]>()?;
-                    let rhs = self.expression(&args)?;
-                    match slot {
-                        Location::Cell(i) => Instruction::Write(i, rhs),
-                        Location::Slot(reg) => Instruction::WriteAt(reg, rhs),
-                    }
-                } else if op == "free" {
-                    let id = name(&args)?;
-                    let Binding::Pool(i, _, _) = self.resolve(&id)? else {
-                        return Err(Error::new(id.span(), "expected pool argument"));
-                    };
-                    args.parse::<Token![,]>()?;
-                    Instruction::Free(i, self.expression(&args)?)
-                } else if op == "abort" {
-                    Instruction::Abort(self.expression(&args)?)
-                } else if op == "check" {
-                    Instruction::Check(self.expression(&args)?)
-                } else {
-                    Instruction::Retry
-                };
-                if !args.is_empty() {
-                    return Err(args.error("unexpected argument"));
-                }
-                self.emit(span, instruction)?;
+                self.operation(span, input)?;
             } else if input.peek(Ident)
-                && self.helpers.contains_key(&input.fork().parse::<Ident>()?)
+                && self.helpers.contains_key(&name(&input.fork())?)
                 && input.peek2(syn::token::Paren)
                 && input.peek3(Token![;])
             {
                 self.call(name(input)?, input)?;
-            } else if outer {
-                self.return_expression(span, input)?;
+            } else if kind != Block::Statements || input.peek(Token![match]) {
+                let is_match = input.peek(Token![match]);
+                yielded = self.tail(span, input, kind)?;
+                if is_match && input.peek(Token![;]) {
+                    input.parse::<Token![;]>()?;
+                    continue;
+                }
                 if !input.is_empty() {
                     return Err(input.error("expected end of transaction"));
                 }
@@ -851,27 +1153,97 @@ impl Builder<'_> {
             return Err(input.error("missing loop carry assignment"));
         }
         self.names.truncate(scope);
-        Ok(())
+        Ok(yielded)
     }
 
-    fn return_expression(&mut self, span: Span, input: ParseStream) -> Result<()> {
+    // Keep the temporaries of effectful operations off the recursive
+    // branch and match parser stack.
+    fn operation(&mut self, span: Span, input: ParseStream) -> Result<()> {
+        let op: Ident = input.parse()?;
+        let args;
+        parenthesized!(args in input);
+        let instruction = if op == "write" {
+            let slot = self.location(&args)?;
+            args.parse::<Token![,]>()?;
+            let rhs = self.expression(&args)?;
+            match slot {
+                Location::Cell(i) => Instruction::Write(i, rhs),
+                Location::Slot(reg) if matches!(self.types[reg], Type::NodeSlot(..)) => {
+                    Instruction::WriteNode {
+                        slot: reg,
+                        value: rhs,
+                    }
+                }
+                Location::Slot(reg) => Instruction::WriteAt(reg, rhs),
+            }
+        } else if op == "free" {
+            let id = name(&args)?;
+            let Binding::Pool(i, _, _) = self.resolve(&id)? else {
+                return Err(Error::new(id.span(), "expected pool argument"));
+            };
+            args.parse::<Token![,]>()?;
+            Instruction::Free(i, self.expression(&args)?)
+        } else if op == "abort" {
+            Instruction::Abort(self.expression(&args)?)
+        } else if op == "check" {
+            Instruction::Check(self.expression(&args)?)
+        } else {
+            Instruction::Retry
+        };
+        if !args.is_empty() {
+            return Err(args.error("unexpected argument"));
+        }
+        self.emit(span, instruction)
+    }
+
+    fn tail(&mut self, span: Span, input: ParseStream, kind: Block) -> Result<Option<Type>> {
         self.diverging_result = None;
-        let result = self.expression(input)?;
+        let is_match = kind != Block::Return && input.peek(Token![match]);
+        let result = self.parse_expression(input, true)?;
+        if result == NO_JOIN || is_match && input.peek(Token![;]) {
+            return Ok(None);
+        }
         // Suppress only the return attached to this exact diverging call.
         // Later statements still lower normally and must pass reachability.
-        if let Value::Register(dst) = result
-            && self.diverging_result == Some(dst)
+        if let Some((value, ty)) = self.diverging_result
+            && value == result
         {
-            return Ok(());
+            if matches!(kind, Block::Function | Block::Return) && ty != self.result {
+                return Err(Error::new(span, "helper result type mismatch"));
+            }
+            return Ok(None);
         }
-        self.emit(span, Instruction::Return(result))
+        match kind {
+            Block::Arm => {
+                let ty = self.value_type(result);
+                if self.values.width(ty).is_none() {
+                    return Err(Error::new(span, "invalid match result type"));
+                }
+                self.emit(span, Instruction::Yield(result))?;
+                Ok(Some(ty))
+            }
+            Block::Function | Block::Return => {
+                self.emit(span, Instruction::Return(result))?;
+                Ok(None)
+            }
+            Block::Statements => Err(Error::new(span, "expected DSL statement")),
+        }
     }
 
     fn expression(&mut self, input: ParseStream) -> Result<Value> {
+        let span = input.span();
+        let value = self.parse_expression(input, true)?;
+        if value == NO_JOIN {
+            return Err(Error::new(span, "match has no reachable value"));
+        }
+        Ok(value)
+    }
+
+    fn parse_expression(&mut self, input: ParseStream, allow_struct: bool) -> Result<Value> {
         // Strictly increasing precedence bounds this stack to seven entries.
         // Reduce equal precedence left to right before parsing the next operand.
         let mut pending: Vec<(u8, Span, Binary, Value)> = Vec::new();
-        let mut result = self.unary(input)?;
+        let mut result = self.unary(input, allow_struct)?;
         loop {
             let span = input.span();
             let next = operator(input)?;
@@ -890,30 +1262,98 @@ impl Builder<'_> {
                 return Ok(result);
             };
             pending.push((precedence, span, op, result));
-            result = self.unary(input)?;
+            result = self.unary(input, allow_struct)?;
         }
     }
 
-    fn unary(&mut self, input: ParseStream) -> Result<Value> {
+    fn unary(&mut self, input: ParseStream, allow_struct: bool) -> Result<Value> {
         let mut negations = Vec::new();
-        while input.peek(Token![!]) {
-            if negations.len() == MAX_REGISTERS {
-                return Err(self.limit_error(input.span(), "unary operators", MAX_REGISTERS));
+        while input.peek(Token![!]) || input.peek(Token![-]) {
+            let span = input.span();
+            let minus = input.parse::<Option<Token![-]>>()?.is_some();
+            if minus && input.cursor().literal().is_some() {
+                let token: Literal = input.parse()?;
+                let v = integer_literal(&token.to_string(), true).ok_or_else(|| {
+                    Error::new(span, "expected an in-range signed integer literal")
+                })?;
+                return self.postfix(input, v, negations);
             }
-            negations.push(input.span());
-            input.parse::<Token![!]>()?;
+            if negations.len() == MAX_REGISTERS {
+                return Err(self.limit_error(span, "unary operators", MAX_REGISTERS));
+            }
+            if !minus {
+                input.parse::<Token![!]>()?;
+            }
+            negations.push((span, minus));
         }
-        let mut lhs = self.atom(input)?;
-        for span in negations.into_iter().rev() {
-            lhs = self.assign(span, Expression::Not(lhs))?;
+        let lhs = if input.peek(Token![match]) {
+            self.match_expression(input)?
+        } else {
+            self.atom(input, allow_struct)?
+        };
+        self.postfix(input, lhs, negations)
+    }
+
+    fn postfix(
+        &mut self,
+        input: ParseStream,
+        mut lhs: Value,
+        negations: Vec<(Span, bool)>,
+    ) -> Result<Value> {
+        while let Value::Record(i) = lhs
+            && input.peek(Token![.])
+        {
+            input.parse::<Token![.]>()?;
+            let field = name(input)?;
+            let record = &self.values.records[i];
+            let index = self
+                .values
+                .definitions
+                .structure(record.id)
+                .unwrap()
+                .fields
+                .iter()
+                .position(|(n, _)| field == n)
+                .ok_or_else(|| Error::new(field.span(), "unknown struct field"))?;
+            lhs = record.fields[index].1;
+        }
+        for (span, minus) in negations.into_iter().rev() {
+            let expr = if minus {
+                Expression::CheckedNeg(lhs)
+            } else {
+                Expression::Not(lhs)
+            };
+            lhs = self.assign(span, expr)?;
         }
         Ok(lhs)
     }
 
     fn value_type(&self, v: Value) -> Type {
+        if let Some((value, ty)) = self.diverging_result
+            && value == v
+        {
+            return ty;
+        }
         match v {
+            Value::Record(i) => Type::Struct(self.values.records[i].id),
+            Value::Component(i, j) => {
+                let Argument::Typed(Type::Struct(id)) = self.program.arguments[i] else {
+                    unreachable!()
+                };
+                self.values.definitions.structure(id).unwrap().fields[j].1
+            }
+            Value::Payload(start, field) => {
+                let (id, tag) = self.payload_types[&start];
+                self.values.definitions.enumeration(id).unwrap().variants[tag].fields[field].1
+            }
+            NO_JOIN => Type::U32,
             Value::Register(i) => self.types[i],
-            _ => Type::U32,
+            Value::Bool(_) => Type::Bool,
+            Value::I32(_) => Type::I32,
+            Value::I64(_) => Type::I64,
+            Value::U64(_) => Type::U64,
+            Value::Scalar(i) => self.program.arguments[i].value_type().unwrap(),
+            Value::Constant(_) => Type::U32,
         }
     }
 
@@ -927,7 +1367,7 @@ impl Builder<'_> {
             return Err(Error::new(span, "nested loop through helper"));
         }
         self.contains_loop |= helper.contains_loop;
-        let spans = &helper.spans;
+        let lowered = helper;
         let helper = &helper.program;
         // Even before actual arguments are lowered, each pending call will
         // require a result register. Bound recursion for nested call syntax.
@@ -944,17 +1384,25 @@ impl Builder<'_> {
             }
             bindings.push(match kind {
                 Argument::Cell => Binding::Cell(self.cell(&args)?),
-                Argument::Pool(len, links) => {
+                Argument::Pool(len, links) | Argument::TypedPool(len, links, _) => {
                     let id = name(&args)?;
                     match self.resolve(&id)? {
-                        actual @ Binding::Pool(_, n, d) if n == len && d == links => actual,
+                        actual @ Binding::Pool(i, n, d)
+                            if n == len && d == links && self.program.arguments[i] == kind =>
+                        {
+                            actual
+                        }
                         _ => return Err(Error::new(id.span(), "expected pool of matching shape")),
                     }
                 }
-                Argument::Arena(len, links) => {
+                Argument::Arena(len, links) | Argument::TypedArena(len, links, _) => {
                     let id = name(&args)?;
                     match self.resolve(&id)? {
-                        actual @ Binding::Arena(_, n, d) if n == len && d == links => actual,
+                        actual @ Binding::Arena(i, n, d)
+                            if n == len && d == links && self.program.arguments[i] == kind =>
+                        {
+                            actual
+                        }
                         _ => return Err(Error::new(id.span(), "expected arena of matching shape")),
                     }
                 }
@@ -967,12 +1415,15 @@ impl Builder<'_> {
                         }
                     }
                 }
-                Argument::Scalar => {
+                Argument::Scalar | Argument::Typed(_) => {
                     let at = args.span();
                     let v = self.expression(&args)?;
                     // Check even unused parameters before substitution.
-                    if self.value_type(v) != Type::U32 {
-                        return Err(Error::new(at, "expected u32 argument"));
+                    if Some(self.value_type(v)) != kind.value_type()
+                        || matches!(kind, Argument::Typed(Type::Struct(_)))
+                            && !matches!(v, Value::Record(_))
+                    {
+                        return Err(Error::new(at, "value argument type mismatch"));
                     }
                     Binding::Value(v)
                 }
@@ -982,124 +1433,242 @@ impl Builder<'_> {
             return Err(args.error("unexpected argument"));
         }
         self.call_depth -= 1;
+        self.inline(span, lowered, bindings)
+    }
+
+    fn inline(&mut self, span: Span, lowered: &Lowered, bindings: Vec<Binding>) -> Result<Value> {
+        let helper = &lowered.program;
+        let spans = &lowered.spans;
         let base = self.program.instructions.len() + 1;
         let dst = self.types.len();
         let end = base + helper.instructions().len();
-        if dst == MAX_REGISTERS {
+        let result = helper.result_type();
+        let width = self.values.width(result).unwrap();
+        if dst + width > MAX_REGISTERS {
             return Err(self.limit_error(span, "registers", MAX_REGISTERS));
         }
-        if can_return(helper) {
-            self.emit(span, Instruction::Inline { dst, end })?;
-        } else {
-            // No continuation or result can be reached. Charge the entry
-            // and reserve its register without opening a return scope.
-            self.diverging_result = Some(dst);
-            self.emit(
-                span,
-                Instruction::Let(dst, Expression::Copy(Value::Constant(0))),
-            )?;
+        let returns = can_return(helper);
+        let op = match (returns, result) {
+            (true, Type::U32) => Instruction::Inline { dst, end },
+            (true, _) => Instruction::TypedInline { dst, end, result },
+            (false, Type::U32) => Instruction::Let(dst, Expression::Copy(Value::Constant(0))),
+            (false, _) => Instruction::Reserve { dst, result },
+        };
+        self.emit(span, op)?;
+        let reg = dst + width;
+        let offsets = Relocation {
+            pc: base,
+            reg,
+            record_base: self.values.records.len(),
+            arms: self.values.arms.len(),
+            payloads: self.values.payloads.len(),
+        };
+        for list in &helper.values().arms {
+            self.values.arms.push(
+                list.iter()
+                    .map(|arm| stm_ir::Arm {
+                        tag: arm.tag,
+                        start: arm.start + base,
+                    })
+                    .collect(),
+            );
+        }
+        for fields in &helper.values().payloads {
+            let payload = fields
+                .iter()
+                .map(|&(i, v)| (i, substitute_value(v, &bindings, offsets, &self.values)))
+                .collect();
+            self.values.payloads.push(payload);
+        }
+        self.values.mentions.extend(
+            helper
+                .values()
+                .mentions
+                .iter()
+                .map(|&(pc, id)| (base + pc, id)),
+        );
+        for r in &helper.values().records {
+            // A literal grouping needs no relocation. Share its operands
+            // across callers even when each nested literal is distinct.
+            let fields = if r.fields.iter().all(|&(_, v)| {
+                matches!(
+                    v,
+                    Value::Constant(_)
+                        | Value::Bool(_)
+                        | Value::I32(_)
+                        | Value::U64(_)
+                        | Value::I64(_)
+                )
+            }) {
+                r.fields.clone()
+            } else {
+                r.fields
+                    .iter()
+                    .map(|&(i, v)| (i, substitute_value(v, &bindings, offsets, &self.values)))
+                    .collect()
+            };
+            self.values.records.push(Record {
+                pc: base + r.pc,
+                id: r.id,
+                fields,
+            });
         }
         // Preserve source iterations through transitive inlining. Check each
         // destination before appending any types from the callee.
         let caller_iteration = self.iteration;
+        let mut joins = Vec::new();
         for (&op, &(origin, iteration)) in helper.instructions().iter().zip(spans) {
             self.iteration = iteration.or(caller_iteration);
             let at = if iteration.is_some() { origin } else { span };
-            let op = substitute(op, &bindings, base, dst + 1);
-            if let Instruction::Let(reg, _) | Instruction::Inline { dst: reg, .. } = op
-                && reg >= MAX_REGISTERS
+            let op = substitute(op, &bindings, offsets, &self.values);
+            if let Some(&(end, dst, ty)) = joins.last()
+                && end == self.program.instructions.len()
             {
+                joins.pop();
+                self.finish_join(at, dst, ty)?;
+            }
+            let limit = match op {
+                Instruction::Let(dst, _) | Instruction::Inline { dst, .. } => dst + 1,
+                Instruction::ReadNode { dst, slot } => {
+                    let Type::NodeSlot(i, field) = helper.outer_registers()[slot - reg] else {
+                        unreachable!("verified node slot")
+                    };
+                    let ty = helper.arguments()[i]
+                        .node_type(field, helper.values())
+                        .unwrap();
+                    dst + self.values.width(ty).unwrap()
+                }
+                Instruction::CopyEnum { dst, id, .. } | Instruction::Construct { dst, id, .. } => {
+                    dst + self.values.width(Type::Enum(id)).unwrap()
+                }
+                Instruction::Match {
+                    end,
+                    result: Some((dst, ty)),
+                    ..
+                } => {
+                    joins.push((end, dst, ty));
+                    0
+                }
+                Instruction::TypedInline { dst, result, .. }
+                | Instruction::Reserve { dst, result } => dst + self.values.width(result).unwrap(),
+                _ => 0,
+            };
+            if limit > MAX_REGISTERS {
                 return Err(self.limit_error(at, "registers", MAX_REGISTERS));
             }
             self.emit(at, op)?;
         }
         self.iteration = caller_iteration;
-        self.types.push(Type::U32);
+        self.types.extend(
+            self.values
+                .components(result)
+                .expect("verified helper result"),
+        );
         self.types
             .extend(helper.outer_registers().iter().map(|&ty| match ty {
                 Type::Slot(i) => Type::Slot(bindings[i].region()),
+                Type::NodeSlot(i, field) => Type::NodeSlot(bindings[i].region(), field),
                 Type::Ref(i) => Type::Ref(bindings[i].region()),
                 Type::RefSlot(i) => Type::RefSlot(bindings[i].region()),
                 _ => ty,
             }));
-        Ok(Value::Register(dst))
+        let value = match result {
+            Type::Struct(id) if returns => self.record(id, (dst..reg).map(Value::Register)),
+            // The placeholder for a non-returning call must never be used.
+            _ => Value::Register(dst),
+        };
+        if !returns {
+            self.diverging_result = Some((value, result));
+        }
+        Ok(value)
     }
 
-    fn atom(&mut self, input: ParseStream) -> Result<Value> {
+    fn construct_fields(
+        &mut self,
+        definition: &StructDef,
+        input: ParseStream,
+    ) -> Result<Vec<Value>> {
+        let body;
+        let braces = braced!(body in input);
+        let mut fields = vec![None; definition.fields.len()];
+        while !body.is_empty() {
+            let field = name(&body)?;
+            let index = definition
+                .fields
+                .iter()
+                .position(|(n, _)| field == n)
+                .ok_or_else(|| Error::new(field.span(), "unknown struct field"))?;
+            if fields[index].is_some() {
+                return Err(Error::new(field.span(), "duplicate struct field"));
+            }
+            let value = if body.peek(Token![:]) {
+                body.parse::<Token![:]>()?;
+                self.expression(&body)?
+            } else {
+                let Binding::Value(v) = self.resolve(&field)? else {
+                    return Err(Error::new(field.span(), "expected a field value"));
+                };
+                v
+            };
+            if self.value_type(value) != definition.fields[index].1 {
+                return Err(Error::new(field.span(), "field type mismatch"));
+            }
+            fields[index] = Some(value);
+            if !body.is_empty() {
+                body.parse::<Token![,]>()?;
+            }
+        }
+        let fields = fields
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Error::new(braces.span.close(), "missing struct field"))?;
+        Ok(fields)
+    }
+
+    fn atom(&mut self, input: ParseStream, allow_struct: bool) -> Result<Value> {
         if input.cursor().literal().is_some() {
             let token: Literal = input.parse()?;
-            return integer(&token.to_string())
-                .map(Value::Constant)
-                .ok_or_else(|| Error::new(token.span(), "expected u32 literal"));
+            return integer_literal(&token.to_string(), false)
+                .ok_or_else(|| Error::new(token.span(), "expected an in-range integer literal"));
+        }
+        if input
+            .cursor()
+            .ident()
+            .is_some_and(|(id, _)| id == "true" || id == "false")
+        {
+            return Ok(Value::Bool(input.parse::<syn::LitBool>()?.value));
         }
         if input.peek(syn::token::Paren) {
             let nested;
             parenthesized!(nested in input);
-            let value = self.expression(&nested)?;
+            let value = self.parse_expression(&nested, true)?;
             if !nested.is_empty() {
                 return Err(nested.error("expected end of expression"));
             }
             return Ok(value);
         }
         let id = name(input)?;
+        if input.peek(Token![::]) {
+            if id == "cast" {
+                return self.cast(id.span(), input);
+            }
+            return self.construct_enum(id, input, allow_struct);
+        }
+        if allow_struct
+            && input.peek(syn::token::Brace)
+            && let Ok(Type::Struct(index)) = self.declared_type(&id)
+        {
+            let definitions = self.values.definitions.clone();
+            let fields = self.construct_fields(definitions.structure(index).unwrap(), input)?;
+            return Ok(self.record(index, fields));
+        }
         if matches!(
             id.to_string().as_str(),
             "node" | "null" | "same_ref" | "is_null" | "alloc"
         ) {
-            let args;
-            parenthesized!(args in input);
-            let expr = if id == "alloc" {
-                let arg = name(&args)?;
-                let Binding::Pool(i, _, _) = self.resolve(&arg)? else {
-                    return Err(Error::new(arg.span(), "expected pool argument"));
-                };
-                Expression::Alloc(i)
-            } else if id == "node" || id == "null" {
-                let arg = name(&args)?;
-                let i = match self.resolve(&arg)? {
-                    Binding::Arena(i, _, _) => i,
-                    Binding::Pool(i, _, _) if id == "null" => i,
-                    _ => return Err(Error::new(arg.span(), "expected arena argument")),
-                };
-                if id == "null" {
-                    Expression::Null(i)
-                } else {
-                    args.parse::<Token![,]>()?;
-                    Expression::Node(i, self.expression(&args)?)
-                }
-            } else {
-                let r = self.expression(&args)?;
-                if id == "is_null" {
-                    Expression::IsNull(r)
-                } else {
-                    args.parse::<Token![,]>()?;
-                    Expression::SameRef(r, self.expression(&args)?)
-                }
-            };
-            if !args.is_empty() {
-                return Err(args.error("unexpected argument"));
-            }
-            self.assign(id.span(), expr)
+            self.node_operation(id, input)
         } else if id == "read" || id == "same_slot" {
-            let args;
-            parenthesized!(args in input);
-            let a = self.location(&args)?;
-            let expr = if id == "read" {
-                match a {
-                    Location::Cell(i) => Expression::Read(i),
-                    Location::Slot(reg) => Expression::ReadAt(reg),
-                }
-            } else {
-                args.parse::<Token![,]>()?;
-                match (a, self.location(&args)?) {
-                    (Location::Cell(i), Location::Cell(j)) => Expression::SameSlot(i, j),
-                    (a, b) => Expression::SameAt(a, b),
-                }
-            };
-            if !args.is_empty() {
-                return Err(args.error("unexpected argument"));
-            }
-            self.assign(id.span(), expr)
+            self.read_operation(id, input)
         } else if input.peek(syn::token::Paren) {
             self.call(id, input)
         } else {
@@ -1111,6 +1680,110 @@ impl Builder<'_> {
                 )),
             }
         }
+    }
+
+    fn cast(&mut self, span: Span, input: ParseStream) -> Result<Value> {
+        input.parse::<Token![::]>()?;
+        input.parse::<Token![<]>()?;
+        let target = name(input)?;
+        let ty = scalar_type(&target.to_string())
+            .filter(|ty| ty.is_integer())
+            .ok_or_else(|| Error::new(target.span(), "expected an integer cast target"))?;
+        input.parse::<Token![>]>()?;
+        let args;
+        parenthesized!(args in input);
+        if self.call_depth + self.types.len() >= MAX_REGISTERS {
+            return Err(self.limit_error(span, "registers", MAX_REGISTERS));
+        }
+        self.call_depth += 1;
+        let v = self.expression(&args)?;
+        self.call_depth -= 1;
+        if !args.is_empty() {
+            return Err(args.error("expected one cast operand"));
+        }
+        self.assign(span, Expression::CheckedCast(ty, v))
+    }
+
+    // Keep recursive expression frames small, including in debug builds.
+    // A deeply nested struct literal needs none of the location temporaries.
+    fn node_operation(&mut self, id: Ident, input: ParseStream) -> Result<Value> {
+        let args;
+        parenthesized!(args in input);
+        let expr = if id == "alloc" {
+            let arg = name(&args)?;
+            let Binding::Pool(i, _, _) = self.resolve(&arg)? else {
+                return Err(Error::new(arg.span(), "expected pool argument"));
+            };
+            Expression::Alloc(i)
+        } else if id == "node" || id == "null" {
+            let arg = name(&args)?;
+            let i = match self.resolve(&arg)? {
+                Binding::Arena(i, _, _) => i,
+                Binding::Pool(i, _, _) if id == "null" => i,
+                _ => return Err(Error::new(arg.span(), "expected arena argument")),
+            };
+            if id == "null" {
+                Expression::Null(i)
+            } else {
+                args.parse::<Token![,]>()?;
+                Expression::Node(i, self.expression(&args)?)
+            }
+        } else {
+            let r = self.expression(&args)?;
+            if id == "is_null" {
+                Expression::IsNull(r)
+            } else {
+                args.parse::<Token![,]>()?;
+                Expression::SameRef(r, self.expression(&args)?)
+            }
+        };
+        if !args.is_empty() {
+            return Err(args.error("unexpected argument"));
+        }
+        self.assign(id.span(), expr)
+    }
+    fn read_operation(&mut self, id: Ident, input: ParseStream) -> Result<Value> {
+        let args;
+        parenthesized!(args in input);
+        let a = self.location(&args)?;
+        let expr = if id == "read" {
+            match a {
+                Location::Cell(i) => Expression::Read(i),
+                Location::Slot(slot) if matches!(self.types[slot], Type::NodeSlot(..)) => {
+                    if !args.is_empty() {
+                        return Err(args.error("unexpected argument"));
+                    }
+                    return self.read_node(id.span(), slot);
+                }
+                Location::Slot(reg) => Expression::ReadAt(reg),
+            }
+        } else {
+            args.parse::<Token![,]>()?;
+            match (a, self.location(&args)?) {
+                (Location::Cell(i), Location::Cell(j)) => Expression::SameSlot(i, j),
+                (a, b) => Expression::SameAt(a, b),
+            }
+        };
+        if !args.is_empty() {
+            return Err(args.error("unexpected argument"));
+        }
+        self.assign(id.span(), expr)
+    }
+
+    fn read_node(&mut self, span: Span, slot: usize) -> Result<Value> {
+        let Type::NodeSlot(i, field) = self.types[slot] else {
+            unreachable!()
+        };
+        let ty = self.program.arguments[i]
+            .node_type(field, &self.values)
+            .unwrap();
+        let dst = self.types.len();
+        self.allocate(span, ty)?;
+        self.emit(span, Instruction::ReadNode { dst, slot })?;
+        Ok(match ty {
+            Type::Struct(id) => self.record(id, (dst..self.types.len()).map(Value::Register)),
+            _ => Value::Register(dst),
+        })
     }
 }
 
@@ -1148,7 +1821,7 @@ fn can_return(helper: &VerifiedProgram) -> bool {
     while let Some(op) = helper.instructions().get(pc) {
         match op {
             Instruction::Return(_) => return true,
-            Instruction::Inline { end, .. } => pc = *end,
+            Instruction::Inline { end, .. } | Instruction::TypedInline { end, .. } => pc = *end,
             _ => pc += 1,
         }
     }
@@ -1157,23 +1830,78 @@ fn can_return(helper: &VerifiedProgram) -> bool {
 
 // Remap already verified argument positions, relative PCs and SSA indices.
 // Actuals have been evaluated once, in declaration order.
-fn substitute(op: Instruction, args: &[Binding], pc: usize, reg: usize) -> Instruction {
+#[derive(Clone, Copy)]
+struct Relocation {
+    pc: usize,
+    reg: usize,
+    record_base: usize,
+    arms: usize,
+    payloads: usize,
+}
+
+fn substitute_value(v: Value, args: &[Binding], offsets: Relocation, values: &Values) -> Value {
+    match v {
+        Value::Scalar(i) => match args[i] {
+            Binding::Value(v) => v,
+            _ => unreachable!(),
+        },
+        Value::Component(i, j) => match args[i] {
+            Binding::Value(Value::Record(n)) => values.records[n].fields[j].1,
+            _ => unreachable!(),
+        },
+        Value::Record(i) => Value::Record(offsets.record_base + i),
+        Value::Register(i) => Value::Register(offsets.reg + i),
+        Value::Payload(start, field) => Value::Payload(offsets.pc + start, field),
+        Value::Constant(_) | Value::Bool(_) | Value::I32(_) | Value::U64(_) | Value::I64(_) => v,
+    }
+}
+
+fn substitute(
+    op: Instruction,
+    args: &[Binding],
+    offsets: Relocation,
+    values: &Values,
+) -> Instruction {
+    let Relocation { pc, reg, .. } = offsets;
     let cell = |i: usize| args[i].region();
     let loc = |v| match v {
         Location::Cell(i) => Location::Cell(cell(i)),
         Location::Slot(r) => Location::Slot(reg + r),
     };
-    let val = |v| match v {
-        Value::Scalar(i) => match args[i] {
-            Binding::Value(v) => v,
-            _ => unreachable!(),
-        },
-        Value::Register(i) => Value::Register(reg + i),
-        Value::Constant(_) => v,
-    };
+    let val = |v| substitute_value(v, args, offsets, values);
     use Expression::*;
     use Instruction::*;
     match op {
+        Construct {
+            dst,
+            id,
+            tag,
+            fields,
+        } => Construct {
+            dst: reg + dst,
+            id,
+            tag,
+            fields: offsets.payloads + fields,
+        },
+        CopyEnum { dst, id, value } => CopyEnum {
+            dst: reg + dst,
+            id,
+            value: val(value),
+        },
+        Match {
+            value,
+            id,
+            arms,
+            end,
+            result,
+        } => Match {
+            value: val(value),
+            id,
+            arms: offsets.arms + arms,
+            end: pc + end,
+            result: result.map(|(dst, ty)| (reg + dst, ty)),
+        },
+        Yield(v) => Yield(val(v)),
         Let(i, expr) => Let(
             reg + i,
             match expr {
@@ -1183,6 +1911,7 @@ fn substitute(op: Instruction, args: &[Binding], pc: usize, reg: usize) -> Instr
                 Tail(i) => Tail(cell(i)),
                 Alloc(i) => Alloc(cell(i)),
                 Field(i, r, j) => Field(cell(i), val(r), j),
+                NodeValue(i, r, j) => NodeValue(cell(i), val(r), j),
                 SameRef(a, b) => SameRef(val(a), val(b)),
                 IsNull(v) => IsNull(val(v)),
                 Read(i) => Read(cell(i)),
@@ -1192,6 +1921,8 @@ fn substitute(op: Instruction, args: &[Binding], pc: usize, reg: usize) -> Instr
                 SameSlot(i, j) => SameSlot(cell(i), cell(j)),
                 Copy(v) => Copy(val(v)),
                 Not(v) => Not(val(v)),
+                CheckedCast(ty, v) => CheckedCast(ty, val(v)),
+                CheckedNeg(v) => CheckedNeg(val(v)),
                 CheckedMul(a, b) => CheckedMul(val(a), val(b)),
                 CheckedDiv(a, b) => CheckedDiv(val(a), val(b)),
                 CheckedRem(a, b) => CheckedRem(val(a), val(b)),
@@ -1208,6 +1939,14 @@ fn substitute(op: Instruction, args: &[Binding], pc: usize, reg: usize) -> Instr
             },
         ),
         Free(i, v) => Free(cell(i), val(v)),
+        ReadNode { dst, slot } => ReadNode {
+            dst: reg + dst,
+            slot: reg + slot,
+        },
+        WriteNode { slot, value } => WriteNode {
+            slot: reg + slot,
+            value: val(value),
+        },
         Write(i, v) => Write(cell(i), val(v)),
         WriteAt(r, v) => WriteAt(reg + r, val(v)),
         If { condition, end } => If {
@@ -1217,6 +1956,15 @@ fn substitute(op: Instruction, args: &[Binding], pc: usize, reg: usize) -> Instr
         Inline { dst, end } => Inline {
             dst: reg + dst,
             end: pc + end,
+        },
+        TypedInline { dst, end, result } => TypedInline {
+            dst: reg + dst,
+            end: pc + end,
+            result,
+        },
+        Reserve { dst, result } => Reserve {
+            dst: dst + reg,
+            result,
         },
         Abort(v) => Abort(val(v)),
         Check(v) => Check(val(v)),

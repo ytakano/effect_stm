@@ -46,9 +46,62 @@ pub fn expand_for(
 }
 
 /// Reproduce the generated Rust for host-side diagnostics, using the canonical
-/// runtime path in place of the hygienic macro token.
+/// runtime path in place of the hygienic macro token. A manually assembled
+/// module with incompatible declarations produces a compile error.
 pub fn generated_source(module: &Module) -> TokenStream {
+    // The public transaction list can combine independently verified programs.
+    // All bodies must use the declaration order and layout emitted for the first
+    // program. Normal compilation shares one immutable slice across the module.
+    if let Some((first, rest)) = module.transactions.split_first() {
+        let expected = &first.program.values().definitions[..];
+        for tx in rest {
+            let actual = &tx.program.values().definitions[..];
+            if !std::ptr::eq(actual, expected) && actual != expected {
+                return Error::new(tx.name.span(), "incompatible module type definitions")
+                    .into_compile_error();
+            }
+        }
+    }
     emit(module, &[], quote!(::stm))
+}
+
+fn declaration(def: &stm_ir::TypeDef, runtime: &TokenStream) -> TokenStream {
+    let name = Ident::new(def.name(), Span::call_site());
+    let fields = |d: &stm_ir::StructDef, public: bool| {
+        let visibility = public.then(|| quote!(pub));
+        let fields = d.fields.iter().map(|(name, ty)| {
+            let name = Ident::new(name, Span::call_site());
+            let ty = match ty {
+                Type::U32 => quote!(#runtime::__core::primitive::u32),
+                Type::I32 => quote!(#runtime::__core::primitive::i32),
+                Type::U64 => quote!(#runtime::__core::primitive::u64),
+                Type::I64 => quote!(#runtime::__core::primitive::i64),
+                Type::Bool => quote!(#runtime::__core::primitive::bool),
+                _ => unreachable!(),
+            };
+            quote!(#visibility #name:#ty,)
+        });
+        quote!({#(#fields)*})
+    };
+    let declaration = match def {
+        stm_ir::TypeDef::Struct(d) => {
+            let body = fields(d, true);
+            quote!(pub struct #name #body)
+        }
+        stm_ir::TypeDef::Enum(d) => {
+            let variants = d.variants.iter().map(|variant| {
+                let name = Ident::new(&variant.name, Span::call_site());
+                let body = (!variant.fields.is_empty()).then(|| fields(variant, false));
+                quote!(#name #body,)
+            });
+            quote!(pub enum #name { #(#variants)* })
+        }
+    };
+    quote! {
+        #[derive(#runtime::__core::marker::Copy, #runtime::__core::clone::Clone,
+            #runtime::__core::fmt::Debug, #runtime::__core::cmp::PartialEq, #runtime::__core::cmp::Eq)]
+        #declaration
+    }
 }
 
 fn emit(
@@ -56,6 +109,45 @@ fn emit(
     variants: &[Module],
     runtime: TokenStream,
 ) -> TokenStream {
+    let definitions = transactions.first().map(|tx| tx.program.values());
+    let types = definitions
+        .into_iter()
+        .flat_map(|v| v.definitions.iter())
+        .map(|def| declaration(def, &runtime));
+    let transaction_names = transactions
+        .iter()
+        .map(|tx| tx.name.to_string())
+        .collect::<std::collections::HashSet<_>>();
+    let fresh = |base: &str| {
+        let mut name = base.to_owned();
+        let mut suffix = 0usize;
+        while transaction_names.contains(&name)
+            || definitions.is_some_and(|v| v.definitions.type_id(&name).is_some())
+        {
+            name = format!("{base}{suffix}");
+            suffix += 1;
+        }
+        Ident::new(&name, Span::call_site())
+    };
+    let seal = fresh("__stm_node");
+    let node_value = fresh("NodeValue");
+    let usize = quote!(#runtime::__core::primitive::usize);
+    let node_types = definitions
+        .into_iter()
+        .flat_map(|v| {
+            v.definitions
+                .iter()
+                .enumerate()
+                .filter_map(move |(id, def)| {
+                    Some((Ident::new(def.name(), Span::call_site()), v.node_cells(id)?))
+                })
+        })
+        .map(|(ty, cells)| {
+            quote! {
+                impl #seal::Sealed for #ty {}
+                impl #node_value for #ty { const CELLS: #usize = #cells; }
+            }
+        });
     let transactions = transactions.iter().enumerate().map(|(index, Transaction { name, program })| {
         let api = transaction(program, index, variants, &runtime);
         quote! {
@@ -68,11 +160,17 @@ fn emit(
     });
     // Keep the outer scope free of imports that could collide with a
     // transaction name, including primitive names and runtime aliases.
-    let usize = quote!(#runtime::__core::primitive::usize);
     let u32 = quote!(#runtime::__core::primitive::u32);
     let result = quote!(#runtime::__core::result::Result);
     quote! {
         pub mod #name {
+            #(#types)*
+            mod #seal { pub trait Sealed {} }
+            #[doc(hidden)]
+            pub trait #node_value: #seal::Sealed {
+                const CELLS: #usize;
+            }
+            #(#node_types)*
             // Keep the backend layout for benchmark address checks.
             #[repr(C)]
             pub struct Stm<B: #runtime::Backend, const N: #usize, P=()> {
@@ -90,15 +188,17 @@ fn emit(
                 slot: #usize,
             }
 
-            pub struct TArena<'s,B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32> {
+            pub struct TArena<'s,B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,T=#u32> {
                 owner: &'s B::Store<{ N }>,
                 slot:#usize,
+                record: #runtime::__core::marker::PhantomData<T>,
             }
 
-            pub struct TPool<'s,B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,P> {
+            pub struct TPool<'s,B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,P,T=#u32> {
                 owner:&'s Stm<B,{N},P>,
                 slot:#usize,
                 worker:#usize,
+                record:#runtime::__core::marker::PhantomData<T>,
             }
 
             pub struct Context<B: #runtime::Backend, const R: #usize, const W: #usize> {
@@ -110,6 +210,13 @@ fn emit(
                     Self { store: B::init(initial),reservation:() }
                 }
 
+                pub fn with_typed_arena<const L:#u32,const D:#u32,T:#node_value>(base:#usize)
+                    -> #result<Stm<B,{N},#runtime::TypedArena<{L},{D},T>>,#runtime::Error>
+                {
+                    let reservation = #runtime::TypedArena::<{L},{D},T>::reserve(base,N,<T as #node_value>::CELLS)?;
+                    #result::Ok(Stm { store:B::init([0u32;N]),reservation })
+                }
+
                 pub fn with_pool<const L:#u32,const D:#u32,M:#runtime::PoolPolicy>(base:#usize)
                     ->#result<Stm<B,{N},#runtime::Pool<{L},{D},M>>,#runtime::Error>
                 {
@@ -117,15 +224,36 @@ fn emit(
                     let reservation=#runtime::Pool::<{L},{D},M>::initialize(&mut initial,base)?;
                     #result::Ok(Stm{store:B::init(initial),reservation})
                 }
+
+                pub fn with_typed_pool<const L:#u32,const D:#u32,T:#node_value,M:#runtime::PoolPolicy>(base:#usize)
+                    ->#result<Stm<B,{N},#runtime::TypedPool<{L},{D},T,M>>,#runtime::Error>
+                {
+                    let mut initial=[0u32;N];
+                    let reservation=#runtime::TypedPool::<{L},{D},T,M>::initialize_with_cells(
+                        &mut initial,base,<T as #node_value>::CELLS
+                    )?;
+                    #result::Ok(Stm{store:B::init(initial),reservation})
+                }
             }
 
-            impl<B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,M:#runtime::PoolPolicy>
-                Stm<B,{N},#runtime::Pool<{L},{D},M>>
+            impl<B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,T:#node_value>
+                Stm<B,{N},#runtime::TypedArena<{L},{D},T>>
+            {
+                pub fn typed_arena(&self) -> #result<TArena<'_,B,{N},{L},{D},T>,#runtime::Error> {
+                    #result::Ok(TArena {
+                        owner:&self.store,slot:self.reservation.base(),
+                        record:#runtime::__core::marker::PhantomData,
+                    })
+                }
+            }
+
+            impl<B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,M:#runtime::PoolPolicy,T>
+                Stm<B,{N},#runtime::Pool<{L},{D},M,T>>
             {
                 pub fn pool_for_worker(&self,worker:#usize)
-                    ->#result<TPool<'_,B,{N},{L},{D},#runtime::Pool<{L},{D},M>>,#runtime::Error>
+                    ->#result<TPool<'_,B,{N},{L},{D},#runtime::Pool<{L},{D},M,T>,T>,#runtime::Error>
                 {
-                    #result::Ok(TPool{owner:self,slot:self.reservation.base(),worker})
+                    #result::Ok(TPool{owner:self,slot:self.reservation.base(),worker,record:#runtime::__core::marker::PhantomData})
                 }
             }
 
@@ -161,7 +289,7 @@ fn emit(
                         .map_err(|_|invalid)?.checked_add(1).ok_or(invalid)?;
                     let size=len.checked_mul(stride).ok_or(invalid)?.checked_add(1).ok_or(invalid)?;
                     self.check_region(base,size)?;
-                    #result::Ok(TArena{owner: &self.store,slot:base})
+                    #result::Ok(TArena{owner: &self.store,slot:base,record:#runtime::__core::marker::PhantomData})
                 }
 
                 pub fn into_values(self) -> [#u32; N] {
@@ -198,11 +326,28 @@ fn register(i: usize) -> Ident {
     format_ident!("_reg{i}")
 }
 
-fn pool_shape(program: &VerifiedProgram) -> Option<(u32, u32)> {
-    program.arguments().iter().find_map(|arg| match arg {
-        Argument::Pool(l, d) => Some((*l, *d)),
-        _ => None,
-    })
+fn pool_argument(program: &VerifiedProgram) -> Option<Argument> {
+    program
+        .arguments()
+        .iter()
+        .copied()
+        .find(|arg| arg.is_pool())
+}
+
+fn rust_type(program: &VerifiedProgram, ty: Type) -> TokenStream {
+    match ty {
+        Type::EnumPayload => unreachable!(),
+        Type::Struct(id) | Type::Enum(id) => {
+            let name = Ident::new(program.values().definitions[id].name(), Span::call_site());
+            quote!(super::#name)
+        }
+        Type::Slot(_) | Type::RefSlot(_) | Type::NodeSlot(..) => quote!(primitive::usize),
+        Type::Bool => quote!(primitive::bool),
+        Type::I32 => quote!(primitive::i32),
+        Type::U64 => quote!(primitive::u64),
+        Type::I64 => quote!(primitive::i64),
+        Type::U32 | Type::Ref(_) => quote!(primitive::u32),
+    }
 }
 
 fn transaction(
@@ -211,7 +356,7 @@ fn transaction(
     variants: &[Module],
     runtime: &TokenStream,
 ) -> TokenStream {
-    let pool = pool_shape(program);
+    let pool = pool_argument(program);
     let (param, reservation, owner, borrow) = if pool.is_some() {
         (
             quote!(, P),
@@ -220,9 +365,21 @@ fn transaction(
             quote!(db),
         )
     } else {
+        let reservation = program
+            .arguments()
+            .iter()
+            .find_map(|arg| {
+                if let Argument::TypedArena(len, links, id) = arg {
+                    let ty = rust_type(program, Type::Struct(*id));
+                    Some(quote!(#runtime::TypedArena<#len,#links,#ty>))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| quote!(impl #runtime::Reservation));
         (
             quote!(),
-            quote!(impl #runtime::Reservation),
+            reservation,
             quote!(B::Store<{ N }>),
             quote!(&db.store),
         )
@@ -241,21 +398,33 @@ fn transaction(
     for (i, kind) in program.arguments().iter().enumerate() {
         let arg = argument(i);
         match kind {
-            Argument::Cell | Argument::Array(_) | Argument::Arena(..) | Argument::Pool(..) => {
+            Argument::Cell
+            | Argument::Array(_)
+            | Argument::Arena(..)
+            | Argument::TypedArena(..)
+            | Argument::TypedPool(..)
+            | Argument::Pool(..) => {
                 fields.extend(quote!(#arg: primitive::usize,));
-                if let Argument::Pool(len, links) = kind {
+                if let Argument::Pool(len, links) | Argument::TypedPool(len, links, _) = kind {
+                    let record = kind.node_id().map(|id| {
+                        let ty = rust_type(program, Type::Struct(id));
+                        quote!(,#ty)
+                    });
                     let worker = format_ident!("_worker{i}");
                     fields.extend(quote!(#worker:primitive::usize,));
-                    params.extend(quote!(#arg:super::TPool<'s,B,{N},#len,#links,P>,));
+                    params.extend(quote!(#arg:super::TPool<'s,B,{N},#len,#links,P #record>,));
                     bindings.extend(quote!(#worker:#arg.worker,));
                 } else if let Argument::Arena(len, links) = kind {
                     params.extend(quote!(#arg: super::TArena<'s,B,{N},#len,#links>,));
+                } else if let Argument::TypedArena(len, links, id) = kind {
+                    let ty = rust_type(program, Type::Struct(*id));
+                    params.extend(quote!(#arg: super::TArena<'s,B,{N},#len,#links,#ty>,));
                 } else if let Argument::Array(len) = kind {
                     params.extend(quote!(#arg: super::TArray<'s,B,{N},#len>,));
                 } else {
                     params.extend(quote!(#arg: super::TVar<'s,B,{N}>,));
                 }
-                let identity = if matches!(kind, Argument::Pool(..)) {
+                let identity = if kind.is_pool() {
                     quote!(db)
                 } else {
                     // The SPI requires the store to have nonzero size.
@@ -268,9 +437,10 @@ fn transaction(
                 });
                 bindings.extend(quote!(#arg: #arg.slot,));
             }
-            Argument::Scalar => {
-                fields.extend(quote!(#arg: primitive::u32,));
-                params.extend(quote!(#arg: primitive::u32,));
+            Argument::Scalar | Argument::Typed(_) => {
+                let ty = rust_type(program, kind.value_type().unwrap());
+                fields.extend(quote!(#arg: #ty,));
+                params.extend(quote!(#arg: #ty,));
                 bindings.extend(quote!(#arg,));
             }
         }
@@ -321,10 +491,18 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
         PoolPolicy::HierarchicalBitmap => quote!(#runtime::HierarchicalBitmap),
         PoolPolicy::WorkerFreeList(s) => quote!(#runtime::WorkerFreeList<#s>),
     };
-    let (bound_type, specialization, begin) = if let Some((len, links)) = pool_shape(program) {
+    let (bound_type, specialization, begin) = if let Some(arg) = pool_argument(program) {
+        let reservation = match arg {
+            Argument::Pool(len, links) => quote!(#runtime::Pool<#len,#links,#policy>),
+            Argument::TypedPool(len, links, id) => {
+                let ty = rust_type(program, Type::Struct(id));
+                quote!(#runtime::TypedPool<#len,#links,#ty,#policy>)
+            }
+            _ => unreachable!(),
+        };
         (
             quote!(impl Bounds<#policy>),
-            quote!(, #runtime::Pool<#len,#links,#policy>),
+            quote!(, #reservation),
             quote!(self.db.begin(cx)),
         )
     } else {
@@ -336,13 +514,14 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
     };
     let k = program.longest_path() as u32;
     let constants = bounds(program);
+    let result = rust_type(program, program.result_type());
     let body = body(program);
     quote! {
         #bound_type { #constants }
         impl<B: Backend, const N: primitive::usize> Call<'_, B, { N } #specialization> {
             pub fn run<const R: primitive::usize, const W: primitive::usize>(
                 self, cx: &mut super::Context<B, { R }, { W }>, policy: Policy,
-            ) -> Report<primitive::u32> {
+            ) -> Report<#result> {
                 if policy.instruction_budget() >= #k {
                     self.run_inner::<false, { R }, { W }>(cx, policy)
                 } else {
@@ -352,7 +531,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
 
             fn run_inner<const METERED: primitive::bool, const R: primitive::usize, const W: primitive::usize>(
                 self, cx: &mut super::Context<B, { R }, { W }>, policy: Policy,
-            ) -> Report<primitive::u32> {
+            ) -> Report<#result> {
                 let mut state = policy.start();
                 loop {
                     let outcome = match #begin {
@@ -375,27 +554,52 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
             #[inline]
             fn body<const METERED: primitive::bool>(
                 &self, _tx: &mut impl Attempt, state: &mut AttemptState,
-            ) -> Result<primitive::u32, Fault> {
+            ) -> Result<#result, Fault> {
                 #body
             }
         }
     }
 }
 
-fn value(v: Value) -> TokenStream {
+fn value(program: &VerifiedProgram, v: Value) -> TokenStream {
     match v {
+        Value::Payload(start, field) => {
+            let ident = format_ident!("_arm{start}_field{field}");
+            quote!(#ident)
+        }
+        Value::Component(i, j) => {
+            let Argument::Typed(Type::Struct(id)) = program.arguments()[i] else {
+                unreachable!()
+            };
+            let arg = argument(i);
+            let field = Ident::new(
+                &program.values().definitions.structure(id).unwrap().fields[j].0,
+                Span::call_site(),
+            );
+            quote!(self.#arg.#field)
+        }
+        Value::Record(i) => {
+            let record = &program.values().records[i];
+            let def = program.values().definitions.structure(record.id).unwrap();
+            let ty = rust_type(program, Type::Struct(record.id));
+            let fields = record.fields.iter().map(|&(j, v)| {
+                let name = Ident::new(&def.fields[j].0, Span::call_site());
+                let operand = value(program, v);
+                quote!(#name:#operand,)
+            });
+            quote!(#ty { #(#fields)* })
+        }
         Value::Constant(n) => quote!(#n),
+        Value::I32(n) => quote!(#n),
+        Value::U64(n) => quote!(#n),
+        Value::I64(n) => quote!(#n),
+        Value::Bool(b) => quote!(#b),
         Value::Scalar(i) => {
             let arg = argument(i);
             quote!(self.#arg)
         }
         Value::Register(i) => TokenTree::Ident(register(i)).into(),
     }
-}
-
-fn checked(a: Value, b: Value, op: TokenStream) -> TokenStream {
-    let (a, b) = (value(a), value(b));
-    quote!(primitive::u32::#op(#a, #b).ok_or(Fault::Arithmetic)?)
 }
 
 fn location(loc: Location) -> TokenStream {
@@ -408,12 +612,19 @@ fn location(loc: Location) -> TokenStream {
     }
 }
 
-fn expression(program: &VerifiedProgram, expr: Expression) -> TokenStream {
+fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> TokenStream {
+    let value = |v| value(program, v);
+    let checked = |a, b, op: TokenStream| {
+        let (a, b) = (value(a), value(b));
+        quote!(#ty::#op(#a, #b).ok_or(Fault::Arithmetic)?)
+    };
     match expr {
         Expression::Copy(v) => value(v),
         Expression::Null(_) => quote!(0u32),
         Expression::Node(i, index) => {
-            let Argument::Arena(len, _) = program.arguments()[i] else {
+            let (Argument::Arena(len, _) | Argument::TypedArena(len, _, _)) =
+                program.arguments()[i]
+            else {
                 unreachable!()
             };
             let index = value(index);
@@ -440,14 +651,22 @@ fn expression(program: &VerifiedProgram, expr: Expression) -> TokenStream {
             let arg = argument(i);
             quote!(self.#arg)
         }
-        Expression::Field(i, r, link) => {
-            let Argument::Arena(_, links) = program.arguments()[i] else {
-                unreachable!()
+        Expression::Field(i, r, _) | Expression::NodeValue(i, r, _) => {
+            let (links, cells) = match program.arguments()[i] {
+                Argument::Arena(_, links) => (links, 1),
+                Argument::TypedArena(_, links, id) => {
+                    (links, program.values().node_cells(id).unwrap())
+                }
+                _ => unreachable!(),
             };
             let arg = argument(i);
             let r = value(r);
-            let stride = 1 + links as usize;
-            let field = link.map_or(1, |j| 2 + j as usize);
+            let stride = cells + links as usize;
+            let field = match expr {
+                Expression::Field(_, _, Some(link)) => 1 + cells + link as usize,
+                Expression::NodeValue(_, _, field) => 1 + node_offset(program, i, field),
+                _ => 1,
+            };
             quote!({
                 let index=#r.checked_sub(1).ok_or(Fault::OutOfBounds)?;
                 let offset=<primitive::usize as TryFrom<primitive::u32>>::try_from(index)
@@ -474,7 +693,9 @@ fn expression(program: &VerifiedProgram, expr: Expression) -> TokenStream {
         Expression::ReadAt(r) => {
             let reg = register(r);
             if let Type::RefSlot(i) = program.registers()[r] {
-                let Argument::Arena(len, _) = program.arguments()[i] else {
+                let (Argument::Arena(len, _) | Argument::TypedArena(len, _, _)) =
+                    program.arguments()[i]
+                else {
                     unreachable!()
                 };
                 quote!({
@@ -503,6 +724,14 @@ fn expression(program: &VerifiedProgram, expr: Expression) -> TokenStream {
         Expression::CheckedMul(a, b) => checked(a, b, quote!(checked_mul)),
         Expression::CheckedDiv(a, b) => checked(a, b, quote!(checked_div)),
         Expression::CheckedRem(a, b) => checked(a, b, quote!(checked_rem)),
+        Expression::CheckedNeg(v) => {
+            let v = value(v);
+            quote!(#ty::checked_neg(#v).ok_or(Fault::Arithmetic)?)
+        }
+        Expression::CheckedCast(_, v) => {
+            let v = value(v);
+            quote!(<#ty as TryFrom<_>>::try_from(#v).map_err(|_| Fault::Arithmetic)?)
+        }
         Expression::CheckedShl(a, b) => checked(a, b, quote!(checked_shl)),
         Expression::CheckedShr(a, b) => checked(a, b, quote!(checked_shr)),
         Expression::BitAnd(a, b) => {
@@ -532,36 +761,177 @@ fn expression(program: &VerifiedProgram, expr: Expression) -> TokenStream {
     }
 }
 
+// Use the same declaration order for constructor operands and pattern aliases.
+fn variant(
+    program: &VerifiedProgram,
+    id: usize,
+    tag: usize,
+    operand: impl Fn(usize) -> TokenStream,
+) -> TokenStream {
+    let ty = rust_type(program, Type::Enum(id));
+    let variant = &program
+        .values()
+        .definitions
+        .enumeration(id)
+        .unwrap()
+        .variants[tag];
+    let name = Ident::new(&variant.name, Span::call_site());
+    let fields = (!variant.fields.is_empty()).then(|| {
+        let bindings = variant.fields.iter().enumerate().map(|(i, (name, _))| {
+            let name = Ident::new(name, Span::call_site());
+            let v = operand(i);
+            quote!(#name:#v,)
+        });
+        quote!({#(#bindings)*})
+    });
+    quote!(#ty::#name #fields)
+}
+
+fn bind_result(program: &VerifiedProgram, dst: usize, result: Type) -> TokenStream {
+    let ty = rust_type(program, result);
+    let reg = if let Type::Struct(id) = result {
+        let fields = program
+            .values()
+            .definitions
+            .structure(id)
+            .unwrap()
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(j, (name, _))| {
+                let name = Ident::new(name, Span::call_site());
+                let reg = register(dst + j);
+                quote!(#name:#reg,)
+            });
+        quote!(#ty {#(#fields)*})
+    } else {
+        let reg = register(dst);
+        quote!(#reg)
+    };
+    quote!(let #reg: #ty =)
+}
+
 // Verification guarantees properly nested forward branches. Build one Rust
 // block per branch, including when several branches share a join point.
 fn body(program: &VerifiedProgram) -> TokenStream {
+    let value = |v| value(program, v);
     enum Block {
         Branch(TokenStream),
-        Helper(Ident),
+        Helper(usize, Type),
+        Arm {
+            pc: usize,
+            index: usize,
+            cases: TokenStream,
+        },
     }
     let mut blocks = Vec::new();
     let mut labels: Vec<syn::Lifetime> = Vec::new();
     let mut code = TokenStream::new();
-    for (pc, &op) in program.instructions().iter().enumerate() {
+    for pc in 0..=program.instructions().len() {
         while matches!(blocks.last(), Some((end, _, _)) if *end == pc) {
             let (_, condition, mut parent): (_, _, TokenStream) = blocks.pop().unwrap();
             match condition {
                 Block::Branch(test) => parent.extend(quote!(if #test { #code })),
-                Block::Helper(reg) => {
+                Block::Helper(dst, result) => {
+                    let binding = bind_result(program, dst, result);
                     let label = labels.pop().unwrap();
-                    parent.extend(quote!(let #reg: primitive::u32 = #label: { #code };));
+                    parent.extend(quote!(#binding #label: { #code };));
+                }
+                Block::Arm {
+                    pc: owner,
+                    index,
+                    mut cases,
+                } => {
+                    let Instruction::Match {
+                        id,
+                        value: subject,
+                        arms,
+                        end,
+                        result,
+                    } = program.instructions()[owner]
+                    else {
+                        unreachable!()
+                    };
+                    let list = &program.values().arms[arms];
+                    let arm = list[index];
+                    let pattern = variant(program, id, arm.tag, |i| {
+                        value(Value::Payload(arm.start, i))
+                    });
+                    cases.extend(quote!(#pattern => {#code},));
+                    if pc != end {
+                        let next = list.get(index + 2).map_or(end, |arm| arm.start);
+                        blocks.push((
+                            next,
+                            Block::Arm {
+                                pc: owner,
+                                index: index + 1,
+                                cases,
+                            },
+                            parent,
+                        ));
+                        code = TokenStream::new();
+                        break;
+                    }
+                    let binding = result.map(|(dst, ty)| bind_result(program, dst, ty));
+                    let subject = value(subject);
+                    parent.extend(quote!(#binding match #subject {#cases};));
                 }
             }
             code = parent;
         }
+        let Some(&op) = program.instructions().get(pc) else {
+            break;
+        };
         if let Some(block) = program.pool_operation(pc) {
             code.extend(pool::emit(program, op, block));
+            continue;
+        }
+        if let Some(block) = program.node_operation(pc) {
+            let access = node_access(program, op);
+            for &step in &block.steps {
+                code.extend(quote!(if METERED {
+                    state.charge()?;
+                }));
+                code.extend(access(step));
+            }
             continue;
         }
         code.extend(quote!(if METERED {
             state.charge()?;
         }));
         match op {
+            Instruction::Reserve { .. } => {}
+            Instruction::Match { arms, end, .. } => {
+                let next = program.values().arms[arms]
+                    .get(1)
+                    .map_or(end, |arm| arm.start);
+                blocks.push((
+                    next,
+                    Block::Arm {
+                        pc,
+                        index: 0,
+                        cases: TokenStream::new(),
+                    },
+                    std::mem::take(&mut code),
+                ));
+            }
+            Instruction::Yield(v) => code.extend(value(v)),
+            Instruction::Construct {
+                dst,
+                id,
+                tag,
+                fields,
+            } => {
+                let operands = &program.values().payloads[fields];
+                let expr = variant(program, id, tag, |i| value(operands[i].1));
+                let reg = register(dst);
+                code.extend(quote!(let #reg = #expr;));
+            }
+            Instruction::CopyEnum { dst, value: v, .. } => {
+                let reg = register(dst);
+                let expr = value(v);
+                code.extend(quote!(let #reg = #expr;));
+            }
             Instruction::If { condition, end } => {
                 blocks.push((
                     end,
@@ -571,15 +941,14 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             }
             Instruction::Let(dst, expr) => {
                 let reg = register(dst);
-                let ty = match program.registers()[dst] {
-                    Type::Slot(_) | Type::RefSlot(_) => quote!(primitive::usize),
-                    Type::Bool => quote!(primitive::bool),
-                    Type::U32 | Type::Ref(_) => quote!(primitive::u32),
-                };
-                let expr = expression(program, expr);
+                let ty = rust_type(program, program.registers()[dst]);
+                let expr = expression(program, expr, &ty);
                 code.extend(quote!(let #reg: #ty = #expr;));
             }
             Instruction::Free(..) => unreachable!("verified pool expansion"),
+            Instruction::ReadNode { .. } | Instruction::WriteNode { .. } => {
+                unreachable!("verified node expansion")
+            }
             Instruction::WriteAt(r, v) => {
                 let (reg, v) = (register(r), value(v));
                 code.extend(quote!(Attempt::write(_tx,#reg,#v)?;));
@@ -588,12 +957,22 @@ fn body(program: &VerifiedProgram) -> TokenStream {
                 let (arg, v) = (argument(i), value(v));
                 code.extend(quote!(Attempt::write(_tx, self.#arg, #v)?;));
             }
-            Instruction::Inline { dst, end } => {
+            Instruction::Inline { dst, end } | Instruction::TypedInline { dst, end, .. } => {
                 labels.push(syn::Lifetime::new(
                     &format!("'helper{dst}"),
                     Span::call_site(),
                 ));
-                blocks.push((end, Block::Helper(register(dst)), std::mem::take(&mut code)));
+                blocks.push((
+                    end,
+                    Block::Helper(
+                        dst,
+                        match op {
+                            Instruction::TypedInline { result, .. } => result,
+                            _ => Type::U32,
+                        },
+                    ),
+                    std::mem::take(&mut code),
+                ));
             }
             Instruction::Check(v) => {
                 let v = value(v);
@@ -615,6 +994,100 @@ fn body(program: &VerifiedProgram) -> TokenStream {
         }
     }
     code
+}
+
+fn node_offset(program: &VerifiedProgram, i: usize, field: Option<u8>) -> usize {
+    let id = program.arguments()[i].node_id().unwrap();
+    field.map_or(0, |j| {
+        program
+            .values()
+            .node_fields(Type::Struct(id))
+            .unwrap()
+            .nth(usize::from(j))
+            .unwrap()
+            .word
+    })
+}
+
+fn node_access(
+    program: &VerifiedProgram,
+    op: Instruction,
+) -> impl Fn(stm_ir::NodeStep) -> TokenStream {
+    use stm_ir::NodeStep::*;
+    // A plain u32 is its own storage word. For the other fields generate
+    // private locals, never addressable through a TIR register operand.
+    let mut direct = [None; 2 * stm_ir::MAX_SCALARS];
+    if let Instruction::ReadNode { slot, .. } | Instruction::WriteNode { slot, .. } = op {
+        let Type::NodeSlot(i, field) = program.outer_registers()[slot] else {
+            unreachable!()
+        };
+        let ty = program.arguments()[i]
+            .node_type(field, program.values())
+            .unwrap();
+        for f in program.values().node_fields(ty).unwrap() {
+            if f.ty == Type::U32 {
+                direct[f.word] = Some(f.index);
+            }
+        }
+    }
+    let raw = |word: usize| format_ident!("_node_word{word}");
+    let source = move |v, index: usize| {
+        let operand = match v {
+            Value::Record(i) => program.values().records[i].fields[index].1,
+            _ => v,
+        };
+        value(program, operand)
+    };
+    // The reservation fits in N, and the verifier selects a contiguous
+    // subrange of one node. Adding a relative word index cannot wrap.
+    move |step| match (op, step) {
+        (Instruction::ReadNode { dst, slot }, ReadValue(j)) => {
+            let reg = direct[j].map_or_else(|| raw(j), |index| register(dst + index));
+            let slot = register(slot);
+            quote!(let #reg = Attempt::read(_tx, #slot + #j)?;)
+        }
+        (Instruction::ReadNode { .. }, CheckBool(j)) => {
+            let word = raw(j);
+            quote!(if #word > 1 {return Err(Fault::OutOfBounds);})
+        }
+        (Instruction::ReadNode { dst, .. }, Restore(f)) => {
+            let reg = register(dst + f.index);
+            let low = raw(f.word);
+            let high = raw(f.word + 1);
+            let decoded = match f.ty {
+                Type::Bool => quote!(#low != 0),
+                Type::I32 => quote!(#low as primitive::i32),
+                Type::U64 | Type::I64 => {
+                    let ty = rust_type(program, f.ty);
+                    quote!((#low as #ty) | ((#high as #ty) << 32))
+                }
+                _ => unreachable!(),
+            };
+            quote!(let #reg = #decoded;)
+        }
+        (Instruction::WriteNode { value: v, .. }, Encode(f) | EncodeHigh(f)) => {
+            let field = source(v, f.index);
+            let high = matches!(step, EncodeHigh(_));
+            let word = raw(f.word + usize::from(high));
+            if high {
+                quote!(let #word = ((#field) >> 32) as primitive::u32;)
+            } else {
+                quote!(let #word = (#field) as primitive::u32;)
+            }
+        }
+        (Instruction::WriteNode { slot, value: v }, WriteValue(j)) => {
+            let slot = register(slot);
+            let word = match direct[j] {
+                Some(index) => source(v, index),
+                None => {
+                    let name = raw(j);
+                    quote!(#name)
+                }
+            };
+            quote!(Attempt::write(_tx, #slot + #j, #word)?;)
+        }
+        _ => unreachable!("verified value access"),
+    }
 }
 
 mod pool;

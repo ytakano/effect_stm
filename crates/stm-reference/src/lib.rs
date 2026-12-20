@@ -5,17 +5,117 @@
 mod pool;
 
 use std::num::NonZeroU32;
-use stm_ir::{Argument, Expression, Instruction, Location, Value, VerifiedProgram};
+use stm_ir::{Argument, Expression, Instruction, Location, Type, Value, VerifiedProgram};
 use stm_spi::Fault;
 
 /// Arguments in declaration order, after checking handle ownership and bounds.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Input {
     Slot(usize),
     Array(usize),
     Arena(usize),
-    Pool { base: usize, worker: usize },
+    Pool {
+        base: usize,
+        worker: usize,
+    },
     Scalar(u32),
+    I32(i32),
+    U64(u64),
+    I64(i64),
+    Bool(bool),
+    Struct {
+        id: usize,
+        fields: Vec<Scalar>,
+    },
+    Enum {
+        id: usize,
+        tag: usize,
+        fields: Vec<Scalar>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Output {
+    U32(u32),
+    I32(i32),
+    U64(u64),
+    I64(i64),
+    Bool(bool),
+    Struct {
+        id: usize,
+        fields: Vec<Scalar>,
+    },
+    Enum {
+        id: usize,
+        tag: usize,
+        fields: Vec<Scalar>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scalar {
+    U32(u32),
+    I32(i32),
+    U64(u64),
+    I64(i64),
+    Bool(bool),
+}
+impl Scalar {
+    fn word(self) -> u32 {
+        match self {
+            Self::U32(n) => n,
+            _ => unreachable!("verified u32 or reference"),
+        }
+    }
+
+    fn number(self) -> i128 {
+        match self {
+            Self::U32(n) => n.into(),
+            Self::I32(n) => n.into(),
+            Self::U64(n) => n.into(),
+            Self::I64(n) => n.into(),
+            Self::Bool(_) => unreachable!("verified integer"),
+        }
+    }
+
+    // Arithmetic and numeric conversions require representable results.
+    fn checked(ty: Type, n: i128) -> Result<Self, Fault> {
+        match ty {
+            Type::U32 => u32::try_from(n).map(Self::U32),
+            Type::I32 => i32::try_from(n).map(Self::I32),
+            Type::U64 => u64::try_from(n).map(Self::U64),
+            Type::I64 => i64::try_from(n).map(Self::I64),
+            _ => unreachable!("verified integer"),
+        }
+        .map_err(|_| Fault::Arithmetic)
+    }
+
+    // Bit operations retain only the destination's low bits.
+    fn bits(ty: Type, n: i128) -> Self {
+        match ty {
+            Type::U32 => Self::U32(n as u32),
+            Type::I32 => Self::I32(n as i32),
+            Type::U64 => Self::U64(n as u64),
+            Type::I64 => Self::I64(n as i64),
+            _ => unreachable!("verified integer"),
+        }
+    }
+
+    fn ty(self) -> Type {
+        match self {
+            Self::U32(_) => Type::U32,
+            Self::I32(_) => Type::I32,
+            Self::U64(_) => Type::U64,
+            Self::I64(_) => Type::I64,
+            Self::Bool(_) => Type::Bool,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputError {
+    Arity,
+    Type(usize),
 }
 
 /// A sequential model. Each begin starts fresh and commit and abort consume
@@ -31,9 +131,9 @@ pub trait Store {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Outcome {
+pub struct Outcome<T = u32> {
     /// A terminal Conflict denotes retry limit exhaustion with that reason.
-    pub result: Result<u32, Fault>,
+    pub result: Result<T, Fault>,
     pub attempts: u32,
     pub conflicts: u32,
 }
@@ -47,15 +147,85 @@ pub fn run(
     limit: NonZeroU32,
     budget: u32,
 ) -> Outcome {
-    assert_eq!(inputs.len(), program.arguments().len());
-    assert!(inputs.iter().zip(program.arguments()).all(|pair| matches!(
-        pair,
-        (Input::Slot(_), Argument::Cell)
-            | (Input::Array(_), Argument::Array(_))
-            | (Input::Arena(_), Argument::Arena(..))
-            | (Input::Pool { .. }, Argument::Pool(..))
-            | (Input::Scalar(_), Argument::Scalar)
-    )));
+    assert_eq!(program.result_type(), Type::U32);
+    let typed = run_typed(program, inputs, store, limit, budget).expect("invalid inputs");
+    Outcome {
+        result: typed.result.map(|out| match out {
+            Output::U32(n) => n,
+            _ => unreachable!(),
+        }),
+        attempts: typed.attempts,
+        conflicts: typed.conflicts,
+    }
+}
+
+/// Validate every input before the first attempt.
+pub fn run_typed(
+    program: &VerifiedProgram,
+    inputs: &[Input],
+    store: &mut impl Store,
+    limit: NonZeroU32,
+    budget: u32,
+) -> Result<Outcome<Output>, InputError> {
+    if inputs.len() != program.arguments().len() {
+        return Err(InputError::Arity);
+    }
+    for (index, pair) in inputs.iter().zip(program.arguments()).enumerate() {
+        if let (Input::Enum { id, tag, fields }, Argument::Typed(Type::Enum(expected))) = pair {
+            let variant = program
+                .values()
+                .definitions
+                .enumeration(*expected)
+                .unwrap()
+                .variants
+                .get(*tag)
+                .ok_or(InputError::Type(index))?;
+            if id != expected
+                || !fields
+                    .iter()
+                    .map(|v| v.ty())
+                    .eq(variant.fields.iter().map(|f| f.1))
+            {
+                return Err(InputError::Type(index));
+            }
+            continue;
+        }
+        if let (Input::Struct { id, fields }, Argument::Typed(Type::Struct(expected))) = pair {
+            if id != expected
+                || !fields.iter().map(|v| v.ty()).eq(program
+                    .values()
+                    .definitions
+                    .structure(*expected)
+                    .unwrap()
+                    .fields
+                    .iter()
+                    .map(|f| f.1))
+            {
+                return Err(InputError::Type(index));
+            }
+            continue;
+        }
+        if !matches!(
+            pair,
+            (Input::Slot(_), Argument::Cell)
+                | (Input::Array(_), Argument::Array(_))
+                | (
+                    Input::Arena(_),
+                    Argument::Arena(..) | Argument::TypedArena(..)
+                )
+                | (
+                    Input::Pool { .. },
+                    Argument::Pool(..) | Argument::TypedPool(..)
+                )
+                | (Input::Scalar(_), Argument::Scalar)
+                | (Input::I32(_), Argument::Typed(Type::I32))
+                | (Input::U64(_), Argument::Typed(Type::U64))
+                | (Input::I64(_), Argument::Typed(Type::I64))
+                | (Input::Bool(_), Argument::Typed(Type::Bool))
+        ) {
+            return Err(InputError::Type(index));
+        }
+    }
 
     let mut conflicts = 0;
     for attempts in 1..=limit.get() {
@@ -74,13 +244,137 @@ pub fn run(
                 continue;
             }
         }
-        return Outcome {
+        return Ok(Outcome {
             result,
             attempts,
             conflicts,
-        };
+        });
     }
     unreachable!("the attempt limit is positive")
+}
+
+#[derive(Clone)]
+struct EnumValue {
+    tag: usize,
+    fields: Vec<Scalar>,
+}
+
+fn put_enum(enums: &mut Vec<Option<EnumValue>>, dst: usize, value: EnumValue) {
+    if enums.len() <= dst {
+        enums.resize_with(dst + 1, || None);
+    }
+    enums[dst] = Some(value);
+}
+
+// Compute storage from the declaration, independently of the verifier's
+// expansion, offsets and register count. Each field occupies one or two words.
+fn word_count(fields: &[(String, Type)]) -> usize {
+    fields.len()
+        + fields
+            .iter()
+            .filter(|f| matches!(f.1, Type::I64 | Type::U64))
+            .count()
+}
+
+fn node_fields(program: &VerifiedProgram, i: usize) -> &[(String, Type)] {
+    let id = program.arguments()[i].node_id().unwrap();
+    &program.values().definitions.structure(id).unwrap().fields
+}
+
+fn word_offset(program: &VerifiedProgram, i: usize, field: Option<u8>) -> usize {
+    word_count(&node_fields(program, i)[..usize::from(field.unwrap_or(0))])
+}
+
+fn charge(store: &mut impl Store, budget: &mut u32) -> Result<(), Fault> {
+    *budget = budget.checked_sub(1).ok_or(Fault::Budget)?;
+    store.instruction();
+    Ok(())
+}
+
+fn read_node(
+    store: &mut impl Store,
+    budget: &mut u32,
+    base: usize,
+    fields: &[(String, Type)],
+    result: &mut [Scalar],
+) -> Result<(), Fault> {
+    let mut words = [0; 2 * stm_ir::MAX_SCALARS];
+    for (i, word) in words[..word_count(fields)].iter_mut().enumerate() {
+        charge(store, budget)?;
+        *word = store.read(base.checked_add(i).ok_or(Fault::OutOfBounds)?)?;
+    }
+    let mut cursor = 0;
+    for &(_, ty) in fields {
+        if ty == Type::Bool {
+            charge(store, budget)?;
+            if words[cursor] > 1 {
+                return Err(Fault::OutOfBounds);
+            }
+        }
+        cursor += 1 + usize::from(matches!(ty, Type::I64 | Type::U64));
+    }
+    let mut words = words.iter().copied();
+    for (dst, &(_, ty)) in result.iter_mut().zip(fields) {
+        let low = words.next().unwrap();
+        if ty != Type::U32 {
+            charge(store, budget)?;
+        }
+        *dst = match ty {
+            Type::Bool => Scalar::Bool(low == 1),
+            Type::U32 => Scalar::U32(low),
+            Type::I32 => Scalar::I32(i32::from_le_bytes(low.to_le_bytes())),
+            Type::U64 | Type::I64 => {
+                let high = words.next().unwrap();
+                Scalar::bits(ty, i128::from(low) + i128::from(high) * (1i128 << 32))
+            }
+            _ => unreachable!(),
+        };
+    }
+    Ok(())
+}
+
+fn write_node(
+    store: &mut impl Store,
+    budget: &mut u32,
+    base: usize,
+    fields: impl Iterator<Item = Scalar>,
+    destination: Option<(u32, u32, usize)>,
+) -> Result<(), Fault> {
+    let mut words = [0; 2 * stm_ir::MAX_SCALARS];
+    let mut count = 0;
+    for field in fields {
+        if !matches!(field, Scalar::U32(_)) {
+            charge(store, budget)?;
+        }
+        let radix = 1i128 << 32;
+        words[count] = match field {
+            Scalar::Bool(b) => u32::from(b),
+            _ => field.number().rem_euclid(radix) as u32,
+        };
+        count += 1;
+        if matches!(field, Scalar::I64(_) | Scalar::U64(_)) {
+            charge(store, budget)?;
+            words[count] = field.number().div_euclid(radix).rem_euclid(radix) as u32;
+            count += 1;
+        }
+    }
+    if let Some((len, code, state_slot)) = destination {
+        // Resolve checked the original code. Recheck the generation of
+        // that same number after the complete RHS, including conversions.
+        charge(store, budget)?;
+        let generation = code / (len + 1).next_power_of_two();
+        charge(store, budget)?;
+        let state = store.read(state_slot)?;
+        charge(store, budget)?;
+        if state.is_multiple_of(2) || state / 2 != generation {
+            return Err(Fault::InvalidRef);
+        }
+    }
+    for (i, &word) in words[..count].iter().enumerate() {
+        charge(store, budget)?;
+        store.write(base.checked_add(i).ok_or(Fault::OutOfBounds)?, word)?;
+    }
+    Ok(())
 }
 
 fn evaluate(
@@ -88,37 +382,103 @@ fn evaluate(
     inputs: &[Input],
     store: &mut impl Store,
     mut budget: u32,
-) -> Result<u32, Fault> {
+) -> Result<Output, Fault> {
     let slot = |i: usize| match inputs[i] {
         Input::Slot(s) => s,
         _ => unreachable!("verified cell argument"),
     };
-    let arena = |i: usize| match (inputs[i], program.arguments()[i]) {
-        (Input::Arena(base), Argument::Arena(len, links)) => (base, len, links),
+    let arena = |i: usize| match (&inputs[i], program.arguments()[i]) {
+        (Input::Arena(base), Argument::Arena(len, links)) => (*base, len, links, 1),
+        (Input::Arena(base), Argument::TypedArena(len, links, id)) => {
+            let fields = &program.values().definitions.structure(id).unwrap().fields;
+            (*base, len, links, word_count(fields))
+        }
         _ => unreachable!("verified arena argument"),
     };
-    // Verified booleans occupy their own registers and are encoded as 0/1.
-    let mut registers = vec![0; program.registers().len()];
+    // Only references use their raw u32 codes. Keep all scalar values typed.
+    let mut registers = vec![Scalar::U32(0); program.registers().len()];
     let mut slots = vec![0usize; program.registers().len()];
+    let mut enums = Vec::<Option<EnumValue>>::new();
+    let mut payloads = if program.values().arms.is_empty() {
+        Vec::new()
+    } else {
+        vec![Vec::new(); program.instructions().len()]
+    };
+    let mut joins = Vec::new();
     let mut returns = Vec::new();
     let mut pc = 0;
     while budget > 0 {
-        if let Some(block) = program.pool_operation(pc) {
-            let i = block.argument;
-            let (Input::Pool { base, worker }, Argument::Pool(len, links)) =
-                (inputs[i], program.arguments()[i])
-            else {
+        let instruction = program.instructions()[pc];
+        if let Instruction::ReadNode { slot, .. } | Instruction::WriteNode { slot, .. } =
+            instruction
+        {
+            let Type::NodeSlot(i, field) = program.outer_registers()[slot] else {
                 unreachable!()
             };
+            let base = slots[slot];
+            let fields = node_fields(program, i);
+            let fields = field.map_or(fields, |j| &fields[usize::from(j)..=usize::from(j)]);
+            match instruction {
+                Instruction::ReadNode { dst, .. } => {
+                    read_node(
+                        store,
+                        &mut budget,
+                        base,
+                        fields,
+                        &mut registers[dst..dst + fields.len()],
+                    )?;
+                }
+                Instruction::WriteNode { value, .. } => {
+                    let destination = match program.arguments()[i] {
+                        Argument::TypedPool(len, ..) => {
+                            let state_slot = base
+                                .checked_sub(1 + word_offset(program, i, field))
+                                .ok_or(Fault::OutOfBounds)?;
+                            Some((len, registers[slot].word(), state_slot))
+                        }
+                        _ => None,
+                    };
+                    let source = (0..fields.len()).map(|j| {
+                        let v = match value {
+                            Value::Record(group) => program.values().records[group].fields[j].1,
+                            scalar => scalar,
+                        };
+                        operand(v, inputs, &registers, &payloads)
+                    });
+                    write_node(store, &mut budget, base, source, destination)?;
+                }
+                _ => unreachable!(),
+            }
+            pc += 1;
+            continue;
+        }
+        if let Some(block) = program.pool_operation(pc) {
+            let i = block.argument;
+            let Input::Pool { base, worker } = &inputs[i] else {
+                unreachable!()
+            };
+            // Derive the physical layout from the declaration, independently
+            // of the generator's pool layout and the clear-step count.
+            let (len, links, cells) = match program.arguments()[i] {
+                Argument::Pool(len, links) => (len, links, 1),
+                Argument::TypedPool(len, links, id) => {
+                    let record = program.values().definitions.structure(id).unwrap();
+                    (len, links, word_count(&record.fields) as u32)
+                }
+                _ => unreachable!(),
+            };
             pool::Frame {
-                base,
-                worker,
+                base: *base,
+                worker: *worker,
                 policy: program.pool_policy(),
                 len,
                 links,
+                cells,
+                program,
                 registers: &mut registers,
                 slots: &mut slots,
                 inputs,
+                payloads: &payloads,
             }
             .execute(program.instructions()[pc], block, store, &mut budget)?;
             pc += 1;
@@ -126,17 +486,56 @@ fn evaluate(
         }
         budget -= 1;
         store.instruction();
-        let value = |operand| match operand {
-            Value::Constant(n) => n,
-            Value::Scalar(i) => match inputs[i] {
-                Input::Scalar(n) => n,
-                _ => unreachable!("verified scalar argument"),
-            },
-            Value::Register(i) => registers[i],
+        let value = |v| operand(v, inputs, &registers, &payloads);
+        let word = |v| value(v).word();
+        let number = |v| value(v).number();
+        let enum_value = |v| match v {
+            Value::Scalar(i) => {
+                let Input::Enum { tag, fields, .. } = &inputs[i] else {
+                    unreachable!()
+                };
+                EnumValue {
+                    tag: *tag,
+                    fields: fields.clone(),
+                }
+            }
+            Value::Register(r) => enums[r].clone().unwrap(),
+            _ => unreachable!(),
         };
-        let instruction = program.instructions()[pc];
         pc += 1;
         match instruction {
+            Instruction::Reserve { .. } => {}
+            Instruction::Construct {
+                dst, tag, fields, ..
+            } => {
+                let fields = program.values().payloads[fields]
+                    .iter()
+                    .map(|&(_, v)| value(v))
+                    .collect();
+                put_enum(&mut enums, dst, EnumValue { tag, fields });
+            }
+            Instruction::CopyEnum { dst, value: v, .. } => {
+                let result = enum_value(v);
+                put_enum(&mut enums, dst, result);
+            }
+            Instruction::Match {
+                value: v,
+                arms,
+                end,
+                result,
+                ..
+            } => {
+                let subject = enum_value(v);
+                pc = program.values().arms[arms]
+                    .iter()
+                    .find(|a| a.tag == subject.tag)
+                    .unwrap()
+                    .start;
+                payloads[pc] = subject.fields;
+                if let Some((dst, ty)) = result {
+                    joins.push((dst, end, ty));
+                }
+            }
             Instruction::Free(..) => unreachable!("verified pool expansion"),
             Instruction::Let(dst, Expression::Root(i) | Expression::Tail(i)) => {
                 let base = match inputs[i] {
@@ -149,50 +548,61 @@ fn evaluate(
                 ));
                 slots[dst] = base.checked_add(offset).ok_or(Fault::OutOfBounds)?;
             }
-            Instruction::Let(dst, Expression::Field(i, r, link)) => {
-                let (base, _, links) = arena(i);
-                let code = value(r);
-                if code == 0 {
+            Instruction::Let(
+                dst,
+                expr @ (Expression::Field(i, r, _) | Expression::NodeValue(i, r, _)),
+            ) => {
+                let (base, len, links, fields) = arena(i);
+                let code = word(r);
+                if code == 0 || code > len {
                     return Err(Fault::OutOfBounds);
                 }
-                let first = base as u128 + 1 + u128::from(code - 1) * (1 + u128::from(links));
-                let field = link.map_or(0, |j| 1 + u128::from(j));
+                let first =
+                    base as u128 + 1 + u128::from(code - 1) * (fields as u128 + u128::from(links));
+                let field = match expr {
+                    Expression::Field(_, _, Some(j)) => fields as u128 + u128::from(j),
+                    Expression::NodeValue(_, _, field) => word_offset(program, i, field) as u128,
+                    _ => 0,
+                };
                 slots[dst] = usize::try_from(first + field).map_err(|_| Fault::OutOfBounds)?;
             }
+            Instruction::ReadNode { .. } | Instruction::WriteNode { .. } => unreachable!(),
             Instruction::Let(dst, Expression::Resolve(i, index)) => {
                 let (Input::Array(base), Argument::Array(len)) =
-                    (inputs[i], program.arguments()[i])
+                    (&inputs[i], program.arguments()[i])
                 else {
                     unreachable!()
                 };
-                let offset = value(index);
+                let offset = word(index);
                 if offset >= len {
                     return Err(Fault::OutOfBounds);
                 }
-                slots[dst] = usize::try_from(base as u128 + u128::from(offset))
+                slots[dst] = usize::try_from(*base as u128 + u128::from(offset))
                     .map_err(|_| Fault::OutOfBounds)?;
             }
             Instruction::Let(dst, expr) => {
+                let ty = program.registers()[dst];
                 registers[dst] = match expr {
                     Expression::Copy(v) => value(v),
-                    Expression::Read(i) => store.read(slot(i))?,
+                    Expression::Read(i) => Scalar::U32(store.read(slot(i))?),
                     Expression::Resolve(..)
                     | Expression::Root(_)
                     | Expression::Tail(_)
                     | Expression::Alloc(_)
+                    | Expression::NodeValue(..)
                     | Expression::Field(..) => {
                         unreachable!()
                     }
-                    Expression::Null(_) => 0,
+                    Expression::Null(_) => Scalar::U32(0),
                     Expression::Node(i, index) => {
-                        let code = u64::from(value(index)) + 1;
+                        let code = u64::from(word(index)) + 1;
                         if code > u64::from(arena(i).1) {
                             return Err(Fault::OutOfBounds);
                         }
-                        code as u32
+                        Scalar::U32(code as u32)
                     }
-                    Expression::SameRef(a, b) => u32::from(value(a) == value(b)),
-                    Expression::IsNull(r) => u32::from(value(r) == 0),
+                    Expression::SameRef(a, b) => Scalar::Bool(value(a) == value(b)),
+                    Expression::IsNull(r) => Scalar::Bool(word(r) == 0),
                     Expression::ReadAt(r) => {
                         let data = store.read(slots[r])?;
                         if let stm_ir::Type::Ref(i) = program.registers()[dst]
@@ -200,88 +610,168 @@ fn evaluate(
                         {
                             return Err(Fault::OutOfBounds);
                         }
-                        data
+                        Scalar::U32(data)
                     }
                     Expression::SameAt(a, b) => {
                         let location = |loc| match loc {
                             Location::Cell(i) => slot(i),
                             Location::Slot(r) => slots[r],
                         };
-                        u32::from(location(a) == location(b))
+                        Scalar::Bool(location(a) == location(b))
                     }
-                    Expression::SameSlot(a, b) => u32::from(slot(a) == slot(b)),
-                    Expression::Less(a, b) => u32::from(value(a) < value(b)),
-                    Expression::Equal(a, b) => u32::from(value(a) == value(b)),
-                    Expression::Not(v) => match program.registers()[dst] {
-                        stm_ir::Type::Slot(_) | stm_ir::Type::RefSlot(_) | stm_ir::Type::Ref(_) => {
-                            unreachable!()
-                        }
-                        stm_ir::Type::Bool => u32::from(value(v) == 0),
-                        stm_ir::Type::U32 => !value(v),
+                    Expression::SameSlot(a, b) => Scalar::Bool(slot(a) == slot(b)),
+                    Expression::Less(a, b) => Scalar::Bool(number(a) < number(b)),
+                    Expression::Equal(a, b) => Scalar::Bool(value(a) == value(b)),
+                    Expression::Not(v) => match value(v) {
+                        Scalar::Bool(b) => Scalar::Bool(!b),
+                        n => Scalar::bits(ty, !n.number()),
                     },
-                    Expression::BitAnd(a, b) => value(a) & value(b),
-                    Expression::BitOr(a, b) => value(a) | value(b),
-                    Expression::BitXor(a, b) => value(a) ^ value(b),
+                    Expression::BitAnd(a, b) => Scalar::bits(ty, number(a) & number(b)),
+                    Expression::BitOr(a, b) => Scalar::bits(ty, number(a) | number(b)),
+                    Expression::BitXor(a, b) => Scalar::bits(ty, number(a) ^ number(b)),
+                    Expression::CheckedNeg(v) => Scalar::checked(ty, -number(v))?,
+                    Expression::CheckedCast(_, v) => Scalar::checked(ty, number(v))?,
+                    Expression::CheckedAdd(a, b) => Scalar::checked(ty, number(a) + number(b))?,
+                    Expression::CheckedSub(a, b) => Scalar::checked(ty, number(a) - number(b))?,
                     Expression::CheckedMul(a, b) => {
-                        u32::try_from(u64::from(value(a)) * u64::from(value(b)))
-                            .map_err(|_| Fault::Arithmetic)?
+                        // A product of two u64 values may exceed even i128.
+                        let product = number(a).checked_mul(number(b)).ok_or(Fault::Arithmetic)?;
+                        Scalar::checked(ty, product)?
                     }
                     Expression::CheckedDiv(a, b) | Expression::CheckedRem(a, b) => {
-                        let (a, b) = (value(a), value(b));
+                        let (a, b) = (number(a), number(b));
                         if b == 0 {
                             return Err(Fault::Arithmetic);
                         }
+                        // Both division and remainder require a representable quotient.
+                        let quotient = Scalar::checked(ty, a / b)?;
                         if matches!(expr, Expression::CheckedDiv(..)) {
-                            a / b
+                            quotient
                         } else {
-                            a % b
+                            Scalar::checked(ty, a % b)?
                         }
                     }
                     Expression::CheckedShl(a, b) | Expression::CheckedShr(a, b) => {
-                        let (a, b) = (value(a), value(b));
-                        if b >= u32::BITS {
+                        let (a, b) = (number(a), word(b));
+                        let width = if matches!(ty, Type::I32 | Type::U32) {
+                            32
+                        } else {
+                            64
+                        };
+                        if b >= width {
                             return Err(Fault::Arithmetic);
                         }
-                        if matches!(expr, Expression::CheckedShl(..)) {
+                        let shifted = if matches!(expr, Expression::CheckedShl(..)) {
                             a << b
                         } else {
                             a >> b
-                        }
-                    }
-                    Expression::CheckedAdd(a, b) => {
-                        u32::try_from(u64::from(value(a)) + u64::from(value(b)))
-                            .map_err(|_| Fault::Arithmetic)?
-                    }
-                    Expression::CheckedSub(a, b) => {
-                        u32::try_from(i64::from(value(a)) - i64::from(value(b)))
-                            .map_err(|_| Fault::Arithmetic)?
+                        };
+                        Scalar::bits(ty, shifted)
                     }
                 }
             }
-            Instruction::WriteAt(r, v) => store.write(slots[r], value(v))?,
-            Instruction::Write(i, v) => store.write(slot(i), value(v))?,
+            Instruction::WriteAt(r, v) => store.write(slots[r], word(v))?,
+            Instruction::Write(i, v) => store.write(slot(i), word(v))?,
             Instruction::If { condition, end } => {
-                if value(condition) == 0 {
+                if value(condition) == Scalar::Bool(false) {
                     pc = end;
                 }
             }
-            Instruction::Inline { dst, end } => returns.push((dst, end)),
+            Instruction::Inline { dst, end } | Instruction::TypedInline { dst, end, .. } => {
+                let ty = match instruction {
+                    Instruction::TypedInline { result, .. } => result,
+                    _ => Type::U32,
+                };
+                returns.push(((dst, end, ty), joins.len()))
+            }
             Instruction::Check(v) => {
-                if value(v) == 0 {
+                if value(v) == Scalar::Bool(false) {
                     return Err(Fault::WouldBlock);
                 }
             }
-            Instruction::Return(v) => {
+            Instruction::Return(v) | Instruction::Yield(v) => {
+                let target = if matches!(instruction, Instruction::Yield(_)) {
+                    Some(joins.pop().unwrap())
+                } else {
+                    returns.pop().map(|(target, depth)| {
+                        // An early return bypasses only matches within this helper.
+                        joins.truncate(depth);
+                        target
+                    })
+                };
+                if let Type::Enum(id) = target.map_or(program.result_type(), |(_, _, ty)| ty) {
+                    let result = enum_value(v);
+                    if let Some((dst, end, _)) = target {
+                        put_enum(&mut enums, dst, result);
+                        pc = end;
+                        continue;
+                    }
+                    return Ok(Output::Enum {
+                        id,
+                        tag: result.tag,
+                        fields: result.fields,
+                    });
+                }
+                if let Value::Record(i) = v {
+                    let record = &program.values().records[i];
+                    let fields = record
+                        .fields
+                        .iter()
+                        .map(|&(_, v)| value(v))
+                        .collect::<Vec<_>>();
+                    if let Some((dst, end, _)) = target {
+                        registers[dst..dst + fields.len()].copy_from_slice(&fields);
+                        pc = end;
+                        continue;
+                    }
+                    return Ok(Output::Struct {
+                        id: record.id,
+                        fields,
+                    });
+                }
                 let result = value(v);
-                let Some((dst, end)) = returns.pop() else {
-                    return Ok(result);
+                let Some((dst, end, _)) = target else {
+                    return Ok(match result {
+                        Scalar::U32(n) => Output::U32(n),
+                        Scalar::I32(n) => Output::I32(n),
+                        Scalar::U64(n) => Output::U64(n),
+                        Scalar::I64(n) => Output::I64(n),
+                        Scalar::Bool(b) => Output::Bool(b),
+                    });
                 };
                 registers[dst] = result;
                 pc = end;
             }
-            Instruction::Abort(v) => return Err(Fault::Aborted(value(v))),
+            Instruction::Abort(v) => return Err(Fault::Aborted(word(v))),
             Instruction::Retry => return Err(Fault::WouldBlock),
         }
     }
     Err(Fault::Budget)
+}
+
+fn operand(v: Value, inputs: &[Input], registers: &[Scalar], payloads: &[Vec<Scalar>]) -> Scalar {
+    match v {
+        Value::Constant(n) => Scalar::U32(n),
+        Value::I32(n) => Scalar::I32(n),
+        Value::U64(n) => Scalar::U64(n),
+        Value::I64(n) => Scalar::I64(n),
+        Value::Bool(b) => Scalar::Bool(b),
+        Value::Scalar(i) => match inputs[i] {
+            Input::Scalar(n) => Scalar::U32(n),
+            Input::I32(n) => Scalar::I32(n),
+            Input::U64(n) => Scalar::U64(n),
+            Input::I64(n) => Scalar::I64(n),
+            Input::Bool(b) => Scalar::Bool(b),
+            _ => unreachable!(),
+        },
+        Value::Payload(start, field) => payloads[start][field],
+        Value::Component(i, j) => {
+            let Input::Struct { fields, .. } = &inputs[i] else {
+                unreachable!()
+            };
+            fields[j]
+        }
+        Value::Register(i) => registers[i],
+        Value::Record(_) => unreachable!("expected a scalar"),
+    }
 }

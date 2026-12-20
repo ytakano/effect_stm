@@ -185,10 +185,10 @@ pub(super) fn execute<const R: usize, const W: usize>(case: &Case) -> Trace {
     })
 }
 
-pub(super) fn capture<const S: usize>(
+pub(super) fn capture<const S: usize, T>(
     case: &Case<S, impl std::fmt::Debug>,
-    run: impl FnOnce(Policy) -> (stm::Report<u32>, [u32; S]),
-) -> Trace<S> {
+    run: impl FnOnce(Policy) -> (stm::Report<T>, [u32; S]),
+) -> Trace<S, T> {
     SCRIPT.set(case.script.clone());
     ATTEMPTS.set(Vec::new());
     let policy = Policy::max_attempts(case.limit)
@@ -208,7 +208,7 @@ pub(super) fn capture<const S: usize>(
         if let Some((Event::Abort(reason), preceding)) = history.events.split_last_mut() {
             *reason = match preceding.last() {
                 Some(Event::Read(_, Err(f)) | Event::Write(_, _, Err(f))) => Some(*f),
-                _ if i + 1 == count => outcome.result.err(),
+                _ if i + 1 == count => outcome.result.as_ref().err().copied(),
                 _ => None,
             };
         }

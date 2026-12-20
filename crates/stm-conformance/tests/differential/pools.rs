@@ -5,6 +5,7 @@ use crate::fixture::{Fixture, from_snapshot};
 use crate::pool_oracle::{Request, Scheme, Stack, Strategy, for_managers};
 use stm::FreeList;
 use stm_workloads::pools;
+include!("enum_pool.rs");
 
 fn policy_for<M: Strategy>() -> stm_ir::PoolPolicy {
     match M::SCHEME {
@@ -53,7 +54,7 @@ macro_rules! pool_case {
         let base = $base;
         let worker = $worker;
         let def = pool_definition!($module::$tx, $manager, vec![Input::Pool { base, worker }, $(Scalar($arg)),*] $(, $selection)?);
-        exercise::<$r, $w, _>(def, initial, |policy| {
+        exercise::<$r, $w, _, _>(def, initial, |policy| {
             let db = from_snapshot(initial, || {
                 $module::Stm::<Fixture<Mock>, _>::with_pool::<$l, $d, $manager>(base).unwrap()
             });
@@ -86,6 +87,72 @@ macro_rules! one {
 const EMPTY: [u32; 8] = [41, 0, 0, 0, 0, 0, 1, 42];
 const FULL: [u32; 8] = [41, 3, 0, 3, 37, 0, 0, 42];
 const FREE: [u32; 8] = [41, 0, 0, 2, 37, 0, 1, 42];
+
+#[test]
+fn g02_g04_enum_arm_cannot_invalidate_the_destination_and_publish_a_write() {
+    use edit::Action::{Remove, Set};
+    use stm_reference::Scalar::U32;
+
+    let mut hashes = std::collections::BTreeSet::new();
+    for_managers!(1, |M| {
+        type Bounds = edit::apply::Bounds<M>;
+        assert!(hashes.insert(Bounds::PROGRAM_HASH));
+        for (action, tag, fields) in [(Set { next: 9 }, 0, vec![U32(9)]), (Remove, 1, vec![])] {
+            let mut d = Definition::for_policy(
+                include_str!("enum_pool.rs"),
+                "apply",
+                Bounds::PROGRAM_HASH,
+                Bounds::K,
+                vec![Input::Pool { base: 1, worker: 0 }],
+                policy_for::<M>(),
+            );
+            let id = d.program().type_id("Action").unwrap();
+            d.inputs.push(Input::Enum {
+                id,
+                tag,
+                fields: fields.clone(),
+            });
+            let expected = match action {
+                Set { .. } => Ok(Output::Enum { id, tag, fields }),
+                Remove => Err(Fault::InvalidRef),
+            };
+            let trace = exercise::<6, 6, _, _>(
+                d,
+                FULL,
+                |policy| {
+                    let db = from_snapshot(FULL, || {
+                        edit::Stm::<Fixture<Mock>, 8>::with_pool::<1, 1, M>(1).unwrap()
+                    });
+                    let r = edit::apply::bind(&db, db.pool_for_worker(0).unwrap(), action)
+                        .unwrap()
+                        .run(&mut edit::Context::<_, 6, 6>::new(), policy);
+                    (
+                        mapped(r, |out| match out {
+                            Set { next } => Output::Enum {
+                                id,
+                                tag: 0,
+                                fields: vec![U32(next)],
+                            },
+                            Remove => Output::Enum {
+                                id,
+                                tag: 1,
+                                fields: vec![],
+                            },
+                        }),
+                        db.into_values(),
+                    )
+                },
+                expected,
+            );
+            if action == Remove {
+                assert_eq!(trace.attempts[0].writes[&6], 1);
+                assert_eq!(trace.cells, FULL);
+            } else {
+                assert_eq!(trace.cells, [41, 3, 0, 3, 9, 0, 0, 42]);
+            }
+        }
+    });
+}
 
 #[test]
 fn g02_g04_last_free_node_and_reuse() {
@@ -266,7 +333,7 @@ fn g03_g04_retry_reselects_the_candidate() {
                 db.into_values(),
             )
         };
-        let (baseline, _) = compare::<18, 18, _>(&d, &case, run, &mut usage);
+        let (baseline, _) = compare::<18, 18, _, _>(&d, &case, run, &mut usage);
         // A competing transaction can temporarily exhaust the preferred
         // worker list. The first attempt then wraps from list 3 to list 0.
         // Other policies simply observe node 2 as the new first candidate.
@@ -275,7 +342,7 @@ fn g03_g04_retry_reselects_the_candidate() {
             _ => (2, 10, 9),
         };
         case.script.insert((1, 1), Action::Read(observed));
-        let (first, steps) = compare::<18, 18, _>(&d, &case, run, &mut usage);
+        let (first, steps) = compare::<18, 18, _, _>(&d, &case, run, &mut usage);
         let commit = first.attempts[0].events.len() - 1;
         assert_eq!(first.attempts[0].events[commit], Event::Commit(Ok(())));
         case.script
@@ -283,7 +350,7 @@ fn g03_g04_retry_reselects_the_candidate() {
         case.limit = 2;
         for budget in 0..=d.k + 1 {
             case.budget = budget;
-            let (trace, _) = compare::<18, 18, _>(&d, &case, run, &mut usage);
+            let (trace, _) = compare::<18, 18, _, _>(&d, &case, run, &mut usage);
             if budget >= steps[0] {
                 assert_eq!(
                     trace.outcome,
@@ -332,7 +399,7 @@ fn g02_g04_pool_tail_and_sibling_regions() {
                     Scalar(x)
                 ]
             );
-            exercise::<18, W, _>(
+            exercise::<18, W, _, _>(
                 d,
                 initial,
                 |policy| {
@@ -492,3 +559,12 @@ mod workers;
 
 #[path = "structures.rs"]
 mod structure_cases;
+
+#[path = "chains.rs"]
+mod chain_cases;
+
+#[path = "catalog.rs"]
+mod catalog_cases;
+
+#[path = "samples.rs"]
+mod sample_cases;

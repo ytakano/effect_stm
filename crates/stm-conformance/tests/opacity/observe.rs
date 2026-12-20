@@ -1,6 +1,7 @@
-//! One executing worker at a time. A permit covers one event, including
-//! exactly one backend access for an atomic step. A disconnected controller
-//! lets a worker finish without blocking, including during guard cleanup.
+//! One executing worker at a time. A permit covers consecutive events
+//! from that worker, ending early at a terminal response. Each atomic
+//! access still produces its own event. Disconnecting releases the worker
+//! even during guard cleanup.
 
 use super::history::Event;
 use std::{
@@ -13,13 +14,15 @@ use stm::{Attempt, Backend, Fault};
 use stm_backends::model::{Observer, Step};
 
 pub struct Gate {
-    resume: Sender<()>,
-    events: Receiver<Event>,
+    resume: Sender<usize>,
+    events: Receiver<Vec<Event>>,
 }
 
 pub struct Port {
-    resume: Receiver<()>,
-    events: Sender<Event>,
+    resume: Receiver<usize>,
+    events: Sender<Vec<Event>>,
+    limit: usize,
+    pending: Vec<Event>,
 }
 
 thread_local! {
@@ -35,12 +38,19 @@ impl Gate {
             Port {
                 resume,
                 events: send,
+                limit: 0,
+                pending: Vec::new(),
             },
         )
     }
 
     pub fn next(&self) -> Event {
-        self.resume.send(()).unwrap();
+        self.batch(1).pop().unwrap()
+    }
+
+    pub fn batch(&self, limit: usize) -> Vec<Event> {
+        assert!(limit > 0);
+        self.resume.send(limit).unwrap();
         self.events
             .recv_timeout(Duration::from_secs(10))
             .expect("worker did not reach next step")
@@ -48,8 +58,11 @@ impl Gate {
 }
 
 impl Port {
-    pub fn run<T>(self, f: impl FnOnce() -> T) -> T {
-        let _ = self.resume.recv();
+    pub fn run<T>(mut self, f: impl FnOnce() -> T) -> T {
+        let Ok(limit) = self.resume.recv() else {
+            return f();
+        };
+        self.limit = limit;
         PORT.set(Some(self));
         let result = f();
         PORT.take();
@@ -58,12 +71,19 @@ impl Port {
 }
 
 fn emit(event: Event) {
-    PORT.with_borrow(|port| {
-        if let Some(port) = port
-            && port.events.send(event).is_ok()
-            && !event.terminal()
-        {
-            let _ = port.resume.recv();
+    PORT.with_borrow_mut(|slot| {
+        let Some(port) = slot else { return };
+        port.pending.push(event);
+        if !event.terminal() && port.pending.len() < port.limit {
+            return;
+        }
+        if port.events.send(std::mem::take(&mut port.pending)).is_err() {
+            *slot = None;
+        } else if !event.terminal() {
+            match port.resume.recv() {
+                Ok(limit) => port.limit = limit,
+                Err(_) => *slot = None,
+            }
         }
     });
 }
