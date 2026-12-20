@@ -185,73 +185,19 @@ fn terminal_responses_reject_mismatched_reports() {
 fn run<B: Backend, const N: usize>(
     case: impl Scenario<N>,
     prefix: &str,
-    mut branches: Option<&mut Vec<String>>,
+    branches: Option<&mut Vec<String>>,
 ) -> Run<N> {
-    let mut trace = Vec::new();
-    let mut choices = String::new();
-    let mut switches = 0;
+    let mut schedule = None;
     let (reports, values) = case.execute::<Observed<B>>(|request| {
-        thread::scope(|s| {
-            let worker = |id| {
-                let (gate, port) = Gate::new();
-                let handle = s.spawn(move || port.run(|| request(id)));
-                (gate, handle)
-            };
-            let [(a, first), (b, second)] = [0, 1].map(worker);
-            let gates = [a, b];
-            let mut pending = Vec::new().into_iter();
-            let mut prev = 0;
-            let mut done = [false; 2];
-            while done != [true; 2] {
-                let forced = done[prev];
-                let can_switch = !choices.is_empty() && !done[0] && !done[1];
-                let default = if forced { 1 - prev } else { prev };
-                let id = if let Some(next) = prefix.as_bytes().get(choices.len()) {
-                    assert!(matches!(next, b'0' | b'1'));
-                    usize::from(next - b'0')
-                } else {
-                    // Only branch at new nodes. The default edge continues
-                    // this run; enqueue the other edge once for DFS replay.
-                    if (choices.is_empty() || (can_switch && switches < LIMIT))
-                        && let Some(queue) = branches.as_deref_mut()
-                    {
-                        queue.push(format!("{choices}{}", 1 - default));
-                    }
-                    default
-                };
-                assert!(!done[id], "replay selected a finished worker");
-                if can_switch && prev != id {
-                    switches += 1;
-                    assert!(switches <= LIMIT);
-                }
-                // Until the next prescribed switch this worker runs alone.
-                // Beyond the prefix the default edge continues it to completion.
-                // Keep branching and recording at every individual step, and
-                // replay one step at a time as an independent check of batching.
-                let event = if branches.is_none() {
-                    gates[id].next()
-                } else {
-                    if pending.len() == 0 {
-                        let limit = prefix
-                            .as_bytes()
-                            .get(choices.len()..)
-                            .and_then(|rest| rest.iter().position(|&b| b != b'0' + id as u8))
-                            .unwrap_or(usize::MAX);
-                        pending = gates[id].batch(limit).into_iter();
-                    } else {
-                        assert_eq!(prev, id);
-                    }
-                    pending.next().unwrap()
-                };
-                done[id] = event.terminal();
-                trace.push((id, event));
-                choices.push(if id == 0 { '0' } else { '1' });
-                prev = id;
-            }
-            [first.join().unwrap(), second.join().unwrap()]
-        })
+        let (events, reports) = drive(prefix, branches, request);
+        schedule = Some(events);
+        reports
     });
-    assert!(choices.starts_with(prefix));
+    let Schedule {
+        trace,
+        choices,
+        switches,
+    } = schedule.unwrap();
     Run {
         trace,
         choices,
@@ -260,6 +206,94 @@ fn run<B: Backend, const N: usize>(
         switches,
     }
 }
+
+#[derive(Debug, Eq, PartialEq)]
+struct Schedule {
+    trace: Vec<(usize, Event)>,
+    choices: String,
+    switches: usize,
+}
+
+fn drive<T: Send>(
+    prefix: &str,
+    mut branches: Option<&mut Vec<String>>,
+    request: &(dyn Fn(usize) -> T + Sync),
+) -> (Schedule, [T; 2]) {
+    let mut trace = Vec::new();
+    let mut choices = String::new();
+    let mut switches = 0;
+    let reports = thread::scope(|s| {
+        let worker = |id| {
+            let (gate, port) = Gate::new();
+            let handle = s.spawn(move || port.run(|| request(id)));
+            (gate, handle)
+        };
+        let [(a, first), (b, second)] = [0, 1].map(worker);
+        let gates = [a, b];
+        let mut pending = Vec::new().into_iter();
+        let mut prev = 0;
+        let mut done = [false; 2];
+        while done != [true; 2] {
+            let forced = done[prev];
+            let can_switch = !choices.is_empty() && !done[0] && !done[1];
+            let default = if forced { 1 - prev } else { prev };
+            let id = if let Some(next) = prefix.as_bytes().get(choices.len()) {
+                assert!(matches!(next, b'0' | b'1'));
+                usize::from(next - b'0')
+            } else {
+                // Only branch at new nodes. The default edge continues
+                // this run; enqueue the other edge once for DFS replay.
+                if (choices.is_empty() || (can_switch && switches < LIMIT))
+                    && let Some(queue) = branches.as_deref_mut()
+                {
+                    queue.push(format!("{choices}{}", 1 - default));
+                }
+                default
+            };
+            assert!(!done[id], "replay selected a finished worker");
+            if can_switch && prev != id {
+                switches += 1;
+                assert!(switches <= LIMIT);
+            }
+            // Until the next prescribed switch this worker runs alone.
+            // Beyond the prefix the default edge continues it to completion.
+            // Keep branching and recording at every individual step, and
+            // replay one step at a time as an independent check of batching.
+            let event = if branches.is_none() {
+                gates[id].next()
+            } else {
+                if pending.len() == 0 {
+                    let limit = prefix
+                        .as_bytes()
+                        .get(choices.len()..)
+                        .and_then(|rest| rest.iter().position(|&b| b != b'0' + id as u8))
+                        .unwrap_or(usize::MAX);
+                    pending = gates[id].batch(limit).into_iter();
+                } else {
+                    assert_eq!(prev, id);
+                }
+                pending.next().unwrap()
+            };
+            done[id] = event.terminal();
+            trace.push((id, event));
+            choices.push(if id == 0 { '0' } else { '1' });
+            prev = id;
+        }
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    assert!(choices.starts_with(prefix));
+    (
+        Schedule {
+            trace,
+            choices,
+            switches,
+        },
+        reports,
+    )
+}
+
+#[path = "segmented.rs"]
+mod segmented;
 
 fn exhaust<B: Backend, const N: usize>(suite: &str, cases: &[impl Scenario<N>]) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/stm-opacity");

@@ -328,11 +328,21 @@ dependencies = [
  "stm",
  "stm-backends",
  "stm-compiler",
+ "stm-host",
  "stm-ir",
  "stm-reference",
  "stm-spi",
  "stm-workloads",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "stm-host"
+version = "0.1.0"
+dependencies = [
+ "stm",
+ "stm-backends",
+ "stm-spi",
 ]
 
 [[package]]

@@ -4,12 +4,14 @@
 //! publishes nothing. Successful updates serialize at reservation, once
 //! every original observation is confirmed to hold there.
 
+use crate::layout::{Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
     diagnostics::{Counts, Diagnostics},
 };
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read};
+use stm_spi::{SegmentGuard, SegmentedBackend};
 
 const LOCKED: u32 = 1;
 const MAX_VERSION: u32 = u32::MAX >> 1;
@@ -26,7 +28,7 @@ pub type Tl2WithCounters = Bounded<Native, Counts>;
 
 pub struct Bounded<H, D>(PhantomData<(H, D)>);
 
-struct Cell {
+pub struct Cell {
     value: AtomicU32,
     // Encoded as (version << 1) | locked.
     lock: AtomicU32,
@@ -56,7 +58,16 @@ pub struct Scratch<const R: usize, const W: usize, D> {
     counts: D,
 }
 
-pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer, D> {
+pub struct Tx<
+    'a,
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D,
+    L: Layout<Cell> = (),
+> {
+    layout: L,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W, D>,
     rv: u32,
@@ -77,15 +88,12 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
     fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
         Store {
             clock: AtomicU32::new(0),
-            cells: initial.map(|v| Cell {
-                value: AtomicU32::new(v),
-                lock: AtomicU32::new(0),
-            }),
+            cells: initial.map(Self::init_cell),
         }
     }
 
     fn into_values<const N: usize>(store: Store<N>) -> [u32; N] {
-        store.cells.map(|c| c.value.into_inner())
+        store.cells.map(Self::into_value)
     }
 
     fn scratch<const R: usize, const W: usize>() -> Scratch<R, W, D> {
@@ -105,9 +113,51 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W, D>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
+        Tx::begin(store, scratch, ())
+    }
+}
+
+impl<H: Observer, D: Diagnostics> SegmentedBackend for Bounded<H, D> {
+    type Cell = Cell;
+    fn init_cell(value: u32) -> Cell {
+        Cell {
+            value: AtomicU32::new(value),
+            lock: AtomicU32::new(0),
+        }
+    }
+    fn into_value(cell: Cell) -> u32 {
+        cell.value.into_inner()
+    }
+
+    type SegmentTx<'a, const N: usize, const R: usize, const W: usize, G: SegmentGuard<Cell>> =
+        Tx<'a, N, R, W, H, D, Segments<G>>;
+    fn begin_with_segments<
+        'a,
+        const N: usize,
+        const R: usize,
+        const W: usize,
+        G: SegmentGuard<Cell>,
+    >(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W, D>,
+        guard: G,
+    ) -> Result<Self::SegmentTx<'a, N, R, W, G>, Fault> {
+        Tx::begin(store, scratch, Segments(guard))
+    }
+}
+
+impl<'a, const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>>
+    Tx<'a, N, R, W, H, D, L>
+{
+    fn begin(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W, D>,
+        layout: L,
+    ) -> Result<Self, Fault> {
         // A forgotten SPI guard may have left entries for another store.
         scratch.log.reset();
         Ok(Tx {
+            layout,
             store,
             scratch,
             rv: atomic::load::<H>(&store.clock),
@@ -117,31 +167,40 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D> Tx<'_, N, R, W, H, D> {
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>>
+    Tx<'_, N, R, W, H, D, L>
+{
     fn rollback(&mut self) {
         for entry in self.scratch.log.writes().iter().take(self.acquired) {
-            atomic::store::<H>(&self.store.cells[entry.slot].lock, entry.metadata);
+            atomic::store::<H>(
+                &self
+                    .layout
+                    .get(&self.store.cells, entry.slot)
+                    .expect("acquired lock remains pinned")
+                    .lock,
+                entry.metadata,
+            );
         }
         self.acquired = 0;
         self.scratch.log.reset();
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D> Drop
-    for Tx<'_, N, R, W, H, D>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>> Drop
+    for Tx<'_, N, R, W, H, D, L>
 {
     fn drop(&mut self) {
         self.rollback();
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics>
-    Tx<'_, N, R, W, H, D>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
+    Tx<'_, N, R, W, H, D, L>
 {
     fn prepare(&mut self, limit: u32) -> Result<u32, Fault> {
         let Scratch { log, counts } = &mut *self.scratch;
         for (slot, saved) in log.sorted_write_metadata() {
-            let lock = &self.store.cells[slot].lock;
+            let lock = &self.layout.get(&self.store.cells, slot)?.lock;
             let old = atomic::load::<H>(lock);
             if old & LOCKED != 0 {
                 return Err(Fault::Conflict(ConflictReason::WriteLock));
@@ -168,7 +227,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         counts.validation();
         for read in log.reads() {
             counts.scan();
-            let word = atomic::load::<H>(&self.store.cells[read.slot].lock);
+            let word = atomic::load::<H>(&self.layout.get(&self.store.cells, read.slot)?.lock);
             let valid = if word & LOCKED == 0 {
                 word == read.metadata
             } else {
@@ -194,33 +253,39 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
             self.scratch.log.reset();
             return Ok(());
         }
-        let version = match self.prepare(limit) {
-            Ok(version) => version,
-            Err(fault) => {
-                self.rollback();
-                return Err(fault);
-            }
-        };
-        // Every slot was bounds-checked against this store in write() and
-        // visited in prepare(). No log mutation or failure after this point.
-        let writes = self.scratch.log.writes();
-        for entry in writes {
-            atomic::store::<H>(&self.store.cells[entry.slot].value, entry.value);
-        }
-        for entry in writes {
-            atomic::store::<H>(&self.store.cells[entry.slot].lock, version);
+        if let Err(fault) = self
+            .prepare(limit)
+            .and_then(|version| self.publish(version))
+        {
+            self.rollback();
+            return Err(fault);
         }
         self.acquired = 0;
         self.scratch.log.reset();
         Ok(())
     }
+
+    fn publish(&self, version: u32) -> Result<(), Fault> {
+        // The log stays in lock order throughout both publication passes.
+        let writes = self.scratch.log.writes();
+        let cell = self
+            .layout
+            .destinations::<W, _>(&self.store.cells, writes)?;
+        for (i, entry) in writes.iter().enumerate() {
+            atomic::store::<H>(&cell(i, entry.slot).value, entry.value);
+        }
+        for (i, entry) in writes.iter().enumerate() {
+            atomic::store::<H>(&cell(i, entry.slot).lock, version);
+        }
+        Ok(())
+    }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics> Attempt
-    for Tx<'_, N, R, W, H, D>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
+    Attempt for Tx<'_, N, R, W, H, D, L>
 {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
-        let cell = self.store.cells.get(slot).ok_or(Fault::OutOfBounds)?;
+        let cell = self.layout.get(&self.store.cells, slot)?;
         let Scratch { log, counts } = &mut *self.scratch;
         match log.read_with_scan(slot, || counts.scan())? {
             Read::Pending(value) => Ok(value),
@@ -237,9 +302,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
     }
 
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
-        if slot >= N {
-            return Err(Fault::OutOfBounds);
-        }
+        self.layout.get(&self.store.cells, slot)?;
         let Scratch { log, counts } = &mut *self.scratch;
         log.write_with_scan(slot, value, 0, || counts.scan())
     }

@@ -61,11 +61,40 @@ pub fn compile(tokens: TokenStream) -> Result<Module> {
 
 /// Build the policy-specific program used for differential checks.
 pub fn compile_for(tokens: TokenStream, policy: impl Into<Selection>) -> Result<Module> {
-    compile_module(tokens, policy.into()).map(|(module, _)| module)
+    compile_variants(tokens, &[policy.into()]).map(|(module, _)| module)
+}
+
+/// Reconstruct the same selected programs as macro expansion. The first
+/// module uses the first policy for fixed pools. Additional modules follow
+/// the remaining policies in order and are omitted if no fixed pool needs
+/// specialization. Segmented transactions require FreeList in the selection
+/// and always use that policy, even in modules specialized for fixed Bitmap.
+pub fn compile_variants(
+    tokens: TokenStream,
+    policies: &[impl Copy + Into<Selection>],
+) -> Result<(Module, Vec<Module>)> {
+    let Some((&first, others)) = policies.split_first() else {
+        return Err(Error::new(Span::call_site(), "expected a pool policy"));
+    };
+    let free_list = policies
+        .iter()
+        .any(|&p| p.into() == Selection::Exact(PoolPolicy::FreeList));
+    let (module, uses_pools) = compile_module(tokens.clone(), first.into(), free_list)?;
+    let mut variants = Vec::new();
+    if uses_pools {
+        for &policy in others {
+            variants.push(compile_module(tokens.clone(), policy.into(), free_list)?.0);
+        }
+    }
+    Ok((module, variants))
 }
 
 // Report policy-dependent declarations before discarding private helpers.
-fn compile_module(tokens: TokenStream, policy: Selection) -> Result<(Module, bool)> {
+fn compile_module(
+    tokens: TokenStream,
+    policy: Selection,
+    free_list_enabled: bool,
+) -> Result<(Module, bool)> {
     let mut stack = vec![tokens.clone().into_iter()];
     while let Some(iter) = stack.last_mut() {
         match iter.next() {
@@ -86,7 +115,7 @@ fn compile_module(tokens: TokenStream, policy: Selection) -> Result<(Module, boo
             }
         }
     }
-    (|input: ParseStream| parse_module(input, policy)).parse2(tokens)
+    (|input: ParseStream| parse_module(input, policy, free_list_enabled)).parse2(tokens)
 }
 
 fn scalar_type(name: &str) -> Option<Type> {
@@ -269,7 +298,11 @@ fn dependencies(tokens: TokenStream) -> Vec<Ident> {
     calls
 }
 
-fn parse_module(input: ParseStream, mut policy: Selection) -> Result<(Module, bool)> {
+fn parse_module(
+    input: ParseStream,
+    mut policy: Selection,
+    free_list_enabled: bool,
+) -> Result<(Module, bool)> {
     if input.peek(Token![#]) {
         input.parse::<Token![#]>()?;
         let attr;
@@ -395,7 +428,13 @@ fn parse_module(input: ParseStream, mut policy: Selection) -> Result<(Module, bo
     let mut programs = HashMap::new();
     while let Some(i) = ready.pop() {
         let def = &helpers[i];
-        let program = def.lower(&programs, &indices, policy, declarations.clone())?;
+        let program = def.lower(
+            &programs,
+            &indices,
+            policy,
+            declarations.clone(),
+            free_list_enabled,
+        )?;
         programs.insert(def.name.clone(), program);
         for &caller in &callers[i] {
             pending[caller] -= 1;
@@ -414,7 +453,13 @@ fn parse_module(input: ParseStream, mut policy: Selection) -> Result<(Module, bo
         .into_iter()
         .map(|def| {
             let program = def
-                .lower(&programs, &indices, policy, declarations.clone())?
+                .lower(
+                    &programs,
+                    &indices,
+                    policy,
+                    declarations.clone(),
+                    free_list_enabled,
+                )?
                 .program;
             Ok(Transaction {
                 name: def.name,
@@ -426,7 +471,12 @@ fn parse_module(input: ParseStream, mut policy: Selection) -> Result<(Module, bo
         .values()
         .map(|p| &p.program)
         .chain(transactions.iter().map(|t| &t.program))
-        .any(|program| program.arguments().iter().any(|arg| arg.is_pool()));
+        .any(|program| {
+            program
+                .arguments()
+                .iter()
+                .any(|arg| arg.is_pool() && !arg.is_segmented())
+        });
     Ok((
         Module {
             name: module,
@@ -451,6 +501,7 @@ impl Definition {
         indices: &HashMap<Ident, usize>,
         policy: Selection,
         values: Values,
+        free_list_enabled: bool,
     ) -> Result<Lowered> {
         let builder = Builder {
             helpers,
@@ -473,8 +524,10 @@ impl Definition {
             result: Type::U32,
             diverging_result: None,
         };
-        (|input: ParseStream| builder.transaction(input, policy == Selection::WorkerLists))
-            .parse2(self.signature_and_body.clone())
+        (|input: ParseStream| {
+            builder.transaction(input, policy == Selection::WorkerLists, free_list_enabled)
+        })
+        .parse2(self.signature_and_body.clone())
     }
 }
 
@@ -483,14 +536,14 @@ enum Binding {
     Cell(usize),
     Array(usize, u32),
     Arena(usize, u32, u32),
-    Pool(usize, u32, u32),
+    Pool(usize, u32),
     Value(Value),
 }
 
 impl Binding {
     fn region(self) -> usize {
         match self {
-            Self::Cell(i) | Self::Array(i, _) | Self::Arena(i, _, _) | Self::Pool(i, _, _) => i,
+            Self::Cell(i) | Self::Array(i, _) | Self::Arena(i, _, _) | Self::Pool(i, _) => i,
             Self::Value(_) => unreachable!("verified region argument"),
         }
     }
@@ -559,7 +612,7 @@ impl Builder<'_> {
         let id = name(input)?;
         match self.resolve(&id)? {
             Binding::Cell(i) => Ok(Location::Cell(i)),
-            Binding::Arena(i, _, links) | Binding::Pool(i, _, links) => {
+            Binding::Arena(i, _, links) | Binding::Pool(i, links) => {
                 let is_pool = self.program.arguments[i].is_pool();
                 let (span, expr) = if input.peek(Token![.]) {
                     input.parse::<Token![.]>()?;
@@ -694,7 +747,12 @@ impl Builder<'_> {
         Value::Record(index)
     }
 
-    fn transaction(mut self, input: ParseStream, default_lists: bool) -> Result<Lowered> {
+    fn transaction(
+        mut self,
+        input: ParseStream,
+        default_lists: bool,
+        free_list_enabled: bool,
+    ) -> Result<Lowered> {
         let args;
         parenthesized!(args in input);
         let mut cells = 0;
@@ -704,20 +762,39 @@ impl Builder<'_> {
             args.parse::<Token![:]>()?;
             let ty = name(&args)?;
             let i = self.program.arguments.len();
-            let (kind, binding) = if ty == "Var" || ty == "Array" || ty == "Arena" || ty == "Pool" {
+            let dynamic = ty == "SegmentedPool";
+            let region = dynamic || ty == "Arena" || ty == "Pool";
+            let (kind, binding) = if region || ty == "Var" || ty == "Array" {
                 if cells == MAX_CELLS {
                     return Err(Error::new(id.span(), "too many cell arguments"));
                 }
                 cells += 1;
-                if ty == "Arena" || ty == "Pool" {
+                if region {
                     args.parse::<Token![<]>()?;
+                    let segments = if dynamic {
+                        if self.policy != PoolPolicy::FreeList && !free_list_enabled {
+                            return Err(Error::new(ty.span(), "SegmentedPool requires FreeList"));
+                        }
+                        self.policy = PoolPolicy::FreeList;
+                        let count: Literal = args.parse()?;
+                        let s =
+                            integer(&count.to_string())
+                                .filter(|&s| s > 0)
+                                .ok_or_else(|| {
+                                    Error::new(count.span(), "expected positive segment count")
+                                })?;
+                        args.parse::<Token![,]>()?;
+                        Some(s)
+                    } else {
+                        None
+                    };
                     let token: Literal = args.parse()?;
                     let len = integer(&token.to_string())
                         .filter(|&n| n > 0 && (ty == "Arena" || n <= 0x7fff_ffff))
                         .ok_or_else(|| {
                             Error::new(
                                 token.span(),
-                                if ty == "Pool" {
+                                if dynamic || ty == "Pool" {
                                     "expected pool length in 1..=2147483647"
                                 } else {
                                     "expected positive u32 arena length"
@@ -747,20 +824,30 @@ impl Builder<'_> {
                         }
                     }
                     args.parse::<Token![>]>()?;
-                    if (record.is_some() && self.limits.is_some())
+                    if ((record.is_some() || dynamic) && self.limits.is_some())
                         || (ty == "Pool"
                             && self
                                 .program
                                 .arguments
                                 .iter()
-                                .any(|arg| arg.node_id().is_some()))
+                                .any(|arg| arg.node_id().is_some() || arg.is_segmented()))
                     {
                         return Err(Error::new(
                             ty.span(),
                             "a typed transaction allows only one reserved region",
                         ));
                     }
-                    if ty == "Pool" {
+                    if let Some(s) = segments {
+                        s.checked_mul(len)
+                            .filter(|&n| n < (1 << 31))
+                            .ok_or_else(|| {
+                                Error::new(ty.span(), "segment capacity exceeds 31 bits")
+                            })?;
+                        (
+                            Argument::SegmentedPool(s, len, links, record),
+                            Binding::Pool(i, links),
+                        )
+                    } else if ty == "Pool" {
                         if default_lists && let PoolPolicy::WorkerFreeList(s) = self.policy {
                             self.policy = PoolPolicy::WorkerFreeList(s.min(len));
                         }
@@ -774,7 +861,7 @@ impl Builder<'_> {
                             Some(id) => Argument::TypedPool(len, links, id),
                             None => Argument::Pool(len, links),
                         };
-                        (kind, Binding::Pool(i, len, links))
+                        (kind, Binding::Pool(i, links))
                     } else {
                         let kind = match record {
                             Some(id) => Argument::TypedArena(len, links, id),
@@ -1178,7 +1265,7 @@ impl Builder<'_> {
             }
         } else if op == "free" {
             let id = name(&args)?;
-            let Binding::Pool(i, _, _) = self.resolve(&id)? else {
+            let Binding::Pool(i, _) = self.resolve(&id)? else {
                 return Err(Error::new(id.span(), "expected pool argument"));
             };
             args.parse::<Token![,]>()?;
@@ -1384,14 +1471,10 @@ impl Builder<'_> {
             }
             bindings.push(match kind {
                 Argument::Cell => Binding::Cell(self.cell(&args)?),
-                Argument::Pool(len, links) | Argument::TypedPool(len, links, _) => {
+                Argument::Pool(..) | Argument::TypedPool(..) | Argument::SegmentedPool(..) => {
                     let id = name(&args)?;
                     match self.resolve(&id)? {
-                        actual @ Binding::Pool(i, n, d)
-                            if n == len && d == links && self.program.arguments[i] == kind =>
-                        {
-                            actual
-                        }
+                        actual @ Binding::Pool(i, _) if self.program.arguments[i] == kind => actual,
                         _ => return Err(Error::new(id.span(), "expected pool of matching shape")),
                     }
                 }
@@ -1711,7 +1794,7 @@ impl Builder<'_> {
         parenthesized!(args in input);
         let expr = if id == "alloc" {
             let arg = name(&args)?;
-            let Binding::Pool(i, _, _) = self.resolve(&arg)? else {
+            let Binding::Pool(i, _) = self.resolve(&arg)? else {
                 return Err(Error::new(arg.span(), "expected pool argument"));
             };
             Expression::Alloc(i)
@@ -1719,7 +1802,7 @@ impl Builder<'_> {
             let arg = name(&args)?;
             let i = match self.resolve(&arg)? {
                 Binding::Arena(i, _, _) => i,
-                Binding::Pool(i, _, _) if id == "null" => i,
+                Binding::Pool(i, _) if id == "null" => i,
                 _ => return Err(Error::new(arg.span(), "expected arena argument")),
             };
             if id == "null" {

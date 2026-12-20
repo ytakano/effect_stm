@@ -1,0 +1,72 @@
+//! Optional support for an append-only, externally owned segment table.
+
+use crate::{Attempt, Backend, Fault};
+
+/// The table borrow lasts until after the STM resources are released.
+///
+/// This is part of the trusted storage implementation. Given an offset from
+/// the end of the fixed prefix, return the same cell throughout the borrow
+/// or None for an inaccessible slot. Distinct offsets must never alias.
+/// Lookup and release must be bounded, nonblocking and infallible. In
+/// particular neither may invoke application code or panic.
+pub trait SegmentGuard<C> {
+    fn cell(&self, offset: usize) -> Option<&C>;
+}
+
+/// Extends a fixed store with cells governed by its *same* concurrency
+/// protocol. Ordinary backends need not implement this trait.
+pub trait SegmentedBackend: Backend {
+    /// Includes all per-cell metadata. Initializing a cell is local work.
+    type Cell: Send + Sync + 'static;
+
+    fn init_cell(value: u32) -> Self::Cell;
+    fn into_value(cell: Self::Cell) -> u32;
+
+    type SegmentTx<'a, const N: usize, const R: usize, const W: usize, G: SegmentGuard<Self::Cell>>:
+        Attempt;
+
+    /// The STM part of one start. The trusted owner must already hold the
+    /// table borrow and supply only cells belonging to this fixed store.
+    /// Never share a cell between tables, reuse an offset, change its fixed
+    /// prefix, or allow direct access to a live cell. Only the exclusive
+    /// publishing attempt may include a fully initialized provisional segment.
+    /// Slots 0..N address the prefix, slot N+i addresses guard offset i.
+    /// Use one log and commit for both. On every exit release STM resources
+    /// before dropping the guard. Retain the fixed backend's counter rules.
+    fn begin_with_segments<
+        'a,
+        const N: usize,
+        const R: usize,
+        const W: usize,
+        G: SegmentGuard<Self::Cell>,
+    >(
+        store: &'a Self::Store<N>,
+        scratch: &'a mut Self::Scratch<R, W>,
+        guard: G,
+    ) -> Result<Self::SegmentTx<'a, N, R, W, G>, Fault>;
+}
+
+/// Poisoning stops the operation. It is never a retryable conflict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BeginError {
+    Poisoned,
+    Fault(Fault),
+}
+
+/// Owner-side SPI for ordinary attempts. The owner validates store identity
+/// before converting handles to store-local slot numbers. It must hide both
+/// physical cells and the fixed backend store from untrusted clients.
+pub trait SegmentedStore {
+    type Backend: SegmentedBackend;
+    type Tx<'a, const R: usize, const W: usize>: Attempt
+    where
+        Self: 'a;
+
+    /// Includes exactly one nonblocking shared table acquisition. Busy
+    /// means a begin conflict, consuming one attempt. A successful borrow
+    /// exposes only published segments and stays pinned through cleanup.
+    fn begin<'a, const R: usize, const W: usize>(
+        &'a self,
+        scratch: &'a mut <Self::Backend as Backend>::Scratch<R, W>,
+    ) -> Result<Self::Tx<'a, R, W>, BeginError>;
+}

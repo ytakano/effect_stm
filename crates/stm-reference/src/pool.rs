@@ -5,6 +5,8 @@ use stm_ir::{Expression, Instruction, Level, PoolOperation, PoolPolicy, PoolStep
 use stm_spi::Fault;
 
 pub(super) struct Frame<'a> {
+    pub initial_free: &'a mut Option<u32>,
+    pub shortage: &'a mut Option<u32>,
     pub base: usize,
     pub worker: usize,
     pub policy: PoolPolicy,
@@ -32,8 +34,18 @@ impl Frame<'_> {
     ) -> Result<(), Fault> {
         let first_link = 1 + self.cells;
         let stride = u128::from(first_link) + u128::from(self.links);
-        let first = self.base as u128 + 2;
-        let management = first + stride * u128::from(self.len);
+        let dynamic = match self.program.arguments()[block.argument] {
+            stm_ir::Argument::SegmentedPool(_, l, ..) => Some(l),
+            _ => None,
+        };
+        let mut accessible = self.len;
+        let mut free = 0;
+        let first = self.base as u128 + if dynamic.is_some() { 13 } else { 2 };
+        let management = if dynamic.is_some() {
+            self.base as u128 + 2
+        } else {
+            first + stride * u128::from(self.len)
+        };
         let at = |n: u128| usize::try_from(n).map_err(|_| Fault::OutOfBounds);
         let field = |id: u32, offset: u32| {
             let index = id.checked_sub(1).ok_or(Fault::InvalidRef)?;
@@ -188,6 +200,43 @@ impl Frame<'_> {
                         }
                     }
                 }
+                ReadPublished => {
+                    let k = store.read(self.base + 4)?;
+                    let n = u64::from(k) * u64::from(dynamic.unwrap());
+                    if n > u64::from(self.len) {
+                        return Err(Fault::InvalidRef);
+                    }
+                    accessible = n as u32;
+                }
+                ReadFreeCount => {
+                    free = store.read(self.base + 3)?;
+                    if self.initial_free.is_none() {
+                        *self.initial_free = Some(free);
+                    }
+                }
+                CheckFreeCount => {
+                    if free > accessible
+                        || (free == 0) != (head == 0)
+                        || (!allocating && free == accessible)
+                    {
+                        return Err(Fault::InvalidRef);
+                    }
+                    if allocating && free == 0 {
+                        *self.shortage = Some(
+                            u32::try_from(u64::from(self.initial_free.unwrap()) + 1)
+                                .map_err(|_| Fault::Arithmetic)?,
+                        );
+                        return Err(Fault::WouldBlock);
+                    }
+                }
+                WriteFreeCount => {
+                    let n = if allocating {
+                        free.checked_sub(1)
+                    } else {
+                        free.checked_add(1)
+                    };
+                    store.write(self.base + 3, n.ok_or(Fault::Arithmetic)?)?;
+                }
                 ReadHead => {
                     let slot = if allocating {
                         at(management)?
@@ -200,7 +249,7 @@ impl Frame<'_> {
                     if head == 0 {
                         return Err(Fault::WouldBlock);
                     }
-                    if head > self.len {
+                    if head > accessible {
                         return Err(Fault::InvalidRef);
                     }
                 }
@@ -213,7 +262,10 @@ impl Frame<'_> {
                 }
                 ReadNext => next = store.read(field(head, first_link)?)?,
                 CheckNext => {
-                    if !valid_link(head, next) {
+                    if next > accessible
+                        || !valid_link(head, next)
+                        || (dynamic.is_some() && (next == 0) != (free == 1))
+                    {
                         return Err(Fault::InvalidRef);
                     }
                 }
@@ -235,7 +287,7 @@ impl Frame<'_> {
                 } => {
                     code = self.operand(reference);
                     let id = code % radix;
-                    if !(nullable && code == 0) && (id == 0 || id > self.len || code < radix) {
+                    if !(nullable && code == 0) && (id == 0 || id > accessible || code < radix) {
                         return Err(Fault::InvalidRef);
                     }
                 }
@@ -246,7 +298,7 @@ impl Frame<'_> {
                 }
                 MarkFree => store.write(field(code % radix, 0)?, status - 1)?,
                 CheckHead => {
-                    if !valid_link(code % radix, head) {
+                    if head > accessible || !valid_link(code % radix, head) {
                         return Err(Fault::InvalidRef);
                     }
                 }

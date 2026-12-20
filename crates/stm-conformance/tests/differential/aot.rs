@@ -133,7 +133,7 @@ impl<const N: usize, const R: usize, const W: usize> Attempt for Tx<'_, N, R, W>
     }
 }
 
-fn fault(error: Error) -> Fault {
+pub(super) fn fault(error: Error) -> Fault {
     match error {
         Error::RetryLimit { last } => Fault::Conflict(last),
         Error::Aborted(code) => Fault::Aborted(code),

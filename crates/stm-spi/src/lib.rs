@@ -7,7 +7,9 @@
 compile_error!("EffectSTM requires 32-bit atomic operations");
 
 mod log;
+mod segmented;
 pub use log::{Entry, Log, Read, SharedRead};
+pub use segmented::{BeginError, SegmentGuard, SegmentedBackend, SegmentedStore};
 
 /// The stage at which an attempt encountered contention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

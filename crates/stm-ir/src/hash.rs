@@ -148,6 +148,10 @@ impl Fingerprint {
                 }
                 return;
             }
+            ReadPublished => 35,
+            ReadFreeCount => 36,
+            CheckFreeCount => 37,
+            WriteFreeCount => 38,
             ReadHead => 0,
             RequireCandidate => 1,
             ReadState => 2,
@@ -241,6 +245,21 @@ impl VerifiedProgram {
                 }
                 Argument::Cell => hash.byte(0),
                 Argument::Scalar => hash.byte(1),
+                Argument::SegmentedPool(s, l, d, record) => {
+                    hash.byte(8);
+                    hash.byte(0); // FreeList only.
+                    for n in [s, l, d] {
+                        for byte in n.to_le_bytes() {
+                            hash.byte(byte);
+                        }
+                    }
+                    if let Some(id) = record {
+                        hash.ty(Type::Struct(*id));
+                        hash.number(self.values().node_cells(*id).unwrap());
+                    } else {
+                        hash.ty(Type::U32);
+                    }
+                }
                 Argument::Pool(len, links) | Argument::TypedPool(len, links, _) => {
                     if let Some(id) = arg.node_id() {
                         hash.byte(7);

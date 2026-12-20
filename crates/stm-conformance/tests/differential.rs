@@ -9,6 +9,8 @@ mod diagnostics;
 mod extensions;
 #[path = "differential/model.rs"]
 mod model;
+#[path = "differential/segmented.rs"]
+mod segmented;
 include!("differential/fixtures.rs");
 
 use Request::*;
@@ -152,8 +154,19 @@ impl Definition {
         inputs: Vec<Input>,
         selection: impl Into<stm_compiler::Selection>,
     ) -> Self {
+        Self::for_policies(dsl, name, hash, k, inputs, &[selection.into()])
+    }
+
+    fn for_policies(
+        dsl: &'static str,
+        name: &'static str,
+        hash: u64,
+        k: u32,
+        inputs: Vec<Input>,
+        selections: &[stm_compiler::Selection],
+    ) -> Self {
         let invocation: syn::Macro = syn::parse_str(dsl).unwrap();
-        let module = stm_compiler::compile_for(invocation.tokens, selection).unwrap();
+        let (module, _) = stm_compiler::compile_variants(invocation.tokens, selections).unwrap();
         let transaction = module
             .transactions
             .iter()

@@ -5,12 +5,14 @@
 //! exclusive ownership by changing that snapshot to odd and serializes at
 //! publication of the next even sequence. Failed attempts own no resources.
 
+use crate::layout::{Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
     diagnostics::{Counts, Diagnostics},
 };
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Counters, Entry, Fault, Log, Read};
+use stm_spi::{SegmentGuard, SegmentedBackend};
 
 const MAX_SEQUENCE: u32 = u32::MAX - 1;
 
@@ -48,7 +50,8 @@ pub struct Scratch<const R: usize, const W: usize, D> {
     counts: D,
 }
 
-pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H, D> {
+pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H, D, L = ()> {
+    layout: L,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W, D>,
     snapshot: u32,
@@ -93,6 +96,44 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W, D>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
+        Tx::begin(store, scratch, ())
+    }
+}
+
+impl<H: Observer, D: Diagnostics> SegmentedBackend for Bounded<H, D> {
+    type Cell = AtomicU32;
+    fn init_cell(value: u32) -> AtomicU32 {
+        AtomicU32::new(value)
+    }
+    fn into_value(cell: AtomicU32) -> u32 {
+        cell.into_inner()
+    }
+
+    type SegmentTx<'a, const N: usize, const R: usize, const W: usize, G: SegmentGuard<AtomicU32>> =
+        Tx<'a, N, R, W, H, D, Segments<G>>;
+    fn begin_with_segments<
+        'a,
+        const N: usize,
+        const R: usize,
+        const W: usize,
+        G: SegmentGuard<AtomicU32>,
+    >(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W, D>,
+        guard: G,
+    ) -> Result<Self::SegmentTx<'a, N, R, W, G>, Fault> {
+        Tx::begin(store, scratch, Segments(guard))
+    }
+}
+
+impl<'a, const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<AtomicU32>>
+    Tx<'a, N, R, W, H, D, L>
+{
+    fn begin(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W, D>,
+        layout: L,
+    ) -> Result<Self, Fault> {
         // A forgotten SPI guard may have left entries for another store.
         scratch.log.reset();
         let snapshot = atomic::load::<H>(&store.seq);
@@ -100,6 +141,7 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
             return Err(Fault::Conflict(ConflictReason::Begin));
         }
         Ok(Tx {
+            layout,
             store,
             scratch,
             snapshot,
@@ -111,6 +153,7 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
 impl<const N: usize> Store<N> {
     fn revalidate<H: Observer>(
         &self,
+        layout: &impl Layout<AtomicU32>,
         reads: &[Entry<()>],
         counts: &mut impl Diagnostics,
     ) -> Result<u32, Fault> {
@@ -122,7 +165,8 @@ impl<const N: usize> Store<N> {
         }
         for read in reads {
             counts.scan();
-            if atomic::candidate::<H>(read.slot, &self.cells[read.slot]) != read.value {
+            if atomic::candidate::<H>(read.slot, layout.get(&self.cells, read.slot)?) != read.value
+            {
                 return Err(conflict);
             }
         }
@@ -149,8 +193,14 @@ impl<const N: usize> Store<N> {
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics>
-    Tx<'_, N, R, W, H, D>
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D: Diagnostics,
+    L: Layout<AtomicU32>,
+> Tx<'_, N, R, W, H, D, L>
 {
     fn commit_with_limit(self, limit: u32) -> Result<(), Fault> {
         let Scratch { log, counts } = &mut *self.scratch;
@@ -158,10 +208,15 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         if writes.is_empty() {
             return Ok(());
         }
+        let cell = self
+            .layout
+            .destinations::<W, _>(&self.store.cells, writes)?;
         let next = match self.store.try_acquire::<H>(self.snapshot, limit, counts)? {
             Some(next) => next,
             None => {
-                let snapshot = self.store.revalidate::<H>(log.reads(), counts)?;
+                let snapshot = self
+                    .store
+                    .revalidate::<H>(&self.layout, log.reads(), counts)?;
                 self.store
                     .try_acquire::<H>(snapshot, limit, counts)?
                     .ok_or(Fault::Conflict(ConflictReason::WriteLock))?
@@ -169,32 +224,40 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         };
         // Only write() populated this log, checking every slot against
         // this store. No fallible work remains while the sequence is odd.
-        for write in writes {
-            atomic::store::<H>(&self.store.cells[write.slot], write.value);
+        for (i, write) in writes.iter().enumerate() {
+            atomic::store::<H>(cell(i, write.slot), write.value);
         }
         atomic::store::<H>(&self.store.seq, next);
         Ok(())
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H, D> Drop for Tx<'_, N, R, W, H, D> {
+impl<const N: usize, const R: usize, const W: usize, H, D, L> Drop for Tx<'_, N, R, W, H, D, L> {
     fn drop(&mut self) {
         self.scratch.log.reset();
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics> Attempt
-    for Tx<'_, N, R, W, H, D>
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D: Diagnostics,
+    L: Layout<AtomicU32>,
+> Attempt for Tx<'_, N, R, W, H, D, L>
 {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
-        let cell = self.store.cells.get(slot).ok_or(Fault::OutOfBounds)?;
+        let cell = self.layout.get(&self.store.cells, slot)?;
         let Scratch { log, counts } = &mut *self.scratch;
         match log.read_with_scan(slot, || counts.scan())? {
             Read::Pending(value) => Ok(value),
             Read::Shared(observation) => {
                 let mut value = atomic::candidate::<H>(slot, cell);
                 if atomic::load::<H>(&self.store.seq) != self.snapshot {
-                    self.snapshot = self.store.revalidate::<H>(observation.reads(), counts)?;
+                    self.snapshot =
+                        self.store
+                            .revalidate::<H>(&self.layout, observation.reads(), counts)?;
                     // The first candidate may predate the new snapshot.
                     value = atomic::candidate::<H>(slot, cell);
                     if atomic::load::<H>(&self.store.seq) != self.snapshot {
@@ -207,9 +270,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
     }
 
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
-        if slot >= N {
-            return Err(Fault::OutOfBounds);
-        }
+        self.layout.get(&self.store.cells, slot)?;
         let Scratch { log, counts } = &mut *self.scratch;
         log.write_with_scan(slot, value, (), || counts.scan())
     }

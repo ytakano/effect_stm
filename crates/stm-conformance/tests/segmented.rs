@@ -1,0 +1,521 @@
+//! D2 and D3 on host-owned physical segments.
+#![forbid(unsafe_code)]
+#[path = "segmented/program.rs"]
+mod program;
+use program::grow;
+use stm::{
+    Error, Policy, PoolOwner,
+    SegmentedError::{PoolExhausted, Stm},
+    SegmentedReport,
+};
+use stm_backends::{GlobalLock, Norec, Tl2};
+use stm_host::{GrowthError, InitError, Manager, PoolStore};
+use stm_spi::{Attempt, Backend, SegmentedBackend};
+
+type Db<B> = PoolStore<B, 13, 2, 2, 1>;
+
+fn policy() -> Policy {
+    Policy::max_attempts(3).unwrap()
+}
+
+fn snapshot<O: PoolOwner>(db: &O, len: usize) -> Vec<u32> {
+    let mut scratch = O::Backend::scratch::<32, 0>();
+    let mut tx = db.begin(&mut scratch).unwrap();
+    let cells = (0..len).map(|i| tx.read(i).unwrap()).collect();
+    tx.commit().unwrap();
+    cells
+}
+
+// Only test fixtures may corrupt the low-level representation.
+fn inject<O: PoolOwner>(db: &O, slot: usize, value: u32) {
+    let mut scratch = O::Backend::scratch::<0, 1>();
+    let mut tx = db.begin(&mut scratch).unwrap();
+    tx.write(slot, value).unwrap();
+    tx.commit().unwrap();
+}
+
+fn once<T: std::fmt::Debug + PartialEq>(
+    report: SegmentedReport<T>,
+    expected: Result<T, stm::SegmentedError>,
+) {
+    assert_eq!(report.result, expected);
+    assert_eq!((report.attempts, report.conflicts), (1, 0));
+}
+
+fn exhaustion<B: SegmentedBackend>() {
+    let db = Db::<B>::try_new([0; 13], 1, u64::MAX).unwrap();
+    let mut cx = grow::Context::<B, 32, 32>::new();
+    let p = || db.pool();
+    let before = snapshot(&db, 19);
+    for cond in [false, true] {
+        once(
+            grow::condition::bind(&db, p(), cond)
+                .unwrap()
+                .run(&mut cx, policy()),
+            Err(Stm(Error::WouldBlock)),
+        );
+        assert_eq!(snapshot(&db, 19), before);
+    }
+    once(
+        grow::one::bind(&db, p(), 7).unwrap().run(&mut cx, policy()),
+        Ok(7),
+    );
+    let saved = snapshot(&db, 19);
+    assert_eq!(&saved[0..5], &[9, 0, 2, 1, 1]);
+    let shortage = PoolExhausted {
+        owner: db.owner_id(),
+        required: 2,
+    };
+    once(
+        grow::pair::bind(&db, p(), 8)
+            .unwrap()
+            .run(&mut cx, policy()),
+        Err(shortage),
+    );
+    assert_eq!(snapshot(&db, 19), saved);
+    once(
+        grow::free_first::bind(&db, p())
+            .unwrap()
+            .run(&mut cx, policy()),
+        Err(shortage),
+    );
+    assert_eq!(snapshot(&db, 19), saved);
+    for mode in [0, 1] {
+        once(
+            grow::invalid::bind(&db, p(), mode)
+                .unwrap()
+                .run(&mut cx, policy()),
+            Err(Stm(Error::InvalidRef)),
+        );
+        assert_eq!(snapshot(&db, 19), saved);
+    }
+    once(
+        grow::release_midway::bind(&db, p())
+            .unwrap()
+            .run(&mut cx, policy()),
+        Ok(0),
+    );
+    let full = snapshot(&db, 19);
+    assert_eq!(&full[0..5], &[18, 0, 0, 0, 1]);
+    once(
+        grow::one::bind(&db, p(), 1).unwrap().run(&mut cx, policy()),
+        Err(PoolExhausted {
+            owner: db.owner_id(),
+            required: 1,
+        }),
+    );
+    assert_eq!(snapshot(&db, 19), full);
+    let other = Db::<B>::try_new([0; 13], 0, u64::MAX).unwrap();
+    assert!(matches!(
+        grow::one::bind(&other, p(), 1),
+        Err(Error::ForeignStore)
+    ));
+    once(
+        grow::one::bind(&other, other.pool(), 1)
+            .unwrap()
+            .run(&mut cx, policy()),
+        Err(PoolExhausted {
+            owner: other.owner_id(),
+            required: 1,
+        }),
+    );
+}
+
+fn invalid_state<B: SegmentedBackend>() {
+    let db = Db::<B>::try_new([0; 13], 1, u64::MAX).unwrap();
+    let mut cx = grow::Context::<B, 32, 32>::new();
+    let clean = snapshot(&db, 19);
+    for (slot, value, reason) in [
+        (2, 3, Error::InvalidRef),  // Head in an unpublished segment.
+        (15, 3, Error::InvalidRef), // Next number in an unpublished segment.
+        (4, u32::MAX, Error::InvalidRef),
+        (3, 0, Error::InvalidRef),
+        (13, (u32::MAX >> 3) << 1, Error::GenerationExhausted),
+    ] {
+        inject(&db, slot, value);
+        let before = snapshot(&db, 19);
+        once(
+            grow::one::bind(&db, db.pool(), 3)
+                .unwrap()
+                .run(&mut cx, policy()),
+            Err(Stm(reason)),
+        );
+        assert_eq!(snapshot(&db, 19), before);
+        inject(&db, slot, clean[slot]);
+    }
+    inject(&db, 0, 11); // Generation one, number three, unpublished.
+    let before = snapshot(&db, 19);
+    once(
+        grow::invalid::bind(&db, db.pool(), 0)
+            .unwrap()
+            .run(&mut cx, policy()),
+        Err(Stm(Error::InvalidRef)),
+    );
+    assert_eq!(snapshot(&db, 19), before);
+    inject(&db, 0, 0);
+    once(
+        grow::one::bind(&db, db.pool(), 3)
+            .unwrap()
+            .run(&mut cx, policy()),
+        Ok(3),
+    );
+}
+
+fn typed<B: SegmentedBackend>() {
+    type Typed<B> = PoolStore<B, 14, 2, 1, 2, grow::Data>;
+    let db = Typed::<B>::try_new([0; 14], 2, u64::MAX).unwrap();
+    let other = Typed::<B>::try_new([0; 14], 1, u64::MAX).unwrap();
+    let input = grow::Data {
+        ok: true,
+        count: 0x1234_5678_9abc_def0,
+    };
+    assert!(matches!(db.tvar(1), Err(Error::OutOfBounds)));
+    assert!(matches!(db.array::<2>(0), Err(Error::OutOfBounds)));
+    assert!(matches!(db.array::<2>(usize::MAX), Err(Error::OutOfBounds)));
+    assert!(matches!(db.arena::<1, 1>(0), Err(Error::OutOfBounds)));
+    assert!(matches!(
+        grow::typed::bind(&db, db.pool(), input, other.tvar(0).unwrap()),
+        Err(Error::ForeignStore)
+    ));
+    let mut cx = grow::Context::<B, 32, 32>::new();
+    once(
+        grow::typed::bind(&db, db.pool(), input, db.tvar(0).unwrap())
+            .unwrap()
+            .run(&mut cx, policy()),
+        Ok(input),
+    );
+    let saved = snapshot(&db, 26);
+    assert_eq!(&saved[..6], &[1, 5, 0, 0, 0, 2]);
+    assert_eq!(
+        &saved[14..],
+        &[3, 1, 0x9abc_def0, 0x1234_5678, 0, 6, 3, 0, 0, 0, 0, 0]
+    );
+    once(
+        grow::stale_target::bind(&db, db.pool())
+            .unwrap()
+            .run(&mut cx, policy()),
+        Err(Stm(Error::InvalidRef)),
+    );
+    assert_eq!(snapshot(&db, 26), saved);
+    once(
+        grow::stale_target::bind(&db, db.pool())
+            .unwrap()
+            .run(&mut cx, policy()),
+        Err(Stm(Error::InvalidRef)),
+    );
+    assert_eq!(snapshot(&db, 26), saved);
+}
+
+#[test]
+fn host_backends_obey_the_same_dynamic_contract() {
+    fn check<B: SegmentedBackend>() {
+        exhaustion::<B>();
+        invalid_state::<B>();
+        typed::<B>();
+    }
+    check::<GlobalLock>();
+    check::<Tl2>();
+    check::<Norec>();
+}
+
+#[test]
+fn shape_budget_and_exact_log_boundaries() {
+    assert_eq!(
+        PoolStore::<Tl2, 12, 2, 1, 1>::try_new([0; 12], 1, u64::MAX).err(),
+        Some(InitError::InvalidShape)
+    );
+    assert_eq!(
+        PoolStore::<Tl2, 13, 2, { 1 << 30 }, 1>::try_new([0; 13], 1, u64::MAX).err(),
+        Some(InitError::InvalidShape)
+    );
+    assert_eq!(
+        Db::<Tl2>::try_new([0; 13], 3, u64::MAX).err(),
+        Some(InitError::InvalidShape)
+    );
+    let db = Db::<Tl2>::try_new([0; 13], 2, u64::MAX).unwrap();
+    let initial = snapshot(&db, 25);
+    let run = || grow::pair::bind(&db, db.pool(), 2).unwrap();
+    let mut small = grow::Context::<Tl2, 6, 10>::new();
+    once(run().run(&mut small, policy()), Err(Stm(Error::ReadFull)));
+    assert_eq!(snapshot(&db, 25), initial);
+    let mut narrow = grow::Context::<Tl2, 7, 9>::new();
+    once(run().run(&mut narrow, policy()), Err(Stm(Error::WriteFull)));
+    assert_eq!(snapshot(&db, 25), initial);
+    let mut exact = grow::Context::<Tl2, 7, 10>::new();
+    for budget in 0..grow::pair::K {
+        once(
+            run().run(&mut exact, policy().with_instruction_budget(budget)),
+            Err(Stm(Error::Budget)),
+        );
+        assert_eq!(snapshot(&db, 25), initial);
+    }
+    once(
+        run().run(&mut exact, policy().with_instruction_budget(grow::pair::K)),
+        Ok(3),
+    );
+    once(
+        run().run(
+            &mut exact,
+            policy().with_instruction_budget(grow::pair::K + 1),
+        ),
+        Ok(3),
+    );
+}
+
+#[test]
+fn budget_includes_the_table_and_only_initialized_segments() {
+    fn check<B: SegmentedBackend>() {
+        const S: usize = 2;
+        const L: usize = 2;
+        const C: usize = 1;
+        const D: usize = 1;
+        for k in [0, 1, S] {
+            let bytes = (size_of::<Db<B>>()
+                + S * size_of::<Vec<B::Cell>>()
+                + k * L * (1 + C + D) * size_of::<B::Cell>()) as u64;
+            let db = Db::<B>::try_new([0; 13], k, bytes).unwrap();
+            let cells = snapshot(&db, 13 + k * L * (1 + C + D));
+            let amount = |i: usize| u64::from(cells[i]) | (u64::from(cells[i + 1]) << 32);
+            assert_eq!(amount(7), bytes);
+            assert_eq!(amount(9), 0);
+            assert_eq!(amount(11), bytes);
+            assert_eq!(
+                Db::<B>::try_new([0; 13], k, bytes - 1).err(),
+                Some(InitError::Budget)
+            );
+        }
+    }
+    check::<GlobalLock>();
+    check::<Tl2>();
+    check::<Norec>();
+}
+
+#[test]
+fn shortage_reports_the_required_count_even_beyond_maximum_capacity() {
+    fn check<B: SegmentedBackend>() {
+        let db = PoolStore::<B, 13, 1, 1, 1>::try_new([0; 13], 1, u64::MAX).unwrap();
+        let saved = snapshot(&db, 16);
+        let mut cx = grow::Context::<B, 16, 16>::new();
+        let mut manager = Manager::new(policy()).unwrap();
+        for _ in 0..2 {
+            let user = grow::impossible::bind(&db, db.pool())
+                .unwrap()
+                .run(&mut cx, policy());
+            assert_eq!((user.attempts, user.conflicts), (1, 0));
+            let shortage = user.result.unwrap_err();
+            assert_eq!(
+                shortage,
+                PoolExhausted {
+                    owner: db.owner_id(),
+                    required: 2
+                }
+            );
+            let rejected = db.reserve(shortage, &mut manager);
+            assert_eq!(
+                (
+                    rejected.attempts,
+                    rejected.conflicts,
+                    rejected.result.unwrap_err()
+                ),
+                (0, 0, GrowthError::Capacity)
+            );
+            assert_eq!(snapshot(&db, 16), saved);
+        }
+    }
+    check::<GlobalLock>();
+    check::<Tl2>();
+    check::<Norec>();
+}
+
+stm::stm_module! {
+    pub mod existing {
+        pub transaction pop(p: SegmentedPool<2,2,1>) -> u32 {
+            let a=read(p.root);
+            let value=read(p[a].value);
+            write(p.root,read(p[a].link[0]));
+            free(p,a);
+            value
+        }
+        pub transaction push(p: SegmentedPool<2,2,1>, x:u32) -> u32 {
+            let a=alloc(p);
+            write(p[a].value,x);
+            write(p[a].link[0],read(p.root));
+            write(p.root,a);
+            x
+        }
+    }
+}
+
+fn resubmit<B: SegmentedBackend>(free_before_reservation: bool) {
+    let db = Db::<B>::try_new([0; 13], 1, u64::MAX).unwrap();
+    let mut user = grow::Context::<B, 32, 32>::new();
+    let mut manager = Manager::new(policy()).unwrap();
+    let mut other = existing::Context::<B, 32, 32>::new();
+    for cond in [true, false] {
+        let error = grow::condition::bind(&db, db.pool(), cond)
+            .unwrap()
+            .run(&mut user, policy())
+            .result
+            .unwrap_err();
+        assert_eq!(error, Stm(Error::WouldBlock));
+        let rejected = db.reserve(error, &mut manager);
+        assert_eq!(
+            (
+                rejected.result.unwrap_err(),
+                rejected.attempts,
+                rejected.conflicts
+            ),
+            (GrowthError::NotShortage, 0, 0)
+        );
+    }
+    once(
+        grow::one::bind(&db, db.pool(), 7)
+            .unwrap()
+            .run(&mut user, policy()),
+        Ok(7),
+    );
+    let pair = || grow::pair::bind(&db, db.pool(), 41).unwrap();
+    let saved = snapshot(&db, 19);
+    let first = pair().run(&mut user, policy());
+    let shortage = first.result.unwrap_err();
+    assert_eq!((first.attempts, first.conflicts), (1, 0));
+    assert_eq!(
+        shortage,
+        PoolExhausted {
+            owner: db.owner_id(),
+            required: 2
+        }
+    );
+    assert_eq!(snapshot(&db, 19), saved);
+    let pop = || existing::pop::bind(&db, db.pool()).unwrap();
+    if free_before_reservation {
+        once(pop().run(&mut other, policy()), Ok(7));
+    }
+    let request = db.reserve(shortage, &mut manager);
+    assert_eq!((request.attempts, request.conflicts), (1, 0));
+    let right = request.result.unwrap();
+    if free_before_reservation {
+        assert!(right.is_none());
+        let state = snapshot(&db, 19);
+        assert_eq!(&state[2..7], &[1, 2, 1, 0, 0]);
+    } else {
+        let right = right.unwrap();
+        // Existing operations remain possible for the whole reservation.
+        // Exercise both sides of preparation on a different worker.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    once(pop().run(&mut other, policy()), Ok(7));
+                    assert!(
+                        db.reserve(shortage, &mut Manager::new(policy()).unwrap())
+                            .result
+                            .unwrap()
+                            .is_none()
+                    );
+                    once(
+                        existing::push::bind(&db, db.pool(), 8)
+                            .unwrap()
+                            .run(&mut other, policy()),
+                        Ok(8),
+                    );
+                })
+                .join()
+                .unwrap()
+        });
+        let prepared = right.prepare(&mut manager).unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    once(pop().run(&mut other, policy()), Ok(8));
+                })
+                .join()
+                .unwrap()
+        });
+        let pending = snapshot(&db, 19);
+        assert_eq!(&pending[2..7], &[1, 2, 1, 2, 1]);
+        let done = prepared.publish(&mut manager);
+        done.result.unwrap();
+        assert_eq!((done.attempts, done.conflicts), (1, 0));
+        let state = snapshot(&db, 25);
+        assert_eq!(&state[2..7], &[3, 4, 2, 0, 1]);
+        assert_eq!([state[21], state[24], state[15], state[18]], [4, 1, 2, 0]);
+    }
+    // Exactly one independent resubmission and no implicit further growth.
+    once(pair().run(&mut user, policy()), Ok(42));
+    let len = if free_before_reservation { 19 } else { 25 };
+    let done = snapshot(&db, len);
+    assert_eq!(done[3], if free_before_reservation { 0 } else { 2 });
+    if !free_before_reservation {
+        for x in [9, 10] {
+            once(
+                existing::push::bind(&db, db.pool(), x)
+                    .unwrap()
+                    .run(&mut other, policy()),
+                Ok(x),
+            );
+        }
+        let full = snapshot(&db, 25);
+        let err = pair().run(&mut user, policy()).result.unwrap_err();
+        let reject = db.reserve(err, &mut manager);
+        assert_eq!(
+            (
+                reject.attempts,
+                reject.conflicts,
+                reject.result.unwrap_err()
+            ),
+            (1, 0, GrowthError::Capacity)
+        );
+        assert_eq!(snapshot(&db, 25), full);
+    }
+}
+
+#[test]
+fn check_the_new_free_head_and_bound_user_resubmission() {
+    for early in [true, false] {
+        resubmit::<GlobalLock>(early);
+        resubmit::<Tl2>(early);
+        resubmit::<Norec>(early);
+    }
+}
+
+#[test]
+fn two_bounded_expansions_from_zero_for_two_link_typed_nodes() {
+    fn check<B: SegmentedBackend>() {
+        let db = PoolStore::<B, 14, 2, 1, 2, grow::Data>::try_new([0; 14], 0, u64::MAX).unwrap();
+        let mut user = grow::Context::<B, 32, 32>::new();
+        let mut manager = Manager::new(policy()).unwrap();
+        let input = grow::Data {
+            ok: true,
+            count: 0x1234_5678_9abc_def0,
+        };
+        let call = || grow::typed::bind(&db, db.pool(), input, db.tvar(0).unwrap()).unwrap();
+        for n in 1..=2 {
+            let user_request = call().run(&mut user, policy());
+            let err = user_request.result.unwrap_err();
+            assert_eq!((user_request.attempts, user_request.conflicts), (1, 0));
+            assert_eq!(
+                err,
+                PoolExhausted {
+                    owner: db.owner_id(),
+                    required: n
+                }
+            );
+            let reservation = db.reserve(err, &mut manager).result.unwrap().unwrap();
+            let ready = reservation.prepare(&mut manager).unwrap();
+            ready.publish(&mut manager).result.unwrap();
+        }
+        let before = snapshot(&db, 26);
+        assert_eq!(&before[..8], &[0, 0, 0, 2, 2, 2, 0, 2]);
+        assert_eq!(&before[14..], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+        once(call().run(&mut user, policy()), Ok(input));
+        let after = snapshot(&db, 26);
+        assert_eq!(&after[..6], &[1, 6, 0, 0, 0, 2]);
+        assert_eq!(
+            &after[14..],
+            &[3, 0, 0, 0, 0, 0, 3, 1, 0x9abc_def0, 0x1234_5678, 0, 5]
+        );
+    }
+    check::<GlobalLock>();
+    check::<Tl2>();
+    check::<Norec>();
+}

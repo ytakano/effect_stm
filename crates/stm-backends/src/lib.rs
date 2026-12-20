@@ -29,6 +29,12 @@ mod dctl;
 mod diagnostics;
 #[cfg(feature = "global-try")]
 mod global;
+#[cfg(any(
+    feature = "global-try",
+    feature = "tl2-bounded",
+    feature = "norec-bounded"
+))]
+mod layout;
 #[cfg(feature = "multiverse-bounded")]
 mod multiverse;
 #[cfg(feature = "norec-bounded")]

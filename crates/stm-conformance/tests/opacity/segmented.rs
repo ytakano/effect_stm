@@ -1,0 +1,367 @@
+//! Finite SeqCst histories on real physical segments. Setup and recovery
+//! surround the two one-attempt requests, never their scheduled events.
+use super::{LIMIT, Schedule, drive};
+use crate::{
+    history::{self, Event},
+    observe::{Observed, Recorder},
+};
+use std::{
+    fs,
+    io::{BufWriter, Write},
+    path::Path,
+    sync::Mutex,
+};
+use stm::{ConflictReason, Error, Fault, Policy, PoolOwner, SegmentedError};
+use stm_backends::model::{Global, Norec, Step, Tl2};
+use stm_host::{GrowthError, Manager};
+use stm_spi::SegmentedBackend;
+#[path = "segmented/check.rs"]
+mod check;
+#[path = "segmented/instrument.rs"]
+mod instrument;
+#[path = "../seglist/model.rs"]
+mod model;
+#[path = "../seglist/run.rs"]
+mod run;
+use model::*;
+use run::{call, snapshot};
+
+#[derive(Debug, Clone, Copy)]
+enum Action {
+    User(Op),
+    Publish(bool),
+    Inspect,
+}
+use Action::*;
+#[derive(Debug, Clone, Copy)]
+enum Setup {
+    Pending,
+    Full,
+    One,
+    Empty,
+}
+use Setup::*;
+#[derive(Debug, Clone, Copy)]
+struct Case(&'static str, Setup, [Action; 2]);
+
+fn cases() -> [Case; 13] {
+    let update = |cancel| User(Op::Replace(record(30), record(70), cancel));
+    let push = User(Op::Push(record(60)));
+    [
+        Case("pair", Full, [update(false), User(Op::Sum(false))]),
+        Case("abort-reader", Full, [update(false), User(Op::Sum(true))]),
+        Case("abort-writer", Full, [update(true), User(Op::Sum(false))]),
+        Case(
+            "writers",
+            Full,
+            [
+                update(false),
+                User(Op::Replace(record(80), record(20), false)),
+            ],
+        ),
+        Case("pop-pop", Full, [User(Op::Pop), User(Op::Pop)]),
+        Case("push-push", One, [push, User(Op::Push(record(70)))]),
+        Case("sum-pop", Full, [User(Op::Sum(false)), User(Op::Pop)]),
+        Case("empty", Empty, [push, User(Op::Pop)]),
+        Case("inspect", Pending, [Publish(false), Inspect]),
+        Case("inspect-rollback", Pending, [Publish(true), Inspect]),
+        Case("pending-reuse", Pending, [User(Op::Pop), push]),
+        Case("publish", Pending, [Publish(false), push]),
+        Case("rollback", Pending, [Publish(true), push]),
+    ]
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResultRow {
+    result: Result<Value, SegmentedError>,
+    attempts: u32,
+    conflicts: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Run {
+    schedule: Schedule,
+    initial: Image,
+    final_store: Image,
+    results: [ResultRow; 2],
+    failure: Option<usize>,
+}
+
+// A trusted read-only SPI probe observes K and every cell in the new
+// segment, including value words that alloc would overwrite before use.
+fn inspect<B: SegmentedBackend>(db: &Db<B>) -> ResultRow {
+    use stm_spi::{Attempt, BeginError, SegmentedStore};
+    let mut scratch = B::scratch::<5, 0>();
+    let outcome = match db.begin(&mut scratch) {
+        Ok(mut tx) => {
+            let result = tx.read(4).and_then(|k| {
+                if k == 2 {
+                    for slot in 17..21 {
+                        tx.read(slot)?;
+                    }
+                }
+                Ok(Value::Word(k))
+            });
+            match result {
+                Ok(v) => tx.commit().map(|_| v),
+                Err(f) => {
+                    tx.abort();
+                    Err(f)
+                }
+            }
+        }
+        Err(BeginError::Fault(f)) => Err(f),
+        Err(BeginError::Poisoned) => panic!("poisoned test table"),
+    };
+    let r = Policy::max_attempts(1)
+        .unwrap()
+        .start()
+        .finish(outcome)
+        .break_value()
+        .unwrap();
+    ResultRow {
+        result: r.result.map_err(SegmentedError::Stm),
+        attempts: r.attempts,
+        conflicts: r.conflicts,
+    }
+}
+
+fn run<B: SegmentedBackend>(case: Case, prefix: &str, branches: Option<&mut Vec<String>>) -> Run {
+    let mut state = State::new::<Observed<B>>();
+    let db = Db::<Observed<B>>::try_new([0; 13], 1, state.budget).unwrap();
+    let mut setup = Context::new();
+    let policy = Policy::max_attempts(1).unwrap();
+    let mut manager = Manager::new(policy).unwrap();
+    let first = Op::Push(record(40));
+    assert_eq!(
+        call(&db, &mut setup, first, policy).result,
+        state.apply(first, db.owner_id())
+    );
+    let next = Op::Push(record(60));
+    let shortage = call(&db, &mut setup, next, policy).result.unwrap_err();
+    assert_eq!(Err(shortage), state.apply(next, db.owner_id()));
+    let ready = db
+        .reserve(shortage, &mut manager)
+        .result
+        .unwrap()
+        .unwrap()
+        .prepare(&mut manager)
+        .unwrap();
+    state.reserve();
+    let pending = if matches!(case.1, Pending) {
+        Some(ready)
+    } else {
+        ready.publish(&mut manager).result.unwrap();
+        state.publish();
+        let action = match case.1 {
+            Full => Some(next),
+            Empty => Some(Op::Pop),
+            One => None,
+            Pending => unreachable!(),
+        };
+        if let Some(op) = action {
+            assert_eq!(
+                call(&db, &mut setup, op, policy).result,
+                state.apply(op, db.owner_id())
+            );
+        }
+        None
+    };
+    let initial = snapshot(&db);
+    assert_eq!(initial, state.image());
+    let pending = Mutex::new(pending);
+    let management = Mutex::new(manager);
+    let contexts = [0, 1].map(|_| Mutex::new(Context::new()));
+    let (schedule, results) = drive(prefix, branches, &|id| {
+        let action = case.2[id];
+        instrument::request(matches!(action, Publish(true)), || match action {
+            User(op) => {
+                let r = call(&db, &mut contexts[id].lock().unwrap(), op, policy);
+                let result = r.result.map_err(|e| match e {
+                    SegmentedError::PoolExhausted { owner, required } => {
+                        assert_eq!(owner, db.owner_id());
+                        SegmentedError::PoolExhausted { owner: 0, required }
+                    }
+                    _ => e,
+                });
+                ResultRow {
+                    result,
+                    attempts: r.attempts,
+                    conflicts: r.conflicts,
+                }
+            }
+            Inspect => inspect(&db),
+            Publish(_) => {
+                let mut slot = pending.lock().unwrap();
+                let r = slot
+                    .take()
+                    .unwrap()
+                    .publish(&mut management.lock().unwrap());
+                let result = r.result.map(|_| Value::Word(0)).map_err(|failure| {
+                    *slot = Some(failure.prepared);
+                    let GrowthError::Stm(error) = failure.error else {
+                        panic!("unexpected {:?}", failure.error)
+                    };
+                    SegmentedError::Stm(error)
+                });
+                ResultRow {
+                    result,
+                    attempts: r.attempts,
+                    conflicts: r.conflicts,
+                }
+            }
+        })
+    });
+    let mut manager = management.into_inner().unwrap();
+    let final_store = snapshot(&db);
+    let mut outcome = Run {
+        schedule,
+        initial,
+        final_store,
+        results,
+        failure: None,
+    };
+    let mut state = match check::validate(case, &state, &outcome) {
+        Ok(state) => state,
+        Err(n) => {
+            outcome.failure = Some(n);
+            return outcome;
+        }
+    };
+    // Reuse the same worker contexts and the actual publishing scratch.
+    for cx in contexts {
+        let op = Op::Sum(false);
+        let r = call(&db, &mut cx.into_inner().unwrap(), op, policy);
+        assert_eq!(
+            (r.result, r.attempts, r.conflicts),
+            (state.apply(op, db.owner_id()), 1, 0)
+        );
+        assert_eq!(snapshot(&db), state.image());
+    }
+    let right = pending.into_inner().unwrap();
+    assert_eq!(right.is_some(), state.reserved);
+    if let Some(ready) = right {
+        let r = ready.publish(&mut manager);
+        assert_eq!((r.attempts, r.conflicts), (1, 0));
+        r.result.unwrap();
+        state.publish();
+        let recovered = snapshot(&db);
+        assert_eq!(recovered, state.image());
+        assert!(covers(&recovered));
+    }
+
+    outcome
+}
+
+fn count_inspect(observed: &mut [usize; 2], result: &ResultRow) {
+    if let Ok(Value::Word(k @ 1..=2)) = result.result {
+        observed[k as usize - 1] += 1;
+    }
+}
+
+fn exhaust<B: SegmentedBackend>() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/stm-segmented-opacity");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{}.txt", B::ID));
+    let mut log = BufWriter::new(fs::File::create(&file).unwrap());
+    writeln!(log,"# {} SeqCst workers=2 slots=21 attempts=1 retries=0 max_preemptions={LIMIT} forced_switches_excluded=true",B::ID).unwrap();
+    let mut total = 0;
+    let mut shortest = None;
+    for case in cases() {
+        let mut queue = vec![String::new()];
+        let mut counts = [0; LIMIT + 1];
+        let mut prefixes = 0;
+        let mut max = [0; 2];
+        let mut wins = [0; 2];
+        let mut conflicts = [0; 2];
+        let mut late_conflicts = [0; 2];
+        let mut observed = [0; 2];
+        while let Some(prefix) = queue.pop() {
+            let r = run::<B>(case, &prefix, Some(&mut queue));
+            if prefixes == 0 {
+                writeln!(log, "# {case:?} initial={:?}", r.initial).unwrap();
+            }
+            let choices = &r.schedule.choices;
+            let trace = &r.schedule.trace;
+            prefixes += trace.len();
+            writeln!(log, "{} {choices}", case.0).unwrap();
+            if let Some(n) = r.failure
+                && shortest.is_none_or(|old| n < old)
+            {
+                shortest = Some(n);
+                let events = &trace[..trace.len().min(n)];
+                fs::write(file.with_extension("failure.txt"),format!("{} {choices}\nprefix={n} initial={:?} final={:?} reports={:?}\n{events:#?}",case.0,r.initial,r.final_store,r.results)).unwrap();
+            }
+            for id in 0..2 {
+                let count = trace
+                    .iter()
+                    .filter(|(worker, e)| {
+                        *worker == id && matches!(e, Event::Read(_) | Event::Write(..))
+                    })
+                    .count();
+                max[id] = max[id].max(count);
+                wins[id] += usize::from(r.results[id].result.is_ok());
+                conflicts[id] += r.results[id].conflicts as usize;
+                if r.results[id].conflicts != 0 && trace.contains(&(id, Event::Wrote(Ok(())))) {
+                    late_conflicts[id] += 1;
+                }
+                if matches!(case.2[id], Inspect) {
+                    count_inspect(&mut observed, &r.results[id]);
+                }
+            }
+            let count = &mut counts[r.schedule.switches];
+            if *count == 0 {
+                assert_eq!(run::<B>(case, choices, None), r)
+            }
+            *count += 1;
+        }
+        assert!(counts.iter().all(|&n| n != 0));
+        if case.0 == "writers" && B::ID != <Global<Recorder> as stm::Backend>::ID {
+            assert!(late_conflicts.iter().all(|&n| n > 0));
+        }
+        if case.0 == "inspect" {
+            assert!(observed.iter().all(|&n| n > 0))
+        }
+        if case.0 == "inspect-rollback" {
+            assert!(observed[0] > 0 && observed[1] == 0)
+        }
+        let completed = counts.iter().sum::<usize>();
+        total += completed;
+        writeln!(log,"# {} completed={completed} by_preemptions={counts:?} prefixes={prefixes} max_ops={max:?} commits={wins:?} conflicts={conflicts:?} after_write={late_conflicts:?} inspect_k={observed:?}",case.0).unwrap();
+        log.flush().unwrap();
+    }
+    writeln!(
+        log,
+        "# completed={total} cutoff=0 shortest_failure={shortest:?}"
+    )
+    .unwrap();
+    log.flush().unwrap();
+    assert_eq!(shortest, None, "see {}", file.display());
+}
+
+fn replay<B: SegmentedBackend>() {
+    let selection = std::env::var("STM_REPLAY").unwrap();
+    let (name, choices) = selection.trim().split_once(' ').unwrap();
+    let case = cases().into_iter().find(|case| case.0 == name).unwrap();
+    let r = run::<B>(case, choices, None);
+    eprintln!("{r:#?}");
+    assert_eq!(r.schedule.choices, choices);
+    assert_eq!(r.failure, None);
+}
+
+macro_rules! suite {
+    ($b:ident,$test:ident,$replay:ident) => {
+        #[test]
+        fn $test() {
+            exhaust::<$b<Recorder>>()
+        }
+        #[test]
+        #[ignore = "manual replay of STM_REPLAY from target/stm-segmented-opacity"]
+        fn $replay() {
+            replay::<$b<Recorder>>()
+        }
+    };
+}
+suite!(Global, exhaustive_segmented_global, replay_segmented_global);
+suite!(Tl2, exhaustive_segmented_tl2, replay_segmented_tl2);
+suite!(Norec, exhaustive_segmented_norec, replay_segmented_norec);

@@ -6,12 +6,14 @@
 use core::ops::ControlFlow;
 
 mod pool;
+pub mod segmented;
 #[doc(hidden)]
 pub use pool::PoolKind;
 pub use pool::{
     Bitmap, FreeList, HierarchicalBitmap, Pool, PoolPolicy, Reservation, TypedArena, TypedPool,
     WorkerFreeList,
 };
+pub use segmented::{PoolOwner, SegmentedError, SegmentedPool, SegmentedReport};
 
 pub use stm_spi::{self as spi, Attempt, Backend, ConflictReason, Counters, Fault};
 

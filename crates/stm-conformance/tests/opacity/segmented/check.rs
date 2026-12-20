@@ -1,0 +1,313 @@
+//! Check physical accessibility independently of the logical prefix oracle.
+//! The logical image pads unallocated slots with zeros. Those slots are
+//! inaccessible until publication, except to the exclusive publisher.
+use super::*;
+use Event::*;
+
+fn table(case: Case, initial: Image, trace: &[(usize, Event)]) -> Option<usize> {
+    let mut held = [false; 2];
+    let mut released = [None; 2];
+    let mut reading_k = [false; 2];
+    let mut inspected = [0; 2];
+    let mut published = initial[4] as usize;
+    let exclusive = case.2.map(|action| matches!(action, Publish(_)));
+    for (index, &(id, e)) in trace.iter().enumerate() {
+        if id > 1 {
+            return Some(index + 1);
+        }
+        let blocked = held[1 - id] && (exclusive[id] || exclusive[1 - id]);
+        if matches!(case.2[id], Inspect) {
+            let slots: &[usize] = if published == 1 {
+                &[4]
+            } else {
+                &[4, 17, 18, 19, 20]
+            };
+            match e {
+                Read(slot) if slots.get(inspected[id]) == Some(&slot) => inspected[id] += 1,
+                Read(_) | Write(..) => return Some(index + 1),
+                Commit if inspected[id] != slots.len() => return Some(index + 1),
+                _ => {}
+            }
+        }
+        let valid = match e {
+            Begin => !held[id],
+            TableAcquired => {
+                let available = !held[id] && released[id].is_none() && !blocked;
+                held[id] = true;
+                available
+            }
+            TableReleased(success) => {
+                let ok = held[id];
+                held[id] = false;
+                released[id] = Some(success);
+                if exclusive[id] && success {
+                    published += 1
+                }
+                ok
+            }
+            Began(Err(Fault::Conflict(ConflictReason::Begin))) if released[id].is_none() => blocked,
+            Began(Err(_)) | Committed(_) | Aborted => {
+                released[id] == Some(e == Committed(Ok(()))) && !held[id]
+            }
+            Read(4) => {
+                reading_k[id] = true;
+                held[id]
+            }
+            ReadOut(result) if reading_k[id] => {
+                reading_k[id] = false;
+                held[id] && result.ok().is_none_or(|k| k as usize == published)
+            }
+            Read(slot) | Write(slot, _) | Atomic(Step::Candidate(slot, _)) => {
+                let n = published + usize::from(exclusive[id]);
+                held[id] && slot < 13 + 4 * n
+            }
+            _ => held[id],
+        };
+        if !valid {
+            return Some(index + 1);
+        }
+    }
+    None
+}
+
+fn apply(state: &mut State, action: Action) -> Result<Value, SegmentedError> {
+    match action {
+        User(op) => state.apply(op, 0),
+        Inspect => Ok(Value::Word(state.k as u32)),
+        Publish(false) => {
+            state.publish();
+            Ok(Value::Word(0))
+        }
+        Publish(true) => Err(SegmentedError::Stm(Error::RetryLimit {
+            last: ConflictReason::Validation,
+        })),
+    }
+}
+
+fn reports(case: Case, state: &State, r: &Run, first: usize) -> Option<State> {
+    let mut state = state.clone();
+    for id in [first, 1 - first] {
+        let mut failure = None;
+        let mut success = false;
+        let mut count = 0;
+        for &(worker, event) in &r.schedule.trace {
+            if worker != id {
+                continue;
+            }
+            match event {
+                Read(_) | Write(..) => count += 1,
+                Began(Err(f)) | ReadOut(Err(f)) | Wrote(Err(f)) | Committed(Err(f)) => {
+                    failure = Some(f)
+                }
+                Committed(Ok(())) => success = true,
+                _ => {}
+            }
+        }
+        let bound = match case.2[id] {
+            User(Op::Push(_)) => seglist::push::K,
+            User(Op::Pop) => seglist::pop::K,
+            User(Op::Replace(..)) => seglist::replace_pair::K,
+            User(Op::Sum(_)) => seglist::sum::K,
+            Publish(_) => 20,
+            Inspect => 5,
+        };
+        let expected = match failure {
+            Some(Fault::Conflict(last)) => Err(SegmentedError::Stm(Error::RetryLimit { last })),
+            None => apply(&mut state, case.2[id]),
+            _ => return None,
+        };
+        let result = &r.results[id];
+        if count > bound
+            || result.attempts != 1
+            || result.conflicts != u32::from(failure.is_some())
+            || expected != result.result
+            || success != expected.is_ok()
+        {
+            return None;
+        }
+    }
+    (state.image() == r.final_store).then_some(state)
+}
+
+pub(super) fn validate(case: Case, state: &State, r: &Run) -> Result<State, usize> {
+    // A successful transition must match a whole abstract operation,
+    // including free-list links, counters, budget and both record fields.
+    // With two attempts its predecessor is initial or the other commit.
+    let transitions = [0, 1].map(|id| {
+        [false, true].map(|after_other| {
+            let mut s = state.clone();
+            if after_other {
+                apply(&mut s, case.2[1 - id]).ok()?;
+            }
+            let from = s.image();
+            apply(&mut s, case.2[id]).ok()?;
+            Some((from, s.image()))
+        })
+    });
+    let legal = |id: usize, old: &Image, new: &Image| {
+        transitions[id]
+            .iter()
+            .flatten()
+            .any(|(from, to)| from == old && to == new)
+    };
+    let trace = &r.schedule.trace;
+    let physical = table(case, r.initial, trace);
+    let logical = history::failure_with(r.initial, trace, Some(r.final_store), legal);
+    if let Some(n) = physical.into_iter().chain(logical).min() {
+        return Err(n);
+    }
+    if covers(&r.final_store) {
+        for first in 0..2 {
+            if history::ordered_with(r.initial, trace, r.final_store, first, legal)
+                && let Some(final_state) = reports(case, state, r, first)
+            {
+                return Ok(final_state);
+            }
+        }
+    }
+    Err(trace.len() + 2)
+}
+
+#[test]
+fn reject_unpublished_and_mixed_observations_at_the_first_bad_prefix() {
+    let first = cases().into_iter().find(|c| c.0 == "abort-reader").unwrap();
+    let mut r = run::<Global<Recorder>>(first, "", None);
+    let mut state = State::new::<Observed<Global<Recorder>>>();
+    state.apply(Op::Push(record(40)), 0).unwrap();
+    state.reserve();
+    state.publish();
+    state.apply(Op::Push(record(60)), 0).unwrap();
+    assert_eq!(validate(first, &state, &r).err(), None);
+
+    // This reader aborts, but cannot return one stale field or a broken link.
+    for (slot, bad) in [(14, 40), (19, 60), (20, 6)] {
+        let trace = &mut r.schedule.trace;
+        let at = trace.iter().position(|&e| e == (1, Read(slot))).unwrap();
+        let index = at
+            + trace[at..]
+                .iter()
+                .position(|(_, e)| matches!(e, ReadOut(_)))
+                .unwrap();
+        let saved = std::mem::replace(&mut trace[index].1, ReadOut(Ok(bad)));
+        assert_eq!(validate(first, &state, &r).err(), Some(index + 1));
+        r.schedule.trace[index].1 = saved;
+    }
+    // A field omitted by the writer is invalid even before the first reader.
+    let trace = &mut r.schedule.trace;
+    let i = trace.iter().position(|&e| e == (0, Write(14, 70))).unwrap();
+    trace[i].1 = Write(14, 40);
+    let commit = trace
+        .iter()
+        .position(|&e| e == (0, Committed(Ok(()))))
+        .unwrap();
+    assert_eq!(validate(first, &state, &r).err(), Some(commit + 1));
+
+    let rollback = cases()
+        .into_iter()
+        .find(|c| c.0 == "inspect-rollback")
+        .unwrap();
+    let r = run::<Global<Recorder>>(rollback, "", None);
+    let trace = &r.schedule.trace;
+    let at = trace.iter().position(|&e| e == (1, Began(Ok(())))).unwrap();
+    let mut prefix = trace[..=at].to_vec();
+    prefix.push((1, Read(17)));
+    assert_eq!(table(rollback, r.initial, &prefix), Some(prefix.len()));
+    let overlap = [
+        (0, Begin),
+        (0, TableAcquired),
+        (1, Begin),
+        (1, TableAcquired),
+    ];
+    assert_eq!(table(rollback, r.initial, &overlap), Some(4));
+}
+
+#[test]
+fn ordinary_attempt_cannot_access_a_rolled_back_segment() {
+    // Use the ordinary push, so the inspector's expected read sequence
+    // cannot independently reject an otherwise accessible slot.
+    let case = cases().into_iter().find(|c| c.0 == "rollback").unwrap();
+    let r = run::<Global<Recorder>>(case, "", None);
+    let trace = &r.schedule.trace;
+    let at = trace.iter().position(|&e| e == (1, Began(Ok(())))).unwrap();
+    let mut prefix = trace[..=at].to_vec();
+    assert!(prefix.contains(&(0, TableReleased(false))));
+    assert!(prefix.contains(&(
+        0,
+        Committed(Err(Fault::Conflict(ConflictReason::Validation)))
+    )));
+    assert_eq!(table(case, r.initial, &prefix), None);
+
+    for (slot, allowed) in [(16, true), (17, false)] {
+        for event in [Read(slot), Write(slot, 0), Atomic(Step::Candidate(slot, 0))] {
+            prefix.push((1, event));
+            let expected = (!allowed).then_some(prefix.len());
+            assert_eq!(table(case, r.initial, &prefix), expected, "{event:?}");
+            prefix.pop();
+        }
+    }
+}
+
+#[test]
+fn reject_uninitialized_value_after_publication() {
+    let case = cases().into_iter().find(|c| c.0 == "inspect").unwrap();
+    let mut r = run::<Global<Recorder>>(case, "", None);
+    let mut state = State::new::<Observed<Global<Recorder>>>();
+    state.apply(Op::Push(record(40)), 0).unwrap();
+    state.reserve();
+    let trace = &mut r.schedule.trace;
+    let at = trace.iter().position(|&e| e == (1, Read(18))).unwrap();
+    let index = at
+        + trace[at..]
+            .iter()
+            .position(|(_, e)| matches!(e, ReadOut(_)))
+            .unwrap();
+    trace[index].1 = ReadOut(Ok(1));
+    assert_eq!(validate(case, &state, &r).err(), Some(index + 1));
+}
+
+#[test]
+fn reject_duplicate_table_acquisition_or_missing_inspection() {
+    let case = cases().into_iter().find(|c| c.0 == "inspect").unwrap();
+    let mut r = run::<Global<Recorder>>(case, "", None);
+    let mut state = State::new::<Observed<Global<Recorder>>>();
+    state.apply(Op::Push(record(40)), 0).unwrap();
+    state.reserve();
+    validate(case, &state, &r).unwrap();
+
+    let trace = &mut r.schedule.trace;
+    let i = trace.iter().position(|&e| e == (1, TableAcquired)).unwrap() + 1;
+    trace.splice(i..i, [(1, TableReleased(false)), (1, TableAcquired)]);
+    assert_eq!(table(case, r.initial, trace), Some(i + 2));
+    assert_eq!(history::failure(r.initial, trace, None), Some(i + 2));
+    assert_eq!(validate(case, &state, &r).unwrap_err(), i + 2);
+    let trace = &mut r.schedule.trace;
+    trace.drain(i..i + 2);
+
+    let at = trace.iter().position(|&e| e == (1, Read(19))).unwrap();
+    let n = trace[at..]
+        .iter()
+        .position(|(_, e)| matches!(e, ReadOut(_)))
+        .unwrap();
+    trace.drain(at..=at + n);
+    assert_eq!(trace[at], (1, Read(20)));
+    assert_eq!(validate(case, &state, &r).unwrap_err(), at + 1);
+}
+
+#[test]
+fn malformed_published_count_is_reported_without_indexing_the_histogram() {
+    let case = cases().into_iter().find(|c| c.0 == "inspect").unwrap();
+    let mut r = run::<Global<Recorder>>(case, "", None);
+    let mut state = State::new::<Observed<Global<Recorder>>>();
+    state.apply(Op::Push(record(40)), 0).unwrap();
+    state.reserve();
+    let mut observed = [0; 2];
+    for k in [0, 3, u32::MAX] {
+        r.results[1].result = Ok(Value::Word(k));
+        assert_eq!(
+            validate(case, &state, &r).unwrap_err(),
+            r.schedule.trace.len() + 2
+        );
+        count_inspect(&mut observed, &r.results[1]);
+    }
+    assert_eq!(observed, [0, 0]);
+}
