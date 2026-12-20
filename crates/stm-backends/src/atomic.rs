@@ -12,9 +12,14 @@ pub enum Step {
         feature = "tl2-bounded",
         feature = "norec-bounded",
         feature = "dctl-bounded",
-        feature = "dcotl-bounded"
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded"
     ))]
     Load(u32),
+    #[cfg(feature = "2plsf-bounded")]
+    FetchOr(u32),
+    #[cfg(feature = "2plsf-bounded")]
+    FetchAnd(u32),
     Store(u32),
     Cas(Result<u32, u32>),
 }
@@ -44,7 +49,8 @@ pub fn candidate<H: Observer>(slot: usize, cell: &AtomicU32) -> u32 {
     feature = "tl2-bounded",
     feature = "norec-bounded",
     feature = "dctl-bounded",
-    feature = "dcotl-bounded"
+    feature = "dcotl-bounded",
+    feature = "2plsf-bounded"
 ))]
 #[inline]
 pub fn load<H: Observer>(word: &AtomicU32) -> u32 {
@@ -106,4 +112,19 @@ impl Writer<'_> {
         ));
         result
     }
+}
+
+// The old masks are unused, allowing native single-instruction bit updates.
+#[cfg(feature = "2plsf-bounded")]
+#[inline]
+pub fn set_bit<H: Observer>(word: &AtomicU32, bit: u32) {
+    word.fetch_or(bit, SeqCst);
+    H::step(Step::FetchOr(bit));
+}
+
+#[cfg(feature = "2plsf-bounded")]
+#[inline]
+pub fn clear_bit<H: Observer>(word: &AtomicU32, bit: u32) {
+    word.fetch_and(!bit, SeqCst);
+    H::step(Step::FetchAnd(!bit));
 }

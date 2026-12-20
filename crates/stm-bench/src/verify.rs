@@ -443,6 +443,7 @@ mod tests {
         let norec = lookup("norec-bounded").unwrap();
         let dctl = lookup("dctl-bounded").unwrap();
         let dcotl = lookup("dcotl-bounded").unwrap();
+        let two_plsf = lookup("2plsf-bounded").unwrap();
         for reason in [
             "Begin",
             "Read",
@@ -478,6 +479,7 @@ mod tests {
                     (&norec, valid_norec),
                     (&dctl, valid_dctl),
                     (&dcotl, valid_dcotl),
+                    (&two_plsf, reason == "Begin" || valid_dctl),
                 ] {
                     assert_eq!(
                         check_conflicts(
@@ -503,6 +505,7 @@ mod tests {
         let norec = lookup("norec-bounded").unwrap();
         let dctl = lookup("dctl-bounded").unwrap();
         let dcotl = lookup("dcotl-bounded").unwrap();
+        let two_plsf = lookup("2plsf-bounded").unwrap();
         let global = lookup("global-try").unwrap();
         let mut worker = Worker {
             retry_limit: 1,
@@ -514,6 +517,9 @@ mod tests {
             (&dcotl, "WriteLock", false),
             (&dcotl, "Validation", false),
             (&dcotl, "Read", true),
+            (&two_plsf, "WriteLock", false),
+            (&two_plsf, "Begin", true),
+            (&two_plsf, "Read", true),
             (&tl2, "WriteLock", false),
             (&tl2, "ClockReservation", false),
             (&tl2, "Validation", false),

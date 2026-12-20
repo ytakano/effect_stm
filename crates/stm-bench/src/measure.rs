@@ -12,7 +12,7 @@ use std::{
     time::Instant,
 };
 use stm::{Backend, ConflictReason, Error, Policy, Report};
-use stm_backends::{Dcotl, Dctl, GlobalLock, Norec, Tl2};
+use stm_backends::{Dcotl, Dctl, GlobalLock, Norec, Tl2, TwoPlsf};
 use stm_workloads::bank;
 
 type Offsets = fn(usize) -> Option<(usize, Option<usize>)>;
@@ -97,6 +97,20 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 }
             },
             &[WriteLock, Validation],
+        ),
+        registration::<TwoPlsf>(
+            TwoPlsf::cell_offsets::<N>,
+            concat!(
+                "32 active slots, up to 4 admission CAS, 2 first-conflict priority CAS, ",
+                "1 lock attempt plus 4 polls, fresh priority on retry",
+            ),
+            |workload| match workload {
+                Workload::Read8 | Workload::PrivateInc => &[Begin],
+                Workload::HotInc | Workload::Transfer | Workload::Mixed => {
+                    &[Begin, Read, WriteLock]
+                }
+            },
+            &[WriteLock],
         ),
         registration::<Norec>(
             Norec::cell_offsets::<N>,
@@ -398,4 +412,5 @@ fn an_unreserved_store_preserves_the_measured_backend_layout() {
     check::<Norec>();
     check::<Dctl>();
     check::<Dcotl>();
+    check::<TwoPlsf>();
 }

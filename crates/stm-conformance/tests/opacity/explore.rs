@@ -56,7 +56,7 @@ fn matches_report(
                 return operations <= 3
                     && program.accepts(report)
                     && report.result.is_ok()
-                    && (!matches!(program, Inc) || report.result.ok() == last_write);
+                    && (!matches!(program, Inc | RepeatInc) || report.result.ok() == last_write);
             }
             _ => {}
         }
@@ -320,7 +320,7 @@ fn replay<B: Backend>() {
     let selection =
         std::env::var("STM_REPLAY").expect("set STM_REPLAY to one case and choice line");
     let (name, choices) = selection.trim().split_once(' ').unwrap();
-    if let Some(&case) = CASES.iter().find(|c| c.0 == name) {
+    if let Some(&case) = CASES.iter().chain(LOCKS).find(|c| c.0 == name) {
         replay_one::<B, _>(case, choices);
     } else if let Some(&case) = DEFERRED.iter().chain(OVERWRITES).find(|c| c.name() == name) {
         replay_one::<B, _>(case, choices);
@@ -471,4 +471,22 @@ fn exhaustive_dcotl() {
 #[ignore = "manual replay of one line from target/stm-opacity/{,deferred-,overwrite-}dcotl-bounded.txt"]
 fn replay_dcotl() {
     replay::<ModelDcotl<Recorder>>();
+}
+
+const LOCKS: &[Case] = &[
+    Case("reader-pair", [60, 40], [Sum(false), Sum(true)]),
+    Case("writer-priority", [60, 40], [Publish(30), Publish(40)]),
+    Case("upgrade-priority", [0, 0], [RepeatInc, Inc]),
+];
+
+#[test]
+fn exhaustive_2plsf() {
+    exhaust::<ModelTwoPlsf<Recorder>, _>("", CASES);
+    exhaust::<ModelTwoPlsf<Recorder>, _>("locks-", LOCKS);
+}
+
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/{,locks-}2plsf-bounded.txt"]
+fn replay_2plsf() {
+    replay::<ModelTwoPlsf<Recorder>>();
 }

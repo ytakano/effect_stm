@@ -13,7 +13,7 @@ cargo +stable test --locked -p stm-conformance --features model --test opacity
 結果の適用範囲はこの取引集合と `SeqCst` の境界内に限られる。
 
 `target/stm-opacity/<方式ID>.txt` の `#` 行に条件と件数を、他の行にケース名と選択列を記録する。
-各桁は実行するワーカー兼試行 ID で、SPI 操作の呼出、応答、バックエンドの load・store・CAS を
+各桁は実行するワーカー兼試行 ID で、SPI 操作の呼出、応答、バックエンドの load・store・CAS・ビット更新を
 それぞれ 1 ステップとして進める。通信やローカル計算は選択の対象外とする。
 各ケースの交代回数ごとに最初の選択列を自動再生し、履歴・要求結果・最終値を照合する。
 個別に確認するには、記録した行を `STM_REPLAY` に指定する。
@@ -68,6 +68,25 @@ cargo +stable test --locked -p stm-backends --no-default-features --features dco
 STM_REPLAY="$(grep -Em1 '^read-own-overwritten 0{9}1+0+$' target/stm-opacity/overwrite-dcotl-bounded.txt)" \
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_dcotl -- --ignored --nocapture
+```
+
+[2PLSF](../stm-backends/README.md#2plsf) では読者と参加枠のビット更新を
+`FetchOr` と `FetchAnd` で記録する。各イベントの引数は更新に使うマスク。
+C05〜C07 は、読取後に止まった試行が読取ロックを保持するため、後続の書き手が
+`WriteLock` で中止する。C10 では参加枠の確保を通過し、書き手欄を取得した時点で停止する。
+もう一方の読取が3試行で上限に達した後、保持者を再開して両方の作業領域を再利用する。
+
+`locks-2plsf-bounded.txt` には、読取成功と明示中止の並行実行 `reader-pair`、
+2セルを上書きする競合 `writer-priority`、反復読取後の昇格を含む `upgrade-priority` がある。
+下の例では、ワーカー0の最初の読取後にワーカー1が書き手欄を確保して優先順位1を公表する。
+ワーカー0は反復読取ができるが、昇格時に優先順位2を割り当てられ、
+先に競合したワーカー1に譲る。最終値は `[1, 0]`。
+
+```sh
+cargo +stable test --locked -p stm-backends --no-default-features --features 2plsf-bounded
+STM_REPLAY="$(grep -Em1 '^upgrade-priority 0{10}1{18}0+1+$' target/stm-opacity/locks-2plsf-bounded.txt)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_2plsf -- --ignored --nocapture
 ```
 
 検査器は各接頭辞で両方の逐次順を試し、実時間順と本体に返した値を照合する。

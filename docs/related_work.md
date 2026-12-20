@@ -53,7 +53,7 @@ EffectSTM は本体を制限し、`read` の失敗をその場で伝播できる
 | Pasqualin ら、[*Thread and Data Mapping in Software Transactional Memory: an Overview*](https://link.springer.com/article/10.1007/s10766-025-00796-1)（International Journal of Parallel Programming、2025） | STM が収集する共有・競合の情報から、スレッドとデータの配置を決める手法を整理したサーベイ | 同じ入力でも CPU やメモリの配置で結果が変わる。基準測定では配置を固定し、競合情報による動的な配置変更は別系列で測る |
 | Urbán・Fazekas、[*Performance Evaluation of Software Transactional Memory Implementations*](https://www.thinkmind.org/articles/icsea_2025_1_60_10048.pdf)（ICSEA 2025、§VI） | 配線経路を探索する Lee のアルゴリズムで Scala の10通りの STM API と Kotlin の1実装を比較。同じ実装でも API の表現で実行時間に差が出た | JVM での差を Rust の予測値に使うことはできない。生成器を固定して方式を比べる実験と、方式を固定して生成器を比べる実験を分ける理由になる |
 | Lopes・Castro・Romano、[*PIM-STM*](https://www.dpss.inesc-id.pt/~dcastro/assets/pdf/ASPLOS24.pdf)（ASPLOS 2024、図4） | UPMEM で STM の方式とメタデータの配置を比較。高競合の連結リストでは NOrec と Tiny 系で中止率が近くても、NOrec は競合を早く検出し中止までの損失時間が短かった | Awkernel への移植では、競合率に加えてどの操作まで実行してから中止したかを確認する。メモリ階層の異なる環境で順位が保たれるとは限らない |
-| Ramalhete・Correia・Felber、[*2PLSF: Two-Phase Locking with Starvation-Freedom*](https://doi.org/10.1145/3572848.3577433)（PPoPP 2023） | 読書きロックを用いて二相ロックでの飢餓を防ぐ。競合が続いても個々の取引を進めることを目標にする | C10 は保持者が止まっている間に競合側が失敗を返せることを調べる。成功する機会の偏りは、ワーカー別成功率と連続上限到達数でも調べる |
+| Ramalhete・Correia・Felber、[*2PLSF: Two-Phase Locking with Starvation-Freedom*](https://doi.org/10.1145/3572848.3577433)（PPoPP 2023） | 読書きロックを用いて二相ロックでの飢餓を防ぐ。競合が続いても個々の取引を進めることを目標にする | [EffectSTM の 2PLSF](../crates/stm-backends/README.md#2plsf) は待機と再試行を有限回に制限する。C10 で保持者停止中の打切りと再開後の再利用を確認する。飢餓回避の保証はなく、成功の偏りは別途調べる |
 
 ### プレプリントと検証範囲
 

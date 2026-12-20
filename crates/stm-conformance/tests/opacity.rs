@@ -13,9 +13,10 @@ use observe::{Gate, Observed, Recorder};
 use std::thread;
 use stm::{Backend, ConflictReason, Error, Policy, Report};
 use stm_backends::{
-    Dcotl, Dctl, GlobalLock, Norec, Tl2,
+    Dcotl, Dctl, GlobalLock, Norec, Tl2, TwoPlsf,
     model::{
         Dcotl as ModelDcotl, Dctl as ModelDctl, Global, Norec as ModelNorec, Step, Tl2 as ModelTl2,
+        TwoPlsf as ModelTwoPlsf,
     },
 };
 
@@ -25,6 +26,15 @@ stm::stm_module! {
             let n = read(x) + 1;
             write(x, n);
             n
+        }
+
+        pub transaction repeat_inc(x: Var) -> u32 {
+            let old = read(x);
+            if read(x) == old {
+                write(x, old + 1);
+                return old + 1;
+            }
+            abort(9);
         }
 
         pub transaction skew(own: Var, other: Var) -> u32 {
@@ -63,6 +73,7 @@ type Cx<B> = ops::Context<B, 2, 2>;
 #[derive(Clone, Copy, Debug)]
 enum Program {
     Inc,
+    RepeatInc,
     Skew(usize),
     Publish(u32),
     Sum(bool),
@@ -75,6 +86,7 @@ impl Program {
         let policy = Policy::max_attempts(limit).unwrap();
         let var = |i| db.tvar(i).unwrap();
         match self {
+            RepeatInc => ops::repeat_inc::bind(db, var(0)).unwrap().run(cx, policy),
             Inc => ops::inc::bind(db, var(0)).unwrap().run(cx, policy),
             Skew(i) => ops::skew::bind(db, var(i), var(1 - i))
                 .unwrap()
@@ -95,7 +107,7 @@ impl Program {
             && report.conflicts == u32::from(conflict)
             && (conflict
                 || match self {
-                    Inc => matches!(report.result, Ok(1 | 2)),
+                    Inc | RepeatInc => matches!(report.result, Ok(1 | 2)),
                     Skew(_) => report.result == Ok(1),
                     Publish(x) => report.result == Ok(x),
                     Sum(false) => report.result == Ok(100),
@@ -161,13 +173,18 @@ fn after_reads(n: usize) -> impl FnMut(Event) -> bool {
 }
 
 fn contention<B: Backend>(exclusive: bool, lock_conflict: ConflictReason) {
+    let locking_reader = B::ID == TwoPlsf::ID;
     let busy = Err(Error::RetryLimit {
-        last: ConflictReason::Begin,
+        last: if locking_reader {
+            ConflictReason::WriteLock
+        } else {
+            ConflictReason::Begin
+        },
     });
     let ([a, b], values) = stopped::<B>([0, 0], [Inc, Inc], after_reads(1), 1);
     Inc.check(&a);
     Inc.check(&b);
-    if exclusive {
+    if exclusive || locking_reader {
         assert_eq!((a.result, b.result), (Ok(1), busy));
     } else {
         assert_eq!(b.result, Ok(1));
@@ -177,7 +194,7 @@ fn contention<B: Backend>(exclusive: bool, lock_conflict: ConflictReason) {
     let ([a, b], values) = stopped::<B>([1, 1], [Skew(0), Skew(1)], after_reads(2), 1);
     Skew(0).check(&a);
     Skew(1).check(&b);
-    if exclusive {
+    if exclusive || locking_reader {
         assert_eq!((a.result, b.result), (Ok(1), busy));
     } else {
         assert_eq!(b.result, Ok(1));
@@ -191,7 +208,7 @@ fn contention<B: Backend>(exclusive: bool, lock_conflict: ConflictReason) {
                 stopped::<B>(initial, [Sum(cancel), Publish(left)], after_reads(1), 1);
             Sum(cancel).check(&reader);
             Publish(left).check(&writer);
-            if exclusive {
+            if exclusive || locking_reader {
                 assert_eq!(reader.conflicts, 0);
                 assert_eq!(writer.result, busy);
                 assert_eq!(values, initial);
@@ -211,15 +228,27 @@ fn contention<B: Backend>(exclusive: bool, lock_conflict: ConflictReason) {
             assert_eq!(reader.conflicts, 1);
             if exclusive {
                 assert_eq!(reader.result, busy);
+            } else if locking_reader {
+                assert_eq!(
+                    reader.result,
+                    Err(Error::RetryLimit {
+                        last: ConflictReason::Read
+                    })
+                );
             }
             assert_eq!(values, [left, 100 - left]);
         }
     }
 
+    // 2PLSF reserves a worker slot before the CAS on the cell.
+    let mut successes = 0;
     let ([holder, contender], values) = stopped::<B>(
         [0, 0],
         [Inc, Inc],
-        |e| matches!(e, Event::Atomic(Step::Cas(Ok(_)))),
+        |e| {
+            successes += usize::from(matches!(e, Event::Atomic(Step::Cas(Ok(_)))));
+            successes == 1 + usize::from(locking_reader)
+        },
         3,
     );
     assert_eq!(holder.result, Ok(1));
@@ -377,6 +406,16 @@ fn switching_workers<B: Backend>() {
         );
         assert_eq!(db.into_values(), [2 + limit, 0]);
     }
+}
+
+#[test]
+fn c05_c06_c07_c10_2plsf() {
+    contention::<ModelTwoPlsf<Recorder>>(false, ConflictReason::Read);
+}
+
+#[test]
+fn c07_2plsf_without_a_shared_log() {
+    concurrent::<TwoPlsf>();
 }
 
 #[test]
@@ -697,4 +736,68 @@ fn paused_publisher<B: Backend>() {
     });
     assert_eq!(Sum(false).run(&db, &mut reader, 1).result, Ok(100));
     assert_eq!(db.into_values(), [30, 70]);
+}
+
+#[test]
+fn bounded_2plsf_priority_decides_between_upgraders_and_between_blind_writers() {
+    fn until(gate: &Gate, target: Event) {
+        loop {
+            let event = gate.next();
+            if event == target {
+                break;
+            }
+            assert!(!event.terminal(), "missed {target:?} before {event:?}");
+        }
+    }
+
+    for (initial, programs, winner, expected) in [
+        ([0, 0], [RepeatInc, Inc], 0, [1, 0]),
+        ([60, 40], [Publish(30), Publish(40)], 1, [40, 60]),
+    ] {
+        let db = Db::<Observed<ModelTwoPlsf<Recorder>>>::new(initial);
+        let reports = thread::scope(|s| {
+            let [(a, first), (b, second)] = [Gate::new(), Gate::new()];
+            let left = s.spawn(|| first.run(|| programs[0].run(&db, &mut Cx::new(), 1)));
+            let right = s.spawn(|| second.run(|| programs[1].run(&db, &mut Cx::new(), 1)));
+            until(&a, Event::Commit);
+            until(&b, Event::Commit);
+            // Worker zero acquires the writer word before checking readers.
+            assert_eq!(a.next(), Event::Atomic(Step::Cas(Ok(0))));
+            if winner == 0 {
+                // Both readers are upgrading. The first one to encounter
+                // contention gets the earlier priority and keeps waiting.
+                until(&a, Event::Atomic(Step::Store(1)));
+                until(&b, Event::Atomic(Step::Store(2)));
+                // A younger writer loses immediately, without another CAS.
+                let rest = b.batch(usize::MAX);
+                assert!(
+                    !rest
+                        .iter()
+                        .any(|e| matches!(e, Event::Atomic(Step::Cas(_))))
+                );
+                drop(a);
+            } else {
+                // A waiting blind writer gets the earlier priority here.
+                // Its temporary reader bit forces the provisional owner
+                // to notice it and relinquish the writer word.
+                until(&b, Event::Atomic(Step::Store(1)));
+                until(&b, Event::Atomic(Step::FetchOr(2)));
+                until(&a, Event::Atomic(Step::Store(2)));
+                a.batch(usize::MAX);
+                drop(b);
+            }
+            [left.join().unwrap(), right.join().unwrap()]
+        });
+        for (program, report) in programs.into_iter().zip(&reports) {
+            program.check(report);
+        }
+        assert!(reports[winner].result.is_ok());
+        assert_eq!(
+            reports[1 - winner].result,
+            Err(Error::RetryLimit {
+                last: ConflictReason::WriteLock
+            })
+        );
+        assert_eq!(db.into_values(), expected);
+    }
 }

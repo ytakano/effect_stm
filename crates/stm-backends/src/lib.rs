@@ -11,7 +11,8 @@ compile_error!("version64 requires 64-bit atomic operations");
     feature = "tl2-bounded",
     feature = "norec-bounded",
     feature = "dctl-bounded",
-    feature = "dcotl-bounded"
+    feature = "dcotl-bounded",
+    feature = "2plsf-bounded"
 ))]
 mod atomic;
 #[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
@@ -20,7 +21,8 @@ mod dctl;
     feature = "tl2-bounded",
     feature = "norec-bounded",
     feature = "dctl-bounded",
-    feature = "dcotl-bounded"
+    feature = "dcotl-bounded",
+    feature = "2plsf-bounded"
 ))]
 mod diagnostics;
 #[cfg(feature = "global-try")]
@@ -29,6 +31,8 @@ mod global;
 mod norec;
 #[cfg(feature = "tl2-bounded")]
 mod tl2;
+#[cfg(feature = "2plsf-bounded")]
+mod two_plsf;
 
 #[cfg(feature = "dcotl-bounded")]
 pub use dctl::{Dcotl, DcotlWithCounters};
@@ -40,6 +44,8 @@ pub use global::GlobalLock;
 pub use norec::{Norec, NorecWithCounters};
 #[cfg(feature = "tl2-bounded")]
 pub use tl2::{Tl2, Tl2WithCounters};
+#[cfg(feature = "2plsf-bounded")]
+pub use two_plsf::{TwoPlsf, TwoPlsfWithCounters};
 
 /// Instrumented backend types for deterministic host tests only.
 #[cfg(all(
@@ -49,7 +55,8 @@ pub use tl2::{Tl2, Tl2WithCounters};
         feature = "tl2-bounded",
         feature = "norec-bounded",
         feature = "dctl-bounded",
-        feature = "dcotl-bounded"
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded"
     )
 ))]
 pub mod model {
@@ -64,4 +71,6 @@ pub mod model {
     pub type Norec<H> = super::norec::Bounded<H, ()>;
     #[cfg(feature = "tl2-bounded")]
     pub type Tl2<H> = super::tl2::Bounded<H, ()>;
+    #[cfg(feature = "2plsf-bounded")]
+    pub type TwoPlsf<H> = super::two_plsf::Bounded<H, ()>;
 }

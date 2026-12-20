@@ -4,7 +4,7 @@ mod probe;
 
 use probe::{Event::*, Probe, TRACE};
 use stm::{Backend, Error, Policy, Report, stm_module};
-use stm_backends::{Dcotl, Dctl, GlobalLock, Norec, Tl2};
+use stm_backends::{Dcotl, Dctl, GlobalLock, Norec, Tl2, TwoPlsf};
 
 stm_module! {
     pub mod ops {
@@ -76,6 +76,7 @@ fn c02_aliases_repeat_shared_reads_and_overwrite_without_a_shared_read() -> Resu
     aliases::<Tl2>()?;
     aliases::<Dctl>()?;
     aliases::<Dcotl>()?;
+    aliases::<TwoPlsf>()?;
     aliases::<Norec>()
 }
 
@@ -105,6 +106,7 @@ fn c03_zero_capacity_distinguishes_reads_and_writes() -> Result<(), Error> {
     zero_capacity::<Tl2>()?;
     zero_capacity::<Dctl>()?;
     zero_capacity::<Dcotl>()?;
+    zero_capacity::<TwoPlsf>()?;
     zero_capacity::<Norec>()
 }
 
@@ -140,6 +142,7 @@ fn c03_full_logs_reject_only_new_slots_and_allow_immediate_reuse() -> Result<(),
     full_logs::<Tl2>()?;
     full_logs::<Dctl>()?;
     full_logs::<Dcotl>()?;
+    full_logs::<TwoPlsf>()?;
     full_logs::<Norec>()
 }
 
@@ -172,6 +175,7 @@ fn c08_abort_would_block_and_budget_discard_writes_without_retry() -> Result<(),
     nonconflicts::<Tl2>()?;
     nonconflicts::<Dctl>()?;
     nonconflicts::<Dcotl>()?;
+    nonconflicts::<TwoPlsf>()?;
     nonconflicts::<Norec>()
 }
 
