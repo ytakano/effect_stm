@@ -86,6 +86,7 @@ fn generator_revision_includes_nested_pool_codegen() {
         "../stm-ir/src/values.rs",
         "../stm-compiler/src/enums.rs",
         "../stm-compiler/src/generate/pool.rs",
+        "../stm-compiler/src/generate/segmented.rs",
         "../stm-compiler/src/generate.rs",
         "../stm-compiler/src/lib.rs",
         "../stm-macros/src/lib.rs",

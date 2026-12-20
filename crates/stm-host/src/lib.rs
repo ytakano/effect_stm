@@ -3,6 +3,8 @@
 //! should bind handles first and run verified code only.
 
 #![forbid(unsafe_code)]
+mod pool;
+pub use pool::PoolStore;
 
 use std::sync::{
     RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
@@ -15,6 +17,7 @@ use stm_spi::{BeginError, ConflictReason, Fault, SegmentGuard, SegmentedBackend,
 pub enum InitError {
     InvalidShape,
     Allocation,
+    Budget,
     IdExhausted,
 }
 

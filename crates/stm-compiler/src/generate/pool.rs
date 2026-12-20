@@ -20,6 +20,20 @@ pub(super) fn emit(
     } = program.arguments()[block.argument]
         .pool_layout(program.values())
         .unwrap();
+    let dynamic = match program.arguments()[block.argument] {
+        stm_ir::Argument::SegmentedPool(_, l, _, _) => Some(l),
+        _ => None,
+    };
+    let limit = if dynamic.is_some() {
+        quote!(_published)
+    } else {
+        quote!(#len)
+    };
+    let prefix = if dynamic.is_some() {
+        quote!(header::WORDS)
+    } else {
+        quote!(2)
+    };
     let base = argument(block.argument);
     let bits = len.ilog2() + 1;
     let mask = (1u32 << bits) - 1;
@@ -39,7 +53,7 @@ pub(super) fn emit(
     } else {
         quote!((encoded & #mask))
     };
-    let state_slot = quote!((self.#base+2+(#number as primitive::usize-1)*#stride));
+    let state_slot = quote!((self.#base+#prefix+(#number as primitive::usize-1)*#stride));
     let lists = match program.pool_policy() {
         PoolPolicy::WorkerFreeList(s) => s,
         _ => 1,
@@ -62,7 +76,7 @@ pub(super) fn emit(
     let check_link = |link: TokenStream| {
         let foreign =
             (lists > 1).then(|| quote!(|| (#link!=0 && (#link-1)%#lists!=(#number-1)%#lists)));
-        quote!(if #link>#len || #link==#number #foreign {return Err(Fault::InvalidRef);})
+        quote!(if #link>#limit || #link==#number #foreign {return Err(Fault::InvalidRef);})
     };
     let charge = quote!(if METERED {
         state.charge()?;
@@ -204,17 +218,65 @@ pub(super) fn emit(
                     quote!(if #w!=0 {break 'updates;})
                 }
             }
+            ReadPublished => {
+                let l = dynamic.unwrap();
+                quote!(
+                    let _published = Attempt::read(_tx,self.#base+header::PUBLISHED)?
+                        .checked_mul(#l).ok_or(Fault::InvalidRef)?;
+                    if _published > #len { return Err(Fault::InvalidRef); }
+                )
+            }
+            ReadFreeCount => quote!(
+                let _free=Attempt::read(_tx,self.#base+header::FREE)?;
+                let _f0=*_initial_free.get_or_insert(_free);
+            ),
+            CheckFreeCount => {
+                let full = if allocating {
+                    quote!(if _free == 0 {
+                        let required = _f0.checked_add(1).ok_or(Fault::Arithmetic)?;
+                        *_terminal = Option::Some(SegmentedError::PoolExhausted {
+                            owner: self._owner,
+                            required,
+                        });
+                        return Err(Fault::WouldBlock);
+                    })
+                } else {
+                    quote!(if _free == _published {
+                        return Err(Fault::InvalidRef);
+                    })
+                };
+                quote!(
+                    if _free>_published || (head==0)!=(_free==0) {return Err(Fault::InvalidRef);}
+                    #full
+                )
+            }
+            WriteFreeCount => {
+                let new = if allocating {
+                    quote!(_free - 1)
+                } else {
+                    quote!(_free + 1)
+                };
+                quote!(Attempt::write(_tx,self.#base+header::FREE,#new)?;)
+            }
             ReadHead => quote!(let head=Attempt::read(_tx,#list_slot)?;),
             RequireCandidate => quote!(
                 if head==0 {return Err(Fault::WouldBlock);}
-                if head>#len {return Err(Fault::InvalidRef);}
+                if head>#limit {return Err(Fault::InvalidRef);}
             ),
             ReadState => quote!(let status=Attempt::read(_tx,#state_slot)?;),
             RequireFree => {
                 quote!(if status&1!=0 || (status>>1)>#max {return Err(Fault::InvalidRef);})
             }
             ReadNext => quote!(let next=Attempt::read(_tx,#state_slot+#link)?;),
-            CheckNext => check_link(quote!(next)),
+            CheckNext => {
+                let valid = check_link(quote!(next));
+                let count = dynamic.map(|_| {
+                    quote!(if (next == 0) != (_free == 1) {
+                        return Err(Fault::InvalidRef);
+                    })
+                });
+                quote!(#valid #count)
+            }
             PopHead => quote!(Attempt::write(_tx,#list_slot,next)?;),
             AdvanceGeneration => {
                 let Instruction::Let(dst, Expression::Alloc(_)) = op else {
@@ -240,7 +302,7 @@ pub(super) fn emit(
                     let encoded=#r;
                     if encoded==0 {
                         if !#nullable {return Err(Fault::InvalidRef);}
-                    } else if #number==0 || #number>#len || (encoded>>#bits)==0 {
+                    } else if #number==0 || #number>#limit || (encoded>>#bits)==0 {
                         return Err(Fault::InvalidRef);
                     }
                 )

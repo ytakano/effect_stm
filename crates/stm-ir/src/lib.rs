@@ -27,14 +27,21 @@ pub enum Argument {
     Pool(u32, u32),
     /// Length, link count and nominal record ID. The policy belongs to the program.
     TypedPool(u32, u32, usize),
+    /// Maximum segments, nodes per segment, links, optional record ID.
+    SegmentedPool(u32, u32, u32, Option<usize>),
     Scalar,
     Typed(Type),
 }
 
 impl Argument {
+    pub fn is_segmented(self) -> bool {
+        matches!(self, Self::SegmentedPool(..))
+    }
+
     pub fn node_id(self) -> Option<usize> {
         match self {
             Self::TypedArena(_, _, id) | Self::TypedPool(_, _, id) => Some(id),
+            Self::SegmentedPool(_, _, _, id) => id,
             _ => None,
         }
     }
@@ -422,6 +429,22 @@ impl Program {
                     }
                     cells += 1;
                 }
+                Argument::SegmentedPool(..) => {
+                    if has_pool || typed_region.is_some() || policy != PoolPolicy::FreeList {
+                        return Err(fail(Error::InvalidArgument));
+                    }
+                    let layout = argument
+                        .pool_layout(&values)
+                        .ok_or_else(|| fail(Error::InvalidArgument))?;
+                    // Two roots, head, free count and published count. The
+                    // remaining header words are inaccessible to DSL code.
+                    typed_region = Some(
+                        5 + u64::from(layout.len)
+                            * (1 + u64::from(layout.cells) + u64::from(layout.links)),
+                    );
+                    has_pool = true;
+                    cells += 1;
+                }
                 Argument::Pool(..) | Argument::TypedPool(..) => {
                     let layout = argument
                         .pool_layout(&values)
@@ -645,7 +668,8 @@ impl Program {
                     Argument::Arena(_, links)
                     | Argument::TypedArena(_, links, _)
                     | Argument::TypedPool(_, links, _)
-                    | Argument::Pool(_, links),
+                    | Argument::Pool(_, links)
+                    | Argument::SegmentedPool(_, _, links, _),
                 ) => Ok(*links),
                 _ => Err(at(Error::InvalidArgument)),
             };
@@ -1071,7 +1095,8 @@ impl Program {
                     continue;
                 }
             }
-            if let Some(op) = expansion {
+            if let Some(mut op) = expansion {
+                op.specialize(self.arguments[op.argument]);
                 let delta = op.steps.len() - 1;
                 expanded_len += delta;
                 path.length += delta;
@@ -1123,7 +1148,9 @@ impl Program {
                     2 + u64::from(len) * (2 + u64::from(links)) + policy.management_cells(len)
                 }
                 Argument::Arena(len, links) => 1 + u64::from(len) * (1 + u64::from(links)),
-                Argument::TypedArena(..) | Argument::TypedPool(..) => typed_region.unwrap(),
+                Argument::TypedArena(..)
+                | Argument::TypedPool(..)
+                | Argument::SegmentedPool(..) => typed_region.unwrap(),
                 _ => continue,
             };
             // The capped counts cannot exceed the verified instruction count.

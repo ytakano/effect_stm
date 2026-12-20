@@ -14,6 +14,7 @@ wide = []
 stm = { workspace = true, features = ["macros"] }
 syn = "2"
 stm-spi.workspace = true
+stm-host.workspace = true
 stm-backends = { workspace = true, features = ["all-backends", "test-hooks"] }
 # Request every tested specialization even if another crate selects just one.
 stm-workloads = { workspace = true, features = ["free-list", "bitmap", "hierarchical-bitmap", "worker-free-list"] }

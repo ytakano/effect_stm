@@ -12,6 +12,10 @@ use stm_spi::Fault;
 #[derive(Clone, Debug)]
 pub enum Input {
     Slot(usize),
+    SegmentedPool {
+        base: usize,
+        owner: usize,
+    },
     Array(usize),
     Arena(usize),
     Pool {
@@ -167,6 +171,91 @@ pub fn run_typed(
     limit: NonZeroU32,
     budget: u32,
 ) -> Result<Outcome<Output>, InputError> {
+    if let Some(i) = program.arguments().iter().position(|a| a.is_segmented()) {
+        return Err(InputError::Type(i));
+    }
+    checked_request(program, inputs, store, limit, budget, &mut None)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SegmentedFailure {
+    Fault(Fault),
+    PoolExhausted { owner: usize, required: u32 },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SegmentedOutcome {
+    pub result: Result<Output, SegmentedFailure>,
+    pub attempts: u32,
+    pub conflicts: u32,
+}
+
+/// Execute a previously bound, store-local segmented request. The owner
+/// number identifies the pool in the reference harness.
+pub fn run_segmented(
+    program: &VerifiedProgram,
+    inputs: &[Input],
+    store: &mut impl Store,
+    limit: NonZeroU32,
+    budget: u32,
+) -> Result<SegmentedOutcome, InputError> {
+    let i = program
+        .arguments()
+        .iter()
+        .position(|a| a.is_segmented())
+        .ok_or(InputError::Arity)?;
+    let Some(Input::SegmentedPool { base, owner }) = inputs.get(i) else {
+        return Err(InputError::Type(i));
+    };
+    let shape = program.arguments()[i]
+        .pool_layout(program.values())
+        .unwrap();
+    let capacity =
+        13 + u128::from(shape.len) * (1 + u128::from(shape.links) + u128::from(shape.cells));
+    if *base as u128 + capacity > usize::MAX as u128 {
+        return Err(InputError::Type(i));
+    }
+    for (j, (input, arg)) in inputs.iter().zip(program.arguments()).enumerate() {
+        let (start, size) = match (input, arg) {
+            (Input::Slot(n), Argument::Cell) => (*n, 1),
+            (Input::Array(n), Argument::Array(l)) => (*n, u128::from(*l)),
+            (Input::Arena(n), Argument::Arena(l, d)) => {
+                (*n, 1 + u128::from(*l) * (1 + u128::from(*d)))
+            }
+            _ => continue,
+        };
+        if start as u128 + size > *base as u128 {
+            return Err(InputError::Type(j));
+        }
+    }
+    let mut shortage = None;
+    let Outcome {
+        result,
+        attempts,
+        conflicts,
+    } = checked_request(program, inputs, store, limit, budget, &mut shortage)?;
+    let result = result.map_err(|fault| match shortage {
+        Some(required) => SegmentedFailure::PoolExhausted {
+            owner: *owner,
+            required,
+        },
+        None => SegmentedFailure::Fault(fault),
+    });
+    Ok(SegmentedOutcome {
+        result,
+        attempts,
+        conflicts,
+    })
+}
+
+fn checked_request(
+    program: &VerifiedProgram,
+    inputs: &[Input],
+    store: &mut impl Store,
+    limit: NonZeroU32,
+    budget: u32,
+    shortage: &mut Option<u32>,
+) -> Result<Outcome<Output>, InputError> {
     if inputs.len() != program.arguments().len() {
         return Err(InputError::Arity);
     }
@@ -208,6 +297,7 @@ pub fn run_typed(
         if !matches!(
             pair,
             (Input::Slot(_), Argument::Cell)
+                | (Input::SegmentedPool { .. }, Argument::SegmentedPool(..))
                 | (Input::Array(_), Argument::Array(_))
                 | (
                     Input::Arena(_),
@@ -229,15 +319,16 @@ pub fn run_typed(
 
     let mut conflicts = 0;
     for attempts in 1..=limit.get() {
-        let result = store
-            .begin()
-            .and_then(|()| match evaluate(program, inputs, store, budget) {
-                Ok(value) => store.commit().map(|()| value),
-                Err(fault) => {
-                    store.abort(fault);
-                    Err(fault)
-                }
-            });
+        let result =
+            store.begin().and_then(
+                |()| match evaluate(program, inputs, store, budget, shortage) {
+                    Ok(value) => store.commit().map(|()| value),
+                    Err(fault) => {
+                        store.abort(fault);
+                        Err(fault)
+                    }
+                },
+            );
         if matches!(result, Err(Fault::Conflict(_))) {
             conflicts += 1;
             if attempts < limit.get() {
@@ -333,12 +424,19 @@ fn read_node(
     Ok(())
 }
 
+struct Destination {
+    len: u32,
+    code: u32,
+    state_slot: usize,
+    publication: Option<(usize, u32)>,
+}
+
 fn write_node(
     store: &mut impl Store,
     budget: &mut u32,
     base: usize,
     fields: impl Iterator<Item = Scalar>,
-    destination: Option<(u32, u32, usize)>,
+    destination: Option<Destination>,
 ) -> Result<(), Fault> {
     let mut words = [0; 2 * stm_ir::MAX_SCALARS];
     let mut count = 0;
@@ -358,7 +456,25 @@ fn write_node(
             count += 1;
         }
     }
-    if let Some((len, code, state_slot)) = destination {
+    if let Some(Destination {
+        len,
+        code,
+        state_slot,
+        publication,
+    }) = destination
+    {
+        if let Some((slot, l)) = publication {
+            charge(store, budget)?;
+            let published = u64::from(store.read(slot)?) * u64::from(l);
+            if published > u64::from(len) {
+                return Err(Fault::InvalidRef);
+            }
+            let number = code % (len + 1).next_power_of_two();
+            if u64::from(number) > published {
+                charge(store, budget)?;
+                return Err(Fault::InvalidRef);
+            }
+        }
         // Resolve checked the original code. Recheck the generation of
         // that same number after the complete RHS, including conversions.
         charge(store, budget)?;
@@ -382,7 +498,9 @@ fn evaluate(
     inputs: &[Input],
     store: &mut impl Store,
     mut budget: u32,
+    shortage: &mut Option<u32>,
 ) -> Result<Output, Fault> {
+    let mut initial_free = None;
     let slot = |i: usize| match inputs[i] {
         Input::Slot(s) => s,
         _ => unreachable!("verified cell argument"),
@@ -430,11 +548,24 @@ fn evaluate(
                 }
                 Instruction::WriteNode { value, .. } => {
                     let destination = match program.arguments()[i] {
-                        Argument::TypedPool(len, ..) => {
+                        Argument::TypedPool(..) | Argument::SegmentedPool(..) => {
+                            let (len, publication) = match (program.arguments()[i], &inputs[i]) {
+                                (Argument::TypedPool(len, ..), _) => (len, None),
+                                (
+                                    Argument::SegmentedPool(s, l, ..),
+                                    Input::SegmentedPool { base, .. },
+                                ) => (s * l, Some((base + 4, l))),
+                                _ => unreachable!(),
+                            };
                             let state_slot = base
                                 .checked_sub(1 + word_offset(program, i, field))
                                 .ok_or(Fault::OutOfBounds)?;
-                            Some((len, registers[slot].word(), state_slot))
+                            Some(Destination {
+                                len,
+                                code: registers[slot].word(),
+                                state_slot,
+                                publication,
+                            })
                         }
                         _ => None,
                     };
@@ -454,12 +585,21 @@ fn evaluate(
         }
         if let Some(block) = program.pool_operation(pc) {
             let i = block.argument;
-            let Input::Pool { base, worker } = &inputs[i] else {
-                unreachable!()
+            let (base, worker) = match inputs[i] {
+                Input::Pool { base, worker } => (base, worker),
+                Input::SegmentedPool { base, .. } => (base, 0),
+                _ => unreachable!(),
             };
             // Derive the physical layout from the declaration, independently
             // of the generator's pool layout and the clear-step count.
             let (len, links, cells) = match program.arguments()[i] {
+                Argument::SegmentedPool(s, l, d, id) => {
+                    let cells = id.map_or(1, |id| {
+                        word_count(&program.values().definitions.structure(id).unwrap().fields)
+                            as u32
+                    });
+                    (s * l, d, cells)
+                }
                 Argument::Pool(len, links) => (len, links, 1),
                 Argument::TypedPool(len, links, id) => {
                     let record = program.values().definitions.structure(id).unwrap();
@@ -468,8 +608,10 @@ fn evaluate(
                 _ => unreachable!(),
             };
             pool::Frame {
-                base: *base,
-                worker: *worker,
+                base,
+                worker,
+                initial_free: &mut initial_free,
+                shortage,
                 policy: program.pool_policy(),
                 len,
                 links,
@@ -539,7 +681,9 @@ fn evaluate(
             Instruction::Free(..) => unreachable!("verified pool expansion"),
             Instruction::Let(dst, Expression::Root(i) | Expression::Tail(i)) => {
                 let base = match inputs[i] {
-                    Input::Arena(base) | Input::Pool { base, .. } => base,
+                    Input::Arena(base)
+                    | Input::Pool { base, .. }
+                    | Input::SegmentedPool { base, .. } => base,
                     _ => unreachable!(),
                 };
                 let offset = usize::from(matches!(

@@ -13,17 +13,27 @@ pub struct PoolLayout {
     pub len: u32,
     pub links: u32,
     pub cells: u32,
-    /// Offset of the first management cell after all node slots.
+    /// Offset of the first free-list or bitmap cell from the root.
     pub management: u64,
 }
 
 impl Argument {
     pub fn is_pool(self) -> bool {
-        matches!(self, Self::Pool(..) | Self::TypedPool(..))
+        matches!(
+            self,
+            Self::Pool(..) | Self::TypedPool(..) | Self::SegmentedPool(..)
+        )
     }
 
     pub fn pool_layout(self, values: &Values) -> Option<PoolLayout> {
         let (len, links, cells) = match self {
+            Self::SegmentedPool(s, l, d, id) => {
+                let cells = match id {
+                    None => 1,
+                    Some(id) => u32::try_from(values.node_cells(id)?).ok()?,
+                };
+                (s.checked_mul(l)?, d, cells)
+            }
             Self::Pool(l, d) => (l, d, 1),
             Self::TypedPool(l, d, id) => (l, d, u32::try_from(values.node_cells(id)?).ok()?),
             _ => return None,
@@ -34,7 +44,11 @@ impl Argument {
         let stride = u64::from(cells)
             .checked_add(1)?
             .checked_add(u64::from(links))?;
-        let management = stride.checked_mul(u64::from(len))?.checked_add(2)?;
+        let management = if self.is_segmented() {
+            2
+        } else {
+            stride.checked_mul(u64::from(len))?.checked_add(2)?
+        };
         Some(PoolLayout {
             len,
             links,
@@ -124,6 +138,12 @@ pub enum NodeStep {
     UpdateWord(Level),
     /// Skip the remaining ancestor updates if availability did not change.
     Propagate(Level),
+    /// Read K and derive the accessible node count before decoding.
+    ReadPublished,
+    /// Observe F and remember its first value for this attempt.
+    ReadFreeCount,
+    CheckFreeCount,
+    WriteFreeCount,
     ReadHead,
     RequireCandidate,
     ReadState,
@@ -167,6 +187,26 @@ pub struct NodeOperation {
 }
 
 impl NodeOperation {
+    /// Apply the same closed expansion in streaming and final verification.
+    /// Typed writes encode the RHS first, then recheck publication and liveness.
+    pub(super) fn specialize(&mut self, arg: Argument) {
+        if !arg.is_segmented() {
+            return;
+        }
+        if let Some(i) = self
+            .steps
+            .iter()
+            .position(|step| matches!(step, Decode { .. } | ReadHead))
+        {
+            self.steps.insert(i, ReadPublished);
+        }
+        if let Some(i) = self.steps.iter().position(|step| matches!(step, ReadHead)) {
+            self.steps
+                .splice(i..=i, [ReadFreeCount, ReadHead, CheckFreeCount]);
+            self.steps.push(WriteFreeCount);
+        }
+    }
+
     pub(super) fn access(
         argument: usize,
         ty: Type,
@@ -377,7 +417,8 @@ impl NodeOperation {
                 PickBit(_) => registers += 1,
                 ListCheck(_) | ScanCheck(_) | CheckWord(_) | Propagate(_) => {}
                 UpdateWord(_) => writes += 1,
-                ReadWord(_) | ReadHead | ReadState | ReadNext | ReadLiveState => {
+                ReadPublished | ReadFreeCount | ReadWord(_) | ReadHead | ReadState | ReadNext
+                | ReadLiveState => {
                     reads += 1;
                     registers += 1;
                 }
@@ -387,9 +428,10 @@ impl NodeOperation {
                 Restore(field) => registers += field.words(),
                 Encode(_) | EncodeHigh(_) => registers += 1,
                 CheckBool(_) => {}
-                PopHead | MarkUsed | Clear(_) | MarkFree | PushLink | PushHead | WriteField
-                | WriteValue(_) => writes += 1,
-                RequireCandidate
+                WriteFreeCount | PopHead | MarkUsed | Clear(_) | MarkFree | PushLink | PushHead
+                | WriteField | WriteValue(_) => writes += 1,
+                CheckFreeCount
+                | RequireCandidate
                 | RequireFree
                 | CheckNext
                 | AdvanceGeneration
@@ -554,7 +596,10 @@ impl ExpansionLimits {
             },
             _ => None,
         };
-        let (steps, extra) = block.map_or((1, 0), |b| (b.steps.len(), b.counts().2));
+        let (steps, extra) = block.map_or((1, 0), |mut b| {
+            b.specialize(arguments[b.argument]);
+            (b.steps.len(), b.counts().2)
+        });
         if self.instructions + steps > MAX_INSTRUCTIONS {
             return Err(Error::TooManyInstructions);
         }

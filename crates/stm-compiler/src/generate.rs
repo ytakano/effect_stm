@@ -1,5 +1,5 @@
 //! Lower verified, structured TIR to ordinary Rust statements.
-use crate::{Module, Selection, Transaction, compile_for, compile_module};
+use crate::{Module, Selection, Transaction, compile_variants};
 use proc_macro2::{Ident, Span, TokenStream, TokenTree};
 use quote::{format_ident, quote};
 use stm_ir::{
@@ -32,16 +32,7 @@ pub fn expand_for(
         _ => return Err(Error::new(Span::call_site(), "use stm::stm_module!")),
     };
     let tokens: TokenStream = tokens.collect();
-    let Some((&first, others)) = policies.split_first() else {
-        return Err(Error::new(Span::call_site(), "expected a pool policy"));
-    };
-    let (module, uses_pools) = compile_module(tokens.clone(), first.into())?;
-    let mut variants = Vec::new();
-    if uses_pools {
-        for &policy in others {
-            variants.push(compile_for(tokens.clone(), policy)?);
-        }
-    }
+    let (module, variants) = compile_variants(tokens, policies)?;
     Ok(emit(&module, &variants, quote!(#runtime)))
 }
 
@@ -132,6 +123,9 @@ fn emit(
     let seal = fresh("__stm_node");
     let node_value = fresh("NodeValue");
     let usize = quote!(#runtime::__core::primitive::usize);
+    let segmented = transactions
+        .iter()
+        .any(|tx| tx.program.arguments().iter().any(|arg| arg.is_segmented()));
     let node_types = definitions
         .into_iter()
         .flat_map(|v| {
@@ -143,7 +137,13 @@ fn emit(
                 })
         })
         .map(|(ty, cells)| {
+            let storage = segmented.then(|| {
+                quote! {
+                    impl #runtime::segmented::NodeCells for #ty { const CELLS: #usize = #cells; }
+                }
+            });
             quote! {
+                #storage
                 impl #seal::Sealed for #ty {}
                 impl #node_value for #ty { const CELLS: #usize = #cells; }
             }
@@ -357,6 +357,9 @@ fn transaction(
     runtime: &TokenStream,
 ) -> TokenStream {
     let pool = pool_argument(program);
+    if let Some(arg @ Argument::SegmentedPool(..)) = pool {
+        return segmented::transaction(program, arg, runtime);
+    }
     let (param, reservation, owner, borrow) = if pool.is_some() {
         (
             quote!(, P),
@@ -398,6 +401,7 @@ fn transaction(
     for (i, kind) in program.arguments().iter().enumerate() {
         let arg = argument(i);
         match kind {
+            Argument::SegmentedPool(..) => unreachable!(),
             Argument::Cell
             | Argument::Array(_)
             | Argument::Arena(..)
@@ -1091,3 +1095,4 @@ fn node_access(
 }
 
 mod pool;
+mod segmented;

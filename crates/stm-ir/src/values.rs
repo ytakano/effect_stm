@@ -355,6 +355,7 @@ pub fn reserved_type(name: &str) -> bool {
             | "Array"
             | "Arena"
             | "Pool"
+            | "SegmentedPool"
             | "Ref"
             | "Slot"
             | "RefSlot"
