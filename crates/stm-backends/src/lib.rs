@@ -32,7 +32,11 @@ mod global;
 #[cfg(any(
     feature = "global-try",
     feature = "tl2-bounded",
-    feature = "norec-bounded"
+    feature = "norec-bounded",
+    feature = "dctl-bounded",
+    feature = "dcotl-bounded",
+    feature = "2plsf-bounded",
+    feature = "multiverse-bounded"
 ))]
 mod layout;
 #[cfg(feature = "multiverse-bounded")]
@@ -83,9 +87,10 @@ pub mod model {
     }
 
     /// Fresh boundary fixtures and read-only snapshots of quiescent
-    /// storage. Each cell is (value, lock). NOrec has no locks and
-    /// reports zero in that position. No live counter can be seeded.
-    #[cfg(any(feature = "tl2-bounded", feature = "norec-bounded"))]
+    /// storage. Each pair holds the value and one selected word (TL2
+    /// lock, NOrec zero, DCTL/DCOTL or 2PLSF writer, Multiverse start).
+    /// This is a projection, not a complete snapshot of metadata.
+    /// No live counter can be seeded.
     pub trait SegmentFixture: stm_spi::SegmentedRebase {
         fn near_limit<const N: usize>(initial: [u32; N]) -> Self::Store<N>;
         fn fixed_image<const N: usize>(store: &Self::Store<N>) -> (u32, [(u32, u32); N]);
@@ -107,4 +112,21 @@ pub mod model {
     pub use super::tl2::{tl2_locked_cell, tl2_locked_prefix, tl2_near_exhaustion};
     #[cfg(feature = "2plsf-bounded")]
     pub type TwoPlsf<H> = super::two_plsf::Bounded<H, ()>;
+    #[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
+    pub use super::dctl::{dctl_locked_cell, dctl_locked_prefix};
+    #[cfg(feature = "multiverse-bounded")]
+    pub use super::multiverse::{multiverse_odd_prefix, multiverse_used_cell};
+    #[cfg(feature = "2plsf-bounded")]
+    pub use super::two_plsf::{two_plsf_locked_cell, two_plsf_locked_prefix};
 }
+
+#[cfg(all(
+    test,
+    any(
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
+    )
+))]
+mod segmented_tests;

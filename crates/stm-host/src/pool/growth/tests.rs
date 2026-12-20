@@ -3,7 +3,7 @@ use super::*;
 use GrowthError::*;
 use std::{sync::mpsc, time::Duration};
 const LIMIT: Duration = Duration::from_secs(5);
-use stm_backends::{GlobalLock, Norec, Tl2};
+use stm_backends::{Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf};
 use stm_spi::{Attempt, ConflictReason};
 
 pub(super) type Db<B> = PoolStore<B, 13, 2, 2, 1>;
@@ -71,12 +71,25 @@ pub(super) fn shortage(db: &impl PoolOwner) -> SegmentedError {
 pub(super) fn values<B: SegmentedBackend>(db: &Db<B>) -> Vec<u32> {
     let len = db.store.table.try_write().unwrap().segments.len();
     let mut cx = B::scratch::<25, 0>();
-    let mut tx = db.begin(&mut cx).unwrap();
-    let cells: Vec<_> = (0..13 + 6 * len).map(|i| tx.read(i).unwrap()).collect();
-    assert_eq!(cells[PUBLISHED] as usize, len);
-    assert_eq!(tx.read(cells.len()), Err(Fault::OutOfBounds));
-    tx.abort();
-    cells
+    let mut retry = B::ID.starts_with("dctl-") || B::ID.starts_with("dcotl-");
+    loop {
+        let mut tx = db.begin(&mut cx).unwrap();
+        let result = (0..13 + 6 * len)
+            .map(|i| tx.read(i))
+            .collect::<Result<Vec<_>, _>>();
+        // This separate observer can encounter the last writer at its
+        // own tick. One real read conflict advances the clock.
+        if retry && result == Err(Fault::Conflict(ConflictReason::Read)) {
+            tx.abort();
+            retry = false;
+            continue;
+        }
+        let cells = result.unwrap();
+        assert_eq!(cells[PUBLISHED] as usize, len);
+        assert_eq!(tx.read(cells.len()), Err(Fault::OutOfBounds));
+        tx.abort();
+        return cells;
+    }
 }
 
 pub(super) fn reserve<'a, B: SegmentedBackend>(
@@ -106,9 +119,10 @@ pub(super) fn published<B: SegmentedBackend>(db: &Db<B>, address: *const B::Cell
     );
 }
 
-fn race<B: SegmentedBackend>(global: bool) {
+fn race<B: SegmentedBackend>(blocked: Option<ConflictReason>) {
     // Stop the first worker after its last write and before commit.
-    // Global Lock excludes the second. Optimistic writers conflict at commit.
+    // The first holder blocks its rival at begin (global) or at upgrade
+    // (2PLSF). Optimistic writers instead lose to the rival at commit.
     let db = Db::<B>::try_new([0; 13], 1, budget::<B>()).unwrap();
     let err = shortage(&db);
     let (paused, ready) = mpsc::channel();
@@ -122,16 +136,11 @@ fn race<B: SegmentedBackend>(global: bool) {
         let b = db.reserve(err, &mut other);
         resume.send(()).unwrap();
         let a = child.join().unwrap();
-        if global {
+        if let Some(last) = blocked {
+            assert_eq!((a.attempts, a.conflicts), (1, 0));
             assert_eq!(
                 (b.attempts, b.conflicts, b.result.unwrap_err()),
-                (
-                    2,
-                    2,
-                    Stm(Error::RetryLimit {
-                        last: ConflictReason::Begin
-                    })
-                )
+                (2, 2, Stm(Error::RetryLimit { last }))
             );
             a.result.unwrap().unwrap()
         } else {
@@ -139,6 +148,7 @@ fn race<B: SegmentedBackend>(global: bool) {
                 (a.attempts, a.conflicts, a.result.unwrap_err()),
                 (2, 1, InProgress)
             );
+            assert_eq!((b.attempts, b.conflicts), (1, 0));
             b.result.unwrap().unwrap()
         }
     });
@@ -178,14 +188,22 @@ enum Phase {
     Cancel,
 }
 
-fn inject<B: SegmentedBackend>(phase: Phase, events: usize) {
+fn inject<B: SegmentedBackend>(
+    phase: Phase,
+    reads: usize,
+    writes: usize,
+    check_prepared: fn(&[B::Cell]),
+) {
+    let events = 1 + reads + writes + 1;
     for target in 0..events {
         let reason = if target == 0 {
             ConflictReason::Begin
         } else if target == events - 1 {
             ConflictReason::Validation
-        } else {
+        } else if target <= reads {
             ConflictReason::Read
+        } else {
+            ConflictReason::WriteLock
         };
         for (fault, count, expected) in [
             (
@@ -213,6 +231,8 @@ fn inject<B: SegmentedBackend>(phase: Phase, events: usize) {
                 Phase::Publish => {
                     let p = reserve(&db, &mut cx).prepare(&mut cx).unwrap();
                     let ptr = p.cells.as_ptr();
+                    let key = p.reserved.key;
+                    check_prepared(&p.cells);
                     let before = values(&db);
                     cx.probe.inject = failure;
                     let result = p.publish(&mut cx);
@@ -221,6 +241,9 @@ fn inject<B: SegmentedBackend>(phase: Phase, events: usize) {
                     assert_eq!((result.attempts, result.conflicts), expected_counts);
                     assert_eq!(values(&db), before);
                     assert_eq!(error.prepared.cells.as_ptr(), ptr);
+                    assert_eq!(error.prepared.reserved.key, key);
+                    assert_eq!(cx.probe.allocations, 1);
+                    check_prepared(&error.prepared.cells);
                     cx.probe.inject = Some((target, Fault::Conflict(reason), 1));
                     let res = error.prepared.publish(&mut cx);
                     res.result.unwrap();
@@ -254,25 +277,55 @@ fn inject<B: SegmentedBackend>(phase: Phase, events: usize) {
     }
 }
 
-fn failures<B: SegmentedBackend>() {
-    // begin, each read and write, then precommit.
-    inject::<B>(Phase::Reserve, 1 + 10 + 4 + 1);
-    inject::<B>(Phase::Publish, 1 + 11 + 9 + 1);
-    inject::<B>(Phase::Cancel, 1 + 5 + 3 + 1);
+fn failures<B: SegmentedBackend>(check: fn(&[B::Cell])) {
+    // Begin, each read and write, then precommit.
+    inject::<B>(Phase::Reserve, 10, 4, check);
+    inject::<B>(Phase::Publish, 11, 9, check);
+    inject::<B>(Phase::Cancel, 5, 3, check);
 }
 
 #[test]
 fn contenders_and_publication_retry() {
-    race::<GlobalLock>(true);
-    race::<Tl2>(false);
-    race::<Norec>(false);
+    race::<GlobalLock>(Some(ConflictReason::Begin));
+    race::<TwoPlsf>(Some(ConflictReason::WriteLock));
+    race::<Tl2>(None);
+    race::<Norec>(None);
+    race::<Dctl>(None);
+    race::<Dcotl>(None);
+    race::<Multiverse>(None);
 }
 
 #[test]
 fn failures_at_every_management_boundary() {
-    failures::<GlobalLock>();
-    failures::<Tl2>();
-    failures::<Norec>();
+    use stm_backends::{
+        DcotlWithCounters, DctlWithCounters, MultiverseWithCounters, TwoPlsfWithCounters,
+        model::SegmentFixture,
+    };
+    const READY: [u32; 6] = [0, 0, 4, 0, 0, 0];
+    fn exercise<B: SegmentFixture>() {
+        failures::<B>(|cells| {
+            B::check_segment(cells, true).unwrap();
+            let words: Vec<_> = cells.iter().map(|cell| B::cell_image(cell).0).collect();
+            assert_eq!(words, READY);
+        });
+    }
+    failures::<GlobalLock>(|cells| {
+        let words: Vec<_> = cells
+            .iter()
+            .map(|cell| cell.load(std::sync::atomic::Ordering::SeqCst))
+            .collect();
+        assert_eq!(words, READY);
+    });
+    exercise::<Tl2>();
+    exercise::<Norec>();
+    exercise::<Dctl>();
+    exercise::<Dcotl>();
+    exercise::<TwoPlsf>();
+    exercise::<Multiverse>();
+    exercise::<DctlWithCounters>();
+    exercise::<DcotlWithCounters>();
+    exercise::<TwoPlsfWithCounters>();
+    exercise::<MultiverseWithCounters>();
 }
 
 fn recovery<B: SegmentedBackend>() {
@@ -462,6 +515,10 @@ fn cancellation_preserves_cause_and_rejects_stale_rights() {
     recovery::<GlobalLock>();
     recovery::<Tl2>();
     recovery::<Norec>();
+    recovery::<Dctl>();
+    recovery::<Dcotl>();
+    recovery::<TwoPlsf>();
+    recovery::<Multiverse>();
 }
 
 #[test]
@@ -469,6 +526,10 @@ fn byte_and_epoch_limits_and_owner_binding() {
     limits::<GlobalLock>();
     limits::<Tl2>();
     limits::<Norec>();
+    limits::<Dctl>();
+    limits::<Dcotl>();
+    limits::<TwoPlsf>();
+    limits::<Multiverse>();
 }
 
 #[test]
@@ -476,6 +537,10 @@ fn private_program_bounds_are_tight() {
     instructions::<GlobalLock>();
     instructions::<Tl2>();
     instructions::<Norec>();
+    instructions::<Dctl>();
+    instructions::<Dcotl>();
+    instructions::<TwoPlsf>();
+    instructions::<Multiverse>();
 }
 
 #[test]

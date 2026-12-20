@@ -7,8 +7,13 @@ mod model;
 mod run;
 use model::*;
 use run::{call, snapshot};
+use std::{sync::mpsc, thread};
 use stm::{ConflictReason, Counters, Error, Policy, PoolOwner, SegmentedError};
-use stm_backends::{GlobalLock, Norec, NorecWithCounters, Tl2, Tl2WithCounters};
+use stm_backends::{
+    Dcotl, DcotlWithCounters, Dctl, DctlWithCounters, GlobalLock, Multiverse,
+    MultiverseWithCounters, Norec, NorecWithCounters, Tl2, Tl2WithCounters, TwoPlsf,
+    TwoPlsfWithCounters,
+};
 use stm_host::{CancelCause, GrowthError, Manager};
 use stm_spi::{Attempt, SegmentedBackend, SegmentedRebase, SegmentedStore};
 
@@ -136,6 +141,10 @@ fn independent_model() {
     sequential::<GlobalLock>(|_| {});
     sequential::<Tl2>(|_| {});
     sequential::<Norec>(|_| {});
+    sequential::<Dctl>(|_| {});
+    sequential::<Dcotl>(|_| {});
+    sequential::<TwoPlsf>(|_| {});
+    sequential::<Multiverse>(|_| {});
 }
 
 #[test]
@@ -168,6 +177,49 @@ fn independent_model_with_repeated_maintenance() {
     maintained::<Tl2WithCounters>(true);
     maintained::<Norec>(false);
     maintained::<NorecWithCounters>(true);
+    maintained::<Dctl>(false);
+    maintained::<DctlWithCounters>(true);
+    maintained::<Dcotl>(false);
+    maintained::<DcotlWithCounters>(true);
+    maintained::<TwoPlsf>(false);
+    maintained::<TwoPlsfWithCounters>(true);
+    maintained::<Multiverse>(false);
+    maintained::<MultiverseWithCounters>(true);
+}
+
+// Keep the only sender in the scope closure. If spawning the next worker
+// unwinds, dropping the sender lets the waiting worker exit before join.
+fn waiting_worker<'s>(
+    scope: &'s thread::Scope<'s, '_>,
+    task: impl FnOnce() -> u32 + Send + 's,
+) -> (mpsc::Sender<()>, thread::ScopedJoinHandle<'s, Option<u32>>) {
+    let (start, ready) = mpsc::channel();
+    let worker = scope.spawn(move || {
+        ready.recv().ok()?;
+        Some(task())
+    });
+    (start, worker)
+}
+
+#[test]
+fn first_worker_exits_if_the_second_cannot_start() {
+    thread::scope(|scope| {
+        let (start, first) = waiting_worker(scope, || panic!("worker started without permission"));
+        drop(start);
+        assert_eq!(first.join().unwrap(), None);
+    });
+}
+
+fn completed_within_limit(attempts: u32, conflicts: u32) -> bool {
+    matches!((attempts, conflicts), (1, 0) | (2, 1))
+}
+
+#[test]
+fn completed_request_must_fit_the_two_attempt_policy() {
+    assert!(completed_within_limit(1, 0));
+    assert!(completed_within_limit(2, 1));
+    assert!(!completed_within_limit(3, 2));
+    assert!(!completed_within_limit(2, 2));
 }
 
 fn native<B: SegmentedBackend>() {
@@ -179,11 +231,14 @@ fn native<B: SegmentedBackend>() {
             Ok(Value::Word(v))
         );
     }
-    std::thread::scope(|s| {
-        for writer in [false, true] {
+    let mut expected = snapshot(&db);
+    assert_eq!((expected[0], expected[20]), (6, 5));
+    let last = thread::scope(|s| {
+        let [(read, reader), (write, writer)] = [false, true].map(|writer| {
             let db = &db;
-            s.spawn(move || {
-                let mut cx = Context::new();
+            let mut cx = Context::new();
+            waiting_worker(s, move || {
+                let mut last = 60;
                 for i in 0..5000 {
                     let cancel = i % 3 == 0;
                     let x = if i % 2 == 0 { 30 } else { 60 };
@@ -196,7 +251,7 @@ fn native<B: SegmentedBackend>() {
                     if matches!(r.result, Err(SegmentedError::Stm(Error::RetryLimit { .. }))) {
                         assert_eq!((r.attempts, r.conflicts), (2, 2));
                     } else {
-                        assert_eq!(r.attempts, r.conflicts + 1);
+                        assert!(completed_within_limit(r.attempts, r.conflicts), "{r:?}");
                         let expected = if cancel {
                             Err(SegmentedError::Stm(Error::Aborted(if writer {
                                 7
@@ -207,16 +262,28 @@ fn native<B: SegmentedBackend>() {
                             Ok(Value::Word(if writer { x } else { 100 }))
                         };
                         assert_eq!(r.result, expected);
+                        if writer && !cancel {
+                            last = x;
+                        }
                     }
                 }
-            });
-        }
+                last
+            })
+        });
+        read.send(()).unwrap();
+        write.send(()).unwrap();
+        reader.join().unwrap().unwrap();
+        writer.join().unwrap().unwrap()
     });
     assert_eq!(
         call(&db, &mut cx, Op::Sum(false), policy()).result,
         Ok(Value::Word(100))
     );
-    assert!(covers(&snapshot(&db)));
+    expected[18..20].fill(last);
+    expected[14..16].fill(100 - last);
+    let actual = snapshot(&db);
+    assert_eq!(actual, expected);
+    assert!(covers(&actual));
 }
 
 #[test]
@@ -224,16 +291,23 @@ fn native_workers_without_history_logging() {
     native::<GlobalLock>();
     native::<Tl2>();
     native::<Norec>();
+    native::<Dctl>();
+    native::<Dcotl>();
+    native::<TwoPlsf>();
+    native::<Multiverse>();
 }
 
 #[test]
 fn pair_log_limits_and_reuse() {
     fn limits<B: SegmentedBackend>() {
         let db = Db::<B>::try_new([0; 13], 2, u64::MAX).unwrap();
+        let mut cx = Context::new();
         for v in [40, 60] {
-            call(&db, &mut Context::new(), Op::Push(record(v)), policy())
-                .result
-                .unwrap();
+            let r = call(&db, &mut cx, Op::Push(record(v)), policy());
+            assert_eq!(
+                (r.result, r.attempts, r.conflicts),
+                (Ok(Value::Word(v)), 1, 0)
+            );
         }
         let before = snapshot(&db);
         let pair = |cancel| {
@@ -270,6 +344,10 @@ fn pair_log_limits_and_reuse() {
     limits::<GlobalLock>();
     limits::<Tl2>();
     limits::<Norec>();
+    limits::<Dctl>();
+    limits::<Dcotl>();
+    limits::<TwoPlsf>();
+    limits::<Multiverse>();
 }
 
 #[test]
@@ -319,6 +397,7 @@ fn parked_publication_and_cross_segment_links_survive_rebase() {
         assert_eq!((r.attempts, r.conflicts), (1, 0));
         r.result.unwrap();
         state.publish();
+        check(&db, &state, 0, 2);
         check_request(&db, &mut state, &mut cx, push).unwrap();
         let original = snapshot(&db);
         let (old_head, old_link) = (original[0], original[20]);
@@ -369,6 +448,7 @@ fn parked_publication_and_cross_segment_links_survive_rebase() {
             let mut tx = db.begin(&mut seed).unwrap();
             tx.write(slot, state.image()[slot]).unwrap();
             tx.commit().unwrap();
+            check(&db, &state, 0, 0);
             check_request(&db, &mut state, &mut cx, Op::Sum(false)).unwrap();
         }
         check_request(&db, &mut state, &mut cx, Op::Pop).unwrap();
@@ -388,4 +468,12 @@ fn parked_publication_and_cross_segment_links_survive_rebase() {
     run::<Tl2WithCounters>();
     run::<Norec>();
     run::<NorecWithCounters>();
+    run::<Dctl>();
+    run::<DctlWithCounters>();
+    run::<Dcotl>();
+    run::<DcotlWithCounters>();
+    run::<TwoPlsf>();
+    run::<TwoPlsfWithCounters>();
+    run::<Multiverse>();
+    run::<MultiverseWithCounters>();
 }

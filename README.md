@@ -7,6 +7,13 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 [バックエンドの選び方と実装例](crates/stm-backends/README.md)と
 [追加4方式の仕様と制約](plan/rust_stm_implementation_plan.md#55-追加4方式)を参照してください。
 
+[区画を追加できる `SegmentedPool`](crates/stm-host/README.md#区画版の-dsl) も全7方式で使えます。
+ホストが取引外で区画を確保し、固定部と公開済み区画を一つの試行で更新します。
+現在は追加専用の `FreeList`、32ビット版、`SeqCst` が対象です。
+[型付きリストの例と履歴の再生](crates/stm-conformance/README.md#区画をまたぐ型付きリスト)、
+[方式別のメモリ費用](crates/stm-host/README.md#型付きリストのメモリ費用)、
+[版を持つ6方式の排他保守](docs/rebase.md)を参照してください。
+
 Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)と[全7方式の280行](bench/smoke-seven.toml)を
 同じバイナリで検査できます。両設定で異なるのは方式の一覧だけです。
 [G05 の判定と両設定の実行手順](bench/README.md)に沿って、標準5負荷の入力、生成された取引、

@@ -6,20 +6,26 @@ use stm_spi::{Entry, Fault, SegmentGuard};
 pub struct Segments<G>(pub G);
 
 pub trait Layout<C> {
+    #[cfg(feature = "2plsf-bounded")]
+    const SEGMENTED: bool;
+
     fn get<'a>(&'a self, fixed: &'a [C], slot: usize) -> Result<&'a C, Fault>;
 
-    /// Resolve the full write set before publishing or making NOrec odd.
+    /// Resolve a nonempty log before publication, including reader releases.
     /// The returned lookup is internal and used in unchanged log order.
     fn destinations<'a, const W: usize, M>(
         &'a self,
         fixed: &'a [C],
-        writes: &[Entry<M>],
+        entries: &[Entry<M>],
     ) -> Result<impl Fn(usize, usize) -> &'a C, Fault>
     where
         C: 'a;
 }
 
 impl<C> Layout<C> for () {
+    #[cfg(feature = "2plsf-bounded")]
+    const SEGMENTED: bool = false;
+
     #[inline]
     fn get<'a>(&'a self, fixed: &'a [C], slot: usize) -> Result<&'a C, Fault> {
         fixed.get(slot).ok_or(Fault::OutOfBounds)
@@ -34,12 +40,15 @@ impl<C> Layout<C> for () {
     where
         C: 'a,
     {
-        // Every entry was checked by write(). No extra stack array.
+        // Every entry was checked at read or write time. No extra stack array.
         Ok(move |_, slot| &fixed[slot])
     }
 }
 
 impl<C, G: SegmentGuard<C>> Layout<C> for Segments<G> {
+    #[cfg(feature = "2plsf-bounded")]
+    const SEGMENTED: bool = true;
+
     #[inline]
     fn get<'a>(&'a self, fixed: &'a [C], slot: usize) -> Result<&'a C, Fault> {
         if slot < fixed.len() {
@@ -52,15 +61,15 @@ impl<C, G: SegmentGuard<C>> Layout<C> for Segments<G> {
     fn destinations<'a, const W: usize, M>(
         &'a self,
         fixed: &'a [C],
-        writes: &[Entry<M>],
+        entries: &[Entry<M>],
     ) -> Result<impl Fn(usize, usize) -> &'a C, Fault>
     where
         C: 'a,
     {
         // Called only for nonempty logs. Never call the external guard
         // during writeback, even for TL2's second pass over the locks.
-        let mut cells = [self.get(fixed, writes[0].slot)?; W];
-        for (dst, entry) in cells.iter_mut().zip(writes).skip(1) {
+        let mut cells = [self.get(fixed, entries[0].slot)?; W];
+        for (dst, entry) in cells.iter_mut().zip(entries).skip(1) {
             *dst = self.get(fixed, entry.slot)?;
         }
         Ok(move |index, _| cells[index])

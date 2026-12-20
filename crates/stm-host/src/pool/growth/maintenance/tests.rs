@@ -1,8 +1,36 @@
-//! The boundary stores start two real updates below the production limit.
+//! The boundary stores start two counter advances below the production limit.
 //! Only fixture setup and deliberate corruption access private representation.
 use super::super::tests::{Db, budget, manager, published, reserve, shortage, values};
 use super::*;
-use stm_backends::{Norec, NorecWithCounters, Tl2, Tl2WithCounters, model::SegmentFixture};
+use stm_backends::{
+    Dcotl, DcotlWithCounters, Dctl, DctlWithCounters, Multiverse, MultiverseWithCounters, Norec,
+    NorecWithCounters, Tl2, Tl2WithCounters, TwoPlsf, TwoPlsfWithCounters,
+    model::{self, SegmentFixture},
+};
+
+// Compare the fixture's public projection. Backend unit tests also inspect
+// the hidden stamps, registrations, and history words.
+fn initial<B: SegmentFixture>() -> (u32, u32) {
+    match B::ID.split('-').next().unwrap() {
+        "tl2" | "norec" => (0, 0),
+        "dctl" | "dcotl" | "2plsf" => (1, 0),
+        "multiverse" => (2, 2),
+        _ => unreachable!(),
+    }
+}
+
+macro_rules! additional_backends {
+    ($check:ident) => {
+        $check::<Dctl>();
+        $check::<Dcotl>();
+        $check::<TwoPlsf>();
+        $check::<Multiverse>();
+        $check::<DctlWithCounters>();
+        $check::<DcotlWithCounters>();
+        $check::<TwoPlsfWithCounters>();
+        $check::<MultiverseWithCounters>();
+    };
+}
 use stm_spi::{Attempt, Backend, ConflictReason};
 
 type Cells = (usize, Vec<(u32, u32)>);
@@ -54,13 +82,14 @@ fn image<B: SegmentFixture, const N: usize, const S: usize>(
 
 fn rebase<B: SegmentFixture, const N: usize, const S: usize>(db: &mut PoolStore<B, N, S, 2, 1>) {
     let mut expected = image(db);
-    expected.counter = 0;
+    let (clock, metadata) = initial::<B>();
+    expected.counter = clock;
     for cell in expected
         .fixed
         .iter_mut()
         .chain(expected.segments.iter_mut().flat_map(|s| &mut s.1))
     {
-        cell.1 = 0;
+        cell.1 = metadata;
     }
     if let Some(pending) = &mut expected.pending {
         pending.maintained = true;
@@ -90,10 +119,69 @@ fn write<B: SegmentFixture, const N: usize, const S: usize>(
     slot: usize,
     value: u32,
 ) {
-    let mut scratch = B::scratch::<0, 1>();
-    let mut tx = db.begin(&mut scratch).unwrap();
+    write_as(db, &mut B::scratch::<0, 1>(), slot, value);
+}
+
+fn write_as<B: SegmentFixture, const N: usize, const S: usize>(
+    db: &PoolStore<B, N, S, 2, 1>,
+    scratch: &mut B::Scratch<0, 1>,
+    slot: usize,
+    value: u32,
+) {
+    let mut tx = db.begin(scratch).unwrap();
     tx.write(slot, value).unwrap();
     tx.commit().unwrap();
+}
+
+// Updates alone do not advance the clock for the contention-driven
+// protocols. Force exactly one real conflict after each successful update.
+fn advance<B: SegmentFixture>(db: &Db<B>, slot: usize) {
+    let mut reader = B::scratch::<1, 0>();
+    if B::ID.starts_with("dctl-") || B::ID.starts_with("dcotl-") {
+        let mut tx = db.begin(&mut reader).unwrap();
+        assert_eq!(tx.read(slot), Err(Fault::Conflict(ConflictReason::Read)));
+        tx.abort();
+    } else if B::ID.starts_with("2plsf-") {
+        let mut tx = db.begin(&mut reader).unwrap();
+        tx.read(slot).unwrap();
+        let mut other = B::scratch::<0, 1>();
+        let mut writer = db.begin(&mut other).unwrap();
+        writer.write(slot, 99).unwrap();
+        assert_eq!(
+            writer.commit(),
+            Err(Fault::Conflict(ConflictReason::WriteLock))
+        );
+        tx.abort();
+    }
+}
+
+// At saturated priority, an uncontended 2PLSF request can still commit.
+// A reader prevents the upgrade of RESERVED during reservation or cancel.
+fn with_reader<B: SegmentFixture, T>(db: &Db<B>, action: impl FnOnce() -> T) -> T {
+    if B::ID.starts_with("2plsf-") {
+        let mut reader = B::scratch::<1, 0>();
+        let mut tx = db.begin(&mut reader).unwrap();
+        tx.read(RESERVED).unwrap();
+        let result = action();
+        tx.abort();
+        result
+    } else {
+        action()
+    }
+}
+
+// Publication holds the exclusive table and cannot face a 2PLSF peer.
+// Inject at precommit only in that case, after staging all nine writes.
+fn fail_publication<'a, B: SegmentFixture>(
+    p: Prepared<'a, Db<B>>,
+    m: &mut Manager<B>,
+) -> PublishFailure<'a, Db<B>> {
+    if B::ID.starts_with("2plsf-") {
+        m.probe.inject = Some((21, Fault::VersionExhausted, 1));
+    }
+    let failed = single(p.publish(m)).unwrap_err();
+    assert_eq!(failed.error, EXHAUSTED);
+    failed
 }
 
 fn fresh<B: SegmentFixture>() -> Db<B> {
@@ -102,6 +190,7 @@ fn fresh<B: SegmentFixture>() -> Db<B> {
     let initial = B::fixed_image(&db.store.fixed).1.map(|c| c.0);
     db.store.fixed = B::near_limit(initial);
     write(&db, 14, 0);
+    advance(&db, 14);
     db
 }
 
@@ -115,10 +204,14 @@ const EXHAUSTED: GrowthError = GrowthError::Stm(Error::VersionExhausted);
 fn before_reservation<B: SegmentFixture>() {
     let mut db = fresh::<B>();
     write(&db, 15, 2);
+    advance(&db, 15);
     let err = shortage(&db);
     let mut m = manager::<B>();
     let before = image(&db);
-    assert_eq!(single(db.reserve(err, &mut m)).unwrap_err(), EXHAUSTED);
+    assert_eq!(
+        with_reader(&db, || single(db.reserve(err, &mut m)).unwrap_err()),
+        EXHAUSTED
+    );
     assert_eq!(image(&db), before);
     assert_eq!(m.probe.allocations, 0);
     rebase(&mut db);
@@ -143,11 +236,11 @@ fn publication<B: SegmentFixture>(counts: Option<(u64, u64)>) {
     let mut db = fresh::<B>();
     let mut m = manager::<B>();
     let r = single(db.reserve(shortage(&db), &mut m)).unwrap().unwrap();
+    advance(&db, RESERVED);
     let p = r.prepare(&mut m).unwrap();
     let ptr = p.cells.as_ptr();
     let before = image(&db);
-    let failed = single(p.publish(&mut m)).unwrap_err();
-    assert_eq!(failed.error, EXHAUSTED);
+    let failed = fail_publication(p, &mut m);
     assert_eq!(image(&db), before);
     assert_eq!(failed.prepared.cells.as_ptr(), ptr);
     B::check_segment(&failed.prepared.cells, true).unwrap();
@@ -206,18 +299,21 @@ fn cancellation<B: SegmentFixture>() {
         let mut m = manager::<B>();
         let original = values(&db);
         let r = single(db.reserve(shortage(&db), &mut m)).unwrap().unwrap();
+        advance(&db, RESERVED);
         let stale = r.key;
         let before = image(&db);
         let failed = match cause {
-            CancelCause::Requested => r.prepare(&mut m).unwrap().cancel(&mut m),
+            CancelCause::Requested => {
+                let p = r.prepare(&mut m).unwrap();
+                with_reader(&db, || p.cancel(&mut m))
+            }
             CancelCause::Allocation => {
                 m.probe.deny_allocation = true;
-                r.prepare(&mut m).unwrap_err()
+                with_reader(&db, || r.prepare(&mut m).unwrap_err())
             }
             CancelCause::Publication(_) => {
-                let failed = single(r.prepare(&mut m).unwrap().publish(&mut m)).unwrap_err();
-                assert_eq!(failed.error, EXHAUSTED);
-                failed.prepared.cancel(&mut m)
+                let failed = fail_publication(r.prepare(&mut m).unwrap(), &mut m);
+                with_reader(&db, || failed.prepared.cancel(&mut m))
             }
         };
         assert_eq!(
@@ -294,14 +390,17 @@ fn first_segment_with_an_ordinary_cell_before_the_header() {
         let budget = base + segment;
         let mut db = Offset::<B>::try_new([0; 14], 0, budget.into()).unwrap();
         let mut m = manager::<B>();
-        // A real commit makes the prefix version nonzero even when K = 0.
+        let metadata = initial::<B>().1;
+        rebase(&mut db);
+        rebase(&mut db);
+        // A real commit changes the prefix even when K = 0.
         write(&db, 0, 42);
         let mut expected = [0; 14];
         expected[0] = 42;
         expected[1 + USED_BYTES] = base;
         expected[1 + BUDGET] = budget;
         rebase(&mut db);
-        assert_eq!(image(&db).fixed, expected.map(|v| (v, 0)));
+        assert_eq!(image(&db).fixed, expected.map(|v| (v, metadata)));
         assert!(db.resume_growth().unwrap().is_none());
 
         let shortage = SegmentedError::PoolExhausted {
@@ -315,7 +414,7 @@ fn first_segment_with_an_ordinary_cell_before_the_header() {
         expected[1 + EPOCH] = 1;
         expected[1 + RESERVED_BYTES] = segment;
         rebase(&mut db);
-        assert_eq!(image(&db).fixed, expected.map(|v| (v, 0)));
+        assert_eq!(image(&db).fixed, expected.map(|v| (v, metadata)));
 
         let Some(Resumed::Reserved(r)) = db.resume_growth().unwrap() else {
             panic!()
@@ -331,20 +430,21 @@ fn first_segment_with_an_ordinary_cell_before_the_header() {
         expected[1 + RESERVED_BYTES] = 0;
         rebase(&mut db);
         let after = image(&db);
-        assert_eq!(after.fixed, expected.map(|v| (v, 0)));
+        assert_eq!(after.fixed, expected.map(|v| (v, metadata)));
         assert_eq!(
             after.segments,
-            [(ptr, vec![(0, 0), (0, 0), (2, 0), (0, 0), (0, 0), (0, 0)])]
+            [(ptr, [0, 0, 2, 0, 0, 0].map(|v| (v, metadata)).to_vec())]
         );
         assert!(db.resume_growth().unwrap().is_none());
         assert_eq!(m.probe.allocations, 1);
     }
     run::<Tl2>();
     run::<Norec>();
+    additional_backends!(run);
 }
 
 #[test]
-fn real_exhaustion_in_each_management_request_and_repeated_recovery() {
+fn management_exhaustion_and_repeated_recovery() {
     fn run<B: SegmentFixture>(counts: Option<(u64, u64)>) {
         before_reservation::<B>();
         publication::<B>(counts);
@@ -354,9 +454,19 @@ fn real_exhaustion_in_each_management_request_and_repeated_recovery() {
     run::<Norec>(None);
     run::<Tl2WithCounters>(Some((14, 1)));
     run::<NorecWithCounters>(Some((1, 0)));
+    run::<Dctl>(None);
+    run::<Dcotl>(None);
+    run::<Multiverse>(None);
+    run::<TwoPlsf>(None);
+    run::<DctlWithCounters>(Some((13, 2)));
+    run::<DcotlWithCounters>(Some((13, 2)));
+    run::<MultiverseWithCounters>(Some((1, 21)));
+    run::<TwoPlsfWithCounters>(Some((6, 0)));
 }
 
-fn prepared<B: SegmentFixture>(db: &mut Db<B>) -> &mut Vec<B::Cell> {
+fn prepared<B: SegmentFixture, const S: usize>(
+    db: &mut PoolStore<B, 13, S, 2, 1>,
+) -> &mut Vec<B::Cell> {
     let p = db.pending.get_mut().unwrap().as_mut().unwrap();
     let Phase::Prepared(cells, _) = &mut p.phase else {
         panic!()
@@ -408,6 +518,7 @@ fn inconsistent<B: SegmentFixture>() {
     db.pending.get_mut().unwrap().as_mut().unwrap().key = key;
     write(&db, 14, 0);
     let header = values(&db);
+    let mut editor = B::scratch::<0, 1>();
     for (slot, value) in [
         (PUBLISHED, 2),
         (PUBLISHED, u32::MAX),
@@ -427,12 +538,12 @@ fn inconsistent<B: SegmentFixture>() {
         (BUDGET, 1),
         (BUDGET + 1, 1),
     ] {
-        write(&db, slot, value);
+        write_as(&db, &mut editor, slot, value);
         rejected(&mut db, RebaseError::Mismatch);
         let before = image(&db);
         assert_eq!(db.resume_growth().err(), Some(RebaseError::Mismatch));
         assert_eq!(image(&db), before);
-        write(&db, slot, header[slot]);
+        write_as(&db, &mut editor, slot, header[slot]);
     }
     db.store.table.get_mut().unwrap().owner = usize::MAX;
     rejected(&mut db, RebaseError::Mismatch);
@@ -465,6 +576,7 @@ fn inconsistent<B: SegmentFixture>() {
 fn whole_store_checks_reject_inconsistent_tables_headers_and_rights() {
     inconsistent::<Tl2>();
     inconsistent::<Norec>();
+    additional_backends!(inconsistent);
     let mut db = fresh::<Tl2>();
     let mut m = manager::<Tl2>();
     let mut p = reserve(&db, &mut m).prepare(&mut m).unwrap();
@@ -478,13 +590,18 @@ fn whole_store_checks_reject_inconsistent_tables_headers_and_rights() {
     assert_eq!(db.resume_growth().err(), Some(RebaseError::NotRebased));
 }
 
-#[test]
-fn last_published_or_fixed_lock_prevents_all_resets_and_retrieval() {
-    use stm_backends::model::{tl2_locked_cell, tl2_locked_prefix};
-    let mut db = PoolStore::<Tl2, 13, 3, 2, 1>::try_new([0; 13], 2, u64::MAX).unwrap();
+fn rejection<B: SegmentFixture>(
+    invalid_cell: fn(u32) -> B::Cell,
+    invalid_prefix: fn([u32; 13]) -> B::Store<13>,
+) {
+    let mut db = PoolStore::<B, 13, 3, 2, 1>::try_new([0; 13], 2, u64::MAX).unwrap();
+    if B::ID.starts_with("2plsf-") {
+        let initial = B::fixed_image(&db.store.fixed).1.map(|c| c.0);
+        db.store.fixed = B::near_limit(initial);
+    }
     write(&db, 14, 42);
     write(&db, 20, 17);
-    let mut m = manager::<Tl2>();
+    let mut m = manager::<B>();
     let shortage = SegmentedError::PoolExhausted {
         owner: db.owner_id(),
         required: 5,
@@ -498,26 +615,52 @@ fn last_published_or_fixed_lock_prevents_all_resets_and_retrieval() {
     p.park().unwrap();
     let expected = image(&db);
     assert_ne!(expected.counter, 0);
-    assert_ne!(expected.fixed[RESERVED].1, 0);
-    assert_ne!(expected.segments[0].1[1].1, 0);
-    assert_ne!(expected.segments[1].1[1].1, 0);
+    if !B::ID.starts_with("2plsf-") {
+        let initial = initial::<B>().1;
+        assert_ne!(expected.fixed[RESERVED].1, initial);
+        assert_ne!(expected.segments[0].1[1].1, initial);
+        assert_ne!(expected.segments[1].1[1].1, initial);
+    }
 
     // Swap only between quiescent test fixtures. Neither constructor
     // provides a way to modify the lock held by an active transaction.
-    let mut locked = tl2_locked_cell(0);
-    std::mem::swap(
-        &mut locked,
-        &mut db.store.table.get_mut().unwrap().segments[1][5],
+    let mut invalid = invalid_cell(0);
+    let mv = B::ID.starts_with("multiverse-");
+    std::mem::swap(&mut invalid, &mut prepared(&mut db)[5]);
+    rejected(
+        &mut db,
+        if mv {
+            RebaseError::Mismatch
+        } else {
+            RebaseError::Locked
+        },
     );
-    rejected(&mut db, RebaseError::Locked);
     assert_eq!(db.resume_growth().err(), Some(RebaseError::NotRebased));
-    std::mem::swap(
-        &mut locked,
-        &mut db.store.table.get_mut().unwrap().segments[1][5],
-    );
+    std::mem::swap(&mut invalid, &mut prepared(&mut db)[5]);
     assert_eq!(image(&db), expected);
 
-    let mut locked = tl2_locked_prefix(expected.fixed.map(|cell| cell.0));
+    // Multiverse has no per-cell locks. Corrupt the last descriptor
+    // instead, preserving ownership of the removed cell throughout.
+    if mv {
+        let removed = db.store.table.get_mut().unwrap().segments[1].pop().unwrap();
+        rejected(&mut db, RebaseError::Mismatch);
+        assert_eq!(db.resume_growth().err(), Some(RebaseError::NotRebased));
+        db.store.table.get_mut().unwrap().segments[1].push(removed);
+    } else {
+        std::mem::swap(
+            &mut invalid,
+            &mut db.store.table.get_mut().unwrap().segments[1][5],
+        );
+        rejected(&mut db, RebaseError::Locked);
+        assert_eq!(db.resume_growth().err(), Some(RebaseError::NotRebased));
+        std::mem::swap(
+            &mut invalid,
+            &mut db.store.table.get_mut().unwrap().segments[1][5],
+        );
+    }
+    assert_eq!(image(&db), expected);
+
+    let mut locked = invalid_prefix(expected.fixed.map(|cell| cell.0));
     std::mem::swap(&mut db.store.fixed, &mut locked);
     rejected(&mut db, RebaseError::Locked);
     assert_eq!(db.resume_growth().err(), Some(RebaseError::NotRebased));
@@ -533,6 +676,19 @@ fn last_published_or_fixed_lock_prevents_all_resets_and_retrieval() {
     assert_eq!(m.probe.allocations, 1);
     assert_eq!(db.store.table.get_mut().unwrap().segments[2].as_ptr(), ptr);
     assert!(db.resume_growth().unwrap().is_none());
+}
+
+#[test]
+fn failed_checks_prevent_all_resets_and_retrieval() {
+    rejection::<Tl2>(model::tl2_locked_cell, model::tl2_locked_prefix);
+    rejection::<Dctl>(model::dctl_locked_cell, model::dctl_locked_prefix);
+    rejection::<Dcotl>(model::dctl_locked_cell, model::dctl_locked_prefix);
+    rejection::<DctlWithCounters>(model::dctl_locked_cell, model::dctl_locked_prefix);
+    rejection::<DcotlWithCounters>(model::dctl_locked_cell, model::dctl_locked_prefix);
+    rejection::<TwoPlsf>(model::two_plsf_locked_cell, model::two_plsf_locked_prefix);
+    rejection::<TwoPlsfWithCounters>(model::two_plsf_locked_cell, model::two_plsf_locked_prefix);
+    rejection::<Multiverse>(model::multiverse_used_cell, model::multiverse_odd_prefix);
+    rejection::<MultiverseWithCounters>(model::multiverse_used_cell, model::multiverse_odd_prefix);
 }
 
 #[test]
@@ -605,4 +761,5 @@ fn owner_space_includes_only_one_parked_descriptor() {
     }
     measure::<Tl2>();
     measure::<Norec>();
+    additional_backends!(measure);
 }

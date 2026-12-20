@@ -208,7 +208,7 @@ fn local_id_exhaustion_survives_a_clock_rebase() {
         let mut unassigned = deferred();
         let mut store = Measured::<Short, O>::init([10]);
         let mut tx = store
-            .begin::<_, _, Short, _, O>(&mut issued, &next)
+            .begin::<_, _, Short, _, O, _>(&mut issued, &next, ())
             .unwrap();
         tx.write(0, 11).unwrap();
         tx.commit().unwrap();
@@ -217,7 +217,7 @@ fn local_id_exhaustion_survives_a_clock_rebase() {
 
         let rejected = |s: &Store<1>, cx: &mut Scratch<1, 1, Counts>| {
             assert!(matches!(
-                s.begin::<_, _, Short, _, O>(cx, &next),
+                s.begin::<_, _, Short, _, O, _>(cx, &next, ()),
                 Err(Fault::VersionExhausted)
             ));
             assert_eq!((cx.me, next.load(SeqCst)), (0, LOCKED));
@@ -227,7 +227,7 @@ fn local_id_exhaustion_survives_a_clock_rebase() {
         state(&store, 1, [(11, 1, LOCKED - 1)]);
         store.clock.store(3, SeqCst);
         let mut tx = store
-            .begin::<_, _, Short, _, O>(&mut issued, &next)
+            .begin::<_, _, Short, _, O, _>(&mut issued, &next, ())
             .unwrap();
         tx.write(0, 99).unwrap();
         assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
@@ -237,7 +237,7 @@ fn local_id_exhaustion_survives_a_clock_rebase() {
         rejected(&store, &mut unassigned);
         state(&store, 1, [(11, 0, 0)]);
         let mut tx = store
-            .begin::<_, _, Short, _, O>(&mut issued, &next)
+            .begin::<_, _, Short, _, O, _>(&mut issued, &next, ())
             .unwrap();
         assert_eq!(tx.read(0), Ok(11));
         tx.write(0, 12).unwrap();

@@ -1,5 +1,5 @@
 //! G02-G04 for the segmented lowering. A contiguous logical image makes even
-//! malformed metadata reproducible. Physical allocation is tested separately.
+//! malformed metadata reproducible. Replay the typed list with real segments too.
 use super::{Action, Case, Definition, Event, History, Script, aot, model};
 use std::{cell::RefCell, marker::PhantomData};
 use stm::{
@@ -8,14 +8,93 @@ use stm::{
 };
 use stm_backends::GlobalLock;
 use stm_reference::{Input, Output, Scalar, SegmentedFailure, SegmentedOutcome};
-use stm_spi::{BeginError, SegmentedStore};
+use stm_spi::{BeginError, SegmentGuard, SegmentedBackend, SegmentedStore};
 
 include!("../segmented/program.rs");
 
 const OWNER: usize = 47;
 
-struct Fixture<'a, P, const N: usize> {
-    store: <GlobalLock as Backend>::Store<N>,
+trait Image<const N: usize>: SegmentedStore {
+    fn init(initial: [u32; N], published: usize) -> Self;
+    fn recover(self, initial: [u32; N]) -> [u32; N];
+}
+
+struct Flat<const N: usize>(<GlobalLock as Backend>::Store<N>);
+
+impl<const N: usize> Image<N> for Flat<N> {
+    fn init(initial: [u32; N], _: usize) -> Self {
+        Self(GlobalLock::init(initial))
+    }
+    fn recover(self, _: [u32; N]) -> [u32; N] {
+        GlobalLock::into_values(self.0)
+    }
+}
+
+impl<const N: usize> SegmentedStore for Flat<N> {
+    type Backend = GlobalLock;
+    type Tx<'a, const R: usize, const W: usize> = <GlobalLock as Backend>::Tx<'a, N, R, W>;
+    fn begin<'a, const R: usize, const W: usize>(
+        &'a self,
+        scratch: &'a mut <GlobalLock as Backend>::Scratch<R, W>,
+    ) -> Result<Self::Tx<'a, R, W>, BeginError> {
+        GlobalLock::begin(&self.0, scratch).map_err(BeginError::Fault)
+    }
+}
+
+// Only the published prefix is materialized. Its length comes from the
+// fixture, independently of the (possibly malformed) logical header.
+struct Physical<B: SegmentedBackend> {
+    fixed: B::Store<13>,
+    segments: Vec<Vec<B::Cell>>,
+}
+
+struct Guard<'a, C>(&'a [Vec<C>]);
+impl<C> SegmentGuard<C> for Guard<'_, C> {
+    fn cell(&self, offset: usize) -> Option<&C> {
+        self.0.get(offset / 4)?.get(offset % 4)
+    }
+}
+
+impl<B: SegmentedBackend> Image<21> for Physical<B> {
+    fn init(initial: [u32; 21], published: usize) -> Self {
+        assert!(published <= 2);
+        Self {
+            fixed: B::init(initial[..13].try_into().unwrap()),
+            segments: initial[13..13 + 4 * published]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|words| words.iter().copied().map(B::init_cell).collect())
+                .collect(),
+        }
+    }
+    fn recover(self, mut initial: [u32; 21]) -> [u32; 21] {
+        // Leave the reference image's inaccessible padding unchanged.
+        initial[..13].copy_from_slice(&B::into_values(self.fixed));
+        for (i, cell) in self.segments.into_iter().flatten().enumerate() {
+            initial[13 + i] = B::into_value(cell);
+        }
+        initial
+    }
+}
+
+impl<B: SegmentedBackend> SegmentedStore for Physical<B> {
+    type Backend = B;
+    type Tx<'a, const R: usize, const W: usize>
+        = B::SegmentTx<'a, 13, R, W, Guard<'a, B::Cell>>
+    where
+        Self: 'a;
+    fn begin<'a, const R: usize, const W: usize>(
+        &'a self,
+        scratch: &'a mut B::Scratch<R, W>,
+    ) -> Result<Self::Tx<'a, R, W>, BeginError> {
+        B::begin_with_segments(&self.fixed, scratch, Guard(&self.segments))
+            .map_err(BeginError::Fault)
+    }
+}
+
+struct Fixture<'a, P, S> {
+    store: S,
     pool: PhantomData<P>,
     base: usize,
     script: &'a Script,
@@ -94,10 +173,10 @@ impl<T: Attempt> Attempt for Recorded<'_, T> {
     }
 }
 
-impl<P, const N: usize> SegmentedStore for Fixture<'_, P, N> {
-    type Backend = GlobalLock;
+impl<P, S: SegmentedStore> SegmentedStore for Fixture<'_, P, S> {
+    type Backend = S::Backend;
     type Tx<'a, const R: usize, const W: usize>
-        = Recorded<'a, <GlobalLock as Backend>::Tx<'a, N, R, W>>
+        = Recorded<'a, S::Tx<'a, R, W>>
     where
         Self: 'a;
     fn begin<'a, const R: usize, const W: usize>(
@@ -105,8 +184,12 @@ impl<P, const N: usize> SegmentedStore for Fixture<'_, P, N> {
         scratch: &'a mut <Self::Backend as Backend>::Scratch<R, W>,
     ) -> Result<Self::Tx<'a, R, W>, BeginError> {
         self.log.borrow_mut().push(History::default());
-        let result =
-            inject(&self.log, self.script).and_then(|()| GlobalLock::begin(&self.store, scratch));
+        let result = inject(&self.log, self.script).and_then(|()| {
+            self.store.begin(scratch).map_err(|error| match error {
+                BeginError::Fault(fault) => fault,
+                BeginError::Poisoned => unreachable!(),
+            })
+        });
         self.log
             .borrow_mut()
             .last_mut()
@@ -121,7 +204,7 @@ impl<P, const N: usize> SegmentedStore for Fixture<'_, P, N> {
     }
 }
 
-impl<P, const N: usize> PoolOwner for Fixture<'_, P, N> {
+impl<P, S: SegmentedStore> PoolOwner for Fixture<'_, P, S> {
     type Pool = P;
     fn owner_id(&self) -> usize {
         OWNER
@@ -135,20 +218,21 @@ fn sweep<P, const N: usize, T>(
     d: Definition,
     initial: [u32; N],
     run: impl Fn(
-        &Fixture<'_, P, N>,
+        &Fixture<'_, P, Flat<N>>,
         &mut grow::Context<GlobalLock, 32, 32>,
         Policy,
     ) -> SegmentedReport<T>,
     encode: impl Fn(T) -> Output,
 ) {
-    sweep_with(d, initial, grow::Context::new(), run, encode);
+    sweep_with(d, initial, 0, grow::Context::new(), run, encode);
 }
 
-fn sweep_with<P, const N: usize, T, C>(
+fn sweep_with<P, const N: usize, T, C, S: Image<N>>(
     d: Definition,
     initial: [u32; N],
+    published: usize,
     mut cx: C,
-    run: impl Fn(&Fixture<'_, P, N>, &mut C, Policy) -> SegmentedReport<T>,
+    run: impl Fn(&Fixture<'_, P, S>, &mut C, Policy) -> SegmentedReport<T>,
     encode: impl Fn(T) -> Output,
 ) -> (u32, usize, usize) {
     let program = d.program();
@@ -160,7 +244,7 @@ fn sweep_with<P, const N: usize, T, C>(
     let mut compare = |case: &Case<N, ()>| {
         let (expected, outcome, cells, steps) = model::segmented(program, &d.inputs, case);
         let db = Fixture {
-            store: GlobalLock::init(initial),
+            store: S::init(initial, published),
             pool: PhantomData,
             base,
             script: &case.script,
@@ -182,12 +266,19 @@ fn sweep_with<P, const N: usize, T, C>(
             attempts: r.attempts,
             conflicts: r.conflicts,
         };
-        assert_eq!(actual, outcome, "{} {case:?}", d.name);
-        assert_eq!(GlobalLock::into_values(db.store), cells);
+        assert_eq!(actual, outcome, "{} {} {case:?}", S::Backend::ID, d.name);
+        assert_eq!(
+            db.store.recover(initial),
+            cells,
+            "{} {} {case:?}",
+            S::Backend::ID,
+            d.name
+        );
         if actual.result.is_err() {
             assert_eq!(cells, initial);
         }
         let mut history = db.log.into_inner();
+        assert_eq!(history.len(), steps.len());
         let terminal = actual.result.err().map(|e| match e {
             SegmentedFailure::Fault(f) => f,
             SegmentedFailure::PoolExhausted { .. } => Fault::WouldBlock,
@@ -206,7 +297,7 @@ fn sweep_with<P, const N: usize, T, C>(
                 };
             }
         }
-        assert_eq!(history, expected, "{} {case:?}", d.name);
+        assert_eq!(history, expected, "{} {} {case:?}", S::Backend::ID, d.name);
         history
     };
     let mut case = Case::new(initial, ());
@@ -342,8 +433,8 @@ fn retry_reloads_the_pre_attempt_free_count() {
     );
     assert_eq!((expected.attempts, expected.conflicts), (2, 1));
     assert_eq!(cells, initial);
-    let db = Fixture::<SegmentedPool<2, 2, 1, FreeList>, 19> {
-        store: GlobalLock::init(initial),
+    let db = Fixture::<SegmentedPool<2, 2, 1, FreeList>, Flat<19>> {
+        store: Flat::init(initial, 0),
         pool: PhantomData,
         base: 0,
         script: &case.script,
@@ -361,7 +452,7 @@ fn retry_reloads_the_pre_attempt_free_count() {
         })
     );
     assert_eq!((report.attempts, report.conflicts), (2, 1));
-    assert_eq!(GlobalLock::into_values(db.store), initial);
+    assert_eq!(db.store.recover(initial), initial);
 }
 
 #[test]
@@ -401,6 +492,18 @@ fn mixed_module_reconstructs_fixed_bitmap_and_segmented_free_list() {
 
 #[test]
 fn seglist_bounds_all_budgets_and_retry_positions() {
+    use stm_backends::{Dcotl, Dctl, Multiverse, Norec, Tl2, TwoPlsf};
+    seglist_sweep::<Flat<21>>();
+    seglist_sweep::<Physical<GlobalLock>>();
+    seglist_sweep::<Physical<Tl2>>();
+    seglist_sweep::<Physical<Norec>>();
+    seglist_sweep::<Physical<Dctl>>();
+    seglist_sweep::<Physical<Dcotl>>();
+    seglist_sweep::<Physical<TwoPlsf>>();
+    seglist_sweep::<Physical<Multiverse>>();
+}
+
+fn seglist_sweep<S: Image<21>>() {
     use stm_workloads::seglist::{self, Record};
     type Shape = SegmentedPool<2, 1, 1, FreeList, Record>;
     let x = Record {
@@ -421,12 +524,22 @@ fn seglist_bounds_all_budgets_and_retry_positions() {
     };
     macro_rules! check {
         ($name:ident,$state:expr,$out:expr $(,$arg:expr=>$input:expr)*)=>{{
-            let d=Definition::compile(include_str!("../../../stm-workloads/src/seglist.rs"),stringify!($name),seglist::$name::PROGRAM_HASH,seglist::$name::K,vec![Input::SegmentedPool{base:0,owner:OWNER},$($input),*]);
-            let bounds=(d.k,d.program().effects().read_bound(),d.program().effects().write_bound());
-            assert_eq!(bounds,(seglist::$name::K,seglist::$name::READ_BOUND,seglist::$name::WRITE_BOUND));
-            let actual=sweep_with::<Shape,_,_,_>(d,$state,seglist::Context::<GlobalLock,13,10>::new(),
-                |db,cx,p|seglist::$name::bind(db,db.pool() $(,$arg)*).unwrap().run(cx,p),$out);
-            eprintln!("seglist {} line={} K/R/W={bounds:?} observed={actual:?}",stringify!($name),line!());
+            let d = Definition::compile(
+                include_str!("../../../stm-workloads/src/seglist.rs"),
+                stringify!($name), seglist::$name::PROGRAM_HASH, seglist::$name::K,
+                vec![Input::SegmentedPool { base: 0, owner: OWNER }, $($input),*],
+            );
+            let effects = d.program().effects();
+            let bounds = (d.k, effects.read_bound(), effects.write_bound());
+            assert_eq!(bounds, (seglist::$name::K, seglist::$name::READ_BOUND, seglist::$name::WRITE_BOUND));
+            let (words, published) = $state;
+            let actual = sweep_with::<Shape, _, _, _, S>(
+                d, words, published, seglist::Context::<S::Backend, 13, 10>::new(),
+                |db, cx, p| seglist::$name::bind(db, db.pool() $(, $arg)*).unwrap().run(cx, p),
+                $out,
+            );
+            eprintln!("seglist {} line={} K/R/W={bounds:?} observed={actual:?} store={}",
+                stringify!($name), line!(), std::any::type_name::<S>());
         }};
     }
     let mut empty = [0; 21];
@@ -441,7 +554,7 @@ fn seglist_bounds_all_budgets_and_retry_positions() {
     pair[0] = 6;
     pair[4] = 2;
     pair[17..21].copy_from_slice(&[3, 60, 60, 5]);
-    for image in [empty, single, grown, pair] {
+    for image in [(empty, 1), (single, 1), (grown, 2), (pair, 2)] {
         check!(push,image,Output::U32,x=>input(x));
         check!(pop, image, output);
         for cancel in [false, true] {
@@ -460,9 +573,9 @@ fn seglist_bounds_all_budgets_and_retry_positions() {
     ] {
         let mut malformed = pair;
         malformed[slot] = value;
-        check!(sum,malformed,Output::U32,false=>Input::Bool(false));
-        check!(replace_pair,malformed,Output::U32,x=>input(x),y=>input(y),false=>Input::Bool(false));
+        check!(sum,(malformed,2),Output::U32,false=>Input::Bool(false));
+        check!(replace_pair,(malformed,2),Output::U32,x=>input(x),y=>input(y),false=>Input::Bool(false));
     }
     pair[14..16].fill(u32::MAX);
-    check!(sum,pair,Output::U32,false=>Input::Bool(false));
+    check!(sum,(pair,2),Output::U32,false=>Input::Bool(false));
 }

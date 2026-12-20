@@ -1,6 +1,7 @@
 //! Invoke a newly bound generated call. Never carry a reference across attempts.
 use super::model::*;
-use stm::{Policy, PoolOwner, SegmentedReport};
+use stm::{Backend, ConflictReason, Fault, Policy, PoolOwner, SegmentedReport};
+use stm_backends::{Dcotl, DcotlWithCounters, Dctl, DctlWithCounters};
 use stm_spi::{Attempt, SegmentedBackend, SegmentedStore};
 
 pub fn call<B: SegmentedBackend>(
@@ -23,16 +24,38 @@ pub fn call<B: SegmentedBackend>(
     }
 }
 
-pub fn snapshot<B: SegmentedBackend>(db: &Db<B>) -> Image {
-    let mut scratch = B::scratch::<21, 0>();
-    let mut tx = db.begin(&mut scratch).unwrap();
+pub fn deferred_clock<B: Backend>() -> bool {
+    matches!(
+        B::ID,
+        Dctl::ID | Dcotl::ID | DctlWithCounters::ID | DcotlWithCounters::ID
+    )
+}
+
+fn read_image(tx: &mut impl Attempt) -> Result<(Image, usize), Fault> {
     let mut state = [0; 21];
-    let k = tx.read(4).unwrap();
+    let k = tx.read(4)?;
     assert!((1..=2).contains(&k));
     let n = 13 + 4 * k as usize;
     for (slot, value) in state[..n].iter_mut().enumerate() {
-        *value = tx.read(slot).unwrap();
+        *value = tx.read(slot)?;
     }
+    Ok((state, n))
+}
+
+// Outside scheduled attempts, a different DCTL/DCOTL worker can conflict
+// with the last writer at the current tick. That conflict advances the
+// clock, so one fresh read of the entire quiescent store must suffice.
+pub fn snapshot<B: SegmentedBackend>(db: &Db<B>) -> Image {
+    let mut scratch = B::scratch::<21, 0>();
+    let mut tx = db.begin(&mut scratch).unwrap();
+    let (state, n) = match read_image(&mut tx) {
+        Err(Fault::Conflict(ConflictReason::Read)) if deferred_clock::<B>() => {
+            tx.abort();
+            tx = db.begin(&mut scratch).unwrap();
+            read_image(&mut tx).unwrap()
+        }
+        result => result.unwrap(),
+    };
     tx.commit().unwrap();
     let mut probe = db.begin(&mut scratch).unwrap();
     assert_eq!(probe.read(n), Err(stm::Fault::OutOfBounds));

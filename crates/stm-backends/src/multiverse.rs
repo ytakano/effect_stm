@@ -6,12 +6,14 @@
 //! Versioned execution ends at the first write. Updates must still acquire
 //! the original sequence and serialize at the next even publication.
 
+use crate::layout::{Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
     diagnostics::{Counts, Diagnostics},
 };
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Rebase, RebaseError};
+use stm_spi::{SegmentGuard, SegmentedBackend, SegmentedRebase};
 
 const START: u32 = 2;
 const READERS: usize = 8;
@@ -34,7 +36,7 @@ pub struct Store<const N: usize> {
 }
 
 #[repr(C)]
-struct Cell {
+pub struct Cell {
     value: AtomicU32,
     from: AtomicU32,
     history: [Version; HISTORY],
@@ -75,7 +77,16 @@ pub struct Scratch<const R: usize, const W: usize, D> {
     versioned_next: bool,
 }
 
-pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer, D> {
+pub struct Tx<
+    'a,
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D,
+    L: Layout<Cell> = (),
+> {
+    layout: L,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W, D>,
     start: u32,
@@ -98,16 +109,12 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
         Store {
             seq: AtomicU32::new(START),
             readers: Default::default(),
-            cells: initial.map(|value| Cell {
-                value: AtomicU32::new(value),
-                from: AtomicU32::new(START),
-                history: Default::default(),
-            }),
+            cells: initial.map(Self::init_cell),
         }
     }
 
     fn into_values<const N: usize>(store: Store<N>) -> [u32; N] {
-        store.cells.map(|cell| cell.value.into_inner())
+        store.cells.map(Self::into_value)
     }
 
     fn scratch<const R: usize, const W: usize>() -> Scratch<R, W, D> {
@@ -128,6 +135,25 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W, D>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
+        Tx::begin(store, scratch, ())
+    }
+}
+
+impl<
+    'a,
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D: Diagnostics,
+    L: Layout<Cell>,
+> Tx<'a, N, R, W, H, D, L>
+{
+    fn begin(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W, D>,
+        layout: L,
+    ) -> Result<Self, Fault> {
         scratch.log.reset();
         let start = atomic::load::<H>(&store.seq);
         let conflict = Fault::Conflict(ConflictReason::Begin);
@@ -157,6 +183,7 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
             scratch.versioned_next = false;
         }
         Ok(Tx {
+            layout,
             store,
             scratch,
             start,
@@ -164,6 +191,36 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
             owns_sequence: false,
             hook: PhantomData,
         })
+    }
+}
+
+impl<H: Observer, D: Diagnostics> SegmentedBackend for Bounded<H, D> {
+    type Cell = Cell;
+    fn init_cell(value: u32) -> Cell {
+        Cell {
+            value: AtomicU32::new(value),
+            from: AtomicU32::new(START),
+            history: Default::default(),
+        }
+    }
+    fn into_value(cell: Cell) -> u32 {
+        cell.value.into_inner()
+    }
+
+    type SegmentTx<'a, const N: usize, const R: usize, const W: usize, G: SegmentGuard<Cell>> =
+        Tx<'a, N, R, W, H, D, Segments<G>>;
+    fn begin_with_segments<
+        'a,
+        const N: usize,
+        const R: usize,
+        const W: usize,
+        G: SegmentGuard<Cell>,
+    >(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W, D>,
+        guard: G,
+    ) -> Result<Self::SegmentTx<'a, N, R, W, G>, Fault> {
+        Tx::begin(store, scratch, Segments(guard))
     }
 }
 
@@ -176,6 +233,43 @@ impl<H: Observer, D: Diagnostics> crate::model::FixedFixture for Bounded<H, D> {
         atomic::reset(&store.seq, u32::MAX - 5);
         store
     }
+}
+
+#[cfg(feature = "test-hooks")]
+impl<H: Observer, D: Diagnostics> crate::model::SegmentFixture for Bounded<H, D> {
+    fn near_limit<const N: usize>(initial: [u32; N]) -> Store<N> {
+        <Self as crate::model::FixedFixture>::near_boundary(initial)
+    }
+
+    fn fixed_image<const N: usize>(store: &Store<N>) -> (u32, [(u32, u32); N]) {
+        (
+            atomic::load::<Native>(&store.seq),
+            store.cells.each_ref().map(Self::cell_image),
+        )
+    }
+
+    fn cell_image(cell: &Cell) -> (u32, u32) {
+        (
+            atomic::load::<Native>(&cell.value),
+            atomic::load::<Native>(&cell.from),
+        )
+    }
+}
+
+/// A fresh fixture left in the middle of an update.
+#[cfg(feature = "test-hooks")]
+pub fn multiverse_odd_prefix<const N: usize>(initial: [u32; N]) -> Store<N> {
+    let store = Multiverse::init(initial);
+    atomic::reset(&store.seq, START + 1);
+    store
+}
+
+/// A new cell that fails the prepared segment check.
+#[cfg(feature = "test-hooks")]
+pub fn multiverse_used_cell(value: u32) -> Cell {
+    let cell = Multiverse::init_cell(value);
+    atomic::reset(&cell.from, START + 2);
+    cell
 }
 
 impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
@@ -192,7 +286,36 @@ impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
         // No pre-maintenance snapshot can resume. Exclude every old
         // interval before readers can register the same stamps again.
         atomic::reset(&store.seq, START);
-        for cell in &store.cells {
+        Self::reset_segment(&mut store.cells);
+        Ok(())
+    }
+}
+
+impl<H: Observer, D: Diagnostics> SegmentedRebase for Bounded<H, D> {
+    fn fixed_word<const N: usize>(store: &mut Store<N>, slot: usize) -> Option<u32> {
+        Some(atomic::load::<Native>(&store.cells.get(slot)?.value))
+    }
+
+    fn check_segment(cells: &[Cell], prepared: bool) -> Result<(), RebaseError> {
+        // Published cells have no individual locks or registrations.
+        if prepared {
+            for cell in cells {
+                if atomic::load::<Native>(&cell.from) != START
+                    || cell.history.iter().any(|old| {
+                        atomic::load::<Native>(&old.from) != 0
+                            || atomic::load::<Native>(&old.until) != 0
+                            || atomic::load::<Native>(&old.value) != 0
+                    })
+                {
+                    return Err(RebaseError::Mismatch);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_segment(cells: &mut [Cell]) {
+        for cell in cells {
             atomic::reset(&cell.from, START);
             for old in &cell.history {
                 atomic::reset(&old.from, 0);
@@ -200,7 +323,6 @@ impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
                 atomic::reset(&old.value, 0);
             }
         }
-        Ok(())
     }
 }
 
@@ -258,7 +380,9 @@ impl Cell {
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D> Tx<'_, N, R, W, H, D> {
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>>
+    Tx<'_, N, R, W, H, D, L>
+{
     fn unregister(&mut self) {
         if let Some(entry) = self.registration.take() {
             atomic::store::<H>(entry, 0);
@@ -275,16 +399,16 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D> Tx<'_, N, R
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D> Drop
-    for Tx<'_, N, R, W, H, D>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>> Drop
+    for Tx<'_, N, R, W, H, D, L>
 {
     fn drop(&mut self) {
         self.cleanup();
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics>
-    Tx<'_, N, R, W, H, D>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
+    Tx<'_, N, R, W, H, D, L>
 {
     fn publish(&mut self) -> Result<(), Fault> {
         let Scratch { log, counts, .. } = &mut *self.scratch;
@@ -318,14 +442,19 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
             }
             if len != 0 {
                 for (slot, save) in plans {
-                    *save = self.store.cells[slot].plan::<H>(&readers[..len], counts)?;
+                    let cell = self.layout.get(&self.store.cells, slot)?;
+                    *save = cell.plan::<H>(&readers[..len], counts)?;
                 }
             }
         }
         // No write (including an old value) until every destination
         // is known. Only write() and plan() supply indices below.
-        for write in log.writes() {
-            let cell = &self.store.cells[write.slot];
+        let writes = log.writes();
+        let destination = self
+            .layout
+            .destinations::<W, _>(&self.store.cells, writes)?;
+        for (i, write) in writes.iter().enumerate() {
+            let cell = destination(i, write.slot);
             let save = write.metadata;
             if save.from != 0 {
                 let old = &cell.history[save.index];
@@ -342,11 +471,11 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics> Attempt
-    for Tx<'_, N, R, W, H, D>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
+    Attempt for Tx<'_, N, R, W, H, D, L>
 {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
-        let cell = self.store.cells.get(slot).ok_or(Fault::OutOfBounds)?;
+        let cell = self.layout.get(&self.store.cells, slot)?;
         let Scratch {
             log,
             counts,
@@ -382,9 +511,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
     }
 
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
-        if slot >= N {
-            return Err(Fault::OutOfBounds);
-        }
+        self.layout.get(&self.store.cells, slot)?;
         let Scratch { log, counts, .. } = &mut *self.scratch;
         log.write_with_scan(slot, value, Save::default(), || counts.scan())?;
         if self.registration.is_some() {
@@ -412,3 +539,6 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod segmented_tests;

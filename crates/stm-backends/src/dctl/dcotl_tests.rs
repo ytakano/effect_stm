@@ -139,12 +139,12 @@ fn failed_start_abort_stale_commit_and_saturation_allow_reuse() {
     let mut cx = DcotlWithCounters::scratch::<1, 1>();
     let next = AtomicU32::new(core::mem::take(&mut cx.me));
     assert!(matches!(
-        store.begin::<_, _, Native, _, true>(&mut cx, &AtomicU32::new(LOCKED)),
+        store.begin::<_, _, Native, _, true, _>(&mut cx, &AtomicU32::new(LOCKED), ()),
         Err(Fault::VersionExhausted)
     ));
     state(&store, 1, [(1, 0, 0), (2, 0, 0)]);
     let mut tx = store
-        .begin::<_, _, Native, _, true>(&mut cx, &next)
+        .begin::<_, _, Native, _, true, _>(&mut cx, &next, ())
         .unwrap();
     tx.write(0, 99).unwrap();
     assert_eq!(tx.read(2), Err(Fault::OutOfBounds));
