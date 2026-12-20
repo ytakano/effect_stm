@@ -13,8 +13,10 @@ use observe::{Gate, Observed, Recorder};
 use std::thread;
 use stm::{Backend, ConflictReason, Error, Policy, Report};
 use stm_backends::{
-    Dctl, GlobalLock, Norec, Tl2,
-    model::{Dctl as ModelDctl, Global, Norec as ModelNorec, Step, Tl2 as ModelTl2},
+    Dcotl, Dctl, GlobalLock, Norec, Tl2,
+    model::{
+        Dcotl as ModelDcotl, Dctl as ModelDctl, Global, Norec as ModelNorec, Step, Tl2 as ModelTl2,
+    },
 };
 
 stm::stm_module! {
@@ -134,8 +136,8 @@ fn stopped<B: Backend>(
     });
     if limit > 1 {
         // C10: both contexts must be immediately reusable on this store.
-        // DCTL switches writers twice at the current tick.
-        let retries = u32::from(B::ID == Dctl::ID);
+        // DCTL and DCOTL switch writers twice at the current tick.
+        let retries = u32::from(matches!(B::ID, Dctl::ID | Dcotl::ID));
         for (cx, next) in [(&mut second, 2), (&mut first, 3)] {
             assert_eq!(
                 Inc.run(&db, cx, 1 + retries),
@@ -316,9 +318,28 @@ fn c07_dctl_without_a_shared_log() {
 }
 
 #[test]
+fn c05_c06_c07_c10_dcotl() {
+    contention::<ModelDcotl<Recorder>>(false, ConflictReason::Read);
+}
+
+#[test]
+fn c07_dcotl_without_a_shared_log() {
+    concurrent::<Dcotl>();
+}
+
+#[test]
 fn dctl_switching_workers_ticks_even_on_the_last_attempt() {
+    switching_workers::<Dctl>();
+}
+
+#[test]
+fn dcotl_switching_workers_ticks_even_on_the_last_attempt() {
+    switching_workers::<Dcotl>();
+}
+
+fn switching_workers<B: Backend>() {
     for limit in [1, 2] {
-        let db = Db::<Dctl>::new([0; 2]);
+        let db = Db::<B>::new([0; 2]);
         let mut first = Cx::new();
         let mut second = Cx::new();
         for n in [1, 2] {
@@ -623,7 +644,16 @@ fn typed_receipts_without_an_observer() {
 
 #[test]
 fn dctl_reader_after_a_tick_checks_a_paused_publisher_before_loading() {
-    let db = Db::<Observed<ModelDctl<Recorder>>>::new([60, 40]);
+    paused_publisher::<ModelDctl<Recorder>>();
+}
+
+#[test]
+fn dcotl_reader_after_a_tick_checks_a_paused_publisher_before_loading() {
+    paused_publisher::<ModelDcotl<Recorder>>();
+}
+
+fn paused_publisher<B: Backend>() {
+    let db = Db::<Observed<B>>::new([60, 40]);
     let mut reader = Cx::new();
     thread::scope(|s| {
         let (gate, port) = Gate::new();

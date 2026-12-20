@@ -322,7 +322,7 @@ fn replay<B: Backend>() {
     let (name, choices) = selection.trim().split_once(' ').unwrap();
     if let Some(&case) = CASES.iter().find(|c| c.0 == name) {
         replay_one::<B, _>(case, choices);
-    } else if let Some(&case) = DEFERRED.iter().find(|c| c.name() == name) {
+    } else if let Some(&case) = DEFERRED.iter().chain(OVERWRITES).find(|c| c.name() == name) {
         replay_one::<B, _>(case, choices);
     } else {
         extensions::replay::<B>(name, choices);
@@ -450,4 +450,25 @@ fn exhaustive_dctl() {
 #[ignore = "manual replay of one line from target/stm-opacity/{,deferred-}dctl-bounded.txt"]
 fn replay_dctl() {
     replay::<ModelDctl<Recorder>>();
+}
+
+// Worker 0 reads its own earlier version. A blind overwrite by worker 1
+// can change the writer while preserving the version, even under a lock
+// later acquired by worker 0. The reverse order also permits a blind write.
+const OVERWRITES: &[Deferred] = &[Deferred {
+    case: Case("read-own-overwritten", [0, 100], [Inc, Publish(30)]),
+    tick: false,
+}];
+
+#[test]
+fn exhaustive_dcotl() {
+    exhaust::<ModelDcotl<Recorder>, _>("", CASES);
+    exhaust::<ModelDcotl<Recorder>, _>("deferred-", DEFERRED);
+    exhaust::<ModelDcotl<Recorder>, _>("overwrite-", OVERWRITES);
+}
+
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/{,deferred-,overwrite-}dcotl-bounded.txt"]
+fn replay_dcotl() {
+    replay::<ModelDcotl<Recorder>>();
 }

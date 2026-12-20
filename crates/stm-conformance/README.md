@@ -35,23 +35,39 @@ C10 では更新先のロック取得直後に保持者を止め、同じセル�
 NOrec では番号の読取を `Load`、既読値の再検証と候補の再読をそれぞれ `Candidate` として記録する。
 C10 では更新者が CAS で奇数を取得した直後に止め、競合側が開始時に試行上限に達することを確認する。
 
-[DCTL](../stm-backends/README.md#dctl) は標準取引に共通の C01〜C10 と方式別の試験を実行する。
+[DCTL](../stm-backends/README.md#dctl) と [DCOTL](../stm-backends/README.md#dcotl) は
+標準取引に共通の C01〜C10 と方式別の試験を実行する。
 作業領域を作る際の ID 発行は試行の外で行う。観測器は書き手の ID を
 初期状態 0、自分 1、他者 2、ロック中 `u32::MAX` で記録する。比較や CAS は実際の ID を使う。
 C10 では書込ロックの取得直後に止める。保持者の再開後は、
 別のワーカーが同じ版を読む際に時計を進めるための競合を1回ずつ確認する。
 
-`deferred-dctl-bounded.txt` には最初にワーカー0が初期値と同じ値を書き、版1を残す場面を記録する。
+`deferred-dctl-bounded.txt` と `deferred-dcotl-bounded.txt` には
+最初にワーカー0が初期値と同じ値を書き、版1を残す場面を記録する。
 `equal-writer` はそのまま両者が書き、`writer-aba` と `lock-aba` は先に競合させて時計を2に進める。
 後者では、別の更新を挟んで同じ書き手 ID が再び現れる場合の読取と取得をそれぞれ調べる。
 この準備は探索範囲の外で行う。別の停止点試験では、更新者の時計取得後に第三者が時計を進めてから
 読者を開始し、書き戻し前の値を仮読取する前に競合を検出することを調べる。
 
+DCOTL の `overwrite-dcotl-bounded.txt` ではワーカー0が版1で公開した `[0, 100]` から、
+ワーカー0の先頭セルの加算とワーカー1の `[30, 70]` への上書きを競合させる。
+加算の読取後に上書きが成功すると、版1のまま書き手が変わる。
+先頭セルをロックできても古い値に基づく加算をコミットできないことを検査する。
+
+次の DCTL の例はワーカー1が6ステップ目で先頭セルの60を仮読取した直後に切り替える。
+ワーカー0の更新で書き手 ID が元に戻っても、版が変わるため60を本体に渡さず `Read` で中止する。
+DCOTL の例はワーカー0の9ステップ目の `ReadOut` の直後にワーカー1を最後まで動かす。
+ワーカー0は再開後に `Validation` で中止する。どちらも最終値は `[30, 70]` となる。
+
 ```sh
 cargo +stable test --locked -p stm-backends --no-default-features --features dctl-bounded
-STM_REPLAY="$(grep '^writer-aba ' target/stm-opacity/deferred-dctl-bounded.txt | head -n 1)" \
+STM_REPLAY="$(grep -Em1 '^writer-aba 1{6}0+1+$' target/stm-opacity/deferred-dctl-bounded.txt)" \
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_dctl -- --ignored --nocapture
+cargo +stable test --locked -p stm-backends --no-default-features --features dcotl-bounded
+STM_REPLAY="$(grep -Em1 '^read-own-overwritten 0{9}1+0+$' target/stm-opacity/overwrite-dcotl-bounded.txt)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_dcotl -- --ignored --nocapture
 ```
 
 検査器は各接頭辞で両方の逐次順を試し、実時間順と本体に返した値を照合する。

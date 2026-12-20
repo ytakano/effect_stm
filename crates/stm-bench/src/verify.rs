@@ -415,6 +415,7 @@ mod tests {
             lookup("tl2-bounded").unwrap(),
             lookup("norec-bounded").unwrap(),
             lookup("dctl-bounded").unwrap(),
+            lookup("dcotl-bounded").unwrap(),
         ];
         for backend in &backends {
             check_conflicts(backend, Workload::Read8, &worker, 2, 0).unwrap();
@@ -441,6 +442,7 @@ mod tests {
         let tl2 = lookup("tl2-bounded").unwrap();
         let norec = lookup("norec-bounded").unwrap();
         let dctl = lookup("dctl-bounded").unwrap();
+        let dcotl = lookup("dcotl-bounded").unwrap();
         for reason in [
             "Begin",
             "Read",
@@ -467,12 +469,15 @@ mod tests {
                 (Transfer, reason != "Begin", sequence_conflict),
                 (Mixed, reason != "Begin", sequence_conflict),
             ] {
+                let valid_dcotl = matches!(workload, HotInc | Transfer | Mixed)
+                    && matches!(reason, "Read" | "WriteLock" | "Validation");
                 let valid_dctl = matches!(workload, HotInc | Transfer | Mixed)
                     && matches!(reason, "Read" | "WriteLock");
                 for (backend, valid) in [
                     (&tl2, valid_tl2),
                     (&norec, valid_norec),
                     (&dctl, valid_dctl),
+                    (&dcotl, valid_dcotl),
                 ] {
                     assert_eq!(
                         check_conflicts(
@@ -497,6 +502,7 @@ mod tests {
         let tl2 = lookup("tl2-bounded").unwrap();
         let norec = lookup("norec-bounded").unwrap();
         let dctl = lookup("dctl-bounded").unwrap();
+        let dcotl = lookup("dcotl-bounded").unwrap();
         let global = lookup("global-try").unwrap();
         let mut worker = Worker {
             retry_limit: 1,
@@ -505,6 +511,9 @@ mod tests {
         for (backend, reason, valid_for_read) in [
             (&dctl, "WriteLock", false),
             (&dctl, "Read", true),
+            (&dcotl, "WriteLock", false),
+            (&dcotl, "Validation", false),
+            (&dcotl, "Read", true),
             (&tl2, "WriteLock", false),
             (&tl2, "ClockReservation", false),
             (&tl2, "Validation", false),

@@ -1,4 +1,4 @@
-//! Deferred Clock Transactional Locking with buffered writes. The begin
+//! DCTL and DCOTL with buffered writes. The begin
 //! clock defines the snapshot for readers and aborted attempts. Successful
 //! updates serialize at the last acquired lock, after confirming that all
 //! original reads still held at that instant. Only conflicts tick the clock.
@@ -16,14 +16,26 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 /// The worker is the exclusively borrowed scratch, even if moved between
 /// threads or stores. IDs are never recycled since a store can remember a
 /// writer long after its scratch was dropped. Zero denotes an initial cell.
-pub type Dctl = Bounded<Native, ()>;
+#[cfg(feature = "dctl-bounded")]
+pub type Dctl = Bounded<Native, (), false>;
 
 /// Counts CAS attempts during transactions (including begin and conflicts),
 /// commit validation passes, and entries examined in lookups and validation.
 /// Totals saturate at u64::MAX and reset on take_counters.
-pub type DctlWithCounters = Bounded<Native, Counts>;
+#[cfg(feature = "dctl-bounded")]
+pub type DctlWithCounters = Bounded<Native, Counts, false>;
 
-pub struct Bounded<H, D>(PhantomData<(H, D)>);
+/// DCOTL permits blind overwrites of newer versions. It shares the DCTL
+/// worker ID space and validates every shared read, even if overwritten.
+#[cfg(feature = "dcotl-bounded")]
+pub type Dcotl = Bounded<Native, (), true>;
+
+/// Counts transaction CAS attempts, commit validation passes and scanned
+/// log entries. Totals saturate at u64::MAX and reset on take_counters.
+#[cfg(feature = "dcotl-bounded")]
+pub type DcotlWithCounters = Bounded<Native, Counts, true>;
+
+pub struct Bounded<H, D, const OVERWRITE: bool>(PhantomData<(H, D)>);
 
 // Keep the version between the two endpoints checked for private placement.
 #[repr(C)]
@@ -47,7 +59,7 @@ pub struct Store<const N: usize> {
     cells: [Cell; N],
 }
 
-impl Dctl {
+impl<const OVERWRITE: bool> Bounded<Native, (), OVERWRITE> {
     /// Byte offsets of the value and its writer/lock word.
     pub fn cell_offsets<const N: usize>(slot: usize) -> Option<(usize, Option<usize>)> {
         (slot < N).then(|| {
@@ -79,7 +91,15 @@ pub struct Scratch<const R: usize, const W: usize, D> {
     counts: D,
 }
 
-pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer, D> {
+pub struct Tx<
+    'a,
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D,
+    const OVERWRITE: bool,
+> {
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W, D>,
     start: u32,
@@ -109,11 +129,18 @@ impl<const N: usize> Store<N> {
         fault
     }
 
-    fn begin<'a, const R: usize, const W: usize, H: Observer, D: Diagnostics>(
+    fn begin<
+        'a,
+        const R: usize,
+        const W: usize,
+        H: Observer,
+        D: Diagnostics,
+        const OVERWRITE: bool,
+    >(
         &'a self,
         scratch: &'a mut Scratch<R, W, D>,
         next: &AtomicU32,
-    ) -> Result<Tx<'a, N, R, W, H, D>, Fault> {
+    ) -> Result<Tx<'a, N, R, W, H, D, OVERWRITE>, Fault> {
         scratch.log.reset();
         if scratch.me == 0 {
             scratch.me = allocate::<H>(next, &mut scratch.counts)
@@ -129,15 +156,16 @@ impl<const N: usize> Store<N> {
     }
 }
 
-impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
-    const ID: &'static str = if D::ENABLED {
-        "dctl-bounded-diagnostic"
-    } else {
-        "dctl-bounded"
+impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> Backend for Bounded<H, D, OVERWRITE> {
+    const ID: &'static str = match (OVERWRITE, D::ENABLED) {
+        (false, false) => "dctl-bounded",
+        (false, true) => "dctl-bounded-diagnostic",
+        (true, false) => "dcotl-bounded",
+        (true, true) => "dcotl-bounded-diagnostic",
     };
     type Store<const N: usize> = Store<N>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W, D>;
-    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, D>;
+    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, D, OVERWRITE>;
 
     fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
         Store {
@@ -189,7 +217,9 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D> Tx<'_, N, R, W, H, D> {
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D, const OVERWRITE: bool>
+    Tx<'_, N, R, W, H, D, OVERWRITE>
+{
     fn rollback(&mut self) {
         for entry in self.scratch.log.writes().iter().take(self.acquired) {
             // Values and versions are unchanged throughout preparation.
@@ -202,16 +232,22 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D> Tx<'_, N, R
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D> Drop
-    for Tx<'_, N, R, W, H, D>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D, const OVERWRITE: bool> Drop
+    for Tx<'_, N, R, W, H, D, OVERWRITE>
 {
     fn drop(&mut self) {
         self.rollback();
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics>
-    Tx<'_, N, R, W, H, D>
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D: Diagnostics,
+    const OVERWRITE: bool,
+> Tx<'_, N, R, W, H, D, OVERWRITE>
 {
     fn prepare(&mut self) -> Result<u32, Fault> {
         let Scratch { log, me, counts } = &mut *self.scratch;
@@ -233,7 +269,10 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
                 version: atomic::load::<H>(&cell.version),
             };
             self.acquired += 1;
-            if !saved.visible(*me, self.start) {
+            // A DCOTL lock covers one whole cell. Blind writes need no
+            // snapshot check, and pending reads use the buffered value.
+            // Earlier shared reads still require full stamp validation.
+            if !OVERWRITE && !saved.visible(*me, self.start) {
                 return Err(Fault::Conflict(ConflictReason::WriteLock));
             }
         }
@@ -244,6 +283,9 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
             let cell = &self.store.cells[read.slot];
             let writer = cell.owner(*me).load::<H>();
             let valid = if writer == LOCKED {
+                // The lock itself says nothing about the previous owner.
+                // A peer can replace our value at the same tick, or reuse
+                // its own ID at a newer tick. Compare both saved fields.
                 let writes = log.writes();
                 writes
                     .binary_search_by_key(&read.slot, |entry| {
@@ -301,8 +343,14 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics> Attempt
-    for Tx<'_, N, R, W, H, D>
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D: Diagnostics,
+    const OVERWRITE: bool,
+> Attempt for Tx<'_, N, R, W, H, D, OVERWRITE>
 {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         self.read_shared(slot)
@@ -350,5 +398,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dcotl-bounded"))]
+mod dcotl_tests;
+#[cfg(all(test, feature = "dctl-bounded"))]
 mod tests;

@@ -91,12 +91,14 @@ fn deferred_id_allocation_handles_cas_loss_and_exhaustion() {
         counts: Counts::default(),
     };
     assert!(matches!(
-        store.begin::<_, _, Rival, _>(&mut cx, &NEXT),
+        store.begin::<_, _, Rival, _, false>(&mut cx, &NEXT),
         Err(Fault::Conflict(Begin))
     ));
     assert_eq!(cx.me, 0);
     state(&store, 2, [(4, 0, 0)]);
-    let mut tx = store.begin::<_, _, Native, _>(&mut cx, &NEXT).unwrap();
+    let mut tx = store
+        .begin::<_, _, Native, _, false>(&mut cx, &NEXT)
+        .unwrap();
     tx.write(0, 5).unwrap();
     tx.commit().unwrap();
     assert_eq!(cx.me, 10);
@@ -113,7 +115,7 @@ fn deferred_id_allocation_handles_cas_loss_and_exhaustion() {
     cx.me = 0;
     for _ in 0..2 {
         assert!(matches!(
-            store.begin::<_, _, Native, _>(&mut cx, &next),
+            store.begin::<_, _, Native, _, false>(&mut cx, &next),
             Err(Fault::VersionExhausted)
         ));
         assert_eq!((cx.me, next.load(SeqCst)), (0, LOCKED));
@@ -159,7 +161,7 @@ fn busy_second_lock_survives_rollback_and_guard_drop_releases_just_once() {
             }
         }
     }
-    type Test = Bounded<Trace, ()>;
+    type Test = Bounded<Trace, (), false>;
     let store = Dctl::init([1, 2]);
     let mut a = Dctl::scratch();
     let mut b = Dctl::scratch::<2, 2>();
@@ -287,7 +289,7 @@ fn last_clock_sample_survives_a_racing_tick_before_cas_or_publication() {
     let mut locked = Dctl::begin(&STORE, &mut holder).unwrap();
     locked.write(1, 99).unwrap();
     locked.prepare().unwrap();
-    let mut tx = Bounded::<Rival, ()>::begin(&STORE, &mut cx).unwrap();
+    let mut tx = Bounded::<Rival, (), false>::begin(&STORE, &mut cx).unwrap();
     tx.write(0, 6).unwrap();
     tx.write(1, 7).unwrap();
     assert_eq!(tx.commit(), Err(Fault::Conflict(WriteLock)));
@@ -303,7 +305,7 @@ fn last_clock_sample_survives_a_racing_tick_before_cas_or_publication() {
     STORE.clock.store(LAST, SeqCst);
     CLOCK_LOADS.store(0, SeqCst);
     RACE.store(0, SeqCst);
-    let mut tx = Bounded::<Rival, ()>::begin(&STORE, &mut cx).unwrap();
+    let mut tx = Bounded::<Rival, (), false>::begin(&STORE, &mut cx).unwrap();
     tx.write(0, 6).unwrap();
     tx.write(1, 7).unwrap();
     tx.commit().unwrap();

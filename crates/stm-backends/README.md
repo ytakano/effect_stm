@@ -11,6 +11,7 @@
 | `tl2-bounded` | `Tl2` | `Tl2WithCounters` |
 | `norec-bounded` | `Norec` | `NorecWithCounters` |
 | `dctl-bounded` | `Dctl` | `DctlWithCounters` |
+| `dcotl-bounded` | `Dcotl` | `DcotlWithCounters` |
 
 `all-backends` で全方式を選べる。通常の計測では診断用の型を使わない。
 次の例は `stm`、`stm-workloads` と、`dctl-bounded` を有効にした `stm-backends` を使用する。
@@ -99,3 +100,55 @@ B は最初の試行で時計を2に進め、次の試行で読める。上限1�
 - 共有ストアは時計1語とセルごとの値・版・書き手の各1語で O(N)、別に ID 発行用の共有1語がある。
   作業領域はログと ID、診断時の計数で O(R+W+1)。試行のガードは O(1)、書込ログのその場整列の
   スタックは O(log(W+2))。ログ配列全体を試行ごとにコピーしない。
+
+## DCOTL
+
+[実装](src/dctl.rs) · [解説](../../docs/papers/dctl.md) · [保存版の原論文](../../docs/papers/pdf/dctl.pdf) Algorithm 4
+
+DCTL と異なるのは書込ロックの取得条件である。DCOTL は他者の版が開始時刻以上でも
+ロックを取得できる。書き手の確認とロックを1回の強い CAS で行い、取得直後に安定した版を読む。
+ロックを共有する複数箇所の一部をその場で更新する原論文では、取得前の読取条件をビットに残す。
+ここでは1セル1ロックで、ロック取得は本体の終了後に行う。既読セルは取得前の**書き手と版の組**を
+読取ログと照合する。自己ロック中も検証を省略しない。
+
+| A の開始時刻は 7。B が x を版 7 で公開しようとする | DCTL | DCOTL |
+|---|---|---|
+| B が初期値を更新後、A は x を読まずに上書き | A はロック取得時の版検査で中止 | A も成功可能 |
+| A は直前に自分が版 7 で書いた x を読む。B が未読のまま書き、続いて A も書く | B が版検査で中止 | B の成功後、A は同一版での書き手の交代を検出して中止 |
+| A は B が版 6 で書いた x を読み、B の再公開後に上書き | A は版検査で中止 | A は書き手が同じでも版の変更を検出して中止 |
+
+一度読めた他者の版は開始時刻未満なので、その後の更新で同じ組に戻ることはない。
+直前の書き手が自分なら、同じ作業領域からの別の更新は並行しない。
+書き手の再確認と版の読取の間に他者が公開した場合、読取ログには自分の ID と
+他者の新しい版が並ぶことがある。仮読取した値は開始時点の値であり、そのセルをロックして
+再検証まで進むと、取得前の書き手の不一致で中止する。ここでも版だけの比較では変更を見逃す。
+したがって全ロック取得時点で既読値が保たれていたことを検証できる。
+途中失敗時には取得済みのセルだけを書き手の保存値で解放する。値と版はまだ変わっていない。
+読取条件、逐次化点、時計の更新と飽和、ID の割当、試行・記憶領域の上限は DCTL と共通。
+早く中止できた取引が、残りのロック取得と検証まで進む場合がある。飢餓回避は保証しない。
+
+次の例では両 feature を有効にし、同じ `fill8` を別々の作業領域で2回実行する。
+各要求の上限は1試行で、どのセルも先に読まない。
+
+```rust
+use stm::{Backend, ConflictReason, Error, Policy};
+use stm_backends::{Dcotl, Dctl};
+use stm_workloads::loops::{Context, Stm, fill8};
+
+fn overwrite<B: Backend>() -> Result<u32, Error> {
+    let db = Stm::<B, 8>::new([0; 8]);
+    let mut a = Context::<_, 0, 8>::new();
+    let mut b = Context::<_, 0, 8>::new();
+    let once = Policy::max_attempts(1)?;
+    let fill = |base| fill8::bind(&db, db.array::<8>(0)?, base);
+    fill(10)?.run(&mut a, once).result?;
+    fill(20)?.run(&mut b, once).result
+}
+
+fn example() -> Result<(), Error> {
+    let busy = Error::RetryLimit { last: ConflictReason::WriteLock };
+    assert_eq!(overwrite::<Dctl>(), Err(busy));
+    assert_eq!(overwrite::<Dcotl>()?, 8);
+    Ok(())
+}
+```

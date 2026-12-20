@@ -4,7 +4,7 @@ mod probe;
 
 use probe::{Event::*, Probe, TRACE};
 use stm::{Backend, ConflictReason, Error, Policy, Report};
-use stm_backends::{Dctl, GlobalLock, Norec, Tl2};
+use stm_backends::{Dcotl, Dctl, GlobalLock, Norec, Tl2};
 use stm_workloads::bank::{Context, Stm, transfer};
 
 #[test]
@@ -70,6 +70,7 @@ fn c01_transfer_example() -> Result<(), Error> {
     example::<GlobalLock>()?;
     example::<Tl2>()?;
     example::<Dctl>()?;
+    example::<Dcotl>()?;
     example::<Norec>()
 }
 
@@ -78,6 +79,7 @@ fn transfer_charges_before_branch_exits_arithmetic_and_return() -> Result<(), Er
     transfer_budget::<GlobalLock>()?;
     transfer_budget::<Tl2>()?;
     transfer_budget::<Dctl>()?;
+    transfer_budget::<Dcotl>()?;
     transfer_budget::<Norec>()
 }
 
@@ -152,6 +154,7 @@ fn c01_transfer_rollbacks_and_reuse() -> Result<(), Error> {
     rollbacks::<GlobalLock>()?;
     rollbacks::<Tl2>()?;
     rollbacks::<Dctl>()?;
+    rollbacks::<Dcotl>()?;
     rollbacks::<Norec>()
 }
 
@@ -200,6 +203,7 @@ fn c02_foreign_handles_rejected_in_either_position_before_begin() -> Result<(), 
     foreign_handles::<GlobalLock>()?;
     foreign_handles::<Tl2>()?;
     foreign_handles::<Dctl>()?;
+    foreign_handles::<Dcotl>()?;
     foreign_handles::<Norec>()?;
     TRACE.set(Some(Vec::with_capacity(12)));
     foreign_handles::<Probe>()?;

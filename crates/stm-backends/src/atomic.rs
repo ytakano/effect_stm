@@ -11,7 +11,8 @@ pub enum Step {
     #[cfg(any(
         feature = "tl2-bounded",
         feature = "norec-bounded",
-        feature = "dctl-bounded"
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded"
     ))]
     Load(u32),
     Store(u32),
@@ -42,7 +43,8 @@ pub fn candidate<H: Observer>(slot: usize, cell: &AtomicU32) -> u32 {
 #[cfg(any(
     feature = "tl2-bounded",
     feature = "norec-bounded",
-    feature = "dctl-bounded"
+    feature = "dctl-bounded",
+    feature = "dcotl-bounded"
 ))]
 #[inline]
 pub fn load<H: Observer>(word: &AtomicU32) -> u32 {
@@ -67,13 +69,13 @@ pub fn cas<H: Observer>(word: &AtomicU32, old: u32, new: u32) -> Result<u32, u32
 /// Keep test schedules reproducible across allocations of process-wide IDs.
 /// The observer sees 0 (initial), 1 (self), 2 (other) or MAX (locked).
 /// Only the trace is projected. All comparisons use the actual ID.
-#[cfg(feature = "dctl-bounded")]
+#[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
 pub struct Writer<'a> {
     pub word: &'a AtomicU32,
     pub me: u32,
 }
 
-#[cfg(feature = "dctl-bounded")]
+#[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
 impl Writer<'_> {
     fn label(&self, writer: u32) -> u32 {
         match writer {
