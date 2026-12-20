@@ -428,3 +428,175 @@ fn diagnostics_include_protection_scans_and_failed_commit_without_leaking_stale_
         counts(0, 0, 0)
     );
 }
+
+fn publish_pair(store: &Store<2>, values: [u32; 2]) {
+    let mut cx = Multiverse::scratch::<0, 2>();
+    let mut tx = Multiverse::begin(store, &mut cx).unwrap();
+    tx.write(0, values[0]).unwrap();
+    tx.write(1, values[1]).unwrap();
+    tx.commit().unwrap();
+}
+
+fn check_pair_history(store: &Store<2>, base: u32) {
+    state(store, 6, [(6, base + 2), (6, base + 12)], &[]);
+    for (cell, x) in store.cells.iter().zip([base, base + 10]) {
+        assert_eq!(history(cell), [(2, 4, x), (4, 6, x + 1)]);
+    }
+}
+
+#[test]
+fn rebase_reuses_both_intervals_and_registers_a_fresh_snapshot_after_conflict() {
+    let mut store = Multiverse::init([10, 20]);
+    let mut a = registered::<2, 0>();
+    let mut b = registered::<2, 0>();
+    let mut cx = MultiverseWithCounters::scratch::<2, 0>();
+    let mut stale = MultiverseWithCounters::begin(&store, &mut cx).unwrap();
+    let mut first = Multiverse::begin(&store, &mut a).unwrap();
+    publish_pair(&store, [11, 21]);
+    let mut second = Multiverse::begin(&store, &mut b).unwrap();
+    publish_pair(&store, [12, 22]);
+    state(&store, 6, [(6, 12), (6, 22)], &[2, 4]);
+    assert_eq!(first.read(0), Ok(10));
+    assert_eq!(second.read(1), Ok(21));
+    second.commit().unwrap();
+    first.commit().unwrap();
+    assert_eq!(stale.read(0), Err(Fault::Conflict(Read)));
+    stale.abort();
+    assert!(cx.versioned_next);
+    check_pair_history(&store, 10);
+
+    MultiverseWithCounters::rebase(&mut store).unwrap();
+    state(&store, 2, [(2, 12), (2, 22)], &[]);
+    for cell in &store.cells {
+        assert_eq!(history(cell), [(0, 0, 0); HISTORY]);
+    }
+    let mut first = MultiverseWithCounters::begin(&store, &mut cx).unwrap();
+    state(&store, 2, [(2, 12), (2, 22)], &[2]);
+    publish_pair(&store, [13, 23]);
+    b.versioned_next = true;
+    let mut second = Multiverse::begin(&store, &mut b).unwrap();
+    publish_pair(&store, [14, 24]);
+    state(&store, 6, [(6, 14), (6, 24)], &[2, 4]);
+    for (slot, x) in [12, 22].into_iter().enumerate() {
+        assert_eq!(first.read(slot), Ok(x));
+        assert_eq!(second.read(slot), Ok(x + 1));
+    }
+    first.commit().unwrap();
+    second.commit().unwrap();
+    check_pair_history(&store, 12);
+    assert_eq!(
+        MultiverseWithCounters::take_counters(&mut cx),
+        counts(1, 4, 4)
+    );
+    assert!(!cx.versioned_next);
+}
+
+#[test]
+fn rebase_rejects_a_writer_or_any_registration_without_touching_history() {
+    static STEPS: AtomicU32 = AtomicU32::new(0);
+    struct Trace;
+    impl Observer for Trace {
+        fn step(_: Step) {
+            STEPS.fetch_add(1, SeqCst);
+        }
+    }
+
+    let mut empty = Multiverse::init([]);
+    Multiverse::rebase(&mut empty).unwrap();
+    empty.seq.store(u32::MAX - 1, SeqCst);
+    MultiverseWithCounters::rebase(&mut empty).unwrap();
+    state(&empty, 2, [], &[]);
+
+    let mut store = Multiverse::init([10, 20]);
+    Multiverse::rebase(&mut store).unwrap();
+    let mut a = registered::<0, 0>();
+    let mut b = registered::<0, 0>();
+    let first = Multiverse::begin(&store, &mut a).unwrap();
+    publish_pair(&store, [11, 21]);
+    let second = Multiverse::begin(&store, &mut b).unwrap();
+    publish_pair(&store, [12, 22]);
+    drop((first, second));
+    check_pair_history(&store, 10);
+
+    for slot in 0..=READERS {
+        let mut readers = [0; READERS];
+        let (seq, error) = if slot == READERS {
+            store.seq.store(7, SeqCst);
+            (7, RebaseError::Locked)
+        } else {
+            readers[slot] = 4;
+            store.readers[slot].store(4, SeqCst);
+            (6, RebaseError::Registered)
+        };
+        assert_eq!(Bounded::<Trace, Counts>::rebase(&mut store), Err(error));
+        state(&store, seq, [(6, 12), (6, 22)], &readers);
+        // Remove only the injected resource, then check both old intervals.
+        if slot == READERS {
+            store.seq.store(6, SeqCst);
+        } else {
+            store.readers[slot].store(0, SeqCst);
+        }
+        check_pair_history(&store, 10);
+    }
+    for _ in 0..2 {
+        Bounded::<Trace, ()>::rebase(&mut store).unwrap();
+        state(&store, 2, [(2, 12), (2, 22)], &[]);
+        for cell in &store.cells {
+            assert_eq!(history(cell), [(0, 0, 0); HISTORY]);
+        }
+    }
+    assert_eq!(STEPS.load(SeqCst), 0);
+    publish_pair(&store, [13, 23]);
+    state(&store, 4, [(4, 13), (4, 23)], &[]);
+}
+
+#[test]
+fn rebase_allows_multiple_cycles_at_small_and_actual_sequence_limits() {
+    struct Short;
+    impl Observer for Short {
+        const COUNTER_LIMIT: u64 = 6;
+        fn step(_: Step) {}
+    }
+
+    fn run<H: Observer>(last: u32) {
+        let mut store = Multiverse::init([10]);
+        let mut cx = MultiverseWithCounters::scratch::<1, 1>();
+        for cycle in 0..2 {
+            let value = 11 + 2 * cycle;
+            let mut tx = Bounded::<H, Counts>::begin(&store, &mut cx).unwrap();
+            assert_eq!(tx.read(0), Ok(value - 1));
+            tx.write(0, value).unwrap();
+            tx.commit().unwrap();
+            state(&store, 4, [(4, value)], &[]);
+            if last > 6 {
+                store.seq.store(last - 2, SeqCst);
+            }
+            let mut tx = Bounded::<H, Counts>::begin(&store, &mut cx).unwrap();
+            tx.write(0, value + 1).unwrap();
+            tx.commit().unwrap();
+            state(&store, last, [(last, value + 1)], &[]);
+            let mut tx = Bounded::<H, Counts>::begin(&store, &mut cx).unwrap();
+            tx.write(0, 99).unwrap();
+            assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
+            state(&store, last, [(last, value + 1)], &[]);
+            assert!(!cx.versioned_next);
+            assert!(cx.log.reads().is_empty() && cx.log.writes().is_empty());
+            let mut tx = Bounded::<H, Counts>::begin(&store, &mut cx).unwrap();
+            assert_eq!(tx.read(0), Ok(value + 1));
+            tx.commit().unwrap();
+            Bounded::<H, Counts>::rebase(&mut store).unwrap();
+            state(&store, 2, [(2, value + 1)], &[]);
+            assert_eq!(
+                MultiverseWithCounters::take_counters(&mut cx),
+                counts(2, 2, 16)
+            );
+        }
+        let mut tx = Bounded::<H, Counts>::begin(&store, &mut cx).unwrap();
+        assert_eq!(tx.read(0), Ok(14));
+        tx.write(0, 15).unwrap();
+        tx.commit().unwrap();
+        state(&store, 4, [(4, 15)], &[]);
+    }
+    run::<Short>(6);
+    run::<Native>(u32::MAX - 1);
+}

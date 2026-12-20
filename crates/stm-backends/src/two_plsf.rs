@@ -8,7 +8,7 @@ use crate::{
     diagnostics::{Counts, Diagnostics},
 };
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
-use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read};
+use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Rebase, RebaseError};
 
 const SLOTS: usize = u32::BITS as usize;
 const ADMISSION_TRIES: usize = 4;
@@ -139,6 +139,29 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
     }
 }
 
+impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
+    fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
+        if atomic::load::<Native>(&store.active) != 0 {
+            return Err(RebaseError::Registered);
+        }
+        for rank in &store.announced {
+            if atomic::load::<Native>(rank) != 0 {
+                return Err(RebaseError::Registered);
+            }
+        }
+        for cell in &store.cells {
+            if atomic::load::<Native>(&cell.readers) != 0
+                || atomic::load::<Native>(&cell.writer) != 0
+            {
+                return Err(RebaseError::Locked);
+            }
+        }
+        // An old priority cannot be compared with a reused one.
+        atomic::reset(&store.clock, 1);
+        Ok(())
+    }
+}
+
 impl<const N: usize, H: Observer> Worker<'_, N, H> {
     fn announcement(&self, bit: u32) -> &AtomicU32 {
         &self.store.announced[bit.trailing_zeros() as usize]
@@ -152,6 +175,10 @@ impl<const N: usize, H: Observer> Worker<'_, N, H> {
         for _ in 0..PRIORITY_TRIES {
             let stamp = atomic::load::<H>(clock);
             let next = stamp.checked_add(1).ok_or(Fault::VersionExhausted)?;
+            #[cfg(any(test, feature = "test-hooks"))]
+            if H::COUNTER_LIMIT != u64::MAX && u64::from(next) > H::COUNTER_LIMIT {
+                return Err(Fault::VersionExhausted);
+            }
             counts.cas();
             if atomic::cas::<H>(clock, stamp, next).is_ok() {
                 self.priority = stamp;

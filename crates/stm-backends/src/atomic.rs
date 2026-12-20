@@ -29,6 +29,14 @@ pub enum Step {
 /// after failed CAS, while acquiring resources, during publication and in
 /// cleanup. The public native backend has no configurable observer.
 pub trait Observer: Send + Sync + 'static {
+    /// Optional inclusive test ceiling for the Multiverse sequence and
+    /// 2PLSF clock. Use the same ceiling on every attempt on the store.
+    #[cfg(all(
+        any(test, feature = "test-hooks"),
+        any(feature = "multiverse-bounded", feature = "2plsf-bounded")
+    ))]
+    const COUNTER_LIMIT: u64 = u64::MAX;
+
     fn step(step: Step);
 }
 
@@ -69,7 +77,12 @@ pub fn store<H: Observer>(word: &AtomicU32, value: u32) {
 
 /// Exclusive maintenance runs outside observed attempts. Do not call
 /// instrumentation once the first metadata word has changed.
-#[cfg(any(feature = "tl2-bounded", feature = "norec-bounded"))]
+#[cfg(any(
+    feature = "tl2-bounded",
+    feature = "norec-bounded",
+    feature = "multiverse-bounded",
+    feature = "2plsf-bounded"
+))]
 #[inline]
 pub fn reset(word: &AtomicU32, value: u32) {
     word.store(value, SeqCst);

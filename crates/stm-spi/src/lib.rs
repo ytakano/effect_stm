@@ -144,6 +144,8 @@ pub trait Backend: Sized + Send + Sync + 'static {
 pub enum RebaseError {
     /// A lock is still held after all attempts should have ended.
     Locked,
+    /// A reader registration, participant or priority announcement remains.
+    Registered,
     /// An owner's table or pending reservation lock was poisoned.
     Poisoned,
     /// The published layout, budget, reservation or prepared segment disagrees.

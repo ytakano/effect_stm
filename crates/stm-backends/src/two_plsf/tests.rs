@@ -385,3 +385,178 @@ fn recycled_reader_bit_does_not_inherit_an_older_priority() {
     tx.commit().unwrap();
     state(&STORE, 45, 0, [(9, 0, 0)]);
 }
+
+#[test]
+fn rebase_checks_every_resource_before_resetting_the_clock() {
+    static STEPS: AtomicU32 = AtomicU32::new(0);
+    struct Trace;
+    impl Observer for Trace {
+        fn step(_: Step) {
+            STEPS.fetch_add(1, SeqCst);
+        }
+    }
+    let mut empty = TwoPlsf::init([]);
+    TwoPlsf::rebase(&mut empty).unwrap();
+    empty.clock.store(u32::MAX, SeqCst);
+    TwoPlsfWithCounters::rebase(&mut empty).unwrap();
+    state(&empty, 1, 0, []);
+
+    let mut store = TwoPlsf::init([10, u32::MAX]);
+    TwoPlsf::rebase(&mut store).unwrap();
+    store.clock.store(42, SeqCst);
+    let image = |s: &Store<2>| {
+        (
+            s.clock.load(SeqCst),
+            s.active.load(SeqCst),
+            s.announced.each_ref().map(|rank| rank.load(SeqCst)),
+            s.cells.each_ref().map(|c| {
+                (
+                    c.value.load(SeqCst),
+                    c.readers.load(SeqCst),
+                    c.writer.load(SeqCst),
+                )
+            }),
+        )
+    };
+    let reject = |s: &mut Store<2>, reason| {
+        let before = image(s);
+        assert_eq!(Bounded::<Trace, Counts>::rebase(s), Err(reason));
+        assert_eq!(image(s), before);
+    };
+    for slot in 0..SLOTS {
+        store.active.store(1 << slot, SeqCst);
+        reject(&mut store, RebaseError::Registered);
+        store.active.store(0, SeqCst);
+        store.announced[slot].store(41, SeqCst);
+        reject(&mut store, RebaseError::Registered);
+        store.announced[slot].store(0, SeqCst);
+    }
+    for slot in 0..store.cells.len() {
+        store.cells[slot].readers.store(1 << 31, SeqCst);
+        reject(&mut store, RebaseError::Locked);
+        store.cells[slot].readers.store(0, SeqCst);
+        store.cells[slot].writer.store(1 << 31, SeqCst);
+        reject(&mut store, RebaseError::Locked);
+        store.cells[slot].writer.store(0, SeqCst);
+    }
+    for _ in 0..2 {
+        Bounded::<Trace, ()>::rebase(&mut store).unwrap();
+        state(&store, 1, 0, [(10, 0, 0), (u32::MAX, 0, 0)]);
+    }
+    assert_eq!(STEPS.load(SeqCst), 0);
+}
+
+fn arbitrate_after_rebase<H: Observer>(store: &Store<2>, cx: &mut Scratch<2, 2, Counts>, x: u32) {
+    let mut peer = Bounded::<H, ()>::scratch::<1, 0>();
+    let mut holder = Bounded::<H, ()>::begin(store, &mut peer).unwrap();
+    assert_eq!(holder.read(1), Ok(x + 10));
+    let mut older = Bounded::<H, Counts>::begin(store, cx).unwrap();
+    assert_eq!(older.worker.bit, 2);
+    assert_eq!(older.worker.priority, 0);
+    assert_eq!(older.read(1), Ok(x + 10));
+    older.write(1, 99).unwrap();
+    older.write(0, 98).unwrap();
+    assert_eq!(older.prepare(), Err(Fault::Conflict(WriteLock)));
+    assert_eq!(older.worker.priority, 1);
+    assert_eq!(store.announced[1].load(SeqCst), 1);
+    assert_eq!(store.cells[0].writer.load(SeqCst), 2);
+    assert_eq!(store.cells[1].writer.load(SeqCst), 0);
+    assert_eq!(store.cells[1].readers.load(SeqCst), 3);
+
+    // Interleave a younger contender before the failed upgrade releases
+    // its prefix. Rank 2 yields to rank 1 on the very first peer scan.
+    let mut other = Bounded::<H, Counts>::scratch::<0, 1>();
+    let mut younger = Bounded::<H, Counts>::begin(store, &mut other).unwrap();
+    younger.write(0, 97).unwrap();
+    assert_eq!(younger.prepare(), Err(Fault::Conflict(WriteLock)));
+    assert_eq!(younger.worker.priority, 2);
+    assert_eq!(store.announced[2].load(SeqCst), 2);
+    younger.abort();
+    assert_eq!(
+        Bounded::<H, Counts>::take_counters(&mut other),
+        counts(3, 1)
+    );
+    assert_eq!(store.announced[1].load(SeqCst), 1);
+    assert_eq!(store.cells[0].writer.load(SeqCst), 2);
+    assert_eq!(store.cells[0].readers.load(SeqCst), 0);
+    older.abort();
+    state(store, 3, 1, [(x, 0, 0), (x + 10, 1, 0)]);
+    holder.commit().unwrap();
+    state(store, 3, 0, [(x, 0, 0), (x + 10, 0, 0)]);
+    assert_eq!(Bounded::<H, Counts>::take_counters(cx), counts(4, 5));
+}
+
+#[test]
+fn rebase_restores_first_conflict_arbitration_after_priority_exhaustion() {
+    struct Short;
+    impl Observer for Short {
+        const COUNTER_LIMIT: u64 = 4;
+        fn step(_: Step) {}
+    }
+    fn run<H: Observer>(limit: u32) {
+        let mut store = TwoPlsf::init([10, 20]);
+        let mut peer = Bounded::<H, ()>::scratch::<1, 1>();
+        let mut cx = Bounded::<H, Counts>::scratch::<2, 2>();
+        arbitrate_after_rebase::<H>(&store, &mut cx, 10);
+        for x in [10, 11] {
+            if limit > 4 {
+                store.clock.store(limit - 1, SeqCst);
+            }
+            let mut holder = Bounded::<H, ()>::begin(&store, &mut peer).unwrap();
+            assert_eq!(holder.read(1), Ok(x + 10));
+            let mut tx = Bounded::<H, Counts>::begin(&store, &mut cx).unwrap();
+            assert_eq!(tx.worker.bit, 2);
+            assert_eq!(tx.read(1), Ok(x + 10));
+            tx.write(1, 99).unwrap();
+            tx.write(0, 98).unwrap();
+            assert_eq!(tx.prepare(), Err(Fault::Conflict(WriteLock)));
+            assert_eq!(tx.worker.priority, limit - 1);
+            assert_eq!(store.announced[1].load(SeqCst), limit - 1);
+            tx.abort();
+            state(&store, limit, 1, [(x, 0, 0), (x + 10, 1, 0)]);
+
+            let mut tx = Bounded::<H, Counts>::begin(&store, &mut cx).unwrap();
+            assert_eq!(tx.worker.priority, 0);
+            assert_eq!(tx.read(1), Ok(x + 10));
+            tx.write(1, 99).unwrap();
+            tx.write(0, 98).unwrap();
+            assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
+            state(&store, limit, 1, [(x, 0, 0), (x + 10, 1, 0)]);
+            assert!(cx.log.reads().is_empty() && cx.log.writes().is_empty());
+
+            holder.write(1, 55).unwrap();
+            holder.prepare().unwrap();
+            let mut tx = Bounded::<H, Counts>::begin(&store, &mut cx).unwrap();
+            assert_eq!(tx.read(1), Err(Fault::VersionExhausted));
+            tx.abort();
+            state(&store, limit, 1, [(x, 0, 0), (x + 10, 1, 1)]);
+            drop(holder);
+
+            // No priority is required by uncontended readers or writers.
+            let mut tx = Bounded::<H, Counts>::begin(&store, &mut cx).unwrap();
+            assert_eq!(tx.read(1), Ok(x + 10));
+            tx.commit().unwrap();
+            let mut tx = Bounded::<H, Counts>::begin(&store, &mut cx).unwrap();
+            assert_eq!(tx.read(0), Ok(x));
+            assert_eq!(tx.read(1), Ok(x + 10));
+            tx.write(0, x + 1).unwrap();
+            tx.write(1, x + 11).unwrap();
+            tx.commit().unwrap();
+            let cells = [(x + 1, 0, 0), (x + 11, 0, 0)];
+            state(&store, limit, 0, cells);
+            Bounded::<H, Counts>::rebase(&mut store).unwrap();
+            state(&store, 1, 0, cells);
+            assert_eq!(Bounded::<H, Counts>::take_counters(&mut cx), counts(12, 8));
+            arbitrate_after_rebase::<H>(&store, &mut cx, x + 1);
+        }
+        let mut tx = Bounded::<H, Counts>::begin(&store, &mut cx).unwrap();
+        assert_eq!(tx.read(0), Ok(12));
+        assert_eq!(tx.read(1), Ok(22));
+        tx.write(0, 13).unwrap();
+        tx.write(1, 23).unwrap();
+        tx.commit().unwrap();
+        state(&store, 3, 0, [(13, 0, 0), (23, 0, 0)]);
+    }
+    run::<Short>(4);
+    run::<Native>(u32::MAX);
+}
