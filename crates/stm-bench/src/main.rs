@@ -1,6 +1,7 @@
 //! Host-side benchmark runner, result validation, and aggregation.
 #![forbid(unsafe_code)]
 
+mod details;
 #[cfg(feature = "diagnostic")]
 mod diagnostic;
 mod input;
@@ -8,12 +9,13 @@ mod measure;
 mod metadata;
 mod placement;
 mod schedule;
+mod stats;
 mod summary;
 mod verify;
 
 use anyhow::{Context, Result, bail, ensure};
 use input::{Config, Input, Mode};
-use measure::{Measurement, lookup};
+use measure::lookup;
 use metadata::Manifest;
 use placement::Placement;
 use schedule::Schedule;
@@ -28,9 +30,13 @@ use std::{
 use verify::{Run, Trial};
 
 fn digest(bytes: impl AsRef<[u8]>) -> String {
+    hex(Sha256::digest(bytes))
+}
+
+fn hex(hash: impl IntoIterator<Item = u8>) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(64);
-    for b in Sha256::digest(bytes) {
+    for b in hash {
         write!(out, "{b:02x}").unwrap();
     }
     out
@@ -167,9 +173,9 @@ fn run(out: &Path, manifest: &Manifest) -> Result<()> {
                 let measure = || (trial.backend.measure)(&trial, policy);
                 let warm = measure()?;
                 if let Err(error) = trial.check(&warm) {
-                    fs::write(
-                        out.join(format!("{}-warmup-error.json", trial.id())),
-                        serde_json::to_vec(&warm)?,
+                    details::save(
+                        &out.join(format!("{}-warmup-error.json", trial.id())),
+                        &warm,
                     )?;
                     return Err(error.context("warmup failed"));
                 }
@@ -180,9 +186,8 @@ fn run(out: &Path, manifest: &Manifest) -> Result<()> {
                     eprintln!("{}: {error}", trial.id());
                     failures += 1;
                 }
-                let bytes = serde_json::to_vec(&data)?;
-                let row = trial.row(&data, result.is_ok(), digest(&bytes));
-                fs::write(out.join(format!("workers/{}.json", row.run_id)), bytes)?;
+                let hash = details::save(&out.join(format!("workers/{}.json", trial.id())), &data)?;
+                let row = trial.row(&data, result.is_ok(), hash);
                 let mut line = serde_json::to_vec(&row)?;
                 line.push(b'\n');
                 rows.write_all(&line)?;
@@ -207,7 +212,20 @@ fn read_manifest(out: &Path) -> Result<(String, Manifest)> {
     Ok((source, m))
 }
 
-fn inspect(out: &Path, cmd: &str) -> Result<()> {
+#[derive(Deserialize)]
+struct RowId {
+    run_id: String,
+}
+
+fn journal(path: &Path) -> Result<Option<BufReader<fs::File>>> {
+    match fs::File::open(path) {
+        Ok(file) => Ok(Some(BufReader::new(file))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
     let (_, m) = read_manifest(out)?;
     if cmd == "verify-plan" {
         m.check_schedule(Schedule::generate(&m.config)?)?;
@@ -216,27 +234,81 @@ fn inspect(out: &Path, cmd: &str) -> Result<()> {
     }
     let summarize = cmd == "summarize";
     let cfg = &m.config;
+    let mut report = summary::Summary::default();
+    let mut verified = 0;
+    let mut started = Vec::new();
+    let mut starts = BTreeMap::new();
+    let mut start_log = journal(&out.join("started.txt"))?;
+    let mut run_log = journal(&out.join("runs.jsonl"))?;
+    ensure!(
+        start_log.is_some() || run_log.is_some(),
+        "no started.txt or runs.jsonl"
+    );
+
+    let mut line = String::new();
+    while let Some(reader) = &mut start_log
+        && reader.read_line(&mut line)? != 0
+    {
+        let id = line.trim_end_matches(['\r', '\n']);
+        if !line.ends_with('\n')
+            && m.schedule
+                .rows
+                .get(started.len())
+                .is_some_and(|expected| expected.starts_with(id) && id != expected)
+        {
+            break;
+        }
+        *starts.entry(id.to_owned()).or_insert(0usize) += 1;
+        started.push(id.to_owned());
+        line.clear();
+    }
+    let wrong_start = m.schedule.misplaced(&started)?;
     let mut actual = Vec::new();
     let mut rows = BTreeMap::new();
-    let mut report = summary::Summary::default();
-    for (i, line) in BufReader::new(fs::File::open(out.join("runs.jsonl"))?)
-        .lines()
-        .enumerate()
+    let mut bytes = Vec::new();
+    while let Some(reader) = &mut run_log
+        && reader.read_until(b'\n', &mut bytes)? != 0
     {
-        let row: Run =
-            serde_json::from_str(&line?).with_context(|| format!("bad run on line {}", i + 1))?;
-        actual.push(row.run_id.clone());
-        rows.entry(row.run_id.clone())
-            .or_insert_with(Vec::new)
-            .push(row);
+        let (id, row) = match serde_json::from_slice::<Run>(&bytes) {
+            Ok(row) => (row.run_id.clone(), Ok(row)),
+            Err(error) => {
+                // A malformed field with a usable ID invalidates just this
+                // group. A torn final append can be attributed to the next
+                // scheduled row only when the completed prefix is intact.
+                let id = match serde_json::from_slice::<RowId>(&bytes) {
+                    Ok(key) => key.run_id,
+                    Err(_)
+                        if !bytes.ends_with(b"\n")
+                            && error.is_eof()
+                            && m.schedule.rows.starts_with(&actual)
+                            && started.starts_with(&actual)
+                            && started.len() == actual.len() + 1
+                            && started.last() == m.schedule.rows.get(actual.len()) =>
+                    {
+                        started[actual.len()].clone()
+                    }
+                    Err(_) => {
+                        return Err(error)
+                            .with_context(|| format!("bad run on line {}", actual.len() + 1));
+                    }
+                };
+                (id, Err(error))
+            }
+        };
+        actual.push(id.clone());
+        rows.entry(id).or_insert_with(Vec::new).push(row);
+        bytes.clear();
     }
     let misplaced = m.schedule.misplaced(&actual)?;
+    drop(actual);
+    drop(started);
     let mut regenerated = Schedule::new();
     for group in cfg.groups() {
         let input = group.generate(cfg.requests_per_worker);
         let expected = serde_json::to_vec(&input)?;
         let input_ok = fs::read(out.join(group.file())).is_ok_and(|v| v == expected);
         let input_hash = regenerated.append(cfg, group, &input, &expected)?;
+        drop(expected);
         for limit in group.limits(cfg) {
             let mut batch = vec![];
             let mut reasons = vec![];
@@ -251,8 +323,13 @@ fn inspect(out: &Path, cmd: &str) -> Result<()> {
                     input_hash: &input_hash,
                 };
                 let run_id = trial.id();
+                if starts.get(&run_id) != Some(&1) || wrong_start.contains(&run_id) {
+                    reasons.push(format!(
+                        "{id} started.txt missing, duplicate or misplaced ID"
+                    ));
+                }
                 let Some(mut matches) = rows.remove(&run_id) else {
-                    reasons.push(format!("{id} missing row"));
+                    reasons.push(format!("{id} missing row in runs.jsonl"));
                     continue;
                 };
                 if matches.len() != 1 {
@@ -262,26 +339,29 @@ fn inspect(out: &Path, cmd: &str) -> Result<()> {
                 if misplaced.contains(&run_id) {
                     reasons.push(format!("{id} JSONL order mismatch"));
                 }
-                let row = matches.pop().unwrap();
-                let check = || -> Result<()> {
+                let mut check = || -> Result<summary::Sample> {
+                    let row = matches.pop().unwrap().context("bad run")?;
+                    trial.check_row(&row)?;
                     ensure!(input_ok, "missing or inconsistent input");
-                    // Hash the original file, including any trailing whitespace.
-                    let (data, details_sha256) = {
-                        let bytes = fs::read(out.join(format!("workers/{run_id}.json")))?;
-                        (
-                            serde_json::from_slice::<Measurement>(&bytes)?,
-                            digest(&bytes),
-                        )
-                    };
-                    trial.verify(&row, &data, details_sha256)
+                    let (data, details_sha256) =
+                        details::load(&out.join(format!("workers/{run_id}.json")))?;
+                    trial.check_details(&row, &data, details_sha256)?;
+                    // Keep validating excluded groups, but avoid sorting
+                    // latency samples once no result can be published.
+                    let stats =
+                        stats::Stats::checked(&row, &data, summarize && reasons.is_empty())?;
+                    Ok(summary::Sample { row, stats })
                 };
-                if let Err(error) = check() {
-                    reasons.push(format!("{id} {error}"));
+                match check() {
+                    Ok(sample) => batch.push(sample),
+                    Err(error) => reasons.push(format!("{id} {error:#}")),
                 }
-                batch.push(row);
             }
             if reasons.is_empty() {
-                report.include(batch);
+                verified += batch.len();
+                if summarize {
+                    report.rows.extend(batch);
+                }
             } else {
                 report.exclude(group, limit, reasons);
             }
@@ -290,11 +370,17 @@ fn inspect(out: &Path, cmd: &str) -> Result<()> {
     m.check_schedule(regenerated)?;
     ensure!(rows.is_empty(), "unexpected run IDs: {:?}", rows.keys());
     if summarize {
-        report.write(out, &m)?;
+        if let Some(dir) = destination {
+            if let Some(parent) = dir.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::create_dir(dir).context("use a new summary directory")?;
+        }
+        report.write(destination.unwrap_or(out), &m)?;
     }
     println!(
         "{} verified rows, {} excluded groups, G05 {}",
-        report.rows.len(),
+        verified,
         report.exclusions.len(),
         m.audit_status()
     );
@@ -311,10 +397,13 @@ fn main() -> Result<()> {
     match args.as_slice() {
         [cmd, options @ ..] if cmd == "plan" || cmd == "run" => prepare(options, cmd == "plan"),
         [cmd, out] if matches!(cmd.as_str(), "verify-plan" | "verify" | "summarize") => {
-            inspect(Path::new(out), cmd)
+            inspect(Path::new(out), cmd, None)
+        }
+        [cmd, out, flag, dir] if cmd == "summarize" && flag == "--out" => {
+            inspect(Path::new(out), cmd, Some(Path::new(dir)))
         }
         _ => bail!(
-            "usage: stm-bench (plan|run) --config FILE --out DIR [--mode MODE] [--control-cpu N --worker-cpus N,...] | run --plan DIR --out DIR | (verify-plan|verify|summarize) DIR"
+            "usage: stm-bench (plan|run) --config FILE --out DIR [--mode MODE] [--control-cpu N --worker-cpus N,...] | run --plan DIR --out DIR | (verify-plan|verify) DIR | summarize DIR [--out NEW]"
         ),
     }
 }

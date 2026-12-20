@@ -35,7 +35,7 @@ pub const REASONS: [ConflictReason; 5] = [
 ];
 
 impl Counts {
-    fn add(&mut self, other: Self) {
+    pub fn add(&mut self, other: Self) {
         self.begin_failures += other.begin_failures;
         self.aborts += other.aborts;
         self.commit_failures += other.commit_failures;

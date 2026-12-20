@@ -265,26 +265,67 @@ diff -r "results/modes-latency-$stamp/inputs" "results/modes-diagnostic-$stamp/i
   通常の実行エラーでは `failure.txt`、ウォームアップの照合失敗では `<run_id>-warmup-error.json` も確認する。
   短縮設定に独自のタイムアウトはない。外部中断で書き込めなかった行は欠落、
   `status` が `timeout` の行は異常終了として扱う。
-  `summarize` は同じ検査を行い、不一致のあった負荷・ワーカー数・試行上限・seed の組全体を除外して
-  `report.md` に件数と理由を残す。設定自体の破損、解析不能な行や
-  予定外の ID は両コマンドでエラーとする。`paired.csv` の対 Global Lock 比は
-  同一組の有効スループット比で、分母ゼロや基準方式なしは `NA` とする。
-  `summary.csv` は有効な seed を等重みとし、昇順に並べた n 件の
-  0 始まり位置 `(n-1)p` を線形補間して四分位数と中央値を求める。
-  欠測数は有効な組のうち比などを求められない件数で、除外した組を含まない。
-  例えば7方式のうち1行が欠けると、その組の7行が集計対象から外れる。
-  同じ条件で両 seed を除外した場合も `summary.csv` に各方式の全指標を残す。
-  この場合は標本数と欠測数がともに0、中央値・四分位数・四分位範囲が `NA` になる。
+  `started.txt` の開始 ID に対しても欠落・重複・残りの順序を検査する。
+  ワーカー詳細の読み書きと SHA-256 計算は 128 KiB のバッファを通して行う。ファイル末尾の空白もハッシュに含む。
+- 各ワーカー、全体と操作別の要求数 Q、試行数 A、成功数 C、競合数 F、上限到達数 L、非競合失敗数 E を再計算する。
+  条件未成立 B、想定外終了 X とし、`E = B + X`、`Q = C + L + E`、`A = C + F + E`、
+  `Q ≤ A ≤ Q × max_attempts` を確認する。標準5負荷では B と X はともに0。失敗は `other_errors` に理由別に保存する。
+  上限到達の最後の競合も F に含める。各操作の合計を全体と照合し、方式ごとの成否や試行数の違いは許す。
+- `verify` は異常があれば非ゼロで終了する。`summarize` は同じ検査を行い、異常があった負荷・ワーカー数・試行上限・seed の
+  組を全方式分まとめて除外する。除外があっても集計できれば終了コードは0。除外された各組と理由は `report.md` の Exclusions に残る。
+  `started.txt` と `runs.jsonl` の一方だけが欠けた場合は、その実績を0件として検査する。
+  `verify` は失敗し、`summarize` は全組を除外して条件と理由を残す。
+  両方ともない予定表、実績ファイルの読み取りエラー、設定・予定表の破損、予定外の ID、組を特定できない行では両コマンドとも失敗する。
+  型が不正でも実行 ID が読める行は該当組を除外する。最終行の書込み中に中断された場合も、
+  それ以前が予定どおりで、開始 ID が次の予定行までちょうど1件多ければ、その組を除外して前の組を残す。
 
-要求別の操作と終了理由を含む形式は manifest と測定行の `schema_version = 3`。旧形式（版1・2）も含め、再検査・再集計には測定時の `$audit/stm-bench` を使う。
-次の操作は集計ファイルを更新し、入力・測定行・ワーカー詳細は保持する。
-検査に失敗した場合は元の出力先を保存し、原因を修正して新しい出力先で取り直す。
+### 集計表の読み方
+
+- `paired.csv` は有効な測定行ごとに `operation=all` と各操作を出す。単一操作でも両方を出す。
+  `mixed` は `read8` と `transfer` に分け、加算は `increment` とする。
+  `run_id` と `input_hash` で元データをたどる。標準の短縮試験で除外がなければヘッダーを除いて3方式264行、7方式616行。
+- `commits_per_second` は処理率測定の経過秒で当該操作の成功数を割る。`ratio_to_global` は同じ組・同じ操作の Global Lock に対する処理率比。
+  両指標は `throughput` だけで計算する。分母ゼロ、基準方式なし、対象外のモードは `NA`。
+  `success_rate` は C/Q、`conflict_rate` は F/A、`retry_limit_rate` は L/Q、`would_block_rate` は B/Q、
+  `failure_rate` は (L+E)/Q、`attempts_per_request` は A/Q。各分子・分母の件数も併記する。
+- `worker_N_success_rate` と `worker_N_max_retry_streak` は0始まりのワーカーごとの成功率と連続上限到達の最大長。
+  各操作ではその操作だけを抜き出した要求順で数える。全ワーカー中の最小成功率と最大長も示す。
+  共通ヘッダーにある未参加ワーカーの値は `NA` とし、集計表では参加ワーカーだけを扱う。
+- `latency` の `committed_*`、`retry_limit_*`、`would_block_*` は反復内の操作・終了理由別に
+  全ワーカーを合わせた標本数、p50・p95・p99・最大値（ns）。標本数0の分位点と最大値は `NA`。
+  `success_rate_delta` と各 `*_p99_delta_ns` は、同一方式・負荷・並列度・操作・seed・入力で両組が有効な場合に
+  上限8から上限1を引いた差を上限8側に載せる。上限1側、片側欠測は `NA`。
+- `last_conflicts_*` は上限到達時の最終競合だけを理由別に数える。`nonfinal_conflicts` は途中の競合数。
+  `diagnostic` の `conflicts_*` は途中と最後を合わせた理由別件数。ほかの診断項目も
+  [計数の定義](#計時区間と計数の定義)に従ってワーカーと要求を合算し、未提供は `NA`、実測ゼロは0とする。
+- `summary.csv` は条件・方式・操作・指標別の表。`planned`、`included`、`excluded` は予定・有効・除外した組の数。
+  `samples` は値のある反復数、`missing` は有効な組のうち値のない反復数を表す。
+  比や差も各 seed で計算した後に等重みで集計する。反復をまたいで遅延標本を混ぜない。
+  反復内と反復間で共通して、昇順の n 件の0始まり位置 `(n-1)q` を線形補間する。
+  中央値と第1・第3四分位数、両四分位数の差を出す。全 seed を除外した条件も残し、
+  標本数と欠測数は0、中央値・四分位数・四分位範囲は `NA` とする。`report.md` にも同じ統計と計測条件を載せる。
+
+### 再集計と異常の調査
+
+要求別の操作と終了理由を含む形式は manifest と測定行の `schema_version = 3`。集計列は測定時のバイナリで決まる。
+旧形式（版1・2）も含め再検査・再集計には測定時の `$audit/stm-bench` を使う。診断は `$diag/stm-bench` を使う。
+`summarize DIR` は DIR の集計3ファイルを更新する。新しい保存先を指定すると元の表も保持できる。
 
 ```sh
-for suite in smoke smoke-seven
+set -eu
+out="results/smoke-$stamp"
+tables="$out-tables-$$"
+"$audit/stm-bench" verify "$out"
+"$audit/stm-bench" summarize "$out" --out "$tables"
+for file in paired.csv summary.csv report.md
 do
-  out="results/$suite-$stamp"
-  "$audit/stm-bench" verify "$out"
-  "$audit/stm-bench" summarize "$out"
+  cmp "$out/$file" "$tables/$file"
 done
 ```
+
+異常時には元の出力先を保存し、`verify` のエラーと `summarize DIR --out NEW` の除外理由を確認する。
+`manifest.json` の `schedule.rows`、`started.txt`、`runs.jsonl` を照合し、該当 ID の `workers/<run_id>.json` と
+`inputs/<workload>-<workers>-<seed>.json` の SHA-256 や操作順、終了理由を調べる。
+集計書込みの中断で `*.tmp` が残った場合も新しい集計先を使う。再測定時は原因を修正し、新しい出力先で組全体を取り直す。
+同じ入力を再生しても並行時の競合順序は変わり得る。ビルド変更前後の行を混ぜない。
+既知データの照合は `cargo +stable test --locked -p stm-bench --test aggregation` と同じコマンドに `--features diagnostic` を付けたもので実行する。

@@ -22,7 +22,25 @@ const BACKENDS: [&str; 7] = [
     "2plsf-bounded",
     "multiverse-bounded",
 ];
-const METRICS: [&str; 11] = [
+const METRICS: [&str; 27] = [
+    "requests",
+    "attempts",
+    "commits",
+    "conflicts",
+    "retry_limit",
+    "other_errors",
+    "would_block",
+    "unexpected",
+    "nonfinal_conflicts",
+    "last_conflicts_begin",
+    "last_conflicts_read",
+    "last_conflicts_write_lock",
+    "last_conflicts_clock_reservation",
+    "last_conflicts_validation",
+    "worker_0_success_rate",
+    "worker_0_max_retry_streak",
+    "would_block_rate",
+    "success_rate_delta",
     "attempts_per_request",
     "commits_per_second",
     "conflict_rate",
@@ -30,10 +48,8 @@ const METRICS: [&str; 11] = [
     "max_retry_streak",
     "min_worker_success_rate",
     "ratio_to_global",
-    "reads_per_second",
     "retry_limit_rate",
     "success_rate",
-    "updates_per_second",
 ];
 
 fn invoke(dir: &Path, args: &[&str], expected: bool) -> String {
@@ -86,7 +102,11 @@ fn check_complete(out: &Path, count: usize) -> Vec<Value> {
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
     let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
-    let mut paired = pairs.lines().skip(1);
+    let mut paired = pairs
+        .lines()
+        .skip(1)
+        .filter(|line| line.split(',').nth(8) == Some("all"));
+    assert_eq!(pairs.lines().count(), 1 + 44 * count);
     let mut groups = rows.chunks(count);
     assert_eq!(rows.len(), 20 * count);
     for workload in WORKLOADS {
@@ -129,7 +149,13 @@ fn check_complete(out: &Path, count: usize) -> Vec<Value> {
                     let throughput = rate(row);
                     let ratio = throughput / baseline;
                     assert_eq!(
-                        paired.next().unwrap(),
+                        paired
+                            .next()
+                            .unwrap()
+                            .split(',')
+                            .take(8)
+                            .collect::<Vec<_>>()
+                            .join(","),
                         format!(
                             "{backend},{workload},1,{limit},{seed},{throughput:.9},1.000000000,{ratio:.9}"
                         )
@@ -140,11 +166,15 @@ fn check_complete(out: &Path, count: usize) -> Vec<Value> {
     }
     assert!(paired.next().is_none());
     let summary = fs::read_to_string(out.join("summary.csv")).unwrap();
-    assert_eq!(summary.lines().count(), 1 + 10 * count * METRICS.len());
+    assert_eq!(summary.lines().count(), 1 + 22 * count * METRICS.len());
     for line in summary.lines().skip(1) {
         let fields: Vec<_> = line.split(',').collect();
-        assert_eq!(&fields[5..7], &["2", "0"]);
-        assert!(!line.contains("NA"));
+        if fields[4] == "success_rate_delta" && fields[3] == "1" {
+            assert_eq!(&fields[5..11], &["0", "2", "NA", "NA", "NA", "NA"]);
+        } else {
+            assert_eq!(&fields[5..7], &["2", "0"]);
+            assert!(!line.contains("NA"));
+        }
     }
     let report = fs::read_to_string(out.join("report.md")).unwrap();
     assert!(report.contains(&format!(
@@ -257,7 +287,7 @@ fn verify_rejects_corruption_and_summarize_excludes_whole_pairs() {
         assert!(report.contains(cause), "{cause}");
     }
     let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
-    assert!(!pairs.contains("read8,"));
+    assert!(!pairs.lines().any(|r| r.split(',').nth(1) == Some("read8")));
     assert!(pairs.contains("global-try,mixed,1,1,29,"));
     fs::write(&rows, b"{invalid}\n").unwrap();
     for command in [&verify, &summarize] {
@@ -362,18 +392,32 @@ fn check_exclusions(out: &Path, pairs: &str, report: &str) {
         })
         .collect();
     let remaining = fs::read_to_string(out.join("paired.csv")).unwrap();
-    assert_eq!(remaining.lines().collect::<Vec<_>>(), expected);
+    let delta = pairs
+        .lines()
+        .next()
+        .unwrap()
+        .split(',')
+        .position(|h| h == "success_rate_delta")
+        .unwrap();
+    assert_eq!(remaining.lines().count(), expected.len());
+    for (row, original) in remaining.lines().zip(expected) {
+        let mut fields: Vec<_> = original.split(',').collect();
+        if fields[3] == "8" && excluded.contains(&(fields[1], "1", fields[4])) {
+            fields[delta] = "NA";
+        }
+        assert_eq!(row, fields.join(","));
+    }
     let summary = fs::read_to_string(out.join("summary.csv")).unwrap();
     let mut seen = std::collections::BTreeSet::new();
     for line in summary.lines().skip(1) {
         let fields: Vec<_> = line.split(',').collect();
-        assert_eq!(fields.len(), 11);
+        assert_eq!(fields.len(), 16);
         let [backend, name, workers, limit, metric] = fields[..5].try_into().unwrap();
         assert!(BACKENDS.contains(&backend) && WORKLOADS.contains(&name));
         assert_eq!(workers, "1");
         assert!(matches!(limit, "1" | "8"));
         assert!(METRICS.contains(&metric));
-        assert!(seen.insert((backend, name, limit, metric)));
+        assert!(seen.insert((backend, name, limit, metric, fields[11])));
         let dropped = excluded
             .iter()
             .filter(|&&(w, l, _)| (w, l) == (name, limit))
@@ -382,23 +426,39 @@ fn check_exclusions(out: &Path, pairs: &str, report: &str) {
         assert!(report.contains(&format!(
             "| {name} | 1 | {limit} | 2 | {valid} | {dropped} | 0 |"
         )));
-        assert_eq!(fields[5], valid.to_string());
-        assert_eq!(fields[6], "0");
-        if valid == 0 {
-            assert_eq!(&fields[7..], &["NA"; 4]);
+        assert_eq!(fields[13], valid.to_string());
+        assert_eq!(fields[14], dropped.to_string());
+        let count = if metric == "success_rate_delta" {
+            ["11", "29"]
+                .iter()
+                .filter(|&&seed| {
+                    limit == "8"
+                        && !excluded.contains(&(name, "1", seed))
+                        && !excluded.contains(&(name, "8", seed))
+                })
+                .count()
         } else {
-            assert!(!fields[7..].contains(&"NA"));
+            valid
+        };
+        assert_eq!(fields[5], count.to_string());
+        assert_eq!(fields[6], (valid - count).to_string());
+        if count == 0 {
+            assert_eq!(&fields[7..11], &["NA"; 4]);
+        } else {
+            assert!(!fields[7..11].contains(&"NA"));
             if metric == "ratio_to_global" && valid == 1 {
                 let prefix = format!("{backend},{name},1,{limit},");
                 let pair = remaining
                     .lines()
-                    .find(|line| line.starts_with(&prefix))
+                    .find(|line| {
+                        line.starts_with(&prefix) && line.split(',').nth(8) == Some(fields[11])
+                    })
                     .unwrap();
-                assert_eq!(fields[7], pair.rsplit(',').next().unwrap());
+                assert_eq!(fields[7], pair.split(',').nth(7).unwrap());
             }
         }
     }
-    assert_eq!(seen.len(), BACKENDS.len() * 10 * METRICS.len());
+    assert_eq!(seen.len(), BACKENDS.len() * 22 * METRICS.len());
 }
 
 #[test]
@@ -564,13 +624,13 @@ fn worker_files_are_bound_to_the_exact_bytes_and_trial_even_for_the_same_backend
     let summary = fs::read_to_string(out.join("summary.csv")).unwrap();
     assert_eq!(
         summary.lines().count(),
-        1 + 2 * BACKENDS.len() * METRICS.len()
+        1 + 4 * BACKENDS.len() * METRICS.len()
     );
     assert!(
         summary
             .lines()
             .skip(1)
-            .all(|row| row.ends_with(",0,0,NA,NA,NA,NA"))
+            .all(|row| row.contains(",0,0,NA,NA,NA,NA,"))
     );
     fs::remove_dir_all(dir).unwrap();
 }
@@ -790,5 +850,203 @@ fn planned_execution_rechecks_adjacent_receipt_but_archive_readers_do_not() {
     run(&reject, false);
     run(&["verify-plan", "plan"], true);
     run(&["verify", "test"], true);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn interrupted_suffix_and_invalid_rows_do_not_hide_other_seed_groups() {
+    let dir = directory("journal");
+    let cfg = compact(SMOKE);
+    let workloads = cfg.lines().find(|s| s.starts_with("workloads = ")).unwrap();
+    let out = run_suite(&dir, &cfg.replace(workloads, r#"workloads = ["read8"]"#));
+    let path = out.join("runs.jsonl");
+    let original = fs::read_to_string(&path).unwrap();
+    let mut rows = original.lines().map(str::to_owned).collect::<Vec<_>>();
+    let mut invalid: Value = serde_json::from_str(&rows[1]).unwrap();
+    invalid["attempts"] = json!("corrupt");
+    rows[1] = invalid.to_string();
+    rows.last_mut().unwrap().truncate(15);
+    let damaged = rows.join("\n");
+    fs::write(&path, &damaged).unwrap();
+    let error = invoke(&dir, &["verify", "test"], false);
+    assert_eq!(error.matches("bad run").count(), 2);
+    let args = ["summarize", "test", "--out", "tables"];
+    invoke(&dir, &args, true);
+    let report = fs::read_to_string(dir.join("tables/report.md")).unwrap();
+    assert!(report.contains("6 included rows. 2 excluded seed groups"));
+    invoke(&dir, &args, false);
+    assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+    fs::write(&path, original).unwrap();
+    let journal = out.join("started.txt");
+    let full = fs::read_to_string(&journal).unwrap();
+    let mut starts: Vec<_> = full.lines().collect();
+    starts.swap(0, 3);
+    *starts.last_mut().unwrap() = "read8-";
+    fs::write(&journal, starts.join("\n")).unwrap();
+    let error = invoke(&dir, &["verify", "test"], false);
+    assert_eq!(error.matches("started.txt").count(), 3);
+    invoke(&dir, &["summarize", "test"], true);
+    let report = fs::read_to_string(out.join("report.md")).unwrap();
+    assert!(report.contains("3 included rows. 3 excluded seed groups"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn missing_journal_excludes_every_group_and_preserves_the_survivor() {
+    let dir = directory("missing-journal");
+    let cfg = compact(SMOKE);
+    let workloads = cfg.lines().find(|s| s.starts_with("workloads = ")).unwrap();
+    let out = run_suite(&dir, &cfg.replace(workloads, r#"workloads = ["read8"]"#));
+    for (missing, other) in [("started.txt", "runs.jsonl"), ("runs.jsonl", "started.txt")] {
+        let bytes = fs::read(out.join(missing)).unwrap();
+        let survivor = fs::read(out.join(other)).unwrap();
+        fs::remove_file(out.join(missing)).unwrap();
+        let errors = invoke(&dir, &["verify", "test"], false);
+        assert!(errors.contains(missing), "{errors}");
+        invoke(&dir, &["summarize", "test"], true);
+        let report = fs::read_to_string(out.join("report.md")).unwrap();
+        assert!(report.contains("0 included rows. 4 excluded seed groups affecting 12 rows"));
+        assert!(report.contains(missing));
+        let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
+        assert_eq!(pairs.lines().count(), 1);
+        let summary = fs::read_to_string(out.join("summary.csv")).unwrap();
+        assert_eq!(summary.lines().count(), 1 + 3 * 2 * 2 * METRICS.len());
+        assert!(
+            summary
+                .lines()
+                .skip(1)
+                .all(|r| r.contains(",0,0,NA,NA,NA,NA,") && r.ends_with(",2,0,2,throughput"))
+        );
+        assert!(!out.join(missing).exists());
+        assert_eq!(fs::read(out.join(other)).unwrap(), survivor);
+        fs::write(out.join(missing), bytes).unwrap();
+    }
+    for name in ["started.txt", "runs.jsonl"] {
+        fs::remove_file(out.join(name)).unwrap();
+    }
+    for command in ["verify", "summarize"] {
+        assert!(invoke(&dir, &[command, "test"], false).contains("no started.txt or runs.jsonl"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn missing_starts_still_report_corrupt_latency_in_an_excluded_group() {
+    let dir = directory("missing-latency-starts");
+    let cfg = compact(SMOKE).replace("throughput", "latency");
+    let workloads = cfg.lines().find(|s| s.starts_with("workloads = ")).unwrap();
+    let out = run_suite(&dir, &cfg.replace(workloads, r#"workloads = ["read8"]"#));
+    fs::remove_file(out.join("started.txt")).unwrap();
+    // The first backend in this group has already caused exclusion.
+    let path = out.join("workers/read8-1-11-8-tl2-bounded.json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    raw["workers"][0]["latency"]["frequency"] = json!({});
+    fs::write(&path, raw.to_string()).unwrap();
+    let errors = invoke(&dir, &["verify", "test"], false);
+    invoke(&dir, &["summarize", "test"], true);
+    let report = fs::read_to_string(out.join("report.md")).unwrap();
+    for text in [&errors, &report] {
+        assert_eq!(text.matches("started.txt missing").count(), 12);
+        assert!(text.contains("tl2-bounded invalid latency samples"));
+    }
+    assert!(report.contains("0 included rows. 4 excluded seed groups affecting 12 rows"));
+    let summary = fs::read_to_string(out.join("summary.csv")).unwrap();
+    assert!(
+        summary
+            .contains("tl2-bounded,read8,1,8,committed_p99_ns,0,0,NA,NA,NA,NA,all,2,0,2,latency")
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn single_operation_latency_shares_all_metrics_and_hashes_across_buffer_boundaries() {
+    let dir = directory("stream");
+    let mut cfg = compact(SMOKE);
+    for (key, value) in [
+        ("backends", r#"["global-try"]"#),
+        ("workloads", r#"["read8"]"#),
+        ("workers", "[2]"),
+        ("requests_per_worker", "1"),
+        ("max_attempts", "[1]"),
+        ("seeds", "[11]"),
+        ("modes", r#"["latency"]"#),
+    ] {
+        let line = cfg
+            .lines()
+            .find(|s| s.starts_with(&format!("{key} = ")))
+            .unwrap();
+        cfg = cfg.replace(line, &format!("{key} = {value}"));
+    }
+    let out = run_suite(&dir, &cfg);
+    let path = out.join("runs.jsonl");
+    let mut row: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let detail = out.join("workers/read8-2-11-1-global-try.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&detail).unwrap()).unwrap();
+    // Worker 0 holds the lock while worker 1 exhausts its only attempt.
+    for i in 0..2 {
+        let worker = &mut data["workers"][i];
+        worker["successes"] = json!([1 - i]);
+        worker["commits"] = json!(1 - i);
+        worker["retry_limit"] = json!(i);
+        worker["longest_retry_limit_streak"] = json!(i);
+        worker["conflicts"] = json!([i]);
+        worker["last_conflicts"] = if i == 0 {
+            json!({})
+        } else {
+            json!({"Begin":1})
+        };
+        worker["terminal"] = if i == 0 {
+            json!(["Committed"])
+        } else {
+            json!([{"RetryLimit":"Begin"}])
+        };
+        worker["values"] = if i == 0 {
+            json!([80_000_000])
+        } else {
+            json!([null])
+        };
+    }
+    for key in [
+        "commits",
+        "read_commits",
+        "conflicts",
+        "retry_limit",
+        "max_retry_streak",
+    ] {
+        row[key] = json!(1);
+    }
+    row["min_worker_commits"] = json!(0);
+    let body = serde_json::to_vec(&data).unwrap();
+    row["details_sha256"] = json!(digest(&body));
+    fs::write(&path, row.to_string()).unwrap();
+    let mut bytes = vec![b' '; 128 * 1024 - 5];
+    bytes.extend_from_slice(&body);
+    let end = bytes.len();
+    bytes.extend(std::iter::repeat_n(b' ', 128 * 1024 + 19));
+    fs::write(&detail, &bytes).unwrap();
+    assert!(invoke(&dir, &["verify", "test"], false).contains("worker data hash mismatch"));
+    row["details_sha256"] = json!(digest(&bytes));
+    fs::write(&path, row.to_string()).unwrap();
+    invoke(&dir, &["verify", "test"], true);
+    invoke(&dir, &["summarize", "test"], true);
+    let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
+    let mut lines = pairs.lines().skip(1);
+    let mut all = lines.next().unwrap().split(',').collect::<Vec<_>>();
+    assert_eq!(all[8], "all");
+    all[8] = "read8";
+    assert_eq!(lines.next().unwrap(), all.join(","));
+    assert!(lines.next().is_none());
+    let summary = fs::read_to_string(out.join("summary.csv")).unwrap();
+    let rows = summary.lines().skip(1).collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2 * (METRICS.len() + 2 + 18));
+    let (all, read) = rows.split_at(rows.len() / 2);
+    for (a, b) in all.iter().zip(read) {
+        assert_eq!(a.replace(",all,", ",read8,"), *b);
+    }
+    bytes.truncate(end - 1);
+    fs::write(&detail, &bytes).unwrap();
+    row["details_sha256"] = json!(digest(&bytes));
+    fs::write(path, row.to_string()).unwrap();
+    assert!(invoke(&dir, &["verify", "test"], false).contains("EOF"));
     fs::remove_dir_all(dir).unwrap();
 }

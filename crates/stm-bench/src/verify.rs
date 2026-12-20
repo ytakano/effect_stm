@@ -24,7 +24,7 @@ pub struct Run {
     budget_mode: String,
     instruction_budget: u32,
     pub workload: Workload,
-    input_hash: String,
+    pub input_hash: String,
     pub seed: u64,
     run_order: usize,
     pub workers: usize,
@@ -37,7 +37,7 @@ pub struct Run {
     pub commits: u64,
     pub conflicts: u64,
     pub retry_limit: u64,
-    other_errors: BTreeMap<String, u64>,
+    pub other_errors: BTreeMap<String, u64>,
     invariant_ok: bool,
     status: String,
     pub read_commits: u64,
@@ -299,7 +299,8 @@ impl Trial<'_> {
         }
     }
 
-    pub fn verify(&self, run: &Run, data: &Measurement, details_sha256: String) -> Result<()> {
+    // Check the failure status before opening a potentially missing detail file.
+    pub fn check_row(&self, run: &Run) -> Result<()> {
         ensure!(
             run.backend == self.backend.id,
             "run backend mismatch: expected {}, got {:?}",
@@ -335,6 +336,15 @@ impl Trial<'_> {
             run.retry_limit,
             run.conflicts
         );
+        Ok(())
+    }
+
+    pub fn check_details(
+        &self,
+        run: &Run,
+        data: &Measurement,
+        details_sha256: String,
+    ) -> Result<()> {
         self.check(data)?;
         let expected = self.row(data, true, details_sha256);
         ensure!(

@@ -115,7 +115,11 @@ fn modes_use_separate_binaries_and_save_checked_worker_observations() {
         pairs
             .lines()
             .skip(1)
-            .all(|row| row.ends_with(",NA,1.000000000,NA"))
+            .all(|row| row
+                .split(',')
+                .skip(5)
+                .take(3)
+                .eq(["NA", "1.000000000", "NA"]))
     );
     let rows = out.join("runs.jsonl");
     let mut records = fs::read_to_string(&rows)
