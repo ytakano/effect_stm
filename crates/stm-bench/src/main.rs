@@ -78,15 +78,7 @@ fn run(config: &Path, out: &Path) -> Result<()> {
                     input: &input,
                     input_hash: &input_hash,
                 };
-                let measure = || {
-                    (trial.backend.measure)(
-                        &trial.backend,
-                        group,
-                        &input,
-                        policy,
-                        &manifest.environment,
-                    )
-                };
+                let measure = || (trial.backend.measure)(&trial, policy);
                 let warm = measure()?;
                 if let Err(error) = trial.check(&warm) {
                     fs::write(
@@ -102,11 +94,9 @@ fn run(config: &Path, out: &Path) -> Result<()> {
                     eprintln!("{}: {error}", trial.id());
                     failures += 1;
                 }
-                let row = trial.row(&data, result.is_ok())?;
-                fs::write(
-                    out.join(format!("workers/{}.json", row.run_id)),
-                    serde_json::to_vec(&data)?,
-                )?;
+                let bytes = serde_json::to_vec(&data)?;
+                let row = trial.row(&data, result.is_ok(), digest(&bytes));
+                fs::write(out.join(format!("workers/{}.json", row.run_id)), bytes)?;
                 rows.write_all(&serde_json::to_vec(&row)?)?;
                 rows.write_all(b"\n")?;
                 count += 1;
@@ -158,7 +148,8 @@ fn inspect(out: &Path, summarize: bool) -> Result<()> {
                     input: &input,
                     input_hash: &input_hash,
                 };
-                let Some(mut matches) = rows.remove(&trial.id()) else {
+                let run_id = trial.id();
+                let Some(mut matches) = rows.remove(&run_id) else {
                     reasons.push(format!("{id} missing row"));
                     continue;
                 };
@@ -169,10 +160,15 @@ fn inspect(out: &Path, summarize: bool) -> Result<()> {
                 let row = matches.pop().unwrap();
                 let check = || -> Result<()> {
                     ensure!(input_ok, "missing or inconsistent input");
-                    let data: Measurement = serde_json::from_slice(&fs::read(
-                        out.join(format!("workers/{}.json", trial.id())),
-                    )?)?;
-                    trial.verify(&row, &data)
+                    // Hash the original file, including any trailing whitespace.
+                    let (data, details_sha256) = {
+                        let bytes = fs::read(out.join(format!("workers/{run_id}.json")))?;
+                        (
+                            serde_json::from_slice::<Measurement>(&bytes)?,
+                            digest(&bytes),
+                        )
+                    };
+                    trial.verify(&row, &data, details_sha256)
                 };
                 if let Err(error) = check() {
                     reasons.push(format!("{id} {error}"));

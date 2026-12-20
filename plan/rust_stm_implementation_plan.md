@@ -1,6 +1,6 @@
 # Rust向けSoftware Transactional Memoryの設計レビューと実装計画
 
-**通常実行と性能比較には、コンパイル時に生成したRustコードを使う。** 同じDSLの定義から生成したトランザクションをGlobal Lock、TL2、NOrecで実行し、正しさと性能を共通の基準で比較する。ストアの作成時にSTM方式を選択する。DSL拡張4bでは固定プールの空き管理方式も独立に選べるようにする。
+**通常実行と性能比較には、コンパイル時に生成したRustコードを使う。** 同じDSLの定義から生成したトランザクションをGlobal Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverseで実行できる。ストアの作成時にSTM方式を選択する。DSL拡張4bでは固定プールの空き管理方式も独立に選択する。
 
 | 用途 | 実行方法 | 成果物 |
 |---|---|---|
@@ -10,8 +10,8 @@
 
 実装状況は第9.2節の完了欄で示す。M5までに検証した標準5負荷を維持し、[DSL拡張1〜4](dsl_extensions.md)の評価をM6に組み込む。拡張に伴う構文と静的解析の変更は同設計案を参照する。第7節の本測定条件は計画値である。
 
-**次の目標**　[第5.5節の4方式](#55-次の目標となる4方式)を DCTL、DCOTL、2PLSF、Multiverse の順に実装・検証する。
-既存3方式と同じ取引・入力で比較できるところまでを対象とする。方式別の完了条件は[第9.2節](#92-実装順)に示す。
+**標準5負荷の短縮試験**　[既存3方式の120行](../bench/smoke.toml)と[追加4方式を含む全7方式の280行](../bench/smoke-seven.toml)で、同じ取引と入力を使う。
+方式ごとの制約は[第5.5節](#55-追加4方式)、受入条件は[第9.2節](#92-実装順)、実行手順は[第9.3節](#93-ciと測定のコマンド仕様)に示す。
 
 ## 1. 設計レビュー
 
@@ -92,15 +92,10 @@ fn example<B: Backend>() -> Result<(), Error> {
 
 ### 2.2 ベンチマークからの選択
 
-```rust
-match config.backend {
-    Kind::Global => run_suite::<GlobalLock>(&config),
-    Kind::Tl2    => run_suite::<Tl2>(&config),
-    Kind::Norec  => run_suite::<Norec>(&config),
-}
-```
-
-ベンチマークは設定ファイルから方式を選び、各測定の開始前に一度分岐する。`run_suite<B: Backend>` 以下では、生成関数を `B::Tx` の具体型ごとに単相化する。ベアメタルでは利用する方式だけをリンクできるようにする。トランザクション本体、入力生成、正しさの判定、集計に方式名による分岐を置かない。
+設定の `backends` に[方式ごとの ID](../crates/stm-backends/README.md)を列挙する。
+[選択表](../crates/stm-bench/src/measure.rs)は計測前に ID から `measure::<B>`、セル配置、許容する競合理由を選ぶ。
+`execute::<B>` では同じ生成関数を具体型ごとに単相化する。トランザクション本体、入力生成、結果の再計算、集計は共通である。
+計測後には実際に実行した型の `B::ID` をワーカー詳細にも記録し、設定と照合する。ベアメタルでは利用する方式だけを選択できる。
 
 ### 2.3 バックエンド実装用インターフェース
 
@@ -278,6 +273,10 @@ fn transfer_body<T: Attempt>(
 | Global Lock | 試行全体 | ストア単位のロック | 独立セルでもロック取得が競合し、並列度を上げるほど開始時の中止率が増えるか |
 | TL2 | 更新先のロック取得から書き戻し完了まで | 共通時計とセル単位の版付きロック | 独立更新での並行性が、時計の競合とセルごとのメモリ費用をどの程度補うか |
 | NOrec | 更新者が奇数の番号を保持する区間 | ストア単位のシーケンス番号 | 読取主体の負荷での利点と、更新が重なったときの再検証費用がどう変わるか |
+| DCTL | 書込先のロック取得から復元または公開まで | 共通時計、各セルの版と書き手兼ロック | 競合時だけ時計を進めることが独立更新にどう影響するか |
+| DCOTL | DCTL と同じ。取得時の版条件を緩和 | DCTL と同じ | 既読セルの競合を検出する段階が変わると中止の費用がどう変わるか |
+| 2PLSF | 共有読取時から既読セルを保護し、確定時に書込先を排他 | セル別の読者ビットと書き手、参加枠と優先順位 | 読取ロックの共存とビット更新の競合が処理率にどう影響するか |
+| Multiverse | 更新者が奇数の番号を保持する区間 | シーケンス番号、読者登録、各セルの開始版と旧版 | 旧版の保持と再利用が長い読取と並行更新にどう影響するか |
 
 ### 5.1 Global Lock — `global-try`
 
@@ -317,20 +316,20 @@ fn transfer_body<T: Attempt>(
 
 長時間運用向けに `version64` を追加し、64ビットCAS対応環境で確認する。方式間の比較では同じ幅にそろえる。稼働中のカウンタ単独のリセットは禁止する。再初期化は全利用者を停止し、ストアを消費して値を回収した後に、全メタデータを新規作成して行う。
 
-### 5.5 次の目標となる4方式
+### 5.5 追加4方式
 
-各方式を単独で選択できるようにし、`no_std`、unsafeコード禁止、ヒープ割り当てゼロ、`SeqCst` を維持する。
-第4節の遅延書き戻しと試行上限に合わせ、原論文から変えた手順、逐次化点、内部処理の上限、必要な記憶領域を方式ごとに記録する。
+各方式を単独の feature または `all-backends` で選べる。`no_std`、unsafeコード禁止、ヒープ割り当てゼロ、`SeqCst` を維持する。
+第4節の遅延書き戻しと試行上限に合わせ、原論文から変えた手順、逐次化点、内部処理の上限、必要な記憶領域を[方式別の説明](../crates/stm-backends/README.md)に記録した。
 
-- **[DCTL](../docs/papers/dctl.md)**　共通時計を進める処理を再試行時に移す。別の書き手の版は開始時刻未満とし、直前の書き手が自分の場合の例外を扱う。ワーカーIDの一意性と再利用、最後の競合時の時計更新、時計飽和時の解放手順を定める。
-- **[DCOTL](../docs/papers/dctl.md)**　DCTLの書込ロック取得条件を緩める。取得前の版と書き手に基づいて、自己ロック下でも古い読取を検出できるようにする。
-- **[2PLSF](../docs/papers/2plsf.md)**　読書きロックを使う二相ロックと競合時の優先順位を実装する。待機に上限を設け、打切り時に待機登録とロックを解放する。有限回で `RetryLimit` を返す派生版に原方式の飢餓回避保証を引き継がない。
-- **[Multiverse](../docs/papers/multiverse.md)**　単一版と多版の経路を共存させ、競合状況に応じて切り替える。旧版の保持領域を固定容量とし、読者が参照中の版の保護、回収条件、容量枯渇時の終了理由を定める。
+- **[DCTL](../docs/papers/dctl.md)**　別の書き手の版は開始時刻未満とし、直前の書き手が自分なら例外とする。作業領域の ID は再発行しない。最終試行を含め競合時だけ共通時計を進め、最大値は読取用に残す。
+- **[DCOTL](../docs/papers/dctl.md)**　DCTLの書込ロック取得条件を緩める。未読のセルは上書きできる。既読セルでは取得前の版と書き手を照合し、自己ロック下でも古い読取を検出する。
+- **[2PLSF](../docs/papers/2plsf.md)**　読書きロックを使う二相ロック。参加は32試行まで、追加の待機はロックごとに最大4回。最初の競合で得た優先順位を次の試行に持ち越さない。打切り時は登録とロックを解放し、原方式の飢餓回避保証を引き継がない。
+- **[Multiverse](../docs/papers/multiverse.md)**　単一版で始め、競合後の次の試行で開始版を登録する。読者登録は8枠、旧版は1セルにつき2枠。登録が必要とする版を保護し、不要になった枠を再利用する。登録できなければ開始競合、退避先がなければ更新前に書込競合を返す。
 
 **共通の完了条件**　各方式で第2.4節の登録、第6節の共通試験・履歴検査・G05、第9.3節の両ターゲットのビルド検査を通す。
 中止した試行の途中観測、失敗理由、共有値の保持、資源解放と作業領域の再利用を確認する。
 
-**4方式の統合**　既存の短縮120行を維持し、別設定で標準5負荷を全7方式で実行してプログラムと入力のハッシュ、終了理由、最終状態の不変条件を検査する。
+**7方式の比較**　既存の短縮120行を維持し、別設定で標準5負荷を全7方式で実行してプログラムと入力のハッシュ、終了理由、最終状態の不変条件を検査する。
 第7節の3方式の本測定は基準として残し、7方式の本測定条件と実行順は別途定める。
 
 ## 6. 正しさの検査と比較への参加条件
@@ -359,6 +358,9 @@ C09は小さなストアを用い、各要求後に読取専用プログラム�
 - **Global Lock**　ロック取得直後、ログ満杯、明示中止の各経路で解放が一度だけ行われる。書込前の中止では共有値が変化しない。
 - **TL2**　2個目のロック取得失敗、時計予約直後の検証失敗、自己ロックに含まれる古い読取版を再現する。失敗時に取得したロックの旧版が復元され、予約済み時計が巻き戻らない。
 - **NOrec**　候補値の読取と番号確認の間に更新する。無関係な更新なら既読集合の再検証後に候補値を再読でき、既読値が変化していれば中止する。奇数のまま保持、2回連続CAS失敗も検査する。
+- **DCTL・DCOTL**　同一版の連続更新、書き手の交代、時計取得後に止まった書き手、最終試行の競合、ID と時計の枯渇を検査する。未読セルの上書きと自己ロック下の再検証で両方式を対比する。
+- **2PLSF**　読者の共存、読書きの競合、書込への昇格、順位による調停、優先順位の再確認中の参加枠の再利用、保持者停止時の打切りと解放を検査する。
+- **Multiverse**　同じ要求での切替、長い読取と複数更新、書込移行後の読取、登録と公開の競合、旧版満杯時の全更新の取消し、最後の読者の退出後の再利用を検査する。
 - **版数**　試験用の小さい上限を設定し、最終成功、次の予約の拒否、値の保持、残存ロックなしを確認する。上限に達した後も読取専用試行を検査する。
 
 ### 6.3 Opacityと弱メモリの検証
@@ -696,7 +698,7 @@ M7の本測定では、第7.7節の機能をAwkernel実機の周期タスクか�
 | `stm-macros` | `stm_module!` の入口。ソース位置の診断と生成済みトークンの出力 | ビルドホスト |
 | `stm` | `Policy`、`Report`、結果・再試行規則、SPIとマクロの再公開。生成される型の共通処理 | no_std |
 | `stm-reference` | TIRを逐次評価する独立した参照インタプリタ | 検証ホストのみ |
-| `stm-backends` | `global.rs`、`tl2.rs`、`norec.rs`。各方式を個別featureで選択 | no_std |
+| `stm-backends` | `global.rs`、`tl2.rs`、`norec.rs`、`dctl.rs`（DCTL・DCOTL）、`two_plsf.rs`、`multiverse.rs`。各方式を個別featureで選択 | no_std |
 | `stm-workloads` | 共通DSL定義、マクロが生成する取引とストアの型、固定入力の読込 | no_std |
 | `stm-conformance` | 共通試験、配列モデル、差分試験、履歴検査、モデル検査、試験用バックエンド | 検証ホスト |
 | `stm-bench` | AOTコードの実行、入力生成、方式登録、計測、JSONLの検査と集計 | 計測ホスト |
@@ -710,7 +712,7 @@ M7の本測定では、第7.7節の機能をAwkernel実機の周期タスクか�
 
 M0〜M3で、トランザクションのコンパイル、実行、検証、計測を一通り動かす。M4で2方式の比較を成立させ、M5で3方式へ広げる。M6の計測基盤と[DSL拡張1〜4](dsl_extensions.md)は並行して進められる。拡張1〜4aの受入検査後に対応する負荷を追加する。4b・4cは独立して第6.5節の検査を行い、第7節の9負荷の行数は維持する。M7の移植作業はM2の完了後から並行できる。
 
-次に実装する DCTL・DCOTL・2PLSF・Multiverse には、下表の方式別条件と[第5.5節の共通条件](#55-次の目標となる4方式)を適用する。
+DCTL・DCOTL・2PLSF・Multiverse には、下表の方式別条件と[第5.5節の共通条件](#55-追加4方式)を適用する。
 
 | 完了 | 作業単位と依存 | 実装内容 | マージ条件 |
 |---|---|---|---|
@@ -735,7 +737,7 @@ M0〜M3で、トランザクションのコンパイル、実行、検証、計�
 | [x] | DCOTL ／ DCTL | 書込ロック取得条件を緩和し、取得前の状態を検証に使う | 読取なしの上書きと既読セルの更新を区別し、自己ロックで古い読取を見逃さない |
 | [x] | 2PLSF ／ M5 | 読書きロックと上限付きの競合調停を実装 | 読者・書き手の競合、優先順位、保持者停止中の打切りと再開後の再利用を検査 |
 | [x] | Multiverse ／ M5 | 単一版と多版の切替、固定領域での旧版管理を実装 | 長い読取と更新の並行実行、経路切替、旧版領域の枯渇と回収後の再利用を検査 |
-| [ ] | 7方式の比較 ／ 追加4方式 | 標準5負荷の短縮試験に7方式用の設定を追加 | 同じ取引・入力で7方式の結果を検査でき、既存3方式の短縮120行も維持 |
+| [x] | 7方式の比較 ／ 追加4方式 | 標準5負荷の短縮試験に7方式用の設定を追加 | 同じ取引・入力で7方式の結果を検査でき、既存3方式の短縮120行も維持 |
 | [ ] | M6-1　計測基盤 ／ M5 | 標準5負荷で並列度・順序の確定、遅延・診断の分離、操作別終了理由と対ごとの集計を実装 | 短縮120行を維持。標本ゼロ、条件未成立、欠落、重複、不一致を含む既知データで集計・除外を照合 |
 | [ ] | M6-2　拡張負荷 ／ M6-1、DSL拡張1〜4a | 各段階で取引、固定入力、独立モデル、終了理由と履歴の検査を追加 | 対象取引について第6.5節を満たし、拡張4負荷の短縮96行を3方式で照合。探索境界、打切り、失敗時の再現手順を記録 |
 | [ ] | M6-3　ホスト本測定 ／ M6-2 | 第7.2節の3方式比較、生成コードと手書きRustの比較（RQ1）、メモリ・逆アセンブリの記録 | 全対象のG05と実行バイナリが対応。各条件で予定した12組を検査し、未解決の検査失敗・欠落がない |
@@ -756,26 +758,35 @@ M0〜M3で、トランザクションのコンパイル、実行、検証、計�
 
 ### 9.3 CIと測定のコマンド仕様
 
-以下は実装後に使うコマンドの受入仕様である。`Cargo.lock` を管理し、ホストの検証、性能測定、ベアメタル向けビルドを分ける。`stm-workloads` は `stm` のマクロ機能を明示して依存する。`stm-conformance/tests/differential.rs` にG02〜G04を実装する。
+ルートの `Cargo.lock` を使い、ホストの検証、性能測定、ベアメタル向けビルドを分ける。`stm-workloads` は `stm` のマクロ機能を明示して依存する。G02〜G04 は `stm-conformance/tests/differential.rs` で検査する。
 
 ```bash
 set -eu
-cargo fmt --all -- --check
-cargo test --workspace --locked
-cargo test --locked -p stm-conformance --test differential
-cargo test --locked -p stm-conformance --release --test differential
-cargo test --locked -p stm-conformance --features model --test opacity
-rustup target add x86_64-unknown-none aarch64-unknown-none
+cargo +stable fmt --all -- --check
+cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo +stable test --workspace --locked
+cargo +stable test --locked -p stm-conformance --test differential
+cargo +stable test --locked -p stm-conformance --release --test differential
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+rustup target add --toolchain stable x86_64-unknown-none aarch64-unknown-none
+for feature in global-try tl2-bounded norec-bounded dctl-bounded dcotl-bounded 2plsf-bounded multiverse-bounded
+do
+  cargo +stable test --locked -p stm-backends --no-default-features --features "$feature"
+  for target in x86_64-unknown-none aarch64-unknown-none
+  do
+    cargo +stable build --locked --target "$target" -p stm-backends --no-default-features --features "$feature"
+  done
+done
 mkdir -p target/stm-audit
 for target in x86_64-unknown-none aarch64-unknown-none
 do
-  cargo check --locked --target "$target" --no-default-features \
+  cargo +stable check --locked --target "$target" --no-default-features \
     -p stm-workloads -p stm-backends --features stm-backends/all-backends
-  cargo tree --locked --target "$target" --no-default-features \
+  cargo +stable tree --locked --target "$target" --no-default-features \
     -p stm-workloads -p stm-backends --features stm-backends/all-backends \
     --edges normal,no-proc-macro --prefix none > "target/stm-audit/$target.txt"
 done
-cargo tree --locked -p stm-bench --edges normal,no-proc-macro \
+cargo +stable tree --locked -p stm-bench --edges normal,no-proc-macro \
   --prefix none > target/stm-audit/bench.txt
 for report in target/stm-audit/*.txt
 do
@@ -787,14 +798,20 @@ do
 done
 ```
 
-依存検査はターゲットの通常依存を対象にする。G05の最終判定では計測・移植対象のリンクマップと逆アセンブリも調べる。M5の短縮試験では[証跡の収集と判定](../bench/README.md)を行い、同じバイナリで以下を実行する。
+依存検査はターゲットの通常依存を対象にする。G05の最終判定では計測・移植対象のリンクマップと逆アセンブリも調べる。
+Linux の短縮試験では[証跡の収集と判定](../bench/README.md#証跡の収集と判定)を行い、全7方式の確認後、承認した同じバイナリで両設定を実行する。
 
 ```bash
 set -eu
-out="results/smoke-$(date +%Y%m%d-%H%M%S)-$$"
-target/release/stm-bench run --config bench/smoke.toml --out "$out"
-target/release/stm-bench verify "$out"
-target/release/stm-bench summarize "$out"
+stamp="$(date +%Y%m%d-%H%M%S)-$$"
+for suite in smoke smoke-seven
+do
+  out="results/$suite-$stamp"
+  target/release/stm-bench run --config "bench/$suite.toml" --out "$out"
+  target/release/stm-bench verify "$out"
+  target/release/stm-bench summarize "$out"
+  wc -l "$out/runs.jsonl"
+done
 ```
 
 `bench/smoke.toml` の初期値を以下に定める。CIでは性能の大小を合否に使わない。
@@ -818,7 +835,14 @@ ordering = "seq_cst"
 backoff = "none"
 ```
 
-この構成は `3 × 5 × 2 × 2 × 2 = 120` 行となる。`static` は対象取引すべてで予算が `K` 以上であることを意味し、条件を満たさなければ測定開始前にエラーを返す。各組の3方式で生成器、入力、プログラム、ビルド条件を照合する。`verify` は行の重複・欠落、不変条件違反、想定外の終了理由、件数・条件の不整合を非ゼロ終了で通知する。
+この構成は `3 × 5 × 2 × 2 × 2 = 120` 行となる。`bench/smoke-seven.toml` は `backends` に
+`dctl-bounded`、`dcotl-bounded`、`2plsf-bounded`、`multiverse-bounded` を追加した構成で、
+`7 × 5 × 2 × 2 × 2 = 280` 行となる。`static` は対象取引すべてで予算が `K` 以上であることを意味し、条件を満たさなければ測定開始前にエラーを返す。
+
+短縮試験では第7.4節の組を各設定の方式数に合わせる。負荷・ワーカー数・試行上限・seed ごとに各方式が1行ずつあり、生成器、入力、プログラム、ビルド条件が一致することを検査する。
+成功数と競合数は各方式の要求別の記録から再計算する。`verify` は重複・欠落、方式の取り違え、不変条件違反、想定外の終了理由、件数・条件の不整合を非ゼロ終了で通知する。
+`summarize` は不正な組を全方式分まとめて除外し、条件ごとの件数と除外理由を報告する。全 seed を除外した条件も表に残す。
+受入には両設定で欠落・重複・除外が0件、G05 が `pass`、証跡と実行バイナリの SHA-256 が一致することを求める。
 
 **M6で追加する設定と手順**　現行の `stm-bench` は標準5負荷、`R=16`、スループット測定に対応する。以下は追加実装の受入仕様である。
 

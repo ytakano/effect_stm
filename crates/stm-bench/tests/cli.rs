@@ -1,10 +1,40 @@
 //! Exercise the real CLI, including failure exit codes and preserved raw data.
 #![cfg(target_os = "linux")]
 use serde_json::{Value, json};
-use std::{fs, path::Path, process::Command, time::SystemTime};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::SystemTime,
+};
 
 const BIN: &str = env!("CARGO_BIN_EXE_stm-bench");
 const SMOKE: &str = include_str!("../../../bench/smoke.toml");
+const SEVEN: &str = include_str!("../../../bench/smoke-seven.toml");
+const WORKLOADS: [&str; 5] = ["read8", "private-inc", "hot-inc", "transfer", "mixed"];
+const BACKENDS: [&str; 7] = [
+    "global-try",
+    "tl2-bounded",
+    "norec-bounded",
+    "dctl-bounded",
+    "dcotl-bounded",
+    "2plsf-bounded",
+    "multiverse-bounded",
+];
+const METRICS: [&str; 11] = [
+    "attempts_per_request",
+    "commits_per_second",
+    "conflict_rate",
+    "failure_rate",
+    "max_retry_streak",
+    "min_worker_success_rate",
+    "ratio_to_global",
+    "reads_per_second",
+    "retry_limit_rate",
+    "success_rate",
+    "updates_per_second",
+];
 
 fn invoke(dir: &Path, args: &[&str], expected: bool) -> String {
     let output = Command::new(BIN)
@@ -18,20 +48,116 @@ fn invoke(dir: &Path, args: &[&str], expected: bool) -> String {
     errors
 }
 
-#[test]
-fn verify_rejects_corruption_and_summarize_excludes_whole_pairs() {
+fn directory(name: &str) -> PathBuf {
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap();
     let dir = Path::new(BIN).parent().unwrap().join(format!(
-        "cli-test-{}-{}",
+        "cli-test-{name}-{}-{}",
         std::process::id(),
         now.as_nanos()
     ));
     fs::create_dir(&dir).unwrap();
-    let cfg = SMOKE
+    dir
+}
+
+fn compact(source: &str) -> String {
+    source
         .replace("workers = [1, 2]", "workers = [1]")
-        .replace("requests_per_worker = 1000", "requests_per_worker = 10");
+        .replace("requests_per_worker = 1000", "requests_per_worker = 10")
+}
+
+fn digest(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write;
+    let mut hex = String::new();
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
+fn check_complete(out: &Path, count: usize) -> Vec<Value> {
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap();
+    let programs = &manifest["build"]["transactions"];
+    let rows: Vec<Value> = fs::read_to_string(out.join("runs.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
+    let mut paired = pairs.lines().skip(1);
+    let mut groups = rows.chunks(count);
+    assert_eq!(rows.len(), 20 * count);
+    for workload in WORKLOADS {
+        let program = match workload {
+            "mixed" => digest(format!(
+                "read8:{};transfer:{}",
+                programs["read8"][1].as_str().unwrap(),
+                programs["transfer"][1].as_str().unwrap()
+            )),
+            "private-inc" | "hot-inc" => programs["increment"][1].as_str().unwrap().into(),
+            name => programs[name][1].as_str().unwrap().into(),
+        };
+        for (shift, seed) in [11, 29].into_iter().enumerate() {
+            let input =
+                digest(fs::read(out.join(format!("inputs/{workload}-1-{seed}.json"))).unwrap());
+            for limit in [1, 8] {
+                let group = groups.next().unwrap();
+                let rate = |r: &Value| {
+                    r["commits"].as_f64().unwrap() * 1e9 / r["elapsed_ns"].as_f64().unwrap()
+                };
+                let baseline = rate(group.iter().find(|r| r["backend"] == "global-try").unwrap());
+                for (i, row) in group.iter().enumerate() {
+                    let backend = BACKENDS[(shift + i) % count];
+                    let id = format!("{workload}-1-{seed}-{limit}-{backend}");
+                    assert_eq!(row["run_id"], id);
+                    assert_eq!(row["backend"], backend);
+                    assert_eq!(row["run_order"], i);
+                    assert_eq!(row["program_hash"], program);
+                    assert_eq!(row["input_hash"], input);
+                    assert_eq!(row["requests"], 10);
+                    assert_eq!(row["generator_id"], manifest["build"]["generator_id"]);
+                    assert_eq!(row["build_id"], manifest["build_id"]);
+                    let details = fs::read(out.join(format!("workers/{id}.json"))).unwrap();
+                    assert_eq!(row["details_sha256"], digest(&details));
+                    let details: Value = serde_json::from_slice(&details).unwrap();
+                    assert_eq!(details["backend"], backend);
+                    for key in ["run_id", "input_hash", "build_id", "environment_id"] {
+                        assert_eq!(details[key], row[key], "{key} for {id}");
+                    }
+                    let throughput = rate(row);
+                    let ratio = throughput / baseline;
+                    assert_eq!(
+                        paired.next().unwrap(),
+                        format!(
+                            "{backend},{workload},1,{limit},{seed},{throughput:.9},1.000000000,{ratio:.9}"
+                        )
+                    );
+                }
+            }
+        }
+    }
+    assert!(paired.next().is_none());
+    let summary = fs::read_to_string(out.join("summary.csv")).unwrap();
+    assert_eq!(summary.lines().count(), 1 + 10 * count * METRICS.len());
+    for line in summary.lines().skip(1) {
+        let fields: Vec<_> = line.split(',').collect();
+        assert_eq!(&fields[5..7], &["2", "0"]);
+        assert!(!line.contains("NA"));
+    }
+    let report = fs::read_to_string(out.join("report.md")).unwrap();
+    assert!(report.contains(&format!(
+        "{} included rows. 0 excluded seed groups",
+        20 * count
+    )));
+    rows
+}
+
+#[test]
+fn verify_rejects_corruption_and_summarize_excludes_whole_pairs() {
+    let dir = directory("three");
+    let cfg = compact(SMOKE);
     let path = dir.join("smoke.toml");
     let run = ["run", "--config", "smoke.toml", "--out", "test"];
     for bad in [
@@ -40,6 +166,8 @@ fn verify_rejects_corruption_and_summarize_excludes_whole_pairs() {
         cfg.replace("attempts = [1, 8]", "attempts = [0]"),
         cfg.replace("worker = 10", "worker = 11"),
         cfg.replace("aot", "interpreted"),
+        cfg.replace("tl2-bounded", "unknown"),
+        cfg.replace("tl2-bounded", "global-try"),
     ] {
         fs::write(&path, bad).unwrap();
         invoke(&dir, &run, false);
@@ -53,6 +181,7 @@ fn verify_rejects_corruption_and_summarize_excludes_whole_pairs() {
     invoke(&dir, &verify, true);
     invoke(&dir, &summarize, true);
     let out = dir.join("test");
+    check_complete(&out, 3);
     let rows = out.join("runs.jsonl");
     let mut bad = String::new();
     let mut targets = 0;
@@ -130,12 +259,318 @@ fn verify_rejects_corruption_and_summarize_excludes_whole_pairs() {
     let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
     assert!(!pairs.contains("read8,"));
     assert!(pairs.contains("global-try,mixed,1,1,29,"));
-    fs::write(rows, b"{invalid}\n").unwrap();
-    assert!(invoke(&dir, &verify, false).contains("bad run"));
+    fs::write(&rows, b"{invalid}\n").unwrap();
+    for command in [&verify, &summarize] {
+        assert!(invoke(&dir, command, false).contains("bad run"));
+    }
+    fs::write(&rows, bad).unwrap();
+    let config = out.join("config.toml");
+    fs::write(&config, compact(SEVEN)).unwrap();
+    for command in [&verify, &summarize] {
+        assert!(invoke(&dir, command, false).contains("changed configuration"));
+    }
+    fs::write(&config, compact(SMOKE)).unwrap();
     let file = out.join("manifest.json");
     let mut meta: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     meta["build"]["binary_sha256"] = json!("stale");
     fs::write(file, meta.to_string()).unwrap();
-    assert!(invoke(&dir, &verify, false).contains("inconsistent build"));
+    for command in [&verify, &summarize] {
+        assert!(invoke(&dir, command, false).contains("inconsistent build"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn run_suite(dir: &Path, config: &str) -> PathBuf {
+    fs::write(dir.join("test.toml"), config).unwrap();
+    invoke(
+        dir,
+        &["run", "--config", "test.toml", "--out", "test"],
+        true,
+    );
+    let verify = ["verify", "test"];
+    let summarize = ["summarize", "test"];
+    invoke(dir, &verify, true);
+    invoke(dir, &summarize, true);
+    dir.join("test")
+}
+
+fn row_mut<'a>(rows: &'a mut [Value], id: &str) -> &'a mut Value {
+    rows.iter_mut().find(|row| row["run_id"] == id).unwrap()
+}
+
+fn swap_measurements(out: &Path, rows: &mut [Value], a: &str, b: &str) {
+    // Swap two complete read-only measurements. On one worker their
+    // outputs, layout checks and conflict counts cannot reveal the swap.
+    let details = |id: &str| out.join(format!("workers/{id}.json"));
+    let original = fs::read(details(a)).unwrap();
+    fs::copy(details(b), details(a)).unwrap();
+    fs::write(details(b), original).unwrap();
+    for field in ["elapsed_ns", "details_sha256"] {
+        let value = row_mut(rows, a)[field].take();
+        row_mut(rows, a)[field] = row_mut(rows, b)[field].take();
+        row_mut(rows, b)[field] = value;
+    }
+}
+
+fn corrupt_seven(out: &Path, rows: &mut Vec<Value>) {
+    swap_measurements(
+        out,
+        rows,
+        "read8-1-11-1-global-try",
+        "read8-1-11-1-multiverse-bounded",
+    );
+    row_mut(rows, "read8-1-29-1-dctl-bounded")["backend"] = json!("dcotl-bounded");
+    row_mut(rows, "read8-1-29-1-dcotl-bounded")["backend_config"] = json!("wrong");
+    row_mut(rows, "read8-1-29-1-2plsf-bounded")["run_order"] = json!(0);
+    rows.retain(|r| r["run_id"] != "hot-inc-1-11-8-multiverse-bounded");
+    let duplicate = row_mut(rows, "hot-inc-1-11-8-2plsf-bounded").clone();
+    rows.push(duplicate);
+    for (backend, field) in [
+        ("global-try", "generator_id"),
+        ("norec-bounded", "build_id"),
+        ("tl2-bounded", "program_hash"),
+        ("dctl-bounded", "input_hash"),
+        ("dcotl-bounded", "details_sha256"),
+    ] {
+        row_mut(rows, &format!("transfer-1-11-1-{backend}"))[field] = json!("wrong");
+    }
+    let path = out.join("workers/private-inc-1-29-8-multiverse-bounded.json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    raw["workers"][0]["errors"] = json!({"VersionExhausted":1});
+    fs::write(path, raw.to_string()).unwrap();
+    let path = out.join("workers/mixed-1-29-1-dcotl-bounded.json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    raw["final_cells"][0] = json!(0);
+    fs::write(path, raw.to_string()).unwrap();
+}
+
+fn check_exclusions(out: &Path, pairs: &str, report: &str) {
+    let excluded = [
+        ("read8", "1", "11"),
+        ("read8", "1", "29"),
+        ("private-inc", "8", "29"),
+        ("hot-inc", "8", "11"),
+        ("transfer", "1", "11"),
+        ("mixed", "1", "29"),
+    ];
+    assert!(report.contains("98 included rows. 6 excluded seed groups affecting 42 rows"));
+    let expected: Vec<_> = pairs
+        .lines()
+        .filter(|line| {
+            let fields: Vec<_> = line.split(',').collect();
+            !excluded.contains(&(fields[1], fields[3], fields[4]))
+        })
+        .collect();
+    let remaining = fs::read_to_string(out.join("paired.csv")).unwrap();
+    assert_eq!(remaining.lines().collect::<Vec<_>>(), expected);
+    let summary = fs::read_to_string(out.join("summary.csv")).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for line in summary.lines().skip(1) {
+        let fields: Vec<_> = line.split(',').collect();
+        assert_eq!(fields.len(), 11);
+        let [backend, name, workers, limit, metric] = fields[..5].try_into().unwrap();
+        assert!(BACKENDS.contains(&backend) && WORKLOADS.contains(&name));
+        assert_eq!(workers, "1");
+        assert!(matches!(limit, "1" | "8"));
+        assert!(METRICS.contains(&metric));
+        assert!(seen.insert((backend, name, limit, metric)));
+        let dropped = excluded
+            .iter()
+            .filter(|&&(w, l, _)| (w, l) == (name, limit))
+            .count();
+        let valid = 2 - dropped;
+        assert!(report.contains(&format!(
+            "| {name} | 1 | {limit} | 2 | {valid} | {dropped} | 0 |"
+        )));
+        assert_eq!(fields[5], valid.to_string());
+        assert_eq!(fields[6], "0");
+        if valid == 0 {
+            assert_eq!(&fields[7..], &["NA"; 4]);
+        } else {
+            assert!(!fields[7..].contains(&"NA"));
+            if metric == "ratio_to_global" && valid == 1 {
+                let prefix = format!("{backend},{name},1,{limit},");
+                let pair = remaining
+                    .lines()
+                    .find(|line| line.starts_with(&prefix))
+                    .unwrap();
+                assert_eq!(fields[7], pair.rsplit(',').next().unwrap());
+            }
+        }
+    }
+    assert_eq!(seen.len(), BACKENDS.len() * 10 * METRICS.len());
+}
+
+#[test]
+fn seven_backends_detect_mislabeled_measurements_and_keep_every_planned_condition() {
+    let dir = directory("seven");
+    let out = run_suite(&dir, &compact(SEVEN));
+    let mut rows = check_complete(&out, 7);
+    let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
+    let path = out.join("runs.jsonl");
+    let verify = ["verify", "test"];
+    let summarize = ["summarize", "test"];
+    let original = fs::read_to_string(&path).unwrap();
+    let mut extra = rows[0].clone();
+    extra["run_id"] = json!("unknown");
+    fs::write(&path, format!("{original}{extra}\n")).unwrap();
+    for command in [&verify, &summarize] {
+        assert!(invoke(&dir, command, false).contains("unexpected run IDs"));
+    }
+
+    corrupt_seven(&out, &mut rows);
+    let mut bad = String::new();
+    for row in rows {
+        bad.push_str(&row.to_string());
+        bad.push('\n');
+    }
+    fs::write(&path, &bad).unwrap();
+    let raw = || {
+        let mut files = std::collections::BTreeMap::new();
+        for folder in ["workers", "inputs"] {
+            for file in fs::read_dir(out.join(folder)).unwrap() {
+                let path = file.unwrap().path();
+                files.insert(path.clone(), digest(fs::read(path).unwrap()));
+            }
+        }
+        files
+    };
+    let evidence = raw();
+    let errors = invoke(&dir, &verify, false);
+    invoke(&dir, &summarize, true);
+    let report = fs::read_to_string(out.join("report.md")).unwrap();
+    for reason in [
+        "global-try measured backend mismatch",
+        "multiverse-bounded measured backend mismatch",
+        "dctl-bounded run backend mismatch",
+        "dcotl-bounded backend configuration mismatch",
+        "2plsf-bounded run order mismatch",
+        "multiverse-bounded missing row",
+        "2plsf-bounded duplicate rows",
+        "generator mismatch",
+        "build mismatch",
+        "program hash mismatch",
+        "input hash mismatch",
+        "worker data hash mismatch",
+        "VersionExhausted",
+        "final cell mismatch",
+    ] {
+        assert!(errors.contains(reason), "missing {reason}: {errors}");
+        assert!(report.contains(reason), "missing {reason}: {report}");
+    }
+    assert_eq!(bad, fs::read_to_string(path).unwrap());
+    assert_eq!(evidence, raw());
+    check_exclusions(&out, &pairs, &report);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn missing_baseline_counts_only_included_seeds() {
+    let dir = directory("no-baseline");
+    let cfg = compact(SEVEN);
+    let axis = cfg.lines().find(|s| s.starts_with("backends = ")).unwrap();
+    let out = run_suite(
+        &dir,
+        &cfg.replace(axis, r#"backends = ["multiverse-bounded"]"#),
+    );
+    let summary = fs::read_to_string(out.join("summary.csv")).unwrap();
+    assert!(summary.contains("multiverse-bounded,read8,1,1,ratio_to_global,0,2,NA,NA,NA,NA"));
+    assert!(summary.contains("multiverse-bounded,read8,1,1,success_rate,2,0,1.000000000"));
+    let report = fs::read_to_string(out.join("report.md")).unwrap();
+    assert!(report.contains("| read8 | 1 | 1 | 2 | 2 | 0 | 2 |"));
+    fs::remove_file(out.join("workers/read8-1-11-1-multiverse-bounded.json")).unwrap();
+    invoke(&dir, &["summarize", "test"], true);
+    let summary = fs::read_to_string(out.join("summary.csv")).unwrap();
+    assert!(summary.contains("multiverse-bounded,read8,1,1,ratio_to_global,0,1,NA,NA,NA,NA"));
+    assert!(summary.contains("multiverse-bounded,read8,1,1,success_rate,1,0,1.000000000"));
+    let report = fs::read_to_string(out.join("report.md")).unwrap();
+    assert!(report.contains("| read8 | 1 | 1 | 2 | 1 | 1 | 1 |"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn worker_files_are_bound_to_the_exact_bytes_and_trial_even_for_the_same_backend() {
+    let dir = directory("details");
+    let cfg = compact(SEVEN);
+    let workloads = cfg.lines().find(|s| s.starts_with("workloads = ")).unwrap();
+    let out = run_suite(&dir, &cfg.replace(workloads, r#"workloads = ["read8"]"#));
+    let path = out.join("runs.jsonl");
+    let mut rows: Vec<Value> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    swap_measurements(
+        &out,
+        &mut rows,
+        "read8-1-11-1-global-try",
+        "read8-1-29-1-global-try",
+    );
+    swap_measurements(
+        &out,
+        &mut rows,
+        "read8-1-11-1-norec-bounded",
+        "read8-1-11-8-norec-bounded",
+    );
+
+    // The JSON object remains unchanged. Only a digest of the file
+    // itself can distinguish these two byte sequences.
+    let file = out.join("workers/read8-1-29-8-dctl-bounded.json");
+    let mut bytes = fs::read(&file).unwrap();
+    bytes.push(b'\n');
+    fs::write(&file, &bytes).unwrap();
+
+    // A matching file digest must not hide a wrong input or provenance.
+    for (backend, field) in [
+        ("dcotl-bounded", "input_hash"),
+        ("2plsf-bounded", "build_id"),
+        ("multiverse-bounded", "environment_id"),
+    ] {
+        let id = format!("read8-1-11-1-{backend}");
+        let path = out.join(format!("workers/{id}.json"));
+        let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        raw[field] = json!("wrong");
+        let changed = serde_json::to_vec(&raw).unwrap();
+        row_mut(&mut rows, &id)["details_sha256"] = json!(digest(&changed));
+        fs::write(path, changed).unwrap();
+    }
+    let mut bad = String::new();
+    for row in rows {
+        bad.push_str(&row.to_string());
+        bad.push('\n');
+    }
+    fs::write(&path, bad).unwrap();
+    let errors = invoke(&dir, &["verify", "test"], false);
+    invoke(&dir, &["summarize", "test"], true);
+    let report = fs::read_to_string(out.join("report.md")).unwrap();
+    for reason in [
+        "dctl-bounded worker data hash mismatch",
+        "dcotl-bounded measured input hash mismatch",
+        "2plsf-bounded measured build mismatch",
+        "multiverse-bounded measured environment mismatch",
+    ] {
+        assert!(errors.contains(reason), "{reason}: {errors}");
+        assert!(report.contains(reason), "{reason}: {report}");
+    }
+    for backend in ["global-try", "norec-bounded"] {
+        let reason = format!("{backend} measured run ID mismatch");
+        assert_eq!(errors.matches(&reason).count(), 2);
+        assert_eq!(report.matches(&reason).count(), 2);
+    }
+    assert!(report.contains("0 included rows. 4 excluded seed groups affecting 28 rows"));
+    assert_eq!(fs::read(file).unwrap(), bytes);
+    let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
+    assert_eq!(pairs.lines().count(), 1);
+    let summary = fs::read_to_string(out.join("summary.csv")).unwrap();
+    assert_eq!(
+        summary.lines().count(),
+        1 + 2 * BACKENDS.len() * METRICS.len()
+    );
+    assert!(
+        summary
+            .lines()
+            .skip(1)
+            .all(|row| row.ends_with(",0,0,NA,NA,NA,NA"))
+    );
     fs::remove_dir_all(dir).unwrap();
 }

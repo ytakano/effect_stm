@@ -1,7 +1,8 @@
 //! Only the worker loop between the gate and its finish timestamp is timed.
 use crate::{
-    input::{Group, Input, N, Operation, R, STRIDE, W, Workload},
+    input::{Group, N, Operation, R, STRIDE, W, Workload},
     metadata::{Environment, pin},
+    verify::Trial,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,7 @@ pub struct Registration {
     pub terminal_conflicts: Conflicts,
     pub update_only_conflicts: &'static [ConflictReason],
     offsets: Offsets,
-    pub measure: fn(&Registration, Group, &Input, Policy, &Environment) -> Result<Measurement>,
+    pub measure: fn(&Trial<'_>, Policy) -> Result<Measurement>,
 }
 
 fn registration<B: Backend>(
@@ -269,6 +270,11 @@ impl Output {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Measurement {
+    pub backend: String,
+    pub run_id: String,
+    pub input_hash: String,
+    pub build_id: String,
+    pub environment_id: String,
     pub elapsed_ns: u64,
     pub layout: Layout,
     pub workers: Vec<Worker>,
@@ -323,17 +329,16 @@ fn execute<B: Backend>(
     }
 }
 
-fn measure<B: Backend>(
-    registration: &Registration,
-    group: Group,
-    input: &Input,
-    policy: Policy,
-    env: &Environment,
-) -> Result<Measurement> {
+fn measure<B: Backend>(trial: &Trial<'_>, policy: Policy) -> Result<Measurement> {
+    let input = trial.input;
+    let env = &trial.manifest.environment;
     let db = bank::Stm::<B, N>::new(input.initial.as_slice().try_into()?);
     // The first field of repr(C) Stm is B::Store. Keep this place borrowed
     // through the last worker and consume it only after all joins.
-    let layout = registration.layout(group, std::ptr::from_ref(&db).addr(), env.line_bytes)?;
+    let layout =
+        trial
+            .backend
+            .layout(trial.group, std::ptr::from_ref(&db).addr(), env.line_bytes)?;
     let gate = RwLock::new(false);
     let (elapsed_ns, outputs) = thread::scope(|scope| -> Result<_> {
         let mut start = gate.write().unwrap();
@@ -375,6 +380,13 @@ fn measure<B: Backend>(
         Ok((u64::try_from(last.duration_since(t0).as_nanos())?, outputs))
     })?;
     Ok(Measurement {
+        // Record the type that actually ran, independently of the
+        // requested registration, after the last worker has finished.
+        backend: B::ID.to_owned(),
+        run_id: trial.id(),
+        input_hash: trial.input_hash.to_owned(),
+        build_id: trial.manifest.build_id.clone(),
+        environment_id: trial.manifest.environment_id.clone(),
         elapsed_ns,
         layout,
         workers: outputs

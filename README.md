@@ -5,7 +5,12 @@ EffectSTM: Software transactional memory for Rust with restricted transaction ef
 
 Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の取引で使えます。
 [バックエンドの選び方と実装例](crates/stm-backends/README.md)と
-[追加方式の実装計画](plan/rust_stm_implementation_plan.md#55-次の目標となる4方式)を参照してください。
+[追加4方式の仕様と制約](plan/rust_stm_implementation_plan.md#55-追加4方式)を参照してください。
+
+Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)と[全7方式の280行](bench/smoke-seven.toml)を
+同じバイナリで検査できます。両設定で異なるのは方式の一覧だけです。
+[G05 の判定と両設定の実行手順](bench/README.md)に沿って、標準5負荷の入力、生成された取引、
+終了理由、最終状態を確認できます。3方式の本測定計画とは別に扱います。
 
 [4つの研究課題](plan/rust_stm_implementation_plan.md#研究課題と評価方法)のうち、RQ1〜RQ3では生成コードの実行時コスト、
 [STAMPアプリケーションでの性能と進捗性](plan/rust_stm_implementation_plan.md#76-stampアプリケーションの評価)、
@@ -17,7 +22,7 @@ Awkernelの実機評価には[専用のx86マシン](plan/rust_stm_implementatio
 RQ4では、LinuxとAwkernelでの評価結果をもとに[新しいSTMアルゴリズムを提案・検証します](plan/rust_stm_implementation_plan.md#11-評価結果に基づくstmアルゴリズムの提案と検証)。
 DSLの静的解析と実行時の競合情報を組み合わせ、どの条件で性能・進捗性・実時間性を改善できるかを調べます。
 
-Linuxでの計測は[短縮試験とG05](bench/README.md)、Linuxの本測定用PCの準備は[HX90の設定と復帰](bench/hx90.md)を参照してください。
+Linuxの本測定用PCの準備は[HX90の設定と復帰](bench/hx90.md)を参照してください。
 
 [DSL の値型と入出力](plan/dsl_value_types.md)では、真偽値・32/64ビットの符号付き・符号なし整数・構造体・列挙型を取引の引数や戻り値に使えます。
 [予約判定の例](crates/stm-workloads/src/quota.rs)で列挙型の値に応じて処理を分ける `match` を使っています。

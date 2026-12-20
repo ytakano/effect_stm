@@ -270,6 +270,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn smoke_suites_change_only_the_backend_axis_and_replay_identical_inputs() {
+        let base = include_str!("../../../bench/smoke.toml");
+        let seven = include_str!("../../../bench/smoke-seven.toml");
+        let shared = |source: &'static str| {
+            source
+                .lines()
+                .filter(|s| !s.starts_with("backends = "))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shared(base), shared(seven));
+        let backends = [
+            "global-try",
+            "tl2-bounded",
+            "norec-bounded",
+            "dctl-bounded",
+            "dcotl-bounded",
+            "2plsf-bounded",
+            "multiverse-bounded",
+        ];
+        let mut inputs = std::collections::BTreeMap::new();
+        for (source, count, planned) in [(base, 3, 120), (seven, 7, 280)] {
+            let cfg: Config = toml::from_str(source).unwrap();
+            cfg.validate().unwrap();
+            assert_eq!(cfg.backends, backends[..count]);
+            assert_eq!(
+                cfg.workloads,
+                [
+                    Workload::Read8,
+                    Workload::PrivateInc,
+                    Workload::HotInc,
+                    Workload::Transfer,
+                    Workload::Mixed,
+                ]
+            );
+            assert_eq!(cfg.workers, [1, 2]);
+            assert_eq!(cfg.max_attempts, [1, 8]);
+            assert_eq!(cfg.seeds, [11, 29]);
+            assert_eq!(
+                (cfg.requests_per_worker, cfg.instruction_budget),
+                (1000, 256)
+            );
+            let mut rows = BTreeSet::new();
+            for group in cfg.groups() {
+                let input = group.generate(cfg.requests_per_worker);
+                let identity = (crate::hash(&input).unwrap(), group.workload.program());
+                if count == 3 {
+                    assert!(inputs.insert(group.file(), identity).is_none());
+                } else {
+                    assert_eq!(inputs.remove(&group.file()), Some(identity));
+                }
+                for &limit in &cfg.max_attempts {
+                    let shift = usize::from(group.seed == 29);
+                    for (order, id) in group.order(&cfg) {
+                        assert_eq!(id, backends[(shift + order) % count]);
+                        assert_eq!(lookup(id).unwrap().id, id);
+                        assert!(rows.insert((
+                            group.workload,
+                            group.workers,
+                            group.seed,
+                            limit,
+                            id
+                        )));
+                    }
+                }
+            }
+            assert_eq!(rows.len(), planned);
+            let mut group = cfg.groups().next().unwrap();
+            for rotation in 0..=2 * count {
+                group.rotation = rotation;
+                let ids = group.order(&cfg).map(|(_, id)| id).collect::<Vec<_>>();
+                let mut expected = backends[..count].to_vec();
+                expected.rotate_left(rotation % count);
+                assert_eq!(ids, expected);
+            }
+        }
+        assert!(inputs.is_empty());
+    }
+
+    #[test]
     fn operations_match_the_workload_and_replay_is_stable() {
         let cfg: Config = toml::from_str(include_str!("../../../bench/smoke.toml")).unwrap();
         cfg.validate().unwrap();

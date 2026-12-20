@@ -1,6 +1,5 @@
 //! Recompute the expected state and all run counts from the saved observations.
 use crate::{
-    hash,
     input::{Group, Input, Operation, R, W, Workload},
     measure::{Measurement, Registration, Worker},
     metadata::Manifest,
@@ -71,6 +70,29 @@ impl Trial<'_> {
     }
 
     pub fn check(&self, data: &Measurement) -> Result<()> {
+        ensure!(
+            data.backend == self.backend.id,
+            "measured backend mismatch: expected {}, got {:?}",
+            self.backend.id,
+            data.backend
+        );
+        ensure!(
+            data.run_id == self.id(),
+            "measured run ID mismatch: got {:?}",
+            data.run_id
+        );
+        ensure!(
+            data.input_hash == self.input_hash,
+            "measured input hash mismatch"
+        );
+        ensure!(
+            data.build_id == self.manifest.build_id,
+            "measured build mismatch"
+        );
+        ensure!(
+            data.environment_id == self.manifest.environment_id,
+            "measured environment mismatch"
+        );
         ensure!(data.elapsed_ns > 0, "zero elapsed time");
         let n = self.manifest.config.requests_per_worker;
         let mut cells = self.input.initial.clone();
@@ -185,7 +207,7 @@ impl Trial<'_> {
 
     // Only called with freshly measured data or after check() has bounded
     // every per-request field. Never sum unchecked counts from a run row.
-    pub fn row(&self, data: &Measurement, ok: bool) -> Result<Run> {
+    pub fn row(&self, data: &Measurement, ok: bool, details_sha256: String) -> Run {
         let g = self.group;
         let m = self.manifest;
         let mut other_errors = BTreeMap::new();
@@ -201,7 +223,7 @@ impl Trial<'_> {
                 .filter(|(v, op)| v.is_some() && matches!(op, Operation::Read8(_)))
                 .count() as u64;
         }
-        Ok(Run {
+        Run {
             schema_version: 1,
             run_id: self.id(),
             environment_id: m.environment_id.clone(),
@@ -249,11 +271,27 @@ impl Trial<'_> {
                 .map(|w| w.longest_retry_limit_streak)
                 .max()
                 .unwrap_or(0),
-            details_sha256: hash(data)?,
-        })
+            details_sha256,
+        }
     }
 
-    pub fn verify(&self, run: &Run, data: &Measurement) -> Result<()> {
+    pub fn verify(&self, run: &Run, data: &Measurement, details_sha256: String) -> Result<()> {
+        ensure!(
+            run.backend == self.backend.id,
+            "run backend mismatch: expected {}, got {:?}",
+            self.backend.id,
+            run.backend
+        );
+        ensure!(
+            run.backend_config == self.backend.config,
+            "backend configuration mismatch"
+        );
+        ensure!(
+            run.run_order == self.order,
+            "run order mismatch: expected {}, got {}",
+            self.order,
+            run.run_order
+        );
         ensure!(
             run.status == "ok" && run.invariant_ok && run.other_errors.is_empty(),
             "unexpected status={:?}, invariant_ok={}, other_errors={:?}",
@@ -274,7 +312,7 @@ impl Trial<'_> {
             run.conflicts
         );
         self.check(data)?;
-        let expected = self.row(data, true)?;
+        let expected = self.row(data, true, details_sha256);
         ensure!(
             run.program_hash == expected.program_hash,
             "program hash mismatch"
@@ -288,6 +326,10 @@ impl Trial<'_> {
         ensure!(
             run.environment_id == expected.environment_id,
             "environment mismatch"
+        );
+        ensure!(
+            run.details_sha256 == expected.details_sha256,
+            "worker data hash mismatch"
         );
         ensure!(
             *run == expected,

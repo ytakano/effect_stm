@@ -1,0 +1,16 @@
+execution = "aot"
+budget_mode = "static"
+instruction_budget = 256
+backends = ["global-try", "tl2-bounded", "norec-bounded", "dctl-bounded", "dcotl-bounded", "2plsf-bounded", "multiverse-bounded"]
+workloads = ["read8", "private-inc", "hot-inc", "transfer", "mixed"]
+workers = [1, 2]
+requests_per_worker = 1000
+max_attempts = [1, 8]
+seeds = [11, 29]
+modes = ["throughput"]
+cells = 1024
+read_cap = 16
+write_cap = 8
+version_bits = 32
+ordering = "seq_cst"
+backoff = "none"

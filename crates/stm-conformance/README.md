@@ -1,11 +1,25 @@
 # 並行実行の検査と再生
 
+標準の取引は Global Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverse で検査する。
+共通試験では各方式で同じ AOT 取引を使い、C09 は方式ごとに 100 seed × 1,000 要求を
+独立した配列モデルと照合する。C04 の再試行回数や入力の評価回数は試験用の方式で検査する。
+DSL 拡張の固有試験と履歴探索には従来の3方式を使う。
+
 ルートで以下を実行する。通常のテストでも、停止点を使った C05〜C07 と C10、履歴検査器の単体テスト、
 追加の同期ログを使わない C07 を実行する。`model` で有限探索が加わる。
 
 ```sh
+cargo +stable test --locked -p stm-conformance --test common --test transfer --test sequential
 cargo +stable test --locked -p stm-conformance --features model --test opacity
+cargo +stable test --locked -p stm-bench --test cli
 ```
+
+最後のコマンドは Linux で比較用 CLI の正常系と、入力・方式・結果を取り違えたデータの扱いを調べる。
+実際の短縮試験は [G05 と計測の手順](../../bench/README.md)に従い、3方式の120行と7方式の280行を
+別々に保存する。両設定で同じ要求列を使うが、ワーカーの交代順は測定ごとに変わり得る。
+以下の `STM_REPLAY` は有限探索の交代順を再生するために使う。
+
+## 標準取引の履歴検査
 
 対象は `tests/opacity/explore.rs` の取引の組で、ワーカー 2、セル 2、各 1 試行、
 試行ごとの読書き合計は最大 3 回。実行可能なワーカー間の途中交代を最大 2 回とする。
