@@ -1,0 +1,373 @@
+//! Bounded Multiverse. Every attempt reads at its initial even sequence.
+//! After a conflict this worker registers that snapshot on the next attempt,
+//! letting updaters conservatively save intervals for sampled reader stamps,
+//! including unconfirmed registrations and readers that have since left.
+//! This replaces global mode transitions, linked lists and background GC.
+//! Versioned execution ends at the first write. Updates must still acquire
+//! the original sequence and serialize at the next even publication.
+
+use crate::{
+    atomic::{self, Native, Observer},
+    diagnostics::{Counts, Diagnostics},
+};
+use core::{marker::PhantomData, sync::atomic::AtomicU32};
+use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read};
+
+const START: u32 = 2;
+const READERS: usize = 8;
+const HISTORY: usize = 2;
+
+/// One strong CAS per registration slot and one per updating commit.
+pub type Multiverse = Bounded<Native, ()>;
+
+/// Counts strong CAS attempts, snapshot checks (registration, shared
+/// reads and transition to writing), and scans of logs, registrations,
+/// copied reader stamps and history entries.
+pub type MultiverseWithCounters = Bounded<Native, Counts>;
+
+pub struct Bounded<H, D>(PhantomData<(H, D)>);
+
+pub struct Store<const N: usize> {
+    seq: AtomicU32,
+    readers: [AtomicU32; READERS],
+    cells: [Cell; N],
+}
+
+#[repr(C)]
+struct Cell {
+    value: AtomicU32,
+    from: AtomicU32,
+    history: [Version; HISTORY],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Version {
+    from: AtomicU32,
+    until: AtomicU32,
+    value: AtomicU32,
+}
+
+impl Multiverse {
+    /// First and last words of this cell including all historical values.
+    pub fn cell_offsets<const N: usize>(slot: usize) -> Option<(usize, Option<usize>)> {
+        (slot < N).then(|| {
+            let base = core::mem::offset_of!(Store<N>, cells) + slot * size_of::<Cell>();
+            (
+                base,
+                Some(base + size_of::<Cell>() - size_of::<AtomicU32>()),
+            )
+        })
+    }
+}
+
+// A zero start means this write needs no history entry.
+#[derive(Clone, Copy, Default)]
+struct Save {
+    index: usize,
+    from: u32,
+    value: u32,
+}
+
+pub struct Scratch<const R: usize, const W: usize, D> {
+    log: Log<R, W, (), Save>,
+    counts: D,
+    versioned_next: bool,
+}
+
+pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer, D> {
+    store: &'a Store<N>,
+    scratch: &'a mut Scratch<R, W, D>,
+    start: u32,
+    registration: Option<&'a AtomicU32>,
+    owns_sequence: bool,
+    hook: PhantomData<H>,
+}
+
+impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
+    const ID: &'static str = if D::ENABLED {
+        "multiverse-bounded-diagnostic"
+    } else {
+        "multiverse-bounded"
+    };
+    type Store<const N: usize> = Store<N>;
+    type Scratch<const R: usize, const W: usize> = Scratch<R, W, D>;
+    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, D>;
+
+    fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
+        Store {
+            seq: AtomicU32::new(START),
+            readers: Default::default(),
+            cells: initial.map(|value| Cell {
+                value: AtomicU32::new(value),
+                from: AtomicU32::new(START),
+                history: Default::default(),
+            }),
+        }
+    }
+
+    fn into_values<const N: usize>(store: Store<N>) -> [u32; N] {
+        store.cells.map(|cell| cell.value.into_inner())
+    }
+
+    fn scratch<const R: usize, const W: usize>() -> Scratch<R, W, D> {
+        Scratch {
+            log: Log::new(),
+            counts: D::default(),
+            versioned_next: false,
+        }
+    }
+
+    fn take_counters<const R: usize, const W: usize>(
+        scratch: &mut Scratch<R, W, D>,
+    ) -> Option<Counters> {
+        scratch.counts.take()
+    }
+
+    fn begin<'a, const N: usize, const R: usize, const W: usize>(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W, D>,
+    ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
+        scratch.log.reset();
+        let start = atomic::load::<H>(&store.seq);
+        let conflict = Fault::Conflict(ConflictReason::Begin);
+        if start & 1 != 0 {
+            scratch.versioned_next = true;
+            return Err(conflict);
+        }
+        let mut registration = None;
+        if scratch.versioned_next {
+            let entry = store
+                .readers
+                .iter()
+                .find(|entry| {
+                    scratch.counts.scan();
+                    scratch.counts.cas();
+                    atomic::cas::<H>(entry, 0, start).is_ok()
+                })
+                .ok_or(conflict)?;
+            // A writer may already have sampled this slot as empty.
+            // Successful registration must precede that writer's CAS.
+            scratch.counts.validation();
+            if atomic::load::<H>(&store.seq) != start {
+                atomic::store::<H>(entry, 0);
+                return Err(conflict);
+            }
+            registration = Some(entry);
+            scratch.versioned_next = false;
+        }
+        Ok(Tx {
+            store,
+            scratch,
+            start,
+            registration,
+            owns_sequence: false,
+            hook: PhantomData,
+        })
+    }
+}
+
+impl Cell {
+    fn version_at<H: Observer>(
+        &self,
+        start: u32,
+        counts: &mut impl Diagnostics,
+    ) -> Option<&AtomicU32> {
+        if atomic::load::<H>(&self.from) <= start {
+            return Some(&self.value);
+        }
+        self.history
+            .iter()
+            .find(|old| {
+                counts.scan();
+                let from = atomic::load::<H>(&old.from);
+                from != 0 && from <= start && start < atomic::load::<H>(&old.until)
+            })
+            .map(|old| &old.value)
+    }
+
+    fn plan<H: Observer>(
+        &self,
+        readers: &[u32],
+        counts: &mut impl Diagnostics,
+    ) -> Result<Save, Fault> {
+        fn protected(
+            readers: &[u32],
+            from: u32,
+            until: u32,
+            counts: &mut impl Diagnostics,
+        ) -> bool {
+            readers.iter().any(|&stamp| {
+                counts.scan();
+                from <= stamp && stamp < until
+            })
+        }
+        let from = atomic::load::<H>(&self.from);
+        if !protected(readers, from, u32::MAX, counts) {
+            return Ok(Save::default());
+        }
+        for (index, old) in self.history.iter().enumerate() {
+            counts.scan();
+            let prior = atomic::load::<H>(&old.from);
+            if prior == 0 || !protected(readers, prior, atomic::load::<H>(&old.until), counts) {
+                return Ok(Save {
+                    index,
+                    from,
+                    value: atomic::load::<H>(&self.value),
+                });
+            }
+        }
+        Err(Fault::Conflict(ConflictReason::WriteLock))
+    }
+}
+
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D> Tx<'_, N, R, W, H, D> {
+    fn unregister(&mut self) {
+        if let Some(entry) = self.registration.take() {
+            atomic::store::<H>(entry, 0);
+        }
+    }
+
+    fn cleanup(&mut self) {
+        self.unregister();
+        if self.owns_sequence {
+            atomic::store::<H>(&self.store.seq, self.start);
+            self.owns_sequence = false;
+        }
+        self.scratch.log.reset();
+    }
+}
+
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D> Drop
+    for Tx<'_, N, R, W, H, D>
+{
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics>
+    Tx<'_, N, R, W, H, D>
+{
+    fn publish(&mut self) -> Result<(), Fault> {
+        let Scratch { log, counts, .. } = &mut *self.scratch;
+        if log.writes().is_empty() {
+            return Ok(());
+        }
+        let next = self.start.checked_add(2).ok_or(Fault::VersionExhausted)?;
+        {
+            let plans = log.sorted_write_metadata();
+            counts.cas();
+            atomic::cas::<H>(&self.store.seq, self.start, self.start + 1)
+                .map_err(|_| Fault::Conflict(ConflictReason::WriteLock))?;
+            self.owns_sequence = true;
+
+            // No new reader can confirm a registration while the sequence
+            // is odd. A reader leaving during this scan can only cause an
+            // unnecessary save. Protection of a live snapshot never lapses.
+            let mut readers = [0; READERS];
+            let mut len = 0;
+            for entry in &self.store.readers {
+                counts.scan();
+                let stamp = atomic::load::<H>(entry);
+                if stamp != 0 {
+                    readers[len] = stamp;
+                    len += 1;
+                }
+            }
+            if len != 0 {
+                for (slot, save) in plans {
+                    *save = self.store.cells[slot].plan::<H>(&readers[..len], counts)?;
+                }
+            }
+        }
+        // No write (including an old value) until every destination
+        // is known. Only write() and plan() supply indices below.
+        for write in log.writes() {
+            let cell = &self.store.cells[write.slot];
+            let save = write.metadata;
+            if save.from != 0 {
+                let old = &cell.history[save.index];
+                atomic::store::<H>(&old.from, save.from);
+                atomic::store::<H>(&old.until, next);
+                atomic::store::<H>(&old.value, save.value);
+            }
+            atomic::store::<H>(&cell.value, write.value);
+            atomic::store::<H>(&cell.from, next);
+        }
+        atomic::store::<H>(&self.store.seq, next);
+        self.owns_sequence = false;
+        Ok(())
+    }
+}
+
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics> Attempt
+    for Tx<'_, N, R, W, H, D>
+{
+    fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+        let cell = self.store.cells.get(slot).ok_or(Fault::OutOfBounds)?;
+        let Scratch {
+            log,
+            counts,
+            versioned_next,
+        } = &mut *self.scratch;
+        let observation = match log.read_with_scan(slot, || counts.scan())? {
+            Read::Pending(value) => return Ok(value),
+            Read::Shared(observation) => observation,
+        };
+        counts.validation();
+        let mut seq = self.start;
+        let word = if self.registration.is_some() {
+            seq = atomic::load::<H>(&self.store.seq);
+            if seq & 1 != 0 {
+                None
+            } else {
+                cell.version_at::<H>(self.start, counts)
+            }
+        } else {
+            Some(&cell.value)
+        };
+        // Even a historical lookup can race with publication. A failed
+        // writer restores the same sequence only if no cell was changed.
+        let result = word
+            .and_then(|word| {
+                let value = atomic::candidate::<H>(slot, word);
+                (atomic::load::<H>(&self.store.seq) == seq).then_some(value)
+            })
+            .ok_or(Fault::Conflict(ConflictReason::Read))
+            .and_then(|value| observation.record(value, ()));
+        *versioned_next = matches!(result, Err(Fault::Conflict(_)));
+        result
+    }
+
+    fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        if slot >= N {
+            return Err(Fault::OutOfBounds);
+        }
+        let Scratch { log, counts, .. } = &mut *self.scratch;
+        log.write_with_scan(slot, value, Save::default(), || counts.scan())?;
+        if self.registration.is_some() {
+            self.unregister();
+            self.scratch.counts.validation();
+            if atomic::load::<H>(&self.store.seq) != self.start {
+                self.scratch.versioned_next = true;
+                return Err(Fault::Conflict(ConflictReason::Validation));
+            }
+        }
+        Ok(())
+    }
+
+    fn commit(mut self) -> Result<(), Fault> {
+        let result = self.publish();
+        self.scratch.versioned_next = matches!(result, Err(Fault::Conflict(_)));
+        self.cleanup();
+        result
+    }
+
+    fn abort(mut self) {
+        self.cleanup();
+    }
+}
+
+#[cfg(test)]
+mod tests;

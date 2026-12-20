@@ -3,7 +3,7 @@ EffectSTM: Software transactional memory for Rust with restricted transaction ef
 
 [実装計画](plan/rust_stm_implementation_plan.md) · [DSL拡張](plan/dsl_extensions.md) · [取引例](crates/stm-workloads/src/lib.rs) · [検証と再生](crates/stm-conformance/README.md) · [関連研究](docs/related_work.md) · [作業別の論文索引と解説](docs/papers/README.md)
 
-Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF を同じ DSL の取引で使えます。
+Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の取引で使えます。
 [バックエンドの選び方と実装例](crates/stm-backends/README.md)と
 [追加方式の実装計画](plan/rust_stm_implementation_plan.md#55-次の目標となる4方式)を参照してください。
 

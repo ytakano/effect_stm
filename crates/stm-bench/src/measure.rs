@@ -12,7 +12,7 @@ use std::{
     time::Instant,
 };
 use stm::{Backend, ConflictReason, Error, Policy, Report};
-use stm_backends::{Dcotl, Dctl, GlobalLock, Norec, Tl2, TwoPlsf};
+use stm_backends::{Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf};
 use stm_workloads::bank;
 
 type Offsets = fn(usize) -> Option<(usize, Option<usize>)>;
@@ -112,6 +112,20 @@ pub fn lookup(id: &str) -> Result<Registration> {
             },
             &[WriteLock],
         ),
+        registration::<Multiverse>(
+            Multiverse::cell_offsets::<N>,
+            concat!(
+                "even u32 sequence starts at 2, after conflict up to 8 reader slot CAS, ",
+                "2 historical values per cell, 1 strong CAS per update",
+            ),
+            |workload| match workload {
+                Workload::Read8 => &[],
+                // Even disjoint writes share the same sequence. A reader
+                // only validates its transition to writing on an update.
+                _ => &[Begin, Read, WriteLock, Validation],
+            },
+            &[WriteLock, Validation],
+        ),
         registration::<Norec>(
             Norec::cell_offsets::<N>,
             concat!(
@@ -153,18 +167,21 @@ impl Registration {
         let mut owners = BTreeMap::new();
         if group.workload == Workload::PrivateInc {
             for worker in 0..group.workers {
-                let (value, lock) = (self.offsets)(worker * STRIDE).context("no private cell")?;
-                let mut address = |offset| -> Result<usize> {
-                    let addr = base.checked_add(offset).context("address overflow")?;
+                let (value, endpoint) =
+                    (self.offsets)(worker * STRIDE).context("no private cell")?;
+                let address = |offset| base.checked_add(offset).context("address overflow");
+                let value = address(value)?;
+                let endpoint = endpoint.map(address).transpose()?;
+                // The endpoints span every metadata word for this cell,
+                // including historical values on intervening cache lines.
+                let other = endpoint.unwrap_or(value);
+                for index in value.min(other) / line..=value.max(other) / line {
                     ensure!(
-                        owners
-                            .insert(addr / line, worker)
-                            .is_none_or(|old| old == worker),
+                        owners.insert(index, worker).is_none_or(|old| old == worker),
                         "workers share a cache line"
                     );
-                    Ok(addr)
-                };
-                addresses.push((address(value)?, lock.map(address).transpose()?));
+                }
+                addresses.push((value, endpoint));
             }
         }
         Ok(Layout { base, addresses })
@@ -413,4 +430,27 @@ fn an_unreserved_store_preserves_the_measured_backend_layout() {
     check::<Dctl>();
     check::<Dcotl>();
     check::<TwoPlsf>();
+    check::<Multiverse>();
+}
+
+#[test]
+fn private_multiverse_layout_checks_the_last_history_word() {
+    let backend = lookup(Multiverse::ID).unwrap();
+    let group = Group {
+        workload: Workload::PrivateInc,
+        workers: 2,
+        seed: 11,
+        rotation: 0,
+    };
+    let (first, last) = Multiverse::cell_offsets::<N>(0).unwrap();
+    let line = Multiverse::cell_offsets::<N>(STRIDE).unwrap().0 - first;
+    let aligned = 2 * line - first;
+    let layout = backend.layout(group, aligned, line).unwrap();
+    assert_eq!(
+        layout.addresses[0],
+        (aligned + first, last.map(|offset| aligned + offset))
+    );
+    // Every value word is still on its own line, but the tail of the
+    // first cell now shares a line with the second worker's value.
+    assert!(backend.layout(group, aligned - 4, line).is_err());
 }

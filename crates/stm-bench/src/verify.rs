@@ -416,6 +416,7 @@ mod tests {
             lookup("norec-bounded").unwrap(),
             lookup("dctl-bounded").unwrap(),
             lookup("dcotl-bounded").unwrap(),
+            lookup("multiverse-bounded").unwrap(),
         ];
         for backend in &backends {
             check_conflicts(backend, Workload::Read8, &worker, 2, 0).unwrap();
@@ -444,6 +445,7 @@ mod tests {
         let dctl = lookup("dctl-bounded").unwrap();
         let dcotl = lookup("dcotl-bounded").unwrap();
         let two_plsf = lookup("2plsf-bounded").unwrap();
+        let multiverse = lookup("multiverse-bounded").unwrap();
         for reason in [
             "Begin",
             "Read",
@@ -480,6 +482,7 @@ mod tests {
                     (&dctl, valid_dctl),
                     (&dcotl, valid_dcotl),
                     (&two_plsf, reason == "Begin" || valid_dctl),
+                    (&multiverse, workload != Read8 && sequence_conflict),
                 ] {
                     assert_eq!(
                         check_conflicts(
@@ -506,6 +509,7 @@ mod tests {
         let dctl = lookup("dctl-bounded").unwrap();
         let dcotl = lookup("dcotl-bounded").unwrap();
         let two_plsf = lookup("2plsf-bounded").unwrap();
+        let multiverse = lookup("multiverse-bounded").unwrap();
         let global = lookup("global-try").unwrap();
         let mut worker = Worker {
             retry_limit: 1,
@@ -520,6 +524,10 @@ mod tests {
             (&two_plsf, "WriteLock", false),
             (&two_plsf, "Begin", true),
             (&two_plsf, "Read", true),
+            (&multiverse, "Read", true),
+            (&multiverse, "Begin", true),
+            (&multiverse, "Validation", false),
+            (&multiverse, "WriteLock", false),
             (&tl2, "WriteLock", false),
             (&tl2, "ClockReservation", false),
             (&tl2, "Validation", false),

@@ -12,7 +12,8 @@ compile_error!("version64 requires 64-bit atomic operations");
     feature = "norec-bounded",
     feature = "dctl-bounded",
     feature = "dcotl-bounded",
-    feature = "2plsf-bounded"
+    feature = "2plsf-bounded",
+    feature = "multiverse-bounded"
 ))]
 mod atomic;
 #[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
@@ -22,11 +23,14 @@ mod dctl;
     feature = "norec-bounded",
     feature = "dctl-bounded",
     feature = "dcotl-bounded",
-    feature = "2plsf-bounded"
+    feature = "2plsf-bounded",
+    feature = "multiverse-bounded"
 ))]
 mod diagnostics;
 #[cfg(feature = "global-try")]
 mod global;
+#[cfg(feature = "multiverse-bounded")]
+mod multiverse;
 #[cfg(feature = "norec-bounded")]
 mod norec;
 #[cfg(feature = "tl2-bounded")]
@@ -40,6 +44,8 @@ pub use dctl::{Dcotl, DcotlWithCounters};
 pub use dctl::{Dctl, DctlWithCounters};
 #[cfg(feature = "global-try")]
 pub use global::GlobalLock;
+#[cfg(feature = "multiverse-bounded")]
+pub use multiverse::{Multiverse, MultiverseWithCounters};
 #[cfg(feature = "norec-bounded")]
 pub use norec::{Norec, NorecWithCounters};
 #[cfg(feature = "tl2-bounded")]
@@ -56,7 +62,8 @@ pub use two_plsf::{TwoPlsf, TwoPlsfWithCounters};
         feature = "norec-bounded",
         feature = "dctl-bounded",
         feature = "dcotl-bounded",
-        feature = "2plsf-bounded"
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
     )
 ))]
 pub mod model {
@@ -67,6 +74,8 @@ pub mod model {
     pub type Dcotl<H> = super::dctl::Bounded<H, (), true>;
     #[cfg(feature = "global-try")]
     pub use super::global::Global;
+    #[cfg(feature = "multiverse-bounded")]
+    pub type Multiverse<H> = super::multiverse::Bounded<H, ()>;
     #[cfg(feature = "norec-bounded")]
     pub type Norec<H> = super::norec::Bounded<H, ()>;
     #[cfg(feature = "tl2-bounded")]

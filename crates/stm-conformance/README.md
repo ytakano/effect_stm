@@ -89,6 +89,28 @@ STM_REPLAY="$(grep -Em1 '^upgrade-priority 0{10}1{18}0+1+$' target/stm-opacity/l
     replay_2plsf -- --ignored --nocapture
 ```
 
+[Multiverse](../stm-backends/README.md#multiverse) の基本探索では、両者が単一版で開始する。
+C10 は書き手が番号を奇数にした直後に停止し、競合側が3回とも `Begin` で中止することを確かめる。
+追加の `versioned-multiverse-bounded.txt` では、探索前に初期値と同じ値を公開する書き手を
+同じ位置で止め、ワーカー0を一度だけ開始競合させる。書き手が版4を公開してから探索を開始し、
+ワーカー0は多版の経路で読者登録を行う。登録中の交代も探索対象に含める。
+
+次の3例はワーカー0の最初の読取が本体に返った直後にワーカー1を最後まで動かす。
+`old-pair` と `old-abort` では、残高が `[60, 40]` から `[30, 70]` に変わっても、
+ワーカー0は60と旧版の40を読み、前者は100を返し、後者は明示中止する。
+`switch-update` ではワーカー0が旧版の0を再読できても、書込への移行時に
+`Validation` で中止し、ワーカー1の加算結果 `[1, 100]` が残る。
+
+```sh
+cargo +stable test --locked -p stm-backends --no-default-features --features multiverse-bounded
+for scenario in old-pair old-abort switch-update
+do
+  STM_REPLAY="$(grep -Em1 "^$scenario 0{11}1+0+$" target/stm-opacity/versioned-multiverse-bounded.txt)" \
+    cargo +stable test --locked -p stm-conformance --features model --test opacity \
+      replay_multiverse -- --ignored --nocapture || exit 1
+done
+```
+
 検査器は各接頭辞で両方の逐次順を試し、実時間順と本体に返した値を照合する。
 `Candidate` は未検証の値で、読取値としては `ReadOut(Ok(...))` を使う。
 コミットの応答待ちは成功・中止の両方を許す。全試行の終了後には共有値も照合する。

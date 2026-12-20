@@ -13,10 +13,10 @@ use observe::{Gate, Observed, Recorder};
 use std::thread;
 use stm::{Backend, ConflictReason, Error, Policy, Report};
 use stm_backends::{
-    Dcotl, Dctl, GlobalLock, Norec, Tl2, TwoPlsf,
+    Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf,
     model::{
-        Dcotl as ModelDcotl, Dctl as ModelDctl, Global, Norec as ModelNorec, Step, Tl2 as ModelTl2,
-        TwoPlsf as ModelTwoPlsf,
+        Dcotl as ModelDcotl, Dctl as ModelDctl, Global, Multiverse as ModelMultiverse,
+        Norec as ModelNorec, Step, Tl2 as ModelTl2, TwoPlsf as ModelTwoPlsf,
     },
 };
 
@@ -800,4 +800,132 @@ fn bounded_2plsf_priority_decides_between_upgraders_and_between_blind_writers() 
         );
         assert_eq!(db.into_values(), expected);
     }
+}
+
+#[test]
+fn c05_c06_c07_c10_multiverse() {
+    contention::<ModelMultiverse<Recorder>>(false, ConflictReason::Begin);
+}
+
+#[test]
+fn c07_multiverse_without_a_shared_log() {
+    concurrent::<Multiverse>();
+}
+
+// Keep the initial values intact while a real conflict selects the
+// versioned path for this context, including across a request boundary.
+fn prime_multiverse<B: Backend>(db: &Db<B>, cx: &mut Cx<B>, left: u32) {
+    thread::scope(|scope| {
+        let (gate, port) = Gate::new();
+        let writer = scope.spawn(|| port.run(|| Publish(left).run(db, &mut Cx::new(), 1)));
+        loop {
+            let event = gate.next();
+            if event == Event::Atomic(Step::Cas(Ok(2))) {
+                break;
+            }
+            assert!(!event.terminal(), "missed writer acquisition");
+        }
+        assert_eq!(
+            Sum(false).run(db, cx, 1),
+            Report {
+                attempts: 1,
+                conflicts: 1,
+                result: Err(Error::RetryLimit {
+                    last: ConflictReason::Begin
+                })
+            }
+        );
+        drop(gate);
+        assert_eq!(writer.join().unwrap().result, Ok(left));
+    });
+}
+
+#[test]
+fn multiverse_preserves_both_observations_across_many_updates_even_on_abort() {
+    for cancel in [false, true] {
+        let db = Db::<Observed<ModelMultiverse<Recorder>>>::new([60, 40]);
+        let mut reader = Cx::new();
+        let mut writer = Cx::new();
+        prime_multiverse(&db, &mut reader, 60);
+        thread::scope(|scope| {
+            let (gate, port) = Gate::new();
+            let handle = scope.spawn(|| port.run(|| Sum(cancel).run(&db, &mut reader, 1)));
+            let mut reads = Vec::new();
+            loop {
+                let event = gate.next();
+                if let Event::ReadOut(value) = event {
+                    reads.push(value);
+                    if reads.len() == 1 {
+                        for left in 1..=32 {
+                            assert_eq!(Publish(left).run(&db, &mut writer, 1).result, Ok(left));
+                        }
+                    }
+                }
+                if event.terminal() {
+                    break;
+                }
+            }
+            assert_eq!(reads, [Ok(60), Ok(40)]);
+            let report = handle.join().unwrap();
+            Sum(cancel).check(&report);
+            assert_eq!(report.conflicts, 0);
+        });
+        assert_eq!(Sum(false).run(&db, &mut reader, 1).result, Ok(100));
+        assert_eq!(db.into_values(), [32, 68]);
+    }
+}
+
+#[test]
+fn multiverse_retries_the_same_request_with_a_protected_snapshot() {
+    let db = Db::<Observed<ModelMultiverse<Recorder>>>::new([60, 40]);
+    let mut reader = Cx::new();
+    let mut writer = Cx::new();
+    thread::scope(|scope| {
+        let (gate, port) = Gate::new();
+        let handle = scope.spawn(|| port.run(|| Sum(false).run(&db, &mut reader, 2)));
+        let mut reads = Vec::new();
+        for (i, left) in [30, 50].into_iter().enumerate() {
+            let mut registered = false;
+            loop {
+                let event = gate.next();
+                if event == Event::Atomic(Step::Cas(Ok(0))) {
+                    registered = true;
+                }
+                if let Event::ReadOut(value) = event {
+                    reads.push(value);
+                    if reads.len() == 2 * i + 1 {
+                        assert_eq!(registered, i == 1);
+                        assert_eq!(Publish(left).run(&db, &mut writer, 1).result, Ok(left));
+                    }
+                }
+                if event.terminal() {
+                    if i == 0 {
+                        assert_eq!(event, Event::Aborted);
+                        gate.expect_retry();
+                    } else {
+                        assert_eq!(event, Event::Committed(Ok(())));
+                    }
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            reads,
+            [
+                Ok(60),
+                Err(stm::Fault::Conflict(ConflictReason::Read)),
+                Ok(30),
+                Ok(70)
+            ]
+        );
+        assert_eq!(
+            handle.join().unwrap(),
+            Report {
+                attempts: 2,
+                conflicts: 1,
+                result: Ok(100),
+            }
+        );
+    });
+    assert_eq!(db.into_values(), [50, 50]);
 }

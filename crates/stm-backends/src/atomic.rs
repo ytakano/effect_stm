@@ -13,7 +13,8 @@ pub enum Step {
         feature = "norec-bounded",
         feature = "dctl-bounded",
         feature = "dcotl-bounded",
-        feature = "2plsf-bounded"
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
     ))]
     Load(u32),
     #[cfg(feature = "2plsf-bounded")]
@@ -50,7 +51,8 @@ pub fn candidate<H: Observer>(slot: usize, cell: &AtomicU32) -> u32 {
     feature = "norec-bounded",
     feature = "dctl-bounded",
     feature = "dcotl-bounded",
-    feature = "2plsf-bounded"
+    feature = "2plsf-bounded",
+    feature = "multiverse-bounded"
 ))]
 #[inline]
 pub fn load<H: Observer>(word: &AtomicU32) -> u32 {

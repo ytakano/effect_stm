@@ -48,6 +48,16 @@ impl Gate {
         self.batch(1).pop().unwrap()
     }
 
+    // A terminal event releases the worker without waiting for a permit.
+    // In single-step mode the next attempt therefore stops at Begin by itself.
+    pub fn expect_retry(&self) {
+        let events = self
+            .events
+            .recv_timeout(Duration::from_secs(10))
+            .expect("no retry");
+        assert_eq!(events, [Event::Begin]);
+    }
+
     pub fn batch(&self, limit: usize) -> Vec<Event> {
         assert!(limit > 0);
         self.resume.send(limit).unwrap();

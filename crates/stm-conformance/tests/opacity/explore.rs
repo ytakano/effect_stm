@@ -324,6 +324,9 @@ fn replay<B: Backend>() {
         replay_one::<B, _>(case, choices);
     } else if let Some(&case) = DEFERRED.iter().chain(OVERWRITES).find(|c| c.name() == name) {
         replay_one::<B, _>(case, choices);
+    } else if let Some(&case) = VERSIONED.iter().find(|c| c.name() == name) {
+        assert_eq!(B::ID, Multiverse::ID);
+        replay_one::<B, _>(case, choices);
     } else {
         extensions::replay::<B>(name, choices);
     }
@@ -489,4 +492,55 @@ fn exhaustive_2plsf() {
 #[ignore = "manual replay of one line from target/stm-opacity/{,locks-}2plsf-bounded.txt"]
 fn replay_2plsf() {
     replay::<ModelTwoPlsf<Recorder>>();
+}
+
+// Worker zero has just encountered a busy sequence. Its next operation
+// registers, then reads a snapshot or switches back to single-version
+// execution on its first write. Setup precedes the recorded history.
+#[derive(Clone, Copy, Debug)]
+struct Versioned(Case);
+
+const VERSIONED: &[Versioned] = &[
+    Versioned(Case("old-pair", [60, 40], [Sum(false), Publish(30)])),
+    Versioned(Case("old-abort", [60, 40], [Sum(true), Publish(30)])),
+    Versioned(Case("switch-update", [0, 100], [RepeatInc, Inc])),
+];
+
+impl Scenario<2> for Versioned {
+    fn name(self) -> &'static str {
+        self.0.name()
+    }
+    fn initial(self) -> [u32; 2] {
+        self.0.initial()
+    }
+    fn max_ops(self) -> usize {
+        self.0.max_ops()
+    }
+    fn execute<B: Backend>(
+        self,
+        drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
+    ) -> ([Report<u32>; 2], [u32; 2]) {
+        let db = Db::<B>::new(self.initial());
+        let mut contexts = [Cx::new(), Cx::new()];
+        prime_multiverse(&db, &mut contexts[0], self.initial()[0]);
+        let contexts = contexts.map(std::sync::Mutex::new);
+        let Case(_, _, programs) = self.0;
+        let reports = drive(&|id| programs[id].run(&db, &mut contexts[id].lock().unwrap(), 1));
+        (reports, db.into_values())
+    }
+    fn valid(self, run: &Run<2>) -> bool {
+        self.0.valid(run)
+    }
+}
+
+#[test]
+fn exhaustive_multiverse() {
+    exhaust::<ModelMultiverse<Recorder>, _>("", CASES);
+    exhaust::<ModelMultiverse<Recorder>, _>("versioned-", VERSIONED);
+}
+
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/{,versioned-}multiverse-bounded.txt"]
+fn replay_multiverse() {
+    replay::<ModelMultiverse<Recorder>>();
 }
