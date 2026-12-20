@@ -3,7 +3,20 @@ EffectSTM: Software transactional memory for Rust with restricted transaction ef
 
 [実装計画](plan/rust_stm_implementation_plan.md) · [DSL拡張](plan/dsl_extensions.md) · [取引例](crates/stm-workloads/src/lib.rs) · [検証と再生](crates/stm-conformance/README.md) · [関連研究](docs/related_work.md) · [作業別の論文索引と解説](docs/papers/README.md)
 
-Linuxでの計測は[短縮試験とG05](bench/README.md)、本測定用PCの準備は[HX90の設定と復帰](bench/hx90.md)を参照してください。
+**次の目標**は [DCTL・DCOTL・2PLSF・Multiverse の実装と検証](plan/rust_stm_implementation_plan.md#55-次の目標となる4方式)です。
+既存の Global Lock・TL2・NOrec と合わせて、同じ DSL の取引を7方式で比較できるようにします。
+
+[4つの研究課題](plan/rust_stm_implementation_plan.md#研究課題と評価方法)のうち、RQ1〜RQ3では生成コードの実行時コスト、
+[STAMPアプリケーションでの性能と進捗性](plan/rust_stm_implementation_plan.md#76-stampアプリケーションの評価)、
+[Awkernelの実機能への適用可能性](plan/rust_stm_implementation_plan.md#77-awkernelの実機能への適用評価)を扱います。
+Linuxでの本測定には[型付き連結リストと二分探索木の性能比較](plan/rust_stm_implementation_plan.md#78-型付きノードの性能比較)と
+[既存のRust製STMライブラリとの性能比較](plan/rust_stm_implementation_plan.md#79-既存のrust製stmライブラリとの性能比較)を含めます。
+Awkernelの実機評価には[専用のx86マシン](plan/rust_stm_implementation_plan.md#awkernel専用のx86マシン)を用意し、[周期タスクの応答時間と締切超過率](plan/rust_stm_implementation_plan.md#710-リアルタイム性の評価)も測定します。
+
+RQ4では、LinuxとAwkernelでの評価結果をもとに[新しいSTMアルゴリズムを提案・検証します](plan/rust_stm_implementation_plan.md#11-評価結果に基づくstmアルゴリズムの提案と検証)。
+DSLの静的解析と実行時の競合情報を組み合わせ、どの条件で性能・進捗性・実時間性を改善できるかを調べます。
+
+Linuxでの計測は[短縮試験とG05](bench/README.md)、Linuxの本測定用PCの準備は[HX90の設定と復帰](bench/hx90.md)を参照してください。
 
 [DSL の値型と入出力](plan/dsl_value_types.md)では、真偽値・32/64ビットの符号付き・符号なし整数・構造体・列挙型を取引の引数や戻り値に使えます。
 [予約判定の例](crates/stm-workloads/src/quota.rs)で列挙型の値に応じて処理を分ける `match` を使っています。
