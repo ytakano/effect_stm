@@ -145,3 +145,6 @@ mod structure_calls;
 mod catalog_calls;
 #[path = "oracle/catalog.rs"]
 pub mod catalog_oracle;
+
+#[path = "oracle/samples.rs"]
+mod sample_oracle;

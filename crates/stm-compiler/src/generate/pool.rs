@@ -99,6 +99,7 @@ pub(super) fn emit(
         let i = index(level);
         quote!((#head_slot+(#offset+#i) as primitive::usize))
     };
+    let access = super::node_access(program, op);
     for &step in &block.steps {
         // Scans join at the first nonempty word. Updates leave the block
         // as soon as the child retains its old availability.
@@ -115,7 +116,8 @@ pub(super) fn emit(
             code.extend(charge.clone());
         }
         code.extend(match step {
-            ReadValue(_) | WriteValue(_) => super::node_access(program, op, step),
+            ReadValue(_) | WriteValue(_) | CheckBool(_) | Restore(_) | Encode(_)
+            | EncodeHigh(_) => access(step),
             ListRead(i) => {
                 let index = ring(i);
                 quote!(let _candidate=Attempt::read(_tx,#head_slot+(#index as primitive::usize))?;)
@@ -264,8 +266,8 @@ pub(super) fn emit(
                     Instruction::Let(dst, Expression::Field(_, _, index)) => {
                         (dst, index.map_or(1, |j| j as usize + link))
                     }
-                    Instruction::Let(dst, Expression::NodeValue(_, _, field)) => {
-                        (dst, 1 + field.map_or(0, usize::from))
+                    Instruction::Let(dst, Expression::NodeValue(i, _, field)) => {
+                        (dst, 1 + super::node_offset(program, i, field))
                     }
                     _ => unreachable!(),
                 };

@@ -247,16 +247,52 @@ impl Definitions {
     }
 }
 
+/// Position relative to the selected value. A single projected scalar starts
+/// at field zero and word zero, even when its parent has preceding fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeField {
+    pub index: usize,
+    pub word: usize,
+    pub ty: Type,
+}
+
+impl NodeField {
+    pub(crate) fn words(self) -> usize {
+        match self.ty {
+            Type::U64 | Type::I64 => 2,
+            _ => 1,
+        }
+    }
+}
+
 impl Values {
-    /// Storage is defined by the DSL declaration, independently of the Rust ABI.
+    /// Only validated scalar components have a storage representation.
+    /// The sum is at most twice MAX_SCALARS, independently of the Rust ABI.
+    pub fn node_fields(&self, ty: Type) -> Option<impl Iterator<Item = NodeField> + Clone + '_> {
+        if !ty.is_scalar() && !matches!(ty, Type::Struct(_)) {
+            return None;
+        }
+        Some(
+            self.components(ty)?
+                .enumerate()
+                .scan(0, |next, (index, ty)| {
+                    let field = NodeField {
+                        index,
+                        word: *next,
+                        ty,
+                    };
+                    *next += field.words();
+                    Some(field)
+                }),
+        )
+    }
+
     pub fn node_cells(&self, id: usize) -> Option<usize> {
-        let width = self.width(Type::Struct(id))?;
-        self.definitions
-            .structure(id)?
-            .fields
-            .iter()
-            .all(|f| f.1 == Type::U32)
-            .then_some(width)
+        Some(
+            self.node_fields(Type::Struct(id))?
+                .map(NodeField::words)
+                .sum(),
+        )
     }
 
     pub fn width(&self, ty: Type) -> Option<usize> {
@@ -277,7 +313,7 @@ impl Values {
         }
     }
 
-    pub fn components(&self, ty: Type) -> Option<impl Iterator<Item = Type> + '_> {
+    pub fn components(&self, ty: Type) -> Option<impl Iterator<Item = Type> + Clone + '_> {
         let width = self.width(ty)?;
         let fields = match ty {
             Type::Struct(id) => Some(&self.definitions.structure(id)?.fields),

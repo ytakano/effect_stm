@@ -8,6 +8,9 @@ use std::time::SystemTime;
 #[path = "visibility/catalog.rs"]
 mod catalog;
 
+#[path = "visibility/samples.rs"]
+mod samples;
+
 #[path = "visibility/typed_arena.rs"]
 mod typed_arena;
 

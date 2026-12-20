@@ -213,10 +213,9 @@ fn g01_reject_wrong_layout_membership_values_and_untyped_slot_uses() {
     for shape in [
         "Arena<1,1,Missing>",
         "Arena<1,1,Kind>",
-        "Arena<1,1,Flag>",
-        "Arena<1,1,Count>",
-        "Arena<1,1,Wide>",
-        "Arena<1,1,Signed>",
+        "Arena<1,1,i32>",
+        "Arena<1,1,u64>",
+        "Arena<1,1,i64>",
         "Arena<1,1,bool>",
         "Arena<1,1,Reading,u32>",
         "Arena<0,1,Reading>",
@@ -550,8 +549,8 @@ fn typed_pool_width_includes_each_field_but_excludes_the_handle() {
 #[test]
 fn g01_pool_locations_and_helpers_require_matching_nominal_types() {
     for args in [
-        "p:Pool<1,1,Flag>",
-        "p:Pool<1,1,Wide>",
+        "p:Pool<1,1,bool>",
+        "p:Pool<1,1,u64>",
         "p:Pool<2147483648,1,Reading>",
         "p:Pool<2,1,Reading>,q:Pool<2,1,Reading>",
         "p:Pool<2,1,Reading>,q:Arena<2,1,Twin>",
@@ -609,4 +608,273 @@ fn g01_pool_locations_and_helpers_require_matching_nominal_types() {
         (7, 2)
     );
     assert_eq!(p.longest_path(), 1 + 5 + 6 + 9 + 1 + 1);
+}
+
+#[test]
+fn samples_charge_every_conversion_and_revalidate_after_encoding() {
+    use stm_ir::NodeField;
+    let flag = NodeField {
+        index: 0,
+        word: 0,
+        ty: Type::Bool,
+    };
+    let count = NodeField {
+        index: 1,
+        word: 1,
+        ty: Type::U64,
+    };
+    for (region, read_cost, write_cost, read_regs, write_regs) in
+        [("Arena", 7, 7, 6, 4), ("Pool", 10, 13, 7, 6)]
+    {
+        let (root_cost, root_regs, root_reads, state_reads) = if region == "Pool" {
+            (5, 3, 2, 1)
+        } else {
+            (2, 2, 1, 0)
+        };
+        let get = |body: &str| {
+            program(&format!(
+                "pub struct Sample {{ valid:bool, count:u64 }}
+                 pub transaction f(a:{region}<2,1,Sample>, x:Sample)->Sample {{
+                     let q=read(a.root); {body}
+                 }}"
+            ))
+            .unwrap()
+        };
+        let read = get("read(a[q].value)");
+        assert_eq!(read.values().width(Type::Struct(0)), Some(2));
+        assert_eq!(read.values().node_cells(0), Some(3));
+        assert_eq!(
+            read.node_operation(3).unwrap().steps,
+            [
+                ReadValue(0),
+                ReadValue(1),
+                ReadValue(2),
+                CheckBool(0),
+                Restore(flag),
+                Restore(count)
+            ]
+        );
+        assert_eq!(read.longest_path(), root_cost + read_cost + 1);
+        assert_eq!(read.registers().len(), root_regs + read_regs);
+        assert_eq!(
+            (read.effects().read_bound(), read.effects().write_bound()),
+            (root_reads + state_reads + 3, 0)
+        );
+        let write = get("write(a[q].value,x); x");
+        let mut expected = vec![Encode(flag), Encode(count), EncodeHigh(count)];
+        if region == "Pool" {
+            expected.extend([
+                Decode {
+                    reference: Register(1),
+                    nullable: false,
+                },
+                ReadLiveState,
+                RequireLive,
+            ]);
+        }
+        expected.extend([WriteValue(0), WriteValue(1), WriteValue(2)]);
+        assert_eq!(write.node_operation(3).unwrap().steps, expected);
+        assert_eq!(write.longest_path(), root_cost + write_cost + 1);
+        assert_eq!(write.registers().len(), root_regs + write_regs);
+        assert_eq!(
+            (write.effects().read_bound(), write.effects().write_bound()),
+            (root_reads + 2 * state_reads, 3)
+        );
+        let both = get("let old=read(a[q].value); write(a[q].value,x); old");
+        assert_eq!(both.expanded_len(), root_cost + read_cost + write_cost + 1);
+        assert_eq!(both.registers().len(), root_regs + read_regs + write_regs);
+        assert_eq!(
+            both.effects().read_bound(),
+            root_reads + 3 * state_reads + 3
+        );
+        assert_eq!(both.effects().write_bound(), 3);
+    }
+}
+
+#[test]
+fn node_words_follow_the_declared_type_and_field_order_including_hashes() {
+    let get = |types: &str, selected: &str, policy| {
+        let module = compile_for(
+            format!(
+                "pub mod m {{
+            {types} pub transaction f(p:Pool<2,2,Message>)->bool {{
+                let q=read(p.root); {selected}
+            }}
+        }}"
+            )
+            .parse()
+            .unwrap(),
+            policy,
+        )
+        .unwrap();
+        let _ = generated_source(&module);
+        module.transactions.into_iter().next().unwrap().program
+    };
+    let fields =
+        "pub struct Message { ready:bool, value:i64, code:u32, delta:i32, done:bool, next:u64 }";
+    let body = "read(p[q].value).done";
+    let p = get(fields, body, PoolPolicy::FreeList);
+    assert_eq!(p.values().node_cells(0), Some(8));
+    assert_eq!(
+        p.arguments()[0].pool_layout(p.values()).unwrap().management,
+        24
+    );
+    assert_eq!(
+        (p.longest_path(), p.registers().len()),
+        (5 + 19 + 1, 3 + 15)
+    );
+    let steps = &p.node_operation(3).unwrap().steps;
+    assert!(steps[..8].iter().copied().eq((0..8).map(ReadValue)));
+    assert_eq!(steps[8..10], [CheckBool(0), CheckBool(5)]);
+    for (step, (index, word, ty)) in steps[10..].iter().zip([
+        (0, 0, Type::Bool),
+        (1, 1, Type::I64),
+        (3, 4, Type::I32),
+        (4, 5, Type::Bool),
+        (5, 6, Type::U64),
+    ]) {
+        assert_eq!(*step, Restore(stm_ir::NodeField { index, word, ty }));
+    }
+    let mut hashes = std::collections::HashSet::new();
+    for policy in [
+        PoolPolicy::FreeList,
+        PoolPolicy::Bitmap,
+        PoolPolicy::HierarchicalBitmap,
+        PoolPolicy::WorkerFreeList(1),
+        PoolPolicy::WorkerFreeList(2),
+    ] {
+        let hash = |defs: &str, expr: &str| get(defs, expr, policy).program_hash();
+        let h = hash(fields, body);
+        assert!(hashes.insert(h));
+        assert_eq!(
+            h,
+            hash(&format!("pub struct Unused {{ v:bool }} {fields}"), body)
+        );
+        for other in [
+            hash(&fields.replace("value:i64", "value:u64"), body),
+            hash(
+                &fields.replace("code:u32, delta:i32", "delta:i32, code:u32"),
+                body,
+            ),
+            hash(&fields.replace("code:u32", "code:bool"), body),
+            hash(fields, "read(p[q].value.ready)"),
+            hash(fields, "read(p[q].value.done)"),
+        ] {
+            assert!(hashes.insert(other));
+        }
+    }
+}
+
+#[test]
+fn wide_node_storage_is_independent_of_signature_width_and_respects_limits() {
+    let wide = |width: usize, region: &str, body: &str| {
+        let fields = (0..width)
+            .map(|j| format!("v{j}:i64"))
+            .collect::<Vec<_>>()
+            .join(",");
+        program(&format!(
+            "pub struct Wide {{ {fields} }}
+             pub transaction f(p:{region}<1,2,Wide>,x:Wide)->Wide {{ {body} }}"
+        ))
+    };
+    for n in [15, 16] {
+        for region in ["Arena", "Pool"] {
+            let p = wide(n, region, "let q=read(p.root); read(p[q].value)").unwrap();
+            let pool = usize::from(region == "Pool");
+            assert_eq!(p.values().node_cells(0), Some(n * 2));
+            assert_eq!(p.values().width(Type::Struct(0)), Some(n));
+            assert_eq!(p.registers().len(), 3 + 3 * n + 2 * pool);
+            assert_eq!(p.longest_path(), 4 + 3 * n + 6 * pool);
+            assert_eq!(p.effects().read_bound() as usize, 1 + n * 2 + 2 * pool);
+            let p = wide(n, region, "let q=read(p.root); write(p[q].value,x); x").unwrap();
+            assert_eq!(p.registers().len(), 3 + 2 * n + 3 * pool);
+            assert_eq!(p.longest_path(), 4 + 4 * n + 9 * pool);
+            assert_eq!(p.effects().write_bound() as usize, n * 2);
+            let error = wide(
+                n,
+                region,
+                "let q=read(p.root); write(p[q].value,x); read(p[q].value)",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("limit 64"), "{error}");
+            assert!(wide(17, region, "x").is_err());
+        }
+        let p = wide(n, "Pool", "let q=alloc(p); read(p[q].value)").unwrap();
+        let clear = &p.pool_operation(0).unwrap().steps[9..];
+        assert!(clear.iter().copied().eq((0..n as u32 * 2 + 2).map(Clear)));
+    }
+    for extra in 0..=2 {
+        let p = wide(
+            16,
+            "Arena",
+            &format!(
+                "{} let q=node(p,0); read(p[q].value)",
+                "check(true);".repeat(204 + extra)
+            ),
+        );
+        if extra < 2 {
+            assert_eq!(p.unwrap().longest_path(), 255 + extra);
+        } else {
+            assert!(p.unwrap_err().to_string().contains("limit 256"));
+        }
+    }
+    for extra in 0..=2 {
+        let p = wide(
+            16,
+            "Arena",
+            &format!(
+                "{} let q=node(p,0); read(p[q].value)",
+                (0..13 + extra)
+                    .map(|i| format!("let x{i}=0;"))
+                    .collect::<String>()
+            ),
+        );
+        if extra < 2 {
+            assert_eq!(p.unwrap().registers().len(), 63 + extra);
+        } else {
+            assert!(p.unwrap_err().to_string().contains("limit 64"));
+        }
+    }
+}
+
+#[test]
+fn g01_wide_and_boolean_fields_are_not_interchangeable_with_raw_words() {
+    for region in ["Arena", "Pool"] {
+        for (record, field, valid, invalid) in [
+            ("Flag", "on", "true", "1"),
+            ("Count", "n", "-2147483648i32", "1"),
+            ("Wide", "n", "18446744073709551615u64", "-1i64"),
+            ("Signed", "n", "-9223372036854775808i64", "1u64"),
+        ] {
+            let args = format!("a:{region}<2,1,{record}>");
+            let set = |v| {
+                tx(
+                    &args,
+                    &format!("let q=read(a.root); write(a[q].value.{field},{v}); 0"),
+                )
+            };
+            set(valid).unwrap();
+            assert!(set(invalid).is_err());
+            assert!(set("q").is_err());
+        }
+        let parse = |body: &str| {
+            program(&format!(
+                "pub struct Sample {{ b:bool,n:u64 }} pub struct Twin {{ b:bool,n:u64 }}
+             pub transaction f(a:{region}<2,1,Sample>, v:Twin)->u32 {{ let q=null(a); {body} }}"
+            ))
+        };
+        for body in [
+            "write(a[q].value,v);0",
+            "write(a[q].value.n,read(a[q].value.b));0",
+            "write(a[q].value.b,cast::<bool>(1));0",
+            "read(a[q].value.n.high)",
+            "read(a[q].value.b)",
+            "read(a[q].value.n)",
+            "read(a[q].value[1])",
+            "check(same_slot(a[q].value.n,a[q].value.n));0",
+        ] {
+            assert!(parse(body).is_err(), "{body}");
+        }
+    }
 }

@@ -185,6 +185,23 @@ impl Fingerprint {
                 self.number(i);
                 return;
             }
+            CheckBool(word) => {
+                self.byte(31);
+                self.number(word);
+                return;
+            }
+            Restore(field) | Encode(field) | EncodeHigh(field) => {
+                self.byte(match step {
+                    Restore(_) => 32,
+                    Encode(_) => 33,
+                    EncodeHigh(_) => 34,
+                    _ => unreachable!(),
+                });
+                self.number(field.index);
+                self.number(field.word);
+                self.ty(field.ty);
+                return;
+            }
         };
         self.byte(tag);
     }

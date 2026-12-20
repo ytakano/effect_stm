@@ -4,7 +4,8 @@
 mod hash;
 mod values;
 pub use values::{
-    Arm, Definitions, EnumDef, Record, StructDef, TypeDef, Values, normalized_name, reserved_type,
+    Arm, Definitions, EnumDef, NodeField, Record, StructDef, TypeDef, Values, normalized_name,
+    reserved_type,
 };
 mod pool;
 pub use pool::{ExpansionLimits, Level, NodeOperation, NodeStep, PoolLayout, PoolPolicy};

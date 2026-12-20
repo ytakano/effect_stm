@@ -21,6 +21,8 @@ mod catalog_calls;
 pub mod catalog_oracle;
 #[path = "oracle/pool.rs"]
 pub mod pool_oracle;
+#[path = "oracle/samples.rs"]
+pub mod sample_oracle;
 #[path = "oracle/structures.rs"]
 pub mod structure_oracle;
 use pool_oracle::{Request, Stack, Strategy, for_managers};
@@ -545,6 +547,8 @@ fn circular_scans_preserve_the_failure_reason_and_reuse_logs() {
 mod catalog_faults;
 #[path = "pool_faults/chains.rs"]
 mod chain_faults;
+#[path = "pool_faults/samples.rs"]
+mod samples;
 #[path = "pool_faults/structures.rs"]
 mod structure_faults;
 #[path = "pool_faults/typed_words.rs"]

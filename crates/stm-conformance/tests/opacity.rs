@@ -475,6 +475,11 @@ pub mod catalog_oracle;
 #[path = "opacity/catalog_races.rs"]
 mod catalog_races;
 
+#[path = "oracle/samples.rs"]
+pub mod sample_oracle;
+#[path = "opacity/sample_races.rs"]
+mod sample_races;
+
 #[path = "oracle/pool.rs"]
 pub mod pool_oracle;
 #[path = "oracle/structures.rs"]

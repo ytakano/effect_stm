@@ -328,3 +328,6 @@ mod typed_words;
 
 #[path = "catalog.rs"]
 mod catalog;
+
+#[path = "samples.rs"]
+mod samples;

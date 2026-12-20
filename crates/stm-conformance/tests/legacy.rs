@@ -7,7 +7,7 @@ use stm_ir::{Argument, PoolPolicy};
 
 #[test]
 fn fixed_workload_hashes_cover_scalar_and_typed_lowering() {
-    use stm_workloads::{integers, quota, readings, values};
+    use stm_workloads::{integers, quota, readings, samples, values};
     // The scalar equivalent uses only v2 instructions despite the enum in
     // its module. The other transactions need the v3 type/operand encoding.
     assert_eq!(quota::reserve_scalar::PROGRAM_HASH, 0x2e67_9fac_a882_1668);
@@ -26,27 +26,30 @@ fn fixed_workload_hashes_cover_scalar_and_typed_lowering() {
     assert_eq!(readings::revise::PROGRAM_HASH, 0x5fb4_48cd_a98a_4fa5);
     assert_eq!(readings::connect::PROGRAM_HASH, 0x2b77_9cef_b587_125a);
     assert_eq!(readings::follow::PROGRAM_HASH, 0x998c_05a8_9276_9a16);
+    assert_eq!(samples::assign::PROGRAM_HASH, 0xfd51_e9e9_33db_f757);
+    assert_eq!(samples::fetch::PROGRAM_HASH, 0x7117_fa5c_2272_2a91);
+    assert_eq!(samples::revise_packet::PROGRAM_HASH, 0xf2a3_de4d_27ad_509e);
 }
 
 #[test]
 fn typed_pool_programs_keep_their_policy_specific_v3_hashes() {
     use stm::{Bitmap, FreeList, HierarchicalBitmap, WorkerFreeList};
-    use stm_workloads::chains;
+    use stm_workloads::{chains, samples};
     macro_rules! check {
-        ($tx:ident, $split:literal, $expected:expr) => {
+        ($module:ident::$tx:ident, $split:literal, $expected:expr) => {
             assert_eq!(
                 [
-                    chains::$tx::Bounds::<FreeList>::PROGRAM_HASH,
-                    chains::$tx::Bounds::<Bitmap>::PROGRAM_HASH,
-                    chains::$tx::Bounds::<HierarchicalBitmap>::PROGRAM_HASH,
-                    chains::$tx::Bounds::<WorkerFreeList<$split>>::PROGRAM_HASH,
+                    $module::$tx::Bounds::<FreeList>::PROGRAM_HASH,
+                    $module::$tx::Bounds::<Bitmap>::PROGRAM_HASH,
+                    $module::$tx::Bounds::<HierarchicalBitmap>::PROGRAM_HASH,
+                    $module::$tx::Bounds::<WorkerFreeList<$split>>::PROGRAM_HASH,
                 ],
                 $expected
             );
         };
     }
     check!(
-        prepend,
+        chains::prepend,
         4,
         [
             0x1aa4_158e_3ffc_fafc,
@@ -56,7 +59,7 @@ fn typed_pool_programs_keep_their_policy_specific_v3_hashes() {
         ]
     );
     check!(
-        pop,
+        chains::pop,
         4,
         [
             0x7249_dc76_2a2d_2b79,
@@ -66,7 +69,7 @@ fn typed_pool_programs_keep_their_policy_specific_v3_hashes() {
         ]
     );
     check!(
-        erase,
+        chains::erase,
         4,
         [
             0xb94f_5ea1_651c_c867,
@@ -76,7 +79,7 @@ fn typed_pool_programs_keep_their_policy_specific_v3_hashes() {
         ]
     );
     check!(
-        insert,
+        chains::insert,
         3,
         [
             0xc37a_6b33_4eb3_a40d,
@@ -86,7 +89,7 @@ fn typed_pool_programs_keep_their_policy_specific_v3_hashes() {
         ]
     );
     check!(
-        remove,
+        chains::remove,
         3,
         [
             0x9465_da44_56fa_f590,
@@ -96,7 +99,7 @@ fn typed_pool_programs_keep_their_policy_specific_v3_hashes() {
         ]
     );
     check!(
-        install,
+        chains::install,
         1,
         [
             0x1b0d_586c_c711_a63e,
@@ -106,7 +109,7 @@ fn typed_pool_programs_keep_their_policy_specific_v3_hashes() {
         ]
     );
     check!(
-        peek,
+        chains::peek,
         1,
         [
             0xdaaa_02ba_508e_0e73,
@@ -116,7 +119,7 @@ fn typed_pool_programs_keep_their_policy_specific_v3_hashes() {
         ]
     );
     check!(
-        exchange,
+        chains::exchange,
         1,
         [
             0x7d02_05c9_e1d8_cd84,
@@ -126,13 +129,73 @@ fn typed_pool_programs_keep_their_policy_specific_v3_hashes() {
         ]
     );
     check!(
-        cycle,
+        chains::cycle,
         1,
         [
             0xbafc_df45_8e4f_3951,
             0x4076_1092_4dff_1d68,
             0xab30_94b2_893b_01e5,
             0x641f_38da_23a7_d900
+        ]
+    );
+    check!(
+        samples::start,
+        1,
+        [
+            0x55da_e0de_be19_b531,
+            0x9782_6205_b1d0_cbf4,
+            0xde19_7515_5f9d_853b,
+            0x77f6_b1e3_7ec7_96fe
+        ]
+    );
+    check!(
+        samples::inspect,
+        1,
+        [
+            0xdd11_e2d0_7204_457c,
+            0x6e34_c583_0664_da5e,
+            0x6840_9d6d_24fe_3cfd,
+            0x7af7_643f_46dc_3fcf
+        ]
+    );
+    check!(
+        samples::publish,
+        1,
+        [
+            0x9308_d5b2_93e3_e0a5,
+            0x4541_2102_e605_e001,
+            0x60e2_b4d2_d095_0190,
+            0xfd32_3cdd_8ffd_0442
+        ]
+    );
+    check!(
+        samples::recycle,
+        1,
+        [
+            0x2312_72e3_b3f5_4c31,
+            0x4a13_1197_0b50_9cd9,
+            0x656e_1493_d7ff_e84e,
+            0xdef4_ff89_a46f_38c0
+        ]
+    );
+    check!(
+        samples::push_packet,
+        2,
+        [
+            0xbcea_8210_d7cc_8041,
+            0x118a_11a8_ba79_fc1e,
+            0xe66d_d253_d8fc_69bb,
+            0x57a4_2557_f135_40ac
+        ]
+    );
+    check!(
+        samples::take_packet,
+        2,
+        [
+            0x5f09_4564_d87c_cc67,
+            0x9488_1a77_48cc_7847,
+            0x4ddb_94e7_3431_78a0,
+            0xa17c_e3ed_314c_db7d
         ]
     );
 }

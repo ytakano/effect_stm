@@ -11,7 +11,7 @@ pub(super) struct Frame<'a> {
     pub len: u32,
     pub links: u32,
     pub cells: u32,
-    pub values: &'a stm_ir::Values,
+    pub program: &'a stm_ir::VerifiedProgram,
     pub registers: &'a mut [Scalar],
     pub slots: &'a mut [usize],
     pub inputs: &'a [Input],
@@ -91,23 +91,9 @@ impl Frame<'_> {
             *budget = budget.checked_sub(1).ok_or(Fault::Budget)?;
             store.instruction();
             match step {
-                ReadValue(j) => {
-                    let Instruction::ReadNode { dst, slot } = op else {
-                        unreachable!()
-                    };
-                    let at = self.slots[slot].checked_add(j).ok_or(Fault::OutOfBounds)?;
-                    self.registers[dst + j] = Scalar::U32(store.read(at)?);
-                }
-                WriteValue(j) => {
-                    let Instruction::WriteNode { slot, value } = op else {
-                        unreachable!()
-                    };
-                    let source = match value {
-                        Value::Record(group) => self.values.records[group].fields[j].1,
-                        scalar => scalar,
-                    };
-                    let at = self.slots[slot].checked_add(j).ok_or(Fault::OutOfBounds)?;
-                    store.write(at, self.operand(source))?;
+                ReadValue(_) | WriteValue(_) | CheckBool(_) | Restore(_) | Encode(_)
+                | EncodeHigh(_) => {
+                    unreachable!("typed accesses follow the declaration in evaluate")
                 }
                 ListRead(distance) => {
                     head = store.read(at(management + u128::from(search(distance)))?)?;
@@ -271,8 +257,14 @@ impl Frame<'_> {
                         Instruction::Let(dst, Expression::Field(_, _, link)) => {
                             (dst, link.map_or(1, |j| first_link + j))
                         }
-                        Instruction::Let(dst, Expression::NodeValue(_, _, component)) => {
-                            (dst, 1 + u32::from(component.unwrap_or_default()))
+                        Instruction::Let(dst, Expression::NodeValue(i, _, component)) => {
+                            // A slot has no public scalar value. Keep its original
+                            // reference here for the independent write check.
+                            self.registers[dst] = Scalar::U32(code);
+                            (
+                                dst,
+                                1 + crate::word_offset(self.program, i, component) as u32,
+                            )
                         }
                         _ => unreachable!(),
                     };

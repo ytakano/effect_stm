@@ -3,7 +3,7 @@ use stm_ir::{
     Argument, Expression::*, Instruction::*, PoolPolicy, Program, Record, StructDef, Type, Value,
     Values,
 };
-use stm_reference::{Input, InputError, Output, Store, run_typed};
+use stm_reference::{Input, InputError, Output, Scalar, Store, run_typed};
 use stm_spi::Fault;
 
 #[derive(Default)]
@@ -11,6 +11,7 @@ struct Trace {
     began: usize,
     initial: Vec<(usize, u32)>,
     reads: Vec<usize>,
+    fail_read: Option<usize>,
     writes: Vec<(usize, u32)>,
     aborted: Option<Fault>,
     committed: bool,
@@ -26,6 +27,9 @@ impl Store for Trace {
     }
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         self.reads.push(slot);
+        if self.fail_read == Some(slot) {
+            return Err(Fault::ReadFull);
+        }
         Ok(self
             .writes
             .iter()
@@ -252,4 +256,248 @@ fn independent_offsets_and_budget_for_every_word_of_the_last_node() {
     );
     assert!(trace.reads.is_empty());
     assert!(trace.writes.is_empty());
+}
+
+// Last of two nodes with D=2, base 3. Pool root 6 is number 2, generation 1.
+// The u32 field follows a two-word integer, so its offset differs from its ordinal.
+fn mixed(pool: bool, field: Option<u8>) -> (stm_ir::VerifiedProgram, Input, usize, Trace) {
+    use Value::Register as R;
+    let (argument, input, base, root) = if pool {
+        (
+            Argument::TypedPool(2, 2, 0),
+            Input::Pool { base: 3, worker: 0 },
+            17,
+            6,
+        )
+    } else {
+        (Argument::TypedArena(2, 2, 0), Input::Arena(3), 14, 2)
+    };
+    let fields = vec![
+        ("first".into(), Type::Bool),
+        ("signed".into(), Type::I64),
+        ("tag".into(), Type::U32),
+        ("second".into(), Type::Bool),
+        ("offset".into(), Type::I32),
+        ("wide".into(), Type::U64),
+    ];
+    let mut instructions = vec![
+        Let(0, Root(0)),
+        Let(1, ReadAt(0)),
+        Let(2, NodeValue(0, R(1), field)),
+        ReadNode { dst: 3, slot: 2 },
+    ];
+    let mut records = vec![];
+    let result = match field {
+        None => {
+            records.push(Record {
+                pc: 4,
+                id: 0,
+                fields: (0..6).map(|j| (j, R(j + 3))).collect(),
+            });
+            records.push(Record {
+                pc: 5,
+                id: 0,
+                fields: vec![
+                    (0, Value::Bool(false)),
+                    (1, Value::I64(-2)),
+                    (2, Value::Constant(7)),
+                    (3, Value::Bool(true)),
+                    (4, Value::I32(-1)),
+                    (5, Value::U64(0x12345678_87654321)),
+                ]
+                .into(),
+            });
+            instructions.extend([
+                Let(9, NodeValue(0, R(1), None)),
+                WriteNode {
+                    slot: 9,
+                    value: Value::Record(1),
+                },
+                Return(Value::Record(0)),
+            ]);
+            Type::Struct(0)
+        }
+        Some(j) => {
+            instructions.push(Return(R(3)));
+            fields[usize::from(j)].1
+        }
+    };
+    let p = Program {
+        arguments: vec![argument],
+        instructions,
+    }
+    .verify_values(
+        PoolPolicy::FreeList,
+        result,
+        Values {
+            definitions: vec![StructDef {
+                name: "Data".into(),
+                fields,
+            }]
+            .into(),
+            records,
+            ..Values::default()
+        },
+    )
+    .unwrap();
+    let mut initial = vec![(3, root)];
+    if pool {
+        initial.push((16, 3));
+    }
+    initial.extend(
+        [1, 0, 1 << 31, 9, 0, 1 << 31, u32::MAX, u32::MAX]
+            .into_iter()
+            .enumerate()
+            .map(|(j, x)| (base + j, x)),
+    );
+    (
+        p,
+        input,
+        base,
+        Trace {
+            initial,
+            ..Trace::default()
+        },
+    )
+}
+
+#[test]
+fn whole_read_store_and_conversions_observe_all_budget_boundaries() {
+    for pool in [false, true] {
+        let (p, input, base, template) = mixed(pool, None);
+        let k = if pool { 47 } else { 35 };
+        assert_eq!(p.longest_path() as u32, k);
+        let words = [
+            0,
+            u32::MAX - 1,
+            u32::MAX,
+            7,
+            1,
+            u32::MAX,
+            0x87654321,
+            0x12345678,
+        ];
+        for budget in 0..=k + 1 {
+            let mut store = Trace {
+                initial: template.initial.clone(),
+                ..Trace::default()
+            };
+            let outcome = run_typed(
+                &p,
+                std::slice::from_ref(&input),
+                &mut store,
+                NonZeroU32::MIN,
+                budget,
+            )
+            .unwrap();
+            let mut reads = vec![(2, 3)];
+            if pool {
+                reads.extend([(4, 16), (7, 16)]);
+            }
+            let resolve = if pool { 9 } else { 3 };
+            reads.extend((0..8).map(|j| (resolve + j as u32 + 1, base + j)));
+            if pool {
+                // Resolve again, then recheck after all seven extractions.
+                reads.extend([(26, 16), (37, 16)]);
+            }
+            let expected: Vec<_> = reads
+                .into_iter()
+                .filter_map(|(k, slot)| (k <= budget).then_some(slot))
+                .collect();
+            assert_eq!(store.reads, expected, "{pool} {budget}");
+            let writes: Vec<_> = words
+                .iter()
+                .enumerate()
+                .take(budget.saturating_sub(k - 9) as usize)
+                .map(|(i, &w)| (base + i, w))
+                .collect();
+            assert_eq!(store.writes, writes, "{pool} {budget}");
+            assert_eq!(store.instructions, k.min(budget));
+            if budget < k {
+                assert_eq!(outcome.result, Err(Fault::Budget));
+                assert_eq!(store.aborted, Some(Fault::Budget));
+                assert!(!store.committed);
+            } else {
+                assert_eq!(
+                    outcome.result,
+                    Ok(Output::Struct {
+                        id: 0,
+                        fields: vec![
+                            Scalar::Bool(true),
+                            Scalar::I64(i64::MIN),
+                            Scalar::U32(9),
+                            Scalar::Bool(false),
+                            Scalar::I32(i32::MIN),
+                            Scalar::U64(u64::MAX),
+                        ]
+                    })
+                );
+                assert!(store.committed);
+            }
+        }
+    }
+}
+
+#[test]
+fn every_requested_read_precedes_all_boolean_checks_and_reconstruction() {
+    for pool in [false, true] {
+        let (p, input, base, template) = mixed(pool, None);
+        let last = if pool { 17 } else { 11 };
+        for (offset, check) in [(0, last + 1), (4, last + 2)] {
+            for invalid in [2, u32::MAX] {
+                let mut initial = template.initial.clone();
+                initial.insert(0, (base + offset, invalid));
+                for (fail_read, budget, fault) in [
+                    (Some(base + 7), check, Fault::ReadFull),
+                    (None, check - 1, Fault::Budget),
+                    (None, check, Fault::OutOfBounds),
+                    (None, u32::MAX, Fault::OutOfBounds),
+                ] {
+                    let mut store = Trace {
+                        initial: initial.clone(),
+                        fail_read,
+                        ..Trace::default()
+                    };
+                    let result = run_typed(
+                        &p,
+                        std::slice::from_ref(&input),
+                        &mut store,
+                        NonZeroU32::MIN,
+                        budget,
+                    )
+                    .unwrap();
+                    assert_eq!(result.result, Err(fault));
+                    assert_eq!(store.aborted, Some(fault));
+                    assert_eq!(
+                        store.instructions,
+                        if fail_read.is_some() {
+                            last
+                        } else {
+                            check.min(budget)
+                        }
+                    );
+                    assert!(store.reads.ends_with(&(base..base + 8).collect::<Vec<_>>()));
+                    assert!(store.writes.is_empty());
+                }
+            }
+        }
+        // A projected read reconstructs only the requested field, without
+        // reading or validating unrelated flags.
+        for (field, offset, width, expected) in [
+            (1, 1, 2, Output::I64(i64::MIN)),
+            (2, 3, 1, Output::U32(9)),
+            (4, 5, 1, Output::I32(i32::MIN)),
+            (5, 6, 2, Output::U64(u64::MAX)),
+        ] {
+            let (p, input, base, mut store) = mixed(pool, Some(field));
+            store.initial.insert(0, (base, 2));
+            store.initial.insert(0, (base + 4, u32::MAX));
+            let result = run_typed(&p, &[input], &mut store, NonZeroU32::MIN, u32::MAX).unwrap();
+            assert_eq!(result.result, Ok(expected));
+            let mut reads = if pool { vec![3, 16, 16] } else { vec![3] };
+            reads.extend(base + offset..base + offset + width);
+            assert_eq!(store.reads, reads);
+            assert_eq!(store.instructions as usize, p.longest_path());
+        }
+    }
 }

@@ -78,7 +78,7 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Detaching a node leaves it allocated. Keep aliases consistent with the
 /// layout, since ordinary handles may also write arena cells.
 ///
-/// For a module-local record with `u32` fields, e.g. `Reading`, use
+/// For a module-local record with scalar fields, e.g. `Reading`, use
 /// `Arena<L, D, Reading>` in the DSL. Create the store with
 /// `Stm::<B, N>::with_typed_arena::<L, D, Reading>(base)` and obtain the
 /// handle with `db.typed_arena()`. The root is followed by L zeroed nodes.
@@ -89,6 +89,10 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// A failed attempt publishes none of these writes. The reservation is
 /// exclusive with a pool, and ordinary handles must lie outside its range.
 /// An explicit third `u32` type argument denotes the original scalar layout.
+/// In records, `bool`, `u32` and `i32` occupy one cell each. A `u64` or
+/// `i64` occupies two consecutive cells, low word first. Signed integers
+/// use two's complement. All selected cells are read before validating
+/// booleans (only 0 and 1 are valid) and reconstructing the typed values.
 ///
 /// Use `Stm::<B, N>::with_pool::<L, D, FreeList>(base)` to reserve a
 /// fixed pool, then obtain a handle with `db.pool_for_worker(worker_id)`.
@@ -100,13 +104,13 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Multiple scalar pool arguments in one call must have the same shape and
 /// refer to that reservation. The DSL still distinguishes their references.
 ///
-/// Use `Pool<L, D, Reading>` for a module-local record with `u32` fields.
+/// Use `Pool<L, D, Reading>` for a module-local record with scalar fields.
 /// Construct the store with `Stm::<B, N>::with_typed_pool::<L, D, Reading, M>(base)`
 /// and call `db.pool_for_worker(worker_id)` as for a scalar pool. A typed
 /// reservation takes one handle argument. Records and fields support the
 /// same operations as in a typed arena. Allocation clears every value cell
 /// and link. A write checks the original destination generation both before
-/// and after evaluating the source. Reuse of the same node number on the
+/// and after evaluating and encoding the source. Reuse of the same number on the
 /// right-hand side therefore causes [`Error::InvalidRef`].
 ///
 /// All other handles must be disjoint from the reservation. `bind` infers the

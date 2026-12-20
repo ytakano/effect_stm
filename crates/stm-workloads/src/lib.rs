@@ -66,3 +66,9 @@ mod chain_transactions;
 /// records. Tree operations compare IDs and move whole readings.
 /// Use a separate store for each pool shape.
 pub use chain_transactions::chains;
+
+#[path = "samples.rs"]
+mod sample_transactions;
+/// Mixed-width samples, single-slot generation checks and a two-packet stack.
+/// Use a separate store for each arena or pool shape.
+pub use sample_transactions::samples;

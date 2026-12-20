@@ -1,17 +1,20 @@
 # 固定長の Arena と Pool に構造体を格納する設計
 
 [Issue #3](https://github.com/ytakano/effect_stm/issues/3) の仕様。N1 の[型付き Arena](../crates/stm-workloads/src/readings.rs)と
-N2 の[型付き Pool](../crates/stm-workloads/src/chains.rs)、N3 のリストと二分探索木を実装済み。N4 は未実装。
+N2 の[型付き Pool](../crates/stm-workloads/src/chains.rs)、N3 のリストと二分探索木、
+N4 の[複数ワードの共有フィールド](../crates/stm-workloads/src/samples.rs)を実装済み。
 検査と再生の手順は [Arena](../crates/stm-conformance/README.md#型付き-arena)、
 [Pool](../crates/stm-conformance/README.md#型付き-pool)、
-[リストと二分探索木](../crates/stm-conformance/README.md#型付きリストと二分探索木) を参照。
+[リストと二分探索木](../crates/stm-conformance/README.md#型付きリストと二分探索木)、
+[複数ワード](../crates/stm-conformance/README.md#複数ワードの共有フィールド)を参照。
 [DSL 拡張1〜4c](dsl_extensions.md) の演算、場所の解決、上限付き探索、参照と空き管理を引き継ぐ。
 [DSL の値型](dsl_value_types.md) の V1・V2 を前提とする。N4 は V4 の整数も使用する。
 
 ## DSL と型の境界
 
 `stm_module!` 内で宣言した非再帰の固定長構造体を `Arena<L, D, T>` と `Pool<L, D, T>` の値に使う。
-N1〜N3 の `T` は全フィールドが `u32` の構造体に限る。以下は `pub mod` 内の抜粋で、
+N1〜N3 の例では全フィールドが `u32` の構造体を使う。N4 からは `bool`、`i32`、`u64`、`i64` を混在させられる。
+以下は `pub mod` 内の抜粋で、
 `replace` は N1、`prepend` は N2 から使用する。
 
 ```rust
@@ -157,6 +160,15 @@ Pool の宛先再検査を経てから各語を書き込む。これらの変換
 `valid = true`、`count = 4294967298u64` なら格納語は `[1, 2, 1]`。
 Arena で参照と右辺が既知の場合、全体の読取は解決1・読取3・検査1・復元2の7命令、計6レジスタ。
 書込は解決1・符号化3・書込3の7命令、計4レジスタ。束ね直しには追加の費用がない。
+同じ条件で Pool は、読取が10命令・7レジスタ、書込が13命令・6レジスタ。
+いずれも成分数は16まで、全成分が64ビットなら最大32セルを使う。
+
+たとえば `Packet` は `active: bool, offset: i32, tag: u32, total: i64, done: bool, count: u64`
+の順で、各フィールドの先頭の語は値の先頭から順に 0、1、2、3、5、6。
+`read(a[q].value.count)` は語6と7を読み結合する。`read(a[q].value).count` は8語を読み、
+語0と5を検査し、各成分を復元した後に `count` を選択する。8語目で読取ログが尽きると、
+語0が不正でも先に `ReadFull` を返す。単独フィールドの操作で隣の値やリンクに触れることはない。
+変換の種類、成分の型と順序、語の位置を含む内部命令列を v3 のハッシュに反映した。
 
 ### 時間とメモリ
 

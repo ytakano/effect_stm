@@ -3,7 +3,7 @@
 [Issue #1](https://github.com/ytakano/effect_stm/issues/1) の仕様。V1〜V4 を実装済み。
 [実行例と再生方法](../crates/stm-conformance/README.md#dsl-の値型)を参照。
 [拡張1〜4c](dsl_extensions.md) の実行規則を引き継ぎ、引数・ローカル値・成功結果の型を広げる。
-[Issue #3 の型付きノード](typed_nodes.md) は V2 完了後に着手できる。共有セルへの配置はそちらで定める。
+[Issue #3 の型付きノード](typed_nodes.md) は V2 の構造体に各スカラー型を格納できる。共有セルへの配置はそちらで定める。
 両計画とも [実装計画](rust_stm_implementation_plan.md) 第10節の拡張であり、M6 の比較条件や行数は変えない。
 
 ## 1. 予約判定で使う型

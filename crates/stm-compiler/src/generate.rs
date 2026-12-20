@@ -664,7 +664,7 @@ fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> 
             let stride = cells + links as usize;
             let field = match expr {
                 Expression::Field(_, _, Some(link)) => 1 + cells + link as usize,
-                Expression::NodeValue(_, _, Some(j)) => 1 + usize::from(j),
+                Expression::NodeValue(_, _, field) => 1 + node_offset(program, i, field),
                 _ => 1,
             };
             quote!({
@@ -887,11 +887,12 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             continue;
         }
         if let Some(block) = program.node_operation(pc) {
+            let access = node_access(program, op);
             for &step in &block.steps {
                 code.extend(quote!(if METERED {
                     state.charge()?;
                 }));
-                code.extend(node_access(program, op, step));
+                code.extend(access(step));
             }
             continue;
         }
@@ -995,23 +996,95 @@ fn body(program: &VerifiedProgram) -> TokenStream {
     code
 }
 
-fn node_access(program: &VerifiedProgram, op: Instruction, step: stm_ir::NodeStep) -> TokenStream {
+fn node_offset(program: &VerifiedProgram, i: usize, field: Option<u8>) -> usize {
+    let id = program.arguments()[i].node_id().unwrap();
+    field.map_or(0, |j| {
+        program
+            .values()
+            .node_fields(Type::Struct(id))
+            .unwrap()
+            .nth(usize::from(j))
+            .unwrap()
+            .word
+    })
+}
+
+fn node_access(
+    program: &VerifiedProgram,
+    op: Instruction,
+) -> impl Fn(stm_ir::NodeStep) -> TokenStream {
+    use stm_ir::NodeStep::*;
+    // A plain u32 is its own storage word. For the other fields generate
+    // private locals, never addressable through a TIR register operand.
+    let mut direct = [None; 2 * stm_ir::MAX_SCALARS];
+    if let Instruction::ReadNode { slot, .. } | Instruction::WriteNode { slot, .. } = op {
+        let Type::NodeSlot(i, field) = program.outer_registers()[slot] else {
+            unreachable!()
+        };
+        let ty = program.arguments()[i]
+            .node_type(field, program.values())
+            .unwrap();
+        for f in program.values().node_fields(ty).unwrap() {
+            if f.ty == Type::U32 {
+                direct[f.word] = Some(f.index);
+            }
+        }
+    }
+    let raw = |word: usize| format_ident!("_node_word{word}");
+    let source = move |v, index: usize| {
+        let operand = match v {
+            Value::Record(i) => program.values().records[i].fields[index].1,
+            _ => v,
+        };
+        value(program, operand)
+    };
     // The reservation fits in N, and the verifier selects a contiguous
     // subrange of one node. Adding a relative word index cannot wrap.
-    match (op, step) {
-        (Instruction::ReadNode { dst, slot }, stm_ir::NodeStep::ReadValue(j)) => {
-            let reg = register(dst + j);
+    move |step| match (op, step) {
+        (Instruction::ReadNode { dst, slot }, ReadValue(j)) => {
+            let reg = direct[j].map_or_else(|| raw(j), |index| register(dst + index));
             let slot = register(slot);
             quote!(let #reg = Attempt::read(_tx, #slot + #j)?;)
         }
-        (Instruction::WriteNode { slot, value: v }, stm_ir::NodeStep::WriteValue(j)) => {
-            let slot = register(slot);
-            let field = match v {
-                Value::Record(i) => program.values().records[i].fields[j].1,
-                _ => v,
+        (Instruction::ReadNode { .. }, CheckBool(j)) => {
+            let word = raw(j);
+            quote!(if #word > 1 {return Err(Fault::OutOfBounds);})
+        }
+        (Instruction::ReadNode { dst, .. }, Restore(f)) => {
+            let reg = register(dst + f.index);
+            let low = raw(f.word);
+            let high = raw(f.word + 1);
+            let decoded = match f.ty {
+                Type::Bool => quote!(#low != 0),
+                Type::I32 => quote!(#low as primitive::i32),
+                Type::U64 | Type::I64 => {
+                    let ty = rust_type(program, f.ty);
+                    quote!((#low as #ty) | ((#high as #ty) << 32))
+                }
+                _ => unreachable!(),
             };
-            let source = value(program, field);
-            quote!(Attempt::write(_tx, #slot + #j, #source)?;)
+            quote!(let #reg = #decoded;)
+        }
+        (Instruction::WriteNode { value: v, .. }, Encode(f) | EncodeHigh(f)) => {
+            let field = source(v, f.index);
+            let high = matches!(step, EncodeHigh(_));
+            let word = raw(f.word + usize::from(high));
+            if high {
+                quote!(let #word = ((#field) >> 32) as primitive::u32;)
+            } else {
+                quote!(let #word = (#field) as primitive::u32;)
+            }
+        }
+        (Instruction::WriteNode { slot, value: v }, WriteValue(j)) => {
+            let slot = register(slot);
+            let word = match direct[j] {
+                Some(index) => source(v, index),
+                None => {
+                    let name = raw(j);
+                    quote!(#name)
+                }
+            };
+            quote!(Attempt::write(_tx, #slot + #j, #word)?;)
         }
         _ => unreachable!("verified value access"),
     }

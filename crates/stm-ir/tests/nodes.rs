@@ -65,7 +65,6 @@ fn g01_typed_region_shape_and_reservation_checked_without_any_access() {
         vec![TypedArena(0, 1, 0)],
         vec![TypedArena(1, 0, 0)],
         vec![TypedArena(1, 3, 0)],
-        vec![TypedArena(1, 1, 2)],
         vec![TypedArena(1, 1, 3)],
         vec![TypedArena(1, 1, usize::MAX)],
         vec![A, A],
@@ -76,7 +75,6 @@ fn g01_typed_region_shape_and_reservation_checked_without_any_access() {
         vec![TypedPool(0x8000_0000, 1, 0)],
         vec![TypedPool(2, 0, 0)],
         vec![TypedPool(2, 3, 0)],
-        vec![TypedPool(2, 1, 2)],
         vec![TypedPool(2, 1, 3)],
         vec![TypedPool(2, 1, usize::MAX)],
         vec![A, P],
@@ -604,5 +602,266 @@ fn expansion_and_verification_reject_the_same_first_excess() {
                 .charge_values(&[A], POLICY, op, &v)
                 .is_err()
         );
+    }
+}
+
+fn sample_values() -> Values {
+    let record = |name: &str| StructDef {
+        name: name.into(),
+        fields: vec![("valid".into(), Type::Bool), ("count".into(), Type::U64)],
+    };
+    Values {
+        definitions: vec![record("Sample"), record("Twin")].into(),
+        ..Values::default()
+    }
+}
+
+#[test]
+fn g01_encoded_words_are_never_operands_or_field_ordinals() {
+    for region in [A, P] {
+        let verify = |instructions, v| {
+            Program {
+                arguments: vec![region],
+                instructions,
+            }
+            .verify_values(POLICY, Type::U32, v)
+        };
+        let reference = Let(0, Null(0));
+        let wide = WriteNode {
+            slot: 1,
+            value: U64(u64::MAX),
+        };
+        for (instructions, pc, reason) in [
+            // Word 2 is the high half of field 1, never a third field.
+            (
+                vec![
+                    reference,
+                    Let(1, NodeValue(0, Register(0), Some(2))),
+                    READ,
+                    DONE,
+                ],
+                1,
+                Error::InvalidArgument,
+            ),
+            (
+                vec![reference, Let(1, Field(0, Register(0), None)), DONE],
+                1,
+                Error::InvalidArgument,
+            ),
+            (vec![reference, FIELD, WRITE, DONE], 2, Error::TypeMismatch),
+            (
+                vec![reference, FIELD, WriteAt(1, Constant(1)), DONE],
+                2,
+                Error::TypeMismatch,
+            ),
+            (
+                vec![reference, FIELD, Let(2, ReadAt(1)), DONE],
+                2,
+                Error::TypeMismatch,
+            ),
+            (
+                vec![reference, FIELD, wide, wide, DONE],
+                3,
+                Error::InvalidRegister,
+            ),
+            (
+                vec![reference, FIELD, wide, Return(Register(2))],
+                3,
+                Error::InvalidRegister,
+            ),
+            (
+                vec![reference, FIELD, READ, Return(Register(3))],
+                3,
+                Error::InvalidRegister,
+            ),
+            (
+                vec![reference, WHOLE, READ, Return(Register(4))],
+                3,
+                Error::InvalidRegister,
+            ),
+            (
+                vec![reference, WHOLE, READ, Return(Register(2))],
+                3,
+                Error::TypeMismatch,
+            ),
+            (
+                vec![reference, WHOLE, READ, Return(Register(3))],
+                3,
+                Error::TypeMismatch,
+            ),
+            (
+                vec![
+                    reference,
+                    WHOLE,
+                    READ,
+                    Let(4, NodeValue(0, Register(0), Some(0))),
+                    WriteNode {
+                        slot: 4,
+                        value: Register(3),
+                    },
+                    DONE,
+                ],
+                4,
+                Error::TypeMismatch,
+            ),
+            (
+                vec![
+                    reference,
+                    FIELD,
+                    If {
+                        condition: Bool(true),
+                        end: 4,
+                    },
+                    wide,
+                    DONE,
+                ],
+                3,
+                Error::InvalidRegister,
+            ),
+            (
+                vec![
+                    reference,
+                    FIELD,
+                    READ,
+                    If {
+                        condition: Bool(true),
+                        end: 6,
+                    },
+                    DONE,
+                ],
+                3,
+                Error::InvalidBranch,
+            ),
+        ] {
+            let e = verify(instructions.clone(), sample_values()).unwrap_err();
+            assert_eq!(
+                (e.pc, e.reason),
+                (Some(pc), reason),
+                "{region:?} {instructions:?}"
+            );
+        }
+        for (id, fields, reason) in [
+            (0, vec![(0, Bool(true)), (1, U64(1))], None),
+            (
+                1,
+                vec![(0, Bool(true)), (1, U64(1))],
+                Some(Error::TypeMismatch),
+            ),
+            (
+                0,
+                vec![(0, Constant(1)), (1, U64(1))],
+                Some(Error::TypeMismatch),
+            ),
+            (
+                0,
+                vec![(0, Bool(true)), (1, Constant(0)), (2, Constant(1))],
+                Some(Error::TypeMismatch),
+            ),
+            (
+                0,
+                vec![(0, Bool(true)), (1, Register(2))],
+                Some(Error::InvalidRegister),
+            ),
+        ] {
+            let mut v = sample_values();
+            v.records.push(Group {
+                id,
+                pc: 2,
+                fields: fields.into(),
+            });
+            let result = verify(
+                vec![
+                    reference,
+                    WHOLE,
+                    WriteNode {
+                        slot: 1,
+                        value: Record(0),
+                    },
+                    DONE,
+                ],
+                v,
+            );
+            assert_eq!(
+                result.err().map(|e| (e.pc, e.reason)),
+                reason.map(|r| (Some(2), r))
+            );
+        }
+    }
+}
+
+#[test]
+fn encoded_access_limits_count_all_private_words_and_checks() {
+    for (region, read, steps, regs) in [
+        (A, true, 7, 6),
+        (A, false, 7, 4),
+        (P, true, 10, 7),
+        (P, false, 13, 6),
+    ] {
+        for limit in [63, 64, 65, 255, 256, 257, 258] {
+            let mut v = sample_values();
+            let mut instructions = vec![Let(0, Null(0))];
+            let slot = if limit <= 65 {
+                let slot = limit - regs;
+                instructions.extend((1..slot).map(|i| Let(i, Copy(Constant(0)))));
+                slot
+            } else {
+                instructions.extend(vec![Check(Bool(true)); limit - 2 - steps]);
+                1
+            };
+            instructions.push(Let(slot, NodeValue(0, Register(0), None)));
+            let access = instructions.len();
+            if read {
+                instructions.push(ReadNode {
+                    dst: slot + 1,
+                    slot,
+                });
+            } else {
+                v.records.push(Group {
+                    pc: access,
+                    id: 0,
+                    fields: vec![(0, Bool(false)), (1, U64(42))].into(),
+                });
+                instructions.push(WriteNode {
+                    slot,
+                    value: Record(0),
+                });
+            }
+            instructions.push(DONE);
+            let mut stream = ExpansionLimits::default();
+            let error = instructions.iter().enumerate().find_map(|(pc, &op)| {
+                stream
+                    .charge_values(&[region], POLICY, op, &v)
+                    .err()
+                    .map(|e| (Some(pc), e))
+            });
+            let result = Program {
+                arguments: vec![region],
+                instructions,
+            }
+            .verify_values(POLICY, Type::U32, v);
+            assert_eq!(
+                result.as_ref().err().map(|e| (e.pc, &e.reason)),
+                error.as_ref().map(|(pc, r)| (*pc, r))
+            );
+            match limit {
+                65 => assert_eq!(error, Some((Some(access), Error::TooManyRegisters))),
+                257 => assert_eq!(error, Some((Some(access + 1), Error::TooManyInstructions))),
+                258 => assert_eq!(error, Some((Some(access), Error::TooManyInstructions))),
+                _ => {
+                    let p = result.unwrap();
+                    assert_eq!(p.expanded_len(), p.longest_path());
+                    assert_eq!(
+                        p.registers().len(),
+                        if limit <= 64 { limit } else { 1 + regs }
+                    );
+                    if limit >= 255 {
+                        assert_eq!(p.expanded_len(), limit);
+                    }
+                    if read {
+                        assert_eq!(&p.outer_registers()[slot + 1..], &[Type::Bool, Type::U64]);
+                    }
+                }
+            }
+        }
     }
 }

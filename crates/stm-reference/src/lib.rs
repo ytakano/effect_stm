@@ -266,6 +266,117 @@ fn put_enum(enums: &mut Vec<Option<EnumValue>>, dst: usize, value: EnumValue) {
     enums[dst] = Some(value);
 }
 
+// Compute storage from the declaration, independently of the verifier's
+// expansion, offsets and register count. Each field occupies one or two words.
+fn word_count(fields: &[(String, Type)]) -> usize {
+    fields.len()
+        + fields
+            .iter()
+            .filter(|f| matches!(f.1, Type::I64 | Type::U64))
+            .count()
+}
+
+fn node_fields(program: &VerifiedProgram, i: usize) -> &[(String, Type)] {
+    let id = program.arguments()[i].node_id().unwrap();
+    &program.values().definitions.structure(id).unwrap().fields
+}
+
+fn word_offset(program: &VerifiedProgram, i: usize, field: Option<u8>) -> usize {
+    word_count(&node_fields(program, i)[..usize::from(field.unwrap_or(0))])
+}
+
+fn charge(store: &mut impl Store, budget: &mut u32) -> Result<(), Fault> {
+    *budget = budget.checked_sub(1).ok_or(Fault::Budget)?;
+    store.instruction();
+    Ok(())
+}
+
+fn read_node(
+    store: &mut impl Store,
+    budget: &mut u32,
+    base: usize,
+    fields: &[(String, Type)],
+    result: &mut [Scalar],
+) -> Result<(), Fault> {
+    let mut words = [0; 2 * stm_ir::MAX_SCALARS];
+    for (i, word) in words[..word_count(fields)].iter_mut().enumerate() {
+        charge(store, budget)?;
+        *word = store.read(base.checked_add(i).ok_or(Fault::OutOfBounds)?)?;
+    }
+    let mut cursor = 0;
+    for &(_, ty) in fields {
+        if ty == Type::Bool {
+            charge(store, budget)?;
+            if words[cursor] > 1 {
+                return Err(Fault::OutOfBounds);
+            }
+        }
+        cursor += 1 + usize::from(matches!(ty, Type::I64 | Type::U64));
+    }
+    let mut words = words.iter().copied();
+    for (dst, &(_, ty)) in result.iter_mut().zip(fields) {
+        let low = words.next().unwrap();
+        if ty != Type::U32 {
+            charge(store, budget)?;
+        }
+        *dst = match ty {
+            Type::Bool => Scalar::Bool(low == 1),
+            Type::U32 => Scalar::U32(low),
+            Type::I32 => Scalar::I32(i32::from_le_bytes(low.to_le_bytes())),
+            Type::U64 | Type::I64 => {
+                let high = words.next().unwrap();
+                Scalar::bits(ty, i128::from(low) + i128::from(high) * (1i128 << 32))
+            }
+            _ => unreachable!(),
+        };
+    }
+    Ok(())
+}
+
+fn write_node(
+    store: &mut impl Store,
+    budget: &mut u32,
+    base: usize,
+    fields: impl Iterator<Item = Scalar>,
+    destination: Option<(u32, u32, usize)>,
+) -> Result<(), Fault> {
+    let mut words = [0; 2 * stm_ir::MAX_SCALARS];
+    let mut count = 0;
+    for field in fields {
+        if !matches!(field, Scalar::U32(_)) {
+            charge(store, budget)?;
+        }
+        let radix = 1i128 << 32;
+        words[count] = match field {
+            Scalar::Bool(b) => u32::from(b),
+            _ => field.number().rem_euclid(radix) as u32,
+        };
+        count += 1;
+        if matches!(field, Scalar::I64(_) | Scalar::U64(_)) {
+            charge(store, budget)?;
+            words[count] = field.number().div_euclid(radix).rem_euclid(radix) as u32;
+            count += 1;
+        }
+    }
+    if let Some((len, code, state_slot)) = destination {
+        // Resolve checked the original code. Recheck the generation of
+        // that same number after the complete RHS, including conversions.
+        charge(store, budget)?;
+        let generation = code / (len + 1).next_power_of_two();
+        charge(store, budget)?;
+        let state = store.read(state_slot)?;
+        charge(store, budget)?;
+        if state.is_multiple_of(2) || state / 2 != generation {
+            return Err(Fault::InvalidRef);
+        }
+    }
+    for (i, &word) in words[..count].iter().enumerate() {
+        charge(store, budget)?;
+        store.write(base.checked_add(i).ok_or(Fault::OutOfBounds)?, word)?;
+    }
+    Ok(())
+}
+
 fn evaluate(
     program: &VerifiedProgram,
     inputs: &[Input],
@@ -280,7 +391,7 @@ fn evaluate(
         (Input::Arena(base), Argument::Arena(len, links)) => (*base, len, links, 1),
         (Input::Arena(base), Argument::TypedArena(len, links, id)) => {
             let fields = &program.values().definitions.structure(id).unwrap().fields;
-            (*base, len, links, fields.len())
+            (*base, len, links, word_count(fields))
         }
         _ => unreachable!("verified arena argument"),
     };
@@ -297,6 +408,50 @@ fn evaluate(
     let mut returns = Vec::new();
     let mut pc = 0;
     while budget > 0 {
+        let instruction = program.instructions()[pc];
+        if let Instruction::ReadNode { slot, .. } | Instruction::WriteNode { slot, .. } =
+            instruction
+        {
+            let Type::NodeSlot(i, field) = program.outer_registers()[slot] else {
+                unreachable!()
+            };
+            let base = slots[slot];
+            let fields = node_fields(program, i);
+            let fields = field.map_or(fields, |j| &fields[usize::from(j)..=usize::from(j)]);
+            match instruction {
+                Instruction::ReadNode { dst, .. } => {
+                    read_node(
+                        store,
+                        &mut budget,
+                        base,
+                        fields,
+                        &mut registers[dst..dst + fields.len()],
+                    )?;
+                }
+                Instruction::WriteNode { value, .. } => {
+                    let destination = match program.arguments()[i] {
+                        Argument::TypedPool(len, ..) => {
+                            let state_slot = base
+                                .checked_sub(1 + word_offset(program, i, field))
+                                .ok_or(Fault::OutOfBounds)?;
+                            Some((len, registers[slot].word(), state_slot))
+                        }
+                        _ => None,
+                    };
+                    let source = (0..fields.len()).map(|j| {
+                        let v = match value {
+                            Value::Record(group) => program.values().records[group].fields[j].1,
+                            scalar => scalar,
+                        };
+                        operand(v, inputs, &registers, &payloads)
+                    });
+                    write_node(store, &mut budget, base, source, destination)?;
+                }
+                _ => unreachable!(),
+            }
+            pc += 1;
+            continue;
+        }
         if let Some(block) = program.pool_operation(pc) {
             let i = block.argument;
             let Input::Pool { base, worker } = &inputs[i] else {
@@ -308,7 +463,7 @@ fn evaluate(
                 Argument::Pool(len, links) => (len, links, 1),
                 Argument::TypedPool(len, links, id) => {
                     let record = program.values().definitions.structure(id).unwrap();
-                    (len, links, record.fields.len() as u32)
+                    (len, links, word_count(&record.fields) as u32)
                 }
                 _ => unreachable!(),
             };
@@ -319,7 +474,7 @@ fn evaluate(
                 len,
                 links,
                 cells,
-                values: program.values(),
+                program,
                 registers: &mut registers,
                 slots: &mut slots,
                 inputs,
@@ -347,7 +502,6 @@ fn evaluate(
             Value::Register(r) => enums[r].clone().unwrap(),
             _ => unreachable!(),
         };
-        let instruction = program.instructions()[pc];
         pc += 1;
         match instruction {
             Instruction::Reserve { .. } => {}
@@ -407,41 +561,12 @@ fn evaluate(
                     base as u128 + 1 + u128::from(code - 1) * (fields as u128 + u128::from(links));
                 let field = match expr {
                     Expression::Field(_, _, Some(j)) => fields as u128 + u128::from(j),
-                    Expression::NodeValue(_, _, Some(j)) => u128::from(j),
+                    Expression::NodeValue(_, _, field) => word_offset(program, i, field) as u128,
                     _ => 0,
                 };
                 slots[dst] = usize::try_from(first + field).map_err(|_| Fault::OutOfBounds)?;
             }
-            Instruction::ReadNode { dst, slot } => {
-                // Derive the width independently of the generator's expansion.
-                // The dispatch loop already charged the first word.
-                let Type::NodeSlot(i, field) = program.registers()[slot] else {
-                    unreachable!()
-                };
-                let width = if field.is_some() { 1 } else { arena(i).3 };
-                for j in 0..width {
-                    if j != 0 {
-                        budget = budget.checked_sub(1).ok_or(Fault::Budget)?;
-                        store.instruction();
-                    }
-                    let at = slots[slot].checked_add(j).ok_or(Fault::OutOfBounds)?;
-                    registers[dst + j] = Scalar::U32(store.read(at)?);
-                }
-            }
-            Instruction::WriteNode { slot, value } => {
-                if let Value::Record(record) = value {
-                    for &(j, operand) in program.values().records[record].fields.iter() {
-                        if j != 0 {
-                            budget = budget.checked_sub(1).ok_or(Fault::Budget)?;
-                            store.instruction();
-                        }
-                        let at = slots[slot].checked_add(j).ok_or(Fault::OutOfBounds)?;
-                        store.write(at, word(operand))?;
-                    }
-                } else {
-                    store.write(slots[slot], word(value))?;
-                }
-            }
+            Instruction::ReadNode { .. } | Instruction::WriteNode { .. } => unreachable!(),
             Instruction::Let(dst, Expression::Resolve(i, index)) => {
                 let (Input::Array(base), Argument::Array(len)) =
                     (&inputs[i], program.arguments()[i])

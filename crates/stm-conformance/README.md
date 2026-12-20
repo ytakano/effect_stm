@@ -664,3 +664,111 @@ STM_REPLAY="$(grep '^catalog-worker-successor ' target/stm-opacity/catalog-tl2-b
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
+
+## 複数ワードの共有フィールド
+
+[samples](../stm-workloads/src/samples.rs) の `Sample { valid: bool, count: u64 }` は
+値幅2、格納時は真偽値・カウンター下位・上位の順で3セルを使う。
+`assign` は旧値を返す。下の例では全体を書き込み、`fetch` でフィールドごとに読み直す。
+最後の引数を `true` にして `assign` を呼ぶと、両フィールドの書込記録後に `Aborted(7)` となる。
+
+```rust
+use stm_workloads::samples::{Context, Sample, Stm, assign, fetch};
+fn example<B: stm::Backend>() -> Result<(), stm::Error> {
+    let db = Stm::<B, 9>::with_typed_arena::<2, 1, Sample>(0)?;
+    let nodes = db.typed_arena()?;
+    let x = Sample { valid: true, count: 4_294_967_298 };
+    let mut cx = Context::<_, 3, 3>::new();
+    let policy = stm::Policy::max_attempts(2)?;
+    let set = assign::bind(&db, nodes, 0, x, false, false)?;
+    assert_eq!(set.run(&mut cx, policy).result?, Sample { valid: false, count: 0 });
+    let get = fetch::bind(&db, db.typed_arena()?, 0, true)?;
+    assert_eq!(get.run(&mut cx, policy).result?, x);
+    assert_eq!(db.into_values(), [0, 1, 2, 1, 0, 0, 0, 0, 0]);
+    Ok(())
+}
+```
+
+`Packet` は宣言順に `bool, i32, u32, i64, bool, u64` の6成分を8セルに格納する。
+符号付き整数は2の補数で表す。`revise_packet` は旧値を読み、root と第2リンクを対象ノードに向け、
+全体またはフィールドごとに書き込む。この Arena は21セル。単一の64ビットフィールドを
+選んだときはその2語だけを読み書きする。配置と命令の内訳は
+[符号化と課金](../../plan/typed_nodes.md#n4-の符号化と課金)を参照。
+
+| 取引 | I | regs | K | R | W |
+|---|---:|---:|---:|---:|---:|
+| assign | 29 | 17 | 28 | 3 | 6 |
+| fetch | 19 | 14 | 11 | 6 | 0 |
+| revise_packet | 61 | 38 | 44 | 8 | 18 |
+
+`Pool<1, 2, Sample>` は全方式で9セル。`start` は1件を確保し、ゼロ化された値と
+両リンクを確認してから格納する。`inspect` は値を読み、`publish` のモード0と1は
+全体またはフィールド単位で書き込んで全体を読み返す。モード2は `count` の右辺で
+解放・再確保するため、符号化後の宛先検査が `InvalidRef` を返す。モード3は書込記録後に
+`Aborted(7)` で中止する。`recycle` は値を取り出して解放し、`remove=false` なら
+再確保して初期値を返す。空の読取・更新・解放と満杯時の確保は `WouldBlock` になる。
+
+`Pool<2, 2, Packet>` のスタックは第2リンクを使う。`push_packet` は確保後の初期値を返し、
+`take_packet` は各フィールドを読んでから先頭を外す。WorkerFreeList の分割数は
+Sample で1、Packet で2。スタックの予約は WorkerFreeList で26セル、他の方式で25セル。
+各欄は I / レジスタ数 / K / R / W。分岐の組合せや同じセルへの再アクセスを含む静的上限を示す。
+
+| 取引 | FreeList | Bitmap | HierarchicalBitmap | WorkerFreeList |
+|---|---|---|---|---|
+| start | 63/29/63/9/9 | 62/31/62/9/9 | 62/29/62/9/9 | 63/30/63/9/9 |
+| inspect | 35/20/23/9/0 | 35/20/23/9/0 | 35/20/23/9/0 | 35/20/23/9/0 |
+| publish | 113/50/61/9/9 | 111/52/59/9/9 | 111/50/59/9/9 | 113/51/61/9/9 |
+| recycle | 84/39/82/9/9 | 82/41/80/9/9 | 82/39/80/9/9 | 84/40/82/9/9 |
+| push_packet | 82/38/82/20/22 | 81/40/81/19/22 | 81/38/81/19/22 | 84/40/84/21/22 |
+| take_packet | 69/37/68/22/4 | 68/37/67/22/3 | 68/37/67/22/3 | 69/37/68/22/4 |
+
+全体の読取は全語を読んでから、宣言順にすべての真偽値を検査し、各成分を復元する。
+0と1以外の符号は `OutOfBounds`。同じ値に未読の語があれば、その読取エラーが先になる。
+例の `assign` に予算17を与えると下位語の書込直後に `Budget`、書込容量2では上位語で
+`WriteFull` になる。どちらも全セルを保持する。差分試験では各 SPI 操作に競合を注入し、
+各予算で操作列と結果を照合する。独立モデルと実 STM の比較は取引・構成ごとに
+100 seed × 1,000要求、Arena 3取引 × 3方式と Pool 6取引 × 12組で計810万要求。
+
+[試験専用の2取引](tests/support/word_failures.rs)は、`count` の両語を書いた後で
+同じ `Sample` を読み、`count + 1u64` を返す。真偽値を修復するオプションを設け、
+初期符号が不正で `count = u64::MAX` の場合、修復を省くと `OutOfBounds`、
+修復すると `Arithmetic` になる順序も検査する。どちらも元の全セルを保持し、
+同一ストアと作業領域で次の要求を成功させる。両取引でさらに150万要求を照合する。
+
+| 取引 | I | regs | K | R | W |
+|---|---:|---:|---:|---:|---:|
+| adjust_arena | 19 | 13 | 19 | 3 | 3 |
+
+| 取引 | FreeList | Bitmap | HierarchicalBitmap | WorkerFreeList |
+|---|---|---|---|---|
+| adjust_pool | 38/20/38/9/3 | 38/20/38/9/3 | 38/20/38/9/3 | 38/20/38/9/3 |
+
+有限探索は各方式で2ワーカー各1試行、途中交代は最大2回。初期値・試行ごとの読書きの
+合計上限・選択列を次のファイルに記録する。上位語を読む前に相手が更新した場合や、
+旧値と新値の混在を観測して中止した場合の履歴も検査する。
+
+| ファイル名末尾が `<方式ID>.txt` の記録 | セル数 | 場面数 | 読書き合計の最大値 |
+|---|---:|---:|---:|
+| `samples-` | 9 | 42 | 32 |
+| `samples-packet-` | 21 | 1 | 18 |
+| `samples-stack-` | 26 | 4 | 43 |
+| `samples-failure-` | 9 | 10 | 13 |
+
+```sh
+cargo +stable test --locked -p stm-conformance --test visibility samples -- --nocapture
+cargo +stable test --locked -p stm-conformance --test sequential extensions::samples
+cargo +stable test --locked -p stm-conformance --test pool_faults samples
+cargo +stable test --locked -p stm-conformance --release --test pool_faults samples
+cargo +stable test --locked -p stm-conformance --test differential sample_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential sample_cases -- --show-output
+cargo +stable test --locked -p stm-conformance --features model --test opacity
+STM_REPLAY="$(grep '^samples-worker-renew ' target/stm-opacity/samples-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+STM_REPLAY="$(grep '^samples-stack-bitmap ' target/stm-opacity/samples-stack-norec-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_norec -- --ignored --nocapture
+STM_REPLAY="$(grep '^samples-failure-worker-invalid ' target/stm-opacity/samples-failure-tl2-bounded.txt | head -n 1)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```

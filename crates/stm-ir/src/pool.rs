@@ -3,7 +3,8 @@
 //! user branches can target only whole operations.
 
 use crate::{
-    Argument, Error, Expression, Instruction, MAX_INSTRUCTIONS, MAX_REGISTERS, Type, Value, Values,
+    Argument, Error, Expression, Instruction, MAX_INSTRUCTIONS, MAX_REGISTERS, NodeField, Type,
+    Value, Values,
 };
 
 /// Checked layout relative to the beginning of a pool reservation.
@@ -149,6 +150,12 @@ pub enum NodeStep {
     /// Word index relative to the selected field or complete value.
     ReadValue(usize),
     WriteValue(usize),
+    /// Check all boolean words before restoring any non-u32 field.
+    CheckBool(usize),
+    Restore(NodeField),
+    /// The only word or the low word, followed by the high word if wide.
+    Encode(NodeField),
+    EncodeHigh(NodeField),
 }
 
 use NodeStep::*;
@@ -167,22 +174,37 @@ impl NodeOperation {
         node: Option<Value>,
         values: &Values,
     ) -> Result<Self, Error> {
-        let cells = match ty {
-            Type::U32 => 1,
-            Type::Struct(id) => values.node_cells(id).ok_or(Error::InvalidType)?,
-            _ => return Err(Error::InvalidType),
-        };
+        let fields = values.node_fields(ty).ok_or(Error::InvalidType)?;
+        let cells = fields.clone().map(NodeField::words).sum();
         let mut op = Self {
             argument,
             steps: Vec::new(),
         };
-        // Reads immediately follow resolution. A write's RHS can release
-        // and reuse the same number, so recheck the original generation.
-        if !read && let Some(reference) = node {
-            op.validate(reference, false);
+        if read {
+            op.steps.extend((0..cells).map(ReadValue));
+            for field in fields.clone() {
+                if field.ty == Type::Bool {
+                    op.steps.push(CheckBool(field.word));
+                }
+            }
+            op.steps
+                .extend(fields.filter(|f| f.ty != Type::U32).map(Restore));
+        } else {
+            for field in fields {
+                if field.ty != Type::U32 {
+                    op.steps.push(Encode(field));
+                    if field.words() == 2 {
+                        op.steps.push(EncodeHigh(field));
+                    }
+                }
+            }
+            // The RHS can release and reuse the same number. Recheck the
+            // original generation after encoding and before the first write.
+            if let Some(reference) = node {
+                op.validate(reference, false);
+            }
+            op.steps.extend((0..cells).map(WriteValue));
         }
-        op.steps
-            .extend((0..cells).map(|i| if read { ReadValue(i) } else { WriteValue(i) }));
         Ok(op)
     }
 
@@ -360,6 +382,11 @@ impl NodeOperation {
                     registers += 1;
                 }
                 ReadField | ReadValue(_) => reads += 1,
+                // Each restored field has an outer SSA result. Count its
+                // private input words here. u32 uses its read result directly.
+                Restore(field) => registers += field.words(),
+                Encode(_) | EncodeHigh(_) => registers += 1,
+                CheckBool(_) => {}
                 PopHead | MarkUsed | Clear(_) | MarkFree | PushLink | PushHead | WriteField
                 | WriteValue(_) => writes += 1,
                 RequireCandidate

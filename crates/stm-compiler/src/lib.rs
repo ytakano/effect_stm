@@ -741,7 +741,7 @@ impl Builder<'_> {
                             _ => {
                                 return Err(Error::new(
                                     name.span(),
-                                    "expected u32 or a node record with only u32 fields",
+                                    "expected u32 or a DSL struct with scalar fields",
                                 ));
                             }
                         }

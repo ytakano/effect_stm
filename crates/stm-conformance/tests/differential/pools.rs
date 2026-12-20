@@ -565,3 +565,6 @@ mod chain_cases;
 
 #[path = "catalog.rs"]
 mod catalog_cases;
+
+#[path = "samples.rs"]
+mod sample_cases;

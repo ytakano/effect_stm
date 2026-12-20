@@ -11,3 +11,5 @@ EffectSTM: Software transactional memory for Rust with restricted transaction ef
 全体または1フィールドずつ読み書きできます。
 [リストと二分探索木の例](crates/stm-conformance/README.md#型付きリストと二分探索木)では
 `id` だけで探索し、木から両子を持つ根を削除するときは後継の値全体を移します。
+[複数ワードの例](crates/stm-conformance/README.md#複数ワードの共有フィールド)では、
+`Sample { valid: bool, count: u64 }` を3セルに格納し、同じ取引で真偽値とカウンターを更新します。

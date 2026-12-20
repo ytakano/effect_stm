@@ -195,10 +195,20 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
     }
 
     pub fn audit_payload<const C: usize>(&self, cells: &[u32], base: usize) {
+        self.audit_payload_with::<C>(cells, base, &mut Vec::with_capacity(1));
+    }
+
+    pub(crate) fn audit_payload_with<const C: usize>(
+        &self,
+        cells: &[u32],
+        base: usize,
+        todo: &mut Vec<u32>,
+    ) {
         let stride = 1 + C + D;
         let pool = &cells[base..];
         let mut seen = [false; L];
-        let mut todo = vec![pool[0]];
+        todo.clear();
+        todo.push(pool[0]);
         while let Some(code) = todo.pop() {
             if code == 0 {
                 continue;
