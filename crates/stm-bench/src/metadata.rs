@@ -23,7 +23,7 @@ impl Audit {
     fn current(sha: &str) -> Result<Option<Self>> {
         let path = std::env::current_exe()?.with_file_name(format!("stm-bench.{sha}.g05.json"));
         if !path.try_exists()? {
-            eprintln!("G05 not reviewed for this binary. Diagnostic run only.");
+            eprintln!("G05 not reviewed for this binary. Unreviewed binary.");
             return Ok(None);
         }
         let audit: Self = serde_json::from_slice(&fs::read(path)?)?;
@@ -34,7 +34,11 @@ impl Audit {
     fn check(&self, sha: &str) -> Result<()> {
         ensure!(
             self.result == "pass"
-                && !self.review.trim().is_empty()
+                && !self.review.trim().eq_ignore_ascii_case(sha)
+                && self
+                    .review
+                    .split(|c: char| !c.is_ascii_hexdigit())
+                    .any(|token| token.eq_ignore_ascii_case(sha))
                 && !self.evidence.is_empty()
                 && self.binary_sha256 == sha
                 && self.hashes.get("stm-bench").is_some_and(|v| v == sha),
@@ -63,6 +67,7 @@ impl Audit {
 #[serde(deny_unknown_fields)]
 pub struct Build {
     pub binary_sha256: String,
+    diagnostic: bool,
     conditions: String,
     pub generator_id: String,
     generator_revision: String,
@@ -100,6 +105,7 @@ impl Build {
         .into();
         Ok(Self {
             binary_sha256,
+            diagnostic: cfg!(feature = "diagnostic"),
             conditions,
             generator_id,
             generator_revision,
@@ -150,6 +156,7 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn new(source: &str, mode: Mode, placement: Option<Placement>) -> Result<Self> {
+        mode.check_build()?;
         let source_sha256 = digest(source);
         let source: Config = toml::from_str(source)?;
         ensure!(
@@ -164,7 +171,7 @@ impl Manifest {
         let environment_id = hash(&environment)?;
         let build_id = hash(&(&build, &g05))?;
         Ok(Self {
-            schema_version: 2,
+            schema_version: 3,
             source_sha256,
             mode,
             schedule: Schedule::generate(&config)?,
@@ -181,7 +188,7 @@ impl Manifest {
         if self.g05.is_some() {
             "reviewed"
         } else {
-            "unreviewed, diagnostic run only"
+            "unreviewed"
         }
     }
 
@@ -204,13 +211,14 @@ impl Manifest {
             "changed configuration"
         );
         let source: Config = toml::from_str(source)?;
+        self.mode.check_build()?;
         let resolved = source.resolve(self.mode, self.environment.cpus.len())?;
         ensure!(
             hash(&resolved)? == hash(&self.config)?,
             "changed configuration"
         );
         ensure!(
-            self.schema_version == 2
+            self.schema_version == 3
                 && self.build == Build::inspect()?
                 && self.build_id == hash(&(&self.build, &self.g05))?,
             "inconsistent build, generator or audit"

@@ -2,13 +2,19 @@
 import argparse
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
-from pathlib import Path
+import tempfile
 
-EXE = Path("target/release/stm-bench")
-EVIDENCE = ["artifact.json", "stm-bench", "link.map", "tree.txt", "expanded.rs", "disassembly.txt", "symbols.txt"]
+
+EVIDENCE = ["artifact.json", "stm-bench", "link.map", "tree.txt", "expanded.rs",
+            "disassembly.txt", "symbols.txt"]
+EXECUTE = "stm_bench::measure::execute"
+TRANSACTIONS = ("increment", "transfer", "read8", "bit_flip", "enqueue", "dequeue",
+                "sum8", "contains8", "swap_front")
 
 
 def sha256(path):
@@ -20,83 +26,207 @@ def inventory(out):
     return {name: sha256(out / name) for name in EVIDENCE}
 
 
-def collect(out):
-    out.mkdir(parents=True)
-    build = subprocess.run(
+def runtime_text(out, name):
+    text = (out / name).read_text()
+    if not text.strip():
+        raise SystemExit(f"empty {name}")
+    if re.search(r"stm[-_](reference|ir|macros|compiler|conformance)\b", text):
+        raise SystemExit(f"unexpected dependency or symbol in {name}")
+    return text
+
+
+def executable(diagnostic):
+    target = Path("target/diagnostic" if diagnostic else "target")
+    binary = target / "release/stm-bench"
+    for path in (binary, binary.with_suffix(".map")):
+        if path.resolve() != path.absolute():
+            raise SystemExit(f"unexpected target path alias: {path}")
+    return binary
+
+
+def check_artifact(artifact, diagnostic):
+    binary = executable(diagnostic)
+    if not (
+        artifact["reason"] == "compiler-artifact"
+        and artifact["target"]["name"] == "stm-bench"
+        and artifact["target"]["kind"] == ["bin"]
+        and artifact["profile"]["test"] is False
+        and artifact["profile"]["opt_level"] == "3"
+        and artifact["features"] == (["diagnostic"] if diagnostic else [])
+        and artifact["executable"] == str(binary.absolute())
+    ):
+        raise SystemExit("wrong Cargo artifact; check target, profile and --diagnostic")
+    return binary
+
+
+def build(diagnostic, features, target_dir):
+    for key, value in os.environ.items():
+        if value and (key in {"CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET",
+                             "CARGO_BUILD_DIR", "CARGO_BUILD_BUILD_DIR"}
+                      or key.startswith("CARGO_PROFILE_RELEASE_")):
+            raise SystemExit(f"unset {key} for the standard host release build")
+    executable(diagnostic)  # Reject aliases before Cargo can overwrite the other build.
+    result = subprocess.run(
         ["cargo", "+stable", "build", "--locked", "--release", "-p", "stm-bench",
-         "--message-format=json-render-diagnostics"],
+         "--message-format=json-render-diagnostics", *features, *target_dir],
         stdout=subprocess.PIPE, check=True, text=True,
     )
-    artifacts = [
-        message for message in map(json.loads, build.stdout.splitlines())
-        if message["reason"] == "compiler-artifact"
-        and message["target"]["name"] == "stm-bench"
-        and message["target"]["kind"] == ["bin"]
-        and not message["profile"]["test"]
+    artifacts = []
+    for message in map(json.loads, result.stdout.splitlines()):
+        if message["reason"] != "compiler-artifact":
+            continue
+        name = message["target"]["name"]
+        if name == "stm_backends" and {"test-hooks", "version64"} & set(message["features"]):
+            raise SystemExit("unexpected stm-backends features")
+        if name == "stm-bench" and message["target"]["kind"] == ["bin"]:
+            artifacts.append(message)
+    if len(artifacts) != 1:
+        raise SystemExit("expected one stm-bench executable")
+    return artifacts[0]
+
+
+def entries(text, columns):
+    # Keep aliases at a shared address, but never collapse duplicate names.
+    pattern = re.compile(columns + r"(stm_bench::measure::execute\w*::<.+>)")
+    found = {}
+    for line in text.splitlines():
+        if EXECUTE not in line or not re.search(r"\bstm_bench::measure::execute\w*::", line):
+            continue
+        match = pattern.fullmatch(line)
+        if not match:
+            raise SystemExit(f"malformed execute symbol: {line}")
+        address, size, name = match.groups()
+        if name in found or int(size, 16) == 0:
+            raise SystemExit(f"duplicate or empty symbol: {name}")
+        found[name] = (int(address, 16), int(size, 16))
+    return found
+
+
+def standard_paths(diagnostic):
+    counts = "stm_backends::diagnostics::Counts" if diagnostic else "()"
+    native = f"stm_backends::atomic::Native, {counts}"
+    types = [
+        "stm_backends::global::GlobalLock",
+        f"stm_backends::tl2::Bounded<{native}>",
+        f"stm_backends::norec::Bounded<{native}>",
     ]
-    if len(artifacts) != 1 or artifacts[0]["executable"] != str(EXE.absolute()):
-        raise SystemExit("unexpected Cargo executable; use the default target directory and host target")
-    artifact = artifacts[0]
-    executable = Path(artifact["executable"])
+    if diagnostic:
+        types = [f"stm_bench::diagnostic::Measured<{ty}>" for ty in types]
+    else:
+        types += [
+            f"stm_backends::dctl::Bounded<{native}, false>",
+            f"stm_backends::dctl::Bounded<{native}, true>",
+            f"stm_backends::two_plsf::Bounded<{native}>",
+            f"stm_backends::multiverse::Bounded<{native}>",
+        ]
+    clocks = ("false",) if diagnostic else ("false", "true")
+    return {f"{EXECUTE}::<{ty}, {clock}>" for ty in types for clock in clocks}
+
+
+def check_paths(out, diagnostic):
+    nm = entries(runtime_text(out, "symbols.txt"), r"([0-9a-f]+) +([0-9a-f]+) +[tT] +")
+    lld = entries(runtime_text(out, "link.map"), r" *([0-9a-f]+) +[0-9a-f]+ +([0-9a-f]+) +[0-9]+ +")
+    if not nm or nm != lld:
+        raise SystemExit("missing or stale LLD map (check stm-bench link flags)")
+    # Standard paths must cover both clocks for every backend. Additional
+    # execute* entries (e.g. the extended suite) undergo the same ELF/map check.
+    if any(("stm_bench::diagnostic::Measured<" in name) != diagnostic for name in nm):
+        raise SystemExit("wrong build in execute symbols")
+    standard = {name for name in nm if name.startswith(EXECUTE + "::<")}
+    unexpected = standard ^ standard_paths(diagnostic)
+    if unexpected:
+        raise SystemExit(f"unexpected execute coverage: {sorted(unexpected)}")
+    # objdump may pick only one label for aliased functions.
+    labels = re.findall(r"^([0-9a-f]+) <.+>:$", runtime_text(out, "disassembly.txt"), re.M)
+    if {addr for addr, _ in nm.values()} - {int(label, 16) for label in labels}:
+        raise SystemExit("missing execute disassembly")
+
+
+def check_evidence(out, diagnostic):
+    binary = check_artifact(json.loads((out / "artifact.json").read_text()), diagnostic)
+    files = inventory(out)
+    if sha256(binary) != files["stm-bench"] or sha256(binary.with_suffix(".map")) != files["link.map"]:
+        raise SystemExit("binary or link map changed")
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"]).strip()
+    elf = (out / "stm-bench").read_bytes()
+    if not elf.startswith(b"\x7fELF") or b"revision=" + revision + b"\n" not in elf:
+        raise SystemExit("expected a release ELF built at the current Git revision")
+    tree = runtime_text(out, "tree.txt")
+    required = {"stm-bench", "stm", "stm-backends", "stm-spi", "stm-workloads"}
+    if required - set(re.findall(r"^(\S+) v\d", tree, re.M)):
+        raise SystemExit("incomplete runtime dependency tree")
+    expanded = (out / "expanded.rs").read_text()
+    modules = set(re.findall(r"\bpub mod (\w+)\s*\{", expanded))
+    if set(TRANSACTIONS) - modules or "fn run_inner" not in expanded or "METERED" not in expanded:
+        raise SystemExit("incomplete workload expansion")
+    check_paths(out, diagnostic)
+    return files
+
+
+def collect(out, diagnostic=False):
+    out.mkdir(parents=True)
+    features = ["--features", "diagnostic"] if diagnostic else []
+    target_dir = ["--target-dir", "target/diagnostic"] if diagnostic else []
+    artifact = build(diagnostic, features, target_dir)
+    source = check_artifact(artifact, diagnostic)
     (out / "artifact.json").write_text(json.dumps(artifact, indent=2))
     binary = out / "stm-bench"
-    shutil.copy2(executable, binary)
-    shutil.copyfile(executable.with_suffix(".map"), out / "link.map")
+    shutil.copy2(source, binary)
+    shutil.copyfile(source.with_suffix(".map"), out / "link.map")
     for name, cmd in [
         ("tree.txt", ["cargo", "+stable", "tree", "--locked", "-p", "stm-bench",
-                      "--edges", "normal,no-proc-macro", "--prefix", "none"]),
-        ("expanded.rs", ["cargo", "+stable", "expand", "--locked", "--release", "-p", "stm-workloads"]),
+                      "--edges", "normal,no-proc-macro", "--prefix", "none", *features]),
+        ("expanded.rs", ["cargo", "+stable", "expand", "--locked", "--release",
+                         "-p", "stm-workloads", *target_dir]),
         ("disassembly.txt", ["objdump", "-Cd", binary]),
         ("symbols.txt", ["nm", "-CS", "--size-sort", binary]),
     ]:
         with (out / name).open("wb") as f:
             subprocess.run(cmd, check=True, stdout=f)
-    for name in EVIDENCE[2:]:
-        text = (out / name).read_text()
-        if not text.strip():
-            raise SystemExit(f"empty {name}")
-        if name != "expanded.rs" and re.search(r"stm[-_](reference|ir|macros|compiler)\b", text):
-            raise SystemExit(f"unexpected dependency or symbol in {name}")
-    # Match each monomorphization by address and size in the ELF and LLD map.
-    symbols = (out / "symbols.txt").read_text()
-    link_map = (out / "link.map").read_text()
-    pattern = r"(stm_bench::measure::execute::<[^\n]+>)$"
-    nm = re.findall(r"^([0-9a-f]+) ([0-9a-f]+) [tT] " + pattern, symbols, re.M)
-    lld = re.findall(r"^ *([0-9a-f]+) +[0-9a-f]+ +([0-9a-f]+) +[0-9]+ +" + pattern, link_map, re.M)
-
-    def entries(rows):
-        return {(int(addr, 16), int(size, 16), name) for addr, size, name in rows}
-
-    if not nm or entries(nm) != entries(lld):
-        raise SystemExit("missing or stale LLD map (check stm-bench link flags)")
-    (out / "hashes.json").write_text(json.dumps(inventory(out), indent=2))
-    print("Review the evidence before approval.", sha256(binary))
+    files = check_evidence(out, diagnostic)
+    (out / "hashes.json").write_text(json.dumps(files, indent=2))
+    print("Review the evidence before approval.", files["stm-bench"])
 
 
-def approve(out, review):
-    files = inventory(out)
-    digest = sha256(EXE)
-    if files != json.loads((out / "hashes.json").read_text()) or digest != files["stm-bench"]:
-        raise SystemExit("evidence or binary changed")
+def approve(out, review, diagnostic=False):
+    files = check_evidence(out, diagnostic)
+    if files != json.loads((out / "hashes.json").read_text()):
+        raise SystemExit("evidence changed")
+    digest = files["stm-bench"]
+    if any(review.samefile(out / name) for name in [*EVIDENCE, "hashes.json"]):
+        raise SystemExit("review notes must be separate from collected evidence")
     notes = review.read_text().strip()
-    if not notes:
-        raise SystemExit("review notes required")
+    if not re.search(rf"(?<![0-9a-f]){digest}(?![0-9a-f])", notes, re.I) or notes.lower() == digest:
+        raise SystemExit("review notes and the reviewed ELF SHA-256 are required")
     result = dict(result="pass", binary_sha256=digest, evidence=str(out.resolve()),
                   hashes=files, review=notes)
-    path = EXE.with_name(f"stm-bench.{digest}.g05.json")
-    path.write_text(json.dumps(result, indent=2))
-    shutil.copyfile(path, out / "g05.json")
+    path = executable(diagnostic).with_name(f"stm-bench.{digest}.g05.json")
+    with (out / "g05.json").open("x") as f:
+        json.dump(result, f, indent=2)
+    # Publish a complete receipt next to this build, even for a repeated audit.
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        pending = Path(tmp) / path.name
+        shutil.copyfile(out / "g05.json", pending)
+        pending.replace(path)
     print(path)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
     for action in [collect, approve]:
-        command = commands.add_parser(action.__name__)
+        command = commands.add_parser(action.__name__, allow_abbrev=False)
         command.set_defaults(action=action)
         command.add_argument("out", type=Path)
+        command.add_argument("--diagnostic", action="store_true", help="use the separate diagnostic build")
         if action == approve:
             command.add_argument("review", type=Path)
-    options = vars(parser.parse_args())
-    options.pop("action")(**options)
+    options = vars(parser.parse_args(argv))
+    try:
+        options.pop("action")(**options)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f"G05: {error}") from error
+
+
+if __name__ == "__main__":
+    main()

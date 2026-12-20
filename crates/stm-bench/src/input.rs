@@ -89,6 +89,14 @@ pub enum Mode {
 }
 
 impl Mode {
+    pub fn check_build(self) -> Result<()> {
+        ensure!(
+            (self == Self::Diagnostic) == cfg!(feature = "diagnostic"),
+            "mode {self:?} incompatible with this build"
+        );
+        Ok(())
+    }
+
     pub fn workers(self, available: usize) -> Result<Vec<usize>> {
         let p = available.min(32);
         ensure!(p > 0, "no measurement cores");
@@ -164,6 +172,14 @@ impl Config {
         );
         for backend in &self.backends {
             lookup(backend)?;
+            ensure!(
+                self.modes[0] != Mode::Diagnostic
+                    || matches!(
+                        backend.as_str(),
+                        "global-try" | "tl2-bounded" | "norec-bounded"
+                    ),
+                "unsupported diagnostic backend"
+            );
         }
         for (reads, writes) in [
             (bank::read8::READ_BOUND, bank::read8::WRITE_BOUND),
@@ -295,6 +311,24 @@ pub enum Operation {
     Read8([usize; 8]),
     Increment(usize),
     Transfer(usize, usize, u32),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kind {
+    Read8,
+    Increment,
+    Transfer,
+}
+
+impl Operation {
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::Read8(_) => Kind::Read8,
+            Self::Increment(_) => Kind::Increment,
+            Self::Transfer(..) => Kind::Transfer,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]

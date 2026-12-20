@@ -1,5 +1,5 @@
 //! Exercise the real CLI, including failure exit codes and preserved raw data.
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", not(feature = "diagnostic")))]
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -583,7 +583,7 @@ fn preflight_replays_one_plan_and_checks_physical_jsonl_order_across_limits() {
         "[\"throughput\", \"latency\", \"diagnostic\"]",
     );
     fs::write(dir.join("test.toml"), &cfg).unwrap();
-    for mode in ["throughput", "latency", "diagnostic"] {
+    for mode in ["throughput", "latency"] {
         invoke(
             &dir,
             &[
@@ -604,7 +604,7 @@ fn preflight_replays_one_plan_and_checks_physical_jsonl_order_across_limits() {
     let bytes = fs::read(&path).unwrap();
     let mut plan: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(plan["mode"], "throughput");
-    assert_eq!(plan["schema_version"], 2);
+    assert_eq!(plan["schema_version"], 3);
     assert_eq!(plan["source_sha256"], digest(&cfg));
     assert_eq!(
         plan["build"]["binary_sha256"],
@@ -762,7 +762,7 @@ fn planned_execution_rechecks_adjacent_receipt_but_archive_readers_do_not() {
     );
     // A synthetic receipt stays isolated from every actual build.
     let mut fake = json!({
-        "binary_sha256": sha, "result": "pass", "review": "test only", "evidence": "test only",
+        "binary_sha256": sha, "result": "pass", "review": format!("test only {}", sha.to_ascii_uppercase()), "evidence": "test only",
         "hashes": {
             "stm-bench": sha, "artifact.json": sha, "expanded.rs": sha, "link.map": sha,
             "tree.txt": sha, "disassembly.txt": sha, "symbols.txt": sha
@@ -773,9 +773,17 @@ fn planned_execution_rechecks_adjacent_receipt_but_archive_readers_do_not() {
     run(&["plan", "--config", "test.toml", "--out", "plan"], true);
     run(&["run", "--plan", "plan", "--out", "test"], true);
     let reject = ["run", "--plan", "plan", "--out", "rejected"];
-    fake["review"] = json!("replaced");
-    fs::write(&receipt, fake.to_string()).unwrap();
-    run(&reject, false);
+    for replacement in [
+        format!("replaced {sha}"),
+        format!("malformed 0{sha}"),
+        format!("malformed {sha}a"),
+        sha.clone(),
+        "missing digest".to_string(),
+    ] {
+        fake["review"] = json!(replacement);
+        fs::write(&receipt, fake.to_string()).unwrap();
+        run(&reject, false);
+    }
     fs::remove_file(&receipt).unwrap();
     run(&reject, false);
     fs::write(&receipt, b"{").unwrap();

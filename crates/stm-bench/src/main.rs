@@ -1,6 +1,8 @@
 //! Host-side benchmark runner, result validation, and aggregation.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "diagnostic")]
+mod diagnostic;
 mod input;
 mod measure;
 mod metadata;
@@ -56,10 +58,6 @@ fn prepare(args: &[String], plan_only: bool) -> Result<()> {
             "--plan supplies all run parameters"
         );
         let (source, mut manifest) = read_manifest(Path::new(plan))?;
-        ensure!(
-            manifest.mode == Mode::Throughput,
-            "only throughput execution is supported"
-        );
         manifest.refresh_for_run()?;
         (source, manifest)
     } else {
@@ -75,10 +73,6 @@ fn prepare(args: &[String], plan_only: bool) -> Result<()> {
             None if config.modes.len() == 1 => config.modes[0],
             None => bail!("choose --mode"),
         };
-        ensure!(
-            plan_only || mode == Mode::Throughput,
-            "only throughput execution is supported"
-        );
         let placement = match (
             options.remove("--control-cpu"),
             options.remove("--worker-cpus"),
@@ -116,7 +110,11 @@ fn prepare(args: &[String], plan_only: bool) -> Result<()> {
     if plan_only {
         return Ok(());
     }
-    run(out, &manifest)
+    let result = run(out, &manifest);
+    if let Err(error) = &result {
+        fs::write(out.join("failure.txt"), format!("{error:#}\n"))?;
+    }
+    result
 }
 
 fn run(out: &Path, manifest: &Manifest) -> Result<()> {
@@ -124,6 +122,7 @@ fn run(out: &Path, manifest: &Manifest) -> Result<()> {
     fs::create_dir(out.join("inputs"))?;
     fs::create_dir(out.join("workers"))?;
     let mut rows = fs::File::create_new(out.join("runs.jsonl"))?;
+    let mut started = fs::File::create_new(out.join("started.txt"))?;
     let mut count = 0;
     let mut failures = 0;
     for group in cfg.groups() {
@@ -163,6 +162,8 @@ fn run(out: &Path, manifest: &Manifest) -> Result<()> {
                     manifest.schedule.rows.get(count) == Some(&trial.id()),
                     "run order differs from plan"
                 );
+                // Append before warmup. An unmatched ID identifies the interrupted row.
+                writeln!(started, "{}", trial.id())?;
                 let measure = || (trial.backend.measure)(&trial, policy);
                 let warm = measure()?;
                 if let Err(error) = trial.check(&warm) {
@@ -182,8 +183,9 @@ fn run(out: &Path, manifest: &Manifest) -> Result<()> {
                 let bytes = serde_json::to_vec(&data)?;
                 let row = trial.row(&data, result.is_ok(), digest(&bytes));
                 fs::write(out.join(format!("workers/{}.json", row.run_id)), bytes)?;
-                rows.write_all(&serde_json::to_vec(&row)?)?;
-                rows.write_all(b"\n")?;
+                let mut line = serde_json::to_vec(&row)?;
+                line.push(b'\n');
+                rows.write_all(&line)?;
                 count += 1;
             }
         }
@@ -212,7 +214,6 @@ fn inspect(out: &Path, cmd: &str) -> Result<()> {
         println!("verified {} planned rows", m.schedule.rows.len());
         return Ok(());
     }
-    ensure!(m.mode == Mode::Throughput, "unsupported execution mode");
     let summarize = cmd == "summarize";
     let cfg = &m.config;
     let mut actual = Vec::new();

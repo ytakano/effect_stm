@@ -1,6 +1,8 @@
 //! Only the worker loop between the gate and its finish timestamp is timed.
+#[cfg(feature = "diagnostic")]
+use crate::diagnostic::{self, Measured};
 use crate::{
-    input::{Group, N, Operation, R, STRIDE, W, Workload},
+    input::{Group, Kind, Mode, N, Operation, R, STRIDE, Stream, W, Workload},
     placement::{Environment, pin},
     verify::Trial,
 };
@@ -13,16 +15,21 @@ use std::{
     time::Instant,
 };
 use stm::{Backend, ConflictReason, Error, Policy, Report};
-use stm_backends::{Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf};
+#[cfg(any(test, not(feature = "diagnostic")))]
+use stm_backends::{Dcotl, Dctl, Multiverse, TwoPlsf};
+use stm_backends::{GlobalLock, Norec, Tl2};
+#[cfg(feature = "diagnostic")]
+use stm_backends::{NorecWithCounters, Tl2WithCounters};
 use stm_workloads::bank;
 
 type Offsets = fn(usize) -> Option<(usize, Option<usize>)>;
-type Conflicts = fn(Workload) -> &'static [ConflictReason];
+type Conflicts = fn(Workload) -> &'static [Reason];
 pub struct Registration {
+    pub measured_id: &'static str,
     pub id: &'static str,
     pub config: &'static str,
     pub terminal_conflicts: Conflicts,
-    pub update_only_conflicts: &'static [ConflictReason],
+    pub update_only_conflicts: &'static [Reason],
     offsets: Offsets,
     pub measure: fn(&Trial<'_>, Policy) -> Result<Measurement>,
 }
@@ -31,21 +38,38 @@ fn registration<B: Backend>(
     offsets: Offsets,
     config: &'static str,
     terminal_conflicts: Conflicts,
-    update_only_conflicts: &'static [ConflictReason],
+    update_only_conflicts: &'static [Reason],
 ) -> Registration {
     Registration {
         id: B::ID,
+        measured_id: B::ID,
         config,
         terminal_conflicts,
         update_only_conflicts,
         offsets,
-        measure: measure::<B>,
+        #[cfg(not(feature = "diagnostic"))]
+        measure: |trial, policy| match trial.manifest.mode {
+            Mode::Throughput => measure::<B, false>(trial, policy),
+            Mode::Latency => measure::<B, true>(trial, policy),
+            Mode::Diagnostic => anyhow::bail!("diagnostic requires separate build"),
+        },
+        #[cfg(feature = "diagnostic")]
+        measure: |_, _| anyhow::bail!("diagnostics unavailable"),
+    }
+}
+
+#[cfg(feature = "diagnostic")]
+impl Registration {
+    fn diagnostic<B: Backend>(mut self) -> Self {
+        self.measured_id = B::ID;
+        self.measure = measure::<Measured<B>, false>;
+        self
     }
 }
 
 pub fn lookup(id: &str) -> Result<Registration> {
-    use ConflictReason::*;
-    [
+    use Reason::*;
+    let entry = [
         registration::<GlobalLock>(
             GlobalLock::cell_offsets::<N>,
             "1 strong begin CAS, no revalidation",
@@ -70,6 +94,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
             },
             &[WriteLock, ClockReservation, Validation],
         ),
+        #[cfg(any(test, not(feature = "diagnostic")))]
         registration::<Dctl>(
             Dctl::cell_offsets::<N>,
             concat!(
@@ -84,6 +109,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
             },
             &[WriteLock],
         ),
+        #[cfg(any(test, not(feature = "diagnostic")))]
         registration::<Dcotl>(
             Dcotl::cell_offsets::<N>,
             concat!(
@@ -99,6 +125,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
             },
             &[WriteLock, Validation],
         ),
+        #[cfg(any(test, not(feature = "diagnostic")))]
         registration::<TwoPlsf>(
             TwoPlsf::cell_offsets::<N>,
             concat!(
@@ -113,6 +140,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
             },
             &[WriteLock],
         ),
+        #[cfg(any(test, not(feature = "diagnostic")))]
         registration::<Multiverse>(
             Multiverse::cell_offsets::<N>,
             concat!(
@@ -148,7 +176,15 @@ pub fn lookup(id: &str) -> Result<Registration> {
     ]
     .into_iter()
     .find(|r| r.id == id)
-    .context("unregistered backend")
+    .context("unregistered backend")?;
+    #[cfg(feature = "diagnostic")]
+    let entry = match id {
+        GlobalLock::ID => entry.diagnostic::<GlobalLock>(),
+        Tl2::ID => entry.diagnostic::<Tl2WithCounters>(),
+        Norec::ID => entry.diagnostic::<NorecWithCounters>(),
+        _ => entry,
+    };
+    Ok(entry)
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -159,6 +195,11 @@ pub struct Layout {
 }
 
 impl Registration {
+    pub fn permits(&self, workload: Workload, op: Operation, reason: Reason) -> bool {
+        (self.terminal_conflicts)(workload).contains(&reason)
+            && (!matches!(op, Operation::Read8(_)) || !self.update_only_conflicts.contains(&reason))
+    }
+
     pub fn layout(&self, group: Group, base: usize, line: usize) -> Result<Layout> {
         ensure!(
             base > 0 && base.is_multiple_of(4) && line.is_power_of_two() && line >= 4,
@@ -189,18 +230,139 @@ impl Registration {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reason {
+    Begin,
+    Read,
+    WriteLock,
+    ClockReservation,
+    Validation,
+}
+
+impl From<ConflictReason> for Reason {
+    fn from(value: ConflictReason) -> Self {
+        match value {
+            ConflictReason::Begin => Self::Begin,
+            ConflictReason::Read => Self::Read,
+            ConflictReason::WriteLock => Self::WriteLock,
+            ConflictReason::ClockReservation => Self::ClockReservation,
+            ConflictReason::Validation => Self::Validation,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum Terminal {
+    Committed,
+    RetryLimit(Reason),
+    Failed(String),
+}
+
+const CLOCK_SAMPLES: u64 = 4096;
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Clock {
+    samples: u64,
+    min_positive_delta_ns: u64,
+    read_batch_ns: u64,
+}
+
+fn nanos(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl Clock {
+    fn calibrate() -> Result<Self> {
+        let mut min = u64::MAX;
+        let mut prev = Instant::now();
+        for _ in 0..CLOCK_SAMPLES {
+            let next = Instant::now();
+            let delta = nanos(next.duration_since(prev));
+            if delta > 0 {
+                min = min.min(delta);
+            }
+            prev = next;
+        }
+        let start = Instant::now();
+        for _ in 0..CLOCK_SAMPLES {
+            std::hint::black_box(Instant::now());
+        }
+        let clock = Self {
+            samples: CLOCK_SAMPLES,
+            min_positive_delta_ns: min,
+            read_batch_ns: nanos(start.elapsed()),
+        };
+        clock.check()?;
+        Ok(clock)
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.samples == CLOCK_SAMPLES
+                && (1..u64::MAX).contains(&self.min_positive_delta_ns)
+                && (1..u64::MAX).contains(&self.read_batch_ns),
+            "invalid clock calibration"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Latency {
+    pub ns: Vec<u64>,
+    pub frequency: BTreeMap<u64, u64>,
+    clock: Clock,
+}
+
+impl Latency {
+    fn new(count: usize) -> Result<Self> {
+        Ok(Self {
+            ns: vec![0; count],
+            frequency: BTreeMap::new(),
+            clock: Clock::calibrate()?,
+        })
+    }
+
+    fn histogram(&self) -> BTreeMap<u64, u64> {
+        let mut histogram = BTreeMap::new();
+        for &sample in &self.ns {
+            *histogram.entry(sample).or_default() += 1;
+        }
+        histogram
+    }
+
+    pub fn check(&self, n: usize, elapsed: u64) -> Result<()> {
+        self.clock.check()?;
+        ensure!(
+            self.ns.len() == n
+                && self.ns.iter().map(|&v| u128::from(v)).sum::<u128>() <= u128::from(elapsed)
+                && self.histogram() == self.frequency,
+            "invalid latency samples"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(Default))]
 #[serde(deny_unknown_fields)]
 pub struct Worker {
     pub worker: usize,
     pub cpu: usize,
+    pub operations: Vec<Kind>,
+    pub terminal: Vec<Terminal>,
+    pub nonfinal_conflicts: Vec<u32>,
+    pub latency: Option<Latency>,
+    #[cfg(feature = "diagnostic")]
+    pub diagnostic: diagnostic::Summary,
     pub successes: Vec<u64>,
     pub values: Vec<Option<u32>>,
     pub attempts: Vec<u32>,
     pub conflicts: Vec<u32>,
     pub errors: BTreeMap<String, u64>,
-    pub last_conflicts: BTreeMap<String, u64>,
+    pub last_conflicts: BTreeMap<Reason, u64>,
     pub commits: u64,
     pub retry_limit: u64,
     pub longest_retry_limit_streak: u64,
@@ -209,12 +371,20 @@ pub struct Worker {
 struct Output {
     cpu: usize,
     reports: Vec<Report<u32>>,
+    operations: Vec<Kind>,
+    latency: Option<Latency>,
+    #[cfg(feature = "diagnostic")]
+    diagnostic: diagnostic::Summary,
     successes: Vec<u64>,
 }
 
 impl Output {
-    fn new(cpu: usize, count: usize) -> Self {
-        Self {
+    fn new<const LATENCY: bool>(cpu: usize, count: usize) -> Result<Self> {
+        Ok(Self {
+            operations: vec![Kind::Read8; count],
+            latency: LATENCY.then(|| Latency::new(count)).transpose()?,
+            #[cfg(feature = "diagnostic")]
+            diagnostic: diagnostic::Summary::new(count),
             cpu,
             reports: (0..count)
                 .map(|_| Report {
@@ -224,11 +394,20 @@ impl Output {
                 })
                 .collect(),
             successes: vec![0; count.div_ceil(64)],
-        }
+        })
     }
 
-    fn stats(self, worker: usize) -> Worker {
+    fn stats(mut self, worker: usize) -> Worker {
+        if let Some(latency) = &mut self.latency {
+            latency.frequency = latency.histogram();
+        }
         let mut stats = Worker {
+            operations: self.operations,
+            latency: self.latency,
+            #[cfg(feature = "diagnostic")]
+            diagnostic: self.diagnostic,
+            terminal: Vec::with_capacity(self.reports.len()),
+            nonfinal_conflicts: Vec::with_capacity(self.reports.len()),
             worker,
             cpu: self.cpu,
             successes: self.successes,
@@ -246,18 +425,24 @@ impl Output {
             stats.attempts.push(report.attempts);
             stats.conflicts.push(report.conflicts);
             stats.values.push(report.result.ok());
+            stats
+                .nonfinal_conflicts
+                .push(report.attempts.saturating_sub(1));
             match report.result {
                 Ok(_) => {
+                    stats.terminal.push(Terminal::Committed);
                     stats.commits += 1;
                     streak = 0;
                 }
                 Err(Error::RetryLimit { last }) => {
+                    stats.terminal.push(Terminal::RetryLimit(last.into()));
                     stats.retry_limit += 1;
                     streak += 1;
                     stats.longest_retry_limit_streak = stats.longest_retry_limit_streak.max(streak);
-                    *stats.last_conflicts.entry(format!("{last:?}")).or_default() += 1;
+                    *stats.last_conflicts.entry(last.into()).or_default() += 1;
                 }
                 Err(error) => {
+                    stats.terminal.push(Terminal::Failed(format!("{error:?}")));
                     streak = 0;
                     *stats.errors.entry(format!("{error:?}")).or_default() += 1;
                 }
@@ -270,6 +455,8 @@ impl Output {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Measurement {
+    pub mode: Mode,
+    pub measured_id: String,
     pub backend: String,
     pub run_id: String,
     pub input_hash: String,
@@ -296,40 +483,82 @@ impl Measurement {
     }
 }
 
+// Handles borrow the same live store as bind. Do the slot and region
+// checks before signalling readiness, including all eight read handles.
+enum Prepared<'a, B: Backend> {
+    Increment(bank::TVar<'a, B, N>),
+    Transfer(bank::TVar<'a, B, N>, bank::TVar<'a, B, N>, u32),
+    Read8([bank::TVar<'a, B, N>; 8]),
+}
+
+impl<'a, B: Backend> Prepared<'a, B> {
+    fn new(db: &'a bank::Stm<B, N>, op: Operation) -> Result<Self> {
+        let cell = |slot| {
+            db.tvar(slot)
+                .map_err(|e| anyhow::anyhow!("slot {slot}: {e:?}"))
+        };
+        Ok(match op {
+            Operation::Increment(slot) => Self::Increment(cell(slot)?),
+            Operation::Transfer(from, to, n) => Self::Transfer(cell(from)?, cell(to)?, n),
+            Operation::Read8([a, b, c, d, e, f, g, h]) => Self::Read8([
+                cell(a)?,
+                cell(b)?,
+                cell(c)?,
+                cell(d)?,
+                cell(e)?,
+                cell(f)?,
+                cell(g)?,
+                cell(h)?,
+            ]),
+        })
+    }
+}
+
 // Keep a named monomorphized entry for release disassembly. Each arm binds
 // the fixed request once. No lookup, allocation, or random generation here.
 #[inline(never)]
-fn execute<B: Backend>(
-    db: &bank::Stm<B, N>,
-    cx: &mut bank::Context<B, R, W>,
+fn execute<'a, B: Backend, const LATENCY: bool>(
+    db: &'a bank::Stm<B, N>,
+    #[cfg(not(feature = "diagnostic"))] cx: &mut bank::Context<B, R, W>,
+    #[cfg(feature = "diagnostic")] contexts: &mut [bank::Context<B, R, W>],
     policy: Policy,
-    requests: &[Operation],
+    requests: &mut std::vec::IntoIter<Prepared<'a, B>>,
     out: &mut Output,
 ) {
-    let cell = |slot| db.tvar(slot).expect("validated input");
-    for (i, &request) in requests.iter().enumerate() {
+    for (i, request) in requests.enumerate() {
+        #[cfg(feature = "diagnostic")]
+        let cx = &mut contexts[out.operations[i] as usize];
+        macro_rules! run {
+            ($call:expr) => {{
+                let start = LATENCY.then(Instant::now);
+                let report = $call.expect("same store").run(cx, policy);
+                if let Some(t0) = start {
+                    let ns = nanos(t0.elapsed());
+                    out.latency.as_mut().expect("latency buffer").ns[i] = ns;
+                }
+                report
+            }};
+        }
         let report = match request {
-            Operation::Increment(slot) => bank::increment::bind(db, cell(slot))
-                .expect("same store")
-                .run(cx, policy),
-            Operation::Transfer(from, to, amount) => {
-                bank::transfer::bind(db, cell(from), cell(to), amount)
-                    .expect("same store")
-                    .run(cx, policy)
+            Prepared::Increment(var) => run!(bank::increment::bind(db, var)),
+            Prepared::Transfer(from, to, amount) => {
+                run!(bank::transfer::bind(db, from, to, amount))
             }
-            Operation::Read8(slots) => {
-                let [a, b, c, d, e, f, g, h] = slots.map(cell);
-                bank::read8::bind(db, a, b, c, d, e, f, g, h)
-                    .expect("same store")
-                    .run(cx, policy)
+            Prepared::Read8([a, b, c, d, e, f, g, h]) => {
+                run!(bank::read8::bind(db, a, b, c, d, e, f, g, h))
             }
         };
+        #[cfg(feature = "diagnostic")]
+        out.diagnostic.record(i);
         out.successes[i / 64] |= u64::from(report.result.is_ok()) << (i % 64);
         out.reports[i] = report;
     }
 }
 
-fn measure<B: Backend>(trial: &Trial<'_>, policy: Policy) -> Result<Measurement> {
+fn measure<B: Backend, const LATENCY: bool>(
+    trial: &Trial<'_>,
+    policy: Policy,
+) -> Result<Measurement> {
     let input = trial.input;
     let env = &trial.manifest.environment;
     env.pin_control()?;
@@ -340,69 +569,208 @@ fn measure<B: Backend>(trial: &Trial<'_>, policy: Policy) -> Result<Measurement>
         trial
             .backend
             .layout(trial.group, std::ptr::from_ref(&db).addr(), env.line_bytes)?;
-    let gate = RwLock::new(false);
-    let (elapsed_ns, outputs) = thread::scope(|scope| -> Result<_> {
-        let mut start = gate.write().unwrap();
-        let (tx, ready) = mpsc::channel();
-        let mut threads = Vec::new();
-        for stream in &input.streams {
-            let tx = tx.clone();
-            let db = &db;
-            let gate = &gate;
-            let cpu = env.cpus[stream.worker].id;
-            threads.push(
-                thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
-                    let cpu = pin(cpu)?;
-                    let mut cx = bank::Context::<B, R, W>::new();
-                    let mut output = Output::new(cpu, stream.requests.len());
-                    tx.send(())?;
-                    drop(tx);
-                    if !*gate.read().unwrap() {
-                        anyhow::bail!("start cancelled");
-                    }
-                    execute(db, &mut cx, policy, &stream.requests, &mut output);
-                    Ok((Instant::now(), output))
-                })?,
-            );
-        }
-        drop(tx);
-        let all_ready = ready.into_iter().count() == threads.len();
-        let mut outputs = Vec::with_capacity(threads.len());
-        *start = all_ready;
-        let t0 = Instant::now();
-        drop(start);
-        let mut last = t0;
-        for handle in threads {
-            let (done, output) = handle
-                .join()
-                .map_err(|_| anyhow::anyhow!("worker panicked"))??;
-            last = last.max(done);
-            outputs.push(output);
-        }
-        Ok((u64::try_from(last.duration_since(t0).as_nanos())?, outputs))
-    })?;
+    let (elapsed_ns, workers) = run_workers::<B, LATENCY>(
+        &db,
+        policy,
+        &input.streams,
+        env.cpus.iter().map(|cpu| cpu.id),
+    )?;
     Ok(Measurement {
         // Record the type that actually ran, independently of the
         // requested registration, after the last worker has finished.
-        backend: B::ID.to_owned(),
+        backend: trial.backend.id.to_owned(),
+        measured_id: B::ID.to_owned(),
+        mode: trial.manifest.mode,
         run_id: trial.id(),
         input_hash: trial.input_hash.to_owned(),
         build_id: trial.manifest.build_id.clone(),
         environment_id: trial.manifest.environment_id.clone(),
         elapsed_ns,
         layout,
-        workers: outputs
-            .into_iter()
-            .enumerate()
-            .map(|(i, out)| out.stats(i))
-            .collect(),
+        workers,
         final_cells: db.into_values().into(),
     })
 }
 
+fn run_workers<B: Backend, const LATENCY: bool>(
+    db: &bank::Stm<B, N>,
+    policy: Policy,
+    streams: &[Stream],
+    cpus: impl Iterator<Item = usize>,
+) -> Result<(u64, Vec<Worker>)> {
+    let gate = RwLock::new(false);
+    let (elapsed_ns, outputs) = thread::scope(|scope| -> Result<_> {
+        let mut start = gate.write().unwrap();
+        let (tx, ready) = mpsc::channel();
+        let mut threads = Vec::with_capacity(streams.len());
+        let mut errors = vec![];
+        for (stream, cpu) in streams.iter().zip(cpus) {
+            let tx = tx.clone();
+            let gate = &gate;
+            let worker = stream.worker;
+            let spawned = thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
+                let cpu = pin(cpu)?;
+                #[cfg(not(feature = "diagnostic"))]
+                let mut cx = bank::Context::<B, R, W>::new();
+                #[cfg(feature = "diagnostic")]
+                let mut cx = diagnostic::KINDS.map(|_| bank::Context::<B, R, W>::new());
+                let mut output = Output::new::<LATENCY>(cpu, stream.requests.len())?;
+                let mut prepared = Vec::with_capacity(stream.requests.len());
+                for (i, &op) in stream.requests.iter().enumerate() {
+                    prepared.push(Prepared::new(db, op).with_context(|| format!("request {i}"))?);
+                    output.operations[i] = op.kind();
+                }
+                let mut requests = prepared.into_iter();
+                tx.send(())?;
+                drop(tx);
+                if !*gate.read().unwrap() {
+                    return Ok(None);
+                }
+                execute::<B, LATENCY>(db, &mut cx, policy, &mut requests, &mut output);
+                let done = Instant::now();
+                // Retain even exhausted iterators until the last worker is done.
+                // Deallocating the backing vector can involve the OS.
+                #[cfg(not(feature = "diagnostic"))]
+                let cx = ();
+                Ok(Some((done, output, cx, requests)))
+            });
+            match spawned {
+                Ok(handle) => threads.push((worker, handle)),
+                Err(error) => {
+                    errors.push(format!("worker {worker} spawn: {error}"));
+                    break;
+                }
+            }
+        }
+        drop(tx);
+        let all_ready = ready.into_iter().count() == streams.len();
+        let mut outputs = Vec::with_capacity(threads.len());
+        *start = all_ready;
+        let t0 = Instant::now();
+        drop(start);
+        let mut last = t0;
+        for (worker, handle) in threads {
+            match handle.join() {
+                Ok(Ok(Some((done, output, cx, requests)))) => {
+                    last = last.max(done);
+                    outputs.push((output, cx, requests));
+                }
+                Ok(Ok(None)) => (),
+                Ok(Err(error)) => errors.push(format!("worker {worker}: {error:#}")),
+                Err(panic) => {
+                    let message = panic
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                        .unwrap_or("unknown panic");
+                    errors.push(format!("worker {worker} panicked: {message}"));
+                }
+            }
+        }
+        ensure!(errors.is_empty(), "{}", errors.join(", "));
+        ensure!(
+            all_ready && outputs.len() == streams.len(),
+            "start cancelled"
+        );
+        Ok((u64::try_from(last.duration_since(t0).as_nanos())?, outputs))
+    })?;
+    let workers = outputs
+        .into_iter()
+        .enumerate()
+        .map(|(i, (out, cx, requests))| {
+            drop(requests);
+            #[cfg(feature = "diagnostic")]
+            let out = {
+                let (mut out, mut cx) = (out, cx);
+                out.diagnostic.finish(
+                    &out.operations,
+                    cx.iter_mut()
+                        .map(|context| (context.take_counters(), context.take_counters())),
+                )?;
+                out
+            };
+            #[cfg(not(feature = "diagnostic"))]
+            let () = cx;
+            Ok(out.stats(i))
+        })
+        .collect::<Result<_>>()?;
+    Ok((elapsed_ns, workers))
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn failed_preparations_cancel_ready_workers_and_report_all_causes() {
+    let db = bank::Stm::<GlobalLock, N>::new([0; N]);
+    let streams = [
+        Stream {
+            worker: 0,
+            requests: vec![Operation::Increment(0)],
+        },
+        Stream {
+            worker: 1,
+            requests: vec![Operation::Increment(0), Operation::Transfer(0, N, 1)],
+        },
+        Stream {
+            worker: 2,
+            requests: vec![Operation::Read8([0, 1, 2, 3, 4, 5, 6, N + 1])],
+        },
+    ];
+    let cpu = rustix::thread::sched_getcpu();
+    let err = run_workers::<_, false>(
+        &db,
+        Policy::max_attempts(1).unwrap(),
+        &streams,
+        std::iter::repeat(cpu),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("worker 1: request 1: slot 1024: OutOfBounds"),
+        "{err}"
+    );
+    assert!(
+        err.contains("worker 2: request 0: slot 1025: OutOfBounds"),
+        "{err}"
+    );
+    assert!(!err.contains("cancelled"));
+    assert_eq!(db.into_values(), [0; N]);
+}
+
+#[test]
+fn retry_reasons_preserve_the_saved_json_and_histogram() {
+    use ConflictReason::*;
+    let mut output = Output::new::<false>(0, 5).unwrap();
+    for (i, last) in [Begin, Read, WriteLock, ClockReservation, Validation]
+        .into_iter()
+        .enumerate()
+    {
+        output.reports[i] = Report {
+            result: Err(Error::RetryLimit { last }),
+            attempts: 2,
+            conflicts: 2,
+        };
+    }
+    let worker = output.stats(0);
+    let json = serde_json::to_value(&worker).unwrap();
+    for (i, reason) in [
+        "Begin",
+        "Read",
+        "WriteLock",
+        "ClockReservation",
+        "Validation",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(json["terminal"][i]["RetryLimit"], *reason);
+        assert_eq!(json["last_conflicts"][reason], 1);
+    }
+    assert_eq!(serde_json::from_value::<Worker>(json).unwrap(), worker);
+}
+
 #[test]
 fn pool_failures_are_distinct_terminal_reasons() {
-    let mut output = Output::new(0, 3);
+    let mut output = Output::new::<false>(0, 3).unwrap();
     for (index, error) in [
         Error::InvalidRef,
         Error::GenerationExhausted,

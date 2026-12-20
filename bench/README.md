@@ -25,10 +25,12 @@
 ```sh
 set -eu
 cargo +stable build --locked --release -p stm-bench
-bin=target/release/stm-bench
+cargo +stable build --locked --release -p stm-bench --features diagnostic --target-dir target/diagnostic
 stamp="$(date +%Y%m%d-%H%M%S)-$$"
 for mode in throughput latency diagnostic
 do
+  bin=target/release/stm-bench
+  if [ "$mode" = diagnostic ]; then bin=target/diagnostic/release/stm-bench; fi
   plan="results/plan-$mode-$stamp"
   "$bin" plan --config bench/full.toml --mode "$mode" --out "$plan" \
     --control-cpu "${CONTROL:?}" --worker-cpus "${WORKERS:?}"
@@ -49,7 +51,7 @@ done
   予定表作成時は入力を1組ずつ破棄する。`schedule.estimated_bytes` は入力の実バイト数に固定1 MiB、1行256 KiB、
   各要求に処理率256・遅延384・診断512バイトを足した保存量の目安。G05 証跡とファイルシステムの管理領域は別に確保し、実行前に空き容量と比較する。
 - `verify-plan` は同じバイナリで保存済みの設定から入力と実行予定を再生成する。実行時は `run --plan DIR --out NEW` で再検査し、
-  CPU 配置と環境も確認する。周波数の標本は取り直す。本測定設定は予定表を経由する。現段階で実行できるモードは `throughput`。
+  CPU 配置と環境も確認する。周波数の標本は取り直す。本測定設定は予定表を経由する。通常ビルドは `throughput` と `latency`、診断ビルドは `diagnostic` 専用とする。
   配置や設定の取り違え、予定表の変更を検出したら元の出力を残し、新しいディレクトリに予定表を作り直す。
 
 通常起動時に予定表からの実行を確認するには、次のように短縮設定を使う。
@@ -57,6 +59,7 @@ done
 余りがあれば、その中で番号が最小の論理 CPU を制御用に割り当てる。
 
 ```sh
+bin=target/release/stm-bench
 plan="results/plan-smoke-$stamp"
 out="results/replayed-smoke-$stamp"
 "$bin" plan --config bench/smoke.toml --out "$plan"
@@ -69,7 +72,7 @@ out="results/replayed-smoke-$stamp"
 ## 方式ごとの計測条件
 
 NOrec は読取ごとに再検証1回、更新時に再検証1回と強い CAS 2回を上限とする。
-どの方式も通常型で実行し、診断用の型は計測に使用しない。
+処理率・遅延は全7方式の通常型を使う。診断の対象は Global Lock、TL2、NOrec。
 
 [DCTL](../crates/stm-backends/README.md#dctl) は `dctl-bounded`、
 [DCOTL](../crates/stm-backends/README.md#dcotl) は `dcotl-bounded` で選択する。
@@ -101,6 +104,8 @@ Linux で、ルートから実行する。Stable Rust の標準 release プロ�
 G05 の収集には Python 3.11 以上、cargo-expand、LLD 形式のリンクマップ、
 Rust 名を復元できる GNU nm と objdump を使う。
 別の Cargo 設定でプロファイルやリンカーを上書きしない。
+`CARGO_TARGET_DIR`、`CARGO_BUILD_TARGET` などの出力先・対象や `CARGO_PROFILE_RELEASE_*` の上書きを外す。
+収集と承認には同じ HEAD、ELF、リンクマップが必要。G05 ツールの試験は `python3 -B -m unittest bench.test_g05`。
 `build.rs` は Git の HEAD、rustc -vV、ターゲット、CPU 機能と rustflags、
 最適化レベル、LTO と codegen-units の環境指定または標準値を記録する。
 
@@ -108,13 +113,17 @@ Rust 名を復元できる GNU nm と objdump を使う。
 set -eu
 stamp="$(date +%Y%m%d-%H%M%S)-$$"
 audit="results/g05-$stamp"
+diag="results/g05-diagnostic-$stamp"
 python3 bench/g05.py collect "$audit"
+python3 bench/g05.py collect "$diag" --diagnostic
+sha256sum "$audit/stm-bench" "$diag/stm-bench"
 rg 'measure::execute|bank::.*Call|AttemptState|::(begin|read|write|commit)' "$audit/symbols.txt"
 rg 'METERED|run_inner|charge|Attempt::|const K' "$audit/expanded.rs"
 ```
 
 `collect` は `cargo +stable build --locked --release -p stm-bench` の出力を JSON で受け取る。
-Cargo が今回示した実行ファイルが `target/release/stm-bench` と異なれば収集を中止する。
+診断用は `--features diagnostic --target-dir target/diagnostic` を加え、ELF とマップの場所は `target/diagnostic/release/` となる。
+通常ビルドでは Cargo が今回示した実行ファイルが `target/release/stm-bench` と異なれば収集を中止する。
 一致した場合は `artifact.json`、実行ファイルと
 同じリンクで出力した `target/release/stm-bench.map` を保存する。
 `execute` の各単相化について ELF とマップのアドレスとサイズを照合する。
@@ -122,7 +131,8 @@ Cargo が今回示した実行ファイルが `target/release/stm-bench` と異�
 `touch crates/stm-bench/src/main.rs` で再リンクを促し、新しい保存先で収集し直す。
 
 判定者は次の点を確認し、対象のシンボル名、アドレス範囲、分岐先と根拠を
-`$audit/review.md` に書く。重大な疑義があれば承認せず調査する。
+通常版は `$audit/review.md`、診断版は `$diag/review.md` に別々に書き、それぞれの ELF の SHA-256（16進64桁）を必ず含める。
+診断版でも上の調査コマンドの `$audit` を `$diag` に替えて確認する。重大な疑義があれば承認せず調査する。
 
 1. `tree.txt` の通常依存、`link.map` の入力、`symbols.txt`、`disassembly.txt` に
    参照実装、コンパイラや TIR 実行器が入っていないことを確認する。
@@ -136,7 +146,9 @@ Cargo が今回示した実行ファイルが `target/release/stm-bench` と異�
    低予算用の分岐も残っていれば、K と入口の比較から両経路を区別する。
    読書き、CAS、間接呼出の対象、関数サイズ、スタックフレームも記録する。
 
-全7方式について確認する。`private-inc` と `hot-inc` は同じ `increment`、
+通常版は全7方式の処理率・遅延の14経路で、`LATENCY=false` の要求ループに時計読取がないことと、
+`LATENCY=true` の時刻取得位置を確認する。診断版は3方式の `Measured`、カウンタ・保持時間の取得箇所を追う。
+`private-inc` と `hot-inc` は同じ `increment`、
 `mixed` は `read8` と `transfer` を使う。コンパイラが複数の方式で同一の関数を共有する場合は、
 同じアドレスに対応するシンボルと各呼出元の両方を確認する。
 
@@ -146,6 +158,7 @@ Cargo が今回示した実行ファイルが `target/release/stm-bench` と異�
 
 ```sh
 python3 bench/g05.py approve "$audit" "$audit/review.md"
+python3 bench/g05.py approve "$diag" "$diag/review.md" --diagnostic
 for suite in smoke smoke-seven
 do
   out="results/$suite-$stamp"
@@ -165,12 +178,56 @@ sha256sum "$audit/stm-bench" target/release/stm-bench
 
 承認時には保存した証跡と現行バイナリの SHA-256 を再照合する。
 `run` は実行中の ELF の SHA-256 に対応する承認記録を隣から読み、
-`manifest.json` の `g05` に保存する。未承認の診断実行では `null` になる。
+`manifest.json` の `g05` に保存する。未承認の試行では `null` になる。
 両方の `manifest.json` で `g05.result` が `pass` であり、`g05.binary_sha256`、
 `g05.hashes["stm-bench"]`、`build.binary_sha256` が上の SHA-256 と一致することを確認する。
 `run --plan` は起動時に隣の承認記録を読み直す。予定作成後に承認記録が追加・変更・削除された場合や、破損している場合は実行を中止する。
 承認内容を確認して新しい予定表を作る。`verify-plan`、`verify`、`summarize` では保存済みの承認内容を使うため、実行ファイルの隣に承認記録を置く必要はない。
 照合は誤混入検出用で、署名による認証は行わない。
+
+## 遅延と診断の短縮試験
+
+通常の起動状態で、標準5負荷、3方式、1・2ワーカー、100要求、上限1・8、2 seed を使う。
+上で承認したバイナリで各120行を別の保存先へ出力し、入力列が一致することを確認する。
+
+```sh
+set -eu
+config="results/modes-$stamp.toml"
+sed 's/requests_per_worker = 1000/requests_per_worker = 100/; s/"throughput"/"latency", "diagnostic"/' bench/smoke.toml > "$config"
+for mode in latency diagnostic
+do
+  bin=target/release/stm-bench
+  if [ "$mode" = diagnostic ]; then bin=target/diagnostic/release/stm-bench; fi
+  out="results/modes-$mode-$stamp"
+  "$bin" run --config "$config" --mode "$mode" --out "$out"
+  "$bin" verify "$out"
+  "$bin" summarize "$out"
+  wc -l "$out/runs.jsonl"
+done
+diff -r "results/modes-latency-$stamp/inputs" "results/modes-diagnostic-$stamp/inputs"
+```
+
+### 計時区間と計数の定義
+
+- 全モードで別ストアによるウォームアップ後に初期配列から再生成する。スレッド生成、固定、作業領域と要求数分の結果領域の確保を終えた全員が揃ってから開始ゲートを解放する。各ワーカーは計測するストア上で添字を検査し、要求順に TVar を用意してから準備完了を通知する。全ワーカーの終了後にこの配列を解放する。
+  準備に失敗した場合は開始を取り消し、生成済みスレッドをすべて回収する。失敗したワーカーの番号と原因は `failure.txt` で確認できる。
+  `elapsed_ns` はゲート解放の直前から最後のワーカーが結果を書き終えた直後までの単調時計 `Instant` の差。処理率とその比に使うのは `throughput` の値だけ。
+- `latency` では TVar の取得後、`bind` の直前から再試行を含む `run` の戻りまでを各要求で計時する。ワーカー詳細の `latency.ns` は順番どおりのナノ秒値、`latency.frequency` はナノ秒値ごとの標本数。ゼロも保存する。
+  `latency.clock` は配置後・開始前のワーカー別校正結果。`min_positive_delta_ns` は連続4,096区間の正の差の最小値（観測上の分解能）。
+  `read_batch_ns / samples` は別に4,096回読み、結果を `black_box` に渡したループの1回あたりの費用（ns）。遅延標本からの差引きは行わない。
+- `diagnostic` ではワーカー別の `diagnostic.requests` に要求ごとの観測、`diagnostic.totals` に `counts` の和を保存する。
+  `begin_failures`、`aborts`、`commit_failures`、`commits` は開始失敗、本体中止、コミット失敗、コミット成功の試行数。
+  `read_calls` と `write_calls` は失敗も含む SPI 呼出回数。`read_slots` と `write_slots` は成功した共有読取・書込を各試行内でスロット別に重複排除した件数の和。保留書込の読取は新しい共有読取に含めない。
+  `final_read_slots` と `final_write_slots` は最後の試行だけの使用数。
+- `diagnostic.requests[].counts.conflicts` は最終競合を含む理由別の試行数。添字0〜4は順に `Begin`、`Read`、`WriteLock`、`ClockReservation`、`Validation`。
+  `final_conflict` は最終試行での競合の添字。競合以外の終了なら `null`。
+- `lock_hold_ns` は Global Lock の取得に成功した `begin` の戻り直後から `commit` または `abort` の戻り直後までの合計 ns。SPI から観測可能な区間で、解放後の後始末と観測処理を含み、取得直後の内部処理は含まない。開始失敗の寄与は0。TL2・NOrec の内部保持時間は `null`。
+- `diagnostic.native_by_operation` はワーカー内で操作ごとに専用 `Context` を使い、全員の終了後に `take_counters` で取り出す。再度回収してリセットを検査する。
+  TL2・NOrec の `cas_attempts` は失敗を含む CAS 回数、`validations` は途中で競合した検証も含む検証パス数、`scanned_entries` は検索・検証で調べたログ項目数（TL2 は所有権検索を含みソートや公開・解放を除く）。
+  再検査では最後の試行を除いた競合理由・読書き件数が、途中の中止・コミット失敗回数に対応することも確認する。
+  TL2 は所有権検査を含めた走査の下限、NOrec は読取競合、検証失敗、第2 CAS に必要な再検証数を調べる。
+  逐次実行では8セル読取の走査は28件、加算は TL2 で2件・NOrec で0件、振替は TL2 で8件・NOrec で2件。
+  Global Lock が提供しないこの3項目は `null`、提供する方式での実測ゼロは `0` とする。
 
 ## 保存形式と再生
 
@@ -189,11 +246,14 @@ sha256sum "$audit/stm-bench" target/release/stm-bench
 - 短縮試験では各 seed の設定順に方式を循環移動する。`run_order` は組内の0始まりの順序。
   別ストアで全入力をウォームアップ後、新しいストアとスレッドで計測する。
   開始ゲート解放から最後の処理終了までを計り、結果と成功ビットは各ワーカーの
-  確保済み領域に記録する。要求別の時刻、履歴、診断カウンタは採取しない。
+  確保済み領域に記録する。処理率の計測では要求別の時計読取、履歴、診断カウンタを加えない。
 - `runs.jsonl` は1反復1行。`workers/<run_id>.json` にはワーカー別の戻り値、
   試行数、競合数、成功ビット列（下位ビットから順）、終了理由別件数と
   連続上限到達長、最終セル、配置、経過時間を保存する。
-  `last_conflicts` は試行上限に達した最後の競合理由に限る。
+  `operations`、`terminal`、`attempts`、`conflicts`、`nonfinal_conflicts` は同じ配列添字が同じ要求を指す。
+  `conflicts` は最後も含む競合数、`nonfinal_conflicts` は再試行に進んだ数。
+  `terminal` は `Committed`、最後の競合理由を伴う `RetryLimit`、理由を伴う `Failed`。最後の競合理由ごとの件数を `last_conflicts` にも保存する。
+  `backend` は設定 ID、`measured_id` は実行した具体型の ID（TL2・NOrec の診断版には `-diagnostic` が付く）。
 - 計測終了後に、実行した型から取得した方式 ID、`run_id`、入力ハッシュ、
   ビルド ID、環境 ID を詳細にも記録する。`run_id` は負荷・ワーカー数・seed・試行上限・方式を識別する。
   同じ値を返す方式同士や、同じ方式で seed や試行上限が違う詳細ファイルの取り違えも検査できる。
@@ -201,6 +261,8 @@ sha256sum "$audit/stm-bench" target/release/stm-bench
   残りの ID について JSONL の物理的な行順を `schedule.rows` と比較する。順序が異なる位置の組を除外する。
   詳細の識別情報を期待値と比較し、
   ファイル全体のバイト列から求めた SHA-256 を各行の `details_sha256` と照合する。
+  `started.txt` はウォームアップ直前に実行 ID を1行追記する。中断時は末尾 ID を予定表・測定行と突き合わせる。
+  通常の実行エラーでは `failure.txt`、ウォームアップの照合失敗では `<run_id>-warmup-error.json` も確認する。
   短縮設定に独自のタイムアウトはない。外部中断で書き込めなかった行は欠落、
   `status` が `timeout` の行は異常終了として扱う。
   `summarize` は同じ検査を行い、不一致のあった負荷・ワーカー数・試行上限・seed の組全体を除外して
@@ -214,7 +276,7 @@ sha256sum "$audit/stm-bench" target/release/stm-bench
   同じ条件で両 seed を除外した場合も `summary.csv` に各方式の全指標を残す。
   この場合は標本数と欠測数がともに0、中央値・四分位数・四分位範囲が `NA` になる。
 
-予定表を含む形式は manifest と測定行の `schema_version = 2`。旧形式（版1）も含め、再検査・再集計には測定時の `$audit/stm-bench` を使う。
+要求別の操作と終了理由を含む形式は manifest と測定行の `schema_version = 3`。旧形式（版1・2）も含め、再検査・再集計には測定時の `$audit/stm-bench` を使う。
 次の操作は集計ファイルを更新し、入力・測定行・ワーカー詳細は保持する。
 検査に失敗した場合は元の出力先を保存し、原因を修正して新しい出力先で取り直す。
 

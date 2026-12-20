@@ -1,7 +1,7 @@
 //! Recompute the expected state and all run counts from the saved observations.
 use crate::{
-    input::{Group, Input, Operation, R, W, Workload},
-    measure::{Measurement, Registration, Worker},
+    input::{Group, Input, Mode, Operation, R, W, Workload},
+    measure::{Measurement, Registration, Terminal, Worker},
     metadata::Manifest,
 };
 use anyhow::{Context, Result, ensure};
@@ -16,7 +16,7 @@ pub struct Run {
     environment_id: String,
     pub backend: String,
     backend_config: String,
-    mode: String,
+    pub mode: Mode,
     execution: String,
     generator_id: String,
     build_id: String,
@@ -63,7 +63,7 @@ impl Trial<'_> {
 
     pub fn check(&self, data: &Measurement) -> Result<()> {
         ensure!(
-            data.backend == self.backend.id,
+            data.backend == self.backend.id && data.measured_id == self.backend.measured_id,
             "measured backend mismatch: expected {}, got {:?}",
             self.backend.id,
             data.backend
@@ -85,6 +85,7 @@ impl Trial<'_> {
             data.environment_id == self.manifest.environment_id,
             "measured environment mismatch"
         );
+        ensure!(data.mode == self.manifest.mode, "measured mode mismatch");
         ensure!(data.elapsed_ns > 0, "zero elapsed time");
         let n = self.manifest.config.requests_per_worker;
         let mut cells = self.input.initial.clone();
@@ -107,23 +108,48 @@ impl Trial<'_> {
                 w.successes.len() == n.div_ceil(64)
                     && w.values.len() == n
                     && w.attempts.len() == n
-                    && w.conflicts.len() == n,
+                    && w.conflicts.len() == n
+                    && w.nonfinal_conflicts.len() == n
+                    && w.terminal.len() == n
+                    && w.operations.len() == n,
                 "worker length"
             );
             if !n.is_multiple_of(64) {
                 ensure!(w.successes[n / 64] >> (n % 64) == 0, "success padding");
             }
             let (mut commits, mut streak, mut longest) = (0, 0, 0);
+            ensure!(
+                w.latency.is_some() == (data.mode == Mode::Latency),
+                "latency mode mismatch"
+            );
+            if let Some(latency) = &w.latency {
+                latency.check(n, data.elapsed_ns)?;
+            }
+            let mut last_conflicts = BTreeMap::new();
             let mut failed_updates = 0;
             let mut last_increment = 0;
             for (i, op) in self.input.streams[id].requests.iter().enumerate() {
                 let success = (w.successes[i / 64] >> (i % 64)) & 1 == 1;
                 ensure!(success == w.values[i].is_some(), "success bit");
+                ensure!(w.operations[i] == op.kind(), "operation mismatch");
                 let a = w.attempts[i];
                 ensure!(
-                    (1..=self.limit).contains(&a) && w.conflicts[i] == a - u32::from(success),
+                    (1..=self.limit).contains(&a)
+                        && w.conflicts[i] == a - u32::from(success)
+                        && w.nonfinal_conflicts[i] == a - 1,
                     "worker attempt counts"
                 );
+                match &w.terminal[i] {
+                    Terminal::Committed if success => (),
+                    Terminal::RetryLimit(last) if !success => {
+                        ensure!(
+                            self.backend.permits(self.group.workload, *op, *last),
+                            "invalid final conflict {last:?}"
+                        );
+                        *last_conflicts.entry(*last).or_default() += 1;
+                    }
+                    reason => anyhow::bail!("terminal mismatch {reason:?}"),
+                }
                 if self.group.workers == 1 {
                     ensure!(a == 1 && success, "sequential failure or conflict");
                 }
@@ -178,6 +204,12 @@ impl Trial<'_> {
                     && w.longest_retry_limit_streak == longest,
                 "worker totals"
             );
+            ensure!(
+                last_conflicts == w.last_conflicts,
+                "terminal conflict histogram"
+            );
+            #[cfg(feature = "diagnostic")]
+            w.diagnostic.check(self, w, data.elapsed_ns)?;
             check_conflicts(&self.backend, self.group.workload, w, n, failed_updates)?;
         }
         ensure!(data.final_cells == cells, "final cell mismatch");
@@ -221,7 +253,7 @@ impl Trial<'_> {
             environment_id: m.environment_id.clone(),
             backend: self.backend.id.into(),
             backend_config: self.backend.config.into(),
-            mode: "throughput".into(),
+            mode: m.mode,
             execution: "aot".into(),
             generator_id: m.build.generator_id.clone(),
             build_id: m.build_id.clone(),
@@ -353,17 +385,16 @@ fn check_conflicts(
     for (reason, &count) in &worker.last_conflicts {
         let kind = allowed
             .iter()
-            .find(|allowed| format!("{allowed:?}") == *reason)
+            .find(|allowed| *allowed == reason)
             .filter(|_| (1..=n as u64).contains(&count))
-            .with_context(|| format!("invalid terminal conflict {reason} (count {count})"))?;
+            .with_context(|| format!("invalid terminal conflict {reason:?} (count {count})"))?;
         limits += count;
         if backend.update_only_conflicts.contains(kind) {
             update_only += count;
         }
     }
     ensure!(limits == worker.retry_limit, "terminal conflicts");
-    // Only the per-worker histogram is saved. In a mixed stream each
-    // update-only reason needs a distinct failed transfer on that worker.
+    // Cross-check the aggregate histogram independently of individual outcomes.
     ensure!(
         update_only <= failed_updates,
         "worker {} has {update_only} update-only conflicts for {failed_updates} failed updates",
@@ -415,7 +446,10 @@ fn check_parallel_balances(input: &Input, workers: &[Worker]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{input::Stream, measure::lookup};
+    use crate::{
+        input::Stream,
+        measure::{Reason::*, lookup},
+    };
 
     #[test]
     fn two_workers_can_exhaust_an_allowed_conflict_only() {
@@ -428,12 +462,12 @@ mod tests {
             worker: 1,
             commits: 1,
             retry_limit: 1,
-            last_conflicts: [("Begin".to_owned(), 1)].into(),
+            last_conflicts: [(Begin, 1)].into(),
             ..Worker::default()
         };
         check_conflicts(&backend, Workload::Read8, &committed, 2, 0).unwrap();
         check_conflicts(&backend, Workload::Read8, &contender, 2, 0).unwrap();
-        contender.last_conflicts = [("Read".to_owned(), 1)].into();
+        contender.last_conflicts = [(Read, 1)].into();
         assert!(check_conflicts(&backend, Workload::Read8, &contender, 2, 0).is_err());
     }
 
@@ -480,42 +514,36 @@ mod tests {
         let dcotl = lookup("dcotl-bounded").unwrap();
         let two_plsf = lookup("2plsf-bounded").unwrap();
         let multiverse = lookup("multiverse-bounded").unwrap();
-        for reason in [
-            "Begin",
-            "Read",
-            "WriteLock",
-            "Validation",
-            "ClockReservation",
-        ] {
+        for reason in [Begin, Read, WriteLock, Validation, ClockReservation] {
             let worker = Worker {
                 retry_limit: 1,
-                last_conflicts: [(reason.to_owned(), 1)].into(),
+                last_conflicts: [(reason, 1)].into(),
                 conflicts: vec![1],
                 attempts: vec![1],
                 ..Worker::default()
             };
-            let sequence_conflict = reason != "ClockReservation";
+            let sequence_conflict = reason != ClockReservation;
             for (workload, valid_tl2, valid_norec) in [
                 (Read8, false, false),
-                (PrivateInc, reason == "ClockReservation", sequence_conflict),
+                (PrivateInc, reason == ClockReservation, sequence_conflict),
                 (
                     HotInc,
-                    matches!(reason, "Read" | "WriteLock" | "Validation"),
-                    matches!(reason, "Begin" | "Read" | "Validation"),
+                    matches!(reason, Read | WriteLock | Validation),
+                    matches!(reason, Begin | Read | Validation),
                 ),
-                (Transfer, reason != "Begin", sequence_conflict),
-                (Mixed, reason != "Begin", sequence_conflict),
+                (Transfer, reason != Begin, sequence_conflict),
+                (Mixed, reason != Begin, sequence_conflict),
             ] {
                 let valid_dcotl = matches!(workload, HotInc | Transfer | Mixed)
-                    && matches!(reason, "Read" | "WriteLock" | "Validation");
+                    && matches!(reason, Read | WriteLock | Validation);
                 let valid_dctl = matches!(workload, HotInc | Transfer | Mixed)
-                    && matches!(reason, "Read" | "WriteLock");
+                    && matches!(reason, Read | WriteLock);
                 for (backend, valid) in [
                     (&tl2, valid_tl2),
                     (&norec, valid_norec),
                     (&dctl, valid_dctl),
                     (&dcotl, valid_dcotl),
-                    (&two_plsf, reason == "Begin" || valid_dctl),
+                    (&two_plsf, reason == Begin || valid_dctl),
                     (&multiverse, workload != Read8 && sequence_conflict),
                 ] {
                     assert_eq!(
@@ -528,7 +556,7 @@ mod tests {
                         )
                         .is_ok(),
                         valid,
-                        "{} {workload:?} {reason}",
+                        "{} {workload:?} {reason:?}",
                         backend.id
                     );
                 }
@@ -550,42 +578,37 @@ mod tests {
             ..Worker::default()
         };
         for (backend, reason, valid_for_read) in [
-            (&dctl, "WriteLock", false),
-            (&dctl, "Read", true),
-            (&dcotl, "WriteLock", false),
-            (&dcotl, "Validation", false),
-            (&dcotl, "Read", true),
-            (&two_plsf, "WriteLock", false),
-            (&two_plsf, "Begin", true),
-            (&two_plsf, "Read", true),
-            (&multiverse, "Read", true),
-            (&multiverse, "Begin", true),
-            (&multiverse, "Validation", false),
-            (&multiverse, "WriteLock", false),
-            (&tl2, "WriteLock", false),
-            (&tl2, "ClockReservation", false),
-            (&tl2, "Validation", false),
-            (&norec, "WriteLock", false),
-            (&norec, "Validation", true),
-            (&global, "Begin", true),
+            (&dctl, WriteLock, false),
+            (&dctl, Read, true),
+            (&dcotl, WriteLock, false),
+            (&dcotl, Validation, false),
+            (&dcotl, Read, true),
+            (&two_plsf, WriteLock, false),
+            (&two_plsf, Begin, true),
+            (&two_plsf, Read, true),
+            (&multiverse, Read, true),
+            (&multiverse, Begin, true),
+            (&multiverse, Validation, false),
+            (&multiverse, WriteLock, false),
+            (&tl2, WriteLock, false),
+            (&tl2, ClockReservation, false),
+            (&tl2, Validation, false),
+            (&norec, WriteLock, false),
+            (&norec, Validation, true),
+            (&global, Begin, true),
         ] {
-            worker.last_conflicts = [(reason.to_owned(), 1)].into();
+            worker.last_conflicts = [(reason, 1)].into();
             assert_eq!(
                 check_conflicts(backend, Workload::Mixed, &worker, 10, 0).is_ok(),
                 valid_for_read,
-                "{} {reason}",
+                "{} {reason:?}",
                 backend.id
             );
             check_conflicts(backend, Workload::Mixed, &worker, 10, 1).unwrap();
         }
 
         worker.retry_limit = 4;
-        worker.last_conflicts = [
-            ("Read".to_owned(), 1),
-            ("WriteLock".to_owned(), 2),
-            ("Validation".to_owned(), 1),
-        ]
-        .into();
+        worker.last_conflicts = [(Read, 1), (WriteLock, 2), (Validation, 1)].into();
         assert!(check_conflicts(&tl2, Workload::Mixed, &worker, 30, 2).is_err());
         check_conflicts(&tl2, Workload::Mixed, &worker, 30, 3).unwrap();
         check_conflicts(&norec, Workload::Mixed, &worker, 30, 2).unwrap();

@@ -1,4 +1,8 @@
-use crate::{input::Group, metadata::Manifest, verify::Run};
+use crate::{
+    input::{Group, Mode},
+    metadata::Manifest,
+    verify::Run,
+};
 use anyhow::Result;
 use std::{
     collections::BTreeMap,
@@ -34,8 +38,8 @@ impl fmt::Display for CsvValue {
     }
 }
 
-fn throughput(row: &Run) -> f64 {
-    row.commits as f64 * 1e9 / row.elapsed_ns as f64
+fn throughput(row: &Run) -> Option<f64> {
+    (row.mode == Mode::Throughput).then(|| row.commits as f64 * 1e9 / row.elapsed_ns as f64)
 }
 
 fn relative_rate(rate: f64, baseline: Option<f64>) -> Option<f64> {
@@ -56,7 +60,7 @@ const METRICS: &[Metric] = &[
     ("attempts_per_request", |r, _| {
         Some(r.attempts as f64 / r.requests as f64)
     }),
-    ("commits_per_second", |r, _| Some(throughput(r))),
+    ("commits_per_second", |r, _| throughput(r)),
     ("conflict_rate", |r, _| {
         Some(r.conflicts as f64 / r.attempts as f64)
     }),
@@ -70,7 +74,7 @@ const METRICS: &[Metric] = &[
     }),
     ("ratio_to_global", |_, ratio| ratio),
     ("reads_per_second", |r, _| {
-        Some(r.read_commits as f64 * (1e9 / r.elapsed_ns as f64))
+        (r.mode == Mode::Throughput).then(|| r.read_commits as f64 * (1e9 / r.elapsed_ns as f64))
     }),
     ("retry_limit_rate", |r, _| {
         Some(r.retry_limit as f64 / r.requests as f64)
@@ -79,7 +83,8 @@ const METRICS: &[Metric] = &[
         Some(r.commits as f64 / r.requests as f64)
     }),
     ("updates_per_second", |r, _| {
-        Some((r.commits - r.read_commits) as f64 * (1e9 / r.elapsed_ns as f64))
+        (r.mode == Mode::Throughput)
+            .then(|| (r.commits - r.read_commits) as f64 * (1e9 / r.elapsed_ns as f64))
     }),
 ];
 
@@ -121,7 +126,7 @@ impl Summary {
             let baseline = batch
                 .iter()
                 .find(|r| r.backend == "global-try")
-                .map(throughput);
+                .and_then(throughput);
             let first = &batch[0];
             let key = (first.workload.name(), first.workers, first.max_attempts);
             let coverage = conditions.get_mut(&key).expect("validated condition");
@@ -129,16 +134,17 @@ impl Summary {
             coverage.missing_ratios += usize::from(baseline.is_none_or(|rate| rate == 0.));
             for row in batch {
                 let rate = throughput(row);
-                let ratio = relative_rate(rate, baseline);
+                let ratio = rate.and_then(|v| relative_rate(v, baseline));
                 let success = row.commits as f64 / row.requests as f64;
                 writeln!(
                     pairs,
-                    "{},{},{},{},{},{rate:.9},{success:.9},{}",
+                    "{},{},{},{},{},{},{success:.9},{}",
                     row.backend,
                     row.workload.name(),
                     row.workers,
                     row.max_attempts,
                     row.seed,
+                    CsvValue(rate),
                     CsvValue(ratio)
                 )?;
                 samples
@@ -186,7 +192,8 @@ impl Summary {
         let mut report = BufWriter::new(File::create(out.join("report.md"))?);
         writeln!(
             report,
-            "# EffectSTM throughput\n\n{} included rows. {} excluded seed groups affecting {} rows of the planned suite.\n\nG05 {}. Binary SHA-256 `{}`.\n",
+            "# EffectSTM {:?}\n\n{} included rows. {} excluded seed groups affecting {} rows of the planned suite.\n\nG05 {}. Binary SHA-256 `{}`.\n",
+            m.mode,
             self.rows.len(),
             self.exclusions.len(),
             self.exclusions.len() * cfg.backends.len(),
@@ -195,7 +202,7 @@ impl Summary {
         )?;
         writeln!(
             report,
-            "See [summary](summary.csv) and [paired samples](paired.csv). Each seed has equal weight. Quartiles use linear interpolation. Diagnostic counters and latency were not sampled. Ordinary contention and exhausted retries are included.\n"
+            "See [summary](summary.csv) and [paired samples](paired.csv). Each seed has equal weight. Quartiles use linear interpolation. Rates and speed ratios are available only for throughput. Ordinary contention and exhausted retries are included.\n"
         )?;
         writeln!(report, "## Seed groups by condition\n")?;
         writeln!(
