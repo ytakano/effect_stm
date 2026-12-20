@@ -9,7 +9,7 @@ compile_error!("EffectSTM requires 32-bit atomic operations");
 mod log;
 mod segmented;
 pub use log::{Entry, Log, Read, SharedRead};
-pub use segmented::{BeginError, SegmentGuard, SegmentedBackend, SegmentedStore};
+pub use segmented::{BeginError, SegmentGuard, SegmentedBackend, SegmentedRebase, SegmentedStore};
 
 /// The stage at which an attempt encountered contention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,6 +144,12 @@ pub trait Backend: Sized + Send + Sync + 'static {
 pub enum RebaseError {
     /// A lock is still held after all attempts should have ended.
     Locked,
+    /// An owner's table or pending reservation lock was poisoned.
+    Poisoned,
+    /// The published layout, budget, reservation or prepared segment disagrees.
+    Mismatch,
+    /// An owner tried to retrieve a parked right before maintenance succeeded.
+    NotRebased,
 }
 
 /// Optional, explicit version maintenance for a complete fixed-size store.

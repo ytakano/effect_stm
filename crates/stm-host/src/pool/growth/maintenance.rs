@@ -1,0 +1,225 @@
+//! Transfer a single linear right back to its owner before quiescence.
+use super::*;
+use std::sync::TryLockError;
+use stm_spi::{RebaseError, SegmentedRebase};
+
+enum Phase<C> {
+    Reserved,
+    Prepared(Vec<C>, CancelCause),
+    Cancel(CancelCause),
+}
+
+// Private to the owner. Only an existing right can construct this state.
+// Parking removes the borrow, but never exposes an unbound capability.
+pub(in crate::pool) struct Pending<C> {
+    key: Key,
+    phase: Phase<C>,
+    maintained: bool,
+}
+
+/// The original, single-use right, borrowed again from its original owner.
+#[must_use]
+pub enum Resumed<'a, O: PoolOwner> {
+    Reserved(Reservation<'a, O>),
+    Prepared(Prepared<'a, O>),
+    Cancel(Cancellation<'a, O>),
+}
+
+impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: u32, T>
+    Reservation<'_, PoolStore<B, N, S, L, D, T>>
+{
+    /// Park an uninitialized reservation. Failure returns the original right.
+    pub fn park(self) -> Result<(), Self> {
+        self.db.park(self.key, self, |_| Phase::Reserved)
+    }
+}
+
+impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: u32, T>
+    Prepared<'_, PoolStore<B, N, S, L, D, T>>
+{
+    /// Keep the original allocation for publication after maintenance.
+    pub fn park(self) -> Result<(), Self> {
+        self.reserved.db.park(self.reserved.key, self, |right| {
+            Phase::Prepared(right.cells, right.cause)
+        })
+    }
+}
+
+impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: u32, T>
+    Cancellation<'_, PoolStore<B, N, S, L, D, T>>
+{
+    /// Keep only the original cause and the right to cancel.
+    pub fn park(self) -> Result<(), Self> {
+        self.reserved
+            .db
+            .park(self.reserved.key, self, |right| Phase::Cancel(right.cause))
+    }
+}
+
+impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: u32, T>
+    PoolStore<B, N, S, L, D, T>
+{
+    // Ordinary attempts never consult this lock. Only the unique holder
+    // parks, and the exclusive owner retrieves the right using get_mut.
+    fn park<R>(
+        &self,
+        key: Key,
+        right: R,
+        phase: impl FnOnce(R) -> Phase<B::Cell>,
+    ) -> Result<(), R> {
+        let Ok(mut slot) = self.pending.try_lock() else {
+            return Err(right);
+        };
+        if key.owner != self.store.id || key.epoch == 0 || key.id as usize >= S || slot.is_some() {
+            return Err(right);
+        }
+        *slot = Some(Pending {
+            key,
+            phase: phase(right),
+            maintained: false,
+        });
+        Ok(())
+    }
+}
+
+enum Action {
+    Rebase,
+    Resume,
+}
+
+impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: u32, T: NodeCells>
+    PoolStore<B, N, S, L, D, T>
+{
+    /// Stop admission and join all users, including readers and management
+    /// workers. Park the outstanding growth right, if any, before borrowing
+    /// the whole owner. Leave the store stopped on error. On success resume
+    /// and finish any pending growth before admitting ordinary requests.
+    pub fn rebase(&mut self) -> Result<(), RebaseError> {
+        self.maintain(Action::Rebase).map(|_| ())
+    }
+
+    /// Recheck ownership and take the parked right exactly once. This is
+    /// not an attempt. Submit the indicated operation as a new request.
+    /// On another failure retain the returned right, parking it again if
+    /// another maintenance pass is needed.
+    pub fn resume_growth(&mut self) -> Result<Option<Resumed<'_, Self>>, RebaseError> {
+        let pending = self.maintain(Action::Resume)?;
+        Ok(pending.map(|p| {
+            let reserved = Reservation {
+                db: &*self,
+                key: p.key,
+            };
+            match p.phase {
+                Phase::Reserved => Resumed::Reserved(reserved),
+                Phase::Prepared(cells, cause) => Resumed::Prepared(Prepared {
+                    reserved,
+                    cells,
+                    cause,
+                }),
+                Phase::Cancel(cause) => Resumed::Cancel(Cancellation { reserved, cause }),
+            }
+        }))
+    }
+
+    fn maintain(&mut self, action: Action) -> Result<Option<Pending<B::Cell>>, RebaseError> {
+        use RebaseError::*;
+        // Even a forgotten table guard must stop maintenance. get_mut on
+        // the table alone would bypass such a guard.
+        let store = &mut self.store;
+        let mut table = store.table.try_write().map_err(|e| match e {
+            TryLockError::Poisoned(_) => Poisoned,
+            TryLockError::WouldBlock => Locked,
+        })?;
+        let pending = self.pending.get_mut().map_err(|_| Poisoned)?;
+        // The type's products and offsets were checked by try_new.
+        let width = L as usize * (1 + T::CELLS + D as usize);
+        let k = table.segments.len();
+        if table.owner != store.id
+            || table.width != width
+            || store.width != width
+            || k > S
+            || table.segments.capacity() < S
+        {
+            return Err(Mismatch);
+        }
+
+        let mut header = [0; WORDS];
+        for (i, word) in header.iter_mut().enumerate() {
+            *word = B::fixed_word(&mut store.fixed, N - WORDS + i).ok_or(Mismatch)?;
+        }
+        let bytes = |i: usize| u64::from(header[i]) | (u64::from(header[i + 1]) << 32);
+        let nodes = k as u32 * L;
+        let bits = (S as u32 * L).ilog2() + 1;
+        let valid =
+            |r: u32| r == 0 || (r >> bits != 0 && (1..=nodes).contains(&(r & ((1 << bits) - 1))));
+        let segment = (width * size_of::<B::Cell>()) as u64;
+        let base = (size_of::<Self>() + S * size_of::<Vec<B::Cell>>()) as u64;
+        let used = (k as u64)
+            .checked_mul(segment)
+            .and_then(|n| n.checked_add(base))
+            .ok_or(Mismatch)?;
+        if header[PUBLISHED] as usize != k
+            || header[FREE] > nodes
+            || header[HEAD] > nodes
+            || (header[FREE] == 0) != (header[HEAD] == 0)
+            || !valid(header[ROOT])
+            || !valid(header[TAIL])
+            || bytes(BUDGET) != self.budget
+            || bytes(USED_BYTES) != used
+            || used
+                .checked_add(bytes(RESERVED_BYTES))
+                .is_none_or(|sum| sum > self.budget)
+        {
+            return Err(Mismatch);
+        }
+        if let Some(p) = pending {
+            if k >= S
+                || p.key.owner != store.id
+                || p.key.id as usize != k
+                || header[RESERVED] != k as u32 + 1
+                || p.key.epoch == 0
+                || header[EPOCH] != p.key.epoch
+                || bytes(RESERVED_BYTES) != segment
+            {
+                return Err(Mismatch);
+            }
+            if let Phase::Prepared(cells, cause) = &p.phase {
+                if cells.len() != width || *cause == CancelCause::Allocation {
+                    return Err(Mismatch);
+                }
+                if matches!(action, Action::Rebase) {
+                    B::check_segment(cells, true)?;
+                }
+            }
+        } else if header[RESERVED] != 0 || bytes(RESERVED_BYTES) != 0 {
+            return Err(Mismatch);
+        }
+
+        if matches!(action, Action::Resume) {
+            if pending.as_ref().is_some_and(|p| !p.maintained) {
+                return Err(NotRebased);
+            }
+            return Ok(pending.take());
+        }
+
+        // The owned vectors are never detached from the published prefix.
+        // Validate every descriptor before resetting even the first lock.
+        for cells in &table.segments {
+            if cells.len() != width {
+                return Err(Mismatch);
+            }
+            B::check_segment(cells, false)?;
+        }
+        B::rebase(&mut store.fixed)?;
+        for cells in &mut table.segments {
+            B::reset_segment(cells);
+        }
+        if let Some(p) = pending {
+            p.maintained = true;
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests;

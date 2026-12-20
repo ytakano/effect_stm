@@ -6,14 +6,14 @@ const LIMIT: Duration = Duration::from_secs(5);
 use stm_backends::{GlobalLock, Norec, Tl2};
 use stm_spi::{Attempt, ConflictReason};
 
-type Db<B> = PoolStore<B, 13, 2, 2, 1>;
+pub(super) type Db<B> = PoolStore<B, 13, 2, 2, 1>;
 
 #[derive(Default)]
 pub(super) struct Probe {
     event: usize,
-    inject: Option<(usize, Fault, usize)>,
-    allocations: usize,
-    deny_allocation: bool,
+    pub(super) inject: Option<(usize, Fault, usize)>,
+    pub(super) allocations: usize,
+    pub(super) deny_allocation: bool,
     pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
@@ -58,17 +58,17 @@ impl Probe {
     }
 }
 
-fn manager<B: SegmentedBackend>() -> Manager<B> {
+pub(super) fn manager<B: SegmentedBackend>() -> Manager<B> {
     Manager::new(Policy::max_attempts(2).unwrap().with_instruction_budget(29)).unwrap()
 }
-fn shortage(db: &impl PoolOwner) -> SegmentedError {
+pub(super) fn shortage(db: &impl PoolOwner) -> SegmentedError {
     SegmentedError::PoolExhausted {
         owner: db.owner_id(),
         required: 3,
     }
 }
 
-fn values<B: SegmentedBackend>(db: &Db<B>) -> Vec<u32> {
+pub(super) fn values<B: SegmentedBackend>(db: &Db<B>) -> Vec<u32> {
     let len = db.store.table.try_write().unwrap().segments.len();
     let mut cx = B::scratch::<25, 0>();
     let mut tx = db.begin(&mut cx).unwrap();
@@ -79,7 +79,10 @@ fn values<B: SegmentedBackend>(db: &Db<B>) -> Vec<u32> {
     cells
 }
 
-fn reserve<'a, B: SegmentedBackend>(db: &'a Db<B>, cx: &mut Manager<B>) -> Reservation<'a, Db<B>> {
+pub(super) fn reserve<'a, B: SegmentedBackend>(
+    db: &'a Db<B>,
+    cx: &mut Manager<B>,
+) -> Reservation<'a, Db<B>> {
     db.reserve(shortage(db), cx).result.unwrap().unwrap()
 }
 
@@ -87,11 +90,11 @@ fn amount(state: &[u32], i: usize) -> u64 {
     u64::from(state[i]) | u64::from(state[i + 1]) << 32
 }
 
-fn budget<B: SegmentedBackend>() -> u64 {
+pub(super) fn budget<B: SegmentedBackend>() -> u64 {
     (size_of::<Db<B>>() + 2 * size_of::<Vec<B::Cell>>() + 12 * size_of::<B::Cell>()) as u64
 }
 
-fn published<B: SegmentedBackend>(db: &Db<B>, address: *const B::Cell) {
+pub(super) fn published<B: SegmentedBackend>(db: &Db<B>, address: *const B::Cell) {
     let state = values(db);
     assert_eq!(&state[..7], &[0, 0, 3, 4, 2, 0, 1]);
     assert_eq!(amount(&state, USED_BYTES), budget::<B>());

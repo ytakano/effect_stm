@@ -74,6 +74,15 @@ pub use two_plsf::{TwoPlsf, TwoPlsfWithCounters};
 ))]
 pub mod model {
     pub use super::atomic::{Observer, Step};
+    /// Fresh boundary fixtures and read-only snapshots of quiescent
+    /// storage. Each cell is (value, lock). NOrec has no locks and
+    /// reports zero in that position. No live counter can be seeded.
+    #[cfg(any(feature = "tl2-bounded", feature = "norec-bounded"))]
+    pub trait SegmentFixture: stm_spi::SegmentedRebase {
+        fn near_limit<const N: usize>(initial: [u32; N]) -> Self::Store<N>;
+        fn fixed_image<const N: usize>(store: &Self::Store<N>) -> (u32, [(u32, u32); N]);
+        fn cell_image(cell: &Self::Cell) -> (u32, u32);
+    }
     #[cfg(feature = "dctl-bounded")]
     pub type Dctl<H> = super::dctl::Bounded<H, (), false>;
     #[cfg(feature = "dcotl-bounded")]
@@ -87,7 +96,7 @@ pub mod model {
     #[cfg(feature = "tl2-bounded")]
     pub type Tl2<H> = super::tl2::Bounded<H, ()>;
     #[cfg(feature = "tl2-bounded")]
-    pub use super::tl2::tl2_near_exhaustion;
+    pub use super::tl2::{tl2_locked_cell, tl2_locked_prefix, tl2_near_exhaustion};
     #[cfg(feature = "2plsf-bounded")]
     pub type TwoPlsf<H> = super::two_plsf::Bounded<H, ()>;
 }

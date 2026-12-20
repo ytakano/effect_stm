@@ -12,7 +12,7 @@ use crate::{
 };
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Counters, Entry, Fault, Log, Read};
-use stm_spi::{SegmentGuard, SegmentedBackend};
+use stm_spi::{Rebase, RebaseError, SegmentGuard, SegmentedBackend, SegmentedRebase};
 
 const MAX_SEQUENCE: u32 = u32::MAX - 1;
 
@@ -97,6 +97,51 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
         scratch: &'a mut Scratch<R, W, D>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
         Tx::begin(store, scratch, ())
+    }
+}
+
+impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
+    fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
+        // Exclusive access rules out changes between inspection and reset.
+        if atomic::load::<Native>(&store.seq) & 1 != 0 {
+            return Err(RebaseError::Locked);
+        }
+        atomic::reset(&store.seq, 0);
+        Ok(())
+    }
+}
+
+impl<H: Observer, D: Diagnostics> SegmentedRebase for Bounded<H, D> {
+    fn fixed_word<const N: usize>(store: &mut Store<N>, slot: usize) -> Option<u32> {
+        Some(atomic::load::<Native>(store.cells.get(slot)?))
+    }
+
+    // The one sequence in the fixed store covers every segment.
+    fn check_segment(_: &[AtomicU32], _: bool) -> Result<(), RebaseError> {
+        Ok(())
+    }
+
+    fn reset_segment(_: &mut [AtomicU32]) {}
+}
+
+#[cfg(feature = "test-hooks")]
+impl<H: Observer, D: Diagnostics> crate::model::SegmentFixture for Bounded<H, D> {
+    fn near_limit<const N: usize>(initial: [u32; N]) -> Store<N> {
+        Store {
+            seq: AtomicU32::new(MAX_SEQUENCE - 4),
+            cells: initial.map(AtomicU32::new),
+        }
+    }
+
+    fn fixed_image<const N: usize>(store: &Store<N>) -> (u32, [(u32, u32); N]) {
+        (
+            atomic::load::<Native>(&store.seq),
+            store.cells.each_ref().map(Self::cell_image),
+        )
+    }
+
+    fn cell_image(cell: &AtomicU32) -> (u32, u32) {
+        (atomic::load::<Native>(cell), 0)
     }
 }
 

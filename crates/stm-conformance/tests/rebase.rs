@@ -1,10 +1,10 @@
-//! Exercise generated calls, including the real TL2 limit and retry policy.
+//! Exercise generated calls, including the real TL2 and NOrec limits and retry policy.
 #![forbid(unsafe_code)]
 
 use stm::{
     Attempt, Backend, ConflictReason, Counters, Error, Fault, Policy, Rebase, RebaseError, Report,
 };
-use stm_backends::{Tl2, Tl2WithCounters as Inner, model};
+use stm_backends::{Norec, NorecWithCounters, Tl2, Tl2WithCounters, model::SegmentFixture};
 use stm_workloads::chains;
 
 stm::stm_module! {
@@ -18,59 +18,85 @@ stm::stm_module! {
     }
 }
 
-// Start two reservations below saturation. On the first commit, update
-// the source after the read but before the destination lock is acquired.
-// Both commits and the automatic retry run on the same real TL2 store.
-struct NearLimit;
-type Store<const N: usize> = <Inner as Backend>::Store<N>;
+// Start two updates below saturation. TL2 sees the source change and
+// aborts after taking the last version. NOrec sees two unrelated updates
+// and revalidates successfully before detecting exhaustion.
+type NearLimit = Boundary<Tl2WithCounters, 0, 1>;
+type NearSequence = Boundary<NorecWithCounters, 2, 2>;
 
-struct Tx<'a, const N: usize, const R: usize, const W: usize> {
-    inner: <Inner as Backend>::Tx<'a, N, R, W>,
-    rival: Option<&'a Store<N>>,
+struct Boundary<B, const SLOT: usize, const UPDATES: u32>(std::marker::PhantomData<B>);
+
+struct Tx<
+    'a,
+    B: Backend,
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    const SLOT: usize,
+    const UPDATES: u32,
+> {
+    inner: B::Tx<'a, N, R, W>,
+    rival: Option<&'a B::Store<N>>,
 }
 
-impl Backend for NearLimit {
-    const ID: &'static str = "tl2-near-limit";
-    type Store<const N: usize> = Store<N>;
-    type Scratch<const R: usize, const W: usize> = (<Inner as Backend>::Scratch<R, W>, bool);
-    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W>;
+impl<B: SegmentFixture, const SLOT: usize, const UPDATES: u32> Backend
+    for Boundary<B, SLOT, UPDATES>
+{
+    const ID: &'static str = if SLOT == 0 {
+        "tl2-near-limit"
+    } else {
+        "norec-near-limit"
+    };
+    type Store<const N: usize> = B::Store<N>;
+    type Scratch<const R: usize, const W: usize> = (B::Scratch<R, W>, bool);
+    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, B, N, R, W, SLOT, UPDATES>;
 
-    fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
-        model::tl2_near_exhaustion(initial)
+    fn init<const N: usize>(initial: [u32; N]) -> B::Store<N> {
+        B::near_limit(initial)
     }
 
-    fn into_values<const N: usize>(store: Store<N>) -> [u32; N] {
-        Inner::into_values(store)
+    fn into_values<const N: usize>(store: B::Store<N>) -> [u32; N] {
+        B::into_values(store)
     }
 
     fn scratch<const R: usize, const W: usize>() -> Self::Scratch<R, W> {
-        (Inner::scratch(), true)
+        (B::scratch(), true)
     }
 
     fn take_counters<const R: usize, const W: usize>(
         scratch: &mut Self::Scratch<R, W>,
     ) -> Option<Counters> {
-        Inner::take_counters(&mut scratch.0)
+        B::take_counters(&mut scratch.0)
     }
 
     fn begin<'a, const N: usize, const R: usize, const W: usize>(
-        store: &'a Store<N>,
+        store: &'a B::Store<N>,
         scratch: &'a mut Self::Scratch<R, W>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
         Ok(Tx {
-            inner: Inner::begin(store, &mut scratch.0)?,
+            inner: B::begin(store, &mut scratch.0)?,
             rival: core::mem::take(&mut scratch.1).then_some(store),
         })
     }
 }
 
-impl Rebase for NearLimit {
-    fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
-        Inner::rebase(store)
+impl<B: SegmentFixture, const SLOT: usize, const UPDATES: u32> Rebase
+    for Boundary<B, SLOT, UPDATES>
+{
+    fn rebase<const N: usize>(store: &mut B::Store<N>) -> Result<(), RebaseError> {
+        B::rebase(store)
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize> Attempt for Tx<'_, N, R, W> {
+impl<
+    B: Backend,
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    const SLOT: usize,
+    const UPDATES: u32,
+> Attempt for Tx<'_, B, N, R, W, SLOT, UPDATES>
+{
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         self.inner.read(slot)
     }
@@ -81,10 +107,12 @@ impl<const N: usize, const R: usize, const W: usize> Attempt for Tx<'_, N, R, W>
 
     fn commit(self) -> Result<(), Fault> {
         if let Some(store) = self.rival {
-            let mut cx = Tl2::scratch::<0, 1>();
-            let mut rival = Tl2::begin(store, &mut cx).unwrap();
-            rival.write(0, 30).unwrap();
-            rival.commit().unwrap();
+            let mut cx = B::scratch::<0, 1>();
+            for n in 0..UPDATES {
+                let mut rival = B::begin(store, &mut cx).unwrap();
+                rival.write(SLOT, 30 + n).unwrap();
+                rival.commit().unwrap();
+            }
         }
         self.inner.commit()
     }
@@ -163,6 +191,34 @@ fn exhausted_request_ends_before_maintenance_and_rebinding() {
 }
 
 #[test]
+fn successful_norec_revalidation_exhausts_before_a_second_cas() {
+    let mut db = pair::Stm::<NearSequence, 3>::new([10, 20, 0]);
+    let mut cx = pair::Context::<_, 1, 1>::new();
+    let policy = Policy::max_attempts(4).unwrap();
+    let copy = |db: &pair::Stm<NearSequence, 3>, cx: &mut _| {
+        pair::copy::bind(db, db.tvar(0).unwrap(), db.tvar(1).unwrap())
+            .unwrap()
+            .run(cx, policy)
+    };
+    assert_eq!(copy(&db, &mut cx), once(Err(Error::VersionExhausted)));
+    for (slot, expected) in [10, 20, 31].into_iter().enumerate() {
+        let get = pair::get::bind(&db, db.tvar(slot).unwrap()).unwrap();
+        assert_eq!(get.run(&mut cx, policy), once(Ok(expected)));
+    }
+    db.rebase().unwrap();
+    assert_eq!(
+        cx.take_counters(),
+        Some(Counters {
+            cas_attempts: Some(1),
+            validations: Some(1),
+            scanned_entries: Some(1),
+        })
+    );
+    assert_eq!(copy(&db, &mut cx), once(Ok(10)));
+    assert_eq!(db.into_values(), [10, 10, 31]);
+}
+
+#[test]
 fn typed_pool_keeps_its_reservation_links_and_free_node_generation() {
     fn run<B: Rebase>() -> Result<(), Error> {
         use chains::{Context, Reading, Stm, pop, prepend};
@@ -198,5 +254,7 @@ fn typed_pool_keeps_its_reservation_links_and_free_node_generation() {
         Ok(())
     }
     run::<Tl2>().unwrap();
-    run::<Inner>().unwrap();
+    run::<Tl2WithCounters>().unwrap();
+    run::<Norec>().unwrap();
+    run::<NorecWithCounters>().unwrap();
 }

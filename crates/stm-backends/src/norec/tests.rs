@@ -282,7 +282,7 @@ fn odd_sequence_prevents_progress_without_being_released_by_a_contender() {
 fn exhaustion_is_checked_again_before_a_second_cas_and_readers_still_finish() {
     assert_eq!(MAX_SEQUENCE, u32::MAX - 1);
     for limit in [2, MAX_SEQUENCE] {
-        let db = fixture();
+        let mut db = fixture();
         db.seq.store(limit - 2, SeqCst);
         let mut scratch = NorecWithCounters::scratch::<1, 2>();
         let mut rival = Norec::scratch::<0, 1>();
@@ -296,11 +296,6 @@ fn exhaustion_is_checked_again_before_a_second_cas_and_readers_still_finish() {
         state(&db, &rival, limit, [10, 20, 31]);
         assert_eq!(tx.commit_with_limit(limit), Err(Fault::VersionExhausted));
         state(&db, &scratch, limit, [10, 20, 31]);
-        assert_eq!(
-            NorecWithCounters::take_counters(&mut scratch),
-            counts(1, 1, 2)
-        );
-
         let mut tx = NorecWithCounters::begin(&db, &mut scratch).unwrap();
         tx.write(1, 99).unwrap();
         let result = if limit == MAX_SEQUENCE {
@@ -314,10 +309,64 @@ fn exhaustion_is_checked_again_before_a_second_cas_and_readers_still_finish() {
         assert_eq!(tx.read(2), Ok(31));
         tx.commit_with_limit(limit).unwrap();
         state(&db, &scratch, limit, [10, 20, 31]);
+        NorecWithCounters::rebase(&mut db).unwrap();
+        state(&db, &scratch, 0, [10, 20, 31]);
+        // Exactly one failed CAS and a successful validation. The new
+        // snapshot hit the limit before CAS #2. Rebase preserves counts.
+        assert_eq!(
+            NorecWithCounters::take_counters(&mut scratch),
+            counts(1, 1, 2)
+        );
         assert_eq!(
             NorecWithCounters::take_counters(&mut scratch),
             counts(0, 0, 0)
         );
+        let mut tx = NorecWithCounters::begin(&db, &mut scratch).unwrap();
+        assert_eq!(tx.read(2), Ok(31));
+        tx.write(0, 11).unwrap();
+        tx.write(1, 21).unwrap();
+        tx.commit_with_limit(limit).unwrap();
+        state(&db, &scratch, 2, [11, 21, 31]);
+    }
+}
+
+#[test]
+fn rebase_rejects_odd_and_handles_empty_and_repeated_cycles() {
+    struct Trace;
+    impl Observer for Trace {
+        fn step(_: Step) {
+            panic!("maintenance must not invoke attempt instrumentation")
+        }
+    }
+    let mut empty = Norec::init([]);
+    Bounded::<Trace, ()>::rebase(&mut empty).unwrap();
+    let mut db = fixture();
+    let mut scratch = Norec::scratch::<3, 3>();
+    for odd in [1, 3, u32::MAX] {
+        db.seq.store(odd, SeqCst);
+        assert_eq!(Norec::rebase(&mut db), Err(RebaseError::Locked));
+        assert_eq!(NorecWithCounters::rebase(&mut db), Err(RebaseError::Locked));
+        state(&db, &scratch, odd, [10, 20, 30]);
+    }
+    db.seq.store(0, SeqCst);
+    for cycle in 0..3 {
+        let old = [10 + cycle, 20 + cycle, 30 + cycle];
+        for _ in 0..2 {
+            Bounded::<Trace, Counts>::rebase(&mut db).unwrap();
+            state(&db, &scratch, 0, old);
+        }
+        let mut tx = Norec::begin(&db, &mut scratch).unwrap();
+        for (i, v) in old.into_iter().enumerate() {
+            assert_eq!(tx.read(i), Ok(v));
+            tx.write(i, v + 1).unwrap();
+        }
+        tx.commit_with_limit(2).unwrap();
+        let new = old.map(|v| v + 1);
+        state(&db, &scratch, 2, new);
+        let mut tx = Norec::begin(&db, &mut scratch).unwrap();
+        tx.write(2, 0).unwrap();
+        assert_eq!(tx.commit_with_limit(2), Err(Fault::VersionExhausted));
+        state(&db, &scratch, 2, new);
     }
 }
 

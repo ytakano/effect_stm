@@ -104,3 +104,115 @@ fn main() {
         );
     }
 }
+
+#[test]
+fn segmented_rebase_requires_the_entire_owner_and_return_of_growth_rights() {
+    let package = Package::new();
+    let path = package.0.join("Cargo.toml");
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let backends = crates.join("stm-backends");
+    let host = crates.join("stm-host");
+    let mut manifest = fs::read_to_string(&path).unwrap();
+    manifest.push_str(&format!(
+        "stm-backends = {{ path = {backends:?}, features = [\"tl2-bounded\", \"norec-bounded\", \"global-try\"] }}\nstm-host = {{ path = {host:?} }}\n"
+    ));
+    fs::write(&path, manifest).unwrap();
+    let source = r#"
+use renamed::{Attempt, Backend, PoolOwner, Policy, SegmentedError, spi::SegmentedStore};
+use stm_backends::{GlobalLock, Norec, Tl2};
+use stm_host::{Manager, PoolStore, Resumed};
+renamed::stm_module! {
+    pub mod m {
+        pub transaction push(p: SegmentedPool<2,1,1>) -> u32 {
+            let x = alloc(p);
+            write(p.root, x);
+            1
+        }
+    }
+}
+fn exercise(mut db: PoolStore<Norec,13,2,1,1>, shortage: SegmentedError) {
+    let policy = Policy::max_attempts(1).unwrap();
+    let mut manager = Manager::<Norec>::new(policy).unwrap();
+    BODY
+}
+fn main() {}
+"#;
+    for (case, acquire, finish) in [
+        (
+            "guard",
+            "let mut cx = Norec::scratch::<1,1>(); let tx = db.begin(&mut cx).unwrap();",
+            "tx.abort();",
+        ),
+        (
+            "handle",
+            "let pool = db.pool();",
+            "let _ = m::push::bind(&db, pool);",
+        ),
+        (
+            "bound",
+            "let call = m::push::bind(&db, db.pool()).unwrap();",
+            "let _ = call.run(&mut m::Context::<Norec,8,8>::new(), policy);",
+        ),
+        (
+            "reservation",
+            "let right = db.reserve(shortage, &mut manager).result.unwrap().unwrap();",
+            "right.park().unwrap();",
+        ),
+        (
+            "prepared",
+            "let right = db.reserve(shortage, &mut manager).result.unwrap().unwrap().prepare(&mut manager).unwrap();",
+            "right.park().unwrap();",
+        ),
+        (
+            "cancellation",
+            "let right = db.reserve(shortage, &mut manager).result.unwrap().unwrap().cancel(&mut manager).result.unwrap_err().pending;",
+            "assert!(right.park().is_ok());",
+        ),
+    ] {
+        let maintain = "db.rebase().unwrap();";
+        package.check_source(
+            &format!("finished_{case}"),
+            &source.replace("BODY", &format!("{acquire} {finish} {maintain}")),
+            None,
+        );
+        package.check_source(
+            &format!("live_{case}"),
+            &source.replace("BODY", &format!("{acquire} {maintain} {finish}")),
+            Some(("E0502", "`db`")),
+        );
+    }
+    for (case, body, error, name) in [
+        (
+            "private_prefix",
+            "let _ = &mut db.store;",
+            "E0616",
+            "`store`",
+        ),
+        (
+            "owner_only",
+            "let mut raw = stm_host::Store::<Tl2,1,1>::try_new([0],1,&[]).unwrap(); raw.rebase().unwrap();",
+            "E0599",
+            "`rebase`",
+        ),
+        (
+            "unsupported",
+            "let mut global = PoolStore::<GlobalLock,13,2,1,1>::try_new([0;13],1,4096).unwrap(); global.rebase().unwrap();",
+            "E0599",
+            "`rebase`",
+        ),
+        (
+            "twice",
+            "let right = db.reserve(shortage, &mut manager).result.unwrap().unwrap(); right.park().unwrap(); right.park().unwrap();",
+            "E0382",
+            "`right`",
+        ),
+        (
+            "cancel_only",
+            "if let Some(Resumed::Cancel(r)) = db.resume_growth().unwrap() { r.publish(&mut manager); }",
+            "E0599",
+            "`publish`",
+        ),
+    ] {
+        package.check_source(case, &source.replace("BODY", body), Some((error, name)));
+    }
+}

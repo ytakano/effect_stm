@@ -233,3 +233,114 @@ fn pair_log_limits_and_reuse() {
     limits::<Tl2>();
     limits::<Norec>();
 }
+
+#[test]
+fn parked_publication_and_cross_segment_links_survive_rebase() {
+    use stm_backends::{NorecWithCounters, Tl2WithCounters};
+    use stm_host::Resumed;
+    use stm_spi::SegmentedRebase;
+
+    fn check_request<B: SegmentedRebase>(
+        db: &Db<B>,
+        model: &mut State,
+        cx: &mut Context<B>,
+        op: Op,
+    ) -> Result<Value, SegmentedError> {
+        let expected = model.apply(op, db.owner_id());
+        let report = call(db, cx, op, policy());
+        assert_eq!(
+            (report.result, report.attempts, report.conflicts),
+            (expected, 1, 0)
+        );
+        check(db, model, 0, 0);
+        expected
+    }
+
+    fn run<B: SegmentedRebase>() {
+        let mut state = State::new::<B>();
+        let mut db = Db::<B>::try_new([0; 13], 1, state.budget).unwrap();
+        let mut cx = Context::new();
+        let mut m = Manager::new(policy()).unwrap();
+        check_request(&db, &mut state, &mut cx, Op::Push(record(40))).unwrap();
+        let push = Op::Push(record(60));
+        let shortage = check_request(&db, &mut state, &mut cx, push).unwrap_err();
+        let r = db.reserve(shortage, &mut m);
+        assert_eq!((r.attempts, r.conflicts), (1, 0));
+        state.reserve();
+        r.result
+            .unwrap()
+            .unwrap()
+            .prepare(&mut m)
+            .unwrap()
+            .park()
+            .unwrap();
+        db.rebase().unwrap();
+        check(&db, &state, 0, 1);
+        let Some(Resumed::Prepared(p)) = db.resume_growth().unwrap() else {
+            panic!()
+        };
+        let r = p.publish(&mut m);
+        assert_eq!((r.attempts, r.conflicts), (1, 0));
+        r.result.unwrap();
+        state.publish();
+        check_request(&db, &mut state, &mut cx, push).unwrap();
+        let old_head = snapshot(&db)[0];
+        for n in 0..3 {
+            let pair = |abort| Op::Replace(record(30 + n), record(70 - n), abort);
+            db.rebase().unwrap();
+            check(&db, &state, 0, n);
+            assert_eq!(
+                check_request(&db, &mut state, &mut cx, pair(true)),
+                Err(SegmentedError::Stm(Error::Aborted(7)))
+            );
+            check_request(&db, &mut state, &mut cx, pair(false)).unwrap();
+            db.rebase().unwrap();
+            check(&db, &state, 0, n);
+            assert_eq!(
+                check_request(&db, &mut state, &mut cx, Op::Sum(false)),
+                Ok(Value::Word(100))
+            );
+        }
+        check_request(&db, &mut state, &mut cx, Op::Pop).unwrap();
+        db.rebase().unwrap();
+        check_request(&db, &mut state, &mut cx, push).unwrap();
+        assert_ne!(old_head, snapshot(&db)[0]);
+
+        // Only this fixture may reintroduce an old, well-formed reference.
+        // The second node now has a higher generation. Rebase cannot make
+        // the old reference valid again or clear generation exhaustion.
+        let mut seed = B::scratch::<0, 1>();
+        let mut tx = db.begin(&mut seed).unwrap();
+        tx.write(0, old_head).unwrap();
+        tx.commit().unwrap();
+        let stale = snapshot(&db);
+        for _ in 0..2 {
+            db.rebase().unwrap();
+            let r = call(&db, &mut cx, Op::Pop, policy());
+            assert_eq!(
+                (r.result, r.attempts, r.conflicts),
+                (Err(SegmentedError::Stm(Error::InvalidRef)), 1, 0)
+            );
+            assert_eq!(snapshot(&db), stale);
+        }
+        let mut tx = db.begin(&mut seed).unwrap();
+        tx.write(0, state.image()[0]).unwrap();
+        tx.commit().unwrap();
+        check_request(&db, &mut state, &mut cx, Op::Pop).unwrap();
+        let mut tx = db.begin(&mut seed).unwrap();
+        tx.write(17, (u32::MAX >> 2) << 1).unwrap();
+        tx.commit().unwrap();
+        let retired = snapshot(&db);
+        db.rebase().unwrap();
+        let r = call(&db, &mut cx, push, policy());
+        assert_eq!(
+            (r.result, r.attempts, r.conflicts),
+            (Err(SegmentedError::Stm(Error::GenerationExhausted)), 1, 0)
+        );
+        assert_eq!(snapshot(&db), retired);
+    }
+    run::<Tl2>();
+    run::<Tl2WithCounters>();
+    run::<Norec>();
+    run::<NorecWithCounters>();
+}

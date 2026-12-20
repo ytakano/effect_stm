@@ -322,6 +322,36 @@ fn failed_validation_can_consume_the_last_reservation() {
 }
 
 #[test]
+fn prepared_segments_must_still_have_initial_lock_words() {
+    let mut cells = [Tl2::init_cell(9), Tl2::init_cell(8)];
+    for word in [1, 2, u32::MAX - 1, u32::MAX] {
+        cells[1].lock.store(word, SeqCst);
+        let locked = word & LOCKED != 0;
+        assert_eq!(
+            Tl2::check_segment(&cells, true),
+            Err(if locked {
+                RebaseError::Locked
+            } else {
+                RebaseError::Mismatch
+            })
+        );
+        assert_eq!(
+            Tl2WithCounters::check_segment(&cells, false),
+            if locked {
+                Err(RebaseError::Locked)
+            } else {
+                Ok(())
+            }
+        );
+        assert_eq!(cells[1].lock.load(SeqCst), word);
+    }
+    cells[1].lock.store(20, SeqCst);
+    Tl2::reset_segment(&mut cells);
+    Tl2::check_segment(&cells, true).unwrap();
+    assert_eq!(cells.map(Tl2::into_value), [9, 8]);
+}
+
+#[test]
 fn rebase_rejects_any_locked_word_before_changing_anything() {
     let mut store = Tl2::init([10, 20]);
     update(&store, 0, 11).unwrap();

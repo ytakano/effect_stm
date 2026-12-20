@@ -116,6 +116,34 @@ cargo +stable test --locked -p stm-conformance --test rebase
 cargo +stable test --locked -p stm-conformance --test visibility rebase -- --nocapture
 ```
 
+## 固定長 NOrec の排他保守
+
+`norec-bounded` の `Norec` と `NorecWithCounters` も
+[固定長 TL2 の停止・合流・再共有手順](#固定長-tl2-の排他保守)を使う。
+上の例で `Tl2` を `Norec` に置き換えられる。区画を使う両方式は
+[ホスト所有者の保守](../stm-host/README.md#区画版の排他保守と再開)を使う。
+
+[NOrec](src/norec.rs) の安定したシーケンス番号は偶数で、0から2ずつ
+2³²−2 まで進む。初回 CAS に失敗して再検証が成功しても、新しい番号で
+次の偶数を発行できなければ2回目の CAS の前に `VersionExhausted` で要求を終了する。
+未確定の変更を破棄し、確定値とシーケンス番号を保つ。上限でも読取専用の要求は完了できる。
+
+全利用者の終了後に `db.rebase()` で番号を1回読む。奇数なら `RebaseError::Locked` で
+何も変更せず停止し、偶数なら0を1回格納する。どちらも `SeqCst` を使う。
+セル別の版がないため時間、追加作業領域、スタックは O(1)。割当とデータ配列のコピーはない。
+通常の試行の CAS、再検証回数、保持時間の上限は従来と同じである。
+
+```sh
+cargo +stable test --locked -p stm-backends --no-default-features --features norec-bounded
+cargo +stable test --locked -p stm-conformance --test rebase
+cargo +stable test --release --locked -p stm-conformance --test rebase
+```
+
+[小さい上限と実上限の試験](src/norec/tests.rs)に加え、
+[生成コードの試験](../stm-conformance/tests/rebase.rs)では実上限まであと2回の新しいストアを使う。
+無関係なセルへの2更新を挟み、再検証1回、CAS 1回、要求1試行での枯渇、
+保守後の診断値と同じ作業領域での再更新を照合する。
+
 ## DCTL
 
 [実装](src/dctl.rs) · [解説](../../docs/papers/dctl.md) · [保存版の原論文](../../docs/papers/pdf/dctl.pdf) Algorithms 1〜4、§4
