@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
-use stm_backends::{GlobalLock, Norec, NorecWithCounters, Tl2, Tl2WithCounters};
+use stm_backends::{
+    Dcotl, DcotlWithCounters, Dctl, DctlWithCounters, GlobalLock, Multiverse,
+    MultiverseWithCounters, Norec, NorecWithCounters, Tl2, Tl2WithCounters, TwoPlsf,
+    TwoPlsfWithCounters,
+};
 use stm_host::{BindError, InitError, Store};
 use stm_spi::{
     Attempt, Backend, BeginError, ConflictReason, Fault, SegmentedBackend, SegmentedStore,
@@ -15,11 +19,24 @@ fn example<B: SegmentedBackend>() -> Example<B> {
 
 fn check<B: SegmentedBackend>(db: &Example<B>, expected: [u32; 5]) {
     let mut cx = B::scratch::<5, 0>();
-    let mut tx = db.begin_exclusive(&mut cx).unwrap();
-    for (slot, value) in expected.into_iter().enumerate() {
-        assert_eq!(tx.read(slot), Ok(value));
+    // A separate DCTL observer can see a different writer at the same tick.
+    // Its first read conflict advances the clock for one fresh observation.
+    'observe: for first in [true, false] {
+        let mut tx = db.begin_exclusive(&mut cx).unwrap();
+        for (slot, value) in expected.into_iter().enumerate() {
+            let observed = tx.read(slot);
+            if first
+                && (B::ID.starts_with("dctl-") || B::ID.starts_with("dcotl-"))
+                && observed == Err(Fault::Conflict(ConflictReason::Read))
+            {
+                tx.abort();
+                continue 'observe;
+            }
+            assert_eq!(observed, Ok(value));
+        }
+        tx.commit().unwrap();
+        break;
     }
-    tx.commit().unwrap();
 }
 
 fn commit_abort_reuse<B: SegmentedBackend>() {
@@ -125,6 +142,14 @@ fn fixed_prefix_and_two_segments_share_one_attempt() {
     exercise::<Norec>();
     exercise::<Tl2WithCounters>();
     exercise::<NorecWithCounters>();
+    exercise::<Dctl>();
+    exercise::<DctlWithCounters>();
+    exercise::<Dcotl>();
+    exercise::<DcotlWithCounters>();
+    exercise::<TwoPlsf>();
+    exercise::<TwoPlsfWithCounters>();
+    exercise::<Multiverse>();
+    exercise::<MultiverseWithCounters>();
 }
 
 #[test]
@@ -188,7 +213,12 @@ fn failed_global_start_drops_only_the_contenders_table_borrow() {
     check(&db, [10, 20, 30, 40, 50]);
 }
 
-fn stale_read<B: SegmentedBackend>(failed_cas_count: u64, successful_cas_count: u64) {
+fn stale_read<B: SegmentedBackend>(
+    reason: ConflictReason,
+    failed_cas_count: u64,
+    validations: u64,
+    successful_cas_count: u64,
+) {
     let db = example::<B>();
     let mut a = B::scratch::<1, 3>();
     let mut b = B::scratch::<0, 1>();
@@ -200,13 +230,10 @@ fn stale_read<B: SegmentedBackend>(failed_cas_count: u64, successful_cas_count: 
     for slot in [3, 1, 0] {
         tx.write(slot, 99).unwrap();
     }
-    assert_eq!(
-        tx.commit(),
-        Err(Fault::Conflict(ConflictReason::Validation))
-    );
+    assert_eq!(tx.commit(), Err(Fault::Conflict(reason)));
     let counts = B::take_counters(&mut a).unwrap();
     assert_eq!(counts.cas_attempts, Some(failed_cas_count));
-    assert_eq!(counts.validations, Some(1));
+    assert_eq!(counts.validations, Some(validations));
     check(&db, [10, 20, 30, 39, 50]);
     let mut tx = db.begin(&mut a).unwrap();
     for slot in [3, 1, 0] {
@@ -222,8 +249,13 @@ fn stale_read<B: SegmentedBackend>(failed_cas_count: u64, successful_cas_count: 
 
 #[test]
 fn intervening_change_invalidates_a_read_in_the_write_set() {
-    stale_read::<Tl2WithCounters>(4, 4);
-    stale_read::<NorecWithCounters>(1, 1);
+    use ConflictReason::{Validation, WriteLock};
+    stale_read::<Tl2WithCounters>(Validation, 4, 1, 4);
+    stale_read::<NorecWithCounters>(Validation, 1, 1, 1);
+    stale_read::<DctlWithCounters>(WriteLock, 4, 0, 3);
+    stale_read::<DcotlWithCounters>(Validation, 4, 1, 3);
+    // After losing the sequence CAS the same scratch registers on restart.
+    stale_read::<MultiverseWithCounters>(WriteLock, 1, 1, 2);
 }
 
 #[test]
@@ -233,6 +265,7 @@ fn writeback_never_reenters_the_table_and_unlocks_before_releasing_it() {
     use stm_spi::SegmentGuard;
 
     static STORES: AtomicUsize = AtomicUsize::new(0);
+    static CLEARS: AtomicUsize = AtomicUsize::new(0);
     static DROPPED_AT: AtomicUsize = AtomicUsize::new(0);
     static REENTERED: AtomicBool = AtomicBool::new(false);
 
@@ -241,6 +274,9 @@ fn writeback_never_reenters_the_table_and_unlocks_before_releasing_it() {
         fn step(step: Step) {
             if matches!(step, Step::Store(_)) {
                 STORES.fetch_add(1, SeqCst);
+            }
+            if matches!(step, Step::FetchAnd(_)) {
+                CLEARS.fetch_add(1, SeqCst);
             }
         }
     }
@@ -256,28 +292,76 @@ fn writeback_never_reenters_the_table_and_unlocks_before_releasing_it() {
     }
     impl<C> Drop for Borrow<'_, C> {
         fn drop(&mut self) {
-            DROPPED_AT.store(STORES.load(SeqCst), SeqCst);
+            DROPPED_AT.store(STORES.load(SeqCst) + CLEARS.load(SeqCst), SeqCst);
         }
     }
 
-    fn exercise<B: SegmentedBackend>(expected_stores: usize) {
+    fn reset() {
+        CLEARS.store(0, SeqCst);
+        REENTERED.store(false, SeqCst);
         STORES.store(0, SeqCst);
         DROPPED_AT.store(0, SeqCst);
+    }
+
+    fn exercise<B: SegmentedBackend>(expected_stores: usize, expected_clears: usize) {
+        reset();
         let store = B::init([0]);
-        let cells = [B::init_cell(1), B::init_cell(2)];
-        let mut cx = B::scratch::<0, 3>();
+        let cells = [1, 2, 3].map(B::init_cell);
+        let mut cx = B::scratch::<2, 3>();
         let mut tx = B::begin_with_segments(&store, &mut cx, Borrow(&cells)).unwrap();
+        // Both a read-only slot and an upgraded slot need reader cleanup.
+        assert_eq!(tx.read(3), Ok(3));
+        assert_eq!(tx.read(1), Ok(1));
         tx.write(2, 20).unwrap();
         tx.write(0, 30).unwrap();
         tx.write(1, 10).unwrap();
         tx.commit().unwrap();
         assert_eq!(STORES.load(SeqCst), expected_stores);
-        assert_eq!(DROPPED_AT.load(SeqCst), expected_stores);
+        assert_eq!(CLEARS.load(SeqCst), expected_clears);
+        assert_eq!(DROPPED_AT.load(SeqCst), expected_stores + expected_clears);
         assert!(!REENTERED.load(SeqCst));
         assert_eq!(B::into_values(store), [30]);
-        assert_eq!(cells.map(B::into_value), [10, 20]);
+        assert_eq!(cells.map(B::into_value), [10, 20, 3]);
     }
-    exercise::<model::Global<Trace>>(4);
-    exercise::<model::Tl2<Trace>>(6);
-    exercise::<model::Norec<Trace>>(4);
+    exercise::<model::Global<Trace>>(4, 0);
+    exercise::<model::Tl2<Trace>>(6, 0);
+    exercise::<model::Norec<Trace>>(4, 0);
+    exercise::<model::Dctl<Trace>>(9, 0);
+    exercise::<model::Dcotl<Trace>>(9, 0);
+    // Clear two reader bits and the participant bit before dropping the guard.
+    exercise::<model::TwoPlsf<Trace>>(6, 3);
+    exercise::<model::Multiverse<Trace>>(7, 0);
+
+    // A registered reader forces the first writeback to target history.
+    // Hold it across a second update and check the whole old snapshot.
+    type Mv = model::Multiverse<Trace>;
+    let store = Mv::init([0]);
+    let cells = [1, 2].map(Mv::init_cell);
+    let mut reader = Mv::scratch::<3, 0>();
+    let mut writer = Mv::scratch::<0, 3>();
+    let mut stale = Mv::begin_with_segments(&store, &mut reader, Borrow(&cells)).unwrap();
+    let mut first = Mv::begin_with_segments(&store, &mut writer, Borrow(&cells)).unwrap();
+    first.write(0, 3).unwrap();
+    first.commit().unwrap();
+    assert_eq!(stale.read(0), Err(Fault::Conflict(ConflictReason::Read)));
+    stale.abort();
+    let mut registered = Mv::begin_with_segments(&store, &mut reader, Borrow(&cells)).unwrap();
+    reset();
+    let mut second = Mv::begin_with_segments(&store, &mut writer, Borrow(&cells)).unwrap();
+    for (slot, value) in [30, 10, 20].into_iter().enumerate() {
+        second.write(slot, value).unwrap();
+    }
+    second.commit().unwrap();
+    // Three history words, value and version per destination, then sequence.
+    assert_eq!(STORES.load(SeqCst), 16);
+    assert_eq!(DROPPED_AT.load(SeqCst), 16);
+    assert!(!REENTERED.load(SeqCst));
+    reset();
+    for (slot, value) in [3, 1, 2].into_iter().enumerate() {
+        assert_eq!(registered.read(slot), Ok(value));
+    }
+    registered.commit().unwrap();
+    assert_eq!(DROPPED_AT.load(SeqCst), 1);
+    assert_eq!(Mv::into_values(store), [30]);
+    assert_eq!(cells.map(Mv::into_value), [10, 20]);
 }

@@ -3,12 +3,14 @@
 //! writer blocks new readers, but may only publish after existing readers
 //! leave. Priority affects waiting only, never authority to access a value.
 
+use crate::layout::{Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
     diagnostics::{Counts, Diagnostics},
 };
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Rebase, RebaseError};
+use stm_spi::{SegmentGuard, SegmentedBackend, SegmentedRebase};
 
 const SLOTS: usize = u32::BITS as usize;
 const ADMISSION_TRIES: usize = 4;
@@ -27,7 +29,7 @@ pub struct Bounded<H, D>(PhantomData<(H, D)>);
 
 // Both lock fields lie within the endpoints checked for private placement.
 #[repr(C)]
-struct Cell {
+pub struct Cell {
     value: AtomicU32,
     readers: AtomicU32,
     writer: AtomicU32,
@@ -65,7 +67,16 @@ struct Worker<'a, const N: usize, H> {
     hook: PhantomData<H>,
 }
 
-pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer, D> {
+pub struct Tx<
+    'a,
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D,
+    L: Layout<Cell> = (),
+> {
+    layout: L,
     worker: Worker<'a, N, H>,
     scratch: &'a mut Scratch<R, W, D>,
     acquired: usize,
@@ -83,11 +94,7 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
 
     fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
         Store {
-            cells: initial.map(|v| Cell {
-                value: AtomicU32::new(v),
-                readers: AtomicU32::new(0),
-                writer: AtomicU32::new(0),
-            }),
+            cells: initial.map(Self::init_cell),
             active: AtomicU32::new(0),
             clock: AtomicU32::new(1),
             announced: [const { AtomicU32::new(0) }; SLOTS],
@@ -95,7 +102,7 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
     }
 
     fn into_values<const N: usize>(store: Store<N>) -> [u32; N] {
-        store.cells.map(|c| c.value.into_inner())
+        store.cells.map(Self::into_value)
     }
 
     fn scratch<const R: usize, const W: usize>() -> Scratch<R, W, D> {
@@ -115,6 +122,25 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W, D>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
+        Tx::begin(store, scratch, ())
+    }
+}
+
+impl<
+    'a,
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D: Diagnostics,
+    L: Layout<Cell>,
+> Tx<'a, N, R, W, H, D, L>
+{
+    fn begin(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W, D>,
+        layout: L,
+    ) -> Result<Self, Fault> {
         scratch.log.reset();
         for _ in 0..ADMISSION_TRIES {
             let used = atomic::load::<H>(&store.active);
@@ -124,6 +150,7 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
             scratch.counts.cas();
             if atomic::cas::<H>(&store.active, used, used | bit).is_ok() {
                 return Ok(Tx {
+                    layout,
                     worker: Worker {
                         store,
                         bit,
@@ -139,6 +166,36 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
     }
 }
 
+impl<H: Observer, D: Diagnostics> SegmentedBackend for Bounded<H, D> {
+    type Cell = Cell;
+    fn init_cell(value: u32) -> Cell {
+        Cell {
+            value: AtomicU32::new(value),
+            readers: AtomicU32::new(0),
+            writer: AtomicU32::new(0),
+        }
+    }
+    fn into_value(cell: Cell) -> u32 {
+        cell.value.into_inner()
+    }
+
+    type SegmentTx<'a, const N: usize, const R: usize, const W: usize, G: SegmentGuard<Cell>> =
+        Tx<'a, N, R, W, H, D, Segments<G>>;
+    fn begin_with_segments<
+        'a,
+        const N: usize,
+        const R: usize,
+        const W: usize,
+        G: SegmentGuard<Cell>,
+    >(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W, D>,
+        guard: G,
+    ) -> Result<Self::SegmentTx<'a, N, R, W, G>, Fault> {
+        Tx::begin(store, scratch, Segments(guard))
+    }
+}
+
 #[cfg(feature = "test-hooks")]
 impl<H: Observer, D: Diagnostics> crate::model::FixedFixture for Bounded<H, D> {
     type Instrumented<T: Observer> = Bounded<T, D>;
@@ -148,6 +205,46 @@ impl<H: Observer, D: Diagnostics> crate::model::FixedFixture for Bounded<H, D> {
         atomic::reset(&store.clock, u32::MAX - 2);
         store
     }
+}
+
+#[cfg(feature = "test-hooks")]
+impl<H: Observer, D: Diagnostics> crate::model::SegmentFixture for Bounded<H, D> {
+    fn near_limit<const N: usize>(initial: [u32; N]) -> Store<N> {
+        <Self as crate::model::FixedFixture>::near_boundary(initial)
+    }
+
+    fn fixed_image<const N: usize>(store: &Store<N>) -> (u32, [(u32, u32); N]) {
+        (
+            atomic::load::<Native>(&store.clock),
+            store.cells.each_ref().map(Self::cell_image),
+        )
+    }
+
+    fn cell_image(cell: &Cell) -> (u32, u32) {
+        (
+            atomic::load::<Native>(&cell.value),
+            atomic::load::<Native>(&cell.writer),
+        )
+    }
+}
+
+/// A new orphaned lock for negative owner-side maintenance tests.
+#[cfg(feature = "test-hooks")]
+pub fn two_plsf_locked_cell(value: u32) -> Cell {
+    let cell = TwoPlsf::init_cell(value);
+    atomic::reset(&cell.writer, 1);
+    cell
+}
+
+/// A fresh fixture with an advanced clock and its last cell locked.
+#[cfg(feature = "test-hooks")]
+pub fn two_plsf_locked_prefix<const N: usize>(initial: [u32; N]) -> Store<N> {
+    let store = TwoPlsf::init(initial);
+    atomic::reset(&store.clock, 2);
+    if let Some(cell) = store.cells.last() {
+        atomic::reset(&cell.writer, 1);
+    }
+    store
 }
 
 impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
@@ -160,17 +257,31 @@ impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
                 return Err(RebaseError::Registered);
             }
         }
-        for cell in &store.cells {
+        Self::check_segment(&store.cells, false)?;
+        // An old priority cannot be compared with a reused one.
+        atomic::reset(&store.clock, 1);
+        Ok(())
+    }
+}
+
+impl<H: Observer, D: Diagnostics> SegmentedRebase for Bounded<H, D> {
+    fn fixed_word<const N: usize>(store: &mut Store<N>, slot: usize) -> Option<u32> {
+        Some(atomic::load::<Native>(&store.cells.get(slot)?.value))
+    }
+
+    fn check_segment(cells: &[Cell], _: bool) -> Result<(), RebaseError> {
+        for cell in cells {
             if atomic::load::<Native>(&cell.readers) != 0
                 || atomic::load::<Native>(&cell.writer) != 0
             {
                 return Err(RebaseError::Locked);
             }
         }
-        // An old priority cannot be compared with a reused one.
-        atomic::reset(&store.clock, 1);
         Ok(())
     }
+
+    // Unlocked cells already have their initial metadata.
+    fn reset_segment(_: &mut [Cell]) {}
 }
 
 impl<const N: usize, H: Observer> Worker<'_, N, H> {
@@ -310,7 +421,9 @@ impl<const N: usize, H: Observer> Worker<'_, N, H> {
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D> Tx<'_, N, R, W, H, D> {
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>>
+    Tx<'_, N, R, W, H, D, L>
+{
     fn release(&mut self) {
         let worker = &mut self.worker;
         if worker.bit == 0 {
@@ -318,17 +431,30 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D> Tx<'_, N, R
         }
         let store = worker.store;
         for entry in self.scratch.log.writes().iter().take(self.acquired) {
-            atomic::store::<H>(&store.cells[entry.slot].writer, 0);
+            let cell = self
+                .layout
+                .get(&store.cells, entry.slot)
+                .expect("writer remains pinned");
+            atomic::store::<H>(&cell.writer, 0);
         }
         for entry in self.scratch.log.reads() {
-            atomic::clear_bit::<H>(&store.cells[entry.slot].readers, worker.bit);
+            let cell = self
+                .layout
+                .get(&store.cells, entry.slot)
+                .expect("reader remains pinned");
+            atomic::clear_bit::<H>(&cell.readers, worker.bit);
         }
+        self.leave();
+    }
+
+    fn leave(&mut self) {
+        let worker = &mut self.worker;
         if worker.priority != 0 {
             atomic::store::<H>(worker.announcement(worker.bit), 0);
         }
         // All provisional claims have already been removed locally.
         // No further access to any shared slot after releasing the bit.
-        atomic::clear_bit::<H>(&store.active, worker.bit);
+        atomic::clear_bit::<H>(&worker.store.active, worker.bit);
         worker.bit = 0;
         self.scratch.log.reset();
     }
@@ -340,31 +466,57 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D> Tx<'_, N, R
         let Scratch { log, counts } = &mut *self.scratch;
         let store = self.worker.store;
         for (slot, _) in log.sorted_write_metadata() {
-            self.worker.write_lock(&store.cells[slot], counts)?;
+            let cell = if L::SEGMENTED {
+                self.layout.get(&store.cells, slot)?
+            } else {
+                &store.cells[slot]
+            };
+            self.worker.write_lock(cell, counts)?;
             self.acquired += 1;
+        }
+        Ok(())
+    }
+
+    fn publish_segmented(&self) -> Result<(), Fault> {
+        let cells = &self.worker.store.cells;
+        let writes = self.scratch.log.writes();
+        let reads = self.scratch.log.reads();
+        let writer = self.layout.destinations::<W, _>(cells, writes)?;
+        // Even read-only slots must be pinned for the release pass. No
+        // external lookup can run once the first value has been stored.
+        let reader = if reads.is_empty() {
+            None
+        } else {
+            Some(self.layout.destinations::<R, _>(cells, reads)?)
+        };
+        for (i, entry) in writes.iter().enumerate() {
+            atomic::store::<H>(&writer(i, entry.slot).value, entry.value);
+        }
+        for (i, entry) in writes.iter().enumerate() {
+            atomic::store::<H>(&writer(i, entry.slot).writer, 0);
+        }
+        if let Some(reader) = reader {
+            for (i, entry) in reads.iter().enumerate() {
+                atomic::clear_bit::<H>(&reader(i, entry.slot).readers, self.worker.bit);
+            }
         }
         Ok(())
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D> Drop
-    for Tx<'_, N, R, W, H, D>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>> Drop
+    for Tx<'_, N, R, W, H, D, L>
 {
     fn drop(&mut self) {
         self.release();
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics> Attempt
-    for Tx<'_, N, R, W, H, D>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
+    Attempt for Tx<'_, N, R, W, H, D, L>
 {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
-        let cell = self
-            .worker
-            .store
-            .cells
-            .get(slot)
-            .ok_or(Fault::OutOfBounds)?;
+        let cell = self.layout.get(&self.worker.store.cells, slot)?;
         let Scratch { log, counts } = &mut *self.scratch;
         match log.read_with_scan(slot, || counts.scan())? {
             Read::Pending(value) => Ok(value),
@@ -381,9 +533,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
     }
 
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
-        if slot >= N {
-            return Err(Fault::OutOfBounds);
-        }
+        self.layout.get(&self.worker.store.cells, slot)?;
         let Scratch { log, counts } = &mut *self.scratch;
         log.write_with_scan(slot, value, (), || counts.scan())
     }
@@ -393,12 +543,21 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
             self.release();
             return Err(error);
         }
-        // Serialization point. All distinct writes are locked, all reads
-        // remain protected, and every slot was checked before publication.
-        for entry in self.scratch.log.writes() {
-            atomic::store::<H>(&self.worker.store.cells[entry.slot].value, entry.value);
+        // An update serializes once the last lock has been acquired.
+        if L::SEGMENTED && !self.scratch.log.writes().is_empty() {
+            if let Err(error) = self.publish_segmented() {
+                self.release();
+                return Err(error);
+            }
+            self.leave();
+        } else {
+            // Fixed slots were checked before logging. The fixed layout
+            // can reuse the ordinary release pass without a guard lookup.
+            for entry in self.scratch.log.writes() {
+                atomic::store::<H>(&self.worker.store.cells[entry.slot].value, entry.value);
+            }
+            self.release();
         }
-        self.release();
         Ok(())
     }
 
@@ -409,3 +568,6 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod segmented_tests;

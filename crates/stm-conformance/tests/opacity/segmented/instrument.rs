@@ -2,8 +2,9 @@
 //! response is delayed until the provisional segment has been recovered
 //! or installed and the actual table guard has been released.
 use super::*;
-use crate::observe::{Tx, emit};
+use crate::observe::{Tx, capture, emit};
 use std::{cell::Cell, sync::mpsc, time::Duration};
+use stm::Backend;
 type Pause = (mpsc::Sender<()>, mpsc::Receiver<()>);
 use stm_spi::{Attempt, SegmentGuard};
 
@@ -128,6 +129,7 @@ fn initialize<B: SegmentedBackend>() {
     let shortage = apply(&mut state, Op::Push(record(60))).unwrap_err();
     let right = db.reserve(shortage, &mut manager).result.unwrap().unwrap();
     state.reserve();
+    assert_eq!(snapshot(&db), state.image());
     let ready = std::thread::scope(|scope| {
         let (paused, wait) = mpsc::channel();
         let (resume, go) = mpsc::channel();
@@ -144,6 +146,7 @@ fn initialize<B: SegmentedBackend>() {
     });
     ready.publish(&mut manager).result.unwrap();
     state.publish();
+    assert_eq!(snapshot(&db), state.image());
     apply(&mut state, Op::Push(record(55))).unwrap();
     assert_eq!(apply(&mut state, Op::Sum(false)), Ok(Value::Word(100)));
 }
@@ -153,9 +156,13 @@ fn other_worker_can_recycle_while_initializing() {
     initialize::<Global<Recorder>>();
     initialize::<Tl2<Recorder>>();
     initialize::<Norec<Recorder>>();
+    initialize::<Dctl<Recorder>>();
+    initialize::<Dcotl<Recorder>>();
+    initialize::<TwoPlsf<Recorder>>();
+    initialize::<Multiverse<Recorder>>();
 }
 
-fn reuse_during_read<B: SegmentedBackend>(global: bool) {
+fn reuse_during_read<B: SegmentedBackend>() {
     use crate::observe::Gate;
     use Event::*;
     use stm_spi::SegmentedStore;
@@ -184,11 +191,17 @@ fn reuse_during_read<B: SegmentedBackend>(global: bool) {
         .unwrap();
     state.reserve();
     state.publish();
+    assert_eq!(snapshot(&db), state.image());
     update(&mut state, Op::Push(record(60))).unwrap();
     let old = state.image();
     assert_eq!(old[0], 6);
-    let mut shared = B::scratch::<0, 0>();
-    let holder = global.then(|| db.begin(&mut shared).unwrap());
+    let count = match B::ID {
+        stm_backends::GlobalLock::ID => 1,
+        stm_backends::TwoPlsf::ID => 32,
+        _ => 0,
+    };
+    let mut shared: Vec<_> = (0..count).map(|_| B::scratch::<0, 0>()).collect();
+    let holders: Vec<_> = shared.iter_mut().map(|cx| db.begin(cx).unwrap()).collect();
     let result = std::thread::scope(|scope| {
         let db = &db;
         let (gate, port) = Gate::new();
@@ -204,7 +217,7 @@ fn reuse_during_read<B: SegmentedBackend>(global: bool) {
             let e = gate.next();
             first.push((0, e));
             if e.terminal() {
-                assert!(global);
+                assert!(count > 0);
                 assert_eq!(e, Began(Err(Fault::Conflict(ConflictReason::Begin))));
                 break;
             }
@@ -212,23 +225,25 @@ fn reuse_during_read<B: SegmentedBackend>(global: bool) {
                 root = true
             }
             if root && matches!(e, ReadOut(_)) {
-                assert!(!global);
+                assert_eq!(count, 0);
                 assert_eq!(e, ReadOut(Ok(6)));
                 break;
             }
         }
-        // An active Global Lock reader would exclude the writer. Fail
-        // its first begin instead, then stop it before its next lock CAS.
-        if let Some(tx) = holder {
+        // A Global Lock or 2PLSF reader would exclude the writer. Fail
+        // its first begin instead, then pause before the next admission.
+        if count > 0 {
             gate.expect_retry();
-            tx.abort();
+            for tx in holders {
+                tx.abort();
+            }
         }
         assert_eq!(update(&mut state, Op::Pop), Ok(Value::Pair(record(60))));
         update(&mut state, Op::Push(record(80))).unwrap();
         let new = state.image();
         assert_eq!(new[0], 10);
         assert_eq!(new[20], 5);
-        if !global {
+        if count == 0 {
             loop {
                 let e = gate.next();
                 first.push((0, e));
@@ -237,23 +252,35 @@ fn reuse_during_read<B: SegmentedBackend>(global: bool) {
                     break;
                 }
             }
-            assert!(
-                first
-                    .iter()
-                    .any(|(_, e)| matches!(e, ReadOut(Err(Fault::Conflict(_)))))
-            );
+            let reason = if B::ID == stm_backends::Norec::ID {
+                ConflictReason::Validation
+            } else {
+                ConflictReason::Read
+            };
+            assert!(first.contains(&(0, ReadOut(Err(Fault::Conflict(reason))))));
             gate.expect_retry();
         }
         assert_eq!(history::failure(old, &first, None), None);
         let mut retry = vec![(0, Begin)];
+        let mut versioned = B::ID == stm_backends::Multiverse::ID;
         loop {
             let e = gate.next();
             retry.push((0, e));
+            if versioned && e == ReadOut(Ok(10)) {
+                assert!(retry.contains(&(0, Atomic(Step::Cas(Ok(0))))));
+                // Replace the same node once more while the registered
+                // reader still needs the second generation and its value.
+                assert_eq!(update(&mut state, Op::Pop), Ok(Value::Pair(record(80))));
+                update(&mut state, Op::Push(record(90))).unwrap();
+                assert_eq!(state.image()[0], 14);
+                versioned = false;
+            }
             if e.terminal() {
                 assert_eq!(e, Committed(Ok(())));
                 break;
             }
         }
+        assert!(!versioned);
         assert_eq!(history::failure(new, &retry, None), None);
         for (slot, expected) in [(0, 10), (20, 5), (18, 80), (14, 40)] {
             let i = retry.iter().position(|&e| e == (0, Read(slot))).unwrap();
@@ -271,9 +298,107 @@ fn reuse_during_read<B: SegmentedBackend>(global: bool) {
 
 #[test]
 fn generated_retry_reloads_the_recycled_root() {
-    reuse_during_read::<Global<Recorder>>(true);
-    reuse_during_read::<Tl2<Recorder>>(false);
-    reuse_during_read::<Norec<Recorder>>(false);
+    reuse_during_read::<Global<Recorder>>();
+    reuse_during_read::<Tl2<Recorder>>();
+    reuse_during_read::<Norec<Recorder>>();
+    reuse_during_read::<Dctl<Recorder>>();
+    reuse_during_read::<Dcotl<Recorder>>();
+    reuse_during_read::<TwoPlsf<Recorder>>();
+    reuse_during_read::<Multiverse<Recorder>>();
+}
+
+#[test]
+fn two_plsf_root_reader_prevents_reuse_until_it_finishes() {
+    use stm_spi::SegmentedStore;
+    type B = Observed<TwoPlsf<Recorder>>;
+    let mut state = State::new::<B>();
+    let mut db = Db::<B>::try_new([0; 13], 1, state.budget).unwrap();
+    let policy = Policy::max_attempts(1).unwrap();
+    let mut manager = Manager::new(policy).unwrap();
+    let case = cases().into_iter().find(|c| c.0 == "sum-pop").unwrap();
+    assert!(setup(case, &db, &mut state, &mut manager).is_none());
+    let mut scratch = B::scratch::<2, 0>();
+    let mut reader = db.begin(&mut scratch).unwrap();
+    assert_eq!(reader.read(0), Ok(6));
+    let mut cx = Context::new();
+    let (blocked, events) = capture(|| request(false, || call(&db, &mut cx, Op::Pop, policy)));
+    assert_eq!((blocked.attempts, blocked.conflicts), (1, 1));
+    assert_eq!(
+        blocked.result,
+        Err(SegmentedError::Stm(Error::RetryLimit {
+            last: ConflictReason::WriteLock
+        }))
+    );
+    assert!(events.contains(&Event::Wrote(Ok(()))));
+    assert!(events.contains(&Event::Atomic(Step::Store(1))));
+    assert_eq!(snapshot(&db), state.image());
+    assert_eq!(reader.read(20), Ok(5));
+    reader.commit().unwrap();
+    for op in [Op::Pop, Op::Push(record(80))] {
+        let r = call(&db, &mut cx, op, policy);
+        assert_eq!(
+            (r.result, r.attempts, r.conflicts),
+            (state.apply(op, db.owner_id()), 1, 0)
+        );
+        assert_eq!(snapshot(&db), state.image());
+    }
+    let mut reader = db.begin(&mut scratch).unwrap();
+    assert_eq!(reader.read(0), Ok(10));
+    reader.commit().unwrap();
+    // All participant, announcement and cell lock words must now be clear.
+    db.rebase().unwrap();
+    assert_eq!(snapshot(&db), state.image());
+}
+
+#[test]
+fn same_tick_inspector_conflicts_then_observes_every_new_cell() {
+    use Event::*;
+    fn run<B: SegmentedBackend>() {
+        let case = cases().into_iter().find(|c| c.0 == "inspect").unwrap();
+        let mut state = State::new::<Observed<B>>();
+        let db = Db::<Observed<B>>::try_new([0; 13], 1, state.budget).unwrap();
+        let mut manager = Manager::new(Policy::max_attempts(1).unwrap()).unwrap();
+        let ready = setup(case, &db, &mut state, &mut manager).unwrap();
+        let before = snapshot(&db);
+        assert_eq!(before, state.image());
+        let mut scratch = B::scratch::<5, 0>();
+        let (published, events) = capture(|| request(false, || ready.publish(&mut manager)));
+        assert_eq!((published.attempts, published.conflicts), (1, 0));
+        published.result.unwrap();
+        state.publish();
+        // No extra probe between publishing and the two attempts of the
+        // same inspector. Only its own first conflict advances the clock.
+        let mut read = || capture(|| request(false, || inspect(&db, &mut scratch)));
+        let (first, rejected) = read();
+        assert_eq!((first.attempts, first.conflicts), (1, 1));
+        assert_eq!(
+            first.result,
+            Err(SegmentedError::Stm(Error::RetryLimit {
+                last: ConflictReason::Read
+            }))
+        );
+        assert!(rejected.contains(&ReadOut(Err(Fault::Conflict(ConflictReason::Read)))));
+        assert_eq!(rejected.last(), Some(&Aborted));
+        let trace: Vec<_> = events
+            .into_iter()
+            .map(|e| (0, e))
+            .chain(rejected.into_iter().map(|e| (1, e)))
+            .collect();
+        assert_eq!(check::table(case, before, &trace), None);
+        assert_eq!(history::failure(before, &trace, Some(state.image())), None);
+        let (second, accepted) = read();
+        assert_eq!(
+            (second.result, second.attempts, second.conflicts),
+            (Ok(Value::Word(2)), 1, 0)
+        );
+        let trace: Vec<_> = accepted.into_iter().map(|e| (1, e)).collect();
+        assert_eq!(trace.last(), Some(&(1, Committed(Ok(())))));
+        assert_eq!(check::table(case, state.image(), &trace), None);
+        assert_eq!(history::failure(state.image(), &trace, None), None);
+        assert_eq!(snapshot(&db), state.image());
+    }
+    run::<Dctl<Recorder>>();
+    run::<Dcotl<Recorder>>();
 }
 
 impl<B: stm_spi::Rebase> stm_spi::Rebase for Observed<B> {

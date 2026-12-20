@@ -91,13 +91,13 @@ fn deferred_id_allocation_handles_cas_loss_and_exhaustion() {
         counts: Counts::default(),
     };
     assert!(matches!(
-        store.begin::<_, _, Rival, _, false>(&mut cx, &NEXT),
+        store.begin::<_, _, Rival, _, false, _>(&mut cx, &NEXT, ()),
         Err(Fault::Conflict(Begin))
     ));
     assert_eq!(cx.me, 0);
     state(&store, 2, [(4, 0, 0)]);
     let mut tx = store
-        .begin::<_, _, Native, _, false>(&mut cx, &NEXT)
+        .begin::<_, _, Native, _, false, _>(&mut cx, &NEXT, ())
         .unwrap();
     tx.write(0, 5).unwrap();
     tx.commit().unwrap();
@@ -115,7 +115,7 @@ fn deferred_id_allocation_handles_cas_loss_and_exhaustion() {
     cx.me = 0;
     for _ in 0..2 {
         assert!(matches!(
-            store.begin::<_, _, Native, _, false>(&mut cx, &next),
+            store.begin::<_, _, Native, _, false, _>(&mut cx, &next, ()),
             Err(Fault::VersionExhausted)
         ));
         assert_eq!((cx.me, next.load(SeqCst)), (0, LOCKED));

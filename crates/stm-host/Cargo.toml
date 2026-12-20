@@ -10,7 +10,7 @@ stm-spi.workspace = true
 stm.workspace = true
 
 [dev-dependencies]
-stm-backends = { workspace = true, features = ["global-try", "tl2-bounded", "norec-bounded", "test-hooks"] }
+stm-backends = { workspace = true, features = ["all-backends", "test-hooks"] }
 
 [lints]
 workspace = true

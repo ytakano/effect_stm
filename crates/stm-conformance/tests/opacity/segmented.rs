@@ -12,7 +12,7 @@ use std::{
     sync::Mutex,
 };
 use stm::{ConflictReason, Error, Fault, Policy, PoolOwner, SegmentedError};
-use stm_backends::model::{Global, Norec, Step, Tl2};
+use stm_backends::model::{Dcotl, Dctl, Global, Multiverse, Norec, Step, Tl2, TwoPlsf};
 use stm_host::{GrowthError, Manager};
 use stm_spi::SegmentedBackend;
 #[path = "segmented/check.rs"]
@@ -26,7 +26,7 @@ mod rebase;
 #[path = "../seglist/run.rs"]
 mod run;
 use model::*;
-use run::{call, snapshot};
+use run::{call, deferred_clock, snapshot};
 
 #[derive(Debug, Clone, Copy)]
 enum Action {
@@ -91,10 +91,9 @@ struct Run {
 
 // A trusted read-only SPI probe observes K and every cell in the new
 // segment, including value words that alloc would overwrite before use.
-fn inspect<B: SegmentedBackend>(db: &Db<B>) -> ResultRow {
+fn inspect<B: SegmentedBackend>(db: &Db<B>, scratch: &mut B::Scratch<5, 0>) -> ResultRow {
     use stm_spi::{Attempt, BeginError, SegmentedStore};
-    let mut scratch = B::scratch::<5, 0>();
-    let outcome = match db.begin(&mut scratch) {
+    let outcome = match db.begin(scratch) {
         Ok(mut tx) => {
             let result = tx.read(4).and_then(|k| {
                 if k == 2 {
@@ -146,6 +145,9 @@ fn setup<'a, B: SegmentedBackend>(
     let next = Op::Push(record(60));
     let shortage = call(db, &mut setup, next, policy).result.unwrap_err();
     assert_eq!(Err(shortage), state.apply(next, db.owner_id()));
+    if deferred_clock::<B>() {
+        assert_eq!(snapshot(db), state.image());
+    }
     let ready = db
         .reserve(shortage, manager)
         .result
@@ -166,6 +168,9 @@ fn setup<'a, B: SegmentedBackend>(
             Pending => unreachable!(),
         };
         if let Some(op) = action {
+            if deferred_clock::<B>() {
+                assert_eq!(snapshot(db), state.image());
+            }
             assert_eq!(
                 call(db, &mut setup, op, policy).result,
                 state.apply(op, db.owner_id())
@@ -223,7 +228,7 @@ fn phase<'a, B: SegmentedBackend>(
                     conflicts: r.conflicts,
                 }
             }
-            Inspect => inspect(db),
+            Inspect => inspect(db, &mut B::scratch()),
             Publish(_) => {
                 let mut slot = pending.lock().unwrap();
                 let r = slot
@@ -305,6 +310,48 @@ fn count_inspect(observed: &mut [usize; 2], result: &ResultRow) {
     }
 }
 
+// After successful publication a different worker at the same tick
+// cannot read K yet. An unrelated read conflict is not evidence of this.
+fn inspect_conflict(run: &Run) -> usize {
+    let conflict = Err(SegmentedError::Stm(Error::RetryLimit {
+        last: ConflictReason::Read,
+    }));
+    if run.results[1].result != conflict {
+        return 0;
+    }
+    assert!(run.results[0].result.is_ok());
+    let trace = &run.schedule.trace;
+    let release = trace
+        .iter()
+        .position(|e| *e == (0, Event::TableReleased(true)))
+        .unwrap();
+    let start = trace
+        .iter()
+        .position(|e| *e == (1, Event::TableAcquired))
+        .unwrap();
+    assert!(release < start);
+    assert!(
+        trace
+            .iter()
+            .filter(|(id, _)| *id == 1)
+            .filter_map(|(_, e)| {
+                if let Event::Read(slot) = e {
+                    Some(*slot)
+                } else {
+                    None
+                }
+            })
+            .eq([4])
+    );
+    1
+}
+
+fn inspect_coverage<B: SegmentedBackend>(observed: [usize; 2], conflicts: usize, rollback: bool) {
+    assert!(observed[0] > 0);
+    assert_eq!(observed[1] > 0, !rollback && !deferred_clock::<B>());
+    assert_eq!(conflicts > 0, !rollback && deferred_clock::<B>());
+}
+
 fn exhaust<B: SegmentedBackend>() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/stm-segmented-opacity");
     fs::create_dir_all(&dir).unwrap();
@@ -322,6 +369,7 @@ fn exhaust<B: SegmentedBackend>() {
         let mut conflicts = [0; 2];
         let mut late_conflicts = [0; 2];
         let mut observed = [0; 2];
+        let mut read_conflicts = 0;
         while let Some(prefix) = queue.pop() {
             let r = run::<B>(case, &prefix, Some(&mut queue));
             if prefixes == 0 {
@@ -353,6 +401,7 @@ fn exhaust<B: SegmentedBackend>() {
                 }
                 if matches!(case.2[id], Inspect) {
                     count_inspect(&mut observed, &r.results[id]);
+                    read_conflicts += inspect_conflict(&r);
                 }
             }
             let count = &mut counts[r.schedule.switches];
@@ -365,15 +414,16 @@ fn exhaust<B: SegmentedBackend>() {
         if case.0 == "writers" && B::ID != <Global<Recorder> as stm::Backend>::ID {
             assert!(late_conflicts.iter().all(|&n| n > 0));
         }
-        if case.0 == "inspect" {
-            assert!(observed.iter().all(|&n| n > 0))
-        }
-        if case.0 == "inspect-rollback" {
-            assert!(observed[0] > 0 && observed[1] == 0)
+        if let [Publish(rollback), Inspect] = case.2 {
+            inspect_coverage::<B>(observed, read_conflicts, rollback);
         }
         let completed = counts.iter().sum::<usize>();
         total += completed;
-        writeln!(log,"# {} completed={completed} by_preemptions={counts:?} prefixes={prefixes} max_ops={max:?} commits={wins:?} conflicts={conflicts:?} after_write={late_conflicts:?} inspect_k={observed:?}",case.0).unwrap();
+        write!(log,"# {} completed={completed} by_preemptions={counts:?} prefixes={prefixes} max_ops={max:?} commits={wins:?} conflicts={conflicts:?} after_write={late_conflicts:?} inspect_k={observed:?}",case.0).unwrap();
+        if deferred_clock::<B>() {
+            write!(log, " inspect_read_conflicts={read_conflicts}").unwrap();
+        }
+        writeln!(log).unwrap();
         log.flush().unwrap();
     }
     writeln!(
@@ -411,3 +461,11 @@ macro_rules! suite {
 suite!(Global, exhaustive_segmented_global, replay_segmented_global);
 suite!(Tl2, exhaustive_segmented_tl2, replay_segmented_tl2);
 suite!(Norec, exhaustive_segmented_norec, replay_segmented_norec);
+suite!(Dctl, exhaustive_segmented_dctl, replay_segmented_dctl);
+suite!(Dcotl, exhaustive_segmented_dcotl, replay_segmented_dcotl);
+suite!(TwoPlsf, exhaustive_segmented_2plsf, replay_segmented_2plsf);
+suite!(
+    Multiverse,
+    exhaustive_segmented_multiverse,
+    replay_segmented_multiverse
+);

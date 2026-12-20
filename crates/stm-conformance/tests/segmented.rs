@@ -8,9 +8,29 @@ use stm::{
     SegmentedError::{PoolExhausted, Stm},
     SegmentedReport,
 };
-use stm_backends::{GlobalLock, Norec, Tl2};
+use stm_backends::{Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf};
 use stm_host::{GrowthError, InitError, Manager, PoolStore};
-use stm_spi::{Attempt, Backend, SegmentedBackend};
+use stm_spi::{Attempt, Backend, ConflictReason, Fault, SegmentedBackend};
+
+macro_rules! all_backends {
+    ($check:ident $(, $arg:expr)*) => {
+        $check::<GlobalLock>($($arg),*);
+        $check::<Tl2>($($arg),*);
+        $check::<Norec>($($arg),*);
+        $check::<Dctl>($($arg),*);
+        $check::<Dcotl>($($arg),*);
+        $check::<TwoPlsf>($($arg),*);
+        $check::<Multiverse>($($arg),*);
+    }
+}
+
+fn same_tick<B: Backend>() -> bool {
+    matches!(B::ID, "dctl-bounded" | "dcotl-bounded")
+}
+
+fn after_other_writer<B: Backend>() -> (u32, u32) {
+    if same_tick::<B>() { (2, 1) } else { (1, 0) }
+}
 
 type Db<B> = PoolStore<B, 13, 2, 2, 1>;
 
@@ -20,10 +40,21 @@ fn policy() -> Policy {
 
 fn snapshot<O: PoolOwner>(db: &O, len: usize) -> Vec<u32> {
     let mut scratch = O::Backend::scratch::<32, 0>();
-    let mut tx = db.begin(&mut scratch).unwrap();
-    let cells = (0..len).map(|i| tx.read(i).unwrap()).collect();
-    tx.commit().unwrap();
-    cells
+    // A distinct DCTL observer may need a fresh start after seeing
+    // a same-tick write. This is independent of the request under test.
+    let mut retry = same_tick::<O::Backend>();
+    loop {
+        let mut tx = db.begin(&mut scratch).unwrap();
+        let result = (0..len).map(|i| tx.read(i)).collect::<Result<Vec<_>, _>>();
+        if retry && result == Err(Fault::Conflict(ConflictReason::Read)) {
+            tx.abort();
+            retry = false;
+            continue;
+        }
+        let cells = result.unwrap();
+        tx.commit().unwrap();
+        return cells;
+    }
 }
 
 // Only test fixtures may corrupt the low-level representation.
@@ -153,6 +184,7 @@ fn invalid_state<B: SegmentedBackend>() {
     );
     assert_eq!(snapshot(&db, 19), before);
     inject(&db, 0, 0);
+    assert_eq!(snapshot(&db, 19), clean);
     once(
         grow::one::bind(&db, db.pool(), 3)
             .unwrap()
@@ -213,9 +245,7 @@ fn host_backends_obey_the_same_dynamic_contract() {
         invalid_state::<B>();
         typed::<B>();
     }
-    check::<GlobalLock>();
-    check::<Tl2>();
-    check::<Norec>();
+    all_backends!(check);
 }
 
 #[test]
@@ -232,16 +262,20 @@ fn shape_budget_and_exact_log_boundaries() {
         Db::<Tl2>::try_new([0; 13], 3, u64::MAX).err(),
         Some(InitError::InvalidShape)
     );
-    let db = Db::<Tl2>::try_new([0; 13], 2, u64::MAX).unwrap();
+    all_backends!(exact_logs);
+}
+
+fn exact_logs<B: SegmentedBackend>() {
+    let db = Db::<B>::try_new([0; 13], 2, u64::MAX).unwrap();
     let initial = snapshot(&db, 25);
     let run = || grow::pair::bind(&db, db.pool(), 2).unwrap();
-    let mut small = grow::Context::<Tl2, 6, 10>::new();
+    let mut small = grow::Context::<B, 6, 10>::new();
     once(run().run(&mut small, policy()), Err(Stm(Error::ReadFull)));
     assert_eq!(snapshot(&db, 25), initial);
-    let mut narrow = grow::Context::<Tl2, 7, 9>::new();
+    let mut narrow = grow::Context::<B, 7, 9>::new();
     once(run().run(&mut narrow, policy()), Err(Stm(Error::WriteFull)));
     assert_eq!(snapshot(&db, 25), initial);
-    let mut exact = grow::Context::<Tl2, 7, 10>::new();
+    let mut exact = grow::Context::<B, 7, 10>::new();
     for budget in 0..grow::pair::K {
         once(
             run().run(&mut exact, policy().with_instruction_budget(budget)),
@@ -285,9 +319,7 @@ fn budget_includes_the_table_and_only_initialized_segments() {
             );
         }
     }
-    check::<GlobalLock>();
-    check::<Tl2>();
-    check::<Norec>();
+    all_backends!(check);
 }
 
 #[test]
@@ -322,9 +354,7 @@ fn shortage_reports_the_required_count_even_beyond_maximum_capacity() {
             assert_eq!(snapshot(&db, 16), saved);
         }
     }
-    check::<GlobalLock>();
-    check::<Tl2>();
-    check::<Norec>();
+    all_backends!(check);
 }
 
 stm::stm_module! {
@@ -392,7 +422,12 @@ fn resubmit<B: SegmentedBackend>(free_before_reservation: bool) {
         once(pop().run(&mut other, policy()), Ok(7));
     }
     let request = db.reserve(shortage, &mut manager);
-    assert_eq!((request.attempts, request.conflicts), (1, 0));
+    let counts = if free_before_reservation {
+        after_other_writer::<B>()
+    } else {
+        (1, 0)
+    };
+    assert_eq!((request.attempts, request.conflicts), counts);
     let right = request.result.unwrap();
     if free_before_reservation {
         assert!(right.is_none());
@@ -406,12 +441,9 @@ fn resubmit<B: SegmentedBackend>(free_before_reservation: bool) {
             scope
                 .spawn(|| {
                     once(pop().run(&mut other, policy()), Ok(7));
-                    assert!(
-                        db.reserve(shortage, &mut Manager::new(policy()).unwrap())
-                            .result
-                            .unwrap()
-                            .is_none()
-                    );
+                    let r = db.reserve(shortage, &mut Manager::new(policy()).unwrap());
+                    assert_eq!((r.attempts, r.conflicts), after_other_writer::<B>());
+                    assert!(r.result.unwrap().is_none());
                     once(
                         existing::push::bind(&db, db.pool(), 8)
                             .unwrap()
@@ -472,9 +504,7 @@ fn resubmit<B: SegmentedBackend>(free_before_reservation: bool) {
 #[test]
 fn check_the_new_free_head_and_bound_user_resubmission() {
     for early in [true, false] {
-        resubmit::<GlobalLock>(early);
-        resubmit::<Tl2>(early);
-        resubmit::<Norec>(early);
+        all_backends!(resubmit, early);
     }
 }
 
@@ -492,7 +522,13 @@ fn two_bounded_expansions_from_zero_for_two_link_typed_nodes() {
         for n in 1..=2 {
             let user_request = call().run(&mut user, policy());
             let err = user_request.result.unwrap_err();
-            assert_eq!((user_request.attempts, user_request.conflicts), (1, 0));
+            // The first access after publication uses the user's original ID.
+            let counts = if n == 2 {
+                after_other_writer::<B>()
+            } else {
+                (1, 0)
+            };
+            assert_eq!((user_request.attempts, user_request.conflicts), counts);
             assert_eq!(
                 err,
                 PoolExhausted {
@@ -500,9 +536,17 @@ fn two_bounded_expansions_from_zero_for_two_link_typed_nodes() {
                     required: n
                 }
             );
-            let reservation = db.reserve(err, &mut manager).result.unwrap().unwrap();
-            let ready = reservation.prepare(&mut manager).unwrap();
-            ready.publish(&mut manager).result.unwrap();
+            let reservation = db.reserve(err, &mut manager);
+            assert_eq!((reservation.attempts, reservation.conflicts), (1, 0));
+            let ready = reservation
+                .result
+                .unwrap()
+                .unwrap()
+                .prepare(&mut manager)
+                .unwrap();
+            let publication = ready.publish(&mut manager);
+            assert_eq!((publication.attempts, publication.conflicts), (1, 0));
+            publication.result.unwrap();
         }
         let before = snapshot(&db, 26);
         assert_eq!(&before[..8], &[0, 0, 0, 2, 2, 2, 0, 2]);
@@ -515,7 +559,50 @@ fn two_bounded_expansions_from_zero_for_two_link_typed_nodes() {
             &[3, 0, 0, 0, 0, 0, 3, 1, 0x9abc_def0, 0x1234_5678, 0, 5]
         );
     }
-    check::<GlobalLock>();
-    check::<Tl2>();
-    check::<Norec>();
+    all_backends!(check);
+}
+
+// An integration test uses the production Manager layout, without the
+// private fault injection machinery compiled into unit tests.
+#[test]
+fn seglist_sizes_and_exact_budget() {
+    use stm_backends::{
+        DcotlWithCounters, DctlWithCounters, MultiverseWithCounters, NorecWithCounters,
+        Tl2WithCounters, TwoPlsfWithCounters,
+    };
+    use stm_workloads::seglist::Record;
+
+    fn layout<T>() -> (usize, usize) {
+        (size_of::<T>(), align_of::<T>())
+    }
+    fn check<B: SegmentedBackend>() {
+        type List<B> = PoolStore<B, 13, 2, 1, 1, Record>;
+        let base = size_of::<List<B>>() + 2 * size_of::<Vec<B::Cell>>();
+        let segment = 4 * size_of::<B::Cell>();
+        let total = (base + 2 * segment) as u64;
+        let db = List::<B>::try_new([0; 13], 2, total).unwrap();
+        let (header, words) = db.into_values().unwrap();
+        assert_eq!(words.count(), 8);
+        assert_eq!(u64::from(header[7]) | u64::from(header[8]) << 32, total);
+        assert_eq!(
+            List::<B>::try_new([0; 13], 2, total - 1).err(),
+            Some(InitError::Budget)
+        );
+        println!(
+            "{} cell={:?} owner={:?} H(2)={base} segment={segment} total={total} scratch={:?} management_scratch={:?} manager={:?}",
+            B::ID,
+            layout::<B::Cell>(),
+            layout::<List<B>>(),
+            layout::<B::Scratch<13, 10>>(),
+            layout::<B::Scratch<11, 9>>(),
+            layout::<Manager<B>>()
+        );
+    }
+    all_backends!(check);
+    check::<Tl2WithCounters>();
+    check::<NorecWithCounters>();
+    check::<DctlWithCounters>();
+    check::<DcotlWithCounters>();
+    check::<TwoPlsfWithCounters>();
+    check::<MultiverseWithCounters>();
 }

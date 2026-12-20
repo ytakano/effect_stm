@@ -452,6 +452,7 @@ struct Stats {
     late: [[usize; 2]; 2],
     explicit: [usize; 2],
     inspect: [[usize; 2]; 2],
+    inspect_conflicts: [usize; 2],
     resumed: usize,
     recovered: usize,
     both_conflict: usize,
@@ -486,6 +487,9 @@ impl Stats {
                 if matches!(case.2[id], Inspect) {
                     count_inspect(&mut self.inspect[side], report);
                 }
+            }
+            if let [Publish(_), Inspect] = case.2 {
+                self.inspect_conflicts[side] += inspect_conflict(wave);
             }
         }
         self.both_conflict += usize::from(conflict == [true, true]);
@@ -541,19 +545,30 @@ fn exhaust<B: SegmentedRebase>() {
         let count = stats.prefixes.iter().sum::<usize>() + completed;
         total += completed;
         prefixes += count;
-        writeln!(log, "# {} completed={completed} left={} by_preemptions={:?} prefixes={count} events={:?} conflicts={:?} after_write={:?} explicit={:?} inspect_k={:?} both_conflict={} resumed={} recovered={}",
+        write!(log, "# {} completed={completed} left={} by_preemptions={:?} prefixes={count} events={:?} conflicts={:?} after_write={:?} explicit={:?} inspect_k={:?} both_conflict={} resumed={} recovered={}",
             c.name,stats.left,stats.by_switches,stats.prefixes,stats.conflicts,stats.late,stats.explicit,stats.inspect,stats.both_conflict,stats.resumed,stats.recovered).unwrap();
+        if deferred_clock::<B>() {
+            write!(log, " inspect_read_conflicts={:?}", stats.inspect_conflicts).unwrap();
+        }
+        writeln!(log).unwrap();
         log.flush().unwrap();
         if shortest.is_none() {
             assert!(stats.by_switches.iter().flatten().all(|&x| x > 0));
+            for (side, case) in [c.before, c.after].into_iter().enumerate() {
+                if let [Publish(rollback), Inspect] = case.2 {
+                    inspect_coverage::<B>(
+                        stats.inspect[side],
+                        stats.inspect_conflicts[side],
+                        rollback,
+                    );
+                }
+            }
             match c.name {
                 "writers" => {
                     assert!(stats.conflicts.iter().flatten().all(|&n| n > 0));
                     assert!(stats.both_conflict > 0);
                 }
                 "abort-reader" | "abort-writer" => assert!(stats.explicit.iter().all(|&n| n > 0)),
-                "inspect" => assert!(stats.inspect[0].iter().all(|&n| n > 0)),
-                "new-inspect" => assert!(stats.inspect[1].iter().all(|&n| n > 0)),
                 "inspect-rollback" | "rollback" => assert_eq!(stats.resumed, completed),
                 "new-inspect-rollback" | "new-rollback" => assert_eq!(stats.recovered, completed),
                 _ => {}
@@ -586,19 +601,22 @@ fn targeted<B: SegmentedRebase>() {
     let prefixes = |run: &Run| {
         [0, 1].map(|id| {
             let next = 1 - id;
-            let through = |worker, test: fn(Event) -> bool| {
-                let count = run
-                    .schedule
+            let events = |worker| {
+                run.schedule
                     .trace
                     .iter()
-                    .filter(|(w, _)| *w == worker)
-                    .position(|(_, e)| test(*e))
-                    .unwrap()
-                    + 1;
-                worker.to_string().repeat(count)
+                    .filter_map(move |&(w, e)| (w == worker).then_some(e))
             };
-            let staged = through(id, |e| e == Event::Wrote(Ok(())));
-            let locked = through(next, |e| matches!(e, Event::Atomic(Step::Cas(Ok(_)))));
+            let count = events(id).position(|e| e == Event::Wrote(Ok(()))).unwrap() + 1;
+            let staged = id.to_string().repeat(count);
+            // Exclude participant and snapshot registration at begin.
+            let mut updates = events(next);
+            let commit = updates.position(|e| e == Event::Commit).unwrap() + 1;
+            let acquire = updates
+                .position(|e| matches!(e, Event::Atomic(Step::Cas(Ok(_)))))
+                .unwrap()
+                + 1;
+            let locked = next.to_string().repeat(commit + acquire);
             format!("{staged}{locked}{id}")
         })
     };
@@ -611,7 +629,10 @@ fn targeted<B: SegmentedRebase>() {
     let mut checked = 0;
     let mut late = [[0; 2]; 2];
     for left in prefixes(&example.first) {
-        for right in prefixes(&example.second) {
+        // A Multiverse loser registers in the next wave. Recompute both
+        // switch positions using the actual contexts after this first wave.
+        let resumed = run_pair::<B>(c, &left, "", None, None).unwrap();
+        for right in prefixes(&resumed.second) {
             let p = run_pair::<B>(c, &left, &right, None, None).unwrap_or_else(|f| {
                 f.record(&file.with_extension("failure.txt"));
                 panic!("{f:?}")
@@ -630,8 +651,24 @@ fn targeted<B: SegmentedRebase>() {
                 assert!(run.results[winner].result.is_ok());
                 assert_eq!(run.results[loser].conflicts, 1);
                 assert!(trace.contains(&(loser, Event::Wrote(Ok(())))));
+                if B::ID == <TwoPlsf<Recorder> as stm::Backend>::ID {
+                    // Only the losing writer encounters a conflict. It
+                    // announces priority one again after maintenance.
+                    assert!(trace.contains(&(loser, Event::Atomic(Step::Cas(Ok(1))))));
+                    assert!(trace.contains(&(loser, Event::Atomic(Step::Store(1)))));
+                    assert!(trace.contains(&(loser, Event::Atomic(Step::Store(0)))));
+                }
                 late[side][loser] += 1;
                 checked += trace.len();
+            }
+            if B::ID == <Multiverse<Recorder> as stm::Backend>::ID {
+                let first_loser = p.first.schedule.trace[0].0;
+                assert!(
+                    p.second
+                        .schedule
+                        .trace
+                        .contains(&(first_loser, Event::Atomic(Step::Cas(Ok(0)))))
+                );
             }
             total += 1;
             checked += 1;
@@ -650,6 +687,35 @@ fn targeted<B: SegmentedRebase>() {
 fn both_writers_stage_updates_before_and_after_rebase() {
     targeted::<Tl2<Recorder>>();
     targeted::<Norec<Recorder>>();
+    targeted::<Dctl<Recorder>>();
+    targeted::<Dcotl<Recorder>>();
+    targeted::<TwoPlsf<Recorder>>();
+    targeted::<Multiverse<Recorder>>();
+}
+
+// A quick check of both serial orders, including the new reservation
+// after maintenance. No prefix from this check enters the search totals.
+#[test]
+fn publication_and_recovery_in_both_orders() {
+    fn serial<B: SegmentedRebase>() {
+        for c in scenarios().filter(|c| c.name.contains("inspect")) {
+            let side = usize::from(c.fresh);
+            let mut stats = Stats::default();
+            for first in ["0", "1"] {
+                let pair = run_pair::<B>(c, first, first, None, None).unwrap();
+                stats.record(c, &pair);
+            }
+            inspect_coverage::<B>(
+                stats.inspect[side],
+                stats.inspect_conflicts[side],
+                c.name.ends_with("rollback"),
+            );
+        }
+    }
+    serial::<Dctl<Recorder>>();
+    serial::<Dcotl<Recorder>>();
+    serial::<TwoPlsf<Recorder>>();
+    serial::<Multiverse<Recorder>>();
 }
 
 fn replay_line<B: SegmentedRebase>(
@@ -767,3 +833,11 @@ macro_rules! suite {
 }
 suite!(Tl2, exhaustive_rebase_tl2, replay_rebase_tl2);
 suite!(Norec, exhaustive_rebase_norec, replay_rebase_norec);
+suite!(Dctl, exhaustive_rebase_dctl, replay_rebase_dctl);
+suite!(Dcotl, exhaustive_rebase_dcotl, replay_rebase_dcotl);
+suite!(TwoPlsf, exhaustive_rebase_2plsf, replay_rebase_2plsf);
+suite!(
+    Multiverse,
+    exhaustive_rebase_multiverse,
+    replay_rebase_multiverse
+);

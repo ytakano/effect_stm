@@ -3,12 +3,14 @@
 //! updates serialize at the last acquired lock, after confirming that all
 //! original reads still held at that instant. Only conflicts tick the clock.
 
+use crate::layout::{Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer, Writer},
     diagnostics::{Counts, Diagnostics},
 };
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Rebase, RebaseError};
+use stm_spi::{SegmentGuard, SegmentedBackend, SegmentedRebase};
 
 const LOCKED: u32 = u32::MAX;
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -39,7 +41,7 @@ pub struct Bounded<H, D, const OVERWRITE: bool>(PhantomData<(H, D)>);
 
 // Keep the version between the two endpoints checked for private placement.
 #[repr(C)]
-struct Cell {
+pub struct Cell {
     value: AtomicU32,
     version: AtomicU32,
     writer: AtomicU32,
@@ -99,7 +101,9 @@ pub struct Tx<
     H: Observer,
     D,
     const OVERWRITE: bool,
+    L: Layout<Cell> = (),
 > {
+    layout: L,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W, D>,
     start: u32,
@@ -140,17 +144,20 @@ impl<const N: usize> Store<N> {
         H: Observer,
         D: Diagnostics,
         const OVERWRITE: bool,
+        L: Layout<Cell>,
     >(
         &'a self,
         scratch: &'a mut Scratch<R, W, D>,
         next: &AtomicU32,
-    ) -> Result<Tx<'a, N, R, W, H, D, OVERWRITE>, Fault> {
+        layout: L,
+    ) -> Result<Tx<'a, N, R, W, H, D, OVERWRITE, L>, Fault> {
         scratch.log.reset();
         if scratch.me == 0 {
             scratch.me = allocate::<H>(next, &mut scratch.counts)
                 .map_err(|fault| self.failure::<H>(fault, &mut scratch.counts))?;
         }
         Ok(Tx {
+            layout,
             store: self,
             scratch,
             start: atomic::load::<H>(&self.clock),
@@ -174,16 +181,12 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> Backend for Bounded<H, 
     fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
         Store {
             clock: AtomicU32::new(1),
-            cells: initial.map(|v| Cell {
-                value: AtomicU32::new(v),
-                version: AtomicU32::new(0),
-                writer: AtomicU32::new(0),
-            }),
+            cells: initial.map(Self::init_cell),
         }
     }
 
     fn into_values<const N: usize>(store: Store<N>) -> [u32; N] {
-        store.cells.map(|c| c.value.into_inner())
+        store.cells.map(Self::into_value)
     }
 
     fn scratch<const R: usize, const W: usize>() -> Scratch<R, W, D> {
@@ -217,7 +220,39 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> Backend for Bounded<H, 
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W, D>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
-        store.begin(scratch, &NEXT_ID)
+        store.begin(scratch, &NEXT_ID, ())
+    }
+}
+
+impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> SegmentedBackend
+    for Bounded<H, D, OVERWRITE>
+{
+    type Cell = Cell;
+    fn init_cell(value: u32) -> Cell {
+        Cell {
+            value: AtomicU32::new(value),
+            version: AtomicU32::new(0),
+            writer: AtomicU32::new(0),
+        }
+    }
+    fn into_value(cell: Cell) -> u32 {
+        cell.value.into_inner()
+    }
+
+    type SegmentTx<'a, const N: usize, const R: usize, const W: usize, G: SegmentGuard<Cell>> =
+        Tx<'a, N, R, W, H, D, OVERWRITE, Segments<G>>;
+    fn begin_with_segments<
+        'a,
+        const N: usize,
+        const R: usize,
+        const W: usize,
+        G: SegmentGuard<Cell>,
+    >(
+        store: &'a Store<N>,
+        scratch: &'a mut Scratch<R, W, D>,
+        guard: G,
+    ) -> Result<Self::SegmentTx<'a, N, R, W, G>, Fault> {
+        store.begin(scratch, &NEXT_ID, Segments(guard))
     }
 }
 
@@ -234,31 +269,103 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> crate::model::FixedFixt
     }
 }
 
+#[cfg(feature = "test-hooks")]
+impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> crate::model::SegmentFixture
+    for Bounded<H, D, OVERWRITE>
+{
+    fn near_limit<const N: usize>(initial: [u32; N]) -> Store<N> {
+        <Self as crate::model::FixedFixture>::near_boundary(initial)
+    }
+
+    fn fixed_image<const N: usize>(store: &Store<N>) -> (u32, [(u32, u32); N]) {
+        (
+            atomic::load::<Native>(&store.clock),
+            store.cells.each_ref().map(Self::cell_image),
+        )
+    }
+
+    fn cell_image(cell: &Cell) -> (u32, u32) {
+        (
+            atomic::load::<Native>(&cell.value),
+            atomic::load::<Native>(&cell.writer),
+        )
+    }
+}
+
+/// A new orphaned lock for negative owner-side maintenance tests.
+#[cfg(feature = "test-hooks")]
+pub fn dctl_locked_cell(value: u32) -> Cell {
+    let cell = Bounded::<Native, (), false>::init_cell(value);
+    atomic::reset(&cell.writer, LOCKED);
+    cell
+}
+
+/// A fresh fixture with an advanced clock and its last cell locked.
+#[cfg(feature = "test-hooks")]
+pub fn dctl_locked_prefix<const N: usize>(initial: [u32; N]) -> Store<N> {
+    let store = Bounded::<Native, (), false>::init(initial);
+    atomic::reset(&store.clock, 2);
+    if let Some(cell) = store.cells.last() {
+        atomic::reset(&cell.writer, LOCKED);
+    }
+    store
+}
+
 impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> Rebase for Bounded<H, D, OVERWRITE> {
     fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
-        for cell in &store.cells {
-            if atomic::load::<Native>(&cell.writer) == LOCKED {
-                return Err(RebaseError::Locked);
-            }
-        }
+        Self::check_segment(&store.cells, false)?;
         // Only this store forgets its writers. Another store may still
         // use any issued ID to distinguish a self-write from a peer's.
         atomic::reset(&store.clock, 1);
-        for cell in &store.cells {
-            atomic::reset(&cell.version, 0);
-            atomic::reset(&cell.writer, 0);
-        }
+        Self::reset_segment(&mut store.cells);
         Ok(())
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D, const OVERWRITE: bool>
-    Tx<'_, N, R, W, H, D, OVERWRITE>
+impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> SegmentedRebase
+    for Bounded<H, D, OVERWRITE>
+{
+    fn fixed_word<const N: usize>(store: &mut Store<N>, slot: usize) -> Option<u32> {
+        Some(atomic::load::<Native>(&store.cells.get(slot)?.value))
+    }
+
+    fn check_segment(cells: &[Cell], prepared: bool) -> Result<(), RebaseError> {
+        for cell in cells {
+            let writer = atomic::load::<Native>(&cell.writer);
+            if writer == LOCKED {
+                return Err(RebaseError::Locked);
+            }
+            if prepared && (writer != 0 || atomic::load::<Native>(&cell.version) != 0) {
+                return Err(RebaseError::Mismatch);
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_segment(cells: &mut [Cell]) {
+        for cell in cells {
+            atomic::reset(&cell.version, 0);
+            atomic::reset(&cell.writer, 0);
+        }
+    }
+}
+
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D,
+    const OVERWRITE: bool,
+    L: Layout<Cell>,
+> Tx<'_, N, R, W, H, D, OVERWRITE, L>
 {
     fn rollback(&mut self) {
         for entry in self.scratch.log.writes().iter().take(self.acquired) {
             // Values and versions are unchanged throughout preparation.
-            self.store.cells[entry.slot]
+            self.layout
+                .get(&self.store.cells, entry.slot)
+                .expect("acquired lock remains pinned")
                 .owner(self.scratch.me)
                 .store::<H>(entry.metadata.writer);
         }
@@ -267,8 +374,15 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D, const OVERW
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, D, const OVERWRITE: bool> Drop
-    for Tx<'_, N, R, W, H, D, OVERWRITE>
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D,
+    const OVERWRITE: bool,
+    L: Layout<Cell>,
+> Drop for Tx<'_, N, R, W, H, D, OVERWRITE, L>
 {
     fn drop(&mut self) {
         self.rollback();
@@ -282,12 +396,13 @@ impl<
     H: Observer,
     D: Diagnostics,
     const OVERWRITE: bool,
-> Tx<'_, N, R, W, H, D, OVERWRITE>
+    L: Layout<Cell>,
+> Tx<'_, N, R, W, H, D, OVERWRITE, L>
 {
     fn prepare(&mut self) -> Result<u32, Fault> {
         let Scratch { log, me, counts } = &mut *self.scratch;
         for (slot, saved) in log.sorted_write_metadata() {
-            let cell = &self.store.cells[slot];
+            let cell = self.layout.get(&self.store.cells, slot)?;
             let owner = cell.owner(*me);
             let writer = owner.load::<H>();
             if writer == LOCKED {
@@ -315,7 +430,7 @@ impl<
         counts.validation();
         for read in log.reads() {
             counts.scan();
-            let cell = &self.store.cells[read.slot];
+            let cell = self.layout.get(&self.store.cells, read.slot)?;
             let writer = cell.owner(*me).load::<H>();
             let valid = if writer == LOCKED {
                 // The lock itself says nothing about the previous owner.
@@ -348,8 +463,27 @@ impl<
         }
     }
 
+    fn publish(&self, version: u32) -> Result<(), Fault> {
+        let writes = self.scratch.log.writes();
+        let destination = self
+            .layout
+            .destinations::<W, _>(&self.store.cells, writes)?;
+        // Both passes use the same locked cells, in unchanged log order.
+        for (i, entry) in writes.iter().enumerate() {
+            let cell = destination(i, entry.slot);
+            atomic::store::<H>(&cell.value, entry.value);
+            atomic::store::<H>(&cell.version, version);
+        }
+        for (i, entry) in writes.iter().enumerate() {
+            destination(i, entry.slot)
+                .owner(self.scratch.me)
+                .store::<H>(self.scratch.me);
+        }
+        Ok(())
+    }
+
     fn read_shared(&mut self, slot: usize) -> Result<u32, Fault> {
-        let cell = self.store.cells.get(slot).ok_or(Fault::OutOfBounds)?;
+        let cell = self.layout.get(&self.store.cells, slot)?;
         let Scratch { log, me, counts } = &mut *self.scratch;
         match log.read_with_scan(slot, || counts.scan())? {
             Read::Pending(value) => Ok(value),
@@ -389,7 +523,8 @@ impl<
     H: Observer,
     D: Diagnostics,
     const OVERWRITE: bool,
-> Attempt for Tx<'_, N, R, W, H, D, OVERWRITE>
+    L: Layout<Cell>,
+> Attempt for Tx<'_, N, R, W, H, D, OVERWRITE, L>
 {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         self.read_shared(slot)
@@ -397,9 +532,7 @@ impl<
     }
 
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
-        if slot >= N {
-            return Err(Fault::OutOfBounds);
-        }
+        self.layout.get(&self.store.cells, slot)?;
         let Scratch { log, counts, .. } = &mut *self.scratch;
         log.write_with_scan(slot, value, Stamp::default(), || counts.scan())
     }
@@ -408,24 +541,9 @@ impl<
         if self.scratch.log.writes().is_empty() {
             return Ok(());
         }
-        let version = match self.prepare() {
-            Ok(version) => version,
-            Err(fault) => {
-                self.rollback();
-                return Err(self.store.failure::<H>(fault, &mut self.scratch.counts));
-            }
-        };
-        let writes = self.scratch.log.writes();
-        // All slots checked, validated and locked. No failure beyond here.
-        for entry in writes {
-            let cell = &self.store.cells[entry.slot];
-            atomic::store::<H>(&cell.value, entry.value);
-            atomic::store::<H>(&cell.version, version);
-        }
-        for entry in writes {
-            self.store.cells[entry.slot]
-                .owner(self.scratch.me)
-                .store::<H>(self.scratch.me);
+        if let Err(fault) = self.prepare().and_then(|version| self.publish(version)) {
+            self.rollback();
+            return Err(self.store.failure::<H>(fault, &mut self.scratch.counts));
         }
         self.acquired = 0;
         self.scratch.log.reset();
@@ -443,3 +561,6 @@ mod dcotl_tests;
 mod rebase_tests;
 #[cfg(all(test, feature = "dctl-bounded"))]
 mod tests;
+
+#[cfg(test)]
+mod segmented_tests;
