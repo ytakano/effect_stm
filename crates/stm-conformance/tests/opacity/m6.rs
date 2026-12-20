@@ -2,7 +2,7 @@
 use std::{sync::Barrier, thread};
 use stm::{Backend, ConflictReason, Error};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::{bits, loops, ring};
+use stm_workloads::{bits, loops, nodes, ring};
 
 #[path = "../support/m6.rs"]
 mod inputs;
@@ -203,6 +203,72 @@ fn m6_array_sum8_without_a_shared_log() {
             array_sum::<GlobalLock>(seed, limit);
             array_sum::<Tl2>(seed, limit);
             array_sum::<Norec>(seed, limit);
+        }
+    }
+}
+
+fn list<B: Backend>(seed: u64, limit: u32) {
+    let db = nodes::Stm::<B, N>::new(inputs::list_cells(0));
+    let start = Barrier::new(2);
+    let policy = policy(limit);
+    let worker = |id| {
+        let mut cx = nodes::Context::<_, R, W>::new();
+        let mut swaps = 0;
+        let mut commits = 0;
+        start.wait();
+        for (index, key) in inputs::list_requests(seed, id).enumerate() {
+            let report = inputs::run_list(&db, &mut cx, policy, key);
+            assert!((1..=limit).contains(&report.attempts));
+            match report.result {
+                Ok(value) if value == u32::from(key != Some(0)) => {
+                    assert_eq!(report.conflicts, report.attempts - 1);
+                    commits += 1;
+                    swaps += usize::from(key.is_none());
+                }
+                Err(Error::RetryLimit { last }) => {
+                    use ConflictReason::*;
+                    assert_eq!((report.attempts, report.conflicts), (limit, limit));
+                    let allowed = match B::ID {
+                        GlobalLock::ID => last == Begin,
+                        Tl2::ID => {
+                            last == Read || key.is_none() && matches!(last, Validation | WriteLock)
+                        }
+                        Norec::ID => {
+                            matches!(last, Begin | Read | Validation)
+                                || key.is_none() && last == WriteLock
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert!(allowed, "{} key={key:?} {report:?}", B::ID);
+                }
+                _ => panic!(
+                    "{} seed={seed} limit={limit} worker={id} index={index} key={key:?} {report:?}",
+                    B::ID
+                ),
+            }
+        }
+        (commits, swaps)
+    };
+    let ((a, left), (b, right)) = thread::scope(|scope| {
+        let other = scope.spawn(|| worker(1));
+        (worker(0), other.join().unwrap())
+    });
+    assert!(a + b > 0);
+    assert_eq!(
+        db.into_values(),
+        inputs::list_cells(left + right),
+        "{} seed={seed} limit={limit}",
+        B::ID
+    );
+}
+
+#[test]
+fn m6_list8_without_a_shared_log() {
+    for seed in [11, 29] {
+        for limit in [1, 8] {
+            list::<GlobalLock>(seed, limit);
+            list::<Tl2>(seed, limit);
+            list::<Norec>(seed, limit);
         }
     }
 }

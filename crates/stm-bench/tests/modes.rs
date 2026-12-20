@@ -1145,3 +1145,268 @@ fn array_sum8_global_lock_can_starve_one_worker_but_not_both() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn list8_replays_blocks_checks_separate_search_depths_and_rejects_rehashed_corruption() {
+    run_extension("list8", |dir, mode, count| {
+        let out = dir.join(mode);
+        let read = |name: &str| -> Value {
+            serde_json::from_slice(&fs::read(out.join(name)).unwrap()).unwrap()
+        };
+        let m = read("manifest.json");
+        let programs = &m["build"]["transactions"];
+        assert_eq!(
+            programs["contains8"],
+            json!([69, "bc9fe3a8c62edb22", 17, 0])
+        );
+        assert_eq!(
+            programs["swap_front"],
+            json!([19, "d302f14b3c8f4bed", 3, 3])
+        );
+        let rules = m["expected_terminals"].as_array().unwrap();
+        assert_eq!(rules.len(), 12);
+        for rule in rules {
+            assert_eq!(rule["workload"], "list8");
+            let swap = rule["operation"] == "swap-front";
+            let reasons: &[&str] = match rule["backend"].as_str().unwrap() {
+                _ if rule["workers"] == 1 => &[],
+                "tl2-bounded" if swap => &["Read", "WriteLock", "Validation"],
+                "tl2-bounded" => &["Read"],
+                "norec-bounded" if swap => &["Begin", "Read", "WriteLock", "Validation"],
+                "norec-bounded" => &["Begin", "Read", "Validation"],
+                "global-try" => &["Begin"],
+                _ => unreachable!(),
+            };
+            let mut allowed = vec![json!("Committed")];
+            allowed.extend(reasons.iter().map(|r| json!({"RetryLimit":r})));
+            assert_eq!(rule["allowed"], json!(allowed));
+        }
+        let input = read("inputs/list8-2-11.json");
+        let mut initial = vec![0; 1024];
+        initial[..17].copy_from_slice(&[1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 0]);
+        assert_eq!(input["initial"], json!(initial));
+        for (worker, first) in [
+            [1, 9, 8, 6, 7, 2, 0, 5, 4, 3],
+            [7, 0, 3, 2, 4, 8, 5, 1, 6, 9],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let ops = input["streams"][worker]["requests"].as_array().unwrap();
+            assert_eq!(ops.len(), count);
+            for (i, &key) in first.iter().enumerate() {
+                assert_eq!(
+                    ops[i],
+                    if key == 9 {
+                        json!({"SwapFront":0})
+                    } else {
+                        json!({"Contains8":[0,key]})
+                    }
+                );
+            }
+        }
+        let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
+        let mut lines = pairs.lines();
+        let header = lines.next().unwrap();
+        assert_eq!(header.matches("search_").count(), if DIAG { 27 } else { 0 });
+        let mut samples = 0;
+        for line in lines {
+            let fields: std::collections::BTreeMap<_, _> =
+                header.split(',').zip(line.split(',')).collect();
+            samples += 1;
+            let requests = match fields["operation"] {
+                "all" => count,
+                "contains8" => count * 9 / 10,
+                "swap-front" => count / 10,
+                _ => unreachable!(),
+            } * fields["workers"].parse::<usize>().unwrap();
+            assert_eq!(fields["requests"], format!("{requests}.000000000"));
+            if DIAG && fields["run_id"] == "list8-1-11-1-tl2-bounded" {
+                if fields["operation"] == "swap-front" {
+                    assert_eq!(fields["search_8_hit_commits"], "NA");
+                    assert_eq!(fields["scanned_entries"], "180.000000000");
+                } else {
+                    for (bin, commits, slots) in [
+                        ("1_hit", 9, 18),
+                        ("2_hit", 11, 44),
+                        ("8_hit", 10, 160),
+                        ("8_miss", 10, 170),
+                    ] {
+                        for (field, n) in [
+                            ("commits", commits),
+                            ("read_slots", slots),
+                            ("write_slots", 0),
+                        ] {
+                            assert_eq!(
+                                fields[format!("search_{bin}_{field}").as_str()],
+                                format!("{n}.000000000")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(samples, 72);
+
+        let log = out.join("runs.jsonl");
+        let rows = fs::read_to_string(&log).unwrap();
+        assert_eq!(rows.lines().count(), 24);
+        let mut changed = String::new();
+        for line in rows.lines() {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(
+                row["program_hash"],
+                "79d0f05f4b14392b7d85e18300e70d887dc8709539be4d1dec75aecafad5aa8c"
+            );
+            let path = format!("inputs/list8-{}-{}.json", row["workers"], row["seed"]);
+            assert_eq!(row["input_hash"], m["schedule"]["inputs"][&path]);
+            let id = row["run_id"].as_str().unwrap();
+            let file = format!("workers/{id}.json");
+            let mut raw = read(&file);
+            let mut expected = initial.clone();
+            let mut reads = 0;
+            for w in raw["workers"].as_array().unwrap() {
+                for i in 0..count {
+                    if w["values"][i].is_null() {
+                        continue;
+                    }
+                    if w["operations"][i] == "swap-front" {
+                        expected[0] = 3 - expected[0];
+                        expected[2] = 5 - expected[2];
+                        expected[4] = 4 - expected[4];
+                    } else {
+                        reads += 1;
+                    }
+                }
+            }
+            assert_eq!(row["read_commits"], reads);
+            assert_eq!(raw["final_cells"], json!(expected));
+            let w = &mut raw["workers"][0];
+            match id {
+                "list8-1-11-1-global-try" => w["values"][6] = json!(1),
+                "list8-1-11-8-norec-bounded" => w["values"][1] = json!(0),
+                "list8-1-29-1-tl2-bounded" => w["terminal"][0] = json!({"Failed":"Aborted(3)"}),
+                "list8-1-29-8-global-try" => raw["final_cells"][16] = json!(1),
+                "list8-2-11-1-global-try" => raw["final_cells"][0] = json!(0),
+                "list8-2-11-8-tl2-bounded" => raw["final_cells"][64] = json!(3),
+                "list8-2-29-8-norec-bounded" => raw["final_cells"][1023] = json!(1),
+                "list8-1-11-1-tl2-bounded" if DIAG => {
+                    w["diagnostic"]["native_by_operation"]["contains8"]["scanned_entries"] =
+                        json!(5086);
+                }
+                "list8-1-11-8-global-try" if DIAG => {
+                    // Plausible log length for key 1, but before the first swap.
+                    let diag = &mut w["diagnostic"];
+                    diag["requests"][0]["final_read_slots"] = json!(4);
+                    for field in ["read_calls", "read_slots"] {
+                        diag["requests"][0]["counts"][field] = json!(4);
+                        diag["totals"][field] = json!(diag["totals"][field].as_u64().unwrap() + 2);
+                    }
+                }
+                "list8-1-11-1-norec-bounded" if DIAG => {
+                    w["diagnostic"]["requests"][6]["final_read_slots"] = json!(16);
+                }
+                _ => {
+                    changed.push_str(line);
+                    changed.push('\n');
+                    continue;
+                }
+            }
+            save_details(out.join(file), &raw, &mut row);
+            changed.push_str(&row.to_string());
+            changed.push('\n');
+        }
+        fs::write(log, changed).unwrap();
+        let errors = invoke(dir, &["verify", mode], false);
+        for reason in [
+            "invalid contains8 result",
+            "invalid swap-front result",
+            "terminal mismatch",
+            "final cell mismatch",
+        ] {
+            assert!(errors.contains(reason), "{errors}");
+        }
+        if DIAG {
+            for reason in [
+                "invalid list8 scan count",
+                "list8 search order exceeds peer swaps",
+                "diagnostic final log usage",
+            ] {
+                assert!(errors.contains(reason), "{errors}");
+            }
+        }
+        invoke(dir, &["summarize", mode], true);
+        let report = fs::read_to_string(out.join("report.md")).unwrap();
+        assert!(report.contains("3 included rows. 7 excluded seed groups affecting 21 rows"));
+        assert_eq!(
+            fs::read_to_string(out.join("paired.csv"))
+                .unwrap()
+                .lines()
+                .count(),
+            10
+        );
+    });
+}
+
+#[test]
+fn extended_suite_excludes_entire_groups_for_foreign_build_mode_capacity_or_workload() {
+    let dir = PathBuf::from(BIN)
+        .parent()
+        .unwrap()
+        .join(format!("extended-cli-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let cfg = include_str!("../../../bench/smoke-extended.toml")
+        .replace("requests_per_worker = 1000", "requests_per_worker = 10")
+        .replace("throughput", if DIAG { "diagnostic" } else { "throughput" });
+    fs::write(dir.join("test.toml"), cfg).unwrap();
+    invoke(
+        &dir,
+        &["run", "--config", "test.toml", "--out", "out"],
+        true,
+    );
+    for cmd in ["verify", "summarize"] {
+        invoke(&dir, &[cmd, "out"], true);
+    }
+    let out = dir.join("out");
+    let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
+    assert_eq!(pairs.lines().count(), 241);
+    if DIAG {
+        let header = pairs.lines().next().unwrap();
+        let sample = pairs
+            .lines()
+            .find(|l| l.contains(",contains8,diagnostic,list8-1-11-1-global-try,"))
+            .unwrap();
+        let row: std::collections::BTreeMap<_, _> =
+            header.split(',').zip(sample.split(',')).collect();
+        assert_eq!(row["search_2_hit_commits"], "0.000000000");
+        assert_eq!(row["search_2_hit_read_slots"], "NA");
+        assert_eq!(row["search_2_hit_write_slots"], "NA");
+        assert_eq!(row["search_1_hit_commits"], "2.000000000");
+    }
+
+    let path = out.join("runs.jsonl");
+    let rows = fs::read_to_string(&path).unwrap();
+    assert_eq!(rows.lines().count(), 96);
+    let mut changed = String::new();
+    for line in rows.lines() {
+        let mut row: Value = serde_json::from_str(line).unwrap();
+        match row["run_id"].as_str().unwrap() {
+            "list8-1-11-1-global-try" => row["read_cap"] = json!(16),
+            "list8-1-11-8-tl2-bounded" => row["workload"] = json!("mixed"),
+            "list8-1-29-1-norec-bounded" => row["mode"] = json!("latency"),
+            "list8-1-29-8-global-try" => row["build_id"] = json!("0".repeat(64)),
+            _ => (),
+        }
+        changed.push_str(&row.to_string());
+        changed.push('\n');
+    }
+    fs::write(path, changed).unwrap();
+    invoke(&dir, &["verify", "out"], false);
+    invoke(&dir, &["summarize", "out"], true);
+    let report = fs::read_to_string(out.join("report.md")).unwrap();
+    assert!(report.contains("84 included rows. 4 excluded seed groups affecting 12 rows"));
+    let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
+    assert_eq!(pairs.lines().count(), 205);
+    assert!(!pairs.contains(",list8,1,"));
+    fs::remove_dir_all(dir).unwrap();
+}

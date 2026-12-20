@@ -103,6 +103,8 @@ fn validate_input(group: Group, input: &Input, count: usize) -> Result<()> {
     );
     let initial = |slot| match group.workload {
         ArraySum8 => slot as u32,
+        List8 if slot < 16 => (slot / 2 + 1) as u32,
+        List8 => 0,
         Ring if slot < RING_INITIAL => (slot + 1) as u32,
         Ring if slot == TAIL => RING_INITIAL as u32,
         PrivateInc | HotInc | BitFlip | Ring => 0,
@@ -122,8 +124,17 @@ fn validate_input(group: Group, input: &Input, count: usize) -> Result<()> {
             "invalid stream"
         );
         let mut updates = 0;
+        let mut list_ops = 0u16;
         for (i, op) in stream.requests.iter().enumerate() {
             let valid = match (group.workload, *op) {
+                (List8, Operation::Contains8(0, key @ 0..=8)) => {
+                    list_ops |= 1 << key;
+                    true
+                }
+                (List8, Operation::SwapFront(0)) => {
+                    list_ops |= 1 << 9;
+                    true
+                }
                 (Ring, Operation::Enqueue(0, HEAD, TAIL, id)) => {
                     updates += 1;
                     id as usize == RING_INITIAL + 1 + worker * (count / 2) + i / 2
@@ -150,6 +161,10 @@ fn validate_input(group: Group, input: &Input, count: usize) -> Result<()> {
             if group.workload == Ring && i % 2 == 1 {
                 ensure!(updates == 1, "invalid ring pair");
                 updates = 0;
+            }
+            if group.workload == List8 && i % 10 == 9 {
+                ensure!(list_ops == 0x3ff, "invalid list8 block");
+                list_ops = 0;
             }
             if group.workload == Mixed && i % 10 == 9 {
                 ensure!(updates == 1, "invalid mixed update frequency");
@@ -372,5 +387,70 @@ fn array_sum8_checks_static_budget_and_all_aligned_bases() {
     ] {
         input.streams[1].requests[999] = bad;
         assert!(validate_input(group, &input, 1000).is_err());
+    }
+}
+
+#[test]
+fn extended_suites_fix_capacity_schedule_and_list_blocks() {
+    use Workload::*;
+    let full =
+        || toml::from_str::<Config>(include_str!("../../../bench/full-extended.toml")).unwrap();
+    for mode in [Mode::Throughput, Mode::Latency, Mode::Diagnostic] {
+        for cores in [1, 7, 33] {
+            let mut cfg = full().resolve(mode, cores).unwrap();
+            assert_eq!(cfg.workloads, [BitFlip, Ring, ArraySum8, List8]);
+            assert_eq!(cfg.read_cap, 17);
+            assert_eq!(cfg.requests_per_worker, 100_000);
+            cfg.requests_per_worker = 10;
+            let plan = Schedule::generate(&cfg).unwrap();
+            assert_eq!(plan.rows.len(), 288 * mode.workers(cores).unwrap().len());
+            assert_eq!(plan.inputs.len(), plan.rows.len() / 6);
+        }
+    }
+    let mut reordered = full();
+    reordered.workloads.swap(0, 3);
+    assert!(reordered.resolve(Mode::Throughput, 7).is_err());
+    let smoke =
+        || toml::from_str::<Config>(include_str!("../../../bench/smoke-extended.toml")).unwrap();
+    let mut cfg = smoke();
+    cfg.validate().unwrap();
+    assert_eq!(cfg.workloads, full().workloads);
+    assert_eq!(cfg.backends, full().backends);
+    assert_eq!(cfg.requests_per_worker, 1000);
+    assert_eq!(cfg.workers, [1, 2]);
+    assert_eq!(cfg.seeds, [11, 29]);
+    assert_eq!(cfg.max_attempts, [1, 8]);
+    assert_eq!(cfg.modes, [Mode::Throughput]);
+    assert_eq!(Schedule::generate(&cfg).unwrap().rows.len(), 96);
+    for bad in [
+        |c: &mut Config| c.read_cap = 16,
+        |c: &mut Config| c.write_cap = 7,
+        |c: &mut Config| c.workloads.push(Mixed),
+        |c: &mut Config| c.backends[1] = "dctl-bounded".into(),
+        |c: &mut Config| c.instruction_budget = 68,
+        |c: &mut Config| c.requests_per_worker = 12,
+    ] {
+        let mut config = smoke();
+        bad(&mut config);
+        assert!(config.validate().is_err());
+    }
+    cfg.instruction_budget = 69;
+    cfg.validate().unwrap();
+    let group = cfg.groups().find(|g| g.workload == List8).unwrap();
+    let mut input = group.generate(20);
+    validate_input(group, &input, 20).unwrap();
+    for bad in [
+        Operation::Contains8(0, 8),
+        Operation::Contains8(0, 9),
+        Operation::SwapFront(1),
+        Operation::Contains8(1, 1),
+    ] {
+        input.streams[0].requests[0] = bad;
+        assert!(validate_input(group, &input, 20).is_err());
+    }
+    for slot in [0, 1, 2, 16, 64, 1023] {
+        let mut input = group.generate(20);
+        input.initial[slot] ^= 1;
+        assert!(validate_input(group, &input, 20).is_err());
     }
 }

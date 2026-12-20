@@ -7,16 +7,18 @@
 |---|---|---:|
 | [smoke.toml](smoke.toml) | 既存の回帰試験。Global Lock、TL2、NOrec | 120 |
 | [smoke-seven.toml](smoke-seven.toml) | 同じ条件で DCTL、DCOTL、2PLSF、Multiverse を加えた比較 | 280 |
+| [smoke-extended.toml](smoke-extended.toml) | 拡張4負荷。Global Lock、TL2、NOrec | 96 |
 
-設定の違いは `backends` だけ。両方で `read8`、`private-inc`、`hot-inc`、`transfer`、`mixed` を使う。
-各負荷にワーカー数1・2、試行上限1・8、seed 11・29 を組み合わせ、計40組を作る。
+標準2設定の違いは `backends` だけ。両方で `read8`、`private-inc`、`hot-inc`、`transfer`、`mixed` を使う。
+拡張4負荷は `bit-flip`、`ring`、`array-sum8`、`list8`。容量 N/R/W は標準が1024/16/8、拡張が1024/17/8。
+各負荷にワーカー数1・2、試行上限1・8、seed 11・29 を組み合わせ、標準40組、拡張32組を作る。
 1組に全対象方式が1行ずつ入り、各行はワーカーあたり1,000要求。命令予算256は
 使用する AOT 取引のすべてで最長経路の上限以上になる。
 短縮試験は正しさと比較手順の検査に使う。3方式の本測定は[別の計画](../plan/rust_stm_implementation_plan.md#72-実行条件)である。
 
 ## 実行予定表と明示配置
 
-[full.toml](full.toml) は標準5負荷、3方式、各ワーカー10万要求、seed 1〜12 を使う。
+[full.toml](full.toml) は標準5負荷、[full-extended.toml](full-extended.toml) は拡張4負荷で、どちらも3方式、各ワーカー10万要求、seed 1〜12 を使う。
 本測定の準備では、対象の release バイナリでモードごとに新しい予定表を作る。
 以下は計画とその検査だけを行う。通常起動でも実行できる。
 `lscpu -e=CPU,CORE,SOCKET,NODE,ONLINE` と実効 cpuset を確認し、`CONTROL` に制御用の論理 CPU 番号を、
@@ -27,14 +29,17 @@ set -eu
 cargo +stable build --locked --release -p stm-bench
 cargo +stable build --locked --release -p stm-bench --features diagnostic --target-dir target/diagnostic
 stamp="$(date +%Y%m%d-%H%M%S)-$$"
-for mode in throughput latency diagnostic
+for suite in full full-extended
 do
-  bin=target/release/stm-bench
-  if [ "$mode" = diagnostic ]; then bin=target/diagnostic/release/stm-bench; fi
-  plan="results/plan-$mode-$stamp"
-  "$bin" plan --config bench/full.toml --mode "$mode" --out "$plan" \
-    --control-cpu "${CONTROL:?}" --worker-cpus "${WORKERS:?}"
-  "$bin" verify-plan "$plan"
+  for mode in throughput latency diagnostic
+  do
+    bin=target/release/stm-bench
+    if [ "$mode" = diagnostic ]; then bin=target/diagnostic/release/stm-bench; fi
+    plan="results/plan-$suite-$mode-$stamp"
+    "$bin" plan --config "bench/$suite.toml" --mode "$mode" --out "$plan" \
+      --control-cpu "${CONTROL:?}" --worker-cpus "${WORKERS:?}"
+    "$bin" verify-plan "$plan"
+  done
 done
 ```
 
@@ -44,7 +49,8 @@ done
   明示指定時は起動元の affinity が狭くても、カーネルが許す範囲で各 CPU に固定できるか試す。
   制御用も含めて同じ物理コアを複数回指定できない。制御と各ワーカーの実行前に単一 CPU の affinity と現在の CPU を照合する。
 - 測定用物理コア数と32の小さい方を P とする。並列度は1から P までの2の累乗と P、診断では1と P の重複を除き、常に同じ CPU 列の先頭から使う。
-  P=7 なら処理率と遅延は各1,440行、診断は720行になる。各負荷・並列度について seed 1〜6 に設定上の方式順の辞書式6順列を割り当て、上限1、8 の順に実行する。
+  並列度の種類数を処理率・遅延で p、診断で d とすると、各予定表は標準が `360p`・`360d` 行、拡張が `288p`・`288d` 行。
+  P=7 なら処理率と遅延は標準各1,440行・拡張各1,152行、診断は標準720行・拡張576行になる。各負荷・並列度について seed 1〜6 に設定上の方式順の辞書式6順列を割り当て、上限1、8 の順に実行する。
   seed 7〜12 では同じ順列で上限8、1 の順に実行する。
 - `config.toml` の SHA-256、解決済み `config`、`mode`、対象 ELF の SHA-256 とビルド条件を `manifest.json` に保存する。
   `schedule.rows` は全実行 ID の順序付き配列、`schedule.inputs` は生成・検査済みの入力ファイル名から SHA-256 への対応。
@@ -122,7 +128,7 @@ diag="results/g05-diagnostic-$stamp"
 python3 bench/g05.py collect "$audit"
 python3 bench/g05.py collect "$diag" --diagnostic
 sha256sum "$audit/stm-bench" "$diag/stm-bench"
-rg 'measure::execute|(bank|bits|ring|loops)::.*Call|AttemptState|::(begin|read|write|commit)' "$audit/symbols.txt"
+rg 'measure::execute|(bank|bits|ring|loops|nodes)::.*Call|AttemptState|::(begin|read|write|commit)' "$audit/symbols.txt"
 rg 'METERED|run_inner|charge|Attempt::|const K' "$audit/expanded.rs"
 ```
 
@@ -131,7 +137,7 @@ rg 'METERED|run_inner|charge|Attempt::|const K' "$audit/expanded.rs"
 通常ビルドでは Cargo が今回示した実行ファイルが `target/release/stm-bench` と異なれば収集を中止する。
 一致した場合は `artifact.json`、実行ファイルと
 同じリンクで出力した `target/release/stm-bench.map` を保存する。
-`execute`、`execute_bit_flip`、`execute_ring`、`execute_array_sum8` の各単相化について ELF とマップのアドレスとサイズを照合する。
+`execute`、`execute_bit_flip`、`execute_ring`、`execute_array_sum8`、`execute_list8` の各単相化について ELF とマップのアドレスとサイズを照合する。
 LLD のシンボル名に付くことがある ` (.llvm.数字列)` は、GNU nm と照合する際だけ除く。
 正規化後の重複は拒否し、SHA-256 は接尾辞を含む元ファイルで計算する。
 マップだけを削除した場合などに対応が取れなければ、
@@ -143,19 +149,19 @@ LLD のシンボル名に付くことがある ` (.llvm.数字列)` は、GNU nm
 
 1. `tree.txt` の通常依存、`link.map` の入力、`symbols.txt`、`disassembly.txt` に
    参照実装、コンパイラや TIR 実行器が入っていないことを確認する。
-2. `expanded.rs` の increment、transfer、read8、bit_flip、enqueue、dequeue、sum8 の `run`、`run_inner`、`body`
+2. `expanded.rs` の increment、transfer、read8、bit_flip、enqueue、dequeue、sum8、contains8、swap_front の `run`、`run_inner`、`body`
    を追う。予算が K 以上の入口から `METERED=false` に進み、
    各命令の `charge` が定数条件で除去できることを確認する。
-3. `disassembly.txt` で各方式の `stm_bench::measure::execute` と同モジュールの `execute_bit_flip`、`execute_ring`、`execute_array_sum8` から、
+3. `disassembly.txt` で各方式の `stm_bench::measure::execute` と同モジュールの `execute_bit_flip`、`execute_ring`、`execute_array_sum8`、`execute_list8` から、
    インライン化された箇所と呼出先の両方を調べる。入力の取引種別の選択と
    再試行の分岐を特定し、生成本体に TIR の命令ディスパッチがないこと、
    静的予算経路に命令ごとの減算・検査がないことを確認する。
    低予算用の分岐も残っていれば、K と入口の比較から両経路を区別する。
    読書き、CAS、間接呼出の対象、関数サイズ、スタックフレームも記録する。
 
-通常版は標準7方式の処理率・遅延の14経路と、bit-flip・ring・array-sum8 各3方式の各6経路の計32経路で、
+通常版は標準7方式の処理率・遅延の14経路と、bit-flip・ring・array-sum8・list8 各3方式の各6経路の計38経路で、
 `LATENCY=false` の要求ループに時計読取がないことと、`LATENCY=true` の時刻取得位置を確認する。
-診断版は標準・bit-flip・ring・array-sum8 各3方式の計12経路で `Measured`、カウンタ・保持時間の取得箇所を追う。
+診断版は標準・bit-flip・ring・array-sum8・list8 各3方式の計15経路で `Measured`、カウンタ・保持時間の取得箇所を追う。
 `private-inc` と `hot-inc` は同じ `increment`、
 `mixed` は `read8` と `transfer` を使う。コンパイラが複数の方式で同一の関数を共有する場合は、
 同じアドレスに対応するシンボルと各呼出元の両方を確認する。
@@ -167,7 +173,7 @@ LLD のシンボル名に付くことがある ` (.llvm.数字列)` は、GNU nm
 ```sh
 python3 bench/g05.py approve "$audit" "$audit/review.md"
 python3 bench/g05.py approve "$diag" "$diag/review.md" --diagnostic
-for suite in smoke smoke-seven
+for suite in smoke smoke-seven smoke-extended
 do
   out="results/$suite-$stamp"
   target/release/stm-bench run --config "bench/$suite.toml" --out "$out"
@@ -179,7 +185,7 @@ diff -r "results/smoke-$stamp/inputs" "results/smoke-seven-$stamp/inputs"
 sha256sum "$audit/stm-bench" target/release/stm-bench
 ```
 
-両方で `0 excluded groups`、行数は順に120と280、入力20ファイルに差がないことを確認する。
+3設定で `0 excluded groups`、行数は順に120・280・96、標準2設定の入力20ファイルに差がないことを確認する。
 各行の生成条件・ビルド・プログラム・入力ハッシュは `verify` が再計算した期待値と照合する。
 並行実行の成功数や競合数は実際の要求結果から方式ごとに検査する。
 性能の大小や方式間の成功数の一致は合否に使わない。
@@ -187,7 +193,7 @@ sha256sum "$audit/stm-bench" target/release/stm-bench
 承認時には保存した証跡と現行バイナリの SHA-256 を再照合する。
 `run` は実行中の ELF の SHA-256 に対応する承認記録を隣から読み、
 `manifest.json` の `g05` に保存する。未承認の試行では `null` になる。
-両方の `manifest.json` で `g05.result` が `pass` であり、`g05.binary_sha256`、
+3設定の `manifest.json` で `g05.result` が `pass` であり、`g05.binary_sha256`、
 `g05.hashes["stm-bench"]`、`build.binary_sha256` が上の SHA-256 と一致することを確認する。
 `run --plan` は起動時に隣の承認記録を読み直す。予定作成後に承認記録が追加・変更・削除された場合や、破損している場合は実行を中止する。
 承認内容を確認して新しい予定表を作る。`verify-plan`、`verify`、`summarize` では保存済みの承認内容を使うため、実行ファイルの隣に承認記録を置く必要はない。
@@ -195,24 +201,27 @@ sha256sum "$audit/stm-bench" target/release/stm-bench
 
 ## 遅延と診断の短縮試験
 
-通常の起動状態で、標準5負荷、3方式、1・2ワーカー、100要求、上限1・8、2 seed を使う。
-上で承認したバイナリで各120行を別の保存先へ出力し、入力列が一致することを確認する。
+通常の起動状態で、標準5負荷と拡張4負荷をそれぞれ3方式、1・2ワーカー、100要求、上限1・8、2 seed を使う。
+上で承認したバイナリでモードごとに標準120行と拡張96行を別の保存先へ出力し、入力列が一致することを確認する。
 
 ```sh
 set -eu
-config="results/modes-$stamp.toml"
-sed 's/requests_per_worker = 1000/requests_per_worker = 100/; s/"throughput"/"latency", "diagnostic"/' bench/smoke.toml > "$config"
-for mode in latency diagnostic
+for suite in smoke smoke-extended
 do
-  bin=target/release/stm-bench
-  if [ "$mode" = diagnostic ]; then bin=target/diagnostic/release/stm-bench; fi
-  out="results/modes-$mode-$stamp"
-  "$bin" run --config "$config" --mode "$mode" --out "$out"
-  "$bin" verify "$out"
-  "$bin" summarize "$out"
-  wc -l "$out/runs.jsonl"
+  config="results/$suite-modes-$stamp.toml"
+  sed 's/requests_per_worker = 1000/requests_per_worker = 100/; s/"throughput"/"latency", "diagnostic"/' "bench/$suite.toml" > "$config"
+  for mode in latency diagnostic
+  do
+    bin=target/release/stm-bench
+    if [ "$mode" = diagnostic ]; then bin=target/diagnostic/release/stm-bench; fi
+    out="results/$suite-$mode-$stamp"
+    "$bin" run --config "$config" --mode "$mode" --out "$out"
+    "$bin" verify "$out"
+    "$bin" summarize "$out"
+    wc -l "$out/runs.jsonl"
+  done
+  diff -r "results/$suite-latency-$stamp/inputs" "results/$suite-diagnostic-$stamp/inputs"
 done
-diff -r "results/modes-latency-$stamp/inputs" "results/modes-diagnostic-$stamp/inputs"
 ```
 
 ## bit-flip 単独の短縮試験
@@ -373,7 +382,7 @@ diff -r "results/array-sum8-latency-$stamp/inputs" "results/array-sum8-diagnosti
   `{"Sum8":232}`。この要求が成功すると232〜239の和1,884を返す。
 - `loops::sum8` の `[K, program_hash, READ_BOUND, WRITE_BOUND]` は `[26,"3136f17839b289eb",8,0]`。
   命令予算は256、ログ容量は読取17・書込8。成功時には8セルを読み、書込みはない。
-  `runs.jsonl` の `read_commits` は `read8` と `sum8` の読取成功数を表し、この負荷では `commits` と一致する。
+  `runs.jsonl` の `read_commits` は `read8`、`sum8`、`contains8` の読取成功数を表し、この負荷では `commits` と一致する。
 - 競合を許すのは複数ワーカーでの Global Lock の `Begin` のみ。開始失敗時は読取も書込みもなく、
   試行上限に達すると値は `null`。TL2 と NOrec は全要求が1試行で成功し、
   診断の CAS・再検証は0件、読取ログの検索で成功1件あたり0〜7項目を順に調べ、合計28項目を走査する。
@@ -381,9 +390,80 @@ diff -r "results/array-sum8-latency-$stamp/inputs" "results/array-sum8-diagnosti
 不一致時は[異常の調査](#再集計と異常の調査)に従い、要求ごとに入力の b と成功値 `8b + 28`、
 初期値と最終値を全セルで照合する。更新と並行する読取は[適合試験の履歴再生](../crates/stm-conformance/README.md#m6-2-の実行条件での照合)で確認する。
 
+## list8 単独の短縮試験
+
+[承認したバイナリ](#証跡の収集と判定)で単独の24行を各モードで検査する。
+`paired.csv` は `all`、`contains8`、`swap-front` が各24行。拡張4負荷を一緒に検査する場合は
+[処理率](#承認したバイナリでの短縮試験)と[遅延・診断](#遅延と診断の短縮試験)の `smoke-extended` を使う。
+
+```sh
+set -eu
+stamp="$(date +%Y%m%d-%H%M%S)-$$"
+for mode in throughput latency diagnostic
+do
+  count=100
+  bin=target/release/stm-bench
+  if [ "$mode" = throughput ]; then count=1000; fi
+  if [ "$mode" = diagnostic ]; then bin=target/diagnostic/release/stm-bench; fi
+  out="results/list8-$mode-$stamp"
+  sed -e 's/^workloads = .*/workloads = ["list8"]/' \
+      -e "s/^requests_per_worker = .*/requests_per_worker = $count/" \
+      -e "s/throughput/$mode/" bench/smoke-extended.toml > "$out.toml"
+  "$bin" plan --config "$out.toml" --out "$out-plan"
+  "$bin" verify-plan "$out-plan"
+  "$bin" run --plan "$out-plan" --out "$out"
+  "$bin" verify "$out"
+  "$bin" summarize "$out"
+  test "$(wc -l < "$out/runs.jsonl")" -eq 24
+  test "$(wc -l < "$out/paired.csv")" -eq 73
+done
+diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/inputs"
+```
+
+- `Arena<32, 1>` の先頭0はルートで初期値1。参照符号 i（1〜8）のノードの値はセル `2i−1` に i、
+  リンクはセル `2i` に次の符号を置く。末尾リンク、残り24ノードと余剰セルは0。
+- 各ワーカーの要求数は10の倍数。SplitMix64 v1 の初期状態は `seed xor (worker << 32)`。
+  10件ごとに [0,1,…,9] を用意し、Fisher–Yates 法で i を9から1まで降順に動かして
+  i 番目と `next() % (i+1)` 番目を交換する。0〜8は `{"Contains8":[0,key]}`、9は `{"SwapFront":0}`。
+  先頭引数は Arena の開始スロット。実行中にたどった符号は含めない。seed 11 のワーカー0の先頭10件は
+  1、交換、8、6、7、2、0、5、4、3 の順。
+- `nodes::contains8` と `nodes::swap_front` の K/READ_BOUND/WRITE_BOUND はそれぞれ69/17/0と19/3/3。
+  `program_hash` は `contains8:bc9fe3a8c62edb22;swap_front:d302f14b3c8f4bed` の SHA-256。
+  探索成功はキー0なら0、ほかは1を返し、`read_commits` に数える。交換成功は1を返し、ルートと2リンクを更新する。
+  交換成功数が奇数のときだけセル0、2、4が順に2、3、1になる。全1,024セルとの一致で長さ8、非循環、未使用域の不変性を調べる。
+- 並列時に許す競合は Global Lock が `Begin`、TL2 が `Read` と交換時の `WriteLock`・`Validation`、
+  NOrec が `Begin`・`Read`・`Validation` と交換時の `WriteLock`。他のワーカーの交換成功が NOrec の
+  `Read` で最低2件、更新の2回目の CAS で最低2件、その失敗で最低3件必要になる。設定上の最大数で候補を絞り、
+  記録された競合を実際の他者の交換成功数と照合する。診断では途中の競合も含む。
+- 診断で探索の成功最終試行の読取数は先頭から j 番目の一致なら `2j`、不在なら17。キー1と2の順序は
+  各ワーカー自身の交換を反映し、観測順序の変化が他者の交換成功数の範囲に収まることを確認する。
+  交換成功があれば、少なくとも1人は自身の最初の成功交換までに逆順を観測していないことも確認する。
+  `paired.csv`、`summary.csv`、`report.md` では `search_1_hit`〜`search_8_hit` と `search_8_miss` に
+  `_commits`、`_read_slots`、`_write_slots` を付けた指標を使う。`all` と `contains8` で成功最終試行の件数とログ使用数の合計を示す。
+  0件なら両使用数は `NA`、1件以上なら書込使用数は0。別操作・別負荷ではすべて `NA`。列は list8 を含む診断で追加する。
+- TL2 と NOrec で r セルの探索成功時の検索走査は `r(r−1)/2`。交換成功は3読取・3書込で検索6走査。
+  TL2 はさらに検証1回12走査、CAS 4回。ルート取得後は他者がリンクを新たにロックできず、
+  解放途中のリンクに遭遇すると CAS の前に失敗する。`WriteLock` の試行の CAS は0〜2回。
+  NOrec は再検証なしで CAS 1回、再検証の走査を検索走査に加算する。
+  最終試行の `Read` 競合では、その時点の読取ログ全体を再検証した後に候補の再読で競合している。
+  `Validation` 失敗は奇数なら走査0件、先頭のルート不一致なら1件。
+  探索の再検証が失敗1回だけで通常の走査数が確定する場合、途中で不一致となるのはルートと
+  先頭2リンク（ログの1・3・5番目）に限られる。版の変化で失敗すると読取済みの全項目を走査する。
+  2件以上の走査や非空ログの再検証成功には、少なくとも2回の他者の交換が必要になる。
+  先頭が p→q のとき、2回目の交換はルート、q のリンク、p のリンクの順に復元する。
+  3番目の p のリンクが一致し、5番目の q のリンクで途中停止するには他者の交換が最低3回必要になる。
+  読取ログがちょうど5件なら全件走査後の版変化もあり得るため、下限は2回のままとする。
+  探索・交換の両操作について必要な他者の交換回数の下限を合算する。
+  読取競合の前に k セルを読んだ試行では失敗した読取を含めて検索 `k(k+1)/2` 走査。
+  途中の中止が複数あるときは、保存した件数と読取総数から求めた範囲を使う。
+
+不一致時は[異常の調査](#再集計と異常の調査)に従い、操作順、探索キー、交換成功数、ルートと全リンクを再計算する。
+9件以上、循環、不正参照、読取容量16での17セル読取は[適合試験で再生](../crates/stm-conformance/README.md#m6-2-の実行条件での照合)する。
+通常の8件での `Aborted(3)`、空リストの `WouldBlock` や容量失敗は異常として組全体を除外する。
+
 ## 計時区間と計数の定義
 
-- 全モードで別ストアによるウォームアップ後に初期配列から再生成する。スレッド生成、固定、作業領域と要求数分の結果領域の確保を終えた全員が揃ってから開始ゲートを解放する。各ワーカーは計測するストア上で添字を検査し、要求順に TVar と必要な配列ハンドルを用意してから準備完了を通知する。全ワーカーの終了後にこの配列を解放する。
+- 全モードで別ストアによるウォームアップ後に初期配列から再生成する。スレッド生成、固定、作業領域と要求数分の結果領域の確保を終えた全員が揃ってから開始ゲートを解放する。各ワーカーは計測するストア上で添字を検査し、要求順に TVar と必要な配列・Arena のハンドルを用意してから準備完了を通知する。全ワーカーの終了後にこの配列を解放する。
   準備に失敗した場合は開始を取り消し、生成済みスレッドをすべて回収する。失敗したワーカーの番号と原因は `failure.txt` で確認できる。
   `elapsed_ns` はゲート解放の直前から最後のワーカーが結果を書き終えた直後までの単調時計 `Instant` の差。処理率とその比に使うのは `throughput` の値だけ。
 - `latency` ではハンドルの取得後、`bind` の直前から再試行を含む `run` の戻りまでを各要求で計時する。ワーカー詳細の `latency.ns` は順番どおりのナノ秒値、`latency.frequency` はナノ秒値ごとの標本数。ゼロも保存する。
@@ -420,7 +500,7 @@ diff -r "results/array-sum8-latency-$stamp/inputs" "results/array-sum8-diagnosti
   同じ列を再生し、検証時に生成し直したバイト列と照合する。
   `mixed` は各10件中1件を組内送金にするため10の倍数を指定する。
   `Sum8` は連続8セルの[先頭番号](#array-sum8-単独の短縮試験)を持つ。
-  `ring` の操作と保存引数、複合ハッシュの順序は[単独試験](#ring-単独の短縮試験)を参照。
+  `ring` と `list8` の操作と保存引数、複合ハッシュの順序は[ring](#ring-単独の短縮試験)・[list8](#list8-単独の短縮試験)の各手順を参照。
 - ワーカーは明示指定または自動選択した各物理コアに1本ずつ固定する。
   物理コア不足時は開始しない。private-inc は32セル間隔で、
   計測対象のストアの実アドレスと各方式のセル配置から専用ラインを検査する。
@@ -465,6 +545,8 @@ diff -r "results/array-sum8-latency-$stamp/inputs" "results/array-sum8-diagnosti
 
 - `paired.csv` は有効な測定行ごとに `operation=all` と各操作を出す。単一操作でも両方を出す。
   `mixed` は `read8` と `transfer` に分け、加算は `increment` とする。
+  拡張4負荷の短縮試験で除外がなければヘッダーを除いて240行。`ring` で `enqueue` と `dequeue`、
+  `list8` で `contains8` と `swap-front` を分ける。
   `run_id` と `input_hash` で元データをたどる。標準の短縮試験で除外がなければヘッダーを除いて3方式264行、7方式616行。
 - `commits_per_second` は処理率測定の経過秒で当該操作の成功数を割る。`ratio_to_global` は同じ組・同じ操作の Global Lock に対する処理率比。
   両指標は `throughput` だけで計算する。分母ゼロ、基準方式なし、対象外のモードは `NA`。

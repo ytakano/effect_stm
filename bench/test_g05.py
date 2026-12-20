@@ -54,7 +54,7 @@ class AuditTest(unittest.TestCase):
         clocks = ["false"] if diagnostic else ["true", "false"]
         symbols = [f"stm_bench::measure::execute::<{b}, {clock}>" for b in backends for clock in clocks]
         symbols.extend(f"stm_bench::measure::execute_{family}::<{b}, {clock}>"
-                       for family in ("bit_flip", "ring", "array_sum8") for b in backends[:3] for clock in clocks)
+                       for family in ("bit_flip", "ring", "array_sum8", "list8") for b in backends[:3] for clock in clocks)
         # Alias two entries to one address, as objdump can show only one label.
         rows = [(max(i, 1), name) for i, name in enumerate(symbols)]
         self.link.write_text("".join(f" {a:x} {a:x} 20 1   {name}\n" for a, name in rows))
@@ -142,7 +142,7 @@ class AuditTest(unittest.TestCase):
         rows = self.link.read_text().splitlines(keepends=True)
         for i, changed in enumerate([
             [], rows[:-1], rows + rows[:1], [rows[0].replace("20", "21"), *rows[1:]],
-            [*rows[:-1], "bad " + rows[-1]], [*rows[:-1], rows[-1].replace("_array_sum8", "_unknown")],
+            [*rows[:-1], "bad " + rows[-1]], [*rows[:-1], rows[-1].replace("_list8", "_unknown")],
         ]):
             self.out = Path(str(i))
             self.link.write_text("".join(changed))
@@ -192,13 +192,13 @@ class AuditTest(unittest.TestCase):
 
     def test_extensions_require_all_baseline_paths_even_when_map_and_elf_agree(self):
         for diagnostic in (False, True):
-            for family in ("execute_bit_flip", "execute_ring", "execute_array_sum8"):
+            for family in ("execute_bit_flip", "execute_ring", "execute_array_sum8", "execute_list8"):
                 self.fixture(diagnostic)
                 self.out = Path(f"{family}-{diagnostic}")
 
                 def omit_one(source):
                     rows = source.splitlines(keepends=True)
-                    self.assertEqual(len(rows), 12 if diagnostic else 32)
+                    self.assertEqual(len(rows), 15 if diagnostic else 38)
                     rows.remove(next(row for row in rows if family in row))
                     return "".join(rows)
 

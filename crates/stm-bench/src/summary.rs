@@ -128,7 +128,7 @@ impl Metric {
     }
 }
 
-fn metrics(mode: Mode, workers: usize) -> Vec<Metric> {
+fn metrics(mode: Mode, workers: usize, workloads: &[Workload]) -> Vec<Metric> {
     fn metric(
         name: impl Into<String>,
         read: impl Fn(&Pair<'_>) -> Option<f64> + 'static,
@@ -283,6 +283,31 @@ fn metrics(mode: Mode, workers: usize) -> Vec<Metric> {
             p.current.diagnostic.lock_hold_ns.map(|v| v as f64)
         }),
     ]);
+    #[cfg(not(feature = "diagnostic"))]
+    let _ = workloads;
+    #[cfg(feature = "diagnostic")]
+    if workloads.contains(&Workload::List8) {
+        for i in 0..9 {
+            let prefix = if i == 8 {
+                "search_8_miss".into()
+            } else {
+                format!("search_{}_hit", i + 1)
+            };
+            list.extend([
+                metric(format!("{prefix}_commits"), move |p| {
+                    Some(p.current.searches.as_ref()?[i].commits as f64)
+                }),
+                metric(format!("{prefix}_read_slots"), move |p| {
+                    let bin = &p.current.searches.as_ref()?[i];
+                    (bin.commits > 0).then_some(bin.read_slots as f64)
+                }),
+                metric(format!("{prefix}_write_slots"), move |p| {
+                    let bin = &p.current.searches.as_ref()?[i];
+                    (bin.commits > 0).then_some(bin.write_slots as f64)
+                }),
+            ]);
+        }
+    }
     for i in 0..workers {
         list.push(metric(format!("worker_{i}_success_rate"), move |p| {
             p.current.workers.get(i)?.success
@@ -335,7 +360,7 @@ impl Summary {
         let mut csv = create("summary.csv")?;
         let mut report = create("report.md")?;
         let max_workers = *cfg.workers.iter().max().expect("validated workers");
-        let fields = metrics(m.mode, max_workers);
+        let fields = metrics(m.mode, max_workers, &cfg.workloads);
         let mode = format!("{:?}", m.mode).to_ascii_lowercase();
         write!(pairs, "backend,workload,workers,max_attempts,seed")?;
         for field in &fields[..3] {
@@ -422,6 +447,12 @@ impl Summary {
             "backend,workload,workers,max_attempts,metric,samples,missing,median,q1,q3,iqr,operation,planned,included,excluded,mode"
         )?;
         writeln!(report, "\n## Statistics by seed\n")?;
+        if m.mode == Mode::Diagnostic && cfg.workloads.contains(&Workload::List8) {
+            writeln!(
+                report,
+                "Search metrics group committed contains8 attempts by nodes visited and hit or miss. Slot counts sum final attempts only. Empty groups have zero commits and NA slot totals.\n"
+            )?;
+        }
         writeln!(
             report,
             "Counts are totals per repetition, rates are fractions, throughput is commits/s, and times use ns. Streaks use each worker's request order filtered to the operation. Last conflicts count exhausted requests only. Diagnostic conflict counts include all attempts. Diagnostic times include instrumentation. Latency quantiles use one repetition and outcome at a time. Deltas are paired differences (8 minus 1), listed at limit 8.\n"
@@ -564,7 +595,7 @@ mod tests {
             rate: None,
             relative: None,
         };
-        let fields = metrics(Mode::Latency, 1);
+        let fields = metrics(Mode::Latency, 1, &[]);
         for (name, expected) in [
             ("other_errors", 2.),
             ("would_block_rate", 0.5),
@@ -598,7 +629,7 @@ mod tests {
         };
         zero.latency[0].times = Some(latency(0));
         high.latency[0].times = Some(latency(i128::from(u64::MAX) * 100));
-        let fields = metrics(Mode::Latency, 1);
+        let fields = metrics(Mode::Latency, 1, &[]);
         let metric = fields
             .iter()
             .find(|m| m.name == "committed_p99_delta_ns")

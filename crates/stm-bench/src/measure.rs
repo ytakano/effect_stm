@@ -23,7 +23,7 @@ use stm_backends::{Dcotl, Dctl, Multiverse, TwoPlsf};
 use stm_backends::{GlobalLock, Norec, Tl2};
 #[cfg(feature = "diagnostic")]
 use stm_backends::{NorecWithCounters, Tl2WithCounters};
-use stm_workloads::{bank, bits, loops, ring};
+use stm_workloads::{bank, bits, loops, nodes, ring};
 
 type Offsets = fn(usize) -> Option<(usize, Option<usize>)>;
 type Conflicts = fn(Workload) -> &'static [Reason];
@@ -74,6 +74,7 @@ impl Registration {
         self.measured_id = B::ID;
         self.measure = |trial, policy| match trial.group.workload {
             Workload::ArraySum8 => select_mode::<loops::Stm<B, N>>(trial, policy),
+            Workload::List8 => select_mode::<nodes::Stm<B, N>>(trial, policy),
             Workload::Ring => select_mode::<ring::Stm<B, N>>(trial, policy),
             Workload::BitFlip => select_mode::<bits::Stm<B, N>>(trial, policy),
             _ => select_mode::<bank::Stm<B, N>>(trial, policy),
@@ -102,7 +103,9 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 // Private writers share only the clock. Hot writers must
                 // already hold the same cell lock to reserve the clock.
                 Workload::PrivateInc => &[ClockReservation],
-                Workload::HotInc | Workload::BitFlip => &[Read, WriteLock, Validation],
+                Workload::HotInc | Workload::BitFlip | Workload::List8 => {
+                    &[Read, WriteLock, Validation]
+                }
                 Workload::Transfer | Workload::Mixed | Workload::Ring => {
                     &[Read, WriteLock, ClockReservation, Validation]
                 }
@@ -117,7 +120,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "1 validation, at most 1 clock CAS on conflict, nonrecycled scratch IDs",
             ),
             |workload| match workload {
-                Workload::BitFlip | Workload::Ring | Workload::ArraySum8 => &[],
+                Workload::BitFlip | Workload::Ring | Workload::ArraySum8 | Workload::List8 => &[],
                 Workload::Read8 | Workload::PrivateInc => &[],
                 // Every updating workload locks its entire read set.
                 // Stale reads fail the strict lock check before validation.
@@ -134,7 +137,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "nonrecycled scratch IDs",
             ),
             |workload| match workload {
-                Workload::BitFlip | Workload::Ring | Workload::ArraySum8 => &[],
+                Workload::BitFlip | Workload::Ring | Workload::ArraySum8 | Workload::List8 => &[],
                 Workload::Read8 | Workload::PrivateInc => &[],
                 Workload::HotInc | Workload::Transfer | Workload::Mixed => {
                     &[Read, WriteLock, Validation]
@@ -150,7 +153,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 "1 lock attempt plus 4 polls, fresh priority on retry",
             ),
             |workload| match workload {
-                Workload::BitFlip | Workload::Ring | Workload::ArraySum8 => &[],
+                Workload::BitFlip | Workload::Ring | Workload::ArraySum8 | Workload::List8 => &[],
                 Workload::Read8 | Workload::PrivateInc => &[Begin],
                 Workload::HotInc | Workload::Transfer | Workload::Mixed => {
                     &[Begin, Read, WriteLock]
@@ -188,6 +191,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
                 // allowing revalidation and a second, failing CAS.
                 Workload::BitFlip
                 | Workload::Ring
+                | Workload::List8
                 | Workload::PrivateInc
                 | Workload::Transfer
                 | Workload::Mixed => &[Begin, Read, WriteLock, Validation],
@@ -273,6 +277,16 @@ impl Registration {
             .chain(
                 self.conflicts(workload, workers, op)
                     .filter(|&reason| {
+                        if self.id == Norec::ID && workload == Workload::List8 {
+                            // A second CAS follows two swaps restoring the list.
+                            // A read can revalidate an empty log after a single swap.
+                            return peers / 10
+                                >= match reason {
+                                    Reason::WriteLock => 3,
+                                    Reason::Read => 2,
+                                    _ => 1,
+                                };
+                        }
                         !(self.id == Norec::ID
                             && op == Kind::Enqueue
                             && reason == Reason::WriteLock
@@ -591,6 +605,8 @@ impl<'a, B: Backend> Prepared<'a, B> {
             Operation::BitFlip(..)
             | Operation::Enqueue(..)
             | Operation::Dequeue(..)
+            | Operation::Contains8(..)
+            | Operation::SwapFront(_)
             | Operation::Sum8(_) => {
                 anyhow::bail!("unexpected extended operation")
             }
@@ -634,6 +650,25 @@ impl<'a, B: Backend> Sum8<'a, B> {
             db.array(base)
                 .map_err(|e| anyhow::anyhow!("array at {base}: {e:?}"))?,
         ))
+    }
+}
+
+struct ListOp<'a, B: Backend> {
+    arena: nodes::TArena<'a, B, N, 32, 1>,
+    key: Option<u32>,
+}
+
+impl<'a, B: Backend> ListOp<'a, B> {
+    fn new(db: &'a nodes::Stm<B, N>, op: Operation) -> Result<Self> {
+        let key = match op {
+            Operation::Contains8(0, key @ 0..=8) => Some(key),
+            Operation::SwapFront(0) => None,
+            _ => anyhow::bail!("invalid list8 input"),
+        };
+        Ok(Self {
+            arena: db.arena(0).map_err(|e| anyhow::anyhow!("list8: {e:?}"))?,
+            key,
+        })
     }
 }
 
@@ -758,6 +793,45 @@ fn execute_array_sum8<'a, B: Backend, const LATENCY: bool>(
 }
 
 #[inline(never)]
+fn execute_list8<'a, B: Backend, const LATENCY: bool>(
+    db: &'a nodes::Stm<B, N>,
+    #[cfg(not(feature = "diagnostic"))] cx: &mut nodes::Context<B, EXTENDED_R, W>,
+    #[cfg(feature = "diagnostic")] contexts: &mut [nodes::Context<B, EXTENDED_R, W>],
+    policy: Policy,
+    requests: &mut std::vec::IntoIter<ListOp<'a, B>>,
+    out: &mut Output,
+) {
+    for (i, ListOp { arena, key }) in requests.enumerate() {
+        match key {
+            Some(key) => {
+                #[cfg(feature = "diagnostic")]
+                let cx = &mut contexts[0];
+                record!(
+                    out,
+                    i,
+                    LATENCY,
+                    cx,
+                    policy,
+                    nodes::contains8::bind(db, arena, key)
+                )
+            }
+            None => {
+                #[cfg(feature = "diagnostic")]
+                let cx = &mut contexts[1];
+                record!(
+                    out,
+                    i,
+                    LATENCY,
+                    cx,
+                    policy,
+                    nodes::swap_front::bind(db, arena)
+                )
+            }
+        }
+    }
+}
+
+#[inline(never)]
 fn execute_ring<'a, B: Backend, const LATENCY: bool>(
     db: &'a ring::Stm<B, N>,
     #[cfg(not(feature = "diagnostic"))] cx: &mut ring::Context<B, EXTENDED_R, W>,
@@ -866,6 +940,13 @@ macro_rules! benchmark {
 benchmark!(bank, R, Prepared, execute, [Read8, Increment, Transfer]);
 benchmark!(bits, EXTENDED_R, Flip, execute_bit_flip, [BitFlip]);
 benchmark!(loops, EXTENDED_R, Sum8, execute_array_sum8, [Sum8]);
+benchmark!(
+    nodes,
+    EXTENDED_R,
+    ListOp,
+    execute_list8,
+    [Contains8, SwapFront]
+);
 benchmark!(ring, EXTENDED_R, QueueOp, execute_ring, [Enqueue, Dequeue]);
 
 fn measure<S: Benchmark, const LATENCY: bool>(
@@ -1145,3 +1226,23 @@ fn private_multiverse_layout_checks_the_last_history_word() {
 
 #[cfg(all(test, target_os = "linux"))]
 mod ring_tests;
+
+#[test]
+fn list8_terminals_require_enough_peer_swaps() {
+    let registration = lookup(Norec::ID).unwrap();
+    for (workers, count) in [(1, 1000), (2, 10), (2, 20), (2, 30), (4, 10)] {
+        for op in [Kind::Contains8, Kind::SwapFront] {
+            let allowed = registration.expected_terminals(Workload::List8, workers, op, count);
+            let swaps = (workers - 1) * count / 10;
+            let permits = |reason| allowed.contains(&Terminal::RetryLimit(reason));
+            assert_eq!(permits(Reason::Begin), swaps > 0);
+            assert_eq!(permits(Reason::Read), swaps >= 2);
+            assert_eq!(permits(Reason::Validation), swaps > 0);
+            assert_eq!(
+                permits(Reason::WriteLock),
+                op == Kind::SwapFront && swaps >= 3
+            );
+            assert!(!permits(Reason::ClockReservation));
+        }
+    }
+}

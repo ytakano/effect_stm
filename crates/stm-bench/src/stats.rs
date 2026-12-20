@@ -16,6 +16,7 @@ pub fn operations(workload: Workload) -> &'static [Option<Kind>] {
         Workload::Mixed => &[None, Some(Read8), Some(Transfer)],
         Workload::BitFlip => &[None, Some(BitFlip)],
         Workload::ArraySum8 => &[None, Some(Sum8)],
+        Workload::List8 => &[None, Some(Contains8), Some(SwapFront)],
         Workload::Ring => &[None, Some(Enqueue), Some(Dequeue)],
     }
 }
@@ -29,6 +30,8 @@ pub fn name(operation: Option<Kind>) -> &'static str {
         Some(Kind::BitFlip) => "bit-flip",
         Some(Kind::Enqueue) => "enqueue",
         Some(Kind::Sum8) => "sum8",
+        Some(Kind::Contains8) => "contains8",
+        Some(Kind::SwapFront) => "swap-front",
         Some(Kind::Dequeue) => "dequeue",
     }
 }
@@ -192,8 +195,18 @@ pub struct Fairness {
     pub longest: u64,
 }
 
+#[cfg(feature = "diagnostic")]
+#[derive(Default)]
+pub struct Search {
+    pub commits: u64,
+    pub read_slots: u64,
+    pub write_slots: u64,
+}
+
 #[derive(Default)]
 pub struct Stats {
+    #[cfg(feature = "diagnostic")]
+    pub searches: Option<Box<[Search; 9]>>,
     pub counts: Counts,
     pub workers: Vec<Fairness>,
     pub latency: [Latency; 3],
@@ -261,6 +274,16 @@ impl Stats {
                                 .is_some(),
                             "lock duration overflow"
                         );
+                    }
+                    if *kind == Kind::Contains8 {
+                        let bins = stats.searches.get_or_insert_with(Box::default);
+                        if outcome == Some(0) {
+                            // Checked final reads are 2,4,...,16 for hits and 17 for a miss.
+                            let bin = &mut bins[((request.final_read_slots - 1) / 2) as usize];
+                            bin.commits += 1;
+                            bin.read_slots += request.final_read_slots;
+                            bin.write_slots += request.final_write_slots;
+                        }
                     }
                     stats.diagnostic.add(request.counts);
                     stats.final_read_slots += request.final_read_slots;

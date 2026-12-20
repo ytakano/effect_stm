@@ -4,7 +4,7 @@ use crate::{digest, measure::lookup};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
-use stm_workloads::{bank, bits, loops, ring};
+use stm_workloads::{bank, bits, loops, nodes, ring};
 
 const BASELINE: [&str; 3] = ["global-try", "tl2-bounded", "norec-bounded"];
 pub const N: usize = 1024;
@@ -17,7 +17,7 @@ pub const RING_LEN: usize = 256;
 pub const RING_INITIAL: usize = RING_LEN / 2;
 pub const HEAD: usize = RING_LEN;
 pub const TAIL: usize = HEAD + 1;
-pub const GENERATOR: &str = "splitmix64-v1, initial state = seed xor (worker << 32); mixed: one random update per ten requests; bit-flip: one draw per request, next() % 32, slot 0; ring: one draw per pair, low bit 0 enqueues first; ID = 129 + worker * pairs + pair; array-sum8: one draw per request, base = 8 * (next() % 128)";
+pub const GENERATOR: &str = "splitmix64-v1, initial state = seed xor (worker << 32); mixed: one random update per ten requests; bit-flip: one draw per request, next() % 32, slot 0; ring: one draw per pair, low bit 0 enqueues first; ID = 129 + worker * pairs + pair; array-sum8: one draw per request, base = 8 * (next() % 128); list8: Fisher-Yates [0..9] per ten, swap i=9..1 with next() % (i+1); 9 swaps the front";
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -54,12 +54,13 @@ pub enum Workload {
     BitFlip,
     Ring,
     ArraySum8,
+    List8,
 }
 
 impl Workload {
     pub fn read_cap(self) -> usize {
         match self {
-            Self::BitFlip | Self::Ring | Self::ArraySum8 => EXTENDED_R,
+            Self::BitFlip | Self::Ring | Self::ArraySum8 | Self::List8 => EXTENDED_R,
             Self::Read8 | Self::PrivateInc | Self::HotInc | Self::Transfer | Self::Mixed => R,
         }
     }
@@ -74,6 +75,13 @@ impl Workload {
             Self::PrivateInc | Self::HotInc => {
                 &[(bank::increment::READ_BOUND, bank::increment::WRITE_BOUND)]
             }
+            Self::List8 => &[
+                (nodes::contains8::READ_BOUND, nodes::contains8::WRITE_BOUND),
+                (
+                    nodes::swap_front::READ_BOUND,
+                    nodes::swap_front::WRITE_BOUND,
+                ),
+            ],
             Self::Ring => &[
                 (ring::enqueue::READ_BOUND, ring::enqueue::WRITE_BOUND),
                 (ring::dequeue::READ_BOUND, ring::dequeue::WRITE_BOUND),
@@ -93,6 +101,7 @@ impl Workload {
             Self::BitFlip => "bit-flip",
             Self::Ring => "ring",
             Self::ArraySum8 => "array-sum8",
+            Self::List8 => "list8",
         }
     }
 
@@ -120,6 +129,14 @@ impl Workload {
                     "enqueue:{:016x};dequeue:{:016x}",
                     ring::enqueue::PROGRAM_HASH,
                     ring::dequeue::PROGRAM_HASH
+                )),
+            ),
+            Self::List8 => (
+                nodes::contains8::K.max(nodes::swap_front::K),
+                digest(format!(
+                    "contains8:{:016x};swap_front:{:016x}",
+                    nodes::contains8::PROGRAM_HASH,
+                    nodes::swap_front::PROGRAM_HASH
                 )),
             ),
             Self::Mixed => (
@@ -180,7 +197,7 @@ impl Config {
             ensure!(
                 self.modes == [Mode::Throughput, Mode::Latency, Mode::Diagnostic]
                     && self.backends == BASELINE
-                    && self.workloads
+                    && (self.workloads
                         == [
                             Workload::Read8,
                             Workload::PrivateInc,
@@ -188,6 +205,13 @@ impl Config {
                             Workload::Transfer,
                             Workload::Mixed
                         ]
+                        || self.workloads
+                            == [
+                                Workload::BitFlip,
+                                Workload::Ring,
+                                Workload::ArraySum8,
+                                Workload::List8
+                            ])
                     && self.seeds.iter().copied().eq(1..=12)
                     && self.max_attempts == [1, 8]
                     && self.instruction_budget == 256
@@ -264,9 +288,10 @@ impl Config {
             "unsupported request count or workers"
         );
         ensure!(
-            !self.workloads.contains(&Workload::Mixed)
+            !(self.workloads.contains(&Workload::Mixed)
+                || self.workloads.contains(&Workload::List8))
                 || self.requests_per_worker.is_multiple_of(10),
-            "mixed needs a multiple of ten requests"
+            "mixed or list8 needs a multiple of ten requests"
         );
         ensure!(
             !self.workloads.contains(&Workload::Ring) || self.requests_per_worker.is_multiple_of(2),
@@ -379,6 +404,8 @@ pub enum Operation {
     Enqueue(usize, usize, usize, u32),
     Dequeue(usize, usize, usize),
     Sum8(usize),
+    Contains8(usize, u32),
+    SwapFront(usize),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -391,11 +418,13 @@ pub enum Kind {
     Enqueue,
     Dequeue,
     Sum8,
+    Contains8,
+    SwapFront,
 }
 
 impl Kind {
     pub fn is_read_only(self) -> bool {
-        matches!(self, Self::Read8 | Self::Sum8)
+        matches!(self, Self::Read8 | Self::Sum8 | Self::Contains8)
     }
 }
 
@@ -409,6 +438,8 @@ impl Operation {
             Self::Enqueue(..) => Kind::Enqueue,
             Self::Dequeue(..) => Kind::Dequeue,
             Self::Sum8(_) => Kind::Sum8,
+            Self::Contains8(..) => Kind::Contains8,
+            Self::SwapFront(_) => Kind::SwapFront,
         }
     }
 }
@@ -449,6 +480,15 @@ impl Group {
                 cells
             }
             ArraySum8 => (0..N as u32).collect(),
+            List8 => {
+                let mut cells = vec![0; N];
+                cells[0] = 1;
+                for i in 1..=8 {
+                    cells[2 * i - 1] = i as u32;
+                    cells[2 * i] = if i == 8 { 0 } else { i as u32 + 1 };
+                }
+                cells
+            }
             HotInc | PrivateInc | BitFlip => vec![0; N],
             _ => vec![BALANCE; N],
         };
@@ -456,8 +496,22 @@ impl Group {
             .map(|worker| {
                 let mut rng = SplitMix64(self.seed ^ ((worker as u64) << 32));
                 let mut update = 0;
+                let mut block = [0; 10];
                 let requests = (0..count)
                     .map(|index| match self.workload {
+                        List8 => {
+                            let pos = index % 10;
+                            if pos == 0 {
+                                block = std::array::from_fn(|i| i as u32);
+                                for i in (1..10).rev() {
+                                    block.swap(i, rng.below(i + 1));
+                                }
+                            }
+                            match block[pos] {
+                                9 => Operation::SwapFront(0),
+                                key => Operation::Contains8(0, key),
+                            }
+                        }
                         Ring => {
                             if index % 2 == 0 {
                                 update = rng.below(2);
@@ -602,6 +656,8 @@ mod tests {
                         Operation::BitFlip(..)
                         | Operation::Enqueue(..)
                         | Operation::Dequeue(..)
+                        | Operation::Contains8(..)
+                        | Operation::SwapFront(_)
                         | Operation::Sum8(_) => panic!("unexpected extended operation"),
                         Operation::Read8(slots) => {
                             assert!(unique(&slots) && slots.iter().all(|&i| i < N));

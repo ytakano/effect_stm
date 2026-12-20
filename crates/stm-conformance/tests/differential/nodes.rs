@@ -16,6 +16,153 @@ fn chain(n: usize, tail: u32) -> [u32; 67] {
     cells
 }
 
+fn list8(swapped: bool) -> [u32; 65] {
+    let mut cells = [0; 65];
+    cells[..17].copy_from_slice(&[1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 0]);
+    if swapped {
+        cells[..5].copy_from_slice(&[2, 1, 3, 2, 1]);
+    }
+    cells
+}
+
+// The first attempt sees 2 -> 1 -> 3, the retry sees 1 -> 2 -> 3.
+// A hit skips the matching node's link, a miss reads the final null.
+#[test]
+fn g03_g04_list8_search_restarts_at_the_new_root() {
+    let initial = list8(false);
+    let old = list8(true);
+    let slots = [0, 3, 4, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    for key in 0..=8 {
+        let d = definition!(nodes::contains8, vec![Arena(0), Scalar(key)]);
+        let mut case = Case::new(initial, &d.inputs);
+        let path = |position: u32| match position {
+            0 => (69, 17),
+            n => (8 * n + 1, 2 * n as usize),
+        };
+        let (first_k, first_reads) = path(if matches!(key, 1 | 2) { 3 - key } else { key });
+        let (next_k, next_reads) = path(key);
+        for (i, &slot) in slots[..first_reads].iter().enumerate() {
+            if old[slot] != initial[slot] {
+                case.script.insert((1, i + 1), Action::Read(old[slot]));
+            }
+        }
+        case.script.insert(
+            (1, first_reads + 1),
+            Action::Conflict(ConflictReason::Validation),
+        );
+        let mut usage = Usage::new();
+        for budget in 0..=d.k + 1 {
+            case.budget = budget;
+            let (trace, steps) = compare::<17, 8, _, _>(
+                &d,
+                &case,
+                |policy| {
+                    let db = nodes::Stm::<Mock, _>::new(initial);
+                    let call = nodes::contains8::bind(&db, db.arena(0).unwrap(), key).unwrap();
+                    (
+                        call.run(&mut nodes::Context::<_, 17, 8>::new(), policy),
+                        db.into_values(),
+                    )
+                },
+                &mut usage,
+            );
+            assert_eq!(trace.cells, initial);
+            let retried = u32::from(budget >= first_k);
+            let result = if budget < first_k.max(next_k) {
+                Err(Fault::Budget)
+            } else {
+                Ok(u32::from(key != 0))
+            };
+            assert_eq!(
+                trace.outcome,
+                Outcome {
+                    result,
+                    attempts: 1 + retried,
+                    conflicts: retried
+                }
+            );
+            if retried == 1 {
+                assert_eq!(steps, [first_k, next_k.min(budget)]);
+                let first = &trace.attempts[0];
+                assert_eq!(first.reads.len(), first_reads);
+                for (i, &slot) in slots[..first_reads].iter().enumerate() {
+                    assert_eq!(first.events[i + 1], Event::Read(slot, Ok(old[slot])));
+                }
+                if budget >= next_k {
+                    let second = &trace.attempts[1];
+                    assert_eq!(second.reads.len(), next_reads);
+                    for (slot, &value) in initial[..next_reads].iter().enumerate() {
+                        assert_eq!(second.events[slot + 1], Event::Read(slot, Ok(value)));
+                    }
+                }
+            }
+        }
+        let effects = d.program().effects();
+        let bounds = [d.k, effects.read_bound(), effects.write_bound()];
+        println!(
+            "bounds nodes::contains8 retry key={key} reads={first_reads}->{next_reads} K/R/W={bounds:?} {}",
+            summary(&usage, bounds)
+        );
+    }
+}
+
+#[test]
+fn g03_g04_list8_swap_rebuilds_all_three_writes() {
+    let initial = list8(false);
+    let d = definition!(nodes::swap_front, vec![Arena(0)]);
+    let mut case = Case::new(initial, &d.inputs);
+    case.script = Script::from([
+        ((1, 1), Action::Read(2)),
+        ((1, 2), Action::Read(1)),
+        ((1, 3), Action::Read(3)),
+        ((1, 7), Action::Conflict(ConflictReason::Validation)),
+    ]);
+    let mut usage = Usage::new();
+    let original = BTreeMap::from([(0, 1), (2, 2), (4, 3)]);
+    let swapped = BTreeMap::from([(0, 2), (2, 3), (4, 1)]);
+    for budget in 0..=d.k + 1 {
+        case.budget = budget;
+        let (trace, _) = compare::<17, 8, _, _>(
+            &d,
+            &case,
+            |policy| {
+                let db = nodes::Stm::<Mock, _>::new(initial);
+                let call = nodes::swap_front::bind(&db, db.arena(0).unwrap()).unwrap();
+                (
+                    call.run(&mut nodes::Context::<_, 17, 8>::new(), policy),
+                    db.into_values(),
+                )
+            },
+            &mut usage,
+        );
+        if budget >= d.k - 1 {
+            assert_eq!(trace.attempts[0].reads, swapped);
+            assert_eq!(trace.attempts[0].writes, original);
+        }
+        if budget < d.k {
+            assert_eq!(trace.outcome.result, Err(Fault::Budget));
+        } else {
+            assert_eq!(
+                trace.outcome,
+                Outcome {
+                    result: Ok(1),
+                    attempts: 2,
+                    conflicts: 1
+                }
+            );
+            assert_eq!(trace.attempts[1].reads, original);
+            assert_eq!(trace.attempts[1].writes, swapped);
+            assert_eq!(trace.cells, list8(true));
+        }
+    }
+    let effects = d.program().effects();
+    let bounds = [d.k, effects.read_bound(), effects.write_bound()];
+    println!(
+        "bounds nodes::swap_front retry K/R/W={bounds:?} {}",
+        summary(&usage, bounds)
+    );
+}
+
 #[test]
 fn g02_g04_search_decodes_each_observation_before_following_it() {
     use Fault::*;

@@ -2,7 +2,7 @@
 use super::{Inspect, single};
 use stm::{Backend, Error, Report};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::{bits, loops, ring};
+use stm_workloads::{bits, loops, nodes, ring};
 
 #[path = "../support/m6.rs"]
 mod inputs;
@@ -136,4 +136,45 @@ fn m6_array_sum8() {
     array_sum::<GlobalLock>();
     array_sum::<Tl2>();
     array_sum::<Norec>();
+}
+
+fn list<B: Backend>() {
+    let policy = policy(8);
+    assert!(nodes::contains8::K.max(nodes::swap_front::K) <= policy.instruction_budget());
+    for seed in 1..=100 {
+        let mut cells = inputs::list_cells(0);
+        let db = nodes::Stm::<Inspect<B>, N>::new(cells);
+        let mut cx = nodes::Context::<_, R, W>::new();
+        let mut swaps = 0;
+        let mut counts = [0; 9];
+        for (index, key) in inputs::list_requests(seed, 0).enumerate() {
+            let report = inputs::run_list(&db, &mut cx, policy, key);
+            let expected = match key {
+                Some(k) => {
+                    counts[k as usize] += 1;
+                    u32::from((1..=8).contains(&k))
+                }
+                None => {
+                    swaps += 1;
+                    cells = inputs::list_cells(swaps);
+                    1
+                }
+            };
+            check::<B>(seed, index, report, Ok(expected), &cells);
+        }
+        assert_eq!(swaps, REQUESTS / 10);
+        assert_eq!(counts, [REQUESTS / 10; 9]);
+        assert_eq!(db.into_values(), cells, "{} seed={seed}", B::ID);
+    }
+    println!(
+        "list8 {} seeds=1..=100 requests={REQUESTS} cells={N} R={R} W={W}",
+        B::ID
+    );
+}
+
+#[test]
+fn m6_list8() {
+    list::<GlobalLock>();
+    list::<Tl2>();
+    list::<Norec>();
 }

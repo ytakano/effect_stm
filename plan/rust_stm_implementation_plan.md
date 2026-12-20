@@ -94,7 +94,7 @@ fn example<B: Backend>() -> Result<(), Error> {
 
 設定の `backends` に[方式ごとの ID](../crates/stm-backends/README.md)を列挙する。
 [選択表](../crates/stm-bench/src/measure.rs)は計測前に ID と負荷からバックエンドと生成モジュール、セル配置、許容する競合理由を選ぶ。
-標準の `execute::<B, LATENCY>` と拡張の `execute_bit_flip::<B, LATENCY>`、`execute_ring::<B, LATENCY>`、`execute_array_sum8::<B, LATENCY>` で、生成関数を方式の具体型と要求別計時の有無で単相化する。トランザクション本体、入力生成、結果の再計算、集計は共通である。
+標準の `execute::<B, LATENCY>` と拡張の `execute_bit_flip::<B, LATENCY>`、`execute_ring::<B, LATENCY>`、`execute_array_sum8::<B, LATENCY>`、`execute_list8::<B, LATENCY>` で、生成関数を方式の具体型と要求別計時の有無で単相化する。トランザクション本体、入力生成、結果の再計算、集計は共通である。
 計測後には実際に実行した型の `B::ID` をワーカー詳細にも記録し、設定と照合する。ベアメタルでは利用する方式だけを選択できる。
 
 ### 2.3 バックエンド実装用インターフェース
@@ -742,7 +742,7 @@ DCTL・DCOTL・2PLSF・Multiverse には、下表の方式別条件と[第5.5節
 | [x] | Multiverse ／ M5 | 単一版と多版の切替、固定領域での旧版管理を実装 | 長い読取と更新の並行実行、経路切替、旧版領域の枯渇と回収後の再利用を検査 |
 | [x] | 7方式の比較 ／ 追加4方式 | 標準5負荷の短縮試験に7方式用の設定を追加 | 同じ取引・入力で7方式の結果を検査でき、既存3方式の短縮120行も維持 |
 | [x] | M6-1　計測基盤 ／ M5 | 標準5負荷で並列度・順序の確定、遅延・診断の分離、操作別終了理由と対ごとの集計を実装 | 短縮120行を維持。標本ゼロ、条件未成立、欠落、重複、不一致を含む既知データで集計・除外を照合 |
-| [ ] | M6-2　拡張負荷 ／ M6-1、DSL拡張1〜4a | 各段階で取引、固定入力、独立モデル、終了理由と履歴の検査を追加 | 対象取引について第6.5節を満たし、拡張4負荷の短縮96行を3方式で照合。探索境界、打切り、失敗時の再現手順を記録 |
+| [x] | M6-2　拡張負荷 ／ M6-1、DSL拡張1〜4a | 各段階で取引、固定入力、独立モデル、終了理由と履歴の検査を追加 | 対象取引について第6.5節を満たし、拡張4負荷の短縮96行を3方式で照合。探索境界、打切り、失敗時の再現手順を記録 |
 | [ ] | M6-3　ホスト本測定 ／ M6-2 | 第7.2節の3方式比較、生成コードと手書きRustの比較（RQ1）、メモリ・逆アセンブリの記録 | 全対象のG05と実行バイナリが対応。各条件で予定した12組を検査し、未解決の検査失敗・欠落がない |
 | [ ] | M6-4　再現と報告 ／ M6-3 | 保存した設定・生データから第7.4節の表を再作成 | 新しい集計先で件数・分位点・対ごとの比・除外理由が一致し、探索範囲と未検証の点を説明できる |
 | [ ] | M6追加　STAMPの評価 ／ 7方式の比較、M6-1 | 第7.6節の3アプリケーションで同期方式を比較する（RQ2） | アプリケーション別の正しさを検査し、完了件数、時間、失敗理由を再集計できる。原版からの変更と未評価の範囲を明記 |
@@ -802,12 +802,12 @@ done
 ```
 
 依存検査はターゲットの通常依存を対象にする。G05の最終判定では計測・移植対象のリンクマップと逆アセンブリも調べる。
-Linux の短縮試験では[証跡の収集と判定](../bench/README.md#証跡の収集と判定)を行い、全7方式の確認後、承認した同じバイナリで両設定を実行する。
+Linux の短縮試験では[証跡の収集と判定](../bench/README.md#証跡の収集と判定)を行い、全7方式の確認後、承認した同じバイナリで3設定を実行する。
 
 ```bash
 set -eu
 stamp="$(date +%Y%m%d-%H%M%S)-$$"
-for suite in smoke smoke-seven
+for suite in smoke smoke-seven smoke-extended
 do
   out="results/$suite-$stamp"
   target/release/stm-bench run --config "bench/$suite.toml" --out "$out"
@@ -849,7 +849,7 @@ backoff = "none"
 上限間の差は同じ入力で両組が有効な場合に上限8の行に載せる。`summary.csv` と `report.md` の標本数と欠測数の和は有効組数になる。
 [再集計と異常の調査](../bench/README.md#再集計と異常の調査)では、測定時のバイナリで `summarize DIR --out NEW` を実行し、元の記録を保持する。
 検査失敗時には開始 ID と測定行を照合し、原因を修正してから別の保存先で組ごと取り直す。
-受入には両設定で欠落・重複・除外が0件、G05 が `pass`、証跡と実行バイナリの SHA-256 が一致することを求める。
+受入には3設定で欠落・重複・除外が0件、G05 が `pass`、証跡と実行バイナリの SHA-256 が一致することを求める。
 
 [bit-flip 単独の短縮試験](../bench/README.md#bit-flip-単独の短縮試験)では `bench/smoke.toml` を複製して
 `workloads = ["bit-flip"]` と `read_cap = 17` にし、処理率・遅延・診断の各24行を別々に検査・集計する。
@@ -867,9 +867,16 @@ backoff = "none"
 `8b + 28`、全1,024セルの不変性を照合する。診断で TL2・NOrec の成功1件あたり8読取・28走査を確認する。
 更新と並行する場合は[適合試験で再生](../crates/stm-conformance/README.md#m6-2-の実行条件での照合)する。
 
+[list8 単独の短縮試験](../bench/README.md#list8-単独の短縮試験)は `workloads = ["list8"]`、
+`read_cap = 17` で各モード24行を検査する。各ワーカーは10件ごとにキー0〜8の探索と交換1回を並べ替える。
+`contains8` と `swap-front` を分け、診断では探索成功の最終試行だけを探索ノード数と在否ごとに集計する。
+不一致時は交換成功の偶奇からルート・2リンクと残る全セルを照合し、[小規模な履歴を再生](../crates/stm-conformance/README.md#m6-2-の実行条件での照合)する。
+[smoke-extended.toml](../bench/smoke-extended.toml) で拡張4負荷をまとめ、処理率は各ワーカー1,000要求、
+[縮小した遅延・診断](../bench/README.md#遅延と診断の短縮試験)では100要求とする。各モード96行、除外0組で `paired.csv` はヘッダー以外240行になる。
+
 形式4では測定時の実行ファイルで `verify DIR`、`summarize DIR --out NEW` を実行する。旧形式1〜3も[測定時のバイナリで再検査](../bench/README.md#再集計と異常の調査)する。
 
-**M6で追加する設定と手順**　標準5負荷の [full.toml](../bench/full.toml) は `plan --config bench/full.toml --mode MODE --control-cpu CPU --worker-cpus LIST --out DIR` と `verify-plan DIR` で確認する。
+**M6で追加する設定と手順**　標準5負荷の [full.toml](../bench/full.toml) と拡張4負荷の [full-extended.toml](../bench/full-extended.toml) は `plan --config CONFIG --mode MODE --control-cpu CPU --worker-cpus LIST --out DIR` と `verify-plan DIR` で確認する。
 [事前検査と再生](../bench/README.md#実行予定表と明示配置)では元設定、解決したモード・並列度・配置、全入力の SHA-256 と実行 ID の予定順を保存する。
 `run --plan DIR --out NEW` で検査済みの条件を使う。欠落・重複を除く実績の行順も検査する。以下は各設定の受入仕様である。
 

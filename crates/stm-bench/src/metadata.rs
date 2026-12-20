@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs};
-use stm_workloads::{bank, bits, loops, ring};
+use stm_workloads::{bank, bits, loops, nodes, ring};
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -107,6 +107,8 @@ impl Build {
             transaction!(ring, enqueue),
             transaction!(ring, dequeue),
             transaction!(loops, sum8),
+            transaction!(nodes, contains8),
+            transaction!(nodes, swap_front),
         ]
         .into();
         Ok(Self {

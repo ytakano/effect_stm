@@ -271,6 +271,49 @@ STM_REPLAY="$(grep -m1 '^sum8-fill8 ' target/stm-opacity/loops-tl2-bounded.txt)"
     replay_tl2 -- --ignored --nocapture
 ```
 
+**list8**　スロット0から `Arena<32, 1>` を置き、ルートは1、ノード番号 `i = 1..=8` の
+値はスロット `2i−1` に `i`、リンクは `2i` に次の番号を入れる。末尾リンクと残りは0。
+10要求ごとにキー0〜8と交換を表す9を昇順に並べ、`i` を9から1まで下げながら
+`i` 番目と `next() % (i+1)` 番目を交換する（0始まり、1組9乱数）。
+`wide` の `m6_list8` は各キーの在否と交換の成功値1を確認し、交換回数の偶奇から
+先頭2ノードの順序を決め、全リンクを復元する。各要求後の全セル一致により長さ8、
+非循環、値と未使用24ノードの不変性も確認する。共有履歴なしの試験では2ワーカーが
+seed 11・29、試行上限1・8で各1,000要求を実行し、成功値と上限到達時の競合理由を検査する。
+交換成功数だけを終了後に合算し、復元した配列と全セルを照合する。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test arena
+cargo +stable test --locked -p stm-conformance --test sequential node_cases
+cargo +stable test --locked -p stm-conformance --test differential list8 -- --show-output
+cargo +stable test --locked -p stm-conformance --release --test differential list8 -- --show-output
+cargo +stable test --locked -p stm-conformance --test opacity -- --exact \
+  arena_races::replacement_during_search arena_races::search_and_reorder_without_a_shared_log \
+  m6::m6_list8_without_a_shared_log
+```
+
+`arena` は9件目や循環が残るときの `Aborted(3)`、不正参照の `OutOfBounds`、
+17セル目での `ReadFull`（`R=16`）、交換の先行書込後の `WriteFull`（`W=1`）と
+`Budget`（予算18）、失敗直後の作業領域再利用を調べる。通常の8件でこれらの終了は認めない。
+差分試験の `list8` は模擬ストアで初回のコミット準備に競合を入れる。初回に見える順序は
+2→1→3、再試行は1→2→3。探索の予算は0〜70で、位置 `n` の命中は `8n+1` 命令・
+`2n` 読取、不在は69命令・17読取。キー1の読取数は4→2、キー2は2→4に変わる。
+キー2で予算9〜16なら競合後の再試行で `Budget` となる。交換の予算は0〜20で、
+3セルの保留書込を破棄し、読み直したルートと2リンクから再計算する。
+全キーを通じた探索と交換の観測最大値は順に `[69, 17, 0]`、`[19, 3, 3]`、
+静的上限との差はともに `[0, 0, 0]`。探索は `retry key=` の行にキー別の最大値と差も残す。
+
+有限探索の `search-swap` は先頭5セルが `[1,10,2,20,0]`、残り60セルが0の2件リストを使う。
+ワーカー0は交換、ワーカー1は20の探索。各1試行、読書き合計最大6回、途中交代最大2回で、
+中止・実行中を含む全接頭辞を検査する。全件探索後は `nodes-<方式ID>.txt` の完了数と
+`cutoff=0 shortest_failure=None` を確認する。反例があれば `nodes-<方式ID>.failure.txt` の
+先頭行を `STM_REPLAY` に渡し、`prefix` までの観測を調べる。TL2 の1列を再生する例を示す。
+
+```sh
+STM_REPLAY="$(grep -m1 '^search-swap ' target/stm-opacity/nodes-tl2-bounded.txt)" \
+  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    replay_tl2 -- --ignored --nocapture
+```
+
 ### 取引と上限
 
 表の `K` は最長経路、`R` と `W` は異なるセルの静的上限。容量が下回る場合も、

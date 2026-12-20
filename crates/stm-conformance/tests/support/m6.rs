@@ -1,6 +1,6 @@
 //! Reproduce the measurement inputs without depending on the bench crate.
 use stm::{Backend, Policy, Report};
-use stm_workloads::ring;
+use stm_workloads::{nodes, ring};
 
 pub const N: usize = 1024;
 pub const R: usize = 17;
@@ -43,6 +43,50 @@ pub fn run_ring<B: Backend>(
             .unwrap()
             .run(cx, policy),
         None => ring::dequeue::bind(db, q, h, t).unwrap().run(cx, policy),
+    }
+}
+
+// Reconstruct the entire arena from the logical node order. Node numbers
+// are one-based and also serve as the values in the measurement workload.
+pub fn list_cells(swaps: usize) -> [u32; N] {
+    let mut order = [1, 2, 3, 4, 5, 6, 7, 8];
+    if swaps % 2 == 1 {
+        order.swap(0, 1);
+    }
+    let mut cells = [0; N];
+    let mut link = 0;
+    for id in order {
+        cells[link] = id;
+        link = 2 * id as usize;
+        cells[link - 1] = id;
+    }
+    cells
+}
+
+pub fn list_requests(seed: u64, worker: u32) -> impl Iterator<Item = Option<u32>> {
+    let mut rng = SplitMix64::new(seed, worker);
+    (0..REQUESTS / 10).flat_map(move |_| {
+        // None is the single swap in each block.
+        let mut block = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        for i in (1..block.len()).rev() {
+            block.swap(i, (rng.next() % (i + 1) as u64) as usize);
+        }
+        block.map(|op| (op != 9).then_some(op))
+    })
+}
+
+pub fn run_list<B: Backend>(
+    db: &nodes::Stm<B, N>,
+    cx: &mut nodes::Context<B, R, W>,
+    policy: Policy,
+    key: Option<u32>,
+) -> Report<u32> {
+    let arena = db.arena(0).unwrap();
+    match key {
+        Some(k) => nodes::contains8::bind(db, arena, k)
+            .unwrap()
+            .run(cx, policy),
+        None => nodes::swap_front::bind(db, arena).unwrap().run(cx, policy),
     }
 }
 

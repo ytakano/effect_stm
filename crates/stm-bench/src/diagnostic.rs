@@ -1,7 +1,7 @@
 //! Host-only SPI observations. One AOT request at a time runs on each
 //! worker. No shared counter or observer hook is installed in a backend.
 use crate::{
-    input::{EXTENDED_R, Kind, R, W, Workload},
+    input::{EXTENDED_R, Kind, Operation, R, W, Workload},
     measure::{Terminal, Worker},
     verify::Trial,
 };
@@ -66,7 +66,14 @@ pub struct Request {
 impl Request {
     // Remove the terminal attempt. The remaining conflict phases and slot
     // counts must be explainable by the earlier, all-conflicting attempts.
-    fn check_final(&self, terminal: &Terminal, reads: u64, writes: u64, tl2: bool) -> Result<()> {
+    fn check_final(
+        &self,
+        terminal: &Terminal,
+        reads: u64,
+        writes: u64,
+        tl2: bool,
+        short: bool,
+    ) -> Result<()> {
         let mut c = self.counts;
         let r = self.final_read_slots;
         let w = self.final_write_slots;
@@ -106,7 +113,7 @@ impl Request {
                     }
                 }
             }
-            (Terminal::Committed, None) if full => (),
+            (Terminal::Committed, None) if full || short => (),
             (reason, None) if reason.is_blocked() && c.aborts > 0 && r == 2 && w == 0 => {
                 // Both cursor reads succeeded. The DSL condition, not a
                 // failed SPI read, ended this attempt before any write.
@@ -293,8 +300,11 @@ impl Native {
     }
 }
 
+// Complete body for fixed paths, upper bound for a search.
 fn shape(kind: Kind) -> (u64, u64) {
     match kind {
+        Kind::Contains8 => (17, 0),
+        Kind::SwapFront => (3, 3),
         Kind::Read8 | Kind::Sum8 => (8, 0),
         Kind::Transfer | Kind::Enqueue => (2, 2),
         Kind::Dequeue => (3, 1),
@@ -353,7 +363,19 @@ impl Summary {
             let c = request.counts;
             let attempts = u64::from(worker.attempts[i]);
             let ok = u64::from(worker.values[i].is_some());
-            let (reads, writes) = shape(worker.operations[i]);
+            let op = trial.input.streams[worker.worker].requests[i];
+            let (reads, writes) = match op {
+                Operation::Contains8(_, 0) => (17, 0),
+                Operation::Contains8(_, 1 | 2) => (4, 0),
+                Operation::Contains8(_, key) => (2 * u64::from(key), 0),
+                _ => shape(worker.operations[i]),
+            };
+            // The final search can find key 1 or 2 at the first node.
+            // Retries can observe a different order and take the longer path.
+            let short = matches!(op, Operation::Contains8(_, 1 | 2))
+                && ok == 1
+                && request.final_read_slots == 2;
+            let completed_reads = if short { 2 } else { reads };
 
             // Check individual fields before doing arithmetic on saved data.
             ensure!(
@@ -371,7 +393,7 @@ impl Summary {
             let completed = executed - c.aborts;
             ensure!(
                 c.read_calls <= reads * executed
-                    && c.read_calls >= reads * completed + read_aborts + 2 * blocked
+                    && c.read_calls >= completed_reads * completed + read_aborts + 2 * blocked
                     && c.write_calls == writes * completed
                     && c.write_slots == c.write_calls
                     && c.read_slots <= c.read_calls
@@ -384,7 +406,7 @@ impl Summary {
                     && request.final_read_slots <= c.read_slots
                     && request.final_write_slots <= c.write_slots
                     && (ok == 0
-                        || (request.final_read_slots == reads
+                        || (request.final_read_slots == completed_reads
                             && request.final_write_slots == writes)),
                 "diagnostic final log usage"
             );
@@ -394,7 +416,6 @@ impl Summary {
                         .is_none_or(|ns| ns <= elapsed && (executed > 0 || ns == 0)),
                 "diagnostic lock interval"
             );
-            let op = trial.input.streams[worker.worker].requests[i];
             for (&kind, n) in REASONS.iter().zip(c.conflicts) {
                 ensure!(
                     n <= attempts
@@ -417,11 +438,14 @@ impl Summary {
                     && (trial.backend.id != Tl2::ID || read_aborts == c.conflicts[1]),
                 "diagnostic conflict counts"
             );
+            // check_final validates the complete terminal attempt and the
+            // remaining aborts separately, with the original retry bound.
             request.check_final(
                 &worker.terminal[i],
                 reads,
                 writes,
                 trial.backend.id == Tl2::ID,
+                short,
             )?;
             total.add(c);
             by_op.entry(worker.operations[i]).or_default().add(c);
@@ -437,7 +461,16 @@ impl Summary {
         for (kind, counts) in by_op {
             let sequential = trial.group.workers == 1
                 || matches!(trial.group.workload, Workload::Read8 | Workload::ArraySum8);
-            self.native_by_operation[&kind].check(trial.backend.id, sequential, kind, counts)?;
+            // Search lengths and swap conflicts depend on the results of
+            // other workers. Check their native counters in verify::list8.
+            if trial.group.workload != Workload::List8 || global {
+                self.native_by_operation[&kind].check(
+                    trial.backend.id,
+                    sequential,
+                    kind,
+                    counts,
+                )?;
+            }
         }
         Ok(())
     }
@@ -685,11 +718,11 @@ mod tests {
             final_write_slots: 0,
             final_conflict: Some(4),
         };
-        request.check_final(&reason, 8, 0, false).unwrap();
+        request.check_final(&reason, 8, 0, false, false).unwrap();
         request.final_read_slots = 0;
-        assert!(request.check_final(&reason, 8, 0, false).is_err());
+        assert!(request.check_final(&reason, 8, 0, false, false).is_err());
         request.final_read_slots = 1;
-        assert!(request.check_final(&reason, 8, 0, true).is_err());
+        assert!(request.check_final(&reason, 8, 0, true, false).is_err());
 
         // A failed read and a validation failure could occur in the
         // opposite order, but a read conflict cannot end a commit.
@@ -701,10 +734,10 @@ mod tests {
             conflicts: [0, 1, 0, 0, 1],
             ..Default::default()
         };
-        assert!(request.check_final(&reason, 2, 2, false).is_err());
+        assert!(request.check_final(&reason, 2, 2, false, false).is_err());
         request.final_read_slots = 2;
         request.final_write_slots = 2;
-        request.check_final(&reason, 2, 2, false).unwrap();
+        request.check_final(&reason, 2, 2, false, false).unwrap();
     }
 
     #[test]

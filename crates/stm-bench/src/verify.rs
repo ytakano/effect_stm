@@ -1,4 +1,5 @@
 //! Recompute the expected state and all run counts from the saved observations.
+mod list8;
 mod ring;
 use crate::{
     input::{Group, Input, Mode, Operation, Workload},
@@ -186,6 +187,18 @@ impl Trial<'_> {
                 match *op {
                     // Check both operations together once all worker lengths and outcomes are known.
                     Operation::Enqueue(..) | Operation::Dequeue(..) => (),
+                    Operation::Contains8(_, key) => {
+                        ensure!(
+                            value == u32::from(key != 0),
+                            "invalid contains8 result for worker {id} request {i}"
+                        );
+                    }
+                    Operation::SwapFront(_) => {
+                        ensure!(
+                            value == 1,
+                            "invalid swap-front result for worker {id} request {i}"
+                        );
+                    }
                     Operation::BitFlip(slot, bit) => {
                         ensure!(
                             slot == 0 && bit < 32 && value <= 1,
@@ -268,6 +281,9 @@ impl Trial<'_> {
         );
         if self.group.workload == Workload::Ring {
             return ring::check(self.input, data, cells);
+        }
+        if self.group.workload == Workload::List8 {
+            list8::check(self.input, data, &mut cells)?;
         }
         ensure!(data.final_cells == cells, "final cell mismatch");
         if self.group.workload == Workload::BitFlip {
