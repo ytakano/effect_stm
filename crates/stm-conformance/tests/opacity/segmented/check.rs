@@ -4,7 +4,7 @@
 use super::*;
 use Event::*;
 
-fn table(case: Case, initial: Image, trace: &[(usize, Event)]) -> Option<usize> {
+pub(super) fn table(case: Case, initial: Image, trace: &[(usize, Event)]) -> Option<usize> {
     let mut held = [false; 2];
     let mut released = [None; 2];
     let mut reading_k = [false; 2];

@@ -14,7 +14,7 @@ thread_local! {
     static FAIL: Cell<bool> = const {Cell::new(false)};
 }
 
-pub(super) fn request(fail: bool, run: impl FnOnce() -> ResultRow) -> ResultRow {
+pub(super) fn request<R>(fail: bool, run: impl FnOnce() -> R) -> R {
     END.set(None);
     FAIL.set(fail);
     emit(Event::Begin);
@@ -274,4 +274,24 @@ fn generated_retry_reloads_the_recycled_root() {
     reuse_during_read::<Global<Recorder>>(true);
     reuse_during_read::<Tl2<Recorder>>(false);
     reuse_during_read::<Norec<Recorder>>(false);
+}
+
+impl<B: stm_spi::Rebase> stm_spi::Rebase for Observed<B> {
+    fn rebase<const N: usize>(store: &mut B::Store<N>) -> Result<(), stm::RebaseError> {
+        B::rebase(store)
+    }
+}
+
+impl<B: stm_spi::SegmentedRebase> stm_spi::SegmentedRebase for Observed<B> {
+    fn fixed_word<const N: usize>(store: &mut B::Store<N>, slot: usize) -> Option<u32> {
+        B::fixed_word(store, slot)
+    }
+
+    fn check_segment(cells: &[B::Cell], prepared: bool) -> Result<(), stm::RebaseError> {
+        B::check_segment(cells, prepared)
+    }
+
+    fn reset_segment(cells: &mut [B::Cell]) {
+        B::reset_segment(cells)
+    }
 }

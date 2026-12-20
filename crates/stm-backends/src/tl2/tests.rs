@@ -213,71 +213,198 @@ fn a_busy_foreign_lock_is_never_treated_as_ours_or_released() {
     state(&store, &scratch, 2, [10, 21], [0, 4]);
 }
 
+fn update_both_after_rebase(
+    store: &Store<2>,
+    scratch: &mut Scratch<2, 2, Counts>,
+    limit: u32,
+    old: [u32; 2],
+    new: [u32; 2],
+) {
+    let mut tx = Tl2WithCounters::begin(store, scratch).unwrap();
+    assert_eq!(tx.read(0), Ok(old[0]));
+    assert_eq!(tx.read(1), Ok(old[1]));
+    tx.write(0, new[0]).unwrap();
+    tx.write(1, new[1]).unwrap();
+    tx.commit_with_limit(limit).unwrap();
+    state(store, scratch, 1, new, [2; 2]);
+    let diagnostics = Tl2WithCounters::take_counters(scratch).unwrap();
+    assert_eq!(diagnostics.cas_attempts, Some(3));
+    assert_eq!(diagnostics.validations, Some(1));
+}
+
 #[test]
 fn exhaustion_allows_reads_and_never_wraps_or_leaks_a_lock() {
     for limit in [2, MAX_VERSION] {
-        let store = Tl2::init([10, 20]);
-        store.clock.store(limit - 1, SeqCst);
-        let mut scratch = Tl2WithCounters::scratch::<1, 2>();
-        let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
-        tx.write(0, 11).unwrap();
-        tx.commit_with_limit(limit).unwrap();
-        state(&store, &scratch, limit, [11, 20], [limit << 1, 0]);
+        let mut store = Tl2::init([10, 20]);
+        let mut scratch = Tl2WithCounters::scratch::<2, 2>();
+        for cycle in 0..2 {
+            // Skip the remaining uninteresting reservations.
+            store.clock.store(limit - 1, SeqCst);
+            let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+            tx.write(0, 11 + cycle).unwrap();
+            tx.commit_with_limit(limit).unwrap();
+            let values = [11 + cycle, 20 + cycle];
+            let locks = [limit << 1, cycle << 1];
+            state(&store, &scratch, limit, values, locks);
 
-        let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
-        tx.write(1, 99).unwrap();
-        tx.write(0, 99).unwrap();
-        let result = if limit == MAX_VERSION {
-            tx.commit()
-        } else {
-            tx.commit_with_limit(limit)
-        };
-        assert_eq!(result, Err(Fault::VersionExhausted));
-        state(&store, &scratch, limit, [11, 20], [limit << 1, 0]);
-        assert_eq!(
-            Tl2WithCounters::take_counters(&mut scratch),
-            counts(4, 1, 1)
-        );
+            let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+            tx.write(1, 99).unwrap();
+            tx.write(0, 99).unwrap();
+            let result = if limit == MAX_VERSION {
+                tx.commit()
+            } else {
+                tx.commit_with_limit(limit)
+            };
+            assert_eq!(result, Err(Fault::VersionExhausted));
+            state(&store, &scratch, limit, values, locks);
+            assert_eq!(
+                Tl2WithCounters::take_counters(&mut scratch),
+                counts(4, 1, 1)
+            );
 
-        let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
-        assert_eq!(tx.read(0), Ok(11));
-        tx.commit_with_limit(limit).unwrap();
-        state(&store, &scratch, limit, [11, 20], [limit << 1, 0]);
-        assert_eq!(
-            Tl2WithCounters::take_counters(&mut scratch),
-            counts(0, 0, 0)
-        );
+            let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+            assert_eq!(tx.read(0), Ok(values[0]));
+            tx.commit_with_limit(limit).unwrap();
+            state(&store, &scratch, limit, values, locks);
+            assert_eq!(
+                Tl2WithCounters::take_counters(&mut scratch),
+                counts(0, 0, 0)
+            );
+
+            Tl2WithCounters::rebase(&mut store).unwrap();
+            state(&store, &scratch, 0, values, [0; 2]);
+            update_both_after_rebase(
+                &store,
+                &mut scratch,
+                limit,
+                values,
+                [10 + cycle, 21 + cycle],
+            );
+        }
     }
 }
 
 #[test]
 fn failed_validation_can_consume_the_last_reservation() {
-    const LIMIT: u32 = 2;
-    let store = Tl2::init([10, 20]);
-    let mut scratch = Tl2WithCounters::scratch::<1, 1>();
-    let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
-    assert_eq!(tx.read(1), Ok(20));
+    for limit in [2, MAX_VERSION] {
+        let mut store = Tl2::init([10, 20]);
+        store.clock.store(limit - 2, SeqCst);
+        let mut scratch = Tl2WithCounters::scratch::<2, 2>();
+        let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+        assert_eq!(tx.read(1), Ok(20));
+        update(&store, 1, 21).unwrap();
+        tx.write(0, 99).unwrap();
+        assert_eq!(
+            tx.commit_with_limit(limit),
+            Err(Fault::Conflict(Validation))
+        );
+        let locks = [0, (limit - 1) << 1];
+        state(&store, &scratch, limit, [10, 21], locks);
+
+        let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+        tx.write(1, 99).unwrap();
+        assert_eq!(tx.commit_with_limit(limit), Err(Fault::VersionExhausted));
+        state(&store, &scratch, limit, [10, 21], locks);
+
+        let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+        assert_eq!(tx.read(1), Ok(21));
+        tx.commit_with_limit(limit).unwrap();
+        state(&store, &scratch, limit, [10, 21], locks);
+
+        Tl2WithCounters::rebase(&mut store).unwrap();
+        state(&store, &scratch, 0, [10, 21], [0; 2]);
+        assert_eq!(
+            Tl2WithCounters::take_counters(&mut scratch),
+            counts(3, 1, 1)
+        );
+        update_both_after_rebase(&store, &mut scratch, limit, [10, 21], [11, 22]);
+    }
+}
+
+#[test]
+fn prepared_segments_must_still_have_initial_lock_words() {
+    let mut cells = [Tl2::init_cell(9), Tl2::init_cell(8)];
+    for word in [1, 2, u32::MAX - 1, u32::MAX] {
+        cells[1].lock.store(word, SeqCst);
+        let locked = word & LOCKED != 0;
+        assert_eq!(
+            Tl2::check_segment(&cells, true),
+            Err(if locked {
+                RebaseError::Locked
+            } else {
+                RebaseError::Mismatch
+            })
+        );
+        assert_eq!(
+            Tl2WithCounters::check_segment(&cells, false),
+            if locked {
+                Err(RebaseError::Locked)
+            } else {
+                Ok(())
+            }
+        );
+        assert_eq!(cells[1].lock.load(SeqCst), word);
+    }
+    cells[1].lock.store(20, SeqCst);
+    Tl2::reset_segment(&mut cells);
+    Tl2::check_segment(&cells, true).unwrap();
+    assert_eq!(cells.map(Tl2::into_value), [9, 8]);
+}
+
+#[test]
+fn rebase_rejects_any_locked_word_before_changing_anything() {
+    let mut store = Tl2::init([10, 20]);
+    update(&store, 0, 11).unwrap();
     update(&store, 1, 21).unwrap();
-    tx.write(0, 99).unwrap();
-    assert_eq!(
-        tx.commit_with_limit(LIMIT),
-        Err(Fault::Conflict(Validation))
-    );
-    state(&store, &scratch, LIMIT, [10, 21], [0, 2]);
-
-    let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
-    tx.write(1, 99).unwrap();
-    assert_eq!(tx.commit_with_limit(LIMIT), Err(Fault::VersionExhausted));
-    state(&store, &scratch, LIMIT, [10, 21], [0, 2]);
-
-    let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+    let mut scratch = Tl2::scratch::<2, 2>();
+    for locks in [[3, 4], [2, 1], [2, u32::MAX]] {
+        for (cell, lock) in store.cells.iter().zip(locks) {
+            cell.lock.store(lock, SeqCst);
+        }
+        assert_eq!(Tl2::rebase(&mut store), Err(RebaseError::Locked));
+        state(&store, &scratch, 2, [11, 21], locks);
+        assert_eq!(
+            Tl2WithCounters::rebase(&mut store),
+            Err(RebaseError::Locked)
+        );
+        state(&store, &scratch, 2, [11, 21], locks);
+    }
+    // Remove only the injected fault.
+    store.cells[1].lock.store(4, SeqCst);
+    Tl2::rebase(&mut store).unwrap();
+    state(&store, &scratch, 0, [11, 21], [0; 2]);
+    let mut tx = Tl2::begin(&store, &mut scratch).unwrap();
+    assert_eq!(tx.read(0), Ok(11));
     assert_eq!(tx.read(1), Ok(21));
-    tx.commit_with_limit(LIMIT).unwrap();
-    state(&store, &scratch, LIMIT, [10, 21], [0, 2]);
-    assert_eq!(
-        Tl2WithCounters::take_counters(&mut scratch),
-        counts(3, 1, 1)
-    );
+    tx.write(0, 12).unwrap();
+    tx.write(1, 22).unwrap();
+    tx.commit().unwrap();
+    state(&store, &scratch, 1, [12, 22], [2; 2]);
+}
+
+#[test]
+fn rebase_handles_empty_fresh_and_active_history_without_observer_calls() {
+    static OBSERVED: AtomicU32 = AtomicU32::new(0);
+    struct Trace;
+    impl Observer for Trace {
+        fn step(_: Step) {
+            OBSERVED.fetch_add(1, SeqCst);
+        }
+    }
+    let mut empty = Tl2::init([]);
+    empty.clock.store(MAX_VERSION, SeqCst);
+    Tl2::rebase(&mut empty).unwrap();
+    assert_eq!(empty.clock.load(SeqCst), 0);
+    let mut store = Tl2::init([u32::MAX, 20]);
+    let scratch = Tl2::scratch::<0, 0>();
+    Tl2::rebase(&mut store).unwrap();
+    state(&store, &scratch, 0, [u32::MAX, 20], [0; 2]);
+    update(&store, 1, 21).unwrap();
+    for _ in 0..2 {
+        Bounded::<Trace, ()>::rebase(&mut store).unwrap();
+        state(&store, &scratch, 0, [u32::MAX, 21], [0; 2]);
+    }
+    assert_eq!(OBSERVED.load(SeqCst), 0);
 }
 
 #[test]

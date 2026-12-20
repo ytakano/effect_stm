@@ -15,7 +15,9 @@ pub use pool::{
 };
 pub use segmented::{PoolOwner, SegmentedError, SegmentedPool, SegmentedReport};
 
-pub use stm_spi::{self as spi, Attempt, Backend, ConflictReason, Counters, Fault};
+pub use stm_spi::{
+    self as spi, Attempt, Backend, ConflictReason, Counters, Fault, Rebase, RebaseError,
+};
 
 #[cfg(feature = "macros")]
 #[doc(hidden)]

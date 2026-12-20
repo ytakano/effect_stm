@@ -3,10 +3,14 @@
 //! Keep each outstanding right until publication or successful cancellation.
 //! Dropping it never runs STM and strands the reservation. Other workers
 //! cannot take over, even when the original owner stops. After poisoning or
-//! version exhaustion, stop updates and quiesce all users before disposal.
+//! version exhaustion, stop updates and quiesce all users. On supported
+//! stores park outstanding rights before exclusive version maintenance.
 //! Forced termination and automatic recovery are outside this protocol.
 
+mod maintenance;
 mod program;
+pub(super) use maintenance::Pending;
+pub use maintenance::Resumed;
 #[cfg(test)]
 mod tests;
 
@@ -94,7 +98,7 @@ pub struct CancelFailure<'a, O> {
     pub pending: Cancellation<'a, O>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key {
     owner: usize,
     id: u32,

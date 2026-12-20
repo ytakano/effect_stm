@@ -55,6 +55,130 @@ CPU がその操作を実現するために要する命令数や実時間の上�
 1試行分とし、1要求ではその上限の A 倍までかかる。作業領域と実行スタックはワーカーごとに必要で、
 再試行時は同じ領域を使う。初期化と全値の回収には別に O(N) の配列を扱う。
 
+## 固定長の排他保守を横断して検査する
+
+[生成 API の境界試験](../stm-conformance/tests/rebase/cycles.rs)は通常型と診断型の両方で、
+最後の発行、次の発行の拒否、読取、保守、別要求としての再投入、上限前の保守を2周期ずつ実行する。
+各要求の結果、初回を含む試行数、競合数、確定値と、保守をまたぐ作業領域の累積診断値を照合する。
+上限4試行でも、競合以外はその試行で終了する。
+
+| 方式 | 小上限 | 実上限付近の開始値 | 発行を進める操作と枯渇時の結果 |
+|---|---:|---:|---|
+| [TL2](src/tl2/tests.rs) | 2 | 2³¹−3 | 2回更新。次の更新はロックを戻し、1試行で終了 |
+| [NOrec](src/norec/tests.rs) | 4 | 2³²−6 | 2回更新。次の更新は CAS 前に1試行で終了 |
+| [Multiverse](src/multiverse/tests.rs) | 6 | 2³²−6 | 2回更新。次の更新は旧版を変更せず1試行で終了 |
+| [2PLSF](src/two_plsf/tests.rs) | 3 | 2³²−3 | 別の読者が毎回昇格を阻み、2競合後の3試行目で順位発行を拒否。非競合の更新は可能 |
+| [DCTL・DCOTL](src/dctl/rebase_tests.rs) | 3 | 2³²−3 | 2人が交代して書き、各交代で1競合。2回目の交代は2試行目で公開を拒否 |
+
+小上限では同じストアを使う。実幅では、全域の周回を省くため残り2回の新規ストアを周期ごとに作り、
+前の周期の全値と同じ作業領域を引き継ぐ。試験専用の `test-hooks` にある `model::FixedFixture` は
+初期値または観測型だけを切り替え、試行と保守は元の実装に委ねる。
+`Observer::COUNTER_LIMIT` は実上限を超えられず、ワーカー ID に影響しない。
+各行のリンク先に空ストア、連続保守、保守拒否時の全メタデータ、解放すべき資源の直接検査がある。
+DCTL・DCOTL の未割当 ID の枯渇は独立した発行器で再現し、時計の保守後も `begin` が拒否されることを確認する。
+
+[型付き Pool の試験](../stm-conformance/tests/rebase.rs)は6方式の両型で、有効なリンクのたどり直し、
+解放済みと世代違いの参照の拒否、世代上限での `GenerationExhausted` を検査する。
+同じ試験群で Global Lock の中止後に再び読み書きできることを確かめ、
+[借用の試験](../stm-conformance/tests/visibility/rebase.rs)で保守の呼出しをコンパイル時に拒否する。
+[固定長12組](../stm-conformance/tests/pool_matrix.rs)は Global Lock・TL2・NOrec と4つの空き管理方式の既存回帰試験である。
+
+```sh
+cargo +stable test --locked -p stm-backends --features all-backends
+cargo +stable test --locked -p stm-conformance --test rebase --test pool_matrix -- --show-output
+cargo +stable test --release --locked -p stm-conformance --test rebase --test pool_matrix -- --show-output
+cargo +stable test --locked -p stm-conformance --test visibility rebase
+```
+
+## 固定長 TL2 の排他保守
+
+`tl2-bounded` の `Tl2` と `Tl2WithCounters` は [`Rebase`](../stm-spi/src/lib.rs) を実装する。
+通常の `Backend` だけを実装した外部方式でも従来の取引を使える。
+版を発行しない `GlobalLock` と区画ストアにはこの固定長 API を使えない。
+
+1. 対象ストアへの新規要求を止める。読取専用、再試行、管理操作もすべて終え、
+   ガードとハンドルの借用を解き、全ワーカーを合流させる。一時停止した試行を後から再開してはならない。
+2. 所有者が生成型の `db.rebase()` を呼ぶ。低水準 SPI なら `Tl2::rebase(&mut store)` を使う。
+   区画ストアの固定部だけに適用してはならない。`RebaseError::Locked` は残存ロックを示す。
+   この場合はデータも版も変わらない。運用を止めて原因を調べる。破損や強制終了の復旧は対象外。
+3. 成功後にストアを再共有し、新しいハンドルで `bind` し直す。同じ `Context` を使える。
+   次の `begin` でログが空になり、診断の累積値は `take_counters` まで残る。
+
+次の例は1ワーカーで上限前に保守する。`stm`、`stm-workloads` と `stm-backends` を使う。
+
+```rust
+use stm::{Policy, RebaseError};
+use stm_backends::Tl2;
+use stm_workloads::bank::{Context, Stm, increment};
+
+fn example() -> Result<(), RebaseError> {
+    let mut db = Stm::<Tl2, 1>::new([40]);
+    let mut cx = Context::<_, 1, 1>::new();
+    let policy = Policy::max_attempts(2).unwrap();
+    {
+        let call = increment::bind(&db, db.tvar(0).unwrap()).unwrap();
+        assert_eq!(call.run(&mut cx, policy).result, Ok(41));
+    }
+    db.rebase()?;
+    let next = increment::bind(&db, db.tvar(0).unwrap()).unwrap();
+    assert_eq!(next.run(&mut cx, policy).result, Ok(42));
+    Ok(())
+}
+```
+
+[TL2](src/tl2.rs) はロック語の下位1ビットを占有表示に使う。
+版0から発行できる回数は最大 2³¹−1 回で、予約後の検証中止でも1回分を消費する。
+全ワーカーの更新要求につき最大 A 回の予約を見込んで保守間隔を決める。
+枯渇後も読取専用の試行は可能。新たな版を発行できない更新は書き戻さずロックを解放し、
+`VersionExhausted` で要求を終了する。自動保守は行わず、保守後の再投入は別要求として数える。
+
+保守は N 個のロック語を検査し、すべて未占有なら時計と全ロック語を0に戻す。
+時計だけを戻すと開始版0で既存の値が読めなくなる。旧試行は終了しているので、
+同じ版番号を再び使っても過去の読取を検証する試行は残らない。
+固定領域の配置、確定値、Pool のリンク・使用状態・空き管理・世代は維持し、
+古い参照や `GenerationExhausted` の扱いも変わらない。
+成功時は `SeqCst` 読取 N 回と格納 N+1 回、時間 O(N+1)、追加スタック O(1) で、
+配列コピーもヒープ割当もない。通常の試行に走査や CAS を追加しない。
+停止・合流待ちの時間は別であり、保持者が進まない場合の上限はない。
+
+リポジトリ直下で、[小上限・実上限と全ロック語](src/tl2/tests.rs)、
+[生成 API の再試行と型付き Pool](../stm-conformance/tests/rebase.rs)、
+[借用と対応方式](../stm-conformance/tests/visibility/rebase.rs)を検査する。
+
+```sh
+cargo +stable test --locked -p stm-backends --no-default-features --features tl2-bounded
+cargo +stable test --locked -p stm-conformance --test rebase
+cargo +stable test --locked -p stm-conformance --test visibility rebase -- --nocapture
+```
+
+## 固定長 NOrec の排他保守
+
+`norec-bounded` の `Norec` と `NorecWithCounters` も
+[固定長 TL2 の停止・合流・再共有手順](#固定長-tl2-の排他保守)を使う。
+上の例で `Tl2` を `Norec` に置き換えられる。区画を使う両方式は
+[ホスト所有者の保守](../stm-host/README.md#区画版の排他保守と再開)を使う。
+
+[NOrec](src/norec.rs) の安定したシーケンス番号は偶数で、0から2ずつ
+2³²−2 まで進む。初回 CAS に失敗して再検証が成功しても、新しい番号で
+次の偶数を発行できなければ2回目の CAS の前に `VersionExhausted` で要求を終了する。
+未確定の変更を破棄し、確定値とシーケンス番号を保つ。上限でも読取専用の要求は完了できる。
+
+全利用者の終了後に `db.rebase()` で番号を1回読む。奇数なら `RebaseError::Locked` で
+何も変更せず停止し、偶数なら0を1回格納する。どちらも `SeqCst` を使う。
+セル別の版がないため時間、追加作業領域、スタックは O(1)。割当とデータ配列のコピーはない。
+通常の試行の CAS、再検証回数、保持時間の上限は従来と同じである。
+
+```sh
+cargo +stable test --locked -p stm-backends --no-default-features --features norec-bounded
+cargo +stable test --locked -p stm-conformance --test rebase
+cargo +stable test --release --locked -p stm-conformance --test rebase
+```
+
+[小さい上限と実上限の試験](src/norec/tests.rs)に加え、
+[生成コードの試験](../stm-conformance/tests/rebase.rs)では実上限まであと2回の新しいストアを使う。
+無関係なセルへの2更新を挟み、再検証1回、CAS 1回、要求1試行での枯渇、
+保守後の診断値と同じ作業領域での再更新を照合する。
+
 ## DCTL
 
 [実装](src/dctl.rs) · [解説](../../docs/papers/dctl.md) · [保存版の原論文](../../docs/papers/pdf/dctl.pdf) Algorithms 1〜4、§4
@@ -157,6 +281,46 @@ fn example() -> Result<(), Error> {
 }
 ```
 
+## 固定長 DCTL・DCOTL の排他保守
+
+`Dctl`、`Dcotl` と両診断型で[固定長 TL2 の停止・合流・再共有手順](#固定長-tl2-の排他保守)を使う。
+上限直前の更新は時計が飽和した後に書き戻しを完了することがある。
+読取専用を含む全要求が終わってから所有者が `db.rebase()` を呼ぶ。
+成功後は同じ `Context` を使い、新しく取得したハンドルで `bind` し直す。
+終了済みの要求を再投入する場合は別要求になる。
+
+時計の初期値は1で、最大 2³²−2 回の加算で読取専用の上限に達する。
+保守の間隔は最終試行の競合も含め、1要求あたり最大 A 回の加算を見込む。
+一方、ワーカー ID は両方式・全ストア共通で、作業領域を移しても変わらない。
+あるストアに以前の書き手が記録されている間にその ID を再発行すると、
+同じ版で他者の書込を自分の書込として読めてしまう。このため保守は
+`NEXT_ID` と発行済みの ID を変更しない。ID 枯渇後も既発行の作業領域を再利用できるが、
+未割当の作業領域は保守後も `begin` で `VersionExhausted` となる。
+
+保守は全セルの書き手を調べ、ロック中なら `RebaseError::Locked` を返す。
+時計・値・版・書き手を変更せず運用を停止する。成功時は対象ストアの確定値を保ち、
+時計を1、各セルの版と書き手を0に戻す。`SeqCst` 読取 N 回と格納 1+2N 回、
+時間 O(N+1)、追加スタック O(1) で、割当と配列コピーはない。
+通常試行の CAS、検証、ログ、ロック保持区間には追加がない。
+
+[共通試験](src/dctl/rebase_tests.rs)で時計の上限3と実上限を使い、最後の加算、飽和時の
+検証と書き手の復元、保守、再更新を繰り返す。小上限は試験専用の
+`Observer::COUNTER_LIMIT` で時計だけに適用する。ID 枯渇の再現には独立した発行器を使う。
+実際の発行器で別ストアの書き手が保持されることも、各方式単独と組合せで検査する。
+通常は並行試験による ID 発行を許して巻戻しを検出する。
+`STM_ISOLATED_ID_CHECK` を設定したビルドでは、保守の拒否時と成功時の両方で
+`NEXT_ID` の完全一致を検査する。同じテストバイナリ内で他の試験が並行して ID を
+発行しないよう、この設定は `--exact` で下記の1件だけを実行するときに限って使う。
+
+```sh
+for feature in dctl-bounded dcotl-bounded dctl-bounded,dcotl-bounded
+do
+  cargo +stable test --locked -p stm-backends --no-default-features --features "$feature" || exit 1
+  STM_ISOLATED_ID_CHECK=1 cargo +stable test --locked -p stm-backends --no-default-features --features "$feature" \
+    --lib -- --exact dctl::rebase_tests::global_ids_and_other_stores_survive_maintenance || exit 1
+done
+```
+
 ## 2PLSF
 
 [実装](src/two_plsf.rs) · [解説](../../docs/papers/2plsf.md) · [保存版の原論文](../../docs/papers/pdf/2plsf.pdf) Algorithms 1〜3、§2.1〜2.6
@@ -249,6 +413,27 @@ fn example() -> Result<(), Error> {
 ストアはセルごとに3語、参加管理と時計に2語、優先順位に S 語で O(N+S)。
 各ワーカーの作業領域は O(R+W+1)、ガードは O(1)、整列のスタックは O(log(W+2))。
 待機相手の一覧をコピーしない。読み書きのログも同じ固定領域を使い回す。
+
+### 2PLSF の排他保守
+
+`TwoPlsf` と `TwoPlsfWithCounters` は[固定長 TL2 の例](#固定長-tl2-の排他保守)と同じ手順で、
+全要求を終えてから `db.rebase()` を呼べる。競合で中止した試行も順位を消費するため、
+1要求につき最大 A 回の発行を見込む。参加中のビットまたは順位の通知が残っていれば
+`RebaseError::Registered`、セルの読者ビットまたは書き手が残っていれば
+`RebaseError::Locked` を返す。どちらもストア全体を変更せず、運用を停止する。
+
+成功時の `SeqCst` 読取は参加ビット集合1語、通知32語、全セルの2語ずつ。
+順位の時計だけに1を格納する。時間 O(32+N)、追加スタック O(1)、割当ゼロ。
+同じ作業領域で再開しても、次の試行は参加枠を取り直し、優先順位なしで始める。
+通常の試行に走査、CAS、保持区間の追加はない。
+
+[試験](src/two_plsf/tests.rs)では時計上限4と実上限で最後の順位を発行し、
+次の昇格が枯渇で中止しても、先に取得した書込先を解放し、競合のない更新が通ることを確かめる。
+保守後は同じ参加枠が順位1を公表し、順位2の書き手は1回の照合で待機を打ち切る。
+
+```sh
+cargo +stable test --locked -p stm-backends --no-default-features --features 2plsf-bounded
+```
 
 ## Multiverse
 
@@ -364,3 +549,28 @@ O(1 + S + r(H+1) + W(log(W+1) + (H+1)(S+1)))。登録や読取の成功を待つ
 1 + S + N(2 + 3H) 語。各ワーカーは O(R+W+1) の作業領域と O(1) のガードを使う。
 退避の計画は既存の書込ログに記録する。更新中のスタックには登録表 S 語分のコピーと
 整列用の領域があり、合わせて O(S + log(W+2))。ストアやログ全体をコピーしない。
+
+### Multiverse の排他保守
+
+`Multiverse` と `MultiverseWithCounters` も[固定長 TL2 の例](#固定長-tl2-の排他保守)と同様に、
+読取専用を含む全要求の終了後に `db.rebase()` を呼ぶ。シーケンス番号が奇数なら
+`RebaseError::Locked`、読者登録が残っていれば `RebaseError::Registered` で、
+ストア全体を変更せず運用を停止する。
+
+成功時は確定値を保ち、シーケンス番号と各セルの現在値の開始版を2に戻す。
+各セルの旧版2枠は区間の両端と退避値をすべて0にする。`SeqCst` 読取は1+8回、
+格納は1+7N回、時間 O(8+N)、追加スタック O(1)、割当ゼロ。通常の試行の
+走査、CAS、奇数を保持する区間は変わらない。競合後の作業領域が多版経路を選んでも、
+再開時に新しい開始版と登録枠を取り直す。
+
+[試験](src/multiverse/tests.rs)では版2と4の読者を保持して版6まで更新する。
+読者退出後の保守を挟み、再び版2と4で登録し、両枠から新しい周期の値だけを読む。
+シーケンス番号の上限6と実上限で枯渇、読取継続、保守と再更新も繰り返す。
+
+Multiverse と 2PLSF の小上限は試験専用の `Observer::COUNTER_LIMIT` で指定する。
+`test-hooks` で使う場合もストアごとに全試行の設定をそろえる。既定の観測型は実上限を使い、
+通常ビルドにはこの検査を含めない。
+
+```sh
+cargo +stable test --locked -p stm-backends --no-default-features --features multiverse-bounded
+```

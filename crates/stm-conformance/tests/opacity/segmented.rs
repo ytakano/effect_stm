@@ -1,6 +1,6 @@
 //! Finite SeqCst histories on real physical segments. Setup and recovery
 //! surround the two one-attempt requests, never their scheduled events.
-use super::{LIMIT, Schedule, drive};
+use super::{LIMIT, Schedule, drive_bounded};
 use crate::{
     history::{self, Event},
     observe::{Observed, Recorder},
@@ -21,6 +21,8 @@ mod check;
 mod instrument;
 #[path = "../seglist/model.rs"]
 mod model;
+#[path = "segmented/rebase.rs"]
+mod rebase;
 #[path = "../seglist/run.rs"]
 mod run;
 use model::*;
@@ -126,32 +128,36 @@ fn inspect<B: SegmentedBackend>(db: &Db<B>) -> ResultRow {
     }
 }
 
-fn run<B: SegmentedBackend>(case: Case, prefix: &str, branches: Option<&mut Vec<String>>) -> Run {
-    let mut state = State::new::<Observed<B>>();
-    let db = Db::<Observed<B>>::try_new([0; 13], 1, state.budget).unwrap();
+type Right<'a, B> = Option<stm_host::Prepared<'a, Db<B>>>;
+
+fn setup<'a, B: SegmentedBackend>(
+    case: Case,
+    db: &'a Db<B>,
+    state: &mut State,
+    manager: &mut Manager<B>,
+) -> Right<'a, B> {
     let mut setup = Context::new();
     let policy = Policy::max_attempts(1).unwrap();
-    let mut manager = Manager::new(policy).unwrap();
     let first = Op::Push(record(40));
     assert_eq!(
-        call(&db, &mut setup, first, policy).result,
+        call(db, &mut setup, first, policy).result,
         state.apply(first, db.owner_id())
     );
     let next = Op::Push(record(60));
-    let shortage = call(&db, &mut setup, next, policy).result.unwrap_err();
+    let shortage = call(db, &mut setup, next, policy).result.unwrap_err();
     assert_eq!(Err(shortage), state.apply(next, db.owner_id()));
     let ready = db
-        .reserve(shortage, &mut manager)
+        .reserve(shortage, manager)
         .result
         .unwrap()
         .unwrap()
-        .prepare(&mut manager)
+        .prepare(manager)
         .unwrap();
     state.reserve();
-    let pending = if matches!(case.1, Pending) {
+    if matches!(case.1, Pending) {
         Some(ready)
     } else {
-        ready.publish(&mut manager).result.unwrap();
+        ready.publish(manager).result.unwrap();
         state.publish();
         let action = match case.1 {
             Full => Some(next),
@@ -161,22 +167,49 @@ fn run<B: SegmentedBackend>(case: Case, prefix: &str, branches: Option<&mut Vec<
         };
         if let Some(op) = action {
             assert_eq!(
-                call(&db, &mut setup, op, policy).result,
+                call(db, &mut setup, op, policy).result,
                 state.apply(op, db.owner_id())
             );
         }
         None
-    };
-    let initial = snapshot(&db);
-    assert_eq!(initial, state.image());
+    }
+}
+
+struct Workers<B: SegmentedBackend> {
+    contexts: [Mutex<Context<B>>; 2],
+    management: Mutex<Manager<B>>,
+}
+
+impl<B: SegmentedBackend> Workers<B> {
+    fn new() -> Self {
+        Self {
+            contexts: [0, 1].map(|_| Mutex::new(Context::new())),
+            management: Mutex::new(Manager::new(Policy::max_attempts(1).unwrap()).unwrap()),
+        }
+    }
+}
+
+fn phase<'a, B: SegmentedBackend>(
+    db: &'a Db<B>,
+    workers: &Workers<B>,
+    pending: Right<'a, B>,
+    case: Case,
+    limit: usize,
+    prefix: &str,
+    branches: Option<&mut Vec<String>>,
+) -> (Run, Right<'a, B>) {
+    let Workers {
+        contexts,
+        management,
+    } = workers;
+    let policy = Policy::max_attempts(1).unwrap();
+    let initial = snapshot(db);
     let pending = Mutex::new(pending);
-    let management = Mutex::new(manager);
-    let contexts = [0, 1].map(|_| Mutex::new(Context::new()));
-    let (schedule, results) = drive(prefix, branches, &|id| {
+    let (schedule, results) = drive_bounded(limit, prefix, branches, &|id| {
         let action = case.2[id];
         instrument::request(matches!(action, Publish(true)), || match action {
             User(op) => {
-                let r = call(&db, &mut contexts[id].lock().unwrap(), op, policy);
+                let r = call(db, &mut contexts[id].lock().unwrap(), op, policy);
                 let result = r.result.map_err(|e| match e {
                     SegmentedError::PoolExhausted { owner, required } => {
                         assert_eq!(owner, db.owner_id());
@@ -190,7 +223,7 @@ fn run<B: SegmentedBackend>(case: Case, prefix: &str, branches: Option<&mut Vec<
                     conflicts: r.conflicts,
                 }
             }
-            Inspect => inspect(&db),
+            Inspect => inspect(db),
             Publish(_) => {
                 let mut slot = pending.lock().unwrap();
                 let r = slot
@@ -212,15 +245,29 @@ fn run<B: SegmentedBackend>(case: Case, prefix: &str, branches: Option<&mut Vec<
             }
         })
     });
-    let mut manager = management.into_inner().unwrap();
-    let final_store = snapshot(&db);
-    let mut outcome = Run {
+    let outcome = Run {
         schedule,
         initial,
-        final_store,
+        final_store: snapshot(db),
         results,
         failure: None,
     };
+    (outcome, pending.into_inner().unwrap())
+}
+
+fn run<B: SegmentedBackend>(case: Case, prefix: &str, branches: Option<&mut Vec<String>>) -> Run {
+    let mut state = State::new::<Observed<B>>();
+    let db = Db::<Observed<B>>::try_new([0; 13], 1, state.budget).unwrap();
+    let policy = Policy::max_attempts(1).unwrap();
+    let mut workers = Workers::new();
+    let right = setup(case, &db, &mut state, workers.management.get_mut().unwrap());
+    let (mut outcome, right) = phase(&db, &workers, right, case, LIMIT, prefix, branches);
+    assert_eq!(outcome.initial, state.image());
+    let Workers {
+        contexts,
+        management,
+    } = workers;
+    let mut manager = management.into_inner().unwrap();
     let mut state = match check::validate(case, &state, &outcome) {
         Ok(state) => state,
         Err(n) => {
@@ -238,7 +285,6 @@ fn run<B: SegmentedBackend>(case: Case, prefix: &str, branches: Option<&mut Vec<
         );
         assert_eq!(snapshot(&db), state.image());
     }
-    let right = pending.into_inner().unwrap();
     assert_eq!(right.is_some(), state.reserved);
     if let Some(ready) = right {
         let r = ready.publish(&mut manager);

@@ -19,6 +19,8 @@ pub struct PoolStore<
     T = u32,
 > {
     store: Store<B, N, S>,
+    budget: u64,
+    pending: std::sync::Mutex<Option<growth::Pending<B::Cell>>>,
     node: std::marker::PhantomData<T>,
 }
 
@@ -101,6 +103,8 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D:
         }
         Ok(Self {
             store,
+            budget,
+            pending: std::sync::Mutex::new(None),
             node: std::marker::PhantomData,
         })
     }

@@ -1,6 +1,6 @@
 //! Optional support for an append-only, externally owned segment table.
 
-use crate::{Attempt, Backend, Fault};
+use crate::{Attempt, Backend, Fault, Rebase, RebaseError};
 
 /// The table borrow lasts until after the STM resources are released.
 ///
@@ -44,6 +44,27 @@ pub trait SegmentedBackend: Backend {
         scratch: &'a mut Self::Scratch<R, W>,
         guard: G,
     ) -> Result<Self::SegmentTx<'a, N, R, W, G>, Fault>;
+}
+
+/// Trusted owner SPI for whole-store maintenance. Keep the store and all
+/// segments private. Under exclusive ownership, acquire the table first,
+/// match the header and pending right, check all published segments and
+/// any prepared segment, then rebase the prefix and reset each published
+/// segment before releasing the table. Never rebase the prefix alone.
+///
+/// The split lets an owner walk its own descriptors directly without
+/// allocating a list of borrows or calling external lookup code after
+/// changing metadata. Only the owner exposes a maintenance operation.
+pub trait SegmentedRebase: SegmentedBackend + Rebase {
+    /// Read a committed header word without starting an observed attempt.
+    fn fixed_word<const N: usize>(store: &mut Self::Store<N>, slot: usize) -> Option<u32>;
+
+    /// Require released metadata, and initial metadata if not yet published.
+    fn check_segment(cells: &[Self::Cell], prepared: bool) -> Result<(), RebaseError>;
+
+    /// Infallible, callback-free metadata stores only. The owner must have
+    /// checked the entire layout, including this segment, before any reset.
+    fn reset_segment(cells: &mut [Self::Cell]);
 }
 
 /// Poisoning stops the operation. It is never a retryable conflict.

@@ -10,8 +10,8 @@ use crate::{
     diagnostics::{Counts, Diagnostics},
 };
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
-use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read};
-use stm_spi::{SegmentGuard, SegmentedBackend};
+use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Rebase, RebaseError};
+use stm_spi::{SegmentGuard, SegmentedBackend, SegmentedRebase};
 
 const LOCKED: u32 = 1;
 const MAX_VERSION: u32 = u32::MAX >> 1;
@@ -114,6 +114,102 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
         scratch: &'a mut Scratch<R, W, D>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
         Tx::begin(store, scratch, ())
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl<H: Observer, D: Diagnostics> crate::model::FixedFixture for Bounded<H, D> {
+    type Instrumented<T: Observer> = Bounded<T, D>;
+
+    fn near_boundary<const N: usize>(initial: [u32; N]) -> Store<N> {
+        <Self as crate::model::SegmentFixture>::near_limit(initial)
+    }
+}
+
+impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
+    fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
+        Self::check_segment(&store.cells, false)?;
+        // All old snapshots are gone. Reset every lock word so even a
+        // reader starting at clock zero can read every committed value.
+        atomic::reset(&store.clock, 0);
+        Self::reset_segment(&mut store.cells);
+        Ok(())
+    }
+}
+
+impl<H: Observer, D: Diagnostics> SegmentedRebase for Bounded<H, D> {
+    fn fixed_word<const N: usize>(store: &mut Store<N>, slot: usize) -> Option<u32> {
+        Some(atomic::load::<Native>(&store.cells.get(slot)?.value))
+    }
+
+    fn check_segment(cells: &[Cell], prepared: bool) -> Result<(), RebaseError> {
+        for cell in cells {
+            let word = atomic::load::<Native>(&cell.lock);
+            if word & LOCKED != 0 {
+                return Err(RebaseError::Locked);
+            }
+            if prepared && word != 0 {
+                return Err(RebaseError::Mismatch);
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_segment(cells: &mut [Cell]) {
+        for cell in cells {
+            atomic::reset(&cell.lock, 0);
+        }
+    }
+}
+
+/// A fresh fixture with two reservations left for host conformance tests.
+#[cfg(feature = "test-hooks")]
+pub fn tl2_near_exhaustion<const N: usize>(initial: [u32; N]) -> Store<N> {
+    Store {
+        clock: AtomicU32::new(MAX_VERSION - 2),
+        cells: initial.map(Tl2::init_cell),
+    }
+}
+
+/// A new orphaned lock for negative owner-side maintenance tests.
+#[cfg(feature = "test-hooks")]
+pub fn tl2_locked_cell(value: u32) -> Cell {
+    Cell {
+        value: AtomicU32::new(value),
+        lock: AtomicU32::new(LOCKED),
+    }
+}
+
+/// A new fixed prefix with a nonzero clock and its last cell locked.
+#[cfg(feature = "test-hooks")]
+pub fn tl2_locked_prefix<const N: usize>(initial: [u32; N]) -> Store<N> {
+    Store {
+        clock: AtomicU32::new(1),
+        cells: core::array::from_fn(|i| Cell {
+            value: AtomicU32::new(initial[i]),
+            lock: AtomicU32::new(2 | u32::from(i + 1 == N)),
+        }),
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl<H: Observer, D: Diagnostics> crate::model::SegmentFixture for Bounded<H, D> {
+    fn near_limit<const N: usize>(initial: [u32; N]) -> Store<N> {
+        tl2_near_exhaustion(initial)
+    }
+
+    fn fixed_image<const N: usize>(store: &Store<N>) -> (u32, [(u32, u32); N]) {
+        (
+            atomic::load::<Native>(&store.clock),
+            store.cells.each_ref().map(Self::cell_image),
+        )
+    }
+
+    fn cell_image(cell: &Cell) -> (u32, u32) {
+        (
+            atomic::load::<Native>(&cell.value),
+            atomic::load::<Native>(&cell.lock),
+        )
     }
 }
 
@@ -308,7 +404,10 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
     }
 
     fn commit(self) -> Result<(), Fault> {
-        self.commit_with_limit(MAX_VERSION)
+        let limit = MAX_VERSION;
+        #[cfg(any(test, feature = "test-hooks"))]
+        let limit = limit.min(H::COUNTER_LIMIT.try_into().unwrap_or(limit));
+        self.commit_with_limit(limit)
     }
 
     fn abort(mut self) {

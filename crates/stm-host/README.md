@@ -260,3 +260,107 @@ cargo +stable test --locked -p stm-conformance --test segmented
 cargo +stable test --release --locked -p stm-host
 cargo +stable test --release --locked -p stm-conformance --test segmented
 ```
+
+## 区画版の排他保守と再開
+
+`FreeList` を使う `PoolStore` の TL2・NOrec では通常型と診断型のどちらでも
+`rebase(&mut self)` を呼べる。上限前の保守にも使える。Global Lock には版の保守はない。
+[固定長用 API](../stm-backends/README.md#固定長-tl2-の排他保守)を区画ストアの固定部に
+単独で使ってはならない。固定部は非公開で、低水準の `Store` にも保守 API はない。
+
+1. 新規受付を止め、読者、再試行中の要求、確保・初期化、管理要求をすべて終える。
+   `VersionExhausted` はその要求の終了を意味する。公開失敗時は `publish` が
+   仮置きを回収して排他を解き、同じ実体と権利を返す。
+2. 予約を持つワーカーは下表の権利を `park()` で元の所有者に戻す。
+   成功すれば借用が終わる。保管欄の使用中、毒化、所属違いなどで失敗したときは
+   `Err(right)` に元の権利が残る。権利を保持して運用を停止し、原因を調べる。
+   保管欄は1件で他の所有者を指定できない。権利を捨てても自動取消しは実行されない。
+3. ガードとハンドルの借用をすべて解き、ワーカーを合流させる。所有者が
+   `db.rebase()` を呼ぶ。区画表を排他取得後、固定部の管理情報、表の所属・公開範囲、
+   各実体の長さ、予算、予約と保留状態を照合し、方式別の検査も完了してから変更する。
+   `Locked`、`Poisoned`、`Mismatch` の場合は値・版・保留状態・所有権を維持したまま停止する。
+   失われた予約権を復元したり、破損や強制終了を修復したりする API ではない。
+4. 保守成功後、同じ所有者の `db.resume_growth()` が所属、ID、予約世代、処理段階を
+   再確認し、保管した権利を一度だけ返す。保守前に保留中の権利を取り出すと
+   `NotRebased` となる。照合失敗時にも保管欄は変わらない。下表の管理処理を終えるまで
+   アプリが通常の受付を停止しておく。保留完了後に再共有し、ハンドルを取得し直して
+   再び `bind` する。通常の `Context` と管理用の `Manager` を再利用できる。
+
+| 停止時の状態 | 退避する権利 | 再開時の処理 |
+|---|---|---|
+| 予約のコミット前に枯渇 | なし。元の空き不足結果を保存 | `Ok(None)`。元の結果で改めて `reserve` し、必要数と空きを再確認 |
+| 予約後、初期化前 | `reservation.park()` | `Resumed::Reserved` で初回の `prepare` または取消し |
+| 初期化済み、公開未完了 | `prepared.park()` または `failure.prepared.park()` | `Resumed::Prepared` の同じ実体を `publish`。再確保しない |
+| 確保失敗、明示取消し、公開断念後に取消しが失敗 | `failure.pending.park()` | `Resumed::Cancel` の `resume` で取消しだけを実行。元の原因を保持 |
+
+`park`、`rebase`、`resume_growth` は取引を開始しない。再開した各管理要求と元の操作の
+再投入はそれぞれ独立した要求で、初回を含む試行上限を適用する。自動再試行は競合だけに限る。
+再失敗でも返された段階の権利を保持する。再保守が必要ならその権利を再び `park` する。
+アプリは再保守や再投入の回数も制限する。
+
+次の例は、退避と合流を終えた後に保守し、返された権利で管理要求を1件実行する。
+呼出し側は `GrowthReport` または `CancelReport` の結果を確認し、失敗時には上表に沿って権利を保持する。
+
+```rust
+use stm::RebaseError;
+use stm_backends::Tl2;
+use stm_host::{CancelReport, GrowthReport, Manager, PoolStore, PublishFailure, Resumed};
+
+type Db = PoolStore<Tl2, 13, 2, 2, 1>;
+
+enum Step<'a> {
+    Publish(GrowthReport<(), PublishFailure<'a, Db>>),
+    Cancel(CancelReport<'a, Db>),
+}
+
+fn resume_once<'a>(
+    db: &'a mut Db,
+    manager: &mut Manager<Tl2>,
+) -> Result<Option<Step<'a>>, RebaseError> {
+    db.rebase()?;
+    Ok(db.resume_growth()?.map(|right| match right {
+        Resumed::Reserved(r) => match r.prepare(manager) {
+            Ok(p) => Step::Publish(p.publish(manager)),
+            Err(report) => Step::Cancel(report),
+        },
+        Resumed::Prepared(p) => Step::Publish(p.publish(manager)),
+        Resumed::Cancel(c) => Step::Cancel(c.resume(manager)),
+    }))
+}
+```
+
+### 保守費用と確認方法
+
+保守は表の公開範囲だけを直接たどる。固定部 N セル、公開 K 区画、1区画 M セル、
+予約 Q 件（0か1）なら TL2 は O(1 + N + (K + Q)M)。固定部と全公開区画のロック解放、
+準備済みの未公開区画のロック語がすべて0であることを確認する。
+共通時計と固定部・全公開区画のロック語だけを0に戻す。NOrec は表の検査を含め
+O(1 + K) で、共通の偶数シーケンス番号を1回だけ0に戻す。ノードやリンクの全走査は行わない。
+
+両方式とも追加作業領域とスタックは O(1) で、固定13語のヘッダの読取りを含む。
+保守中のヒープ確保、区画実体のコピーは0回。退避と権利の再取得は O(1) で、
+実体は最初の予約予算で数える。保管用のロックを通常試行や管理取引では取得しない。
+ログ探索、再検証、CAS、保持時間と1要求の試行上限は上記の見積もりから変わらない。
+停止・合流の待ち時間には進行の仮定が必要で、保守や再開後の管理要求の時間とは分けて扱う。
+
+**バイト予算は更新時に再計算する。** `H(S) = size_of::<PoolStore>() + S × size_of::<Vec<B::Cell>>()`。
+所有者に保留欄、予算上限、表の所属が加わる。x86_64 Linux、Stable Rust 1.99.1 の release で
+`PoolStore<B,13,2,2,1>` の H(2) は D4 時点から TL2 で224→304バイト、
+NOrec と Global Lock で168→248バイトとなった。共通の型を使う Global Lock にも
+80バイトの増加がある。区画1個のバイト数は TL2 が48、NOrec と Global Lock が24のまま。
+サイズはビルド環境に依存する。旧予算を上限ぎりぎりに設定していた利用者は、
+初期区画と予約予定の区画も含めて確認する。
+
+[保守試験](src/pool/growth/maintenance/tests.rs)では初期化直後のストアだけを上限付近に設定し、
+各管理要求で実際に枯渇させる。固定部・全区画の値とロック語、アドレス、権利、予算を照合する。
+[型付きリストの試験](../stm-conformance/tests/seglist.rs)では保守を挟む2区画の更新と中止、
+世代の違う古い参照の拒否を調べる。型・借用の拒否例は [visibility](../stm-conformance/tests/visibility/rebase.rs) にある。
+
+```sh
+cargo +stable test --locked -p stm-host
+cargo +stable test --release --locked -p stm-host
+cargo +stable test --release --locked -p stm-host --lib owner_space -- --nocapture
+cargo +stable test --locked -p stm-conformance --test seglist --test segmented --test rebase
+cargo +stable test --release --locked -p stm-conformance --test seglist --test segmented --test rebase
+cargo +stable test --locked -p stm-conformance --test visibility rebase -- --nocapture
+```

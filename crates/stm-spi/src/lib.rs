@@ -9,7 +9,7 @@ compile_error!("EffectSTM requires 32-bit atomic operations");
 mod log;
 mod segmented;
 pub use log::{Entry, Log, Read, SharedRead};
-pub use segmented::{BeginError, SegmentGuard, SegmentedBackend, SegmentedStore};
+pub use segmented::{BeginError, SegmentGuard, SegmentedBackend, SegmentedRebase, SegmentedStore};
 
 /// The stage at which an attempt encountered contention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -135,6 +135,39 @@ pub trait Backend: Sized + Send + Sync + 'static {
         store: &'a Self::Store<N>,
         scratch: &'a mut Self::Scratch<R, W>,
     ) -> Result<Self::Tx<'a, N, R, W>, Fault>;
+}
+
+/// A failed precondition for exclusive maintenance. Stop using the store
+/// and investigate the remaining resource before resuming operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum RebaseError {
+    /// A lock is still held after all attempts should have ended.
+    Locked,
+    /// A reader registration, participant or priority announcement remains.
+    Registered,
+    /// An owner's table or pending reservation lock was poisoned.
+    Poisoned,
+    /// The published layout, budget, reservation or prepared segment disagrees.
+    Mismatch,
+    /// An owner tried to retrieve a parked right before maintenance succeeded.
+    NotRebased,
+}
+
+/// Optional, explicit version maintenance for a complete fixed-size store.
+///
+/// Stop admitting requests and finish all attempts (including readers and
+/// retries) before taking exclusive ownership. Never use this operation on
+/// just the fixed part of a segmented store. Re-share the store and obtain
+/// fresh handles after success. A request that exhausted the version space
+/// has ended and any resubmission counts as a new request.
+pub trait Rebase: Backend {
+    /// Check every precondition before modifying anything. On error leave
+    /// even the metadata unchanged. On success reset only version metadata
+    /// in place, preserving committed values, layout and worker diagnostics.
+    /// Once changes start, perform only bounded, infallible SeqCst stores
+    /// without callbacks or allocation. Never invoke this from an attempt.
+    fn rebase<const N: usize>(store: &mut Self::Store<N>) -> Result<(), RebaseError>;
 }
 
 /// A single live attempt. Implementations must prevent duplication of the

@@ -1,0 +1,608 @@
+//! The boundary stores start two real updates below the production limit.
+//! Only fixture setup and deliberate corruption access private representation.
+use super::super::tests::{Db, budget, manager, published, reserve, shortage, values};
+use super::*;
+use stm_backends::{Norec, NorecWithCounters, Tl2, Tl2WithCounters, model::SegmentFixture};
+use stm_spi::{Attempt, Backend, ConflictReason};
+
+type Cells = (usize, Vec<(u32, u32)>);
+
+#[derive(Debug, PartialEq)]
+struct PendingImage {
+    key: Key,
+    maintained: bool,
+    cause: Option<CancelCause>,
+    prepared: Option<Cells>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Image<const N: usize> {
+    counter: u32,
+    fixed: [(u32, u32); N],
+    table: (usize, usize, usize),
+    segments: Vec<Cells>,
+    pending: Option<PendingImage>,
+}
+
+fn image<B: SegmentFixture, const N: usize, const S: usize>(
+    db: &PoolStore<B, N, S, 2, 1>,
+) -> Image<N> {
+    let (counter, fixed) = B::fixed_image(&db.store.fixed);
+    let cells = |v: &Vec<B::Cell>| (v.as_ptr().addr(), v.iter().map(B::cell_image).collect());
+    let table = db.store.table.read().unwrap_or_else(|e| e.into_inner());
+    let pending = db.pending.lock().unwrap_or_else(|e| e.into_inner());
+    Image {
+        counter,
+        fixed,
+        table: (table.owner, table.width, table.segments.as_ptr().addr()),
+        segments: table.segments.iter().map(cells).collect(),
+        pending: pending.as_ref().map(|p| {
+            let (cause, prepared) = match &p.phase {
+                Phase::Reserved => (None, None),
+                Phase::Prepared(v, c) => (Some(*c), Some(cells(v))),
+                Phase::Cancel(c) => (Some(*c), None),
+            };
+            PendingImage {
+                key: p.key,
+                maintained: p.maintained,
+                cause,
+                prepared,
+            }
+        }),
+    }
+}
+
+fn rebase<B: SegmentFixture, const N: usize, const S: usize>(db: &mut PoolStore<B, N, S, 2, 1>) {
+    let mut expected = image(db);
+    expected.counter = 0;
+    for cell in expected
+        .fixed
+        .iter_mut()
+        .chain(expected.segments.iter_mut().flat_map(|s| &mut s.1))
+    {
+        cell.1 = 0;
+    }
+    if let Some(pending) = &mut expected.pending {
+        pending.maintained = true;
+    }
+    db.rebase().unwrap();
+    assert_eq!(image(db), expected);
+    let mut cx = B::scratch::<1, 0>();
+    let mut tx = db.begin(&mut cx).unwrap();
+    assert_eq!(
+        tx.read(N + 6 * expected.segments.len()),
+        Err(Fault::OutOfBounds)
+    );
+    tx.abort();
+}
+
+fn rejected<B: SegmentFixture, const S: usize>(
+    db: &mut PoolStore<B, 13, S, 2, 1>,
+    error: RebaseError,
+) {
+    let before = image(db);
+    assert_eq!(db.rebase(), Err(error));
+    assert_eq!(image(db), before);
+}
+
+fn write<B: SegmentFixture, const N: usize, const S: usize>(
+    db: &PoolStore<B, N, S, 2, 1>,
+    slot: usize,
+    value: u32,
+) {
+    let mut scratch = B::scratch::<0, 1>();
+    let mut tx = db.begin(&mut scratch).unwrap();
+    tx.write(slot, value).unwrap();
+    tx.commit().unwrap();
+}
+
+fn fresh<B: SegmentFixture>() -> Db<B> {
+    let mut db = Db::<B>::try_new([0; 13], 1, budget::<B>()).unwrap();
+    // Supply the exact initialized header to a new near-limit store.
+    let initial = B::fixed_image(&db.store.fixed).1.map(|c| c.0);
+    db.store.fixed = B::near_limit(initial);
+    write(&db, 14, 0);
+    db
+}
+
+fn single<T, E>(r: GrowthReport<T, E>) -> Result<T, E> {
+    assert_eq!((r.attempts, r.conflicts), (1, 0));
+    r.result
+}
+
+const EXHAUSTED: GrowthError = GrowthError::Stm(Error::VersionExhausted);
+
+fn before_reservation<B: SegmentFixture>() {
+    let mut db = fresh::<B>();
+    write(&db, 15, 2);
+    let err = shortage(&db);
+    let mut m = manager::<B>();
+    let before = image(&db);
+    assert_eq!(single(db.reserve(err, &mut m)).unwrap_err(), EXHAUSTED);
+    assert_eq!(image(&db), before);
+    assert_eq!(m.probe.allocations, 0);
+    rebase(&mut db);
+    assert!(db.resume_growth().unwrap().is_none());
+    let r = single(db.reserve(err, &mut m)).unwrap().unwrap();
+    assert_eq!((r.key.id, r.key.epoch), (1, 1));
+    r.park().unwrap();
+    assert_eq!(db.resume_growth().err(), Some(RebaseError::NotRebased));
+    rebase(&mut db);
+    let Some(Resumed::Reserved(r)) = db.resume_growth().unwrap() else {
+        panic!()
+    };
+    let p = r.prepare(&mut m).unwrap();
+    let address = p.cells.as_ptr();
+    single(p.publish(&mut m)).unwrap();
+    published(&db, address);
+    assert_eq!(m.probe.allocations, 1);
+    assert!(db.resume_growth().unwrap().is_none());
+}
+
+fn publication<B: SegmentFixture>(counts: Option<(u64, u64)>) {
+    let mut db = fresh::<B>();
+    let mut m = manager::<B>();
+    let r = single(db.reserve(shortage(&db), &mut m)).unwrap().unwrap();
+    let p = r.prepare(&mut m).unwrap();
+    let ptr = p.cells.as_ptr();
+    let before = image(&db);
+    let failed = single(p.publish(&mut m)).unwrap_err();
+    assert_eq!(failed.error, EXHAUSTED);
+    assert_eq!(image(&db), before);
+    assert_eq!(failed.prepared.cells.as_ptr(), ptr);
+    B::check_segment(&failed.prepared.cells, true).unwrap();
+    failed.prepared.park().unwrap();
+    let expected = values(&db);
+    for _ in 0..2 {
+        rebase(&mut db);
+        assert_eq!(values(&db), expected);
+    }
+    // Reservation and the exhausted publication contribute to the
+    // same scratch. Maintenance contributes no validation or CAS.
+    assert_eq!(
+        m.take_counters()
+            .map(|c| (c.cas_attempts.unwrap(), c.validations.unwrap())),
+        counts
+    );
+    let Some(Resumed::Prepared(p)) = db.resume_growth().unwrap() else {
+        panic!()
+    };
+    assert_eq!(p.cells.as_ptr(), ptr);
+    assert_eq!(p.cause, CancelCause::Publication(EXHAUSTED));
+    // Lose both publication attempts after staging. Parking again
+    // preserves the same vector and the new cause.
+    m.probe.inject = Some((0, Fault::Conflict(ConflictReason::Begin), 2));
+    let retry = p.publish(&mut m);
+    assert_eq!((retry.attempts, retry.conflicts), (2, 2));
+    let failed = retry.result.unwrap_err();
+    let cause = GrowthError::Stm(Error::RetryLimit {
+        last: ConflictReason::Begin,
+    });
+    assert_eq!(failed.error, cause);
+    assert_eq!(failed.prepared.cells.as_ptr(), ptr);
+    failed.prepared.park().unwrap();
+    assert_eq!(values(&db), expected);
+    rebase(&mut db);
+    let Some(Resumed::Prepared(p)) = db.resume_growth().unwrap() else {
+        panic!()
+    };
+    assert_eq!(p.cause, CancelCause::Publication(cause));
+    assert_eq!(p.cells.as_ptr(), ptr);
+    single(p.publish(&mut m)).unwrap();
+    published(&db, ptr);
+    assert_eq!(m.probe.allocations, 1);
+    assert!(db.resume_growth().unwrap().is_none());
+    rebase(&mut db);
+    published(&db, ptr);
+}
+
+fn cancellation<B: SegmentFixture>() {
+    for cause in [
+        CancelCause::Requested,
+        CancelCause::Allocation,
+        CancelCause::Publication(EXHAUSTED),
+    ] {
+        let mut db = fresh::<B>();
+        let mut m = manager::<B>();
+        let original = values(&db);
+        let r = single(db.reserve(shortage(&db), &mut m)).unwrap().unwrap();
+        let stale = r.key;
+        let before = image(&db);
+        let failed = match cause {
+            CancelCause::Requested => r.prepare(&mut m).unwrap().cancel(&mut m),
+            CancelCause::Allocation => {
+                m.probe.deny_allocation = true;
+                r.prepare(&mut m).unwrap_err()
+            }
+            CancelCause::Publication(_) => {
+                let failed = single(r.prepare(&mut m).unwrap().publish(&mut m)).unwrap_err();
+                assert_eq!(failed.error, EXHAUSTED);
+                failed.prepared.cancel(&mut m)
+            }
+        };
+        assert_eq!(
+            (failed.cause, failed.attempts, failed.conflicts),
+            (cause, 1, 0)
+        );
+        let failed = failed.result.unwrap_err();
+        assert_eq!(failed.error, EXHAUSTED);
+        assert_eq!(image(&db), before);
+        assert!(failed.pending.park().is_ok());
+        rebase(&mut db);
+        let Some(Resumed::Cancel(cancel)) = db.resume_growth().unwrap() else {
+            panic!()
+        };
+        m.probe.inject = Some((0, Fault::Conflict(ConflictReason::Begin), 2));
+        let retry = cancel.resume(&mut m);
+        assert_eq!(
+            (retry.cause, retry.attempts, retry.conflicts),
+            (cause, 2, 2)
+        );
+        let failed = retry.result.unwrap_err();
+        assert_eq!(
+            failed.error,
+            GrowthError::Stm(Error::RetryLimit {
+                last: ConflictReason::Begin
+            })
+        );
+        assert!(failed.pending.park().is_ok());
+        rebase(&mut db);
+        let Some(Resumed::Cancel(cancel)) = db.resume_growth().unwrap() else {
+            panic!()
+        };
+        let report = cancel.resume(&mut m);
+        assert_eq!(
+            (report.cause, report.attempts, report.conflicts),
+            (cause, 1, 0)
+        );
+        report.result.unwrap();
+        let mut expected = original;
+        expected[EPOCH] = 1;
+        assert_eq!(values(&db), expected);
+        assert_eq!(m.probe.allocations, 1);
+        assert!(db.resume_growth().unwrap().is_none());
+        let r = single(db.reserve(shortage(&db), &mut m)).unwrap().unwrap();
+        assert_eq!((r.key.id, r.key.epoch), (stale.id, stale.epoch + 1));
+        r.park().unwrap();
+        rebase(&mut db);
+        let Some(Resumed::Reserved(r)) = db.resume_growth().unwrap() else {
+            panic!()
+        };
+        let mut p = r.prepare(&mut m).unwrap();
+        let owner = p.reserved.db;
+        let before = image(owner);
+        for op in [Operation::Cancel(stale), Operation::Publish(stale)] {
+            assert_eq!(
+                single(owner.execute(op, &mut m, Some(&mut p.cells))).unwrap_err(),
+                GrowthError::Mismatch
+            );
+            assert_eq!(image(owner), before);
+        }
+        single(p.publish(&mut m)).unwrap();
+        assert_eq!(m.probe.allocations, 2);
+        assert_eq!(values(&db)[EPOCH], 2);
+        assert!(db.resume_growth().unwrap().is_none());
+    }
+}
+
+#[test]
+fn first_segment_with_an_ordinary_cell_before_the_header() {
+    fn run<B: SegmentFixture>() {
+        type Offset<B> = PoolStore<B, 14, 2, 2, 1>;
+        let base = u32::try_from(size_of::<Offset<B>>() + 2 * size_of::<Vec<B::Cell>>()).unwrap();
+        let segment = u32::try_from(6 * size_of::<B::Cell>()).unwrap();
+        let budget = base + segment;
+        let mut db = Offset::<B>::try_new([0; 14], 0, budget.into()).unwrap();
+        let mut m = manager::<B>();
+        // A real commit makes the prefix version nonzero even when K = 0.
+        write(&db, 0, 42);
+        let mut expected = [0; 14];
+        expected[0] = 42;
+        expected[1 + USED_BYTES] = base;
+        expected[1 + BUDGET] = budget;
+        rebase(&mut db);
+        assert_eq!(image(&db).fixed, expected.map(|v| (v, 0)));
+        assert!(db.resume_growth().unwrap().is_none());
+
+        let shortage = SegmentedError::PoolExhausted {
+            owner: db.owner_id(),
+            required: 1,
+        };
+        let r = single(db.reserve(shortage, &mut m)).unwrap().unwrap();
+        assert_eq!((r.key.id, r.key.epoch), (0, 1));
+        r.park().unwrap();
+        expected[1 + RESERVED] = 1;
+        expected[1 + EPOCH] = 1;
+        expected[1 + RESERVED_BYTES] = segment;
+        rebase(&mut db);
+        assert_eq!(image(&db).fixed, expected.map(|v| (v, 0)));
+
+        let Some(Resumed::Reserved(r)) = db.resume_growth().unwrap() else {
+            panic!()
+        };
+        let p = r.prepare(&mut m).unwrap();
+        let ptr = p.cells.as_ptr().addr();
+        single(p.publish(&mut m)).unwrap();
+        expected[1 + HEAD] = 1;
+        expected[1 + FREE] = 2;
+        expected[1 + PUBLISHED] = 1;
+        expected[1 + RESERVED] = 0;
+        expected[1 + USED_BYTES] = budget;
+        expected[1 + RESERVED_BYTES] = 0;
+        rebase(&mut db);
+        let after = image(&db);
+        assert_eq!(after.fixed, expected.map(|v| (v, 0)));
+        assert_eq!(
+            after.segments,
+            [(ptr, vec![(0, 0), (0, 0), (2, 0), (0, 0), (0, 0), (0, 0)])]
+        );
+        assert!(db.resume_growth().unwrap().is_none());
+        assert_eq!(m.probe.allocations, 1);
+    }
+    run::<Tl2>();
+    run::<Norec>();
+}
+
+#[test]
+fn real_exhaustion_in_each_management_request_and_repeated_recovery() {
+    fn run<B: SegmentFixture>(counts: Option<(u64, u64)>) {
+        before_reservation::<B>();
+        publication::<B>(counts);
+        cancellation::<B>();
+    }
+    run::<Tl2>(None);
+    run::<Norec>(None);
+    run::<Tl2WithCounters>(Some((14, 1)));
+    run::<NorecWithCounters>(Some((1, 0)));
+}
+
+fn prepared<B: SegmentFixture>(db: &mut Db<B>) -> &mut Vec<B::Cell> {
+    let p = db.pending.get_mut().unwrap().as_mut().unwrap();
+    let Phase::Prepared(cells, _) = &mut p.phase else {
+        panic!()
+    };
+    cells
+}
+
+fn inconsistent<B: SegmentFixture>() {
+    let mut db = Db::<B>::try_new([0; 13], 1, budget::<B>()).unwrap();
+    let mut m = manager::<B>();
+    let p = reserve(&db, &mut m).prepare(&mut m).unwrap();
+    let ptr = p.cells.as_ptr();
+    let key = p.reserved.key;
+    // A busy slot returns the untouched allocation to its holder.
+    let held = db.pending.try_lock().unwrap();
+    let p = p.park().unwrap_err();
+    assert_eq!(p.cells.as_ptr(), ptr);
+    drop(held);
+    let foreign = Key {
+        owner: usize::MAX,
+        ..key
+    };
+    let wrong = Reservation {
+        db: &db,
+        key: foreign,
+    };
+    assert_eq!(wrong.park().unwrap_err().key.owner, foreign.owner);
+    p.park().unwrap();
+    let parked = image(&db);
+    let duplicate = Reservation { db: &db, key };
+    assert_eq!(duplicate.park().unwrap_err().key.epoch, key.epoch);
+    assert_eq!(image(&db), parked);
+
+    // A held right from a different owner, generation or slot must not
+    // authorize either maintenance or retrieval after a successful reset.
+    rebase(&mut db);
+    for invalid in [
+        foreign,
+        Key { id: 0, ..key },
+        Key { epoch: 0, ..key },
+        Key { epoch: 2, ..key },
+    ] {
+        db.pending.get_mut().unwrap().as_mut().unwrap().key = invalid;
+        rejected(&mut db, RebaseError::Mismatch);
+        let before = image(&db);
+        assert_eq!(db.resume_growth().err(), Some(RebaseError::Mismatch));
+        assert_eq!(image(&db), before);
+    }
+    db.pending.get_mut().unwrap().as_mut().unwrap().key = key;
+    write(&db, 14, 0);
+    let header = values(&db);
+    for (slot, value) in [
+        (PUBLISHED, 2),
+        (PUBLISHED, u32::MAX),
+        (ROOT, 1),
+        (TAIL, 11),
+        (HEAD, 0),
+        (HEAD, 3),
+        (FREE, 3),
+        (RESERVED, 0),
+        (RESERVED, 1),
+        (EPOCH, 0),
+        (EPOCH, u32::MAX),
+        (USED_BYTES, 0),
+        (USED_BYTES + 1, 1),
+        (RESERVED_BYTES, 0),
+        (RESERVED_BYTES + 1, 1),
+        (BUDGET, 1),
+        (BUDGET + 1, 1),
+    ] {
+        write(&db, slot, value);
+        rejected(&mut db, RebaseError::Mismatch);
+        let before = image(&db);
+        assert_eq!(db.resume_growth().err(), Some(RebaseError::Mismatch));
+        assert_eq!(image(&db), before);
+        write(&db, slot, header[slot]);
+    }
+    db.store.table.get_mut().unwrap().owner = usize::MAX;
+    rejected(&mut db, RebaseError::Mismatch);
+    db.store.table.get_mut().unwrap().owner = key.owner;
+    db.store.table.get_mut().unwrap().width = 5;
+    rejected(&mut db, RebaseError::Mismatch);
+    db.store.table.get_mut().unwrap().width = 6;
+    let missing = db.store.table.get_mut().unwrap().segments[0].pop().unwrap();
+    rejected(&mut db, RebaseError::Mismatch);
+    db.store.table.get_mut().unwrap().segments[0].push(missing);
+    let missing = prepared(&mut db).pop().unwrap();
+    rejected(&mut db, RebaseError::Mismatch);
+    prepared(&mut db).push(missing);
+    // Model a provisional segment that was never reclaimed.
+    let extra = Db::<B>::allocate(6, 1, 4).unwrap();
+    db.store.table.get_mut().unwrap().segments.push(extra);
+    rejected(&mut db, RebaseError::Mismatch);
+    db.store.table.get_mut().unwrap().segments.pop();
+    rebase(&mut db);
+    let Some(Resumed::Prepared(p)) = db.resume_growth().unwrap() else {
+        panic!()
+    };
+    assert_eq!(p.cells.as_ptr(), ptr);
+    single(p.publish(&mut m)).unwrap();
+    assert_eq!(m.probe.allocations, 1);
+    published(&db, ptr);
+}
+
+#[test]
+fn whole_store_checks_reject_inconsistent_tables_headers_and_rights() {
+    inconsistent::<Tl2>();
+    inconsistent::<Norec>();
+    let mut db = fresh::<Tl2>();
+    let mut m = manager::<Tl2>();
+    let mut p = reserve(&db, &mut m).prepare(&mut m).unwrap();
+    // Replace the last cell with a zero-valued but versioned cell.
+    std::mem::swap(
+        &mut p.cells[5],
+        &mut db.store.table.try_write().unwrap().segments[0][1],
+    );
+    p.park().unwrap();
+    rejected(&mut db, RebaseError::Mismatch);
+    assert_eq!(db.resume_growth().err(), Some(RebaseError::NotRebased));
+}
+
+#[test]
+fn last_published_or_fixed_lock_prevents_all_resets_and_retrieval() {
+    use stm_backends::model::{tl2_locked_cell, tl2_locked_prefix};
+    let mut db = PoolStore::<Tl2, 13, 3, 2, 1>::try_new([0; 13], 2, u64::MAX).unwrap();
+    write(&db, 14, 42);
+    write(&db, 20, 17);
+    let mut m = manager::<Tl2>();
+    let shortage = SegmentedError::PoolExhausted {
+        owner: db.owner_id(),
+        required: 5,
+    };
+    let p = single(db.reserve(shortage, &mut m))
+        .unwrap()
+        .unwrap()
+        .prepare(&mut m)
+        .unwrap();
+    let ptr = p.cells.as_ptr();
+    p.park().unwrap();
+    let expected = image(&db);
+    assert_ne!(expected.counter, 0);
+    assert_ne!(expected.fixed[RESERVED].1, 0);
+    assert_ne!(expected.segments[0].1[1].1, 0);
+    assert_ne!(expected.segments[1].1[1].1, 0);
+
+    // Swap only between quiescent test fixtures. Neither constructor
+    // provides a way to modify the lock held by an active transaction.
+    let mut locked = tl2_locked_cell(0);
+    std::mem::swap(
+        &mut locked,
+        &mut db.store.table.get_mut().unwrap().segments[1][5],
+    );
+    rejected(&mut db, RebaseError::Locked);
+    assert_eq!(db.resume_growth().err(), Some(RebaseError::NotRebased));
+    std::mem::swap(
+        &mut locked,
+        &mut db.store.table.get_mut().unwrap().segments[1][5],
+    );
+    assert_eq!(image(&db), expected);
+
+    let mut locked = tl2_locked_prefix(expected.fixed.map(|cell| cell.0));
+    std::mem::swap(&mut db.store.fixed, &mut locked);
+    rejected(&mut db, RebaseError::Locked);
+    assert_eq!(db.resume_growth().err(), Some(RebaseError::NotRebased));
+    std::mem::swap(&mut db.store.fixed, &mut locked);
+    assert_eq!(image(&db), expected);
+
+    rebase(&mut db);
+    let Some(Resumed::Prepared(p)) = db.resume_growth().unwrap() else {
+        panic!()
+    };
+    assert_eq!(p.cells.as_ptr(), ptr);
+    single(p.publish(&mut m)).unwrap();
+    assert_eq!(m.probe.allocations, 1);
+    assert_eq!(db.store.table.get_mut().unwrap().segments[2].as_ptr(), ptr);
+    assert!(db.resume_growth().unwrap().is_none());
+}
+
+#[test]
+fn poison_forgotten_borrows_and_stranded_rights_stop_maintenance() {
+    use std::panic::catch_unwind;
+    let mut m = manager::<Tl2>();
+    for poison_table in [false, true] {
+        let mut db = fresh::<Tl2>();
+        let p = reserve(&db, &mut m).prepare(&mut m).unwrap();
+        let ptr = p.cells.as_ptr();
+        p.park().unwrap();
+        let poisoned = catch_unwind(|| {
+            if poison_table {
+                let _table = db.store.table.try_write().unwrap();
+                panic!("table");
+            }
+            let _pending = db.pending.try_lock().unwrap();
+            panic!("pending");
+        });
+        assert!(poisoned.is_err());
+        rejected(&mut db, RebaseError::Poisoned);
+        assert_eq!(db.resume_growth().err(), Some(RebaseError::Poisoned));
+        let pending = db.pending.get_mut().unwrap_or_else(|e| e.into_inner());
+        let Phase::Prepared(cells, _) = &pending.as_ref().unwrap().phase else {
+            panic!()
+        };
+        assert_eq!(cells.as_ptr(), ptr);
+    }
+    let mut db = fresh::<Tl2>();
+    let p = reserve(&db, &mut m).prepare(&mut m).unwrap();
+    let ptr = p.cells.as_ptr();
+    let poisoned = catch_unwind(|| {
+        let _pending = db.pending.try_lock().unwrap();
+        panic!("pending before park");
+    });
+    assert!(poisoned.is_err());
+    let p = p.park().unwrap_err();
+    assert_eq!(p.cells.as_ptr(), ptr);
+    drop(p);
+    rejected(&mut db, RebaseError::Poisoned);
+
+    let mut db = fresh::<Tl2>();
+    {
+        let _stranded = reserve(&db, &mut m);
+    }
+    rejected(&mut db, RebaseError::Mismatch);
+    assert_eq!(db.resume_growth().err(), Some(RebaseError::Mismatch));
+
+    let mut db = fresh::<Norec>();
+    let mut scratch = Norec::scratch::<0, 0>();
+    std::mem::forget(db.begin(&mut scratch).unwrap());
+    rejected(&mut db, RebaseError::Locked);
+}
+
+#[test]
+fn owner_space_includes_only_one_parked_descriptor() {
+    fn measure<B: SegmentFixture>() {
+        println!(
+            "{} owner {}, pending {}, fixed H {}, segment {}",
+            B::ID,
+            size_of::<Db<B>>(),
+            size_of::<std::sync::Mutex<Option<Pending<B::Cell>>>>(),
+            size_of::<Db<B>>() + 2 * size_of::<Vec<B::Cell>>(),
+            6 * size_of::<B::Cell>()
+        );
+        assert_eq!(
+            size_of::<Db<B>>(),
+            size_of::<PoolStore<B, 13, 999, 1000, 1>>()
+        );
+    }
+    measure::<Tl2>();
+    measure::<Norec>();
+}

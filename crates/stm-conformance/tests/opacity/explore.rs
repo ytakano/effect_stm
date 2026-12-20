@@ -216,6 +216,15 @@ struct Schedule {
 
 fn drive<T: Send>(
     prefix: &str,
+    branches: Option<&mut Vec<String>>,
+    request: &(dyn Fn(usize) -> T + Sync),
+) -> (Schedule, [T; 2]) {
+    drive_bounded(LIMIT, prefix, branches, request)
+}
+
+fn drive_bounded<T: Send>(
+    limit: usize,
+    prefix: &str,
     mut branches: Option<&mut Vec<String>>,
     request: &(dyn Fn(usize) -> T + Sync),
 ) -> (Schedule, [T; 2]) {
@@ -243,7 +252,7 @@ fn drive<T: Send>(
             } else {
                 // Only branch at new nodes. The default edge continues
                 // this run; enqueue the other edge once for DFS replay.
-                if (choices.is_empty() || (can_switch && switches < LIMIT))
+                if (choices.is_empty() || (can_switch && switches < limit))
                     && let Some(queue) = branches.as_deref_mut()
                 {
                     queue.push(format!("{choices}{}", 1 - default));
@@ -253,7 +262,7 @@ fn drive<T: Send>(
             assert!(!done[id], "replay selected a finished worker");
             if can_switch && prev != id {
                 switches += 1;
-                assert!(switches <= LIMIT);
+                assert!(switches <= limit);
             }
             // Until the next prescribed switch this worker runs alone.
             // Beyond the prefix the default edge continues it to completion.

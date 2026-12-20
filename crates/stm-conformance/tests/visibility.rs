@@ -1,12 +1,16 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::SystemTime;
 
 #[path = "visibility/catalog.rs"]
 mod catalog;
+
+#[path = "visibility/rebase.rs"]
+mod rebase;
 
 #[path = "visibility/samples.rs"]
 mod samples;
@@ -39,13 +43,23 @@ fn canonical_spelling_matches_rustc_in_the_host_compiler() {
 struct Package(PathBuf);
 
 impl Package {
+    fn claim(parent: &Path, stamp: u128) -> io::Result<Self> {
+        // Several tests can see the same timestamp. Only a successful
+        // atomic creation gives this guard the right to clean up a path.
+        for suffix in 0..=u8::MAX {
+            let root = parent.join(format!("stm-visibility-{}-{stamp}-{suffix}", process::id()));
+            match fs::create_dir(&root) {
+                Ok(()) => return Ok(Self(root)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
+
     fn new() -> Self {
         let stamp = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("stm-visibility-{}-{stamp}", process::id()));
-        // Only clean up a directory this test has exclusively created.
-        fs::create_dir(&root).unwrap();
-        let package = Self(root);
+        let package = Self::claim(Path::new(env!("CARGO_TARGET_TMPDIR")), stamp).unwrap();
         let stm = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stm");
         let manifest = format!(
             r#"[workspace]
@@ -146,6 +160,38 @@ impl Drop for Package {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn simultaneous_packages_with_one_timestamp_only_clean_up_their_own_directories() {
+    let sandbox = Package::new();
+    let parent = &sandbox.0;
+    let stamp = 123;
+    let existing = Package::claim(parent, stamp).unwrap();
+    let marker = existing.0.join("keep");
+    fs::write(&marker, "original").unwrap();
+
+    // Keep every guard alive until all workers have acquired their paths.
+    let packages = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| Package::claim(parent, stamp).unwrap()))
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let paths: std::collections::HashSet<_> = packages.iter().map(|p| p.0.clone()).collect();
+    assert_eq!(paths.len(), packages.len());
+    assert!(!paths.contains(&existing.0));
+    assert!(paths.iter().all(|p| p.is_dir()));
+    drop(packages);
+    assert!(paths.iter().all(|p| !p.try_exists().unwrap()));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "original");
+    assert!(matches!(
+        Package::claim(&parent.join("missing"), stamp),
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+    ));
 }
 
 #[test]

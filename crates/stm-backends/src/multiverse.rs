@@ -11,7 +11,7 @@ use crate::{
     diagnostics::{Counts, Diagnostics},
 };
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
-use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read};
+use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Rebase, RebaseError};
 
 const START: u32 = 2;
 const READERS: usize = 8;
@@ -167,6 +167,43 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+impl<H: Observer, D: Diagnostics> crate::model::FixedFixture for Bounded<H, D> {
+    type Instrumented<T: Observer> = Bounded<T, D>;
+
+    fn near_boundary<const N: usize>(initial: [u32; N]) -> Store<N> {
+        let store = Self::init(initial);
+        atomic::reset(&store.seq, u32::MAX - 5);
+        store
+    }
+}
+
+impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
+    fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
+        if atomic::load::<Native>(&store.seq) & 1 != 0 {
+            return Err(RebaseError::Locked);
+        }
+        for entry in &store.readers {
+            if atomic::load::<Native>(entry) != 0 {
+                return Err(RebaseError::Registered);
+            }
+        }
+
+        // No pre-maintenance snapshot can resume. Exclude every old
+        // interval before readers can register the same stamps again.
+        atomic::reset(&store.seq, START);
+        for cell in &store.cells {
+            atomic::reset(&cell.from, START);
+            for old in &cell.history {
+                atomic::reset(&old.from, 0);
+                atomic::reset(&old.until, 0);
+                atomic::reset(&old.value, 0);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Cell {
     fn version_at<H: Observer>(
         &self,
@@ -255,6 +292,10 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
             return Ok(());
         }
         let next = self.start.checked_add(2).ok_or(Fault::VersionExhausted)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        if H::COUNTER_LIMIT != u64::MAX && u64::from(next) > H::COUNTER_LIMIT {
+            return Err(Fault::VersionExhausted);
+        }
         {
             let plans = log.sorted_write_metadata();
             counts.cas();

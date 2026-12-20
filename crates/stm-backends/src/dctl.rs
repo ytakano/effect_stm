@@ -8,7 +8,7 @@ use crate::{
     diagnostics::{Counts, Diagnostics},
 };
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
-use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read};
+use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Rebase, RebaseError};
 
 const LOCKED: u32 = u32::MAX;
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -123,6 +123,10 @@ impl<const N: usize> Store<N> {
             let Some(next) = now.checked_add(1) else {
                 return Fault::VersionExhausted;
             };
+            #[cfg(any(test, feature = "test-hooks"))]
+            if H::COUNTER_LIMIT != u64::MAX && u64::from(next) > H::COUNTER_LIMIT {
+                return Fault::VersionExhausted;
+            }
             counts.cas();
             let _ = atomic::cas::<H>(&self.clock, now, next);
         }
@@ -217,6 +221,37 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> Backend for Bounded<H, 
     }
 }
 
+#[cfg(feature = "test-hooks")]
+impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> crate::model::FixedFixture
+    for Bounded<H, D, OVERWRITE>
+{
+    type Instrumented<T: Observer> = Bounded<T, D, OVERWRITE>;
+
+    fn near_boundary<const N: usize>(initial: [u32; N]) -> Store<N> {
+        let store = Self::init(initial);
+        atomic::reset(&store.clock, u32::MAX - 2);
+        store
+    }
+}
+
+impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> Rebase for Bounded<H, D, OVERWRITE> {
+    fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
+        for cell in &store.cells {
+            if atomic::load::<Native>(&cell.writer) == LOCKED {
+                return Err(RebaseError::Locked);
+            }
+        }
+        // Only this store forgets its writers. Another store may still
+        // use any issued ID to distinguish a self-write from a peer's.
+        atomic::reset(&store.clock, 1);
+        for cell in &store.cells {
+            atomic::reset(&cell.version, 0);
+            atomic::reset(&cell.writer, 0);
+        }
+        Ok(())
+    }
+}
+
 impl<const N: usize, const R: usize, const W: usize, H: Observer, D, const OVERWRITE: bool>
     Tx<'_, N, R, W, H, D, OVERWRITE>
 {
@@ -302,6 +337,10 @@ impl<
             }
         }
         let now = atomic::load::<H>(&self.store.clock);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if H::COUNTER_LIMIT != u64::MAX && u64::from(now) >= H::COUNTER_LIMIT {
+            return Err(Fault::VersionExhausted);
+        }
         if now == u32::MAX {
             Err(Fault::VersionExhausted)
         } else {
@@ -400,5 +439,7 @@ impl<
 
 #[cfg(all(test, feature = "dcotl-bounded"))]
 mod dcotl_tests;
+#[cfg(test)]
+mod rebase_tests;
 #[cfg(all(test, feature = "dctl-bounded"))]
 mod tests;

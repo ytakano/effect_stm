@@ -45,6 +45,7 @@ pub struct Handle<'a> {
 }
 
 struct Table<C> {
+    owner: usize,
     width: usize,
     // Reserve space for all descriptors once. No segment is resized,
     // removed after publication, or allocated while holding this lock.
@@ -137,7 +138,11 @@ impl<B: SegmentedBackend, const N: usize, const S: usize> Store<B, N, S> {
             id,
             width,
             fixed: B::init(fixed),
-            table: RwLock::new(Table { width, segments }),
+            table: RwLock::new(Table {
+                owner: id,
+                width,
+                segments,
+            }),
         })
     }
 
