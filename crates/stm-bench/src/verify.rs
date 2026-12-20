@@ -2,6 +2,8 @@
 mod list8;
 mod ring;
 use crate::{
+    bounded_message,
+    details::{Archive, Compression},
     input::{Group, Input, Mode, Operation, Workload},
     measure::{Measurement, Registration, Terminal, Worker},
     metadata::Manifest,
@@ -48,6 +50,7 @@ pub struct Run {
     pub min_worker_commits: u64,
     pub max_retry_streak: u64,
     details_sha256: String,
+    pub details_compression: Compression,
 }
 
 pub struct Trial<'a> {
@@ -68,14 +71,17 @@ impl Trial<'_> {
     pub fn check(&self, data: &Measurement) -> Result<()> {
         ensure!(
             data.backend == self.backend.id && data.measured_id == self.backend.measured_id,
-            "measured backend mismatch: expected {}, got {:?}",
-            self.backend.id,
-            data.backend
+            bounded_message(format_args!(
+                "measured backend mismatch: expected {}, got {:?}",
+                self.backend.id, data.backend
+            ))
         );
         ensure!(
             data.run_id == self.id(),
-            "measured run ID mismatch: got {:?}",
-            data.run_id
+            bounded_message(format_args!(
+                "measured run ID mismatch: got {:?}",
+                data.run_id
+            ))
         );
         ensure!(
             data.input_hash == self.input_hash,
@@ -168,7 +174,9 @@ impl Trial<'_> {
                         );
                         *last_conflicts.entry(*last).or_default() += 1;
                     }
-                    reason => anyhow::bail!("terminal mismatch {reason:?}"),
+                    reason => anyhow::bail!(bounded_message(format_args!(
+                        "terminal mismatch {reason:?}"
+                    ))),
                 }
                 if self.group.workers == 1 {
                     ensure!(a == 1 && success, "sequential failure or conflict");
@@ -255,8 +263,7 @@ impl Trial<'_> {
             ensure!(
                 w.errors.len() == usize::from(blocked != 0)
                     && w.errors.get("WouldBlock").copied().unwrap_or_default() == blocked,
-                "unexpected errors {:?}",
-                w.errors
+                bounded_message(format_args!("unexpected errors {:?}", w.errors))
             );
             ensure!(
                 w.commits == commits
@@ -309,7 +316,7 @@ impl Trial<'_> {
 
     // Only called with freshly measured data or after check() has bounded
     // every per-request field. Never sum unchecked counts from a run row.
-    pub fn row(&self, data: &Measurement, ok: bool, details_sha256: String) -> Run {
+    pub fn row(&self, data: &Measurement, ok: bool, archive: Archive) -> Run {
         let g = self.group;
         let m = self.manifest;
         let mut other_errors = BTreeMap::new();
@@ -373,7 +380,8 @@ impl Trial<'_> {
                 .map(|w| w.longest_retry_limit_streak)
                 .max()
                 .unwrap_or(0),
-            details_sha256,
+            details_sha256: archive.sha256,
+            details_compression: archive.compression,
         }
     }
 
@@ -381,9 +389,10 @@ impl Trial<'_> {
     pub fn check_row(&self, run: &Run) -> Result<()> {
         ensure!(
             run.backend == self.backend.id,
-            "run backend mismatch: expected {}, got {:?}",
-            self.backend.id,
-            run.backend
+            bounded_message(format_args!(
+                "run backend mismatch: expected {}, got {:?}",
+                self.backend.id, run.backend
+            ))
         );
         ensure!(
             run.backend_config == self.backend.config,
@@ -403,10 +412,10 @@ impl Trial<'_> {
                         && self.group.workers > 1
                         && run.other_errors.len() == 1
                         && run.other_errors.contains_key("WouldBlock"))),
-            "unexpected status={:?}, invariant_ok={}, other_errors={:?}",
-            run.status,
-            run.invariant_ok,
-            run.other_errors
+            bounded_message(format_args!(
+                "unexpected status={:?}, invariant_ok={}, other_errors={:?}",
+                run.status, run.invariant_ok, run.other_errors
+            ))
         );
         let q = u128::from(run.requests);
         let a = u128::from(run.attempts);
@@ -436,7 +445,14 @@ impl Trial<'_> {
         details_sha256: String,
     ) -> Result<()> {
         self.check(data)?;
-        let expected = self.row(data, true, details_sha256);
+        let expected = self.row(
+            data,
+            true,
+            Archive {
+                sha256: details_sha256,
+                compression: run.details_compression.clone(),
+            },
+        );
         ensure!(
             run.program_hash == expected.program_hash,
             "program hash mismatch"

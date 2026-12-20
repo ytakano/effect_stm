@@ -235,10 +235,12 @@ seeds = [11]
 }
 
 #[cfg(not(feature = "diagnostic"))]
+mod support;
+
+#[cfg(not(feature = "diagnostic"))]
 mod normal {
     use super::*;
     use serde_json::{Value, json};
-    use sha2::{Digest, Sha256};
     use std::fmt::Write;
 
     impl Fixture {
@@ -260,16 +262,10 @@ mod normal {
 
         fn edit(&self, row: &mut Value, change: impl FnOnce(&mut Value)) {
             let id = row["run_id"].as_str().unwrap();
-            let file = self.0.join(format!("raw/workers/{id}.json"));
-            let mut data = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            let file = self.0.join(format!("raw/workers/{id}.json.zst"));
+            let mut data = serde_json::from_slice(&support::read(&file)).unwrap();
             change(&mut data);
-            let bytes = serde_json::to_vec(&data).unwrap();
-            let mut digest = String::new();
-            for byte in Sha256::digest(&bytes) {
-                write!(digest, "{byte:02x}").unwrap();
-            }
-            row["details_sha256"] = json!(digest);
-            fs::write(file, bytes).unwrap();
+            support::save_details(file, &data, row);
         }
     }
 

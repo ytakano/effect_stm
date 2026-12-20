@@ -46,6 +46,34 @@ fn hash(value: &impl serde::Serialize) -> Result<String> {
     Ok(digest(serde_json::to_vec(value)?))
 }
 
+// Keep one corrupt file from contributing its full contents to the
+// retained exclusions. Stop formatting at the byte limit, including
+// when a Debug implementation is iterating over untrusted strings/maps.
+fn bounded_message(args: std::fmt::Arguments<'_>) -> String {
+    use std::fmt::{self, Write};
+    const LIMIT: usize = 1024;
+    struct Message(String);
+    impl Write for Message {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let remaining = LIMIT - self.0.len();
+            if text.len() <= remaining {
+                self.0.push_str(text);
+                return Ok(());
+            }
+            self.0
+                .push_str(&text[..text.floor_char_boundary(remaining)]);
+            Err(fmt::Error)
+        }
+    }
+    let mut message = Message(String::new());
+    if message.write_fmt(args).is_err() {
+        let end = message.0.floor_char_boundary(LIMIT - 3);
+        message.0.truncate(end);
+        message.0.push_str("...");
+    }
+    message.0
+}
+
 fn prepare(args: &[String], plan_only: bool) -> Result<()> {
     let mut options = BTreeMap::new();
     let (pairs, leftover) = args.as_chunks::<2>();
@@ -133,22 +161,18 @@ fn run(out: &Path, manifest: &Manifest) -> Result<()> {
     let mut failures = 0;
     for group in cfg.groups() {
         let file = out.join(group.file());
-        let bytes = serde_json::to_vec(&group.generate(cfg.requests_per_worker))?;
-        let input_hash = digest(&bytes);
+        let archive = details::save(&file, &group.generate(cfg.requests_per_worker))?;
         ensure!(
             manifest
                 .schedule
                 .inputs
                 .get(&group.file().display().to_string())
-                == Some(&input_hash),
+                == Some(&archive),
             "input differs from plan"
         );
-        fs::write(&file, &bytes)?;
-        let saved = fs::read(file)?;
-        ensure!(bytes == saved, "input changed during replay");
-        drop(bytes);
-        let input: Input = serde_json::from_slice(&saved)?;
-        drop(saved);
+        let (input, input_hash): (Input, _) =
+            details::load(&file, &archive.compression, archive.compression.bytes)?;
+        ensure!(input_hash == archive.sha256, "input changed during replay");
         for limit in group.limits(cfg) {
             let policy = stm::Policy::max_attempts(limit)
                 .expect("validated limit")
@@ -173,9 +197,13 @@ fn run(out: &Path, manifest: &Manifest) -> Result<()> {
                 let measure = || (trial.backend.measure)(&trial, policy);
                 let warm = measure()?;
                 if let Err(error) = trial.check(&warm) {
-                    details::save(
-                        &out.join(format!("{}-warmup-error.json", trial.id())),
+                    let archive = details::save(
+                        &out.join(format!("{}-warmup-error.json.zst", trial.id())),
                         &warm,
+                    )?;
+                    fs::write(
+                        out.join(format!("{}-warmup-error.json", trial.id())),
+                        serde_json::to_vec(&archive)?,
                     )?;
                     return Err(error.context("warmup failed"));
                 }
@@ -186,8 +214,9 @@ fn run(out: &Path, manifest: &Manifest) -> Result<()> {
                     eprintln!("{}: {error}", trial.id());
                     failures += 1;
                 }
-                let hash = details::save(&out.join(format!("workers/{}.json", trial.id())), &data)?;
-                let row = trial.row(&data, result.is_ok(), hash);
+                let archive =
+                    details::save(&out.join(format!("workers/{}.json.zst", trial.id())), &data)?;
+                let row = trial.row(&data, result.is_ok(), archive);
                 let mut line = serde_json::to_vec(&row)?;
                 line.push(b'\n');
                 rows.write_all(&line)?;
@@ -292,7 +321,10 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
                             .with_context(|| format!("bad run on line {}", actual.len() + 1));
                     }
                 };
-                (id, Err(error))
+                (
+                    id,
+                    Err(anyhow::Error::msg(bounded_message(format_args!("{error}")))),
+                )
             }
         };
         actual.push(id.clone());
@@ -305,10 +337,10 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
     let mut regenerated = Schedule::new();
     for group in cfg.groups() {
         let input = group.generate(cfg.requests_per_worker);
-        let expected = serde_json::to_vec(&input)?;
-        let input_ok = fs::read(out.join(group.file())).is_ok_and(|v| v == expected);
-        let input_hash = regenerated.append(cfg, group, &input, &expected)?;
-        drop(expected);
+        let archive = regenerated.append(cfg, group, &input)?;
+        let input_check = details::check_input(&out.join(group.file()), &archive);
+        let input_hash = archive.sha256;
+        let detail_limit = details::worker_limit(m.mode, group.workers, cfg.requests_per_worker)?;
         for limit in group.limits(cfg) {
             let mut batch = vec![];
             let mut reasons = vec![];
@@ -342,9 +374,14 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
                 let mut check = || -> Result<summary::Sample> {
                     let row = matches.pop().unwrap().context("bad run")?;
                     trial.check_row(&row)?;
-                    ensure!(input_ok, "missing or inconsistent input");
-                    let (data, details_sha256) =
-                        details::load(&out.join(format!("workers/{run_id}.json")))?;
+                    if let Err(error) = &input_check {
+                        bail!("missing or inconsistent input: {error:#}");
+                    }
+                    let (data, details_sha256) = details::load(
+                        &out.join(format!("workers/{run_id}.json.zst")),
+                        &row.details_compression,
+                        detail_limit,
+                    )?;
                     trial.check_details(&row, &data, details_sha256)?;
                     // Keep validating excluded groups, but avoid sorting
                     // latency samples once no result can be published.
@@ -354,7 +391,7 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
                 };
                 match check() {
                     Ok(sample) => batch.push(sample),
-                    Err(error) => reasons.push(format!("{id} {error:#}")),
+                    Err(error) => reasons.push(bounded_message(format_args!("{id} {error:#}"))),
                 }
             }
             if reasons.is_empty() {

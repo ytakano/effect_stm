@@ -53,8 +53,8 @@ done
   P=7 なら処理率と遅延は標準各1,440行・拡張各1,152行、診断は標準720行・拡張576行になる。各負荷・並列度について seed 1〜6 に設定上の方式順の辞書式6順列を割り当て、上限1、8 の順に実行する。
   seed 7〜12 では同じ順列で上限8、1 の順に実行する。
 - `config.toml` の SHA-256、解決済み `config`、`mode`、対象 ELF の SHA-256 とビルド条件を `manifest.json` に保存する。
-  `schedule.rows` は全実行 ID の順序付き配列、`schedule.inputs` は生成・検査済みの入力ファイル名から SHA-256 への対応。
-  予定表作成時は入力を1組ずつ破棄する。`schedule.estimated_bytes` は入力の実バイト数に固定1 MiB、1行256 KiB、
+  `schedule.rows` は全実行 ID の順序付き配列、`schedule.inputs` は生成・検査済みの入力ファイル名から[圧縮前後の記録](#保存形式と再生)への対応。
+  予定表作成時は入力を1組ずつ生成・圧縮し、ファイル本体は保存しない。`schedule.estimated_bytes` は圧縮後の入力の実バイト数に固定1 MiB、1行256 KiB、
   各要求に処理率256・遅延384・診断512バイトを足した保存量の目安。G05 証跡とファイルシステムの管理領域は別に確保し、実行前に空き容量と比較する。
 - `verify-plan` は同じバイナリで保存済みの設定から入力と実行予定を再生成する。実行時は `run --plan DIR --out NEW` で再検査し、
   CPU 配置と環境も確認する。周波数の標本は取り直す。本測定設定は予定表を経由する。通常ビルドは `throughput` と `latency`、診断ビルドは `diagnostic` 専用とする。
@@ -485,6 +485,33 @@ diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/i
 
 ## 保存形式と再生
 
+形式5では、計測ホストで入力とワーカー詳細をそれぞれ Zstandard レベル3の単一フレームに保存する。
+ビルドには C コンパイラも必要。実行時には `zstd` コマンドは不要。
+入力はウォームアップ前に保存・再生する。ワーカー詳細は計時終了後に圧縮を完了し、
+対応する測定行を書き終えてから次のウォームアップに進む。非圧縮の JSON ファイルは作らない。
+
+| ファイル | 圧縮前の SHA-256 | 圧縮の記録 |
+|---|---|---|
+| `inputs/<workload>-<workers>-<seed>.json.zst` | `manifest.json` の `schedule.inputs[相対パス].sha256` と各行の `input_hash` | `schedule.inputs[相対パス].compression` |
+| `workers/<run_id>.json.zst` | `runs.jsonl` の `details_sha256` | 同じ行の `details_compression` |
+
+圧縮の記録は共通で、`codec = "zstd"`、`level = 3`、圧縮前のバイト数 `bytes`、圧縮後のバイト数
+`compressed_bytes` と `compressed_sha256` を持つ。検査・集計は1ファイルずつ、
+前後のバイト数と両ハッシュ、JSON とフレームの末尾まで照合する。切断、末尾の空白、連結フレームも拒否する。
+入出力には 128 KiB のバッファを使い、展開窓の上限は 2 MiB とする。
+入力の展開上限は設定から再生成した正確な長さ。詳細は検証済みの予定ワーカー数を P、全ワーカーの予定要求数を Q とし、
+ヘッダー・最終セル用 256 KiB、ワーカーごとの配置・計数用 8 KiB × P、要求配列用 B × Q バイトの和を上限とする。
+B は処理率128、遅延256、診断1,024バイト。圧縮後は圧縮前の2倍＋128 KiB を上限とする。
+いずれも破損検出用で、ディスクの使用見込みとは別に扱う。
+
+同じ記録を保存前と展開後で比較する回帰試験は以下で実行できる。標準と拡張の両方で
+処理率1,000要求、遅延・診断100要求を使い、全要求、最終セル、検査結果、集計3表を照合する。
+
+```sh
+cargo +stable test --locked -p stm-bench --bin stm-bench details::tests
+cargo +stable test --locked -p stm-bench --bin stm-bench --features diagnostic details::tests
+```
+
 - 元設定を `config.toml` に保存し、解決した設定、生成条件、CPU と
   `[K, program_hash, READ_BOUND, WRITE_BOUND]` を `manifest.json` に保存する。`mixed` には
   `read8:<16桁の小文字16進数>;transfer:<同形式>` の SHA-256 を使う。
@@ -494,9 +521,9 @@ diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/i
   更新専用の `WriteLock`、`ClockReservation`、`Validation` は同じ負荷の `transfer` に限る。
   1ワーカーでは競合は許容しない。上限・seed で変化しない規則は共通とする。
   `verify-plan`、`run --plan`、`verify`、`summarize` は設定から許容一覧を再生成し、不一致なら処理を中止する。
-- `inputs/` は初期配列、ワーカー番号順の要求列を含む空白なしの UTF-8 JSON。
+- `inputs/` の圧縮前の内容は初期配列、ワーカー番号順の要求列を含む空白なしの UTF-8 JSON。
   要求は `Read8` の添字列、`Increment` の添字、`Transfer` の送金元・先・額、`BitFlip` の添字・ビット番号を持つ。
-  ファイル全体の SHA-256 を入力ハッシュとする。手法と試行上限をまたいで
+  圧縮前の JSON 全体の SHA-256 を入力ハッシュとする。手法と試行上限をまたいで
   同じ列を再生し、検証時に生成し直したバイト列と照合する。
   `mixed` は各10件中1件を組内送金にするため10の倍数を指定する。
   `Sum8` は連続8セルの[先頭番号](#array-sum8-単独の短縮試験)を持つ。
@@ -509,7 +536,7 @@ diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/i
   別ストアで全入力をウォームアップ後、新しいストアとスレッドで計測する。
   開始ゲート解放から最後の処理終了までを計り、結果と成功ビットは各ワーカーの
   確保済み領域に記録する。処理率の計測では要求別の時計読取、履歴、診断カウンタを加えない。
-- `runs.jsonl` は1反復1行。`workers/<run_id>.json` にはワーカー別の戻り値、
+- `runs.jsonl` は1反復1行。`workers/<run_id>.json.zst` にはワーカー別の戻り値、
   試行数、競合数、成功ビット列（下位ビットから順）、終了理由別件数と
   連続上限到達長、最終セル、配置、経過時間を保存する。
   `operations`、`terminal`、`attempts`、`conflicts`、`nonfinal_conflicts` は同じ配列添字が同じ要求を指す。
@@ -522,19 +549,20 @@ diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/i
 - `verify` は入力・方式・条件ごとに必要な全行を照合する。欠落・重複した ID は該当組の失敗として別に数え、
   残りの ID について JSONL の物理的な行順を `schedule.rows` と比較する。順序が異なる位置の組を除外する。
   詳細の識別情報を期待値と比較し、
-  ファイル全体のバイト列から求めた SHA-256 を各行の `details_sha256` と照合する。
+  展開した JSON 全体のバイト列から求めた SHA-256 を各行の `details_sha256` と照合する。
   `started.txt` はウォームアップ直前に実行 ID を1行追記する。中断時は末尾 ID を予定表・測定行と突き合わせる。
-  通常の実行エラーでは `failure.txt`、ウォームアップの照合失敗では `<run_id>-warmup-error.json` も確認する。
+  通常の実行エラーでは `failure.txt`、ウォームアップの照合失敗では `<run_id>-warmup-error.json.zst` と圧縮記録 `<run_id>-warmup-error.json` も確認する。
   短縮設定に独自のタイムアウトはない。外部中断で書き込めなかった行は欠落、
   `status` が `timeout` の行は異常終了として扱う。
   `started.txt` の開始 ID に対しても欠落・重複・残りの順序を検査する。
-  ワーカー詳細の読み書きと SHA-256 計算は 128 KiB のバッファを通して行う。ファイル末尾の空白もハッシュに含む。
 - 各ワーカー、全体と操作別の要求数 Q、試行数 A、成功数 C、競合数 F、上限到達数 L、非競合失敗数 E を再計算する。
   条件未成立 B、想定外終了 X とし、`E = B + X`、`Q = C + L + E`、`A = C + F + E`、
   `Q ≤ A ≤ Q × max_attempts` を確認する。標準5負荷では B と X はともに0。失敗は `other_errors` に理由別に保存する。
   上限到達の最後の競合も F に含める。各操作の合計を全体と照合し、方式ごとの成否や試行数の違いは許す。
 - `verify` は異常があれば非ゼロで終了する。`summarize` は同じ検査を行い、異常があった負荷・ワーカー数・試行上限・seed の
   組を全方式分まとめて除外する。除外があっても集計できれば終了コードは0。除外された各組と理由は `report.md` の Exclusions に残る。
+  破損したデータによる報告の肥大化を防ぐため、方式ごとの検査エラーは UTF-8 で最大1,024バイトとし、省略箇所を `...` で示す。
+  対象の負荷・ワーカー数・試行上限・seed は別に記載する。
   `started.txt` と `runs.jsonl` の一方だけが欠けた場合は、その実績を0件として検査する。
   `verify` は失敗し、`summarize` は全組を除外して条件と理由を残す。
   両方ともない予定表、実績ファイルの読み取りエラー、設定・予定表の破損、予定外の ID、組を特定できない行では両コマンドとも失敗する。
@@ -574,8 +602,8 @@ diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/i
 
 ### 再集計と異常の調査
 
-許容終了理由を保存する manifest と測定行は標準・拡張とも `schema_version = 4`。
-旧形式（版1〜3）の再検査・再集計にも測定時の `$audit/stm-bench` を使う。診断は `$diag/stm-bench` を使う。
+許容終了理由を保存する manifest と測定行は標準・拡張とも `schema_version = 5`。
+旧形式（版1〜4）の再検査・再集計にも測定時の `$audit/stm-bench` を使う。診断は `$diag/stm-bench` を使う。
 版番号を書き換えず、保存したバイナリで `verify DIR` を実行する。集計列と対応オプションは当時の版に従う。
 `summarize DIR` は DIR の集計3ファイルを更新する。新しい保存先を指定すると元の表も保持できる。
 
@@ -592,8 +620,20 @@ done
 ```
 
 異常時には元の出力先を保存し、`verify` のエラーと `summarize DIR --out NEW` の除外理由を確認する。
-`manifest.json` の `schedule.rows`、`started.txt`、`runs.jsonl` を照合し、該当 ID の `workers/<run_id>.json` と
-`inputs/<workload>-<workers>-<seed>.json` の SHA-256 や操作順、終了理由を調べる。
+`manifest.json` の `schedule.rows`、`started.txt`、`runs.jsonl` を照合し、該当 ID の `workers/<run_id>.json.zst` と
+`inputs/<workload>-<workers>-<seed>.json.zst` の SHA-256 や操作順、終了理由を調べる。
+形式5の `smoke` で検査済みのファイルを個別に照合する例を示す。Bash と `zstd` コマンドを使う。
+各ファイルで最初の出力が圧縮後、次の出力が圧縮前の SHA-256 になる。
+
+```bash
+set -euo pipefail
+for path in "$out/inputs/read8-1-11.json.zst" "$out/workers/read8-1-11-1-global-try.json.zst"
+do
+  sha256sum "$path"
+  zstd -dc "$path" | sha256sum
+done
+```
+
 集計書込みの中断で `*.tmp` が残った場合も新しい集計先を使う。再測定時は原因を修正し、新しい出力先で組全体を取り直す。
 同じ入力を再生しても並行時の競合順序は変わり得る。ビルド変更前後の行を混ぜない。
 既知データの照合は `cargo +stable test --locked -p stm-bench --test aggregation` と同じコマンドに `--features diagnostic` を付けたもので実行する。

@@ -609,19 +609,22 @@ CPU型番、物理コア数、メモリ構成は機種決定後に記録する�
 
 ### 7.4 保存形式と検査
 
-標準・拡張共通の形式4では、モード別に[要求別の操作・終了理由、途中と最後の競合、中断時の記録](../bench/README.md#保存形式と再生)を保存する。実験ごとに元設定と解決済みの `manifest.json`、入力列とハッシュ、1反復1行の `runs.jsonl`、ワーカー別の要求結果と最終状態、対ごとの `paired.csv`、集計した `summary.csv`、実験条件付きの `report.md` を保存する。遅延測定では分位点を再計算できるナノ秒値と度数、診断では計数値と単位を残す。3方式の本測定で行に必要な項目を示す。
+標準・拡張共通の形式5では、モード別に[要求別の操作・終了理由、途中と最後の競合、中断時の記録](../bench/README.md#保存形式と再生)を保存する。実験ごとに元設定と解決済みの `manifest.json`、入力列とハッシュ、1反復1行の `runs.jsonl`、ワーカー別の要求結果と最終状態、対ごとの `paired.csv`、集計した `summary.csv`、実験条件付きの `report.md` を保存する。遅延測定では分位点を再計算できるナノ秒値と度数、診断では計数値と単位を残す。3方式の本測定で行に必要な項目を示す。
 
 ```text
 schema_version, run_id, environment_id, backend, backend_config, mode,
 execution, generator_id, build_id, program_hash, budget_mode, instruction_budget,
 workload, input_hash, seed, run_order, workers, read_cap,
 write_cap, max_attempts, elapsed_ns, requests, attempts, commits,
-conflicts, retry_limit, other_errors, invariant_ok, status, details_sha256
+conflicts, retry_limit, other_errors, invariant_ok, status, details_sha256, details_compression
 ```
 
 `program_hash` は命令仕様の版と正規化TIRから計算する。ソース上の位置やバックエンド名は除く。`mixed`、`ring`、`list8` は構成取引の識別子とハッシュを固定順に連結して計算する。`generator_id` は生成器のリビジョンと設定、`build_id` はビルド条件と計測バイナリを識別する。各取引の静的上限、予算、期待する終了理由、バイナリのハッシュ、G05の判定と証跡の場所を記録する。
 `manifest.json` の `expected_terminals` に、方式・負荷・ワーカー数・操作ごとの許容終了理由をワーカー詳細と同じ表現で列挙する。
 1ワーカーでは競合を除き、混在負荷の読取では更新専用の競合を除く。予定表と結果の再検査時に設定から一覧を再生成して照合する。
+形式5の入力と詳細はファイルごとに Zstandard レベル3で圧縮する。`input_hash` と `details_sha256` は圧縮前の JSON バイト列を対象とし、
+`schedule.inputs[相対パス].compression` と `details_compression` に方式・レベル、前後のバイト数と圧縮後の SHA-256 を記録する。
+再生と再集計では[形式5の展開上限](../bench/README.md#保存形式と再生)を適用し、両ハッシュ、長さと単一フレームの終端を照合する。
 生成コードの比較専用データには本体の種別とソースのハッシュを追加し、対の識別には共通の取引仕様と入力を使う。
 
 1. ワーカー別の要求順、操作種別、戻り値、最終終了理由、試行・競合数から各行を再計算する。`other_errors` は理由別件数のマップで、合計を `E` とする。操作別集計の和、遅延の標本数、詳細ファイルのハッシュを検査する。
@@ -1031,7 +1034,7 @@ backoff = "none"
 [smoke-extended.toml](../bench/smoke-extended.toml) で拡張4負荷をまとめ、処理率は各ワーカー1,000要求、
 [縮小した遅延・診断](../bench/README.md#遅延と診断の短縮試験)では100要求とする。各モード96行、除外0組で `paired.csv` はヘッダー以外240行になる。
 
-形式4では測定時の実行ファイルで `verify DIR`、`summarize DIR --out NEW` を実行する。旧形式1〜3も[測定時のバイナリで再検査](../bench/README.md#再集計と異常の調査)する。
+形式5では測定時の実行ファイルで `verify DIR`、`summarize DIR --out NEW` を実行する。旧形式1〜4も[測定時のバイナリで再検査](../bench/README.md#再集計と異常の調査)する。
 
 **M6 の設定と実装状況**　標準5負荷の [full.toml](../bench/full.toml) と拡張4負荷の [full-extended.toml](../bench/full-extended.toml) は `plan --config CONFIG --mode MODE --control-cpu CPU --worker-cpus LIST --out DIR` と `verify-plan DIR` で確認する。
 [事前検査と再生](../bench/README.md#実行予定表と明示配置)では元設定、解決したモード・並列度・配置、全入力の SHA-256 と実行 ID の予定順を保存する。

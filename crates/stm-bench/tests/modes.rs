@@ -1,8 +1,9 @@
 //! Round-trip both instrumented modes through the actual CLI.
 #![cfg(target_os = "linux")]
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+mod support;
 use std::{fs, path::PathBuf, process::Command};
+use support::save_details;
 
 const BIN: &str = env!("CARGO_BIN_EXE_stm-bench");
 const DIAG: bool = cfg!(feature = "diagnostic");
@@ -17,19 +18,6 @@ fn invoke(dir: &std::path::Path, args: &[&str], success: bool) -> String {
     assert_eq!(output.status.success(), success, "{args:?}: {errors}");
     assert!(!errors.contains("panicked"), "{errors}");
     errors
-}
-
-fn save_details(path: PathBuf, raw: &Value, row: &mut Value) {
-    let bytes = serde_json::to_vec(raw).unwrap();
-    row["details_sha256"] = {
-        use std::fmt::Write;
-        let mut sha = String::new();
-        for byte in Sha256::digest(&bytes) {
-            write!(sha, "{byte:02x}").unwrap();
-        }
-        json!(sha)
-    };
-    fs::write(path, bytes).unwrap();
 }
 
 #[test]
@@ -141,8 +129,8 @@ fn modes_use_separate_binaries_and_save_checked_worker_observations() {
     for (index, row) in records.iter_mut().enumerate() {
         assert_eq!(row["mode"], mode);
         let id = row["run_id"].as_str().unwrap();
-        let path = out.join(format!("workers/{id}.json"));
-        let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let path = out.join(format!("workers/{id}.json.zst"));
+        let mut raw: Value = serde_json::from_slice(&support::read(&path)).unwrap();
         let w = &mut raw["workers"][0];
         assert_eq!(w["terminal"], json!(vec!["Committed"; 10]));
         assert_eq!(
@@ -288,8 +276,12 @@ fn norec_validation_and_final_attempt_are_independently_checked_after_rehashing(
         .lines()
         .map(|s| serde_json::from_str::<Value>(s).unwrap())
         .collect::<Vec<_>>();
-    let detail =
-        |row: &Value| out.join(format!("workers/{}.json", row["run_id"].as_str().unwrap()));
+    let detail = |row: &Value| {
+        out.join(format!(
+            "workers/{}.json.zst",
+            row["run_id"].as_str().unwrap()
+        ))
+    };
     let save_rows = |records: &[Value]| {
         fs::write(
             &rows,
@@ -306,7 +298,7 @@ fn norec_validation_and_final_attempt_are_independently_checked_after_rehashing(
     // 2, invalidating worker 0's update. Worker 0 next increments to 3.
     for row in &mut records {
         let path = detail(row);
-        let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut raw: Value = serde_json::from_slice(&support::read(&path)).unwrap();
         let limit = row["max_attempts"].as_u64().unwrap();
         raw["final_cells"][0] = json!(3);
         row["attempts"] = json!(limit + 3);
@@ -365,7 +357,7 @@ fn norec_validation_and_final_attempt_are_independently_checked_after_rehashing(
     invoke(&dir, &["verify", "out"], true);
     for row in &mut records {
         let path = detail(row);
-        let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut raw: Value = serde_json::from_slice(&support::read(&path)).unwrap();
         raw["workers"][0]["diagnostic"]["native_by_operation"]["increment"]["validations"] =
             json!(0);
         save_details(path, &raw, row);
@@ -379,7 +371,7 @@ fn norec_validation_and_final_attempt_are_independently_checked_after_rehashing(
     );
     for row in &mut records {
         let path = detail(row);
-        let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut raw: Value = serde_json::from_slice(&support::read(&path)).unwrap();
         let d = &mut raw["workers"][0]["diagnostic"];
         d["native_by_operation"]["increment"]["validations"] = json!(1);
         d["requests"][0]["final_read_slots"] = json!(0);
@@ -427,8 +419,11 @@ fn parallel_increment_rejects_an_extra_scan_even_with_a_matching_hash() {
     let mut changed = String::new();
     for line in fs::read_to_string(&rows).unwrap().lines() {
         let mut row: Value = serde_json::from_str(line).unwrap();
-        let path = out.join(format!("workers/{}.json", row["run_id"].as_str().unwrap()));
-        let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let path = out.join(format!(
+            "workers/{}.json.zst",
+            row["run_id"].as_str().unwrap()
+        ));
+        let mut raw: Value = serde_json::from_slice(&support::read(&path)).unwrap();
         let worker = raw["workers"]
             .as_array_mut()
             .unwrap()
@@ -466,10 +461,10 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
     run_extension("bit-flip", |dir, mode, _| {
         let out = dir.join(mode);
         let read = |file: &str| -> Value {
-            serde_json::from_slice(&fs::read(out.join(file)).unwrap()).unwrap()
+            serde_json::from_slice(&support::read(out.join(file))).unwrap()
         };
         let m = read("manifest.json");
-        assert_eq!(m["schema_version"], 4);
+        assert_eq!(m["schema_version"], 5);
         let rules = m["expected_terminals"].as_array().unwrap();
         assert_eq!(rules.len(), 6);
         for rule in rules {
@@ -489,7 +484,7 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
             json!([7, "00efcc869fe2039b", 1, 1])
         );
         assert_eq!(m["schedule"]["inputs"].as_object().unwrap().len(), 4);
-        let input = read("inputs/bit-flip-2-11.json");
+        let input = read("inputs/bit-flip-2-11.json.zst");
         assert_eq!(input["initial"], json!(vec![0; 1024]));
         for (id, bits) in [[29, 1, 13, 16, 4, 14, 4], [15, 4, 25, 6, 21, 3, 22]]
             .into_iter()
@@ -519,13 +514,16 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
             let mut row: Value = serde_json::from_str(line).unwrap();
             assert_eq!(row["workload"], "bit-flip");
             assert_eq!(row["mode"], mode);
-            assert_eq!(row["schema_version"], 4);
+            assert_eq!(row["schema_version"], 5);
             assert_eq!(row["read_cap"], 17);
             assert_eq!(row["program_hash"], "00efcc869fe2039b");
-            let path = format!("inputs/bit-flip-{}-{}.json", row["workers"], row["seed"]);
-            assert_eq!(row["input_hash"], m["schedule"]["inputs"][path]);
+            let path = format!(
+                "inputs/bit-flip-{}-{}.json.zst",
+                row["workers"], row["seed"]
+            );
+            assert_eq!(row["input_hash"], m["schedule"]["inputs"][path]["sha256"]);
             let id = row["run_id"].as_str().unwrap();
-            let file = format!("workers/{id}.json");
+            let file = format!("workers/{id}.json.zst");
             let mut raw = read(&file);
             let workers = raw["workers"].as_array_mut().unwrap();
             for worker in workers.iter() {
@@ -621,7 +619,7 @@ fn mixed_terminal_rules_are_operation_specific_and_rechecked_before_replay() {
         true,
     );
     let path = dir.join("plan/manifest.json");
-    let bytes = fs::read(&path).unwrap();
+    let bytes = support::read(&path);
     let mut m: Value = serde_json::from_slice(&bytes).unwrap();
     let rules = m["expected_terminals"].as_array_mut().unwrap();
     assert_eq!(rules.len(), 12);
@@ -667,8 +665,8 @@ fn mixed_terminal_rules_are_operation_specific_and_rechecked_before_replay() {
     fs::write(path, bytes).unwrap();
     invoke(&dir, &run, true);
     let path = dir.join("out/manifest.json");
-    let mut result: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(result["schema_version"], 4);
+    let mut result: Value = serde_json::from_slice(&support::read(&path)).unwrap();
+    assert_eq!(result["schema_version"], 5);
     result["expected_terminals"][0]["allowed"] = json!(["Committed", {"Failed":"WouldBlock"}]);
     fs::write(path, result.to_string()).unwrap();
     for cmd in ["verify", "summarize"] {
@@ -724,10 +722,10 @@ fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
     run_extension("ring", |dir, mode, count| {
         let out = dir.join(mode);
         let read = |name: &str| -> Value {
-            serde_json::from_slice(&fs::read(out.join(name)).unwrap()).unwrap()
+            serde_json::from_slice(&support::read(out.join(name))).unwrap()
         };
         let m = read("manifest.json");
-        assert_eq!(m["schema_version"], 4);
+        assert_eq!(m["schema_version"], 5);
         assert_eq!(
             m["build"]["transactions"]["enqueue"],
             json!([16, "ea9049c49b91149f", 2, 2])
@@ -757,7 +755,7 @@ fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
             }
             assert_eq!(rule["allowed"], Value::Array(expected));
         }
-        let input = read("inputs/ring-2-11.json");
+        let input = read("inputs/ring-2-11.json.zst");
         let mut initial = vec![0; 1024];
         for (index, value) in initial[..128].iter_mut().enumerate() {
             *value = index + 1;
@@ -803,7 +801,7 @@ fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
                 "87662bd56bbe49073fa920a3f4121f609616154c7abd672b97cf09f5ec8525a4"
             );
             let id = row["run_id"].as_str().unwrap();
-            let file = format!("workers/{id}.json");
+            let file = format!("workers/{id}.json.zst");
             let mut raw = read(&file);
             let worker = &mut raw["workers"][0];
             if DIAG && row["workers"] == 1 {
@@ -885,7 +883,7 @@ fn array_sum8_replays_bases_and_rejects_corruption_across_whole_groups() {
     run_extension("array-sum8", |dir, mode, count| {
         let out = dir.join(mode);
         let read = |name: &str| -> Value {
-            serde_json::from_slice(&fs::read(out.join(name)).unwrap()).unwrap()
+            serde_json::from_slice(&support::read(out.join(name))).unwrap()
         };
         let m = read("manifest.json");
         assert_eq!(
@@ -904,7 +902,7 @@ fn array_sum8_replays_bases_and_rejects_corruption_across_whole_groups() {
             };
             assert_eq!(rule["allowed"], allowed);
         }
-        let input = read("inputs/array-sum8-2-11.json");
+        let input = read("inputs/array-sum8-2-11.json.zst");
         let initial = json!((0..1024).collect::<Vec<_>>());
         assert_eq!(input["initial"], initial);
         for (worker, bases) in [
@@ -938,11 +936,14 @@ fn array_sum8_replays_bases_and_rejects_corruption_across_whole_groups() {
             assert_eq!(row["program_hash"], "3136f17839b289eb");
             assert_eq!(row["read_cap"], 17);
             assert_eq!(row["read_commits"], row["commits"]);
-            let path = format!("inputs/array-sum8-{}-{}.json", row["workers"], row["seed"]);
-            assert_eq!(row["input_hash"], m["schedule"]["inputs"][&path]);
+            let path = format!(
+                "inputs/array-sum8-{}-{}.json.zst",
+                row["workers"], row["seed"]
+            );
+            assert_eq!(row["input_hash"], m["schedule"]["inputs"][&path]["sha256"]);
             let input = read(&path);
             let id = row["run_id"].as_str().unwrap();
-            let file = format!("workers/{id}.json");
+            let file = format!("workers/{id}.json.zst");
             let mut raw = read(&file);
             assert_eq!(raw["final_cells"], initial);
             let global = row["backend"] == "global-try";
@@ -986,7 +987,7 @@ fn array_sum8_replays_bases_and_rejects_corruption_across_whole_groups() {
                 "array-sum8-1-11-8-tl2-bounded" => raw["final_cells"][1023] = json!(0),
                 "array-sum8-1-29-1-norec-bounded" => worker["operations"][0] = json!("read8"),
                 "array-sum8-1-29-8-global-try" => {
-                    raw = read("workers/array-sum8-1-11-8-global-try.json")
+                    raw = read("workers/array-sum8-1-11-8-global-try.json.zst")
                 }
                 "array-sum8-2-11-1-norec-bounded" if DIAG => {
                     worker["diagnostic"]["native_by_operation"]["sum8"]["validations"] = json!(1);
@@ -1085,8 +1086,8 @@ fn array_sum8_global_lock_can_starve_one_worker_but_not_both() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let file = out.join("workers/array-sum8-2-11-1-global-try.json");
-    let mut data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let file = out.join("workers/array-sum8-2-11-1-global-try.json.zst");
+    let mut data: Value = serde_json::from_slice(&support::read(&file)).unwrap();
     // Preserve one actual successful request first, then replace it too.
     let winner = usize::from(data["workers"][0]["commits"] == 0);
     for (id, failed) in [(1 - winner, 1), (winner, 2)] {
@@ -1151,7 +1152,7 @@ fn list8_replays_blocks_checks_separate_search_depths_and_rejects_rehashed_corru
     run_extension("list8", |dir, mode, count| {
         let out = dir.join(mode);
         let read = |name: &str| -> Value {
-            serde_json::from_slice(&fs::read(out.join(name)).unwrap()).unwrap()
+            serde_json::from_slice(&support::read(out.join(name))).unwrap()
         };
         let m = read("manifest.json");
         let programs = &m["build"]["transactions"];
@@ -1181,7 +1182,7 @@ fn list8_replays_blocks_checks_separate_search_depths_and_rejects_rehashed_corru
             allowed.extend(reasons.iter().map(|r| json!({"RetryLimit":r})));
             assert_eq!(rule["allowed"], json!(allowed));
         }
-        let input = read("inputs/list8-2-11.json");
+        let input = read("inputs/list8-2-11.json.zst");
         let mut initial = vec![0; 1024];
         initial[..17].copy_from_slice(&[1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 0]);
         assert_eq!(input["initial"], json!(initial));
@@ -1258,10 +1259,10 @@ fn list8_replays_blocks_checks_separate_search_depths_and_rejects_rehashed_corru
                 row["program_hash"],
                 "79d0f05f4b14392b7d85e18300e70d887dc8709539be4d1dec75aecafad5aa8c"
             );
-            let path = format!("inputs/list8-{}-{}.json", row["workers"], row["seed"]);
-            assert_eq!(row["input_hash"], m["schedule"]["inputs"][&path]);
+            let path = format!("inputs/list8-{}-{}.json.zst", row["workers"], row["seed"]);
+            assert_eq!(row["input_hash"], m["schedule"]["inputs"][&path]["sha256"]);
             let id = row["run_id"].as_str().unwrap();
-            let file = format!("workers/{id}.json");
+            let file = format!("workers/{id}.json.zst");
             let mut raw = read(&file);
             let mut expected = initial.clone();
             let mut reads = 0;

@@ -352,7 +352,7 @@ pub struct Group {
 impl Group {
     pub fn file(self) -> PathBuf {
         format!(
-            "inputs/{}-{}-{}.json",
+            "inputs/{}-{}-{}.json.zst",
             self.workload.name(),
             self.workers,
             self.seed

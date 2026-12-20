@@ -167,22 +167,24 @@ fn ring_real_aot_full_and_empty_verify_and_summarize() -> Result<()> {
         input: &input,
         input_hash: &input_hash,
     };
-    let file = root.join(format!("workers/{}.json", trial.id()));
-    let (mut data, _) = details::load(&file)?;
-    exercise(&input, &mut data)?;
-    trial.check(&data)?;
-    let bytes = serde_json::to_vec(&data)?;
     let log = root.join("runs.jsonl");
     let mut rows = fs::read_to_string(&log)?
         .lines()
         .map(serde_json::from_str::<Run>)
         .collect::<Result<Vec<_>, _>>()?;
-    rows[0] = trial.row(&data, true, crate::digest(&bytes));
+    let file = root.join(format!("workers/{}.json.zst", trial.id()));
+    let (mut data, _) = details::load(
+        &file,
+        &rows[0].details_compression,
+        details::worker_limit(mode, 2, 800)?,
+    )?;
+    exercise(&input, &mut data)?;
+    trial.check(&data)?;
+    rows[0] = trial.row(&data, true, details::write(fs::File::create(file)?, &data)?);
     assert_eq!(
         rows[0].other_errors,
         BTreeMap::from([("WouldBlock".into(), 2)])
     );
-    fs::write(file, bytes)?;
     fs::write(
         log,
         rows.iter()

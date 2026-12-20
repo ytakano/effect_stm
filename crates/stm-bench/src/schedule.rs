@@ -1,6 +1,6 @@
 //! Preflight and replay use the same group boundaries as actual measurements.
 use crate::{
-    digest,
+    details::{self, Archive},
     input::{
         BALANCE, Config, Group, HEAD, Input, Mode, N, Operation, RING_INITIAL, STRIDE, TAIL,
         Workload,
@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
     pub rows: Vec<String>,
-    pub inputs: BTreeMap<String, String>,
+    pub inputs: BTreeMap<String, Archive>,
     pub estimated_bytes: u64,
 }
 
@@ -31,25 +31,19 @@ impl Schedule {
         let mut plan = Self::new();
         for group in cfg.groups() {
             let input = group.generate(cfg.requests_per_worker);
-            plan.append(cfg, group, &input, &serde_json::to_vec(&input)?)?;
+            plan.append(cfg, group, &input)?;
         }
         Ok(plan)
     }
 
     // Reuse the input generated for run verification. Do not keep its
     // bytes or decoded streams beyond this group.
-    pub fn append(
-        &mut self,
-        cfg: &Config,
-        group: Group,
-        input: &Input,
-        bytes: &[u8],
-    ) -> Result<String> {
+    pub fn append(&mut self, cfg: &Config, group: Group, input: &Input) -> Result<Archive> {
         validate_input(group, input, cfg.requests_per_worker)?;
-        let input_hash = digest(bytes);
-        self.estimated_bytes += bytes.len() as u64;
+        let archive = details::write(std::io::sink(), input)?;
+        self.estimated_bytes += archive.compression.compressed_bytes;
         self.inputs
-            .insert(group.file().display().to_string(), input_hash.clone());
+            .insert(group.file().display().to_string(), archive.clone());
         let request_bytes = match cfg.modes[0] {
             Mode::Throughput => 256,
             Mode::Latency => 384,
@@ -62,7 +56,7 @@ impl Schedule {
                     (1 << 18) + request_bytes * (group.workers * cfg.requests_per_worker) as u64;
             }
         }
-        Ok(input_hash)
+        Ok(archive)
     }
 
     // Missing or repeated IDs have their own failures. Compare the two
