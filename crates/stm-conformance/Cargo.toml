@@ -17,7 +17,7 @@ stm-spi.workspace = true
 stm-host.workspace = true
 stm-backends = { workspace = true, features = ["all-backends", "test-hooks"] }
 # Request every tested specialization even if another crate selects just one.
-stm-workloads = { workspace = true, features = ["free-list", "bitmap", "hierarchical-bitmap", "worker-free-list"] }
+stm-workloads = { workspace = true, features = ["free-list", "indexed", "bitmap", "hierarchical-bitmap", "worker-free-list"] }
 stm-reference.workspace = true
 stm-compiler.workspace = true
 stm-ir.workspace = true

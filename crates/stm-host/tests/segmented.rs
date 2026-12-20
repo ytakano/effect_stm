@@ -365,3 +365,47 @@ fn writeback_never_reenters_the_table_and_unlocks_before_releasing_it() {
     assert_eq!(Mv::into_values(store), [30]);
     assert_eq!(cells.map(Mv::into_value), [10, 20]);
 }
+
+#[test]
+fn policy_storage_and_exact_segment_budgets() {
+    use stm::{Bitmap, FreeList, HierarchicalBitmap, Indexed, Policy, WorkerFreeList};
+    use stm_host::{ManagementBounds, PoolStore, SizedManager};
+
+    // Use the public manager without unit-test probes or an assumed ABI.
+    macro_rules! measure {
+        ($kind:ty, $n:literal, $width:literal) => {{
+            type Db = PoolStore<Tl2, $n, 2, 17, 1, u32, $kind>;
+            const NEED: ManagementBounds = Db::growth_bounds().unwrap();
+            type Manager = SizedManager<Tl2, { NEED.reads }, { NEED.writes }>;
+            let policy = Policy::max_attempts(1)
+                .unwrap()
+                .with_instruction_budget(NEED.instructions);
+            Manager::new(policy).unwrap();
+            type Cell = <Tl2 as SegmentedBackend>::Cell;
+            let fixed = size_of::<Db>() + 2 * size_of::<Vec<Cell>>();
+            let per_segment = $width * size_of::<Cell>();
+            for count in 0..=2 {
+                let budget = (fixed + count * per_segment) as u64;
+                assert_eq!(Db::budget_for(count), Some(budget));
+                assert_eq!(
+                    Db::try_new([0; $n], count, budget - 1).err(),
+                    Some(InitError::Budget)
+                );
+                let db = Db::try_new([0; $n], count, budget).unwrap();
+                let (_, published) = db.into_values().unwrap();
+                assert_eq!(published.count(), count * $width);
+            }
+            println!(
+                "{} fixed {fixed}, segment {per_segment}, total {}, manager {}, {NEED:?}",
+                stringify!($kind),
+                fixed + 2 * per_segment,
+                size_of::<Manager>()
+            );
+        }};
+    }
+    measure!(FreeList, 13, 51);
+    measure!(WorkerFreeList<3>, 15, 51);
+    measure!(Indexed, 13, 68);
+    measure!(Bitmap, 13, 52);
+    measure!(HierarchicalBitmap, 13, 53);
+}

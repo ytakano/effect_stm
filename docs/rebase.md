@@ -20,11 +20,15 @@ RB5 時点の区画版 TL2・NOrec に加え、DCTL・DCOTL・2PLSF・Multiverse
 | DCTL・DCOTL | O(1 + N) | 対応 | 時計を1、各セルの版と書き手を0に戻す。共有 ID 発行器と割当済み ID を保つ |
 | Global Lock | 対象外 | 区画版あり、保守対象外 | 版管理語なし |
 
-区画版は `FreeList` の `stm_host::PoolStore` が固定部と全公開区画を一括保守する。
+区画版では全5種類の空き管理で `stm_host::PoolStore` が固定部と全公開区画を一括保守する。
+`FreeList` と `WorkerFreeList<J>` は先頭番号の範囲と所属、全先頭の空判定と空き数の一致を調べる。
+`Indexed`、`Bitmap`、`HierarchicalBitmap` では未使用の共通先頭語が0のままか確認する。
+管理用の配列やビットを含む区画の幅と予算、保留中の権利を照合し、空き情報をそのまま保つ。
 固定部 N₀ セル、最大 S 区画、公開 K 区画、予約 Q 件（0か1）、1区画 M セルなら、
 TL2・DCTL・DCOTL・2PLSF・Multiverse は準備済み区画の検査も含め O(1 + N₀ + (K + Q)M)。
 2PLSF の通知32枠、Multiverse の登録8枠とセルごとの旧版2枠は固定数である。
-NOrec は区画表の検査込みで O(1 + K)。準備済みの実体は初期状態を確認し、公開まで保持する。
+NOrec は区画表の検査込みで O(1 + K)、`WorkerFreeList<J>` では O(1 + K + J)。
+準備済みの実体は方式ごとのメタデータの初期状態を確認し、公開まで保持する。
 共有領域は固定長が O(1 + N)、区画版が O(N₀ + S + (K + Q)M)。
 保留欄は O(1) で、未公開の実体も予約予算内に保つ。
 [所有者のサイズと予算](../crates/stm-host/README.md#型付きリストのメモリ費用)を構成ごとに再確認する。

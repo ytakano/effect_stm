@@ -1,28 +1,37 @@
 //! Bind shape-specific segmented transactions to an external owner.
-use super::{argument, body, bounds, rust_type};
+use super::{Module, argument, body, bounds, distinct, policy_type, rust_type};
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{format_ident, quote};
 use stm_ir::{Argument, Type, VerifiedProgram};
 
 pub(super) fn transaction(
     program: &VerifiedProgram,
     pool: Argument,
+    index: usize,
+    variants: &[Module],
     runtime: &TokenStream,
 ) -> TokenStream {
-    let Argument::SegmentedPool(s, l, d, record) = pool else {
-        unreachable!()
-    };
-    let s = s as usize;
-    let ty = rust_type(program, record.map_or(Type::U32, Type::Struct));
-    let shape = quote!(#runtime::SegmentedPool<#s,#l,#d,#runtime::FreeList,#ty>);
-    let owner = quote!(#runtime::PoolOwner<Pool=#shape>);
+    let owner = quote!(#runtime::PoolOwner);
+    let mut checks = TokenStream::new();
+    let mut check_pool = TokenStream::new();
     let mut fields = TokenStream::new();
     let mut params = TokenStream::new();
     let mut bindings = TokenStream::new();
     for (i, kind) in program.arguments().iter().enumerate() {
         let arg = argument(i);
         let kind = match kind {
-            Argument::SegmentedPool(..) => shape.clone(),
+            Argument::SegmentedPool(..) => {
+                let worker = format_ident!("_worker{i}");
+                params.extend(quote!(#arg:#runtime::segmented::Handle<'s,O,O::Pool>,));
+                fields.extend(quote!(#arg: primitive::usize, #worker: primitive::usize,));
+                check_pool.extend(quote! {
+                    let (#arg,#worker)=#arg.bind_worker(db)?;
+                    let layout = <O::Pool as selected::Shape>::LAYOUT.ok_or(Error::OutOfBounds)?;
+                    #arg.checked_add(layout.minimum_words()).ok_or(Error::OutOfBounds)?;
+                });
+                bindings.extend(quote!(#arg,#worker,));
+                continue;
+            }
             Argument::Cell => quote!(#runtime::segmented::Cell),
             Argument::Array(n) => quote!(#runtime::segmented::Array<#n>),
             Argument::Arena(n, d) => quote!(#runtime::segmented::Arena<#n,#d>),
@@ -37,13 +46,12 @@ pub(super) fn transaction(
         };
         params.extend(quote!(#arg:#runtime::segmented::Handle<'s,O,#kind>,));
         fields.extend(quote!(#arg:primitive::usize,));
-        bindings.extend(quote!(#arg:#arg.bind(db)?,));
+        checks.extend(quote!(let #arg=#arg.bind(db)?;));
+        bindings.extend(quote!(#arg,));
     }
     let constants = bounds(program);
-    let k = program.longest_path() as u32;
-    let result = rust_type(program, program.result_type());
-    let body = body(program);
-    let cx = quote!(super::Context<O::Backend, {R}, {W}>);
+    let implementations =
+        distinct(program, index, variants).map(|p| specialization(p, pool, runtime));
     let bind_lint =
         (program.arguments().len() >= 7).then(|| quote!(#[allow(clippy::too_many_arguments)]));
     quote! {
@@ -51,19 +59,57 @@ pub(super) fn transaction(
         use #runtime::__core::option::Option;
         #constants
         pub struct Bounds<M>(#runtime::__core::marker::PhantomData<M>);
-        impl Bounds<#runtime::FreeList> { #constants }
-        pub struct Call<'s,O:#owner> {
+        mod selected {
+            pub trait Shape: #runtime::segmented::PoolShape {
+                const LAYOUT: #runtime::__core::option::Option<#runtime::segmented::Layout>;
+            }
+        }
+        pub struct Call<'s,O:#owner,P=<O as #owner>::Pool> {
+            _shape: #runtime::__core::marker::PhantomData<P>,
             db: &'s O,
-            _owner: primitive::usize,
             #fields
         }
 
         #bind_lint
-        pub fn bind<'s,O:#owner>(db:&'s O,#params) -> Result<Call<'s,O>,Error> {
-            Ok(Call { db, _owner:db.owner_id(), #bindings })
+        pub fn bind<'s,O:#owner>(db:&'s O,#params) -> Result<Call<'s,O>,Error> where O::Pool: selected::Shape {
+            #checks
+            #check_pool
+            Ok(Call { db, _shape:#runtime::__core::marker::PhantomData, #bindings })
         }
 
-        impl<O:#owner> Call<'_,O> {
+        #(#implementations)*
+    }
+}
+
+fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStream) -> TokenStream {
+    let policy = policy_type(program, runtime);
+    let constants = bounds(program);
+    let Argument::SegmentedPool(s, l, d, record) = pool else {
+        unreachable!()
+    };
+    let s = s as usize;
+    let ty = rust_type(program, record.map_or(Type::U32, Type::Struct));
+    let shape = quote!(#runtime::SegmentedPool<#s,#l,#d,#policy,#ty>);
+    let owner = quote!(#runtime::PoolOwner<Pool=#shape>);
+    let k = program.longest_path() as u32;
+    let result = rust_type(program, program.result_type());
+    let body = body(program);
+    let cx = quote!(super::Context<O::Backend, {R}, {W}>);
+    let cells = pool.pool_layout(program.values()).unwrap().cells as usize;
+    let base = argument(
+        program
+            .arguments()
+            .iter()
+            .position(|a| a.is_segmented())
+            .unwrap(),
+    );
+    quote! {
+        impl selected::Shape for #shape {
+            const LAYOUT: Option<#runtime::segmented::Layout> =
+                #runtime::segmented::Layout::new(<#policy as #runtime::SegmentedPolicy>::POLICY,#s,#l,#d,#cells);
+        }
+        impl Bounds<#policy> { #constants }
+        impl<O:#owner> Call<'_,O,#shape> {
             pub fn run<const R:primitive::usize,const W:primitive::usize>(
                 self,cx:&mut #cx,policy:Policy,
             ) -> SegmentedReport<#result> {
@@ -77,6 +123,7 @@ pub(super) fn transaction(
             fn run_inner<const METERED:primitive::bool,const R:primitive::usize,const W:primitive::usize>(
                 self,cx:&mut #cx,policy:Policy,
             ) -> SegmentedReport<#result> {
+                let _owner = self.db.owner_id();
                 let mut state = policy.start();
                 loop {
                     let mut terminal = Option::None;
@@ -86,7 +133,7 @@ pub(super) fn transaction(
                             terminal = Option::Some(SegmentedError::Poisoned);
                             Err(Fault::WouldBlock)
                         }
-                        Ok(mut tx) => match self.body::<{METERED}>(&mut tx,&mut state,&mut terminal) {
+                        Ok(mut tx) => match self.body::<{METERED}>(&mut tx,&mut state,&mut terminal,_owner) {
                             Ok(value) => Attempt::commit(tx).map(|()| value),
                             Err(fault) => {
                                 Attempt::abort(tx);
@@ -103,8 +150,10 @@ pub(super) fn transaction(
 
             #[inline]
             fn body<const METERED:primitive::bool>(
-                &self, _tx:&mut impl Attempt, state:&mut AttemptState, _terminal:&mut Option<SegmentedError>
+                &self, _tx:&mut impl Attempt, state:&mut AttemptState, _terminal:&mut Option<SegmentedError>, _owner:primitive::usize
             ) -> Result<#result,Fault> {
+                let _layout = <#shape as selected::Shape>::LAYOUT.ok_or(Fault::OutOfBounds)?;
+                let _prefix = self.#base.checked_add(_layout.header_words()).ok_or(Fault::OutOfBounds)?;
                 let mut _initial_free = Option::<primitive::u32>::None;
                 #body
             }

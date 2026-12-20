@@ -206,9 +206,10 @@ pub(super) fn counted<const R: usize, const W: usize, const S: usize, T: Evaluat
     )
 }
 
-pub(super) fn segmented<const S: usize>(
+pub(super) fn segmented<const R: usize, const W: usize, const S: usize>(
     program: &VerifiedProgram,
     inputs: &[Input],
+    worker: usize,
     case: &super::Case<S, impl std::fmt::Debug>,
 ) -> (
     Vec<History>,
@@ -218,18 +219,19 @@ pub(super) fn segmented<const S: usize>(
 ) {
     let mut model = Model {
         cells: case.initial,
-        read_cap: 32,
-        write_cap: 32,
+        read_cap: R,
+        write_cap: W,
         script: &case.script,
         steps: Vec::new(),
         attempts: Vec::new(),
     };
-    let outcome = stm_reference::run_segmented(
+    let outcome = stm_reference::run_segmented_for_worker(
         program,
         inputs,
         &mut model,
         case.limit.try_into().unwrap(),
         case.budget,
+        worker,
     )
     .unwrap();
     (model.attempts, outcome, model.cells, model.steps)

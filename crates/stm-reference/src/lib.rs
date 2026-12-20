@@ -174,7 +174,7 @@ pub fn run_typed(
     if let Some(i) = program.arguments().iter().position(|a| a.is_segmented()) {
         return Err(InputError::Type(i));
     }
-    checked_request(program, inputs, store, limit, budget, &mut None)
+    checked_request(program, inputs, store, limit, budget, &mut None, 0)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -199,6 +199,18 @@ pub fn run_segmented(
     limit: NonZeroU32,
     budget: u32,
 ) -> Result<SegmentedOutcome, InputError> {
+    run_segmented_for_worker(program, inputs, store, limit, budget, 0)
+}
+
+/// As in `run_segmented`, with the full worker number from the bound handle.
+pub fn run_segmented_for_worker(
+    program: &VerifiedProgram,
+    inputs: &[Input],
+    store: &mut impl Store,
+    limit: NonZeroU32,
+    budget: u32,
+    worker: usize,
+) -> Result<SegmentedOutcome, InputError> {
     let i = program
         .arguments()
         .iter()
@@ -207,11 +219,15 @@ pub fn run_segmented(
     let Some(Input::SegmentedPool { base, owner }) = inputs.get(i) else {
         return Err(InputError::Type(i));
     };
-    let shape = program.arguments()[i]
-        .pool_layout(program.values())
-        .unwrap();
-    let capacity =
-        13 + u128::from(shape.len) * (1 + u128::from(shape.links) + u128::from(shape.cells));
+    let Argument::SegmentedPool(s, l, links, id) = program.arguments()[i] else {
+        unreachable!()
+    };
+    let cells = id.map_or(1, |id| {
+        word_count(&program.values().definitions.structure(id).unwrap().fields)
+    });
+    let geometry = pool::Segments::new(l, s * l, program.pool_policy());
+    let stride = 1 + u128::from(links) + cells as u128;
+    let capacity = geometry.header + u128::from(s) * (u128::from(l) * stride + geometry.padding);
     if *base as u128 + capacity > usize::MAX as u128 {
         return Err(InputError::Type(i));
     }
@@ -233,7 +249,7 @@ pub fn run_segmented(
         result,
         attempts,
         conflicts,
-    } = checked_request(program, inputs, store, limit, budget, &mut shortage)?;
+    } = checked_request(program, inputs, store, limit, budget, &mut shortage, worker)?;
     let result = result.map_err(|fault| match shortage {
         Some(required) => SegmentedFailure::PoolExhausted {
             owner: *owner,
@@ -255,6 +271,7 @@ fn checked_request(
     limit: NonZeroU32,
     budget: u32,
     shortage: &mut Option<u32>,
+    segmented_worker: usize,
 ) -> Result<Outcome<Output>, InputError> {
     if inputs.len() != program.arguments().len() {
         return Err(InputError::Arity);
@@ -319,16 +336,15 @@ fn checked_request(
 
     let mut conflicts = 0;
     for attempts in 1..=limit.get() {
-        let result =
-            store.begin().and_then(
-                |()| match evaluate(program, inputs, store, budget, shortage) {
-                    Ok(value) => store.commit().map(|()| value),
-                    Err(fault) => {
-                        store.abort(fault);
-                        Err(fault)
-                    }
-                },
-            );
+        let result = store.begin().and_then(|()| {
+            match evaluate(program, inputs, store, budget, shortage, segmented_worker) {
+                Ok(value) => store.commit().map(|()| value),
+                Err(fault) => {
+                    store.abort(fault);
+                    Err(fault)
+                }
+            }
+        });
         if matches!(result, Err(Fault::Conflict(_))) {
             conflicts += 1;
             if attempts < limit.get() {
@@ -499,6 +515,7 @@ fn evaluate(
     store: &mut impl Store,
     mut budget: u32,
     shortage: &mut Option<u32>,
+    segmented_worker: usize,
 ) -> Result<Output, Fault> {
     let mut initial_free = None;
     let slot = |i: usize| match inputs[i] {
@@ -587,7 +604,7 @@ fn evaluate(
             let i = block.argument;
             let (base, worker) = match inputs[i] {
                 Input::Pool { base, worker } => (base, worker),
-                Input::SegmentedPool { base, .. } => (base, 0),
+                Input::SegmentedPool { base, .. } => (base, segmented_worker),
                 _ => unreachable!(),
             };
             // Derive the physical layout from the declaration, independently

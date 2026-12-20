@@ -71,7 +71,10 @@ ID の再発行は #7 の範囲に含めない。
 ## 3. 区画追加の中断と再開
 
 [SegmentedPool の予約・公開・取消し](segmented_pool.md#3-予約から公開取消しまで) に合わせ、
-`FreeList` の区画版では RB2 の TL2・NOrec、I9 の DCTL・DCOTL・2PLSF・Multiverse が保守に対応する。
+区画版では RB2 の TL2・NOrec、I9 の DCTL・DCOTL・2PLSF・Multiverse が保守に対応する。
+I10A で [5種類の空き管理](../crates/stm-host/README.md#区画の配置と管理領域の決め方)に広げた。
+`WorkerFreeList<J>` の先頭は所属と範囲を照合する。`Indexed` の空き番号の並びと各段のビットも
+区画内の共有値として保持し、公開数、空き数、世代と同様に変更しない。
 Global Lock は区画の追加に対応し、版を持たない。固定部だけを個別に保守できる API は公開しない。
 
 **保留中の予約**　ストアと区画表を持つアプリ側の所有者が、保留中の処理を最大1件保持する。

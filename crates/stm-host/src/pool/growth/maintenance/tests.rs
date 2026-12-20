@@ -558,7 +558,7 @@ fn inconsistent<B: SegmentFixture>() {
     rejected(&mut db, RebaseError::Mismatch);
     prepared(&mut db).push(missing);
     // Model a provisional segment that was never reclaimed.
-    let extra = Db::<B>::allocate(6, 1, 4).unwrap();
+    let extra = Db::<B>::allocate(6, 1, Some(4)).unwrap();
     db.store.table.get_mut().unwrap().segments.push(extra);
     rejected(&mut db, RebaseError::Mismatch);
     db.store.table.get_mut().unwrap().segments.pop();

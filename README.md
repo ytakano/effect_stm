@@ -9,7 +9,9 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 
 [区画を追加できる `SegmentedPool`](crates/stm-host/README.md#区画版の-dsl) も全7方式で使えます。
 ホストが取引外で区画を確保し、固定部と公開済み区画を一つの試行で更新します。
-現在は追加専用の `FreeList`、32ビット版、`SeqCst` が対象です。
+空き管理には `FreeList`、`Indexed`、`Bitmap`、`WorkerFreeList`、`HierarchicalBitmap` を選べます。
+現在は追加専用の32ビット版、`SeqCst` が対象です。
+[管理領域の決め方](crates/stm-host/README.md#区画の配置と管理領域の決め方)、
 [型付きリストの例と履歴の再生](crates/stm-conformance/README.md#区画をまたぐ型付きリスト)、
 [方式別のメモリ費用](crates/stm-host/README.md#型付きリストのメモリ費用)、
 [版を持つ6方式の排他保守](docs/rebase.md)を参照してください。

@@ -501,3 +501,118 @@ fn every_requested_read_precedes_all_boolean_checks_and_reconstruction() {
         }
     }
 }
+
+fn allocate_segmented(s: u32, l: u32, policy: PoolPolicy) -> stm_ir::VerifiedProgram {
+    Program {
+        arguments: vec![Argument::SegmentedPool(s, l, 1, None)],
+        instructions: vec![Let(0, Alloc(0)), Return(Value::Constant(1))],
+    }
+    .verify_for(policy)
+    .unwrap()
+}
+
+#[test]
+fn segmented_capacity_includes_all_heads_and_even_unused_bands() {
+    use PoolPolicy::*;
+    for (policy, capacity) in [
+        (FreeList, 13 + 3 * 17 * 3),
+        (WorkerFreeList(7), 19 + 3 * 17 * 3),
+        (Indexed, 13 + 3 * 17 * 4),
+        (Bitmap, 13 + 3 * 52),
+        (HierarchicalBitmap, 13 + 3 * 53),
+    ] {
+        let p = allocate_segmented(3, 17, policy);
+        for overflow in [false, true] {
+            let base = usize::MAX - capacity + usize::from(overflow);
+            let mut store = Trace::default();
+            let result = stm_reference::run_segmented(
+                &p,
+                &[Input::SegmentedPool { base, owner: 1 }],
+                &mut store,
+                NonZeroU32::MIN,
+                0,
+            );
+            if overflow {
+                assert_eq!(result, Err(InputError::Type(0)));
+                assert_eq!(store.began, 0);
+            } else {
+                assert_eq!(
+                    result.unwrap().result,
+                    Err(stm_reference::SegmentedFailure::Fault(Fault::Budget))
+                );
+                assert_eq!(store.began, 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn segmented_search_stops_at_the_published_prefix() {
+    use PoolPolicy::*;
+    // The second leaf, child, index and partition head all point beyond n.
+    for (policy, slot, word, reads) in [
+        (Bitmap, 64, 0, vec![4, 3, 64]),
+        (Bitmap, 64, 1 << 17, vec![4, 3, 64]),
+        (HierarchicalBitmap, 65, 2, vec![4, 3, 65]),
+        (HierarchicalBitmap, 65, 0, vec![4, 3, 65]),
+        (Indexed, 64, 18, vec![4, 3, 64]),
+        (WorkerFreeList(3), 2, 19, vec![4, 3, 2]),
+    ] {
+        let p = allocate_segmented(3, 17, policy);
+        let mut store = Trace {
+            initial: vec![(4, 1), (3, 1), (slot, word)],
+            ..Trace::default()
+        };
+        let result = stm_reference::run_segmented(
+            &p,
+            &[Input::SegmentedPool { base: 0, owner: 42 }],
+            &mut store,
+            NonZeroU32::MIN,
+            256,
+        )
+        .unwrap();
+        assert_eq!(
+            result.result,
+            Err(stm_reference::SegmentedFailure::Fault(Fault::InvalidRef))
+        );
+        assert_eq!(store.reads, reads);
+        assert!(store.writes.is_empty());
+    }
+}
+
+#[test]
+fn full_worker_number_selects_a_partition_before_wrapping() {
+    let p = allocate_segmented(3, 1, PoolPolicy::WorkerFreeList(3));
+    for worker in [0, 1, 2, usize::MAX - 1, usize::MAX] {
+        let mut store = Trace {
+            initial: vec![
+                (4, 3),
+                (3, 2),
+                (2, 1),
+                (13, 0),
+                (14, 3),
+                (15, 0),
+                (17, 0),
+                (21, 0),
+                (23, 0),
+            ],
+            ..Trace::default()
+        };
+        let result = stm_reference::run_segmented_for_worker(
+            &p,
+            &[Input::SegmentedPool { base: 0, owner: 42 }],
+            &mut store,
+            NonZeroU32::MIN,
+            256,
+            worker,
+        )
+        .unwrap();
+        assert_eq!(result.result, Ok(Output::U32(1)));
+        let expected = match worker % 3 {
+            0 => vec![4, 3, 2, 15, 17],
+            1 => vec![4, 3, 13, 14, 21, 23],
+            _ => vec![4, 3, 14, 21, 23],
+        };
+        assert_eq!(store.reads, expected);
+    }
+}

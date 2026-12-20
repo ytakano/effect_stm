@@ -59,32 +59,64 @@ pub fn compile(tokens: TokenStream) -> Result<Module> {
     compile_for(tokens, PoolPolicy::FreeList)
 }
 
-/// Build the policy-specific program used for differential checks.
+const DEFAULT_FIXED: [Selection; 4] = [
+    Selection::Exact(PoolPolicy::FreeList),
+    Selection::Exact(PoolPolicy::Bitmap),
+    Selection::Exact(PoolPolicy::HierarchicalBitmap),
+    Selection::WorkerLists,
+];
+
+/// Build one policy-specific program, rejecting Indexed on any fixed pool.
+/// Use [`compile_variants`] to reconstruct a mixed macro with Indexed alone.
 pub fn compile_for(tokens: TokenStream, policy: impl Into<Selection>) -> Result<Module> {
-    compile_variants(tokens, &[policy.into()]).map(|(module, _)| module)
+    let policy = policy.into();
+    compile_module(tokens, policy, policy).map(|(module, _)| module)
 }
 
-/// Reconstruct the same selected programs as macro expansion. The first
-/// module uses the first policy for fixed pools. Additional modules follow
-/// the remaining policies in order and are omitted if no fixed pool needs
-/// specialization. Segmented transactions require FreeList in the selection
-/// and always use that policy, even in modules specialized for fixed Bitmap.
+/// Reconstruct the same selected programs as macro expansion. Fixed pools
+/// use selection order (excluding Indexed). Segmented pools place FreeList
+/// first for compatibility. A shorter selection repeats its first policy.
+/// With only Indexed selected, fixed pools retain the default four policies.
 pub fn compile_variants(
     tokens: TokenStream,
     policies: &[impl Copy + Into<Selection>],
 ) -> Result<(Module, Vec<Module>)> {
-    let Some((&first, others)) = policies.split_first() else {
-        return Err(Error::new(Span::call_site(), "expected a pool policy"));
-    };
-    let free_list = policies
+    let selected: Vec<_> = policies.iter().copied().map(Into::into).collect();
+    let fixed: Vec<_> = selected
         .iter()
-        .any(|&p| p.into() == Selection::Exact(PoolPolicy::FreeList));
-    let (module, uses_pools) = compile_module(tokens.clone(), first.into(), free_list)?;
+        .copied()
+        .filter(|p| *p != Selection::Exact(PoolPolicy::Indexed))
+        .collect();
+    compile_sets(
+        tokens,
+        if fixed.is_empty() {
+            &DEFAULT_FIXED
+        } else {
+            &fixed
+        },
+        &selected,
+    )
+}
+
+fn compile_sets(
+    tokens: TokenStream,
+    fixed: &[Selection],
+    dynamic: &[Selection],
+) -> Result<(Module, Vec<Module>)> {
+    if fixed.is_empty() || dynamic.is_empty() {
+        return Err(Error::new(Span::call_site(), "expected a pool policy"));
+    }
+    let mut dynamic = dynamic.to_vec();
+    dynamic.sort_by_key(|&p| p != Selection::Exact(PoolPolicy::FreeList));
+    let (module, (uses_fixed, uses_dynamic)) =
+        compile_module(tokens.clone(), fixed[0], dynamic[0])?;
+    let count = usize::from(uses_fixed) * fixed.len();
+    let count = count.max(usize::from(uses_dynamic) * dynamic.len());
     let mut variants = Vec::new();
-    if uses_pools {
-        for &policy in others {
-            variants.push(compile_module(tokens.clone(), policy.into(), free_list)?.0);
-        }
+    for i in 1..count {
+        let f = fixed.get(i).unwrap_or(&fixed[0]);
+        let d = dynamic.get(i).unwrap_or(&dynamic[0]);
+        variants.push(compile_module(tokens.clone(), *f, *d)?.0);
     }
     Ok((module, variants))
 }
@@ -93,8 +125,8 @@ pub fn compile_variants(
 fn compile_module(
     tokens: TokenStream,
     policy: Selection,
-    free_list_enabled: bool,
-) -> Result<(Module, bool)> {
+    dynamic_policy: Selection,
+) -> Result<(Module, (bool, bool))> {
     let mut stack = vec![tokens.clone().into_iter()];
     while let Some(iter) = stack.last_mut() {
         match iter.next() {
@@ -115,7 +147,7 @@ fn compile_module(
             }
         }
     }
-    (|input: ParseStream| parse_module(input, policy, free_list_enabled)).parse2(tokens)
+    (|input: ParseStream| parse_module(input, policy, dynamic_policy)).parse2(tokens)
 }
 
 fn scalar_type(name: &str) -> Option<Type> {
@@ -301,8 +333,8 @@ fn dependencies(tokens: TokenStream) -> Vec<Ident> {
 fn parse_module(
     input: ParseStream,
     mut policy: Selection,
-    free_list_enabled: bool,
-) -> Result<(Module, bool)> {
+    mut dynamic_policy: Selection,
+) -> Result<(Module, (bool, bool))> {
     if input.peek(Token![#]) {
         input.parse::<Token![#]>()?;
         let attr;
@@ -319,12 +351,14 @@ fn parse_module(
         if !args.is_empty() || !attr.is_empty() {
             return Err(Error::new(token.span(), "expected one worker list count"));
         }
-        match policy {
-            Selection::WorkerLists => policy = PoolPolicy::WorkerFreeList(s).into(),
-            Selection::Exact(PoolPolicy::WorkerFreeList(n)) if n != s => {
-                return Err(Error::new(token.span(), "conflicting worker list counts"));
+        for selected in [&mut policy, &mut dynamic_policy] {
+            match *selected {
+                Selection::WorkerLists => *selected = PoolPolicy::WorkerFreeList(s).into(),
+                Selection::Exact(PoolPolicy::WorkerFreeList(n)) if n != s => {
+                    return Err(Error::new(token.span(), "conflicting worker list counts"));
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     input.parse::<Token![pub]>()?;
@@ -433,7 +467,7 @@ fn parse_module(
             &indices,
             policy,
             declarations.clone(),
-            free_list_enabled,
+            dynamic_policy,
         )?;
         programs.insert(def.name.clone(), program);
         for &caller in &callers[i] {
@@ -458,7 +492,7 @@ fn parse_module(
                     &indices,
                     policy,
                     declarations.clone(),
-                    free_list_enabled,
+                    dynamic_policy,
                 )?
                 .program;
             Ok(Transaction {
@@ -471,11 +505,12 @@ fn parse_module(
         .values()
         .map(|p| &p.program)
         .chain(transactions.iter().map(|t| &t.program))
-        .any(|program| {
-            program
-                .arguments()
-                .iter()
-                .any(|arg| arg.is_pool() && !arg.is_segmented())
+        .flat_map(|program| program.arguments())
+        .fold((false, false), |(fixed, dynamic), arg| {
+            (
+                fixed || (arg.is_pool() && !arg.is_segmented()),
+                dynamic || arg.is_segmented(),
+            )
         });
     Ok((
         Module {
@@ -501,7 +536,7 @@ impl Definition {
         indices: &HashMap<Ident, usize>,
         policy: Selection,
         values: Values,
-        free_list_enabled: bool,
+        dynamic_policy: Selection,
     ) -> Result<Lowered> {
         let builder = Builder {
             helpers,
@@ -525,7 +560,7 @@ impl Definition {
             diverging_result: None,
         };
         (|input: ParseStream| {
-            builder.transaction(input, policy == Selection::WorkerLists, free_list_enabled)
+            builder.transaction(input, policy == Selection::WorkerLists, dynamic_policy)
         })
         .parse2(self.signature_and_body.clone())
     }
@@ -751,7 +786,7 @@ impl Builder<'_> {
         mut self,
         input: ParseStream,
         default_lists: bool,
-        free_list_enabled: bool,
+        dynamic_policy: Selection,
     ) -> Result<Lowered> {
         let args;
         parenthesized!(args in input);
@@ -771,23 +806,17 @@ impl Builder<'_> {
                 cells += 1;
                 if region {
                     args.parse::<Token![<]>()?;
-                    let segments = if dynamic {
-                        if self.policy != PoolPolicy::FreeList && !free_list_enabled {
-                            return Err(Error::new(ty.span(), "SegmentedPool requires FreeList"));
-                        }
-                        self.policy = PoolPolicy::FreeList;
-                        let count: Literal = args.parse()?;
-                        let s =
-                            integer(&count.to_string())
-                                .filter(|&s| s > 0)
-                                .ok_or_else(|| {
-                                    Error::new(count.span(), "expected positive segment count")
-                                })?;
-                        args.parse::<Token![,]>()?;
-                        Some(s)
-                    } else {
-                        None
-                    };
+                    let segments =
+                        if dynamic {
+                            let count: Literal = args.parse()?;
+                            let s = integer(&count.to_string()).filter(|&s| s > 0).ok_or_else(
+                                || Error::new(count.span(), "expected positive segment count"),
+                            )?;
+                            args.parse::<Token![,]>()?;
+                            Some(s)
+                        } else {
+                            None
+                        };
                     let token: Literal = args.parse()?;
                     let len = integer(&token.to_string())
                         .filter(|&n| n > 0 && (ty == "Arena" || n <= 0x7fff_ffff))
@@ -838,16 +867,30 @@ impl Builder<'_> {
                         ));
                     }
                     if let Some(s) = segments {
-                        s.checked_mul(len)
-                            .filter(|&n| n < (1 << 31))
-                            .ok_or_else(|| {
-                                Error::new(ty.span(), "segment capacity exceeds 31 bits")
-                            })?;
+                        let capacity =
+                            s.checked_mul(len)
+                                .filter(|&n| n < (1 << 31))
+                                .ok_or_else(|| {
+                                    Error::new(ty.span(), "segment capacity exceeds 31 bits")
+                                })?;
+                        self.policy = match dynamic_policy {
+                            Selection::Exact(p) => p,
+                            Selection::WorkerLists => PoolPolicy::WorkerFreeList(capacity.min(4)),
+                        };
+                        if !self.policy.valid_for(capacity) {
+                            return Err(Error::new(
+                                ty.span(),
+                                format!("expected 1..={capacity} lists for {:?}", self.policy),
+                            ));
+                        }
                         (
                             Argument::SegmentedPool(s, len, links, record),
                             Binding::Pool(i, links),
                         )
                     } else if ty == "Pool" {
+                        if self.policy == PoolPolicy::Indexed {
+                            return Err(Error::new(ty.span(), "Indexed requires SegmentedPool"));
+                        }
                         if default_lists && let PoolPolicy::WorkerFreeList(s) = self.policy {
                             self.policy = PoolPolicy::WorkerFreeList(s.min(len));
                         }

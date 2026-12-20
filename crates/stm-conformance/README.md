@@ -1031,9 +1031,79 @@ STM_REPLAY="$(grep '^samples-failure-worker-invalid ' target/stm-opacity/samples
     replay_tl2 -- --ignored --nocapture
 ```
 
+## 区画版の空き管理5方式
+
+[実ストアの比較](tests/segmented_matrix.rs) は7バックエンドそれぞれで
+FreeList、Indexed、Bitmap、HierarchicalBitmap、WorkerFreeList<4> を使う。
+[取引](tests/segmented_matrix/program.rs) は2語の構造体、リンク2本、1区画2ノード、
+最大3区画。固定部16語のうちヘッダの開始は WorkerFreeList が0、他方式が3。
+`db.pool_for_worker(worker)` で選んだワーカーを各要求に渡す。通常の作業領域と
+`SizedManager` はいずれも R=W=32、初回を含む試行上限は2。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test segmented_matrix -- --nocapture
+cargo +stable test --release --locked -p stm-conformance --test segmented_matrix -- --nocapture
+cargo +stable test --locked -p stm-conformance --test differential segmented::policies -- --nocapture --test-threads=1
+cargo +stable test --release --locked -p stm-conformance --test differential segmented::policies -- --nocapture --test-threads=1
+```
+
+- debug、release ともに全35組で seed 0〜99、各1,000要求、合計350万要求を照合する。
+  先頭17件で0区画からの不足、free に続く確保と不足、区画横断更新と途中中止、
+  区画上限、古い書込先、二重解放を実行する。その後は seed+1 から始める xorshift32 で
+  操作と入力を選ぶ。各列に別途、増設中の1件の返却、管理操作と検査用の読取りがある。
+  方式ごとに再生するには `--test segmented_matrix indexed` などを指定する。
+- [独立モデル](tests/segmented_matrix/model.rs) が使用中の順序、空き番号、世代、
+  値、解放後に残るリンクから最大52語を復元する。各要求と管理段階で実際の全セルを照合し、
+  root からの訪問順、世代と自己リンク、公開範囲直後のアクセス拒否も確認する。
+  公開済み数、予約、予約世代、実サイズに基づく使用・予約バイトと総予算を含める。
+  取引の終了理由、試行数と競合数を比較し、別の検査用読者による DCTL・DCOTL の
+  同じ時計値での読取競合は1回だけ再開を許す。
+- 各増設では同じ不足による二重予約の拒否、取消し後の再予約、準備後の表の借用競合、
+  同じ準備済み区画での公開を検査する。2区画目の準備後に既存ノードを返し、
+  Indexed の追加先が旧区画と新区画の両方になる場合も調べる。別の境界試験では
+  予約直前の再充足、別所有者、1バイト不足、未公開番号、世代上限、低予算と
+  読書きログ不足を検査する。短いログも中止後に同じ領域を再使用する。
+- 保守がある6方式では列中の5か所で停止して保守・再開する。各診断型でも
+  5管理方式の seed 0 を保守あり・なしで再生し、利用者の累積計数を照合する。
+  [ビット境界の取引](tests/segmented_matrix/words.rs) は Global Lock で
+  公開ノード数が1、31、32、33、1,024、1,025に達する増設と空きの消費・返却を実行する。
+  各段の部分語と余分な帯を含め、最後の1件だけが空いた状態を全語比較する。
+  分割リストには J=1、J=最大番号、J>区画長と `usize::MAX` 付近の入力がある。
+
+[差分試験](tests/differential/segmented/policies.rs) は方式別のプログラムハッシュと
+命令・ログ上限を照合し、検査用の連続配列上で生成コードと
+[参照実行](../stm-reference/README.md) を比較する。各予算0〜K+1と、開始・読書き・
+コミット各位置での競合を試行上限1と2で調べる。各試行の操作列、命令数とログ数の上限、
+終了理由、確定値を確認する。3段の親子を消去・復活させる例と、部分語の余分なビットや
+子の欠落も検査する。これらは逐次実行と決定的な競合の検査である。
+下記の有限探索の対象は引き続き FreeList で、全35組の並行履歴を網羅するものではない。
+
+### Bitmap の最終語とログ容量
+
+`last_bitmap_leaf_matches_all_budgets_and_log_limits` は1区画1ノードで1,025区画を公開し、
+1,025番だけが空いた状態から `words::take` を実行する。異なる読取先は公開数と空き数、
+葉33語、確保するノードの状態、root と旧 root の状態の計38語。書込先は葉、状態、値、
+リンク、空き数、root の6語で、リンクのクリアと設定を1語と数える。生成側と参照側に
+同じログ容量を渡して全予算と各競合位置を照合する。差分試験の4,113語の配列を複数保持する
+ため、このケースだけ検証ホストの専用スレッドに8 MiBのスタックを指定する。
+
+上記の `--nocapture` で出る `segmented_words` 行は33件と1,025件について静的上限、
+中止を含む観測最大、差、公開数、容量、競合注入位置数、無注入時の結果を記録する。
+1,025件の静的上限は命令・読取・書込の順に (104, 46, 7)。次の値は各容量の実測値である。
+
+| R/W | 無注入時の結果 | 観測最大 | 静的上限との差 |
+|---|---|---|---|
+| 64/16、38/6 | 成功 | (104, 38, 6) | (0, 8, 1) |
+| 37/6 | ReadFull | (88, 37, 5) | (16, 9, 2) |
+| 38/5 | WriteFull | (103, 38, 5) | (1, 8, 2) |
+
+実区画を使う `full_bitmap_scan_on_real_segments_requires_both_exact_log_capacities` でも、
+37/6 と38/5の失敗直後に全4,113語が不変であることを確認し、38/6の成功後に全語を比較する。
+この試験は単独実行で、検査用スナップショットは更新のない間に32語ずつ取得する。
+
 ## 区画をまたぐ型付きリスト
 
-[seglist](../stm-workloads/src/seglist.rs) は `stm-workloads/free-list` を明示したときに使える。
+[seglist](../stm-workloads/src/seglist.rs) は区画版の各方式で使用できる。以下の試験は FreeList を使う。
 アプリでは `PoolStore<B,13,2,1,1,seglist::Record>` を1区画で初期化し、
 `seglist::Context::<B,13,10>::new()` をワーカーごとに用意する。
 両フィールドに同じ `u32` を入れ、`seglist::push::bind(&db, db.pool(), x)` で先頭に加える。

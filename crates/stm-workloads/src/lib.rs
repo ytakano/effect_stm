@@ -73,10 +73,8 @@ mod sample_transactions;
 /// Use a separate store for each arena or pool shape.
 pub use sample_transactions::samples;
 
-#[cfg(feature = "free-list")]
 #[path = "seglist.rs"]
 mod seglist_transactions;
-#[cfg(feature = "free-list")]
 /// Two one-node segments. The sum operation checks that each record
 /// stores two copies of the same value before adding the two records.
 pub use seglist_transactions::seglist;
