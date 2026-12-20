@@ -1,0 +1,512 @@
+//! Deterministic attempt boundaries and owner-side accounting.
+use super::*;
+use GrowthError::*;
+use std::{sync::mpsc, time::Duration};
+const LIMIT: Duration = Duration::from_secs(5);
+use stm_backends::{GlobalLock, Norec, Tl2};
+use stm_spi::{Attempt, ConflictReason};
+
+type Db<B> = PoolStore<B, 13, 2, 2, 1>;
+
+#[derive(Default)]
+pub(super) struct Probe {
+    event: usize,
+    inject: Option<(usize, Fault, usize)>,
+    allocations: usize,
+    deny_allocation: bool,
+    pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+}
+
+impl Probe {
+    fn event(&mut self) -> Result<(), Fault> {
+        let index = self.event;
+        self.event += 1;
+        if let Some((target, fault, left)) = &mut self.inject
+            && *target == index
+            && *left > 0
+        {
+            *left -= 1;
+            return Err(*fault);
+        }
+        Ok(())
+    }
+    pub(super) fn begin(&mut self) -> Result<(), Fault> {
+        self.event = 0;
+        self.event()
+    }
+    pub(super) fn read(&mut self) -> Result<(), Fault> {
+        self.event()
+    }
+    pub(super) fn write(&mut self) -> Result<(), Fault> {
+        self.event()
+    }
+    pub(super) fn commit(&mut self) -> Result<(), Fault> {
+        if let Some((paused, resume)) = self.pause.take() {
+            paused.send(()).unwrap();
+            resume.recv_timeout(LIMIT).unwrap();
+        }
+        self.event()
+    }
+    pub(super) fn allocation_size(&mut self, width: usize) -> usize {
+        self.allocations += 1;
+        if std::mem::take(&mut self.deny_allocation) {
+            // Exercise the real try_reserve_exact error path.
+            usize::MAX
+        } else {
+            width
+        }
+    }
+}
+
+fn manager<B: SegmentedBackend>() -> Manager<B> {
+    Manager::new(Policy::max_attempts(2).unwrap().with_instruction_budget(29)).unwrap()
+}
+fn shortage(db: &impl PoolOwner) -> SegmentedError {
+    SegmentedError::PoolExhausted {
+        owner: db.owner_id(),
+        required: 3,
+    }
+}
+
+fn values<B: SegmentedBackend>(db: &Db<B>) -> Vec<u32> {
+    let len = db.store.table.try_write().unwrap().segments.len();
+    let mut cx = B::scratch::<25, 0>();
+    let mut tx = db.begin(&mut cx).unwrap();
+    let cells: Vec<_> = (0..13 + 6 * len).map(|i| tx.read(i).unwrap()).collect();
+    assert_eq!(cells[PUBLISHED] as usize, len);
+    assert_eq!(tx.read(cells.len()), Err(Fault::OutOfBounds));
+    tx.abort();
+    cells
+}
+
+fn reserve<'a, B: SegmentedBackend>(db: &'a Db<B>, cx: &mut Manager<B>) -> Reservation<'a, Db<B>> {
+    db.reserve(shortage(db), cx).result.unwrap().unwrap()
+}
+
+fn amount(state: &[u32], i: usize) -> u64 {
+    u64::from(state[i]) | u64::from(state[i + 1]) << 32
+}
+
+fn budget<B: SegmentedBackend>() -> u64 {
+    (size_of::<Db<B>>() + 2 * size_of::<Vec<B::Cell>>() + 12 * size_of::<B::Cell>()) as u64
+}
+
+fn published<B: SegmentedBackend>(db: &Db<B>, address: *const B::Cell) {
+    let state = values(db);
+    assert_eq!(&state[..7], &[0, 0, 3, 4, 2, 0, 1]);
+    assert_eq!(amount(&state, USED_BYTES), budget::<B>());
+    assert_eq!(amount(&state, RESERVED_BYTES), 0);
+    assert_eq!(&state[13..], &[0, 0, 2, 0, 0, 0, 0, 0, 4, 0, 0, 1]);
+    assert_eq!(
+        db.store.table.try_read().unwrap().segments[1].as_ptr(),
+        address
+    );
+}
+
+fn race<B: SegmentedBackend>(global: bool) {
+    // Stop the first worker after its last write and before commit.
+    // Global Lock excludes the second. Optimistic writers conflict at commit.
+    let db = Db::<B>::try_new([0; 13], 1, budget::<B>()).unwrap();
+    let err = shortage(&db);
+    let (paused, ready) = mpsc::channel();
+    let (resume, released) = mpsc::channel();
+    let mut first = manager::<B>();
+    first.probe.pause = Some((paused, released));
+    let mut other = manager::<B>();
+    let winner = std::thread::scope(|scope| {
+        let child = scope.spawn(|| db.reserve(err, &mut first));
+        ready.recv_timeout(LIMIT).unwrap();
+        let b = db.reserve(err, &mut other);
+        resume.send(()).unwrap();
+        let a = child.join().unwrap();
+        if global {
+            assert_eq!(
+                (b.attempts, b.conflicts, b.result.unwrap_err()),
+                (
+                    2,
+                    2,
+                    Stm(Error::RetryLimit {
+                        last: ConflictReason::Begin
+                    })
+                )
+            );
+            a.result.unwrap().unwrap()
+        } else {
+            assert_eq!(
+                (a.attempts, a.conflicts, a.result.unwrap_err()),
+                (2, 1, InProgress)
+            );
+            b.result.unwrap().unwrap()
+        }
+    });
+    let prepared = winner.prepare(&mut first).unwrap();
+    let ptr = prepared.cells.as_ptr();
+    let mut cx = B::scratch::<0, 0>();
+    let reader = db.begin(&mut cx).unwrap();
+    let busy = prepared.publish(&mut first);
+    assert_eq!((busy.attempts, busy.conflicts), (2, 2));
+    let failure = busy.result.unwrap_err();
+    assert_eq!(
+        failure.error,
+        Stm(Error::RetryLimit {
+            last: ConflictReason::Begin
+        })
+    );
+    assert_eq!(failure.prepared.cells.as_ptr(), ptr);
+    reader.abort();
+    let reserved = values(&db);
+    assert_eq!(reserved[RESERVED], 2);
+    assert_eq!(
+        amount(&reserved, RESERVED_BYTES),
+        6 * size_of::<B::Cell>() as u64
+    );
+    let success = failure.prepared.publish(&mut first);
+    assert_eq!((success.attempts, success.conflicts), (1, 0));
+    success.result.unwrap();
+    published(&db, ptr);
+    assert!(db.reserve(err, &mut other).result.unwrap().is_none());
+    assert_eq!(first.probe.allocations + other.probe.allocations, 1);
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Reserve,
+    Publish,
+    Cancel,
+}
+
+fn inject<B: SegmentedBackend>(phase: Phase, events: usize) {
+    for target in 0..events {
+        let reason = if target == 0 {
+            ConflictReason::Begin
+        } else if target == events - 1 {
+            ConflictReason::Validation
+        } else {
+            ConflictReason::Read
+        };
+        for (fault, count, expected) in [
+            (
+                Fault::Conflict(reason),
+                2,
+                Stm(Error::RetryLimit { last: reason }),
+            ),
+            (Fault::VersionExhausted, 1, Stm(Error::VersionExhausted)),
+        ] {
+            let db = Db::<B>::try_new([0; 13], 1, budget::<B>()).unwrap();
+            let mut cx = manager::<B>();
+            let failure = Some((target, fault, count));
+            let expected_counts = if count == 2 { (2, 2) } else { (1, 0) };
+            match phase {
+                Phase::Reserve => {
+                    let before = values(&db);
+                    cx.probe.inject = failure;
+                    let result = db.reserve(shortage(&db), &mut cx);
+                    assert_eq!(result.result.unwrap_err(), expected);
+                    assert_eq!((result.attempts, result.conflicts), expected_counts);
+                    assert_eq!(values(&db), before);
+                    assert_eq!(cx.probe.allocations, 0);
+                    reserve(&db, &mut cx).cancel(&mut cx).result.unwrap();
+                }
+                Phase::Publish => {
+                    let p = reserve(&db, &mut cx).prepare(&mut cx).unwrap();
+                    let ptr = p.cells.as_ptr();
+                    let before = values(&db);
+                    cx.probe.inject = failure;
+                    let result = p.publish(&mut cx);
+                    let error = result.result.unwrap_err();
+                    assert_eq!(error.error, expected);
+                    assert_eq!((result.attempts, result.conflicts), expected_counts);
+                    assert_eq!(values(&db), before);
+                    assert_eq!(error.prepared.cells.as_ptr(), ptr);
+                    cx.probe.inject = Some((target, Fault::Conflict(reason), 1));
+                    let res = error.prepared.publish(&mut cx);
+                    res.result.unwrap();
+                    assert_eq!((res.attempts, res.conflicts), (2, 1));
+                    assert_eq!(cx.probe.allocations, 1);
+                    published(&db, ptr);
+                }
+                Phase::Cancel => {
+                    let p = reserve(&db, &mut cx).prepare(&mut cx).unwrap();
+                    let before = values(&db);
+                    cx.probe.inject = failure;
+                    let result = p.cancel(&mut cx);
+                    assert_eq!(result.cause, CancelCause::Requested);
+                    let error = result.result.unwrap_err();
+                    assert_eq!(error.error, expected);
+                    assert_eq!((result.attempts, result.conflicts), expected_counts);
+                    assert_eq!(values(&db), before);
+                    assert_eq!(
+                        db.reserve(shortage(&db), &mut cx).result.unwrap_err(),
+                        InProgress
+                    );
+                    error.pending.resume(&mut cx).result.unwrap();
+                    let mut after = before;
+                    after[RESERVED] = 0;
+                    after[RESERVED_BYTES..RESERVED_BYTES + 2].fill(0);
+                    assert_eq!(values(&db), after);
+                    assert_eq!(cx.probe.allocations, 1);
+                }
+            }
+        }
+    }
+}
+
+fn failures<B: SegmentedBackend>() {
+    // begin, each read and write, then precommit.
+    inject::<B>(Phase::Reserve, 1 + 10 + 4 + 1);
+    inject::<B>(Phase::Publish, 1 + 11 + 9 + 1);
+    inject::<B>(Phase::Cancel, 1 + 5 + 3 + 1);
+}
+
+#[test]
+fn contenders_and_publication_retry() {
+    race::<GlobalLock>(true);
+    race::<Tl2>(false);
+    race::<Norec>(false);
+}
+
+#[test]
+fn failures_at_every_management_boundary() {
+    failures::<GlobalLock>();
+    failures::<Tl2>();
+    failures::<Norec>();
+}
+
+fn recovery<B: SegmentedBackend>() {
+    let db = Db::<B>::try_new([0; 13], 1, budget::<B>()).unwrap();
+    let mut cx = manager::<B>();
+    let original = values(&db);
+    let r = reserve(&db, &mut cx);
+    let stale = r.key;
+    let first = values(&db);
+    cx.probe.deny_allocation = true;
+    let exclusive = db.store.table.try_write().unwrap();
+    let failed = r.prepare(&mut cx).unwrap_err();
+    assert_eq!(failed.cause, CancelCause::Allocation);
+    assert_eq!((failed.attempts, failed.conflicts), (2, 2));
+    let failure = failed.result.unwrap_err();
+    assert_eq!(
+        failure.error,
+        Stm(Error::RetryLimit {
+            last: ConflictReason::Begin
+        })
+    );
+    drop(exclusive);
+    assert_eq!(values(&db), first);
+    assert_eq!(
+        db.reserve(shortage(&db), &mut cx).result.unwrap_err(),
+        InProgress
+    );
+    let done = failure.pending.resume(&mut cx);
+    assert_eq!(done.cause, CancelCause::Allocation);
+    done.result.unwrap();
+    let mut expected = original;
+    expected[EPOCH] = 1;
+    assert_eq!(values(&db), expected);
+
+    let r = reserve(&db, &mut cx);
+    assert_eq!(r.key.id, stale.id);
+    assert_eq!(r.key.epoch, stale.epoch + 1);
+    let mut prepared = r.prepare(&mut cx).unwrap();
+    let pending = values(&db);
+    let other = Db::<B>::try_new([0; 13], 1, u64::MAX).unwrap();
+    let current = prepared.reserved.key;
+    for key in [
+        stale,
+        Key {
+            owner: other.owner_id(),
+            ..current
+        },
+        Key { id: 0, ..current },
+    ] {
+        // Only internal tests can present an old or foreign key.
+        for action in [Operation::Cancel(key), Operation::Publish(key)] {
+            let outcome = db.execute(action, &mut cx, Some(&mut prepared.cells));
+            assert_eq!(outcome.result.unwrap_err(), Mismatch);
+            assert_eq!((outcome.attempts, outcome.conflicts), (1, 0));
+            assert_eq!(values(&db), pending);
+        }
+    }
+    let guard = db.store.table.try_write().unwrap();
+    let failure = prepared.publish(&mut cx).result.unwrap_err();
+    let cause = CancelCause::Publication(Stm(Error::RetryLimit {
+        last: ConflictReason::Begin,
+    }));
+    let abandoned = failure.prepared.cancel(&mut cx);
+    assert_eq!(abandoned.cause, cause);
+    let pending_cancel = abandoned.result.unwrap_err().pending;
+    drop(guard);
+    assert_eq!(values(&db), pending);
+    let done = pending_cancel.resume(&mut cx);
+    assert_eq!(done.cause, cause);
+    done.result.unwrap();
+    expected[EPOCH] = 2;
+    assert_eq!(values(&db), expected);
+    reserve(&db, &mut cx)
+        .prepare(&mut cx)
+        .unwrap()
+        .publish(&mut cx)
+        .result
+        .unwrap();
+    assert_eq!(cx.probe.allocations, 3);
+    let (header, cells) = db.into_values().unwrap();
+    assert_eq!(header[EPOCH], 3);
+    assert_eq!(amount(&header, USED_BYTES), budget::<B>());
+    assert_eq!(
+        cells.collect::<Vec<_>>(),
+        [0, 0, 2, 0, 0, 0, 0, 0, 4, 0, 0, 1]
+    );
+}
+
+fn limits<B: SegmentedBackend>() {
+    let low = Db::<B>::try_new([0; 13], 1, budget::<B>() - 1).unwrap();
+    let before = values(&low);
+    let mut cx = manager::<B>();
+    let db = Db::<B>::try_new([0; 13], 1, budget::<B>()).unwrap();
+    let short = shortage(&db);
+    for (error, reason) in [
+        (short, ForeignStore),
+        (SegmentedError::Stm(Error::WouldBlock), NotShortage),
+        (SegmentedError::Stm(Error::GenerationExhausted), NotShortage),
+        (SegmentedError::Stm(Error::WriteFull), NotShortage),
+        (SegmentedError::Stm(Error::ReadFull), NotShortage),
+        (SegmentedError::Stm(Error::Budget), NotShortage),
+        (SegmentedError::Poisoned, NotShortage),
+        (
+            SegmentedError::PoolExhausted {
+                owner: low.owner_id(),
+                required: 0,
+            },
+            NotShortage,
+        ),
+        (
+            SegmentedError::PoolExhausted {
+                owner: low.owner_id(),
+                required: 5,
+            },
+            Capacity,
+        ),
+    ] {
+        let r = low.reserve(error, &mut cx);
+        assert_eq!(
+            (r.result.unwrap_err(), r.attempts, r.conflicts),
+            (reason, 0, 0)
+        );
+    }
+    assert_eq!(
+        low.reserve(shortage(&low), &mut cx).result.unwrap_err(),
+        ByteBudget
+    );
+    assert_eq!(values(&low), before);
+    let mut seed = B::scratch::<0, 1>();
+    let mut tx = db.begin(&mut seed).unwrap();
+    tx.write(EPOCH, u32::MAX - 1).unwrap();
+    tx.commit().unwrap();
+    let last = reserve(&db, &mut cx);
+    assert_eq!(last.key.epoch, u32::MAX);
+    last.cancel(&mut cx).result.unwrap();
+    let before = values(&db);
+    let r = db.reserve(short, &mut cx);
+    assert_eq!(
+        (r.result.unwrap_err(), r.attempts, r.conflicts),
+        (EpochExhausted, 1, 0)
+    );
+    assert_eq!(values(&db), before);
+    assert_eq!(cx.probe.allocations, 0);
+}
+
+fn instructions<B: SegmentedBackend>() {
+    let policy = Policy::max_attempts(1).unwrap();
+    assert_eq!(
+        Manager::<B>::new(policy.with_instruction_budget(28)).err(),
+        Some(Error::Budget)
+    );
+    let db = Db::<B>::try_new([0; 13], 1, budget::<B>()).unwrap();
+    let mut cx = manager::<B>();
+    // Test the bounds of the three closed programs independently,
+    // bypassing the public constructor only for smaller budgets.
+    let before = values(&db);
+    cx.policy = policy.with_instruction_budget(21);
+    assert_eq!(
+        db.reserve(shortage(&db), &mut cx).result.unwrap_err(),
+        Stm(Error::Budget)
+    );
+    assert_eq!(values(&db), before);
+    cx.policy = policy.with_instruction_budget(22);
+    let r = reserve(&db, &mut cx);
+    assert_eq!(cx.probe.event, 16);
+    let reserved = values(&db);
+    cx.policy = policy.with_instruction_budget(14);
+    let cancellation = r.cancel(&mut cx).result.unwrap_err();
+    assert_eq!(cancellation.error, Stm(Error::Budget));
+    assert_eq!(values(&db), reserved);
+    cx.policy = policy.with_instruction_budget(15);
+    cancellation.pending.resume(&mut cx).result.unwrap();
+    assert_eq!(cx.probe.event, 10);
+    cx.policy = policy.with_instruction_budget(28);
+    let p = reserve(&db, &mut cx).prepare(&mut cx).unwrap();
+    let before = values(&db);
+    let e = p.publish(&mut cx).result.unwrap_err();
+    assert_eq!(e.error, Stm(Error::Budget));
+    assert_eq!(values(&db), before);
+    cx.policy = policy.with_instruction_budget(29);
+    e.prepared.publish(&mut cx).result.unwrap();
+    assert_eq!(cx.probe.event, 22);
+}
+
+#[test]
+fn cancellation_preserves_cause_and_rejects_stale_rights() {
+    recovery::<GlobalLock>();
+    recovery::<Tl2>();
+    recovery::<Norec>();
+}
+
+#[test]
+fn byte_and_epoch_limits_and_owner_binding() {
+    limits::<GlobalLock>();
+    limits::<Tl2>();
+    limits::<Norec>();
+}
+
+#[test]
+fn private_program_bounds_are_tight() {
+    instructions::<GlobalLock>();
+    instructions::<Tl2>();
+    instructions::<Norec>();
+}
+
+#[test]
+fn stop_after_poison_or_stranded_ownership() {
+    use std::panic::catch_unwind;
+    let db = Db::<Tl2>::try_new([0; 13], 1, budget::<Tl2>()).unwrap();
+    let mut cx = manager::<Tl2>();
+    let p = reserve(&db, &mut cx).prepare(&mut cx).unwrap();
+    let ptr = p.cells.as_ptr();
+    let _ = catch_unwind(|| {
+        let _guard = db.store.table.try_write().unwrap();
+        panic!("poison before publication")
+    });
+    let r = p.publish(&mut cx);
+    assert_eq!((r.attempts, r.conflicts), (1, 0));
+    let failure = r.result.unwrap_err();
+    assert_eq!(failure.error, Poisoned);
+    assert_eq!(failure.prepared.cells.as_ptr(), ptr);
+    drop(failure);
+    assert_eq!(db.into_values().err(), Some(Poisoned));
+
+    let db = Db::<Tl2>::try_new([0; 13], 1, budget::<Tl2>()).unwrap();
+    {
+        let _stopped = reserve(&db, &mut cx).prepare(&mut cx).unwrap();
+    }
+    assert_eq!(
+        db.reserve(shortage(&db), &mut cx).result.unwrap_err(),
+        InProgress
+    );
+    let (fixed, cells) = db.into_values().unwrap();
+    assert_eq!(fixed[RESERVED], 2);
+    assert_eq!(
+        amount(&fixed, RESERVED_BYTES),
+        6 * size_of::<<Tl2 as SegmentedBackend>::Cell>() as u64
+    );
+    assert_eq!(cells.count(), 6);
+}

@@ -1,5 +1,8 @@
 //! Fallible initialization of a single typed segmented FreeList.
 
+mod growth;
+pub use growth::*;
+
 use crate::{InitError, Store};
 use stm::{
     FreeList, PoolOwner, SegmentedPool,
@@ -27,6 +30,28 @@ fn set_bytes(header: &mut [u32], slot: usize, bytes: u64) {
 impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: u32, T: NodeCells>
     PoolStore<B, N, S, L, D, T>
 {
+    // All products and bounds were checked by try_new. Initial segments
+    // may be linked upfront. A new segment ends in zero until publication.
+    fn allocate(width: usize, id: u32, last: u32) -> Result<Vec<B::Cell>, InitError> {
+        let mut cells = Vec::new();
+        cells
+            .try_reserve_exact(width)
+            .map_err(|_| InitError::Allocation)?;
+        let stride = width / L as usize;
+        for index in 0..L {
+            let number = id * L + index + 1;
+            for j in 0..stride {
+                let value = if j == stride - D as usize && number < last {
+                    number + 1
+                } else {
+                    0
+                };
+                cells.push(B::init_cell(value));
+            }
+        }
+        Ok(cells)
+    }
+
     /// N includes the header. The caller's ordinary cells precede it.
     /// The byte limit includes the store, table and all initial segments.
     pub fn try_new(
@@ -38,7 +63,7 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D:
         if N < WORDS || L == 0 || !matches!(D, 1 | 2) || T::CELLS == 0 || published > S {
             return Err(bad);
         }
-        let capacity = u32::try_from(S)
+        u32::try_from(S)
             .ok()
             .and_then(|s| s.checked_mul(L))
             .filter(|&n| (1..=0x7fff_ffff).contains(&n))
@@ -70,23 +95,9 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D:
         let mut store = Store::<B, N, S>::try_new(initial, width, &[])?;
         let table = store.table.get_mut().expect("new unpublished table");
         for id in 0..published {
-            let mut cells = Vec::new();
-            cells
-                .try_reserve_exact(width)
-                .map_err(|_| InitError::Allocation)?;
-            for index in 0..L {
-                let number = id as u32 * L + index + 1;
-                debug_assert!(number <= capacity);
-                for j in 0..stride {
-                    let value = if j == link && number < count {
-                        number + 1
-                    } else {
-                        0
-                    };
-                    cells.push(B::init_cell(value));
-                }
-            }
-            table.segments.push(cells);
+            table
+                .segments
+                .push(Self::allocate(width, id as u32, count)?);
         }
         Ok(Self {
             store,

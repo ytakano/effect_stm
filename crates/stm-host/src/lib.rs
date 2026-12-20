@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 mod pool;
-pub use pool::PoolStore;
+pub use pool::*;
 
 use std::sync::{
     RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
@@ -73,10 +73,22 @@ impl<C> SegmentGuard<C> for Guard<'_, C> {
             Borrow::Shared(t) => t,
             Borrow::Exclusive(t) => t,
         };
-        table
-            .segments
-            .get(offset / table.width)?
-            .get(offset % table.width)
+        table.get(offset)
+    }
+}
+
+// The publishing operation keeps the exclusive guard across STM cleanup.
+impl<C> SegmentGuard<C> for &Table<C> {
+    fn cell(&self, offset: usize) -> Option<&C> {
+        self.get(offset)
+    }
+}
+
+impl<C> Table<C> {
+    fn get(&self, offset: usize) -> Option<&C> {
+        self.segments
+            .get(offset / self.width)?
+            .get(offset % self.width)
     }
 }
 

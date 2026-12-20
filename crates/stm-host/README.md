@@ -87,7 +87,8 @@ let policy = Policy::max_attempts(3).unwrap();
 let item = items::Item { active: true, key: 42 };
 let push = || items::push::bind(&db,db.pool(),item).unwrap();
 assert_eq!(push().run(&mut cx,policy).result, Ok(1));
-assert_eq!(push().run(&mut cx,policy).result,
+let second = push().run(&mut cx,policy);
+assert_eq!(second.result,
     Err(SegmentedError::PoolExhausted { owner: db.owner_id(), required: 1 }));
 ```
 
@@ -132,3 +133,130 @@ cargo +stable test --release --locked -p stm-conformance --test differential seg
 ここでの管理方式は `stm_ir::PoolPolicy` の値である。戻り値の先頭は最初の方式、
 後続のリストは固定長 Pool に対する残りの方式に対応する。区画版には常に
 `FreeList` が必要で、`Bitmap` 単独の指定はコンパイル時に拒否される。
+
+## 空き不足からの拡張と再投入
+
+通常要求が返した `PoolExhausted` をそのまま同じ所有者へ渡す。空き数やエラーをアプリで合成しない。
+`SegmentedError` は公開された結果型なので、呼出し元がこの規則を守る必要がある。
+別ストア、不足以外、必要数0、最大容量を超える必要数を `reserve` に渡すと0試行で終了する。
+`Manager::new` で全段階のログ容量を確保し、公開まで通せる命令予算を確認する。
+
+次は上の `items` で、2件目の `push` が空き不足で終わった後に使う例である。
+拡張は1区画まで、再投入は1回までとする。各要求は初回の開始を含め3試行まで。
+競合のときだけ同じ入力を使い、取得した資源を解放してから再試行する。
+管理の `GrowthReport` と `CancelReport` も要求ごとに `attempts` と `conflicts` を持つ。
+
+```rust
+use stm_host::{CancelReport, GrowthError, Manager, PublishFailure};
+
+type Items = PoolStore<Tl2, 13, 2, 1, 1, items::Item>;
+
+enum Stop<'a> {
+    Reservation(GrowthError),
+    Allocation(CancelReport<'a, Items>),
+    Publication(PublishFailure<'a, Items>),
+}
+
+fn extend_once<'a>(
+    db: &'a Items,
+    shortage: SegmentedError,
+    manager: &mut Manager<Tl2>,
+) -> Result<(), Stop<'a>> {
+    let request = db.reserve(shortage, manager);
+    if let Some(right) = request.result.map_err(Stop::Reservation)? {
+        let ready = right.prepare(manager).map_err(Stop::Allocation)?;
+        let publication = ready.publish(manager);
+        publication.result.map_err(Stop::Publication)?;
+    }
+    Ok(())
+}
+
+let mut manager = Manager::<Tl2>::new(policy).unwrap();
+let outcome = match second.result {
+    Err(error @ SegmentedError::PoolExhausted { .. }) => {
+        extend_once(&db, error, &mut manager)
+            .map(|()| push().run(&mut cx, policy))
+    }
+    _ => Ok(second),
+};
+match &outcome {
+    Ok(report) => assert_eq!(report.result, Ok(1)),
+    Err(Stop::Reservation(error)) => panic!("{error:?}"),
+    Err(Stop::Allocation(cancel)) => panic!("{cancel:?}"),
+    Err(Stop::Publication(failure)) => panic!("{failure:?}"),
+}
+```
+
+ここで `second` は上の空き不足を確認した呼出しと同じものを使う。最後の検査は
+他の利用者がいない試験用である。実運用では `outcome` を照合し、失敗時も権利を保持する。
+実行試験は [resubmit と初期0区画からの例](../stm-conformance/tests/segmented.rs) を参照。
+
+1. `Ok(None)` は既に空きが足りている。先行する解放があれば、他の予約があっても
+   再投入できる。不足が続く場合は既存予約、区画数、予算、予約世代の順に検査する。
+   `InProgress`、`Capacity`、`ByteBudget`、`EpochExhausted` を区別する。
+2. `Ok(Some(right))` の所有者だけが `prepare` できる。予約の所属、次の ID、
+   周回しない世代が権利に含まれる。全ロックを解放した状態で
+   `try_reserve_exact` を1回呼び、値・世代・リンク・方式固有のメタデータを初期化する。
+   失敗すれば `CancelCause::Allocation` を記録して自動で取消し要求を1件開始する。
+   初期化前に中止する場合は `right.cancel(&mut manager)` を使う。
+3. `publish` は区画表を1回だけ排他取得し、空き枠に実体を仮置きして STM を開始する。
+   所属、予約 ID、世代、予算を照合し、不一致は `Mismatch` などのエラーになる。
+   新区画の末尾を公開時点の空き先頭へつなぎ、先頭、F、K、予算、予約解除を一括コミットする。
+   これが公開時点である。開始失敗を含め失敗時は仮置きを回収してから排他を解く。
+4. 公開の競合上限では `failure.error` が `GrowthError::Stm(Error::RetryLimit { last })` となる。
+   次の独立した要求で `failure.prepared.publish(&mut manager)` を呼べば同じ実体を使える。
+   断念時は `failure.prepared.cancel(&mut manager)` を呼ぶ。明示取消しでも公開断念でも、
+   未公開メモリを取引外で一度だけ解放してから取消し要求を開始する。
+5. `CancelReport.cause` は確保失敗、明示取消し、直近の公開失敗を区別する。
+   `result` が `Err(failure)` なら `failure.error` が取消しの失敗理由で、
+   予算は予約されたままである。`failure.pending` は取消し専用で、競合上限なら
+   `failure.pending.resume(&mut manager)` で別要求として再開できる。
+   再開や再投入にもアプリで上限を設ける。
+
+### 停止時の責務
+
+予約の所有者が停止すると他の利用者は拡張できない。所有者の再開まで権利を保管する。
+権利の破棄では取引を実行せず、予約も自動で戻らない。強制終了からの自動復旧は保証しない。
+管理中の `Stm(Error::VersionExhausted)` や `Poisoned` では更新を停止する。
+全利用者を停止し、保持中の未公開メモリを解放し、借用を解いてから
+`db.into_values()` でストアを消費できる。戻り値は未完了予約の情報も含む確定済み固定部と、
+公開済み区画の論理順の消費イテレータである。破損した表では値を返さずストアを破棄する。
+
+### 管理操作の上限
+
+管理本体は [program.rs](src/pool/growth/program.rs) 内の3つの固定操作だけを許す。
+各セル読書き、定数時間の条件検査（検査付き演算を含む）、分岐、成功終了を各1命令とする。
+最長経路の読書きはすべて各ログ内で異なる宛先を使う。一般 DSL の TIR と管理命令は別に数える。
+
+| 管理要求 | 最長命令数 | 読取上限 | 書込上限 | 開始・各読書き・コミット直前の注入箇所 |
+|---|---:|---:|---:|---:|
+| 予約 | 22 | 10 | 4 | 16 |
+| 公開 | 29 | 11 | 9 | 22 |
+| 取消し | 15 | 5 | 3 | 10 |
+
+1試行では表を1回取得しようとする。STM 内の CAS 上限は Global Lock が1、
+TL2 は書込上限に1を加えた値、NOrec は2である。ログ探索・検証は上記の方式別の式で
+R=11、W=9 を使う。排他保持は仮置きから STM の解放と失敗時の回収までで、
+実メモリの確保・全初期化・解放を含まない。管理本体の時間と追加作業領域は
+N、S、K、M に対して O(1)。1要求はこの費用に初回を含む試行上限を掛ける。
+操作全体では利用者の各要求と管理の各要求を足し、実際に準備した区画ごとに
+M = L × (1 + C + D) セルの O(M) 初期化と、アロケータ固有の確保・解放時間を加える。
+
+共有予算は初期化時と同じ固定費と、公開数 K に予約数 Q（0か1）を足した
+`(K + Q) × M × size_of::<B::Cell>()` から成る。確保前にも予約分を含める。
+ワーカー P 人が各1個の管理領域を持つ場合は `P × size_of::<Manager<B>>()` に
+通常 DSL の作業領域、入力、権利、試行中の一時変数・スタックを別に加える。
+実体の移転では `Vec` の記述子だけを移す。アロケータの間接費・余分な確保と
+停止後の回収時の固定部 N セルは別枠である。以上は実装からの上限であり実測時間を示さない。
+
+[管理試験](src/pool/growth/tests.rs) は3方式で上表の全箇所に競合と単発の失敗を注入する。
+版枯渇の注入は戻り値を模擬し、実際のカウンタを飽和させない。確保失敗では
+表現不能な容量を要求して `try_reserve_exact` のエラーを通す。
+2者の競合試験では予約の最終書込み後で一方を止め、他方を実行してから再開する。
+
+```sh
+cargo +stable test --locked -p stm-host
+cargo +stable test --locked -p stm-conformance --test segmented
+cargo +stable test --release --locked -p stm-host
+cargo +stable test --release --locked -p stm-conformance --test segmented
+```
