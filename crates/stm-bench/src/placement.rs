@@ -9,7 +9,7 @@ pub struct Placement {
     pub workers: Vec<usize>,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Cpu {
     pub id: usize,
@@ -22,7 +22,7 @@ pub struct Cpu {
     line_bytes: usize,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Environment {
     os: String,
@@ -36,6 +36,15 @@ pub struct Environment {
 }
 
 impl Environment {
+    // Keep the budget binding stable when a fresh frequency sample is taken.
+    pub fn placement_id(&self) -> Result<String> {
+        let mut placement = self.clone();
+        for cpu in placement.control.iter_mut().chain(&mut placement.cpus) {
+            cpu.frequency_khz = None;
+        }
+        crate::hash(&placement)
+    }
+
     // A refreshed frequency can occupy up to 20 decimal digits in JSON.
     // Reserve exactly the remaining growth so plan and run agree.
     pub fn frequency_growth(&self) -> u64 {

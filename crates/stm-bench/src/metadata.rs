@@ -8,62 +8,11 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs};
+use std::{collections::BTreeMap, fs, io::Read, path::Path};
 use stm_workloads::{bank, bits, loops, nodes, ring};
 
-#[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct Audit {
-    result: String,
-    binary_sha256: String,
-    evidence: String,
-    hashes: BTreeMap<String, String>,
-    review: String,
-}
-
-impl Audit {
-    fn current(sha: &str) -> Result<Option<Self>> {
-        let path = std::env::current_exe()?.with_file_name(format!("stm-bench.{sha}.g05.json"));
-        if !path.try_exists()? {
-            eprintln!("G05 not reviewed for this binary. Unreviewed binary.");
-            return Ok(None);
-        }
-        let audit: Self = serde_json::from_slice(&fs::read(path)?)?;
-        audit.check(sha)?;
-        Ok(Some(audit))
-    }
-
-    fn check(&self, sha: &str) -> Result<()> {
-        ensure!(
-            self.result == "pass"
-                && !self.review.trim().eq_ignore_ascii_case(sha)
-                && self
-                    .review
-                    .split(|c: char| !c.is_ascii_hexdigit())
-                    .any(|token| token.eq_ignore_ascii_case(sha))
-                && !self.evidence.is_empty()
-                && self.binary_sha256 == sha
-                && self.hashes.get("stm-bench").is_some_and(|v| v == sha),
-            "invalid G05 receipt"
-        );
-        for key in [
-            "artifact.json",
-            "expanded.rs",
-            "link.map",
-            "tree.txt",
-            "disassembly.txt",
-            "symbols.txt",
-        ] {
-            ensure!(
-                self.hashes
-                    .get(key)
-                    .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())),
-                "missing G05 evidence {key}"
-            );
-        }
-        Ok(())
-    }
-}
+mod audit;
+use audit::{Audit, file_sha256};
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -86,9 +35,9 @@ impl Build {
         );
         let generator_id = hash(&(&generator_revision, &generator_settings))?;
         #[cfg(target_os = "linux")]
-        let binary_sha256 = digest(fs::read("/proc/self/exe")?);
+        let binary_sha256 = file_sha256(std::path::Path::new("/proc/self/exe"))?;
         #[cfg(not(target_os = "linux"))]
-        let binary_sha256 = digest(fs::read(std::env::current_exe()?)?);
+        let binary_sha256 = file_sha256(&std::env::current_exe()?)?;
         let conditions = include_str!(concat!(env!("OUT_DIR"), "/build.txt")).to_owned();
         macro_rules! transaction {
             ($module:ident, $name:ident) => {{
@@ -194,7 +143,7 @@ pub struct Manifest {
     pub schema_version: u32,
     pub budget: Option<crate::budget::Binding>,
     pub config: Config,
-    source_sha256: String,
+    pub source_sha256: String,
     pub mode: Mode,
     pub schedule: Schedule,
     expected_terminals: Vec<ExpectedTerminals>,
@@ -208,16 +157,38 @@ pub struct Manifest {
 impl Manifest {
     const MAX_BYTES: u64 = 128 * 1024 * 1024;
 
-    pub fn read(path: &std::path::Path) -> Result<(Self, Vec<u8>)> {
-        use std::io::Read;
-        let file = fs::File::open(path)?;
+    pub fn header_len(path: &Path, kind: &str) -> Result<u64> {
+        let meta = path
+            .symlink_metadata()
+            .with_context(|| format!("checking {}", path.display()))?;
         ensure!(
-            file.metadata()?.len() <= Self::MAX_BYTES,
-            "manifest too large"
+            meta.is_file(),
+            "{kind} must be a regular file: {}",
+            path.display()
         );
+        ensure!(meta.len() <= Self::MAX_BYTES, "{kind} too large");
+        Ok(meta.len())
+    }
+
+    fn read_header(path: &Path, kind: &str) -> Result<Vec<u8>> {
+        Self::header_len(path, kind)?;
         let mut bytes = Vec::new();
-        file.take(Self::MAX_BYTES + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 <= Self::MAX_BYTES, "manifest too large");
+        fs::File::open(path)?
+            .take(Self::MAX_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= Self::MAX_BYTES, "{kind} too large");
+        Ok(bytes)
+    }
+
+    pub fn read_config(path: &Path) -> Result<String> {
+        Ok(String::from_utf8(Self::read_header(
+            path,
+            "configuration",
+        )?)?)
+    }
+
+    pub fn read(path: &Path) -> Result<(Self, Vec<u8>)> {
+        let bytes = Self::read_header(path, "manifest")?;
         Ok((serde_json::from_slice(&bytes)?, bytes))
     }
 
@@ -285,14 +256,26 @@ impl Manifest {
         }
     }
 
-    pub fn refresh_for_run(&mut self) -> Result<()> {
-        self.check_schedule(Schedule::generate(&self.config)?)?;
+    pub fn refresh_for_run(&mut self, strict: bool) -> Result<()> {
+        let strict = strict || self.config.full;
+        ensure!(
+            !strict || self.budget.is_some(),
+            "preflight requires a --budget-root plan"
+        );
         let current = Audit::current(&self.build.binary_sha256)
             .context("invalid G05 receipt, check approval and generate a new plan")?;
         ensure!(
             current == self.g05,
             "G05 receipt changed, generate a new plan"
         );
+        if strict {
+            self.g05
+                .as_ref()
+                .context("G05 approval required in manifest.json, approve and generate a new plan")?
+                .verify_evidence(&self.build)
+                .context("G05 preflight failed")?;
+        }
+        self.check_schedule(Schedule::generate(&self.config)?)?;
         self.environment.refresh()?;
         self.environment_id = hash(&self.environment)?;
         Ok(())
@@ -318,7 +301,7 @@ impl Manifest {
             self.schema_version == SCHEMA_VERSION
                 && self.build == Build::inspect()?
                 && self.build_id == hash(&(&self.build, &self.g05))?,
-            "inconsistent build, generator or audit"
+            "inconsistent build, binary SHA-256, generator or G05 audit"
         );
         if let Some(audit) = &self.g05 {
             audit.check(&self.build.binary_sha256)?;
@@ -338,4 +321,34 @@ impl Manifest {
         );
         Ok(())
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn full_requires_approval_even_without_the_preflight_flag() -> Result<()> {
+    // Only exercise the gate. Never generate or execute a full suite.
+    let mut source = include_str!("../../../bench/smoke.toml")
+        .replace("1000", "10")
+        .replace("[1, 2]", "[1]");
+    let mode = if cfg!(feature = "diagnostic") {
+        source = source.replace("throughput", "diagnostic");
+        Mode::Diagnostic
+    } else {
+        Mode::Throughput
+    };
+    let mut plan = Manifest::new(&source, mode, None)?;
+    assert!(plan.g05.is_none());
+    plan.config.full = true;
+    let root = std::env::temp_dir().canonicalize()?;
+    plan.budget = Some(crate::budget::Binding::new(
+        &root,
+        Some(&root.join("plan")),
+        &plan,
+    )?);
+    let error = plan.refresh_for_run(false).unwrap_err();
+    assert!(
+        error.to_string().contains("G05 approval required"),
+        "{error:#}"
+    );
+    Ok(())
 }

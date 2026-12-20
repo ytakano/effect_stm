@@ -79,9 +79,19 @@ fn bounded_message(args: std::fmt::Arguments<'_>) -> String {
 
 fn prepare(args: &[String], plan_only: bool) -> Result<()> {
     let mut options = BTreeMap::new();
-    let (pairs, leftover) = args.as_chunks::<2>();
-    ensure!(leftover.is_empty(), "expected option/value pairs");
-    for [key, value] in pairs {
+    let mut strict = false;
+    let mut args = args.iter();
+    while let Some(key) = args.next() {
+        if key == "--preflight" {
+            ensure!(!strict, "duplicate --preflight");
+            strict = true;
+            continue;
+        }
+        let value = args.next().context("expected option/value pairs")?;
+        ensure!(
+            value != "--preflight",
+            "missing value for {key} before --preflight"
+        );
         ensure!(
             options.insert(key.as_str(), value.as_str()).is_none(),
             "duplicate option {key}"
@@ -89,65 +99,99 @@ fn prepare(args: &[String], plan_only: bool) -> Result<()> {
     }
     let out = Path::new(options.remove("--out").context("missing --out")?);
     ensure!(!out.try_exists()?, "use a new results directory");
-    let new = !options.contains_key("--plan");
-    let (source, manifest, lock) = if let Some(plan) = options.remove("--plan") {
+    if let Some(plan) = options.remove("--plan") {
         ensure!(
             !plan_only && options.is_empty(),
             "--plan supplies all run parameters"
         );
-        let lock = RootLock::for_input(Path::new(plan))?;
-        let (source, mut manifest) = read_manifest(Path::new(plan))?;
-        if let Some(binding) = &manifest.budget {
-            binding.check_plan(Path::new(plan))?;
-        }
-        manifest.refresh_for_run()?;
-        (source, manifest, lock)
-    } else {
-        let config = options.remove("--config").context("missing --config")?;
-        let source = fs::read_to_string(config)?;
-        let config: Config = toml::from_str(&source)?;
-        ensure!(
-            plan_only || !config.full,
-            "use run --plan DIR for full suites"
-        );
-        let root = options.remove("--budget-root");
-        ensure!(
-            !config.full || root.is_some(),
-            "full suite requires --budget-root"
-        );
-        let mode = match options.remove("--mode") {
-            Some(name) => Mode::deserialize(serde_json::Value::String(name.into()))?,
-            None if config.modes.len() == 1 => config.modes[0],
-            None => bail!("choose --mode"),
-        };
-        let placement = match (
-            options.remove("--control-cpu"),
-            options.remove("--worker-cpus"),
-        ) {
-            (None, None) => None,
-            (Some(control), Some(workers)) => Some(Placement {
-                control: control.parse()?,
-                workers: workers
-                    .split(',')
-                    .map(str::parse)
-                    .collect::<Result<_, _>>()?,
-            }),
-            _ => bail!("specify both --control-cpu and --worker-cpus"),
-        };
-        ensure!(options.is_empty(), "unknown options: {:?}", options.keys());
-        let lock = root
-            .map(|dir| RootLock::acquire(Path::new(dir)))
-            .transpose()?;
-        let mut manifest = Manifest::new(&source, mode, placement)?;
-        if let Some(root) = root {
-            manifest.budget = Some(Binding::new(
-                Path::new(root),
-                plan_only.then_some(out),
-                &manifest,
-            )?);
-        }
-        (source, manifest, lock)
+        return replay(Path::new(plan), Some(out), strict);
+    }
+    ensure!(!strict, "--preflight requires run --plan");
+    let config = options.remove("--config").context("missing --config")?;
+    // Allow an original configuration supplied through a symlink. Stored
+    // plans and results must contain regular files at the recorded paths.
+    let source = Manifest::read_config(&Path::new(config).canonicalize()?)?;
+    let config: Config = toml::from_str(&source)?;
+    ensure!(
+        plan_only || !config.full,
+        "use run --plan DIR for full suites"
+    );
+    let root = options.remove("--budget-root");
+    ensure!(
+        !config.full || root.is_some(),
+        "full suite requires --budget-root"
+    );
+    let mode = match options.remove("--mode") {
+        Some(name) => Mode::deserialize(serde_json::Value::String(name.into()))?,
+        None if config.modes.len() == 1 => config.modes[0],
+        None => bail!("choose --mode"),
     };
+    let placement = match (
+        options.remove("--control-cpu"),
+        options.remove("--worker-cpus"),
+    ) {
+        (None, None) => None,
+        (Some(control), Some(workers)) => Some(Placement {
+            control: control.parse()?,
+            workers: workers
+                .split(',')
+                .map(str::parse)
+                .collect::<Result<_, _>>()?,
+        }),
+        _ => bail!("specify both --control-cpu and --worker-cpus"),
+    };
+    ensure!(options.is_empty(), "unknown options: {:?}", options.keys());
+    let lock = root
+        .map(|dir| RootLock::acquire(Path::new(dir)))
+        .transpose()?;
+    let mut manifest = Manifest::new(&source, mode, placement)?;
+    if let Some(root) = root {
+        manifest.budget = Some(Binding::new(
+            Path::new(root),
+            plan_only.then_some(out),
+            &manifest,
+        )?);
+    }
+    let action = if plan_only {
+        Action::Plan
+    } else {
+        Action::DirectRun
+    };
+    prepare_output(out, source, manifest, lock, action)
+}
+
+fn replay(plan: &Path, out: Option<&Path>, strict: bool) -> Result<()> {
+    let lock = RootLock::for_input(plan)?;
+    let (source, mut manifest) = read_manifest(plan)?;
+    if let Some(binding) = &manifest.budget {
+        binding.check_plan(plan)?;
+    }
+    manifest.refresh_for_run(strict || out.is_none())?;
+    let action = if out.is_some() {
+        Action::Replay
+    } else {
+        Action::Preflight
+    };
+    prepare_output(out.unwrap_or(plan), source, manifest, lock, action)
+}
+
+#[derive(PartialEq)]
+enum Action {
+    Plan,
+    DirectRun,
+    Replay,
+    Preflight,
+}
+
+fn prepare_output(
+    out: &Path,
+    source: String,
+    manifest: Manifest,
+    lock: Option<RootLock>,
+    action: Action,
+) -> Result<()> {
+    let new = matches!(action, Action::Plan | Action::DirectRun);
+    let plan_only = action == Action::Plan;
     let metadata = manifest.encode()?;
     let budget = Budget::open(lock, &manifest, out, new)?;
     let header = estimate::add(source.len() as u64, metadata.len() as u64)?;
@@ -156,6 +200,15 @@ fn prepare(args: &[String], plan_only: bool) -> Result<()> {
         budget.check(header)?;
     } else {
         budget.preflight(&manifest, estimate)?;
+        if action == Action::Preflight {
+            println!(
+                "preflight passed for {} rows, estimated {} bytes, G05 pass, SHA-256 {}",
+                manifest.schedule.rows.len(),
+                estimate,
+                manifest.build.binary_sha256
+            );
+            return Ok(());
+        }
     }
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent)?;
@@ -271,7 +324,7 @@ fn run(out: &Path, manifest: &Manifest, budget: &Budget) -> Result<()> {
 
 fn read_manifest(out: &Path) -> Result<(String, Manifest)> {
     let (m, _) = Manifest::read(&out.join("manifest.json"))?;
-    let source = fs::read_to_string(out.join("config.toml"))?;
+    let source = Manifest::read_config(&out.join("config.toml"))?;
     m.verify_metadata(&source)?;
     Binding::validate(&m, out)?;
     Ok((source, m))
@@ -473,6 +526,7 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
+        [cmd, plan] if cmd == "preflight" => replay(Path::new(plan), None, true),
         [cmd, root] if cmd == "budget" => budget::report(Path::new(root)),
         [cmd, options @ ..] if cmd == "plan" || cmd == "run" => prepare(options, cmd == "plan"),
         [cmd, out] if matches!(cmd.as_str(), "verify-plan" | "verify" | "summarize") => {
@@ -482,7 +536,7 @@ fn main() -> Result<()> {
             inspect(Path::new(out), cmd, Some(Path::new(dir)))
         }
         _ => bail!(
-            "usage: stm-bench (plan|run) --config FILE --out DIR [--budget-root ROOT] [--mode MODE] [--control-cpu N --worker-cpus N,...] | run --plan DIR --out DIR | (verify-plan|verify) DIR | summarize DIR [--out NEW] | budget ROOT"
+            "usage: stm-bench (plan|run) --config FILE --out DIR [--budget-root ROOT] [--mode MODE] [--control-cpu N --worker-cpus N,...] | run --plan DIR --out DIR [--preflight] | (preflight|verify-plan|verify) DIR | summarize DIR [--out NEW] | budget ROOT"
         ),
     }
 }

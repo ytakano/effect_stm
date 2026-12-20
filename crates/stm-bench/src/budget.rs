@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const LIMIT: u64 = 20_000_000_000;
+pub(crate) const LIMIT: u64 = 20_000_000_000;
 const FAILURE: u64 = 4096;
 const MARKER: &str = ".stm-budget";
 
@@ -79,7 +79,9 @@ impl Binding {
             &self.plan,
             &self.executable,
             &m.build_id,
+            &m.source_sha256,
             &m.config,
+            m.environment.placement_id()?,
             &m.schedule,
             m.evidence(),
         ))
@@ -117,7 +119,10 @@ impl Binding {
             "budget root mismatch"
         );
         if let Some(b) = binding {
-            ensure!(b.id == b.identity(m)?, "changed budget or schedule");
+            ensure!(
+                b.id == b.identity(m)?,
+                "changed budget, placement, schedule or planned inputs"
+            );
             ensure!(
                 existing(path)?.starts_with(&b.root) && b.executable == std::env::current_exe()?,
                 "budget directory or executable path changed"
@@ -165,7 +170,7 @@ impl Inventory {
             .context("unbudgeted manifest inside budget")?;
         ensure!(
             binding.id == binding.identity(m)?,
-            "changed budget or schedule"
+            "changed budget, placement, schedule or planned inputs"
         );
         let exe = &binding.executable;
         self.shared.insert(exe.clone());
@@ -189,7 +194,7 @@ impl Inventory {
             if dir == plan {
                 let header = add(
                     bytes.len() as u64,
-                    dir.join("config.toml").symlink_metadata()?.len(),
+                    Manifest::header_len(&dir.join("config.toml"), "configuration")?,
                 )?;
                 let estimated_bytes = m.storage_estimate(header)?;
                 let schedule = m.schedule;

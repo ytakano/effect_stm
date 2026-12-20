@@ -78,6 +78,41 @@ out="results/replayed-smoke-$stamp"
 "$bin" summarize "$out"
 ```
 
+### 本測定の事前検査
+
+`full = true` の `run --plan` は毎回、結果ディレクトリの作成とウォームアップの前に
+事前検査を行う。`plan` と `verify-plan` は G05 未承認でも使える。未承認の予定表は承認後に作り直す。
+短縮設定も、[証跡の収集と判定](#証跡の収集と判定)を済ませてから次のように同じ検査を試せる。
+通常の短縮試験は `--preflight` を省略すると従来どおり未承認でも実行できる。
+`--preflight` は単独のフラグとして使う。`--out` などの値が欠けてこのフラグが続く場合は実行を拒否する。
+
+```sh
+set -eu
+root="results/preflight-$(date +%Y%m%d-%H%M%S)-$$"
+mkdir -p "$root"
+bin=target/release/stm-bench
+"$bin" plan --config bench/smoke.toml --budget-root "$root" --out "$root/plan"
+"$bin" verify-plan "$root/plan"
+"$bin" preflight "$root/plan"
+"$bin" run --plan "$root/plan" --out "$root/raw" --preflight
+"$bin" verify "$root/raw"
+```
+
+- `preflight DIR` は測定も結果保存も行わず、指定した予定表だけを検査する。
+  実行時は改めて検査し、出力先も確認する。いずれも[共通の保存ルート](#6設定の保存上限と見積もり)が必要。
+  6設定では同じルートに予定表をすべて作り、それぞれ対応するバイナリで検査する。
+- ルートの排他ロックを保持して、保存済みの設定、ビルド、生成器、入力と予定順、CPU 配置と環境を照合する。
+  周波数の標本は更新する。未完の他の予定表を含む残予算と空き容量も検査する。
+  専用起動や周波数設定などの[実機確認](hx90.md)は別に行う。
+- 予定表の `g05.result` が `pass` で、隣接する `stm-bench.<SHA-256>.g05.json`、
+  証跡の `g05.json`、予定表の承認内容が一致することを求める。証跡7ファイルの SHA-256 と `hashes.json` の記載、
+  `review.md` の本文、実行中の ELF の SHA-256、Cargo の release 条件と feature を照合する。
+  承認後は実行ファイルを `target/release/stm-bench`、診断版なら `target/diagnostic/release/stm-bench` の
+  元の絶対パスに残す。証跡も承認時のパスに残し、レビュー本文は証跡内の `review.md` に置く。
+  承認記録、`hashes.json`、`artifact.json`、`review.md` は各4 MiB 以内とする。
+  証跡7ファイルはハッシュ計算前に通常ファイルか確認し、その合計だけで20 GB を超える場合も拒否する。
+  ファイルの照合は取り違えを検出するためのもので、署名認証やレビューの自動判定は行わない。
+
 ## 6設定の保存上限と見積もり
 
 Linux のローカルファイルシステムで、1回の測定に1つの専用ディレクトリを使う。
@@ -104,7 +139,8 @@ bin=target/release/stm-bench
 絶対パスを使う。予定表、結果、再集計先はルート下で別々の新しいディレクトリにする。
 同じ測定の途中でルートや実行ファイルの場所を変えない。予算なしの書込み、ルートの入れ子、
 シンボリックリンク、配下の複数リンクのファイル、別デバイス、特殊ファイルを拒否する。
-`manifest.json` と `.stm-budget` は CLI の管理用に空けておく。manifest は生成・読込みとも最大128 MiB とする。
+`manifest.json` と `.stm-budget` は CLI の管理用に空けておく。`manifest.json` と `config.toml` は
+生成・読込みとも各128 MiB 以内の通常ファイルに限る。`--config` の指定には通常ファイルを指すリンクも使える。
 
 - `budget ROOT` の JSON には全予定表の `plans`、合計 `estimated_bytes`、処理時間 `wall_us`、
   未完予定の合計 `pending_bytes`、使用済みの `used_bytes`、現在の空き `free_bytes` がある。

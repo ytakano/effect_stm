@@ -1,5 +1,5 @@
 #![cfg(target_os = "linux")]
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     os::unix::fs::symlink,
@@ -33,8 +33,16 @@ impl Fixture {
         Self(dir)
     }
 
+    fn isolated(&self) -> PathBuf {
+        self.0.join(if cfg!(feature = "diagnostic") {
+            "target/diagnostic/release/stm-bench"
+        } else {
+            "target/release/stm-bench"
+        })
+    }
+
     fn invoke(&self, args: &[&str], success: bool) -> String {
-        let isolated = self.0.join("stm-bench");
+        let isolated = self.isolated();
         let binary = if isolated.exists() {
             isolated.as_path()
         } else {
@@ -316,12 +324,11 @@ fn oversized_headers_cannot_consume_archive_estimates_before_warmup() {
     assert!(root.join("out/started.txt").exists(), "{output:?}");
 }
 
-#[test]
-fn shared_external_evidence_is_counted_once_and_required_for_budgeted_rechecks() {
-    use serde_json::json;
+// The receipt, Cargo metadata and evidence belong only to the copied executable.
+fn synthetic_approval(f: &Fixture, diagnostic: bool) -> (PathBuf, PathBuf) {
     use sha2::{Digest, Sha256};
-    let f = Fixture::new("external");
-    let exe = f.0.join("stm-bench");
+    let exe = f.isolated();
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
     fs::copy(BIN, &exe).unwrap();
     let hash = |bytes: &[u8]| {
         Sha256::digest(bytes)
@@ -330,14 +337,19 @@ fn shared_external_evidence_is_counted_once_and_required_for_budgeted_rechecks()
             .collect::<String>()
     };
     let sha = hash(&fs::read(&exe).unwrap());
-    let receipt = f.0.join(format!("stm-bench.{sha}.g05.json"));
-    // Keep the synthetic evidence and receipt isolated from the actual build.
+    let receipt = exe.with_file_name(format!("stm-bench.{sha}.g05.json"));
     let audit = f.0.join("external-audit");
     fs::create_dir(&audit).unwrap();
     fs::copy(&exe, audit.join("stm-bench")).unwrap();
-    let mut hashes = json!({"stm-bench": sha});
+    let artifact = json!({
+        "reason": "compiler-artifact", "target": {"name": "stm-bench", "kind": ["bin"]},
+        "profile": {"test": false, "opt_level": "3"}, "executable": exe,
+        "features": if diagnostic { vec!["diagnostic"] } else { vec![] },
+    })
+    .to_string();
+    fs::write(audit.join("artifact.json"), &artifact).unwrap();
+    let mut hashes = json!({"stm-bench": sha, "artifact.json": hash(artifact.as_bytes())});
     for name in [
-        "artifact.json",
         "expanded.rs",
         "link.map",
         "tree.txt",
@@ -353,6 +365,14 @@ fn shared_external_evidence_is_counted_once_and_required_for_budgeted_rechecks()
     fs::copy(&receipt, audit.join("g05.json")).unwrap();
     fs::write(audit.join("hashes.json"), hashes.to_string()).unwrap();
     fs::write(audit.join("review.md"), format!("fixture only {sha}")).unwrap();
+    (audit, receipt)
+}
+
+#[test]
+fn shared_external_evidence_is_counted_once_and_required_for_budgeted_rechecks() {
+    let f = Fixture::new("external");
+    let exe = f.isolated();
+    let (audit, receipt) = synthetic_approval(&f, cfg!(feature = "diagnostic"));
     f.plan("store/a");
     f.plan("store/b");
     f.invoke(&["run", "--plan", "store/a", "--out", "store/out"], true);
@@ -376,4 +396,240 @@ fn shared_external_evidence_is_counted_once_and_required_for_budgeted_rechecks()
         .unwrap();
     assert_eq!(other.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&other.stderr).contains("executable path changed"));
+}
+
+const PREFLIGHT: &[&str] = &["preflight", "store/a"];
+const STRICT_RUN: &[&str] = &[
+    "run",
+    "--plan",
+    "store/a",
+    "--out",
+    "store/out",
+    "--preflight",
+];
+
+fn rejected(f: &Fixture, reason: &str) {
+    let msg = f.invoke(STRICT_RUN, false);
+    assert!(msg.contains(reason), "expected {reason}: {msg}");
+    assert!(!f.0.join("store/out").exists());
+}
+
+#[test]
+fn strict_checks_require_a_budget_and_a_planned_approval() {
+    let f = Fixture::new("unreviewed");
+    fs::create_dir_all(f.isolated().parent().unwrap()).unwrap();
+    fs::copy(BIN, f.isolated()).unwrap();
+    f.invoke(&["plan", "--config", "input", "--out", "unbudgeted"], true);
+    assert!(
+        f.invoke(&["preflight", "unbudgeted"], false)
+            .contains("--budget-root")
+    );
+    f.plan("store/a");
+    f.invoke(&["verify-plan", "store/a"], true);
+    assert!(f.invoke(PREFLIGHT, false).contains("G05 approval required"));
+    rejected(&f, "G05 approval required");
+    f.invoke(&STRICT_RUN[..5], true);
+    f.invoke(&["verify", "store/out"], true);
+}
+
+#[test]
+fn strict_checks_reject_an_approved_artifact_for_the_opposite_build() {
+    let f = Fixture::new("opposite");
+    synthetic_approval(&f, !cfg!(feature = "diagnostic"));
+    f.plan("store/a");
+    rejected(&f, "wrong G05 artifact.json");
+}
+
+#[test]
+fn preflight_rechecks_evidence_and_plan_before_creating_output() {
+    use std::io::Write;
+    let f = Fixture::new("preflight");
+    let (dir, receipt) = synthetic_approval(&f, cfg!(feature = "diagnostic"));
+    f.plan("store/a");
+    let plan = f.0.join("store/a");
+    let original = fs::read(plan.join("manifest.json")).unwrap();
+    let replace = |path: &Path, replacement: &[u8], reason| {
+        let old = fs::read(path).unwrap();
+        fs::write(path, replacement).unwrap();
+        rejected(&f, reason);
+        fs::write(path, old).unwrap();
+    };
+    replace(&receipt, b"{}", "invalid G05 receipt");
+    replace(&dir.join("hashes.json"), b"{}", "hashes.json differs");
+    replace(&dir.join("review.md"), b"wrong", "review.md differs");
+    let mut approval: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    approval["review"] = json!("changed");
+    replace(
+        &dir.join("g05.json"),
+        approval.to_string().as_bytes(),
+        "g05.json differs",
+    );
+    let tree = dir.join("tree.txt");
+    fs::remove_file(&tree).unwrap();
+    rejected(&f, "missing tree.txt");
+    fs::write(tree, "tree.txt").unwrap();
+    replace(
+        &dir.join("disassembly.txt"),
+        b"changed",
+        "SHA-256 mismatch for disassembly.txt",
+    );
+    replace(
+        &dir.join("stm-bench"),
+        b"changed",
+        "SHA-256 mismatch for stm-bench",
+    );
+    replace(&plan.join("config.toml"), b"", "changed configuration");
+    for (pointer, reason) in [
+        (
+            "/schedule/inputs/inputs~1read8-1-11.json.zst/sha256",
+            "planned inputs",
+        ),
+        ("/schedule/rows/0", "schedule"),
+        ("/environment/os", "inconsistent environment"),
+        ("/g05/result", "G05 audit"),
+    ] {
+        let mut changed: Value = serde_json::from_slice(&original).unwrap();
+        *changed.pointer_mut(pointer).unwrap() = json!("changed");
+        replace(
+            &plan.join("manifest.json"),
+            changed.to_string().as_bytes(),
+            reason,
+        );
+    }
+    let exe = f.isolated();
+    let length = size(&exe);
+    let mut file = fs::OpenOptions::new().append(true).open(&exe).unwrap();
+    file.write_all(b"changed").unwrap();
+    drop(file);
+    rejected(&f, "binary SHA-256");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&exe)
+        .unwrap()
+        .set_len(length)
+        .unwrap();
+
+    // A synthetic receipt cannot turn an actual dev binary into a release one.
+    if cfg!(debug_assertions) {
+        rejected(&f, "requires a release build");
+        return;
+    }
+    // Change only the launching thread's CPU mask after the plan was saved.
+    use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
+    let original_mask = sched_getaffinity(None).unwrap();
+    let mut one = CpuSet::new();
+    one.set(
+        (0..CpuSet::MAX_CPU)
+            .find(|&i| original_mask.is_set(i))
+            .unwrap(),
+    );
+    if one != original_mask {
+        sched_setaffinity(None, &one).unwrap();
+        let error = f.invoke(STRICT_RUN, false);
+        sched_setaffinity(None, &original_mask).unwrap();
+        assert!(error.contains("environment changed"), "{error}");
+        assert!(!f.0.join("store/out").exists());
+    }
+    let before = size(&f.0);
+    assert!(f.invoke(PREFLIGHT, true).contains("G05 pass"));
+    assert_eq!(before, size(&f.0));
+    assert!(!plan.join("started.txt").exists());
+    assert_eq!(fs::read(plan.join("manifest.json")).unwrap(), original);
+    f.plan("store/b");
+    let both = f.report();
+    let sparse = File::create_new(f.0.join("store/interrupted.tmp")).unwrap();
+    let slack = both["limit_bytes"].as_u64().unwrap() - both["projected_bytes"].as_u64().unwrap();
+    sparse.set_len(slack + 1).unwrap();
+    assert!(
+        f.invoke(PREFLIGHT, false)
+            .contains("storage budget exceeded")
+    );
+    rejected(&f, "storage budget exceeded");
+    sparse.set_len(slack).unwrap();
+    f.invoke(PREFLIGHT, true);
+    f.invoke(STRICT_RUN, true);
+    f.invoke(&["verify", "store/out"], true);
+}
+
+#[test]
+fn a_missing_output_argument_must_not_consume_the_preflight_flag() {
+    let f = Fixture::new("flag");
+    f.invoke(&["plan", "--config", "input", "--out", "plain"], true);
+    let message = f.invoke(&["run", "--plan", "plain", "--out", "--preflight"], false);
+    assert!(message.contains("missing value for --out"), "{message}");
+    assert!(!f.0.join("--preflight").exists());
+}
+
+#[test]
+fn header_limits_apply_before_opening_saved_files_and_to_original_config() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    let f = Fixture::new("headers");
+    let too_large = 128 * 1024 * 1024 + 1;
+    let large = f.0.join("large");
+    File::create_new(&large)
+        .unwrap()
+        .set_len(too_large)
+        .unwrap();
+    let cmd = ["plan", "--config", "large", "--out", "oversized"];
+    assert!(f.invoke(&cmd, false).contains("configuration too large"));
+    assert!(!f.0.join("oversized").exists());
+    symlink(f.0.join("input"), f.0.join("original")).unwrap();
+    f.invoke(
+        &[
+            "plan",
+            "--config",
+            "original",
+            "--budget-root",
+            "store",
+            "--out",
+            "store/a",
+        ],
+        true,
+    );
+    for (name, kind) in [
+        ("manifest.json", "manifest"),
+        ("config.toml", "configuration"),
+    ] {
+        let path = f.0.join("store/a").join(name);
+        let saved = f.0.join("saved");
+        fs::rename(&path, &saved).unwrap();
+        symlink(&saved, &path).unwrap();
+        let reason = format!("{kind} must be a regular file");
+        rejected(&f, &reason);
+        fs::remove_file(&path).unwrap();
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        rejected(&f, &reason);
+        fs::remove_file(&path).unwrap();
+        File::create_new(&path).unwrap().set_len(too_large).unwrap();
+        rejected(&f, &format!("{kind} too large"));
+        fs::remove_file(&path).unwrap();
+        fs::rename(saved, path).unwrap();
+    }
+    f.invoke(&["verify-plan", "store/a"], true);
+}
+
+#[test]
+fn impossible_evidence_sizes_are_rejected_before_hashing() {
+    let f = Fixture::new("evidence-size");
+    let (audit, _) = synthetic_approval(&f, cfg!(feature = "diagnostic"));
+    f.plan("store/a");
+    let grow = |name, len, reason| {
+        let path = audit.join(name);
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        let original = file.metadata().unwrap().len();
+        file.set_len(len).unwrap();
+        rejected(&f, reason);
+        file.set_len(original).unwrap();
+    };
+    grow(
+        "artifact.json",
+        4 * 1024 * 1024 + 1,
+        "artifact.json too large",
+    );
+    grow("disassembly.txt", 20_000_000_001, "G05 evidence too large");
+    grow(
+        "symbols.txt",
+        20_000_000_000 - size(&f.isolated()),
+        "G05 evidence too large",
+    );
 }
