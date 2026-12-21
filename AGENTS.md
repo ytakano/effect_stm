@@ -90,6 +90,11 @@ sub-agent が利用できない場合は、主担当が実装と両面のレビ�
 計画書、README、AGENTS.md などの差分を `git diff --check` で検査し、変更した記述やリンクの整合性を確認する。
 実行可能なコード例を変更した場合は、該当する例を個別に検証する。
 
+**長時間の網羅探索は、ユーザーがその実行を明示的に依頼した場合に限り実行する。**
+実装計画の第9.3節にある `stm-conformance` の `opacity` 試験では、`model` 機能が有効な場合、
+通常の検証から `exhaustive_` で始まる試験を除外する。
+`cargo test --all-features` などで `model` が間接的に有効になる場合も同じ扱いとする。
+
 ```sh
 cargo +stable fmt --all -- --check
 cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
