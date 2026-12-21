@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use stm_ir::{
     Argument, ExpansionLimits, Expression, Instruction, Location, MAX_CELLS, MAX_INSTRUCTIONS,
     MAX_REGISTERS, MAX_SCALARS, Program, Record, StructDef, Type, TypeDef, Value, Values,
-    VerifiedProgram,
+    VerifiedHelper, VerifiedProgram,
 };
 use syn::{
     Error, Ident, Result, Token, braced, parenthesized,
@@ -262,6 +262,19 @@ fn builtin(id: &Ident) -> bool {
 }
 
 fn parse_fields(id: Ident, input: ParseStream, variant: bool) -> Result<StructDef> {
+    parse_record(id, input, variant, None)
+}
+
+type EmbeddedField = (usize, usize, Ident);
+
+// Resolve embedded records after parsing the module, so declaration order
+// is immaterial. Enum payloads and container elements remain scalar-only.
+fn parse_record(
+    id: Ident,
+    input: ParseStream,
+    variant: bool,
+    mut node: Option<(usize, &mut Vec<EmbeddedField>)>,
+) -> Result<StructDef> {
     let body;
     braced!(body in input);
     let mut fields = Vec::new();
@@ -283,9 +296,28 @@ fn parse_fields(id: Ident, input: ParseStream, variant: bool) -> Result<StructDe
         }
         body.parse::<Token![:]>()?;
         let ty = name(&body)?;
-        let scalar = scalar_type(&ty.to_string())
-            .ok_or_else(|| Error::new(ty.span(), "expected a scalar field type"))?;
-        fields.push((field.to_string(), scalar));
+        let field_type = if let Some(t) = scalar_type(&ty.to_string()) {
+            t
+        } else if let Some((owner, pending)) = &mut node {
+            if ty == "Ref" {
+                body.parse::<Token![<]>()?;
+                let target = name(&body)?;
+                if target != id {
+                    return Err(Error::new(
+                        target.span(),
+                        "expected a reference to this node type",
+                    ));
+                }
+                body.parse::<Token![>]>()?;
+                Type::NodeRef(*owner)
+            } else {
+                pending.push((*owner, fields.len(), ty));
+                Type::Struct(usize::MAX)
+            }
+        } else {
+            return Err(Error::new(ty.span(), "expected a scalar field type"));
+        };
+        fields.push((field.to_string(), field_type));
         if !body.is_empty() {
             body.parse::<Token![,]>()?;
         }
@@ -376,6 +408,7 @@ fn parse_module(
     let mut helpers = Vec::new();
     let mut transactions = Vec::new();
     let mut definitions = Vec::new();
+    let mut embedded = Vec::new();
     while !body.is_empty() {
         let public = body.peek(Token![pub]);
         let declaration = if public {
@@ -413,17 +446,30 @@ fn parse_module(
             definitions.push(if is_enum {
                 TypeDef::Enum(enums::parse(id, &body)?)
             } else {
-                TypeDef::Struct(parse_fields(id, &body, false)?)
+                TypeDef::Struct(parse_record(
+                    id,
+                    &body,
+                    false,
+                    Some((definitions.len(), &mut embedded)),
+                )?)
             });
             continue;
         }
         let args: proc_macro2::Group = body.parse()?;
         let arrow: Token![->] = body.parse()?;
         let ty = name(&body)?;
+        let region = if ty == "Ref" {
+            body.parse::<Token![<]>()?;
+            let arg = name(&body)?;
+            body.parse::<Token![>]>()?;
+            Some(quote::quote!(<#arg>))
+        } else {
+            None
+        };
         let block: proc_macro2::Group = body.parse()?;
         let def = Definition {
             name: id,
-            signature_and_body: quote::quote!(#args #arrow #ty #block),
+            signature_and_body: quote::quote!(#args #arrow #ty #region #block),
             dependencies: if public {
                 Vec::new()
             } else {
@@ -461,10 +507,32 @@ fn parse_module(
             ready.push(i);
         }
     }
+    if !embedded.is_empty() {
+        let ids: HashMap<_, _> = definitions
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.name().to_owned(), i))
+            .collect();
+        for (id, field, name) in embedded {
+            let target = ids
+                .get(&name.to_string())
+                .ok_or_else(|| Error::new(name.span(), "unknown field type"))?;
+            let TypeDef::Struct(def) = &mut definitions[id] else {
+                unreachable!()
+            };
+            def.fields[field].1 = Type::Struct(*target);
+        }
+    }
     let declarations = Values {
         definitions: stm_ir::Definitions::new(definitions),
         ..Values::default()
     };
+    if !declarations.definitions.is_valid() {
+        return Err(Error::new(
+            module.span(),
+            "invalid type declaration: expected scalar fields, self references or embedded scalar records with total width <= 16",
+        ));
+    }
     let mut programs = HashMap::new();
     while let Some(i) = ready.pop() {
         let def = &helpers[i];
@@ -474,6 +542,7 @@ fn parse_module(
             policy,
             declarations.clone(),
             dynamic_policy,
+            Program::verify_helper_values,
         )?;
         programs.insert(def.name.clone(), program);
         for &caller in &callers[i] {
@@ -499,6 +568,7 @@ fn parse_module(
                     policy,
                     declarations.clone(),
                     dynamic_policy,
+                    Program::verify_values,
                 )?
                 .program;
             Ok(Transaction {
@@ -509,7 +579,7 @@ fn parse_module(
         .collect::<Result<Vec<_>>>()?;
     let uses_pools = programs
         .values()
-        .map(|p| &p.program)
+        .map(|p| &*p.program)
         .chain(transactions.iter().map(|t| &t.program))
         .flat_map(|program| program.arguments())
         .fold((false, false), |(fixed, dynamic), arg| {
@@ -527,23 +597,26 @@ fn parse_module(
     ))
 }
 
-struct Lowered {
-    program: VerifiedProgram,
+struct Lowered<T> {
+    program: T,
     spans: Vec<(Span, Option<u32>)>,
     contains_loop: bool,
 }
 
-type Helpers = HashMap<Ident, Lowered>;
+type Helpers = HashMap<Ident, Lowered<VerifiedHelper>>;
+type Verify<T> =
+    fn(Program, PoolPolicy, Type, Values) -> std::result::Result<T, stm_ir::VerificationError>;
 
 impl Definition {
-    fn lower(
+    fn lower<T>(
         &self,
         helpers: &Helpers,
         indices: &HashMap<Ident, usize>,
         policy: Selection,
         values: Values,
         dynamic_policy: Selection,
-    ) -> Result<Lowered> {
+        verify: Verify<T>,
+    ) -> Result<Lowered<T>> {
         let builder = Builder {
             helpers,
             indices,
@@ -566,7 +639,12 @@ impl Definition {
             diverging_result: None,
         };
         (|input: ParseStream| {
-            builder.transaction(input, policy == Selection::WorkerLists, dynamic_policy)
+            builder.transaction(
+                input,
+                policy == Selection::WorkerLists,
+                dynamic_policy,
+                verify,
+            )
         })
         .parse2(self.signature_and_body.clone())
     }
@@ -576,15 +654,15 @@ impl Definition {
 enum Binding {
     Cell(usize),
     Array(usize, u32),
-    Arena(usize, u32, u32),
-    Pool(usize, u32),
+    Arena(usize),
+    Pool(usize),
     Value(Value),
 }
 
 impl Binding {
     fn region(self) -> usize {
         match self {
-            Self::Cell(i) | Self::Array(i, _) | Self::Arena(i, _, _) | Self::Pool(i, _) => i,
+            Self::Cell(i) | Self::Array(i, _) | Self::Arena(i) | Self::Pool(i) => i,
             Self::Value(_) => unreachable!("verified region argument"),
         }
     }
@@ -653,7 +731,7 @@ impl Builder<'_> {
         let id = name(input)?;
         match self.resolve(&id)? {
             Binding::Cell(i) => Ok(Location::Cell(i)),
-            Binding::Arena(i, _, links) | Binding::Pool(i, links) => {
+            Binding::Arena(i) | Binding::Pool(i) => {
                 let is_pool = self.program.arguments[i].is_pool();
                 let (span, expr) = if input.peek(Token![.]) {
                     input.parse::<Token![.]>()?;
@@ -679,57 +757,33 @@ impl Builder<'_> {
                     if !index.is_empty() {
                         return Err(index.error("expected end of reference"));
                     }
-                    input.parse::<Token![.]>()?;
-                    let field = name(input)?;
-                    let link = if field == "value" {
-                        None
-                    } else if field == "link" {
-                        let args;
-                        syn::bracketed!(args in input);
-                        let token: Literal = args.parse()?;
-                        let j = integer(&token.to_string())
-                            .filter(|&n| n < links)
-                            .ok_or_else(|| {
-                                Error::new(
-                                    token.span(),
-                                    if is_pool {
-                                        "link index outside pool shape"
-                                    } else {
-                                        "link index outside arena shape"
-                                    },
-                                )
-                            })?;
-                        if !args.is_empty() {
-                            return Err(args.error("expected literal link index"));
-                        }
-                        Some(j)
-                    } else {
-                        return Err(Error::new(field.span(), "expected value or link"));
-                    };
-                    let expr = if link.is_none()
-                        && let Some(record) = self.program.arguments[i].node_id()
-                    {
-                        let component = if input.peek(Token![.]) {
+                    let expr = if let Some(record) = self.program.arguments[i].node_id() {
+                        if input.peek(Token![.]) {
                             input.parse::<Token![.]>()?;
                             let field = name(input)?;
-                            let j = self
+                            let child = if input.peek(Token![.]) {
+                                input.parse::<Token![.]>()?;
+                                Some(name(input)?.to_string())
+                            } else {
+                                None
+                            };
+                            let (index, (_, ty, _, _)) = self
                                 .values
-                                .definitions
-                                .structure(record)
+                                .projections(record)
                                 .unwrap()
-                                .fields
-                                .iter()
-                                .position(|(n, _)| field == n)
-                                .ok_or_else(|| {
-                                    Error::new(field.span(), "unknown node value field")
-                                })?;
-                            Some(j as u8)
+                                .enumerate()
+                                .find(|(_, (_, _, n, c))| field == *n && child.as_deref() == *c)
+                                .ok_or_else(|| Error::new(field.span(), "unknown node field"))?;
+                            if matches!(ty, Type::NodeRef(_)) {
+                                Expression::Field(i, r, Some(index as u32))
+                            } else {
+                                Expression::NodeValue(i, r, Some(index as u8))
+                            }
                         } else {
-                            None
-                        };
-                        Expression::NodeValue(i, r, component)
+                            Expression::NodeValue(i, r, None)
+                        }
                     } else {
-                        Expression::Field(i, r, link)
+                        Expression::Field(i, r, None)
                     };
                     (brackets.span.open(), expr)
                 };
@@ -788,16 +842,36 @@ impl Builder<'_> {
         Value::Record(index)
     }
 
-    fn transaction(
+    fn signature_type(&self, name: &Ident) -> Result<Type> {
+        let ty = self.declared_type(name)?;
+        if matches!(ty, Type::Struct(id) if self.values.definitions.is_node(id)) {
+            return Err(Error::new(
+                name.span(),
+                "node records are local to a transaction",
+            ));
+        }
+        Ok(ty)
+    }
+
+    fn reference_type(&self, id: &Ident) -> Result<Type> {
+        match self.resolve(id)? {
+            Binding::Pool(i) | Binding::Arena(i) => Ok(Type::Ref(i)),
+            _ => Err(Error::new(id.span(), "expected a region argument")),
+        }
+    }
+
+    fn transaction<T>(
         mut self,
         input: ParseStream,
         default_lists: bool,
         dynamic_policy: Selection,
-    ) -> Result<Lowered> {
+        verify: Verify<T>,
+    ) -> Result<Lowered<T>> {
         let args;
         parenthesized!(args in input);
         let mut cells = 0;
         let mut scalars = 0;
+        let mut references = Vec::new();
         while !args.is_empty() {
             let id = name(&args)?;
             args.parse::<Token![:]>()?;
@@ -836,11 +910,6 @@ impl Builder<'_> {
                                 },
                             )
                         })?;
-                    args.parse::<Token![,]>()?;
-                    let token: Literal = args.parse()?;
-                    let links = integer(&token.to_string())
-                        .filter(|&n| matches!(n, 1 | 2))
-                        .ok_or_else(|| Error::new(token.span(), "expected 1 or 2 links"))?;
                     let mut record = None;
                     if args.peek(Token![,]) {
                         args.parse::<Token![,]>()?;
@@ -853,7 +922,7 @@ impl Builder<'_> {
                             _ => {
                                 return Err(Error::new(
                                     name.span(),
-                                    "expected u32 or a DSL struct with scalar fields",
+                                    "expected u32 or a DSL struct",
                                 ));
                             }
                         }
@@ -889,10 +958,7 @@ impl Builder<'_> {
                                 format!("expected 1..={capacity} lists for {:?}", self.policy),
                             ));
                         }
-                        (
-                            Argument::SegmentedPool(s, len, links, record),
-                            Binding::Pool(i, links),
-                        )
+                        (Argument::SegmentedPool(s, len, record), Binding::Pool(i))
                     } else if ty == "Pool" {
                         if self.policy == PoolPolicy::Indexed {
                             return Err(Error::new(ty.span(), "Indexed requires SegmentedPool"));
@@ -907,16 +973,16 @@ impl Builder<'_> {
                             ));
                         }
                         let kind = match record {
-                            Some(id) => Argument::TypedPool(len, links, id),
-                            None => Argument::Pool(len, links),
+                            Some(id) => Argument::TypedPool(len, id),
+                            None => Argument::Pool(len),
                         };
-                        (kind, Binding::Pool(i, links))
+                        (kind, Binding::Pool(i))
                     } else {
                         let kind = match record {
-                            Some(id) => Argument::TypedArena(len, links, id),
-                            None => Argument::Arena(len, links),
+                            Some(id) => Argument::TypedArena(len, id),
+                            None => Argument::Arena(len),
                         };
-                        (kind, Binding::Arena(i, len, links))
+                        (kind, Binding::Arena(i))
                     }
                 } else if ty == "Array" {
                     args.parse::<Token![<]>()?;
@@ -932,7 +998,14 @@ impl Builder<'_> {
                     (Argument::Cell, Binding::Cell(i))
                 }
             } else {
-                let ty = self.declared_type(&ty)?;
+                let ty = if ty == "Ref" {
+                    args.parse::<Token![<]>()?;
+                    references.push((i, name(&args)?));
+                    args.parse::<Token![>]>()?;
+                    Type::Ref(usize::MAX)
+                } else {
+                    self.signature_type(&ty)?
+                };
                 let width = self
                     .values
                     .width(ty)
@@ -965,17 +1038,25 @@ impl Builder<'_> {
                 args.parse::<Token![,]>()?;
             }
         }
+        for (i, region) in references {
+            self.program.arguments[i] = Argument::Typed(self.reference_type(&region)?);
+        }
         input.parse::<Token![->]>()?;
         let ty = name(input)?;
-        self.result = self.declared_type(&ty)?;
+        self.result = if ty == "Ref" {
+            input.parse::<Token![<]>()?;
+            let t = self.reference_type(&name(input)?)?;
+            input.parse::<Token![>]>()?;
+            t
+        } else {
+            self.signature_type(&ty)?
+        };
         let body;
         let braces = braced!(body in input);
         self.block(&body, Block::Function, None)?;
         let policy = self.policy_suffix();
-        let program = self
-            .program
-            .verify_values(self.policy, self.result, self.values)
-            .map_err(|error| {
+        let program =
+            verify(self.program, self.policy, self.result, self.values).map_err(|error| {
                 let (span, iteration) = error
                     .pc
                     .map_or((braces.span.close(), None), |pc| self.spans[pc]);
@@ -1314,7 +1395,7 @@ impl Builder<'_> {
             }
         } else if op == "free" {
             let id = name(&args)?;
-            let Binding::Pool(i, _) = self.resolve(&id)? else {
+            let Binding::Pool(i) = self.resolve(&id)? else {
                 return Err(Error::new(id.span(), "expected pool argument"));
             };
             args.parse::<Token![,]>()?;
@@ -1442,16 +1523,19 @@ impl Builder<'_> {
             input.parse::<Token![.]>()?;
             let field = name(input)?;
             let record = &self.values.records[i];
-            let index = self
+            let (index, ty, _, _) = self
                 .values
-                .definitions
-                .structure(record.id)
+                .projections(record.id)
                 .unwrap()
-                .fields
-                .iter()
-                .position(|(n, _)| field == n)
+                .find(|(_, _, name, child)| child.is_none() && field == *name)
                 .ok_or_else(|| Error::new(field.span(), "unknown struct field"))?;
-            lhs = record.fields[index].1;
+            lhs = if let Type::Struct(id) = ty {
+                let width = self.values.width(ty).unwrap();
+                let fields = record.fields.clone();
+                self.record(id, fields[index..index + width].iter().map(|f| f.1))
+            } else {
+                record.fields[index].1
+            };
         }
         for (span, minus) in negations.into_iter().rev() {
             let expr = if minus {
@@ -1514,6 +1598,7 @@ impl Builder<'_> {
         let args;
         parenthesized!(args in input);
         let mut bindings = Vec::new();
+        let mut references = Vec::new();
         for &kind in helper.arguments() {
             if !bindings.is_empty() {
                 args.parse::<Token![,]>()?;
@@ -1523,18 +1608,14 @@ impl Builder<'_> {
                 Argument::Pool(..) | Argument::TypedPool(..) | Argument::SegmentedPool(..) => {
                     let id = name(&args)?;
                     match self.resolve(&id)? {
-                        actual @ Binding::Pool(i, _) if self.program.arguments[i] == kind => actual,
+                        actual @ Binding::Pool(i) if self.program.arguments[i] == kind => actual,
                         _ => return Err(Error::new(id.span(), "expected pool of matching shape")),
                     }
                 }
-                Argument::Arena(len, links) | Argument::TypedArena(len, links, _) => {
+                Argument::Arena(_) | Argument::TypedArena(..) => {
                     let id = name(&args)?;
                     match self.resolve(&id)? {
-                        actual @ Binding::Arena(i, n, d)
-                            if n == len && d == links && self.program.arguments[i] == kind =>
-                        {
-                            actual
-                        }
+                        actual @ Binding::Arena(i) if self.program.arguments[i] == kind => actual,
                         _ => return Err(Error::new(id.span(), "expected arena of matching shape")),
                     }
                 }
@@ -1551,7 +1632,9 @@ impl Builder<'_> {
                     let at = args.span();
                     let v = self.expression(&args)?;
                     // Check even unused parameters before substitution.
-                    if Some(self.value_type(v)) != kind.value_type()
+                    if let Argument::Typed(Type::Ref(i)) = kind {
+                        references.push((at, self.value_type(v), i));
+                    } else if Some(self.value_type(v)) != kind.value_type()
                         || matches!(kind, Argument::Typed(Type::Struct(_)))
                             && !matches!(v, Value::Record(_))
                     {
@@ -1564,17 +1647,30 @@ impl Builder<'_> {
         if !args.is_empty() {
             return Err(args.error("unexpected argument"));
         }
+        for (at, actual, i) in references {
+            if actual != Type::Ref(bindings[i].region()) {
+                return Err(Error::new(
+                    at,
+                    "reference argument belongs to a different region",
+                ));
+            }
+        }
         self.call_depth -= 1;
         self.inline(span, lowered, bindings)
     }
 
-    fn inline(&mut self, span: Span, lowered: &Lowered, bindings: Vec<Binding>) -> Result<Value> {
+    fn inline(
+        &mut self,
+        span: Span,
+        lowered: &Lowered<VerifiedHelper>,
+        bindings: Vec<Binding>,
+    ) -> Result<Value> {
         let helper = &lowered.program;
         let spans = &lowered.spans;
         let base = self.program.instructions.len() + 1;
         let dst = self.types.len();
         let end = base + helper.instructions().len();
-        let result = helper.result_type();
+        let result = substitute_type(helper.result_type(), &bindings);
         let width = self.values.width(result).unwrap();
         if dst + width > MAX_REGISTERS {
             return Err(self.limit_error(span, "registers", MAX_REGISTERS));
@@ -1742,7 +1838,16 @@ impl Builder<'_> {
                 };
                 v
             };
-            if self.value_type(value) != definition.fields[index].1 {
+            let expected = definition.fields[index].1;
+            let actual = self.value_type(value);
+            let valid = match (expected, actual) {
+                (Type::NodeRef(id), Type::Ref(i)) => {
+                    self.program.arguments[i].node_id() == Some(id)
+                }
+                (Type::Struct(_), _) => actual == expected && matches!(value, Value::Record(_)),
+                _ => actual == expected,
+            };
+            if !valid {
                 return Err(Error::new(field.span(), "field type mismatch"));
             }
             fields[index] = Some(value);
@@ -1754,7 +1859,18 @@ impl Builder<'_> {
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| Error::new(braces.span.close(), "missing struct field"))?;
-        Ok(fields)
+        if !fields.iter().any(|v| matches!(v, Value::Record(_))) {
+            return Ok(fields);
+        }
+        let mut leaves = Vec::with_capacity(MAX_SCALARS);
+        for value in fields {
+            if let Value::Record(i) = value {
+                leaves.extend(self.values.records[i].fields.iter().map(|f| f.1));
+            } else {
+                leaves.push(value);
+            }
+        }
+        Ok(leaves)
     }
 
     fn atom(&mut self, input: ParseStream, allow_struct: bool) -> Result<Value> {
@@ -1843,15 +1959,15 @@ impl Builder<'_> {
         parenthesized!(args in input);
         let expr = if id == "alloc" {
             let arg = name(&args)?;
-            let Binding::Pool(i, _) = self.resolve(&arg)? else {
+            let Binding::Pool(i) = self.resolve(&arg)? else {
                 return Err(Error::new(arg.span(), "expected pool argument"));
             };
             Expression::Alloc(i)
         } else if id == "node" || id == "null" {
             let arg = name(&args)?;
             let i = match self.resolve(&arg)? {
-                Binding::Arena(i, _, _) => i,
-                Binding::Pool(i, _) if id == "null" => i,
+                Binding::Arena(i) => i,
+                Binding::Pool(i) if id == "null" => i,
                 _ => return Err(Error::new(arg.span(), "expected arena argument")),
             };
             if id == "null" {
@@ -1911,6 +2027,11 @@ impl Builder<'_> {
             .unwrap();
         let dst = self.types.len();
         self.allocate(span, ty)?;
+        for t in &mut self.types[dst..] {
+            if matches!(t, Type::NodeRef(_)) {
+                *t = Type::Ref(i);
+            }
+        }
         self.emit(span, Instruction::ReadNode { dst, slot })?;
         Ok(match ty {
             Type::Struct(id) => self.record(id, (dst..self.types.len()).map(Value::Register)),
@@ -1988,6 +2109,13 @@ fn substitute_value(v: Value, args: &[Binding], offsets: Relocation, values: &Va
     }
 }
 
+fn substitute_type(ty: Type, args: &[Binding]) -> Type {
+    match ty {
+        Type::Ref(i) => Type::Ref(args[i].region()),
+        _ => ty,
+    }
+}
+
 fn substitute(
     op: Instruction,
     args: &[Binding],
@@ -2031,7 +2159,7 @@ fn substitute(
             id,
             arms: offsets.arms + arms,
             end: pc + end,
-            result: result.map(|(dst, ty)| (reg + dst, ty)),
+            result: result.map(|(dst, ty)| (reg + dst, substitute_type(ty, args))),
         },
         Yield(v) => Yield(val(v)),
         Let(i, expr) => Let(
@@ -2092,11 +2220,11 @@ fn substitute(
         TypedInline { dst, end, result } => TypedInline {
             dst: reg + dst,
             end: pc + end,
-            result,
+            result: substitute_type(result, args),
         },
         Reserve { dst, result } => Reserve {
             dst: dst + reg,
-            result,
+            result: substitute_type(result, args),
         },
         Abort(v) => Abort(val(v)),
         Check(v) => Check(val(v)),

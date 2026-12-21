@@ -161,7 +161,7 @@ fn g01_reject_implicit_conversions_and_invalid_operands_before_codegen() {
     ] {
         let source = format!(
             "pub struct S{{n:i64}} pub enum E{{X{{n:i32}}}}
-            pub transaction t(n:u32,s:S,e:E,q:Array<1>,a:Arena<1,1>)->u32{{
+            pub transaction t(n:u32,s:S,e:E,q:Array<1>,a:Arena<1>)->u32{{
                 if false {{let z={bad};}} 0
             }}"
         );
@@ -170,7 +170,7 @@ fn g01_reject_implicit_conversions_and_invalid_operands_before_codegen() {
     for bad in [
         "write(x, 1i32);",
         "write(q[0], 1u64);",
-        "write(a[node(a,0)].value, 1i64);",
+        "write(a[node(a,0)], 1i64);",
         "check(1i32);",
         "abort(0u64);",
         "if 1i64 {retry();}",
@@ -180,7 +180,7 @@ fn g01_reject_implicit_conversions_and_invalid_operands_before_codegen() {
         "let mut y=1i64; for i in 0..1 {y=i;}",
     ] {
         let source = format!(
-            "fn unused(x:Var,q:Array<1>,a:Arena<1,1>)->i64{{ if false {{ {bad} }} 0i64 }}
+            "fn unused(x:Var,q:Array<1>,a:Arena<1>)->i64{{ if false {{ {bad} }} 0i64 }}
              pub transaction t()->u32{{0}}"
         );
         assert!(program(&source).is_err(), "{bad}");
@@ -189,7 +189,7 @@ fn g01_reject_implicit_conversions_and_invalid_operands_before_codegen() {
         "fn unused(x:i32)->i64{x} pub transaction t()->u32{0}",
         "fn unused(x:i32)->u32{0} pub transaction t()->u32{unused(1)}",
         "pub transaction t(x:Array<1i32>)->u32{0}",
-        "pub transaction t(x:Pool<1u64,1>)->u32{0}",
+        "pub transaction t(x:Pool<1u64>)->u32{0}",
         "pub transaction t(x:Arena<1,1i64>)->u32{0}",
         "pub enum E{A,B} pub transaction t()->i64{match E::A{E::A=>{1i64}, E::B=>{1}}}",
     ] {

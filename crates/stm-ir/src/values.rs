@@ -177,6 +177,10 @@ impl Definitions {
         Self(Arc::new(Table { types, index }))
     }
 
+    pub fn is_valid(&self) -> bool {
+        self.0.index.is_ok()
+    }
+
     pub fn structure(&self, id: usize) -> Option<&StructDef> {
         match self.get(id)? {
             TypeDef::Struct(d) => Some(d),
@@ -200,11 +204,44 @@ impl Definitions {
             .copied()
     }
 
+    /// Nodes may contain references to themselves and embedded scalar records.
+    /// Neither kind is a plain value at the transaction ABI.
+    pub fn is_node(&self, id: usize) -> bool {
+        self.structure(id)
+            .is_some_and(|d| d.fields.iter().any(|f| !f.1.is_scalar()))
+    }
+
+    pub fn has_refs(&self, id: usize) -> bool {
+        self.structure(id)
+            .is_some_and(|d| d.fields.iter().any(|f| matches!(f.1, Type::NodeRef(_))))
+    }
+
     fn index(types: &[TypeDef]) -> Result<HashMap<String, usize>, Error> {
-        let validate_fields = |def: &StructDef| {
+        let validate_fields = |def: &StructDef, owner: Option<usize>| {
+            let mut width = 0;
             let mut fields = HashSet::new();
             for (field, ty) in &def.fields {
-                if !identifier(field) || !fields.insert(field) || !ty.is_scalar() {
+                if !identifier(field) || !fields.insert(field) {
+                    return Err(Error::InvalidType);
+                }
+                width += match *ty {
+                    t if t.is_scalar() => 1,
+                    Type::NodeRef(id) if owner == Some(id) => 1,
+                    Type::Struct(id) if owner.is_some() => {
+                        let Some(TypeDef::Struct(inner)) = types.get(id) else {
+                            return Err(Error::InvalidType);
+                        };
+                        // Bound the inspection even for a malformed forward declaration.
+                        if inner.fields.len() > MAX_SCALARS
+                            || !inner.fields.iter().all(|f| f.1.is_scalar())
+                        {
+                            return Err(Error::InvalidType);
+                        }
+                        inner.fields.len()
+                    }
+                    _ => return Err(Error::InvalidType),
+                };
+                if width > MAX_SCALARS {
                     return Err(Error::InvalidType);
                 }
             }
@@ -224,7 +261,7 @@ impl Definitions {
                     if !(1..=MAX_SCALARS).contains(&d.fields.len()) {
                         return Err(Error::InvalidType);
                     }
-                    validate_fields(d)?;
+                    validate_fields(d, Some(id))?;
                 }
                 TypeDef::Enum(d) => {
                     if !(1..=MAX_VARIANTS).contains(&d.variants.len()) {
@@ -238,7 +275,7 @@ impl Definitions {
                         {
                             return Err(Error::InvalidType);
                         }
-                        validate_fields(variant)?;
+                        validate_fields(variant, None)?;
                     }
                 }
             }
@@ -266,7 +303,7 @@ impl NodeField {
 }
 
 impl Values {
-    /// Only validated scalar components have a storage representation.
+    /// Scalar and reference leaves are stored in declaration order.
     /// The sum is at most twice MAX_SCALARS, independently of the Rust ABI.
     pub fn node_fields(&self, ty: Type) -> Option<impl Iterator<Item = NodeField> + Clone + '_> {
         if !ty.is_scalar() && !matches!(ty, Type::Struct(_)) {
@@ -298,8 +335,20 @@ impl Values {
     pub fn width(&self, ty: Type) -> Option<usize> {
         self.definitions.0.index.as_ref().ok()?;
         match ty {
-            t if t.is_scalar() => Some(1),
-            Type::Struct(id) => Some(self.definitions.structure(id)?.fields.len()),
+            t if t.is_scalar() || matches!(t, Type::Ref(_)) => Some(1),
+            Type::Struct(id) => Some(
+                self.definitions
+                    .structure(id)?
+                    .fields
+                    .iter()
+                    .map(|f| match f.1 {
+                        Type::Struct(child) => {
+                            self.definitions.structure(child).unwrap().fields.len()
+                        }
+                        _ => 1,
+                    })
+                    .sum(),
+            ),
             Type::Enum(id) => Some(
                 1 + self
                     .definitions
@@ -316,13 +365,57 @@ impl Values {
     pub fn components(&self, ty: Type) -> Option<impl Iterator<Item = Type> + Clone + '_> {
         let width = self.width(ty)?;
         let fields = match ty {
-            Type::Struct(id) => Some(&self.definitions.structure(id)?.fields),
-            _ => None,
+            Type::Struct(id) => &self.definitions.structure(id)?.fields[..],
+            _ => &[],
         };
-        Some((0..width).map(move |i| match fields {
-            Some(fields) => fields[i].1,
-            None if i > 0 => Type::EnumPayload,
-            None => ty,
+        let leaves = fields.iter().flat_map(move |f| {
+            let children = match f.1 {
+                Type::Struct(id) => &self.definitions.structure(id).unwrap().fields[..],
+                _ => std::slice::from_ref(f),
+            };
+            children.iter().map(|f| f.1)
+        });
+        Some(
+            leaves.chain(
+                (0..if fields.is_empty() { width } else { 0 })
+                    .map(move |i| if i > 0 { Type::EnumPayload } else { ty }),
+            ),
+        )
+    }
+
+    /// Bind self references only when reading a node in a concrete region.
+    pub fn node_components(
+        &self,
+        ty: Type,
+        region: usize,
+    ) -> Option<impl Iterator<Item = Type> + '_> {
+        Some(self.components(ty)?.map(move |t| match t {
+            Type::NodeRef(_) => Type::Ref(region),
+            _ => t,
+        }))
+    }
+
+    /// Preorder indices name both an embedded record and each of its leaves.
+    /// The flat index addresses registers, never a raw storage word.
+    pub fn projections(
+        &self,
+        id: usize,
+    ) -> Option<impl Iterator<Item = (usize, Type, &str, Option<&str>)> + '_> {
+        self.definitions.0.index.as_ref().ok()?;
+        let fields = &self.definitions.structure(id)?.fields;
+        let mut flat = 0;
+        Some(fields.iter().flat_map(move |(name, ty)| {
+            let start = flat;
+            let children = match *ty {
+                Type::Struct(child) => &self.definitions.structure(child).unwrap().fields[..],
+                _ => &[],
+            };
+            flat += children.len().max(1);
+            std::iter::once((start, *ty, name.as_str(), None)).chain(
+                children.iter().enumerate().map(move |(j, (child, t))| {
+                    (start + j, *t, name.as_str(), Some(child.as_str()))
+                }),
+            )
         }))
     }
 

@@ -443,10 +443,10 @@ fn forbid_entry_fallthrough_and_helper_to_arm_escape() {
 fn yield_cannot_export_slots_refs_or_private_management_temporaries() {
     for (arg, expr, reg, expected) in [
         (Array(1), Resolve(1, Constant(0)), 0, Error::TypeMismatch),
-        (Arena(1, 1), Node(1, Constant(0)), 0, Error::TypeMismatch),
-        (Pool(1, 1), Root(1), 0, Error::TypeMismatch),
-        (Pool(1, 1), Alloc(1), 0, Error::TypeMismatch),
-        (Pool(1, 1), Alloc(1), 1, Error::InvalidRegister),
+        (Arena(1), Node(1, Constant(0)), 0, Error::TypeMismatch),
+        (Pool(1), Root(1), 0, Error::TypeMismatch),
+        (Pool(1), Alloc(1), 0, Error::TypeMismatch),
+        (Pool(1), Alloc(1), 1, Error::InvalidRegister),
     ] {
         let mut v = values();
         arms(&mut v, &[(0, 1), (1, 3)]);

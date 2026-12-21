@@ -82,10 +82,9 @@ impl<
     const N: usize,
     const S: usize,
     const L: u32,
-    const D: u32,
     T: NodeCells,
     M: SegmentedPolicy,
-> PoolStore<B, N, S, L, D, T, M>
+> PoolStore<B, N, S, L, T, M>
 {
     /// Conservative per-attempt limits for all phases, including publication.
     pub const fn growth_bounds() -> Option<ManagementBounds> {
@@ -208,7 +207,7 @@ pub type PrepareResult<'a, O> = Result<Prepared<'a, O>, CancelReport<'a, O>>;
 /// ```compile_fail,E0382
 /// use stm_backends::Tl2;
 /// use stm_host::{Manager, PoolStore, Reservation};
-/// fn duplicate(r: Reservation<'_, PoolStore<Tl2,14,2,1,1>>, cx: &mut Manager<Tl2>) {
+/// fn duplicate(r: Reservation<'_, PoolStore<Tl2,14,2,1>>, cx: &mut Manager<Tl2>) {
 ///     let prepared = r.prepare(cx);
 ///     let _ = r.cancel(cx);
 /// }
@@ -233,7 +232,7 @@ pub struct Prepared<'a, O: PoolOwner> {
 /// ```compile_fail,E0599
 /// use stm_backends::Tl2;
 /// use stm_host::{Cancellation, Manager, PoolStore};
-/// fn restart(r: Cancellation<'_, PoolStore<Tl2,14,2,1,1>>, cx: &mut Manager<Tl2>) {
+/// fn restart(r: Cancellation<'_, PoolStore<Tl2,14,2,1>>, cx: &mut Manager<Tl2>) {
 ///     let _ = r.publish(cx);
 /// }
 /// ```
@@ -312,15 +311,8 @@ impl From<BeginError> for Failure {
     }
 }
 
-impl<
-    B: SegmentedBackend,
-    const N: usize,
-    const S: usize,
-    const L: u32,
-    const D: u32,
-    T,
-    M: SegmentedPolicy,
-> PoolStore<B, N, S, L, D, T, M>
+impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
+    PoolStore<B, N, S, L, T, M>
 {
     /// Consume the stopped store. Retain the committed header, including
     /// any stranded reservation, and yield only published cells in slot order.
@@ -446,16 +438,15 @@ impl<
     const N: usize,
     const S: usize,
     const L: u32,
-    const D: u32,
     T: NodeCells,
     M: SegmentedPolicy,
-> Reservation<'a, PoolStore<B, N, S, L, D, T, M>>
+> Reservation<'a, PoolStore<B, N, S, L, T, M>>
 {
     /// Initialize outside STM. Allocation failure starts a separate cancel request.
     pub fn prepare<const R: usize, const W: usize>(
         self,
         manager: &mut SizedManager<B, R, W>,
-    ) -> PrepareResult<'a, PoolStore<B, N, S, L, D, T, M>> {
+    ) -> PrepareResult<'a, PoolStore<B, N, S, L, T, M>> {
         let width = self.db.store.width;
         #[cfg(test)]
         let width = manager.probe.allocation_size(width);
@@ -466,7 +457,7 @@ impl<
                 return Err(GrowthError::Mismatch);
             }
             let restore = ((id as usize) < high).then_some(self.db);
-            let cells = PoolStore::<B, N, S, L, D, T, M>::allocate(width, id, None, restore)?;
+            let cells = PoolStore::<B, N, S, L, T, M>::allocate(width, id, None, restore)?;
             let fresh = if restore.is_none() {
                 let len = L as usize;
                 #[cfg(test)]
@@ -499,7 +490,7 @@ impl<
     pub fn cancel<const R: usize, const W: usize>(
         self,
         manager: &mut SizedManager<B, R, W>,
-    ) -> CancelReport<'a, PoolStore<B, N, S, L, D, T, M>> {
+    ) -> CancelReport<'a, PoolStore<B, N, S, L, T, M>> {
         Cancellation {
             reserved: self,
             cause: CancelCause::Requested,
@@ -508,22 +499,14 @@ impl<
     }
 }
 
-impl<
-    'a,
-    B: SegmentedBackend,
-    const N: usize,
-    const S: usize,
-    const L: u32,
-    const D: u32,
-    T,
-    M: SegmentedPolicy,
-> Prepared<'a, PoolStore<B, N, S, L, D, T, M>>
+impl<'a, B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
+    Prepared<'a, PoolStore<B, N, S, L, T, M>>
 {
     /// Retry only publication, returning the original allocation on failure.
     pub fn publish<const R: usize, const W: usize>(
         mut self,
         manager: &mut SizedManager<B, R, W>,
-    ) -> GrowthReport<(), PublishFailure<'a, PoolStore<B, N, S, L, D, T, M>>> {
+    ) -> GrowthReport<(), PublishFailure<'a, PoolStore<B, N, S, L, T, M>>> {
         let GrowthReport {
             result,
             attempts,
@@ -551,7 +534,7 @@ impl<
     pub fn cancel<const R: usize, const W: usize>(
         self,
         manager: &mut SizedManager<B, R, W>,
-    ) -> CancelReport<'a, PoolStore<B, N, S, L, D, T, M>> {
+    ) -> CancelReport<'a, PoolStore<B, N, S, L, T, M>> {
         drop(self.cells);
         drop(self.fresh);
         Cancellation {
@@ -562,21 +545,13 @@ impl<
     }
 }
 
-impl<
-    'a,
-    B: SegmentedBackend,
-    const N: usize,
-    const S: usize,
-    const L: u32,
-    const D: u32,
-    T,
-    M: SegmentedPolicy,
-> Cancellation<'a, PoolStore<B, N, S, L, D, T, M>>
+impl<'a, B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
+    Cancellation<'a, PoolStore<B, N, S, L, T, M>>
 {
     pub fn resume<const R: usize, const W: usize>(
         self,
         manager: &mut SizedManager<B, R, W>,
-    ) -> CancelReport<'a, PoolStore<B, N, S, L, D, T, M>> {
+    ) -> CancelReport<'a, PoolStore<B, N, S, L, T, M>> {
         let GrowthReport {
             result,
             attempts,

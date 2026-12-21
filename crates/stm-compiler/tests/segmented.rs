@@ -12,18 +12,18 @@ fn dynamic_shape_is_nominal_and_selects_each_policy() {
             .program
             .program_hash()
     };
-    let h = hash("SegmentedPool<2,3,1>");
-    assert_eq!(h, hash("SegmentedPool<2,3,1,u32>"));
-    assert_ne!(h, hash("SegmentedPool<3,2,1>"));
-    assert_ne!(h, hash("Pool<6,1>"));
+    let h = hash("SegmentedPool<2,3>");
+    assert_eq!(h, hash("SegmentedPool<2,3,u32>"));
+    assert_ne!(h, hash("SegmentedPool<3,2>"));
+    assert_ne!(h, hash("Pool<6>"));
     for p in [
-        "SegmentedPool<0,3,1>",
-        "SegmentedPool<1,0,1>",
+        "SegmentedPool<0,3>",
+        "SegmentedPool<1,0>",
         "SegmentedPool<1,1,3>",
-        "SegmentedPool<2,1073741824,1>",
-        "SegmentedPool<1,2,1,bool>",
-        "SegmentedPool<1,1,1>,q:Pool<1,1>",
-        "SegmentedPool<1,1,1>,q:SegmentedPool<1,1,1>",
+        "SegmentedPool<2,1073741824>",
+        "SegmentedPool<1,2,bool>",
+        "SegmentedPool<1,1>,q:Pool<1>",
+        "SegmentedPool<1,1>,q:SegmentedPool<1,1>",
     ] {
         assert!(compile(src(p)).is_err(), "{p}");
     }
@@ -34,17 +34,17 @@ fn dynamic_shape_is_nominal_and_selects_each_policy() {
         PoolPolicy::WorkerFreeList(1),
         PoolPolicy::Indexed,
     ] {
-        let module = compile_for(src("SegmentedPool<2,2,1>"), policy).unwrap();
+        let module = compile_for(src("SegmentedPool<2,2>"), policy).unwrap();
         assert_eq!(module.transactions[0].program.pool_policy(), policy);
-        assert!(compile_for(src("SegmentedPool<2,2,1>,q:Pool<1,1>"), policy).is_err());
+        assert!(compile_for(src("SegmentedPool<2,2>,q:Pool<1>"), policy).is_err());
     }
     assert!(
-        compile_for(src("Pool<4,1>"), PoolPolicy::Indexed)
+        compile_for(src("Pool<4>"), PoolPolicy::Indexed)
             .unwrap_err()
             .to_string()
             .contains("Indexed requires SegmentedPool")
     );
-    let mixed = "pub mod m { fn helper(p:SegmentedPool<3,2,1>)->u32{0} pub transaction f(p:SegmentedPool<2,3,1>)->u32{helper(p)} }";
+    let mixed = "pub mod m { fn helper(p:SegmentedPool<3,2>)->u32{0} pub transaction f(p:SegmentedPool<2,3>)->u32{helper(p)} }";
     assert!(compile(mixed.parse().unwrap()).is_err());
 }
 
@@ -52,8 +52,8 @@ fn dynamic_shape_is_nominal_and_selects_each_policy() {
 fn mixed_modules_reconstruct_each_specialization() {
     use PoolPolicy::*;
     let src = "pub mod m {
-        pub transaction f(p:Pool<7,1>)->u32{let q=alloc(p);0}
-        pub transaction g(p:SegmentedPool<2,2,1>)->u32{let q=alloc(p);0}
+        pub transaction f(p:Pool<7>)->u32{let q=alloc(p);0}
+        pub transaction g(p:SegmentedPool<2,2>)->u32{let q=alloc(p);0}
     }";
     let (primary, others) =
         stm_compiler::compile_variants(src.parse().unwrap(), &[Bitmap, Indexed, FreeList]).unwrap();
@@ -73,7 +73,7 @@ fn mixed_modules_reconstruct_each_specialization() {
     assert!(compile_for(src.parse().unwrap(), Indexed).is_err());
     assert!(stm_compiler::compile_variants(src.parse().unwrap(), &[] as &[PoolPolicy]).is_err());
     let src = "pub mod m {
-        fn unused(p:SegmentedPool<1,2147483647,1>)->u32{let q=alloc(p);0}
+        fn unused(p:SegmentedPool<1,2147483647>)->u32{let q=alloc(p);0}
         pub transaction f()->u32{0}
     }";
     assert!(compile(src.parse().unwrap()).is_ok());
@@ -86,8 +86,8 @@ fn worker_lists_use_total_capacity_and_check_helpers() {
     use PoolPolicy::*;
     use stm_compiler::Selection::WorkerLists;
     let body = "pub mod m {
-        fn take(p:SegmentedPool<3,1,1>)->u32{let q=alloc(p);free(p,q);0}
-        pub transaction f(p:SegmentedPool<3,1,1>)->u32{take(p)}
+        fn take(p:SegmentedPool<3,1>)->u32{let q=alloc(p);free(p,q);0}
+        pub transaction f(p:SegmentedPool<3,1>)->u32{take(p)}
     }";
     let default = compile_for(body.parse().unwrap(), WorkerLists).unwrap();
     assert_eq!(
@@ -109,7 +109,11 @@ fn worker_lists_use_total_capacity_and_check_helpers() {
 fn excessive_scans_are_rejected_only_when_selected() {
     use PoolPolicy::*;
     let src = |n: u32| {
-        format!("pub mod m {{ pub transaction take(p:SegmentedPool<1,{n},1>)->u32{{let q=alloc(p);0}} }}").parse().unwrap()
+        format!(
+            "pub mod m {{ pub transaction take(p:SegmentedPool<1,{n}>)->u32{{let q=alloc(p);0}} }}"
+        )
+        .parse()
+        .unwrap()
     };
     for (policy, n, limit) in [
         (Bitmap, 57 * 32 + 1, "limit 64"),
@@ -155,7 +159,7 @@ fn indexed_only_mixed_macro_keeps_default_fixed_variants() {
                 p.effects().read_bound(),
                 p.effects().write_bound()
             ),
-            (764490073178909930, 52, 16, 15)
+            (4045666594674554380, 50, 16, 13)
         );
         variants.push(m.transactions[1].program.pool_policy());
     }

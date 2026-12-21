@@ -48,6 +48,15 @@ impl Fingerprint {
     fn ty(&mut self, ty: Type) {
         match ty {
             Type::U32 => self.byte(0),
+            Type::NodeRef(id) => {
+                self.byte(7);
+                self.ty(Type::Struct(id));
+            }
+            Type::Ref(i) => {
+                self.typed = true;
+                self.byte(8);
+                self.number(i);
+            }
             Type::Struct(id) | Type::Enum(id) => {
                 self.typed = true;
                 self.byte(if matches!(ty, Type::Enum(_)) { 3 } else { 2 });
@@ -193,6 +202,12 @@ impl Fingerprint {
                 self.number(i);
                 return;
             }
+            CheckRef(i, value) => {
+                self.byte(43);
+                self.number(i);
+                self.value(value);
+                return;
+            }
             CheckBool(word) => {
                 self.byte(31);
                 self.number(word);
@@ -249,9 +264,9 @@ impl VerifiedProgram {
                 }
                 Argument::Cell => hash.byte(0),
                 Argument::Scalar => hash.byte(1),
-                Argument::SegmentedPool(s, l, d, record) => {
-                    // Tag 8 described the 13-word header without a table generation.
-                    hash.byte(9);
+                Argument::SegmentedPool(s, l, record) => {
+                    // Tags 3, 4 and 6 through 9 included a fixed link count.
+                    hash.byte(10);
                     match self.pool_policy() {
                         PoolPolicy::FreeList => hash.byte(0),
                         PoolPolicy::Bitmap => hash.byte(1),
@@ -264,7 +279,7 @@ impl VerifiedProgram {
                         }
                         PoolPolicy::Indexed => hash.byte(4),
                     }
-                    for n in [s, l, d] {
+                    for n in [s, l] {
                         for byte in n.to_le_bytes() {
                             hash.byte(byte);
                         }
@@ -276,13 +291,13 @@ impl VerifiedProgram {
                         hash.ty(Type::U32);
                     }
                 }
-                Argument::Pool(len, links) | Argument::TypedPool(len, links, _) => {
+                Argument::Pool(len) | Argument::TypedPool(len, _) => {
                     if let Some(id) = arg.node_id() {
-                        hash.byte(7);
+                        hash.byte(11);
                         hash.ty(Type::Struct(id));
                         hash.number(self.values().node_cells(id).unwrap());
                     } else {
-                        hash.byte(4);
+                        hash.byte(12);
                     }
                     let (policy, split) = match self.pool_policy() {
                         PoolPolicy::FreeList => (0, 1u32),
@@ -292,25 +307,20 @@ impl VerifiedProgram {
                         PoolPolicy::Indexed => unreachable!("verified fixed pool"),
                     };
                     hash.byte(policy);
-                    for byte in len
-                        .to_le_bytes()
-                        .into_iter()
-                        .chain(links.to_le_bytes())
-                        .chain(split.to_le_bytes())
-                    {
+                    for byte in len.to_le_bytes().into_iter().chain(split.to_le_bytes()) {
                         hash.byte(byte);
                     }
                 }
-                Argument::Arena(len, links) => {
-                    hash.byte(3);
-                    for byte in len.to_le_bytes().into_iter().chain(links.to_le_bytes()) {
+                Argument::Arena(len) => {
+                    hash.byte(13);
+                    for byte in len.to_le_bytes() {
                         hash.byte(byte);
                     }
                 }
-                Argument::TypedArena(len, links, id) => {
-                    hash.byte(6);
+                Argument::TypedArena(len, id) => {
+                    hash.byte(14);
                     hash.ty(Type::Struct(*id));
-                    for byte in len.to_le_bytes().into_iter().chain(links.to_le_bytes()) {
+                    for byte in len.to_le_bytes() {
                         hash.byte(byte);
                     }
                     hash.number(self.values().node_cells(*id).unwrap());
@@ -424,11 +434,11 @@ impl VerifiedProgram {
                         hash.byte(31);
                         hash.byte(i as u8);
                     }
-                    Expression::Field(i, r, link) => {
+                    Expression::Field(i, r, field) => {
                         hash.byte(32);
                         hash.byte(i as u8);
                         hash.value(r);
-                        hash.byte(link.map_or(0, |j| j as u8 + 1));
+                        hash.byte(field.map_or(0, |j| j as u8 + 1));
                     }
                     Expression::NodeValue(i, r, field) => {
                         hash.byte(47);
@@ -559,6 +569,21 @@ impl VerifiedProgram {
         }
         if hash.typed {
             // Types are numbered at first use (arguments, result, instructions).
+            // Embedded payloads can be used only through a node, never as
+            // independent operands. Include their definitions in the same
+            // first-use order without hashing unrelated declarations.
+            for i in 0..hash.definitions.len() {
+                if let Some(def) = self.values().definitions.structure(hash.definitions[i]) {
+                    for (_, t) in &def.fields {
+                        if let Type::Struct(id) = t {
+                            hash.ids.entry(*id).or_insert_with(|| {
+                                hash.definitions.push(*id);
+                                hash.definitions.len() - 1
+                            });
+                        }
+                    }
+                }
+            }
             hash.byte(255);
             hash.number(hash.definitions.len());
             for id in std::mem::take(&mut hash.definitions) {

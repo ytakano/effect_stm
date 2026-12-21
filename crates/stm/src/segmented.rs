@@ -28,9 +28,7 @@ pub mod header {
 }
 
 /// A shape tag carried by the store and the generated binding.
-pub struct SegmentedPool<const S: usize, const L: u32, const D: u32, M, T = u32>(
-    PhantomData<(M, T)>,
-);
+pub struct SegmentedPool<const S: usize, const L: u32, M, T = u32>(PhantomData<(M, T)>);
 
 /// Implemented by generated record types and the scalar default.
 pub trait NodeCells {
@@ -42,7 +40,7 @@ impl NodeCells for u32 {
 
 pub struct Cell;
 pub struct Array<const L: u32>;
-pub struct Arena<const L: u32, const D: u32>;
+pub struct Arena<const L: u32>;
 
 pub struct Handle<'a, O, Kind> {
     owner: &'a O,
@@ -131,16 +129,12 @@ pub trait PoolOwner: SegmentedStore + Sized {
             usize::try_from(L).map_err(|_| Error::OutOfBounds)?,
         )
     }
-    fn arena<const L: u32, const D: u32>(
-        &self,
-        slot: usize,
-    ) -> Result<Handle<'_, Self, Arena<L, D>>, Error> {
-        if L == 0 || !matches!(D, 1 | 2) {
+    fn arena<const L: u32>(&self, slot: usize) -> Result<Handle<'_, Self, Arena<L>>, Error> {
+        if L == 0 {
             return Err(Error::OutOfBounds);
         }
         let len = usize::try_from(L)
             .ok()
-            .and_then(|n| n.checked_mul(1 + D as usize))
             .and_then(|n| n.checked_add(1))
             .ok_or(Error::OutOfBounds)?;
         region(self, slot, len)

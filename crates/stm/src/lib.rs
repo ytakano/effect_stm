@@ -29,10 +29,10 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Compile a module of bounded transactions and its typed store API.
 ///
 /// A `pub mod` contains one or more `pub transaction` definitions taking
-/// `Var`, `Array<L>`, `Arena<L, D>` and `Pool<L, D>` handles. Inputs and
+/// `Var`, `Array<L>`, `Arena<L>` and `Pool<L>` handles. Inputs and
 /// results can be `u32`, `i32`, `u64`, `i64`, `bool` or module-local structs such as
 /// `pub struct Update { next: u32, enabled: bool }`. The macro generates a
-/// public Copy type with public scalar fields. Construct it by naming every
+/// public Copy type for these value records. Construct it by naming every
 /// field exactly once. Expressions run in source order. Access a field with
 /// `x.next`. Booleans support `true`, `false`, `!` and `==`.
 ///
@@ -74,34 +74,36 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// iterations. Assign it once at the end of the body. After the loop it
 /// becomes immutable. Nested loops, including those in helpers, are rejected.
 ///
-/// An arena created by `db.arena::<L, D>(base)` has a root followed by
-/// `L` nodes. Each node holds a value and `D` links (one or two). Use
-/// `a.root`, `a[p].value` and `a[p].link[0]` as locations. Link indices
-/// must be literals. References from `node(a, i)` (zero-based), `null(a)`
-/// and reads of the root or links are local to the attempt and the arena
-/// argument. Compare them with `is_null(p)` or `same_ref(p, q)`. The stored
-/// encoding is zero for null and one plus the index otherwise. Invalid
-/// codes, invalid indices and null dereferences give [`Error::OutOfBounds`].
-/// Detaching a node leaves it allocated. Keep aliases consistent with the
-/// layout, since ordinary handles may also write arena cells.
+/// An arena created by `db.arena::<L>(base)` has a root followed by
+/// `L` scalar nodes. Use `a.root` and `a[p]` as locations. References
+/// from `node(a, i)` (zero-based), `null(a)` and reads of the root or
+/// reference fields are local to the attempt and the arena argument.
+/// Compare them with `is_null(p)` or `same_ref(p, q)`. The stored encoding
+/// is zero for null and one plus the index otherwise. Invalid codes, invalid
+/// indices and null dereferences give [`Error::OutOfBounds`]. Detaching a
+/// node leaves it allocated. Keep aliases consistent with the layout, since
+/// ordinary handles may also write scalar arena cells.
 ///
-/// For a module-local record with scalar fields, e.g. `Reading`, use
-/// `Arena<L, D, Reading>` in the DSL. Create the store with
-/// `Stm::<B, N>::with_typed_arena::<L, D, Reading>(base)` and obtain the
+/// To store records, declare a module-local type such as
+/// `pub struct Node { item: Reading, next: Ref<Node> }` and use
+/// `Arena<L, Node>` in the DSL. Create the store with
+/// `Stm::<B, N>::with_typed_arena::<L, Node>(base)` and obtain the
 /// handle with `db.typed_arena()`. The root is followed by L zeroed nodes.
-/// Each node stores the fields in declaration order, then D links. Use
-/// `read(a[p].value)` to read the record or `read(a[p].value.id)` to read
-/// one field. Both forms work as write destinations. A whole write resolves
-/// the destination before evaluating the source and logs each cell in order.
+/// Each node stores its fields in declaration order. Use `read(a[p])` for
+/// a whole node or select a field such as `a[p].item.id` or `a[p].next`.
+/// Both forms work as write destinations. A whole write resolves the
+/// destination before evaluating the source and logs each cell in order.
 /// A failed attempt publishes none of these writes. The reservation is
 /// exclusive with a pool, and ordinary handles must lie outside its range.
-/// An explicit third `u32` type argument denotes the original scalar layout.
-/// In records, `bool`, `u32` and `i32` occupy one cell each. A `u64` or
-/// `i64` occupies two consecutive cells, low word first. Signed integers
-/// use two's complement. All selected cells are read before validating
-/// booleans (only 0 and 1 are valid) and reconstructing the typed values.
 ///
-/// Use `Stm::<B, N>::with_pool::<L, D, FreeList>(base)` to reserve a
+/// In records, `Ref<Node>`, `bool`, `u32` and `i32` occupy one cell each.
+/// A `u64` or `i64` occupies two consecutive cells, low word first. Signed
+/// integers use two's complement. All selected cells are read before
+/// validating booleans (only 0 and 1 are valid) and reconstructing values.
+/// Reference fields belong to the same region as their containing node.
+/// References cannot cross the transaction boundary.
+///
+/// Use `Stm::<B, N>::with_pool::<L, FreeList>(base)` to reserve a
 /// fixed pool, then obtain a handle with `db.pool_for_worker(worker_id)`.
 /// The pool has both `root` and `tail`. Use `alloc(p)` to obtain a fresh,
 /// zeroed node, and `free(p, q)` after unlinking it. Allocation in a full
@@ -111,12 +113,13 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Multiple scalar pool arguments in one call must have the same shape and
 /// refer to that reservation. The DSL still distinguishes their references.
 ///
-/// Use `Pool<L, D, Reading>` for a module-local record with scalar fields.
-/// Construct the store with `Stm::<B, N>::with_typed_pool::<L, D, Reading, M>(base)`
+/// Use `Pool<L, Node>` for a module-local node record.
+/// Construct the store with `Stm::<B, N>::with_typed_pool::<L, Node, M>(base)`
 /// and call `db.pool_for_worker(worker_id)` as for a scalar pool. A typed
 /// reservation takes one handle argument. Records and fields support the
-/// same operations as in a typed arena. Allocation clears every value cell
-/// and link. A write checks the original destination generation both before
+/// same operations as in a typed arena. Allocation clears every payload
+/// cell, including the last one used by list policies while the node is
+/// free. A write checks the original destination generation both before
 /// and after evaluating and encoding the source. Reuse of the same number on the
 /// right-hand side therefore causes [`Error::InvalidRef`].
 ///
@@ -136,8 +139,8 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// set. Enable every policy you use explicitly and prefer `Bounds::<M>`
 /// even when building with only one policy.
 ///
-/// For a [`SegmentedPool`] use `SegmentedPool<S,L,D>` or
-/// `SegmentedPool<S,L,D,Reading>` with a [`PoolOwner`] of the matching shape.
+/// For a [`SegmentedPool`] use `SegmentedPool<S,L>` or
+/// `SegmentedPool<S,L,Node>` with a [`PoolOwner`] of the matching shape.
 /// Bind `db.pool()` or `db.pool_for_worker(worker_id)` before calling `run`.
 /// The returned [`SegmentedReport`] distinguishes an initial free-count
 /// shortage from an explicit retry. Unqualified bounds use FreeList if

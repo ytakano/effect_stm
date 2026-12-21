@@ -11,7 +11,6 @@ use crate::{
 #[derive(Debug, Clone, Copy)]
 pub struct PoolLayout {
     pub len: u32,
-    pub links: u32,
     pub cells: u32,
     /// Offset of the first free-list or bitmap cell from the root.
     pub management: u64,
@@ -26,24 +25,22 @@ impl Argument {
     }
 
     pub fn pool_layout(self, values: &Values) -> Option<PoolLayout> {
-        let (len, links, cells) = match self {
-            Self::SegmentedPool(s, l, d, id) => {
+        let (len, cells) = match self {
+            Self::SegmentedPool(s, l, id) => {
                 let cells = match id {
                     None => 1,
                     Some(id) => u32::try_from(values.node_cells(id)?).ok()?,
                 };
-                (s.checked_mul(l)?, d, cells)
+                (s.checked_mul(l)?, cells)
             }
-            Self::Pool(l, d) => (l, d, 1),
-            Self::TypedPool(l, d, id) => (l, d, u32::try_from(values.node_cells(id)?).ok()?),
+            Self::Pool(l) => (l, 1),
+            Self::TypedPool(l, id) => (l, u32::try_from(values.node_cells(id)?).ok()?),
             _ => return None,
         };
-        if !(1..=0x7fff_ffff).contains(&len) || !matches!(links, 1 | 2) {
+        if !(1..=0x7fff_ffff).contains(&len) {
             return None;
         }
-        let stride = u64::from(cells)
-            .checked_add(1)?
-            .checked_add(u64::from(links))?;
+        let stride = u64::from(cells).checked_add(1)?;
         let management = if self.is_segmented() {
             2
         } else {
@@ -51,7 +48,6 @@ impl Argument {
         };
         Some(PoolLayout {
             len,
-            links,
             cells,
             management,
         })
@@ -64,7 +60,7 @@ pub enum PoolPolicy {
     Bitmap,
     HierarchicalBitmap,
     WorkerFreeList(u32),
-    /// A stack of free numbers stored separately from node links. Segmented only.
+    /// A stack of free numbers stored separately from node contents. Segmented only.
     Indexed,
 }
 
@@ -182,6 +178,8 @@ pub enum NodeStep {
     WriteValue(usize),
     /// Check all boolean words before restoring any non-u32 field.
     CheckBool(usize),
+    /// Check a nullable arena reference stored in a complete node.
+    CheckRef(usize, Value),
     Restore(NodeField),
     /// The only word or the low word, followed by the high word if wide.
     Encode(NodeField),
@@ -233,7 +231,7 @@ impl NodeOperation {
     pub(super) fn access(
         argument: usize,
         ty: Type,
-        read: bool,
+        instruction: Instruction,
         node: Option<Value>,
         values: &Values,
     ) -> Result<Self, Error> {
@@ -243,22 +241,20 @@ impl NodeOperation {
             argument,
             steps: Vec::new(),
         };
-        if read {
+        let encoded = |f: &NodeField| !matches!(f.ty, Type::U32 | Type::NodeRef(_));
+        if matches!(instruction, Instruction::ReadNode { .. }) {
             op.steps.extend((0..cells).map(ReadValue));
             for field in fields.clone() {
                 if field.ty == Type::Bool {
                     op.steps.push(CheckBool(field.word));
                 }
             }
-            op.steps
-                .extend(fields.filter(|f| f.ty != Type::U32).map(Restore));
+            op.steps.extend(fields.clone().filter(encoded).map(Restore));
         } else {
-            for field in fields {
-                if field.ty != Type::U32 {
-                    op.steps.push(Encode(field));
-                    if field.words() == 2 {
-                        op.steps.push(EncodeHigh(field));
-                    }
+            for field in fields.clone().filter(encoded) {
+                op.steps.push(Encode(field));
+                if field.words() == 2 {
+                    op.steps.push(EncodeHigh(field));
                 }
             }
             // The RHS can release and reuse the same number. Recheck the
@@ -266,6 +262,35 @@ impl NodeOperation {
             if let Some(reference) = node {
                 op.validate(reference, false);
             }
+        }
+        // Validate all embedded references before exposing the read results
+        // or writing the first word. A pool checks the original destination
+        // generation first, even when the RHS freed and reallocated it.
+        for field in fields.filter(|f| matches!(f.ty, Type::NodeRef(_))) {
+            let reference = match instruction {
+                Instruction::ReadNode { dst, .. } => {
+                    Value::Register(dst.checked_add(field.index).ok_or(Error::InvalidRegister)?)
+                }
+                Instruction::WriteNode {
+                    value: Value::Record(i),
+                    ..
+                } => {
+                    values
+                        .records
+                        .get(i)
+                        .and_then(|r| r.fields.get(field.index))
+                        .ok_or(Error::TypeMismatch)?
+                        .1
+                }
+                _ => return Err(Error::TypeMismatch),
+            };
+            if node.is_some() {
+                op.validate(reference, true);
+            } else {
+                op.steps.push(CheckRef(argument, reference));
+            }
+        }
+        if matches!(instruction, Instruction::WriteNode { .. }) {
             op.steps.extend((0..cells).map(WriteValue));
         }
         Ok(op)
@@ -277,7 +302,7 @@ impl NodeOperation {
         policy: PoolPolicy,
     ) -> Result<Self, Error> {
         let len = layout.len;
-        let clear = layout.cells + layout.links;
+        let clear = layout.cells;
         let mut steps = match policy {
             PoolPolicy::Bitmap => {
                 let leaf = Level {
@@ -287,7 +312,7 @@ impl NodeOperation {
                 };
                 // Reject before allocating or iterating over an unbounded L.
                 // Besides the scan, count the four selection/state/update
-                // steps, two generation steps and clearing value plus links.
+                // steps, two generation steps and clearing the complete node.
                 let words = u64::from(leaf.words());
                 if 2 * words + 6 + u64::from(clear) > MAX_INSTRUCTIONS as u64 {
                     return Err(Error::TooManyInstructions);
@@ -324,7 +349,7 @@ impl NodeOperation {
             PoolPolicy::WorkerFreeList(s) => {
                 // Bound the host expansion before iterating over S. Besides
                 // the scan, count five list steps, two generation steps,
-                // and clearing the value and links. Registers include S
+                // and clearing the complete node. Registers include S
                 // reads, one join, state, next and the public reference.
                 if 2 * u64::from(s) + 7 + u64::from(clear) > MAX_INSTRUCTIONS as u64 {
                     return Err(Error::TooManyInstructions);
@@ -452,7 +477,7 @@ impl NodeOperation {
                 // private input words here. u32 uses its read result directly.
                 Restore(field) => registers += field.words(),
                 Encode(_) | EncodeHigh(_) => registers += 1,
-                CheckBool(_) => {}
+                CheckBool(_) | CheckRef(..) => {}
                 WriteIndex | WriteFreeCount | PopHead | MarkUsed | Clear(_) | MarkFree
                 | PushLink | PushHead | WriteField | WriteValue(_) => writes += 1,
                 CheckCount
@@ -581,7 +606,7 @@ impl ExpansionLimits {
                 if read {
                     width = values.width(ty).ok_or(Error::InvalidType)?;
                 }
-                Some(NodeOperation::access(argument, ty, read, node, values)?)
+                Some(NodeOperation::access(argument, ty, op, node, values)?)
             }
             Let(_, Alloc(i)) => {
                 let layout = pool(i).ok_or(Error::InvalidArgument)?;
@@ -599,11 +624,11 @@ impl ExpansionLimits {
                 });
                 None
             }
-            Let(_, Field(i, r, link)) if pool(i).is_some() => {
+            Let(_, Field(i, r, field)) if pool(i).is_some() => {
                 origin = Some(Slot::Pool {
                     argument: i,
                     node: Some(r),
-                    reference: link.is_some(),
+                    reference: field.is_some(),
                 });
                 Some(NodeOperation::resolve(i, r))
             }

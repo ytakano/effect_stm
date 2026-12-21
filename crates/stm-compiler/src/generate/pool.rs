@@ -14,14 +14,13 @@ pub(super) fn emit(
 ) -> TokenStream {
     let PoolLayout {
         len,
-        links,
         cells,
         management,
     } = program.arguments()[block.argument]
         .pool_layout(program.values())
         .unwrap();
     let dynamic = match program.arguments()[block.argument] {
-        stm_ir::Argument::SegmentedPool(_, l, _, _) => Some(l),
+        stm_ir::Argument::SegmentedPool(_, l, _) => Some(l),
         _ => None,
     };
     let limit = if dynamic.is_some() {
@@ -33,8 +32,9 @@ pub(super) fn emit(
     let bits = len.ilog2() + 1;
     let mask = (1u32 << bits) - 1;
     let max = u32::MAX >> bits;
-    let link = 1 + cells as usize;
-    let stride = link + links as usize;
+    // A free node reuses its last word for the next free number.
+    let link = cells as usize;
+    let stride = 1 + link;
     let head_slot = quote!(self.#base.checked_add(
         <primitive::usize as TryFrom<primitive::u64>>::try_from(#management).map_err(|_|Fault::OutOfBounds)?
     ).ok_or(Fault::OutOfBounds)?);
@@ -156,7 +156,7 @@ pub(super) fn emit(
         }
         code.extend(match step {
             ReadValue(_) | WriteValue(_) | CheckBool(_) | Restore(_) | Encode(_)
-            | EncodeHigh(_) => access(step),
+            | EncodeHigh(_) | CheckRef(..) => access(step),
             ListRead(i) => {
                 let slot = list(ring(i));
                 quote!(let _candidate=Attempt::read(_tx,#slot)?;)
@@ -398,8 +398,8 @@ pub(super) fn emit(
             PushHead => quote!(Attempt::write(_tx,#list_slot,#number)?;),
             ResolveField => {
                 let (dst, offset) = match op {
-                    Instruction::Let(dst, Expression::Field(_, _, index)) => {
-                        (dst, index.map_or(1, |j| j as usize + link))
+                    Instruction::Let(dst, Expression::Field(i, _, index)) => {
+                        (dst, index.map_or(1, |j| 1 + super::node_offset(program, i, Some(j as u8))))
                     }
                     Instruction::Let(dst, Expression::NodeValue(i, _, field)) => {
                         (dst, 1 + super::node_offset(program, i, field))

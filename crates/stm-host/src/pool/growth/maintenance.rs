@@ -25,15 +25,8 @@ pub enum Resumed<'a, O: PoolOwner> {
     Cancel(Cancellation<'a, O>),
 }
 
-impl<
-    B: SegmentedRebase,
-    const N: usize,
-    const S: usize,
-    const L: u32,
-    const D: u32,
-    T,
-    M: SegmentedPolicy,
-> Reservation<'_, PoolStore<B, N, S, L, D, T, M>>
+impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
+    Reservation<'_, PoolStore<B, N, S, L, T, M>>
 {
     /// Park an uninitialized reservation. Failure returns the original right.
     pub fn park(self) -> Result<(), Self> {
@@ -41,15 +34,8 @@ impl<
     }
 }
 
-impl<
-    B: SegmentedRebase,
-    const N: usize,
-    const S: usize,
-    const L: u32,
-    const D: u32,
-    T,
-    M: SegmentedPolicy,
-> Prepared<'_, PoolStore<B, N, S, L, D, T, M>>
+impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
+    Prepared<'_, PoolStore<B, N, S, L, T, M>>
 {
     /// Keep the original allocation for publication after maintenance.
     pub fn park(self) -> Result<(), Self> {
@@ -59,15 +45,8 @@ impl<
     }
 }
 
-impl<
-    B: SegmentedRebase,
-    const N: usize,
-    const S: usize,
-    const L: u32,
-    const D: u32,
-    T,
-    M: SegmentedPolicy,
-> Cancellation<'_, PoolStore<B, N, S, L, D, T, M>>
+impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
+    Cancellation<'_, PoolStore<B, N, S, L, T, M>>
 {
     /// Keep only the original cause and the right to cancel.
     pub fn park(self) -> Result<(), Self> {
@@ -77,15 +56,8 @@ impl<
     }
 }
 
-impl<
-    B: SegmentedRebase,
-    const N: usize,
-    const S: usize,
-    const L: u32,
-    const D: u32,
-    T,
-    M: SegmentedPolicy,
-> PoolStore<B, N, S, L, D, T, M>
+impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
+    PoolStore<B, N, S, L, T, M>
 {
     // Ordinary attempts never consult this lock. Only the unique holder
     // parks, and the exclusive owner retrieves the right using get_mut.
@@ -120,10 +92,9 @@ impl<
     const N: usize,
     const S: usize,
     const L: u32,
-    const D: u32,
     T: NodeCells,
     M: SegmentedPolicy,
-> PoolStore<B, N, S, L, D, T, M>
+> PoolStore<B, N, S, L, T, M>
 {
     /// Stop admission and join all users, including readers and management
     /// workers. Park the outstanding growth right, if any, before borrowing

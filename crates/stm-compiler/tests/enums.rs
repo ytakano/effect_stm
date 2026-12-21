@@ -145,18 +145,18 @@ fn nested_helpers_relocate_payloads_and_close_all_exits() {
 fn loop_carried_enum_and_pool_logs_include_locals_and_joins() {
     let p = program(&format!(
         "{DECL}
-        fn update(p:Pool<2,1>,x:Choice)->Choice {{
+        fn update(p:Pool<2>,x:Choice)->Choice {{
             let result=match x {{
                 Choice::Data{{n,flag}}=>{{
                     let r=alloc(p);
-                    write(p[r].value,n);
+                    write(p[r],n);
                     Choice::Stop
                 }}
                 Choice::Stop=>{{Choice::Data{{n:0,flag:true}}}}
             }};
             result
         }}
-        pub transaction f(p:Pool<2,1>,x:Choice)->Choice{{
+        pub transaction f(p:Pool<2>,x:Choice)->Choice{{
             let mut y=x;
             for i in 0..2 {{ y=update(p,y); }}
             let z=y;
@@ -211,7 +211,7 @@ fn reject_malformed_declarations_patterns_expressions_and_scope_escapes() {
         program(&format!(
             "{DECL} {OTHER}
         fn helper(n:u32)->u32{{n}}
-        fn unused(x:Choice,a:Arena<1,1>)->u32{{{body}}}
+        fn unused(x:Choice,a:Arena<1>)->u32{{{body}}}
         pub transaction f()->u32{{0}}
     "
         ))

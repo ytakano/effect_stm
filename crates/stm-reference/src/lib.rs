@@ -220,14 +220,12 @@ pub fn run_segmented_for_worker(
     let Some(Input::SegmentedPool { base, owner }) = inputs.get(i) else {
         return Err(InputError::Type(i));
     };
-    let Argument::SegmentedPool(s, l, links, id) = program.arguments()[i] else {
+    let Argument::SegmentedPool(s, l, id) = program.arguments()[i] else {
         unreachable!()
     };
-    let cells = id.map_or(1, |id| {
-        word_count(&program.values().definitions.structure(id).unwrap().fields)
-    });
+    let cells = id.map_or(1, |id| word_count(&components(program, Type::Struct(id))));
     let geometry = pool::Segments::new(l, s * l, program.pool_policy());
-    let stride = 1 + u128::from(links) + cells as u128;
+    let stride = 1 + cells as u128;
     let capacity = geometry.header + u128::from(s) * (u128::from(l) * stride + geometry.padding);
     if *base as u128 + capacity > usize::MAX as u128 {
         return Err(InputError::Type(i));
@@ -236,9 +234,7 @@ pub fn run_segmented_for_worker(
         let (start, size) = match (input, arg) {
             (Input::Slot(n), Argument::Cell) => (*n, 1),
             (Input::Array(n), Argument::Array(l)) => (*n, u128::from(*l)),
-            (Input::Arena(n), Argument::Arena(l, d)) => {
-                (*n, 1 + u128::from(*l) * (1 + u128::from(*d)))
-            }
+            (Input::Arena(n), Argument::Arena(l)) => (*n, 1 + u128::from(*l)),
             _ => continue,
         };
         if start as u128 + size > *base as u128 {
@@ -274,6 +270,10 @@ fn checked_request(
     shortage: &mut Option<u32>,
     segmented_worker: usize,
 ) -> Result<Outcome<Output>, InputError> {
+    if let Type::Ref(region) = program.result_type() {
+        // A helper may only return a reference to its inlined DSL caller.
+        return Err(InputError::Type(region));
+    }
     if inputs.len() != program.arguments().len() {
         return Err(InputError::Arity);
     }
@@ -376,21 +376,54 @@ fn put_enum(enums: &mut Vec<Option<EnumValue>>, dst: usize, value: EnumValue) {
 
 // Compute storage from the declaration, independently of the verifier's
 // expansion, offsets and register count. Each field occupies one or two words.
-fn word_count(fields: &[(String, Type)]) -> usize {
+fn word_count(fields: &[Type]) -> usize {
     fields.len()
         + fields
             .iter()
-            .filter(|f| matches!(f.1, Type::I64 | Type::U64))
+            .filter(|t| matches!(t, Type::I64 | Type::U64))
             .count()
 }
 
-fn node_fields(program: &VerifiedProgram, i: usize) -> &[(String, Type)] {
-    let id = program.arguments()[i].node_id().unwrap();
-    &program.values().definitions.structure(id).unwrap().fields
+fn components(program: &VerifiedProgram, ty: Type) -> Vec<Type> {
+    if let Type::Struct(id) = ty {
+        program
+            .values()
+            .definitions
+            .structure(id)
+            .unwrap()
+            .fields
+            .iter()
+            .flat_map(|&(_, ty)| components(program, ty))
+            .collect()
+    } else {
+        vec![ty]
+    }
+}
+
+// The selector counts field declarations in preorder, including aggregate
+// fields. Only leaves consume words. Recompute both from the source types.
+fn selection(program: &VerifiedProgram, i: usize, field: Option<u8>) -> (usize, Type) {
+    let root = Type::Struct(program.arguments()[i].node_id().unwrap());
+    let Some(field) = field else { return (0, root) };
+    let mut pending = vec![root];
+    let mut offset = 0;
+    for ordinal in 0.. {
+        let ty = pending.pop().unwrap();
+        if ordinal == usize::from(field) + 1 {
+            return (offset, ty);
+        }
+        if let Type::Struct(id) = ty {
+            let record = program.values().definitions.structure(id).unwrap();
+            pending.extend(record.fields.iter().rev().map(|f| f.1));
+        } else {
+            offset += word_count(&[ty]);
+        }
+    }
+    unreachable!()
 }
 
 fn word_offset(program: &VerifiedProgram, i: usize, field: Option<u8>) -> usize {
-    word_count(&node_fields(program, i)[..usize::from(field.unwrap_or(0))])
+    selection(program, i, field).0
 }
 
 fn charge(store: &mut impl Store, budget: &mut u32) -> Result<(), Fault> {
@@ -403,7 +436,7 @@ fn read_node(
     store: &mut impl Store,
     budget: &mut u32,
     base: usize,
-    fields: &[(String, Type)],
+    fields: &[Type],
     result: &mut [Scalar],
 ) -> Result<(), Fault> {
     let mut words = [0; 2 * stm_ir::MAX_SCALARS];
@@ -412,7 +445,7 @@ fn read_node(
         *word = store.read(base.checked_add(i).ok_or(Fault::OutOfBounds)?)?;
     }
     let mut cursor = 0;
-    for &(_, ty) in fields {
+    for &ty in fields {
         if ty == Type::Bool {
             charge(store, budget)?;
             if words[cursor] > 1 {
@@ -422,14 +455,14 @@ fn read_node(
         cursor += 1 + usize::from(matches!(ty, Type::I64 | Type::U64));
     }
     let mut words = words.iter().copied();
-    for (dst, &(_, ty)) in result.iter_mut().zip(fields) {
+    for (dst, &ty) in result.iter_mut().zip(fields) {
         let low = words.next().unwrap();
-        if ty != Type::U32 {
+        if !matches!(ty, Type::U32 | Type::NodeRef(_)) {
             charge(store, budget)?;
         }
         *dst = match ty {
             Type::Bool => Scalar::Bool(low == 1),
-            Type::U32 => Scalar::U32(low),
+            Type::U32 | Type::NodeRef(_) => Scalar::U32(low),
             Type::I32 => Scalar::I32(i32::from_le_bytes(low.to_le_bytes())),
             Type::U64 | Type::I64 => {
                 let high = words.next().unwrap();
@@ -441,11 +474,88 @@ fn read_node(
     Ok(())
 }
 
-struct Destination {
+struct NodeRegion {
     len: u32,
-    code: u32,
-    state_slot: usize,
-    publication: Option<(usize, u32)>,
+    base: usize,
+    stride: usize,
+    segments: Option<(pool::Segments, u32)>,
+    arena: bool,
+}
+
+impl NodeRegion {
+    fn new(program: &VerifiedProgram, inputs: &[Input], i: usize) -> Self {
+        let arg = program.arguments()[i];
+        let (base, len, segments) = match (arg, &inputs[i]) {
+            (Argument::TypedArena(l, _), Input::Arena(base))
+            | (Argument::TypedPool(l, _), Input::Pool { base, .. }) => (*base, l, None),
+            (Argument::SegmentedPool(s, l, _), Input::SegmentedPool { base, .. }) => (
+                *base,
+                s * l,
+                Some((pool::Segments::new(l, s * l, program.pool_policy()), l)),
+            ),
+            _ => unreachable!(),
+        };
+        Self {
+            len,
+            base,
+            segments,
+            arena: !arg.is_pool(),
+            stride: 1 + word_count(&components(program, Type::Struct(arg.node_id().unwrap()))),
+        }
+    }
+
+    // Validate in the same attempt after the complete RHS or read. A null
+    // reference consumes only the decode step and no live-state read.
+    fn check(
+        &self,
+        store: &mut impl Store,
+        budget: &mut u32,
+        destination: Option<u32>,
+        references: impl Iterator<Item = u32>,
+    ) -> Result<(), Fault> {
+        let mut codes = destination.into_iter().chain(references).peekable();
+        if codes.peek().is_none() {
+            return Ok(());
+        }
+        let mut limit = u64::from(self.len);
+        if let Some((_, l)) = self.segments {
+            charge(store, budget)?;
+            limit = u64::from(store.read(self.base + 4)?) * u64::from(l);
+            if limit > u64::from(self.len) {
+                return Err(Fault::InvalidRef);
+            }
+        }
+        for code in codes {
+            charge(store, budget)?;
+            if self.arena {
+                if code > self.len {
+                    return Err(Fault::OutOfBounds);
+                }
+                continue;
+            }
+            if code == 0 {
+                continue;
+            }
+            let radix = (self.len + 1).next_power_of_two();
+            let number = code % radix;
+            if code < radix || number == 0 || u64::from(number) > limit {
+                return Err(Fault::InvalidRef);
+            }
+            let i = u128::from(number - 1);
+            let prefix = self
+                .segments
+                .map_or(2, |(s, l)| s.header + (i / u128::from(l)) * s.padding);
+            let state_slot = usize::try_from(self.base as u128 + prefix + i * self.stride as u128)
+                .map_err(|_| Fault::OutOfBounds)?;
+            charge(store, budget)?;
+            let state = store.read(state_slot)?;
+            charge(store, budget)?;
+            if state.is_multiple_of(2) || state / 2 != code / radix {
+                return Err(Fault::InvalidRef);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn write_node(
@@ -453,7 +563,9 @@ fn write_node(
     budget: &mut u32,
     base: usize,
     fields: impl Iterator<Item = Scalar>,
-    destination: Option<Destination>,
+    destination: Option<u32>,
+    region: &NodeRegion,
+    types: &[Type],
 ) -> Result<(), Fault> {
     let mut words = [0; 2 * stm_ir::MAX_SCALARS];
     let mut count = 0;
@@ -473,36 +585,13 @@ fn write_node(
             count += 1;
         }
     }
-    if let Some(Destination {
-        len,
-        code,
-        state_slot,
-        publication,
-    }) = destination
-    {
-        if let Some((slot, l)) = publication {
-            charge(store, budget)?;
-            let published = u64::from(store.read(slot)?) * u64::from(l);
-            if published > u64::from(len) {
-                return Err(Fault::InvalidRef);
-            }
-            let number = code % (len + 1).next_power_of_two();
-            if u64::from(number) > published {
-                charge(store, budget)?;
-                return Err(Fault::InvalidRef);
-            }
-        }
-        // Resolve checked the original code. Recheck the generation of
-        // that same number after the complete RHS, including conversions.
-        charge(store, budget)?;
-        let generation = code / (len + 1).next_power_of_two();
-        charge(store, budget)?;
-        let state = store.read(state_slot)?;
-        charge(store, budget)?;
-        if state.is_multiple_of(2) || state / 2 != generation {
-            return Err(Fault::InvalidRef);
-        }
-    }
+    let mut offset = 0;
+    let references = types.iter().filter_map(|&ty| {
+        let word = words[offset];
+        offset += word_count(&[ty]);
+        matches!(ty, Type::NodeRef(_)).then_some(word)
+    });
+    region.check(store, budget, destination, references)?;
     for (i, &word) in words[..count].iter().enumerate() {
         charge(store, budget)?;
         store.write(base.checked_add(i).ok_or(Fault::OutOfBounds)?, word)?;
@@ -524,11 +613,12 @@ fn evaluate(
         _ => unreachable!("verified cell argument"),
     };
     let arena = |i: usize| match (&inputs[i], program.arguments()[i]) {
-        (Input::Arena(base), Argument::Arena(len, links)) => (*base, len, links, 1),
-        (Input::Arena(base), Argument::TypedArena(len, links, id)) => {
-            let fields = &program.values().definitions.structure(id).unwrap().fields;
-            (*base, len, links, word_count(fields))
-        }
+        (Input::Arena(base), Argument::Arena(len)) => (*base, len, 1),
+        (Input::Arena(base), Argument::TypedArena(len, id)) => (
+            *base,
+            len,
+            word_count(&components(program, Type::Struct(id))),
+        ),
         _ => unreachable!("verified arena argument"),
     };
     // Only references use their raw u32 codes. Keep all scalar values typed.
@@ -552,41 +642,20 @@ fn evaluate(
                 unreachable!()
             };
             let base = slots[slot];
-            let fields = node_fields(program, i);
-            let fields = field.map_or(fields, |j| &fields[usize::from(j)..=usize::from(j)]);
+            let fields = components(program, selection(program, i, field).1);
+            let region = NodeRegion::new(program, inputs, i);
             match instruction {
                 Instruction::ReadNode { dst, .. } => {
-                    read_node(
-                        store,
-                        &mut budget,
-                        base,
-                        fields,
-                        &mut registers[dst..dst + fields.len()],
-                    )?;
+                    let result = &mut registers[dst..dst + fields.len()];
+                    read_node(store, &mut budget, base, &fields, result)?;
+                    let refs = fields
+                        .iter()
+                        .zip(result)
+                        .filter_map(|(ty, v)| matches!(ty, Type::NodeRef(_)).then(|| v.word()));
+                    region.check(store, &mut budget, None, refs)?;
                 }
                 Instruction::WriteNode { value, .. } => {
-                    let destination = match program.arguments()[i] {
-                        Argument::TypedPool(..) | Argument::SegmentedPool(..) => {
-                            let (len, publication) = match (program.arguments()[i], &inputs[i]) {
-                                (Argument::TypedPool(len, ..), _) => (len, None),
-                                (
-                                    Argument::SegmentedPool(s, l, ..),
-                                    Input::SegmentedPool { base, .. },
-                                ) => (s * l, Some((base + 4, l))),
-                                _ => unreachable!(),
-                            };
-                            let state_slot = base
-                                .checked_sub(1 + word_offset(program, i, field))
-                                .ok_or(Fault::OutOfBounds)?;
-                            Some(Destination {
-                                len,
-                                code: registers[slot].word(),
-                                state_slot,
-                                publication,
-                            })
-                        }
-                        _ => None,
-                    };
+                    let destination = (!region.arena).then(|| registers[slot].word());
                     let source = (0..fields.len()).map(|j| {
                         let v = match value {
                             Value::Record(group) => program.values().records[group].fields[j].1,
@@ -594,7 +663,15 @@ fn evaluate(
                         };
                         operand(v, inputs, &registers, &payloads)
                     });
-                    write_node(store, &mut budget, base, source, destination)?;
+                    write_node(
+                        store,
+                        &mut budget,
+                        base,
+                        source,
+                        destination,
+                        &region,
+                        &fields,
+                    )?;
                 }
                 _ => unreachable!(),
             }
@@ -610,19 +687,18 @@ fn evaluate(
             };
             // Derive the physical layout from the declaration, independently
             // of the generator's pool layout and the clear-step count.
-            let (len, links, cells) = match program.arguments()[i] {
-                Argument::SegmentedPool(s, l, d, id) => {
+            let (len, cells) = match program.arguments()[i] {
+                Argument::SegmentedPool(s, l, id) => {
                     let cells = id.map_or(1, |id| {
-                        word_count(&program.values().definitions.structure(id).unwrap().fields)
-                            as u32
+                        word_count(&components(program, Type::Struct(id))) as u32
                     });
-                    (s * l, d, cells)
+                    (s * l, cells)
                 }
-                Argument::Pool(len, links) => (len, links, 1),
-                Argument::TypedPool(len, links, id) => {
-                    let record = program.values().definitions.structure(id).unwrap();
-                    (len, links, word_count(&record.fields) as u32)
-                }
+                Argument::Pool(len) => (len, 1),
+                Argument::TypedPool(len, id) => (
+                    len,
+                    word_count(&components(program, Type::Struct(id))) as u32,
+                ),
                 _ => unreachable!(),
             };
             pool::Frame {
@@ -632,7 +708,6 @@ fn evaluate(
                 shortage,
                 policy: program.pool_policy(),
                 len,
-                links,
                 cells,
                 program,
                 registers: &mut registers,
@@ -714,15 +789,16 @@ fn evaluate(
                 dst,
                 expr @ (Expression::Field(i, r, _) | Expression::NodeValue(i, r, _)),
             ) => {
-                let (base, len, links, fields) = arena(i);
+                let (base, len, fields) = arena(i);
                 let code = word(r);
                 if code == 0 || code > len {
                     return Err(Fault::OutOfBounds);
                 }
-                let first =
-                    base as u128 + 1 + u128::from(code - 1) * (fields as u128 + u128::from(links));
+                let first = base as u128 + 1 + u128::from(code - 1) * fields as u128;
                 let field = match expr {
-                    Expression::Field(_, _, Some(j)) => fields as u128 + u128::from(j),
+                    Expression::Field(_, _, Some(j)) => {
+                        word_offset(program, i, Some(j as u8)) as u128
+                    }
                     Expression::NodeValue(_, _, field) => word_offset(program, i, field) as u128,
                     _ => 0,
                 };

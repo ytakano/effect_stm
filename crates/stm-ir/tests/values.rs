@@ -111,7 +111,7 @@ fn forged_group_shape_type_order_and_escaping_references() {
     }
     for expr in [Null(0), Root(0)] {
         let p = Program {
-            arguments: vec![Argument::Arena(2, 1)],
+            arguments: vec![Argument::Arena(2)],
             instructions: vec![Let(0, expr), Return(Record(0))],
         };
         assert_eq!(
@@ -285,7 +285,7 @@ fn malformed_tables_and_non_values_have_no_components() {
     for ty in [
         Type::Struct(usize::MAX),
         Type::Slot(1),
-        Type::Ref(0),
+        Type::NodeRef(0),
         Type::RefSlot(0),
     ] {
         assert!(v.components(ty).is_none());

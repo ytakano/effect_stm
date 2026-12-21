@@ -92,9 +92,9 @@ S が3なら未公開の3件目には表の記述子だけを予約する。ノ�
 
 ## 型付きリストのメモリ費用
 
-[型付きリスト](../stm-workloads/src/seglist.rs) の `PoolStore<B,14,2,1,1,Record>` を
-x86_64 Linux、Stable Rust 1.99.1 の release で調べた。固定部14セル、最大2区画、
-1区画は状態、値2語、リンクの計4セル。表は `size_of` によるバイト数である。
+[型付きリスト](../stm-workloads/src/seglist.rs) の `PoolStore<B,14,2,1,seglist::Node>` を
+Issue #24 移行前の同じセル配置で、x86_64 Linux、Stable Rust 1.99.1 の release で調べた。固定部14セル、最大2区画、
+1区画は状態、item の2語、next の1語の計4セル。表は `size_of` によるバイト数である。
 所有者には固定部と保留欄が含まれ、H₀(2) は所有者に区画表と世代履歴の記述子各2個（計128バイト）を加えた固定費。
 共有予算の合計は H₀(2) + 2 × (区画 + 履歴4バイト) で、公開2区画でも公開1区画と予約1件でも同額になる。
 
@@ -134,8 +134,8 @@ cargo +stable test --locked -p stm-conformance --test backend
 ## 区画版の DSL
 
 アプリで `stm` の `macros` と使う空き管理の機能、`stm-backends` の利用方式を有効にする。
-`SegmentedPool<S,L,D,T>` は1ストア1個。空き管理は全7バックエンドと独立に選べる。
-下の例は `free-list` を使い、初期区画が1個、最大2個、各区画に1ノード、各ノードに1リンクを持つ。
+`SegmentedPool<S,L,T>` は1ストア1個。[ノード参照](../../plan/node_references.md)を含む T も使える。空き管理は全7バックエンドと独立に選べる。
+下の例は `free-list` を使い、初期区画が1個、最大2個、各区画に1ノード、各ノードに次の要素を参照する next フィールドを持つ。
 
 ```rust
 use stm::{Policy, PoolOwner, SegmentedError, stm_module};
@@ -145,18 +145,19 @@ use stm_host::PoolStore;
 stm_module! {
     pub mod items {
         pub struct Item { active: bool, key: u64 }
+        pub struct Node { item: Item, next: Ref<Node> }
 
-        pub transaction push(p: SegmentedPool<2,1,1,Item>, x: Item) -> u32 {
+        pub transaction push(p: SegmentedPool<2,1,Node>, x: Item) -> u32 {
             let q = alloc(p);
-            write(p[q].value, x);
-            write(p[q].link[0], read(p.root));
+            write(p[q].item, x);
+            write(p[q].next, read(p.root));
             write(p.root, q);
             1
         }
     }
 }
 
-let db = PoolStore::<Tl2,14,2,1,1,items::Item>::try_new([0;14],1,4096).unwrap();
+let db = PoolStore::<Tl2,14,2,1,items::Node>::try_new([0;14],1,4096).unwrap();
 let mut cx = items::Context::<Tl2,16,16>::new();
 let policy = Policy::max_attempts(3).unwrap();
 let item = items::Item { active: true, key: 42 };
@@ -167,9 +168,9 @@ assert_eq!(second.result,
     Err(SegmentedError::PoolExhausted { owner: db.owner_id(), required: 1 }));
 ```
 
-`PoolStore<B,N,S,L,D,T,M>` の T の既定は `u32`、M の既定は `stm::FreeList`。
-Rust 側の取引の型は `stm::SegmentedPool<S,L,D,M,T>` である。
-`S,L > 0`、`S × L < 2³¹`、`D = 1, 2` を要求する。
+`PoolStore<B,N,S,L,T,M>` の T の既定は `u32`、M の既定は `stm::FreeList`。
+Rust 側の取引の型は `stm::SegmentedPool<S,L,M,T>` である。
+`S,L > 0`、`S × L < 2³¹`、`T::CELLS > 0` を要求する。
 固定部 N セルの末尾を共通14セルと方式別の追加分に使い、それより前に通常の
 `Var`、`Array`、スカラー `Arena` を割り当てられる。ストアの所有者は移動後も変わらない
 ID を初期化時に一度発行する。通常ハンドルはストアを借用し、`bind` は所有者の一致と配置を確認する。
@@ -185,7 +186,7 @@ ID を初期化時に一度発行する。通常ハンドルはストアを借�
 | 13 | 公開中の表世代。初期値0。予約世代・ノード世代とは独立 |
 
 共通ヘッダは固定部の末尾から管理語数を引いた位置に始まる。
-初期公開数は0から S まで。各区画には番号順に状態、値、リンクを格納し、必要な管理語を末尾に置く。
+初期公開数は0から S まで。各区画には番号順に状態とノードの全フィールドを格納し、必要な管理語を末尾に置く。
 番号は 1 から始め、区画が増えても参照の下位 `floor(log₂(S × L))+1` ビットを使う。
 通常操作は公開数を扱う検査と、確保・解放時に空き数を扱う操作を定数個追加する。
 各操作の上限は生成された `Bounds::<M>::K`（命令数）、同型の `READ_BOUND`、`WRITE_BOUND` で確認できる。
@@ -223,13 +224,13 @@ cargo +stable test --release --locked -p stm-conformance --test differential seg
 
 ## 区画の配置と管理領域の決め方
 
-N は管理ヘッダ込み、C は値のセル数。1区画のセル数を `Mₛ = L × (1+C+D) + p` とする。
+N は管理ヘッダ込み、C は参照フィールドを含むノードのセル数。1区画のセル数を `Mₛ = L × (1+C) + p` とする。
 各行の e は共通ヘッダ直後の追加セル数、p は区画の末尾に置くセル数。
-番号 x の状態は `N + floor((x−1)/L) × Mₛ + ((x−1) mod L) × (1+C+D)` にある。
+番号 x の状態は `N + floor((x−1)/L) × Mₛ + ((x−1) mod L) × (1+C)` にある。
 
 | 型と stm の機能 | e | p | 初期配置と確保 |
 |---|---:|---:|---|
-| `FreeList`、`free-list` | 0 | 0 | 空き番号を昇順に第1リンクでつなぎ、先頭から取る |
+| `FreeList`、`free-list` | 0 | 0 | 空き番号を昇順につなぎ、先頭から取る |
 | `WorkerFreeList<J>`、`worker-free-list` | J−1 | 0 | 所属 (x−1) mod J ごとに昇順のリストを作り、指定したワーカーのリストから巡回 |
 | `Indexed`、`indexed` | 0 | L | 空き番号を降順に積み、添字 F−1 から取り、その欄を0に戻す。返却は添字 F へ積む |
 | `Bitmap`、`bitmap` | 0 | ⌈L/32⌉ | 空きビットを1とし、下位の語から調べる |
@@ -238,7 +239,8 @@ N は管理ヘッダ込み、C は値のセル数。1区画のセル数を `Mₛ
 分割数は 1 ≤ J ≤ S×L。DSL で `#[worker_lists(J)]` を省略すると min(4,S×L)。
 論理ワーカー番号は `pool_for_worker(usize)` に渡す。`pool()` は0を選ぶ。
 リスト0の先頭は共通ヘッダの位置2、リスト1以降は位置14から順に置く。
-他の3方式では位置2は常に0。これらの方式では空き管理にリンクを使わない。
+FreeList と WorkerFreeList は、ノードが空きの間だけ状態から C セル先の最終語に次の空き番号を置く。
+確保時に全 C セルをゼロに戻す。他の3方式では位置2は常に0で、空き管理にノード内の領域を使わない。
 
 ビットマップは連続する通算番号に対応し、複数の区画が1語を共有できる。
 段 d の1語は Td = 32^(d+1) 番号分を表し、語 q はその先頭を含む区画 floor(q×Td/L) に置く。
@@ -256,7 +258,7 @@ use stm::{Policy, PoolOwner, WorkerFreeList};
 use stm_backends::Tl2;
 use stm_host::{ManagementBounds, PoolStore, SizedManager};
 
-type Db = PoolStore<Tl2, 17, 3, 2, 1, u32, WorkerFreeList<4>>;
+type Db = PoolStore<Tl2, 17, 3, 2, u32, WorkerFreeList<4>>;
 const NEED: ManagementBounds = Db::growth_bounds().unwrap();
 type Management = SizedManager<Tl2, { NEED.reads }, { NEED.writes }>;
 
@@ -272,7 +274,7 @@ let mut manager = Management::new(policy).unwrap();
 
 ### 5方式のバイト数の例
 
-x86_64 Linux、Stable Rust 1.99.1、release、通常型 TL2、S=2、L=17、D=1、T=u32 で
+x86_64 Linux、Stable Rust 1.99.1、release、通常型 TL2、S=2、L=17、T=u32 で
 [`size_of` と予算の境界を調べた](tests/segmented.rs)。固定費は管理ヘッダに必要な最小の N での
 所有者と2種類の記述子各2件の合計。1区画は実体と履歴68バイトの計。
 追加欄は `growth_bounds()` に合わせた `SizedManager` 1個、回収欄は
@@ -281,11 +283,11 @@ x86_64 Linux、Stable Rust 1.99.1、release、通常型 TL2、S=2、L=17、D=1�
 
 | 方式 | 固定費 | 1区画 | 2区画込みの共有予算 | 追加 | 回収 |
 |---|---:|---:|---:|---:|---:|
-| FreeList | 488 | 476 | 1440 | 376 | 1720 |
-| WorkerFreeList<3> | 504 | 476 | 1456 | 520 | 1752 |
-| Indexed | 488 | 612 | 1712 | 1192 | 1992 |
-| Bitmap | 488 | 484 | 1456 | 472 | 952 |
-| HierarchicalBitmap | 488 | 492 | 1472 | 568 | 984 |
+| FreeList | 488 | 340 | 1168 | 376 | 1720 |
+| WorkerFreeList<3> | 504 | 340 | 1184 | 520 | 1752 |
+| Indexed | 488 | 476 | 1440 | 1192 | 1992 |
+| Bitmap | 488 | 348 | 1184 | 472 | 952 |
+| HierarchicalBitmap | 488 | 356 | 1200 | 568 | 984 |
 
 ```sh
 cargo +stable test --release --locked -p stm-host --test segmented policy_storage -- --nocapture
@@ -311,7 +313,7 @@ cargo +stable test --release --locked -p stm-host --test segmented policy_storag
 ```rust
 use stm_host::{CancelReport, GrowthError, Manager, PublishFailure};
 
-type Items = PoolStore<Tl2, 14, 2, 1, 1, items::Item>;
+type Items = PoolStore<Tl2, 14, 2, 1, items::Node>;
 
 enum Stop<'a> {
     Reservation(GrowthError),
@@ -360,7 +362,7 @@ match &outcome {
    周回しない世代が権利に含まれる。全ロックを解放した状態で
    `try_reserve_exact` を区画実体に1回、初回公開なら世代履歴にも1回呼ぶ。
    再追加では既存履歴から最大32語ずつスタックへコピーし、履歴ロックを解いてから各状態を復元する。
-   値・リンク・空き管理・方式固有のメタデータは初期化し直す。どちらの確保失敗も
+   ノードのフィールド・空き管理・方式固有のメタデータは初期化し直す。どちらの確保失敗も
    `CancelCause::Allocation`、履歴の異常などは `CancelCause::Initialization` に理由を残す。
    途中まで確保した領域をすべて解放してから、自動で取消し要求を1件開始する。
    初期化前に中止する場合は `right.cancel(&mut manager)` を使う。
@@ -466,16 +468,16 @@ use stm::{HierarchicalBitmap, Policy};
 use stm_backends::Tl2;
 use stm_host::{ManagementBounds, PoolStore, Spare, TrimOutcome};
 
-type Db = PoolStore<Tl2, 14, 2, 17, 1, u32, HierarchicalBitmap>;
+type Db = PoolStore<Tl2, 14, 2, 17, u32, HierarchicalBitmap>;
 const NEED: ManagementBounds = Db::trim_bounds(2).unwrap();
 let policy = Policy::max_attempts(1).unwrap().with_instruction_budget(NEED.instructions);
 let mut cx = Db::trim_manager::<{ NEED.reads }, { NEED.writes }>(policy, 2).unwrap();
 let db = Db::try_new([0; 14], 2, Db::budget_for(2).unwrap()).unwrap();
 assert_eq!(db.try_trim(&mut cx, Spare::KeepOne).result,
-           Ok(TrimOutcome::Removed { id: 1, bytes: 424 }));
+           Ok(TrimOutcome::Removed { id: 1, bytes: 288 }));
 assert_eq!(db.try_trim(&mut cx, Spare::KeepOne).result, Ok(TrimOutcome::KeptSpare));
 assert_eq!(db.try_trim(&mut cx, Spare::None).result,
-           Ok(TrimOutcome::Removed { id: 0, bytes: 424 }));
+           Ok(TrimOutcome::Removed { id: 0, bytes: 288 }));
 assert_eq!(db.try_trim(&mut cx, Spare::None).result, Ok(TrimOutcome::Empty));
 let info = db.storage_info().unwrap();
 assert_eq!((info.published, info.high_water, info.retiring_bytes), (0, 2, 0));
@@ -634,7 +636,7 @@ use stm::RebaseError;
 use stm_backends::Tl2;
 use stm_host::{CancelReport, GrowthReport, Manager, PoolStore, PublishFailure, Resumed};
 
-type Db = PoolStore<Tl2, 14, 2, 2, 1>;
+type Db = PoolStore<Tl2, 14, 2, 2>;
 
 enum Step<'a> {
     Publish(GrowthReport<(), PublishFailure<'a, Db>>),

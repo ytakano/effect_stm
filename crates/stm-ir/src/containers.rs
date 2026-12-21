@@ -27,7 +27,7 @@ impl Ty {
         let width = |s: &crate::StructDef| s.fields.iter().map(|f| scalar_words(f.1)).sum::<u32>();
         match self {
             Self::Value(t) if t.is_scalar() => Some(scalar_words(t)),
-            Self::Value(Type::Struct(i)) => Some(width(defs.structure(i)?)),
+            Self::Value(Type::Struct(i)) if !defs.is_node(i) => Some(width(defs.structure(i)?)),
             Self::Value(Type::Enum(i)) => {
                 Some(1 + defs.enumeration(i)?.variants.iter().map(width).max()?)
             }

@@ -27,27 +27,69 @@ fn change(db: &impl SegmentedStore<Backend = Tl2>, writes: &[(usize, u32)]) {
 }
 
 #[test]
+fn scalar_list_growth_and_trim_reuse_the_only_payload_word() {
+    type Lists<M> = PoolStore<Tl2, 17, 2, 2, u32, M>;
+    fn check<M: SegmentedPolicy>(initial: [u32; 4], added: [u32; 4]) {
+        let db = Lists::<M>::try_new([77; 17], 1, Lists::<M>::budget_for(2).unwrap()).unwrap();
+        let base = db.header_base();
+        assert!(db.arena::<1>(base - 2).is_ok());
+        assert!(db.arena::<1>(base - 1).is_err());
+        let mut manager = SizedManager::<Tl2, 14, 14>::new(policy(52)).unwrap();
+        let mut trim = Lists::<M>::trim_manager::<23, 7>(policy(210), 2).unwrap();
+        let verify = |words: &[u32]| {
+            let mut scratch = Tl2::scratch::<9, 0>();
+            let mut tx = db.begin(&mut scratch).unwrap();
+            for (i, &word) in words.iter().enumerate() {
+                assert_eq!(tx.read(17 + i), Ok(word));
+            }
+            assert_eq!(tx.read(17 + words.len()), Err(Fault::OutOfBounds));
+            tx.abort();
+        };
+        verify(&initial);
+        for _ in 0..2 {
+            db.reserve(exhausted(&db, 3), &mut manager)
+                .result
+                .unwrap()
+                .unwrap()
+                .prepare(&mut manager)
+                .unwrap()
+                .publish(&mut manager)
+                .result
+                .unwrap();
+            verify(&[initial, added].concat());
+            assert!(matches!(
+                db.try_trim(&mut trim, Spare::KeepOne).result,
+                Ok(TrimOutcome::Removed { id: 1, .. })
+            ));
+            verify(&initial);
+        }
+    }
+    check::<FreeList>([0, 2, 0, 0], [0, 4, 0, 1]);
+    check::<WorkerFreeList<2>>([0; 4], [0, 1, 0, 2]);
+}
+
+#[test]
 fn reject_unrepresentable_shapes_and_costs_before_allocation() {
     struct Huge;
     impl NodeCells for Huge {
         const CELLS: usize = usize::MAX / 2;
     }
-    type MissingHead = PoolStore<Tl2, 14, 2, 2, 1, u32, WorkerFreeList<3>>;
-    type Long = PoolStore<Tl2, 14, 1, 536870912, 1, u32, Indexed>;
+    type MissingHead = PoolStore<Tl2, 14, 2, 2, Words<2>, WorkerFreeList<3>>;
+    type Long = PoolStore<Tl2, 14, 1, 536870912, Words<2>, Indexed>;
     assert_eq!(MissingHead::growth_bounds(), None);
     assert_eq!(
         MissingHead::try_new([0; 14], 0, u64::MAX).err(),
         Some(InitError::InvalidShape)
     );
     assert_eq!(
-        PoolStore::<Tl2, 14, 2, 2, 1, u32, WorkerFreeList<0>>::budget_for(0),
+        PoolStore::<Tl2, 14, 2, 2, Words<2>, WorkerFreeList<0>>::budget_for(0),
         None
     );
     assert_eq!(
-        PoolStore::<Tl2, 18, 2, 2, 1, u32, WorkerFreeList<5>>::growth_bounds(),
+        PoolStore::<Tl2, 18, 2, 2, Words<2>, WorkerFreeList<5>>::growth_bounds(),
         None
     );
-    assert_eq!(PoolStore::<Tl2, 14, 1, 1, 1, Huge>::budget_for(0), None);
+    assert_eq!(PoolStore::<Tl2, 14, 1, 1, Huge>::budget_for(0), None);
     assert_eq!(Long::growth_bounds(), None);
     assert_eq!(Long::budget_for(0), None);
     assert_eq!(
@@ -56,7 +98,7 @@ fn reject_unrepresentable_shapes_and_costs_before_allocation() {
     );
     #[cfg(target_pointer_width = "64")]
     {
-        type Deep = PoolStore<Tl2, 14, 1, 1073741825, 1, u32, HierarchicalBitmap>;
+        type Deep = PoolStore<Tl2, 14, 1, 1073741825, Words<2>, HierarchicalBitmap>;
         let words: usize = (0..7)
             .map(|i| 1073741825usize.div_ceil(32 << (5 * i)))
             .sum();
@@ -73,7 +115,7 @@ fn reject_unrepresentable_shapes_and_costs_before_allocation() {
 
 #[test]
 fn changing_managers_checks_each_request_before_staging() {
-    type Stack = PoolStore<Tl2, 14, 2, 3, 1, u32, Indexed>;
+    type Stack = PoolStore<Tl2, 14, 2, 3, Words<2>, Indexed>;
     const NEED: ManagementBounds = Stack::growth_bounds().unwrap();
     type Exact = SizedManager<Tl2, { NEED.reads }, { NEED.writes }>;
     let mut ok = Exact::new(policy(NEED.instructions)).unwrap();
@@ -191,7 +233,7 @@ fn changing_managers_checks_each_request_before_staging() {
     assert_eq!(amount(&header, RESERVED_BYTES), 0);
 }
 
-type Sample<B, M> = PoolStore<B, 16, 2, 17, 1, u32, M>;
+type Sample<B, M> = PoolStore<B, 16, 2, 17, Words<2>, M>;
 
 fn snapshot<B: SegmentedBackend, M: SegmentedPolicy>(db: &Sample<B, M>) -> Vec<u32> {
     let len = 16 + db.store.width * db.store.table.current().published();
@@ -361,7 +403,7 @@ fn every_additional_publication_boundary_preserves_cells_and_rights() {
 
 #[test]
 fn partial_empty_child_restores_parent_across_three_levels() {
-    type Tree = PoolStore<Tl2, 14, 61, 17, 1, u32, HierarchicalBitmap>;
+    type Tree = PoolStore<Tl2, 14, 61, 17, Words<2>, HierarchicalBitmap>;
     const M: usize = 51 + 3;
     let mut db = Tree::try_new([0; 14], 60, Tree::budget_for(61).unwrap()).unwrap();
     let mut manager = SizedManager::<Tl2, 18, 22>::new(policy(96)).unwrap();
@@ -411,7 +453,7 @@ fn partial_empty_child_restores_parent_across_three_levels() {
 
 #[test]
 fn indexed_attachment_observes_released_entries_and_clears_no_live_payload() {
-    type Stack = PoolStore<Tl2, 14, 2, 3, 2, u32, Indexed>;
+    type Stack = PoolStore<Tl2, 14, 2, 3, Words<3>, Indexed>;
     let mut db = Stack::try_new([0; 14], 1, u64::MAX).unwrap();
     let mut manager = SizedManager::<Tl2, 15, 16>::new(policy(60)).unwrap();
     const ARRAY: usize = 14 + 12;
@@ -467,7 +509,7 @@ fn indexed_attachment_observes_released_entries_and_clears_no_live_payload() {
 
 #[test]
 fn worker_attachment_handles_partial_rotations_and_nonzero_header_base() {
-    type Lists = PoolStore<Tl2, 18, 3, 2, 1, u32, WorkerFreeList<4>>;
+    type Lists = PoolStore<Tl2, 18, 3, 2, Words<2>, WorkerFreeList<4>>;
     let mut db = Lists::try_new([55; 18], 2, Lists::budget_for(3).unwrap()).unwrap();
     let mut manager = SizedManager::<Tl2, 14, 14>::new(policy(52)).unwrap();
     assert_eq!(db.header_base(), 1);

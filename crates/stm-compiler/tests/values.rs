@@ -145,7 +145,7 @@ fn reject_invalid_declarations_even_when_unused() {
         "pub struct X{}",
         "pub struct X{a:u32,a:bool}",
         "pub struct X{a:X}",
-        "pub struct X{a:Y} pub struct Y{a:u32}",
+        "pub struct X{a:Y} pub struct Y{a:X}",
         "pub struct X{a:Var}",
         "pub struct X{a:Ref<x>}",
         "pub struct X{a:&u32}",
@@ -208,7 +208,7 @@ fn reject_invalid_construction_projection_conversion_and_carry() {
             pub struct A{{n:u32,ok:bool}}
             pub struct B{{n:u32,ok:bool}}
             fn use_a(x:A)->u32{{0}}
-            pub transaction t(a:A,b:B,r:Arena<1,1>)->A{{{body}}}
+            pub transaction t(a:A,b:B,r:Arena<1>)->A{{{body}}}
         "
         );
         assert!(program(&source).is_err(), "{body}");

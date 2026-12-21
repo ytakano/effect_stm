@@ -46,6 +46,18 @@ pub fn generated_source(module: &Module) -> TokenStream {
     // The public transaction list can combine independently verified programs.
     // All bodies must use the declaration order and layout emitted for the first
     // program. Normal compilation shares one immutable slice across the module.
+    for tx in &module.transactions {
+        if matches!(tx.program.result_type(), Type::Ref(_))
+            || tx
+                .program
+                .arguments()
+                .iter()
+                .any(|arg| matches!(arg, Argument::Typed(Type::Ref(_))))
+        {
+            return Error::new(tx.name.span(), "reference escaped a DSL helper")
+                .into_compile_error();
+        }
+    }
     if let Some((first, rest)) = module.transactions.split_first() {
         let expected = &first.program.values().definitions[..];
         for tx in rest {
@@ -106,8 +118,22 @@ fn emit(
     let definitions = transactions.first().map(|tx| tx.program.values());
     let types = definitions
         .into_iter()
-        .flat_map(|v| v.definitions.iter())
-        .map(|def| declaration(def, &runtime));
+        .flat_map(|v| {
+            v.definitions
+                .iter()
+                .enumerate()
+                .map(move |(id, def)| (v, id, def))
+        })
+        .map(|(v, id, def)| {
+            if v.definitions.is_node(id) {
+                // A type-level witness for reservations. No raw reference ever
+                // becomes a public field, transaction argument or return value.
+                let name = Ident::new(def.name(), Span::call_site());
+                quote!(pub enum #name {})
+            } else {
+                declaration(def, &runtime)
+            }
+        });
     let transaction_names = transactions
         .iter()
         .map(|tx| tx.name.to_string())
@@ -136,10 +162,19 @@ fn emit(
                 .iter()
                 .enumerate()
                 .filter_map(move |(id, def)| {
-                    Some((Ident::new(def.name(), Span::call_site()), v.node_cells(id)?))
+                    let cells = v.node_cells(id)?;
+                    let checks = v.node_fields(Type::Struct(id))?.filter_map(|f| {
+                        let j = f.word;
+                        match f.ty {
+                            Type::Bool => Some(quote!(&& _words[#j] <= 1)),
+                            Type::NodeRef(_) => Some(quote!(&& _words[#j] <= _len)),
+                            _ => None,
+                        }
+                    });
+                    Some((Ident::new(def.name(), Span::call_site()), cells, quote!(#(#checks)*)))
                 })
         })
-        .map(|(ty, cells)| {
+        .map(|(ty, cells, checks)| {
             let storage = segmented.then(|| {
                 quote! {
                     impl #runtime::segmented::NodeCells for #ty { const CELLS: #usize = #cells; }
@@ -148,7 +183,13 @@ fn emit(
             quote! {
                 #storage
                 impl #seal::Sealed for #ty {}
-                impl #node_value for #ty { const CELLS: #usize = #cells; }
+                impl #node_value for #ty {
+                    const CELLS: #usize = #cells;
+                    fn valid(_words: &[#runtime::__core::primitive::u32], _len: #runtime::__core::primitive::u32)
+                        -> #runtime::__core::primitive::bool {
+                        _words.len() == #cells #checks
+                    }
+                }
             }
         });
     let transactions = transactions.iter().enumerate().map(|(index, Transaction { name, program })| {
@@ -172,6 +213,7 @@ fn emit(
             #[doc(hidden)]
             pub trait #node_value: #seal::Sealed {
                 const CELLS: #usize;
+                fn valid(words: &[#u32], len: #u32) -> #runtime::__core::primitive::bool;
             }
             #(#node_types)*
             // Keep the backend layout for benchmark address checks.
@@ -191,13 +233,13 @@ fn emit(
                 slot: #usize,
             }
 
-            pub struct TArena<'s,B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,T=#u32> {
+            pub struct TArena<'s,B:#runtime::Backend,const N:#usize,const L:#u32,T=#u32> {
                 owner: &'s B::Store<{ N }>,
                 slot:#usize,
                 record: #runtime::__core::marker::PhantomData<T>,
             }
 
-            pub struct TPool<'s,B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,P,T=#u32> {
+            pub struct TPool<'s,B:#runtime::Backend,const N:#usize,const L:#u32,P,T=#u32> {
                 owner:&'s Stm<B,{N},P>,
                 slot:#usize,
                 worker:#usize,
@@ -213,36 +255,52 @@ fn emit(
                     Self { store: B::init(initial),reservation:() }
                 }
 
-                pub fn with_typed_arena<const L:#u32,const D:#u32,T:#node_value>(base:#usize)
-                    -> #result<Stm<B,{N},#runtime::TypedArena<{L},{D},T>>,#runtime::Error>
+                pub fn with_typed_arena<const L:#u32,T:#node_value>(base:#usize)
+                    -> #result<Stm<B,{N},#runtime::TypedArena<{L},T>>,#runtime::Error>
                 {
-                    let reservation = #runtime::TypedArena::<{L},{D},T>::reserve(base,N,<T as #node_value>::CELLS)?;
+                    let reservation = #runtime::TypedArena::<{L},T>::reserve(base,N,<T as #node_value>::CELLS)?;
                     #result::Ok(Stm { store:B::init([0u32;N]),reservation })
                 }
 
-                pub fn with_pool<const L:#u32,const D:#u32,M:#runtime::PoolPolicy>(base:#usize)
-                    ->#result<Stm<B,{N},#runtime::Pool<{L},{D},M>>,#runtime::Error>
+                /// Import a complete initial image, validating every arena reference
+                /// and encoded value before handing ownership to the backend.
+                pub fn with_typed_arena_initial<const L:#u32,T:#node_value>(base:#usize, initial:[#u32;N])
+                    -> #result<Stm<B,{N},#runtime::TypedArena<{L},T>>,#runtime::Error>
+                {
+                    use #runtime::__core::iter::Iterator as _;
+                    let width = <T as #node_value>::CELLS;
+                    let reservation = #runtime::TypedArena::<{L},T>::reserve(base,N,width)?;
+                    // The checked reservation covers the root and all L nodes.
+                    if initial[base] > L || !initial[base+1..].chunks_exact(width)
+                        .take(L as #usize).all(|words| <T as #node_value>::valid(words,L)) {
+                        return #result::Err(#runtime::Error::OutOfBounds);
+                    }
+                    #result::Ok(Stm { store:B::init(initial),reservation })
+                }
+
+                pub fn with_pool<const L:#u32,M:#runtime::PoolPolicy>(base:#usize)
+                    ->#result<Stm<B,{N},#runtime::Pool<{L},M>>,#runtime::Error>
                 {
                     let mut initial=[0u32;N];
-                    let reservation=#runtime::Pool::<{L},{D},M>::initialize(&mut initial,base)?;
+                    let reservation=#runtime::Pool::<{L},M>::initialize(&mut initial,base)?;
                     #result::Ok(Stm{store:B::init(initial),reservation})
                 }
 
-                pub fn with_typed_pool<const L:#u32,const D:#u32,T:#node_value,M:#runtime::PoolPolicy>(base:#usize)
-                    ->#result<Stm<B,{N},#runtime::TypedPool<{L},{D},T,M>>,#runtime::Error>
+                pub fn with_typed_pool<const L:#u32,T:#node_value,M:#runtime::PoolPolicy>(base:#usize)
+                    ->#result<Stm<B,{N},#runtime::TypedPool<{L},T,M>>,#runtime::Error>
                 {
                     let mut initial=[0u32;N];
-                    let reservation=#runtime::TypedPool::<{L},{D},T,M>::initialize_with_cells(
+                    let reservation=#runtime::TypedPool::<{L},T,M>::initialize_with_cells(
                         &mut initial,base,<T as #node_value>::CELLS
                     )?;
                     #result::Ok(Stm{store:B::init(initial),reservation})
                 }
             }
 
-            impl<B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,T:#node_value>
-                Stm<B,{N},#runtime::TypedArena<{L},{D},T>>
+            impl<B:#runtime::Backend,const N:#usize,const L:#u32,T:#node_value>
+                Stm<B,{N},#runtime::TypedArena<{L},T>>
             {
-                pub fn typed_arena(&self) -> #result<TArena<'_,B,{N},{L},{D},T>,#runtime::Error> {
+                pub fn typed_arena(&self) -> #result<TArena<'_,B,{N},{L},T>,#runtime::Error> {
                     #result::Ok(TArena {
                         owner:&self.store,slot:self.reservation.base(),
                         record:#runtime::__core::marker::PhantomData,
@@ -250,11 +308,11 @@ fn emit(
                 }
             }
 
-            impl<B:#runtime::Backend,const N:#usize,const L:#u32,const D:#u32,M:#runtime::PoolPolicy,T>
-                Stm<B,{N},#runtime::Pool<{L},{D},M,T>>
+            impl<B:#runtime::Backend,const N:#usize,const L:#u32,M:#runtime::PoolPolicy,T>
+                Stm<B,{N},#runtime::Pool<{L},M,T>>
             {
                 pub fn pool_for_worker(&self,worker:#usize)
-                    ->#result<TPool<'_,B,{N},{L},{D},#runtime::Pool<{L},{D},M,T>,T>,#runtime::Error>
+                    ->#result<TPool<'_,B,{N},{L},#runtime::Pool<{L},M,T>,T>,#runtime::Error>
                 {
                     #result::Ok(TPool{owner:self,slot:self.reservation.base(),worker,record:#runtime::__core::marker::PhantomData})
                 }
@@ -281,16 +339,14 @@ fn emit(
                     #result::Ok(TArray { owner: &self.store, slot:base })
                 }
 
-                pub fn arena<const L:#u32,const D:#u32>(&self,base:#usize)
-                    -> #result<TArena<'_,B,{N},{L},{D}>,#runtime::Error>
+                pub fn arena<const L:#u32>(&self,base:#usize)
+                    -> #result<TArena<'_,B,{N},{L}>,#runtime::Error>
                 {
                     let invalid=#runtime::Error::OutOfBounds;
-                    if L==0 || (D!=1 && D!=2) {return #result::Err(invalid);}
+                    if L==0 {return #result::Err(invalid);}
                     let len=<#usize as #runtime::__core::convert::TryFrom<#u32>>::try_from(L)
                         .map_err(|_|invalid)?;
-                    let stride=<#usize as #runtime::__core::convert::TryFrom<#u32>>::try_from(D)
-                        .map_err(|_|invalid)?.checked_add(1).ok_or(invalid)?;
-                    let size=len.checked_mul(stride).ok_or(invalid)?.checked_add(1).ok_or(invalid)?;
+                    let size=len.checked_add(1).ok_or(invalid)?;
                     self.check_region(base,size)?;
                     #result::Ok(TArena{owner: &self.store,slot:base,record:#runtime::__core::marker::PhantomData})
                 }
@@ -348,7 +404,7 @@ fn pool_argument(program: &VerifiedProgram) -> Option<Argument> {
 
 fn rust_type(program: &VerifiedProgram, ty: Type) -> TokenStream {
     match ty {
-        Type::EnumPayload => unreachable!(),
+        Type::EnumPayload | Type::NodeRef(_) => unreachable!(),
         Type::Struct(id) | Type::Enum(id) => {
             let name = Ident::new(program.values().definitions[id].name(), Span::call_site());
             quote!(super::#name)
@@ -401,9 +457,9 @@ fn transaction(
             .arguments()
             .iter()
             .find_map(|arg| {
-                if let Argument::TypedArena(len, links, id) = arg {
+                if let Argument::TypedArena(len, id) = arg {
                     let ty = rust_type(program, Type::Struct(*id));
-                    Some(quote!(#runtime::TypedArena<#len,#links,#ty>))
+                    Some(quote!(#runtime::TypedArena<#len,#ty>))
                 } else {
                     None
                 }
@@ -440,20 +496,20 @@ fn transaction(
             | Argument::TypedPool(..)
             | Argument::Pool(..) => {
                 fields.extend(quote!(#arg: primitive::usize,));
-                if let Argument::Pool(len, links) | Argument::TypedPool(len, links, _) = kind {
+                if let Argument::Pool(len) | Argument::TypedPool(len, _) = kind {
                     let record = kind.node_id().map(|id| {
                         let ty = rust_type(program, Type::Struct(id));
                         quote!(,#ty)
                     });
                     let worker = format_ident!("_worker{i}");
                     fields.extend(quote!(#worker:primitive::usize,));
-                    params.extend(quote!(#arg:super::TPool<'s,B,{N},#len,#links,P #record>,));
+                    params.extend(quote!(#arg:super::TPool<'s,B,{N},#len,P #record>,));
                     bindings.extend(quote!(#worker:#arg.worker,));
-                } else if let Argument::Arena(len, links) = kind {
-                    params.extend(quote!(#arg: super::TArena<'s,B,{N},#len,#links>,));
-                } else if let Argument::TypedArena(len, links, id) = kind {
+                } else if let Argument::Arena(len) = kind {
+                    params.extend(quote!(#arg: super::TArena<'s,B,{N},#len>,));
+                } else if let Argument::TypedArena(len, id) = kind {
                     let ty = rust_type(program, Type::Struct(*id));
-                    params.extend(quote!(#arg: super::TArena<'s,B,{N},#len,#links,#ty>,));
+                    params.extend(quote!(#arg: super::TArena<'s,B,{N},#len,#ty>,));
                 } else if let Argument::Array(len) = kind {
                     params.extend(quote!(#arg: super::TArray<'s,B,{N},#len>,));
                 } else {
@@ -533,10 +589,10 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
     let policy = policy_type(program, runtime);
     let (bound_type, specialization, begin) = if let Some(arg) = pool_argument(program) {
         let reservation = match arg {
-            Argument::Pool(len, links) => quote!(#runtime::Pool<#len,#links,#policy>),
-            Argument::TypedPool(len, links, id) => {
+            Argument::Pool(len) => quote!(#runtime::Pool<#len,#policy>),
+            Argument::TypedPool(len, id) => {
                 let ty = rust_type(program, Type::Struct(id));
-                quote!(#runtime::TypedPool<#len,#links,#ty,#policy>)
+                quote!(#runtime::TypedPool<#len,#ty,#policy>)
             }
             _ => unreachable!(),
         };
@@ -662,8 +718,7 @@ fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> 
         Expression::Copy(v) => value(v),
         Expression::Null(_) => quote!(0u32),
         Expression::Node(i, index) => {
-            let (Argument::Arena(len, _) | Argument::TypedArena(len, _, _)) =
-                program.arguments()[i]
+            let (Argument::Arena(len) | Argument::TypedArena(len, _)) = program.arguments()[i]
             else {
                 unreachable!()
             };
@@ -692,18 +747,13 @@ fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> 
             quote!(self.#arg)
         }
         Expression::Field(i, r, _) | Expression::NodeValue(i, r, _) => {
-            let (links, cells) = match program.arguments()[i] {
-                Argument::Arena(_, links) => (links, 1),
-                Argument::TypedArena(_, links, id) => {
-                    (links, program.values().node_cells(id).unwrap())
-                }
-                _ => unreachable!(),
-            };
             let arg = argument(i);
             let r = value(r);
-            let stride = cells + links as usize;
+            let stride = program.arguments()[i]
+                .node_id()
+                .map_or(1, |id| program.values().node_cells(id).unwrap());
             let field = match expr {
-                Expression::Field(_, _, Some(link)) => 1 + cells + link as usize,
+                Expression::Field(_, _, Some(j)) => 1 + node_offset(program, i, Some(j as u8)),
                 Expression::NodeValue(_, _, field) => 1 + node_offset(program, i, field),
                 _ => 1,
             };
@@ -733,8 +783,7 @@ fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> 
         Expression::ReadAt(r) => {
             let reg = register(r);
             if let Type::RefSlot(i) = program.registers()[r] {
-                let (Argument::Arena(len, _) | Argument::TypedArena(len, _, _)) =
-                    program.arguments()[i]
+                let (Argument::Arena(len) | Argument::TypedArena(len, _)) = program.arguments()[i]
                 else {
                     unreachable!()
                 };
@@ -1037,16 +1086,9 @@ fn body(program: &VerifiedProgram) -> TokenStream {
 }
 
 fn node_offset(program: &VerifiedProgram, i: usize, field: Option<u8>) -> usize {
-    let id = program.arguments()[i].node_id().unwrap();
-    field.map_or(0, |j| {
-        program
-            .values()
-            .node_fields(Type::Struct(id))
-            .unwrap()
-            .nth(usize::from(j))
-            .unwrap()
-            .word
-    })
+    program.arguments()[i]
+        .node_offset(field, program.values())
+        .unwrap()
 }
 
 fn node_access(
@@ -1065,7 +1107,7 @@ fn node_access(
             .node_type(field, program.values())
             .unwrap();
         for f in program.values().node_fields(ty).unwrap() {
-            if f.ty == Type::U32 {
+            if matches!(f.ty, Type::U32 | Type::NodeRef(_)) {
                 direct[f.word] = Some(f.index);
             }
         }
@@ -1085,6 +1127,13 @@ fn node_access(
             let reg = direct[j].map_or_else(|| raw(j), |index| register(dst + index));
             let slot = register(slot);
             quote!(let #reg = Attempt::read(_tx, #slot + #j)?;)
+        }
+        (_, CheckRef(i, reference)) => {
+            let Argument::TypedArena(len, _) = program.arguments()[i] else {
+                unreachable!()
+            };
+            let word = value(program, reference);
+            quote!(if #word > #len {return Err(Fault::OutOfBounds);})
         }
         (Instruction::ReadNode { .. }, CheckBool(j)) => {
             let word = raw(j);
