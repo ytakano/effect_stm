@@ -1,5 +1,5 @@
 //! Nominal types and zero-cost groupings of scalar operands.
-use crate::{Error, MAX_SCALARS, MAX_VARIANTS, Type, Value};
+use crate::{Comparison, Error, MAX_SCALARS, MAX_VARIANTS, Type, Value};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -179,6 +179,36 @@ impl Definitions {
 
     pub fn is_valid(&self) -> bool {
         self.0.index.is_ok()
+    }
+
+    /// Validation bounds nesting and rules out cycles before recursion.
+    pub fn comparison(&self, ty: Type) -> Comparison {
+        use Comparison::{Equality, None, Total};
+        if !self.is_valid() {
+            return None;
+        }
+        let aggregate = |fields: &[(String, Type)]| {
+            fields
+                .iter()
+                .fold(Total, |acc, (_, ty)| combine(acc, self.comparison(*ty)))
+        };
+        fn combine(left: Comparison, right: Comparison) -> Comparison {
+            match (left, right) {
+                (None, _) | (_, None) => None,
+                (Total, Total) => Total,
+                _ => Equality,
+            }
+        }
+        match ty {
+            t if t.is_scalar() => Total,
+            Type::Struct(id) => self.structure(id).map_or(None, |d| aggregate(&d.fields)),
+            Type::Enum(id) => self.enumeration(id).map_or(None, |d| {
+                d.variants
+                    .iter()
+                    .fold(Total, |acc, v| combine(acc, aggregate(&v.fields)))
+            }),
+            _ => None,
+        }
     }
 
     pub fn structure(&self, id: usize) -> Option<&StructDef> {

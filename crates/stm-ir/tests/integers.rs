@@ -100,7 +100,7 @@ fn g01_integer_operations_cannot_expose_internal_values_or_bypass_u32_locations(
         CheckedShr(Bool(true), Constant(0)),
         CheckedShl(I64(1), Bool(false)),
         CheckedAdd(Bool(false), Bool(false)),
-        Less(Bool(false), Bool(true)),
+        Less(Bool(false), Constant(0)),
     ] {
         reject(vec![Let(0, bad), Return(Constant(0))], 0);
     }

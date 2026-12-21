@@ -87,7 +87,7 @@ fn shape(input: ParseStream, defs: &Definitions) -> Result<(Kind, u32)> {
     }
     name(input)?;
     input.parse::<Token![<]>()?;
-    let first = ty(input, defs)?;
+    let first = super::element_type(input, defs, &id)?;
     input.parse::<Token![,]>()?;
     let value = if id == "Map" {
         let t = ty(input, defs)?;

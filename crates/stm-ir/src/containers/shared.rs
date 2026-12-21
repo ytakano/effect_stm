@@ -49,7 +49,9 @@ impl Field {
             }
             VecDeque(t, b) if b > 0 => (3, 4u32.checked_add(b.checked_mul(width(t)?)?)?),
             List(t) => (3, 2 + width(t)?),
-            Tree(k, v, f @ (4 | 8 | 16), 1..=32) => {
+            Tree(k, v, f @ (4 | 8 | 16), 1..=32)
+                if k.comparison(definitions) == Comparison::Total =>
+            {
                 let value = if let Some(t) = v { width(t)? } else { 1 };
                 (3, 2 + f * (width(k)? + value))
             }

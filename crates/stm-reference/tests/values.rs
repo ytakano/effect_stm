@@ -389,3 +389,98 @@ fn wide_computations_check_mathematical_results_after_budget() {
         }
     }
 }
+
+#[test]
+fn comparison_visits_flattened_fields_and_active_payloads_in_order() {
+    use stm_ir::{CompareOp::*, Definitions, EnumDef, Record as Group, StructDef, TypeDef, Values};
+    use stm_reference::Scalar::I64 as Signed;
+
+    let definitions = Definitions::new(vec![
+        TypeDef::Struct(StructDef {
+            name: "Inner".into(),
+            fields: vec![("z".into(), Type::I8), ("a".into(), Type::Bool)],
+        }),
+        TypeDef::Enum(EnumDef {
+            name: "Tag".into(),
+            variants: vec![
+                StructDef {
+                    name: "Z".into(),
+                    fields: vec![("x".into(), Type::I64)],
+                },
+                StructDef {
+                    name: "A".into(),
+                    fields: vec![],
+                },
+            ],
+        }),
+        TypeDef::Struct(StructDef {
+            name: "Outer".into(),
+            fields: vec![("z".into(), Type::Struct(0)), ("a".into(), Type::Enum(1))],
+        }),
+    ]);
+    let group = |first, second, tag| Group {
+        pc: 1,
+        id: 2,
+        fields: vec![(0, first), (1, second), (2, tag)].into(),
+    };
+    let tag = |value: Option<i64>| Input::Enum {
+        id: 1,
+        tag: usize::from(value.is_none()),
+        fields: value.into_iter().map(Signed).collect(),
+    };
+    let mut store = Model::default();
+    for (first, second, left, right, order) in [
+        (-1, true, None, Some(0), -1),
+        (0, false, None, Some(0), -1),
+        (0, true, Some(i64::MAX), None, -1),
+        (0, true, Some(-1), Some(1 << 32), -1),
+        (0, true, Some(1 << 32), Some(1), 1),
+        (0, true, None, None, 0),
+        (0, true, Some(i64::MIN), Some(i64::MIN), 0),
+    ] {
+        for (op, expected) in [
+            (Eq, order == 0),
+            (Ne, order != 0),
+            (Lt, order < 0),
+            (Le, order <= 0),
+            (Gt, order > 0),
+            (Ge, order >= 0),
+        ] {
+            let values = Values {
+                definitions: definitions.clone(),
+                records: vec![
+                    group(I8(first), Bool(second), Register(0)),
+                    group(I8(0), Bool(true), Scalar(1)),
+                ],
+                ..Values::default()
+            };
+            let p = Program {
+                arguments: vec![Argument::Typed(Type::Enum(1)); 2],
+                instructions: vec![
+                    CopyEnum {
+                        dst: 0,
+                        id: 1,
+                        value: Scalar(0),
+                    },
+                    Let(2, Compare(op, Record(0), Record(1))),
+                    Return(Register(2)),
+                ],
+            }
+            .verify_values(PoolPolicy::FreeList, Type::Bool, values)
+            .unwrap();
+            let mut run = |budget| {
+                run_typed(
+                    &p,
+                    &[tag(left), tag(right)],
+                    &mut store,
+                    NonZeroU32::MIN,
+                    budget,
+                )
+                .unwrap()
+                .result
+            };
+            assert_eq!(run(2), Err(Fault::Budget));
+            assert_eq!(run(3), Ok(Output::Bool(expected)));
+        }
+    }
+}

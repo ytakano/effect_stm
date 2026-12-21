@@ -36,7 +36,7 @@ pub(super) fn declarations<'a>(
 ) -> impl Iterator<Item = TokenStream> + 'a {
     v.definitions.iter().enumerate().map(move |(i, def)| {
         if !v.definitions.is_node(i) {
-            return super::declaration(def, rt);
+            return super::declaration(&v.definitions, i, rt);
         }
         let name = ident(def.name());
         let (witness, init) = if v.definitions.has_refs(i) {
@@ -55,10 +55,16 @@ pub(super) fn declarations<'a>(
                 let ty = element(v, *t, true, rt);
                 quote!(pub #field: #ty,)
             });
+        // Init images use optional indices instead of DSL references.
+        let traits = if v.definitions.has_refs(i) {
+            quote!(#rt::__core::cmp::PartialEq, #rt::__core::cmp::Eq)
+        } else {
+            super::comparison_traits(rt, v.definitions.comparison(Type::Struct(i)))
+        };
         quote! {
             #witness
             #[derive(#rt::__core::marker::Copy, #rt::__core::clone::Clone, #rt::__core::fmt::Debug,
-                #rt::__core::cmp::PartialEq, #rt::__core::cmp::Eq)]
+                #traits)]
             pub struct #init { #(#fields)* }
         }
     })

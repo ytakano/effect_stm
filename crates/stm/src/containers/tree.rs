@@ -27,7 +27,9 @@ enum Payload<V> {
     Value(V),
 }
 
-impl<K: Codec, V: Codec, const F: usize, const H: usize, const MAX: u32> Tree<K, V, F, H, MAX> {
+impl<K: Codec + Ord, V: Codec, const F: usize, const H: usize, const MAX: u32>
+    Tree<K, V, F, H, MAX>
+{
     pub const HEADER: usize = 3;
     const STRIDE: usize = K::WORDS + if V::WORDS == 0 { 1 } else { V::WORDS };
     pub const NODE: usize = 2 + F * Self::STRIDE;
@@ -612,6 +614,45 @@ mod tests {
         }
 
         fn abort(self) {}
+    }
+
+    #[test]
+    fn only_keys_need_total_order() -> Result<()> {
+        #[derive(Clone, Copy)]
+        struct Item(u32);
+        impl Codec for Item {
+            const WORDS: usize = 1;
+            fn encode(self, out: &mut [u32]) {
+                self.0.encode(out);
+            }
+            fn decode(input: &[u32]) -> Result<Self> {
+                u32::decode(input).map(Self)
+            }
+        }
+
+        // Exercise the bounds through generic functions so an extra trait
+        // requirement fails compilation even for an ordered concrete type.
+        fn round_trip<V: Codec>(tx: &mut Tx<'_, impl Attempt, false>, item: V) -> Result<V> {
+            let tree = Tree::<u32, V, 4, 2>::new(0);
+            assert!(tree.insert(tx, 1, item)?);
+            tree.remove(tx, 1)
+        }
+        fn find<T: Codec + PartialEq>(
+            tx: &mut Tx<'_, impl Attempt, false>,
+            item: T,
+        ) -> Result<bool> {
+            let list = List::<T>::new(3);
+            list.push_back(tx, item)?;
+            list.contains(tx, item, 1)
+        }
+        const L: Layout = Layout::new(6, 2, Tree::<u32, Item, 4, 2>::NODE);
+        let mut shared = [0; L.words()];
+        L.initialize(&mut shared);
+        let mut attempt = CopyAttempt::new(&mut shared);
+        let tx = &mut Tx::<_, false>::new(&mut attempt, L, 0);
+        assert_eq!(round_trip(tx, Item(42))?.0, 42);
+        assert!(find(tx, 17u32)?);
+        Ok(())
     }
 
     const COUNT: u32 = 257;

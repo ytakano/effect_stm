@@ -21,6 +21,8 @@ mod backends;
 
 #[path = "differential/aot.rs"]
 mod aot;
+#[path = "differential/comparison.rs"]
+mod comparison;
 #[path = "differential/diagnostics.rs"]
 mod diagnostics;
 #[path = "differential/extensions.rs"]

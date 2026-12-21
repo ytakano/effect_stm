@@ -13,3 +13,6 @@ pub mod explicit;
 #[path = "telemetry.rs"]
 mod sensor_transactions;
 pub use sensor_transactions::telemetry;
+#[path = "priority.rs"]
+mod priority_transactions;
+pub use priority_transactions::priority;

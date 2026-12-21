@@ -3,8 +3,8 @@
 //! authentication. v2 indices fit in one byte after verification (including PC 255).
 //! v3 adds little-endian u32 lengths and indices for new operands and types.
 use crate::{
-    Argument, Expression, Instruction, Location, NodeStep, PoolPolicy, Type, TypeDef, Value,
-    VerifiedProgram,
+    Argument, CompareOp, Expression, Instruction, Location, NodeStep, PoolPolicy, Type, TypeDef,
+    Value, VerifiedProgram,
 };
 
 // Existing instructions keep their encodings and costs. Tags 33 through 36
@@ -515,8 +515,14 @@ impl VerifiedProgram {
                         hash.byte(22);
                         hash.value(v);
                     }
-                    Expression::Less(a, b) => hash.pair(5, a, b),
-                    Expression::Equal(a, b) => {
+                    Expression::Compare(CompareOp::Ne, a, b) => hash.pair(50, a, b),
+                    Expression::Compare(CompareOp::Le, a, b) => hash.pair(51, a, b),
+                    Expression::Compare(CompareOp::Gt, a, b) => hash.pair(52, a, b),
+                    Expression::Compare(CompareOp::Ge, a, b) => hash.pair(53, a, b),
+                    Expression::Compare(CompareOp::Lt, a, b) | Expression::Less(a, b) => {
+                        hash.pair(5, a, b)
+                    }
+                    Expression::Compare(CompareOp::Eq, a, b) | Expression::Equal(a, b) => {
                         if matches!(a, Value::Register(i) if self.registers()[i]==Type::Bool) {
                             hash.typed = true;
                         }

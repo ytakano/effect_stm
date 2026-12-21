@@ -814,6 +814,18 @@ STM_REPLAY="$(grep '^integers-i64-rem ' target/stm-opacity/integers-tl2-bounded.
     replay_tl2 -- --ignored --nocapture
 ```
 
+## 値の比較と木の順序
+
+[比較の試験](tests/comparisons.rs)は、全順序の性質と等値の一致、Map と Set の分割・重複・範囲検索、
+辞書の所属と文字列の順序を検査する。[入れ子の試験](tests/differential/comparison.rs)は
+各予算と競合注入で両辺の評価順と更新の破棄を照合する。[資源の記録](../../docs/comparison_validation.md)も参照。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test comparisons
+cargo +stable test --locked -p stm-conformance --test differential comparison::
+cargo +stable test --locked --release -p stm-conformance --test comparisons --test differential
+```
+
 ## 列挙型のノード
 
 [格納仕様](../../plan/enum_nodes.md)と[使用例](../stm-workloads/src/states.rs)を参照。

@@ -3,7 +3,7 @@ use super::{Failure, Result};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 #[doc(hidden)]
-pub trait Codec: Copy + Ord {
+pub trait Codec: Copy {
     const WORDS: usize;
     fn encode(self, out: &mut [u32]);
     fn decode(input: &[u32]) -> Result<Self>;

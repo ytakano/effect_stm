@@ -466,10 +466,9 @@ impl Verifier<'_> {
                 use Binary::*;
                 let ty = self.reg(a)?;
                 self.expect(b, if matches!(op, Shl | Shr) { WORD } else { ty })?;
-                match op {
-                    Eq | Ne | Lt | Le | Gt | Ge => Some(BOOL),
-                    _ if integer(ty) => Some(ty),
-                    _ => None,
+                match op.compare_op() {
+                    Some(cmp) => ty.comparison(defs).allows(cmp).then_some(BOOL),
+                    None => integer(ty).then_some(ty),
                 }
             }
             Step::Not(i) => {

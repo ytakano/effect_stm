@@ -32,7 +32,7 @@ fn ty(t: Ty, defs: &Definitions) -> TokenStream {
 fn codec(i: usize, defs: &Definitions, rt: &TokenStream) -> TokenStream {
     let def = &defs[i];
     let name = ident(def.name());
-    let decl = crate::generate::declaration(def, rt);
+    let decl = crate::generate::declaration(defs, i, rt);
     let words = Ty::Value(match def {
         TypeDef::Struct(_) => Type::Struct(i),
         TypeDef::Enum(_) => Type::Enum(i),
@@ -41,7 +41,6 @@ fn codec(i: usize, defs: &Definitions, rt: &TokenStream) -> TokenStream {
     .unwrap() as usize;
     let methods = codec_methods(i, defs, words);
     quote! {
-        #[derive(#rt::__core::cmp::PartialOrd,#rt::__core::cmp::Ord)]
         #decl
         impl __c::Codec for #name {
             const WORDS:__p::usize=#words;
@@ -465,12 +464,9 @@ fn step(
                 BitAnd => quote!(#a & #b),
                 BitOr => quote!(#a | #b),
                 BitXor => quote!(#a ^ #b),
-                Eq => quote!(#a==#b),
-                Ne => quote!(#a!=#b),
-                Lt => quote!(#a<#b),
-                Gt => quote!(#a>#b),
-                Le => quote!(#a<=#b),
-                Ge => quote!(#a>=#b),
+                Eq | Ne | Lt | Gt | Le | Ge => {
+                    crate::generate::comparison(op.compare_op().unwrap(), quote!(#a), quote!(#b))
+                }
                 _ => {
                     let method = ident(match op {
                         Shl => "checked_shl",
@@ -571,6 +567,8 @@ fn transaction(tx: &Transaction, store: &Store, rt: &TokenStream) -> TokenStream
     quote! {
         pub mod #name {
             use super::{__c,__p,__r};
+            #[allow(unused_imports)]
+            use #rt::__core::cmp as __cmp;
             pub const K:__p::u32=#k;
             pub const READ_BOUND:__p::u32=#reads;
             pub const WRITE_BOUND:__p::u32=#writes;

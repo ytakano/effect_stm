@@ -5,8 +5,10 @@
 pub mod containers;
 mod pool;
 
-use std::num::NonZeroU32;
-use stm_ir::{Argument, Expression, Instruction, Location, Type, Value, VerifiedProgram};
+use std::{cmp::Ordering, num::NonZeroU32};
+use stm_ir::{
+    Argument, CompareOp, Expression, Instruction, Location, Type, Value, VerifiedProgram,
+};
 use stm_spi::Fault;
 
 /// Arguments in declaration order, after checking handle ownership and bounds.
@@ -454,6 +456,26 @@ fn checked_request(
     unreachable!("the attempt limit is positive")
 }
 
+fn compare(op: CompareOp, order: Ordering) -> bool {
+    match op {
+        CompareOp::Eq => order.is_eq(),
+        CompareOp::Ne => order.is_ne(),
+        CompareOp::Lt => order.is_lt(),
+        CompareOp::Le => order.is_le(),
+        CompareOp::Gt => order.is_gt(),
+        CompareOp::Ge => order.is_ge(),
+    }
+}
+
+// The verifier pairs only scalars of the same type. Widening preserves
+// the entire signed and unsigned ranges, including both 64-bit extremes.
+fn scalar_rank(value: Scalar) -> i128 {
+    match value {
+        Scalar::Bool(b) => i128::from(b),
+        n => n.number(),
+    }
+}
+
 #[derive(Clone)]
 struct EnumValue {
     tag: usize,
@@ -869,18 +891,23 @@ fn evaluate(
     let mut returns = Vec::new();
     let mut pc = 0;
     while budget > 0 {
-        let enum_value = |v| match v {
-            Value::Scalar(i) => {
-                let Input::Enum { tag, fields, .. } = &inputs[i] else {
-                    unreachable!()
-                };
-                EnumValue {
-                    tag: *tag,
-                    fields: fields.clone(),
-                }
+        let enum_parts = |v| match v {
+            Value::Scalar(i) => match &inputs[i] {
+                Input::Enum { tag, fields, .. } => Some((*tag, fields.as_slice())),
+                _ => None,
+            },
+            Value::Register(r) if matches!(program.registers()[r], Type::Enum(_)) => {
+                let e = enums[r].as_ref().unwrap();
+                Some((e.tag, e.fields.as_slice()))
             }
-            Value::Register(r) => enums[r].clone().unwrap(),
-            _ => unreachable!(),
+            _ => None,
+        };
+        let enum_value = |v| {
+            let (tag, fields) = enum_parts(v).expect("verified enum");
+            EnumValue {
+                tag,
+                fields: fields.to_vec(),
+            }
         };
         let instruction = program.instructions()[pc];
         if let Instruction::ReadNode { slot, .. } | Instruction::WriteNode { slot, .. } =
@@ -983,6 +1010,38 @@ fn evaluate(
         let value = |v| operand(v, inputs, &registers, &payloads);
         let word = |v| value(v).word();
         let number = |v| value(v).number();
+        let compare_values = |op, a, b| {
+            let leaf = |x, y| {
+                if let Some((tag, fields)) = enum_parts(x) {
+                    let (other_tag, other) = enum_parts(y).expect("verified enum pair");
+                    tag.cmp(&other_tag).then_with(|| {
+                        fields
+                            .iter()
+                            .copied()
+                            .map(scalar_rank)
+                            .cmp(other.iter().copied().map(scalar_rank))
+                    })
+                } else {
+                    scalar_rank(value(x)).cmp(&scalar_rank(value(y)))
+                }
+            };
+            // Records flatten embedded structs in declaration order,
+            // but each enum remains a single operand.
+            let order = match (a, b) {
+                (Value::Record(i), Value::Record(j)) => {
+                    let records = &program.values().records;
+                    records[i]
+                        .fields
+                        .iter()
+                        .zip(records[j].fields.iter())
+                        .map(|(x, y)| leaf(x.1, y.1))
+                        .find(|o| !o.is_eq())
+                        .unwrap_or(Ordering::Equal)
+                }
+                _ => leaf(a, b),
+            };
+            Scalar::Bool(compare(op, order))
+        };
         pc += 1;
         match instruction {
             Instruction::Reserve { .. } => {}
@@ -1108,8 +1167,9 @@ fn evaluate(
                         Scalar::Bool(location(a) == location(b))
                     }
                     Expression::SameSlot(a, b) => Scalar::Bool(slot(a) == slot(b)),
-                    Expression::Less(a, b) => Scalar::Bool(number(a) < number(b)),
-                    Expression::Equal(a, b) => Scalar::Bool(value(a) == value(b)),
+                    Expression::Less(a, b) => compare_values(CompareOp::Lt, a, b),
+                    Expression::Equal(a, b) => compare_values(CompareOp::Eq, a, b),
+                    Expression::Compare(op, a, b) => compare_values(op, a, b),
                     Expression::Not(v) => match value(v) {
                         Scalar::Bool(b) => Scalar::Bool(!b),
                         n => Scalar::bits(ty, !n.number()),
