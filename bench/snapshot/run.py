@@ -47,6 +47,7 @@ path = {json.dumps(str(source))}
 
 [features]
 snapshot = []
+named-fields = []
 
 [dependencies]
 """ + "\n".join(dependencies) + "\n"
@@ -59,6 +60,8 @@ snapshot = []
                "--target-dir", str(project / "target")]
     if version == "snapshot":
         command += ["--features", "snapshot"]
+    if "NodeRef(" in (root / "crates/stm-ir/src/lib.rs").read_text():
+        command += ["--features", "named-fields"]
     subprocess.run(command, cwd=project, check=True)
     return project / "target/release/snapshot-comparison"
 

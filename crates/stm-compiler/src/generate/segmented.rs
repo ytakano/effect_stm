@@ -34,7 +34,7 @@ pub(super) fn transaction(
             }
             Argument::Cell => quote!(#runtime::segmented::Cell),
             Argument::Array(n) => quote!(#runtime::segmented::Array<#n>),
-            Argument::Arena(n, d) => quote!(#runtime::segmented::Arena<#n,#d>),
+            Argument::Arena(n) => quote!(#runtime::segmented::Arena<#n>),
             Argument::Scalar | Argument::Typed(_) => {
                 let ty = rust_type(program, kind.value_type().unwrap());
                 fields.extend(quote!(#arg: #ty,));
@@ -84,12 +84,12 @@ pub(super) fn transaction(
 fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStream) -> TokenStream {
     let policy = policy_type(program, runtime);
     let constants = bounds(program);
-    let Argument::SegmentedPool(s, l, d, record) = pool else {
+    let Argument::SegmentedPool(s, l, record) = pool else {
         unreachable!()
     };
     let s = s as usize;
     let ty = rust_type(program, record.map_or(Type::U32, Type::Struct));
-    let shape = quote!(#runtime::SegmentedPool<#s,#l,#d,#policy,#ty>);
+    let shape = quote!(#runtime::SegmentedPool<#s,#l,#policy,#ty>);
     let owner = quote!(#runtime::PoolOwner<Pool=#shape>);
     let k = program.longest_path() as u32;
     let result = rust_type(program, program.result_type());
@@ -106,7 +106,7 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
     quote! {
         impl selected::Shape for #shape {
             const LAYOUT: Option<#runtime::segmented::Layout> =
-                #runtime::segmented::Layout::new(<#policy as #runtime::SegmentedPolicy>::POLICY,#s,#l,#d,#cells);
+                #runtime::segmented::Layout::new(<#policy as #runtime::SegmentedPolicy>::POLICY,#s,#l,#cells);
         }
         impl Bounds<#policy> { #constants }
         impl<O:#owner> Call<'_,O,#shape> {

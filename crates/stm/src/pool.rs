@@ -22,7 +22,7 @@ pub enum PoolKind {
     WorkerFreeList(u32),
 }
 
-/// One shared head. Free nodes store the next one-based number in link zero.
+/// One shared head. Free nodes store the next one-based number in the last payload cell.
 pub struct FreeList;
 
 impl sealed::Sealed for FreeList {}
@@ -63,22 +63,22 @@ fn levels(len: usize, hierarchical: bool) -> impl Iterator<Item = (usize, usize)
 
 /// Layout metadata carried by a generated store with a reserved pool.
 /// The default value type preserves the single-word pool API.
-pub struct Pool<const L: u32, const D: u32, M, T = u32> {
+pub struct Pool<const L: u32, M, T = u32> {
     range: Range<usize>,
     marker: PhantomData<(M, T)>,
 }
 
 /// A pool reservation in the same parameter order as `with_typed_pool`.
-pub type TypedPool<const L: u32, const D: u32, T, M> = Pool<L, D, M, T>;
+pub type TypedPool<const L: u32, T, M> = Pool<L, M, T>;
 
-impl<const L: u32, const D: u32, M: PoolPolicy> Pool<L, D, M> {
+impl<const L: u32, M: PoolPolicy> Pool<L, M> {
     #[doc(hidden)]
     pub fn initialize(values: &mut [u32], base: usize) -> Result<Self, Error> {
         Self::initialize_with_cells(values, base, 1)
     }
 }
 
-impl<const L: u32, const D: u32, M: PoolPolicy, T> Pool<L, D, M, T> {
+impl<const L: u32, M: PoolPolicy, T> Pool<L, M, T> {
     // Only a generated constructor can install this in its store. The sealed
     // node type supplies the cell count before the backend sees the values.
     #[doc(hidden)]
@@ -88,12 +88,11 @@ impl<const L: u32, const D: u32, M: PoolPolicy, T> Pool<L, D, M, T> {
         width: usize,
     ) -> Result<Self, Error> {
         let invalid = Error::OutOfBounds;
-        if L == 0 || L > 0x7fff_ffff || !matches!(D, 1 | 2) || width == 0 {
+        if L == 0 || L > 0x7fff_ffff || width == 0 {
             return Err(invalid);
         }
         let len = usize::try_from(L).map_err(|_| invalid)?;
-        let link = width.checked_add(1).ok_or(invalid)?;
-        let stride = link.checked_add(D as usize).ok_or(invalid)?;
+        let stride = width.checked_add(1).ok_or(invalid)?;
         let nodes = len.checked_mul(stride).ok_or(invalid)?;
         let cells = match M::KIND {
             PoolKind::FreeList => 1,
@@ -137,7 +136,7 @@ impl<const L: u32, const D: u32, M: PoolPolicy, T> Pool<L, D, M, T> {
                 // The last S nodes terminate their respective lists. All
                 // earlier nodes link to a number no greater than L.
                 for (index, node) in data.chunks_exact_mut(stride).take(len - cells).enumerate() {
-                    node[link] = (index + cells + 1) as u32;
+                    node[width] = (index + cells + 1) as u32;
                 }
             }
         }
@@ -159,24 +158,23 @@ pub trait Reservation: sealed::Layout {
 }
 
 /// A single arena reservation tagged with its generated record type.
-pub struct TypedArena<const L: u32, const D: u32, T> {
+pub struct TypedArena<const L: u32, T> {
     range: Range<usize>,
     record: PhantomData<T>,
 }
 
-impl<const L: u32, const D: u32, T> TypedArena<L, D, T> {
+impl<const L: u32, T> TypedArena<L, T> {
     // Only the generated store constructor can install a reservation. It
     // supplies the cell count from its module's sealed record definitions.
     #[doc(hidden)]
     pub fn reserve(base: usize, capacity: usize, cells: usize) -> Result<Self, Error> {
         let invalid = Error::OutOfBounds;
-        if L == 0 || !matches!(D, 1 | 2) || cells == 0 {
+        if L == 0 || cells == 0 {
             return Err(invalid);
         }
         let len = usize::try_from(L).map_err(|_| invalid)?;
-        let stride = cells.checked_add(D as usize).ok_or(invalid)?;
         let end = len
-            .checked_mul(stride)
+            .checked_mul(cells)
             .and_then(|size| size.checked_add(1))
             .and_then(|size| base.checked_add(size))
             .filter(|&end| end <= capacity)
@@ -193,16 +191,16 @@ impl<const L: u32, const D: u32, T> TypedArena<L, D, T> {
     }
 }
 
-impl<const L: u32, const D: u32, T> sealed::Layout for TypedArena<L, D, T> {}
+impl<const L: u32, T> sealed::Layout for TypedArena<L, T> {}
 
-impl<const L: u32, const D: u32, T> Reservation for TypedArena<L, D, T> {
+impl<const L: u32, T> Reservation for TypedArena<L, T> {
     fn overlaps(&self, start: usize, end: usize) -> bool {
         start < self.range.end && self.range.start < end
     }
 }
 
 impl sealed::Layout for () {}
-impl<const L: u32, const D: u32, M, T> sealed::Layout for Pool<L, D, M, T> {}
+impl<const L: u32, M, T> sealed::Layout for Pool<L, M, T> {}
 
 impl Reservation for () {
     fn overlaps(&self, _: usize, _: usize) -> bool {
@@ -210,7 +208,7 @@ impl Reservation for () {
     }
 }
 
-impl<const L: u32, const D: u32, M, T> Reservation for Pool<L, D, M, T> {
+impl<const L: u32, M, T> Reservation for Pool<L, M, T> {
     fn overlaps(&self, start: usize, end: usize) -> bool {
         start < self.range.end && self.range.start < end
     }

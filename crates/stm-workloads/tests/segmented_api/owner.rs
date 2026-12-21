@@ -128,7 +128,7 @@ fn ordinary_owner_requires_no_shape_trait() {
 
 #[test]
 fn worker_binding_checks_identity_and_relative_index() {
-    type Shape<M> = SegmentedPool<3, 1, 1, M>;
+    type Shape<M> = SegmentedPool<3, 1, M>;
     fn bind<M: SegmentedPolicy>(
         db: &Owner<Shape<M>>,
         worker: usize,

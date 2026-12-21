@@ -86,3 +86,7 @@ pub use dispatch_transactions::dispatch;
 mod dictionary_transactions;
 pub use dictionary_transactions::dictionary;
 pub mod bench_containers;
+
+#[path = "named_references.rs"]
+mod named_reference_transactions;
+pub use named_reference_transactions::named_references;

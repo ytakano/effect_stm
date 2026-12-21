@@ -1,4 +1,4 @@
-//! Signature, v2 hash, I, register count, K, R and W at cf4c507, plus typed fixtures.
+//! Workload signatures, hashes and bounds. Non-node v2 fixtures date to cf4c507.
 #![forbid(unsafe_code)]
 
 use std::fmt::Write;
@@ -21,14 +21,14 @@ fn fixed_workload_hashes_cover_scalar_and_typed_lowering() {
     assert_eq!(integers::unsigned64::PROGRAM_HASH, 0xfc5c_ab0d_a298_f202);
     assert_eq!(integers::signed64::PROGRAM_HASH, 0xe1ee_3a77_f811_57ea);
     assert_eq!(integers::convert::PROGRAM_HASH, 0x2d99_49b7_d42b_ec84);
-    assert_eq!(readings::replace::PROGRAM_HASH, 0x05fa_95e0_0f6c_f732);
-    assert_eq!(readings::observe::PROGRAM_HASH, 0xc796_8fad_4f08_5b26);
-    assert_eq!(readings::revise::PROGRAM_HASH, 0x5fb4_48cd_a98a_4fa5);
-    assert_eq!(readings::connect::PROGRAM_HASH, 0x2b77_9cef_b587_125a);
-    assert_eq!(readings::follow::PROGRAM_HASH, 0x998c_05a8_9276_9a16);
-    assert_eq!(samples::assign::PROGRAM_HASH, 0xfd51_e9e9_33db_f757);
-    assert_eq!(samples::fetch::PROGRAM_HASH, 0x7117_fa5c_2272_2a91);
-    assert_eq!(samples::revise_packet::PROGRAM_HASH, 0xf2a3_de4d_27ad_509e);
+    assert_eq!(readings::replace::PROGRAM_HASH, 0xdba6_26ea_97f1_1323);
+    assert_eq!(readings::observe::PROGRAM_HASH, 0xc955_c3eb_12fd_b2e1);
+    assert_eq!(readings::revise::PROGRAM_HASH, 0xc1a9_22f1_c8b3_117d);
+    assert_eq!(readings::connect::PROGRAM_HASH, 0x06eb_6783_8faa_849e);
+    assert_eq!(readings::follow::PROGRAM_HASH, 0x94af_d38b_df5c_2e4d);
+    assert_eq!(samples::assign::PROGRAM_HASH, 0xbf74_a6d5_b8c5_e2ba);
+    assert_eq!(samples::fetch::PROGRAM_HASH, 0xec41_0e95_6804_c0ec);
+    assert_eq!(samples::revise_packet::PROGRAM_HASH, 0xecbf_88b1_5a6d_c962);
 }
 
 #[test]
@@ -52,156 +52,156 @@ fn typed_pool_programs_keep_their_policy_specific_v3_hashes() {
         chains::prepend,
         4,
         [
-            0x1aa4_158e_3ffc_fafc,
-            0x98cd_0657_8ef6_fb25,
-            0x90ed_7062_db8f_0598,
-            0xe095_b3e8_d748_fe4d
+            0x8169_36ab_0fd6_25fb,
+            0x2180_ac14_1dec_8cde,
+            0x317e_dea0_af78_ebeb,
+            0xd922_5748_401a_9abe
         ]
     );
     check!(
         chains::pop,
         4,
         [
-            0x7249_dc76_2a2d_2b79,
-            0x20e3_877e_9689_1583,
-            0x5b7d_6972_fd29_01d4,
-            0x5bea_9429_c44e_2b29
+            0x0d3d_95b2_ef4d_796a,
+            0xf178_9d81_4a8a_be64,
+            0x926e_1fd0_e8ee_ff23,
+            0x6fba_5f9e_a7cf_20c6
         ]
     );
     check!(
         chains::erase,
         4,
         [
-            0xb94f_5ea1_651c_c867,
-            0x8567_d1dc_b9d7_2005,
-            0x2851_967c_7ad0_7388,
-            0xce4f_27c4_8218_a0d3
+            0xc018_d8a1_f889_a385,
+            0xa432_0b49_8565_8437,
+            0xc44d_9247_766e_82b6,
+            0xb2a2_e50e_832e_6fe5
         ]
     );
     check!(
         chains::insert,
         3,
         [
-            0xc37a_6b33_4eb3_a40d,
-            0x53ed_635d_cd3d_45f1,
-            0x49df_442c_5b4f_a956,
-            0xeb7b_4259_7190_e1e0
+            0x26b5_4ade_e913_b970,
+            0xeaba_74f5_dfe5_3608,
+            0x166d_8f7b_25c4_fc09,
+            0xc69f_eb92_f6c2_0d5f
         ]
     );
     check!(
         chains::remove,
         3,
         [
-            0x9465_da44_56fa_f590,
-            0xd532_2c6e_03fe_45f3,
-            0x960f_bbb1_e31c_0ad2,
-            0x7617_4621_f1a4_89fd
+            0xe8de_87d0_1257_e4cd,
+            0x9b23_e9e9_cceb_0c82,
+            0xdfeb_1bc9_2279_c139,
+            0xbb6e_af37_5af6_2182
         ]
     );
     check!(
         chains::install,
         1,
         [
-            0x1b0d_586c_c711_a63e,
-            0x8480_01d9_d7b9_eb87,
-            0x2b75_6022_271f_6a42,
-            0x3089_04af_58aa_296f
+            0x16b7_90b1_8d24_9366,
+            0x650d_6733_001c_1533,
+            0x3e68_a907_8cc9_4c04,
+            0x9391_51eb_ecad_d355
         ]
     );
     check!(
         chains::peek,
         1,
         [
-            0xdaaa_02ba_508e_0e73,
-            0x1a59_5b73_9ef3_732d,
-            0xb150_2145_33a2_fcd2,
-            0xe44f_0c01_469a_0514
+            0x3cef_5789_8793_e3df,
+            0x3061_8efd_2c0d_15b1,
+            0xeb10_a3e0_6228_2208,
+            0x91bf_6cfe_6121_7ef2
         ]
     );
     check!(
         chains::exchange,
         1,
         [
-            0x7d02_05c9_e1d8_cd84,
-            0xea8a_1801_d63a_5af6,
-            0x650d_122c_0d7d_dfff,
-            0x5748_b44f_75a8_673b
+            0xdc21_8fce_9296_46c1,
+            0x9889_cf19_916e_ec87,
+            0x8893_39d9_15e7_a5b4,
+            0xab39_6df7_7199_2d7c
         ]
     );
     check!(
         chains::cycle,
         1,
         [
-            0xbafc_df45_8e4f_3951,
-            0x4076_1092_4dff_1d68,
-            0xab30_94b2_893b_01e5,
-            0x641f_38da_23a7_d900
+            0x97ee_a7c7_58c0_f671,
+            0xdef9_f317_d0e0_a814,
+            0xe2e0_71a1_481b_7963,
+            0x4be8_5fb0_08d2_f5fe
         ]
     );
     check!(
         samples::start,
         1,
         [
-            0x55da_e0de_be19_b531,
-            0x9782_6205_b1d0_cbf4,
-            0xde19_7515_5f9d_853b,
-            0x77f6_b1e3_7ec7_96fe
+            0x3509_c3fd_a4ba_d76d,
+            0x494f_04e3_b97e_61a8,
+            0xf4aa_96de_9e3b_fbb9,
+            0x2366_48cb_87bc_221c
         ]
     );
     check!(
         samples::inspect,
         1,
         [
-            0xdd11_e2d0_7204_457c,
-            0x6e34_c583_0664_da5e,
-            0x6840_9d6d_24fe_3cfd,
-            0x7af7_643f_46dc_3fcf
+            0x79ea_8d5d_8bf4_f242,
+            0xc21f_4ae1_3a1c_4b58,
+            0x6395_42e5_2c84_ace1,
+            0xdd02_3fd0_f9f8_0137
         ]
     );
     check!(
         samples::publish,
         1,
         [
-            0x9308_d5b2_93e3_e0a5,
-            0x4541_2102_e605_e001,
-            0x60e2_b4d2_d095_0190,
-            0xfd32_3cdd_8ffd_0442
+            0x3b52_a05c_f377_293a,
+            0x314b_0f42_3b3e_dfb6,
+            0x10ce_ded4_f285_3d1d,
+            0xed8c_7ae7_c56f_5b5b
         ]
     );
     check!(
         samples::recycle,
         1,
         [
-            0x2312_72e3_b3f5_4c31,
-            0x4a13_1197_0b50_9cd9,
-            0x656e_1493_d7ff_e84e,
-            0xdef4_ff89_a46f_38c0
+            0x3a24_6280_b342_3bd0,
+            0xbde1_334c_5a24_f3a8,
+            0xeec7_9724_658a_2659,
+            0x8c27_02b3_1408_9ddb
         ]
     );
     check!(
         samples::push_packet,
         2,
         [
-            0xbcea_8210_d7cc_8041,
-            0x118a_11a8_ba79_fc1e,
-            0xe66d_d253_d8fc_69bb,
-            0x57a4_2557_f135_40ac
+            0x3d4d_3eb4_a40b_9dac,
+            0x2942_2e75_a063_9c1f,
+            0x4766_636b_d79e_3336,
+            0x7e0e_3456_7ebe_c53d
         ]
     );
     check!(
         samples::take_packet,
         2,
         [
-            0x5f09_4564_d87c_cc67,
-            0x9488_1a77_48cc_7847,
-            0x4ddb_94e7_3431_78a0,
-            0xa17c_e3ed_314c_db7d
+            0x84cc_d4cc_e2db_abc1,
+            0x1f06_5266_afb8_fc27,
+            0x253c_8c9f_19df_e064,
+            0x62e5_2672_74e8_18cf
         ]
     );
 }
 
 #[test]
-fn existing_workloads_keep_their_v2_metadata() {
+fn workload_signatures_hashes_and_resource_bounds() {
     let mut actual = String::new();
     for source in [
         include_str!("../../stm-workloads/src/transactions.rs"),
@@ -228,7 +228,7 @@ fn existing_workloads_keep_their_v2_metadata() {
                     && !p
                         .arguments()
                         .iter()
-                        .any(|arg| matches!(arg, Argument::Pool(..)))
+                        .any(|arg| matches!(arg, Argument::Pool(..) | Argument::TypedPool(..)))
                 {
                     continue;
                 }

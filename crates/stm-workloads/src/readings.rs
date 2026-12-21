@@ -2,52 +2,54 @@ stm::stm_module! {
     pub mod readings {
         pub struct Reading { id: u32, value: u32 }
 
-        pub transaction replace(a: Arena<2, 1, Reading>, x: Reading) -> Reading {
+        pub struct Node { item: Reading, next: Ref<Node> }
+
+        pub transaction replace(a: Arena<2, Node>, x: Reading) -> Reading {
             let first = node(a, 0);
-            let old = read(a[first].value);
-            write(a[first].value, x);
+            let old = read(a[first].item);
+            write(a[first].item, x);
             old
         }
 
-        pub transaction observe(a: Arena<2, 1, Reading>, index: u32, split: bool) -> Reading {
+        pub transaction observe(a: Arena<2, Node>, index: u32, split: bool) -> Reading {
             let p = node(a, index);
             if split {
                 return Reading {
-                    id: read(a[p].value.id),
-                    value: read(a[p].value.value),
+                    id: read(a[p].item.id),
+                    value: read(a[p].item.value),
                 };
             }
-            read(a[p].value)
+            read(a[p].item)
         }
 
-        fn adjust(a: Arena<2, 1, Reading>, index: u32, x: Reading, stop: bool) -> Reading {
+        fn adjust(a: Arena<2, Node>, index: u32, x: Reading, stop: bool) -> Reading {
             let p = node(a, index);
-            write(a[p].value, x);
+            write(a[p].item, x);
             if stop { abort(7); }
-            let id = read(a[p].value.id);
-            write(a[p].value.value, id + read(a[p].value.value));
-            write(a[p].value.id, id ^ 1);
-            read(a[p].value)
+            let id = read(a[p].item.id);
+            write(a[p].item.value, id + read(a[p].item.value));
+            write(a[p].item.id, id ^ 1);
+            read(a[p].item)
         }
 
-        pub transaction revise(a: Arena<2, 1, Reading>, index: u32, x: Reading, stop: bool) -> Reading {
+        pub transaction revise(a: Arena<2, Node>, index: u32, x: Reading, stop: bool) -> Reading {
             adjust(a, index, x, stop)
         }
 
-        pub transaction connect(a: Arena<2, 1, Reading>, start: u32, end: u32) -> Reading {
+        pub transaction connect(a: Arena<2, Node>, start: u32, end: u32) -> Reading {
             let first = node(a, start);
             write(a.root, first);
-            write(a[first].link[0], node(a, end));
+            write(a[first].next, node(a, end));
             let head = read(a.root);
-            let next = read(a[head].link[0]);
-            read(a[next].value)
+            let next = read(a[head].next);
+            read(a[next].item)
         }
 
-        pub transaction follow(a: Arena<2, 1, Reading>, advance: bool) -> Reading {
+        pub transaction follow(a: Arena<2, Node>, advance: bool) -> Reading {
             let head = read(a.root);
-            let next = read(a[head].link[0]);
+            let next = read(a[head].next);
             if advance { write(a.root, next); }
-            read(a[next].value)
+            read(a[next].item)
         }
     }
 }

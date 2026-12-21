@@ -68,7 +68,8 @@ macro_rules! lengths {
             use super::*;
             fn check<B: Backend>(seed: Option<u64>) {
                 for_managers!($len, |M| {
-                    let db = words::Stm::<Inspect<B>, $n>::with_pool::<$len, 1, M>(1).unwrap();
+                    let db =
+                        words::Stm::<Inspect<B>, $n>::with_typed_pool::<$len, _, M>(1).unwrap();
                     let model = Stack::<$len>::new(M::SCHEME);
                     assert_eq!(Inspect::<B>::snapshot(), model.cells::<$n>(1));
                     let mut cx = words::Context::<_, 64, 16>::new();

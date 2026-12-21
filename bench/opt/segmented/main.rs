@@ -10,7 +10,10 @@ use stm_host::{Manager, PoolStore, Spare, TrimOutcome};
 use stm_spi::{Attempt, SegmentedBackend, SegmentedStore};
 use stm_workloads::seglist::{self, Record};
 
+#[cfg(not(feature = "named-fields"))]
 type Db<B> = PoolStore<B, 14, 2, 1, 1, Record>;
+#[cfg(feature = "named-fields")]
+type Db<B> = PoolStore<B, 14, 2, 1, seglist::Node>;
 type Context<B> = seglist::Context<B, 14, 10>;
 const TOTAL: u32 = 100_000_000;
 const DEFAULT_SAMPLES: usize = 128;

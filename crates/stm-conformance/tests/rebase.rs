@@ -291,7 +291,8 @@ macro_rules! fixed_backends {
 fn typed_pool_keeps_its_reservation_links_and_free_node_generation() {
     fn run<B: Rebase>() -> Result<(), Error> {
         use chains::{Context, Reading, Stm, pop, prepend};
-        let mut db = Stm::<B, 21>::with_typed_pool::<4, 1, Reading, stm::FreeList>(1)?;
+        let mut db =
+            Stm::<B, 21>::with_typed_pool::<4, stm_workloads::chains::ListNode, stm::FreeList>(1)?;
         let mut cx = Context::<B, 19, 6>::new();
         let policy = Policy::max_attempts(3)?;
         let first = Reading { id: 11, value: 12 };
@@ -351,7 +352,11 @@ fn stale_typed_references_and_exhausted_generations_stay_invalid() {
             ),
         ] {
             let mut db = fixture::from_snapshot(image, || {
-                Stm::<fixture::Fixture<B>, 8>::with_typed_pool::<1, 2, Reading, stm::FreeList>(0)
+                Stm::<fixture::Fixture<B>, 8>::with_typed_pool::<
+                    1,
+                    stm_workloads::chains::TreeNode,
+                    stm::FreeList,
+                >(0)
             })?;
             for phase in 0..=2 {
                 if phase != 0 {

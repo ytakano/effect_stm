@@ -53,7 +53,7 @@ impl Store for Trace {
 
 fn pool(code: Vec<stm_ir::Instruction>, records: Vec<Record>) -> stm_ir::VerifiedProgram {
     Program {
-        arguments: vec![Argument::TypedPool(2, 2, 0)],
+        arguments: vec![Argument::TypedPool(2, 0)],
         instructions: code,
     }
     .verify_values(
@@ -72,11 +72,11 @@ fn pool(code: Vec<stm_ir::Instruction>, records: Vec<Record>) -> stm_ir::Verifie
     .unwrap()
 }
 
-// Root at 2 points to node two of generation one. Its state is at 9,
-// value at 10 and 11, links at 12 and 13, and the free head is at 14.
+// Root at 2 points to node two of generation one. Its state is at 7,
+// value at 8 and 9, and the free head is at 10.
 fn run_pool(p: &stm_ir::VerifiedProgram, budget: u32) -> (Trace, Result<Output, Fault>) {
     let mut trace = Trace {
-        initial: vec![(2, 6), (9, 3), (14, 0)],
+        initial: vec![(2, 6), (7, 3), (10, 0)],
         ..Trace::default()
     };
     let input = Input::Pool {
@@ -118,10 +118,10 @@ fn typed_pool_bills_state_before_words_and_revalidates_before_writes() {
             .into_iter()
             .take_while(|&k| k <= budget)
             .count();
-        assert_eq!(trace.reads, [2, 9, 9, 10, 11, 9, 9][..reads]);
+        assert_eq!(trace.reads, [2, 7, 7, 8, 9, 7, 7][..reads]);
         assert_eq!(
             trace.writes,
-            [(10, 11), (11, 10)][..budget.saturating_sub(18).min(2) as usize]
+            [(8, 9), (9, 8)][..budget.saturating_sub(18).min(2) as usize]
         );
         assert_eq!(trace.instructions, budget.min(21));
         assert_eq!(
@@ -129,7 +129,7 @@ fn typed_pool_bills_state_before_words_and_revalidates_before_writes() {
             if budget < 21 {
                 Err(Fault::Budget)
             } else {
-                Ok(Output::U32(10))
+                Ok(Output::U32(8))
             }
         );
     }
@@ -153,27 +153,17 @@ fn reusing_the_destination_number_in_the_rhs_invalidates_the_pending_write() {
         ],
         vec![],
     );
-    for budget in 32..=36 {
+    for budget in 30..=34 {
         let (trace, result) = run_pool(&p, budget);
-        assert_eq!(trace.reads, [2, 9, 9, 9, 14, 14, 9, 12, 9]);
+        assert_eq!(trace.reads, [2, 7, 7, 7, 10, 10, 7, 9, 7]);
         assert_eq!(
             trace.writes,
-            [
-                (9, 2),
-                (12, 0),
-                (14, 2),
-                (14, 0),
-                (9, 5),
-                (10, 0),
-                (11, 0),
-                (12, 0),
-                (13, 0),
-            ]
+            [(7, 2), (9, 0), (10, 2), (10, 0), (7, 5), (8, 0), (9, 0),]
         );
-        assert_eq!(trace.instructions, budget.min(33));
+        assert_eq!(trace.instructions, budget.min(31));
         assert_eq!(
             result,
-            Err(if budget == 32 {
+            Err(if budget == 30 {
                 Fault::Budget
             } else {
                 Fault::InvalidRef
@@ -185,7 +175,7 @@ fn reusing_the_destination_number_in_the_rhs_invalidates_the_pending_write() {
 #[test]
 fn independent_offsets_and_budget_for_every_word_of_the_last_node() {
     let p = Program {
-        arguments: vec![Argument::TypedArena(2, 2, 0)],
+        arguments: vec![Argument::TypedArena(2, 0)],
         instructions: vec![
             Let(0, Node(0, Value::Constant(1))),
             Let(1, NodeValue(0, Value::Register(0), None)),
@@ -229,11 +219,11 @@ fn independent_offsets_and_budget_for_every_word_of_the_last_node() {
         let out = call(Input::Arena(3), &mut trace, budget).unwrap();
         assert_eq!(
             trace.reads,
-            [8, 9][..budget.saturating_sub(2).min(2) as usize]
+            [6, 7][..budget.saturating_sub(2).min(2) as usize]
         );
         assert_eq!(
             trace.writes,
-            [(8, 9), (9, 8)][..budget.saturating_sub(5).min(2) as usize]
+            [(6, 7), (7, 6)][..budget.saturating_sub(5).min(2) as usize]
         );
         assert_eq!(trace.instructions, budget.min(8));
         assert_eq!(trace.began, 1);
@@ -242,7 +232,7 @@ fn independent_offsets_and_budget_for_every_word_of_the_last_node() {
             assert_eq!(trace.aborted, Some(Fault::Budget));
             assert!(!trace.committed);
         } else {
-            assert_eq!(out.result, Ok(Output::U32(8)));
+            assert_eq!(out.result, Ok(Output::U32(6)));
             assert_eq!(trace.aborted, None);
             assert!(trace.committed);
         }
@@ -258,19 +248,19 @@ fn independent_offsets_and_budget_for_every_word_of_the_last_node() {
     assert!(trace.writes.is_empty());
 }
 
-// Last of two nodes with D=2, base 3. Pool root 6 is number 2, generation 1.
+// Last of two nodes base 3. Pool root 6 is number 2, generation 1.
 // The u32 field follows a two-word integer, so its offset differs from its ordinal.
 fn mixed(pool: bool, field: Option<u8>) -> (stm_ir::VerifiedProgram, Input, usize, Trace) {
     use Value::Register as R;
     let (argument, input, base, root) = if pool {
         (
-            Argument::TypedPool(2, 2, 0),
+            Argument::TypedPool(2, 0),
             Input::Pool { base: 3, worker: 0 },
-            17,
+            15,
             6,
         )
     } else {
-        (Argument::TypedArena(2, 2, 0), Input::Arena(3), 14, 2)
+        (Argument::TypedArena(2, 0), Input::Arena(3), 12, 2)
     };
     let fields = vec![
         ("first".into(), Type::Bool),
@@ -342,7 +332,7 @@ fn mixed(pool: bool, field: Option<u8>) -> (stm_ir::VerifiedProgram, Input, usiz
     .unwrap();
     let mut initial = vec![(3, root)];
     if pool {
-        initial.push((16, 3));
+        initial.push((14, 3));
     }
     initial.extend(
         [1, 0, 1 << 31, 9, 0, 1 << 31, u32::MAX, u32::MAX]
@@ -392,13 +382,13 @@ fn whole_read_store_and_conversions_observe_all_budget_boundaries() {
             .unwrap();
             let mut reads = vec![(2, 3)];
             if pool {
-                reads.extend([(4, 16), (7, 16)]);
+                reads.extend([(4, 14), (7, 14)]);
             }
             let resolve = if pool { 9 } else { 3 };
             reads.extend((0..8).map(|j| (resolve + j as u32 + 1, base + j)));
             if pool {
                 // Resolve again, then recheck after all seven extractions.
-                reads.extend([(26, 16), (37, 16)]);
+                reads.extend([(26, 14), (37, 14)]);
             }
             let expected: Vec<_> = reads
                 .into_iter()
@@ -494,7 +484,7 @@ fn every_requested_read_precedes_all_boolean_checks_and_reconstruction() {
             store.initial.insert(0, (base + 4, u32::MAX));
             let result = run_typed(&p, &[input], &mut store, NonZeroU32::MIN, u32::MAX).unwrap();
             assert_eq!(result.result, Ok(expected));
-            let mut reads = if pool { vec![3, 16, 16] } else { vec![3] };
+            let mut reads = if pool { vec![3, 14, 14] } else { vec![3] };
             reads.extend(base + offset..base + offset + width);
             assert_eq!(store.reads, reads);
             assert_eq!(store.instructions as usize, p.longest_path());
@@ -504,7 +494,7 @@ fn every_requested_read_precedes_all_boolean_checks_and_reconstruction() {
 
 fn allocate_segmented(s: u32, l: u32, policy: PoolPolicy) -> stm_ir::VerifiedProgram {
     Program {
-        arguments: vec![Argument::SegmentedPool(s, l, 1, None)],
+        arguments: vec![Argument::SegmentedPool(s, l, None)],
         instructions: vec![Let(0, Alloc(0)), Return(Value::Constant(1))],
     }
     .verify_for(policy)
@@ -515,11 +505,11 @@ fn allocate_segmented(s: u32, l: u32, policy: PoolPolicy) -> stm_ir::VerifiedPro
 fn segmented_capacity_includes_all_heads_and_even_unused_bands() {
     use PoolPolicy::*;
     for (policy, capacity) in [
-        (FreeList, 14 + 3 * 17 * 3),
-        (WorkerFreeList(7), 20 + 3 * 17 * 3),
-        (Indexed, 14 + 3 * 17 * 4),
-        (Bitmap, 14 + 3 * 52),
-        (HierarchicalBitmap, 14 + 3 * 53),
+        (FreeList, 14 + 3 * 17 * 2),
+        (WorkerFreeList(7), 20 + 3 * 17 * 2),
+        (Indexed, 14 + 3 * 17 * 3),
+        (Bitmap, 14 + 3 * 35),
+        (HierarchicalBitmap, 14 + 3 * 36),
     ] {
         let p = allocate_segmented(3, 17, policy);
         for overflow in [false, true] {
@@ -551,11 +541,11 @@ fn segmented_search_stops_at_the_published_prefix() {
     use PoolPolicy::*;
     // The second leaf, child, index and partition head all point beyond n.
     for (policy, slot, word, reads) in [
-        (Bitmap, 65, 0, vec![4, 3, 65]),
-        (Bitmap, 65, 1 << 17, vec![4, 3, 65]),
-        (HierarchicalBitmap, 66, 2, vec![4, 3, 66]),
-        (HierarchicalBitmap, 66, 0, vec![4, 3, 66]),
-        (Indexed, 65, 18, vec![4, 3, 65]),
+        (Bitmap, 48, 0, vec![4, 3, 48]),
+        (Bitmap, 48, 1 << 17, vec![4, 3, 48]),
+        (HierarchicalBitmap, 49, 2, vec![4, 3, 49]),
+        (HierarchicalBitmap, 49, 0, vec![4, 3, 49]),
+        (Indexed, 48, 18, vec![4, 3, 48]),
         (WorkerFreeList(3), 2, 20, vec![4, 3, 2]),
     ] {
         let p = allocate_segmented(3, 17, policy);
@@ -592,9 +582,9 @@ fn full_worker_number_selects_a_partition_before_wrapping() {
                 (14, 0),
                 (15, 3),
                 (16, 0),
-                (18, 0),
-                (22, 0),
-                (24, 0),
+                (17, 0),
+                (20, 0),
+                (21, 0),
             ],
             ..Trace::default()
         };
@@ -609,9 +599,9 @@ fn full_worker_number_selects_a_partition_before_wrapping() {
         .unwrap();
         assert_eq!(result.result, Ok(Output::U32(1)));
         let expected = match worker % 3 {
-            0 => vec![4, 3, 2, 16, 18],
-            1 => vec![4, 3, 14, 15, 22, 24],
-            _ => vec![4, 3, 15, 22, 24],
+            0 => vec![4, 3, 2, 16, 17],
+            1 => vec![4, 3, 14, 15, 20, 21],
+            _ => vec![4, 3, 15, 20, 21],
         };
         assert_eq!(store.reads, expected);
     }

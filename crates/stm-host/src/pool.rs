@@ -19,7 +19,6 @@ pub struct PoolStore<
     const N: usize,
     const S: usize,
     const L: u32,
-    const D: u32,
     T = u32,
     M = FreeList,
 > {
@@ -76,15 +75,8 @@ fn low_bits(bits: u64) -> u32 {
     }
 }
 
-impl<
-    B: SegmentedBackend,
-    const N: usize,
-    const S: usize,
-    const L: u32,
-    const D: u32,
-    T,
-    M: SegmentedPolicy,
-> PoolStore<B, N, S, L, D, T, M>
+impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
+    PoolStore<B, N, S, L, T, M>
 {
     // Layout::array bounds each individual allocation. Use u128 for
     // the aggregate, including a possible first publication at high water.
@@ -167,7 +159,7 @@ impl<
     // Header size and management bounds do not depend on the value type.
     // Preserve the original owner SPI for callers generic over an opaque T.
     fn scalar_layout() -> Layout {
-        Layout::new(M::POLICY, S, L, D, 1).expect("validated pool shape")
+        Layout::new(M::POLICY, S, L, 1).expect("validated pool shape")
     }
 
     fn installed_layout(&self) -> Option<Layout> {
@@ -175,7 +167,7 @@ impl<
             .store
             .width
             .checked_sub(Self::scalar_layout().segment_words())?;
-        let layout = Layout::new(M::POLICY, S, L, D, 1 + extra / L as usize)?;
+        let layout = Layout::new(M::POLICY, S, L, 1 + extra / L as usize)?;
         (layout.segment_words() == self.store.width).then_some(layout)
     }
 }
@@ -185,13 +177,12 @@ impl<
     const N: usize,
     const S: usize,
     const L: u32,
-    const D: u32,
     T: NodeCells,
     M: SegmentedPolicy,
-> PoolStore<B, N, S, L, D, T, M>
+> PoolStore<B, N, S, L, T, M>
 {
     const fn layout() -> Option<Layout> {
-        let Some(layout) = Layout::new(M::POLICY, S, L, D, T::CELLS) else {
+        let Some(layout) = Layout::new(M::POLICY, S, L, T::CELLS) else {
             return None;
         };
         let width = layout.segment_words();
@@ -247,7 +238,7 @@ impl<
         cells
             .try_reserve_exact(width)
             .map_err(|_| GrowthError::Allocation)?;
-        let stride = 1 + T::CELLS + D as usize;
+        let stride = 1 + T::CELLS;
         let first = id * L;
         let last = initial_nodes.unwrap_or(first + L);
         let step = match M::POLICY {
@@ -280,7 +271,7 @@ impl<
             for j in 0..stride {
                 let value = if j == 0 {
                     saved[within] << 1
-                } else if step != 0 && j == stride - D as usize && number + step <= last {
+                } else if step != 0 && j == T::CELLS && number + step <= last {
                     number + step
                 } else {
                     0
@@ -373,15 +364,8 @@ impl<
     }
 }
 
-impl<
-    B: SegmentedBackend,
-    const N: usize,
-    const S: usize,
-    const L: u32,
-    const D: u32,
-    T,
-    M: SegmentedPolicy,
-> SegmentedStore for PoolStore<B, N, S, L, D, T, M>
+impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
+    SegmentedStore for PoolStore<B, N, S, L, T, M>
 {
     type Backend = B;
     type Tx<'a, const R: usize, const W: usize>
@@ -397,17 +381,10 @@ impl<
     }
 }
 
-impl<
-    B: SegmentedBackend,
-    const N: usize,
-    const S: usize,
-    const L: u32,
-    const D: u32,
-    T,
-    M: SegmentedPolicy,
-> PoolOwner for PoolStore<B, N, S, L, D, T, M>
+impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
+    PoolOwner for PoolStore<B, N, S, L, T, M>
 {
-    type Pool = SegmentedPool<S, L, D, M, T>;
+    type Pool = SegmentedPool<S, L, M, T>;
     fn owner_id(&self) -> usize {
         self.store.id
     }

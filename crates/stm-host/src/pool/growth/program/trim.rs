@@ -45,10 +45,9 @@ impl<
     const N: usize,
     const S: usize,
     const L: u32,
-    const D: u32,
     T: NodeCells,
     M: SegmentedPolicy,
-> PoolStore<B, N, S, L, D, T, M>
+> PoolStore<B, N, S, L, T, M>
 {
     /// Upper bounds for one trim attempt with at most max_published segments.
     pub const fn trim_bounds(max_published: usize) -> Option<ManagementBounds> {
@@ -183,7 +182,7 @@ impl<
             let history = locked.as_ref().expect("just locked");
             let previous = history[run.published - 1].as_slice();
             run.require(previous.len() == L as usize, Mismatch)?;
-            run.remove::<S, L, D>(&mut tx, nodes, previous, &header, spare)
+            run.remove::<S, L>(&mut tx, nodes, previous, &header, spare)
         })();
         // Resolve both slices and the descriptor before any shared write.
         let plan = result.map(|outcome| {
@@ -332,7 +331,7 @@ impl Execution<'_> {
             .ok_or(Failure::Rejected(Mismatch))
     }
 
-    fn remove<const S: usize, const L: u32, const D: u32>(
+    fn remove<const S: usize, const L: u32>(
         &mut self,
         tx: &mut impl Attempt,
         nodes: &mut [u32],
@@ -385,8 +384,8 @@ impl Execution<'_> {
         }
         self.state.charge()?;
         match self.kind {
-            Kind::FreeList => self.trim_lists::<L, D>(tx, nodes, free, 1, header[HEAD])?,
-            Kind::WorkerFreeList(j) => self.trim_lists::<L, D>(tx, nodes, free, j, header[HEAD])?,
+            Kind::FreeList => self.trim_lists::<L>(tx, nodes, free, 1, header[HEAD])?,
+            Kind::WorkerFreeList(j) => self.trim_lists::<L>(tx, nodes, free, j, header[HEAD])?,
             Kind::Indexed => self.trim_index(tx, nodes, free, m)?,
             Kind::Bitmap | Kind::HierarchicalBitmap => self.trim_bits(tx, nodes, m, last_free)?,
         }
@@ -411,7 +410,7 @@ impl Execution<'_> {
         Ok(())
     }
 
-    fn trim_lists<const L: u32, const D: u32>(
+    fn trim_lists<const L: u32>(
         &mut self,
         tx: &mut impl Attempt,
         nodes: &mut [u32],
@@ -420,7 +419,6 @@ impl Execution<'_> {
         head: u32,
     ) -> Result<(), Failure> {
         let m = nodes.len() - L as usize;
-        let link_offset = self.layout.segment_words() / L as usize - D as usize;
         let mut visited = 0;
         for list in 0..lists {
             self.state.charge()?;
@@ -439,7 +437,10 @@ impl Execution<'_> {
                 self.require(visited < free && (current - 1) % lists == list, Mismatch)?;
                 self.visit(nodes, current)?;
                 visited += 1;
-                let link = self.state_slot(current)? + link_offset;
+                let link = self
+                    .layout
+                    .free_link(self.layout.header_words(), current)
+                    .ok_or(Failure::Rejected(Mismatch))?;
                 let next = self.read(tx, link)?;
                 if current as usize > m {
                     bypass = true;

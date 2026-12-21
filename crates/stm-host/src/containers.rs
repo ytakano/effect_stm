@@ -1,5 +1,5 @@
 //! Segmented ownership for generated container stores. The managed value
-//! consists of a payload and an owner word. The one link is the free link.
+//! consists of a payload, an owner word, and a final word for the free list.
 use crate::{
     GrowthError, GrowthReport, Manager, PoolStore, Reservation, Spare, TrimManager, TrimOutcome,
 };
@@ -12,10 +12,10 @@ use stm_spi::{BeginError, SegmentedBackend, SegmentedStore};
 
 pub struct Payload<const D: usize>;
 impl<const D: usize> NodeCells for Payload<D> {
-    const CELLS: usize = D + 1;
+    const CELLS: usize = D.saturating_add(2);
 }
 type Pool<B, const N: usize, const S: usize, const L: u32, const D: usize> =
-    PoolStore<B, N, S, L, 1, Payload<D>>;
+    PoolStore<B, N, S, L, Payload<D>>;
 
 /// N counts the prefix and management header. S segments hold L nodes each.
 pub struct ContainerStore<

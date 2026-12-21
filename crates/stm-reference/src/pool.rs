@@ -69,7 +69,6 @@ pub(super) struct Frame<'a> {
     pub worker: usize,
     pub policy: PoolPolicy,
     pub len: u32,
-    pub links: u32,
     pub cells: u32,
     pub program: &'a stm_ir::VerifiedProgram,
     pub registers: &'a mut [Scalar],
@@ -90,8 +89,8 @@ impl Frame<'_> {
         store: &mut impl Store,
         budget: &mut u32,
     ) -> Result<(), Fault> {
-        let first_link = 1 + self.cells;
-        let stride = u128::from(first_link) + u128::from(self.links);
+        let free_link = self.cells;
+        let stride = 1 + u128::from(self.cells);
         let dynamic = match self.program.arguments()[block.argument] {
             stm_ir::Argument::SegmentedPool(_, l, ..) => Some(l),
             _ => None,
@@ -185,7 +184,7 @@ impl Frame<'_> {
             store.instruction();
             match step {
                 ReadValue(_) | WriteValue(_) | CheckBool(_) | Restore(_) | Encode(_)
-                | EncodeHigh(_) => {
+                | EncodeHigh(_) | CheckRef(..) => {
                     unreachable!("typed accesses follow the declaration in evaluate")
                 }
                 ListRead(distance) => {
@@ -347,7 +346,7 @@ impl Frame<'_> {
                         return Err(Fault::InvalidRef);
                     }
                 }
-                ReadNext => next = store.read(field(head, first_link)?)?,
+                ReadNext => next = store.read(field(head, free_link)?)?,
                 CheckNext => {
                     if next > accessible
                         || !valid_link(head, next)
@@ -396,13 +395,16 @@ impl Frame<'_> {
                         return Err(Fault::InvalidRef);
                     }
                 }
-                PushLink => store.write(field(code % radix, first_link)?, head)?,
+                PushLink => store.write(field(code % radix, free_link)?, head)?,
                 PushHead => store.write(list_slot(code % radix)?, code % radix)?,
                 ResolveField => {
                     let (dst, offset) = match op {
-                        Instruction::Let(dst, Expression::Field(_, _, link)) => {
-                            (dst, link.map_or(1, |j| first_link + j))
-                        }
+                        Instruction::Let(dst, Expression::Field(i, _, field)) => (
+                            dst,
+                            field.map_or(1, |j| {
+                                1 + crate::word_offset(self.program, i, Some(j as u8)) as u32
+                            }),
+                        ),
                         Instruction::Let(dst, Expression::NodeValue(i, _, component)) => {
                             // A slot has no public scalar value. Keep its original
                             // reference here for the independent write check.

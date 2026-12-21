@@ -22,14 +22,14 @@ pub const MAX_VARIANTS: usize = 16;
 pub enum Argument {
     Cell,
     Array(u32),
-    Arena(u32, u32),
-    /// Length, link count and nominal record ID.
-    TypedArena(u32, u32, usize),
-    Pool(u32, u32),
-    /// Length, link count and nominal record ID. The policy belongs to the program.
-    TypedPool(u32, u32, usize),
-    /// Maximum segments, nodes per segment, links, optional record ID.
-    SegmentedPool(u32, u32, u32, Option<usize>),
+    Arena(u32),
+    /// Length and nominal record ID.
+    TypedArena(u32, usize),
+    Pool(u32),
+    /// Length and nominal record ID. The policy belongs to the program.
+    TypedPool(u32, usize),
+    /// Maximum segments, nodes per segment, optional record ID.
+    SegmentedPool(u32, u32, Option<usize>),
     Scalar,
     Typed(Type),
 }
@@ -41,8 +41,8 @@ impl Argument {
 
     pub fn node_id(self) -> Option<usize> {
         match self {
-            Self::TypedArena(_, _, id) | Self::TypedPool(_, _, id) => Some(id),
-            Self::SegmentedPool(_, _, _, id) => id,
+            Self::TypedArena(_, id) | Self::TypedPool(_, id) => Some(id),
+            Self::SegmentedPool(_, _, id) => id,
             _ => None,
         }
     }
@@ -51,18 +51,23 @@ impl Argument {
     /// accepted in the outer program.
     pub fn node_type(self, field: Option<u8>, values: &Values) -> Option<Type> {
         let id = self.node_id()?;
-        values.node_cells(id)?;
         match field {
-            None => Some(Type::Struct(id)),
-            Some(j) => Some(
-                values
-                    .definitions
-                    .structure(id)?
-                    .fields
-                    .get(usize::from(j))?
-                    .1,
-            ),
+            None => values.node_cells(id).map(|_| Type::Struct(id)),
+            Some(j) => Some(values.projections(id)?.nth(usize::from(j))?.1),
         }
+    }
+
+    pub fn node_offset(self, field: Option<u8>, values: &Values) -> Option<usize> {
+        let id = self.node_id()?;
+        let index = match field {
+            None => 0,
+            Some(j) => values.projections(id)?.nth(usize::from(j))?.0,
+        };
+        Some(values.node_fields(Type::Struct(id))?.nth(index)?.word)
+    }
+
+    pub fn is_region(self) -> bool {
+        matches!(self, Self::Arena(_) | Self::TypedArena(..)) || self.is_pool()
     }
 
     pub fn value_type(self) -> Option<Type> {
@@ -85,9 +90,11 @@ pub enum Type {
     Enum(usize),
     /// Width accounting only. This is never an addressable operand.
     EnumPayload,
+    /// Nominal self reference in a node declaration, never a register type.
+    NodeRef(usize),
     /// Null or a one-based node number, with generation bits for a pool.
     Ref(usize),
-    /// Absolute slot of a root or link storing a reference to this argument.
+    /// Absolute slot of a root or field storing a reference to this argument.
     RefSlot(usize),
     /// Absolute slot storing a scalar in this argument.
     Slot(usize),
@@ -140,7 +147,7 @@ pub enum Expression {
     Root(usize),
     Tail(usize),
     Alloc(usize),
-    /// Resolve a value (None) or a literal link (Some) through a checked reference.
+    /// Resolve an untyped value (None) or a reference field (Some) through a checked reference.
     Field(usize, Value, Option<u32>),
     /// Resolve a typed node value through a checked reference.
     NodeValue(usize, Value, Option<u8>),
@@ -284,6 +291,19 @@ pub struct VerifiedProgram {
     public_registers: usize,
 }
 
+/// A checked helper can be inspected and inlined, but its signature may
+/// contain references. It cannot be moved into a public transaction.
+#[derive(Debug)]
+pub struct VerifiedHelper(VerifiedProgram);
+
+impl std::ops::Deref for VerifiedHelper {
+    type Target = VerifiedProgram;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl VerifiedProgram {
     pub fn values(&self) -> &Values {
         &self.values
@@ -398,13 +418,40 @@ impl Program {
         result: Type,
         values: Values,
     ) -> Result<VerifiedProgram, VerificationError> {
+        self.verify_body(policy, result, values, false)
+    }
+
+    /// Verify an internal helper before inlining. Only helpers may take or
+    /// return references, and each reference names a region in the signature.
+    pub fn verify_helper_values(
+        self,
+        policy: PoolPolicy,
+        result: Type,
+        values: Values,
+    ) -> Result<VerifiedHelper, VerificationError> {
+        self.verify_body(policy, result, values, true)
+            .map(VerifiedHelper)
+    }
+
+    fn verify_body(
+        self,
+        policy: PoolPolicy,
+        result: Type,
+        values: Values,
+        helper: bool,
+    ) -> Result<VerifiedProgram, VerificationError> {
         let fail = |reason| VerificationError { pc: None, reason };
         // Even a program with no pools must not carry an impossible policy.
         if !policy.valid_for(0x7fff_ffff) {
             return Err(fail(Error::InvalidArgument));
         }
         values.validate(self.instructions.len()).map_err(fail)?;
-        if values.width(result).is_none() {
+        let signature = |t, allow_ref| match t {
+            Type::Ref(i) => allow_ref && self.arguments.get(i).is_some_and(|arg| arg.is_region()),
+            Type::Struct(id) if values.definitions.is_node(id) => false,
+            _ => values.width(t).is_some(),
+        };
+        if !signature(result, helper) {
             return Err(fail(Error::TypeMismatch));
         }
         let mut cells = 0;
@@ -413,16 +460,13 @@ impl Program {
         let mut has_pool = false;
         for argument in &self.arguments {
             match argument {
-                Argument::Arena(1.., 1 | 2) => cells += 1,
-                Argument::TypedArena(len @ 1.., links @ (1 | 2), id)
-                    if typed_region.is_none() && !has_pool =>
-                {
+                Argument::Arena(1..) => cells += 1,
+                Argument::TypedArena(len @ 1.., id) if typed_region.is_none() && !has_pool => {
                     let count = values
                         .node_cells(*id)
                         .ok_or_else(|| fail(Error::InvalidArgument))?;
                     typed_region = u64::try_from(count)
                         .ok()
-                        .and_then(|c| c.checked_add(u64::from(*links)))
                         .and_then(|stride| stride.checked_mul(u64::from(*len)))
                         .and_then(|nodes| nodes.checked_add(1));
                     if typed_region.is_none() {
@@ -444,8 +488,7 @@ impl Program {
                     // Padding and the growth protocol are not DSL slots.
                     typed_region = Some(
                         4 + policy.management_cells(layout.len)
-                            + u64::from(layout.len)
-                                * (1 + u64::from(layout.cells) + u64::from(layout.links)),
+                            + u64::from(layout.len) * (1 + u64::from(layout.cells)),
                     );
                     has_pool = true;
                     cells += 1;
@@ -479,7 +522,7 @@ impl Program {
                 }
                 Argument::Cell | Argument::Array(_) => cells += 1,
                 Argument::Scalar => scalars += 1,
-                Argument::Typed(t) if *t != Type::U32 => {
+                Argument::Typed(t) if *t != Type::U32 && signature(*t, helper) => {
                     scalars += values
                         .width(*t)
                         .ok_or_else(|| fail(Error::InvalidArgument))?;
@@ -647,15 +690,21 @@ impl Program {
                 if scope_ends[record.pc] <= pc {
                     return Err(at(Error::Uninitialized));
                 }
-                let def = values
-                    .definitions
-                    .structure(record.id)
-                    .ok_or_else(|| at(Error::InvalidType))?;
-                if record.fields.len() != def.fields.len() {
+                let t = Type::Struct(record.id);
+                let components = values.components(t).ok_or_else(|| at(Error::InvalidType))?;
+                if Some(record.fields.len()) != values.width(t) {
                     return Err(at(Error::TypeMismatch));
                 }
-                for (j, &(field, v)) in record.fields.iter().enumerate() {
-                    if field != j || scalar(v)? != def.fields[j].1 {
+                for (j, (&(field, v), expected)) in record.fields.iter().zip(components).enumerate()
+                {
+                    let actual = scalar(v)?;
+                    let matches = match (expected, actual) {
+                        (Type::NodeRef(id), Type::Ref(i)) => {
+                            self.arguments.get(i).and_then(|arg| arg.node_id()) == Some(id)
+                        }
+                        _ => actual == expected,
+                    };
+                    if field != j || !matches {
                         return Err(at(Error::TypeMismatch));
                     }
                 }
@@ -671,15 +720,11 @@ impl Program {
                     Err(at(Error::TypeMismatch))
                 }
             };
-            let region = |i: usize| match self.arguments.get(i) {
-                Some(
-                    Argument::Arena(_, links)
-                    | Argument::TypedArena(_, links, _)
-                    | Argument::TypedPool(_, links, _)
-                    | Argument::Pool(_, links)
-                    | Argument::SegmentedPool(_, _, links, _),
-                ) => Ok(*links),
-                _ => Err(at(Error::InvalidArgument)),
+            let region = |i: usize| {
+                self.arguments
+                    .get(i)
+                    .filter(|a| a.is_region())
+                    .ok_or_else(|| at(Error::InvalidArgument))
             };
             let slot_origin = |reg| match ty(Value::Register(reg))? {
                 Type::Slot(i) => Ok((i, Type::U32)),
@@ -780,6 +825,9 @@ impl Program {
                         if end >= len || escapes(end) || joins[end].is_some() {
                             return Err(at(Error::InvalidBranch));
                         }
+                        if !signature(ty, true) {
+                            return Err(at(Error::TypeMismatch));
+                        }
                         let width = values.width(ty).ok_or_else(|| at(Error::TypeMismatch))?;
                         if dst > MAX_REGISTERS - width {
                             return Err(at(Error::TooManyRegisters));
@@ -869,6 +917,7 @@ impl Program {
                             self.arguments
                                 .get(i)
                                 .and_then(|arg| arg.node_type(field, &values))
+                                .filter(|ty| !matches!(ty, Type::NodeRef(_)))
                                 .ok_or_else(|| at(Error::InvalidArgument))?;
                             expect(r, Type::Ref(i))?;
                             if self.arguments[i].is_pool() {
@@ -877,20 +926,24 @@ impl Program {
                             }
                             Type::NodeSlot(i, field)
                         }
-                        Expression::Field(i, r, link) => {
-                            let links = region(i)?;
+                        Expression::Field(i, r, field) => {
+                            let arg = region(i)?;
                             if pool(i).is_ok() {
                                 fields[dst] = Some((pc, r));
                                 expansion = Some(PoolOperation::resolve(i, r));
                             }
                             expect(r, Type::Ref(i))?;
-                            match link {
-                                Some(j) if j >= links => return Err(at(Error::InvalidArgument)),
-                                Some(_) => Type::RefSlot(i),
-                                None if self.arguments[i].node_id().is_some() => {
-                                    return Err(at(Error::InvalidArgument));
+                            match field {
+                                Some(j)
+                                    if u8::try_from(j)
+                                        .ok()
+                                        .and_then(|j| arg.node_type(Some(j), &values))
+                                        .is_some_and(|t| matches!(t, Type::NodeRef(_))) =>
+                                {
+                                    Type::RefSlot(i)
                                 }
-                                None => Type::Slot(i),
+                                None if arg.node_id().is_none() => Type::Slot(i),
+                                _ => return Err(at(Error::InvalidArgument)),
                             }
                         }
                         Expression::Copy(v) | Expression::Not(v) => match ty(v)? {
@@ -998,8 +1051,6 @@ impl Program {
                     let read = matches!(instruction, Instruction::ReadNode { .. });
                     consume_slot(i, slot, read)?;
                     let node = fields[slot].map(|(_, r)| r);
-                    expansion =
-                        Some(NodeOperation::access(i, stored, read, node, &values).map_err(at)?);
                     if let Instruction::WriteNode { value, .. } = instruction {
                         expect(value, stored)?;
                     } else if let Instruction::ReadNode { dst, .. } = instruction {
@@ -1010,9 +1061,12 @@ impl Program {
                         if dst + width + temporaries > MAX_REGISTERS {
                             return Err(at(Error::TooManyRegisters));
                         }
-                        registers.extend(values.components(stored).unwrap());
+                        registers.extend(values.node_components(stored, i).unwrap());
                         path.initialized |= ((1u64 << width) - 1) << dst;
                     }
+                    expansion = Some(
+                        NodeOperation::access(i, stored, instruction, node, &values).map_err(at)?,
+                    );
                 }
                 Instruction::WriteAt(reg, v) => {
                     let (i, stored) = slot_origin(reg)?;
@@ -1052,6 +1106,9 @@ impl Program {
                         Instruction::Reserve { result, .. } => (result, None),
                         _ => unreachable!(),
                     };
+                    if !signature(output, true) {
+                        return Err(at(Error::TypeMismatch));
+                    }
                     let width = values
                         .width(output)
                         .ok_or_else(|| at(Error::TypeMismatch))?;
@@ -1152,10 +1209,8 @@ impl Program {
         for (i, arg) in self.arguments.iter().enumerate() {
             let size = match *arg {
                 Argument::Array(len) => u64::from(len),
-                Argument::Pool(len, links) => {
-                    2 + u64::from(len) * (2 + u64::from(links)) + policy.management_cells(len)
-                }
-                Argument::Arena(len, links) => 1 + u64::from(len) * (1 + u64::from(links)),
+                Argument::Pool(len) => 2 + u64::from(len) * 2 + policy.management_cells(len),
+                Argument::Arena(len) => 1 + u64::from(len),
                 Argument::TypedArena(..)
                 | Argument::TypedPool(..)
                 | Argument::SegmentedPool(..) => typed_region.unwrap(),

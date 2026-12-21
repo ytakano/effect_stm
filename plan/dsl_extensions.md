@@ -150,31 +150,34 @@ pub transaction sum8(a: Array<8>) -> u32 {
 
 ## 4a. 固定長Arenaと参照型
 
-固定長の `Arena<L, D>` を導入する。`L` は正の `u32` リテラルで指定するノード数、`D` はノードごとのリンク数で、
-最初は1（単方向リスト）と2（二分木）に限定する。ノードは値1セルとリンク `D` セルを持つ。
+固定長の `Arena<L, T>` で、`L` は正の `u32` リテラルで指定するノード数、`T` はノード型（既定は `u32`）。
+[ノード参照](node_references.md)は名前付きフィールドで宣言し、1個につき1セルを使う。
 ルートと各リンクは同じ領域内のノードか空を指す。参照をたどるたびに STM の読取検証を受ける。
 
 ### 使用例
 
 ```rust
-pub transaction contains8(nodes: Arena<32, 1>, key: u32) -> u32 {
+pub struct ListNode { value: u32, next: Ref<ListNode> }
+pub struct TreeNode { value: u32, left: Ref<TreeNode>, right: Ref<TreeNode> }
+
+pub transaction contains8(nodes: Arena<32, ListNode>, key: u32) -> u32 {
     let mut p = read(nodes.root);
     for i in 0..8 {
         if is_null(p) { return 0; }
         if read(nodes[p].value) == key { return 1; }
-        p = read(nodes[p].link[0]);
+        p = read(nodes[p].next);
     }
     if is_null(p) { return 0; }
     abort(3);
 }
 
-pub transaction pop_front(nodes: Arena<32, 1>) -> u32 {
+pub transaction pop_front(nodes: Arena<32, ListNode>) -> u32 {
     let p = read(nodes.root);
     if is_null(p) { retry(); }
     let x = read(nodes[p].value);
-    let next = read(nodes[p].link[0]);
+    let next = read(nodes[p].next);
     write(nodes.root, next);
-    write(nodes[p].link[0], null(nodes));
+    write(nodes[p].next, null(nodes));
     x
 }
 ```
@@ -183,19 +186,19 @@ pub transaction pop_front(nodes: Arena<32, 1>) -> u32 {
 循環しても8回で止まる。最後のリンクに不正な符号があれば、その読取で失敗する。
 `pop_front` は空なら `WouldBlock`。成功時に先頭を外して旧先頭のリンクを空にする。
 この例は非循環リストを前提とする。領域の範囲検査だけでは、循環や複数親を排除できない。
-木では `nodes[p].link[0]` と `nodes[p].link[1]` を左右の子として使う。
+`Arena<3, TreeNode>` の木では `nodes[p].left` と `nodes[p].right` を左右の子として使う。
 
 ### 配置と参照の有効範囲
 
 | 項目 | 提案仕様 |
 |---|---|
-| 作成 | `db.arena::<32, 1>(base)?`。所有者と先頭を持つ `TArena` を生成。必要セル数は `1 + L × (1 + D)`。全演算と領域の境界を検査し、配列と同じ規則で `bind` 時に所有者を照合 |
-| 配置 | `base` がルート。0始まりのノード `i` の値は `base + 1 + i × (1 + D)`。リンク `j` は値の直後から `j` 個先。リンク番号は `0 <= j < D` のリテラル |
+| 作成 | `Stm::<B, N>::with_typed_arena::<32, ListNode>(base)?` で予約し、`db.typed_arena()?` でハンドルを得る。必要セル数はノード幅を C として `1 + L × C`。全演算と領域の境界を検査し、配列と同じ規則で `bind` 時に所有者を照合 |
+| 配置 | `base` がルート。0始まりのノード `i` の先頭は `base + 1 + i × C`。参照を含む全フィールドを宣言順に並べる |
 | 符号化 | 共有セルの0は空、1〜`L` はノード番号に1を加えた値。例えば先頭がノード0ならルートは1。全ゼロ初期化で空になる |
-| 型 | `Ref<A>` の `A` は領域の仮引数の識別子。長さと形が同じ別引数も区別する。型は推論し、取引・補助関数のローカル値としてのみ使う |
+| 型 | `Ref<A>` の `A` は領域の仮引数の識別子。長さと形が同じ別引数も区別する。補助関数の引数・戻り値では所属を明記できる |
 | 生成 | `null(nodes)`、0始まりの `node(nodes, i)`、ルートとリンクの読取。整数キャスト、アドレス演算、公開引数・戻り値への参照の持出しは禁止 |
 | 比較 | `is_null(p)`、同一領域の `same_ref(p, q)`。空同士は等しい。異なる領域の比較・代入・逆参照はコンパイル時に拒否 |
-| 更新 | ルートとリンクへの `write` は同一領域の参照のみ受理する。値のセルは `u32`。補助関数は領域を引数に取り、展開時に参照の所属も置換する |
+| 更新 | ルートとリンクへの `write` は同一領域の参照のみ受理する。この例の値のセルは `u32`。補助関数は領域を引数に取り、展開時に参照の所属も置換する |
 | 不正入力 | `i >= L`、空の逆参照、読んだ符号が `L` を超える場合は既存の `OutOfBounds`。不正なリンクの先にはアクセスせず、競合再試行もしない |
 
 TIR は `Slot<u32>` と `Slot<Ref<A>>` を区別する。ルート・値・リンクの場所解決、
@@ -203,32 +206,31 @@ TIR は `Slot<u32>` と `Slot<Ref<A>>` を区別する。ルート・値・リ�
 復号・検査する。書込は型検査済みの参照を同じ命令内で符号化する。空を含む範囲内であることを
 検証できる値だけを使い、参照経由でも1回のアクセスで扱う共有セルは1個とする。
 
-例えば上の `pop_front` の引数型を `Arena<2, 1>` に変え、先頭をスロット0、初期値を `[1, 40, 2, 70, 0]` とする。
+例えば上の `pop_front` の引数型を `Arena<2, ListNode>` に変え、`Stm::<B, 5>::with_typed_arena_initial::<2, ListNode>(0, [1, 40, 2, 70, 0])?` で初期化する。
 ルートはノード0で、値40の次に値70がある。`pop_front` が成功すると40を返し、
 状態は `[2, 40, 0, 70, 0]` になる。`W=1` なら2個目の書込で `WriteFull` となり、
 先に記録したルート更新も破棄される。初期値が `[1, 40, 3, 70, 0]` なら
-リンクの復号時に `OutOfBounds` となり、書込命令には到達しない。
+ストアの構築時に `OutOfBounds` となり、取引には到達しない。
 
 **保証の範囲**　参照は試行内で有効な相対番号であり、オブジェクトの永続的な同一性は保証しない。
-`TVar` や `TArray` で同じスロットを更新できるため、別取引が書いた整数も読取時に必ず検査する。
-範囲内の整数を別ノードへ書き換えた場合は検出できない。アプリケーションは領域配置を統一し、
-リンクを型付き操作だけで更新する。`Arena` の切離しはノードの解放を伴わない。
+型付き Arena は予約範囲に重なる `TVar` や `TArray` を拒否する。
+スカラーの `db.arena::<L>(base)?` は従来どおり変数や配列との重複を許す。`Arena` の切離しはノードの解放を伴わない。
 切り離した位置を別の要素に割り当てる用途には、次の `Pool` を使う。
 
 ## 4b. 固定長プールとノードの再利用
 
-`Pool<L, D>` は起動時に確保した `L` 個のノードを、使用中と空きに分けて管理する。
+`Pool<L, T>` は起動時に確保した `L` 個のノードを、使用中と空きに分けて管理する。
 空き管理は **FreeList、Bitmap、HierarchicalBitmap、WorkerFreeList の4方式すべてを実装する**。
 どの方式でもプールの大きさは変わらず、ヒープアロケータを呼ばない。
 
 ### 管理方式の選択
 
-DSLの取引は `Pool<L, D>`、`alloc(pool)`、`free(pool, p)` に統一する。
+DSLの取引は `Pool<L, T>`、`alloc(pool)`、`free(pool, p)` に統一する。
 Rust側はストア作成時にSTMバックエンド `B` と独立に管理方式 `M` を選ぶ。
 例えば次のコードは同じ `push` に階層ビットマップを指定する案である。
 
 ```rust
-let db = stack::Stm::<B, 1024>::with_pool::<256, 1, HierarchicalBitmap>(0)?;
+let db = stack::Stm::<B, 1024>::with_typed_pool::<256, stack::ListNode, HierarchicalBitmap>(0)?;
 let pool = db.pool_for_worker(worker_id)?;
 let call = stack::push::bind(&db, pool, 42)?;
 ```
@@ -259,7 +261,7 @@ let call = stack::push::bind(&db, pool, 42)?;
   非ゼロ語に限り、検証済みの内部演算 `trailing_zeros` で位置を求める。
   階層版では葉の語数を `m` とし、直下の語数を32で割って切り上げ、1語になるまで繰り返す。
   親の各ビットは対応する子の語が非ゼロのときだけ1。葉が1語ならそれが最上位語を兼ねる。
-- リストでは空きノードの先頭リンクを次の空き番号に転用し、0を末尾とする。
+- リストでは空きノードの最終語を次の空き番号に転用し、0を末尾とする。
   ワーカー別では `1 <= S <= L`。番号 `i` は `(i−1) % S` に所属し、各リストを番号順で初期化する。
   探索開始位置は `worker_id % S`。優先リストが空でも残りを調べ、全体が空のときだけ
   `WouldBlock` とする。競合や予算不足で探索を完了できなければその理由で中止する。
@@ -268,9 +270,9 @@ let call = stack::push::bind(&db, pool, 42)?;
 
 ### 配置と初期化
 
-- 先頭に `root`、FIFO用の `tail` の2セルを置き、次に各ノードの状態1セル、値1セル、
-  リンク `D` セルを置く。`D` は1または2。末尾に非公開の管理領域 `H` セルを置く。
-  `Pool<256, 1>` では共通部分が770セル。表の順に771、778、779、774セルになる（`S=4`）。
+- 先頭に `root`、FIFO用の `tail` の2セルを置き、次に各ノードの状態1セルと参照を含む全フィールド `C` セルを置く。
+  末尾に非公開の管理領域 `H` セルを置く。
+  `Pool<256, ListNode>` では共通部分が770セル。表の順に771、778、779、774セルになる（`S=4`）。
 - 初期化時に長さ、必要セル数、ストア境界と領域の重複を検査する。両端は空、各ノードは
   未使用・世代0。ストア公開前に選択した方式で全ノードを空きとして登録する。
   初期化済みのストアからハンドルを取得しても再構築しない。
@@ -313,20 +315,22 @@ let call = stack::push::bind(&db, pool, 42)?;
 以下はスタックの例。選択した管理方式の空き情報とスタックの両方を一つの取引で更新する。
 
 ```rust
-pub transaction push(pool: Pool<256, 1>, value: u32) -> u32 {
+pub struct ListNode { value: u32, next: Ref<ListNode> }
+
+pub transaction push(pool: Pool<256, ListNode>, value: u32) -> u32 {
     let p = alloc(pool);
     let head = read(pool.root);
     write(pool[p].value, value);
-    write(pool[p].link[0], head);
+    write(pool[p].next, head);
     write(pool.root, p);
     1
 }
 
-pub transaction pop(pool: Pool<256, 1>) -> u32 {
+pub transaction pop(pool: Pool<256, ListNode>) -> u32 {
     let p = read(pool.root);
     if is_null(p) { retry(); }
     let value = read(pool[p].value);
-    let next = read(pool[p].link[0]);
+    let next = read(pool[p].next);
     write(pool.root, next);
     free(pool, p);
     value
@@ -347,7 +351,7 @@ pub transaction pop(pool: Pool<256, 1>) -> u32 {
 ### 4cの実装範囲
 
 [実装した8操作](../crates/stm-workloads/src/structures.rs) では構造ごとに空の専用プールから開始する。
-スタック、FIFO、単方向リストには `Pool<4, 1>`、二分探索木には `Pool<3, 2>` を使う。
+スタック、FIFO、単方向リストには `Pool<4, ListNode>`、二分探索木には `Pool<3, TreeNode>` を使う。
 リストは先頭から3件まで探索し、木は根と左右の葉まで扱う。これを超えるリストの探索と
 孫を必要とする挿入は `Aborted(3)`。重複挿入と調べ終えた不在では0を返す。
 空き管理別の展開命令数とログ上限は [固定プールの4構造](../crates/stm-conformance/README.md#固定プールの4構造) に記載した。
@@ -367,8 +371,8 @@ pub transaction pop(pool: Pool<256, 1>) -> u32 {
 ```text
 S(Var)         = 1
 S(Array<L>)    = L
-S(Arena<L,D>)  = 1 + L × (1 + D)
-S(Pool<L,D>)   = 2 + L × (2 + D) + H
+S(Arena<L,T>)  = 1 + L × C
+S(Pool<L,T>)   = 2 + L × (1 + C) + H
 READ_BOUND     = Σ min(S(a), r(a))
 WRITE_BOUND    = Σ min(S(a), w(a))
 ```
@@ -401,7 +405,7 @@ WRITE_BOUND    = Σ min(S(a), w(a))
 - 演算、領域の場所解決、参照の復号は各 `O(1)`。既存の線形ログを使うので本体は
   `O(K + r(R + W) + wW)`。ストアのセル数 `N` に比例する探索は増えない。
   展開は本体の命令数に反復数を掛けた大きさになる。実行命令数は展開後の `K` 以下。
-- プールの初期化は `O(L + H)`。管理方式ごとのアクセスは前表に従い、ログ探索と再検証は
+- プールの初期化は `O(L × C + H)`。管理方式ごとのアクセスは前表に従い、ログ探索と再検証は
   他のアクセスと同じ費用を負う。単一リストの先頭、同じビットマップ語、階層の親が競合箇所になり得る。
   ワーカー別リストの先頭も共有ストアに含める。ワーカーごとの空き領域の複製は行わない。
 - Global Lock は本体から書き戻し `O(V)` までロックを保持する。開始 CAS は1回。
@@ -445,7 +449,7 @@ WRITE_BOUND    = Σ min(S(a), w(a))
 
 - 各段階で標準5負荷を再ビルドし、実行結果、命令数とログ容量の上限を回帰試験で確認する。
 - `program_hash` は命令仕様の版と正規化 TIR から計算する。命令の意味や課金規則が変われば
-  測定結果を識別できるよう命令仕様の版を更新する。正規化には引数種別・長さ・リンク数、
+  測定結果を識別できるよう命令仕様の版を更新する。正規化には引数種別・長さ・参照フィールドを含む型定義、
   管理方式と分割数、命令種別、オペランド、所属先、分岐先を固定幅・固定順で含める。実行時の先頭位置と
   初期データは入力ハッシュ側に含める。同じ測定条件の3方式でプログラムと入力のハッシュを照合する。
 - 実装計画の G01〜G04 を拡張し、未検査の場所や偽造した所属を持つ TIR を拒否する。

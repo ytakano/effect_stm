@@ -82,7 +82,7 @@ macro_rules! check {
         assert_eq!(d.program().effects().read_bound(),bounds.1);
         assert_eq!(d.program().effects().write_bound(),bounds.2);
         baseline(&d,$state,worker,$op);
-        let observed=sweep_with::<SegmentedPool<3,2,2,$m,Pair>,MAX,_,_,Flat<MAX>,32,32>(
+        let observed=sweep_with::<SegmentedPool<3,2,$m,stack::Node>,MAX,_,_,Flat<MAX>,32,32>(
             d, $state.image(),$state.k,worker,stack::Context::<GlobalLock,32,32>::new(),
             |db,cx,p| stack::$name::bind(db,db.pool_for_worker(worker) $(,$value)*).unwrap().run(cx,p),
             Output::U32);
@@ -131,7 +131,7 @@ macro_rules! sweep_word {
     };
     ($m:ty, $policy:expr, $tx:ident, $image:expr, $expected:expr, $r:expr, $w:expr) => {{
         type Bounds = words::$tx::Bounds<$m>;
-        type Shape = SegmentedPool<1025, 1, 1, $m>;
+        type Shape = SegmentedPool<1025, 1, $m, words::Node>;
         let d = Definition::for_policy(
             include_str!("../../segmented_matrix/words.rs"),
             stringify!($tx), Bounds::PROGRAM_HASH, Bounds::K,

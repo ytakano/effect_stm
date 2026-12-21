@@ -385,7 +385,7 @@ macro_rules! definition{
 
 #[test]
 fn scalar_attempts_across_every_budget_and_injected_operation() {
-    type Shape = SegmentedPool<2, 2, 1, FreeList>;
+    type Shape = SegmentedPool<2, 2, FreeList, grow::Node>;
     let mut empty = [0; 20];
     empty[2..5].copy_from_slice(&[1, 2, 1]);
     empty[16] = 2;
@@ -419,8 +419,8 @@ fn scalar_attempts_across_every_budget_and_injected_operation() {
 
 #[test]
 fn typed_cross_segment_access_and_post_rhs_validation() {
-    type Shape = SegmentedPool<2, 1, 2, FreeList, grow::Data>;
-    let mut image = [0; 27];
+    type Shape = SegmentedPool<2, 1, FreeList, grow::DataNode>;
+    let mut image = [0; 25];
     image[3..6].copy_from_slice(&[1, 2, 2]);
     image[19] = 2;
     let value = grow::Data {
@@ -448,6 +448,33 @@ fn typed_cross_segment_access_and_post_rhs_validation() {
     image[3..5].copy_from_slice(&[2, 1]);
     image[15] = 3;
     image[19] = 0;
+    for (published, next, status, expected) in [
+        (2, 0, 3, Ok(Output::Bool(true))),
+        (2, 6, 3, Ok(Output::Bool(false))),
+        (1, 6, 3, Err(SegmentedFailure::Fault(Fault::InvalidRef))),
+        (2, 10, 3, Err(SegmentedFailure::Fault(Fault::InvalidRef))),
+        (2, 6, 5, Err(SegmentedFailure::Fault(Fault::InvalidRef))),
+    ] {
+        let mut snapshot = image;
+        snapshot[3..6].copy_from_slice(&[0, 0, published]);
+        snapshot[19] = next;
+        snapshot[20] = status;
+        let def = definition!(check_embedded, 1);
+        let case = Case::new(snapshot, ());
+        let (_, outcome, _, _) =
+            model::segmented::<32, 32, _>(def.program(), &def.inputs, 0, &case);
+        assert_eq!(outcome.result, expected);
+        sweep::<Shape, _, _>(
+            def,
+            snapshot,
+            |db, cx, p| {
+                grow::check_embedded::bind(db, db.pool())
+                    .unwrap()
+                    .run(cx, p)
+            },
+            Output::Bool,
+        );
+    }
     sweep::<Shape, _, _>(
         definition!(stale_target, 1),
         image,
@@ -479,7 +506,7 @@ fn retry_reloads_the_pre_attempt_free_count() {
     );
     assert_eq!((expected.attempts, expected.conflicts), (2, 1));
     assert_eq!(cells, initial);
-    let db = Fixture::<SegmentedPool<2, 2, 1, FreeList>, Flat<20>> {
+    let db = Fixture::<SegmentedPool<2, 2, FreeList, grow::Node>, Flat<20>> {
         store: Flat::init(initial, 0),
         pool: PhantomData,
         base: 0,
@@ -526,9 +553,9 @@ fn mixed_module_reconstructs_fixed_bitmap_and_segmented_free_list() {
     check!(fixed, stm::Bitmap, Bitmap);
     check!(impossible, stm::FreeList, FreeList);
 
-    let mut image = [0; 17];
+    let mut image = [0; 16];
     image[2..5].copy_from_slice(&[1, 1, 1]);
-    sweep::<SegmentedPool<1, 1, 1, stm::FreeList>, _, _>(
+    sweep::<SegmentedPool<1, 1, stm::FreeList>, _, _>(
         definition!(impossible, 0),
         image,
         |db, cx, p| grow::impossible::bind(db, db.pool()).unwrap().run(cx, p),
@@ -544,7 +571,7 @@ fn seglist_bounds_all_budgets_and_retry_positions() {
 
 fn seglist_sweep<S: Image<22>>() {
     use stm_workloads::seglist::{self, Record};
-    type Shape = SegmentedPool<2, 1, 1, FreeList, Record>;
+    type Shape = SegmentedPool<2, 1, FreeList, stm_workloads::seglist::Node>;
     let x = Record {
         left: 30,
         right: 30,

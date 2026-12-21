@@ -101,7 +101,7 @@ fn validated_prefix_lives_until_cleanup_and_late_registration_cannot_revive_it()
 
 #[test]
 fn stale_attempt_cannot_commit_an_unrelated_write_after_trim() {
-    type Owner = PoolStore<Tl2, 15, 2, 2, 1>;
+    type Owner = PoolStore<Tl2, 15, 2, 2, Words<2>>;
     let db = Owner::try_new([0; 15], 2, u64::MAX).unwrap();
     let mut scratch = Tl2::scratch::<2, 1>();
     let mut tx = db.begin(&mut scratch).unwrap();

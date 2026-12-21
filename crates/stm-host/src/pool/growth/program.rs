@@ -25,15 +25,8 @@ struct Execution<'a> {
     probe: &'a mut tests::Probe,
 }
 
-impl<
-    B: SegmentedBackend,
-    const N: usize,
-    const S: usize,
-    const L: u32,
-    const D: u32,
-    T,
-    M: SegmentedPolicy,
-> PoolStore<B, N, S, L, D, T, M>
+impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
+    PoolStore<B, N, S, L, T, M>
 {
     fn execution<'a>(
         &self,
@@ -99,7 +92,7 @@ impl<
                 &mut manager.scratch,
                 table.view(run.published),
             )?;
-            let result = run.body::<_, S, L, D>(&mut tx, op);
+            let result = run.body::<_, S, L>(&mut tx, op);
             return run.finish(tx, result);
         };
         let prepared = prepared.ok_or(Failure::Rejected(GrowthError::Mismatch))?;
@@ -136,7 +129,7 @@ impl<
                 table.view(next.published()),
             )?;
             let mut locked = None;
-            let result = run.body::<_, S, L, D>(&mut tx, op).and_then(|value| {
+            let result = run.body::<_, S, L>(&mut tx, op).and_then(|value| {
                 let history = self
                     .history
                     .try_lock()
@@ -258,11 +251,7 @@ impl Execution<'_> {
             .ok_or(Failure::Rejected(GrowthError::Mismatch))
     }
 
-    fn attach<const L: u32, const D: u32>(
-        &mut self,
-        tx: &mut impl Attempt,
-        nodes: u32,
-    ) -> Result<u32, Failure> {
+    fn attach<const L: u32>(&mut self, tx: &mut impl Attempt, nodes: u32) -> Result<u32, Failure> {
         use GrowthError::Mismatch;
         let header = self.layout.header_words();
         let prefix = self.base + header;
@@ -274,8 +263,7 @@ impl Execution<'_> {
                 free <= nodes && head <= nodes && (head == 0) == (free == 0),
                 Mismatch,
             )?;
-            let link =
-                header + ((nodes / L) as usize + 1) * self.layout.segment_words() - D as usize;
+            let link = self.offset(self.layout.free_link(prefix, nodes + L))?;
             self.write(tx, link, head)?;
             self.write(tx, HEAD, nodes + 1)?;
             return Ok(free);
@@ -287,7 +275,6 @@ impl Execution<'_> {
         match self.kind {
             Kind::WorkerFreeList(j) => {
                 let end = nodes + L;
-                let stride = self.layout.segment_words() / L as usize;
                 let mut nonempty = 0;
                 for first in nodes + 1..=nodes + L.min(j) {
                     self.state.charge()?; // next affected list
@@ -300,8 +287,8 @@ impl Execution<'_> {
                     )?;
                     nonempty += u32::from(head != 0);
                     let last = first + (end - first) / j * j;
-                    let state = self.offset(self.layout.state(prefix, last))?;
-                    self.write(tx, state + stride - D as usize, head)?;
+                    let link = self.offset(self.layout.free_link(prefix, last))?;
+                    self.write(tx, link, head)?;
                     self.write(tx, slot, first)?;
                 }
                 self.require(
@@ -358,7 +345,7 @@ impl Execution<'_> {
         Ok(())
     }
 
-    fn body<A: Attempt, const S: usize, const L: u32, const D: u32>(
+    fn body<A: Attempt, const S: usize, const L: u32>(
         &mut self,
         tx: &mut A,
         op: Operation,
@@ -413,7 +400,7 @@ impl Execution<'_> {
                     let generation = self.read(tx, TABLE_GENERATION)?;
                     self.require(generation == self.current.generation(), Mismatch)?;
                     let next = self.transfer(tx, id)?;
-                    let free = self.attach::<L, D>(tx, id * L)?;
+                    let free = self.attach::<L>(tx, id * L)?;
                     self.write(tx, FREE, free + L)?;
                     self.write(tx, PUBLISHED, id + 1)?;
                     self.write(tx, TABLE_GENERATION, *self.issued)?;

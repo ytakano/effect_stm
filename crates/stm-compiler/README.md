@@ -8,20 +8,20 @@
 
 ## 使い方
 
-DSL の `SegmentedPool<S,L,D,T>` は最大 S 区画、1区画 L 個、リンク D 本、値型 T を表す。
+DSL の `SegmentedPool<S,L,T>` は最大 S 区画、1区画 L 個、[ノード型 T](../../plan/node_references.md) を表す。
 T を省略すると `u32` になる。構造体には同じモジュールの宣言を使う。S と L は正、U = S × L は
-2³¹ 未満、D は1か2。取引に渡せる区画版 Pool は1つ。共存する通常の変数、配列、
+2³¹ 未満。取引に渡せる区画版 Pool は1つ。共存する通常の変数、配列、
 スカラー Arena は所有者のヘッダより前に収める。
 
 例えば `stm-workloads` の `indexed` 機能を有効にして [seglist](../stm-workloads/src/seglist.rs)
-の型付き取引を使う。下記は既に作成した `PoolStore<B,N,2,1,1,seglist::Record,stm::Indexed>`
+の型付き取引を使う。下記は既に作成した `PoolStore<B,N,2,1,seglist::Node,stm::Indexed>`
 を借りて呼び出す関数である。
 
 ```rust
 use stm::{Indexed, Policy, PoolOwner, SegmentedPool, SegmentedReport};
 use stm_workloads::seglist::{self, Record, push};
 
-pub fn insert<O: PoolOwner<Pool = SegmentedPool<2,1,1,Indexed,Record>>>(
+pub fn insert<O: PoolOwner<Pool = SegmentedPool<2,1,Indexed,seglist::Node>>>(
     db: &O, worker: usize, value: Record, policy: Policy,
 ) -> Result<SegmentedReport<u32>, stm::Error> {
     type B = push::Bounds<Indexed>;
@@ -91,7 +91,7 @@ F が正のときの候補欠落、未公開の番号、古い参照などは `I
 世代上限は `GenerationExhausted`。競合だけを初回込みの試行上限まで再試行する。
 候補、F₀、終了理由は各試行で初期化する。
 
-以下は理論上限。C は値の語数、a = 1+C+D、m = ⌈U/32⌉、h は U ≤ 32^h を満たす
+以下は理論上限。C は参照も含むノードの語数、a = 1+C、m = ⌈U/32⌉、h は U ≤ 32^h を満たす
 最小の正整数で最大7。読書き回数はログでの重複排除前である。
 
 | 方式 | 確保の読取 | 確保の書込 | 解放の読取 | 解放の書込 |
@@ -102,7 +102,7 @@ F が正のときの候補欠落、未公開の番号、古い参照などは `I
 | Bitmap | m+3 | a+2 | 4 | 3 |
 | HierarchicalBitmap | h+3 | a+1+h | h+3 | 2+h |
 
-各操作の検査、探索、更新、値・リンクのゼロ化を含む展開上限は1取引256命令、内部一時値を
+各操作の検査、探索、更新、全フィールドのゼロ化を含む展開上限は1取引256命令、内部一時値を
 含むレジスタは64個。単純なスカラー1確保と定数返却で、Bitmap は最大57語、Worker は
 最大58リストに収まる。命令予算が静的上限 K 以上なら逐次課金しない。未満なら実行する
 各命令の直前に課金する。部分経路でも空き数更新は探索・伝播から抜けた後に1回実行する。
@@ -116,7 +116,7 @@ O(R+W+1) で、管理配列のコピーは行わない。STM の検証、CAS、�
 
 ## ハンドルと呼出しのサイズ
 
-x86_64 の release で `seglist` の2区画、各1ノード、2語の値を使って測定した。
+Issue #24 移行前の x86_64 の release で `seglist` の2区画、各1ノード、2語の値を使って測定した。
 FreeList 単独の7バックエンドと、5方式を同時に生成した35組で `Handle` は16バイト、
 `push` と `sum` の `Call` は各32バイトだった。`bind` と `run` を呼ぶ測定用入口の
 直接のスタック確保は各40バイトで、従来の FreeList 版と同じだった。戻り番地、呼出し先、

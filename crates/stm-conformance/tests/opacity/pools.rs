@@ -73,7 +73,7 @@ impl Scenario<6> for One {
     ) -> ([Report<u32>; 2], [u32; 6]) {
         for_managers!(1, |M| {
             if M::SCHEME == self.1 {
-                let db = pools::Stm::<B, 6>::with_pool::<1, 1, M>(0).unwrap();
+                let db = pools::Stm::<B, 6>::with_typed_pool::<1, pools::Node, M>(0).unwrap();
                 let policy = Policy::max_attempts(1).unwrap();
                 if !matches!(self.2, Race::Last | Race::Empty) {
                     let first = pools::put::bind(&db, db.pool_for_worker(0).unwrap(), 37)
@@ -156,7 +156,8 @@ impl Scenario<104> for Word {
         macro_rules! run {
             ($manager:ty) => {{
                 let db = from_snapshot(self.initial(), || {
-                    words::Stm::<Fixture<B>, 104>::with_pool::<33, 1, $manager>(0).unwrap()
+                    words::Stm::<Fixture<B>, 104>::with_typed_pool::<33, words::Node, $manager>(0)
+                        .unwrap()
                 });
                 let reports = drive(&|id| {
                     let mut cx = words::Context::<_, 16, 16>::new();

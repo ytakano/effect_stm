@@ -41,7 +41,7 @@ fn after_other_writer<B: Backend>() -> (u32, u32) {
     if same_tick::<B>() { (2, 1) } else { (1, 0) }
 }
 
-type Db<B> = PoolStore<B, 14, 2, 2, 1>;
+type Db<B> = PoolStore<B, 14, 2, 2, grow::Node>;
 
 fn policy() -> Policy {
     Policy::max_attempts(3).unwrap()
@@ -209,7 +209,7 @@ fn invalid_state<B: SegmentedBackend>() {
 }
 
 fn typed<B: SegmentedBackend>() {
-    type Typed<B> = PoolStore<B, 15, 2, 1, 2, grow::Data>;
+    type Typed<B> = PoolStore<B, 15, 2, 1, grow::DataNode>;
     let db = Typed::<B>::try_new([0; 15], 2, u64::MAX).unwrap();
     let other = Typed::<B>::try_new([0; 15], 1, u64::MAX).unwrap();
     let input = grow::Data {
@@ -219,7 +219,7 @@ fn typed<B: SegmentedBackend>() {
     assert!(matches!(db.tvar(1), Err(Error::OutOfBounds)));
     assert!(matches!(db.array::<2>(0), Err(Error::OutOfBounds)));
     assert!(matches!(db.array::<2>(usize::MAX), Err(Error::OutOfBounds)));
-    assert!(matches!(db.arena::<1, 1>(0), Err(Error::OutOfBounds)));
+    assert!(matches!(db.arena::<2>(0), Err(Error::OutOfBounds)));
     assert!(matches!(
         grow::typed::bind(&db, db.pool(), input, other.tvar(0).unwrap()),
         Err(Error::ForeignStore)
@@ -231,11 +231,11 @@ fn typed<B: SegmentedBackend>() {
             .run(&mut cx, policy()),
         Ok(input),
     );
-    let saved = snapshot(&db, 27);
+    let saved = snapshot(&db, 25);
     assert_eq!(&saved[..6], &[1, 5, 0, 0, 0, 2]);
     assert_eq!(
         &saved[15..],
-        &[3, 1, 0x9abc_def0, 0x1234_5678, 0, 6, 3, 0, 0, 0, 0, 0]
+        &[3, 1, 0x9abc_def0, 0x1234_5678, 6, 3, 0, 0, 0, 0]
     );
     once(
         grow::stale_target::bind(&db, db.pool())
@@ -243,14 +243,14 @@ fn typed<B: SegmentedBackend>() {
             .run(&mut cx, policy()),
         Err(Stm(Error::InvalidRef)),
     );
-    assert_eq!(snapshot(&db, 27), saved);
+    assert_eq!(snapshot(&db, 25), saved);
     once(
         grow::stale_target::bind(&db, db.pool())
             .unwrap()
             .run(&mut cx, policy()),
         Err(Stm(Error::InvalidRef)),
     );
-    assert_eq!(snapshot(&db, 27), saved);
+    assert_eq!(snapshot(&db, 25), saved);
 }
 
 #[test]
@@ -266,11 +266,11 @@ fn host_backends_obey_the_same_dynamic_contract() {
 #[test]
 fn shape_budget_and_exact_log_boundaries() {
     assert_eq!(
-        PoolStore::<Tl2, 13, 2, 1, 1>::try_new([0; 13], 1, u64::MAX).err(),
+        PoolStore::<Tl2, 13, 2, 1>::try_new([0; 13], 1, u64::MAX).err(),
         Some(InitError::InvalidShape)
     );
     assert_eq!(
-        PoolStore::<Tl2, 14, 2, { 1 << 30 }, 1>::try_new([0; 14], 1, u64::MAX).err(),
+        PoolStore::<Tl2, 14, 2, { 1 << 30 }>::try_new([0; 14], 1, u64::MAX).err(),
         Some(InitError::InvalidShape)
     );
     assert_eq!(
@@ -328,15 +328,14 @@ fn budget_includes_the_table_and_only_initialized_segments() {
     fn check<B: SegmentedBackend>() {
         const S: usize = 2;
         const L: usize = 2;
-        const C: usize = 1;
-        const D: usize = 1;
+        const C: usize = 2;
         for k in [0, 1, S] {
             let bytes = (size_of::<Db<B>>()
                 + S * (size_of::<Vec<B::Cell>>() + 2 * size_of::<usize>() + size_of::<Vec<u32>>())
                 + k * L * size_of::<u32>()
-                + k * L * (1 + C + D) * size_of::<B::Cell>()) as u64;
+                + k * L * (1 + C) * size_of::<B::Cell>()) as u64;
             let db = Db::<B>::try_new([0; 14], k, bytes).unwrap();
-            let cells = snapshot(&db, 14 + k * L * (1 + C + D));
+            let cells = snapshot(&db, 14 + k * L * (1 + C));
             let amount = |i: usize| u64::from(cells[i]) | (u64::from(cells[i + 1]) << 32);
             assert_eq!(amount(7), bytes);
             assert_eq!(amount(9), 0);
@@ -353,8 +352,8 @@ fn budget_includes_the_table_and_only_initialized_segments() {
 #[test]
 fn shortage_reports_the_required_count_even_beyond_maximum_capacity() {
     fn check<B: SegmentedBackend>() {
-        let db = PoolStore::<B, 14, 1, 1, 1>::try_new([0; 14], 1, u64::MAX).unwrap();
-        let saved = snapshot(&db, 17);
+        let db = PoolStore::<B, 14, 1, 1>::try_new([0; 14], 1, u64::MAX).unwrap();
+        let saved = snapshot(&db, 16);
         let mut cx = grow::Context::<B, 16, 16>::new();
         let mut manager = Manager::new(policy()).unwrap();
         for _ in 0..2 {
@@ -379,36 +378,17 @@ fn shortage_reports_the_required_count_even_beyond_maximum_capacity() {
                 ),
                 (0, 0, GrowthError::Capacity)
             );
-            assert_eq!(snapshot(&db, 17), saved);
+            assert_eq!(snapshot(&db, 16), saved);
         }
     }
     all_backends!(check);
-}
-
-stm::stm_module! {
-    pub mod existing {
-        pub transaction pop(p: SegmentedPool<2,2,1>) -> u32 {
-            let a=read(p.root);
-            let value=read(p[a].value);
-            write(p.root,read(p[a].link[0]));
-            free(p,a);
-            value
-        }
-        pub transaction push(p: SegmentedPool<2,2,1>, x:u32) -> u32 {
-            let a=alloc(p);
-            write(p[a].value,x);
-            write(p[a].link[0],read(p.root));
-            write(p.root,a);
-            x
-        }
-    }
 }
 
 fn resubmit<B: SegmentedBackend>(free_before_reservation: bool) {
     let db = Db::<B>::try_new([0; 14], 1, u64::MAX).unwrap();
     let mut user = grow::Context::<B, 32, 32>::new();
     let mut manager = Manager::new(policy()).unwrap();
-    let mut other = existing::Context::<B, 32, 32>::new();
+    let mut other = grow::Context::<B, 32, 32>::new();
     for cond in [true, false] {
         let error = grow::condition::bind(&db, db.pool(), cond)
             .unwrap()
@@ -445,7 +425,7 @@ fn resubmit<B: SegmentedBackend>(free_before_reservation: bool) {
         }
     );
     assert_eq!(snapshot(&db, 20), saved);
-    let pop = || existing::pop::bind(&db, db.pool()).unwrap();
+    let pop = || grow::pop::bind(&db, db.pool()).unwrap();
     if free_before_reservation {
         once(pop().run(&mut other, policy()), Ok(7));
     }
@@ -473,7 +453,7 @@ fn resubmit<B: SegmentedBackend>(free_before_reservation: bool) {
                     assert_eq!((r.attempts, r.conflicts), after_other_writer::<B>());
                     assert!(r.result.unwrap().is_none());
                     once(
-                        existing::push::bind(&db, db.pool(), 8)
+                        grow::push::bind(&db, db.pool(), 8)
                             .unwrap()
                             .run(&mut other, policy()),
                         Ok(8),
@@ -508,7 +488,7 @@ fn resubmit<B: SegmentedBackend>(free_before_reservation: bool) {
     if !free_before_reservation {
         for x in [9, 10] {
             once(
-                existing::push::bind(&db, db.pool(), x)
+                grow::push::bind(&db, db.pool(), x)
                     .unwrap()
                     .run(&mut other, policy()),
                 Ok(x),
@@ -537,9 +517,9 @@ fn check_the_new_free_head_and_bound_user_resubmission() {
 }
 
 #[test]
-fn two_bounded_expansions_from_zero_for_two_link_typed_nodes() {
+fn two_bounded_expansions_from_zero_for_typed_nodes() {
     fn check<B: SegmentedBackend>() {
-        let db = PoolStore::<B, 15, 2, 1, 2, grow::Data>::try_new([0; 15], 0, u64::MAX).unwrap();
+        let db = PoolStore::<B, 15, 2, 1, grow::DataNode>::try_new([0; 15], 0, u64::MAX).unwrap();
         let mut user = grow::Context::<B, 32, 32>::new();
         let mut manager = Manager::new(policy()).unwrap();
         let input = grow::Data {
@@ -576,15 +556,15 @@ fn two_bounded_expansions_from_zero_for_two_link_typed_nodes() {
             assert_eq!((publication.attempts, publication.conflicts), (1, 0));
             publication.result.unwrap();
         }
-        let before = snapshot(&db, 27);
+        let before = snapshot(&db, 25);
         assert_eq!(&before[..8], &[0, 0, 0, 2, 2, 2, 0, 2]);
-        assert_eq!(&before[15..], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+        assert_eq!(&before[15..], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         once(call().run(&mut user, policy()), Ok(input));
-        let after = snapshot(&db, 27);
+        let after = snapshot(&db, 25);
         assert_eq!(&after[..6], &[1, 6, 0, 0, 0, 2]);
         assert_eq!(
             &after[15..],
-            &[3, 0, 0, 0, 0, 0, 3, 1, 0x9abc_def0, 0x1234_5678, 0, 5]
+            &[3, 0, 0, 0, 0, 3, 1, 0x9abc_def0, 0x1234_5678, 5]
         );
     }
     all_backends!(check);
@@ -598,13 +578,12 @@ fn seglist_sizes_and_exact_budget() {
         DcotlWithCounters, DctlWithCounters, MultiverseWithCounters, NorecWithCounters,
         Tl2WithCounters, TwoPlsfWithCounters,
     };
-    use stm_workloads::seglist::Record;
 
     fn layout<T>() -> (usize, usize) {
         (size_of::<T>(), align_of::<T>())
     }
     fn check<B: SegmentedBackend>() {
-        type List<B> = PoolStore<B, 14, 2, 1, 1, Record>;
+        type List<B> = PoolStore<B, 14, 2, 1, stm_workloads::seglist::Node>;
         let base = size_of::<List<B>>()
             + 2 * (size_of::<Vec<B::Cell>>() + 2 * size_of::<usize>() + size_of::<Vec<u32>>());
         let segment = 4 * size_of::<B::Cell>();

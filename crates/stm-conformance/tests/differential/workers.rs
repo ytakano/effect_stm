@@ -33,7 +33,6 @@ fn g02_g04_visit_only_the_needed_lists_and_return_to_the_owner() {
             pools::put4,
             Lists,
             4,
-            1,
             18,
             18,
             cells,
@@ -52,7 +51,6 @@ fn g02_g04_visit_only_the_needed_lists_and_return_to_the_owner() {
         pools::put4,
         Lists,
         4,
-        1,
         4,
         0,
         full,
@@ -66,7 +64,6 @@ fn g02_g04_visit_only_the_needed_lists_and_return_to_the_owner() {
         pools::put4,
         Lists,
         4,
-        1,
         3,
         0,
         full,
@@ -77,7 +74,7 @@ fn g02_g04_visit_only_the_needed_lists_and_return_to_the_owner() {
     );
     route(&trace, &[2, 3, 0, 1], &[]);
     // Worker 1 releases node 3. Worker 3 must visit all four lists.
-    let taken = pool_case!(pools::take4, Lists, 4, 1, 18, 18, full, 0, 1, [], Ok(44));
+    let taken = pool_case!(pools::take4, Lists, 4, 18, 18, full, 0, 1, [], Ok(44));
     route(&taken, &[2], &[2]);
     model.apply_for(1, Request::Take).unwrap();
     assert_eq!(taken.cells, model.cells(0));
@@ -85,7 +82,6 @@ fn g02_g04_visit_only_the_needed_lists_and_return_to_the_owner() {
         pools::put4,
         Lists,
         4,
-        1,
         3,
         5,
         taken.cells,
@@ -99,7 +95,6 @@ fn g02_g04_visit_only_the_needed_lists_and_return_to_the_owner() {
         pools::put4,
         Lists,
         4,
-        1,
         18,
         18,
         taken.cells,
@@ -126,19 +121,7 @@ fn g02_g04_misplaced_head_link_and_exhausted_candidate() {
     ] {
         let mut cells = Stack::<4>::new(Lists::SCHEME).cells::<18>(0);
         cells[slot] = value;
-        let trace = pool_case!(
-            pools::put4,
-            Lists,
-            4,
-            1,
-            18,
-            18,
-            cells,
-            0,
-            3,
-            [61],
-            Err(error)
-        );
+        let trace = pool_case!(pools::put4, Lists, 4, 18, 18, cells, 0, 3, [61], Err(error));
         assert!(!trace.attempts[0].reads.contains_key(&14));
     }
     let mut model = Stack::<4>::new(Lists::SCHEME);
@@ -149,7 +132,6 @@ fn g02_g04_misplaced_head_link_and_exhausted_candidate() {
         pools::take4,
         Lists,
         4,
-        1,
         18,
         18,
         broken,
@@ -197,7 +179,6 @@ fn g02_g04_three_lists_use_full_width_worker_and_wrap() {
             words::change31,
             M,
             31,
-            1,
             32,
             16,
             initial,

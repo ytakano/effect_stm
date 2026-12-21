@@ -6,7 +6,7 @@ use stm_workloads::pools;
 // generation in the state cell. A validated retry must start at the new root.
 fn replace_after_root<B: Backend>(exclusive: bool) {
     for_managers!(1, |M| {
-        let db = pools::Stm::<Observed<B>, 6>::with_pool::<1, 1, M>(0).unwrap();
+        let db = pools::Stm::<Observed<B>, 6>::with_typed_pool::<1, pools::Node, M>(0).unwrap();
         let policy = Policy::max_attempts(2).unwrap();
         let mut cx = pools::Context::<_, 6, 6>::new();
         let p = || db.pool_for_worker(0).unwrap();
@@ -90,7 +90,7 @@ fn free_and_reallocate_before_the_state_read() {
 // shared log participates in either transaction.
 fn reuse<B: Backend>() {
     for_managers!(1, |M| {
-        let db = pools::Stm::<B, 6>::with_pool::<1, 1, M>(0).unwrap();
+        let db = pools::Stm::<B, 6>::with_typed_pool::<1, pools::Node, M>(0).unwrap();
         let start = std::sync::Barrier::new(2);
         let policy = Policy::max_attempts(3).unwrap();
         let run = |id: usize| {
@@ -158,7 +158,8 @@ fn unobserved_reuse_preserves_all_committed_values_and_generations() {
 fn return_during_wrap<B: Backend>(exclusive: bool) {
     use crate::pool_oracle::{Request, Scheme, Stack};
     use stm::WorkerFreeList;
-    let db = pools::Stm::<Observed<B>, 18>::with_pool::<4, 1, WorkerFreeList<4>>(0).unwrap();
+    let db = pools::Stm::<Observed<B>, 18>::with_typed_pool::<4, pools::Node, WorkerFreeList<4>>(0)
+        .unwrap();
     let policy = Policy::max_attempts(2).unwrap();
     let mut cx = pools::Context::<_, 18, 18>::new();
     let p = || db.pool_for_worker(usize::MAX).unwrap();
@@ -231,7 +232,7 @@ fn split_stress<B: Backend>() {
     use crate::pool_oracle::{Allocator, Scheme};
     use stm::WorkerFreeList;
     const WORKERS: usize = 4;
-    let db = pools::Stm::<B, 18>::with_pool::<4, 1, WorkerFreeList<4>>(0).unwrap();
+    let db = pools::Stm::<B, 18>::with_typed_pool::<4, pools::Node, WorkerFreeList<4>>(0).unwrap();
     let start = std::sync::Barrier::new(WORKERS);
     let policy = Policy::max_attempts(4).unwrap();
     let run = |id| {

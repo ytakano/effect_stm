@@ -76,12 +76,12 @@ pub fn list_requests(seed: u64, worker: u32) -> impl Iterator<Item = Option<u32>
 }
 
 pub fn run_list<B: Backend>(
-    db: &nodes::Stm<B, N>,
+    db: &nodes::Stm<B, N, stm::TypedArena<32, nodes::ListNode>>,
     cx: &mut nodes::Context<B, R, W>,
     policy: Policy,
     key: Option<u32>,
 ) -> Report<u32> {
-    let arena = db.arena(0).unwrap();
+    let arena = db.typed_arena().unwrap();
     match key {
         Some(k) => nodes::contains8::bind(db, arena, k)
             .unwrap()

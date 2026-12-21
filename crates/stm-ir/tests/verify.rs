@@ -314,21 +314,19 @@ fn g01_slots_require_array_provenance_and_cannot_escape() {
 #[test]
 fn g01_arena_slots_and_references_cannot_be_forged_or_converted() {
     use stm_ir::{Argument::Arena, Location};
-    for shape in [Arena(0, 1), Arena(1, 0), Arena(1, 3), Arena(1, u32::MAX)] {
-        assert_eq!(
-            Program {
-                arguments: vec![shape],
-                instructions: vec![Retry]
-            }
-            .verify()
-            .unwrap_err()
-            .reason,
-            Error::InvalidArgument
-        );
-    }
+    assert_eq!(
+        Program {
+            arguments: vec![Arena(0)],
+            instructions: vec![Retry]
+        }
+        .verify()
+        .unwrap_err()
+        .reason,
+        Error::InvalidArgument
+    );
     let verify = |instructions| {
         Program {
-            arguments: vec![Arena(2, 1), Arena(2, 1), Cell],
+            arguments: vec![Arena(2), Arena(2), Cell],
             instructions,
         }
         .verify()
@@ -409,7 +407,7 @@ fn g01_pool_provenance_and_private_slots() {
         Argument::{Arena, Pool},
         Location,
     };
-    for invalid in [Pool(0, 1), Pool(0x8000_0000, 1), Pool(2, 0), Pool(2, 3)] {
+    for invalid in [Pool(0), Pool(0x8000_0000)] {
         let p = Program {
             arguments: vec![invalid],
             instructions: vec![Retry],
@@ -418,7 +416,7 @@ fn g01_pool_provenance_and_private_slots() {
     }
     let verify = |instructions| {
         Program {
-            arguments: vec![Pool(2, 1), Pool(2, 1), Arena(2, 1), Cell],
+            arguments: vec![Pool(2), Pool(2), Arena(2), Cell],
             instructions,
         }
         .verify()
@@ -500,7 +498,7 @@ fn g01_pool_provenance_and_private_slots() {
 fn free_list_expansion_is_closed_ordered_and_costed() {
     use stm_ir::{Argument::Pool, PoolStep::*};
     let p = Program {
-        arguments: vec![Pool(8, 2)],
+        arguments: vec![Pool(8)],
         instructions: vec![Let(0, Alloc(0)), Free(0, Register(0)), Return(ZERO)],
     }
     .verify()
@@ -517,9 +515,7 @@ fn free_list_expansion_is_closed_ordered_and_costed() {
             PopHead,
             AdvanceGeneration,
             MarkUsed,
-            Clear(0),
-            Clear(1),
-            Clear(2)
+            Clear(0)
         ]
     );
     assert_eq!(
@@ -540,16 +536,16 @@ fn free_list_expansion_is_closed_ordered_and_costed() {
     );
     assert_eq!(
         (p.expanded_len(), p.longest_path(), p.registers().len()),
-        (21, 21, 6)
+        (19, 19, 6)
     );
     assert_eq!(
         (p.effects().read_bound(), p.effects().write_bound()),
-        (5, 8)
+        (5, 6)
     );
     assert!(p.effects().may_block);
     // The private management temporaries cannot be used as DSL values.
     let p = Program {
-        arguments: vec![Pool(8, 2)],
+        arguments: vec![Pool(8)],
         instructions: vec![Let(0, Alloc(0)), Return(Register(1))],
     };
     assert_eq!(p.verify().unwrap_err().reason, Error::InvalidRegister);
@@ -569,7 +565,7 @@ fn streaming_expansion_counter_is_bounded_on_unverified_input() {
         Err(Error::InvalidArgument)
     );
     assert_eq!(
-        charge(&[Pool(1, u32::MAX)], Let(0, Alloc(0))),
+        charge(&[Pool(u32::MAX)], Let(0, Alloc(0))),
         Err(Error::InvalidArgument)
     );
     // The counter never follows an unchecked index. Operand provenance
@@ -591,7 +587,7 @@ fn bitmap_steps_are_bounded_and_cannot_be_forged() {
             Free(usize::MAX, ZERO),
         ] {
             let e = Program {
-                arguments: vec![Pool(1025, 1)],
+                arguments: vec![Pool(1025)],
                 instructions: vec![op, Retry],
             }
             .verify_for(policy)
@@ -600,7 +596,7 @@ fn bitmap_steps_are_bounded_and_cannot_be_forged() {
         }
         // Neither a management word nor an internal bit index is a public register.
         let p = Program {
-            arguments: vec![Pool(1025, 1)],
+            arguments: vec![Pool(1025)],
             instructions: vec![Let(0, Alloc(0)), Return(Register(1))],
         };
         assert_eq!(
@@ -609,7 +605,7 @@ fn bitmap_steps_are_bounded_and_cannot_be_forged() {
         );
     }
     let program = |n| Program {
-        arguments: vec![Pool(n, 1)],
+        arguments: vec![Pool(n)],
         instructions: vec![Let(0, Alloc(0)), Free(0, Register(0)), Return(ZERO)],
     };
     let leaf = Level {
@@ -668,11 +664,11 @@ fn bitmap_steps_are_bounded_and_cannot_be_forged() {
     );
     assert_eq!(
         (h.expanded_len(), h.longest_path(), h.registers().len()),
-        (36, 36, 12)
+        (35, 35, 12)
     );
     assert_eq!(
         (h.effects().read_bound(), h.effects().write_bound()),
-        (8, 10)
+        (8, 9)
     );
     let b = program(1025).verify_for(Bitmap).unwrap();
     assert_eq!(Bitmap.management_cells(1025), 33);
@@ -689,11 +685,11 @@ fn bitmap_steps_are_bounded_and_cannot_be_forged() {
     );
     assert_eq!(
         (b.expanded_len(), b.longest_path(), b.registers().len()),
-        (82, 82, 40)
+        (81, 81, 40)
     );
     assert_eq!(
         (b.effects().read_bound(), b.effects().write_bound()),
-        (36, 6)
+        (36, 5)
     );
     assert_ne!(b.program_hash(), h.program_hash());
     let huge = program(0x7fff_ffff);
@@ -719,7 +715,7 @@ fn g01_worker_lists_validate_every_shape_and_bill_the_scan_join() {
 
     let build = |len, s| {
         Program {
-            arguments: vec![Pool(len, 1)],
+            arguments: vec![Pool(len)],
             instructions: vec![Let(0, Alloc(0)), Return(ZERO)],
         }
         .verify_for(WorkerFreeList(s))
@@ -735,7 +731,7 @@ fn g01_worker_lists_validate_every_shape_and_bill_the_scan_join() {
     }
     for s in [0, 8, u32::MAX] {
         let policy = WorkerFreeList(s);
-        let args = [Pool(7, 1)];
+        let args = [Pool(7)];
         for op in [Let(0, Alloc(0)), Free(0, ZERO)] {
             assert_eq!(
                 ExpansionLimits::default().charge(&args, policy, op),
@@ -743,7 +739,7 @@ fn g01_worker_lists_validate_every_shape_and_bill_the_scan_join() {
             );
         }
         let e = Program {
-            arguments: vec![Pool(10, 1), Pool(7, 1)],
+            arguments: vec![Pool(10), Pool(7)],
             instructions: vec![Return(ZERO)],
         }
         .verify_for(policy)
@@ -757,7 +753,7 @@ fn g01_worker_lists_validate_every_shape_and_bill_the_scan_join() {
         Let(0, Alloc(usize::MAX)),
     ] {
         let e = Program {
-            arguments: vec![Pool(7, 1)],
+            arguments: vec![Pool(7)],
             instructions: vec![bad, Retry],
         }
         .verify_for(WorkerFreeList(3))
@@ -765,7 +761,7 @@ fn g01_worker_lists_validate_every_shape_and_bill_the_scan_join() {
         assert_eq!(e.reason, Error::InvalidArgument);
     }
     let e = Program {
-        arguments: vec![Pool(7, 1)],
+        arguments: vec![Pool(7)],
         instructions: vec![Let(0, Alloc(0)), Return(Register(1))],
     }
     .verify_for(WorkerFreeList(3))
@@ -789,8 +785,7 @@ fn g01_worker_lists_validate_every_shape_and_bill_the_scan_join() {
             PopHead,
             AdvanceGeneration,
             MarkUsed,
-            Clear(0),
-            Clear(1)
+            Clear(0)
         ]
     );
     assert_eq!(
@@ -799,14 +794,14 @@ fn g01_worker_lists_validate_every_shape_and_bill_the_scan_join() {
             program.longest_path(),
             program.registers().len()
         ),
-        (16, 16, 7)
+        (15, 15, 7)
     );
     assert_eq!(
         (
             program.effects().read_bound(),
             program.effects().write_bound()
         ),
-        (5, 4)
+        (5, 3)
     );
     assert_eq!(build(60, 60).unwrap().registers().len(), 64);
     for (s, reason) in [
@@ -819,7 +814,7 @@ fn g01_worker_lists_validate_every_shape_and_bill_the_scan_join() {
     // The policy and split count must distinguish even programs without a scan.
     let hash = |policy| {
         Program {
-            arguments: vec![Pool(0x7fff_ffff, 1)],
+            arguments: vec![Pool(0x7fff_ffff)],
             instructions: vec![Return(ZERO)],
         }
         .verify_for(policy)

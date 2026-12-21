@@ -48,7 +48,7 @@ macro_rules! pool_definition {
 }
 
 macro_rules! pool_case {
-    ($module:ident::$tx:ident, $manager:ty, $l:literal, $d:literal, $r:literal, $w:literal,
+    ($module:ident::$tx:ident, $manager:ty, $l:literal, $r:literal, $w:literal,
         $initial:expr, $base:expr, $worker:expr, [$($arg:expr),*], $result:expr $(, $selection:expr)?) => {{
         let initial = $initial;
         let base = $base;
@@ -56,7 +56,7 @@ macro_rules! pool_case {
         let def = pool_definition!($module::$tx, $manager, vec![Input::Pool { base, worker }, $(Scalar($arg)),*] $(, $selection)?);
         exercise::<$r, $w, _, _>(def, initial, |policy| {
             let db = from_snapshot(initial, || {
-                $module::Stm::<Fixture<Mock>, _>::with_pool::<$l, $d, $manager>(base).unwrap()
+                $module::Stm::<Fixture<Mock>, _>::with_typed_pool::<$l, _, $manager>(base).unwrap()
             });
             let pool = db.pool_for_worker(worker).unwrap();
             let call = $module::$tx::bind(&db, pool, $($arg),*).unwrap();
@@ -71,7 +71,6 @@ macro_rules! one {
         pool_case!(
             pools::$tx,
             $manager,
-            1,
             1,
             $r,
             $w,
@@ -121,7 +120,7 @@ fn g02_g04_enum_arm_cannot_invalidate_the_destination_and_publish_a_write() {
                 FULL,
                 |policy| {
                     let db = from_snapshot(FULL, || {
-                        edit::Stm::<Fixture<Mock>, 8>::with_pool::<1, 1, M>(1).unwrap()
+                        edit::Stm::<Fixture<Mock>, 8>::with_pool::<1, M>(1).unwrap()
                     });
                     let r = edit::apply::bind(&db, db.pool_for_worker(0).unwrap(), action)
                         .unwrap()
@@ -145,7 +144,7 @@ fn g02_g04_enum_arm_cannot_invalidate_the_destination_and_publish_a_write() {
                 expected,
             );
             if action == Remove {
-                assert_eq!(trace.attempts[0].writes[&6], 1);
+                assert_eq!(trace.attempts[0].writes[&5], 1);
                 assert_eq!(trace.cells, FULL);
             } else {
                 assert_eq!(trace.cells, [41, 3, 0, 3, 9, 0, 0, 42]);
@@ -258,20 +257,8 @@ fn g02_g04_stack_of_four_exhaustion_and_reuse() {
                 Fault::WouldBlock
             });
             let trace = match request {
-                Put(x) => pool_case!(
-                    pools::put4,
-                    M,
-                    4,
-                    1,
-                    18,
-                    18,
-                    cells,
-                    1,
-                    usize::MAX,
-                    [x],
-                    result
-                ),
-                Take => pool_case!(pools::take4, M, 4, 1, 18, 18, cells, 1, 2, [], result),
+                Put(x) => pool_case!(pools::put4, M, 4, 18, 18, cells, 1, usize::MAX, [x], result),
+                Take => pool_case!(pools::take4, M, 4, 18, 18, cells, 1, 2, [], result),
                 _ => unreachable!(),
             };
             assert_eq!(trace.cells, stack.cells(1));
@@ -296,7 +283,6 @@ fn g02_g04_corrupt_free_list_and_an_exhausted_first_candidate() {
             pools::put4,
             FreeList,
             4,
-            1,
             18,
             18,
             cells,
@@ -325,7 +311,7 @@ fn g03_g04_retry_reselects_the_candidate() {
         let mut usage = Usage::new();
         let run = |policy| {
             let db = from_snapshot(initial, || {
-                pools::Stm::<Fixture<Mock>, 20>::with_pool::<4, 1, M>(1).unwrap()
+                pools::Stm::<Fixture<Mock>, 20>::with_typed_pool::<4, pools::Node, M>(1).unwrap()
             });
             let call = pools::put4::bind(&db, db.pool_for_worker(worker).unwrap(), 73).unwrap();
             (
@@ -403,7 +389,8 @@ fn g02_g04_pool_tail_and_sibling_regions() {
                 d,
                 initial,
                 |policy| {
-                    let db = layout::Stm::<Mock, 18>::with_pool::<2, 2, M>(3).unwrap();
+                    let db =
+                        layout::Stm::<Mock, 18>::with_typed_pool::<2, layout::Node, M>(3).unwrap();
                     let call = layout::mixed::bind(
                         &db,
                         db.pool_for_worker(0).unwrap(),
@@ -428,7 +415,7 @@ fn g02_g04_pool_tail_and_sibling_regions() {
                 assert_eq!(trace.cells, ready);
             }
         }
-        let trace = pool_case!(layout::clear, M, 2, 2, 18, 18, ready, 3, 7, [], Ok(0));
+        let trace = pool_case!(layout::clear, M, 2, 18, 18, ready, 3, 7, [], Ok(0));
         model.release(i);
         let j = model.allocate(7).unwrap();
         let mut cleared = model.cells::<18>(3, model.code(j), 0);
@@ -439,7 +426,6 @@ fn g02_g04_pool_tail_and_sibling_regions() {
         pool_case!(
             layout::clear,
             M,
-            2,
             2,
             18,
             18,
@@ -474,7 +460,6 @@ fn g02_g04_log_capacity_after_free_list_changes() {
         pools::put4,
         FreeList,
         4,
-        1,
         3,
         5,
         initial,
@@ -487,13 +472,12 @@ fn g02_g04_log_capacity_after_free_list_changes() {
         failed.attempts[0].writes,
         BTreeMap::from([(14, 2), (2, 3), (3, 0), (4, 0)])
     );
-    let ok = pool_case!(pools::put4, FreeList, 4, 1, 4, 5, initial, 0, 0, [9], Ok(1));
+    let ok = pool_case!(pools::put4, FreeList, 4, 4, 5, initial, 0, 0, [9], Ok(1));
     assert_eq!(ok.attempts[0].reads.len(), 4);
     let failed = pool_case!(
         pools::take4,
         FreeList,
         4,
-        1,
         5,
         3,
         ok.cells,
@@ -503,24 +487,11 @@ fn g02_g04_log_capacity_after_free_list_changes() {
         Err(WriteFull)
     );
     assert_eq!(failed.attempts[0].writes.len(), 3);
-    pool_case!(
-        pools::take4,
-        FreeList,
-        4,
-        1,
-        5,
-        4,
-        ok.cells,
-        0,
-        1,
-        [],
-        Ok(9)
-    );
+    pool_case!(pools::take4, FreeList, 4, 5, 4, ok.cells, 0, 1, [], Ok(9));
     let ready = [0, 0, 9, 0, 5, 3, 9, 0, 5, 0, 0, 0, 0, 2, 10, 0, 0];
     let failed = pool_case!(
         layout::clear,
         FreeList,
-        2,
         2,
         17,
         6,

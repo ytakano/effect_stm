@@ -829,8 +829,8 @@ fn g01_arena_shape_and_reference_domains() {
         "node(a,0)",
         "read(a.root)",
         "read(a[node(a,0)].link[0])",
-        "read(a[0].value)",
-        "read(a[null(b)].value)",
+        "read(a[0])",
+        "read(a[null(b)])",
         "read(a[null(a)].link[n])",
         "read(a[null(a)].link[1])",
         "read(a[null(a)].link[0+0])",
@@ -838,10 +838,10 @@ fn g01_arena_shape_and_reference_domains() {
         "write(a.root,0);0",
         "write(a.root,null(b));0",
         "write(a[null(a)].link[0],node(b,0));0",
-        "write(a[null(a)].value,null(a));0",
+        "write(a[null(a)],null(a));0",
         "check(same_ref(null(a),null(b)));0",
         "check(same_slot(a.root,b.root));0",
-        "check(same_slot(a.root,a[null(a)].value));0",
+        "check(same_slot(a.root,a[null(a)]));0",
         "check(is_null(n));0",
         "check(null(a)==null(a));0",
         "!node(a,0)",
@@ -853,14 +853,14 @@ fn g01_arena_shape_and_reference_domains() {
         "read(a[null(a)].next)",
     ] {
         assert!(
-            transaction("a:Arena<3,1>,b:Arena<3,1>,n:u32", body).is_err(),
+            transaction("a:Arena<3>,b:Arena<3>,n:u32", body).is_err(),
             "{body}"
         );
     }
     assert!(transaction("r:Ref<a>", "0").is_err());
     assert!(
         transaction(
-            "a:Arena<1,1>",
+            "a:Arena<1>",
             "let p=null(a); let q=p;check(same_ref(q,null(a)));write(a.root,p);0"
         )
         .is_ok()
@@ -870,14 +870,14 @@ fn g01_arena_shape_and_reference_domains() {
 #[test]
 fn arena_helpers_preserve_shape_provenance_effects_and_hash() {
     let source = "pub mod m {
-        fn set(a:Arena<3,2>,i:u32)->u32{
+        fn set(a:Arena<3>,i:u32)->u32{
             let p=node(a,i);
             write(a.root,p);
-            write(a[p].link[1],null(a));
+            write(a[p],i);
             check(same_ref(read(a.root),p));
-            read(a[p].value)
+            read(a[p])
         }
-        pub transaction t(i:u32,b:Arena<3,2>)->u32{set(b,i)}
+        pub transaction t(i:u32,b:Arena<3>)->u32{set(b,i)}
     }";
     let module = compile(source.parse().unwrap()).unwrap();
     let p = &module.transactions[0].program;
@@ -889,49 +889,44 @@ fn arena_helpers_preserve_shape_provenance_effects_and_hash() {
     assert!(p.registers().contains(&stm_ir::Type::Ref(1)));
     assert!(p.registers().contains(&stm_ir::Type::RefSlot(1)));
     assert!(p.registers().contains(&stm_ir::Type::Slot(1)));
-    for ty in ["Arena<3,1>", "Arena<2,2>", "Array<3>", "Var"] {
+    for ty in ["Arena<4>", "Arena<2>", "Array<3>", "Var"] {
         assert!(
             compile(
                 source
-                    .replace("b:Arena<3,2>", &format!("b:{ty}"))
+                    .replace("b:Arena<3>", &format!("b:{ty}"))
                     .parse()
                     .unwrap()
             )
             .is_err()
         );
     }
-    let hash = |len: u32, links, region, j| {
+    let hash = |len: u32, region, j| {
         transaction(
-            &format!("a:Arena<{len},{links}>,b:Arena<{len},{links}>"),
-            &format!("let r=node({region},0); write({region}[r].link[{j}],null({region}));0"),
+            &format!("a:Arena<{len}>,b:Arena<{len}>"),
+            &format!("let r=node({region},{j}); write({region}[r],0);0"),
         )
         .unwrap()
         .program_hash()
     };
-    let base = hash(3, 2, "a", 0);
+    let base = hash(3, "a", 0);
     for other in [
-        hash(3, 2, "a", 1),
-        hash(3, 2, "b", 0),
-        hash(3, 1, "a", 0),
-        hash(259, 2, "a", 0),
-        hash(u32::MAX, 2, "a", 0),
+        hash(3, "a", 1),
+        hash(3, "b", 0),
+        hash(259, "a", 0),
+        hash(u32::MAX, "a", 0),
     ] {
         assert_ne!(base, other);
     }
-    let p = transaction(
-        "a:Arena<1,1>",
-        "for i in 0..4 {write(a.root,read(a.root));}0",
-    )
-    .unwrap();
+    let p = transaction("a:Arena<1>", "for i in 0..4 {write(a.root,read(a.root));}0").unwrap();
     assert_eq!(
         (p.effects().read_bound(), p.effects().write_bound()),
-        (3, 3)
+        (2, 2)
     );
 }
 
 #[test]
 fn pool_shape_provenance_and_reserved_names() {
-    let args = "p:Pool<2,1>, q:Pool<2,1>, a:Arena<2,1>, x:Var";
+    let args = "p:Pool<2>, q:Pool<2>, a:Arena<2>, x:Var";
     for body in [
         "let i=node(p,0); 1",
         "let i=alloc(a); 1",
@@ -941,7 +936,7 @@ fn pool_shape_provenance_and_reserved_names() {
         "write(q.tail,read(p.root)); 1",
         "write(p.root,node(a,0)); 1",
         "write(x,alloc(p)); 1",
-        "read(p[alloc(q)].value)",
+        "read(p[alloc(q)])",
         "read(p[alloc(p)].link[1])",
         "read(p[alloc(p)].state)",
         "read(p.head)",
@@ -953,25 +948,25 @@ fn pool_shape_provenance_and_reserved_names() {
         assert!(transaction(args, body).is_err(), "{body}");
     }
     for invalid in [
-        "Pool<0,1>",
-        "Pool<2147483648,1>",
+        "Pool<0>",
+        "Pool<2147483648>",
         "Pool<4,0>",
         "Pool<4,3>",
         "Ref<p>",
     ] {
         assert!(transaction(&format!("p:{invalid}"), "1").is_err());
     }
-    transaction("p:Pool<2147483647,2>", "let q=alloc(p); free(p,q); 0").unwrap();
+    transaction("p:Pool<2147483647>", "let q=alloc(p); free(p,q); 0").unwrap();
     transaction(
         &(0..32)
-            .map(|i| format!("p{i}:Pool<1,1>"))
+            .map(|i| format!("p{i}:Pool<1>"))
             .collect::<Vec<_>>()
             .join(","),
         "0",
     )
     .unwrap();
     let args = (0..33)
-        .map(|i| format!("p{i}:Pool<1,1>"))
+        .map(|i| format!("p{i}:Pool<1>"))
         .collect::<Vec<_>>()
         .join(",");
     assert!(
@@ -987,10 +982,10 @@ fn pool_helpers_remap_regions_and_keep_private_registers_local() {
     let source = |actual: &str| {
         format!(
             "pub mod m {{
-            fn set(p:Pool<4,1>)->u32 {{
+            fn set(p:Pool<4>)->u32 {{
                 let q=alloc(p); write(p.tail,q); free(p,q); 1
             }}
-            pub transaction f(a:Pool<4,1>, b:Pool<4,1>, c:Pool<4,2>, d:Arena<4,1>)->u32 {{
+            pub transaction f(a:Pool<4>, b:Pool<4>, c:Pool<3>, d:Arena<4>)->u32 {{
                 let x=set({actual}); let y=set({actual}); x+y
             }}
         }}"
@@ -1013,19 +1008,18 @@ fn pool_helpers_remap_regions_and_keep_private_registers_local() {
     assert_eq!(b.outer_registers().len(), 7);
     assert_eq!(b.registers().len(), 19);
     let hash = |args, body| transaction(args, body).unwrap().program_hash();
-    let base = hash("p:Pool<4,1>", "write(p.root,alloc(p));1");
-    assert_eq!(base, hash("x:Pool<4,1>", "write(x.root,alloc(x));1"));
-    assert_ne!(base, hash("p:Pool<4,1>", "write(p.tail,alloc(p));1"));
-    assert_ne!(base, hash("p:Pool<5,1>", "write(p.root,alloc(p));1"));
-    assert_ne!(base, hash("p:Pool<4,2>", "write(p.root,alloc(p));1"));
-    assert_ne!(hash("p:Pool<4,1>", "0"), hash("p:Arena<4,1>", "0"));
+    let base = hash("p:Pool<4>", "write(p.root,alloc(p));1");
+    assert_eq!(base, hash("x:Pool<4>", "write(x.root,alloc(x));1"));
+    assert_ne!(base, hash("p:Pool<4>", "write(p.tail,alloc(p));1"));
+    assert_ne!(base, hash("p:Pool<5>", "write(p.root,alloc(p));1"));
+    assert_ne!(hash("p:Pool<4>", "0"), hash("p:Arena<4>", "0"));
 }
 
 #[test]
 fn pool_expansion_limits_count_internal_steps_and_temporaries() {
     let compile = |n| {
         transaction(
-            "p:Pool<1,1>",
+            "p:Pool<1>",
             &format!("for i in 0..{n} {{let r=alloc(p);}} 0"),
         )
     };
@@ -1037,7 +1031,7 @@ fn pool_expansion_limits_count_internal_steps_and_temporaries() {
     );
     let prefix = "let q=null(p);";
     let body = format!("{prefix}{} 0", "free(p,q);".repeat(32));
-    let error = transaction("p:Pool<1,1>", &body).unwrap_err().to_string();
+    let error = transaction("p:Pool<1>", &body).unwrap_err().to_string();
     assert!(
         error.contains("limit 256") && error.contains("FreeList"),
         "{error}"
@@ -1047,12 +1041,12 @@ fn pool_expansion_limits_count_internal_steps_and_temporaries() {
         "free(p,q);".repeat(31),
         "write(x,0);".repeat(6)
     );
-    let p = transaction("p:Pool<1,1>,x:Var", &body).unwrap();
+    let p = transaction("p:Pool<1>,x:Var", &body).unwrap();
     assert_eq!(p.expanded_len(), 256);
     assert_eq!(p.longest_path(), 256);
     assert_eq!(
         (p.effects().read_bound(), p.effects().write_bound()),
-        (6, 7)
+        (5, 6)
     );
 }
 
@@ -1060,8 +1054,8 @@ fn pool_expansion_limits_count_internal_steps_and_temporaries() {
 fn pool_decode_has_no_result_register_across_steps() {
     let repeated_reads = |n| {
         transaction(
-            "p:Pool<1,1>",
-            &format!("let q=alloc(p); for i in 0..{n} {{let v=read(p[q].value);}} 0"),
+            "p:Pool<1>",
+            &format!("let q=alloc(p); for i in 0..{n} {{let v=read(p[q]);}} 0"),
         )
     };
     let p = repeated_reads(20).unwrap();
@@ -1069,7 +1063,7 @@ fn pool_decode_has_no_result_register_across_steps() {
     // private live-state register and the public value read from that slot.
     assert_eq!(
         (p.expanded_len(), p.longest_path(), p.registers().len()),
-        (112, 112, 64)
+        (111, 111, 64)
     );
     let error = repeated_reads(21).unwrap_err().to_string();
     assert!(
@@ -1083,7 +1077,7 @@ fn bitmap_policies_are_independent_at_expansion_and_generation() {
     use stm_ir::PoolPolicy::*;
     let build = |len: u32, policy| {
         let source = format!(
-            "pub mod m {{ pub transaction f(p:Pool<{len},1>) -> u32 {{let q=alloc(p); 0}} }}"
+            "pub mod m {{ pub transaction f(p:Pool<{len}>) -> u32 {{let q=alloc(p); 0}} }}"
         );
         stm_compiler::compile_for(source.parse().unwrap(), policy)
     };
@@ -1158,8 +1152,8 @@ fn worker_list_selection_is_explicit_and_shape_specific() {
     assert!(compile_for(dsl.tokens, WorkerFreeList(4)).is_err());
 
     let body = "pub mod m {
-        fn helper(p: Pool<7, 1>) -> u32 { let q=alloc(p); free(p,q); 0 }
-        pub transaction f(p: Pool<7,1>) -> u32 { helper(p) }
+        fn helper(p: Pool<7>) -> u32 { let q=alloc(p); free(p,q); 0 }
+        pub transaction f(p: Pool<7>) -> u32 { helper(p) }
     }";
     let annotated = |s| format!("#[worker_lists({s})] {body}").parse().unwrap();
     let annotated_three = compile_for(annotated("3"), WorkerLists).unwrap();
@@ -1193,7 +1187,7 @@ fn worker_list_selection_is_explicit_and_shape_specific() {
     assert!(compile_for(annotated("8"), FreeList).is_ok());
 
     for (s, expected) in [(61, "limit 64"), (2147483647, "limit 256")] {
-        let large = body.replace("7,", "2147483647,");
+        let large = body.replace("7>", "2147483647>");
         let e = compile_for(large.parse().unwrap(), WorkerFreeList(s))
             .unwrap_err()
             .to_string();

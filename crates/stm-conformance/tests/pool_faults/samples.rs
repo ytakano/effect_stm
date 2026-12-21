@@ -3,8 +3,8 @@ use super::*;
 use crate::pool_oracle::Scheme;
 use crate::sample_oracle::{Record, Stack};
 use stm_workloads::samples::{
-    Context, Packet, Sample, Stm, assign, fetch, inspect, publish, push_packet, recycle,
-    revise_packet, start, take_packet,
+    Context, Packet, PacketNode, Sample, SampleNode, Stm, assign, fetch, inspect, publish,
+    push_packet, recycle, revise_packet, start, take_packet,
 };
 #[path = "../support/word_failures.rs"]
 mod support;
@@ -24,7 +24,7 @@ const NEW: Sample = Sample {
     valid: false,
     count: 0x8000_0000_ffff_ffff,
 };
-const ARENA: [u32; 9] = [1, 1, 2, 1, 2, 0, 0, 0, 1];
+const ARENA: [u32; 9] = [1, 1, 2, 1, 0, 0, 0, 2, 1];
 const LIVE: [u32; 9] = [3, 0, 3, 1, 2, 1, 0, 0, 0];
 const EDITED: [u32; 9] = [3, 0, 3, 0, u32::MAX, 1 << 31, 0, 0, 0];
 const FREE: [u32; 9] = [0, 0, 2, 1, 2, 1, 0, 0, 1];
@@ -56,21 +56,21 @@ fn packet(x: Record) -> Packet {
     }
 }
 
-fn arena<B: Backend>() -> Stm<Observed<B>, 9, stm::TypedArena<2, 1, Sample>> {
+fn arena<B: Backend>() -> Stm<Observed<B>, 9, stm::TypedArena<2, Sample>> {
     Stm::<_, 9>::with_typed_arena(0).unwrap()
 }
 
-fn slot<B: Backend, M: stm::PoolPolicy>() -> Stm<Observed<B>, 9, stm::TypedPool<1, 2, Sample, M>> {
+fn slot<B: Backend, M: stm::PoolPolicy>() -> Stm<Observed<B>, 9, stm::TypedPool<1, SampleNode, M>> {
     Stm::<_, 9>::with_typed_pool(0).unwrap()
 }
 
-fn records<B: Backend>() -> Stm<Observed<B>, 21, stm::TypedArena<2, 2, Packet>> {
-    Stm::<_, 21>::with_typed_arena(0).unwrap()
+fn records<B: Backend>() -> Stm<Observed<B>, 19, stm::TypedArena<2, PacketNode>> {
+    Stm::<_, 19>::with_typed_arena(0).unwrap()
 }
 
-fn stack<B: Backend, M: stm::PoolPolicy>() -> Stm<Observed<B>, 26, stm::TypedPool<2, 2, Packet, M>>
+fn stack<B: Backend, M: stm::PoolPolicy>() -> Stm<Observed<B>, 24, stm::TypedPool<2, PacketNode, M>>
 {
-    Stm::<_, 26>::with_typed_pool(0).unwrap()
+    Stm::<_, 24>::with_typed_pool(0).unwrap()
 }
 
 enum Outcome<T> {
@@ -121,7 +121,7 @@ fn cuts<B: Backend, P: stm::Reservation, T: Copy + Eq + std::fmt::Debug, const N
 }
 
 fn arena_writes<B: Backend>() {
-    let edited = [1, 0, u32::MAX, 1 << 31, 2, 0, 0, 0, 1];
+    let edited = [1, 0, u32::MAX, 1 << 31, 0, 0, 0, 2, 1];
     for split in [false, true] {
         for stop in [false, true] {
             let (after, outcome) = if stop {
@@ -147,17 +147,17 @@ fn arena_writes<B: Backend>() {
             );
         }
 
-        let mut before = [0; 21];
-        before[11..19].copy_from_slice(&MIN.words());
+        let mut before = [0; 19];
+        before[10..18].copy_from_slice(&MIN.words());
         let mut after = before;
         after[0] = 2;
-        after[20] = 2;
-        after[11..19].copy_from_slice(&MAX.words());
+        after[18] = 2;
+        after[10..18].copy_from_slice(&MAX.words());
         cuts(
             records::<B>,
             before,
             after,
-            &[0, 20, 11, 12, 13, 14, 15, 16, 17, 18],
+            &[0, 18, 10, 11, 12, 13, 14, 15, 16, 17],
             revise_packet::K,
             Commit(packet(MIN)),
             |db, cx, p, _| {
@@ -172,11 +172,11 @@ fn arena_writes<B: Backend>() {
 fn pool_writes<B: Backend>() {
     for_managers!(1, |M| {
         let mut dirty = FREE;
-        dirty[7] = u32::MAX;
+        dirty[6] = u32::MAX;
         let released: &[usize] = if matches!(M::SCHEME, Scheme::List | Scheme::Workers(_)) {
-            &[0, 2, 6, 8]
+            &[0, 2, 7, 8]
         } else {
-            dirty[6] = 3;
+            dirty[7] = 3;
             &[0, 2, 8]
         };
         let renewed = [5, 0, 5, 0, 0, 0, 0, 0, 0];
@@ -268,19 +268,19 @@ fn packet_writes<B: Backend>() {
     for_managers!(2, |M| {
         let mut model = Stack::new(M::SCHEME);
         model.push(0, MAX).unwrap();
-        // Reuse slot two with a nonzero payload and second link.
+        // Reuse slot two with a nonzero payload and link.
         model.push(0, MAX).unwrap();
         assert_eq!(model.take(), Ok(MAX));
         let before = model.cells();
         let cleared = model.push(0, MIN).unwrap();
         let full = model.cells();
         let head = if M::SCHEME == Scheme::Workers(2) {
-            25
+            23
         } else {
-            24
+            22
         };
         let order = [
-            head, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 14, 15, 16, 17, 18, 19, 20, 21, 23, 0,
+            head, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 13, 14, 15, 16, 17, 18, 19, 20, 21, 0,
         ];
         cuts(
             stack::<B, M>,
@@ -296,8 +296,8 @@ fn packet_writes<B: Backend>() {
             },
         );
         let released: &[usize] = match M::SCHEME {
-            Scheme::List | Scheme::Workers(_) => &[0, 13, 22, head],
-            _ => &[0, 13, head],
+            Scheme::List | Scheme::Workers(_) => &[0, 12, 21, head],
+            _ => &[0, 12, head],
         };
         let removed = model.take().unwrap();
         cuts(
@@ -395,7 +395,7 @@ fn adjustments<B: Backend>() {
     after_count(
         ARENA,
         1,
-        || Stm::<Observed<B>, 9>::with_typed_arena::<2, 1, Sample>(0).unwrap(),
+        || Stm::<Observed<B>, 9>::with_typed_arena::<2, Sample>(0).unwrap(),
         |db, cx, p, n, repair| {
             adjust_arena::bind(db, db.typed_arena().unwrap(), n, repair)
                 .unwrap()
@@ -406,7 +406,7 @@ fn adjustments<B: Backend>() {
         after_count(
             LIVE,
             3,
-            || Stm::<Observed<B>, 9>::with_typed_pool::<1, 2, Sample, M>(0).unwrap(),
+            || Stm::<Observed<B>, 9>::with_typed_pool::<1, Sample, M>(0).unwrap(),
             |db, cx, p, n, repair| {
                 adjust_pool::bind(db, db.pool_for_worker(0).unwrap(), n, repair)
                     .unwrap()
@@ -524,7 +524,7 @@ fn sample_limits<B: Backend>() {
 }
 
 fn packet_limit<B: Backend, const R: usize, const W: usize>(
-    before: [u32; 21],
+    before: [u32; 19],
     error: Error,
     prefix: &[usize],
 ) {
@@ -540,11 +540,11 @@ fn packet_limit<B: Backend, const R: usize, const W: usize>(
 }
 
 fn packet_limits<B: Backend>() {
-    let mut before = [0; 21];
+    let mut before = [0; 19];
     before[1..9].copy_from_slice(&MIN.words());
     // Root and link writes precede the eight words. Stop at each high half.
-    packet_limit::<B, 8, 6>(before, Error::WriteFull, &[0, 10, 1, 2, 3, 4]);
-    packet_limit::<B, 8, 9>(before, Error::WriteFull, &[0, 10, 1, 2, 3, 4, 5, 6, 7]);
+    packet_limit::<B, 8, 6>(before, Error::WriteFull, &[0, 9, 1, 2, 3, 4]);
+    packet_limit::<B, 8, 9>(before, Error::WriteFull, &[0, 9, 1, 2, 3, 4, 5, 6, 7]);
     packet_limit::<B, 4, 10>(before, Error::ReadFull, &[]);
     for flag in [0, 5] {
         for code in [2, u32::MAX] {
@@ -565,7 +565,7 @@ fn packet_limits<B: Backend>() {
         macro_rules! take {
             ($r:literal, $cells:expr, $expected:expr, $error:expr) => {{
                 let db = from_snapshot($cells, stack::<B, M>);
-                let mut cx = Context::<_, $r, 26>::new();
+                let mut cx = Context::<_, $r, 24>::new();
                 let pool = || db.pool_for_worker(0).unwrap();
                 let call = take_packet::bind(&db, pool()).unwrap();
                 fails(&db, $cells, &[], $error, |p| call.run(&mut cx, p));
@@ -629,7 +629,7 @@ fn blocked<B: Backend>() {
     for_managers!(2, |M| {
         let mut model = Stack::new(M::SCHEME);
         let db = from_snapshot(model.cells(), stack::<B, M>);
-        let mut cx = Context::<_, 26, 26>::new();
+        let mut cx = Context::<_, 24, 24>::new();
         let pool = || db.pool_for_worker(0).unwrap();
         let take = || take_packet::bind(&db, pool()).unwrap();
         let push = |x| push_packet::bind(&db, pool(), packet(x)).unwrap();

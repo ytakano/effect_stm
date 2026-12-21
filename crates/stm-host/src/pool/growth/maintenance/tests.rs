@@ -1,6 +1,6 @@
 //! The boundary stores start two counter advances below the production limit.
 //! Only fixture setup and deliberate corruption access private representation.
-use super::super::tests::{Db, budget, manager, published, reserve, shortage, values};
+use super::super::tests::{Db, Words, budget, manager, published, reserve, shortage, values};
 use super::*;
 use stm_backends::{
     Dcotl, DcotlWithCounters, Dctl, DctlWithCounters, Multiverse, MultiverseWithCounters, Norec,
@@ -72,7 +72,7 @@ struct Image<const N: usize> {
 }
 
 fn image<B: SegmentFixture, const N: usize, const S: usize>(
-    db: &PoolStore<B, N, S, 2, 1>,
+    db: &PoolStore<B, N, S, 2, Words<2>>,
 ) -> Image<N> {
     let (counter, fixed) = B::fixed_image(&db.store.fixed);
     let cells = |v: &Vec<B::Cell>| (v.as_ptr().addr(), v.iter().map(B::cell_image).collect());
@@ -108,7 +108,9 @@ fn image<B: SegmentFixture, const N: usize, const S: usize>(
     }
 }
 
-fn rebase<B: SegmentFixture, const N: usize, const S: usize>(db: &mut PoolStore<B, N, S, 2, 1>) {
+fn rebase<B: SegmentFixture, const N: usize, const S: usize>(
+    db: &mut PoolStore<B, N, S, 2, Words<2>>,
+) {
     let mut expected = image(db);
     let (clock, metadata) = initial::<B>();
     expected.counter = clock;
@@ -134,7 +136,7 @@ fn rebase<B: SegmentFixture, const N: usize, const S: usize>(db: &mut PoolStore<
 }
 
 fn rejected<B: SegmentFixture, const S: usize>(
-    db: &mut PoolStore<B, 14, S, 2, 1>,
+    db: &mut PoolStore<B, 14, S, 2, Words<2>>,
     error: RebaseError,
 ) {
     let before = image(db);
@@ -143,7 +145,7 @@ fn rejected<B: SegmentFixture, const S: usize>(
 }
 
 fn write<B: SegmentFixture, const N: usize, const S: usize>(
-    db: &PoolStore<B, N, S, 2, 1>,
+    db: &PoolStore<B, N, S, 2, Words<2>>,
     slot: usize,
     value: u32,
 ) {
@@ -151,7 +153,7 @@ fn write<B: SegmentFixture, const N: usize, const S: usize>(
 }
 
 fn write_as<B: SegmentFixture, const N: usize, const S: usize>(
-    db: &PoolStore<B, N, S, 2, 1>,
+    db: &PoolStore<B, N, S, 2, Words<2>>,
     scratch: &mut B::Scratch<1, 1>,
     slot: usize,
     value: u32,
@@ -409,7 +411,7 @@ fn cancellation<B: SegmentFixture>() {
 #[test]
 fn first_segment_with_an_ordinary_cell_before_the_header() {
     fn run<B: SegmentFixture>() {
-        type Offset<B> = PoolStore<B, 15, 2, 2, 1>;
+        type Offset<B> = PoolStore<B, 15, 2, 2, Words<2>>;
         let base = u32::try_from(
             size_of::<Offset<B>>() + 2 * (size_of::<Descriptor<B::Cell>>() + size_of::<Vec<u32>>()),
         )
@@ -517,7 +519,7 @@ fn management_exhaustion_and_repeated_recovery() {
 }
 
 fn prepared<B: SegmentFixture, const S: usize>(
-    db: &mut PoolStore<B, 14, S, 2, 1>,
+    db: &mut PoolStore<B, 14, S, 2, Words<2>>,
 ) -> &mut Vec<B::Cell> {
     let p = db.pending.get_mut().unwrap().as_mut().unwrap();
     let Phase::Prepared(cells, _, _) = &mut p.phase else {
@@ -666,7 +668,7 @@ fn rejection<B: SegmentFixture>(
     invalid_cell: fn(u32) -> B::Cell,
     invalid_prefix: fn([u32; 14]) -> B::Store<14>,
 ) {
-    let mut db = PoolStore::<B, 14, 3, 2, 1>::try_new([0; 14], 2, u64::MAX).unwrap();
+    let mut db = PoolStore::<B, 14, 3, 2, Words<2>>::try_new([0; 14], 2, u64::MAX).unwrap();
     if B::ID.starts_with("2plsf-") {
         let initial = B::fixed_image(&db.store.fixed).1.map(|c| c.0);
         db.store.fixed = B::near_limit(initial);
@@ -878,7 +880,7 @@ fn owner_space_includes_only_one_parked_descriptor() {
         );
         assert_eq!(
             size_of::<Db<B>>(),
-            size_of::<PoolStore<B, 14, 999, 1000, 1>>()
+            size_of::<PoolStore<B, 14, 999, 1000, Words<2>>>()
         );
     }
     measure::<Tl2>();

@@ -32,10 +32,10 @@ fn races<B: Backend>(exclusive: bool) {
     use Kind::*;
     let policy = Policy::max_attempts(2).unwrap();
     macro_rules! exercise {
-        ($l:literal, $d:literal, $run:ident, $fixtures:expr) => {
+        ($l:literal, $run:ident, $fixtures:expr) => {
             for_managers!($l, |M| {
                 for &(kind, values, [first, other, next]) in $fixtures {
-                    let db = Stm::<Observed<B>, 18>::with_pool::<$l, $d, M>(0).unwrap();
+                    let db = Stm::<Observed<B>, 18>::with_typed_pool::<$l, _, M>(0).unwrap();
                     let mut model = Model::seeded(kind, M::SCHEME, &[]);
                     let mut cx = Context::<_, 18, 18>::new();
                     for (id, &x) in values.iter().enumerate() {
@@ -100,8 +100,8 @@ fn races<B: Backend>(exclusive: bool) {
         (Tree, &[5, 2, 8], [Remove(5), Remove(8), Remove(2)]),
         (Tree, &[5], [Insert(2), Insert(1), Remove(5)]),
     ];
-    exercise!(4, 1, run_chain, CHAINS);
-    exercise!(3, 2, run_tree, TREES);
+    exercise!(4, run_chain, CHAINS);
+    exercise!(3, run_tree, TREES);
 }
 
 #[test]
@@ -232,9 +232,9 @@ fn stress<B: Backend>(kind: Kind) {
     use std::sync::Barrier;
     let policy = Policy::max_attempts(4).unwrap();
     macro_rules! run {
-        ($l:literal, $d:literal, $dispatch:ident) => {
+        ($l:literal, $edges:literal, $dispatch:ident) => {
             for_managers!($l, |M| {
-                let db = Stm::<B, 18>::with_pool::<$l, $d, M>(0).unwrap();
+                let db = Stm::<B, 18>::with_typed_pool::<$l, _, M>(0).unwrap();
                 let start = Barrier::new(WORKERS);
                 let work = |id| {
                     let mut cx = Context::<_, 18, 18>::new();
@@ -259,7 +259,7 @@ fn stress<B: Backend>(kind: Kind) {
                     handles.into_iter().map(|h| h.join().unwrap()).collect()
                 });
                 let cells = db.into_values();
-                Allocator::<$l, $d>::new(M::SCHEME).audit(&cells, 0);
+                Allocator::<$l, $edges>::new(M::SCHEME).audit(&cells, 0);
                 reconcile(kind, cells, ledgers);
             })
         };

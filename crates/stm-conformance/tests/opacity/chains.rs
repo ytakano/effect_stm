@@ -4,7 +4,9 @@ use super::*;
 use crate::chains_races::{NEW, OLD, Stack, ZERO, live};
 use crate::fixture::{Fixture, from_snapshot};
 use crate::pool_oracle::{Scheme, Strategy, for_managers};
-use stm_workloads::chains::{Context, Reading, Stm, cycle, exchange, install, peek, pop, prepend};
+use stm_workloads::chains::{
+    Context, ListNode, Reading, Stm, TreeNode, cycle, exchange, install, peek, pop, prepend,
+};
 
 // The scheduler holds scalar reports. Our fixtures use only (i, 10*i)
 // for i in 0..=6, so any other pair must fail the scalar comparison.
@@ -125,7 +127,7 @@ impl Scenario<8> for Pair {
         for_managers!(1, |M| {
             if M::SCHEME == self.1 {
                 let db = from_snapshot(self.initial(), || {
-                    Stm::<Fixture<B>, 8>::with_typed_pool::<1, 2, Reading, M>(0).unwrap()
+                    Stm::<Fixture<B>, 8>::with_typed_pool::<1, TreeNode, M>(0).unwrap()
                 });
                 let reports = drive(&|id| {
                     let mut cx = Context::<_, 8, 8>::new();
@@ -190,7 +192,7 @@ impl Scenario<22> for Heads {
         for_managers!(4, |M| {
             if M::SCHEME == self.1 {
                 let db = from_snapshot(self.initial(), || {
-                    Stm::<Fixture<B>, 22>::with_typed_pool::<4, 1, Reading, M>(0).unwrap()
+                    Stm::<Fixture<B>, 22>::with_typed_pool::<4, ListNode, M>(0).unwrap()
                 });
                 let reports = drive(&|worker| {
                     let mut cx = Context::<_, 22, 22>::new();

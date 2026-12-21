@@ -1,7 +1,7 @@
 use super::*;
 use crate::fixture::{Fixture, from_snapshot};
 use stm_reference::Scalar::U32;
-use stm_workloads::readings::{self, Context, Reading, Stm};
+use stm_workloads::readings::{self, Context, Node, Reading, Stm};
 include!("arena_order.rs");
 
 // Sentinels outside the reservation. The first node links to the second.
@@ -61,7 +61,7 @@ fn run<const R: usize, const W: usize>(
 ) -> impl Fn(Policy) -> (Report<Output>, [u32; 9]) {
     move |policy| {
         let db = from_snapshot(initial, || {
-            Stm::<Fixture<Mock>, 9>::with_typed_arena::<2, 1, Reading>(1).unwrap()
+            Stm::<Fixture<Mock>, 9>::with_typed_arena::<2, Node>(1).unwrap()
         });
         let a = db.typed_arena().unwrap();
         let mut cx = Context::<_, R, W>::new();
@@ -250,7 +250,7 @@ fn write_captures_the_destination_before_a_helper_changes_the_root() {
         (0, u32::MAX, Err(Fault::OutOfBounds)),
         (1, u32::MAX - 1, Err(Fault::Arithmetic)),
     ] {
-        let initial = [counter, head, 1, 10, 0, 0, 2, 20, 0, 0, 222];
+        let initial = [counter, head, 1, 10, 0, 2, 20, 0, 222];
         let d = Definition::compile(
             include_str!("arena_order.rs"),
             "install",
@@ -263,10 +263,8 @@ fn write_captures_the_destination_before_a_helper_changes_the_root() {
             initial,
             |policy| {
                 let db = from_snapshot(initial, || {
-                    move_root::Stm::<Fixture<Mock>, 11>::with_typed_arena::<2, 2, move_root::Pair>(
-                        1,
-                    )
-                    .unwrap()
+                    move_root::Stm::<Fixture<Mock>, 9>::with_typed_arena::<2, move_root::Node>(1)
+                        .unwrap()
                 });
                 let call =
                     move_root::install::bind(&db, db.typed_arena().unwrap(), db.tvar(0).unwrap())
@@ -280,7 +278,7 @@ fn write_captures_the_destination_before_a_helper_changes_the_root() {
         );
         let h = &trace.attempts[0];
         if expected.is_ok() {
-            assert_eq!(trace.cells, [42, 2, 42, 41, 0, 2, 2, 20, 0, 0, 222]);
+            assert_eq!(trace.cells, [42, 2, 42, 41, 2, 2, 20, 0, 222]);
             assert_eq!(
                 h.events,
                 [
@@ -294,7 +292,7 @@ fn write_captures_the_destination_before_a_helper_changes_the_root() {
                     Event::Write(2, 42, Ok(())),
                     Event::Write(3, 41, Ok(())),
                     Event::Read(1, Ok(2)),
-                    Event::Write(5, 2, Ok(())),
+                    Event::Write(4, 2, Ok(())),
                     Event::Read(2, Ok(42)),
                     Event::Read(3, Ok(41)),
                     Event::Commit(Ok(())),

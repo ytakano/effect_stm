@@ -112,7 +112,7 @@ impl Slot {
 }
 
 pub struct Stack {
-    nodes: Allocator<2, 2>,
+    nodes: Allocator<2, 1>,
     order: Vec<(usize, Record)>,
     // Keep the last contents of dead nodes until their next allocation.
     words: [[u32; 8]; 2],
@@ -138,7 +138,7 @@ impl Stack {
             return Err(Error::WouldBlock);
         }
         let id = self.nodes.allocate(worker).unwrap();
-        self.nodes.links[id][1] = self.root();
+        self.nodes.links[id][0] = self.root();
         self.order.push((id, x));
         self.words[id] = x.words();
         Ok(Record::default())
@@ -150,23 +150,22 @@ impl Stack {
         Ok(x)
     }
 
-    pub fn cells(&self) -> [u32; 26] {
+    pub fn cells(&self) -> [u32; 24] {
         let mut cells = self.nodes.payload_cells(0, self.root(), 0, &self.words);
         if let Some(sentinel) = self.sentinel {
-            cells[25] = sentinel;
+            cells[23] = sentinel;
         }
         cells
     }
 
-    pub fn audit(&self, cells: &[u32; 26], todo: &mut Vec<u32>) {
+    pub fn audit(&self, cells: &[u32; 24], todo: &mut Vec<u32>) {
         self.nodes.audit_payload_with::<8>(cells, 0, todo);
         let mut code = cells[0];
         for &(_, value) in self.order.iter().rev() {
             assert_ne!(code, 0);
-            let start = 3 + 11 * ((code as usize & 3) - 1);
+            let start = 3 + 10 * ((code as usize & 3) - 1);
             assert_eq!(cells[start..start + 8], value.words());
-            assert_eq!(cells[start + 8], 0);
-            code = cells[start + 9];
+            code = cells[start + 8];
         }
         assert_eq!(code, 0);
     }
@@ -197,14 +196,14 @@ fn known_words_and_generations() {
     assert_eq!(stack.push(1, y), Ok(Record::default()));
     assert_eq!(stack.cells()[0], 6);
     let cells = stack.cells();
-    assert_eq!(cells[13], 3);
+    assert_eq!(cells[12], 3);
     assert_eq!(
-        cells[14..22],
+        cells[13..21],
         [1, 0x8000_0000, 3, 0xffff_fffe, u32::MAX, 0, 0, 1]
     );
-    assert_eq!(cells[22..], [0, 0, 1, 0]);
+    assert_eq!(cells[21..], [0, 1, 0]);
     assert_eq!(stack.push(1, Record::default()), Ok(Record::default()));
-    assert_eq!(stack.cells()[12], 6);
+    assert_eq!(stack.cells()[11], 6);
     stack.audit(&stack.cells(), &mut todo);
     assert_eq!(stack.take(), Ok(Record::default()));
     assert_eq!(stack.take(), Ok(y));

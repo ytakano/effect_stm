@@ -4,7 +4,7 @@ use super::*;
 use crate::catalog_calls::{run_list, run_tree};
 use crate::catalog_oracle::{CASES, Item, Kind, Model, Op};
 use crate::pool_oracle::{Scheme, Strategy, for_managers};
-use stm_workloads::chains::{Context, Reading, Stm};
+use stm_workloads::chains::{Context, Stm};
 
 use Kind::*;
 use Op::*;
@@ -80,9 +80,9 @@ fn history(kind: Kind, seed: u64) -> Vec<Step> {
 fn compare<B: Backend>(kind: Kind, seed: u64, steps: &[Step]) {
     let policy = Policy::max_attempts(3).unwrap();
     macro_rules! run {
-        ($len:literal,$d:literal,$call:ident) => {
+        ($len:literal,$call:ident) => {
             for_managers!($len, |M| {
-                let db = Stm::<Inspect<B>, 22>::with_typed_pool::<$len, $d, Reading, M>(0).unwrap();
+                let db = Stm::<Inspect<B>, 22>::with_typed_pool::<$len, _, M>(0).unwrap();
                 let mut cx = Context::<_, 22, 22>::new();
                 let mut model = Model::seeded(kind, M::SCHEME, &[]);
                 model.check(&Inspect::<B>::snapshot());
@@ -106,8 +106,8 @@ fn compare<B: Backend>(kind: Kind, seed: u64, steps: &[Step]) {
         };
     }
     match kind {
-        List => run!(4, 1, run_list),
-        Tree => run!(3, 2, run_tree),
+        List => run!(4, run_list),
+        Tree => run!(3, run_tree),
     }
 }
 

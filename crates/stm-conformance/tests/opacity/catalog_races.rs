@@ -3,7 +3,7 @@ use super::*;
 use crate::catalog_calls::{run_list, run_tree};
 use crate::catalog_oracle::{Item, Kind, Kind::*, Model, Op, Op::*};
 use crate::pool_oracle::{Strategy, for_managers};
-use stm_workloads::chains::{Context, Reading, Stm};
+use stm_workloads::chains::{Context, Stm};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Race {
@@ -46,9 +46,9 @@ fn exercise<B: Backend>(race: Race, run: impl Fn(Call<'_, B>, Model) -> Vec<Mode
     let policy = Policy::max_attempts(2).unwrap();
     let (kind, items, _) = race.inputs();
     macro_rules! check {
-        ($l:literal, $d:literal, $invoke:ident, $add:ident) => {
+        ($l:literal, $invoke:ident, $add:ident) => {
             for_managers!($l, |M| {
-                let db = Stm::<B, 22>::with_typed_pool::<$l, $d, Reading, M>(0).unwrap();
+                let db = Stm::<B, 22>::with_typed_pool::<$l, _, M>(0).unwrap();
                 let call = |id, op, cx: &mut Context<B, 22, 22>| $invoke!(db, id, op, *cx, policy);
                 let mut cx = Context::new();
                 for (id, &item) in items.iter().enumerate() {
@@ -68,8 +68,8 @@ fn exercise<B: Backend>(race: Race, run: impl Fn(Call<'_, B>, Model) -> Vec<Mode
         };
     }
     match kind {
-        List => check!(4, 1, run_list, Prepend),
-        Tree => check!(3, 2, run_tree, Insert),
+        List => check!(4, run_list, Prepend),
+        Tree => check!(3, run_tree, Insert),
     }
 }
 

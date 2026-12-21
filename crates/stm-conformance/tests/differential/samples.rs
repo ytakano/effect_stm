@@ -2,7 +2,7 @@
 use super::*;
 use crate::pool_oracle::Allocator;
 use stm_reference::Scalar::{self as Field, Bool, I32, I64, U32, U64};
-use stm_workloads::samples::{self, Context, Packet, Sample, Stm};
+use stm_workloads::samples::{self, Context, Packet, PacketNode, Sample, SampleNode, Stm};
 
 const ZERO: Sample = Sample {
     valid: false,
@@ -16,7 +16,7 @@ const OTHER: Sample = Sample {
     valid: false,
     count: 0xffff_ffff_8000_0001,
 };
-const ARENA: [u32; 9] = [2, 0, 33, 22, 2, 1, 2, 1, 1];
+const ARENA: [u32; 9] = [2, 0, 33, 22, 1, 2, 1, 2, 1];
 const EMPTY: [u32; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 1];
 const FULL: [u32; 9] = [3, 0, 3, 1, 2, 1, 0, 0, 0];
 
@@ -102,7 +102,7 @@ fn arena<const R: usize, const W: usize>(
         initial,
         |policy| {
             let db = from_snapshot(initial, || {
-                Stm::<Fixture<Mock>, _>::with_typed_arena::<2, 1, Sample>(0).unwrap()
+                Stm::<Fixture<Mock>, _>::with_typed_arena::<2, Sample>(0).unwrap()
             });
             let a = db.typed_arena().unwrap();
             let mut cx = Context::<_, R, W>::new();
@@ -126,11 +126,11 @@ fn arena_whole_and_split_paths_order_words_before_validating_flags() {
     use Fault::*;
     for split in [false, true] {
         let get = arena::<3, 0>(Fetch, 1, split, ARENA, Ok(EXAMPLE));
-        assert_eq!(reads(&get), [5, 6, 7]);
+        assert_eq!(reads(&get), [4, 5, 6]);
         let set = arena::<3, 3>(Assign(false), 1, split, ARENA, Ok(EXAMPLE));
-        assert_eq!(reads(&set), [5, 6, 7]);
-        assert_eq!(writes(&set), [(5, 0), (6, 0x8000_0001), (7, u32::MAX)]);
-        assert_eq!(set.cells, [2, 0, 33, 22, 2, 0, 0x8000_0001, u32::MAX, 1]);
+        assert_eq!(reads(&set), [4, 5, 6]);
+        assert_eq!(writes(&set), [(4, 0), (5, 0x8000_0001), (6, u32::MAX)]);
+        assert_eq!(set.cells, [2, 0, 33, 22, 0, 0x8000_0001, u32::MAX, 2, 1]);
         arena::<3, 0>(Fetch, 1, !split, set.cells, Ok(OTHER));
         let abort = arena::<3, 3>(Assign(true), 1, split, ARENA, Err(Aborted(7)));
         assert_eq!(writes(&abort), writes(&set));
@@ -139,16 +139,16 @@ fn arena_whole_and_split_paths_order_words_before_validating_flags() {
         assert!(
             short.attempts[0]
                 .events
-                .contains(&Event::Write(7, u32::MAX, Err(WriteFull)))
+                .contains(&Event::Write(6, u32::MAX, Err(WriteFull)))
         );
         arena::<2, 0>(Fetch, 1, split, ARENA, Err(ReadFull));
         arena::<0, 0>(Assign(false), u32::MAX, split, ARENA, Err(OutOfBounds));
         arena::<0, 0>(Fetch, 2, split, ARENA, Err(OutOfBounds));
         for code in [2, u32::MAX] {
             let mut bad = ARENA;
-            bad[5] = code;
+            bad[4] = code;
             let fail = arena::<3, 0>(Fetch, 1, split, bad, Err(OutOfBounds));
-            assert_eq!(reads(&fail), if split { vec![5] } else { vec![5, 6, 7] });
+            assert_eq!(reads(&fail), if split { vec![4] } else { vec![4, 5, 6] });
             let error = if split { OutOfBounds } else { ReadFull };
             arena::<2, 0>(Fetch, 1, split, bad, Err(error));
             arena::<3, 3>(Assign(false), 1, split, bad, Err(OutOfBounds));
@@ -203,7 +203,7 @@ fn pool_generation_checks_and_two_word_readback() {
                 initial,
                 |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, _>::with_typed_pool::<1, 2, Sample, M>(0).unwrap()
+                        Stm::<Fixture<Mock>, _>::with_typed_pool::<1, SampleNode, M>(0).unwrap()
                     });
                     let h = db.pool_for_worker(usize::MAX).unwrap();
                     let mut cx = Context::<_, R, W>::new();
@@ -341,12 +341,12 @@ const MAX_WORDS: [u32; 8] = [
 ];
 
 fn revise<const R: usize, const W: usize>(
-    initial: [u32; 21],
+    initial: [u32; 19],
     index: u32,
     x: Packet,
     split: bool,
     expected: Result<Packet, Fault>,
-) -> Trace<21, Output> {
+) -> Trace<19, Output> {
     let mut d = definition!(samples::revise_packet, vec![Input::Arena(0), Scalar(index)]);
     let id = d.program().type_id("Packet").unwrap();
     d.inputs.extend([
@@ -365,7 +365,7 @@ fn revise<const R: usize, const W: usize>(
         initial,
         |policy| {
             let db = from_snapshot(initial, || {
-                Stm::<Fixture<Mock>, _>::with_typed_arena::<2, 2, Packet>(0).unwrap()
+                Stm::<Fixture<Mock>, _>::with_typed_arena::<2, PacketNode>(0).unwrap()
             });
             let report =
                 samples::revise_packet::bind(&db, db.typed_arena().unwrap(), index, x, split)
@@ -380,24 +380,24 @@ fn revise<const R: usize, const W: usize>(
 #[test]
 fn signed_words_are_ordered_between_flags_and_before_links() {
     use Fault::*;
-    let mut initial = [0; 21];
+    let mut initial = [0; 19];
     initial[0] = 1;
     initial[1..9].copy_from_slice(&MAX_WORDS);
-    initial[11..19].copy_from_slice(&MIN_WORDS);
-    initial[19] = 1;
+    initial[10..18].copy_from_slice(&MIN_WORDS);
+    initial[18] = 1;
     for split in [false, true] {
         let set = revise::<8, 10>(initial, 1, MAX, split, Ok(MIN));
         let mut after = initial;
         after[0] = 2;
-        after[11..19].copy_from_slice(&MAX_WORDS);
-        after[20] = 2;
+        after[10..18].copy_from_slice(&MAX_WORDS);
+        after[18] = 2;
         assert_eq!(set.cells, after);
-        assert_eq!(reads(&set), (11..19).collect::<Vec<_>>());
-        let mut expected = vec![(0, 2), (20, 2)];
-        expected.extend((11..19).zip(MAX_WORDS));
+        assert_eq!(reads(&set), (10..18).collect::<Vec<_>>());
+        let mut expected = vec![(0, 2), (18, 2)];
+        expected.extend((10..18).zip(MAX_WORDS));
         assert_eq!(writes(&set), expected);
         let undo = revise::<8, 10>(after, 1, MIN, !split, Ok(MAX));
-        assert_eq!(undo.cells[11..19], MIN_WORDS);
+        assert_eq!(undo.cells[10..18], MIN_WORDS);
         let signed = revise::<8, 6>(initial, 1, MAX, split, Err(WriteFull));
         assert_eq!(writes(&signed), expected[..6]);
         let unsigned = revise::<8, 9>(initial, 1, MAX, split, Err(WriteFull));
@@ -409,10 +409,10 @@ fn signed_words_are_ordered_between_flags_and_before_links() {
     // A failure reading either 64-bit field precedes both checks.
     for (active, done) in [(2, 0), (1, 2), (u32::MAX, u32::MAX)] {
         let mut bad = initial;
-        bad[11] = active;
-        bad[16] = done;
+        bad[10] = active;
+        bad[15] = done;
         let fail = revise::<8, 0>(bad, 1, MAX, false, Err(OutOfBounds));
-        assert_eq!(reads(&fail), (11..19).collect::<Vec<_>>());
+        assert_eq!(reads(&fail), (10..18).collect::<Vec<_>>());
         revise::<7, 0>(bad, 1, MAX, false, Err(ReadFull));
     }
 }
@@ -422,10 +422,10 @@ fn stack_clears_eight_words_and_reads_fields_before_unlinking() {
     use Fault::*;
     for_managers!(2, |M| {
         fn check<const R: usize, const W: usize>(
-            initial: [u32; 26],
+            initial: [u32; 24],
             x: Option<Packet>,
             expected: Result<Packet, Fault>,
-        ) -> Trace<26, Output> {
+        ) -> Trace<24, Output> {
             let pool = vec![Input::Pool { base: 0, worker: 0 }];
             let mut d = if x.is_some() {
                 pool_definition!(samples::push_packet, M, pool)
@@ -448,7 +448,7 @@ fn stack_clears_eight_words_and_reads_fields_before_unlinking() {
                 initial,
                 |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, _>::with_typed_pool::<2, 2, Packet, M>(0).unwrap()
+                        Stm::<Fixture<Mock>, _>::with_typed_pool::<2, PacketNode, M>(0).unwrap()
                     });
                     let h = db.pool_for_worker(0).unwrap();
                     let mut cx = Context::<_, R, W>::new();
@@ -467,29 +467,29 @@ fn stack_clears_eight_words_and_reads_fields_before_unlinking() {
             )
         }
 
-        let mut slots = Allocator::<2, 2>::new(M::SCHEME);
+        let mut slots = Allocator::<2, 1>::new(M::SCHEME);
         let mut words = [[u32::MAX; 8]; 2];
         let empty = slots.payload_cells(0, 0, 0, &words);
         check::<1, 0>(empty, None, Err(WouldBlock));
-        let first = check::<26, 26>(empty, Some(MIN), Ok(CLEARED));
+        let first = check::<24, 24>(empty, Some(MIN), Ok(CLEARED));
         assert_eq!(slots.allocate(0), Ok(0));
         words[0] = MIN_WORDS;
         assert_eq!(first.cells, slots.payload_cells(0, 5, 0, &words));
-        let clear = check::<26, 6>(empty, Some(MIN), Err(WriteFull));
+        let clear = check::<24, 6>(empty, Some(MIN), Err(WriteFull));
         assert_eq!(writes(&clear).last(), Some(&(6, 0)));
-        let both = check::<26, 26>(first.cells, Some(MAX), Ok(CLEARED));
+        let both = check::<24, 24>(first.cells, Some(MAX), Ok(CLEARED));
         assert_eq!(slots.allocate(0), Ok(1));
         words[1] = MAX_WORDS;
-        slots.links[1][1] = 5;
+        slots.links[1][0] = 5;
         assert_eq!(both.cells, slots.payload_cells(0, 6, 0, &words));
-        check::<26, 26>(both.cells, Some(MIN), Err(WouldBlock));
-        let top = check::<26, 26>(both.cells, None, Ok(MAX));
+        check::<24, 24>(both.cells, Some(MIN), Err(WouldBlock));
+        let top = check::<24, 24>(both.cells, None, Ok(MAX));
         slots.release(1);
         assert_eq!(top.cells, slots.payload_cells(0, 5, 0, &words));
-        let bottom = check::<26, 26>(top.cells, None, Ok(MIN));
+        let bottom = check::<24, 24>(top.cells, None, Ok(MIN));
         slots.release(0);
         assert_eq!(bottom.cells, slots.payload_cells(0, 0, 0, &words));
-        let again = check::<26, 26>(bottom.cells, Some(MAX), Ok(CLEARED));
+        let again = check::<24, 24>(bottom.cells, Some(MAX), Ok(CLEARED));
         assert_eq!(slots.allocate(0), Ok(0));
         words[0] = MAX_WORDS;
         assert_eq!(again.cells, slots.payload_cells(0, 9, 0, &words));
@@ -498,7 +498,7 @@ fn stack_clears_eight_words_and_reads_fields_before_unlinking() {
         for (offset, code) in [(0, 2), (5, u32::MAX)] {
             let mut bad = first.cells;
             bad[3 + offset] = code;
-            let fail = check::<26, 0>(bad, None, Err(OutOfBounds));
+            let fail = check::<24, 0>(bad, None, Err(OutOfBounds));
             assert_eq!(reads(&fail).last(), Some(&(3 + offset)));
             assert!(writes(&fail).is_empty());
         }
@@ -564,7 +564,7 @@ fn validation_and_arithmetic_after_two_word_writes() {
             initial,
             |policy| {
                 let db = from_snapshot(initial, || {
-                    Stm::<Fixture<Mock>, _>::with_typed_arena::<2, 1, Sample>(0).unwrap()
+                    Stm::<Fixture<Mock>, _>::with_typed_arena::<2, Sample>(0).unwrap()
                 });
                 let report = adjust_arena::bind(&db, db.typed_arena().unwrap(), n, repair)
                     .unwrap()
@@ -596,7 +596,7 @@ fn validation_and_arithmetic_after_two_word_writes() {
                 initial,
                 |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, _>::with_typed_pool::<1, 2, Sample, M>(0).unwrap()
+                        Stm::<Fixture<Mock>, _>::with_typed_pool::<1, Sample, M>(0).unwrap()
                     });
                     let report = adjust_pool::bind(&db, db.pool_for_worker(0).unwrap(), n, repair)
                         .unwrap()

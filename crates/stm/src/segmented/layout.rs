@@ -51,13 +51,11 @@ pub trait PoolShape: sealed::Shape {
     const LISTS: u32;
 }
 
-impl<const S: usize, const L: u32, const D: u32, M: SegmentedPolicy, T> sealed::Shape
-    for SegmentedPool<S, L, D, M, T>
+impl<const S: usize, const L: u32, M: SegmentedPolicy, T> sealed::Shape
+    for SegmentedPool<S, L, M, T>
 {
 }
-impl<const S: usize, const L: u32, const D: u32, M: SegmentedPolicy, T> PoolShape
-    for SegmentedPool<S, L, D, M, T>
-{
+impl<const S: usize, const L: u32, M: SegmentedPolicy, T> PoolShape for SegmentedPool<S, L, M, T> {
     const LISTS: u32 = match M::POLICY {
         Policy::WorkerFreeList(j) if j as u128 > S as u128 * L as u128 => 0,
         Policy::WorkerFreeList(j) => j,
@@ -78,9 +76,9 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub const fn new(policy: Policy, s: usize, l: u32, d: u32, cells: usize) -> Option<Self> {
+    pub const fn new(policy: Policy, s: usize, l: u32, cells: usize) -> Option<Self> {
         let capacity = s as u128 * l as u128;
-        if capacity == 0 || capacity >= (1 << 31) || !matches!(d, 1 | 2) || cells == 0 {
+        if capacity == 0 || capacity >= (1 << 31) || cells == 0 {
             return None;
         }
         let mut levels = 0;
@@ -101,7 +99,7 @@ impl Layout {
             }
             _ => {}
         }
-        let stride = 1 + cells as u128 + d as u128;
+        let stride = 1 + cells as u128;
         let width = l as u128 * stride + band as u128;
         if width * s as u128 > usize::MAX as u128 {
             return None;
@@ -166,7 +164,7 @@ impl Layout {
             return None;
         }
         let offset = (i / self.length) as usize * self.width;
-        // Check through the end, including every value, link and band slot.
+        // Check through the end, including every payload and band slot.
         n.checked_add(offset + self.width)?;
         Some(n + offset)
     }
@@ -175,6 +173,18 @@ impl Layout {
     pub fn state(self, n: usize, number: u32) -> Option<usize> {
         let i = number.checked_sub(1)?;
         Some(self.segment(n, i)? + (i % self.length) as usize * self.stride)
+    }
+
+    /// The last payload cell holds a one-based successor only while the node is free.
+    /// As with state(), callers are responsible for checking publication and liveness.
+    #[inline]
+    pub fn free_link(self, n: usize, number: u32) -> Option<usize> {
+        match self.policy {
+            Policy::FreeList | Policy::WorkerFreeList(_) => {
+                Some(self.state(n, number)? + (self.stride - 1))
+            }
+            _ => None,
+        }
     }
 
     #[inline]

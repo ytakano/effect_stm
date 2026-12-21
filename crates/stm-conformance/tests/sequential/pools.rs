@@ -8,7 +8,7 @@ fn one<B: Backend>() {
         let mut cx = pools::Context::<Inspect<B>, 6, 6>::new();
         for seed in 1..=100 {
             let mut random = Samples(seed);
-            let db = pools::Stm::<Inspect<B>, 8>::with_pool::<1, 1, M>(1).unwrap();
+            let db = pools::Stm::<Inspect<B>, 8>::with_typed_pool::<1, pools::Node, M>(1).unwrap();
             let mut model = Stack::<1>::new(M::SCHEME);
             assert_eq!(Inspect::<B>::snapshot(), model.cells::<8>(1));
             let mut counts = [[0; 2]; 4];
@@ -63,7 +63,7 @@ fn four<B: Backend>() {
         let mut cx = pools::Context::<Inspect<B>, 18, 18>::new();
         for seed in 1..=100 {
             let mut random = Samples(seed);
-            let db = pools::Stm::<Inspect<B>, 20>::with_pool::<4, 1, M>(1).unwrap();
+            let db = pools::Stm::<Inspect<B>, 20>::with_typed_pool::<4, pools::Node, M>(1).unwrap();
             let mut model = Stack::<4>::new(M::SCHEME);
             assert_eq!(Inspect::<B>::snapshot(), model.cells::<20>(1));
             let mut remaining = [1000, 1000];
@@ -136,7 +136,8 @@ fn mixed<B: Backend>() {
         for seed in 1..=100 {
             let mut random = Samples(seed);
             for i in 0..1000 {
-                let db = layout::Stm::<Inspect<B>, 18>::with_pool::<2, 2, M>(3).unwrap();
+                let db = layout::Stm::<Inspect<B>, 18>::with_typed_pool::<2, layout::Node, M>(3)
+                    .unwrap();
                 let worker = random.next() as usize;
                 let x = match i % 5 {
                     0 => u32::MAX,

@@ -33,35 +33,37 @@ use stm_spi::{Attempt, SegmentedBackend, SegmentedStore};
 stm::stm_module! {
     #[worker_lists(2)]
     pub mod stack {
-        pub transaction push(p: SegmentedPool<33,1,1>, x: u32) -> u32 {
+        pub struct Node { value: u32, next: Ref<Node> }
+
+        pub transaction push(p: SegmentedPool<33, 1, Node>, x: u32) -> u32 {
             let a = alloc(p);
             write(p[a].value,x);
-            write(p[a].link[0], read(p.root));
+            write(p[a].next, read(p.root));
             write(p.root,a);
             read(p[a].value)
         }
 
-        pub transaction pop(p: SegmentedPool<33,1,1>, cancel: bool) -> u32 {
+        pub transaction pop(p: SegmentedPool<33, 1, Node>, cancel: bool) -> u32 {
             let a = read(p.root);
             let old = read(p[a].value);
-            write(p.root,read(p[a].link[0]));
+            write(p.root,read(p[a].next));
             free(p,a);
             if cancel { abort(7); }
             old
         }
 
-        pub transaction two(p: SegmentedPool<33,1,1>) -> u32 {
+        pub transaction two(p: SegmentedPool<33, 1, Node>) -> u32 {
             let a = alloc(p);
             let b = alloc(p);
             abort(8);
         }
 
-        pub transaction peek(p: SegmentedPool<33,1,1>) -> u32 {
+        pub transaction peek(p: SegmentedPool<33, 1, Node>) -> u32 {
             let a = read(p.root);
             read(p[a].value)
         }
 
-        pub transaction bump(p: SegmentedPool<33,1,1>) -> u32 {
+        pub transaction bump(p: SegmentedPool<33, 1, Node>) -> u32 {
             let a = read(p.root);
             let x = read(p[a].value) + 1;
             write(p[a].value,x);
@@ -72,7 +74,7 @@ stm::stm_module! {
 
 const N: usize = 15;
 const MAX: usize = N + 2 * 5;
-type Db<B, M> = PoolStore<B, N, 33, 1, 1, u32, M>;
+type Db<B, M> = PoolStore<B, N, 33, 1, stack::Node, M>;
 type Context<B> = stack::Context<B, 32, 32>;
 type Manager<B> = SizedManager<B, 32, 32>;
 

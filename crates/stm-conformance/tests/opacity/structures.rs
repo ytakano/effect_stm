@@ -94,11 +94,11 @@ impl Scenario<18> for Structure {
         let (kind, _, requests) = self.2.inputs();
         let policy = Policy::max_attempts(1).unwrap();
         macro_rules! run {
-            ($len:literal, $links:literal, $call:ident) => {
+            ($len:literal, $call:ident) => {
                 for_managers!($len, |M| {
                     if M::SCHEME == self.1 {
                         let db = from_snapshot(self.initial(), || {
-                            Stm::<Fixture<B>, 18>::with_pool::<$len, $links, M>(0).unwrap()
+                            Stm::<Fixture<B>, 18>::with_typed_pool::<$len, _, M>(0).unwrap()
                         });
                         let reports = drive(&|id| {
                             let mut cx = Context::<_, 18, 18>::new();
@@ -110,9 +110,9 @@ impl Scenario<18> for Structure {
             };
         }
         if kind == Kind::Tree {
-            run!(3, 2, run_tree);
+            run!(3, run_tree);
         } else {
-            run!(4, 1, run_chain);
+            run!(4, run_chain);
         }
         unreachable!("unknown manager")
     }

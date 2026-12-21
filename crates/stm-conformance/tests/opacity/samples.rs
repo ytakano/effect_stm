@@ -78,9 +78,9 @@ impl Bound for PushTake {
         // A push can encounter an occupied preferred partition. The
         // longest path also reads and links a non-null previous root.
         let allocate = match self.0 {
-            Scheme::List => 15,
-            Scheme::Workers(_) => 16,
-            Scheme::Bitmap | Scheme::Hierarchy => 14,
+            Scheme::List => 14,
+            Scheme::Workers(_) => 15,
+            Scheme::Bitmap | Scheme::Hierarchy => 13,
         };
         allocate + 9 + 2 + 10 + 4 + 2
     }

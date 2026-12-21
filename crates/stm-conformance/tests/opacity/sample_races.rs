@@ -7,8 +7,8 @@ use crate::fixture;
 use crate::pool_oracle::{Scheme, Strategy, for_managers};
 use crate::sample_oracle::{Pair, Record, Request, Slot, Stack, sample_words};
 use stm_workloads::samples::{
-    Context, Packet, Sample, Stm, assign, fetch, inspect, publish, push_packet, recycle,
-    revise_packet, start, take_packet,
+    Context, Packet, PacketNode, Sample, SampleNode, Stm, assign, fetch, inspect, publish,
+    push_packet, recycle, revise_packet, start, take_packet,
 };
 #[cfg(not(feature = "model"))]
 #[path = "../support/fixture.rs"]
@@ -149,7 +149,7 @@ impl Race<9> for Samples {
         let seed = Policy::max_attempts(1).unwrap();
         let split = matches!(action, Fields | Renew | WriteAbort);
         let Some(scheme) = manager else {
-            let db = Stm::<B, 9>::with_typed_arena::<2, 1, Sample>(0).unwrap();
+            let db = Stm::<B, 9>::with_typed_arena::<2, Sample>(0).unwrap();
             let a = || db.typed_arena().unwrap();
             let put = |x, stop| assign::bind(&db, a(), 0, sample(x), split, stop).unwrap();
             assert_eq!(
@@ -171,7 +171,7 @@ impl Race<9> for Samples {
         };
         for_managers!(1, |M| {
             if scheme == M::SCHEME {
-                let db = Stm::<B, 9>::with_typed_pool::<1, 2, Sample, M>(0).unwrap();
+                let db = Stm::<B, 9>::with_typed_pool::<1, SampleNode, M>(0).unwrap();
                 let pool = |id| db.pool_for_worker(id).unwrap();
                 let add = |x| start::bind(&db, pool(0), sample(x)).unwrap();
                 if action != Empty {
@@ -287,12 +287,12 @@ pub(crate) struct Revise;
 
 pub(crate) const PACKETS: &[Case<Revise>] = &[Case("samples-packet-revise", Revise)];
 
-impl Race<21> for Revise {
+impl Race<19> for Revise {
     fn execute<B: Backend>(
         self,
-        drive: impl FnOnce(Calls<'_, B, 21>) -> Reports,
-    ) -> (Reports, [u32; 21]) {
-        let db = Stm::<B, 21>::with_typed_arena::<2, 2, Packet>(0).unwrap();
+        drive: impl FnOnce(Calls<'_, B, 19>) -> Reports,
+    ) -> (Reports, [u32; 19]) {
+        let db = Stm::<B, 19>::with_typed_arena::<2, PacketNode>(0).unwrap();
         let reports = drive(&|id, cx, p| {
             let values = records().map(packet);
             let call =
@@ -307,16 +307,16 @@ impl Race<21> for Revise {
         self,
         order: [usize; 2],
         complete: [bool; 2],
-    ) -> ([Result<u32, Error>; 2], [u32; 21]) {
+    ) -> ([Result<u32, Error>; 2], [u32; 19]) {
         let mut expected = [Ok(0); 2];
-        let mut cells = [0; 21];
+        let mut cells = [0; 19];
         let mut last = 0;
         for id in order.into_iter().filter(|&i| complete[i]) {
             expected[id] = Ok(last);
             last = id as u32 + 1;
             cells[0] = 1;
             cells[1..9].copy_from_slice(&records()[id + 1].words());
-            cells[10] = 1;
+            cells[9] = 1;
         }
         (expected, cells)
     }
@@ -325,20 +325,20 @@ impl Race<21> for Revise {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PushTake(pub Scheme);
 
-impl Race<26> for PushTake {
+impl Race<24> for PushTake {
     fn execute<B: Backend>(
         self,
-        drive: impl FnOnce(Calls<'_, B, 26>) -> Reports,
-    ) -> (Reports, [u32; 26]) {
+        drive: impl FnOnce(Calls<'_, B, 24>) -> Reports,
+    ) -> (Reports, [u32; 24]) {
         for_managers!(2, |M| {
             if M::SCHEME == self.0 {
-                let db = Stm::<B, 26>::with_typed_pool::<2, 2, Packet, M>(0).unwrap();
+                let db = Stm::<B, 24>::with_typed_pool::<2, PacketNode, M>(0).unwrap();
                 let values = records().map(packet);
                 let push = |x| push_packet::bind(&db, db.pool_for_worker(0).unwrap(), x).unwrap();
                 let seed = Policy::max_attempts(1).unwrap();
                 assert_eq!(
                     push(values[1])
-                        .run(&mut Context::<_, 26, 26>::new(), seed)
+                        .run(&mut Context::<_, 24, 24>::new(), seed)
                         .result,
                     Ok(values[0])
                 );
@@ -362,7 +362,7 @@ impl Race<26> for PushTake {
         self,
         order: [usize; 2],
         complete: [bool; 2],
-    ) -> ([Result<u32, Error>; 2], [u32; 26]) {
+    ) -> ([Result<u32, Error>; 2], [u32; 24]) {
         let mut model = Stack::new(self.0);
         // The public constructor initializes the spare cell to zero.
         model.sentinel = None;
@@ -416,7 +416,7 @@ impl Race<9> for Adjustment {
         // The test module has its own generated Context type.
         let Some(scheme) = self.0 else {
             let db = from_snapshot(self.initial(), || {
-                Stm::<Fixture<B>, 9>::with_typed_arena::<2, 1, Sample>(0).unwrap()
+                Stm::<Fixture<B>, 9>::with_typed_arena::<2, Sample>(0).unwrap()
             });
             let reports = drive(&|id, _, p| {
                 let call =
@@ -428,7 +428,7 @@ impl Race<9> for Adjustment {
         for_managers!(1, |M| {
             if scheme == M::SCHEME {
                 let db = from_snapshot(self.initial(), || {
-                    Stm::<Fixture<B>, 9>::with_typed_pool::<1, 2, Sample, M>(0).unwrap()
+                    Stm::<Fixture<B>, 9>::with_typed_pool::<1, Sample, M>(0).unwrap()
                 });
                 let reports = drive(&|id, _, p| {
                     let call =

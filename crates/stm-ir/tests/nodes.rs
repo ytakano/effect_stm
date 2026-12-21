@@ -8,8 +8,8 @@ use stm_ir::{
     Values, VerificationError, VerifiedProgram,
 };
 
-const A: Argument = TypedArena(2, 1, 0);
-const P: Argument = TypedPool(2, 1, 0);
+const A: Argument = TypedArena(2, 0);
+const P: Argument = TypedPool(2, 0);
 const ALLOC: Instruction = Let(0, Alloc(0));
 const POLICY: PoolPolicy = PoolPolicy::FreeList;
 const NODE: Instruction = Let(0, Node(0, Constant(0)));
@@ -48,7 +48,7 @@ fn values() -> Values {
 
 fn verify(instructions: Vec<Instruction>) -> Result<VerifiedProgram, VerificationError> {
     Program {
-        arguments: vec![A, Arena(2, 1), Array(2), Cell],
+        arguments: vec![A, Arena(2), Array(2), Cell],
         instructions,
     }
     .verify_values(POLICY, Type::U32, values())
@@ -62,26 +62,22 @@ fn reject(instructions: Vec<Instruction>, pc: usize, reason: Error) {
 #[test]
 fn g01_typed_region_shape_and_reservation_checked_without_any_access() {
     for arguments in [
-        vec![TypedArena(0, 1, 0)],
-        vec![TypedArena(1, 0, 0)],
-        vec![TypedArena(1, 3, 0)],
-        vec![TypedArena(1, 1, 3)],
-        vec![TypedArena(1, 1, usize::MAX)],
+        vec![TypedArena(0, 0)],
+        vec![TypedArena(1, 3)],
+        vec![TypedArena(1, usize::MAX)],
         vec![A, A],
-        vec![A, TypedArena(2, 1, 1)],
-        vec![A, Pool(2, 1)],
-        vec![Pool(2, 1), A],
-        vec![TypedPool(0, 1, 0)],
-        vec![TypedPool(0x8000_0000, 1, 0)],
-        vec![TypedPool(2, 0, 0)],
-        vec![TypedPool(2, 3, 0)],
-        vec![TypedPool(2, 1, 3)],
-        vec![TypedPool(2, 1, usize::MAX)],
+        vec![A, TypedArena(2, 1)],
+        vec![A, Pool(2)],
+        vec![Pool(2), A],
+        vec![TypedPool(0, 0)],
+        vec![TypedPool(0x8000_0000, 0)],
+        vec![TypedPool(2, 3)],
+        vec![TypedPool(2, usize::MAX)],
         vec![A, P],
         vec![P, A],
         vec![P, P],
-        vec![P, Pool(2, 1)],
-        vec![Pool(2, 1), P],
+        vec![P, Pool(2)],
+        vec![Pool(2), P],
     ] {
         let e = Program {
             arguments,
@@ -109,7 +105,7 @@ fn g01_typed_region_shape_and_reservation_checked_without_any_access() {
 
 fn pool(code: Vec<Instruction>, policy: PoolPolicy) -> Result<VerifiedProgram, VerificationError> {
     Program {
-        arguments: vec![P, Arena(2, 1)],
+        arguments: vec![P, Arena(2)],
         instructions: code,
     }
     .verify_values(policy, Type::U32, values())
@@ -206,8 +202,8 @@ fn g01_typed_pool_checks_membership_and_keeps_management_steps_private() {
             .reason,
         Error::InvalidArgument
     );
-    let layout = TypedPool(0x7fff_ffff, 2, 0).pool_layout(&values()).unwrap();
-    assert_eq!(layout.management, 2 + 5 * 0x7fff_ffffu64);
+    let layout = TypedPool(0x7fff_ffff, 0).pool_layout(&values()).unwrap();
+    assert_eq!(layout.management, 2 + 3 * 0x7fff_ffffu64);
 }
 
 #[test]
@@ -237,9 +233,9 @@ fn typed_pool_rechecks_the_original_reference_after_reuse() {
         p.pool_operation(4).unwrap().steps,
         [check, ReadLiveState, RequireLive, WriteValue(0)]
     );
-    assert_eq!(p.expanded_len(), 12 + 4 + 8 + 12 + 4 + 1);
-    assert_eq!(p.effects().read_bound(), 10);
-    assert_eq!(p.effects().write_bound(), 11);
+    assert_eq!(p.expanded_len(), 11 + 4 + 8 + 11 + 4 + 1);
+    assert_eq!(p.effects().read_bound(), 9);
+    assert_eq!(p.effects().write_bound(), 9);
     assert_eq!(p.registers().len(), 13);
 }
 
@@ -247,10 +243,10 @@ fn typed_pool_rechecks_the_original_reference_after_reuse() {
 fn typed_pool_streaming_and_final_limits_count_all_private_steps() {
     let v = values();
     for (policy, alloc_len, alloc_regs) in [
-        (PoolPolicy::FreeList, 12, 4),
-        (PoolPolicy::Bitmap, 11, 6),
-        (PoolPolicy::HierarchicalBitmap, 11, 4),
-        (PoolPolicy::WorkerFreeList(2), 14, 6),
+        (PoolPolicy::FreeList, 11, 4),
+        (PoolPolicy::Bitmap, 10, 6),
+        (PoolPolicy::HierarchicalBitmap, 10, 4),
+        (PoolPolicy::WorkerFreeList(2), 13, 6),
     ] {
         for limit in [63, 64, 65, 255, 256, 257] {
             let mut code = vec![ALLOC, FIELD];
@@ -332,11 +328,7 @@ fn g01_addresses_and_references_cannot_be_forged_or_reinterpreted() {
             Error::TypeMismatch,
         );
     }
-    for slot in [
-        Root(0),
-        Field(0, Register(0), Some(0)),
-        Resolve(2, Constant(1)),
-    ] {
+    for slot in [Root(0), Resolve(2, Constant(1))] {
         reject(vec![NODE, Let(1, slot), READ, DONE], 2, Error::TypeMismatch);
         reject(
             vec![NODE, Let(1, slot), WRITE, DONE],
@@ -862,6 +854,140 @@ fn encoded_access_limits_count_all_private_words_and_checks() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn forged_reference_shapes_selectors_and_records_fail_closed() {
+    let defs = |target| Values {
+        definitions: vec![StructDef {
+            name: "Node".into(),
+            fields: vec![
+                ("key".into(), Type::U32),
+                ("next".into(), Type::NodeRef(target)),
+            ],
+        }]
+        .into(),
+        ..Values::default()
+    };
+    let verify = |instructions, values| {
+        Program {
+            arguments: vec![P, Arena(2)],
+            instructions,
+        }
+        .verify_values(POLICY, Type::U32, values)
+    };
+    for target in [1, usize::MAX] {
+        assert_eq!(
+            verify(vec![DONE], defs(target)).unwrap_err().reason,
+            Error::InvalidType
+        );
+    }
+    for expression in [
+        Field(0, Register(0), Some(0)),
+        Field(0, Register(0), Some(257)),
+        Field(0, Register(0), Some(u32::MAX)),
+        NodeValue(0, Register(0), Some(1)),
+    ] {
+        assert_eq!(
+            verify(vec![ALLOC, Let(1, expression), DONE], defs(0))
+                .unwrap_err()
+                .reason,
+            Error::InvalidArgument
+        );
+    }
+    for next in [Constant(0), Register(1), Register(2), Record(0)] {
+        let mut values = defs(0);
+        values.records.push(Group {
+            pc: 3,
+            id: 0,
+            fields: vec![(0, Constant(1)), (1, next)].into(),
+        });
+        let result = verify(
+            vec![
+                ALLOC,
+                Let(1, Null(1)),
+                Let(2, NodeValue(0, Register(0), None)),
+                WriteNode {
+                    slot: 2,
+                    value: Record(0),
+                },
+                DONE,
+            ],
+            values,
+        );
+        assert_eq!(result.unwrap_err().reason, Error::TypeMismatch);
+    }
+    assert_eq!(
+        verify(vec![ALLOC, WHOLE, READ, Return(Register(3))], defs(0))
+            .unwrap_err()
+            .reason,
+        Error::TypeMismatch
+    );
+    for result in [Type::Ref(1), Type::NodeRef(0), Type::Struct(0)] {
+        assert!(
+            Program {
+                arguments: vec![P, Arena(2)],
+                instructions: vec![Retry]
+            }
+            .verify_values(POLICY, result, defs(0))
+            .is_err()
+        );
+        assert!(
+            Program {
+                arguments: vec![P, Arena(2), Typed(result)],
+                instructions: vec![DONE]
+            }
+            .verify_values(POLICY, Type::U32, defs(0))
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn whole_record_expansion_bills_every_liveness_read_at_the_register_limit() {
+    let values = Values {
+        definitions: vec![StructDef {
+            name: "Node".into(),
+            fields: (0..16)
+                .map(|i| (format!("branch{i}"), Type::NodeRef(0)))
+                .collect(),
+        }]
+        .into(),
+        ..Values::default()
+    };
+    for pad in [28, 29, 30] {
+        let mut instructions = (0..pad)
+            .map(|i| Let(i, Copy(Constant(0))))
+            .collect::<Vec<_>>();
+        instructions.extend([
+            Let(pad, Null(0)),
+            Let(pad + 1, NodeValue(0, Register(pad), None)),
+            ReadNode {
+                slot: pad + 1,
+                dst: pad + 2,
+            },
+            DONE,
+        ]);
+        let mut stream = ExpansionLimits::default();
+        let charged = instructions
+            .iter()
+            .try_for_each(|&op| stream.charge_values(&[P], POLICY, op, &values));
+        let p = Program {
+            arguments: vec![P],
+            instructions,
+        }
+        .verify_values(POLICY, Type::U32, values.clone());
+        if pad <= 29 {
+            charged.unwrap();
+            let p = p.unwrap();
+            assert_eq!(p.registers().len(), pad + 35);
+            assert_eq!(p.expanded_len(), pad + 70);
+            assert_eq!(p.effects().read_bound(), 33);
+        } else {
+            assert_eq!(charged, Err(Error::TooManyRegisters));
+            assert_eq!(p.unwrap_err().reason, Error::TooManyRegisters);
         }
     }
 }

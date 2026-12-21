@@ -262,17 +262,17 @@ fn public_call_compiles_but_internal_state_and_live_borrows_are_protected() {
         pub transaction u32() -> u32 {{ 3 }}
         fn pick(a:Array<2>, i:u32) -> u32 {{ read(a[i]) }}
         pub transaction lookup(a:Array<2>, i:u32) -> u32 {{ pick(a,i) }}
-        pub transaction arena_value(a:Arena<2,1>) -> u32 {{
+        pub transaction arena_value(a:Arena<2>) -> u32 {{
             let p = node(a,0);
             write(a.root,p);
             check(same_ref(read(a.root),p));
-            read(a[p].value)
+            read(a[p])
         }}
-        pub transaction pool_node(p:Pool<1,1>) -> u32 {{
+        pub transaction pool_node(p:Pool<1>) -> u32 {{
             let q=alloc(p);
             write(p.tail,q);
-            write(p[q].value,5);
-            let n=read(p[q].value);
+            write(p[q],5);
+            let n=read(p[q]);
             write(p.tail,null(p));
             free(p,q);
             n
@@ -322,17 +322,12 @@ fn main() {{}}
         ),
         (
             "pool_length",
-            "let db=root::Stm::<B,12>::with_pool::<2,1,::renamed::FreeList>(0)?; let _=root::pool_node::bind(&db,db.pool_for_worker(0)?);",
-            Some(("E0308", "expected `1`, found `2`")),
-        ),
-        (
-            "pool_shape",
-            "let db=root::Stm::<B,12>::with_pool::<1,2,::renamed::FreeList>(0)?; let _=root::pool_node::bind(&db,db.pool_for_worker(0)?);",
+            "let db=root::Stm::<B,12>::with_pool::<2,::renamed::FreeList>(0)?; let _=root::pool_node::bind(&db,db.pool_for_worker(0)?);",
             Some(("E0308", "expected `1`, found `2`")),
         ),
         (
             "pool_policy",
-            "struct Other; let _=root::Stm::<B,12>::with_pool::<1,1,Other>(0);",
+            "struct Other; let _=root::Stm::<B,12>::with_pool::<1,Other>(0);",
             Some(("E0277", "PoolPolicy")),
         ),
         (
@@ -342,32 +337,26 @@ fn main() {{}}
         ),
     ] {
         let source = format!(
-            "{nested}\nfn attempt<B: ::renamed::Backend>()->::core::result::Result<(),::renamed::Error>{{ let db=root::Stm::<B,12>::with_pool::<1,1,::renamed::FreeList>(0)?; {body} ::core::result::Result::Ok(()) }}"
+            "{nested}\nfn attempt<B: ::renamed::Backend>()->::core::result::Result<(),::renamed::Error>{{ let db=root::Stm::<B,12>::with_pool::<1,::renamed::FreeList>(0)?; {body} ::core::result::Result::Ok(()) }}"
         );
         package.check_source(name, &source, expected);
     }
     for (name, body, code, reason) in [
         (
-            "arena_shape",
-            "let _=root::arena_value::bind(db, db.arena::<2,2>(0)?);",
-            "E0308",
-            "expected `1`, found `2`",
-        ),
-        (
             "arena_length",
-            "let _=root::arena_value::bind(db, db.arena::<1,1>(0)?);",
+            "let _=root::arena_value::bind(db, db.arena::<1>(0)?);",
             "E0308",
             "expected `2`, found `1`",
         ),
         (
             "arena_base",
-            "let _=db.arena::<1,1>(0)?.slot;",
+            "let _=db.arena::<1>(0)?.slot;",
             "E0616",
             "`slot`",
         ),
         (
             "arena_owner",
-            "let _=db.arena::<1,1>(0)?.owner;",
+            "let _=db.arena::<1>(0)?.owner;",
             "E0616",
             "`owner`",
         ),
@@ -423,42 +412,42 @@ fn main() {}"#,
         ),
         (
             "pool_node_forbidden",
-            "f(a:Pool<3,1>)",
+            "f(a:Pool<3>)",
             "let p=node(a,0); 0",
             ":4:24:",
             "expected arena argument",
         ),
         (
             "pool_invalid_length",
-            "f(a:Pool<2147483648,1>)",
+            "f(a:Pool<2147483648>)",
             "0",
             ":3:34:",
             "expected pool length",
         ),
         (
             "pool_foreign_ref",
-            "f(a:Pool<3,1>,b:Pool<3,1>)",
+            "f(a:Pool<3>,b:Pool<3>)",
             "free(a,alloc(b)); 0",
             ":4:13:",
             "TypeMismatch",
         ),
         (
             "pool_internal",
-            "f(a:Pool<3,1>)",
+            "f(a:Pool<3>)",
             "read(a.head)",
             ":4:20:",
             "expected root or tail",
         ),
         (
             "pool_registers",
-            "f(a:Pool<3,1>)",
+            "f(a:Pool<3>)",
             "for i in 0..17 {let r=alloc(a);} 0",
             ":4:35:",
             "too many registers (limit 64) in iteration 17 for FreeList",
         ),
         (
             "pool_instructions",
-            "f(a:Pool<3,1>)",
+            "f(a:Pool<3>)",
             "let q=null(a); for i in 0..32 { free(a,q); } 0",
             ":4:45:",
             "too many instructions (limit 256) in iteration 32 for FreeList",
@@ -472,31 +461,31 @@ fn main() {}"#,
         ),
         (
             "arena_shape_invalid",
-            "f(a:Arena<3,3>)",
+            "f(a:Arena<3,bool>)",
             "0",
             ":3:37:",
-            "expected 1 or 2 links",
+            "expected u32 or a DSL struct",
         ),
         (
             "arena_foreign_ref",
-            "f(a:Arena<3,1>,b:Arena<3,1>)",
+            "f(a:Arena<3>,b:Arena<3>)",
             "write(a.root,null(b)); 0",
             ":4:13:",
             "TypeMismatch",
         ),
         (
             "arena_integer",
-            "f(a:Arena<3,1>)",
-            "read(a[0].value)",
+            "f(a:Arena<3>)",
+            "read(a[0])",
             ":4:19:",
             "TypeMismatch",
         ),
         (
             "arena_bad_link",
-            "f(a:Arena<3,1>)",
-            "read(a[node(a,0)].link[1])",
-            ":4:36:",
-            "link index outside arena shape",
+            "f(a:Arena<3>)",
+            "read(a[node(a,0)].next)",
+            ":4:30:",
+            "unexpected argument",
         ),
         (
             "loop_bound",
@@ -660,10 +649,10 @@ fn first_pool_limit_is_reported_during_lowering() {
         let source = format!(
             r#"::renamed::stm_module! {{
     pub mod bad {{
-        fn helper(p:Pool<32,1>) -> u32 {{
-            let q=alloc(p); let a=read(p[q].value); write(p.root,q); 0
+        fn helper(p:Pool<32>) -> u32 {{
+            let q=alloc(p); let a=read(p[q]); write(p.root,q); 0
         }}
-        pub transaction f(p:Pool<32,1>,x:Var) -> u32 {{
+        pub transaction f(p:Pool<32>,x:Var) -> u32 {{
             {body}
         }}
     }}
@@ -677,13 +666,13 @@ fn main() {{}}"#
         "pool_entry_plus_loop",
         r#"::renamed::stm_module! {
     pub mod bad {
-        fn helper(p:Pool<32,1>) -> u32 {
+        fn helper(p:Pool<32>) -> u32 {
             for i in 0..16 {
                 let x=alloc(p);
             }
             0
         }
-        pub transaction f(p:Pool<32,1>) -> u32 { helper(p) }
+        pub transaction f(p:Pool<32>) -> u32 { helper(p) }
     }
 }
 fn main() {}"#,
@@ -702,7 +691,7 @@ fn isolated_pool_policies_and_diagnostic_locations() {
     let source = r#"#![no_implicit_prelude]
 ::renamed::stm_module! {
     pub mod m {
-        pub transaction tx(p:Pool<33,1>) -> u32 {
+        pub transaction tx(p:Pool<33>) -> u32 {
             let q=alloc(p);
             free(p,q);
             1
@@ -710,7 +699,7 @@ fn isolated_pool_policies_and_diagnostic_locations() {
     }
 }
 fn run<B: ::renamed::Backend>() -> ::core::result::Result<(),::renamed::Error> {
-    let db=m::Stm::<B,128>::with_pool::<33,1,::renamed::POLICY>(0)?;
+    let db=m::Stm::<B,128>::with_pool::<33,::renamed::POLICY>(0)?;
     let call=m::tx::bind(&db,db.pool_for_worker(0)?)?;
     let policy=::renamed::Policy::max_attempts(1)?.with_instruction_budget(m::tx::K);
     call.run(&mut m::Context::<B,16,16>::new(),policy).result?;
@@ -719,7 +708,7 @@ fn run<B: ::renamed::Backend>() -> ::core::result::Result<(),::renamed::Error> {
 fn main() {}"#;
     let large = r#"::renamed::stm_module! {
     pub mod m {
-        pub transaction large(p:Pool<2147483647,1>) -> u32 {
+        pub transaction large(p:Pool<2147483647>) -> u32 {
             let q=alloc(p);
             0
         }
@@ -728,7 +717,7 @@ fn main() {}"#;
 fn main() {}"#;
     let unused = r#"::renamed::stm_module! {
     pub mod m {
-        fn unused(p:Pool<2147483647,1>) -> u32 {
+        fn unused(p:Pool<2147483647>) -> u32 {
             let q=alloc(p);
             0
         }
@@ -799,7 +788,7 @@ fn main() {}"#;
     ] {
         let fixture = unused
             .replace("pub mod m", &format!("#[worker_lists({count})] pub mod m"))
-            .replace("2147483647,1", "64,1");
+            .replace("2147483647", "64");
         package.check_source("worker_unused", &fixture, Some((location, message)));
     }
     // With multiple specializations there is no unqualified bound.
@@ -842,7 +831,7 @@ fn main() {
     use words::{Stm, Context, change31};
     type M = WorkerFreeList<3>;
     assert_eq!(change31::Bounds::<M>::PROGRAM_HASH, HASH);
-    let db = Stm::<GlobalLock,98>::with_pool::<31,1,M>(0).unwrap();
+    let db = Stm::<GlobalLock,98>::with_typed_pool::<31,words::Node,M>(0).unwrap();
     let mut cx = Context::<GlobalLock,32,16>::new();
     let mut change = |worker, insert| {
         let p = db.pool_for_worker(worker).unwrap();
@@ -1086,16 +1075,16 @@ fn main() {}"#;
         ),
         (
             "enum_ref_escape",
-            "Choice::Empty => { node(a, 0) }, Choice::Data { n } => { n },",
-            ":6:",
-            "invalid match result type",
+            "Choice::Empty => { null(a) }, Choice::Data { n } => { node(a,n) },",
+            ":5:",
+            "TypeMismatch",
         ),
     ] {
         let input = format!(
             r#"::renamed::stm_module! {{
     pub mod bad {{
         pub enum Choice {{ Empty, Data {{ n: u32 }} }}
-        pub transaction invalid(x: Choice, a: Arena<1,1>) -> u32 {{
+        pub transaction invalid(x: Choice, a: Arena<1>) -> u32 {{
             match x {{
                 {arms}
             }}

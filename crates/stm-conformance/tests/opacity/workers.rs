@@ -56,7 +56,8 @@ impl Scenario<18> for Split {
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 18]) {
         let db = from_snapshot(self.initial(), || {
-            pools::Stm::<Fixture<B>, 18>::with_pool::<4, 1, WorkerFreeList<4>>(0).unwrap()
+            pools::Stm::<Fixture<B>, 18>::with_typed_pool::<4, pools::Node, WorkerFreeList<4>>(0)
+                .unwrap()
         });
         let reports = drive(&|id| {
             let (worker, request) = self.requests()[id];

@@ -8,7 +8,7 @@ use stm_workloads::chains::{self, Context};
 
 fn interruptions<B: Backend>() {
     macro_rules! exercise {
-        ($kind:ident, $l:literal, $d:literal, $run:ident, $add:ident, $delete:ident) => {
+        ($kind:ident, $l:literal, $run:ident, $add:ident, $delete:ident) => {
             for_managers!($l, |M| {
                 let mut paths = [0; 2];
                 for &(kind, items, op) in CASES {
@@ -34,7 +34,7 @@ fn interruptions<B: Backend>() {
                         }
                     };
                     interrupt(before, after, Ok(1), k, &|policy| {
-                        let db = store::<B, M, $l, $d, _>(before);
+                        let db = store::<B, M, $l, _, _>(before);
                         let mut cx = Context::<_, 22, 22>::new();
                         let report = $run!(db, 0, op, cx, policy);
                         let writes = after_write::observed();
@@ -57,8 +57,8 @@ fn interruptions<B: Backend>() {
             });
         };
     }
-    exercise!(List, 4, 1, run_list, prepend, erase);
-    exercise!(Tree, 3, 2, run_tree, insert, remove);
+    exercise!(List, 4, run_list, prepend, erase);
+    exercise!(Tree, 3, run_tree, insert, remove);
 }
 
 #[test]
@@ -72,16 +72,16 @@ fn limits<B: Backend>() {
     let policy = Policy::max_attempts(3).unwrap();
     macro_rules! cut {
         (List, $m:ty, $($case:tt)*) => {
-            cut!(@run List, $m, 4, 1, run_list, $($case)*)
+            cut!(@run List, $m, 4, run_list, $($case)*)
         };
         (Tree, $m:ty, $($case:tt)*) => {
-            cut!(@run Tree, $m, 3, 2, run_tree, $($case)*)
+            cut!(@run Tree, $m, 3, run_tree, $($case)*)
         };
-        (@run $kind:ident, $m:ty, $l:literal, $d:literal, $run:ident, $items:expr,
+        (@run $kind:ident, $m:ty, $l:literal, $run:ident, $items:expr,
          $op:expr, ($r:literal, $w:literal), $error:ident, $writes:expr, $probe:expr) => {{
             let mut model = Model::seeded(Kind::$kind, <$m>::SCHEME, $items);
             let before = model.cells();
-            let db = store::<B, $m, $l, $d, _>(before);
+            let db = store::<B, $m, $l, _, _>(before);
             let mut small = Context::<_, $r, $w>::new();
             after_write::arm(None);
             let failed = $run!(db, 0, $op, small, policy);

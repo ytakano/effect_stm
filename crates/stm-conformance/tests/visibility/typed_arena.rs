@@ -10,8 +10,8 @@ pub mod core {}
         pub struct Reading { id: u32, value: u32 }
         pub struct Twin { id: u32, value: u32 }
         pub enum Tag { Stop }
-        pub transaction get(a: Arena<2, 1, Reading>) -> Reading {
-            read(a[node(a, 0)].value)
+        pub transaction get(a: Arena<2, Reading>) -> Reading {
+            read(a[node(a, 0)])
         }
     }
 }
@@ -19,8 +19,8 @@ pub mod core {}
     pub mod n {
         pub struct Reading { id: u32, value: u32 }
         pub struct NodeValue { marker: u32 }
-        pub transaction get(a: Arena<1, 1, NodeValue>) -> NodeValue {
-            read(a[node(a, 0)].value)
+        pub transaction get(a: Arena<1, NodeValue>) -> NodeValue {
+            read(a[node(a, 0)])
         }
     }
 }
@@ -34,7 +34,7 @@ fn reservations_are_sealed_and_handles_preserve_the_store_shape() {
         format!(
             r#"{MODULES}
 fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> {{
-    let db = m::Stm::<B,7>::with_typed_arena::<2,1,m::Reading>(0)?;
+    let db = m::Stm::<B,7>::with_typed_arena::<2,m::Reading>(0)?;
     let nodes = db.typed_arena()?;
     {body}
     ::core::result::Result::Ok(())
@@ -44,12 +44,12 @@ fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> 
     package.check_source(
         "public_arena",
         &source(
-            r#"let _: &m::Stm<B,7,::renamed::TypedArena<2,1,m::Reading>> = &db;
-    let _: &m::TArena<'_, B, 7, 2, 1, m::Reading> = &nodes;
+            r#"let _: &m::Stm<B,7,::renamed::TypedArena<2,m::Reading>> = &db;
+    let _: &m::TArena<'_, B, 7, 2, m::Reading> = &nodes;
     let call = m::get::bind(&db, nodes)?;
     let _: ::renamed::Report<m::Reading> = call.run(
         &mut m::Context::<B,2,0>::new(), ::renamed::Policy::max_attempts(1)?);
-    let other = n::Stm::<B,3>::with_typed_arena::<1,1,n::NodeValue>(0)?;
+    let other = n::Stm::<B,3>::with_typed_arena::<1,n::NodeValue>(0)?;
     let _ = n::get::bind(&other, other.typed_arena()?)?;"#,
         ),
         None,
@@ -61,13 +61,12 @@ fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> 
         ("enum_node", "m::Tag"),
         ("raw_node", "::core::primitive::u32"),
     ] {
-        let body = format!("let _ = m::Stm::<B,7>::with_typed_arena::<2,1,{ty}>(0)?;");
+        let body = format!("let _ = m::Stm::<B,7>::with_typed_arena::<2,{ty}>(0)?;");
         package.check_source(case, &source(&body), Some(("E0277", "NodeValue")));
     }
     for (case, shape) in [
-        ("different_len", "1,1,m::Reading"),
-        ("different_links", "1,2,m::Reading"),
-        ("different_type", "2,1,m::Twin"),
+        ("different_len", "1,m::Reading"),
+        ("different_type", "2,m::Twin"),
     ] {
         let body = format!(
             "let other = m::Stm::<B,7>::with_typed_arena::<{shape}>(0)?;
@@ -84,7 +83,7 @@ fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> 
         ("edit_node_base", "let _ = nodes.slot;", ("E0616", "slot")),
         (
             "double_arena",
-            "let _ = db.with_typed_arena::<2,1,m::Reading>(0);",
+            "let _ = db.with_typed_arena::<2,m::Reading>(0);",
             ("E0599", "with_typed_arena"),
         ),
         (
@@ -99,7 +98,7 @@ fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> 
         ),
         (
             "untyped_handle",
-            "let _ = m::get::bind(&db, db.arena::<2,1>(0).unwrap());",
+            "let _ = m::get::bind(&db, db.arena::<2>(0).unwrap());",
             ("E0308", "expected"),
         ),
         (
@@ -117,6 +116,7 @@ fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> 
             "{MODULES}
 impl m::NodeValue for Fake {{
     const CELLS: ::core::primitive::usize = 1;
+    fn valid(_: &[::core::primitive::u32], _: ::core::primitive::u32) -> ::core::primitive::bool {{ true }}
 }}"
         ),
         Some(("E0277", "Sealed")),
@@ -146,21 +146,19 @@ fn typed_read_limits_include_address_and_each_component() {
         ),
         ("node_word", 3, 193, Some((":9:", "too many instructions"))),
     ] {
-        let prefix: String = (0..19)
-            .map(|i| format!("let v{i}=read(a[p].value);"))
-            .collect();
+        let prefix: String = (0..19).map(|i| format!("let v{i}=read(a[p]);")).collect();
         let padding: String = (0..pads).map(|i| format!("let b{i}=false;")).collect();
         let changes = "write(dst, 1);".repeat(writes);
         let input = format!(
             r#"::renamed::stm_module! {{
     pub mod m {{
         pub struct Reading {{ id: u32, value: u32 }}
-        pub transaction get(a: Arena<2, 1, Reading>, dst: Var) -> Reading {{
+        pub transaction get(a: Arena<2, Reading>, dst: Var) -> Reading {{
             let p = node(a, 0);
             {prefix}
             {padding}
             {changes}
-            read(a[p].value)
+            read(a[p])
         }}
     }}
 }}"#
@@ -174,7 +172,7 @@ fn typed_read_limits_include_address_and_each_component() {
             assert_eq!(p.longest_path(), p.expanded_len());
             assert_eq!(
                 (p.effects().read_bound(), p.effects().write_bound()),
-                (7, 1)
+                (5, 1)
             );
         }
         package.check_source(case, &(input + "\nfn main() {}"), error);
@@ -187,43 +185,43 @@ fn typed_location_diagnostics_point_to_the_original_declaration_or_operation() {
     for (case, extra, body, location, reason) in [
         (
             "two_typed_regions",
-            "b:Arena<2,1,Reading>",
+            "b:Arena<2,Reading>",
             "0",
             ":5:",
             "only one reserved region",
         ),
         (
             "arena_and_pool",
-            "b:Pool<2,1>",
+            "b:Pool<2>",
             "0",
             ":5:",
             "only one reserved region",
         ),
         (
             "wrong_owner_ref",
-            "b:Arena<2,1>",
-            "read(a[node(b,0)].value.id)",
+            "b:Arena<2>",
+            "read(a[node(b,0)].id)",
             ":7:",
             "TypeMismatch",
         ),
         (
             "unknown_member",
             "",
-            "read(a[p].value.missing)",
+            "read(a[p].missing)",
             ":7:",
-            "unknown node value field",
+            "unknown node field",
         ),
         (
             "record_retag",
             "t:Twin",
-            "write(a[p].value,t); 0",
+            "write(a[p],t); 0",
             ":7:",
             "TypeMismatch",
         ),
         (
             "shared_address",
             "",
-            "check(same_slot(a[p].value.id,a[p].value.value)); 0",
+            "check(same_slot(a[p].id,a[p].value)); 0",
             ":7:",
             "TypeMismatch",
         ),
@@ -233,7 +231,7 @@ fn typed_location_diagnostics_point_to_the_original_declaration_or_operation() {
     pub mod m {{
         pub struct Reading {{ id: u32, value: u32 }}
         pub struct Twin {{ id: u32, value: u32 }}
-        pub transaction test(a:Arena<2,1,Reading>, {extra}) -> u32 {{
+        pub transaction test(a:Arena<2,Reading>, {extra}) -> u32 {{
             let p = node(a, 0);
             {body}
         }}

@@ -31,8 +31,12 @@ fn lists<B: Backend>() {
                 order.swap(j, other);
             }
             order.truncate(n);
-            let db = nodes::Stm::<Inspect<B>, _>::new(layout(&values, &order));
-            let arena = || db.arena(0).unwrap();
+            let db = nodes::Stm::<Inspect<B>, _>::with_typed_arena_initial::<32, nodes::ListNode>(
+                0,
+                layout(&values, &order),
+            )
+            .unwrap();
+            let arena = || db.typed_arena().unwrap();
             let mut verify = |report, expected, order: &[usize], kind: usize| {
                 assert_eq!(
                     report,
@@ -113,7 +117,7 @@ fn trees<B: Backend>() {
             let mut cells = [1; 10];
             let values: [u32; 3] = std::array::from_fn(|_| random.next());
             let links: [[u32; 2]; 3] =
-                std::array::from_fn(|_| [random.next() % 5, random.next() % 5]);
+                std::array::from_fn(|_| [random.next() % 4, random.next() % 4]);
             for (j, node) in cells[1..].as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 node[0] = values[j];
                 node[1..].copy_from_slice(&links[j]);
@@ -125,8 +129,11 @@ fn trees<B: Backend>() {
                 .and_then(|pair| pair[side as usize].checked_sub(1))
                 .and_then(|child| values.get(child as usize).copied())
                 .ok_or(Error::OutOfBounds);
-            let db = nodes::Stm::<Inspect<B>, _>::new(cells);
-            let report = nodes::child::bind(&db, db.arena(0).unwrap(), index, side)
+            let db = nodes::Stm::<Inspect<B>, _>::with_typed_arena_initial::<3, nodes::TreeNode>(
+                0, cells,
+            )
+            .unwrap();
+            let report = nodes::child::bind(&db, db.typed_arena().unwrap(), index, side)
                 .unwrap()
                 .run(&mut cx, policy);
             assert_eq!(report, single(expected), "{} seed={seed} i={i}", B::ID);
@@ -156,12 +163,14 @@ fn edit<B: Backend>() {
     for seed in 1..=100 {
         let mut random = Samples(seed);
         let mut cells = [0, 11, 0, 0, 22, 0, 0, 33, 0, 0];
-        let db = nodes::Stm::<Inspect<B>, _>::new(cells);
+        let db =
+            nodes::Stm::<Inspect<B>, _>::with_typed_arena_initial::<3, nodes::TreeNode>(0, cells)
+                .unwrap();
         for i in 0..1000 {
             let index = random.next() % 3;
             let link = 3 * (index as usize + 1);
             // Refresh source values to prevent propagation from making all
-            // nodes indistinguishable. Otherwise alias the right link.
+            // nodes indistinguishable. Otherwise update the right link.
             let (alias, code) = if i % 4 == 0 {
                 (link - 2, random.next())
             } else {
@@ -184,8 +193,8 @@ fn edit<B: Backend>() {
             }
             let report = nodes::edit::bind(
                 &db,
-                db.arena(0).unwrap(),
-                db.tvar(alias).unwrap(),
+                db.typed_arena().unwrap(),
+                if alias == link { 2 } else { 0 },
                 index,
                 code,
             )
@@ -204,7 +213,7 @@ fn edit<B: Backend>() {
 }
 
 #[test]
-fn c09_overlapping_link_and_scalar() {
+fn c09_named_link_and_scalar_updates() {
     edit::<GlobalLock>();
     edit::<Tl2>();
     edit::<Norec>();

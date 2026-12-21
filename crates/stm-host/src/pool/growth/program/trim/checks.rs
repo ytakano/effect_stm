@@ -1,5 +1,6 @@
 //! Tests run on the real table, with probes only at management boundaries.
 use super::*;
+use crate::pool::growth::tests::Words;
 use std::sync::Arc;
 use stm::{Bitmap, HierarchicalBitmap, Indexed, WorkerFreeList};
 use stm_backends::{
@@ -53,7 +54,7 @@ fn edit(db: &impl SegmentedStore<Backend = Tl2>, writes: &[(usize, u32)]) {
     tx.commit().unwrap();
 }
 
-type Sample<B, M> = PoolStore<B, 16, 2, 17, 1, u32, M>;
+type Sample<B, M> = PoolStore<B, 16, 2, 17, Words<2>, M>;
 
 fn boundaries<B: SegmentedBackend, M: SegmentedPolicy>(events: usize) {
     let budget = Sample::<B, M>::budget_for(2).unwrap();
@@ -149,7 +150,7 @@ fn failures_at_every_trim_boundary_preserve_the_original_store() {
     check::<Multiverse>();
 }
 
-type Db = PoolStore<Tl2, 14, 2, 2, 1>;
+type Db = PoolStore<Tl2, 14, 2, 2, Words<2>>;
 
 #[test]
 fn bounds_reject_short_managers_and_limit_actual_work() {
@@ -163,7 +164,10 @@ fn bounds_reject_short_managers_and_limit_actual_work() {
         }
     );
     assert_eq!(Db::trim_bounds(3), None);
-    assert_eq!(PoolStore::<Tl2, 14, 1, 134217728, 1>::trim_bounds(1), None);
+    assert_eq!(
+        PoolStore::<Tl2, 14, 1, 134217728, Words<2>>::trim_bounds(1),
+        None
+    );
     assert_eq!(Db::budget_for_state(0, 1, false), None);
     assert_eq!(Db::budget_for_state(2, 2, true), None);
     assert_eq!(Db::budget_for_state(3, 0, false), None);
@@ -188,7 +192,8 @@ fn bounds_reject_short_managers_and_limit_actual_work() {
     let mut limited = Db::trim_manager::<22, 7>(policy(202), 1).unwrap();
     let r = db.try_trim(&mut limited, Spare::None);
     assert_eq!((r.result, r.attempts, r.conflicts), (Err(Capacity), 1, 0));
-    let mut other = PoolStore::<Tl2, 14, 2, 1, 1>::trim_manager::<22, 7>(policy(202), 2).unwrap();
+    let mut other =
+        PoolStore::<Tl2, 14, 2, 1, Words<2>>::trim_manager::<22, 7>(policy(202), 2).unwrap();
     let r = db.try_trim(&mut other, Spare::None);
     assert_eq!((r.result, r.attempts, r.conflicts), (Err(Capacity), 0, 0));
     let mut cx =
@@ -284,7 +289,7 @@ fn retiring_blocks_management_but_neither_holds_the_table_nor_hides_retained_cel
 
 #[test]
 fn restores_the_partial_last_chunk_of_an_existing_history() {
-    type Large = PoolStore<Tl2, 14, 1, 33, 1>;
+    type Large = PoolStore<Tl2, 14, 1, 33, Words<2>>;
     let db = Large::try_new([0; 14], 1, Large::budget_for(1).unwrap()).unwrap();
     edit(&db, &[(14, 2), (107, 44), (110, 66)]);
     let before = values(&db, 113);
@@ -472,7 +477,7 @@ fn invalid_links_occupancy_summaries_and_headers_never_reach_commit() {
 
 #[test]
 fn invalid_descendants_do_not_exhaust_the_hierarchical_write_log() {
-    type Tree = PoolStore<Tl2, 14, 8, 1024, 1, u32, HierarchicalBitmap>;
+    type Tree = PoolStore<Tl2, 14, 8, 1024, Words<2>, HierarchicalBitmap>;
     const NEED: ManagementBounds = Tree::trim_bounds(8).unwrap();
     assert_eq!(
         (NEED.reads, NEED.writes, NEED.instructions),
@@ -589,7 +594,7 @@ fn bad_history_or_a_forgotten_borrow_stops_removal_and_maintenance() {
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn large_budget_math_keeps_both_words_without_allocating_the_store() {
-    type Wide = PoolStore<Tl2, 14, 500_000, 4096, 1>;
+    type Wide = PoolStore<Tl2, 14, 500_000, 4096, Words<2>>;
     let high = 490_000;
     let k = 480_000;
     let amount = Wide::budget_for_state(high, k, true).unwrap();
@@ -607,7 +612,7 @@ fn generation_mismatch_closes_both_commit_to_switch_windows() {
     use std::time::Duration;
 
     fn run<B: SegmentedBackend>() {
-        type Owner<B> = PoolStore<B, WORDS, 2, 2, 1>;
+        type Owner<B> = PoolStore<B, WORDS, 2, 2, Words<2>>;
         let db = Owner::<B>::try_new([0; WORDS], 1, u64::MAX).unwrap();
         let mut growth = Manager::new(policy(32)).unwrap();
         let prepared = db

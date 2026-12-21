@@ -19,7 +19,7 @@ use stm_spi::{
     Attempt, Backend, ConflictReason, Fault, SegmentedBackend, SegmentedRebase, SegmentedStore,
 };
 
-type Db<B, M> = PoolStore<B, FIXED, 3, 2, 2, Pair, M>;
+type Db<B, M> = PoolStore<B, FIXED, 3, 2, stack::Node, M>;
 type Context<B> = stack::Context<B, 32, 32>;
 
 enum Auxiliary {
@@ -478,7 +478,7 @@ include!("segmented_matrix/words.rs");
 fn empty_and_revive_each_level_at_word_boundaries() {
     macro_rules! run {
         ($m:ty,$width:expr) => {{
-            type Store = PoolStore<GlobalLock, 14, 1025, 1, 1, u32, $m>;
+            type Store = PoolStore<GlobalLock, 14, 1025, 1, words::Node, $m>;
             for n in [1usize, 31, 32, 33, 1024, 1025] {
                 let db = Store::try_new([0; 14], n - 1, u64::MAX).unwrap();
                 let mut cx = words::Context::<GlobalLock, 64, 16>::new();
@@ -538,7 +538,7 @@ fn empty_and_revive_each_level_at_word_boundaries() {
 
 #[test]
 fn full_bitmap_scan_on_real_segments_requires_both_exact_log_capacities() {
-    type Store = PoolStore<GlobalLock, 14, 1025, 1, 1, u32, stm::Bitmap>;
+    type Store = PoolStore<GlobalLock, 14, 1025, 1, words::Node, stm::Bitmap>;
     const LAST: usize = 14 + 1024 * 4;
     const LEN: usize = LAST + 4;
     let db = Store::try_new([0; 14], 1025, u64::MAX).unwrap();
@@ -587,13 +587,13 @@ fn full_bitmap_scan_on_real_segments_requires_both_exact_log_capacities() {
 
 stm::stm_module! {
     pub mod ends {
-        pub transaction one(p: SegmentedPool<1,1,1>) -> u32 {
+        pub transaction one(p: SegmentedPool<1, 1>) -> u32 {
             let a=alloc(p);
             free(p,a);
             1
         }
 
-        pub transaction three(p: SegmentedPool<3,1,1>) -> u32 {
+        pub transaction three(p: SegmentedPool<3, 1>) -> u32 {
             let a=alloc(p);
             write(p.root,a);
             1
@@ -605,7 +605,7 @@ stm::stm_module! {
 fn one_or_all_lists_use_the_full_worker_number() {
     use stm::WorkerFreeList;
     let db =
-        PoolStore::<GlobalLock, 14, 1, 1, 1, u32, WorkerFreeList<1>>::try_new([0; 14], 1, u64::MAX)
+        PoolStore::<GlobalLock, 14, 1, 1, u32, WorkerFreeList<1>>::try_new([0; 14], 1, u64::MAX)
             .unwrap();
     let mut cx = ends::Context::<GlobalLock, 16, 16>::new();
     let r = ends::one::bind(&db, db.pool_for_worker(usize::MAX))
@@ -614,10 +614,10 @@ fn one_or_all_lists_use_the_full_worker_number() {
     assert_eq!(r.result, Ok(1));
     let (fixed, cells) = db.into_values().unwrap();
     assert_eq!(fixed[2..5], [1, 1, 1]);
-    assert_eq!(cells.collect::<Vec<_>>(), [2, 0, 0]);
+    assert_eq!(cells.collect::<Vec<_>>(), [2, 0]);
 
     for worker in [0, 1, 2, (usize::MAX / 2) + 1, usize::MAX] {
-        let db = PoolStore::<GlobalLock, 16, 3, 1, 1, u32, WorkerFreeList<3>>::try_new(
+        let db = PoolStore::<GlobalLock, 16, 3, 1, u32, WorkerFreeList<3>>::try_new(
             [0; 16],
             3,
             u64::MAX,

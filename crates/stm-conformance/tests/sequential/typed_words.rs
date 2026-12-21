@@ -13,7 +13,8 @@ fn check<B: Backend>(seed: u64, rounds: usize) {
         let mut rng = Samples(seed);
         let mut expected = edge::initial(M::SCHEME, hole);
         let db = from_snapshot(expected, || {
-            Stm::<Fixture<Inspect<B>>, N>::with_typed_pool::<1025, 1, Reading, M>(1).unwrap()
+            Stm::<Fixture<Inspect<B>>, N>::with_typed_pool::<1025, edge::typed_words::Node, M>(1)
+                .unwrap()
         });
         let mut cx = Context::<_, 48, 15>::new();
         for _ in 0..rounds {

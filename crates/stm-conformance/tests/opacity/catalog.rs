@@ -5,7 +5,7 @@ use crate::catalog_oracle::{Kind, Model};
 use crate::catalog_races::Race;
 use crate::fixture::{Fixture, from_snapshot};
 use crate::pool_oracle::{Scheme, Strategy, for_managers};
-use stm_workloads::chains::{Context, Reading, Stm};
+use stm_workloads::chains::{Context, Stm};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Catalog(&'static str, Scheme, Race);
@@ -75,11 +75,11 @@ impl Scenario<22> for Catalog {
         let (kind, _, ops) = self.2.inputs();
         let policy = Policy::max_attempts(1).unwrap();
         macro_rules! invoke {
-            ($l:literal, $d:literal, $call:ident) => {
+            ($l:literal, $call:ident) => {
                 for_managers!($l, |M| {
                     if self.1 == M::SCHEME {
                         let db = from_snapshot(self.initial(), || {
-                            Stm::<Fixture<B>, 22>::with_typed_pool::<$l, $d, Reading, M>(0).unwrap()
+                            Stm::<Fixture<B>, 22>::with_typed_pool::<$l, _, M>(0).unwrap()
                         });
                         let reports = drive(&|id| {
                             let mut cx = Context::<_, 22, 22>::new();
@@ -91,8 +91,8 @@ impl Scenario<22> for Catalog {
             };
         }
         match kind {
-            Kind::List => invoke!(4, 1, run_list),
-            Kind::Tree => invoke!(3, 2, run_tree),
+            Kind::List => invoke!(4, run_list),
+            Kind::Tree => invoke!(3, run_tree),
         }
         unreachable!("unknown manager")
     }

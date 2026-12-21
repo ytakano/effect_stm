@@ -379,7 +379,7 @@ fn policy_storage_and_exact_segment_budgets() {
     // Use the public manager without unit-test probes or an assumed ABI.
     macro_rules! measure {
         ($kind:ty, $n:literal, $width:literal) => {{
-            type Db = PoolStore<Tl2, $n, 2, 17, 1, u32, $kind>;
+            type Db = PoolStore<Tl2, $n, 2, 17, u32, $kind>;
             const NEED: ManagementBounds = Db::growth_bounds().unwrap();
             type Manager = SizedManager<Tl2, { NEED.reads }, { NEED.writes }>;
             let policy = Policy::max_attempts(1)
@@ -427,9 +427,9 @@ fn policy_storage_and_exact_segment_budgets() {
             );
         }};
     }
-    measure!(FreeList, 14, 51);
-    measure!(WorkerFreeList<3>, 16, 51);
-    measure!(Indexed, 14, 68);
-    measure!(Bitmap, 14, 52);
-    measure!(HierarchicalBitmap, 14, 53);
+    measure!(FreeList, 14, 34);
+    measure!(WorkerFreeList<3>, 16, 34);
+    measure!(Indexed, 14, 51);
+    measure!(Bitmap, 14, 35);
+    measure!(HierarchicalBitmap, 14, 36);
 }

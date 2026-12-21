@@ -1,82 +1,85 @@
 stm::stm_module! {
     pub mod structures {
-        fn add_front(p: Pool<4, 1>, x: u32) -> u32 {
+        pub struct ListNode { value: u32, next: Ref<ListNode> }
+        pub struct TreeNode { value: u32, left: Ref<TreeNode>, right: Ref<TreeNode> }
+
+        fn add_front(p: Pool<4, ListNode>, x: u32) -> u32 {
             let fresh = alloc(p);
             let head = read(p.root);
             write(p[fresh].value, x);
-            write(p[fresh].link[0], head);
+            write(p[fresh].next, head);
             write(p.root, fresh);
             1
         }
 
-        pub transaction push(p: Pool<4, 1>, x: u32) -> u32 {
+        pub transaction push(p: Pool<4, ListNode>, x: u32) -> u32 {
             add_front(p, x)
         }
 
-        pub transaction pop(p: Pool<4, 1>) -> u32 {
+        pub transaction pop(p: Pool<4, ListNode>) -> u32 {
             let head = read(p.root);
             if is_null(head) { retry(); }
             let x = read(p[head].value);
-            let next = read(p[head].link[0]);
+            let next = read(p[head].next);
             write(p.root, next);
             free(p, head);
             x
         }
 
-        pub transaction enqueue(p: Pool<4, 1>, x: u32) -> u32 {
+        pub transaction enqueue(p: Pool<4, ListNode>, x: u32) -> u32 {
             let fresh = alloc(p);
             let tail = read(p.tail);
             write(p[fresh].value, x);
             let empty = is_null(tail);
             if empty { write(p.root, fresh); }
-            if !empty { write(p[tail].link[0], fresh); }
+            if !empty { write(p[tail].next, fresh); }
             write(p.tail, fresh);
             1
         }
 
-        pub transaction dequeue(p: Pool<4, 1>) -> u32 {
+        pub transaction dequeue(p: Pool<4, ListNode>) -> u32 {
             let head = read(p.root);
             if is_null(head) { retry(); }
             let x = read(p[head].value);
-            let next = read(p[head].link[0]);
+            let next = read(p[head].next);
             write(p.root, next);
             if is_null(next) { write(p.tail, next); }
             free(p, head);
             x
         }
 
-        pub transaction prepend(p: Pool<4, 1>, x: u32) -> u32 {
+        pub transaction prepend(p: Pool<4, ListNode>, x: u32) -> u32 {
             add_front(p, x)
         }
 
         // Search the head and its next two successors. A fourth node keeps
         // the search incomplete even when all three tested keys differ.
-        pub transaction erase(p: Pool<4, 1>, key: u32) -> u32 {
+        pub transaction erase(p: Pool<4, ListNode>, key: u32) -> u32 {
             let head = read(p.root);
             if is_null(head) { return 0; }
             if read(p[head].value) == key {
-                write(p.root, read(p[head].link[0]));
+                write(p.root, read(p[head].next));
                 free(p, head);
                 return 1;
             }
             let mut prev = head;
             for i in 0..2 {
-                let curr = read(p[prev].link[0]);
+                let curr = read(p[prev].next);
                 if is_null(curr) { return 0; }
                 if read(p[curr].value) == key {
-                    write(p[prev].link[0], read(p[curr].link[0]));
+                    write(p[prev].next, read(p[curr].next));
                     free(p, curr);
                     return 1;
                 }
                 prev = curr;
             }
-            if is_null(read(p[prev].link[0])) { return 0; }
+            if is_null(read(p[prev].next)) { return 0; }
             abort(3);
         }
 
         // The tree has height at most one. Inserting a grandchild exceeds
         // the search bound. Detect duplicates before reserving a node.
-        pub transaction insert(p: Pool<3, 2>, key: u32) -> u32 {
+        pub transaction insert(p: Pool<3, TreeNode>, key: u32) -> u32 {
             let root = read(p.root);
             if is_null(root) {
                 let first = alloc(p);
@@ -88,14 +91,14 @@ stm::stm_module! {
             if key == pivot { return 0; }
             let smaller = key < pivot;
             if smaller {
-                let left = read(p[root].link[0]);
+                let left = read(p[root].left);
                 if !is_null(left) {
                     if read(p[left].value) == key { return 0; }
                     abort(3);
                 }
             }
             if !smaller {
-                let right = read(p[root].link[1]);
+                let right = read(p[root].right);
                 if !is_null(right) {
                     if read(p[right].value) == key { return 0; }
                     abort(3);
@@ -104,19 +107,19 @@ stm::stm_module! {
             let fresh = alloc(p);
             write(p[fresh].value, key);
             if smaller {
-                write(p[root].link[0], fresh);
+                write(p[root].left, fresh);
                 return 1;
             }
-            write(p[root].link[1], fresh);
+            write(p[root].right, fresh);
             1
         }
 
-        pub transaction remove(p: Pool<3, 2>, key: u32) -> u32 {
+        pub transaction remove(p: Pool<3, TreeNode>, key: u32) -> u32 {
             let root = read(p.root);
             if is_null(root) { return 0; }
             let pivot = read(p[root].value);
-            let left = read(p[root].link[0]);
-            let right = read(p[root].link[1]);
+            let left = read(p[root].left);
+            let right = read(p[root].right);
             let empty = null(p);
             if key == pivot {
                 if is_null(left) {
@@ -132,14 +135,14 @@ stm::stm_module! {
                 // Both children are leaves, so the right child is the
                 // in-order successor and has no subtree to reattach.
                 write(p[root].value, read(p[right].value));
-                write(p[root].link[1], empty);
+                write(p[root].right, empty);
                 free(p, right);
                 return 1;
             }
             if key < pivot {
                 if is_null(left) { return 0; }
                 if read(p[left].value) == key {
-                    write(p[root].link[0], empty);
+                    write(p[root].left, empty);
                     free(p, left);
                     return 1;
                 }
@@ -147,7 +150,7 @@ stm::stm_module! {
             }
             if is_null(right) { return 0; }
             if read(p[right].value) == key {
-                write(p[root].link[1], empty);
+                write(p[root].right, empty);
                 free(p, right);
                 return 1;
             }

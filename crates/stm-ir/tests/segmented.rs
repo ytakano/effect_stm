@@ -2,22 +2,21 @@ use stm_ir::{Argument::*, Expression::*, Instruction::*, PoolPolicy, Program, Va
 
 #[test]
 fn forged_shapes_policies_and_addresses_are_rejected() {
-    let p = SegmentedPool(2, 3, 1, None);
+    let p = SegmentedPool(2, 3, None);
     let stub = |args| Program {
         arguments: args,
         instructions: vec![Return(Constant(0))],
     };
     for invalid in [
-        SegmentedPool(0, 1, 1, None),
-        SegmentedPool(1, 0, 1, None),
-        SegmentedPool(2, 1, 3, None),
-        SegmentedPool(2, 1 << 30, 1, None),
-        SegmentedPool(u32::MAX, u32::MAX, 1, None),
-        SegmentedPool(2, 2, 1, Some(42)),
+        SegmentedPool(0, 1, None),
+        SegmentedPool(1, 0, None),
+        SegmentedPool(2, 1 << 30, None),
+        SegmentedPool(u32::MAX, u32::MAX, None),
+        SegmentedPool(2, 2, Some(42)),
     ] {
         assert!(stub(vec![invalid]).verify().is_err());
     }
-    for args in [vec![p, p], vec![p, Pool(3, 1)], vec![Pool(2, 1), p]] {
+    for args in [vec![p, p], vec![p, Pool(3)], vec![Pool(2), p]] {
         assert!(stub(args).verify().is_err());
     }
     for policy in [
@@ -27,11 +26,7 @@ fn forged_shapes_policies_and_addresses_are_rejected() {
     ] {
         assert!(stub(vec![p]).verify_for(policy).is_err());
     }
-    assert!(
-        stub(vec![Pool(2, 1)])
-            .verify_for(PoolPolicy::Indexed)
-            .is_err()
-    );
+    assert!(stub(vec![Pool(2)]).verify_for(PoolPolicy::Indexed).is_err());
     for policy in [
         PoolPolicy::FreeList,
         PoolPolicy::Bitmap,
@@ -85,7 +80,7 @@ fn forged_shapes_policies_and_addresses_are_rejected() {
 #[test]
 fn expansion_counts_the_new_reads_writes_and_private_registers() {
     let p = Program {
-        arguments: vec![SegmentedPool(2, 2, 1, None)],
+        arguments: vec![SegmentedPool(2, 2, None)],
         instructions: vec![Let(0, Alloc(0)), Return(Constant(0))],
     }
     .verify()
@@ -107,7 +102,6 @@ fn expansion_counts_the_new_reads_writes_and_private_registers() {
             AdvanceGeneration,
             MarkUsed,
             Clear(0),
-            Clear(1),
             WriteFreeCount
         ]
     );
@@ -119,41 +113,41 @@ fn expansion_counts_the_new_reads_writes_and_private_registers() {
             p.effects().write_bound(),
             p.registers().len()
         ),
-        (16, 16, 6, 5, 6)
+        (15, 15, 6, 4, 6)
     );
 }
 
 #[test]
-fn hashes_and_bounds_distinguish_the_new_header_and_preserve_fixed_pools() {
+fn hashes_and_bounds_distinguish_segmented_and_fixed_pool_layouts() {
     use PoolPolicy::*;
     for (arg, policy, hash, k, r, w, registers) in [
         (
-            SegmentedPool(2, 2, 1, None),
+            SegmentedPool(2, 2, None),
             FreeList,
-            6457934103170242207,
-            16,
+            17524755772122722016,
+            15,
             6,
-            5,
+            4,
             6,
         ),
-        (Pool(4, 1), FreeList, 9476270775029010391, 12, 3, 4, 4),
+        (Pool(4), FreeList, 10064250064985786297, 11, 3, 3, 4),
         (
-            Pool(4, 1),
+            Pool(4),
             HierarchicalBitmap,
-            2143717396660512803,
-            11,
+            4066549754671094991,
+            10,
             2,
-            4,
+            3,
             4,
         ),
-        (Pool(4, 1), Bitmap, 2108673313859094354, 11, 2, 4, 6),
+        (Pool(4), Bitmap, 7204466119440321754, 10, 2, 3, 6),
         (
-            Pool(4, 1),
+            Pool(4),
             WorkerFreeList(2),
-            4116774859091835976,
-            14,
+            12411710514525083806,
+            13,
             4,
-            4,
+            3,
             6,
         ),
     ] {
@@ -190,7 +184,7 @@ fn policy_and_split_affect_hash_even_without_allocation() {
         WorkerFreeList(257),
     ] {
         let p = Program {
-            arguments: vec![SegmentedPool(3, 100, 1, None)],
+            arguments: vec![SegmentedPool(3, 100, None)],
             instructions: vec![Return(Constant(0))],
         }
         .verify_for(policy)
@@ -207,14 +201,14 @@ fn closed_steps_and_bounds_include_search_and_count_updates() {
     use PoolPolicy::*;
     use stm_ir::NodeStep::*;
     for (policy, k, r, w, registers) in [
-        (Indexed, 14, 5, 5, 5),
-        (Bitmap, 79, 37, 5, 40),
-        (HierarchicalBitmap, 25, 7, 7, 10),
-        (WorkerFreeList(4), 22, 9, 5, 10),
+        (Indexed, 13, 5, 4, 5),
+        (Bitmap, 78, 37, 4, 40),
+        (HierarchicalBitmap, 24, 7, 6, 10),
+        (WorkerFreeList(4), 21, 9, 4, 10),
     ] {
         let verify = |instructions| {
             Program {
-                arguments: vec![SegmentedPool(5, 205, 1, None)],
+                arguments: vec![SegmentedPool(5, 205, None)],
                 instructions,
             }
             .verify_for(policy)
@@ -269,7 +263,7 @@ fn streaming_and_final_limits_agree_at_boundaries() {
             Some(TooManyInstructions),
         ),
     ] {
-        let args = vec![SegmentedPool(1, len, 1, None)];
+        let args = vec![SegmentedPool(1, len, None)];
         let alloc = Let(0, Alloc(0));
         assert_eq!(
             ExpansionLimits::default()
@@ -288,9 +282,9 @@ fn streaming_and_final_limits_agree_at_boundaries() {
         }
     }
     for k in [256usize, 257] {
-        let args = vec![SegmentedPool(1, 1, 1, None), Cell];
+        let args = vec![SegmentedPool(1, 1, None), Cell];
         let mut instructions = vec![Let(0, Alloc(0))];
-        instructions.extend(std::iter::repeat_n(Write(1, Constant(0)), k - 14));
+        instructions.extend(std::iter::repeat_n(Write(1, Constant(0)), k - 13));
         instructions.push(Return(Constant(0)));
         let mut stream = ExpansionLimits::default();
         let charged = instructions

@@ -17,7 +17,7 @@ macro_rules! assert_api {
             use stm::{PoolOwner, SegmentedPool};
             // Type-check one-parameter bind, default Call shape and both
             // worker constructors. The owner type remains external.
-            fn invoke<O: PoolOwner<Pool = SegmentedPool<3, 17, 2, $policy, mixed::Shape>>>(
+            fn invoke<O: PoolOwner<Pool = SegmentedPool<3, 17, $policy, mixed::Shape>>>(
                 db: &O,
                 x: mixed::Shape,
                 cx: &mut mixed::Context<O::Backend, 16, 16>,
@@ -27,7 +27,7 @@ macro_rules! assert_api {
                 let call = selected::bind(db, db.tvar(0)?, db.pool_for_worker(usize::MAX), x)?;
                 Ok(call.run(cx, policy))
             }
-            type MixedOwner = owner::Owner<SegmentedPool<3, 17, 2, $policy, mixed::Shape>>;
+            type MixedOwner = owner::Owner<SegmentedPool<3, 17, $policy, mixed::Shape>>;
             let other = MixedOwner::new(1);
             let invalid = MixedOwner::new(usize::MAX);
             let x = mixed::Shape {
@@ -52,7 +52,7 @@ macro_rules! assert_api {
                 Err(stm::Error::OutOfBounds)
             );
             use stm_workloads::seglist::{self, Record};
-            type Shape = SegmentedPool<2, 1, 1, $list, Record>;
+            type Shape = SegmentedPool<2, 1, $list, seglist::Node>;
             type Db = owner::Owner<Shape>;
             // The whole header fits at this base, but the last segment
             // crosses usize::MAX. Reject before calling begin or owner_id.
@@ -111,11 +111,11 @@ fn mixed_bounds_match_a_valid_specialization() {
     let bounds = (K, READ_BOUND, WRITE_BOUND);
     assert!(
         [
-            (55, 17, 16),
-            (61, 20, 16),
-            (55, 17, 15),
-            (62, 18, 17),
-            (52, 16, 15)
+            (53, 17, 14),
+            (59, 20, 14),
+            (53, 17, 13),
+            (60, 18, 15),
+            (50, 16, 13)
         ]
         .contains(&bounds),
         "{bounds:?}"
@@ -128,6 +128,6 @@ fn mixed_indexed_bounds_match_compiler_fixture() {
     type B = mixed::selected::Bounds<stm::Indexed>;
     assert_eq!(
         (B::PROGRAM_HASH, B::K, B::READ_BOUND, B::WRITE_BOUND),
-        (764490073178909930, 52, 16, 15)
+        (4045666594674554380, 50, 16, 13)
     );
 }

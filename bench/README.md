@@ -551,7 +551,7 @@ done
 diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/inputs"
 ```
 
-- `Arena<32, 1>` の先頭0はルートで初期値1。参照符号 i（1〜8）のノードの値はセル `2i−1` に i、
+- `Arena<32, ListNode>` の先頭0はルートで初期値1。参照符号 i（1〜8）のノードの値はセル `2i−1` に i、
   リンクはセル `2i` に次の符号を置く。末尾リンク、残り24ノードと余剰セルは0。
 - 各ワーカーの要求数は10の倍数。SplitMix64 v1 の初期状態は `seed xor (worker << 32)`。
   10件ごとに [0,1,…,9] を用意し、Fisher–Yates 法で i を9から1まで降順に動かして
@@ -559,7 +559,7 @@ diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/i
   先頭引数は Arena の開始スロット。実行中にたどった符号は含めない。seed 11 のワーカー0の先頭10件は
   1、交換、8、6、7、2、0、5、4、3 の順。
 - `nodes::contains8` と `nodes::swap_front` の K/READ_BOUND/WRITE_BOUND はそれぞれ69/17/0と19/3/3。
-  `program_hash` は `contains8:bc9fe3a8c62edb22;swap_front:d302f14b3c8f4bed` の SHA-256。
+  `program_hash` は `contains8:416c3fd9e9471add;swap_front:c44bade759e7a578` の SHA-256。
   探索成功はキー0なら0、ほかは1を返し、`read_commits` に数える。交換成功は1を返し、ルートと2リンクを更新する。
   交換成功数が奇数のときだけセル0、2、4が順に2、3、1になる。全1,024セルとの一致で長さ8、非循環、未使用域の不変性を調べる。
 - 並列時に許す競合は Global Lock が `Begin`、TL2 が `Read` と交換時の `WriteLock`・`Validation`、

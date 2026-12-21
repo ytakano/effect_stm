@@ -1,5 +1,5 @@
 use super::*;
-use stm_workloads::readings::{Context, Reading, Stm, connect, follow, observe, replace};
+use stm_workloads::readings::{Context, Node, Reading, Stm, connect, follow, observe, replace};
 
 const EMPTY: Reading = Reading { id: 0, value: 0 };
 const OLD: Reading = Reading { id: 1, value: 10 };
@@ -46,7 +46,7 @@ fn mixed_readings_fail_while_live_and_after_abort() {
 // Pause after following link 0 -> 1 and logging an advance of the root.
 // A concurrent redirect to node 0 invalidates the original link read.
 fn redirect<B: Backend>(exclusive: bool) {
-    let db = Stm::<Observed<B>, 7>::with_typed_arena::<2, 1, Reading>(0).unwrap();
+    let db = Stm::<Observed<B>, 7>::with_typed_arena::<2, Node>(0).unwrap();
     let arena = || db.typed_arena().unwrap();
     let mut reader = Context::<_, 4, 2>::new();
     let mut writer = Context::<_, 4, 2>::new();
@@ -143,7 +143,7 @@ fn check(report: Report<Reading>) -> Option<Reading> {
 }
 
 fn concurrent<B: Backend>() {
-    let db = Stm::<B, 7>::with_typed_arena::<2, 1, Reading>(0).unwrap();
+    let db = Stm::<B, 7>::with_typed_arena::<2, Node>(0).unwrap();
     let mut reader = Context::<_, 2, 0>::new();
     let mut writer = Context::<_, 2, 2>::new();
     let policy = Policy::max_attempts(ATTEMPTS).unwrap();

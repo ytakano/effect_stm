@@ -1,7 +1,7 @@
 use super::*;
 use stm::Fault;
 use stm_workloads::readings::{
-    Context, Reading, Stm, TArena, connect, follow, observe, replace, revise,
+    Context, Node, Reading, Stm, TArena, connect, follow, observe, replace, revise,
 };
 
 const ZERO: Reading = Reading { id: 0, value: 0 };
@@ -132,7 +132,7 @@ fn sequence<B: Backend>() -> Result<(), Error> {
     let policy = Policy::max_attempts(3)?;
     for seed in 1..=100 {
         let mut rng = Samples(seed);
-        let db = Stm::<Inspect<Fixture<B>>, 9>::with_typed_arena::<2, 1, Reading>(1)?;
+        let db = Stm::<Inspect<Fixture<B>>, 9>::with_typed_arena::<2, Node>(1)?;
         let mut cx = Context::<_, 4, 2>::new();
         let mut model = Model {
             head: None,
@@ -206,59 +206,45 @@ fn geometry<B: Backend>() -> Result<(), Error> {
     let invalid = Some(Error::OutOfBounds);
     for base in [1, usize::MAX - 6, usize::MAX] {
         assert_eq!(
-            Stm::<B, 7>::with_typed_arena::<2, 1, Reading>(base).err(),
+            Stm::<B, 7>::with_typed_arena::<2, Node>(base).err(),
             invalid
         );
     }
+    assert_eq!(Stm::<B, 6>::with_typed_arena::<2, Node>(0).err(), invalid);
+    assert_eq!(Stm::<B, 7>::with_typed_arena::<0, Node>(0).err(), invalid);
     assert_eq!(
-        Stm::<B, 6>::with_typed_arena::<2, 1, Reading>(0).err(),
+        Stm::<B, 7>::with_typed_arena::<{ u32::MAX }, Node>(0).err(),
         invalid
     );
     assert_eq!(
-        Stm::<B, 7>::with_typed_arena::<0, 1, Reading>(0).err(),
-        invalid
+        Stm::<B, 5>::with_typed_arena::<2, Reading>(0)?.into_values(),
+        [0; 5]
     );
     assert_eq!(
-        Stm::<B, 7>::with_typed_arena::<1, 0, Reading>(0).err(),
-        invalid
-    );
-    assert_eq!(
-        Stm::<B, 7>::with_typed_arena::<1, 3, Reading>(0).err(),
-        invalid
-    );
-    assert_eq!(
-        Stm::<B, 7>::with_typed_arena::<{ u32::MAX }, 2, Reading>(0).err(),
-        invalid
-    );
-    assert_eq!(
-        Stm::<B, 9>::with_typed_arena::<2, 2, Reading>(0)?.into_values(),
-        [0; 9]
-    );
-    assert_eq!(
-        Stm::<B, 8>::with_typed_arena::<2, 2, Reading>(0).err(),
+        Stm::<B, 4>::with_typed_arena::<2, Reading>(0).err(),
         invalid
     );
 
-    let db = Stm::<B, 13>::with_typed_arena::<2, 1, Reading>(3)?;
+    let db = Stm::<B, 13>::with_typed_arena::<2, Node>(3)?;
     for i in 3..10 {
         assert_eq!(db.tvar(i).err(), invalid);
     }
     for base in 1..10 {
         assert_eq!(db.array::<3>(base).err(), invalid);
-        assert_eq!(db.arena::<1, 1>(base).err(), invalid);
+        assert_eq!(db.arena::<2>(base).err(), invalid);
     }
     assert_eq!(db.array::<13>(0).err(), invalid);
-    assert_eq!(db.arena::<6, 1>(0).err(), invalid);
+    assert_eq!(db.arena::<12>(0).err(), invalid);
     for base in [0, 10] {
         db.array::<3>(base)?;
-        db.arena::<1, 1>(base)?;
+        db.arena::<2>(base)?;
         for i in base..base + 3 {
             db.tvar(i)?;
         }
     }
 
-    let other = Stm::<B, 13>::with_typed_arena::<2, 1, Reading>(3)?;
-    let foreign: TArena<'_, B, 13, 2, 1, Reading> = other.typed_arena()?;
+    let other = Stm::<B, 13>::with_typed_arena::<2, Node>(3)?;
+    let foreign: TArena<'_, B, 13, 2, Node> = other.typed_arena()?;
     assert_eq!(
         replace::bind(&db, foreign, ZERO).err(),
         Some(Error::ForeignStore)
@@ -266,8 +252,7 @@ fn geometry<B: Backend>() -> Result<(), Error> {
     assert_eq!(other.into_values(), [0; 13]);
     assert_eq!(db.into_values(), [0; 13]);
 
-    let db: Stm<B, 7, stm::TypedArena<2, 1, Reading>> =
-        Stm::<B, 7>::with_typed_arena::<2, 1, Reading>(0)?;
+    let db: Stm<B, 7, stm::TypedArena<2, Node>> = Stm::<B, 7>::with_typed_arena::<2, Node>(0)?;
     let p = Policy::max_attempts(3)?;
     let mut cx = Context::<_, 4, 2>::new();
     let x = Reading { id: 9, value: 10 };
@@ -295,7 +280,7 @@ fn reservation_boundaries_ownership_and_reacquisition() -> Result<(), Error> {
 }
 
 fn rollback<B: Backend>() -> Result<(), Error> {
-    let db = Stm::<Inspect<B>, 7>::with_typed_arena::<2, 1, Reading>(0)?;
+    let db = Stm::<Inspect<B>, 7>::with_typed_arena::<2, Node>(0)?;
     let p = Policy::max_attempts(3)?;
     let arena = || db.typed_arena().unwrap();
     let x = Reading { id: 11, value: 20 };
@@ -388,7 +373,7 @@ fn rollback<B: Backend>() -> Result<(), Error> {
 }
 
 fn malformed<B: Backend, const ROOT: u32, const LINK: u32>() -> Result<(), Error> {
-    let db = Stm::<Inspect<Fixture<B, ROOT, LINK>>, 9>::with_typed_arena::<2, 1, Reading>(1)?;
+    let db = Stm::<Inspect<Fixture<B, ROOT, LINK>>, 9>::with_typed_arena::<2, Node>(1)?;
     let p = Policy::max_attempts(3)?;
     let mut cx = Context::<_, 4, 2>::new();
     assert_eq!(
@@ -426,14 +411,14 @@ fn failed_components_and_invalid_references_leave_no_writes() -> Result<(), Erro
 fn reservation_size_math_rejects_wraparound() {
     // Exercise the constructor's internal size arithmetic even on a 64-bit
     // host where every DSL field count and u32 length fit when multiplied.
-    type One = stm::TypedArena<1, 1, Reading>;
-    type Two = stm::TypedArena<2, 1, Reading>;
+    type One = stm::TypedArena<1, Node>;
+    type Two = stm::TypedArena<2, Node>;
     let max = usize::MAX;
     let invalid = Some(Error::OutOfBounds);
     assert_eq!(One::reserve(0, max, 0).err(), invalid);
     assert_eq!(One::reserve(0, max, max).err(), invalid);
-    assert_eq!(One::reserve(0, max, max - 1).err(), invalid);
-    assert_eq!(Two::reserve(0, max, max / 2).err(), invalid);
-    assert!(Two::reserve(max - 7, max, 2).is_ok());
-    assert_eq!(Two::reserve(max - 6, max, 2).err(), invalid);
+    assert!(One::reserve(0, max, max - 1).is_ok());
+    assert_eq!(Two::reserve(0, max, max / 2 + 1).err(), invalid);
+    assert!(Two::reserve(max - 7, max, 3).is_ok());
+    assert_eq!(Two::reserve(max - 6, max, 3).err(), invalid);
 }

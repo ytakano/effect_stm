@@ -2,7 +2,7 @@
 
 use stm::{Backend, Error, FreeList, Policy, Report};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::pools::{Context, Stm, cycle, peek, put, take};
+use stm_workloads::pools::{Context, Node, Stm, cycle, peek, put, take};
 
 use stm_workloads::layout;
 
@@ -10,25 +10,22 @@ use stm_workloads::layout;
 fn shape_arithmetic_and_free_list_initialization() -> Result<(), Error> {
     type Db = Stm<GlobalLock, 15>;
     for error in [
-        Db::with_pool::<0, 1, FreeList>(0).err(),
-        Db::with_pool::<1, 0, FreeList>(0).err(),
-        Db::with_pool::<1, 3, FreeList>(0).err(),
-        Db::with_pool::<1, { u32::MAX }, FreeList>(0).err(),
-        Db::with_pool::<{ u32::MAX }, 1, FreeList>(0).err(),
-        Db::with_pool::<0x7fff_ffff, 2, FreeList>(0).err(),
-        Db::with_pool::<1, 1, FreeList>(usize::MAX).err(),
-        Db::with_pool::<1, 1, FreeList>(usize::MAX - 5).err(),
-        Db::with_pool::<4, 1, FreeList>(1).err(),
+        Db::with_typed_pool::<0, Node, FreeList>(0).err(),
+        Db::with_typed_pool::<{ u32::MAX }, Node, FreeList>(0).err(),
+        Db::with_typed_pool::<0x7fff_ffff, Node, FreeList>(0).err(),
+        Db::with_typed_pool::<1, Node, FreeList>(usize::MAX).err(),
+        Db::with_typed_pool::<1, Node, FreeList>(usize::MAX - 5).err(),
+        Db::with_typed_pool::<4, Node, FreeList>(1).err(),
     ] {
         assert_eq!(error, Some(Error::OutOfBounds));
     }
-    let db = Db::with_pool::<4, 1, FreeList>(0)?;
+    let db = Db::with_typed_pool::<4, Node, FreeList>(0)?;
     let _ = db.pool_for_worker(usize::MAX)?;
     assert_eq!(
         db.into_values(),
         [0, 0, 0, 0, 2, 0, 0, 3, 0, 0, 4, 0, 0, 0, 1]
     );
-    let db = Stm::<GlobalLock, 771>::with_pool::<256, 1, FreeList>(0)?;
+    let db = Stm::<GlobalLock, 771>::with_typed_pool::<256, Node, FreeList>(0)?;
     let cells = db.into_values();
     assert_eq!(cells[770], 1);
     assert_eq!(cells[766], 256);
@@ -38,18 +35,18 @@ fn shape_arithmetic_and_free_list_initialization() -> Result<(), Error> {
 
 fn mixed<B: Backend>() -> Result<(), Error> {
     // The pool owns [3,14), including both endpoints and the private head.
-    let db = layout::Stm::<B, 17>::with_pool::<2, 2, FreeList>(3)?;
-    let other = layout::Stm::<B, 17>::with_pool::<2, 2, FreeList>(0)?;
+    let db = layout::Stm::<B, 17>::with_typed_pool::<2, layout::Node, FreeList>(3)?;
+    let other = layout::Stm::<B, 17>::with_typed_pool::<2, layout::Node, FreeList>(0)?;
     for slot in 3..14 {
         assert_eq!(db.tvar(slot).err(), Some(Error::OutOfBounds));
         assert_eq!(db.array::<1>(slot).err(), Some(Error::OutOfBounds));
-        assert_eq!(db.arena::<1, 1>(slot).err(), Some(Error::OutOfBounds));
+        assert_eq!(db.arena::<2>(slot).err(), Some(Error::OutOfBounds));
     }
     assert_eq!(db.array::<17>(0).err(), Some(Error::OutOfBounds));
     assert_eq!(db.array::<2>(2).err(), Some(Error::OutOfBounds));
-    assert_eq!(db.arena::<1, 1>(1).err(), Some(Error::OutOfBounds));
-    let _ = db.arena::<1, 1>(0)?;
-    let _ = db.arena::<1, 1>(14)?;
+    assert_eq!(db.arena::<2>(1).err(), Some(Error::OutOfBounds));
+    let _ = db.arena::<2>(0)?;
+    let _ = db.arena::<2>(14)?;
     let _ = db.array::<3>(14)?;
     assert_eq!(
         layout::clear::bind(&db, other.pool_for_worker(0)?).err(),
@@ -89,7 +86,7 @@ fn mixed<B: Backend>() -> Result<(), Error> {
 fn rollback<B: Backend>() -> Result<(), Error> {
     let policy = Policy::max_attempts(3)?;
     let mut cx = Context::<B, 6, 6>::new();
-    let db = Stm::<B, 6>::with_pool::<1, 1, FreeList>(0)?;
+    let db = Stm::<B, 6>::with_typed_pool::<1, Node, FreeList>(0)?;
     let pool = || db.pool_for_worker(usize::MAX);
     let once = |result| Report {
         result,
@@ -146,7 +143,7 @@ fn ordinary_signatures_work_on_both_stores_and_cannot_alias_a_reservation() -> R
     ) -> Result<(), Error> {
         let a: layout::TArray<'_, B, N, 3> = db.array(0)?;
         let v: layout::TVar<'_, B, N> = db.tvar(2)?;
-        let _: layout::TArena<'_, B, N, 1, 1> = db.arena(0)?;
+        let _: layout::TArena<'_, B, N, 2> = db.arena(0)?;
         let call: layout::regular::Call<'_, B, N> = layout::regular::bind::<B, N>(db, a, v)?;
         let mut cx = layout::Context::<B, 1, 0>::new();
         assert_eq!(call.run(&mut cx, Policy::max_attempts(1)?).result, Ok(0));
@@ -154,7 +151,7 @@ fn ordinary_signatures_work_on_both_stores_and_cannot_alias_a_reservation() -> R
     }
 
     let plain = layout::Stm::<GlobalLock, 14>::new([0; 14]);
-    let pooled = layout::Stm::<GlobalLock, 14>::with_pool::<2, 2, FreeList>(3)?;
+    let pooled = layout::Stm::<GlobalLock, 14>::with_typed_pool::<2, layout::Node, FreeList>(3)?;
     run(&plain)?;
     run(&pooled)?;
     // Both handle types now match. A handle for the private head's absolute
@@ -189,10 +186,10 @@ fn bitmap_reservations_include_every_summary_and_exclude_adjacent_cells() -> Res
             let end = start + expected.len();
             type Db = words::Stm<GlobalLock, { 1 + 2 + 3 * $len + $management.len() + 1 }>;
             assert_eq!(
-                Db::with_pool::<$len, 1, $policy>(3).err(),
+                Db::with_typed_pool::<$len, words::Node, $policy>(3).err(),
                 Some(Error::OutOfBounds)
             );
-            let db = Db::with_pool::<$len, 1, $policy>(1)?;
+            let db = Db::with_typed_pool::<$len, words::Node, $policy>(1)?;
             let _ = db.tvar(0)?;
             let _ = db.tvar(end)?;
             for slot in start..end {
@@ -265,22 +262,22 @@ fn worker_lists_initialize_uneven_partitions_and_reserve_all_heads() -> Result<(
     use stm::WorkerFreeList;
     type Db = Stm<GlobalLock, 28>;
     for e in [
-        Db::with_pool::<7, 1, WorkerFreeList<0>>(0).err(),
-        Db::with_pool::<7, 1, WorkerFreeList<8>>(0).err(),
-        Db::with_pool::<7, 1, WorkerFreeList<{ u32::MAX }>>(0).err(),
-        Db::with_pool::<7, 1, WorkerFreeList<3>>(3).err(),
-        Db::with_pool::<0x7fff_ffff, 2, WorkerFreeList<0x7fff_ffff>>(0).err(),
+        Db::with_typed_pool::<7, Node, WorkerFreeList<0>>(0).err(),
+        Db::with_typed_pool::<7, Node, WorkerFreeList<8>>(0).err(),
+        Db::with_typed_pool::<7, Node, WorkerFreeList<{ u32::MAX }>>(0).err(),
+        Db::with_typed_pool::<7, Node, WorkerFreeList<3>>(3).err(),
+        Db::with_typed_pool::<0x7fff_ffff, Node, WorkerFreeList<0x7fff_ffff>>(0).err(),
     ] {
         assert_eq!(e, Some(Error::OutOfBounds));
     }
-    let db = Db::with_pool::<7, 1, WorkerFreeList<3>>(1)?;
+    let db = Db::with_typed_pool::<7, Node, WorkerFreeList<3>>(1)?;
     let _ = db.tvar(0)?;
     let _ = db.tvar(27)?;
     for slot in 24..27 {
         assert_eq!(db.tvar(slot).err(), Some(Error::OutOfBounds));
     }
     assert_eq!(db.array::<2>(26).err(), Some(Error::OutOfBounds));
-    assert_eq!(db.arena::<1, 1>(25).err(), Some(Error::OutOfBounds));
+    assert_eq!(db.arena::<2>(25).err(), Some(Error::OutOfBounds));
     let cells = db.into_values();
     assert_eq!(&cells[24..27], &[1, 2, 3]);
     for (node, next) in cells[3..24]
@@ -292,7 +289,7 @@ fn worker_lists_initialize_uneven_partitions_and_reserve_all_heads() -> Result<(
     {
         assert_eq!(node, [0, 0, next]);
     }
-    let db = Stm::<GlobalLock, 774>::with_pool::<256, 1, WorkerFreeList<4>>(0)?;
+    let db = Stm::<GlobalLock, 774>::with_typed_pool::<256, Node, WorkerFreeList<4>>(0)?;
     assert_eq!(&db.into_values()[770..], &[1, 2, 3, 4]);
     Ok(())
 }
@@ -300,7 +297,8 @@ fn worker_lists_initialize_uneven_partitions_and_reserve_all_heads() -> Result<(
 #[test]
 fn two_lists_return_to_the_original_partition_before_reallocating() -> Result<(), Error> {
     use stm::WorkerFreeList;
-    let db = layout::Stm::<GlobalLock, 17>::with_pool::<2, 2, WorkerFreeList<2>>(3)?;
+    let db =
+        layout::Stm::<GlobalLock, 17>::with_typed_pool::<2, layout::Node, WorkerFreeList<2>>(3)?;
     let mut cx = layout::Context::<GlobalLock, 17, 17>::new();
     let policy = Policy::max_attempts(1)?;
     let call = layout::mixed::bind(
@@ -316,7 +314,7 @@ fn two_lists_return_to_the_original_partition_before_reallocating() -> Result<()
     assert_eq!(call.run(&mut cx, policy).result, Ok(0));
     assert_eq!(
         db.into_values(),
-        [0, 0, 9, 5, 0, 3, 0, 0, 0, 2, 9, 0, 6, 0, 2, 10, 0]
+        [0, 0, 9, 5, 0, 3, 0, 0, 0, 2, 9, 0, 0, 0, 2, 10, 0]
     );
     Ok(())
 }

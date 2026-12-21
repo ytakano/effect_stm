@@ -10,52 +10,55 @@ stm::stm_module! {
             count: u64,
         }
 
-        pub transaction assign(a: Arena<2, 1, Sample>, index: u32, x: Sample, split: bool, stop: bool) -> Sample {
+        pub struct SampleNode { item: Sample, left: Ref<SampleNode>, right: Ref<SampleNode> }
+        pub struct PacketNode { item: Packet, next: Ref<PacketNode> }
+
+        pub transaction assign(a: Arena<2, Sample>, index: u32, x: Sample, split: bool, stop: bool) -> Sample {
             let q = node(a, index);
-            let old = read(a[q].value);
+            let old = read(a[q]);
             if split {
-                write(a[q].value.valid, x.valid);
-                write(a[q].value.count, x.count);
+                write(a[q].valid, x.valid);
+                write(a[q].count, x.count);
             }
-            if !split { write(a[q].value, x); }
+            if !split { write(a[q], x); }
             if stop { abort(7); }
             old
         }
 
-        pub transaction fetch(a: Arena<2, 1, Sample>, index: u32, split: bool) -> Sample {
+        pub transaction fetch(a: Arena<2, Sample>, index: u32, split: bool) -> Sample {
             let q = node(a, index);
             if split {
                 return Sample {
-                    valid: read(a[q].value.valid),
-                    count: read(a[q].value.count),
+                    valid: read(a[q].valid),
+                    count: read(a[q].count),
                 };
             }
-            read(a[q].value)
+            read(a[q])
         }
 
-        pub transaction start(p: Pool<1, 2, Sample>, x: Sample) -> Sample {
+        pub transaction start(p: Pool<1, SampleNode>, x: Sample) -> Sample {
             let fresh = alloc(p);
-            let cleared = read(p[fresh].value);
-            check(is_null(read(p[fresh].link[0])));
-            check(is_null(read(p[fresh].link[1])));
-            write(p[fresh].value, x);
+            let cleared = read(p[fresh].item);
+            check(is_null(read(p[fresh].left)));
+            check(is_null(read(p[fresh].right)));
+            write(p[fresh].item, x);
             write(p.root, fresh);
             cleared
         }
 
-        pub transaction inspect(p: Pool<1, 2, Sample>, split: bool) -> Sample {
+        pub transaction inspect(p: Pool<1, SampleNode>, split: bool) -> Sample {
             let q = read(p.root);
             if is_null(q) { retry(); }
             if split {
                 return Sample {
-                    valid: read(p[q].value.valid),
-                    count: read(p[q].value.count),
+                    valid: read(p[q].item.valid),
+                    count: read(p[q].item.count),
                 };
             }
-            read(p[q].value)
+            read(p[q].item)
         }
 
-        fn changed(p: Pool<1, 2, Sample>, count: u64) -> u64 {
+        fn changed(p: Pool<1, SampleNode>, count: u64) -> u64 {
             let old = read(p.root);
             write(p.root, null(p));
             free(p, old);
@@ -65,78 +68,78 @@ stm::stm_module! {
         }
 
         // Mode 2 replaces the destination while computing the right-hand side.
-        pub transaction publish(p: Pool<1, 2, Sample>, x: Sample, mode: u32) -> Sample {
+        pub transaction publish(p: Pool<1, SampleNode>, x: Sample, mode: u32) -> Sample {
             let q = read(p.root);
             if is_null(q) { retry(); }
             if mode == 2 {
-                write(p[q].value.count, changed(p, x.count));
+                write(p[q].item.count, changed(p, x.count));
                 return x;
             }
             let split = mode == 1;
             if split {
-                write(p[q].value.valid, x.valid);
-                write(p[q].value.count, x.count);
+                write(p[q].item.valid, x.valid);
+                write(p[q].item.count, x.count);
             }
-            if !split { write(p[q].value, x); }
+            if !split { write(p[q].item, x); }
             if mode == 3 { abort(7); }
-            read(p[q].value)
+            read(p[q].item)
         }
 
-        pub transaction recycle(p: Pool<1, 2, Sample>, remove: bool) -> Sample {
+        pub transaction recycle(p: Pool<1, SampleNode>, remove: bool) -> Sample {
             let q = read(p.root);
             if is_null(q) { retry(); }
-            let old = read(p[q].value);
+            let old = read(p[q].item);
             write(p.root, null(p));
             free(p, q);
             if remove { return old; }
             let fresh = alloc(p);
-            check(is_null(read(p[fresh].link[0])));
-            check(is_null(read(p[fresh].link[1])));
+            check(is_null(read(p[fresh].left)));
+            check(is_null(read(p[fresh].right)));
             write(p.root, fresh);
-            read(p[fresh].value)
+            read(p[fresh].item)
         }
 
-        pub transaction revise_packet(a: Arena<2, 2, Packet>, index: u32, x: Packet, split: bool) -> Packet {
+        pub transaction revise_packet(a: Arena<2, PacketNode>, index: u32, x: Packet, split: bool) -> Packet {
             let q = node(a, index);
-            let old = read(a[q].value);
+            let old = read(a[q].item);
             write(a.root, q);
-            write(a[q].link[1], q);
+            write(a[q].next, q);
             if split {
-                write(a[q].value.active, x.active);
-                write(a[q].value.offset, x.offset);
-                write(a[q].value.tag, x.tag);
-                write(a[q].value.total, x.total);
-                write(a[q].value.done, x.done);
-                write(a[q].value.count, x.count);
+                write(a[q].item.active, x.active);
+                write(a[q].item.offset, x.offset);
+                write(a[q].item.tag, x.tag);
+                write(a[q].item.total, x.total);
+                write(a[q].item.done, x.done);
+                write(a[q].item.count, x.count);
                 return old;
             }
-            write(a[q].value, x);
+            write(a[q].item, x);
             old
         }
 
-        // The stack uses the second link so the link offsets follow all eight words.
-        pub transaction push_packet(p: Pool<2, 2, Packet>, x: Packet) -> Packet {
+        // The stack link follows all eight words of the packet.
+        pub transaction push_packet(p: Pool<2, PacketNode>, x: Packet) -> Packet {
             let fresh = alloc(p);
-            let cleared = read(p[fresh].value);
+            let cleared = read(p[fresh].item);
             let head = read(p.root);
-            write(p[fresh].value, x);
-            write(p[fresh].link[1], head);
+            write(p[fresh].item, x);
+            write(p[fresh].next, head);
             write(p.root, fresh);
             cleared
         }
 
-        pub transaction take_packet(p: Pool<2, 2, Packet>) -> Packet {
+        pub transaction take_packet(p: Pool<2, PacketNode>) -> Packet {
             let q = read(p.root);
             if is_null(q) { retry(); }
             let old = Packet {
-                active: read(p[q].value.active),
-                offset: read(p[q].value.offset),
-                tag: read(p[q].value.tag),
-                total: read(p[q].value.total),
-                done: read(p[q].value.done),
-                count: read(p[q].value.count),
+                active: read(p[q].item.active),
+                offset: read(p[q].item.offset),
+                tag: read(p[q].item.tag),
+                total: read(p[q].item.total),
+                done: read(p[q].item.done),
+                count: read(p[q].item.count),
             };
-            write(p.root, read(p[q].link[1]));
+            write(p.root, read(p[q].next));
             free(p, q);
             old
         }

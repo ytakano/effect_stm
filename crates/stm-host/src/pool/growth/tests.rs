@@ -6,7 +6,13 @@ const LIMIT: Duration = Duration::from_secs(5);
 use stm_backends::{Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf};
 use stm_spi::{Attempt, ConflictReason};
 
-pub(super) type Db<B> = PoolStore<B, 14, 2, 2, 1>;
+// Use record-shaped payloads to exercise offsets beyond a single word.
+pub(super) struct Words<const C: usize>;
+impl<const C: usize> NodeCells for Words<C> {
+    const CELLS: usize = C;
+}
+
+pub(super) type Db<B> = PoolStore<B, 14, 2, 2, Words<2>>;
 
 #[derive(Default)]
 pub(super) struct Probe {
