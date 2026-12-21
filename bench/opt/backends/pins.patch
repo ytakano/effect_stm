@@ -1,0 +1,121 @@
+--- a/crates/stm-backends/src/layout.rs
++++ b/crates/stm-backends/src/layout.rs
+@@ -18 +18 @@
+-    #[cfg(feature = "2plsf-bounded")]
++    #[cfg(any(feature = "2plsf-bounded", feature = "tl2-bounded"))]
+@@ -44 +44 @@
+-    #[cfg(feature = "2plsf-bounded")]
++    #[cfg(any(feature = "2plsf-bounded", feature = "tl2-bounded"))]
+@@ -99 +99 @@
+-    #[cfg(feature = "2plsf-bounded")]
++    #[cfg(any(feature = "2plsf-bounded", feature = "tl2-bounded"))]
+--- a/crates/stm-backends/src/tl2.rs
++++ b/crates/stm-backends/src/tl2.rs
+@@ -293 +293,3 @@
+-    fn prepare(&mut self, limit: Version) -> Result<Version, Fault> {
++    // The drop test stops just before publication.
++    fn prepare<const PUBLISH: bool>(&mut self, limit: Version) -> Result<(), Fault> {
++        let mut pins = [const { None }; W];
+@@ -295,2 +297,4 @@
+-        for (slot, saved) in log.sorted_write_metadata() {
+-            let lock = &self.layout.get(&self.store.cells, slot)?.lock;
++        // The log has at most W entries, including the fixed prefix.
++        for (dst, (slot, saved)) in pins.iter_mut().zip(log.sorted_write_metadata()) {
++            let pin = self.layout.get(&self.store.cells, slot)?;
++            let lock = &pin.lock;
+@@ -304,0 +309,5 @@
++            if L::SEGMENTED {
++                // One pin per distinct write, in lock order. Retain the
++                // entire prefix through validation and both store passes.
++                *dst = Some(pin);
++            }
+@@ -341 +350,9 @@
+-        Ok(wv << 1)
++        if PUBLISH {
++            let writes = log.writes();
++            if L::SEGMENTED {
++                Self::publish(writes, &pins, wv << 1);
++            } else {
++                Self::publish(writes, &&self.store.cells[..], wv << 1);
++            }
++        }
++        Ok(())
+@@ -349,4 +366 @@
+-        if let Err(fault) = self
+-            .prepare(limit)
+-            .and_then(|version| self.publish(version))
+-        {
++        if let Err(fault) = self.prepare::<true>(limit) {
+@@ -361,6 +375,6 @@
+-    fn publish(&self, version: Version) -> Result<(), Fault> {
+-        // The log stays in lock order throughout both publication passes.
+-        let writes = self.scratch.log.writes();
+-        let pins = self
+-            .layout
+-            .destinations::<W, _>(&self.store.cells, writes)?;
++    fn publish(
++        writes: &[stm_spi::Entry<Version>],
++        pins: &impl Destinations<Cell>,
++        version: Version,
++    ) {
++        // Finish all external dereferences before the first store.
+@@ -374 +387,0 @@
+-        Ok(())
+--- a/crates/stm-backends/src/tl2/tests.rs
++++ b/crates/stm-backends/src/tl2/tests.rs
+@@ -502 +502 @@
+-    tx.prepare(MAX_VERSION).unwrap();
++    tx.prepare::<false>(MAX_VERSION).unwrap();
+@@ -568,0 +569,52 @@
++}
++
++#[test]
++fn segmented_commit_reuses_lock_pins_and_recovers_from_a_busy_second_lock() {
++    struct Counted<'a> {
++        cells: &'a [Cell],
++        lookups: &'a core::cell::Cell<usize>,
++    }
++    impl SegmentGuard<Cell> for Counted<'_> {
++        type Cell<'a>
++            = &'a Cell
++        where
++            Self: 'a;
++
++        fn cell(&self, offset: usize) -> Option<&Cell> {
++            self.lookups.set(self.lookups.get() + 1);
++            self.cells.get(offset)
++        }
++    }
++
++    let store = Tl2::init([]);
++    let cells = [10, 20, 30, 40].map(Tl2::init_cell);
++    let lookups = core::cell::Cell::new(0);
++    let table = || Counted {
++        cells: &cells,
++        lookups: &lookups,
++    };
++    let mut scratch = Tl2::scratch::<0, 10>();
++    cells[1].lock.store(1, SeqCst);
++    let mut tx = Tl2::begin_with_segments(&store, &mut scratch, table()).unwrap();
++    tx.write(1, 99).unwrap();
++    tx.write(0, 98).unwrap();
++    assert_eq!(tx.commit(), Err(Fault::Conflict(WriteLock)));
++    assert_eq!(store.clock.load(SeqCst), 0);
++    assert_eq!(cells.each_ref().map(|c| c.lock.load(SeqCst)), [0, 1, 0, 0]);
++    assert_eq!(
++        cells.each_ref().map(|c| c.value.load(SeqCst)),
++        [10, 20, 30, 40]
++    );
++    cells[1].lock.store(0, SeqCst);
++
++    lookups.set(0);
++    let mut tx = Tl2::begin_with_segments(&store, &mut scratch, table()).unwrap();
++    for slot in [3, 2, 0, 1] {
++        tx.write(slot, 50 + slot as u32).unwrap();
++    }
++    tx.commit().unwrap();
++    // Four checks at write time and four lock acquisitions. No third pass.
++    assert_eq!(lookups.get(), 8);
++    assert_eq!(store.clock.load(SeqCst), 1);
++    assert_eq!(cells.each_ref().map(|c| c.lock.load(SeqCst)), [2; 4]);
++    assert_eq!(cells.map(Tl2::into_value), [50, 51, 52, 53]);
