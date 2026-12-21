@@ -1,5 +1,5 @@
 use super::*;
-use stm_workloads::loops;
+use stm_workloads::explicit::loops;
 
 #[test]
 fn g02_g04_sum_search_and_fill() {

@@ -1,1 +1,5 @@
 //! Host-side support for backend conformance and differential testing.
+
+// Keep the public examples executable without adding host dependencies to stm.
+#[doc = include_str!("../../../docs/shared.md")]
+pub mod shared {}

@@ -14,8 +14,9 @@
 今回の OPT6〜OPT10 に限り通常起動で採否を決めた。続いて[メモリ順序の最適化候補を検証](#メモリ順序の検証と最適化)（WM1〜WM2）した。
 WM2 に続き、[コンテナ（I18）](transactional_containers.md)、[名前付きノード参照（I24）](node_references.md)、[列挙型のノード（I21）](enum_nodes.md)を完了した。
 [型付き Layout への移行（I27）](typed_layout.md)の[実装・検証結果](../docs/typed_layout_validation.md)を記録した。
-**次の作業は[共有状態 DSL（`pub shared`）の実装と利用ドキュメント整備](shared.md)（SH1〜SH7、未実装）である。**
-SH7 完了後、M6-3b の手書き比較と M6-3c の資源計測、続いて D5a・WM3a に進む。
+[共有状態 DSL（`pub shared`）の実装と利用ドキュメント整備](shared.md)（SH1〜SH7）を完了し、
+[検証結果と資源差](../docs/shared_validation.md)を記録した。
+次は M6-3b の手書き比較と M6-3c の資源計測、続いて D5a・WM3a に進む。
 基準と追加実験の本測定には同じリビジョンを使う。第7節の本測定条件は計画値である。
 
 **標準5負荷の短縮試験**　[既存3方式の120行](../bench/smoke.toml)と[追加4方式を含む全7方式の280行](../bench/smoke-seven.toml)で、同じ取引と入力を使う。
@@ -25,7 +26,7 @@ SH7 完了後、M6-3b の手書き比較と M6-3c の資源計測、続いて D5
 
 | 優先度 | 前案で解消すべき点 | 採用する設計と確認方法 |
 |---|---|---|
-| P0 | `TVar` に版とロックを埋め込むと全方式がTL2のメモリ費用を負う | 公開する `TVar` はストアに属するハンドルとする。データ配置と試行用領域は方式ごとの関連型にする。方式別に実バイト数を報告する |
+| P0 | `TVar` に版とロックを埋め込むと全方式がTL2のメモリ費用を負う | 共有名は束縛先のストア内のセルを指す。データ配置と試行用領域は方式ごとの関連型にする。方式別に実バイト数を報告する |
 | P0 | トランザクション本体の実行時間は、Global Lockの保持時間やTL2・NOrecの競合と再検証の頻度に影響する | 全方式で同じTIRから生成したRust関数を測定する。参照インタプリタはホストの差分テストに限定する |
 | P0 | 任意のRust式やコールバックを通すと、再試行時に外部処理が繰り返される | 型とEffectを検証したTIRの各命令を固定のRust構文へ変換する。禁止構文、未検証の入力、公開APIの境界を検査する |
 | P0 | コミット結果の一致だけでは、中止した試行が途中で観測した不整合を検出できない | 読み出しが値を返す時点を仕様に含める。小規模履歴の全接頭辞でopacityを検査する |
@@ -45,65 +46,60 @@ SH7 完了後、M6-3b の手書き比較と M6-3c の資源計測、続いて D5
 
 ## 2. 公開APIと差し替え方法
 
-本節の例は I27 時点の現行 API を示す。[次期 API の設計](shared.md)では、取引からインスタンスごとの共有変数を直接読み書きする。
-従来の低レベル指定は既定で無効の `explicit-layout` 機能に移す予定である。
+標準 API は [共有状態 DSL](shared.md) を使う。各方式が同じ取引を実行し、共有状態は
+`bind` したインスタンスに属する。利用者は型と論理容量を決め、生成器が物理配置とログ上限を決める。
+[利用ガイド](../docs/shared.md)に依存関係、固定容量とホスト構成の例を示す。
 
 ### 2.1 利用者が書くトランザクション
 
-[型付き Layout の移行手順](../docs/typed_layout.md)に従い、取引と補助関数の全領域に要素型を明記する。
-利用者は初期値、領域名、領域内の論理添字を指定する。生成器が配置とセル数を決め、`with_layout` でストアを構築する。
-
-`stm_module!` はRustに似た専用構文を受け取る。次の送金はすべての方式、テスト、ベンチマークで同一の定義を利用する。最初に実装する一連の動作試験にも使う。
+送金では同一口座を `abort(1)`、残高不足を `abort(2)` とする。出金の仮書込みを済ませた後でも、
+入金先の加算がオーバーフローすれば出金を破棄する。計測用の[共通定義](../crates/stm-workloads/src/shared/bank.rs)は
+配列を1,024語に拡げ、同じ順に操作する。
 
 ```rust
-use stm::stm_module;
+use stm::{Policy, stm_module};
+use stm_backends::Tl2;
 
 stm_module! {
     pub mod bank {
-        pub transaction transfer(from: Var<u32>, to: Var<u32>, amount: u32) -> u32 {
-            if same_slot(from, to) { abort(1); }
-            let a = read(from);
+        pub shared { accounts: [u32; 2] = [1000, 500] }
+
+        pub transaction transfer(from: u32, to: u32, amount: u32) -> u32 {
+            if from == to { abort(1); }
+            let a = read(accounts[from]);
             if a < amount { abort(2); }
-            let b = read(to);
+            let b = read(accounts[to]);
             let left = a - amount;
-            write(from, left);
-            write(to, b + amount);
+            write(accounts[from], left);
+            write(accounts[to], b + amount);
             left
         }
     }
 }
-```
 
-`abort(1)` は同一口座、`abort(2)` は残高不足を示す。加減算は検査付きとする。入金先の加算がオーバーフローした場合、記録済みの出金も破棄する。これを全方式に共通のロールバック試験にする。
-
-```rust
-use bank::{Context, Layout, Stm};
-use stm::{Backend, Error, Policy};
-
-fn example<B: Backend>() -> Result<(), Error> {
-    let db = Stm::<B>::with_layout(Layout::fixed::<u32, 2>([1_000, 500]))?;
-    let mut cx = Context::<B, 8, 4>::new();
-    let policy = Policy::max_attempts(4)?;
-    let from = db.values().at(0)?;
-    let to = db.values().at(1)?;
-    let report = {
-        let call = bank::transfer::bind(&db, from, to, 100)?;
-        call.run(&mut cx, policy)
-    };
-    let left = report.result?;
-    assert_eq!(left, 900);
-    assert_eq!(db.into_values(), [900, 600]);
-    Ok(())
+fn main() {
+    let db = bank::Stm::<Tl2>::new().unwrap();
+    let mut cx = bank::Context::<Tl2>::new();
+    let policy = Policy::max_attempts(4).unwrap();
+    let call = bank::transfer::bind(&db, 0, 1, 100).unwrap();
+    let report = call.run(&mut cx, policy);
+    assert_eq!(report.result, Ok(900));
+    assert_eq!(db.into_values().accounts, [900, 600]);
 }
 ```
 
-- `Layout::fixed::<u32, L>` は単一の `u32` 配列を受け取る。名前付きの `pub layout` は複数の `Fixed<L, T>` と、高々一つの Arena または Pool を持てる。整数・真偽値・参照を含まない構造体と列挙型を Fixed で扱える。
-- `at(i)`、`array()`、`slice::<K>(start)` はそれぞれ1要素、全体、連続する K 要素を選ぶ。別名は同じ型の要素境界に限る。ハンドルに公開フィールドや物理位置を取るコンストラクタを設けない。
-- `Stm::<B>::with_layout` の戻り値は配置ごとに決まる。単独の Fixed は `into_values()` で `[T; L]` に戻す。複合配置は名前付きの値として回収し、参照は Arena 内の論理添字に戻す。Pool の管理語や内部ストアは返さない。
-- ハンドルは所有者を借用する。`bind` は `core::ptr::eq` で所有者を照合し、同じ型の別ストアも `ForeignStore` で0試行のまま拒否する。試行ごとにローカル変数とログを初期化し、束縛済みの入力を再利用する。
-- 固定長 Pool は満杯で `WouldBlock` を返す。[区画版](../crates/stm-host/README.md#区画版の-dsl)では `stm_host::segmented(layout)` を渡す。通常の `run` は区画を追加しない。実際の空き不足に対する追加と再投入は [run_with_growth](typed_layout.md#3-ホスト側の自動拡張) で上限を指定する。
-- `Context<B, R, W>` はワーカーごとの再利用領域である。実行中は `&mut` で排他的に借用する。試行終了時に作業領域からストアへの借用を解消する。
-- `Report<T>` は `result: Result<T, Error>`、`attempts`、`conflicts` を持つ。コミット成功時にだけ `Ok(T)` を返す。通知やIOは呼び出し元で行う。外部システムへの配送保証は別途設計する。
+- `pub shared` には単一値、配列、Queue、Deque、List、Map、Set を同時に宣言できる。
+  値と配列は整数、真偽値、参照を持たない構造体・列挙型を扱う。定数添字を生成時に、動的添字を実行時に検査する。
+- `new` は既定値がそろう場合に使える。`with_initial(Initial { ... })` は型付きの値を実行前に一度だけ受け取る。
+  `into_values` はストアを消費し、宣言名で値を回収する。コンテナは空から始め、回収後は順に走査できる。
+- `Context<B>` は全取引の読取・書込上限を満たすワーカー別の作業領域である。同じ入力で競合時だけ再試行する。
+  `stm::containers::Report` には結果、初回を含む試行回数、競合回数と理由、不足情報を記録する。
+  成功時だけ `Ok` になる。通知や I/O は取引外で行う。
+- `#[growable]` のあるコンテナにはホストの所有者とバイト予算を使う。通常の `run` は区画を増やさない。
+  [run_with_growth](../docs/shared.md#ホストでの拡張と回復) は取引外で空きを再確認し、追加・再投入の上限を守る。
+- [型付き Layout](../docs/typed_layout.md)、`pub store`、ハンドル、Arena や各 Pool の明示指定は
+  `stm/macros` と `stm/explicit-layout` を有効にした別モジュールで使う。旧ワークロードの入口は
+  `stm-workloads/explicit-layout` を有効にした `stm_workloads::explicit` である。
 
 ### 2.2 ベンチマークからの選択
 
@@ -852,7 +848,7 @@ D5a・WM3aで全実験の予定表をまとめる。設定・モード別に、�
 
 ### 9.2 実装順
 
-[I27](typed_layout.md) に続いて[共有状態 DSL](shared.md) を実装し、利用ドキュメントを整えてから測定を準備する。HX90 で本測定をまとめて行う。実装・短縮試験・実機測定・再集計の完了を区別する。
+[I27](typed_layout.md) に続いて[共有状態 DSL](shared.md) を実装し、[利用ガイド](../docs/shared.md)と[検証記録](../docs/shared_validation.md)を整備した。次に M6-3b・M6-3c で比較と測定を準備する。HX90 で本測定をまとめて行う。実装・短縮試験・実機測定・再集計の完了を区別する。
 
 1. **実装と検証**　M6-3a → D1〜D4 → RB1〜RB5 → #9 → #10 → #11 → VW1〜VW4 → OPT1〜OPT5 → OPT6〜OPT10 → WM1〜WM2 → #18 → #24 → #21 → #27 → SH1〜SH7。両幅で区画をまたぐ取引と全利用者停止後の保守を検証する。VW4 の実装を保存し、`SeqCst` のまま各変更の効果を測る。OPT5 の結果を基に区画版 TL2 と DSL の特殊化を優先して再評価する。OPT10 で確定した実装を使って弱メモリ下の検証範囲を決める。
 2. **本測定の準備**　M6-3b・3c → D5a・WM3a。手書き比較と資源計測を整え、対象構成を固定する。短縮試験で保存量・時間と復旧手順を確認する。
@@ -930,7 +926,7 @@ D1〜D5bの詳細は[区画追加の実装順とマージ条件](segmented_pool.
 | [x] | [I24　名前付きノード参照](node_references.md) ／ I18 | 参照をローカル値、補助関数の引数・戻り値、ノードの名前付きフィールドとして扱う。固定リンク数を廃止 | 領域と世代の検査、既存構造の移行、差分試験、区画の再利用と上限の確認 |
 | [x] | [I21　列挙型のノード](enum_nodes.md) ／ I24 | Arena、固定長・区画版 Pool に列挙値を格納し、コンテナの値も match で分解 | 格納表現、世代、上限、競合・中止履歴を検査し、生成コードと参照実行を照合 |
 | [x] | [I27　型付き Layout への移行](typed_layout.md) ／ I21 | 要素型を必須にし、固定長領域、Arena、固定長・区画版 Pool、コンテナを移行。ホストで明示的な自動拡張を提供 | I27-1〜8 を検証し、旧公開 API を廃止。PR のマージ、Issue のクローズ、ローカルの main への反映を確認 |
-| [ ] | [SH1〜SH7　共有状態 DSL の実装と利用ドキュメント整備](shared.md) ／ I27 | `pub shared` による初期値の指定と直接アクセス、ログ容量の自動算出、統一したコンテナ API と明示的な `growable` を実装 | 既存の利用箇所を原則として新 API に移行。利用例と移行手順を検証し、SH7 までの受入条件を満たす |
+| [x] | [SH1〜SH7　共有状態 DSL の実装と利用ドキュメント整備](shared.md) ／ I27 | `pub shared` による初期値の指定と直接アクセス、ログ容量の自動算出、統一したコンテナ API と明示的な `growable` を実装 | 既存の利用箇所を原則として新 API に移行。[利用例と移行手順を検証](../docs/shared_validation.md)し、SH7 までの受入条件を満たす |
 
 [WM2 の判定](../verification/weak-memory/README.md#判定と-wm3-への引継ぎ)では、7 方式の 8 候補を個別に検査した。
 同期付きの引渡しなど方式別の前提を満たす固定長 13 構成と FreeList 区画版 15 構成を安全性の面から比較可能とした。

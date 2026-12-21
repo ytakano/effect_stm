@@ -6,6 +6,7 @@ mod results;
 use crate::placement::{Environment, pin};
 use anyhow::{Result, ensure};
 use engines::{Engine, Single, Split};
+use lanes::Stm;
 use results::Row;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -13,7 +14,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use stm::containers::{Failure, Report};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::bench_containers::lanes::Stm;
+#[cfg(feature = "explicit-layout")]
+use stm_workloads::bench_containers::explicit as lanes;
+#[cfg(not(feature = "explicit-layout"))]
+use stm_workloads::bench_containers::lanes;
+
+// The optional comparison uses the original block deque and all three
+// explicit tree shapes, including fanout eight for the composite workload.
+#[cfg(feature = "explicit-layout")]
+const COMPOSITE_MAP: Work = Work::Map(8, false);
+#[cfg(not(feature = "explicit-layout"))]
+const COMPOSITE_MAP: Work = Work::Map(4, false);
 
 const REQUESTS: usize = 512;
 const SEEDS: u32 = 12;
@@ -22,6 +33,7 @@ const SEEDS: u32 = 12;
 enum Work {
     Queue,
     RingDeque,
+    #[cfg(feature = "explicit-layout")]
     VecDeque,
     List,
     Composite,
@@ -122,8 +134,19 @@ fn schedule(cores: usize, mut visit: impl FnMut(Job, u32) -> Result<()>) -> Resu
     ensure!(cores > 0, "no workers");
     use Method::*;
     use Work::*;
-    let mut work = vec![Queue, RingDeque, VecDeque, List, Composite];
-    for f in [4, 8, 16] {
+    let mut work = vec![
+        Queue,
+        RingDeque,
+        #[cfg(feature = "explicit-layout")]
+        VecDeque,
+        List,
+        Composite,
+    ];
+    #[cfg(feature = "explicit-layout")]
+    let fanouts = [4, 8, 16];
+    #[cfg(not(feature = "explicit-layout"))]
+    let fanouts = [4];
+    for f in fanouts {
         for range in [false, true] {
             work.extend([Map(f, range), Set(f, range)]);
         }
@@ -184,7 +207,7 @@ fn initialize<E: Engine>(db: &E, job: Job) -> Result<()> {
             };
             if job.work == Work::Composite {
                 single(db, &mut cx, job, Work::Queue, op)?;
-                single(db, &mut cx, job, Work::Map(8, false), op)?;
+                single(db, &mut cx, job, COMPOSITE_MAP, op)?;
             } else {
                 single(db, &mut cx, job, job.work, op)?;
             }
@@ -232,7 +255,7 @@ impl Expected {
         };
         if job.work == Composite {
             check_length(Queue)?;
-            check_length(Map(8, false))?;
+            check_length(COMPOSITE_MAP)?;
         } else {
             check_length(job.work)?;
         }
@@ -241,7 +264,7 @@ impl Expected {
                 |work, action| single(db, &mut cx, job, work, Request { lane, key, action });
             if matches!(job.work, Map(..) | Composite) {
                 let work = if job.work == Composite {
-                    Map(8, false)
+                    COMPOSITE_MAP
                 } else {
                     job.work
                 };
@@ -255,7 +278,12 @@ impl Expected {
                     get(Queue, Action::Update)? == (key + self.rotations) % n,
                     "queue order mismatch"
                 ),
-                RingDeque | VecDeque => ensure!(
+                #[cfg(feature = "explicit-layout")]
+                VecDeque => ensure!(
+                    get(job.work, Action::Update)? == n - 1 - (key + self.rotations) % n,
+                    "block deque order mismatch"
+                ),
+                RingDeque => ensure!(
                     get(job.work, Action::Update)? == n - 1 - (key + self.rotations) % n,
                     "deque order mismatch"
                 ),
@@ -321,7 +349,7 @@ fn trial<E: Engine>(
     cpus: &[usize],
     stream: &[[Request; REQUESTS]],
 ) -> Result<Row> {
-    let db = E::default();
+    let db = E::empty()?;
     initialize(&db, job)?;
     ensure!(
         cpus.len() == job.workers && stream.len() == job.workers,
@@ -481,7 +509,14 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(rows, 32640);
+        assert_eq!(
+            rows,
+            if cfg!(feature = "explicit-layout") {
+                32640
+            } else {
+                15360
+            }
+        );
         for [forward, reverse] in orders.as_chunks::<2>().0 {
             assert!(forward.iter().eq(reverse.iter().rev()));
         }
@@ -523,7 +558,7 @@ mod tests {
             }
             let single = Single::default();
             let split = Split::default();
-            let stm = Stm::<Tl2>::new();
+            let stm = Stm::<Tl2>::empty()?;
             initialize(&single, job)?;
             initialize(&split, job)?;
             initialize(&stm, job)?;
@@ -547,7 +582,14 @@ mod tests {
             checked += 1;
             Ok(())
         })?;
-        assert_eq!(checked, 34);
+        assert_eq!(
+            checked,
+            if cfg!(feature = "explicit-layout") {
+                34
+            } else {
+                16
+            }
+        );
         Ok(())
     }
 }

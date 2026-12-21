@@ -1,5 +1,5 @@
 use super::*;
-use stm_workloads::values::{Context, Layout, Stm, Update, advance, enable, scatter};
+use stm_workloads::explicit::values::{Context, Layout, Stm, Update, advance, enable, scatter};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Change(bool);

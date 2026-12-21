@@ -12,6 +12,18 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     expand_sets(input, None)
 }
 
+/// The default entry accepts only shared declarations, independently of
+/// the set of physical pool policies selected by the application.
+pub fn expand_shared(input: TokenStream) -> Result<TokenStream> {
+    if !crate::containers::has_shared(&input) {
+        return Err(Error::new(
+            Span::call_site(),
+            "expected pub shared { value: u32 = 0, } and read(value); enable stm/explicit-layout for pub layout, pub store or region handles",
+        ));
+    }
+    expand(input)
+}
+
 /// Build one specialized implementation per selected policy. In particular,
 /// an unselected linear scan cannot make a hierarchical-only build fail.
 pub fn expand_for(
@@ -29,7 +41,7 @@ fn expand_sets(input: TokenStream, selected: Option<&[Selection]>) -> Result<Tok
         _ => return Err(Error::new(Span::call_site(), "use stm::stm_module!")),
     };
     let tokens: TokenStream = tokens.collect();
-    if crate::containers::has_store(&tokens) {
+    if crate::containers::has_shared(&tokens) || crate::containers::has_store(&tokens) {
         return crate::containers::expand(tokens, quote!(#runtime));
     }
     let (module, variants) = match selected {

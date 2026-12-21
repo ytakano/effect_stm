@@ -5,7 +5,7 @@
 mod backends;
 
 use stm::{Backend, Error, Policy, Report};
-use stm_workloads::{layout, nodes, pools, ring};
+use stm_workloads::explicit::{layout, nodes, pools, ring};
 
 fn policy() -> Policy {
     Policy::max_attempts(4).unwrap()

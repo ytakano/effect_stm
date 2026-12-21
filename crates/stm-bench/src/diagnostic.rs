@@ -651,31 +651,27 @@ mod tests {
         fn check<B: Backend>(backend: &str, kind: Kind) {
             let mut summary = Summary::new(1);
             let initial_tail = if kind == Kind::Enqueue { 255 } else { 0 };
-            let db = ring::Stm::<Measured<B>>::with_layout(ring::Ring {
+            let db = ring::Stm::<Measured<B>>::with_initial(ring::Initial {
                 queue: [0; 256],
-                head: [0],
-                tail: [initial_tail],
+                head: 0,
+                tail: initial_tail,
             })
             .unwrap();
             let mut cx = ring::Context::<_, EXTENDED_R, W>::new();
-            let q = db.queue().array();
-            let head = db.head().at(0).unwrap();
-            let tail = db.tail().at(0).unwrap();
             let policy = stm::Policy::max_attempts(8).unwrap();
             let report = if kind == Kind::Enqueue {
-                ring::enqueue::bind(&db, q, head, tail, 9)
-                    .unwrap()
-                    .run(&mut cx, policy)
+                ring::enqueue::bind(&db, 9).unwrap().run(&mut cx, policy)
             } else {
-                ring::dequeue::bind(&db, q, head, tail)
-                    .unwrap()
-                    .run(&mut cx, policy)
+                ring::dequeue::bind(&db).unwrap().run(&mut cx, policy)
             };
-            assert_eq!(report.result, Err(stm::Error::WouldBlock));
+            assert_eq!(
+                report.result,
+                Err(stm::containers::Failure::Stm(Fault::WouldBlock))
+            );
             let values = db.into_values();
             assert_eq!(values.queue, [0; 256]);
-            assert_eq!(values.head, [0]);
-            assert_eq!(values.tail, [initial_tail]);
+            assert_eq!(values.head, 0);
+            assert_eq!(values.tail, initial_tail);
             summary.record(0);
             summary
                 .finish(
@@ -838,13 +834,12 @@ mod tests {
         D::begin(&store, &mut cx).unwrap().commit().unwrap();
         assert_eq!(D::into_values(store), [1]);
 
-        let db =
-            bank::Stm::<Measured<NorecWithCounters>>::with_layout(bank::Layout::fixed::<u32, 1>([
-                0,
-            ]))
-            .unwrap();
+        let db = bank::Stm::<Measured<NorecWithCounters>>::with_initial(bank::Initial {
+            values: [0; 1024],
+        })
+        .unwrap();
         let mut cx = bank::Context::<_, 1, 1>::new();
-        let call = bank::increment::bind(&db, db.values().at(0).unwrap()).unwrap();
+        let call = bank::increment::bind(&db, 0).unwrap();
         assert_eq!(
             call.run(&mut cx, stm::Policy::max_attempts(1).unwrap())
                 .result,

@@ -16,7 +16,7 @@ EXECUTE = "stm_bench::measure::execute"
 TRANSACTIONS = ("increment", "transfer", "read8", "bit_flip", "enqueue", "dequeue",
                 "sum8", "contains8", "swap_front")
 PADDED = ("enqueue", "dequeue", "contains8", "swap_front")
-PADDED_MARKER = "\n// stm-bench::measure::padded\n"
+PADDED_MARKER = "\n// stm-workloads::shared::measured\n"
 
 
 def sha256(path):
@@ -89,6 +89,8 @@ def build(diagnostic, version64, features, target_dir):
         if message["reason"] != "compiler-artifact":
             continue
         name = message["target"]["name"]
+        if name in {"stm", "stm_macros", "stm_workloads"} and "explicit-layout" in message["features"]:
+            raise SystemExit(f"unexpected explicit-layout in {name}")
         if name == "stm_backends":
             enabled = set(message["features"])
             if "test-hooks" in enabled or ("version64" in enabled) != version64:
@@ -169,6 +171,33 @@ def check_paths(out, diagnostic, version64=False):
         raise SystemExit("missing execute disassembly")
 
 
+def check_expansion(source, expected):
+    # The shared emitter uses const M on run_inner, with R and W preceding
+    # it. Check each complete entry body so the forced metered path cannot
+    # mask an absent or inverted budget check in the ordinary entry.
+    metered = "self.run_inner::<R,W,true>(cx,policy)"
+    static = "self.run_inner::<R,W,false>(cx,policy)"
+    entries = {
+        "run": "{ifpolicy.instruction_budget()>=K{" + static + "}else{" + metered + "}}",
+        "run_metered": "{" + metered + "}",
+    }
+    parts = re.split(r"\bpub mod (\w+)\s*\{", source)
+    found = set()
+    for name, body in zip(parts[1::2], parts[2::2]):
+        if name not in expected:
+            continue
+        code = re.sub(r"\s+", "", body)
+        if not re.search(r"fnrun_inner<[^>]*constM:__p::bool,?>", code):
+            raise SystemExit(f"incomplete workload expansion for {name}")
+        for entry, required in entries.items():
+            signatures = list(re.finditer(f"pubfn{entry}" + r"<[^{};]*(?=\{)", code))
+            if len(signatures) != 1 or not code.startswith(required, signatures[0].end()):
+                raise SystemExit(f"invalid budget dispatch for {name}::{entry}")
+        found.add(name)
+    if set(expected) - found:
+        raise SystemExit("incomplete workload expansion")
+
+
 def check_evidence(out, diagnostic, version64=False):
     binary = check_artifact(json.loads((out / "artifact.json").read_text()), diagnostic, version64)
     files = inventory(out)
@@ -183,10 +212,8 @@ def check_evidence(out, diagnostic, version64=False):
     if required - set(re.findall(r"^(\S+) v\d", tree, re.M)):
         raise SystemExit("incomplete runtime dependency tree")
     shared, _, padded = (out / "expanded.rs").read_text().partition(PADDED_MARKER)
-    for source, expected in [(shared, TRANSACTIONS), (padded, PADDED)]:
-        modules = set(re.findall(r"\bpub mod (\w+)\s*\{", source))
-        if set(expected) - modules or "fn run_inner" not in source or "METERED" not in source:
-            raise SystemExit("incomplete workload expansion")
+    check_expansion(shared, TRANSACTIONS)
+    check_expansion(padded, PADDED)
     check_paths(out, diagnostic, version64)
     return files
 
@@ -213,12 +240,12 @@ def collect(out, diagnostic=False, version64=False):
         with (out / name).open("wb") as f:
             subprocess.run(cmd, check=True, stdout=f)
             if name == "expanded.rs":
-                # The measured ring and list are generated inside the binary.
+                # Preserve a separate expansion of the 1,024-cell variants.
                 f.write(PADDED_MARKER.encode())
                 f.flush()
                 subprocess.run(["cargo", "+stable", "expand", "--locked", "--release",
-                                "-p", "stm-bench", "--bin", "stm-bench", *features, *target_dir,
-                                "measure::padded"], check=True, stdout=f)
+                                "-p", "stm-workloads", *target_dir,
+                                "shared::measured"], check=True, stdout=f)
     files = check_evidence(out, diagnostic, version64)
     (out / "hashes.json").write_text(json.dumps(files, indent=2))
     print("Review the evidence before approval.", files["stm-bench"])

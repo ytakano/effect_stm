@@ -18,6 +18,18 @@ else:
 REVISION = b"e" * 40
 
 
+def expansion(transactions):
+    return "".join(
+        f"pub mod {tx} {{ fn run_inner<const R: __p::usize, const W: __p::usize, const M: __p::bool>() {{}} "
+        "pub fn run_metered<const R: __p::usize, const W: __p::usize>() { "
+        "self.run_inner::<R, W, true>(cx, policy) } "
+        "pub fn run<const R: __p::usize, const W: __p::usize>() { "
+        "if policy.instruction_budget() >= K { self.run_inner::<R, W, false>(cx, policy) } "
+        "else { self.run_inner::<R, W, true>(cx, policy) } } }\n"
+        for tx in transactions
+    )
+
+
 class AuditTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(contextlib.chdir(self.enterContext(tempfile.TemporaryDirectory())))
@@ -75,10 +87,8 @@ class AuditTest(unittest.TestCase):
             "objdump": "".join(f"{a:x} <{name}>:\n" for a, name in rows[1:]),
             "tree": "".join(f"{name} v0.1.0\n" for name in
                             ["stm-bench", "stm", "stm-workloads", "stm-backends", "stm-spi"]),
-            "expand": "".join(f"pub mod {tx} {{fn run_inner<const METERED: bool>() {{}}}}\n"
-                              for tx in g05.TRANSACTIONS),
-            "padded": "".join(f"pub mod {tx} {{fn run_inner<const METERED: bool>() {{}}}}\n"
-                              for tx in g05.PADDED),
+            "expand": expansion(g05.TRANSACTIONS),
+            "padded": expansion(g05.PADDED),
         }
 
     def run_tool(self, cmd, *, stdout, check, **kwargs):
@@ -86,7 +96,7 @@ class AuditTest(unittest.TestCase):
         tool = cmd[2] if cmd[0] == "cargo" else cmd[0]
         if tool == "build":
             return subprocess.CompletedProcess(cmd, 0, "\n".join(map(json.dumps, self.messages)))
-        if tool == "expand" and cmd[-1] == "measure::padded":
+        if tool == "expand" and cmd[-1] == "shared::measured":
             tool = "padded"
         stdout.write(self.tools[tool].encode())
         return subprocess.CompletedProcess(cmd, 0)
@@ -107,13 +117,14 @@ class AuditTest(unittest.TestCase):
             self.assertFalse((self.out / "g05.json").exists())
             self.assertFalse(list(self.exe.parent.glob("*.g05.json")))
             build, tree, expand, padded, objdump, nm = [call.args[0] for call in self.runner.call_args_list]
-            self.assertEqual(padded[-1], "measure::padded")
-            self.assertEqual(padded[padded.index("--bin") + 1], "stm-bench")
-            for cmd in (build, tree, padded):
+            self.assertEqual(padded[-1], "shared::measured")
+            self.assertEqual(padded[padded.index("-p") + 1], "stm-workloads")
+            for cmd in (build, tree):
                 self.assertEqual("--features" in cmd, diagnostic)
                 if diagnostic:
                     self.assertEqual(cmd[cmd.index("--features") + 1], "diagnostic")
             self.assertNotIn("--features", expand)
+            self.assertNotIn("--features", padded)
             for cmd in (build, expand, padded):
                 self.assertIn("--locked", cmd)
                 self.assertIn("--release", cmd)
@@ -168,6 +179,8 @@ class AuditTest(unittest.TestCase):
             [], [self.artifact] * 2, [{}],
             [dict(self.artifact, executable=str(Path("target/diagnostic/release/stm-bench").absolute()))],
             [dict(self.artifact, features=["diagnostic"])],
+            [self.artifact, {"reason": "compiler-artifact", "target": {"name": "stm_workloads"},
+                             "features": ["explicit-layout"]}],
             [dict(self.artifact, profile={"test": True, "opt_level": "3"})],
             [self.artifact, {"reason": "compiler-artifact", "target": {"name": "stm_backends"},
                              "features": ["test-hooks"]}],
@@ -266,11 +279,38 @@ class AuditTest(unittest.TestCase):
             ("nm", self.tools["nm"] + "stm_conformance::hook\n"),
             ("expand", "pub mod increment {}"), ("objdump", "unrelated"),
             ("padded", self.tools["padded"].replace("swap_front", "wrong_transaction")),
+            ("padded", self.tools["padded"].replace("const M:", "const METERED:", 1)),
+            ("padded", self.tools["padded"].replace("W, false", "W, true", 1)),
+            ("expand", self.tools["expand"].replace("W, true", "W, false", 1)),
         ]):
             self.out = Path(str(i))
             with self.subTest(tool=tool), mock.patch.dict(self.tools, {tool: output}):
                 with self.assertRaises(SystemExit):
                     self.collect()
+
+    def test_budget_dispatch_is_checked_in_each_entry(self):
+        metered = "self.run_inner::<R, W, true>(cx, policy)"
+        static = "self.run_inner::<R, W, false>(cx, policy)"
+        branches = "{ " + static + " } else { " + metered + " }"
+        swapped = "{ " + metered + " } else { " + static + " }"
+        for i, (entry, before, after) in enumerate([
+            ("run", branches, swapped),
+            ("run", branches, "{ " + static + " }"),
+            ("run", branches, "{ " + static + " } else { " + static + " }"),
+            ("run", ">= K", "> K"),
+            ("run", ">= K", ">= 1"),
+            ("run", "pub fn run<", "pub fn missing<"),
+            ("run_metered", "pub fn run_metered<", "pub fn missing<"),
+            ("run_metered", metered, static),
+        ]):
+            for tool in ("expand", "padded"):
+                self.out = Path(f"budget-{i}-{tool}")
+                changed = self.tools[tool].replace(before, after, 1)
+                self.assertNotEqual(self.tools[tool], changed)
+                with self.subTest(i=i, tool=tool), mock.patch.dict(self.tools, {tool: changed}):
+                    with self.assertRaisesRegex(SystemExit, rf"invalid budget dispatch for \w+::{entry}$"):
+                        self.collect()
+                    self.assertFalse((self.out / "hashes.json").exists())
 
     def test_approval_requires_review_of_this_binary(self):
         self.collect()

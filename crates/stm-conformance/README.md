@@ -1,5 +1,11 @@
 # 並行実行の検査と再生
 
+[共有状態 DSL](../../docs/shared.md) の `common`、`transfer`、`sequential` は同じ入力でハンドル版とも照合する。
+`shared` は値・別名と失敗時の再利用、`shared_model` は独立モデル、`shared_storage` は回収と拡張を検査する。
+`opacity` の `shared::` は各語の直後に相手を実行し、`model` 有効時には固定部と区画が混在する例も検査する。
+以下の物理配置・ハンドル・世代・空き管理の例は `stm/explicit-layout` と
+`stm-workloads/explicit-layout` を有効にする。従来の命令数と計測版の差は[検証記録](../../docs/shared_validation.md)にまとめた。
+
 標準の取引は Global Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverse で検査する。
 共通試験では各方式で同じ AOT 取引を使い、C09 は方式ごとに 100 seed × 1,000 要求を
 独立した配列モデルと照合する。C04 の再試行回数や入力の評価回数は試験用の方式で検査する。
@@ -12,6 +18,7 @@
 
 ```sh
 cargo +stable test --locked -p stm-conformance --test common --test transfer --test sequential
+cargo +stable test --locked -p stm-conformance --test shared --test shared_model --test shared_storage
 cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 cargo +stable test --locked -p stm-bench --test cli
 ```
@@ -34,6 +41,7 @@ set -eu
 cargo +stable test --locked -p stm-backends --all-features
 cargo +stable test --locked -p stm-host --features version64 --lib
 cargo +stable test --locked -p stm-conformance --features version64 \
+  --test shared --test shared_model --test shared_storage \
   --test common --test transfer --test sequential --test pool_matrix --test differential \
   --test rebase --test seglist --test segmented --test segmented_matrix \
   --test typed_layout --test growth
@@ -601,7 +609,7 @@ cargo +stable test --locked -p stm-conformance --test pool_faults
 ## 固定プールの4構造
 
 [取引ソース](../stm-workloads/src/structures.rs)は全方式で共通。
-`stm_workloads::structures` で、構造ごとに空の専用プールを1つ作り、対応する組の
+`stm_workloads::explicit::structures` で、構造ごとに空の専用プールを1つ作り、対応する組の
 取引だけを使う。スタック、FIFO、リストは形が同じなので、操作の組を混在させないことは
 呼出し側の責任になる。各操作は空き管理、世代、構造を1取引でまとめて確定する。
 
@@ -680,7 +688,7 @@ STM_REPLAY="$(grep '^worker-successor ' target/stm-opacity/structures-tl2-bounde
 失敗後に全セルが不変で、同じ `Context` を使って直後に成功することを確認する。
 
 ```rust
-use stm_workloads::values::{Context, Layout, Stm, Update, advance};
+use stm_workloads::explicit::values::{Context, Layout, Stm, Update, advance};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
     let db = Stm::<B>::with_layout(Layout::fixed([13]))?;
     let x = Update { next: 7, enabled: true };
@@ -766,7 +774,7 @@ STM_REPLAY="$(grep '^quota-audited ' target/stm-opacity/quota-norec-bounded.txt 
 数値変換を行う。各整数は64ビットでも計算上は幅1。この例の共有変数 `Var<u32>` は1セル。
 
 ```rust
-use stm_workloads::integers::{Context, Layout, Number, Op, Stm, Width, convert, signed64};
+use stm_workloads::explicit::integers::{Context, Layout, Number, Op, Stm, Width, convert, signed64};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
     let db = Stm::<B>::with_layout(Layout::fixed([8]))?;
     let mut cx = Context::<_, 1, 1>::new();
@@ -819,7 +827,7 @@ cargo +stable test --locked -p stm-conformance --features version64 --test opaci
 `ForeignStore` として拒否する。Arena と重なる変数・配列は構築できない。
 
 ```rust
-use stm_workloads::readings::{ArenaInit, Context, NodeInit, Pair, Reading, Stm, replace};
+use stm_workloads::explicit::readings::{ArenaInit, Context, NodeInit, Pair, Reading, Stm, replace};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
     let empty = NodeInit { item: Reading { id: 0, value: 0 }, next: None };
     let db = Stm::<B>::with_layout(Pair {
@@ -876,7 +884,7 @@ FreeList で先頭が0なら19セルを使う。root と tail の後に
 使用中の参照は番号と世代を含み、空きノードの link は次の空き番号を保持する。
 
 ```rust
-use stm_workloads::chains::{Context, List, Reading, Stm, pop, prepend};
+use stm_workloads::explicit::chains::{Context, List, Reading, Stm, pop, prepend};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
     let db = Stm::<B>::with_layout(List::empty())?;
     let mut cx = Context::<_, 11, 9>::new();
@@ -964,7 +972,7 @@ STM_REPLAY="$(grep '^chains-worker-fields ' target/stm-opacity/chains-tl2-bounde
 根の番号は変わらない。
 
 ```rust
-use stm_workloads::chains::{Context, Reading, Stm, Tree, insert, remove};
+use stm_workloads::explicit::chains::{Context, Reading, Stm, Tree, insert, remove};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
     let db = Stm::<B>::with_layout(Tree::empty())?;
     let mut cx = Context::<_, 18, 18>::new();
@@ -1025,7 +1033,7 @@ STM_REPLAY="$(grep '^catalog-worker-successor ' target/stm-opacity/catalog-tl2-b
 最後の引数を `true` にして `assign` を呼ぶと、両フィールドの書込記録後に `Aborted(7)` となる。
 
 ```rust
-use stm_workloads::samples::{ArenaInit, Context, Readings, Sample, Stm, assign, fetch};
+use stm_workloads::explicit::samples::{ArenaInit, Context, Readings, Sample, Stm, assign, fetch};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
     let zero = Sample { valid: false, count: 0 };
     let db = Stm::<B>::with_layout(Readings {

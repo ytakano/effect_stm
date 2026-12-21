@@ -7,7 +7,7 @@ use stm_ir::{Argument, PoolPolicy};
 
 #[test]
 fn fixed_workload_hashes_cover_scalar_and_typed_lowering() {
-    use stm_workloads::{integers, quota, readings, samples, values};
+    use stm_workloads::explicit::{integers, quota, readings, samples, values};
     // The scalar equivalent uses only v2 instructions despite the enum in
     // its module. The other transactions need the v3 type/operand encoding.
     assert_eq!(quota::reserve_scalar::PROGRAM_HASH, 0x2e67_9fac_a882_1668);
@@ -34,7 +34,7 @@ fn fixed_workload_hashes_cover_scalar_and_typed_lowering() {
 #[test]
 fn typed_pool_programs_keep_their_policy_specific_v3_hashes() {
     use stm::{Bitmap, FreeList, HierarchicalBitmap, WorkerFreeList};
-    use stm_workloads::{chains, samples};
+    use stm_workloads::explicit::{chains, samples};
     macro_rules! check {
         ($module:ident::$tx:ident, $split:literal, $expected:expr) => {
             assert_eq!(

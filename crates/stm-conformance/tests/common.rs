@@ -187,3 +187,6 @@ fn c08_abort_is_explicit_and_budget_stops_before_the_next_operation() -> Result<
     assert!(trace.is_empty());
     Ok(())
 }
+
+#[path = "common/shared.rs"]
+mod shared;

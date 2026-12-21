@@ -2,7 +2,7 @@
 
 use stm::{Backend, Error, Policy, Report};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::ring::{
+use stm_workloads::explicit::ring::{
     Context, Layout, Stm, alias, copy_at, dequeue, dequeue3, enqueue, enqueue3,
 };
 

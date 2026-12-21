@@ -25,6 +25,8 @@ mod history;
 mod m6;
 #[path = "opacity/observe.rs"]
 mod observe;
+#[path = "opacity/shared.rs"]
+mod shared;
 
 use history::Event;
 use observe::{Gate, Observed, Recorder};
@@ -489,7 +491,7 @@ fn c07_norec_without_a_shared_log() {
 // A single producer and a single consumer give each stream a known order,
 // without instrumentation between the transaction's reads and writes.
 fn ring_stream<B: Backend>() {
-    use stm_workloads::ring;
+    use stm_workloads::explicit::ring;
     let db = ring::Stm::<B>::with_layout(ring::Layout::fixed::<u32, 5>([0; 5])).unwrap();
     let start = std::sync::Barrier::new(2);
     let policy = Policy::max_attempts(3).unwrap();
@@ -556,7 +558,7 @@ fn ring_fifo_without_an_observer() {
 // Stop immediately before the eighth array read. On optimistic backends a
 // complete replacement now invalidates the seven observed values.
 fn final_iteration<B: Backend>(exclusive: bool) {
-    use stm_workloads::loops;
+    use stm_workloads::explicit::loops;
     let db =
         loops::Stm::<Observed<B>>::with_layout(loops::Layout::fixed::<u32, 8>([0; 8])).unwrap();
     let mut cx = loops::Context::<_, 8, 8>::new();
@@ -687,7 +689,7 @@ mod structure_races;
 
 #[test]
 fn typed_receipts_without_an_observer() {
-    use stm_workloads::values::{Context, Layout, Stm, Update, advance};
+    use stm_workloads::explicit::values::{Context, Layout, Stm, Update, advance};
     fn run<B: Backend>() {
         let db = Stm::<B>::with_layout(Layout::fixed::<u32, 1>([0])).unwrap();
         let observed = thread::scope(|scope| {

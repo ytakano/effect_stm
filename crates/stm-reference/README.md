@@ -4,7 +4,17 @@
 検査側が `Store` で確定値、試行ごとの読書き、競合の位置、commit と abort を管理する。
 `instruction` は失敗した命令を含め、実行した各命令の直前に呼ばれる。
 
+## 共有状態の照合
+
+[標準 API](../../docs/shared.md) は同じ宣言を `stm_compiler::containers::compile` で再構築し、
+[containers::Model](src/containers.rs) に宣言順の型付き初期値を `with_initial` で渡す。
+コンテナは空から始め、`publish` で公開区画数を反映する。取引中は論理値の複製を更新し、成功時にだけ確定する。
+[生成コードとの照合](../stm-conformance/tests/shared_model.rs)は両方の命令予算経路で同じ入力を使う。
+参照実行とその動的メモリは検証用のホスト内に限る。
+
 ## 区画版の実行
+
+以下は `explicit-layout` の物理配置を検査する場合の手順である。
 
 `program` は管理方式を指定して検証した取引、`store` はその方式の物理配置に対応する
 検査用ストアとする。例は引数が区画版 Pool だけの取引で、`base` は固定部内の root の位置。

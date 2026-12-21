@@ -6,6 +6,11 @@ use proc_macro::TokenStream;
 #[proc_macro]
 pub fn stm_module(input: TokenStream) -> TokenStream {
     use stm_compiler::PoolPolicy::*;
+    if !cfg!(feature = "explicit-layout") {
+        return stm_compiler::expand_shared(input.into())
+            .unwrap_or_else(|error| error.into_compile_error())
+            .into();
+    }
     let mut policies = Vec::<stm_compiler::Selection>::new();
     if cfg!(feature = "free-list") {
         policies.push(FreeList.into());

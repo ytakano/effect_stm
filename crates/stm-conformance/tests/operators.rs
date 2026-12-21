@@ -2,7 +2,9 @@
 
 use stm::{Backend, Error, Policy, Report};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::bits::{Context, Layout, Stm, after_write, bit_flip, guarded, test_and_set};
+use stm_workloads::explicit::bits::{
+    Context, Layout, Stm, after_write, bit_flip, guarded, test_and_set,
+};
 
 #[test]
 fn constant_errors_are_lazy() -> Result<(), Error> {

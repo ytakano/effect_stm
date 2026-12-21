@@ -4,9 +4,26 @@
 use std::{cell::RefCell, collections::BTreeSet, hint::black_box};
 use stm::{Attempt, Backend, Fault, Policy};
 use stm_backends::{GlobalLock, Norec, Tl2};
+#[cfg(feature = "explicit-layout")]
+use stm_workloads::bench_containers::explicit as c;
+#[cfg(not(feature = "explicit-layout"))]
 use stm_workloads::bench_containers::lanes as c;
 
+#[cfg(feature = "explicit-layout")]
 type Scratch<B> = c::Context<B, 256, 256>;
+#[cfg(not(feature = "explicit-layout"))]
+type Scratch<B> = c::Context<B>;
+
+fn empty<B: Backend>() -> c::Stm<B> {
+    #[cfg(feature = "explicit-layout")]
+    {
+        c::Stm::new()
+    }
+    #[cfg(not(feature = "explicit-layout"))]
+    {
+        c::Stm::new().unwrap()
+    }
+}
 fn policy() -> Policy {
     Policy::max_attempts(1)
         .unwrap()
@@ -23,7 +40,7 @@ fn warm() {
 }
 #[inline(never)]
 fn initialize<B: Backend>() -> (c::Stm<B>, Scratch<B>) {
-    (c::Stm::new(), Scratch::new())
+    (empty(), Scratch::new())
 }
 #[inline(never)]
 fn composite<B: Backend>(db: &c::Stm<B>, cx: &mut Scratch<B>) -> u32 {
@@ -45,7 +62,11 @@ fn probe<B: Backend>() {
             .run(&mut cx, policy())
             .result
             .unwrap();
-        c::mi8_a::bind(&db, k)
+        #[cfg(not(feature = "explicit-layout"))]
+        use c::mi4_a as insert;
+        #[cfg(feature = "explicit-layout")]
+        use c::mi8_a as insert;
+        insert::bind(&db, k)
             .unwrap()
             .run(&mut cx, policy())
             .result
@@ -135,8 +156,12 @@ fn main() {
     }
     for i in 0..24 {
         run!(qi_a, i);
+        #[cfg(feature = "explicit-layout")]
         run!(mi8_a, i);
+        #[cfg(not(feature = "explicit-layout"))]
+        run!(mi4_a, i);
         run!(ri_a, i);
+        #[cfg(feature = "explicit-layout")]
         run!(di_a, i);
         run!(li_a, i);
     }
@@ -149,12 +174,14 @@ fn main() {
         run!(rr_a);
         run!(lw_a);
         run!(lr_a, i);
+        #[cfg(feature = "explicit-layout")]
         run!(dw_a);
+        #[cfg(feature = "explicit-layout")]
         run!(dr_a);
     }
     macro_rules! trees {
         ($init:ident,$read:ident,$write:ident,$scan:ident) => {{
-            db = c::Stm::<Record>::new();
+            db = empty::<Record>();
             for i in 0..24 {
                 run!($init, i);
             }
@@ -166,10 +193,14 @@ fn main() {
         }};
     }
     trees!(mi4_a, mr4_a, mw4_a, mg4_a);
+    #[cfg(feature = "explicit-layout")]
     trees!(mi8_a, mr8_a, mw8_a, mg8_a);
+    #[cfg(feature = "explicit-layout")]
     trees!(mi16_a, mr16_a, mw16_a, mg16_a);
     trees!(si4_a, sr4_a, sw4_a, sg4_a);
+    #[cfg(feature = "explicit-layout")]
     trees!(si8_a, sr8_a, sw8_a, sg8_a);
+    #[cfg(feature = "explicit-layout")]
     trees!(si16_a, sr16_a, sw16_a, sg16_a);
     for (name, [r, w, x, rb, wb, k, t]) in peaks {
         println!("access,{name},{r},{w},{x},{rb},{wb},{k},{t}");

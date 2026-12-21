@@ -81,19 +81,20 @@ P ワーカーの作業領域は O(P(R+W+1))。区画版では更新時に書戻
 ```rust
 use stm::{Policy, RebaseError};
 use stm_backends::Tl2;
-use stm_workloads::bank::{Context, Layout, Stm, increment};
+use stm_workloads::bank::{Context, Initial, Stm, increment};
 
 fn main() -> Result<(), RebaseError> {
-    let mut db = Stm::<Tl2>::with_layout(Layout::fixed([40])).unwrap();
-    let mut cx = Context::<Tl2, 1, 1>::new();
+    let mut db = Stm::<Tl2>::with_initial(Initial { values: [40; 1024] }).unwrap();
+    let mut cx = Context::<Tl2>::new();
     let policy = Policy::max_attempts(3).unwrap();
-    let mut step = |store: &Stm<Tl2, 1>| {
-        let call = increment::bind(store, store.values().at(0).unwrap()).unwrap();
+    let mut step = |store: &Stm<Tl2>| {
+        let call = increment::bind(store, 0).unwrap();
         call.run(&mut cx, policy).result
     };
     assert_eq!(step(&db), Ok(41));
     db.rebase()?;
     assert_eq!(step(&db), Ok(42));
+    assert_eq!(db.into_values().values[0], 42);
     Ok(())
 }
 ```

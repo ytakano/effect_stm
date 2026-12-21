@@ -94,6 +94,24 @@ impl Value {
         }
     }
 
+    fn cast(&self, ty: Ty) -> Result<Value> {
+        let n = match *self {
+            Self::I32(v) => i128::from(v),
+            Self::U32(v) => i128::from(v),
+            Self::I64(v) => i128::from(v),
+            Self::U64(v) => i128::from(v),
+            _ => return Err(Failure::Invalid),
+        };
+        match ty {
+            Ty::Value(Type::I32) => i32::try_from(n).map(Self::I32),
+            Ty::Value(Type::U32) => u32::try_from(n).map(Self::U32),
+            Ty::Value(Type::I64) => i64::try_from(n).map(Self::I64),
+            Ty::Value(Type::U64) => u64::try_from(n).map(Self::U64),
+            _ => return Err(Failure::Invalid),
+        }
+        .map_err(|_| Failure::Stm(Fault::Arithmetic))
+    }
+
     fn binary(&self, ty: Ty, op: Binary, other: &Value) -> Result<(Ty, Value)> {
         use Binary::*;
         macro_rules! checked {
@@ -104,11 +122,36 @@ impl Value {
                     Mul => $a.checked_mul(*$b),
                     Div => $a.checked_div(*$b),
                     Rem => $a.checked_rem(*$b),
+                    BitAnd => Some($a & $b),
+                    BitOr => Some($a | $b),
+                    BitXor => Some($a ^ $b),
                     _ => return Err(Failure::Invalid),
                 }
                 .ok_or(Failure::Stm(Fault::Arithmetic))?;
                 return Ok((ty, Value::$variant(n)));
             }};
+        }
+        if matches!(op, Shl | Shr) {
+            let shift = other.word()?;
+            macro_rules! shifted {
+                ($n:expr, $variant:ident) => {
+                    if matches!(op, Shl) {
+                        $n.checked_shl(shift)
+                    } else {
+                        $n.checked_shr(shift)
+                    }
+                    .map(Self::$variant)
+                };
+            }
+            let v = match self {
+                Self::U32(n) => shifted!(n, U32),
+                Self::I32(n) => shifted!(n, I32),
+                Self::U64(n) => shifted!(n, U64),
+                Self::I64(n) => shifted!(n, I64),
+                _ => return Err(Failure::Invalid),
+            }
+            .ok_or(Failure::Stm(Fault::Arithmetic))?;
+            return Ok((ty, v));
         }
         let b = match op {
             Lt => self < other,
@@ -374,6 +417,7 @@ impl Ordered {
 #[derive(Clone)]
 enum Field {
     Var(u32),
+    Values(Vec<Value>),
     Linear(Sequence),
     Tree(Ordered),
 }
@@ -403,16 +447,19 @@ pub trait Observer {
 impl Observer for () {}
 
 enum Exit {
-    Return(Value),
+    Continue,
+    Return(Ty, Value),
     Yield(Ty, Value),
 }
 
-/// An initially empty instance of a declared store. All variables start at zero.
+/// A sequential store. Explicit variables start at zero. Supply typed shared
+/// values via [Model::with_initial] before executing a transaction.
 #[derive(Clone)]
 pub struct Model<'a> {
     schema: &'a Store,
     fields: Vec<Field>,
     symbols: u64,
+    published: u32,
 }
 
 impl<'a> Model<'a> {
@@ -422,6 +469,7 @@ impl<'a> Model<'a> {
             .iter()
             .map(|d| match d.kind {
                 Kind::Var => Field::Var(0),
+                Kind::Value(..) => Field::Values(Vec::new()),
                 Kind::Tree(..) => Field::Tree(Ordered::default()),
                 _ => Field::Linear(Sequence::default()),
             })
@@ -430,6 +478,9 @@ impl<'a> Model<'a> {
             schema,
             fields,
             symbols: 0,
+            published: schema
+                .shared_layout()
+                .map_or(0, |layout| layout.initial_segments),
         }
     }
 
@@ -439,32 +490,105 @@ impl<'a> Model<'a> {
         self
     }
 
-    pub fn used_nodes(&self) -> usize {
-        self.schema
-            .fields()
-            .iter()
-            .zip(&self.fields)
-            .map(|(d, field)| match field {
-                Field::Var(_) => 0,
+    /// Values are in declaration order, skipping containers. Each scalar
+    /// occupies a singleton vector. Validate once, before any attempt.
+    pub fn with_initial(mut self, values: Vec<Vec<Value>>) -> Result<Self> {
+        let mut values = values.into_iter();
+        let defs = self.schema.definitions();
+        for (decl, field) in self.schema.fields().iter().zip(&mut self.fields) {
+            if let (Kind::Value(ty, n), Field::Values(items)) = (decl.kind, field) {
+                *items = values.next().ok_or(Failure::Invalid)?;
+                if items.len() != n.unwrap_or(1) as usize
+                    || !items.iter().all(|v| v.matches(ty, defs, self.symbols))
+                {
+                    return Err(Failure::Invalid);
+                }
+            }
+        }
+        if values.next().is_some() {
+            return Err(Failure::Invalid);
+        }
+        Ok(self)
+    }
+
+    /// Model successful publication outside a transaction. No run grows
+    /// storage automatically, and failed attempts cannot undo publication.
+    pub fn publish(&mut self, segments: u32) -> Result<()> {
+        let layout = self.schema.shared_layout().ok_or(Failure::Invalid)?;
+        self.published = self
+            .published
+            .checked_add(segments)
+            .filter(|&n| n <= layout.segments)
+            .ok_or(Failure::Invalid)?;
+        Ok(())
+    }
+
+    fn pool_usage(&self) -> (usize, usize) {
+        let (mut fixed, mut grow) = (0, 0);
+        for (d, field) in self.schema.fields().iter().zip(&self.fields) {
+            let count = match field {
+                Field::Var(_) | Field::Values(_) => 0,
                 Field::Linear(seq) if matches!(d.kind, Kind::List(_)) => seq.values.len(),
                 Field::Linear(seq) => seq.blocks.len(),
                 Field::Tree(tree) => tree.pages.0.iter().map(Vec::len).sum(),
-            })
-            .sum()
+            };
+            if d.shared.is_some_and(|s| s.initial.is_some()) {
+                grow += count;
+            } else {
+                fixed += count;
+            }
+        }
+        (fixed, grow)
+    }
+
+    pub fn used_nodes(&self) -> usize {
+        let (fixed, grow) = self.pool_usage();
+        fixed + grow
+    }
+
+    fn check_capacity(&self) -> Result<()> {
+        let (fixed, grow) = self.pool_usage();
+        let (capacity, published) = match self.schema.shared_layout() {
+            Some(layout) => (layout.fixed.1, self.published * layout.per_segment),
+            None => (self.schema.layout().1, 0),
+        };
+        if fixed > capacity as usize || grow > published as usize {
+            return Err(Failure::PoolExhausted);
+        }
+        Ok(())
     }
 
     // Called only after Store::verify has checked every field, destination
     // and register type, including the optional scan limit.
     fn apply(&mut self, op: Operation, args: &[&Value]) -> Result<Value> {
-        let kind = self.schema.fields()[op.field].kind;
+        use Method::*;
+        let decl = self.schema.fields()[op.field];
+        let full = |n| decl.shared.is_some_and(|s| n >= s.capacity as usize);
         let output = match &mut self.fields[op.field] {
-            Field::Var(v) if op.method == Method::Read => Value::U32(*v),
+            Field::Var(v) if op.method == Read => Value::U32(*v),
             Field::Var(v) => {
                 *v = args[0].word()?;
                 Value::Unit
             }
+            Field::Values(items) => {
+                let array = matches!(decl.kind, Kind::Value(_, Some(_)));
+                let i = if array { args[0].word()? as usize } else { 0 };
+                let mut value = items.get_mut(i).ok_or(Failure::Stm(Fault::OutOfBounds))?;
+                if let ReadField(j) | WriteField(j) = op.method {
+                    let Value::Struct { fields, .. } = value else {
+                        return Err(Failure::Invalid);
+                    };
+                    value = fields.get_mut(j).ok_or(Failure::Invalid)?;
+                }
+                if matches!(op.method, Read | ReadField(_)) {
+                    value.clone()
+                } else {
+                    *value = args[usize::from(array)].clone();
+                    Value::Unit
+                }
+            }
             Field::Linear(seq) => {
-                if let Method::MoveTo(dst) = op.method {
+                if let MoveTo(dst) = op.method {
                     let value = if let Some(limit) = op.limit {
                         let i = seq.locate(args[0].word()? as usize, limit as usize)?;
                         seq.values.remove(i).ok_or(Failure::Missing)?
@@ -474,22 +598,35 @@ impl<'a> Model<'a> {
                     let Field::Linear(to) = &mut self.fields[dst] else {
                         return Err(Failure::Invalid);
                     };
-                    to.push(self.schema.fields()[dst].kind, false, value)?;
+                    let target = self.schema.fields()[dst];
+                    if target
+                        .shared
+                        .is_some_and(|s| to.values.len() >= s.capacity as usize)
+                    {
+                        return Err(Failure::Full);
+                    }
+                    to.push(target.kind, false, value)?;
                     Value::Unit
                 } else {
-                    seq.call(kind, op, args)?
+                    if matches!(op.method, PushFront | PushBack | Insert) && full(seq.values.len())
+                    {
+                        return Err(Failure::Full);
+                    }
+                    seq.call(decl.kind, op, args)?
                 }
             }
             Field::Tree(tree) => {
-                let Kind::Tree(_, _, f, h) = kind else {
+                let Kind::Tree(_, _, f, h) = decl.kind else {
                     return Err(Failure::Invalid);
                 };
+                if op.method == Insert && full(tree.data.len()) && !tree.data.contains_key(args[0])
+                {
+                    return Err(Failure::Full);
+                }
                 tree.call(f as usize, h as usize, op, args)?
             }
         };
-        if self.used_nodes() > self.schema.layout().1 as usize {
-            return Err(Failure::PoolExhausted);
-        }
+        self.check_capacity()?;
         Ok(output)
     }
 
@@ -508,7 +645,12 @@ impl<'a> Model<'a> {
         observer: &mut impl Observer,
     ) -> Result<Value> {
         let defs = self.schema.definitions();
-        if signature.len() != inputs.len()
+        // Every shared value or array has at least one element.
+        if self
+            .fields
+            .iter()
+            .any(|f| matches!(f, Field::Values(v) if v.is_empty()))
+            || signature.len() != inputs.len()
             || !signature
                 .iter()
                 .zip(inputs)
@@ -518,7 +660,8 @@ impl<'a> Model<'a> {
         }
         let mut pending = self.clone();
         let mut regs = Vec::with_capacity(code.len());
-        let Exit::Return(value) = pending.block(signature, code, inputs, observer, &mut regs, 0)?
+        let Exit::Return(_, value) =
+            pending.block(signature, code, inputs, observer, &mut regs, 0)?
         else {
             return Err(Failure::Invalid);
         };
@@ -586,12 +729,90 @@ impl<'a> Model<'a> {
                 Step::Binary(op, a, b) => {
                     let (ty, x) = reg(*a)?;
                     let (other, y) = reg(*b)?;
-                    if ty != other || *ty == Ty::Unit {
+                    let rhs = if matches!(op, Binary::Shl | Binary::Shr) {
+                        WORD
+                    } else {
+                        *ty
+                    };
+                    if rhs != *other || *ty == Ty::Unit {
                         return Err(Failure::Invalid);
                     }
                     x.binary(*ty, *op, y)?
                 }
-                Step::Not(i) => (BOOL, Value::Bool(!reg(*i)?.1.boolean()?)),
+                Step::Not(i) => {
+                    let (ty, value) = reg(*i)?;
+                    let v = match value {
+                        Value::Bool(n) => Value::Bool(!n),
+                        Value::I32(n) => Value::I32(!n),
+                        Value::U32(n) => Value::U32(!n),
+                        Value::I64(n) => Value::I64(!n),
+                        Value::U64(n) => Value::U64(!n),
+                        _ => return Err(Failure::Invalid),
+                    };
+                    (*ty, v)
+                }
+                Step::Neg(i) => {
+                    let (ty, value) = reg(*i)?;
+                    let v = match value {
+                        Value::I32(n) => n.checked_neg().map(Value::I32),
+                        Value::I64(n) => n.checked_neg().map(Value::I64),
+                        _ => return Err(Failure::Invalid),
+                    }
+                    .ok_or(Failure::Stm(Fault::Arithmetic))?;
+                    (*ty, v)
+                }
+                Step::Cast(i, ty) => (*ty, reg(*i)?.1.cast(*ty)?),
+                Step::Index { field, index } => {
+                    let d = self.schema.fields().get(*field).ok_or(Failure::Invalid)?;
+                    let Kind::Value(_, Some(count)) = d.kind else {
+                        return Err(Failure::Invalid);
+                    };
+                    let i = reg(*index)?.1.word()?;
+                    if i >= count {
+                        return Err(Failure::Stm(Fault::OutOfBounds));
+                    }
+                    (WORD, Value::U32(i))
+                }
+                Step::Construct { ty, tag, fields } => {
+                    let fields = fields
+                        .iter()
+                        .map(|&i| Ok(reg(i)?.1.clone()))
+                        .collect::<Result<_>>()?;
+                    let value = match *ty {
+                        Ty::Value(Type::Struct(id)) if *tag == 0 => Value::Struct { id, fields },
+                        Ty::Value(Type::Enum(id)) => Value::Enum {
+                            id,
+                            tag: *tag,
+                            fields,
+                        },
+                        _ => return Err(Failure::Invalid),
+                    };
+                    if !value.matches(*ty, defs, self.symbols) {
+                        return Err(Failure::Invalid);
+                    }
+                    (*ty, value)
+                }
+                Step::If { condition, body } => {
+                    if reg(*condition)?.1.boolean()? {
+                        let base = regs.len();
+                        let exit =
+                            self.block(signature, body, inputs, observer, regs, depth + 1)?;
+                        regs.truncate(base);
+                        if !matches!(exit, Exit::Continue) {
+                            return Ok(exit);
+                        }
+                    }
+                    unit
+                }
+                Step::Inline { body, output } => {
+                    let base = regs.len();
+                    let exit = self.block(signature, body, inputs, observer, regs, depth + 1)?;
+                    regs.truncate(base);
+                    match exit {
+                        Exit::Return(ty, value) if ty == *output => (ty, value),
+                        _ => return Err(Failure::Invalid),
+                    }
+                }
                 Step::Match {
                     subject,
                     id,
@@ -630,7 +851,7 @@ impl<'a> Model<'a> {
                     let exit = self.block(signature, arm, inputs, observer, regs, depth + 1)?;
                     regs.truncate(base);
                     match exit {
-                        Exit::Return(_) => return Ok(exit),
+                        Exit::Return(..) => return Ok(exit),
                         Exit::Yield(t, v) if *output == Some(t) && t != Ty::Unit => (t, v),
                         _ => return Err(Failure::Invalid),
                     }
@@ -657,11 +878,14 @@ impl<'a> Model<'a> {
                 }
                 Step::Abort(i) => return Err(Failure::Stm(Fault::Aborted(reg(*i)?.1.word()?))),
                 Step::Retry => return Err(Failure::Stm(Fault::WouldBlock)),
-                Step::Return(i) => return Ok(Exit::Return(reg(*i)?.1.clone())),
+                Step::Return(i) => {
+                    let (ty, v) = reg(*i)?;
+                    return Ok(Exit::Return(*ty, v.clone()));
+                }
             };
             regs.push(result);
         }
-        Err(Failure::Invalid)
+        Ok(Exit::Continue)
     }
 }
 

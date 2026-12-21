@@ -1,16 +1,18 @@
 //! Native backends with no shared history or observer.
-use crate::images::nodes;
 use std::{sync::Barrier, thread};
-use stm::{Backend, ConflictReason, Error};
+use stm::{Backend, ConflictReason, Fault, containers::Failure};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::{bits, loops, ring};
+use stm_workloads::{
+    bits, loops,
+    measured::{nodes, ring},
+};
 
 #[path = "../support/m6.rs"]
 mod inputs;
 use inputs::{N, R, REQUESTS, SplitMix64, W, policy};
 
 fn flip<B: Backend>(seed: u64, limit: u32) {
-    let db = bits::Stm::<B>::with_layout(bits::Layout::fixed::<u32, N>([0; N])).unwrap();
+    let db = bits::Stm::<B>::with_initial(bits::Initial { values: [0; N] }).unwrap();
     let start = Barrier::new(2);
     let policy = policy(limit);
     let worker = |id| {
@@ -21,7 +23,7 @@ fn flip<B: Backend>(seed: u64, limit: u32) {
         start.wait();
         for index in 0..REQUESTS {
             let bit = (rng.next() % 32) as usize;
-            let report = bits::bit_flip::bind(&db, db.values().at(0).unwrap(), bit as u32)
+            let report = bits::bit_flip::bind(&db, 0, bit as u32)
                 .unwrap()
                 .run(&mut cx, policy);
             assert!((1..=limit).contains(&report.attempts));
@@ -32,7 +34,7 @@ fn flip<B: Backend>(seed: u64, limit: u32) {
                     counts[bit].1 += old;
                     mask ^= 1 << bit;
                 }
-                Err(Error::RetryLimit { .. }) => {
+                Err(Failure::RetryLimit { .. }) => {
                     assert_eq!((report.attempts, report.conflicts), (limit, limit));
                 }
                 _ => panic!(
@@ -62,7 +64,7 @@ fn flip<B: Backend>(seed: u64, limit: u32) {
     let mut cells = [0; N];
     cells[0] = left ^ right;
     assert_eq!(
-        db.into_values(),
+        db.into_values().values,
         cells,
         "{} seed={seed} limit={limit}",
         B::ID
@@ -81,8 +83,7 @@ fn m6_bit_flip_without_a_shared_log() {
 }
 
 fn queue<B: Backend>(seed: u64, limit: u32) {
-    let db =
-        ring::Stm::<B>::with_layout(ring::Layout::fixed::<u32, N>(inputs::ring_initial())).unwrap();
+    let db = ring::Stm::<B>::with_initial(inputs::ring_state(&inputs::ring_initial())).unwrap();
     let start = Barrier::new(2);
     let policy = policy(limit);
     let worker = |worker| {
@@ -93,7 +94,7 @@ fn queue<B: Backend>(seed: u64, limit: u32) {
         for (index, item) in inputs::ring_requests(seed, worker).enumerate() {
             let report = inputs::run_ring(&db, &mut cx, policy, item);
             assert!((1..=limit).contains(&report.attempts));
-            if matches!(report.result, Err(Error::RetryLimit { .. })) {
+            if matches!(report.result, Err(Failure::RetryLimit { .. })) {
                 assert_eq!((report.attempts, report.conflicts), (limit, limit));
                 continue;
             }
@@ -101,7 +102,7 @@ fn queue<B: Backend>(seed: u64, limit: u32) {
             match (item, report.result) {
                 (Some(id), Ok(slot @ 0..=255)) => inserted.push((slot, id)),
                 (None, Ok(id)) => taken.push(id),
-                (_, Err(Error::WouldBlock)) => {}
+                (_, Err(Failure::Stm(Fault::WouldBlock))) => {}
                 _ => panic!(
                     "{} seed={seed} limit={limit} worker={worker} index={index} {report:?}",
                     B::ID
@@ -117,7 +118,7 @@ fn queue<B: Backend>(seed: u64, limit: u32) {
     inserted.extend(more);
     taken.extend(rest);
     assert!(!inserted.is_empty() || !taken.is_empty());
-    let cells = db.into_values();
+    let cells = inputs::ring_image(db.into_values());
     let head = taken.len() % 256;
     let tail = (128 + inserted.len()) % 256;
     assert_eq!(cells[256] as usize, head);
@@ -153,7 +154,7 @@ fn m6_ring_without_a_shared_log() {
 
 fn array_sum<B: Backend>(seed: u64, limit: u32) {
     let initial = std::array::from_fn(|slot| slot as u32);
-    let db = loops::Stm::<B>::with_layout(loops::Layout::fixed::<u32, N>(initial)).unwrap();
+    let db = loops::Stm::<B>::with_initial(loops::Initial { values: initial }).unwrap();
     let start = Barrier::new(2);
     let policy = policy(limit);
     let worker = |id| {
@@ -163,7 +164,7 @@ fn array_sum<B: Backend>(seed: u64, limit: u32) {
         start.wait();
         for index in 0..REQUESTS {
             let base = rng.sum8_base();
-            let report = loops::sum8::bind(&db, db.values().slice(base).unwrap())
+            let report = loops::sum8::bind(&db, base as u32)
                 .unwrap()
                 .run(&mut cx, policy);
             assert!((1..=limit).contains(&report.attempts));
@@ -174,7 +175,7 @@ fn array_sum<B: Backend>(seed: u64, limit: u32) {
                     assert_eq!(report.conflicts, report.attempts - 1);
                     commits += 1;
                 }
-                Err(Error::RetryLimit {
+                Err(Failure::RetryLimit {
                     last: ConflictReason::Begin,
                 }) => assert_eq!((report.attempts, report.conflicts), (limit, limit)),
                 _ => panic!(
@@ -191,7 +192,7 @@ fn array_sum<B: Backend>(seed: u64, limit: u32) {
     });
     assert!(commits > 0);
     assert_eq!(
-        db.into_values(),
+        db.into_values().values,
         initial,
         "{} seed={seed} limit={limit}",
         B::ID
@@ -210,8 +211,7 @@ fn m6_array_sum8_without_a_shared_log() {
 }
 
 fn list<B: Backend>(seed: u64, limit: u32) {
-    let db =
-        nodes::Image::<B, N>::from_arena::<32, nodes::ListNode>(0, inputs::list_cells(0)).unwrap();
+    let db = nodes::Stm::<B>::with_initial(inputs::list_state(&inputs::list_cells(0))).unwrap();
     let start = Barrier::new(2);
     let policy = policy(limit);
     let worker = |id| {
@@ -228,7 +228,7 @@ fn list<B: Backend>(seed: u64, limit: u32) {
                     commits += 1;
                     swaps += usize::from(key.is_none());
                 }
-                Err(Error::RetryLimit { last }) => {
+                Err(Failure::RetryLimit { last }) => {
                     use ConflictReason::*;
                     assert_eq!((report.attempts, report.conflicts), (limit, limit));
                     let allowed = match B::ID {
@@ -258,7 +258,7 @@ fn list<B: Backend>(seed: u64, limit: u32) {
     });
     assert!(a + b > 0);
     assert_eq!(
-        db.image(),
+        inputs::list_image(db.into_values()),
         inputs::list_cells(left + right),
         "{} seed={seed} limit={limit}",
         B::ID

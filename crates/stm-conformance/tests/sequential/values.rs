@@ -1,5 +1,7 @@
 use super::*;
-use stm_workloads::values::{Context, Layout, Receipt, Stm, Update, advance, enable, scatter};
+use stm_workloads::explicit::values::{
+    Context, Layout, Receipt, Stm, Update, advance, enable, scatter,
+};
 
 fn run<B: Backend>() {
     let policy = Policy::max_attempts(3).unwrap();

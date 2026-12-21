@@ -5,8 +5,10 @@ use crate::{Attempt, Backend, Fault, Policy, segmented::header};
 mod codec;
 pub use codec::{Codec, FixedStr, SymbolId, Symbols};
 mod linear;
+mod recovery;
 mod tree;
 pub use linear::{Deque, List, Ring};
+pub use recovery::{Image, Sequence, entries, sequence};
 pub use tree::Tree;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +48,14 @@ impl Layout {
     pub const fn words(self) -> usize {
         self.prefix + header::WORDS + self.capacity * (self.width + 3)
     }
+    /// A shared store with no fixed nodes needs no fixed pool header.
+    pub const fn fixed_words(self) -> usize {
+        if self.capacity == 0 {
+            self.prefix
+        } else {
+            self.words()
+        }
+    }
     pub fn initialize(self, values: &mut [u32]) {
         assert_eq!(values.len(), self.words());
         values.fill(0);
@@ -66,6 +76,7 @@ pub struct Tx<'a, A: Attempt, const M: bool> {
     layout: Layout,
     remaining: u32,
     per_segment: u32,
+    primary_prefix: usize,
     initial_free: Option<u32>,
 }
 impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
@@ -75,7 +86,20 @@ impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
             layout,
             remaining: budget,
             per_segment: layout.capacity as u32,
+            primary_prefix: layout.prefix,
             initial_free: None,
+        }
+    }
+    /// Only the primary pool can trigger growth. A nested fixed pool sits
+    /// strictly before that pool and has an independent free list.
+    #[inline]
+    pub fn select(&mut self, layout: Layout, per_segment: u32) {
+        self.layout = layout;
+        self.per_segment = per_segment;
+    }
+    fn observe_free(&mut self, free: u32) {
+        if self.layout.prefix == self.primary_prefix {
+            self.initial_free.get_or_insert(free);
         }
     }
     #[inline]
@@ -131,7 +155,7 @@ impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
         let p = self.layout.prefix;
         let published = self.published()?;
         let free = self.read(p + header::FREE)?;
-        self.initial_free.get_or_insert(free);
+        self.observe_free(free);
         let n = self.read(p + header::HEAD)?;
         if owner >= p || free > published || (n == 0) != (free == 0) {
             return Err(Failure::Invalid);
@@ -185,7 +209,7 @@ impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
         let p = self.layout.prefix;
         let published = self.published()?;
         let free = self.read(p + header::FREE)?;
-        self.initial_free.get_or_insert(free);
+        self.observe_free(free);
         let next = self.read(p + header::HEAD)?;
         if next > published || next == n || free >= published || (next == 0) != (free == 0) {
             return Err(Failure::Invalid);
@@ -227,10 +251,13 @@ impl<B: Backend, const N: usize> Fixed<B, N> {
     pub fn new(layout: Layout) -> Self {
         let mut values = [0; N];
         layout.initialize(&mut values);
+        Self::from_words(layout, values, 0)
+    }
+    pub fn from_words(layout: Layout, values: [u32; N], symbols: u64) -> Self {
         Self {
             store: B::init(values),
             layout,
-            symbols: 0,
+            symbols,
         }
     }
     pub fn with_symbols(mut self, symbols: u64) -> Self {
@@ -258,6 +285,49 @@ impl<B: Backend, const N: usize> Storage for Fixed<B, N> {
     }
 }
 
+/// Shared stores without a dictionary carry their layout in the type.
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct Static<B: Backend, const N: usize, const P: usize, const C: usize, const D: usize>(
+    B::Store<N>,
+);
+impl<B: Backend, const N: usize, const P: usize, const C: usize, const D: usize>
+    Static<B, N, P, C, D>
+{
+    pub fn from_words(values: [u32; N]) -> Self {
+        Self(B::init(values))
+    }
+    pub fn into_values(self) -> [u32; N] {
+        B::into_values(self.0)
+    }
+}
+impl<B: Backend, const N: usize, const P: usize, const C: usize, const D: usize> Storage
+    for Static<B, N, P, C, D>
+{
+    type Backend = B;
+    type Tx<'a, const R: usize, const W: usize> = B::Tx<'a, N, R, W>;
+    fn begin<'a, const R: usize, const W: usize>(
+        &'a self,
+        cx: &'a mut Context<B, R, W>,
+    ) -> Result<Self::Tx<'a, R, W>> {
+        Ok(B::begin(&self.0, &mut cx.0)?)
+    }
+    fn layout(&self) -> Layout {
+        Layout::new(P, C, D)
+    }
+    fn symbols(&self) -> u64 {
+        0
+    }
+}
+impl<B: crate::Rebase, const N: usize, const P: usize, const C: usize, const D: usize> Maintain
+    for Static<B, N, P, C, D>
+{
+    fn rebase(&mut self) -> core::result::Result<(), crate::RebaseError> {
+        B::rebase(&mut self.0)
+    }
+}
+
+#[repr(transparent)]
 pub struct Context<B: Backend, const R: usize, const W: usize>(B::Scratch<R, W>);
 impl<B: Backend, const R: usize, const W: usize> Default for Context<B, R, W> {
     fn default() -> Self {
@@ -325,6 +395,9 @@ impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
         tx
     }
     pub fn shortage(&self, owner: Option<usize>) -> Option<crate::SegmentedError> {
+        if self.layout.prefix != self.primary_prefix {
+            return None;
+        }
         Some(crate::SegmentedError::PoolExhausted {
             owner: owner?,
             required: self.initial_free?.checked_add(1)?,
@@ -336,6 +409,29 @@ impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
 #[doc(hidden)]
 pub trait Factory<B: Backend, const N: usize, const S: usize, const L: u32, const D: usize> {
     type Store: Managed<Backend = B>;
+}
+
+/// Host SPI for shared declarations. The selected factory must preserve the
+/// supplied prefix and initialize only the final segmented header.
+#[doc(hidden)]
+pub trait Shared<const N: usize>: Managed + Sized {
+    type Factory;
+    type InitError;
+    type RecoveryError;
+    type Bounds;
+    type Values: Image;
+    const INVALID: Self::InitError;
+    fn build(
+        layout: Layout,
+        initial: [u32; N],
+        published: usize,
+        budget: u64,
+        symbols: u64,
+    ) -> core::result::Result<Self, Self::InitError>;
+    fn budget_for(published: usize) -> Option<u64>;
+    fn growth_bounds() -> Option<Self::Bounds>;
+    fn trim_bounds(published: usize) -> Option<Self::Bounds>;
+    fn recover(self) -> core::result::Result<Self::Values, Self::RecoveryError>;
 }
 
 /// A host can provision a fresh segmented store without exposing its raw cells.

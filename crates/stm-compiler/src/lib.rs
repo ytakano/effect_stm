@@ -6,7 +6,7 @@ pub mod containers;
 mod enums;
 mod generate;
 pub mod layout;
-pub use generate::{expand, expand_for, generated_source, generated_source_for};
+pub use generate::{expand, expand_for, expand_shared, generated_source, generated_source_for};
 pub use stm_ir::PoolPolicy;
 
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};

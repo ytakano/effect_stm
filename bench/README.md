@@ -257,7 +257,7 @@ python3 bench/g05.py collect "$audit"
 python3 bench/g05.py collect "$diag" --diagnostic
 sha256sum "$audit/stm-bench" "$diag/stm-bench"
 rg 'measure::execute|(bank|bits|ring|loops|nodes)::.*Call|AttemptState|::(begin|read|write|commit)' "$audit/symbols.txt"
-rg 'METERED|run_inner|charge|Attempt::|const K' "$audit/expanded.rs"
+rg 'const M:|run_inner|tick|Attempt::|const K' "$audit/expanded.rs"
 ```
 
 `collect` は `cargo +stable build --locked --release -p stm-bench` の出力を JSON で受け取る。
@@ -278,9 +278,10 @@ LLD のシンボル名に付くことがある ` (.llvm.数字列)` は、GNU nm
 1. `tree.txt` の通常依存、`link.map` の入力、`symbols.txt`、`disassembly.txt` に
    参照実装、コンパイラや TIR 実行器が入っていないことを確認する。
 2. `expanded.rs` の increment、transfer、read8、bit_flip、enqueue、dequeue、sum8、contains8、swap_front の `run`、`run_inner`、`body`
-   を追う。ring と list8 の4取引は `// stm-bench::measure::padded` 以降の計測用の展開も照合する。
-   予算が K 以上の入口から `METERED=false` に進み、
-   各命令の `charge` が定数条件で除去できることを確認する。
+   を追う。ring と list8 の4取引は `// stm-workloads::shared::measured` 以降の計測用の展開も照合する。
+   `run` の予算が K 以上なら `run_inner::<R,W,false>`、未満なら `true` に進むことと、
+   `run_metered` が常に `true` に進むことを確認する。静的経路は
+   [Tx::tick](../crates/stm/src/containers/mod.rs) の定数条件 `M=false` で残量検査を除去できる。
 3. `disassembly.txt` で各方式の `stm_bench::measure::execute` と同モジュールの `execute_bit_flip`、`execute_ring`、`execute_array_sum8`、`execute_list8` から、
    インライン化された箇所と呼出先の両方を調べる。入力の取引種別の選択と
    再試行の分岐を特定し、生成本体に TIR の命令ディスパッチがないこと、
@@ -385,7 +386,7 @@ diff -r "results/bit-flip-latency-$stamp/inputs" "results/bit-flip-diagnostic-$s
 3方式 × 1・2ワーカー × 試行上限1・8 × seed 11・29 の各24行、除外0組を確認する。
 `paired.csv` には `operation=all` と `operation=bit-flip` の各24行が入る。
 `bits::bit_flip` の `[K, program_hash, READ_BOUND, WRITE_BOUND]` は
-`[7, "00efcc869fe2039b", 1, 1]`。成功した試行では同じ語を1回ずつ読み書きし、反転前のビットを返す。
+`[12, "e9451923ab8fded6", 1, 1]`。成功した試行では同じ語を1回ずつ読み書きし、反転前のビットを返す。
 
 初期値は全セル0。SplitMix64 v1 の初期状態を `seed xor (worker << 32)` とし、
 要求ごとに1回だけ引いた値を32で割った余りをビット番号とする。
@@ -434,9 +435,9 @@ diff -r "results/ring-latency-$stamp/inputs" "results/ring-diagnostic-$stamp/inp
   seed 11 のワーカー0の先頭2件は `{"Dequeue":[0,256,257]}`、`{"Enqueue":[0,256,257,129]}`。
   入力の先頭3引数は配列の基点と先頭・末尾を保管するスロット番号。
 - `enqueue` と `dequeue` の `[K, program_hash, READ_BOUND, WRITE_BOUND]` は順に
-  `[16,"ea9049c49b91149f",2,2]` と `[16,"7eef5d02419e7c8f",3,1]`。
+  `[24,"025c1439f9234247",2,2]` と `[24,"bd85a0baa6de9e7d",3,1]`。
   `runs.jsonl` の `program_hash` は改行なしの ASCII 文字列
-  `enqueue:ea9049c49b91149f;dequeue:7eef5d02419e7c8f` の SHA-256。
+  `enqueue:025c1439f9234247;dequeue:bd85a0baa6de9e7d` の SHA-256。
 - 挿入成功時は更新前の末尾位置、取出し成功時は先頭要素の ID を返す。
   並行時の `{"Failed":"WouldBlock"}` は値が `null`。両位置を読んで書込前に中止し、
   最終試行は競合に含めず、連続上限到達も途切れる。ワーカーの `errors`、行の `other_errors` には
@@ -512,7 +513,7 @@ diff -r "results/array-sum8-latency-$stamp/inputs" "results/array-sum8-diagnosti
   SplitMix64 v1 を `seed xor (worker << 32)` で初期化する。要求ごとに1回引いた値の下位7ビットで
   128組から一様に1組を選び、その8倍を先頭 b とする。seed 11 のワーカー0の先頭は
   `{"Sum8":232}`。この要求が成功すると232〜239の和1,884を返す。
-- `loops::sum8` の `[K, program_hash, READ_BOUND, WRITE_BOUND]` は `[26,"3136f17839b289eb",8,0]`。
+- `loops::sum8` の `[K, program_hash, READ_BOUND, WRITE_BOUND]` は `[50,"075ff9a411ae652b",8,0]`。
   命令予算は256、ログ容量は読取17・書込8。成功時には8セルを読み、書込みはない。
   `runs.jsonl` の `read_commits` は `read8`、`sum8`、`contains8` の読取成功数を表し、この負荷では `commits` と一致する。
 - 競合を許すのは複数ワーカーでの Global Lock の `Begin` のみ。開始失敗時は読取も書込みもなく、
@@ -552,15 +553,15 @@ done
 diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/inputs"
 ```
 
-- `Arena<32, ListNode>` の先頭0はルートで初期値1。参照符号 i（1〜8）のノードの値はセル `2i−1` に i、
+- セル0はルートで初期値1。共有配列 `[ListNode; 32]` の番号 i（1〜8）のノードの値はセル `2i−1` に i、
   リンクはセル `2i` に次の符号を置く。末尾リンク、残り24ノードと余剰セルは0。
 - 各ワーカーの要求数は10の倍数。SplitMix64 v1 の初期状態は `seed xor (worker << 32)`。
   10件ごとに [0,1,…,9] を用意し、Fisher–Yates 法で i を9から1まで降順に動かして
   i 番目と `next() % (i+1)` 番目を交換する。0〜8は `{"Contains8":[0,key]}`、9は `{"SwapFront":0}`。
-  先頭引数は Arena の開始スロット。実行中にたどった符号は含めない。seed 11 のワーカー0の先頭10件は
+  先頭引数は保存画像でルートを置くスロット。実行中にたどった番号は含めない。seed 11 のワーカー0の先頭10件は
   1、交換、8、6、7、2、0、5、4、3 の順。
-- `nodes::contains8` と `nodes::swap_front` の K/READ_BOUND/WRITE_BOUND はそれぞれ69/17/0と19/3/3。
-  `program_hash` は `contains8:416c3fd9e9471add;swap_front:c44bade759e7a578` の SHA-256。
+- `nodes::contains8` と `nodes::swap_front` の K/READ_BOUND/WRITE_BOUND はそれぞれ119/17/0と30/3/3。
+  `program_hash` は `contains8:ca9312329961af84;swap_front:051f72126bc925e9` の SHA-256。
   探索成功はキー0なら0、ほかは1を返し、`read_commits` に数える。交換成功は1を返し、ルートと2リンクを更新する。
   交換成功数が奇数のときだけセル0、2、4が順に2、3、1になる。全1,024セルとの一致で長さ8、非循環、未使用域の不変性を調べる。
 - 並列時に許す競合は Global Lock が `Begin`、TL2 が `Read` と交換時の `WriteLock`・`Validation`、
@@ -595,16 +596,16 @@ diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/i
 
 ## 計時区間と計数の定義
 
-- `ring` と `list8` では、[ベンチのビルド時](../crates/stm-bench/build.rs)に共通 DSL の
-  `Ring` と `List` の末尾にそれぞれ766語と959語の固定長領域を追加し、従来の1,024語の配置を保つ。
-  [ベンチ内部の変換](../crates/stm-bench/src/measure/padded.rs)で保存用の配列と型付きの値を相互変換する。
-  入力の基点・スロット番号は準備時に照合し、ハンドルは名前付き領域から取得する。
+- `ring` と `list8` は [共通の取引定義](../crates/stm-workloads/src/shared.rs)から通常版と
+  `measured` 版を生成する。計測用の共有宣言にはそれぞれ766語、959語の余白があり、どちらも1,024セルを保つ。
+  [入出力の変換](../crates/stm-bench/src/measure/padded.rs)では、未使用ノードを含む全リンクを検査し、
+  0を空、1〜32をノード番号として扱う。取引は空を確認してから0始まりの添字に変換する。
   初期値の変換と終了後の全語の回収は計測区間に含めない。
-  I27 で両負荷の生成先が変わった。旧版と取引のハッシュや配置が同じでも、別ビルドの測定行は混用しない。
-- 全モードで別ストアによるウォームアップ後に初期配列から再生成する。スレッド生成、固定、作業領域と要求数分の結果領域の確保を終えた全員が揃ってから開始ゲートを解放する。各ワーカーは計測するストア上で添字を検査し、要求順に TVar と必要な配列・Arena のハンドルを用意してから準備完了を通知する。全ワーカーの終了後にこの配列を解放する。
+  [移行前後の照合](../docs/shared_validation.md)では全9取引のプログラムと生成器が変わっている。異なるビルドの測定行は混用しない。
+- 全モードで別ストアによるウォームアップ後に初期配列から再生成する。スレッド生成、固定、作業領域と要求数分の結果領域の確保を終えた全員が揃ってから開始ゲートを解放する。各ワーカーは入力の添字と基点を検査し、要求順に論理添字と引数を用意してから準備完了を通知する。全ワーカーの終了後にこの配列を解放する。
   準備に失敗した場合は開始を取り消し、生成済みスレッドをすべて回収する。失敗したワーカーの番号と原因は `failure.txt` で確認できる。
   `elapsed_ns` はゲート解放の直前から最後のワーカーが結果を書き終えた直後までの単調時計 `Instant` の差。処理率とその比に使うのは `throughput` の値だけ。
-- `latency` ではハンドルの取得後、`bind` の直前から再試行を含む `run` の戻りまでを各要求で計時する。ワーカー詳細の `latency.ns` は順番どおりのナノ秒値、`latency.frequency` はナノ秒値ごとの標本数。ゼロも保存する。
+- `latency` では準備した引数を使い、`bind` の直前から再試行を含む `run` の戻りまでを各要求で計時する。ワーカー詳細の `latency.ns` は順番どおりのナノ秒値、`latency.frequency` はナノ秒値ごとの標本数。ゼロも保存する。
   `latency.clock` は配置後・開始前のワーカー別校正結果。`min_positive_delta_ns` は連続4,096区間の正の差の最小値（観測上の分解能）。
   `read_batch_ns / samples` は別に4,096回読み、結果を `black_box` に渡したループの1回あたりの費用（ns）。遅延標本からの差引きは行わない。
 - `diagnostic` ではワーカー別の `diagnostic.requests` に要求ごとの観測、`diagnostic.totals` に `counts` の和を保存する。

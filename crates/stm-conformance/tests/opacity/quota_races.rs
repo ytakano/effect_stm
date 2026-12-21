@@ -1,5 +1,7 @@
 use super::*;
-use stm_workloads::quota::{Admission::*, Context, Layout, Request, Stm, audited, reserve};
+use stm_workloads::explicit::quota::{
+    Admission::*, Context, Layout, Request, Stm, audited, reserve,
+};
 
 const REQUEST: Request = Request {
     bytes: 60,

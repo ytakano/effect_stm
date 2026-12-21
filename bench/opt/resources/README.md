@@ -1,6 +1,6 @@
 # OPT1 のホスト資源比較
 
-x86-64 Linux、GNU nm・objdump、Python 3 対応の GDB（子プロセスの追跡を許可）、Stable Rust を使う。
+x86-64 Linux、GNU nm・objdump、Python 3.11 以上、Python 3 対応の GDB（子プロセスの追跡を許可）、Stable Rust を使う。
 G05 検査済みの通常版と同じソースのルートで実行し、比較対象ごとに新しい出力先を指定する。
 
 ```sh
@@ -11,6 +11,8 @@ python3 -B bench/opt/resources/measure.py results/vw/final-wide/stm-bench result
   objdump で入口から連続する push と rsp の即値減算の合計をバイトで記録する。
   途中の調整、red zone、呼出先、戻り番地を含めない静的な推定で、単一方式ビルドの総量は別途測る。
 - `layout.csv` と `stack.csv` は手元のソースから作る別の計測用実行ファイルによる。
+  物理配置を指定するこのプローブでは、`stm-workloads/explicit-layout` がある版では同 feature を有効化し、
+  `stm_workloads::explicit::bank` を使う。G05 対象の標準版とはビルドを分ける。
   `metadata.txt` に両実行ファイルの SHA-256 と rustc の情報を残す。Global Lock は版幅適用外、
   残りは接尾辞 `-64` が64ビット、なしが32ビット。型のサイズとアラインメントはバイト単位。
   ストアのセル単価は store1024 と store256 の差を768で、store256 と store64 の差を192で割る。

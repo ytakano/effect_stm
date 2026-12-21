@@ -1,0 +1,332 @@
+//! Parse the logical declarations before lowering any transaction. Initializers
+//! are reconstructed from checked constants, never spliced Rust expressions.
+use super::*;
+use quote::quote;
+use stm_ir::containers::Shared;
+use syn::bracketed;
+
+#[derive(Debug)]
+pub struct Declaration {
+    pub name: Ident,
+    pub default: Option<TokenStream>,
+}
+
+pub(super) fn reserved(text: &str) -> bool {
+    matches!(
+        text,
+        "shared"
+            | "Initial"
+            | "Values"
+            | "Queue"
+            | "Deque"
+            | "List"
+            | "Set"
+            | "Map"
+            | "CELLS"
+            | "FIXED_CELLS"
+            | "INITIAL_SEGMENTS"
+            | "SEGMENTS"
+            | "PER_SEGMENT"
+            | "READ_BOUND"
+            | "WRITE_BOUND"
+            | "Hosted"
+            | "Builder"
+    )
+}
+
+fn growable(input: ParseStream) -> Result<Option<u32>> {
+    if !input.peek(Token![#]) {
+        return Ok(None);
+    }
+    input.parse::<Token![#]>()?;
+    let attr;
+    bracketed!(attr in input);
+    let id = name(&attr)?;
+    if id != "growable" {
+        return Err(Error::new(id.span(), "expected #[growable]"));
+    }
+    let initial = if attr.is_empty() {
+        0
+    } else {
+        let args;
+        parenthesized!(args in attr);
+        if name(&args)? != "initial" {
+            return Err(args.error("expected initial = count"));
+        }
+        args.parse::<Token![=]>()?;
+        let initial = number(&args)?;
+        if !args.is_empty() || !attr.is_empty() {
+            return Err(attr.error("expected #[growable(initial = count)]"));
+        }
+        initial
+    };
+    if input.peek(Token![#]) {
+        return Err(input.error("duplicate growable attribute"));
+    }
+    Ok(Some(initial))
+}
+
+fn shape(input: ParseStream, defs: &Definitions) -> Result<(Kind, u32)> {
+    if input.peek(syn::token::Bracket) {
+        let array;
+        bracketed!(array in input);
+        let item = ty(&array, defs)?;
+        array.parse::<Token![;]>()?;
+        let count = number(&array)?;
+        if !array.is_empty() {
+            return Err(array.error("expected [T; N]"));
+        }
+        return Ok((Kind::Value(item, Some(count)), count));
+    }
+    let id = name(&input.fork())?;
+    if !matches!(
+        id.to_string().as_str(),
+        "Queue" | "Deque" | "List" | "Map" | "Set"
+    ) {
+        return Ok((Kind::Value(ty(input, defs)?, None), 1));
+    }
+    name(input)?;
+    input.parse::<Token![<]>()?;
+    let first = ty(input, defs)?;
+    input.parse::<Token![,]>()?;
+    let value = if id == "Map" {
+        let t = ty(input, defs)?;
+        input.parse::<Token![,]>()?;
+        Some(t)
+    } else {
+        None
+    };
+    let count = number(input)?;
+    input.parse::<Token![>]>()?;
+    let kind = match id.to_string().as_str() {
+        "Queue" => Kind::RingQueue(first, count),
+        "Deque" => Kind::RingDeque(first, count),
+        "List" => Kind::List(first),
+        // The IR computes the actual tree height from the logical count.
+        _ => Kind::Tree(first, value, 4, 1),
+    };
+    Ok((kind, count))
+}
+
+fn constant(input: ParseStream, expected: Ty, defs: &Definitions) -> Result<TokenStream> {
+    let span = input.span();
+    let mismatch = || Error::new(span, "invalid or mismatched shared initializer");
+    match expected {
+        Ty::Value(Type::Struct(id) | Type::Enum(id)) => {
+            let ty = name(input)?;
+            if ty != defs[id].name() {
+                return Err(mismatch());
+            }
+            let (constructor, def) = match &defs[id] {
+                TypeDef::Struct(def) => (quote!(self::#ty), def),
+                TypeDef::Enum(e) => {
+                    let def = &e.variants[enums::variant(e, input)?];
+                    let variant = Ident::new(&def.name, span);
+                    (quote!(self::#ty::#variant), def)
+                }
+            };
+            if def.fields.is_empty() {
+                return Ok(constructor);
+            }
+            let body;
+            braced!(body in input);
+            let mut seen = HashSet::new();
+            let mut fields = vec![];
+            while !body.is_empty() {
+                let field = name(&body)?;
+                let (_, t) = def
+                    .fields
+                    .iter()
+                    .find(|(n, _)| field == n)
+                    .ok_or_else(|| Error::new(field.span(), "unknown initializer field"))?;
+                if !seen.insert(field.clone()) {
+                    return Err(Error::new(field.span(), "duplicate initializer field"));
+                }
+                body.parse::<Token![:]>()?;
+                let value = constant(&body, Ty::Value(*t), defs)?;
+                fields.push(quote!(#field: #value));
+                if !body.is_empty() {
+                    body.parse::<Token![,]>()?;
+                }
+            }
+            if seen.len() != def.fields.len() {
+                return Err(Error::new(span, "missing initializer field"));
+            }
+            Ok(quote!(#constructor {#(#fields),*}))
+        }
+        BOOL => {
+            let b: syn::LitBool = input.parse()?;
+            let v = b.value;
+            Ok(quote!(#v))
+        }
+        Ty::Value(t) if t.is_integer() => {
+            let negative = input.parse::<Option<Token![-]>>()?.is_some();
+            let token: Literal = input.parse()?;
+            let mut text = token.to_string();
+            if !["u32", "i32", "u64", "i64"]
+                .iter()
+                .any(|s| text.ends_with(s))
+            {
+                text.push_str(match t {
+                    Type::U64 => "u64",
+                    Type::I32 => "i32",
+                    Type::I64 => "i64",
+                    _ => "u32",
+                });
+            }
+            match (integer_literal(&text, negative), t) {
+                (Some(Value::Constant(n)), Type::U32) => Ok(quote!(#n)),
+                (Some(Value::I32(n)), Type::I32) => Ok(quote!(#n)),
+                (Some(Value::U64(n)), Type::U64) => Ok(quote!(#n)),
+                (Some(Value::I64(n)), Type::I64) => Ok(quote!(#n)),
+                _ => Err(mismatch()),
+            }
+        }
+        _ => Err(mismatch()),
+    }
+}
+
+fn initializer(
+    input: ParseStream,
+    t: Ty,
+    size: Option<u32>,
+    defs: &Definitions,
+) -> Result<TokenStream> {
+    let Some(count) = size else {
+        return constant(input, t, defs);
+    };
+    let array;
+    let brackets = bracketed!(array in input);
+    let first = constant(&array, t, defs)?;
+    if array.peek(Token![;]) {
+        array.parse::<Token![;]>()?;
+        if number(&array)? != count || !array.is_empty() {
+            return Err(array.error("array repetition length mismatch"));
+        }
+        let n = count as usize;
+        return Ok(quote!([#first; #n]));
+    }
+    let mut values = vec![first];
+    while !array.is_empty() {
+        array.parse::<Token![,]>()?;
+        if !array.is_empty() {
+            values.push(constant(&array, t, defs)?);
+        }
+    }
+    if values.len() != count as usize {
+        return Err(Error::new(
+            brackets.span.close(),
+            "array initializer length mismatch",
+        ));
+    }
+    Ok(quote!([#(#values),*]))
+}
+
+pub(super) fn module(
+    module: Ident,
+    input: ParseStream,
+    defs: Definitions,
+    mut unique: impl FnMut(&Ident) -> Result<()>,
+) -> Result<Module> {
+    let body;
+    let braces = braced!(body in input);
+    let mut fields = HashMap::new();
+    let mut declarations = vec![];
+    let mut shapes = vec![];
+    while !body.is_empty() {
+        let initial = growable(&body)?;
+        let field = name(&body)?;
+        unique(&field)?;
+        body.parse::<Token![:]>()?;
+        let (kind, capacity) = shape(&body, &defs)?;
+        if capacity == 0 || initial.is_some_and(|n| n > capacity) {
+            return Err(Error::new(
+                field.span(),
+                "expected positive capacity and initial <= capacity",
+            ));
+        }
+        let default = if let Kind::Value(t, size) = kind {
+            if initial.is_some() {
+                return Err(Error::new(field.span(), "only containers can be growable"));
+            }
+            if !matches!(t, Ty::Value(_)) {
+                return Err(Error::new(
+                    field.span(),
+                    "expected an integer, boolean, struct or enum",
+                ));
+            }
+            if body.parse::<Option<Token![=]>>()?.is_some() {
+                Some(initializer(&body, t, size, &defs)?)
+            } else {
+                None
+            }
+        } else {
+            if body.peek(Token![=]) {
+                return Err(body.error("containers start empty"));
+            }
+            None
+        };
+        fields.insert(field.clone(), shapes.len());
+        declarations.push(Declaration {
+            name: field,
+            default,
+        });
+        shapes.push(Shared {
+            kind,
+            capacity,
+            initial,
+        });
+        if !body.is_empty() {
+            body.parse::<Token![,]>()?;
+        }
+    }
+    let store = Store::shared(defs.clone(), &shapes).ok_or_else(|| {
+        // Refine the diagnostic only after a rejected layout.
+        let failed =
+            (1..=shapes.len()).find(|&n| Store::shared(defs.clone(), &shapes[..n]).is_none());
+        let span = failed.map_or(braces.span.close(), |n| declarations[n - 1].name.span());
+        Error::new(
+            span,
+            "invalid shared layout: expected 1..=32 fields and representable cell and node counts",
+        )
+    })?;
+    let mut helpers = HashMap::new();
+    let mut public = Vec::new();
+    while !input.is_empty() {
+        let export = input.parse::<Option<Token![pub]>>()?.is_some();
+        if export {
+            if !input.peek(transaction) {
+                return Err(input.error("expected one pub shared declaration and pub transaction items; do not mix pub layout or pub store"));
+            }
+            input.parse::<transaction>()?;
+        } else {
+            input.parse::<Token![fn]>()?;
+        }
+        let id = name(input)?;
+        unique(&id)?;
+        let function = control::Function::parse(input, &defs)?;
+        if export {
+            public.push((id, function));
+        } else {
+            helpers.insert(id, function);
+        }
+    }
+    if public.is_empty() {
+        return Err(input.error("expected a transaction"));
+    }
+    for (id, function) in &helpers {
+        Builder::compile_function(id.clone(), function, &store, &fields, &helpers)?;
+    }
+    let transactions = public
+        .iter()
+        .map(|(id, function)| {
+            Builder::compile_function(id.clone(), function, &store, &fields, &helpers)
+        })
+        .collect::<Result<_>>()?;
+    Ok(Module {
+        name: module,
+        store,
+        shared: Some(declarations),
+        transactions,
+    })
+}

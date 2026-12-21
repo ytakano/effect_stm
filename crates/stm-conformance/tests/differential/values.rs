@@ -1,5 +1,5 @@
 use super::*;
-use stm_workloads::values;
+use stm_workloads::explicit::values;
 include!("discard.rs");
 
 #[test]

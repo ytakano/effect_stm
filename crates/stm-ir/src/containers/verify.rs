@@ -1,0 +1,493 @@
+//! Verification of complete, store-bound shared transactions. The source
+//! builder is not trusted to supply register types, provenance or path costs.
+use super::*;
+use crate::{MAX_INSTRUCTIONS, MAX_REGISTERS, MAX_SCALARS, Values};
+
+/// The parser and the verifier track the same constant array indices.
+/// A record may have both known and input-dependent fields.
+#[derive(Clone, Default, Debug)]
+pub enum ConstantValue {
+    #[default]
+    Unknown,
+    Integer(i128),
+    Record(Vec<Option<i128>>),
+}
+
+impl ConstantValue {
+    pub fn integer(&self) -> Option<i128> {
+        match self {
+            Self::Integer(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn infer(step: &Step, defs: &Definitions, types: &[Ty], registers: &[Self]) -> Self {
+        let get = |i: usize| registers.get(i)?.integer();
+        let number = match step {
+            Step::Construct {
+                ty: Ty::Value(Type::Struct(_)),
+                fields,
+                ..
+            } => {
+                return Self::Record(fields.iter().copied().map(get).collect());
+            }
+            Step::Project(i, name) => {
+                let (Some(Ty::Value(Type::Struct(id))), Some(Self::Record(fields))) =
+                    (types.get(*i), registers.get(*i))
+                else {
+                    return Self::Unknown;
+                };
+                defs.structure(*id)
+                    .and_then(|d| d.fields.iter().position(|(field, _)| field == name))
+                    .and_then(|pos| fields.get(pos).copied().flatten())
+            }
+            _ => fold_integer(step, types, get),
+        };
+        number.map_or(Self::Unknown, Self::Integer)
+    }
+
+    /// Only straight-line helpers have an unambiguous final return here.
+    /// Control-flow joins keep their dynamic checks.
+    pub fn returned(code: &[Step], registers: &[Self]) -> Self {
+        if let Some((Step::Return(i), body)) = code.split_last()
+            && !body
+                .iter()
+                .any(|s| matches!(s, Step::If { .. } | Step::Match { .. }))
+        {
+            return registers.get(*i).cloned().unwrap_or_default();
+        }
+        Self::Unknown
+    }
+}
+
+// Overflow and invalid casts stay executable faults in their own branch.
+fn fold_integer(step: &Step, types: &[Ty], get: impl Fn(usize) -> Option<i128>) -> Option<i128> {
+    use Binary::*;
+    let (lhs, ty) = match *step {
+        Step::Literal(Value::Constant(n)) => return Some(n.into()),
+        Step::Literal(Value::U64(n)) => return Some(n.into()),
+        Step::Literal(Value::I32(n)) => return Some(n.into()),
+        Step::Literal(Value::I64(n)) => return Some(n.into()),
+        Step::Cast(r, t) => (r, t),
+        Step::Neg(r) | Step::Not(r) | Step::Binary(_, r, _) => (r, *types.get(r)?),
+        _ => return None,
+    };
+    // Use the operand width even for intermediate results. In particular,
+    // signed MIN % -1 fails and shifts truncate to the left operand width.
+    macro_rules! evaluate {
+        ($t:ty) => {{
+            let a = <$t>::try_from(get(lhs)?).ok()?;
+            let value = match *step {
+                Step::Cast(..) => a,
+                Step::Not(_) => !a,
+                Step::Neg(_) => a.checked_neg()?,
+                Step::Binary(Shl, _, r) => a.checked_shl(u32::try_from(get(r)?).ok()?)?,
+                Step::Binary(Shr, _, r) => a.checked_shr(u32::try_from(get(r)?).ok()?)?,
+                Step::Binary(op, _, r) => {
+                    let b = <$t>::try_from(get(r)?).ok()?;
+                    match op {
+                        Add => a.checked_add(b)?,
+                        Sub => a.checked_sub(b)?,
+                        Mul => a.checked_mul(b)?,
+                        Div => a.checked_div(b)?,
+                        Rem => a.checked_rem(b)?,
+                        BitAnd => a & b,
+                        BitOr => a | b,
+                        BitXor => a ^ b,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            Some(i128::from(value))
+        }};
+    }
+    match ty {
+        Ty::Value(Type::U32) => evaluate!(u32),
+        Ty::Value(Type::U64) => evaluate!(u64),
+        Ty::Value(Type::I32) => evaluate!(i32),
+        Ty::Value(Type::I64) => evaluate!(i64),
+        _ => None,
+    }
+}
+
+struct Verifier<'a> {
+    store: &'a Store,
+    values: Values,
+    types: Vec<Ty>,
+    constants: Vec<ConstantValue>,
+    instructions: usize,
+    components: usize,
+    register_words: u32,
+    failures: Path,
+}
+
+// None denotes no reachable path. Even an always-aborting helper may occur
+// in an expression. Verify its remaining syntax without charging the suffix.
+#[derive(Default, Clone, Copy)]
+struct Path(Option<Bounds>);
+
+impl Path {
+    fn append(&mut self, cost: Bounds) -> Option<()> {
+        if let Some(bounds) = &mut self.0 {
+            bounds.append(cost)?;
+        }
+        Some(())
+    }
+
+    fn include_path(&mut self, other: Self) {
+        if let Some(cost) = other.0 {
+            self.0.get_or_insert_default().include_path(cost);
+        }
+    }
+}
+
+struct Frame {
+    output: Ty,
+    returns: Path,
+    constant: ConstantValue,
+}
+
+enum Scope {
+    Function,
+    Branch,
+    Arm(Option<Ty>),
+}
+
+enum Flow {
+    Exit,
+    Continue(Path),
+}
+
+impl Store {
+    /// Check the whole shared transaction and compute the upper bounds used
+    /// for code generation. Parameters must form the initial ordered prefix.
+    pub fn verify_shared(&self, args: &[Ty], output: Ty, code: &[Step]) -> Option<Bounds> {
+        let layout = self.shared_layout()?;
+        if args.len() > MAX_SCALARS || code.len() > MAX_INSTRUCTIONS {
+            return None;
+        }
+        let mut v = Verifier {
+            store: self,
+            values: Values {
+                definitions: self.definitions.clone(),
+                ..Values::default()
+            },
+            types: Vec::new(),
+            constants: Vec::new(),
+            instructions: args.len(),
+            components: 0,
+            register_words: 0,
+            failures: Path::default(),
+        };
+        for (i, &ty) in args.iter().enumerate() {
+            if ty == Ty::Unit || !matches!(code.get(i),Some(Step::Param(p)) if *p==i) {
+                return None;
+            }
+            v.push(&code[i], ty, None)?;
+            if v.components > MAX_SCALARS {
+                return None;
+            }
+        }
+        v.components = 0;
+        let start = Path(Some(Bounds {
+            reads: u32::from(layout.growable.is_some()),
+            ..Bounds::default()
+        }));
+        let mut paths = v.function(&code[args.len()..], output, start, 0)?.returns;
+        paths.include_path(v.failures);
+        let mut bounds = paths.0?;
+        let cells = if self.layout.1 == 0 {
+            self.layout.0
+        } else {
+            shared::pool_words(self.layout)?
+        };
+        bounds.reads = bounds.reads.min(cells);
+        bounds.writes = bounds.writes.min(cells);
+        bounds.temp_words = bounds.temp_words.checked_add(v.register_words)?;
+        Some(bounds)
+    }
+}
+
+fn integer(ty: Ty) -> bool {
+    matches!(ty,Ty::Value(t) if t.is_integer())
+}
+
+impl Verifier<'_> {
+    fn push(&mut self, step: &Step, ty: Ty, inline: Option<ConstantValue>) -> Option<()> {
+        let words = ty.words(&self.store.definitions)?;
+        self.register_words = self.register_words.checked_add(words)?;
+        if !matches!(step, Step::Literal(_)) {
+            self.components += match ty {
+                Ty::Value(t) => self.values.width(t)?,
+                Ty::FixedStr(_) | Ty::SymbolId => 1,
+                Ty::Unit => 0,
+            };
+            if self.components > MAX_REGISTERS {
+                return None;
+            }
+        }
+        let value = inline.unwrap_or_else(|| {
+            ConstantValue::infer(step, self.store.definitions(), &self.types, &self.constants)
+        });
+        self.constants.push(value);
+        // An index register is internal. Only its matching array call may
+        // consume it, even though its emitted representation is a u32.
+        self.types.push(if matches!(step, Step::Index { .. }) {
+            Ty::Unit
+        } else {
+            ty
+        });
+        Some(())
+    }
+
+    fn reg(&self, i: usize) -> Option<Ty> {
+        self.types.get(i).copied().filter(|t| *t != Ty::Unit)
+    }
+
+    fn expect(&self, i: usize, ty: Ty) -> Option<()> {
+        (self.reg(i)? == ty).then_some(())
+    }
+
+    fn function(&mut self, body: &[Step], output: Ty, start: Path, depth: usize) -> Option<Frame> {
+        if output.words(&self.store.definitions)? == 0 {
+            return None;
+        }
+        let mut frame = Frame {
+            output,
+            returns: Path::default(),
+            constant: ConstantValue::Unknown,
+        };
+        self.block(body, start, &mut frame, Scope::Function, depth)?;
+        Some(frame)
+    }
+
+    fn block(
+        &mut self,
+        code: &[Step],
+        mut path: Path,
+        frame: &mut Frame,
+        scope: Scope,
+        depth: usize,
+    ) -> Option<Flow> {
+        if depth >= MAX_EXPRESSION_DEPTH || code.len() > MAX_INSTRUCTIONS - self.instructions {
+            return None;
+        }
+        self.instructions += code.len();
+        let base = self.types.len();
+        let mut indices = vec![];
+        let mut flow = None;
+        for step in code {
+            if flow.is_some() {
+                return None;
+            }
+            if !matches!(step, Step::Call(..)) {
+                path.append(Bounds {
+                    ticks: 1,
+                    ..Bounds::default()
+                })?;
+            }
+            let mut inline = None;
+            let ty = match *step {
+                Step::Param(_) => return None,
+                Step::Index { field, index } => {
+                    self.expect(index, WORD)?;
+                    let Kind::Value(_, Some(n)) = self.store.fields.get(field)?.kind else {
+                        return None;
+                    };
+                    if self.constants[index]
+                        .integer()
+                        .is_some_and(|i| i >= i128::from(n))
+                    {
+                        return None;
+                    }
+                    indices.push((field, self.types.len()));
+                    WORD
+                }
+                Step::Call(op, ref ids) => {
+                    if ids.len() > 3 {
+                        return None;
+                    }
+                    let mut args = [Ty::Unit; 3];
+                    for (j, &id) in ids.iter().enumerate() {
+                        args[j] = if j == 0
+                            && matches!(
+                                self.store.fields.get(op.field)?.kind,
+                                Kind::Value(_, Some(_))
+                            ) {
+                            if indices.pop() != Some((op.field, id)) {
+                                return None;
+                            }
+                            WORD
+                        } else {
+                            self.reg(id)?
+                        };
+                    }
+                    let (ty, cost) = self.store.verify(op, &args[..ids.len()])?;
+                    path.append(cost)?;
+                    ty
+                }
+                Step::If {
+                    condition,
+                    ref body,
+                } => {
+                    self.expect(condition, BOOL)?;
+                    if let Flow::Continue(normal) =
+                        self.block(body, path, frame, Scope::Branch, depth + 1)?
+                    {
+                        path.include_path(normal);
+                    }
+                    Ty::Unit
+                }
+                Step::Inline { ref body, output } => {
+                    let helper = self.function(body, output, path, depth + 1)?;
+                    path = helper.returns;
+                    inline = Some(helper.constant);
+                    output
+                }
+                Step::Match {
+                    subject,
+                    id,
+                    ref arms,
+                    output,
+                } => {
+                    self.expect(subject, Ty::Value(Type::Enum(id)))?;
+                    let def = self.store.definitions.enumeration(id)?;
+                    if arms.len() != def.variants.len() {
+                        return None;
+                    }
+                    let mut join = Path::default();
+                    let mut yields = false;
+                    let outer = self.types.len();
+                    for (arm, variant) in arms.iter().zip(&def.variants) {
+                        // Pattern payloads alias the matched value.
+                        self.types
+                            .extend(variant.fields.iter().map(|f| Ty::Value(f.1)));
+                        self.constants
+                            .resize(self.types.len(), ConstantValue::Unknown);
+                        if let Flow::Continue(normal) =
+                            self.block(arm, path, frame, Scope::Arm(output), depth + 1)?
+                        {
+                            yields = true;
+                            join.include_path(normal);
+                        }
+                        self.types.truncate(outer);
+                        self.constants.truncate(outer);
+                    }
+                    if output.is_some() != yields {
+                        return None;
+                    }
+                    if !yields {
+                        flow = Some(Flow::Exit);
+                    }
+                    path = join;
+                    output.unwrap_or(Ty::Unit)
+                }
+                Step::Yield(i) => {
+                    let Scope::Arm(Some(ty)) = scope else {
+                        return None;
+                    };
+                    self.expect(i, ty)?;
+                    flow = Some(Flow::Continue(path));
+                    Ty::Unit
+                }
+                Step::Return(i) => {
+                    self.expect(i, frame.output)?;
+                    frame.returns.include_path(path);
+                    flow = Some(Flow::Exit);
+                    Ty::Unit
+                }
+                Step::Retry | Step::Abort(_) => {
+                    if let Step::Abort(i) = *step {
+                        self.expect(i, WORD)?;
+                    }
+                    // A failed helper terminates the entire transaction.
+                    self.failures.include_path(path);
+                    flow = Some(Flow::Exit);
+                    Ty::Unit
+                }
+                _ => self.expression(step)?,
+            };
+            self.push(step, ty, inline)?;
+        }
+        if !indices.is_empty() {
+            return None;
+        }
+        if matches!(scope, Scope::Function) {
+            frame.constant = ConstantValue::returned(code, &self.constants);
+        }
+        self.types.truncate(base);
+        self.constants.truncate(base);
+        match (flow, scope) {
+            (Some(flow), _) => Some(flow),
+            (None, Scope::Branch) => Some(Flow::Continue(path)),
+            _ => None,
+        }
+    }
+
+    fn expression(&self, step: &Step) -> Option<Ty> {
+        let defs = &self.store.definitions;
+        match *step {
+            Step::Literal(value) => Some(Ty::Value(match value {
+                Value::Constant(_) => Type::U32,
+                Value::I32(_) => Type::I32,
+                Value::U64(_) => Type::U64,
+                Value::I64(_) => Type::I64,
+                Value::Bool(_) => Type::Bool,
+                _ => return None,
+            })),
+            Step::Construct {
+                ty,
+                tag,
+                ref fields,
+            } => {
+                let d = match ty {
+                    Ty::Value(Type::Struct(id)) if tag == 0 => defs.structure(id)?,
+                    Ty::Value(Type::Enum(id)) => defs.enumeration(id)?.variants.get(tag)?,
+                    _ => return None,
+                };
+                if d.fields.len() != fields.len() {
+                    return None;
+                }
+                for ((_, t), &i) in d.fields.iter().zip(fields) {
+                    self.expect(i, Ty::Value(*t))?;
+                }
+                Some(ty)
+            }
+            Step::Project(i, ref name) => {
+                let Ty::Value(Type::Struct(id)) = self.reg(i)? else {
+                    return None;
+                };
+                let field = defs.structure(id)?.fields.iter().find(|f| f.0 == *name)?;
+                Some(Ty::Value(field.1))
+            }
+            Step::Binary(op, a, b) => {
+                use Binary::*;
+                let ty = self.reg(a)?;
+                self.expect(b, if matches!(op, Shl | Shr) { WORD } else { ty })?;
+                match op {
+                    Eq | Ne | Lt | Le | Gt | Ge => Some(BOOL),
+                    _ if integer(ty) => Some(ty),
+                    _ => None,
+                }
+            }
+            Step::Not(i) => {
+                let ty = self.reg(i)?;
+                (ty == BOOL || integer(ty)).then_some(ty)
+            }
+            Step::Neg(i) => {
+                let ty = self.reg(i)?;
+                matches!(ty, Ty::Value(Type::I32 | Type::I64)).then_some(ty)
+            }
+            Step::Cast(i, ty) => (integer(self.reg(i)?) && integer(ty)).then_some(ty),
+            Step::Check(i) | Step::Guard(i, _) => {
+                self.expect(i, BOOL)?;
+                if let Step::Guard(_, Some(code)) = *step {
+                    self.expect(code, WORD)?;
+                }
+                Some(Ty::Unit)
+            }
+            _ => None,
+        }
+    }
+}

@@ -1,4 +1,5 @@
 //! Generate only fixed calls selected by checked instruction variants.
+mod storage;
 use super::{Binary, Kind, Method, Module, Operation, Step, Store, Transaction, Ty};
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote};
@@ -125,6 +126,20 @@ pub(super) fn module(m: &Module, rt: TokenStream) -> TokenStream {
         .transactions
         .iter()
         .map(|tx| transaction(tx, &m.store, &rt));
+    if m.shared.is_some() {
+        let api = storage::emit(m, &rt);
+        return quote! {
+            pub mod #name {
+                use #rt::containers as __c;
+                use #rt::__core::iter::Iterator as _;
+                use #rt::__core::{primitive as __p,result::Result as __r};
+                pub use __c::{SymbolId,FixedStr};
+                #(#codecs)*
+                #api
+                #(#txs)*
+            }
+        };
+    }
     quote! {
         pub mod #name {
             use #rt::containers as __c;
@@ -178,6 +193,10 @@ fn container(store: &Store, field: usize) -> TokenStream {
     let field = store.fields()[field];
     let base = field.base as usize;
     let value = |t| ty(t, store.definitions());
+    let limit = field.shared.filter(|_| field.node != 0).map(|d| {
+        let n = d.capacity;
+        quote!(,#n)
+    });
     match field.kind {
         Kind::RingQueue(t, c) | Kind::RingDeque(t, c) | Kind::VecDeque(t, c) => {
             let name = if matches!(field.kind, Kind::VecDeque(..)) {
@@ -187,11 +206,11 @@ fn container(store: &Store, field: usize) -> TokenStream {
             };
             let t = value(t);
             let c = c as usize;
-            quote!(__c::#name::<#t,#c>::new(#base))
+            quote!(__c::#name::<#t,#c #limit>::new(#base))
         }
         Kind::List(t) => {
             let t = value(t);
-            quote!(__c::List::<#t>::new(#base))
+            quote!(__c::List::<#t #limit>::new(#base))
         }
         Kind::Tree(k, v, f, h) => {
             let (k, v, f, h) = (
@@ -200,9 +219,9 @@ fn container(store: &Store, field: usize) -> TokenStream {
                 f as usize,
                 h as usize,
             );
-            quote!(__c::Tree::<#k,#v,#f,#h>::new(#base))
+            quote!(__c::Tree::<#k,#v,#f,#h #limit>::new(#base))
         }
-        Kind::Var => unreachable!(),
+        Kind::Var | Kind::Value(..) => unreachable!(),
     }
 }
 
@@ -211,6 +230,63 @@ fn reg(i: usize) -> Ident {
 }
 fn arg(i: usize) -> Ident {
     format_ident!("_a{i}")
+}
+
+fn select(store: &Store, field: usize) -> TokenStream {
+    if !store
+        .shared_layout()
+        .is_some_and(|plan| plan.growable.is_some())
+    {
+        return TokenStream::new();
+    }
+    if store.fields()[field].shared.unwrap().initial.is_some() {
+        quote!(tx.select(super::__LAYOUT,super::__PER_SEGMENT);)
+    } else {
+        quote!(tx.select(super::__FIXED,super::__FIXED.capacity as __p::u32);)
+    }
+}
+
+fn value_access(store: &Store, op: Operation, args: &[TokenStream]) -> TokenStream {
+    let field = store.fields()[op.field];
+    let Kind::Value(item, count) = field.kind else {
+        unreachable!()
+    };
+    let defs = store.definitions();
+    let width = item.words(defs).unwrap() as usize;
+    let (offset, target) = match op.method {
+        Method::ReadField(i) | Method::WriteField(i) => {
+            let Ty::Value(Type::Struct(id)) = item else {
+                unreachable!()
+            };
+            let fields = &defs.structure(id).unwrap().fields;
+            let offset = fields[..i]
+                .iter()
+                .map(|(_, t)| scalar_words(*t) as usize)
+                .sum::<usize>();
+            (offset, Ty::Value(fields[i].1))
+        }
+        _ => (0, item),
+    };
+    let base = field.base as usize + offset;
+    let slot = if count.is_some() {
+        let r = &args[0];
+        quote!(#base + (#r as __p::usize) * #width)
+    } else {
+        quote!(#base)
+    };
+    let t = ty(target, defs);
+    if matches!(op.method, Method::Write | Method::WriteField(_)) {
+        let value = args.last().unwrap();
+        if target == super::WORD {
+            quote!(tx.write(#slot,#value)?)
+        } else {
+            quote!(tx.store::<#t>(#slot,#value)?)
+        }
+    } else if target == super::WORD {
+        quote!(tx.read(#slot)?)
+    } else {
+        quote!(tx.load::<#t>(#slot)?)
+    }
 }
 
 fn call(store: &Store, op: Operation, operands: &[usize]) -> TokenStream {
@@ -224,7 +300,12 @@ fn call(store: &Store, op: Operation, operands: &[usize]) -> TokenStream {
         .collect::<Vec<_>>();
     let field = store.fields()[op.field];
     let base = field.base as usize;
+    if matches!(field.kind, Kind::Value(..)) {
+        return value_access(store, op, &args);
+    }
+    let region = select(store, op.field);
     let method = ident(match op.method {
+        ReadField(_) | WriteField(_) => unreachable!(),
         Read => return quote!(tx.read(#base)?),
         Write => return quote!(tx.write(#base,#(#args),*)?),
         Len => "len",
@@ -248,18 +329,46 @@ fn call(store: &Store, op: Operation, operands: &[usize]) -> TokenStream {
         }
         MoveTo(d) => {
             let dst = container(store, d);
+            if field.shared.is_some() && !store.relinks(op.field, d) {
+                let src = container(store, op.field);
+                let take = if matches!(field.kind, Kind::List(_)) {
+                    let index = &args[0];
+                    let limit = op.limit.unwrap();
+                    quote!(#src.remove(tx,#index,#limit)?)
+                } else {
+                    quote!(#src.pop_front(tx)?)
+                };
+                let destination = select(store, d);
+                return quote!({
+                    #region
+                    let __item=#take;
+                    #destination
+                    #dst.push_back(tx,__item)?
+                });
+            }
             args.insert(0, quote!(&#dst));
-            "move_to"
+            if field.shared.is_some() {
+                "relink"
+            } else {
+                "move_to"
+            }
         }
     });
     if let Some(limit) = op.limit {
         args.push(quote!(#limit));
     }
     let src = container(store, op.field);
-    quote!(#src.#method(tx,#(#args),*)?)
+    quote!({#region #src.#method(tx,#(#args),*)?})
 }
 
-fn step(store: &Store, pc: usize, s: &Step, rt: &TokenStream) -> TokenStream {
+fn step(
+    store: &Store,
+    pc: usize,
+    s: &Step,
+    rt: &TokenStream,
+    helper: Option<&syn::Lifetime>,
+    level: usize,
+) -> TokenStream {
     let dst = reg(pc);
     let failure = |code: Option<usize>| {
         let f = match code {
@@ -285,6 +394,69 @@ fn step(store: &Store, pc: usize, s: &Step, rt: &TokenStream) -> TokenStream {
             _ => unreachable!(),
         },
         Step::Call(op, ref operands) => call(store, op, operands),
+        Step::Index { field, index } => {
+            let Kind::Value(_, Some(n)) = store.fields()[field].kind else {
+                unreachable!()
+            };
+            let i = reg(index);
+            quote!({
+                if #i >= #n {return __r::Err(__c::Failure::Stm(#rt::Fault::OutOfBounds));}
+                #i
+            })
+        }
+        Step::Cast(r, t) => {
+            let r = reg(r);
+            let t = ty(t, store.definitions());
+            quote!(<#t as #rt::__core::convert::TryFrom<_>>::try_from(#r).map_err(|_|__c::Failure::Stm(#rt::Fault::Arithmetic))?)
+        }
+        Step::Neg(r) => {
+            let r = reg(r);
+            quote!(#r.checked_neg().ok_or(__c::Failure::Stm(#rt::Fault::Arithmetic))?)
+        }
+        Step::Construct {
+            ty: t,
+            tag,
+            ref fields,
+        } => {
+            let constructor = ty(t, store.definitions());
+            let (path, def) = match t {
+                Ty::Value(Type::Struct(id)) => {
+                    (constructor, store.definitions().structure(id).unwrap())
+                }
+                Ty::Value(Type::Enum(id)) => {
+                    let def = &store.definitions().enumeration(id).unwrap().variants[tag];
+                    let variant = ident(&def.name);
+                    (quote!(#constructor::#variant), def)
+                }
+                _ => unreachable!(),
+            };
+            let fields = def.fields.iter().zip(fields).map(|((name, _), r)| {
+                let field = ident(name);
+                let r = reg(*r);
+                quote!(#field:#r)
+            });
+            quote!(#path {#(#fields),*})
+        }
+        Step::If {
+            condition,
+            ref body,
+        } => {
+            let test = reg(condition);
+            let inner = body
+                .iter()
+                .enumerate()
+                .map(|(i, s)| step(store, pc + i, s, rt, helper, level));
+            return quote!(tx.tick()?; if #test {#(#inner)*});
+        }
+        Step::Inline { ref body, output } => {
+            let label = syn::Lifetime::new(&format!("'_helper{level}"), Span::call_site());
+            let t = ty(output, store.definitions());
+            let inner = body
+                .iter()
+                .enumerate()
+                .map(|(i, s)| step(store, pc + i, s, rt, Some(&label), level + 1));
+            return quote!(tx.tick()?;let #dst:#t=#label:{#(#inner)*};);
+        }
         Step::Not(r) => {
             let r = reg(r);
             quote!(!#r)
@@ -298,6 +470,9 @@ fn step(store: &Store, pc: usize, s: &Step, rt: &TokenStream) -> TokenStream {
             use Binary::*;
             let (a, b) = (reg(a), reg(b));
             match op {
+                BitAnd => quote!(#a & #b),
+                BitOr => quote!(#a | #b),
+                BitXor => quote!(#a ^ #b),
                 Eq => quote!(#a==#b),
                 Ne => quote!(#a!=#b),
                 Lt => quote!(#a<#b),
@@ -306,6 +481,8 @@ fn step(store: &Store, pc: usize, s: &Step, rt: &TokenStream) -> TokenStream {
                 Ge => quote!(#a>=#b),
                 _ => {
                     let method = ident(match op {
+                        Shl => "checked_shl",
+                        Shr => "checked_shr",
                         Add => "checked_add",
                         Sub => "checked_sub",
                         Mul => "checked_mul",
@@ -337,7 +514,7 @@ fn step(store: &Store, pc: usize, s: &Step, rt: &TokenStream) -> TokenStream {
                 let body = arm
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| step(store, base + i, s, rt));
+                    .map(|(i, s)| step(store, base + i, s, rt, helper, level));
                 quote!(super::#name::#variant { #(#fields),* } => { #(#body)* })
             });
             let dispatch = quote!(match #subject { #(#cases),* });
@@ -370,6 +547,9 @@ fn step(store: &Store, pc: usize, s: &Step, rt: &TokenStream) -> TokenStream {
         }
         Step::Return(r) => {
             let r = reg(r);
+            if let Some(label) = helper {
+                return quote!(tx.tick()?;break #label #r;);
+            }
             return quote!(tx.tick()?;return __r::Ok(#r););
         }
     };
@@ -389,7 +569,7 @@ fn transaction(tx: &Transaction, store: &Store, rt: &TokenStream) -> TokenStream
         .code
         .iter()
         .enumerate()
-        .map(|(i, s)| step(store, i, s, rt))
+        .map(|(i, s)| step(store, i, s, rt, None, 0))
         .collect::<TokenStream>();
     let k = tx.bounds.ticks;
     let reads = tx.bounds.reads;
@@ -413,6 +593,7 @@ fn transaction(tx: &Transaction, store: &Store, rt: &TokenStream) -> TokenStream
                 __r::Ok(Call{db,#(#args),*})
             }
             impl<S:__c::Storage> Call<'_,S> {
+                #[allow(unreachable_code, reason="an inlined DSL helper may abort or retry on every path")]
                 fn body<A:#rt::Attempt,const M:__p::bool>(&self,tx:&mut __c::Tx<'_,A,M>)->__c::Result<#output>{#body}
                 fn run_inner<const R:__p::usize,const W:__p::usize,const M:__p::bool>(&self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy)->__c::Report<#output>{
                     use #rt::__core::option::Option::{None,Some};

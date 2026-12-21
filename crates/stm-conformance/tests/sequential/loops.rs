@@ -1,5 +1,5 @@
 use super::*;
-use stm_workloads::loops;
+use stm_workloads::explicit::loops;
 
 fn run<B: Backend>() {
     let policy = Policy::max_attempts(3).unwrap();

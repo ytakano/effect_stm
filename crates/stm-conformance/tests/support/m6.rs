@@ -1,7 +1,6 @@
 //! Reproduce the measurement inputs without depending on the bench crate.
-use crate::images::nodes;
-use stm::{Backend, Policy, Report};
-use stm_workloads::ring;
+use stm::{Backend, Policy, containers::Report};
+use stm_workloads::measured::{nodes, ring};
 
 pub const N: usize = 1024;
 pub const R: usize = 17;
@@ -30,24 +29,37 @@ pub fn ring_requests(seed: u64, worker: u32) -> impl Iterator<Item = Option<u32>
     })
 }
 
+pub fn ring_state(image: &[u32; N]) -> ring::Initial {
+    ring::Initial {
+        queue: image[..256].try_into().unwrap(),
+        head: image[256],
+        tail: image[257],
+        padding: image[258..].try_into().unwrap(),
+    }
+}
+
+pub fn ring_image(values: ring::Values) -> [u32; N] {
+    let mut image = [0; N];
+    image[..256].copy_from_slice(&values.queue);
+    image[256] = values.head;
+    image[257] = values.tail;
+    image[258..].copy_from_slice(&values.padding);
+    image
+}
+
 pub fn run_ring<B: Backend>(
-    db: &ring::Stm<B, N>,
+    db: &ring::Stm<B>,
     cx: &mut ring::Context<B, R, W>,
     policy: Policy,
     item: Option<u32>,
 ) -> Report<u32> {
-    let q = db.values().slice(0).unwrap();
-    let h = db.values().at(256).unwrap();
-    let t = db.values().at(257).unwrap();
     match item {
-        Some(id) => ring::enqueue::bind(db, q, h, t, id)
-            .unwrap()
-            .run(cx, policy),
-        None => ring::dequeue::bind(db, q, h, t).unwrap().run(cx, policy),
+        Some(id) => ring::enqueue::bind(db, id).unwrap().run(cx, policy),
+        None => ring::dequeue::bind(db).unwrap().run(cx, policy),
     }
 }
 
-// Reconstruct the entire arena from the logical node order. Node numbers
+// Reconstruct the entire image from the logical node order. Node numbers
 // are one-based and also serve as the values in the measurement workload.
 pub fn list_cells(swaps: usize) -> [u32; N] {
     let mut order = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -76,18 +88,42 @@ pub fn list_requests(seed: u64, worker: u32) -> impl Iterator<Item = Option<u32>
     })
 }
 
+pub fn list_state(image: &[u32; N]) -> nodes::Initial {
+    assert!(image[..65].iter().step_by(2).all(|&link| link <= 32));
+    nodes::Initial {
+        root: image[0],
+        nodes: std::array::from_fn(|i| nodes::ListNode {
+            value: image[2 * i + 1],
+            next: image[2 * i + 2],
+        }),
+        padding: image[65..].try_into().unwrap(),
+    }
+}
+
+pub fn list_image(values: nodes::Values) -> [u32; N] {
+    let mut image = [0; N];
+    image[0] = values.root;
+    for (pair, node) in image[1..65]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(values.nodes)
+    {
+        pair.copy_from_slice(&[node.value, node.next]);
+    }
+    image[65..].copy_from_slice(&values.padding);
+    image
+}
+
 pub fn run_list<B: Backend>(
-    db: &nodes::Image<B, N, stm::spi::TypedArena<32, nodes::ListNode>>,
+    db: &nodes::Stm<B>,
     cx: &mut nodes::Context<B, R, W>,
     policy: Policy,
     key: Option<u32>,
 ) -> Report<u32> {
-    let arena = db.nodes();
     match key {
-        Some(k) => nodes::contains8::bind(db, arena, k)
-            .unwrap()
-            .run(cx, policy),
-        None => nodes::swap_front::bind(db, arena).unwrap().run(cx, policy),
+        Some(k) => nodes::contains8::bind(db, k).unwrap().run(cx, policy),
+        None => nodes::swap_front::bind(db).unwrap().run(cx, policy),
     }
 }
 
