@@ -13,7 +13,8 @@
 [`SeqCst` を維持した最適化](seq_cst_optimization.md)（OPT1〜OPT10）を完了し、[WM1 の基準版](../bench/opt/precision.md#wm1-に渡す構成)を VW4 に固定した。
 今回の OPT6〜OPT10 に限り通常起動で採否を決めた。続いて[メモリ順序の最適化候補を検証](#メモリ順序の検証と最適化)（WM1〜WM2）した。
 WM2 に続き、[コンテナ（I18）](transactional_containers.md)、[名前付きノード参照（I24）](node_references.md)、[列挙型のノード（I21）](enum_nodes.md)を完了した。
-**次の作業は [Issue #27　型付き Layout への移行（I27）](typed_layout.md)** とする。専用ブランチで実装し、PR のマージとローカルの `main` への反映を確認してから M6-3b・M6-3c に進む。
+[型付き Layout への移行（I27）](typed_layout.md)の[実装・検証結果](../docs/typed_layout_validation.md)を記録した。
+I27 のマージとローカルの `main` への反映を確認した後の作業は **M6-3b の手書き比較と M6-3c の資源計測** である。
 基準と追加実験の本測定には同じリビジョンを使う。第7節の本測定条件は計画値である。
 
 **標準5負荷の短縮試験**　[既存3方式の120行](../bench/smoke.toml)と[追加4方式を含む全7方式の280行](../bench/smoke-seven.toml)で、同じ取引と入力を使う。
@@ -45,7 +46,8 @@ WM2 に続き、[コンテナ（I18）](transactional_containers.md)、[名前�
 
 ### 2.1 利用者が書くトランザクション
 
-以下は I27 着手前の API である。[I27 の公開 API と移行例](typed_layout.md#1-公開-api)では全領域に要素型を明記し、ストア構築を `with_layout` に統一する。移行時に本節の例も更新する。
+[型付き Layout の移行手順](../docs/typed_layout.md)に従い、取引と補助関数の全領域に要素型を明記する。
+利用者は初期値、領域名、領域内の論理添字を指定する。生成器が配置とセル数を決め、`with_layout` でストアを構築する。
 
 `stm_module!` はRustに似た専用構文を受け取る。次の送金はすべての方式、テスト、ベンチマークで同一の定義を利用する。最初に実装する一連の動作試験にも使う。
 
@@ -54,7 +56,7 @@ use stm::stm_module;
 
 stm_module! {
     pub mod bank {
-        pub transaction transfer(from: Var, to: Var, amount: u32) -> u32 {
+        pub transaction transfer(from: Var<u32>, to: Var<u32>, amount: u32) -> u32 {
             if same_slot(from, to) { abort(1); }
             let a = read(from);
             if a < amount { abort(2); }
@@ -71,15 +73,15 @@ stm_module! {
 `abort(1)` は同一口座、`abort(2)` は残高不足を示す。加減算は検査付きとする。入金先の加算がオーバーフローした場合、記録済みの出金も破棄する。これを全方式に共通のロールバック試験にする。
 
 ```rust
-use bank::{Context, Stm};
+use bank::{Context, Layout, Stm};
 use stm::{Backend, Error, Policy};
 
 fn example<B: Backend>() -> Result<(), Error> {
-    let db = Stm::<B, 2>::new([1_000, 500]);
+    let db = Stm::<B>::with_layout(Layout::fixed::<u32, 2>([1_000, 500]))?;
     let mut cx = Context::<B, 8, 4>::new();
     let policy = Policy::max_attempts(4)?;
-    let from = db.tvar(0)?;
-    let to = db.tvar(1)?;
+    let from = db.values().at(0)?;
+    let to = db.values().at(1)?;
     let report = {
         let call = bank::transfer::bind(&db, from, to, 100)?;
         call.run(&mut cx, policy)
@@ -91,10 +93,11 @@ fn example<B: Backend>() -> Result<(), Error> {
 }
 ```
 
-- `stm_module!` は `bank` モジュールを丸ごと生成する。各モジュールに `Stm<B, N>`、`TVar`、`Context` と、トランザクションごとの型付きAPIを生成する。初版では、同じストアを使うトランザクションを一つのモジュールにまとめる。
-- `Stm<B, N>` は方式 `B` が管理する `N` セルのストアを所有する。`into_values(self)` はストアを消費し、利用終了後に値を回収する。
-- `TVar<'s, B, N>` のフィールドは非公開とし、`&'s Stm<B, N>` と範囲検査済みの添字を保持する。ストアは非ゼロサイズとする。`bind` は各ハンドルの所有者を `core::ptr::eq` で照合する。同じ型・同じ寿命の別ストアも `ForeignStore` で拒否する。
-- `bind` は一度だけ評価済みの引数を受け取り、ハンドルの照合後にスロット番号とスカラー値を固定する。`Call::run` はその入力を再利用し、試行ごとにローカル変数とログを初期化する。TIRの検証はマクロ展開時に完了している。
+- `Layout::fixed::<u32, L>` は単一の `u32` 配列を受け取る。名前付きの `pub layout` は複数の `Fixed<L, T>` と、高々一つの Arena または Pool を持てる。整数・真偽値・参照を含まない構造体と列挙型を Fixed で扱える。
+- `at(i)`、`array()`、`slice::<K>(start)` はそれぞれ1要素、全体、連続する K 要素を選ぶ。別名は同じ型の要素境界に限る。ハンドルに公開フィールドや物理位置を取るコンストラクタを設けない。
+- `Stm::<B>::with_layout` の戻り値は配置ごとに決まる。単独の Fixed は `into_values()` で `[T; L]` に戻す。複合配置は名前付きの値として回収し、参照は Arena 内の論理添字に戻す。Pool の管理語や内部ストアは返さない。
+- ハンドルは所有者を借用する。`bind` は `core::ptr::eq` で所有者を照合し、同じ型の別ストアも `ForeignStore` で0試行のまま拒否する。試行ごとにローカル変数とログを初期化し、束縛済みの入力を再利用する。
+- 固定長 Pool は満杯で `WouldBlock` を返す。[区画版](../crates/stm-host/README.md#区画版の-dsl)では `stm_host::segmented(layout)` を渡す。通常の `run` は区画を追加しない。実際の空き不足に対する追加と再投入は [run_with_growth](typed_layout.md#3-ホスト側の自動拡張) で上限を指定する。
 - `Context<B, R, W>` はワーカーごとの再利用領域である。実行中は `&mut` で排他的に借用する。試行終了時に作業領域からストアへの借用を解消する。
 - `Report<T>` は `result: Result<T, Error>`、`attempts`、`conflicts` を持つ。コミット成功時にだけ `Ok(T)` を返す。通知やIOは呼び出し元で行う。外部システムへの配送保証は別途設計する。
 
@@ -161,7 +164,7 @@ pub trait Attempt: Sized {
 ### 3.1 ビルドホストで行う処理
 
 1. **構文解析**　`stm_module!` がモジュール全体を解析する。名前の参照先を引数、ローカル変数、同一モジュールの関数、組み込み操作に限定する。未対応の構文はソース位置を添えたコンパイルエラーにする。
-2. **型とEffectの検査**　`Var` はセルの識別に使う。関数の呼び出しグラフを検査し、循環を拒否する。純粋計算、読取、書込、明示中止、条件待ちを推移的に集計し、初版では呼び出しをインライン展開する。
+2. **型とEffectの検査**　`Var<T>` と `Array<L, T>` は型付き要素を指す。要素の型を照合してから検証済みの語単位の操作を生成する。関数の呼び出しグラフを検査し、循環を拒否する。純粋計算、読取、書込、明示中止、条件待ちを推移的に集計し、初版では呼び出しをインライン展開する。
 3. **TIRへの変換**　整数定数、引数、ローカル値、同一セル判定、検査付き算術、比較、構造化された前方分岐、読取、書込、終了を型付き命令で表す。元のRust式や関数ポインタをそのまま格納する命令は持たせない。
 4. **TIRの検証**　命令番号、型、全経路での初期化、引数範囲、分岐と合流、全経路の終了を検査する。初版の上限は展開後256命令、仮想レジスタ64個、セル引数32個、スカラー引数16個とする。展開中にも上限を検査する。コード生成器の入力は検証器だけが構築できる `VerifiedProgram` に限定する。
 5. **静的解析**　前方分岐のグラフから最長経路の命令数 `K` を求める。単一セルは読取・書込それぞれの引数集合を使う。配列とノード領域には[領域別の上限計算](dsl_extensions.md#ログ上限の計算)を適用し、選択した空き管理方式の探索・更新や世代の検査を含めた全アクセスを数える。実際の容量判定は第4節の規則に従う。
@@ -845,7 +848,7 @@ D5a・WM3aで全実験の予定表をまとめる。設定・モード別に、�
 
 ### 9.2 実装順
 
-次に [I27](typed_layout.md) で公開セル API を廃止する。移行後の API で測定を準備し、HX90 で本測定をまとめて行う。実装・短縮試験・実機測定・再集計の完了を区別する。
+[I27](typed_layout.md) の型付き API で測定を準備し、HX90 で本測定をまとめて行う。実装・短縮試験・実機測定・再集計の完了を区別する。
 
 1. **実装と検証**　M6-3a → D1〜D4 → RB1〜RB5 → #9 → #10 → #11 → VW1〜VW4 → OPT1〜OPT5 → OPT6〜OPT10 → WM1〜WM2 → #18 → #24 → #21 → #27。両幅で区画をまたぐ取引と全利用者停止後の保守を検証する。VW4 の実装を保存し、`SeqCst` のまま各変更の効果を測る。OPT5 の結果を基に区画版 TL2 と DSL の特殊化を優先して再評価する。OPT10 で確定した実装を使って弱メモリ下の検証範囲を決める。
 2. **本測定の準備**　M6-3b・3c → D5a・WM3a。手書き比較と資源計測を整え、対象構成を固定する。短縮試験で保存量・時間と復旧手順を確認する。
@@ -922,7 +925,7 @@ D1〜D5bの詳細は[区画追加の実装順とマージ条件](segmented_pool.
 | [x] | [I18　合成可能なトランザクション対応データ構造](transactional_containers.md) ／ WM2 | 同じストア上の複数のコンテナ操作を一つの DSL 取引で確定できる API を提供 | Issue #18 の全対象で参照実装との照合・共通適合試験を通し、単一 Mutex・分割 Mutex・STM の比較評価と利用例・契約の文書化を完了 |
 | [x] | [I24　名前付きノード参照](node_references.md) ／ I18 | 参照をローカル値、補助関数の引数・戻り値、ノードの名前付きフィールドとして扱う。固定リンク数を廃止 | 領域と世代の検査、既存構造の移行、差分試験、区画の再利用と上限の確認 |
 | [x] | [I21　列挙型のノード](enum_nodes.md) ／ I24 | Arena、固定長・区画版 Pool に列挙値を格納し、コンテナの値も match で分解 | 格納表現、世代、上限、競合・中止履歴を検査し、生成コードと参照実行を照合 |
-| [ ] | [I27　型付き Layout への移行](typed_layout.md) ／ I21 | 要素型を必須にし、固定長領域、Arena、固定長・区画版 Pool、コンテナを移行。ホストで明示的な自動拡張を提供 | I27-1〜8 を検証し、旧公開 API を廃止。PR のマージ、Issue のクローズ、ローカルの main への反映を確認 |
+| [x] | [I27　型付き Layout への移行](typed_layout.md) ／ I21 | 要素型を必須にし、固定長領域、Arena、固定長・区画版 Pool、コンテナを移行。ホストで明示的な自動拡張を提供 | I27-1〜8 を検証し、旧公開 API を廃止。PR のマージ、Issue のクローズ、ローカルの main への反映を確認 |
 
 [WM2 の判定](../verification/weak-memory/README.md#判定と-wm3-への引継ぎ)では、7 方式の 8 候補を個別に検査した。
 同期付きの引渡しなど方式別の前提を満たす固定長 13 構成と FreeList 区画版 15 構成を安全性の面から比較可能とした。
@@ -944,8 +947,8 @@ HX90 専用起動での本測定は後続工程で扱う。
 
 #### I27　Issue #27 の実装からマージ後の確認まで
 
-[Issue #27](https://github.com/ytakano/effect_stm/issues/27) を次の作業とする。[段階別の受入条件](typed_layout.md#4-実装順と受入条件)に沿って最新の `main` から専用ブランチを作り、実装・検証・文書化を行う。
-完了後に `main` 向けの PR を作成し、レビューと検査を通してマージする。[マージ後の手順](typed_layout.md#5-ブランチからマージ後の確認まで)に従い、ローカルで `git switch main`、`git pull --ff-only origin main` を実行し、反映を確認する。
+[Issue #27](https://github.com/ytakano/effect_stm/issues/27) の[段階別の受入条件](typed_layout.md#4-実装順と受入条件)に沿って専用ブランチで実装し、[移行例](../docs/typed_layout.md)と[検証結果](../docs/typed_layout_validation.md)をまとめた。
+`main` 向けの PR には `Closes #27` を記載し、レビューと検査を通してマージする。[マージ後の手順](typed_layout.md#5-ブランチからマージ後の確認まで)に従い、ローカルで `git switch main`、`git pull --ff-only origin main` を実行し、反映を確認する。
 
 #### M6-3〜M6-4　HX90での準備・本測定・再現
 
@@ -993,6 +996,7 @@ HX90 専用起動での本測定は後続工程で扱う。
 
 ### 9.3 CIと測定のコマンド仕様
 
+長時間の網羅探索は明示的な依頼時に限る。通常は `model` が有効な全構成で `-- --skip exhaustive_` を指定する。
 ルートの `Cargo.lock` を使い、ホストの検証、性能測定、ベアメタル向けビルドを分ける。`stm-workloads` は `stm` のマクロ機能を明示して依存する。G02〜G04 は `stm-conformance/tests/differential.rs` で検査する。
 
 ```bash
@@ -1002,7 +1006,7 @@ cargo +stable clippy --workspace --all-targets --all-features --locked -- -D war
 cargo +stable test --workspace --locked
 cargo +stable test --locked -p stm-conformance --test differential
 cargo +stable test --locked -p stm-conformance --release --test differential
-cargo +stable test --locked -p stm-conformance --features model --test opacity
+cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 rustup target add --toolchain stable x86_64-unknown-none aarch64-unknown-none
 for feature in global-try tl2-bounded norec-bounded dctl-bounded dcotl-bounded 2plsf-bounded multiverse-bounded
 do
@@ -1026,7 +1030,7 @@ cargo +stable tree --locked -p stm-bench --edges normal,no-proc-macro \
 for report in target/stm-audit/*.txt
 do
   test -s "$report"
-  if grep -E '^stm-(reference|compiler|ir|macros) ' "$report"
+  if grep -E '^stm-(reference|compiler|ir|macros|fixtures) ' "$report"
   then
     exit 1
   fi

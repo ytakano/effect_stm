@@ -21,6 +21,8 @@ N1〜N3 の例では値部分の全フィールドが `u32` の構造体を使�
 ```rust
 pub struct Reading { id: u32, value: u32 }
 pub struct Node { item: Reading, next: Ref<Node> }
+pub layout Pair { nodes: Arena<2, Node> }
+pub layout List { nodes: Pool<4, Node, FreeList> }
 
 pub transaction prepend(p: Pool<4, Node>, x: Reading) -> u32 {
     let fresh = alloc(p);
@@ -46,36 +48,28 @@ pub transaction replace(a: Arena<2, Node>, x: Reading) -> Reading {
 - `next` は所属する領域内の同じ型のノードを指す。補助関数の `Ref<p>` は仮引数 `p` に属し、展開時にも所属を追跡する。
   参照やそれを含む値の公開引数・戻り値への持出し、整数との変換、異なる所属の比較・代入・逆参照を禁止する。
   [列挙値の格納](enum_nodes.md)には DSL 宣言を使う。任意の Rust 型、ユーザー定義の `Drop`・`Ord`・変換処理やコールバックは導入しない。
-- `Arena<L>`、`Pool<L>` は1語の `u32` を格納する。
-  第2引数の明示的な `u32` も同じ形に正規化する。既存の領域を型付きに読み替える操作は設けない。
+- `Arena<L, u32>`、`Pool<L, u32>` は1語の値を格納する。要素型は必須で、既存の領域を別の型に読み替える操作は設けない。
 
 ## ストアの予約と配置
 
-生成する Rust API を示す。`Stm<B, N, P>` の予約型 `P` でストア構築時に領域を1件だけ確保する。
-以下は別々のストアで、型名は生成モジュールから取り込んだものとする。
+[型付き Layout](../docs/typed_layout.md) から構築する。以下は別々のストアで、型名は生成モジュールから取り込んだものとする。
 
 ```rust
-let a = Stm::<B, 7>::with_typed_arena::<2, Node>(0)?;
-let nodes = a.typed_arena()?;
-let p = Stm::<B, 19>::with_typed_pool::<4, Node, stm::FreeList>(0)?;
-let pool = p.pool_for_worker(worker_id)?;
+let empty = NodeInit { item: Reading { id: 0, value: 0 }, next: None };
+let a = Stm::<B>::with_layout(Pair {
+    nodes: ArenaInit { root: None, nodes: [empty; 2] },
+})?;
+let nodes = a.nodes();
+let p = Stm::<B>::with_layout(List::empty())?;
+let pool = p.pool_for_worker(worker_id);
 ```
 
-トレイトを実装できる型は、次の2か所でそれぞれ非公開のスーパートレイトにより制限する。
+マクロが実装する `Build` は生成モジュール内の非公開のスーパートレイトで封印する。
+符号化は検証済みの型定義から生成する。参照を含む `Node` は試行中の型を識別し、初期化と回収には `NodeInit` を使う。
+[物理予約の実装](../crates/stm/src/pool.rs)は低水準 SPI に限定する。生成したストアは型で配置を識別し、予約範囲を別途保持しない。
 
-- [`stm` の `Reservation`](../crates/stm/src/pool.rs) は引き続き `stm` 内で封印する。
-  `stm` 自身が型付き領域の予約型とその実装を追加し、検査済みの範囲と重複判定を管理する。
-  `T` は予約型の識別に使い、`T` 自身には `Reservation` の実装を要求しない。
-- マクロの生成モジュール内で別に `NodeValue` を封印し、そのモジュールで格納可能な構造体にだけ実装する。
-  これは説明用の名前で、生成時には既存の取引名と衝突しない識別子を割り当てる。
-  コンストラクタは `T: NodeValue` を要求し、検証済みの型定義から生成したセル数を `stm` の初期化処理に渡す。
-  別モジュールの同形の型や利用者の独自実装から配置を指定できないことをコンパイル試験で確認する。
-
-型付き Arena、型付き Pool、スカラー Pool のうち予約できるのは1つだけ。型付き取引にも予約領域の引数は1個まで。
-予約とハンドルの内部は非公開とし、所有者、先頭、種類、`L, T`、プールの管理方式を対応させる。
-ハンドルの再取得では初期化しない。`bind` は型・配置の一致を要求し、別ストアを `ForeignStore` で拒否する。
-予約の半開区間に1セルでも重なる `TVar`、`TArray`、従来の `TArena` は作成時に `OutOfBounds` とする。
-いずれも `begin` 前で試行数は0。予約外では従来どおり `u32` Arena と変数・配列の重複を許す。
+1ストアには Arena または Pool を一つだけ置ける。通常の値と配列には独立した Fixed 領域を宣言する。
+ハンドルの再取得では初期化しない。`bind` は型・配置の一致を要求し、別ストアを `ForeignStore` で試行前に拒否する。
 
 参照を含むノード全体のセル数を `C`、4b の方式別管理セル数を `H` とし、値は宣言順に隙間なく並べる。
 Rust のオブジェクト表現やホストのバイト順には依存しない。表の `i` は0始まり、`b` は先頭スロット。
@@ -89,13 +83,12 @@ Rust のオブジェクト表現やホストのバイト順には依存しない
 Pool はスロット2〜5が最初の状態・id・value・リンク、18が空きリストの先頭になる。
 リスト方式では空きノードの最終語（状態から `C` セル先）を次の空き番号に使う。初期化、生成コード、参照実行で同じ配置を検査する。
 正の `u32` 長、`C ≥ 1`、Pool の `L < 2³¹` と方式固有の制約を維持する。
-サイズ・オフセットの積和はホストで `u64` の検査付き演算を使い、ターゲットで `usize` 変換と
-`b + size <= N` も検査する。静的な違反はビルド時、構築時の範囲違反は `OutOfBounds` で拒否する。
+固定部のサイズ・オフセットはホストで積和を検査して `u32` に収める。ターゲットの初期化処理でもプールの範囲を検査する。静的な違反はビルド時、構築時の範囲違反は `OutOfBounds` で拒否する。
 
 ## 参照の寿命と操作順
 
-1. 通常の構築時はゼロ初期化し、Pool では選択した4b の方式で全ノードを空きに登録する。
-   `with_typed_arena_initial` は指定された初期配列の root・参照・真偽値を検査する。
+1. Pool はゼロ初期化し、選択した4b の方式で全ノードを空きに登録する。
+   Arena は `ArenaInit` の root と全ノードの参照を検査し、指定された型付きの値を格納する。
    Arena の参照は空が0、他は `i+1`。`node` の範囲外、不正符号、空の逆参照は `OutOfBounds`。
    切離しで寿命は変わらない。Pool では `node` を禁じ、下位 `floor(log₂ L)+1` ビットを番号 `i+1`、
    上位を正の世代、全ゼロだけを空とする。状態は `2 × 世代 + 使用中フラグ`。

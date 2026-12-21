@@ -3,7 +3,8 @@
 標準の取引は Global Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverse で検査する。
 共通試験では各方式で同じ AOT 取引を使い、C09 は方式ごとに 100 seed × 1,000 要求を
 独立した配列モデルと照合する。C04 の再試行回数や入力の評価回数は試験用の方式で検査する。
-固定長の DSL 拡張の固有試験と履歴探索には従来の3方式を使う。
+固定長の DSL 拡張の従来の固有試験と履歴探索には主に3方式を使う。
+[型付き Layout](../../docs/typed_layout.md) の公開境界、複数語の履歴、固定長 Pool と自動拡張の行列は全7方式を対象とする。
 [区画をまたぐ型付きリスト](#区画をまたぐ型付きリスト) は全7方式、排他保守は版のある6方式で検査する。
 
 ルートで以下を実行する。通常のテストでも、停止点を使った C05〜C07 と C10、履歴検査器の単体テスト、
@@ -11,14 +12,15 @@
 
 ```sh
 cargo +stable test --locked -p stm-conformance --test common --test transfer --test sequential
-cargo +stable test --locked -p stm-conformance --features model --test opacity
+cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 cargo +stable test --locked -p stm-bench --test cli
 ```
 
 最後のコマンドは Linux で比較用 CLI の正常系と、入力・方式・結果を取り違えたデータの扱いを調べる。
 実際の短縮試験は [G05 と計測の手順](../../bench/README.md)に従い、3方式の120行と7方式の280行を
 別々に保存する。両設定で同じ要求列を使うが、ワーカーの交代順は測定ごとに変わり得る。
-以下の `STM_REPLAY` は有限探索の交代順を再生するために使う。
+以下の `STM_REPLAY` は保存した有限探索の交代順を再生するために使う。
+長時間の `exhaustive_` 試験は明示依頼時に限る。下記の過去の探索件数は通常の回帰試験には含めない。
 
 ## 版幅ごとの回帰試験
 
@@ -33,10 +35,11 @@ cargo +stable test --locked -p stm-backends --all-features
 cargo +stable test --locked -p stm-host --features version64 --lib
 cargo +stable test --locked -p stm-conformance --features version64 \
   --test common --test transfer --test sequential --test pool_matrix --test differential \
-  --test rebase --test seglist --test segmented --test segmented_matrix
+  --test rebase --test seglist --test segmented --test segmented_matrix \
+  --test typed_layout --test growth
 cargo +stable test --locked -p stm-conformance --features version64 --test visibility rebase
 cargo +stable test --locked --release -p stm-conformance --features version64 --test differential
-cargo +stable test --locked -p stm-conformance --features model,version64 --test opacity
+cargo +stable test --locked -p stm-conformance --features model,version64 --test opacity -- --skip exhaustive_
 ```
 
 有限探索では下記の32ビット版と同じ交代回数、打切り、接頭辞検査を使う。
@@ -447,8 +450,9 @@ STM_REPLAY="$(grep -m1 '^search-swap ' target/stm-opacity/nodes-tl2-bounded.txt)
 
 ### 固定プールと空き管理
 
-[参照フィールド](../../plan/node_references.md)を持つ型 T では `Stm::<B, N>::with_typed_pool::<L, T, FreeList>(base)` で1つのプールを予約し、
-`db.pool_for_worker(worker)` を各取引に渡す。スカラーの `with_pool::<L, FreeList>` では複数のプール引数を同じ形状の同じ予約に束縛する。予約外には通常のハンドルも作れる。
+[参照フィールド](../../plan/node_references.md)を持つ型 T では、名前付き配置の `nodes: Pool<L, T, FreeList>` に1つのプールを宣言し、
+`db.nodes()` または `db.pool_for_worker(worker)` を各取引に渡す。スカラーの `Pool<L, u32>` も同じ形状の同じ予約を使う。
+追加の値や配列は別の Fixed 領域に宣言する。物理画像や不正なリンクを調べる試験は[試験専用の生成モジュール](fixtures/src/lib.rs)の内部で実行する。
 先頭の2セルは root、tail。その後にノードごとの状態1セルと参照を含む全フィールド C セルを置く。
 状態は `(世代 << 1) | 使用中フラグ`、参照は `(世代 << b) | 1始まりの番号` で、
 `b` は L のビット長。空は0。FreeList は末尾1セルに空き先頭の番号を置き、
@@ -640,7 +644,7 @@ cargo +stable test --locked -p stm-conformance --test sequential extensions::str
 cargo +stable test --locked -p stm-conformance --test differential structure_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --release --test differential structure_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --test pool_faults structure_faults
-cargo +stable test --locked -p stm-conformance --features model --test opacity
+cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 ```
 
 逐次試験では全12組に同じ100 seedを使う。各seedで追加1,000件と削除1,000件の順を混ぜる。
@@ -676,11 +680,11 @@ STM_REPLAY="$(grep '^worker-successor ' target/stm-opacity/structures-tl2-bounde
 失敗後に全セルが不変で、同じ `Context` を使って直後に成功することを確認する。
 
 ```rust
-use stm_workloads::values::{Context, Stm, Update, advance};
+use stm_workloads::values::{Context, Layout, Stm, Update, advance};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
-    let db = Stm::<B, 1>::new([13]);
+    let db = Stm::<B>::with_layout(Layout::fixed([13]))?;
     let x = Update { next: 7, enabled: true };
-    let call = advance::bind(&db, db.tvar(0)?, x)?;
+    let call = advance::bind(&db, db.values().at(0)?, x)?;
     let report = call.run(&mut Context::<_, 1, 1>::new(), stm::Policy::max_attempts(3)?);
     let receipt = report.result?;
     assert_eq!((receipt.previous, receipt.current), (13, 9));
@@ -706,7 +710,7 @@ cargo +stable test --locked -p stm-conformance --test legacy
 cargo +stable test --locked -p stm-conformance --test sequential extensions::values
 cargo +stable test --locked -p stm-conformance --test differential value_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --release --test differential value_cases -- --show-output
-cargo +stable test --locked -p stm-conformance --features model --test opacity
+cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 STM_REPLAY="$(grep '^advance-discard ' target/stm-opacity/values-tl2-bounded.txt | head -n 1)" \
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_tl2 -- --ignored --nocapture
@@ -747,7 +751,7 @@ STM_REPLAY="$(grep '^advance-discard ' target/stm-opacity/values-tl2-bounded.txt
 cargo +stable test --locked -p stm-conformance --test sequential extensions::quota
 cargo +stable test --locked -p stm-conformance --test differential quota_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --release --test differential quota_cases -- --show-output
-cargo +stable test --locked -p stm-conformance --features model --test opacity
+cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 STM_REPLAY="$(grep '^quota-audited ' target/stm-opacity/quota-norec-bounded.txt | head -n 1)" \
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_norec -- --ignored --nocapture
@@ -759,17 +763,17 @@ STM_REPLAY="$(grep '^quota-audited ' target/stm-opacity/quota-norec-bounded.txt 
 下位1ビットを反転した値を書込ログに記録する。演算結果の `value` と、入力を比較した
 `less`、`equal` をまとめて返す。`Op::Neg` は符号付きでは単項負号、`unsigned64` では
 `0u64 - a` を選ぶ。`convert` は4型のすべての組合せで `cast::<T>(x)` による
-数値変換を行う。各整数は64ビットでも計算上は幅1。共有変数は引き続き1セル。
+数値変換を行う。各整数は64ビットでも計算上は幅1。この例の共有変数 `Var<u32>` は1セル。
 
 ```rust
-use stm_workloads::integers::{Context, Number, Op, Stm, Width, convert, signed64};
+use stm_workloads::integers::{Context, Layout, Number, Op, Stm, Width, convert, signed64};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
-    let db = Stm::<B, 1>::new([8]);
+    let db = Stm::<B>::with_layout(Layout::fixed([8]))?;
     let mut cx = Context::<_, 1, 1>::new();
     let policy = stm::Policy::max_attempts(3)?;
-    let shift = signed64::bind(&db, db.tvar(0)?, Op::Shr, -3, 0, 1)?;
+    let shift = signed64::bind(&db, db.values().at(0)?, Op::Shr, -3, 0, 1)?;
     assert_eq!(shift.run(&mut cx, policy).result?.value, -2);
-    let cast = convert::bind(&db, db.tvar(0)?, Number::I32 { n: -1 }, Width::U64)?;
+    let cast = convert::bind(&db, db.values().at(0)?, Number::I32 { n: -1 }, Width::U64)?;
     assert_eq!(cast.run(&mut cx, policy).result, Err(stm::Error::Arithmetic));
     assert_eq!(db.into_values(), [9]);
     Ok(())
@@ -790,7 +794,7 @@ fn example<B: stm::Backend>() -> Result<(), stm::Error> {
 cargo +stable test --locked -p stm-conformance --test sequential extensions::integers
 cargo +stable test --locked -p stm-conformance --test differential integer_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --release --test differential integer_cases -- --show-output
-cargo +stable test --locked -p stm-conformance --features model --test opacity
+cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 STM_REPLAY="$(grep '^integers-i64-rem ' target/stm-opacity/integers-tl2-bounded.txt | head -n 1)" \
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_tl2 -- --ignored --nocapture
@@ -810,21 +814,23 @@ cargo +stable test --locked -p stm-conformance --features version64 --test opaci
 
 [readings](../stm-workloads/src/readings.rs) は `Reading { id: u32, value: u32 }` を
 `Arena<2, Node>` の `item` フィールドに格納する。先頭が0なら `[root, id0, value0, next0, id1, value1, next1]`
-の7セル。`with_typed_arena` では構築時に一度ゼロ初期化し、`typed_arena()` は同じ予約へのハンドルを返す。
-予約は1件まで。型・所属・形の違いはコンパイル時に、別ストアのハンドルは `bind` で
-`ForeignStore` として拒否する。予約と重なる変数・配列・従来の Arena は `OutOfBounds`。
-予約領域の外では従来どおりそれらを重ねられる。
+の7セル。`Pair` に `ArenaInit` を渡して一度だけ初期化し、`db.nodes()` でハンドルを得る。
+1ストアに Arena または Pool は1件まで。型・形の違いはコンパイル時に、別ストアのハンドルは `bind` で
+`ForeignStore` として拒否する。Arena と重なる変数・配列は構築できない。
 
 ```rust
-use stm_workloads::readings::{Context, Node, Reading, Stm, replace};
+use stm_workloads::readings::{ArenaInit, Context, NodeInit, Pair, Reading, Stm, replace};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
-    let db = Stm::<B, 7>::with_typed_arena::<2, Node>(0)?;
+    let empty = NodeInit { item: Reading { id: 0, value: 0 }, next: None };
+    let db = Stm::<B>::with_layout(Pair {
+        nodes: ArenaInit { root: None, nodes: [empty; 2] },
+    })?;
     let x = Reading { id: 1, value: 10 };
-    let call = replace::bind(&db, db.typed_arena()?, x)?;
+    let call = replace::bind(&db, db.nodes(), x)?;
     let mut cx = Context::<_, 2, 2>::new();
     let old = call.run(&mut cx, stm::Policy::max_attempts(3)?).result?;
     assert_eq!(old, Reading { id: 0, value: 0 });
-    assert_eq!(db.into_values(), [0, 1, 10, 0, 0, 0, 0]);
+    assert_eq!(db.into_values().nodes.nodes, [NodeInit { item: x, next: None }, empty]);
     Ok(())
 }
 ```
@@ -855,7 +861,7 @@ cargo +stable test --locked -p stm-conformance --test visibility typed_arena -- 
 cargo +stable test --locked -p stm-conformance --test sequential extensions::readings
 cargo +stable test --locked -p stm-conformance --test differential reading_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --release --test differential reading_cases -- --show-output
-cargo +stable test --locked -p stm-conformance --features model --test opacity
+cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 STM_REPLAY="$(grep '^readings-fields ' target/stm-opacity/readings-tl2-bounded.txt | head -n 1)" \
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_tl2 -- --ignored --nocapture
@@ -870,15 +876,15 @@ FreeList で先頭が0なら19セルを使う。root と tail の後に
 使用中の参照は番号と世代を含み、空きノードの link は次の空き番号を保持する。
 
 ```rust
-use stm_workloads::chains::{Context, ListNode, Reading, Stm, pop, prepend};
+use stm_workloads::chains::{Context, List, Reading, Stm, pop, prepend};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
-    let db = Stm::<B, 19>::with_typed_pool::<4, ListNode, stm::FreeList>(0)?;
+    let db = Stm::<B>::with_layout(List::empty())?;
     let mut cx = Context::<_, 11, 9>::new();
     let policy = stm::Policy::max_attempts(3)?;
     let x = Reading { id: 1, value: 10 };
-    let add = prepend::bind(&db, db.pool_for_worker(0)?, x)?;
+    let add = prepend::bind(&db, db.pool_for_worker(0), x)?;
     assert_eq!(add.run(&mut cx, policy).result?, 1);
-    let take = pop::bind(&db, db.pool_for_worker(1)?)?;
+    let take = pop::bind(&db, db.pool_for_worker(1))?;
     assert_eq!(take.run(&mut cx, policy).result?, x);
     Ok(())
 }
@@ -938,7 +944,7 @@ cargo +stable test --locked -p stm-conformance --test pool_faults
 cargo +stable test --locked -p stm-conformance --release --test pool_faults
 cargo +stable test --locked -p stm-conformance --test differential chain_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --release --test differential chain_cases -- --show-output
-cargo +stable test --locked -p stm-conformance --features model --test opacity
+cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 STM_REPLAY="$(grep '^chains-worker-fields ' target/stm-opacity/chains-tl2-bounded.txt | head -n 1)" \
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_tl2 -- --ignored --nocapture
@@ -958,18 +964,21 @@ STM_REPLAY="$(grep '^chains-worker-fields ' target/stm-opacity/chains-tl2-bounde
 根の番号は変わらない。
 
 ```rust
-use stm_workloads::chains::{Context, Reading, Stm, TreeNode, insert, remove};
+use stm_workloads::chains::{Context, Reading, Stm, Tree, insert, remove};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
-    let db = Stm::<B, 18>::with_typed_pool::<3, TreeNode, stm::FreeList>(0)?;
+    let db = Stm::<B>::with_layout(Tree::empty())?;
     let mut cx = Context::<_, 18, 18>::new();
     let policy = stm::Policy::max_attempts(3)?;
     for (id, value) in [(2, 20), (1, 10), (3, 30)] {
-        let call = insert::bind(&db, db.pool_for_worker(0)?, Reading { id, value })?;
+        let call = insert::bind(&db, db.pool_for_worker(0), Reading { id, value })?;
         assert_eq!(call.run(&mut cx, policy).result?, 1);
     }
-    let call = remove::bind(&db, db.pool_for_worker(0)?, 2)?;
+    let call = remove::bind(&db, db.pool_for_worker(0), 2)?;
     assert_eq!(call.run(&mut cx, policy).result?, 1);
-    assert_eq!(&db.into_values()[3..5], &[3, 30]);
+    let remove_again = remove::bind(&db, db.nodes(), 2)?;
+    assert_eq!(remove_again.run(&mut cx, policy).result?, 0);
+    let successor = remove::bind(&db, db.nodes(), 3)?;
+    assert_eq!(successor.run(&mut cx, policy).result?, 1);
     Ok(())
 }
 ```
@@ -1002,7 +1011,7 @@ cargo +stable test --locked -p stm-conformance --test pool_faults catalog_faults
 cargo +stable test --locked -p stm-conformance --release --test pool_faults catalog_faults
 cargo +stable test --locked -p stm-conformance --test differential catalog_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --release --test differential catalog_cases -- --show-output
-cargo +stable test --locked -p stm-conformance --features model --test opacity
+cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 STM_REPLAY="$(grep '^catalog-worker-successor ' target/stm-opacity/catalog-tl2-bounded.txt | head -n 1)" \
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_tl2 -- --ignored --nocapture
@@ -1016,18 +1025,21 @@ STM_REPLAY="$(grep '^catalog-worker-successor ' target/stm-opacity/catalog-tl2-b
 最後の引数を `true` にして `assign` を呼ぶと、両フィールドの書込記録後に `Aborted(7)` となる。
 
 ```rust
-use stm_workloads::samples::{Context, Sample, Stm, assign, fetch};
+use stm_workloads::samples::{ArenaInit, Context, Readings, Sample, Stm, assign, fetch};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
-    let db = Stm::<B, 7>::with_typed_arena::<2, Sample>(0)?;
-    let nodes = db.typed_arena()?;
+    let zero = Sample { valid: false, count: 0 };
+    let db = Stm::<B>::with_layout(Readings {
+        nodes: ArenaInit { root: None, nodes: [zero; 2] },
+    })?;
+    let nodes = db.nodes();
     let x = Sample { valid: true, count: 4_294_967_298 };
     let mut cx = Context::<_, 3, 3>::new();
     let policy = stm::Policy::max_attempts(2)?;
     let set = assign::bind(&db, nodes, 0, x, false, false)?;
     assert_eq!(set.run(&mut cx, policy).result?, Sample { valid: false, count: 0 });
-    let get = fetch::bind(&db, db.typed_arena()?, 0, true)?;
+    let get = fetch::bind(&db, db.nodes(), 0, true)?;
     assert_eq!(get.run(&mut cx, policy).result?, x);
-    assert_eq!(db.into_values(), [0, 1, 2, 1, 0, 0, 0]);
+    assert_eq!(db.into_values().nodes.nodes, [x, zero]);
     Ok(())
 }
 ```
@@ -1104,7 +1116,7 @@ cargo +stable test --locked -p stm-conformance --test pool_faults samples
 cargo +stable test --locked -p stm-conformance --release --test pool_faults samples
 cargo +stable test --locked -p stm-conformance --test differential sample_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --release --test differential sample_cases -- --show-output
-cargo +stable test --locked -p stm-conformance --features model --test opacity
+cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 STM_REPLAY="$(grep '^samples-worker-renew ' target/stm-opacity/samples-tl2-bounded.txt | head -n 1)" \
   cargo +stable test --locked -p stm-conformance --features model --test opacity \
     replay_tl2 -- --ignored --nocapture
@@ -1247,9 +1259,10 @@ K=H の場合だけ L 個の u32。退役中は実体1区画分を別に計上�
 ## 区画をまたぐ型付きリスト
 
 [seglist](../stm-workloads/src/seglist.rs) は区画版の各方式で使用できる。以下の試験は FreeList を使う。
-アプリでは `PoolStore<B,14,2,1,seglist::Node>` を1区画で初期化し、
+アプリでは `seglist::List::new().initial_segments(1).byte_budget(limit)` を
+`stm_host::segmented` に渡し、`seglist::Stm::<B>::with_layout` で初期化する。
 `seglist::Context::<B,14,10>::new()` をワーカーごとに用意する。
-両フィールドに同じ `u32` を入れ、`seglist::push::bind(&db, db.pool(), x)` で先頭に加える。
+両フィールドに同じ `u32` を入れ、`seglist::push::bind(&db, db.nodes(), x)` で先頭に加える。
 `pop` は先頭のレコードを返す。1区画1ノードなので2件目の追加で空き不足になる。
 [ホスト側の拡張と再投入](../stm-host/README.md#空き不足からの拡張と再投入) に従い、
 実体を公開したら別要求として追加を再投入する。表を取得した直後に停止した利用者がいても

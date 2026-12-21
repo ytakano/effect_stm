@@ -1,0 +1,194 @@
+# 型付き Layout の使い方
+
+取引を定義する `stm_module!` と同じモジュールの `Stm::<B>::with_layout` に初期値を渡す。
+`B` はバックエンドの型である。ストアから借りたハンドルを `bind` に渡し、ワーカーごとの
+`Context` と試行上限を指定して `run` を呼ぶ。ハンドルに使う添字は各領域で0から始まる。
+
+各例は独立に実行できる。`stm` の `macros`、`stm-backends` の `tl2-bounded` を使う。
+既存の取引には `stm-workloads`、Pool の例には同クレートの `free-list`、
+区画版にはさらに `stm-host` が必要になる。
+
+## 送金
+
+`u32` だけの配列には `Layout::fixed` が使える。1個だけなら `fixed::<u32, 1>([10])` と書く。
+
+```rust
+use stm::Policy;
+use stm_backends::Tl2;
+use stm_workloads::bank;
+
+fn main() -> Result<(), stm::Error> {
+    let db = bank::Stm::<Tl2>::with_layout(bank::Layout::fixed::<u32, 2>([1000, 500]))?;
+    let from = db.values().at(0)?;
+    let to = db.values().at(1)?;
+    let mut cx = bank::Context::<Tl2, 2, 2>::new();
+    let policy = Policy::max_attempts(3)?;
+    let report = bank::transfer::bind(&db, from, to, 100)?.run(&mut cx, policy);
+    assert_eq!(report.result?, 900);
+    assert_eq!(db.into_values(), [900, 600]);
+    Ok(())
+}
+```
+
+`at(i)` は1要素、`array()` は全要素、`slice::<K>(i)` は i から連続する K 要素のハンドルを返す。
+同じ要素を配列と単一値の両方から指すことができ、DSL の `same_slot` で同一性を調べられる。
+取得範囲を超えると `OutOfBounds`、別のストアのハンドルを束縛すると `ForeignStore` で、どちらも取引は始まらない。
+DSL 内で動的な添字が範囲を超えるとその試行が中止される。
+
+## 構造体をまとめて更新する
+
+`pub layout` に領域名、要素数と値型を宣言する。`Fixed<L, T>` は整数、真偽値、
+参照を含まない構造体・列挙型を格納できる。複数語を使う `Account` も1要素として読み書きする。
+次の例では凍結口座への入金が中止され、先に成功した入金だけが残る。
+
+```rust
+use stm::{Error, Policy, stm_module};
+use stm_backends::Tl2;
+
+stm_module! {
+    pub mod accounts {
+        pub struct Account { balance: u64, frozen: bool }
+        pub layout Accounts { accounts: Fixed<2, Account> }
+
+        pub transaction deposit(account: Var<Account>, amount: u64) -> u64 {
+            let old = read(account);
+            if old.frozen { abort(1); }
+            let balance = old.balance + amount;
+            write(account, Account { balance, frozen: false });
+            balance
+        }
+    }
+}
+
+fn main() -> Result<(), Error> {
+    use accounts::{Account, Accounts};
+    let db = accounts::Stm::<Tl2>::with_layout(Accounts {
+        accounts: [
+            Account { balance: 1000, frozen: false },
+            Account { balance: 500, frozen: true },
+        ],
+    })?;
+    let mut cx = accounts::Context::<Tl2, 3, 3>::new();
+    let policy = Policy::max_attempts(3)?;
+    for (i, expected) in [(0, Ok(1100)), (1, Err(Error::Aborted(1)))] {
+        let call = accounts::deposit::bind(&db, db.accounts().at(i)?, 100)?;
+        assert_eq!(call.run(&mut cx, policy).result, expected);
+    }
+    let [first, second] = db.into_values();
+    assert_eq!((first.balance, second.balance, second.frozen), (1100, 500, true));
+    Ok(())
+}
+```
+
+この例では1口座に3語を使う。ログの上限は語数で指定する。格納語を `Var<u32>` として取り出す操作はない。
+複数の固定長領域を使う例は [ring](../crates/stm-workloads/src/ring.rs) を参照。
+
+## Arena のルートとリンク
+
+既存ノードの参照先を初期化するには `Arena<L, T>` を使う。
+`Some(i)` は同じ領域の論理ノード i、`None` は空参照を表す。到達不能なノードのリンクも構築時に検査する。
+
+```rust
+use stm::Policy;
+use stm_backends::Tl2;
+use stm_workloads::nodes::{self, ArenaInit, List, ListNodeInit};
+
+fn main() -> Result<(), stm::Error> {
+    let mut items = [ListNodeInit { value: 0, next: None }; 32];
+    items[7] = ListNodeInit { value: 42, next: Some(0) };
+    let list = List { nodes: ArenaInit { root: Some(7), nodes: items } };
+    let db = nodes::Stm::<Tl2>::with_layout(list)?;
+    let mut cx = nodes::Context::<Tl2, 4, 2>::new();
+    let pop = nodes::pop_front::bind(&db, db.nodes())?;
+    assert_eq!(pop.run(&mut cx, Policy::max_attempts(3)?).result?, 42);
+    let list = db.into_values();
+    assert_eq!(list.nodes.root, Some(0));
+    assert_eq!(list.nodes.nodes[7].next, None);
+    Ok(())
+}
+```
+
+## 固定長 Pool
+
+ノードを取引内で確保・解放するには `Pool<L, T, M>` を使う。長さ L と管理方式 M は配置に含める。
+[Single](../crates/stm-workloads/src/pools.rs) は `Pool<1, Node, FreeList>` を持つ。
+満杯時の `WouldBlock` でノードは増えず、解放後は再び確保できる。
+
+```rust
+use stm::{Error, Policy};
+use stm_backends::Tl2;
+use stm_workloads::pools;
+
+fn main() -> Result<(), Error> {
+    let db = pools::Stm::<Tl2>::with_layout(pools::Single::empty())?;
+    let mut cx = pools::Context::<Tl2, 16, 16>::new();
+    let policy = Policy::max_attempts(3)?;
+    let put = |x| pools::put::bind(&db, db.nodes(), x);
+    assert_eq!(put(42)?.run(&mut cx, policy).result, Ok(1));
+    assert_eq!(put(99)?.run(&mut cx, policy).result, Err(Error::WouldBlock));
+    let take = pools::take::bind(&db, db.nodes())?;
+    assert_eq!(take.run(&mut cx, policy).result, Ok(42));
+    assert_eq!(put(99)?.run(&mut cx, policy).result, Ok(1));
+    Ok(())
+}
+```
+
+## 区画版 Pool と明示的な自動拡張
+
+[seglist::List](../crates/stm-workloads/src/seglist.rs) には `SegmentedPool<2, 1, Node, FreeList>` がある。
+最大2区画、各1ノードで、最初は0区画とする。`requirements` で構築前に共有予算を見積もる。
+通常の `run` は区画を追加しない。`run_with_growth` は束縛した取引を実行し、実際の確保で不足した場合にだけ
+取引外で再確認、予約、準備、公開を行う。別のワーカーが空きを戻していれば追加を省く。
+
+```rust
+use stm::{Policy, SegmentedError};
+use stm_backends::Tl2;
+use stm_host::{GrowthPolicy, GrowthStatus, Manager, requirements, run_with_growth, segmented};
+use stm_workloads::seglist::{self, List, Record};
+
+fn main() {
+    let layout = List::new().initial_segments(0);
+    let budget = requirements::<Tl2, _>(&layout).budget_for(2).unwrap();
+    let db = seglist::Stm::<Tl2>::with_layout(segmented(layout.byte_budget(budget))).unwrap();
+    let mut cx = seglist::Context::<Tl2, 16, 16>::new();
+    let policy = Policy::max_attempts(3).unwrap();
+    let mut manager = Manager::<Tl2>::new(policy).unwrap();
+    let push = || {
+        let item = Record { left: 42, right: 42 };
+        seglist::push::bind(&db, db.nodes(), item).unwrap()
+    };
+    assert!(matches!(push().run(&mut cx, policy).result,
+        Err(SegmentedError::PoolExhausted { required: 1, .. })));
+
+    let growth = GrowthPolicy { max_additions: 1, max_resubmissions: 1 };
+    let run = run_with_growth(push(), &mut cx, policy, &mut manager, growth);
+    assert!(matches!(run.status, GrowthStatus::Complete));
+    assert_eq!(run.user.result, Ok(42));
+    assert_eq!((run.additions, run.resubmissions), (1, 1));
+    assert_eq!((run.user_counts.attempts, run.management_counts.attempts), (2, 2));
+}
+```
+
+`Complete` でも利用者の取引が中止された可能性があるので `user.result` を確認する。
+上の例は単独実行での成功経路を検査する。運用時は公開失敗で返る `prepared` を再公開または取り消し、
+取消しが完了しなければ `pending` を保管する。管理操作、再開方法、上限の詳細は
+[ホスト側の手順](../crates/stm-host/README.md#空き不足からの拡張と再投入) を参照。
+
+## 旧 API からの移行
+
+| 旧 API | 移行先 |
+|---|---|
+| `Stm::<B, N>::new(raw)` | `Stm::<B>::with_layout(Layout::fixed::<u32, L>(initial))?` または名前付きの初期値 |
+| `tvar(slot)`、`array(base)` | `db.values().at(i)?`、`db.items().array()`、`db.items().slice::<K>(i)?` |
+| `db.arena(base)`、`with_typed_arena` | `pub layout` に `Arena<L, T>` を宣言し、ルートと型付きノードを渡す |
+| `with_pool`、`with_typed_pool` | `pub layout` に `Pool<L, T, M>` を宣言し、`db.nodes()` または `db.pool_for_worker(worker)` を使う |
+| 生の区画所有者からの束縛 | `Stm::<B>::with_layout(stm_host::segmented(layout))` で構築し、管理は `db.management()` に限定 |
+| 型を省いた DSL 引数 | `Var<T>`、`Array<L, T>`、`Arena<L, T>`、`Pool<L, T>`、`SegmentedPool<S, L, T>` |
+
+領域名が `items` ならアクセサは `items()` となる。管理方式は取引引数に含めない。
+一つのストアに複数の Fixed と、最大一つの Arena または Pool を置ける。
+`into_values()` は単一の Fixed なら配列、複合配置なら名前付きの値を返す。
+区画版で固定部があるときは `Result<…Values, GrowthError>` で回収する。Pool 内部の管理語は含まない。
+Pool だけの配置では DSL の取引で内容を読む。
+
+[実装計画と受入条件](../plan/typed_layout.md) ・ [検証結果](typed_layout_validation.md)
