@@ -1,0 +1,86 @@
+"""Run from the repository root on x86-64 Linux with GNU binutils and GDB."""
+import argparse
+import csv
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1]))
+import g05
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True)
+
+
+def build(probe):
+    artifacts = output("cargo", "+stable", "build", "--locked", "--release",
+                       "-p", "stm-backends", "-p", "stm-workloads", "--features",
+                       "stm-backends/all-backends,stm-backends/version64",
+                       "--message-format=json-render-diagnostics")
+    args = ["rustc", "+stable", "--edition=2024", "-O", "-Dwarnings",
+            "-Crelocation-model=static", HERE / "probe.rs", "-o", probe]
+    for item in map(json.loads, artifacts.splitlines()):
+        if item["reason"] != "compiler-artifact":
+            continue
+        name = item["target"]["name"]
+        if name in ("stm", "stm_spi", "stm_backends", "stm_workloads"):
+            lib = Path(item["filenames"][0])
+            args.extend(["--extern", f"{name}={lib}"])
+            args.extend(["-L", f"dependency={lib.parent}"])
+    subprocess.run(args, check=True)
+
+
+def frame(assembly):
+    total = 0
+    for line in assembly.splitlines():
+        match = re.match(r"\s*[0-9a-f]+:\s+(.+)", line)
+        if not match:
+            continue
+        instruction = match[1].strip()
+        if re.fullmatch(r"push\s+%r\w+", instruction):
+            total += 8
+        elif allocation := re.fullmatch(r"sub\s+\$(0x[0-9a-f]+),%rsp", instruction):
+            total += int(allocation[1], 16)
+        else:
+            break
+    return total
+
+
+def symbols(binary, out):
+    entries = g05.entries(output("nm", "-CS", binary), r"([0-9a-f]+) +([0-9a-f]+) +[tT] +")
+    if entries.keys() != g05.expected_paths(False, True):
+        raise ValueError("expected the complete normal dual-width G05 execute set")
+    with (out / "symbols.csv").open("w") as file:
+        rows = csv.writer(file)
+        rows.writerow(["address", "code_bytes", "entry_push_sub_bytes", "symbol"])
+        for name, (start, size) in sorted(entries.items()):
+            asm = output("objdump", "-d", "--no-show-raw-insn", f"--start-address={start}",
+                         f"--stop-address={start + size}", binary)
+            rows.writerow([hex(start), size, frame(asm), name])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("out", type=Path)
+    args = parser.parse_args()
+    out = args.out.resolve()
+    out.mkdir(parents=True)
+    symbols(args.binary, out)
+    probe = out / "probe"
+    build(probe)
+    (out / "layout.csv").write_text(output(probe))
+    (out / "metadata.txt").write_text(output("rustc", "+stable", "-Vv") + "".join(
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path}\n"
+        for path in (args.binary, probe)))
+    subprocess.run(["gdb", "-nx", "-batch", "-x", HERE / "watermark.gdb", probe],
+                   cwd=out, check=True)
+
+
+if __name__ == "__main__":
+    main()

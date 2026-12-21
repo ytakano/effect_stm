@@ -1,0 +1,41 @@
+--- a/crates/stm-spi/src/log.rs
++++ b/crates/stm-spi/src/log.rs
+@@ -63 +63,9 @@
+-        entries.sort_unstable_by_key(|e| e.slot);
++        match entries {
++            [] | [_] => {}
++            [a, b] => {
++                if a.slot > b.slot {
++                    core::mem::swap(a, b);
++                }
++            }
++            _ => entries.sort_unstable_by_key(|e| e.slot),
++        }
+@@ -342,0 +351,27 @@
++    }
++
++    #[test]
++    fn small_and_general_sorts_keep_value_and_metadata_together() {
++        assert_eq!(Log::<0, 0>::new().sorted_write_metadata().count(), 0);
++        let mut log = Log::<0, 3, (), usize>::new();
++        for slots in [&[2, 0, 1][..], &[1, 0], &[0, 1], &[0], &[]] {
++            log.reset();
++            for &slot in slots {
++                log.write(slot, 99, 99).unwrap();
++                log.write(slot, slot as u32 + 10, slot + 20).unwrap();
++            }
++            if slots.len() == 3 {
++                assert_eq!(log.write(3, 0, 0), Err(Fault::WriteFull));
++            }
++            for (index, (slot, metadata)) in log.sorted_write_metadata().enumerate() {
++                assert_eq!(slot, index);
++                assert_eq!(*metadata, index + 20);
++                *metadata += 1;
++            }
++            assert_eq!(log.writes().len(), slots.len());
++            for (index, entry) in log.writes().iter().enumerate() {
++                assert_eq!(entry.slot, index);
++                assert_eq!(entry.value, index as u32 + 10);
++                assert_eq!(entry.metadata, index + 21);
++            }
++        }
