@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 
-use stm::{Attempt, Backend, Policy, PoolOwner, Rebase, RebaseError};
+use stm::{Attempt, Backend, ConflictReason, Fault, Policy, PoolOwner, Rebase, RebaseError};
 use stm_backends::{Dcotl, Dctl, Multiverse, Norec, Tl2, TwoPlsf};
 use stm_host::PoolStore;
 use stm_spi::{SegmentedRebase, SegmentedStore};
@@ -108,6 +108,13 @@ fn cycle<S: Sync, C: Send>(
     ]
 }
 
+fn delayed_clock<B: Backend>() -> bool {
+    matches!(
+        B::ID.strip_suffix("-64").unwrap_or(B::ID),
+        Dctl::ID | Dcotl::ID
+    )
+}
+
 fn fixed<B: Rebase, const N: usize>(workers: usize) -> [u128; 3] {
     let mut initial = std::array::from_fn(|i| i as u32);
     initial[0] = VALUE - 1;
@@ -129,10 +136,8 @@ fn fixed<B: Rebase, const N: usize>(workers: usize) -> [u128; 3] {
         |db, cx, ready| {
             let call = bank::read_one::bind(db, db.tvar(0).unwrap()).unwrap();
             // Only the other DCTL/DCOTL reader needs to advance the clock.
-            let conflicts = u32::from(
-                matches!(B::ID, Dctl::ID | Dcotl::ID)
-                    && ready.as_ref().is_some_and(|r| r.worker != 0),
-            );
+            let conflicts =
+                u32::from(delayed_clock::<B>() && ready.as_ref().is_some_and(|r| r.worker != 0));
             wait_for_close(ready);
             let r = call.run(cx, policy);
             let done = Instant::now();
@@ -152,16 +157,31 @@ fn fixed<B: Rebase, const N: usize>(workers: usize) -> [u128; 3] {
 
 type Pool<B> = PoolStore<B, 14, 64, 16, 1>;
 
-fn snapshot<B: SegmentedRebase>(db: &Pool<B>, cells: usize) -> Vec<u32> {
+fn snapshot<B: SegmentedRebase>(db: &Pool<B>, cells: usize, after_insert: bool) -> Vec<u32> {
     let mut scratch = B::scratch::<2, 0>();
-    (0..cells)
+    // The fresh reader must advance a DCTL/DCOTL clock once when it
+    // encounters the inserted data. This check is outside the timing.
+    let mut advance = after_insert && delayed_clock::<B>();
+    let values = (0..cells)
         .map(|i| {
-            let mut tx = db.begin(&mut scratch).unwrap();
-            let value = tx.read(i).unwrap();
-            tx.commit().unwrap();
-            value
+            loop {
+                let mut tx = db.begin(&mut scratch).unwrap();
+                match tx.read(i) {
+                    Err(Fault::Conflict(ConflictReason::Read)) if advance => {
+                        advance = false;
+                        tx.abort();
+                    }
+                    result => {
+                        let value = result.unwrap();
+                        tx.commit().unwrap();
+                        break value;
+                    }
+                }
+            }
         })
-        .collect()
+        .collect();
+    assert!(!advance);
+    values
 }
 
 fn segmented<B: SegmentedRebase>(workers: usize, segments: usize) -> [u128; 3] {
@@ -178,7 +198,7 @@ fn segmented<B: SegmentedRebase>(workers: usize, segments: usize) -> [u128; 3] {
         (Ok(VALUE), 1, 0)
     );
     let cells = 14 + segments * 16 * 3;
-    let before = snapshot(&db, cells);
+    let before = snapshot(&db, cells, true);
     let sample = cycle(
         &mut db,
         &mut contexts,
@@ -197,7 +217,7 @@ fn segmented<B: SegmentedRebase>(workers: usize, segments: usize) -> [u128; 3] {
         Pool::rebase,
         |db| assert!(db.resume_growth().unwrap().is_none()),
     );
-    assert_eq!(snapshot(&db, cells), before);
+    assert_eq!(snapshot(&db, cells, false), before);
     sample
 }
 
@@ -223,9 +243,12 @@ fn measure<B: Rebase>(workers: usize, fixed: usize, segments: usize, run: impl F
     eprintln!();
 }
 
-fn sizes<B: Rebase>(workers: usize) {
+fn sizes<B: SegmentedRebase>(workers: usize) {
     measure::<B>(workers, 64, 0, || fixed::<B, 64>(workers));
     measure::<B>(workers, 4096, 0, || fixed::<B, 4096>(workers));
+    for k in [2, 64] {
+        measure::<B>(workers, 14, k, || segmented::<B>(workers, k));
+    }
 }
 
 fn main() {
@@ -241,9 +264,17 @@ fn main() {
         sizes::<TwoPlsf>(workers);
         sizes::<Dctl>(workers);
         sizes::<Dcotl>(workers);
-        for k in [2, 64] {
-            measure::<Tl2>(workers, 14, k, || segmented::<Tl2>(workers, k));
-            measure::<Norec>(workers, 14, k, || segmented::<Norec>(workers, k));
+        #[cfg(feature = "version64")]
+        {
+            use stm_backends::{
+                DcotlWide, DctlWide, MultiverseWide, NorecWide, Tl2Wide, TwoPlsfWide,
+            };
+            sizes::<Tl2Wide>(workers);
+            sizes::<NorecWide>(workers);
+            sizes::<MultiverseWide>(workers);
+            sizes::<TwoPlsfWide>(workers);
+            sizes::<DctlWide>(workers);
+            sizes::<DcotlWide>(workers);
         }
     }
 }

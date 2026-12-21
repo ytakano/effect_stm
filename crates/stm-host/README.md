@@ -6,7 +6,7 @@ S が3なら未公開の3件目には表の記述子だけを予約する。ノ�
 実行例は [segmented.rs](tests/segmented.rs) の `commit_abort_reuse` にある。
 
 - Global Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverse が使える。
-  Global Lock 以外は診断型と排他保守にも対応する。32ビット版、`SeqCst` で動作する。
+  Global Lock 以外は診断型と排他保守にも対応する。[32・64ビットの版幅](../../docs/version_width.md)で `SeqCst` を使う。
   以下の `PoolStore` で追加と末尾の回収を行う。
   ホストは64ビット atomic を要求し、通常依存に `atomic_refcell`、`stm`、`stm-spi` を使う。方式の feature はアプリ側で選ぶ。
 - この API は検証済みコードから使う低水準 SPI。通常ハンドルはストアを借用する。
@@ -624,6 +624,9 @@ cargo +stable test --release --locked -p stm-host --lib growth::program::trim
 アプリは再保守や再投入の回数も制限する。
 
 次の例は、退避と合流を終えた後に保守し、返された権利で管理要求を1件実行する。
+64ビット版を使う場合はアプリで `stm-backends` の `tl2-bounded` と `version64` を指定し、
+下の import を `use stm_backends::Tl2Wide as Tl2;` に変更する。所有者、管理要求、各ワーカーの
+`Context` で型をそろえ、生成前にその型の `budget_for` で共有予算を再計算する。
 呼出し側は `GrowthReport` または `CancelReport` の結果を確認し、失敗時には上表に沿って権利を保持する。
 
 ```rust

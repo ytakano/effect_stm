@@ -106,6 +106,11 @@ fn c09_one_node_reuse_and_rollback() {
     one::<GlobalLock>();
     one::<Tl2>();
     one::<Norec>();
+    #[cfg(feature = "version64")]
+    {
+        one::<stm_backends::Tl2Wide>();
+        one::<stm_backends::NorecWide>();
+    }
 }
 
 #[test]
@@ -113,6 +118,11 @@ fn c09_four_node_free_order_and_generations() {
     four::<GlobalLock>();
     four::<Tl2>();
     four::<Norec>();
+    #[cfg(feature = "version64")]
+    {
+        four::<stm_backends::Tl2Wide>();
+        four::<stm_backends::NorecWide>();
+    }
 }
 
 // Exercise the tail, two links and disjoint ordinary handles on one store.
@@ -194,6 +204,11 @@ fn c09_layout_with_both_links_and_sibling_regions() {
     mixed::<GlobalLock>();
     mixed::<Tl2>();
     mixed::<Norec>();
+    #[cfg(feature = "version64")]
+    {
+        mixed::<stm_backends::Tl2Wide>();
+        mixed::<stm_backends::NorecWide>();
+    }
 }
 
 #[test]

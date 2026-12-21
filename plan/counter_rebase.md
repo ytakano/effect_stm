@@ -6,7 +6,7 @@
 ストアをまたいで共有するワーカー ID の再発行は対象外とする。
 
 [区画追加の D4](segmented_pool.md#5-実装順とマージ条件) 完了後、まず32ビットの `SeqCst` 版で
-RB1〜RB5 を実装・検証した。区画版の拡張後、[版幅切替の VW1〜VW4](version_width.md) で選択可能にする64ビット版にも
+RB1〜RB5 を実装・検証した。区画版の拡張後、[版幅切替の VW1〜VW4](version_width.md) で追加した64ビット版にも
 同じ保守契約を適用し、続く [`SeqCst` を維持した最適化（OPT1〜OPT5）](seq_cst_optimization.md)でもこの契約を守る。
 RB1 の[固定長 TL2 と保守 API](../crates/stm-backends/README.md#固定長-tl2-の排他保守)、
 RB2 の[固定長 NOrec](../crates/stm-backends/README.md#固定長-norec-の排他保守)と[両方式の区画版](../crates/stm-host/README.md#区画版の排他保守と再開)、

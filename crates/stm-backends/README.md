@@ -16,6 +16,9 @@
 | `multiverse-bounded` | `Multiverse` | `MultiverseWithCounters` |
 
 `all-backends` で全方式を選べる。通常の計測では診断用の型を使わない。
+以下の語数と上限は既定の32ビット版の値である。[64ビット型](#版幅を型で選ぶ)の
+[方式ごとの上限](../../plan/version_width.md#2-幅をそろえる情報)と
+[実際の配置](../../docs/version_width.md#vw3-の資源記録)も参照。
 次の例は `stm`、`stm-workloads` と、`dctl-bounded` を有効にした `stm-backends` を使用する。
 
 ```rust
