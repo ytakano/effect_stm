@@ -86,6 +86,10 @@ sub-agent が利用できない場合は、主担当が実装と両面のレビ�
 
 リポジトリのルートで実行する。
 
+**ドキュメントのみの更新では、ワークスペース全体のテスト（`cargo +stable test --workspace --locked`）は不要。**
+計画書、README、AGENTS.md などの差分を `git diff --check` で検査し、変更した記述やリンクの整合性を確認する。
+実行可能なコード例を変更した場合は、該当する例を個別に検証する。
+
 ```sh
 cargo +stable fmt --all -- --check
 cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
