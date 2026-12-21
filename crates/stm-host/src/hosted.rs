@@ -7,12 +7,19 @@ pub use stm::segmented::GrowthPolicy;
 use stm::{
     Policy, PoolOwner, RebaseError, SegmentedError, SegmentedPolicy,
     segmented::{
-        Factory, Grow, GrowthCall, Hosted, Maintain, Managed, NodeCells, Plan, Recover, UserReport,
+        Factory, Grow, GrowthCall, Hosted, LayoutOwner, Maintain, Managed, NodeCells, Plan,
+        Recover, UserReport,
     },
 };
 use stm_spi::{SegmentedBackend, SegmentedRebase};
 
 pub struct Host;
+
+impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
+    LayoutOwner<N> for PoolStore<B, N, S, L, T, M>
+{
+    type Factory = Host;
+}
 
 /// Select heap-backed ownership for a generated segmented layout.
 pub fn segmented<D>(layout: D) -> Hosted<D, Host> {
@@ -30,6 +37,7 @@ impl<
 {
     type Owner = PoolStore<B, N, S, L, T, M>;
     type Error = InitError;
+    const INVALID_SHAPE: InitError = InitError::InvalidShape;
     fn build(
         self,
         initial: [u32; N],

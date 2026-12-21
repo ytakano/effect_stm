@@ -4,7 +4,7 @@
 use std::{cell::Cell, marker::PhantomData, rc::Rc};
 use stm::{
     Attempt, Backend, ConflictReason, Fault, PoolOwner, SegmentedPool,
-    segmented::Factory,
+    segmented::{Factory, LayoutOwner},
     spi::{BeginError, SegmentGuard, SegmentedBackend, SegmentedStore},
 };
 
@@ -97,9 +97,14 @@ impl Probe {
     }
 }
 
+impl<const N: usize, P> LayoutOwner<N> for Owner<P> {
+    type Factory = Probe;
+}
+
 impl<const N: usize, const S: usize, const L: u32, T, M> Factory<Busy, N, S, L, T, M> for Probe {
     type Owner = Owner<SegmentedPool<S, L, M, T>>;
-    type Error = std::convert::Infallible;
+    type Error = stm::Error;
+    const INVALID_SHAPE: stm::Error = stm::Error::OutOfBounds;
     fn build(self, _initial: [u32; N], _: usize, _: u64) -> Result<Self::Owner, Self::Error> {
         Ok(Owner {
             base: self.base,

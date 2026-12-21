@@ -24,11 +24,17 @@ macro_rules! assert_api {
             use owner::{Busy, Owner, Probe};
             use stm::{SegmentedPool, segmented::Hosted};
             let make = |probe: Probe| {
-                mixed::Stm::<Busy>::with_layout(Hosted(mixed::$mixed::new([0]), probe)).unwrap()
+                mixed::Stm::<Busy>::with_layout(Hosted(mixed::$mixed::new([0]), probe))
             };
-            let other = make(Probe::new(1));
-            let bad = Probe::new(usize::MAX);
-            let invalid = make(bad.clone());
+            for base in [0, 2, usize::MAX] {
+                let bad = Probe::new(base);
+                assert_eq!(make(bad.clone()).err(), Some(stm::Error::OutOfBounds));
+                assert_eq!(bad.counts.headers.get(), 1);
+                assert_eq!((bad.counts.attempts.get(), bad.counts.ids.get()), (0, 0));
+            }
+            let other = make(Probe::new(1)).unwrap();
+            let good = Probe::new(1);
+            let db = make(good.clone()).unwrap();
             let x = mixed::Shape {
                 left: 1,
                 right: true,
@@ -36,41 +42,27 @@ macro_rules! assert_api {
             let _: Call<'_, Owner<SegmentedPool<3, 17, $policy, mixed::Shape>>> =
                 selected::bind(&other, other.item().at(0).unwrap(), other.nodes(), x).unwrap();
             assert_eq!(
-                selected::bind(&invalid, other.item().at(0).unwrap(), invalid.nodes(), x).err(),
+                selected::bind(&db, other.item().at(0).unwrap(), db.nodes(), x).err(),
                 Some(stm::Error::ForeignStore)
             );
             assert_eq!(
-                selected::bind(&invalid, invalid.item().at(0).unwrap(), other.nodes(), x).err(),
+                selected::bind(&db, db.item().at(0).unwrap(), other.nodes(), x).err(),
                 Some(stm::Error::ForeignStore)
             );
-            assert_eq!(bad.counts.headers.get(), 0);
-            assert_eq!(
-                selected::bind(
-                    &invalid,
-                    invalid.item().at(0).unwrap(),
-                    invalid.pool_for_worker(usize::MAX),
-                    x
-                )
-                .err(),
-                Some(stm::Error::OutOfBounds)
-            );
-            assert_eq!((bad.counts.attempts.get(), bad.counts.ids.get()), (0, 0));
+            // A foreign handle is rejected before consulting the owner again.
+            assert_eq!(good.counts.headers.get(), 1);
+            assert_eq!((good.counts.attempts.get(), good.counts.ids.get()), (0, 0));
             use stm_workloads::seglist::{self, Record};
             type Shape = SegmentedPool<2, 1, $list, seglist::Node>;
             type Db = Owner<Shape>;
             let make = |probe: Probe| {
-                seglist::Stm::<Busy>::with_layout(Hosted(seglist::$layout::new(), probe)).unwrap()
+                seglist::Stm::<Busy>::with_layout(Hosted(seglist::$layout::new(), probe))
             };
-            // The header fits, but the last segment crosses usize::MAX.
             let bad = Probe::new(usize::MAX - 17);
-            let invalid = make(bad.clone());
-            assert_eq!(
-                seglist::sum::bind(&invalid, invalid.nodes(), false).err(),
-                Some(stm::Error::OutOfBounds)
-            );
+            assert_eq!(make(bad.clone()).err(), Some(stm::Error::OutOfBounds));
             assert_eq!((bad.counts.attempts.get(), bad.counts.ids.get()), (0, 0));
-            let probe = Probe::new(usize::MAX / 2);
-            let db = make(probe.clone());
+            let probe = Probe::new(0);
+            let db = make(probe.clone()).unwrap();
             let handle = db.pool_for_worker(usize::MAX);
             assert_eq!(size_of_val(&handle), 2 * size_of::<usize>());
             let push = seglist::push::bind(&db, handle, Record { left: 1, right: 1 }).unwrap();

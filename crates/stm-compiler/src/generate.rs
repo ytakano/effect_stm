@@ -80,11 +80,11 @@ pub fn generated_source(module: &Module) -> TokenStream {
         }
     }
     for layout in &module.layouts {
-        if module
-            .transactions
-            .first()
-            .is_none_or(|tx| tx.program.values().definitions[..] != layout.definitions[..])
-        {
+        if module.transactions.first().is_none_or(|tx| {
+            let expected = &tx.program.values().definitions[..];
+            let actual = &layout.definitions[..];
+            !std::ptr::eq(actual, expected) && actual != expected
+        }) {
             return Error::new(layout.name.span(), "incompatible layout type definitions")
                 .into_compile_error();
         }
@@ -146,17 +146,16 @@ fn emit(
     let empty = stm_ir::Values::default();
     let values = definitions.unwrap_or(&empty);
     let types = layout::declarations(values, &runtime);
-    let transaction_names = transactions
+    let used_names = transactions
         .iter()
         .map(|tx| tx.name.to_string())
+        .chain(layouts.iter().map(|layout| layout.name.to_string()))
+        .chain(values.definitions.iter().map(|def| def.name().to_owned()))
         .collect::<std::collections::HashSet<_>>();
     let fresh = |base: &str| {
         let mut name = base.to_owned();
         let mut suffix = 0usize;
-        while transaction_names.contains(&name)
-            || layouts.iter().any(|layout| layout.name == name)
-            || definitions.is_some_and(|v| v.definitions.type_id(&name).is_some())
-        {
+        while used_names.contains(&name) {
             name = format!("{base}{suffix}");
             suffix += 1;
         }

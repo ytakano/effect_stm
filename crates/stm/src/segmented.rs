@@ -57,10 +57,21 @@ pub trait PoolOwner: SegmentedStore + Sized {
 /// Pair a layout with a host-side allocator without linking it into target code.
 pub struct Hosted<D, F>(pub D, pub F);
 
-/// Host SPI used by generated layouts. The generated store keeps the owner private.
+/// The owner authorizes exactly one constructor for a particular prefix length.
+/// A downstream factory cannot substitute a different prefix for a host owner
+/// or modify its initial values while retaining the host owner's identity.
+pub trait LayoutOwner<const N: usize>: PoolOwner {
+    type Factory;
+}
+
+/// Trusted allocator SPI for generated layouts. Keep the fixed values intact,
+/// initialize exactly the trailing header and return a fresh owner. Its header
+/// base must remain constant. Applications select a factory via `Hosted`.
 pub trait Factory<B, const N: usize, const S: usize, const L: u32, T, M> {
     type Error;
-    type Owner: PoolOwner<Backend = B, Pool = SegmentedPool<S, L, M, T>>;
+    const INVALID_SHAPE: Self::Error;
+    type Owner: PoolOwner<Backend = B, Pool = SegmentedPool<S, L, M, T>>
+        + LayoutOwner<N, Factory = Self>;
     fn build(
         self,
         initial: [u32; N],

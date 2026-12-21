@@ -745,3 +745,122 @@ fn segmented_header_bound_checks_all_words_of_the_fixed_prefix() {
     assert_eq!(run(0, 4).unwrap().result, Ok(Output::U32(1)));
     assert_eq!(trace.began, 1);
 }
+
+#[test]
+fn fixed_aliases_cannot_reach_any_arena_or_pool_word() {
+    use Argument::{Arena, Array, Pool, TypedArena, TypedPool, Var};
+    use PoolPolicy::{Bitmap, FreeList, HierarchicalBitmap, WorkerFreeList};
+    // Each Link has a two-word value and a one-word reference.
+    let values = Values {
+        definitions: vec![StructDef {
+            name: "Link".into(),
+            fields: vec![
+                ("data".into(), Type::I64),
+                ("next".into(), Type::NodeRef(0)),
+            ],
+        }]
+        .into(),
+        ..Values::default()
+    };
+    // Explicit sizes cover roots, every generation and link, and the last
+    // word of each management layout, including the third bitmap band.
+    for (reservation, policy, size) in [
+        (Arena(3), FreeList, 1 + 3),
+        (TypedArena(2, 0), FreeList, 1 + 2 * 3),
+        (Pool(2), FreeList, 2 + 2 * 2 + 1),
+        (TypedPool(2, 0), FreeList, 2 + 2 * 4 + 1),
+        (TypedPool(4, 0), WorkerFreeList(4), 2 + 4 * 4 + 4),
+        (Pool(33), Bitmap, 2 + 33 * 2 + 2),
+        (
+            TypedPool(1025, 0),
+            HierarchicalBitmap,
+            2 + 1025 * 4 + 33 + 2 + 1,
+        ),
+    ] {
+        for reverse in [false, true] {
+            for (fixed, width) in [(Var(Type::U32), 1), (Array(2, Type::U64), 4)] {
+                let mut arguments = vec![reservation, fixed];
+                if reverse {
+                    arguments.reverse();
+                }
+                let p = Program {
+                    arguments,
+                    instructions: vec![Return(Value::Constant(1))],
+                }
+                .verify_values(policy, Type::U32, values.clone())
+                .unwrap();
+                let check = |base, offset, valid| {
+                    let node = if reservation.is_pool() {
+                        Input::Pool { base, worker: 7 }
+                    } else {
+                        Input::Arena(base)
+                    };
+                    let value = if width == 1 {
+                        Input::Slot(offset)
+                    } else {
+                        Input::Array(offset)
+                    };
+                    let mut inputs = [node, value];
+                    if reverse {
+                        inputs.reverse();
+                    }
+                    let mut trace = Trace::default();
+                    let result = run_typed(&p, &inputs, &mut trace, NonZeroU32::MIN, 1);
+                    if valid {
+                        assert_eq!(result.unwrap().result, Ok(Output::U32(1)));
+                        assert_eq!(trace.began, 1);
+                    } else {
+                        assert_eq!(
+                            result,
+                            Err(InputError::Type(1)),
+                            "{reservation:?} {inputs:?}"
+                        );
+                        assert_eq!(trace.began, 0);
+                    }
+                };
+                let base = 12;
+                check(base, base - width, true);
+                check(base, base + size, true);
+                check(base, base - width + 1, false);
+                for offset in base..base + size {
+                    check(base, offset, false);
+                }
+                // Never wrap the exclusive end of either interval.
+                check(usize::MAX - size + 1, usize::MAX, false);
+                check(usize::MAX, usize::MAX - width + 1, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_reservation_arguments_must_describe_the_same_region() {
+    use Argument::{Arena, Pool};
+    let pool = |base, worker| Input::Pool { base, worker };
+    for (a, b, first, second, valid) in [
+        (Arena(3), Arena(3), Input::Arena(1), Input::Arena(1), true),
+        (Pool(3), Pool(3), pool(1, 0), pool(1, 2), true),
+        (Arena(3), Arena(3), Input::Arena(1), Input::Arena(5), false),
+        (Pool(3), Pool(3), pool(1, 0), pool(20, 0), false),
+        (Arena(3), Arena(4), Input::Arena(1), Input::Arena(1), false),
+        (Pool(3), Pool(4), pool(1, 0), pool(1, 0), false),
+        (Arena(3), Pool(3), Input::Arena(1), pool(1, 0), false),
+        (Pool(3), Arena(3), pool(1, 0), Input::Arena(20), false),
+    ] {
+        let p = Program {
+            arguments: vec![a, b],
+            instructions: vec![Return(Value::Constant(1))],
+        }
+        .verify_for(PoolPolicy::WorkerFreeList(3))
+        .unwrap();
+        let mut trace = Trace::default();
+        let result = run_typed(&p, &[first, second], &mut trace, NonZeroU32::MIN, 1);
+        if valid {
+            assert_eq!(result.unwrap().result, Ok(Output::U32(1)));
+            assert_eq!(trace.began, 1);
+        } else {
+            assert_eq!(result, Err(InputError::Type(1)));
+            assert_eq!(trace.began, 0);
+        }
+    }
+}

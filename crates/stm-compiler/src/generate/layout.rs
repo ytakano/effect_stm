@@ -386,7 +386,7 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
                     quote!(?)
                 };
                 init.extend(quote! {
-                    for (out,value) in raw[#start..#end].chunks_exact_mut(#cells).zip(#source) {
+                    for (out,value) in raw[#start..#end].chunks_exact_mut(#cells).zip(#source.iter().copied()) {
                         #image::put(value,out,#len)#check;
                     }
                 });
@@ -424,6 +424,7 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
                 factory = Some((
                     quote!(#seg::Factory<B,#n,#s,#len,#node,#policy>),
                     shape.clone(),
+                    *offset,
                 ));
                 methods.extend(quote! {
                     pub fn #field(&self)->SegHandle<'_,O,#shape>{self.pool_for_worker(0)}
@@ -434,7 +435,7 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
             }
         }
     }
-    if let Some((factory, shape)) = factory {
+    if let Some((factory, shape, base)) = factory {
         let with_fixed = if fields.is_empty() {
             quote!(let raw=[0u32;#n];)
         } else {
@@ -484,9 +485,12 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
                 type Store=self::#store<F::Owner>;
                 type Error=F::Error;
                 fn build(self)->#result<Self::Store,Self::Error>{
-                    let input=self.0;
+                    let input=&self.0;
                     #with_fixed
                     let owner=self.1.build(raw,input.__initial_segments,input.__byte_budget)?;
+                    if #rt::PoolOwner::header_base(&owner) != #base {
+                        return #result::Err(F::INVALID_SHAPE);
+                    }
                     #result::Ok(Segmented{owner,layout:#marker})
                 }
             }
@@ -501,7 +505,7 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
         let prepare = (!fields.is_empty()).then(|| {
             quote! {
                 use #rt::__core::iter::Iterator as _;
-                let input=self;
+                let input=&self;
             }
         });
         let read = if fields.is_empty() {

@@ -407,3 +407,31 @@ fn main() {}
         &[("E0277", "SegmentedError: stm::segmented::GrowthCall"); 2],
     );
 }
+
+#[test]
+fn a_host_owner_is_tied_to_its_factory_and_fixed_prefix() {
+    let package = Package::with_host();
+    let source = r#"
+use renamed::{FreeList, segmented::Factory, spi::SegmentedBackend};
+struct Substitute;
+impl<B: SegmentedBackend> Factory<B, 15, 1, 1, u32, FreeList> for Substitute {
+    type Error = stm_host::InitError;
+    const INVALID_SHAPE: Self::Error = stm_host::InitError::InvalidShape;
+    type Owner = stm_host::spi::PoolStore<B, LENGTH, 1, 1>;
+    fn build(self, _: [u32; 15], _: usize, _: u64) -> Result<Self::Owner, Self::Error> {
+        Err(stm_host::InitError::InvalidShape)
+    }
+}
+fn main() {}
+"#;
+    package.check_source(
+        "foreign_initializer",
+        &source.replace("LENGTH", "15"),
+        Some(("E0271", "Factory")),
+    );
+    package.check_source(
+        "foreign_prefix",
+        &source.replace("LENGTH", "14"),
+        Some(("E0277", "LayoutOwner")),
+    );
+}

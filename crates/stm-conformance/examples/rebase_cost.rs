@@ -179,7 +179,11 @@ fn segmented<B: SegmentedRebase>(workers: usize, segments: usize) -> [u128; 3] {
     let probe = nodes::lookup::bind(&db, db.nodes())
         .unwrap()
         .run(&mut nodes::Context::<B, 16, 16>::new(), policy);
-    assert_eq!(probe.result, Ok(VALUE));
+    let conflicts = u32::from(delayed_clock::<B>());
+    assert_eq!(
+        (probe.result, probe.attempts, probe.conflicts),
+        (Ok(VALUE), 1 + conflicts, conflicts)
+    );
     let sample = cycle(
         &mut db,
         &mut contexts,
@@ -202,7 +206,10 @@ fn segmented<B: SegmentedRebase>(workers: usize, segments: usize) -> [u128; 3] {
     let probe = nodes::lookup::bind(&db, db.nodes())
         .unwrap()
         .run(&mut nodes::Context::<B, 16, 16>::new(), policy);
-    assert_eq!(probe.result, Ok(VALUE));
+    assert_eq!(
+        (probe.result, probe.attempts, probe.conflicts),
+        (Ok(VALUE), 1, 0)
+    );
     sample
 }
 

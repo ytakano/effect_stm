@@ -21,7 +21,7 @@ RB5 時点の区画版 TL2・NOrec に加え、DCTL・DCOTL・2PLSF・Multiverse
 | DCTL・DCOTL | O(1 + N) | 対応 | 時計を1、各セルの版と書き手を0に戻す。共有 ID 発行器と割当済み ID を保つ |
 | Global Lock | 対象外 | 区画版あり、保守対象外 | 版管理語なし |
 
-区画版では全5種類の空き管理で `stm_host::PoolStore` が固定部と全公開区画を一括保守する。
+区画版では全5種類の空き管理で生成ストアの非公開の所有者が固定部と全公開区画を一括保守する。
 `FreeList` と `WorkerFreeList<J>` は先頭番号の範囲と所属、全先頭の空判定と空き数の一致を調べる。
 `Indexed`、`Bitmap`、`HierarchicalBitmap` では未使用の共通先頭語が0のままか確認する。
 管理用の配列やビットを含む区画の幅と予算、保留中の権利を照合し、空き情報をそのまま保つ。
@@ -81,14 +81,14 @@ P ワーカーの作業領域は O(P(R+W+1))。区画版では更新時に書戻
 ```rust
 use stm::{Policy, RebaseError};
 use stm_backends::Tl2;
-use stm_workloads::bank::{Context, Stm, increment};
+use stm_workloads::bank::{Context, Layout, Stm, increment};
 
 fn main() -> Result<(), RebaseError> {
-    let mut db = Stm::<Tl2, 1>::new([40]);
+    let mut db = Stm::<Tl2>::with_layout(Layout::fixed([40])).unwrap();
     let mut cx = Context::<Tl2, 1, 1>::new();
     let policy = Policy::max_attempts(3).unwrap();
     let mut step = |store: &Stm<Tl2, 1>| {
-        let call = increment::bind(store, store.tvar(0).unwrap()).unwrap();
+        let call = increment::bind(store, store.values().at(0).unwrap()).unwrap();
         call.run(&mut cx, policy).result
     };
     assert_eq!(step(&db), Ok(41));
@@ -152,16 +152,19 @@ wc -l "$out/raw.csv" "$out/summary.csv"
 ```
 
 - 固定長6方式は N=64、4096、R=W=1。区画版6方式は N₀=14、S=64、K=2、64、
-  M=16×3=48、R=W=16。各構成で P=1、2、A=3。各条件で3回予熱した後に31回測る。
+  M=16×(1+1)=32（u32、FreeList）、R=W=16。各構成で P=1、2、A=3。各条件で3回予熱した後に31回測る。
   両幅でヘッダを除く生データ2,976行、集計96行になる。32ビット版だけなら1,488行と48行。各区間の p50・p95 は
   ナノ秒の標本を昇順に並べた16番目・30番目（順位は切り上げ）を使う。
 - 各回、新しいストアで1セルの加算またはノードの挿入をコミットしてから、
   各ワーカーに最後の読取要求を1件ずつ束縛する。固定長はそのセル、区画版はルート経由で値を読む。
   全要求の結果・試行数・競合数を検査する。固定長で P=2 の DCTL・DCOTL は保守前の第2読者が
-  他者の書込みに1回競合する。区画版の DCTL 系では、計時前の全セル検査で読取競合を1回確認して時計を進める。
-  区画版は P=2 で表の利用登録が読者同士で競合し得る。
+  他者の書込みに1回競合する。区画版では計時前後に `storage_info()` とルートからの検索で公開区画数、共有予算、登録値を照合する。管理語の全照合は適合試験内で行う。
+  区画版の DCTL・DCOTL は計時前の検索で読取競合を1回確認する。P=2 では表の利用登録が読者同士で競合し得る。
   停止時も再開時も初回を含む最大3試行を計測に含め、成功値と試行数・競合数の対応を確認する。
-  全セル照合、ストア作成、準備の更新、予熱、CSV 出力は計測外。
+  状態の照合、ストア作成、準備の更新、予熱、CSV 出力は計測外。
+
+I27 からは公開 API だけで状態を照合する。旧版は計時前後に区画内の全セルを読み出したため、
+キャッシュの予熱条件が変わった。下の旧版の測定値と現行版を直接比較しない。
 
 | 出力 | 測る区間 |
 |---|---|

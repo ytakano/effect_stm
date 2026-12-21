@@ -4,6 +4,31 @@ use crate::{Input, Scalar, Store};
 use stm_ir::{Expression, Instruction, Level, PoolOperation, PoolPolicy, PoolStep::*, Value};
 use stm_spi::Fault;
 
+// Each word covers 32 nodes in the first band, 32² in the next, etc.
+// Fixed pools use the full length for both arguments. A segmented pool
+// reserves bands for the maximum depth in each individual segment.
+fn bitmap_words(length: u128, limit: u32, hierarchical: bool) -> u128 {
+    let mut width = 32;
+    let mut total = length.div_ceil(width);
+    while hierarchical && width < u128::from(limit) {
+        width *= 32;
+        total += length.div_ceil(width);
+    }
+    total
+}
+
+pub(super) fn fixed_management(len: u32, policy: PoolPolicy) -> u128 {
+    use PoolPolicy::*;
+    match policy {
+        FreeList => 1,
+        WorkerFreeList(lists) => u128::from(lists),
+        Bitmap | HierarchicalBitmap => {
+            bitmap_words(u128::from(len), len, policy == HierarchicalBitmap)
+        }
+        Indexed => unreachable!("indexed pools are always segmented"),
+    }
+}
+
 // The address model is deliberately independent of the target and IR layout
 // helpers. Every segment has room for the maximum number of words whose
 // first represented node belongs to it, even when some bands remain empty.
@@ -24,15 +49,8 @@ impl Segments {
         };
         let padding = match policy {
             Indexed => length,
-            Bitmap => length.div_ceil(32),
-            HierarchicalBitmap => {
-                let mut width = 32;
-                let mut total = length.div_ceil(width);
-                while width < u128::from(limit) {
-                    width *= 32;
-                    total += length.div_ceil(width);
-                }
-                total
+            Bitmap | HierarchicalBitmap => {
+                bitmap_words(length, limit, policy == HierarchicalBitmap)
             }
             FreeList | WorkerFreeList(_) => 0,
         };

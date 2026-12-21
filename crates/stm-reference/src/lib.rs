@@ -231,7 +231,7 @@ pub fn run_segmented_for_worker(
         return Err(InputError::Type(i));
     }
     for (j, pair) in inputs.iter().zip(program.arguments()).enumerate() {
-        if fixed_range(program, pair).is_some_and(|range| range.end > *base as u128) {
+        if storage_range(program, pair).is_some_and(|range| range.end > *base as u128) {
             return Err(InputError::Type(j));
         }
     }
@@ -258,26 +258,65 @@ pub fn run_segmented_for_worker(
 // Bound handles in the model are represented by word offsets. Reconstruct
 // their element boundaries independently from the declaration and reject
 // aliases that no typed layout could produce.
-struct FixedRange {
-    ty: Type,
-    start: u128,
-    end: u128,
-    stride: u128,
+enum Region {
+    Fixed { ty: Type, stride: u128 },
+    Reservation(Argument),
 }
 
-fn fixed_range(program: &VerifiedProgram, pair: (&Input, &Argument)) -> Option<FixedRange> {
-    let (base, len, ty) = match pair {
-        (Input::Slot(n), Argument::Var(t)) => (*n, 1, *t),
-        (Input::Array(n), Argument::Array(len, t)) => (*n, *len, *t),
+struct StorageRange {
+    start: u128,
+    end: u128,
+    region: Region,
+}
+
+impl StorageRange {
+    fn compatible(&self, other: &Self) -> bool {
+        if let (Region::Reservation(a), Region::Reservation(b)) = (&self.region, &other.region) {
+            // There is at most one reservation per layout. Worker preferences
+            // do not affect its identity.
+            return a == b && self.start == other.start;
+        }
+        if self.start >= other.end || other.start >= self.end {
+            return true;
+        }
+        matches!((&self.region, &other.region),
+            (Region::Fixed { ty: a, stride }, Region::Fixed { ty: b, .. })
+                if a == b && self.start.abs_diff(other.start).is_multiple_of(*stride))
+    }
+}
+
+fn storage_range(program: &VerifiedProgram, pair: (&Input, &Argument)) -> Option<StorageRange> {
+    let (base, len) = match pair {
+        (Input::Slot(n), Argument::Var(_)) => (*n, 1),
+        (Input::Array(n), Argument::Array(len, _))
+        | (Input::Arena(n), Argument::Arena(len) | Argument::TypedArena(len, _))
+        | (Input::Pool { base: n, .. }, Argument::Pool(len) | Argument::TypedPool(len, _)) => {
+            (*n, *len)
+        }
         _ => return None,
     };
-    let stride = word_count(program, ty) as u128;
+    let arg = *pair.1;
+    let (region, size) = if let Some(ty) = arg.fixed_type() {
+        let stride = word_count(program, ty) as u128;
+        (Region::Fixed { ty, stride }, u128::from(len) * stride)
+    } else {
+        let cells =
+            arg.node_id()
+                .map_or(1, |id| word_count(program, root_type(program, id))) as u128;
+        let size = if arg.is_pool() {
+            // Two roots, generation/state and all value/link words per
+            // node, then every management word for the selected policy.
+            2 + u128::from(len) * (1 + cells) + pool::fixed_management(len, program.pool_policy())
+        } else {
+            1 + u128::from(len) * cells
+        };
+        (Region::Reservation(arg), size)
+    };
     let start = base as u128;
-    Some(FixedRange {
-        ty,
+    Some(StorageRange {
         start,
-        end: start + u128::from(len) * stride,
-        stride,
+        end: start + size,
+        region,
     })
 }
 
@@ -298,16 +337,13 @@ fn checked_request(
         return Err(InputError::Arity);
     }
     for (index, pair) in inputs.iter().zip(program.arguments()).enumerate() {
-        if let Some(a) = fixed_range(program, pair) {
+        if let Some(a) = storage_range(program, pair) {
             for b in inputs[..index]
                 .iter()
                 .zip(program.arguments())
-                .filter_map(|prior| fixed_range(program, prior))
+                .filter_map(|prior| storage_range(program, prior))
             {
-                if a.start < b.end
-                    && b.start < a.end
-                    && (a.ty != b.ty || !a.start.abs_diff(b.start).is_multiple_of(a.stride))
-                {
+                if !a.compatible(&b) {
                     return Err(InputError::Type(index));
                 }
             }
@@ -350,14 +386,6 @@ fn checked_request(
         if !matches!(
             pair,
             (Input::SegmentedPool { .. }, Argument::SegmentedPool(..))
-                | (
-                    Input::Arena(_),
-                    Argument::Arena(..) | Argument::TypedArena(..)
-                )
-                | (
-                    Input::Pool { .. },
-                    Argument::Pool(..) | Argument::TypedPool(..)
-                )
                 | (Input::Scalar(_), Argument::Scalar)
                 | (Input::I32(_), Argument::Typed(Type::I32))
                 | (Input::U64(_), Argument::Typed(Type::U64))
