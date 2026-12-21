@@ -5,6 +5,9 @@
 **実装には以下の改訂設計を使う。原案と異なる箇所はこの文書を優先する。** D1〜D4、[7方式への拡張](https://github.com/ytakano/effect_stm/issues/9)、[5種類の空き管理と末尾区画の回収](https://github.com/ytakano/effect_stm/issues/10) が完了し、D5a・D5b は未完了。
 [型付きノード N4](typed_nodes.md) の完了を前提とし、[実装計画](rust_stm_implementation_plan.md) 第4節・第6節・第9節を適用する。
 
+以下の要素型の省略、ストア構築と手動での再投入は I27 着手前の仕様を示す。
+[I27 の計画](typed_layout.md)では要素型を必須とし、型付き Layout による構築とホスト側で明示的に選べる自動拡張を導入する。
+
 ## 原案からの変更点
 
 | 原案で残る問題 | 採用する設計 |
@@ -171,7 +174,7 @@ RB2 からは TL2・NOrec の公開・取消しで版数が枯渇した場合に
 D4 の直後に[排他的リセット（RB1〜RB5）](counter_rebase.md)を実装した。I9、I10、I11 の順に区画版を拡張してから[版幅選択と64ビット版の保守（VW1〜VW4）](version_width.md)に進む。
 VW4 の実装を比較基準として保存し、[`SeqCst` を維持した最適化（OPT1〜OPT10）](seq_cst_optimization.md)を行う。
 OPT5 で維持した VW4 を比較元に区画版 TL2 などを再評価し、[OPT10 で VW4 の構成を維持した](../bench/opt/precision.md#wm1-に渡す構成)。次に WM1〜WM2 に進む。
-WM2 完了後、[Issue #18](https://github.com/ytakano/effect_stm/issues/18)、M6-3b・M6-3c の順に進み、D5a と WM3a で測定を準備する。D5b は HX90 での本測定と再集計の段階で行う。
+WM2 → I18 → I24 → I21 に続き、[I27](typed_layout.md) で区画版も要素型を必須とし、ホスト側の自動拡張を追加する。その後 M6-3b・M6-3c、D5a・WM3a の順に測定を準備する。D5b は HX90 での本測定と再集計の段階で行う。
 
 | 段階 | 変更範囲 | 合格条件 |
 |---|---|---|
