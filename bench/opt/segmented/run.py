@@ -118,7 +118,9 @@ def validate(path, seed, meta):
             raise ValueError("truncated batch") from error
 
 
-def validate_rows(rows, seed, meta):
+def validate_rows(rows, seed, meta, samples=None):
+    if samples is None:
+        samples = SAMPLES
     requests = meta["requests"]
     require(next(rows) == {"seed": seed, "cpus": meta["cpus"], "requests": requests,
                         "control_cpu": meta["control_cpu"], "programs": meta["programs"]}, "batch inputs or program hashes")
@@ -138,7 +140,7 @@ def validate_rows(rows, seed, meta):
             require((row["backend"], row["limit"]) == (backend, limit), "management condition")
             for phase in PHASES:
                 times = row[phase]
-                count = 0 if phase == "reclaim" and backend == "global-try" else SAMPLES
+                count = 0 if phase == "reclaim" and backend == "global-try" else samples
                 check_times(times, count)
                 if count:
                     times.sort()

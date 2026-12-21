@@ -1,5 +1,8 @@
 # SeqCst の短縮比較
 
+[OPT6〜OPT10 の通常起動での再評価](precision.md)に、24対での採否、測定上の制約、WM1 に渡す構成を記録した。
+以下は OPT1〜OPT5 の短縮比較である。
+
 [実装計画](../../plan/seq_cst_optimization.md)の OPT1〜OPT5 用。比較元は VW4 を統合した
 `cf691ff3ef7b96a63188926e50ffcef112793445`（木 `7281880821ae1de54eb42ebc9247fbfc0b15a5df`）。
 通常起動時の候補選定に限定する。HX90 の本測定と混ぜない。

@@ -13,7 +13,7 @@ use stm_workloads::seglist::{self, Record};
 type Db<B> = PoolStore<B, 14, 2, 1, 1, Record>;
 type Context<B> = seglist::Context<B, 14, 10>;
 const TOTAL: u32 = 100_000_000;
-const SAMPLES: usize = 128;
+const DEFAULT_SAMPLES: usize = 128;
 
 fn pin(cpu: usize) {
     assert!(cpu < CpuSet::MAX_CPU);
@@ -195,19 +195,19 @@ fn normal<B: SegmentedBackend, const WRITE: bool, const TIMED: bool>(
     verify(store, &last);
 }
 
-fn management<B: SegmentedBackend>(limit: u32) {
+fn management<B: SegmentedBackend>(limit: u32, samples: usize) {
     let policy = Policy::max_attempts(limit)
         .unwrap()
         .with_instruction_budget(512);
     let mut manager = Manager::new(policy).unwrap();
     let mut trimmer = Db::<B>::trim_manager::<24, 12>(policy, 2).unwrap();
-    let mut reserve = Vec::with_capacity(SAMPLES);
-    let mut prepare = Vec::with_capacity(SAMPLES);
-    let mut publish = Vec::with_capacity(SAMPLES);
-    let mut resubmit = Vec::with_capacity(SAMPLES);
-    let mut trim = Vec::with_capacity(SAMPLES);
-    let mut reclaim = Vec::with_capacity(SAMPLES);
-    for _ in 0..SAMPLES {
+    let mut reserve = Vec::with_capacity(samples);
+    let mut prepare = Vec::with_capacity(samples);
+    let mut publish = Vec::with_capacity(samples);
+    let mut resubmit = Vec::with_capacity(samples);
+    let mut trim = Vec::with_capacity(samples);
+    let mut reclaim = Vec::with_capacity(samples);
+    for _ in 0..samples {
         let db = store::<B>(1, policy);
         let mut cx = Context::new();
         let push = || seglist::push::bind(&db, db.pool(), record(0)).unwrap();
@@ -283,7 +283,7 @@ fn management<B: SegmentedBackend>(limit: u32) {
     );
 }
 
-fn run<B: SegmentedBackend>(cpus: &[usize], requests: u32, seed: u32) {
+fn run<B: SegmentedBackend>(cpus: &[usize], requests: u32, seed: u32, samples: usize) {
     for limit in [1, 8] {
         for workers in [1, 2] {
             let cpus = &cpus[..workers];
@@ -295,7 +295,7 @@ fn run<B: SegmentedBackend>(cpus: &[usize], requests: u32, seed: u32) {
         let cpu = cpus[0];
         thread::spawn(move || {
             pin(cpu);
-            management::<B>(limit);
+            management::<B>(limit, samples);
         })
         .join()
         .unwrap();
@@ -309,7 +309,9 @@ fn main() {
     let seed = args.next().unwrap();
     let requests = args.next().unwrap();
     let control_cpu = args.next().unwrap() as usize;
-    let cpus: Vec<_> = args.map(|x| x as usize).collect();
+    let cpus: Vec<_> = args.by_ref().take(2).map(|x| x as usize).collect();
+    let samples = args.next().map_or(DEFAULT_SAMPLES, |n| n as usize);
+    assert!(matches!(samples, DEFAULT_SAMPLES | 512) && args.next().is_none());
     assert!(seed <= 12 && (2..=1_000_000).contains(&requests) && requests.is_multiple_of(2));
     assert!(cpus.len() == 2 && cpus[0] != cpus[1]);
     for &cpu in cpus.iter().rev() {
@@ -329,9 +331,9 @@ fn main() {
         "programs":{"push":program!(push), "pop":program!(pop),
         "sum":program!(sum), "replace_pair":program!(replace_pair)}})
     );
-    run::<GlobalLock>(&cpus, requests, seed);
-    run::<Tl2>(&cpus, requests, seed);
-    run::<Tl2Wide>(&cpus, requests, seed);
-    run::<Norec>(&cpus, requests, seed);
-    run::<NorecWide>(&cpus, requests, seed);
+    run::<GlobalLock>(&cpus, requests, seed, samples);
+    run::<Tl2>(&cpus, requests, seed, samples);
+    run::<Tl2Wide>(&cpus, requests, seed, samples);
+    run::<Norec>(&cpus, requests, seed, samples);
+    run::<NorecWide>(&cpus, requests, seed, samples);
 }

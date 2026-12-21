@@ -1,0 +1,918 @@
+--- a/crates/stm-spi/src/log.rs
++++ b/crates/stm-spi/src/log.rs
+@@ -16,10 +16,15 @@
+ pub struct Log<const R: usize, const W: usize, ReadMeta = (), WriteMeta = ()> {
+     reads: [Entry<ReadMeta>; R],
+     read_len: usize,
++    read_mask: u64,
+     writes: [Entry<WriteMeta>; W],
+     write_len: usize,
+ }
+
++fn read_bit(slot: usize) -> u64 {
++    1 << (slot % 64)
++}
++
+ impl<const R: usize, const W: usize, RM: Copy + Default, WM: Copy + Default> Default
+     for Log<R, W, RM, WM>
+ {
+@@ -34,6 +39,7 @@
+         Self {
+             reads: [Entry::default(); R],
+             read_len: 0,
++            read_mask: 0,
+             writes: [Entry::default(); W],
+             write_len: 0,
+         }
+@@ -42,6 +48,9 @@
+     /// Discards both active prefixes in constant time after resource release.
+     pub fn reset(&mut self) {
+         self.read_len = 0;
++        if R == 17 {
++            self.read_mask = 0;
++        }
+         self.write_len = 0;
+     }
+
+@@ -85,14 +94,18 @@
+         }) {
+             return Ok(Read::Pending(entry.value));
+         }
+-        let original = self
+-            .reads()
+-            .iter()
+-            .find(|e| {
+-                scan();
+-                e.slot == slot
+-            })
+-            .map(|e| e.value);
++        // A clear bit proves absence. A set bit still requires an exact lookup.
++        let original = if R == 17 && self.read_mask & read_bit(slot) == 0 {
++            None
++        } else {
++            self.reads()
++                .iter()
++                .find(|e| {
++                    scan();
++                    e.slot == slot
++                })
++                .map(|e| e.value)
++        };
+         if original.is_none() && self.read_len == R {
+             return Err(Fault::ReadFull);
+         }
+@@ -101,6 +114,7 @@
+             original,
+             reads: &mut self.reads,
+             len: &mut self.read_len,
++            mask: (R == 17).then_some(&mut self.read_mask),
+         }))
+     }
+
+@@ -157,6 +171,7 @@
+     original: Option<u32>,
+     reads: &'a mut [Entry<M>],
+     len: &'a mut usize,
++    mask: Option<&'a mut u64>,
+ }
+
+ impl<M> SharedRead<'_, M> {
+@@ -182,6 +197,9 @@
+             metadata,
+         };
+         *self.len += 1;
++        if let Some(mask) = self.mask {
++            *mask |= read_bit(self.slot);
++        }
+         Ok(value)
+     }
+ }
+@@ -403,4 +421,71 @@
+         ));
+         assert_eq!(scans, 8);
+     }
++
++    #[test]
++    fn only_capacity_seventeen_skips_negative_lookups() {
++        fn check<const R: usize>(count: usize, stride: usize, expected: usize) {
++            let mut log = Log::<R, 8>::new();
++            let mut scans = 0;
++            for i in 0..count {
++                shared(log.read_with_scan(i * stride, || scans += 1))
++                    .record(i as u32, ())
++                    .unwrap();
++            }
++            assert_eq!(scans, expected);
++            assert_eq!(log.reads().len(), count);
++        }
++        check::<8>(8, 1, 28);
++        check::<16>(8, 1, 28);
++        check::<17>(8, 1, 0);
++        check::<17>(17, 1, 0);
++        check::<17>(17, 64, 136);
++        check::<18>(17, 1, 136);
++    }
++
++    #[test]
++    fn read_mask_preserves_collisions_and_full_log_observations() {
++        let mut log = Log::<17, 1, u32>::new();
++        assert_eq!(log.read_mask, 0);
++        assert!(shared(log.read(2)).reads().is_empty());
++        assert_eq!(log.read_mask, 0);
++        for i in 0..16 {
++            shared(log.read(63 + i * 64)).record(i as u32, 10).unwrap();
++        }
++        shared(log.read(usize::MAX)).record(42, 20).unwrap();
++        assert_eq!(log.read_mask, 1 << 63);
++        let mut scans = 0;
++        assert!(matches!(
++            log.read_with_scan(0, || scans += 1),
++            Err(Fault::ReadFull)
++        ));
++        assert_eq!(scans, 0);
++        assert!(matches!(
++            log.read_with_scan(1087, || scans += 1),
++            Err(Fault::ReadFull)
++        ));
++        assert_eq!(scans, 17);
++        assert_eq!(
++            shared(log.read_with_scan(usize::MAX, || scans += 1)).record(42, 30),
++            Ok(42)
++        );
++        assert_eq!(scans, 34);
++        assert_eq!(log.reads()[16].metadata, 20);
++        assert_eq!(
++            shared(log.read(63)).record(2, 10),
++            Err(Fault::Conflict(ConflictReason::Read))
++        );
++        log.write(63, 7, ()).unwrap();
++        log.write(63, 8, ()).unwrap();
++        assert!(matches!(log.read(63), Ok(Read::Pending(8))));
++        assert_eq!((log.reads()[0].value, log.reads()[0].metadata), (0, 10));
++        log.reset();
++        assert_eq!(log.read_mask, 0);
++        shared(log.read(0)).record(3, 40).unwrap();
++        assert_eq!(
++            shared(log.read_with_scan(63, || scans += 1)).record(4, 50),
++            Ok(4)
++        );
++        assert_eq!(scans, 34);
++    }
+ }
+--- a/crates/stm-bench/src/diagnostic.rs
++++ b/crates/stm-bench/src/diagnostic.rs
+@@ -165,6 +165,30 @@
+     pub scanned_entries: Option<u64>,
+ }
+
++#[derive(Clone, Copy, Default)]
++struct DequeueScans {
++    committed: u64,
++    failed_max: u64,
++}
++
++impl DequeueScans {
++    // Called after check_final. A dequeue reads both cursors before
++    // attempting its payload read, unless the queue is empty.
++    fn record(&mut self, request: &Request, blocked: bool, collision: bool) {
++        let c = request.counts;
++        let last = request.final_read_slots;
++        let final_prefix = if last < 3 { last } else { 0 };
++        let prior_prefixes = c.read_slots - 3 * (c.commits + c.commit_failures) - final_prefix;
++        // Each failed payload read contributes two successful cursor
++        // reads. Never combine odd remainders across requests or with
++        // the final attempt, whose prefix length is known exactly.
++        let possible =
++            c.commit_failures + prior_prefixes / 2 + u64::from(final_prefix == 2 && !blocked);
++        self.committed += 2 * u64::from(collision);
++        self.failed_max += 2 * possible;
++    }
++}
++
+ impl Native {
+     fn checked(first: Option<Counters>, reset: Option<Counters>) -> Result<Self> {
+         let expected = first.map(|c| Counters {
+@@ -181,7 +205,14 @@
+         })
+     }
+
+-    fn check(&self, backend: &str, sequential: bool, kind: Kind, c: Counts) -> Result<()> {
++    fn check(
++        &self,
++        backend: &str,
++        sequential: bool,
++        kind: Kind,
++        c: Counts,
++        dequeue_scans: DequeueScans,
++    ) -> Result<()> {
+         let fields = [self.cas_attempts, self.validations, self.scanned_entries];
+         if backend == GlobalLock::ID {
+             ensure!(fields == [None; 3], "unsupported backend counters");
+@@ -203,25 +234,24 @@
+         let committed_updates = c.commits * u64::from(writes != 0);
+         let updates = committed_updates + c.commit_failures;
+         let [_, read, write_lock, clock, validation] = c.conflicts;
+-        // A complete body visits distinct slots, reading before writing.
+-        // Aborted bodies can touch a shorter prefix of the reads.
++        // Standard paths scan all distinct prior reads. Extended paths
++        // never collide except when a dequeued slot aliases a cursor bit.
++        // Writes still use linear lookup in both configurations.
++        let read_lookups = if r == EXTENDED_R as u64 {
++            0
++        } else {
++            reads * (reads - 1) / 2
++        };
+         let lookups = (c.commits + c.commit_failures)
+-            * (reads * (reads - 1) + writes * writes.saturating_sub(1))
+-            / 2;
++            * (read_lookups + writes * writes.saturating_sub(1) / 2);
+         let mut scan_floor = lookups;
+         let mut ring_ceiling = lookups;
+         let ring = matches!(kind, Kind::Enqueue | Kind::Dequeue);
+-        if ring {
+-            // Completed bodies account for the lookups above. A failed
+-            // read after k successes costs k*(k+1)/2 additional lookups.
+-            // WouldBlock costs exactly one lookup over two cursor reads.
+-            let blocked = c.aborts + c.commit_failures - (read + write_lock + clock + validation);
+-            let prefix = c.read_slots - reads * updates - 2 * blocked;
+-            // Only a dequeuer can fail on read 3. Every such attempt
+-            // contributes one extra lookup beyond its two prior reads.
+-            let failures = c.aborts - blocked;
+-            scan_floor += blocked + prefix + prefix.saturating_sub(failures);
+-            ring_ceiling += blocked + prefix + if kind == Kind::Dequeue { prefix / 2 } else { 0 };
++        if kind == Kind::Dequeue {
++            // The third read scans both cursors or neither. Committed
++            // slots are known. Failed attempts do not save their head.
++            scan_floor += dequeue_scans.committed;
++            ring_ceiling += dequeue_scans.committed + dequeue_scans.failed_max;
+         }
+         if backend == Tl2::ID {
+             // A busy lock may fail before its CAS. An attempt reaching clock
+@@ -287,6 +317,9 @@
+                 ring_ceiling += commit_passes * reads + (validations - commit_passes) * (reads - 1);
+             }
+         }
++        if kind == Kind::Dequeue && (validations == 0 || (backend == Tl2::ID && validation == 0)) {
++            ensure!(scans.is_multiple_of(2), "invalid scan count");
++        }
+         // Lookups scan at most R + W entries per read and W per write.
+         // A validation may also search owned writes for each read entry.
+         ensure!(
+@@ -351,13 +384,20 @@
+         Ok(())
+     }
+
+-    pub fn check(&self, trial: &Trial<'_>, worker: &Worker, elapsed: u64) -> Result<()> {
++    pub fn check(
++        &self,
++        trial: &Trial<'_>,
++        worker: &Worker,
++        elapsed: u64,
++        collisions: &[bool],
++    ) -> Result<()> {
+         let global = trial.backend.id == GlobalLock::ID;
+         ensure!(
+             self.requests.len() == worker.attempts.len(),
+             "diagnostic length"
+         );
+         let mut total = Counts::default();
++        let mut dequeue_scans = DequeueScans::default();
+         let mut by_op = BTreeMap::<Kind, Counts>::new();
+         for (i, request) in self.requests.iter().enumerate() {
+             let c = request.counts;
+@@ -447,6 +487,15 @@
+                 trial.backend.id == Tl2::ID,
+                 short,
+             )?;
++            if matches!(op, Operation::Dequeue(..)) {
++                let collision = match worker.values[i] {
++                    None => false,
++                    Some(id) => *collisions
++                        .get(id as usize)
++                        .ok_or_else(|| anyhow::anyhow!("ring dequeue ID"))?,
++                };
++                dequeue_scans.record(request, blocked != 0, collision);
++            }
+             total.add(c);
+             by_op.entry(worker.operations[i]).or_default().add(c);
+         }
+@@ -469,6 +518,7 @@
+                     sequential,
+                     kind,
+                     counts,
++                    dequeue_scans,
+                 )?;
+             }
+         }
+@@ -616,14 +666,26 @@
+             ..Default::default()
+         };
+         let norec = stm_backends::Norec::ID;
+-        native.check(norec, false, Kind::Read8, counts).unwrap();
+-        assert!(native.check(norec, true, Kind::Read8, counts).is_err());
++        native
++            .check(norec, false, Kind::Read8, counts, DequeueScans::default())
++            .unwrap();
++        assert!(
++            native
++                .check(norec, true, Kind::Read8, counts, DequeueScans::default())
++                .is_err()
++        );
+         counts.aborts = 1;
+         counts.conflicts[1] = 1;
+         counts.read_calls += 1;
+-        native.check(norec, false, Kind::Read8, counts).unwrap();
++        native
++            .check(norec, false, Kind::Read8, counts, DequeueScans::default())
++            .unwrap();
+         native.validations = Some(0);
+-        assert!(native.check(norec, false, Kind::Read8, counts).is_err());
++        assert!(
++            native
++                .check(norec, false, Kind::Read8, counts, DequeueScans::default())
++                .is_err()
++        );
+
+         let mut writer = Counts {
+             commit_failures: 1,
+@@ -637,12 +699,40 @@
+             validations: Some(1),
+             scanned_entries: Some(1),
+         };
+-        native.check(norec, false, Kind::Increment, writer).unwrap();
++        native
++            .check(
++                norec,
++                false,
++                Kind::Increment,
++                writer,
++                DequeueScans::default(),
++            )
++            .unwrap();
+         native.validations = Some(0);
+-        assert!(native.check(norec, false, Kind::Increment, writer).is_err());
++        assert!(
++            native
++                .check(
++                    norec,
++                    false,
++                    Kind::Increment,
++                    writer,
++                    DequeueScans::default()
++                )
++                .is_err()
++        );
+         native.validations = Some(1);
+         native.cas_attempts = Some(1);
+-        assert!(native.check(norec, false, Kind::Increment, writer).is_err());
++        assert!(
++            native
++                .check(
++                    norec,
++                    false,
++                    Kind::Increment,
++                    writer,
++                    DequeueScans::default()
++                )
++                .is_err()
++        );
+     }
+
+     #[test]
+@@ -690,12 +780,18 @@
+                     native.validations,
+                     native.scanned_entries
+                 ),
+-                (Some(0), Some(0), Some(1))
++                (Some(0), Some(0), Some(0))
+             );
+-            native.check(backend, false, kind, counts).unwrap();
+-            for bad in [0, 2] {
++            native
++                .check(backend, false, kind, counts, DequeueScans::default())
++                .unwrap();
++            for bad in [1, 2] {
+                 native.scanned_entries = Some(bad);
+-                assert!(native.check(backend, false, kind, counts).is_err());
++                assert!(
++                    native
++                        .check(backend, false, kind, counts, DequeueScans::default())
++                        .is_err()
++                );
+             }
+         }
+         for kind in [Kind::Enqueue, Kind::Dequeue] {
+@@ -849,4 +945,110 @@
+         assert_eq!(zero.unwrap().validations, Some(0));
+         assert_eq!(zero.unwrap().scanned_entries, Some(0));
+     }
++
++    #[test]
++    fn dequeue_collision_scans_are_even_and_limited_to_attempts_reaching_the_payload() {
++        let mut c = Counts {
++            commits: 1,
++            aborts: 1,
++            write_calls: 1,
++            conflicts: [0, 1, 0, 0, 0],
++            ..Default::default()
++        };
++        for prefix in 0..=2 {
++            c.read_slots = 3 + prefix;
++            c.read_calls = c.read_slots + 1;
++            let mut bounds = DequeueScans::default();
++            bounds.record(
++                &Request {
++                    counts: c,
++                    final_read_slots: 3,
++                    ..Default::default()
++                },
++                false,
++                true,
++            );
++            for scans in 4..=10 {
++                let counters = Native {
++                    cas_attempts: Some(2),
++                    validations: Some(1),
++                    scanned_entries: Some(scans),
++                };
++                assert_eq!(
++                    counters
++                        .check(Tl2::ID, false, Kind::Dequeue, c, bounds)
++                        .is_ok(),
++                    scans == 6 || (prefix == 2 && scans == 8)
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn single_cursor_failures_cannot_combine_into_a_payload_read() {
++        let mut request = Request {
++            counts: Counts {
++                aborts: 1,
++                read_calls: 2,
++                read_slots: 1,
++                conflicts: [0, 1, 0, 0, 0],
++                ..Default::default()
++            },
++            final_read_slots: 1,
++            final_conflict: Some(1),
++            ..Default::default()
++        };
++        let terminal = Terminal::RetryLimit(ConflictReason::Read.into());
++        // Two single-attempt requests and one two-attempt request
++        // supply the same aggregate counts but no payload access.
++        for requests in [2, 1] {
++            let mut bounds = DequeueScans::default();
++            let mut total = Counts::default();
++            request.check_final(&terminal, 3, 1, true, false).unwrap();
++            for _ in 0..requests {
++                bounds.record(&request, false, false);
++                total.add(request.counts);
++            }
++            for scans in [0, 2] {
++                let native = Native {
++                    cas_attempts: Some(0),
++                    validations: Some(0),
++                    scanned_entries: Some(scans),
++                };
++                assert_eq!(
++                    native
++                        .check(Tl2::ID, false, Kind::Dequeue, total, bounds)
++                        .is_ok(),
++                    scans == 0
++                );
++            }
++            request.counts = total;
++        }
++    }
++
++    #[test]
++    fn abort_discards_colliding_slots_and_their_mask_across_backends() {
++        fn check<B: Backend>() {
++            let store = B::init([0; 65]);
++            let mut scratch = B::scratch::<17, 8>();
++            let mut tx = B::begin(&store, &mut scratch).unwrap();
++            assert_eq!(tx.read(0), Ok(0));
++            assert_eq!(tx.read(64), Ok(0));
++            tx.write(0, 42).unwrap();
++            assert_eq!(tx.read(0), Ok(42));
++            tx.abort();
++            B::take_counters(&mut scratch);
++            let mut tx = B::begin(&store, &mut scratch).unwrap();
++            assert_eq!(tx.read(1), Ok(0));
++            assert_eq!(tx.read(0), Ok(0));
++            tx.commit().unwrap();
++            assert_eq!(
++                B::take_counters(&mut scratch).unwrap().scanned_entries,
++                Some(0)
++            );
++            assert_eq!(B::into_values(store), [0; 65]);
++        }
++        check::<Tl2WithCounters>();
++        check::<NorecWithCounters>();
++    }
+ }
+--- a/crates/stm-bench/src/verify.rs
++++ b/crates/stm-bench/src/verify.rs
+@@ -119,6 +119,12 @@
+         };
+         ensure!(data.workers.len() == self.group.workers, "worker count");
+         data.check_layout(&self.backend, self.group, &self.manifest.environment)?;
++        #[cfg(feature = "diagnostic")]
++        let collisions = if self.group.workload == Workload::Ring {
++            ring::collision_table(self.input, data)
++        } else {
++            Vec::new()
++        };
+         for (id, w) in data.workers.iter().enumerate() {
+             ensure!(
+                 w.worker == id && w.cpu == self.manifest.environment.cpus[id].id,
+@@ -286,7 +292,7 @@
+                 "terminal conflict histogram"
+             );
+             #[cfg(feature = "diagnostic")]
+-            w.diagnostic.check(self, w, data.elapsed_ns)?;
++            w.diagnostic.check(self, w, data.elapsed_ns, &collisions)?;
+             check_conflicts(&self.backend, self.group.workload, w, n, failed_updates)?;
+         }
+         // The first strong CAS on a fresh Global Lock succeeds. Every
+--- a/crates/stm-bench/src/verify/list8.rs
++++ b/crates/stm-bench/src/verify/list8.rs
+@@ -83,8 +83,7 @@
+     #[derive(Default)]
+     struct Bounds {
+         counts: Counts,
+-        min_scans: u64,
+-        max_scans: u64,
++        fixed_scans: u64,
+         // Final Read failures have known revalidation lengths. For
+         // earlier aborts we only know the sum of their prefixes.
+         final_restores: u64,
+@@ -93,29 +92,6 @@
+         max_abort_scans: u64,
+     }
+
+-    fn triangle(n: u64) -> u64 {
+-        n * (n + 1) / 2
+-    }
+-
+-    // A read failure after k successes costs k(k+1)/2 lookups. For
+-    // earlier attempts only the number and sum of prefixes are known.
+-    // Convexity gives the extrema by balancing or packing the prefixes.
+-    fn prefix_bounds(count: u64, sum: u64, max: u64, even: bool) -> Result<(u64, u64)> {
+-        let step = if even { 2 } else { 1 };
+-        ensure!(
+-            sum <= max * count && sum.is_multiple_of(step),
+-            "list8 abort prefix"
+-        );
+-        if count == 0 {
+-            return Ok((0, 0));
+-        }
+-        let low = sum / step / count * step;
+-        let high_count = (sum - low * count) / step;
+-        let floor = (count - high_count) * triangle(low) + high_count * triangle(low + step);
+-        let ceiling = (sum / max) * triangle(max) + triangle(sum % max);
+-        Ok((floor, ceiling))
+-    }
+-
+     impl Bounds {
+         // Common checks have bounded all request fields and distinguished
+         // failed reads from failed commits and failed starts.
+@@ -145,11 +121,9 @@
+                 3 * (c.commits + c.commit_failures)
+             };
+             let mut prefix = c.read_slots - completed;
+-            let mut fixed = if search {
+-                triangle(completed.saturating_sub(1))
+-            } else {
+-                2 * completed
+-            };
++            // All list reads visit distinct slots in 0..=16, even on
++            // aborted prefixes. Each completed swap scans 0+1+2 writes.
++            let mut fixed = if search { 0 } else { completed };
+             let mut reads = c.conflicts[1];
+             if let Terminal::RetryLimit(reason) = terminal
+                 && (*reason == Reason::Read
+@@ -161,7 +135,6 @@
+                 );
+                 aborts -= 1;
+                 prefix -= r;
+-                fixed += triangle(r);
+                 if *reason == Reason::Read {
+                     reads -= 1;
+                     if !tl2 {
+@@ -174,9 +147,11 @@
+                     self.max_abort_scans += r;
+                 }
+             }
+-            let (lo, hi) = prefix_bounds(aborts, prefix, max_prefix, tl2 && search)?;
+-            self.min_scans += fixed + lo;
+-            self.max_scans += fixed + hi;
++            ensure!(
++                prefix <= max_prefix * aborts && (!tl2 || !search || prefix.is_multiple_of(2)),
++                "list8 abort prefix"
++            );
++            self.fixed_scans += fixed;
+             // Failed validations may consume the longest prefixes.
+             // Remaining entries necessarily passed revalidation.
+             let required = prefix.saturating_sub((aborts - reads) * max_prefix);
+@@ -227,16 +202,12 @@
+                             .contains(&validations),
+                     "invalid list8 NOrec counters"
+                 );
+-                let third_swap = if kind == Kind::Contains8
+-                    && validations == 1
+-                    && validation == 1
+-                    && self.min_scans == self.max_scans
+-                {
++                let third_swap = if kind == Kind::Contains8 && validations == 1 && validation == 1 {
+                     // The only revalidation failed. It can see an odd
+                     // sequence, diverge at the root or either mutable
+                     // link, or finish the prefix before the sequence changes.
+                     let prefix = self.max_abort_scans;
+-                    let length = scans.checked_sub(self.min_scans);
++                    let length = scans.checked_sub(self.fixed_scans);
+                     ensure!(
+                         length.is_some_and(
+                             |n| n == prefix || (n < prefix && matches!(n, 0 | 1 | 3 | 5))
+@@ -259,7 +230,7 @@
+                 // every nonempty successful pass need a second swap.
+                 // Final Read passes are in the fixed scan count above.
+                 // Each second CAS has exactly one full three-slot pass.
+-                let extra = scans.saturating_sub(self.max_scans + 3 * second + validation);
++                let extra = scans.saturating_sub(self.fixed_scans + 3 * second + validation);
+                 let restores =
+                     self.final_restores + self.prior_restores.max(extra.div_ceil(max_log));
+                 // A lost second CAS and a failed candidate reread each
+@@ -268,7 +239,7 @@
+                 (3 * second + self.min_abort_scans, ceiling, peers)
+             };
+             ensure!(
+-                (self.min_scans + lo..=self.max_scans + hi).contains(&scans),
++                (self.fixed_scans + lo..=self.fixed_scans + hi).contains(&scans),
+                 "invalid list8 scan count"
+             );
+             Ok(peers)
+@@ -277,9 +248,6 @@
+
+     #[test]
+     fn abort_prefixes_and_retries_use_the_path_of_each_attempt() {
+-        assert_eq!(prefix_bounds(2, 4, 4, true).unwrap(), (6, 10));
+-        assert!(prefix_bounds(2, 3, 4, true).is_err());
+-        assert!(prefix_bounds(2, 6, 2, true).is_err());
+         let mut request = Request::default();
+         request.counts = Counts {
+             commits: 1,
+@@ -300,7 +268,26 @@
+                 false,
+             )
+             .unwrap();
+-        assert_eq!((bounds.min_scans, bounds.max_scans), (7, 7));
++        assert_eq!(bounds.fixed_scans, 0);
++        assert_eq!(bounds.max_abort_scans, 3);
++        // Key 2 can fail on a TL2 read after 0 or 2 successful reads.
++        for (prefix, valid) in [(0, true), (1, false), (2, true), (4, false)] {
++            let mut retry = request;
++            retry.counts.conflicts = [0, 1, 0, 0, 0];
++            retry.counts.read_slots = 2 + prefix;
++            retry.counts.read_calls = 3 + prefix;
++            assert_eq!(
++                Bounds::default()
++                    .record(
++                        Operation::Contains8(0, 2),
++                        retry,
++                        &Terminal::Committed,
++                        true
++                    )
++                    .is_ok(),
++                valid
++            );
++        }
+         assert!(
+             bounds
+                 .record(
+@@ -324,14 +311,13 @@
+                 conflicts: [0, 0, 1, 0, 0],
+                 ..Default::default()
+             },
+-            min_scans: 6,
+-            max_scans: 6,
++            fixed_scans: 3,
+             ..Default::default()
+         };
+         let mut native = Native {
+             cas_attempts: Some(2),
+             validations: Some(1),
+-            scanned_entries: Some(9),
++            scanned_entries: Some(6),
+         };
+         worker
+             .diagnostic
+@@ -343,7 +329,7 @@
+             .native_by_operation
+             .get_mut(&Kind::SwapFront)
+             .unwrap()
+-            .scanned_entries = Some(8);
++            .scanned_entries = Some(5);
+         assert!(bounds.native(&worker, Kind::SwapFront, false).is_err());
+         bounds.counts = Counts {
+             aborts: 1,
+@@ -351,8 +337,7 @@
+             conflicts: [0, 1, 0, 0, 0],
+             ..Default::default()
+         };
+-        bounds.min_scans = 0;
+-        bounds.max_scans = 0;
++        bounds.fixed_scans = 0;
+         native = Native {
+             cas_attempts: Some(0),
+             validations: Some(1),
+@@ -387,12 +372,11 @@
+                 conflicts: [0, 0, 1, 0, 0],
+                 ..Default::default()
+             },
+-            min_scans: 6,
+-            max_scans: 6,
++            fixed_scans: 3,
+             ..Default::default()
+         };
+         for cas in 0..=3 {
+-            let worker = native_counts(Kind::SwapFront, cas, 0, 6);
++            let worker = native_counts(Kind::SwapFront, cas, 0, 3);
+             assert_eq!(
+                 bounds.native(&worker, Kind::SwapFront, true).is_ok(),
+                 cas < 3
+@@ -408,12 +392,10 @@
+                 read_calls: 89,
+                 ..Default::default()
+             },
+-            min_scans: 508,
+-            max_scans: 508,
+             ..Default::default()
+         };
+         for extra in 0..=16 {
+-            let worker = native_counts(Kind::Contains8, 0, 1, 508 + extra);
++            let worker = native_counts(Kind::Contains8, 0, 1, extra);
+             let peers = bounds.native(&worker, Kind::Contains8, false).unwrap();
+             assert_eq!(peers, if extra == 0 { 1 } else { 2 });
+         }
+@@ -438,7 +420,7 @@
+                 )
+                 .unwrap();
+             for extra in 0..=4 {
+-                let worker = native_counts(Kind::Contains8, 0, 1, 6 + extra);
++                let worker = native_counts(Kind::Contains8, 0, 1, extra);
+                 let required = bounds.native(&worker, Kind::Contains8, false);
+                 match (reason, extra) {
+                     (Reason::Read, 3) => assert_eq!(required.unwrap(), 3),
+@@ -459,19 +441,17 @@
+                 conflicts: [0, 0, 0, 0, 1],
+                 ..Default::default()
+             },
+-            min_scans: 962,
+-            max_scans: 962,
+             max_abort_scans: 11,
+             ..Default::default()
+         };
+         for extra in 0..=12 {
+-            let worker = native_counts(Kind::Contains8, 0, 1, 962 + extra);
++            let worker = native_counts(Kind::Contains8, 0, 1, extra);
+             assert_eq!(
+                 bounds.native(&worker, Kind::Contains8, false).is_ok(),
+                 matches!(extra, 0 | 1 | 3 | 5 | 11)
+             );
+         }
+-        let worker = native_counts(Kind::Contains8, 0, 1, 967);
++        let worker = native_counts(Kind::Contains8, 0, 1, 5);
+         for (prefix, peers) in [(5, 2), (6, 3), (11, 3)] {
+             bounds.max_abort_scans = prefix;
+             assert_eq!(
+@@ -480,14 +460,14 @@
+             );
+         }
+         // A sequence change after the complete two-entry prefix is legal.
+-        let worker = native_counts(Kind::Contains8, 0, 1, 964);
++        let worker = native_counts(Kind::Contains8, 0, 1, 2);
+         bounds.max_abort_scans = 2;
+         bounds.native(&worker, Kind::Contains8, false).unwrap();
+         // Two independent root mismatches can also scan two entries.
+         bounds.counts.aborts = 2;
+         bounds.counts.conflicts[4] = 2;
+         bounds.max_abort_scans = 11;
+-        let worker = native_counts(Kind::Contains8, 0, 2, 964);
++        let worker = native_counts(Kind::Contains8, 0, 2, 2);
+         bounds.native(&worker, Kind::Contains8, false).unwrap();
+     }
+
+--- a/crates/stm-bench/src/verify/ring.rs
++++ b/crates/stm-bench/src/verify/ring.rs
+@@ -7,6 +7,26 @@
+ use stm::Backend;
+ use stm_backends::Norec;
+
++// Dense input IDs identify the exact slot of each committed dequeue,
++// including values enqueued by peers. Never index by an unchecked result.
++#[cfg(feature = "diagnostic")]
++pub(super) fn collision_table(input: &Input, data: &Measurement) -> Vec<bool> {
++    let collides = |slot: usize| matches!(slot % 64, 0 | 1);
++    let mut table =
++        vec![false; 1 + RING_INITIAL + input.streams[0].requests.len() / 2 * data.workers.len()];
++    for (slot, bit) in table[1..=RING_INITIAL].iter_mut().enumerate() {
++        *bit = collides(slot);
++    }
++    for (stream, worker) in input.streams.iter().zip(&data.workers) {
++        for (&op, &result) in stream.requests.iter().zip(&worker.values) {
++            if let (Operation::Enqueue(_, _, _, id), Some(slot)) = (op, result) {
++                table[id as usize] = collides(slot as usize);
++            }
++        }
++    }
++    table
++}
++
+ pub(super) fn check(input: &Input, data: &Measurement, mut cells: Vec<u32>) -> Result<()> {
+     ensure!(data.final_cells.len() == N, "ring store length");
+     if let [worker] = data.workers.as_slice() {
+@@ -393,7 +413,7 @@
+                     crate::diagnostic::Native {
+                         cas_attempts: Some(2),
+                         validations: Some(1),
+-                        scanned_entries: Some(4),
++                        scanned_entries: Some(3),
+                     },
+                 );
+                 worker.diagnostic.totals.commit_failures = 1;
+@@ -459,7 +479,7 @@
+         let counters = B::take_counters(&mut scratch).unwrap();
+         assert_eq!(counters.cas_attempts, Some(2));
+         assert_eq!(counters.validations, Some(1));
+-        assert_eq!(counters.scanned_entries, Some(4));
++        assert_eq!(counters.scanned_entries, Some(3));
+         let mut worker = Worker::default();
+         worker.diagnostic.totals.commits = 1;
+         worker.diagnostic.native_by_operation.insert(
+--- a/crates/stm-bench/tests/modes.rs
++++ b/crates/stm-bench/tests/modes.rs
+@@ -812,17 +812,22 @@
+                 let native = &diag["native_by_operation"];
+                 let expected = match row["backend"].as_str().unwrap() {
+                     "global-try" => [None, None],
+-                    "tl2-bounded" => [Some((3, 1, 6)), Some((2, 1, 7))],
+-                    "norec-bounded" => [Some((1, 0, 2)), Some((1, 0, 3))],
++                    "tl2-bounded" => [Some((3, 1, 5)), Some((2, 1, 4))],
++                    "norec-bounded" => [Some((1, 0, 1)), Some((1, 0, 0))],
+                     _ => unreachable!(),
+                 };
+                 for (op, counters) in ["enqueue", "dequeue"].into_iter().zip(expected) {
++                    let collisions = if op == "dequeue" {
++                        (0..half).filter(|h| h % 64 < 2).count() * 2
++                    } else {
++                        0
++                    };
+                     assert_eq!(
+                         native[op],
+                         json!({
+                             "cas_attempts":counters.map(|(x,_,_)|x*half),
+                             "validations":counters.map(|(_,x,_)|x*half),
+-                            "scanned_entries":counters.map(|(_,_,x)|x*half),
++                            "scanned_entries":counters.map(|(_,_,x)|x*half + collisions),
+                         })
+                     );
+                 }
+@@ -972,7 +977,7 @@
+                         json!({
+                             "cas_attempts": (!global).then_some(0),
+                             "validations": (!global).then_some(0),
+-                            "scanned_entries": (!global).then_some(28 * successes)
++                            "scanned_entries": (!global).then_some(0)
+                         })
+                     );
+                 }
+@@ -994,7 +999,7 @@
+                 }
+                 "array-sum8-2-11-8-tl2-bounded" if DIAG => {
+                     worker["diagnostic"]["native_by_operation"]["sum8"]["scanned_entries"] =
+-                        json!(28 * count + 1);
++                        json!(1);
+                 }
+                 "array-sum8-2-29-8-norec-bounded" if DIAG => {
+                     worker["diagnostic"]["requests"][0]["final_read_slots"] = json!(7);
+@@ -1225,7 +1230,7 @@
+             if DIAG && fields["run_id"] == "list8-1-11-1-tl2-bounded" {
+                 if fields["operation"] == "swap-front" {
+                     assert_eq!(fields["search_8_hit_commits"], "NA");
+-                    assert_eq!(fields["scanned_entries"], "180.000000000");
++                    assert_eq!(fields["scanned_entries"], "150.000000000");
+                 } else {
+                     for (bin, commits, slots) in [
+                         ("1_hit", 9, 18),
+@@ -1293,7 +1298,7 @@
+                 "list8-2-29-8-norec-bounded" => raw["final_cells"][1023] = json!(1),
+                 "list8-1-11-1-tl2-bounded" if DIAG => {
+                     w["diagnostic"]["native_by_operation"]["contains8"]["scanned_entries"] =
+-                        json!(5086);
++                        json!(1);
+                 }
+                 "list8-1-11-8-global-try" if DIAG => {
+                     // Plausible log length for key 1, but before the first swap.

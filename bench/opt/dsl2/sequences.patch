@@ -1,0 +1,1637 @@
+--- a/crates/stm-backends/src/dctl/dcotl_tests.rs
++++ b/crates/stm-backends/src/dctl/dcotl_tests.rs
+@@ -114,7 +114,7 @@
+     put(&store, &mut b, 1, 21);
+     let mut holder = Test::begin(&store, &mut b).unwrap();
+     holder.write(1, 22).unwrap();
+-    assert_eq!(holder.prepare(), Ok(1));
++    assert_eq!(holder.prepare::<false>(), Ok(1));
+     let mut tx = Test::begin(&store, &mut a).unwrap();
+     tx.write(1, 99).unwrap();
+     tx.write(0, 98).unwrap();
+--- a/crates/stm-backends/src/dctl/segmented_tests.rs
++++ b/crates/stm-backends/src/dctl/segmented_tests.rs
+@@ -69,7 +69,7 @@
+     // earlier prefix locks and leave the second segment's owner alone.
+     let mut held = Test::<O>::begin_with_segments(&store, &mut b, Table(&cells)).unwrap();
+     held.write(4, 88).unwrap();
+-    assert_eq!(held.prepare(), Ok(2));
++    assert_eq!(held.prepare::<false>(), Ok(2));
+     let mut partial = Test::<O>::begin_with_segments(&store, &mut a, Table(&cells)).unwrap();
+     for slot in [4, 0, 1] {
+         partial.write(slot, 77).unwrap();
+--- a/crates/stm-backends/src/dctl/tests.rs
++++ b/crates/stm-backends/src/dctl/tests.rs
+@@ -168,7 +168,7 @@
+     put(&store, &mut a, 0, 5).unwrap();
+     let mut holder = Test::begin(&store, &mut b).unwrap();
+     holder.write(1, 8).unwrap();
+-    assert_eq!(holder.prepare(), Ok(1));
++    assert_eq!(holder.prepare::<false>(), Ok(1));
+     let mut tx = Test::begin(&store, &mut a).unwrap();
+     tx.write(1, 4).unwrap();
+     tx.write(0, 3).unwrap();
+@@ -300,7 +300,7 @@
+     let mut holder = Dctl::scratch::<0, 1>();
+     let mut locked = Dctl::begin(&STORE, &mut holder).unwrap();
+     locked.write(1, 99).unwrap();
+-    locked.prepare().unwrap();
++    locked.prepare::<false>().unwrap();
+     let mut tx = Bounded::<Rival, (), false>::begin(&STORE, &mut cx).unwrap();
+     tx.write(0, 6).unwrap();
+     tx.write(1, 7).unwrap();
+--- a/crates/stm-backends/src/dctl.rs
++++ b/crates/stm-backends/src/dctl.rs
+@@ -398,9 +398,9 @@
+     L: Layout<Cell>,
+ > Tx<'_, N, R, W, H, D, OVERWRITE, L>
+ {
+-    fn prepare(&mut self) -> Result<Version, Fault> {
++    fn prepare<const ASCENDING: bool>(&mut self) -> Result<Version, Fault> {
+         let Scratch { log, me, counts } = &mut *self.scratch;
+-        for (slot, saved) in log.sorted_write_metadata() {
++        for (slot, saved) in log.write_metadata::<ASCENDING>() {
+             let cell = self.layout.get(&self.store.cells, slot)?;
+             let owner = cell.owner(*me);
+             let writer = owner.load::<H>();
+@@ -481,39 +481,6 @@
+         }
+         Ok(())
+     }
+-
+-    fn read_shared(&mut self, slot: usize) -> Result<u32, Fault> {
+-        let cell = self.layout.get(&self.store.cells, slot)?;
+-        let Scratch { log, me, counts } = &mut *self.scratch;
+-        match log.read_with_scan(slot, || counts.scan())? {
+-            Read::Pending(value) => Ok(value),
+-            Read::Shared(observation) => {
+-                // A writer may have sampled a lower clock before begin and
+-                // still be publishing. Its lock must precede that sample,
+-                // so reject it BEFORE loading a possibly stale candidate.
+-                let owner = cell.owner(*me);
+-                let writer = owner.load::<H>();
+-                if writer == LOCKED {
+-                    return Err(Fault::Conflict(ConflictReason::Read));
+-                }
+-                let value = atomic::candidate::<H>(slot, &cell.value);
+-                // Any later successful writer is a different worker from
+-                // us and publishes a version >= start before unlocking.
+-                // This also excludes ABA by consecutive writes from a peer.
+-                if owner.load::<H>() != writer {
+-                    return Err(Fault::Conflict(ConflictReason::Read));
+-                }
+-                let stamp = Stamp {
+-                    writer,
+-                    version: version::load::<H>(&cell.version),
+-                };
+-                if !stamp.visible(*me, self.start) {
+-                    return Err(Fault::Conflict(ConflictReason::Read));
+-                }
+-                observation.record(value, stamp)
+-            }
+-        }
+-    }
+ }
+
+ impl<
+@@ -527,21 +494,79 @@
+ > Attempt for Tx<'_, N, R, W, H, D, OVERWRITE, L>
+ {
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+-        self.read_shared(slot)
+-            .map_err(|fault| self.store.failure::<H>(fault, &mut self.scratch.counts))
++        self.read_sequence::<false>()(slot)
++    }
++    fn read_sequence<const ASCENDING: bool>(&mut self) -> impl FnMut(usize) -> Result<u32, Fault> {
++        let Scratch { log, me, counts } = &mut *self.scratch;
++        let mut log = log.sequence::<ASCENDING>();
++        let layout = &self.layout;
++        let start = self.start;
++        let store = &self.store;
++        move |slot| {
++            (|| {
++                let cell = layout.get(&store.cells, slot)?;
++
++                match log.read(slot, || counts.scan())? {
++                    Read::Pending(value) => Ok(value),
++                    Read::Shared(observation) => {
++                        // A writer may have sampled a lower clock before begin and
++                        // still be publishing. Its lock must precede that sample,
++                        // so reject it BEFORE loading a possibly stale candidate.
++                        let owner = cell.owner(*me);
++                        let writer = owner.load::<H>();
++                        if writer == LOCKED {
++                            return Err(Fault::Conflict(ConflictReason::Read));
++                        }
++                        let value = atomic::candidate::<H>(slot, &cell.value);
++                        // Any later successful writer is a different worker from
++                        // us and publishes a version >= start before unlocking.
++                        // This also excludes ABA by consecutive writes from a peer.
++                        if owner.load::<H>() != writer {
++                            return Err(Fault::Conflict(ConflictReason::Read));
++                        }
++                        let stamp = Stamp {
++                            writer,
++                            version: version::load::<H>(&cell.version),
++                        };
++                        if !stamp.visible(*me, start) {
++                            return Err(Fault::Conflict(ConflictReason::Read));
++                        }
++                        observation.record(value, stamp)
++                    }
++                }
++            })()
++            .map_err(|fault| store.failure::<H>(fault, counts))
++        }
+     }
+
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+-        self.layout.get(&self.store.cells, slot)?;
++        self.write_sequence::<false>()(slot, value)
++    }
++    fn write_sequence<const ASCENDING: bool>(
++        &mut self,
++    ) -> impl FnMut(usize, u32) -> Result<(), Fault> {
+         let Scratch { log, counts, .. } = &mut *self.scratch;
+-        log.write_with_scan(slot, value, Stamp::default(), || counts.scan())
+-    }
+-
+-    fn commit(mut self) -> Result<(), Fault> {
++        let mut log = log.sequence::<ASCENDING>();
++        let layout = &self.layout;
++        let store = &self.store;
++        move |slot, value| {
++            layout.get(&store.cells, slot)?;
++
++            log.write(slot, value, Stamp::default(), || counts.scan())
++        }
++    }
++
++    fn commit(self) -> Result<(), Fault> {
++        self.commit_ordered::<false>()
++    }
++    fn commit_ordered<const ASCENDING: bool>(mut self) -> Result<(), Fault> {
+         if self.scratch.log.writes().is_empty() {
+             return Ok(());
+         }
+-        if let Err(fault) = self.prepare().and_then(|version| self.publish(version)) {
++        if let Err(fault) = self
++            .prepare::<ASCENDING>()
++            .and_then(|version| self.publish(version))
++        {
+             self.rollback();
+             return Err(self.store.failure::<H>(fault, &mut self.scratch.counts));
+         }
+--- a/crates/stm-backends/src/global.rs
++++ b/crates/stm-backends/src/global.rs
+@@ -231,18 +231,36 @@
+     for Tx<'_, N, R, W, H, L>
+ {
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+-        let cell = self.layout.get(&self.store.cells, slot)?;
+-        match self.scratch.log.read(slot)? {
+-            Read::Pending(value) => Ok(value),
+-            Read::Shared(observation) => {
+-                observation.record(atomic::candidate::<H>(slot, &cell), ())
++        self.read_sequence::<false>()(slot)
++    }
++    fn read_sequence<const ASCENDING: bool>(&mut self) -> impl FnMut(usize) -> Result<u32, Fault> {
++        let mut log = self.scratch.log.sequence::<ASCENDING>();
++        let layout = &self.layout;
++        let store = &self.store;
++        move |slot| {
++            let cell = layout.get(&store.cells, slot)?;
++            match log.read(slot, || {})? {
++                Read::Pending(value) => Ok(value),
++                Read::Shared(observation) => {
++                    observation.record(atomic::candidate::<H>(slot, &cell), ())
++                }
+             }
+         }
+     }
+
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+-        self.layout.get(&self.store.cells, slot)?;
+-        self.scratch.log.write(slot, value, ())
++        self.write_sequence::<false>()(slot, value)
++    }
++    fn write_sequence<const ASCENDING: bool>(
++        &mut self,
++    ) -> impl FnMut(usize, u32) -> Result<(), Fault> {
++        let mut log = self.scratch.log.sequence::<ASCENDING>();
++        let layout = &self.layout;
++        let store = &self.store;
++        move |slot, value| {
++            layout.get(&store.cells, slot)?;
++            log.write(slot, value, (), || {})
++        }
+     }
+
+     fn commit(mut self) -> Result<(), Fault> {
+--- a/crates/stm-backends/src/multiverse.rs
++++ b/crates/stm-backends/src/multiverse.rs
+@@ -411,7 +411,7 @@
+ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
+     Tx<'_, N, R, W, H, D, L>
+ {
+-    fn publish(&mut self) -> Result<(), Fault> {
++    fn publish<const ASCENDING: bool>(&mut self) -> Result<(), Fault> {
+         let Scratch { log, counts, .. } = &mut *self.scratch;
+         if log.writes().is_empty() {
+             return Ok(());
+@@ -422,7 +422,7 @@
+             return Err(Fault::VersionExhausted);
+         }
+         {
+-            let plans = log.sorted_write_metadata();
++            let plans = log.write_metadata::<ASCENDING>();
+             counts.cas();
+             version::cas::<H>(&self.store.seq, self.start, self.start + 1)
+                 .map_err(|_| Fault::Conflict(ConflictReason::WriteLock))?;
+@@ -477,58 +477,89 @@
+     Attempt for Tx<'_, N, R, W, H, D, L>
+ {
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+-        let cell = self.layout.get(&self.store.cells, slot)?;
++        self.read_sequence::<false>()(slot)
++    }
++    fn read_sequence<const ASCENDING: bool>(&mut self) -> impl FnMut(usize) -> Result<u32, Fault> {
+         let Scratch {
+             log,
+             counts,
+             versioned_next,
+         } = &mut *self.scratch;
+-        let observation = match log.read_with_scan(slot, || counts.scan())? {
+-            Read::Pending(value) => return Ok(value),
+-            Read::Shared(observation) => observation,
+-        };
+-        counts.validation();
+-        let mut seq = self.start;
+-        let word = if self.registration.is_some() {
+-            seq = version::load::<H>(&self.store.seq);
+-            if seq & 1 != 0 {
+-                None
++        let mut log = log.sequence::<ASCENDING>();
++        let layout = &self.layout;
++        let registration = &mut self.registration;
++        let start = self.start;
++        let store = &self.store;
++        move |slot| {
++            let cell = layout.get(&store.cells, slot)?;
++
++            let observation = match log.read(slot, || counts.scan())? {
++                Read::Pending(value) => return Ok(value),
++                Read::Shared(observation) => observation,
++            };
++            counts.validation();
++            let mut seq = start;
++            let word = if registration.is_some() {
++                seq = version::load::<H>(&store.seq);
++                if seq & 1 != 0 {
++                    None
++                } else {
++                    cell.version_at::<H>(start, counts)
++                }
+             } else {
+-                cell.version_at::<H>(self.start, counts)
+-            }
+-        } else {
+-            Some(&cell.value)
+-        };
+-        // Even a historical lookup can race with publication. A failed
+-        // writer restores the same sequence only if no cell was changed.
+-        let result = word
+-            .and_then(|word| {
+-                let value = atomic::candidate::<H>(slot, word);
+-                (version::load::<H>(&self.store.seq) == seq).then_some(value)
+-            })
+-            .ok_or(Fault::Conflict(ConflictReason::Read))
+-            .and_then(|value| observation.record(value, ()));
+-        *versioned_next = matches!(result, Err(Fault::Conflict(_)));
+-        result
++                Some(&cell.value)
++            };
++            // Even a historical lookup can race with publication. A failed
++            // writer restores the same sequence only if no cell was changed.
++            let result = word
++                .and_then(|word| {
++                    let value = atomic::candidate::<H>(slot, word);
++                    (version::load::<H>(&store.seq) == seq).then_some(value)
++                })
++                .ok_or(Fault::Conflict(ConflictReason::Read))
++                .and_then(|value| observation.record(value, ()));
++            *versioned_next = matches!(result, Err(Fault::Conflict(_)));
++            result
++        }
+     }
+
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+-        self.layout.get(&self.store.cells, slot)?;
+-        let Scratch { log, counts, .. } = &mut *self.scratch;
+-        log.write_with_scan(slot, value, Save::default(), || counts.scan())?;
+-        if self.registration.is_some() {
+-            self.unregister();
+-            self.scratch.counts.validation();
+-            if version::load::<H>(&self.store.seq) != self.start {
+-                self.scratch.versioned_next = true;
+-                return Err(Fault::Conflict(ConflictReason::Validation));
+-            }
+-        }
+-        Ok(())
+-    }
+-
+-    fn commit(mut self) -> Result<(), Fault> {
+-        let result = self.publish();
++        self.write_sequence::<false>()(slot, value)
++    }
++    fn write_sequence<const ASCENDING: bool>(
++        &mut self,
++    ) -> impl FnMut(usize, u32) -> Result<(), Fault> {
++        let Scratch {
++            log,
++            counts,
++            versioned_next,
++        } = &mut *self.scratch;
++        let mut log = log.sequence::<ASCENDING>();
++        let layout = &self.layout;
++        let registration = &mut self.registration;
++        let start = self.start;
++        let store = &self.store;
++        move |slot, value| {
++            layout.get(&store.cells, slot)?;
++
++            log.write(slot, value, Save::default(), || counts.scan())?;
++            if let Some(entry) = registration.take() {
++                version::store::<H>(entry, 0);
++                counts.validation();
++                if version::load::<H>(&store.seq) != start {
++                    *versioned_next = true;
++                    return Err(Fault::Conflict(ConflictReason::Validation));
++                }
++            }
++            Ok(())
++        }
++    }
++
++    fn commit(self) -> Result<(), Fault> {
++        self.commit_ordered::<false>()
++    }
++    fn commit_ordered<const ASCENDING: bool>(mut self) -> Result<(), Fault> {
++        let result = self.publish::<ASCENDING>();
+         self.scratch.versioned_next = matches!(result, Err(Fault::Conflict(_)));
+         self.cleanup();
+         result
+--- a/crates/stm-backends/src/norec.rs
++++ b/crates/stm-backends/src/norec.rs
+@@ -289,31 +289,50 @@
+     Attempt for Tx<'_, N, R, W, H, D, L>
+ {
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+-        let cell = self.layout.get(&self.store.cells, slot)?;
++        self.read_sequence::<false>()(slot)
++    }
++    fn read_sequence<const ASCENDING: bool>(&mut self) -> impl FnMut(usize) -> Result<u32, Fault> {
+         let Scratch { log, counts } = &mut *self.scratch;
+-        match log.read_with_scan(slot, || counts.scan())? {
+-            Read::Pending(value) => Ok(value),
+-            Read::Shared(observation) => {
+-                let mut value = atomic::candidate::<H>(slot, norec_value(&cell));
+-                if version::load::<H>(&self.store.seq) != self.snapshot {
+-                    self.snapshot =
+-                        self.store
+-                            .revalidate::<H>(&self.layout, observation.reads(), counts)?;
+-                    // The first candidate may predate the new snapshot.
+-                    value = atomic::candidate::<H>(slot, norec_value(&cell));
+-                    if version::load::<H>(&self.store.seq) != self.snapshot {
+-                        return Err(Fault::Conflict(ConflictReason::Read));
++        let mut log = log.sequence::<ASCENDING>();
++        let layout = &self.layout;
++        let snapshot = &mut self.snapshot;
++        let store = &self.store;
++        move |slot| {
++            let cell = layout.get(&store.cells, slot)?;
++
++            match log.read(slot, || counts.scan())? {
++                Read::Pending(value) => Ok(value),
++                Read::Shared(observation) => {
++                    let mut value = atomic::candidate::<H>(slot, norec_value(&cell));
++                    if version::load::<H>(&store.seq) != *snapshot {
++                        *snapshot = store.revalidate::<H>(layout, observation.reads(), counts)?;
++                        // The first candidate may predate the new snapshot.
++                        value = atomic::candidate::<H>(slot, norec_value(&cell));
++                        if version::load::<H>(&store.seq) != *snapshot {
++                            return Err(Fault::Conflict(ConflictReason::Read));
++                        }
+                     }
++                    observation.record(value, ())
+                 }
+-                observation.record(value, ())
+             }
+         }
+     }
+
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+-        self.layout.get(&self.store.cells, slot)?;
++        self.write_sequence::<false>()(slot, value)
++    }
++    fn write_sequence<const ASCENDING: bool>(
++        &mut self,
++    ) -> impl FnMut(usize, u32) -> Result<(), Fault> {
+         let Scratch { log, counts } = &mut *self.scratch;
+-        log.write_with_scan(slot, value, (), || counts.scan())
++        let mut log = log.sequence::<ASCENDING>();
++        let layout = &self.layout;
++        let store = &self.store;
++        move |slot, value| {
++            layout.get(&store.cells, slot)?;
++
++            log.write(slot, value, (), || counts.scan())
++        }
+     }
+
+     fn commit(self) -> Result<(), Fault> {
+--- a/crates/stm-backends/src/tl2/tests.rs
++++ b/crates/stm-backends/src/tl2/tests.rs
+@@ -233,7 +233,7 @@
+     assert_eq!(tx.read(1), Ok(old[1]));
+     tx.write(0, new[0]).unwrap();
+     tx.write(1, new[1]).unwrap();
+-    tx.commit_with_limit(limit).unwrap();
++    tx.commit_with_limit::<false>(limit).unwrap();
+     state(store, scratch, 1, new, [2; 2]);
+     let diagnostics = Tl2WithCounters::take_counters(scratch).unwrap();
+     assert_eq!(diagnostics.cas_attempts, Some(3));
+@@ -250,7 +250,7 @@
+             store.clock.store(limit - 1, SeqCst);
+             let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+             tx.write(0, 11 + cycle).unwrap();
+-            tx.commit_with_limit(limit).unwrap();
++            tx.commit_with_limit::<false>(limit).unwrap();
+             let values = [11 + cycle, 20 + cycle];
+             let locks = [limit << 1, Version::from(cycle) << 1];
+             state(&store, &scratch, limit, values, locks);
+@@ -261,7 +261,7 @@
+             let result = if limit == MAX_VERSION {
+                 tx.commit()
+             } else {
+-                tx.commit_with_limit(limit)
++                tx.commit_with_limit::<false>(limit)
+             };
+             assert_eq!(result, Err(Fault::VersionExhausted));
+             state(&store, &scratch, limit, values, locks);
+@@ -272,7 +272,7 @@
+
+             let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+             assert_eq!(tx.read(0), Ok(values[0]));
+-            tx.commit_with_limit(limit).unwrap();
++            tx.commit_with_limit::<false>(limit).unwrap();
+             state(&store, &scratch, limit, values, locks);
+             assert_eq!(
+                 Tl2WithCounters::take_counters(&mut scratch),
+@@ -303,7 +303,7 @@
+         update(&store, 1, 21).unwrap();
+         tx.write(0, 99).unwrap();
+         assert_eq!(
+-            tx.commit_with_limit(limit),
++            tx.commit_with_limit::<false>(limit),
+             Err(Fault::Conflict(Validation))
+         );
+         let locks = [0, (limit - 1) << 1];
+@@ -311,12 +311,15 @@
+
+         let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+         tx.write(1, 99).unwrap();
+-        assert_eq!(tx.commit_with_limit(limit), Err(Fault::VersionExhausted));
++        assert_eq!(
++            tx.commit_with_limit::<false>(limit),
++            Err(Fault::VersionExhausted)
++        );
+         state(&store, &scratch, limit, [10, 21], locks);
+
+         let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+         assert_eq!(tx.read(1), Ok(21));
+-        tx.commit_with_limit(limit).unwrap();
++        tx.commit_with_limit::<false>(limit).unwrap();
+         state(&store, &scratch, limit, [10, 21], locks);
+
+         Tl2WithCounters::rebase(&mut store).unwrap();
+@@ -499,7 +502,7 @@
+     }
+     let mut tx = Tl2::begin(&store, &mut scratch).unwrap();
+     tx.write(1, 99).unwrap();
+-    tx.prepare(MAX_VERSION).unwrap();
++    tx.prepare::<false>(MAX_VERSION).unwrap();
+     drop(tx);
+     state(&store, &scratch, 1, [10, 20], [0, 0]);
+     let mut tx = Tl2::begin(&store, &mut scratch).unwrap();
+--- a/crates/stm-backends/src/tl2.rs
++++ b/crates/stm-backends/src/tl2.rs
+@@ -290,9 +290,9 @@
+ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
+     Tx<'_, N, R, W, H, D, L>
+ {
+-    fn prepare(&mut self, limit: Version) -> Result<Version, Fault> {
++    fn prepare<const ASCENDING: bool>(&mut self, limit: Version) -> Result<Version, Fault> {
+         let Scratch { log, counts } = &mut *self.scratch;
+-        for (slot, saved) in log.sorted_write_metadata() {
++        for (slot, saved) in log.write_metadata::<ASCENDING>() {
+             let lock = &self.layout.get(&self.store.cells, slot)?.lock;
+             let old = version::load::<H>(lock);
+             if old & LOCKED != 0 {
+@@ -341,13 +341,13 @@
+         Ok(wv << 1)
+     }
+
+-    fn commit_with_limit(mut self, limit: Version) -> Result<(), Fault> {
++    fn commit_with_limit<const ASCENDING: bool>(mut self, limit: Version) -> Result<(), Fault> {
+         if self.scratch.log.writes().is_empty() {
+             self.scratch.log.reset();
+             return Ok(());
+         }
+         if let Err(fault) = self
+-            .prepare(limit)
++            .prepare::<ASCENDING>(limit)
+             .and_then(|version| self.publish(version))
+         {
+             self.rollback();
+@@ -379,33 +379,57 @@
+     Attempt for Tx<'_, N, R, W, H, D, L>
+ {
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+-        let cell = self.layout.get(&self.store.cells, slot)?;
++        self.read_sequence::<false>()(slot)
++    }
++    fn read_sequence<const ASCENDING: bool>(&mut self) -> impl FnMut(usize) -> Result<u32, Fault> {
+         let Scratch { log, counts } = &mut *self.scratch;
+-        match log.read_with_scan(slot, || counts.scan())? {
+-            Read::Pending(value) => Ok(value),
+-            Read::Shared(observation) => {
+-                let before = version::load::<H>(&cell.lock);
+-                let value = atomic::candidate::<H>(slot, &cell.value);
+-                let after = version::load::<H>(&cell.lock);
+-                if before != after || before & LOCKED != 0 || (before >> 1) > self.rv {
+-                    return Err(Fault::Conflict(ConflictReason::Read));
++        let mut log = log.sequence::<ASCENDING>();
++        let layout = &self.layout;
++        let rv = self.rv;
++        let store = &self.store;
++        move |slot| {
++            let cell = layout.get(&store.cells, slot)?;
++
++            match log.read(slot, || counts.scan())? {
++                Read::Pending(value) => Ok(value),
++                Read::Shared(observation) => {
++                    let before = version::load::<H>(&cell.lock);
++                    let value = atomic::candidate::<H>(slot, &cell.value);
++                    let after = version::load::<H>(&cell.lock);
++                    if before != after || before & LOCKED != 0 || (before >> 1) > rv {
++                        return Err(Fault::Conflict(ConflictReason::Read));
++                    }
++                    observation.record(value, before)
+                 }
+-                observation.record(value, before)
+             }
+         }
+     }
+
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+-        self.layout.get(&self.store.cells, slot)?;
++        self.write_sequence::<false>()(slot, value)
++    }
++    fn write_sequence<const ASCENDING: bool>(
++        &mut self,
++    ) -> impl FnMut(usize, u32) -> Result<(), Fault> {
+         let Scratch { log, counts } = &mut *self.scratch;
+-        log.write_with_scan(slot, value, 0, || counts.scan())
++        let mut log = log.sequence::<ASCENDING>();
++        let layout = &self.layout;
++        let store = &self.store;
++        move |slot, value| {
++            layout.get(&store.cells, slot)?;
++
++            log.write(slot, value, 0, || counts.scan())
++        }
+     }
+
+     fn commit(self) -> Result<(), Fault> {
++        self.commit_ordered::<false>()
++    }
++    fn commit_ordered<const ASCENDING: bool>(self) -> Result<(), Fault> {
+         let limit = MAX_VERSION;
+         #[cfg(any(test, feature = "test-hooks"))]
+         let limit = version::limit::<H>(limit);
+-        self.commit_with_limit(limit)
++        self.commit_with_limit::<ASCENDING>(limit)
+     }
+
+     fn abort(mut self) {
+--- a/crates/stm-backends/src/two_plsf/segmented_tests.rs
++++ b/crates/stm-backends/src/two_plsf/segmented_tests.rs
+@@ -44,7 +44,7 @@
+     for slot in [4, 1, 0] {
+         upgrade.write(slot, 99).unwrap();
+     }
+-    assert_eq!(upgrade.prepare(), Err(Fault::Conflict(WriteLock)));
++    assert_eq!(upgrade.prepare::<false>(), Err(Fault::Conflict(WriteLock)));
+     let mut ranks = [0; SLOTS];
+     ranks[1] = 1;
+     let locked = [[10, 0, 2], [20, 0, 2], [30, 2, 0], [40, 0, 0], [50, 3, 0]];
+@@ -122,7 +122,7 @@
+         for slot in [4, 1, 0] {
+             attempt.write(slot, 99).unwrap();
+         }
+-        assert_eq!(attempt.prepare(), Err(Fault::Conflict(WriteLock)));
++        assert_eq!(attempt.prepare::<false>(), Err(Fault::Conflict(WriteLock)));
+         assert_eq!(store.announced[1].load(SeqCst), rank);
+         attempt.abort();
+         if rank == last {
+@@ -198,7 +198,7 @@
+     store.clock.store(STRIDE + 1, SeqCst);
+     let mut younger = Test::begin_with_segments(&store, &mut b, Table(&cells)).unwrap();
+     younger.write(1, 99).unwrap();
+-    assert_eq!(younger.prepare(), Err(Fault::Conflict(WriteLock)));
++    assert_eq!(younger.prepare::<false>(), Err(Fault::Conflict(WriteLock)));
+     assert_eq!(older.worker.priority, 1);
+     assert_eq!(younger.worker.priority, STRIDE + 1);
+     assert_eq!(store.announced[0].load(SeqCst), 1);
+--- a/crates/stm-backends/src/two_plsf/tests.rs
++++ b/crates/stm-backends/src/two_plsf/tests.rs
+@@ -111,7 +111,7 @@
+     assert_eq!(tx.read(1), Ok(20));
+     tx.write(1, 99).unwrap();
+     tx.write(0, 98).unwrap();
+-    assert_eq!(tx.prepare(), Err(Fault::Conflict(WriteLock)));
++    assert_eq!(tx.prepare::<false>(), Err(Fault::Conflict(WriteLock)));
+     assert_eq!(store.cells[0].writer.load(SeqCst), 2);
+     assert_eq!(store.cells[1].writer.load(SeqCst), 0);
+     assert_eq!(store.cells[1].readers.load(SeqCst), 3);
+@@ -137,7 +137,7 @@
+     let mut b = TwoPlsfWithCounters::scratch::<1, 2>();
+     let mut holder = TwoPlsf::begin(&store, &mut a).unwrap();
+     holder.write(1, 55).unwrap();
+-    holder.prepare().unwrap();
++    holder.prepare::<false>().unwrap();
+     let mut tx = TwoPlsfWithCounters::begin(&store, &mut b).unwrap();
+     tx.write(0, 99).unwrap();
+     tx.write(1, 98).unwrap();
+@@ -179,7 +179,7 @@
+         state(&store, Version::MAX, 1, [(10, 0, 0), (20, 1, 0)]);
+     }
+     holder.write(1, 22).unwrap();
+-    holder.prepare().unwrap();
++    holder.prepare::<false>().unwrap();
+     let mut tx = TwoPlsf::begin(&store, &mut b).unwrap();
+     assert_eq!(tx.read(1), Err(Fault::VersionExhausted));
+     tx.abort();
+@@ -254,7 +254,7 @@
+     let mut other = TwoPlsf::scratch::<0, 1>();
+     let mut holder = TwoPlsf::begin(&STORE, &mut other).unwrap();
+     holder.write(0, 99).unwrap();
+-    holder.prepare().unwrap();
++    holder.prepare::<false>().unwrap();
+     let mut tx = Bounded::<PriorityRace, Counts>::begin(&STORE, &mut cx).unwrap();
+     assert_eq!(tx.read(0), Err(Fault::Conflict(Read)));
+     tx.abort();
+@@ -461,7 +461,7 @@
+     assert_eq!(older.read(1), Ok(x + 10));
+     older.write(1, 99).unwrap();
+     older.write(0, 98).unwrap();
+-    assert_eq!(older.prepare(), Err(Fault::Conflict(WriteLock)));
++    assert_eq!(older.prepare::<false>(), Err(Fault::Conflict(WriteLock)));
+     assert_eq!(older.worker.priority, 1);
+     assert_eq!(store.announced[1].load(SeqCst), 1);
+     assert_eq!(store.cells[0].writer.load(SeqCst), 2);
+@@ -473,7 +473,7 @@
+     let mut other = Bounded::<H, Counts>::scratch::<0, 1>();
+     let mut younger = Bounded::<H, Counts>::begin(store, &mut other).unwrap();
+     younger.write(0, 97).unwrap();
+-    assert_eq!(younger.prepare(), Err(Fault::Conflict(WriteLock)));
++    assert_eq!(younger.prepare::<false>(), Err(Fault::Conflict(WriteLock)));
+     assert_eq!(younger.worker.priority, 2);
+     assert_eq!(store.announced[2].load(SeqCst), 2);
+     younger.abort();
+@@ -514,7 +514,7 @@
+             assert_eq!(tx.read(1), Ok(x + 10));
+             tx.write(1, 99).unwrap();
+             tx.write(0, 98).unwrap();
+-            assert_eq!(tx.prepare(), Err(Fault::Conflict(WriteLock)));
++            assert_eq!(tx.prepare::<false>(), Err(Fault::Conflict(WriteLock)));
+             assert_eq!(tx.worker.priority, limit - 1);
+             assert_eq!(store.announced[1].load(SeqCst), limit - 1);
+             tx.abort();
+@@ -530,7 +530,7 @@
+             assert!(cx.log.reads().is_empty() && cx.log.writes().is_empty());
+
+             holder.write(1, 55).unwrap();
+-            holder.prepare().unwrap();
++            holder.prepare::<false>().unwrap();
+             let mut tx = Bounded::<H, Counts>::begin(&store, &mut cx).unwrap();
+             assert_eq!(tx.read(1), Err(Fault::VersionExhausted));
+             tx.abort();
+--- a/crates/stm-backends/src/two_plsf.rs
++++ b/crates/stm-backends/src/two_plsf.rs
+@@ -456,13 +456,13 @@
+         self.scratch.log.reset();
+     }
+
+-    fn prepare(&mut self) -> Result<(), Fault>
++    fn prepare<const ASCENDING: bool>(&mut self) -> Result<(), Fault>
+     where
+         D: Diagnostics,
+     {
+         let Scratch { log, counts } = &mut *self.scratch;
+         let store = self.worker.store;
+-        for (slot, _) in log.sorted_write_metadata() {
++        for (slot, _) in log.write_metadata::<ASCENDING>() {
+             if L::SEGMENTED {
+                 let cell = self.layout.get(&store.cells, slot)?;
+                 self.worker.write_lock(&cell, counts)?;
+@@ -515,30 +515,53 @@
+     Attempt for Tx<'_, N, R, W, H, D, L>
+ {
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+-        let cell = self.layout.get(&self.worker.store.cells, slot)?;
++        self.read_sequence::<false>()(slot)
++    }
++    fn read_sequence<const ASCENDING: bool>(&mut self) -> impl FnMut(usize) -> Result<u32, Fault> {
+         let Scratch { log, counts } = &mut *self.scratch;
+-        match log.read_with_scan(slot, || counts.scan())? {
+-            Read::Pending(value) => Ok(value),
+-            Read::Shared(observation) => {
+-                let fresh = self.worker.read_lock(&cell, counts)?;
+-                let value = atomic::candidate::<H>(slot, &cell.value);
+-                let result = observation.record(value, ());
+-                if fresh && result.is_err() {
+-                    atomic::clear_bit::<H>(&cell.readers, self.worker.bit);
++        let mut log = log.sequence::<ASCENDING>();
++        let layout = &self.layout;
++        let worker = &mut self.worker;
++        move |slot| {
++            let cell = layout.get(&worker.store.cells, slot)?;
++
++            match log.read(slot, || counts.scan())? {
++                Read::Pending(value) => Ok(value),
++                Read::Shared(observation) => {
++                    let fresh = worker.read_lock(&cell, counts)?;
++                    let value = atomic::candidate::<H>(slot, &cell.value);
++                    let result = observation.record(value, ());
++                    if fresh && result.is_err() {
++                        atomic::clear_bit::<H>(&cell.readers, worker.bit);
++                    }
++                    result
+                 }
+-                result
+             }
+         }
+     }
+
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+-        self.layout.get(&self.worker.store.cells, slot)?;
++        self.write_sequence::<false>()(slot, value)
++    }
++    fn write_sequence<const ASCENDING: bool>(
++        &mut self,
++    ) -> impl FnMut(usize, u32) -> Result<(), Fault> {
+         let Scratch { log, counts } = &mut *self.scratch;
+-        log.write_with_scan(slot, value, (), || counts.scan())
+-    }
+-
+-    fn commit(mut self) -> Result<(), Fault> {
+-        if let Err(error) = self.prepare() {
++        let mut log = log.sequence::<ASCENDING>();
++        let layout = &self.layout;
++        let worker = &mut self.worker;
++        move |slot, value| {
++            layout.get(&worker.store.cells, slot)?;
++
++            log.write(slot, value, (), || counts.scan())
++        }
++    }
++
++    fn commit(self) -> Result<(), Fault> {
++        self.commit_ordered::<false>()
++    }
++    fn commit_ordered<const ASCENDING: bool>(mut self) -> Result<(), Fault> {
++        if let Err(error) = self.prepare::<ASCENDING>() {
+             self.release();
+             return Err(error);
+         }
+--- a/crates/stm-bench/src/diagnostic.rs
++++ b/crates/stm-bench/src/diagnostic.rs
+@@ -205,7 +205,10 @@
+         let [_, read, write_lock, clock, validation] = c.conflicts;
+         // A complete body visits distinct slots, reading before writing.
+         // Aborted bodies can touch a shorter prefix of the reads.
+-        let lookups = (c.commits + c.commit_failures)
++        // This generator specializes the complete, read-only sum8 path.
++        // The read8 arguments can still alias and retain linear lookup.
++        let lookups = u64::from(kind != Kind::Sum8)
++            * (c.commits + c.commit_failures)
+             * (reads * (reads - 1) + writes * writes.saturating_sub(1))
+             / 2;
+         let mut scan_floor = lookups;
+@@ -553,35 +556,59 @@
+
+ impl<T: Attempt> Attempt for Tx<'_, T> {
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+-        self.counts.read_calls += 1;
+-        let result = self.inner.read(slot);
+-        let read = self.counts.read_slots as usize;
+-        if let Err(fault) = result {
+-            self.fault = Some(fault);
+-        } else if !self.writes[..self.counts.write_slots as usize].contains(&slot)
+-            && !self.reads[..read].contains(&slot)
+-        {
+-            self.reads[read] = slot;
+-            self.counts.read_slots += 1;
+-        }
+-        result
++        self.read_sequence::<false>()(slot)
++    }
++    fn read_sequence<const ASCENDING: bool>(&mut self) -> impl FnMut(usize) -> Result<u32, Fault> {
++        let mut access = self.inner.read_sequence::<ASCENDING>();
++        let counts = &mut self.counts;
++        let last_fault = &mut self.fault;
++        let reads = &mut self.reads;
++        let writes = &mut self.writes;
++        move |slot| {
++            counts.read_calls += 1;
++            let result = access(slot);
++            let read = counts.read_slots as usize;
++            if let Err(fault) = result {
++                *last_fault = Some(fault);
++            } else if !writes[..counts.write_slots as usize].contains(&slot)
++                && !reads[..read].contains(&slot)
++            {
++                reads[read] = slot;
++                counts.read_slots += 1;
++            }
++            result
++        }
+     }
+
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+-        self.counts.write_calls += 1;
+-        let result = self.inner.write(slot, value);
+-        let written = self.counts.write_slots as usize;
+-        if let Err(fault) = result {
+-            self.fault = Some(fault);
+-        } else if !self.writes[..written].contains(&slot) {
+-            self.writes[written] = slot;
+-            self.counts.write_slots += 1;
+-        }
+-        result
+-    }
+-
+-    fn commit(mut self) -> Result<(), Fault> {
+-        let result = self.inner.commit();
++        self.write_sequence::<false>()(slot, value)
++    }
++    fn write_sequence<const ASCENDING: bool>(
++        &mut self,
++    ) -> impl FnMut(usize, u32) -> Result<(), Fault> {
++        let mut access = self.inner.write_sequence::<ASCENDING>();
++        let counts = &mut self.counts;
++        let last_fault = &mut self.fault;
++        let writes = &mut self.writes;
++        move |slot, value| {
++            counts.write_calls += 1;
++            let result = access(slot, value);
++            let written = counts.write_slots as usize;
++            if let Err(fault) = result {
++                *last_fault = Some(fault);
++            } else if !writes[..written].contains(&slot) {
++                writes[written] = slot;
++                counts.write_slots += 1;
++            }
++            result
++        }
++    }
++
++    fn commit(self) -> Result<(), Fault> {
++        self.commit_ordered::<false>()
++    }
++    fn commit_ordered<const ASCENDING: bool>(mut self) -> Result<(), Fault> {
++        let result = self.inner.commit_ordered::<ASCENDING>();
+         self.counts.lock_hold_ns = interval(self.acquired);
+         self.counts.commits = u64::from(result.is_ok());
+         self.counts.commit_failures = u64::from(result.is_err());
+--- a/crates/stm-bench/src/metadata.rs
++++ b/crates/stm-bench/src/metadata.rs
+@@ -32,7 +32,7 @@
+     fn inspect() -> Result<Self> {
+         let generator_revision = env!("GENERATOR_REVISION").to_owned();
+         let generator_settings = String::from(
+-            "stm_module! AOT; verified forward TIR; inline helpers; unrolled loops; static and metered budgets; checked u32 arithmetic; linear logs; no external backoff",
++            "stm_module! AOT; verified forward TIR; inline helpers; unrolled loops; static and metered budgets; checked u32 arithmetic; linear logs with checked ascending array sequences; no external backoff",
+         );
+         let generator_id = hash(&(&generator_revision, &generator_settings))?;
+         #[cfg(target_os = "linux")]
+--- a/crates/stm-compiler/src/generate.rs
++++ b/crates/stm-compiler/src/generate.rs
+@@ -553,6 +553,11 @@
+     let constants = bounds(program);
+     let result = rust_type(program, program.result_type());
+     let body = body(program);
++    let commit = if array_pattern(program).is_some_and(|p| !p.reads && p.unique && p.ascending) {
++        quote!(Attempt::commit_ordered::<true>(tx))
++    } else {
++        quote!(Attempt::commit(tx))
++    };
+     quote! {
+         #bound_type { #constants }
+         impl<B: Backend, const N: primitive::usize> Call<'_, B, { N } #specialization> {
+@@ -574,7 +579,7 @@
+                     let outcome = match #begin {
+                         Err(fault) => Err(fault),
+                         Ok(mut tx) => match self.body::<{ METERED }>(&mut tx, &mut state) {
+-                            Ok(value) => Attempt::commit(tx).map(|()| value),
++                            Ok(value) => #commit.map(|()| value),
+                             Err(fault) => {
+                                 Attempt::abort(tx);
+                                 Err(fault)
+@@ -649,7 +654,63 @@
+     }
+ }
+
+-fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> TokenStream {
++#[derive(Debug, PartialEq, Eq)]
++struct ArrayPattern {
++    reads: bool,
++    unique: bool,
++    ascending: bool,
++}
++
++// Only straight-line programs accessing one array in one direction qualify.
++// Equal arguments may alias and different array bases may overlap. Track the
++// offsets in access order, independently of the order of slot resolution.
++fn array_pattern(program: &VerifiedProgram) -> Option<ArrayPattern> {
++    let reads = match (program.effects().reads, program.effects().writes) {
++        (0, 0) => return None,
++        (_, 0) => true,
++        (0, _) => false,
++        _ => return None,
++    };
++    let mut array = None;
++    let mut slots = vec![None; program.outer_registers().len()];
++    let mut offsets = Vec::new();
++    for &op in program.instructions() {
++        match op {
++            Instruction::Let(dst, Expression::Resolve(arg, Value::Constant(i))) => {
++                let Argument::Array(len) = program.arguments()[arg] else {
++                    return None;
++                };
++                if i >= len || *array.get_or_insert(arg) != arg {
++                    return None;
++                }
++                slots[dst] = Some(i);
++            }
++            Instruction::Let(_, Expression::ReadAt(slot)) if reads => offsets.push(slots[slot]?),
++            Instruction::WriteAt(slot, _) if !reads => offsets.push(slots[slot]?),
++            Instruction::Let(_, Expression::Copy(_) | Expression::CheckedAdd(..))
++            | Instruction::Return(_) => {}
++            _ => return None,
++        }
++    }
++    if offsets.len() < 2 {
++        return None;
++    }
++    let ascending = offsets.windows(2).all(|pair| pair[0] < pair[1]);
++    offsets.sort_unstable();
++    let unique = offsets.windows(2).all(|pair| pair[0] != pair[1]);
++    Some(ArrayPattern {
++        reads,
++        unique,
++        ascending,
++    })
++}
++
++fn expression(
++    program: &VerifiedProgram,
++    expr: Expression,
++    ty: &TokenStream,
++    ascending: bool,
++) -> TokenStream {
+     let value = |v| value(program, v);
+     let checked = |a, b, op: TokenStream| {
+         let (a, b) = (value(a), value(b));
+@@ -718,6 +779,11 @@
+                 unreachable!()
+             };
+             let arg = argument(i);
++            if ascending && let Value::Constant(offset) = index {
++                // The checked array handle covers its complete range, and
++                // array_pattern proved offset < len on every resolution.
++                return quote!(self.#arg.wrapping_add(#offset as primitive::usize));
++            }
+             let index = value(index);
+             quote!({
+                 let index = #index;
+@@ -740,6 +806,8 @@
+                     if code>#len {return Err(Fault::OutOfBounds);}
+                     code
+                 })
++            } else if ascending {
++                quote!(_access(#reg)?)
+             } else {
+                 quote!(Attempt::read(_tx,#reg)?)
+             }
+@@ -851,6 +919,8 @@
+ // Verification guarantees properly nested forward branches. Build one Rust
+ // block per branch, including when several branches share a join point.
+ fn body(program: &VerifiedProgram) -> TokenStream {
++    let pattern = array_pattern(program).filter(|p| p.unique && p.ascending);
++    let ascending = pattern.is_some();
+     let value = |v| value(program, v);
+     enum Block {
+         Branch(TokenStream),
+@@ -863,7 +933,11 @@
+     }
+     let mut blocks = Vec::new();
+     let mut labels: Vec<syn::Lifetime> = Vec::new();
+-    let mut code = TokenStream::new();
++    let mut code = match pattern {
++        Some(p) if p.reads => quote!(let mut _access = Attempt::read_sequence::<true>(_tx);),
++        Some(_) => quote!(let mut _access = Attempt::write_sequence::<true>(_tx);),
++        None => TokenStream::new(),
++    };
+     for pc in 0..=program.instructions().len() {
+         while matches!(blocks.last(), Some((end, _, _)) if *end == pc) {
+             let (_, condition, mut parent): (_, _, TokenStream) = blocks.pop().unwrap();
+@@ -979,7 +1053,7 @@
+             Instruction::Let(dst, expr) => {
+                 let reg = register(dst);
+                 let ty = rust_type(program, program.registers()[dst]);
+-                let expr = expression(program, expr, &ty);
++                let expr = expression(program, expr, &ty, ascending);
+                 code.extend(quote!(let #reg: #ty = #expr;));
+             }
+             Instruction::Free(..) => unreachable!("verified pool expansion"),
+@@ -988,7 +1062,11 @@
+             }
+             Instruction::WriteAt(r, v) => {
+                 let (reg, v) = (register(r), value(v));
+-                code.extend(quote!(Attempt::write(_tx,#reg,#v)?;));
++                if ascending {
++                    code.extend(quote!(_access(#reg,#v)?;));
++                } else {
++                    code.extend(quote!(Attempt::write(_tx,#reg,#v)?;));
++                }
+             }
+             Instruction::Write(i, v) => {
+                 let (arg, v) = (argument(i), value(v));
+@@ -1129,3 +1207,84 @@
+
+ mod pool;
+ mod segmented;
++
++#[cfg(test)]
++mod ordered_tests {
++    use super::*;
++
++    #[test]
++    fn only_unique_ascending_arrays_get_sequences() {
++        let module = crate::compile(quote! {
++            pub mod arrays {
++                pub transaction sum8(a: Array<8>) -> u32 {
++                    let mut total = 0;
++                    for i in 0..8 { total = total + read(a[i]); }
++                    total
++                }
++                pub transaction fill8(a: Array<8>, base: u32) -> u32 {
++                    for i in 0..8 { write(a[i], base + i); }
++                    8
++                }
++                pub transaction reverse(a: Array<2>) -> u32 {
++                    write(a[1], 5);
++                    write(a[0], 4);
++                    0
++                }
++                pub transaction duplicate(a: Array<2>) -> u32 {
++                    write(a[0], 1);
++                    write(a[0], 2);
++                    0
++                }
++                pub transaction reread(a: Array<2>) -> u32 {
++                    let mut total = 0;
++                    for i in 0..2 { total = total + read(a[0]); }
++                    total
++                }
++                pub transaction descending(a: Array<2>) -> u32 { read(a[1]) + read(a[0]) }
++                pub transaction dynamic(a: Array<2>, i: u32) -> u32 { read(a[0]) + read(a[i]) }
++                pub transaction overlap(a: Array<2>, b: Array<2>) -> u32 { read(a[0]) + read(b[1]) }
++                pub transaction branch(a: Array<2>, k: u32) -> u32 {
++                    if k == 0 { return read(a[0]); }
++                    read(a[0]) + read(a[1])
++                }
++                pub transaction mixed(a: Array<2>) -> u32 {
++                    write(a[0], 4);
++                    read(a[0]) + read(a[1])
++                }
++                pub transaction read8(a: Var, b: Var, c: Var, d: Var, e: Var, f: Var, g: Var, h: Var) -> u32 {
++                    read(a) + read(b) + read(c) + read(d) + read(e) + read(f) + read(g) + read(h)
++                }
++            }
++        }).unwrap();
++        for tx in &module.transactions {
++            let p = &tx.program;
++            let name = tx.name.to_string();
++            let facts = array_pattern(p).map(|a| (a.reads, a.unique, a.ascending));
++            let expected = match name.as_str() {
++                "sum8" => {
++                    assert_eq!(p.program_hash(), 0x3136_f178_39b2_89eb);
++                    Some((true, true, true))
++                }
++                "fill8" => {
++                    assert_eq!(p.program_hash(), 0x0a5b_a290_a30c_a9c5);
++                    Some((false, true, true))
++                }
++                "reverse" => Some((false, true, false)),
++                "duplicate" => Some((false, false, false)),
++                "reread" => Some((true, false, false)),
++                "descending" => Some((true, true, false)),
++                _ => None,
++            };
++            assert_eq!(facts, expected, "{name}");
++            assert_eq!(
++                body(p).to_string().matches("_access").count(),
++                if name == "sum8" || name == "fill8" {
++                    9
++                } else {
++                    0
++                },
++                "{name}"
++            );
++        }
++    }
++}
+--- a/crates/stm-conformance/tests/differential/aot.rs
++++ b/crates/stm-conformance/tests/differential/aot.rs
+@@ -99,26 +99,44 @@
+
+ impl<const N: usize, const R: usize, const W: usize> Attempt for Tx<'_, N, R, W> {
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+-        let result = injection().and_then(|response| {
+-            let cell = self.store.cells.get(slot).ok_or(Fault::OutOfBounds)?;
+-            match self.log.read(slot)? {
+-                Read::Pending(value) => Ok(value),
+-                Read::Shared(shared) => {
+-                    shared.record(response.unwrap_or_else(|| cell.load(SeqCst)), ())
++        self.read_sequence::<false>()(slot)
++    }
++    fn read_sequence<const ASCENDING: bool>(&mut self) -> impl FnMut(usize) -> Result<u32, Fault> {
++        let mut log = self.log.sequence::<ASCENDING>();
++        let store = &self.store;
++        move |slot| {
++            let result = injection().and_then(|response| {
++                let cell = store.cells.get(slot).ok_or(Fault::OutOfBounds)?;
++                match log.read(slot, || {})? {
++                    Read::Pending(value) => Ok(value),
++                    Read::Shared(shared) => {
++                        shared.record(response.unwrap_or_else(|| cell.load(SeqCst)), ())
++                    }
+                 }
+-            }
+-        });
+-        record(Event::Read(slot, result));
+-        result
+-    }
++            });
++            record(Event::Read(slot, result));
++            result
++        }
++    }
++
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+-        let result = injection().and_then(|_| {
+-            self.store.cells.get(slot).ok_or(Fault::OutOfBounds)?;
+-            self.log.write(slot, value, ())
+-        });
+-        record(Event::Write(slot, value, result));
+-        result
+-    }
++        self.write_sequence::<false>()(slot, value)
++    }
++    fn write_sequence<const ASCENDING: bool>(
++        &mut self,
++    ) -> impl FnMut(usize, u32) -> Result<(), Fault> {
++        let mut log = self.log.sequence::<ASCENDING>();
++        let store = &self.store;
++        move |slot, value| {
++            let result = injection().and_then(|_| {
++                store.cells.get(slot).ok_or(Fault::OutOfBounds)?;
++                log.write(slot, value, (), || {})
++            });
++            record(Event::Write(slot, value, result));
++            result
++        }
++    }
++
+     fn abort(self) {
+         self.finish(Event::Abort(None));
+     }
+--- a/crates/stm-conformance/tests/loops.rs
++++ b/crates/stm-conformance/tests/loops.rs
+@@ -135,3 +135,212 @@
+     cases::<Tl2>()?;
+     cases::<Norec>()
+ }
++
++#[path = "support/backends.rs"]
++mod backends;
++
++#[test]
++fn sequences_cannot_override_the_read_contract() {
++    use stm::{Attempt, Fault};
++    fn check<B: Backend>() {
++        let initial = [11, 12, 13, 14];
++        let db = B::init(initial);
++        let mut scratch = B::scratch::<2, 1>();
++        let mut tx = B::begin(&db, &mut scratch).unwrap();
++        assert_eq!(tx.read(2), Ok(13));
++        assert_eq!(tx.read(0), Ok(11));
++        assert_eq!(tx.read_sequence::<true>()(2), Ok(13));
++        assert_eq!(tx.read_sequence::<true>()(3), Err(Fault::ReadFull));
++        tx.abort();
++        let mut tx = B::begin(&db, &mut scratch).unwrap();
++        tx.write(3, 55).unwrap();
++        assert_eq!(tx.read_sequence::<true>()(3), Ok(55));
++        assert_eq!(tx.read_sequence::<true>()(0), Ok(11));
++        assert_eq!(tx.read_sequence::<true>()(1), Ok(12));
++        assert_eq!(tx.read_sequence::<true>()(4), Err(Fault::OutOfBounds));
++        tx.abort();
++        let mut tx = B::begin(&db, &mut scratch).unwrap();
++        assert_eq!(tx.read_sequence::<true>()(0), Ok(11));
++        assert_eq!(tx.read_sequence::<true>()(1), Ok(12));
++        tx.commit().unwrap();
++        assert_eq!(B::into_values(db), initial);
++    }
++    backends::for_backends!(B => check::<B>());
++}
++
++#[test]
++fn ascending_read_budget_precedes_capacity_and_arithmetic() -> Result<(), Error> {
++    fn check<B: Backend>() -> Result<(), Error> {
++        let initial = [1, 2, 3, 4, 5, 6, 7, u32::MAX];
++        let db = Stm::<B, 8>::new(initial);
++        let policy = Policy::max_attempts(2)?;
++        let mut empty = Context::<B, 0, 0>::new();
++        let mut small = Context::<B, 7, 0>::new();
++        let mut full = Context::<B, 8, 0>::new();
++        for budget in [2, 3, 23, 24, 25, 26, 27] {
++            let p = policy.with_instruction_budget(budget);
++            let bind = || sum8::bind(&db, db.array(0).unwrap()).unwrap();
++            assert_eq!(
++                bind().run(&mut empty, p),
++                once(Err(if budget < 3 {
++                    Error::Budget
++                } else {
++                    Error::ReadFull
++                }))
++            );
++            assert_eq!(
++                bind().run(&mut small, p),
++                once(Err(if budget < 24 {
++                    Error::Budget
++                } else {
++                    Error::ReadFull
++                }))
++            );
++            assert_eq!(
++                bind().run(&mut full, p),
++                once(Err(if budget < 25 {
++                    Error::Budget
++                } else {
++                    Error::Arithmetic
++                }))
++            );
++        }
++        let next = find8::bind(&db, db.array(0)?, 2)?;
++        assert_eq!(next.run(&mut small, policy), once(Ok(1)));
++        assert_eq!(db.into_values(), initial);
++        Ok(())
++    }
++    backends::for_backends!(B => check::<B>()?);
++    Ok(())
++}
++
++#[test]
++fn only_ascending_reads_skip_scans_on_both_budget_paths() -> Result<(), Error> {
++    fn check<B: Backend>() -> Result<(), Error> {
++        let db = Stm::<B, 8>::new([1; 8]);
++        let mut cx = Context::<B, 8, 4>::new();
++        let policy = Policy::max_attempts(1)?;
++        for budget in [sum8::K - 1, sum8::K] {
++            let call = sum8::bind(&db, db.array(0)?)?;
++            let result = if budget < sum8::K {
++                Err(Error::Budget)
++            } else {
++                Ok(8)
++            };
++            assert_eq!(
++                call.run(&mut cx, policy.with_instruction_budget(budget)),
++                once(result)
++            );
++            assert_eq!(cx.take_counters().unwrap().scanned_entries, Some(0));
++        }
++        let call = find8::bind(&db, db.array(0)?, 2)?;
++        assert_eq!(call.run(&mut cx, policy), once(Ok(8)));
++        assert_eq!(cx.take_counters().unwrap().scanned_entries, Some(28));
++        Ok(())
++    }
++    check::<stm_backends::Tl2WithCounters>()?;
++    check::<stm_backends::NorecWithCounters>()
++}
++
++#[test]
++fn ordering_mistakes_use_regular_semantics() {
++    use stm::{Attempt, Fault};
++    fn check<B: Backend>() {
++        let initial = [10, 20, 30, 40];
++        let store = B::init(initial);
++        let mut scratch = B::scratch::<2, 2>();
++        let mut tx = B::begin(&store, &mut scratch).unwrap();
++        {
++            let mut read = tx.read_sequence::<true>();
++            assert_eq!(read(2), Ok(30));
++            assert_eq!(read(0), Ok(10));
++            assert_eq!(read(2), Ok(30));
++            assert_eq!(read(1), Err(Fault::ReadFull));
++        }
++        tx.abort();
++
++        let mut tx = B::begin(&store, &mut scratch).unwrap();
++        {
++            let mut write = tx.write_sequence::<true>();
++            write(2, 300).unwrap();
++            write(0, 100).unwrap();
++            write(2, 301).unwrap();
++            assert_eq!(write(1, 200), Err(Fault::WriteFull));
++        }
++        tx.abort();
++
++        let mut tx = B::begin(&store, &mut scratch).unwrap();
++        assert_eq!(tx.read(0), Ok(10));
++        assert_eq!(tx.read(2), Ok(30));
++        tx.write(2, 302).unwrap();
++        {
++            let mut write = tx.write_sequence::<true>();
++            write(0, 101).unwrap();
++            write(2, 303).unwrap();
++        }
++        assert_eq!(tx.read_sequence::<true>()(2), Ok(303));
++        tx.commit_ordered::<true>().unwrap();
++        assert_eq!(B::into_values(store), [101, 20, 303, 40]);
++    }
++    backends::for_backends!(B => check::<B>());
++}
++
++#[test]
++fn ascending_writes_keep_budget_and_capacity_failures() -> Result<(), Error> {
++    fn check<B: Backend>() -> Result<(), Error> {
++        rollback::<B, 0>(0, 2, Error::Budget)?;
++        rollback::<B, 0>(0, 3, Error::WriteFull)?;
++        rollback::<B, 7>(0, 23, Error::Budget)?;
++        rollback::<B, 7>(0, 24, Error::WriteFull)?;
++        rollback::<B, 7>(u32::MAX - 6, 23, Error::Arithmetic)?;
++        rollback::<B, 8>(0, 24, Error::Budget)?;
++        let db = Stm::<B, 10>::new([0; 10]);
++        let mut cx = Context::<B, 0, 8>::new();
++        let policy = Policy::max_attempts(2)?;
++        assert_eq!(
++            fill8::bind(&db, db.array(2)?, 10)?.run(&mut cx, policy),
++            once(Ok(8))
++        );
++        assert_eq!(db.into_values(), [0, 0, 10, 11, 12, 13, 14, 15, 16, 17]);
++        Ok(())
++    }
++    backends::for_backends!(B => check::<B>()?);
++    Ok(())
++}
++
++#[test]
++fn incorrect_sequence_cannot_skip_checks_or_revalidation() {
++    use stm::{
++        ConflictReason, Fault,
++        spi::{Log, Read},
++    };
++    let mut log = Log::<2, 2>::new();
++    {
++        let mut seq = log.sequence::<true>();
++        for slot in [1, 0] {
++            let Read::Shared(read) = seq.read(slot, || {}).unwrap() else {
++                panic!()
++            };
++            read.record(20, ()).unwrap();
++        }
++        let Read::Shared(repeated) = seq.read(1, || {}).unwrap() else {
++            panic!()
++        };
++        assert_eq!(
++            repeated.record(21, ()),
++            Err(Fault::Conflict(ConflictReason::Read))
++        );
++    }
++    log.reset();
++    {
++        let mut seq = log.sequence::<true>();
++        seq.write(2, 5, (), || {}).unwrap();
++        seq.write(0, 6, (), || {}).unwrap();
++        assert!(matches!(seq.read(2, || {}).unwrap(), Read::Pending(5)));
++    }
++    assert!(
++        log.write_metadata::<true>()
++            .map(|(slot, _)| slot)
++            .eq([0, 2])
++    );
++}
+--- a/crates/stm-conformance/tests/opacity/observe.rs
++++ b/crates/stm-conformance/tests/opacity/observe.rs
+@@ -140,22 +140,39 @@
+
+ impl<T: Attempt> Attempt for Tx<T> {
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+-        emit(Event::Read(slot));
+-        let result = self.0.read(slot);
+-        emit(Event::ReadOut(result));
+-        result
++        self.read_sequence::<false>()(slot)
++    }
++    fn read_sequence<const ASCENDING: bool>(&mut self) -> impl FnMut(usize) -> Result<u32, Fault> {
++        let mut access = self.0.read_sequence::<ASCENDING>();
++        move |slot| {
++            emit(Event::Read(slot));
++            let result = access(slot);
++            emit(Event::ReadOut(result));
++            result
++        }
+     }
+
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+-        emit(Event::Write(slot, value));
+-        let result = self.0.write(slot, value);
+-        emit(Event::Wrote(result));
+-        result
++        self.write_sequence::<false>()(slot, value)
++    }
++    fn write_sequence<const ASCENDING: bool>(
++        &mut self,
++    ) -> impl FnMut(usize, u32) -> Result<(), Fault> {
++        let mut access = self.0.write_sequence::<ASCENDING>();
++        move |slot, value| {
++            emit(Event::Write(slot, value));
++            let result = access(slot, value);
++            emit(Event::Wrote(result));
++            result
++        }
+     }
+
+     fn commit(self) -> Result<(), Fault> {
++        self.commit_ordered::<false>()
++    }
++    fn commit_ordered<const ASCENDING: bool>(self) -> Result<(), Fault> {
+         emit(Event::Commit);
+-        let result = self.0.commit();
++        let result = self.0.commit_ordered::<ASCENDING>();
+         emit(Event::Committed(result));
+         result
+     }
+--- a/crates/stm-spi/src/lib.rs
++++ b/crates/stm-spi/src/lib.rs
+@@ -8,7 +8,7 @@
+
+ mod log;
+ mod segmented;
+-pub use log::{Entry, Log, Read, SharedRead};
++pub use log::{Entry, Log, Read, Sequence, SharedRead};
+ pub use segmented::{BeginError, SegmentGuard, SegmentedBackend, SegmentedRebase, SegmentedStore};
+
+ /// The stage at which an attempt encountered contention.
+@@ -201,6 +201,25 @@
+     /// [`Fault::OutOfBounds`] for any slot outside the store without panicking.
+     fn read(&mut self, slot: usize) -> Result<u32, Fault>;
+
++    /// A group of reads with exactly the semantics of individual calls.
++    /// Ascending order is a suggestion. Check all assumptions before
++    /// bypassing a lookup, including any entries present on entry.
++    fn read_sequence<const ASCENDING: bool>(&mut self) -> impl FnMut(usize) -> Result<u32, Fault> {
++        |slot| self.read(slot)
++    }
++
++    /// Like read_sequence, but for writes. No promise about later accesses.
++    fn write_sequence<const ASCENDING: bool>(
++        &mut self,
++    ) -> impl FnMut(usize, u32) -> Result<(), Fault> {
++        |slot, value| self.write(slot, value)
++    }
++
++    /// Equivalent to commit even if the write set is out of order.
++    fn commit_ordered<const ASCENDING: bool>(self) -> Result<(), Fault> {
++        self.commit()
++    }
++
+     /// Buffers a write, replacing any earlier write to this slot while
+     /// retaining the obligation to validate any earlier shared read.
+     /// Return [`Fault::WriteFull`] for a new slot beyond capacity and
+--- a/crates/stm-spi/src/log.rs
++++ b/crates/stm-spi/src/log.rs
+@@ -59,8 +59,17 @@
+     /// backend can save lock versions without invalidating slot uniqueness.
+     /// The order persists in [`Self::writes`] until another write or reset.
+     pub fn sorted_write_metadata(&mut self) -> impl Iterator<Item = (usize, &mut WM)> {
++        self.write_metadata::<false>()
++    }
++
++    /// Sort unless a full check at commit confirms ascending order.
++    pub fn write_metadata<const ASCENDING: bool>(
++        &mut self,
++    ) -> impl Iterator<Item = (usize, &mut WM)> {
+         let entries = &mut self.writes[..self.write_len];
+-        entries.sort_unstable_by_key(|e| e.slot);
++        if !ASCENDING || !entries.is_sorted_by_key(|e| e.slot) {
++            entries.sort_unstable_by_key(|e| e.slot);
++        }
+         entries.iter_mut().map(|e| (e.slot, &mut e.metadata))
+     }
+
+@@ -93,6 +102,10 @@
+                 e.slot == slot
+             })
+             .map(|e| e.value);
++        self.observation(slot, original)
++    }
++
++    fn observation(&mut self, slot: usize, original: Option<u32>) -> Result<Read<'_, RM>, Fault> {
+         if original.is_none() && self.read_len == R {
+             return Err(Fault::ReadFull);
+         }
+@@ -131,6 +144,10 @@
+             *previous = entry;
+             return Ok(());
+         }
++        self.append(entry)
++    }
++
++    fn append(&mut self, entry: Entry<WM>) -> Result<(), Fault> {
+         let next = self
+             .writes
+             .get_mut(self.write_len)
+@@ -139,4 +156,58 @@
+         self.write_len += 1;
+         Ok(())
++    }
++
++    /// Borrow both prefixes exclusively. A populated log always takes
++    /// the ordinary path, including when the last entry is not the maximum.
++    #[inline]
++    pub fn sequence<const ASCENDING: bool>(&mut self) -> Sequence<'_, R, W, RM, WM, ASCENDING> {
++        Sequence {
++            ordered: ASCENDING && self.read_len == 0 && self.write_len == 0,
++            log: self,
++        }
++    }
++}
++
++/// The only mutable access to the log for the duration of this sequence.
++/// Once order breaks, no operation in this sequence can skip a lookup.
++pub struct Sequence<'a, const R: usize, const W: usize, RM, WM, const ASCENDING: bool> {
++    log: &'a mut Log<R, W, RM, WM>,
++    ordered: bool,
++}
++
++impl<const R: usize, const W: usize, RM: Copy + Default, WM: Copy + Default, const ASCENDING: bool>
++    Sequence<'_, R, W, RM, WM, ASCENDING>
++{
++    #[inline]
++    pub fn read(&mut self, slot: usize, scan: impl FnMut()) -> Result<Read<'_, RM>, Fault> {
++        if ASCENDING
++            && self.ordered
++            && self.log.write_len == 0
++            && self.log.reads().last().is_none_or(|prev| prev.slot < slot)
++        {
++            return self.log.observation(slot, None);
++        }
++        self.ordered = false;
++        self.log.read_with_scan(slot, scan)
++    }
++
++    #[inline]
++    pub fn write(
++        &mut self,
++        slot: usize,
++        value: u32,
++        metadata: WM,
++        scan: impl FnMut(),
++    ) -> Result<(), Fault> {
++        if ASCENDING && self.ordered && self.log.writes().last().is_none_or(|prev| prev.slot < slot)
++        {
++            return self.log.append(Entry {
++                slot,
++                value,
++                metadata,
++            });
++        }
++        self.ordered = false;
++        self.log.write_with_scan(slot, value, metadata, scan)
+     }
+ }
