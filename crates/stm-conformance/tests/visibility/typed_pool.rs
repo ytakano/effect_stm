@@ -13,6 +13,9 @@ pub mod core {{}}
         pub struct Reading {{ id: u32, value: u32 }}
         pub struct Twin {{ id: u32, value: u32 }}
         pub enum Status {{ Busy }}
+        pub transaction status(p: Pool<4,Status>) -> Status {{
+            read(p[read(p.root)])
+        }}
         pub transaction load(p: Pool<4,Reading>) -> Reading {{
             read(p[read(p.root)])
         }}
@@ -44,6 +47,8 @@ fn main() {{}}"#
     let call = m::load::bind(&db,h)?;
     let _: ::renamed::Report<m::Reading> = call.run(
         &mut m::Context::<B,4,0>::new(),::renamed::Policy::max_attempts(1)?);
+    let statuses = m::Stm::<B,11>::with_typed_pool::<4,m::Status,::renamed::FreeList>(0)?;
+    let _ = m::status::bind(&statuses, statuses.pool_for_worker(0)?)?;
     let old = m::Stm::<B,19>::with_pool::<4,::renamed::FreeList>(0)?;
     type Legacy = ::renamed::Pool<4,::renamed::FreeList>;
     let _: m::TPool<'_,B,19,4,Legacy> = m::Stm::pool_for_worker(&old,0)?;"#,
@@ -52,7 +57,6 @@ fn main() {{}}"#
     for (case, ty) in [
         ("foreign_pool_record", "n::Reading"),
         ("unsealed_pool_record", "Fake"),
-        ("enum_pool_record", "m::Status"),
         ("scalar_pool_record", "::core::primitive::u32"),
     ] {
         let body =
@@ -62,6 +66,7 @@ fn main() {{}}"#
     for (case, shape) in [
         ("typed_pool_length", "3,m::Reading,::renamed::FreeList"),
         ("typed_pool_record", "4,m::Twin,::renamed::FreeList"),
+        ("typed_pool_enum", "4,m::Status,::renamed::FreeList"),
         ("typed_pool_policy", "4,m::Reading,::renamed::Bitmap"),
         (
             "typed_pool_workers",

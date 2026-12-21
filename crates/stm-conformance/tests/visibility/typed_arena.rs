@@ -10,6 +10,9 @@ pub mod core {}
         pub struct Reading { id: u32, value: u32 }
         pub struct Twin { id: u32, value: u32 }
         pub enum Tag { Stop }
+        pub transaction tag(a: Arena<2, Tag>) -> Tag {
+            read(a[node(a, 0)])
+        }
         pub transaction get(a: Arena<2, Reading>) -> Reading {
             read(a[node(a, 0)])
         }
@@ -49,6 +52,8 @@ fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> 
     let call = m::get::bind(&db, nodes)?;
     let _: ::renamed::Report<m::Reading> = call.run(
         &mut m::Context::<B,2,0>::new(), ::renamed::Policy::max_attempts(1)?);
+    let tags = m::Stm::<B,3>::with_typed_arena::<2,m::Tag>(0)?;
+    let _ = m::tag::bind(&tags, tags.typed_arena()?)?;
     let other = n::Stm::<B,3>::with_typed_arena::<1,n::NodeValue>(0)?;
     let _ = n::get::bind(&other, other.typed_arena()?)?;"#,
         ),
@@ -58,7 +63,6 @@ fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> 
     for (case, ty) in [
         ("custom_node", "Fake"),
         ("foreign_node", "n::Reading"),
-        ("enum_node", "m::Tag"),
         ("raw_node", "::core::primitive::u32"),
     ] {
         let body = format!("let _ = m::Stm::<B,7>::with_typed_arena::<2,{ty}>(0)?;");
@@ -67,6 +71,7 @@ fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> 
     for (case, shape) in [
         ("different_len", "1,m::Reading"),
         ("different_type", "2,m::Twin"),
+        ("different_enum", "2,m::Tag"),
     ] {
         let body = format!(
             "let other = m::Stm::<B,7>::with_typed_arena::<{shape}>(0)?;
