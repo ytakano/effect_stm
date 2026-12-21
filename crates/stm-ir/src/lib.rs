@@ -100,6 +100,35 @@ impl Argument {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Only totally ordered values are eligible as tree keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Comparison {
+    None,
+    Equality,
+    Partial,
+    Total,
+}
+
+impl Comparison {
+    pub fn allows(self, op: CompareOp) -> bool {
+        match self {
+            Self::None => false,
+            Self::Equality => matches!(op, CompareOp::Eq | CompareOp::Ne),
+            Self::Partial | Self::Total => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
     U8,
     I8,
@@ -240,7 +269,10 @@ pub enum Expression {
     BitXor(Value, Value),
     BitOr(Value, Value),
     Not(Value),
+    Compare(CompareOp, Value, Value),
+    /// Legacy spelling of Compare(Lt, ..).
     Less(Value, Value),
+    /// Legacy spelling of Compare(Eq, ..).
     Equal(Value, Value),
 }
 
@@ -507,7 +539,7 @@ impl Program {
     }
 
     fn verify_body(
-        self,
+        mut self,
         policy: PoolPolicy,
         result: Type,
         values: Values,
@@ -656,7 +688,8 @@ impl Program {
         let mut frames: Vec<(usize, u64, Type)> = Vec::new();
         // Forward edges make instruction order a topological order. Every instruction
         // must be reachable, so accumulating effects here gives the union over paths.
-        for (pc, &instruction) in self.instructions.iter().enumerate() {
+        for (pc, entry) in self.instructions.iter_mut().enumerate() {
+            let instruction = *entry;
             let at = |reason| VerificationError {
                 pc: Some(pc),
                 reason,
@@ -966,6 +999,15 @@ impl Program {
                     if dst != registers.len() {
                         return Err(at(Error::InvalidRegister));
                     }
+                    let mut compare = |op, a, b| {
+                        let t = ty(a)?;
+                        if !values.definitions.comparison(t).allows(op) {
+                            return Err(at(Error::TypeMismatch));
+                        }
+                        expect(b, t)?;
+                        *entry = Instruction::Let(dst, Expression::Compare(op, a, b));
+                        Ok(Type::Bool)
+                    };
                     let result = match expr {
                         Expression::Null(i) | Expression::Node(i, _) => {
                             region(i)?;
@@ -1088,14 +1130,9 @@ impl Program {
                             argument(b, Argument::Var(Type::U32))?;
                             Type::Bool
                         }
-                        Expression::Equal(a, b) => {
-                            let t = ty(a)?;
-                            if !t.is_scalar() {
-                                return Err(at(Error::TypeMismatch));
-                            }
-                            expect(b, t)?;
-                            Type::Bool
-                        }
+                        Expression::Equal(a, b) => compare(CompareOp::Eq, a, b)?,
+                        Expression::Less(a, b) => compare(CompareOp::Lt, a, b)?,
+                        Expression::Compare(op, a, b) => compare(op, a, b)?,
                         Expression::CheckedNeg(v) => match ty(v)? {
                             t if t.is_signed() => t,
                             _ => return Err(at(Error::TypeMismatch)),
@@ -1115,8 +1152,7 @@ impl Program {
                         | Expression::CheckedShr(a, b)
                         | Expression::BitAnd(a, b)
                         | Expression::BitXor(a, b)
-                        | Expression::BitOr(a, b)
-                        | Expression::Less(a, b) => {
+                        | Expression::BitOr(a, b) => {
                             let t = ty(a)?;
                             if !t.is_integer() {
                                 return Err(at(Error::TypeMismatch));
@@ -1126,11 +1162,7 @@ impl Program {
                                 Expression::CheckedShl(..) | Expression::CheckedShr(..)
                             );
                             expect(b, if shift { Type::U32 } else { t })?;
-                            if matches!(expr, Expression::Less(..)) {
-                                Type::Bool
-                            } else {
-                                t
-                            }
+                            t
                         }
                     };
                     if let Type::NodeSlot(i, _) | Type::RefSlot(i) = result

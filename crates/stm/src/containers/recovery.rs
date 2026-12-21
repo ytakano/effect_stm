@@ -75,7 +75,7 @@ pub fn sequence<T: Codec>(
 
 /// Descend once, then follow the leaf links in key order.
 #[doc(hidden)]
-pub fn entries<K: Codec, V: Codec>(
+pub fn entries<K: Codec + Ord, V: Codec>(
     image: &impl Image,
     layout: Layout,
     base: usize,

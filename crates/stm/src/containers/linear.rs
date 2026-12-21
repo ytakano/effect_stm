@@ -495,7 +495,10 @@ impl<T: Codec, const MAX: u32> List<T, MAX> {
         tx: &mut Tx<'_, impl Attempt, M>,
         value: T,
         limit: u32,
-    ) -> Result<bool> {
+    ) -> Result<bool>
+    where
+        T: PartialEq,
+    {
         let len = self.len(tx)?;
         let mut id = self.0.endpoint(tx, Front)?;
         for _ in 0..len.min(limit) {

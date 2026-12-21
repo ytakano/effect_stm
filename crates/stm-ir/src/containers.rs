@@ -1,7 +1,7 @@
 //! Layout, operation signatures and resource accounting for store-bound TIR.
 //! A field is identified by its declaration index. No instruction accepts a
 //! raw offset or a runtime field handle.
-use crate::{Definitions, MAX_CELLS, Type, Value};
+use crate::{CompareOp, Comparison, Definitions, MAX_CELLS, Type, Value};
 mod shared;
 mod verify;
 pub use shared::{Shared, SharedLayout};
@@ -25,6 +25,14 @@ pub fn scalar_words(t: Type) -> u32 {
 }
 
 impl Ty {
+    pub fn comparison(self, defs: &Definitions) -> Comparison {
+        match self {
+            Self::Value(t) => defs.comparison(t),
+            Self::SymbolId | Self::FixedStr(1..=124) => Comparison::Total,
+            Self::Unit | Self::FixedStr(_) => Comparison::None,
+        }
+    }
+
     pub fn words(self, defs: &Definitions) -> Option<u32> {
         let width = |s: &crate::StructDef| s.fields.iter().map(|f| scalar_words(f.1)).sum::<u32>();
         match self {
@@ -299,7 +307,11 @@ impl Store {
                     }
                     (At | Remove, [WORD]) => t,
                     (Insert, [WORD, u]) if *u == t => Unit,
-                    (Contains, [u]) if *u == t => BOOL,
+                    (Contains, [u])
+                        if *u == t && t.comparison(&self.definitions).allows(CompareOp::Eq) =>
+                    {
+                        BOOL
+                    }
                     _ => return None,
                 }
             }
@@ -416,6 +428,20 @@ pub enum Binary {
     Gt,
     Le,
     Ge,
+}
+
+impl Binary {
+    pub fn compare_op(self) -> Option<CompareOp> {
+        Some(match self {
+            Self::Eq => CompareOp::Eq,
+            Self::Ne => CompareOp::Ne,
+            Self::Lt => CompareOp::Lt,
+            Self::Le => CompareOp::Le,
+            Self::Gt => CompareOp::Gt,
+            Self::Ge => CompareOp::Ge,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug)]

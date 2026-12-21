@@ -16,8 +16,8 @@ WM2 に続き、[コンテナ（I18）](transactional_containers.md)、[名前�
 [型付き Layout への移行（I27）](typed_layout.md)の[実装・検証結果](../docs/typed_layout_validation.md)を記録した。
 [共有状態 DSL（`pub shared`）の実装と利用ドキュメント整備](shared.md)（SH1〜SH7）を完了し、
 [検証結果と資源差](../docs/shared_validation.md)を記録した。
-[8・16ビット整数の S1〜S4](dsl_small_integers.md) を実装した。次は[比較規則](dsl_comparison.md)、
-[浮動小数点](dsl_floating_point.md)までを[機能ごとに別ブランチで実装する](#dsl-の値型拡張とマージ手順)。
+[8・16ビット整数の S1〜S4](dsl_small_integers.md) と[比較規則 C1〜C5](dsl_comparison.md)を実装した。
+次は[浮動小数点](dsl_floating_point.md)を[専用ブランチで実装する](#dsl-の値型拡張とマージ手順)。
 その後、M6-3b の手書き比較と M6-3c の資源計測、続いて D5a・WM3a に進む。
 基準と追加実験の本測定には同じリビジョンを使う。第7節の本測定条件は計画値である。
 
@@ -956,14 +956,15 @@ HX90 専用起動での本測定は後続工程で扱う。
 
 #### DSL の値型拡張とマージ手順
 
-[S1〜S4 の検証記録](../docs/small_integers_validation.md)を参照。次は C1 の比較能力の定義に進む。
+[S1〜S4 の検証記録](../docs/small_integers_validation.md)と[C1〜C5 の検証記録](../docs/comparison_validation.md)を参照。
+次は F1 の型・リテラル・TIR に進む。
 下表の各行を専用の別ブランチと1本の PR で進める。
 最初は最新のローカル `main` から分岐し、以後は前の行のマージをローカル `main` に反映してから、そこから次のブランチを作成する。
 
 | 完了 | 実装順と設計書 | 専用ブランチ | マージ条件と対象 Issue |
 |---|---|---|---|
 | [x] | 1. [S1〜S4　8・16ビット整数](dsl_small_integers.md) ／ SH7 | `feat/dsl-small-integers` | 4型の検査付き演算、変換、格納と失敗時の復元を検証。対応 Issue の指定なし |
-| [ ] | 2. [C1〜C5　全順序と等値比較](dsl_comparison.md) ／ S4 | `feat/30-dsl-comparison` | 8整数型を含む比較規則と B+木の整合を検証。[#30](https://github.com/ytakano/effect_stm/issues/30) を閉じる |
+| [x] | 2. [C1〜C5　全順序と等値比較](dsl_comparison.md) ／ S4 | `feat/30-dsl-comparison` | 8整数型を含む比較規則と B+木の整合を検証。[#30](https://github.com/ytakano/effect_stm/issues/30) を閉じる |
 | [ ] | 3. [F1〜F6　浮動小数点](dsl_floating_point.md) ／ C5 | `feat/29-dsl-floating-point` | 演算の再現性、複数語の観測、キー制限と実行環境を検証。[#29](https://github.com/ytakano/effect_stm/issues/29) を閉じる |
 
 各行で設計書の受入条件を満たし、以下の順で完了を確認する。設計書の作成だけでは実装を完了扱いにしない。

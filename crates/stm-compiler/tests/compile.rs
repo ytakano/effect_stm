@@ -44,7 +44,7 @@ fn positional_inputs_and_nested_operators_preserve_source_order() {
             Let(1, Read(0)),
             Let(2, CheckedAdd(Register(1), Scalar(1))),
             Let(3, CheckedSub(Register(2), Constant(1))),
-            Let(4, Less(Register(3), Scalar(1))),
+            Let(4, Compare(stm_ir::CompareOp::Lt, Register(3), Scalar(1))),
             If {
                 condition: Register(4),
                 end: 10
@@ -239,7 +239,7 @@ fn rejects_invisible_groups_and_respects_explicit_grouping() {
             Let(0, CheckedSub(Constant(5), Constant(4))),
             Let(1, CheckedSub(Constant(10), Register(0))),
             Let(2, CheckedAdd(Constant(8), Constant(2))),
-            Let(3, Less(Register(1), Register(2))),
+            Let(3, Compare(stm_ir::CompareOp::Lt, Register(1), Register(2))),
         ]
     );
     for body in ["10 - (5-4,0)", "10 - (5-4) 1", "10 - (5-4);"] {

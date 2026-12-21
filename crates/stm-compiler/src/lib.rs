@@ -12,9 +12,9 @@ pub use stm_ir::PoolPolicy;
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
 use stm_ir::{
-    Argument, ExpansionLimits, Expression, Instruction, Location, MAX_CELLS, MAX_INSTRUCTIONS,
-    MAX_REGISTERS, MAX_SCALARS, Program, Record, StructDef, Type, TypeDef, Value, Values,
-    VerifiedHelper, VerifiedProgram,
+    Argument, CompareOp, ExpansionLimits, Expression, Instruction, Location, MAX_CELLS,
+    MAX_INSTRUCTIONS, MAX_REGISTERS, MAX_SCALARS, Program, Record, StructDef, Type, TypeDef, Value,
+    Values, VerifiedHelper, VerifiedProgram,
 };
 use syn::{
     Error, Ident, Result, Token, braced, parenthesized,
@@ -1226,6 +1226,17 @@ impl Builder<'_> {
     }
 
     fn assign(&mut self, span: Span, expr: Expression) -> Result<Value> {
+        if let Expression::Compare(op, a, b) = expr {
+            let (lhs, rhs) = (self.value_type(a), self.value_type(b));
+            let defs = &self.values.definitions;
+            if lhs != rhs || !defs.comparison(lhs).allows(op) {
+                let describe = |ty| match ty {
+                    Type::Ref(i) => format!("Ref<{}>", self.names[i].0),
+                    _ => comparison_type(defs, ty),
+                };
+                return Err(comparison_error(span, op, describe(lhs), describe(rhs)));
+            }
+        }
         if let Expression::Not(v) = expr
             && matches!(self.value_type(v), Type::Struct(_) | Type::Enum(_))
         {
@@ -1295,18 +1306,7 @@ impl Builder<'_> {
             },
             Expression::IsNull(_) | Expression::SameRef(_, _) => Type::Bool,
             Expression::SameAt(..) | Expression::SameSlot(..) => Type::Bool,
-            Expression::Less(a, b) | Expression::Equal(a, b) => {
-                let ty = self.value_type(a);
-                let allowed = if matches!(expr, Expression::Equal(..)) {
-                    ty.is_scalar()
-                } else {
-                    ty.is_integer()
-                };
-                if !allowed || self.value_type(b) != ty {
-                    return Err(self.operand_mismatch(span));
-                }
-                Type::Bool
-            }
+            Expression::Less(..) | Expression::Equal(..) | Expression::Compare(..) => Type::Bool,
             Expression::Read(_) => Type::U32,
         });
         Ok(Value::Register(dst))
@@ -2177,6 +2177,26 @@ impl Builder<'_> {
     }
 }
 
+fn comparison_type(defs: &stm_ir::Definitions, ty: Type) -> String {
+    match ty {
+        Type::Struct(id) | Type::Enum(id) => defs[id].name().to_owned(),
+        t if t.is_scalar() => generate::scalar_ident(t).to_string(),
+        t => format!("{t:?}"),
+    }
+}
+
+fn comparison_error(span: Span, op: CompareOp, lhs: String, rhs: String) -> Error {
+    let symbol = match op {
+        CompareOp::Eq => "==",
+        CompareOp::Ne => "!=",
+        CompareOp::Lt => "<",
+        CompareOp::Le => "<=",
+        CompareOp::Gt => ">",
+        CompareOp::Ge => ">=",
+    };
+    Error::new(span, format!("cannot compare {lhs} {symbol} {rhs}"))
+}
+
 type Binary = fn(Value, Value) -> Expression;
 
 fn operator(input: ParseStream) -> Result<Option<(u8, Binary)>> {
@@ -2199,8 +2219,20 @@ fn operator(input: ParseStream) -> Result<Option<(u8, Binary)>> {
     parse_op!(&, 4, BitAnd);
     parse_op!(^, 3, BitXor);
     parse_op!(|, 2, BitOr);
-    parse_op!(<, 1, Less);
-    parse_op!(==, 1, Equal);
+    macro_rules! compare {
+        ($token:tt, $op:ident) => {
+            if input.peek(Token![$token]) {
+                input.parse::<Token![$token]>()?;
+                return Ok(Some((1, |a, b| Expression::Compare(CompareOp::$op, a, b))));
+            }
+        };
+    }
+    compare!(==, Eq);
+    compare!(!=, Ne);
+    compare!(<=, Le);
+    compare!(>=, Ge);
+    compare!(<, Lt);
+    compare!(>, Gt);
     Ok(None)
 }
 
@@ -2334,6 +2366,7 @@ fn substitute(
 
                 CheckedAdd(a, b) => CheckedAdd(val(a), val(b)),
                 CheckedSub(a, b) => CheckedSub(val(a), val(b)),
+                Compare(op, a, b) => Compare(op, val(a), val(b)),
                 Equal(a, b) => Equal(val(a), val(b)),
                 Less(a, b) => Less(val(a), val(b)),
             },

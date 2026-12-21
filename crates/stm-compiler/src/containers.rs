@@ -93,6 +93,10 @@ fn number(input: ParseStream) -> Result<u32> {
 }
 
 fn ty(input: ParseStream, defs: &Definitions) -> Result<Ty> {
+    checked_type(input, defs, None)
+}
+
+fn checked_type(input: ParseStream, defs: &Definitions, key_of: Option<&Ident>) -> Result<Ty> {
     let id = name(input)?;
     let text = id.to_string();
     let value = if let Some(s) = scalar_type(&text) {
@@ -113,9 +117,58 @@ fn ty(input: ParseStream, defs: &Definitions) -> Result<Ty> {
         return Err(Error::new(id.span(), "unknown container value type"));
     };
     if value.words(defs).is_none() {
-        return Err(Error::new(id.span(), "invalid container value width"));
+        let name = comparison_type(defs, value);
+        let message = match key_of {
+            Some(container) => format!("invalid width for {container} key {name}"),
+            None => format!("invalid container value width for {name}"),
+        };
+        return Err(Error::new(id.span(), message));
     }
     Ok(value)
+}
+
+fn comparison_type(defs: &Definitions, ty: Ty) -> String {
+    match ty {
+        Ty::Value(t) => crate::comparison_type(defs, t),
+        Ty::FixedStr(n) => format!("FixedStr<{n}>"),
+        Ty::SymbolId => "SymbolId".into(),
+        Ty::Unit => "()".into(),
+    }
+}
+
+fn element_type(input: ParseStream, defs: &Definitions, container: &Ident) -> Result<Ty> {
+    if !matches!(
+        container.to_string().as_str(),
+        "TreeMap" | "TreeSet" | "Map" | "Set"
+    ) {
+        return ty(input, defs);
+    }
+    let span = input.span();
+    let invalid =
+        |ty: String| Error::new(span, format!("{container} key {ty} requires a total order"));
+    if input.peek(syn::token::Paren) {
+        let inner;
+        parenthesized!(inner in input);
+        if inner.is_empty() {
+            return Err(invalid("()".into()));
+        }
+        return Err(Error::new(span, "expected a container value type"));
+    }
+    let probe = input.fork();
+    if name(&probe)? == "Ref" {
+        let ty = if probe.peek(Token![<]) {
+            probe.parse::<Token![<]>()?;
+            format!("Ref<{}>", name(&probe)?)
+        } else {
+            "Ref".into()
+        };
+        return Err(invalid(ty));
+    }
+    let key = checked_type(input, defs, Some(container))?;
+    if key.comparison(defs) != stm_ir::Comparison::Total {
+        return Err(invalid(comparison_type(defs, key)));
+    }
+    Ok(key)
 }
 
 fn parse_store(input: ParseStream, defs: Definitions) -> Result<(Store, HashMap<Ident, usize>)> {
@@ -165,7 +218,7 @@ fn parse_store(input: ParseStream, defs: Definitions) -> Result<(Store, HashMap<
                 }
                 indices.insert(field, usize::MAX);
             } else {
-                let first = ty(&fields, &defs)?;
+                let first = element_type(&fields, &defs, &id)?;
                 let size = || {
                     fields.parse::<Token![,]>()?;
                     number(&fields)
@@ -662,18 +715,29 @@ impl<'a> Builder<'a> {
         }
         loop {
             use Binary::*;
+            let operator_span = input.span();
             let Some((op, prec)) = control::operator(input, min)? else {
                 break;
             };
-            let rhs = self.value_expr(input, prec + 1, depth + 1)?;
+            let rhs = self.expr(input, prec + 1, depth + 1)?;
             let ty = self.types[r];
-            self.expect(rhs, if matches!(op, Shl | Shr) { WORD } else { ty }, span)?;
-            let output = if prec == 1 && ty != Ty::Unit {
+            let output = if let Some(cmp) = op.compare_op() {
+                let defs = self.store.definitions();
+                if ty != self.types[rhs] || !ty.comparison(defs).allows(cmp) {
+                    return Err(crate::comparison_error(
+                        operator_span,
+                        cmp,
+                        comparison_type(defs, ty),
+                        comparison_type(defs, self.types[rhs]),
+                    ));
+                }
                 BOOL
-            } else if matches!(ty,Ty::Value(t) if t.is_integer()) {
-                ty
             } else {
-                return Err(Error::new(span, "expected matching integer operands"));
+                self.expect(rhs, if matches!(op, Shl | Shr) { WORD } else { ty }, span)?;
+                if !matches!(ty,Ty::Value(t) if t.is_integer()) {
+                    return Err(Error::new(span, "expected matching integer operands"));
+                }
+                ty
             };
             r = self.push(Step::Binary(op, r, rhs), output, span)?;
         }

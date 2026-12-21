@@ -55,7 +55,14 @@ fn construct_in_source_order_and_select_one_forward_arm() {
         &p.instructions()[..3],
         &[
             Let(0, Expression::Read(1)),
-            Let(1, Expression::Equal(Value::Register(0), Value::Constant(1))),
+            Let(
+                1,
+                Expression::Compare(
+                    stm_ir::CompareOp::Eq,
+                    Value::Register(0),
+                    Value::Constant(1)
+                )
+            ),
             Let(2, Expression::Read(0)),
         ]
     );
@@ -258,7 +265,7 @@ fn reject_malformed_declarations_patterns_expressions_and_scope_escapes() {
         "let y=Choice::Data{n:node(a,0),flag:true}; 0",
         "let y=Choice::Missing; 0",
         "let y=!x; 0",
-        "let y=x==x; 0",
+        "let y=x==Twin::Stop; 0",
         "x.n",
         "x",
         "let mut y=x; for i in 0..1 {y=Twin::Stop;} 0",

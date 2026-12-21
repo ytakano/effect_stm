@@ -127,7 +127,28 @@ pub(super) fn literal(value: Value) -> TokenStream {
     }
 }
 
-pub(super) fn declaration(def: &stm_ir::TypeDef, runtime: &TokenStream) -> TokenStream {
+fn comparison_traits(rt: &TokenStream, capability: stm_ir::Comparison) -> TokenStream {
+    use stm_ir::Comparison;
+    let cmp = quote!(#rt::__core::cmp);
+    match capability {
+        Comparison::None => quote!(),
+        Comparison::Equality => quote!(#cmp::PartialEq),
+        Comparison::Partial => quote!(#cmp::PartialEq, #cmp::PartialOrd),
+        Comparison::Total => quote!(#cmp::PartialEq, #cmp::PartialOrd, #cmp::Eq, #cmp::Ord),
+    }
+}
+
+pub(super) fn declaration(
+    defs: &stm_ir::Definitions,
+    id: usize,
+    runtime: &TokenStream,
+) -> TokenStream {
+    let def = &defs[id];
+    let ty = match def {
+        stm_ir::TypeDef::Struct(_) => Type::Struct(id),
+        stm_ir::TypeDef::Enum(_) => Type::Enum(id),
+    };
+    let traits = comparison_traits(runtime, defs.comparison(ty));
     let name = Ident::new(def.name(), Span::call_site());
     let fields = |d: &stm_ir::StructDef, public: bool| {
         let visibility = public.then(|| quote!(pub));
@@ -154,7 +175,7 @@ pub(super) fn declaration(def: &stm_ir::TypeDef, runtime: &TokenStream) -> Token
     };
     quote! {
         #[derive(#runtime::__core::marker::Copy, #runtime::__core::clone::Clone,
-            #runtime::__core::fmt::Debug, #runtime::__core::cmp::PartialEq, #runtime::__core::cmp::Eq)]
+            #runtime::__core::fmt::Debug, #traits)]
         #declaration
     }
 }
@@ -227,6 +248,8 @@ fn emit(
                 use #runtime::__core::{convert::TryFrom, ops::ControlFlow, primitive, ptr, result::Result::{self, Ok, Err}};
                 #[allow(unused_imports)]
                 use super::#seal::EnumValue as _EnumValue;
+                #[allow(unused_imports)]
+                use #runtime::__core::cmp as __cmp;
                 #api
             }
         }
@@ -539,6 +562,25 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
     }
 }
 
+// Verified record operands are flat, with one entry per enum regardless of payload width.
+fn record_value(
+    program: &VerifiedProgram,
+    id: usize,
+    leaves: &mut impl Iterator<Item = Value>,
+) -> TokenStream {
+    let ty = rust_type(program, Type::Struct(id));
+    let def = program.values().definitions.structure(id).unwrap();
+    let fields = def.fields.iter().map(|(name, field)| {
+        let name = Ident::new(name, Span::call_site());
+        let operand = match field {
+            Type::Struct(child) => record_value(program, *child, leaves),
+            _ => value(program, leaves.next().unwrap()),
+        };
+        quote!(#name:#operand,)
+    });
+    quote!(#ty { #(#fields)* })
+}
+
 fn value(program: &VerifiedProgram, v: Value) -> TokenStream {
     match v {
         Value::Payload(start, field) => {
@@ -558,14 +600,7 @@ fn value(program: &VerifiedProgram, v: Value) -> TokenStream {
         }
         Value::Record(i) => {
             let record = &program.values().records[i];
-            let def = program.values().definitions.structure(record.id).unwrap();
-            let ty = rust_type(program, Type::Struct(record.id));
-            let fields = record.fields.iter().map(|&(j, v)| {
-                let name = Ident::new(&def.fields[j].0, Span::call_site());
-                let operand = value(program, v);
-                quote!(#name:#operand,)
-            });
-            quote!(#ty { #(#fields)* })
+            record_value(program, record.id, &mut record.fields.iter().map(|f| f.1))
         }
         Value::Scalar(i) => {
             let arg = argument(i);
@@ -584,6 +619,19 @@ fn location(loc: Location) -> TokenStream {
         }
         Location::Slot(r) => TokenTree::Ident(register(r)).into(),
     }
+}
+
+pub(super) fn comparison(op: stm_ir::CompareOp, a: TokenStream, b: TokenStream) -> TokenStream {
+    use stm_ir::CompareOp::*;
+    let method = match op {
+        Eq => quote!(__cmp::PartialEq::eq),
+        Ne => quote!(__cmp::PartialEq::ne),
+        Lt => quote!(__cmp::PartialOrd::lt),
+        Le => quote!(__cmp::PartialOrd::le),
+        Gt => quote!(__cmp::PartialOrd::gt),
+        Ge => quote!(__cmp::PartialOrd::ge),
+    };
+    quote!(#method(&(#a), &(#b)))
 }
 
 fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> TokenStream {
@@ -725,14 +773,9 @@ fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> 
             let v = value(v);
             quote!(!#v)
         }
-        Expression::Less(a, b) => {
-            let (a, b) = (value(a), value(b));
-            quote!(#a < #b)
-        }
-        Expression::Equal(a, b) => {
-            let (a, b) = (value(a), value(b));
-            quote!(#a == #b)
-        }
+        Expression::Compare(op, a, b) => comparison(op, value(a), value(b)),
+        Expression::Less(a, b) => comparison(stm_ir::CompareOp::Lt, value(a), value(b)),
+        Expression::Equal(a, b) => comparison(stm_ir::CompareOp::Eq, value(a), value(b)),
     }
 }
 

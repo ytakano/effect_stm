@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use stm_ir::{
-    Definitions, StructDef, Type, Value as Literal,
+    CompareOp, Comparison, Definitions, StructDef, Type, Value as Literal,
     containers::{Binary, Kind, MAX_EXPRESSION_DEPTH, Method, Operation, Step, Store, Ty},
 };
 use stm_spi::Fault;
@@ -23,7 +23,7 @@ pub enum Failure {
 type Result<T> = std::result::Result<T, Failure>;
 
 /// Fields, variants and symbols use declaration or registration order.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     Unit,
     Bool(bool),
@@ -128,7 +128,7 @@ impl Value {
         .map_err(|_| Failure::Stm(Fault::Arithmetic))
     }
 
-    fn binary(&self, ty: Ty, op: Binary, other: &Value) -> Result<(Ty, Value)> {
+    fn binary(&self, ty: Ty, op: Binary, other: &Value, defs: &Definitions) -> Result<(Ty, Value)> {
         use Binary::*;
         macro_rules! checked {
             ($a:expr, $b:expr, $variant:ident) => {{
@@ -144,7 +144,7 @@ impl Value {
                     _ => return Err(Failure::Invalid),
                 }
                 .ok_or(Failure::Stm(Fault::Arithmetic))?;
-                return Ok((ty, Value::$variant(n)));
+                Ok((ty, Value::$variant(n)))
             }};
         }
         if matches!(op, Shl | Shr) {
@@ -173,26 +173,33 @@ impl Value {
             .ok_or(Failure::Stm(Fault::Arithmetic))?;
             return Ok((ty, v));
         }
-        let b = match op {
-            Lt => self < other,
-            Eq => self == other,
-            Ne => self != other,
-            Gt => self > other,
-            Le => self <= other,
-            Ge => self >= other,
-            _ => match (self, other) {
-                (Self::U32(a), Self::U32(b)) => checked!(a, b, U32),
-                (Self::U8(a), Self::U8(b)) => checked!(a, b, U8),
-                (Self::I8(a), Self::I8(b)) => checked!(a, b, I8),
-                (Self::U16(a), Self::U16(b)) => checked!(a, b, U16),
-                (Self::I16(a), Self::I16(b)) => checked!(a, b, I16),
-                (Self::I32(a), Self::I32(b)) => checked!(a, b, I32),
-                (Self::U64(a), Self::U64(b)) => checked!(a, b, U64),
-                (Self::I64(a), Self::I64(b)) => checked!(a, b, I64),
-                _ => return Err(Failure::Invalid),
-            },
-        };
-        Ok((BOOL, Self::Bool(b)))
+        if let Some(op) = op.compare_op() {
+            let comparison = ty.comparison(defs);
+            if !comparison.allows(op) {
+                return Err(Failure::Invalid);
+            }
+            let result = match op {
+                CompareOp::Eq => self == other,
+                CompareOp::Ne => self != other,
+                _ => {
+                    let a = Key::new(comparison, self)?;
+                    let b = Key::new(comparison, other)?;
+                    super::compare(op, a.cmp(&b))
+                }
+            };
+            return Ok((BOOL, Self::Bool(result)));
+        }
+        match (self, other) {
+            (Self::U32(a), Self::U32(b)) => checked!(a, b, U32),
+            (Self::U8(a), Self::U8(b)) => checked!(a, b, U8),
+            (Self::I8(a), Self::I8(b)) => checked!(a, b, I8),
+            (Self::U16(a), Self::U16(b)) => checked!(a, b, U16),
+            (Self::I16(a), Self::I16(b)) => checked!(a, b, I16),
+            (Self::I32(a), Self::I32(b)) => checked!(a, b, I32),
+            (Self::U64(a), Self::U64(b)) => checked!(a, b, U64),
+            (Self::I64(a), Self::I64(b)) => checked!(a, b, I64),
+            _ => Err(Failure::Invalid),
+        }
     }
 }
 
@@ -375,35 +382,127 @@ impl Sequence {
     }
 }
 
+// Only total logical values enter a tree. A single declaration fixes the
+// key type, so derived order observes only the tag and active fields of
+// an enum and never depends on the relative order of unrelated types.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Bool(bool),
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
+    U32(u32),
+    I32(i32),
+    U64(u64),
+    I64(i64),
+    Struct(usize, Vec<Key>),
+    Enum(usize, usize, Vec<Key>),
+    SymbolId(u32, u32),
+    FixedStr(String),
+}
+
+impl Key {
+    // Inputs, constructors and operations establish the value's type and
+    // symbol ownership before either comparison or lookup.
+    fn new(comparison: Comparison, value: &Value) -> Result<Self> {
+        if comparison != Comparison::Total {
+            return Err(Failure::Invalid);
+        }
+        Self::from_total(value)
+    }
+
+    fn from_total(value: &Value) -> Result<Self> {
+        let record = |fields: &[Value]| fields.iter().map(Self::from_total).collect::<Result<_>>();
+        Ok(match value {
+            Value::Unit => return Err(Failure::Invalid),
+            Value::Bool(v) => Self::Bool(*v),
+            Value::U8(v) => Self::U8(*v),
+            Value::I8(v) => Self::I8(*v),
+            Value::U16(v) => Self::U16(*v),
+            Value::I16(v) => Self::I16(*v),
+            Value::U32(v) => Self::U32(*v),
+            Value::I32(v) => Self::I32(*v),
+            Value::U64(v) => Self::U64(*v),
+            Value::I64(v) => Self::I64(*v),
+            Value::Struct { id, fields } => Self::Struct(*id, record(fields)?),
+            Value::Enum { id, tag, fields } => Self::Enum(*id, *tag, record(fields)?),
+            Value::SymbolId(table, index) => Self::SymbolId(*table, *index),
+            Value::FixedStr(s) => Self::FixedStr(s.clone()),
+        })
+    }
+
+    fn value(&self) -> Value {
+        match self {
+            Self::Bool(v) => Value::Bool(*v),
+            Self::U8(v) => Value::U8(*v),
+            Self::I8(v) => Value::I8(*v),
+            Self::U16(v) => Value::U16(*v),
+            Self::I16(v) => Value::I16(*v),
+            Self::U32(v) => Value::U32(*v),
+            Self::I32(v) => Value::I32(*v),
+            Self::U64(v) => Value::U64(*v),
+            Self::I64(v) => Value::I64(*v),
+            Self::Struct(id, fields) => Value::Struct {
+                id: *id,
+                fields: fields.iter().map(Self::value).collect(),
+            },
+            Self::Enum(id, tag, fields) => Value::Enum {
+                id: *id,
+                tag: *tag,
+                fields: fields.iter().map(Self::value).collect(),
+            },
+            Self::SymbolId(table, index) => Value::SymbolId(*table, *index),
+            Self::FixedStr(s) => Value::FixedStr(s.clone()),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Ordered {
-    data: BTreeMap<Value, Value>,
+    data: BTreeMap<Key, Value>,
     pages: Occupancy,
 }
 
 impl Ordered {
-    fn call(&mut self, f: usize, h: usize, op: Operation, args: &[&Value]) -> Result<Value> {
+    fn call(
+        &mut self,
+        kind: Kind,
+        full: bool,
+        defs: &Definitions,
+        op: Operation,
+        args: &[&Value],
+    ) -> Result<Value> {
+        let Kind::Tree(ty, _, f, h) = kind else {
+            return Err(Failure::Invalid);
+        };
+        let (f, h) = (f as usize, h as usize);
+        let comparison = std::cell::LazyCell::new(|| ty.comparison(defs));
+        let key = |i: usize| Key::new(*comparison, args[i]);
         use Method::*;
         let limit = op.limit.unwrap_or(0) as usize;
         let map = &mut self.data;
         match op.method {
             Len => Ok(Value::U32(map.len() as u32)),
-            Get => map.get(args[0]).cloned().ok_or(Failure::Missing),
-            Contains => Ok(Value::Bool(map.contains_key(args[0]))),
+            Get => map.get(&key(0)?).cloned().ok_or(Failure::Missing),
+            Contains => Ok(Value::Bool(map.contains_key(&key(0)?))),
             Insert => {
-                let key = args[0];
+                let key = key(0)?;
                 let v = args.get(1).copied().unwrap_or(&Value::Unit);
-                if let Some(old) = map.get_mut(key) {
+                if let Some(old) = map.get_mut(&key) {
                     *old = v.clone();
                     return Ok(Value::Bool(false));
                 }
-                self.pages.insert(map.range(..key).count(), f, h)?;
-                map.insert(key.clone(), v.clone());
+                if full {
+                    return Err(Failure::Full);
+                }
+                self.pages.insert(map.range(..&key).count(), f, h)?;
+                map.insert(key, v.clone());
                 Ok(Value::Bool(true))
             }
             Remove => {
-                let key = args[0];
-                let old = map.remove(key).ok_or(Failure::Missing)?;
+                let key = key(0)?;
+                let old = map.remove(&key).ok_or(Failure::Missing)?;
                 self.pages.remove(map.range(..key).count(), f);
                 Ok(old)
             }
@@ -412,11 +511,15 @@ impl Ordered {
                 if index >= limit {
                     return Err(Failure::Limit);
                 }
-                map.keys().nth(index).cloned().ok_or(Failure::Missing)
+                map.keys()
+                    .nth(index)
+                    .map(Key::value)
+                    .ok_or(Failure::Missing)
             }
             Range | RangeAt => {
-                let hi = args[1].max(args[0]);
-                let mut range = map.range(args[0]..hi);
+                let lo = key(0)?;
+                let hi = key(1)?;
+                let mut range = map.range(&lo..(&hi).max(&lo));
                 if op.method == RangeAt {
                     let index = args[2].word()? as usize;
                     if index >= limit {
@@ -424,7 +527,7 @@ impl Ordered {
                     }
                     return range
                         .nth(index)
-                        .map(|(key, _)| key.clone())
+                        .map(|(key, _)| key.value())
                         .ok_or(Failure::Missing);
                 }
                 let count = range.count();
@@ -509,8 +612,13 @@ impl<'a> Model<'a> {
     }
 
     /// Bind to the frozen symbol table's (dictionary ID, entry count) key.
+    /// The first nonzero key fixes both the dictionary and its size. Later
+    /// calls leave that binding intact, including calls with the same key.
+    /// Inputs from another dictionary still fail with [Failure::Invalid].
     pub fn with_symbols(mut self, key: u64) -> Self {
-        self.symbols = key;
+        if self.symbols == 0 {
+            self.symbols = key;
+        }
         self
     }
 
@@ -639,16 +747,13 @@ impl<'a> Model<'a> {
                     seq.call(decl.kind, op, args)?
                 }
             }
-            Field::Tree(tree) => {
-                let Kind::Tree(_, _, f, h) = decl.kind else {
-                    return Err(Failure::Invalid);
-                };
-                if op.method == Insert && full(tree.data.len()) && !tree.data.contains_key(args[0])
-                {
-                    return Err(Failure::Full);
-                }
-                tree.call(f as usize, h as usize, op, args)?
-            }
+            Field::Tree(tree) => tree.call(
+                decl.kind,
+                full(tree.data.len()),
+                self.schema.definitions(),
+                op,
+                args,
+            )?,
         };
         self.check_capacity()?;
         Ok(output)
@@ -765,7 +870,7 @@ impl<'a> Model<'a> {
                     if rhs != *other || *ty == Ty::Unit {
                         return Err(Failure::Invalid);
                     }
-                    x.binary(*ty, *op, y)?
+                    x.binary(*ty, *op, y, defs)?
                 }
                 Step::Not(i) => {
                     let (ty, value) = reg(*i)?;
@@ -1063,6 +1168,38 @@ mod tests {
             assert_eq!(model.run(&[WORD], &remove, &[U32(i)]), Ok(U32(7 - i)));
         }
         assert_eq!(model.used_nodes(), 0);
+    }
+
+    #[test]
+    fn symbol_binding_survives_repeated_configuration_and_failed_operations() {
+        let schema = Store::new(
+            Definitions::default(),
+            &[Kind::Tree(Ty::SymbolId, Some(WORD), 4, 2)],
+            2,
+        )
+        .unwrap();
+        let original = (7 << 32) | 2;
+        let mut model = Model::new(&schema).with_symbols(original);
+        let signature = [Ty::SymbolId];
+        let insert = [
+            Param(0),
+            literal(42),
+            call(0, Insert, &[0, 1], None),
+            Return(2),
+        ];
+        let get = [Param(0), call(0, Get, &[0], None), Return(1)];
+        let key = [Value::SymbolId(7, 1)];
+        assert_eq!(model.run(&signature, &insert, &key), Ok(Bool(true)));
+        for proposed in [original, (8 << 32) | 2, 0, (7 << 32) | 3] {
+            model = model.with_symbols(proposed);
+            for invalid in [Value::SymbolId(8, 1), Value::SymbolId(7, 2)] {
+                let inputs = [invalid];
+                for code in [&insert[..], &get[..], &[Param(0), Return(0)]] {
+                    assert_eq!(model.run(&signature, code, &inputs), Err(Failure::Invalid));
+                }
+            }
+            assert_eq!(model.run(&signature, &get, &key), Ok(U32(42)));
+        }
     }
 
     #[test]

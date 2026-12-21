@@ -204,7 +204,7 @@ fn construction_checks_tags_order_count_and_initialized_scalars() {
         Return(Register(1)),
         Let(2, Copy(Register(0))),
         Let(2, Not(Register(0))),
-        Let(2, Equal(Register(0), Register(0))),
+        Let(2, Equal(Register(0), Bool(false))),
         CopyEnum {
             dst: 2,
             id: 1,
