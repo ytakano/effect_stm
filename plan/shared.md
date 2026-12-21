@@ -4,7 +4,8 @@
 [利用ガイド](../docs/shared.md)に標準 API と移行例、[検証記録](../docs/shared_validation.md)に
 受入条件ごとの確認内容、資源差と未検証範囲をまとめた。低レベルの指定には
 [型付き Layout](../docs/typed_layout.md)と[コンテナ](transactional_containers.md)を参照する。
-続いて[小幅整数](dsl_small_integers.md)を実装した。以降の順序とブランチは[実装計画 第9.2節](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)に従う。
+続いて[小幅整数](dsl_small_integers.md)、[比較](dsl_comparison.md)、[浮動小数点](dsl_floating_point.md)を実装した。
+順序とブランチは[実装計画 第9.2節](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)を参照。
 
 ## 1. 利用者が宣言する共有状態
 
@@ -49,7 +50,7 @@ assert_eq!(state.transfers, 1);
   `pub` は生成 API の公開を表し、Rust の大域変数や直接書き換えられるフィールドは生成しない。
 - 取引の引数は要求ごとの入力、`let` は試行ごとのローカル値とする。共有名の重複、引数・局所変数・パターンによる
   同名の再定義、生成名との衝突は宣言位置で診断する。領域のハンドルを `bind` に渡す必要はない。
-- 整数、真偽値、参照を含まない DSL 構造体・列挙型と、その固定長配列を扱う。単一値は `read(x)`、
+- 整数、浮動小数点数、真偽値、参照を含まない DSL 構造体・列挙型と、その固定長配列を扱う。単一値は `read(x)`、
   配列は `read(a[i])` で値を読み、`write` で型の一致する値を書く。添字は0始まり。
   定数の範囲違反はコンパイル時、動的な違反はその式の実行時に `OutOfBounds` とする。
   構造体は `read(items[i].field)` のように名前付きフィールド単位でも扱えるようにする。

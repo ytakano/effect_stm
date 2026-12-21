@@ -173,6 +173,72 @@ fn reusing_the_destination_number_in_the_rhs_invalidates_the_pending_write() {
 }
 
 #[test]
+fn scalar_float_arena_preserves_payload_and_charges_each_word() {
+    use Value::{Constant, F32Bits, F64Bits, Register as R};
+    for (ty, value, words, output) in [
+        (
+            Type::F32,
+            F32Bits(0xff80_0042),
+            vec![0xff80_0042],
+            Output::F32Bits(0xff80_0042),
+        ),
+        (
+            Type::F64,
+            F64Bits(0xfff0_0042_0099_0011),
+            vec![0x0099_0011, 0xfff0_0042],
+            Output::F64Bits(0xfff0_0042_0099_0011),
+        ),
+    ] {
+        let p = Program {
+            arguments: vec![Argument::TypedArena(2, ty.float_node_id().unwrap())],
+            instructions: vec![
+                Let(0, Node(0, Constant(1))),
+                Let(1, NodeValue(0, R(0), None)),
+                WriteNode { slot: 1, value },
+                Let(2, NodeValue(0, R(0), None)),
+                ReadNode { dst: 3, slot: 2 },
+                Return(R(3)),
+            ],
+        }
+        .verify_typed(PoolPolicy::FreeList, ty)
+        .unwrap();
+        let n = words.len();
+        let first = 1 + n;
+        let k = 5 + 3 * n;
+        assert_eq!(p.longest_path() as usize, k);
+        for budget in 0..=k + 1 {
+            let mut trace = Trace::default();
+            let outcome = run_typed(
+                &p,
+                &[Input::Arena(0)],
+                &mut trace,
+                NonZeroU32::MIN,
+                budget as u32,
+            )
+            .unwrap();
+            let writes = words
+                .iter()
+                .enumerate()
+                .take(budget.saturating_sub(2 + n))
+                .map(|(i, &word)| (first + i, word))
+                .collect::<Vec<_>>();
+            let reads = (first..first + n)
+                .take(budget.saturating_sub(3 + 2 * n))
+                .collect::<Vec<_>>();
+            assert_eq!(trace.writes, writes);
+            assert_eq!(trace.reads, reads);
+            assert_eq!(trace.committed, budget >= k);
+            if budget < k {
+                assert_eq!(outcome.result, Err(Fault::Budget));
+                assert_eq!(trace.aborted, Some(Fault::Budget));
+            } else {
+                assert_eq!(outcome.result.as_ref(), Ok(&output));
+            }
+        }
+    }
+}
+
+#[test]
 fn independent_offsets_and_budget_for_every_word_of_the_last_node() {
     let p = Program {
         arguments: vec![Argument::TypedArena(2, 0)],

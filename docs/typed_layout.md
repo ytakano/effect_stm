@@ -47,6 +47,48 @@ DSL 内で動的な添字が範囲を超えるとその試行が中止される�
 `pub store` の取引でも整数の検査付き変換、シフト、ビット演算を使える。
 [固定領域、Arena、Pool の取引例](../crates/stm-conformance/tests/differential/small_dsl.rs)を参照。
 
+## 浮動小数点を格納する
+
+`Fixed`、`Arena`、`Pool`、`SegmentedPool` の要素や、各要素のフィールドに
+[`f32` と `f64`](shared.md#浮動小数点) を使える。固定長・区画版とも確保直後の値は +0 である。
+`f64` の1要素は下位32ビット、上位32ビットの順に2セルを占める。
+添字は要素単位で、片方の語を `Var<u32>` として取り出せない。
+
+```rust
+use stm::{Policy, stm_module};
+use stm_backends::Tl2;
+
+stm_module! {
+    pub mod sensor {
+        pub layout Pair { samples: Arena<2, f64> }
+        pub transaction copy(a: Arena<2, f64>) -> f64 {
+            let src = node(a, 0);
+            let dst = node(a, 1);
+            write(a[dst], read(a[src]));
+            read(a[dst])
+        }
+    }
+}
+
+fn main() -> Result<(), stm::Error> {
+    let bits = 0xfff0_0123_4567_89ab;
+    let samples = sensor::ArenaInit {
+        root: None,
+        nodes: [f64::from_bits(bits), 0.0],
+    };
+    let db = sensor::Stm::<Tl2>::with_layout(sensor::Pair { samples })?;
+    let mut cx = sensor::Context::<Tl2, 2, 2>::new();
+    let call = sensor::copy::bind(&db, db.samples())?;
+    assert_eq!(call.run(&mut cx, Policy::max_attempts(2)?).result?.to_bits(), bits);
+    assert_eq!(db.into_values().samples.nodes[1].to_bits(), bits);
+    Ok(())
+}
+```
+
+`pub store` では `Var<f32>` と `Var<f64>` も使える。列の要素と TreeMap の値には浮動小数点を含む値を置ける。
+TreeMap と TreeSet のキーには全順序が必要である。
+[配置ごとの検証と実行環境](floating_point_validation.md)も参照。
+
 ## 値の比較
 
 同じ型の値を `==`、`!=`、`<`、`<=`、`>`、`>=` で比較できる。左右の評価は左から各1回、
@@ -57,6 +99,8 @@ DSL 内で動的な添字が範囲を超えるとその試行が中止される�
 | 型 | 比較規則 | 木のキー |
 |---|---|---|
 | 同一の整数型、`bool` | 数値順、真偽値は `false < true` | 可 |
+| 同一の浮動小数点型 | ±0 は等しい。NaN との比較では `!=` だけが真 | 不可 |
+| 浮動小数点を含み、全成分を比較できる構造体・列挙型 | タグと有効なフィールドの `==`、`!=` | 不可 |
 | 全フィールドが全順序を持つ構造体 | フィールドの宣言順で辞書式に比較 | コンテナに格納できる型なら可 |
 | 全フィールドが全順序を持つ列挙型 | バリアント宣言順、同じ場合は有効なフィールドの宣言順 | 可 |
 | コンテナの `SymbolId`、`FixedStr<N>` | 同一辞書の登録順、同一容量の UTF-8 バイト列順 | 可 |

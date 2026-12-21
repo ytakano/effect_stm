@@ -52,11 +52,14 @@ DSLの静的解析と実行時の競合情報を組み合わせ、どの条件�
 
 Linuxの本測定用PCの準備は[HX90の設定と復帰](bench/hx90.md)を参照してください。
 
-[DSL の値型と入出力](plan/dsl_value_types.md)では、真偽値・8/16/32/64ビットの符号付き・符号なし整数・構造体・列挙型を取引の引数や戻り値に使えます。
+[DSL の値型と入出力](plan/dsl_value_types.md)では、真偽値・8/16/32/64ビットの符号付き・符号なし整数・浮動小数点数・構造体・列挙型を取引の引数や戻り値に使えます。
 [センサーの更新例](crates/stm-workloads/src/telemetry.rs)は、温度の加算が失敗すると電池残量の更新も取り消します。
 [小幅整数の検証記録](docs/small_integers_validation.md)には演算と格納の検査範囲、資源測定をまとめています。
 [比較と木のキー](docs/shared.md#比較と木のキー)では、[優先順位を変更する取引](crates/stm-workloads/src/priority.rs)を例に
 構造体の順序と `Map` の検索規則を説明しています。
+[`f32` と `f64`](docs/shared.md#浮動小数点)は[計測値の更新例](crates/stm-workloads/src/calibration.rs)で使っています。
+[浮動小数点の検証記録](docs/floating_point_validation.md)には丸め、NaN、2語の競合と両ターゲットでの再生手順をまとめています。
+
 以下の低レベル例は `stm-workloads/explicit-layout` で有効になります。
 [予約判定の例](crates/stm-workloads/src/quota.rs)で列挙型の値に応じて処理を分ける `match` を使っています。
 [整数の例](crates/stm-workloads/src/integers.rs)では明示変換 `cast::<T>(x)` と演算を試せます。

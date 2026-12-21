@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "float-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+version64 = ["stm-backends/version64"]
+
+[dependencies]
+stm = { path = "../../crates/stm", features = ["macros", "explicit-layout"] }
+stm-backends = { path = "../../crates/stm-backends", features = ["all-backends"] }
+stm-workloads = { path = "../../crates/stm-workloads" }
+
+[profile.release]
+panic = "abort"

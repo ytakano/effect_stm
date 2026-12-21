@@ -112,7 +112,10 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
         unreachable!()
     };
     let s = s as usize;
-    let ty = rust_type(program, record.map_or(Type::U32, Type::Struct));
+    let ty = rust_type(
+        program,
+        record.map_or(Type::U32, |id| program.values().node_type(id).unwrap()),
+    );
     let shape = quote!(#runtime::SegmentedPool<#s,#l,#policy,#ty>);
     let owner = quote!(#runtime::PoolOwner<Pool=#shape>);
     let k = program.longest_path() as u32;

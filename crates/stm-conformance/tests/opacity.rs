@@ -19,6 +19,8 @@ mod images {
 #[cfg(feature = "model")]
 #[path = "opacity/explore.rs"]
 mod explore;
+#[path = "opacity/floating.rs"]
+mod floating;
 #[path = "opacity/history.rs"]
 mod history;
 #[path = "opacity/m6.rs"]

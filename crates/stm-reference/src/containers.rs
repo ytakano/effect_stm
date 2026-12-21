@@ -3,6 +3,7 @@
 //! models logical limits and shared pool capacity, not backend conflicts,
 //! generation counters, log sizes or the cost of accessing physical words.
 
+use super::FloatOp;
 use std::collections::{BTreeMap, VecDeque};
 use stm_ir::{
     CompareOp, Comparison, Definitions, StructDef, Type, Value as Literal,
@@ -35,6 +36,8 @@ pub enum Value {
     I32(i32),
     U64(u64),
     I64(i64),
+    F32Bits(u32),
+    F64Bits(u64),
     Struct {
         id: usize,
         fields: Vec<Value>,
@@ -70,7 +73,9 @@ impl Value {
             | (I16(_), Ty::Value(Type::I16))
             | (I32(_), Ty::Value(Type::I32))
             | (U64(_), Ty::Value(Type::U64))
-            | (I64(_), Ty::Value(Type::I64)) => true,
+            | (I64(_), Ty::Value(Type::I64))
+            | (F32Bits(_), Ty::Value(Type::F32))
+            | (F64Bits(_), Ty::Value(Type::F64)) => true,
             (Struct { id, fields }, Ty::Value(Type::Struct(t))) if *id == t => {
                 defs.structure(t).is_some_and(|d| record(d, fields))
             }
@@ -128,6 +133,33 @@ impl Value {
         .map_err(|_| Failure::Stm(Fault::Arithmetic))
     }
 
+    // Traces compare raw bits via PartialEq. DSL equality also applies to
+    // list membership, and descends only into a variant's active fields.
+    fn dsl_eq(&self, other: &Self) -> bool {
+        use Value::*;
+        let fields_eq = |a: &[Value], b: &[Value]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.dsl_eq(y))
+        };
+        match (self, other) {
+            (F32Bits(x), F32Bits(y)) => f32::from_bits(*x) == f32::from_bits(*y),
+            (F64Bits(x), F64Bits(y)) => f64::from_bits(*x) == f64::from_bits(*y),
+            (Struct { id: i, fields: a }, Struct { id: j, fields: b }) => i == j && fields_eq(a, b),
+            (
+                Enum {
+                    id: i,
+                    tag: t,
+                    fields: a,
+                },
+                Enum {
+                    id: j,
+                    tag: u,
+                    fields: b,
+                },
+            ) => i == j && t == u && fields_eq(a, b),
+            _ => self == other,
+        }
+    }
+
     fn binary(&self, ty: Ty, op: Binary, other: &Value, defs: &Definitions) -> Result<(Ty, Value)> {
         use Binary::*;
         macro_rules! checked {
@@ -178,16 +210,37 @@ impl Value {
             if !comparison.allows(op) {
                 return Err(Failure::Invalid);
             }
-            let result = match op {
-                CompareOp::Eq => self == other,
-                CompareOp::Ne => self != other,
+            let result = match (op, self, other) {
+                (CompareOp::Eq, _, _) => self.dsl_eq(other),
+                (CompareOp::Ne, _, _) => !self.dsl_eq(other),
+                (_, Self::F32Bits(x), Self::F32Bits(y)) => {
+                    super::compare(op, f32::from_bits(*x).partial_cmp(&f32::from_bits(*y)))
+                }
+                (_, Self::F64Bits(x), Self::F64Bits(y)) => {
+                    super::compare(op, f64::from_bits(*x).partial_cmp(&f64::from_bits(*y)))
+                }
                 _ => {
                     let a = Key::new(comparison, self)?;
                     let b = Key::new(comparison, other)?;
-                    super::compare(op, a.cmp(&b))
+                    super::compare(op, Some(a.cmp(&b)))
                 }
             };
             return Ok((BOOL, Self::Bool(result)));
+        }
+        if matches!(ty, Ty::Value(t) if t.is_float()) {
+            let op = match op {
+                Add => FloatOp::Add,
+                Sub => FloatOp::Sub,
+                Mul => FloatOp::Mul,
+                Div => FloatOp::Div,
+                _ => return Err(Failure::Invalid),
+            };
+            let v = match (self, other) {
+                (Self::F32Bits(x), Self::F32Bits(y)) => Self::F32Bits(op.f32(*x, *y)),
+                (Self::F64Bits(x), Self::F64Bits(y)) => Self::F64Bits(op.f64(*x, *y)),
+                _ => return Err(Failure::Invalid),
+            };
+            return Ok((ty, v));
         }
         match (self, other) {
             (Self::U32(a), Self::U32(b)) => checked!(a, b, U32),
@@ -357,7 +410,7 @@ impl Sequence {
             PeekFront => return list.front().cloned().ok_or(Failure::Empty),
             PeekBack => return list.back().cloned().ok_or(Failure::Empty),
             Contains => {
-                let found = list.iter().take(limit).any(|v| v == args[0]);
+                let found = list.iter().take(limit).any(|v| v.dsl_eq(args[0]));
                 if !found && limit < list.len() {
                     return Err(Failure::Limit);
                 }
@@ -415,7 +468,7 @@ impl Key {
     fn from_total(value: &Value) -> Result<Self> {
         let record = |fields: &[Value]| fields.iter().map(Self::from_total).collect::<Result<_>>();
         Ok(match value {
-            Value::Unit => return Err(Failure::Invalid),
+            Value::Unit | Value::F32Bits(_) | Value::F64Bits(_) => return Err(Failure::Invalid),
             Value::Bool(v) => Self::Bool(*v),
             Value::U8(v) => Self::U8(*v),
             Value::I8(v) => Self::I8(*v),
@@ -596,6 +649,12 @@ impl<'a> Model<'a> {
             .iter()
             .map(|d| match d.kind {
                 Kind::Var => Field::Var(0),
+                Kind::Value(Ty::Value(Type::F32), None) if d.shared.is_none() => {
+                    Field::Values(vec![Value::F32Bits(0)])
+                }
+                Kind::Value(Ty::Value(Type::F64), None) if d.shared.is_none() => {
+                    Field::Values(vec![Value::F64Bits(0)])
+                }
                 Kind::Value(..) => Field::Values(Vec::new()),
                 Kind::Tree(..) => Field::Tree(Ordered::default()),
                 _ => Field::Linear(Sequence::default()),
@@ -628,7 +687,9 @@ impl<'a> Model<'a> {
         let mut values = values.into_iter();
         let defs = self.schema.definitions();
         for (decl, field) in self.schema.fields().iter().zip(&mut self.fields) {
-            if let (Kind::Value(ty, n), Field::Values(items)) = (decl.kind, field) {
+            if let (Kind::Value(ty, n), Field::Values(items)) = (decl.kind, field)
+                && decl.shared.is_some()
+            {
                 *items = values.next().ok_or(Failure::Invalid)?;
                 if items.len() != n.unwrap_or(1) as usize
                     || !items.iter().all(|v| v.matches(ty, defs, self.symbols))
@@ -832,6 +893,8 @@ impl<'a> Model<'a> {
                     Literal::I32(n) => (Ty::Value(Type::I32), Value::I32(n)),
                     Literal::U64(n) => (Ty::Value(Type::U64), Value::U64(n)),
                     Literal::I64(n) => (Ty::Value(Type::I64), Value::I64(n)),
+                    Literal::F32Bits(n) => (Ty::Value(Type::F32), Value::F32Bits(n)),
+                    Literal::F64Bits(n) => (Ty::Value(Type::F64), Value::F64Bits(n)),
                     _ => return Err(Failure::Invalid),
                 },
                 Step::Project(i, name) => {
@@ -895,6 +958,8 @@ impl<'a> Model<'a> {
                         Value::I16(n) => n.checked_neg().map(Value::I16),
                         Value::I32(n) => n.checked_neg().map(Value::I32),
                         Value::I64(n) => n.checked_neg().map(Value::I64),
+                        Value::F32Bits(n) => Some(Value::F32Bits(n ^ (1 << 31))),
+                        Value::F64Bits(n) => Some(Value::F64Bits(n ^ (1 << 63))),
                         _ => return Err(Failure::Invalid),
                     }
                     .ok_or(Failure::Stm(Fault::Arithmetic))?;

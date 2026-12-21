@@ -30,6 +30,31 @@ fn element(values: &Values, ty: Type, init: bool, rt: &TokenStream) -> TokenStre
     }
 }
 
+// Init images replace node references with optional integer indices.
+// Only the remaining fields determine whether the image can implement Eq.
+fn image_is_total(v: &Values, ty: Type) -> bool {
+    if let Type::Struct(i) = ty
+        && v.definitions.has_refs(i)
+    {
+        return v
+            .definitions
+            .structure(i)
+            .unwrap()
+            .fields
+            .iter()
+            .all(|(_, t)| {
+                matches!(t, Type::NodeRef(_))
+                    || v.definitions.comparison(*t) == stm_ir::Comparison::Total
+            });
+    }
+    v.definitions.comparison(ty) == stm_ir::Comparison::Total
+}
+
+fn image_traits(rt: &TokenStream, total: bool) -> TokenStream {
+    let eq = total.then(|| quote!(, #rt::__core::cmp::Eq));
+    quote!(#rt::__core::cmp::PartialEq #eq)
+}
+
 pub(super) fn declarations<'a>(
     v: &'a Values,
     rt: &'a TokenStream,
@@ -57,7 +82,7 @@ pub(super) fn declarations<'a>(
             });
         // Init images use optional indices instead of DSL references.
         let traits = if v.definitions.has_refs(i) {
-            quote!(#rt::__core::cmp::PartialEq, #rt::__core::cmp::Eq)
+            image_traits(rt, image_is_total(v, Type::Struct(i)))
         } else {
             super::comparison_traits(rt, v.definitions.comparison(Type::Struct(i)))
         };
@@ -318,6 +343,14 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
     let result = quote!(#rt::__core::result::Result);
     let seg = quote!(#rt::segmented);
     let image = quote!(#seal::Image);
+    let traits = image_traits(
+        rt,
+        layout
+            .fields
+            .iter()
+            .filter(|f| matches!(f.kind, Kind::Fixed | Kind::Arena))
+            .all(|f| image_is_total(v, f.ty)),
+    );
     let mut fields = TokenStream::new();
     let mut params = TokenStream::new();
     let mut arguments = TokenStream::new();
@@ -454,7 +487,7 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
         let extraction = (!fields.is_empty()).then(|| {
             quote! {
                 #[derive(#rt::__core::clone::Clone, #rt::__core::fmt::Debug,
-                    #rt::__core::cmp::PartialEq, #rt::__core::cmp::Eq)]
+                    #traits)]
                 pub struct #result_name { #fields }
                 impl<O:#seg::Recover<#n>> Segmented<O,self::#name>{
                     pub fn into_values(self)->#result<self::#result_name,O::Error>{
@@ -528,7 +561,7 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
         };
         quote! {
             #[derive(#rt::__core::clone::Clone, #rt::__core::fmt::Debug,
-                #rt::__core::cmp::PartialEq, #rt::__core::cmp::Eq)]
+                #traits)]
             pub struct #name { #fields }
             #empty
             pub type #store<B>=Stm<B,#n,#reservation,self::#name>;

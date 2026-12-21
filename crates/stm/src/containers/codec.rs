@@ -68,6 +68,26 @@ integer!(u32, 1);
 integer!(i32, 1);
 integer!(u64, 2);
 integer!(i64, 2);
+
+// Storage preserves every bit, including the sign of zero and NaN payloads.
+macro_rules! float {
+    ($t:ty, $bits:ty) => {
+        impl Codec for $t {
+            const WORDS: usize = <$bits>::WORDS;
+            fn encode(self, out: &mut [u32]) {
+                if out.len() == Self::WORDS {
+                    self.to_bits().encode(out);
+                }
+            }
+            fn decode(input: &[u32]) -> Result<Self> {
+                <$bits>::decode(input).map(Self::from_bits)
+            }
+        }
+    };
+}
+float!(f32, u32);
+float!(f64, u64);
+
 impl Codec for bool {
     const WORDS: usize = 1;
     fn encode(self, out: &mut [u32]) {
@@ -198,6 +218,42 @@ impl<'a, const N: usize> Symbols<'a, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn float_codecs_preserve_all_bits_low_word_first() {
+        for bits in [0, 1, 0x8000_0000, 0x7f80_0000, 0xff80_0123, u32::MAX] {
+            let mut words = [0];
+            f32::from_bits(bits).encode(&mut words);
+            assert_eq!(words, [bits]);
+            assert_eq!(f32::decode(&words).map(f32::to_bits), Ok(bits));
+        }
+        for (bits, expected) in [
+            (0, [0, 0]),
+            (1, [1, 0]),
+            (0x8000_0000_0000_0000, [0, 0x8000_0000]),
+            (0x3ff0_0000_0000_0001, [1, 0x3ff0_0000]),
+            (0xfff0_1234_5678_9abc, [0x5678_9abc, 0xfff0_1234]),
+            (u64::MAX, [u32::MAX; 2]),
+        ] {
+            let mut words = [0; 2];
+            f64::from_bits(bits).encode(&mut words);
+            assert_eq!(words, expected);
+            assert_eq!(f64::decode(&words).map(f64::to_bits), Ok(bits));
+        }
+        for len in 0..=3 {
+            let mut words = [42; 3];
+            let out = &mut words[..len];
+            if len != 1 {
+                assert_eq!(f32::decode(out), Err(Failure::Invalid));
+                1.0f32.encode(out);
+            }
+            if len != 2 {
+                assert_eq!(f64::decode(out), Err(Failure::Invalid));
+                1.0f64.encode(out);
+            }
+            assert_eq!(words, [42; 3]);
+        }
+    }
 
     #[test]
     fn small_integers_use_one_canonical_word() {

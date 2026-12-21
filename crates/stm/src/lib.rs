@@ -78,7 +78,7 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// # Values and control flow
 ///
 /// Inputs and results can be `bool`, signed and unsigned 8-, 16-, 32- and
-/// 64-bit integers or module-local structs such as
+/// 64-bit integers, `f32`, `f64` or module-local structs such as
 /// `pub struct Update { next: u32, enabled: bool }`. The macro generates a
 /// public Copy type for these value records. Construct it by naming every
 /// field exactly once. Expressions run in source order. Access a field with
@@ -102,13 +102,22 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 ///
 /// Unsuffixed integer literals are `u32`. Use suffixes for other widths and
 /// signed values, including `-2147483648i32`. Arithmetic and comparisons
-/// require matching types. Use `cast::<i64>(x)` for a checked conversion.
-/// Unary minus takes a signed integer. Shifts take a `u32` count and
+/// require matching types. Use `cast::<i64>(x)` for a checked integer conversion.
+/// Integer negation requires a signed type. Shifts take a `u32` count and
 /// discard displaced bits. Signed right shifts extend the sign bit.
-/// Out-of-range conversions, arithmetic overflow, division or remainder by
+/// Out-of-range conversions, integer overflow, integer division or remainder by
 /// zero, signed minimum divided by or reduced modulo -1, and shifts by the
 /// operand width or more raise [`Fault::Arithmetic`]. Only executed
 /// operations can fail.
+///
+/// Floating-point literals require a suffix, as in `1f32` or `2e-3f64`.
+/// Same-width `+`, `-`, `*` and `/` follow IEEE 754, including division by
+/// zero. Each operation rounds to its declared width and replaces a NaN
+/// result with `0x7fc0_0000` or `0x7ff8_0000_0000_0000`. Unary minus only
+/// flips the sign bit. Copies and storage preserve all bits. Both zeros
+/// compare equal. With a NaN operand only `!=` is true. Records and enums
+/// containing floats support equality and inequality only. Map and set keys
+/// must have a total order, so they cannot contain floats.
 ///
 /// # Explicit layouts
 ///
@@ -119,7 +128,7 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// `u32` values use `Layout::fixed([1, 2])` and `db.values()`. For named
 /// regions declare e.g. `pub layout Accounts { rows: Fixed<2, Account> }`
 /// and pass `Accounts { rows: [first, second] }`. Fixed elements may be
-/// integers, booleans, records or enums without references. Use
+/// integers, floats, booleans, records or enums without references. Use
 /// `db.rows().at(i)?`, `db.rows().array()` and `db.rows().slice::<L>(start)?`
 /// for an element, the whole region and a nonempty subarray. These logical
 /// indices never grant access to individual words of multiword values.
@@ -135,7 +144,8 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// iterations. Assign it once at the end of the body. After the loop it
 /// becomes immutable. Nested loops, including those in helpers, are rejected.
 ///
-/// An `Arena<L, u32>` region has a root and `L` scalar nodes.
+/// An `Arena<L, u32>` region has a root and `L` scalar nodes. Arenas,
+/// pools and segmented pools also accept `f32` and `f64` nodes.
 /// Use `a.root` and `a[p]` as locations. References
 /// from `node(a, i)` (zero-based), `null(a)` and reads of the root or
 /// reference fields are local to the attempt and the arena argument.
@@ -159,8 +169,9 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 ///
 /// In records, `Ref<Node>`, `bool` and integers up to 32 bits occupy one cell
 /// each. Unused upper bits must be zero, even for negative values.
-/// A `u64` or `i64` occupies two consecutive cells, low word first. Signed
-/// integers use two's complement. All selected cells are read before
+/// An `f32` occupies one cell. A `u64`, `i64` or `f64` occupies two
+/// consecutive cells, low word first. Signed integers use two's complement.
+/// All selected cells are read before
 /// checking upper bits and booleans (0 or 1) and reconstructing values.
 /// Reference fields belong to the same region as their containing node.
 /// References cannot cross the transaction boundary.

@@ -4,7 +4,8 @@
 **C1〜C5 を実装した。** [利用例](../crates/stm-workloads/src/priority.rs)と[検証記録](../docs/comparison_validation.md)を参照。
 [小幅整数 S1〜S4](dsl_small_integers.md) のマージをローカルの
 `main` に反映後、そこから専用ブランチ `feat/30-dsl-comparison` を作成した。
-[実装計画 第9.2節の共通手順](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)に従い、C1〜C5 を1本の PR にまとめる。
+[実装計画 第9.2節の共通手順](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)に従い、
+[PR #33](https://github.com/ytakano/effect_stm/pull/33) のマージと Issue #30 のクローズを確認した。
 
 ## 現状と目的
 
@@ -25,8 +26,8 @@
 | Comparison | 許す演算 | 木のキー | 対象 |
 |---|---|---|---|
 | `None` | なし | 不可 | 参照、参照を含む型、値として使えない単位型など |
-| `Equality` | `Eq`、`Ne` | 不可 | F で追加する浮動小数点数を含む構造体・列挙型 |
-| `Partial` | 6種 | 不可 | F で追加する浮動小数点数単体 |
+| `Equality` | `Eq`、`Ne` | 不可 | 浮動小数点数を含み、全成分が比較可能な構造体・列挙型 |
+| `Partial` | 6種 | 不可 | `f32`、`f64` |
 | `Total` | 6種 | 可 | 下記の全順序を持つ値型 |
 
 - `u8`、`i8`、`u16`、`i16`、`u32`、`i32`、`u64`、`i64` は各型の数値順。

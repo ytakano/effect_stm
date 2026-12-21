@@ -128,6 +128,7 @@ struct Verifier<'a> {
     components: usize,
     register_words: u32,
     failures: Path,
+    arithmetic: Vec<Ty>,
 }
 
 // None denotes no reachable path. Even an always-aborting helper may occur
@@ -171,7 +172,21 @@ impl Store {
     /// Check the whole shared transaction and compute the upper bounds used
     /// for code generation. Parameters must form the initial ordered prefix.
     pub fn verify_shared(&self, args: &[Ty], output: Ty, code: &[Step]) -> Option<Bounds> {
-        let layout = self.shared_layout()?;
+        self.shared_layout()?;
+        self.verify_with_types(args, output, code)
+            .map(|(bounds, _)| bounds)
+    }
+
+    /// Check a shared or explicit transaction. Return bounds and the
+    /// result types of Neg and Binary in emission order, including nested
+    /// blocks and match arms in declaration order. Register numbers alone
+    /// are ambiguous because different branches reuse local indices.
+    pub fn verify_with_types(
+        &self,
+        args: &[Ty],
+        output: Ty,
+        code: &[Step],
+    ) -> Option<(Bounds, Vec<Ty>)> {
         if args.len() > MAX_SCALARS || code.len() > MAX_INSTRUCTIONS {
             return None;
         }
@@ -187,6 +202,7 @@ impl Store {
             components: 0,
             register_words: 0,
             failures: Path::default(),
+            arithmetic: Vec::new(),
         };
         for (i, &ty) in args.iter().enumerate() {
             if ty == Ty::Unit || !matches!(code.get(i),Some(Step::Param(p)) if *p==i) {
@@ -199,13 +215,13 @@ impl Store {
         }
         v.components = 0;
         let start = Path(Some(Bounds {
-            reads: u32::from(layout.growable.is_some()),
+            reads: u32::from(self.shared_layout().is_none_or(|l| l.growable.is_some())),
             ..Bounds::default()
         }));
         let mut paths = v.function(&code[args.len()..], output, start, 0)?.returns;
         paths.include_path(v.failures);
         let mut bounds = paths.0?;
-        let cells = if self.layout.1 == 0 {
+        let cells = if self.shared_layout().is_some() && self.layout.1 == 0 {
             self.layout.0
         } else {
             shared::pool_words(self.layout)?
@@ -213,7 +229,7 @@ impl Store {
         bounds.reads = bounds.reads.min(cells);
         bounds.writes = bounds.writes.min(cells);
         bounds.temp_words = bounds.temp_words.checked_add(v.register_words)?;
-        Some(bounds)
+        Some((bounds, v.arithmetic))
     }
 }
 
@@ -225,7 +241,7 @@ impl Verifier<'_> {
     fn push(&mut self, step: &Step, ty: Ty, inline: Option<ConstantValue>) -> Option<()> {
         let words = ty.words(&self.store.definitions)?;
         self.register_words = self.register_words.checked_add(words)?;
-        if !matches!(step, Step::Literal(_)) {
+        if self.store.shared_layout().is_none() || !matches!(step, Step::Literal(_)) {
             self.components += match ty {
                 Ty::Value(t) => self.values.width(t)?,
                 Ty::FixedStr(_) | Ty::SymbolId => 1,
@@ -416,6 +432,9 @@ impl Verifier<'_> {
                 }
                 _ => self.expression(step)?,
             };
+            if matches!(step, Step::Neg(_) | Step::Binary(..)) {
+                self.arithmetic.push(ty);
+            }
             self.push(step, ty, inline)?;
         }
         if !indices.is_empty() {
@@ -468,6 +487,9 @@ impl Verifier<'_> {
                 self.expect(b, if matches!(op, Shl | Shr) { WORD } else { ty })?;
                 match op.compare_op() {
                     Some(cmp) => ty.comparison(defs).allows(cmp).then_some(BOOL),
+                    None if matches!(ty, Ty::Value(t) if t.is_float()) => {
+                        matches!(op, Add | Sub | Mul | Div).then_some(ty)
+                    }
                     None => integer(ty).then_some(ty),
                 }
             }
@@ -477,7 +499,7 @@ impl Verifier<'_> {
             }
             Step::Neg(i) => {
                 let ty = self.reg(i)?;
-                matches!(ty, Ty::Value(t) if t.is_signed()).then_some(ty)
+                matches!(ty, Ty::Value(t) if t.is_signed() || t.is_float()).then_some(ty)
             }
             Step::Cast(i, ty) => (integer(self.reg(i)?) && integer(ty)).then_some(ty),
             Step::Check(i) | Step::Guard(i, _) => {

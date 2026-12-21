@@ -27,6 +27,10 @@ mod comparison;
 mod diagnostics;
 #[path = "differential/extensions.rs"]
 mod extensions;
+#[path = "differential/float_fixed.rs"]
+mod float_fixed;
+#[path = "differential/float_nodes.rs"]
+mod float_nodes;
 #[path = "differential/model.rs"]
 mod model;
 #[path = "differential/segmented.rs"]

@@ -68,6 +68,8 @@ Rust 側では `quota::reserve::bind(&db, db.values().at(0)?, quota::Request { b
 | DSL の値型 `struct` | V2 | V2 | V2 | Fixed、N1 以降の型付きノード |
 | DSL の `enum` | V3 | V3 | V3 | Fixed、[型付きノードとコンテナ](enum_nodes.md) |
 | `i32`、`u64`、`i64` | V4 | V4 | V4 | Fixed、N4 の構造体フィールド |
+| `u8`、`i8`、`u16`、`i16` | S1〜S4 | S1〜S4 | S1〜S4 | [小幅整数](dsl_small_integers.md)は1値につき1セル |
+| `f32`、`f64` | F1〜F6 | F1〜F6 | F1〜F6 | [浮動小数点](dsl_floating_point.md)は順に1セル、2セル。ノードの値にも使える |
 | `Var`、`Array`、`Arena`、`Pool` | ハンドル | 場所を指定する操作のみ | 不可 | ハンドル自体は格納不可 |
 | `Ref<A>` | 不可 | 同じ領域の試行内のみ | 不可 | 対応する root、tail、ノードの参照フィールド |
 | `Slot`、`RefSlot`、型付きの場所、管理用の一時値 | 不可 | 検証済み TIR 内部のみ | 不可 | 不可 |

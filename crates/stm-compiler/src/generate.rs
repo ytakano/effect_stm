@@ -112,7 +112,7 @@ pub(super) fn scalar_ident(ty: Type) -> Ident {
     Ident::new(name, Span::call_site())
 }
 
-pub(super) fn literal(value: Value) -> TokenStream {
+pub(super) fn literal(value: Value, primitive: TokenStream) -> TokenStream {
     match value {
         Value::Constant(n) => quote!(#n),
         Value::U8(n) => quote!(#n),
@@ -123,6 +123,8 @@ pub(super) fn literal(value: Value) -> TokenStream {
         Value::U64(n) => quote!(#n),
         Value::I64(n) => quote!(#n),
         Value::Bool(b) => quote!(#b),
+        Value::F32Bits(bits) => quote!(#primitive::f32::from_bits(#bits)),
+        Value::F64Bits(bits) => quote!(#primitive::f64::from_bits(#bits)),
         _ => unreachable!("verified literal"),
     }
 }
@@ -372,7 +374,7 @@ fn transaction(
             .iter()
             .find_map(|arg| match arg {
                 Argument::TypedArena(len, id) => {
-                    let ty = rust_type(program, Type::Struct(*id));
+                    let ty = rust_type(program, program.values().node_type(*id).unwrap());
                     Some(quote!(#runtime::spi::TypedArena<#len,#ty>))
                 }
                 Argument::Arena(len) => {
@@ -409,7 +411,7 @@ fn transaction(
                 fields.extend(quote!(#arg: primitive::usize,));
                 if let Argument::Pool(len) | Argument::TypedPool(len, _) = kind {
                     let record = kind.node_id().map(|id| {
-                        let ty = rust_type(program, Type::Struct(id));
+                        let ty = rust_type(program, program.values().node_type(id).unwrap());
                         quote!(,#ty)
                     });
                     let worker = format_ident!("_worker{i}");
@@ -419,7 +421,7 @@ fn transaction(
                 } else if let Argument::Arena(len) = kind {
                     params.extend(quote!(#arg: super::TArena<'s,B,{N},#len>,));
                 } else if let Argument::TypedArena(len, id) = kind {
-                    let ty = rust_type(program, Type::Struct(*id));
+                    let ty = rust_type(program, program.values().node_type(*id).unwrap());
                     params.extend(quote!(#arg: super::TArena<'s,B,{N},#len,#ty>,));
                 } else if let Argument::Array(len, ty) = kind {
                     let ty = rust_type(program, *ty);
@@ -504,7 +506,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
         let reservation = match arg {
             Argument::Pool(len) => quote!(#runtime::spi::Pool<#len,#policy>),
             Argument::TypedPool(len, id) => {
-                let ty = rust_type(program, Type::Struct(id));
+                let ty = rust_type(program, program.values().node_type(id).unwrap());
                 quote!(#runtime::spi::TypedPool<#len,#ty,#policy>)
             }
             _ => unreachable!(),
@@ -607,7 +609,7 @@ fn value(program: &VerifiedProgram, v: Value) -> TokenStream {
             quote!(self.#arg)
         }
         Value::Register(i) => TokenTree::Ident(register(i)).into(),
-        v => literal(v),
+        v => literal(v, quote!(primitive)),
     }
 }
 
@@ -634,7 +636,35 @@ pub(super) fn comparison(op: stm_ir::CompareOp, a: TokenStream, b: TokenStream) 
     quote!(#method(&(#a), &(#b)))
 }
 
-fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> TokenStream {
+// Only arithmetic results are canonicalized. Copies and sign changes must
+// preserve even a signaling NaN's quiet bit and payload.
+pub(super) fn float_binary(t: Type, ty: &TokenStream, result: TokenStream) -> TokenStream {
+    let nan = match t {
+        Type::F32 => quote!(0x7fc0_0000u32),
+        Type::F64 => quote!(0x7ff8_0000_0000_0000u64),
+        _ => unreachable!("verified float operation"),
+    };
+    quote!({
+        let _result: #ty = #result;
+        if #ty::is_nan(_result) { #ty::from_bits(#nan) } else { _result }
+    })
+}
+
+pub(super) fn float_neg(t: Type, ty: &TokenStream, operand: TokenStream) -> TokenStream {
+    let sign = match t {
+        Type::F32 => quote!(0x8000_0000u32),
+        Type::F64 => quote!(0x8000_0000_0000_0000u64),
+        _ => unreachable!("verified float operation"),
+    };
+    quote!(#ty::from_bits(#ty::to_bits(#operand) ^ #sign))
+}
+
+fn expression(
+    program: &VerifiedProgram,
+    expr: Expression,
+    t: Type,
+    ty: &TokenStream,
+) -> TokenStream {
     let value = |v| value(program, v);
     let checked = |a, b, op: TokenStream| {
         let (a, b) = (value(a), value(b));
@@ -741,6 +771,20 @@ fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> 
         Expression::SameSlot(a, b) => {
             let (a, b) = (argument(a), argument(b));
             quote!(self.#a == self.#b)
+        }
+        Expression::FloatNeg(v) => float_neg(t, ty, value(v)),
+        Expression::FloatAdd(a, b)
+        | Expression::FloatSub(a, b)
+        | Expression::FloatMul(a, b)
+        | Expression::FloatDiv(a, b) => {
+            let (a, b) = (value(a), value(b));
+            let op = match expr {
+                Expression::FloatAdd(..) => quote!(+),
+                Expression::FloatSub(..) => quote!(-),
+                Expression::FloatMul(..) => quote!(*),
+                _ => quote!(/),
+            };
+            float_binary(t, ty, quote!((#a) #op (#b)))
         }
         Expression::CheckedAdd(a, b) => checked(a, b, quote!(checked_add)),
         Expression::CheckedSub(a, b) => checked(a, b, quote!(checked_sub)),
@@ -960,7 +1004,7 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             Instruction::Let(dst, expr) => {
                 let reg = register(dst);
                 let ty = rust_type(program, program.registers()[dst]);
-                let expr = expression(program, expr, &ty);
+                let expr = expression(program, expr, program.registers()[dst], &ty);
                 code.extend(quote!(let #reg: #ty = #expr;));
             }
             Instruction::Free(..) => unreachable!("verified pool expansion"),
@@ -1091,6 +1135,10 @@ fn node_access(
                     quote!(<#ty as _EnumValue>::decode(&[#(#words),*]).map_err(|_| Fault::OutOfBounds)?)
                 }
                 Type::Bool => quote!(#low != 0),
+                Type::F32 => quote!(primitive::f32::from_bits(#low)),
+                Type::F64 => {
+                    quote!(primitive::f64::from_bits((#low as primitive::u64) | ((#high as primitive::u64) << 32)))
+                }
                 ty if ty == Type::I32 || ty.is_small_integer() => {
                     let ty = rust_type(program, ty);
                     quote!(#low as #ty)
@@ -1118,6 +1166,12 @@ fn node_access(
             }
             let high = matches!(step, EncodeHigh(_));
             let word = raw(f.word + usize::from(high));
+            let field = if f.ty.is_float() {
+                let ty = rust_type(program, f.ty);
+                quote!(#ty::to_bits(#field))
+            } else {
+                field
+            };
             if high {
                 quote!(let #word = ((#field) >> 32) as primitive::u32;)
             } else if f.ty.is_small_integer() && f.ty.is_signed() {

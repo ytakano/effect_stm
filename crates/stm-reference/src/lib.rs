@@ -33,6 +33,8 @@ pub enum Input {
     I32(i32),
     U64(u64),
     I64(i64),
+    F32Bits(u32),
+    F64Bits(u64),
     Bool(bool),
     Struct {
         id: usize,
@@ -55,6 +57,8 @@ pub enum Output {
     I32(i32),
     U64(u64),
     I64(i64),
+    F32Bits(u32),
+    F64Bits(u64),
     Bool(bool),
     Struct {
         id: usize,
@@ -77,6 +81,8 @@ pub enum Scalar {
     I32(i32),
     U64(u64),
     I64(i64),
+    F32Bits(u32),
+    F64Bits(u64),
     Bool(bool),
 }
 impl Scalar {
@@ -97,7 +103,7 @@ impl Scalar {
             Self::I32(n) => n.into(),
             Self::U64(n) => n.into(),
             Self::I64(n) => n.into(),
-            Self::Bool(_) => unreachable!("verified integer"),
+            Self::Bool(_) | Self::F32Bits(_) | Self::F64Bits(_) => unreachable!("verified integer"),
         }
     }
 
@@ -142,7 +148,50 @@ impl Scalar {
             Self::I32(_) => Type::I32,
             Self::U64(_) => Type::U64,
             Self::I64(_) => Type::I64,
+            Self::F32Bits(_) => Type::F32,
+            Self::F64Bits(_) => Type::F64,
             Self::Bool(_) => Type::Bool,
+        }
+    }
+}
+
+// Both interpreters operate at the declared width. Only binary arithmetic
+// canonicalizes NaNs. Copies and unary negation never enter the FPU.
+enum FloatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+macro_rules! float_binary {
+    ($float:ident, $bits:ty, $nan:expr) => {
+        fn $float(self, lhs: $bits, rhs: $bits) -> $bits {
+            let (a, b) = ($float::from_bits(lhs), $float::from_bits(rhs));
+            let result = match self {
+                Self::Add => a + b,
+                Self::Sub => a - b,
+                Self::Mul => a * b,
+                Self::Div => a / b,
+            };
+            if result.is_nan() {
+                $nan
+            } else {
+                result.to_bits()
+            }
+        }
+    };
+}
+
+impl FloatOp {
+    float_binary!(f32, u32, 0x7fc0_0000);
+    float_binary!(f64, u64, 0x7ff8_0000_0000_0000);
+
+    fn apply(self, a: Scalar, b: Scalar) -> Scalar {
+        match (a, b) {
+            (Scalar::F32Bits(x), Scalar::F32Bits(y)) => Scalar::F32Bits(self.f32(x, y)),
+            (Scalar::F64Bits(x), Scalar::F64Bits(y)) => Scalar::F64Bits(self.f64(x, y)),
+            _ => unreachable!("verified floating-point pair"),
         }
     }
 }
@@ -424,6 +473,8 @@ fn checked_request(
                 | (Input::I32(_), Argument::Typed(Type::I32))
                 | (Input::U64(_), Argument::Typed(Type::U64))
                 | (Input::I64(_), Argument::Typed(Type::I64))
+                | (Input::F32Bits(_), Argument::Typed(Type::F32))
+                | (Input::F64Bits(_), Argument::Typed(Type::F64))
                 | (Input::Bool(_), Argument::Typed(Type::Bool))
         ) {
             return Err(InputError::Type(index));
@@ -456,7 +507,10 @@ fn checked_request(
     unreachable!("the attempt limit is positive")
 }
 
-fn compare(op: CompareOp, order: Ordering) -> bool {
+fn compare(op: CompareOp, order: Option<Ordering>) -> bool {
+    let Some(order) = order else {
+        return op == CompareOp::Ne;
+    };
     match op {
         CompareOp::Eq => order.is_eq(),
         CompareOp::Ne => order.is_ne(),
@@ -467,13 +521,24 @@ fn compare(op: CompareOp, order: Ordering) -> bool {
     }
 }
 
-// The verifier pairs only scalars of the same type. Widening preserves
-// the entire signed and unsigned ranges, including both 64-bit extremes.
-fn scalar_rank(value: Scalar) -> i128 {
-    match value {
-        Scalar::Bool(b) => i128::from(b),
-        n => n.number(),
+// Derived equality is bitwise for traces. DSL comparisons use logical values.
+fn scalar_order(a: Scalar, b: Scalar) -> Option<Ordering> {
+    match (a, b) {
+        (Scalar::F32Bits(x), Scalar::F32Bits(y)) => {
+            f32::from_bits(x).partial_cmp(&f32::from_bits(y))
+        }
+        (Scalar::F64Bits(x), Scalar::F64Bits(y)) => {
+            f64::from_bits(x).partial_cmp(&f64::from_bits(y))
+        }
+        (Scalar::Bool(x), Scalar::Bool(y)) => Some(x.cmp(&y)),
+        _ => Some(a.number().cmp(&b.number())),
     }
+}
+
+fn field_order(mut fields: impl Iterator<Item = Option<Ordering>>) -> Option<Ordering> {
+    fields
+        .find(|&order| order != Some(Ordering::Equal))
+        .unwrap_or(Some(Ordering::Equal))
 }
 
 #[derive(Clone)]
@@ -493,10 +558,7 @@ fn put_enum(enums: &mut Vec<Option<EnumValue>>, dst: usize, value: EnumValue) {
 // reserves one register per possible field. Its encoding instead reserves
 // enough 32-bit words for the largest variant, followed by zero padding.
 fn root_type(program: &VerifiedProgram, id: usize) -> Type {
-    match program.values().definitions[id] {
-        stm_ir::TypeDef::Struct(_) => Type::Struct(id),
-        stm_ir::TypeDef::Enum(_) => Type::Enum(id),
-    }
+    program.values().node_type(id).expect("verified node type")
 }
 
 fn word_count(program: &VerifiedProgram, ty: Type) -> usize {
@@ -604,6 +666,8 @@ fn decode_scalar(ty: Type, words: &[u32]) -> Result<Scalar, Fault> {
         Type::Bool => Scalar::Bool(low == 1),
         Type::U32 | Type::NodeRef(_) => Scalar::U32(low),
         Type::I32 => Scalar::I32(i32::from_le_bytes(low.to_le_bytes())),
+        Type::F32 => Scalar::F32Bits(low),
+        Type::F64 => Scalar::F64Bits(u64::from(low) | u64::from(words[1]) << 32),
         Type::U64 | Type::I64 => {
             Scalar::bits(ty, i128::from(low) + i128::from(words[1]) * (1i128 << 32))
         }
@@ -634,6 +698,11 @@ fn decode_enum(program: &VerifiedProgram, id: usize, words: &[u32]) -> Result<En
 }
 
 fn encode_scalar(field: Scalar, words: &mut [u32]) -> usize {
+    let field = match field {
+        Scalar::F32Bits(bits) => Scalar::U32(bits),
+        Scalar::F64Bits(bits) => Scalar::U64(bits),
+        other => other,
+    };
     let radix = 1i128 << 32;
     words[0] = match field {
         Scalar::Bool(b) => u32::from(b),
@@ -1014,15 +1083,13 @@ fn evaluate(
             let leaf = |x, y| {
                 if let Some((tag, fields)) = enum_parts(x) {
                     let (other_tag, other) = enum_parts(y).expect("verified enum pair");
-                    tag.cmp(&other_tag).then_with(|| {
-                        fields
-                            .iter()
-                            .copied()
-                            .map(scalar_rank)
-                            .cmp(other.iter().copied().map(scalar_rank))
-                    })
+                    if tag != other_tag {
+                        Some(tag.cmp(&other_tag))
+                    } else {
+                        field_order(fields.iter().zip(other).map(|(&a, &b)| scalar_order(a, b)))
+                    }
                 } else {
-                    scalar_rank(value(x)).cmp(&scalar_rank(value(y)))
+                    scalar_order(value(x), value(y))
                 }
             };
             // Records flatten embedded structs in declaration order,
@@ -1030,13 +1097,13 @@ fn evaluate(
             let order = match (a, b) {
                 (Value::Record(i), Value::Record(j)) => {
                     let records = &program.values().records;
-                    records[i]
-                        .fields
-                        .iter()
-                        .zip(records[j].fields.iter())
-                        .map(|(x, y)| leaf(x.1, y.1))
-                        .find(|o| !o.is_eq())
-                        .unwrap_or(Ordering::Equal)
+                    field_order(
+                        records[i]
+                            .fields
+                            .iter()
+                            .zip(records[j].fields.iter())
+                            .map(|(x, y)| leaf(x.1, y.1)),
+                    )
                 }
                 _ => leaf(a, b),
             };
@@ -1177,6 +1244,15 @@ fn evaluate(
                     Expression::BitAnd(a, b) => Scalar::bits(ty, number(a) & number(b)),
                     Expression::BitOr(a, b) => Scalar::bits(ty, number(a) | number(b)),
                     Expression::BitXor(a, b) => Scalar::bits(ty, number(a) ^ number(b)),
+                    Expression::FloatNeg(v) => match value(v) {
+                        Scalar::F32Bits(n) => Scalar::F32Bits(n ^ (1 << 31)),
+                        Scalar::F64Bits(n) => Scalar::F64Bits(n ^ (1 << 63)),
+                        _ => unreachable!("verified floating-point operand"),
+                    },
+                    Expression::FloatAdd(a, b) => FloatOp::Add.apply(value(a), value(b)),
+                    Expression::FloatSub(a, b) => FloatOp::Sub.apply(value(a), value(b)),
+                    Expression::FloatMul(a, b) => FloatOp::Mul.apply(value(a), value(b)),
+                    Expression::FloatDiv(a, b) => FloatOp::Div.apply(value(a), value(b)),
                     Expression::CheckedNeg(v) => Scalar::checked(ty, -number(v))?,
                     Expression::CheckedCast(_, v) => Scalar::checked(ty, number(v))?,
                     Expression::CheckedAdd(a, b) => Scalar::checked(ty, number(a) + number(b))?,
@@ -1284,6 +1360,8 @@ fn evaluate(
                         Scalar::I32(n) => Output::I32(n),
                         Scalar::U64(n) => Output::U64(n),
                         Scalar::I64(n) => Output::I64(n),
+                        Scalar::F32Bits(n) => Output::F32Bits(n),
+                        Scalar::F64Bits(n) => Output::F64Bits(n),
                         Scalar::Bool(b) => Output::Bool(b),
                     });
                 };
@@ -1307,6 +1385,8 @@ fn operand(v: Value, inputs: &[Input], registers: &[Scalar], payloads: &[Vec<Sca
         Value::I32(n) => Scalar::I32(n),
         Value::U64(n) => Scalar::U64(n),
         Value::I64(n) => Scalar::I64(n),
+        Value::F32Bits(n) => Scalar::F32Bits(n),
+        Value::F64Bits(n) => Scalar::F64Bits(n),
         Value::Bool(b) => Scalar::Bool(b),
         Value::Scalar(i) => match inputs[i] {
             Input::Scalar(n) => Scalar::U32(n),
@@ -1317,6 +1397,8 @@ fn operand(v: Value, inputs: &[Input], registers: &[Scalar], payloads: &[Vec<Sca
             Input::I32(n) => Scalar::I32(n),
             Input::U64(n) => Scalar::U64(n),
             Input::I64(n) => Scalar::I64(n),
+            Input::F32Bits(n) => Scalar::F32Bits(n),
+            Input::F64Bits(n) => Scalar::F64Bits(n),
             Input::Bool(b) => Scalar::Bool(b),
             _ => unreachable!(),
         },

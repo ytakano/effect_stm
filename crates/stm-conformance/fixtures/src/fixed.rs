@@ -65,6 +65,14 @@ pub(super) fn inject(module: &stm_compiler::Module, source: TokenStream) -> Toke
                 const CELLS:usize=1;
                 fn valid(_: &[u32], _:u32)->bool {true}
             }
+            impl NodeValue for f32 {
+                const CELLS:usize=1;
+                fn valid(words: &[u32], _:u32)->bool {words.len()==1}
+            }
+            impl NodeValue for f64 {
+                const CELLS:usize=2;
+                fn valid(words: &[u32], _:u32)->bool {words.len()==2}
+            }
             #(#nodes)*
             pub(crate) struct Image<B: ::stm::Backend,const N:usize,P=()> {
                 db: Stm<B,N,P,()>,

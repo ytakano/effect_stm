@@ -258,7 +258,7 @@ impl NodeOperation {
         } else {
             for field in fields.clone().filter(encoded) {
                 op.steps.push(Encode(field));
-                if field.ty.integer_bits() == Some(64) {
+                if field.ty.scalar_words() == 2 {
                     op.steps.push(EncodeHigh(field));
                 }
             }

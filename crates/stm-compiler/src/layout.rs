@@ -218,13 +218,13 @@ pub(crate) fn validate(layouts: &mut [Layout], values: &Values, lists: Option<u3
                         ));
                     }
                     reservation = true;
-                    field.cells = match id {
+                    field.cells = match id.or_else(|| field.ty.float_node_id()) {
                         Some(i) => values.node_cells(i).unwrap(),
                         None if field.ty == Type::U32 => 1,
                         _ => {
                             return Err(Error::new(
                                 field.element.span(),
-                                "expected u32 or a declared node type",
+                                "expected u32, f32, f64 or a declared node type",
                             ));
                         }
                     };
