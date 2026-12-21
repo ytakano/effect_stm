@@ -7,7 +7,7 @@
 
 [区画追加の D4](segmented_pool.md#5-実装順とマージ条件) 完了後、まず32ビットの `SeqCst` 版で
 RB1〜RB5 を実装・検証した。区画版の拡張後、[版幅切替の VW1〜VW4](version_width.md) で選択可能にする64ビット版にも
-同じ保守契約を適用し、両段階の完了後に [WM1](rust_stm_implementation_plan.md#メモリ順序の検証と最適化) へ進む。
+同じ保守契約を適用し、続く [`SeqCst` を維持した最適化（OPT1〜OPT5）](seq_cst_optimization.md)でもこの契約を守る。
 RB1 の[固定長 TL2 と保守 API](../crates/stm-backends/README.md#固定長-tl2-の排他保守)、
 RB2 の[固定長 NOrec](../crates/stm-backends/README.md#固定長-norec-の排他保守)と[両方式の区画版](../crates/stm-host/README.md#区画版の排他保守と再開)、
 RB3 の[固定長 Multiverse](../crates/stm-backends/README.md#multiverse-の排他保守)と[固定長 2PLSF](../crates/stm-backends/README.md#2plsf-の排他保守)、
@@ -131,7 +131,7 @@ NOrec は `O(1 + S + H + QL)` で、ワーカー別のリストが J 本あれ�
 | [x] RB2　NOrec・両方式の区画版 | NOrec の再検証後の上限検査も試す。2区画以上をまたぐ更新と中止、予約・公開・取消しそれぞれの枯渇を再現。保守後に正しい権利で一度だけ処理を完了し、未公開領域の観測、リーク、二重解放、予算の過不足がない |
 | [x] RB3　Multiverse・2PLSF | 旧版2枠を使って読者が退出した後、同じ版番号でも古い値が復活しない。優先順位発行で枯渇させ、解放後に保守すると順位1から再び調停できる |
 | [x] RB4　DCTL・DCOTL | 時計飽和と共有 ID 枯渇を別々に再現。複数ストアで作業領域を移しても他ストアの書き手と ID が保持され、同一版の書き手交代・未読上書き・自己ロック下の検証が正しい |
-| [x] RB5　横断検証・費用・文書 | 下記の検査に合格し、利用例、対応表、制約、理論上限と実測を記録。保守前の終了と再共有後の開始の同期を WM1 に引き継ぐ |
+| [x] RB5　横断検証・費用・文書 | 下記の検査に合格し、利用例、対応表、制約、理論上限と実測を記録。保守前の終了と再共有後の開始に必要な同期を記録する |
 
 保守対象の6方式で試験用の小さい上限と実際の上限付近を使い、最後の発行、次の発行の拒否、読取専用試行、
 保守、再更新を複数周期で検査する。初期状態、上限前、連続保守、空ストア、検査失敗も含める。
@@ -154,4 +154,6 @@ G05 と短縮試験の120・280・96行を確認する。
 3. [Issue #7](https://github.com/ytakano/effect_stm/issues/7) のクローズとローカルへの反映を確認した。
    64ビット版は版幅選択の専用ブランチで実装する。
 4. 版幅選択に入る前に、[区画版の7方式対応](https://github.com/ytakano/effect_stm/issues/9)、[空き管理の拡張と縮小](https://github.com/ytakano/effect_stm/issues/10)、[区画表のスナップショット](https://github.com/ytakano/effect_stm/issues/11)を順に統合する。
-   その後、VW1〜VW4 で両幅の保守を検証してから WM1〜WM2 に進む。
+   その後、VW1〜VW4 で両幅の保守を検証し、VW4 の実装を OPT1〜OPT5 の比較基準として保存する。
+5. OPT5 で採用構成を固定する。全候補を見送る場合は VW4 の実装を使う。
+   両幅で保守前の全利用者の停止と再共有後の開始に必要な同期をこの構成で確認し、[WM1〜WM2](rust_stm_implementation_plan.md#メモリ順序の検証と最適化) に引き継ぐ。

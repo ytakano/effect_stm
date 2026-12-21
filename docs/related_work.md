@@ -100,7 +100,7 @@ EffectSTM は Stable Rust 上で `stm_module!` が受理する構文を限定す
 | ライブラリ | 公開資料で確認できる設計 | 計画との比較 |
 |---|---|---|
 | [stm 0.4.0](https://docs.rs/stm/latest/stm/) | `atomically` にクロージャを渡し、`&mut Transaction` と `TVar` で操作を合成する。I/O を避けることや、エラーを `?` で伝播することを利用者に求める | 副作用の扱いを比較する基準。EffectSTM では任意の本体を渡す経路を閉じ、エラー伝播も生成する |
-| [fast-stm 0.7.1](https://docs.rs/fast-stm/latest/fast_stm/) | `stm` の派生。読み書きの記録に使うマップを `hash-registers` で変更できる。`wait-on-retry` で明示的な再試行時に変更を待つ | ログ表現と待機方針の両方が性能に影響する。初版の方式間比較では固定長配列の線形探索に統一する |
+| [fast-stm 0.7.1](https://docs.rs/fast-stm/latest/fast_stm/) | `stm` の派生。読み書きの記録に使うマップを `hash-registers` で変更できる。`wait-on-retry` で明示的な再試行時に変更を待つ | ログ表現と待機方針の両方が性能に影響する。[OPT2](../plan/seq_cst_optimization.md) で固定長配列の線形探索と他の候補を比較し、方式間の測定では探索方法を統一する |
 | [optx-stm 0.1.2](https://docs.rs/crate/optx-stm/latest/source/README.md) | `tx(mode, closure)` から `Global`（NOrec 系）、`PerObject`（TL2 系）、`Adaptive` を選ぶ。資料では読み書きの集合を `HashMap` で表す | **同名の Global に注意。** 同ライブラリでは共通版を使う方式を指す。計画の `global-try` は本体実行前からストア全体を排他する。計画ではストア生成時に方式を固定する |
 | [xstm 0.1.0](https://docs.rs/crate/xstm/latest) | TL2 を採用し、`TVar<T>` の値に `Copy` を要求する。再実行できる処理を書くよう案内している | 格納型の制約と並行読取の同期は別の論点。計画は共有値を `AtomicU32` に絞る |
 | [kovan-stm 0.2.3](https://docs.rs/kovan-stm/latest/kovan_stm/) | TL2 系の共通時計とコミット時ロックを使い、旧データの回収を Kovan の `retire` に委ねる | 初版ではセルを再利用せず、値を直接格納する。将来、参照先を差し替える設計に広げる際の比較対象 |
