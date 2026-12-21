@@ -1,7 +1,7 @@
 # I27　公開セル API の廃止と型付き Layout への移行
 
 [Issue #27](https://github.com/ytakano/effect_stm/issues/27) を [実装計画 第9.2節](rust_stm_implementation_plan.md#92-実装順) の I21 に続く作業とする。
-専用ブランチで I27-1〜8 を実装し、PR のマージとローカルの `main` への反映を終えてから M6-3b・M6-3c に進む。
+専用ブランチで I27-1〜8 を実装した。[PR #31](https://github.com/ytakano/effect_stm/pull/31) のマージとローカルの `main` への反映を終えてから M6-3b・M6-3c に進む。
 
 アプリケーションは型付きの値、領域、領域内の論理添字だけを扱う。`u32` は通常の値型として残す。
 バックエンドの `AtomicU32`、`SeqCst`、セル単位のログ、コミット手順と `stm-spi` の契約は維持する。
@@ -144,8 +144,10 @@ let growth = GrowthPolicy { max_additions: 2, max_resubmissions: 3 };
 let report = stm_host::run_with_growth(call, &mut cx, policy, &mut manager, growth);
 ```
 
-生成した `Call` は `run(self, ...)` または `run_with_growth` で消費される。自動拡張時は同じ束縛済み入力を借用し、
-再投入ごとに独立した要求を開始する。任意のコールバックを取引本体に渡さない。
+領域を引数に取る通常の DSL では `run(self, ...)` が `Call` を消費する。
+コンテナの `run(&self, ...)` は `Call` を借用する。
+`run_with_growth` はどちらの `Call` も消費し、内部で同じ束縛済み入力を借用して再投入ごとに独立した要求を開始する。
+任意のコールバックを取引本体に渡さない。
 [区画追加と再投入](../crates/stm-host/README.md#空き不足からの拡張と再投入)を次の順で利用する。
 
 1. 各要求は初回の `begin` から数え、競合だけを `max_attempts` まで再試行する。
