@@ -1,0 +1,10 @@
+backend,phase,touched_bytes_below_return_address
+global-try,initialize,14464
+global-try,fill,1224
+global-try,composite,1448
+tl2-bounded,initialize,41168
+tl2-bounded,fill,1368
+tl2-bounded,composite,1432
+norec-bounded,initialize,18576
+norec-bounded,fill,1224
+norec-bounded,composite,1464

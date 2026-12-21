@@ -916,7 +916,7 @@ D1〜D5bの詳細は[区画追加の実装順とマージ条件](segmented_pool.
 | [x] | [OPT10　統合検証と基準版の確定](../bench/opt/precision.md#opt10-の判定) ／ OPT7・OPT8・OPT9 | 単独で全条件を満たす候補はなく、併用対象なし。両幅・両ストアで回帰検査 | WM1 用の実装と設定を固定。OPT5 と同じ VW4 を維持 |
 | [x] | [WM1　検証設計](weak_memory.md) ／ OPT10 | 方式ごとに順序を変える箇所と検証手法を選ぶ | 固定長・区画別に必要な同期、禁止する観測、実装とモデルの対応表を記録 |
 | [x] | [WM2　候補の実装と安全性検証](../verification/weak-memory/README.md) ／ WM1 | 弱メモリ下の履歴と失敗経路を検査 | 構成別に検証範囲・反例・打切り・未検証部分を記録し、参加可否を判定 |
-| [ ] | [I18　合成可能なトランザクション対応データ構造](transactional_containers.md) ／ WM2 | 同じストア上の複数のコンテナ操作を一つの DSL 取引で確定できる API を提供 | Issue #18 の全対象で参照実装との照合・共通適合試験を通し、単一 Mutex・分割 Mutex・STM の比較評価と利用例・契約の文書化を完了 |
+| [x] | [I18　合成可能なトランザクション対応データ構造](transactional_containers.md) ／ WM2 | 同じストア上の複数のコンテナ操作を一つの DSL 取引で確定できる API を提供 | Issue #18 の全対象で参照実装との照合・共通適合試験を通し、単一 Mutex・分割 Mutex・STM の比較評価と利用例・契約の文書化を完了 |
 
 [WM2 の判定](../verification/weak-memory/README.md#判定と-wm3-への引継ぎ)では、7 方式の 8 候補を個別に検査した。
 同期付きの引渡しなど方式別の前提を満たす固定長 13 構成と FreeList 区画版 15 構成を安全性の面から比較可能とした。
@@ -924,6 +924,11 @@ D1〜D5bの詳細は[区画追加の実装順とマージ条件](segmented_pool.
 既定は全方式で `SeqCst` を維持する。
 
 #### I18　Issue #18 の詳細設計からマージ後の確認まで
+
+[Issue #18](https://github.com/ytakano/effect_stm/issues/18) の[利用例と契約](transactional_containers.md)、
+[通常起動での比較結果](../bench/containers/README.md)を参照する。
+I18 は版管理語32ビット、Global Lock・TL2・NOrec と単一・分割 Mutex を対象とした。
+HX90 専用起動での本測定は後続工程で扱う。
 
 1. WM2 完了後、最新の `main` から Issue #18 専用のブランチを作成する。
 2. **詳細設計は `gpt-6.3-astra`（推論レベル `high`）で行う。** 固定容量の RingQueue・RingDeque、ブロック単位で自動伸縮する VecDeque、型付き List、B+木の TreeMap・TreeSet、文字列を対象に、取引の合成と中止時の巻き戻し、容量・ログ・一時領域の上限、段階別の検証条件を定める。

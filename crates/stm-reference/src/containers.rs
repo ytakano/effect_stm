@@ -1,0 +1,846 @@
+//! Sequential semantics for store-bound transactions. This host-only model
+//! uses standard collections and stages a private copy until Return. It
+//! models logical limits and shared pool capacity, not backend conflicts,
+//! generation counters, log sizes or the cost of accessing physical words.
+
+use std::collections::{BTreeMap, VecDeque};
+use stm_ir::{
+    Definitions, StructDef, Type, Value as Literal,
+    containers::{Binary, Kind, Method, Operation, Step, Store, Ty},
+};
+use stm_spi::Fault;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    Invalid,
+    Empty,
+    Full,
+    Missing,
+    Limit,
+    PoolExhausted,
+    Stm(Fault),
+}
+type Result<T> = std::result::Result<T, Failure>;
+
+/// Fields, variants and symbols use declaration or registration order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Value {
+    Unit,
+    Bool(bool),
+    U32(u32),
+    I32(i32),
+    U64(u64),
+    I64(i64),
+    Struct {
+        id: usize,
+        fields: Vec<Value>,
+    },
+    Enum {
+        id: usize,
+        tag: usize,
+        fields: Vec<Value>,
+    },
+    SymbolId(u32, u32),
+    FixedStr(String),
+}
+
+const WORD: Ty = Ty::Value(Type::U32);
+const BOOL: Ty = Ty::Value(Type::Bool);
+
+impl Value {
+    fn matches(&self, ty: Ty, defs: &Definitions, symbols: u64) -> bool {
+        use Value::*;
+        let record = |d: &StructDef, fields: &[Value]| {
+            d.fields.len() == fields.len()
+                && d.fields
+                    .iter()
+                    .zip(fields)
+                    .all(|((_, t), v)| t.is_scalar() && v.matches(Ty::Value(*t), defs, symbols))
+        };
+        match (self, ty) {
+            (U32(_), WORD)
+            | (Bool(_), BOOL)
+            | (I32(_), Ty::Value(Type::I32))
+            | (U64(_), Ty::Value(Type::U64))
+            | (I64(_), Ty::Value(Type::I64)) => true,
+            (Struct { id, fields }, Ty::Value(Type::Struct(t))) if *id == t => {
+                defs.structure(t).is_some_and(|d| record(d, fields))
+            }
+            (Enum { id, tag, fields }, Ty::Value(Type::Enum(t))) if *id == t => defs
+                .enumeration(t)
+                .and_then(|d| d.variants.get(*tag))
+                .is_some_and(|d| record(d, fields)),
+            (FixedStr(s), Ty::FixedStr(n @ 1..=124)) => s.len() <= n as usize,
+            (SymbolId(table, index), Ty::SymbolId) => {
+                *table != 0 && *table == (symbols >> 32) as u32 && *index < symbols as u32
+            }
+            _ => false,
+        }
+    }
+
+    fn word(&self) -> Result<u32> {
+        if let Self::U32(n) = self {
+            Ok(*n)
+        } else {
+            Err(Failure::Invalid)
+        }
+    }
+
+    fn boolean(&self) -> Result<bool> {
+        if let Self::Bool(b) = self {
+            Ok(*b)
+        } else {
+            Err(Failure::Invalid)
+        }
+    }
+
+    fn binary(&self, ty: Ty, op: Binary, other: &Value) -> Result<(Ty, Value)> {
+        use Binary::*;
+        macro_rules! checked {
+            ($a:expr, $b:expr, $variant:ident) => {{
+                let n = match op {
+                    Add => $a.checked_add(*$b),
+                    Sub => $a.checked_sub(*$b),
+                    Mul => $a.checked_mul(*$b),
+                    Div => $a.checked_div(*$b),
+                    Rem => $a.checked_rem(*$b),
+                    _ => return Err(Failure::Invalid),
+                }
+                .ok_or(Failure::Stm(Fault::Arithmetic))?;
+                return Ok((ty, Value::$variant(n)));
+            }};
+        }
+        let b = match op {
+            Lt => self < other,
+            Eq => self == other,
+            Ne => self != other,
+            Gt => self > other,
+            Le => self <= other,
+            Ge => self >= other,
+            _ => match (self, other) {
+                (Self::U32(a), Self::U32(b)) => checked!(a, b, U32),
+                (Self::I32(a), Self::I32(b)) => checked!(a, b, I32),
+                (Self::U64(a), Self::U64(b)) => checked!(a, b, U64),
+                (Self::I64(a), Self::I64(b)) => checked!(a, b, I64),
+                _ => return Err(Failure::Invalid),
+            },
+        };
+        Ok((BOOL, Self::Bool(b)))
+    }
+}
+
+// A rank partitions each level by page occupancy. We never store child
+// pointers, separator keys or values here. This accounts for pool pressure
+// independently of the map used to answer all lookup and order queries.
+#[derive(Clone, Default)]
+struct Occupancy(Vec<Vec<usize>>);
+
+impl Occupancy {
+    fn locate(level: &[usize], mut rank: usize) -> (usize, usize) {
+        for (index, &count) in level.iter().enumerate() {
+            if rank < count {
+                return (index, rank);
+            }
+            rank -= count;
+        }
+        unreachable!("rank inside the existing tree")
+    }
+
+    fn insert(&mut self, mut rank: usize, f: usize, h: usize) -> Result<()> {
+        if self.0.is_empty() {
+            self.0.push(vec![1]);
+            return Ok(());
+        }
+        // A key in a gap belongs in its predecessor's leaf.
+        rank = rank.saturating_sub(1);
+        for level in &mut self.0 {
+            let (page, _) = Self::locate(level, rank);
+            level[page] += 1;
+            if level[page] <= f {
+                return Ok(());
+            }
+            level[page] = f / 2;
+            level.insert(page + 1, f / 2 + 1);
+            rank = page;
+        }
+        if self.0.len() == h {
+            return Err(Failure::Limit);
+        }
+        self.0.push(vec![2]);
+        Ok(())
+    }
+
+    fn remove(&mut self, mut rank: usize, f: usize) {
+        for i in 0..self.0.len() {
+            let (page, _) = Self::locate(&self.0[i], rank);
+            self.0[i][page] -= 1;
+            if i + 1 == self.0.len() {
+                if self.0[i][0] == 0 || (i > 0 && self.0[i][0] == 1) {
+                    self.0.pop();
+                }
+                break;
+            }
+            if self.0[i][page] >= f / 2 {
+                break;
+            }
+            let (_, child) = Self::locate(&self.0[i + 1], page);
+            let sibling = if child == 0 { page + 1 } else { page - 1 };
+            if self.0[i][sibling] > f / 2 {
+                self.0[i][sibling] -= 1;
+                self.0[i][page] += 1;
+                break;
+            }
+            rank = page.max(sibling);
+            self.0[i].remove(rank);
+            self.0[i][rank - 1] = f - 1;
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Sequence {
+    values: VecDeque<Value>,
+    blocks: VecDeque<u32>,
+}
+
+impl Sequence {
+    fn push(&mut self, kind: Kind, front: bool, value: Value) -> Result<()> {
+        let n = self.values.len();
+        if n == u32::MAX as usize {
+            return Err(Failure::Full);
+        }
+        match kind {
+            Kind::RingQueue(_, c) | Kind::RingDeque(_, c) if n >= c as usize => {
+                return Err(Failure::Full);
+            }
+            Kind::VecDeque(_, b) => {
+                let end = if front {
+                    self.blocks.front_mut()
+                } else {
+                    self.blocks.back_mut()
+                };
+                if let Some(count) = end.filter(|count| **count < b) {
+                    *count += 1;
+                } else if front {
+                    self.blocks.push_front(1);
+                } else {
+                    self.blocks.push_back(1);
+                }
+            }
+            _ => {}
+        }
+        if front {
+            self.values.push_front(value);
+        } else {
+            self.values.push_back(value);
+        }
+        Ok(())
+    }
+
+    fn pop(&mut self, front: bool) -> Result<Value> {
+        let value = if front {
+            self.values.pop_front()
+        } else {
+            self.values.pop_back()
+        }
+        .ok_or(Failure::Empty)?;
+        let end = if front {
+            self.blocks.front_mut()
+        } else {
+            self.blocks.back_mut()
+        };
+        if let Some(count) = end {
+            *count -= 1;
+            if *count == 0 {
+                if front {
+                    self.blocks.pop_front();
+                } else {
+                    self.blocks.pop_back();
+                }
+            }
+        }
+        Ok(value)
+    }
+
+    fn locate(&self, index: usize, limit: usize) -> Result<usize> {
+        if index >= self.values.len() {
+            Err(Failure::Missing)
+        } else if index >= limit {
+            Err(Failure::Limit)
+        } else {
+            Ok(index)
+        }
+    }
+
+    fn call(&mut self, kind: Kind, op: Operation, args: &[&Value]) -> Result<Value> {
+        use Method::*;
+        let limit = op.limit.unwrap_or(0) as usize;
+        let list = &mut self.values;
+        match op.method {
+            Len => return Ok(Value::U32(list.len() as u32)),
+            PushFront | PushBack => self.push(kind, op.method == PushFront, args[0].clone())?,
+            PopFront | PopBack => return self.pop(op.method == PopFront),
+            PeekFront => return list.front().cloned().ok_or(Failure::Empty),
+            PeekBack => return list.back().cloned().ok_or(Failure::Empty),
+            Contains => {
+                let found = list.iter().take(limit).any(|v| v == args[0]);
+                if !found && limit < list.len() {
+                    return Err(Failure::Limit);
+                }
+                return Ok(Value::Bool(found));
+            }
+            At | Insert | Remove => {
+                let index = args[0].word()? as usize;
+                if op.method != Insert || index != list.len() {
+                    self.locate(index, limit)?;
+                }
+                if op.method == At {
+                    return Ok(self.values[index].clone());
+                }
+                if op.method == Remove {
+                    return self.values.remove(index).ok_or(Failure::Missing);
+                }
+                self.values.insert(index, args[1].clone());
+            }
+            _ => return Err(Failure::Invalid),
+        }
+        Ok(Value::Unit)
+    }
+}
+
+#[derive(Clone, Default)]
+struct Ordered {
+    data: BTreeMap<Value, Value>,
+    pages: Occupancy,
+}
+
+impl Ordered {
+    fn call(&mut self, f: usize, h: usize, op: Operation, args: &[&Value]) -> Result<Value> {
+        use Method::*;
+        let limit = op.limit.unwrap_or(0) as usize;
+        let map = &mut self.data;
+        match op.method {
+            Len => Ok(Value::U32(map.len() as u32)),
+            Get => map.get(args[0]).cloned().ok_or(Failure::Missing),
+            Contains => Ok(Value::Bool(map.contains_key(args[0]))),
+            Insert => {
+                let key = args[0];
+                let v = args.get(1).copied().unwrap_or(&Value::Unit);
+                if let Some(old) = map.get_mut(key) {
+                    *old = v.clone();
+                    return Ok(Value::Bool(false));
+                }
+                self.pages.insert(map.range(..key).count(), f, h)?;
+                map.insert(key.clone(), v.clone());
+                Ok(Value::Bool(true))
+            }
+            Remove => {
+                let key = args[0];
+                let old = map.remove(key).ok_or(Failure::Missing)?;
+                self.pages.remove(map.range(..key).count(), f);
+                Ok(old)
+            }
+            At => {
+                let index = args[0].word()? as usize;
+                if index >= limit {
+                    return Err(Failure::Limit);
+                }
+                map.keys().nth(index).cloned().ok_or(Failure::Missing)
+            }
+            Range | RangeAt => {
+                let hi = args[1].max(args[0]);
+                let mut range = map.range(args[0]..hi);
+                if op.method == RangeAt {
+                    let index = args[2].word()? as usize;
+                    if index >= limit {
+                        return Err(Failure::Limit);
+                    }
+                    return range
+                        .nth(index)
+                        .map(|(key, _)| key.clone())
+                        .ok_or(Failure::Missing);
+                }
+                let count = range.count();
+                if count > limit {
+                    return Err(Failure::Limit);
+                }
+                Ok(Value::U32(count as u32))
+            }
+            _ => Err(Failure::Invalid),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Field {
+    Var(u32),
+    Linear(Sequence),
+    Tree(Ordered),
+}
+
+/// Hooks for host-side differential checks. An observer can fail an attempt
+/// but cannot supply operands or change the result of a successful operation.
+/// The caller owns any observer state and decides when to publish it.
+pub trait Observer {
+    /// Called before each charged step. Parameter bindings are free.
+    fn tick(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// A checked operation with evaluated arguments and the collection
+    /// model's result. Called even when the operation fails logically.
+    fn operation(
+        &mut self,
+        _store: &Store,
+        _op: Operation,
+        _args: &[&Value],
+        _logical: &Result<Value>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl Observer for () {}
+
+/// An initially empty instance of a declared store. All variables start at zero.
+#[derive(Clone)]
+pub struct Model<'a> {
+    schema: &'a Store,
+    fields: Vec<Field>,
+    symbols: u64,
+}
+
+impl<'a> Model<'a> {
+    pub fn new(schema: &'a Store) -> Self {
+        let fields = schema
+            .fields()
+            .iter()
+            .map(|d| match d.kind {
+                Kind::Var => Field::Var(0),
+                Kind::Tree(..) => Field::Tree(Ordered::default()),
+                _ => Field::Linear(Sequence::default()),
+            })
+            .collect();
+        Self {
+            schema,
+            fields,
+            symbols: 0,
+        }
+    }
+
+    /// Bind to the frozen symbol table's (dictionary ID, entry count) key.
+    pub fn with_symbols(mut self, key: u64) -> Self {
+        self.symbols = key;
+        self
+    }
+
+    pub fn used_nodes(&self) -> usize {
+        self.schema
+            .fields()
+            .iter()
+            .zip(&self.fields)
+            .map(|(d, field)| match field {
+                Field::Var(_) => 0,
+                Field::Linear(seq) if matches!(d.kind, Kind::List(_)) => seq.values.len(),
+                Field::Linear(seq) => seq.blocks.len(),
+                Field::Tree(tree) => tree.pages.0.iter().map(Vec::len).sum(),
+            })
+            .sum()
+    }
+
+    // Called only after Store::verify has checked every field, destination
+    // and register type, including the optional scan limit.
+    fn apply(&mut self, op: Operation, args: &[&Value]) -> Result<Value> {
+        let kind = self.schema.fields()[op.field].kind;
+        let output = match &mut self.fields[op.field] {
+            Field::Var(v) if op.method == Method::Read => Value::U32(*v),
+            Field::Var(v) => {
+                *v = args[0].word()?;
+                Value::Unit
+            }
+            Field::Linear(seq) => {
+                if let Method::MoveTo(dst) = op.method {
+                    let value = if let Some(limit) = op.limit {
+                        let i = seq.locate(args[0].word()? as usize, limit as usize)?;
+                        seq.values.remove(i).ok_or(Failure::Missing)?
+                    } else {
+                        seq.pop(true)?
+                    };
+                    let Field::Linear(to) = &mut self.fields[dst] else {
+                        return Err(Failure::Invalid);
+                    };
+                    to.push(self.schema.fields()[dst].kind, false, value)?;
+                    Value::Unit
+                } else {
+                    seq.call(kind, op, args)?
+                }
+            }
+            Field::Tree(tree) => {
+                let Kind::Tree(_, _, f, h) = kind else {
+                    return Err(Failure::Invalid);
+                };
+                tree.call(f as usize, h as usize, op, args)?
+            }
+        };
+        if self.used_nodes() > self.schema.layout().1 as usize {
+            return Err(Failure::PoolExhausted);
+        }
+        Ok(output)
+    }
+
+    /// Evaluate one compiled transaction. Input validation precedes execution.
+    /// No step can publish a partial update, even if a later operation fails.
+    pub fn run(&mut self, signature: &[Ty], code: &[Step], inputs: &[Value]) -> Result<Value> {
+        self.run_observed(signature, code, inputs, &mut ())
+    }
+
+    /// Run one attempt, discarding staged changes on any observer failure.
+    pub fn run_observed(
+        &mut self,
+        signature: &[Ty],
+        code: &[Step],
+        inputs: &[Value],
+        observer: &mut impl Observer,
+    ) -> Result<Value> {
+        let defs = self.schema.definitions();
+        if signature.len() != inputs.len()
+            || !signature
+                .iter()
+                .zip(inputs)
+                .all(|(&t, v)| v.matches(t, defs, self.symbols))
+        {
+            return Err(Failure::Invalid);
+        }
+        let mut pending = self.clone();
+        let mut regs: Vec<(Ty, Value)> = Vec::with_capacity(code.len());
+        for step in code {
+            if !matches!(step, Step::Param(_)) {
+                observer.tick()?;
+            }
+            let reg = |i: usize| regs.get(i).ok_or(Failure::Invalid);
+            let unit = (Ty::Unit, Value::Unit);
+            let result = match step {
+                Step::Param(i) => (
+                    *signature.get(*i).ok_or(Failure::Invalid)?,
+                    inputs[*i].clone(),
+                ),
+                Step::Literal(lit) => match *lit {
+                    Literal::Constant(n) => (WORD, Value::U32(n)),
+                    Literal::Bool(b) => (BOOL, Value::Bool(b)),
+                    Literal::I32(n) => (Ty::Value(Type::I32), Value::I32(n)),
+                    Literal::U64(n) => (Ty::Value(Type::U64), Value::U64(n)),
+                    Literal::I64(n) => (Ty::Value(Type::I64), Value::I64(n)),
+                    _ => return Err(Failure::Invalid),
+                },
+                Step::Project(i, name) => {
+                    let Value::Struct { id, fields } = &reg(*i)?.1 else {
+                        return Err(Failure::Invalid);
+                    };
+                    let def = defs.structure(*id).ok_or(Failure::Invalid)?;
+                    let n = def
+                        .fields
+                        .iter()
+                        .position(|(s, _)| s == name)
+                        .ok_or(Failure::Invalid)?;
+                    (Ty::Value(def.fields[n].1), fields[n].clone())
+                }
+                Step::Call(op, ids) => {
+                    let mut args = Vec::new();
+                    let mut types = Vec::new();
+                    for &id in ids {
+                        let (ty, v) = reg(id)?;
+                        types.push(*ty);
+                        args.push(v);
+                    }
+                    let (ty, _) = self.schema.verify(*op, &types).ok_or(Failure::Invalid)?;
+                    let logical = pending.apply(*op, &args);
+                    observer.operation(self.schema, *op, &args, &logical)?;
+                    (ty, logical?)
+                }
+                Step::Binary(op, a, b) => {
+                    let (ty, x) = reg(*a)?;
+                    let (other, y) = reg(*b)?;
+                    if ty != other || *ty == Ty::Unit {
+                        return Err(Failure::Invalid);
+                    }
+                    x.binary(*ty, *op, y)?
+                }
+                Step::Not(i) => (BOOL, Value::Bool(!reg(*i)?.1.boolean()?)),
+                Step::Guard(i, code) => {
+                    if reg(*i)?.1.boolean()? {
+                        let fault = match code {
+                            Some(k) => Fault::Aborted(reg(*k)?.1.word()?),
+                            None => Fault::WouldBlock,
+                        };
+                        return Err(Failure::Stm(fault));
+                    }
+                    unit
+                }
+                Step::Check(i) => {
+                    if !reg(*i)?.1.boolean()? {
+                        return Err(Failure::Stm(Fault::WouldBlock));
+                    }
+                    unit
+                }
+                Step::Abort(i) => return Err(Failure::Stm(Fault::Aborted(reg(*i)?.1.word()?))),
+                Step::Retry => return Err(Failure::Stm(Fault::WouldBlock)),
+                Step::Return(i) => {
+                    let value = reg(*i)?.1.clone();
+                    self.fields = pending.fields;
+                    return Ok(value);
+                }
+            };
+            regs.push(result);
+        }
+        Err(Failure::Invalid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Method::*;
+    use Step::{Param, Return};
+    use Value::{Bool, U32};
+    use stm_ir::{EnumDef, TypeDef};
+
+    fn call(field: usize, method: Method, args: &[usize], limit: Option<u32>) -> Step {
+        Step::Call(
+            Operation {
+                field,
+                method,
+                limit,
+            },
+            args.to_vec(),
+        )
+    }
+
+    fn literal(n: u32) -> Step {
+        Step::Literal(Literal::Constant(n))
+    }
+
+    #[test]
+    fn register_or_abort_and_preserve_the_original_queue() {
+        let schema = Store::new(
+            Definitions::default(),
+            &[
+                Kind::RingQueue(WORD, 1),
+                Kind::Tree(WORD, Some(WORD), 4, 3),
+                Kind::Var,
+            ],
+            4,
+        )
+        .unwrap();
+        let mut model = Model::new(&schema);
+        let enqueue = [literal(17), call(0, PushBack, &[0], None), Return(0)];
+        assert_eq!(model.run(&[], &enqueue, &[]), Ok(U32(17)));
+        let register = [
+            Param(0),
+            literal(42),
+            call(0, PopFront, &[], None),
+            call(1, Insert, &[2, 1], None),
+            call(2, Write, &[1], None),
+            Step::Guard(0, Some(1)),
+            call(1, Get, &[2], None),
+            Return(6),
+        ];
+        assert_eq!(
+            model.run(&[BOOL], &register, &[Bool(true)]),
+            Err(Failure::Stm(Fault::Aborted(42)))
+        );
+        assert_eq!(model.used_nodes(), 0);
+        assert_eq!(
+            model.run(&[], &[call(2, Read, &[], None), Return(0)], &[]),
+            Ok(U32(0))
+        );
+        assert_eq!(model.run(&[], &enqueue, &[]), Err(Failure::Full));
+        assert_eq!(model.run(&[BOOL], &register, &[Bool(false)]), Ok(U32(42)));
+        assert_eq!(
+            model.run(&[BOOL], &register, &[Bool(false)]),
+            Err(Failure::Empty)
+        );
+        assert_eq!(model.used_nodes(), 1);
+    }
+
+    #[test]
+    fn mobile_nodes_and_end_blocks_share_the_same_capacity() {
+        let schema = Store::new(
+            Definitions::default(),
+            &[Kind::List(WORD), Kind::List(WORD), Kind::VecDeque(WORD, 2)],
+            2,
+        )
+        .unwrap();
+        let mut model = Model::new(&schema);
+        let fill = [
+            literal(0),
+            literal(3),
+            call(0, Insert, &[0, 1], Some(0)),
+            call(2, PushBack, &[0], None),
+            call(2, PushFront, &[1], None),
+            call(0, MoveTo(1), &[0], Some(1)),
+            call(1, At, &[0], Some(1)),
+            Return(6),
+        ];
+        assert_eq!(model.run(&[], &fill, &[]), Ok(U32(3)));
+        let need_block = [literal(5), call(2, PushFront, &[0], None), Return(0)];
+        assert_eq!(
+            model.run(&[], &need_block, &[]),
+            Err(Failure::PoolExhausted)
+        );
+        assert_eq!(model.used_nodes(), 2);
+        assert_eq!(
+            model.run(
+                &[],
+                &[literal(0), call(1, Remove, &[0], Some(1)), Return(1)],
+                &[]
+            ),
+            Ok(U32(3))
+        );
+        assert_eq!(model.run(&[], &need_block, &[]), Ok(U32(5)));
+        assert_eq!(
+            model.run(&[], &[call(2, PopFront, &[], None), Return(0)], &[]),
+            Ok(U32(5))
+        );
+        assert_eq!(model.used_nodes(), 1);
+    }
+
+    #[test]
+    fn tree_capacity_depends_on_splits_and_merges() {
+        let schema =
+            Store::new(Definitions::default(), &[Kind::Tree(WORD, None, 4, 5)], 4).unwrap();
+        let mut model = Model::new(&schema);
+        let add = [Param(0), call(0, Insert, &[0], None), Return(1)];
+        for i in 0..8 {
+            assert_eq!(model.run(&[WORD], &add, &[U32(i)]), Ok(Bool(true)));
+        }
+        assert_eq!(model.used_nodes(), 4);
+        assert_eq!(
+            model.run(&[WORD], &add, &[U32(8)]),
+            Err(Failure::PoolExhausted)
+        );
+        assert_eq!(model.run(&[WORD], &add, &[U32(1)]), Ok(Bool(false)));
+        let scan = [
+            literal(2),
+            literal(8),
+            call(0, Range, &[0, 1], Some(6)),
+            Return(2),
+        ];
+        assert_eq!(model.run(&[], &scan, &[]), Ok(U32(6)));
+        let remove = [
+            Param(0),
+            call(0, Remove, &[0], None),
+            call(0, Len, &[], None),
+            Return(2),
+        ];
+        for i in 0..8 {
+            assert_eq!(model.run(&[WORD], &remove, &[U32(i)]), Ok(U32(7 - i)));
+        }
+        assert_eq!(model.used_nodes(), 0);
+    }
+
+    #[test]
+    fn typed_strings_projection_and_symbol_ownership() {
+        let defs = Definitions::new(vec![
+            TypeDef::Struct(StructDef {
+                name: "Entry".into(),
+                fields: vec![("id".into(), Type::I64)],
+            }),
+            TypeDef::Enum(EnumDef {
+                name: "Status".into(),
+                variants: vec![StructDef {
+                    name: "Sent".into(),
+                    fields: vec![("seq".into(), Type::U32)],
+                }],
+            }),
+        ]);
+        let key = Ty::FixedStr(4);
+        let entry = Ty::Value(Type::Struct(0));
+        let status = Ty::Value(Type::Enum(1));
+        let schema = Store::new(
+            defs,
+            &[
+                Kind::Tree(key, Some(entry), 4, 2),
+                Kind::Tree(Ty::SymbolId, Some(status), 4, 2),
+            ],
+            2,
+        )
+        .unwrap();
+        let mut model = Model::new(&schema).with_symbols((7 << 32) | 2);
+        let save = [
+            Param(0),
+            Param(1),
+            call(0, Insert, &[0, 1], None),
+            call(0, Get, &[0], None),
+            Step::Project(3, "id".into()),
+            Return(4),
+        ];
+        let record = Value::Struct {
+            id: 0,
+            fields: vec![Value::I64(-2)],
+        };
+        assert_eq!(
+            model.run(
+                &[key, entry],
+                &save,
+                &[Value::FixedStr("木".into()), record.clone()]
+            ),
+            Ok(Value::I64(-2))
+        );
+        assert_eq!(
+            model.run(
+                &[key, entry],
+                &save,
+                &[Value::FixedStr("木々".into()), record]
+            ),
+            Err(Failure::Invalid)
+        );
+        let mark = [
+            Param(0),
+            Param(1),
+            call(1, Insert, &[0, 1], None),
+            call(1, Get, &[0], None),
+            Return(3),
+        ];
+        let sent = Value::Enum {
+            id: 1,
+            tag: 0,
+            fields: vec![U32(10)],
+        };
+        let typed = [Ty::SymbolId, status];
+        assert_eq!(
+            model.run(&typed, &mark, &[Value::SymbolId(8, 0), sent.clone()]),
+            Err(Failure::Invalid)
+        );
+        assert_eq!(
+            model.run(&typed, &mark, &[Value::SymbolId(7, 1), sent.clone()]),
+            Ok(sent)
+        );
+    }
+
+    #[test]
+    fn checked_operations_and_explicit_failure_discard_all_prior_steps() {
+        let schema = Store::new(Definitions::default(), &[Kind::Var], 0).unwrap();
+        let mut model = Model::new(&schema);
+        for (step, fault) in [
+            (Step::Abort(0), Fault::Aborted(u32::MAX)),
+            (Step::Retry, Fault::WouldBlock),
+            (Step::Check(3), Fault::WouldBlock),
+            (Step::Binary(Binary::Add, 0, 1), Fault::Arithmetic),
+        ] {
+            let code = [
+                literal(u32::MAX),
+                literal(1),
+                Step::Binary(Binary::Gt, 0, 1),
+                Step::Not(2),
+                call(0, Write, &[0], None),
+                step,
+                Return(5),
+            ];
+            assert_eq!(model.run(&[], &code, &[]), Err(Failure::Stm(fault)));
+            assert_eq!(
+                model.run(&[], &[call(0, Read, &[], None), Return(0)], &[]),
+                Ok(U32(0))
+            );
+        }
+    }
+}
