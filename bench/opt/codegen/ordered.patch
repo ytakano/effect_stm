@@ -1,0 +1,431 @@
+--- a/crates/stm-backends/src/dctl.rs
++++ b/crates/stm-backends/src/dctl.rs
+@@ -485 +485 @@
+-    fn read_shared(&mut self, slot: usize) -> Result<u32, Fault> {
++    fn read_shared<const ASCENDING: bool>(&mut self, slot: usize) -> Result<u32, Fault> {
+@@ -488 +488 @@
+-        match log.read_with_scan(slot, || counts.scan())? {
++        match log.read_with_hint::<ASCENDING>(slot, || counts.scan())? {
+@@ -530 +530,5 @@
+-        self.read_shared(slot)
++        self.read_with_hint::<false>(slot)
++    }
++
++    fn read_with_hint<const ASCENDING: bool>(&mut self, slot: usize) -> Result<u32, Fault> {
++        self.read_shared::<ASCENDING>(slot)
+--- a/crates/stm-backends/src/global.rs
++++ b/crates/stm-backends/src/global.rs
+@@ -233,0 +234,4 @@
++        self.read_with_hint::<false>(slot)
++    }
++
++    fn read_with_hint<const ASCENDING: bool>(&mut self, slot: usize) -> Result<u32, Fault> {
+@@ -235 +239 @@
+-        match self.scratch.log.read(slot)? {
++        match self.scratch.log.read_with_hint::<ASCENDING>(slot, || {})? {
+--- a/crates/stm-backends/src/multiverse.rs
++++ b/crates/stm-backends/src/multiverse.rs
+@@ -479,0 +480,4 @@
++        self.read_with_hint::<false>(slot)
++    }
++
++    fn read_with_hint<const ASCENDING: bool>(&mut self, slot: usize) -> Result<u32, Fault> {
+@@ -486 +490 @@
+-        let observation = match log.read_with_scan(slot, || counts.scan())? {
++        let observation = match log.read_with_hint::<ASCENDING>(slot, || counts.scan())? {
+--- a/crates/stm-backends/src/norec.rs
++++ b/crates/stm-backends/src/norec.rs
+@@ -291,0 +292,4 @@
++        self.read_with_hint::<false>(slot)
++    }
++
++    fn read_with_hint<const ASCENDING: bool>(&mut self, slot: usize) -> Result<u32, Fault> {
+@@ -294 +298 @@
+-        match log.read_with_scan(slot, || counts.scan())? {
++        match log.read_with_hint::<ASCENDING>(slot, || counts.scan())? {
+--- a/crates/stm-backends/src/tl2.rs
++++ b/crates/stm-backends/src/tl2.rs
+@@ -381,0 +382,4 @@
++        self.read_with_hint::<false>(slot)
++    }
++
++    fn read_with_hint<const ASCENDING: bool>(&mut self, slot: usize) -> Result<u32, Fault> {
+@@ -384 +388 @@
+-        match log.read_with_scan(slot, || counts.scan())? {
++        match log.read_with_hint::<ASCENDING>(slot, || counts.scan())? {
+--- a/crates/stm-backends/src/two_plsf.rs
++++ b/crates/stm-backends/src/two_plsf.rs
+@@ -517,0 +518,4 @@
++        self.read_with_hint::<false>(slot)
++    }
++
++    fn read_with_hint<const ASCENDING: bool>(&mut self, slot: usize) -> Result<u32, Fault> {
+@@ -520 +524 @@
+-        match log.read_with_scan(slot, || counts.scan())? {
++        match log.read_with_hint::<ASCENDING>(slot, || counts.scan())? {
+--- a/crates/stm-bench/src/diagnostic.rs
++++ b/crates/stm-bench/src/diagnostic.rs
+@@ -208 +208,4 @@
+-        let lookups = (c.commits + c.commit_failures)
++        // This generator specializes the complete, read-only sum8 path.
++        // The read8 arguments can still alias and retain linear lookup.
++        let lookups = u64::from(kind != Kind::Sum8)
++            * (c.commits + c.commit_failures)
+@@ -555,0 +559,4 @@
++        self.read_with_hint::<false>(slot)
++    }
++
++    fn read_with_hint<const ASCENDING: bool>(&mut self, slot: usize) -> Result<u32, Fault> {
+@@ -557 +564 @@
+-        let result = self.inner.read(slot);
++        let result = self.inner.read_with_hint::<ASCENDING>(slot);
+--- a/crates/stm-bench/src/metadata.rs
++++ b/crates/stm-bench/src/metadata.rs
+@@ -35 +35 @@
+-            "stm_module! AOT; verified forward TIR; inline helpers; unrolled loops; static and metered budgets; checked u32 arithmetic; linear logs; no external backoff",
++            "stm_module! AOT; verified forward TIR; inline helpers; unrolled loops; static and metered budgets; checked u32 arithmetic; linear logs with guarded ascending array reads; no external backoff",
+--- a/crates/stm-compiler/src/generate.rs
++++ b/crates/stm-compiler/src/generate.rs
+@@ -652 +652,57 @@
+-fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> TokenStream {
++#[derive(Debug, PartialEq, Eq)]
++struct ArrayPattern {
++    reads: bool,
++    unique: bool,
++    ascending: bool,
++}
++
++// Only straight-line programs accessing one array in one direction qualify.
++// Equal arguments may alias and different array bases may overlap. Track the
++// offsets in access order, independently of the order of slot resolution.
++fn array_pattern(program: &VerifiedProgram) -> Option<ArrayPattern> {
++    let reads = match (program.effects().reads, program.effects().writes) {
++        (0, 0) => return None,
++        (_, 0) => true,
++        (0, _) => false,
++        _ => return None,
++    };
++    let mut array = None;
++    let mut slots = vec![None; program.outer_registers().len()];
++    let mut offsets = Vec::new();
++    for &op in program.instructions() {
++        match op {
++            Instruction::Let(dst, Expression::Resolve(arg, Value::Constant(i))) => {
++                let Argument::Array(len) = program.arguments()[arg] else {
++                    return None;
++                };
++                if i >= len || *array.get_or_insert(arg) != arg {
++                    return None;
++                }
++                slots[dst] = Some(i);
++            }
++            Instruction::Let(_, Expression::ReadAt(slot)) if reads => offsets.push(slots[slot]?),
++            Instruction::WriteAt(slot, _) if !reads => offsets.push(slots[slot]?),
++            Instruction::Let(_, Expression::Copy(_) | Expression::CheckedAdd(..))
++            | Instruction::Return(_) => {}
++            _ => return None,
++        }
++    }
++    if offsets.len() < 2 {
++        return None;
++    }
++    let ascending = offsets.windows(2).all(|pair| pair[0] < pair[1]);
++    offsets.sort_unstable();
++    let unique = offsets.windows(2).all(|pair| pair[0] != pair[1]);
++    Some(ArrayPattern {
++        reads,
++        unique,
++        ascending,
++    })
++}
++
++fn expression(
++    program: &VerifiedProgram,
++    expr: Expression,
++    ty: &TokenStream,
++    ascending_reads: bool,
++) -> TokenStream {
+@@ -742,0 +799,2 @@
++            } else if ascending_reads {
++                quote!(Attempt::read_with_hint::<true>(_tx,#reg)?)
+@@ -853,0 +912,2 @@
++    let ascending_reads =
++        array_pattern(program).is_some_and(|p| p.reads && p.unique && p.ascending);
+@@ -982 +1042 @@
+-                let expr = expression(program, expr, &ty);
++                let expr = expression(program, expr, &ty, ascending_reads);
+@@ -1131,0 +1192,77 @@
++
++#[cfg(test)]
++mod ordered_tests {
++    use super::*;
++
++    #[test]
++    fn only_unique_ascending_reads_get_hints() {
++        let module = crate::compile(quote! {
++            pub mod arrays {
++                pub transaction sum8(a: Array<8>) -> u32 {
++                    let mut total = 0;
++                    for i in 0..8 { total = total + read(a[i]); }
++                    total
++                }
++                pub transaction fill8(a: Array<8>, base: u32) -> u32 {
++                    for i in 0..8 { write(a[i], base + i); }
++                    8
++                }
++                pub transaction reverse(a: Array<2>) -> u32 {
++                    write(a[1], 5);
++                    write(a[0], 4);
++                    0
++                }
++                pub transaction duplicate(a: Array<2>) -> u32 {
++                    write(a[0], 1);
++                    write(a[0], 2);
++                    0
++                }
++                pub transaction reread(a: Array<2>) -> u32 {
++                    let mut total = 0;
++                    for i in 0..2 { total = total + read(a[0]); }
++                    total
++                }
++                pub transaction descending(a: Array<2>) -> u32 { read(a[1]) + read(a[0]) }
++                pub transaction dynamic(a: Array<2>, i: u32) -> u32 { read(a[0]) + read(a[i]) }
++                pub transaction overlap(a: Array<2>, b: Array<2>) -> u32 { read(a[0]) + read(b[1]) }
++                pub transaction branch(a: Array<2>, k: u32) -> u32 {
++                    if k == 0 { return read(a[0]); }
++                    read(a[0]) + read(a[1])
++                }
++                pub transaction mixed(a: Array<2>) -> u32 {
++                    write(a[0], 4);
++                    read(a[0]) + read(a[1])
++                }
++                pub transaction read8(a: Var, b: Var, c: Var, d: Var, e: Var, f: Var, g: Var, h: Var) -> u32 {
++                    read(a) + read(b) + read(c) + read(d) + read(e) + read(f) + read(g) + read(h)
++                }
++            }
++        }).unwrap();
++        for tx in &module.transactions {
++            let p = &tx.program;
++            let name = tx.name.to_string();
++            let facts = array_pattern(p).map(|a| (a.reads, a.unique, a.ascending));
++            let expected = match name.as_str() {
++                "sum8" => {
++                    assert_eq!(p.program_hash(), 0x3136_f178_39b2_89eb);
++                    Some((true, true, true))
++                }
++                "fill8" => {
++                    assert_eq!(p.program_hash(), 0x0a5b_a290_a30c_a9c5);
++                    Some((false, true, true))
++                }
++                "reverse" => Some((false, true, false)),
++                "duplicate" => Some((false, false, false)),
++                "reread" => Some((true, false, false)),
++                "descending" => Some((true, true, false)),
++                _ => None,
++            };
++            assert_eq!(facts, expected, "{name}");
++            assert_eq!(
++                body(p).to_string().matches("read_with_hint").count(),
++                if name == "sum8" { 8 } else { 0 },
++                "{name}"
++            );
++        }
++    }
++}
+--- a/crates/stm-conformance/tests/differential/aot.rs
++++ b/crates/stm-conformance/tests/differential/aot.rs
+@@ -101,0 +102,3 @@
++        self.read_with_hint::<false>(slot)
++    }
++    fn read_with_hint<const ASCENDING: bool>(&mut self, slot: usize) -> Result<u32, Fault> {
+@@ -104 +107 @@
+-            match self.log.read(slot)? {
++            match self.log.read_with_hint::<ASCENDING>(slot, || {})? {
+--- a/crates/stm-conformance/tests/loops.rs
++++ b/crates/stm-conformance/tests/loops.rs
+@@ -137,0 +138,106 @@
++
++#[path = "support/backends.rs"]
++mod backends;
++
++#[test]
++fn hints_cannot_override_the_read_contract() {
++    use stm::{Attempt, Fault};
++    fn check<B: Backend>() {
++        let initial = [11, 12, 13, 14];
++        let db = B::init(initial);
++        let mut scratch = B::scratch::<2, 1>();
++        let mut tx = B::begin(&db, &mut scratch).unwrap();
++        assert_eq!(tx.read(2), Ok(13));
++        assert_eq!(tx.read(0), Ok(11));
++        assert_eq!(tx.read_with_hint::<true>(2), Ok(13));
++        assert_eq!(tx.read_with_hint::<true>(3), Err(Fault::ReadFull));
++        tx.abort();
++        let mut tx = B::begin(&db, &mut scratch).unwrap();
++        tx.write(3, 55).unwrap();
++        assert_eq!(tx.read_with_hint::<true>(3), Ok(55));
++        assert_eq!(tx.read_with_hint::<true>(0), Ok(11));
++        assert_eq!(tx.read_with_hint::<true>(1), Ok(12));
++        assert_eq!(tx.read_with_hint::<true>(4), Err(Fault::OutOfBounds));
++        tx.abort();
++        let mut tx = B::begin(&db, &mut scratch).unwrap();
++        assert_eq!(tx.read_with_hint::<true>(0), Ok(11));
++        assert_eq!(tx.read_with_hint::<true>(1), Ok(12));
++        tx.commit().unwrap();
++        assert_eq!(B::into_values(db), initial);
++    }
++    backends::for_backends!(B => check::<B>());
++}
++
++#[test]
++fn ascending_read_budget_precedes_capacity_and_arithmetic() -> Result<(), Error> {
++    fn check<B: Backend>() -> Result<(), Error> {
++        let initial = [1, 2, 3, 4, 5, 6, 7, u32::MAX];
++        let db = Stm::<B, 8>::new(initial);
++        let policy = Policy::max_attempts(2)?;
++        let mut empty = Context::<B, 0, 0>::new();
++        let mut small = Context::<B, 7, 0>::new();
++        let mut full = Context::<B, 8, 0>::new();
++        for budget in [2, 3, 23, 24, 25, 26, 27] {
++            let p = policy.with_instruction_budget(budget);
++            let bind = || sum8::bind(&db, db.array(0).unwrap()).unwrap();
++            assert_eq!(
++                bind().run(&mut empty, p),
++                once(Err(if budget < 3 {
++                    Error::Budget
++                } else {
++                    Error::ReadFull
++                }))
++            );
++            assert_eq!(
++                bind().run(&mut small, p),
++                once(Err(if budget < 24 {
++                    Error::Budget
++                } else {
++                    Error::ReadFull
++                }))
++            );
++            assert_eq!(
++                bind().run(&mut full, p),
++                once(Err(if budget < 25 {
++                    Error::Budget
++                } else {
++                    Error::Arithmetic
++                }))
++            );
++        }
++        let next = find8::bind(&db, db.array(0)?, 2)?;
++        assert_eq!(next.run(&mut small, policy), once(Ok(1)));
++        assert_eq!(db.into_values(), initial);
++        Ok(())
++    }
++    backends::for_backends!(B => check::<B>()?);
++    Ok(())
++}
++
++#[test]
++fn only_ascending_reads_skip_scans_on_both_budget_paths() -> Result<(), Error> {
++    fn check<B: Backend>() -> Result<(), Error> {
++        let db = Stm::<B, 8>::new([1; 8]);
++        let mut cx = Context::<B, 8, 4>::new();
++        let policy = Policy::max_attempts(1)?;
++        for budget in [sum8::K - 1, sum8::K] {
++            let call = sum8::bind(&db, db.array(0)?)?;
++            let result = if budget < sum8::K {
++                Err(Error::Budget)
++            } else {
++                Ok(8)
++            };
++            assert_eq!(
++                call.run(&mut cx, policy.with_instruction_budget(budget)),
++                once(result)
++            );
++            assert_eq!(cx.take_counters().unwrap().scanned_entries, Some(0));
++        }
++        let call = find8::bind(&db, db.array(0)?, 2)?;
++        assert_eq!(call.run(&mut cx, policy), once(Ok(8)));
++        assert_eq!(cx.take_counters().unwrap().scanned_entries, Some(28));
++        Ok(())
++    }
++    check::<stm_backends::Tl2WithCounters>()?;
++    check::<stm_backends::NorecWithCounters>()
++}
+--- a/crates/stm-spi/src/lib.rs
++++ b/crates/stm-spi/src/lib.rs
+@@ -203,0 +204,7 @@
++    /// Identical to `read` for every input. Generated code can suggest a new
++    /// slot beyond all prior reads with no pending writes. Implementations
++    /// must check those conditions themselves before skipping any lookup.
++    fn read_with_hint<const ASCENDING: bool>(&mut self, slot: usize) -> Result<u32, Fault> {
++        self.read(slot)
++    }
++
+--- a/crates/stm-spi/src/log.rs
++++ b/crates/stm-spi/src/log.rs
+@@ -18,0 +19 @@
++    max_read: usize,
+@@ -36,0 +38 @@
++            max_read: 0,
+@@ -44,0 +47 @@
++        self.max_read = 0;
+@@ -79,0 +83,11 @@
++        scan: impl FnMut(),
++    ) -> Result<Read<'_, RM>, Fault> {
++        self.read_with_hint::<false>(slot, scan)
++    }
++
++    /// A hint can skip both scans only on a proven miss. The maximum
++    /// includes every recorded slot, even after unordered ordinary reads.
++    #[inline]
++    pub fn read_with_hint<const ASCENDING: bool>(
++        &mut self,
++        slot: usize,
+@@ -82,14 +96,18 @@
+-        if let Some(entry) = self.writes().iter().find(|e| {
+-            scan();
+-            e.slot == slot
+-        }) {
+-            return Ok(Read::Pending(entry.value));
+-        }
+-        let original = self
+-            .reads()
+-            .iter()
+-            .find(|e| {
+-                scan();
+-                e.slot == slot
+-            })
+-            .map(|e| e.value);
++        let original =
++            if ASCENDING && self.write_len == 0 && (self.read_len == 0 || slot > self.max_read) {
++                None
++            } else {
++                if let Some(entry) = self.writes().iter().find(|e| {
++                    scan();
++                    e.slot == slot
++                }) {
++                    return Ok(Read::Pending(entry.value));
++                }
++                self.reads()
++                    .iter()
++                    .find(|e| {
++                        scan();
++                        e.slot == slot
++                    })
++                    .map(|e| e.value)
++            };
+@@ -103,0 +122 @@
++            max_read: &mut self.max_read,
+@@ -159,0 +179 @@
++    max_read: &'a mut usize,
+@@ -183,0 +204 @@
++        *self.max_read = (*self.max_read).max(self.slot);
+--- a/crates/stm-conformance/tests/opacity/observe.rs
++++ b/crates/stm-conformance/tests/opacity/observe.rs
+@@ -142,0 +143,4 @@
++        self.read_with_hint::<false>(slot)
++    }
++
++    fn read_with_hint<const ASCENDING: bool>(&mut self, slot: usize) -> Result<u32, Fault> {
+@@ -144 +148 @@
+-        let result = self.0.read(slot);
++        let result = self.0.read_with_hint::<ASCENDING>(slot);
