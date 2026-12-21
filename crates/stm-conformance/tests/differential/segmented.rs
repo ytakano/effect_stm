@@ -395,7 +395,7 @@ fn scalar_attempts_across_every_budget_and_injected_operation() {
     occupied[14..17].copy_from_slice(&[3, 7, 0]);
     macro_rules! scalar {
         ($tx:ident,$initial:expr $(,$val:expr=>$input:expr)*) => {
-            sweep::<Shape,_,_>(definition!($tx,0 $(,$input)*),$initial,|db,cx,p|grow::$tx::bind(db,db.pool() $(,$val)*).unwrap().run(cx,p),Output::U32);
+            sweep::<Shape,_,_>(definition!($tx,0 $(,$input)*),$initial,|db,cx,p|grow::fixture::$tx(db,grow::fixture::pool(db) $(,$val)*).unwrap().run(cx,p),Output::U32);
         };
     }
     scalar!(one,empty,7=>Input::Scalar(7));
@@ -435,9 +435,14 @@ fn typed_cross_segment_access_and_post_rhs_validation() {
         definition!(typed, 1, input, Input::Slot(0)),
         image,
         |db, cx, p| {
-            grow::typed::bind(db, db.pool(), value, db.tvar(0).unwrap())
-                .unwrap()
-                .run(cx, p)
+            grow::fixture::typed(
+                db,
+                grow::fixture::pool(db),
+                value,
+                grow::fixture::prefix(db).at(0).unwrap(),
+            )
+            .unwrap()
+            .run(cx, p)
         },
         |v| Output::Struct {
             id: 0,
@@ -468,7 +473,7 @@ fn typed_cross_segment_access_and_post_rhs_validation() {
             def,
             snapshot,
             |db, cx, p| {
-                grow::check_embedded::bind(db, db.pool())
+                grow::fixture::check_embedded(db, grow::fixture::pool(db))
                     .unwrap()
                     .run(cx, p)
             },
@@ -478,7 +483,11 @@ fn typed_cross_segment_access_and_post_rhs_validation() {
     sweep::<Shape, _, _>(
         definition!(stale_target, 1),
         image,
-        |db, cx, p| grow::stale_target::bind(db, db.pool()).unwrap().run(cx, p),
+        |db, cx, p| {
+            grow::fixture::stale_target(db, grow::fixture::pool(db))
+                .unwrap()
+                .run(cx, p)
+        },
         Output::U32,
     );
 }
@@ -514,7 +523,7 @@ fn retry_reloads_the_pre_attempt_free_count() {
         log: RefCell::default(),
     };
     let mut cx = grow::Context::<GlobalLock, 32, 32>::new();
-    let report = grow::pair::bind(&db, db.pool(), 7)
+    let report = grow::fixture::pair(&db, grow::fixture::pool(&db), 7)
         .unwrap()
         .run(&mut cx, Policy::max_attempts(3).unwrap());
     assert_eq!(
@@ -558,7 +567,11 @@ fn mixed_module_reconstructs_fixed_bitmap_and_segmented_free_list() {
     sweep::<SegmentedPool<1, 1, stm::FreeList>, _, _>(
         definition!(impossible, 0),
         image,
-        |db, cx, p| grow::impossible::bind(db, db.pool()).unwrap().run(cx, p),
+        |db, cx, p| {
+            grow::fixture::impossible(db, grow::fixture::pool(db))
+                .unwrap()
+                .run(cx, p)
+        },
         Output::U32,
     );
 }
@@ -570,8 +583,8 @@ fn seglist_bounds_all_budgets_and_retry_positions() {
 }
 
 fn seglist_sweep<S: Image<22>>() {
-    use stm_workloads::seglist::{self, Record};
-    type Shape = SegmentedPool<2, 1, FreeList, stm_workloads::seglist::Node>;
+    use crate::images::seglist::{self, Record};
+    type Shape = SegmentedPool<2, 1, FreeList, crate::images::seglist::Node>;
     let x = Record {
         left: 30,
         right: 30,
@@ -601,7 +614,7 @@ fn seglist_sweep<S: Image<22>>() {
             let (words, published) = $state;
             let actual = sweep_with::<Shape, _, _, _, S, 14, 10>(
                 d, words, published, 0, seglist::Context::<S::Backend, 14, 10>::new(),
-                |db, cx, p| seglist::$name::bind(db, db.pool() $(, $arg)*).unwrap().run(cx, p),
+                |db, cx, p| seglist::fixture::$name(db, seglist::fixture::pool(db) $(, $arg)*).unwrap().run(cx, p),
                 $out,
             );
             eprintln!("seglist {} line={} K/R/W={bounds:?} observed={actual:?} store={}",

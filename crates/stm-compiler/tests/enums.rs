@@ -41,7 +41,7 @@ const OTHER: &str = "pub enum Twin{ Stop, Data{n:u32, flag:bool} }";
 fn construct_in_source_order_and_select_one_forward_arm() {
     let p = program(&format!(
         "{DECL}
-        pub transaction choose(a:Var,b:Var,c:Var)->u32 {{
+        pub transaction choose(a:Var<u32>,b:Var<u32>,c:Var<u32>)->u32 {{
             let x = Choice::Data {{flag:read(b)==1, n:read(a)}};
             return match x {{
                 Choice::Data {{flag:good,n}} => {{if good {{write(a,n);}} n}},
@@ -145,7 +145,7 @@ fn nested_helpers_relocate_payloads_and_close_all_exits() {
 fn loop_carried_enum_and_pool_logs_include_locals_and_joins() {
     let p = program(&format!(
         "{DECL}
-        fn update(p:Pool<2>,x:Choice)->Choice {{
+        fn update(p:Pool<2,u32>,x:Choice)->Choice {{
             let result=match x {{
                 Choice::Data{{n,flag}}=>{{
                     let r=alloc(p);
@@ -156,7 +156,7 @@ fn loop_carried_enum_and_pool_logs_include_locals_and_joins() {
             }};
             result
         }}
-        pub transaction f(p:Pool<2>,x:Choice)->Choice{{
+        pub transaction f(p:Pool<2,u32>,x:Choice)->Choice{{
             let mut y=x;
             for i in 0..2 {{ y=update(p,y); }}
             let z=y;
@@ -188,7 +188,7 @@ fn reject_malformed_declarations_patterns_expressions_and_scope_escapes() {
         "pub enum E{A{n:bool,n:u32}}",
         "pub enum E{A{n:E}}",
         "pub enum E{A{n:Choice}}",
-        "pub enum E{A{n:Var}}",
+        "pub enum E{A{n:Var<u32>}}",
         "pub enum E{A(u32)}",
         "pub enum E{A=1}",
         "pub enum E{#[cfg(foo)]A}",
@@ -211,7 +211,7 @@ fn reject_malformed_declarations_patterns_expressions_and_scope_escapes() {
         program(&format!(
             "{DECL} {OTHER}
         fn helper(n:u32)->u32{{n}}
-        fn unused(x:Choice,a:Arena<1>)->u32{{{body}}}
+        fn unused(x:Choice,a:Arena<1,u32>)->u32{{{body}}}
         pub transaction f()->u32{{0}}
     "
         ))

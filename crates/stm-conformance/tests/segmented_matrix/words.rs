@@ -1,4 +1,4 @@
-stm::stm_module! {
+stm_fixtures::stm_module! {
     pub mod words {
         pub struct Node { value: u32, next: Ref<Node> }
 

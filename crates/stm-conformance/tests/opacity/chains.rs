@@ -3,10 +3,10 @@
 use super::*;
 use crate::chains_races::{NEW, OLD, Stack, ZERO, live};
 use crate::fixture::{Fixture, from_snapshot};
-use crate::pool_oracle::{Scheme, Strategy, for_managers};
-use stm_workloads::chains::{
-    Context, ListNode, Reading, Stm, TreeNode, cycle, exchange, install, peek, pop, prepend,
+use crate::images::chains::{
+    Context, Image, ListNode, Reading, TreeNode, cycle, exchange, install, peek, pop, prepend,
 };
+use crate::pool_oracle::{Scheme, Strategy, for_managers};
 
 // The scheduler holds scalar reports. Our fixtures use only (i, 10*i)
 // for i in 0..=6, so any other pair must fail the scalar comparison.
@@ -127,12 +127,12 @@ impl Scenario<8> for Pair {
         for_managers!(1, |M| {
             if M::SCHEME == self.1 {
                 let db = from_snapshot(self.initial(), || {
-                    Stm::<Fixture<B>, 8>::with_typed_pool::<1, TreeNode, M>(0).unwrap()
+                    Image::<Fixture<B>, 8>::pool::<1, TreeNode, M>(0).unwrap()
                 });
                 let reports = drive(&|id| {
                     let mut cx = Context::<_, 8, 8>::new();
                     let policy = Policy::max_attempts(1).unwrap();
-                    let p = db.pool_for_worker(id).unwrap();
+                    let p = db.pool_for_worker(id);
                     let job = self.2[id];
                     encode(match job {
                         Install => install::bind(&db, p, NEW).unwrap().run(&mut cx, policy),
@@ -149,7 +149,7 @@ impl Scenario<8> for Pair {
                         }
                     })
                 });
-                return (reports, db.into_values());
+                return (reports, db.image());
             }
         });
         unreachable!("unknown manager")
@@ -192,12 +192,12 @@ impl Scenario<22> for Heads {
         for_managers!(4, |M| {
             if M::SCHEME == self.1 {
                 let db = from_snapshot(self.initial(), || {
-                    Stm::<Fixture<B>, 22>::with_typed_pool::<4, ListNode, M>(0).unwrap()
+                    Image::<Fixture<B>, 22>::pool::<4, ListNode, M>(0).unwrap()
                 });
                 let reports = drive(&|worker| {
                     let mut cx = Context::<_, 22, 22>::new();
                     let policy = Policy::max_attempts(1).unwrap();
-                    let p = db.pool_for_worker(worker).unwrap();
+                    let p = db.pool_for_worker(worker);
                     match self.3[worker] {
                         Some(id) => {
                             let x = Reading { id, value: 10 * id };
@@ -206,7 +206,7 @@ impl Scenario<22> for Heads {
                         None => encode(pop::bind(&db, p).unwrap().run(&mut cx, policy)),
                     }
                 });
-                return (reports, db.into_values());
+                return (reports, db.image());
             }
         });
         unreachable!("unknown manager")

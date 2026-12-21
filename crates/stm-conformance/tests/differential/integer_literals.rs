@@ -3,7 +3,7 @@ stm::stm_module! {
         // The old helper syntax and explicit conversion must remain distinct.
         fn cast(x: i32) -> i64 { cast::<i64>(x) * 2i64 }
 
-        pub transaction guarded(dst: Var, mode: u32, start: i64, delta: i32, bits: u64) -> i64 {
+        pub transaction guarded(dst: Var<u32>, mode: u32, start: i64, delta: i32, bits: u64) -> i64 {
             write(dst, 17);
             if mode == 1 { return -(-9223372036854775808i64); }
             if mode == 2 { return -9223372036854775808i64 / -1i64; }

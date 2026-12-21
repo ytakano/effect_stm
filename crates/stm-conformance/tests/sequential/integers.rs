@@ -1,7 +1,7 @@
 use super::*;
 use stm_workloads::integers::{
-    Context, Number, Op, Signed32, Signed64, Stm, Unsigned64, Width, convert, signed32, signed64,
-    unsigned64,
+    Context, Layout, Number, Op, Signed32, Signed64, Stm, Unsigned64, Width, convert, signed32,
+    signed64, unsigned64,
 };
 
 // Widen before computing. A pair of unsigned 64-bit operands can produce a
@@ -97,11 +97,11 @@ fn sequence<B: Backend>() {
     for seed in 1..=100 {
         let mut rng = Samples(seed);
         let mut cells = [rng.next(), rng.next()];
-        let db = Stm::<Inspect<B>, 2>::new(cells);
+        let db = Stm::<Inspect<B>>::with_layout(Layout::fixed::<u32, 2>(cells)).unwrap();
         let mut cx = Context::<_, 1, 1>::new();
         for i in 0..1000 {
             let slot = (rng.next() % 2) as usize;
-            let marker = || db.tvar(slot).unwrap();
+            let marker = || db.values().at(slot).unwrap();
             macro_rules! check {
                 ($tx:ident, $expected:expr, $($arg:expr),+) => {{
                     let mut next = cells;
@@ -171,8 +171,8 @@ fn c09_integer_operations_and_conversions() {
 
 fn rollback<B: Backend>() {
     let p = Policy::max_attempts(3).unwrap();
-    let db = Stm::<Inspect<B>, 1>::new([8]);
-    let marker = || db.tvar(0).unwrap();
+    let db = Stm::<Inspect<B>>::with_layout(Layout::fixed::<u32, 1>([8])).unwrap();
+    let marker = || db.values().at(0).unwrap();
     let mut no_reads = Context::<_, 0, 1>::new();
     let mut no_writes = Context::<_, 1, 0>::new();
     let mut full = Context::<_, 1, 1>::new();

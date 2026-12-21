@@ -1,5 +1,5 @@
 use super::*;
-use stm_workloads::values::{Context, Stm, Update, advance, enable, scatter};
+use stm_workloads::values::{Context, Layout, Stm, Update, advance, enable, scatter};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Change(bool);
@@ -29,16 +29,18 @@ impl Scenario<2> for Scatter {
         self,
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 2]) {
-        let db = Stm::<B, 2>::new(self.initial());
+        let db = Stm::<B>::with_layout(Layout::fixed::<u32, 2>(self.initial())).unwrap();
         let reports = drive(&|id| {
             let x = Update {
                 next: if id == 0 { 1 } else { self.0 },
                 enabled: id == 1,
             };
-            let r = scatter::bind(&db, db.array(0).unwrap(), x).unwrap().run(
-                &mut Context::<_, 1, 2>::new(),
-                Policy::max_attempts(1).unwrap(),
-            );
+            let r = scatter::bind(&db, db.values().slice(0).unwrap(), x)
+                .unwrap()
+                .run(
+                    &mut Context::<_, 1, 2>::new(),
+                    Policy::max_attempts(1).unwrap(),
+                );
             Report {
                 result: r.result.map(u32::from),
                 attempts: r.attempts,
@@ -87,11 +89,11 @@ impl Scenario<1> for Change {
         self,
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 1]) {
-        let db = Stm::<B, 1>::new(self.initial());
+        let db = Stm::<B>::with_layout(Layout::fixed::<u32, 1>(self.initial())).unwrap();
         let reports = drive(&|id| {
             let p = Policy::max_attempts(1).unwrap();
             let mut cx = Context::<_, 1, 1>::new();
-            let slot = db.tvar(0).unwrap();
+            let slot = db.values().at(0).unwrap();
             if id == 0 {
                 let x = Update {
                     next: 40,

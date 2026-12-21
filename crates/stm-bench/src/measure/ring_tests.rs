@@ -50,7 +50,7 @@ type BackendUnderTest = Contended;
 fn exercise(input: &Input, data: &mut Measurement) -> Result<()> {
     const LATENCY: bool = !cfg!(feature = "diagnostic");
     let policy = Policy::max_attempts(8).unwrap();
-    let db = ring::Stm::<BackendUnderTest, N>::new(input.initial.as_slice().try_into()?);
+    let db = ring::RingStore::<BackendUnderTest>::init(input.initial.as_slice().try_into()?)?;
     let start = Instant::now();
     for (stream, worker) in input.streams.iter().zip(&mut data.workers) {
         let mut out = Output::new::<LATENCY>(worker.cpu, stream.requests.len())?;
@@ -113,11 +113,11 @@ fn exercise(input: &Input, data: &mut Measurement) -> Result<()> {
             }
         }
         #[cfg(feature = "diagnostic")]
-        <ring::Stm<BackendUnderTest, N> as Benchmark>::finish(contexts, &mut out)?;
+        <ring::RingStore<BackendUnderTest> as Benchmark>::finish(contexts, &mut out)?;
         *worker = out.stats(stream.worker);
     }
     data.elapsed_ns = nanos(start.elapsed());
-    data.final_cells = db.into_values().into();
+    data.final_cells = db.into_image().into();
     Ok(())
 }
 

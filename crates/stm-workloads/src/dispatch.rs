@@ -2,10 +2,10 @@ stm::stm_module! {
     pub mod dispatch {
         pub store {
             incoming: RingQueue<u32, 4>, outgoing: RingQueue<u32, 2>,
-            active: TreeMap<u32, u32, 4, 5>, count: Var,
+            active: TreeMap<u32, u32, 4, 5>, count: Var<u32>,
             ready: List<u32>, done: List<u32>, history: VecDeque<u32, 2>,
             ends: RingDeque<u32, 3>, keys: TreeSet<u32, 4, 5>,
-            pool: Pool<32>
+            pool: Pool<32, ContainerNode>
         }
         pub transaction enqueue(x: u32) -> u32 { incoming.push_back(x); incoming.len() }
         pub transaction move_job() -> u32 { incoming.move_to(outgoing); outgoing.len() }

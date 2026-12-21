@@ -1,20 +1,20 @@
 stm::stm_module! {
     pub mod bits {
-        pub transaction test_and_set(flags: Var, bit: u32) -> u32 {
+        pub transaction test_and_set(flags: Var<u32>, bit: u32) -> u32 {
             let mask = 1 << bit;
             let old = read(flags);
             write(flags, old | mask);
             (old & mask) >> bit
         }
 
-        pub transaction bit_flip(flags: Var, bit: u32) -> u32 {
+        pub transaction bit_flip(flags: Var<u32>, bit: u32) -> u32 {
             let mask = 1 << bit;
             let old = read(flags);
             write(flags, old ^ mask);
             (old & mask) >> bit
         }
 
-        pub transaction after_write(cell: Var, op: u32, a: u32, b: u32) -> u32 {
+        pub transaction after_write(cell: Var<u32>, op: u32, a: u32, b: u32) -> u32 {
             write(cell, a);
             if op == 0 { return a * b; }
             if op == 1 { return a / b; }

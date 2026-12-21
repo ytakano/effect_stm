@@ -7,8 +7,12 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 [バックエンドの選び方と実装例](crates/stm-backends/README.md)と
 [追加4方式の仕様と制約](plan/rust_stm_implementation_plan.md#55-追加4方式)を参照してください。
 
+[型付き Layout の使い方と旧 API からの移行](docs/typed_layout.md)では、送金、複数語のレコード、Arena、固定長・区画版 Pool を扱います。
+取引の引数に `Var<u32>` や `Array<8, Account>` と書き、`Stm::<B>::with_layout` で初期化します。
+区画の自動追加は [run_with_growth](crates/stm-host/README.md#空き不足からの拡張と再投入) を呼ぶ場合に限ります。
+
 [トランザクション対応コンテナ](plan/transactional_containers.md)では、固定容量の RingQueue・RingDeque、
-自動伸縮する VecDeque、List、B+木の TreeMap・TreeSet と Var を同じ DSL 取引で更新できます。
+自動伸縮する VecDeque、List、B+木の TreeMap・TreeSet と `Var<u32>` を同じ DSL 取引で更新できます。
 [キューから取り出して登録する例](crates/stm-conformance/examples/dispatch.rs)と
 [通常起動での比較結果](bench/containers/README.md)を用意しています。
 

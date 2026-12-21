@@ -26,7 +26,7 @@ macro_rules! definition {
     }};
 }
 
-fn mapped<T>(report: Report<T>, encode: impl FnOnce(T) -> Output) -> Report<Output> {
+pub(super) fn mapped<T>(report: Report<T>, encode: impl FnOnce(T) -> Output) -> Report<Output> {
     Report {
         result: report.result.map(encode),
         attempts: report.attempts,
@@ -72,7 +72,7 @@ fn compare<const R: usize, const W: usize, const S: usize, T: model::Evaluate>(
     (actual, steps)
 }
 
-fn exercise<const R: usize, const W: usize, const S: usize, T: model::Evaluate>(
+pub(super) fn exercise<const R: usize, const W: usize, const S: usize, T: model::Evaluate>(
     d: Definition,
     initial: [u32; S],
     run: impl Fn(Policy) -> (Report<T>, [u32; S]),
@@ -174,8 +174,9 @@ fn g03_bit_flip_recomputes_the_masked_word_after_a_commit_conflict() {
             &d,
             &case,
             |policy| {
-                let db = bits::Stm::<Mock, _>::new(initial);
-                let call = bits::bit_flip::bind(&db, db.tvar(0).unwrap(), 31).unwrap();
+                let db =
+                    bits::Stm::<Mock>::with_layout(bits::Layout::fixed::<u32, _>(initial)).unwrap();
+                let call = bits::bit_flip::bind(&db, db.values().at(0).unwrap(), 31).unwrap();
                 (
                     call.run(&mut bits::Context::<_, 1, 1>::new(), policy),
                     db.into_values(),
@@ -231,8 +232,10 @@ fn g02_g04_bits_and_arithmetic_after_a_write() {
                     definition!(bits::$tx, vec![Slot(0), Scalar(bit)]),
                     [word],
                     |policy| {
-                        let db = bits::Stm::<Mock, 1>::new([word]);
-                        let call = bits::$tx::bind(&db, db.tvar(0).unwrap(), bit).unwrap();
+                        let db =
+                            bits::Stm::<Mock>::with_layout(bits::Layout::fixed::<u32, 1>([word]))
+                                .unwrap();
+                        let call = bits::$tx::bind(&db, db.values().at(0).unwrap(), bit).unwrap();
                         (
                             call.run(&mut bits::Context::<_, 1, 1>::new(), policy),
                             db.into_values(),
@@ -278,8 +281,10 @@ fn g02_g04_bits_and_arithmetic_after_a_write() {
             ),
             [42],
             |policy| {
-                let db = bits::Stm::<Mock, 1>::new([42]);
-                let call = bits::after_write::bind(&db, db.tvar(0).unwrap(), op, a, b).unwrap();
+                let db =
+                    bits::Stm::<Mock>::with_layout(bits::Layout::fixed::<u32, 1>([42])).unwrap();
+                let call =
+                    bits::after_write::bind(&db, db.values().at(0).unwrap(), op, a, b).unwrap();
                 (
                     call.run(&mut bits::Context::<_, 0, 1>::new(), policy),
                     db.into_values(),
@@ -299,7 +304,8 @@ fn g02_g04_skipped_constants_and_capacity_before_arithmetic() {
             definition!(bits::guarded, vec![Scalar(op)]),
             [91],
             |policy| {
-                let db = bits::Stm::<Mock, 1>::new([91]);
+                let db =
+                    bits::Stm::<Mock>::with_layout(bits::Layout::fixed::<u32, 1>([91])).unwrap();
                 let call = bits::guarded::bind(&db, op).unwrap();
                 (
                     call.run(&mut bits::Context::<_, 0, 0>::new(), policy),
@@ -319,8 +325,9 @@ fn g02_g04_skipped_constants_and_capacity_before_arithmetic() {
                 definition!(bits::$tx, vec![Slot(0), Scalar($bit)]),
                 [9],
                 |policy| {
-                    let db = bits::Stm::<Mock, 1>::new([9]);
-                    let call = bits::$tx::bind(&db, db.tvar(0).unwrap(), $bit).unwrap();
+                    let db =
+                        bits::Stm::<Mock>::with_layout(bits::Layout::fixed::<u32, 1>([9])).unwrap();
+                    let call = bits::$tx::bind(&db, db.values().at(0).unwrap(), $bit).unwrap();
                     (
                         call.run(&mut bits::Context::<_, $r, $w>::new(), policy),
                         db.into_values(),
@@ -343,8 +350,8 @@ fn g02_g04_skipped_constants_and_capacity_before_arithmetic() {
         ),
         [9],
         |policy| {
-            let db = bits::Stm::<Mock, 1>::new([9]);
-            let call = bits::after_write::bind(&db, db.tvar(0).unwrap(), 1, 13, 0).unwrap();
+            let db = bits::Stm::<Mock>::with_layout(bits::Layout::fixed::<u32, 1>([9])).unwrap();
+            let call = bits::after_write::bind(&db, db.values().at(0).unwrap(), 1, 13, 0).unwrap();
             (
                 call.run(&mut bits::Context::<_, 0, 0>::new(), policy),
                 db.into_values(),
@@ -363,7 +370,7 @@ macro_rules! plain {
         exercise::<$r, $w, _, _>(
             definition!($module::$tx, vec![$($input),*]), initial,
             |policy| {
-                let $db = $module::Stm::<Mock, _>::new(initial);
+                let $db = $module::Stm::<Mock>::with_layout($module::Layout::fixed::<u32,_>(initial)).unwrap();
                 let call = $module::$tx::bind(&$db, $($arg),*).unwrap();
                 (call.run(&mut $module::Context::<_,$r,$w>::new(),policy), $db.into_values())
             }, $result,
@@ -403,9 +410,9 @@ fn g02_g04_queue_boundaries() {
                     insert,
                     [Array(0), Slot(L), Slot(L + 1), Scalar(13)],
                     |db| [
-                        db.array(0).unwrap(),
-                        db.tvar(L).unwrap(),
-                        db.tvar(L + 1).unwrap(),
+                        db.values().slice(0).unwrap(),
+                        db.values().at(L).unwrap(),
+                        db.values().at(L + 1).unwrap(),
                         13
                     ]
                 );
@@ -417,9 +424,9 @@ fn g02_g04_queue_boundaries() {
                     take,
                     [Array(0), Slot(L), Slot(L + 1)],
                     |db| [
-                        db.array(0).unwrap(),
-                        db.tvar(L).unwrap(),
-                        db.tvar(L + 1).unwrap()
+                        db.values().slice(0).unwrap(),
+                        db.values().at(L).unwrap(),
+                        db.values().at(L + 1).unwrap()
                     ]
                 );
             }
@@ -431,9 +438,9 @@ fn g02_g04_queue_boundaries() {
                 Err(WriteFull),
                 [Array(0), Slot(L), Slot(L + 1), Scalar(13)],
                 |db| [
-                    db.array(0).unwrap(),
-                    db.tvar(L).unwrap(),
-                    db.tvar(L + 1).unwrap(),
+                    db.values().slice(0).unwrap(),
+                    db.values().at(L).unwrap(),
+                    db.values().at(L + 1).unwrap(),
                     13
                 ]
             );
@@ -447,9 +454,9 @@ fn g02_g04_queue_boundaries() {
                 Err(ReadFull),
                 [Array(0), Slot(L), Slot(L + 1)],
                 |db| [
-                    db.array(0).unwrap(),
-                    db.tvar(L).unwrap(),
-                    db.tvar(L + 1).unwrap()
+                    db.values().slice(0).unwrap(),
+                    db.values().at(L).unwrap(),
+                    db.values().at(L + 1).unwrap()
                 ]
             );
         }};
@@ -486,11 +493,12 @@ fn g03_ring_reloads_positions_and_resolves_the_new_slot() {
                 &d,
                 &case,
                 |policy| {
-                    let db = ring::Stm::<Mock, _>::new(initial);
+                    let db = ring::Stm::<Mock>::with_layout(ring::Layout::fixed::<u32, _>(initial))
+                        .unwrap();
                     let mut cx = ring::Context::<_, 3, 2>::new();
-                    let q = db.array(0).unwrap();
-                    let h = db.tvar(256).unwrap();
-                    let t = db.tvar(257).unwrap();
+                    let q = db.values().slice(0).unwrap();
+                    let h = db.values().at(256).unwrap();
+                    let t = db.values().at(257).unwrap();
                     let report = if insert {
                         ring::enqueue::bind(&db, q, h, t, 13)
                             .unwrap()
@@ -577,9 +585,9 @@ fn g02_g04_aliases_and_write_destination_before_rhs() {
             expected,
             [Array(1), Array(other), Slot(single), Scalar(i)],
             |db| [
-                db.array(1).unwrap(),
-                db.array(other).unwrap(),
-                db.tvar(single).unwrap(),
+                db.values().slice(1).unwrap(),
+                db.values().slice(other).unwrap(),
+                db.values().at(single).unwrap(),
                 i
             ]
         );
@@ -592,9 +600,9 @@ fn g02_g04_aliases_and_write_destination_before_rhs() {
         Ok(108),
         [Array(0), Array(1), Slot(1), Scalar(1)],
         |db| [
-            db.array(0).unwrap(),
-            db.array(1).unwrap(),
-            db.tvar(1).unwrap(),
+            db.values().slice(0).unwrap(),
+            db.values().slice(1).unwrap(),
+            db.values().at(1).unwrap(),
             1
         ]
     );
@@ -607,9 +615,9 @@ fn g02_g04_aliases_and_write_destination_before_rhs() {
             Err(OutOfBounds),
             [Array(0), Slot(3), Slot(4)],
             |db| [
-                db.array(0).unwrap(),
-                db.tvar(3).unwrap(),
-                db.tvar(4).unwrap()
+                db.values().slice(0).unwrap(),
+                db.values().at(3).unwrap(),
+                db.values().at(4).unwrap()
             ]
         );
         assert_eq!(
@@ -629,9 +637,9 @@ fn g02_g04_aliases_and_write_destination_before_rhs() {
         Err(WriteFull),
         [Array(0), Array(1), Slot(1), Scalar(0)],
         |db| [
-            db.array(0).unwrap(),
-            db.array(1).unwrap(),
-            db.tvar(1).unwrap(),
+            db.values().slice(0).unwrap(),
+            db.values().slice(1).unwrap(),
+            db.values().at(1).unwrap(),
             0
         ]
     );
@@ -645,9 +653,9 @@ fn g02_g04_aliases_and_write_destination_before_rhs() {
                 $expected,
                 [Array(0), Slot(0), Slot(3)],
                 |db| [
-                    db.array(0).unwrap(),
-                    db.tvar(0).unwrap(),
-                    db.tvar(3).unwrap()
+                    db.values().slice(0).unwrap(),
+                    db.values().at(0).unwrap(),
+                    db.values().at(3).unwrap()
                 ]
             )
         };
@@ -667,9 +675,9 @@ fn g02_g04_aliases_and_write_destination_before_rhs() {
         Err(OutOfBounds),
         [Array(0), Slot(0), Slot(3)],
         |db| [
-            db.array(0).unwrap(),
-            db.tvar(0).unwrap(),
-            db.tvar(3).unwrap()
+            db.values().slice(0).unwrap(),
+            db.values().at(0).unwrap(),
+            db.values().at(3).unwrap()
         ]
     );
     assert_eq!(trace.attempts[0].writes[&0], 3);
@@ -681,9 +689,9 @@ fn g02_g04_aliases_and_write_destination_before_rhs() {
         Ok(9),
         [Array(0), Slot(3), Slot(4)],
         |db| [
-            db.array(0).unwrap(),
-            db.tvar(3).unwrap(),
-            db.tvar(4).unwrap()
+            db.values().slice(0).unwrap(),
+            db.values().at(3).unwrap(),
+            db.values().at(4).unwrap()
         ]
     );
 }
@@ -700,12 +708,12 @@ fn g03_recompute_index_after_a_conflict() {
         ((1, 4), Action::Conflict(ConflictReason::Read)),
     ]);
     let call = |policy| {
-        let db = ring::Stm::<Mock, _>::new(initial);
+        let db = ring::Stm::<Mock>::with_layout(ring::Layout::fixed::<u32, _>(initial)).unwrap();
         let call = ring::copy_at::bind(
             &db,
-            db.array(0).unwrap(),
-            db.tvar(3).unwrap(),
-            db.tvar(4).unwrap(),
+            db.values().slice(0).unwrap(),
+            db.values().at(3).unwrap(),
+            db.values().at(4).unwrap(),
         )
         .unwrap();
         (

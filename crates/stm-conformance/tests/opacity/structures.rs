@@ -2,10 +2,10 @@
 //! the prefix checker, including successful operations with no writes.
 use super::*;
 use crate::fixture::{Fixture, from_snapshot};
+use crate::images::structures::{Context, Image};
 use crate::pool_oracle::{Scheme, Strategy, for_managers};
 use crate::structure_calls::{run_chain, run_tree};
 use crate::structure_oracle::{Kind, Model, Op, Op::*};
-use stm_workloads::structures::{Context, Stm};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Race {
@@ -98,13 +98,13 @@ impl Scenario<18> for Structure {
                 for_managers!($len, |M| {
                     if M::SCHEME == self.1 {
                         let db = from_snapshot(self.initial(), || {
-                            Stm::<Fixture<B>, 18>::with_typed_pool::<$len, _, M>(0).unwrap()
+                            Image::<Fixture<B>, 18>::pool::<$len, _, M>(0).unwrap()
                         });
                         let reports = drive(&|id| {
                             let mut cx = Context::<_, 18, 18>::new();
                             $call!(db, id, requests[id], cx, policy)
                         });
-                        return (reports, db.into_values());
+                        return (reports, db.image());
                     }
                 })
             };

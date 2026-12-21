@@ -1,6 +1,6 @@
 stm::stm_module! {
     pub mod loops {
-        pub transaction sum8(a: Array<8>) -> u32 {
+        pub transaction sum8(a: Array<8, u32>) -> u32 {
             let mut total = 0;
             for i in 0..8 {
                 total = total + read(a[i]);
@@ -8,18 +8,18 @@ stm::stm_module! {
             total
         }
 
-        fn search(a: Array<8>, key: u32) -> u32 {
+        fn search(a: Array<8, u32>, key: u32) -> u32 {
             for i in 0..8 {
                 if read(a[i]) == key { return i; }
             }
             8
         }
 
-        pub transaction find8(a: Array<8>, key: u32) -> u32 {
+        pub transaction find8(a: Array<8, u32>, key: u32) -> u32 {
             search(a, key)
         }
 
-        pub transaction stop(a: Array<3>, mode: u32) -> u32 {
+        pub transaction stop(a: Array<3, u32>, mode: u32) -> u32 {
             let mut total = 0;
             for i in 0..3 {
                 write(a[i], total + 1);
@@ -33,7 +33,7 @@ stm::stm_module! {
             total
         }
 
-        pub transaction fill8(a: Array<8>, base: u32) -> u32 {
+        pub transaction fill8(a: Array<8, u32>, base: u32) -> u32 {
             for i in 0..8 {
                 write(a[i], base + i);
             }

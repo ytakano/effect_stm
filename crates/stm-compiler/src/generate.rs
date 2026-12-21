@@ -39,6 +39,17 @@ fn expand_sets(input: TokenStream, selected: Option<&[Selection]>) -> Result<Tok
     Ok(emit(&module, &variants, quote!(#runtime)))
 }
 
+/// Reproduce the macro's selected specializations on the host. Derive every
+/// variant from the same checked source, never from supplied program metadata.
+pub fn generated_source_for(
+    input: TokenStream,
+    policies: &[impl Copy + Into<Selection>],
+) -> Result<(Module, TokenStream)> {
+    let (module, variants) = compile_variants(input, policies)?;
+    let source = emit(&module, &variants, quote!(::stm));
+    Ok((module, source))
+}
+
 /// Reproduce the generated Rust for host-side diagnostics, using the canonical
 /// runtime path in place of the hygienic macro token. A manually assembled
 /// module with incompatible declarations produces a compile error.
@@ -66,6 +77,16 @@ pub fn generated_source(module: &Module) -> TokenStream {
                 return Error::new(tx.name.span(), "incompatible module type definitions")
                     .into_compile_error();
             }
+        }
+    }
+    for layout in &module.layouts {
+        if module.transactions.first().is_none_or(|tx| {
+            let expected = &tx.program.values().definitions[..];
+            let actual = &layout.definitions[..];
+            !std::ptr::eq(actual, expected) && actual != expected
+        }) {
+            return Error::new(layout.name.span(), "incompatible layout type definitions")
+                .into_compile_error();
         }
     }
     emit(module, &[], quote!(::stm))
@@ -110,51 +131,48 @@ pub(super) fn declaration(def: &stm_ir::TypeDef, runtime: &TokenStream) -> Token
     }
 }
 
+mod layout;
+
 fn emit(
-    Module { name, transactions }: &Module,
+    Module {
+        name,
+        transactions,
+        layouts,
+    }: &Module,
     variants: &[Module],
     runtime: TokenStream,
 ) -> TokenStream {
     let definitions = transactions.first().map(|tx| tx.program.values());
-    let types = definitions
-        .into_iter()
-        .flat_map(|v| {
-            v.definitions
-                .iter()
-                .enumerate()
-                .map(move |(id, def)| (v, id, def))
-        })
-        .map(|(v, id, def)| {
-            if v.definitions.is_node(id) {
-                // A type-level witness for reservations. No raw reference ever
-                // becomes a public field, transaction argument or return value.
-                let name = Ident::new(def.name(), Span::call_site());
-                quote!(pub enum #name {})
-            } else {
-                declaration(def, &runtime)
-            }
-        });
-    let transaction_names = transactions
+    let empty = stm_ir::Values::default();
+    let values = definitions.unwrap_or(&empty);
+    let types = layout::declarations(values, &runtime);
+    let used_names = transactions
         .iter()
         .map(|tx| tx.name.to_string())
+        .chain(layouts.iter().map(|layout| layout.name.to_string()))
+        .chain(values.definitions.iter().map(|def| def.name().to_owned()))
         .collect::<std::collections::HashSet<_>>();
     let fresh = |base: &str| {
         let mut name = base.to_owned();
         let mut suffix = 0usize;
-        while transaction_names.contains(&name)
-            || definitions.is_some_and(|v| v.definitions.type_id(&name).is_some())
-        {
+        while used_names.contains(&name) {
             name = format!("{base}{suffix}");
             suffix += 1;
         }
         Ident::new(&name, Span::call_site())
     };
     let seal = fresh("__stm_node");
-    let node_value = fresh("NodeValue");
+
     let usize = quote!(#runtime::__core::primitive::usize);
     let segmented = transactions
         .iter()
-        .any(|tx| tx.program.arguments().iter().any(|arg| arg.is_segmented()));
+        .any(|tx| tx.program.arguments().iter().any(|arg| arg.is_segmented()))
+        || layouts.iter().any(|l| {
+            l.fields
+                .iter()
+                .any(|f| matches!(f.kind, crate::layout::Kind::Segmented(..)))
+        });
+    let storage = layout::storage(layouts, values, segmented, &seal, &runtime);
     let codecs = definitions.into_iter().flat_map(|v| {
         v.definitions.iter().enumerate().filter_map(|(id, def)| {
             let stm_ir::TypeDef::Enum(e) = def else {
@@ -172,49 +190,7 @@ fn emit(
             })
         })
     });
-    let node_types = definitions
-        .into_iter()
-        .flat_map(|v| {
-            let seal = &seal;
-            v.definitions
-                .iter()
-                .enumerate()
-                .filter_map(move |(id, def)| {
-                    let cells = v.node_cells(id)?;
-                    let checks = v.node_fields(v.node_type(id)?)?.filter_map(|f| {
-                        let j = f.word;
-                        match f.ty {
-                            Type::Bool => Some(quote!(&& _words[#j] <= 1)),
-                            Type::NodeRef(_) => Some(quote!(&& _words[#j] <= _len)),
-                            Type::Enum(id) => {
-                                let ty = Ident::new(v.definitions[id].name(), Span::call_site());
-                                let end = j + f.words();
-                                Some(quote!(&& <#ty as #seal::EnumValue>::decode(&_words[#j..#end]).is_ok()))
-                            }
-                            _ => None,
-                        }
-                    });
-                    Some((Ident::new(def.name(), Span::call_site()), cells, quote!(#(#checks)*)))
-                })
-        })
-        .map(|(ty, cells, checks)| {
-            let storage = segmented.then(|| {
-                quote! {
-                    impl #runtime::segmented::NodeCells for #ty { const CELLS: #usize = #cells; }
-                }
-            });
-            quote! {
-                #storage
-                impl #seal::Sealed for #ty {}
-                impl #node_value for #ty {
-                    const CELLS: #usize = #cells;
-                    fn valid(_words: &[#runtime::__core::primitive::u32], _len: #runtime::__core::primitive::u32)
-                        -> #runtime::__core::primitive::bool {
-                        _words.len() == #cells #checks
-                    }
-                }
-            }
-        });
+    let images = layout::codecs(values, &runtime);
     let transactions = transactions.iter().enumerate().map(|(index, Transaction { name, program })| {
         let api = transaction(program, index, variants, &runtime);
         quote! {
@@ -241,160 +217,15 @@ fn emit(
                     fn decode(input:&[#u32])->#runtime::containers::Result<Self>;
                 }
                 #(#codecs)*
+                #images
             }
-            #[doc(hidden)]
-            pub trait #node_value: #seal::Sealed {
-                const CELLS: #usize;
-                fn valid(words: &[#u32], len: #u32) -> #runtime::__core::primitive::bool;
-            }
-            #(#node_types)*
-            // Keep the backend layout for benchmark address checks.
-            #[repr(C)]
-            pub struct Stm<B: #runtime::Backend, const N: #usize, P=()> {
-                store: B::Store<{ N }>,
-                reservation:P,
-            }
-
-            pub struct TVar<'s, B: #runtime::Backend, const N: #usize> {
-                owner: &'s B::Store<{ N }>,
-                slot: #usize,
-            }
-
-            pub struct TArray<'s, B: #runtime::Backend, const N: #usize, const L: #u32> {
-                owner: &'s B::Store<{ N }>,
-                slot: #usize,
-            }
-
-            pub struct TArena<'s,B:#runtime::Backend,const N:#usize,const L:#u32,T=#u32> {
-                owner: &'s B::Store<{ N }>,
-                slot:#usize,
-                record: #runtime::__core::marker::PhantomData<T>,
-            }
-
-            pub struct TPool<'s,B:#runtime::Backend,const N:#usize,const L:#u32,P,T=#u32> {
-                owner:&'s Stm<B,{N},P>,
-                slot:#usize,
-                worker:#usize,
-                record:#runtime::__core::marker::PhantomData<T>,
-            }
+            #storage
 
             pub struct Context<B: #runtime::Backend, const R: #usize, const W: #usize> {
                 scratch: B::Scratch<{ R }, { W }>,
             }
 
-            impl<B: #runtime::Backend, const N: #usize> Stm<B, { N }> {
-                pub fn new(initial: [#u32; N]) -> Self {
-                    Self { store: B::init(initial),reservation:() }
-                }
-
-                pub fn with_typed_arena<const L:#u32,T:#node_value>(base:#usize)
-                    -> #result<Stm<B,{N},#runtime::TypedArena<{L},T>>,#runtime::Error>
-                {
-                    let reservation = #runtime::TypedArena::<{L},T>::reserve(base,N,<T as #node_value>::CELLS)?;
-                    #result::Ok(Stm { store:B::init([0u32;N]),reservation })
-                }
-
-                /// Import a complete initial image, validating every arena reference
-                /// and encoded value before handing ownership to the backend.
-                pub fn with_typed_arena_initial<const L:#u32,T:#node_value>(base:#usize, initial:[#u32;N])
-                    -> #result<Stm<B,{N},#runtime::TypedArena<{L},T>>,#runtime::Error>
-                {
-                    use #runtime::__core::iter::Iterator as _;
-                    let width = <T as #node_value>::CELLS;
-                    let reservation = #runtime::TypedArena::<{L},T>::reserve(base,N,width)?;
-                    // The checked reservation covers the root and all L nodes.
-                    if initial[base] > L || !initial[base+1..].chunks_exact(width)
-                        .take(L as #usize).all(|words| <T as #node_value>::valid(words,L)) {
-                        return #result::Err(#runtime::Error::OutOfBounds);
-                    }
-                    #result::Ok(Stm { store:B::init(initial),reservation })
-                }
-
-                pub fn with_pool<const L:#u32,M:#runtime::PoolPolicy>(base:#usize)
-                    ->#result<Stm<B,{N},#runtime::Pool<{L},M>>,#runtime::Error>
-                {
-                    let mut initial=[0u32;N];
-                    let reservation=#runtime::Pool::<{L},M>::initialize(&mut initial,base)?;
-                    #result::Ok(Stm{store:B::init(initial),reservation})
-                }
-
-                pub fn with_typed_pool<const L:#u32,T:#node_value,M:#runtime::PoolPolicy>(base:#usize)
-                    ->#result<Stm<B,{N},#runtime::TypedPool<{L},T,M>>,#runtime::Error>
-                {
-                    let mut initial=[0u32;N];
-                    let reservation=#runtime::TypedPool::<{L},T,M>::initialize_with_cells(
-                        &mut initial,base,<T as #node_value>::CELLS
-                    )?;
-                    #result::Ok(Stm{store:B::init(initial),reservation})
-                }
-            }
-
-            impl<B:#runtime::Backend,const N:#usize,const L:#u32,T:#node_value>
-                Stm<B,{N},#runtime::TypedArena<{L},T>>
-            {
-                pub fn typed_arena(&self) -> #result<TArena<'_,B,{N},{L},T>,#runtime::Error> {
-                    #result::Ok(TArena {
-                        owner:&self.store,slot:self.reservation.base(),
-                        record:#runtime::__core::marker::PhantomData,
-                    })
-                }
-            }
-
-            impl<B:#runtime::Backend,const N:#usize,const L:#u32,M:#runtime::PoolPolicy,T>
-                Stm<B,{N},#runtime::Pool<{L},M,T>>
-            {
-                pub fn pool_for_worker(&self,worker:#usize)
-                    ->#result<TPool<'_,B,{N},{L},#runtime::Pool<{L},M,T>,T>,#runtime::Error>
-                {
-                    #result::Ok(TPool{owner:self,slot:self.reservation.base(),worker,record:#runtime::__core::marker::PhantomData})
-                }
-            }
-
-            impl<B:#runtime::Backend,const N:#usize,P:#runtime::Reservation> Stm<B,{N},P> {
-                fn check_region(&self,base:#usize,len:#usize)->#result<(),#runtime::Error> {
-                    let end=base.checked_add(len).ok_or(#runtime::Error::OutOfBounds)?;
-                    if len==0 || end>N || #runtime::Reservation::overlaps(&self.reservation,base,end) {
-                        return #result::Err(#runtime::Error::OutOfBounds);
-                    }
-                    #result::Ok(())
-                }
-
-                pub fn tvar(&self, slot: #usize) -> #result<TVar<'_,B,{N}>, #runtime::Error> {
-                    self.check_region(slot,1)?;
-                    #result::Ok(TVar { owner: &self.store, slot })
-                }
-
-                pub fn array<const L: #u32>(&self, base: #usize) -> #result<TArray<'_,B,{N},{L}>, #runtime::Error> {
-                    let len = <#usize as #runtime::__core::convert::TryFrom<#u32>>::try_from(L)
-                        .map_err(|_| #runtime::Error::OutOfBounds)?;
-                    self.check_region(base,len)?;
-                    #result::Ok(TArray { owner: &self.store, slot:base })
-                }
-
-                pub fn arena<const L:#u32>(&self,base:#usize)
-                    -> #result<TArena<'_,B,{N},{L}>,#runtime::Error>
-                {
-                    let invalid=#runtime::Error::OutOfBounds;
-                    if L==0 {return #result::Err(invalid);}
-                    let len=<#usize as #runtime::__core::convert::TryFrom<#u32>>::try_from(L)
-                        .map_err(|_|invalid)?;
-                    let size=len.checked_add(1).ok_or(invalid)?;
-                    self.check_region(base,size)?;
-                    #result::Ok(TArena{owner: &self.store,slot:base,record:#runtime::__core::marker::PhantomData})
-                }
-
-                pub fn into_values(self) -> [#u32; N] {
-                    B::into_values(self.store)
-                }
-
-                fn begin<'a, const R: #usize, const W: #usize>(
-                    &'a self, cx: &'a mut Context<B, { R }, { W }>,
-                ) -> #result<B::Tx<'a, { N }, { R }, { W }>, #runtime::Fault> {
-                    B::begin(&self.store, &mut cx.scratch)
-                }
-            }
-
-            impl<B: #runtime::Rebase, const N: #usize, P> Stm<B, { N }, P> {
+            impl<B: #runtime::Rebase, const N: #usize, P, D> Stm<B, { N }, P, D> {
                 /// Reset version metadata after all requests have ended.
                 /// On success acquire new handles and bind new calls.
                 /// On error the store is unchanged and must stay offline.
@@ -477,32 +308,29 @@ fn transaction(
     if let Some(arg @ Argument::SegmentedPool(..)) = pool {
         return segmented::transaction(program, arg, index, variants, runtime);
     }
-    let (param, reservation, owner, borrow) = if pool.is_some() {
+    let (param, reservation, marker, init) = if pool.is_some() {
         (
-            quote!(, P),
+            quote!(,P),
             quote!(P),
-            quote!(super::Stm<B,{N},P>),
-            quote!(db),
+            quote!(_shape: #runtime::__core::marker::PhantomData<P>,),
+            quote!(_shape: #runtime::__core::marker::PhantomData,),
         )
     } else {
         let reservation = program
             .arguments()
             .iter()
-            .find_map(|arg| {
-                if let Argument::TypedArena(len, id) = arg {
+            .find_map(|arg| match arg {
+                Argument::TypedArena(len, id) => {
                     let ty = rust_type(program, Type::Struct(*id));
-                    Some(quote!(#runtime::TypedArena<#len,#ty>))
-                } else {
-                    None
+                    Some(quote!(#runtime::spi::TypedArena<#len,#ty>))
                 }
+                Argument::Arena(len) => {
+                    Some(quote!(#runtime::spi::TypedArena<#len,primitive::u32>))
+                }
+                _ => None,
             })
-            .unwrap_or_else(|| quote!(impl #runtime::Reservation));
-        (
-            quote!(),
-            reservation,
-            quote!(B::Store<{ N }>),
-            quote!(&db.store),
-        )
+            .unwrap_or_else(|| quote!(impl #runtime::__core::marker::Sized));
+        (quote!(), reservation, quote!(), quote!())
     };
     let mut implementations = specialization(program, runtime);
     let mut single = true;
@@ -521,8 +349,8 @@ fn transaction(
         let arg = argument(i);
         match kind {
             Argument::SegmentedPool(..) => unreachable!(),
-            Argument::Cell
-            | Argument::Array(_)
+            Argument::Var(_)
+            | Argument::Array(..)
             | Argument::Arena(..)
             | Argument::TypedArena(..)
             | Argument::TypedPool(..)
@@ -542,19 +370,16 @@ fn transaction(
                 } else if let Argument::TypedArena(len, id) = kind {
                     let ty = rust_type(program, Type::Struct(*id));
                     params.extend(quote!(#arg: super::TArena<'s,B,{N},#len,#ty>,));
-                } else if let Argument::Array(len) = kind {
-                    params.extend(quote!(#arg: super::TArray<'s,B,{N},#len>,));
-                } else {
-                    params.extend(quote!(#arg: super::TVar<'s,B,{N}>,));
+                } else if let Argument::Array(len, ty) = kind {
+                    let ty = rust_type(program, *ty);
+                    let len = *len as usize;
+                    params.extend(quote!(#arg: super::TArray<'s,B,{N},#len,#ty>,));
+                } else if let Argument::Var(ty) = kind {
+                    let ty = rust_type(program, *ty);
+                    params.extend(quote!(#arg: super::TVar<'s,B,{N},#ty>,));
                 }
-                let identity = if kind.is_pool() {
-                    quote!(db)
-                } else {
-                    // The SPI requires the store to have nonzero size.
-                    quote!(&db.store)
-                };
                 checks.extend(quote! {
-                    if !ptr::eq(#identity, #arg.owner) {
+                    if !ptr::eq(&db.store, #arg.owner) {
                         return Err(Error::ForeignStore);
                     }
                 });
@@ -579,16 +404,17 @@ fn transaction(
         #implementations
 
         pub struct Call<'s, B: Backend, const N: primitive::usize #param> {
-            db: &'s #owner,
+            db: &'s B::Store<{ N }>,
+            #marker
             #fields
         }
 
         #bind_lint
         pub fn bind<'s, B: Backend, const N: primitive::usize #param>(
-            db: &'s super::Stm<B, { N }, #reservation>, #params
+            db: &'s super::Stm<B, { N }, #reservation, impl #runtime::__core::marker::Sized>, #params
         ) -> Result<Call<'s, B, { N } #param>, Error> {
             #checks
-            Ok(Call { db: #borrow, #bindings })
+            Ok(Call { db: &db.store, #init #bindings })
         }
 
     }
@@ -608,7 +434,11 @@ fn bounds(program: &VerifiedProgram) -> TokenStream {
 }
 
 fn policy_type(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream {
-    match program.pool_policy() {
+    policy_marker(program.pool_policy(), runtime)
+}
+
+fn policy_marker(policy: PoolPolicy, runtime: &TokenStream) -> TokenStream {
+    match policy {
         PoolPolicy::Indexed => quote!(#runtime::Indexed),
         PoolPolicy::FreeList => quote!(#runtime::FreeList),
         PoolPolicy::Bitmap => quote!(#runtime::Bitmap),
@@ -619,26 +449,18 @@ fn policy_type(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream 
 
 fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream {
     let policy = policy_type(program, runtime);
-    let (bound_type, specialization, begin) = if let Some(arg) = pool_argument(program) {
+    let (bound_type, specialization) = if let Some(arg) = pool_argument(program) {
         let reservation = match arg {
-            Argument::Pool(len) => quote!(#runtime::Pool<#len,#policy>),
+            Argument::Pool(len) => quote!(#runtime::spi::Pool<#len,#policy>),
             Argument::TypedPool(len, id) => {
                 let ty = rust_type(program, Type::Struct(id));
-                quote!(#runtime::TypedPool<#len,#ty,#policy>)
+                quote!(#runtime::spi::TypedPool<#len,#ty,#policy>)
             }
             _ => unreachable!(),
         };
-        (
-            quote!(impl Bounds<#policy>),
-            quote!(, #reservation),
-            quote!(self.db.begin(cx)),
-        )
+        (quote!(impl Bounds<#policy>), quote!(, #reservation))
     } else {
-        (
-            quote!(impl<M> Bounds<M>),
-            quote!(),
-            quote!(B::begin::<{ N }, { R }, { W }>(self.db, &mut cx.scratch)),
-        )
+        (quote!(impl<M> Bounds<M>), quote!())
     };
     let k = program.longest_path() as u32;
     let constants = bounds(program);
@@ -662,7 +484,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
             ) -> Report<#result> {
                 let mut state = policy.start();
                 loop {
-                    let outcome = match #begin {
+                    let outcome = match B::begin::<{ N }, { R }, { W }>(self.db, &mut cx.scratch) {
                         Err(fault) => Err(fault),
                         Ok(mut tx) => match self.body::<{ METERED }>(&mut tx, &mut state) {
                             Ok(value) => Attempt::commit(tx).map(|()| value),
@@ -799,16 +621,24 @@ fn expression(program: &VerifiedProgram, expr: Expression, ty: &TokenStream) -> 
             })
         }
         Expression::Resolve(i, index) => {
-            let Argument::Array(len) = program.arguments()[i] else {
-                unreachable!()
-            };
             let arg = argument(i);
+            let Argument::Array(len, element) = program.arguments()[i] else {
+                // A Var already carries the checked base of its one element.
+                return quote!(self.#arg);
+            };
+            let width = program.values().fixed_cells(element).unwrap();
+            let scale = (width > 1).then(|| {
+                quote! {
+                    let offset = offset.checked_mul(#width).ok_or(Fault::OutOfBounds)?;
+                }
+            });
             let index = value(index);
             quote!({
                 let index = #index;
                 if index >= #len {return Err(Fault::OutOfBounds);}
                 let offset = <primitive::usize as TryFrom<primitive::u32>>::try_from(index)
                     .map_err(|_| Fault::OutOfBounds)?;
+                #scale
                 self.#arg.checked_add(offset).ok_or(Fault::OutOfBounds)?
             })
         }
@@ -1136,7 +966,7 @@ fn node_access(
             unreachable!()
         };
         let ty = program.arguments()[i]
-            .node_type(field, program.values())
+            .access_type(field, program.values())
             .unwrap();
         for f in program.values().node_fields(ty).unwrap() {
             if matches!(f.ty, Type::U32 | Type::NodeRef(_)) {

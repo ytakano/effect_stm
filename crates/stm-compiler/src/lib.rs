@@ -5,7 +5,8 @@
 pub mod containers;
 mod enums;
 mod generate;
-pub use generate::{expand, expand_for, generated_source};
+pub mod layout;
+pub use generate::{expand, expand_for, generated_source, generated_source_for};
 pub use stm_ir::PoolPolicy;
 
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
@@ -44,6 +45,7 @@ impl From<PoolPolicy> for Selection {
 pub struct Module {
     pub name: Ident,
     pub transactions: Vec<Transaction>,
+    pub layouts: Vec<layout::Layout>,
 }
 
 #[derive(Debug)]
@@ -373,6 +375,7 @@ fn parse_module(
     mut policy: Selection,
     mut dynamic_policy: Selection,
 ) -> Result<(Module, (bool, bool))> {
+    let mut worker_lists = None;
     if input.peek(Token![#]) {
         input.parse::<Token![#]>()?;
         let attr;
@@ -389,6 +392,7 @@ fn parse_module(
         if !args.is_empty() || !attr.is_empty() {
             return Err(Error::new(token.span(), "expected one worker list count"));
         }
+        worker_lists = Some(s);
         for selected in [&mut policy, &mut dynamic_policy] {
             match *selected {
                 Selection::WorkerLists => *selected = PoolPolicy::WorkerFreeList(s).into(),
@@ -407,10 +411,35 @@ fn parse_module(
     let mut names = HashSet::new();
     let mut helpers = Vec::new();
     let mut transactions = Vec::new();
+    let mut layouts = Vec::new();
     let mut definitions = Vec::new();
     let mut embedded = Vec::new();
+    let mut check_name = |id: &Ident| {
+        if stm_ir::reserved_api(&id.to_string()) || builtin(id) || !names.insert(id.clone()) {
+            return Err(Error::new(
+                id.span(),
+                "duplicate or reserved definition name",
+            ));
+        }
+        Ok(())
+    };
     while !body.is_empty() {
         let public = body.peek(Token![pub]);
+        if public && body.peek2(layout::kw::layout) {
+            let layout = layout::Layout::parse(&body)?;
+            check_name(&layout.name)?;
+            check_name(&quote::format_ident!("{}Store", layout.name))?;
+            if layout.fields.len() > 1
+                && layout
+                    .fields
+                    .iter()
+                    .any(|f| matches!(f.kind, layout::Kind::Segmented(..)))
+            {
+                check_name(&quote::format_ident!("{}Values", layout.name))?;
+            }
+            layouts.push(layout);
+            continue;
+        }
         let declaration = if public {
             body.parse::<Token![pub]>()?;
             if body.peek(Token![struct]) {
@@ -428,17 +457,7 @@ fn parse_module(
             None
         };
         let id = name(&body)?;
-        if matches!(
-            id.to_string().as_str(),
-            "Stm" | "Context" | "TVar" | "TArray" | "TArena" | "TPool"
-        ) || builtin(&id)
-            || !names.insert(id.clone())
-        {
-            return Err(Error::new(
-                id.span(),
-                "duplicate or reserved definition name",
-            ));
-        }
+        check_name(&id)?;
         if let Some(is_enum) = declaration {
             if stm_ir::reserved_type(&id.to_string()) {
                 return Err(Error::new(id.span(), "reserved type name"));
@@ -537,6 +556,16 @@ fn parse_module(
             "invalid type declaration: expected scalar fields, enums, self references or embedded scalar records with total width <= 16",
         ));
     }
+    for (id, def) in declarations.definitions.iter().enumerate() {
+        if declarations.definitions.has_refs(id) {
+            check_name(&quote::format_ident!(
+                "{}Init",
+                def.name(),
+                span = module.span()
+            ))?;
+        }
+    }
+    layout::validate(&mut layouts, &declarations, worker_lists)?;
     let mut programs = HashMap::new();
     while let Some(i) = ready.pop() {
         let def = &helpers[i];
@@ -596,6 +625,7 @@ fn parse_module(
         Module {
             name: module,
             transactions,
+            layouts,
         },
         uses_pools,
     ))
@@ -656,8 +686,8 @@ impl Definition {
 
 #[derive(Clone, Copy)]
 enum Binding {
-    Cell(usize),
-    Array(usize, u32),
+    Var(usize),
+    Array(usize),
     Arena(usize),
     Pool(usize),
     Value(Value),
@@ -666,7 +696,7 @@ enum Binding {
 impl Binding {
     fn region(self) -> usize {
         match self {
-            Self::Cell(i) | Self::Array(i, _) | Self::Arena(i) | Self::Pool(i) => i,
+            Self::Var(i) | Self::Array(i) | Self::Arena(i) | Self::Pool(i) => i,
             Self::Value(_) => unreachable!("verified region argument"),
         }
     }
@@ -723,18 +753,20 @@ impl Builder<'_> {
             .ok_or_else(|| Error::new(id.span(), "unknown DSL name"))
     }
 
-    fn cell(&self, input: ParseStream) -> Result<usize> {
-        let id = name(input)?;
-        match self.resolve(&id)? {
-            Binding::Cell(i) => Ok(i),
-            _ => Err(Error::new(id.span(), "expected a Var argument")),
-        }
-    }
-
     fn location(&mut self, input: ParseStream) -> Result<Location> {
         let id = name(input)?;
         match self.resolve(&id)? {
-            Binding::Cell(i) => Ok(Location::Cell(i)),
+            Binding::Var(i) if self.program.arguments[i] == Argument::Var(Type::U32) => {
+                Ok(Location::Cell(i))
+            }
+            Binding::Var(i) => {
+                let Value::Register(reg) =
+                    self.assign(id.span(), Expression::Resolve(i, Value::Constant(0)))?
+                else {
+                    unreachable!()
+                };
+                Ok(Location::Slot(reg))
+            }
             Binding::Arena(i) | Binding::Pool(i) => {
                 let is_pool = self.program.arguments[i].is_pool();
                 let (span, expr) = if input.peek(Token![.]) {
@@ -801,7 +833,7 @@ impl Builder<'_> {
                 };
                 Ok(Location::Slot(reg))
             }
-            Binding::Array(i, _) => {
+            Binding::Array(i) => {
                 let index;
                 let brackets = syn::bracketed!(index in input);
                 let value = self.expression(&index)?;
@@ -881,6 +913,8 @@ impl Builder<'_> {
         let mut cells = 0;
         let mut scalars = 0;
         let mut references = Vec::new();
+        let mut reservation = None;
+        let mut incompatible_region = None;
         while !args.is_empty() {
             let id = name(&args)?;
             args.parse::<Token![:]>()?;
@@ -893,8 +927,39 @@ impl Builder<'_> {
                     return Err(Error::new(id.span(), "too many cell arguments"));
                 }
                 cells += 1;
+                let missing_type = || {
+                    let example = match ty.to_string().as_str() {
+                        "Var" => "Var<u32>",
+                        "Array" => "Array<8, u32>",
+                        "Arena" => "Arena<32, u32>",
+                        "Pool" => "Pool<64, u32>",
+                        _ => "SegmentedPool<4, 64, u32>",
+                    };
+                    Error::new(
+                        ty.span(),
+                        format!("missing element type for {ty}, use {example}"),
+                    )
+                };
+                args.parse::<Token![<]>().map_err(|_| missing_type())?;
+                let element = |has_length: bool| -> Result<Type> {
+                    if has_length {
+                        args.parse::<Token![,]>().map_err(|_| missing_type())?;
+                    }
+                    if args.peek(Token![>]) || args.is_empty() {
+                        return Err(missing_type());
+                    }
+                    let id = name(&args)?;
+                    let element = self.declared_type(&id)?;
+                    args.parse::<Token![>]>()?;
+                    if !region && self.values.fixed_cells(element).is_none() {
+                        return Err(Error::new(
+                            id.span(),
+                            "fixed elements cannot contain references",
+                        ));
+                    }
+                    Ok(element)
+                };
                 if region {
-                    args.parse::<Token![<]>()?;
                     let segments =
                         if dynamic {
                             let count: Literal = args.parse()?;
@@ -919,22 +984,16 @@ impl Builder<'_> {
                                 },
                             )
                         })?;
-                    let mut record = None;
-                    if args.peek(Token![,]) {
-                        args.parse::<Token![,]>()?;
-                        let name = name(&args)?;
-                        match self.declared_type(&name)? {
-                            Type::U32 => {}
-                            Type::Struct(id) | Type::Enum(id) => record = Some(id),
-                            _ => {
-                                return Err(Error::new(
-                                    name.span(),
-                                    "expected u32 or a DSL struct or enum",
-                                ));
-                            }
+                    let record = match element(true)? {
+                        Type::U32 => None,
+                        Type::Struct(id) | Type::Enum(id) => Some(id),
+                        _ => {
+                            return Err(Error::new(
+                                ty.span(),
+                                "expected u32 or a DSL struct or enum",
+                            ));
                         }
-                    }
-                    args.parse::<Token![>]>()?;
+                    };
                     if ((record.is_some() || dynamic) && self.limits.is_some())
                         || (ty == "Pool"
                             && self
@@ -992,17 +1051,15 @@ impl Builder<'_> {
                         (kind, Binding::Arena(i))
                     }
                 } else if ty == "Array" {
-                    args.parse::<Token![<]>()?;
                     let token: Literal = args.parse()?;
                     let len = integer(&token.to_string())
                         .filter(|&n| n != 0)
                         .ok_or_else(|| {
                             Error::new(token.span(), "expected positive u32 array length")
                         })?;
-                    args.parse::<Token![>]>()?;
-                    (Argument::Array(len), Binding::Array(i, len))
+                    (Argument::Array(len, element(true)?), Binding::Array(i))
                 } else {
-                    (Argument::Cell, Binding::Cell(i))
+                    (Argument::Var(element(false)?), Binding::Var(i))
                 }
             } else {
                 let ty = if ty == "Ref" {
@@ -1036,6 +1093,9 @@ impl Builder<'_> {
                     Binding::Value(value),
                 )
             };
+            if kind.is_region() && *reservation.get_or_insert(kind) != kind {
+                incompatible_region.get_or_insert(ty.span());
+            }
             self.bind(id, binding)?;
             if kind.is_pool() || kind.node_id().is_some() {
                 self.limits = Some(ExpansionLimits::default());
@@ -1044,6 +1104,14 @@ impl Builder<'_> {
             if !args.is_empty() {
                 args.parse::<Token![,]>()?;
             }
+        }
+        if self
+            .program
+            .arguments
+            .iter()
+            .any(|arg| arg.fixed_type().is_some_and(|t| t != Type::U32))
+        {
+            self.limits = Some(ExpansionLimits::default());
         }
         for (i, region) in references {
             self.program.arguments[i] = Argument::Typed(self.reference_type(&region)?);
@@ -1079,6 +1147,14 @@ impl Builder<'_> {
                 };
                 Error::new(span, message)
             })?;
+        // Low-level TIR can describe independent regions for diagnostics.
+        // Keep its type and reference-domain errors ahead of the DSL check.
+        if let Some(span) = incompatible_region {
+            return Err(Error::new(
+                span,
+                "a layout has only one reserved region, so repeated Arena or Pool arguments must have the same kind, length and element type",
+            ));
+        }
         Ok(Lowered {
             program,
             spans: self.spans,
@@ -1180,6 +1256,11 @@ impl Builder<'_> {
             Expression::Alloc(i) | Expression::Null(i) | Expression::Node(i, _) => Type::Ref(i),
             Expression::Root(i) | Expression::Tail(i) | Expression::Field(i, _, Some(_)) => {
                 Type::RefSlot(i)
+            }
+            Expression::Resolve(i, _)
+                if self.program.arguments[i].fixed_type() != Some(Type::U32) =>
+            {
+                Type::NodeSlot(i, None)
             }
             Expression::Resolve(i, _) | Expression::Field(i, _, None) => Type::Slot(i),
             Expression::NodeValue(i, _, field) => Type::NodeSlot(i, field),
@@ -1616,7 +1697,18 @@ impl Builder<'_> {
                 args.parse::<Token![,]>()?;
             }
             bindings.push(match kind {
-                Argument::Cell => Binding::Cell(self.cell(&args)?),
+                Argument::Var(_) => {
+                    let id = name(&args)?;
+                    match self.resolve(&id)? {
+                        actual @ Binding::Var(i) if self.program.arguments[i] == kind => actual,
+                        _ => {
+                            return Err(Error::new(
+                                id.span(),
+                                "expected a Var argument of matching type",
+                            ));
+                        }
+                    }
+                }
                 Argument::Pool(..) | Argument::TypedPool(..) | Argument::SegmentedPool(..) => {
                     let id = name(&args)?;
                     match self.resolve(&id)? {
@@ -1631,12 +1723,15 @@ impl Builder<'_> {
                         _ => return Err(Error::new(id.span(), "expected arena of matching shape")),
                     }
                 }
-                Argument::Array(len) => {
+                Argument::Array(..) => {
                     let id = name(&args)?;
                     match self.resolve(&id)? {
-                        actual @ Binding::Array(_, n) if n == len => actual,
+                        actual @ Binding::Array(i) if self.program.arguments[i] == kind => actual,
                         _ => {
-                            return Err(Error::new(id.span(), "expected array of matching length"));
+                            return Err(Error::new(
+                                id.span(),
+                                "expected array of matching length and type",
+                            ));
                         }
                     }
                 }
@@ -1774,7 +1869,7 @@ impl Builder<'_> {
                         unreachable!("verified node slot")
                     };
                     let ty = helper.arguments()[i]
-                        .node_type(field, helper.values())
+                        .access_type(field, helper.values())
                         .unwrap();
                     dst + self.values.width(ty).unwrap()
                 }
@@ -2035,7 +2130,7 @@ impl Builder<'_> {
             unreachable!()
         };
         let ty = self.program.arguments[i]
-            .node_type(field, &self.values)
+            .access_type(field, &self.values)
             .unwrap();
         let dst = self.types.len();
         self.allocate(span, ty)?;

@@ -278,7 +278,8 @@ LLD のシンボル名に付くことがある ` (.llvm.数字列)` は、GNU nm
 1. `tree.txt` の通常依存、`link.map` の入力、`symbols.txt`、`disassembly.txt` に
    参照実装、コンパイラや TIR 実行器が入っていないことを確認する。
 2. `expanded.rs` の increment、transfer、read8、bit_flip、enqueue、dequeue、sum8、contains8、swap_front の `run`、`run_inner`、`body`
-   を追う。予算が K 以上の入口から `METERED=false` に進み、
+   を追う。ring と list8 の4取引は `// stm-bench::measure::padded` 以降の計測用の展開も照合する。
+   予算が K 以上の入口から `METERED=false` に進み、
    各命令の `charge` が定数条件で除去できることを確認する。
 3. `disassembly.txt` で各方式の `stm_bench::measure::execute` と同モジュールの `execute_bit_flip`、`execute_ring`、`execute_array_sum8`、`execute_list8` から、
    インライン化された箇所と呼出先の両方を調べる。入力の取引種別の選択と
@@ -594,6 +595,12 @@ diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/i
 
 ## 計時区間と計数の定義
 
+- `ring` と `list8` では、[ベンチのビルド時](../crates/stm-bench/build.rs)に共通 DSL の
+  `Ring` と `List` の末尾にそれぞれ766語と959語の固定長領域を追加し、従来の1,024語の配置を保つ。
+  [ベンチ内部の変換](../crates/stm-bench/src/measure/padded.rs)で保存用の配列と型付きの値を相互変換する。
+  入力の基点・スロット番号は準備時に照合し、ハンドルは名前付き領域から取得する。
+  初期値の変換と終了後の全語の回収は計測区間に含めない。
+  I27 で両負荷の生成先が変わった。旧版と取引のハッシュや配置が同じでも、別ビルドの測定行は混用しない。
 - 全モードで別ストアによるウォームアップ後に初期配列から再生成する。スレッド生成、固定、作業領域と要求数分の結果領域の確保を終えた全員が揃ってから開始ゲートを解放する。各ワーカーは計測するストア上で添字を検査し、要求順に TVar と必要な配列・Arena のハンドルを用意してから準備完了を通知する。全ワーカーの終了後にこの配列を解放する。
   準備に失敗した場合は開始を取り消し、生成済みスレッドをすべて回収する。失敗したワーカーの番号と原因は `failure.txt` で確認できる。
   `elapsed_ns` はゲート解放の直前から最後のワーカーが結果を書き終えた直後までの単調時計 `Instant` の差。処理率とその比に使うのは `throughput` の値だけ。

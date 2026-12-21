@@ -15,7 +15,7 @@ stm::stm_module! {
 
         // The low bit records a committed calculation. All failing operations
         // below are evaluated after the write has been logged.
-        pub transaction signed32(marker: Var, op: Op, a: i32, b: i32, shift: u32) -> Signed32 {
+        pub transaction signed32(marker: Var<u32>, op: Op, a: i32, b: i32, shift: u32) -> Signed32 {
             write(marker, read(marker) ^ 1);
             let value = match op {
                 Op::Add => { a + b },
@@ -34,7 +34,7 @@ stm::stm_module! {
             Signed32 { value: value, less: a < b, equal: a == b }
         }
 
-        pub transaction unsigned64(marker: Var, op: Op, a: u64, b: u64, shift: u32) -> Unsigned64 {
+        pub transaction unsigned64(marker: Var<u32>, op: Op, a: u64, b: u64, shift: u32) -> Unsigned64 {
             write(marker, read(marker) ^ 1);
             let value = match op {
                 Op::Add => { a + b },
@@ -53,7 +53,7 @@ stm::stm_module! {
             Unsigned64 { value: value, less: a < b, equal: a == b }
         }
 
-        pub transaction signed64(marker: Var, op: Op, a: i64, b: i64, shift: u32) -> Signed64 {
+        pub transaction signed64(marker: Var<u32>, op: Op, a: i64, b: i64, shift: u32) -> Signed64 {
             write(marker, read(marker) ^ 1);
             let value = match op {
                 Op::Add => { a + b },
@@ -72,7 +72,7 @@ stm::stm_module! {
             Signed64 { value: value, less: a < b, equal: a == b }
         }
 
-        pub transaction convert(marker: Var, source: Number, target: Width) -> Number {
+        pub transaction convert(marker: Var<u32>, source: Number, target: Width) -> Number {
             write(marker, read(marker) ^ 1);
             match source {
                 Number::I32 { n } => {

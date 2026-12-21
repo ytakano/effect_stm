@@ -17,6 +17,10 @@ pub mod primitive {}
         pub struct Mixed { ready: bool, offset: i32, delta: i64, count: u64 }
         pub struct Twin { ready: bool, offset: i32, delta: i64, count: u64 }
 
+        pub layout Static { data: Arena<1,Mixed> }
+        pub layout Dynamic { data: Pool<1,Mixed,FreeList> }
+        pub layout OtherStatic { data: Arena<1,Twin> }
+        pub layout OtherDynamic { data: Pool<1,Twin,FreeList> }
         pub transaction exchange(a: Arena<1,Mixed>, x: Mixed) -> Mixed {
             let q = node(a, 0);
             let old = read(a[q]);
@@ -33,15 +37,17 @@ pub mod primitive {}
     }
 }
 fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> {
-    let a = m::Stm::<B, 8>::with_typed_arena::<1,m::Mixed>(0)?;
-    let p = m::Stm::<B, 11>::with_typed_pool::<1,m::Mixed,::renamed::FreeList>(0)?;
     let x = m::Mixed { ready: true, offset: -7, delta: -9223372036854775808, count: 4294967298 };
+    let a = m::Stm::<B>::with_layout(m::Static {
+        data: m::ArenaInit { root: ::core::option::Option::None, nodes: [x] }
+    })?;
+    let p = m::Stm::<B>::with_layout(m::Dynamic::empty())?;
     let policy = ::renamed::Policy::max_attempts(1)?;
     let mut cx = m::Context::<B, 11, 11>::new();
     let _: ::renamed::Report<m::Mixed> =
-        m::exchange::bind(&a, a.typed_arena()?, x)?.run(&mut cx, policy);
+        m::exchange::bind(&a, a.data(), x)?.run(&mut cx, policy);
     let _: ::renamed::Report<::core::primitive::u64> =
-        m::push::bind(&p, p.pool_for_worker(0)?, x)?.run(&mut cx, policy);
+        m::push::bind(&p, p.data(), x)?.run(&mut cx, policy);
     ::core::result::Result::Ok(())
 }
 fn main() {}"#;
@@ -49,13 +55,13 @@ fn main() {}"#;
     for (name, parameter, expression) in [
         (
             "arena_twin",
-            "a.typed_arena()?",
-            "m::Stm::<B, 8>::with_typed_arena::<1,m::Twin>(0)?.typed_arena().unwrap()",
+            "a.data()",
+            "m::Stm::<B>::with_layout(m::OtherStatic { data: m::ArenaInit { root: ::core::option::Option::None, nodes: [m::Twin { ready: true, offset: 0, delta: 0, count: 0 }] } })?.data()",
         ),
         (
             "pool_twin",
-            "p.pool_for_worker(0)?",
-            "m::Stm::<B, 11>::with_typed_pool::<1,m::Twin,::renamed::FreeList>(0)?.pool_for_worker(0).unwrap()",
+            "p.data()",
+            "m::Stm::<B>::with_layout(m::OtherDynamic::empty())?.data()",
         ),
     ] {
         let input = source.replace(parameter, expression);

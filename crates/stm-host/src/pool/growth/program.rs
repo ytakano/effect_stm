@@ -353,12 +353,18 @@ impl Execution<'_> {
         use GrowthError::*;
         self.state.charge()?; // dispatch
         match op {
-            Operation::Reserve(required) => {
+            Operation::Reserve {
+                required,
+                allow_addition,
+            } => {
                 let free = self.read(tx, FREE)?;
                 self.state.charge()?;
                 if free >= required {
                     return Ok(None);
                 }
+                // Recheck free space even when the executor cannot add a segment.
+                // No reservation state has been changed at this point.
+                self.require(allow_addition, AdditionLimit)?;
                 let reserved = self.read(tx, RESERVED)?;
                 self.require(reserved == 0, InProgress)?;
                 let id = self.read(tx, PUBLISHED)?;

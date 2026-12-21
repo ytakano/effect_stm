@@ -166,7 +166,7 @@ impl Store {
             payload = payload.max(node);
         }
         prefix
-            .checked_add(14)?
+            .checked_add(crate::SEGMENTED_HEADER_WORDS)?
             .checked_add(capacity.checked_mul(payload.checked_add(3)?)?)?;
         Some(Self {
             definitions,

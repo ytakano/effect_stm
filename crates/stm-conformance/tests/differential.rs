@@ -1,5 +1,20 @@
 //! G02-G04. Share the verified program and observation format only.
 #![forbid(unsafe_code)]
+// Private copies for physical-image and fault-injection checks.
+mod images {
+    use stm_fixtures as stm;
+    include!("../../stm-workloads/src/nodes.rs");
+    include!("../../stm-workloads/src/layout.rs");
+    include!("../../stm-workloads/src/pools.rs");
+    include!("../../stm-workloads/src/words.rs");
+    include!("../../stm-workloads/src/structures.rs");
+    include!("../../stm-workloads/src/chains.rs");
+    include!("../../stm-workloads/src/samples.rs");
+    include!("../../stm-workloads/src/states.rs");
+    include!("../../stm-workloads/src/readings.rs");
+    include!("../../stm-workloads/src/named_references.rs");
+    include!("../../stm-workloads/src/seglist.rs");
+}
 
 #[path = "support/backends.rs"]
 mod backends;
@@ -14,6 +29,8 @@ mod extensions;
 mod model;
 #[path = "differential/segmented.rs"]
 mod segmented;
+#[path = "differential/typed_layout.rs"]
+mod typed_layout;
 include!("differential/fixtures.rs");
 
 use Request::*;

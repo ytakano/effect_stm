@@ -1,11 +1,23 @@
 //! C09. This oracle knows only the workload definitions and plain arrays.
 #![forbid(unsafe_code)]
+// Private copies for physical-image and fault-injection checks.
+mod images {
+    use stm_fixtures as stm;
+    include!("../../stm-workloads/src/nodes.rs");
+    include!("../../stm-workloads/src/layout.rs");
+    include!("../../stm-workloads/src/pools.rs");
+    include!("../../stm-workloads/src/words.rs");
+    include!("../../stm-workloads/src/structures.rs");
+    include!("../../stm-workloads/src/chains.rs");
+    include!("../../stm-workloads/src/samples.rs");
+    include!("../../stm-workloads/src/readings.rs");
+}
 
 #[path = "support/backends.rs"]
 mod backends;
 
 use stm::{Backend, Error, Policy, Report};
-use stm_workloads::bank::{Context, Stm, increment, read_one, read8, transfer};
+use stm_workloads::bank::{Context, Layout, Stm, increment, read_one, read8, transfer};
 
 // Hot and private counters, eight accounts, then maximum and empty balances.
 const INITIAL: [u32; 12] = [0, 0, 100, 101, 102, 103, 104, 105, 106, 107, u32::MAX, 0];
@@ -79,17 +91,19 @@ fn sequential<B: Backend>() -> Result<(), Error> {
     let policy = Policy::max_attempts(3)?;
     for seed in 1..=100 {
         let mut cells = INITIAL;
-        let store = Stm::<B, N>::new(INITIAL);
+        let store = Stm::<B>::with_layout(Layout::fixed::<u32, N>(INITIAL)).unwrap();
         let mut cx = Context::<B, 8, 2>::new();
         for (index, request) in requests(seed).enumerate() {
             let report = match request {
-                Request::Inc(i) => increment::bind(&store, store.tvar(i)?)?.run(&mut cx, policy),
+                Request::Inc(i) => {
+                    increment::bind(&store, store.values().at(i)?)?.run(&mut cx, policy)
+                }
                 Request::Sum(slots) => {
-                    let [a, b, c, d, e, f, g, h] = slots.map(|i| store.tvar(i).unwrap());
+                    let [a, b, c, d, e, f, g, h] = slots.map(|i| store.values().at(i).unwrap());
                     read8::bind(&store, a, b, c, d, e, f, g, h)?.run(&mut cx, policy)
                 }
                 Request::Move(a, b, amount) => {
-                    transfer::bind(&store, store.tvar(a)?, store.tvar(b)?, amount)?
+                    transfer::bind(&store, store.values().at(a)?, store.values().at(b)?, amount)?
                         .run(&mut cx, policy)
                 }
             };
@@ -105,7 +119,7 @@ fn sequential<B: Backend>() -> Result<(), Error> {
                 B::ID
             );
             for (slot, &value) in cells.iter().enumerate() {
-                let read = read_one::bind(&store, store.tvar(slot)?)?.run(&mut cx, policy);
+                let read = read_one::bind(&store, store.values().at(slot)?)?.run(&mut cx, policy);
                 assert_eq!(
                     read,
                     Report {

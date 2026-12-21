@@ -1,8 +1,9 @@
 //! C09 at the M6-2 benchmark capacities, including the unused cells.
 use super::{Inspect, single};
+use crate::images::nodes;
 use stm::{Backend, Error, Report};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::{bits, loops, nodes, ring};
+use stm_workloads::{bits, loops, ring};
 
 #[path = "../support/m6.rs"]
 mod inputs;
@@ -39,11 +40,12 @@ fn flip<B: Backend>() {
         let mut rng = SplitMix64::new(seed, 0);
         let mut cells = [0; N];
         let mut counts = [0u32; 32];
-        let db = bits::Stm::<Inspect<B>, N>::new(cells);
+        let db =
+            bits::Stm::<Inspect<B>>::with_layout(bits::Layout::fixed::<u32, N>(cells)).unwrap();
         let mut cx = bits::Context::<_, R, W>::new();
         for index in 0..REQUESTS {
             let bit = (rng.next() % 32) as usize;
-            let report = bits::bit_flip::bind(&db, db.tvar(0).unwrap(), bit as u32)
+            let report = bits::bit_flip::bind(&db, db.values().at(0).unwrap(), bit as u32)
                 .unwrap()
                 .run(&mut cx, policy);
             // The old bit follows from the number of preceding flips alone.
@@ -78,7 +80,8 @@ fn queue<B: Backend>() {
     for seed in 1..=100 {
         let mut cells = inputs::ring_initial();
         let mut fifo = super::fifo::Ring::<258>::new(cells[..258].try_into().unwrap());
-        let db = ring::Stm::<Inspect<B>, N>::new(cells);
+        let db =
+            ring::Stm::<Inspect<B>>::with_layout(ring::Layout::fixed::<u32, N>(cells)).unwrap();
         let mut cx = ring::Context::<_, R, W>::new();
         let mut requests = 0;
         for item in inputs::ring_requests(seed, 0) {
@@ -111,12 +114,13 @@ fn array_sum<B: Backend>() {
     let mut seen = [false; N / 8];
     for seed in 1..=100 {
         let mut rng = SplitMix64::new(seed, 0);
-        let db = loops::Stm::<Inspect<B>, N>::new(cells);
+        let db =
+            loops::Stm::<Inspect<B>>::with_layout(loops::Layout::fixed::<u32, N>(cells)).unwrap();
         let mut cx = loops::Context::<_, R, W>::new();
         for index in 0..REQUESTS {
             let base = rng.sum8_base();
             seen[base / 8] = true;
-            let report = loops::sum8::bind(&db, db.array(base).unwrap())
+            let report = loops::sum8::bind(&db, db.values().slice(base).unwrap())
                 .unwrap()
                 .run(&mut cx, policy);
             let expected = cells[base..base + 8].iter().sum();
@@ -144,8 +148,7 @@ fn list<B: Backend>() {
     for seed in 1..=100 {
         let mut cells = inputs::list_cells(0);
         let db =
-            nodes::Stm::<Inspect<B>, N>::with_typed_arena_initial::<32, nodes::ListNode>(0, cells)
-                .unwrap();
+            nodes::Image::<Inspect<B>, N>::from_arena::<32, nodes::ListNode>(0, cells).unwrap();
         let mut cx = nodes::Context::<_, R, W>::new();
         let mut swaps = 0;
         let mut counts = [0; 9];
@@ -166,7 +169,7 @@ fn list<B: Backend>() {
         }
         assert_eq!(swaps, REQUESTS / 10);
         assert_eq!(counts, [REQUESTS / 10; 9]);
-        assert_eq!(db.into_values(), cells, "{} seed={seed}", B::ID);
+        assert_eq!(db.image(), cells, "{} seed={seed}", B::ID);
     }
     println!(
         "list8 {} seeds=1..=100 requests={REQUESTS} cells={N} R={R} W={W}",

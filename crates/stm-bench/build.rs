@@ -7,6 +7,19 @@ use std::{
 
 const GENERATOR_ROOTS: [&str; 3] = ["../stm-ir/src", "../stm-compiler/src", "../stm-macros/src"];
 
+// Keep the public workloads compact. Only the benchmark needs a 1024-word
+// store to compare against the original input files and address geometry.
+fn padded_workload(out: &Path, module: &str, layout: &str, padding: usize) {
+    let path = format!("../stm-workloads/src/{module}.rs");
+    println!("cargo:rerun-if-changed={path}");
+    let mut source = fs::read_to_string(&path).unwrap();
+    let declaration = format!("pub layout {layout} {{");
+    let start = source.find(&declaration).expect("missing workload layout");
+    let end = start + source[start..].find('}').expect("unterminated layout");
+    source.insert_str(end, &format!("padding: Fixed<{padding}, u32>,"));
+    fs::write(out.join(format!("{module}.rs")), source).unwrap();
+}
+
 fn hash_sources(dir: &Path, sources: &mut Sha256) {
     let mut entries = fs::read_dir(dir)
         .unwrap()
@@ -32,6 +45,8 @@ fn hash_sources(dir: &Path, sources: &mut Sha256) {
 
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    padded_workload(&out, "nodes", "List", 1024 - (1 + 32 * 2));
+    padded_workload(&out, "ring", "Ring", 1024 - (256 + 2));
     let value = |name| env::var(name).unwrap();
     let profile = value("PROFILE");
     if value("CARGO_CFG_TARGET_OS") == "linux" && profile == "release" {

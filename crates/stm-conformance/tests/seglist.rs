@@ -1,6 +1,12 @@
 //! D4 and RB5. Each generated request and every ownership transition is checked
 //! against two ordinary stacks and a reconstruction of the full store.
 #![forbid(unsafe_code)]
+// Private copies for physical-image and fault-injection checks.
+mod images {
+    use stm_fixtures as stm;
+    include!("../../stm-workloads/src/seglist.rs");
+}
+
 #[path = "segmented/locks.rs"]
 mod locks;
 #[path = "seglist/model.rs"]
@@ -346,7 +352,14 @@ fn pair_log_limits_and_reuse() {
         }
         let before = snapshot(&db);
         let pair = |cancel| {
-            seglist::replace_pair::bind(&db, db.pool(), record(30), record(70), cancel).unwrap()
+            seglist::fixture::replace_pair(
+                &db,
+                seglist::fixture::pool(&db),
+                record(30),
+                record(70),
+                cancel,
+            )
+            .unwrap()
         };
         let mut small = seglist::Context::<B, 6, 2>::new();
         for (cancel, error) in [(false, Error::WriteFull), (true, Error::Aborted(7))] {

@@ -105,7 +105,7 @@ impl<T: Race<N> + Bound, const N: usize> Scenario<N> for Case<T> {
     ) -> (Reports, [u32; N]) {
         let policy = Policy::max_attempts(1).unwrap();
         self.1.execute::<B>(|call| {
-            drive(&|id| call(id, &mut stm_workloads::samples::Context::new(), policy))
+            drive(&|id| call(id, &mut crate::images::samples::Context::new(), policy))
         })
     }
 

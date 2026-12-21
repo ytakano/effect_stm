@@ -24,14 +24,14 @@
 ```rust
 use stm::{Error, Policy};
 use stm_backends::Dctl;
-use stm_workloads::bank::{Context, Stm, increment};
+use stm_workloads::bank::{Context, Layout, Stm, increment};
 
 fn example() -> Result<(), Error> {
-    let db = Stm::<Dctl, 1>::new([0]);
+    let db = Stm::<Dctl>::with_layout(Layout::fixed([0]))?;
     let mut a = Context::<_, 1, 1>::new();
     let mut b = Context::<_, 1, 1>::new();
     let policy = Policy::max_attempts(2)?;
-    let call = || increment::bind(&db, db.tvar(0)?);
+    let call = || increment::bind(&db, db.values().at(0)?);
     assert_eq!(call()?.run(&mut a, policy).result?, 1);
     assert_eq!(call()?.run(&mut a, policy).result?, 2);
     let report = call()?.run(&mut b, policy);
@@ -187,18 +187,18 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 ```rust
 use stm::{Policy, RebaseError};
 use stm_backends::Tl2;
-use stm_workloads::bank::{Context, Stm, increment};
+use stm_workloads::bank::{Context, Layout, Stm, increment};
 
 fn example() -> Result<(), RebaseError> {
-    let mut db = Stm::<Tl2, 1>::new([40]);
+    let mut db = Stm::<Tl2>::with_layout(Layout::fixed([40])).unwrap();
     let mut cx = Context::<_, 1, 1>::new();
     let policy = Policy::max_attempts(2).unwrap();
     {
-        let call = increment::bind(&db, db.tvar(0).unwrap()).unwrap();
+        let call = increment::bind(&db, db.values().at(0).unwrap()).unwrap();
         assert_eq!(call.run(&mut cx, policy).result, Ok(41));
     }
     db.rebase()?;
-    let next = increment::bind(&db, db.tvar(0).unwrap()).unwrap();
+    let next = increment::bind(&db, db.values().at(0).unwrap()).unwrap();
     assert_eq!(next.run(&mut cx, policy).result, Ok(42));
     Ok(())
 }
@@ -339,14 +339,14 @@ DCTL と異なるのは書込ロックの取得条件である。DCOTL は他者
 ```rust
 use stm::{Backend, ConflictReason, Error, Policy};
 use stm_backends::{Dcotl, Dctl};
-use stm_workloads::loops::{Context, Stm, fill8};
+use stm_workloads::loops::{Context, Layout, Stm, fill8};
 
 fn overwrite<B: Backend>() -> Result<u32, Error> {
-    let db = Stm::<B, 8>::new([0; 8]);
+    let db = Stm::<B>::with_layout(Layout::fixed([0; 8]))?;
     let mut a = Context::<_, 0, 8>::new();
     let mut b = Context::<_, 0, 8>::new();
     let once = Policy::max_attempts(1)?;
-    let fill = |base| fill8::bind(&db, db.array::<8>(0)?, base);
+    let fill = |base| fill8::bind(&db, db.values().array(), base);
     fill(10)?.run(&mut a, once).result?;
     fill(20)?.run(&mut b, once).result
 }
@@ -415,13 +415,13 @@ done
 ```rust
 use stm::{Error, Policy};
 use stm_backends::TwoPlsf;
-use stm_workloads::bank::{Context, Stm, transfer};
+use stm_workloads::bank::{Context, Layout, Stm, transfer};
 
 fn example() -> Result<(), Error> {
-    let db = Stm::<TwoPlsf, 2>::new([100, 40]);
+    let db = Stm::<TwoPlsf>::with_layout(Layout::fixed([100, 40]))?;
     let mut cx = Context::<_, 2, 2>::new();
     let policy = Policy::max_attempts(3)?;
-    let send = |amount| transfer::bind(&db, db.tvar(0)?, db.tvar(1)?, amount);
+    let send = |amount| transfer::bind(&db, db.values().at(0)?, db.values().at(1)?, amount);
     let rejected = send(110)?.run(&mut cx, policy);
     assert_eq!(rejected.result, Err(Error::Aborted(2)));
     assert_eq!((rejected.attempts, rejected.conflicts), (1, 0));
@@ -526,13 +526,13 @@ cargo +stable test --locked -p stm-backends --no-default-features --features 2pl
 ```rust
 use stm::{Error, Policy};
 use stm_backends::Multiverse;
-use stm_workloads::bank::{Context, Stm, read8, transfer};
+use stm_workloads::bank::{Context, Layout, Stm, read8, transfer};
 
 fn example() -> Result<(), Error> {
-    let db = Stm::<Multiverse, 8>::new([100; 8]);
+    let db = Stm::<Multiverse>::with_layout(Layout::fixed([100; 8]))?;
     let mut reader = Context::<_, 8, 0>::new();
     let policy = Policy::max_attempts(3)?;
-    let a = |i| db.tvar(i);
+    let a = |i| db.values().at(i);
     let total = || read8::bind(&db, a(0)?, a(1)?, a(2)?, a(3)?, a(4)?, a(5)?, a(6)?, a(7)?);
     let send = transfer::bind(&db, a(0)?, a(7)?, 10)?;
     std::thread::scope(|s| {

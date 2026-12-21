@@ -1,6 +1,6 @@
 stm::stm_module! {
     pub mod paths {
-        pub transaction probe(first: Var, mode: u32, other: Var) -> u32 {
+        pub transaction probe(first: Var<u32>, mode: u32, other: Var<u32>) -> u32 {
             let selected = mode;
             let v = outer(first, selected);
             let early = selected == 0;
@@ -13,14 +13,14 @@ stm::stm_module! {
             read(other)
         }
 
-        fn outer(cell: Var, n: u32) -> u32 {
+        fn outer(cell: Var<u32>, n: u32) -> u32 {
             let v = inner(cell, n);
             check(n < 5);
             if n == 4 { return v - 6; }
             v
         }
 
-        fn inner(cell: Var, n: u32) -> u32 {
+        fn inner(cell: Var<u32>, n: u32) -> u32 {
             if n == 0 { return read(cell); }
             write(cell, n);
             read(cell)

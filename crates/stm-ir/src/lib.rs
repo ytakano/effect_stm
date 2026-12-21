@@ -6,7 +6,7 @@ mod hash;
 mod values;
 pub use values::{
     Arm, Definitions, EnumDef, NodeField, Record, StructDef, TypeDef, Values, normalized_name,
-    reserved_type,
+    reserved_api, reserved_type,
 };
 mod pool;
 pub use pool::{ExpansionLimits, Level, NodeOperation, NodeStep, PoolLayout, PoolPolicy};
@@ -18,10 +18,14 @@ pub const MAX_CELLS: usize = 32;
 pub const MAX_SCALARS: usize = 16;
 pub const MAX_VARIANTS: usize = 16;
 
+/// Common segmented header size. Generated modules check this ABI against
+/// the target runtime, which cannot depend on this host-only crate.
+pub const SEGMENTED_HEADER_WORDS: u32 = 14;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Argument {
-    Cell,
-    Array(u32),
+    Var(Type),
+    Array(u32, Type),
     Arena(u32),
     /// Length and nominal node type ID.
     TypedArena(u32, usize),
@@ -35,6 +39,22 @@ pub enum Argument {
 }
 
 impl Argument {
+    pub fn fixed_type(self) -> Option<Type> {
+        match self {
+            Self::Var(ty) | Self::Array(_, ty) => Some(ty),
+            _ => None,
+        }
+    }
+
+    /// A fixed value can only be accessed as a whole. In particular, no
+    /// projection can derive a location addressing one of its storage words.
+    pub fn access_type(self, field: Option<u8>, values: &Values) -> Option<Type> {
+        match self.fixed_type() {
+            Some(ty) => field.is_none().then_some(ty),
+            None => self.node_type(field, values),
+        }
+    }
+
     pub fn is_segmented(self) -> bool {
         matches!(self, Self::SegmentedPool(..))
     }
@@ -98,7 +118,7 @@ pub enum Type {
     RefSlot(usize),
     /// Absolute slot storing a scalar in this argument.
     Slot(usize),
-    /// Resolved node value. The optional field ordinal selects a projection.
+    /// Resolved fixed or node value. Only nodes can select a projection.
     NodeSlot(usize, Option<u8>),
 }
 
@@ -139,6 +159,7 @@ pub enum Value {
 pub enum Expression {
     Copy(Value),
     Read(usize),
+    /// Resolve an array index, or the constant zero for a typed Var.
     Resolve(usize, Value),
     Null(usize),
     Node(usize, Value),
@@ -458,9 +479,14 @@ impl Program {
         let mut scalars = 0;
         let mut typed_region = None;
         let mut has_pool = false;
+        let mut has_segmented = false;
+        let mut has_arena = false;
         for argument in &self.arguments {
             match argument {
-                Argument::Arena(1..) => cells += 1,
+                Argument::Arena(1..) if !has_segmented => {
+                    has_arena = true;
+                    cells += 1;
+                }
                 Argument::TypedArena(len @ 1.., id) if typed_region.is_none() && !has_pool => {
                     let count = values
                         .node_cells(*id)
@@ -475,9 +501,10 @@ impl Program {
                     cells += 1;
                 }
                 Argument::SegmentedPool(..) => {
-                    if has_pool || typed_region.is_some() {
+                    if has_pool || typed_region.is_some() || has_arena {
                         return Err(fail(Error::InvalidArgument));
                     }
+                    has_segmented = true;
                     let layout = argument
                         .pool_layout(&values)
                         .ok_or_else(|| fail(Error::InvalidArgument))?;
@@ -517,10 +544,15 @@ impl Program {
                     has_pool = true;
                     cells += 1
                 }
-                Argument::Arena(..) | Argument::TypedArena(..) | Argument::Array(0) => {
+                Argument::Arena(..) | Argument::TypedArena(..) | Argument::Array(0, _) => {
                     return Err(fail(Error::InvalidArgument));
                 }
-                Argument::Cell | Argument::Array(_) => cells += 1,
+                Argument::Var(t) | Argument::Array(_, t) => {
+                    values
+                        .fixed_cells(*t)
+                        .ok_or_else(|| fail(Error::InvalidArgument))?;
+                    cells += 1;
+                }
                 Argument::Scalar => scalars += 1,
                 Argument::Typed(t) if *t != Type::U32 && signature(*t, helper) => {
                     scalars += values
@@ -732,8 +764,13 @@ impl Program {
                 _ => Err(at(Error::TypeMismatch)),
             };
             let location = |loc| match loc {
-                Location::Cell(i) => argument(i, Argument::Cell).map(|_| Type::U32),
+                Location::Cell(i) => argument(i, Argument::Var(Type::U32)).map(|_| Type::U32),
                 Location::Slot(reg) => {
+                    if let Type::NodeSlot(i, None) = ty(Value::Register(reg))?
+                        && let Some(stored) = self.arguments[i].fixed_type()
+                    {
+                        return Ok(stored);
+                    }
                     let (i, stored) = slot_origin(reg)?;
                     if self.arguments[i].node_id().is_some() {
                         return Err(at(Error::TypeMismatch));
@@ -952,11 +989,22 @@ impl Program {
                             _ => return Err(at(Error::TypeMismatch)),
                         },
                         Expression::Resolve(i, index) => {
-                            if !matches!(self.arguments.get(i), Some(Argument::Array(_))) {
-                                return Err(at(Error::InvalidArgument));
-                            }
+                            let element = match self.arguments.get(i) {
+                                Some(Argument::Array(_, ty)) => *ty,
+                                Some(Argument::Var(ty))
+                                    if *ty != Type::U32 && index == Value::Constant(0) =>
+                                {
+                                    *ty
+                                }
+                                _ => return Err(at(Error::InvalidArgument)),
+                            };
                             expect(index, Type::U32)?;
-                            Type::Slot(i)
+                            // Only plain u32 permits a direct ReadAt or WriteAt.
+                            if element == Type::U32 {
+                                Type::Slot(i)
+                            } else {
+                                Type::NodeSlot(i, None)
+                            }
                         }
                         Expression::ReadAt(reg) => {
                             let (i, stored) = slot_origin(reg)?;
@@ -981,13 +1029,13 @@ impl Program {
                             Type::Bool
                         }
                         Expression::Read(i) => {
-                            argument(i, Argument::Cell)?;
+                            argument(i, Argument::Var(Type::U32))?;
                             effects.reads |= 1 << i;
                             Type::U32
                         }
                         Expression::SameSlot(a, b) => {
-                            argument(a, Argument::Cell)?;
-                            argument(b, Argument::Cell)?;
+                            argument(a, Argument::Var(Type::U32))?;
+                            argument(b, Argument::Var(Type::U32))?;
                             Type::Bool
                         }
                         Expression::Equal(a, b) => {
@@ -1047,7 +1095,7 @@ impl Program {
                     let Type::NodeSlot(i, field) = ty(Value::Register(slot))? else {
                         return Err(at(Error::TypeMismatch));
                     };
-                    let stored = self.arguments[i].node_type(field, &values).unwrap();
+                    let stored = self.arguments[i].access_type(field, &values).unwrap();
                     let read = matches!(instruction, Instruction::ReadNode { .. });
                     consume_slot(i, slot, read)?;
                     let node = fields[slot].map(|(_, r)| r);
@@ -1089,7 +1137,7 @@ impl Program {
                     expansion = Some(PoolOperation::free(i, len, r, policy));
                 }
                 Instruction::Write(i, v) => {
-                    argument(i, Argument::Cell)?;
+                    argument(i, Argument::Var(Type::U32))?;
                     expect(v, Type::U32)?;
                     effects.writes |= 1 << i;
                 }
@@ -1208,7 +1256,8 @@ impl Program {
         }
         for (i, arg) in self.arguments.iter().enumerate() {
             let size = match *arg {
-                Argument::Array(len) => u64::from(len),
+                Argument::Var(t) => values.fixed_cells(t).unwrap() as u64,
+                Argument::Array(len, t) => u64::from(len) * values.fixed_cells(t).unwrap() as u64,
                 Argument::Pool(len) => 2 + u64::from(len) * 2 + policy.management_cells(len),
                 Argument::Arena(len) => 1 + u64::from(len),
                 Argument::TypedArena(..)

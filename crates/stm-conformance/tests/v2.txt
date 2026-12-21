@@ -1,21 +1,21 @@
-bank::read_one FreeList [Cell] e02b66e43d5237de 2 1 2 1 0
-bank::read8 FreeList [Cell, Cell, Cell, Cell, Cell, Cell, Cell, Cell] 773daa5d85395178 16 15 16 8 0
-bank::increment FreeList [Cell] 91f4aba8c6d47ce3 4 2 4 1 1
-bank::transfer FreeList [Cell, Cell, Scalar] 5d4554bfb9eb3063 13 6 11 2 2
-bits::test_and_set FreeList [Cell, Scalar] 3d16920c0d2f9da6 7 5 7 1 1
-bits::bit_flip FreeList [Cell, Scalar] 00efcc869fe2039b 7 5 7 1 1
-bits::after_write FreeList [Cell, Scalar, Scalar, Scalar] 24fc2f1490138fb7 42 20 23 0 1
+bank::read_one FreeList [Var(U32)] e02b66e43d5237de 2 1 2 1 0
+bank::read8 FreeList [Var(U32), Var(U32), Var(U32), Var(U32), Var(U32), Var(U32), Var(U32), Var(U32)] 773daa5d85395178 16 15 16 8 0
+bank::increment FreeList [Var(U32)] 91f4aba8c6d47ce3 4 2 4 1 1
+bank::transfer FreeList [Var(U32), Var(U32), Scalar] 5d4554bfb9eb3063 13 6 11 2 2
+bits::test_and_set FreeList [Var(U32), Scalar] 3d16920c0d2f9da6 7 5 7 1 1
+bits::bit_flip FreeList [Var(U32), Scalar] 00efcc869fe2039b 7 5 7 1 1
+bits::after_write FreeList [Var(U32), Scalar, Scalar, Scalar] 24fc2f1490138fb7 42 20 23 0 1
 bits::guarded FreeList [Scalar] 2ceb8da0da09f28f 22 11 12 0 0
-ring::enqueue FreeList [Array(256), Cell, Cell, Scalar] ea9049c49b91149f 19 10 16 2 2
-ring::dequeue FreeList [Array(256), Cell, Cell] 7eef5d02419e7c8f 19 11 16 3 1
-ring::enqueue3 FreeList [Array(3), Cell, Cell, Scalar] ad7bfb8d023b293f 19 10 16 2 2
-ring::dequeue3 FreeList [Array(3), Cell, Cell] 372d88251ca79283 19 11 16 3 1
-ring::copy_at FreeList [Array(3), Cell, Cell] 90f9ca1f843bf382 8 6 8 3 1
-ring::alias FreeList [Array(3), Array(3), Cell, Scalar] 5dc4395642e75998 13 8 10 2 2
-loops::sum8 FreeList [Array(8)] 3136f17839b289eb 26 25 26 8 0
-loops::find8 FreeList [Array(8), Scalar] 8d25637d83b7a32b 43 25 35 8 0
-loops::stop FreeList [Array(3), Scalar] aeb4eb918c6c7e98 47 22 38 0 3
-loops::fill8 FreeList [Array(8), Scalar] 0a5ba290a30ca9c5 25 16 25 0 8
+ring::enqueue FreeList [Array(256, U32), Var(U32), Var(U32), Scalar] ea9049c49b91149f 19 10 16 2 2
+ring::dequeue FreeList [Array(256, U32), Var(U32), Var(U32)] 7eef5d02419e7c8f 19 11 16 3 1
+ring::enqueue3 FreeList [Array(3, U32), Var(U32), Var(U32), Scalar] ad7bfb8d023b293f 19 10 16 2 2
+ring::dequeue3 FreeList [Array(3, U32), Var(U32), Var(U32)] 372d88251ca79283 19 11 16 3 1
+ring::copy_at FreeList [Array(3, U32), Var(U32), Var(U32)] 90f9ca1f843bf382 8 6 8 3 1
+ring::alias FreeList [Array(3, U32), Array(3, U32), Var(U32), Scalar] 5dc4395642e75998 13 8 10 2 2
+loops::sum8 FreeList [Array(8, U32)] 3136f17839b289eb 26 25 26 8 0
+loops::find8 FreeList [Array(8, U32), Scalar] 8d25637d83b7a32b 43 25 35 8 0
+loops::stop FreeList [Array(3, U32), Scalar] aeb4eb918c6c7e98 47 22 38 0 3
+loops::fill8 FreeList [Array(8, U32), Scalar] 0a5ba290a30ca9c5 25 16 25 0 8
 nodes::contains8 FreeList [TypedArena(32, 0), Scalar] 416c3fd9e9471add 86 51 69 17 0
 nodes::pop_front FreeList [TypedArena(32, 0)] 9826d105d06b3209 15 10 14 3 2
 nodes::swap_front FreeList [TypedArena(32, 0)] c44bade759e7a578 22 12 19 3 3
@@ -77,14 +77,14 @@ structures::prepend WorkerFreeList(4) [TypedPool(4, 0), Scalar] 49109090a4dc0789
 structures::erase WorkerFreeList(4) [TypedPool(4, 0), Scalar] d6a315914d425fe8 144 62 78 18 12
 structures::insert WorkerFreeList(3) [TypedPool(3, 1), Scalar] 43a4a627c6c8deab 138 60 77 17 15
 structures::remove WorkerFreeList(3) [TypedPool(3, 1), Scalar] e1c1de89a8367565 161 62 68 17 17
-layout::mixed FreeList [TypedPool(2, 0), Array(3), Cell, Scalar] 036de92993ebc29d 71 32 71 12 10
+layout::mixed FreeList [TypedPool(2, 0), Array(3, U32), Var(U32), Scalar] 036de92993ebc29d 71 32 71 12 10
 layout::clear FreeList [TypedPool(2, 0)] 4ab4ddebf5c5a49d 65 29 65 11 10
-layout::regular FreeList [Array(3), Cell] c1bb374781b30537 5 4 5 2 0
-layout::mixed Bitmap [TypedPool(2, 0), Array(3), Cell, Scalar] f6add39c7708a074 70 34 70 12 10
+layout::regular FreeList [Array(3, U32), Var(U32)] c1bb374781b30537 5 4 5 2 0
+layout::mixed Bitmap [TypedPool(2, 0), Array(3, U32), Var(U32), Scalar] f6add39c7708a074 70 34 70 12 10
 layout::clear Bitmap [TypedPool(2, 0)] 8fdce84d99b9a142 63 31 63 11 9
-layout::mixed HierarchicalBitmap [TypedPool(2, 0), Array(3), Cell, Scalar] 519e8dcd8e7e2dcf 70 32 70 12 10
+layout::mixed HierarchicalBitmap [TypedPool(2, 0), Array(3, U32), Var(U32), Scalar] 519e8dcd8e7e2dcf 70 32 70 12 10
 layout::clear HierarchicalBitmap [TypedPool(2, 0)] d0074194fbc52891 63 29 63 11 9
-layout::mixed WorkerFreeList(2) [TypedPool(2, 0), Array(3), Cell, Scalar] 9c4c09221a606a98 73 34 73 13 10
+layout::mixed WorkerFreeList(2) [TypedPool(2, 0), Array(3, U32), Var(U32), Scalar] 9c4c09221a606a98 73 34 73 13 10
 layout::clear WorkerFreeList(2) [TypedPool(2, 0)] 11053f80ea4e7842 67 31 67 12 10
 words::change31 FreeList [TypedPool(31, 0), Scalar] 7db58ea3b96bbff8 65 26 35 17 10
 words::change32 FreeList [TypedPool(32, 0), Scalar] 5195fec0a978c2c3 65 26 35 17 10

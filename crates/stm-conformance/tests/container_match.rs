@@ -19,7 +19,7 @@ fixture! {
         pub enum Job { Idle, Ready { key: u32, amount: i64, valid: bool } }
         pub store {
             pending: List<Job>, by_key: TreeMap<u32, Job, 4, 3>,
-            last: Var, pool: Pool<4>
+            last: Var<u32>, pool: Pool<4, ContainerNode>
         }
         pub transaction queue(job: Job, record: Job) -> bool {
             pending.push_back(job);

@@ -282,7 +282,7 @@ fn streaming_and_final_limits_agree_at_boundaries() {
         }
     }
     for k in [256usize, 257] {
-        let args = vec![SegmentedPool(1, 1, None), Cell];
+        let args = vec![SegmentedPool(1, 1, None), Var(stm_ir::Type::U32)];
         let mut instructions = vec![Let(0, Alloc(0))];
         instructions.extend(std::iter::repeat_n(Write(1, Constant(0)), k - 13));
         instructions.push(Return(Constant(0)));

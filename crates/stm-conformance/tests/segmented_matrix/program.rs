@@ -1,4 +1,4 @@
-stm::stm_module! {
+stm_fixtures::stm_module! {
     pub mod stack {
         pub struct Pair { first: u32, second: u32 }
 

@@ -1,6 +1,6 @@
 use super::*;
 use stm_reference::Scalar::{Bool, U32};
-use stm_workloads::quota::{self, Admission, Context, Request, Stm};
+use stm_workloads::quota::{self, Admission, Context, Layout, Request, Stm};
 include!("enum_flow.rs");
 
 #[test]
@@ -53,8 +53,9 @@ fn nested_matches_copy_the_active_payload_and_exit_the_right_scope() {
             d,
             [8],
             |policy| {
-                let db = flow::Stm::<Mock, 1>::new([8]);
-                let r = flow::iterate::bind(&db, db.tvar(0).unwrap(), input)
+                let db =
+                    flow::Stm::<Mock>::with_layout(flow::Layout::fixed::<u32, 1>([8])).unwrap();
+                let r = flow::iterate::bind(&db, db.values().at(0).unwrap(), input)
                     .unwrap()
                     .run(&mut flow::Context::<_, 1, 1>::new(), policy);
                 (mapped(r, |v| summary((v.flag, v.n))), db.into_values())
@@ -125,8 +126,8 @@ fn reserve_matches_scalar_and_discards_a_write_at_budget_six() {
         };
         let initial = [capacity];
         let run = |policy| {
-            let db = Stm::<Mock, 1>::new(initial);
-            let r = quota::reserve::bind(&db, db.tvar(0).unwrap(), x)
+            let db = Stm::<Mock>::with_layout(Layout::fixed::<u32, 1>(initial)).unwrap();
+            let r = quota::reserve::bind(&db, db.values().at(0).unwrap(), x)
                 .unwrap()
                 .run(&mut Context::<_, 1, 1>::new(), policy);
             (mapped(r, |v| admission(id, v)), db.into_values())
@@ -158,10 +159,11 @@ fn reserve_matches_scalar_and_discards_a_write_at_budget_six() {
             ),
             initial,
             |policy| {
-                let db = Stm::<Mock, 1>::new(initial);
-                let r = quota::reserve_scalar::bind(&db, db.tvar(0).unwrap(), bytes, own_size)
-                    .unwrap()
-                    .run(&mut Context::<_, 1, 1>::new(), policy);
+                let db = Stm::<Mock>::with_layout(Layout::fixed::<u32, 1>(initial)).unwrap();
+                let r =
+                    quota::reserve_scalar::bind(&db, db.values().at(0).unwrap(), bytes, own_size)
+                        .unwrap()
+                        .run(&mut Context::<_, 1, 1>::new(), policy);
                 (r, db.into_values())
             },
             result.map(|_| u32::from(granted.is_some())),
@@ -196,8 +198,8 @@ fn record_only_touches_the_destination_for_grants() {
             d,
             [17],
             |policy| {
-                let db = Stm::<Mock, 1>::new([17]);
-                let r = quota::record::bind(&db, db.tvar(0).unwrap(), arg)
+                let db = Stm::<Mock>::with_layout(Layout::fixed::<u32, 1>([17])).unwrap();
+                let r = quota::record::bind(&db, db.values().at(0).unwrap(), arg)
                     .unwrap()
                     .run(&mut Context::<_, 0, W>::new(), policy);
                 (mapped(r, Output::Bool), db.into_values())
@@ -236,10 +238,16 @@ fn audit_call<const R: usize, const W: usize>(
     strict: bool,
 ) -> impl Fn(Policy) -> (Report<Output>, [u32; 2]) + Copy {
     move |policy| {
-        let db = Stm::<Mock, 2>::new(initial);
-        let r = quota::audited::bind(&db, db.tvar(0).unwrap(), db.tvar(1).unwrap(), req, strict)
-            .unwrap()
-            .run(&mut Context::<_, R, W>::new(), policy);
+        let db = Stm::<Mock>::with_layout(Layout::fixed::<u32, 2>(initial)).unwrap();
+        let r = quota::audited::bind(
+            &db,
+            db.values().at(0).unwrap(),
+            db.values().at(1).unwrap(),
+            req,
+            strict,
+        )
+        .unwrap()
+        .run(&mut Context::<_, R, W>::new(), policy);
         (mapped(r, |v| admission(id, v)), db.into_values())
     }
 }

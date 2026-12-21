@@ -1,5 +1,5 @@
 // Physical images are independent of the generated encoder.
-use stm_workloads::states::State::{self, *};
+use crate::images::states::State::{self, *};
 
 pub const WIDE: State = Wide {
     low: 0x0123_4567_89ab_cdef,

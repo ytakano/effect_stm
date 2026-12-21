@@ -10,6 +10,10 @@ pub mod core {}
         pub struct Reading { id: u32, value: u32 }
         pub struct Twin { id: u32, value: u32 }
         pub enum Tag { Stop }
+        pub layout Values { rows: Arena<2, Reading> }
+        pub layout Twins { rows: Arena<2, Twin> }
+        pub layout Single { rows: Arena<1, Reading> }
+        pub layout Tags { rows: Arena<2, Tag> }
         pub transaction tag(a: Arena<2, Tag>) -> Tag {
             read(a[node(a, 0)])
         }
@@ -22,6 +26,7 @@ pub mod core {}
     pub mod n {
         pub struct Reading { id: u32, value: u32 }
         pub struct NodeValue { marker: u32 }
+        pub layout Markers { rows: Arena<1, NodeValue> }
         pub transaction get(a: Arena<1, NodeValue>) -> NodeValue {
             read(a[node(a, 0)])
         }
@@ -37,8 +42,12 @@ fn reservations_are_sealed_and_handles_preserve_the_store_shape() {
         format!(
             r#"{MODULES}
 fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> {{
-    let db = m::Stm::<B,7>::with_typed_arena::<2,m::Reading>(0)?;
-    let nodes = db.typed_arena()?;
+    let empty = ::core::option::Option::None;
+    let value = m::Reading {{ id: 1, value: 2 }};
+    let db = m::Stm::<B>::with_layout(m::Values {{
+        rows: m::ArenaInit {{ root: empty, nodes: [value; 2] }},
+    }})?;
+    let nodes = db.rows();
     {body}
     ::core::result::Result::Ok(())
 }}"#
@@ -47,43 +56,54 @@ fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> 
     package.check_source(
         "public_arena",
         &source(
-            r#"let _: &m::Stm<B,7,::renamed::TypedArena<2,m::Reading>> = &db;
-    let _: &m::TArena<'_, B, 7, 2, m::Reading> = &nodes;
+            r#"let _: &m::ValuesStore<B> = &db;
+    let _: &m::TArena<'_, B, 5, 2, m::Reading> = &nodes;
     let call = m::get::bind(&db, nodes)?;
     let _: ::renamed::Report<m::Reading> = call.run(
         &mut m::Context::<B,2,0>::new(), ::renamed::Policy::max_attempts(1)?);
-    let tags = m::Stm::<B,3>::with_typed_arena::<2,m::Tag>(0)?;
-    let _ = m::tag::bind(&tags, tags.typed_arena()?)?;
-    let other = n::Stm::<B,3>::with_typed_arena::<1,n::NodeValue>(0)?;
-    let _ = n::get::bind(&other, other.typed_arena()?)?;"#,
+    let tags = m::Stm::<B>::with_layout(m::Tags {
+        rows: m::ArenaInit { root: empty, nodes: [m::Tag::Stop; 2] },
+    })?;
+    let _ = m::tag::bind(&tags, tags.rows())?;
+    let other = n::Stm::<B>::with_layout(n::Markers {
+        rows: n::ArenaInit { root: empty, nodes: [n::NodeValue { marker: 4 }] },
+    })?;
+    let _ = n::get::bind(&other, other.rows())?;
+    let _: [m::Reading; 2] = db.into_values().rows.nodes;"#,
         ),
         None,
     );
 
-    for (case, ty) in [
+    for (case, value) in [
         ("custom_node", "Fake"),
-        ("foreign_node", "n::Reading"),
-        ("raw_node", "::core::primitive::u32"),
+        ("foreign_node", "n::Reading { id: 1, value: 2 }"),
+        ("raw_node", "1u32"),
     ] {
-        let body = format!("let _ = m::Stm::<B,7>::with_typed_arena::<2,{ty}>(0)?;");
-        package.check_source(case, &source(&body), Some(("E0277", "NodeValue")));
+        let body = source("").replace("nodes: [value; 2]", &format!("nodes: [{value}; 2]"));
+        package.check_source(case, &body, Some(("E0308", "Reading")));
     }
-    for (case, shape) in [
-        ("different_len", "1,m::Reading"),
-        ("different_type", "2,m::Twin"),
-        ("different_enum", "2,m::Tag"),
+    for (case, shape, nodes) in [
+        ("different_len", "Single", "[value]"),
+        (
+            "different_type",
+            "Twins",
+            "[m::Twin { id: 1, value: 2 }; 2]",
+        ),
+        ("different_enum", "Tags", "[m::Tag::Stop; 2]"),
     ] {
         let body = format!(
-            "let other = m::Stm::<B,7>::with_typed_arena::<{shape}>(0)?;
-             let _ = m::get::bind(&db, other.typed_arena().unwrap());"
+            "let other = m::Stm::<B>::with_layout(m::{shape} {{
+                 rows: m::ArenaInit {{ root: empty, nodes: {nodes} }}
+             }})?;
+             let _ = m::get::bind(&db, other.rows());"
         );
         package.check_source(case, &source(&body), Some(("E0308", "expected")));
     }
     for (case, body, reason) in [
         (
             "edit_reservation",
-            "let _ = db.reservation;",
-            ("E0616", "reservation"),
+            "let _ = db.layout;",
+            ("E0616", "layout"),
         ),
         ("edit_node_base", "let _ = nodes.slot;", ("E0616", "slot")),
         (
@@ -98,17 +118,17 @@ fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> 
         ),
         (
             "unreserved",
-            "let _ = m::Stm::<B,7>::new([0;7]).typed_arena();",
+            "let _ = m::Stm::<B>::with_layout(m::Layout::fixed([0;5]))?.typed_arena();",
             ("E0599", "typed_arena"),
         ),
         (
             "untyped_handle",
-            "let _ = m::get::bind(&db, db.arena::<2>(0).unwrap());",
-            ("E0308", "expected"),
+            "let _ = db.arena::<2>(0);",
+            ("E0599", "arena"),
         ),
         (
             "wrong_store_type",
-            "let other = m::Stm::<B,7>::new([0;7]); let _ = m::get::bind(&other, nodes);",
+            "let other = m::Stm::<B>::with_layout(m::Layout::fixed([0;5]))?; let _ = m::get::bind(&other, nodes);",
             ("E0308", "expected"),
         ),
     ] {
@@ -116,23 +136,16 @@ fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> 
     }
 
     package.check_source(
-        "custom_node_layout",
+        "custom_layout",
         &format!(
             "{MODULES}
-impl m::NodeValue for Fake {{
-    const CELLS: ::core::primitive::usize = 1;
-    fn valid(_: &[::core::primitive::u32], _: ::core::primitive::u32) -> ::core::primitive::bool {{ true }}
+impl<B: ::renamed::Backend> m::Build<B> for Fake {{
+    type Store = ();
+    type Error = ::renamed::Error;
+    fn build(self) -> ::core::result::Result<(), ::renamed::Error> {{ ::core::result::Result::Ok(()) }}
 }}"
         ),
         Some(("E0277", "Sealed")),
-    );
-    package.check_source(
-        "custom_reservation",
-        &format!("{MODULES}
-impl ::renamed::Reservation for Fake {{
-    fn overlaps(&self, _: ::core::primitive::usize, _: ::core::primitive::usize) -> ::core::primitive::bool {{ false }}
-}}"),
-        Some(("E0277", "Layout")),
     );
 }
 
@@ -158,7 +171,7 @@ fn typed_read_limits_include_address_and_each_component() {
             r#"::renamed::stm_module! {{
     pub mod m {{
         pub struct Reading {{ id: u32, value: u32 }}
-        pub transaction get(a: Arena<2, Reading>, dst: Var) -> Reading {{
+        pub transaction get(a: Arena<2, Reading>, dst: Var<u32>) -> Reading {{
             let p = node(a, 0);
             {prefix}
             {padding}
@@ -197,14 +210,14 @@ fn typed_location_diagnostics_point_to_the_original_declaration_or_operation() {
         ),
         (
             "arena_and_pool",
-            "b:Pool<2>",
+            "b:Pool<2,u32>",
             "0",
             ":5:",
             "only one reserved region",
         ),
         (
             "wrong_owner_ref",
-            "b:Arena<2>",
+            "b:Arena<2,u32>",
             "read(a[node(b,0)].id)",
             ":7:",
             "TypeMismatch",

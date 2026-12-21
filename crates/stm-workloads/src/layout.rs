@@ -4,7 +4,12 @@ stm::stm_module! {
     pub mod layout {
         pub struct Node { value: u32, left: Ref<Node>, right: Ref<Node> }
 
-        pub transaction mixed(p: Pool<2, Node>, a: Array<3>, cell: Var, x: u32) -> u32 {
+        pub layout Mixed { items: Fixed<3, u32>, nodes: Pool<2, Node, FreeList>, count: Fixed<1, u32> }
+        pub layout MixedWorkers { items: Fixed<3, u32>, nodes: Pool<2, Node, WorkerFreeList>, count: Fixed<1, u32> }
+        pub layout MixedBitmap { items: Fixed<3, u32>, nodes: Pool<2, Node, Bitmap>, count: Fixed<1, u32> }
+        pub layout MixedHierarchy { items: Fixed<3, u32>, nodes: Pool<2, Node, HierarchicalBitmap>, count: Fixed<1, u32> }
+
+        pub transaction mixed(p: Pool<2, Node>, a: Array<3, u32>, cell: Var<u32>, x: u32) -> u32 {
             let q = alloc(p);
             write(p.tail, q);
             write(p[q].right, q);
@@ -29,7 +34,7 @@ stm::stm_module! {
             read(p[r].value)
         }
 
-        pub transaction regular(a: Array<3>, x: Var) -> u32 {
+        pub transaction regular(a: Array<3, u32>, x: Var<u32>) -> u32 {
             read(a[2]) + read(x)
         }
     }

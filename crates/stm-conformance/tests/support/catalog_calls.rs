@@ -1,10 +1,10 @@
 //! Dispatch requests to the generated typed pool API outside transactions.
 macro_rules! run_list {
     ($db:expr, $worker:expr, $op:expr, $cx:expr, $policy:expr) => {{
-        use stm_workloads::chains::{Reading, erase, prepend};
+        use crate::images::chains::{Reading, erase, prepend};
         use $crate::catalog_oracle::Op;
         let db = &$db;
-        let p = db.pool_for_worker($worker).unwrap();
+        let p = db.pool_for_worker($worker);
         match $op {
             Op::Prepend((id, value)) => prepend::bind(db, p, Reading { id, value })
                 .unwrap()
@@ -17,10 +17,10 @@ macro_rules! run_list {
 
 macro_rules! run_tree {
     ($db:expr, $worker:expr, $op:expr, $cx:expr, $policy:expr) => {{
-        use stm_workloads::chains::{Reading, insert, remove};
+        use crate::images::chains::{Reading, insert, remove};
         use $crate::catalog_oracle::Op;
         let db = &$db;
-        let p = db.pool_for_worker($worker).unwrap();
+        let p = db.pool_for_worker($worker);
         match $op {
             Op::Insert((id, value)) => insert::bind(db, p, Reading { id, value })
                 .unwrap()

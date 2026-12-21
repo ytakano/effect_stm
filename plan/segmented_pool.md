@@ -5,8 +5,8 @@
 **実装には以下の改訂設計を使う。原案と異なる箇所はこの文書を優先する。** D1〜D4、[7方式への拡張](https://github.com/ytakano/effect_stm/issues/9)、[5種類の空き管理と末尾区画の回収](https://github.com/ytakano/effect_stm/issues/10) が完了し、D5a・D5b は未完了。
 [型付きノード N4](typed_nodes.md) の完了を前提とし、[実装計画](rust_stm_implementation_plan.md) 第4節・第6節・第9節を適用する。
 
-以下の要素型の省略、ストア構築と手動での再投入は I27 着手前の仕様を示す。
-[I27 の計画](typed_layout.md)では要素型を必須とし、型付き Layout による構築とホスト側で明示的に選べる自動拡張を導入する。
+[型付き Layout](../docs/typed_layout.md) で構築する。手動追加と自動拡張の使い分けは
+[ホスト側の実行例](../crates/stm-host/README.md#空き不足からの拡張と再投入)を参照。
 
 ## 原案からの変更点
 
@@ -22,7 +22,7 @@ I10A までの区画版は追加専用だった。I10 で[空の末尾区画の�
 STM は D4 までの Global Lock・TL2・NOrec に加え、I9 で DCTL・DCOTL・2PLSF・Multiverse に対応した。
 I10A で全7方式に `FreeList`、`Indexed`、`Bitmap`、`WorkerFreeList<J>`、`HierarchicalBitmap` を用意した。
 [選択した方式](../crates/stm-compiler/README.md#選択と再構成)と形状・値型に合う取引だけを生成する。
-既存の固定長 `Pool` の API、`WouldBlock`、配置、命令予算、プログラムハッシュ、割り当てゼロの実行経路を維持する。
+固定長 `Pool` の`WouldBlock`、配置、命令予算、プログラムハッシュ、割り当てゼロの実行経路を維持する。
 
 ## 1. 空き不足の判定と再投入
 
@@ -41,14 +41,14 @@ I10A で全7方式に `FreeList`、`Indexed`、`Bitmap`、`WorkerFreeList<J>`、
   `retry()`、偽の `check`、世代枯渇、ログ容量不足、命令予算切れで拡張しない。
 - [要求と試行の契約](rust_stm_implementation_plan.md#42-要求試行終了理由)に従い、各要求の初回 `begin` を含め、
   競合だけを同一入力で `max_attempts` まで再試行する。各試行で `F0`、候補、参照を読み直す。
-  再投入はアプリが行い、拡張・再投入の回数にも上限を設ける。無制限の待機や暗黙の再確保を行わない。
+  手動で再投入するか、`run_with_growth` で追加・再投入の上限を指定する。無制限の待機や暗黙の再確保を行わない。
 
 ## 2. ストア、参照、所有権
 
 ### 論理配置
 
-Rust 側は `SegmentedPool<S, L, M, T>`、DSL は `SegmentedPool<S, L, T>` を基本形とし、
-`T` の既定を `u32` とする。最大区画数 `S`、区画あたりのノード数 `L` は正。
+配置の宣言は `SegmentedPool<S, L, T, M>`、取引と補助関数の引数は `SegmentedPool<S, L, T>` とする。
+`T` は必須で、1語のノードは `u32` と書く。最大区画数 `S`、区画あたりのノード数 `L` は正。
 [ノード参照](node_references.md)を含む全フィールドのセル数 `C` とフィールドの符号化は [N4](typed_nodes.md) を引き継ぐ。ストアごとに動的 Pool は1個とする。
 
 - 固定部分には root、tail、リスト方式で使う先頭番号、空き数、公開区画数 `K`、予約情報、予算、表世代を置く。

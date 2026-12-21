@@ -1,6 +1,12 @@
 stm::stm_module! {
     pub mod ring {
-        pub transaction enqueue(q: Array<256>, head: Var, tail: Var, x: u32) -> u32 {
+        pub layout Ring {
+            queue: Fixed<256, u32>,
+            head: Fixed<1, u32>,
+            tail: Fixed<1, u32>,
+        }
+
+        pub transaction enqueue(q: Array<256, u32>, head: Var<u32>, tail: Var<u32>, x: u32) -> u32 {
             let h = read(head);
             let t = read(tail);
             if !(h < 256) { abort(1); }
@@ -12,7 +18,7 @@ stm::stm_module! {
             t
         }
 
-        pub transaction dequeue(q: Array<256>, head: Var, tail: Var) -> u32 {
+        pub transaction dequeue(q: Array<256, u32>, head: Var<u32>, tail: Var<u32>) -> u32 {
             let h = read(head);
             let t = read(tail);
             if !(h < 256) { abort(1); }
@@ -23,7 +29,7 @@ stm::stm_module! {
             x
         }
 
-        pub transaction enqueue3(q: Array<3>, head: Var, tail: Var, x: u32) -> u32 {
+        pub transaction enqueue3(q: Array<3, u32>, head: Var<u32>, tail: Var<u32>, x: u32) -> u32 {
             let h = read(head);
             let t = read(tail);
             if !(h < 3) { abort(1); }
@@ -35,7 +41,7 @@ stm::stm_module! {
             t
         }
 
-        pub transaction dequeue3(q: Array<3>, head: Var, tail: Var) -> u32 {
+        pub transaction dequeue3(q: Array<3, u32>, head: Var<u32>, tail: Var<u32>) -> u32 {
             let h = read(head);
             let t = read(tail);
             if !(h < 3) { abort(1); }
@@ -46,12 +52,12 @@ stm::stm_module! {
             x
         }
 
-        pub transaction copy_at(q: Array<3>, index: Var, source: Var) -> u32 {
+        pub transaction copy_at(q: Array<3, u32>, index: Var<u32>, source: Var<u32>) -> u32 {
             write(q[read(index)], read(source));
             read(q[read(index)])
         }
 
-        pub transaction alias(q: Array<3>, other: Array<3>, single: Var, i: u32) -> u32 {
+        pub transaction alias(q: Array<3, u32>, other: Array<3, u32>, single: Var<u32>, i: u32) -> u32 {
             write(q[i], 7);
             write(other[0], 8);
             if same_slot(q[i], single) { return 100 + read(single); }

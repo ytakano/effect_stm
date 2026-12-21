@@ -12,6 +12,7 @@ model = []
 wide = []
 
 [dev-dependencies]
+stm-fixtures = { path = "fixtures" }
 stm = { workspace = true, features = ["macros"] }
 syn = "2"
 stm-spi.workspace = true

@@ -1,5 +1,5 @@
 use stm_ir::{
-    Argument::{Cell, Scalar as ScalarArg},
+    Argument::{Scalar as ScalarArg, Var},
     Error,
     Expression::*,
     Instruction::{self, *},
@@ -18,7 +18,7 @@ fn branch(end: usize) -> Instruction {
 
 fn reject(instructions: Vec<Instruction>, expected: Error) {
     let program = Program {
-        arguments: vec![Cell, ScalarArg],
+        arguments: vec![Var(Type::U32), ScalarArg],
         instructions,
     };
     assert_eq!(program.verify().unwrap_err().reason, expected);
@@ -85,7 +85,7 @@ fn branches_are_nested_reachable_and_terminated() {
 #[test]
 fn joins_keep_only_definite_registers_and_longest_incoming_path() {
     let p = Program {
-        arguments: vec![Cell, ScalarArg, Cell],
+        arguments: vec![Var(Type::U32), ScalarArg, Var(Type::U32)],
         instructions: vec![
             FLAG,
             branch(5),
@@ -112,7 +112,7 @@ fn joins_keep_only_definite_registers_and_longest_incoming_path() {
 #[test]
 fn verifier_checks_each_limit_independently() {
     for (kind, max, reason) in [
-        (Cell, 32, Error::TooManyCells),
+        (Var(Type::U32), 32, Error::TooManyCells),
         (ScalarArg, 16, Error::TooManyScalars),
     ] {
         let program = |n| Program {
@@ -135,7 +135,7 @@ fn verifier_checks_each_limit_independently() {
         Error::TooManyRegisters
     );
     let writes = |n| Program {
-        arguments: vec![Cell],
+        arguments: vec![Var(Type::U32)],
         instructions: std::iter::repeat_n(Write(0, ZERO), n)
             .chain([Retry])
             .collect(),
@@ -234,7 +234,7 @@ fn g01_slots_require_array_provenance_and_cannot_escape() {
     use stm_ir::{Argument::Array, Location};
     let verify = |instructions| {
         Program {
-            arguments: vec![Array(3), Cell],
+            arguments: vec![Array(3, Type::U32), Var(Type::U32)],
             instructions,
         }
         .verify()
@@ -301,7 +301,7 @@ fn g01_slots_require_array_provenance_and_cannot_escape() {
     );
     assert_eq!(
         Program {
-            arguments: vec![Array(0)],
+            arguments: vec![Array(0, Type::U32)],
             instructions: vec![Retry]
         }
         .verify()
@@ -326,7 +326,7 @@ fn g01_arena_slots_and_references_cannot_be_forged_or_converted() {
     );
     let verify = |instructions| {
         Program {
-            arguments: vec![Arena(2), Arena(2), Cell],
+            arguments: vec![Arena(2), Arena(2), Var(Type::U32)],
             instructions,
         }
         .verify()
@@ -416,7 +416,7 @@ fn g01_pool_provenance_and_private_slots() {
     }
     let verify = |instructions| {
         Program {
-            arguments: vec![Pool(2), Pool(2), Arena(2), Cell],
+            arguments: vec![Pool(2), Pool(2), Arena(2), Var(Type::U32)],
             instructions,
         }
         .verify()

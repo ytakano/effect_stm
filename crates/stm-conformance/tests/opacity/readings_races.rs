@@ -1,5 +1,5 @@
 use super::*;
-use stm_workloads::readings::{Context, Node, Reading, Stm, connect, follow, observe, replace};
+use crate::images::readings::{Context, Image, Node, Reading, connect, follow, observe, replace};
 
 const EMPTY: Reading = Reading { id: 0, value: 0 };
 const OLD: Reading = Reading { id: 1, value: 10 };
@@ -46,8 +46,8 @@ fn mixed_readings_fail_while_live_and_after_abort() {
 // Pause after following link 0 -> 1 and logging an advance of the root.
 // A concurrent redirect to node 0 invalidates the original link read.
 fn redirect<B: Backend>(exclusive: bool) {
-    let db = Stm::<Observed<B>, 7>::with_typed_arena::<2, Node>(0).unwrap();
-    let arena = || db.typed_arena().unwrap();
+    let db = Image::<Observed<B>, 7>::blank::<2, Node>(0).unwrap();
+    let arena = || db.nodes();
     let mut reader = Context::<_, 4, 2>::new();
     let mut writer = Context::<_, 4, 2>::new();
     let policy = Policy::max_attempts(2).unwrap();
@@ -114,7 +114,7 @@ fn redirect<B: Backend>(exclusive: bool) {
     };
     assert_eq!(put(NEW).run(&mut writer, policy).result, Ok(OLD));
     assert_eq!(put(OLD).run(&mut reader, policy).result, Ok(NEW));
-    assert_eq!(db.into_values(), [root, 1, 10, link, 0, 0, 0]);
+    assert_eq!(db.image(), [root, 1, 10, link, 0, 0, 0]);
 }
 
 #[test]
@@ -143,12 +143,12 @@ fn check(report: Report<Reading>) -> Option<Reading> {
 }
 
 fn concurrent<B: Backend>() {
-    let db = Stm::<B, 7>::with_typed_arena::<2, Node>(0).unwrap();
+    let db = Image::<B, 7>::blank::<2, Node>(0).unwrap();
     let mut reader = Context::<_, 2, 0>::new();
     let mut writer = Context::<_, 2, 2>::new();
     let policy = Policy::max_attempts(ATTEMPTS).unwrap();
-    let put = |x| replace::bind(&db, db.typed_arena().unwrap(), x).unwrap();
-    let get = |split| observe::bind(&db, db.typed_arena().unwrap(), 0, split).unwrap();
+    let put = |x| replace::bind(&db, db.nodes(), x).unwrap();
+    let get = |split| observe::bind(&db, db.nodes(), 0, split).unwrap();
     assert_eq!(put(OLD).run(&mut writer, policy).result, Ok(EMPTY));
 
     let start = std::sync::Barrier::new(2);
@@ -175,7 +175,7 @@ fn concurrent<B: Backend>() {
     for split in [false, true] {
         assert_eq!(check(get(split).run(&mut reader, policy)), Some(last));
     }
-    assert_eq!(db.into_values(), [0, last.id, last.value, 0, 0, 0, 0]);
+    assert_eq!(db.image(), [0, last.id, last.value, 0, 0, 0, 0]);
 }
 
 #[test]

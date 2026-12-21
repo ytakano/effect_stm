@@ -1,6 +1,12 @@
 //! Generated calls at short and real counter limits, before and after maintenance.
 #![forbid(unsafe_code)]
+// Private copies for physical-image and fault-injection checks.
+mod images {
+    use stm_fixtures as stm;
+    include!("../../stm-workloads/src/chains.rs");
+}
 
+use crate::images::chains;
 use stm::{
     Attempt, Backend, ConflictReason, Counters, Error, Fault, Policy, Rebase, RebaseError, Report,
 };
@@ -15,7 +21,7 @@ use stm_backends::{
     MultiverseWideWithCounters, NorecWide, NorecWideWithCounters, Tl2Wide, Tl2WideWithCounters,
     TwoPlsfWide, TwoPlsfWideWithCounters,
 };
-use stm_workloads::{bank, chains};
+use stm_workloads::bank;
 
 #[path = "rebase/cycles.rs"]
 mod cycles;
@@ -24,12 +30,12 @@ mod fixture;
 
 stm::stm_module! {
     pub mod pair {
-        pub transaction copy(src: Var, dst: Var) -> u32 {
+        pub transaction copy(src: Var<u32>, dst: Var<u32>) -> u32 {
             let x = read(src);
             write(dst, x);
             x
         }
-        pub transaction get(x: Var) -> u32 { read(x) }
+        pub transaction get(x: Var<u32>) -> u32 { read(x) }
     }
 }
 
@@ -153,11 +159,13 @@ fn exhausted_request_ends_before_maintenance_and_rebinding() {
 
 fn tl2_boundary<B: FixedFixture>() {
     for limit in [1, 4] {
-        let mut db = pair::Stm::<Boundary<B, true>, 2>::new([10, 20]);
+        let mut db =
+            pair::Stm::<Boundary<B, true>>::with_layout(pair::Layout::fixed::<u32, 2>([10, 20]))
+                .unwrap();
         let mut cx = pair::Context::<_, 1, 1>::new();
         let policy = Policy::max_attempts(limit).unwrap();
         let copy = |db: &pair::Stm<Boundary<B, true>, 2>, cx: &mut _| {
-            pair::copy::bind(db, db.tvar(0).unwrap(), db.tvar(1).unwrap())
+            pair::copy::bind(db, db.values().at(0).unwrap(), db.values().at(1).unwrap())
                 .unwrap()
                 .run(cx, policy)
         };
@@ -189,7 +197,7 @@ fn tl2_boundary<B: FixedFixture>() {
             );
         }
         for (slot, value) in [30, 20].into_iter().enumerate() {
-            let get = pair::get::bind(&db, db.tvar(slot).unwrap()).unwrap();
+            let get = pair::get::bind(&db, db.values().at(slot).unwrap()).unwrap();
             assert_eq!(get.run(&mut cx, policy), once(Ok(value)));
         }
         db.rebase().unwrap();
@@ -222,11 +230,13 @@ fn successful_norec_revalidation_exhausts_before_a_second_cas() {
 }
 
 fn norec_boundary<B: FixedFixture>() {
-    let mut db = pair::Stm::<Boundary<B, true>, 3>::new([10, 20, 0]);
+    let mut db =
+        pair::Stm::<Boundary<B, true>>::with_layout(pair::Layout::fixed::<u32, 3>([10, 20, 0]))
+            .unwrap();
     let mut cx = pair::Context::<_, 1, 1>::new();
     let policy = Policy::max_attempts(4).unwrap();
     let copy = |db: &pair::Stm<Boundary<B, true>, 3>, cx: &mut _| {
-        pair::copy::bind(db, db.tvar(0).unwrap(), db.tvar(1).unwrap())
+        pair::copy::bind(db, db.values().at(0).unwrap(), db.values().at(1).unwrap())
             .unwrap()
             .run(cx, policy)
     };
@@ -236,7 +246,7 @@ fn norec_boundary<B: FixedFixture>() {
     });
     assert_eq!(copy(&db, &mut cx), once(Err(Error::VersionExhausted)));
     for (slot, expected) in [10, 20, 31].into_iter().enumerate() {
-        let get = pair::get::bind(&db, db.tvar(slot).unwrap()).unwrap();
+        let get = pair::get::bind(&db, db.values().at(slot).unwrap()).unwrap();
         assert_eq!(get.run(&mut cx, policy), once(Ok(expected)));
     }
     db.rebase().unwrap();
@@ -290,36 +300,35 @@ macro_rules! fixed_backends {
 #[test]
 fn typed_pool_keeps_its_reservation_links_and_free_node_generation() {
     fn run<B: Rebase>() -> Result<(), Error> {
-        use chains::{Context, Reading, Stm, pop, prepend};
-        let mut db =
-            Stm::<B, 21>::with_typed_pool::<4, stm_workloads::chains::ListNode, stm::FreeList>(1)?;
+        use chains::{Context, Image, Reading, pop, prepend};
+        let mut db = Image::<B, 21>::pool::<4, crate::images::chains::ListNode, stm::FreeList>(1)?;
         let mut cx = Context::<B, 19, 6>::new();
         let policy = Policy::max_attempts(3)?;
         let first = Reading { id: 11, value: 12 };
         let second = Reading { id: 21, value: 22 };
         let third = Reading { id: 31, value: 32 };
         for x in [first, second] {
-            let call = prepend::bind(&db, db.pool_for_worker(0)?, x)?;
+            let call = prepend::bind(&db, db.pool_for_worker(0), x)?;
             assert_eq!(call.run(&mut cx, policy), once(Ok(1)));
         }
         db.rebase().unwrap();
-        let call = pop::bind(&db, db.pool_for_worker(0)?)?;
+        let call = pop::bind(&db, db.pool_for_worker(0))?;
         assert_eq!(call.run(&mut cx, policy), once(Ok(second)));
         db.rebase().unwrap();
         for slot in 1..20 {
-            assert_eq!(db.tvar(slot).err(), Some(Error::OutOfBounds));
+            assert_eq!(db.probe(slot).err(), Some(Error::OutOfBounds));
         }
-        db.tvar(0)?;
-        db.tvar(20)?;
-        let call = prepend::bind(&db, db.pool_for_worker(0)?, third)?;
+        db.probe(0)?;
+        db.probe(20)?;
+        let call = prepend::bind(&db, db.pool_for_worker(0), third)?;
         assert_eq!(call.run(&mut cx, policy), once(Ok(1)));
         db.rebase().unwrap();
         // The missing key forces traversal into the generation-one
         // successor of the reused generation-two head.
-        let miss = chains::erase::bind(&db, db.pool_for_worker(0)?, 99)?;
+        let miss = chains::erase::bind(&db, db.pool_for_worker(0), 99)?;
         assert_eq!(miss.run(&mut cx, policy), once(Ok(0)));
         assert_eq!(
-            db.into_values(),
+            db.image(),
             [
                 0, 18, 0, 3, 11, 12, 0, 5, 31, 32, 9, 0, 0, 0, 4, 0, 0, 0, 0, 3, 0
             ]
@@ -338,7 +347,7 @@ impl<B: Rebase> Rebase for fixture::Fixture<B> {
 #[test]
 fn stale_typed_references_and_exhausted_generations_stay_invalid() {
     fn run<B: Rebase>() -> Result<(), Error> {
-        use chains::{Context, Reading, Stm, install, peek};
+        use chains::{Context, Image, Reading, install, peek};
         let mut cx = Context::<fixture::Fixture<B>, 8, 8>::new();
         let policy = Policy::max_attempts(4)?;
         // A generation-one root into a free node, then a reused node.
@@ -352,9 +361,9 @@ fn stale_typed_references_and_exhausted_generations_stay_invalid() {
             ),
         ] {
             let mut db = fixture::from_snapshot(image, || {
-                Stm::<fixture::Fixture<B>, 8>::with_typed_pool::<
+                Image::<fixture::Fixture<B>, 8>::pool::<
                     1,
-                    stm_workloads::chains::TreeNode,
+                    crate::images::chains::TreeNode,
                     stm::FreeList,
                 >(0)
             })?;
@@ -362,7 +371,7 @@ fn stale_typed_references_and_exhausted_generations_stay_invalid() {
                 if phase != 0 {
                     db.rebase().unwrap();
                 }
-                let pool = db.pool_for_worker(0)?;
+                let pool = db.pool_for_worker(0);
                 let report = if error == Error::InvalidRef {
                     peek::bind(&db, pool, phase == 1)?.run(&mut cx, policy)
                 } else {
@@ -371,7 +380,7 @@ fn stale_typed_references_and_exhausted_generations_stay_invalid() {
                 };
                 assert_eq!(report, once(Err(error)));
             }
-            assert_eq!(db.into_values(), image);
+            assert_eq!(db.image(), image);
         }
         Ok(())
     }
@@ -380,11 +389,18 @@ fn stale_typed_references_and_exhausted_generations_stay_invalid() {
 
 #[test]
 fn global_lock_releases_after_a_buffered_debit_without_maintenance() {
-    let db = bank::Stm::<GlobalLock, 2>::new([1, u32::MAX]);
+    let db =
+        bank::Stm::<GlobalLock>::with_layout(bank::Layout::fixed::<u32, 2>([1, u32::MAX])).unwrap();
     let mut cx = bank::Context::<_, 2, 2>::new();
     let policy = Policy::max_attempts(4).unwrap();
     let transfer = |from, to| {
-        bank::transfer::bind(&db, db.tvar(from).unwrap(), db.tvar(to).unwrap(), 1).unwrap()
+        bank::transfer::bind(
+            &db,
+            db.values().at(from).unwrap(),
+            db.values().at(to).unwrap(),
+            1,
+        )
+        .unwrap()
     };
     for _ in 0..2 {
         assert_eq!(
@@ -392,7 +408,7 @@ fn global_lock_releases_after_a_buffered_debit_without_maintenance() {
             once(Err(Error::Arithmetic))
         );
         for (slot, x) in [1, u32::MAX].into_iter().enumerate() {
-            let read = bank::read_one::bind(&db, db.tvar(slot).unwrap()).unwrap();
+            let read = bank::read_one::bind(&db, db.values().at(slot).unwrap()).unwrap();
             assert_eq!(read.run(&mut cx, policy), once(Ok(x)));
         }
         assert_eq!(transfer(1, 0).run(&mut cx, policy), once(Ok(u32::MAX - 1)));

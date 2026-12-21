@@ -1,8 +1,8 @@
 //! Check real stores across every word and height boundary. Large C09 runs
 //! are separate because inspecting every cell requires billions of reads.
 use super::*;
+use crate::images::words;
 use crate::pool_oracle::{Request, Stack, Strategy, for_managers};
-use stm_workloads::words;
 
 fn run<B: Backend, const L: usize, const N: usize>(
     mut model: Stack<L>,
@@ -68,8 +68,7 @@ macro_rules! lengths {
             use super::*;
             fn check<B: Backend>(seed: Option<u64>) {
                 for_managers!($len, |M| {
-                    let db =
-                        words::Stm::<Inspect<B>, $n>::with_typed_pool::<$len, _, M>(1).unwrap();
+                    let db = words::Image::<Inspect<B>, $n>::pool::<$len, _, M>(1).unwrap();
                     let model = Stack::<$len>::new(M::SCHEME);
                     assert_eq!(Inspect::<B>::snapshot(), model.cells::<$n>(1));
                     let mut cx = words::Context::<_, 64, 16>::new();
@@ -77,14 +76,14 @@ macro_rules! lengths {
                     run::<B, $len, $n>(
                         model,
                         |worker, insert| {
-                            let handle = db.pool_for_worker(worker).unwrap();
+                            let handle = db.pool_for_worker(worker);
                             words::$tx::bind(&db, handle, insert)
                                 .unwrap()
                                 .run(&mut cx, policy)
                         },
                         seed,
                     );
-                    assert_eq!(Inspect::<B>::snapshot(), db.into_values());
+                    assert_eq!(Inspect::<B>::snapshot(), db.image());
                 });
             }
 

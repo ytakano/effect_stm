@@ -1,6 +1,6 @@
 use super::*;
+use crate::images::pools;
 use crate::pool_oracle::{Request, Scheme, Stack, Strategy, for_managers};
-use stm_workloads::pools;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Race {
@@ -73,17 +73,17 @@ impl Scenario<6> for One {
     ) -> ([Report<u32>; 2], [u32; 6]) {
         for_managers!(1, |M| {
             if M::SCHEME == self.1 {
-                let db = pools::Stm::<B, 6>::with_typed_pool::<1, pools::Node, M>(0).unwrap();
+                let db = pools::Image::<B, 6>::pool::<1, pools::Node, M>(0).unwrap();
                 let policy = Policy::max_attempts(1).unwrap();
                 if !matches!(self.2, Race::Last | Race::Empty) {
-                    let first = pools::put::bind(&db, db.pool_for_worker(0).unwrap(), 37)
+                    let first = pools::put::bind(&db, db.pool_for_worker(0), 37)
                         .unwrap()
                         .run(&mut pools::Context::<_, 6, 6>::new(), policy);
                     assert_eq!(first.result, Ok(1));
                 }
                 let reports = drive(&|id| {
                     let mut cx = pools::Context::<_, 6, 6>::new();
-                    let pool = db.pool_for_worker(id).unwrap();
+                    let pool = db.pool_for_worker(id);
                     match self.2.requests()[id] {
                         Request::Put(x) => {
                             pools::put::bind(&db, pool, x).unwrap().run(&mut cx, policy)
@@ -95,7 +95,7 @@ impl Scenario<6> for One {
                         Request::Take => pools::take::bind(&db, pool).unwrap().run(&mut cx, policy),
                     }
                 });
-                return (reports, db.into_values());
+                return (reports, db.image());
             }
         });
         unreachable!("unknown pool policy")
@@ -152,21 +152,20 @@ impl Scenario<104> for Word {
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 104]) {
         use crate::fixture::{Fixture, from_snapshot};
-        use stm_workloads::words;
+        use crate::images::words;
         macro_rules! run {
             ($manager:ty) => {{
                 let db = from_snapshot(self.initial(), || {
-                    words::Stm::<Fixture<B>, 104>::with_typed_pool::<33, words::Node, $manager>(0)
-                        .unwrap()
+                    words::Image::<Fixture<B>, 104>::pool::<33, words::Node, $manager>(0).unwrap()
                 });
                 let reports = drive(&|id| {
                     let mut cx = words::Context::<_, 16, 16>::new();
-                    let p = db.pool_for_worker(id).unwrap();
+                    let p = db.pool_for_worker(id);
                     words::change33::bind(&db, p, u32::from(id == 0))
                         .unwrap()
                         .run(&mut cx, Policy::max_attempts(1).unwrap())
                 });
-                (reports, db.into_values())
+                (reports, db.image())
             }};
         }
         match self.1 {

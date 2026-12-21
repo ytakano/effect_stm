@@ -22,19 +22,32 @@ pub(super) fn transaction(
         let kind = match kind {
             Argument::SegmentedPool(..) => {
                 let worker = format_ident!("_worker{i}");
-                params.extend(quote!(#arg:#runtime::segmented::Handle<'s,O,O::Pool>,));
+                params.extend(quote!(#arg:super::SegHandle<'s,O,O::Pool>,));
                 fields.extend(quote!(#arg: primitive::usize, #worker: primitive::usize,));
                 check_pool.extend(quote! {
-                    let (#arg,#worker)=#arg.bind_worker(db)?;
+                    if !#runtime::__core::ptr::eq(#arg.owner,db) {
+                        return Err(Error::ForeignStore);
+                    }
+                    let lists:primitive::usize=#runtime::__core::convert::TryFrom::try_from(
+                        <O::Pool as #runtime::segmented::PoolShape>::LISTS
+                    ).map_err(|_|Error::OutOfBounds)?;
+                    let #worker=#arg.slot.checked_rem(lists).ok_or(Error::OutOfBounds)?;
+                    let #arg=db.header_base();
                     let layout = <O::Pool as selected::Shape>::LAYOUT.ok_or(Error::OutOfBounds)?;
                     #arg.checked_add(layout.minimum_words()).ok_or(Error::OutOfBounds)?;
                 });
                 bindings.extend(quote!(#arg,#worker,));
                 continue;
             }
-            Argument::Cell => quote!(#runtime::segmented::Cell),
-            Argument::Array(n) => quote!(#runtime::segmented::Array<#n>),
-            Argument::Arena(n) => quote!(#runtime::segmented::Arena<#n>),
+            Argument::Var(ty) => {
+                let ty = rust_type(program, *ty);
+                quote!(super::SegVar<#ty>)
+            }
+            Argument::Array(n, ty) => {
+                let ty = rust_type(program, *ty);
+                let n = *n as usize;
+                quote!(super::SegArray<#n,#ty>)
+            }
             Argument::Scalar | Argument::Typed(_) => {
                 let ty = rust_type(program, kind.value_type().unwrap());
                 fields.extend(quote!(#arg: #ty,));
@@ -44,14 +57,20 @@ pub(super) fn transaction(
             }
             _ => unreachable!("one segmented reservation"),
         };
-        params.extend(quote!(#arg:#runtime::segmented::Handle<'s,O,#kind>,));
+        params.extend(quote!(#arg:super::SegHandle<'s,O,#kind>,));
         fields.extend(quote!(#arg:primitive::usize,));
-        checks.extend(quote!(let #arg=#arg.bind(db)?;));
+        checks.extend(quote! {
+            if !#runtime::__core::ptr::eq(#arg.owner,db) {
+                return Err(Error::ForeignStore);
+            }
+            let #arg=#arg.slot;
+        });
         bindings.extend(quote!(#arg,));
     }
     let constants = bounds(program);
     let implementations =
         distinct(program, index, variants).map(|p| specialization(p, pool, runtime));
+    let args = (0..program.arguments().len()).map(argument);
     let bind_lint =
         (program.arguments().len() >= 7).then(|| quote!(#[allow(clippy::too_many_arguments)]));
     quote! {
@@ -59,7 +78,7 @@ pub(super) fn transaction(
         use #runtime::__core::option::Option;
         #constants
         pub struct Bounds<M>(#runtime::__core::marker::PhantomData<M>);
-        mod selected {
+        pub(super) mod selected {
             pub trait Shape: #runtime::segmented::PoolShape {
                 const LAYOUT: #runtime::__core::option::Option<#runtime::segmented::Layout>;
             }
@@ -71,7 +90,12 @@ pub(super) fn transaction(
         }
 
         #bind_lint
-        pub fn bind<'s,O:#owner>(db:&'s O,#params) -> Result<Call<'s,O>,Error> where O::Pool: selected::Shape {
+        pub fn bind<'s,O:#owner>(db:&'s super::Segmented<O,impl #runtime::__core::marker::Sized>,#params) -> Result<Call<'s,O>,Error> where O::Pool: selected::Shape {
+            bind_owner(&db.owner,#(#args),*)
+        }
+
+        #bind_lint
+        pub(super) fn bind_owner<'s,O:#owner>(db:&'s O,#params) -> Result<Call<'s,O>,Error> where O::Pool: selected::Shape {
             #checks
             #check_pool
             Ok(Call { db, _shape:#runtime::__core::marker::PhantomData, #bindings })
@@ -113,6 +137,12 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
             pub fn run<const R:primitive::usize,const W:primitive::usize>(
                 self,cx:&mut #cx,policy:Policy,
             ) -> SegmentedReport<#result> {
+                self.request(cx,policy)
+            }
+
+            fn request<const R:primitive::usize,const W:primitive::usize>(
+                &self,cx:&mut #cx,policy:Policy,
+            ) -> SegmentedReport<#result> {
                 if policy.instruction_budget() >= #k {
                     self.run_inner::<false,{R},{W}>(cx,policy)
                 } else {
@@ -121,7 +151,7 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
             }
 
             fn run_inner<const METERED:primitive::bool,const R:primitive::usize,const W:primitive::usize>(
-                self,cx:&mut #cx,policy:Policy,
+                &self,cx:&mut #cx,policy:Policy,
             ) -> SegmentedReport<#result> {
                 let _owner = self.db.owner_id();
                 let mut state = policy.start();
@@ -156,6 +186,18 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
                 let _prefix = self.#base.checked_add(_layout.header_words()).ok_or(Fault::OutOfBounds)?;
                 let mut _initial_free = Option::<primitive::u32>::None;
                 #body
+            }
+        }
+        impl<'s,O:#owner + #runtime::segmented::Grow,
+            const R:primitive::usize,const W:primitive::usize,
+            const MR:primitive::usize,const MW:primitive::usize>
+            #runtime::segmented::GrowthCall<#cx,MR,MW> for Call<'s,O,#shape>
+        {
+            type Manager = O::Manager<MR,MW>;
+            type Output = O::Output<'s,SegmentedReport<#result>>;
+            fn submit(self,cx:&mut #cx,policy:Policy,manager:&mut Self::Manager,
+                growth:#runtime::segmented::GrowthPolicy)->Self::Output{
+                self.db.grow::<_,MR,MW>(||self.request(cx,policy),manager,growth)
             }
         }
     }

@@ -2,7 +2,7 @@
 //! The host owner explicitly adds and trims segments outside DSL transactions.
 
 use crate::{AttemptState, Error, Fault, Report};
-use core::{marker::PhantomData, ops::ControlFlow, ptr};
+use core::{marker::PhantomData, ops::ControlFlow};
 use stm_spi::SegmentedStore;
 
 mod layout;
@@ -38,44 +38,6 @@ impl NodeCells for u32 {
     const CELLS: usize = 1;
 }
 
-pub struct Cell;
-pub struct Array<const L: u32>;
-pub struct Arena<const L: u32>;
-
-pub struct Handle<'a, O, Kind> {
-    owner: &'a O,
-    slot: usize,
-    marker: PhantomData<Kind>,
-}
-
-impl<O, K> Handle<'_, O, K> {
-    #[doc(hidden)]
-    pub fn bind(self, owner: &O) -> Result<usize, Error> {
-        if !ptr::eq(self.owner, owner) {
-            return Err(Error::ForeignStore);
-        }
-        Ok(self.slot)
-    }
-}
-
-impl<O: PoolOwner<Pool = K>, K: PoolShape> Handle<'_, O, K> {
-    #[doc(hidden)]
-    pub fn bind_worker(self, owner: &O) -> Result<(usize, usize), Error> {
-        // Reject another owner before consulting its layout.
-        let slot = self.bind(owner)?;
-        let base = owner.header_base();
-        let lists = usize::try_from(K::LISTS).map_err(|_| Error::OutOfBounds)?;
-        let worker = slot
-            .checked_sub(base)
-            .filter(|&i| i < lists)
-            .ok_or(Error::OutOfBounds)?;
-        base.checked_add(header::WORDS - 1)
-            .and_then(|n| n.checked_add(lists))
-            .ok_or(Error::OutOfBounds)?;
-        Ok((base, worker))
-    }
-}
-
 /// Trusted owner SPI. The fixed prefix ends with exactly one header,
 /// followed by the nodes of its pool. The full capacity must fit usize.
 /// The owner must have a unique, stable address during each borrow and
@@ -90,70 +52,127 @@ pub trait PoolOwner: SegmentedStore + Sized {
     type Pool;
     fn owner_id(&self) -> usize;
     fn header_base(&self) -> usize;
+}
 
-    fn pool(&self) -> Handle<'_, Self, Self::Pool> {
-        Handle {
-            owner: self,
-            slot: self.header_base(),
-            marker: PhantomData,
-        }
-    }
+/// Pair a layout with a host-side allocator without linking it into target code.
+pub struct Hosted<D, F>(pub D, pub F);
 
-    /// Encode the preferred list in the existing slot word. The full
-    /// header has at least as many slots as lists, even for J = 1.
-    fn pool_for_worker(&self, worker: usize) -> Handle<'_, Self, Self::Pool>
+/// The owner authorizes exactly one constructor for a particular prefix length.
+/// A downstream factory cannot substitute a different prefix for a host owner
+/// or modify its initial values while retaining the host owner's identity.
+pub trait LayoutOwner<const N: usize>: PoolOwner {
+    type Factory;
+}
+
+/// Trusted allocator SPI for generated layouts. Keep the fixed values intact,
+/// initialize exactly the trailing header and return a fresh owner. Its header
+/// base must remain constant. Applications select a factory via `Hosted`.
+pub trait Factory<B, const N: usize, const S: usize, const L: u32, T, M> {
+    type Error;
+    const INVALID_SHAPE: Self::Error;
+    type Owner: PoolOwner<Backend = B, Pool = SegmentedPool<S, L, M, T>>
+        + LayoutOwner<N, Factory = Self>;
+    fn build(
+        self,
+        initial: [u32; N],
+        published: usize,
+        budget: u64,
+    ) -> Result<Self::Owner, Self::Error>;
+}
+
+/// Associate a generated layout with the same owner used by its constructor.
+/// This also permits estimating shared memory before any allocation.
+pub trait Plan<B, F> {
+    type Owner: PoolOwner<Backend = B>;
+}
+
+/// Owner SPI for typed recovery after all users have stopped.
+pub trait Recover<const N: usize> {
+    type Error;
+    fn into_prefix(self) -> Result<[u32; N], Self::Error>;
+}
+
+pub trait Managed {
+    type Management<'a>
     where
-        Self::Pool: PoolShape,
-    {
-        let base = self.header_base();
-        // usize::MAX is outside any valid header. Invalid shapes and
-        // overflowing external bases are rejected when binding the handle.
-        let slot = usize::try_from(Self::Pool::LISTS)
-            .ok()
-            .and_then(|j| worker.checked_rem(j))
-            .and_then(|r| base.checked_add(r))
-            .unwrap_or(usize::MAX);
-        Handle {
-            owner: self,
-            slot,
-            marker: PhantomData,
+        Self: 'a;
+    fn management(&self) -> Self::Management<'_>;
+}
+
+pub trait Maintain {
+    type Right<'a>
+    where
+        Self: 'a;
+    fn rebase(&mut self) -> Result<(), crate::RebaseError>;
+    fn resume_growth(&mut self) -> Result<Option<Self::Right<'_>>, crate::RebaseError>;
+}
+
+/// Independent limits on physical additions and fresh user requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GrowthPolicy {
+    pub max_additions: u32,
+    pub max_resubmissions: u32,
+}
+
+/// Implemented only on the low-level owner. Generated stores never forward
+/// this method, so an application cannot substitute a synthetic user report.
+#[doc(hidden)]
+pub trait Grow {
+    type Manager<const R: usize, const W: usize>;
+    type Output<'a, U>
+    where
+        Self: 'a;
+    fn grow<'a, U: UserReport, const R: usize, const W: usize>(
+        &'a self,
+        request: impl FnMut() -> U,
+        manager: &mut Self::Manager<R, W>,
+        growth: GrowthPolicy,
+    ) -> Self::Output<'a, U>;
+}
+
+/// The generated call supplies both the bound request and its private owner.
+#[doc(hidden)]
+pub trait GrowthCall<C, const R: usize, const W: usize> {
+    type Manager;
+    type Output;
+    fn submit(
+        self,
+        cx: &mut C,
+        policy: crate::Policy,
+        manager: &mut Self::Manager,
+        growth: GrowthPolicy,
+    ) -> Self::Output;
+}
+
+#[doc(hidden)]
+pub trait UserReport {
+    fn counts(&self) -> (u32, u32);
+    fn shortage(&self) -> Option<SegmentedError>;
+}
+
+impl<T> UserReport for SegmentedReport<T> {
+    fn counts(&self) -> (u32, u32) {
+        (self.attempts, self.conflicts)
+    }
+    fn shortage(&self) -> Option<SegmentedError> {
+        match self.result {
+            Err(shortage @ SegmentedError::PoolExhausted { .. }) => Some(shortage),
+            _ => None,
         }
-    }
-    fn tvar(&self, slot: usize) -> Result<Handle<'_, Self, Cell>, Error> {
-        region(self, slot, 1)
-    }
-    fn array<const L: u32>(&self, slot: usize) -> Result<Handle<'_, Self, Array<L>>, Error> {
-        region(
-            self,
-            slot,
-            usize::try_from(L).map_err(|_| Error::OutOfBounds)?,
-        )
-    }
-    fn arena<const L: u32>(&self, slot: usize) -> Result<Handle<'_, Self, Arena<L>>, Error> {
-        if L == 0 {
-            return Err(Error::OutOfBounds);
-        }
-        let len = usize::try_from(L)
-            .ok()
-            .and_then(|n| n.checked_add(1))
-            .ok_or(Error::OutOfBounds)?;
-        region(self, slot, len)
     }
 }
 
-fn region<O: PoolOwner, K>(owner: &O, slot: usize, len: usize) -> Result<Handle<'_, O, K>, Error> {
-    if len == 0
-        || slot
-            .checked_add(len)
-            .is_none_or(|end| end > owner.header_base())
-    {
-        return Err(Error::OutOfBounds);
+impl<T> UserReport for crate::containers::Report<T> {
+    fn counts(&self) -> (u32, u32) {
+        (self.attempts, self.conflicts)
     }
-    Ok(Handle {
-        owner,
-        slot,
-        marker: PhantomData,
-    })
+    fn shortage(&self) -> Option<SegmentedError> {
+        if self.result.as_ref().err() == Some(&crate::containers::Failure::PoolExhausted) {
+            self.shortage
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

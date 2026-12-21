@@ -3,7 +3,11 @@
 use super::{Backend, Event, Gate, Observed, Policy, history, thread};
 use stm::containers::{Context, Failure};
 use stm_backends::*;
-use stm_workloads::dispatch as d;
+mod fixture {
+    use stm_fixtures as stm;
+    include!("../../../stm-workloads/src/dispatch.rs");
+}
+use fixture::dispatch as d;
 
 fn check<B: Backend>(split: bool) {
     let policy = Policy::max_attempts(1)
@@ -112,9 +116,9 @@ fn range_and_rebalance_prefixes() {
     }
 }
 
-stm::stm_module! {
+stm_fixtures::stm_module! {
     pub mod edges {
-        pub store { q:RingQueue<u32,1>, pool:Pool<1>, a:List<u32>, b:List<u32> }
+        pub store { q:RingQueue<u32,1>, pool:Pool<1, ContainerNode>, a:List<u32>, b:List<u32> }
         pub transaction put(v:u32)->u32{q.push_back(v);v}
         pub transaction take()->u32{q.pop_front()}
         pub transaction append(v:u32)->u32{a.push_back(v);v}

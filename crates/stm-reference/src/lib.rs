@@ -230,14 +230,8 @@ pub fn run_segmented_for_worker(
     if *base as u128 + capacity > usize::MAX as u128 {
         return Err(InputError::Type(i));
     }
-    for (j, (input, arg)) in inputs.iter().zip(program.arguments()).enumerate() {
-        let (start, size) = match (input, arg) {
-            (Input::Slot(n), Argument::Cell) => (*n, 1),
-            (Input::Array(n), Argument::Array(l)) => (*n, u128::from(*l)),
-            (Input::Arena(n), Argument::Arena(l)) => (*n, 1 + u128::from(*l)),
-            _ => continue,
-        };
-        if start as u128 + size > *base as u128 {
+    for (j, pair) in inputs.iter().zip(program.arguments()).enumerate() {
+        if storage_range(program, pair).is_some_and(|range| range.end > *base as u128) {
             return Err(InputError::Type(j));
         }
     }
@@ -261,6 +255,71 @@ pub fn run_segmented_for_worker(
     })
 }
 
+// Bound handles in the model are represented by word offsets. Reconstruct
+// their element boundaries independently from the declaration and reject
+// aliases that no typed layout could produce.
+enum Region {
+    Fixed { ty: Type, stride: u128 },
+    Reservation(Argument),
+}
+
+struct StorageRange {
+    start: u128,
+    end: u128,
+    region: Region,
+}
+
+impl StorageRange {
+    fn compatible(&self, other: &Self) -> bool {
+        if let (Region::Reservation(a), Region::Reservation(b)) = (&self.region, &other.region) {
+            // There is at most one reservation per layout. Worker preferences
+            // do not affect its identity.
+            return a == b && self.start == other.start;
+        }
+        if self.start >= other.end || other.start >= self.end {
+            return true;
+        }
+        matches!((&self.region, &other.region),
+            (Region::Fixed { ty: a, stride }, Region::Fixed { ty: b, .. })
+                if a == b && self.start.abs_diff(other.start).is_multiple_of(*stride))
+    }
+}
+
+fn storage_range(program: &VerifiedProgram, pair: (&Input, &Argument)) -> Option<StorageRange> {
+    let (base, len) = match pair {
+        (Input::Slot(n), Argument::Var(_)) => (*n, 1),
+        (Input::Array(n), Argument::Array(len, _))
+        | (Input::Arena(n), Argument::Arena(len) | Argument::TypedArena(len, _))
+        | (Input::Pool { base: n, .. }, Argument::Pool(len) | Argument::TypedPool(len, _)) => {
+            (*n, *len)
+        }
+        _ => return None,
+    };
+    let arg = *pair.1;
+    let (region, size) = if let Some(ty) = arg.fixed_type() {
+        let stride = word_count(program, ty) as u128;
+        (Region::Fixed { ty, stride }, u128::from(len) * stride)
+    } else {
+        let cells =
+            arg.node_id()
+                .map_or(1, |id| word_count(program, root_type(program, id))) as u128;
+        let size = if arg.is_pool() {
+            // Two roots, generation/state and all value/link words per
+            // node, then every management word for the selected policy.
+            2 + u128::from(len) * (1 + cells) + pool::fixed_management(len, program.pool_policy())
+        } else {
+            1 + u128::from(len) * cells
+        };
+        (Region::Reservation(arg), size)
+    };
+    let start = base as u128;
+    Some(StorageRange {
+        start,
+        end: start + size,
+        region,
+    })
+}
+
 fn checked_request(
     program: &VerifiedProgram,
     inputs: &[Input],
@@ -278,6 +337,18 @@ fn checked_request(
         return Err(InputError::Arity);
     }
     for (index, pair) in inputs.iter().zip(program.arguments()).enumerate() {
+        if let Some(a) = storage_range(program, pair) {
+            for b in inputs[..index]
+                .iter()
+                .zip(program.arguments())
+                .filter_map(|prior| storage_range(program, prior))
+            {
+                if !a.compatible(&b) {
+                    return Err(InputError::Type(index));
+                }
+            }
+            continue;
+        }
         if let (Input::Enum { id, tag, fields }, Argument::Typed(Type::Enum(expected))) = pair {
             let variant = program
                 .values()
@@ -314,17 +385,7 @@ fn checked_request(
         }
         if !matches!(
             pair,
-            (Input::Slot(_), Argument::Cell)
-                | (Input::SegmentedPool { .. }, Argument::SegmentedPool(..))
-                | (Input::Array(_), Argument::Array(_))
-                | (
-                    Input::Arena(_),
-                    Argument::Arena(..) | Argument::TypedArena(..)
-                )
-                | (
-                    Input::Pool { .. },
-                    Argument::Pool(..) | Argument::TypedPool(..)
-                )
+            (Input::SegmentedPool { .. }, Argument::SegmentedPool(..))
                 | (Input::Scalar(_), Argument::Scalar)
                 | (Input::I32(_), Argument::Typed(Type::I32))
                 | (Input::U64(_), Argument::Typed(Type::U64))
@@ -603,7 +664,7 @@ impl Layout<'_> {
         base: usize,
         source: impl Fn(usize, Type) -> FieldValue,
         destination: Option<u32>,
-        region: &NodeRegion,
+        region: Option<&NodeRegion>,
     ) -> Result<(), Fault> {
         let mut words = [0; 2 * stm_ir::MAX_SCALARS];
         for (index, f) in self.fields.iter().enumerate() {
@@ -632,7 +693,9 @@ impl Layout<'_> {
             .iter()
             .filter(|f| matches!(f.ty, Type::NodeRef(_)))
             .map(|f| words[f.word]);
-        region.check(store, budget, destination, references)?;
+        if let Some(region) = region {
+            region.check(store, budget, destination, references)?;
+        }
         for (i, &word) in words[..self.words].iter().enumerate() {
             charge(store, budget)?;
             store.write(base.checked_add(i).ok_or(Fault::OutOfBounds)?, word)?;
@@ -779,8 +842,14 @@ fn evaluate(
                 unreachable!()
             };
             let base = slots[slot];
-            let layout = Layout::new(program, selection(program, i, field).1);
-            let region = NodeRegion::new(program, inputs, i);
+            let (element, region) = match program.arguments()[i] {
+                Argument::Var(ty) | Argument::Array(_, ty) => (ty, None),
+                _ => (
+                    selection(program, i, field).1,
+                    Some(NodeRegion::new(program, inputs, i)),
+                ),
+            };
+            let layout = Layout::new(program, element);
             match instruction {
                 Instruction::ReadNode { dst, .. } => {
                     layout.read_node(store, &mut budget, base, dst, &mut registers, &mut enums)?;
@@ -789,10 +858,14 @@ fn evaluate(
                         .iter()
                         .filter(|f| matches!(f.ty, Type::NodeRef(_)))
                         .map(|f| registers[dst + f.register].word());
-                    region.check(store, &mut budget, None, refs)?;
+                    if let Some(region) = region {
+                        region.check(store, &mut budget, None, refs)?;
+                    }
                 }
                 Instruction::WriteNode { value, .. } => {
-                    let destination = (!region.arena).then(|| registers[slot].word());
+                    let destination = program.arguments()[i]
+                        .is_pool()
+                        .then(|| registers[slot].word());
                     let source = |j: usize, ty: Type| {
                         let v = match value {
                             Value::Record(group) => program.values().records[group].fields[j].1,
@@ -804,7 +877,14 @@ fn evaluate(
                             FieldValue::Scalar(operand(v, inputs, &registers, &payloads))
                         }
                     };
-                    layout.write_node(store, &mut budget, base, source, destination, &region)?;
+                    layout.write_node(
+                        store,
+                        &mut budget,
+                        base,
+                        source,
+                        destination,
+                        region.as_ref(),
+                    )?;
                 }
                 _ => unreachable!(),
             }
@@ -924,17 +1004,21 @@ fn evaluate(
             }
             Instruction::ReadNode { .. } | Instruction::WriteNode { .. } => unreachable!(),
             Instruction::Let(dst, Expression::Resolve(i, index)) => {
-                let (Input::Array(base), Argument::Array(len)) =
-                    (&inputs[i], program.arguments()[i])
-                else {
-                    unreachable!()
+                let (base, len, ty) = match (&inputs[i], program.arguments()[i]) {
+                    (Input::Array(base), Argument::Array(len, ty)) => (*base, len, ty),
+                    (Input::Slot(base), Argument::Var(ty)) => (*base, 1, ty),
+                    _ => unreachable!(),
                 };
                 let offset = word(index);
                 if offset >= len {
                     return Err(Fault::OutOfBounds);
                 }
-                slots[dst] = usize::try_from(*base as u128 + u128::from(offset))
-                    .map_err(|_| Fault::OutOfBounds)?;
+                let width = word_count(program, ty) as u128;
+                let first = base as u128 + u128::from(offset) * width;
+                if first + width - 1 > usize::MAX as u128 {
+                    return Err(Fault::OutOfBounds);
+                }
+                slots[dst] = first as usize;
             }
             Instruction::Let(dst, expr) => {
                 let ty = program.registers()[dst];

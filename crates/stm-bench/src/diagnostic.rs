@@ -650,15 +650,17 @@ mod tests {
         use stm_workloads::ring;
         fn check<B: Backend>(backend: &str, kind: Kind) {
             let mut summary = Summary::new(1);
-            let mut cells = [0; 258];
-            if kind == Kind::Enqueue {
-                cells[257] = 255;
-            }
-            let db = ring::Stm::<Measured<B>, 258>::new(cells);
+            let initial_tail = if kind == Kind::Enqueue { 255 } else { 0 };
+            let db = ring::Stm::<Measured<B>>::with_layout(ring::Ring {
+                queue: [0; 256],
+                head: [0],
+                tail: [initial_tail],
+            })
+            .unwrap();
             let mut cx = ring::Context::<_, EXTENDED_R, W>::new();
-            let q = db.array(0).unwrap();
-            let head = db.tvar(256).unwrap();
-            let tail = db.tvar(257).unwrap();
+            let q = db.queue().array();
+            let head = db.head().at(0).unwrap();
+            let tail = db.tail().at(0).unwrap();
             let policy = stm::Policy::max_attempts(8).unwrap();
             let report = if kind == Kind::Enqueue {
                 ring::enqueue::bind(&db, q, head, tail, 9)
@@ -670,7 +672,10 @@ mod tests {
                     .run(&mut cx, policy)
             };
             assert_eq!(report.result, Err(stm::Error::WouldBlock));
-            assert_eq!(db.into_values(), cells);
+            let values = db.into_values();
+            assert_eq!(values.queue, [0; 256]);
+            assert_eq!(values.head, [0]);
+            assert_eq!(values.tail, [initial_tail]);
             summary.record(0);
             summary
                 .finish(
@@ -833,9 +838,13 @@ mod tests {
         D::begin(&store, &mut cx).unwrap().commit().unwrap();
         assert_eq!(D::into_values(store), [1]);
 
-        let db = bank::Stm::<Measured<NorecWithCounters>, 1>::new([0]);
+        let db =
+            bank::Stm::<Measured<NorecWithCounters>>::with_layout(bank::Layout::fixed::<u32, 1>([
+                0,
+            ]))
+            .unwrap();
         let mut cx = bank::Context::<_, 1, 1>::new();
-        let call = bank::increment::bind(&db, db.tvar(0).unwrap()).unwrap();
+        let call = bank::increment::bind(&db, db.values().at(0).unwrap()).unwrap();
         assert_eq!(
             call.run(&mut cx, stm::Policy::max_attempts(1).unwrap())
                 .result,

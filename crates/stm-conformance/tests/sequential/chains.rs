@@ -1,10 +1,10 @@
 //! C09 for typed pools. Rebuild the entire physical image, including dead
 //! payloads, and independently walk the live chain in logical order.
 use super::*;
-use crate::pool_oracle::{Allocator, Scheme, Strategy, for_managers};
-use stm_workloads::chains::{
-    Context, ListNode, Reading, Stm, TreeNode, cycle, exchange, install, peek, pop, prepend,
+use crate::images::chains::{
+    Context, Image, ListNode, Reading, TreeNode, cycle, exchange, install, peek, pop, prepend,
 };
+use crate::pool_oracle::{Allocator, Scheme, Strategy, for_managers};
 
 use super::fixture::{Fixture, from_snapshot};
 
@@ -97,7 +97,7 @@ fn one<B: Backend>() -> Result<(), Error> {
     use Request::*;
     let policy = Policy::max_attempts(3)?;
     for_managers!(1, |M| {
-        let initial = Stm::<B, 10>::with_typed_pool::<1, TreeNode, M>(1)?.into_values();
+        let initial = Image::<B, 10>::pool::<1, TreeNode, M>(1)?.image();
         assert_eq!(
             initial,
             Allocator::<1, 2>::new(M::SCHEME).payload_cells(1, 0, 0, &[[0; 2]])
@@ -105,7 +105,7 @@ fn one<B: Backend>() -> Result<(), Error> {
         for seed in 1..=100 {
             let mut rng = Samples(seed);
             let db = from_snapshot(guarded(initial), || {
-                Stm::<Fixture<Inspect<B>>, 10>::with_typed_pool::<1, TreeNode, M>(1)
+                Image::<Fixture<Inspect<B>>, 10>::pool::<1, TreeNode, M>(1)
             })?;
             let mut cx = Context::<_, 8, 8>::new();
             let mut model = Slot {
@@ -127,7 +127,7 @@ fn one<B: Backend>() -> Result<(), Error> {
                     batch.swap(j, j + rng.next() as usize % (4 - j));
                 }
                 for request in batch {
-                    let pool = db.pool_for_worker(rng.next() as usize)?;
+                    let pool = db.pool_for_worker(rng.next() as usize);
                     let (kind, actual) = match request {
                         Install(x) => (0, install::bind(&db, pool, x)?.run(&mut cx, policy)),
                         Peek(split) => (1, peek::bind(&db, pool, split)?.run(&mut cx, policy)),
@@ -162,7 +162,7 @@ fn one<B: Backend>() -> Result<(), Error> {
             assert_eq!(exchanges, [true; 5]);
             assert_eq!(cycles, [true; 8]);
             check_counts(&counts, seed);
-            assert_eq!(db.into_values(), model.cells());
+            assert_eq!(db.image(), model.cells());
         }
     });
     Ok(())
@@ -211,7 +211,7 @@ impl Chain {
 fn four<B: Backend>() -> Result<(), Error> {
     let policy = Policy::max_attempts(3)?;
     for_managers!(4, |M| {
-        let initial = Stm::<B, 24>::with_typed_pool::<4, ListNode, M>(1)?.into_values();
+        let initial = Image::<B, 24>::pool::<4, ListNode, M>(1)?.image();
         assert_eq!(
             initial,
             Allocator::<4, 1>::new(M::SCHEME).payload_cells(1, 0, 0, &[[0; 2]; 4])
@@ -219,7 +219,7 @@ fn four<B: Backend>() -> Result<(), Error> {
         for seed in 1..=100 {
             let mut rng = Samples(seed);
             let db = from_snapshot(guarded(initial), || {
-                Stm::<Fixture<Inspect<B>>, 24>::with_typed_pool::<4, ListNode, M>(1)
+                Image::<Fixture<Inspect<B>>, 24>::pool::<4, ListNode, M>(1)
             })?;
             let mut cx = Context::<_, 22, 22>::new();
             let mut model = Chain {
@@ -232,7 +232,7 @@ fn four<B: Backend>() -> Result<(), Error> {
             for i in 0..2000 {
                 let push = rng.next() % (2000 - i) < pushes;
                 let worker = rng.next() as usize;
-                let pool = db.pool_for_worker(worker)?;
+                let pool = db.pool_for_worker(worker);
                 let ok = if push {
                     pushes -= 1;
                     let x = sample(&mut rng);
@@ -269,7 +269,7 @@ fn four<B: Backend>() -> Result<(), Error> {
                 model.check_order(&cells);
             }
             check_counts(&counts, seed);
-            assert_eq!(db.into_values(), model.cells());
+            assert_eq!(db.image(), model.cells());
         }
     });
     Ok(())
@@ -298,59 +298,53 @@ fn reservations<B: Backend>() -> Result<(), Error> {
                 Scheme::Workers(n) => n,
                 _ => 1,
             };
-        let db = Stm::<B, 28>::with_typed_pool::<4, ListNode, M>(3)?;
+        let db = Image::<B, 28>::pool::<4, ListNode, M>(3)?;
         for i in 3..end {
-            assert_eq!(db.tvar(i).err(), invalid);
+            assert_eq!(db.probe(i).err(), invalid);
         }
         for start in 1..end {
-            assert_eq!(db.array::<3>(start).err(), invalid);
-            assert_eq!(db.arena::<2>(start).err(), invalid);
+            assert_eq!(db.probe_range::<3>(start).err(), invalid);
+            assert_eq!(db.probe_arena::<2>(start).err(), invalid);
         }
-        assert_eq!(db.array::<28>(0).err(), invalid);
+        assert_eq!(db.probe_range::<28>(0).err(), invalid);
         for start in [0, end] {
-            db.array::<3>(start)?;
-            db.arena::<2>(start)?;
+            db.probe_range::<3>(start)?;
+            db.probe_arena::<2>(start)?;
             for i in start..start + 3 {
-                db.tvar(i)?;
+                db.probe(i)?;
             }
         }
-        let other = Stm::<B, 28>::with_typed_pool::<4, ListNode, M>(3)?;
+        let other = Image::<B, 28>::pool::<4, ListNode, M>(3)?;
         assert_eq!(
-            prepend::bind(&db, other.pool_for_worker(0)?, ZERO).err(),
+            prepend::bind(&db, other.pool_for_worker(0), ZERO).err(),
             Some(Error::ForeignStore)
         );
-        assert_eq!(other.into_values(), db.into_values());
+        assert_eq!(other.image(), db.image());
         let size = end - 3;
-        Stm::<B, 28>::with_typed_pool::<4, ListNode, M>(28 - size)?;
+        Image::<B, 28>::pool::<4, ListNode, M>(28 - size)?;
         for base in [29 - size, usize::MAX - size + 1, usize::MAX] {
-            assert_eq!(
-                Stm::<B, 28>::with_typed_pool::<4, ListNode, M>(base).err(),
-                invalid
-            );
+            assert_eq!(Image::<B, 28>::pool::<4, ListNode, M>(base).err(), invalid);
         }
+        assert_eq!(Image::<B, 28>::pool::<0, ListNode, M>(0).err(), invalid);
         assert_eq!(
-            Stm::<B, 28>::with_typed_pool::<0, ListNode, M>(0).err(),
-            invalid
-        );
-        assert_eq!(
-            Stm::<B, 28>::with_typed_pool::<{ 1 << 31 }, ListNode, M>(0).err(),
+            Image::<B, 28>::pool::<{ 1 << 31 }, ListNode, M>(0).err(),
             invalid
         );
     });
     assert_eq!(
-        Stm::<B, 28>::with_typed_pool::<4, ListNode, stm::WorkerFreeList<0>>(0).err(),
+        Image::<B, 28>::pool::<4, ListNode, stm::WorkerFreeList<0>>(0).err(),
         invalid
     );
     assert_eq!(
-        Stm::<B, 28>::with_typed_pool::<4, ListNode, stm::WorkerFreeList<5>>(0).err(),
+        Image::<B, 28>::pool::<4, ListNode, stm::WorkerFreeList<5>>(0).err(),
         invalid
     );
     assert_eq!(
-        Stm::<B, 18>::with_typed_pool::<4, ListNode, stm::FreeList>(0).err(),
+        Image::<B, 18>::pool::<4, ListNode, stm::FreeList>(0).err(),
         invalid
     );
 
-    let db = Stm::<Inspect<B>, 19>::with_typed_pool::<4, ListNode, stm::FreeList>(0)?;
+    let db = Image::<Inspect<B>, 19>::pool::<4, ListNode, stm::FreeList>(0)?;
     let mut initial = [0; 19];
     initial[5] = 2;
     initial[9] = 3;
@@ -360,8 +354,8 @@ fn reservations<B: Backend>() -> Result<(), Error> {
     let policy = Policy::max_attempts(3)?;
     let mut cx = Context::<_, 19, 6>::new();
     let x = Reading { id: 17, value: 71 };
-    let put = || prepend::bind(&db, db.pool_for_worker(0)?, x);
-    let take = || pop::bind(&db, db.pool_for_worker(1)?);
+    let put = || prepend::bind(&db, db.pool_for_worker(0), x);
+    let take = || pop::bind(&db, db.pool_for_worker(1));
     for generation in 1..=2 {
         assert_eq!(put()?.run(&mut cx, policy), single(Ok(1)));
         let mut live = initial;
@@ -373,19 +367,19 @@ fn reservations<B: Backend>() -> Result<(), Error> {
         initial[2..5].copy_from_slice(&[2 * generation, x.id, x.value]);
         assert_eq!(Inspect::<B>::snapshot(), initial);
     }
-    assert_eq!(db.into_values(), initial);
+    assert_eq!(db.image(), initial);
     Ok(())
 }
 
 fn workers<B: Backend>() -> Result<(), Error> {
-    let db = Stm::<Inspect<B>, 22>::with_typed_pool::<4, ListNode, stm::WorkerFreeList<4>>(0)?;
+    let db = Image::<Inspect<B>, 22>::pool::<4, ListNode, stm::WorkerFreeList<4>>(0)?;
     let policy = Policy::max_attempts(3)?;
     let mut cx = Context::<_, 22, 6>::new();
     let x = Reading {
         id: 123,
         value: u32::MAX,
     };
-    let put = || prepend::bind(&db, db.pool_for_worker(usize::MAX)?, x);
+    let put = || prepend::bind(&db, db.pool_for_worker(usize::MAX), x);
     for id in [4, 1, 2, 3] {
         assert_eq!(put()?.run(&mut cx, policy), single(Ok(1)));
         assert_eq!(Inspect::<B>::snapshot::<22>()[0], 8 + id);
@@ -393,14 +387,14 @@ fn workers<B: Backend>() -> Result<(), Error> {
     let full = Inspect::<B>::snapshot::<22>();
     assert_eq!(put()?.run(&mut cx, policy), single(Err(Error::WouldBlock)));
     assert_eq!(Inspect::<B>::snapshot(), full);
-    let take = pop::bind(&db, db.pool_for_worker(0)?)?;
+    let take = pop::bind(&db, db.pool_for_worker(0))?;
     assert_eq!(take.run(&mut cx, policy), single(Ok(x)));
     assert_eq!(Inspect::<B>::snapshot::<22>()[18..], [0, 0, 3, 0]);
     assert_eq!(put()?.run(&mut cx, policy), single(Ok(1)));
     let mut renewed = full;
     renewed[0] = 19;
     renewed[10] = 5;
-    assert_eq!(db.into_values(), renewed);
+    assert_eq!(db.image(), renewed);
     Ok(())
 }
 
@@ -417,7 +411,7 @@ fn typed_pool_reservation_and_worker_wraparound() -> Result<(), Error> {
 #[test]
 fn typed_pool_size_checks_precede_initialization() {
     for_managers!(4, |M| {
-        type Pool = stm::TypedPool<4, ListNode, M>;
+        type Pool = stm::spi::TypedPool<4, ListNode, M>;
         let original = [u32::MAX; 24];
         let mut cells = original;
         let max = usize::MAX;

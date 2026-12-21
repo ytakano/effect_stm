@@ -16,12 +16,22 @@ type State<B> = (bank::Stm<B, 1024>, bank::Context<B, 16, 8>);
 
 #[inline(never)]
 fn initialize<B: Backend>() -> State<B> {
-    (bank::Stm::new(black_box([1; 1024])), bank::Context::new())
+    (
+        bank::Stm::<B>::with_layout(bank::Layout::fixed::<u32, 1024>(black_box([1; 1024])))
+            .unwrap(),
+        bank::Context::new(),
+    )
 }
 
 #[inline(never)]
 fn execute<B: Backend>((db, cx): &mut State<B>) {
-    let transfer = bank::transfer::bind(db, db.tvar(0).unwrap(), db.tvar(1).unwrap(), 1).unwrap();
+    let transfer = bank::transfer::bind(
+        db,
+        db.values().at(0).unwrap(),
+        db.values().at(1).unwrap(),
+        1,
+    )
+    .unwrap();
     assert_eq!(
         black_box(transfer.run(cx, Policy::max_attempts(1).unwrap())).result,
         Ok(0)

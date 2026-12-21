@@ -2,8 +2,8 @@
 use super::*;
 use crate::catalog_calls::{run_list, run_tree};
 use crate::catalog_oracle::{CASES, Item, Kind, Model, Op, Op::*};
+use crate::images::chains::{self, Context, Image};
 use stm_reference::Scalar::U32;
-use stm_workloads::chains::{self, Context, Stm};
 
 macro_rules! runner {
     ($m:ty, $len:literal, $run:ident, $add:ident, $delete:ident) => {
@@ -30,11 +30,11 @@ macro_rules! runner {
                 initial,
                 |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, _>::with_typed_pool::<$len, _, $m>(0).unwrap()
+                        Image::<Fixture<Mock>, _>::pool::<$len, _, $m>(0).unwrap()
                     });
                     let mut cx = Context::<_, R, W>::new();
                     let report = $run!(db, 0, op, cx, policy);
-                    (report, db.into_values())
+                    (report, db.image())
                 },
                 expected,
             )

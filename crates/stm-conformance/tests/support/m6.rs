@@ -1,6 +1,7 @@
 //! Reproduce the measurement inputs without depending on the bench crate.
+use crate::images::nodes;
 use stm::{Backend, Policy, Report};
-use stm_workloads::{nodes, ring};
+use stm_workloads::ring;
 
 pub const N: usize = 1024;
 pub const R: usize = 17;
@@ -35,9 +36,9 @@ pub fn run_ring<B: Backend>(
     policy: Policy,
     item: Option<u32>,
 ) -> Report<u32> {
-    let q = db.array(0).unwrap();
-    let h = db.tvar(256).unwrap();
-    let t = db.tvar(257).unwrap();
+    let q = db.values().slice(0).unwrap();
+    let h = db.values().at(256).unwrap();
+    let t = db.values().at(257).unwrap();
     match item {
         Some(id) => ring::enqueue::bind(db, q, h, t, id)
             .unwrap()
@@ -76,12 +77,12 @@ pub fn list_requests(seed: u64, worker: u32) -> impl Iterator<Item = Option<u32>
 }
 
 pub fn run_list<B: Backend>(
-    db: &nodes::Stm<B, N, stm::TypedArena<32, nodes::ListNode>>,
+    db: &nodes::Image<B, N, stm::spi::TypedArena<32, nodes::ListNode>>,
     cx: &mut nodes::Context<B, R, W>,
     policy: Policy,
     key: Option<u32>,
 ) -> Report<u32> {
-    let arena = db.typed_arena().unwrap();
+    let arena = db.nodes();
     match key {
         Some(k) => nodes::contains8::bind(db, arena, k)
             .unwrap()

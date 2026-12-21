@@ -1,11 +1,11 @@
 //! Real protocols, including failures between the halves of a 64-bit field.
 use super::*;
-use crate::pool_oracle::Scheme;
-use crate::sample_oracle::{Record, Stack};
-use stm_workloads::samples::{
-    Context, Packet, PacketNode, Sample, SampleNode, Stm, assign, fetch, inspect, publish,
+use crate::images::samples::{
+    Context, Image, Packet, PacketNode, Sample, SampleNode, assign, fetch, inspect, publish,
     push_packet, recycle, revise_packet, start, take_packet,
 };
+use crate::pool_oracle::Scheme;
+use crate::sample_oracle::{Record, Stack};
 #[path = "../support/word_failures.rs"]
 mod support;
 use support::word_failures as adjust;
@@ -56,21 +56,22 @@ fn packet(x: Record) -> Packet {
     }
 }
 
-fn arena<B: Backend>() -> Stm<Observed<B>, 9, stm::TypedArena<2, Sample>> {
-    Stm::<_, 9>::with_typed_arena(0).unwrap()
+fn arena<B: Backend>() -> Image<Observed<B>, 9, stm::spi::TypedArena<2, Sample>> {
+    Image::<_, 9>::blank(0).unwrap()
 }
 
-fn slot<B: Backend, M: stm::PoolPolicy>() -> Stm<Observed<B>, 9, stm::TypedPool<1, SampleNode, M>> {
-    Stm::<_, 9>::with_typed_pool(0).unwrap()
+fn slot<B: Backend, M: stm::PoolPolicy>()
+-> Image<Observed<B>, 9, stm::spi::TypedPool<1, SampleNode, M>> {
+    Image::<_, 9>::pool(0).unwrap()
 }
 
-fn records<B: Backend>() -> Stm<Observed<B>, 19, stm::TypedArena<2, PacketNode>> {
-    Stm::<_, 19>::with_typed_arena(0).unwrap()
+fn records<B: Backend>() -> Image<Observed<B>, 19, stm::spi::TypedArena<2, PacketNode>> {
+    Image::<_, 19>::blank(0).unwrap()
 }
 
-fn stack<B: Backend, M: stm::PoolPolicy>() -> Stm<Observed<B>, 24, stm::TypedPool<2, PacketNode, M>>
-{
-    Stm::<_, 24>::with_typed_pool(0).unwrap()
+fn stack<B: Backend, M: stm::PoolPolicy>()
+-> Image<Observed<B>, 24, stm::spi::TypedPool<2, PacketNode, M>> {
+    Image::<_, 24>::pool(0).unwrap()
 }
 
 enum Outcome<T> {
@@ -80,14 +81,14 @@ enum Outcome<T> {
 }
 use Outcome::{Commit, Reject};
 
-fn cuts<B: Backend, P: stm::Reservation, T: Copy + Eq + std::fmt::Debug, const N: usize>(
-    create: impl Fn() -> Stm<Observed<B>, N, P>,
+fn cuts<B: Backend, P: stm::spi::Reservation, T: Copy + Eq + std::fmt::Debug, const N: usize>(
+    create: impl Fn() -> Image<Observed<B>, N, P>,
     before: [u32; N],
     after: [u32; N],
     order: &[usize],
     k: u32,
     outcome: Outcome<T>,
-    run: impl Fn(&Stm<Observed<B>, N, P>, &mut Context<Observed<B>, N, N>, Policy, bool) -> Report<T>,
+    run: impl Fn(&Image<Observed<B>, N, P>, &mut Context<Observed<B>, N, N>, Policy, bool) -> Report<T>,
 ) {
     let (result, recovery) = match outcome {
         Commit(x) => (Ok(x), x),
@@ -115,7 +116,7 @@ fn cuts<B: Backend, P: stm::Reservation, T: Copy + Eq + std::fmt::Debug, const N
             report,
             writes,
             cells,
-            recovered: db.into_values(),
+            recovered: db.image(),
         }
     });
 }
@@ -137,7 +138,7 @@ fn arena_writes<B: Backend>() {
                 assign::K,
                 outcome,
                 |db, cx, p, probe| {
-                    let a = db.typed_arena().unwrap();
+                    let a = db.nodes();
                     if probe {
                         fetch::bind(db, a, 0, split).unwrap().run(cx, p)
                     } else {
@@ -161,7 +162,7 @@ fn arena_writes<B: Backend>() {
             revise_packet::K,
             Commit(packet(MIN)),
             |db, cx, p, _| {
-                revise_packet::bind(db, db.typed_arena().unwrap(), 1, packet(MAX), split)
+                revise_packet::bind(db, db.nodes(), 1, packet(MAX), split)
                     .unwrap()
                     .run(cx, p)
             },
@@ -191,7 +192,7 @@ fn pool_writes<B: Backend>() {
             start::Bounds::<M>::K,
             Commit(ZERO),
             |db, cx, p, _| {
-                start::bind(db, db.pool_for_worker(0).unwrap(), NEW)
+                start::bind(db, db.pool_for_worker(0), NEW)
                     .unwrap()
                     .run(cx, p)
             },
@@ -209,7 +210,7 @@ fn pool_writes<B: Backend>() {
                 recycle::Bounds::<M>::K,
                 Commit(result),
                 |db, cx, p, _| {
-                    recycle::bind(db, db.pool_for_worker(0).unwrap(), remove)
+                    recycle::bind(db, db.pool_for_worker(0), remove)
                         .unwrap()
                         .run(cx, p)
                 },
@@ -232,7 +233,7 @@ fn pool_writes<B: Backend>() {
                 publish::Bounds::<M>::K,
                 outcome,
                 |db, cx, p, probe| {
-                    let pool = db.pool_for_worker(0).unwrap();
+                    let pool = db.pool_for_worker(0);
                     if probe {
                         inspect::bind(db, pool, false).unwrap().run(cx, p)
                     } else {
@@ -253,7 +254,7 @@ fn pool_writes<B: Backend>() {
             recycle::Bounds::<M>::K,
             Reject(Error::GenerationExhausted, OLD),
             |db, cx, p, probe| {
-                let pool = db.pool_for_worker(0).unwrap();
+                let pool = db.pool_for_worker(0);
                 if probe {
                     inspect::bind(db, pool, true).unwrap().run(cx, p)
                 } else {
@@ -290,7 +291,7 @@ fn packet_writes<B: Backend>() {
             push_packet::Bounds::<M>::K,
             Commit(packet(cleared)),
             |db, cx, p, _| {
-                push_packet::bind(db, db.pool_for_worker(0).unwrap(), packet(MIN))
+                push_packet::bind(db, db.pool_for_worker(0), packet(MIN))
                     .unwrap()
                     .run(cx, p)
             },
@@ -308,7 +309,7 @@ fn packet_writes<B: Backend>() {
             take_packet::Bounds::<M>::K,
             Commit(packet(removed)),
             |db, cx, p, _| {
-                take_packet::bind(db, db.pool_for_worker(0).unwrap())
+                take_packet::bind(db, db.pool_for_worker(0))
                     .unwrap()
                     .run(cx, p)
             },
@@ -334,7 +335,7 @@ fn every_pool_word_and_management_write_is_discardable_and_retriable() {
 }
 
 fn fails<B: Backend, P, T: Eq + std::fmt::Debug, const N: usize>(
-    _db: &Stm<Observed<B>, N, P>,
+    _db: &Image<Observed<B>, N, P>,
     before: [u32; N],
     writes: &[usize],
     error: Error,
@@ -355,12 +356,12 @@ fn unchanged<B: Backend, T: Eq + std::fmt::Debug, const N: usize>(
     assert_eq!(Inspect::<B>::snapshot(), before);
 }
 
-fn after_count<B: Backend, P: stm::Reservation>(
+fn after_count<B: Backend, P: stm::spi::Reservation>(
     mut before: [u32; 9],
     valid: usize,
-    create: impl Fn() -> adjust::Stm<Observed<B>, 9, P>,
+    create: impl Fn() -> adjust::Image<Observed<B>, 9, P>,
     run: impl Fn(
-        &adjust::Stm<Observed<B>, 9, P>,
+        &adjust::Image<Observed<B>, 9, P>,
         &mut adjust::Context<Observed<B>, 3, 3>,
         Policy,
         u64,
@@ -386,18 +387,18 @@ fn after_count<B: Backend, P: stm::Reservation>(
         assert_eq!(after_write::observed(), [valid + 1, valid + 2, valid]);
         let mut after = before;
         after[valid..valid + 3].copy_from_slice(&[1, 0xaaaa_aaaa, 0x5555_5555]);
-        assert_eq!(db.into_values(), after);
+        assert_eq!(db.image(), after);
     }
 }
 
 fn adjustments<B: Backend>() {
-    use adjust::{Sample, Stm, adjust_arena, adjust_pool};
+    use adjust::{Image, Sample, adjust_arena, adjust_pool};
     after_count(
         ARENA,
         1,
-        || Stm::<Observed<B>, 9>::with_typed_arena::<2, Sample>(0).unwrap(),
+        || Image::<Observed<B>, 9>::blank::<2, Sample>(0).unwrap(),
         |db, cx, p, n, repair| {
-            adjust_arena::bind(db, db.typed_arena().unwrap(), n, repair)
+            adjust_arena::bind(db, db.nodes(), n, repair)
                 .unwrap()
                 .run(cx, p)
         },
@@ -406,9 +407,9 @@ fn adjustments<B: Backend>() {
         after_count(
             LIVE,
             3,
-            || Stm::<Observed<B>, 9>::with_typed_pool::<1, Sample, M>(0).unwrap(),
+            || Image::<Observed<B>, 9>::pool::<1, Sample, M>(0).unwrap(),
             |db, cx, p, n, repair| {
-                adjust_pool::bind(db, db.pool_for_worker(0).unwrap(), n, repair)
+                adjust_pool::bind(db, db.pool_for_worker(0), n, repair)
                     .unwrap()
                     .run(cx, p)
             },
@@ -427,12 +428,12 @@ fn arithmetic_and_invalid_flags_discard_both_buffered_count_words() {
 // Publishing needs only the shared root and state reads, even with readback.
 fn reuse<B: Backend, const R: usize, const W: usize>(cx: &mut Context<Observed<B>, R, W>) {
     let db = from_snapshot(LIVE, slot::<B, FreeList>);
-    let call = publish::bind(&db, db.pool_for_worker(0).unwrap(), NEW, 0).unwrap();
+    let call = publish::bind(&db, db.pool_for_worker(0), NEW, 0).unwrap();
     assert_eq!(
         call.run(cx, Policy::max_attempts(1).unwrap()),
         once(Ok(NEW))
     );
-    assert_eq!(db.into_values(), EDITED);
+    assert_eq!(db.image(), EDITED);
 }
 
 fn sample_limits<B: Backend>() {
@@ -440,20 +441,20 @@ fn sample_limits<B: Backend>() {
     for split in [false, true] {
         let db = from_snapshot(ARENA, arena::<B>);
         let mut short = Context::<_, 3, 2>::new();
-        let a = || db.typed_arena().unwrap();
+        let a = || db.nodes();
         let call = assign::bind(&db, a(), 0, NEW, split, true).unwrap();
         fails(&db, ARENA, &[1, 2], Error::WriteFull, |p| {
             call.run(&mut short, p)
         });
         let read = fetch::bind(&db, a(), 0, split).unwrap();
         assert_eq!(read.run(&mut short, p), once(Ok(OLD)));
-        assert_eq!(db.into_values(), ARENA);
+        assert_eq!(db.image(), ARENA);
 
         for code in [1, 2, u32::MAX] {
             let mut cells = ARENA;
             cells[1] = code;
             let db = from_snapshot(cells, arena::<B>);
-            let read = || fetch::bind(&db, db.typed_arena().unwrap(), 0, split).unwrap();
+            let read = || fetch::bind(&db, db.nodes(), 0, split).unwrap();
             // Whole reads must reach the high word before checking valid.
             let error = if split && code != 1 {
                 Error::OutOfBounds
@@ -462,38 +463,38 @@ fn sample_limits<B: Backend>() {
             };
             let mut two = Context::<_, 2, 3>::new();
             fails(&db, cells, &[], error, |p| read().run(&mut two, p));
-            assert_eq!(db.into_values(), cells);
+            assert_eq!(db.image(), cells);
             reuse(&mut two);
             if code != 1 {
                 let db = from_snapshot(cells, arena::<B>);
                 let mut enough = Context::<_, 3, 0>::new();
-                let read = fetch::bind(&db, db.typed_arena().unwrap(), 0, split).unwrap();
+                let read = fetch::bind(&db, db.nodes(), 0, split).unwrap();
                 fails(&db, cells, &[], Error::OutOfBounds, |p| {
                     read.run(&mut enough, p)
                 });
-                let good = fetch::bind(&db, db.typed_arena().unwrap(), 1, split).unwrap();
+                let good = fetch::bind(&db, db.nodes(), 1, split).unwrap();
                 assert_eq!(good.run(&mut enough, p), once(Ok(ZERO)));
-                assert_eq!(db.into_values(), cells);
+                assert_eq!(db.image(), cells);
             }
         }
 
         for_managers!(1, |M| {
             let db = from_snapshot(LIVE, slot::<B, M>);
             let mut short = Context::<_, 5, 2>::new();
-            let pool = || db.pool_for_worker(0).unwrap();
+            let pool = || db.pool_for_worker(0);
             let call = publish::bind(&db, pool(), NEW, split.into()).unwrap();
             fails(&db, LIVE, &[3, 4], Error::WriteFull, |p| {
                 call.run(&mut short, p)
             });
             let read = inspect::bind(&db, pool(), split).unwrap();
             assert_eq!(read.run(&mut short, p), once(Ok(OLD)));
-            assert_eq!(db.into_values(), LIVE);
+            assert_eq!(db.image(), LIVE);
 
             for code in [1, 2, u32::MAX] {
                 let mut cells = LIVE;
                 cells[3] = code;
                 let db = from_snapshot(cells, slot::<B, M>);
-                let pool = || db.pool_for_worker(0).unwrap();
+                let pool = || db.pool_for_worker(0);
                 let read = || inspect::bind(&db, pool(), split).unwrap();
                 // Root and state consume the first two read slots.
                 let mut four = Context::<_, 4, 3>::new();
@@ -505,10 +506,10 @@ fn sample_limits<B: Backend>() {
                 fails(&db, cells, &[], error, |p| read().run(&mut four, p));
                 let edit = publish::bind(&db, pool(), NEW, 1).unwrap();
                 assert_eq!(edit.run(&mut four, p), once(Ok(NEW)));
-                assert_eq!(db.into_values(), EDITED);
+                assert_eq!(db.image(), EDITED);
                 if code != 1 {
                     let db = from_snapshot(cells, slot::<B, M>);
-                    let pool = || db.pool_for_worker(0).unwrap();
+                    let pool = || db.pool_for_worker(0);
                     let mut enough = Context::<_, 5, 3>::new();
                     let read = inspect::bind(&db, pool(), split).unwrap();
                     fails(&db, cells, &[], Error::OutOfBounds, |p| {
@@ -516,7 +517,7 @@ fn sample_limits<B: Backend>() {
                     });
                     let repair = publish::bind(&db, pool(), OLD, 0).unwrap();
                     assert_eq!(repair.run(&mut enough, p), once(Ok(OLD)));
-                    assert_eq!(db.into_values(), LIVE);
+                    assert_eq!(db.image(), LIVE);
                 }
             }
         });
@@ -531,10 +532,9 @@ fn packet_limit<B: Backend, const R: usize, const W: usize>(
     for split in [false, true] {
         let db = from_snapshot(before, records::<B>);
         let mut cx = Context::<_, R, W>::new();
-        let call =
-            revise_packet::bind(&db, db.typed_arena().unwrap(), 0, packet(MAX), split).unwrap();
+        let call = revise_packet::bind(&db, db.nodes(), 0, packet(MAX), split).unwrap();
         fails(&db, before, prefix, error, |p| call.run(&mut cx, p));
-        assert_eq!(db.into_values(), before);
+        assert_eq!(db.image(), before);
         reuse(&mut cx);
     }
 }
@@ -566,7 +566,7 @@ fn packet_limits<B: Backend>() {
             ($r:literal, $cells:expr, $expected:expr, $error:expr) => {{
                 let db = from_snapshot($cells, stack::<B, M>);
                 let mut cx = Context::<_, $r, 24>::new();
-                let pool = || db.pool_for_worker(0).unwrap();
+                let pool = || db.pool_for_worker(0);
                 let call = take_packet::bind(&db, pool()).unwrap();
                 fails(&db, $cells, &[], $error, |p| call.run(&mut cx, p));
                 let push = push_packet::bind(&db, pool(), packet(MAX)).unwrap();
@@ -574,7 +574,7 @@ fn packet_limits<B: Backend>() {
                     push.run(&mut cx, Policy::max_attempts(1).unwrap()),
                     once(Ok(packet(cleared)))
                 );
-                assert_eq!(db.into_values(), $expected);
+                assert_eq!(db.image(), $expected);
             }};
         }
         take!(6, one, two, Error::ReadFull);
@@ -611,7 +611,7 @@ fn blocked<B: Backend>() {
         let mut cx = Context::<_, 9, 9>::new();
         for op in 0..3 {
             let db = from_snapshot(FREE, slot::<B, M>);
-            let pool = || db.pool_for_worker(0).unwrap();
+            let pool = || db.pool_for_worker(0);
             fails(&db, FREE, &[], Error::WouldBlock, |p| match op {
                 0 => inspect::bind(&db, pool(), false).unwrap().run(&mut cx, p),
                 1 => publish::bind(&db, pool(), NEW, 0).unwrap().run(&mut cx, p),
@@ -623,14 +623,14 @@ fn blocked<B: Backend>() {
             fails(&db, full, &[], Error::WouldBlock, |p| put().run(&mut cx, p));
             let read = inspect::bind(&db, pool(), true).unwrap();
             assert_eq!(read.run(&mut cx, p), once(Ok(NEW)));
-            assert_eq!(db.into_values(), full);
+            assert_eq!(db.image(), full);
         }
     });
     for_managers!(2, |M| {
         let mut model = Stack::new(M::SCHEME);
         let db = from_snapshot(model.cells(), stack::<B, M>);
         let mut cx = Context::<_, 24, 24>::new();
-        let pool = || db.pool_for_worker(0).unwrap();
+        let pool = || db.pool_for_worker(0);
         let take = || take_packet::bind(&db, pool()).unwrap();
         let push = |x| push_packet::bind(&db, pool(), packet(x)).unwrap();
         fails(&db, model.cells(), &[], Error::WouldBlock, |p| {
@@ -644,7 +644,7 @@ fn blocked<B: Backend>() {
             push(MIN).run(&mut cx, p)
         });
         assert_eq!(take().run(&mut cx, p), once(model.take().map(packet)));
-        assert_eq!(db.into_values(), model.cells());
+        assert_eq!(db.image(), model.cells());
     });
 }
 

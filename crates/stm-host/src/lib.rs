@@ -4,9 +4,50 @@
 
 #![forbid(unsafe_code)]
 mod containers;
-pub use containers::ContainerStore;
+mod hosted;
 mod pool;
-pub use pool::*;
+pub use hosted::*;
+use pool::PoolStore;
+pub use pool::{PoolStorage, growth::*};
+use spi::{BindError, Handle, Store};
+
+/// Low-level ownership SPI for independent backend tests and implementations.
+/// No SPI object can be recovered from an application database.
+pub mod spi {
+    pub use super::pool::PoolStore;
+    use super::{SegmentedBackend, Table};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum BindError {
+        ForeignStore,
+        OutOfBounds,
+    }
+
+    /// An opaque address borrowed from a live store. Even a fixed-prefix
+    /// address prevents exclusive maintenance while the handle is in use.
+    ///
+    /// ```compile_fail,E0502
+    /// use stm_backends::Tl2;
+    /// use stm_host::spi::Store;
+    /// let mut db = Store::<Tl2, 1, 1>::try_new([0], 1, &[]).unwrap();
+    /// let handle = db.fixed(0).unwrap();
+    /// let exclusive = &mut db;
+    /// exclusive.bind(handle).unwrap();
+    /// ```
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct Handle<'a> {
+        pub(super) owner: &'a usize,
+        pub(super) slot: usize,
+    }
+
+    /// Fixed prefix of N cells and at most S separately allocated segments.
+    pub struct Store<B: SegmentedBackend, const N: usize, const S: usize> {
+        pub(super) id: usize,
+        pub(super) width: usize,
+        pub(super) fixed: B::Store<N>,
+        pub(super) table: Table<B::Cell>,
+    }
+}
 
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use std::sync::{
@@ -22,29 +63,6 @@ pub enum InitError {
     Allocation,
     Budget,
     IdExhausted,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BindError {
-    ForeignStore,
-    OutOfBounds,
-}
-
-/// An opaque address borrowed from a live store. Even a fixed-prefix
-/// address prevents exclusive maintenance while the handle is in use.
-///
-/// ```compile_fail,E0502
-/// use stm_backends::Tl2;
-/// use stm_host::Store;
-/// let mut db = Store::<Tl2, 1, 1>::try_new([0], 1, &[]).unwrap();
-/// let handle = db.fixed(0).unwrap();
-/// let exclusive = &mut db;
-/// exclusive.bind(handle).unwrap();
-/// ```
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Handle<'a> {
-    owner: &'a usize,
-    slot: usize,
 }
 
 struct Descriptor<C> {
@@ -79,14 +97,6 @@ impl Snapshot {
     fn generation(self) -> u32 {
         (self.0 >> 32) as u32
     }
-}
-
-/// Fixed prefix of N cells and at most S separately allocated segments.
-pub struct Store<B: SegmentedBackend, const N: usize, const S: usize> {
-    id: usize,
-    width: usize,
-    fixed: B::Store<N>,
-    table: Table<B::Cell>,
 }
 
 struct View<'a, C> {

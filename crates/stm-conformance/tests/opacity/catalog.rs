@@ -4,8 +4,8 @@ use crate::catalog_calls::{run_list, run_tree};
 use crate::catalog_oracle::{Kind, Model};
 use crate::catalog_races::Race;
 use crate::fixture::{Fixture, from_snapshot};
+use crate::images::chains::{Context, Image};
 use crate::pool_oracle::{Scheme, Strategy, for_managers};
-use stm_workloads::chains::{Context, Stm};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Catalog(&'static str, Scheme, Race);
@@ -79,13 +79,13 @@ impl Scenario<22> for Catalog {
                 for_managers!($l, |M| {
                     if self.1 == M::SCHEME {
                         let db = from_snapshot(self.initial(), || {
-                            Stm::<Fixture<B>, 22>::with_typed_pool::<$l, _, M>(0).unwrap()
+                            Image::<Fixture<B>, 22>::pool::<$l, _, M>(0).unwrap()
                         });
                         let reports = drive(&|id| {
                             let mut cx = Context::<_, 22, 22>::new();
                             $call!(db, id, ops[id], cx, policy)
                         });
-                        return (reports, db.into_values());
+                        return (reports, db.image());
                     }
                 })
             };

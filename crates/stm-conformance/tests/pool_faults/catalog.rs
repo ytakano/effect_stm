@@ -3,8 +3,8 @@ use super::chain_faults::store;
 use super::*;
 use crate::catalog_calls::{run_list, run_tree};
 use crate::catalog_oracle::{CASES, Kind, Model, Op::*};
+use crate::images::chains::{self, Context};
 use crate::pool_oracle::Scheme;
-use stm_workloads::chains::{self, Context};
 
 fn interruptions<B: Backend>() {
     macro_rules! exercise {
@@ -43,7 +43,7 @@ fn interruptions<B: Backend>() {
                             let recovery = $run!(db, 0, op, cx, Policy::max_attempts(1).unwrap());
                             assert_eq!(recovery, once(Ok(1)));
                         }
-                        let recovered = db.into_values();
+                        let recovered = db.image();
                         model.check(&recovered);
                         Trial {
                             report,
@@ -97,7 +97,7 @@ fn limits<B: Backend>() {
             let mut ample = Context::<_, 22, 22>::new();
             assert_eq!($run!(db, 0, $op, ample, policy), once(Ok(1)));
             assert_eq!(model.apply(0, $op), Ok(1));
-            model.check(&db.into_values());
+            model.check(&db.image());
         }};
     }
     for_managers!(4, |M| {

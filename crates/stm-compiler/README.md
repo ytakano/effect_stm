@@ -9,20 +9,19 @@
 ## 使い方
 
 DSL の `SegmentedPool<S,L,T>` は最大 S 区画、1区画 L 個、[ノード型 T](../../plan/node_references.md) を表す。
-T を省略すると `u32` になる。構造体には同じモジュールの宣言を使う。S と L は正、U = S × L は
-2³¹ 未満。取引に渡せる区画版 Pool は1つ。共存する通常の変数、配列、
-スカラー Arena は所有者のヘッダより前に収める。
+T は `u32` または同じモジュールで宣言した型で、省略できない。S と L は正、U = S × L は
+2³¹ 未満。区画版 Pool は一つのストアに1個とし、追加の値や配列には `Fixed<L, T>` を使う。
+固定部では Fixed の宣言順を保ち、区画版のヘッダをその末尾に置く。
 
 例えば `stm-workloads` の `indexed` 機能を有効にして [seglist](../stm-workloads/src/seglist.rs)
-の型付き取引を使う。下記は既に作成した `PoolStore<B,N,2,1,seglist::Node,stm::Indexed>`
-を借りて呼び出す関数である。
+の `ListIndexed` を選ぶ。以下は構築済みの型付きストアを借りる関数である。
 
 ```rust
 use stm::{Indexed, Policy, PoolOwner, SegmentedPool, SegmentedReport};
 use stm_workloads::seglist::{self, Record, push};
 
 pub fn insert<O: PoolOwner<Pool = SegmentedPool<2,1,Indexed,seglist::Node>>>(
-    db: &O, worker: usize, value: Record, policy: Policy,
+    db: &seglist::ListIndexedStore<O>, worker: usize, value: Record, policy: Policy,
 ) -> Result<SegmentedReport<u32>, stm::Error> {
     type B = push::Bounds<Indexed>;
     let mut cx = seglist::Context::<O::Backend,
@@ -32,17 +31,14 @@ pub fn insert<O: PoolOwner<Pool = SegmentedPool<2,1,Indexed,seglist::Node>>>(
 }
 ```
 
-`db.pool()` は worker 0。別の所有者のハンドルは `bind` で拒否し、形状、値型、
+`db.nodes()` はワーカー0を選ぶ。別の所有者のハンドルは `bind` で拒否し、形状、値型、
 管理方式、リスト数が合わない束縛はコンパイル時に拒否する。未選択の方式には `run` も
 `Bounds<M>` の定数も生成しない。優先リストは入力として固定し、再試行では同じ位置から探索をやり直す。
 
-`pool()` は既存の外部 `PoolOwner` にも追加の制約なしで使える。
-`pool_for_worker(worker)` は `SegmentedPool` の形状から J を取り出し、完全な `usize` の
-剰余を計算する。Worker 以外では優先番号を0とする。ハンドルは所有者とスロットの2語を維持し、
-スロットにはヘッダ基点と優先番号の和を保存する。この和は取引で読書きする先頭セルの番地には使わない。
-`bind` は所有者の一致を調べた後で基点と優先番号を分け、ヘッダと最大 S 区画の末尾までの
-論理スロットが `usize` に収まることを確認する。不正な基点やリスト数は `OutOfBounds` になる。
-所有者 ID は `run` の再試行ループの直前に1回取得する。
+`pool_for_worker(worker)` が返すハンドルは所有者の借用と論理ワーカー番号の2語。
+`bind` は所有者の一致を調べた後、J を使って `usize` の剰余を計算する。Worker 以外では優先番号を0とする。
+`LayoutOwner<N>` が初期化実装を固定し、構築時にヘッダの位置、束縛時に最大 S 区画の末尾までの
+論理スロットが `usize` に収まることを確認する。所有者 ID は各要求の再試行ループの直前に1回取得する。
 
 | Cargo 機能 | 型 | 空きの選択 | 区画末尾の管理語数 |
 |---|---|---|---|

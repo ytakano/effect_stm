@@ -1,5 +1,5 @@
 use super::*;
-use stm_workloads::nodes;
+use crate::images::nodes;
 
 fn initial() -> [u32; 65] {
     let mut cells = [0; 65];
@@ -11,15 +11,14 @@ fn initial() -> [u32; 65] {
 // its link. Removing the head clears that very link.
 fn partway<B: Backend>(exclusive: bool) {
     let db =
-        nodes::Stm::<Observed<B>, _>::with_typed_arena_initial::<32, nodes::ListNode>(0, initial())
-            .unwrap();
+        nodes::Image::<Observed<B>, _>::from_arena::<32, nodes::ListNode>(0, initial()).unwrap();
     let mut cx = nodes::Context::<_, 17, 2>::new();
     let policy = Policy::max_attempts(2).unwrap();
     let (search, pop) = thread::scope(|scope| {
         let (gate, port) = Gate::new();
         let reader = scope.spawn(|| {
             port.run(|| {
-                nodes::contains8::bind(&db, db.typed_arena().unwrap(), 20)
+                nodes::contains8::bind(&db, db.nodes(), 20)
                     .unwrap()
                     .run(&mut cx, policy)
             })
@@ -33,7 +32,7 @@ fn partway<B: Backend>(exclusive: bool) {
             }
         }
         assert_eq!(seen, [1, 10]);
-        let pop = nodes::pop_front::bind(&db, db.typed_arena().unwrap())
+        let pop = nodes::pop_front::bind(&db, db.nodes())
             .unwrap()
             .run(&mut nodes::Context::<_, 3, 2>::new(), policy);
         drop(gate);
@@ -71,7 +70,7 @@ fn partway<B: Backend>(exclusive: bool) {
         cells[0] = 2;
         cells[2] = 0;
     }
-    let next = nodes::pop_front::bind(&db, db.typed_arena().unwrap())
+    let next = nodes::pop_front::bind(&db, db.nodes())
         .unwrap()
         .run(&mut cx, policy);
     assert_eq!(
@@ -85,7 +84,7 @@ fn partway<B: Backend>(exclusive: bool) {
     let link = cells[0] as usize * 2;
     cells[0] = cells[link];
     cells[link] = 0;
-    assert_eq!(db.into_values(), cells);
+    assert_eq!(db.image(), cells);
 }
 
 #[test]
@@ -96,8 +95,7 @@ fn replacement_during_search() {
 }
 
 fn concurrent<B: Backend>() {
-    let db =
-        nodes::Stm::<B, _>::with_typed_arena_initial::<32, nodes::ListNode>(0, initial()).unwrap();
+    let db = nodes::Image::<B, _>::from_arena::<32, nodes::ListNode>(0, initial()).unwrap();
     let start = std::sync::Barrier::new(2);
     let policy = Policy::max_attempts(3).unwrap();
     let swaps = thread::scope(|s| {
@@ -106,7 +104,7 @@ fn concurrent<B: Backend>() {
             let mut count = 0;
             start.wait();
             for _ in 0..5000 {
-                let op = nodes::swap_front::bind(&db, db.typed_arena().unwrap()).unwrap();
+                let op = nodes::swap_front::bind(&db, db.nodes()).unwrap();
                 match op.run(&mut cx, policy).result {
                     Ok(1) => count += 1,
                     Err(Error::RetryLimit { .. }) => (),
@@ -118,7 +116,7 @@ fn concurrent<B: Backend>() {
         let mut cx = nodes::Context::<_, 17, 0>::new();
         start.wait();
         for _ in 0..5000 {
-            let op = nodes::contains8::bind(&db, db.typed_arena().unwrap(), 20).unwrap();
+            let op = nodes::contains8::bind(&db, db.nodes(), 20).unwrap();
             assert!(matches!(
                 op.run(&mut cx, policy).result,
                 Ok(1) | Err(Error::RetryLimit { .. })
@@ -130,7 +128,7 @@ fn concurrent<B: Backend>() {
     if swaps % 2 == 1 {
         expected[..5].copy_from_slice(&[2, 10, 0, 20, 1]);
     }
-    assert_eq!(db.into_values(), expected);
+    assert_eq!(db.image(), expected);
 }
 
 #[test]

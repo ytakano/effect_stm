@@ -21,7 +21,7 @@
 ## ストアと操作の契約
 
 コンテナ名をストア宣言内で束縛し、先頭から宣言順にヘッダと固定領域を割り当てる。
-別ストアのハンドルや生の添字は受け取らない。通常の Var も同じ配置に含める。
+別ストアのハンドルや生の添字は受け取らない。`Var<u32>` も同じ配置に含める。
 全操作は同じ試行のログを使う。後段の失敗ではノードの管理情報と前段の更新も破棄する。
 競合だけを同じ入力で再試行する。区画が必要な場合は取引外で管理操作を済ませてから再投入する。
 
@@ -52,7 +52,7 @@ HX90 専用起動での本測定は後続工程で行う。
 
 [dispatch](../crates/stm-workloads/src/dispatch.rs) の `pub store` は、受信キュー
 `incoming: RingQueue<u32, 4>`、登録先 `active: TreeMap<u32, u32, 4, 5>`、
-`count: Var` などを同じモジュールで宣言する。次はそこから抜粋した取引である。
+`count: Var<u32>` などを同じモジュールで宣言する。次はそこから抜粋した取引である。
 
 ```rust
 pub transaction register(value: u32, cancel: bool) -> u32 {
@@ -72,7 +72,7 @@ pub transaction register(value: u32, cancel: bool) -> u32 {
 
 コンテナ用の `stm_module!` では宣言済みの型、定数、引数、先行する式の結果を使う。
 直列の操作、フィールド参照、検査付き演算、条件付きの早期中止などを検証して生成する。
-任意の Rust 式やコールバックは受け付けない。既存のセル束縛形式とはモジュールを分ける。
+任意の Rust 式やコールバックは受け付けない。通常の型付き領域を引数に取る DSL とはモジュールを分ける。
 全コンテナは `len()` を持つ。添字は0始まりで、走査上限は DSL の整数リテラルで指定する。
 
 |宣言|利用できる操作と結果|
@@ -115,10 +115,14 @@ UTF-8 を途中で切らず、正規化せずバイト列順に比較する。
 |`Invalid`、`Poisoned`|束縛・配置・内容の不整合、または使用できないストア。原因を調べる。|
 
 [区画を使う試験](../crates/stm-conformance/tests/containers.rs)では
-`Database<stm_host::ContainerStore<B, { LAYOUT.prefix + 14 }, 16, 2, { LAYOUT.width }>>`
-に `segmented(1, 1 << 22)` で1区画を公開する。辞書付きは `segmented_with_symbols` を使う。
-最大区画数と区画当たりのノード数の積を宣言の `Pool<32>` に合わせる。
-不足時は終了済みの報告の `shortage` を `db.management().reserve` に渡す。
+`Stm::<B>::segmented::<16, 2, _>(stm_host::Host, 1, 1 << 22)` で1区画を公開する。
+辞書付きは `segmented_with_symbols` を使う。最大区画数と区画当たりのノード数の積を
+宣言の `Pool<32, ContainerNode>` に合わせる。`ContainerNode` は複数種類のコンテナが共有する
+内部ノードを表す予約名で、利用者は個々のコンテナの要素型を指定する。
+[自動拡張](../crates/stm-host/README.md#自動拡張)では
+`stm_host::run_with_growth(call, &mut cx, policy, &mut manager, growth)` が
+実際の確保で空きが足りない場合だけ、上限内で追加と再投入を行う。
+手動で追加する場合は `run` の終了報告の `shortage` を `db.management().reserve` に渡す。
 予約できたら取引外で prepare・publish し、必要なら複数回に分けて要求全体を再投入する。
 予約不要、予算不足、管理操作の競合や取消しは[既存の管理契約](../crates/stm-host/README.md)に従う。
 末尾区画は try_trim・try_reclaim で回収する。版の排他保守をまたいだ予約は resume_growth で再開する。

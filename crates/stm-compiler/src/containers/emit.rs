@@ -118,6 +118,7 @@ pub(super) fn module(m: &Module, rt: TokenStream) -> TokenStream {
     let name = &m.name;
     let defs = m.store.definitions();
     let codecs = (0..defs.len()).map(|i| codec(i, defs, &rt));
+    let header = stm_ir::SEGMENTED_HEADER_WORDS as usize;
     let (p, n, d) = m.store.layout();
     let (p, n, d) = (p as usize, n as usize, d as usize);
     let txs = m
@@ -131,20 +132,31 @@ pub(super) fn module(m: &Module, rt: TokenStream) -> TokenStream {
             use #rt::__core::{primitive as __p,result::Result as __r};
             pub use __c::{Context,SymbolId,FixedStr};
             #(#codecs)*
-            pub const LAYOUT:__c::Layout=__c::Layout::new(#p,#n,#d);
-            pub const TOTAL:__p::usize=LAYOUT.words();
+            const _: [(); #header] = [(); #rt::segmented::header::WORDS];
+            const __LAYOUT:__c::Layout=__c::Layout::new(#p,#n,#d);
+            const __TOTAL:__p::usize=__LAYOUT.words();
             pub struct __Db<S>(S);
-            pub type Database<S>=__Db<S>;
-            pub type Stm<B>=__Db<__c::Fixed<B,TOTAL>>;
+            pub type Stm<B>=__Db<__c::Fixed<B,__TOTAL>>;
             impl<B:#rt::Backend> #rt::__core::default::Default for Stm<B> {
                 fn default()->Self{Self::new()}
             }
             impl<B:#rt::Backend> Stm<B> {
-                pub fn new()->Self {Self(__c::Fixed::new(LAYOUT))}
+                pub fn new()->Self {Self(__c::Fixed::new(__LAYOUT))}
                 pub fn with_symbols<const N:__p::usize>(table:&__c::Symbols<'_,N>)->Self{
-                    Self(__c::Fixed::new(LAYOUT).with_symbols(table.key()))
+                    Self(__c::Fixed::new(__LAYOUT).with_symbols(table.key()))
                 }
-                pub fn into_values(self)->[__p::u32;TOTAL]{self.0.into_values()}
+                pub fn segmented<const S:__p::usize,const L:__p::u32,F>(
+                    _host:F,published:__p::usize,budget:__p::u64,
+                )->__c::Result<__Db<F::Store>>
+                where F:__c::Factory<B,{#p+#header},S,L,#d> {
+                    __r::Ok(__Db(<F::Store as __c::Managed>::empty(__LAYOUT,published,budget,0)?))
+                }
+                pub fn segmented_with_symbols<const S:__p::usize,const L:__p::u32,F,const N:__p::usize>(
+                    _host:F,published:__p::usize,budget:__p::u64,table:&__c::Symbols<'_,N>,
+                )->__c::Result<__Db<F::Store>>
+                where F:__c::Factory<B,{#p+#header},S,L,#d> {
+                    __r::Ok(__Db(<F::Store as __c::Managed>::empty(__LAYOUT,published,budget,table.key())?))
+                }
             }
             impl<S:__c::Maintain> __Db<S>{
                 pub fn rebase(&mut self)->__r<(),#rt::RebaseError>{self.0.rebase()}
@@ -155,12 +167,6 @@ pub(super) fn module(m: &Module, rt: TokenStream) -> TokenStream {
                 }
             }
             impl<S:__c::Managed> __Db<S> {
-                pub fn segmented(published:__p::usize,budget:__p::u64)->__c::Result<Self>{
-                    __r::Ok(Self(S::empty(LAYOUT,published,budget,0)?))
-                }
-                pub fn segmented_with_symbols<const N:__p::usize>(published:__p::usize,budget:__p::u64,table:&__c::Symbols<'_,N>)->__c::Result<Self>{
-                    __r::Ok(Self(S::empty(LAYOUT,published,budget,table.key())?))
-                }
                 pub fn management(&self)->S::Management<'_>{self.0.management()}
             }
             #(#txs)*
@@ -401,7 +407,7 @@ fn transaction(tx: &Transaction, store: &Store, rt: &TokenStream) -> TokenStream
             pub struct Call<'a,S:__c::Storage>{db:&'a super::__Db<S>,#(#args:#types),*}
             #[allow(clippy::too_many_arguments,reason="bind preserves the positional DSL signature")]
             pub fn bind<'a,S:__c::Storage>(db:&'a super::__Db<S>,#(#args:#types),*)-> __c::Result<Call<'a,S>> {
-                if db.0.layout()!=super::LAYOUT #(|| !__c::Codec::valid(&#args,db.0.symbols()))* {
+                if db.0.layout()!=super::__LAYOUT #(|| !__c::Codec::valid(&#args,db.0.symbols()))* {
                     return __r::Err(__c::Failure::Invalid);
                 }
                 __r::Ok(Call{db,#(#args),*})
@@ -441,6 +447,17 @@ fn transaction(tx: &Transaction, store: &Store, rt: &TokenStream) -> TokenStream
                     } else {
                         self.run_inner::<R,W,true>(cx,policy)
                     }
+                }
+            }
+            impl<'a,S:__c::Storage+#rt::segmented::Grow,
+                const R:__p::usize,const W:__p::usize,const MR:__p::usize,const MW:__p::usize>
+                #rt::segmented::GrowthCall<__c::Context<S::Backend,R,W>,MR,MW> for Call<'a,S>
+            {
+                type Manager=S::Manager<MR,MW>;
+                type Output=S::Output<'a,__c::Report<#output>>;
+                fn submit(self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy,
+                    manager:&mut Self::Manager,growth:#rt::segmented::GrowthPolicy)->Self::Output{
+                    self.db.0.grow::<_,MR,MW>(||self.run(cx,policy),manager,growth)
                 }
             }
         }

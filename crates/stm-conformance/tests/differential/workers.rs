@@ -150,7 +150,7 @@ mod three {
     mod stm {
         macro_rules! with_three_lists {
             ($($body:tt)*) => {
-                ::stm::stm_module! { #[worker_lists(3)] $($body)* }
+                ::stm_fixtures::stm_module! { #[worker_lists(3)] $($body)* }
             };
         }
         pub(super) use with_three_lists as stm_module;

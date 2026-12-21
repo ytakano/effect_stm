@@ -48,23 +48,23 @@ Rust では予約の型を区別するためにだけ使う。公開取引の引
 参照もそれを含む値も指定できない。参照と整数の変換もできない。
 ノードはスカラー、同じ型を指す参照、スカラーだけからなる構造体、
 [列挙値](enum_nodes.md)を持てる。
-値による再帰は許さない。型付き領域は従来どおり1取引で1個まで。
+値による再帰は許さない。一つの配置には複数の Fixed と、最大一つの Arena または Pool を置ける。
 
 ## 移行手順
 
 | 旧記法 | 新記法 |
 |---|---|
-| `Arena<L,D,T>`, `Pool<L,D,T>`, `SegmentedPool<S,L,D,T>` | `Arena<L,T>`, `Pool<L,T>`, `SegmentedPool<S,L,T>`。T 省略時は u32 |
+| `Arena<L,D,T>`, `Pool<L,D,T>`, `SegmentedPool<S,L,D,T>` | `Arena<L,T>`, `Pool<L,T>`, `SegmentedPool<S,L,T>`。1語のスカラーにも `u32` を明記 |
 | `p[r].link[0]`, `p[r].link[1]` | 宣言した `p[r].left`, `p[r].right` など |
 | `p[r].value` | ノード全体は `p[r]`。値を別に持つ場合は宣言した `p[r].item` など |
-| `with_typed_arena::<L,D,T>(base)` | `with_typed_arena::<L,T>(base)` |
-| `with_typed_pool::<L,D,T,M>(base)` | `with_typed_pool::<L,T,M>(base)` |
-| `PoolStore<B,N,S,L,D,T,M>` | `PoolStore<B,N,S,L,T,M>` |
+| `with_typed_arena::<L,D,T>(base)` | `nodes: Arena<L, T>` を宣言し `ArenaInit` を渡す |
+| `with_typed_pool::<L,D,T,M>(base)` | `nodes: Pool<L, T, M>` を宣言し `with_layout` で構築 |
+| `PoolStore<B,N,S,L,D,T,M>` | `nodes: SegmentedPool<S, L, T, M>` を宣言し `stm_host::segmented` を使う |
 
 未使用のリンクを除き、必要な参照だけを宣言する。旧データは論理値と接続関係から
 再構築し、古いプログラムハッシュや物理配置を流用しない。
-`with_typed_arena_initial::<L,T>(base, initial)` はストア構築時に root と
-全ノードの参照範囲・格納表現を検査する。区間外の値は維持する。
+[型付き初期化](../docs/typed_layout.md)では root と全ノードの参照を `Option<u32>` で表し、
+`Some(i)` の論理添字が領域内かをストア構築時に検査する。
 `list8` は計測前に同じ初期画像を検査して読み込む。旧リビジョンとも比較する
 外部ドライバだけはビルド先に応じて旧構文を選べる。
 

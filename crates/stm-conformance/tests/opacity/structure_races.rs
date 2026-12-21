@@ -1,10 +1,10 @@
 //! Pause a modifying attempt with all its writes buffered. An optimistic
 //! retry must search again, even when the new path returns an error.
 use super::*;
+use crate::images::structures::{Context, Image};
 use crate::pool_oracle::{Strategy, for_managers};
 use crate::structure_calls::{run_chain, run_tree};
 use crate::structure_oracle::{Kind, Model, Op, Op::*};
-use stm_workloads::structures::{Context, Stm};
 
 fn before_commit(
     paused: impl FnOnce() -> Report<u32> + Send,
@@ -35,7 +35,7 @@ fn races<B: Backend>(exclusive: bool) {
         ($l:literal, $run:ident, $fixtures:expr) => {
             for_managers!($l, |M| {
                 for &(kind, values, [first, other, next]) in $fixtures {
-                    let db = Stm::<Observed<B>, 18>::with_typed_pool::<$l, _, M>(0).unwrap();
+                    let db = Image::<Observed<B>, 18>::pool::<$l, _, M>(0).unwrap();
                     let mut model = Model::seeded(kind, M::SCHEME, &[]);
                     let mut cx = Context::<_, 18, 18>::new();
                     for (id, &x) in values.iter().enumerate() {
@@ -83,7 +83,7 @@ fn races<B: Backend>(exclusive: bool) {
                             conflicts: 0
                         }
                     );
-                    model.check(&db.into_values(), 0);
+                    model.check(&db.image(), 0);
                 }
             })
         };
@@ -234,7 +234,7 @@ fn stress<B: Backend>(kind: Kind) {
     macro_rules! run {
         ($l:literal, $edges:literal, $dispatch:ident) => {
             for_managers!($l, |M| {
-                let db = Stm::<B, 18>::with_typed_pool::<$l, _, M>(0).unwrap();
+                let db = Image::<B, 18>::pool::<$l, _, M>(0).unwrap();
                 let start = Barrier::new(WORKERS);
                 let work = |id| {
                     let mut cx = Context::<_, 18, 18>::new();
@@ -258,7 +258,7 @@ fn stress<B: Backend>(kind: Kind) {
                         .collect::<Vec<_>>();
                     handles.into_iter().map(|h| h.join().unwrap()).collect()
                 });
-                let cells = db.into_values();
+                let cells = db.image();
                 Allocator::<$l, $edges>::new(M::SCHEME).audit(&cells, 0);
                 reconcile(kind, cells, ledgers);
             })

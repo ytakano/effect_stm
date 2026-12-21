@@ -1,6 +1,6 @@
 //! Invoke a newly bound generated call. Never carry a reference across attempts.
 use super::model::*;
-use stm::{Backend, ConflictReason, Fault, Policy, PoolOwner, SegmentedReport};
+use stm::{Backend, ConflictReason, Fault, Policy, SegmentedReport};
 use stm_spi::{Attempt, SegmentedBackend, SegmentedStore};
 
 pub fn call<B: SegmentedBackend>(
@@ -11,7 +11,7 @@ pub fn call<B: SegmentedBackend>(
 ) -> SegmentedReport<Value> {
     macro_rules! run {
         ($name:ident,$result:ident $(,$arg:expr)*)=>{{
-            let r=seglist::$name::bind(db,db.pool() $(,$arg)*).unwrap().run(cx,policy);
+            let r=seglist::fixture::$name(db,seglist::fixture::pool(db) $(,$arg)*).unwrap().run(cx,policy);
             SegmentedReport{result:r.result.map(Value::$result),attempts:r.attempts,conflicts:r.conflicts}
         }};
     }

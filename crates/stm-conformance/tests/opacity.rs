@@ -1,4 +1,20 @@
 #![forbid(unsafe_code)]
+// Private copies for physical-image and fault-injection checks.
+mod images {
+    use stm_fixtures as stm;
+    include!("../../stm-workloads/src/nodes.rs");
+    include!("../../stm-workloads/src/chains.rs");
+    #[cfg(feature = "model")]
+    include!("../../stm-workloads/src/layout.rs");
+    include!("../../stm-workloads/src/pools.rs");
+    #[cfg(feature = "model")]
+    include!("../../stm-workloads/src/words.rs");
+    include!("../../stm-workloads/src/structures.rs");
+    include!("../../stm-workloads/src/samples.rs");
+    include!("../../stm-workloads/src/readings.rs");
+    #[cfg(feature = "model")]
+    include!("../../stm-workloads/src/seglist.rs");
+}
 
 #[cfg(feature = "model")]
 #[path = "opacity/explore.rs"]
@@ -24,13 +40,13 @@ use stm_backends::{
 
 stm::stm_module! {
     pub mod ops {
-        pub transaction inc(x: Var) -> u32 {
+        pub transaction inc(x: Var<u32>) -> u32 {
             let n = read(x) + 1;
             write(x, n);
             n
         }
 
-        pub transaction repeat_inc(x: Var) -> u32 {
+        pub transaction repeat_inc(x: Var<u32>) -> u32 {
             let old = read(x);
             if read(x) == old {
                 write(x, old + 1);
@@ -39,19 +55,19 @@ stm::stm_module! {
             abort(9);
         }
 
-        pub transaction skew(own: Var, other: Var) -> u32 {
+        pub transaction skew(own: Var<u32>, other: Var<u32>) -> u32 {
             let was = read(own);
             if read(other) == 1 { write(own, 0); }
             was
         }
 
-        pub transaction publish(x: Var, y: Var, left: u32) -> u32 {
+        pub transaction publish(x: Var<u32>, y: Var<u32>, left: u32) -> u32 {
             write(x, left);
             write(y, 100 - left);
             left
         }
 
-        pub transaction sum(x: Var, y: Var, cancel: u32) -> u32 {
+        pub transaction sum(x: Var<u32>, y: Var<u32>, cancel: u32) -> u32 {
             let total = read(x) + read(y);
             // Detect a mixed snapshot even on the explicit abort path.
             if total == 100 {
@@ -61,7 +77,7 @@ stm::stm_module! {
             abort(9);
         }
 
-        pub transaction discard(x: Var) -> u32 {
+        pub transaction discard(x: Var<u32>) -> u32 {
             write(x, 99);
             if read(x) == 99 { abort(7); }
             abort(9);
@@ -86,7 +102,7 @@ use Program::*;
 impl Program {
     fn run<B: Backend>(self, db: &Db<B>, cx: &mut Cx<B>, limit: u32) -> Report<u32> {
         let policy = Policy::max_attempts(limit).unwrap();
-        let var = |i| db.tvar(i).unwrap();
+        let var = |i| db.values().at(i).unwrap();
         match self {
             RepeatInc => ops::repeat_inc::bind(db, var(0)).unwrap().run(cx, policy),
             Inc => ops::inc::bind(db, var(0)).unwrap().run(cx, policy),
@@ -130,7 +146,7 @@ fn stopped<B: Backend>(
     mut stop: impl FnMut(Event) -> bool,
     limit: u32,
 ) -> ([Report<u32>; 2], [u32; 2]) {
-    let db = Db::<Observed<B>>::new(initial);
+    let db = ops::Stm::<Observed<B>>::with_layout(ops::Layout::fixed(initial)).unwrap();
     let mut first = Cx::new();
     let mut second = Cx::new();
     let reports = thread::scope(|scope| {
@@ -302,7 +318,7 @@ fn c05_c06_c07_c10_global() {
 // No observer, scheduler or shared trace. The generated body itself checks
 // the pair before it can abort or attempt a commit.
 fn concurrent<B: Backend>() {
-    let db = Db::<B>::new([60, 40]);
+    let db = ops::Stm::<B>::with_layout(ops::Layout::fixed([60, 40])).unwrap();
     let start = std::sync::Barrier::new(2);
     let expected = thread::scope(|s| {
         let writer = s.spawn(|| {
@@ -331,7 +347,7 @@ fn concurrent<B: Backend>() {
     assert_eq!(final_values, [expected, 100 - expected]);
     // No fairness assumption about the host scheduler. Check all outcomes
     // uncontended as well, even if a worker repeatedly lost the race.
-    let db = Db::<B>::new(final_values);
+    let db = ops::Stm::<B>::with_layout(ops::Layout::fixed(final_values)).unwrap();
     let mut cx = Cx::new();
     let next = 90 - expected;
     assert_eq!(Publish(next).run(&db, &mut cx, 1).result, Ok(next));
@@ -410,7 +426,7 @@ fn dcotl_switching_workers_ticks_even_on_the_last_attempt() {
 
 fn switching_workers<B: Backend>() {
     for limit in [1, 2] {
-        let db = Db::<B>::new([0; 2]);
+        let db = ops::Stm::<B>::with_layout(ops::Layout::fixed([0; 2])).unwrap();
         let mut first = Cx::new();
         let mut second = Cx::new();
         for n in [1, 2] {
@@ -474,7 +490,7 @@ fn c07_norec_without_a_shared_log() {
 // without instrumentation between the transaction's reads and writes.
 fn ring_stream<B: Backend>() {
     use stm_workloads::ring;
-    let db = ring::Stm::<B, 5>::new([0; 5]);
+    let db = ring::Stm::<B>::with_layout(ring::Layout::fixed::<u32, 5>([0; 5])).unwrap();
     let start = std::sync::Barrier::new(2);
     let policy = Policy::max_attempts(3).unwrap();
     let success = |report: Report<u32>| match report.result {
@@ -490,9 +506,9 @@ fn ring_stream<B: Backend>() {
             for x in 1..=5000 {
                 let call = ring::enqueue3::bind(
                     &db,
-                    db.array(0).unwrap(),
-                    db.tvar(3).unwrap(),
-                    db.tvar(4).unwrap(),
+                    db.values().slice(0).unwrap(),
+                    db.values().at(3).unwrap(),
+                    db.values().at(4).unwrap(),
                     x,
                 )
                 .unwrap();
@@ -509,9 +525,9 @@ fn ring_stream<B: Backend>() {
         for _ in 0..5000 {
             let call = ring::dequeue3::bind(
                 &db,
-                db.array(0).unwrap(),
-                db.tvar(3).unwrap(),
-                db.tvar(4).unwrap(),
+                db.values().slice(0).unwrap(),
+                db.values().at(3).unwrap(),
+                db.values().at(4).unwrap(),
             )
             .unwrap();
             if let Some(x) = success(call.run(&mut cx, policy)) {
@@ -541,14 +557,15 @@ fn ring_fifo_without_an_observer() {
 // complete replacement now invalidates the seven observed values.
 fn final_iteration<B: Backend>(exclusive: bool) {
     use stm_workloads::loops;
-    let db = loops::Stm::<Observed<B>, 8>::new([0; 8]);
+    let db =
+        loops::Stm::<Observed<B>>::with_layout(loops::Layout::fixed::<u32, 8>([0; 8])).unwrap();
     let mut cx = loops::Context::<_, 8, 8>::new();
     let policy = Policy::max_attempts(2).unwrap();
     let (sum, fill) = thread::scope(|scope| {
         let (gate, port) = Gate::new();
         let reader = scope.spawn(|| {
             port.run(|| {
-                loops::sum8::bind(&db, db.array(0).unwrap())
+                loops::sum8::bind(&db, db.values().slice(0).unwrap())
                     .unwrap()
                     .run(&mut cx, policy)
             })
@@ -560,7 +577,7 @@ fn final_iteration<B: Backend>(exclusive: bool) {
             }
             assert!(!event.terminal(), "last iteration missing");
         }
-        let fill = loops::fill8::bind(&db, db.array(0).unwrap(), 1)
+        let fill = loops::fill8::bind(&db, db.values().slice(0).unwrap(), 1)
             .unwrap()
             .run(&mut loops::Context::<_, 0, 8>::new(), policy);
         drop(gate);
@@ -603,7 +620,7 @@ fn final_iteration<B: Backend>(exclusive: bool) {
             }
         );
     }
-    let again = loops::sum8::bind(&db, db.array(0).unwrap())
+    let again = loops::sum8::bind(&db, db.values().slice(0).unwrap())
         .unwrap()
         .run(&mut cx, policy);
     assert_eq!(again.result, sum.result);
@@ -670,9 +687,9 @@ mod structure_races;
 
 #[test]
 fn typed_receipts_without_an_observer() {
-    use stm_workloads::values::{Context, Stm, Update, advance};
+    use stm_workloads::values::{Context, Layout, Stm, Update, advance};
     fn run<B: Backend>() {
-        let db = Stm::<B, 1>::new([0]);
+        let db = Stm::<B>::with_layout(Layout::fixed::<u32, 1>([0])).unwrap();
         let observed = thread::scope(|scope| {
             let workers = [0, 1000].map(|offset| {
                 let db = &db;
@@ -684,7 +701,7 @@ fn typed_receipts_without_an_observer() {
                             next: offset + i,
                             enabled: true,
                         };
-                        let report = advance::bind(db, db.tvar(0).unwrap(), x)
+                        let report = advance::bind(db, db.values().at(0).unwrap(), x)
                             .unwrap()
                             .run(&mut cx, Policy::max_attempts(8).unwrap());
                         match report.result {
@@ -736,7 +753,7 @@ fn dcotl_reader_after_a_tick_checks_a_paused_publisher_before_loading() {
 }
 
 fn paused_publisher<B: Backend>() {
-    let db = Db::<Observed<B>>::new([60, 40]);
+    let db = ops::Stm::<Observed<B>>::with_layout(ops::Layout::fixed([60, 40])).unwrap();
     let mut reader = Cx::new();
     thread::scope(|s| {
         let (gate, port) = Gate::new();
@@ -798,7 +815,9 @@ fn bounded_2plsf_priority_decides_between_upgraders_and_between_blind_writers() 
         ([0, 0], [RepeatInc, Inc], 0, [1, 0]),
         ([60, 40], [Publish(30), Publish(40)], 1, [40, 60]),
     ] {
-        let db = Db::<Observed<ModelTwoPlsf<Recorder>>>::new(initial);
+        let db =
+            ops::Stm::<Observed<ModelTwoPlsf<Recorder>>>::with_layout(ops::Layout::fixed(initial))
+                .unwrap();
         let reports = thread::scope(|s| {
             let [(a, first), (b, second)] = [Gate::new(), Gate::new()];
             let left = s.spawn(|| first.run(|| programs[0].run(&db, &mut Cx::new(), 1)));
@@ -887,7 +906,11 @@ fn prime_multiverse<B: Backend>(db: &Db<B>, cx: &mut Cx<B>, left: u32) {
 #[test]
 fn multiverse_preserves_both_observations_across_many_updates_even_on_abort() {
     for cancel in [false, true] {
-        let db = Db::<Observed<ModelMultiverse<Recorder>>>::new([60, 40]);
+        let db =
+            ops::Stm::<Observed<ModelMultiverse<Recorder>>>::with_layout(ops::Layout::fixed([
+                60, 40,
+            ]))
+            .unwrap();
         let mut reader = Cx::new();
         let mut writer = Cx::new();
         prime_multiverse(&db, &mut reader, 60);
@@ -921,7 +944,9 @@ fn multiverse_preserves_both_observations_across_many_updates_even_on_abort() {
 
 #[test]
 fn multiverse_retries_the_same_request_with_a_protected_snapshot() {
-    let db = Db::<Observed<ModelMultiverse<Recorder>>>::new([60, 40]);
+    let db =
+        ops::Stm::<Observed<ModelMultiverse<Recorder>>>::with_layout(ops::Layout::fixed([60, 40]))
+            .unwrap();
     let mut reader = Cx::new();
     let mut writer = Cx::new();
     thread::scope(|scope| {
@@ -976,3 +1001,6 @@ fn multiverse_retries_the_same_request_with_a_protected_snapshot() {
 
 #[path = "opacity/containers.rs"]
 mod containers;
+
+#[path = "opacity/typed_layout.rs"]
+mod typed_layout;

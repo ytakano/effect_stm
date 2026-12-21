@@ -29,7 +29,7 @@ macro_rules! workloads {
                             $set: TreeSet<u32, $fanout, 5>,
                         )+
                     )+
-                    pool: Pool<64>,
+                    pool: Pool<64, ContainerNode>,
                 }
                 $(
                     pub transaction $q_len() -> u32 { $queue.len() }

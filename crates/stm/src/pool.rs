@@ -1,4 +1,4 @@
-//! Node layout and initialization. The reservation travels with the store.
+//! Physical node layouts for generated constructors and SPI tests.
 
 use crate::Error;
 use core::{marker::PhantomData, ops::Range};
@@ -61,14 +61,13 @@ fn levels(len: usize, hierarchical: bool) -> impl Iterator<Item = (usize, usize)
     })
 }
 
-/// Layout metadata carried by a generated store with a reserved pool.
-/// The default value type preserves the single-word pool API.
+/// Physical pool reservation. Generated stores retain only the type tag.
 pub struct Pool<const L: u32, M, T = u32> {
     range: Range<usize>,
     marker: PhantomData<(M, T)>,
 }
 
-/// A pool reservation in the same parameter order as `with_typed_pool`.
+/// A pool reservation parameterized by record first, then policy.
 pub type TypedPool<const L: u32, T, M> = Pool<L, M, T>;
 
 impl<const L: u32, M: PoolPolicy> Pool<L, M> {

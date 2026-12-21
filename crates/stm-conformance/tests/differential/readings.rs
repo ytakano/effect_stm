@@ -1,7 +1,7 @@
 use super::*;
 use crate::fixture::{Fixture, from_snapshot};
+use crate::images::readings::{self, Context, Image, Node, Reading};
 use stm_reference::Scalar::U32;
-use stm_workloads::readings::{self, Context, Node, Reading, Stm};
 include!("arena_order.rs");
 
 // Sentinels outside the reservation. The first node links to the second.
@@ -61,9 +61,9 @@ fn run<const R: usize, const W: usize>(
 ) -> impl Fn(Policy) -> (Report<Output>, [u32; 9]) {
     move |policy| {
         let db = from_snapshot(initial, || {
-            Stm::<Fixture<Mock>, 9>::with_typed_arena::<2, Node>(1).unwrap()
+            Image::<Fixture<Mock>, 9>::blank::<2, Node>(1).unwrap()
         });
-        let a = db.typed_arena().unwrap();
+        let a = db.nodes();
         let mut cx = Context::<_, R, W>::new();
         macro_rules! call {
             ($tx:ident, $($arg:expr),+) => {
@@ -77,7 +77,7 @@ fn run<const R: usize, const W: usize>(
             Connect(i, j) => call!(connect, i, j),
             Follow(advance) => call!(follow, advance),
         };
-        (mapped(report, |v| output(id, v)), db.into_values())
+        (mapped(report, |v| output(id, v)), db.image())
     }
 }
 
@@ -263,15 +263,12 @@ fn write_captures_the_destination_before_a_helper_changes_the_root() {
             initial,
             |policy| {
                 let db = from_snapshot(initial, || {
-                    move_root::Stm::<Fixture<Mock>, 9>::with_typed_arena::<2, move_root::Node>(1)
-                        .unwrap()
+                    move_root::Image::<Fixture<Mock>, 9>::blank::<2, move_root::Node>(1).unwrap()
                 });
-                let call =
-                    move_root::install::bind(&db, db.typed_arena().unwrap(), db.tvar(0).unwrap())
-                        .unwrap();
+                let call = move_root::install::bind(&db, db.nodes(), db.probe(0).unwrap()).unwrap();
                 (
                     call.run(&mut move_root::Context::<_, 2, 5>::new(), policy),
-                    db.into_values(),
+                    db.image(),
                 )
             },
             expected,

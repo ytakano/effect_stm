@@ -3,8 +3,8 @@
 use super::*;
 use crate::catalog_calls::{run_list, run_tree};
 use crate::catalog_oracle::{CASES, Item, Kind, Model, Op};
+use crate::images::chains::{Context, Image};
 use crate::pool_oracle::{Scheme, Strategy, for_managers};
-use stm_workloads::chains::{Context, Stm};
 
 use Kind::*;
 use Op::*;
@@ -82,7 +82,7 @@ fn compare<B: Backend>(kind: Kind, seed: u64, steps: &[Step]) {
     macro_rules! run {
         ($len:literal,$call:ident) => {
             for_managers!($len, |M| {
-                let db = Stm::<Inspect<B>, 22>::with_typed_pool::<$len, _, M>(0).unwrap();
+                let db = Image::<Inspect<B>, 22>::pool::<$len, _, M>(0).unwrap();
                 let mut cx = Context::<_, 22, 22>::new();
                 let mut model = Model::seeded(kind, M::SCHEME, &[]);
                 model.check(&Inspect::<B>::snapshot());
@@ -101,7 +101,7 @@ fn compare<B: Backend>(kind: Kind, seed: u64, steps: &[Step]) {
                     let image = Inspect::<B>::snapshot();
                     assert_eq!(&model.checked_items(&image, context), items, "{context}");
                 }
-                model.check(&db.into_values());
+                model.check(&db.image());
             })
         };
     }

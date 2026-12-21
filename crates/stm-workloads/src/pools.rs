@@ -2,6 +2,15 @@ stm::stm_module! {
     pub mod pools {
         pub struct Node { value: u32, next: Ref<Node> }
 
+        pub layout Single { nodes: Pool<1, Node, FreeList> }
+        pub layout SingleWorkers { nodes: Pool<1, Node, WorkerFreeList> }
+        pub layout SingleBitmap { nodes: Pool<1, Node, Bitmap> }
+        pub layout SingleHierarchy { nodes: Pool<1, Node, HierarchicalBitmap> }
+        pub layout Stack { nodes: Pool<4, Node, FreeList> }
+        pub layout StackWorkers { nodes: Pool<4, Node, WorkerFreeList> }
+        pub layout StackBitmap { nodes: Pool<4, Node, Bitmap> }
+        pub layout StackHierarchy { nodes: Pool<4, Node, HierarchicalBitmap> }
+
         pub transaction put(p: Pool<1, Node>, x: u32) -> u32 {
             let q = alloc(p);
             write(p[q].value, x);

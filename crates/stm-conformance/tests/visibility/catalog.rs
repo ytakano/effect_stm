@@ -82,7 +82,7 @@ fn remove_at_both_expansion_limits() {
             let pads: String = (0..extra).map(|i| format!("let pad{i}=false;")).collect();
             let writes = "write(dst,1);".repeat(total - base - extra);
             let input = format!(
-                "{prefix}pub transaction remove({parameters}, dst: Var) -> u32 {{\n{pads}{writes}{body}"
+                "{prefix}pub transaction remove({parameters}, dst: Var<u32>) -> u32 {{\n{pads}{writes}{body}"
             );
             let tokens = syn::parse_str::<syn::Macro>(&input).unwrap().tokens;
             let result = stm_compiler::compile_for(tokens, policy);

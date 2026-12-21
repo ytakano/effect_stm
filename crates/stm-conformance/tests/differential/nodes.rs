@@ -1,6 +1,6 @@
 use super::*;
+use crate::images::nodes;
 use stm_reference::Input::Arena;
-use stm_workloads::nodes;
 
 // Inject even malformed links through the test backend. The public
 // constructor rejects them before the first transaction starts.
@@ -12,10 +12,10 @@ macro_rules! arena_case {
             definition!(nodes::$tx, vec![Arena($base), $($input),*]), initial,
             |policy| {
                 let $db = crate::fixture::from_snapshot(initial, || {
-                    nodes::Stm::<crate::fixture::Fixture<Mock>, _>::with_typed_arena($base).unwrap()
+                    nodes::Image::<crate::fixture::Fixture<Mock>, _>::blank($base).unwrap()
                 });
                 let call = nodes::$tx::bind(&$db, $($arg),*).unwrap();
-                (call.run(&mut nodes::Context::<_,$r,$w>::new(),policy), $db.into_values())
+                (call.run(&mut nodes::Context::<_,$r,$w>::new(),policy), $db.image())
             }, $result,
         )
     }};
@@ -76,15 +76,12 @@ fn g03_g04_list8_search_restarts_at_the_new_root() {
                 &d,
                 &case,
                 |policy| {
-                    let db =
-                        nodes::Stm::<Mock, _>::with_typed_arena_initial::<32, nodes::ListNode>(
-                            0, initial,
-                        )
+                    let db = nodes::Image::<Mock, _>::from_arena::<32, nodes::ListNode>(0, initial)
                         .unwrap();
-                    let call = nodes::contains8::bind(&db, db.typed_arena().unwrap(), key).unwrap();
+                    let call = nodes::contains8::bind(&db, db.nodes(), key).unwrap();
                     (
                         call.run(&mut nodes::Context::<_, 17, 8>::new(), policy),
-                        db.into_values(),
+                        db.image(),
                     )
                 },
                 &mut usage,
@@ -149,14 +146,12 @@ fn g03_g04_list8_swap_rebuilds_all_three_writes() {
             &d,
             &case,
             |policy| {
-                let db = nodes::Stm::<Mock, _>::with_typed_arena_initial::<32, nodes::ListNode>(
-                    0, initial,
-                )
-                .unwrap();
-                let call = nodes::swap_front::bind(&db, db.typed_arena().unwrap()).unwrap();
+                let db =
+                    nodes::Image::<Mock, _>::from_arena::<32, nodes::ListNode>(0, initial).unwrap();
+                let call = nodes::swap_front::bind(&db, db.nodes()).unwrap();
                 (
                     call.run(&mut nodes::Context::<_, 17, 8>::new(), policy),
-                    db.into_values(),
+                    db.image(),
                 )
             },
             &mut usage,
@@ -211,7 +206,7 @@ fn g02_g04_search_decodes_each_observation_before_following_it() {
             chain(n, tail),
             result,
             [Arena(1), Scalar(key)],
-            |db| [db.typed_arena().unwrap(), key]
+            |db| [db.nodes(), key]
         );
         let order: Vec<_> = trace.attempts[0]
             .events
@@ -246,7 +241,7 @@ fn g02_g04_search_decodes_each_observation_before_following_it() {
         chain(8, 0),
         Err(ReadFull),
         [Arena(1), Scalar(81)],
-        |db| [db.typed_arena().unwrap(), 81]
+        |db| [db.nodes(), 81]
     );
     assert_eq!(fail.attempts[0].events[17], Event::Read(17, Err(ReadFull)));
     arena_case!(
@@ -256,7 +251,7 @@ fn g02_g04_search_decodes_each_observation_before_following_it() {
         chain(8, 0),
         Ok(1),
         [Arena(1), Scalar(80)],
-        |db| [db.typed_arena().unwrap(), 80]
+        |db| [db.nodes(), 80]
     );
     arena_case!(
         nodes::contains8,
@@ -265,7 +260,7 @@ fn g02_g04_search_decodes_each_observation_before_following_it() {
         chain(1, 1),
         Err(Aborted(3)),
         [Arena(1), Scalar(81)],
-        |db| [db.typed_arena().unwrap(), 81]
+        |db| [db.nodes(), 81]
     );
 }
 
@@ -281,18 +276,18 @@ fn g02_g04_detach_and_rewire_are_atomic() {
         (3, 0, Ok(10), Ok(1)),
     ] {
         let data = chain(n, tail);
-        let removed = arena_case!(nodes::pop_front, 3, 2, data, pop, [Arena(1)], |db| [db
-            .typed_arena()
-            .unwrap()]);
+        let removed = arena_case!(nodes::pop_front, 3, 2, data, pop, [Arena(1)], |db| [
+            db.nodes()
+        ]);
         let mut expected = data;
         if pop.is_ok() {
             expected[1] = data[3];
             expected[3] = 0;
         }
         assert_eq!(removed.cells, expected);
-        let swapped = arena_case!(nodes::swap_front, 3, 3, data, swap, [Arena(1)], |db| [db
-            .typed_arena()
-            .unwrap()]);
+        let swapped = arena_case!(nodes::swap_front, 3, 3, data, swap, [Arena(1)], |db| [
+            db.nodes()
+        ]);
         expected = data;
         if swap.is_ok() {
             expected[1] = 2;
@@ -308,7 +303,7 @@ fn g02_g04_detach_and_rewire_are_atomic() {
         chain(1, 1),
         Err(WouldBlock),
         [Arena(1)],
-        |db| [db.typed_arena().unwrap()]
+        |db| [db.nodes()]
     );
     arena_case!(
         nodes::swap_front,
@@ -317,7 +312,7 @@ fn g02_g04_detach_and_rewire_are_atomic() {
         chain(3, 0),
         Err(WriteFull),
         [Arena(1)],
-        |db| [db.typed_arena().unwrap()]
+        |db| [db.nodes()]
     );
     arena_case!(
         nodes::pop_front,
@@ -326,7 +321,7 @@ fn g02_g04_detach_and_rewire_are_atomic() {
         chain(3, 0),
         Err(WriteFull),
         [Arena(1)],
-        |db| [db.typed_arena().unwrap()]
+        |db| [db.nodes()]
     );
 }
 
@@ -349,7 +344,7 @@ fn g02_g04_tree_reads_only_the_selected_side() {
             [1, 11, 2, 3, 22, 0, 4, 33, 1, 0],
             expected,
             [Arena(0), Scalar(index), Scalar(side)],
-            |db| [db.typed_arena().unwrap(), index, side]
+            |db| [db.nodes(), index, side]
         );
         assert_eq!(
             trace.attempts[0]
@@ -381,15 +376,13 @@ fn g03_g04_retry_follows_a_new_root_and_discards_the_first_write() {
             &d,
             &case,
             |policy| {
-                let db = nodes::Stm::<Mock, _>::with_typed_arena_initial::<32, nodes::ListNode>(
-                    1,
-                    case.initial,
-                )
-                .unwrap();
-                let call = nodes::pop_front::bind(&db, db.typed_arena().unwrap()).unwrap();
+                let db =
+                    nodes::Image::<Mock, _>::from_arena::<32, nodes::ListNode>(1, case.initial)
+                        .unwrap();
+                let call = nodes::pop_front::bind(&db, db.nodes()).unwrap();
                 (
                     call.run(&mut nodes::Context::<_, 3, 2>::new(), policy),
-                    db.into_values(),
+                    db.image(),
                 )
             },
             &mut usage,
@@ -437,7 +430,7 @@ fn g02_g04_checked_link_is_forwarded_from_a_pending_write() {
             initial,
             result,
             [Arena(0), Scalar(2), Scalar(0), Scalar(code)],
-            |db| [db.typed_arena().unwrap(), 2, 0, code]
+            |db| [db.nodes(), 2, 0, code]
         );
         let mut expected = initial;
         if result.is_ok() {
@@ -475,7 +468,7 @@ fn g02_g04_checked_link_is_forwarded_from_a_pending_write() {
             initial,
             result,
             [Arena(0), Scalar(2), Scalar(0), Scalar(code)],
-            |db| [db.typed_arena().unwrap(), 2, 0, code]
+            |db| [db.nodes(), 2, 0, code]
         );
     }
     arena_case!(
@@ -485,7 +478,7 @@ fn g02_g04_checked_link_is_forwarded_from_a_pending_write() {
         initial,
         Ok(11),
         [Arena(0), Scalar(2), Scalar(0), Scalar(3)],
-        |db| [db.typed_arena().unwrap(), 2, 0, 3]
+        |db| [db.nodes(), 2, 0, 3]
     );
     arena_case!(
         nodes::edit,
@@ -494,7 +487,7 @@ fn g02_g04_checked_link_is_forwarded_from_a_pending_write() {
         initial,
         Err(Fault::WriteFull),
         [Arena(0), Scalar(2), Scalar(0), Scalar(3)],
-        |db| [db.typed_arena().unwrap(), 2, 0, 3]
+        |db| [db.nodes(), 2, 0, 3]
     );
 }
 
@@ -508,7 +501,7 @@ fn g02_g04_both_source_and_link_can_require_read_entries() {
         initial,
         Ok(11),
         [Arena(0), Scalar(1), Scalar(0), Scalar(0)],
-        |db| [db.typed_arena().unwrap(), 1, 0, 0]
+        |db| [db.nodes(), 1, 0, 0]
     );
     assert_eq!(ok.attempts[0].reads, BTreeMap::from([(3, 2), (1, 11)]));
     assert_eq!(ok.cells, [1, 11, 0, 2, 11, 0, 0, 33, 0, 0]);
@@ -519,7 +512,7 @@ fn g02_g04_both_source_and_link_can_require_read_entries() {
         initial,
         Err(Fault::ReadFull),
         [Arena(0), Scalar(1), Scalar(0), Scalar(0)],
-        |db| [db.typed_arena().unwrap(), 1, 0, 0]
+        |db| [db.nodes(), 1, 0, 0]
     );
     assert_eq!(failed.attempts[0].writes, BTreeMap::from([(0, 1), (2, 0)]));
 }
@@ -534,7 +527,7 @@ fn g02_g04_capacity_after_resolving_either_child_in_a_helper() {
             [1, 11, 2, 3, 22, 0, 4, 33, 1, 0],
             Err(Fault::ReadFull),
             [Arena(0), Scalar(0), Scalar(side)],
-            |db| [db.typed_arena().unwrap(), 0, side]
+            |db| [db.nodes(), 0, side]
         );
         assert_eq!(trace.attempts[0].events[1], Event::Read(link, Ok(2 + side)));
         assert_eq!(
@@ -553,7 +546,7 @@ fn g02_g04_copy_from_a_pending_value() {
         [2, 11, 0, 2, 22, 0, 0, 33, 0, 0],
         Ok(99),
         [Arena(0), Scalar(0), Scalar(0), Scalar(99)],
-        |db| [db.typed_arena().unwrap(), 0, 0, 99]
+        |db| [db.nodes(), 0, 0, 99]
     );
     assert_eq!(trace.attempts[0].reads, BTreeMap::from([(3, 2)]));
     assert_eq!(trace.cells, [1, 99, 0, 2, 99, 0, 0, 33, 0, 0]);

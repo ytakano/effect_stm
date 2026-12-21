@@ -129,7 +129,7 @@ fn whole_projection_and_shared_field_have_distinct_effects_and_hashes() {
 }
 
 #[test]
-fn explicit_u32_is_the_default_layout_in_helpers_and_transactions() {
+fn explicit_u32_is_required_in_helpers_and_transactions() {
     for (kind, body) in [
         ("Arena", "let p=node(a,0);write(a[p],5);read(a[p])"),
         ("Pool", "let p=alloc(a);write(a[p],5);read(a[p])"),
@@ -150,21 +150,21 @@ fn explicit_u32_is_the_default_layout_in_helpers_and_transactions() {
                     .unwrap(),
                     policy,
                 )
-                .unwrap()
-                .transactions
-                .remove(0)
-                .program
             };
-            let old = get("", "");
-            for other in [get(",u32", ""), get("", ",u32"), get(",u32", ",u32")] {
-                assert_eq!(other.arguments(), old.arguments());
-                assert_eq!(other.instructions(), old.instructions());
-                assert_eq!(other.registers(), old.registers());
-                assert_eq!(other.program_hash(), old.program_hash());
-                assert_eq!(other.longest_path(), old.longest_path());
-                assert_eq!(other.expanded_len(), old.expanded_len());
-                assert_eq!(other.effects(), old.effects());
+            for bad in [get("", ""), get(",u32", ""), get("", ",u32")] {
+                assert!(
+                    bad.unwrap_err()
+                        .to_string()
+                        .contains("missing element type")
+                );
             }
+            let explicit = get(",u32", ",u32").unwrap();
+            let expected = if kind == "Arena" {
+                Argument::Arena(2)
+            } else {
+                Argument::Pool(2)
+            };
+            assert_eq!(explicit.transactions[0].program.arguments(), [expected]);
         }
     }
 }
@@ -173,15 +173,18 @@ fn explicit_u32_is_the_default_layout_in_helpers_and_transactions() {
 fn helpers_relocate_regions_and_preserve_source_order() {
     let p = program(&format!(
         "{RECORDS}
-        fn store(a:Arena<1,Reading>,x:Var)->Reading {{
+        fn store(a:Arena<1,Reading>,x:Var<u32>)->Reading {{
             let p=node(a,0);
             write(a[p],Reading{{value:read(x),id:read(a[p].id)}});
             read(a[p])
         }}
-        pub transaction f(x:Var,b:Arena<1,Reading>)->u32{{store(b,x).value}}"
+        pub transaction f(x:Var<u32>,b:Arena<1,Reading>)->u32{{store(b,x).value}}"
     ))
     .unwrap();
-    assert_eq!(p.arguments(), [Argument::Cell, Argument::TypedArena(1, 0)]);
+    assert_eq!(
+        p.arguments(),
+        [Argument::Var(Type::U32), Argument::TypedArena(1, 0)]
+    );
     assert_eq!(p.registers()[3], Type::NodeSlot(1, None));
     assert_eq!(p.instructions()[3], Let(4, Read(0)));
     assert_eq!(
@@ -217,7 +220,7 @@ fn g01_reject_wrong_layout_membership_values_and_untyped_slot_uses() {
     for args in [
         "a:Arena<2,Reading>,b:Arena<2,Twin>",
         "a:Arena<2,Reading>,b:Arena<2,Reading>",
-        "a:Arena<2,Reading>,b:Pool<1>",
+        "a:Arena<2,Reading>,b:Pool<1,u32>",
         "a:Pool<1,u32>,b:Arena<2,Twin>",
     ] {
         assert!(
@@ -233,26 +236,21 @@ fn g01_reject_wrong_layout_membership_values_and_untyped_slot_uses() {
             .is_err()
         );
     }
-    let args = "a:Arena<2,Reading>, b:Arena<2>, t:Twin, x:Reading";
+    let args = "a:Arena<2,Reading>, t:Twin, x:Reading";
     for body in [
         "write(a[p],t);0",
         "write(a[p],0);0",
         "write(a[p].id,x);0",
         "write(a[p].value,p);0",
         "write(a[p].link[0],x);0",
-        "write(a.root,node(b,0));0",
         "read(a[p].other)",
         "read(a[p].id.id)",
         "read(a[p].value.id)",
         "read(a[p].state)",
         "let link=read(a[p].link[1]);0",
         "read(a[p])",
-        "read(a[node(b,0)].id)",
-        "read(b[p])",
         "read(a[0].id)",
-        "check(same_ref(p,null(b)));0",
         "check(same_slot(a[p],a[p]));0",
-        "check(same_slot(a[p].id,b[node(b,0)]));0",
         "let x2=a[p];0",
         "alloc(a)",
         "free(a,p);0",
@@ -263,7 +261,21 @@ fn g01_reject_wrong_layout_membership_values_and_untyped_slot_uses() {
             "{body}"
         );
     }
-    for wrong in ["Arena<1,Reading>", "Arena<2,Twin>", "Arena<2>"] {
+    for body in [
+        "write(a.root,node(b,0));0",
+        "read(a[node(b,0)].id)",
+        "read(b[p])",
+        "check(same_ref(p,null(b)));0",
+        "check(same_slot(a[p].id,b[node(b,0)]));0",
+    ] {
+        let error = tx(
+            "a:Arena<2,Reading>, b:Arena<2,u32>",
+            &format!("let p=node(a,0);{body}"),
+        )
+        .unwrap_err();
+        assert!(!error.to_string().contains("one reserved region"), "{body}");
+    }
+    for wrong in ["Arena<1,Reading>", "Arena<2,Twin>", "Arena<2,u32>"] {
         assert!(program(&format!("{RECORDS} fn h(x:{wrong})->u32{{0}} pub transaction f(a:Arena<2,Reading>)->u32{{h(a)}}")).is_err(),"{wrong}");
     }
 }
@@ -282,7 +294,7 @@ fn limits_count_each_word_in_nested_helpers_and_each_iteration() {
              for i in 0..14 {{write(a[p],x);}}
              0
          }}
-         pub transaction f(a:Arena<1,Full>,x:Full,v:Var)->u32{{ {} h(a,x) }}",
+         pub transaction f(a:Arena<1,Full>,x:Full,v:Var<u32>)->u32{{ {} h(a,x) }}",
             "write(v,0);".repeat(extra)
         ))
     };
@@ -534,8 +546,8 @@ fn g01_pool_locations_and_helpers_require_matching_nominal_types() {
         "p:Pool<2147483648,Reading>",
         "p:Pool<2,Reading>,q:Pool<2,Reading>",
         "p:Pool<2,Reading>,q:Arena<2,Twin>",
-        "p:Pool<2>,q:Pool<2,Twin>",
-        "p:Pool<2,Twin>,q:Pool<2>",
+        "p:Pool<2,u32>,q:Pool<2,Twin>",
+        "p:Pool<2,Twin>,q:Pool<2,u32>",
     ] {
         assert!(tx(args, "0").is_err(), "{args}");
     }
@@ -547,27 +559,38 @@ fn g01_pool_locations_and_helpers_require_matching_nominal_types() {
         "write(p[q],1); 0",
         "write(p[q].value,q); 0",
         "write(p[q].link[0],t); 0",
-        "write(p.tail,node(a,0)); 0",
-        "free(p,null(a)); 0",
         "check(same_slot(p[q].id,p[q].value)); 0",
-        "read(p[node(a,0)].id)",
     ] {
         assert!(
             tx(
-                "p:Pool<2,Reading>,a:Arena<2>,t:Twin",
+                "p:Pool<2,Reading>,t:Twin",
                 &format!("let q=alloc(p);{body}")
             )
             .is_err(),
             "{body}"
         );
     }
-    for shape in ["2,Twin", "2", "1,Reading"] {
+    for body in [
+        "write(p.tail,node(a,0)); 0",
+        "free(p,null(a)); 0",
+        "read(p[node(a,0)].id)",
+    ] {
+        let error = tx(
+            "p:Pool<2,Reading>,a:Arena<2,u32>",
+            &format!("let q=alloc(p);{body}"),
+        )
+        .unwrap_err();
+        assert!(!error.to_string().contains("one reserved region"), "{body}");
+    }
+    for shape in ["2,Twin", "2,u32", "1,Reading"] {
         assert!(
             program(&format!(
                 "{RECORDS} fn h(x:Pool<{shape}>)->u32{{0}}
             pub transaction f(a:Pool<2,Reading>)->u32{{h(a)}}"
             ))
-            .is_err(),
+            .unwrap_err()
+            .to_string()
+            .contains("expected pool of matching shape"),
             "{shape}"
         );
     }
@@ -1014,7 +1037,7 @@ fn helper_reference_arguments_and_results_relocate_through_nested_calls() {
             }
         }
         fn get(p:Pool<4,N>, r:Ref<p>)->Ref<p> { follow(r,p,Mode::Next) }
-        pub transaction move_head(a:Var,b:Arena<1>,pool:Pool<4,N>)->bool {
+        pub transaction move_head(a:Var<u32>,b:Array<1,u32>,pool:Pool<4,N>)->bool {
             let r=get(pool, read(pool.root));
             write(pool.root, r);
             same_ref(r,null(pool))
@@ -1048,7 +1071,15 @@ fn helper_reference_arguments_and_results_relocate_through_nested_calls() {
         }
     )));
     let _ = p.program_hash();
-    assert!(program(&source.replace("get(pool, read(pool.root))", "get(pool, null(b))")).is_err());
+    let wrong_region = source
+        .replace("b:Array<1,u32>", "b:Arena<1,u32>")
+        .replace("get(pool, read(pool.root))", "get(pool, null(b))");
+    assert!(
+        program(&wrong_region)
+            .unwrap_err()
+            .to_string()
+            .contains("reference argument belongs to a different region")
+    );
 }
 
 #[test]
@@ -1056,9 +1087,9 @@ fn references_cannot_cross_regions_or_escape_transactions() {
     for invalid in [
         "pub transaction f(p:Pool<2,Node>,x:Node)->u32 {0}",
         "pub transaction f(p:Pool<2,Node>)->Node {read(p[alloc(p)])}",
-        "pub transaction f(a:Arena<2>, x:Ref<a>)->u32 {0}",
+        "pub transaction f(a:Arena<2,u32>, x:Ref<a>)->u32 {0}",
         "pub transaction f(p:Pool<2,Node>)->Ref<p> {alloc(p)}",
-        "pub transaction f(p:Pool<2,Node>,a:Arena<2>,x:Reading)->u32 {let n=Node{item:x,next:null(a)};0}",
+        "pub transaction f(p:Pool<2,Node>,a:Arena<2,u32>,x:Reading)->u32 {let n=Node{item:x,next:null(a)};0}",
         "pub transaction f(p:Pool<2,Node>,x:Twin)->u32 {let n=Node{item:x,next:null(p)};0}",
         "pub transaction f(p:Pool<2,Node>)->u32 {let r=alloc(p);write(p[r].next,0);0}",
         "pub transaction f(p:Pool<2,Node>)->u32 {let r=alloc(p);read(p[r].next.id)}",
@@ -1068,16 +1099,17 @@ fn references_cannot_cross_regions_or_escape_transactions() {
         "pub transaction f(p:Pool<2,1,Node>)->u32 {0}",
         "pub transaction f(p:SegmentedPool<1,2,1,Node>)->u32 {0}",
         "pub transaction f(a:Arena<2,1>)->u32 {0}",
-        "fn h(a:Arena<2>,b:Arena<2>)->Ref<a> {null(b)} pub transaction f()->u32{0}",
-        "fn h(p:Pool<2>, r:Ref<p>)->u32{0} pub transaction f(a:Pool<2>,b:Pool<2>)->u32{h(a,null(b))}",
-        "fn h(p:Var, r:Ref<p>)->u32{0} pub transaction f()->u32{0}",
+        "fn h(a:Arena<2,u32>,b:Arena<2,u32>)->Ref<a> {null(b)} pub transaction f()->u32{0}",
+        "fn h(p:Pool<2,u32>, r:Ref<p>)->u32{0} pub transaction f(a:Pool<2,u32>,b:Pool<2,u32>)->u32{h(a,null(b))}",
+        "fn h(p:Var<u32>, r:Ref<p>)->u32{0} pub transaction f()->u32{0}",
         "fn h(r:Ref<missing>)->u32{0} pub transaction f()->u32{0}",
         "pub struct Bad { ptr:Ref<Node> } pub transaction f()->u32{0}",
         "pub struct Bad { ptr:Node } pub transaction f()->u32{0}",
         "pub enum Bad { E { ptr:Ref<Node> } } pub transaction f()->u32{0}",
     ] {
+        let error = program(&format!("{RECORDS} {invalid}")).unwrap_err();
         assert!(
-            program(&format!("{RECORDS} {invalid}")).is_err(),
+            !error.to_string().contains("one reserved region"),
             "{invalid}"
         );
     }

@@ -6,7 +6,8 @@ fn run<B: Backend>() {
     for seed in 1..=100 {
         let mut samples = Samples(seed);
         let mut cells = [0; 8];
-        let db = loops::Stm::<Inspect<B>, _>::new(cells);
+        let db =
+            loops::Stm::<Inspect<B>>::with_layout(loops::Layout::fixed::<u32, _>(cells)).unwrap();
         let mut cx = loops::Context::<_, 8, 8>::new();
         for i in 0..1000 {
             let base = match samples.next() % 4 {
@@ -20,7 +21,7 @@ fn run<B: Backend>() {
                 cells = std::array::from_fn(|index| base + index as u32);
                 Ok(8)
             };
-            let report = loops::fill8::bind(&db, db.array(0).unwrap(), base)
+            let report = loops::fill8::bind(&db, db.values().slice(0).unwrap(), base)
                 .unwrap()
                 .run(&mut cx, policy);
             assert_eq!(report, single(fill), "{} seed={seed} index={i}", B::ID);
@@ -32,7 +33,7 @@ fn run<B: Backend>() {
             );
 
             let sum = cells.iter().map(|&n| u64::from(n)).sum::<u64>();
-            let report = loops::sum8::bind(&db, db.array(0).unwrap())
+            let report = loops::sum8::bind(&db, db.values().slice(0).unwrap())
                 .unwrap()
                 .run(&mut cx, policy);
             assert_eq!(
@@ -54,7 +55,7 @@ fn run<B: Backend>() {
                 cells[samples.next() as usize % 8]
             };
             let found = cells.iter().position(|&v| v == key).unwrap_or(8) as u32;
-            let report = loops::find8::bind(&db, db.array(0).unwrap(), key)
+            let report = loops::find8::bind(&db, db.values().slice(0).unwrap(), key)
                 .unwrap()
                 .run(&mut cx, policy);
             assert_eq!(report, single(Ok(found)), "{} seed={seed} index={i}", B::ID);
@@ -83,7 +84,7 @@ fn exits<B: Backend>() {
         let mut samples = Samples(seed);
         for i in 0..1000 {
             let initial = std::array::from_fn::<_, 3, _>(|_| samples.next());
-            let db = loops::Stm::<B, _>::new(initial);
+            let db = loops::Stm::<B>::with_layout(loops::Layout::fixed::<u32, _>(initial)).unwrap();
             let mode = samples.next() % 4;
             let (result, cells) = match mode {
                 0 => (Ok(1), [1, 2, initial[2]]),
@@ -91,7 +92,7 @@ fn exits<B: Backend>() {
                 2 => (Err(Error::WouldBlock), initial),
                 _ => (Ok(3), [1, 2, 3]),
             };
-            let report = loops::stop::bind(&db, db.array(0).unwrap(), mode)
+            let report = loops::stop::bind(&db, db.values().slice(0).unwrap(), mode)
                 .unwrap()
                 .run(&mut cx, policy);
             assert_eq!(report, single(result), "{} seed={seed} index={i}", B::ID);

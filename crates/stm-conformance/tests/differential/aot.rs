@@ -171,15 +171,22 @@ fn run<B: Backend, const R: usize, const W: usize>(
     policy: Policy,
 ) -> (stm::Report<u32>, [u32; super::N]) {
     if let Request::Probe(i, n, j) = case.request {
-        let store = paths::Stm::<B, _>::new(case.initial);
+        let store =
+            paths::Stm::<B>::with_layout(paths::Layout::fixed::<u32, _>(case.initial)).unwrap();
         let mut cx = paths::Context::<B, R, W>::new();
-        let call =
-            paths::probe::bind(&store, store.tvar(i).unwrap(), n, store.tvar(j).unwrap()).unwrap();
+        let call = paths::probe::bind(
+            &store,
+            store.values().at(i).unwrap(),
+            n,
+            store.values().at(j).unwrap(),
+        )
+        .unwrap();
         (call.run(&mut cx, policy), store.into_values())
     } else {
-        let store = bank::Stm::<B, _>::new(case.initial);
+        let store =
+            bank::Stm::<B>::with_layout(bank::Layout::fixed::<u32, _>(case.initial)).unwrap();
         let mut cx = bank::Context::<B, R, W>::new();
-        let slot = |i| store.tvar(i).unwrap();
+        let slot = |i| store.values().at(i).unwrap();
         let report = match case.request {
             Request::Increment(i) => bank::increment::bind(&store, slot(i))
                 .unwrap()

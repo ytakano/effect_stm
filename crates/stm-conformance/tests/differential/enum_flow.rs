@@ -3,12 +3,12 @@ stm::stm_module! {
         pub enum Step { Idle, Active { flag: bool, n: u32 }, Stop }
         pub struct Summary { flag: bool, n: u32 }
 
-        fn put(dst: Var, n: u32) -> u32 {
+        fn put(dst: Var<u32>, n: u32) -> u32 {
             write(dst, n);
             n
         }
 
-        fn advance(dst: Var, step: Step) -> Step {
+        fn advance(dst: Var<u32>, step: Step) -> Step {
             match step {
                 Step::Active { n: old, flag } => {
                     if !flag { return Step::Idle; }
@@ -22,7 +22,7 @@ stm::stm_module! {
             }
         }
 
-        pub transaction iterate(dst: Var, initial: Step) -> Summary {
+        pub transaction iterate(dst: Var<u32>, initial: Step) -> Summary {
             let mut state = initial;
             for i in 0..2 {
                 state = advance(dst, state);

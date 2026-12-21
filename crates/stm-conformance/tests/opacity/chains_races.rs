@@ -1,10 +1,10 @@
 //! Race typed reads with generation changes, both at controlled SPI
 //! boundaries and on the uninstrumented backends.
 use super::*;
-use crate::pool_oracle::{Allocator, Scheme, Strategy, for_managers};
-use stm_workloads::chains::{
-    Context, ListNode, Reading, Stm, TreeNode, cycle, exchange, install, peek, prepend,
+use crate::images::chains::{
+    Context, Image, ListNode, Reading, TreeNode, cycle, exchange, install, peek, prepend,
 };
+use crate::pool_oracle::{Allocator, Scheme, Strategy, for_managers};
 
 pub(crate) const ZERO: Reading = Reading { id: 0, value: 0 };
 pub(crate) const OLD: Reading = Reading { id: 1, value: 10 };
@@ -28,12 +28,12 @@ fn success(value: Reading) -> Report<Reading> {
 fn change_during_read<B: Backend>(exclusive: bool) {
     for_managers!(1, |M| {
         for split in [false, true] {
-            let db = Stm::<Observed<B>, 8>::with_typed_pool::<1, TreeNode, M>(0).unwrap();
+            let db = Image::<Observed<B>, 8>::pool::<1, TreeNode, M>(0).unwrap();
             let policy = Policy::max_attempts(2).unwrap();
             let mut reader = Context::<_, 8, 8>::new();
             let mut writer = Context::<_, 8, 8>::new();
-            let p = || db.pool_for_worker(1).unwrap();
-            let get = || peek::bind(&db, db.pool_for_worker(0).unwrap(), split).unwrap();
+            let p = || db.pool_for_worker(1);
+            let get = || peek::bind(&db, db.pool_for_worker(0), split).unwrap();
             assert_eq!(
                 install::bind(&db, p(), OLD)
                     .unwrap()
@@ -96,7 +96,7 @@ fn change_during_read<B: Backend>(exclusive: bool) {
             for cx in [&mut reader, &mut writer] {
                 assert_eq!(get().run(cx, policy), success(x));
             }
-            assert_eq!(db.into_values(), live(generation, x));
+            assert_eq!(db.image(), live(generation, x));
         }
     });
 }
@@ -128,12 +128,12 @@ fn committed(report: Report<Reading>) -> Option<Reading> {
 
 fn unobserved<B: Backend>() {
     for_managers!(1, |M| {
-        let db = Stm::<B, 8>::with_typed_pool::<1, TreeNode, M>(0).unwrap();
+        let db = Image::<B, 8>::pool::<1, TreeNode, M>(0).unwrap();
         let policy = Policy::max_attempts(ATTEMPTS).unwrap();
         let mut reader = Context::<_, 8, 8>::new();
         let mut writer = Context::<_, 8, 8>::new();
-        let p = || db.pool_for_worker(1).unwrap();
-        let get = |split| peek::bind(&db, db.pool_for_worker(0).unwrap(), split).unwrap();
+        let p = || db.pool_for_worker(1);
+        let get = |split| peek::bind(&db, db.pool_for_worker(0), split).unwrap();
         assert_eq!(
             install::bind(&db, p(), OLD)
                 .unwrap()
@@ -176,7 +176,7 @@ fn unobserved<B: Backend>() {
         for split in [false, true] {
             assert_eq!(get(split).run(&mut reader, policy), success(last));
         }
-        assert_eq!(db.into_values(), live(generation, last));
+        assert_eq!(db.image(), live(generation, last));
     });
 }
 
@@ -238,11 +238,11 @@ impl Stack {
 
 fn last_free<B: Backend>() {
     for_managers!(4, |M| {
-        let db = Stm::<B, 22>::with_typed_pool::<4, ListNode, M>(0).unwrap();
+        let db = Image::<B, 22>::pool::<4, ListNode, M>(0).unwrap();
         let policy = Policy::max_attempts(ATTEMPTS).unwrap();
         let put = |worker, id| {
             let x = Reading { id, value: 10 * id };
-            prepend::bind(&db, db.pool_for_worker(worker).unwrap(), x)
+            prepend::bind(&db, db.pool_for_worker(worker), x)
                 .unwrap()
                 .run(&mut Context::<_, 22, 22>::new(), policy)
         };
@@ -275,7 +275,7 @@ fn last_free<B: Backend>() {
             }
         }
         assert_eq!(winners, 1);
-        let cells = db.into_values();
+        let cells = db.image();
         assert_eq!(cells, model.cells());
         model.audit(&cells);
     });

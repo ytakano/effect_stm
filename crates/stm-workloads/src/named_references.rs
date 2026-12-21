@@ -3,6 +3,12 @@ stm::stm_module! {
         pub struct Reading { id: u32, value: u64 }
         pub struct Node { next: Ref<Node>, item: Reading, prev: Ref<Node> }
 
+        pub layout Pair { nodes: Arena<2, Node> }
+        pub layout List { nodes: Pool<2, Node, FreeList> }
+        pub layout ListWorkers { nodes: Pool<2, Node, WorkerFreeList> }
+        pub layout ListBitmap { nodes: Pool<2, Node, Bitmap> }
+        pub layout ListHierarchy { nodes: Pool<2, Node, HierarchicalBitmap> }
+
         fn successor(p: Pool<2, Node>, r: Ref<p>) -> Ref<p> {
             read(p[r].next)
         }

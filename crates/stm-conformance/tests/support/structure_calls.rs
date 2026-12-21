@@ -2,10 +2,10 @@
 //! sequential and concurrent tests use the same eight public entry points.
 macro_rules! run_chain {
     ($db:expr, $worker:expr, $op:expr, $context:expr, $policy:expr) => {{
-        use stm_workloads::structures::*;
+        use crate::images::structures::*;
         use $crate::structure_oracle::Op::*;
         let db = &$db;
-        let p = db.pool_for_worker($worker).unwrap();
+        let p = db.pool_for_worker($worker);
         match $op {
             Push(x) => push::bind(db, p, x).unwrap().run(&mut $context, $policy),
             Pop => pop::bind(db, p).unwrap().run(&mut $context, $policy),
@@ -20,10 +20,10 @@ macro_rules! run_chain {
 
 macro_rules! run_tree {
     ($db:expr, $worker:expr, $op:expr, $context:expr, $policy:expr) => {{
-        use stm_workloads::structures::*;
+        use crate::images::structures::*;
         use $crate::structure_oracle::Op::*;
         let db = &$db;
-        let p = db.pool_for_worker($worker).unwrap();
+        let p = db.pool_for_worker($worker);
         match $op {
             Insert(x) => insert::bind(db, p, x).unwrap().run(&mut $context, $policy),
             Remove(x) => remove::bind(db, p, x).unwrap().run(&mut $context, $policy),

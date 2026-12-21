@@ -1,6 +1,6 @@
 use super::*;
+use crate::images::states::{self, Context, Image, Node, State, State::Idle};
 use crate::state_values::{INVALID, VALUES, WIDE, input, output};
-use stm_workloads::states::{self, Context, Node, State, State::Idle, Stm};
 
 fn arena<const R: usize, const W: usize>(
     initial: [u32; 11],
@@ -23,12 +23,12 @@ fn arena<const R: usize, const W: usize>(
         initial,
         |policy| {
             let db = from_snapshot(initial, || {
-                Stm::<Fixture<Mock>, _>::with_typed_arena::<2, State>(0).unwrap()
+                Image::<Fixture<Mock>, _>::blank::<2, State>(0).unwrap()
             });
-            let r = states::arena::bind(&db, db.typed_arena().unwrap(), x, change.is_some(), stop)
+            let r = states::arena::bind(&db, db.nodes(), x, change.is_some(), stop)
                 .unwrap()
                 .run(&mut Context::<_, R, W>::new(), policy);
-            (mapped(r, output), db.into_values())
+            (mapped(r, output), db.image())
         },
         expected.map(output),
     )
@@ -47,9 +47,9 @@ fn full_width_writes_clear_padding_and_match_reads_its_own_writes() {
         image[6..].copy_from_slice(&words);
         assert_eq!(trace.cells, image);
         assert_eq!(
-            Stm::<Mock, 11>::with_typed_arena_initial::<2, State>(0, image)
+            Image::<Mock, 11>::from_arena::<2, State>(0, image)
                 .unwrap()
-                .into_values(),
+                .image(),
             image
         );
         arena::<5, 0>(image, None, false, Ok(x));
@@ -64,7 +64,7 @@ fn malformed_enum_is_rejected_after_all_words_have_been_read() {
         let mut bad = [0; 11];
         bad[6..].copy_from_slice(&words);
         assert_eq!(
-            Stm::<Mock, 11>::with_typed_arena_initial::<2, State>(0, bad).err(),
+            Image::<Mock, 11>::from_arena::<2, State>(0, bad).err(),
             Some(stm::Error::OutOfBounds)
         );
         arena::<4, 0>(bad, None, false, Err(Fault::ReadFull));
@@ -73,7 +73,7 @@ fn malformed_enum_is_rejected_after_all_words_have_been_read() {
         let mut nested = [0; 13];
         nested[7..12].copy_from_slice(&words);
         assert_eq!(
-            Stm::<Mock, 13>::with_typed_arena_initial::<2, Node>(0, nested).err(),
+            Image::<Mock, 13>::from_arena::<2, Node>(0, nested).err(),
             Some(stm::Error::OutOfBounds)
         );
     }
@@ -91,11 +91,11 @@ fn projected_and_whole_node_access_preserve_the_following_reference() {
             d,
             image,
             |policy| {
-                let db = Stm::<Mock, 13>::with_typed_arena_initial::<2, Node>(0, image).unwrap();
-                let r = states::linked::bind(&db, db.typed_arena().unwrap(), x, whole)
+                let db = Image::<Mock, 13>::from_arena::<2, Node>(0, image).unwrap();
+                let r = states::linked::bind(&db, db.nodes(), x, whole)
                     .unwrap()
                     .run(&mut Context::<_, 6, 6>::new(), policy);
-                (mapped(r, output), db.into_values())
+                (mapped(r, output), db.image())
             },
             Ok(output(x)),
         );
@@ -116,11 +116,11 @@ fn fixed_pool_clears_reused_nodes_and_rejects_stale_writes() {
                 let d = pool_definition!(states::$tx, M, vec![Input::Pool { base: 0, worker: 0 }, $($arg),*]);
                 exercise::<9, 9, _, _>(d, initial, |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, _>::with_typed_pool::<1, State, M>(0).unwrap()
+                        Image::<Fixture<Mock>, _>::pool::<1, State, M>(0).unwrap()
                     });
-                    let r = states::$tx::bind(&db, db.pool_for_worker(0).unwrap() $(, $x)*)
+                    let r = states::$tx::bind(&db, db.pool_for_worker(0) $(, $x)*)
                         .unwrap().run(&mut Context::<_, 9, 9>::new(), policy);
-                    (mapped(r, output), db.into_values())
+                    (mapped(r, output), db.image())
                 }, $expected)
             }};
         }

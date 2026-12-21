@@ -25,12 +25,12 @@ use stm::{
     segmented::SegmentedPolicy,
 };
 use stm_backends::model::{Dcotl, Dctl, Global, Multiverse, Norec, Step, Tl2, TwoPlsf};
-use stm_host::{GrowthError, PoolStore, SizedManager, Spare, TrimOutcome};
+use stm_host::{GrowthError, SizedManager, Spare, TrimOutcome, spi::PoolStore};
 use stm_spi::{Attempt, SegmentedBackend, SegmentedStore};
 
 // A capacity above 32 gives the hierarchical bitmap a real parent even
 // with only two published nodes. Every policy writes surviving metadata.
-stm::stm_module! {
+stm_fixtures::stm_module! {
     #[worker_lists(2)]
     pub mod stack {
         pub struct Node { value: u32, next: Ref<Node> }
@@ -174,13 +174,13 @@ macro_rules! driver {
                 action: Action,
                 policy: Policy,
             ) -> SegmentedReport<u32> {
-                let p = db.pool();
+                let p = stack::fixture::pool(db);
                 match action {
-                    Push(x) => stack::push::bind(db, p, x).unwrap().run(cx, policy),
-                    Pop(abort) => stack::pop::bind(db, p, abort).unwrap().run(cx, policy),
-                    Two => stack::two::bind(db, p).unwrap().run(cx, policy),
-                    Peek => stack::peek::bind(db, p).unwrap().run(cx, policy),
-                    Bump => stack::bump::bind(db, p).unwrap().run(cx, policy),
+                    Push(x) => stack::fixture::push(db, p, x).unwrap().run(cx, policy),
+                    Pop(abort) => stack::fixture::pop(db, p, abort).unwrap().run(cx, policy),
+                    Two => stack::fixture::two(db, p).unwrap().run(cx, policy),
+                    Peek => stack::fixture::peek(db, p).unwrap().run(cx, policy),
+                    Bump => stack::fixture::bump(db, p).unwrap().run(cx, policy),
                     _ => unreachable!(),
                 }
             }

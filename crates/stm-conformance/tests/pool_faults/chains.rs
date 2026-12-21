@@ -1,7 +1,9 @@
 //! Typed pool failures on each real backend and free-space policy.
 use super::*;
+use crate::images::chains::{
+    Context, Image, Reading, cycle, exchange, install, peek, pop, prepend,
+};
 use crate::pool_oracle::{Allocator, Scheme};
-use stm_workloads::chains::{Context, Reading, Stm, cycle, exchange, install, peek, pop, prepend};
 
 const OLD: Reading = Reading { id: 1, value: 10 };
 const NEW: Reading = Reading { id: 2, value: 20 };
@@ -15,13 +17,13 @@ pub(super) fn store<
     B: Backend,
     M: stm::PoolPolicy,
     const L: u32,
-    T: stm_workloads::chains::NodeValue,
+    T: crate::images::chains::NodeValue,
     const N: usize,
 >(
     cells: [u32; N],
-) -> Stm<Observed<B>, N, stm::TypedPool<L, T, M>> {
+) -> Image<Observed<B>, N, stm::spi::TypedPool<L, T, M>> {
     from_snapshot(cells, || {
-        Stm::<Observed<B>, N>::with_typed_pool::<L, T, M>(0).unwrap()
+        Image::<Observed<B>, N>::pool::<L, T, M>(0).unwrap()
     })
 }
 
@@ -40,7 +42,7 @@ macro_rules! cut {
      $after:expr, $result:expr, $recover:ident($($input:expr),*), $value:expr) => {{
         interrupt($before, $after, $result, $tx::Bounds::<$m>::K, &|policy| {
             let db = store::<$b, $m, $l, _, _>($before);
-            let pool = || db.pool_for_worker(0).unwrap();
+            let pool = || db.pool_for_worker(0);
             let mut cx = Context::<_, 16, 8>::new();
             assert_eq!(Inspect::<$b>::snapshot(), $before);
             let report = $tx::bind(&db, pool(), $($arg),*).unwrap().run(&mut cx, policy);
@@ -50,7 +52,7 @@ macro_rules! cut {
                 let call = $recover::bind(&db, pool(), $($input),*).unwrap();
                 assert_eq!(call.run(&mut cx, Policy::max_attempts(1).unwrap()), once(Ok($value)));
             }
-            Trial { report, writes, cells, recovered: db.into_values() }
+            Trial { report, writes, cells, recovered: db.image() }
         })
     }};
 }
@@ -129,7 +131,7 @@ fn capacity<B: Backend>() {
     let policy = Policy::max_attempts(3).unwrap();
     for_managers!(1, |M| {
         let db = store::<B, M, 1, _, _>(LIVE);
-        let pool = || db.pool_for_worker(0).unwrap();
+        let pool = || db.pool_for_worker(0);
         let swap = |mode| exchange::bind(&db, pool(), NEW, mode).unwrap();
         let mut one = Context::<_, 4, 1>::new();
         after_write::arm(None);
@@ -160,7 +162,7 @@ fn capacity<B: Backend>() {
         assert_eq!(renew(0).run(&mut six, policy), once(Err(Error::WriteFull)));
         assert_eq!(Inspect::<B>::snapshot(), replaced);
         assert_eq!(renew(7).run(&mut six, policy), once(Ok(NEW)));
-        assert_eq!(db.into_values(), [0, 0, 2, 2, 20, 0, 0, 1]);
+        assert_eq!(db.image(), [0, 0, 2, 2, 20, 0, 0, 1]);
     });
 
     for_managers!(4, |M| {
@@ -171,8 +173,8 @@ fn capacity<B: Backend>() {
         model.links[1][0] = model.code(0);
         let two = model.payload_cells::<22, 2>(0, model.code(1), 0, &values);
         let db = store::<B, M, 4, _, _>(two);
-        let push = || prepend::bind(&db, db.pool_for_worker(2).unwrap(), OLD).unwrap();
-        let take = || pop::bind(&db, db.pool_for_worker(0).unwrap()).unwrap();
+        let push = || prepend::bind(&db, db.pool_for_worker(2), OLD).unwrap();
+        let take = || pop::bind(&db, db.pool_for_worker(0)).unwrap();
         // Pop needs a seventh read to return the head to its manager.
         let mut short = Context::<_, 6, 8>::new();
         assert_eq!(take().run(&mut short, policy), once(Err(Error::ReadFull)));
@@ -190,7 +192,7 @@ fn capacity<B: Backend>() {
         assert_eq!(take().run(&mut four, policy), once(Ok(OLD)));
         model.release(2);
         assert_eq!(
-            db.into_values(),
+            db.image(),
             model.payload_cells(0, model.code(1), 0, &values)
         );
     });
@@ -210,7 +212,7 @@ fn generations<B: Backend>() {
         penultimate[2] = u32::MAX - 3;
         let db = store::<B, M, 1, _, _>(penultimate);
         let mut cx = Context::<_, 16, 8>::new();
-        let pool = || db.pool_for_worker(0).unwrap();
+        let pool = || db.pool_for_worker(0);
         let put = || install::bind(&db, pool(), NEW).unwrap();
         let renew = |mode| cycle::bind(&db, pool(), mode).unwrap();
 
@@ -231,11 +233,11 @@ fn generations<B: Backend>() {
         // No successful request remains on this exhausted empty pool.
         let read = peek::bind(&db, pool(), false).unwrap();
         assert_eq!(read.run(&mut cx, policy), once(Err(Error::WouldBlock)));
-        assert_eq!(db.into_values(), retired);
+        assert_eq!(db.image(), retired);
         let fresh = store::<B, M, 1, _, _>(FREE);
-        let put = install::bind(&fresh, fresh.pool_for_worker(0).unwrap(), NEW).unwrap();
+        let put = install::bind(&fresh, fresh.pool_for_worker(0), NEW).unwrap();
         assert_eq!(put.run(&mut cx, policy), once(Ok(ZERO)));
-        assert_eq!(fresh.into_values(), [5, 0, 5, 2, 20, 0, 0, 0]);
+        assert_eq!(fresh.image(), [5, 0, 5, 2, 20, 0, 0, 0]);
     });
 
     for_managers!(4, |M| {
@@ -249,7 +251,7 @@ fn generations<B: Backend>() {
         model.audit_payload::<2>(&before, 0);
         let db = store::<B, M, 4, _, _>(before);
         let mut cx = Context::<_, 16, 8>::new();
-        let put = prepend::bind(&db, db.pool_for_worker(0).unwrap(), NEW).unwrap();
+        let put = prepend::bind(&db, db.pool_for_worker(0), NEW).unwrap();
         assert_eq!(Inspect::<B>::snapshot(), before);
         after_write::arm(None);
         assert_eq!(
@@ -263,12 +265,12 @@ fn generations<B: Backend>() {
         };
         assert_eq!(after_write::observed(), [head]);
         assert_eq!(Inspect::<B>::snapshot(), before);
-        let take = pop::bind(&db, db.pool_for_worker(1).unwrap()).unwrap();
+        let take = pop::bind(&db, db.pool_for_worker(1)).unwrap();
         assert_eq!(take.run(&mut cx, policy), once(Ok(OLD)));
         model.release(0);
         let mut after = model.payload_cells(0, 0, 0, &values);
         after[6] = before[6];
-        let actual = db.into_values();
+        let actual = db.image();
         assert_eq!(actual, after);
         model.audit_payload::<2>(&actual, 0);
     });
@@ -290,14 +292,14 @@ fn malformed<B: Backend>() {
             let mut bad = FREE;
             bad[0] = root;
             let db = store::<B, M, 1, _, _>(bad);
-            let pool = || db.pool_for_worker(0).unwrap();
+            let pool = || db.pool_for_worker(0);
             let edit = exchange::bind(&db, pool(), NEW, 0).unwrap();
             assert_eq!(edit.run(&mut cx, policy), once(Err(Error::InvalidRef)));
             assert_eq!(Inspect::<B>::snapshot(), bad);
             // install replaces the bad root without traversing it.
             let put = install::bind(&db, pool(), NEW).unwrap();
             assert_eq!(put.run(&mut cx, policy), once(Ok(ZERO)));
-            assert_eq!(db.into_values(), [5, 0, 5, 2, 20, 0, 0, 0]);
+            assert_eq!(db.image(), [5, 0, 5, 2, 20, 0, 0, 0]);
         }
 
         // A manager advertising a live node or an invalid number must
@@ -306,13 +308,13 @@ fn malformed<B: Backend>() {
             let mut bad = LIVE;
             bad[7] = word;
             let db = store::<B, M, 1, _, _>(bad);
-            let pool = || db.pool_for_worker(0).unwrap();
+            let pool = || db.pool_for_worker(0);
             let put = install::bind(&db, pool(), NEW).unwrap();
             assert_eq!(put.run(&mut cx, policy), once(Err(Error::InvalidRef)));
             assert_eq!(Inspect::<B>::snapshot(), bad);
             let read = peek::bind(&db, pool(), true).unwrap();
             assert_eq!(read.run(&mut cx, policy), once(Ok(OLD)));
-            assert_eq!(db.into_values(), bad);
+            assert_eq!(db.image(), bad);
         }
     });
 
@@ -328,7 +330,7 @@ fn malformed<B: Backend>() {
             let mut values = [[1, 10], [0, 0], [0, 0], [0, 0]];
             let bad = model.payload_cells::<22, 2>(0, model.code(0), 0, &values);
             let db = store::<B, M, 4, _, _>(bad);
-            let pool = || db.pool_for_worker(0).unwrap();
+            let pool = || db.pool_for_worker(0);
             let take = pop::bind(&db, pool()).unwrap();
             assert_eq!(take.run(&mut cx, policy), once(Err(Error::InvalidRef)));
             assert_eq!(Inspect::<B>::snapshot(), bad);
@@ -337,7 +339,7 @@ fn malformed<B: Backend>() {
             pushed.links[0][0] = link;
             values[1] = [NEW.id, NEW.value];
             assert_eq!(
-                db.into_values(),
+                db.image(),
                 pushed.payload_cells(0, pushed.code(1), 0, &values)
             );
         }

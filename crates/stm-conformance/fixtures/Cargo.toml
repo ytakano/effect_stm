@@ -1,0 +1,19 @@
+[package]
+name = "stm-fixtures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+stm-compiler.workspace = true
+stm-ir.workspace = true
+proc-macro2 = "1"
+quote = "1"
+syn = "2"
+
+[lints]
+workspace = true

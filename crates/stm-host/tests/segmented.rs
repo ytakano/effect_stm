@@ -5,7 +5,10 @@ use stm_backends::{
     MultiverseWithCounters, Norec, NorecWithCounters, Tl2, Tl2WithCounters, TwoPlsf,
     TwoPlsfWithCounters,
 };
-use stm_host::{BindError, InitError, Store};
+use stm_host::{
+    InitError,
+    spi::{BindError, Store},
+};
 use stm_spi::{
     Attempt, Backend, BeginError, ConflictReason, Fault, SegmentedBackend, SegmentedStore,
 };
@@ -374,7 +377,7 @@ fn writeback_never_reenters_the_table_and_unlocks_before_releasing_it() {
 #[test]
 fn policy_storage_and_exact_segment_budgets() {
     use stm::{Bitmap, FreeList, HierarchicalBitmap, Indexed, Policy, WorkerFreeList};
-    use stm_host::{ManagementBounds, PoolStore, SizedManager, Spare, TrimOutcome};
+    use stm_host::{ManagementBounds, SizedManager, Spare, TrimOutcome, spi::PoolStore};
 
     // Use the public manager without unit-test probes or an assumed ABI.
     macro_rules! measure {

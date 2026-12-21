@@ -1,5 +1,15 @@
 # 区画を所有するホスト側ストア
 
+アプリでは [DSL で型付きレイアウトを宣言](#区画版の-dsl)し、`stm_host::segmented(layout)` を
+生成された `Stm::<B>::with_layout` に渡す。通常の `run` は区画を増やさない。
+[自動拡張](#空き不足からの拡張と再投入)には `run_with_growth`、手動の追加や回収には `db.management()` を使う。
+
+## ホスト実装とバックエンド試験用の SPI
+
+`stm_host::spi` の `Store` と `PoolStore` はストアの内部実装に使う。
+生成したストアや管理用の借用から SPI の所有者やセル位置は取得できない。
+`LayoutOwner<N>` は所有者ごとの固定部の長さと初期化実装を対応付ける。生成した構築処理はヘッダの位置も照合する。
+独自の所有者を実装するときは固定部の初期値を維持し、ヘッダの位置を構築時から変更しない。
 `Store<B, N, S>` は固定部を N セル、区画表を最大 S 件持つ。
 `try_new([10], 2, &[&[20, 30], &[40, 50]])` で固定部1セル、各2セルの区画を2件初期化する。
 S が3なら未公開の3件目には表の記述子だけを予約する。ノードやセル別の管理語は確保しない。
@@ -138,14 +148,15 @@ cargo +stable test --locked -p stm-conformance --test backend
 下の例は `free-list` を使い、初期区画が1個、最大2個、各区画に1ノード、各ノードに次の要素を参照する next フィールドを持つ。
 
 ```rust
-use stm::{Policy, PoolOwner, SegmentedError, stm_module};
+use stm::{Policy, SegmentedError, stm_module};
 use stm_backends::Tl2;
-use stm_host::PoolStore;
+use stm_host::segmented;
 
 stm_module! {
     pub mod items {
         pub struct Item { active: bool, key: u64 }
         pub struct Node { item: Item, next: Ref<Node> }
+        pub layout Growing { nodes: SegmentedPool<2, 1, Node, FreeList> }
 
         pub transaction push(p: SegmentedPool<2,1,Node>, x: Item) -> u32 {
             let q = alloc(p);
@@ -157,25 +168,33 @@ stm_module! {
     }
 }
 
-let db = PoolStore::<Tl2,14,2,1,items::Node>::try_new([0;14],1,4096).unwrap();
+let layout = items::Growing::new().initial_segments(1).byte_budget(4096);
+let db = items::Stm::<Tl2>::with_layout(segmented(layout)).unwrap();
 let mut cx = items::Context::<Tl2,16,16>::new();
 let policy = Policy::max_attempts(3).unwrap();
 let item = items::Item { active: true, key: 42 };
-let push = || items::push::bind(&db,db.pool(),item).unwrap();
+let push = || items::push::bind(&db,db.nodes(),item).unwrap();
 assert_eq!(push().run(&mut cx,policy).result, Ok(1));
 let second = push().run(&mut cx,policy);
-assert_eq!(second.result,
-    Err(SegmentedError::PoolExhausted { owner: db.owner_id(), required: 1 }));
+assert!(matches!(second.result,
+    Err(SegmentedError::PoolExhausted { required: 1, .. })));
 ```
 
-`PoolStore<B,N,S,L,T,M>` の T の既定は `u32`、M の既定は `stm::FreeList`。
-Rust 側の取引の型は `stm::SegmentedPool<S,L,M,T>` である。
+レイアウトの `SegmentedPool<S,L,T,M>` は要素型 T と管理方式 M を指定する。
+取引の引数は `SegmentedPool<S,L,T>` で、同じ形状の管理方式を切り替えられる。
+初期公開数とバイト上限の既定値はそれぞれ 0 と `u64::MAX`。
 `S,L > 0`、`S × L < 2³¹`、`T::CELLS > 0` を要求する。
-固定部 N セルの末尾を共通14セルと方式別の追加分に使い、それより前に通常の
-`Var`、`Array`、スカラー `Arena` を割り当てられる。ストアの所有者は移動後も変わらない
+固定部 N セルの末尾を共通14セルと方式別の追加分に使い、それより前に
+`Fixed<L,T>` で宣言した型付き領域を配置する。ストアの所有者は移動後も変わらない
 ID を初期化時に一度発行する。通常ハンドルはストアを借用し、`bind` は所有者の一致と配置を確認する。
 `run` は再試行ループの直前に所有者 ID を1回取得する。
-アプリから低水準 SPI を使って管理セルやノードへ直接書き込んではならない。
+通常のハンドルでは管理セルやノードの一部分を指定できない。
+
+固定長領域を併設したレイアウトでは、全利用者が停止した後に `db.into_values()` で
+ストアを消費できる。たとえば `Growing` に `marker: Fixed<1, u64>` も宣言した場合の戻り値は
+`Result<GrowingValues, GrowthError>` で、`marker: [u64; 1]` を回収できる。
+所有者の管理ヘッダ、世代履歴、ノード、区画設定は含まない。プールだけのレイアウトでは
+この回収メソッドは生成しない。
 
 | ヘッダ内の位置 | 内容 |
 |---|---|
@@ -237,7 +256,7 @@ N は管理ヘッダ込み、C は参照フィールドを含むノードのセ�
 | `HierarchicalBitmap`、`hierarchical-bitmap` | 0 | Σ⌈L/Td⌉ | 子の語が非ゼロのとき親ビットを1に保ち、最上位から降りる |
 
 分割数は 1 ≤ J ≤ S×L。DSL で `#[worker_lists(J)]` を省略すると min(4,S×L)。
-論理ワーカー番号は `pool_for_worker(usize)` に渡す。`pool()` は0を選ぶ。
+論理ワーカー番号は `pool_for_worker(usize)` に渡す。領域名から生成したアクセサ（例 `nodes()`）は0を選ぶ。
 リスト0の先頭は共通ヘッダの位置2、リスト1以降は位置14から順に置く。
 FreeList と WorkerFreeList は、ノードが空きの間だけ状態から C セル先の最終語に次の空き番号を置く。
 確保時に全 C セルをゼロに戻す。他の3方式では位置2は常に0で、空き管理にノード内の領域を使わない。
@@ -248,28 +267,45 @@ FreeList と WorkerFreeList は、ノードが空きの間だけ状態から C �
 未使用領域と未公開のビットは0で保つ。例えば L=17 の第2区画の公開では、
 第1区画の葉0に上位15ビット、第2区画の葉1に下位2ビットを足す。
 
+構築前は `stm_host::requirements::<B, _>(&layout)` で共有予算と管理ログ上限を調べられる。
+この呼出しは所有者を生成せず、ヒープ割り当ても行わない。構築後は `db.management()` でも同じ値を取得できる。
 `budget_for(K)` は初期公開数 K の共有予算を返す。既に回収した区画を含む場合は
 [世代履歴と共有予算](#世代履歴と共有予算)の `budget_for_state` を使う。`growth_bounds()` は拡張に伴う全管理要求の
 読取・書込ログと命令予算の安全側の上限を返す。形状不正、表現できない容量や命令数は `None`。
 たとえばワーカー別のリストを4本使い、最大3区画まで追加できる初期0区画の構成は次のとおり。
 
 ```rust
-use stm::{Policy, PoolOwner, WorkerFreeList};
+use stm::{Policy, stm_module};
 use stm_backends::Tl2;
-use stm_host::{ManagementBounds, PoolStore, SizedManager};
+use stm_host::{SizedManager, segmented};
 
-type Db = PoolStore<Tl2, 17, 3, 2, u32, WorkerFreeList<4>>;
-const NEED: ManagementBounds = Db::growth_bounds().unwrap();
-type Management = SizedManager<Tl2, { NEED.reads }, { NEED.writes }>;
+stm_module! {
+    pub mod workers {
+        pub layout Lists { nodes: SegmentedPool<3, 2, u32, WorkerFreeList<4>> }
+        pub transaction take(p: SegmentedPool<3, 2, u32>) -> u32 {
+            let a = alloc(p);
+            read(p[a])
+        }
+    }
+}
 
-let db = Db::try_new([0; 17], 0, Db::budget_for(3).unwrap()).unwrap();
+let layout = workers::Lists::new();
+let costs = stm_host::requirements::<Tl2, _>(&layout);
+let budget = costs.budget_for(3).unwrap();
+let need = costs.growth_bounds().unwrap();
+let db = workers::Stm::<Tl2>::with_layout(segmented(layout.byte_budget(budget))).unwrap();
 let worker_pool = db.pool_for_worker(7);
-let policy = Policy::max_attempts(2).unwrap().with_instruction_budget(NEED.instructions);
+type Management = SizedManager<Tl2, 14, 14>;
+let policy = Policy::max_attempts(2).unwrap().with_instruction_budget(need.instructions);
 let mut manager = Management::new(policy).unwrap();
+let call = workers::take::bind(&db, worker_pool).unwrap();
+let mut cx = workers::Context::<Tl2, 32, 32>::new();
+let growth = stm_host::GrowthPolicy { max_additions: 1, max_resubmissions: 1 };
+let run = stm_host::run_with_growth(call, &mut cx, policy, &mut manager, growth);
+assert_eq!(run.user.result, Ok(0));
 ```
 
-`worker_pool` を対応する取引の `bind` に渡し、空き不足を受けたら次節の手順で
-`&mut manager` を使う。大きな L の `Indexed` では作業領域の配列も大きくなる。
+[自動拡張](#自動拡張)で最初の1区画を追加している。大きな L の `Indexed` では作業領域の配列も大きくなる。
 構成ごとに `size_of::<Management>()` と利用スレッドのスタック上限を確認する。
 
 ### 5方式のバイト数の例
@@ -295,8 +331,51 @@ cargo +stable test --release --locked -p stm-host --test segmented policy_storag
 
 ## 空き不足からの拡張と再投入
 
-通常要求が返した `PoolExhausted` をそのまま同じ所有者へ渡す。空き数やエラーをアプリで合成しない。
-`SegmentedError` は公開された結果型なので、呼出し元がこの規則を守る必要がある。
+### 自動拡張
+
+上の `items` で、1区画目のノードを使い切った後に次の呼出しを試せる。
+`run_with_growth` は束縛済みの呼出しを受け取る。公開されたエラーや報告を引数にしない。
+コンテナの区画版でも同じ関数を使える。
+
+```rust
+use stm_host::{GrowthPolicy, GrowthStatus, Manager, run_with_growth};
+
+let mut manager = Manager::<Tl2>::new(policy).unwrap();
+let growth = GrowthPolicy { max_additions: 1, max_resubmissions: 1 };
+let run = run_with_growth(push(), &mut cx, policy, &mut manager, growth);
+assert!(matches!(run.status, GrowthStatus::Complete));
+assert_eq!(run.user.result, Ok(1));
+assert_eq!((run.additions, run.resubmissions), (1, 1));
+assert_eq!((run.user_counts.attempts, run.management_counts.attempts), (2, 2));
+```
+
+`user` は利用者の最終要求の報告。`Complete` は空き不足以外で利用者要求が終了したことを示す。
+中止や予算切れも含むため `user.result` を必ず確認する。実際の確保が失敗して試行を中止すると、
+次の要求を再投入できる場合に限り同じ所有者で空きを再確認する。空きが戻っていれば追加せず再投入する。
+
+| `GrowthStatus` | 停止理由と保持する権利 |
+|---|---|
+| `ResubmissionLimit` | 再投入枠がないため予約しない |
+| `AdditionLimit` | 空きの再確認でも不足し、追加枠がないため予約しない |
+| `Reserve(error)` | 予約を取得できなかった。別ワーカーの予約、区画数、共有予算などを区別する |
+| `Prepare(cancel)` | 取引外の準備に失敗した。`cancel.cause` と `cancel.result` を確認し、取消し失敗時は `failure.pending` を保持する |
+| `Publish(failure)` | 公開に失敗した。`failure.prepared` で同じ実体の再公開または取消しを行う |
+
+前の例は単独実行の成功経路だけを検査する。運用では未完了の権利を破棄しない。
+公開後の利用者要求が失敗しても公開済み区画は残る。利用者取引内の変更は残らない。
+
+再投入上限 U、追加上限 G、利用者の試行上限 A、管理要求の試行上限 H とすると、
+利用者は最大 A × (1 + U) 試行、予約判定は最大 U 件、追加は最大 min(G, U) 区画。
+予約1件の後に公開か取消しを最大1件実行するため、管理要求は合計で最大 2 × H × U 試行。
+`user_counts` と `management_counts` は各合計を `u128` の `attempts` と `conflicts` に分けて数える。
+通常の `run` で追加の管理ログや再投入のための領域は確保しない。
+[公開 API の試験](../stm-conformance/tests/growth.rs)と
+[管理処理の失敗注入](src/pool/growth/tests/automatic.rs)で確認している。
+
+### 手動の予約と再投入
+
+通常要求が返した `PoolExhausted` をそのまま同じ所有者の
+`db.management().reserve(error, &mut manager)` に渡す。空き数やエラーをアプリで合成しない。
 別ストア、不足以外、必要数0、最大容量を超える必要数を `reserve` に渡すと0試行で終了する。
 従来の `Manager<B>` は `SizedManager<B,12,10>` の別名で、`FreeList` の拡張の全段階に使える。
 末尾の回収には [`TrimManager`](#空の末尾区画の回収) を別に用意する。
@@ -305,55 +384,9 @@ cargo +stable test --release --locked -p stm-host --test segmented policy_storag
 `GrowthError::Stm` で返す。公開前の拒否も `Prepared` を返す。取消しとその再開は
 読取5・書込3を要求し、不足時は取消し専用の権利を返す。いずれも事前拒否は0試行。
 
-次は上の `items` で、2件目の `push` が空き不足で終わった後に使う例である。
-拡張は1区画まで、再投入は1回までとする。各要求は初回の開始を含め3試行まで。
-競合のときだけ同じ入力を使い、取得した資源を解放してから再試行する。
+各要求は初回の開始を含め、競合のときだけ同じ入力で再試行する。
 管理の `GrowthReport` と `CancelReport` も要求ごとに `attempts` と `conflicts` を持つ。
-
-```rust
-use stm_host::{CancelReport, GrowthError, Manager, PublishFailure};
-
-type Items = PoolStore<Tl2, 14, 2, 1, items::Node>;
-
-enum Stop<'a> {
-    Reservation(GrowthError),
-    Allocation(CancelReport<'a, Items>),
-    Publication(PublishFailure<'a, Items>),
-}
-
-fn extend_once<'a>(
-    db: &'a Items,
-    shortage: SegmentedError,
-    manager: &mut Manager<Tl2>,
-) -> Result<(), Stop<'a>> {
-    let request = db.reserve(shortage, manager);
-    if let Some(right) = request.result.map_err(Stop::Reservation)? {
-        let ready = right.prepare(manager).map_err(Stop::Allocation)?;
-        let publication = ready.publish(manager);
-        publication.result.map_err(Stop::Publication)?;
-    }
-    Ok(())
-}
-
-let mut manager = Manager::<Tl2>::new(policy).unwrap();
-let outcome = match second.result {
-    Err(error @ SegmentedError::PoolExhausted { .. }) => {
-        extend_once(&db, error, &mut manager)
-            .map(|()| push().run(&mut cx, policy))
-    }
-    _ => Ok(second),
-};
-match &outcome {
-    Ok(report) => assert_eq!(report.result, Ok(1)),
-    Err(Stop::Reservation(error)) => panic!("{error:?}"),
-    Err(Stop::Allocation(cancel)) => panic!("{cancel:?}"),
-    Err(Stop::Publication(failure)) => panic!("{failure:?}"),
-}
-```
-
-ここで `second` は上の空き不足を確認した呼出しと同じものを使う。最後の検査は
-他の利用者がいない試験用である。実運用では `outcome` を照合し、失敗時も権利を保持する。
-実行試験は [resubmit と初期0区画からの例](../stm-conformance/tests/segmented.rs) を参照。
+[手動の予約と再投入の実行例](../stm-conformance/tests/containers.rs)も参照。
 
 1. `Ok(None)` は既に空きが足りている。先行する解放があれば、他の予約があっても
    再投入できる。不足が続く場合は既存予約、区画数、予算、予約世代の順に検査する。
@@ -396,9 +429,8 @@ match &outcome {
 予約の所有者が停止すると他の利用者は拡張できない。所有者の再開まで権利を保管する。
 権利の破棄では取引を実行せず、予約も自動で戻らない。強制終了からの自動復旧は保証しない。
 管理中の `Stm(Error::VersionExhausted)` や `Poisoned` では更新を停止する。
-全利用者を停止し、保持中の未公開メモリを解放し、借用を解いてから
-`db.into_values()` でストアを消費できる。戻り値は未完了予約の情報も含む確定済み固定部と、
-公開済み区画の論理順の消費イテレータである。破損した表では値を返さずストアを破棄する。
+全利用者を停止し、未完了の権利を退避してから[保守](#区画版の排他保守と再開)を行う。
+破損した表では値を信頼せずストアを破棄する。
 
 ### 管理操作の上限
 
@@ -409,7 +441,7 @@ match &outcome {
 
 | 管理要求 | 最長命令数 | 読取上限 | 書込上限 | 開始・各読書き・コミット直前の注入箇所 |
 |---|---:|---:|---:|---:|
-| 予約 | 22 | 10 | 4 | 16 |
+| 予約 | 23 | 10 | 4 | 16 |
 | 公開 | 32 | 12 | 10 | 24 |
 | 取消し | 15 | 5 | 3 | 10 |
 
@@ -464,22 +496,34 @@ cargo +stable test --release --locked -p stm-conformance --test segmented
 例では最初に完全に空の予備を1区画残し、次に予備も回収する。
 
 ```rust
-use stm::{HierarchicalBitmap, Policy};
+use stm::{Policy, stm_module};
 use stm_backends::Tl2;
-use stm_host::{ManagementBounds, PoolStore, Spare, TrimOutcome};
+use stm_host::{Spare, TrimOutcome, segmented};
 
-type Db = PoolStore<Tl2, 14, 2, 17, u32, HierarchicalBitmap>;
-const NEED: ManagementBounds = Db::trim_bounds(2).unwrap();
-let policy = Policy::max_attempts(1).unwrap().with_instruction_budget(NEED.instructions);
-let mut cx = Db::trim_manager::<{ NEED.reads }, { NEED.writes }>(policy, 2).unwrap();
-let db = Db::try_new([0; 14], 2, Db::budget_for(2).unwrap()).unwrap();
-assert_eq!(db.try_trim(&mut cx, Spare::KeepOne).result,
-           Ok(TrimOutcome::Removed { id: 1, bytes: 288 }));
-assert_eq!(db.try_trim(&mut cx, Spare::KeepOne).result, Ok(TrimOutcome::KeptSpare));
-assert_eq!(db.try_trim(&mut cx, Spare::None).result,
-           Ok(TrimOutcome::Removed { id: 0, bytes: 288 }));
-assert_eq!(db.try_trim(&mut cx, Spare::None).result, Ok(TrimOutcome::Empty));
-let info = db.storage_info().unwrap();
+stm_module! {
+    pub mod heap {
+        pub layout Bits { nodes: SegmentedPool<2, 17, u32, HierarchicalBitmap> }
+        pub transaction take(p: SegmentedPool<2, 17, u32>) -> u32 {
+            let a = alloc(p);
+            read(p[a])
+        }
+    }
+}
+
+let db = heap::Stm::<Tl2>::with_layout(segmented(
+    heap::Bits::new().initial_segments(2).byte_budget(4096)
+)).unwrap();
+let mgmt = db.management();
+let need = mgmt.trim_bounds(2).unwrap();
+let policy = Policy::max_attempts(1).unwrap().with_instruction_budget(need.instructions);
+let mut cx = mgmt.trim_manager::<64, 16>(policy, 2).unwrap();
+assert!(matches!(mgmt.try_trim(&mut cx, Spare::KeepOne).result,
+                 Ok(TrimOutcome::Removed { id: 1, .. })));
+assert_eq!(mgmt.try_trim(&mut cx, Spare::KeepOne).result, Ok(TrimOutcome::KeptSpare));
+assert!(matches!(mgmt.try_trim(&mut cx, Spare::None).result,
+                 Ok(TrimOutcome::Removed { id: 0, .. })));
+assert_eq!(mgmt.try_trim(&mut cx, Spare::None).result, Ok(TrimOutcome::Empty));
+let info = mgmt.storage_info().unwrap();
 assert_eq!((info.published, info.high_water, info.retiring_bytes), (0, 2, 0));
 ```
 
@@ -625,39 +669,11 @@ cargo +stable test --release --locked -p stm-host --lib growth::program::trim
 再失敗でも返された段階の権利を保持する。再保守が必要ならその権利を再び `park` する。
 アプリは再保守や再投入の回数も制限する。
 
-次の例は、退避と合流を終えた後に保守し、返された権利で管理要求を1件実行する。
+[コンテナでの退避と再開](../stm-conformance/tests/containers.rs)では
+`parked_growth_and_values_survive_maintenance` が、退避した実体で取消しと公開の両方を検査する。
 64ビット版を使う場合はアプリで `stm-backends` の `tl2-bounded` と `version64` を指定し、
-下の import を `use stm_backends::Tl2Wide as Tl2;` に変更する。所有者、管理要求、各ワーカーの
-`Context` で型をそろえ、生成前にその型の `budget_for` で共有予算を再計算する。
-呼出し側は `GrowthReport` または `CancelReport` の結果を確認し、失敗時には上表に沿って権利を保持する。
-
-```rust
-use stm::RebaseError;
-use stm_backends::Tl2;
-use stm_host::{CancelReport, GrowthReport, Manager, PoolStore, PublishFailure, Resumed};
-
-type Db = PoolStore<Tl2, 14, 2, 2>;
-
-enum Step<'a> {
-    Publish(GrowthReport<(), PublishFailure<'a, Db>>),
-    Cancel(CancelReport<'a, Db>),
-}
-
-fn resume_once<'a>(
-    db: &'a mut Db,
-    manager: &mut Manager<Tl2>,
-) -> Result<Option<Step<'a>>, RebaseError> {
-    db.rebase()?;
-    Ok(db.resume_growth()?.map(|right| match right {
-        Resumed::Reserved(r) => match r.prepare(manager) {
-            Ok(p) => Step::Publish(p.publish(manager)),
-            Err(report) => Step::Cancel(report),
-        },
-        Resumed::Prepared(p) => Step::Publish(p.publish(manager)),
-        Resumed::Cancel(c) => Step::Cancel(c.resume(manager)),
-    }))
-}
-```
+`use stm_backends::Tl2Wide as Tl2;` に変更する。所有者、管理要求、各ワーカーの
+`Context` で型をそろえ、共有予算も方式ごとに再計算する。
 
 ### 保守費用と確認方法
 

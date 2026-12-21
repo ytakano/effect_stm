@@ -2,8 +2,8 @@
 //! reads in attempts that later fail or are still live at a prefix.
 use super::*;
 use crate::fixture::{Fixture, from_snapshot};
-use stm_workloads::readings::{
-    Context, Node, Reading, Stm, connect, follow, observe, replace, revise,
+use crate::images::readings::{
+    Context, Image, Node, Reading, connect, follow, observe, replace, revise,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -43,7 +43,7 @@ fn encode(x: Reading) -> u32 {
 }
 
 impl Job {
-    fn execute<B: Backend>(self, db: &Stm<B, 7, stm::TypedArena<2, Node>>) -> Report<u32> {
+    fn execute<B: Backend>(self, db: &Image<B, 7, stm::spi::TypedArena<2, Node>>) -> Report<u32> {
         let mut cx = Context::<_, 4, 2>::new();
         let p = Policy::max_attempts(1).unwrap();
         let p = match self {
@@ -52,7 +52,7 @@ impl Job {
             AbortRead => p.with_instruction_budget(observe::K - 1),
             _ => p,
         };
-        let a = db.typed_arena().unwrap();
+        let a = db.nodes();
         let x = Reading { id: 2, value: 20 };
         let report = match self {
             Replace | HalfWrite => replace::bind(db, a, x).unwrap().run(&mut cx, p),
@@ -149,10 +149,10 @@ impl Scenario<7> for Pair {
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 7]) {
         let db = from_snapshot(self.initial(), || {
-            Stm::<Fixture<B>, 7>::with_typed_arena::<2, Node>(0).unwrap()
+            Image::<Fixture<B>, 7>::blank::<2, Node>(0).unwrap()
         });
         let reports = drive(&|id| self.1[id].execute(&db));
-        (reports, db.into_values())
+        (reports, db.image())
     }
     fn valid(self, run: &Run<7>) -> bool {
         serial(self.initial(), run, |order| {

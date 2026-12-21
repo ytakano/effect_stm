@@ -1,8 +1,8 @@
 //! Compare the ordered management accesses against a separately specified
 //! route, including the short paths that leave a parent's bit unchanged.
 use super::*;
+use crate::images::words;
 use stm::{Bitmap, HierarchicalBitmap};
-use stm_workloads::words;
 
 fn route<const N: usize>(trace: &Trace<N>, first: usize, read: &[usize], write: &[usize]) {
     let mut reads = Vec::new();

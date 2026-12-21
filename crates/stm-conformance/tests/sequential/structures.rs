@@ -1,10 +1,10 @@
 //! C09 for the eight structure transactions. Keep each seed's input fixed
 //! across the twelve specializations, independent of any returned value.
 use super::*;
+use crate::images::structures;
 use crate::pool_oracle::{Scheme, Strategy, for_managers};
 use crate::structure_calls::{run_chain, run_tree};
 use crate::structure_oracle::{Kind, Model, Op};
-use stm_workloads::structures;
 
 type Snapshot = (Report<u32>, [Option<u32>; 4]);
 
@@ -76,14 +76,13 @@ fn suite<B: Backend>(kind: Kind) {
         macro_rules! run {
             ($len:literal, $call:ident) => {
                 for_managers!($len, |M| {
-                    let db = structures::Stm::<Inspect<B>, 20>::with_typed_pool::<$len, _, M>(1)
-                        .unwrap();
+                    let db = structures::Image::<Inspect<B>, 20>::pool::<$len, _, M>(1).unwrap();
                     let mut cx = structures::Context::<_, 18, 18>::new();
                     let trace = compare::<B>(kind, M::SCHEME, seed, &requests, |worker, op| {
                         $call!(db, worker, op, cx, policy)
                     });
                     let final_cells = Inspect::<B>::snapshot::<20>();
-                    assert_eq!(db.into_values(), final_cells);
+                    assert_eq!(db.image(), final_cells);
                     if let Some(other) = previous.replace(trace) {
                         for (i, (a, b)) in other.iter().zip(previous.as_ref().unwrap()).enumerate()
                         {

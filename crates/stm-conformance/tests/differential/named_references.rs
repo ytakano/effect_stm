@@ -1,7 +1,7 @@
 use super::*;
 use crate::fixture::{Fixture, from_snapshot};
+use crate::images::named_references::{self, Context, Image, Node, pair, stale};
 use stm::FreeList;
-use stm_workloads::named_references::{self, Context, Node, Stm, pair, stale};
 
 #[test]
 fn embedded_references_survive_whole_node_copies_but_not_reallocation() {
@@ -22,13 +22,13 @@ fn embedded_references_survive_whole_node_copies_but_not_reallocation() {
                 $initial,
                 |policy| {
                     let db = from_snapshot($initial, || {
-                        Stm::<Fixture<Mock>, 15>::with_typed_pool::<2, Node, FreeList>(0).unwrap()
+                        Image::<Fixture<Mock>, 15>::pool::<2, Node, FreeList>(0).unwrap()
                     });
                     let mut cx = Context::<_, 16, 16>::new();
-                    let r = $tx::bind(&db, db.pool_for_worker(0).unwrap())
+                    let r = $tx::bind(&db, db.pool_for_worker(0))
                         .unwrap()
                         .run(&mut cx, policy);
-                    (r, db.into_values())
+                    (r, db.image())
                 },
                 $expected,
             )
@@ -49,12 +49,12 @@ fn named_reference_fields_can_precede_and_follow_a_nested_record() {
         d,
         initial,
         |policy| {
-            let db = Stm::<Mock, 11>::with_typed_arena_initial::<2, Node>(0, initial).unwrap();
+            let db = Image::<Mock, 11>::from_arena::<2, Node>(0, initial).unwrap();
             let mut cx = Context::<_, 10, 10>::new();
-            let r = named_references::swap::bind(&db, db.typed_arena().unwrap())
+            let r = named_references::swap::bind(&db, db.nodes())
                 .unwrap()
                 .run(&mut cx, policy);
-            (mapped(r, Output::U64), db.into_values())
+            (mapped(r, Output::U64), db.image())
         },
         Ok(Output::U64(4294967298)),
     );
@@ -63,7 +63,7 @@ fn named_reference_fields_can_precede_and_follow_a_nested_record() {
         let mut malformed = initial;
         malformed[offset] = 3;
         assert_eq!(
-            Stm::<Mock, 11>::with_typed_arena_initial::<2, Node>(0, malformed).err(),
+            Image::<Mock, 11>::from_arena::<2, Node>(0, malformed).err(),
             Some(stm::Error::OutOfBounds)
         );
     }
@@ -72,10 +72,10 @@ fn named_reference_fields_can_precede_and_follow_a_nested_record() {
 #[test]
 fn live_and_stale_references_on_every_backend() {
     fn check<B: stm::Backend>() {
-        let db = Stm::<B, 15>::with_typed_pool::<2, Node, FreeList>(0).unwrap();
+        let db = Image::<B, 15>::pool::<2, Node, FreeList>(0).unwrap();
         let policy = Policy::max_attempts(2).unwrap();
         let mut cx = Context::<B, 16, 16>::new();
-        let handle = || db.pool_for_worker(0).unwrap();
+        let handle = || db.pool_for_worker(0);
         assert_eq!(
             pair::bind(&db, handle())
                 .unwrap()
@@ -88,10 +88,7 @@ fn live_and_stale_references_on_every_backend() {
             assert_eq!(report.result, Err(stm::Error::InvalidRef));
             assert_eq!((report.attempts, report.conflicts), (1, 0));
         }
-        assert_eq!(
-            db.into_values(),
-            [5, 0, 3, 6, 7, 2, 1, 0, 3, 0, 0, 0, 0, 5, 0]
-        );
+        assert_eq!(db.image(), [5, 0, 3, 6, 7, 2, 1, 0, 3, 0, 0, 0, 0, 5, 0]);
     }
     crate::backends::for_backends!(B => check::<B>());
 }

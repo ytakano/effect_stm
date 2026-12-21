@@ -84,7 +84,7 @@ macro_rules! check {
         baseline(&d,$state,worker,$op);
         let observed=sweep_with::<SegmentedPool<3,2,$m,stack::Node>,MAX,_,_,Flat<MAX>,32,32>(
             d, $state.image(),$state.k,worker,stack::Context::<GlobalLock,32,32>::new(),
-            |db,cx,p| stack::$name::bind(db,db.pool_for_worker(worker) $(,$value)*).unwrap().run(cx,p),
+            |db,cx,p| stack::fixture::$name(db,stack::fixture::pool_for_worker(db,worker) $(,$value)*).unwrap().run(cx,p),
             Output::U32);
         eprintln!("segmented {scheme:?} {} K/R/W={bounds:?} observed={observed:?}",stringify!($name));
     }};
@@ -147,7 +147,7 @@ macro_rules! sweep_word {
         let published = case.initial[4] as usize;
         let max = sweep_with::<Shape, _, _, _, Flat<_>, $r, $w>(
             d, case.initial, published, 0, words::Context::<GlobalLock, $r, $w>::new(),
-            |db, cx, p| words::$tx::bind(db, db.pool()).unwrap().run(cx, p),
+            |db, cx, p| words::fixture::$tx(db, words::fixture::pool(db)).unwrap().run(cx, p),
             Output::U32,
         );
         let bounds = (Bounds::K, Bounds::READ_BOUND as usize, Bounds::WRITE_BOUND as usize);

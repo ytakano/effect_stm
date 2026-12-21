@@ -2,8 +2,8 @@
 use super::*;
 use crate::catalog_calls::{run_list, run_tree};
 use crate::catalog_oracle::{Item, Kind, Kind::*, Model, Op, Op::*};
+use crate::images::chains::{Context, Image};
 use crate::pool_oracle::{Strategy, for_managers};
-use stm_workloads::chains::{Context, Stm};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Race {
@@ -48,14 +48,14 @@ fn exercise<B: Backend>(race: Race, run: impl Fn(Call<'_, B>, Model) -> Vec<Mode
     macro_rules! check {
         ($l:literal, $invoke:ident, $add:ident) => {
             for_managers!($l, |M| {
-                let db = Stm::<B, 22>::with_typed_pool::<$l, _, M>(0).unwrap();
+                let db = Image::<B, 22>::pool::<$l, _, M>(0).unwrap();
                 let call = |id, op, cx: &mut Context<B, 22, 22>| $invoke!(db, id, op, *cx, policy);
                 let mut cx = Context::new();
                 for (id, &item) in items.iter().enumerate() {
                     assert_eq!(call(id, $add(item), &mut cx), first(Ok(1)));
                 }
                 let possible = run(&call, Model::seeded(kind, M::SCHEME, items));
-                let cells = db.into_values();
+                let cells = db.image();
                 let Some(model) = possible.iter().find(|m| m.cells() == cells) else {
                     panic!(
                         "{} {:?} {race:?}: {cells:?} vs {possible:?}",

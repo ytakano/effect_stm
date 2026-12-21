@@ -1,14 +1,19 @@
 //! Reuse one context after every failure on each real store.
 #![forbid(unsafe_code)]
+// Private copies for physical-image and fault-injection checks.
+mod images {
+    use stm_fixtures as stm;
+    include!("../../stm-workloads/src/states.rs");
+}
 
 #[path = "support/backends.rs"]
 mod backends;
 #[path = "support/state_values.rs"]
 mod vectors;
 
-use stm::{Backend, Error, Policy, PoolOwner, SegmentedError};
-use stm_host::PoolStore;
-use stm_workloads::states::{self, Context, State, State::Idle, Stm};
+use crate::images::states::{self, Context, Image, State, State::Idle};
+use stm::{Backend, Error, Policy, SegmentedError};
+use stm_host::spi::PoolStore;
 use vectors::{VALUES, WIDE};
 
 #[derive(Clone, Copy)]
@@ -48,10 +53,10 @@ fn sequence(mut call: impl FnMut(Request, Policy) -> Result<State, Error>) {
 fn fixed<B: Backend>() {
     macro_rules! check {
         ($m:ty) => {{
-            let db = Stm::<B, 9>::with_typed_pool::<1, State, $m>(0).unwrap();
+            let db = Image::<B, 9>::pool::<1, State, $m>(0).unwrap();
             let mut cx = Context::<B, 12, 12>::new();
             sequence(|op, policy| {
-                let p = db.pool_for_worker(0).unwrap();
+                let p = db.pool_for_worker(0);
                 let r = match op {
                     Start => states::start::bind(&db, p, WIDE)
                         .unwrap()
@@ -68,7 +73,7 @@ fn fixed<B: Backend>() {
                 assert_eq!((r.attempts, r.conflicts), (1, 0));
                 r.result
             });
-            assert_eq!(db.into_values(), [5, 0, 5, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(db.image(), [5, 0, 5, 0, 0, 0, 0, 0, 0]);
         }};
     }
     check!(stm::FreeList);
@@ -83,15 +88,15 @@ fn segmented<B: stm_spi::SegmentedBackend>() {
             let db = PoolStore::<B, 14, 1, 1, State, $m>::try_new([0; 14], 1, u64::MAX).unwrap();
             let mut cx = Context::<B, 12, 12>::new();
             sequence(|op, policy| {
-                let p = db.pool();
+                let p = states::fixture::pool(&db);
                 let r = match op {
-                    Start => states::start_segment::bind(&db, p, WIDE)
+                    Start => states::fixture::start_segment(&db, p, WIDE)
                         .unwrap()
                         .run(&mut cx, policy),
-                    Renew(stale) => states::renew_segment::bind(&db, p, stale)
+                    Renew(stale) => states::fixture::renew_segment(&db, p, stale)
                         .unwrap()
                         .run(&mut cx, policy),
-                    Publish(value, stop) => states::publish_segment::bind(
+                    Publish(value, stop) => states::fixture::publish_segment(
                         &db,
                         p,
                         value.unwrap_or(Idle),
@@ -130,14 +135,12 @@ fn enum_nodes_on_every_backend_and_pool_policy() {
 #[test]
 fn arena_reuses_context_after_budget_and_capacity_failures() {
     fn check<B: Backend>() {
-        let db = Stm::<B, 11>::with_typed_arena::<2, State>(0).unwrap();
+        let db = Image::<B, 11>::blank::<2, State>(0).unwrap();
         let mut cx = Context::<B, 5, 5>::new();
         let mut short_writes = Context::<B, 5, 4>::new();
         let mut short_reads = Context::<B, 4, 5>::new();
         let policy = Policy::max_attempts(2).unwrap();
-        let call = |x, change| {
-            states::arena::bind(&db, db.typed_arena().unwrap(), x, change, false).unwrap()
-        };
+        let call = |x, change| states::arena::bind(&db, db.nodes(), x, change, false).unwrap();
         let mut old = Idle;
         for (x, _) in VALUES {
             let set = || call(x, true);
@@ -169,7 +172,7 @@ fn arena_reuses_context_after_budget_and_capacity_failures() {
     backends::for_backends!(B => check::<B>());
 }
 
-stm::stm_module! {
+stm_fixtures::stm_module! {
     pub mod linked {
         pub enum Payload { Wide { count: u64 }, Empty }
         pub struct Node { value: Payload, next: Ref<Node> }
@@ -199,8 +202,8 @@ stm::stm_module! {
 fn whole_read_checks_the_generation_after_the_wide_payload() {
     fn check<B: Backend>() {
         use linked::{Node, Payload::Wide};
-        let db = linked::Stm::<B, 13>::with_typed_pool::<2, Node, stm::FreeList>(0).unwrap();
-        let pool = || db.pool_for_worker(0).unwrap();
+        let db = linked::Image::<B, 13>::pool::<2, Node, stm::FreeList>(0).unwrap();
+        let pool = || db.pool_for_worker(0);
         let mut cx = linked::Context::<B, 13, 13>::new();
         let policy = Policy::max_attempts(2).unwrap();
         assert_eq!(
@@ -223,7 +226,7 @@ fn whole_read_checks_the_generation_after_the_wide_payload() {
                 }
             );
         }
-        assert_eq!(db.into_values(), [5, 0, 3, 0, 3, 2, 6, 3, 0, 0, 0, 0, 0]);
+        assert_eq!(db.image(), [5, 0, 3, 0, 3, 2, 6, 3, 0, 0, 0, 0, 0]);
     }
     backends::for_backends!(B => check::<B>());
 }

@@ -13,6 +13,9 @@ pub mod core {{}}
         pub struct Reading {{ id: u32, value: u32 }}
         pub struct Twin {{ id: u32, value: u32 }}
         pub enum Status {{ Busy }}
+        pub layout Records {{ nodes: Pool<4,Reading,FreeList> }}
+        pub layout Statuses {{ nodes: Pool<4,Status,FreeList> }}
+        pub layout Numbers {{ nodes: Pool<4,u32,FreeList> }}
         pub transaction status(p: Pool<4,Status>) -> Status {{
             read(p[read(p.root)])
         }}
@@ -31,8 +34,8 @@ pub mod core {{}}
     }}
 }}
 fn test<B: ::renamed::Backend>() -> ::core::result::Result<(),::renamed::Error> {{
-    let db = m::Stm::<B,19>::with_typed_pool::<4,m::Reading,::renamed::FreeList>(0)?;
-    let h = db.pool_for_worker(0)?;
+    let db = m::Stm::<B>::with_layout(m::Records::empty())?;
+    let h = db.nodes();
     {body}
     ::core::result::Result::Ok(())
 }}
@@ -40,18 +43,17 @@ fn main() {{}}"#
         )
     };
     let positive = source(
-        r#"type P = ::renamed::TypedPool<4,m::Reading,::renamed::FreeList>;
-    let _: &m::Stm<B,19,P> = &db;
-    let _: &m::TPool<'_,B,19,4,P,m::Reading> = &h;
-    let _: m::TPool<'_,B,19,4,P,m::Reading> = m::Stm::pool_for_worker(&db,0)?;
+        r#"type P = ::renamed::spi::TypedPool<4,m::Reading,::renamed::FreeList>;
+    let _: &m::RecordsStore<B> = &db;
+    let _: &m::TPool<'_,B,15,4,P,m::Reading> = &h;
+    let _: m::TPool<'_,B,15,4,P,m::Reading> = db.pool_for_worker(0);
     let call = m::load::bind(&db,h)?;
     let _: ::renamed::Report<m::Reading> = call.run(
         &mut m::Context::<B,4,0>::new(),::renamed::Policy::max_attempts(1)?);
-    let statuses = m::Stm::<B,11>::with_typed_pool::<4,m::Status,::renamed::FreeList>(0)?;
-    let _ = m::status::bind(&statuses, statuses.pool_for_worker(0)?)?;
-    let old = m::Stm::<B,19>::with_pool::<4,::renamed::FreeList>(0)?;
-    type Legacy = ::renamed::Pool<4,::renamed::FreeList>;
-    let _: m::TPool<'_,B,19,4,Legacy> = m::Stm::pool_for_worker(&old,0)?;"#,
+    let statuses = m::Stm::<B>::with_layout(m::Statuses::empty())?;
+    let _ = m::status::bind(&statuses, statuses.nodes())?;
+    let old = m::Stm::<B>::with_layout(m::Numbers::empty())?;
+    let _ = m::legacy::bind(&old,old.nodes())?;"#,
     );
     package.check_source("typed_pool", &positive, None);
     for (case, ty) in [
@@ -59,25 +61,25 @@ fn main() {{}}"#
         ("unsealed_pool_record", "Fake"),
         ("scalar_pool_record", "::core::primitive::u32"),
     ] {
-        let body =
-            format!("let _ = m::Stm::<B,19>::with_typed_pool::<4,{ty},::renamed::FreeList>(0);");
-        package.check_source(case, &source(&body), Some(("E0277", "NodeValue")));
+        let body = format!("let _: m::TPool<'_,B,15,4,_,{ty}> = h;");
+        package.check_source(case, &source(&body), Some(("E0308", "TPool")));
     }
     for (case, shape) in [
-        ("typed_pool_length", "3,m::Reading,::renamed::FreeList"),
-        ("typed_pool_record", "4,m::Twin,::renamed::FreeList"),
-        ("typed_pool_enum", "4,m::Status,::renamed::FreeList"),
-        ("typed_pool_policy", "4,m::Reading,::renamed::Bitmap"),
-        (
-            "typed_pool_workers",
-            "4,m::Reading,::renamed::WorkerFreeList<4>",
-        ),
+        ("typed_pool_length", "3,Reading,FreeList"),
+        ("typed_pool_record", "4,Twin,FreeList"),
+        ("typed_pool_enum", "4,Status,FreeList"),
+        ("typed_pool_policy", "4,Reading,Bitmap"),
+        ("typed_pool_workers", "4,Reading,WorkerFreeList<4>"),
     ] {
-        let body = format!(
-            "let other = m::Stm::<B,19>::with_typed_pool::<{shape}>(0)?;
-            let _ = m::load::bind(&db,other.pool_for_worker(0)?);"
+        let other = source(
+            "let other = m::Stm::<B>::with_layout(m::Other::empty())?;
+             let _ = m::load::bind(&db,other.nodes());",
+        )
+        .replace(
+            "pub layout Records",
+            &format!("pub layout Other {{ nodes: Pool<{shape}> }} pub layout Records"),
         );
-        package.check_source(case, &source(&body), Some(("E0308", "expected")));
+        package.check_source(case, &other, Some(("E0308", "expected")));
     }
     for (case, body, error) in [
         (
@@ -87,7 +89,7 @@ fn main() {{}}"#
         ),
         (
             "no_record_view",
-            "let old = m::Stm::<B,19>::with_pool::<4,::renamed::FreeList>(0)?; let _ = m::load::bind(&old,old.pool_for_worker(0)?);",
+            "let old = m::Stm::<B>::with_layout(m::Numbers::empty())?; let _ = m::load::bind(&old,old.nodes());",
             ("E0308", "expected"),
         ),
         (
@@ -100,6 +102,12 @@ fn main() {{}}"#
             "let _ = db.with_pool::<4,::renamed::FreeList>(0);",
             ("E0599", "with_pool"),
         ),
+        (
+            "no_pool_image",
+            "let _ = db.into_values();",
+            ("E0599", "into_values"),
+        ),
+        ("no_pool_cells", "let _ = db.values();", ("E0599", "values")),
         ("no_typed_pool_base", "let _ = h.slot;", ("E0616", "slot")),
         (
             "no_typed_pool_worker",
@@ -129,7 +137,7 @@ fn typed_pool_rejects_unchecked_access_and_multiple_reservations() {
         ),
         (
             "pool_scalar",
-            "b:Pool<4>",
+            "b:Pool<4,u32>",
             "0",
             ":4:",
             "only one reserved region",
@@ -157,14 +165,14 @@ fn typed_pool_rejects_unchecked_access_and_multiple_reservations() {
         ),
         (
             "pool_bad_link",
-            "a:Arena<4>",
+            "a:Arena<4,u32>",
             "write(p.root,node(a,0)); 0",
             ":6:",
             "TypeMismatch",
         ),
         (
             "pool_bad_ref",
-            "a:Arena<4>",
+            "a:Arena<4,u32>",
             "read(p[node(a,0)].id)",
             ":6:",
             "TypeMismatch",
@@ -219,7 +227,7 @@ fn typed_pool_charges_private_state_reads_against_both_limits() {
             r#"::renamed::stm_module! {{
     pub mod m {{
         pub struct Reading {{ id:u32, value:u32 }}
-        pub transaction get(p:Pool<1,Reading>, dst:Var) -> Reading {{
+        pub transaction get(p:Pool<1,Reading>, dst:Var<u32>) -> Reading {{
             let q=read(p.root);
             {reads}
             {padding}

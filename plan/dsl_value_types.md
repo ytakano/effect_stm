@@ -20,7 +20,7 @@ stm::stm_module! {
             Insufficient,
         }
 
-        pub transaction reserve(capacity: Var, req: Request) -> Admission {
+        pub transaction reserve(capacity: Var<u32>, req: Request) -> Admission {
             let need = req.bytes + req.own_size;
             let available = read(capacity);
             if available < need {
@@ -31,7 +31,7 @@ stm::stm_module! {
             Admission::Granted { remaining: left }
         }
 
-        pub transaction record(dst: Var, result: Admission) -> bool {
+        pub transaction record(dst: Var<u32>, result: Admission) -> bool {
             match result {
                 Admission::Granted { remaining } => {
                     write(dst, remaining);
@@ -44,7 +44,7 @@ stm::stm_module! {
 }
 ```
 
-Rust 側では `quota::reserve::bind(&db, db.tvar(0)?, quota::Request { bytes: 60, own_size: 4 })?`
+Rust 側では `quota::reserve::bind(&db, db.values().at(0)?, quota::Request { bytes: 60, own_size: 4 })?`
 が値を固定し、`run` が `stm::Report<quota::Admission>` を返す。`record` は引数と分岐の別例で、
 2つの呼出しにまたがる原子性はない。両更新をまとめる場合は同じ取引で行う。
 
@@ -64,15 +64,15 @@ Rust 側では `quota::reserve::bind(&db, db.tvar(0)?, quota::Request { bytes: 6
 | 種類 | 公開引数 | 本体の値 | 成功結果 | 共有ストア |
 |---|---|---|---|---|
 | `u32` | 既存 | 既存 | 既存 | 既存の1セル |
-| `bool` | V1 | 既存の比較結果、V1 でリテラル追加 | V1 | N4 の構造体フィールド |
-| DSL の値型 `struct` | V2 | V2 | V2 | N1 以降の型付きノード |
-| DSL の `enum` | V3 | V3 | V3 | [型付きノードとコンテナ](enum_nodes.md) |
-| `i32`、`u64`、`i64` | V4 | V4 | V4 | N4 の構造体フィールド |
+| `bool` | V1 | 既存の比較結果、V1 でリテラル追加 | V1 | Fixed、N4 の構造体フィールド |
+| DSL の値型 `struct` | V2 | V2 | V2 | Fixed、N1 以降の型付きノード |
+| DSL の `enum` | V3 | V3 | V3 | Fixed、[型付きノードとコンテナ](enum_nodes.md) |
+| `i32`、`u64`、`i64` | V4 | V4 | V4 | Fixed、N4 の構造体フィールド |
 | `Var`、`Array`、`Arena`、`Pool` | ハンドル | 場所を指定する操作のみ | 不可 | ハンドル自体は格納不可 |
 | `Ref<A>` | 不可 | 同じ領域の試行内のみ | 不可 | 対応する root、tail、ノードの参照フィールド |
 | `Slot`、`RefSlot`、型付きの場所、管理用の一時値 | 不可 | 検証済み TIR 内部のみ | 不可 | 不可 |
 
-V1〜V4 を通じて `Var`、`Array`、従来のノードの値は `u32`。共有セルは `AtomicU32`、
+[I27](typed_layout.md) 以降は `Var<T>`、`Array<L, T>` が同じ型の Fixed 要素全体を扱う。共有セルは `AtomicU32`、
 値・メタデータは `SeqCst`。既存の `Backend` と `Attempt` を使う。
 [ノード参照](node_references.md)を含む構造体は公開境界を越えられない。補助関数では
 領域の仮引数を指定する `Ref<p>` を引数・戻り値に使い、展開時に所属を置換する。

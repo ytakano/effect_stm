@@ -3,7 +3,7 @@ use super::*;
 use crate::pool_oracle::Allocator;
 #[path = "../support/typed_edge.rs"]
 mod edge;
-use edge::typed_words::{Context, Reading, Stm, visit};
+use edge::typed_words::{Context, Image, Reading, visit};
 use edge::{L, N};
 use stm::HierarchicalBitmap;
 
@@ -19,9 +19,9 @@ type Observed<B> = Fixture<AfterWrite<Inspect<B>>>;
 
 fn store<B: Backend, M: stm::PoolPolicy>(
     cells: [u32; N],
-) -> Stm<Observed<B>, N, stm::TypedPool<1025, edge::typed_words::Node, M>> {
+) -> Image<Observed<B>, N, stm::spi::TypedPool<1025, edge::typed_words::Node, M>> {
     from_snapshot(cells, || {
-        Stm::<Observed<B>, N>::with_typed_pool::<1025, edge::typed_words::Node, M>(1).unwrap()
+        Image::<Observed<B>, N>::pool::<1025, edge::typed_words::Node, M>(1).unwrap()
     })
 }
 
@@ -41,7 +41,7 @@ fn boundaries<B: Backend>() {
                 let mut run = |p| {
                     // Index 1024 belongs to list 0. Worker 1 visits all four
                     // heads in order (1, 2, 3, 0) before finding that hole.
-                    let pool = db.pool_for_worker(1).unwrap();
+                    let pool = db.pool_for_worker(1);
                     visit::bind(&db, pool, NEW).unwrap().run(&mut cx, p)
                 };
                 let report = run(policy);
@@ -58,7 +58,7 @@ fn boundaries<B: Backend>() {
                     report,
                     writes,
                     cells,
-                    recovered: db.into_values(),
+                    recovered: db.image(),
                 }
             },
         );
@@ -77,7 +77,7 @@ fn capacity<B: Backend, const W: usize>() {
     let policy = Policy::max_attempts(2).unwrap();
     let initial = edge::initial(M::SCHEME, L - 1);
     let db = store::<B, M>(initial);
-    let call = || visit::bind(&db, db.pool_for_worker(0).unwrap(), NEW).unwrap();
+    let call = || visit::bind(&db, db.pool_for_worker(0), NEW).unwrap();
     let mut short = Context::<_, 48, W>::new();
     // Repeating the descent must see the original child bits, even when
     // the previous attempt had already buffered their removal.
@@ -99,13 +99,13 @@ fn capacity<B: Backend, const W: usize>() {
     }
     let full = model.payload_cells(1, head, 0, &[[97, 98]; L]);
     let other = store::<B, M>(full);
-    let blocked = visit::bind(&other, other.pool_for_worker(0).unwrap(), NEW).unwrap();
+    let blocked = visit::bind(&other, other.pool_for_worker(0), NEW).unwrap();
     assert_eq!(
         blocked.run(&mut short, policy),
         once(Err(Error::WouldBlock))
     );
     assert!(after_write::observed().is_empty());
-    assert_eq!(other.into_values(), full);
+    assert_eq!(other.image(), full);
 
     // The original pool must still support both three-level propagations.
     let mut enough = Context::<_, 48, 8>::new();
@@ -114,7 +114,7 @@ fn capacity<B: Backend, const W: usize>() {
     assert!(writes.starts_with(&PATH) && writes.ends_with(&PATH));
     let mut expected = initial;
     edge::advance(&mut expected, L - 1, NEW);
-    assert_eq!(db.into_values(), expected);
+    assert_eq!(db.image(), expected);
 }
 
 #[test]

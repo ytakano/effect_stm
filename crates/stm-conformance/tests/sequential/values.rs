@@ -1,5 +1,5 @@
 use super::*;
-use stm_workloads::values::{Context, Receipt, Stm, Update, advance, enable, scatter};
+use stm_workloads::values::{Context, Layout, Receipt, Stm, Update, advance, enable, scatter};
 
 fn run<B: Backend>() {
     let policy = Policy::max_attempts(3).unwrap();
@@ -7,7 +7,7 @@ fn run<B: Backend>() {
     for seed in 1..=100 {
         let mut rng = Samples(seed);
         let mut cell = rng.next();
-        let db = Stm::<Inspect<B>, 1>::new([cell]);
+        let db = Stm::<Inspect<B>>::with_layout(Layout::fixed::<u32, 1>([cell])).unwrap();
         for i in 0..1000 {
             let enabled = rng.next() & 1 != 0;
             let confirm = rng.next() & 1 != 0;
@@ -18,7 +18,7 @@ fn run<B: Backend>() {
             } else {
                 Err(Error::WouldBlock)
             };
-            let r = enable::bind(&db, db.tvar(0).unwrap(), enabled, confirm)
+            let r = enable::bind(&db, db.values().at(0).unwrap(), enabled, confirm)
                 .unwrap()
                 .run(&mut cx, policy);
             assert_eq!(r, single(expected), "{} seed={seed} index={i}", B::ID);
@@ -48,7 +48,7 @@ fn run<B: Backend>() {
                     previous: std::mem::replace(&mut cell, current),
                     enabled: x.enabled,
                 });
-            let r = advance::bind(&db, db.tvar(0).unwrap(), x)
+            let r = advance::bind(&db, db.values().at(0).unwrap(), x)
                 .unwrap()
                 .run(&mut cx, policy);
             assert_eq!(r, single(expected), "{} seed={seed} index={i}", B::ID);
@@ -76,8 +76,8 @@ fn reuse<B: Backend>() {
         next: 30,
         enabled: true,
     };
-    let db = Stm::<Inspect<B>, 1>::new([11]);
-    let call = |x| advance::bind(&db, db.tvar(0).unwrap(), x).unwrap();
+    let db = Stm::<Inspect<B>>::with_layout(Layout::fixed::<u32, 1>([11])).unwrap();
+    let call = |x| advance::bind(&db, db.values().at(0).unwrap(), x).unwrap();
     let mut cx = Context::<_, 1, 1>::new();
     for (input, p, failure) in [
         (
@@ -142,7 +142,7 @@ fn scatter_model<B: Backend, const W: usize>() {
     for seed in 1..=100 {
         let mut rng = Samples(seed);
         let mut cells = [rng.next(), rng.next()];
-        let db = Stm::<Inspect<B>, 2>::new(cells);
+        let db = Stm::<Inspect<B>>::with_layout(Layout::fixed::<u32, 2>(cells)).unwrap();
         for i in 0..1000 {
             let x = Update {
                 next: rng.next() % 3,
@@ -161,7 +161,7 @@ fn scatter_model<B: Backend, const W: usize>() {
                 }
                 _ => Err(Error::OutOfBounds),
             };
-            let actual = scatter::bind(&db, db.array(0).unwrap(), x)
+            let actual = scatter::bind(&db, db.values().slice(0).unwrap(), x)
                 .unwrap()
                 .run(&mut cx, policy);
             assert_eq!(
@@ -202,12 +202,12 @@ fn scatter_reuse<B: Backend>() {
             Error::Budget,
         ),
     ] {
-        let db = Stm::<Inspect<B>, 2>::new([0, 9]);
+        let db = Stm::<Inspect<B>>::with_layout(Layout::fixed::<u32, 2>([0, 9])).unwrap();
         let mut cx = Context::<_, 1, 1>::new();
         let call = |next| {
             scatter::bind(
                 &db,
-                db.array(0).unwrap(),
+                db.values().slice(0).unwrap(),
                 Update {
                     next,
                     enabled: true,

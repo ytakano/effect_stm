@@ -1,3 +1,4 @@
+use super::spi::{Pool, Reservation, TypedArena, TypedPool};
 use super::*;
 
 fn retry(state: AttemptState, reason: ConflictReason) -> AttemptState {

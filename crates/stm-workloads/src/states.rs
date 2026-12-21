@@ -10,6 +10,18 @@ stm::stm_module! {
 
         pub struct Node { state: State, next: Ref<Node> }
 
+        pub layout Pair { nodes: Arena<2, State> }
+        pub layout Linked { nodes: Arena<2, Node> }
+        pub layout Single { nodes: Pool<1, State, FreeList> }
+        pub layout SingleWorkers { nodes: Pool<1, State, WorkerFreeList> }
+        pub layout SingleBitmap { nodes: Pool<1, State, Bitmap> }
+        pub layout SingleHierarchy { nodes: Pool<1, State, HierarchicalBitmap> }
+        pub layout Growing { nodes: SegmentedPool<1, 1, State, FreeList> }
+        pub layout GrowingWorkers { nodes: SegmentedPool<1, 1, State, WorkerFreeList> }
+        pub layout GrowingBitmap { nodes: SegmentedPool<1, 1, State, Bitmap> }
+        pub layout GrowingHierarchy { nodes: SegmentedPool<1, 1, State, HierarchicalBitmap> }
+        pub layout GrowingIndexed { nodes: SegmentedPool<1, 1, State, Indexed> }
+
         // Rebuild the selected variant so the result checks every match binding.
         fn unpack(x: State) -> State {
             match x {

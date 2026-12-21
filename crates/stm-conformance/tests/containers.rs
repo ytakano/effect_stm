@@ -5,7 +5,12 @@ use stm::{
 };
 use stm_backends::*;
 use stm_spi::SegmentedBackend;
-use stm_workloads::{dictionary as text, dispatch as d};
+use stm_workloads::dictionary as text;
+mod fixture {
+    use stm_fixtures as stm;
+    include!("../../stm-workloads/src/dispatch.rs");
+}
+use fixture::dispatch as d;
 
 fn policy() -> Policy {
     Policy::max_attempts(8)
@@ -100,9 +105,7 @@ fn common<B: SegmentedBackend>() {
 }
 
 fn segmented<B: SegmentedBackend>() {
-    type Store<B> =
-        stm_host::ContainerStore<B, { d::LAYOUT.prefix + 14 }, 16, 2, { d::LAYOUT.width }>;
-    let db = d::Database::<Store<B>>::segmented(1, 1 << 22).unwrap();
+    let db = d::Stm::<B>::segmented::<16, 2, _>(stm_host::Host, 1, 1 << 22).unwrap();
     let mut cx = Context::<B, 128, 128>::new();
     let mut manager = stm_host::Manager::<B>::new(policy()).unwrap();
     assert_eq!(call!(db, cx, back, 12), Ok(1));
@@ -130,7 +133,7 @@ fn segmented<B: SegmentedBackend>() {
             .unwrap();
         assert_eq!(call!(db, cx, register, 77, false), Ok(k));
         assert_eq!(call!(db, cx, erase, k), Ok(77));
-        let mut trim = management.trim_manager::<96, 32>(policy()).unwrap();
+        let mut trim = management.trim_manager::<96, 32>(policy(), 16).unwrap();
         assert!(matches!(
             management.try_trim(&mut trim, stm_host::Spare::None).result,
             Ok(stm_host::TrimOutcome::Removed { .. })
@@ -242,11 +245,11 @@ mod failures;
 
 #[test]
 fn segmented_symbol_table_is_checked_at_bind() {
-    type Store =
-        stm_host::ContainerStore<Tl2, { text::LAYOUT.prefix + 14 }, 4, 4, { text::LAYOUT.width }>;
     let dict = Symbols::new(["赤", "青"]).unwrap();
     let bad = Symbols::new(["青"]).unwrap().id("青").unwrap();
-    let db = text::Database::<Store>::segmented_with_symbols(1, 1 << 22, &dict).unwrap();
+    let db =
+        text::Stm::<Tl2>::segmented_with_symbols::<4, 4, _, _>(stm_host::Host, 1, 1 << 22, &dict)
+            .unwrap();
     let mut cx = Context::<Tl2, 96, 96>::new();
     let k = dict.id("青").unwrap();
     assert!(text::mark::bind(&db, bad, text::Status::Pending).is_err());
@@ -273,9 +276,7 @@ fn parked_growth_and_values_survive_maintenance() {
     assert_eq!(call!(fixed, cx, enqueue, 7), Ok(1));
     fixed.rebase().unwrap();
     assert_eq!(call!(fixed, cx, first), Ok(7));
-    type Store =
-        stm_host::ContainerStore<Tl2, { d::LAYOUT.prefix + 14 }, 32, 1, { d::LAYOUT.width }>;
-    let mut db = d::Database::<Store>::segmented(1, 1 << 22).unwrap();
+    let mut db = d::Stm::<Tl2>::segmented::<32, 1, _>(stm_host::Host, 1, 1 << 22).unwrap();
     assert_eq!(call!(db, cx, back, 73), Ok(1));
     let shortage = d::append::bind(&db, 31)
         .unwrap()

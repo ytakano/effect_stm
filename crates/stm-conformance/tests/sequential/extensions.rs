@@ -29,10 +29,11 @@ fn operators<B: Backend>() {
     for seed in 1..=100 {
         let mut sample = Samples(seed);
         let mut value = 0;
-        let db = bits::Stm::<Inspect<B>, 1>::new([value]);
+        let db =
+            bits::Stm::<Inspect<B>>::with_layout(bits::Layout::fixed::<u32, 1>([value])).unwrap();
         let mut cx = bits::Context::<_, 1, 1>::new();
         for i in 0..2000 {
-            let cell = db.tvar(0).unwrap();
+            let cell = db.values().at(0).unwrap();
             let bit = sample.next() % 34;
             let expected = if bit >= 32 {
                 Err(Error::Arithmetic)
@@ -82,7 +83,8 @@ fn after_write<B: Backend>() {
     for seed in 1..=100 {
         let mut samples = Samples(seed);
         let mut cell = 0;
-        let db = bits::Stm::<Inspect<B>, 1>::new([cell]);
+        let db =
+            bits::Stm::<Inspect<B>>::with_layout(bits::Layout::fixed::<u32, 1>([cell])).unwrap();
         let mut cx = bits::Context::<_, 0, 1>::new();
         for i in 0..1000 {
             let which = samples.next() % 6;
@@ -120,7 +122,7 @@ fn after_write<B: Backend>() {
             if result.is_ok() {
                 cell = a;
             }
-            let actual = bits::after_write::bind(&db, db.tvar(0).unwrap(), op, a, b)
+            let actual = bits::after_write::bind(&db, db.values().at(0).unwrap(), op, a, b)
                 .unwrap()
                 .run(&mut cx, policy);
             assert_eq!(actual, single(result), "{} seed={seed} index={i}", B::ID);
@@ -157,7 +159,9 @@ fn queues<B: Backend>() {
                 initial[L] = (L - 1) as u32;
                 initial[L + 1] = (L - 1) as u32;
                 let mut queue = fifo::Ring::new(initial);
-                let db = ring::Stm::<Inspect<B>, _>::new(initial);
+                let db =
+                    ring::Stm::<Inspect<B>>::with_layout(ring::Layout::fixed::<u32, _>(initial))
+                        .unwrap();
                 let mut cx = ring::Context::<_, 3, 2>::new();
                 let mut left = [1000; 2];
                 for index in 0..2000 {
@@ -168,9 +172,9 @@ fn queues<B: Backend>() {
                     left[op] -= 1;
                     let item = (op == 0).then_some(index + 1);
                     let expected = queue.apply(item);
-                    let q = db.array::<$len>(0).unwrap();
-                    let h = db.tvar(L).unwrap();
-                    let t = db.tvar(L + 1).unwrap();
+                    let q = db.values().slice::<$len>(0).unwrap();
+                    let h = db.values().at(L).unwrap();
+                    let t = db.values().at(L + 1).unwrap();
                     let actual = match item {
                         Some(x) => ring::$push::bind(&db, q, h, t, x)
                             .unwrap()
@@ -215,12 +219,12 @@ fn c09_ring_norec() {
 fn failed_enqueue<B: Backend, const W: usize>(budget: u32, error: Error) {
     let mut cells = [0; 258];
     cells[254..].copy_from_slice(&[71, 99, 254, 255]);
-    let db = ring::Stm::<Inspect<B>, _>::new(cells);
+    let db = ring::Stm::<Inspect<B>>::with_layout(ring::Layout::fixed::<u32, _>(cells)).unwrap();
     let mut cx = ring::Context::<_, 3, W>::new();
     let policy = Policy::max_attempts(8).unwrap();
-    let q = db.array(0).unwrap();
-    let h = db.tvar(256).unwrap();
-    let t = db.tvar(257).unwrap();
+    let q = db.values().slice(0).unwrap();
+    let h = db.values().at(256).unwrap();
+    let t = db.values().at(257).unwrap();
     let push = ring::enqueue::bind(&db, q, h, t, 13).unwrap();
     assert_eq!(
         push.run(&mut cx, policy.with_instruction_budget(budget)),
@@ -232,9 +236,9 @@ fn failed_enqueue<B: Backend, const W: usize>(budget: u32, error: Error) {
     // and must not publish either write from the previous request.
     let pop = ring::dequeue::bind(
         &db,
-        db.array(0).unwrap(),
-        db.tvar(256).unwrap(),
-        db.tvar(257).unwrap(),
+        db.values().slice(0).unwrap(),
+        db.values().at(256).unwrap(),
+        db.values().at(257).unwrap(),
     )
     .unwrap();
     assert_eq!(pop.run(&mut cx, policy), single(Ok(71)));
@@ -261,7 +265,8 @@ fn aliases<B: Backend>() {
         // repeated writes of 7 and 8 into the overlapping arrays.
         let mut cells = [0, 1, 2, 3, 4, 0, 1, 2, 3, u32::MAX];
         let mut copies = [0usize; 2];
-        let db = ring::Stm::<Inspect<B>, _>::new(cells);
+        let db =
+            ring::Stm::<Inspect<B>>::with_layout(ring::Layout::fixed::<u32, _>(cells)).unwrap();
         let mut cx = ring::Context::<_, 3, 2>::new();
         for i in 0..1000 {
             let slot = (sample.next() % 10) as usize;
@@ -283,9 +288,9 @@ fn aliases<B: Backend>() {
             copies[usize::from(result.is_ok())] += 1;
             let actual = ring::copy_at::bind(
                 &db,
-                db.array(0).unwrap(),
-                db.tvar(slot).unwrap(),
-                db.tvar(src).unwrap(),
+                db.values().slice(0).unwrap(),
+                db.values().at(slot).unwrap(),
+                db.values().at(src).unwrap(),
             )
             .unwrap()
             .run(&mut cx, policy);
@@ -308,9 +313,9 @@ fn aliases<B: Backend>() {
             };
             let actual = ring::alias::bind(
                 &db,
-                db.array(0).unwrap(),
-                db.array(offset).unwrap(),
-                db.tvar(slot).unwrap(),
+                db.values().slice(0).unwrap(),
+                db.values().slice(offset).unwrap(),
+                db.values().at(slot).unwrap(),
                 index,
             )
             .unwrap()

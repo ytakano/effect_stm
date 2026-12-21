@@ -43,7 +43,7 @@ M6 の拡張負荷の測定と固定プールの性能比較は別途行う。
 ## 1. 算術・ビット演算
 
 ```rust
-pub transaction test_and_set(flags: Var, bit: u32) -> u32 {
+pub transaction test_and_set(flags: Var<u32>, bit: u32) -> u32 {
     let mask = 1 << bit;
     let old = read(flags);
     write(flags, old | mask);
@@ -73,7 +73,7 @@ pub transaction test_and_set(flags: Var, bit: u32) -> u32 {
 ## 2. 固定長配列と動的添字
 
 ```rust
-pub transaction enqueue(q: Array<256>, head: Var, tail: Var, x: u32) -> u32 {
+pub transaction enqueue(q: Array<256, u32>, head: Var<u32>, tail: Var<u32>, x: u32) -> u32 {
     let h = read(head);
     let t = read(tail);
     if !(h < 256) { abort(1); }
@@ -92,33 +92,34 @@ pub transaction enqueue(q: Array<256>, head: Var, tail: Var, x: u32) -> u32 {
 `head` を `(h + 1) % 256` に更新する。両操作とも一つの取引に収める。
 
 ```rust
-let db = queue::Stm::<B, 258>::new([0; 258]);
-let q = db.array::<256>(0)?;
-let head = db.tvar(256)?;
-let tail = db.tvar(257)?;
+use stm_workloads::ring as queue;
+let db = queue::Stm::<B>::with_layout(queue::Ring {
+    queue: [0; 256], head: [0], tail: [0],
+})?;
+let q = db.queue().array();
+let head = db.head().at(0)?;
+let tail = db.tail().at(0)?;
 let call = queue::enqueue::bind(&db, q, head, tail, 42)?;
 ```
 
-- `Array<L>` は連続する論理セルを指す。長さは正の `u32` リテラル。生成する
-  `TArray<'s, B, N, L>` のフィールドは非公開で、所有者と先頭スロットだけを保持する。
-  `L` は Rust 側で `const L: u32` とし、対象の `usize` への変換と
-  `base.checked_add(len)` が `Some(end)` となり `end <= N` を満たすことをハンドル作成時に検査する。
-  変換不能、長さゼロ、加算失敗、範囲外は `OutOfBounds`。長さの型不一致はコンパイルエラー。
-  `bind` は既存の `TVar` と同じ所有者照合を行い、別ストアなら `ForeignStore`。
+- `Array<L, T>` は同じ型の連続する L 要素を指す。DSL の長さは正の `u32` リテラル。
+  `array()` は領域全体、`slice::<K>(start)` は連続する K 要素を借りる。
+  `K` と `start` は Rust の `usize`。長さゼロと範囲外を `OutOfBounds` で試行前に拒否する。
+  要素型や長さの不一致はコンパイルエラー。`bind` は別ストアなら `ForeignStore` を返す。
 - `q[i]` は読み書きの場所を表す。`read`、`write`、`same_slot` の対象にできる。
   添字は `u32`。TIR の `Resolve(array, i)` が `i < L`、変換、先頭との加算を検査して
   内部型 `Slot` を返す。失敗は `OutOfBounds`。隣の領域が同じストア内でも越境は許さない。
   `Slot` は整数化、格納、外部返却できない。検証器は未検査の整数からの生成を拒否する。
   `Resolve` とアクセスは各1命令。`write(q[i], read(x))` の添字が不正なら `x` は読まない。
-- 配列同士や `Var` との重複は許可する。ログ、競合判定、`same_slot` は解決後の絶対スロットを使う。
+- 同じ型・同じ要素境界で、部分配列同士や `Var<T>` との重複を許可する。ログ、競合判定、`same_slot` は解決後の絶対スロットを使う。
   自己書込後の読取は追加の読取枠を使わず、同じ場所への再書込は1枠で済む。
-  キューのような用途で制御セルと配列を分離するのはデータ構造の初期化側の責任とする。
+  キューでは制御用の値と配列に別々の領域を宣言する。
   補助関数には同じ長さの配列を渡せる。展開時に仮引数を呼出元の領域へ置き換える。
 
 ## 3. 上限付きループ
 
 ```rust
-pub transaction sum8(a: Array<8>) -> u32 {
+pub transaction sum8(a: Array<8, u32>) -> u32 {
     let mut total = 0;
     for i in 0..8 {
         total = total + read(a[i]);
@@ -150,7 +151,7 @@ pub transaction sum8(a: Array<8>) -> u32 {
 
 ## 4a. 固定長Arenaと参照型
 
-固定長の `Arena<L, T>` で、`L` は正の `u32` リテラルで指定するノード数、`T` はノード型（既定は `u32`）。
+固定長の `Arena<L, T>` で、`L` は正の `u32` リテラルで指定するノード数、`T` は必須のノード型（スカラーは `u32`）。
 [ノード参照](node_references.md)は名前付きフィールドで宣言し、1個につき1セルを使う。
 ルートと各リンクは同じ領域内のノードか空を指す。参照をたどるたびに STM の読取検証を受ける。
 
@@ -192,7 +193,7 @@ pub transaction pop_front(nodes: Arena<32, ListNode>) -> u32 {
 
 | 項目 | 提案仕様 |
 |---|---|
-| 作成 | `Stm::<B, N>::with_typed_arena::<32, ListNode>(base)?` で予約し、`db.typed_arena()?` でハンドルを得る。必要セル数はノード幅を C として `1 + L × C`。全演算と領域の境界を検査し、配列と同じ規則で `bind` 時に所有者を照合 |
+| 作成 | `nodes: Arena<32, ListNode>` を宣言し、`db.nodes()` でハンドルを得る。必要セル数はノード幅を C として `1 + L × C`。全演算と領域の境界を検査し、配列と同じ規則で `bind` 時に所有者を照合 |
 | 配置 | `base` がルート。0始まりのノード `i` の先頭は `base + 1 + i × C`。参照を含む全フィールドを宣言順に並べる |
 | 符号化 | 共有セルの0は空、1〜`L` はノード番号に1を加えた値。例えば先頭がノード0ならルートは1。全ゼロ初期化で空になる |
 | 型 | `Ref<A>` の `A` は領域の仮引数の識別子。長さと形が同じ別引数も区別する。補助関数の引数・戻り値では所属を明記できる |
@@ -206,15 +207,24 @@ TIR は `Slot<u32>` と `Slot<Ref<A>>` を区別する。ルート・値・リ�
 復号・検査する。書込は型検査済みの参照を同じ命令内で符号化する。空を含む範囲内であることを
 検証できる値だけを使い、参照経由でも1回のアクセスで扱う共有セルは1個とする。
 
-例えば上の `pop_front` の引数型を `Arena<2, ListNode>` に変え、`Stm::<B, 5>::with_typed_arena_initial::<2, ListNode>(0, [1, 40, 2, 70, 0])?` で初期化する。
-ルートはノード0で、値40の次に値70がある。`pop_front` が成功すると40を返し、
-状態は `[2, 40, 0, 70, 0]` になる。`W=1` なら2個目の書込で `WriteFull` となり、
-先に記録したルート更新も破棄される。初期値が `[1, 40, 3, 70, 0]` なら
-ストアの構築時に `OutOfBounds` となり、取引には到達しない。
+例えば上の `pop_front` の引数型を `Arena<2, ListNode>` に変え、名前付き配置の `nodes` に次の初期値を渡す。
+
+```rust
+ArenaInit {
+    root: Some(0),
+    nodes: [
+        ListNodeInit { value: 40, next: Some(1) },
+        ListNodeInit { value: 70, next: None },
+    ],
+}
+```
+
+`pop_front` が成功すると40を返し、ルートは `Some(1)`、先頭のリンクは `None` になる。
+`W=1` なら2個目の書込で `WriteFull` となり、先に記録したルート更新も破棄される。
+リンクが `Some(2)` なら構築時に `OutOfBounds` となり、取引には到達しない。
 
 **保証の範囲**　参照は試行内で有効な相対番号であり、オブジェクトの永続的な同一性は保証しない。
-型付き Arena は予約範囲に重なる `TVar` や `TArray` を拒否する。
-スカラーの `db.arena::<L>(base)?` は従来どおり変数や配列との重複を許す。`Arena` の切離しはノードの解放を伴わない。
+スカラーを含め Arena と重なる変数や配列は作れない。`Arena` の切離しはノードの解放を伴わない。
 切り離した位置を別の要素に割り当てる用途には、次の `Pool` を使う。
 
 ## 4b. 固定長プールとノードの再利用
@@ -227,15 +237,16 @@ TIR は `Slot<u32>` と `Slot<Ref<A>>` を区別する。ルート・値・リ�
 
 DSLの取引は `Pool<L, T>`、`alloc(pool)`、`free(pool, p)` に統一する。
 Rust側はストア作成時にSTMバックエンド `B` と独立に管理方式 `M` を選ぶ。
-例えば次のコードは同じ `push` に階層ビットマップを指定する案である。
+例えば次のコードは同じ `push` に階層ビットマップを指定する。
 
 ```rust
-let db = stack::Stm::<B, 1024>::with_typed_pool::<256, stack::ListNode, HierarchicalBitmap>(0)?;
-let pool = db.pool_for_worker(worker_id)?;
+use stm_workloads::structures as stack;
+let db = stack::Stm::<B>::with_layout(stack::ListHierarchy::empty())?;
+let pool = db.pool_for_worker(worker_id);
 let call = stack::push::bind(&db, pool, 42)?;
 ```
 
-先頭のスロットは0。最後の型引数を `FreeList`、`Bitmap`、`WorkerFreeList<4>` に変えても
+選ぶ配置を `List`、`ListBitmap`、`ListWorkers` に変えても
 取引のソースは共通とする。管理方式を型に持つストアからのみ対応するハンドルを作れる。
 ワーカー番号は呼出し側が渡す論理番号で、再試行中に変えない。CPU番号や外部状態は読まない。
 管理方式はストアの生存中は固定し、変更時は新しいストアを作る。
@@ -365,12 +376,12 @@ pub transaction pop(pool: Pool<256, ListNode>) -> u32 {
 配列とノード領域はそれぞれセル系引数1個に数え、合計32個、スカラー16個の制限を維持する。
 
 補助関数と反復の展開後に、領域 `a` のセル数を `S(a)`、その領域を対象とする
-読取命令の総数を `r(a)`、書込命令の総数を `w(a)` とする。各命令の場所は、検証済みの
+物理語単位の読取回数を `r(a)`、書込回数を `w(a)` とする。C は1要素の語数。各命令の場所は、検証済みの
 定義元から一つの領域引数まで追跡できるようにする。分岐の両側を合算してよい。
 
 ```text
-S(Var)         = 1
-S(Array<L>)    = L
+S(Var<T>)      = C
+S(Array<L,T>)  = L × C
 S(Arena<L,T>)  = 1 + L × C
 S(Pool<L,T>)   = 2 + L × (1 + C) + H
 READ_BOUND     = Σ min(S(a), r(a))
@@ -382,7 +393,7 @@ WRITE_BOUND    = Σ min(S(a), w(a))
 最大走査語数・階層数・リスト数を展開時に確定し、最長の失敗経路も含める。
 256命令・64レジスタを超える組合せは対象方式と超過箇所を示してビルド時に拒否する。
 未選択の方式の展開量は、選択した方式の上限に加算しない。
-各命令は高々1回実行され、1回で増える異なるセル数は高々1。領域の重複、同一セルの再訪、
+複数語の値は各語のアクセスを数える。領域の重複、同一セルの再訪、
 自己書込後の読取は実使用量を減らす。従ってこの式は容量を過小評価しない。
 ホストでの領域サイズ計算は `u64` を使い、ターゲット幅への変換可能性は別に検査する。
 純粋な場所の比較や番号計算はログを消費しない。プールの状態セルの読取は通常どおり数える。

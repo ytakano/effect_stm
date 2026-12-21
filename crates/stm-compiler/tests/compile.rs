@@ -1,8 +1,9 @@
 use stm_compiler::compile;
 use stm_ir::{
-    Argument::{Cell, Scalar as ScalarArg},
+    Argument::{Scalar as ScalarArg, Var},
     Expression::*,
     Instruction::*,
+    Type,
     Value::*,
     VerifiedProgram,
 };
@@ -18,7 +19,7 @@ fn transaction(args: &str, body: &str) -> Result<VerifiedProgram, syn::Error> {
 #[test]
 fn positional_inputs_and_nested_operators_preserve_source_order() {
     let p = transaction(
-        "a:Var, n:u32, b:Var",
+        "a:Var<u32>, n:u32, b:Var<u32>",
         "
         if same_slot(a,b) { abort(3); }
         write(b, n);
@@ -29,7 +30,7 @@ fn positional_inputs_and_nested_operators_preserve_source_order() {
     ",
     )
     .unwrap();
-    assert_eq!(p.arguments(), &[Cell, ScalarArg, Cell]);
+    assert_eq!(p.arguments(), &[Var(Type::U32), ScalarArg, Var(Type::U32)]);
     assert_eq!(
         p.instructions(),
         &[
@@ -61,7 +62,7 @@ fn positional_inputs_and_nested_operators_preserve_source_order() {
 #[test]
 fn exclusive_paths_union_effects_without_summing_lengths() {
     let p = transaction(
-        "a:Var,b:Var,c:Var",
+        "a:Var<u32>,b:Var<u32>,c:Var<u32>",
         "if read(a) == 0 {write(b,1); return read(a);} write(c,2); read(b)",
     )
     .unwrap();
@@ -87,11 +88,11 @@ fn exclusive_paths_union_effects_without_summing_lengths() {
 #[test]
 fn fingerprint_ignores_names_and_format_but_tracks_signature_and_operations() {
     let hash = |args, body| transaction(args, body).unwrap().program_hash();
-    let original = hash("n:u32, b:Var", "let v = read(b); v+n");
-    assert_eq!(original, hash("a:u32,c:Var", "let x=read(c); x + a"));
-    assert_ne!(original, hash("n:u32,b:Var", "read(b)-n"));
-    assert_ne!(original, hash("n:u32,b:Var", "read(b)+1"));
-    assert_ne!(hash("n:u32,b:Var", "0"), hash("b:Var,n:u32", "0"));
+    let original = hash("n:u32, b:Var<u32>", "let v = read(b); v+n");
+    assert_eq!(original, hash("a:u32,c:Var<u32>", "let x=read(c); x + a"));
+    assert_ne!(original, hash("n:u32,b:Var<u32>", "read(b)-n"));
+    assert_ne!(original, hash("n:u32,b:Var<u32>", "read(b)+1"));
+    assert_ne!(hash("n:u32,b:Var<u32>", "0"), hash("b:Var<u32>,n:u32", "0"));
 }
 
 #[test]
@@ -128,9 +129,12 @@ fn rejects_rust_escapes_bad_names_types_and_unterminated_paths() {
         "foo(n)",
         "if n == 0 { external(n); } 0",
     ] {
-        assert!(transaction("x:Var,n:u32", invalid).is_err(), "{invalid}");
+        assert!(
+            transaction("x:Var<u32>,n:u32", invalid).is_err(),
+            "{invalid}"
+        );
     }
-    for args in ["a:u32,a:Var", "x:u128", "read:u32", "r#x:Var"] {
+    for args in ["a:u32,a:Var<u32>", "x:u128", "read:u32", "r#x:Var<u32>"] {
         assert!(transaction(args, "0").is_err(), "{args}");
     }
     for invalid in [
@@ -146,12 +150,16 @@ fn rejects_rust_escapes_bad_names_types_and_unterminated_paths() {
 
 #[test]
 fn lowering_stops_at_limits_before_verification() {
-    let arguments = |n, ty| (0..n).map(|i| format!("{ty}{i}:{ty},")).collect::<String>();
-    let args = arguments(16, "u32") + &arguments(32, "Var");
+    let arguments = |n, prefix, ty| {
+        (0..n)
+            .map(|i| format!("{prefix}{i}:{ty},"))
+            .collect::<String>()
+    };
+    let args = arguments(16, "u32", "u32") + &arguments(32, "Var", "Var<u32>");
     let p = transaction(&args, "read(Var31) + u3215").unwrap();
     assert_eq!(p.effects().reads, 1 << 47);
     for (arg, message) in [
-        ("a:Var", "too many cell arguments"),
+        ("a:Var<u32>", "too many cell arguments"),
         ("a:u32", "too many scalar arguments"),
     ] {
         assert_eq!(
@@ -161,7 +169,7 @@ fn lowering_stops_at_limits_before_verification() {
             message
         );
     }
-    let writes = |n| transaction("x:Var", &("write(x,0);".repeat(n) + "0"));
+    let writes = |n| transaction("x:Var<u32>", &("write(x,0);".repeat(n) + "0"));
     assert_eq!(writes(255).unwrap().longest_path(), 256);
     assert_eq!(
         writes(256).unwrap_err().to_string(),
@@ -191,7 +199,7 @@ fn lowering_stops_at_limits_before_verification() {
 #[test]
 fn fingerprint_version_two_preserves_existing_tags_and_adds_operators() {
     let p = transaction(
-        "a:Var,b:Var,n:u32",
+        "a:Var<u32>,b:Var<u32>,n:u32",
         "
         let x=n;
         if same_slot(a,b) { abort(7); }
@@ -301,7 +309,7 @@ fn delimiter_limit_accommodates_full_instruction_depth() {
 
 fn with_helpers(defs: &str, body: &str) -> syn::Result<VerifiedProgram> {
     let source = format!(
-        "pub mod m {{ pub transaction main(a: Var, n: u32, b: Var) -> u32 {{ {body} }} {defs} }}"
+        "pub mod m {{ pub transaction main(a: Var<u32>, n: u32, b: Var<u32>) -> u32 {{ {body} }} {defs} }}"
     );
     Ok(compile(source.parse().unwrap())?
         .transactions
@@ -342,7 +350,7 @@ fn g01_helpers_are_checked_even_when_unreachable() {
         "f(a,n).clone()",
     ] {
         assert!(
-            with_helpers("fn f(x:Var,y:u32)->u32{0}", body).is_err(),
+            with_helpers("fn f(x:Var<u32>,y:u32)->u32{0}", body).is_err(),
             "{body}"
         );
     }
@@ -351,8 +359,8 @@ fn g01_helpers_are_checked_even_when_unreachable() {
 #[test]
 fn transitive_effects_use_actual_cell_positions_including_aliases() {
     let defs = "
-    fn outer(x:Var,y:Var,z:u32)->u32{inner(y,z,x)}
-    fn inner(p:Var,k:u32,q:Var)->u32{
+    fn outer(x:Var<u32>,y:Var<u32>,z:u32)->u32{inner(y,z,x)}
+    fn inner(p:Var<u32>,k:u32,q:Var<u32>)->u32{
         if (k<3) { abort(7); }
         check(k<10);
         write(p,k);
@@ -371,7 +379,7 @@ fn transitive_effects_use_actual_cell_positions_including_aliases() {
 
 #[test]
 fn bounded_inlining_checks_each_definition_and_stops_doubling() {
-    let writes = |n| format!("fn f(x:Var)->u32{{{}0}}", "write(x,0);".repeat(n));
+    let writes = |n| format!("fn f(x:Var<u32>)->u32{{{}0}}", "write(x,0);".repeat(n));
     assert_eq!(
         with_helpers(&writes(253), "f(a)").unwrap().longest_path(),
         256
@@ -436,7 +444,7 @@ fn inline_and_check_fingerprints_track_semantics_without_source_names() {
     assert_ne!(first, hash("fn g(y:u32)->u32{check(y<3);y}", "g(n)"));
     assert_ne!(first, hash("fn g(y:u32)->u32{let c=y<2;y}", "g(n)"));
     assert_ne!(first, hash("", "check(n<2); n"));
-    let defs = "fn put(v:Var,k:u32)->u32{write(v,k);k} fn first(x:u32,y:u32)->u32{x}";
+    let defs = "fn put(v:Var<u32>,k:u32)->u32{write(v,k);k} fn first(x:u32,y:u32)->u32{x}";
     assert_ne!(
         hash(defs, "first(put(a,1),put(a,2))"),
         hash(defs, "first(put(a,2),put(a,1))")
@@ -469,7 +477,7 @@ fn operator_precedence_order_and_fingerprints() {
         transaction("", "!1").unwrap().program_hash(),
         transaction("", "let x=1; x").unwrap().program_hash()
     );
-    let p = transaction("a:Var,b:Var", "read(a) / 0 + !read(b)").unwrap();
+    let p = transaction("a:Var<u32>,b:Var<u32>", "read(a) / 0 + !read(b)").unwrap();
     assert_eq!(
         p.instructions(),
         &[
@@ -523,7 +531,7 @@ fn g01_operator_limits_and_invalid_types() {
         "1 << !same_slot(a,a)",
         "!external()",
     ] {
-        assert!(transaction("a:Var", bad).is_err(), "{bad}");
+        assert!(transaction("a:Var<u32>", bad).is_err(), "{bad}");
     }
     let deep = "1<1|1^1&1<<1+1*(".repeat(254) + "1" + &")".repeat(254);
     assert_eq!(
@@ -534,7 +542,11 @@ fn g01_operator_limits_and_invalid_types() {
 
 #[test]
 fn arrays_resolve_before_rhs_and_track_argument_origins() {
-    let p = transaction("s:Var,q:Array<3>", "write(q[read(s)], read(s)); read(q[1])").unwrap();
+    let p = transaction(
+        "s:Var<u32>,q:Array<3,u32>",
+        "write(q[read(s)], read(s)); read(q[1])",
+    )
+    .unwrap();
     assert_eq!(
         p.instructions(),
         &[
@@ -558,7 +570,7 @@ fn arrays_resolve_before_rhs_and_track_argument_origins() {
     );
     let program = |len, base| {
         transaction(
-            &format!("a:Array<{len}>,b:Array<{len}>"),
+            &format!("a:Array<{len},u32>,b:Array<{len},u32>"),
             &format!("write({base}[0],1);write({base}[0],2);read({base}[0])+read({base}[0])"),
         )
         .unwrap()
@@ -582,12 +594,12 @@ fn arrays_resolve_before_rhs_and_track_argument_origins() {
 #[test]
 fn array_helpers_remap_slots_and_require_exact_length() {
     let source = "pub mod m {
-        fn f(q:Array<3>,s:Var,i:u32)->u32{
+        fn f(q:Array<3,u32>,s:Var<u32>,i:u32)->u32{
             write(q[i],5);
             check(same_slot(q[i],s));
             read(q[i])
         }
-        pub transaction t(a:Var,b:Array<3>,i:u32)->u32 { f(b,a,i+1) }
+        pub transaction t(a:Var<u32>,b:Array<3,u32>,i:u32)->u32 { f(b,a,i+1) }
     }";
     let module = compile(source.parse().unwrap()).unwrap();
     let p = &module.transactions[0].program;
@@ -598,11 +610,11 @@ fn array_helpers_remap_slots_and_require_exact_length() {
         4,
         SameAt(stm_ir::Location::Slot(3), stm_ir::Location::Cell(0))
     )));
-    for ty in ["Var", "Array<2>", "Array<4>", "u32"] {
-        let mismatch = source.replace("b:Array<3>", &format!("b:{ty}"));
+    for ty in ["Var<u32>", "Array<2,u32>", "Array<4,u32>", "u32"] {
+        let mismatch = source.replace("b:Array<3,u32>", &format!("b:{ty}"));
         assert_eq!(
             compile(mismatch.parse().unwrap()).unwrap_err().to_string(),
-            "expected array of matching length"
+            "expected array of matching length and type"
         );
     }
 }
@@ -610,7 +622,7 @@ fn array_helpers_remap_slots_and_require_exact_length() {
 #[test]
 fn g01_array_syntax_limits_and_types() {
     for len in ["0", "1+1", "4294967296", "1u64", "-1", "x"] {
-        assert!(transaction(&format!("q:Array<{len}>"), "0").is_err());
+        assert!(transaction(&format!("q:Array<{len},u32>"), "0").is_err());
     }
     for body in [
         "q",
@@ -625,29 +637,32 @@ fn g01_array_syntax_limits_and_types() {
         "read(q[q])",
         "same_slot(q,a)",
     ] {
-        assert!(transaction("q:Array<2>,a:Var", body).is_err(), "{body}");
+        assert!(
+            transaction("q:Array<2,u32>,a:Var<u32>", body).is_err(),
+            "{body}"
+        );
     }
     let args = (0..32)
-        .map(|i| format!("a{i}:Array<1>"))
+        .map(|i| format!("a{i}:Array<1,u32>"))
         .collect::<Vec<_>>()
         .join(",");
     assert!(transaction(&args, "0").is_ok());
     assert_eq!(
-        transaction(&(args + ",b:Var"), "0")
+        transaction(&(args + ",b:Var<u32>"), "0")
             .unwrap_err()
             .to_string(),
         "too many cell arguments"
     );
     let nested = |n| "read(q[".repeat(n) + "0" + &"])".repeat(n);
     assert_eq!(
-        transaction("q:Array<1>", &nested(32))
+        transaction("q:Array<1,u32>", &nested(32))
             .unwrap()
             .registers()
             .len(),
         64
     );
     assert_eq!(
-        transaction("q:Array<1>", &nested(127))
+        transaction("q:Array<1,u32>", &nested(127))
             .unwrap_err()
             .to_string(),
         "too many registers"
@@ -660,9 +675,9 @@ fn sum8_is_normalized_like_explicit_ssa() {
         source.push_str(&format!("let t{}=t{i}+read(a[{i}]);", i + 1));
         source
     }) + "t8";
-    let manual = transaction("a:Array<8>", &expanded).unwrap();
+    let manual = transaction("a:Array<8,u32>", &expanded).unwrap();
     let looped = transaction(
-        "a:Array<8>",
+        "a:Array<8,u32>",
         "let mut total=0; for i in 0..8 { total=total+read(a[i]); } total",
     )
     .unwrap();
@@ -677,7 +692,11 @@ fn sum8_is_normalized_like_explicit_ssa() {
         ),
         (26, 25, 8, 0)
     );
-    let p = transaction("a:Var", "let mut n=0; for i in 0..1 { n=i; } write(a,n); n").unwrap();
+    let p = transaction(
+        "a:Var<u32>",
+        "let mut n=0; for i in 0..1 { n=i; } write(a,n); n",
+    )
+    .unwrap();
     assert_eq!(
         p.instructions(),
         &[
@@ -707,15 +726,18 @@ fn loop_expansion_charges_per_iteration_and_stops_at_limits() {
     );
     let writes = |n| format!("for i in 0..32 {{ {} }}", "write(a,i);".repeat(n));
     let exactly = writes(7) + &"write(a,0);".repeat(31) + "0";
-    assert_eq!(transaction("a:Var", &exactly).unwrap().longest_path(), 256);
     assert_eq!(
-        transaction("a:Var", &(writes(9) + "0"))
+        transaction("a:Var<u32>", &exactly).unwrap().longest_path(),
+        256
+    );
+    assert_eq!(
+        transaction("a:Var<u32>", &(writes(9) + "0"))
             .unwrap_err()
             .to_string(),
         "too many instructions (limit 256) in iteration 29"
     );
     assert_eq!(
-        transaction("a:Var", &(writes(8) + "0"))
+        transaction("a:Var<u32>", &(writes(8) + "0"))
             .unwrap_err()
             .to_string(),
         "too many instructions (limit 256) after loop expansion"
@@ -809,7 +831,7 @@ fn inlining_keeps_iteration_diagnostics_across_helper_boundaries() {
         "too many registers (limit 64) in iteration 31"
     );
     let defs = format!(
-        "fn inner(a:Var)->u32{{for i in 0..32 {{ {} }} 0}} fn middle(a:Var)->u32{{inner(a)}}",
+        "fn inner(a:Var<u32>)->u32{{for i in 0..32 {{ {} }} 0}} fn middle(a:Var<u32>)->u32{{inner(a)}}",
         "write(a,i);".repeat(7)
     );
     let err = with_helpers(&defs, &("write(a,0);".repeat(31) + "middle(a)")).unwrap_err();
@@ -853,14 +875,14 @@ fn g01_arena_shape_and_reference_domains() {
         "read(a[null(a)].next)",
     ] {
         assert!(
-            transaction("a:Arena<3>,b:Arena<3>,n:u32", body).is_err(),
+            transaction("a:Arena<3,u32>,b:Arena<3,u32>,n:u32", body).is_err(),
             "{body}"
         );
     }
     assert!(transaction("r:Ref<a>", "0").is_err());
     assert!(
         transaction(
-            "a:Arena<1>",
+            "a:Arena<1,u32>",
             "let p=null(a); let q=p;check(same_ref(q,null(a)));write(a.root,p);0"
         )
         .is_ok()
@@ -870,14 +892,14 @@ fn g01_arena_shape_and_reference_domains() {
 #[test]
 fn arena_helpers_preserve_shape_provenance_effects_and_hash() {
     let source = "pub mod m {
-        fn set(a:Arena<3>,i:u32)->u32{
+        fn set(a:Arena<3,u32>,i:u32)->u32{
             let p=node(a,i);
             write(a.root,p);
             write(a[p],i);
             check(same_ref(read(a.root),p));
             read(a[p])
         }
-        pub transaction t(i:u32,b:Arena<3>)->u32{set(b,i)}
+        pub transaction t(i:u32,b:Arena<3,u32>)->u32{set(b,i)}
     }";
     let module = compile(source.parse().unwrap()).unwrap();
     let p = &module.transactions[0].program;
@@ -889,11 +911,11 @@ fn arena_helpers_preserve_shape_provenance_effects_and_hash() {
     assert!(p.registers().contains(&stm_ir::Type::Ref(1)));
     assert!(p.registers().contains(&stm_ir::Type::RefSlot(1)));
     assert!(p.registers().contains(&stm_ir::Type::Slot(1)));
-    for ty in ["Arena<4>", "Arena<2>", "Array<3>", "Var"] {
+    for ty in ["Arena<4,u32>", "Arena<2,u32>", "Array<3,u32>", "Var<u32>"] {
         assert!(
             compile(
                 source
-                    .replace("b:Arena<3>", &format!("b:{ty}"))
+                    .replace("b:Arena<3,u32>", &format!("b:{ty}"))
                     .parse()
                     .unwrap()
             )
@@ -902,7 +924,7 @@ fn arena_helpers_preserve_shape_provenance_effects_and_hash() {
     }
     let hash = |len: u32, region, j| {
         transaction(
-            &format!("a:Arena<{len}>,b:Arena<{len}>"),
+            &format!("a:Arena<{len},u32>,b:Arena<{len},u32>"),
             &format!("let r=node({region},{j}); write({region}[r],0);0"),
         )
         .unwrap()
@@ -917,7 +939,11 @@ fn arena_helpers_preserve_shape_provenance_effects_and_hash() {
     ] {
         assert_ne!(base, other);
     }
-    let p = transaction("a:Arena<1>", "for i in 0..4 {write(a.root,read(a.root));}0").unwrap();
+    let p = transaction(
+        "a:Arena<1,u32>",
+        "for i in 0..4 {write(a.root,read(a.root));}0",
+    )
+    .unwrap();
     assert_eq!(
         (p.effects().read_bound(), p.effects().write_bound()),
         (2, 2)
@@ -926,15 +952,12 @@ fn arena_helpers_preserve_shape_provenance_effects_and_hash() {
 
 #[test]
 fn pool_shape_provenance_and_reserved_names() {
-    let args = "p:Pool<2>, q:Pool<2>, a:Arena<2>, x:Var";
+    let args = "p:Pool<2,u32>, q:Pool<2,u32>, x:Var<u32>";
     for body in [
         "let i=node(p,0); 1",
-        "let i=alloc(a); 1",
-        "let i=read(p.root); free(a,i); 1",
         "free(p,0); 1",
         "free(p,alloc(q)); 1",
         "write(q.tail,read(p.root)); 1",
-        "write(p.root,node(a,0)); 1",
         "write(x,alloc(p)); 1",
         "read(p[alloc(q)])",
         "read(p[alloc(p)].link[1])",
@@ -947,26 +970,34 @@ fn pool_shape_provenance_and_reserved_names() {
     ] {
         assert!(transaction(args, body).is_err(), "{body}");
     }
+    assert!(transaction("a:Arena<2,u32>", "let i=alloc(a); 1").is_err());
+    for body in [
+        "let i=read(p.root); free(a,i); 1",
+        "write(p.root,node(a,0)); 1",
+    ] {
+        let err = transaction("p:Pool<2,u32>, a:Arena<2,u32>", body).unwrap_err();
+        assert!(!err.to_string().contains("one reserved region"), "{body}");
+    }
     for invalid in [
-        "Pool<0>",
-        "Pool<2147483648>",
+        "Pool<0,u32>",
+        "Pool<2147483648,u32>",
         "Pool<4,0>",
         "Pool<4,3>",
         "Ref<p>",
     ] {
         assert!(transaction(&format!("p:{invalid}"), "1").is_err());
     }
-    transaction("p:Pool<2147483647>", "let q=alloc(p); free(p,q); 0").unwrap();
+    transaction("p:Pool<2147483647,u32>", "let q=alloc(p); free(p,q); 0").unwrap();
     transaction(
         &(0..32)
-            .map(|i| format!("p{i}:Pool<1>"))
+            .map(|i| format!("p{i}:Pool<1,u32>"))
             .collect::<Vec<_>>()
             .join(","),
         "0",
     )
     .unwrap();
     let args = (0..33)
-        .map(|i| format!("p{i}:Pool<1>"))
+        .map(|i| format!("p{i}:Pool<1,u32>"))
         .collect::<Vec<_>>()
         .join(",");
     assert!(
@@ -979,27 +1010,33 @@ fn pool_shape_provenance_and_reserved_names() {
 
 #[test]
 fn pool_helpers_remap_regions_and_keep_private_registers_local() {
-    let source = |actual: &str| {
+    let source = |args: &str, actual: &str| {
         format!(
             "pub mod m {{
-            fn set(p:Pool<4>)->u32 {{
+            fn set(p:Pool<4,u32>)->u32 {{
                 let q=alloc(p); write(p.tail,q); free(p,q); 1
             }}
-            pub transaction f(a:Pool<4>, b:Pool<4>, c:Pool<3>, d:Arena<4>)->u32 {{
+            pub transaction f({args})->u32 {{
                 let x=set({actual}); let y=set({actual}); x+y
             }}
         }}"
         )
     };
-    let compile_at = |actual| compile(source(actual).parse().unwrap());
-    for invalid in ["c", "d"] {
+    for invalid in ["c:Pool<3,u32>", "c:Arena<4,u32>"] {
         assert!(
-            compile_at(invalid)
+            compile(source(invalid, "c").parse().unwrap())
                 .unwrap_err()
                 .to_string()
                 .contains("matching shape")
         );
     }
+    let compile_at = |actual| {
+        compile(
+            source("a:Pool<4,u32>, b:Pool<4,u32>", actual)
+                .parse()
+                .unwrap(),
+        )
+    };
     let a = compile_at("a").unwrap().transactions.remove(0).program;
     let b = compile_at("b").unwrap().transactions.remove(0).program;
     assert_ne!(a.program_hash(), b.program_hash());
@@ -1008,18 +1045,18 @@ fn pool_helpers_remap_regions_and_keep_private_registers_local() {
     assert_eq!(b.outer_registers().len(), 7);
     assert_eq!(b.registers().len(), 19);
     let hash = |args, body| transaction(args, body).unwrap().program_hash();
-    let base = hash("p:Pool<4>", "write(p.root,alloc(p));1");
-    assert_eq!(base, hash("x:Pool<4>", "write(x.root,alloc(x));1"));
-    assert_ne!(base, hash("p:Pool<4>", "write(p.tail,alloc(p));1"));
-    assert_ne!(base, hash("p:Pool<5>", "write(p.root,alloc(p));1"));
-    assert_ne!(hash("p:Pool<4>", "0"), hash("p:Arena<4>", "0"));
+    let base = hash("p:Pool<4,u32>", "write(p.root,alloc(p));1");
+    assert_eq!(base, hash("x:Pool<4,u32>", "write(x.root,alloc(x));1"));
+    assert_ne!(base, hash("p:Pool<4,u32>", "write(p.tail,alloc(p));1"));
+    assert_ne!(base, hash("p:Pool<5,u32>", "write(p.root,alloc(p));1"));
+    assert_ne!(hash("p:Pool<4,u32>", "0"), hash("p:Arena<4,u32>", "0"));
 }
 
 #[test]
 fn pool_expansion_limits_count_internal_steps_and_temporaries() {
     let compile = |n| {
         transaction(
-            "p:Pool<1>",
+            "p:Pool<1,u32>",
             &format!("for i in 0..{n} {{let r=alloc(p);}} 0"),
         )
     };
@@ -1031,7 +1068,7 @@ fn pool_expansion_limits_count_internal_steps_and_temporaries() {
     );
     let prefix = "let q=null(p);";
     let body = format!("{prefix}{} 0", "free(p,q);".repeat(32));
-    let error = transaction("p:Pool<1>", &body).unwrap_err().to_string();
+    let error = transaction("p:Pool<1,u32>", &body).unwrap_err().to_string();
     assert!(
         error.contains("limit 256") && error.contains("FreeList"),
         "{error}"
@@ -1041,7 +1078,7 @@ fn pool_expansion_limits_count_internal_steps_and_temporaries() {
         "free(p,q);".repeat(31),
         "write(x,0);".repeat(6)
     );
-    let p = transaction("p:Pool<1>,x:Var", &body).unwrap();
+    let p = transaction("p:Pool<1,u32>,x:Var<u32>", &body).unwrap();
     assert_eq!(p.expanded_len(), 256);
     assert_eq!(p.longest_path(), 256);
     assert_eq!(
@@ -1054,7 +1091,7 @@ fn pool_expansion_limits_count_internal_steps_and_temporaries() {
 fn pool_decode_has_no_result_register_across_steps() {
     let repeated_reads = |n| {
         transaction(
-            "p:Pool<1>",
+            "p:Pool<1,u32>",
             &format!("let q=alloc(p); for i in 0..{n} {{let v=read(p[q]);}} 0"),
         )
     };
@@ -1077,7 +1114,7 @@ fn bitmap_policies_are_independent_at_expansion_and_generation() {
     use stm_ir::PoolPolicy::*;
     let build = |len: u32, policy| {
         let source = format!(
-            "pub mod m {{ pub transaction f(p:Pool<{len}>) -> u32 {{let q=alloc(p); 0}} }}"
+            "pub mod m {{ pub transaction f(p:Pool<{len},u32>) -> u32 {{let q=alloc(p); 0}} }}"
         );
         stm_compiler::compile_for(source.parse().unwrap(), policy)
     };
@@ -1152,8 +1189,8 @@ fn worker_list_selection_is_explicit_and_shape_specific() {
     assert!(compile_for(dsl.tokens, WorkerFreeList(4)).is_err());
 
     let body = "pub mod m {
-        fn helper(p: Pool<7>) -> u32 { let q=alloc(p); free(p,q); 0 }
-        pub transaction f(p: Pool<7>) -> u32 { helper(p) }
+        fn helper(p: Pool<7,u32>) -> u32 { let q=alloc(p); free(p,q); 0 }
+        pub transaction f(p: Pool<7,u32>) -> u32 { helper(p) }
     }";
     let annotated = |s| format!("#[worker_lists({s})] {body}").parse().unwrap();
     let annotated_three = compile_for(annotated("3"), WorkerLists).unwrap();
@@ -1187,7 +1224,7 @@ fn worker_list_selection_is_explicit_and_shape_specific() {
     assert!(compile_for(annotated("8"), FreeList).is_ok());
 
     for (s, expected) in [(61, "limit 64"), (2147483647, "limit 256")] {
-        let large = body.replace("7>", "2147483647>");
+        let large = body.replace("Pool<7,", "Pool<2147483647,");
         let e = compile_for(large.parse().unwrap(), WorkerFreeList(s))
             .unwrap_err()
             .to_string();

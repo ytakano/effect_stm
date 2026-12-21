@@ -1,4 +1,4 @@
-stm::stm_module! {
+stm_fixtures::stm_module! {
     pub mod word_failures {
         pub struct Sample { valid: bool, count: u64 }
 
