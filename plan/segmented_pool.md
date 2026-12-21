@@ -161,7 +161,7 @@ RB2 からは TL2・NOrec の公開・取消しで版数が枯渇した場合に
 空き先頭と空き数への競合、ログ使用量、処理時間を測る。拡張時は予約、確保・初期化、公開、再投入を分けて測り、
 理論上限と実測値を区別する。公開済み区画の通常操作で実メモリ確保が0回であることを計数する。
 
-[実装計画の第7.12節](rust_stm_implementation_plan.md#712-固定長poolとsegmentedpoolの比較)に従い、OPT5 で固定した `SeqCst` の構成で固定長版と区画版を比較する。
+[実装計画の第7.12節](rust_stm_implementation_plan.md#712-固定長poolとsegmentedpoolの比較)に従い、OPT10 で固定した `SeqCst` の構成で固定長版と区画版を比較する。
 メモリ順序の最適化候補は STM 方式とストア構成ごとに WM2 の検証を通った範囲で、同じ構成の `SeqCst` 版と対にする。
 固定長版の検証結果を区画版に流用しない。参加できる候補がなくても `SeqCst` で D5b を完了できる。
 
@@ -169,8 +169,8 @@ RB2 からは TL2・NOrec の公開・取消しで版数が枯渇した場合に
 
 [実装計画の第9.2節](rust_stm_implementation_plan.md#92-実装順)に従い、M6-3a の後に D1〜D4 を `SeqCst` で実装・検証する。
 D4 の直後に[排他的リセット（RB1〜RB5）](counter_rebase.md)を実装した。I9、I10、I11 の順に区画版を拡張してから[版幅選択と64ビット版の保守（VW1〜VW4）](version_width.md)に進む。
-VW4 の実装を比較基準として保存し、[`SeqCst` を維持した最適化（OPT1〜OPT5）](seq_cst_optimization.md)を行う。
-OPT5 で採用構成（全候補を見送る場合は VW4）を固定し、WM1〜WM2 に進む。
+VW4 の実装を比較基準として保存し、[`SeqCst` を維持した最適化（OPT1〜OPT10）](seq_cst_optimization.md)を行う。
+OPT5 で維持した VW4 を比較元に区画版 TL2 などを再評価し、OPT10 で採用構成を固定して WM1〜WM2 に進む。
 WM2 完了後、M6-3b・M6-3c を経て、D5a と WM3a で測定を準備する。D5b は HX90 での本測定と再集計の段階で行う。
 
 | 段階 | 変更範囲 | 合格条件 |

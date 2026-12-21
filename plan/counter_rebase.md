@@ -7,7 +7,7 @@
 
 [区画追加の D4](segmented_pool.md#5-実装順とマージ条件) 完了後、まず32ビットの `SeqCst` 版で
 RB1〜RB5 を実装・検証した。区画版の拡張後、[版幅切替の VW1〜VW4](version_width.md) で追加した64ビット版にも
-同じ保守契約を適用し、続く [`SeqCst` を維持した最適化（OPT1〜OPT5）](seq_cst_optimization.md)でもこの契約を守る。
+同じ保守契約を適用し、続く [`SeqCst` を維持した最適化（OPT1〜OPT10）](seq_cst_optimization.md)でもこの契約を守る。
 RB1 の[固定長 TL2 と保守 API](../crates/stm-backends/README.md#固定長-tl2-の排他保守)、
 RB2 の[固定長 NOrec](../crates/stm-backends/README.md#固定長-norec-の排他保守)と[両方式の区画版](../crates/stm-host/README.md#区画版の排他保守と再開)、
 RB3 の[固定長 Multiverse](../crates/stm-backends/README.md#multiverse-の排他保守)と[固定長 2PLSF](../crates/stm-backends/README.md#2plsf-の排他保守)、
@@ -155,5 +155,5 @@ G05 と短縮試験の120・280・96行を確認する。
    64ビット版は版幅選択の専用ブランチで実装する。
 4. 版幅選択に入る前に、[区画版の7方式対応](https://github.com/ytakano/effect_stm/issues/9)、[空き管理の拡張と縮小](https://github.com/ytakano/effect_stm/issues/10)、[区画表のスナップショット](https://github.com/ytakano/effect_stm/issues/11)を順に統合する。
    その後、VW1〜VW4 で両幅の保守を検証し、VW4 の実装を OPT1〜OPT5 の比較基準として保存する。
-5. OPT5 で採用構成を固定する。全候補を見送る場合は VW4 の実装を使う。
+5. OPT5 で維持した VW4 を比較元に、OPT6〜OPT10 で再評価して採用構成を固定する。
    両幅で保守前の全利用者の停止と再共有後の開始に必要な同期をこの構成で確認し、[WM1〜WM2](rust_stm_implementation_plan.md#メモリ順序の検証と最適化) に引き継ぐ。

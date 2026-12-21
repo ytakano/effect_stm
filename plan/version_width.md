@@ -3,7 +3,7 @@
 [Issue #6](https://github.com/ytakano/effect_stm/issues/6) の版幅選択案と
 [Issue #7 の排他的リセット](counter_rebase.md)を併用する。
 32ビット版を既定に保ち、64ビット版でも枯渇前と枯渇後に同じ保守 API を提供する。
-[実装計画第9.2節](rust_stm_implementation_plan.md#92-実装順)の RB5 と区画版の拡張（#9〜#11）の後、[`SeqCst` を維持した最適化（OPT1〜OPT5）](seq_cst_optimization.md)の前に実装する。VW1〜VW4 が完了。
+[実装計画第9.2節](rust_stm_implementation_plan.md#92-実装順)の RB5 と区画版の拡張（#9〜#11）の後、[`SeqCst` を維持した最適化（OPT1〜OPT10）](seq_cst_optimization.md)の前に実装する。VW1〜VW4 が完了。
 
 [利用手順と保守費用](../docs/rebase.md)、[測定手順と資源差](../docs/version_width.md)、
 [両幅の試験と履歴再生](../crates/stm-conformance/README.md#版幅ごとの回帰試験)を参照。
@@ -87,5 +87,5 @@ Global Lock の幅は適用外と明記する。旧データは測定時のバ�
   同時有効化でも既存型の幅・配置が変わらず、対応外のターゲットで64ビット版が拒否されることを確認する。
   異なる幅の作業領域・区画の混用と、保守中の借用違反はコンパイル失敗例で検査する。
 
-OPT5 で採用構成を固定し、全候補を見送る場合は VW4 の実装をそのまま使う。
+OPT5 で維持した VW4 を比較元に、OPT6〜OPT10 で再評価して採用構成を固定する。
 この構成で両幅の保守前後の同期と検証範囲を確認し、WM1〜WM2 に引き継ぐ。
