@@ -88,3 +88,29 @@ transfer は TL2 で整列・ロック取得・自己ロックの版の照合を
 
 送金プローブのスタック書込みの観測値は初期化8,224〜69,760バイト、実行312〜480バイト。
 いずれも最大は Multiverse の64ビット型。実行1回で触れた範囲であり最悪時の保証はない。
+
+## 候補の分離と履歴検査
+
+不採用の経路は通常ビルドに入れない。再現用パッチは **VW4 専用**。
+リポジトリのルートから実験ごとに新しいコピーを作る。Git は親ディレクトリの HEAD を
+検出することがあるため、実験の識別には比較元の SHA、パッチのハッシュ、バイナリのハッシュを併記する。
+測定用バイナリを構築してから履歴検査を加える。
+
+```sh
+mkdir -p results/opt
+candidate=$(mktemp -d results/opt/trial-XXXXXXXX)
+git archive cf691ff Cargo.toml Cargo.lock crates bench | tar -x -C "$candidate"
+patch -d "$candidate" -p1 <bench/opt/log/mask.patch
+sha256sum bench/opt/log/mask.patch
+# 各候補で通常版の G05 を確認し、上記の対比較を行う。
+cat bench/opt/screen.rs >>"$candidate/crates/stm-conformance/tests/opacity/extensions.rs"
+cargo +stable test --locked --manifest-path "$candidate/Cargo.toml" \
+  -p stm-conformance --features model,version64 --test opacity opt_screen
+```
+
+[候補用の有限探索](screen.rs)は既存のスケジューラと接頭辞の判定器を用いる。
+2ワーカー、各1試行、実行可能なワーカー間の割込み最大2回で、C05〜C07、順序反転、中止、
+読取専用と破棄、sum8 と fill8 を Global Lock と TL2・NOrec の両幅で探索する。
+`target/stm-opacity/opt-*.txt` から先頭の `opt-` を除くと
+[全探索](../../crates/stm-conformance/README.md#版幅ごとの回帰試験)で対応するファイル名になる。
+区画版や保守前後を含む全探索の対象は採用構成とする。
