@@ -952,15 +952,12 @@ fn arena_helpers_preserve_shape_provenance_effects_and_hash() {
 
 #[test]
 fn pool_shape_provenance_and_reserved_names() {
-    let args = "p:Pool<2,u32>, q:Pool<2,u32>, a:Arena<2,u32>, x:Var<u32>";
+    let args = "p:Pool<2,u32>, q:Pool<2,u32>, x:Var<u32>";
     for body in [
         "let i=node(p,0); 1",
-        "let i=alloc(a); 1",
-        "let i=read(p.root); free(a,i); 1",
         "free(p,0); 1",
         "free(p,alloc(q)); 1",
         "write(q.tail,read(p.root)); 1",
-        "write(p.root,node(a,0)); 1",
         "write(x,alloc(p)); 1",
         "read(p[alloc(q)])",
         "read(p[alloc(p)].link[1])",
@@ -972,6 +969,14 @@ fn pool_shape_provenance_and_reserved_names() {
         "let free=0; free",
     ] {
         assert!(transaction(args, body).is_err(), "{body}");
+    }
+    assert!(transaction("a:Arena<2,u32>", "let i=alloc(a); 1").is_err());
+    for body in [
+        "let i=read(p.root); free(a,i); 1",
+        "write(p.root,node(a,0)); 1",
+    ] {
+        let err = transaction("p:Pool<2,u32>, a:Arena<2,u32>", body).unwrap_err();
+        assert!(!err.to_string().contains("one reserved region"), "{body}");
     }
     for invalid in [
         "Pool<0,u32>",
@@ -1005,27 +1010,33 @@ fn pool_shape_provenance_and_reserved_names() {
 
 #[test]
 fn pool_helpers_remap_regions_and_keep_private_registers_local() {
-    let source = |actual: &str| {
+    let source = |args: &str, actual: &str| {
         format!(
             "pub mod m {{
             fn set(p:Pool<4,u32>)->u32 {{
                 let q=alloc(p); write(p.tail,q); free(p,q); 1
             }}
-            pub transaction f(a:Pool<4,u32>, b:Pool<4,u32>, c:Pool<3,u32>, d:Arena<4,u32>)->u32 {{
+            pub transaction f({args})->u32 {{
                 let x=set({actual}); let y=set({actual}); x+y
             }}
         }}"
         )
     };
-    let compile_at = |actual| compile(source(actual).parse().unwrap());
-    for invalid in ["c", "d"] {
+    for invalid in ["c:Pool<3,u32>", "c:Arena<4,u32>"] {
         assert!(
-            compile_at(invalid)
+            compile(source(invalid, "c").parse().unwrap())
                 .unwrap_err()
                 .to_string()
                 .contains("matching shape")
         );
     }
+    let compile_at = |actual| {
+        compile(
+            source("a:Pool<4,u32>, b:Pool<4,u32>", actual)
+                .parse()
+                .unwrap(),
+        )
+    };
     let a = compile_at("a").unwrap().transactions.remove(0).program;
     let b = compile_at("b").unwrap().transactions.remove(0).program;
     assert_ne!(a.program_hash(), b.program_hash());

@@ -190,3 +190,41 @@ fn segmented_layout_cannot_expose_an_arena_into_its_header() {
         );
     }
 }
+
+#[test]
+fn transactions_and_unused_helpers_must_be_bindable_to_one_reservation() {
+    for (left, right) in [
+        ("Arena<2,u32>", "Pool<2,u32>"),
+        ("Arena<2,u32>", "Arena<3,u32>"),
+        ("Pool<2,u32>", "Pool<3,u32>"),
+        ("Arena<2,u32>", "Arena<2,Account>"),
+        ("Arena<2,u32>", "Pool<2,Node>"),
+    ] {
+        for (first, second) in [(left, right), (right, left)] {
+            let args = format!("a:{first}, fixed:Var<u64>, b:{second}");
+            for source in [
+                format!("pub transaction t({args})->u32{{0}}"),
+                format!("fn unused({args})->u32{{0}} pub transaction t()->u32{{0}}"),
+            ] {
+                let error = program(&format!("{TYPES} {source}")).unwrap_err();
+                assert!(
+                    error.to_string().contains("one reserved region"),
+                    "{source}: {error}"
+                );
+            }
+        }
+    }
+    for region in ["Arena<2,u32>", "Pool<2,u32>"] {
+        let p = program(&format!(
+            "fn copy(a:{region},b:{region})->u32 {{
+                let r=read(a.root);
+                write(b.root,null(b));
+                if is_null(r) {{ return 0; }}
+                1
+            }}
+            pub transaction t(x:{region},fixed:Var<u64>,y:{region})->u32{{copy(y,x)}}"
+        ))
+        .unwrap();
+        assert_eq!((p.effects().reads & 4, p.effects().writes), (4, 1));
+    }
+}

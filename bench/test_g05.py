@@ -260,6 +260,8 @@ class AuditTest(unittest.TestCase):
         for i, (tool, output) in enumerate([
             ("tree", ""), ("tree", "stm-bench v1.0.0"),
             ("tree", self.tools["tree"] + "stm-reference v1.0.0\n"),
+            ("tree", self.tools["tree"] + "stm-fixtures v1.0.0\n"),
+            ("objdump", self.tools["objdump"] + "stm_fixtures::hook\n"),
             ("objdump", self.tools["objdump"] + "stm_ir::execute\n"),
             ("nm", self.tools["nm"] + "stm_conformance::hook\n"),
             ("expand", "pub mod increment {}"), ("objdump", "unrelated"),

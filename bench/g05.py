@@ -32,7 +32,7 @@ def runtime_text(out, name):
     text = (out / name).read_text()
     if not text.strip():
         raise SystemExit(f"empty {name}")
-    if re.search(r"stm[-_](reference|ir|macros|compiler|conformance)\b", text):
+    if re.search(r"stm[-_](reference|ir|macros|compiler|conformance|fixtures)\b", text):
         raise SystemExit(f"unexpected dependency or symbol in {name}")
     return text
 

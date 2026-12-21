@@ -913,6 +913,8 @@ impl Builder<'_> {
         let mut cells = 0;
         let mut scalars = 0;
         let mut references = Vec::new();
+        let mut reservation = None;
+        let mut incompatible_region = None;
         while !args.is_empty() {
             let id = name(&args)?;
             args.parse::<Token![:]>()?;
@@ -1091,6 +1093,9 @@ impl Builder<'_> {
                     Binding::Value(value),
                 )
             };
+            if kind.is_region() && *reservation.get_or_insert(kind) != kind {
+                incompatible_region.get_or_insert(ty.span());
+            }
             self.bind(id, binding)?;
             if kind.is_pool() || kind.node_id().is_some() {
                 self.limits = Some(ExpansionLimits::default());
@@ -1142,6 +1147,14 @@ impl Builder<'_> {
                 };
                 Error::new(span, message)
             })?;
+        // Low-level TIR can describe independent regions for diagnostics.
+        // Keep its type and reference-domain errors ahead of the DSL check.
+        if let Some(span) = incompatible_region {
+            return Err(Error::new(
+                span,
+                "a layout has only one reserved region, so repeated Arena or Pool arguments must have the same kind, length and element type",
+            ));
+        }
         Ok(Lowered {
             program,
             spans: self.spans,
