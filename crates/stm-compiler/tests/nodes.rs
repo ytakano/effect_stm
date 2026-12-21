@@ -203,7 +203,6 @@ fn helpers_relocate_regions_and_preserve_source_order() {
 fn g01_reject_wrong_layout_membership_values_and_untyped_slot_uses() {
     for shape in [
         "Arena<1,Missing>",
-        "Arena<1,Kind>",
         "Arena<1,i32>",
         "Arena<1,u64>",
         "Arena<1,i64>",
@@ -212,7 +211,6 @@ fn g01_reject_wrong_layout_membership_values_and_untyped_slot_uses() {
         "Arena<0,Reading>",
         "Arena<1,0,Reading>",
         "Arena<1,3,Reading>",
-        "Pool<1,Kind>",
     ] {
         assert!(tx(&format!("a:{shape}"), "0").is_err(), "{shape}");
     }
@@ -597,11 +595,15 @@ fn samples_charge_every_conversion_and_revalidate_after_encoding() {
     use stm_ir::NodeField;
     let flag = NodeField {
         index: 0,
+        register: 0,
+        words: 1,
         word: 0,
         ty: Type::Bool,
     };
     let count = NodeField {
         index: 1,
+        register: 1,
+        words: 2,
         word: 1,
         ty: Type::U64,
     };
@@ -715,7 +717,20 @@ fn node_words_follow_the_declared_type_and_field_order_including_hashes() {
         (4, 5, Type::Bool),
         (5, 6, Type::U64),
     ]) {
-        assert_eq!(*step, Restore(stm_ir::NodeField { index, word, ty }));
+        assert_eq!(
+            *step,
+            Restore(stm_ir::NodeField {
+                index,
+                register: index,
+                word,
+                ty,
+                words: if matches!(ty, Type::U64 | Type::I64) {
+                    2
+                } else {
+                    1
+                }
+            })
+        );
     }
     let mut hashes = std::collections::HashSet::new();
     for policy in [
@@ -1066,4 +1081,186 @@ fn references_cannot_cross_regions_or_escape_transactions() {
             "{invalid}"
         );
     }
+}
+
+// The widest variant in registers differs from the widest one in words.
+const EVENT: &str = "pub enum Event {
+    Empty, Small { a:u32, b:bool, c:i32 }, Large { lo:u64, hi:i64 }
+}";
+
+#[test]
+fn enum_replacement_charges_the_full_span_and_one_conversion_per_direction() {
+    for (region, k, regs, reads) in [
+        ("Arena<4,Event>", 17, 18, 6),
+        ("Pool<4,Event>", 29, 22, 10),
+        ("SegmentedPool<2,2,Event>", 33, 26, 15),
+    ] {
+        let p = program(&format!(
+            "{EVENT}
+            pub transaction replace(p:{region}, x:Event)->Event {{
+                let r=read(p.root); let old=read(p[r]); write(p[r],x); old
+            }}"
+        ))
+        .unwrap();
+        let values = p.values();
+        let ty = Type::Enum(0);
+        assert_eq!(values.width(ty), Some(4));
+        assert_eq!(values.node_cells(0), Some(5));
+        assert_eq!(p.arguments()[0].node_type(None, values), Some(ty));
+        assert_eq!(p.arguments()[0].node_offset(None, values), Some(0));
+        assert_eq!(p.arguments()[0].node_offset(Some(0), values), None);
+        assert_eq!(p.expanded_len(), k);
+        assert_eq!(p.longest_path(), k);
+        assert_eq!(p.registers().len(), regs);
+        assert_eq!(
+            (p.effects().read_bound(), p.effects().write_bound()),
+            (reads, 5)
+        );
+        let field = values.node_fields(ty).unwrap().next().unwrap();
+        let mut read = (0..5).map(ReadValue).collect::<Vec<_>>();
+        read.push(Restore(field));
+        assert_eq!(p.node_operation(3).unwrap().steps, read);
+        let write = &p.node_operation(5).unwrap().steps;
+        assert_eq!(write[0], Encode(field));
+        assert!(write.ends_with(&(0..5).map(WriteValue).collect::<Vec<_>>()));
+    }
+}
+
+#[test]
+fn mixed_record_operands_skip_payload_registers_and_keep_reference_provenance() {
+    let p = program(&format!(
+        "
+        pub struct Entry {{ live:bool, event:Event, next:Ref<Entry>, item:Item, flag:Flag }}
+        {EVENT}
+        pub struct Item {{ id:u64, count:u32 }}
+        pub enum Flag {{ Off, On {{ n:u32 }} }}
+        pub transaction f(a:Arena<2,Entry>)->u32 {{
+            let r=node(a,0);
+            let x=read(a[r]);
+            let y=x;
+            write(a[r],y);
+            write(a[r].flag, x.flag);
+            match y.event {{
+                Event::Empty => {{ y.item.count }}
+                Event::Small {{a:v,b,c}} => {{ v }}
+                Event::Large {{lo,hi}} => {{ read(a[r].item.count) }}
+            }}
+        }}"
+    ))
+    .unwrap();
+    let values = p.values();
+    let region = p.arguments()[0];
+    assert_eq!(values.width(Type::Struct(0)), Some(10));
+    assert_eq!(values.node_cells(0), Some(12));
+    for (i, offset) in [0, 1, 6, 7, 7, 9, 10].into_iter().enumerate() {
+        assert_eq!(region.node_offset(Some(i as u8), values), Some(offset));
+    }
+    assert_eq!(
+        values.records[0].fields.as_ref(),
+        [
+            (0, Register(2)),
+            (1, Register(3)),
+            (2, Register(7)),
+            (3, Register(8)),
+            (4, Register(9)),
+            (5, Register(10)),
+        ]
+    );
+    assert!(
+        p.node_operation(2)
+            .unwrap()
+            .steps
+            .contains(&CheckRef(0, Register(7)))
+    );
+    assert!(p.instructions().contains(&CopyEnum {
+        dst: 13,
+        id: 1,
+        value: Register(3)
+    }));
+    assert!(
+        p.node_operation(10)
+            .unwrap()
+            .steps
+            .contains(&CheckRef(0, Register(17)))
+    );
+    // A two-word enum still has just one Encode step.
+    assert_eq!(p.node_operation(12).unwrap().steps.len(), 3);
+}
+
+#[test]
+fn enum_layout_is_nominal_even_when_only_the_neighbor_is_used() {
+    let hash = |event: &str| {
+        program(&format!(
+            "
+        pub struct Entry {{ event:Event, next:Ref<Entry> }}
+        {event}
+        pub transaction f(a:Arena<2,Entry>)->bool {{
+            let r=node(a,0); is_null(read(a[r].next))
+        }}"
+        ))
+        .unwrap()
+        .program_hash()
+    };
+    let h = hash(EVENT);
+    assert_eq!(h, hash(&format!("pub enum Other {{ A }} {EVENT}")));
+    assert_ne!(h, hash(&EVENT.replace("Empty", "Idle")));
+    assert_ne!(h, hash(&EVENT.replace("lo:u64", "lo:i64")));
+    assert_ne!(h, hash(&EVENT.replace("b:bool, c:i32", "c:i32, b:bool")));
+}
+
+#[test]
+fn enums_expose_no_raw_node_fields_or_implicit_conversions() {
+    for body in [
+        "read(a[r].tag)",
+        "read(a[r].lo)",
+        "read(a[r]).tag",
+        "write(a[r],0); 0",
+        "write(a[r],Twin::Empty); 0",
+        "let v=read(a[r]); v+1",
+        "let v=read(a[r]); match v { Event::Empty => {0} }",
+    ] {
+        assert!(
+            program(&format!(
+                "{EVENT} pub enum Twin {{ Empty }}
+            pub transaction f(a:Arena<1,Event>)->u32 {{let r=node(a,0); {body}}}"
+            ))
+            .is_err(),
+            "{body}"
+        );
+    }
+    for invalid in [
+        "pub enum Bad { More { value:Bad } } pub transaction f()->u32{0}",
+        "pub enum Bad { More { value:Event } } pub transaction f()->u32{0}",
+        "pub enum Bad<T> { More { value:T } } pub transaction f()->u32{0}",
+        "pub struct Bad { a:Event, b:Event, c:Event, d:Event, e:bool } pub transaction f()->u32{0}",
+        "pub transaction f(a:Pool<1,Entry>, x:Entry)->u32{0}",
+        "pub transaction f(a:Pool<1,Entry>)->Entry{read(a[alloc(a)])}",
+        "pub transaction f(a:Pool<1,Entry>)->u32{read(a[alloc(a)].event.tag)}",
+        "pub transaction f(a:Pool<1,Entry>)->u32{write(a[alloc(a)].event, 0);0}",
+    ] {
+        assert!(
+            program(&format!(
+                "{EVENT} pub struct Entry {{ event:Event }} {invalid}"
+            ))
+            .is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn enum_nodes_span_one_tag_through_fifteen_wide_payload_fields() {
+    let unit = tx("a:Arena<1,Kind>", "write(a[node(a,0)],Kind::Empty); 0").unwrap();
+    assert_eq!(unit.values().node_cells(6), Some(1));
+    let fields = (0..15).map(|i| format!("f{i}:i64,")).collect::<String>();
+    let p = program(&format!(
+        "pub enum Wide {{ All {{ {fields} }}, Empty }}
+        pub transaction f(a:Arena<1,Wide>)->Wide {{ read(a[node(a,0)]) }}"
+    ))
+    .unwrap();
+    assert_eq!(p.values().width(Type::Enum(0)), Some(16));
+    assert_eq!(p.values().node_cells(0), Some(31));
+    assert_eq!(p.effects().read_bound(), 31);
+    assert_eq!(p.registers().len(), 2 + 16 + 31);
+    assert_eq!(p.longest_path(), 2 + 31 + 1 + 1);
 }

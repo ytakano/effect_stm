@@ -796,6 +796,16 @@ STM_REPLAY="$(grep '^integers-i64-rem ' target/stm-opacity/integers-tl2-bounded.
     replay_tl2 -- --ignored --nocapture
 ```
 
+## 列挙型のノード
+
+[格納仕様](../../plan/enum_nodes.md)と[使用例](../stm-workloads/src/states.rs)を参照。
+全7方式の固定長・区画版、各語で交代する2試行の履歴、List と TreeMap の分岐を次のコマンドで検査する。
+
+```sh
+cargo +stable test --locked -p stm-conformance --features version64 --test state_nodes --test container_match
+cargo +stable test --locked -p stm-conformance --features version64 --test opacity enum_nodes
+```
+
 ## 型付き Arena
 
 [readings](../stm-workloads/src/readings.rs) は `Reading { id: u32, value: u32 }` を

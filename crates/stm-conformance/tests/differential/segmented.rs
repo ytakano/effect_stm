@@ -648,3 +648,6 @@ fn seglist_sweep<S: Image<22>>() {
 
 #[path = "segmented/policies.rs"]
 mod policies;
+
+#[path = "segmented/states.rs"]
+mod state_cases;

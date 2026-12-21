@@ -223,7 +223,7 @@ pub fn run_segmented_for_worker(
     let Argument::SegmentedPool(s, l, id) = program.arguments()[i] else {
         unreachable!()
     };
-    let cells = id.map_or(1, |id| word_count(&components(program, Type::Struct(id))));
+    let cells = id.map_or(1, |id| word_count(program, root_type(program, id)));
     let geometry = pool::Segments::new(l, s * l, program.pool_policy());
     let stride = 1 + cells as u128;
     let capacity = geometry.header + u128::from(s) * (u128::from(l) * stride + geometry.padding);
@@ -374,36 +374,159 @@ fn put_enum(enums: &mut Vec<Option<EnumValue>>, dst: usize, value: EnumValue) {
     enums[dst] = Some(value);
 }
 
-// Compute storage from the declaration, independently of the verifier's
-// expansion, offsets and register count. Each field occupies one or two words.
-fn word_count(fields: &[Type]) -> usize {
-    fields.len()
-        + fields
-            .iter()
-            .filter(|t| matches!(t, Type::I64 | Type::U64))
-            .count()
+// Compute storage independently of the verifier's expansion. A local enum
+// reserves one register per possible field. Its encoding instead reserves
+// enough 32-bit words for the largest variant, followed by zero padding.
+fn root_type(program: &VerifiedProgram, id: usize) -> Type {
+    match program.values().definitions[id] {
+        stm_ir::TypeDef::Struct(_) => Type::Struct(id),
+        stm_ir::TypeDef::Enum(_) => Type::Enum(id),
+    }
 }
 
-fn components(program: &VerifiedProgram, ty: Type) -> Vec<Type> {
-    if let Type::Struct(id) = ty {
-        program
-            .values()
-            .definitions
-            .structure(id)
-            .unwrap()
+fn word_count(program: &VerifiedProgram, ty: Type) -> usize {
+    let defs = &program.values().definitions;
+    let width = |record: &stm_ir::StructDef| {
+        record
             .fields
             .iter()
-            .flat_map(|&(_, ty)| components(program, ty))
-            .collect()
-    } else {
-        vec![ty]
+            .map(|f| word_count(program, f.1))
+            .sum::<usize>()
+    };
+    match ty {
+        Type::Struct(id) => width(defs.structure(id).unwrap()),
+        Type::Enum(id) => {
+            1 + defs
+                .enumeration(id)
+                .unwrap()
+                .variants
+                .iter()
+                .map(width)
+                .max()
+                .unwrap()
+        }
+        Type::U64 | Type::I64 => 2,
+        _ => 1,
     }
+}
+
+struct Leaf {
+    ty: Type,
+    register: usize,
+    word: usize,
+    cells: usize,
+}
+
+struct Layout<'a> {
+    program: &'a VerifiedProgram,
+    fields: Vec<Leaf>,
+    words: usize,
+    registers: usize,
+}
+
+impl<'a> Layout<'a> {
+    fn new(program: &'a VerifiedProgram, ty: Type) -> Self {
+        let mut shape = Self {
+            program,
+            fields: Vec::new(),
+            words: 0,
+            registers: 0,
+        };
+        shape.append(ty);
+        shape
+    }
+
+    fn append(&mut self, ty: Type) {
+        let defs = &self.program.values().definitions;
+        if let Type::Struct(id) = ty {
+            for (_, child) in &defs.structure(id).unwrap().fields {
+                self.append(*child);
+            }
+            return;
+        }
+        let cells = word_count(self.program, ty);
+        self.fields.push(Leaf {
+            ty,
+            register: self.registers,
+            word: self.words,
+            cells,
+        });
+        self.words += cells;
+        self.registers += match ty {
+            Type::Enum(id) => {
+                1 + defs
+                    .enumeration(id)
+                    .unwrap()
+                    .variants
+                    .iter()
+                    .map(|v| v.fields.len())
+                    .max()
+                    .unwrap()
+            }
+            _ => 1,
+        };
+    }
+}
+
+fn decode_scalar(ty: Type, words: &[u32]) -> Result<Scalar, Fault> {
+    let low = words[0];
+    Ok(match ty {
+        Type::Bool if low > 1 => return Err(Fault::OutOfBounds),
+        Type::Bool => Scalar::Bool(low == 1),
+        Type::U32 | Type::NodeRef(_) => Scalar::U32(low),
+        Type::I32 => Scalar::I32(i32::from_le_bytes(low.to_le_bytes())),
+        Type::U64 | Type::I64 => {
+            Scalar::bits(ty, i128::from(low) + i128::from(words[1]) * (1i128 << 32))
+        }
+        _ => unreachable!(),
+    })
+}
+
+fn decode_enum(program: &VerifiedProgram, id: usize, words: &[u32]) -> Result<EnumValue, Fault> {
+    let tag = words[0] as usize;
+    let variant = program
+        .values()
+        .definitions
+        .enumeration(id)
+        .unwrap()
+        .variants
+        .get(tag)
+        .ok_or(Fault::OutOfBounds)?;
+    let mut fields = Vec::with_capacity(variant.fields.len());
+    let mut cursor = 1;
+    for &(_, ty) in &variant.fields {
+        fields.push(decode_scalar(ty, &words[cursor..])?);
+        cursor += word_count(program, ty);
+    }
+    if words[cursor..].iter().any(|w| *w != 0) {
+        return Err(Fault::OutOfBounds);
+    }
+    Ok(EnumValue { tag, fields })
+}
+
+fn encode_scalar(field: Scalar, words: &mut [u32]) -> usize {
+    let radix = 1i128 << 32;
+    words[0] = match field {
+        Scalar::Bool(b) => u32::from(b),
+        _ => field.number().rem_euclid(radix) as u32,
+    };
+    if matches!(field, Scalar::I64(_) | Scalar::U64(_)) {
+        words[1] = field.number().div_euclid(radix).rem_euclid(radix) as u32;
+        2
+    } else {
+        1
+    }
+}
+
+enum FieldValue {
+    Scalar(Scalar),
+    Enum(EnumValue),
 }
 
 // The selector counts field declarations in preorder, including aggregate
 // fields. Only leaves consume words. Recompute both from the source types.
 fn selection(program: &VerifiedProgram, i: usize, field: Option<u8>) -> (usize, Type) {
-    let root = Type::Struct(program.arguments()[i].node_id().unwrap());
+    let root = root_type(program, program.arguments()[i].node_id().unwrap());
     let Some(field) = field else { return (0, root) };
     let mut pending = vec![root];
     let mut offset = 0;
@@ -416,7 +539,7 @@ fn selection(program: &VerifiedProgram, i: usize, field: Option<u8>) -> (usize, 
             let record = program.values().definitions.structure(id).unwrap();
             pending.extend(record.fields.iter().rev().map(|f| f.1));
         } else {
-            offset += word_count(&[ty]);
+            offset += word_count(program, ty);
         }
     }
     unreachable!()
@@ -432,46 +555,90 @@ fn charge(store: &mut impl Store, budget: &mut u32) -> Result<(), Fault> {
     Ok(())
 }
 
-fn read_node(
-    store: &mut impl Store,
-    budget: &mut u32,
-    base: usize,
-    fields: &[Type],
-    result: &mut [Scalar],
-) -> Result<(), Fault> {
-    let mut words = [0; 2 * stm_ir::MAX_SCALARS];
-    for (i, word) in words[..word_count(fields)].iter_mut().enumerate() {
-        charge(store, budget)?;
-        *word = store.read(base.checked_add(i).ok_or(Fault::OutOfBounds)?)?;
-    }
-    let mut cursor = 0;
-    for &ty in fields {
-        if ty == Type::Bool {
+impl Layout<'_> {
+    fn read_node(
+        &self,
+        store: &mut impl Store,
+        budget: &mut u32,
+        base: usize,
+        dst: usize,
+        registers: &mut [Scalar],
+        enums: &mut Vec<Option<EnumValue>>,
+    ) -> Result<(), Fault> {
+        let mut words = [0; 2 * stm_ir::MAX_SCALARS];
+        for (i, word) in words[..self.words].iter_mut().enumerate() {
             charge(store, budget)?;
-            if words[cursor] > 1 {
-                return Err(Fault::OutOfBounds);
+            *word = store.read(base.checked_add(i).ok_or(Fault::OutOfBounds)?)?;
+        }
+        for field in &self.fields {
+            if field.ty == Type::Bool {
+                charge(store, budget)?;
+                if words[field.word] > 1 {
+                    return Err(Fault::OutOfBounds);
+                }
             }
         }
-        cursor += 1 + usize::from(matches!(ty, Type::I64 | Type::U64));
-    }
-    let mut words = words.iter().copied();
-    for (dst, &ty) in result.iter_mut().zip(fields) {
-        let low = words.next().unwrap();
-        if !matches!(ty, Type::U32 | Type::NodeRef(_)) {
-            charge(store, budget)?;
-        }
-        *dst = match ty {
-            Type::Bool => Scalar::Bool(low == 1),
-            Type::U32 | Type::NodeRef(_) => Scalar::U32(low),
-            Type::I32 => Scalar::I32(i32::from_le_bytes(low.to_le_bytes())),
-            Type::U64 | Type::I64 => {
-                let high = words.next().unwrap();
-                Scalar::bits(ty, i128::from(low) + i128::from(high) * (1i128 << 32))
+        for f in &self.fields {
+            if !matches!(f.ty, Type::U32 | Type::NodeRef(_)) {
+                charge(store, budget)?;
             }
-            _ => unreachable!(),
-        };
+            let encoded = &words[f.word..f.word + f.cells];
+            if let Type::Enum(id) = f.ty {
+                put_enum(
+                    enums,
+                    dst + f.register,
+                    decode_enum(self.program, id, encoded)?,
+                );
+            } else {
+                registers[dst + f.register] = decode_scalar(f.ty, encoded)?;
+            }
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn write_node(
+        &self,
+        store: &mut impl Store,
+        budget: &mut u32,
+        base: usize,
+        source: impl Fn(usize, Type) -> FieldValue,
+        destination: Option<u32>,
+        region: &NodeRegion,
+    ) -> Result<(), Fault> {
+        let mut words = [0; 2 * stm_ir::MAX_SCALARS];
+        for (index, f) in self.fields.iter().enumerate() {
+            let encoded = &mut words[f.word..f.word + f.cells];
+            match source(index, f.ty) {
+                FieldValue::Scalar(field) => {
+                    if !matches!(field, Scalar::U32(_)) {
+                        charge(store, budget)?;
+                    }
+                    if encode_scalar(field, encoded) == 2 {
+                        charge(store, budget)?;
+                    }
+                }
+                FieldValue::Enum(value) => {
+                    charge(store, budget)?;
+                    encoded[0] = value.tag as u32;
+                    let mut pos = 1;
+                    for field in value.fields {
+                        pos += encode_scalar(field, &mut encoded[pos..]);
+                    }
+                }
+            }
+        }
+        let references = self
+            .fields
+            .iter()
+            .filter(|f| matches!(f.ty, Type::NodeRef(_)))
+            .map(|f| words[f.word]);
+        region.check(store, budget, destination, references)?;
+        for (i, &word) in words[..self.words].iter().enumerate() {
+            charge(store, budget)?;
+            store.write(base.checked_add(i).ok_or(Fault::OutOfBounds)?, word)?;
+        }
+        Ok(())
+    }
 }
 
 struct NodeRegion {
@@ -500,7 +667,7 @@ impl NodeRegion {
             base,
             segments,
             arena: !arg.is_pool(),
-            stride: 1 + word_count(&components(program, Type::Struct(arg.node_id().unwrap()))),
+            stride: 1 + word_count(program, root_type(program, arg.node_id().unwrap())),
         }
     }
 
@@ -558,47 +725,6 @@ impl NodeRegion {
     }
 }
 
-fn write_node(
-    store: &mut impl Store,
-    budget: &mut u32,
-    base: usize,
-    fields: impl Iterator<Item = Scalar>,
-    destination: Option<u32>,
-    region: &NodeRegion,
-    types: &[Type],
-) -> Result<(), Fault> {
-    let mut words = [0; 2 * stm_ir::MAX_SCALARS];
-    let mut count = 0;
-    for field in fields {
-        if !matches!(field, Scalar::U32(_)) {
-            charge(store, budget)?;
-        }
-        let radix = 1i128 << 32;
-        words[count] = match field {
-            Scalar::Bool(b) => u32::from(b),
-            _ => field.number().rem_euclid(radix) as u32,
-        };
-        count += 1;
-        if matches!(field, Scalar::I64(_) | Scalar::U64(_)) {
-            charge(store, budget)?;
-            words[count] = field.number().div_euclid(radix).rem_euclid(radix) as u32;
-            count += 1;
-        }
-    }
-    let mut offset = 0;
-    let references = types.iter().filter_map(|&ty| {
-        let word = words[offset];
-        offset += word_count(&[ty]);
-        matches!(ty, Type::NodeRef(_)).then_some(word)
-    });
-    region.check(store, budget, destination, references)?;
-    for (i, &word) in words[..count].iter().enumerate() {
-        charge(store, budget)?;
-        store.write(base.checked_add(i).ok_or(Fault::OutOfBounds)?, word)?;
-    }
-    Ok(())
-}
-
 fn evaluate(
     program: &VerifiedProgram,
     inputs: &[Input],
@@ -614,11 +740,9 @@ fn evaluate(
     };
     let arena = |i: usize| match (&inputs[i], program.arguments()[i]) {
         (Input::Arena(base), Argument::Arena(len)) => (*base, len, 1),
-        (Input::Arena(base), Argument::TypedArena(len, id)) => (
-            *base,
-            len,
-            word_count(&components(program, Type::Struct(id))),
-        ),
+        (Input::Arena(base), Argument::TypedArena(len, id)) => {
+            (*base, len, word_count(program, root_type(program, id)))
+        }
         _ => unreachable!("verified arena argument"),
     };
     // Only references use their raw u32 codes. Keep all scalar values typed.
@@ -634,6 +758,19 @@ fn evaluate(
     let mut returns = Vec::new();
     let mut pc = 0;
     while budget > 0 {
+        let enum_value = |v| match v {
+            Value::Scalar(i) => {
+                let Input::Enum { tag, fields, .. } = &inputs[i] else {
+                    unreachable!()
+                };
+                EnumValue {
+                    tag: *tag,
+                    fields: fields.clone(),
+                }
+            }
+            Value::Register(r) => enums[r].clone().unwrap(),
+            _ => unreachable!(),
+        };
         let instruction = program.instructions()[pc];
         if let Instruction::ReadNode { slot, .. } | Instruction::WriteNode { slot, .. } =
             instruction
@@ -642,36 +779,32 @@ fn evaluate(
                 unreachable!()
             };
             let base = slots[slot];
-            let fields = components(program, selection(program, i, field).1);
+            let layout = Layout::new(program, selection(program, i, field).1);
             let region = NodeRegion::new(program, inputs, i);
             match instruction {
                 Instruction::ReadNode { dst, .. } => {
-                    let result = &mut registers[dst..dst + fields.len()];
-                    read_node(store, &mut budget, base, &fields, result)?;
-                    let refs = fields
+                    layout.read_node(store, &mut budget, base, dst, &mut registers, &mut enums)?;
+                    let refs = layout
+                        .fields
                         .iter()
-                        .zip(result)
-                        .filter_map(|(ty, v)| matches!(ty, Type::NodeRef(_)).then(|| v.word()));
+                        .filter(|f| matches!(f.ty, Type::NodeRef(_)))
+                        .map(|f| registers[dst + f.register].word());
                     region.check(store, &mut budget, None, refs)?;
                 }
                 Instruction::WriteNode { value, .. } => {
                     let destination = (!region.arena).then(|| registers[slot].word());
-                    let source = (0..fields.len()).map(|j| {
+                    let source = |j: usize, ty: Type| {
                         let v = match value {
                             Value::Record(group) => program.values().records[group].fields[j].1,
                             scalar => scalar,
                         };
-                        operand(v, inputs, &registers, &payloads)
-                    });
-                    write_node(
-                        store,
-                        &mut budget,
-                        base,
-                        source,
-                        destination,
-                        &region,
-                        &fields,
-                    )?;
+                        if matches!(ty, Type::Enum(_)) {
+                            FieldValue::Enum(enum_value(v))
+                        } else {
+                            FieldValue::Scalar(operand(v, inputs, &registers, &payloads))
+                        }
+                    };
+                    layout.write_node(store, &mut budget, base, source, destination, &region)?;
                 }
                 _ => unreachable!(),
             }
@@ -689,16 +822,14 @@ fn evaluate(
             // of the generator's pool layout and the clear-step count.
             let (len, cells) = match program.arguments()[i] {
                 Argument::SegmentedPool(s, l, id) => {
-                    let cells = id.map_or(1, |id| {
-                        word_count(&components(program, Type::Struct(id))) as u32
-                    });
+                    let cells =
+                        id.map_or(1, |id| word_count(program, root_type(program, id)) as u32);
                     (s * l, cells)
                 }
                 Argument::Pool(len) => (len, 1),
-                Argument::TypedPool(len, id) => (
-                    len,
-                    word_count(&components(program, Type::Struct(id))) as u32,
-                ),
+                Argument::TypedPool(len, id) => {
+                    (len, word_count(program, root_type(program, id)) as u32)
+                }
                 _ => unreachable!(),
             };
             pool::Frame {
@@ -724,19 +855,6 @@ fn evaluate(
         let value = |v| operand(v, inputs, &registers, &payloads);
         let word = |v| value(v).word();
         let number = |v| value(v).number();
-        let enum_value = |v| match v {
-            Value::Scalar(i) => {
-                let Input::Enum { tag, fields, .. } = &inputs[i] else {
-                    unreachable!()
-                };
-                EnumValue {
-                    tag: *tag,
-                    fields: fields.clone(),
-                }
-            }
-            Value::Register(r) => enums[r].clone().unwrap(),
-            _ => unreachable!(),
-        };
         pc += 1;
         match instruction {
             Instruction::Reserve { .. } => {}

@@ -87,6 +87,13 @@ pub transaction register(value: u32, cancel: bool) -> u32 {
 
 [辞書の例](../crates/stm-workloads/src/dictionary.rs)のように整数、真偽値、スカラーを持つ構造体・列挙型を使える。
 構造体はフィールド順、列挙型は宣言順とその中のフィールド順で比較する。
+[列挙型の配置](enum_nodes.md)は型付きノードと共通で、コンテナの不正な表現は `Invalid` になる。
+[取引例](../crates/stm-conformance/tests/container_match.rs)のように、`match pending.pop_front()`
+や `match by_key.get(key)` で全バリアントを1回ずつ指定する。
+名前付きフィールドは `amount: prior` のように別名を付けられる。
+選んだアームだけを実行し、合流するアームは同じ型の値を返す。
+分岐と通常の合流で各1命令を数える。各経路の予算とログ上限は最大を取り、
+一時領域の上限には全アームの結果を含める。
 `stm::containers::Symbols::new(["z", "a"])` で重複のない表を取引外で作り、
 `Stm::<B>::with_symbols(&table)` に渡す。`table.id("a")` と `table.get(id)` で変換する。
 `SymbolId` は表内の登録順に並び、別表の ID は bind で拒否する。文字列を引く間は表を保持する。

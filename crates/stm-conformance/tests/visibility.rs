@@ -1026,6 +1026,23 @@ pub mod core {}
             }
         }
         pub transaction echo(p: Result) -> Result { exit(p) }
+        pub transaction replace(a: Arena<1, Result>, v: Result) -> Result {
+            let first = node(a, 0);
+            write(a[first], v);
+            read(a[first])
+        }
+    }
+}
+::renamed::stm_module! {
+    pub mod inbox {
+        pub enum Message { Empty, Count { n: u64 } }
+        pub store { queue: List<Message>, pool: Pool<2> }
+        pub transaction take() -> u64 {
+            match queue.pop_front() {
+                Message::Empty => { 0u64 }
+                Message::Count { n } => { n }
+            }
+        }
     }
 }
 fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> {

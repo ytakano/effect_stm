@@ -54,6 +54,8 @@ Linuxの本測定用PCの準備は[HX90の設定と復帰](bench/hx90.md)を参�
 [型付きノード](plan/typed_nodes.md)では、[Arena](crates/stm-workloads/src/readings.rs) と
 [世代付き参照を持つ Pool](crates/stm-workloads/src/chains.rs) に構造体を格納し、
 全体または1フィールドずつ読み書きできます。
+[列挙型のノード](plan/enum_nodes.md)では、Arena・Pool・区画版の値を丸ごと置き換え、
+`match` でバリアントごとの値を取得できます。
 [リストと二分探索木の例](crates/stm-conformance/README.md#型付きリストと二分探索木)では
 `id` だけで探索し、木から両子を持つ根を削除するときは後継の値全体を移します。
 [複数ワードの例](crates/stm-conformance/README.md#複数ワードの共有フィールド)では、

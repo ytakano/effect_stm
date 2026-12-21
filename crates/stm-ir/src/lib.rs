@@ -23,12 +23,12 @@ pub enum Argument {
     Cell,
     Array(u32),
     Arena(u32),
-    /// Length and nominal record ID.
+    /// Length and nominal node type ID.
     TypedArena(u32, usize),
     Pool(u32),
-    /// Length and nominal record ID. The policy belongs to the program.
+    /// Length and nominal node type ID. The policy belongs to the program.
     TypedPool(u32, usize),
-    /// Maximum segments, nodes per segment, optional record ID.
+    /// Maximum segments, nodes per segment, optional node type ID.
     SegmentedPool(u32, u32, Option<usize>),
     Scalar,
     Typed(Type),
@@ -47,12 +47,12 @@ impl Argument {
         }
     }
 
-    /// Select a complete record or one declared field. No raw offsets are
+    /// Select a complete node or one declared field. No raw offsets are
     /// accepted in the outer program.
     pub fn node_type(self, field: Option<u8>, values: &Values) -> Option<Type> {
         let id = self.node_id()?;
         match field {
-            None => values.node_cells(id).map(|_| Type::Struct(id)),
+            None => values.node_type(id),
             Some(j) => Some(values.projections(id)?.nth(usize::from(j))?.1),
         }
     }
@@ -63,7 +63,7 @@ impl Argument {
             None => 0,
             Some(j) => values.projections(id)?.nth(usize::from(j))?.0,
         };
-        Some(values.node_fields(Type::Struct(id))?.nth(index)?.word)
+        Some(values.node_fields(values.node_type(id)?)?.nth(index)?.word)
     }
 
     pub fn is_region(self) -> bool {
@@ -691,8 +691,8 @@ impl Program {
                     return Err(at(Error::Uninitialized));
                 }
                 let t = Type::Struct(record.id);
-                let components = values.components(t).ok_or_else(|| at(Error::InvalidType))?;
-                if Some(record.fields.len()) != values.width(t) {
+                let components = values.operands(t).ok_or_else(|| at(Error::InvalidType))?;
+                if record.fields.len() != components.clone().count() {
                     return Err(at(Error::TypeMismatch));
                 }
                 for (j, (&(field, v), expected)) in record.fields.iter().zip(components).enumerate()

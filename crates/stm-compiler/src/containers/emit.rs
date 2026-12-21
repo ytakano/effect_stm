@@ -33,11 +33,30 @@ fn codec(i: usize, defs: &Definitions, rt: &TokenStream) -> TokenStream {
     let def = &defs[i];
     let name = ident(def.name());
     let decl = crate::generate::declaration(def, rt);
-    let (t, variants) = match def {
+    let words = Ty::Value(match def {
+        TypeDef::Struct(_) => Type::Struct(i),
+        TypeDef::Enum(_) => Type::Enum(i),
+    })
+    .words(defs)
+    .unwrap() as usize;
+    let methods = codec_methods(i, defs, words);
+    quote! {
+        #[derive(#rt::__core::cmp::PartialOrd,#rt::__core::cmp::Ord)]
+        #decl
+        impl __c::Codec for #name {
+            const WORDS:__p::usize=#words;
+            #methods
+        }
+    }
+}
+
+// Node reservations use the same representation through a private trait.
+// Only the store DSL exposes Codec implementations for its generated types.
+pub(crate) fn codec_methods(i: usize, defs: &Definitions, words: usize) -> TokenStream {
+    let (t, variants) = match &defs[i] {
         TypeDef::Struct(s) => (Type::Struct(i), std::slice::from_ref(s)),
         TypeDef::Enum(e) => (Type::Enum(i), e.variants.as_slice()),
     };
-    let words = Ty::Value(t).words(defs).unwrap() as usize;
     let tagged = matches!(t, Type::Enum(_));
     let mut enc = vec![];
     let mut dec = vec![];
@@ -69,7 +88,8 @@ fn codec(i: usize, defs: &Definitions, rt: &TokenStream) -> TokenStream {
                 if __input[#offset..].iter().any(|&w|w!=0) {return __r::Err(__c::Failure::Invalid);}
             }
         });
-        enc.push(quote!(#constructor {#(#bindings),*} => {#store_tag #(#writes)*}));
+        let padding = (offset < words).then(|| quote!(__out[#offset..].fill(0);));
+        enc.push(quote!(#constructor {#(#bindings),*} => {#store_tag #(#writes)* #padding}));
         let decode = quote!({#check_padding __r::Ok(#constructor {#(#reads),*})});
         dec.push(if tagged {
             quote!(#tag=>#decode,)
@@ -83,19 +103,13 @@ fn codec(i: usize, defs: &Definitions, rt: &TokenStream) -> TokenStream {
         quote!(#(#dec)*)
     };
     quote! {
-        #[derive(#rt::__core::cmp::PartialOrd,#rt::__core::cmp::Ord)]
-        #decl
-        impl __c::Codec for #name {
-            const WORDS:__p::usize=#words;
-            fn encode(self,__out:&mut [__p::u32]) {
-                if __out.len()!=#words {return;}
-                __out.fill(0);
-                match self {#(#enc),*}
-            }
-            fn decode(__input:&[__p::u32])->__c::Result<Self>{
-                if __input.len()!=#words {return __r::Err(__c::Failure::Invalid);}
-                #decode
-            }
+        fn encode(self,__out:&mut [__p::u32]) {
+            if __out.len()!=#words {return;}
+            match self {#(#enc),*}
+        }
+        fn decode(__input:&[__p::u32])->__c::Result<Self>{
+            if __input.len()!=#words {return __r::Err(__c::Failure::Invalid);}
+            #decode
         }
     }
 }
@@ -113,6 +127,7 @@ pub(super) fn module(m: &Module, rt: TokenStream) -> TokenStream {
     quote! {
         pub mod #name {
             use #rt::containers as __c;
+            use #rt::__core::iter::Iterator as _;
             use #rt::__core::{primitive as __p,result::Result as __r};
             pub use __c::{Context,SymbolId,FixedStr};
             #(#codecs)*
@@ -296,6 +311,39 @@ fn step(store: &Store, pc: usize, s: &Step, rt: &TokenStream) -> TokenStream {
                 }
             }
         }
+        Step::Match {
+            subject,
+            id,
+            ref arms,
+            output,
+        } => {
+            let subject = reg(subject);
+            let def = store.definitions().enumeration(id).unwrap();
+            let name = ident(&def.name);
+            let cases = def.variants.iter().zip(arms).map(|(v, arm)| {
+                let variant = ident(&v.name);
+                let fields = v.fields.iter().enumerate().map(|(i, (field, _))| {
+                    let field = ident(field);
+                    let binding = reg(pc + i);
+                    quote!(#field: #binding)
+                });
+                let base = pc + v.fields.len();
+                let body = arm
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| step(store, base + i, s, rt));
+                quote!(super::#name::#variant { #(#fields),* } => { #(#body)* })
+            });
+            let dispatch = quote!(match #subject { #(#cases),* });
+            if output.is_none() {
+                return quote!(tx.tick()?; #dispatch);
+            }
+            dispatch
+        }
+        Step::Yield(r) => {
+            let r = reg(r);
+            return quote!(tx.tick()?; #r);
+        }
         Step::Guard(cond, code) => {
             let cond = reg(cond);
             let f = failure(code);
@@ -308,15 +356,15 @@ fn step(store: &Store, pc: usize, s: &Step, rt: &TokenStream) -> TokenStream {
         }
         Step::Abort(r) => {
             let f = failure(Some(r));
-            return quote!(tx.tick()?;#f);
+            return quote!(tx.tick()?;return #f;);
         }
         Step::Retry => {
             let f = failure(None);
-            return quote!(tx.tick()?;#f);
+            return quote!(tx.tick()?;return #f;);
         }
         Step::Return(r) => {
             let r = reg(r);
-            return quote!(tx.tick()?;__r::Ok(#r));
+            return quote!(tx.tick()?;return __r::Ok(#r););
         }
     };
     quote!(tx.tick()?;let #dst=#value;)
@@ -363,7 +411,7 @@ fn transaction(tx: &Transaction, store: &Store, rt: &TokenStream) -> TokenStream
                 fn run_inner<const R:__p::usize,const W:__p::usize,const M:__p::bool>(&self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy)->__c::Report<#output>{
                     use #rt::__core::option::Option::{None,Some};
                     let db=&self.db.0;
-                    let mut retries=__c::Retries::default();
+                    let mut retries=<__c::Retries as #rt::__core::default::Default>::default();
                     loop {
                         let mut shortage=None;
                         let result=match db.begin(cx) {

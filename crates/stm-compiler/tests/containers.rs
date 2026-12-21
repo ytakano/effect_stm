@@ -230,3 +230,95 @@ fn typed_scan_operands_are_not_parsed_as_limits() {
     assert_eq!(limits, [4, 8]);
     assert!(compile(source(fields, "t.range(-1i64,5i64,8u64)")).is_err());
 }
+
+fn match_source(body: &str) -> proc_macro2::TokenStream {
+    format!(
+        "pub mod jobs {{
+            pub enum Job {{ Idle, Ready {{ key: u32, valid: bool }} }}
+            pub enum Other {{ Idle }}
+            pub store {{ last: Var }}
+            pub transaction choose(job: Job, fallback: u32) -> u32 {{ {body} }}
+        }}"
+    )
+    .parse()
+    .unwrap()
+}
+
+#[test]
+fn matches_require_complete_patterns_and_scoped_typed_arms() {
+    for body in [
+        "match fallback { Job::Idle => { 0 } }",
+        "match job { Job::Idle => { 0 } }",
+        "match job { Other::Idle => { 0 } Job::Ready {key,valid} => {key} }",
+        "match job { Job::Idle => { 0 } Job::Ready {key,valid} => {key} Job::Idle => { 1 } }",
+        "match job { Job::Idle => {0} Job::Ready {key} => {key} }",
+        "match job { Job::Idle => {0} Job::Ready {key,valid,key:k} => {key} }",
+        "match job { Job::Idle => {0} Job::Ready {key,valid:v,other} => {key} }",
+        "match job { Job::Idle => {0} Job::Ready {key,valid:key} => {key} }",
+        "match job { Job::Idle => {0} Job::Ready {key:fallback,valid} => {fallback} }",
+        "match job { Job::Idle => {0} Job::Ready {key:last,valid} => {0} }",
+        "match job { Job::Idle => {0} Job::Ready {key,valid} => {valid} }",
+        "match job { Job::Idle => {0} Job::Ready {key,valid} => {return valid;} }",
+        "match job { Job::Idle => {0} Job::Ready {key,valid} => {write(last, valid); key} }",
+        "match job { Job::Idle => {0} Job::Ready {key,valid} => {side_effect(); key} }",
+        "match job { Job::Ready {key,valid} => {key} Job::Idle => {key} }",
+        "match job { Job::Ready {key,valid} => {key} Job::Idle => {0} }; key",
+        "match job { Job::Ready {key,valid} => {key} _ => {0} }",
+        "match job { Job::Ready {key,valid} if valid => {key} Job::Idle => {0} }",
+        "match job { Job::Ready {key,valid} => {abort(key);} Job::Idle => {retry();} }; 0",
+    ] {
+        assert!(generated_source(match_source(body)).is_err(), "{body}");
+    }
+}
+
+#[test]
+fn bounds_count_all_code_but_only_the_longest_reachable_path() {
+    let source = match_source(
+        "let n = match job {
+            Job::Ready {key,valid} => {write(last,key); write(last,key); return key;}
+            Job::Idle => {fallback}
+        };
+        write(last,n);
+        n",
+    );
+    let m = compile(source).unwrap();
+    let bounds = m.transactions[0].bounds;
+    // Ready: match, two writes at two ticks each, return.
+    // Idle: match, yield, write, return.
+    assert_eq!((bounds.reads, bounds.writes, bounds.ticks), (1, 2, 6));
+    let body = |n| {
+        format!(
+            "match job {{
+            Job::Ready {{key,valid}} => {{ {} key }}
+            Job::Idle => {{ {} fallback }}
+        }}",
+            "write(last,key);".repeat(n),
+            "write(last,fallback);".repeat(n)
+        )
+    };
+    assert!(compile(match_source(&body(125))).is_ok());
+    assert!(compile(match_source(&body(126))).is_err());
+    let deep = format!(
+        "{}fallback{}",
+        "match job { Job::Idle => {".repeat(35),
+        "} Job::Ready {key,valid} => {0} }".repeat(35)
+    );
+    assert!(compile(match_source(&deep)).is_err());
+}
+
+#[test]
+fn match_fingerprint_tracks_selected_values_but_ignores_aliases_and_arm_order() {
+    let hash = |body| {
+        let module = compile(match_source(body)).unwrap();
+        module.transactions[0].program_hash(&module.store)
+    };
+    let original = hash("match job { Job::Idle => {fallback} Job::Ready {key, valid} => {key} }");
+    assert_eq!(
+        original,
+        hash("match job { Job::Ready {valid, key: k} => {k} Job::Idle => {fallback} }")
+    );
+    assert_ne!(
+        original,
+        hash("match job { Job::Idle => {fallback} Job::Ready {key, valid} => {fallback} }")
+    );
+}

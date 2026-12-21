@@ -285,7 +285,7 @@ impl VerifiedProgram {
                         }
                     }
                     if let Some(id) = record {
-                        hash.ty(Type::Struct(*id));
+                        hash.ty(self.values().node_type(*id).unwrap());
                         hash.number(self.values().node_cells(*id).unwrap());
                     } else {
                         hash.ty(Type::U32);
@@ -294,7 +294,7 @@ impl VerifiedProgram {
                 Argument::Pool(len) | Argument::TypedPool(len, _) => {
                     if let Some(id) = arg.node_id() {
                         hash.byte(11);
-                        hash.ty(Type::Struct(id));
+                        hash.ty(self.values().node_type(id).unwrap());
                         hash.number(self.values().node_cells(id).unwrap());
                     } else {
                         hash.byte(12);
@@ -319,7 +319,7 @@ impl VerifiedProgram {
                 }
                 Argument::TypedArena(len, id) => {
                     hash.byte(14);
-                    hash.ty(Type::Struct(*id));
+                    hash.ty(self.values().node_type(*id).unwrap());
                     for byte in len.to_le_bytes() {
                         hash.byte(byte);
                     }
@@ -575,7 +575,7 @@ impl VerifiedProgram {
             for i in 0..hash.definitions.len() {
                 if let Some(def) = self.values().definitions.structure(hash.definitions[i]) {
                     for (_, t) in &def.fields {
-                        if let Type::Struct(id) = t {
+                        if let Type::Struct(id) | Type::Enum(id) = t {
                             hash.ids.entry(*id).or_insert_with(|| {
                                 hash.definitions.push(*id);
                                 hash.definitions.len() - 1
