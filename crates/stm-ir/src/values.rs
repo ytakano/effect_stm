@@ -295,10 +295,7 @@ impl Definitions {
 }
 
 fn scalar_words(ty: Type) -> usize {
-    match ty {
-        Type::U64 | Type::I64 => 2,
-        _ => 1,
-    }
+    ty.scalar_words() as usize
 }
 
 impl EnumDef {

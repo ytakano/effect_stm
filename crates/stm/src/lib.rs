@@ -77,7 +77,8 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 ///
 /// # Values and control flow
 ///
-/// Inputs and results can be `u32`, `i32`, `u64`, `i64`, `bool` or module-local structs such as
+/// Inputs and results can be `bool`, signed and unsigned 8-, 16-, 32- and
+/// 64-bit integers or module-local structs such as
 /// `pub struct Update { next: u32, enabled: bool }`. The macro generates a
 /// public Copy type for these value records. Construct it by naming every
 /// field exactly once. Expressions run in source order. Access a field with
@@ -156,10 +157,11 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// A failed attempt publishes none of these writes. The reservation is
 /// exclusive with a pool, and ordinary handles must lie outside its range.
 ///
-/// In records, `Ref<Node>`, `bool`, `u32` and `i32` occupy one cell each.
+/// In records, `Ref<Node>`, `bool` and integers up to 32 bits occupy one cell
+/// each. Unused upper bits must be zero, even for negative values.
 /// A `u64` or `i64` occupies two consecutive cells, low word first. Signed
 /// integers use two's complement. All selected cells are read before
-/// validating booleans (only 0 and 1 are valid) and reconstructing values.
+/// checking upper bits and booleans (0 or 1) and reconstructing values.
 /// Reference fields belong to the same region as their containing node.
 /// References cannot cross the transaction boundary.
 ///

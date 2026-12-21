@@ -104,21 +104,37 @@ pub fn generated_source(module: &Module) -> TokenStream {
     emit(module, &[], quote!(::stm))
 }
 
+pub(super) fn scalar_ident(ty: Type) -> Ident {
+    let (name, _) = crate::SCALARS
+        .iter()
+        .find(|(_, t)| *t == ty)
+        .expect("scalar type");
+    Ident::new(name, Span::call_site())
+}
+
+pub(super) fn literal(value: Value) -> TokenStream {
+    match value {
+        Value::Constant(n) => quote!(#n),
+        Value::U8(n) => quote!(#n),
+        Value::I8(n) => quote!(#n),
+        Value::U16(n) => quote!(#n),
+        Value::I16(n) => quote!(#n),
+        Value::I32(n) => quote!(#n),
+        Value::U64(n) => quote!(#n),
+        Value::I64(n) => quote!(#n),
+        Value::Bool(b) => quote!(#b),
+        _ => unreachable!("verified literal"),
+    }
+}
+
 pub(super) fn declaration(def: &stm_ir::TypeDef, runtime: &TokenStream) -> TokenStream {
     let name = Ident::new(def.name(), Span::call_site());
     let fields = |d: &stm_ir::StructDef, public: bool| {
         let visibility = public.then(|| quote!(pub));
         let fields = d.fields.iter().map(|(name, ty)| {
             let name = Ident::new(name, Span::call_site());
-            let ty = match ty {
-                Type::U32 => quote!(#runtime::__core::primitive::u32),
-                Type::I32 => quote!(#runtime::__core::primitive::i32),
-                Type::U64 => quote!(#runtime::__core::primitive::u64),
-                Type::I64 => quote!(#runtime::__core::primitive::i64),
-                Type::Bool => quote!(#runtime::__core::primitive::bool),
-                _ => unreachable!(),
-            };
-            quote!(#visibility #name:#ty,)
+            let ty = scalar_ident(*ty);
+            quote!(#visibility #name:#runtime::__core::primitive::#ty,)
         });
         quote!({#(#fields)*})
     };
@@ -285,11 +301,11 @@ fn rust_type(program: &VerifiedProgram, ty: Type) -> TokenStream {
             quote!(super::#name)
         }
         Type::Slot(_) | Type::RefSlot(_) | Type::NodeSlot(..) => quote!(primitive::usize),
-        Type::Bool => quote!(primitive::bool),
-        Type::I32 => quote!(primitive::i32),
-        Type::U64 => quote!(primitive::u64),
-        Type::I64 => quote!(primitive::i64),
-        Type::U32 | Type::Ref(_) => quote!(primitive::u32),
+        Type::Ref(_) => quote!(primitive::u32),
+        scalar => {
+            let ty = scalar_ident(scalar);
+            quote!(primitive::#ty)
+        }
     }
 }
 
@@ -551,16 +567,12 @@ fn value(program: &VerifiedProgram, v: Value) -> TokenStream {
             });
             quote!(#ty { #(#fields)* })
         }
-        Value::Constant(n) => quote!(#n),
-        Value::I32(n) => quote!(#n),
-        Value::U64(n) => quote!(#n),
-        Value::I64(n) => quote!(#n),
-        Value::Bool(b) => quote!(#b),
         Value::Scalar(i) => {
             let arg = argument(i);
             quote!(self.#arg)
         }
         Value::Register(i) => TokenTree::Ident(register(i)).into(),
+        v => literal(v),
     }
 }
 
@@ -965,6 +977,10 @@ fn node_offset(program: &VerifiedProgram, i: usize, field: Option<u8>) -> usize 
         .unwrap()
 }
 
+fn small_word_mask(ty: Type) -> u32 {
+    (1u32 << ty.integer_bits().expect("small integer")) - 1
+}
+
 fn node_access(
     program: &VerifiedProgram,
     op: Instruction,
@@ -1016,6 +1032,11 @@ fn node_access(
             let word = raw(j);
             quote!(if #word > 1 {return Err(Fault::OutOfBounds);})
         }
+        (Instruction::ReadNode { .. }, CheckSmall(f)) => {
+            let word = raw(f.word);
+            let max = small_word_mask(f.ty);
+            quote!(if #word > #max {return Err(Fault::OutOfBounds);})
+        }
         (Instruction::ReadNode { dst, .. }, Restore(f)) => {
             let reg = register(dst + f.register);
             let low = raw(f.word);
@@ -1027,7 +1048,10 @@ fn node_access(
                     quote!(<#ty as _EnumValue>::decode(&[#(#words),*]).map_err(|_| Fault::OutOfBounds)?)
                 }
                 Type::Bool => quote!(#low != 0),
-                Type::I32 => quote!(#low as primitive::i32),
+                ty if ty == Type::I32 || ty.is_small_integer() => {
+                    let ty = rust_type(program, ty);
+                    quote!(#low as #ty)
+                }
                 Type::U64 | Type::I64 => {
                     let ty = rust_type(program, f.ty);
                     quote!((#low as #ty) | ((#high as #ty) << 32))
@@ -1053,6 +1077,10 @@ fn node_access(
             let word = raw(f.word + usize::from(high));
             if high {
                 quote!(let #word = ((#field) >> 32) as primitive::u32;)
+            } else if f.ty.is_small_integer() && f.ty.is_signed() {
+                // The storage word contains only the source width's two's complement bits.
+                let mask = small_word_mask(f.ty);
+                quote!(let #word = ((#field) as primitive::u32) & #mask;)
             } else {
                 quote!(let #word = (#field) as primitive::u32;)
             }

@@ -24,6 +24,10 @@ pub enum Input {
         worker: usize,
     },
     Scalar(u32),
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
     I32(i32),
     U64(u64),
     I64(i64),
@@ -42,6 +46,10 @@ pub enum Input {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output {
     U32(u32),
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
     I32(i32),
     U64(u64),
     I64(i64),
@@ -60,6 +68,10 @@ pub enum Output {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scalar {
     U32(u32),
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
     I32(i32),
     U64(u64),
     I64(i64),
@@ -76,6 +88,10 @@ impl Scalar {
     fn number(self) -> i128 {
         match self {
             Self::U32(n) => n.into(),
+            Self::U8(n) => n.into(),
+            Self::I8(n) => n.into(),
+            Self::U16(n) => n.into(),
+            Self::I16(n) => n.into(),
             Self::I32(n) => n.into(),
             Self::U64(n) => n.into(),
             Self::I64(n) => n.into(),
@@ -87,6 +103,10 @@ impl Scalar {
     fn checked(ty: Type, n: i128) -> Result<Self, Fault> {
         match ty {
             Type::U32 => u32::try_from(n).map(Self::U32),
+            Type::U8 => u8::try_from(n).map(Self::U8),
+            Type::I8 => i8::try_from(n).map(Self::I8),
+            Type::U16 => u16::try_from(n).map(Self::U16),
+            Type::I16 => i16::try_from(n).map(Self::I16),
             Type::I32 => i32::try_from(n).map(Self::I32),
             Type::U64 => u64::try_from(n).map(Self::U64),
             Type::I64 => i64::try_from(n).map(Self::I64),
@@ -99,6 +119,10 @@ impl Scalar {
     fn bits(ty: Type, n: i128) -> Self {
         match ty {
             Type::U32 => Self::U32(n as u32),
+            Type::U8 => Self::U8(n as u8),
+            Type::I8 => Self::I8(n as i8),
+            Type::U16 => Self::U16(n as u16),
+            Type::I16 => Self::I16(n as i16),
             Type::I32 => Self::I32(n as i32),
             Type::U64 => Self::U64(n as u64),
             Type::I64 => Self::I64(n as i64),
@@ -109,6 +133,10 @@ impl Scalar {
     fn ty(self) -> Type {
         match self {
             Self::U32(_) => Type::U32,
+            Self::U8(_) => Type::U8,
+            Self::I8(_) => Type::I8,
+            Self::U16(_) => Type::U16,
+            Self::I16(_) => Type::I16,
             Self::I32(_) => Type::I32,
             Self::U64(_) => Type::U64,
             Self::I64(_) => Type::I64,
@@ -387,6 +415,10 @@ fn checked_request(
             pair,
             (Input::SegmentedPool { .. }, Argument::SegmentedPool(..))
                 | (Input::Scalar(_), Argument::Scalar)
+                | (Input::U8(_), Argument::Typed(Type::U8))
+                | (Input::I8(_), Argument::Typed(Type::I8))
+                | (Input::U16(_), Argument::Typed(Type::U16))
+                | (Input::I16(_), Argument::Typed(Type::I16))
                 | (Input::I32(_), Argument::Typed(Type::I32))
                 | (Input::U64(_), Argument::Typed(Type::U64))
                 | (Input::I64(_), Argument::Typed(Type::I64))
@@ -466,8 +498,7 @@ fn word_count(program: &VerifiedProgram, ty: Type) -> usize {
                 .max()
                 .unwrap()
         }
-        Type::U64 | Type::I64 => 2,
-        _ => 1,
+        _ => ty.scalar_words() as usize,
     }
 }
 
@@ -529,9 +560,24 @@ impl<'a> Layout<'a> {
     }
 }
 
+fn check_word(ty: Type, word: u32) -> Result<(), Fault> {
+    let bits = match ty {
+        Type::Bool => 1,
+        _ => ty.integer_bits().expect("verified small integer"),
+    };
+    if word >> bits != 0 {
+        return Err(Fault::OutOfBounds);
+    }
+    Ok(())
+}
+
 fn decode_scalar(ty: Type, words: &[u32]) -> Result<Scalar, Fault> {
     let low = words[0];
     Ok(match ty {
+        t if t.is_small_integer() => {
+            check_word(t, low)?;
+            Scalar::bits(t, low.into())
+        }
         Type::Bool if low > 1 => return Err(Fault::OutOfBounds),
         Type::Bool => Scalar::Bool(low == 1),
         Type::U32 | Type::NodeRef(_) => Scalar::U32(low),
@@ -569,9 +615,13 @@ fn encode_scalar(field: Scalar, words: &mut [u32]) -> usize {
     let radix = 1i128 << 32;
     words[0] = match field {
         Scalar::Bool(b) => u32::from(b),
+        v if v.ty().is_small_integer() => {
+            let width = v.ty().integer_bits().unwrap();
+            v.number().rem_euclid(1i128 << width) as u32
+        }
         _ => field.number().rem_euclid(radix) as u32,
     };
-    if matches!(field, Scalar::I64(_) | Scalar::U64(_)) {
+    if field.ty().scalar_words() == 2 {
         words[1] = field.number().div_euclid(radix).rem_euclid(radix) as u32;
         2
     } else {
@@ -632,11 +682,9 @@ impl Layout<'_> {
             *word = store.read(base.checked_add(i).ok_or(Fault::OutOfBounds)?)?;
         }
         for field in &self.fields {
-            if field.ty == Type::Bool {
+            if field.ty == Type::Bool || field.ty.is_small_integer() {
                 charge(store, budget)?;
-                if words[field.word] > 1 {
-                    return Err(Fault::OutOfBounds);
-                }
+                check_word(field.ty, words[field.word])?;
             }
         }
         for f in &self.fields {
@@ -1093,11 +1141,7 @@ fn evaluate(
                     }
                     Expression::CheckedShl(a, b) | Expression::CheckedShr(a, b) => {
                         let (a, b) = (number(a), word(b));
-                        let width = if matches!(ty, Type::I32 | Type::U32) {
-                            32
-                        } else {
-                            64
-                        };
+                        let width = ty.integer_bits().expect("verified integer");
                         if b >= width {
                             return Err(Fault::Arithmetic);
                         }
@@ -1173,6 +1217,10 @@ fn evaluate(
                 let Some((dst, end, _)) = target else {
                     return Ok(match result {
                         Scalar::U32(n) => Output::U32(n),
+                        Scalar::U8(n) => Output::U8(n),
+                        Scalar::I8(n) => Output::I8(n),
+                        Scalar::U16(n) => Output::U16(n),
+                        Scalar::I16(n) => Output::I16(n),
                         Scalar::I32(n) => Output::I32(n),
                         Scalar::U64(n) => Output::U64(n),
                         Scalar::I64(n) => Output::I64(n),
@@ -1192,12 +1240,20 @@ fn evaluate(
 fn operand(v: Value, inputs: &[Input], registers: &[Scalar], payloads: &[Vec<Scalar>]) -> Scalar {
     match v {
         Value::Constant(n) => Scalar::U32(n),
+        Value::U8(n) => Scalar::U8(n),
+        Value::I8(n) => Scalar::I8(n),
+        Value::U16(n) => Scalar::U16(n),
+        Value::I16(n) => Scalar::I16(n),
         Value::I32(n) => Scalar::I32(n),
         Value::U64(n) => Scalar::U64(n),
         Value::I64(n) => Scalar::I64(n),
         Value::Bool(b) => Scalar::Bool(b),
         Value::Scalar(i) => match inputs[i] {
             Input::Scalar(n) => Scalar::U32(n),
+            Input::U8(n) => Scalar::U8(n),
+            Input::I8(n) => Scalar::I8(n),
+            Input::U16(n) => Scalar::U16(n),
+            Input::I16(n) => Scalar::I16(n),
             Input::I32(n) => Scalar::I32(n),
             Input::U64(n) => Scalar::U64(n),
             Input::I64(n) => Scalar::I64(n),
@@ -1213,5 +1269,35 @@ fn operand(v: Value, inputs: &[Input], registers: &[Scalar], payloads: &[Vec<Sca
         }
         Value::Register(i) => registers[i],
         Value::Record(_) => unreachable!("expected a scalar"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_node_fields_use_one_canonical_word() {
+        macro_rules! check {
+            ($variant:ident, $t:ty) => {{
+                let ty = Type::$variant;
+                let limit = 1u32 << <$t>::BITS;
+                for word in 0..limit {
+                    let value = Scalar::$variant(word as $t);
+                    let mut encoded = [u32::MAX];
+                    assert_eq!(encode_scalar(value, &mut encoded), 1);
+                    assert_eq!(encoded, [word]);
+                    assert_eq!(decode_scalar(ty, &[word]), Ok(value));
+                    assert_eq!(decode_scalar(ty, &[word | limit]), Err(Fault::OutOfBounds));
+                }
+                for bit in <$t>::BITS..32 {
+                    assert_eq!(decode_scalar(ty, &[1 << bit]), Err(Fault::OutOfBounds));
+                }
+            }};
+        }
+        check!(U8, u8);
+        check!(I8, i8);
+        check!(U16, u16);
+        check!(I16, i16);
     }
 }

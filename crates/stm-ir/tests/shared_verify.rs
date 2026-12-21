@@ -418,3 +418,53 @@ fn aborting_a_helper_skips_the_callers_remaining_reads() {
         assert_eq!(b.reads, 2);
     }
 }
+
+#[test]
+fn small_integer_operations_preserve_width_and_require_u32_shift_counts() {
+    let s = store();
+    let inputs = [
+        Value::U8(1),
+        Value::I8(1),
+        Value::U16(1),
+        Value::I16(1),
+        Value::Constant(1),
+    ];
+    for a in inputs {
+        let ty = Ty::Value(a.literal_type().unwrap());
+        for b in inputs {
+            let valid = |op| {
+                s.verify_shared(
+                    &[],
+                    ty,
+                    &[Literal(a), Literal(b), Step::Binary(op, 0, 1), Return(2)],
+                )
+                .is_some()
+            };
+            assert_eq!(valid(Binary::Add), a == b);
+            assert_eq!(valid(Binary::Shl), b == Value::Constant(1));
+        }
+        let neg = [Literal(a), Neg(0), Return(1)];
+        assert_eq!(
+            s.verify_shared(&[], ty, &neg).is_some(),
+            matches!(a, Value::I8(_) | Value::I16(_))
+        );
+    }
+    let valid = |n| {
+        s.verify_shared(
+            &[],
+            U,
+            &[
+                Literal(Value::U8(n)),
+                lit(1),
+                Step::Binary(Binary::Shl, 0, 1),
+                Cast(2, U),
+                index(1, 3),
+                call(1, Method::Read, &[4]),
+                Return(5),
+            ],
+        )
+        .is_some()
+    };
+    assert!(valid(128));
+    assert!(!valid(130));
+}

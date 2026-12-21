@@ -39,6 +39,14 @@ fn main() -> Result<(), stm::Error> {
 取得範囲を超えると `OutOfBounds`、別のストアのハンドルを束縛すると `ForeignStore` で、どちらも取引は始まらない。
 DSL 内で動的な添字が範囲を超えるとその試行が中止される。
 
+## 小幅整数の領域
+
+`Fixed` の要素、Arena・Pool の値フィールドでも[標準 API と同じ整数型](shared.md#816ビット整数)を使える。
+`i8` と `u8` は下位8ビット、`i16` と `u16` は下位16ビットだけを使い、1値を1セルに置く。
+通常 TIR のノードでは全語の読取後に未使用の上位ビットを検査する。不正な語は `OutOfBounds` になる。
+`pub store` の取引でも整数の検査付き変換、シフト、ビット演算を使える。
+[固定領域、Arena、Pool の取引例](../crates/stm-conformance/tests/differential/small_dsl.rs)を参照。
+
 ## 構造体をまとめて更新する
 
 `pub layout` に領域名、要素数と値型を宣言する。`Fixed<L, T>` は整数、真偽値、

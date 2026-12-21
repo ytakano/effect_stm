@@ -250,7 +250,11 @@ fn independent_offsets_and_budget_for_every_word_of_the_last_node() {
 
 // Last of two nodes base 3. Pool root 6 is number 2, generation 1.
 // The u32 field follows a two-word integer, so its offset differs from its ordinal.
-fn mixed(pool: bool, field: Option<u8>) -> (stm_ir::VerifiedProgram, Input, usize, Trace) {
+fn mixed(
+    pool: bool,
+    field: Option<u8>,
+    first: Value,
+) -> (stm_ir::VerifiedProgram, Input, usize, Trace) {
     use Value::Register as R;
     let (argument, input, base, root) = if pool {
         (
@@ -263,7 +267,7 @@ fn mixed(pool: bool, field: Option<u8>) -> (stm_ir::VerifiedProgram, Input, usiz
         (Argument::TypedArena(2, 0), Input::Arena(3), 12, 2)
     };
     let fields = vec![
-        ("first".into(), Type::Bool),
+        ("first".into(), first.literal_type().unwrap()),
         ("signed".into(), Type::I64),
         ("tag".into(), Type::U32),
         ("second".into(), Type::Bool),
@@ -288,7 +292,7 @@ fn mixed(pool: bool, field: Option<u8>) -> (stm_ir::VerifiedProgram, Input, usiz
                 pc: 5,
                 id: 0,
                 fields: vec![
-                    (0, Value::Bool(false)),
+                    (0, first),
                     (1, Value::I64(-2)),
                     (2, Value::Constant(7)),
                     (3, Value::Bool(true)),
@@ -354,7 +358,7 @@ fn mixed(pool: bool, field: Option<u8>) -> (stm_ir::VerifiedProgram, Input, usiz
 #[test]
 fn whole_read_store_and_conversions_observe_all_budget_boundaries() {
     for pool in [false, true] {
-        let (p, input, base, template) = mixed(pool, None);
+        let (p, input, base, template) = mixed(pool, None, Value::Bool(false));
         let k = if pool { 47 } else { 35 };
         assert_eq!(p.longest_path() as u32, k);
         let words = [
@@ -429,12 +433,20 @@ fn whole_read_store_and_conversions_observe_all_budget_boundaries() {
 }
 
 #[test]
-fn every_requested_read_precedes_all_boolean_checks_and_reconstruction() {
+fn every_requested_read_precedes_all_range_checks_and_reconstruction() {
     for pool in [false, true] {
-        let (p, input, base, template) = mixed(pool, None);
         let last = if pool { 17 } else { 11 };
-        for (offset, check) in [(0, last + 1), (4, last + 2)] {
-            for invalid in [2, u32::MAX] {
+        for (first, offset, check, limit) in [
+            (Value::Bool(false), 0, last + 1, 2),
+            (Value::I8(-1), 0, last + 1, 256),
+            (Value::U8(0), 0, last + 1, 256),
+            (Value::U16(0), 0, last + 1, 65_536),
+            (Value::I16(-1), 0, last + 1, 65_536),
+            (Value::Bool(false), 4, last + 2, 2),
+            (Value::I8(-1), 4, last + 2, 2),
+        ] {
+            let (p, input, base, template) = mixed(pool, None, first);
+            for invalid in [limit, u32::MAX] {
                 let mut initial = template.initial.clone();
                 initial.insert(0, (base + offset, invalid));
                 for (fail_read, budget, fault) in [
@@ -479,7 +491,7 @@ fn every_requested_read_precedes_all_boolean_checks_and_reconstruction() {
             (4, 5, 1, Output::I32(i32::MIN)),
             (5, 6, 2, Output::U64(u64::MAX)),
         ] {
-            let (p, input, base, mut store) = mixed(pool, Some(field));
+            let (p, input, base, mut store) = mixed(pool, Some(field), Value::Bool(false));
             store.initial.insert(0, (base, 2));
             store.initial.insert(0, (base + 4, u32::MAX));
             let result = run_typed(&p, &[input], &mut store, NonZeroU32::MIN, u32::MAX).unwrap();

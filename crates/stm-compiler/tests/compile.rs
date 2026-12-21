@@ -533,7 +533,13 @@ fn g01_operator_limits_and_invalid_types() {
     ] {
         assert!(transaction("a:Var<u32>", bad).is_err(), "{bad}");
     }
+    // The comparison returns bool, which cannot feed a surrounding product.
     let deep = "1<1|1^1&1<<1+1*(".repeat(254) + "1" + &")".repeat(254);
+    assert_eq!(
+        transaction("", &deep).unwrap_err().to_string(),
+        "invalid transaction: TypeMismatch"
+    );
+    let deep = "1|1^1&1<<1+1*(".repeat(254) + "1" + &")".repeat(254);
     assert_eq!(
         transaction("", &deep).unwrap_err().to_string(),
         "too many registers"

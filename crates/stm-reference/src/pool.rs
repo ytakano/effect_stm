@@ -201,8 +201,8 @@ impl Frame<'_> {
             *budget = budget.checked_sub(1).ok_or(Fault::Budget)?;
             store.instruction();
             match step {
-                ReadValue(_) | WriteValue(_) | CheckBool(_) | Restore(_) | Encode(_)
-                | EncodeHigh(_) | CheckRef(..) => {
+                ReadValue(_) | WriteValue(_) | CheckBool(_) | CheckSmall(_) | Restore(_)
+                | Encode(_) | EncodeHigh(_) | CheckRef(..) => {
                     unreachable!("typed accesses follow the declaration in evaluate")
                 }
                 ListRead(distance) => {

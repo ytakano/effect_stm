@@ -158,15 +158,22 @@ fn check_nesting(tokens: &TokenStream) -> Result<()> {
     Ok(())
 }
 
+const SCALARS: [(&str, Type); 9] = [
+    ("u32", Type::U32),
+    ("i32", Type::I32),
+    ("u64", Type::U64),
+    ("i64", Type::I64),
+    ("u8", Type::U8),
+    ("i8", Type::I8),
+    ("u16", Type::U16),
+    ("i16", Type::I16),
+    ("bool", Type::Bool),
+];
+
 fn scalar_type(name: &str) -> Option<Type> {
-    match name {
-        "u32" => Some(Type::U32),
-        "i32" => Some(Type::I32),
-        "u64" => Some(Type::U64),
-        "i64" => Some(Type::I64),
-        "bool" => Some(Type::Bool),
-        _ => None,
-    }
+    SCALARS
+        .iter()
+        .find_map(|&(s, ty)| (s == name).then_some(ty))
 }
 
 // Shape, index and loop literals are always u32.
@@ -180,15 +187,16 @@ fn integer(token: &str) -> Option<u32> {
 // Read the original token once with bounded arithmetic. Parsing a wide
 // integer through syn::LitInt first would convert it to arbitrary precision.
 fn integer_literal(token: &str, negative: bool) -> Option<Value> {
-    let (text, ty) = if let Some(text) = token.strip_suffix("i32") {
-        (text, Type::I32)
-    } else if let Some(text) = token.strip_suffix("i64") {
-        (text, Type::I64)
-    } else if let Some(text) = token.strip_suffix("u64") {
-        (text, Type::U64)
-    } else {
-        (token.strip_suffix("u32").unwrap_or(token), Type::U32)
-    };
+    integer_with_default(token, negative, Type::U32)
+}
+
+// Shared initializers supply the declared type for an unsuffixed literal.
+fn integer_with_default(token: &str, negative: bool, default: Type) -> Option<Value> {
+    let (text, ty) = SCALARS
+        .iter()
+        .filter(|(_, ty)| ty.is_integer())
+        .find_map(|&(suffix, ty)| token.strip_suffix(suffix).map(|text| (text, ty)))
+        .unwrap_or((token, default));
     let (radix, digits) = if let Some(rest) = text.strip_prefix("0x") {
         (16, rest)
     } else if let Some(rest) = text.strip_prefix("0o") {
@@ -216,6 +224,10 @@ fn integer_literal(token: &str, negative: bool) -> Option<Value> {
         i128::from(value)
     };
     match ty {
+        Type::U8 if !negative => u8::try_from(value).ok().map(Value::U8),
+        Type::I8 => i8::try_from(signed).ok().map(Value::I8),
+        Type::U16 if !negative => u16::try_from(value).ok().map(Value::U16),
+        Type::I16 => i16::try_from(signed).ok().map(Value::I16),
         Type::U32 if !negative => u32::try_from(value).ok().map(Value::Constant),
         Type::U64 if !negative => Some(Value::U64(value)),
         Type::I32 => i32::try_from(signed).ok().map(Value::I32),
@@ -1206,6 +1218,13 @@ impl Builder<'_> {
         Ok(())
     }
 
+    fn operand_mismatch(&self, span: Span) -> Error {
+        let context = self
+            .iteration
+            .map_or_else(String::new, |n| format!(" in iteration {n}"));
+        Error::new(span, format!("invalid transaction{context}: TypeMismatch"))
+    }
+
     fn assign(&mut self, span: Span, expr: Expression) -> Result<Value> {
         if let Expression::Not(v) = expr
             && matches!(self.value_type(v), Type::Struct(_) | Type::Enum(_))
@@ -1232,24 +1251,30 @@ impl Builder<'_> {
                 target
             }
             Expression::CheckedNeg(v) => match self.value_type(v) {
-                t @ (Type::I32 | Type::I64) => t,
+                t if t.is_signed() => t,
                 _ => return Err(Error::new(span, "expected a signed integer operand")),
             },
-            // The left operand determines the result, even for shifts.
-            // The verifier checks both operands at the original operator.
-            Expression::CheckedAdd(a, _)
-            | Expression::CheckedSub(a, _)
-            | Expression::CheckedMul(a, _)
-            | Expression::CheckedDiv(a, _)
-            | Expression::CheckedRem(a, _)
-            | Expression::CheckedShl(a, _)
-            | Expression::CheckedShr(a, _)
-            | Expression::BitAnd(a, _)
-            | Expression::BitXor(a, _)
-            | Expression::BitOr(a, _) => {
+            Expression::CheckedAdd(a, b)
+            | Expression::CheckedSub(a, b)
+            | Expression::CheckedMul(a, b)
+            | Expression::CheckedDiv(a, b)
+            | Expression::CheckedRem(a, b)
+            | Expression::CheckedShl(a, b)
+            | Expression::CheckedShr(a, b)
+            | Expression::BitAnd(a, b)
+            | Expression::BitXor(a, b)
+            | Expression::BitOr(a, b) => {
                 let ty = self.value_type(a);
+                let shift = matches!(
+                    expr,
+                    Expression::CheckedShl(..) | Expression::CheckedShr(..)
+                );
                 if !ty.is_integer() {
                     return Err(Error::new(span, "integer operand type mismatch"));
+                }
+                let rhs = if shift { Type::U32 } else { ty };
+                if self.value_type(b) != rhs {
+                    return Err(self.operand_mismatch(span));
                 }
                 ty
             }
@@ -1269,10 +1294,19 @@ impl Builder<'_> {
                 _ => Type::U32,
             },
             Expression::IsNull(_) | Expression::SameRef(_, _) => Type::Bool,
-            Expression::SameAt(..)
-            | Expression::SameSlot(..)
-            | Expression::Less(..)
-            | Expression::Equal(..) => Type::Bool,
+            Expression::SameAt(..) | Expression::SameSlot(..) => Type::Bool,
+            Expression::Less(a, b) | Expression::Equal(a, b) => {
+                let ty = self.value_type(a);
+                let allowed = if matches!(expr, Expression::Equal(..)) {
+                    ty.is_scalar()
+                } else {
+                    ty.is_integer()
+                };
+                if !allowed || self.value_type(b) != ty {
+                    return Err(self.operand_mismatch(span));
+                }
+                Type::Bool
+            }
             Expression::Read(_) => Type::U32,
         });
         Ok(Value::Register(dst))
@@ -1661,12 +1695,8 @@ impl Builder<'_> {
             }
             NO_JOIN => Type::U32,
             Value::Register(i) => self.types[i],
-            Value::Bool(_) => Type::Bool,
-            Value::I32(_) => Type::I32,
-            Value::I64(_) => Type::I64,
-            Value::U64(_) => Type::U64,
             Value::Scalar(i) => self.program.arguments[i].value_type().unwrap(),
-            Value::Constant(_) => Type::U32,
+            literal => literal.literal_type().expect("literal operand"),
         }
     }
 
@@ -1825,16 +1855,7 @@ impl Builder<'_> {
         for r in &helper.values().records {
             // A literal grouping needs no relocation. Share its operands
             // across callers even when each nested literal is distinct.
-            let fields = if r.fields.iter().all(|&(_, v)| {
-                matches!(
-                    v,
-                    Value::Constant(_)
-                        | Value::Bool(_)
-                        | Value::I32(_)
-                        | Value::U64(_)
-                        | Value::I64(_)
-                )
-            }) {
+            let fields = if r.fields.iter().all(|&(_, v)| v.literal_type().is_some()) {
                 r.fields.clone()
             } else {
                 r.fields
@@ -2221,7 +2242,10 @@ fn substitute_value(v: Value, args: &[Binding], offsets: Relocation, values: &Va
         Value::Record(i) => Value::Record(offsets.record_base + i),
         Value::Register(i) => Value::Register(offsets.reg + i),
         Value::Payload(start, field) => Value::Payload(offsets.pc + start, field),
-        Value::Constant(_) | Value::Bool(_) | Value::I32(_) | Value::U64(_) | Value::I64(_) => v,
+        literal => {
+            debug_assert!(literal.literal_type().is_some());
+            literal
+        }
     }
 }
 

@@ -27,6 +27,10 @@ fn reject(steps: Vec<Instruction>, at: usize) {
 #[test]
 fn g01_verify_width_sign_and_shift_domain_independently() {
     let ints = [
+        (Type::U8, U8(1)),
+        (Type::I8, I8(1)),
+        (Type::U16, U16(1)),
+        (Type::I16, I16(1)),
         (Type::U32, Constant(1)),
         (Type::I32, I32(1)),
         (Type::U64, U64(1)),
@@ -80,6 +84,8 @@ fn g01_verify_width_sign_and_shift_domain_independently() {
 #[test]
 fn g01_integer_operations_cannot_expose_internal_values_or_bypass_u32_locations() {
     for bad in [
+        CheckedNeg(U8(0)),
+        CheckedNeg(U16(0)),
         CheckedNeg(Constant(0)),
         CheckedNeg(U64(1)),
         CheckedNeg(Bool(true)),
@@ -108,7 +114,7 @@ fn g01_integer_operations_cannot_expose_internal_values_or_bypass_u32_locations(
             reject(vec![Let(0, origin), Let(1, expr), Return(Constant(0))], 1);
         }
     }
-    for v in [I32(0), U64(1), I64(0)] {
+    for v in [I8(0), U8(0), I16(0), U16(0), I32(0), U64(1), I64(0)] {
         for op in [
             Write(0, v),
             Let(0, Resolve(1, v)),
@@ -167,5 +173,38 @@ fn g01_scalar_width_cannot_hide_mismatched_or_uninitialized_inline_results() {
         } else {
             assert!(p.is_ok());
         }
+    }
+}
+
+#[test]
+fn existing_integer_hash_and_budget_are_stable() {
+    let p = verify(
+        vec![Let(0, CheckedAdd(I32(-2), I32(3))), Return(Register(0))],
+        Type::I32,
+    )
+    .unwrap();
+    assert_eq!(p.longest_path(), 2);
+    assert_eq!(p.program_hash(), 3036891895809848811);
+}
+
+#[test]
+fn integer_literal_hashes_distinguish_sign_and_width() {
+    let mut hashes = std::collections::HashSet::new();
+    for value in [
+        U8(0),
+        I8(0),
+        U16(0),
+        I16(0),
+        Constant(0),
+        I32(0),
+        U64(0),
+        I64(0),
+    ] {
+        let p = verify(
+            vec![Let(0, CheckedCast(Type::U32, value)), Return(Register(0))],
+            Type::U32,
+        )
+        .unwrap();
+        assert!(hashes.insert(p.program_hash()));
     }
 }

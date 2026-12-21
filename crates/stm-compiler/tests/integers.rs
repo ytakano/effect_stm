@@ -14,6 +14,14 @@ fn transaction(result: &str, body: &str) -> syn::Result<VerifiedProgram> {
 #[test]
 fn signed_literals_are_constants_and_operators_are_charged_separately() {
     for (ty, literal, value) in [
+        ("u8", "0u8", U8(0)),
+        ("u8", "0b1111_1111_u8", U8(u8::MAX)),
+        ("i8", "-128i8", I8(i8::MIN)),
+        ("i8", "0x7f_i8", I8(i8::MAX)),
+        ("u16", "0u16", U16(0)),
+        ("u16", "0o177_777u16", U16(u16::MAX)),
+        ("i16", "-0x_8000_i16", I16(i16::MIN)),
+        ("i16", "32_767i16", I16(i16::MAX)),
         ("u32", "0xffff_ffff", Constant(u32::MAX)),
         ("i32", "-2147483648i32", I32(i32::MIN)),
         ("i32", "-0x_8000_0000_i32", I32(i32::MIN)),
@@ -60,7 +68,16 @@ fn literal_range_is_static_but_constant_arithmetic_is_dynamic() {
         "-9_223_372_036_854_775_809i64",
         "0x1_0000_0000_0000_0000u64",
         "18446744073709551616u64",
-        "1i8",
+        "256u8",
+        "-0u8",
+        "-129i8",
+        "128i8",
+        "-(128i8)",
+        "65_536u16",
+        "-0u16",
+        "-32769i16",
+        "32768i16",
+        "1i08",
         "1u128",
         "1usize",
         "1e1i64",
@@ -70,6 +87,12 @@ fn literal_range_is_static_but_constant_arithmetic_is_dynamic() {
         assert!(err.to_string().contains("literal"), "{literal}: {err}");
     }
     for expr in [
+        "255u8 + 1u8",
+        "-(-128i8)",
+        "-32768i16 / -1i16",
+        "-128i8 % -1i8",
+        "1u16 << 16",
+        "cast::<i8>(128u8)",
         "2147483647i32 + 1i32",
         "-(-9223372036854775808i64)",
         "-2147483648i32 / -1i32",
@@ -144,7 +167,15 @@ fn g01_reject_implicit_conversions_and_invalid_operands_before_codegen() {
         "cast::<u64>(false)",
         "cast::<bool>(1i32)",
         "cast::<usize>(n)",
-        "cast::<u16>(1)",
+        "cast::<u128>(1)",
+        "1u8 + 1",
+        "1i8 / 1u8",
+        "1u16 == 1u8",
+        "1i16 < 1u16",
+        "1i16 >> 1u8",
+        "1u8 << 1u16",
+        "-(0u16)",
+        "read(q[0u8])",
         "cast::<i64>()",
         "cast::<u32>(1,2)",
         "cast::<i64>(s)",
@@ -173,6 +204,8 @@ fn g01_reject_implicit_conversions_and_invalid_operands_before_codegen() {
         "write(a[node(a,0)], 1i64);",
         "check(1i32);",
         "abort(0u64);",
+        "abort(0u16);",
+        "for i in 0..1u8 {check(true);}",
         "if 1i64 {retry();}",
         "return 1;",
         "for i in 0i32..1 {check(true);}",
@@ -264,10 +297,11 @@ fn v3_fingerprints_include_full_width_signedness_and_cast_target() {
         "pub transaction f()->u32{let n=0TYPE;0}",
         "pub struct Data{n:TYPE} pub transaction f(x:Data)->u32{0}",
     ] {
-        let hashes: std::collections::HashSet<_> = ["i32", "u32", "i64", "u64"]
-            .map(|ty| hash(&template.replace("TYPE", ty)))
-            .into_iter()
-            .collect();
-        assert_eq!(hashes.len(), 4);
+        let hashes: std::collections::HashSet<_> =
+            ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"]
+                .map(|ty| hash(&template.replace("TYPE", ty)))
+                .into_iter()
+                .collect();
+        assert_eq!(hashes.len(), 8);
     }
 }

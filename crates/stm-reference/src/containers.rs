@@ -28,6 +28,10 @@ pub enum Value {
     Unit,
     Bool(bool),
     U32(u32),
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
     I32(i32),
     U64(u64),
     I64(i64),
@@ -60,6 +64,10 @@ impl Value {
         match (self, ty) {
             (U32(_), WORD)
             | (Bool(_), BOOL)
+            | (U8(_), Ty::Value(Type::U8))
+            | (I8(_), Ty::Value(Type::I8))
+            | (U16(_), Ty::Value(Type::U16))
+            | (I16(_), Ty::Value(Type::I16))
             | (I32(_), Ty::Value(Type::I32))
             | (U64(_), Ty::Value(Type::U64))
             | (I64(_), Ty::Value(Type::I64)) => true,
@@ -96,6 +104,10 @@ impl Value {
 
     fn cast(&self, ty: Ty) -> Result<Value> {
         let n = match *self {
+            Self::U8(v) => i128::from(v),
+            Self::I8(v) => i128::from(v),
+            Self::U16(v) => i128::from(v),
+            Self::I16(v) => i128::from(v),
             Self::I32(v) => i128::from(v),
             Self::U32(v) => i128::from(v),
             Self::I64(v) => i128::from(v),
@@ -103,6 +115,10 @@ impl Value {
             _ => return Err(Failure::Invalid),
         };
         match ty {
+            Ty::Value(Type::U8) => u8::try_from(n).map(Self::U8),
+            Ty::Value(Type::I8) => i8::try_from(n).map(Self::I8),
+            Ty::Value(Type::U16) => u16::try_from(n).map(Self::U16),
+            Ty::Value(Type::I16) => i16::try_from(n).map(Self::I16),
             Ty::Value(Type::I32) => i32::try_from(n).map(Self::I32),
             Ty::Value(Type::U32) => u32::try_from(n).map(Self::U32),
             Ty::Value(Type::I64) => i64::try_from(n).map(Self::I64),
@@ -145,6 +161,10 @@ impl Value {
             }
             let v = match self {
                 Self::U32(n) => shifted!(n, U32),
+                Self::U8(n) => shifted!(n, U8),
+                Self::I8(n) => shifted!(n, I8),
+                Self::U16(n) => shifted!(n, U16),
+                Self::I16(n) => shifted!(n, I16),
                 Self::I32(n) => shifted!(n, I32),
                 Self::U64(n) => shifted!(n, U64),
                 Self::I64(n) => shifted!(n, I64),
@@ -162,6 +182,10 @@ impl Value {
             Ge => self >= other,
             _ => match (self, other) {
                 (Self::U32(a), Self::U32(b)) => checked!(a, b, U32),
+                (Self::U8(a), Self::U8(b)) => checked!(a, b, U8),
+                (Self::I8(a), Self::I8(b)) => checked!(a, b, I8),
+                (Self::U16(a), Self::U16(b)) => checked!(a, b, U16),
+                (Self::I16(a), Self::I16(b)) => checked!(a, b, I16),
                 (Self::I32(a), Self::I32(b)) => checked!(a, b, I32),
                 (Self::U64(a), Self::U64(b)) => checked!(a, b, U64),
                 (Self::I64(a), Self::I64(b)) => checked!(a, b, I64),
@@ -696,6 +720,10 @@ impl<'a> Model<'a> {
                 Step::Literal(lit) => match *lit {
                     Literal::Constant(n) => (WORD, Value::U32(n)),
                     Literal::Bool(b) => (BOOL, Value::Bool(b)),
+                    Literal::U8(n) => (Ty::Value(Type::U8), Value::U8(n)),
+                    Literal::I8(n) => (Ty::Value(Type::I8), Value::I8(n)),
+                    Literal::U16(n) => (Ty::Value(Type::U16), Value::U16(n)),
+                    Literal::I16(n) => (Ty::Value(Type::I16), Value::I16(n)),
                     Literal::I32(n) => (Ty::Value(Type::I32), Value::I32(n)),
                     Literal::U64(n) => (Ty::Value(Type::U64), Value::U64(n)),
                     Literal::I64(n) => (Ty::Value(Type::I64), Value::I64(n)),
@@ -743,6 +771,10 @@ impl<'a> Model<'a> {
                     let (ty, value) = reg(*i)?;
                     let v = match value {
                         Value::Bool(n) => Value::Bool(!n),
+                        Value::U8(n) => Value::U8(!n),
+                        Value::I8(n) => Value::I8(!n),
+                        Value::U16(n) => Value::U16(!n),
+                        Value::I16(n) => Value::I16(!n),
                         Value::I32(n) => Value::I32(!n),
                         Value::U32(n) => Value::U32(!n),
                         Value::I64(n) => Value::I64(!n),
@@ -754,6 +786,8 @@ impl<'a> Model<'a> {
                 Step::Neg(i) => {
                     let (ty, value) = reg(*i)?;
                     let v = match value {
+                        Value::I8(n) => n.checked_neg().map(Value::I8),
+                        Value::I16(n) => n.checked_neg().map(Value::I16),
                         Value::I32(n) => n.checked_neg().map(Value::I32),
                         Value::I64(n) => n.checked_neg().map(Value::I64),
                         _ => return Err(Failure::Invalid),

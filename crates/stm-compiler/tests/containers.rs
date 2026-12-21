@@ -326,3 +326,26 @@ fn match_fingerprint_tracks_selected_values_but_ignores_aliases_and_arm_order() 
         hash("match job { Job::Idle => {fallback} Job::Ready {key, valid} => {fallback} }")
     );
 }
+
+#[test]
+fn explicit_store_supports_checked_integer_operators_and_casts() {
+    let fields = "q:RingQueue<i8,2>,cast:RingQueue<u16,2>";
+    let body = "q.push_back(-128i8);
+        let byte = q.pop_front();
+        let signed = cast::<i16>(-byte) >> n;
+        cast.push_back(cast::<u16>(!signed ^ 1i16));
+        cast::<u32>(cast.peek_front())";
+    let rust = generated_source(source(fields, body)).unwrap().to_string();
+    assert!(rust.contains("checked_neg"));
+    assert!(rust.contains("checked_shr"));
+    assert!(rust.contains("try_from"));
+    for bad in [
+        "q.push_back(0); n",
+        "cast::<u32>(q.pop_front() << 1u8)",
+        "cast::<u32>(q.pop_front() & 1u8)",
+        "cast::<u32>(-cast.pop_front())",
+        "cast::<u32>(p)",
+    ] {
+        assert!(compile(source(fields, bad)).is_err(), "{bad}");
+    }
+}

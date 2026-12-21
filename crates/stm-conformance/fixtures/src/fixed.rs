@@ -5,47 +5,55 @@ use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
 use stm_ir::{Type, TypeDef};
 
+fn scalar_check(ty: Type, offset: usize) -> Option<TokenStream> {
+    let max = match ty {
+        Type::Bool => 1,
+        Type::I8 | Type::U8 => u32::from(u8::MAX),
+        Type::I16 | Type::U16 => u32::from(u16::MAX),
+        _ => return None,
+    };
+    Some(quote!(&& words[#offset] <= #max))
+}
+
 pub(super) fn inject(module: &stm_compiler::Module, source: TokenStream) -> TokenStream {
     let v = module.transactions[0].program.values();
-    let nodes =
-        v.definitions.iter().enumerate().map(|(i, d)| {
-            let name = Ident::new(d.name(), Span::call_site());
-            let cells = v.node_cells(i).unwrap();
-            let checks =
-                v.node_fields(v.node_type(i).unwrap())
-                    .unwrap()
-                    .filter_map(|field| {
-                        let j = field.word;
-                        match field.ty {
-                            Type::Bool => Some(quote!(&& words[#j]<=1)),
-                            Type::NodeRef(_) => Some(quote!(&& words[#j]<=len)),
-                            Type::Enum(id) => {
-                                let TypeDef::Enum(e) = &v.definitions[id] else {
-                                    unreachable!()
-                                };
-                                let variants=e.variants.iter().enumerate().map(|(tag,variant)|{
-                        let tag=tag as u32;
-                        let mut offset=j+1;
-                        let mut checks=TokenStream::new();
-                        for (_,ty) in &variant.fields {
-                            if *ty==Type::Bool {checks.extend(quote!(&& words[#offset]<=1));}
-                            offset+=v.fixed_cells(*ty).unwrap();
-                        }
-                        let end=j+field.words();
-                        quote!(#tag => words[#offset..#end].iter().all(|&n|n==0) #checks,)
-                    });
-                                Some(quote!(&& match words[#j] {#(#variants)* _=>false}))
+    let nodes = v.definitions.iter().enumerate().map(|(i, d)| {
+        let name = Ident::new(d.name(), Span::call_site());
+        let cells = v.node_cells(i).unwrap();
+        let checks = v
+            .node_fields(v.node_type(i).unwrap())
+            .unwrap()
+            .filter_map(|field| {
+                let j = field.word;
+                match field.ty {
+                    Type::NodeRef(_) => Some(quote!(&& words[#j]<=len)),
+                    Type::Enum(id) => {
+                        let TypeDef::Enum(e) = &v.definitions[id] else {
+                            unreachable!()
+                        };
+                        let variants = e.variants.iter().enumerate().map(|(tag, variant)| {
+                            let tag = tag as u32;
+                            let mut offset = j + 1;
+                            let mut checks = TokenStream::new();
+                            for (_, ty) in &variant.fields {
+                                checks.extend(scalar_check(*ty, offset));
+                                offset += v.fixed_cells(*ty).unwrap();
                             }
-                            _ => None,
-                        }
-                    });
-            quote! {
-                impl NodeValue for #name {
-                    const CELLS: usize=#cells;
-                    fn valid(words:&[u32],len:u32)->bool {words.len()==#cells #(#checks)*}
+                            let end = j + field.words();
+                            quote!(#tag => words[#offset..#end].iter().all(|&n|n==0) #checks,)
+                        });
+                        Some(quote!(&& match words[#j] {#(#variants)* _=>false}))
+                    }
+                    ty => scalar_check(ty, j),
                 }
+            });
+        quote! {
+            impl NodeValue for #name {
+                const CELLS: usize=#cells;
+                fn valid(words:&[u32],len:u32)->bool {words.len()==#cells #(#checks)*}
             }
-        });
+        }
+    });
     super::augment(
         source,
         quote! {

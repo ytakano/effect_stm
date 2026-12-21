@@ -767,6 +767,12 @@ STM_REPLAY="$(grep '^quota-audited ' target/stm-opacity/quota-norec-bounded.txt 
 
 ### 整数の演算と明示変換
 
+[小幅整数の試験](tests/small_integers.rs)では、両 DSL の生成コードと参照実行を
+`i128` で計算した期待値と照合する。符号別の8ビット全入力、16ビットの境界と固定 seed、
+8整数型間の64組の変換、7方式での巻き戻しと再利用を検査する。
+[明示レイアウトの差分試験](tests/differential/small.rs)は全語の操作履歴と予算も照合する。
+[再現手順と資源の測定結果](../../docs/small_integers_validation.md)を参照。
+
 [integers](../stm-workloads/src/integers.rs) の4取引は先に `u32` の印を読み、
 下位1ビットを反転した値を書込ログに記録する。演算結果の `value` と、入力を比較した
 `less`、`equal` をまとめて返す。`Op::Neg` は符号付きでは単項負号、`unsigned64` では

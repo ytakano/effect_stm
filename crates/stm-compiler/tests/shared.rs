@@ -219,3 +219,53 @@ fn constant_index_diagnostics_follow_struct_fields_and_inlined_returns() {
         parsed(&call(expr));
     }
 }
+
+#[test]
+fn small_initializers_and_expressions_keep_integer_width_and_signedness() {
+    let fields = "a:[u8;2]=[0,0xff_u8], b:i8=-0b1000_0000, c:u16=65_535, d:i16=-32768i16";
+    let src = module(
+        fields,
+        "write(b,-read(b)); write(c,cast::<u16>(read(a[i]))); write(d,!read(d)); cast::<u32>(read(c))",
+    );
+    generated_source(src.parse().unwrap()).unwrap();
+    let t = &parsed(&src).transactions[0];
+    assert_eq!((t.bounds.reads, t.bounds.writes), (4, 3));
+    for bad in [
+        "a:u8=256",
+        "a:i8=-129",
+        "a:u16=65536",
+        "a:i16=-32769",
+        "a:i16=0u16",
+        "a:u8=1u32",
+        "a:[i8;2]=[0,255]",
+        "a:[u8;2u8]",
+        "a:Queue<u8,2u16>",
+    ] {
+        reject(&module(bad, "0"));
+    }
+    for bad in [
+        "write(a[i],1); 0",
+        "let n=read(b)+1; 0",
+        "let n=read(d)*read(c); 0",
+        "let n=read(c)<<1u8; 0",
+        "let n=-read(c); 0",
+        "let n=read(a[0u8]); 0",
+        "abort(1u8);",
+        "for j in 0..2u16 {write(a[j],0u8);} 0",
+        "let n=read(a[cast::<u32>(1u8+1u8)]); 0",
+        "let n=read(a[cast::<u32>(-4i16 / -2i16)]); 0",
+    ] {
+        reject(&module(fields, bad));
+    }
+    // Compile-time index inference must respect truncated shifts and leave
+    // faults inside unselected branches.
+    for expr in [
+        "128u8<<1",
+        "255u8+1u8",
+        "cast::<u8>(-1i16)",
+        "(-128i8 % -1i8)+2i8",
+    ] {
+        let body = format!("if false {{ let n=read(a[cast::<u32>({expr})]); }} 0");
+        parsed(&module(fields, &body));
+    }
+}

@@ -22,11 +22,10 @@ fn element(values: &Values, ty: Type, init: bool, rt: &TokenStream) -> TokenStre
             quote!(self::#name)
         }
         Type::NodeRef(_) => quote!(#rt::__core::option::Option<#rt::__core::primitive::u32>),
-        Type::U32 => quote!(#rt::__core::primitive::u32),
-        Type::U64 => quote!(#rt::__core::primitive::u64),
-        Type::I32 => quote!(#rt::__core::primitive::i32),
-        Type::I64 => quote!(#rt::__core::primitive::i64),
-        Type::Bool => quote!(#rt::__core::primitive::bool),
+        t if t.is_scalar() => {
+            let name = super::scalar_ident(t);
+            quote!(#rt::__core::primitive::#name)
+        }
         _ => unreachable!("validated element"),
     }
 }
@@ -68,7 +67,7 @@ pub(super) fn declarations<'a>(
 // These methods live in a private module. Neither the value type nor a
 // handle implements a public conversion to or from an untyped slice.
 pub(super) fn codecs(v: &Values, rt: &TokenStream) -> TokenStream {
-    let scalars = ["u32", "i32", "u64", "i64", "bool"].map(|ty| {
+    let scalars = crate::SCALARS.map(|(ty, _)| {
         let ty = ident(ty);
         quote! {
             impl Image for p::#ty {

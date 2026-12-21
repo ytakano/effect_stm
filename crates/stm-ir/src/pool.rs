@@ -176,8 +176,10 @@ pub enum NodeStep {
     /// Word index relative to the selected field or complete value.
     ReadValue(usize),
     WriteValue(usize),
-    /// Check all boolean words before restoring any non-u32 field.
+    /// Check a boolean word before restoration.
     CheckBool(usize),
+    /// Reject unused high bits before restoring a narrow integer.
+    CheckSmall(NodeField),
     /// Check a nullable arena reference stored in a complete node.
     CheckRef(usize, Value),
     Restore(NodeField),
@@ -248,13 +250,15 @@ impl NodeOperation {
             for field in fields.clone() {
                 if field.ty == Type::Bool {
                     op.steps.push(CheckBool(field.word));
+                } else if field.ty.is_small_integer() {
+                    op.steps.push(CheckSmall(field));
                 }
             }
             op.steps.extend(fields.clone().filter(encoded).map(Restore));
         } else {
             for field in fields.clone().filter(encoded) {
                 op.steps.push(Encode(field));
-                if matches!(field.ty, Type::U64 | Type::I64) {
+                if field.ty.integer_bits() == Some(64) {
                     op.steps.push(EncodeHigh(field));
                 }
             }
@@ -480,7 +484,7 @@ impl NodeOperation {
                 Restore(field) => registers += field.words(),
                 Encode(field) if matches!(field.ty, Type::Enum(_)) => registers += field.words(),
                 Encode(_) | EncodeHigh(_) => registers += 1,
-                CheckBool(_) | CheckRef(..) => {}
+                CheckSmall(_) | CheckBool(_) | CheckRef(..) => {}
                 WriteIndex | WriteFreeCount | PopHead | MarkUsed | Clear(_) | MarkFree
                 | PushLink | PushHead | WriteField | WriteValue(_) => writes += 1,
                 CheckCount
