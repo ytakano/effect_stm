@@ -1158,11 +1158,11 @@ fn list8_replays_blocks_checks_separate_search_depths_and_rejects_rehashed_corru
         let programs = &m["build"]["transactions"];
         assert_eq!(
             programs["contains8"],
-            json!([69, "bc9fe3a8c62edb22", 17, 0])
+            json!([69, "416c3fd9e9471add", 17, 0])
         );
         assert_eq!(
             programs["swap_front"],
-            json!([19, "d302f14b3c8f4bed", 3, 3])
+            json!([19, "c44bade759e7a578", 3, 3])
         );
         let rules = m["expected_terminals"].as_array().unwrap();
         assert_eq!(rules.len(), 12);
@@ -1257,7 +1257,7 @@ fn list8_replays_blocks_checks_separate_search_depths_and_rejects_rehashed_corru
             let mut row: Value = serde_json::from_str(line).unwrap();
             assert_eq!(
                 row["program_hash"],
-                "79d0f05f4b14392b7d85e18300e70d887dc8709539be4d1dec75aecafad5aa8c"
+                "ad0d7e3d6e3071fd7aa1a4df272f5ee6d74ecaffa1f13a50d9504713915f4364"
             );
             let path = format!("inputs/list8-{}-{}.json.zst", row["workers"], row["seed"]);
             assert_eq!(row["input_hash"], m["schedule"]["inputs"][&path]["sha256"]);

@@ -448,16 +448,17 @@ fn typed_cross_segment_access_and_post_rhs_validation() {
     image[3..5].copy_from_slice(&[2, 1]);
     image[15] = 3;
     image[19] = 0;
-    for (published, next, expected) in [
-        (2, 0, Ok(Output::Bool(true))),
-        (2, 6, Ok(Output::Bool(false))),
-        (1, 6, Err(SegmentedFailure::Fault(Fault::InvalidRef))),
-        (2, 10, Err(SegmentedFailure::Fault(Fault::InvalidRef))),
+    for (published, next, status, expected) in [
+        (2, 0, 3, Ok(Output::Bool(true))),
+        (2, 6, 3, Ok(Output::Bool(false))),
+        (1, 6, 3, Err(SegmentedFailure::Fault(Fault::InvalidRef))),
+        (2, 10, 3, Err(SegmentedFailure::Fault(Fault::InvalidRef))),
+        (2, 6, 5, Err(SegmentedFailure::Fault(Fault::InvalidRef))),
     ] {
         let mut snapshot = image;
         snapshot[3..6].copy_from_slice(&[0, 0, published]);
         snapshot[19] = next;
-        snapshot[20] = 3;
+        snapshot[20] = status;
         let def = definition!(check_embedded, 1);
         let case = Case::new(snapshot, ());
         let (_, outcome, _, _) =
