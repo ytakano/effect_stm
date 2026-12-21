@@ -1,0 +1,12 @@
+global-seq_cst	complete	4
+global-seq_cst-new	reached	!read_new
+global-release	complete	4
+global-release-new	reached	!read_new
+global-relaxed	reached	left + right == 100
+rights-relaxed	reached	x + y == 100
+tl2-32-relaxed	reached	t->observed[0] + t->observed[1] == 100
+dctl-32-relaxed	reached	t->observed[0] + t->observed[1] == 100
+dcotl-32-relaxed	reached	t->observed[0] + t->observed[1] == 100
+tl2-64-relaxed	reached	t->observed[0] + t->observed[1] == 100
+dctl-64-relaxed	reached	t->observed[0] + t->observed[1] == 100
+dcotl-64-relaxed	reached	t->observed[0] + t->observed[1] == 100

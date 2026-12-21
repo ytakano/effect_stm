@@ -1,0 +1,84 @@
+32-seq_cst-norec	complete	174
+32-seq_cst-norec-same	complete	248
+32-seq_cst-norec-limit	complete	22
+32-seq_cst-REFRESH	reached	PROBE != REFRESH
+32-seq_cst-DIFFERENT	reached	PROBE != DIFFERENT
+32-seq_cst-ROUND_TRIP	reached	PROBE != ROUND_TRIP
+32-seq_cst-SECOND_LOSS	reached	PROBE != SECOND_LOSS
+32-seq_cst-SECOND_LIMIT	reached	PROBE != SECOND_LIMIT
+32-seq_cst-norec-fault	reached	candidate == expected
+32-seq_cst-multiverse	complete	29
+32-seq_cst-multiverse-promote	complete	31
+32-seq_cst-multiverse-warm	complete	1848
+32-seq_cst-UNCONFIRMED	reached	PROBE != UNCONFIRMED
+32-seq_cst-HISTORICAL	reached	PROBE != HISTORICAL
+32-seq_cst-PROMOTION_LOST	reached	PROBE != PROMOTION_LOST
+32-seq_cst-PROMOTED	reached	PROBE != PROMOTED
+32-seq_cst-FULL	reached	PROBE != FULL
+32-seq_cst-REUSED	reached	PROBE != REUSED
+32-seq_cst-RECOVERED	reached	PROBE != RECOVERED
+32-seq_cst-multiverse-fault	reached	candidate == expected
+32-release-norec	complete	174
+32-release-norec-same	complete	248
+32-release-norec-limit	complete	22
+32-release-REFRESH	reached	PROBE != REFRESH
+32-release-DIFFERENT	reached	PROBE != DIFFERENT
+32-release-ROUND_TRIP	reached	PROBE != ROUND_TRIP
+32-release-SECOND_LOSS	reached	PROBE != SECOND_LOSS
+32-release-SECOND_LIMIT	reached	PROBE != SECOND_LIMIT
+32-release-norec-fault	reached	candidate == expected
+32-release-multiverse	complete	29
+32-release-multiverse-promote	complete	31
+32-release-multiverse-warm	complete	1848
+32-release-UNCONFIRMED	reached	PROBE != UNCONFIRMED
+32-release-HISTORICAL	reached	PROBE != HISTORICAL
+32-release-PROMOTION_LOST	reached	PROBE != PROMOTION_LOST
+32-release-PROMOTED	reached	PROBE != PROMOTED
+32-release-FULL	reached	PROBE != FULL
+32-release-REUSED	reached	PROBE != REUSED
+32-release-RECOVERED	reached	PROBE != RECOVERED
+32-release-multiverse-fault	reached	candidate == expected
+32-relaxed-norec	reached	t.seen[0] + t.seen[1] == 100
+32-relaxed-multiverse	reached	candidate == expected
+64-seq_cst-norec	complete	174
+64-seq_cst-norec-same	complete	248
+64-seq_cst-norec-limit	complete	22
+64-seq_cst-REFRESH	reached	PROBE != REFRESH
+64-seq_cst-DIFFERENT	reached	PROBE != DIFFERENT
+64-seq_cst-ROUND_TRIP	reached	PROBE != ROUND_TRIP
+64-seq_cst-SECOND_LOSS	reached	PROBE != SECOND_LOSS
+64-seq_cst-SECOND_LIMIT	reached	PROBE != SECOND_LIMIT
+64-seq_cst-norec-fault	reached	candidate == expected
+64-seq_cst-multiverse	complete	29
+64-seq_cst-multiverse-promote	complete	31
+64-seq_cst-multiverse-warm	complete	1848
+64-seq_cst-UNCONFIRMED	reached	PROBE != UNCONFIRMED
+64-seq_cst-HISTORICAL	reached	PROBE != HISTORICAL
+64-seq_cst-PROMOTION_LOST	reached	PROBE != PROMOTION_LOST
+64-seq_cst-PROMOTED	reached	PROBE != PROMOTED
+64-seq_cst-FULL	reached	PROBE != FULL
+64-seq_cst-REUSED	reached	PROBE != REUSED
+64-seq_cst-RECOVERED	reached	PROBE != RECOVERED
+64-seq_cst-multiverse-fault	reached	candidate == expected
+64-release-norec	complete	174
+64-release-norec-same	complete	248
+64-release-norec-limit	complete	22
+64-release-REFRESH	reached	PROBE != REFRESH
+64-release-DIFFERENT	reached	PROBE != DIFFERENT
+64-release-ROUND_TRIP	reached	PROBE != ROUND_TRIP
+64-release-SECOND_LOSS	reached	PROBE != SECOND_LOSS
+64-release-SECOND_LIMIT	reached	PROBE != SECOND_LIMIT
+64-release-norec-fault	reached	candidate == expected
+64-release-multiverse	complete	29
+64-release-multiverse-promote	complete	31
+64-release-multiverse-warm	complete	1848
+64-release-UNCONFIRMED	reached	PROBE != UNCONFIRMED
+64-release-HISTORICAL	reached	PROBE != HISTORICAL
+64-release-PROMOTION_LOST	reached	PROBE != PROMOTION_LOST
+64-release-PROMOTED	reached	PROBE != PROMOTED
+64-release-FULL	reached	PROBE != FULL
+64-release-REUSED	reached	PROBE != REUSED
+64-release-RECOVERED	reached	PROBE != RECOVERED
+64-release-multiverse-fault	reached	candidate == expected
+64-relaxed-norec	reached	t.seen[0] + t.seen[1] == 100
+64-relaxed-multiverse	reached	candidate == expected

@@ -173,11 +173,13 @@ PUBLISHED、予約番号、epoch、リンク、ノード世代、使用額の各
    同一位置では先行する読書きより古い変更を読ませず、後続の書込みの順位を進める。
    SC イベントだけの全順序に strongly happens-before と同一位置の coherence-ordered-before を課す。
    P に SC 順位を与えない。整数で版を表す場合、上限内と分かる値だけに結果を限定する。
-2. **[GenMC](../verification/weak-memory/genmc/README.md) の RC11** では TL2 の C05〜C07 を
-   C の atomic に写し、CAS の成否、ロック取得、検証、復元の分岐を含む小さなプログラムを探索する。
+2. **[GenMC](../verification/weak-memory/genmc/README.md) の RC11** では全方式の公開を C の atomic に写し、CAS の成否、ロック取得、検証、復元の分岐を含む小さなプログラムを探索する。
+   TL2 の C05〜C07 と再試行、Global Lock の表切替、2PLSF の権利の交差、
+   [NOrec・Multiverse](../verification/weak-memory/sequence/README.md)の再検証・履歴、
+   [DCTL・DCOTL](../verification/weak-memory/owner/README.md)の書き手と版の再登場を調べる。
    既知の弱い公開例と正しい公開例で到達を確認する。C への転記、LLVM IR と RC11 の差があるため、
    Rust に対する結論には上記の規則で実行の可否を照合する。
-3. **[Loom 0.7.3](../verification/weak-memory/loom/Cargo.toml)** は補助検査に使う。
+3. **[Loom 0.7.3](../verification/weak-memory/loom/Cargo.toml)** は全方式の単一セルの公開の補助検査に使う。
    [同版の README](https://docs.rs/crate/loom/0.7.3/source/README.md) によれば SC アクセスを AcqRel 相当で扱うため
    偽陽性があり、load buffering の一部を探索できず見落としもある。反例は rf、mo、同期辺と SC 順序を再検査する。
 4. **Rust 実装の回帰**では基準版と単独候補に

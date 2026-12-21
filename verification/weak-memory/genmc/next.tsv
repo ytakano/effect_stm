@@ -1,0 +1,6 @@
+32-sc	complete	82
+32-release	complete	210
+32-both-busy	reached	!saw_busy[0] || !saw_busy[1]
+64-sc	complete	82
+64-release	complete	210
+64-both-busy	reached	!saw_busy[0] || !saw_busy[1]
