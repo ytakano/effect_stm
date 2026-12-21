@@ -3,6 +3,8 @@
 //! should bind handles first and run verified code only.
 
 #![forbid(unsafe_code)]
+mod containers;
+pub use containers::ContainerStore;
 mod pool;
 pub use pool::*;
 

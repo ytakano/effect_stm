@@ -2,6 +2,7 @@
 //! user identifiers survive in transaction bodies.
 #![forbid(unsafe_code)]
 
+pub mod containers;
 mod enums;
 mod generate;
 pub use generate::{expand, expand_for, generated_source};
@@ -127,6 +128,11 @@ fn compile_module(
     policy: Selection,
     dynamic_policy: Selection,
 ) -> Result<(Module, (bool, bool))> {
+    check_nesting(&tokens)?;
+    (|input: ParseStream| parse_module(input, policy, dynamic_policy)).parse2(tokens)
+}
+
+fn check_nesting(tokens: &TokenStream) -> Result<()> {
     let mut stack = vec![tokens.clone().into_iter()];
     while let Some(iter) = stack.last_mut() {
         match iter.next() {
@@ -147,7 +153,7 @@ fn compile_module(
             }
         }
     }
-    (|input: ParseStream| parse_module(input, policy, dynamic_policy)).parse2(tokens)
+    Ok(())
 }
 
 fn scalar_type(name: &str) -> Option<Type> {

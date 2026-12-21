@@ -231,8 +231,29 @@ mod linux {
         ))
     }
 
+    // Use the largest homogeneous class allowed by this process's affinity.
+    pub(super) fn maximum(cpus: impl Iterator<Item = Result<Cpu>>) -> Result<usize> {
+        let mut classes = std::collections::BTreeMap::new();
+        let mut cores = BTreeSet::new();
+        for cpu in cpus {
+            let cpu = cpu?;
+            if cores.insert((cpu.package, cpu.core)) {
+                *classes.entry((cpu.kind, cpu.line_bytes)).or_insert(0) += 1;
+            }
+        }
+        classes.into_values().max().context("no physical cores")
+    }
+
     impl Environment {
+        pub fn inspect_all() -> Result<Self> {
+            Self::inspect_count(None, None)
+        }
+
         pub fn inspect(placement: Option<Placement>, count: usize) -> Result<Self> {
+            Self::inspect_count(placement, Some(count))
+        }
+
+        fn inspect_count(placement: Option<Placement>, count: Option<usize>) -> Result<Self> {
             let allowed = sched_getaffinity(None)?;
             let initial_affinity: Vec<_> = (0..CpuSet::MAX_CPU)
                 .filter(|&i| allowed.is_set(i))
@@ -252,6 +273,10 @@ mod linux {
                     (Some(control), cpus, "explicit control and worker CPU list")
                 }
                 None => {
+                    let count = match count {
+                        Some(n) => n,
+                        None => maximum(initial_affinity.iter().copied().map(read))?,
+                    };
                     let (control, cpus) =
                         automatic(initial_affinity.iter().copied().map(read), count)?;
                     (
@@ -300,6 +325,10 @@ pub use linux::pin;
 
 #[cfg(not(target_os = "linux"))]
 impl Environment {
+    pub fn inspect_all() -> Result<Self> {
+        anyhow::bail!("measurement requires Linux affinity and cache topology")
+    }
+
     pub fn inspect(_: Option<Placement>, _: usize) -> Result<Self> {
         anyhow::bail!("measurement requires Linux affinity and cache topology")
     }
@@ -377,6 +406,12 @@ fn automatic_uses_any_adequate_class_and_preserves_spare_control_cores() {
         );
     }
     let smt = || [cpu(0, 0, "A", 64), cpu(2, 0, "A", 64), cpu(7, 1, "A", 64)].into_iter();
+    assert_eq!(linux::maximum(smt()).unwrap(), 2);
+    assert_eq!(
+        linux::maximum([cpu(1, 0, "A", 64), cpu(2, 1, "B", 64), cpu(3, 2, "B", 64)].into_iter())
+            .unwrap(),
+        2
+    );
     let (control, workers) = linux::automatic(smt(), 2).unwrap();
     assert!(control.is_none());
     assert_eq!(workers[1].id, 7);

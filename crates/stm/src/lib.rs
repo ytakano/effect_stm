@@ -5,6 +5,7 @@
 
 use core::ops::ControlFlow;
 
+pub mod containers;
 mod pool;
 pub mod segmented;
 #[doc(hidden)]

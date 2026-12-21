@@ -1,0 +1,371 @@
+//! Checked storage primitives for the container dialect of `stm_module!`.
+//! Only the generated module owns the store. No public application handle
+//! gives access to its underlying attempt or to allocation metadata.
+use crate::{Attempt, Backend, Fault, Policy, segmented::header};
+mod codec;
+pub use codec::{Codec, FixedStr, SymbolId, Symbols};
+mod linear;
+mod tree;
+pub use linear::{Deque, List, Ring};
+pub use tree::Tree;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    Empty,
+    Full,
+    Limit,
+    Missing,
+    PoolExhausted,
+    Invalid,
+    Poisoned,
+    Stm(Fault),
+    RetryLimit { last: crate::ConflictReason },
+}
+impl From<Fault> for Failure {
+    fn from(value: Fault) -> Self {
+        Self::Stm(value)
+    }
+}
+pub type Result<T> = core::result::Result<T, Failure>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Layout {
+    pub prefix: usize,
+    pub capacity: usize,
+    pub width: usize,
+}
+impl Layout {
+    pub const fn new(prefix: usize, capacity: usize, width: usize) -> Self {
+        assert!(capacity < 1 << 31 && width > 0 && prefix <= u32::MAX as usize);
+        Self {
+            prefix,
+            capacity,
+            width,
+        }
+    }
+    pub const fn words(self) -> usize {
+        self.prefix + header::WORDS + self.capacity * (self.width + 3)
+    }
+    pub fn initialize(self, values: &mut [u32]) {
+        assert_eq!(values.len(), self.words());
+        values.fill(0);
+        let p = self.prefix;
+        values[p + header::FREE] = self.capacity as u32;
+        values[p + header::PUBLISHED] = u32::from(self.capacity > 0);
+        values[p + header::HEAD] = u32::from(self.capacity > 0);
+        for i in 1..self.capacity {
+            values[p + header::WORDS + i * (self.width + 3) - 1] = (i + 1) as u32;
+        }
+    }
+}
+
+/// Private state of one generated body. Static-budget paths specialize M to false.
+#[doc(hidden)]
+pub struct Tx<'a, A: Attempt, const M: bool> {
+    raw: &'a mut A,
+    layout: Layout,
+    remaining: u32,
+    per_segment: u32,
+    initial_free: Option<u32>,
+}
+impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
+    pub fn new(raw: &'a mut A, layout: Layout, budget: u32) -> Self {
+        Self {
+            raw,
+            layout,
+            remaining: budget,
+            per_segment: layout.capacity as u32,
+            initial_free: None,
+        }
+    }
+    #[inline]
+    pub fn tick(&mut self) -> Result<()> {
+        if M {
+            self.remaining = self.remaining.checked_sub(1).ok_or(Fault::Budget)?;
+        }
+        Ok(())
+    }
+    #[inline]
+    pub fn read(&mut self, slot: usize) -> Result<u32> {
+        self.tick()?;
+        Ok(self.raw.read(slot)?)
+    }
+    #[inline]
+    pub fn write(&mut self, slot: usize, v: u32) -> Result<()> {
+        self.tick()?;
+        Ok(self.raw.write(slot, v)?)
+    }
+    pub fn load<T: Codec>(&mut self, slot: usize) -> Result<T> {
+        let mut data = [0; 64];
+        let words = data.get_mut(..T::WORDS).ok_or(Failure::Invalid)?;
+        for (i, v) in words.iter_mut().enumerate() {
+            *v = self.read(slot.checked_add(i).ok_or(Failure::Invalid)?)?;
+        }
+        T::decode(words)
+    }
+    pub fn store<T: Codec>(&mut self, slot: usize, value: T) -> Result<()> {
+        let mut data = [0; 64];
+        let words = data.get_mut(..T::WORDS).ok_or(Failure::Invalid)?;
+        value.encode(words);
+        for (i, &v) in words.iter().enumerate() {
+            self.write(slot.checked_add(i).ok_or(Failure::Invalid)?, v)?;
+        }
+        Ok(())
+    }
+    fn bits(&self) -> u32 {
+        usize::BITS - self.layout.capacity.leading_zeros()
+    }
+    fn published(&mut self) -> Result<u32> {
+        self.read(self.layout.prefix + header::PUBLISHED)?
+            .checked_mul(self.per_segment)
+            .filter(|&n| n <= self.layout.capacity as u32)
+            .ok_or(Failure::Invalid)
+    }
+    fn state(&self, n: u32, limit: u32) -> Result<usize> {
+        if n == 0 || n > limit {
+            return Err(Fault::InvalidRef.into());
+        }
+        Ok(self.layout.prefix + header::WORDS + (n as usize - 1) * (self.layout.width + 3))
+    }
+    pub fn alloc(&mut self, owner: usize) -> Result<u32> {
+        let p = self.layout.prefix;
+        let published = self.published()?;
+        let free = self.read(p + header::FREE)?;
+        self.initial_free.get_or_insert(free);
+        let n = self.read(p + header::HEAD)?;
+        if owner >= p || free > published || (n == 0) != (free == 0) {
+            return Err(Failure::Invalid);
+        }
+        if free == 0 {
+            return Err(Failure::PoolExhausted);
+        }
+        let slot = self.state(n, published)?;
+        let status = self.read(slot)?;
+        let next = self.read(slot + 2 + self.layout.width)?;
+        let bits = self.bits();
+        if status & 1 != 0 || next > published || next == n || (next == 0) != (free == 1) {
+            return Err(Failure::Invalid);
+        }
+        if status >> 1 >= u32::MAX >> bits {
+            return Err(Fault::GenerationExhausted.into());
+        }
+        self.write(p + header::HEAD, next)?;
+        self.write(p + header::FREE, free - 1)?;
+        self.write(slot, status + 3)?;
+        for i in 0..self.layout.width {
+            self.write(slot + 1 + i, 0)?;
+        }
+        self.write(slot + 1 + self.layout.width, owner as u32)?;
+        Ok((((status >> 1) + 1) << bits) | n)
+    }
+    pub fn resolve(&mut self, owner: usize, id: u32) -> Result<usize> {
+        let bits = self.bits();
+        let published = self.published()?;
+        let slot = self.state(id & ((1 << bits) - 1), published)?;
+        let generation = id >> bits;
+        if generation == 0
+            || self.read(slot)? != (generation << 1 | 1)
+            || self.read(slot + 1 + self.layout.width)? as usize != owner
+        {
+            return Err(Fault::InvalidRef.into());
+        }
+        Ok(slot + 1)
+    }
+    pub fn reassign(&mut self, owner: usize, id: u32, new_owner: usize) -> Result<()> {
+        if new_owner >= self.layout.prefix {
+            return Err(Failure::Invalid);
+        }
+        let node = self.resolve(owner, id)?;
+        self.write(node + self.layout.width, new_owner as u32)
+    }
+    pub fn free(&mut self, owner: usize, id: u32) -> Result<()> {
+        let slot = self.resolve(owner, id)? - 1;
+        let bits = self.bits();
+        let n = id & ((1 << bits) - 1);
+        let p = self.layout.prefix;
+        let published = self.published()?;
+        let free = self.read(p + header::FREE)?;
+        self.initial_free.get_or_insert(free);
+        let next = self.read(p + header::HEAD)?;
+        if next > published || next == n || free >= published || (next == 0) != (free == 0) {
+            return Err(Failure::Invalid);
+        }
+        self.write(slot, (id >> bits) << 1)?;
+        self.write(slot + 2 + self.layout.width, next)?;
+        self.write(p + header::HEAD, n)?;
+        self.write(p + header::FREE, free + 1)
+    }
+}
+
+#[doc(hidden)]
+pub trait Storage: 'static {
+    type Backend: Backend;
+    type Tx<'a, const R: usize, const W: usize>: Attempt
+    where
+        Self: 'a;
+    fn begin<'a, const R: usize, const W: usize>(
+        &'a self,
+        cx: &'a mut Context<Self::Backend, R, W>,
+    ) -> Result<Self::Tx<'a, R, W>>;
+    fn layout(&self) -> Layout;
+    fn symbols(&self) -> u64;
+    fn per_segment(&self) -> u32 {
+        self.layout().capacity as u32
+    }
+    fn owner_id(&self) -> Option<usize> {
+        None
+    }
+}
+
+#[doc(hidden)]
+pub struct Fixed<B: Backend, const N: usize> {
+    store: B::Store<N>,
+    layout: Layout,
+    symbols: u64,
+}
+impl<B: Backend, const N: usize> Fixed<B, N> {
+    pub fn new(layout: Layout) -> Self {
+        let mut values = [0; N];
+        layout.initialize(&mut values);
+        Self {
+            store: B::init(values),
+            layout,
+            symbols: 0,
+        }
+    }
+    pub fn with_symbols(mut self, symbols: u64) -> Self {
+        self.symbols = symbols;
+        self
+    }
+    pub fn into_values(self) -> [u32; N] {
+        B::into_values(self.store)
+    }
+}
+impl<B: Backend, const N: usize> Storage for Fixed<B, N> {
+    type Backend = B;
+    type Tx<'a, const R: usize, const W: usize> = B::Tx<'a, N, R, W>;
+    fn begin<'a, const R: usize, const W: usize>(
+        &'a self,
+        cx: &'a mut Context<B, R, W>,
+    ) -> Result<Self::Tx<'a, R, W>> {
+        Ok(B::begin(&self.store, &mut cx.0)?)
+    }
+    fn layout(&self) -> Layout {
+        self.layout
+    }
+    fn symbols(&self) -> u64 {
+        self.symbols
+    }
+}
+
+pub struct Context<B: Backend, const R: usize, const W: usize>(B::Scratch<R, W>);
+impl<B: Backend, const R: usize, const W: usize> Default for Context<B, R, W> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<B: Backend, const R: usize, const W: usize> Context<B, R, W> {
+    pub fn new() -> Self {
+        Self(B::scratch())
+    }
+    pub fn take_counters(&mut self) -> Option<crate::Counters> {
+        B::take_counters(&mut self.0)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub struct Report<T> {
+    pub result: Result<T>,
+    pub attempts: u32,
+    pub conflicts: u32,
+    pub reasons: [u32; 5],
+    pub shortage: Option<crate::SegmentedError>,
+}
+/// Retry accounting only. The generated module owns the private loop.
+///
+/// ```compile_fail
+/// use stm::containers::execute;
+/// ```
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Retries {
+    reasons: [u32; 5],
+    conflicts: u32,
+}
+impl Retries {
+    pub fn finish<T>(
+        &mut self,
+        policy: Policy,
+        mut result: Result<T>,
+        shortage: Option<crate::SegmentedError>,
+    ) -> Option<Report<T>> {
+        let attempts = self.conflicts + 1;
+        if let Err(Failure::Stm(Fault::Conflict(last))) = result {
+            self.conflicts += 1;
+            self.reasons[last as usize] += 1;
+            if attempts < policy.max_attempts {
+                return None;
+            }
+            result = Err(Failure::RetryLimit { last });
+        }
+        Some(Report {
+            result,
+            attempts,
+            conflicts: self.conflicts,
+            reasons: self.reasons,
+            shortage,
+        })
+    }
+}
+impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
+    pub fn begin(raw: &'a mut A, db: &impl Storage, policy: Policy) -> Self {
+        let mut tx = Self::new(raw, db.layout(), policy.instruction_budget());
+        tx.per_segment = db.per_segment();
+        tx
+    }
+    pub fn shortage(&self, owner: Option<usize>) -> Option<crate::SegmentedError> {
+        Some(crate::SegmentedError::PoolExhausted {
+            owner: owner?,
+            required: self.initial_free?.checked_add(1)?,
+        })
+    }
+}
+
+/// A host can provision a fresh segmented store without exposing its raw cells.
+#[doc(hidden)]
+pub trait Managed: Storage {
+    type Management<'a>
+    where
+        Self: 'a;
+    fn empty(layout: Layout, published: usize, budget: u64, symbols: u64) -> Result<Self>
+    where
+        Self: Sized;
+    fn management(&self) -> Self::Management<'_>;
+}
+impl<B: Backend, const R: usize, const W: usize> Context<B, R, W> {
+    #[doc(hidden)]
+    pub fn scratch(&mut self) -> &mut B::Scratch<R, W> {
+        &mut self.0
+    }
+}
+
+/// Exclusive maintenance never exposes the raw storage to the caller.
+#[doc(hidden)]
+pub trait Maintain: Storage {
+    fn rebase(&mut self) -> core::result::Result<(), crate::RebaseError>;
+}
+impl<B: crate::Rebase, const N: usize> Maintain for Fixed<B, N> {
+    fn rebase(&mut self) -> core::result::Result<(), crate::RebaseError> {
+        B::rebase(&mut self.store)
+    }
+}
+#[doc(hidden)]
+pub trait Resume: Managed + Maintain {
+    type Right<'a>
+    where
+        Self: 'a;
+    fn resume_growth(
+        &mut self,
+    ) -> core::result::Result<Option<Self::Right<'_>>, crate::RebaseError>;
+}

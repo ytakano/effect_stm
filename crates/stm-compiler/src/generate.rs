@@ -29,6 +29,9 @@ fn expand_sets(input: TokenStream, selected: Option<&[Selection]>) -> Result<Tok
         _ => return Err(Error::new(Span::call_site(), "use stm::stm_module!")),
     };
     let tokens: TokenStream = tokens.collect();
+    if crate::containers::has_store(&tokens) {
+        return crate::containers::expand(tokens, quote!(#runtime));
+    }
     let (module, variants) = match selected {
         Some(policies) => compile_variants(tokens, policies)?,
         None => compile_sets(tokens, &DEFAULT_FIXED, &[PoolPolicy::FreeList.into()])?,
@@ -56,7 +59,7 @@ pub fn generated_source(module: &Module) -> TokenStream {
     emit(module, &[], quote!(::stm))
 }
 
-fn declaration(def: &stm_ir::TypeDef, runtime: &TokenStream) -> TokenStream {
+pub(super) fn declaration(def: &stm_ir::TypeDef, runtime: &TokenStream) -> TokenStream {
     let name = Ident::new(def.name(), Span::call_site());
     let fields = |d: &stm_ir::StructDef, public: bool| {
         let visibility = public.then(|| quote!(pub));
