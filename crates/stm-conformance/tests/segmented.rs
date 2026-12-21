@@ -9,7 +9,7 @@ use stm::{
     SegmentedReport,
 };
 use stm_backends::{Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf};
-use stm_host::{GrowthError, InitError, Manager, PoolStore};
+use stm_host::{GrowthError, InitError, Manager, spi::PoolStore};
 use stm_spi::{Attempt, Backend, ConflictReason, Fault, SegmentedBackend};
 
 macro_rules! all_backends {
@@ -91,11 +91,11 @@ fn once<T: std::fmt::Debug + PartialEq>(
 fn exhaustion<B: SegmentedBackend>() {
     let db = Db::<B>::try_new([0; 14], 1, u64::MAX).unwrap();
     let mut cx = grow::Context::<B, 32, 32>::new();
-    let p = || db.pool();
+    let p = || grow::fixture::pool(&db);
     let before = snapshot(&db, 20);
     for cond in [false, true] {
         once(
-            grow::condition::bind(&db, p(), cond)
+            grow::fixture::condition(&db, p(), cond)
                 .unwrap()
                 .run(&mut cx, policy()),
             Err(Stm(Error::WouldBlock)),
@@ -103,7 +103,9 @@ fn exhaustion<B: SegmentedBackend>() {
         assert_eq!(snapshot(&db, 20), before);
     }
     once(
-        grow::one::bind(&db, p(), 7).unwrap().run(&mut cx, policy()),
+        grow::fixture::one(&db, p(), 7)
+            .unwrap()
+            .run(&mut cx, policy()),
         Ok(7),
     );
     let saved = snapshot(&db, 20);
@@ -113,14 +115,14 @@ fn exhaustion<B: SegmentedBackend>() {
         required: 2,
     };
     once(
-        grow::pair::bind(&db, p(), 8)
+        grow::fixture::pair(&db, p(), 8)
             .unwrap()
             .run(&mut cx, policy()),
         Err(shortage),
     );
     assert_eq!(snapshot(&db, 20), saved);
     once(
-        grow::free_first::bind(&db, p())
+        grow::fixture::free_first(&db, p())
             .unwrap()
             .run(&mut cx, policy()),
         Err(shortage),
@@ -128,7 +130,7 @@ fn exhaustion<B: SegmentedBackend>() {
     assert_eq!(snapshot(&db, 20), saved);
     for mode in [0, 1] {
         once(
-            grow::invalid::bind(&db, p(), mode)
+            grow::fixture::invalid(&db, p(), mode)
                 .unwrap()
                 .run(&mut cx, policy()),
             Err(Stm(Error::InvalidRef)),
@@ -136,7 +138,7 @@ fn exhaustion<B: SegmentedBackend>() {
         assert_eq!(snapshot(&db, 20), saved);
     }
     once(
-        grow::release_midway::bind(&db, p())
+        grow::fixture::release_midway(&db, p())
             .unwrap()
             .run(&mut cx, policy()),
         Ok(0),
@@ -144,7 +146,9 @@ fn exhaustion<B: SegmentedBackend>() {
     let full = snapshot(&db, 20);
     assert_eq!(&full[0..5], &[18, 0, 0, 0, 1]);
     once(
-        grow::one::bind(&db, p(), 1).unwrap().run(&mut cx, policy()),
+        grow::fixture::one(&db, p(), 1)
+            .unwrap()
+            .run(&mut cx, policy()),
         Err(PoolExhausted {
             owner: db.owner_id(),
             required: 1,
@@ -153,11 +157,11 @@ fn exhaustion<B: SegmentedBackend>() {
     assert_eq!(snapshot(&db, 20), full);
     let other = Db::<B>::try_new([0; 14], 0, u64::MAX).unwrap();
     assert!(matches!(
-        grow::one::bind(&other, p(), 1),
+        grow::fixture::one(&other, p(), 1),
         Err(Error::ForeignStore)
     ));
     once(
-        grow::one::bind(&other, other.pool(), 1)
+        grow::fixture::one(&other, grow::fixture::pool(&other), 1)
             .unwrap()
             .run(&mut cx, policy()),
         Err(PoolExhausted {
@@ -171,6 +175,7 @@ fn invalid_state<B: SegmentedBackend>() {
     let db = Db::<B>::try_new([0; 14], 1, u64::MAX).unwrap();
     let mut cx = grow::Context::<B, 32, 32>::new();
     let clean = snapshot(&db, 20);
+    let mut manager = Manager::<B>::new(policy()).unwrap();
     for (slot, value, reason) in [
         (2, 3, Error::InvalidRef),  // Head in an unpublished segment.
         (16, 3, Error::InvalidRef), // Next number in an unpublished segment.
@@ -181,18 +186,28 @@ fn invalid_state<B: SegmentedBackend>() {
         inject(&db, slot, value);
         let before = snapshot(&db, 20);
         once(
-            grow::one::bind(&db, db.pool(), 3)
+            grow::fixture::one(&db, grow::fixture::pool(&db), 3)
                 .unwrap()
                 .run(&mut cx, policy()),
             Err(Stm(reason)),
         );
+        let growth = stm_host::GrowthPolicy {
+            max_additions: 1,
+            max_resubmissions: 1,
+        };
+        let call = grow::fixture::one(&db, grow::fixture::pool(&db), 3).unwrap();
+        let run = stm_host::run_with_growth(call, &mut cx, policy(), &mut manager, growth);
+        once(run.user, Err(Stm(reason)));
+        assert!(matches!(run.status, stm_host::GrowthStatus::Complete));
+        assert_eq!((run.additions, run.resubmissions), (0, 0));
+        assert_eq!(run.management_counts, stm_host::Counts::default());
         assert_eq!(snapshot(&db, 20), before);
         inject(&db, slot, clean[slot]);
     }
     inject(&db, 0, 11); // Generation one, number three, unpublished.
     let before = snapshot(&db, 20);
     once(
-        grow::invalid::bind(&db, db.pool(), 0)
+        grow::fixture::invalid(&db, grow::fixture::pool(&db), 0)
             .unwrap()
             .run(&mut cx, policy()),
         Err(Stm(Error::InvalidRef)),
@@ -201,7 +216,7 @@ fn invalid_state<B: SegmentedBackend>() {
     inject(&db, 0, 0);
     assert_eq!(snapshot(&db, 20), clean);
     once(
-        grow::one::bind(&db, db.pool(), 3)
+        grow::fixture::one(&db, grow::fixture::pool(&db), 3)
             .unwrap()
             .run(&mut cx, policy()),
         Ok(3),
@@ -216,19 +231,41 @@ fn typed<B: SegmentedBackend>() {
         ok: true,
         count: 0x1234_5678_9abc_def0,
     };
-    assert!(matches!(db.tvar(1), Err(Error::OutOfBounds)));
-    assert!(matches!(db.array::<2>(0), Err(Error::OutOfBounds)));
-    assert!(matches!(db.array::<2>(usize::MAX), Err(Error::OutOfBounds)));
-    assert!(matches!(db.arena::<2>(0), Err(Error::OutOfBounds)));
     assert!(matches!(
-        grow::typed::bind(&db, db.pool(), input, other.tvar(0).unwrap()),
+        grow::fixture::prefix(&db).at(1),
+        Err(Error::OutOfBounds)
+    ));
+    assert!(matches!(
+        grow::fixture::prefix(&db).slice::<2>(0),
+        Err(Error::OutOfBounds)
+    ));
+    assert!(matches!(
+        grow::fixture::prefix(&db).slice::<2>(usize::MAX),
+        Err(Error::OutOfBounds)
+    ));
+    assert!(matches!(
+        grow::fixture::prefix(&db).slice::<1>(usize::MAX),
+        Err(Error::OutOfBounds)
+    ));
+    assert!(matches!(
+        grow::fixture::typed(
+            &db,
+            grow::fixture::pool(&db),
+            input,
+            grow::fixture::prefix(&other).at(0).unwrap()
+        ),
         Err(Error::ForeignStore)
     ));
     let mut cx = grow::Context::<B, 32, 32>::new();
     once(
-        grow::typed::bind(&db, db.pool(), input, db.tvar(0).unwrap())
-            .unwrap()
-            .run(&mut cx, policy()),
+        grow::fixture::typed(
+            &db,
+            grow::fixture::pool(&db),
+            input,
+            grow::fixture::prefix(&db).at(0).unwrap(),
+        )
+        .unwrap()
+        .run(&mut cx, policy()),
         Ok(input),
     );
     let saved = snapshot(&db, 25);
@@ -238,14 +275,14 @@ fn typed<B: SegmentedBackend>() {
         &[3, 1, 0x9abc_def0, 0x1234_5678, 6, 3, 0, 0, 0, 0]
     );
     once(
-        grow::stale_target::bind(&db, db.pool())
+        grow::fixture::stale_target(&db, grow::fixture::pool(&db))
             .unwrap()
             .run(&mut cx, policy()),
         Err(Stm(Error::InvalidRef)),
     );
     assert_eq!(snapshot(&db, 25), saved);
     once(
-        grow::stale_target::bind(&db, db.pool())
+        grow::fixture::stale_target(&db, grow::fixture::pool(&db))
             .unwrap()
             .run(&mut cx, policy()),
         Err(Stm(Error::InvalidRef)),
@@ -283,7 +320,7 @@ fn shape_budget_and_exact_log_boundaries() {
 fn exact_logs<B: SegmentedBackend>() {
     let db = Db::<B>::try_new([0; 14], 2, u64::MAX).unwrap();
     let initial = snapshot(&db, 26);
-    let run = || grow::pair::bind(&db, db.pool(), 2).unwrap();
+    let run = || grow::fixture::pair(&db, grow::fixture::pool(&db), 2).unwrap();
     // The generation is the first shared read even if the body never
     // runs. Repeated reads of that same slot require no further capacity.
     let mut empty = grow::Context::<B, 0, 10>::new();
@@ -357,7 +394,7 @@ fn shortage_reports_the_required_count_even_beyond_maximum_capacity() {
         let mut cx = grow::Context::<B, 16, 16>::new();
         let mut manager = Manager::new(policy()).unwrap();
         for _ in 0..2 {
-            let user = grow::impossible::bind(&db, db.pool())
+            let user = grow::fixture::impossible(&db, grow::fixture::pool(&db))
                 .unwrap()
                 .run(&mut cx, policy());
             assert_eq!((user.attempts, user.conflicts), (1, 0));
@@ -390,7 +427,7 @@ fn resubmit<B: SegmentedBackend>(free_before_reservation: bool) {
     let mut manager = Manager::new(policy()).unwrap();
     let mut other = grow::Context::<B, 32, 32>::new();
     for cond in [true, false] {
-        let error = grow::condition::bind(&db, db.pool(), cond)
+        let error = grow::fixture::condition(&db, grow::fixture::pool(&db), cond)
             .unwrap()
             .run(&mut user, policy())
             .result
@@ -407,12 +444,12 @@ fn resubmit<B: SegmentedBackend>(free_before_reservation: bool) {
         );
     }
     once(
-        grow::one::bind(&db, db.pool(), 7)
+        grow::fixture::one(&db, grow::fixture::pool(&db), 7)
             .unwrap()
             .run(&mut user, policy()),
         Ok(7),
     );
-    let pair = || grow::pair::bind(&db, db.pool(), 41).unwrap();
+    let pair = || grow::fixture::pair(&db, grow::fixture::pool(&db), 41).unwrap();
     let saved = snapshot(&db, 20);
     let first = pair().run(&mut user, policy());
     let shortage = first.result.unwrap_err();
@@ -425,7 +462,7 @@ fn resubmit<B: SegmentedBackend>(free_before_reservation: bool) {
         }
     );
     assert_eq!(snapshot(&db, 20), saved);
-    let pop = || grow::pop::bind(&db, db.pool()).unwrap();
+    let pop = || grow::fixture::pop(&db, grow::fixture::pool(&db)).unwrap();
     if free_before_reservation {
         once(pop().run(&mut other, policy()), Ok(7));
     }
@@ -453,7 +490,7 @@ fn resubmit<B: SegmentedBackend>(free_before_reservation: bool) {
                     assert_eq!((r.attempts, r.conflicts), after_other_writer::<B>());
                     assert!(r.result.unwrap().is_none());
                     once(
-                        grow::push::bind(&db, db.pool(), 8)
+                        grow::fixture::push(&db, grow::fixture::pool(&db), 8)
                             .unwrap()
                             .run(&mut other, policy()),
                         Ok(8),
@@ -488,7 +525,7 @@ fn resubmit<B: SegmentedBackend>(free_before_reservation: bool) {
     if !free_before_reservation {
         for x in [9, 10] {
             once(
-                grow::push::bind(&db, db.pool(), x)
+                grow::fixture::push(&db, grow::fixture::pool(&db), x)
                     .unwrap()
                     .run(&mut other, policy()),
                 Ok(x),
@@ -526,7 +563,15 @@ fn two_bounded_expansions_from_zero_for_typed_nodes() {
             ok: true,
             count: 0x1234_5678_9abc_def0,
         };
-        let call = || grow::typed::bind(&db, db.pool(), input, db.tvar(0).unwrap()).unwrap();
+        let call = || {
+            grow::fixture::typed(
+                &db,
+                grow::fixture::pool(&db),
+                input,
+                grow::fixture::prefix(&db).at(0).unwrap(),
+            )
+            .unwrap()
+        };
         for n in 1..=2 {
             let user_request = call().run(&mut user, policy());
             let err = user_request.result.unwrap_err();

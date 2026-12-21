@@ -14,7 +14,7 @@ use model::*;
 use stack::Pair;
 use stm::{Error, Policy, PoolOwner, SegmentedError, SegmentedReport, segmented::SegmentedPolicy};
 use stm_backends::{Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf};
-use stm_host::{CancelCause, GrowthError, PoolStore, SizedManager};
+use stm_host::{CancelCause, GrowthError, SizedManager, spi::PoolStore};
 use stm_spi::{
     Attempt, Backend, ConflictReason, Fault, SegmentedBackend, SegmentedRebase, SegmentedStore,
 };
@@ -52,14 +52,14 @@ macro_rules! driver {
                 cx: &mut Context<B>,
                 op: Auxiliary,
             ) -> SegmentedReport<u32> {
-                let p = db.pool_for_worker(usize::MAX);
+                let p = stack::fixture::pool_for_worker(db, usize::MAX);
                 match op {
-                    Auxiliary::Remember(cancel) => stack::remember::bind(db, p, cancel)
+                    Auxiliary::Remember(cancel) => stack::fixture::remember(db, p, cancel)
                         .unwrap()
                         .run(cx, policy()),
-                    Auxiliary::Probe(mode) => {
-                        stack::probe::bind(db, p, mode).unwrap().run(cx, policy())
-                    }
+                    Auxiliary::Probe(mode) => stack::fixture::probe(db, p, mode)
+                        .unwrap()
+                        .run(cx, policy()),
                 }
             }
             fn call<B: SegmentedBackend, const R: usize, const W: usize>(
@@ -69,15 +69,15 @@ macro_rules! driver {
                 op: Op,
                 policy: Policy,
             ) -> SegmentedReport<u32> {
-                let p = db.pool_for_worker(worker);
+                let p = stack::fixture::pool_for_worker(db, worker);
                 match op {
-                    Op::Push(x) => stack::push::bind(db, p, x).unwrap().run(cx, policy),
-                    Op::Pop(twice) => stack::pop::bind(db, p, twice).unwrap().run(cx, policy),
-                    Op::Replace(x, cancel) => stack::replace::bind(db, p, x, cancel)
+                    Op::Push(x) => stack::fixture::push(db, p, x).unwrap().run(cx, policy),
+                    Op::Pop(twice) => stack::fixture::pop(db, p, twice).unwrap().run(cx, policy),
+                    Op::Replace(x, cancel) => stack::fixture::replace(db, p, x, cancel)
                         .unwrap()
                         .run(cx, policy),
-                    Op::Stale => stack::stale::bind(db, p).unwrap().run(cx, policy),
-                    Op::Refill(x, release) => stack::refill::bind(db, p, x, release)
+                    Op::Stale => stack::fixture::stale(db, p).unwrap().run(cx, policy),
+                    Op::Refill(x, release) => stack::fixture::refill(db, p, x, release)
                         .unwrap()
                         .run(cx, policy),
                 }
@@ -483,7 +483,7 @@ fn empty_and_revive_each_level_at_word_boundaries() {
                 let db = Store::try_new([0; 14], n - 1, u64::MAX).unwrap();
                 let mut cx = words::Context::<GlobalLock, 64, 16>::new();
                 let mut take = || {
-                    words::take::bind(&db, db.pool())
+                    words::fixture::take(&db, words::fixture::pool(&db))
                         .unwrap()
                         .run(&mut cx, policy())
                 };
@@ -509,7 +509,7 @@ fn empty_and_revive_each_level_at_word_boundaries() {
                 ready.publish(&mut m).result.unwrap();
                 assert_eq!(take().result, Ok(1));
                 assert_eq!(take().result, Err(err));
-                let r = words::give::bind(&db, db.pool())
+                let r = words::fixture::give(&db, words::fixture::pool(&db))
                     .unwrap()
                     .run(&mut cx, policy());
                 assert_eq!(r.result, Ok(2));
@@ -543,7 +543,7 @@ fn full_bitmap_scan_on_real_segments_requires_both_exact_log_capacities() {
     const LEN: usize = LAST + 4;
     let db = Store::try_new([0; 14], 1025, u64::MAX).unwrap();
     let mut exact = words::Context::<GlobalLock, 39, 6>::new();
-    let take = || words::take::bind(&db, db.pool()).unwrap();
+    let take = || words::fixture::take(&db, words::fixture::pool(&db)).unwrap();
     for _ in 0..1024 {
         assert_eq!(take().run(&mut exact, policy()).result, Ok(1));
     }
@@ -585,15 +585,15 @@ fn full_bitmap_scan_on_real_segments_requires_both_exact_log_capacities() {
     assert_eq!(snapshot(), expected);
 }
 
-stm::stm_module! {
+stm_fixtures::stm_module! {
     pub mod ends {
-        pub transaction one(p: SegmentedPool<1, 1>) -> u32 {
+        pub transaction one(p: SegmentedPool<1, 1, u32>) -> u32 {
             let a=alloc(p);
             free(p,a);
             1
         }
 
-        pub transaction three(p: SegmentedPool<3, 1>) -> u32 {
+        pub transaction three(p: SegmentedPool<3, 1, u32>) -> u32 {
             let a=alloc(p);
             write(p.root,a);
             1
@@ -608,7 +608,7 @@ fn one_or_all_lists_use_the_full_worker_number() {
         PoolStore::<GlobalLock, 14, 1, 1, u32, WorkerFreeList<1>>::try_new([0; 14], 1, u64::MAX)
             .unwrap();
     let mut cx = ends::Context::<GlobalLock, 16, 16>::new();
-    let r = ends::one::bind(&db, db.pool_for_worker(usize::MAX))
+    let r = ends::fixture::one(&db, ends::fixture::pool_for_worker(&db, usize::MAX))
         .unwrap()
         .run(&mut cx, policy());
     assert_eq!(r.result, Ok(1));
@@ -623,7 +623,7 @@ fn one_or_all_lists_use_the_full_worker_number() {
             u64::MAX,
         )
         .unwrap();
-        let r = ends::three::bind(&db, db.pool_for_worker(worker))
+        let r = ends::fixture::three(&db, ends::fixture::pool_for_worker(&db, worker))
             .unwrap()
             .run(&mut cx, policy());
         assert_eq!(r.result, Ok(1));

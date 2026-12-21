@@ -1,6 +1,6 @@
 //! Fallible initialization of a single typed segmented pool.
 
-mod growth;
+pub(crate) mod growth;
 pub use growth::*;
 
 use crate::{Descriptor, InitError, Snapshot, Store};

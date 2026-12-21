@@ -15,6 +15,8 @@ EVIDENCE = ["artifact.json", "stm-bench", "link.map", "tree.txt", "expanded.rs",
 EXECUTE = "stm_bench::measure::execute"
 TRANSACTIONS = ("increment", "transfer", "read8", "bit_flip", "enqueue", "dequeue",
                 "sum8", "contains8", "swap_front")
+PADDED = ("enqueue", "dequeue", "contains8", "swap_front")
+PADDED_MARKER = "\n// stm-bench::measure::padded\n"
 
 
 def sha256(path):
@@ -180,10 +182,11 @@ def check_evidence(out, diagnostic, version64=False):
     required = {"stm-bench", "stm", "stm-backends", "stm-spi", "stm-workloads"}
     if required - set(re.findall(r"^(\S+) v\d", tree, re.M)):
         raise SystemExit("incomplete runtime dependency tree")
-    expanded = (out / "expanded.rs").read_text()
-    modules = set(re.findall(r"\bpub mod (\w+)\s*\{", expanded))
-    if set(TRANSACTIONS) - modules or "fn run_inner" not in expanded or "METERED" not in expanded:
-        raise SystemExit("incomplete workload expansion")
+    shared, _, padded = (out / "expanded.rs").read_text().partition(PADDED_MARKER)
+    for source, expected in [(shared, TRANSACTIONS), (padded, PADDED)]:
+        modules = set(re.findall(r"\bpub mod (\w+)\s*\{", source))
+        if set(expected) - modules or "fn run_inner" not in source or "METERED" not in source:
+            raise SystemExit("incomplete workload expansion")
     check_paths(out, diagnostic, version64)
     return files
 
@@ -209,6 +212,13 @@ def collect(out, diagnostic=False, version64=False):
     ]:
         with (out / name).open("wb") as f:
             subprocess.run(cmd, check=True, stdout=f)
+            if name == "expanded.rs":
+                # The measured ring and list are generated inside the binary.
+                f.write(PADDED_MARKER.encode())
+                f.flush()
+                subprocess.run(["cargo", "+stable", "expand", "--locked", "--release",
+                                "-p", "stm-bench", "--bin", "stm-bench", *features, *target_dir,
+                                "measure::padded"], check=True, stdout=f)
     files = check_evidence(out, diagnostic, version64)
     (out / "hashes.json").write_text(json.dumps(files, indent=2))
     print("Review the evidence before approval.", files["stm-bench"])

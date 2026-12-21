@@ -2,7 +2,7 @@
 //! serial history. Both tags and both halves of the payload change together.
 use super::*;
 
-stm::stm_module! {
+stm_fixtures::stm_module! {
     pub mod states {
         pub enum State { Ready { id: u32 }, Done { count: u64 } }
 
@@ -36,8 +36,7 @@ const NEW: [u32; 4] = [0, 1, 3, 2];
 // Pause the first request after a chosen response. The other worker runs
 // through its terminal response, even if begin itself reports contention.
 fn schedule<B: Backend>(first: usize, stop: usize, cancel: bool) {
-    let db = states::Stm::<Observed<B>, 4>::with_typed_arena_initial::<1, states::State>(0, OLD)
-        .unwrap();
+    let db = states::Image::<Observed<B>, 4>::from_arena::<1, states::State>(0, OLD).unwrap();
     let p = Policy::max_attempts(1).unwrap();
     let mut trace = Vec::new();
     let (writer, reader) = thread::scope(|s| {
@@ -45,14 +44,14 @@ fn schedule<B: Backend>(first: usize, stop: usize, cancel: bool) {
         let (reader, recv) = Gate::new();
         let write = s.spawn(|| {
             send.run(|| {
-                states::switch::bind(&db, db.typed_arena().unwrap())
+                states::switch::bind(&db, db.nodes())
                     .unwrap()
                     .run(&mut states::Context::<_, 3, 3>::new(), p)
             })
         });
         let read = s.spawn(|| {
             recv.run(|| {
-                states::inspect::bind(&db, db.typed_arena().unwrap(), cancel)
+                states::inspect::bind(&db, db.nodes(), cancel)
                     .unwrap()
                     .run(&mut states::Context::<_, 3, 3>::new(), p)
             })
@@ -72,7 +71,7 @@ fn schedule<B: Backend>(first: usize, stop: usize, cancel: bool) {
         }
         (write.join().unwrap(), read.join().unwrap())
     });
-    let final_store = db.into_values();
+    let final_store = db.image();
     assert_eq!(
         history::failure(OLD, &trace, Some(final_store)),
         None,

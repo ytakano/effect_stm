@@ -23,7 +23,10 @@ use stm_backends::{Dcotl, Dctl, Multiverse, TwoPlsf};
 use stm_backends::{GlobalLock, Norec, Tl2};
 #[cfg(feature = "diagnostic")]
 use stm_backends::{NorecWithCounters, Tl2WithCounters};
-use stm_workloads::{bank, bits, loops, nodes, ring};
+use stm_workloads::{bank, bits, loops};
+
+mod padded;
+use padded::{nodes, ring};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -125,7 +128,7 @@ impl Registration {
         self.measure = |trial, policy| match trial.group.workload {
             Workload::ArraySum8 => select_mode::<loops::Stm<B, N>>(trial, policy),
             Workload::List8 => select_mode::<ListStore<B>>(trial, policy),
-            Workload::Ring => select_mode::<ring::Stm<B, N>>(trial, policy),
+            Workload::Ring => select_mode::<ring::RingStore<B>>(trial, policy),
             Workload::BitFlip => select_mode::<bits::Stm<B, N>>(trial, policy),
             _ => select_mode::<bank::Stm<B, N>>(trial, policy),
         };
@@ -706,7 +709,8 @@ enum Prepared<'a, B: Backend> {
 impl<'a, B: Backend> Prepared<'a, B> {
     fn new(db: &'a bank::Stm<B, N>, op: Operation) -> Result<Self> {
         let cell = |slot| {
-            db.tvar(slot)
+            db.values()
+                .at(slot)
                 .map_err(|e| anyhow::anyhow!("slot {slot}: {e:?}"))
         };
         Ok(match op {
@@ -741,7 +745,10 @@ impl<'a, B: Backend> Flip<'a, B> {
         let Operation::BitFlip(0, bit @ 0..=31) = op else {
             anyhow::bail!("invalid bit-flip input")
         };
-        let word = db.tvar(0).map_err(|e| anyhow::anyhow!("slot 0: {e:?}"))?;
+        let word = db
+            .values()
+            .at(0)
+            .map_err(|e| anyhow::anyhow!("slot 0: {e:?}"))?;
         Ok(Self(word, bit))
     }
 }
@@ -755,13 +762,14 @@ impl<'a, B: Backend> Sum8<'a, B> {
         };
         ensure!(base.is_multiple_of(8), "unaligned array-sum8 base");
         Ok(Self(
-            db.array(base)
+            db.values()
+                .slice::<8>(base)
                 .map_err(|e| anyhow::anyhow!("array at {base}: {e:?}"))?,
         ))
     }
 }
 
-type ListStore<B> = nodes::Stm<B, N, stm::TypedArena<32, nodes::ListNode>>;
+type ListStore<B> = nodes::ListStore<B>;
 
 struct ListOp<'a, B: Backend> {
     arena: nodes::TArena<'a, B, N, 32, nodes::ListNode>,
@@ -776,9 +784,7 @@ impl<'a, B: Backend> ListOp<'a, B> {
             _ => anyhow::bail!("invalid list8 input"),
         };
         Ok(Self {
-            arena: db
-                .typed_arena()
-                .map_err(|e| anyhow::anyhow!("list8: {e:?}"))?,
+            arena: db.nodes(),
             key,
         })
     }
@@ -792,16 +798,22 @@ struct QueueOp<'a, B: Backend> {
 }
 
 impl<'a, B: Backend> QueueOp<'a, B> {
-    fn new(db: &'a ring::Stm<B, N>, op: Operation) -> Result<Self> {
+    fn new(db: &'a ring::RingStore<B>, op: Operation) -> Result<Self> {
         let enqueue = match op {
             Operation::Enqueue(0, HEAD, TAIL, id) => Some(id),
             Operation::Dequeue(0, HEAD, TAIL) => None,
             _ => anyhow::bail!("invalid ring input"),
         };
         Ok(Self {
-            queue: db.array(0).map_err(|e| anyhow::anyhow!("ring: {e:?}"))?,
-            head: db.tvar(HEAD).map_err(|e| anyhow::anyhow!("head: {e:?}"))?,
-            tail: db.tvar(TAIL).map_err(|e| anyhow::anyhow!("tail: {e:?}"))?,
+            queue: db.queue().array(),
+            head: db
+                .head()
+                .at(0)
+                .map_err(|e| anyhow::anyhow!("head: {e:?}"))?,
+            tail: db
+                .tail()
+                .at(0)
+                .map_err(|e| anyhow::anyhow!("tail: {e:?}"))?,
             enqueue,
         })
     }
@@ -945,7 +957,7 @@ fn execute_list8<'a, B: Backend, const LATENCY: bool>(
 
 #[inline(never)]
 fn execute_ring<'a, B: Backend, const LATENCY: bool>(
-    db: &'a ring::Stm<B, N>,
+    db: &'a ring::RingStore<B>,
     #[cfg(not(feature = "diagnostic"))] cx: &mut ring::Context<B, EXTENDED_R, W>,
     #[cfg(feature = "diagnostic")] contexts: &mut [ring::Context<B, EXTENDED_R, W>],
     policy: Policy,
@@ -998,7 +1010,7 @@ trait Benchmark: Sized + Sync + 'static {
     type Context: Send;
     type Request<'a>: Send;
     fn init(values: [u32; N]) -> Result<Self>;
-    fn values(self) -> [u32; N];
+    fn into_image(self) -> [u32; N];
     fn context() -> Self::Context;
     fn prepare(&self, op: Operation) -> Result<Self::Request<'_>>;
     fn execute<'a, const LATENCY: bool>(
@@ -1014,10 +1026,11 @@ trait Benchmark: Sized + Sync + 'static {
 
 macro_rules! benchmark {
     ($module:ident, $cap:ident, $prepared:ident, $execute:ident, [$($kind:ident),+]) => {
-        benchmark!($module, $cap, $prepared, $execute, [$($kind),+], (), |values| Ok(Self::new(values)));
+        benchmark!($module, $cap, $prepared, $execute, [$($kind),+],
+            $module::Stm<B, N>, $module::Layout::fixed::<u32, N>, std::convert::identity);
     };
-    ($module:ident, $cap:ident, $prepared:ident, $execute:ident, [$($kind:ident),+], $reservation:ty, $init:expr) => {
-        impl<B: Backend> Benchmark for $module::Stm<B, N, $reservation> {
+    ($module:ident, $cap:ident, $prepared:ident, $execute:ident, [$($kind:ident),+], $store:ty, $init:expr, $image:expr) => {
+        impl<B: Backend> Benchmark for $store {
             type Backend = B;
             type Request<'a> = $prepared<'a, B>;
             #[cfg(not(feature = "diagnostic"))]
@@ -1025,8 +1038,11 @@ macro_rules! benchmark {
             #[cfg(feature = "diagnostic")]
             type Context = [$module::Context<B, $cap, W>; [$(Kind::$kind),+].len()];
 
-            fn init(values: [u32; N]) -> Result<Self> { ($init)(values) }
-            fn values(self) -> [u32; N] { self.into_values() }
+            fn init(values: [u32; N]) -> Result<Self> {
+                $module::Stm::<B>::with_layout(($init)(values))
+                    .map_err(|e| anyhow::anyhow!("invalid {} initial image: {e:?}", stringify!($module)))
+            }
+            fn into_image(self) -> [u32; N] { ($image)(self.into_values()) }
             fn context() -> Self::Context {
                 #[cfg(not(feature = "diagnostic"))]
                 { $module::Context::new() }
@@ -1061,11 +1077,20 @@ benchmark!(
     ListOp,
     execute_list8,
     [Contains8, SwapFront],
-    stm::TypedArena<32, nodes::ListNode>,
-    |values| nodes::Stm::<B,N>::with_typed_arena_initial::<32,nodes::ListNode>(0, values)
-        .map_err(|e| anyhow::anyhow!("invalid list8 initial image: {e:?}"))
+    ListStore<B>,
+    padded::list,
+    padded::list_image
 );
-benchmark!(ring, EXTENDED_R, QueueOp, execute_ring, [Enqueue, Dequeue]);
+benchmark!(
+    ring,
+    EXTENDED_R,
+    QueueOp,
+    execute_ring,
+    [Enqueue, Dequeue],
+    ring::RingStore<B>,
+    padded::ring,
+    padded::ring_image
+);
 
 fn measure<S: Benchmark, const LATENCY: bool>(
     trial: &Trial<'_>,
@@ -1074,6 +1099,7 @@ fn measure<S: Benchmark, const LATENCY: bool>(
     ensure!(
         trial.backend.measured_id == S::Backend::ID
             && trial.backend.store == TypeLayout::of::<<S::Backend as Backend>::Store<N>>()
+            && trial.backend.store == TypeLayout::of::<S>()
             && (trial.backend.worker_layout)(trial.group.workload.read_cap())
                 == worker_layout::<S::Backend>(trial.group.workload.read_cap()),
         "measured backend layout differs from registration"
@@ -1082,8 +1108,8 @@ fn measure<S: Benchmark, const LATENCY: bool>(
     let env = &trial.manifest.environment;
     env.pin_control()?;
     let db = S::init(input.initial.as_slice().try_into()?)?;
-    // The first field of repr(C) Stm is B::Store. Keep this place borrowed
-    // through the last worker and consume it only after all joins.
+    // The transparent Stm wrapper has the address of its B::Store. Keep
+    // this place borrowed until all workers have joined.
     let layout =
         trial
             .backend
@@ -1109,7 +1135,7 @@ fn measure<S: Benchmark, const LATENCY: bool>(
         elapsed_ns,
         layout,
         workers,
-        final_cells: db.values().into(),
+        final_cells: db.into_image().into(),
     })
 }
 
@@ -1214,7 +1240,7 @@ fn run_workers<S: Benchmark, const LATENCY: bool>(
 #[test]
 #[cfg(target_os = "linux")]
 fn failed_preparations_cancel_ready_workers_and_report_all_causes() {
-    let db = bank::Stm::<GlobalLock, N>::new([0; N]);
+    let db = bank::Stm::<GlobalLock, N>::init([0; N]).unwrap();
     let streams = [
         Stream {
             worker: 0,
@@ -1315,10 +1341,14 @@ fn pool_failures_are_distinct_terminal_reasons() {
 }
 
 #[test]
-fn an_unreserved_store_preserves_the_measured_backend_layout() {
+fn benchmark_stores_preserve_the_measured_backend_layout() {
     fn check<B: Backend>() {
-        assert_eq!(size_of::<bank::Stm<B, N>>(), size_of::<B::Store<N>>());
-        assert_eq!(align_of::<bank::Stm<B, N>>(), align_of::<B::Store<N>>());
+        let expected = TypeLayout::of::<B::Store<N>>();
+        assert_eq!(TypeLayout::of::<bank::Stm<B, N>>(), expected);
+        assert_eq!(TypeLayout::of::<bits::Stm<B, N>>(), expected);
+        assert_eq!(TypeLayout::of::<loops::Stm<B, N>>(), expected);
+        assert_eq!(TypeLayout::of::<ListStore<B>>(), expected);
+        assert_eq!(TypeLayout::of::<ring::RingStore<B>>(), expected);
     }
     check::<GlobalLock>();
     check::<Tl2>();

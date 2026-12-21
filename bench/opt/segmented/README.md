@@ -3,10 +3,14 @@
 Linux、Python 3.11 以上、Stable Rust、依存の Cargo キャッシュを使う。
 ルートで以下を実行する。例は同じソースによる手順確認。候補の比較では
 `--baseline` と `--candidate` に固定したソースのルートを指定する。
+この OPT1 ドライバーは旧表を保持した試行の停止と管理語の照合に当時の API を使うため、
+両方とも I27 より前のリビジョンを指定する。
 
 ```sh
 out=results/opt/segmented-check
-python3 bench/opt/segmented/run.py compare --baseline . --candidate . --out "$out" --cpus 0,2 --control-cpu 4
+src=$(mktemp -d)
+git archive ea736b3 Cargo.toml Cargo.lock crates | tar -x -C "$src"
+python3 bench/opt/segmented/run.py compare --baseline "$src" --candidate "$src" --out "$out" --cpus 0,2 --control-cpu 4
 python3 bench/opt/segmented/run.py summarize --out "$out"
 python3 -B -m unittest discover -s bench/opt/segmented
 rustfmt +stable --edition 2024 --check bench/opt/segmented/main.rs

@@ -3,7 +3,7 @@ use crate::pool_oracle::{Strategy, for_managers};
 #[path = "../support/typed_edge.rs"]
 mod edge;
 use super::fixture::{Fixture, from_snapshot};
-use edge::typed_words::{Context, Reading, Stm, visit};
+use edge::typed_words::{Context, Image, Reading, visit};
 use edge::{L, N};
 
 fn check<B: Backend>(seed: u64, rounds: usize) {
@@ -13,12 +13,11 @@ fn check<B: Backend>(seed: u64, rounds: usize) {
         let mut rng = Samples(seed);
         let mut expected = edge::initial(M::SCHEME, hole);
         let db = from_snapshot(expected, || {
-            Stm::<Fixture<Inspect<B>>, N>::with_typed_pool::<1025, edge::typed_words::Node, M>(1)
-                .unwrap()
+            Image::<Fixture<Inspect<B>>, N>::pool::<1025, edge::typed_words::Node, M>(1).unwrap()
         });
         let mut cx = Context::<_, 48, 15>::new();
         for _ in 0..rounds {
-            let pool = db.pool_for_worker(rng.next() as usize).unwrap();
+            let pool = db.pool_for_worker(rng.next() as usize);
             let x = Reading {
                 id: rng.next(),
                 value: rng.next(),
@@ -28,7 +27,7 @@ fn check<B: Backend>(seed: u64, rounds: usize) {
             edge::advance(&mut expected, hole, x);
             assert_eq!(Inspect::<B>::snapshot::<N>(), expected, "L={L} seed={seed}");
         }
-        assert_eq!(db.into_values(), expected);
+        assert_eq!(db.image(), expected);
     });
 }
 

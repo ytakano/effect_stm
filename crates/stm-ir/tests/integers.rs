@@ -9,7 +9,11 @@ use stm_ir::{
 
 fn verify(steps: Vec<Instruction>, ty: Type) -> Result<VerifiedProgram, stm_ir::VerificationError> {
     Program {
-        arguments: vec![Argument::Cell, Argument::Array(1), Argument::Arena(1)],
+        arguments: vec![
+            Argument::Var(Type::U32),
+            Argument::Array(1, Type::U32),
+            Argument::Arena(1),
+        ],
         instructions: steps,
     }
     .verify_typed(PoolPolicy::FreeList, ty)

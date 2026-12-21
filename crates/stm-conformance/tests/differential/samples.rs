@@ -1,8 +1,8 @@
 //! Check physical words and ordered SPI calls independently of the typed output.
 use super::*;
+use crate::images::samples::{self, Context, Image, Packet, PacketNode, Sample, SampleNode};
 use crate::pool_oracle::Allocator;
 use stm_reference::Scalar::{self as Field, Bool, I32, I64, U32, U64};
-use stm_workloads::samples::{self, Context, Packet, PacketNode, Sample, SampleNode, Stm};
 
 const ZERO: Sample = Sample {
     valid: false,
@@ -102,9 +102,9 @@ fn arena<const R: usize, const W: usize>(
         initial,
         |policy| {
             let db = from_snapshot(initial, || {
-                Stm::<Fixture<Mock>, _>::with_typed_arena::<2, Sample>(0).unwrap()
+                Image::<Fixture<Mock>, _>::blank::<2, Sample>(0).unwrap()
             });
-            let a = db.typed_arena().unwrap();
+            let a = db.nodes();
             let mut cx = Context::<_, R, W>::new();
             let report = match action {
                 Access::Assign(stop) => samples::assign::bind(&db, a, index, OTHER, split, stop)
@@ -114,7 +114,7 @@ fn arena<const R: usize, const W: usize>(
                     .unwrap()
                     .run(&mut cx, policy),
             };
-            (mapped(report, output), db.into_values())
+            (mapped(report, output), db.image())
         },
         result.map(output),
     )
@@ -203,9 +203,9 @@ fn pool_generation_checks_and_two_word_readback() {
                 initial,
                 |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, _>::with_typed_pool::<1, SampleNode, M>(0).unwrap()
+                        Image::<Fixture<Mock>, _>::pool::<1, SampleNode, M>(0).unwrap()
                     });
-                    let h = db.pool_for_worker(usize::MAX).unwrap();
+                    let h = db.pool_for_worker(usize::MAX);
                     let mut cx = Context::<_, R, W>::new();
                     let report = match action {
                         Start => samples::start::bind(&db, h, EXAMPLE)
@@ -221,7 +221,7 @@ fn pool_generation_checks_and_two_word_readback() {
                             .unwrap()
                             .run(&mut cx, policy),
                     };
-                    (mapped(report, output), db.into_values())
+                    (mapped(report, output), db.image())
                 },
                 result.map(output),
             )
@@ -365,13 +365,12 @@ fn revise<const R: usize, const W: usize>(
         initial,
         |policy| {
             let db = from_snapshot(initial, || {
-                Stm::<Fixture<Mock>, _>::with_typed_arena::<2, PacketNode>(0).unwrap()
+                Image::<Fixture<Mock>, _>::blank::<2, PacketNode>(0).unwrap()
             });
-            let report =
-                samples::revise_packet::bind(&db, db.typed_arena().unwrap(), index, x, split)
-                    .unwrap()
-                    .run(&mut Context::<_, R, W>::new(), policy);
-            (mapped(report, output), db.into_values())
+            let report = samples::revise_packet::bind(&db, db.nodes(), index, x, split)
+                .unwrap()
+                .run(&mut Context::<_, R, W>::new(), policy);
+            (mapped(report, output), db.image())
         },
         expected.map(output),
     )
@@ -448,9 +447,9 @@ fn stack_clears_eight_words_and_reads_fields_before_unlinking() {
                 initial,
                 |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, _>::with_typed_pool::<2, PacketNode, M>(0).unwrap()
+                        Image::<Fixture<Mock>, _>::pool::<2, PacketNode, M>(0).unwrap()
                     });
-                    let h = db.pool_for_worker(0).unwrap();
+                    let h = db.pool_for_worker(0);
                     let mut cx = Context::<_, R, W>::new();
                     let report = if let Some(value) = x {
                         samples::push_packet::bind(&db, h, value)
@@ -461,7 +460,7 @@ fn stack_clears_eight_words_and_reads_fields_before_unlinking() {
                             .unwrap()
                             .run(&mut cx, policy)
                     };
-                    (mapped(report, output), db.into_values())
+                    (mapped(report, output), db.image())
                 },
                 expected.map(output),
             )
@@ -509,7 +508,7 @@ include!("../support/word_failures.rs");
 
 #[test]
 fn validation_and_arithmetic_after_two_word_writes() {
-    use word_failures::{Context, Sample, Stm, adjust_arena, adjust_pool};
+    use word_failures::{Context, Image, Sample, adjust_arena, adjust_pool};
     const SOURCE: &str = include_str!("../support/word_failures.rs");
 
     fn cases(
@@ -564,12 +563,12 @@ fn validation_and_arithmetic_after_two_word_writes() {
             initial,
             |policy| {
                 let db = from_snapshot(initial, || {
-                    Stm::<Fixture<Mock>, _>::with_typed_arena::<2, Sample>(0).unwrap()
+                    Image::<Fixture<Mock>, _>::blank::<2, Sample>(0).unwrap()
                 });
-                let report = adjust_arena::bind(&db, db.typed_arena().unwrap(), n, repair)
+                let report = adjust_arena::bind(&db, db.nodes(), n, repair)
                     .unwrap()
                     .run(&mut Context::<_, 3, 3>::new(), policy);
-                (mapped(report, Output::U64), db.into_values())
+                (mapped(report, Output::U64), db.image())
             },
             result,
         )
@@ -596,12 +595,12 @@ fn validation_and_arithmetic_after_two_word_writes() {
                 initial,
                 |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, _>::with_typed_pool::<1, Sample, M>(0).unwrap()
+                        Image::<Fixture<Mock>, _>::pool::<1, Sample, M>(0).unwrap()
                     });
-                    let report = adjust_pool::bind(&db, db.pool_for_worker(0).unwrap(), n, repair)
+                    let report = adjust_pool::bind(&db, db.pool_for_worker(0), n, repair)
                         .unwrap()
                         .run(&mut Context::<_, 3, 3>::new(), policy);
-                    (mapped(report, Output::U64), db.into_values())
+                    (mapped(report, Output::U64), db.image())
                 },
                 result,
             )

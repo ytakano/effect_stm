@@ -2,9 +2,9 @@
 //! In particular, the generated call still binds the pool and the worker.
 use super::*;
 use crate::fixture::{Fixture, from_snapshot};
+use crate::images::pools;
 use crate::pool_oracle::{Request, Scheme, Stack, Strategy, for_managers};
 use stm::FreeList;
-use stm_workloads::pools;
 include!("enum_pool.rs");
 
 fn policy_for<M: Strategy>() -> stm_ir::PoolPolicy {
@@ -56,11 +56,11 @@ macro_rules! pool_case {
         let def = pool_definition!($module::$tx, $manager, vec![Input::Pool { base, worker }, $(Scalar($arg)),*] $(, $selection)?);
         exercise::<$r, $w, _, _>(def, initial, |policy| {
             let db = from_snapshot(initial, || {
-                $module::Stm::<Fixture<Mock>, _>::with_typed_pool::<$l, _, $manager>(base).unwrap()
+                $module::Image::<Fixture<Mock>, _>::pool::<$l, _, $manager>(base).unwrap()
             });
-            let pool = db.pool_for_worker(worker).unwrap();
+            let pool = db.pool_for_worker(worker);
             let call = $module::$tx::bind(&db, pool, $($arg),*).unwrap();
-            (call.run(&mut $module::Context::<_, $r, $w>::new(), policy), db.into_values())
+            (call.run(&mut $module::Context::<_, $r, $w>::new(), policy), db.image())
         }, $result)
     }};
 }
@@ -120,9 +120,9 @@ fn g02_g04_enum_arm_cannot_invalidate_the_destination_and_publish_a_write() {
                 FULL,
                 |policy| {
                     let db = from_snapshot(FULL, || {
-                        edit::Stm::<Fixture<Mock>, 8>::with_pool::<1, M>(1).unwrap()
+                        edit::Image::<Fixture<Mock>, 8>::pool::<1, u32, M>(1).unwrap()
                     });
-                    let r = edit::apply::bind(&db, db.pool_for_worker(0).unwrap(), action)
+                    let r = edit::apply::bind(&db, db.pool_for_worker(0), action)
                         .unwrap()
                         .run(&mut edit::Context::<_, 6, 6>::new(), policy);
                     (
@@ -138,7 +138,7 @@ fn g02_g04_enum_arm_cannot_invalidate_the_destination_and_publish_a_write() {
                                 fields: vec![],
                             },
                         }),
-                        db.into_values(),
+                        db.image(),
                     )
                 },
                 expected,
@@ -311,12 +311,12 @@ fn g03_g04_retry_reselects_the_candidate() {
         let mut usage = Usage::new();
         let run = |policy| {
             let db = from_snapshot(initial, || {
-                pools::Stm::<Fixture<Mock>, 20>::with_typed_pool::<4, pools::Node, M>(1).unwrap()
+                pools::Image::<Fixture<Mock>, 20>::pool::<4, pools::Node, M>(1).unwrap()
             });
-            let call = pools::put4::bind(&db, db.pool_for_worker(worker).unwrap(), 73).unwrap();
+            let call = pools::put4::bind(&db, db.pool_for_worker(worker), 73).unwrap();
             (
                 call.run(&mut pools::Context::<_, 18, 18>::new(), policy),
-                db.into_values(),
+                db.image(),
             )
         };
         let (baseline, _) = compare::<18, 18, _, _>(&d, &case, run, &mut usage);
@@ -361,7 +361,7 @@ fn g03_g04_retry_reselects_the_candidate() {
 #[test]
 fn g02_g04_pool_tail_and_sibling_regions() {
     for_managers!(2, |M| {
-        use stm_workloads::layout;
+        use crate::images::layout;
         let mut model = crate::pool_oracle::Allocator::<2, 2>::new(M::SCHEME);
         let initial = model.cells::<18>(3, 0, 0);
         let i = model.allocate(0).unwrap();
@@ -389,19 +389,18 @@ fn g02_g04_pool_tail_and_sibling_regions() {
                 d,
                 initial,
                 |policy| {
-                    let db =
-                        layout::Stm::<Mock, 18>::with_typed_pool::<2, layout::Node, M>(3).unwrap();
+                    let db = layout::Image::<Mock, 18>::pool::<2, layout::Node, M>(3).unwrap();
                     let call = layout::mixed::bind(
                         &db,
-                        db.pool_for_worker(0).unwrap(),
-                        db.array(0).unwrap(),
-                        db.tvar(15).unwrap(),
+                        db.pool_for_worker(0),
+                        db.probe_range(0).unwrap(),
+                        db.probe(15).unwrap(),
                         x,
                     )
                     .unwrap();
                     (
                         call.run(&mut layout::Context::<_, 18, W>::new(), policy),
-                        db.into_values(),
+                        db.image(),
                     )
                 },
                 result,
@@ -445,7 +444,7 @@ fn g02_g04_pool_tail_and_sibling_regions() {
                 cells,
                 result,
                 [Array(0), Slot(15)],
-                |db| [db.array(0).unwrap(), db.tvar(15).unwrap()]
+                |db| [db.values().slice(0).unwrap(), db.values().at(15).unwrap()]
             );
         }
     });
@@ -453,8 +452,8 @@ fn g02_g04_pool_tail_and_sibling_regions() {
 
 #[test]
 fn g02_g04_log_capacity_after_free_list_changes() {
+    use crate::images::layout;
     use Fault::*;
-    use stm_workloads::layout;
     let initial = Stack::<4>::empty().cells::<15>(0);
     let failed = pool_case!(
         pools::put4,
@@ -509,7 +508,7 @@ fn g02_g04_log_capacity_after_free_list_changes() {
         ready,
         Err(ReadFull),
         [Array(0), Slot(14)],
-        |db| [db.array(0).unwrap(), db.tvar(14).unwrap()]
+        |db| [db.values().slice(0).unwrap(), db.values().at(14).unwrap()]
     );
     plain!(
         layout::regular,
@@ -518,7 +517,7 @@ fn g02_g04_log_capacity_after_free_list_changes() {
         ready,
         Ok(18),
         [Array(0), Slot(2)],
-        |db| [db.array(0).unwrap(), db.tvar(2).unwrap()]
+        |db| [db.values().slice(0).unwrap(), db.values().at(2).unwrap()]
     );
 }
 

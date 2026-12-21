@@ -4,6 +4,12 @@ stm::stm_module! {
 
         pub struct Node { item: Record, next: Ref<Node> }
 
+        pub layout List { nodes: SegmentedPool<2, 1, Node, FreeList> }
+        pub layout ListWorkers { nodes: SegmentedPool<2, 1, Node, WorkerFreeList> }
+        pub layout ListBitmap { nodes: SegmentedPool<2, 1, Node, Bitmap> }
+        pub layout ListHierarchy { nodes: SegmentedPool<2, 1, Node, HierarchicalBitmap> }
+        pub layout ListIndexed { nodes: SegmentedPool<2, 1, Node, Indexed> }
+
         pub transaction push(p: SegmentedPool<2, 1, Node>, x: Record) -> u32 {
             let fresh = alloc(p);
             write(p[fresh].item, x);

@@ -100,7 +100,7 @@ impl Scenario<2> for Case {
         self,
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 2]) {
-        let db = Db::<B>::new(self.1);
+        let db = ops::Stm::<B>::with_layout(ops::Layout::fixed(self.1)).unwrap();
         let reports = drive(&|id| self.2[id].run(&db, &mut Cx::new(), 1));
         (reports, db.into_values())
     }
@@ -461,7 +461,7 @@ impl Scenario<2> for Deferred {
         self,
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 2]) {
-        let db = Db::<B>::new(self.initial());
+        let db = ops::Stm::<B>::with_layout(ops::Layout::fixed(self.initial())).unwrap();
         let mut contexts = [Cx::new(), Cx::new()];
         let left = self.initial()[0];
         assert_eq!(Publish(left).run(&db, &mut contexts[0], 1).result, Ok(left));
@@ -563,7 +563,7 @@ impl Scenario<2> for Versioned {
         self,
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 2]) {
-        let db = Db::<B>::new(self.initial());
+        let db = ops::Stm::<B>::with_layout(ops::Layout::fixed(self.initial())).unwrap();
         let mut contexts = [Cx::new(), Cx::new()];
         prime_multiverse(&db, &mut contexts[0], self.initial()[0]);
         let contexts = contexts.map(std::sync::Mutex::new);

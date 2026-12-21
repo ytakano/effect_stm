@@ -1,7 +1,7 @@
 use super::*;
 use stm_workloads::quota::{
     Admission::{self, Granted, Insufficient},
-    Context, Request, Stm, audited, record, reserve, reserve_scalar,
+    Context, Layout, Request, Stm, audited, record, reserve, reserve_scalar,
 };
 
 fn request(bytes: u32, own_size: u32) -> Request {
@@ -51,9 +51,9 @@ fn sequence<B: Backend>() {
         for scalar in [false, true] {
             let mut rng = Samples(seed);
             let mut cells = [rng.next(), rng.next()];
-            let db = Stm::<Inspect<B>, 2>::new(cells);
+            let db = Stm::<Inspect<B>>::with_layout(Layout::fixed::<u32, 2>(cells)).unwrap();
             let mut cx = Context::<_, 2, 2>::new();
-            let cap = || db.tvar(0).unwrap();
+            let cap = || db.values().at(0).unwrap();
             for i in 0..1000 {
                 macro_rules! check {
                     ($report:expr, $expected:expr) => {{
@@ -143,7 +143,7 @@ fn sequence<B: Backend>() {
                 let strict = rng.next() & 1 != 0;
                 let expected = model(&mut cells, req, Some(strict));
                 check!(
-                    audited::bind(&db, cap(), db.tvar(1).unwrap(), req, strict)
+                    audited::bind(&db, cap(), db.values().at(1).unwrap(), req, strict)
                         .unwrap()
                         .run(&mut cx, policy),
                     expected
@@ -173,9 +173,9 @@ fn examples<B: Backend>() {
         (100, standard, 7, Err(Error::Budget), 100),
         (63, standard, 5, Err(Error::Budget), 63),
     ] {
-        let db = Stm::<Inspect<B>, 1>::new([initial]);
+        let db = Stm::<Inspect<B>>::with_layout(Layout::fixed::<u32, 1>([initial])).unwrap();
         let mut cx = Context::<_, 1, 1>::new();
-        let call = |req| reserve::bind(&db, db.tvar(0).unwrap(), req).unwrap();
+        let call = |req| reserve::bind(&db, db.values().at(0).unwrap(), req).unwrap();
         assert_eq!(
             call(req).run(&mut cx, p.with_instruction_budget(budget)),
             single(expected)
@@ -187,9 +187,9 @@ fn examples<B: Backend>() {
         );
         assert_eq!(db.into_values(), [0]);
     }
-    let db = Stm::<Inspect<B>, 1>::new([9]);
+    let db = Stm::<Inspect<B>>::with_layout(Layout::fixed::<u32, 1>([9])).unwrap();
     let mut cx = Context::<_, 0, 0>::new();
-    let call = |input| record::bind(&db, db.tvar(0).unwrap(), input).unwrap();
+    let call = |input| record::bind(&db, db.values().at(0).unwrap(), input).unwrap();
     assert_eq!(
         call(Granted { remaining: 5 }).run(&mut cx, p),
         single(Err(Error::WriteFull))
@@ -215,11 +215,12 @@ fn audit_failure<B: Backend, const R: usize, const W: usize>(
     budget: u32,
     error: Error,
 ) {
-    let db = Stm::<Inspect<B>, 2>::new([63, 9]);
+    let db = Stm::<Inspect<B>>::with_layout(Layout::fixed::<u32, 2>([63, 9])).unwrap();
     let mut cx = Context::<_, R, W>::new();
     let p = Policy::max_attempts(3).unwrap();
-    let cap = || db.tvar(0).unwrap();
-    let call = |req, strict| audited::bind(&db, cap(), db.tvar(1).unwrap(), req, strict).unwrap();
+    let cap = || db.values().at(0).unwrap();
+    let call =
+        |req, strict| audited::bind(&db, cap(), db.values().at(1).unwrap(), req, strict).unwrap();
     assert_eq!(
         call(req, true).run(&mut cx, p.with_instruction_budget(budget)),
         single(Err(error))

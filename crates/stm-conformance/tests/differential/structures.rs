@@ -1,6 +1,6 @@
 use super::*;
+use crate::images::structures;
 use crate::structure_oracle::{CHAINS, Kind, Model, Op::*, TREES};
-use stm_workloads::structures;
 
 // Worker 0 must skip the occupied lists in a nonempty fixture.
 fn prepare(

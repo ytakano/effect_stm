@@ -262,7 +262,12 @@ impl VerifiedProgram {
                     hash.byte(5);
                     hash.ty(*t);
                 }
-                Argument::Cell => hash.byte(0),
+                // Preserve the one-word programs' established fingerprints.
+                Argument::Var(Type::U32) => hash.byte(0),
+                Argument::Var(ty) => {
+                    hash.byte(15);
+                    hash.ty(*ty);
+                }
                 Argument::Scalar => hash.byte(1),
                 Argument::SegmentedPool(s, l, record) => {
                     // Tags 3, 4 and 6 through 9 included a fixed link count.
@@ -325,8 +330,13 @@ impl VerifiedProgram {
                     }
                     hash.number(self.values().node_cells(*id).unwrap());
                 }
-                Argument::Array(len) => {
-                    hash.byte(2);
+                Argument::Array(len, ty) => {
+                    if *ty == Type::U32 {
+                        hash.byte(2);
+                    } else {
+                        hash.byte(16);
+                        hash.ty(*ty);
+                    }
                     for byte in len.to_le_bytes() {
                         hash.byte(byte);
                     }

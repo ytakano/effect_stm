@@ -1,6 +1,6 @@
 use super::*;
+use crate::images::structures;
 use crate::structure_oracle::{CHAINS, Kind, Model, Op::*, TREES};
-use stm_workloads::structures;
 
 fn cut_writes<B: Backend>() {
     for_managers!(4, |M| {
@@ -63,10 +63,10 @@ fn small<B: Backend>() {
             let mut model = Model::seeded(Kind::$kind, <$manager>::SCHEME, $values);
             let before = model.cells::<18>(0);
             let db = from_snapshot(before, || {
-                structures::Stm::<Fixture<Inspect<B>>, 18>::with_typed_pool::<$len, _, $manager>(0)
+                structures::Image::<Fixture<Inspect<B>>, 18>::pool::<$len, _, $manager>(0)
                     .unwrap()
             });
-            let call = || structures::$tx::bind(&db, db.pool_for_worker(1).unwrap(), $($arg),*).unwrap();
+            let call = || structures::$tx::bind(&db, db.pool_for_worker(1), $($arg),*).unwrap();
             let mut read = structures::Context::<_, $r, 18>::new();
             let mut write = structures::Context::<_, 18, 2>::new();
             assert_eq!(call().run(&mut read, policy), once(Err(Error::ReadFull)));
@@ -76,20 +76,20 @@ fn small<B: Backend>() {
             let expected = model.apply(1, $op).unwrap();
             let mut adequate = structures::Context::<_, 18, 18>::new();
             assert_eq!(call().run(&mut adequate, policy), once(Ok(expected)));
-            model.check::<18>(&db.into_values(), 0);
+            model.check::<18>(&db.image(), 0);
 
             // Both small scratch spaces can commit a search on an empty
             // list/tree. The backend and concrete store type are unchanged.
             let empty = Model::seeded(Kind::$kind, <$manager>::SCHEME, &[]).cells::<18>(0);
             let fresh = from_snapshot(empty, || {
-                structures::Stm::<Fixture<Inspect<B>>, 18>::with_typed_pool::<$len, _, $manager>(0)
+                structures::Image::<Fixture<Inspect<B>>, 18>::pool::<$len, _, $manager>(0)
                     .unwrap()
             });
-            let probe = || structures::$probe::bind(&fresh, fresh.pool_for_worker(1).unwrap(), 7)
+            let probe = || structures::$probe::bind(&fresh, fresh.pool_for_worker(1), 7)
                 .unwrap();
             assert_eq!(probe().run(&mut read, policy), once(Ok(0)));
             assert_eq!(probe().run(&mut write, policy), once(Ok(0)));
-            assert_eq!(fresh.into_values(), empty);
+            assert_eq!(fresh.image(), empty);
         }};
     }
     for_managers!(4, |M| {

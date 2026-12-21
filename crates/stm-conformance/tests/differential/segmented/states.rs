@@ -1,7 +1,7 @@
 use super::*;
+use crate::images::states::{self, Context, State, State::Idle};
 use crate::state_values::{INVALID, VALUES, WIDE, input, output};
 use stm_ir::PoolPolicy;
-use stm_workloads::states::{self, Context, State, State::Idle};
 
 // A 14-word header, one generation word and a five-word enum. The last
 // cell is the free index or bitmap, or unused for list-based allocation.
@@ -28,7 +28,7 @@ fn segmented_enum_lifecycle_including_failed_and_retried_attempts() {
             assert_eq!(outcome.result, $expected);
             sweep_with::<Shape, _, _, _, Flat<_>, 12, 12>(
                 d, initial, 1, 0, Context::<GlobalLock, 12, 12>::new(),
-                |db, cx, p| states::$tx::bind(db, db.pool() $(, $x)*).unwrap().run(cx, p),
+                |db, cx, p| states::fixture::$tx(db, states::fixture::pool(db) $(, $x)*).unwrap().run(cx, p),
                 output,
             );
             cells

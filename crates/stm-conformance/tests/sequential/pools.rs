@@ -1,6 +1,6 @@
 use super::*;
+use crate::images::pools;
 use crate::pool_oracle::{Allocator, Request::*, Stack, Strategy, for_managers};
-use stm_workloads::pools;
 
 fn one<B: Backend>() {
     for_managers!(1, |M| {
@@ -8,7 +8,7 @@ fn one<B: Backend>() {
         let mut cx = pools::Context::<Inspect<B>, 6, 6>::new();
         for seed in 1..=100 {
             let mut random = Samples(seed);
-            let db = pools::Stm::<Inspect<B>, 8>::with_typed_pool::<1, pools::Node, M>(1).unwrap();
+            let db = pools::Image::<Inspect<B>, 8>::pool::<1, pools::Node, M>(1).unwrap();
             let mut model = Stack::<1>::new(M::SCHEME);
             assert_eq!(Inspect::<B>::snapshot(), model.cells::<8>(1));
             let mut counts = [[0; 2]; 4];
@@ -20,7 +20,7 @@ fn one<B: Backend>() {
                 }
                 for op in batch {
                     let worker = random.next() as usize;
-                    let p = db.pool_for_worker(worker).unwrap();
+                    let p = db.pool_for_worker(worker);
                     let (kind, actual) = match op {
                         Put(v) => (0, pools::put::bind(&db, p, v).unwrap().run(&mut cx, policy)),
                         Take => (1, pools::take::bind(&db, p).unwrap().run(&mut cx, policy)),
@@ -52,7 +52,7 @@ fn one<B: Backend>() {
                 counts.iter().flatten().all(|&n| n > 0),
                 "seed={seed} counts={counts:?}"
             );
-            assert_eq!(db.into_values(), model.cells(1));
+            assert_eq!(db.image(), model.cells(1));
         }
     });
 }
@@ -63,7 +63,7 @@ fn four<B: Backend>() {
         let mut cx = pools::Context::<Inspect<B>, 18, 18>::new();
         for seed in 1..=100 {
             let mut random = Samples(seed);
-            let db = pools::Stm::<Inspect<B>, 20>::with_typed_pool::<4, pools::Node, M>(1).unwrap();
+            let db = pools::Image::<Inspect<B>, 20>::pool::<4, pools::Node, M>(1).unwrap();
             let mut model = Stack::<4>::new(M::SCHEME);
             assert_eq!(Inspect::<B>::snapshot(), model.cells::<20>(1));
             let mut remaining = [1000, 1000];
@@ -73,7 +73,7 @@ fn four<B: Backend>() {
                 remaining[kind] -= 1;
                 let op = if kind == 0 { Put(random.next()) } else { Take };
                 let worker = random.next() as usize;
-                let p = db.pool_for_worker(worker).unwrap();
+                let p = db.pool_for_worker(worker);
                 let actual = match op {
                     Put(x) => pools::put4::bind(&db, p, x).unwrap().run(&mut cx, policy),
                     Take => pools::take4::bind(&db, p).unwrap().run(&mut cx, policy),
@@ -96,7 +96,7 @@ fn four<B: Backend>() {
                 counts.iter().flatten().all(|&n| n > 0),
                 "seed={seed} counts={counts:?}"
             );
-            assert_eq!(db.into_values(), model.cells(1));
+            assert_eq!(db.image(), model.cells(1));
         }
     });
 }
@@ -129,15 +129,14 @@ fn c09_four_node_free_order_and_generations() {
 // Each batch starts empty because mixed deliberately makes a self-link and
 // clear tests reinitialization of both links on that one node.
 fn mixed<B: Backend>() {
-    use stm_workloads::layout;
+    use crate::images::layout;
     let policy = Policy::max_attempts(3).unwrap();
     for_managers!(2, |M| {
         let mut cx = layout::Context::<Inspect<B>, 18, 18>::new();
         for seed in 1..=100 {
             let mut random = Samples(seed);
             for i in 0..1000 {
-                let db = layout::Stm::<Inspect<B>, 18>::with_typed_pool::<2, layout::Node, M>(3)
-                    .unwrap();
+                let db = layout::Image::<Inspect<B>, 18>::pool::<2, layout::Node, M>(3).unwrap();
                 let worker = random.next() as usize;
                 let x = match i % 5 {
                     0 => u32::MAX,
@@ -148,9 +147,9 @@ fn mixed<B: Backend>() {
                 let mut cells = model.cells::<18>(3, 0, 0);
                 let actual = layout::mixed::bind(
                     &db,
-                    db.pool_for_worker(worker).unwrap(),
-                    db.array(0).unwrap(),
-                    db.tvar(15).unwrap(),
+                    db.pool_for_worker(worker),
+                    db.probe_range(0).unwrap(),
+                    db.probe(15).unwrap(),
                     x,
                 )
                 .unwrap()
@@ -169,15 +168,16 @@ fn mixed<B: Backend>() {
                 });
                 assert_eq!(actual, single(expected), "{} seed={seed} i={i}", B::ID);
                 assert_eq!(Inspect::<B>::snapshot(), cells);
-                let report = layout::regular::bind(&db, db.array(0).unwrap(), db.tvar(15).unwrap())
-                    .unwrap()
-                    .run(&mut cx, policy);
+                let report =
+                    layout::regular::bind(&db, db.probe_range(0).unwrap(), db.probe(15).unwrap())
+                        .unwrap()
+                        .run(&mut cx, policy);
                 assert_eq!(
                     report,
                     single(cells[2].checked_add(cells[15]).ok_or(Error::Arithmetic))
                 );
                 assert_eq!(Inspect::<B>::snapshot(), cells);
-                let reset = layout::clear::bind(&db, db.pool_for_worker(worker).unwrap())
+                let reset = layout::clear::bind(&db, db.pool_for_worker(worker))
                     .unwrap()
                     .run(&mut cx, policy);
                 let expected = if let Some(i) = allocated {
@@ -194,7 +194,7 @@ fn mixed<B: Backend>() {
                 let actual = Inspect::<B>::snapshot();
                 assert_eq!(actual, cells);
                 model.audit(&actual, 3);
-                assert_eq!(db.into_values(), cells);
+                assert_eq!(db.image(), cells);
             }
         }
     });

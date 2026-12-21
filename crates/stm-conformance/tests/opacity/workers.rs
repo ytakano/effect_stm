@@ -2,9 +2,9 @@
 //! In each initial stack, worker 3 has consumed node 4 and must wrap.
 use super::*;
 use crate::fixture::{Fixture, from_snapshot};
+use crate::images::pools;
 use crate::pool_oracle::{Request, Scheme, Stack};
 use stm::WorkerFreeList;
-use stm_workloads::pools;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Split {
@@ -56,12 +56,11 @@ impl Scenario<18> for Split {
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 18]) {
         let db = from_snapshot(self.initial(), || {
-            pools::Stm::<Fixture<B>, 18>::with_typed_pool::<4, pools::Node, WorkerFreeList<4>>(0)
-                .unwrap()
+            pools::Image::<Fixture<B>, 18>::pool::<4, pools::Node, WorkerFreeList<4>>(0).unwrap()
         });
         let reports = drive(&|id| {
             let (worker, request) = self.requests()[id];
-            let p = db.pool_for_worker(worker).unwrap();
+            let p = db.pool_for_worker(worker);
             let mut cx = pools::Context::<_, 18, 18>::new();
             let policy = Policy::max_attempts(1).unwrap();
             match request {
@@ -70,7 +69,7 @@ impl Scenario<18> for Split {
                 _ => unreachable!(),
             }
         });
-        (reports, db.into_values())
+        (reports, db.image())
     }
     fn valid(self, run: &Run<18>) -> bool {
         serial(self.initial(), run, |order| {

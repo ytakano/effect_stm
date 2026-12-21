@@ -61,7 +61,7 @@ fn reject_boolean_integer_mixups_even_in_unused_code() {
     ] {
         assert!(
             program(&format!(
-                "pub transaction f(x:Var,a:Array<1>)->bool{{{body}}}"
+                "pub transaction f(x:Var<u32>,a:Array<1,u32>)->bool{{{body}}}"
             ))
             .is_err(),
             "{body}"
@@ -81,7 +81,7 @@ fn struct_helpers_preserve_source_order_and_declared_components() {
     use stm_ir::{Expression, Instruction, Value};
     let p = program(
         "
-        pub transaction f(a:Var,b:Var)->Pair {
+        pub transaction f(a:Var<u32>,b:Var<u32>)->Pair {
             Pair{right: read(b), left:read(a)}
         }
         pub struct Pair{left:u32,right:u32}
@@ -146,7 +146,7 @@ fn reject_invalid_declarations_even_when_unused() {
         "pub struct X{a:u32,a:bool}",
         "pub struct X{a:X}",
         "pub struct X{a:Y} pub struct Y{a:X}",
-        "pub struct X{a:Var}",
+        "pub struct X{a:Var<u32>}",
         "pub struct X{a:Ref<x>}",
         "pub struct X{a:&u32}",
         "pub struct X{a:usize}",
@@ -208,7 +208,7 @@ fn reject_invalid_construction_projection_conversion_and_carry() {
             pub struct A{{n:u32,ok:bool}}
             pub struct B{{n:u32,ok:bool}}
             fn use_a(x:A)->u32{{0}}
-            pub transaction t(a:A,b:B,r:Arena<1>)->A{{{body}}}
+            pub transaction t(a:A,b:B,r:Arena<1,u32>)->A{{{body}}}
         "
         );
         assert!(program(&source).is_err(), "{body}");
@@ -412,15 +412,15 @@ fn branch_tail_discarded_records_do_not_escape_to_the_join() {
     ] {
         let source = format!(
             "pub struct S{{n:u32}} fn id(x:S)->S{{x}}
-            pub transaction t(a:Var,flag:bool,x:S)->S{{if flag {{{tail}}} x}}"
+            pub transaction t(a:Var<u32>,flag:bool,x:S)->S{{if flag {{{tail}}} x}}"
         );
         let p = program(&source).unwrap();
         assert_eq!(p.longest_path(), k);
         assert_eq!(p.effects().read_bound(), reads);
     }
     let source = "pub struct Item{n:u32}
-        fn work(a:Var,flag:bool)->u32{if flag {let ignored=Item{n:read(a)};} 0}
-        pub transaction f(a:Var,flag:bool)->u32{work(a,flag)}";
+        fn work(a:Var<u32>,flag:bool)->u32{if flag {let ignored=Item{n:read(a)};} 0}
+        pub transaction f(a:Var<u32>,flag:bool)->u32{work(a,flag)}";
     let p = program(source).unwrap();
     assert_eq!(p.longest_path(), 5);
     assert_ne!(

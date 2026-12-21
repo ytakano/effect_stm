@@ -1,11 +1,11 @@
 //! Independent two-stack model. No STM logs, DSL, TIR or interpreter.
 //! Reconstruct all physical slots, including freed values and generations.
+pub use crate::images::seglist::{self, Record};
 use stm::{Error, SegmentedError};
-use stm_host::PoolStore;
+use stm_host::spi::PoolStore;
 use stm_spi::SegmentedBackend;
-pub use stm_workloads::seglist::{self, Record};
 
-pub type Db<B> = PoolStore<B, 14, 2, 1, stm_workloads::seglist::Node>;
+pub type Db<B> = PoolStore<B, 14, 2, 1, crate::images::seglist::Node>;
 pub type Context<B> = seglist::Context<B, 14, 10>;
 pub type Image = [u32; 22];
 pub fn record(v: u32) -> Record {

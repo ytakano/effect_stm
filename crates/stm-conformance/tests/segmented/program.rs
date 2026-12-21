@@ -1,17 +1,17 @@
-stm::stm_module! {
+stm_fixtures::stm_module! {
     pub mod grow {
         pub struct Data { ok: bool, count: u64 }
 
         pub struct Node { value: u32, next: Ref<Node> }
         pub struct DataNode { item: Data, next: Ref<DataNode> }
 
-        pub transaction fixed(p: Pool<2>) -> u32 {
+        pub transaction fixed(p: Pool<2, u32>) -> u32 {
             let a = alloc(p);
             write(p.root,a);
             read(p[a])
         }
 
-        pub transaction impossible(p: SegmentedPool<1, 1>) -> u32 {
+        pub transaction impossible(p: SegmentedPool<1, 1, u32>) -> u32 {
             let a = alloc(p);
             let b = alloc(p);
             0
@@ -81,7 +81,7 @@ stm::stm_module! {
             x
         }
 
-        pub transaction typed(p: SegmentedPool<2, 1, DataNode>, x:Data, v:Var) -> Data {
+        pub transaction typed(p: SegmentedPool<2, 1, DataNode>, x:Data, v:Var<u32>) -> Data {
             let a = alloc(p);
             let b = alloc(p);
             write(p[a], DataNode { item: x, next: b });

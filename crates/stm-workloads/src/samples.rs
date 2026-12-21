@@ -13,6 +13,17 @@ stm::stm_module! {
         pub struct SampleNode { item: Sample, left: Ref<SampleNode>, right: Ref<SampleNode> }
         pub struct PacketNode { item: Packet, next: Ref<PacketNode> }
 
+        pub layout Readings { nodes: Arena<2, Sample> }
+        pub layout Packets { nodes: Arena<2, PacketNode> }
+        pub layout Single { nodes: Pool<1, SampleNode, FreeList> }
+        pub layout SingleWorkers { nodes: Pool<1, SampleNode, WorkerFreeList> }
+        pub layout SingleBitmap { nodes: Pool<1, SampleNode, Bitmap> }
+        pub layout SingleHierarchy { nodes: Pool<1, SampleNode, HierarchicalBitmap> }
+        pub layout Stack { nodes: Pool<2, PacketNode, FreeList> }
+        pub layout StackWorkers { nodes: Pool<2, PacketNode, WorkerFreeList> }
+        pub layout StackBitmap { nodes: Pool<2, PacketNode, Bitmap> }
+        pub layout StackHierarchy { nodes: Pool<2, PacketNode, HierarchicalBitmap> }
+
         pub transaction assign(a: Arena<2, Sample>, index: u32, x: Sample, split: bool, stop: bool) -> Sample {
             let q = node(a, index);
             let old = read(a[q]);

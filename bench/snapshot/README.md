@@ -1,8 +1,9 @@
 # 区画表を変更する前後の短時間比較
 
-[Issue #11](https://github.com/ytakano/effect_stm/issues/11) の旧版 `c1631db14aba3d3c3727255b00350cf8f249b211` と作業ツリーを
+[Issue #11](https://github.com/ytakano/effect_stm/issues/11) の旧版 `c1631db14aba3d3c3727255b00350cf8f249b211` と実装版 `398a7fd` を
 同じ [DSL とドライバ](main.rs) で比較する。Global Lock、TL2、NOrec の通常型、32ビット版、FreeList のみ。
 CPU 固定・クロック制御は行わない。ほかのビルドや試験を止めて実行する。
+旧表を借用した試行の停止と管理語の照合に当時の API を使うため、両版とも I27 より前のソースを指定する。
 
 ## 実行と再集計
 
@@ -11,13 +12,15 @@ CPU 固定・クロック制御は行わない。ほかのビルドや試験を�
 
 ```sh
 base=$(mktemp -d)
+head=$(mktemp -d)
 git archive c1631db14aba3d3c3727255b00350cf8f249b211 Cargo.toml Cargo.lock crates | tar -x -C "$base"
+git archive 398a7fd Cargo.toml Cargo.lock crates | tar -x -C "$head"
 python3 -B bench/snapshot/test_run.py
-python3 bench/snapshot/run.py --base "$base" --out results/i11-comparison
+python3 bench/snapshot/run.py --base "$base" --head "$head" --out results/i11-comparison
 python3 bench/snapshot/run.py --summarize results/i11-comparison/raw.csv | cmp - results/i11-comparison/summary.csv
 ```
 
-既定の旧版を使う場合は `python3 bench/snapshot/run.py` で実行できる。出力先の既定は
+既定の旧版を使う場合は `python3 bench/snapshot/run.py --head "$head"` で実行できる。出力先の既定は
 `results/snapshot-年月日-時分秒`。既存ディレクトリへの上書きは拒否する。
 `--head` で新版、`--build-dir` でビルド用の専用ディレクトリを指定できる。
 `--rounds 2 --samples 3 --requests 8000` で短縮確認できる。

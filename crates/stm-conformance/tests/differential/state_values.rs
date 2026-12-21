@@ -2,11 +2,11 @@
 mod vectors;
 pub use vectors::{VALUES, WIDE};
 
+use crate::images::states::State::{self, *};
 use stm_reference::{
     Input, Output,
     Scalar::{self, Bool, I32, I64, U32, U64},
 };
-use stm_workloads::states::State::{self, *};
 
 pub const INVALID: [[u32; 5]; 7] = [
     [5, 0, 0, 0, 0],

@@ -1,6 +1,6 @@
 use super::*;
 use stm_workloads::quota::{
-    Admission, Context, Request, Stm, audited, record, reserve, reserve_scalar,
+    Admission, Context, Layout, Request, Stm, audited, record, reserve, reserve_scalar,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,11 +47,11 @@ impl Scenario<2> for Quota {
         self,
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 2]) {
-        let db = Stm::<B, 2>::new(self.initial());
+        let db = Stm::<B>::with_layout(Layout::fixed::<u32, 2>(self.initial())).unwrap();
         let reports = drive(&|id| {
             let mut cx = Context::<_, 2, 2>::new();
             let policy = Policy::max_attempts(1).unwrap();
-            let capacity = db.tvar(0).unwrap();
+            let capacity = db.values().at(0).unwrap();
             let req = Request {
                 bytes: [60, 96][id],
                 own_size: 4,
@@ -65,7 +65,7 @@ impl Scenario<2> for Quota {
                 Reserve | Scalar => reserve::bind(&db, capacity, req)
                     .unwrap()
                     .run(&mut cx, policy),
-                Audited => audited::bind(&db, capacity, db.tvar(1).unwrap(), req, id == 1)
+                Audited => audited::bind(&db, capacity, db.values().at(1).unwrap(), req, id == 1)
                     .unwrap()
                     .run(&mut cx, policy),
                 Record => {

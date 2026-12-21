@@ -32,8 +32,10 @@ fn scalar_list_growth_and_trim_reuse_the_only_payload_word() {
     fn check<M: SegmentedPolicy>(initial: [u32; 4], added: [u32; 4]) {
         let db = Lists::<M>::try_new([77; 17], 1, Lists::<M>::budget_for(2).unwrap()).unwrap();
         let base = db.header_base();
-        assert!(db.arena::<1>(base - 2).is_ok());
-        assert!(db.arena::<1>(base - 1).is_err());
+        assert_eq!(
+            base,
+            17 - Layout::new(M::POLICY, 2, 2, 1).unwrap().header_words()
+        );
         let mut manager = SizedManager::<Tl2, 14, 14>::new(policy(52)).unwrap();
         let mut trim = Lists::<M>::trim_manager::<23, 7>(policy(210), 2).unwrap();
         let verify = |words: &[u32]| {
@@ -513,8 +515,6 @@ fn worker_attachment_handles_partial_rotations_and_nonzero_header_base() {
     let mut db = Lists::try_new([55; 18], 2, Lists::budget_for(3).unwrap()).unwrap();
     let mut manager = SizedManager::<Tl2, 14, 14>::new(policy(52)).unwrap();
     assert_eq!(db.header_base(), 1);
-    assert!(db.tvar(0).is_ok());
-    assert!(db.tvar(1).is_err());
     change(&db, &[(1 + HEAD, 0), (1 + FREE, 3), (18, 3)]);
     db.rebase().unwrap();
     // A head on the wrong list prevents maintenance, even when list 0 is empty.

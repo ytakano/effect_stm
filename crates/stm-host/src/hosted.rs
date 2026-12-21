@@ -1,0 +1,309 @@
+//! Host-side allocation, restricted management access, and bounded resubmission.
+use crate::{
+    CancelReport, GrowthError, GrowthReport, InitError, ManagementBounds, PoolStorage, PoolStore,
+    PublishFailure, Reservation, Resumed, SizedManager, Spare, TrimManager, TrimOutcome,
+};
+pub use stm::segmented::GrowthPolicy;
+use stm::{
+    Policy, PoolOwner, RebaseError, SegmentedError, SegmentedPolicy,
+    segmented::{
+        Factory, Grow, GrowthCall, Hosted, Maintain, Managed, NodeCells, Plan, Recover, UserReport,
+    },
+};
+use stm_spi::{SegmentedBackend, SegmentedRebase};
+
+pub struct Host;
+
+/// Select heap-backed ownership for a generated segmented layout.
+pub fn segmented<D>(layout: D) -> Hosted<D, Host> {
+    Hosted(layout, Host)
+}
+
+impl<
+    B: SegmentedBackend,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    T: NodeCells,
+    M: SegmentedPolicy,
+> Factory<B, N, S, L, T, M> for Host
+{
+    type Owner = PoolStore<B, N, S, L, T, M>;
+    type Error = InitError;
+    fn build(
+        self,
+        initial: [u32; N],
+        published: usize,
+        budget: u64,
+    ) -> Result<Self::Owner, InitError> {
+        PoolStore::try_new(initial, published, budget)
+    }
+}
+
+/// Shape-dependent costs for a generated layout. Computing them does not
+/// construct a store, issue an owner ID, or allocate an initial segment.
+pub struct Requirements<O>(std::marker::PhantomData<fn() -> O>);
+
+pub const fn requirements<B: SegmentedBackend, D: Plan<B, Host>>(
+    _layout: &D,
+) -> Requirements<D::Owner> {
+    Requirements(std::marker::PhantomData)
+}
+
+impl<
+    B: SegmentedBackend,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    T: NodeCells,
+    M: SegmentedPolicy,
+> Requirements<PoolStore<B, N, S, L, T, M>>
+{
+    pub const fn budget_for(&self, published: usize) -> Option<u64> {
+        PoolStore::<B, N, S, L, T, M>::budget_for(published)
+    }
+    pub const fn budget_for_state(
+        &self,
+        high_water: usize,
+        published: usize,
+        reserved: bool,
+    ) -> Option<u64> {
+        PoolStore::<B, N, S, L, T, M>::budget_for_state(high_water, published, reserved)
+    }
+    pub const fn growth_bounds(&self) -> Option<ManagementBounds> {
+        PoolStore::<B, N, S, L, T, M>::growth_bounds()
+    }
+    pub const fn trim_bounds(&self, max_published: usize) -> Option<ManagementBounds> {
+        PoolStore::<B, N, S, L, T, M>::trim_bounds(max_published)
+    }
+}
+
+impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
+    Recover<N> for PoolStore<B, N, S, L, T, M>
+{
+    type Error = GrowthError;
+    fn into_prefix(self) -> Result<[u32; N], GrowthError> {
+        // Dropping the iterator releases every segment, including its metadata.
+        self.into_values().map(|(prefix, _)| prefix)
+    }
+}
+
+/// A borrow that permits management operations but cannot start a raw attempt.
+pub struct Management<'a, O>(&'a O);
+
+impl<
+    B: SegmentedBackend,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    T: NodeCells,
+    M: SegmentedPolicy,
+> Managed for PoolStore<B, N, S, L, T, M>
+{
+    type Management<'a>
+        = Management<'a, Self>
+    where
+        Self: 'a;
+    fn management(&self) -> Self::Management<'_> {
+        Management(self)
+    }
+}
+
+impl<
+    'a,
+    B: SegmentedBackend,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    T: NodeCells,
+    M: SegmentedPolicy,
+> Management<'a, PoolStore<B, N, S, L, T, M>>
+{
+    #[allow(clippy::type_complexity)]
+    pub fn reserve<const R: usize, const W: usize>(
+        &self,
+        shortage: SegmentedError,
+        manager: &mut SizedManager<B, R, W>,
+    ) -> GrowthReport<Option<Reservation<'a, PoolStore<B, N, S, L, T, M>>>> {
+        self.0.reserve(shortage, manager)
+    }
+    pub fn budget_for(&self, published: usize) -> Option<u64> {
+        PoolStore::<B, N, S, L, T, M>::budget_for(published)
+    }
+    pub fn budget_for_state(
+        &self,
+        high_water: usize,
+        published: usize,
+        reserved: bool,
+    ) -> Option<u64> {
+        PoolStore::<B, N, S, L, T, M>::budget_for_state(high_water, published, reserved)
+    }
+    pub fn growth_bounds(&self) -> Option<ManagementBounds> {
+        PoolStore::<B, N, S, L, T, M>::growth_bounds()
+    }
+    pub fn trim_bounds(&self, max_published: usize) -> Option<ManagementBounds> {
+        PoolStore::<B, N, S, L, T, M>::trim_bounds(max_published)
+    }
+    pub fn storage_info(&self) -> Result<PoolStorage, GrowthError> {
+        self.0.storage_info()
+    }
+    pub fn trim_manager<const R: usize, const W: usize>(
+        &self,
+        policy: Policy,
+        max_published: usize,
+    ) -> Result<TrimManager<B, R, W>, GrowthError> {
+        PoolStore::<B, N, S, L, T, M>::trim_manager(policy, max_published)
+    }
+    pub fn try_trim<const R: usize, const W: usize>(
+        &self,
+        manager: &mut TrimManager<B, R, W>,
+        spare: Spare,
+    ) -> GrowthReport<TrimOutcome> {
+        self.0.try_trim(manager, spare)
+    }
+    pub fn try_reclaim(&self) -> Result<Option<TrimOutcome>, GrowthError> {
+        self.0.try_reclaim()
+    }
+}
+
+impl<
+    B: SegmentedRebase,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    T: NodeCells,
+    M: SegmentedPolicy,
+> Maintain for PoolStore<B, N, S, L, T, M>
+{
+    type Right<'a>
+        = Resumed<'a, Self>
+    where
+        Self: 'a;
+    fn rebase(&mut self) -> Result<(), RebaseError> {
+        self.rebase()
+    }
+    fn resume_growth(&mut self) -> Result<Option<Self::Right<'_>>, RebaseError> {
+        self.resume_growth()
+    }
+}
+
+/// Complete means the final user request stopped for a reason other than
+/// allocation shortage. Its result is available in GrowthRun::user.
+#[must_use]
+pub enum GrowthStatus<'a, O: PoolOwner> {
+    Complete,
+    ResubmissionLimit,
+    AdditionLimit,
+    Reserve(GrowthError),
+    Prepare(CancelReport<'a, O>),
+    Publish(PublishFailure<'a, O>),
+}
+
+/// The two management phases per resubmission can exceed u64::MAX attempts
+/// with maximum u32 limits. Use the same wider accounting for both domains.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Counts {
+    pub attempts: u128,
+    pub conflicts: u128,
+}
+impl Counts {
+    fn add(&mut self, attempts: u32, conflicts: u32) {
+        self.attempts += u128::from(attempts);
+        self.conflicts += u128::from(conflicts);
+    }
+}
+
+#[must_use]
+pub struct GrowthRun<'a, O: PoolOwner, U> {
+    pub user: U,
+    pub status: GrowthStatus<'a, O>,
+    pub additions: u32,
+    pub resubmissions: u32,
+    pub user_counts: Counts,
+    pub management_counts: Counts,
+}
+
+/// Submit a bound generated call. Each resubmission starts a fresh request
+/// with its own attempt budget. No management work is performed on Drop.
+pub fn run_with_growth<B: SegmentedBackend, C, A, const R: usize, const W: usize>(
+    call: A,
+    cx: &mut C,
+    policy: Policy,
+    manager: &mut SizedManager<B, R, W>,
+    growth: GrowthPolicy,
+) -> A::Output
+where
+    A: GrowthCall<C, R, W, Manager = SizedManager<B, R, W>>,
+{
+    call.submit(cx, policy, manager, growth)
+}
+
+impl<
+    B: SegmentedBackend,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    T: NodeCells,
+    M: SegmentedPolicy,
+> Grow for PoolStore<B, N, S, L, T, M>
+{
+    type Manager<const R: usize, const W: usize> = SizedManager<B, R, W>;
+    type Output<'a, U>
+        = GrowthRun<'a, Self, U>
+    where
+        Self: 'a;
+    fn grow<'a, U: UserReport, const R: usize, const W: usize>(
+        &'a self,
+        mut request: impl FnMut() -> U,
+        manager: &mut SizedManager<B, R, W>,
+        growth: GrowthPolicy,
+    ) -> GrowthRun<'a, Self, U> {
+        use GrowthStatus::*;
+        let mut user_counts = Counts::default();
+        let mut management_counts = Counts::default();
+        let mut additions = 0;
+        let mut resubmissions = 0;
+        let (user, status) = loop {
+            let user = request();
+            let (attempts, conflicts) = user.counts();
+            user_counts.add(attempts, conflicts);
+            let Some(shortage) = user.shortage() else {
+                break (user, Complete);
+            };
+            if resubmissions == growth.max_resubmissions {
+                break (user, ResubmissionLimit);
+            }
+            let reserved = self.reserve_if(shortage, manager, additions < growth.max_additions);
+            management_counts.add(reserved.attempts, reserved.conflicts);
+            match reserved.result {
+                Err(GrowthError::AdditionLimit) => break (user, AdditionLimit),
+                Err(error) => break (user, Reserve(error)),
+                Ok(None) => {}
+                Ok(Some(right)) => {
+                    let prepared = match right.prepare(manager) {
+                        Ok(p) => p,
+                        Err(cancel) => {
+                            management_counts.add(cancel.attempts, cancel.conflicts);
+                            break (user, Prepare(cancel));
+                        }
+                    };
+                    let published = prepared.publish(manager);
+                    management_counts.add(published.attempts, published.conflicts);
+                    if let Err(failure) = published.result {
+                        break (user, Publish(failure));
+                    }
+                    additions += 1;
+                }
+            }
+            resubmissions += 1;
+        };
+        GrowthRun {
+            user,
+            status,
+            additions,
+            resubmissions,
+            user_counts,
+            management_counts,
+        }
+    }
+}

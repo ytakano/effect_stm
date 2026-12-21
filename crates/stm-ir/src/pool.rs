@@ -588,6 +588,20 @@ impl ExpansionLimits {
         let mut origin = None;
         let mut width = usize::from(destination.is_some());
         let block = match op {
+            Let(_, Expression::Resolve(i, _)) => {
+                let ty = arguments
+                    .get(i)
+                    .and_then(|a| a.fixed_type())
+                    .ok_or(Error::InvalidArgument)?;
+                if ty != Type::U32 {
+                    origin = Some(Slot::Typed {
+                        argument: i,
+                        ty,
+                        node: None,
+                    });
+                }
+                None
+            }
             Let(_, NodeValue(i, r, field)) => {
                 let ty = arguments
                     .get(i)

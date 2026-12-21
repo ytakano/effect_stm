@@ -1,9 +1,9 @@
 //! Keep the expected physical image independent of the node lowering.
 //! The two sentinel words are outside the typed reservation.
 use super::*;
+use crate::images::chains::{self, Context, Image, ListNode, Reading, TreeNode};
 use crate::pool_oracle::Allocator;
 use stm_reference::Scalar::U32;
-use stm_workloads::chains::{self, Context, ListNode, Reading, Stm, TreeNode};
 
 const ZERO: Reading = Reading { id: 0, value: 0 };
 const FIRST: Reading = Reading { id: 1, value: 10 };
@@ -70,9 +70,9 @@ fn singleton_generation_and_access_order() {
                 initial,
                 |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, _>::with_typed_pool::<1, TreeNode, M>(1).unwrap()
+                        Image::<Fixture<Mock>, _>::pool::<1, TreeNode, M>(1).unwrap()
                     });
-                    let h = db.pool_for_worker(usize::MAX).unwrap();
+                    let h = db.pool_for_worker(usize::MAX);
                     let mut cx = Context::<_, R, W>::new();
                     let report = match op {
                         Install => chains::install::bind(&db, h, FIRST)
@@ -86,7 +86,7 @@ fn singleton_generation_and_access_order() {
                             .run(&mut cx, policy),
                         Cycle(m) => chains::cycle::bind(&db, h, m).unwrap().run(&mut cx, policy),
                     };
-                    (mapped(report, |x| output(id, x)), db.into_values())
+                    (mapped(report, |x| output(id, x)), db.image())
                 },
                 result.map(|x| output(id, x)),
             )
@@ -267,13 +267,12 @@ fn prepend_pop_and_retry_choose_the_current_generation_and_candidate() {
         fn prepend(initial: [u32; SIZE]) -> impl Fn(Policy) -> (Report<u32>, [u32; SIZE]) {
             move |policy| {
                 let db = from_snapshot(initial, || {
-                    Stm::<Fixture<Mock>, _>::with_typed_pool::<4, ListNode, M>(1).unwrap()
+                    Image::<Fixture<Mock>, _>::pool::<4, ListNode, M>(1).unwrap()
                 });
-                let call =
-                    chains::prepend::bind(&db, db.pool_for_worker(0).unwrap(), SECOND).unwrap();
+                let call = chains::prepend::bind(&db, db.pool_for_worker(0), SECOND).unwrap();
                 (
                     call.run(&mut Context::<_, 14, 9>::new(), policy),
-                    db.into_values(),
+                    db.image(),
                 )
             }
         }
@@ -292,13 +291,13 @@ fn prepend_pop_and_retry_choose_the_current_generation_and_candidate() {
                 initial,
                 |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, _>::with_typed_pool::<4, ListNode, M>(1).unwrap()
+                        Image::<Fixture<Mock>, _>::pool::<4, ListNode, M>(1).unwrap()
                     });
-                    let pool = db.pool_for_worker(usize::MAX).unwrap();
+                    let pool = db.pool_for_worker(usize::MAX);
                     let r = chains::pop::bind(&db, pool)
                         .unwrap()
                         .run(&mut Context::<_, 11, 4>::new(), policy);
-                    (mapped(r, |x| output(id, x)), db.into_values())
+                    (mapped(r, |x| output(id, x)), db.image())
                 },
                 expected.map(|x| output(id, x)),
             )
@@ -429,7 +428,7 @@ mod edge;
 
 #[test]
 fn last_word_and_parent_updates_share_the_payload_commit() {
-    use edge::typed_words::{Context, Reading, Stm, visit};
+    use edge::typed_words::{Context, Image, Reading, visit};
     use edge::{L, N};
     for_managers!(1025, |M| {
         // A separate frame per policy keeps the 4,140-word snapshots local.
@@ -463,16 +462,17 @@ fn last_word_and_parent_updates_share_the_payload_commit() {
                 initial,
                 |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, N>::with_typed_pool::<1025, edge::typed_words::Node, M>(1).unwrap()
+                        Image::<Fixture<Mock>, N>::pool::<1025, edge::typed_words::Node, M>(1)
+                            .unwrap()
                     });
-                    let call = visit::bind(&db, db.pool_for_worker(worker).unwrap(), x).unwrap();
+                    let call = visit::bind(&db, db.pool_for_worker(worker), x).unwrap();
                     let r = call.run(&mut Context::<_, 48, 15>::new(), policy);
                     (
                         mapped(r, |v| Output::Struct {
                             id,
                             fields: vec![U32(v.id), U32(v.value)],
                         }),
-                        db.into_values(),
+                        db.image(),
                     )
                 },
                 Ok(Output::Struct {

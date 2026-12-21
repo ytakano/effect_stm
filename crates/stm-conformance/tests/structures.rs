@@ -1,15 +1,20 @@
 #![forbid(unsafe_code)]
+// Private copies for physical-image and fault-injection checks.
+mod images {
+    use stm_fixtures as stm;
+    include!("../../stm-workloads/src/structures.rs");
+}
 
 #[path = "sequential/inspect.rs"]
 mod inspect;
 #[path = "oracle/pool.rs"]
 pub mod pool_oracle;
 
+use crate::images::structures::{self, Context};
 use inspect::Inspect;
 use pool_oracle::{Allocator, Strategy, for_managers};
 use stm::{Backend, Error, Policy, Report};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::structures::{self, Context, Stm};
 
 const N: usize = 18;
 type Image = [u32; N];
@@ -131,13 +136,15 @@ fn linear<B: Backend>(steps: &[(Linear, Result<u32, Error>, &[u32])]) {
     let policy = Policy::max_attempts(3).unwrap();
     for_managers!(4, |M| {
         let db =
-            Stm::<Inspect<B>, N>::with_typed_pool::<4, stm_workloads::structures::ListNode, M>(0)
-                .unwrap();
+            structures::Image::<Inspect<B>, N>::pool::<4, crate::images::structures::ListNode, M>(
+                0,
+            )
+            .unwrap();
         let audit = Allocator::<4, 1>::new(M::SCHEME);
         let mut cx = Context::<_, N, N>::new();
         for (worker, &(op, expected, order)) in steps.iter().enumerate() {
             let before = Inspect::<B>::snapshot();
-            let p = db.pool_for_worker(worker).unwrap();
+            let p = db.pool_for_worker(worker);
             let report = match op {
                 Push(x) => structures::push::bind(&db, p, x)
                     .unwrap()
@@ -241,14 +248,16 @@ fn tree<B: Backend>() {
     let slot = |edge: u32| 2 + 4 * ((edge & 3) as usize - 1);
     for_managers!(3, |M| {
         let db =
-            Stm::<Inspect<B>, N>::with_typed_pool::<3, stm_workloads::structures::TreeNode, M>(0)
-                .unwrap();
+            structures::Image::<Inspect<B>, N>::pool::<3, crate::images::structures::TreeNode, M>(
+                0,
+            )
+            .unwrap();
         let audit = Allocator::<3, 2>::new(M::SCHEME);
         let mut cx = Context::<_, N, N>::new();
         let mut worker = 0;
         let mut step = |op, expected, shape: [Option<u32>; 3]| {
             let before = Inspect::<B>::snapshot();
-            let p = db.pool_for_worker(worker).unwrap();
+            let p = db.pool_for_worker(worker);
             worker += 1;
             let report = match op {
                 Insert(x) => structures::insert::bind(&db, p, x)

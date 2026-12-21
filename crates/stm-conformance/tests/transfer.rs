@@ -7,7 +7,7 @@ mod probe;
 
 use probe::{Event::*, Probe, TRACE};
 use stm::{Backend, ConflictReason, Error, Policy, Report};
-use stm_workloads::bank::{Context, Stm, transfer};
+use stm_workloads::bank::{Context, Layout, Stm, transfer};
 
 #[test]
 fn metadata_matches_the_workload_source() {
@@ -51,17 +51,17 @@ fn metadata_matches_the_workload_source() {
 }
 
 fn example<B: Backend>() -> Result<(), Error> {
-    let db = Stm::<B, 2>::new([1_000, 500]);
+    let db = Stm::<B>::with_layout(Layout::fixed::<u32, 2>([1_000, 500])).unwrap();
     let mut cx = Context::<B, 8, 4>::new();
     let policy = Policy::max_attempts(4)?;
-    let from = db.tvar(0)?;
-    let to = db.tvar(1)?;
+    let from = db.values().at(0)?;
+    let to = db.values().at(1)?;
     let report = transfer::bind(&db, from, to, 100)?.run(&mut cx, policy);
     assert_eq!(report, once(Ok(900)));
     assert_eq!(db.into_values(), [900, 600]);
 
-    let db = Stm::<B, 2>::new([100, u32::MAX - 100]);
-    let call = transfer::bind(&db, db.tvar(0)?, db.tvar(1)?, 100)?;
+    let db = Stm::<B>::with_layout(Layout::fixed::<u32, 2>([100, u32::MAX - 100])).unwrap();
+    let call = transfer::bind(&db, db.values().at(0)?, db.values().at(1)?, 100)?;
     assert_eq!(call.run(&mut cx, policy), once(Ok(0)));
     assert_eq!(db.into_values(), [0, u32::MAX]);
     Ok(())
@@ -92,8 +92,8 @@ fn transfer_budget<B: Backend>() -> Result<(), Error> {
         (9, 1, 2, Error::Arithmetic),
         (transfer::K - 1, 1, 1, Error::Budget),
     ] {
-        let db = Stm::<B, 2>::new([100, u32::MAX - 1]);
-        let call = transfer::bind(&db, db.tvar(0)?, db.tvar(to)?, amount)?;
+        let db = Stm::<B>::with_layout(Layout::fixed::<u32, 2>([100, u32::MAX - 1])).unwrap();
+        let call = transfer::bind(&db, db.values().at(0)?, db.values().at(to)?, amount)?;
         assert_eq!(
             call.run(&mut cx, policy.with_instruction_budget(budget)),
             Report {
@@ -102,7 +102,7 @@ fn transfer_budget<B: Backend>() -> Result<(), Error> {
                 conflicts: 0,
             }
         );
-        let next = transfer::bind(&db, db.tvar(0)?, db.tvar(1)?, 1)?;
+        let next = transfer::bind(&db, db.values().at(0)?, db.values().at(1)?, 1)?;
         assert_eq!(
             next.run(&mut cx, policy.with_instruction_budget(transfer::K))
                 .result,
@@ -127,13 +127,13 @@ fn rejected_transfer<B: Backend>(
     amount: u32,
     expected: Error,
 ) -> Result<(), Error> {
-    let db = Stm::<B, 2>::new(initial);
+    let db = Stm::<B>::with_layout(Layout::fixed::<u32, 2>(initial)).unwrap();
     let mut cx = Context::<B, 2, 2>::new();
     let policy = Policy::max_attempts(3)?;
-    let call = transfer::bind(&db, db.tvar(0)?, db.tvar(to)?, amount)?;
+    let call = transfer::bind(&db, db.values().at(0)?, db.values().at(to)?, amount)?;
     assert_eq!(call.run(&mut cx, policy), once(Err(expected)));
     // Read and write both balances without changing either.
-    let next = transfer::bind(&db, db.tvar(0)?, db.tvar(1)?, 0)?;
+    let next = transfer::bind(&db, db.values().at(0)?, db.values().at(1)?, 0)?;
     assert_eq!(next.run(&mut cx, policy), once(Ok(initial[0])));
     assert_eq!(db.into_values(), initial);
     Ok(())
@@ -175,15 +175,18 @@ fn c01_overflow_aborts_after_buffering_only_the_debit() -> Result<(), Error> {
 }
 
 fn foreign_handles<B: Backend>() -> Result<(), Error> {
-    let db = Stm::<B, 2>::new([100, 200]);
-    let other = Stm::<B, 2>::new([100, 200]);
+    let db = Stm::<B>::with_layout(Layout::fixed::<u32, 2>([100, 200])).unwrap();
+    let other = Stm::<B>::with_layout(Layout::fixed::<u32, 2>([100, 200])).unwrap();
     let mut cx = Context::<B, 2, 2>::new();
-    for (from, to) in [(other.tvar(0)?, db.tvar(1)?), (db.tvar(0)?, other.tvar(1)?)] {
+    for (from, to) in [
+        (other.values().at(0)?, db.values().at(1)?),
+        (db.values().at(0)?, other.values().at(1)?),
+    ] {
         assert!(matches!(
             transfer::bind(&db, from, to, 1),
             Err(Error::ForeignStore)
         ));
-        let next = transfer::bind(&db, db.tvar(0)?, db.tvar(1)?, 0)?;
+        let next = transfer::bind(&db, db.values().at(0)?, db.values().at(1)?, 0)?;
         assert_eq!(next.run(&mut cx, Policy::max_attempts(3)?), once(Ok(100)));
     }
     assert_eq!(db.into_values(), [100, 200]);
@@ -215,9 +218,9 @@ fn c02_foreign_handles_rejected_in_either_position_before_begin() -> Result<(), 
 #[test]
 fn c04_failed_begin_counts_and_body_conflict_aborts_before_retry() -> Result<(), Error> {
     type B = Probe<0, true, true>;
-    let db = Stm::<B, 2>::new([100, 200]);
+    let db = Stm::<B>::with_layout(Layout::fixed::<u32, 2>([100, 200])).unwrap();
     let mut cx = Context::<B, 2, 2>::new();
-    let call = transfer::bind(&db, db.tvar(0)?, db.tvar(1)?, 1)?;
+    let call = transfer::bind(&db, db.values().at(0)?, db.values().at(1)?, 1)?;
     TRACE.set(Some(Vec::with_capacity(16)));
     assert_eq!(
         call.run(&mut cx, Policy::max_attempts(3)?),
@@ -253,9 +256,9 @@ fn c04_failed_begin_counts_and_body_conflict_aborts_before_retry() -> Result<(),
 fn c04_early_conflicts_report_the_last_reason_and_allow_reuse() -> Result<(), Error> {
     type B = Probe<0, true, true>;
     for (limit, last) in [(1, ConflictReason::Begin), (2, ConflictReason::WriteLock)] {
-        let db = Stm::<B, 2>::new([100, 200]);
+        let db = Stm::<B>::with_layout(Layout::fixed::<u32, 2>([100, 200])).unwrap();
         let mut cx = Context::<B, 2, 2>::new();
-        let call = transfer::bind(&db, db.tvar(0)?, db.tvar(1)?, 1)?;
+        let call = transfer::bind(&db, db.values().at(0)?, db.values().at(1)?, 1)?;
         assert_eq!(
             call.run(&mut cx, Policy::max_attempts(limit)?),
             Report {
@@ -264,7 +267,7 @@ fn c04_early_conflicts_report_the_last_reason_and_allow_reuse() -> Result<(), Er
                 conflicts: limit,
             }
         );
-        let next = transfer::bind(&db, db.tvar(0)?, db.tvar(1)?, 1)?;
+        let next = transfer::bind(&db, db.values().at(0)?, db.values().at(1)?, 1)?;
         assert_eq!(
             next.run(&mut cx, Policy::max_attempts(3)?),
             Report {

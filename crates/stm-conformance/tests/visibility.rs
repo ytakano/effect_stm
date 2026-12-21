@@ -9,6 +9,9 @@ use std::time::SystemTime;
 #[path = "visibility/catalog.rs"]
 mod catalog;
 
+#[path = "visibility/layout.rs"]
+mod layout;
+
 #[path = "visibility/rebase.rs"]
 mod rebase;
 
@@ -81,6 +84,16 @@ renamed = {{ package = "stm", path = {stm:?}, features = ["macros"] }}
         package
     }
 
+    fn with_host() -> Self {
+        let package = Self::new();
+        let host = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stm-host");
+        let path = package.0.join("Cargo.toml");
+        let mut manifest = fs::read_to_string(&path).unwrap();
+        manifest.push_str(&format!("stm-host = {{ path = {host:?} }}\n"));
+        fs::write(path, manifest).unwrap();
+        package
+    }
+
     fn check(&self, case: &str, extra: &str, expected: Option<(&str, &str)>) {
         let source = format!(
             r#"use ::renamed::{{Backend, Error, Policy, stm_module}};
@@ -103,9 +116,9 @@ pub trait Attempt {{}}
 pub fn read() {{ panic!() }}
 
 pub fn example<B: Backend>() -> Result<(), Error> {{
-    let db = Stm::<B, 1>::new([10]);
+    let db = Stm::<B>::with_layout(counter::Layout::fixed::<::core::primitive::u32, 1>([10]))?;
     let mut cx = Context::<B, 1, 1>::new();
-    let call = add::bind(&db, db.tvar(0)?, 7)?;
+    let call = add::bind(&db, db.values().at(0)?, 7)?;
     {extra}
     let report = call.run(&mut cx, Policy::max_attempts(3)?);
     assert_eq!(report.result?, 17);
@@ -121,6 +134,10 @@ fn main() {{}}
     }
 
     fn check_source(&self, case: &str, source: &str, expected: Option<(&str, &str)>) {
+        self.check_diagnostics(case, source, expected.as_slice());
+    }
+
+    fn check_diagnostics(&self, case: &str, source: &str, expected: &[(&str, &str)]) {
         fs::write(self.0.join(format!("src/bin/{case}.rs")), source).unwrap();
         let output = Command::new(env!("CARGO"))
             .current_dir(&self.0)
@@ -139,15 +156,19 @@ fn main() {{}}
             .output()
             .unwrap();
         let diagnostics = String::from_utf8_lossy(&output.stderr);
-        if let Some((code, name)) = expected {
+        if !expected.is_empty() {
             assert!(!output.status.success(), "{case} unexpectedly compiled");
             let errors: Vec<_> = diagnostics
                 .lines()
                 .filter(|line| line.contains("error[") || line.contains(": error:"))
                 .collect();
             assert!(
-                errors.len() == 1 && errors[0].contains(code) && errors[0].contains(name),
-                "{case}: expected {code} for {name}\n{diagnostics}"
+                errors.len() == expected.len()
+                    && errors
+                        .iter()
+                        .zip(expected)
+                        .all(|(error, &(code, name))| error.contains(code) && error.contains(name)),
+                "{case}: expected {expected:?}\n{diagnostics}"
             );
             println!("rejected {case} {}", errors[0]);
         } else {
@@ -198,6 +219,17 @@ fn simultaneous_packages_with_one_timestamp_only_clean_up_their_own_directories(
 fn public_call_compiles_but_internal_state_and_live_borrows_are_protected() {
     let package = Package::new();
     package.check("public_api", "", None);
+    for (case, method) in [
+        ("fixed_slot", "tvar"),
+        ("fixed_array", "array"),
+        ("fixed_arena", "arena"),
+    ] {
+        package.check(
+            case,
+            &format!("let _ = db.{method}(0);"),
+            Some(("E0599", method)),
+        );
+    }
     package.check("store", "let _ = &db.store;", Some(("E0616", "`store`")));
     package.check(
         "scratch",
@@ -207,11 +239,11 @@ fn public_call_compiles_but_internal_state_and_live_borrows_are_protected() {
     package.check(
         "raw",
         "let _ = db.begin(&mut cx);",
-        Some(("E0624", "`begin`")),
+        Some(("E0599", "`begin`")),
     );
     package.check(
         "slot",
-        "let mut var = db.tvar(0)?; var.slot = 1;",
+        "let mut var = db.values().at(0)?; var.slot = 1;",
         Some(("E0616", "`slot`")),
     );
     package.check(
@@ -226,7 +258,7 @@ fn public_call_compiles_but_internal_state_and_live_borrows_are_protected() {
     );
     package.check(
         "operator",
-        "let _ = add::bind(&db, db.tvar(0)?, u32);",
+        "let _ = add::bind(&db, db.values().at(0)?, u32);",
         Some(("E0308", "type")),
     );
     package.check(
@@ -244,7 +276,7 @@ fn public_call_compiles_but_internal_state_and_live_borrows_are_protected() {
     );
     package.check(
         "borrow",
-        "let db = Stm::<B, 1>::new(db.into_values());",
+        "let db = Stm::<B>::with_layout(counter::Layout::fixed::<::core::primitive::u32, 1>(db.into_values()))?;",
         Some(("E0505", "`db`")),
     );
 
@@ -255,20 +287,23 @@ fn public_call_compiles_but_internal_state_and_live_borrows_are_protected() {
 #![allow(non_snake_case)]
 ::renamed::stm_module! {{
     pub mod root {{
+        pub layout SinglePool {{ nodes: Pool<1,u32,FreeList> }}
+        pub layout PairPool {{ nodes: Pool<2,u32,FreeList> }}
+        pub layout OneNode {{ nodes: Arena<1,u32> }}
         fn helper(n:u32) -> u32 {{ check(n < 3); n + 1 }}
         pub transaction N() -> u32 {{ helper(0) }}
         pub transaction R() -> u32 {{ 1 }}
         pub transaction W() -> u32 {{ 2 }}
         pub transaction u32() -> u32 {{ 3 }}
-        fn pick(a:Array<2>, i:u32) -> u32 {{ read(a[i]) }}
-        pub transaction lookup(a:Array<2>, i:u32) -> u32 {{ pick(a,i) }}
-        pub transaction arena_value(a:Arena<2>) -> u32 {{
+        fn pick(a:Array<2,u32>, i:u32) -> u32 {{ read(a[i]) }}
+        pub transaction lookup(a:Array<2,u32>, i:u32) -> u32 {{ pick(a,i) }}
+        pub transaction arena_value(a:Arena<2,u32>) -> u32 {{
             let p = node(a,0);
             write(a.root,p);
             check(same_ref(read(a.root),p));
             read(a[p])
         }}
-        pub transaction pool_node(p:Pool<1>) -> u32 {{
+        pub transaction pool_node(p:Pool<1,u32>) -> u32 {{
             let q=alloc(p);
             write(p.tail,q);
             write(p[q],5);
@@ -297,90 +332,85 @@ fn main() {{}}
     for (name, body, expected) in [
         (
             "pool_api",
-            "let _=root::pool_node::bind(&db,db.pool_for_worker(0)?)?;",
+            "let _=root::pool_node::bind(&db,db.nodes())?;",
             None,
         ),
         (
             "pool_base",
-            "let _=db.pool_for_worker(0)?.slot;",
+            "let _=db.nodes().slot;",
             Some(("E0616", "`slot`")),
         ),
         (
             "pool_worker",
-            "let _=db.pool_for_worker(0)?.worker;",
+            "let _=db.nodes().worker;",
             Some(("E0616", "`worker`")),
         ),
         (
             "pool_owner",
-            "let _=db.pool_for_worker(0)?.owner;",
+            "let _=db.nodes().owner;",
             Some(("E0616", "`owner`")),
         ),
         (
             "pool_reservation",
-            "let _=db.reservation;",
-            Some(("E0616", "`reservation`")),
+            "let _=db.layout;",
+            Some(("E0616", "`layout`")),
         ),
         (
             "pool_length",
-            "let db=root::Stm::<B,12>::with_pool::<2,::renamed::FreeList>(0)?; let _=root::pool_node::bind(&db,db.pool_for_worker(0)?);",
+            "let db=root::Stm::<B>::with_layout(root::PairPool::empty())?; let _=root::pool_node::bind(&db,db.nodes());",
             Some(("E0308", "expected `1`, found `2`")),
         ),
         (
             "pool_policy",
-            "struct Other; let _=root::Stm::<B,12>::with_pool::<1,Other>(0);",
-            Some(("E0277", "PoolPolicy")),
+            "struct Other; fn layout<B: ::renamed::Backend,D: root::Build<B>>(_:D) {} layout::<B,_>(Other);",
+            Some(("E0277", "Build")),
         ),
         (
             "pool_plain",
-            "let _=root::Stm::<B,12>::new([0;12]).pool_for_worker(0);",
+            "let _=root::Stm::<B>::with_layout(root::Layout::fixed([0;12]))?.pool_for_worker(0);",
             Some(("E0599", "pool_for_worker")),
         ),
     ] {
         let source = format!(
-            "{nested}\nfn attempt<B: ::renamed::Backend>()->::core::result::Result<(),::renamed::Error>{{ let db=root::Stm::<B,12>::with_pool::<1,::renamed::FreeList>(0)?; {body} ::core::result::Result::Ok(()) }}"
+            "{nested}\nfn attempt<B: ::renamed::Backend>()->::core::result::Result<(),::renamed::Error>{{ let db=root::Stm::<B>::with_layout(root::SinglePool::empty())?; {body} ::core::result::Result::Ok(()) }}"
         );
         package.check_source(name, &source, expected);
     }
     for (name, body, code, reason) in [
         (
             "arena_length",
-            "let _=root::arena_value::bind(db, db.arena::<1>(0)?);",
+            "let _:root::TArena<'_,B,2,2>=arena.nodes();",
             "E0308",
             "expected `2`, found `1`",
         ),
-        (
-            "arena_base",
-            "let _=db.arena::<1>(0)?.slot;",
-            "E0616",
-            "`slot`",
-        ),
+        ("arena_base", "let _=arena.nodes().slot;", "E0616", "`slot`"),
         (
             "arena_owner",
-            "let _=db.arena::<1>(0)?.owner;",
+            "let _=arena.nodes().owner;",
             "E0616",
             "`owner`",
         ),
         (
             "array_length",
-            "let _ = root::lookup::bind(db, db.array::<1>(0)?, 0);",
+            "let _ = root::lookup::bind(db, db.values().slice::<1>(0)?, 0);",
             "E0308",
             "expected `2`, found `1`",
         ),
         (
             "array_base",
-            "let _ = db.array::<2>(0)?.slot;",
+            "let _ = db.values().slice::<2>(0)?.slot;",
             "E0616",
             "`slot`",
         ),
         (
             "array_owner",
-            "let _ = db.array::<2>(0)?.owner;",
+            "let _ = db.values().slice::<2>(0)?.owner;",
             "E0616",
             "`owner`",
         ),
     ] {
         let source = format!(
-            "{nested}\nfn attempt<B: ::renamed::Backend>(db:&root::Stm<B,2>)->::core::result::Result<(),::renamed::Error>{{ {body} ::core::result::Result::Ok(()) }}"
+            "{nested}\nfn attempt<B: ::renamed::Backend>(db:&root::Stm<B,2>,arena:&root::OneNodeStore<B>)->::core::result::Result<(),::renamed::Error>{{ {body} ::core::result::Result::Ok(()) }}"
         );
         package.check_source(name, &source, Some((code, reason)));
     }
@@ -412,42 +442,42 @@ fn main() {}"#,
         ),
         (
             "pool_node_forbidden",
-            "f(a:Pool<3>)",
+            "f(a:Pool<3,u32>)",
             "let p=node(a,0); 0",
             ":4:24:",
             "expected arena argument",
         ),
         (
             "pool_invalid_length",
-            "f(a:Pool<2147483648>)",
+            "f(a:Pool<2147483648,u32>)",
             "0",
             ":3:34:",
             "expected pool length",
         ),
         (
             "pool_foreign_ref",
-            "f(a:Pool<3>,b:Pool<3>)",
+            "f(a:Pool<3,u32>,b:Pool<3,u32>)",
             "free(a,alloc(b)); 0",
             ":4:13:",
             "TypeMismatch",
         ),
         (
             "pool_internal",
-            "f(a:Pool<3>)",
+            "f(a:Pool<3,u32>)",
             "read(a.head)",
             ":4:20:",
             "expected root or tail",
         ),
         (
             "pool_registers",
-            "f(a:Pool<3>)",
+            "f(a:Pool<3,u32>)",
             "for i in 0..17 {let r=alloc(a);} 0",
             ":4:35:",
             "too many registers (limit 64) in iteration 17 for FreeList",
         ),
         (
             "pool_instructions",
-            "f(a:Pool<3>)",
+            "f(a:Pool<3,u32>)",
             "let q=null(a); for i in 0..32 { free(a,q); } 0",
             ":4:45:",
             "too many instructions (limit 256) in iteration 32 for FreeList",
@@ -463,26 +493,26 @@ fn main() {}"#,
             "arena_shape_invalid",
             "f(a:Arena<3,bool>)",
             "0",
-            ":3:37:",
+            ":3:29:",
             "expected u32 or a DSL struct",
         ),
         (
             "arena_foreign_ref",
-            "f(a:Arena<3>,b:Arena<3>)",
+            "f(a:Arena<3,u32>,b:Arena<3,u32>)",
             "write(a.root,null(b)); 0",
             ":4:13:",
             "TypeMismatch",
         ),
         (
             "arena_integer",
-            "f(a:Arena<3>)",
+            "f(a:Arena<3,u32>)",
             "read(a[0])",
             ":4:19:",
             "TypeMismatch",
         ),
         (
             "arena_bad_link",
-            "f(a:Arena<3>)",
+            "f(a:Arena<3,u32>)",
             "read(a[node(a,0)].next)",
             ":4:30:",
             "unexpected argument",
@@ -503,7 +533,7 @@ fn main() {}"#,
         ),
         (
             "loop_instructions",
-            "f(a:Var)",
+            "f(a:Var<u32>)",
             "for i in 0..32 { write(a,i);write(a,i);write(a,i);write(a,i);write(a,i);write(a,i);write(a,i);write(a,i);write(a,i); } 0",
             ":4:74:",
             "too many instructions (limit 256) in iteration 29",
@@ -517,21 +547,21 @@ fn main() {}"#,
         ),
         (
             "array_zero",
-            "f(a:Array<0>)",
+            "f(a:Array<0,u32>)",
             "0",
             ":3:35:",
             "expected positive u32 array length",
         ),
         (
             "array_index",
-            "f(a:Array<2>)",
+            "f(a:Array<2,u32>)",
             "read(a[1 < 2])",
             ":4:19:",
             "TypeMismatch",
         ),
         (
             "array_escape",
-            "f(a:Array<2>)",
+            "f(a:Array<2,u32>)",
             "a[0]",
             ":4:13:",
             "cannot be used as a scalar",
@@ -649,10 +679,10 @@ fn first_pool_limit_is_reported_during_lowering() {
         let source = format!(
             r#"::renamed::stm_module! {{
     pub mod bad {{
-        fn helper(p:Pool<32>) -> u32 {{
+        fn helper(p:Pool<32,u32>) -> u32 {{
             let q=alloc(p); let a=read(p[q]); write(p.root,q); 0
         }}
-        pub transaction f(p:Pool<32>,x:Var) -> u32 {{
+        pub transaction f(p:Pool<32,u32>,x:Var<u32>) -> u32 {{
             {body}
         }}
     }}
@@ -666,13 +696,13 @@ fn main() {{}}"#
         "pool_entry_plus_loop",
         r#"::renamed::stm_module! {
     pub mod bad {
-        fn helper(p:Pool<32>) -> u32 {
+        fn helper(p:Pool<32,u32>) -> u32 {
             for i in 0..16 {
                 let x=alloc(p);
             }
             0
         }
-        pub transaction f(p:Pool<32>) -> u32 { helper(p) }
+        pub transaction f(p:Pool<32,u32>) -> u32 { helper(p) }
     }
 }
 fn main() {}"#,
@@ -691,7 +721,8 @@ fn isolated_pool_policies_and_diagnostic_locations() {
     let source = r#"#![no_implicit_prelude]
 ::renamed::stm_module! {
     pub mod m {
-        pub transaction tx(p:Pool<33>) -> u32 {
+        pub layout Data { nodes: Pool<33,u32,POLICY> }
+        pub transaction tx(p:Pool<33,u32>) -> u32 {
             let q=alloc(p);
             free(p,q);
             1
@@ -699,8 +730,8 @@ fn isolated_pool_policies_and_diagnostic_locations() {
     }
 }
 fn run<B: ::renamed::Backend>() -> ::core::result::Result<(),::renamed::Error> {
-    let db=m::Stm::<B,128>::with_pool::<33,::renamed::POLICY>(0)?;
-    let call=m::tx::bind(&db,db.pool_for_worker(0)?)?;
+    let db=m::Stm::<B>::with_layout(m::Data::empty())?;
+    let call=m::tx::bind(&db,db.nodes())?;
     let policy=::renamed::Policy::max_attempts(1)?.with_instruction_budget(m::tx::K);
     call.run(&mut m::Context::<B,16,16>::new(),policy).result?;
     ::core::result::Result::Ok(())
@@ -708,7 +739,7 @@ fn run<B: ::renamed::Backend>() -> ::core::result::Result<(),::renamed::Error> {
 fn main() {}"#;
     let large = r#"::renamed::stm_module! {
     pub mod m {
-        pub transaction large(p:Pool<2147483647>) -> u32 {
+        pub transaction large(p:Pool<2147483647,u32>) -> u32 {
             let q=alloc(p);
             0
         }
@@ -717,11 +748,11 @@ fn main() {}"#;
 fn main() {}"#;
     let unused = r#"::renamed::stm_module! {
     pub mod m {
-        fn unused(p:Pool<2147483647>) -> u32 {
+        fn unused(p:Pool<2147483647,u32>) -> u32 {
             let q=alloc(p);
             0
         }
-        pub transaction f(x:Var) -> u32 { read(x) }
+        pub transaction f(x:Var<u32>) -> u32 { read(x) }
     }
 }
 fn main() {}"#;
@@ -771,7 +802,7 @@ fn main() {}"#;
             package.check_source(
                 "wrong_split",
                 &fixed.replace("POLICY", selected),
-                Some(("E0599", "run")),
+                Some((":4:", "worker list count must match")),
             );
         }
     }
@@ -803,16 +834,15 @@ fn main() {}"#;
 fn worker_only_build_runs_an_explicit_non_power_of_two_split() {
     let package = Package::new();
     let path = package.0.join("Cargo.toml");
-    let backends = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stm-backends");
+    let spi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stm-spi");
     let mut manifest = fs::read_to_string(&path)
         .unwrap()
         .replace(r#"["macros"]"#, r#"["macros","worker-free-list"]"#);
-    manifest.push_str(&format!(
-        "stm-backends = {{ path = {backends:?}, features = [\"global-try\"] }}\n"
-    ));
+    manifest.push_str(&format!("stm-spi = {{ path = {spi:?} }}\n"));
     fs::write(&path, manifest).unwrap();
 
-    // Reuse the existing workload verbatim under a different specialization.
+    fs::write(package.0.join("src/probe.rs"), include_str!("probe/mod.rs")).unwrap();
+    // Exercise the shared transactions under a different specialization.
     let mut source = include_str!("../../stm-workloads/src/words.rs").replacen(
         "stm::stm_module! {",
         "renamed::stm_module! { #[worker_lists(3)]",
@@ -825,16 +855,19 @@ fn worker_only_build_runs_an_explicit_non_power_of_two_split() {
     source.push_str(&format!("const HASH: u64 = {hash};\n"));
     source.push_str(
         r#"
+#[path = "../probe.rs"]
+mod probe;
 fn main() {
     use renamed::{Policy, WorkerFreeList};
-    use stm_backends::GlobalLock;
+    use probe::{Probe, Event, TRACE};
     use words::{Stm, Context, change31};
     type M = WorkerFreeList<3>;
     assert_eq!(change31::Bounds::<M>::PROGRAM_HASH, HASH);
-    let db = Stm::<GlobalLock,98>::with_typed_pool::<31,words::Node,M>(0).unwrap();
-    let mut cx = Context::<GlobalLock,32,16>::new();
+    let db = Stm::<Probe>::with_layout(words::Pool31Workers::empty()).unwrap();
+    let mut cx = Context::<Probe,32,16>::new();
+    TRACE.set(Some(Vec::new()));
     let mut change = |worker, insert| {
-        let p = db.pool_for_worker(worker).unwrap();
+        let p = db.pool_for_worker(worker);
         let call = change31::bind(&db,p,insert).unwrap();
         assert_eq!(call.run(&mut cx,Policy::max_attempts(1).unwrap()).result,Ok(insert));
     };
@@ -847,7 +880,15 @@ fn main() {
     for _ in 0..11 { change(2, 1); }
     change(1,0);
     change(0,0);
-    let cells = db.into_values();
+    // Every request commits in one attempt. Replay the trusted backend's
+    // writes for the touched nodes and all three free-list heads.
+    let mut cells = [0; 98];
+    let events = TRACE.take().unwrap();
+    assert_eq!(events.iter().filter(|e| **e == Event::Commit).count(), 15);
+    assert!(!events.contains(&Event::Abort));
+    for event in events {
+        if let Event::Write(i, value) = event { cells[i] = value; }
+    }
     assert_eq!(cells[0], 32+27);
     assert_eq!(&cells[95..], &[4,5,30]);
     let node = |n: usize| &cells[2+(n-1)*3..2+n*3];
@@ -898,7 +939,7 @@ pub mod core {}
     }
 }
 fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> {
-    let db = m::Stm::<B, 1>::new([0]);
+    let db = m::Stm::<B>::with_layout(m::Layout::fixed::<::core::primitive::u32,1>([0]))?;
     let p = m::Packet { n: 1, flag: true };
     let bound = m::echo::bind(&db, p)?;
     let _: ::renamed::Report<m::Packet> = bound.run(&mut m::Context::<B,0,0>::new(), ::renamed::Policy::max_attempts(1)?);
@@ -973,7 +1014,7 @@ fn typed_limits_apply_to_expanded_copies_and_helper_results() {
         ),
     ] {
         let fields = names("f", "u32", width);
-        let vars = names("v", "Var", handles);
+        let vars = names("v", "Var<u32>", handles);
         let locals = (0..extra)
             .map(|i| format!("let t{i} = false;"))
             .collect::<String>();
@@ -1036,7 +1077,7 @@ pub mod core {}
 ::renamed::stm_module! {
     pub mod inbox {
         pub enum Message { Empty, Count { n: u64 } }
-        pub store { queue: List<Message>, pool: Pool<2> }
+        pub store { queue: List<Message>, pool: Pool<2, ContainerNode> }
         pub transaction take() -> u64 {
             match queue.pop_front() {
                 Message::Empty => { 0u64 }
@@ -1046,7 +1087,7 @@ pub mod core {}
     }
 }
 fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> {
-    let db = m::Stm::<B, 1>::new([0]);
+    let db = m::Stm::<B>::with_layout(m::Layout::fixed::<::core::primitive::u32,1>([0]))?;
     let p = m::Result::Ok { value: 1 };
     let bound = m::echo::bind(&db, p)?;
     let _: ::renamed::Report<m::Result> = bound.run(
@@ -1101,7 +1142,7 @@ fn main() {}"#;
             r#"::renamed::stm_module! {{
     pub mod bad {{
         pub enum Choice {{ Empty, Data {{ n: u32 }} }}
-        pub transaction invalid(x: Choice, a: Arena<1>) -> u32 {{
+        pub transaction invalid(x: Choice, a: Arena<1,u32>) -> u32 {{
             match x {{
                 {arms}
             }}
@@ -1155,7 +1196,7 @@ fn enum_limits_include_arm_bodies_and_the_entire_join_result() {
             r#"::renamed::stm_module! {{
     pub mod m {{
         pub enum Choice {{ Data {{ {fields} }}, {tags} }}
-        pub transaction choose(x: Choice, dst: Var) -> Choice {{
+        pub transaction choose(x: Choice, dst: Var<u32>) -> Choice {{
             let a = x; let b = a; let c = b;
             {locals}
             match c {{ Choice::Data {{ {bindings} }} => {{ {updates} x }}, {arms} }}
@@ -1201,7 +1242,7 @@ pub mod core {}
     }
 }
 fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> {
-    let db = wide::Stm::<B,1>::new([0]);
+    let db = wide::Stm::<B>::with_layout(wide::Layout::fixed::<::core::primitive::u32,1>([0]))?;
     let bound = wide::calculate::bind(&db, -1i32, 0xffff_ffff_ffff_ffffu64)?;
     let _: ::renamed::Report<::core::primitive::i64> =
         bound.run(&mut wide::Context::<B,0,0>::new(), ::renamed::Policy::max_attempts(1)?);
@@ -1278,7 +1319,7 @@ fn a_64_bit_integer_uses_one_value_slot_and_one_register_per_cast() {
         let source = format!(
             r#"::renamed::stm_module! {{
     pub mod wide {{
-        pub transaction echo(dst: Var, {args}) -> u64 {{
+        pub transaction echo(dst: Var<u32>, {args}) -> u64 {{
             {changes}
             {nested}
         }}

@@ -5,81 +5,92 @@
 mod transactions;
 use transactions::mixed;
 
+#[cfg(any(
+    feature = "free-list",
+    feature = "worker-free-list",
+    feature = "bitmap",
+    feature = "hierarchical-bitmap",
+    feature = "indexed"
+))]
 #[path = "segmented_api/owner.rs"]
 mod owner;
 
 macro_rules! assert_api {
-    ($feature:literal, $name:ident, $policy:ty, $list:ty) => {
+    ($feature:literal, $name:ident, $policy:ty, $list:ty, $mixed:ident, $layout:ident) => {
         #[cfg(feature=$feature)]
         #[test]
         fn $name() {
             use mixed::selected::{self, Bounds, Call};
-            use stm::{PoolOwner, SegmentedPool};
-            // Type-check one-parameter bind, default Call shape and both
-            // worker constructors. The owner type remains external.
-            fn invoke<O: PoolOwner<Pool = SegmentedPool<3, 17, $policy, mixed::Shape>>>(
-                db: &O,
-                x: mixed::Shape,
-                cx: &mut mixed::Context<O::Backend, 16, 16>,
-                policy: stm::Policy,
-            ) -> Result<stm::SegmentedReport<bool>, stm::Error> {
-                let _: Call<'_, O> = selected::bind::<O>(db, db.tvar(0)?, db.pool(), x)?;
-                let call = selected::bind(db, db.tvar(0)?, db.pool_for_worker(usize::MAX), x)?;
-                Ok(call.run(cx, policy))
-            }
-            type MixedOwner = owner::Owner<SegmentedPool<3, 17, $policy, mixed::Shape>>;
-            let other = MixedOwner::new(1);
-            let invalid = MixedOwner::new(usize::MAX);
+            use owner::{Busy, Owner, Probe};
+            use stm::{SegmentedPool, segmented::Hosted};
+            let make = |probe: Probe| {
+                mixed::Stm::<Busy>::with_layout(Hosted(mixed::$mixed::new([0]), probe)).unwrap()
+            };
+            let other = make(Probe::new(1));
+            let bad = Probe::new(usize::MAX);
+            let invalid = make(bad.clone());
             let x = mixed::Shape {
                 left: 1,
                 right: true,
             };
+            let _: Call<'_, Owner<SegmentedPool<3, 17, $policy, mixed::Shape>>> =
+                selected::bind(&other, other.item().at(0).unwrap(), other.nodes(), x).unwrap();
             assert_eq!(
-                selected::bind(&invalid, other.tvar(0).unwrap(), invalid.pool(), x).err(),
+                selected::bind(&invalid, other.item().at(0).unwrap(), invalid.nodes(), x).err(),
                 Some(stm::Error::ForeignStore)
             );
             assert_eq!(
-                selected::bind(&invalid, invalid.tvar(0).unwrap(), other.pool(), x).err(),
+                selected::bind(&invalid, invalid.item().at(0).unwrap(), other.nodes(), x).err(),
                 Some(stm::Error::ForeignStore)
             );
+            assert_eq!(bad.counts.headers.get(), 0);
             assert_eq!(
-                invoke(
+                selected::bind(
                     &invalid,
-                    x,
-                    &mut mixed::Context::new(),
-                    stm::Policy::max_attempts(1).unwrap()
-                ),
-                Err(stm::Error::OutOfBounds)
-            );
-            use stm_workloads::seglist::{self, Record};
-            type Shape = SegmentedPool<2, 1, $list, seglist::Node>;
-            type Db = owner::Owner<Shape>;
-            // The whole header fits at this base, but the last segment
-            // crosses usize::MAX. Reject before calling begin or owner_id.
-            let invalid = Db::new(usize::MAX - 17);
-            assert_eq!(
-                seglist::sum::bind(&invalid, invalid.pool(), false).err(),
+                    invalid.item().at(0).unwrap(),
+                    invalid.pool_for_worker(usize::MAX),
+                    x
+                )
+                .err(),
                 Some(stm::Error::OutOfBounds)
             );
-            assert_eq!((invalid.attempts.get(), invalid.ids.get()), (0, 0));
-            let db = Db::new(usize::MAX / 2);
+            assert_eq!((bad.counts.attempts.get(), bad.counts.ids.get()), (0, 0));
+            use stm_workloads::seglist::{self, Record};
+            type Shape = SegmentedPool<2, 1, $list, seglist::Node>;
+            type Db = Owner<Shape>;
+            let make = |probe: Probe| {
+                seglist::Stm::<Busy>::with_layout(Hosted(seglist::$layout::new(), probe)).unwrap()
+            };
+            // The header fits, but the last segment crosses usize::MAX.
+            let bad = Probe::new(usize::MAX - 17);
+            let invalid = make(bad.clone());
+            assert_eq!(
+                seglist::sum::bind(&invalid, invalid.nodes(), false).err(),
+                Some(stm::Error::OutOfBounds)
+            );
+            assert_eq!((bad.counts.attempts.get(), bad.counts.ids.get()), (0, 0));
+            let probe = Probe::new(usize::MAX / 2);
+            let db = make(probe.clone());
             let handle = db.pool_for_worker(usize::MAX);
             assert_eq!(size_of_val(&handle), 2 * size_of::<usize>());
             let push = seglist::push::bind(&db, handle, Record { left: 1, right: 1 }).unwrap();
             let sum: seglist::sum::Call<'_, Db, Shape> =
-                seglist::sum::bind::<Db>(&db, db.pool(), false).unwrap();
+                seglist::sum::bind::<Db>(&db, db.nodes(), false).unwrap();
             assert_eq!(
                 size_of_val(&push),
                 3 * size_of::<usize>() + size_of::<Record>()
             );
             assert_eq!(size_of_val(&sum), 4 * size_of::<usize>());
-            assert_eq!(db.ids.get(), 0);
+            assert_eq!(probe.counts.ids.get(), 0);
             let report = push.run(
-                &mut seglist::Context::<owner::Busy, 16, 12>::new(),
+                &mut seglist::Context::<Busy, 16, 12>::new(),
                 stm::Policy::max_attempts(3).unwrap(),
             );
             assert_eq!((report.attempts, report.conflicts), (3, 3));
-            assert_eq!((db.attempts.get(), db.ids.get()), (3, 1));
+            assert_eq!(
+                (probe.counts.attempts.get(), probe.counts.ids.get()),
+                (3, 1)
+            );
             assert_ne!(Bounds::<$policy>::PROGRAM_HASH, 0);
             assert!(Bounds::<$policy>::K > Bounds::<$policy>::READ_BOUND);
             assert!(Bounds::<$policy>::K > Bounds::<$policy>::WRITE_BOUND);
@@ -87,21 +98,46 @@ macro_rules! assert_api {
     };
 }
 
-assert_api!("free-list", free_list, stm::FreeList, stm::FreeList);
+assert_api!(
+    "free-list",
+    free_list,
+    stm::FreeList,
+    stm::FreeList,
+    Mixed,
+    List
+);
 assert_api!(
     "worker-free-list",
     worker_lists,
     stm::WorkerFreeList<4>,
-    stm::WorkerFreeList<2>
+    stm::WorkerFreeList<2>,
+    MixedWorkers,
+    ListWorkers
 );
-assert_api!("bitmap", bitmap, stm::Bitmap, stm::Bitmap);
+assert_api!(
+    "bitmap",
+    bitmap,
+    stm::Bitmap,
+    stm::Bitmap,
+    MixedBitmap,
+    ListBitmap
+);
 assert_api!(
     "hierarchical-bitmap",
     hierarchy,
     stm::HierarchicalBitmap,
-    stm::HierarchicalBitmap
+    stm::HierarchicalBitmap,
+    MixedHierarchy,
+    ListHierarchy
 );
-assert_api!("indexed", indexed, stm::Indexed, stm::Indexed);
+assert_api!(
+    "indexed",
+    indexed,
+    stm::Indexed,
+    stm::Indexed,
+    MixedIndexed,
+    ListIndexed
+);
 
 // Another workspace member can select policies on stm directly. Without an
 // explicit workloads feature, unqualified constants may name any of them.

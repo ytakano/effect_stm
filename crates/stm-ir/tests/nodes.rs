@@ -1,5 +1,5 @@
 use stm_ir::{
-    Argument::{self, Arena, Array, Cell, Pool, Typed, TypedArena, TypedPool},
+    Argument::{self, Arena, Array, Pool, Typed, TypedArena, TypedPool, Var},
     Arm, Definitions, EnumDef, Error, ExpansionLimits,
     Expression::*,
     Instruction::{self, *},
@@ -48,7 +48,7 @@ fn values() -> Values {
 
 fn verify(instructions: Vec<Instruction>) -> Result<VerifiedProgram, VerificationError> {
     Program {
-        arguments: vec![A, Arena(2), Array(2), Cell],
+        arguments: vec![A, Arena(2), Array(2, Type::U32), Var(Type::U32)],
         instructions,
     }
     .verify_values(POLICY, Type::U32, values())
@@ -86,7 +86,7 @@ fn g01_typed_region_shape_and_reservation_checked_without_any_access() {
         assert_eq!((e.pc, e.reason), (None, Error::InvalidArgument));
     }
     for (n, region) in [30, 31, 32].into_iter().flat_map(|n| [(n, A), (n, P)]) {
-        let mut arguments = vec![Cell; n];
+        let mut arguments = vec![Var(Type::U32); n];
         arguments.push(region);
         let p = Program {
             arguments,
@@ -1124,6 +1124,68 @@ fn enum_node_limits_charge_raw_words_and_local_slots_independently() {
             } else {
                 assert_eq!(streamed, Err(Error::TooManyRegisters));
             }
+        }
+    }
+}
+
+#[test]
+fn g01_fixed_elements_cannot_be_projected_or_reinterpreted_as_words() {
+    let verify_fixed = |instructions| {
+        Program {
+            arguments: vec![Var(Type::U64), Array(2, Type::I64), Var(Type::U32)],
+            instructions,
+        }
+        .verify()
+    };
+    for op in [
+        Let(0, Read(0)),
+        Write(0, Constant(0)),
+        Let(0, Resolve(0, Constant(1))),
+        Let(0, SameSlot(0, 2)),
+        Let(0, NodeValue(0, Constant(0), Some(0))),
+        Let(0, Resolve(1, I32(0))),
+    ] {
+        assert!(verify_fixed(vec![op, DONE]).is_err(), "{op:?}");
+    }
+    for op in [
+        Let(2, ReadAt(0)),
+        WriteAt(1, Constant(7)),
+        WriteNode {
+            slot: 0,
+            value: I64(3),
+        },
+        Let(2, SameAt(Location::Slot(0), Location::Slot(1))),
+        Let(2, SameAt(Location::Cell(2), Location::Slot(1))),
+    ] {
+        let err = verify_fixed(vec![
+            Let(0, Resolve(0, Constant(0))),
+            Let(1, Resolve(1, Constant(1))),
+            op,
+            DONE,
+        ])
+        .unwrap_err();
+        assert_eq!(
+            (err.pc, err.reason),
+            (Some(2), Error::TypeMismatch),
+            "{op:?}"
+        );
+    }
+    for ty in [
+        Type::Ref(0),
+        Type::NodeRef(0),
+        Type::EnumPayload,
+        Type::Slot(0),
+        Type::NodeSlot(0, None),
+        Type::Struct(usize::MAX),
+    ] {
+        for argument in [Var(ty), Array(1, ty)] {
+            let err = Program {
+                arguments: vec![argument],
+                instructions: vec![DONE],
+            }
+            .verify()
+            .unwrap_err();
+            assert_eq!((err.pc, err.reason), (None, Error::InvalidArgument));
         }
     }
 }

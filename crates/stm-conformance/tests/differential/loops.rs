@@ -6,12 +6,13 @@ fn g02_g04_sum_search_and_fill() {
     use Fault::*;
     let data = [90, 1, 2, 3, 4, 5, 6, 7, 8, 91];
     let sum = plain!(loops::sum8, 8, 0, data, Ok(36), [Array(1)], |db| [db
-        .array(1)
+        .values()
+        .slice(1)
         .unwrap()]);
     assert_eq!(sum.attempts[0].reads.len(), 8);
     assert_eq!(sum.cells, data);
     plain!(loops::sum8, 7, 0, data, Err(ReadFull), [Array(1)], |db| [
-        db.array(1).unwrap()
+        db.values().slice(1).unwrap()
     ]);
     plain!(
         loops::sum8,
@@ -20,7 +21,7 @@ fn g02_g04_sum_search_and_fill() {
         [1, 2, 3, 4, 5, 6, 7, u32::MAX],
         Err(Arithmetic),
         [Array(0)],
-        |db| [db.array(0).unwrap()]
+        |db| [db.values().slice(0).unwrap()]
     );
     for (key, expected) in [(1, 0), (4, 3), (8, 7), (42, 8)] {
         let found = plain!(
@@ -30,7 +31,7 @@ fn g02_g04_sum_search_and_fill() {
             data,
             Ok(expected),
             [Array(1), Scalar(key)],
-            |db| [db.array(1).unwrap(), key]
+            |db| [db.values().slice(1).unwrap(), key]
         );
         assert_eq!(
             found.attempts[0].reads.len(),
@@ -44,7 +45,7 @@ fn g02_g04_sum_search_and_fill() {
         data,
         Ok(0),
         [Array(1), Scalar(1)],
-        |db| [db.array(1).unwrap(), 1]
+        |db| [db.values().slice(1).unwrap(), 1]
     );
     plain!(
         loops::find8,
@@ -53,7 +54,7 @@ fn g02_g04_sum_search_and_fill() {
         data,
         Err(ReadFull),
         [Array(1), Scalar(8)],
-        |db| [db.array(1).unwrap(), 8]
+        |db| [db.values().slice(1).unwrap(), 8]
     );
 
     let filled = plain!(
@@ -63,7 +64,7 @@ fn g02_g04_sum_search_and_fill() {
         data,
         Ok(8),
         [Array(1), Scalar(8)],
-        |db| [db.array(1).unwrap(), 8]
+        |db| [db.values().slice(1).unwrap(), 8]
     );
     assert_eq!(filled.cells, [90, 8, 9, 10, 11, 12, 13, 14, 15, 91]);
     let full = plain!(
@@ -73,7 +74,7 @@ fn g02_g04_sum_search_and_fill() {
         data,
         Err(WriteFull),
         [Array(1), Scalar(8)],
-        |db| [db.array(1).unwrap(), 8]
+        |db| [db.values().slice(1).unwrap(), 8]
     );
     assert_eq!(full.attempts[0].writes.len(), 4);
     let overflow = plain!(
@@ -83,7 +84,7 @@ fn g02_g04_sum_search_and_fill() {
         data,
         Err(Arithmetic),
         [Array(1), Scalar(u32::MAX - 6)],
-        |db| [db.array(1).unwrap(), u32::MAX - 6]
+        |db| [db.values().slice(1).unwrap(), u32::MAX - 6]
     );
     assert_eq!(overflow.attempts[0].writes.len(), 7);
 }
@@ -114,8 +115,9 @@ fn g03_last_iteration_conflict_discards_the_accumulator() {
             &d,
             &case,
             |policy| {
-                let db = loops::Stm::<Mock, _>::new(initial);
-                let call = loops::sum8::bind(&db, db.array(0).unwrap()).unwrap();
+                let db = loops::Stm::<Mock>::with_layout(loops::Layout::fixed::<u32, _>(initial))
+                    .unwrap();
+                let call = loops::sum8::bind(&db, db.values().slice(0).unwrap()).unwrap();
                 (
                     call.run(&mut loops::Context::<_, 8, 0>::new(), policy),
                     db.into_values(),
@@ -172,7 +174,7 @@ fn g02_g04_early_exit_commits_only_a_returned_prefix() {
             [41, 42, 43],
             expected,
             [Array(0), Scalar(mode)],
-            |db| [db.array(0).unwrap(), mode]
+            |db| [db.values().slice(0).unwrap(), mode]
         );
         assert_eq!(trace.cells, cells);
         assert_eq!(
@@ -187,7 +189,7 @@ fn g02_g04_early_exit_commits_only_a_returned_prefix() {
         [41, 42, 43],
         Ok(1),
         [Array(0), Scalar(0)],
-        |db| [db.array(0).unwrap(), 0]
+        |db| [db.values().slice(0).unwrap(), 0]
     );
     plain!(
         loops::stop,
@@ -196,6 +198,6 @@ fn g02_g04_early_exit_commits_only_a_returned_prefix() {
         [41, 42, 43],
         Err(Fault::WriteFull),
         [Array(0), Scalar(3)],
-        |db| [db.array(0).unwrap(), 3]
+        |db| [db.values().slice(0).unwrap(), 3]
     );
 }

@@ -10,17 +10,19 @@ mod pool;
 pub mod segmented;
 #[doc(hidden)]
 pub use pool::PoolKind;
-pub use pool::{
-    Bitmap, FreeList, HierarchicalBitmap, Pool, PoolPolicy, Reservation, TypedArena, TypedPool,
-    WorkerFreeList,
-};
+pub use pool::{Bitmap, FreeList, HierarchicalBitmap, PoolPolicy, WorkerFreeList};
 pub use segmented::{
     Indexed, PoolOwner, SegmentedError, SegmentedPolicy, SegmentedPool, SegmentedReport,
 };
 
-pub use stm_spi::{
-    self as spi, Attempt, Backend, ConflictReason, Counters, Fault, Rebase, RebaseError,
-};
+pub use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Rebase, RebaseError};
+
+/// Low-level contracts for backends and generated code. These physical
+/// reservation types never grant access to a generated application's store.
+pub mod spi {
+    pub use crate::pool::{Pool, Reservation, TypedArena, TypedPool};
+    pub use stm_spi::*;
+}
 
 #[cfg(feature = "macros")]
 #[doc(hidden)]
@@ -29,7 +31,8 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Compile a module of bounded transactions and its typed store API.
 ///
 /// A `pub mod` contains one or more `pub transaction` definitions taking
-/// `Var`, `Array<L>`, `Arena<L>` and `Pool<L>` handles. Inputs and
+/// `Var<T>`, `Array<L, T>`, `Arena<L, T>`, `Pool<L, T>` and
+/// `SegmentedPool<S, L, T>` handles. Every element type is required. Inputs and
 /// results can be `u32`, `i32`, `u64`, `i64`, `bool` or module-local structs such as
 /// `pub struct Update { next: u32, enabled: bool }`. The macro generates a
 /// public Copy type for these value records. Construct it by naming every
@@ -60,10 +63,18 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Out-of-range conversions, arithmetic overflow, division or remainder by
 /// zero, signed minimum divided by or reduced modulo -1, and shifts by the
 /// operand width or more return [`Error::Arithmetic`]. Only executed
-/// operations can fail. Variables and arrays still contain `u32` cells.
+/// operations can fail.
 ///
-/// Create an array handle with `db.array::<L>(base)`. The nonempty range
-/// must fit in the store. In `read(a[i])`, `write(a[i], x)` or `same_slot`,
+/// Construct a store via `Stm::<B>::with_layout`. For a single region of
+/// `u32` values use `Layout::fixed([1, 2])` and `db.values()`. For named
+/// regions declare e.g. `pub layout Accounts { rows: Fixed<2, Account> }`
+/// and pass `Accounts { rows: [first, second] }`. Fixed elements may be
+/// integers, booleans, records or enums without references. Use
+/// `db.rows().at(i)?`, `db.rows().array()` and `db.rows().slice::<L>(start)?`
+/// for an element, the whole region and a nonempty subarray. These logical
+/// indices never grant access to individual words of multiword values.
+/// The consuming `into_values` returns the typed values without pool metadata.
+/// In `read(a[i])`, `write(a[i], x)` or `same_slot`,
 /// the index is checked against the array length on each attempt. A write
 /// resolves its destination before evaluating the value. Overlapping handles
 /// use the same log entry for the same absolute slot.
@@ -74,21 +85,21 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// iterations. Assign it once at the end of the body. After the loop it
 /// becomes immutable. Nested loops, including those in helpers, are rejected.
 ///
-/// An arena created by `db.arena::<L>(base)` has a root followed by
-/// `L` scalar nodes. Use `a.root` and `a[p]` as locations. References
+/// An `Arena<L, u32>` region has a root and `L` scalar nodes.
+/// Use `a.root` and `a[p]` as locations. References
 /// from `node(a, i)` (zero-based), `null(a)` and reads of the root or
 /// reference fields are local to the attempt and the arena argument.
-/// Compare them with `is_null(p)` or `same_ref(p, q)`. The stored encoding
-/// is zero for null and one plus the index otherwise. Invalid codes, invalid
-/// indices and null dereferences give [`Error::OutOfBounds`]. Detaching a
-/// node leaves it allocated. Keep aliases consistent with the layout, since
-/// ordinary handles may also write scalar arena cells.
+/// Compare them with `is_null(p)` or `same_ref(p, q)`. Invalid indices
+/// and null dereferences give [`Error::OutOfBounds`]. Detaching a node
+/// leaves it allocated.
 ///
 /// To store records, declare a module-local type such as
 /// `pub struct Node { item: Reading, next: Ref<Node> }` and use
-/// `Arena<L, Node>` in the DSL. Create the store with
-/// `Stm::<B, N>::with_typed_arena::<L, Node>(base)` and obtain the
-/// handle with `db.typed_arena()`. The root is followed by L zeroed nodes.
+/// `nodes: Arena<L, Node>` in a named layout. Supply
+/// `ArenaInit { root: Some(0), nodes: [first, second] }` for two nodes.
+/// A record with references has a generated `NodeInit` initializer.
+/// Roots and links are checked zero-based indices of type `Option<u32>`.
+/// Obtain the handle with `db.nodes()`.
 /// Each node stores its fields in declaration order. Use `read(a[p])` for
 /// a whole node or select a field such as `a[p].item.id` or `a[p].next`.
 /// Both forms work as write destinations. A whole write resolves the
@@ -103,8 +114,9 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// Reference fields belong to the same region as their containing node.
 /// References cannot cross the transaction boundary.
 ///
-/// Use `Stm::<B, N>::with_pool::<L, FreeList>(base)` to reserve a
-/// fixed pool, then obtain a handle with `db.pool_for_worker(worker_id)`.
+/// Declare e.g. `pub layout List { nodes: Pool<4, Node, FreeList> }`.
+/// Initialize this pool-only store with `List::empty()`. Obtain a handle
+/// with `db.nodes()` or `db.pool_for_worker(worker_id)`.
 /// The pool has both `root` and `tail`. Use `alloc(p)` to obtain a fresh,
 /// zeroed node, and `free(p, q)` after unlinking it. Allocation in a full
 /// pool gives [`Error::WouldBlock`]. An invalid or stale reference gives
@@ -114,8 +126,7 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// refer to that reservation. The DSL still distinguishes their references.
 ///
 /// Use `Pool<L, Node>` for a module-local node record.
-/// Construct the store with `Stm::<B, N>::with_typed_pool::<L, Node, M>(base)`
-/// and call `db.pool_for_worker(worker_id)` as for a scalar pool. A typed
+/// The transaction argument omits the layout's management policy. A typed
 /// reservation takes one handle argument. Records and fields support the
 /// same operations as in a typed arena. Allocation clears every payload
 /// cell, including the last one used by list policies while the node is
@@ -139,9 +150,11 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// set. Enable every policy you use explicitly and prefer `Bounds::<M>`
 /// even when building with only one policy.
 ///
-/// For a [`SegmentedPool`] use `SegmentedPool<S,L>` or
-/// `SegmentedPool<S,L,Node>` with a [`PoolOwner`] of the matching shape.
-/// Bind `db.pool()` or `db.pool_for_worker(worker_id)` before calling `run`.
+/// For a [`SegmentedPool`] declare `nodes: SegmentedPool<S, L, Node, FreeList>`
+/// in a layout and `SegmentedPool<S, L, Node>` in the transaction.
+/// Pass `stm_host::segmented(layout)` to `with_layout`. Bind `db.nodes()`
+/// or `db.pool_for_worker(worker_id)` before calling `run`. Only
+/// `stm_host::run_with_growth` can request automatic additions.
 /// The returned [`SegmentedReport`] distinguishes an initial free-count
 /// shortage from an explicit retry. Unqualified bounds use FreeList if
 /// selected, otherwise the first selected segmented policy.
@@ -176,7 +189,7 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 ///
 /// stm_module! {
 ///     pub mod counter {
-///         pub transaction increment(cell: Var) -> u32 {
+///         pub transaction increment(cell: Var<u32>) -> u32 {
 ///             let next = read(cell) + 1;
 ///             write(cell, next);
 ///             next
@@ -185,9 +198,9 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// }
 ///
 /// fn example<B: Backend>() -> Result<(), Error> {
-///     let db = counter::Stm::<B, 1>::new([41]);
+///     let db = counter::Stm::<B>::with_layout(counter::Layout::fixed([41]))?;
 ///     let mut cx = counter::Context::<B, 1, 1>::new();
-///     let call = counter::increment::bind(&db, db.tvar(0)?)?;
+///     let call = counter::increment::bind(&db, db.values().at(0)?)?;
 ///     let report = call.run(&mut cx, Policy::max_attempts(3)?);
 ///     assert_eq!(report.result?, 42);
 ///     assert_eq!(db.into_values(), [42]);

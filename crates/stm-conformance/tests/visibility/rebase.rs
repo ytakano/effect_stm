@@ -62,19 +62,20 @@ fn rebase_requires_exclusive_ownership_and_an_opted_in_backend() {
     let source = r#"
 #[path = "../probe.rs"]
 mod probe;
-use renamed::{Attempt, Backend, FreeList, Policy, Rebase};
+use renamed::{Attempt, Backend, Policy, Rebase};
 use stm_backends::GlobalLock;
 use stm_backends::Tl2;
 renamed::stm_module! {
     pub mod m {
         pub struct Rebase { n: u32 }
         pub struct RebaseError { n: u32 }
-        pub transaction rebase(x: Var) -> u32 {
+        pub layout One { nodes: Pool<1,u32,FreeList> }
+        pub transaction rebase(x: Var<u32>) -> u32 {
             let next = read(x) + 1;
             write(x, next);
             next
         }
-        pub transaction insert(p: Pool<1>) -> u32 {
+        pub transaction insert(p: Pool<1,u32>) -> u32 {
             let q = alloc(p);
             write(p.root,q);
             1
@@ -97,24 +98,24 @@ fn main() {
         ),
         (
             "var",
-            "let mut db = m::Stm::<Tl2,1>::new([1]);
-             let var = db.tvar(0).unwrap();",
+            "let mut db = m::Stm::<Tl2>::with_layout(m::Layout::fixed::<::core::primitive::u32,1>([1])).unwrap();
+             let var = db.values().at(0).unwrap();",
             "let _ = m::rebase::bind(&db, var).unwrap();",
             "db.rebase().unwrap();",
             "`db`",
         ),
         (
             "pool",
-            "let mut db = m::Stm::<Tl2,16>::with_pool::<1,FreeList>(0).unwrap();
-             let p = db.pool_for_worker(0).unwrap();",
+            "let mut db = m::Stm::<Tl2>::with_layout(m::One::empty()).unwrap();
+             let p = db.nodes();",
             "let _ = m::insert::bind(&db, p).unwrap();",
             "db.rebase().unwrap();",
             "`db`",
         ),
         (
             "call",
-            "let mut db = m::Stm::<Tl2,1>::new([1]);
-             let call = m::rebase::bind(&db, db.tvar(0).unwrap()).unwrap();",
+            "let mut db = m::Stm::<Tl2>::with_layout(m::Layout::fixed::<::core::primitive::u32,1>([1])).unwrap();
+             let call = m::rebase::bind(&db, db.values().at(0).unwrap()).unwrap();",
             "let _ = call.run(&mut m::Context::<Tl2,1,1>::new(), Policy::max_attempts(1).unwrap());",
             "let _: Result<(), renamed::RebaseError> = db.rebase();",
             "`db`",
@@ -131,8 +132,8 @@ fn main() {
     }
     for (case, backend) in [("global", "GlobalLock"), ("external", "probe::Probe<0>")] {
         let body = format!(
-            "let mut db = m::Stm::<{backend},1>::new([1]);
-             let call = m::rebase::bind(&db, db.tvar(0).unwrap()).unwrap();
+            "let mut db = m::Stm::<{backend}>::with_layout(m::Layout::fixed::<::core::primitive::u32,1>([1])).unwrap();
+             let call = m::rebase::bind(&db, db.values().at(0).unwrap()).unwrap();
              let mut cx = m::Context::<{backend},1,1>::new();
              let result = call.run(&mut cx, Policy::max_attempts(1).unwrap()).result;
              assert_eq!(result, Ok(2));"
@@ -148,31 +149,32 @@ fn main() {
 
 #[test]
 fn segmented_rebase_requires_the_entire_owner_and_return_of_growth_rights() {
-    let package = Package::new();
+    let package = Package::with_host();
     let path = package.0.join("Cargo.toml");
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let backends = crates.join("stm-backends");
-    let host = crates.join("stm-host");
     let mut manifest = fs::read_to_string(&path).unwrap();
     manifest.push_str(&format!(
-        "stm-backends = {{ path = {backends:?}, features = [\"tl2-bounded\", \"norec-bounded\", \"global-try\"{VERSION_FEATURE}] }}\nstm-host = {{ path = {host:?} }}\n"
+        "stm-backends = {{ path = {backends:?}, features = [\"tl2-bounded\", \"norec-bounded\", \"global-try\"{VERSION_FEATURE}] }}\n"
     ));
     fs::write(&path, manifest).unwrap();
     let source = r#"
-use renamed::{Attempt, Backend, PoolOwner, Policy, SegmentedError, spi::SegmentedStore};
+use renamed::{Attempt, Backend, Policy, SegmentedError, spi::SegmentedStore};
 use stm_backends::{GlobalLock, Tl2};
 use stm_backends::Norec;
-use stm_host::{Manager, PoolStore, Resumed};
+use stm_host::{Manager, Resumed};
 renamed::stm_module! {
     pub mod m {
-        pub transaction push(p: SegmentedPool<2,1>) -> u32 {
+        pub layout Data { nodes: SegmentedPool<2,1,u32,FreeList> }
+        pub transaction push(p: SegmentedPool<2,1,u32>) -> u32 {
             let x = alloc(p);
             write(p.root, x);
             1
         }
     }
 }
-fn exercise(mut db: PoolStore<Norec,14,2,1>, shortage: SegmentedError) {
+fn exercise(shortage: SegmentedError) {
+    let mut db = m::Stm::<Norec>::with_layout(stm_host::segmented(m::Data::new())).unwrap();
     let policy = Policy::max_attempts(1).unwrap();
     let mut manager = Manager::<Norec>::new(policy).unwrap();
     BODY
@@ -180,34 +182,42 @@ fn exercise(mut db: PoolStore<Norec,14,2,1>, shortage: SegmentedError) {
 fn main() {}
 "#;
     for (case, acquire, finish) in [
+        // A separate SPI owner checks the lifetime of the underlying guard.
+        // Application stores only expose the management borrow below.
         (
             "guard",
-            "let mut cx = Norec::scratch::<1,1>(); let tx = db.begin(&mut cx).unwrap();",
+            "let mut db = stm_host::spi::PoolStore::<Norec,14,2,1>::try_new([0;14],0,4096).unwrap();
+             let mut cx = Norec::scratch::<1,1>(); let tx = db.begin(&mut cx).unwrap();",
             "tx.abort();",
         ),
         (
+            "management",
+            "let management = db.management();",
+            "management.storage_info().unwrap();",
+        ),
+        (
             "handle",
-            "let pool = db.pool();",
+            "let pool = db.nodes();",
             "let _ = m::push::bind(&db, pool);",
         ),
         (
             "bound",
-            "let call = m::push::bind(&db, db.pool()).unwrap();",
+            "let call = m::push::bind(&db, db.nodes()).unwrap();",
             "let _ = call.run(&mut m::Context::<Norec,8,8>::new(), policy);",
         ),
         (
             "reservation",
-            "let right = db.reserve(shortage, &mut manager).result.unwrap().unwrap();",
+            "let right = db.management().reserve(shortage, &mut manager).result.unwrap().unwrap();",
             "right.park().unwrap();",
         ),
         (
             "prepared",
-            "let right = db.reserve(shortage, &mut manager).result.unwrap().unwrap().prepare(&mut manager).unwrap();",
+            "let right = db.management().reserve(shortage, &mut manager).result.unwrap().unwrap().prepare(&mut manager).unwrap();",
             "right.park().unwrap();",
         ),
         (
             "cancellation",
-            "let right = db.reserve(shortage, &mut manager).result.unwrap().unwrap().cancel(&mut manager).result.unwrap_err().pending;",
+            "let right = db.management().reserve(shortage, &mut manager).result.unwrap().unwrap().cancel(&mut manager).result.unwrap_err().pending;",
             "assert!(right.park().is_ok());",
         ),
     ] {
@@ -223,26 +233,32 @@ fn main() {}
     }
     for (case, body, error, name) in [
         (
-            "private_prefix",
-            "let _ = &mut db.store;",
+            "reservation_owner",
+            "let right = db.management().reserve(shortage, &mut manager).result.unwrap().unwrap(); let _ = right.db;",
             "E0616",
-            "`store`",
+            "`db`",
+        ),
+        (
+            "private_prefix",
+            "let _ = &mut db.owner;",
+            "E0616",
+            "`owner`",
         ),
         (
             "owner_only",
-            "let mut raw = stm_host::Store::<Tl2,1,1>::try_new([0],1,&[]).unwrap(); raw.rebase().unwrap();",
+            "let mut raw = stm_host::spi::Store::<Tl2,1,1>::try_new([0],1,&[]).unwrap(); raw.rebase().unwrap();",
             "E0599",
             "`rebase`",
         ),
         (
             "unsupported",
-            "let mut global = PoolStore::<GlobalLock,14,2,1>::try_new([0;14],1,4096).unwrap(); global.rebase().unwrap();",
+            "let mut global = m::Stm::<GlobalLock>::with_layout(stm_host::segmented(m::Data::new())).unwrap(); global.rebase().unwrap();",
             "E0599",
             "`rebase`",
         ),
         (
             "twice",
-            "let right = db.reserve(shortage, &mut manager).result.unwrap().unwrap(); right.park().unwrap(); right.park().unwrap();",
+            "let right = db.management().reserve(shortage, &mut manager).result.unwrap().unwrap(); right.park().unwrap(); right.park().unwrap();",
             "E0382",
             "`right`",
         ),

@@ -1,4 +1,4 @@
-stm::stm_module! {
+stm_fixtures::stm_module! {
     pub mod typed_words {
         pub struct Reading { id: u32, value: u32 }
 

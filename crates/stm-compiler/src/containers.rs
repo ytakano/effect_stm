@@ -38,7 +38,7 @@ pub struct Transaction {
 
 // Scan only top-level items, ignoring transactions and type bodies. This
 // also preserves the old grammar for a transaction named 'store'.
-pub(super) fn has_store(input: &TokenStream) -> bool {
+pub fn has_store(input: &TokenStream) -> bool {
     let Some(TokenTree::Group(group)) = input.clone().into_iter().last() else {
         return false;
     };
@@ -118,11 +118,31 @@ fn parse_store(input: ParseStream, defs: Definitions) -> Result<(Store, HashMap<
         fields.parse::<Token![:]>()?;
         let id = name(&fields)?;
         if id == "Var" {
+            if !fields.peek(Token![<]) {
+                return Err(Error::new(
+                    id.span(),
+                    "a container variable requires an explicit type, use Var<u32>",
+                ));
+            }
+            fields.parse::<Token![<]>()?;
+            if name(&fields)? != "u32" {
+                return Err(Error::new(id.span(), "expected Var<u32>"));
+            }
+            fields.parse::<Token![>]>()?;
             kinds.push(Kind::Var);
         } else {
             fields.parse::<Token![<]>()?;
             if id == "Pool" {
                 let n = number(&fields)?;
+                if !fields.peek(Token![,]) || {
+                    fields.parse::<Token![,]>()?;
+                    name(&fields)? != "ContainerNode"
+                } {
+                    return Err(Error::new(
+                        id.span(),
+                        "a shared container pool requires Pool<N, ContainerNode>",
+                    ));
+                }
                 if pool.replace(n).is_some() || n == 0 {
                     return Err(Error::new(id.span(), "expected one non-empty pool"));
                 }
@@ -176,7 +196,7 @@ fn parse_module(input: ParseStream) -> Result<Module> {
             || s.starts_with("__")
             || matches!(
                 s.as_str(),
-                "Database" | "FixedStr" | "SymbolId" | "LAYOUT" | "TOTAL" | "store"
+                "ContainerNode" | "FixedStr" | "SymbolId" | "LAYOUT" | "TOTAL" | "store"
             )
             || !names.insert(id.clone())
         {
@@ -295,7 +315,7 @@ impl<'a> Builder<'a> {
         // Store::new checked the entire physical layout. Repeated visits
         // consume ticks but can never require more distinct slots than this.
         let (prefix, capacity, width) = store.layout();
-        let words = prefix + 14 + capacity * (width + 3);
+        let words = prefix + stm_ir::SEGMENTED_HEADER_WORDS + capacity * (width + 3);
         bounds.reads = bounds.reads.min(words);
         bounds.writes = bounds.writes.min(words);
         bounds.temp_words = bounds

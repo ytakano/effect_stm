@@ -9,7 +9,11 @@ use stm::{
     containers::{Codec, Context, Failure, FixedStr, Report, SymbolId, Symbols},
 };
 use stm_reference::containers::{Model, Value};
-use stm_workloads::dictionary::{self as d, Entry, Status};
+mod fixture {
+    use stm_fixtures as stm;
+    include!("../../stm-workloads/src/dictionary.rs");
+}
+use fixture::dictionary::{self as d, Entry, Status};
 
 type Image = [u32; d::TOTAL];
 type Cx = Context<Injected, 128, 128>;

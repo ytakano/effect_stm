@@ -5,7 +5,7 @@ stm::stm_module! {
         pub store {
             items: TreeMap<FixedStr<12>, Entry, 4, 4>,
             codes: TreeMap<SymbolId, Status, 4, 4>,
-            queue: RingDeque<Entry, 2>, pool: Pool<16>
+            queue: RingDeque<Entry, 2>, pool: Pool<16, ContainerNode>
         }
         pub transaction save(key: FixedStr<12>, item: Entry) -> bool { items.insert(key, item) }
         pub transaction first() -> FixedStr<12> { items.at(0, 16) }

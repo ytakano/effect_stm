@@ -1,17 +1,22 @@
 //! Run the same physical-store tests and compare logical outcomes across
 //! every specialization. Use --show-output to retain a row per combination.
 #![forbid(unsafe_code)]
+// Private copies for physical-image and fault-injection checks.
+mod images {
+    use stm_fixtures as stm;
+    include!("../../stm-workloads/src/pools.rs");
+}
 
 #[path = "sequential/inspect.rs"]
 mod inspect;
 #[path = "oracle/pool.rs"]
 pub mod pool_oracle;
 
+use crate::images::pools;
 use inspect::Inspect;
 use pool_oracle::{Request::*, Scheme, Stack, Strategy, for_managers};
 use stm::{Backend, Error, Policy, Report};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::pools;
 
 const ONE: &[(usize, pool_oracle::Request)] = &[
     (0, Take),
@@ -139,14 +144,14 @@ fn suite<B: Backend>() -> Vec<Record> {
     let mut records = Vec::new();
     let policy = Policy::max_attempts(3).unwrap();
     for_managers!(1, |M| {
-        let db = pools::Stm::<Inspect<B>, 8>::with_typed_pool::<1, pools::Node, M>(1).unwrap();
+        let db = pools::Image::<Inspect<B>, 8>::pool::<1, pools::Node, M>(1).unwrap();
         let mut cx = pools::Context::<_, 6, 6>::new();
         records.push(run::<B, 1, 8>(
             M::SCHEME,
             ONE,
             bounds!(M, put, take, peek, cycle),
             |worker, request| {
-                let p = db.pool_for_worker(worker).unwrap();
+                let p = db.pool_for_worker(worker);
                 match request {
                     Put(x) => pools::put::bind(&db, p, x).unwrap().run(&mut cx, policy),
                     Take => pools::take::bind(&db, p).unwrap().run(&mut cx, policy),
@@ -155,17 +160,17 @@ fn suite<B: Backend>() -> Vec<Record> {
                 }
             },
         ));
-        assert_eq!(Inspect::<B>::snapshot(), db.into_values());
+        assert_eq!(Inspect::<B>::snapshot(), db.image());
     });
     for_managers!(4, |M| {
-        let db = pools::Stm::<Inspect<B>, 20>::with_typed_pool::<4, pools::Node, M>(1).unwrap();
+        let db = pools::Image::<Inspect<B>, 20>::pool::<4, pools::Node, M>(1).unwrap();
         let mut cx = pools::Context::<_, 18, 18>::new();
         records.push(run::<B, 4, 20>(
             M::SCHEME,
             FOUR,
             bounds!(M, put4, take4),
             |worker, request| {
-                let p = db.pool_for_worker(worker).unwrap();
+                let p = db.pool_for_worker(worker);
                 match request {
                     Put(x) => pools::put4::bind(&db, p, x).unwrap().run(&mut cx, policy),
                     Take => pools::take4::bind(&db, p).unwrap().run(&mut cx, policy),
@@ -173,7 +178,7 @@ fn suite<B: Backend>() -> Vec<Record> {
                 }
             },
         ));
-        assert_eq!(Inspect::<B>::snapshot(), db.into_values());
+        assert_eq!(Inspect::<B>::snapshot(), db.image());
     });
     records
 }

@@ -90,9 +90,11 @@ fn generator_revision_includes_nested_pool_codegen() {
         "../stm-compiler/src/containers/emit.rs",
         "../stm-compiler/src/containers.rs",
         "../stm-compiler/src/enums.rs",
+        "../stm-compiler/src/generate/layout.rs",
         "../stm-compiler/src/generate/pool.rs",
         "../stm-compiler/src/generate/segmented.rs",
         "../stm-compiler/src/generate.rs",
+        "../stm-compiler/src/layout.rs",
         "../stm-compiler/src/lib.rs",
         "../stm-macros/src/lib.rs",
     ] {

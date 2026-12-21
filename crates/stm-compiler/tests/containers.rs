@@ -8,7 +8,7 @@ fn source(fields: &str, body: &str) -> proc_macro2::TokenStream {
 #[test]
 fn contiguous_store_and_ordered_effects() {
     let module=compile(source(
-        "q:RingQueue<u32,4>, t:TreeMap<u32,u64,4,5>, counter:Var, l:List<u64>, pool:Pool<16>",
+        "q:RingQueue<u32,4>, t:TreeMap<u32,u64,4,5>, counter:Var<u32>, l:List<u64>, pool:Pool<16, ContainerNode>",
         "let k=q.pop_front(); t.insert(k,4u64); write(counter,read(counter)+n); if p { abort(7); } k"
     )).unwrap();
     assert_eq!(module.store.layout(), (13, 16, 14));
@@ -44,23 +44,27 @@ fn contiguous_store_and_ordered_effects() {
 #[test]
 fn layouts_and_operands_are_checked_before_emission() {
     for fields in [
+        "q:Var",
+        "q:Var<bool>",
+        "q:List<u32>,pool:Pool<4>",
+        "q:List<u32>,pool:Pool<4, u32>",
         "q:RingQueue<u32,0>",
         "q:RingQueue<u64,4294967295>",
         "q:RingQueue<FixedStr<125>,1>",
         "q:RingQueue<FixedStr<0>,1>",
         "q:RingQueue<usize,1>",
         "q:List<u32>",
-        "q:Var,q:Var",
-        "q:Var,pool:Pool<0>",
-        "q:Var,pool:Pool<4294967295>",
-        "q:Var,pool:Pool<4>,heap:Pool<4>",
-        "q:VecDeque<u32,0>,pool:Pool<4>",
-        "q:TreeSet<u32,2,3>,pool:Pool<4>",
-        "q:TreeMap<u32,u32,4,33>,pool:Pool<4>",
+        "q:Var<u32>,q:Var<u32>",
+        "q:Var<u32>,pool:Pool<0, ContainerNode>",
+        "q:Var<u32>,pool:Pool<4294967295, ContainerNode>",
+        "q:Var<u32>,pool:Pool<4, ContainerNode>,heap:Pool<4, ContainerNode>",
+        "q:VecDeque<u32,0>,pool:Pool<4, ContainerNode>",
+        "q:TreeSet<u32,2,3>,pool:Pool<4, ContainerNode>",
+        "q:TreeMap<u32,u32,4,33>,pool:Pool<4, ContainerNode>",
     ] {
         assert!(generated_source(source(fields, "n")).is_err(), "{fields}");
     }
-    let fields = "q:RingQueue<u32,3>, l:List<u32>, d:RingDeque<i32,2>, t:TreeSet<u32,4,3>, c:Var,pool:Pool<8>";
+    let fields = "q:RingQueue<u32,3>, l:List<u32>, d:RingDeque<i32,2>, t:TreeSet<u32,4,3>, c:Var<u32>,pool:Pool<8, ContainerNode>";
     for body in [
         "q.push_front(n); n",
         "q.pop_back()",
@@ -118,7 +122,7 @@ fn normalized_program_identity_and_read_only_cost() {
 #[test]
 fn both_budget_paths_only_use_checked_names() {
     let tokens = source(
-        "q:RingQueue<u32,3>,c:Var",
+        "q:RingQueue<u32,3>,c:Var<u32>",
         "let chosen = q.pop_front(); check(chosen!=0); if !p { retry(); } write(c,chosen*n+1); return read(c);",
     );
     let rust = generated_source(tokens).unwrap().to_string();
@@ -139,7 +143,7 @@ fn input_types_are_nominal_and_only_checked_projections_escape() {
             pub struct Row {{ n:i64, ok:bool }}
             pub struct Other {{ n:i64, ok:bool }}
             pub enum Event {{ New, Changed {{ id:u32 }} }}
-            pub store {{ t:TreeMap<FixedStr<124>,Row,16,32>,s:TreeMap<SymbolId,Event,4,4>,pool:Pool<2> }}
+            pub store {{ t:TreeMap<FixedStr<124>,Row,16,32>,s:TreeMap<SymbolId,Event,4,4>,pool:Pool<2, ContainerNode> }}
             pub transaction put(key:FixedStr<124>, id:SymbolId, v:Row, x:Other, e:Event)->i64 {{ {body} }}
         }}").parse().unwrap()
     };
@@ -157,7 +161,7 @@ fn input_types_are_nominal_and_only_checked_projections_escape() {
 
 #[test]
 fn hostile_nesting_and_accumulated_cost_are_bounded() {
-    let fields = "l:List<u32>,pool:Pool<2>";
+    let fields = "l:List<u32>,pool:Pool<2, ContainerNode>";
     assert!(
         compile(source(
             fields,
@@ -213,7 +217,7 @@ fn inputs_and_registers_have_independent_component_limits() {
 
 #[test]
 fn typed_scan_operands_are_not_parsed_as_limits() {
-    let fields = "l:List<u64>,t:TreeMap<i64,u32,4,6>,pool:Pool<16>";
+    let fields = "l:List<u64>,t:TreeMap<i64,u32,4,6>,pool:Pool<16, ContainerNode>";
     let m = compile(source(
         fields,
         "check(l.contains(0u64,4)); t.range(-1i64,5i64,8)",
@@ -236,7 +240,7 @@ fn match_source(body: &str) -> proc_macro2::TokenStream {
         "pub mod jobs {{
             pub enum Job {{ Idle, Ready {{ key: u32, valid: bool }} }}
             pub enum Other {{ Idle }}
-            pub store {{ last: Var }}
+            pub store {{ last: Var<u32> }}
             pub transaction choose(job: Job, fallback: u32) -> u32 {{ {body} }}
         }}"
     )

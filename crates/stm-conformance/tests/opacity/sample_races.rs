@@ -4,12 +4,12 @@
 use super::*;
 #[cfg(feature = "model")]
 use crate::fixture;
-use crate::pool_oracle::{Scheme, Strategy, for_managers};
-use crate::sample_oracle::{Pair, Record, Request, Slot, Stack, sample_words};
-use stm_workloads::samples::{
-    Context, Packet, PacketNode, Sample, SampleNode, Stm, assign, fetch, inspect, publish,
+use crate::images::samples::{
+    Context, Image, Packet, PacketNode, Sample, SampleNode, assign, fetch, inspect, publish,
     push_packet, recycle, revise_packet, start, take_packet,
 };
+use crate::pool_oracle::{Scheme, Strategy, for_managers};
+use crate::sample_oracle::{Pair, Record, Request, Slot, Stack, sample_words};
 #[cfg(not(feature = "model"))]
 #[path = "../support/fixture.rs"]
 mod fixture;
@@ -149,8 +149,8 @@ impl Race<9> for Samples {
         let seed = Policy::max_attempts(1).unwrap();
         let split = matches!(action, Fields | Renew | WriteAbort);
         let Some(scheme) = manager else {
-            let db = Stm::<B, 9>::with_typed_arena::<2, Sample>(0).unwrap();
-            let a = || db.typed_arena().unwrap();
+            let db = Image::<B, 9>::blank::<2, Sample>(0).unwrap();
+            let a = || db.nodes();
             let put = |x, stop| assign::bind(&db, a(), 0, sample(x), split, stop).unwrap();
             assert_eq!(
                 put(OLD, false)
@@ -167,12 +167,12 @@ impl Race<9> for Samples {
                 };
                 encode(result, VALUES.map(sample))
             });
-            return (reports, db.into_values());
+            return (reports, db.image());
         };
         for_managers!(1, |M| {
             if scheme == M::SCHEME {
-                let db = Stm::<B, 9>::with_typed_pool::<1, SampleNode, M>(0).unwrap();
-                let pool = |id| db.pool_for_worker(id).unwrap();
+                let db = Image::<B, 9>::pool::<1, SampleNode, M>(0).unwrap();
+                let pool = |id| db.pool_for_worker(id);
                 let add = |x| start::bind(&db, pool(0), sample(x)).unwrap();
                 if action != Empty {
                     assert_eq!(
@@ -201,7 +201,7 @@ impl Race<9> for Samples {
                     };
                     encode(result, VALUES.map(sample))
                 });
-                return (reports, db.into_values());
+                return (reports, db.image());
             }
         });
         unreachable!("unknown manager")
@@ -292,15 +292,13 @@ impl Race<19> for Revise {
         self,
         drive: impl FnOnce(Calls<'_, B, 19>) -> Reports,
     ) -> (Reports, [u32; 19]) {
-        let db = Stm::<B, 19>::with_typed_arena::<2, PacketNode>(0).unwrap();
+        let db = Image::<B, 19>::blank::<2, PacketNode>(0).unwrap();
         let reports = drive(&|id, cx, p| {
             let values = records().map(packet);
-            let call =
-                revise_packet::bind(&db, db.typed_arena().unwrap(), 0, values[id + 1], id == 1)
-                    .unwrap();
+            let call = revise_packet::bind(&db, db.nodes(), 0, values[id + 1], id == 1).unwrap();
             encode(call.run(cx, p), values)
         });
-        (reports, db.into_values())
+        (reports, db.image())
     }
 
     fn simulate(
@@ -332,9 +330,9 @@ impl Race<24> for PushTake {
     ) -> (Reports, [u32; 24]) {
         for_managers!(2, |M| {
             if M::SCHEME == self.0 {
-                let db = Stm::<B, 24>::with_typed_pool::<2, PacketNode, M>(0).unwrap();
+                let db = Image::<B, 24>::pool::<2, PacketNode, M>(0).unwrap();
                 let values = records().map(packet);
-                let push = |x| push_packet::bind(&db, db.pool_for_worker(0).unwrap(), x).unwrap();
+                let push = |x| push_packet::bind(&db, db.pool_for_worker(0), x).unwrap();
                 let seed = Policy::max_attempts(1).unwrap();
                 assert_eq!(
                     push(values[1])
@@ -346,13 +344,13 @@ impl Race<24> for PushTake {
                     let result = if id == 0 {
                         push(values[2]).run(cx, p)
                     } else {
-                        take_packet::bind(&db, db.pool_for_worker(id).unwrap())
+                        take_packet::bind(&db, db.pool_for_worker(id))
                             .unwrap()
                             .run(cx, p)
                     };
                     encode(result, values)
                 });
-                return (reports, db.into_values());
+                return (reports, db.image());
             }
         });
         unreachable!("unknown manager")
@@ -409,34 +407,32 @@ impl Race<9> for Adjustment {
         self,
         drive: impl FnOnce(Calls<'_, B, 9>) -> Reports,
     ) -> (Reports, [u32; 9]) {
-        use adjust::{Sample, Stm, adjust_arena, adjust_pool};
+        use adjust::{Image, Sample, adjust_arena, adjust_pool};
         use fixture::{Fixture, from_snapshot};
         let count = [u64::MAX, NEW.1];
         let results = [0, NEW.1, NEW.1 + 1];
         // The test module has its own generated Context type.
         let Some(scheme) = self.0 else {
             let db = from_snapshot(self.initial(), || {
-                Stm::<Fixture<B>, 9>::with_typed_arena::<2, Sample>(0).unwrap()
+                Image::<Fixture<B>, 9>::blank::<2, Sample>(0).unwrap()
             });
             let reports = drive(&|id, _, p| {
-                let call =
-                    adjust_arena::bind(&db, db.typed_arena().unwrap(), count[id], id == 1).unwrap();
+                let call = adjust_arena::bind(&db, db.nodes(), count[id], id == 1).unwrap();
                 encode(call.run(&mut adjust::Context::<_, 3, 3>::new(), p), results)
             });
-            return (reports, db.into_values());
+            return (reports, db.image());
         };
         for_managers!(1, |M| {
             if scheme == M::SCHEME {
                 let db = from_snapshot(self.initial(), || {
-                    Stm::<Fixture<B>, 9>::with_typed_pool::<1, Sample, M>(0).unwrap()
+                    Image::<Fixture<B>, 9>::pool::<1, Sample, M>(0).unwrap()
                 });
                 let reports = drive(&|id, _, p| {
                     let call =
-                        adjust_pool::bind(&db, db.pool_for_worker(id).unwrap(), count[id], id == 1)
-                            .unwrap();
+                        adjust_pool::bind(&db, db.pool_for_worker(id), count[id], id == 1).unwrap();
                     encode(call.run(&mut adjust::Context::<_, 3, 3>::new(), p), results)
                 });
-                return (reports, db.into_values());
+                return (reports, db.image());
             }
         });
         unreachable!("unknown manager")

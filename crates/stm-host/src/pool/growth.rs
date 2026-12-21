@@ -146,6 +146,7 @@ impl<B: SegmentedBackend, const R: usize, const W: usize> SizedManager<B, R, W> 
 pub enum GrowthError {
     Allocation,
     NotShortage,
+    AdditionLimit,
     ForeignStore,
     InProgress,
     Capacity,
@@ -206,7 +207,7 @@ pub type PrepareResult<'a, O> = Result<Prepared<'a, O>, CancelReport<'a, O>>;
 ///
 /// ```compile_fail,E0382
 /// use stm_backends::Tl2;
-/// use stm_host::{Manager, PoolStore, Reservation};
+/// use stm_host::{Manager, spi::PoolStore, Reservation};
 /// fn duplicate(r: Reservation<'_, PoolStore<Tl2,14,2,1>>, cx: &mut Manager<Tl2>) {
 ///     let prepared = r.prepare(cx);
 ///     let _ = r.cancel(cx);
@@ -231,7 +232,7 @@ pub struct Prepared<'a, O: PoolOwner> {
 ///
 /// ```compile_fail,E0599
 /// use stm_backends::Tl2;
-/// use stm_host::{Cancellation, Manager, PoolStore};
+/// use stm_host::{Cancellation, Manager, spi::PoolStore};
 /// fn restart(r: Cancellation<'_, PoolStore<Tl2,14,2,1>>, cx: &mut Manager<Tl2>) {
 ///     let _ = r.publish(cx);
 /// }
@@ -288,7 +289,7 @@ impl<O> fmt::Debug for CancelFailure<'_, O> {
 
 #[derive(Clone, Copy)]
 enum Operation {
-    Reserve(u32),
+    Reserve { required: u32, allow_addition: bool },
     Publish(Key),
     Cancel(Key),
 }
@@ -344,6 +345,15 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: Se
         shortage: SegmentedError,
         manager: &mut SizedManager<B, R, W>,
     ) -> GrowthReport<Option<Reservation<'_, Self>>> {
+        self.reserve_if(shortage, manager, true)
+    }
+
+    pub(crate) fn reserve_if<const R: usize, const W: usize>(
+        &self,
+        shortage: SegmentedError,
+        manager: &mut SizedManager<B, R, W>,
+        allow_addition: bool,
+    ) -> GrowthReport<Option<Reservation<'_, Self>>> {
         let reject = |error| GrowthReport {
             result: Err(error),
             attempts: 0,
@@ -365,7 +375,14 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: Se
             result,
             attempts,
             conflicts,
-        } = self.execute(Operation::Reserve(required), manager, None);
+        } = self.execute(
+            Operation::Reserve {
+                required,
+                allow_addition,
+            },
+            manager,
+            None,
+        );
         GrowthReport {
             result: result.map(|key| key.map(|key| Reservation { db: self, key })),
             attempts,

@@ -1,10 +1,10 @@
 //! A deliberately busy external owner. No transaction can start, so the
 //! binding and retry tests need neither shared cells nor a backend crate.
 
-use std::{cell::Cell, marker::PhantomData};
+use std::{cell::Cell, marker::PhantomData, rc::Rc};
 use stm::{
-    Attempt, Backend, ConflictReason, Error, Fault, PoolOwner, SegmentedPolicy, SegmentedPool,
-    WorkerFreeList,
+    Attempt, Backend, ConflictReason, Fault, PoolOwner, SegmentedPool,
+    segmented::Factory,
     spi::{BeginError, SegmentGuard, SegmentedBackend, SegmentedStore},
 };
 
@@ -70,22 +70,42 @@ impl SegmentedBackend for Busy {
 }
 
 pub struct Owner<P> {
-    base: Cell<usize>,
-    headers: Cell<usize>,
-    pub ids: Cell<usize>,
-    pub attempts: Cell<usize>,
+    base: usize,
+    counts: Rc<Counts>,
     shape: PhantomData<P>,
 }
 
-impl<P> Owner<P> {
+#[derive(Default)]
+pub struct Counts {
+    pub headers: Cell<usize>,
+    pub ids: Cell<usize>,
+    pub attempts: Cell<usize>,
+}
+
+#[derive(Clone)]
+pub struct Probe {
+    base: usize,
+    pub counts: Rc<Counts>,
+}
+
+impl Probe {
     pub fn new(base: usize) -> Self {
         Self {
-            base: Cell::new(base),
-            headers: Cell::new(0),
-            ids: Cell::new(0),
-            attempts: Cell::new(0),
-            shape: PhantomData,
+            base,
+            counts: Rc::default(),
         }
+    }
+}
+
+impl<const N: usize, const S: usize, const L: u32, T, M> Factory<Busy, N, S, L, T, M> for Probe {
+    type Owner = Owner<SegmentedPool<S, L, M, T>>;
+    type Error = std::convert::Infallible;
+    fn build(self, _initial: [u32; N], _: usize, _: u64) -> Result<Self::Owner, Self::Error> {
+        Ok(Owner {
+            base: self.base,
+            counts: self.counts,
+            shape: PhantomData,
+        })
     }
 }
 
@@ -99,7 +119,7 @@ impl<P> SegmentedStore for Owner<P> {
         &'a self,
         _: &'a mut <Busy as Backend>::Scratch<R, W>,
     ) -> Result<Busy, BeginError> {
-        self.attempts.set(self.attempts.get() + 1);
+        self.counts.attempts.set(self.counts.attempts.get() + 1);
         Err(BeginError::Fault(Fault::Conflict(ConflictReason::Begin)))
     }
 }
@@ -107,63 +127,11 @@ impl<P> SegmentedStore for Owner<P> {
 impl<P> PoolOwner for Owner<P> {
     type Pool = P;
     fn owner_id(&self) -> usize {
-        self.ids.set(self.ids.get() + 1);
+        self.counts.ids.set(self.counts.ids.get() + 1);
         self as *const Self as usize
     }
     fn header_base(&self) -> usize {
-        self.headers.set(self.headers.get() + 1);
-        self.base.get()
+        self.counts.headers.set(self.counts.headers.get() + 1);
+        self.base
     }
-}
-
-#[test]
-fn ordinary_owner_requires_no_shape_trait() {
-    fn old<O: PoolOwner>(db: &O) -> Result<usize, Error> {
-        db.pool().bind(db)
-    }
-    let db = Owner::<()>::new(42);
-    assert_eq!(old(&db), Ok(42));
-    assert_eq!(size_of_val(&db.tvar(4).unwrap()), 2 * size_of::<usize>());
-}
-
-#[test]
-fn worker_binding_checks_identity_and_relative_index() {
-    type Shape<M> = SegmentedPool<3, 1, M>;
-    fn bind<M: SegmentedPolicy>(
-        db: &Owner<Shape<M>>,
-        worker: usize,
-    ) -> Result<(usize, usize), Error> {
-        db.pool_for_worker(worker).bind_worker(db)
-    }
-    type Three = Owner<Shape<WorkerFreeList<3>>>;
-    let base = usize::MAX / 2;
-    let db = Three::new(base);
-    for worker in [0, 1, 2, 3, usize::MAX - 1, usize::MAX] {
-        assert_eq!(bind(&db, worker), Ok((base, worker % 3)));
-    }
-    let invalid = Three::new(usize::MAX);
-    assert_eq!(
-        db.pool_for_worker(2).bind_worker(&invalid),
-        Err(Error::ForeignStore)
-    );
-    assert_eq!(invalid.headers.get(), 0);
-    assert_eq!(bind(&invalid, 2), Err(Error::OutOfBounds));
-    assert_eq!(
-        bind(&Three::new(usize::MAX - 14), 0),
-        Err(Error::OutOfBounds)
-    );
-    for bad in [base + 1, base - 3] {
-        db.base.set(base);
-        let handle = db.pool();
-        db.base.set(bad);
-        assert_eq!(handle.bind_worker(&db), Err(Error::OutOfBounds));
-    }
-    assert_eq!(
-        bind(&Owner::<Shape<WorkerFreeList<0>>>::new(3), usize::MAX),
-        Err(Error::OutOfBounds)
-    );
-    assert_eq!(
-        bind(&Owner::<Shape<WorkerFreeList<4>>>::new(3), 0),
-        Err(Error::OutOfBounds)
-    );
 }

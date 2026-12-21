@@ -1,5 +1,5 @@
 use super::*;
-use stm_workloads::quota::{Admission::*, Context, Request, Stm, audited, reserve};
+use stm_workloads::quota::{Admission::*, Context, Layout, Request, Stm, audited, reserve};
 
 const REQUEST: Request = Request {
     bytes: 60,
@@ -7,12 +7,12 @@ const REQUEST: Request = Request {
 };
 
 fn change_capacity<B: Backend>(exclusive: bool, strict: bool) {
-    let db = Stm::<Observed<B>, 2>::new([100, 7]);
+    let db = Stm::<Observed<B>>::with_layout(Layout::fixed::<u32, 2>([100, 7])).unwrap();
     let mut cx = Context::<_, 2, 2>::new();
     let mut other = Context::<_, 1, 1>::new();
     let policy = Policy::max_attempts(2).unwrap();
-    let capacity = || db.tvar(0).unwrap();
-    let counter = || db.tvar(1).unwrap();
+    let capacity = || db.values().at(0).unwrap();
+    let counter = || db.values().at(1).unwrap();
     let (paused, rival) = thread::scope(|scope| {
         let (gate, port) = Gate::new();
         let worker = scope.spawn(|| {
@@ -130,7 +130,7 @@ fn quota_retry_reselects_the_audited_arm() {
 
 fn compete<B: Backend>() {
     const CAPACITY: u32 = 128;
-    let db = Stm::<B, 2>::new([CAPACITY, 0]);
+    let db = Stm::<B>::with_layout(Layout::fixed::<u32, 2>([CAPACITY, 0])).unwrap();
     let start = std::sync::Barrier::new(4);
     let policy = Policy::max_attempts(4).unwrap();
     let receipts = thread::scope(|scope| {
@@ -144,8 +144,8 @@ fn compete<B: Backend>() {
                 let strict = i % 2 == 0;
                 let report = audited::bind(
                     &db,
-                    db.tvar(0).unwrap(),
-                    db.tvar(1).unwrap(),
+                    db.values().at(0).unwrap(),
+                    db.values().at(1).unwrap(),
                     Request {
                         bytes: 1,
                         own_size: 0,

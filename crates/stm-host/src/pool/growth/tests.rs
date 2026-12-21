@@ -18,6 +18,7 @@ pub(super) type Db<B> = PoolStore<B, 14, 2, 2, Words<2>>;
 pub(super) struct Probe {
     pub(super) event: usize,
     pub(super) inject: Option<(usize, Fault, usize)>,
+    on_prepare: Option<(usize, Fault, usize)>,
     pub(super) allocations: usize,
     pub(super) deny_allocation: bool,
     pub(super) deny_history: bool,
@@ -72,6 +73,9 @@ impl Probe {
     }
     pub(super) fn allocation_size(&mut self, width: usize) -> usize {
         self.allocations += 1;
+        if let Some(injection) = self.on_prepare.take() {
+            self.inject = Some(injection);
+        }
         if std::mem::take(&mut self.deny_allocation) {
             // Exercise the real try_reserve_exact error path.
             usize::MAX
@@ -513,13 +517,13 @@ fn instructions<B: SegmentedBackend>() {
     // Test the bounds of the three closed programs independently,
     // bypassing the public constructor only for smaller budgets.
     let before = values(&db);
-    cx.policy = policy.with_instruction_budget(21);
+    cx.policy = policy.with_instruction_budget(22);
     assert_eq!(
         db.reserve(shortage(&db), &mut cx).result.unwrap_err(),
         Stm(Error::Budget)
     );
     assert_eq!(values(&db), before);
-    cx.policy = policy.with_instruction_budget(22);
+    cx.policy = policy.with_instruction_budget(23);
     let r = reserve(&db, &mut cx);
     assert_eq!(cx.probe.event, 16);
     let reserved = values(&db);
@@ -613,3 +617,5 @@ fn stop_after_poison_or_stranded_ownership() {
 mod policies;
 
 mod snapshots;
+
+mod automatic;

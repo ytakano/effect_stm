@@ -48,9 +48,10 @@ impl Scenario<1> for Flip {
         self,
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 1]) {
-        let db = bits::Stm::<B, 1>::new(self.initial());
+        let db =
+            bits::Stm::<B>::with_layout(bits::Layout::fixed::<u32, 1>(self.initial())).unwrap();
         let reports = drive(&|_| {
-            bits::bit_flip::bind(&db, db.tvar(0).unwrap(), 31)
+            bits::bit_flip::bind(&db, db.values().at(0).unwrap(), 31)
                 .unwrap()
                 .run(
                     &mut bits::Context::<_, 1, 1>::new(),
@@ -229,13 +230,14 @@ impl Scenario<5> for Queue {
         self,
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 5]) {
-        let db = ring::Stm::<B, _>::new(self.initial());
+        let db =
+            ring::Stm::<B>::with_layout(ring::Layout::fixed::<u32, _>(self.initial())).unwrap();
         let reports = drive(&|id| {
             let mut cx = ring::Context::<_, 3, 2>::new();
             let policy = Policy::max_attempts(1).unwrap();
-            let q = db.array(0).unwrap();
-            let head = db.tvar(3).unwrap();
-            let tail = db.tvar(4).unwrap();
+            let q = db.values().slice(0).unwrap();
+            let head = db.values().at(3).unwrap();
+            let tail = db.values().at(4).unwrap();
             if id == 0 {
                 ring::enqueue3::bind(&db, q, head, tail, 99)
                     .unwrap()
@@ -285,11 +287,12 @@ impl Scenario<8> for SumFill {
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 8]) {
         use stm_workloads::loops;
-        let db = loops::Stm::<B, _>::new(self.initial());
+        let db =
+            loops::Stm::<B>::with_layout(loops::Layout::fixed::<u32, _>(self.initial())).unwrap();
         let reports = drive(&|id| {
             let mut cx = loops::Context::<_, 8, 8>::new();
             let p = Policy::max_attempts(1).unwrap();
-            let a = db.array(0).unwrap();
+            let a = db.values().slice(0).unwrap();
             if id == 0 {
                 loops::sum8::bind(&db, a).unwrap().run(&mut cx, p)
             } else {

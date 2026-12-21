@@ -3,6 +3,14 @@ stm::stm_module! {
         pub struct ListNode { value: u32, next: Ref<ListNode> }
         pub struct TreeNode { value: u32, left: Ref<TreeNode>, right: Ref<TreeNode> }
 
+        pub layout List {
+            nodes: Arena<32, ListNode>,
+        }
+
+        pub layout Tree {
+            nodes: Arena<3, TreeNode>,
+        }
+
         pub transaction contains8(nodes: Arena<32, ListNode>, key: u32) -> u32 {
             let mut p = read(nodes.root);
             for i in 0..8 {

@@ -1,12 +1,12 @@
 //! C09 for whole and projected accesses to multiword records.
 use super::fixture::{Fixture, from_snapshot};
 use super::*;
-use crate::pool_oracle::{Strategy, for_managers};
-use crate::sample_oracle::{Pair, Record, Request, Slot, Stack, sample_words};
-use stm_workloads::samples::{
-    Context, Packet, PacketNode, Sample, SampleNode, Stm, assign, fetch, inspect, publish,
+use crate::images::samples::{
+    Context, Image, Packet, PacketNode, Sample, SampleNode, assign, fetch, inspect, publish,
     push_packet, recycle, revise_packet, start, take_packet,
 };
+use crate::pool_oracle::{Strategy, for_managers};
+use crate::sample_oracle::{Pair, Record, Request, Slot, Stack, sample_words};
 
 fn flag(rng: &mut Samples) -> bool {
     rng.next().is_multiple_of(2)
@@ -82,7 +82,7 @@ fn arena<B: Backend>() -> Result<(), Error> {
     let policy = Policy::max_attempts(3)?;
     for seed in 1..=100 {
         let mut rng = Samples(seed);
-        let db = Stm::<Inspect<B>, 9>::with_typed_arena::<2, Sample>(0)?;
+        let db = Image::<Inspect<B>, 9>::blank::<2, Sample>(0)?;
         let mut cx = Context::<_, 9, 9>::new();
         let mut values = [Pair::default(); 2];
         assert_eq!(Inspect::<B>::snapshot(), sample_cells(values));
@@ -91,8 +91,8 @@ fn arena<B: Backend>() -> Result<(), Error> {
             let x = pair(&mut rng);
             let split = flag(&mut rng);
             let stop = rng.next().is_multiple_of(4);
-            let actual = assign::bind(&db, db.typed_arena()?, j, sample(x), split, stop)?
-                .run(&mut cx, policy);
+            let actual =
+                assign::bind(&db, db.nodes(), j, sample(x), split, stop)?.run(&mut cx, policy);
             let expected = match values.get_mut(j as usize) {
                 None => Err(Error::OutOfBounds),
                 Some(_) if stop => Err(Error::Aborted(7)),
@@ -107,7 +107,7 @@ fn arena<B: Backend>() -> Result<(), Error> {
 
             let j = index(&mut rng);
             let split = flag(&mut rng);
-            let actual = fetch::bind(&db, db.typed_arena()?, j, split)?.run(&mut cx, policy);
+            let actual = fetch::bind(&db, db.nodes(), j, split)?.run(&mut cx, policy);
             let expected = values
                 .get(j as usize)
                 .copied()
@@ -120,7 +120,7 @@ fn arena<B: Backend>() -> Result<(), Error> {
                 B::ID
             );
         }
-        assert_eq!(db.into_values(), sample_cells(values));
+        assert_eq!(db.image(), sample_cells(values));
     }
     Ok(())
 }
@@ -129,7 +129,7 @@ fn packet_arena<B: Backend>() -> Result<(), Error> {
     let policy = Policy::max_attempts(3)?;
     for seed in 1..=100 {
         let mut rng = Samples(seed);
-        let db = Stm::<Inspect<B>, 19>::with_typed_arena::<2, PacketNode>(0)?;
+        let db = Image::<Inspect<B>, 19>::blank::<2, PacketNode>(0)?;
         let mut cx = Context::<_, 19, 19>::new();
         let mut values = [Record::default(); 2];
         let mut cells = [0; 19];
@@ -138,8 +138,8 @@ fn packet_arena<B: Backend>() -> Result<(), Error> {
             let j = index(&mut rng);
             let x = record(&mut rng);
             let split = flag(&mut rng);
-            let actual = revise_packet::bind(&db, db.typed_arena()?, j, packet(x), split)?
-                .run(&mut cx, policy);
+            let actual =
+                revise_packet::bind(&db, db.nodes(), j, packet(x), split)?.run(&mut cx, policy);
             let expected = values
                 .get_mut(j as usize)
                 .ok_or(Error::OutOfBounds)
@@ -157,7 +157,7 @@ fn packet_arena<B: Backend>() -> Result<(), Error> {
                 B::ID
             );
         }
-        assert_eq!(db.into_values(), cells);
+        assert_eq!(db.image(), cells);
     }
     Ok(())
 }
@@ -174,7 +174,7 @@ fn slot<B: Backend>() -> Result<(), Error> {
     for_managers!(1, |M| {
         for seed in 1..=100 {
             let mut rng = Samples(seed);
-            let db = Stm::<Inspect<B>, 9>::with_typed_pool::<1, SampleNode, M>(0)?;
+            let db = Image::<Inspect<B>, 9>::pool::<1, SampleNode, M>(0)?;
             let mut cx = Context::<_, 9, 9>::new();
             let mut model = Slot::new(M::SCHEME);
             // Each node pops one reference and pushes two, so reserve 1 + L.
@@ -195,7 +195,7 @@ fn slot<B: Backend>() -> Result<(), Error> {
                     batch.swap(j, j + rng.next() as usize % (4 - j));
                 }
                 for request in batch {
-                    let pool = db.pool_for_worker(rng.next() as usize)?;
+                    let pool = db.pool_for_worker(rng.next() as usize);
                     let (kind, actual) = match request {
                         Request::Start(x) => {
                             (0, start::bind(&db, pool, sample(x))?.run(&mut cx, policy))
@@ -233,7 +233,7 @@ fn slot<B: Backend>() -> Result<(), Error> {
             assert_eq!(modes, [true; 4]);
             assert_eq!(recycled, [true; 2]);
             check_counts(&counts, seed);
-            assert_eq!(db.into_values(), model.cells());
+            assert_eq!(db.image(), model.cells());
         }
     });
     Ok(())
@@ -242,7 +242,7 @@ fn slot<B: Backend>() -> Result<(), Error> {
 fn stack<B: Backend>() -> Result<(), Error> {
     let policy = Policy::max_attempts(3)?;
     for_managers!(2, |M| {
-        let mut initial = Stm::<B, 24>::with_typed_pool::<2, PacketNode, M>(0)?.into_values();
+        let mut initial = Image::<B, 24>::pool::<2, PacketNode, M>(0)?.image();
         let empty = Stack::new(M::SCHEME);
         if let Some(sentinel) = empty.sentinel {
             assert_eq!(initial[23], 0);
@@ -252,9 +252,9 @@ fn stack<B: Backend>() -> Result<(), Error> {
         for seed in 1..=100 {
             let mut rng = Samples(seed);
             let db = from_snapshot(initial, || {
-                Stm::<Fixture<Inspect<B>>, 24>::with_typed_pool::<2, PacketNode, M>(0)
+                Image::<Fixture<Inspect<B>>, 24>::pool::<2, PacketNode, M>(0)
             })?;
-            assert_eq!(db.tvar(23).is_ok(), empty.sentinel.is_some());
+            assert_eq!(db.probe(23).is_ok(), empty.sentinel.is_some());
             let mut cx = Context::<_, 24, 24>::new();
             let mut model = Stack::new(M::SCHEME);
             let mut todo = Vec::with_capacity(1);
@@ -263,7 +263,7 @@ fn stack<B: Backend>() -> Result<(), Error> {
             for i in 0..2000 {
                 let push = rng.next() % (2000 - i) < pushes;
                 let worker = rng.next() as usize;
-                let pool = db.pool_for_worker(worker)?;
+                let pool = db.pool_for_worker(worker);
                 let (actual, expected) = if push {
                     pushes -= 1;
                     let x = record(&mut rng);
@@ -289,7 +289,7 @@ fn stack<B: Backend>() -> Result<(), Error> {
                 model.audit(&cells, &mut todo);
             }
             check_counts(&counts, seed);
-            assert_eq!(db.into_values(), model.cells());
+            assert_eq!(db.image(), model.cells());
         }
     });
     Ok(())
@@ -327,12 +327,12 @@ include!("../support/word_failures.rs");
 
 type Observed<B> = Fixture<Inspect<B>>;
 
-fn adjustments<B: Backend, P: stm::Reservation>(
+fn adjustments<B: Backend, P: stm::spi::Reservation>(
     mut initial: [u32; 9],
     valid: usize,
-    create: impl Fn() -> Result<word_failures::Stm<Observed<B>, 9, P>, Error>,
+    create: impl Fn() -> Result<word_failures::Image<Observed<B>, 9, P>, Error>,
     run: impl Fn(
-        &word_failures::Stm<Observed<B>, 9, P>,
+        &word_failures::Image<Observed<B>, 9, P>,
         &mut word_failures::Context<Observed<B>, 9, 9>,
         Policy,
         u64,
@@ -375,19 +375,19 @@ fn adjustments<B: Backend, P: stm::Reservation>(
                 std::any::type_name::<P>()
             );
         }
-        assert_eq!(db.into_values(), cells);
+        assert_eq!(db.image(), cells);
     }
     Ok(())
 }
 
 fn adjust_cases<B: Backend>() -> Result<(), Error> {
-    use word_failures::{Sample, Stm, adjust_arena, adjust_pool};
+    use word_failures::{Image, Sample, adjust_arena, adjust_pool};
     adjustments::<B, _>(
         [2, 0, 17, 35, 2, 1, 51, 68, 1],
         1,
-        || Stm::<Observed<B>, 9>::with_typed_arena::<2, Sample>(0),
+        || Image::<Observed<B>, 9>::blank::<2, Sample>(0),
         |db, cx, policy, n, repair| {
-            Ok(adjust_arena::bind(db, db.typed_arena()?, n, repair)?.run(cx, policy))
+            Ok(adjust_arena::bind(db, db.nodes(), n, repair)?.run(cx, policy))
         },
     )?;
     for_managers!(1, |M| {
@@ -395,9 +395,9 @@ fn adjust_cases<B: Backend>() -> Result<(), Error> {
         adjustments::<B, _>(
             [3, 0, 3, 0, 17, 35, 0, 0, 0],
             3,
-            || Stm::<Observed<B>, 9>::with_typed_pool::<1, Sample, M>(0),
+            || Image::<Observed<B>, 9>::pool::<1, Sample, M>(0),
             |db, cx, policy, n, repair| {
-                Ok(adjust_pool::bind(db, db.pool_for_worker(0)?, n, repair)?.run(cx, policy))
+                Ok(adjust_pool::bind(db, db.pool_for_worker(0), n, repair)?.run(cx, policy))
             },
         )?;
     });

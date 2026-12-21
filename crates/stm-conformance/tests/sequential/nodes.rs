@@ -1,5 +1,5 @@
 use super::*;
-use stm_workloads::nodes;
+use crate::images::nodes;
 
 // The logical list owns an ordered set of distinct node numbers. Rebuild
 // all links from that order, including zero links on the detached nodes.
@@ -31,12 +31,12 @@ fn lists<B: Backend>() {
                 order.swap(j, other);
             }
             order.truncate(n);
-            let db = nodes::Stm::<Inspect<B>, _>::with_typed_arena_initial::<32, nodes::ListNode>(
+            let db = nodes::Image::<Inspect<B>, _>::from_arena::<32, nodes::ListNode>(
                 0,
                 layout(&values, &order),
             )
             .unwrap();
-            let arena = || db.typed_arena().unwrap();
+            let arena = || db.nodes();
             let mut verify = |report, expected, order: &[usize], kind: usize| {
                 assert_eq!(
                     report,
@@ -99,7 +99,7 @@ fn lists<B: Backend>() {
                 &order,
                 2,
             );
-            assert_eq!(db.into_values(), layout(&values, &order));
+            assert_eq!(db.image(), layout(&values, &order));
         }
         assert!(
             counts.iter().all(|&n| n > 0),
@@ -129,16 +129,14 @@ fn trees<B: Backend>() {
                 .and_then(|pair| pair[side as usize].checked_sub(1))
                 .and_then(|child| values.get(child as usize).copied())
                 .ok_or(Error::OutOfBounds);
-            let db = nodes::Stm::<Inspect<B>, _>::with_typed_arena_initial::<3, nodes::TreeNode>(
-                0, cells,
-            )
-            .unwrap();
-            let report = nodes::child::bind(&db, db.typed_arena().unwrap(), index, side)
+            let db =
+                nodes::Image::<Inspect<B>, _>::from_arena::<3, nodes::TreeNode>(0, cells).unwrap();
+            let report = nodes::child::bind(&db, db.nodes(), index, side)
                 .unwrap()
                 .run(&mut cx, policy);
             assert_eq!(report, single(expected), "{} seed={seed} i={i}", B::ID);
             assert_eq!(Inspect::<B>::snapshot(), cells);
-            assert_eq!(db.into_values(), cells);
+            assert_eq!(db.image(), cells);
         }
     }
 }
@@ -163,9 +161,7 @@ fn edit<B: Backend>() {
     for seed in 1..=100 {
         let mut random = Samples(seed);
         let mut cells = [0, 11, 0, 0, 22, 0, 0, 33, 0, 0];
-        let db =
-            nodes::Stm::<Inspect<B>, _>::with_typed_arena_initial::<3, nodes::TreeNode>(0, cells)
-                .unwrap();
+        let db = nodes::Image::<Inspect<B>, _>::from_arena::<3, nodes::TreeNode>(0, cells).unwrap();
         for i in 0..1000 {
             let index = random.next() % 3;
             let link = 3 * (index as usize + 1);
@@ -193,7 +189,7 @@ fn edit<B: Backend>() {
             }
             let report = nodes::edit::bind(
                 &db,
-                db.typed_arena().unwrap(),
+                db.nodes(),
                 if alias == link { 2 } else { 0 },
                 index,
                 code,
@@ -208,7 +204,7 @@ fn edit<B: Backend>() {
                 B::ID
             );
         }
-        assert_eq!(db.into_values(), cells);
+        assert_eq!(db.image(), cells);
     }
 }
 

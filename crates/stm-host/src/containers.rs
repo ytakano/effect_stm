@@ -1,12 +1,10 @@
 //! Segmented ownership for generated container stores. The managed value
 //! consists of a payload, an owner word, and a final word for the free list.
-use crate::{
-    GrowthError, GrowthReport, Manager, PoolStore, Reservation, Spare, TrimManager, TrimOutcome,
-};
+use crate::{GrowthRun, Host, Management, PoolStore, SizedManager};
 use stm::{
-    Policy, PoolOwner, SegmentedError,
-    containers::{Context, Failure, Layout, Managed, Result, Storage},
-    segmented::{NodeCells, header},
+    PoolOwner,
+    containers::{Context, Factory, Failure, Layout, Managed, Result, Storage},
+    segmented::{Grow, GrowthPolicy, NodeCells, UserReport, header},
 };
 use stm_spi::{BeginError, SegmentedBackend, SegmentedStore};
 
@@ -29,14 +27,11 @@ pub struct ContainerStore<
     layout: Layout,
     symbols: u64,
 }
-pub struct Management<
-    'a,
-    B: SegmentedBackend,
-    const N: usize,
-    const S: usize,
-    const L: u32,
-    const D: usize,
->(&'a Pool<B, N, S, L, D>);
+impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: usize>
+    Factory<B, N, S, L, D> for Host
+{
+    type Store = ContainerStore<B, N, S, L, D>;
+}
 
 impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: usize> Storage
     for ContainerStore<B, N, S, L, D>
@@ -69,7 +64,7 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D:
 impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: usize> Managed
     for ContainerStore<B, N, S, L, D>
 {
-    type Management<'a> = Management<'a, B, N, S, L, D>;
+    type Management<'a> = Management<'a, Pool<B, N, S, L, D>>;
     fn empty(layout: Layout, published: usize, budget: u64, symbols: u64) -> Result<Self> {
         if layout.prefix.checked_add(header::WORDS) != Some(N)
             || S.checked_mul(L as usize) != Some(layout.capacity)
@@ -88,35 +83,21 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D:
         })
     }
     fn management(&self) -> Self::Management<'_> {
-        Management(&self.pool)
+        stm::segmented::Managed::management(&self.pool)
     }
 }
-impl<'a, B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: usize>
-    Management<'a, B, N, S, L, D>
+impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: usize> Grow
+    for ContainerStore<B, N, S, L, D>
 {
-    #[allow(clippy::type_complexity)]
-    pub fn reserve(
-        &self,
-        shortage: SegmentedError,
-        manager: &mut Manager<B>,
-    ) -> GrowthReport<Option<Reservation<'a, Pool<B, N, S, L, D>>>> {
-        self.0.reserve(shortage, manager)
-    }
-    pub fn trim_manager<const R: usize, const W: usize>(
-        &self,
-        policy: Policy,
-    ) -> core::result::Result<TrimManager<B, R, W>, GrowthError> {
-        Pool::<B, N, S, L, D>::trim_manager(policy, S)
-    }
-    pub fn try_trim<const R: usize, const W: usize>(
-        &self,
-        manager: &mut TrimManager<B, R, W>,
-        spare: Spare,
-    ) -> GrowthReport<TrimOutcome> {
-        self.0.try_trim(manager, spare)
-    }
-    pub fn try_reclaim(&self) -> core::result::Result<Option<TrimOutcome>, GrowthError> {
-        self.0.try_reclaim()
+    type Manager<const R: usize, const W: usize> = SizedManager<B, R, W>;
+    type Output<'a, U> = GrowthRun<'a, Pool<B, N, S, L, D>, U>;
+    fn grow<'a, U: UserReport, const R: usize, const W: usize>(
+        &'a self,
+        request: impl FnMut() -> U,
+        manager: &mut SizedManager<B, R, W>,
+        growth: GrowthPolicy,
+    ) -> Self::Output<'a, U> {
+        self.pool.grow(request, manager, growth)
     }
 }
 

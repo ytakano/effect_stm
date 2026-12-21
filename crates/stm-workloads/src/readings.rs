@@ -4,6 +4,8 @@ stm::stm_module! {
 
         pub struct Node { item: Reading, next: Ref<Node> }
 
+        pub layout Pair { nodes: Arena<2, Node> }
+
         pub transaction replace(a: Arena<2, Node>, x: Reading) -> Reading {
             let first = node(a, 0);
             let old = read(a[first].item);

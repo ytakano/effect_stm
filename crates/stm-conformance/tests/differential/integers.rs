@@ -1,6 +1,6 @@
 use super::*;
 use stm_reference::Scalar as Field;
-use stm_workloads::integers::{self, Context, Number, Op, Stm, Width};
+use stm_workloads::integers::{self, Context, Layout, Number, Op, Stm, Width};
 include!("integer_literals.rs");
 
 // Both the wider word and its high bit must survive binding and every retry.
@@ -64,8 +64,8 @@ macro_rules! arithmetic {
                 d,
                 INITIAL,
                 |policy| {
-                    let db = Stm::<Mock, 1>::new(INITIAL);
-                    let r = integers::$tx::bind(&db, db.tvar(0).unwrap(), op, a, b, shift)
+                    let db = Stm::<Mock>::with_layout(Layout::fixed::<u32, 1>(INITIAL)).unwrap();
+                    let r = integers::$tx::bind(&db, db.values().at(0).unwrap(), op, a, b, shift)
                         .unwrap()
                         .run(&mut Context::<_, 1, 1>::new(), policy);
                     (
@@ -230,10 +230,16 @@ fn all_sixteen_conversions_check_mathematical_representability() {
                     d,
                     INITIAL,
                     |policy| {
-                        let db = Stm::<Mock, 1>::new(INITIAL);
-                        let r = integers::convert::bind(&db, db.tvar(0).unwrap(), source, target)
-                            .unwrap()
-                            .run(&mut Context::<_, 1, 1>::new(), policy);
+                        let db =
+                            Stm::<Mock>::with_layout(Layout::fixed::<u32, 1>(INITIAL)).unwrap();
+                        let r = integers::convert::bind(
+                            &db,
+                            db.values().at(0).unwrap(),
+                            source,
+                            target,
+                        )
+                        .unwrap()
+                        .run(&mut Context::<_, 1, 1>::new(), policy);
                         (mapped(r, encode), db.into_values())
                     },
                     choices[dest].map(encode).ok_or(Fault::Arithmetic),
@@ -274,10 +280,19 @@ fn literal_failures_only_run_on_the_selected_path() {
             d,
             INITIAL,
             |policy| {
-                let db = literals::Stm::<Mock, 1>::new(INITIAL);
-                let r = literals::guarded::bind(&db, db.tvar(0).unwrap(), mode, start, delta, bits)
-                    .unwrap()
-                    .run(&mut literals::Context::<_, 0, 1>::new(), policy);
+                let db =
+                    literals::Stm::<Mock>::with_layout(literals::Layout::fixed::<u32, 1>(INITIAL))
+                        .unwrap();
+                let r = literals::guarded::bind(
+                    &db,
+                    db.values().at(0).unwrap(),
+                    mode,
+                    start,
+                    delta,
+                    bits,
+                )
+                .unwrap()
+                .run(&mut literals::Context::<_, 0, 1>::new(), policy);
                 (mapped(r, Output::I64), db.into_values())
             },
             expected.map(Output::I64),

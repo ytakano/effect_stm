@@ -48,7 +48,7 @@ macro_rules! policies {
                     let budget = (fixed + n * (bytes + size_of::<u32>())) as u64;
                     let db = Store::<B>::try_new([0; 14], n, budget).unwrap();
                     for _ in 0..live {
-                        let r = words::take::bind(&db, db.pool())
+                        let r = words::fixture::take(&db, words::fixture::pool(&db))
                             .unwrap()
                             .run(&mut cx, policy());
                         assert_eq!((r.result, r.attempts, r.conflicts), (Ok(1), 1, 0));

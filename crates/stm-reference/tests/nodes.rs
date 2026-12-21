@@ -606,3 +606,142 @@ fn full_worker_number_selects_a_partition_before_wrapping() {
         assert_eq!(store.reads, expected);
     }
 }
+
+#[test]
+fn fixed_wide_array_charges_each_word_and_checks_the_whole_index_before_io() {
+    let p = Program {
+        arguments: vec![
+            Argument::Array(2, Type::I64),
+            Argument::Scalar,
+            Argument::Var(Type::I64),
+        ],
+        instructions: vec![
+            Let(0, Resolve(0, Value::Scalar(1))),
+            ReadNode { dst: 1, slot: 0 },
+            Let(2, Resolve(2, Value::Constant(0))),
+            WriteNode {
+                slot: 2,
+                value: Value::Register(1),
+            },
+            Return(Value::Register(1)),
+        ],
+    }
+    .verify_typed(PoolPolicy::FreeList, Type::I64)
+    .unwrap();
+    let run = |base, i, budget| {
+        let mut trace = Trace {
+            initial: vec![(5, 7), (6, 0x8000_0000)],
+            ..Trace::default()
+        };
+        let inputs = [Input::Array(base), Input::Scalar(i), Input::Slot(9)];
+        let out = run_typed(&p, &inputs, &mut trace, NonZeroU32::MIN, budget).unwrap();
+        (trace, out.result)
+    };
+    assert_eq!(p.longest_path(), 10);
+    for budget in 0..=11 {
+        let (trace, result) = run(3, 1, budget);
+        assert_eq!(
+            trace.reads,
+            [5, 6][..budget.saturating_sub(1).min(2) as usize]
+        );
+        assert_eq!(
+            trace.writes,
+            [(9, 7), (10, 0x8000_0000)][..budget.saturating_sub(7).min(2) as usize]
+        );
+        assert_eq!(trace.instructions, budget.min(10));
+        assert_eq!(trace.committed, budget >= 10);
+        if budget < 10 {
+            assert_eq!(trace.aborted, Some(Fault::Budget));
+            assert_eq!(result, Err(Fault::Budget));
+        } else {
+            assert_eq!(result, Ok(Output::I64(i64::MIN + 7)));
+        }
+    }
+    for (base, i) in [(3, 2), (3, u32::MAX), (usize::MAX - 2, 1)] {
+        let (trace, result) = run(base, i, 10);
+        assert_eq!(result, Err(Fault::OutOfBounds));
+        assert!(trace.reads.is_empty() && trace.writes.is_empty());
+        assert_eq!(trace.aborted, Some(Fault::OutOfBounds));
+    }
+}
+
+#[test]
+fn overlapping_fixed_handles_require_the_same_nominal_type_and_element_boundaries() {
+    let record = |name: &str| StructDef {
+        name: name.into(),
+        fields: vec![("value".into(), Type::U64)],
+    };
+    let p = Program {
+        arguments: vec![
+            Argument::Array(2, Type::Struct(0)),
+            Argument::Array(2, Type::Struct(0)),
+            Argument::Var(Type::Struct(0)),
+            Argument::Var(Type::Struct(1)),
+            Argument::Var(Type::U32),
+        ],
+        instructions: vec![Return(Value::Constant(1))],
+    }
+    .verify_values(
+        PoolPolicy::FreeList,
+        Type::U32,
+        Values {
+            definitions: vec![record("Left"), record("Right")].into(),
+            ..Values::default()
+        },
+    )
+    .unwrap();
+    // The first array starts at an odd word, so its elements begin at 1 and 3.
+    // A second array starting at 3 can share that complete second element.
+    let valid = [
+        Input::Array(1),
+        Input::Array(3),
+        Input::Slot(3),
+        Input::Slot(7),
+        Input::Slot(9),
+    ];
+    let mut trace = Trace::default();
+    for (index, invalid) in [
+        (0, Input::Slot(1)),
+        (1, Input::Array(2)),
+        (2, Input::Array(3)),
+        (2, Input::Slot(4)),
+        (3, Input::Slot(3)),
+        (4, Input::Slot(6)),
+    ] {
+        let mut inputs = valid.clone();
+        inputs[index] = invalid;
+        let result = run_typed(&p, &inputs, &mut trace, NonZeroU32::MIN, 1);
+        assert_eq!(result.unwrap_err(), InputError::Type(index));
+        assert_eq!(trace.began, 0);
+    }
+    let result = run_typed(&p, &valid, &mut trace, NonZeroU32::MIN, 1).unwrap();
+    assert_eq!(result.result, Ok(Output::U32(1)));
+    assert_eq!(trace.began, 1);
+}
+
+#[test]
+fn segmented_header_bound_checks_all_words_of_the_fixed_prefix() {
+    let p = Program {
+        arguments: vec![
+            Argument::Array(2, Type::I64),
+            Argument::Var(Type::U64),
+            Argument::SegmentedPool(2, 1, None),
+        ],
+        instructions: vec![Return(Value::Constant(1))],
+    }
+    .verify_for(PoolPolicy::FreeList)
+    .unwrap();
+    let mut trace = Trace::default();
+    let mut run = |array, var| {
+        let inputs = [
+            Input::Array(array),
+            Input::Slot(var),
+            Input::SegmentedPool { base: 6, owner: 1 },
+        ];
+        stm_reference::run_segmented(&p, &inputs, &mut trace, NonZeroU32::MIN, 1)
+    };
+    assert_eq!(run(3, 0), Err(InputError::Type(0)));
+    assert_eq!(run(0, 5), Err(InputError::Type(1)));
+    assert_eq!(run(0, 4).unwrap().result, Ok(Output::U32(1)));
+    assert_eq!(trace.began, 1);
+}

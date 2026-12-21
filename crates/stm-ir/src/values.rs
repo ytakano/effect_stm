@@ -408,6 +408,13 @@ impl Values {
         )
     }
 
+    /// Fixed elements have no owning node region for reference validation.
+    pub fn fixed_cells(&self, ty: Type) -> Option<usize> {
+        self.node_fields(ty)?.try_fold(0, |n, field| {
+            (!matches!(field.ty, Type::NodeRef(_))).then_some(n + field.words())
+        })
+    }
+
     pub fn node_cells(&self, id: usize) -> Option<usize> {
         Some(
             self.node_fields(self.node_type(id)?)?
@@ -488,56 +495,75 @@ impl Values {
     }
 }
 
-pub fn reserved_type(name: &str) -> bool {
+/// Names shared by types and transaction modules in the generated API.
+pub fn reserved_api(name: &str) -> bool {
     matches!(
         name,
-        "Var"
-            | "Array"
-            | "Arena"
-            | "Pool"
-            | "SegmentedPool"
-            | "Ref"
-            | "Slot"
-            | "RefSlot"
-            | "Call"
-            | "Bounds"
-            | "u8"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "usize"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "isize"
-            | "bool"
-            | "char"
-            | "str"
-            | "f16"
-            | "f32"
-            | "f64"
-            | "f128"
-            | "cast"
-            | "Stm"
+        "Stm"
             | "Context"
+            | "Layout"
+            | "Fixed"
+            | "Region"
+            | "ArenaInit"
+            | "Build"
+            | "Segmented"
+            | "SegHandle"
+            | "SegRegion"
+            | "SegVar"
+            | "SegArray"
+            | "SegNodes"
             | "TVar"
             | "TArray"
             | "TArena"
             | "TPool"
-            | "alloc"
-            | "free"
-            | "node"
-            | "null"
-            | "is_null"
-            | "same_ref"
-            | "read"
-            | "write"
-            | "same_slot"
-            | "abort"
-            | "retry"
-            | "check"
     )
+}
+
+pub fn reserved_type(name: &str) -> bool {
+    reserved_api(name)
+        || matches!(
+            name,
+            "Var"
+                | "Array"
+                | "Arena"
+                | "Pool"
+                | "SegmentedPool"
+                | "Ref"
+                | "Slot"
+                | "RefSlot"
+                | "Call"
+                | "Bounds"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "isize"
+                | "bool"
+                | "char"
+                | "str"
+                | "f16"
+                | "f32"
+                | "f64"
+                | "f128"
+                | "cast"
+                | "alloc"
+                | "free"
+                | "node"
+                | "null"
+                | "is_null"
+                | "same_ref"
+                | "read"
+                | "write"
+                | "same_slot"
+                | "abort"
+                | "retry"
+                | "check"
+        )
 }

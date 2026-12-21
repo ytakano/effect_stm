@@ -5,6 +5,19 @@ stm::stm_module! {
         pub struct ListNode { item: Reading, next: Ref<ListNode> }
         pub struct TreeNode { item: Reading, left: Ref<TreeNode>, right: Ref<TreeNode> }
 
+        pub layout List { nodes: Pool<4, ListNode, FreeList> }
+        pub layout ListWorkers { nodes: Pool<4, ListNode, WorkerFreeList> }
+        pub layout ListBitmap { nodes: Pool<4, ListNode, Bitmap> }
+        pub layout ListHierarchy { nodes: Pool<4, ListNode, HierarchicalBitmap> }
+        pub layout Tree { nodes: Pool<3, TreeNode, FreeList> }
+        pub layout TreeWorkers { nodes: Pool<3, TreeNode, WorkerFreeList> }
+        pub layout TreeBitmap { nodes: Pool<3, TreeNode, Bitmap> }
+        pub layout TreeHierarchy { nodes: Pool<3, TreeNode, HierarchicalBitmap> }
+        pub layout Single { nodes: Pool<1, TreeNode, FreeList> }
+        pub layout SingleWorkers { nodes: Pool<1, TreeNode, WorkerFreeList> }
+        pub layout SingleBitmap { nodes: Pool<1, TreeNode, Bitmap> }
+        pub layout SingleHierarchy { nodes: Pool<1, TreeNode, HierarchicalBitmap> }
+
         pub transaction prepend(p: Pool<4, ListNode>, x: Reading) -> u32 {
             let fresh = alloc(p);
             let head = read(p.root);

@@ -8,21 +8,22 @@ use std::{
     time::Instant,
 };
 
-use stm::{Attempt, Backend, ConflictReason, Fault, Policy, PoolOwner, Rebase, RebaseError};
+use stm::{Backend, Policy, Rebase, RebaseError};
 use stm_backends::{Dcotl, Dctl, Multiverse, Norec, Tl2, TwoPlsf};
-use stm_host::PoolStore;
-use stm_spi::{SegmentedRebase, SegmentedStore};
+
+use stm_spi::SegmentedRebase;
 use stm_workloads::bank;
 
 stm::stm_module! {
     pub mod nodes {
-        pub transaction insert(p: SegmentedPool<64, 16>, value: u32) -> u32 {
+        pub layout Growing { nodes: SegmentedPool<64, 16, u32, FreeList> }
+        pub transaction insert(p: SegmentedPool<64, 16, u32>, value: u32) -> u32 {
             let q = alloc(p);
             write(p[q], value);
             write(p.root, q);
             read(p[q])
         }
-        pub transaction lookup(p: SegmentedPool<64, 16>) -> u32 {
+        pub transaction lookup(p: SegmentedPool<64, 16, u32>) -> u32 {
             let q = read(p.root);
             read(p[q])
         }
@@ -118,12 +119,12 @@ fn delayed_clock<B: Backend>() -> bool {
 fn fixed<B: Rebase, const N: usize>(workers: usize) -> [u128; 3] {
     let mut initial = std::array::from_fn(|i| i as u32);
     initial[0] = VALUE - 1;
-    let mut db = bank::Stm::<B, N>::new(initial);
+    let mut db = bank::Stm::<B>::with_layout(bank::Layout::fixed::<u32, N>(initial)).unwrap();
     let mut contexts: Vec<_> = (0..workers)
         .map(|_| bank::Context::<B, 1, 1>::new())
         .collect();
     let policy = Policy::max_attempts(3).unwrap();
-    let update = bank::increment::bind(&db, db.tvar(0).unwrap())
+    let update = bank::increment::bind(&db, db.values().at(0).unwrap())
         .unwrap()
         .run(&mut contexts[0], policy);
     assert_eq!(
@@ -134,7 +135,7 @@ fn fixed<B: Rebase, const N: usize>(workers: usize) -> [u128; 3] {
         &mut db,
         &mut contexts,
         |db, cx, ready| {
-            let call = bank::read_one::bind(db, db.tvar(0).unwrap()).unwrap();
+            let call = bank::read_one::bind(db, db.values().at(0).unwrap()).unwrap();
             // Only the other DCTL/DCOTL reader needs to advance the clock.
             let conflicts =
                 u32::from(delayed_clock::<B>() && ready.as_ref().is_some_and(|r| r.worker != 0));
@@ -155,55 +156,35 @@ fn fixed<B: Rebase, const N: usize>(workers: usize) -> [u128; 3] {
     sample
 }
 
-type Pool<B> = PoolStore<B, 14, 64, 16>;
-
-fn snapshot<B: SegmentedRebase>(db: &Pool<B>, cells: usize, after_insert: bool) -> Vec<u32> {
-    let mut scratch = B::scratch::<2, 0>();
-    // The fresh reader must advance a DCTL/DCOTL clock once when it
-    // encounters the inserted data. This check is outside the timing.
-    let mut advance = after_insert && delayed_clock::<B>();
-    let values = (0..cells)
-        .map(|i| {
-            loop {
-                let mut tx = db.begin(&mut scratch).unwrap();
-                match tx.read(i) {
-                    Err(Fault::Conflict(ConflictReason::Read)) if advance => {
-                        advance = false;
-                        tx.abort();
-                    }
-                    result => {
-                        let value = result.unwrap();
-                        tx.commit().unwrap();
-                        break value;
-                    }
-                }
-            }
-        })
-        .collect();
-    assert!(!advance);
-    values
-}
-
 fn segmented<B: SegmentedRebase>(workers: usize, segments: usize) -> [u128; 3] {
-    let mut db = Pool::<B>::try_new([0; 14], segments, u64::MAX).unwrap();
+    let layout = nodes::Growing::new()
+        .initial_segments(segments)
+        .byte_budget(u64::MAX);
+    let mut db = nodes::Stm::<B>::with_layout(stm_host::segmented(layout)).unwrap();
     let mut contexts: Vec<_> = (0..workers)
         .map(|_| nodes::Context::<B, 16, 16>::new())
         .collect();
     let policy = Policy::max_attempts(3).unwrap();
-    let update = nodes::insert::bind(&db, db.pool(), VALUE)
+    let update = nodes::insert::bind(&db, db.nodes(), VALUE)
         .unwrap()
         .run(&mut contexts[0], policy);
     assert_eq!(
         (update.result, update.attempts, update.conflicts),
         (Ok(VALUE), 1, 0)
     );
-    let cells = 14 + segments * 16 * 2;
-    let before = snapshot(&db, cells, true);
+    // Verify the application-visible state outside the timing interval.
+    // The conformance suite separately checks every hidden management word.
+    let before = db.management().storage_info().unwrap();
+    assert_eq!(before.published, segments);
+    let probe = nodes::lookup::bind(&db, db.nodes())
+        .unwrap()
+        .run(&mut nodes::Context::<B, 16, 16>::new(), policy);
+    assert_eq!(probe.result, Ok(VALUE));
     let sample = cycle(
         &mut db,
         &mut contexts,
         |db, cx, ready| {
-            let call = nodes::lookup::bind(db, db.pool()).unwrap();
+            let call = nodes::lookup::bind(db, db.nodes()).unwrap();
             wait_for_close(ready);
             let r = call.run(cx, policy);
             let done = Instant::now();
@@ -214,10 +195,14 @@ fn segmented<B: SegmentedRebase>(workers: usize, segments: usize) -> [u128; 3] {
             assert_eq!(r.conflicts, r.attempts - 1);
             done
         },
-        Pool::rebase,
+        nodes::Segmented::rebase,
         |db| assert!(db.resume_growth().unwrap().is_none()),
     );
-    assert_eq!(snapshot(&db, cells, false), before);
+    assert_eq!(db.management().storage_info().unwrap(), before);
+    let probe = nodes::lookup::bind(&db, db.nodes())
+        .unwrap()
+        .run(&mut nodes::Context::<B, 16, 16>::new(), policy);
+    assert_eq!(probe.result, Ok(VALUE));
     sample
 }
 

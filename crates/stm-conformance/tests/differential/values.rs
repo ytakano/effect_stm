@@ -4,7 +4,7 @@ include!("discard.rs");
 
 #[test]
 fn discarded_branch_results_keep_their_effects_and_budget() {
-    use discard::{Context, Payload, Stm, guarded};
+    use discard::{Context, Layout, Payload, Stm, guarded};
     assert_eq!(
         (guarded::K, guarded::READ_BOUND, guarded::WRITE_BOUND),
         (7, 1, 1)
@@ -31,11 +31,16 @@ fn discarded_branch_results_keep_their_effects_and_budget() {
                 d,
                 [3],
                 |policy| {
-                    let db = Stm::<Mock, 1>::new([3]);
-                    let r =
-                        guarded::bind(&db, db.tvar(0).unwrap(), save, inspect, Payload { n: 42 })
-                            .unwrap()
-                            .run(&mut Context::<_, 1, 1>::new(), policy);
+                    let db = Stm::<Mock>::with_layout(Layout::fixed::<u32, 1>([3])).unwrap();
+                    let r = guarded::bind(
+                        &db,
+                        db.values().at(0).unwrap(),
+                        save,
+                        inspect,
+                        Payload { n: 42 },
+                    )
+                    .unwrap()
+                    .run(&mut Context::<_, 1, 1>::new(), policy);
                     (mapped(r, |x| output(x.n)), db.into_values())
                 },
                 Ok(output(42)),
@@ -68,10 +73,15 @@ fn bool_input_helper_loop_and_check() {
                     d,
                     [initial],
                     |policy| {
-                        let db = values::Stm::<Mock, 1>::new([initial]);
-                        let r = values::enable::bind(&db, db.tvar(0).unwrap(), enabled, confirm)
-                            .unwrap()
-                            .run(&mut values::Context::<_, 1, 1>::new(), policy);
+                        let db =
+                            values::Stm::<Mock>::with_layout(values::Layout::fixed::<u32, 1>([
+                                initial,
+                            ]))
+                            .unwrap();
+                        let r =
+                            values::enable::bind(&db, db.values().at(0).unwrap(), enabled, confirm)
+                                .unwrap()
+                                .run(&mut values::Context::<_, 1, 1>::new(), policy);
                         (mapped(r, Output::Bool), db.into_values())
                     },
                     if confirm {
@@ -119,9 +129,10 @@ fn struct_order_and_rollback() {
             d,
             [13],
             |policy| {
-                let db = values::Stm::<Mock, 1>::new([13]);
+                let db = values::Stm::<Mock>::with_layout(values::Layout::fixed::<u32, 1>([13]))
+                    .unwrap();
                 let x = values::Update { next, enabled };
-                let r = values::advance::bind(&db, db.tvar(0).unwrap(), x)
+                let r = values::advance::bind(&db, db.values().at(0).unwrap(), x)
                     .unwrap()
                     .run(&mut values::Context::<_, 1, 1>::new(), policy);
                 (
@@ -166,12 +177,13 @@ fn a_conflicting_commit_does_not_publish_the_first_receipt() {
         ((1, 5), Action::Conflict(ConflictReason::Validation)),
     ]);
     let call = |policy| {
-        let db = values::Stm::<Mock, 1>::new(initial);
+        let db =
+            values::Stm::<Mock>::with_layout(values::Layout::fixed::<u32, 1>(initial)).unwrap();
         let x = values::Update {
             next: 5,
             enabled: true,
         };
-        let r = values::advance::bind(&db, db.tvar(0).unwrap(), x)
+        let r = values::advance::bind(&db, db.values().at(0).unwrap(), x)
             .unwrap()
             .run(&mut values::Context::<_, 1, 1>::new(), policy);
         (
@@ -216,9 +228,10 @@ fn scatter_checks_index_and_capacity_after_the_first_write() {
             d,
             initial,
             |policy| {
-                let db = values::Stm::<Mock, 2>::new(initial);
+                let db = values::Stm::<Mock>::with_layout(values::Layout::fixed::<u32, 2>(initial))
+                    .unwrap();
                 let x = values::Update { next, enabled };
-                let r = values::scatter::bind(&db, db.array(0).unwrap(), x)
+                let r = values::scatter::bind(&db, db.values().slice(0).unwrap(), x)
                     .unwrap()
                     .run(&mut values::Context::<_, 1, W>::new(), policy);
                 (mapped(r, Output::Bool), db.into_values())

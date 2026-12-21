@@ -3,6 +3,15 @@ stm::stm_module! {
         pub struct ListNode { value: u32, next: Ref<ListNode> }
         pub struct TreeNode { value: u32, left: Ref<TreeNode>, right: Ref<TreeNode> }
 
+        pub layout List { nodes: Pool<4, ListNode, FreeList> }
+        pub layout ListWorkers { nodes: Pool<4, ListNode, WorkerFreeList> }
+        pub layout ListBitmap { nodes: Pool<4, ListNode, Bitmap> }
+        pub layout ListHierarchy { nodes: Pool<4, ListNode, HierarchicalBitmap> }
+        pub layout Tree { nodes: Pool<3, TreeNode, FreeList> }
+        pub layout TreeWorkers { nodes: Pool<3, TreeNode, WorkerFreeList> }
+        pub layout TreeBitmap { nodes: Pool<3, TreeNode, Bitmap> }
+        pub layout TreeHierarchy { nodes: Pool<3, TreeNode, HierarchicalBitmap> }
+
         fn add_front(p: Pool<4, ListNode>, x: u32) -> u32 {
             let fresh = alloc(p);
             let head = read(p.root);

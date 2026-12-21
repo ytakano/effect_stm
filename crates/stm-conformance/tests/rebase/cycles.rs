@@ -46,14 +46,15 @@ fn exercise<B: FixedFixture, const NEAR: bool>(
     let mut peer = bank::Context::<Boundary<B, NEAR>, 1, 1>::new();
     let policy = Policy::max_attempts(4).unwrap();
     let mut x = 10;
-    let mut db = bank::Stm::<Boundary<B, NEAR>, 1>::new([x]);
+    let mut db =
+        bank::Stm::<Boundary<B, NEAR>>::with_layout(bank::Layout::fixed::<u32, 1>([x])).unwrap();
     for cycle in 0..2 {
         if NEAR && cycle == 1 {
             assert_eq!(db.into_values(), [x]);
-            db = bank::Stm::new([x]);
+            db = bank::Stm::<Boundary<B, NEAR>>::with_layout(bank::Layout::fixed([x])).unwrap();
         }
         let increment = |cx: &mut _| {
-            bank::increment::bind(&db, db.tvar(0).unwrap())
+            bank::increment::bind(&db, db.values().at(0).unwrap())
                 .unwrap()
                 .run(cx, policy)
         };
@@ -83,7 +84,7 @@ fn exercise<B: FixedFixture, const NEAR: bool>(
                 assert_eq!(report, retry(exhausted, 2));
             }
         }
-        let read = bank::read_one::bind(&db, db.tvar(0).unwrap()).unwrap();
+        let read = bank::read_one::bind(&db, db.values().at(0).unwrap()).unwrap();
         assert_eq!(read.run(&mut cx, policy), once(Ok(x)));
         if matches!(advance, Advance::Priority) {
             assert_eq!(increment(&mut cx), once(Ok(x + 1)));
@@ -100,7 +101,7 @@ fn exercise<B: FixedFixture, const NEAR: bool>(
         if matches!(advance, Advance::Conflict) {
             assert_eq!(peer.take_counters(), counters(diagnostics, [2, 1, 2]));
         }
-        let next = bank::increment::bind(&db, db.tvar(0).unwrap()).unwrap();
+        let next = bank::increment::bind(&db, db.values().at(0).unwrap()).unwrap();
         x += 1;
         assert_eq!(next.run(&mut cx, policy), once(Ok(x)));
         // Advance even the contention-driven clocks once before preventive
@@ -109,12 +110,12 @@ fn exercise<B: FixedFixture, const NEAR: bool>(
         match advance {
             Advance::Publication => (),
             Advance::Conflict => {
-                let next = bank::increment::bind(&db, db.tvar(0).unwrap()).unwrap();
+                let next = bank::increment::bind(&db, db.values().at(0).unwrap()).unwrap();
                 x += 1;
                 assert_eq!(next.run(&mut peer, policy), retry(Ok(x), 1));
             }
             Advance::Priority => {
-                let next = bank::increment::bind(&db, db.tvar(0).unwrap()).unwrap();
+                let next = bank::increment::bind(&db, db.values().at(0).unwrap()).unwrap();
                 RIVAL.set(Rival::Reader);
                 let report = next.run(&mut cx, Policy::max_attempts(1).unwrap());
                 RIVAL.set(Rival::None);

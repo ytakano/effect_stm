@@ -332,6 +332,12 @@ impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
     }
 }
 
+/// Select a host implementation without requiring physical sizes from the user.
+#[doc(hidden)]
+pub trait Factory<B: Backend, const N: usize, const S: usize, const L: u32, const D: usize> {
+    type Store: Managed<Backend = B>;
+}
+
 /// A host can provision a fresh segmented store without exposing its raw cells.
 #[doc(hidden)]
 pub trait Managed: Storage {

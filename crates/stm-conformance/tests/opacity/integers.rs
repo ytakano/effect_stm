@@ -1,7 +1,7 @@
 use super::*;
 use stm_workloads::integers::{
-    Context, Number, Op, Signed32, Signed64, Stm, Unsigned64, Width, convert, signed32, signed64,
-    unsigned64,
+    Context, Layout, Number, Op, Signed32, Signed64, Stm, Unsigned64, Width, convert, signed32,
+    signed64, unsigned64,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -52,7 +52,7 @@ impl Job {
     fn execute<B: Backend>(self, db: &Stm<B, 1>) -> Report<u32> {
         let mut cx = Context::<_, 1, 1>::new();
         let p = Policy::max_attempts(1).unwrap();
-        let marker = db.tvar(0).unwrap();
+        let marker = db.values().at(0).unwrap();
         match self {
             Shift32 | Rem32 => {
                 let op = if matches!(self, Shift32) {
@@ -160,7 +160,7 @@ impl Scenario<1> for Pair {
         self,
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 1]) {
-        let db = Stm::<B, 1>::new(self.initial());
+        let db = Stm::<B>::with_layout(Layout::fixed::<u32, 1>(self.initial())).unwrap();
         let reports = drive(&|id| self.1[id].execute(&db));
         (reports, db.into_values())
     }

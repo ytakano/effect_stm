@@ -77,6 +77,8 @@ class AuditTest(unittest.TestCase):
                             ["stm-bench", "stm", "stm-workloads", "stm-backends", "stm-spi"]),
             "expand": "".join(f"pub mod {tx} {{fn run_inner<const METERED: bool>() {{}}}}\n"
                               for tx in g05.TRANSACTIONS),
+            "padded": "".join(f"pub mod {tx} {{fn run_inner<const METERED: bool>() {{}}}}\n"
+                              for tx in g05.PADDED),
         }
 
     def run_tool(self, cmd, *, stdout, check, **kwargs):
@@ -84,6 +86,8 @@ class AuditTest(unittest.TestCase):
         tool = cmd[2] if cmd[0] == "cargo" else cmd[0]
         if tool == "build":
             return subprocess.CompletedProcess(cmd, 0, "\n".join(map(json.dumps, self.messages)))
+        if tool == "expand" and cmd[-1] == "measure::padded":
+            tool = "padded"
         stdout.write(self.tools[tool].encode())
         return subprocess.CompletedProcess(cmd, 0)
 
@@ -102,13 +106,15 @@ class AuditTest(unittest.TestCase):
             self.collect()
             self.assertFalse((self.out / "g05.json").exists())
             self.assertFalse(list(self.exe.parent.glob("*.g05.json")))
-            build, tree, expand, objdump, nm = [call.args[0] for call in self.runner.call_args_list]
-            for cmd in (build, tree):
+            build, tree, expand, padded, objdump, nm = [call.args[0] for call in self.runner.call_args_list]
+            self.assertEqual(padded[-1], "measure::padded")
+            self.assertEqual(padded[padded.index("--bin") + 1], "stm-bench")
+            for cmd in (build, tree, padded):
                 self.assertEqual("--features" in cmd, diagnostic)
                 if diagnostic:
                     self.assertEqual(cmd[cmd.index("--features") + 1], "diagnostic")
             self.assertNotIn("--features", expand)
-            for cmd in (build, expand):
+            for cmd in (build, expand, padded):
                 self.assertIn("--locked", cmd)
                 self.assertIn("--release", cmd)
                 self.assertEqual("--target-dir" in cmd, diagnostic)
@@ -257,6 +263,7 @@ class AuditTest(unittest.TestCase):
             ("objdump", self.tools["objdump"] + "stm_ir::execute\n"),
             ("nm", self.tools["nm"] + "stm_conformance::hook\n"),
             ("expand", "pub mod increment {}"), ("objdump", "unrelated"),
+            ("padded", self.tools["padded"].replace("swap_front", "wrong_transaction")),
         ]):
             self.out = Path(str(i))
             with self.subTest(tool=tool), mock.patch.dict(self.tools, {tool: output}):
