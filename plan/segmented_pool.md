@@ -175,7 +175,7 @@ D4 の直後に[排他的リセット（RB1〜RB5）](counter_rebase.md)を実�
 VW4 の実装を比較基準として保存し、[`SeqCst` を維持した最適化（OPT1〜OPT10）](seq_cst_optimization.md)を行う。
 OPT5 で維持した VW4 を比較元に区画版 TL2 などを再評価し、[OPT10 で VW4 の構成を維持した](../bench/opt/precision.md#wm1-に渡す構成)。次に WM1〜WM2 に進む。
 WM2 → I18 → I24 → I21 に続き、[I27](typed_layout.md) で区画版も要素型を必須とし、ホスト側の自動拡張を追加した。
-[共有状態 DSL の実装と利用ドキュメント整備](shared.md)（SH1〜SH7）を終えてから、M6-3b・M6-3c、D5a・WM3a の順に測定を準備する。D5b は HX90 での本測定と再集計の段階で行う。
+[共有状態 DSL](shared.md)（SH1〜SH7）に続いて[値型拡張](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)を終えてから、M6-3b・M6-3c、D5a・WM3a の順に測定を準備する。D5b は HX90 での本測定と再集計の段階で行う。
 
 | 段階 | 変更範囲 | 合格条件 |
 |---|---|---|

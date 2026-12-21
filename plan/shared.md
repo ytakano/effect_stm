@@ -4,7 +4,7 @@
 [利用ガイド](../docs/shared.md)に標準 API と移行例、[検証記録](../docs/shared_validation.md)に
 受入条件ごとの確認内容、資源差と未検証範囲をまとめた。低レベルの指定には
 [型付き Layout](../docs/typed_layout.md)と[コンテナ](transactional_containers.md)を参照する。
-[実装計画 第9.2節](rust_stm_implementation_plan.md#92-実装順)の次の作業は M6-3b・M6-3c である。
+次は[小幅整数の S1](dsl_small_integers.md) に着手する。以降の順序とブランチは[実装計画 第9.2節](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)に従う。
 
 ## 1. 利用者が宣言する共有状態
 
@@ -283,7 +283,7 @@ pub transaction register(value: u64) -> u32 {
 | [x] | SH4　拡張と固定部の混在 | 初期0・N・超過、ブロック両端の空き、区画境界、空き回復、予算・再投入上限、公開・取消し失敗、回収・再追加、保守後の再利用を確認。通常の `run` で追加が起きない |
 | [x] | SH5　リポジトリの移行と feature 分離 | 標準経路を移行し `explicit-layout` を既定無効にする。独立した利用クレートで無効時の旧構文・旧 API の拒否、有効時の両 API の共存を確認。標準5負荷と拡張4負荷で測定条件を照合 |
 | [x] | SH6　利用ガイドと移行例 | 第5節の文書を整備。標準構成、ホスト構成、低レベル構成それぞれで掲載例をビルド・実行し、初期値、結果、失敗後の状態、リンクを検査 |
-| [x] | SH7　統合検証と記録 | 下記の検証とレビューを完了し、`docs/shared_validation.md` に構成別の結果、資源差、残した低レベル用途、未検証範囲を記録。完了後に M6-3b・M6-3c へ進む |
+| [x] | SH7　統合検証と記録 | 下記の検証とレビューを完了し、`docs/shared_validation.md` に構成別の結果、資源差、残した低レベル用途、未検証範囲を記録 |
 
 [開発ガイド](../AGENTS.md)と[実装計画 第9.3節](rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)に従う。
 

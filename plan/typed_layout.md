@@ -2,7 +2,7 @@
 
 [Issue #27](https://github.com/ytakano/effect_stm/issues/27) を [実装計画 第9.2節](rust_stm_implementation_plan.md#92-実装順) の I21 に続く作業とする。
 専用ブランチで I27-1〜8 を実装した。[PR #31](https://github.com/ytakano/effect_stm/pull/31) をマージし、ローカルの `main` に反映した。
-次は[共有状態 DSL の実装と利用ドキュメント整備](shared.md)（SH1〜SH7）を行い、SH7 完了後に M6-3b・M6-3c に進む。
+続く[共有状態 DSL の実装と利用ドキュメント整備](shared.md)（SH1〜SH7）も完了した。以降は[実装計画 第9.2節](rust_stm_implementation_plan.md#92-実装順)に従う。
 
 アプリケーションは型付きの値、領域、領域内の論理添字だけを扱う。`u32` は通常の値型として残す。
 バックエンドの `AtomicU32`、`SeqCst`、セル単位のログ、コミット手順と `stm-spi` の契約は維持する。
