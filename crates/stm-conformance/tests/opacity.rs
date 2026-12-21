@@ -627,6 +627,8 @@ fn update_before_the_final_iteration() {
 #[path = "opacity/arena_races.rs"]
 mod arena_races;
 
+#[path = "opacity/enum_nodes.rs"]
+mod enum_nodes;
 #[path = "opacity/readings_races.rs"]
 mod readings_races;
 

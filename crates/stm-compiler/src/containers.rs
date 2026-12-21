@@ -1,15 +1,15 @@
-//! Straight-line container transactions. The only control flow allowed inside
-//! a sequence is an early failure. Every operand is a prior SSA result.
+//! Store-bound transactions with scoped SSA registers and exhaustive matches.
 mod emit;
 use crate::{
     check_nesting, enums, integer, integer_literal, kw::transaction, name, parse_fields,
     scalar_type,
 };
+pub(crate) use emit::codec_methods;
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
 use stm_ir::{
     Definitions, MAX_INSTRUCTIONS, MAX_REGISTERS, MAX_SCALARS, Type, TypeDef, Value, Values,
-    containers::{Binary, Bounds, Kind, Method, Operation, Step, Store, Ty},
+    containers::{Binary, Bounds, Kind, MAX_EXPRESSION_DEPTH, Method, Operation, Step, Store, Ty},
 };
 use syn::{
     Error, Ident, Result, Token, braced, parenthesized,
@@ -225,9 +225,14 @@ struct Builder<'a> {
     store: &'a Store,
     fields: &'a HashMap<Ident, usize>,
     locals: HashMap<Ident, usize>,
+    bindings: Vec<Ident>,
     types: Vec<Ty>,
     code: Vec<Step>,
+    // Cumulative cost to the current instruction and maximum over exits.
     bounds: Bounds,
+    exits: Bounds,
+    output: Ty,
+    instructions: usize,
     register_words: u32,
     components: usize,
     values: Values,
@@ -247,6 +252,7 @@ impl<'a> Builder<'a> {
             store,
             fields,
             locals: HashMap::new(),
+            bindings: Vec::new(),
             types: vec![],
             code: vec![],
             // The segmented backend reads the publication count on begin.
@@ -254,6 +260,9 @@ impl<'a> Builder<'a> {
                 reads: 1,
                 ..Bounds::default()
             },
+            exits: Bounds::default(),
+            output: Ty::Unit,
+            instructions: 0,
             register_words: 0,
             components: 0,
             values: Values {
@@ -280,15 +289,16 @@ impl<'a> Builder<'a> {
         let output = ty(input, store.definitions())?;
         let body;
         braced!(body in input);
-        builder.block(&body, output)?;
+        builder.output = output;
+        builder.block(&body, 0)?;
+        let mut bounds = builder.exits;
         // Store::new checked the entire physical layout. Repeated visits
         // consume ticks but can never require more distinct slots than this.
         let (prefix, capacity, width) = store.layout();
         let words = prefix + 14 + capacity * (width + 3);
-        builder.bounds.reads = builder.bounds.reads.min(words);
-        builder.bounds.writes = builder.bounds.writes.min(words);
-        builder.bounds.temp_words = builder
-            .bounds
+        bounds.reads = bounds.reads.min(words);
+        bounds.writes = bounds.writes.min(words);
+        bounds.temp_words = bounds
             .temp_words
             .checked_add(builder.register_words)
             .ok_or_else(|| body.error("temporary storage overflow"))?;
@@ -297,7 +307,7 @@ impl<'a> Builder<'a> {
             args,
             output,
             code: builder.code,
-            bounds: builder.bounds,
+            bounds,
         })
     }
 
@@ -311,14 +321,16 @@ impl<'a> Builder<'a> {
         {
             return Err(Error::new(id.span(), "duplicate or reserved binding"));
         }
+        self.bindings.push(id);
         Ok(())
     }
 
     fn push(&mut self, step: Step, t: Ty, span: Span) -> Result<usize> {
-        let r = self.code.len();
-        if r == MAX_INSTRUCTIONS {
+        let r = self.types.len();
+        if self.instructions == MAX_INSTRUCTIONS {
             return Err(Error::new(span, "too many container instructions"));
         }
+        self.instructions += 1;
         self.components += match t {
             Ty::Value(t) => self.values.width(t).expect("verified type"),
             Ty::FixedStr(_) | Ty::SymbolId => 1,
@@ -331,16 +343,21 @@ impl<'a> Builder<'a> {
             return Err(Error::new(span, "too many register components"));
         }
         self.register_words += t.words(self.store.definitions()).expect("checked type");
-        if !matches!(step, Step::Call(..) | Step::Param(_)) {
-            self.bounds.ticks = self
-                .bounds
-                .ticks
-                .checked_add(1)
-                .ok_or_else(|| Error::new(span, "instruction budget overflow"))?;
+        if !matches!(step, Step::Call(..) | Step::Param(_) | Step::Match { .. }) {
+            self.tick(span)?;
         }
         self.code.push(step);
         self.types.push(t);
         Ok(r)
+    }
+
+    fn tick(&mut self, span: Span) -> Result<()> {
+        self.bounds.ticks = self
+            .bounds
+            .ticks
+            .checked_add(1)
+            .ok_or_else(|| Error::new(span, "instruction budget overflow"))?;
+        Ok(())
     }
 
     fn expect(&self, r: usize, t: Ty, span: Span) -> Result<()> {
@@ -350,19 +367,20 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn block(&mut self, input: ParseStream, output: Ty) -> Result<()> {
+    // Only an arm with a normal tail can resume after the match.
+    fn block(&mut self, input: ParseStream, depth: usize) -> Result<Option<Ty>> {
         loop {
             let span = input.span();
             if input.peek(Token![let]) {
                 input.parse::<Token![let]>()?;
                 let id = name(input)?;
                 input.parse::<Token![=]>()?;
-                let r = self.expr(input, 0, 0)?;
+                let r = self.value_expr(input, 0, depth)?;
                 self.bind(id, r)?;
                 input.parse::<Token![;]>()?;
             } else if input.peek(Token![if]) {
                 input.parse::<Token![if]>()?;
-                let r = self.expr(input, 0, 0)?;
+                let r = self.value_expr(input, 0, depth)?;
                 self.expect(r, BOOL, span)?;
                 let body;
                 braced!(body in input);
@@ -398,36 +416,129 @@ impl<'a> Builder<'a> {
                 if explicit {
                     input.parse::<Token![return]>()?;
                 }
-                let r = self.expr(input, 0, 0)?;
-                let terminal = matches!(self.code[r], Step::Abort(_) | Step::Retry);
-                if !explicit && !terminal && input.peek(Token![;]) {
-                    input.parse::<Token![;]>()?;
-                    continue;
-                }
-                if explicit || terminal {
-                    input.parse::<Token![;]>()?;
-                }
+                let r = self.expr(input, 0, depth)?;
+                let terminal = match self.code.last() {
+                    Some(Step::Match { output: None, .. }) => {
+                        input.parse::<Option<Token![;]>>()?;
+                        true
+                    }
+                    Some(Step::Abort(_) | Step::Retry) => {
+                        input.parse::<Token![;]>()?;
+                        true
+                    }
+                    _ if explicit => {
+                        input.parse::<Token![;]>()?;
+                        false
+                    }
+                    _ if input.peek(Token![;]) => {
+                        input.parse::<Token![;]>()?;
+                        continue;
+                    }
+                    _ => false,
+                };
                 if !input.is_empty() {
                     return Err(input.error("unreachable instruction"));
                 }
                 if !terminal {
-                    self.expect(r, output, span)?;
+                    if depth > 0 && !explicit {
+                        let output = self.types[r];
+                        if output == Ty::Unit {
+                            return Err(Error::new(span, "expected a value"));
+                        }
+                        self.push(Step::Yield(r), Ty::Unit, span)?;
+                        return Ok(Some(output));
+                    }
+                    self.expect(r, self.output, span)?;
                     self.push(Step::Return(r), Ty::Unit, span)?;
                 }
-                return Ok(());
+                self.exits.include_path(self.bounds);
+                return Ok(None);
             }
         }
     }
 
+    fn match_expression(&mut self, input: ParseStream, depth: usize) -> Result<usize> {
+        let span = input.span();
+        input.parse::<Token![match]>()?;
+        let subject = self.value_expr(input, 0, depth)?;
+        let Ty::Value(Type::Enum(id)) = self.types[subject] else {
+            return Err(Error::new(span, "expected an enum match subject"));
+        };
+        let def = self.store.definitions().enumeration(id).unwrap();
+        let body;
+        let braces = braced!(body in input);
+        let mut arms = Vec::from_iter((0..def.variants.len()).map(|_| Vec::new()));
+        let mut output = None;
+        self.tick(span)?;
+        let entry = self.bounds;
+        let mut join = Bounds::default();
+        let base = self.types.len();
+        let outer = std::mem::take(&mut self.code);
+        while !body.is_empty() {
+            let ty = name(&body)?;
+            if ty != def.name {
+                return Err(Error::new(ty.span(), "match pattern type mismatch"));
+            }
+            let tag = enums::variant(def, &body)?;
+            if !arms[tag].is_empty() {
+                return Err(Error::new(ty.span(), "duplicate match arm"));
+            }
+            // Payload bindings alias the subject and never consume a tick.
+            let scope = self.bindings.len();
+            let variant = &def.variants[tag];
+            self.types
+                .extend(variant.fields.iter().map(|(_, t)| Ty::Value(*t)));
+            enums::pattern(variant, &body, |alias, i| self.bind(alias, base + i))?;
+            body.parse::<Token![=>]>()?;
+            let arm;
+            let block = braced!(arm in body);
+            self.bounds = entry;
+            if let Some(result) = self.block(&arm, depth)? {
+                if output.is_some_and(|previous| previous != result) {
+                    return Err(Error::new(block.span.close(), "match arm type mismatch"));
+                }
+                output = Some(result);
+                join.include_path(self.bounds);
+            }
+            arms[tag] = std::mem::take(&mut self.code);
+            for binding in self.bindings.drain(scope..) {
+                self.locals.remove(&binding);
+            }
+            self.types.truncate(base);
+            body.parse::<Option<Token![,]>>()?;
+        }
+        if arms.iter().any(Vec::is_empty) {
+            return Err(Error::new(braces.span.close(), "non-exhaustive match"));
+        }
+        self.bounds = join;
+        self.code = outer;
+        self.push(
+            Step::Match {
+                subject,
+                id,
+                arms,
+                output,
+            },
+            output.unwrap_or(Ty::Unit),
+            span,
+        )
+    }
+
+    fn value_expr(&mut self, input: ParseStream, min: u8, depth: usize) -> Result<usize> {
+        let span = input.span();
+        let r = self.expr(input, min, depth)?;
+        if self.types[r] == Ty::Unit {
+            return Err(Error::new(span, "expected a value"));
+        }
+        Ok(r)
+    }
+
     fn expr(&mut self, input: ParseStream, min: u8, depth: usize) -> Result<usize> {
-        if depth >= 32 {
+        if depth >= MAX_EXPRESSION_DEPTH {
             return Err(input.error("container expression too deep"));
         }
         let span = input.span();
         let mut r = self.atom(input, depth + 1)?;
-        if self.types[r] == Ty::Unit && depth != 0 {
-            return Err(Error::new(span, "expected a value"));
-        }
         while input.peek(Token![.]) {
             input.parse::<Token![.]>()?;
             let field = name(input)?;
@@ -476,7 +587,7 @@ impl<'a> Builder<'a> {
             if matches!(op, Eq | Ne | Ge | Le) {
                 input.parse::<Token![=]>()?;
             }
-            let rhs = self.expr(input, prec + 1, depth + 1)?;
+            let rhs = self.value_expr(input, prec + 1, depth + 1)?;
             let ty = self.types[r];
             self.expect(rhs, ty, span)?;
             let output = if prec == 1 && ty != Ty::Unit {
@@ -493,10 +604,13 @@ impl<'a> Builder<'a> {
 
     fn atom(&mut self, input: ParseStream, depth: usize) -> Result<usize> {
         let span = input.span();
+        if input.peek(Token![match]) {
+            return self.match_expression(input, depth);
+        }
         if input.peek(syn::token::Paren) {
             let inner;
             parenthesized!(inner in input);
-            let r = self.expr(&inner, 0, depth)?;
+            let r = self.value_expr(&inner, 0, depth)?;
             if !inner.is_empty() {
                 return Err(inner.error("expected one expression"));
             }
@@ -504,7 +618,7 @@ impl<'a> Builder<'a> {
         }
         if input.peek(Token![!]) {
             input.parse::<Token![!]>()?;
-            let r = self.expr(input, 4, depth)?;
+            let r = self.value_expr(input, 4, depth)?;
             self.expect(r, BOOL, span)?;
             return self.push(Step::Not(r), BOOL, span);
         }
@@ -547,7 +661,7 @@ impl<'a> Builder<'a> {
                 let step = if id == "retry" {
                     Step::Retry
                 } else {
-                    let r = self.expr(&args, 0, depth)?;
+                    let r = self.value_expr(&args, 0, depth)?;
                     if id == "check" {
                         self.expect(r, BOOL, span)?;
                         Step::Check(r)
@@ -614,7 +728,7 @@ impl<'a> Builder<'a> {
             if operands.len() == 3 {
                 return Err(args.error("too many container arguments"));
             }
-            operands.push(self.expr(&args, 0, depth)?);
+            operands.push(self.value_expr(&args, 0, depth)?);
             if !args.is_empty() {
                 args.parse::<Token![,]>()?;
             }

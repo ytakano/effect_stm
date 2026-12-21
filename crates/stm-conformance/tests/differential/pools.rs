@@ -539,3 +539,6 @@ mod catalog_cases;
 
 #[path = "samples.rs"]
 mod sample_cases;
+
+#[path = "states.rs"]
+mod state_cases;

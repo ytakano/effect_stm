@@ -63,7 +63,6 @@ fn reject(instructions: Vec<Instruction>, pc: usize, reason: Error) {
 fn g01_typed_region_shape_and_reservation_checked_without_any_access() {
     for arguments in [
         vec![TypedArena(0, 0)],
-        vec![TypedArena(1, 3)],
         vec![TypedArena(1, usize::MAX)],
         vec![A, A],
         vec![A, TypedArena(2, 1)],
@@ -71,7 +70,6 @@ fn g01_typed_region_shape_and_reservation_checked_without_any_access() {
         vec![Pool(2), A],
         vec![TypedPool(0, 0)],
         vec![TypedPool(0x8000_0000, 0)],
-        vec![TypedPool(2, 3)],
         vec![TypedPool(2, usize::MAX)],
         vec![A, P],
         vec![P, A],
@@ -988,6 +986,144 @@ fn whole_record_expansion_bills_every_liveness_read_at_the_register_limit() {
         } else {
             assert_eq!(charged, Err(Error::TooManyRegisters));
             assert_eq!(p.unwrap_err().reason, Error::TooManyRegisters);
+        }
+    }
+}
+
+fn enum_values(fields: usize) -> Values {
+    Values {
+        definitions: Definitions::new(vec![
+            TypeDef::Enum(EnumDef {
+                name: "Event".into(),
+                variants: vec![StructDef {
+                    name: "Data".into(),
+                    fields: (0..fields).map(|i| (format!("n{i}"), Type::U64)).collect(),
+                }],
+            }),
+            TypeDef::Struct(StructDef {
+                name: "Entry".into(),
+                fields: vec![
+                    ("event".into(), Type::Enum(0)),
+                    ("next".into(), Type::NodeRef(1)),
+                ],
+            }),
+        ]),
+        ..Values::default()
+    }
+}
+
+#[test]
+fn enum_registers_are_opaque_even_inside_node_records() {
+    let check = |region, instructions, v| {
+        Program {
+            arguments: vec![region],
+            instructions,
+        }
+        .verify_values(POLICY, Type::U32, v)
+    };
+    for region in [A, TypedArena(2, 1)] {
+        for (value, error) in [
+            (Register(2), Error::TypeMismatch),
+            (Register(3), Error::InvalidRegister),
+            (Register(4), Error::InvalidRegister),
+            (Payload(2, 0), Error::Uninitialized),
+        ] {
+            let result = check(
+                region,
+                vec![NODE, WHOLE, READ, Return(value)],
+                enum_values(2),
+            );
+            assert_eq!(result.unwrap_err().reason, error);
+        }
+    }
+    for op in [
+        Let(1, NodeValue(0, Register(0), Some(0))),
+        Let(1, Field(0, Register(0), None)),
+    ] {
+        let result = check(A, vec![NODE, op, READ, DONE], enum_values(2));
+        assert_eq!(result.unwrap_err().reason, Error::InvalidArgument);
+    }
+    for (fields, error) in [
+        (vec![Register(2), Register(5)], None),
+        (vec![Register(3), Register(5)], Some(Error::InvalidRegister)),
+        (vec![Constant(0), Register(5)], Some(Error::TypeMismatch)),
+        (
+            vec![Register(2), Register(3), Register(4), Register(5)],
+            Some(Error::TypeMismatch),
+        ),
+    ] {
+        let mut values = enum_values(2);
+        values.records.push(Group {
+            id: 1,
+            pc: 3,
+            fields: fields.into_iter().enumerate().collect(),
+        });
+        let result = check(
+            TypedArena(2, 1),
+            vec![
+                NODE,
+                WHOLE,
+                READ,
+                Let(6, NodeValue(0, Register(0), None)),
+                WriteNode {
+                    slot: 6,
+                    value: Record(0),
+                },
+                DONE,
+            ],
+            values,
+        );
+        assert_eq!(result.err().map(|e| e.reason), error);
+    }
+}
+
+#[test]
+fn enum_node_limits_charge_raw_words_and_local_slots_independently() {
+    // At width 16 the trailing reference would overflow the record budget.
+    assert!(!enum_values(15).definitions.is_valid());
+    let v = enum_values(14);
+    assert_eq!(v.node_cells(1), Some(30));
+    assert_eq!(v.width(Type::Struct(1)), Some(16));
+    assert_eq!(v.node_cells(0), Some(29));
+    let args = vec![A, Typed(Type::Enum(0))];
+    for read in [false, true] {
+        // The slot and 29 private words are always needed, plus 15 registers on read.
+        let registers = if read { 45 } else { 30 };
+        for limit in [64, 65] {
+            let slot = limit - registers;
+            let mut instructions = vec![NODE];
+            instructions.extend((1..slot).map(|dst| Let(dst, Copy(Constant(0)))));
+            instructions.push(Let(slot, NodeValue(0, Register(0), None)));
+            instructions.push(if read {
+                ReadNode {
+                    dst: slot + 1,
+                    slot,
+                }
+            } else {
+                WriteNode {
+                    slot,
+                    value: Scalar(1),
+                }
+            });
+            instructions.push(DONE);
+            let mut stream = ExpansionLimits::default();
+            let streamed = instructions
+                .iter()
+                .try_for_each(|&op| stream.charge_values(&args, POLICY, op, &v));
+            let result = Program {
+                arguments: args.clone(),
+                instructions,
+            }
+            .verify_values(POLICY, Type::U32, v.clone());
+            assert_eq!(
+                result.as_ref().err().map(|e| &e.reason),
+                streamed.as_ref().err()
+            );
+            if limit == 64 {
+                assert_eq!(result.unwrap().registers().len(), limit);
+            } else {
+                assert_eq!(streamed, Err(Error::TooManyRegisters));
+            }
         }
     }
 }

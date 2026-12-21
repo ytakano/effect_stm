@@ -267,7 +267,7 @@ fn parse_fields(id: Ident, input: ParseStream, variant: bool) -> Result<StructDe
 
 type EmbeddedField = (usize, usize, Ident);
 
-// Resolve embedded records after parsing the module, so declaration order
+// Resolve embedded types after parsing the module, so declaration order
 // is immaterial. Enum payloads and container elements remain scalar-only.
 fn parse_record(
     id: Ident,
@@ -517,10 +517,14 @@ fn parse_module(
             let target = ids
                 .get(&name.to_string())
                 .ok_or_else(|| Error::new(name.span(), "unknown field type"))?;
+            let ty = match definitions[*target] {
+                TypeDef::Struct(_) => Type::Struct(*target),
+                TypeDef::Enum(_) => Type::Enum(*target),
+            };
             let TypeDef::Struct(def) = &mut definitions[id] else {
                 unreachable!()
             };
-            def.fields[field].1 = Type::Struct(*target);
+            def.fields[field].1 = ty;
         }
     }
     let declarations = Values {
@@ -530,7 +534,7 @@ fn parse_module(
     if !declarations.definitions.is_valid() {
         return Err(Error::new(
             module.span(),
-            "invalid type declaration: expected scalar fields, self references or embedded scalar records with total width <= 16",
+            "invalid type declaration: expected scalar fields, enums, self references or embedded scalar records with total width <= 16",
         ));
     }
     let mut programs = HashMap::new();
@@ -770,7 +774,12 @@ impl Builder<'_> {
                             let (index, (_, ty, _, _)) = self
                                 .values
                                 .projections(record)
-                                .unwrap()
+                                .ok_or_else(|| {
+                                    Error::new(
+                                        field.span(),
+                                        "enum nodes have no addressable fields",
+                                    )
+                                })?
                                 .enumerate()
                                 .find(|(_, (_, _, n, c))| field == *n && child.as_deref() == *c)
                                 .ok_or_else(|| Error::new(field.span(), "unknown node field"))?;
@@ -916,13 +925,11 @@ impl Builder<'_> {
                         let name = name(&args)?;
                         match self.declared_type(&name)? {
                             Type::U32 => {}
-                            Type::Struct(id) if self.values.node_cells(id).is_some() => {
-                                record = Some(id)
-                            }
+                            Type::Struct(id) | Type::Enum(id) => record = Some(id),
                             _ => {
                                 return Err(Error::new(
                                     name.span(),
-                                    "expected u32 or a DSL struct",
+                                    "expected u32 or a DSL struct or enum",
                                 ));
                             }
                         }
@@ -1198,19 +1205,24 @@ impl Builder<'_> {
                 let record = self.values.records[i].clone();
                 let mut components = Vec::new();
                 for &(_, v) in record.fields.iter() {
-                    components.push(self.assign(span, Expression::Copy(v))?);
+                    components.push(self.copy_operand(span, v)?);
                 }
                 return Ok(self.record(record.id, components));
             }
-            if let Type::Enum(id) = self.value_type(value) {
-                let dst = self.types.len();
-                self.allocate(span, Type::Enum(id))?;
-                self.emit(span, Instruction::CopyEnum { dst, id, value })?;
-                return Ok(Value::Register(dst));
-            }
-            self.assign(span, Expression::Copy(value))
+            self.copy_operand(span, value)
         } else {
             Ok(value)
+        }
+    }
+
+    fn copy_operand(&mut self, span: Span, value: Value) -> Result<Value> {
+        if let Type::Enum(id) = self.value_type(value) {
+            let dst = self.types.len();
+            self.allocate(span, Type::Enum(id))?;
+            self.emit(span, Instruction::CopyEnum { dst, id, value })?;
+            Ok(Value::Register(dst))
+        } else {
+            self.assign(span, Expression::Copy(value))
         }
     }
 
@@ -2034,7 +2046,16 @@ impl Builder<'_> {
         }
         self.emit(span, Instruction::ReadNode { dst, slot })?;
         Ok(match ty {
-            Type::Struct(id) => self.record(id, (dst..self.types.len()).map(Value::Register)),
+            Type::Struct(id) => {
+                // A nested enum is one operand, independent of its reserved width.
+                let fields = self.types[dst..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| **t != Type::EnumPayload)
+                    .map(|(offset, _)| Value::Register(dst + offset))
+                    .collect::<Vec<_>>();
+                self.record(id, fields)
+            }
             _ => Value::Register(dst),
         })
     }

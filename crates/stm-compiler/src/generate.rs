@@ -155,19 +155,42 @@ fn emit(
     let segmented = transactions
         .iter()
         .any(|tx| tx.program.arguments().iter().any(|arg| arg.is_segmented()));
+    let codecs = definitions.into_iter().flat_map(|v| {
+        v.definitions.iter().enumerate().filter_map(|(id, def)| {
+            let stm_ir::TypeDef::Enum(e) = def else {
+                return None;
+            };
+            let name = Ident::new(&e.name, Span::call_site());
+            let methods = crate::containers::codec_methods(id, &v.definitions, v.node_cells(id)?);
+            Some(quote! {
+                const _: () = {
+                    use #runtime::containers as __c;
+                    use #runtime::__core::{primitive as __p, result::Result as __r};
+                    use #runtime::__core::iter::Iterator as _;
+                    impl EnumValue for super::#name { #methods }
+                };
+            })
+        })
+    });
     let node_types = definitions
         .into_iter()
         .flat_map(|v| {
+            let seal = &seal;
             v.definitions
                 .iter()
                 .enumerate()
                 .filter_map(move |(id, def)| {
                     let cells = v.node_cells(id)?;
-                    let checks = v.node_fields(Type::Struct(id))?.filter_map(|f| {
+                    let checks = v.node_fields(v.node_type(id)?)?.filter_map(|f| {
                         let j = f.word;
                         match f.ty {
                             Type::Bool => Some(quote!(&& _words[#j] <= 1)),
                             Type::NodeRef(_) => Some(quote!(&& _words[#j] <= _len)),
+                            Type::Enum(id) => {
+                                let ty = Ident::new(v.definitions[id].name(), Span::call_site());
+                                let end = j + f.words();
+                                Some(quote!(&& <#ty as #seal::EnumValue>::decode(&_words[#j..#end]).is_ok()))
+                            }
                             _ => None,
                         }
                     });
@@ -198,6 +221,8 @@ fn emit(
             pub mod #name {
                 use #runtime::{Attempt, AttemptState, Backend, Error, Fault, Policy, Report};
                 use #runtime::__core::{convert::TryFrom, ops::ControlFlow, primitive, ptr, result::Result::{self, Ok, Err}};
+                #[allow(unused_imports)]
+                use super::#seal::EnumValue as _EnumValue;
                 #api
             }
         }
@@ -209,7 +234,14 @@ fn emit(
     quote! {
         pub mod #name {
             #(#types)*
-            mod #seal { pub trait Sealed {} }
+            mod #seal {
+                pub trait Sealed {}
+                pub trait EnumValue: #runtime::__core::marker::Sized {
+                    fn encode(self, out:&mut [#u32]);
+                    fn decode(input:&[#u32])->#runtime::containers::Result<Self>;
+                }
+                #(#codecs)*
+            }
             #[doc(hidden)]
             pub trait #node_value: #seal::Sealed {
                 const CELLS: #usize;
@@ -1108,7 +1140,10 @@ fn node_access(
             .unwrap();
         for f in program.values().node_fields(ty).unwrap() {
             if matches!(f.ty, Type::U32 | Type::NodeRef(_)) {
-                direct[f.word] = Some(f.index);
+                direct[f.word] = Some(match op {
+                    Instruction::ReadNode { .. } => f.register,
+                    _ => f.index,
+                });
             }
         }
     }
@@ -1140,10 +1175,15 @@ fn node_access(
             quote!(if #word > 1 {return Err(Fault::OutOfBounds);})
         }
         (Instruction::ReadNode { dst, .. }, Restore(f)) => {
-            let reg = register(dst + f.index);
+            let reg = register(dst + f.register);
             let low = raw(f.word);
             let high = raw(f.word + 1);
             let decoded = match f.ty {
+                Type::Enum(_) => {
+                    let ty = rust_type(program, f.ty);
+                    let words = (f.word..f.word + f.words()).map(raw);
+                    quote!(<#ty as _EnumValue>::decode(&[#(#words),*]).map_err(|_| Fault::OutOfBounds)?)
+                }
                 Type::Bool => quote!(#low != 0),
                 Type::I32 => quote!(#low as primitive::i32),
                 Type::U64 | Type::I64 => {
@@ -1156,6 +1196,17 @@ fn node_access(
         }
         (Instruction::WriteNode { value: v, .. }, Encode(f) | EncodeHigh(f)) => {
             let field = source(v, f.index);
+            if let Type::Enum(_) = f.ty {
+                let n = f.words();
+                let words = (f.word..f.word + n).map(raw);
+                return quote!(
+                    let [#(#words),*] = {
+                        let mut _encoded = [0u32; #n];
+                        _EnumValue::encode(#field, &mut _encoded);
+                        _encoded
+                    };
+                );
+            }
             let high = matches!(step, EncodeHigh(_));
             let word = raw(f.word + usize::from(high));
             if high {

@@ -37,6 +37,54 @@ pub(super) fn parse(id: Ident, input: ParseStream) -> Result<EnumDef> {
     })
 }
 
+pub(super) fn variant(def: &EnumDef, input: ParseStream) -> Result<usize> {
+    input.parse::<Token![::]>()?;
+    let variant = name(input)?;
+    def.variants
+        .iter()
+        .position(|v| variant == v.name)
+        .ok_or_else(|| Error::new(variant.span(), "unknown enum variant"))
+}
+
+pub(super) fn pattern(
+    def: &StructDef,
+    input: ParseStream,
+    mut bind: impl FnMut(Ident, usize) -> Result<()>,
+) -> Result<()> {
+    if def.fields.is_empty() {
+        return Ok(());
+    }
+    let pattern;
+    let braces = braced!(pattern in input);
+    let mut bound = vec![false; def.fields.len()];
+    while !pattern.is_empty() {
+        let field = name(&pattern)?;
+        let index = def
+            .fields
+            .iter()
+            .position(|(n, _)| field == n)
+            .ok_or_else(|| Error::new(field.span(), "unknown pattern field"))?;
+        if bound[index] {
+            return Err(Error::new(field.span(), "duplicate pattern field"));
+        }
+        bound[index] = true;
+        let alias = if pattern.peek(Token![:]) {
+            pattern.parse::<Token![:]>()?;
+            name(&pattern)?
+        } else {
+            field
+        };
+        bind(alias, index)?;
+        if !pattern.is_empty() {
+            pattern.parse::<Token![,]>()?;
+        }
+    }
+    if bound.contains(&false) {
+        return Err(Error::new(braces.span.close(), "missing pattern field"));
+    }
+    Ok(())
+}
+
 impl Builder<'_> {
     pub(super) fn allocate(&mut self, span: proc_macro2::Span, ty: Type) -> Result<()> {
         if self.types.len() + self.values.width(ty).unwrap() > MAX_REGISTERS {
@@ -50,17 +98,7 @@ impl Builder<'_> {
         let Type::Enum(id) = self.declared_type(ty)? else {
             return Err(Error::new(ty.span(), "expected an enum type"));
         };
-        input.parse::<Token![::]>()?;
-        let variant = name(input)?;
-        let tag = self
-            .values
-            .definitions
-            .enumeration(id)
-            .unwrap()
-            .variants
-            .iter()
-            .position(|v| variant == v.name)
-            .ok_or_else(|| Error::new(variant.span(), "unknown enum variant"))?;
+        let tag = variant(self.values.definitions.enumeration(id).unwrap(), input)?;
         Ok((id, tag))
     }
 
@@ -102,38 +140,12 @@ impl Builder<'_> {
     fn pattern(&mut self, input: ParseStream, id: usize, tag: usize, start: usize) -> Result<()> {
         let definitions = self.values.definitions.clone();
         let def = &definitions.enumeration(id).unwrap().variants[tag];
-        if def.fields.is_empty() {
-            return Ok(());
+        pattern(def, input, |alias, index| {
+            self.bind(alias, Binding::Value(Value::Payload(start, index)))
+        })?;
+        if !def.fields.is_empty() {
+            self.payload_types.insert(start, (id, tag));
         }
-        let pattern;
-        let braces = braced!(pattern in input);
-        let mut bound = vec![false; def.fields.len()];
-        while !pattern.is_empty() {
-            let field = name(&pattern)?;
-            let index = def
-                .fields
-                .iter()
-                .position(|(n, _)| field == n)
-                .ok_or_else(|| Error::new(field.span(), "unknown pattern field"))?;
-            if bound[index] {
-                return Err(Error::new(field.span(), "duplicate pattern field"));
-            }
-            bound[index] = true;
-            let alias = if pattern.peek(Token![:]) {
-                pattern.parse::<Token![:]>()?;
-                name(&pattern)?
-            } else {
-                field
-            };
-            self.bind(alias, Binding::Value(Value::Payload(start, index)))?;
-            if !pattern.is_empty() {
-                pattern.parse::<Token![,]>()?;
-            }
-        }
-        if bound.contains(&false) {
-            return Err(Error::new(braces.span.close(), "missing pattern field"));
-        }
-        self.payload_types.insert(start, (id, tag));
         Ok(())
     }
 

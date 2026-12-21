@@ -493,5 +493,7 @@ pub mod catalog_oracle;
 mod fixture;
 #[path = "oracle/pool.rs"]
 pub mod pool_oracle;
+#[path = "differential/state_values.rs"]
+mod state_values;
 #[path = "oracle/structures.rs"]
 pub mod structure_oracle;

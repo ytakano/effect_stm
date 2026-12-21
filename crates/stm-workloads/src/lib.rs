@@ -90,3 +90,7 @@ pub mod bench_containers;
 #[path = "named_references.rs"]
 mod named_reference_transactions;
 pub use named_reference_transactions::named_references;
+
+#[path = "states.rs"]
+mod state_transactions;
+pub use state_transactions::states;

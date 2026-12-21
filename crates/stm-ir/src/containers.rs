@@ -11,6 +11,8 @@ pub enum Ty {
     Unit,
 }
 
+pub const MAX_EXPRESSION_DEPTH: usize = 32;
+
 const WORD: Ty = Ty::Value(Type::U32);
 const BOOL: Ty = Ty::Value(Type::Bool);
 
@@ -105,6 +107,14 @@ pub struct Bounds {
 }
 
 impl Bounds {
+    /// Only one path is executed, so each resource has its own maximum.
+    pub fn include_path(&mut self, path: Self) {
+        self.reads = self.reads.max(path.reads);
+        self.writes = self.writes.max(path.writes);
+        self.ticks = self.ticks.max(path.ticks);
+        self.temp_words = self.temp_words.max(path.temp_words);
+    }
+
     pub fn append(&mut self, rhs: Self) -> Option<()> {
         self.reads = self.reads.checked_add(rhs.reads)?;
         self.writes = self.writes.checked_add(rhs.writes)?;
@@ -321,6 +331,16 @@ pub enum Step {
     Binary(Binary, usize, usize),
     Not(usize),
     Project(usize, String),
+    /// Arms are indexed by tag. Each arm extends the preceding registers
+    /// with the selected payload in declaration order, then its own steps.
+    /// Only a Yield result escapes. None means all arms exit the transaction.
+    Match {
+        subject: usize,
+        id: usize,
+        arms: Vec<Vec<Step>>,
+        output: Option<Ty>,
+    },
+    Yield(usize),
     Guard(usize, Option<usize>),
     Check(usize),
     Abort(usize),

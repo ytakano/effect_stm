@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use stm_ir::{
     Definitions, StructDef, Type, Value as Literal,
-    containers::{Binary, Kind, Method, Operation, Step, Store, Ty},
+    containers::{Binary, Kind, MAX_EXPRESSION_DEPTH, Method, Operation, Step, Store, Ty},
 };
 use stm_spi::Fault;
 
@@ -402,6 +402,11 @@ pub trait Observer {
 
 impl Observer for () {}
 
+enum Exit {
+    Return(Value),
+    Yield(Ty, Value),
+}
+
 /// An initially empty instance of a declared store. All variables start at zero.
 #[derive(Clone)]
 pub struct Model<'a> {
@@ -512,7 +517,28 @@ impl<'a> Model<'a> {
             return Err(Failure::Invalid);
         }
         let mut pending = self.clone();
-        let mut regs: Vec<(Ty, Value)> = Vec::with_capacity(code.len());
+        let mut regs = Vec::with_capacity(code.len());
+        let Exit::Return(value) = pending.block(signature, code, inputs, observer, &mut regs, 0)?
+        else {
+            return Err(Failure::Invalid);
+        };
+        self.fields = pending.fields;
+        Ok(value)
+    }
+
+    fn block(
+        &mut self,
+        signature: &[Ty],
+        code: &[Step],
+        inputs: &[Value],
+        observer: &mut impl Observer,
+        regs: &mut Vec<(Ty, Value)>,
+        depth: usize,
+    ) -> Result<Exit> {
+        if depth >= MAX_EXPRESSION_DEPTH {
+            return Err(Failure::Invalid);
+        }
+        let defs = self.schema.definitions();
         for step in code {
             if !matches!(step, Step::Param(_)) {
                 observer.tick()?;
@@ -553,7 +579,7 @@ impl<'a> Model<'a> {
                         args.push(v);
                     }
                     let (ty, _) = self.schema.verify(*op, &types).ok_or(Failure::Invalid)?;
-                    let logical = pending.apply(*op, &args);
+                    let logical = self.apply(*op, &args);
                     observer.operation(self.schema, *op, &args, &logical)?;
                     (ty, logical?)
                 }
@@ -566,6 +592,53 @@ impl<'a> Model<'a> {
                     x.binary(*ty, *op, y)?
                 }
                 Step::Not(i) => (BOOL, Value::Bool(!reg(*i)?.1.boolean()?)),
+                Step::Match {
+                    subject,
+                    id,
+                    arms,
+                    output,
+                } => {
+                    let (ty, value) = reg(*subject)?;
+                    let Value::Enum {
+                        id: actual,
+                        tag,
+                        fields,
+                    } = value
+                    else {
+                        return Err(Failure::Invalid);
+                    };
+                    let def = defs.enumeration(*id).ok_or(Failure::Invalid)?;
+                    if actual != id
+                        || *ty != Ty::Value(Type::Enum(*id))
+                        || arms.len() != def.variants.len()
+                    {
+                        return Err(Failure::Invalid);
+                    }
+                    let arm = arms.get(*tag).ok_or(Failure::Invalid)?;
+                    let payload = &def.variants[*tag].fields;
+                    if fields.len() != payload.len() {
+                        return Err(Failure::Invalid);
+                    }
+                    let base = regs.len();
+                    let fields = fields.clone();
+                    regs.extend(
+                        payload
+                            .iter()
+                            .zip(fields)
+                            .map(|((_, t), v)| (Ty::Value(*t), v)),
+                    );
+                    let exit = self.block(signature, arm, inputs, observer, regs, depth + 1)?;
+                    regs.truncate(base);
+                    match exit {
+                        Exit::Return(_) => return Ok(exit),
+                        Exit::Yield(t, v) if *output == Some(t) && t != Ty::Unit => (t, v),
+                        _ => return Err(Failure::Invalid),
+                    }
+                }
+                Step::Yield(i) => {
+                    let (t, v) = reg(*i)?;
+                    return Ok(Exit::Yield(*t, v.clone()));
+                }
                 Step::Guard(i, code) => {
                     if reg(*i)?.1.boolean()? {
                         let fault = match code {
@@ -584,11 +657,7 @@ impl<'a> Model<'a> {
                 }
                 Step::Abort(i) => return Err(Failure::Stm(Fault::Aborted(reg(*i)?.1.word()?))),
                 Step::Retry => return Err(Failure::Stm(Fault::WouldBlock)),
-                Step::Return(i) => {
-                    let value = reg(*i)?.1.clone();
-                    self.fields = pending.fields;
-                    return Ok(value);
-                }
+                Step::Return(i) => return Ok(Exit::Return(reg(*i)?.1.clone())),
             };
             regs.push(result);
         }

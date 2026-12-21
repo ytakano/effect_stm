@@ -181,7 +181,8 @@ pub enum NodeStep {
     /// Check a nullable arena reference stored in a complete node.
     CheckRef(usize, Value),
     Restore(NodeField),
-    /// The only word or the low word, followed by the high word if wide.
+    /// Encode the entire padded enum, or the first word of a scalar.
+    /// Wide scalars alone receive a separate EncodeHigh step.
     Encode(NodeField),
     EncodeHigh(NodeField),
 }
@@ -253,7 +254,7 @@ impl NodeOperation {
         } else {
             for field in fields.clone().filter(encoded) {
                 op.steps.push(Encode(field));
-                if field.words() == 2 {
+                if matches!(field.ty, Type::U64 | Type::I64) {
                     op.steps.push(EncodeHigh(field));
                 }
             }
@@ -268,9 +269,10 @@ impl NodeOperation {
         // generation first, even when the RHS freed and reallocated it.
         for field in fields.filter(|f| matches!(f.ty, Type::NodeRef(_))) {
             let reference = match instruction {
-                Instruction::ReadNode { dst, .. } => {
-                    Value::Register(dst.checked_add(field.index).ok_or(Error::InvalidRegister)?)
-                }
+                Instruction::ReadNode { dst, .. } => Value::Register(
+                    dst.checked_add(field.register)
+                        .ok_or(Error::InvalidRegister)?,
+                ),
                 Instruction::WriteNode {
                     value: Value::Record(i),
                     ..
@@ -476,6 +478,7 @@ impl NodeOperation {
                 // Each restored field has an outer SSA result. Count its
                 // private input words here. u32 uses its read result directly.
                 Restore(field) => registers += field.words(),
+                Encode(field) if matches!(field.ty, Type::Enum(_)) => registers += field.words(),
                 Encode(_) | EncodeHigh(_) => registers += 1,
                 CheckBool(_) | CheckRef(..) => {}
                 WriteIndex | WriteFreeCount | PopHead | MarkUsed | Clear(_) | MarkFree

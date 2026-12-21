@@ -204,8 +204,8 @@ impl Definitions {
             .copied()
     }
 
-    /// Nodes may contain references to themselves and embedded scalar records.
-    /// Neither kind is a plain value at the transaction ABI.
+    /// Records with self references, embedded scalar records or enum fields
+    /// are local to the transaction, outside its public ABI.
     pub fn is_node(&self, id: usize) -> bool {
         self.structure(id)
             .is_some_and(|d| d.fields.iter().any(|f| !f.1.is_scalar()))
@@ -227,6 +227,16 @@ impl Definitions {
                 width += match *ty {
                     t if t.is_scalar() => 1,
                     Type::NodeRef(id) if owner == Some(id) => 1,
+                    Type::Enum(id) if owner.is_some() => {
+                        let Some(TypeDef::Enum(inner)) = types.get(id) else {
+                            return Err(Error::InvalidType);
+                        };
+                        // A forward declaration may not have been validated yet.
+                        if inner.variants.len() > MAX_VARIANTS {
+                            return Err(Error::InvalidType);
+                        }
+                        inner.width().ok_or(Error::InvalidType)?
+                    }
                     Type::Struct(id) if owner.is_some() => {
                         let Some(TypeDef::Struct(inner)) = types.get(id) else {
                             return Err(Error::InvalidType);
@@ -284,89 +294,75 @@ impl Definitions {
     }
 }
 
-/// Position relative to the selected value. A single projected scalar starts
-/// at field zero and word zero, even when its parent has preceding fields.
+fn scalar_words(ty: Type) -> usize {
+    match ty {
+        Type::U64 | Type::I64 => 2,
+        _ => 1,
+    }
+}
+
+impl EnumDef {
+    // A local enum reserves a tag and one register per payload field.
+    fn width(&self) -> Option<usize> {
+        self.variants
+            .iter()
+            .map(|v| v.fields.len())
+            .max()?
+            .checked_add(1)
+    }
+
+    // Storage uses a tag followed by enough words for the widest variant.
+    // The widest variant in words may differ from the one in registers.
+    fn words(&self) -> usize {
+        1 + self
+            .variants
+            .iter()
+            .map(|v| v.fields.iter().map(|f| scalar_words(f.1)).sum::<usize>())
+            .max()
+            .expect("validated enum")
+    }
+}
+
+/// Position relative to the selected value. A projected field starts at zero
+/// in all three coordinate systems. Enums are never split into operands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeField {
+    /// Dense index into the flattened record operands.
     pub index: usize,
+    /// Local register offset including any preceding reserved payload slots.
+    pub register: usize,
+    /// Offset in the shared representation.
     pub word: usize,
     pub ty: Type,
+    pub words: usize,
 }
 
 impl NodeField {
-    pub(crate) fn words(self) -> usize {
-        match self.ty {
-            Type::U64 | Type::I64 => 2,
-            _ => 1,
-        }
+    pub fn words(self) -> usize {
+        self.words
     }
 }
 
 impl Values {
-    /// Scalar and reference leaves are stored in declaration order.
-    /// The sum is at most twice MAX_SCALARS, independently of the Rust ABI.
-    pub fn node_fields(&self, ty: Type) -> Option<impl Iterator<Item = NodeField> + Clone + '_> {
-        if !ty.is_scalar() && !matches!(ty, Type::Struct(_)) {
-            return None;
-        }
-        Some(
-            self.components(ty)?
-                .enumerate()
-                .scan(0, |next, (index, ty)| {
-                    let field = NodeField {
-                        index,
-                        word: *next,
-                        ty,
-                    };
-                    *next += field.words();
-                    Some(field)
-                }),
-        )
-    }
-
-    pub fn node_cells(&self, id: usize) -> Option<usize> {
-        Some(
-            self.node_fields(Type::Struct(id))?
-                .map(NodeField::words)
-                .sum(),
-        )
-    }
-
-    pub fn width(&self, ty: Type) -> Option<usize> {
+    pub fn node_type(&self, id: usize) -> Option<Type> {
         self.definitions.0.index.as_ref().ok()?;
-        match ty {
-            t if t.is_scalar() || matches!(t, Type::Ref(_)) => Some(1),
-            Type::Struct(id) => Some(
-                self.definitions
-                    .structure(id)?
-                    .fields
-                    .iter()
-                    .map(|f| match f.1 {
-                        Type::Struct(child) => {
-                            self.definitions.structure(child).unwrap().fields.len()
-                        }
-                        _ => 1,
-                    })
-                    .sum(),
-            ),
-            Type::Enum(id) => Some(
-                1 + self
-                    .definitions
-                    .enumeration(id)?
-                    .variants
-                    .iter()
-                    .map(|v| v.fields.len())
-                    .max()?,
-            ),
-            _ => None,
-        }
+        Some(match self.definitions.get(id)? {
+            TypeDef::Struct(_) => Type::Struct(id),
+            TypeDef::Enum(_) => Type::Enum(id),
+        })
     }
 
-    pub fn components(&self, ty: Type) -> Option<impl Iterator<Item = Type> + Clone + '_> {
-        let width = self.width(ty)?;
+    /// Flatten scalar records but keep each enum as one nominal operand.
+    pub(crate) fn operands(&self, ty: Type) -> Option<impl Iterator<Item = Type> + Clone + '_> {
+        self.definitions.0.index.as_ref().ok()?;
         let fields = match ty {
             Type::Struct(id) => &self.definitions.structure(id)?.fields[..],
-            _ => &[],
+            Type::Enum(id) => {
+                self.definitions.enumeration(id)?;
+                &[]
+            }
+            t if t.is_scalar() || matches!(t, Type::Ref(_)) => &[],
+            _ => return None,
         };
         let leaves = fields.iter().flat_map(move |f| {
             let children = match f.1 {
@@ -375,12 +371,63 @@ impl Values {
             };
             children.iter().map(|f| f.1)
         });
+        Some(leaves.chain(fields.is_empty().then_some(ty)))
+    }
+
+    fn operand_width(&self, ty: Type) -> usize {
+        match ty {
+            Type::Enum(id) => self.definitions.enumeration(id).unwrap().width().unwrap(),
+            _ => 1,
+        }
+    }
+
+    /// Storage spans at most twice MAX_SCALARS, independently of the Rust ABI.
+    pub fn node_fields(&self, ty: Type) -> Option<impl Iterator<Item = NodeField> + Clone + '_> {
+        if matches!(ty, Type::Ref(_)) {
+            return None;
+        }
         Some(
-            leaves.chain(
-                (0..if fields.is_empty() { width } else { 0 })
-                    .map(move |i| if i > 0 { Type::EnumPayload } else { ty }),
-            ),
+            self.operands(ty)?
+                .enumerate()
+                .scan((0, 0), move |(word, register), (index, ty)| {
+                    let words = match ty {
+                        Type::Enum(id) => self.definitions.enumeration(id).unwrap().words(),
+                        _ => scalar_words(ty),
+                    };
+                    let field = NodeField {
+                        index,
+                        register: *register,
+                        word: *word,
+                        ty,
+                        words,
+                    };
+                    *word += words;
+                    *register += self.operand_width(ty);
+                    Some(field)
+                }),
         )
+    }
+
+    pub fn node_cells(&self, id: usize) -> Option<usize> {
+        Some(
+            self.node_fields(self.node_type(id)?)?
+                .map(NodeField::words)
+                .sum(),
+        )
+    }
+
+    pub fn width(&self, ty: Type) -> Option<usize> {
+        Some(self.operands(ty)?.map(|t| self.operand_width(t)).sum())
+    }
+
+    /// Register types include the inaccessible slots reserved after each enum.
+    pub fn components(&self, ty: Type) -> Option<impl Iterator<Item = Type> + Clone + '_> {
+        Some(self.operands(ty)?.flat_map(move |t| {
+            std::iter::once(t).chain(std::iter::repeat_n(
+                Type::EnumPayload,
+                self.operand_width(t) - 1,
+            ))
+        }))
     }
 
     /// Bind self references only when reading a node in a concrete region.
@@ -396,7 +443,7 @@ impl Values {
     }
 
     /// Preorder indices name both an embedded record and each of its leaves.
-    /// The flat index addresses registers, never a raw storage word.
+    /// The flat index addresses record operands, never registers or storage words.
     pub fn projections(
         &self,
         id: usize,
