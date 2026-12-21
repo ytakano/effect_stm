@@ -1,0 +1,52 @@
+32-seq_cst-c05	complete	36
+32-seq_cst-c06	complete	42
+32-seq_cst-c07	complete	26
+32-seq_cst-c07-reverse	complete	26
+32-seq_cst-c07-abort	complete	26
+32-seq_cst-c05-lock-cas	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+32-seq_cst-c05-validate	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+32-seq_cst-c06-clock-cas	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+32-seq_cst-c06-validate	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+32-seq_cst-c07-new	reached	!history[1].returned[1] || history[1].observed[0] != NEXT_X
+32-seq_cst-c07-reverse-new	reached	!history[1].returned[1] || history[1].observed[0] != NEXT_X
+32-seq_cst-c07-abort-new	reached	!history[1].returned[1] || history[1].observed[0] != NEXT_X
+32-seq_cst-c07-aborted	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+32-release-c05	complete	36
+32-release-c06	complete	42
+32-release-c07	complete	26
+32-release-c07-reverse	complete	26
+32-release-c07-abort	complete	26
+32-release-c05-lock-cas	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+32-release-c05-validate	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+32-release-c06-clock-cas	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+32-release-c06-validate	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+32-release-c07-new	reached	!history[1].returned[1] || history[1].observed[0] != NEXT_X
+32-release-c07-reverse-new	reached	!history[1].returned[1] || history[1].observed[0] != NEXT_X
+32-release-c07-abort-new	reached	!history[1].returned[1] || history[1].observed[0] != NEXT_X
+32-release-c07-aborted	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+64-seq_cst-c05	complete	36
+64-seq_cst-c06	complete	42
+64-seq_cst-c07	complete	26
+64-seq_cst-c07-reverse	complete	26
+64-seq_cst-c07-abort	complete	26
+64-seq_cst-c05-lock-cas	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+64-seq_cst-c05-validate	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+64-seq_cst-c06-clock-cas	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+64-seq_cst-c06-validate	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+64-seq_cst-c07-new	reached	!history[1].returned[1] || history[1].observed[0] != NEXT_X
+64-seq_cst-c07-reverse-new	reached	!history[1].returned[1] || history[1].observed[0] != NEXT_X
+64-seq_cst-c07-abort-new	reached	!history[1].returned[1] || history[1].observed[0] != NEXT_X
+64-seq_cst-c07-aborted	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+64-release-c05	complete	36
+64-release-c06	complete	42
+64-release-c07	complete	26
+64-release-c07-reverse	complete	26
+64-release-c07-abort	complete	26
+64-release-c05-lock-cas	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+64-release-c05-validate	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+64-release-c06-clock-cas	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+64-release-c06-validate	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS
+64-release-c07-new	reached	!history[1].returned[1] || history[1].observed[0] != NEXT_X
+64-release-c07-reverse-new	reached	!history[1].returned[1] || history[1].observed[0] != NEXT_X
+64-release-c07-abort-new	reached	!history[1].returned[1] || history[1].observed[0] != NEXT_X
+64-release-c07-aborted	reached	history[0].result != PROBE_STATUS && history[1].result != PROBE_STATUS

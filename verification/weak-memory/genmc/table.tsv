@@ -1,0 +1,8 @@
+seq_cst-reuse	complete	13
+seq_cst-cancel	complete	11
+seq_cst-late	reached	!late
+seq_cst-read-new	reached	!read_new
+release-reuse	complete	13
+release-cancel	complete	11
+release-late	reached	!late
+release-read-new	reached	!read_new

@@ -1,0 +1,16 @@
+baseline-read	complete	15
+baseline-upgrade	complete	19
+baseline-partial	reached	!partial
+baseline-upgraded	reached	!upgraded
+fixed-release-read	complete	15
+fixed-release-upgrade	complete	19
+fixed-release-partial	reached	!partial
+fixed-release-upgraded	reached	!upgraded
+segmented-release-read	complete	15
+segmented-release-upgrade	complete	19
+segmented-release-partial	reached	!partial
+segmented-release-upgraded	reached	!upgraded
+segmented-publish-read	complete	15
+segmented-publish-upgrade	complete	19
+segmented-publish-partial	reached	!partial
+segmented-publish-upgraded	reached	!upgraded
