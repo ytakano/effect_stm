@@ -21,6 +21,9 @@ pub struct Run {
     pub run_id: String,
     environment_id: String,
     pub backend: String,
+    pub measured_id: String,
+    pub version_bits: u32,
+    pub backend_version_bits: Option<u32>,
     backend_config: String,
     pub mode: Mode,
     execution: String,
@@ -65,12 +68,19 @@ pub struct Trial<'a> {
 
 impl Trial<'_> {
     pub fn id(&self) -> String {
-        self.group.id(self.limit, self.backend.id)
+        self.group.id(
+            self.limit,
+            self.backend.id,
+            self.manifest.config.version_bits,
+        )
     }
 
     pub fn check(&self, data: &Measurement) -> Result<()> {
         ensure!(
-            data.backend == self.backend.id && data.measured_id == self.backend.measured_id,
+            data.backend == self.backend.id
+                && data.measured_id == self.backend.measured_id
+                && data.version_bits == self.manifest.config.version_bits
+                && data.backend_version_bits == self.backend.backend_version_bits,
             bounded_message(format_args!(
                 "measured backend mismatch: expected {}, got {:?}",
                 self.backend.id, data.backend
@@ -337,6 +347,9 @@ impl Trial<'_> {
             run_id: self.id(),
             environment_id: m.environment_id.clone(),
             backend: self.backend.id.into(),
+            measured_id: data.measured_id.clone(),
+            version_bits: data.version_bits,
+            backend_version_bits: data.backend_version_bits,
             backend_config: self.backend.config.into(),
             mode: m.mode,
             execution: "aot".into(),
@@ -394,6 +407,9 @@ impl Trial<'_> {
                 && run.run_id == self.id()
                 && run.mode == m.mode
                 && run.backend == self.backend.id
+                && run.version_bits == m.config.version_bits
+                && run.backend_version_bits == self.backend.backend_version_bits
+                && run.measured_id == self.backend.measured_id
                 && run.backend_config == self.backend.config
                 && run.run_order == self.order
                 && run.workload == self.group.workload
@@ -419,7 +435,10 @@ impl Trial<'_> {
     // Check the failure status before opening a potentially missing detail file.
     pub fn check_row(&self, run: &Run) -> Result<()> {
         ensure!(
-            run.backend == self.backend.id,
+            run.backend == self.backend.id
+                && run.measured_id == self.backend.measured_id
+                && run.version_bits == self.manifest.config.version_bits
+                && run.backend_version_bits == self.backend.backend_version_bits,
             bounded_message(format_args!(
                 "run backend mismatch: expected {}, got {:?}",
                 self.backend.id, run.backend
@@ -600,7 +619,7 @@ mod tests {
 
     #[test]
     fn two_workers_can_exhaust_an_allowed_conflict_only() {
-        let backend = lookup("global-try").unwrap();
+        let backend = lookup("global-try", 32).unwrap();
         let committed = Worker {
             commits: 2,
             ..Worker::default()
@@ -627,11 +646,11 @@ mod tests {
             ..Worker::default()
         };
         let backends = [
-            lookup("tl2-bounded").unwrap(),
-            lookup("norec-bounded").unwrap(),
-            lookup("dctl-bounded").unwrap(),
-            lookup("dcotl-bounded").unwrap(),
-            lookup("multiverse-bounded").unwrap(),
+            lookup("tl2-bounded", 32).unwrap(),
+            lookup("norec-bounded", 32).unwrap(),
+            lookup("dctl-bounded", 32).unwrap(),
+            lookup("dcotl-bounded", 32).unwrap(),
+            lookup("multiverse-bounded", 32).unwrap(),
         ];
         for backend in &backends {
             check_conflicts(backend, Workload::Read8, &worker, 2, 0).unwrap();
@@ -643,7 +662,7 @@ mod tests {
             check_conflicts(backend, Workload::Mixed, &worker, 2, 0).unwrap();
         }
         check_conflicts(
-            &lookup("global-try").unwrap(),
+            &lookup("global-try", 32).unwrap(),
             Workload::Read8,
             &worker,
             2,
@@ -655,12 +674,12 @@ mod tests {
     #[test]
     fn terminal_conflicts_depend_on_the_shared_cells_and_protocol() {
         use Workload::*;
-        let tl2 = lookup("tl2-bounded").unwrap();
-        let norec = lookup("norec-bounded").unwrap();
-        let dctl = lookup("dctl-bounded").unwrap();
-        let dcotl = lookup("dcotl-bounded").unwrap();
-        let two_plsf = lookup("2plsf-bounded").unwrap();
-        let multiverse = lookup("multiverse-bounded").unwrap();
+        let tl2 = lookup("tl2-bounded", 32).unwrap();
+        let norec = lookup("norec-bounded", 32).unwrap();
+        let dctl = lookup("dctl-bounded", 32).unwrap();
+        let dcotl = lookup("dcotl-bounded", 32).unwrap();
+        let two_plsf = lookup("2plsf-bounded", 32).unwrap();
+        let multiverse = lookup("multiverse-bounded", 32).unwrap();
         for reason in [Begin, Read, WriteLock, Validation, ClockReservation] {
             let worker = Worker {
                 retry_limit: 1,
@@ -713,13 +732,13 @@ mod tests {
 
     #[test]
     fn mixed_update_only_conflicts_require_distinct_failed_transfers() {
-        let tl2 = lookup("tl2-bounded").unwrap();
-        let norec = lookup("norec-bounded").unwrap();
-        let dctl = lookup("dctl-bounded").unwrap();
-        let dcotl = lookup("dcotl-bounded").unwrap();
-        let two_plsf = lookup("2plsf-bounded").unwrap();
-        let multiverse = lookup("multiverse-bounded").unwrap();
-        let global = lookup("global-try").unwrap();
+        let tl2 = lookup("tl2-bounded", 32).unwrap();
+        let norec = lookup("norec-bounded", 32).unwrap();
+        let dctl = lookup("dctl-bounded", 32).unwrap();
+        let dcotl = lookup("dcotl-bounded", 32).unwrap();
+        let two_plsf = lookup("2plsf-bounded", 32).unwrap();
+        let multiverse = lookup("multiverse-bounded", 32).unwrap();
+        let global = lookup("global-try", 32).unwrap();
         let mut worker = Worker {
             retry_limit: 1,
             ..Worker::default()
@@ -816,7 +835,7 @@ fn bit_flip_retry_reasons_allow_restored_words_but_no_clock_race() {
             ),
             ("norec-bounded", reason != ClockReservation),
         ] {
-            let backend = lookup(id).unwrap();
+            let backend = lookup(id, 32).unwrap();
             assert_eq!(
                 backend.permits(Workload::BitFlip, 2, crate::input::Kind::BitFlip, reason),
                 valid,

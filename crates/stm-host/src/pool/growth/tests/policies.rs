@@ -225,7 +225,7 @@ fn snapshot<B: SegmentedBackend, M: SegmentedPolicy>(db: &Sample<B, M>) -> Vec<u
     }
 }
 
-type PreparedImage = Vec<(u32, u32)>;
+type PreparedImage = Vec<(u32, u64)>;
 
 fn prepared_image<B: SegmentFixture>(cells: &[B::Cell]) -> PreparedImage {
     // The fixture exposes only part of the metadata. Check all initial

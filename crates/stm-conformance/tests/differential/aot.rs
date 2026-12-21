@@ -153,36 +153,50 @@ pub(super) fn fault(error: Error) -> Fault {
 }
 
 pub(super) fn execute<const R: usize, const W: usize>(case: &Case) -> Trace {
-    capture(case, |policy| {
-        if let Request::Probe(i, n, j) = case.request {
-            let store = paths::Stm::<Mock, _>::new(case.initial);
-            let mut cx = paths::Context::<Mock, R, W>::new();
-            let call =
-                paths::probe::bind(&store, store.tvar(i).unwrap(), n, store.tvar(j).unwrap())
-                    .unwrap();
-            (call.run(&mut cx, policy), store.into_values())
-        } else {
-            let store = bank::Stm::<Mock, _>::new(case.initial);
-            let mut cx = bank::Context::<Mock, R, W>::new();
-            let slot = |i| store.tvar(i).unwrap();
-            let report = match case.request {
-                Request::Increment(i) => bank::increment::bind(&store, slot(i))
+    capture(case, |policy| run::<Mock, R, W>(case, policy))
+}
+
+pub(super) fn compare<B: Backend, const R: usize, const W: usize>(case: &Case, reference: &Trace) {
+    let actual = capture(case, |policy| run::<B, R, W>(case, policy));
+    assert_eq!(
+        (&actual.outcome, actual.cells),
+        (&reference.outcome, reference.cells),
+        "{} R={R} W={W} {case:?}",
+        B::ID,
+    );
+}
+
+fn run<B: Backend, const R: usize, const W: usize>(
+    case: &Case,
+    policy: Policy,
+) -> (stm::Report<u32>, [u32; super::N]) {
+    if let Request::Probe(i, n, j) = case.request {
+        let store = paths::Stm::<B, _>::new(case.initial);
+        let mut cx = paths::Context::<B, R, W>::new();
+        let call =
+            paths::probe::bind(&store, store.tvar(i).unwrap(), n, store.tvar(j).unwrap()).unwrap();
+        (call.run(&mut cx, policy), store.into_values())
+    } else {
+        let store = bank::Stm::<B, _>::new(case.initial);
+        let mut cx = bank::Context::<B, R, W>::new();
+        let slot = |i| store.tvar(i).unwrap();
+        let report = match case.request {
+            Request::Increment(i) => bank::increment::bind(&store, slot(i))
+                .unwrap()
+                .run(&mut cx, policy),
+            Request::Read8(slots) => {
+                let [a, b, c, d, e, f, g, h] = slots.map(slot);
+                bank::read8::bind(&store, a, b, c, d, e, f, g, h)
                     .unwrap()
-                    .run(&mut cx, policy),
-                Request::Read8(slots) => {
-                    let [a, b, c, d, e, f, g, h] = slots.map(slot);
-                    bank::read8::bind(&store, a, b, c, d, e, f, g, h)
-                        .unwrap()
-                        .run(&mut cx, policy)
-                }
-                Request::Transfer(i, j, n) => bank::transfer::bind(&store, slot(i), slot(j), n)
-                    .unwrap()
-                    .run(&mut cx, policy),
-                Request::Probe(..) => unreachable!(),
-            };
-            (report, store.into_values())
-        }
-    })
+                    .run(&mut cx, policy)
+            }
+            Request::Transfer(i, j, n) => bank::transfer::bind(&store, slot(i), slot(j), n)
+                .unwrap()
+                .run(&mut cx, policy),
+            Request::Probe(..) => unreachable!(),
+        };
+        (report, store.into_values())
+    }
 }
 
 pub(super) fn capture<const S: usize, T>(

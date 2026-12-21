@@ -151,7 +151,7 @@ fn stopped<B: Backend>(
     if limit > 1 {
         // C10: both contexts must be immediately reusable on this store.
         // DCTL and DCOTL switch writers twice at the current tick.
-        let retries = u32::from(matches!(B::ID, Dctl::ID | Dcotl::ID));
+        let retries = u32::from(B::ID.starts_with("dctl-") || B::ID.starts_with("dcotl-"));
         for (cx, next) in [(&mut second, 2), (&mut first, 3)] {
             assert_eq!(
                 Inc.run(&db, cx, 1 + retries),
@@ -174,8 +174,27 @@ fn after_reads(n: usize) -> impl FnMut(Event) -> bool {
     }
 }
 
+impl Event {
+    fn version_cas<B: Backend>(old: u32) -> Self {
+        #[cfg(feature = "version64")]
+        if B::ID.ends_with("-64") {
+            return Self::Atomic(Step::Cas64(Ok(old.into())));
+        }
+        Self::Atomic(Step::Cas(Ok(old)))
+    }
+
+    fn acquired(self) -> bool {
+        match self {
+            Self::Atomic(Step::Cas(Ok(_))) => true,
+            #[cfg(feature = "version64")]
+            Self::Atomic(Step::Cas64(Ok(_))) => true,
+            _ => false,
+        }
+    }
+}
+
 fn contention<B: Backend>(exclusive: bool, lock_conflict: ConflictReason) {
-    let locking_reader = B::ID == TwoPlsf::ID;
+    let locking_reader = B::ID.starts_with("2plsf-");
     let busy = Err(Error::RetryLimit {
         last: if locking_reader {
             ConflictReason::WriteLock
@@ -248,7 +267,7 @@ fn contention<B: Backend>(exclusive: bool, lock_conflict: ConflictReason) {
         [0, 0],
         [Inc, Inc],
         |e| {
-            successes += usize::from(matches!(e, Event::Atomic(Step::Cas(Ok(_)))));
+            successes += usize::from(e.acquired());
             successes == 1 + usize::from(locking_reader)
         },
         3,
@@ -326,6 +345,27 @@ fn concurrent<B: Backend>() {
 #[test]
 fn c07_global_without_a_shared_log() {
     concurrent::<GlobalLock>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+fn wide_contention_and_uninstrumented_readers() {
+    use stm_backends::{NorecWide, Tl2Wide, model};
+    contention::<model::Tl2Wide<Recorder>>(false, ConflictReason::Read);
+    concurrent::<Tl2Wide>();
+    contention::<model::NorecWide<Recorder>>(false, ConflictReason::Begin);
+    concurrent::<NorecWide>();
+    use stm_backends::{DcotlWide, DctlWide, MultiverseWide, TwoPlsfWide};
+    contention::<model::DctlWide<Recorder>>(false, ConflictReason::Read);
+    contention::<model::DcotlWide<Recorder>>(false, ConflictReason::Read);
+    contention::<model::TwoPlsfWide<Recorder>>(false, ConflictReason::Read);
+    contention::<model::MultiverseWide<Recorder>>(false, ConflictReason::Begin);
+    concurrent::<DctlWide>();
+    concurrent::<DcotlWide>();
+    concurrent::<TwoPlsfWide>();
+    concurrent::<MultiverseWide>();
+    switching_workers::<DctlWide>();
+    switching_workers::<DcotlWide>();
 }
 
 #[test]
@@ -822,7 +862,7 @@ fn prime_multiverse<B: Backend>(db: &Db<B>, cx: &mut Cx<B>, left: u32) {
         let writer = scope.spawn(|| port.run(|| Publish(left).run(db, &mut Cx::new(), 1)));
         loop {
             let event = gate.next();
-            if event == Event::Atomic(Step::Cas(Ok(2))) {
+            if event == Event::version_cas::<B>(2) {
                 break;
             }
             assert!(!event.terminal(), "missed writer acquisition");

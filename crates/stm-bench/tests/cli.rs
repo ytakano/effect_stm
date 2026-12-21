@@ -175,7 +175,7 @@ fn check_complete(out: &Path, count: usize) -> Vec<Value> {
             assert_eq!(&fields[5..11], &["0", "2", "NA", "NA", "NA", "NA"]);
         } else {
             assert_eq!(&fields[5..7], &["2", "0"]);
-            assert!(!line.contains("NA"));
+            assert!(!fields[..16].contains(&"NA"));
         }
     }
     let report = fs::read_to_string(out.join("report.md")).unwrap();
@@ -419,7 +419,17 @@ fn check_exclusions(out: &Path, pairs: &str, report: &str) {
     let mut seen = std::collections::BTreeSet::new();
     for line in summary.lines().skip(1) {
         let fields: Vec<_> = line.split(',').collect();
-        assert_eq!(fields.len(), 16);
+        assert_eq!(fields.len(), 19);
+        assert_eq!(fields[16], "32");
+        assert_eq!(
+            fields[17],
+            if fields[0] == "global-try" {
+                "NA"
+            } else {
+                "32"
+            }
+        );
+        assert_eq!(fields[18], fields[0]);
         let [backend, name, workers, limit, metric] = fields[..5].try_into().unwrap();
         assert!(BACKENDS.contains(&backend) && WORKLOADS.contains(&name));
         assert_eq!(workers, "1");
@@ -669,7 +679,7 @@ fn preflight_replays_one_plan_and_checks_physical_jsonl_order_across_limits() {
     let bytes = fs::read(&path).unwrap();
     let mut plan: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(plan["mode"], "throughput");
-    assert_eq!(plan["schema_version"], 5);
+    assert_eq!(plan["schema_version"], 6);
     assert_eq!(plan["source_sha256"], digest(&cfg));
     assert_eq!(
         plan["build"]["binary_sha256"],
@@ -920,7 +930,7 @@ fn missing_journal_excludes_every_group_and_preserves_the_survivor() {
             summary
                 .lines()
                 .skip(1)
-                .all(|r| r.contains(",0,0,NA,NA,NA,NA,") && r.ends_with(",2,0,2,throughput"))
+                .all(|r| r.contains(",0,0,NA,NA,NA,NA,") && r.contains(",2,0,2,throughput,32,"))
         );
         assert!(!out.join(missing).exists());
         assert_eq!(fs::read(out.join(other)).unwrap(), survivor);

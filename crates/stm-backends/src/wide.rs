@@ -1,0 +1,197 @@
+//! Compile the same algorithms against 64-bit version words. Each module
+//! owns distinct stores, cells, logs and attempts even where layouts agree.
+
+#![allow(
+    clippy::duplicate_mod,
+    reason = "Compile each backend and its tests for both version widths."
+)]
+
+#[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
+#[path = "dctl.rs"]
+mod dctl;
+#[cfg(feature = "multiverse-bounded")]
+#[path = "multiverse.rs"]
+mod multiverse;
+#[cfg(feature = "norec-bounded")]
+#[path = "norec.rs"]
+mod norec;
+#[cfg(feature = "tl2-bounded")]
+#[path = "tl2.rs"]
+mod tl2;
+#[cfg(feature = "2plsf-bounded")]
+#[path = "two_plsf.rs"]
+mod two_plsf;
+#[cfg(test)]
+#[path = "version_tests.rs"]
+mod version_tests;
+
+pub mod exports {
+    #[cfg(feature = "dcotl-bounded")]
+    pub use super::dctl::{Dcotl as DcotlWide, DcotlWithCounters as DcotlWideWithCounters};
+    #[cfg(feature = "dctl-bounded")]
+    pub use super::dctl::{Dctl as DctlWide, DctlWithCounters as DctlWideWithCounters};
+    #[cfg(feature = "multiverse-bounded")]
+    pub use super::multiverse::{
+        Multiverse as MultiverseWide, MultiverseWithCounters as MultiverseWideWithCounters,
+    };
+    #[cfg(feature = "norec-bounded")]
+    pub use super::norec::{Norec as NorecWide, NorecWithCounters as NorecWideWithCounters};
+    #[cfg(feature = "tl2-bounded")]
+    pub use super::tl2::{Tl2 as Tl2Wide, Tl2WithCounters as Tl2WideWithCounters};
+    #[cfg(feature = "2plsf-bounded")]
+    pub use super::two_plsf::{
+        TwoPlsf as TwoPlsfWide, TwoPlsfWithCounters as TwoPlsfWideWithCounters,
+    };
+}
+
+#[cfg(feature = "test-hooks")]
+pub mod model {
+    #[cfg(feature = "dctl-bounded")]
+    pub type DctlWide<H> = super::dctl::Bounded<H, (), false>;
+    #[cfg(feature = "dcotl-bounded")]
+    pub type DcotlWide<H> = super::dctl::Bounded<H, (), true>;
+    #[cfg(feature = "2plsf-bounded")]
+    pub type TwoPlsfWide<H> = super::two_plsf::Bounded<H, ()>;
+    #[cfg(feature = "multiverse-bounded")]
+    pub type MultiverseWide<H> = super::multiverse::Bounded<H, ()>;
+    #[cfg(feature = "tl2-bounded")]
+    pub type Tl2Wide<H> = super::tl2::Bounded<H, ()>;
+    #[cfg(feature = "norec-bounded")]
+    pub type NorecWide<H> = super::norec::Bounded<H, ()>;
+
+    #[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
+    pub use super::dctl::{
+        dctl_locked_cell as dctl_wide_locked_cell, dctl_locked_prefix as dctl_wide_locked_prefix,
+    };
+    #[cfg(feature = "multiverse-bounded")]
+    pub use super::multiverse::{
+        multiverse_odd_prefix as multiverse_wide_odd_prefix,
+        multiverse_used_cell as multiverse_wide_used_cell,
+    };
+    #[cfg(feature = "tl2-bounded")]
+    pub use super::tl2::{
+        tl2_locked_cell as tl2_wide_locked_cell, tl2_locked_prefix as tl2_wide_locked_prefix,
+        tl2_near_exhaustion as tl2_wide_near_exhaustion,
+    };
+    #[cfg(feature = "2plsf-bounded")]
+    pub use super::two_plsf::{
+        two_plsf_locked_cell as two_plsf_wide_locked_cell,
+        two_plsf_locked_prefix as two_plsf_wide_locked_prefix,
+    };
+}
+
+mod version {
+    use crate::atomic::{Observer, Step};
+    use core::sync::atomic::Ordering::SeqCst;
+
+    pub use core::sync::atomic::AtomicU64 as AtomicVersion;
+    pub type Version = u64;
+
+    #[cfg(test)]
+    pub use Step::{Cas64 as Cas, Load64 as Load, Store64 as Store};
+
+    #[inline]
+    pub fn load<H: Observer>(word: &AtomicVersion) -> Version {
+        let value = word.load(SeqCst);
+        H::step(Step::Load64(value));
+        value
+    }
+
+    #[inline]
+    pub fn store<H: Observer>(word: &AtomicVersion, value: Version) {
+        word.store(value, SeqCst);
+        H::step(Step::Store64(value));
+    }
+
+    #[inline]
+    pub fn cas<H: Observer>(
+        word: &AtomicVersion,
+        old: Version,
+        new: Version,
+    ) -> Result<Version, Version> {
+        let result = word.compare_exchange(old, new, SeqCst, SeqCst);
+        H::step(Step::Cas64(result));
+        result
+    }
+
+    #[inline]
+    pub fn reset(word: &AtomicVersion, value: Version) {
+        word.store(value, SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn limit<H: Observer>(max: Version) -> Version {
+        max.min(H::COUNTER_LIMIT)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn image(word: &AtomicVersion) -> u64 {
+        word.load(SeqCst)
+    }
+}
+
+// NOrec has no per-cell metadata. Give wide segments a distinct type
+// without changing the 32-bit API or the representation of shared values.
+#[cfg(feature = "norec-bounded")]
+#[repr(transparent)]
+pub struct NorecCell(core::sync::atomic::AtomicU32);
+
+#[cfg(feature = "norec-bounded")]
+impl NorecCell {
+    const fn new(value: u32) -> Self {
+        Self(core::sync::atomic::AtomicU32::new(value))
+    }
+
+    fn into_inner(self) -> u32 {
+        self.0.into_inner()
+    }
+}
+
+#[cfg(feature = "norec-bounded")]
+#[inline]
+fn norec_value(cell: &NorecCell) -> &core::sync::atomic::AtomicU32 {
+    &cell.0
+}
+
+#[cfg(all(
+    test,
+    feature = "test-hooks",
+    any(feature = "dctl-bounded", feature = "dcotl-bounded")
+))]
+#[test]
+fn writer_ids_increase_across_widths_and_diagnostics() {
+    use crate::model::SegmentFixture;
+    use stm_spi::Attempt;
+
+    fn writer<B: SegmentFixture>() -> u64 {
+        let store = B::init([0]);
+        let mut scratch = B::scratch::<0, 1>();
+        let mut tx = B::begin(&store, &mut scratch).unwrap();
+        tx.write(0, 1).unwrap();
+        tx.commit().unwrap();
+        B::fixed_image(&store).1[0].1
+    }
+
+    // Other tests may also acquire IDs between these allocations.
+    let ids = [
+        #[cfg(feature = "dctl-bounded")]
+        writer::<crate::Dctl>(),
+        #[cfg(feature = "dctl-bounded")]
+        writer::<crate::DctlWideWithCounters>(),
+        #[cfg(feature = "dcotl-bounded")]
+        writer::<crate::Dcotl>(),
+        #[cfg(feature = "dcotl-bounded")]
+        writer::<crate::DcotlWideWithCounters>(),
+        #[cfg(feature = "dctl-bounded")]
+        writer::<crate::DctlWithCounters>(),
+        #[cfg(feature = "dctl-bounded")]
+        writer::<crate::DctlWide>(),
+        #[cfg(feature = "dcotl-bounded")]
+        writer::<crate::DcotlWithCounters>(),
+        #[cfg(feature = "dcotl-bounded")]
+        writer::<crate::DcotlWide>(),
+    ];
+    assert!(ids[0] > 0);
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(ids.last().copied().unwrap() < u64::from(u32::MAX));
+}

@@ -4,6 +4,7 @@
 //! publishes nothing. Successful updates serialize at reservation, once
 //! every original observation is confirmed to hold there.
 
+use super::version::{self, AtomicVersion, Version};
 use crate::layout::{Destinations, Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
@@ -13,8 +14,8 @@ use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Rebase, RebaseError};
 use stm_spi::{SegmentGuard, SegmentedBackend, SegmentedRebase};
 
-const LOCKED: u32 = 1;
-const MAX_VERSION: u32 = u32::MAX >> 1;
+const LOCKED: Version = 1;
+const MAX_VERSION: Version = Version::MAX >> 1;
 
 /// One strong CAS per available write lock and one per clock reservation.
 /// A busy lock, a lost CAS or a failed check ends the attempt immediately.
@@ -31,11 +32,11 @@ pub struct Bounded<H, D>(PhantomData<(H, D)>);
 pub struct Cell {
     value: AtomicU32,
     // Encoded as (version << 1) | locked.
-    lock: AtomicU32,
+    lock: AtomicVersion,
 }
 
 pub struct Store<const N: usize> {
-    clock: AtomicU32,
+    clock: AtomicVersion,
     cells: [Cell; N],
 }
 
@@ -54,7 +55,7 @@ impl Tl2 {
 
 pub struct Scratch<const R: usize, const W: usize, D> {
     // Both sets save the original unlocked word, not the raw clock.
-    log: Log<R, W, u32, u32>,
+    log: Log<R, W, Version, Version>,
     counts: D,
 }
 
@@ -70,24 +71,20 @@ pub struct Tx<
     layout: L,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W, D>,
-    rv: u32,
+    rv: Version,
     acquired: usize,
     hook: PhantomData<H>,
 }
 
 impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
-    const ID: &'static str = if D::ENABLED {
-        "tl2-bounded-diagnostic"
-    } else {
-        "tl2-bounded"
-    };
+    const ID: &'static str = backend_id!("tl2-bounded", Version, D::ENABLED);
     type Store<const N: usize> = Store<N>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W, D>;
     type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, D>;
 
     fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
         Store {
-            clock: AtomicU32::new(0),
+            clock: AtomicVersion::new(0),
             cells: initial.map(Self::init_cell),
         }
     }
@@ -131,7 +128,7 @@ impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
         Self::check_segment(&store.cells, false)?;
         // All old snapshots are gone. Reset every lock word so even a
         // reader starting at clock zero can read every committed value.
-        atomic::reset(&store.clock, 0);
+        version::reset(&store.clock, 0);
         Self::reset_segment(&mut store.cells);
         Ok(())
     }
@@ -144,7 +141,7 @@ impl<H: Observer, D: Diagnostics> SegmentedRebase for Bounded<H, D> {
 
     fn check_segment(cells: &[Cell], prepared: bool) -> Result<(), RebaseError> {
         for cell in cells {
-            let word = atomic::load::<Native>(&cell.lock);
+            let word = version::load::<Native>(&cell.lock);
             if word & LOCKED != 0 {
                 return Err(RebaseError::Locked);
             }
@@ -157,7 +154,7 @@ impl<H: Observer, D: Diagnostics> SegmentedRebase for Bounded<H, D> {
 
     fn reset_segment(cells: &mut [Cell]) {
         for cell in cells {
-            atomic::reset(&cell.lock, 0);
+            version::reset(&cell.lock, 0);
         }
     }
 }
@@ -166,7 +163,7 @@ impl<H: Observer, D: Diagnostics> SegmentedRebase for Bounded<H, D> {
 #[cfg(feature = "test-hooks")]
 pub fn tl2_near_exhaustion<const N: usize>(initial: [u32; N]) -> Store<N> {
     Store {
-        clock: AtomicU32::new(MAX_VERSION - 2),
+        clock: AtomicVersion::new(MAX_VERSION - 2),
         cells: initial.map(Tl2::init_cell),
     }
 }
@@ -176,7 +173,7 @@ pub fn tl2_near_exhaustion<const N: usize>(initial: [u32; N]) -> Store<N> {
 pub fn tl2_locked_cell(value: u32) -> Cell {
     Cell {
         value: AtomicU32::new(value),
-        lock: AtomicU32::new(LOCKED),
+        lock: AtomicVersion::new(LOCKED),
     }
 }
 
@@ -184,10 +181,10 @@ pub fn tl2_locked_cell(value: u32) -> Cell {
 #[cfg(feature = "test-hooks")]
 pub fn tl2_locked_prefix<const N: usize>(initial: [u32; N]) -> Store<N> {
     Store {
-        clock: AtomicU32::new(1),
+        clock: AtomicVersion::new(1),
         cells: core::array::from_fn(|i| Cell {
             value: AtomicU32::new(initial[i]),
-            lock: AtomicU32::new(2 | u32::from(i + 1 == N)),
+            lock: AtomicVersion::new(2 | Version::from(i + 1 == N)),
         }),
     }
 }
@@ -198,17 +195,17 @@ impl<H: Observer, D: Diagnostics> crate::model::SegmentFixture for Bounded<H, D>
         tl2_near_exhaustion(initial)
     }
 
-    fn fixed_image<const N: usize>(store: &Store<N>) -> (u32, [(u32, u32); N]) {
+    fn fixed_image<const N: usize>(store: &Store<N>) -> (u64, [(u32, u64); N]) {
         (
-            atomic::load::<Native>(&store.clock),
+            version::image(&store.clock),
             store.cells.each_ref().map(Self::cell_image),
         )
     }
 
-    fn cell_image(cell: &Cell) -> (u32, u32) {
+    fn cell_image(cell: &Cell) -> (u32, u64) {
         (
             atomic::load::<Native>(&cell.value),
-            atomic::load::<Native>(&cell.lock),
+            version::image(&cell.lock),
         )
     }
 }
@@ -218,7 +215,7 @@ impl<H: Observer, D: Diagnostics> SegmentedBackend for Bounded<H, D> {
     fn init_cell(value: u32) -> Cell {
         Cell {
             value: AtomicU32::new(value),
-            lock: AtomicU32::new(0),
+            lock: AtomicVersion::new(0),
         }
     }
     fn into_value(cell: Cell) -> u32 {
@@ -256,7 +253,7 @@ impl<'a, const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layo
             layout,
             store,
             scratch,
-            rv: atomic::load::<H>(&store.clock),
+            rv: version::load::<H>(&store.clock),
             acquired: 0,
             hook: PhantomData,
         })
@@ -268,7 +265,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<C
 {
     fn rollback(&mut self) {
         for entry in self.scratch.log.writes().iter().take(self.acquired) {
-            atomic::store::<H>(
+            version::store::<H>(
                 &self
                     .layout
                     .get(&self.store.cells, entry.slot)
@@ -293,16 +290,16 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<C
 impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
     Tx<'_, N, R, W, H, D, L>
 {
-    fn prepare(&mut self, limit: u32) -> Result<u32, Fault> {
+    fn prepare(&mut self, limit: Version) -> Result<Version, Fault> {
         let Scratch { log, counts } = &mut *self.scratch;
         for (slot, saved) in log.sorted_write_metadata() {
             let lock = &self.layout.get(&self.store.cells, slot)?.lock;
-            let old = atomic::load::<H>(lock);
+            let old = version::load::<H>(lock);
             if old & LOCKED != 0 {
                 return Err(Fault::Conflict(ConflictReason::WriteLock));
             }
             counts.cas();
-            atomic::cas::<H>(lock, old, old | LOCKED)
+            version::cas::<H>(lock, old, old | LOCKED)
                 .map_err(|_| Fault::Conflict(ConflictReason::WriteLock))?;
             *saved = old;
             self.acquired += 1;
@@ -311,19 +308,19 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         // The clock is unencoded. Even a later validation failure consumes
         // this reservation, preventing reuse of a snapshot timestamp.
         let clock = &self.store.clock;
-        let current = atomic::load::<H>(clock);
+        let current = version::load::<H>(clock);
         if current >= limit {
             return Err(Fault::VersionExhausted);
         }
         let wv = current + 1;
         counts.cas();
-        atomic::cas::<H>(clock, current, wv)
+        version::cas::<H>(clock, current, wv)
             .map_err(|_| Fault::Conflict(ConflictReason::ClockReservation))?;
 
         counts.validation();
         for read in log.reads() {
             counts.scan();
-            let word = atomic::load::<H>(&self.layout.get(&self.store.cells, read.slot)?.lock);
+            let word = version::load::<H>(&self.layout.get(&self.store.cells, read.slot)?.lock);
             let valid = if word & LOCKED == 0 {
                 word == read.metadata
             } else {
@@ -344,7 +341,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         Ok(wv << 1)
     }
 
-    fn commit_with_limit(mut self, limit: u32) -> Result<(), Fault> {
+    fn commit_with_limit(mut self, limit: Version) -> Result<(), Fault> {
         if self.scratch.log.writes().is_empty() {
             self.scratch.log.reset();
             return Ok(());
@@ -361,7 +358,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         Ok(())
     }
 
-    fn publish(&self, version: u32) -> Result<(), Fault> {
+    fn publish(&self, version: Version) -> Result<(), Fault> {
         // The log stays in lock order throughout both publication passes.
         let writes = self.scratch.log.writes();
         let pins = self
@@ -372,7 +369,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
             atomic::store::<H>(&cell(i, entry.slot).value, entry.value);
         }
         for (i, entry) in writes.iter().enumerate() {
-            atomic::store::<H>(&cell(i, entry.slot).lock, version);
+            version::store::<H>(&cell(i, entry.slot).lock, version);
         }
         Ok(())
     }
@@ -387,9 +384,9 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         match log.read_with_scan(slot, || counts.scan())? {
             Read::Pending(value) => Ok(value),
             Read::Shared(observation) => {
-                let before = atomic::load::<H>(&cell.lock);
+                let before = version::load::<H>(&cell.lock);
                 let value = atomic::candidate::<H>(slot, &cell.value);
-                let after = atomic::load::<H>(&cell.lock);
+                let after = version::load::<H>(&cell.lock);
                 if before != after || before & LOCKED != 0 || (before >> 1) > self.rv {
                     return Err(Fault::Conflict(ConflictReason::Read));
                 }
@@ -407,7 +404,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
     fn commit(self) -> Result<(), Fault> {
         let limit = MAX_VERSION;
         #[cfg(any(test, feature = "test-hooks"))]
-        let limit = limit.min(H::COUNTER_LIMIT.try_into().unwrap_or(limit));
+        let limit = version::limit::<H>(limit);
         self.commit_with_limit(limit)
     }
 
@@ -417,4 +414,5 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
 }
 
 #[cfg(test)]
+#[path = "tl2/tests.rs"]
 mod tests;

@@ -464,7 +464,7 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
             serde_json::from_slice(&support::read(out.join(file))).unwrap()
         };
         let m = read("manifest.json");
-        assert_eq!(m["schema_version"], 5);
+        assert_eq!(m["schema_version"], 6);
         let rules = m["expected_terminals"].as_array().unwrap();
         assert_eq!(rules.len(), 6);
         for rule in rules {
@@ -514,7 +514,7 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
             let mut row: Value = serde_json::from_str(line).unwrap();
             assert_eq!(row["workload"], "bit-flip");
             assert_eq!(row["mode"], mode);
-            assert_eq!(row["schema_version"], 5);
+            assert_eq!(row["schema_version"], 6);
             assert_eq!(row["read_cap"], 17);
             assert_eq!(row["program_hash"], "00efcc869fe2039b");
             let path = format!(
@@ -666,7 +666,7 @@ fn mixed_terminal_rules_are_operation_specific_and_rechecked_before_replay() {
     invoke(&dir, &run, true);
     let path = dir.join("out/manifest.json");
     let mut result: Value = serde_json::from_slice(&support::read(&path)).unwrap();
-    assert_eq!(result["schema_version"], 5);
+    assert_eq!(result["schema_version"], 6);
     result["expected_terminals"][0]["allowed"] = json!(["Committed", {"Failed":"WouldBlock"}]);
     fs::write(path, result.to_string()).unwrap();
     for cmd in ["verify", "summarize"] {
@@ -725,7 +725,7 @@ fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
             serde_json::from_slice(&support::read(out.join(name))).unwrap()
         };
         let m = read("manifest.json");
-        assert_eq!(m["schema_version"], 5);
+        assert_eq!(m["schema_version"], 6);
         assert_eq!(
             m["build"]["transactions"]["enqueue"],
             json!([16, "ea9049c49b91149f", 2, 2])
@@ -1409,5 +1409,144 @@ fn extended_suite_excludes_entire_groups_for_foreign_build_mode_capacity_or_work
     let pairs = fs::read_to_string(out.join("paired.csv")).unwrap();
     assert_eq!(pairs.lines().count(), 205);
     assert!(!pairs.contains(",list8,1,"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn version_width_controls_planning_execution_and_revalidation() {
+    let dir = PathBuf::from(BIN)
+        .parent()
+        .unwrap()
+        .join(format!("width-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = include_str!("../../../bench/smoke.toml")
+        .replace("workers = [1, 2]", "workers = [1]")
+        .replace("requests_per_worker = 1000", "requests_per_worker = 10")
+        .replace("seeds = [11, 29]", "seeds = [11]")
+        .replace("max_attempts = [1, 8]", "max_attempts = [1]")
+        .replace(
+            r#""read8", "private-inc", "hot-inc", "transfer", "mixed""#,
+            r#""private-inc""#,
+        )
+        .replace("throughput", if DIAG { "diagnostic" } else { "throughput" });
+    let plan = |bits: u32, name: &str, ok| {
+        fs::write(
+            dir.join("input"),
+            source.replace("version_bits = 32", &format!("version_bits = {bits}")),
+        )
+        .unwrap();
+        invoke(&dir, &["plan", "--config", "input", "--out", name], ok);
+        assert_eq!(dir.join(name).exists(), ok);
+    };
+    plan(16, "bad", false);
+    plan(64, "wide", cfg!(feature = "version64"));
+    if !cfg!(feature = "version64") {
+        fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    plan(32, "narrow", true);
+    let manifest = |name: &str| -> Value {
+        serde_json::from_slice(&fs::read(dir.join(name).join("manifest.json")).unwrap()).unwrap()
+    };
+    let narrow = manifest("narrow");
+    let wide = manifest("wide");
+    assert_eq!(wide["build"]["version64"], true);
+    assert_eq!(wide["build_id"], narrow["build_id"]);
+    assert_eq!(wide["schedule"]["inputs"], narrow["schedule"]["inputs"]);
+    for backend in ["global-try", "tl2-bounded", "norec-bounded"] {
+        let a = &narrow["schedule"]["backends"][backend];
+        let b = &wide["schedule"]["backends"][backend];
+        assert_eq!(a == b, backend == "global-try");
+        assert_eq!(
+            b["geometry"]["store"]["alignment"],
+            if backend == "global-try" { 4 } else { 8 }
+        );
+    }
+    let mut changed = wide.clone();
+    changed["schedule"]["backends"]["tl2-bounded"] =
+        narrow["schedule"]["backends"]["tl2-bounded"].clone();
+    let path = dir.join("wide/manifest.json");
+    fs::write(&path, changed.to_string()).unwrap();
+    invoke(&dir, &["verify-plan", "wide"], false);
+    invoke(&dir, &["run", "--plan", "wide", "--out", "bad"], false);
+    assert!(!dir.join("bad").exists());
+    fs::write(path, wide.to_string()).unwrap();
+    for (plan, result) in [("narrow", "a"), ("wide", "b")] {
+        invoke(&dir, &["run", "--plan", plan, "--out", result], true);
+        invoke(&dir, &["verify", result], true);
+        invoke(&dir, &["summarize", result], true);
+    }
+    let pairs = fs::read_to_string(dir.join("b/paired.csv")).unwrap();
+    assert!(pairs.contains(",64,NA,global-try"));
+    let journal = dir.join("b/runs.jsonl");
+    let mut rows: Vec<Value> = fs::read_to_string(&journal)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let save = |rows: &[Value]| {
+        fs::write(
+            &journal,
+            rows.iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>(),
+        )
+        .unwrap()
+    };
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        let logical = row["backend"].as_str().unwrap();
+        let expected = if logical == "global-try" {
+            logical.to_owned()
+        } else {
+            format!("{logical}-64{}", if DIAG { "-diagnostic" } else { "" })
+        };
+        assert_eq!(row["version_bits"], 64);
+        assert_eq!(
+            row["backend_version_bits"],
+            if logical == "global-try" {
+                Value::Null
+            } else {
+                json!(64)
+            }
+        );
+        assert_eq!(row["measured_id"], expected);
+        assert!(row["run_id"].as_str().unwrap().starts_with("v64-"));
+    }
+    // Global Lock has the same measured ID and layout in both suites.
+    rows[0]["version_bits"] = json!(32);
+    save(&rows);
+    invoke(&dir, &["verify", "b"], false);
+    invoke(&dir, &["summarize", "b"], true);
+    assert_eq!(
+        fs::read_to_string(dir.join("b/paired.csv"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    rows[0]["version_bits"] = json!(64);
+    let file = dir.join(format!(
+        "b/workers/{}.json.zst",
+        rows[1]["run_id"].as_str().unwrap()
+    ));
+    let data: Value = serde_json::from_slice(&support::read(&file)).unwrap();
+    for field in ["measured_id", "backend_version_bits", "geometry", "base"] {
+        let mut corrupt = data.clone();
+        match field {
+            "measured_id" => {
+                corrupt[field] = narrow["schedule"]["backends"]["tl2-bounded"][field].clone()
+            }
+            "backend_version_bits" => corrupt[field] = json!(32),
+            "geometry" => {
+                corrupt["layout"][field] =
+                    narrow["schedule"]["backends"]["tl2-bounded"][field].clone()
+            }
+            _ => corrupt["layout"][field] = json!(4),
+        }
+        save_details(&file, &corrupt, &mut rows[1]);
+        save(&rows);
+        invoke(&dir, &["verify", "b"], false);
+    }
     fs::remove_dir_all(dir).unwrap();
 }

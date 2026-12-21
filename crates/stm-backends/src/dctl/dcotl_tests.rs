@@ -3,7 +3,7 @@ use crate::atomic::Step;
 use core::sync::atomic::Ordering::SeqCst;
 use stm_spi::ConflictReason::{Read, Validation, WriteLock};
 
-fn state(store: &Store<2>, clock: u32, cells: [(u32, u32, u32); 2]) {
+fn state(store: &Store<2>, clock: Version, cells: [(u32, Version, u32); 2]) {
     assert_eq!(store.clock.load(SeqCst), clock);
     assert_eq!(
         store.cells.each_ref().map(|c| (
@@ -131,8 +131,22 @@ fn busy_second_lock_restores_the_first_peer_stamp_and_drop_releases_once() {
 
 #[test]
 fn failed_start_abort_stale_commit_and_saturation_allow_reuse() {
-    assert_eq!(Dcotl::ID, "dcotl-bounded");
-    assert_eq!(DcotlWithCounters::ID, "dcotl-bounded-diagnostic");
+    assert_eq!(
+        Dcotl::ID,
+        if Version::BITS == 64 {
+            "dcotl-bounded-64"
+        } else {
+            "dcotl-bounded"
+        }
+    );
+    assert_eq!(
+        DcotlWithCounters::ID,
+        if Version::BITS == 64 {
+            "dcotl-bounded-64-diagnostic"
+        } else {
+            "dcotl-bounded-diagnostic"
+        }
+    );
     let store = Dcotl::init([1, 2]);
     // Reserve a real unique ID for a deterministic local allocator so
     // parallel tests cannot race the deferred allocation at begin.
@@ -168,11 +182,11 @@ fn failed_start_abort_stale_commit_and_saturation_allow_reuse() {
             })
         );
     }
-    store.clock.store(u32::MAX, SeqCst);
+    store.clock.store(Version::MAX, SeqCst);
     let mut tx = DcotlWithCounters::begin(&store, &mut cx).unwrap();
     tx.write(0, 4).unwrap();
     assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
-    state(&store, u32::MAX, [(3, 1, peer.me), (2, 0, 0)]);
+    state(&store, Version::MAX, [(3, 1, peer.me), (2, 0, 0)]);
     let mut tx = DcotlWithCounters::begin(&store, &mut cx).unwrap();
     assert_eq!(tx.read(0), Ok(3));
     tx.commit().unwrap();

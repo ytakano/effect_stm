@@ -25,6 +25,45 @@ use stm_backends::{GlobalLock, Norec, Tl2};
 use stm_backends::{NorecWithCounters, Tl2WithCounters};
 use stm_workloads::{bank, bits, loops, nodes, ring};
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TypeLayout {
+    bytes: usize,
+    alignment: usize,
+}
+
+impl TypeLayout {
+    fn of<T>() -> Self {
+        Self {
+            bytes: size_of::<T>(),
+            alignment: align_of::<T>(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Geometry {
+    store: TypeLayout,
+    cell: TypeLayout,
+    scratch: TypeLayout,
+    attempt: TypeLayout,
+}
+
+fn worker_layout<B: Backend>(cap: usize) -> (TypeLayout, TypeLayout) {
+    fn sizes<B: Backend, const CAP: usize>() -> (TypeLayout, TypeLayout) {
+        (
+            TypeLayout::of::<B::Scratch<CAP, W>>(),
+            TypeLayout::of::<B::Tx<'static, N, CAP, W>>(),
+        )
+    }
+    match cap {
+        R => sizes::<B, R>(),
+        EXTENDED_R => sizes::<B, EXTENDED_R>(),
+        _ => unreachable!("validated read capacity"),
+    }
+}
+
 type Offsets = fn(usize) -> Option<(usize, Option<usize>)>;
 type Conflicts = fn(Workload) -> &'static [Reason];
 pub struct Registration {
@@ -34,17 +73,27 @@ pub struct Registration {
     pub terminal_conflicts: Conflicts,
     pub update_only_conflicts: &'static [Reason],
     offsets: Offsets,
+    pub backend_version_bits: Option<u32>,
+    store: TypeLayout,
+    cell: TypeLayout,
+    worker_layout: fn(usize) -> (TypeLayout, TypeLayout),
     pub measure: fn(&Trial<'_>, Policy) -> Result<Measurement>,
 }
 
-fn registration<B: Backend>(
+fn registration<B: stm::spi::SegmentedBackend>(
+    id: &'static str,
+    backend_version_bits: Option<u32>,
     offsets: Offsets,
     config: &'static str,
     terminal_conflicts: Conflicts,
     update_only_conflicts: &'static [Reason],
 ) -> Registration {
     Registration {
-        id: B::ID,
+        id,
+        backend_version_bits,
+        store: TypeLayout::of::<B::Store<N>>(),
+        cell: TypeLayout::of::<B::Cell>(),
+        worker_layout: worker_layout::<B>,
         measured_id: B::ID,
         config,
         terminal_conflicts,
@@ -72,6 +121,7 @@ impl Registration {
     // Instantiate extended workloads only for the three baseline backends.
     fn baseline<B: Backend>(mut self) -> Self {
         self.measured_id = B::ID;
+        self.worker_layout = worker_layout::<B>;
         self.measure = |trial, policy| match trial.group.workload {
             Workload::ArraySum8 => select_mode::<loops::Stm<B, N>>(trial, policy),
             Workload::List8 => select_mode::<nodes::Stm<B, N>>(trial, policy),
@@ -83,19 +133,48 @@ impl Registration {
     }
 }
 
-pub fn lookup(id: &str) -> Result<Registration> {
+pub fn lookup(id: &str, bits: u32) -> Result<Registration> {
     use Reason::*;
+    ensure!(
+        bits == 32 || (bits == 64 && cfg!(feature = "version64")),
+        "unsupported version_bits {bits} (64 requires version64)"
+    );
+    // Select concrete types before constructing the store or starting any worker.
+    // The logical name remains stable for conflict rules and comparisons.
+    macro_rules! register {
+        ($base:ident, $wide:ident, $config:expr, $conflicts:expr, $updates:expr $(,)?) => {
+            match bits {
+                #[cfg(feature = "version64")]
+                64 => registration::<stm_backends::$wide>(
+                    $base::ID,
+                    Some(64),
+                    stm_backends::$wide::cell_offsets::<N>,
+                    $config,
+                    $conflicts,
+                    $updates,
+                ),
+                _ => registration::<$base>(
+                    $base::ID,
+                    Some(32),
+                    $base::cell_offsets::<N>,
+                    $config,
+                    $conflicts,
+                    $updates,
+                ),
+            }
+        };
+    }
     let entry = [
         registration::<GlobalLock>(
-            GlobalLock::cell_offsets::<N>,
+            GlobalLock::ID, None, GlobalLock::cell_offsets::<N>,
             "1 strong begin CAS, no revalidation",
             |_| &[Begin],
             &[],
         ),
-        registration::<Tl2>(
-            Tl2::cell_offsets::<N>,
+        register!(
+            Tl2, Tl2Wide,
             concat!(
-                "u32 clock (max 2^31-1), versioned locks in slot order, ",
+                "clock (one lock bit), versioned locks in slot order, ",
                 "at most 1 strong CAS per lock and 1 for clock, 1 validation after reservation",
             ),
             |workload| match workload {
@@ -113,10 +192,10 @@ pub fn lookup(id: &str) -> Result<Registration> {
             &[WriteLock, ClockReservation, Validation],
         ),
         #[cfg(any(test, not(feature = "diagnostic")))]
-        registration::<Dctl>(
-            Dctl::cell_offsets::<N>,
+        register!(
+            Dctl, DctlWide,
             concat!(
-                "u32 clock (MAX reserved for readers), 1 CAS per lock in slot order, ",
+                "clock (MAX reserved for readers), 1 CAS per lock in slot order, ",
                 "1 validation, at most 1 clock CAS on conflict, nonrecycled scratch IDs",
             ),
             |workload| match workload {
@@ -129,10 +208,10 @@ pub fn lookup(id: &str) -> Result<Registration> {
             &[WriteLock],
         ),
         #[cfg(any(test, not(feature = "diagnostic")))]
-        registration::<Dcotl>(
-            Dcotl::cell_offsets::<N>,
+        register!(
+            Dcotl, DcotlWide,
             concat!(
-                "u32 clock (MAX reserved for readers), 1 CAS per lock in slot order, ",
+                "clock (MAX reserved for readers), 1 CAS per lock in slot order, ",
                 "blind overwrites, 1 validation of prior stamps, at most 1 clock CAS on conflict, ",
                 "nonrecycled scratch IDs",
             ),
@@ -146,8 +225,8 @@ pub fn lookup(id: &str) -> Result<Registration> {
             &[WriteLock, Validation],
         ),
         #[cfg(any(test, not(feature = "diagnostic")))]
-        registration::<TwoPlsf>(
-            TwoPlsf::cell_offsets::<N>,
+        register!(
+            TwoPlsf, TwoPlsfWide,
             concat!(
                 "32 active slots, up to 4 admission CAS, 2 first-conflict priority CAS, ",
                 "1 lock attempt plus 4 polls, fresh priority on retry",
@@ -162,10 +241,10 @@ pub fn lookup(id: &str) -> Result<Registration> {
             &[WriteLock],
         ),
         #[cfg(any(test, not(feature = "diagnostic")))]
-        registration::<Multiverse>(
-            Multiverse::cell_offsets::<N>,
+        register!(
+            Multiverse, MultiverseWide,
             concat!(
-                "even u32 sequence starts at 2, after conflict up to 8 reader slot CAS, ",
+                "even sequence starts at 2, after conflict up to 8 reader slot CAS, ",
                 "2 historical values per cell, 1 strong CAS per update",
             ),
             |workload| match workload {
@@ -176,10 +255,10 @@ pub fn lookup(id: &str) -> Result<Registration> {
             },
             &[WriteLock, Validation],
         ),
-        registration::<Norec>(
-            Norec::cell_offsets::<N>,
+        register!(
+            Norec, NorecWide,
             concat!(
-                "u32 sequence (max 2^32-2), at most 1 revalidation per shared read ",
+                "even sequence (max unsigned value minus one), at most 1 revalidation per shared read ",
                 "and 1 per update, at most 2 strong CAS per update",
             ),
             |workload| match workload {
@@ -204,17 +283,25 @@ pub fn lookup(id: &str) -> Result<Registration> {
     .find(|r| r.id == id)
     .context("unregistered backend")?;
     #[cfg(not(feature = "diagnostic"))]
-    let entry = match id {
-        GlobalLock::ID => entry.baseline::<GlobalLock>(),
-        Tl2::ID => entry.baseline::<Tl2>(),
-        Norec::ID => entry.baseline::<Norec>(),
+    let entry = match (id, bits) {
+        (GlobalLock::ID, _) => entry.baseline::<GlobalLock>(),
+        (Tl2::ID, 32) => entry.baseline::<Tl2>(),
+        #[cfg(feature = "version64")]
+        (Tl2::ID, 64) => entry.baseline::<stm_backends::Tl2Wide>(),
+        (Norec::ID, 32) => entry.baseline::<Norec>(),
+        #[cfg(feature = "version64")]
+        (Norec::ID, 64) => entry.baseline::<stm_backends::NorecWide>(),
         _ => entry,
     };
     #[cfg(feature = "diagnostic")]
-    let entry = match id {
-        GlobalLock::ID => entry.baseline::<Measured<GlobalLock>>(),
-        Tl2::ID => entry.baseline::<Measured<Tl2WithCounters>>(),
-        Norec::ID => entry.baseline::<Measured<NorecWithCounters>>(),
+    let entry = match (id, bits) {
+        (GlobalLock::ID, _) => entry.baseline::<Measured<GlobalLock>>(),
+        (Tl2::ID, 32) => entry.baseline::<Measured<Tl2WithCounters>>(),
+        #[cfg(feature = "version64")]
+        (Tl2::ID, 64) => entry.baseline::<Measured<stm_backends::Tl2WideWithCounters>>(),
+        (Norec::ID, 32) => entry.baseline::<Measured<NorecWithCounters>>(),
+        #[cfg(feature = "version64")]
+        (Norec::ID, 64) => entry.baseline::<Measured<stm_backends::NorecWideWithCounters>>(),
         _ => entry,
     };
     Ok(entry)
@@ -223,6 +310,7 @@ pub fn lookup(id: &str) -> Result<Registration> {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
+    pub geometry: Geometry,
     base: usize,
     addresses: Vec<(usize, Option<usize>)>,
 }
@@ -298,9 +386,23 @@ impl Registration {
             .collect()
     }
 
+    pub fn geometry(&self, read_cap: usize) -> Geometry {
+        let (scratch, attempt) = (self.worker_layout)(read_cap);
+        Geometry {
+            store: self.store,
+            cell: self.cell,
+            scratch,
+            attempt,
+        }
+    }
+
     pub fn layout(&self, group: Group, base: usize, line: usize) -> Result<Layout> {
         ensure!(
-            base > 0 && base.is_multiple_of(4) && line.is_power_of_two() && line >= 4,
+            base > 0
+                && base.is_multiple_of(self.store.alignment)
+                && base.checked_add(self.store.bytes).is_some()
+                && line.is_power_of_two()
+                && line >= self.store.alignment,
             "invalid cache geometry"
         );
         let mut addresses = vec![];
@@ -324,7 +426,11 @@ impl Registration {
                 addresses.push((value, endpoint));
             }
         }
-        Ok(Layout { base, addresses })
+        Ok(Layout {
+            geometry: self.geometry(group.workload.read_cap()),
+            base,
+            addresses,
+        })
     }
 }
 
@@ -559,6 +665,8 @@ impl Output {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Measurement {
+    pub version_bits: u32,
+    pub backend_version_bits: Option<u32>,
     pub mode: Mode,
     pub measured_id: String,
     pub backend: String,
@@ -953,6 +1061,13 @@ fn measure<S: Benchmark, const LATENCY: bool>(
     trial: &Trial<'_>,
     policy: Policy,
 ) -> Result<Measurement> {
+    ensure!(
+        trial.backend.measured_id == S::Backend::ID
+            && trial.backend.store == TypeLayout::of::<S>()
+            && (trial.backend.worker_layout)(trial.group.workload.read_cap())
+                == worker_layout::<S::Backend>(trial.group.workload.read_cap()),
+        "measured backend layout differs from registration"
+    );
     let input = trial.input;
     let env = &trial.manifest.environment;
     env.pin_control()?;
@@ -973,6 +1088,8 @@ fn measure<S: Benchmark, const LATENCY: bool>(
         // Record the type that actually ran, independently of the
         // requested registration, after the last worker has finished.
         backend: trial.backend.id.to_owned(),
+        version_bits: trial.manifest.config.version_bits,
+        backend_version_bits: trial.backend.backend_version_bits,
         measured_id: S::Backend::ID.to_owned(),
         mode: trial.manifest.mode,
         run_id: trial.id(),
@@ -1204,7 +1321,7 @@ fn an_unreserved_store_preserves_the_measured_backend_layout() {
 
 #[test]
 fn private_multiverse_layout_checks_the_last_history_word() {
-    let backend = lookup(Multiverse::ID).unwrap();
+    let backend = lookup(Multiverse::ID, 32).unwrap();
     let group = Group {
         workload: Workload::PrivateInc,
         workers: 2,
@@ -1229,7 +1346,7 @@ mod ring_tests;
 
 #[test]
 fn list8_terminals_require_enough_peer_swaps() {
-    let registration = lookup(Norec::ID).unwrap();
+    let registration = lookup(Norec::ID, 32).unwrap();
     for (workers, count) in [(1, 1000), (2, 10), (2, 20), (2, 30), (4, 10)] {
         for op in [Kind::Contains8, Kind::SwapFront] {
             let allowed = registration.expected_terminals(Workload::List8, workers, op, count);

@@ -6,6 +6,90 @@
 #[cfg(all(feature = "version64", not(target_has_atomic = "64")))]
 compile_error!("version64 requires 64-bit atomic operations");
 
+// A backend's parent module selects the version representation at compile time.
+#[cfg(feature = "norec-bounded")]
+use core::sync::atomic::AtomicU32 as NorecCell;
+
+#[cfg(feature = "norec-bounded")]
+#[inline]
+fn norec_value(cell: &NorecCell) -> &core::sync::atomic::AtomicU32 {
+    cell
+}
+
+#[cfg(any(
+    feature = "tl2-bounded",
+    feature = "norec-bounded",
+    feature = "dctl-bounded",
+    feature = "dcotl-bounded",
+    feature = "2plsf-bounded",
+    feature = "multiverse-bounded"
+))]
+mod version {
+    pub use crate::atomic::{cas, load, reset, store};
+    pub use core::sync::atomic::AtomicU32 as AtomicVersion;
+    pub type Version = u32;
+
+    #[cfg(test)]
+    pub use crate::atomic::Step::{Cas, Load, Store};
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn limit<H: crate::atomic::Observer>(max: Version) -> Version {
+        max.min(H::COUNTER_LIMIT.try_into().unwrap_or(max))
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn image(word: &AtomicVersion) -> u64 {
+        u64::from(load::<crate::atomic::Native>(word))
+    }
+}
+
+#[cfg(any(
+    feature = "tl2-bounded",
+    feature = "norec-bounded",
+    feature = "dctl-bounded",
+    feature = "dcotl-bounded",
+    feature = "2plsf-bounded",
+    feature = "multiverse-bounded"
+))]
+macro_rules! backend_id {
+    ($name:literal, $word:ty, $diagnostic:expr) => {
+        match (<$word>::BITS, $diagnostic) {
+            (64, true) => concat!($name, "-64-diagnostic"),
+            (64, false) => concat!($name, "-64"),
+            (_, true) => concat!($name, "-diagnostic"),
+            (_, false) => $name,
+        }
+    };
+}
+
+#[cfg(all(
+    feature = "version64",
+    target_has_atomic = "64",
+    any(
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
+    )
+))]
+mod wide;
+
+#[cfg(all(
+    feature = "version64",
+    target_has_atomic = "64",
+    any(
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
+    )
+))]
+pub use wide::exports::*;
+
 #[cfg(any(
     feature = "global-try",
     feature = "tl2-bounded",
@@ -27,6 +111,7 @@ mod dctl;
     feature = "multiverse-bounded"
 ))]
 mod diagnostics;
+
 #[cfg(feature = "global-try")]
 mod global;
 #[cfg(any(
@@ -47,6 +132,18 @@ mod norec;
 mod tl2;
 #[cfg(feature = "2plsf-bounded")]
 mod two_plsf;
+#[cfg(all(
+    test,
+    any(
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
+    )
+))]
+mod version_tests;
 
 #[cfg(feature = "dcotl-bounded")]
 pub use dctl::{Dcotl, DcotlWithCounters};
@@ -78,6 +175,21 @@ pub use two_plsf::{TwoPlsf, TwoPlsfWithCounters};
 ))]
 pub mod model {
     pub use super::atomic::{Observer, Step};
+
+    #[cfg(all(
+        feature = "version64",
+        target_has_atomic = "64",
+        any(
+            feature = "tl2-bounded",
+            feature = "norec-bounded",
+            feature = "dctl-bounded",
+            feature = "dcotl-bounded",
+            feature = "2plsf-bounded",
+            feature = "multiverse-bounded"
+        )
+    ))]
+    pub use super::wide::model::*;
+
     /// Preserve the selected diagnostics while changing only test instrumentation.
     /// A fresh near-boundary store has room for two real counter advances
     /// (use the default observer limit). No live clock can be reseeded.
@@ -93,8 +205,8 @@ pub mod model {
     /// No live counter can be seeded.
     pub trait SegmentFixture: stm_spi::SegmentedRebase {
         fn near_limit<const N: usize>(initial: [u32; N]) -> Self::Store<N>;
-        fn fixed_image<const N: usize>(store: &Self::Store<N>) -> (u32, [(u32, u32); N]);
-        fn cell_image(cell: &Self::Cell) -> (u32, u32);
+        fn fixed_image<const N: usize>(store: &Self::Store<N>) -> (u64, [(u32, u64); N]);
+        fn cell_image(cell: &Self::Cell) -> (u32, u64);
     }
     #[cfg(feature = "dctl-bounded")]
     pub type Dctl<H> = super::dctl::Bounded<H, (), false>;
@@ -123,6 +235,8 @@ pub mod model {
 #[cfg(all(
     test,
     any(
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
         feature = "dctl-bounded",
         feature = "dcotl-bounded",
         feature = "2plsf-bounded",

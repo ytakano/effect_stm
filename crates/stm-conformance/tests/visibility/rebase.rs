@@ -1,5 +1,47 @@
 use super::*;
 
+const VERSION_FEATURE: &str = if cfg!(feature = "version64") {
+    ", \"version64\""
+} else {
+    ""
+};
+
+fn check_borrow(
+    package: &Package,
+    source: &str,
+    backend: &str,
+    case: &str,
+    (acquire, finish, maintain): (&str, &str, &str),
+    name: &str,
+) {
+    let finished = source.replace("BODY", &format!("{acquire} {finish} {maintain}"));
+    let live = source.replace("BODY", &format!("{acquire} {maintain} {finish}"));
+    let check = |label: &str, finished: &str, live: &str| {
+        package.check_source(&format!("finished_{label}"), finished, None);
+        package.check_source(&format!("live_{label}"), live, Some(("E0502", name)));
+    };
+    check(case, &finished, &live);
+    if cfg!(feature = "version64") {
+        let wide = |code: &str| {
+            code.replace(
+                &format!("use stm_backends::{backend};"),
+                &format!("use stm_backends::{backend}Wide as {backend};"),
+            )
+        };
+        let finished = wide(&finished);
+        check(&format!("wide_{case}"), &finished, &wide(&live));
+        if finish.contains("m::Context") {
+            // Keep the store and bound call wide, then supply the narrow context.
+            let mixed = finished.replace("m::Context::<", "m::Context::<stm_backends::");
+            package.check_source(
+                &format!("mixed_context_{case}"),
+                &mixed,
+                Some(("E0308", "mismatched types")),
+            );
+        }
+    }
+}
+
 #[test]
 fn rebase_requires_exclusive_ownership_and_an_opted_in_backend() {
     let package = Package::new();
@@ -9,7 +51,7 @@ fn rebase_requires_exclusive_ownership_and_an_opted_in_backend() {
     let spi = crates.join("stm-spi");
     let mut manifest = fs::read_to_string(&path).unwrap();
     manifest.push_str(&format!(
-        "stm-backends = {{ path = {backends:?}, features = [\"tl2-bounded\", \"global-try\"] }}\nstm-spi = {{ path = {spi:?} }}\n"
+        "stm-backends = {{ path = {backends:?}, features = [\"tl2-bounded\", \"global-try\"{VERSION_FEATURE}] }}\nstm-spi = {{ path = {spi:?} }}\n"
     ));
     fs::write(&path, manifest).unwrap();
     fs::write(
@@ -21,7 +63,8 @@ fn rebase_requires_exclusive_ownership_and_an_opted_in_backend() {
 #[path = "../probe.rs"]
 mod probe;
 use renamed::{Attempt, Backend, FreeList, Policy, Rebase};
-use stm_backends::{GlobalLock, Tl2};
+use stm_backends::GlobalLock;
+use stm_backends::Tl2;
 renamed::stm_module! {
     pub mod m {
         pub struct Rebase { n: u32 }
@@ -77,15 +120,13 @@ fn main() {
             "`db`",
         ),
     ] {
-        package.check_source(
-            &format!("finished_{case}"),
-            &source.replace("BODY", &format!("{acquire} {finish} {maintain}")),
-            None,
-        );
-        package.check_source(
-            &format!("live_{case}"),
-            &source.replace("BODY", &format!("{acquire} {maintain} {finish}")),
-            Some(("E0502", name)),
+        check_borrow(
+            &package,
+            source,
+            "Tl2",
+            case,
+            (acquire, finish, maintain),
+            name,
         );
     }
     for (case, backend) in [("global", "GlobalLock"), ("external", "probe::Probe<0>")] {
@@ -114,12 +155,13 @@ fn segmented_rebase_requires_the_entire_owner_and_return_of_growth_rights() {
     let host = crates.join("stm-host");
     let mut manifest = fs::read_to_string(&path).unwrap();
     manifest.push_str(&format!(
-        "stm-backends = {{ path = {backends:?}, features = [\"tl2-bounded\", \"norec-bounded\", \"global-try\"] }}\nstm-host = {{ path = {host:?} }}\n"
+        "stm-backends = {{ path = {backends:?}, features = [\"tl2-bounded\", \"norec-bounded\", \"global-try\"{VERSION_FEATURE}] }}\nstm-host = {{ path = {host:?} }}\n"
     ));
     fs::write(&path, manifest).unwrap();
     let source = r#"
 use renamed::{Attempt, Backend, PoolOwner, Policy, SegmentedError, spi::SegmentedStore};
-use stm_backends::{GlobalLock, Norec, Tl2};
+use stm_backends::{GlobalLock, Tl2};
+use stm_backends::Norec;
 use stm_host::{Manager, PoolStore, Resumed};
 renamed::stm_module! {
     pub mod m {
@@ -170,15 +212,13 @@ fn main() {}
         ),
     ] {
         let maintain = "db.rebase().unwrap();";
-        package.check_source(
-            &format!("finished_{case}"),
-            &source.replace("BODY", &format!("{acquire} {finish} {maintain}")),
-            None,
-        );
-        package.check_source(
-            &format!("live_{case}"),
-            &source.replace("BODY", &format!("{acquire} {maintain} {finish}")),
-            Some(("E0502", "`db`")),
+        check_borrow(
+            &package,
+            source,
+            "Norec",
+            case,
+            (acquire, finish, maintain),
+            "`db`",
         );
     }
     for (case, body, error, name) in [
@@ -214,5 +254,62 @@ fn main() {}
         ),
     ] {
         package.check_source(case, &source.replace("BODY", body), Some((error, name)));
+    }
+}
+
+#[cfg(feature = "version64")]
+#[test]
+fn version_width_is_part_of_the_store_scratch_and_cell_types() {
+    let package = Package::new();
+    let manifest = package.0.join("Cargo.toml");
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let backends = crates.join("stm-backends");
+    let spi = crates.join("stm-spi");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str(&format!(
+        "stm-backends = {{ path = {backends:?}, features = [\"all-backends\", \"version64\"] }}\nstm-spi = {{ path = {spi:?} }}\n"
+    ));
+    fs::write(manifest, text).unwrap();
+    let source = r#"
+use stm_backends::*;
+use stm_spi::{Backend, Rebase, SegmentedBackend};
+fn main() {
+    type Narrow = NAME;
+    type Wide = NAMEWide;
+    let mut store = Wide::init([1]);
+    let mut scratch = Wide::scratch::<1, 1>();
+    let cell = Wide::init_cell(1);
+    let _: &<Wide as SegmentedBackend>::Cell = &cell;
+    let tx = Wide::begin(&store, &mut scratch).unwrap();
+    drop(tx);
+    Wide::rebase(&mut store).unwrap();
+}
+"#;
+    for name in ["Norec", "Tl2", "Dctl", "Dcotl", "TwoPlsf", "Multiverse"] {
+        let program = source.replace("NAME", name);
+        package.check_source(&format!("same_{name}"), &program, None);
+        for (kind, from, to) in [
+            ("scratch", "Wide::scratch", "Narrow::scratch"),
+            ("segment", "<Wide as", "<Narrow as"),
+            ("store", "Wide::init([", "Narrow::init(["),
+        ] {
+            let code = program
+                .replace(from, to)
+                .replace("Wide::rebase(&mut store).unwrap();", "");
+            package.check_source(
+                &format!("mixed_{kind}_{name}"),
+                &code,
+                Some(("E0308", "mismatched types")),
+            );
+        }
+        let borrowed = program.replace("    drop(tx);", "").replace(
+            "    Wide::rebase(&mut store).unwrap();",
+            "    Wide::rebase(&mut store).unwrap(); drop(tx);",
+        );
+        package.check_source(
+            &format!("borrowed_{name}"),
+            &borrowed,
+            Some(("E0502", "store")),
+        );
     }
 }

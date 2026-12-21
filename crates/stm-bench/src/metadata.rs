@@ -19,6 +19,7 @@ use audit::{Audit, file_sha256};
 pub struct Build {
     pub binary_sha256: String,
     diagnostic: bool,
+    version64: bool,
     conditions: String,
     pub generator_id: String,
     generator_revision: String,
@@ -63,6 +64,7 @@ impl Build {
         Ok(Self {
             binary_sha256,
             diagnostic: cfg!(feature = "diagnostic"),
+            version64: cfg!(feature = "version64"),
             conditions,
             generator_id,
             generator_revision,
@@ -97,7 +99,7 @@ fn generator_revision_includes_nested_pool_codegen() {
     assert_eq!(env!("GENERATOR_REVISION"), digest(sources));
 }
 
-const SCHEMA_VERSION: u32 = 5;
+const SCHEMA_VERSION: u32 = 6;
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -113,7 +115,7 @@ impl ExpectedTerminals {
     fn generate(cfg: &Config) -> Result<Vec<Self>> {
         let mut rows = Vec::new();
         for id in &cfg.backends {
-            let backend = lookup(id)?;
+            let backend = lookup(id, cfg.version_bits)?;
             for &workload in &cfg.workloads {
                 for &workers in &cfg.workers {
                     // The aggregate "all" scope is not an input operation.

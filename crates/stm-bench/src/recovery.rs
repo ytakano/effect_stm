@@ -266,7 +266,7 @@ impl Inspection {
                     group,
                     limit,
                     order,
-                    backend: lookup(id)?,
+                    backend: lookup(id, cfg.version_bits)?,
                     input: &input,
                     input_hash: &archive.sha256,
                 };
@@ -315,6 +315,9 @@ impl Inspection {
                             && data.run_id == run_id
                             && data.backend == id
                             && data.measured_id == trial.backend.measured_id
+                            && data.version_bits == cfg.version_bits
+                            && data.backend_version_bits == trial.backend.backend_version_bits
+                            && data.layout.geometry == trial.backend.geometry(cfg.read_cap)
                             && data
                                 .workers
                                 .iter()

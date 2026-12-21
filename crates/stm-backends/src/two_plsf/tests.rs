@@ -3,7 +3,12 @@ use crate::atomic::Step;
 use core::sync::atomic::Ordering::SeqCst;
 use stm_spi::ConflictReason::{Begin, Read, WriteLock};
 
-fn state<const N: usize>(store: &Store<N>, clock: u32, active: u32, cells: [(u32, u32, u32); N]) {
+fn state<const N: usize>(
+    store: &Store<N>,
+    clock: Version,
+    active: u32,
+    cells: [(u32, u32, u32); N],
+) {
     assert_eq!(store.active.load(SeqCst), active);
     assert_eq!(store.clock.load(SeqCst), clock);
     assert!(store.announced.iter().all(|rank| rank.load(SeqCst) == 0));
@@ -89,7 +94,7 @@ fn failed_upgrade_keeps_its_read_bit_and_releases_the_write_prefix_once() {
                 Step::FetchAnd(_) => {
                     CLEARS.fetch_add(1, SeqCst);
                 }
-                Step::Store(0) => {
+                step if step == Step::Store(0) || step == version::Store(0) => {
                     RELEASES.fetch_add(1, SeqCst);
                 }
                 _ => {}
@@ -161,7 +166,7 @@ fn stopped_writer_bounds_reader_and_writer_waits_and_drops_all_registrations() {
 #[test]
 fn final_priority_exhaustion_unwinds_a_provisional_writer_and_an_earlier_lock() {
     let store = TwoPlsf::init([10, 20]);
-    store.clock.store(u32::MAX - 1, SeqCst);
+    store.clock.store(Version::MAX - 1, SeqCst);
     let mut a = TwoPlsf::scratch::<1, 1>();
     let mut b = TwoPlsf::scratch::<1, 2>();
     let mut holder = TwoPlsf::begin(&store, &mut a).unwrap();
@@ -171,21 +176,21 @@ fn final_priority_exhaustion_unwinds_a_provisional_writer_and_an_earlier_lock() 
         tx.write(1, 99).unwrap();
         tx.write(0, 98).unwrap();
         assert_eq!(tx.commit(), Err(error));
-        state(&store, u32::MAX, 1, [(10, 0, 0), (20, 1, 0)]);
+        state(&store, Version::MAX, 1, [(10, 0, 0), (20, 1, 0)]);
     }
     holder.write(1, 22).unwrap();
     holder.prepare().unwrap();
     let mut tx = TwoPlsf::begin(&store, &mut b).unwrap();
     assert_eq!(tx.read(1), Err(Fault::VersionExhausted));
     tx.abort();
-    state(&store, u32::MAX, 1, [(10, 0, 0), (20, 1, 1)]);
+    state(&store, Version::MAX, 1, [(10, 0, 0), (20, 1, 1)]);
     drop(holder);
     // Uncontended requests never need the conflict clock.
     let mut tx = TwoPlsf::begin(&store, &mut b).unwrap();
     assert_eq!(tx.read(1), Ok(20));
     tx.write(0, 11).unwrap();
     tx.commit().unwrap();
-    state(&store, u32::MAX, 0, [(11, 0, 0), (20, 0, 0)]);
+    state(&store, Version::MAX, 0, [(11, 0, 0), (20, 0, 0)]);
 }
 
 #[test]
@@ -219,8 +224,8 @@ fn lost_admission_and_priority_cas_are_bounded_and_allow_immediate_reuse() {
             writer: AtomicU32::new(0),
         }],
         active: AtomicU32::new(0),
-        clock: AtomicU32::new(10),
-        announced: [const { AtomicU32::new(0) }; SLOTS],
+        clock: AtomicVersion::new(10),
+        announced: [const { AtomicVersion::new(0) }; SLOTS],
     };
     struct AdmissionRace;
     impl Observer for AdmissionRace {
@@ -234,7 +239,7 @@ fn lost_admission_and_priority_cas_are_bounded_and_allow_immediate_reuse() {
     struct PriorityRace;
     impl Observer for PriorityRace {
         fn step(step: Step) {
-            if matches!(step, Step::Load(10 | 11)) {
+            if matches!(step, version::Load(10 | 11)) {
                 STORE.clock.fetch_add(1, SeqCst);
             }
         }
@@ -277,14 +282,14 @@ fn one_rank_covers_two_waits_and_forces_a_younger_writer_to_stop_early() {
     static STORE: Store<2> = Store {
         cells: [held(2), held(4)],
         active: AtomicU32::new(6),
-        clock: AtomicU32::new(1),
-        announced: [const { AtomicU32::new(0) }; SLOTS],
+        clock: AtomicVersion::new(1),
+        announced: [const { AtomicVersion::new(0) }; SLOTS],
     };
     struct Depart;
     impl Observer for Depart {
         fn step(step: Step) {
             let (index, bit) = match step {
-                Step::Store(1) => (0, 2),
+                version::Store(1) => (0, 2),
                 Step::Load(4) => (1, 4),
                 _ => return,
             };
@@ -325,8 +330,8 @@ fn recycled_reader_bit_does_not_inherit_an_older_priority() {
             writer: AtomicU32::new(0),
         }],
         active: AtomicU32::new(1),
-        clock: AtomicU32::new(42),
-        announced: [const { AtomicU32::new(0) }; SLOTS],
+        clock: AtomicVersion::new(42),
+        announced: [const { AtomicVersion::new(0) }; SLOTS],
     };
     static RECHECKS: AtomicU32 = AtomicU32::new(0);
 
@@ -340,7 +345,7 @@ fn recycled_reader_bit_does_not_inherit_an_older_priority() {
     impl Observer for Recycle {
         fn step(step: Step) {
             match step {
-                Step::Load(41) => {
+                version::Load(41) => {
                     // Between sampling the old rank and verifying the bit,
                     // model the reader leaving and a new reader arriving.
                     depart();
@@ -349,7 +354,7 @@ fn recycled_reader_bit_does_not_inherit_an_older_priority() {
                     let rank = STORE.clock.fetch_add(1, SeqCst);
                     STORE.announced[0].store(rank, SeqCst);
                 }
-                Step::Load(44) => {
+                version::Load(44) => {
                     // The new reader loses to the writer and withdraws.
                     RECHECKS.fetch_add(1, SeqCst);
                     depart();
@@ -397,7 +402,7 @@ fn rebase_checks_every_resource_before_resetting_the_clock() {
     }
     let mut empty = TwoPlsf::init([]);
     TwoPlsf::rebase(&mut empty).unwrap();
-    empty.clock.store(u32::MAX, SeqCst);
+    empty.clock.store(Version::MAX, SeqCst);
     TwoPlsfWithCounters::rebase(&mut empty).unwrap();
     state(&empty, 1, 0, []);
 
@@ -493,7 +498,7 @@ fn rebase_restores_first_conflict_arbitration_after_priority_exhaustion() {
         const COUNTER_LIMIT: u64 = 4;
         fn step(_: Step) {}
     }
-    fn run<H: Observer>(limit: u32) {
+    fn run<H: Observer>(limit: Version) {
         let mut store = TwoPlsf::init([10, 20]);
         let mut peer = Bounded::<H, ()>::scratch::<1, 1>();
         let mut cx = Bounded::<H, Counts>::scratch::<2, 2>();
@@ -558,5 +563,5 @@ fn rebase_restores_first_conflict_arbitration_after_priority_exhaustion() {
         state(&store, 3, 0, [(13, 0, 0), (23, 0, 0)]);
     }
     run::<Short>(4);
-    run::<Native>(u32::MAX);
+    run::<Native>(Version::MAX);
 }

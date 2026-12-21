@@ -368,7 +368,7 @@ fn replay<B: Backend>() {
     } else if let Some(&case) = DEFERRED.iter().chain(OVERWRITES).find(|c| c.name() == name) {
         replay_one::<B, _>(case, choices);
     } else if let Some(&case) = VERSIONED.iter().find(|c| c.name() == name) {
-        assert_eq!(B::ID, Multiverse::ID);
+        assert!(B::ID.starts_with("multiverse-"));
         replay_one::<B, _>(case, choices);
     } else {
         extensions::replay::<B>(name, choices);
@@ -586,4 +586,87 @@ fn exhaustive_multiverse() {
 #[ignore = "manual replay of one line from target/stm-opacity/{,versioned-}multiverse-bounded.txt"]
 fn replay_multiverse() {
     replay::<ModelMultiverse<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+fn exhaustive_wide_tl2() {
+    exhaustive::<stm_backends::model::Tl2Wide<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/tl2-bounded-64.txt"]
+fn replay_wide_tl2() {
+    replay::<stm_backends::model::Tl2Wide<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+fn exhaustive_wide_norec() {
+    exhaustive::<stm_backends::model::NorecWide<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/norec-bounded-64.txt"]
+fn replay_wide_norec() {
+    replay::<stm_backends::model::NorecWide<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+fn exhaustive_wide_dctl() {
+    exhaust::<stm_backends::model::DctlWide<Recorder>, _>("", CASES);
+    exhaust::<stm_backends::model::DctlWide<Recorder>, _>("deferred-", DEFERRED);
+}
+
+#[cfg(feature = "version64")]
+#[test]
+#[ignore = "manual replay of STM_REPLAY from target/stm-opacity"]
+fn replay_wide_dctl() {
+    replay::<stm_backends::model::DctlWide<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+fn exhaustive_wide_dcotl() {
+    exhaust::<stm_backends::model::DcotlWide<Recorder>, _>("", CASES);
+    exhaust::<stm_backends::model::DcotlWide<Recorder>, _>("deferred-", DEFERRED);
+    exhaust::<stm_backends::model::DcotlWide<Recorder>, _>("overwrite-", OVERWRITES);
+}
+
+#[cfg(feature = "version64")]
+#[test]
+#[ignore = "manual replay of STM_REPLAY from target/stm-opacity"]
+fn replay_wide_dcotl() {
+    replay::<stm_backends::model::DcotlWide<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+fn exhaustive_wide_2plsf() {
+    exhaust::<stm_backends::model::TwoPlsfWide<Recorder>, _>("", CASES);
+    exhaust::<stm_backends::model::TwoPlsfWide<Recorder>, _>("locks-", LOCKS);
+}
+
+#[cfg(feature = "version64")]
+#[test]
+#[ignore = "manual replay of STM_REPLAY from target/stm-opacity"]
+fn replay_wide_2plsf() {
+    replay::<stm_backends::model::TwoPlsfWide<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+fn exhaustive_wide_multiverse() {
+    exhaust::<stm_backends::model::MultiverseWide<Recorder>, _>("", CASES);
+    exhaust::<stm_backends::model::MultiverseWide<Recorder>, _>("versioned-", VERSIONED);
+}
+
+#[cfg(feature = "version64")]
+#[test]
+#[ignore = "manual replay of STM_REPLAY from target/stm-opacity"]
+fn replay_wide_multiverse() {
+    replay::<stm_backends::model::MultiverseWide<Recorder>>();
 }

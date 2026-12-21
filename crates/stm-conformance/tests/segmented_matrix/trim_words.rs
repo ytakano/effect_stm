@@ -57,8 +57,9 @@ macro_rules! policies {
                     let r = db.try_trim(&mut trim, Spare::None);
                     // Unlike the small-store suite, there is no observer
                     // between the last generated write and the trim.
-                    let retry =
-                        u32::from(live > 0 && matches!(B::ID, "dctl-bounded" | "dcotl-bounded"));
+                    let retry = u32::from(
+                        live > 0 && (B::ID.starts_with("dctl-") || B::ID.starts_with("dcotl-")),
+                    );
                     assert_eq!(
                         (r.result, r.attempts, r.conflicts),
                         (
@@ -121,6 +122,15 @@ fn partial_leaf_and_parent_after_removal() {
             check::<Dcotl>();
             check::<TwoPlsf>();
             check::<Multiverse>();
+            #[cfg(feature = "version64")]
+            {
+                check::<stm_backends::Tl2Wide>();
+                check::<stm_backends::NorecWide>();
+                check::<stm_backends::DctlWide>();
+                check::<stm_backends::DcotlWide>();
+                check::<stm_backends::MultiverseWide>();
+                check::<stm_backends::TwoPlsfWide>();
+            }
         })
         .unwrap()
         .join()

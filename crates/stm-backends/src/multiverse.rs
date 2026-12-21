@@ -6,6 +6,7 @@
 //! Versioned execution ends at the first write. Updates must still acquire
 //! the original sequence and serialize at the next even publication.
 
+use super::version::{self, AtomicVersion, Version};
 use crate::layout::{Destinations, Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
@@ -15,7 +16,7 @@ use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Rebase, RebaseError};
 use stm_spi::{SegmentGuard, SegmentedBackend, SegmentedRebase};
 
-const START: u32 = 2;
+const START: Version = 2;
 const READERS: usize = 8;
 const HISTORY: usize = 2;
 
@@ -30,34 +31,38 @@ pub type MultiverseWithCounters = Bounded<Native, Counts>;
 pub struct Bounded<H, D>(PhantomData<(H, D)>);
 
 pub struct Store<const N: usize> {
-    seq: AtomicU32,
-    readers: [AtomicU32; READERS],
+    seq: AtomicVersion,
+    readers: [AtomicVersion; READERS],
     cells: [Cell; N],
 }
 
 #[repr(C)]
 pub struct Cell {
     value: AtomicU32,
-    from: AtomicU32,
-    history: [Version; HISTORY],
+    from: AtomicVersion,
+    history: [HistoryEntry; HISTORY],
 }
 
 #[repr(C)]
 #[derive(Default)]
-struct Version {
-    from: AtomicU32,
-    until: AtomicU32,
+struct HistoryEntry {
+    from: AtomicVersion,
+    until: AtomicVersion,
     value: AtomicU32,
 }
 
 impl Multiverse {
-    /// First and last words of this cell including all historical values.
+    /// First and last accessed words of this cell, excluding trailing padding.
     pub fn cell_offsets<const N: usize>(slot: usize) -> Option<(usize, Option<usize>)> {
         (slot < N).then(|| {
             let base = core::mem::offset_of!(Store<N>, cells) + slot * size_of::<Cell>();
             (
                 base,
-                Some(base + size_of::<Cell>() - size_of::<AtomicU32>()),
+                Some(
+                    base + core::mem::offset_of!(Cell, history)
+                        + (HISTORY - 1) * size_of::<HistoryEntry>()
+                        + core::mem::offset_of!(HistoryEntry, value),
+                ),
             )
         })
     }
@@ -67,7 +72,7 @@ impl Multiverse {
 #[derive(Clone, Copy, Default)]
 struct Save {
     index: usize,
-    from: u32,
+    from: Version,
     value: u32,
 }
 
@@ -89,25 +94,21 @@ pub struct Tx<
     layout: L,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W, D>,
-    start: u32,
-    registration: Option<&'a AtomicU32>,
+    start: Version,
+    registration: Option<&'a AtomicVersion>,
     owns_sequence: bool,
     hook: PhantomData<H>,
 }
 
 impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
-    const ID: &'static str = if D::ENABLED {
-        "multiverse-bounded-diagnostic"
-    } else {
-        "multiverse-bounded"
-    };
+    const ID: &'static str = backend_id!("multiverse-bounded", Version, D::ENABLED);
     type Store<const N: usize> = Store<N>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W, D>;
     type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, D>;
 
     fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
         Store {
-            seq: AtomicU32::new(START),
+            seq: AtomicVersion::new(START),
             readers: Default::default(),
             cells: initial.map(Self::init_cell),
         }
@@ -155,7 +156,7 @@ impl<
         layout: L,
     ) -> Result<Self, Fault> {
         scratch.log.reset();
-        let start = atomic::load::<H>(&store.seq);
+        let start = version::load::<H>(&store.seq);
         let conflict = Fault::Conflict(ConflictReason::Begin);
         if start & 1 != 0 {
             scratch.versioned_next = true;
@@ -169,14 +170,14 @@ impl<
                 .find(|entry| {
                     scratch.counts.scan();
                     scratch.counts.cas();
-                    atomic::cas::<H>(entry, 0, start).is_ok()
+                    version::cas::<H>(entry, 0, start).is_ok()
                 })
                 .ok_or(conflict)?;
             // A writer may already have sampled this slot as empty.
             // Successful registration must precede that writer's CAS.
             scratch.counts.validation();
-            if atomic::load::<H>(&store.seq) != start {
-                atomic::store::<H>(entry, 0);
+            if version::load::<H>(&store.seq) != start {
+                version::store::<H>(entry, 0);
                 return Err(conflict);
             }
             registration = Some(entry);
@@ -199,7 +200,7 @@ impl<H: Observer, D: Diagnostics> SegmentedBackend for Bounded<H, D> {
     fn init_cell(value: u32) -> Cell {
         Cell {
             value: AtomicU32::new(value),
-            from: AtomicU32::new(START),
+            from: AtomicVersion::new(START),
             history: Default::default(),
         }
     }
@@ -230,7 +231,7 @@ impl<H: Observer, D: Diagnostics> crate::model::FixedFixture for Bounded<H, D> {
 
     fn near_boundary<const N: usize>(initial: [u32; N]) -> Store<N> {
         let store = Self::init(initial);
-        atomic::reset(&store.seq, u32::MAX - 5);
+        version::reset(&store.seq, Version::MAX - 5);
         store
     }
 }
@@ -241,17 +242,17 @@ impl<H: Observer, D: Diagnostics> crate::model::SegmentFixture for Bounded<H, D>
         <Self as crate::model::FixedFixture>::near_boundary(initial)
     }
 
-    fn fixed_image<const N: usize>(store: &Store<N>) -> (u32, [(u32, u32); N]) {
+    fn fixed_image<const N: usize>(store: &Store<N>) -> (u64, [(u32, u64); N]) {
         (
-            atomic::load::<Native>(&store.seq),
+            version::image(&store.seq),
             store.cells.each_ref().map(Self::cell_image),
         )
     }
 
-    fn cell_image(cell: &Cell) -> (u32, u32) {
+    fn cell_image(cell: &Cell) -> (u32, u64) {
         (
             atomic::load::<Native>(&cell.value),
-            atomic::load::<Native>(&cell.from),
+            version::image(&cell.from),
         )
     }
 }
@@ -260,7 +261,7 @@ impl<H: Observer, D: Diagnostics> crate::model::SegmentFixture for Bounded<H, D>
 #[cfg(feature = "test-hooks")]
 pub fn multiverse_odd_prefix<const N: usize>(initial: [u32; N]) -> Store<N> {
     let store = Multiverse::init(initial);
-    atomic::reset(&store.seq, START + 1);
+    version::reset(&store.seq, START + 1);
     store
 }
 
@@ -268,24 +269,24 @@ pub fn multiverse_odd_prefix<const N: usize>(initial: [u32; N]) -> Store<N> {
 #[cfg(feature = "test-hooks")]
 pub fn multiverse_used_cell(value: u32) -> Cell {
     let cell = Multiverse::init_cell(value);
-    atomic::reset(&cell.from, START + 2);
+    version::reset(&cell.from, START + 2);
     cell
 }
 
 impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
     fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
-        if atomic::load::<Native>(&store.seq) & 1 != 0 {
+        if version::load::<Native>(&store.seq) & 1 != 0 {
             return Err(RebaseError::Locked);
         }
         for entry in &store.readers {
-            if atomic::load::<Native>(entry) != 0 {
+            if version::load::<Native>(entry) != 0 {
                 return Err(RebaseError::Registered);
             }
         }
 
         // No pre-maintenance snapshot can resume. Exclude every old
         // interval before readers can register the same stamps again.
-        atomic::reset(&store.seq, START);
+        version::reset(&store.seq, START);
         Self::reset_segment(&mut store.cells);
         Ok(())
     }
@@ -300,10 +301,10 @@ impl<H: Observer, D: Diagnostics> SegmentedRebase for Bounded<H, D> {
         // Published cells have no individual locks or registrations.
         if prepared {
             for cell in cells {
-                if atomic::load::<Native>(&cell.from) != START
+                if version::load::<Native>(&cell.from) != START
                     || cell.history.iter().any(|old| {
-                        atomic::load::<Native>(&old.from) != 0
-                            || atomic::load::<Native>(&old.until) != 0
+                        version::load::<Native>(&old.from) != 0
+                            || version::load::<Native>(&old.until) != 0
                             || atomic::load::<Native>(&old.value) != 0
                     })
                 {
@@ -316,10 +317,10 @@ impl<H: Observer, D: Diagnostics> SegmentedRebase for Bounded<H, D> {
 
     fn reset_segment(cells: &mut [Cell]) {
         for cell in cells {
-            atomic::reset(&cell.from, START);
+            version::reset(&cell.from, START);
             for old in &cell.history {
-                atomic::reset(&old.from, 0);
-                atomic::reset(&old.until, 0);
+                version::reset(&old.from, 0);
+                version::reset(&old.until, 0);
                 atomic::reset(&old.value, 0);
             }
         }
@@ -329,31 +330,31 @@ impl<H: Observer, D: Diagnostics> SegmentedRebase for Bounded<H, D> {
 impl Cell {
     fn version_at<H: Observer>(
         &self,
-        start: u32,
+        start: Version,
         counts: &mut impl Diagnostics,
     ) -> Option<&AtomicU32> {
-        if atomic::load::<H>(&self.from) <= start {
+        if version::load::<H>(&self.from) <= start {
             return Some(&self.value);
         }
         self.history
             .iter()
             .find(|old| {
                 counts.scan();
-                let from = atomic::load::<H>(&old.from);
-                from != 0 && from <= start && start < atomic::load::<H>(&old.until)
+                let from = version::load::<H>(&old.from);
+                from != 0 && from <= start && start < version::load::<H>(&old.until)
             })
             .map(|old| &old.value)
     }
 
     fn plan<H: Observer>(
         &self,
-        readers: &[u32],
+        readers: &[Version],
         counts: &mut impl Diagnostics,
     ) -> Result<Save, Fault> {
         fn protected(
-            readers: &[u32],
-            from: u32,
-            until: u32,
+            readers: &[Version],
+            from: Version,
+            until: Version,
             counts: &mut impl Diagnostics,
         ) -> bool {
             readers.iter().any(|&stamp| {
@@ -361,14 +362,14 @@ impl Cell {
                 from <= stamp && stamp < until
             })
         }
-        let from = atomic::load::<H>(&self.from);
-        if !protected(readers, from, u32::MAX, counts) {
+        let from = version::load::<H>(&self.from);
+        if !protected(readers, from, Version::MAX, counts) {
             return Ok(Save::default());
         }
         for (index, old) in self.history.iter().enumerate() {
             counts.scan();
-            let prior = atomic::load::<H>(&old.from);
-            if prior == 0 || !protected(readers, prior, atomic::load::<H>(&old.until), counts) {
+            let prior = version::load::<H>(&old.from);
+            if prior == 0 || !protected(readers, prior, version::load::<H>(&old.until), counts) {
                 return Ok(Save {
                     index,
                     from,
@@ -385,14 +386,14 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<C
 {
     fn unregister(&mut self) {
         if let Some(entry) = self.registration.take() {
-            atomic::store::<H>(entry, 0);
+            version::store::<H>(entry, 0);
         }
     }
 
     fn cleanup(&mut self) {
         self.unregister();
         if self.owns_sequence {
-            atomic::store::<H>(&self.store.seq, self.start);
+            version::store::<H>(&self.store.seq, self.start);
             self.owns_sequence = false;
         }
         self.scratch.log.reset();
@@ -417,13 +418,13 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         }
         let next = self.start.checked_add(2).ok_or(Fault::VersionExhausted)?;
         #[cfg(any(test, feature = "test-hooks"))]
-        if H::COUNTER_LIMIT != u64::MAX && u64::from(next) > H::COUNTER_LIMIT {
+        if next > version::limit::<H>(Version::MAX) {
             return Err(Fault::VersionExhausted);
         }
         {
             let plans = log.sorted_write_metadata();
             counts.cas();
-            atomic::cas::<H>(&self.store.seq, self.start, self.start + 1)
+            version::cas::<H>(&self.store.seq, self.start, self.start + 1)
                 .map_err(|_| Fault::Conflict(ConflictReason::WriteLock))?;
             self.owns_sequence = true;
 
@@ -434,7 +435,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
             let mut len = 0;
             for entry in &self.store.readers {
                 counts.scan();
-                let stamp = atomic::load::<H>(entry);
+                let stamp = version::load::<H>(entry);
                 if stamp != 0 {
                     readers[len] = stamp;
                     len += 1;
@@ -459,14 +460,14 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
             let save = write.metadata;
             if save.from != 0 {
                 let old = &cell.history[save.index];
-                atomic::store::<H>(&old.from, save.from);
-                atomic::store::<H>(&old.until, next);
+                version::store::<H>(&old.from, save.from);
+                version::store::<H>(&old.until, next);
                 atomic::store::<H>(&old.value, save.value);
             }
             atomic::store::<H>(&cell.value, write.value);
-            atomic::store::<H>(&cell.from, next);
+            version::store::<H>(&cell.from, next);
         }
-        atomic::store::<H>(&self.store.seq, next);
+        version::store::<H>(&self.store.seq, next);
         self.owns_sequence = false;
         Ok(())
     }
@@ -489,7 +490,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         counts.validation();
         let mut seq = self.start;
         let word = if self.registration.is_some() {
-            seq = atomic::load::<H>(&self.store.seq);
+            seq = version::load::<H>(&self.store.seq);
             if seq & 1 != 0 {
                 None
             } else {
@@ -503,7 +504,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         let result = word
             .and_then(|word| {
                 let value = atomic::candidate::<H>(slot, word);
-                (atomic::load::<H>(&self.store.seq) == seq).then_some(value)
+                (version::load::<H>(&self.store.seq) == seq).then_some(value)
             })
             .ok_or(Fault::Conflict(ConflictReason::Read))
             .and_then(|value| observation.record(value, ()));
@@ -518,7 +519,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         if self.registration.is_some() {
             self.unregister();
             self.scratch.counts.validation();
-            if atomic::load::<H>(&self.store.seq) != self.start {
+            if version::load::<H>(&self.store.seq) != self.start {
                 self.scratch.versioned_next = true;
                 return Err(Fault::Conflict(ConflictReason::Validation));
             }
@@ -539,7 +540,9 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
 }
 
 #[cfg(test)]
+#[path = "multiverse/tests.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "multiverse/segmented_tests.rs"]
 mod segmented_tests;

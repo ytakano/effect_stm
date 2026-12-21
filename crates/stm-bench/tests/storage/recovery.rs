@@ -47,7 +47,7 @@ fn resume_requires_a_plan_approval_and_unambiguous_journals() {
     fs::write(&rows, records[..5].concat() + &records[5][..21]).unwrap();
     excluded(&f, "store/out", "bad run");
     for tail in [
-        r#"{"schema_version":5,"run_id":"unexpected"#,
+        r#"{"schema_version":6,"run_id":"unexpected"#,
         r#"{"not_a_run":"#,
         "invalid\n",
     ] {
@@ -308,6 +308,53 @@ mod release {
         }
     }
 
+    #[cfg(feature = "version64")]
+    #[test]
+    fn a_wide_resume_rejects_a_narrow_row_and_narrow_details() {
+        let f = Fixture::new("mixed-width");
+        synthetic_approval(&f, cfg!(feature = "diagnostic"));
+        f.plan("store/a");
+        f.invoke(STRICT_RUN, true);
+        let input = f.0.join("input");
+        let config = fs::read_to_string(&input)
+            .unwrap()
+            .replace("version_bits = 32", "version_bits = 64");
+        fs::write(&input, config).unwrap();
+        f.plan("store/wide");
+        f.invoke(
+            &[
+                "run",
+                "--plan",
+                "store/wide",
+                "--out",
+                "store/b",
+                "--preflight",
+            ],
+            true,
+        );
+        let narrow = lines(&f.0.join("store/out/runs.jsonl"));
+        let log = f.0.join("store/b/runs.jsonl");
+        let wide = lines(&log);
+        fs::write(&log, narrow[0].clone() + &wide[1..].concat()).unwrap();
+        refused(&f, "store/b", "unexpected run IDs");
+
+        // Even an identical Global Lock layout carries a suite width.
+        let mut row: Value = serde_json::from_str(&wide[0]).unwrap();
+        let file = f.0.join(format!(
+            "store/b/workers/{}.json.zst",
+            row["run_id"].as_str().unwrap()
+        ));
+        let original = fs::read(&file).unwrap();
+        let mut data: Value = serde_json::from_slice(&crate::support::read(&file)).unwrap();
+        data["version_bits"] = json!(32);
+        crate::support::save_details(&file, &data, &mut row);
+        fs::write(&log, format!("{row}\n{}", wide[1..].concat())).unwrap();
+        refused(&f, "store/b", "incompatible");
+        fs::write(&file, original).unwrap();
+        fs::write(&log, wide.concat()).unwrap();
+        resume(&f, "store/b", "store/resumed", &[]);
+    }
+
     #[test]
     fn inconsistent_identity_order_or_history_is_rejected_before_output() {
         let f = fixture("refused", false);
@@ -340,12 +387,20 @@ mod release {
         }
         let log = root.join("out/runs.jsonl");
         let rows = lines(&log);
-        for field in ["build_id", "environment_id", "input_hash", "run_order"] {
+        for field in [
+            "build_id",
+            "environment_id",
+            "input_hash",
+            "run_order",
+            "version_bits",
+            "backend_version_bits",
+            "measured_id",
+        ] {
             let mut row: Value = serde_json::from_str(&rows[0]).unwrap();
-            row[field] = if field == "run_order" {
-                json!(1)
-            } else {
-                json!("other")
+            row[field] = match field {
+                "run_order" => json!(1),
+                "version_bits" | "backend_version_bits" => json!(64),
+                _ => json!("other"),
             };
             fs::write(&log, format!("{row}\n{}", rows[1..].concat())).unwrap();
             refused(&f, "store/out", "incompatible");

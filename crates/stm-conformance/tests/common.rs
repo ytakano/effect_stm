@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/backends.rs"]
+mod backends;
+
 mod probe;
 
 use probe::{Event::*, Probe, TRACE};
 use stm::{Backend, Error, Policy, Report, stm_module};
-use stm_backends::{Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf};
 
 stm_module! {
     pub mod ops {
@@ -72,13 +74,8 @@ fn aliases<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c02_aliases_repeat_shared_reads_and_overwrite_without_a_shared_read() -> Result<(), Error> {
-    aliases::<GlobalLock>()?;
-    aliases::<Tl2>()?;
-    aliases::<Dctl>()?;
-    aliases::<Dcotl>()?;
-    aliases::<TwoPlsf>()?;
-    aliases::<Multiverse>()?;
-    aliases::<Norec>()
+    backends::for_backends!(B => aliases::<B>()?);
+    Ok(())
 }
 
 fn zero_capacity<B: Backend>() -> Result<(), Error> {
@@ -103,13 +100,8 @@ fn zero_capacity<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c03_zero_capacity_distinguishes_reads_and_writes() -> Result<(), Error> {
-    zero_capacity::<GlobalLock>()?;
-    zero_capacity::<Tl2>()?;
-    zero_capacity::<Dctl>()?;
-    zero_capacity::<Dcotl>()?;
-    zero_capacity::<TwoPlsf>()?;
-    zero_capacity::<Multiverse>()?;
-    zero_capacity::<Norec>()
+    backends::for_backends!(B => zero_capacity::<B>()?);
+    Ok(())
 }
 
 fn full_logs<B: Backend>() -> Result<(), Error> {
@@ -140,13 +132,8 @@ fn full_logs<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c03_full_logs_reject_only_new_slots_and_allow_immediate_reuse() -> Result<(), Error> {
-    full_logs::<GlobalLock>()?;
-    full_logs::<Tl2>()?;
-    full_logs::<Dctl>()?;
-    full_logs::<Dcotl>()?;
-    full_logs::<TwoPlsf>()?;
-    full_logs::<Multiverse>()?;
-    full_logs::<Norec>()
+    backends::for_backends!(B => full_logs::<B>()?);
+    Ok(())
 }
 
 fn nonconflicts<B: Backend>() -> Result<(), Error> {
@@ -174,13 +161,8 @@ fn nonconflicts<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c08_abort_would_block_and_budget_discard_writes_without_retry() -> Result<(), Error> {
-    nonconflicts::<GlobalLock>()?;
-    nonconflicts::<Tl2>()?;
-    nonconflicts::<Dctl>()?;
-    nonconflicts::<Dcotl>()?;
-    nonconflicts::<TwoPlsf>()?;
-    nonconflicts::<Multiverse>()?;
-    nonconflicts::<Norec>()
+    backends::for_backends!(B => nonconflicts::<B>()?);
+    Ok(())
 }
 
 #[test]

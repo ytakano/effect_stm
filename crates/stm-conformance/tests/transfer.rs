@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/backends.rs"]
+mod backends;
+
 mod probe;
 
 use probe::{Event::*, Probe, TRACE};
 use stm::{Backend, ConflictReason, Error, Policy, Report};
-use stm_backends::{Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf};
 use stm_workloads::bank::{Context, Stm, transfer};
 
 #[test]
@@ -67,24 +69,14 @@ fn example<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c01_transfer_example() -> Result<(), Error> {
-    example::<GlobalLock>()?;
-    example::<Tl2>()?;
-    example::<Dctl>()?;
-    example::<Dcotl>()?;
-    example::<TwoPlsf>()?;
-    example::<Multiverse>()?;
-    example::<Norec>()
+    backends::for_backends!(B => example::<B>()?);
+    Ok(())
 }
 
 #[test]
 fn transfer_charges_before_branch_exits_arithmetic_and_return() -> Result<(), Error> {
-    transfer_budget::<GlobalLock>()?;
-    transfer_budget::<Tl2>()?;
-    transfer_budget::<Dctl>()?;
-    transfer_budget::<Dcotl>()?;
-    transfer_budget::<TwoPlsf>()?;
-    transfer_budget::<Multiverse>()?;
-    transfer_budget::<Norec>()
+    backends::for_backends!(B => transfer_budget::<B>()?);
+    Ok(())
 }
 
 fn transfer_budget<B: Backend>() -> Result<(), Error> {
@@ -155,13 +147,8 @@ fn rollbacks<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c01_transfer_rollbacks_and_reuse() -> Result<(), Error> {
-    rollbacks::<GlobalLock>()?;
-    rollbacks::<Tl2>()?;
-    rollbacks::<Dctl>()?;
-    rollbacks::<Dcotl>()?;
-    rollbacks::<TwoPlsf>()?;
-    rollbacks::<Multiverse>()?;
-    rollbacks::<Norec>()
+    backends::for_backends!(B => rollbacks::<B>()?);
+    Ok(())
 }
 
 #[test]
@@ -206,13 +193,7 @@ fn foreign_handles<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c02_foreign_handles_rejected_in_either_position_before_begin() -> Result<(), Error> {
-    foreign_handles::<GlobalLock>()?;
-    foreign_handles::<Tl2>()?;
-    foreign_handles::<Dctl>()?;
-    foreign_handles::<Dcotl>()?;
-    foreign_handles::<TwoPlsf>()?;
-    foreign_handles::<Multiverse>()?;
-    foreign_handles::<Norec>()?;
+    backends::for_backends!(B => foreign_handles::<B>()?);
     TRACE.set(Some(Vec::with_capacity(12)));
     foreign_handles::<Probe>()?;
     let events = TRACE.take().unwrap();

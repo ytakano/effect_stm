@@ -9,6 +9,12 @@ use stm_backends::{
     MultiverseWithCounters, Norec, NorecWithCounters, Tl2, Tl2WithCounters, TwoPlsf,
     TwoPlsfWithCounters, model::FixedFixture,
 };
+#[cfg(feature = "version64")]
+use stm_backends::{
+    DcotlWide, DcotlWideWithCounters, DctlWide, DctlWideWithCounters, MultiverseWide,
+    MultiverseWideWithCounters, NorecWide, NorecWideWithCounters, Tl2Wide, Tl2WideWithCounters,
+    TwoPlsfWide, TwoPlsfWideWithCounters,
+};
 use stm_workloads::{bank, chains};
 
 #[path = "rebase/cycles.rs"]
@@ -26,12 +32,6 @@ stm::stm_module! {
         pub transaction get(x: Var) -> u32 { read(x) }
     }
 }
-
-// Start two updates below saturation. TL2 sees the source change and
-// aborts after taking the last version. NOrec sees two unrelated updates
-// and revalidates successfully before detecting exhaustion.
-type NearLimit = Boundary<Tl2WithCounters, true>;
-type NearSequence = Boundary<NorecWithCounters, true>;
 
 // These are real rival attempts. A writer intervenes once, while a
 // reader blocks each upgrade until the driver disarms it.
@@ -146,11 +146,17 @@ fn once<T>(result: Result<T, Error>) -> Report<T> {
 
 #[test]
 fn exhausted_request_ends_before_maintenance_and_rebinding() {
+    tl2_boundary::<Tl2WithCounters>();
+    #[cfg(feature = "version64")]
+    tl2_boundary::<Tl2WideWithCounters>();
+}
+
+fn tl2_boundary<B: FixedFixture>() {
     for limit in [1, 4] {
-        let mut db = pair::Stm::<NearLimit, 2>::new([10, 20]);
+        let mut db = pair::Stm::<Boundary<B, true>, 2>::new([10, 20]);
         let mut cx = pair::Context::<_, 1, 1>::new();
         let policy = Policy::max_attempts(limit).unwrap();
-        let copy = |db: &pair::Stm<NearLimit, 2>, cx: &mut _| {
+        let copy = |db: &pair::Stm<Boundary<B, true>, 2>, cx: &mut _| {
             pair::copy::bind(db, db.tvar(0).unwrap(), db.tvar(1).unwrap())
                 .unwrap()
                 .run(cx, policy)
@@ -210,10 +216,16 @@ fn exhausted_request_ends_before_maintenance_and_rebinding() {
 
 #[test]
 fn successful_norec_revalidation_exhausts_before_a_second_cas() {
-    let mut db = pair::Stm::<NearSequence, 3>::new([10, 20, 0]);
+    norec_boundary::<NorecWithCounters>();
+    #[cfg(feature = "version64")]
+    norec_boundary::<NorecWideWithCounters>();
+}
+
+fn norec_boundary<B: FixedFixture>() {
+    let mut db = pair::Stm::<Boundary<B, true>, 3>::new([10, 20, 0]);
     let mut cx = pair::Context::<_, 1, 1>::new();
     let policy = Policy::max_attempts(4).unwrap();
-    let copy = |db: &pair::Stm<NearSequence, 3>, cx: &mut _| {
+    let copy = |db: &pair::Stm<Boundary<B, true>, 3>, cx: &mut _| {
         pair::copy::bind(db, db.tvar(0).unwrap(), db.tvar(1).unwrap())
             .unwrap()
             .run(cx, policy)
@@ -246,6 +258,13 @@ macro_rules! fixed_backends {
         $run::<Tl2WithCounters>().unwrap();
         $run::<Norec>().unwrap();
         $run::<NorecWithCounters>().unwrap();
+        #[cfg(feature = "version64")]
+        {
+            $run::<Tl2Wide>().unwrap();
+            $run::<Tl2WideWithCounters>().unwrap();
+            $run::<NorecWide>().unwrap();
+            $run::<NorecWideWithCounters>().unwrap();
+        }
         $run::<Multiverse>().unwrap();
         $run::<MultiverseWithCounters>().unwrap();
         $run::<TwoPlsf>().unwrap();
@@ -254,6 +273,17 @@ macro_rules! fixed_backends {
         $run::<DctlWithCounters>().unwrap();
         $run::<Dcotl>().unwrap();
         $run::<DcotlWithCounters>().unwrap();
+        #[cfg(feature = "version64")]
+        {
+            $run::<MultiverseWide>().unwrap();
+            $run::<MultiverseWideWithCounters>().unwrap();
+            $run::<TwoPlsfWide>().unwrap();
+            $run::<TwoPlsfWideWithCounters>().unwrap();
+            $run::<DctlWide>().unwrap();
+            $run::<DctlWideWithCounters>().unwrap();
+            $run::<DcotlWide>().unwrap();
+            $run::<DcotlWideWithCounters>().unwrap();
+        }
     }};
 }
 

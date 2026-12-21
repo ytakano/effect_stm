@@ -5,7 +5,10 @@ use stm_spi::ConflictReason::{Read, WriteLock};
 
 type Test = TwoPlsfWithCounters;
 
-fn image(store: &Store<1>, cells: &[[Cell; 2]; 2]) -> ([u32; 2], [u32; SLOTS], [[u32; 3]; 5]) {
+fn image(
+    store: &Store<1>,
+    cells: &[[Cell; 2]; 2],
+) -> ((Version, u32), [Version; SLOTS], [[u32; 3]; 5]) {
     let get = |c: &Cell| {
         [
             c.value.load(SeqCst),
@@ -14,7 +17,7 @@ fn image(store: &Store<1>, cells: &[[Cell; 2]; 2]) -> ([u32; 2], [u32; SLOTS], [
         ]
     };
     (
-        [store.clock.load(SeqCst), store.active.load(SeqCst)],
+        (store.clock.load(SeqCst), store.active.load(SeqCst)),
         store.announced.each_ref().map(|w| w.load(SeqCst)),
         [
             get(&store.cells[0]),
@@ -45,7 +48,7 @@ fn partial_upgrade_keeps_read_rights_and_releases_all_claims_on_drop() {
     let mut ranks = [0; SLOTS];
     ranks[1] = 1;
     let locked = [[10, 0, 2], [20, 0, 2], [30, 2, 0], [40, 0, 0], [50, 3, 0]];
-    assert_eq!(image(&store, &cells), ([2, 3], ranks, locked));
+    assert_eq!(image(&store, &cells), ((2, 3), ranks, locked));
     assert_eq!(holder.read(4), Ok(50));
 
     // A failed fresh read must clear only its own bit. The earlier
@@ -56,20 +59,20 @@ fn partial_upgrade_keeps_read_rights_and_releases_all_claims_on_drop() {
     assert_eq!(cells[0][0].readers.load(SeqCst), 0);
     assert_eq!(cells[1][1].readers.load(SeqCst), 7);
     reader.abort();
-    assert_eq!(image(&store, &cells), ([3, 3], ranks, locked));
+    assert_eq!(image(&store, &cells), ((3, 3), ranks, locked));
 
     // The next contender must see the older rank on another segment.
     let mut younger = Test::begin_with_segments(&store, &mut c, Table(&cells)).unwrap();
     assert_eq!(younger.worker.priority, 0);
     younger.write(2, 88).unwrap();
     assert_eq!(younger.commit(), Err(Fault::Conflict(WriteLock)));
-    assert_eq!(image(&store, &cells), ([4, 3], ranks, locked));
+    assert_eq!(image(&store, &cells), ((4, 3), ranks, locked));
     drop(upgrade);
     holder.commit().unwrap();
     assert_eq!(
         image(&store, &cells),
         (
-            [4, 0],
+            (4, 0),
             [0; SLOTS],
             [[10, 0, 0], [20, 0, 0], [30, 0, 0], [40, 0, 0], [50, 0, 0]]
         )
@@ -85,7 +88,7 @@ fn partial_upgrade_keeps_read_rights_and_releases_all_claims_on_drop() {
     assert_eq!(
         image(&store, &cells),
         (
-            [4, 0],
+            (4, 0),
             [0; SLOTS],
             [[77, 0, 0], [77, 0, 0], [30, 0, 0], [40, 0, 0], [77, 0, 0]]
         )
@@ -94,11 +97,11 @@ fn partial_upgrade_keeps_read_rights_and_releases_all_claims_on_drop() {
 
 #[test]
 fn last_priority_and_maintenance_check_all_segments_and_registrations() {
-    cycles::<Native>(u32::MAX - 1);
+    cycles::<Native>(Version::MAX - 1);
     cycles::<Limit<2>>(1);
 }
 
-fn cycles<H: Observer>(last: u32) {
+fn cycles<H: Observer>(last: Version) {
     type BackendFor<H> = Bounded<H, Counts>;
     let mut store = BackendFor::<H>::init([10]);
     let mut cells = [[20, 30], [40, 50]].map(|s| s.map(BackendFor::<H>::init_cell));
@@ -132,7 +135,7 @@ fn cycles<H: Observer>(last: u32) {
             assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
         }
         drop(holder);
-        assert_eq!(image(&store, &cells), ([rank + 1, 0], [0; SLOTS], values));
+        assert_eq!(image(&store, &cells), ((rank + 1, 0), [0; SLOTS], values));
         // An uncontended blind write needs neither a rank nor a reader
         // destination, even at the priority ceiling with R = 0.
         let mut tx =
@@ -143,7 +146,7 @@ fn cycles<H: Observer>(last: u32) {
             values[slot][0] = value;
         }
         tx.commit().unwrap();
-        let clean = ([rank + 1, 0], [0; SLOTS], values);
+        let clean = ((rank + 1, 0), [0; SLOTS], values);
         assert_eq!(image(&store, &cells), clean);
         for word in [&prepared[1].writer, &prepared[1].readers] {
             word.store(1, SeqCst);
@@ -158,7 +161,7 @@ fn cycles<H: Observer>(last: u32) {
         for i in 0..4 {
             let target = |s: &Store<1>, c: &[[Cell; 2]; 2], v| match i {
                 0 => s.active.store(v, SeqCst),
-                1 => s.announced[31].store(v, SeqCst),
+                1 => s.announced[31].store(Version::from(v), SeqCst),
                 2 => c[1][1].readers.store(v, SeqCst),
                 _ => c[1][1].writer.store(v, SeqCst),
             };
@@ -177,6 +180,45 @@ fn cycles<H: Observer>(last: u32) {
             target(&store, &cells, 0);
         }
         maintain::<BackendFor<H>, 1>(&mut store, &mut cells, &prepared).unwrap();
-        assert_eq!(image(&store, &cells), ([1, 0], clean.1, clean.2));
+        assert_eq!(image(&store, &cells), ((1, 0), clean.1, clean.2));
     }
+}
+
+#[test]
+fn ranks_with_identical_low_bits_still_have_an_older_peer() {
+    const STRIDE: Version = 1 << (Version::BITS / 2);
+    let mut store = Test::init([10]);
+    let mut cells = [[20, 30].map(Test::init_cell)];
+    let mut a = Test::scratch::<1, 0>();
+    let mut b = Test::scratch::<0, 1>();
+    let mut older = Test::begin_with_segments(&store, &mut a, Table(&cells)).unwrap();
+    assert_eq!(older.read(1), Ok(20));
+    older.worker.rank(Read, &mut ()).unwrap();
+    // Skip disjoint conflicts while this reader keeps its first rank.
+    store.clock.store(STRIDE + 1, SeqCst);
+    let mut younger = Test::begin_with_segments(&store, &mut b, Table(&cells)).unwrap();
+    younger.write(1, 99).unwrap();
+    assert_eq!(younger.prepare(), Err(Fault::Conflict(WriteLock)));
+    assert_eq!(older.worker.priority, 1);
+    assert_eq!(younger.worker.priority, STRIDE + 1);
+    assert_eq!(store.announced[0].load(SeqCst), 1);
+    assert_eq!(store.announced[1].load(SeqCst), STRIDE + 1);
+    younger.abort();
+    // The older reader ends polling on the first check.
+    assert_eq!(
+        Test::take_counters(&mut b).unwrap().scanned_entries,
+        Some(1)
+    );
+    older.commit().unwrap();
+    assert_eq!(store.active.load(SeqCst), 0);
+    assert_eq!(
+        store.announced.each_ref().map(|w| w.load(SeqCst)),
+        [0; SLOTS]
+    );
+    maintain::<Test, 1>(&mut store, &mut cells, &[]).unwrap();
+    let mut retry = Test::begin_with_segments(&store, &mut b, Table(&cells)).unwrap();
+    assert_eq!(retry.worker.priority, 0);
+    retry.write(1, 21).unwrap();
+    retry.commit().unwrap();
+    assert_eq!(cells.map(|s| s.map(Test::into_value)), [[21, 30]]);
 }

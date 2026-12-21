@@ -1,7 +1,6 @@
 //! Invoke a newly bound generated call. Never carry a reference across attempts.
 use super::model::*;
 use stm::{Backend, ConflictReason, Fault, Policy, PoolOwner, SegmentedReport};
-use stm_backends::{Dcotl, DcotlWithCounters, Dctl, DctlWithCounters};
 use stm_spi::{Attempt, SegmentedBackend, SegmentedStore};
 
 pub fn call<B: SegmentedBackend>(
@@ -25,10 +24,7 @@ pub fn call<B: SegmentedBackend>(
 }
 
 pub fn deferred_clock<B: Backend>() -> bool {
-    matches!(
-        B::ID,
-        Dctl::ID | Dcotl::ID | DctlWithCounters::ID | DcotlWithCounters::ID
-    )
+    B::ID.starts_with("dctl-") || B::ID.starts_with("dcotl-")
 }
 
 fn read_image(tx: &mut impl Attempt) -> Result<(Image, usize), Fault> {

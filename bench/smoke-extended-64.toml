@@ -1,0 +1,16 @@
+execution = "aot"
+budget_mode = "static"
+instruction_budget = 256
+backends = ["global-try", "tl2-bounded", "norec-bounded"]
+workloads = ["bit-flip", "ring", "array-sum8", "list8"]
+workers = [1, 2]
+requests_per_worker = 1000
+max_attempts = [1, 8]
+seeds = [11, 29]
+modes = ["throughput"]
+cells = 1024
+read_cap = 17
+write_cap = 8
+version_bits = 64
+ordering = "seq_cst"
+backoff = "none"

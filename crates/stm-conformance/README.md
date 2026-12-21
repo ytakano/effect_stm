@@ -20,6 +20,81 @@ cargo +stable test --locked -p stm-bench --test cli
 別々に保存する。両設定で同じ要求列を使うが、ワーカーの交代順は測定ごとに変わり得る。
 以下の `STM_REPLAY` は有限探索の交代順を再生するために使う。
 
+## 版幅ごとの回帰試験
+
+`version64` で既存の型に Wide 型を加える。Global Lock は共通。
+固定長 Pool の基準12組では、4種類の空き管理と TL2・NOrec の組を64ビット版でも繰り返す。
+区画版の5種類の空き管理と6方式の排他保守では、全区画を同じ幅で扱う。
+`wide` は大きなセル数で C09 を繰り返す独立の feature である。
+
+```sh
+set -eu
+cargo +stable test --locked -p stm-backends --all-features
+cargo +stable test --locked -p stm-host --features version64 --lib
+cargo +stable test --locked -p stm-conformance --features version64 \
+  --test common --test transfer --test sequential --test pool_matrix --test differential \
+  --test rebase --test seglist --test segmented --test segmented_matrix
+cargo +stable test --locked -p stm-conformance --features version64 --test visibility rebase
+cargo +stable test --locked --release -p stm-conformance --features version64 --test differential
+cargo +stable test --locked -p stm-conformance --features model,version64 --test opacity
+```
+
+有限探索では下記の32ビット版と同じ交代回数、打切り、接頭辞検査を使う。
+VW4 の比較では、両幅に共通する6方式の履歴から実行順と完了件数を照合した。
+区画の配置で変わる予算値などの初期状態は幅ごとに検査し、比較対象から外した。
+
+| 探索範囲 | 幅ごとのファイル数 | 幅ごとの完了件数 |
+|---|---:|---:|
+| 固定長と DSL 拡張 | 51 | 2,512,974 |
+| 区画版 | 6 | 1,322,180 |
+| 保守前後の組合せと書込み後の交代 | 12 | 4,936,264 |
+
+全69対で実行順と探索結果が一致し、打切りと失敗は0件だった。保守前後は片側1回までの
+割込みを組み合わせた探索に、両側で書込み後に交代する各方式4件を加えている。
+この件数は指定の上限内の探索に限られる。
+
+固定長・区画版・保守前後の履歴は方式 ID ごとに保存する。既定の型と区別するため64ビット型の ID は
+`-64` で終わる。出力先が重なる探索は同時に起動しない。例えば TL2 の64ビット版は次のように1行ずつ再生する。
+
+```sh
+for kind in fixed segmented rebase
+do
+  case "$kind" in
+    fixed) dir=stm-opacity; test_name=explore::replay_wide_tl2 ;;
+    segmented) dir=stm-segmented-opacity; test_name=explore::segmented::replay_segmented_tl2_wide ;;
+    rebase) dir=stm-rebase-opacity; test_name=explore::segmented::rebase::replay_rebase_tl2_wide ;;
+  esac
+  STM_REPLAY="$(grep -m1 -v '^#' "target/$dir/tl2-bounded-64.txt")" \
+    cargo +stable test --locked -p stm-conformance --features model,version64 --test opacity \
+    "$test_name" -- --exact --ignored --nocapture
+done
+```
+
+[実装計画第9.3節](../../plan/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)の
+単独方式と全方式の構成を `version64` の有無で検査する。下記は Stable の各ターゲットが導入済みのときの例。
+
+```sh
+set -eu
+for extra in '' ,version64
+do
+  for feature in global-try tl2-bounded norec-bounded dctl-bounded dcotl-bounded 2plsf-bounded multiverse-bounded all-backends
+  do
+    cargo +stable test --locked -p stm-backends --no-default-features --features "$feature$extra"
+    for target in x86_64-unknown-none aarch64-unknown-none
+    do
+      cargo +stable build --locked -p stm-backends --no-default-features --features "$feature$extra" --target "$target"
+    done
+  done
+done
+cargo +stable check --locked -p stm-backends --target thumbv7em-none-eabi --features all-backends
+if cargo +stable check --locked -p stm-backends --target thumbv7em-none-eabi \
+    --features all-backends,version64 2>target/version64-negative.log
+then
+  exit 1
+fi
+grep -F 'version64 requires 64-bit atomic operations' target/version64-negative.log
+```
+
 ## 標準取引の履歴検査
 
 対象は `tests/opacity/explore.rs` の取引の組で、ワーカー 2、セル 2、各 1 試行、

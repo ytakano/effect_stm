@@ -538,15 +538,8 @@ fn mixed_module_reconstructs_fixed_bitmap_and_segmented_free_list() {
 
 #[test]
 fn seglist_bounds_all_budgets_and_retry_positions() {
-    use stm_backends::{Dcotl, Dctl, Multiverse, Norec, Tl2, TwoPlsf};
     seglist_sweep::<Flat<22>>();
-    seglist_sweep::<Physical<GlobalLock>>();
-    seglist_sweep::<Physical<Tl2>>();
-    seglist_sweep::<Physical<Norec>>();
-    seglist_sweep::<Physical<Dctl>>();
-    seglist_sweep::<Physical<Dcotl>>();
-    seglist_sweep::<Physical<TwoPlsf>>();
-    seglist_sweep::<Physical<Multiverse>>();
+    super::backends::for_backends!(B => seglist_sweep::<Physical<B>>());
 }
 
 fn seglist_sweep<S: Image<22>>() {

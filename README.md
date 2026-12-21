@@ -13,7 +13,12 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 [空の末尾区画の回収](crates/stm-host/README.md#空の末尾区画の回収)は明示的に1区画ずつ実行します。
 通常試行は[区画表のスナップショット](crates/stm-host/README.md#区画表のスナップショット)をロックフリーで取得します。
 旧表を参照中でも論理回収でき、実体の解放待ちを示す `Retired` が返ったときは管理側が
-`try_reclaim` を呼びます。同じ区画番号を再利用するときも世代を引き継ぎます。32ビット版、`SeqCst` が対象です。
+`try_reclaim` を呼びます。同じ区画番号を再利用するときも世代を引き継ぎます。
+
+版管理語は既定で32ビットです。64ビット atomic 対応環境では、方式の feature と
+`stm-backends/version64` を有効にすると、固定長・区画版のどちらでも
+`Tl2` と `Tl2Wide` のようにストアごとに[版幅を選べます](docs/version_width.md)。
+両幅とも共有値は32ビット、順序は `SeqCst` です。
 [管理領域の決め方](crates/stm-host/README.md#区画の配置と管理領域の決め方)、
 [型付きリストの例と履歴の再生](crates/stm-conformance/README.md#区画をまたぐ型付きリスト)、
 [方式別のメモリ費用](crates/stm-host/README.md#型付きリストのメモリ費用)、

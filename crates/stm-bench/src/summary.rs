@@ -406,7 +406,7 @@ impl Summary {
         for field in &fields[3..] {
             write!(pairs, ",{}", field.name)?;
         }
-        writeln!(pairs)?;
+        writeln!(pairs, ",version_bits,backend_version_bits,measured_id")?;
 
         // Iteration order can be 8 then 1. Resolve both partners from
         // fully verified groups, using the same regenerated input.
@@ -469,7 +469,14 @@ impl Summary {
                 for field in &fields[3..] {
                     write!(pairs, ",{}", field.value(&pair))?;
                 }
-                writeln!(pairs)?;
+                writeln!(
+                    pairs,
+                    ",{},{},{}",
+                    r.version_bits,
+                    r.backend_version_bits
+                        .map_or_else(|| "NA".to_owned(), |bits| bits.to_string()),
+                    r.measured_id
+                )?;
                 samples
                     .entry((backend, key, operation))
                     .or_default()
@@ -480,7 +487,7 @@ impl Summary {
         self.introduction(&mut report, m, &conditions)?;
         writeln!(
             csv,
-            "backend,workload,workers,max_attempts,metric,samples,missing,median,q1,q3,iqr,operation,planned,included,excluded,mode"
+            "backend,workload,workers,max_attempts,metric,samples,missing,median,q1,q3,iqr,operation,planned,included,excluded,mode,version_bits,backend_version_bits,measured_id"
         )?;
         writeln!(report, "\n## Statistics by seed\n")?;
         if m.mode == Mode::Diagnostic && cfg.workloads.contains(&Workload::List8) {
@@ -504,6 +511,12 @@ impl Summary {
         let planned = cfg.seeds.len();
         let mut scratch = Scratch::default();
         for backend in &cfg.backends {
+            let selected = &m.schedule.backends[backend];
+            let measured_id = &selected.measured_id;
+            let version_bits = cfg.version_bits;
+            let backend_bits = selected
+                .backend_version_bits
+                .map_or_else(|| "NA".to_owned(), |bits| bits.to_string());
             for &key @ (workload, workers, limit) in conditions.keys() {
                 let workload_name = workload.name();
                 for &kind in operations(workload) {
@@ -520,7 +533,7 @@ impl Summary {
                         let missing = included - n;
                         writeln!(
                             csv,
-                            "{backend},{workload_name},{workers},{limit},{metric},{n},{missing},{median},{q1},{q3},{iqr},{operation},{planned},{included},{excluded},{mode}"
+                            "{backend},{workload_name},{workers},{limit},{metric},{n},{missing},{median},{q1},{q3},{iqr},{operation},{planned},{included},{excluded},{mode},{version_bits},{backend_bits},{measured_id}"
                         )?;
                         writeln!(
                             report,
@@ -554,6 +567,11 @@ impl Summary {
             self.exclusions.len() * cfg.backends.len(),
             m.audit_status(),
             m.build.binary_sha256
+        )?;
+        writeln!(
+            report,
+            "The suite uses {}-bit version counters. Global Lock has no version counter (NA).\n",
+            cfg.version_bits
         )?;
         writeln!(
             report,

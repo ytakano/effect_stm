@@ -21,11 +21,20 @@ macro_rules! all_backends {
         $check::<Dcotl>($($arg),*);
         $check::<TwoPlsf>($($arg),*);
         $check::<Multiverse>($($arg),*);
+    #[cfg(feature = "version64")]
+    {
+        $check::<stm_backends::Tl2Wide>($($arg),*);
+        $check::<stm_backends::NorecWide>($($arg),*);
+        $check::<stm_backends::DctlWide>($($arg),*);
+        $check::<stm_backends::DcotlWide>($($arg),*);
+        $check::<stm_backends::TwoPlsfWide>($($arg),*);
+        $check::<stm_backends::MultiverseWide>($($arg),*);
+    }
     }
 }
 
 fn same_tick<B: Backend>() -> bool {
-    matches!(B::ID, "dctl-bounded" | "dcotl-bounded")
+    B::ID.starts_with("dctl-") || B::ID.starts_with("dcotl-")
 }
 
 fn after_other_writer<B: Backend>() -> (u32, u32) {
@@ -626,4 +635,13 @@ fn seglist_sizes_and_exact_budget() {
     check::<DcotlWithCounters>();
     check::<TwoPlsfWithCounters>();
     check::<MultiverseWithCounters>();
+    #[cfg(feature = "version64")]
+    {
+        check::<stm_backends::Tl2WideWithCounters>();
+        check::<stm_backends::NorecWideWithCounters>();
+        check::<stm_backends::DctlWideWithCounters>();
+        check::<stm_backends::DcotlWideWithCounters>();
+        check::<stm_backends::TwoPlsfWideWithCounters>();
+        check::<stm_backends::MultiverseWideWithCounters>();
+    }
 }

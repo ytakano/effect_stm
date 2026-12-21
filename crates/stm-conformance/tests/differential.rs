@@ -1,6 +1,9 @@
 //! G02-G04. Share the verified program and observation format only.
 #![forbid(unsafe_code)]
 
+#[path = "support/backends.rs"]
+mod backends;
+
 #[path = "differential/aot.rs"]
 mod aot;
 #[path = "differential/diagnostics.rs"]
@@ -195,6 +198,11 @@ impl Definition {
         if self.metadata_mismatch.is_some() || reference != actual {
             let path = diagnostics::save::<R, W, N, _>(self, case, &reference, &actual).unwrap();
             panic!("differential mismatch saved in {}", path.display());
+        }
+        // The real backends expose reports and committed values only.
+        // Injected events and private log histories remain Mock checks.
+        if case.script.is_empty() {
+            backends::for_backends!(B => aot::compare::<B, R, W>(case, &reference));
         }
         actual
     }

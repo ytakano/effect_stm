@@ -179,10 +179,15 @@ fn suite<B: Backend>() -> Vec<Record> {
 }
 
 #[test]
-fn identical_requests_on_twelve_real_combinations() {
+fn identical_requests_across_backends_widths_and_pool_managers() {
     let first = suite::<GlobalLock>();
     assert_eq!(first, suite::<Tl2>());
     assert_eq!(first, suite::<Norec>());
+    #[cfg(feature = "version64")]
+    {
+        assert_eq!(first, suite::<stm_backends::Tl2Wide>());
+        assert_eq!(first, suite::<stm_backends::NorecWide>());
+    }
     assert_eq!(first.len(), 8);
     for group in first.as_chunks::<4>().0 {
         for (i, item) in group.iter().enumerate() {

@@ -1,23 +1,27 @@
 use super::*;
 use crate::atomic::Step;
+use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering::SeqCst;
 use stm_spi::ConflictReason::*;
 
 const fn fixture() -> Store<3> {
     Store {
-        seq: AtomicU32::new(0),
-        cells: [AtomicU32::new(10), AtomicU32::new(20), AtomicU32::new(30)],
+        seq: AtomicVersion::new(0),
+        cells: [Cell::new(10), Cell::new(20), Cell::new(30)],
     }
 }
 
 fn state<const R: usize, const W: usize, D>(
     store: &Store<3>,
     scratch: &Scratch<R, W, D>,
-    seq: u32,
+    seq: Version,
     values: [u32; 3],
 ) {
     assert_eq!(store.seq.load(SeqCst), seq);
-    assert_eq!(store.cells.each_ref().map(|c| c.load(SeqCst)), values);
+    assert_eq!(
+        store.cells.each_ref().map(|c| norec_value(c).load(SeqCst)),
+        values
+    );
     assert!(scratch.log.reads().is_empty());
     assert!(scratch.log.writes().is_empty());
 }
@@ -39,7 +43,8 @@ fn update(store: &Store<3>, slot: usize, value: u32) -> Result<(), Fault> {
 
 #[test]
 fn revalidation_discards_the_candidate_even_on_an_unrelated_update() {
-    use Step::*;
+    use super::version::{Cas, Load, Store};
+    use Step::{Candidate, Store as StoreValue};
     static DB: super::Store<3> = fixture();
     static INDEX: AtomicU32 = AtomicU32::new(0);
     static ERRORS: AtomicU32 = AtomicU32::new(0);
@@ -64,8 +69,8 @@ fn revalidation_discards_the_candidate_even_on_an_unrelated_update() {
         Candidate(2, 32),
         Load(4),
         Cas(Ok(4)),
-        Store(11),
-        Store(21),
+        StoreValue(11),
+        StoreValue(21),
         Store(6),
     ];
     struct Rival;
@@ -84,7 +89,14 @@ fn revalidation_discards_the_candidate_even_on_an_unrelated_update() {
         }
     }
 
-    assert_eq!(Norec::ID, "norec-bounded");
+    assert_eq!(
+        Norec::ID,
+        if Version::BITS == 64 {
+            "norec-bounded-64"
+        } else {
+            "norec-bounded"
+        }
+    );
     assert_eq!(Bounded::<Rival, ()>::ID, Norec::ID);
     let mut scratch = NorecWithCounters::scratch::<3, 2>();
     let mut tx = Bounded::<Rival, Counts>::begin(&DB, &mut scratch).unwrap();
@@ -280,7 +292,7 @@ fn odd_sequence_prevents_progress_without_being_released_by_a_contender() {
 
 #[test]
 fn exhaustion_is_checked_again_before_a_second_cas_and_readers_still_finish() {
-    assert_eq!(MAX_SEQUENCE, u32::MAX - 1);
+    assert_eq!(MAX_SEQUENCE, Version::MAX - 1);
     for limit in [2, MAX_SEQUENCE] {
         let mut db = fixture();
         db.seq.store(limit - 2, SeqCst);
@@ -342,7 +354,7 @@ fn rebase_rejects_odd_and_handles_empty_and_repeated_cycles() {
     Bounded::<Trace, ()>::rebase(&mut empty).unwrap();
     let mut db = fixture();
     let mut scratch = Norec::scratch::<3, 3>();
-    for odd in [1, 3, u32::MAX] {
+    for odd in [1, 3, Version::MAX] {
         db.seq.store(odd, SeqCst);
         assert_eq!(Norec::rebase(&mut db), Err(RebaseError::Locked));
         assert_eq!(NorecWithCounters::rebase(&mut db), Err(RebaseError::Locked));
@@ -389,7 +401,14 @@ fn read_only_finishes_at_the_last_validated_snapshot() {
 
 #[test]
 fn diagnostics_include_failed_lookups_and_aborts_until_taken() {
-    assert_eq!(NorecWithCounters::ID, "norec-bounded-diagnostic");
+    assert_eq!(
+        NorecWithCounters::ID,
+        if Version::BITS == 64 {
+            "norec-bounded-64-diagnostic"
+        } else {
+            "norec-bounded-diagnostic"
+        }
+    );
     let db = fixture();
     let mut scratch = NorecWithCounters::scratch::<1, 1>();
     let mut tx = NorecWithCounters::begin(&db, &mut scratch).unwrap();
@@ -453,9 +472,63 @@ fn private_values_have_no_per_cell_lock() {
     let store = Norec::init([0; 32]);
     let base = core::ptr::from_ref(&store).addr();
     for (slot, cell) in store.cells.iter().enumerate() {
-        let value = core::ptr::from_ref(cell).addr() - base;
+        let value = core::ptr::from_ref(norec_value(cell)).addr() - base;
         assert_eq!(Norec::cell_offsets::<32>(slot), Some((value, None)));
     }
     assert_eq!(Norec::cell_offsets::<32>(32), None);
     assert_eq!(Norec::cell_offsets::<32>(usize::MAX), None);
+}
+
+#[test]
+fn segmented_revalidation_distinguishes_high_bits_and_checks_the_last_sequence() {
+    use crate::segmented_tests::{Limit, Table, maintain};
+
+    // In a wide store the first case crosses the old 32-bit ceiling.
+    exercise::<Limit<{ 1 << (Version::BITS / 2) }>>();
+    exercise::<Native>();
+
+    fn exercise<H: Observer>() {
+        let limit = version::limit::<H>(MAX_SEQUENCE);
+        let mut store = fixture();
+        const STRIDE: Version = 1 << (Version::BITS / 2);
+        store.seq.store(limit - STRIDE, SeqCst);
+        let mut segments = [[40, 50].map(Norec::init_cell)];
+        let mut cx = NorecWithCounters::scratch::<1, 2>();
+        let mut rival = Norec::scratch::<0, 2>();
+        let mut tx =
+            Bounded::<H, Counts>::begin_with_segments(&store, &mut cx, Table(&segments)).unwrap();
+        assert_eq!(tx.read(3), Ok(40));
+        tx.write(0, 99).unwrap();
+        tx.write(3, 99).unwrap();
+        // Skip intervening unrelated writes. After the rival's commit,
+        // the sequence differs from our snapshot only in its upper half.
+        store.seq.store(limit - 2, SeqCst);
+        let mut other =
+            Bounded::<H, ()>::begin_with_segments(&store, &mut rival, Table(&segments)).unwrap();
+        other.write(0, 11).unwrap();
+        other.write(3, 41).unwrap();
+        other.commit().unwrap();
+        assert_eq!(tx.commit(), Err(Fault::Conflict(Validation)));
+        state(&store, &cx, limit, [11, 20, 30]);
+        assert_eq!(NorecWithCounters::take_counters(&mut cx), counts(1, 1, 2));
+
+        let mut tx =
+            Bounded::<H, Counts>::begin_with_segments(&store, &mut cx, Table(&segments)).unwrap();
+        tx.write(0, 99).unwrap();
+        tx.write(3, 99).unwrap();
+        assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
+        state(&store, &cx, limit, [11, 20, 30]);
+        assert_eq!(NorecWithCounters::take_counters(&mut cx), counts(0, 0, 1));
+        assert_eq!(norec_value(&segments[0][0]).load(SeqCst), 41);
+        maintain::<NorecWithCounters, _>(&mut store, &mut segments, &[]).unwrap();
+        state(&store, &cx, 0, [11, 20, 30]);
+        let mut tx =
+            Bounded::<H, Counts>::begin_with_segments(&store, &mut cx, Table(&segments)).unwrap();
+        assert_eq!(tx.read(3), Ok(41));
+        tx.write(0, 12).unwrap();
+        tx.write(3, 42).unwrap();
+        tx.commit().unwrap();
+        state(&store, &cx, 2, [12, 20, 30]);
+        assert_eq!(segments.map(|s| s.map(Norec::into_value)), [[42, 50]]);
+    }
 }

@@ -1,7 +1,7 @@
 //! Fixed inputs. The compact JSON representation fixes field order and uses
 //! only ASCII identifiers, integer literals, and explicitly ordered arrays.
 use crate::{digest, measure::lookup};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
 use stm_workloads::{bank, bits, loops, nodes, ring};
@@ -182,6 +182,59 @@ impl Mode {
     }
 }
 
+// Each trial (including its warmup) starts from a fresh store. A request
+// publishes at most once. Failed attempts may still reserve a TL2 version,
+// acquire a 2PLSF priority or advance the DCTL clock.
+fn check_counter_bound(id: &str, bits: u32, requests: u64, attempts: u64) -> Result<()> {
+    let max = match bits {
+        32 => u64::from(u32::MAX),
+        64 => u64::MAX,
+        _ => anyhow::bail!("unsupported version_bits {bits}"),
+    };
+    let valid = match id {
+        "global-try" => true,
+        "tl2-bounded" => attempts <= max >> 1,
+        "norec-bounded" => requests <= (max - 1) / 2,
+        "multiverse-bounded" => requests <= (max - 3) / 2,
+        "2plsf-bounded" => attempts < max,
+        // The initial clock is 1, and MAX is reserved for readers.
+        "dctl-bounded" | "dcotl-bounded" => attempts <= max - 2,
+        _ => anyhow::bail!("unregistered backend"),
+    };
+    ensure!(valid, "{id} exceeds {bits}-bit counter bound");
+    Ok(())
+}
+
+fn check_writer_ids(cfg: &Config) -> Result<()> {
+    let variants = cfg
+        .backends
+        .iter()
+        .filter(|s| matches!(s.as_str(), "dctl-bounded" | "dcotl-bounded"))
+        .count();
+    let workers = cfg
+        .workers
+        .iter()
+        .copied()
+        .try_fold(0usize, usize::checked_add)
+        .context("worker count overflow")?;
+    let total = [
+        variants,
+        workers,
+        cfg.max_attempts.len(),
+        cfg.workloads.len(),
+        cfg.seeds.len(),
+        2,
+    ]
+    .into_iter()
+    .try_fold(1u64, |n, axis| n.checked_mul(u64::try_from(axis).ok()?))
+    .context("writer ID count overflow")?;
+    ensure!(
+        total < u64::from(u32::MAX),
+        "process-wide writer ID exhaustion"
+    );
+    Ok(())
+}
+
 impl Config {
     pub fn resolve(mut self, mode: Mode, available: usize) -> Result<Self> {
         ensure!(
@@ -195,7 +248,8 @@ impl Config {
             );
             self.workers = mode.workers(available)?;
             ensure!(
-                self.modes == [Mode::Throughput, Mode::Latency, Mode::Diagnostic]
+                self.version_bits == 32
+                    && self.modes == [Mode::Throughput, Mode::Latency, Mode::Diagnostic]
                     && self.backends == BASELINE
                     && (self.workloads
                         == [
@@ -239,7 +293,6 @@ impl Config {
                     .workloads
                     .iter()
                     .all(|load| load.read_cap() == self.read_cap)
-                && self.version_bits == 32
                 && self.ordering == "seq_cst"
                 && self.backoff == "none",
             "unsupported storage or execution policy"
@@ -263,7 +316,7 @@ impl Config {
             );
         }
         for backend in &self.backends {
-            lookup(backend)?;
+            lookup(backend, self.version_bits)?;
             ensure!(
                 self.modes[0] != Mode::Diagnostic || BASELINE.contains(&backend.as_str()),
                 "unsupported diagnostic backend"
@@ -299,18 +352,31 @@ impl Config {
         );
         // The most skewed transfer stream can debit a single account on
         // every request. Bound sums and aborted TL2 reservations as well.
-        let requests = (self.requests_per_worker * self.workers.iter().max().unwrap()) as u64;
+        let requests = u64::try_from(self.requests_per_worker)?
+            .checked_mul(u64::try_from(*self.workers.iter().max().unwrap())?)
+            .context("request bound overflow")?;
+        let sum = u64::from(BALANCE)
+            .checked_add(requests)
+            .and_then(|balance| balance.checked_mul(8))
+            .context("balance overflow")?;
         ensure!(
-            requests <= u64::from(BALANCE)
-                && 8 * (u64::from(BALANCE) + requests) <= u64::from(u32::MAX),
+            requests <= u64::from(BALANCE) && sum <= u64::from(u32::MAX),
             "balance bounds"
         );
         ensure!(
-            self.max_attempts
-                .iter()
-                .all(|&limit| limit > 0 && requests * u64::from(limit) <= i32::MAX as u64),
+            !self.max_attempts.contains(&0),
             "invalid attempt or version bound"
         );
+        let attempts = requests
+            .checked_mul(u64::from(*self.max_attempts.iter().max().unwrap()))
+            .context("attempt bound overflow")?;
+        ensure!(
+            attempts <= i32::MAX as u64,
+            "invalid attempt or version bound"
+        );
+        for id in &self.backends {
+            check_counter_bound(id, self.version_bits, requests, attempts)?;
+        }
         let rows = [
             self.backends.len(),
             self.workloads.len(),
@@ -319,8 +385,14 @@ impl Config {
             self.workers.len(),
         ]
         .into_iter()
-        .fold(1usize, usize::saturating_mul);
+        .try_fold(1usize, usize::checked_mul)
+        .context("suite size overflow")?;
         ensure!(rows <= 100_000, "suite too large");
+        // One invocation executes one suite, with one scratch per worker and
+        // separate warmup and measured stores. Both DCTL variants and both
+        // widths draw from the same non-recycling 32-bit ID allocator.
+        check_writer_ids(self)?;
+
         Ok(())
     }
 
@@ -359,9 +431,10 @@ impl Group {
         )
         .into()
     }
-    pub fn id(self, limit: u32, backend: &str) -> String {
+    pub fn id(self, limit: u32, backend: &str, bits: u32) -> String {
         format!(
-            "{}-{}-{}-{limit}-{backend}",
+            "{}{}-{}-{}-{limit}-{backend}",
+            if bits == 64 { "v64-" } else { "" },
             self.workload.name(),
             self.workers,
             self.seed
@@ -617,7 +690,7 @@ mod tests {
                     let shift = usize::from(group.seed == 29);
                     for (order, id) in group.order(&cfg) {
                         assert_eq!(id, backends[(shift + order) % count]);
-                        assert_eq!(lookup(id).unwrap().id, id);
+                        assert_eq!(lookup(id, 32).unwrap().id, id);
                         assert!(rows.insert((
                             group.workload,
                             group.workers,
@@ -690,4 +763,55 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn counter_limits_include_aborts_and_initial_stamps() {
+    for (bits, max) in [(32, u64::from(u32::MAX)), (64, u64::MAX)] {
+        for (id, bound) in [
+            ("tl2-bounded", max >> 1),
+            ("2plsf-bounded", max - 1),
+            ("dctl-bounded", max - 2),
+            ("dcotl-bounded", max - 2),
+        ] {
+            assert!(check_counter_bound(id, bits, 1, bound).is_ok());
+            assert!(check_counter_bound(id, bits, 1, bound + 1).is_err());
+        }
+        for (id, bound) in [
+            ("norec-bounded", (max - 1) / 2),
+            ("multiverse-bounded", (max - 3) / 2),
+        ] {
+            assert!(check_counter_bound(id, bits, bound, max).is_ok());
+            assert!(check_counter_bound(id, bits, bound + 1, max).is_err());
+        }
+    }
+}
+
+#[test]
+fn version_selection_preserves_the_attempt_limit_and_shared_id_budget() {
+    let mut cfg: Config = toml::from_str(include_str!("../../../bench/smoke.toml")).unwrap();
+    cfg.workloads = vec![Workload::HotInc];
+    cfg.workers = vec![1];
+    cfg.requests_per_worker = 1;
+    for bits in [32, 64] {
+        cfg.version_bits = bits;
+        cfg.max_attempts = vec![i32::MAX as u32];
+        assert_eq!(
+            cfg.validate().is_ok(),
+            bits == 32 || cfg!(feature = "version64")
+        );
+        cfg.max_attempts[0] += 1;
+        assert!(cfg.validate().is_err());
+    }
+    // Isolate ID accounting from parser limits with synthetic worker counts.
+    cfg.backends = vec!["dctl-bounded".into(), "dcotl-bounded".into()];
+    cfg.seeds = vec![1];
+    cfg.workers = vec![1, (u32::MAX as usize / 4) - 1];
+    assert!(check_writer_ids(&cfg).is_ok());
+    cfg.workers[1] += 1;
+    assert!(check_writer_ids(&cfg).is_err());
+    cfg.backends.pop();
+    assert!(check_writer_ids(&cfg).is_ok());
+    cfg.workers = vec![1, usize::MAX];
+    assert!(check_writer_ids(&cfg).is_err());
 }

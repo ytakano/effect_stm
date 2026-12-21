@@ -23,6 +23,12 @@ pub enum Step {
     FetchAnd(u32),
     Store(u32),
     Cas(Result<u32, u32>),
+    #[cfg(feature = "version64")]
+    Load64(u64),
+    #[cfg(feature = "version64")]
+    Store64(u64),
+    #[cfg(feature = "version64")]
+    Cas64(Result<u64, u64>),
 }
 
 /// Trusted test instrumentation only. A step must never panic, including
@@ -104,6 +110,10 @@ pub fn cas<H: Observer>(word: &AtomicU32, old: u32, new: u32) -> Result<u32, u32
     H::step(Step::Cas(result));
     result
 }
+
+// All DCTL and DCOTL stores, diagnostics and widths share one writer ID space.
+#[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
+pub static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Keep test schedules reproducible across allocations of process-wide IDs.
 /// The observer sees 0 (initial), 1 (self), 2 (other) or MAX (locked).
