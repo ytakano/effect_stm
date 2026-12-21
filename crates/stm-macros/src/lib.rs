@@ -19,6 +19,9 @@ pub fn stm_module(input: TokenStream) -> TokenStream {
     if cfg!(feature = "worker-free-list") {
         policies.push(stm_compiler::Selection::WorkerLists);
     }
+    if cfg!(feature = "indexed") {
+        policies.push(Indexed.into());
+    }
     let result = if policies.is_empty() {
         stm_compiler::expand(input.into())
     } else {

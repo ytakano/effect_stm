@@ -13,7 +13,9 @@ pub use pool::{
     Bitmap, FreeList, HierarchicalBitmap, Pool, PoolPolicy, Reservation, TypedArena, TypedPool,
     WorkerFreeList,
 };
-pub use segmented::{PoolOwner, SegmentedError, SegmentedPool, SegmentedReport};
+pub use segmented::{
+    Indexed, PoolOwner, SegmentedError, SegmentedPolicy, SegmentedPool, SegmentedReport,
+};
 
 pub use stm_spi::{
     self as spi, Attempt, Backend, ConflictReason, Counters, Fault, Rebase, RebaseError,
@@ -121,8 +123,10 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// reservation type from the store and verifies ownership. For a pool
 /// transaction, use `Bounds::<M>` for the chosen policy. The features
 /// `free-list`, `bitmap`, `hierarchical-bitmap` and `worker-free-list` select
-/// generated implementations.
-/// With no explicit selection, all policies are generated. Only selected
+/// generated implementations. With no explicit selection, fixed pools get
+/// all four policies and segmented pools get only [`FreeList`]. The extra
+/// `indexed` feature selects [`Indexed`] for segmented pools only. Selecting
+/// it alone leaves the default fixed pool policies in place. Only selected
 /// policies get a specialized `run` and `Bounds`. Marker types remain
 /// available regardless of feature selection. Pool transactions also
 /// expose unqualified constants when a single policy is selected.
@@ -131,8 +135,15 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// set. Enable every policy you use explicitly and prefer `Bounds::<M>`
 /// even when building with only one policy.
 ///
+/// For a [`SegmentedPool`] use `SegmentedPool<S,L,D>` or
+/// `SegmentedPool<S,L,D,Reading>` with a [`PoolOwner`] of the matching shape.
+/// Bind `db.pool()` or `db.pool_for_worker(worker_id)` before calling `run`.
+/// The returned [`SegmentedReport`] distinguishes an initial free-count
+/// shortage from an explicit retry. Unqualified bounds use FreeList if
+/// selected, otherwise the first selected segmented policy.
+///
 /// For [`WorkerFreeList<S>`](WorkerFreeList), generated code defaults to
-/// `S = min(L, 4)` per pool shape. To fix the count for the whole module,
+/// `S = min(capacity, 4)` per pool shape, counting all segments. To fix the count for the whole module,
 /// place e.g. `#[worker_lists(3)]` immediately before `pub mod` inside
 /// `stm_module!`. This requires every pool to have at least three nodes.
 /// Bind the logical worker number once. Retries search the lists anew

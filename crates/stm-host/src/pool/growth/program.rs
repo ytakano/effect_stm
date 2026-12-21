@@ -2,6 +2,7 @@
 //! read, write, bounded predicate, dispatch or exit. All header offsets
 //! are constants. Products below fit by construction (see try_new).
 use super::*;
+pub(super) mod trim;
 use stm::AttemptState;
 use stm_spi::Attempt;
 
@@ -11,78 +12,148 @@ struct Execution<'a> {
     state: &'a mut AttemptState,
     base: usize,
     owner: usize,
-    width: usize,
-    bytes: u64,
+    layout: Layout,
+    kind: Kind,
+    cost: Charges,
+    published: usize,
+    high: usize,
+    budget: u64,
+
     #[cfg(test)]
     probe: &'a mut tests::Probe,
 }
 
-impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: u32, T>
-    PoolStore<B, N, S, L, D, T>
+impl<
+    B: SegmentedBackend,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    const D: u32,
+    T,
+    M: SegmentedPolicy,
+> PoolStore<B, N, S, L, D, T, M>
 {
-    pub(super) fn once(
+    fn execution<'a>(
+        &self,
+        table: &crate::Table<B::Cell>,
+        state: &'a mut AttemptState,
+        #[cfg(test)] probe: &'a mut tests::Probe,
+    ) -> Result<Execution<'a>, Failure> {
+        // All users acquire the table before testing the retirement flag.
+        if self.retiring.load(SeqCst) {
+            return Err(Failure::Rejected(GrowthError::InProgress));
+        }
+        let bad = || Failure::Rejected(GrowthError::Mismatch);
+        let layout = self.installed_layout().ok_or_else(bad)?;
+        let high = self.high_water.load(SeqCst);
+        let published = table.segments.len();
+        if table.owner != self.store.id
+            || table.width != self.store.width
+            || table.segments.capacity() < S
+        {
+            return Err(bad());
+        }
+        Ok(Execution {
+            state,
+            base: N - layout.header_words(),
+            owner: self.store.id,
+            layout,
+            kind: M::POLICY,
+            cost: Self::charges(table.width, high, published).ok_or_else(bad)?,
+            published,
+            high,
+            budget: self.budget,
+            #[cfg(test)]
+            probe,
+        })
+    }
+
+    pub(super) fn once<const R: usize, const W: usize>(
         &self,
         op: Operation,
-        manager: &mut Manager<B>,
+        manager: &mut SizedManager<B, R, W>,
         state: &mut AttemptState,
-        cells: Option<&mut Vec<B::Cell>>,
+        prepared: Option<&mut Prepared<'_, Self>>,
     ) -> Outcome {
         let store = &self.store;
-        let mut run = Execution {
-            state,
-            base: N - WORDS,
-            owner: store.id,
-            width: store.width,
-            bytes: (store.width * size_of::<B::Cell>()) as u64,
-            #[cfg(test)]
-            probe: &mut manager.probe,
-        };
         let Operation::Publish(key) = op else {
+            let table = store.table.try_read().map_err(crate::begin_error)?;
+            let mut run = self.execution(
+                &table,
+                state,
+                #[cfg(test)]
+                &mut manager.probe,
+            )?;
             #[cfg(test)]
             run.probe.begin()?;
-            let tx = store.begin(&mut manager.scratch)?;
-            return run.run::<_, S, L, D>(tx, op);
+            let mut tx = B::begin_with_segments(&store.fixed, &mut manager.scratch, &*table)?;
+            let result = run.body::<_, S, L, D>(&mut tx, op);
+            return run.finish(tx, result);
         };
 
-        // Begin includes exactly one table acquisition. The segment is
-        // moved, never copied or resized. Only this borrow can see it.
         let mut table = store.table.try_write().map_err(crate::begin_error)?;
-        let cells = cells.ok_or(Failure::Rejected(GrowthError::Mismatch))?;
+        let mut run = self.execution(
+            &table,
+            state,
+            #[cfg(test)]
+            &mut manager.probe,
+        )?;
+        let prepared = prepared.ok_or(Failure::Rejected(GrowthError::Mismatch))?;
         if key.owner != store.id
-            || key.id as usize != table.segments.len()
-            || table.segments.len() >= S
-            || table.segments.capacity() < S
-            || cells.len() != store.width
+            || key.id as usize != run.published
+            || run.published >= S
+            || prepared.cells.len() != store.width
+            || prepared.fresh.is_some() != (run.high == run.published)
+            || prepared
+                .fresh
+                .as_ref()
+                .is_some_and(|v| v.len() != L as usize)
         {
             return Err(Failure::Rejected(GrowthError::Mismatch));
         }
-        table.segments.push(std::mem::take(cells));
-        // No early returns while staged. The backend borrows the table,
-        // so even a failed backend begin leaves the exclusive lock held.
-        #[cfg(test)]
-        let start = run.probe.begin();
-        #[cfg(not(test))]
-        let start: Result<(), Fault> = Ok(());
-        let outcome = start
-            .and_then(|()| B::begin_with_segments(&store.fixed, &mut manager.scratch, &*table))
-            .map_err(Failure::Stm)
-            .and_then(|tx| run.run::<_, S, L, D>(tx, op));
+        table.segments.push(std::mem::take(&mut prepared.cells));
+        // No early return from the staging scope. A failed begin or commit
+        // must restore the same allocation before the table borrow ends.
+        let outcome = (|| {
+            #[cfg(test)]
+            run.probe.begin()?;
+            let mut tx = B::begin_with_segments(&store.fixed, &mut manager.scratch, &*table)?;
+            let mut locked = None;
+            let result = run.body::<_, S, L, D>(&mut tx, op).and_then(|value| {
+                let history = self
+                    .history
+                    .try_lock()
+                    .map_err(lock_error)
+                    .map_err(Failure::Rejected)?;
+                if history.len() != run.high
+                    || history.capacity() < S
+                    || history
+                        .get(run.published)
+                        .is_some_and(|v| v.len() != L as usize)
+                {
+                    return Err(Failure::Rejected(GrowthError::Mismatch));
+                }
+                locked = Some(history);
+                Ok(value)
+            });
+            let value = run.finish(tx, result)?;
+            if let Some(fresh) = prepared.fresh.take() {
+                locked.as_mut().expect("checked before commit").push(fresh);
+                self.high_water.store(run.high + 1, SeqCst);
+            }
+            Ok(value)
+        })();
         if outcome.is_err() {
-            // The sole push above cannot have been undone through &Table.
-            *cells = table.segments.pop().expect("exclusively staged segment");
+            prepared.cells = table.segments.pop().expect("exclusively staged segment");
         }
         outcome
     }
 }
 
 impl Execution<'_> {
-    fn run<A: Attempt, const S: usize, const L: u32, const D: u32>(
-        &mut self,
-        mut tx: A,
-        op: Operation,
-    ) -> Outcome {
-        let result = self.body::<_, S, L, D>(&mut tx, op).and_then(|value| {
-            self.state.charge()?; // successful exit
+    fn finish<T>(&mut self, tx: impl Attempt, result: Result<T, Failure>) -> Result<T, Failure> {
+        let result = result.and_then(|value| {
+            self.state.charge()?;
             #[cfg(test)]
             self.probe.commit()?;
             Ok(value)
@@ -137,13 +208,123 @@ impl Execution<'_> {
         Ok(())
     }
 
-    fn transfer(&mut self, tx: &mut impl Attempt) -> Result<u64, Failure> {
+    fn transfer(&mut self, tx: &mut impl Attempt, id: u32) -> Result<u64, Failure> {
         let used = self.bytes(tx, USED_BYTES)?;
         let budget = self.bytes(tx, BUDGET)?;
         self.state.charge()?;
-        used.checked_add(self.bytes)
+        if budget != self.budget || id as usize != self.published || used != self.cost.used {
+            return Err(Failure::Rejected(GrowthError::Mismatch));
+        }
+        used.checked_add(self.cost.reservation)
             .filter(|&next| next <= budget)
             .ok_or(Failure::Rejected(GrowthError::ByteBudget))
+    }
+
+    // Resolve the absolute logical slots returned by the layout against
+    // this program's header-relative instruction operands.
+    fn offset(&self, slot: Option<usize>) -> Result<usize, Failure> {
+        slot.and_then(|slot| slot.checked_sub(self.base))
+            .ok_or(Failure::Rejected(GrowthError::Mismatch))
+    }
+
+    fn attach<const L: u32, const D: u32>(
+        &mut self,
+        tx: &mut impl Attempt,
+        nodes: u32,
+    ) -> Result<u32, Failure> {
+        use GrowthError::Mismatch;
+        let header = self.layout.header_words();
+        let prefix = self.base + header;
+        if self.kind == Kind::FreeList {
+            // Keep the original accesses and instruction budget unchanged.
+            let head = self.read(tx, HEAD)?;
+            let free = self.read(tx, FREE)?;
+            self.require(
+                free <= nodes && head <= nodes && (head == 0) == (free == 0),
+                Mismatch,
+            )?;
+            let link =
+                header + ((nodes / L) as usize + 1) * self.layout.segment_words() - D as usize;
+            self.write(tx, link, head)?;
+            self.write(tx, HEAD, nodes + 1)?;
+            return Ok(free);
+        }
+
+        let free = self.read(tx, FREE)?;
+        self.require(free <= nodes, Mismatch)?;
+        self.state.charge()?; // policy dispatch
+        match self.kind {
+            Kind::WorkerFreeList(j) => {
+                let end = nodes + L;
+                let stride = self.layout.segment_words() / L as usize;
+                let mut nonempty = 0;
+                for first in nodes + 1..=nodes + L.min(j) {
+                    self.state.charge()?; // next affected list
+                    let list = (first - 1) % j;
+                    let slot = self.offset(self.layout.head(self.base, list))?;
+                    let head = self.read(tx, slot)?;
+                    self.require(
+                        head == 0 || (free > 0 && head <= nodes && (head - 1) % j == list),
+                        Mismatch,
+                    )?;
+                    nonempty += u32::from(head != 0);
+                    let last = first + (end - first) / j * j;
+                    let state = self.offset(self.layout.state(prefix, last))?;
+                    self.write(tx, state + stride - D as usize, head)?;
+                    self.write(tx, slot, first)?;
+                }
+                self.require(
+                    nonempty <= free && (L < j || free == 0 || nonempty > 0),
+                    Mismatch,
+                )?;
+            }
+            Kind::Indexed => {
+                let head = self.read(tx, HEAD)?;
+                self.require(head == 0, Mismatch)?;
+                for i in 0..L {
+                    self.state.charge()?; // next stack entry
+                    let slot = self.offset(self.layout.index(prefix, free + i))?;
+                    let value = self.read(tx, slot)?;
+                    self.require(value == 0, Mismatch)?;
+                    self.write(tx, slot, nodes + L - i)?;
+                }
+            }
+            Kind::Bitmap | Kind::HierarchicalBitmap => {
+                let head = self.read(tx, HEAD)?;
+                self.require(head == 0, Mismatch)?;
+                self.extend_bitmap(tx, prefix, u64::from(nodes), u64::from(nodes + L))?;
+            }
+            Kind::FreeList => return Err(Failure::Rejected(Mismatch)),
+        }
+        Ok(free)
+    }
+
+    fn extend_bitmap(
+        &mut self,
+        tx: &mut impl Attempt,
+        prefix: usize,
+        old: u64,
+        new: u64,
+    ) -> Result<(), Failure> {
+        for d in 0..self.layout.levels() {
+            self.state.charge()?; // level bounds
+            let span = 1u64 << (5 * d);
+            // A partially populated child also becomes nonempty, even if
+            // all its previously published nodes were allocated.
+            let first = old / span;
+            let end = new.div_ceil(span);
+            for q in first / 32..end.div_ceil(32) {
+                self.state.charge()?; // next intersecting word
+                let slot = self.offset(self.layout.word(prefix, d, q as u32))?;
+                let value = self.read(tx, slot)?;
+                let start = 32 * q;
+                let valid = low_bits(old.div_ceil(span).saturating_sub(start));
+                self.require(value & !valid == 0, GrowthError::Mismatch)?;
+                let extra = low_bits(end - start) & !low_bits(first.saturating_sub(start));
+                self.write(tx, slot, value | extra)?;
+            }
+        }
+        Ok(())
     }
 
     fn body<A: Attempt, const S: usize, const L: u32, const D: u32>(
@@ -166,7 +347,7 @@ impl Execution<'_> {
                 self.require((id as usize) < S, Capacity)?;
                 let outstanding = self.bytes(tx, RESERVED_BYTES)?;
                 self.require(outstanding == 0, Mismatch)?;
-                self.transfer(tx)?;
+                self.transfer(tx, id)?;
                 let previous = self.read(tx, EPOCH)?;
                 self.state.charge()?;
                 let epoch = previous
@@ -174,7 +355,7 @@ impl Execution<'_> {
                     .ok_or(Failure::Rejected(EpochExhausted))?;
                 self.write(tx, RESERVED, id + 1)?;
                 self.write(tx, EPOCH, epoch)?;
-                self.set_bytes(tx, RESERVED_BYTES, self.bytes)?;
+                self.set_bytes(tx, RESERVED_BYTES, self.cost.reservation)?;
                 Ok(Some(Key {
                     owner: self.owner,
                     id,
@@ -184,7 +365,10 @@ impl Execution<'_> {
             Operation::Publish(key) | Operation::Cancel(key) => {
                 let id = self.read(tx, PUBLISHED)?;
                 self.require(
-                    self.owner == key.owner && key.id == id && (id as usize) < S,
+                    self.owner == key.owner
+                        && key.id == id
+                        && id as usize == self.published
+                        && (id as usize) < S,
                     Mismatch,
                 )?;
                 let reserved = self.read(tx, RESERVED)?;
@@ -192,24 +376,11 @@ impl Execution<'_> {
                 let epoch = self.read(tx, EPOCH)?;
                 self.require(epoch == key.epoch && epoch != 0, Mismatch)?;
                 let bytes = self.bytes(tx, RESERVED_BYTES)?;
-                self.require(bytes == self.bytes, Mismatch)?;
+                self.require(bytes == self.cost.reservation, Mismatch)?;
                 self.state.charge()?; // phase
                 if matches!(op, Operation::Publish(_)) {
-                    let next = self.transfer(tx)?;
-                    let head = self.read(tx, HEAD)?;
-                    let free = self.read(tx, FREE)?;
-                    let published_nodes = id * L;
-                    self.require(
-                        free <= published_nodes
-                            && head <= published_nodes
-                            && (head == 0) == (free == 0),
-                        Mismatch,
-                    )?;
-                    // The tail node's first link follows its value. The
-                    // complete logical shape fits usize, S*L fits 31 bits.
-                    let tail_link = WORDS + (id as usize + 1) * self.width - D as usize;
-                    self.write(tx, tail_link, head)?;
-                    self.write(tx, HEAD, published_nodes + 1)?;
+                    let next = self.transfer(tx, id)?;
+                    let free = self.attach::<L, D>(tx, id * L)?;
                     self.write(tx, FREE, free + L)?;
                     self.write(tx, PUBLISHED, id + 1)?;
                     self.set_bytes(tx, USED_BYTES, next)?;

@@ -10,6 +10,7 @@ proc-macro = true
 
 [features]
 free-list = []
+indexed = []
 bitmap = []
 hierarchical-bitmap = []
 worker-free-list = []

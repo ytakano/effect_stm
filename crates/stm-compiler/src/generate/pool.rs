@@ -29,11 +29,6 @@ pub(super) fn emit(
     } else {
         quote!(#len)
     };
-    let prefix = if dynamic.is_some() {
-        quote!(header::WORDS)
-    } else {
-        quote!(2)
-    };
     let base = argument(block.argument);
     let bits = len.ilog2() + 1;
     let mask = (1u32 << bits) - 1;
@@ -53,7 +48,14 @@ pub(super) fn emit(
     } else {
         quote!((encoded & #mask))
     };
-    let state_slot = quote!((self.#base+#prefix+(#number as primitive::usize-1)*#stride));
+    let state_slot = match (dynamic, program.pool_policy()) {
+        (None, _) => quote!((self.#base+2+(#number as primitive::usize-1)*#stride)),
+        // List segments have no trailing band. Keep the contiguous fast path.
+        (Some(_), PoolPolicy::FreeList | PoolPolicy::WorkerFreeList(_)) => {
+            quote!((_prefix+(#number as primitive::usize-1)*#stride))
+        }
+        (Some(_), _) => quote!(_layout.state(_prefix,#number).ok_or(Fault::InvalidRef)?),
+    };
     let lists = match program.pool_policy() {
         PoolPolicy::WorkerFreeList(s) => s,
         _ => 1,
@@ -64,15 +66,33 @@ pub(super) fn emit(
     let ring = |distance: u32| {
         if lists == 1 {
             quote!(0u32)
+        } else if dynamic.is_some() {
+            // The segmented handle already reduced the full worker ID.
+            quote!(((self.#worker as primitive::u32 + #distance) % #lists))
         } else {
             quote!((((self.#worker % (#lists as primitive::usize)) as primitive::u32 + #distance) % #lists))
         }
     };
-    let list_slot = if lists == 1 {
-        head_slot.clone()
-    } else {
-        quote!((#head_slot+((#number-1)%#lists) as primitive::usize))
+    let list = |idx: TokenStream| {
+        if dynamic.is_some() {
+            quote!(_layout.head(self.#base,#idx).ok_or(Fault::OutOfBounds)?)
+        } else if lists == 1 {
+            head_slot.clone()
+        } else {
+            quote!((#head_slot+(#idx) as primitive::usize))
+        }
     };
+    let list_slot = list(if lists == 1 {
+        quote!(0u32)
+    } else {
+        quote!(((#number-1)%#lists))
+    });
+    let index_slot = if allocating {
+        quote!(_free - 1)
+    } else {
+        quote!(_free)
+    };
+    let index_slot = quote!(_layout.index(_prefix,#index_slot).ok_or(Fault::InvalidRef)?);
     let check_link = |link: TokenStream| {
         let foreign =
             (lists > 1).then(|| quote!(|| (#link!=0 && (#link-1)%#lists!=(#number-1)%#lists)));
@@ -111,7 +131,12 @@ pub(super) fn emit(
     let slot = |level: Level| {
         let offset = level.offset;
         let i = index(level);
-        quote!((#head_slot+(#offset+#i) as primitive::usize))
+        if dynamic.is_some() {
+            let depth = level.depth;
+            quote!(_layout.word(_prefix,#depth,#i).ok_or(Fault::InvalidRef)?)
+        } else {
+            quote!((#head_slot+(#offset+#i) as primitive::usize))
+        }
     };
     let access = super::node_access(program, op);
     for &step in &block.steps {
@@ -133,19 +158,40 @@ pub(super) fn emit(
             ReadValue(_) | WriteValue(_) | CheckBool(_) | Restore(_) | Encode(_)
             | EncodeHigh(_) => access(step),
             ListRead(i) => {
-                let index = ring(i);
-                quote!(let _candidate=Attempt::read(_tx,#head_slot+(#index as primitive::usize))?;)
+                let slot = list(ring(i));
+                quote!(let _candidate=Attempt::read(_tx,#slot)?;)
             }
             ListCheck(i) => {
                 let index = ring(i);
                 let foreign = (lists > 1).then(|| quote!(|| (_candidate-1)%#lists!=#index));
-                let exhausted = (i + 1 == lists).then(|| quote!(return Err(Fault::WouldBlock);));
+                let missing = if dynamic.is_some() {quote!(Fault::InvalidRef)} else {quote!(Fault::WouldBlock)};
+                let exhausted = (i + 1 == lists).then(|| quote!(return Err(#missing);));
                 quote!(
                     if _candidate!=0 {
-                        if _candidate>#len #foreign {return Err(Fault::InvalidRef);}
+                        if _candidate>#limit #foreign {return Err(Fault::InvalidRef);}
                         break 'lists _candidate;
                     }
                     #exhausted
+                )
+            }
+            ScanRead(i) if dynamic.is_some() => {
+                quote!(let _scan_word=Attempt::read(_tx,_layout.word(_prefix,0,#i).ok_or(Fault::InvalidRef)?)?;)
+            }
+            ScanCheck(i) if dynamic.is_some() => {
+                // F > 0 implies at least one published bit. Stop at the
+                // last published word, including a partial final word.
+                let invalid = if i+1 == len.div_ceil(32) {
+                    quote!(return Err(Fault::InvalidRef);)
+                } else {
+                    quote!(if #i==_last {return Err(Fault::InvalidRef);})
+                };
+                quote!(
+                    let _last=(_published-1)>>5;
+                    if #i==_last && _scan_word > primitive::u32::MAX >> (31-((_published-1)&31)) {
+                        return Err(Fault::InvalidRef);
+                    }
+                    if _scan_word!=0 {break 'scan (#i,_scan_word);}
+                    #invalid
                 )
             }
             ScanRead(i) => {
@@ -175,7 +221,7 @@ pub(super) fn emit(
                 let last = layer.words() - 1;
                 let valid = valid_mask(layer.bits);
                 let check = if allocating {
-                    let failure = if last == 0 {
+                    let failure = if last == 0 && dynamic.is_none() {
                         quote!(Fault::WouldBlock)
                     } else {
                         quote!(Fault::InvalidRef)
@@ -185,10 +231,18 @@ pub(super) fn emit(
                     let bit = bit(layer);
                     quote!(if #w & #bit!=0 {return Err(Fault::InvalidRef);})
                 };
-                quote!(
-                    if #i==#last && #w>#valid {return Err(Fault::InvalidRef);}
-                    #check
-                )
+                let mask = if dynamic.is_some() {
+                    let shift = layer.depth*5;
+                    quote!(
+                        let _end=(_published-1)>>#shift;
+                        if #i==(_end>>5) && #w>primitive::u32::MAX >> (31-(_end&31)) {
+                            return Err(Fault::InvalidRef);
+                        }
+                    )
+                } else {
+                    quote!(if #i==#last && #w>#valid {return Err(Fault::InvalidRef);})
+                };
+                quote!(#mask #check)
             }
             PickBit(layer) => {
                 let w = word(layer);
@@ -230,12 +284,23 @@ pub(super) fn emit(
                 let _free=Attempt::read(_tx,self.#base+header::FREE)?;
                 let _f0=*_initial_free.get_or_insert(_free);
             ),
-            CheckFreeCount => {
+            ReadIndex => quote!(let _entry=Attempt::read(_tx,#index_slot)?;),
+            CheckIndex if allocating => quote!(
+                let head=_entry;
+                if head==0 || head>_published {return Err(Fault::InvalidRef);}
+            ),
+            CheckIndex => quote!(if _entry!=0 {return Err(Fault::InvalidRef);}),
+            WriteIndex => {
+                let value=if allocating {quote!(0)} else {number.clone()};
+                quote!(Attempt::write(_tx,#index_slot,#value)?;)
+            }
+            CheckFreeCount | CheckCount => {
+                let mismatch=matches!(step,CheckFreeCount).then(||quote!(|| (head==0)!=(_free==0)));
                 let full = if allocating {
                     quote!(if _free == 0 {
                         let required = _f0.checked_add(1).ok_or(Fault::Arithmetic)?;
                         *_terminal = Option::Some(SegmentedError::PoolExhausted {
-                            owner: self._owner,
+                            owner: _owner,
                             required,
                         });
                         return Err(Fault::WouldBlock);
@@ -246,7 +311,7 @@ pub(super) fn emit(
                     })
                 };
                 quote!(
-                    if _free>_published || (head==0)!=(_free==0) {return Err(Fault::InvalidRef);}
+                    if _free>_published #mismatch {return Err(Fault::InvalidRef);}
                     #full
                 )
             }
@@ -271,6 +336,9 @@ pub(super) fn emit(
             CheckNext => {
                 let valid = check_link(quote!(next));
                 let count = dynamic.map(|_| {
+                    if matches!(program.pool_policy(),PoolPolicy::WorkerFreeList(_)) {
+                        return quote!(if _free==1 && next!=0 {return Err(Fault::InvalidRef);});
+                    }
                     quote!(if (next == 0) != (_free == 1) {
                         return Err(Fault::InvalidRef);
                     })
@@ -320,7 +388,12 @@ pub(super) fn emit(
                 }
             ),
             MarkFree => quote!(Attempt::write(_tx,#state_slot,status&!1u32)?;),
-            CheckHead => check_link(quote!(head)),
+            CheckHead => {
+                let valid=check_link(quote!(head));
+                let mismatch=(dynamic.is_some() && matches!(program.pool_policy(),PoolPolicy::WorkerFreeList(_)))
+                    .then(||quote!(if _free==0 && head!=0 {return Err(Fault::InvalidRef);}));
+                quote!(#valid #mismatch)
+            }
             PushLink => quote!(Attempt::write(_tx,#state_slot+#link,head)?;),
             PushHead => quote!(Attempt::write(_tx,#list_slot,#number)?;),
             ResolveField => {

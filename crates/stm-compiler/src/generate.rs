@@ -1,5 +1,5 @@
 //! Lower verified, structured TIR to ordinary Rust statements.
-use crate::{Module, Selection, Transaction, compile_variants};
+use crate::{DEFAULT_FIXED, Module, Selection, Transaction, compile_sets, compile_variants};
 use proc_macro2::{Ident, Span, TokenStream, TokenTree};
 use quote::{format_ident, quote};
 use stm_ir::{
@@ -9,15 +9,7 @@ use syn::{Error, Result};
 
 /// The public macro forwards its hygienic `$crate` token before the DSL.
 pub fn expand(input: TokenStream) -> Result<TokenStream> {
-    expand_for(
-        input,
-        &[
-            PoolPolicy::FreeList.into(),
-            PoolPolicy::Bitmap.into(),
-            PoolPolicy::HierarchicalBitmap.into(),
-            Selection::WorkerLists,
-        ],
-    )
+    expand_sets(input, None)
 }
 
 /// Build one specialized implementation per selected policy. In particular,
@@ -26,13 +18,21 @@ pub fn expand_for(
     input: TokenStream,
     policies: &[impl Copy + Into<Selection>],
 ) -> Result<TokenStream> {
+    let selected: Vec<_> = policies.iter().copied().map(Into::into).collect();
+    expand_sets(input, Some(&selected))
+}
+
+fn expand_sets(input: TokenStream, selected: Option<&[Selection]>) -> Result<TokenStream> {
     let mut tokens = input.into_iter();
     let runtime = match tokens.next() {
         Some(TokenTree::Ident(id)) if id == "$crate" => id,
         _ => return Err(Error::new(Span::call_site(), "use stm::stm_module!")),
     };
     let tokens: TokenStream = tokens.collect();
-    let (module, variants) = compile_variants(tokens, policies)?;
+    let (module, variants) = match selected {
+        Some(policies) => compile_variants(tokens, policies)?,
+        None => compile_sets(tokens, &DEFAULT_FIXED, &[PoolPolicy::FreeList.into()])?,
+    };
     Ok(emit(&module, &variants, quote!(#runtime)))
 }
 
@@ -359,6 +359,23 @@ fn rust_type(program: &VerifiedProgram, ty: Type) -> TokenStream {
     }
 }
 
+fn distinct<'a>(
+    program: &'a VerifiedProgram,
+    index: usize,
+    variants: &'a [Module],
+) -> impl Iterator<Item = &'a VerifiedProgram> {
+    let mut seen = Vec::new();
+    std::iter::once(program)
+        .chain(variants.iter().map(move |m| &m.transactions[index].program))
+        .filter(move |p| {
+            if seen.contains(&p.pool_policy()) {
+                return false;
+            }
+            seen.push(p.pool_policy());
+            true
+        })
+}
+
 fn transaction(
     program: &VerifiedProgram,
     index: usize,
@@ -367,7 +384,7 @@ fn transaction(
 ) -> TokenStream {
     let pool = pool_argument(program);
     if let Some(arg @ Argument::SegmentedPool(..)) = pool {
-        return segmented::transaction(program, arg, runtime);
+        return segmented::transaction(program, arg, index, variants, runtime);
     }
     let (param, reservation, owner, borrow) = if pool.is_some() {
         (
@@ -397,12 +414,14 @@ fn transaction(
         )
     };
     let mut implementations = specialization(program, runtime);
+    let mut single = true;
     if pool.is_some() {
-        for module in variants {
-            implementations.extend(specialization(&module.transactions[index].program, runtime));
+        for variant in distinct(program, index, variants).skip(1) {
+            implementations.extend(specialization(variant, runtime));
+            single = false;
         }
     }
-    let constants = (pool.is_none() || variants.is_empty()).then(|| bounds(program));
+    let constants = single.then(|| bounds(program));
     let mut fields = TokenStream::new();
     let mut params = TokenStream::new();
     let mut checks = TokenStream::new();
@@ -497,13 +516,18 @@ fn bounds(program: &VerifiedProgram) -> TokenStream {
     }
 }
 
-fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream {
-    let policy = match program.pool_policy() {
+fn policy_type(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream {
+    match program.pool_policy() {
+        PoolPolicy::Indexed => quote!(#runtime::Indexed),
         PoolPolicy::FreeList => quote!(#runtime::FreeList),
         PoolPolicy::Bitmap => quote!(#runtime::Bitmap),
         PoolPolicy::HierarchicalBitmap => quote!(#runtime::HierarchicalBitmap),
         PoolPolicy::WorkerFreeList(s) => quote!(#runtime::WorkerFreeList<#s>),
-    };
+    }
+}
+
+fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream {
+    let policy = policy_type(program, runtime);
     let (bound_type, specialization, begin) = if let Some(arg) = pool_argument(program) {
         let reservation = match arg {
             Argument::Pool(len, links) => quote!(#runtime::Pool<#len,#links,#policy>),

@@ -152,6 +152,10 @@ impl Fingerprint {
             ReadFreeCount => 36,
             CheckFreeCount => 37,
             WriteFreeCount => 38,
+            CheckCount => 39,
+            ReadIndex => 40,
+            CheckIndex => 41,
+            WriteIndex => 42,
             ReadHead => 0,
             RequireCandidate => 1,
             ReadState => 2,
@@ -247,7 +251,18 @@ impl VerifiedProgram {
                 Argument::Scalar => hash.byte(1),
                 Argument::SegmentedPool(s, l, d, record) => {
                     hash.byte(8);
-                    hash.byte(0); // FreeList only.
+                    match self.pool_policy() {
+                        PoolPolicy::FreeList => hash.byte(0),
+                        PoolPolicy::Bitmap => hash.byte(1),
+                        PoolPolicy::HierarchicalBitmap => hash.byte(2),
+                        PoolPolicy::WorkerFreeList(j) => {
+                            hash.byte(3);
+                            for byte in j.to_le_bytes() {
+                                hash.byte(byte);
+                            }
+                        }
+                        PoolPolicy::Indexed => hash.byte(4),
+                    }
                     for n in [s, l, d] {
                         for byte in n.to_le_bytes() {
                             hash.byte(byte);
@@ -273,6 +288,7 @@ impl VerifiedProgram {
                         PoolPolicy::Bitmap => (1, 0),
                         PoolPolicy::HierarchicalBitmap => (2, 0),
                         PoolPolicy::WorkerFreeList(s) => (3, s),
+                        PoolPolicy::Indexed => unreachable!("verified fixed pool"),
                     };
                     hash.byte(policy);
                     for byte in len

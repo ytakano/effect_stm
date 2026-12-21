@@ -430,17 +430,21 @@ impl Program {
                     cells += 1;
                 }
                 Argument::SegmentedPool(..) => {
-                    if has_pool || typed_region.is_some() || policy != PoolPolicy::FreeList {
+                    if has_pool || typed_region.is_some() {
                         return Err(fail(Error::InvalidArgument));
                     }
                     let layout = argument
                         .pool_layout(&values)
                         .ok_or_else(|| fail(Error::InvalidArgument))?;
-                    // Two roots, head, free count and published count. The
-                    // remaining header words are inaccessible to DSL code.
+                    if !policy.valid_for(layout.len) {
+                        return Err(fail(Error::InvalidArgument));
+                    }
+                    // Two roots, F, K and all addressable management words.
+                    // Padding and the growth protocol are not DSL slots.
                     typed_region = Some(
-                        5 + u64::from(layout.len)
-                            * (1 + u64::from(layout.cells) + u64::from(layout.links)),
+                        4 + policy.management_cells(layout.len)
+                            + u64::from(layout.len)
+                                * (1 + u64::from(layout.cells) + u64::from(layout.links)),
                     );
                     has_pool = true;
                     cells += 1;
@@ -449,7 +453,10 @@ impl Program {
                     let layout = argument
                         .pool_layout(&values)
                         .ok_or_else(|| fail(Error::InvalidArgument))?;
-                    if !policy.valid_for(layout.len) || typed_region.is_some() {
+                    if policy == PoolPolicy::Indexed
+                        || !policy.valid_for(layout.len)
+                        || typed_region.is_some()
+                    {
                         return Err(fail(Error::InvalidArgument));
                     }
                     if argument.node_id().is_some() {
@@ -1096,7 +1103,7 @@ impl Program {
                 }
             }
             if let Some(mut op) = expansion {
-                op.specialize(self.arguments[op.argument]);
+                op.specialize(self.arguments[op.argument], policy);
                 let delta = op.steps.len() - 1;
                 expanded_len += delta;
                 path.length += delta;

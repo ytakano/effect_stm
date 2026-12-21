@@ -64,6 +64,8 @@ pub enum PoolPolicy {
     Bitmap,
     HierarchicalBitmap,
     WorkerFreeList(u32),
+    /// A stack of free numbers stored separately from node links. Segmented only.
+    Indexed,
 }
 
 impl PoolPolicy {
@@ -75,6 +77,7 @@ impl PoolPolicy {
     pub fn management_cells(self, len: u32) -> u64 {
         match self {
             Self::FreeList => 1,
+            Self::Indexed => u64::from(len),
             Self::WorkerFreeList(s) => u64::from(s),
             Self::Bitmap => u64::from(len.div_ceil(32)),
             Self::HierarchicalBitmap => levels(len, true)
@@ -142,7 +145,14 @@ pub enum NodeStep {
     ReadPublished,
     /// Observe F and remember its first value for this attempt.
     ReadFreeCount,
+    /// The legacy single list checks the count against the head.
     CheckFreeCount,
+    /// Other segmented policies validate F before any candidate search.
+    CheckCount,
+    /// Read `A[F-1]` for a pop, or `A[F]` for a push.
+    ReadIndex,
+    CheckIndex,
+    WriteIndex,
     WriteFreeCount,
     ReadHead,
     RequireCandidate,
@@ -189,9 +199,20 @@ pub struct NodeOperation {
 impl NodeOperation {
     /// Apply the same closed expansion in streaming and final verification.
     /// Typed writes encode the RHS first, then recheck publication and liveness.
-    pub(super) fn specialize(&mut self, arg: Argument) {
+    pub(super) fn specialize(&mut self, arg: Argument, policy: PoolPolicy) {
         if !arg.is_segmented() {
             return;
+        }
+        if policy != PoolPolicy::FreeList {
+            if let Some(i) = self.steps.iter().position(|step| matches!(step, MarkFree)) {
+                self.steps.splice(i + 1..i + 1, [ReadFreeCount, CheckCount]);
+                self.steps.push(WriteFreeCount);
+            } else if self.steps.contains(&AdvanceGeneration) {
+                self.steps
+                    .splice(0..0, [ReadPublished, ReadFreeCount, CheckCount]);
+                self.steps.push(WriteFreeCount);
+                return;
+            }
         }
         if let Some(i) = self
             .steps
@@ -200,7 +221,9 @@ impl NodeOperation {
         {
             self.steps.insert(i, ReadPublished);
         }
-        if let Some(i) = self.steps.iter().position(|step| matches!(step, ReadHead)) {
+        if policy == PoolPolicy::FreeList
+            && let Some(i) = self.steps.iter().position(|step| matches!(step, ReadHead))
+        {
             self.steps
                 .splice(i..=i, [ReadFreeCount, ReadHead, CheckFreeCount]);
             self.steps.push(WriteFreeCount);
@@ -296,6 +319,7 @@ impl NodeOperation {
                 }
                 steps
             }
+            PoolPolicy::Indexed => vec![ReadIndex, CheckIndex, ReadState, RequireFree, WriteIndex],
             PoolPolicy::FreeList => vec![ReadHead, RequireCandidate],
             PoolPolicy::WorkerFreeList(s) => {
                 // Bound the host expansion before iterating over S. Besides
@@ -341,6 +365,7 @@ impl NodeOperation {
                     }
                 }
             }
+            PoolPolicy::Indexed => op.steps.extend([ReadIndex, CheckIndex, WriteIndex]),
             PoolPolicy::FreeList | PoolPolicy::WorkerFreeList(_) => {
                 op.steps.extend([ReadHead, CheckHead, PushLink, PushHead])
             }
@@ -417,8 +442,8 @@ impl NodeOperation {
                 PickBit(_) => registers += 1,
                 ListCheck(_) | ScanCheck(_) | CheckWord(_) | Propagate(_) => {}
                 UpdateWord(_) => writes += 1,
-                ReadPublished | ReadFreeCount | ReadWord(_) | ReadHead | ReadState | ReadNext
-                | ReadLiveState => {
+                ReadIndex | ReadPublished | ReadFreeCount | ReadWord(_) | ReadHead | ReadState
+                | ReadNext | ReadLiveState => {
                     reads += 1;
                     registers += 1;
                 }
@@ -428,9 +453,11 @@ impl NodeOperation {
                 Restore(field) => registers += field.words(),
                 Encode(_) | EncodeHigh(_) => registers += 1,
                 CheckBool(_) => {}
-                WriteFreeCount | PopHead | MarkUsed | Clear(_) | MarkFree | PushLink | PushHead
-                | WriteField | WriteValue(_) => writes += 1,
-                CheckFreeCount
+                WriteIndex | WriteFreeCount | PopHead | MarkUsed | Clear(_) | MarkFree
+                | PushLink | PushHead | WriteField | WriteValue(_) => writes += 1,
+                CheckCount
+                | CheckIndex
+                | CheckFreeCount
                 | RequireCandidate
                 | RequireFree
                 | CheckNext
@@ -522,9 +549,11 @@ impl ExpansionLimits {
             return Err(Error::InvalidRegister);
         }
         let pool = |i: usize| {
-            arguments
-                .get(i)?
-                .pool_layout(values)
+            let arg = arguments.get(i)?;
+            if policy == PoolPolicy::Indexed && !arg.is_segmented() {
+                return None;
+            }
+            arg.pool_layout(values)
                 .filter(|layout| policy.valid_for(layout.len))
         };
         let slot = |reg: usize| self.slots.get(reg).copied().flatten();
@@ -597,7 +626,7 @@ impl ExpansionLimits {
             _ => None,
         };
         let (steps, extra) = block.map_or((1, 0), |mut b| {
-            b.specialize(arguments[b.argument]);
+            b.specialize(arguments[b.argument], policy);
             (b.steps.len(), b.counts().2)
         });
         if self.instructions + steps > MAX_INSTRUCTIONS {

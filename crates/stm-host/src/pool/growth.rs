@@ -1,4 +1,4 @@
-//! Bounded host-side protocol for appending one physical segment.
+//! Bounded host-side protocols for adding or retiring a physical segment.
 //!
 //! Keep each outstanding right until publication or successful cancellation.
 //! Dropping it never runs STM and strands the reservation. Other workers
@@ -11,6 +11,7 @@ mod maintenance;
 mod program;
 pub(super) use maintenance::Pending;
 pub use maintenance::Resumed;
+pub use program::trim::{Spare, TrimManager, TrimOutcome};
 #[cfg(test)]
 mod tests;
 
@@ -19,20 +20,93 @@ use std::{fmt, ops::ControlFlow};
 use stm::{Error, Policy, SegmentedError};
 use stm_spi::{Counters, Fault};
 
-/// The three closed management programs have fixed worst-case sizes.
+/// Worst-case sizes for the original FreeList programs.
 pub const MANAGEMENT_READS: usize = 11;
 pub const MANAGEMENT_WRITES: usize = 9;
 pub const MANAGEMENT_INSTRUCTIONS: u32 = 29;
 
-pub struct Manager<B: SegmentedBackend> {
-    scratch: B::Scratch<MANAGEMENT_READS, MANAGEMENT_WRITES>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManagementBounds {
+    pub reads: usize,
+    pub writes: usize,
+    pub instructions: u32,
+}
+
+impl ManagementBounds {
+    const fn growth(kind: Kind, l: u32, levels: u32) -> Option<Self> {
+        let l = l as u64;
+        let mut h = 0;
+        let z = match kind {
+            Kind::FreeList => {
+                return Some(Self {
+                    reads: MANAGEMENT_READS,
+                    writes: MANAGEMENT_WRITES,
+                    instructions: MANAGEMENT_INSTRUCTIONS,
+                });
+            }
+            Kind::WorkerFreeList(j) => {
+                if (j as u64) < l {
+                    j as u64
+                } else {
+                    l
+                }
+            }
+            Kind::Indexed => l,
+            Kind::Bitmap | Kind::HierarchicalBitmap => {
+                let mut words = 0;
+                while h < levels {
+                    // The new range can overlap one partial word at each level.
+                    words += l.div_ceil(32u64 << (5 * h)) + 1;
+                    h += 1;
+                }
+                words
+            }
+        };
+        let instructions = MANAGEMENT_INSTRUCTIONS as u64 + 8 * z + 4 * (h as u64 + 1);
+        let reads = MANAGEMENT_READS as u64 + z;
+        let writes = MANAGEMENT_WRITES as u64 + 2 * z;
+        if instructions > u32::MAX as u64 || reads > usize::MAX as u64 || writes > usize::MAX as u64
+        {
+            return None;
+        }
+        Some(Self {
+            reads: reads as usize,
+            writes: writes as usize,
+            instructions: instructions as u32,
+        })
+    }
+}
+
+impl<
+    B: SegmentedBackend,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    const D: u32,
+    T: NodeCells,
+    M: SegmentedPolicy,
+> PoolStore<B, N, S, L, D, T, M>
+{
+    /// Conservative per-attempt limits for all phases, including publication.
+    pub const fn growth_bounds() -> Option<ManagementBounds> {
+        let Some(layout) = Self::layout() else {
+            return None;
+        };
+        ManagementBounds::growth(M::POLICY, L, layout.levels())
+    }
+}
+
+pub type Manager<B> = SizedManager<B, MANAGEMENT_READS, MANAGEMENT_WRITES>;
+
+pub struct SizedManager<B: SegmentedBackend, const R: usize, const W: usize> {
+    scratch: B::Scratch<R, W>,
     policy: Policy,
     #[cfg(test)]
     probe: tests::Probe,
 }
 
-impl<B: SegmentedBackend> Manager<B> {
-    /// Check the longest path through all phases before allowing a reservation.
+impl<B: SegmentedBackend, const R: usize, const W: usize> SizedManager<B, R, W> {
+    /// Preserve the FreeList minimum. The owner checks its own shape at submission.
     pub fn new(policy: Policy) -> Result<Self, Error> {
         if policy.instruction_budget() < MANAGEMENT_INSTRUCTIONS {
             return Err(Error::Budget);
@@ -45,6 +119,25 @@ impl<B: SegmentedBackend> Manager<B> {
         })
     }
 
+    fn check(&self, need: ManagementBounds) -> Result<(), GrowthError> {
+        Self::check_policy(self.policy, need)
+    }
+
+    fn check_policy(policy: Policy, need: ManagementBounds) -> Result<(), GrowthError> {
+        // The constructor already checked the base instruction budget.
+        if R < need.reads {
+            Err(GrowthError::Stm(Error::ReadFull))
+        } else if W < need.writes {
+            Err(GrowthError::Stm(Error::WriteFull))
+        } else if need.instructions > MANAGEMENT_INSTRUCTIONS
+            && policy.instruction_budget() < need.instructions
+        {
+            Err(GrowthError::Stm(Error::Budget))
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn take_counters(&mut self) -> Option<Counters> {
         B::take_counters(&mut self.scratch)
     }
@@ -52,6 +145,7 @@ impl<B: SegmentedBackend> Manager<B> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GrowthError {
+    Allocation,
     NotShortage,
     ForeignStore,
     InProgress,
@@ -73,6 +167,7 @@ pub struct GrowthReport<T, E = GrowthError> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CancelCause {
+    Initialization(GrowthError),
     Allocation,
     Requested,
     Publication(GrowthError),
@@ -128,6 +223,7 @@ pub struct Reservation<'a, O> {
 pub struct Prepared<'a, O: PoolOwner> {
     reserved: Reservation<'a, O>,
     cells: Vec<<O::Backend as SegmentedBackend>::Cell>,
+    fresh: Option<Vec<u32>>,
     cause: CancelCause,
 }
 
@@ -215,8 +311,15 @@ impl From<BeginError> for Failure {
     }
 }
 
-impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: u32, T>
-    PoolStore<B, N, S, L, D, T>
+impl<
+    B: SegmentedBackend,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    const D: u32,
+    T,
+    M: SegmentedPolicy,
+> PoolStore<B, N, S, L, D, T, M>
 {
     /// Consume the stopped store. Retain the committed header, including
     /// any stranded reservation, and yield only published cells in slot order.
@@ -238,10 +341,10 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D:
     /// Pass the actual outcome unchanged. Do not synthesize a shortage.
     /// A stranded reservation blocks further growth until its owner resumes.
     /// No destructor executes a transaction or transfers the right.
-    pub fn reserve(
+    pub fn reserve<const R: usize, const W: usize>(
         &self,
         shortage: SegmentedError,
-        manager: &mut Manager<B>,
+        manager: &mut SizedManager<B, R, W>,
     ) -> GrowthReport<Option<Reservation<'_, Self>>> {
         let reject = |error| GrowthReport {
             result: Err(error),
@@ -272,32 +375,60 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D:
         }
     }
 
-    fn execute(
+    fn execute<const R: usize, const W: usize>(
         &self,
         op: Operation,
-        manager: &mut Manager<B>,
-        mut cells: Option<&mut Vec<B::Cell>>,
+        manager: &mut SizedManager<B, R, W>,
+        mut prepared: Option<&mut Prepared<'_, Self>>,
     ) -> GrowthReport<Option<Key>> {
-        let mut state = manager.policy.start();
-        loop {
-            let (outcome, rejected) = match self.once(op, manager, &mut state, cells.as_deref_mut())
-            {
-                Ok(value) => (Ok(value), None),
-                Err(Failure::Stm(fault)) => (Err(fault), None),
-                // This private abort marker only drives AttemptState accounting.
-                Err(Failure::Rejected(error)) => (Err(Fault::Aborted(0)), Some(error)),
+        // A new manager may have been supplied after preparation or parking.
+        // Never stage cells or start an attempt with insufficient capacity.
+        let need = match op {
+            Operation::Cancel(_) => Some(ManagementBounds {
+                reads: 5,
+                writes: 3,
+                instructions: 15,
+            }),
+            _ => ManagementBounds::growth(M::POLICY, L, Self::scalar_layout().levels()),
+        };
+        if let Err(error) = need
+            .ok_or(GrowthError::Mismatch)
+            .and_then(|need| manager.check(need))
+        {
+            return GrowthReport {
+                result: Err(error),
+                attempts: 0,
+                conflicts: 0,
             };
-            match state.finish(outcome) {
-                ControlFlow::Continue(next) => state = next,
-                ControlFlow::Break(report) => {
-                    return GrowthReport {
-                        result: report
-                            .result
-                            .map_err(|error| rejected.unwrap_or(GrowthError::Stm(error))),
-                        attempts: report.attempts,
-                        conflicts: report.conflicts,
-                    };
-                }
+        }
+        management_request(manager.policy, |state| {
+            self.once(op, manager, state, prepared.as_deref_mut())
+        })
+    }
+}
+
+fn management_request<T>(
+    policy: Policy,
+    mut once: impl FnMut(&mut stm::AttemptState) -> Result<T, Failure>,
+) -> GrowthReport<T> {
+    let mut state = policy.start();
+    loop {
+        let (outcome, rejected) = match once(&mut state) {
+            Ok(value) => (Ok(value), None),
+            Err(Failure::Stm(fault)) => (Err(fault), None),
+            // This private abort marker only drives AttemptState accounting.
+            Err(Failure::Rejected(error)) => (Err(Fault::Aborted(0)), Some(error)),
+        };
+        match state.finish(outcome) {
+            ControlFlow::Continue(next) => state = next,
+            ControlFlow::Break(report) => {
+                return GrowthReport {
+                    result: report
+                        .result
+                        .map_err(|error| rejected.unwrap_or(GrowthError::Stm(error))),
+                    attempts: report.attempts,
+                    conflicts: report.conflicts,
+                };
             }
         }
     }
@@ -311,31 +442,58 @@ impl<
     const L: u32,
     const D: u32,
     T: NodeCells,
-> Reservation<'a, PoolStore<B, N, S, L, D, T>>
+    M: SegmentedPolicy,
+> Reservation<'a, PoolStore<B, N, S, L, D, T, M>>
 {
     /// Initialize outside STM. Allocation failure starts a separate cancel request.
-    pub fn prepare(
+    pub fn prepare<const R: usize, const W: usize>(
         self,
-        manager: &mut Manager<B>,
-    ) -> PrepareResult<'a, PoolStore<B, N, S, L, D, T>> {
+        manager: &mut SizedManager<B, R, W>,
+    ) -> PrepareResult<'a, PoolStore<B, N, S, L, D, T, M>> {
         let width = self.db.store.width;
         #[cfg(test)]
         let width = manager.probe.allocation_size(width);
-        match PoolStore::<B, N, S, L, D, T>::allocate(width, self.key.id, (self.key.id + 1) * L) {
-            Ok(cells) => Ok(Prepared {
+        let id = self.key.id;
+        let high = self.db.high_water.load(SeqCst);
+        let allocated = (|| {
+            if high > S || id as usize > high {
+                return Err(GrowthError::Mismatch);
+            }
+            let restore = ((id as usize) < high).then_some(self.db);
+            let cells = PoolStore::<B, N, S, L, D, T, M>::allocate(width, id, None, restore)?;
+            let fresh = if restore.is_none() {
+                let len = L as usize;
+                #[cfg(test)]
+                let len = manager.probe.history_size(len);
+                Some(zeroes(len)?)
+            } else {
+                None
+            };
+            Ok((cells, fresh))
+        })();
+        // All partially initialized buffers are dropped before cancellation.
+        match allocated {
+            Ok((cells, fresh)) => Ok(Prepared {
                 reserved: self,
                 cells,
+                fresh,
                 cause: CancelCause::Requested,
             }),
-            Err(_) => Err(Cancellation {
+            Err(error) => Err(Cancellation {
                 reserved: self,
-                cause: CancelCause::Allocation,
+                cause: match error {
+                    GrowthError::Allocation => CancelCause::Allocation,
+                    other => CancelCause::Initialization(other),
+                },
             }
             .resume(manager)),
         }
     }
 
-    pub fn cancel(self, manager: &mut Manager<B>) -> CancelReport<'a, PoolStore<B, N, S, L, D, T>> {
+    pub fn cancel<const R: usize, const W: usize>(
+        self,
+        manager: &mut SizedManager<B, R, W>,
+    ) -> CancelReport<'a, PoolStore<B, N, S, L, D, T, M>> {
         Cancellation {
             reserved: self,
             cause: CancelCause::Requested,
@@ -344,14 +502,22 @@ impl<
     }
 }
 
-impl<'a, B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: u32, T>
-    Prepared<'a, PoolStore<B, N, S, L, D, T>>
+impl<
+    'a,
+    B: SegmentedBackend,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    const D: u32,
+    T,
+    M: SegmentedPolicy,
+> Prepared<'a, PoolStore<B, N, S, L, D, T, M>>
 {
     /// Retry only publication, returning the original allocation on failure.
-    pub fn publish(
+    pub fn publish<const R: usize, const W: usize>(
         mut self,
-        manager: &mut Manager<B>,
-    ) -> GrowthReport<(), PublishFailure<'a, PoolStore<B, N, S, L, D, T>>> {
+        manager: &mut SizedManager<B, R, W>,
+    ) -> GrowthReport<(), PublishFailure<'a, PoolStore<B, N, S, L, D, T, M>>> {
         let GrowthReport {
             result,
             attempts,
@@ -359,7 +525,7 @@ impl<'a, B: SegmentedBackend, const N: usize, const S: usize, const L: u32, cons
         } = self.reserved.db.execute(
             Operation::Publish(self.reserved.key),
             manager,
-            Some(&mut self.cells),
+            Some(&mut self),
         );
         GrowthReport {
             result: result.map(|_| ()).map_err(|error| {
@@ -376,8 +542,12 @@ impl<'a, B: SegmentedBackend, const N: usize, const S: usize, const L: u32, cons
 
     /// Discard once, outside any management attempt. Preserve the last
     /// publication error if the application is abandoning publication.
-    pub fn cancel(self, manager: &mut Manager<B>) -> CancelReport<'a, PoolStore<B, N, S, L, D, T>> {
+    pub fn cancel<const R: usize, const W: usize>(
+        self,
+        manager: &mut SizedManager<B, R, W>,
+    ) -> CancelReport<'a, PoolStore<B, N, S, L, D, T, M>> {
         drop(self.cells);
+        drop(self.fresh);
         Cancellation {
             reserved: self.reserved,
             cause: self.cause,
@@ -386,10 +556,21 @@ impl<'a, B: SegmentedBackend, const N: usize, const S: usize, const L: u32, cons
     }
 }
 
-impl<'a, B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: u32, T>
-    Cancellation<'a, PoolStore<B, N, S, L, D, T>>
+impl<
+    'a,
+    B: SegmentedBackend,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    const D: u32,
+    T,
+    M: SegmentedPolicy,
+> Cancellation<'a, PoolStore<B, N, S, L, D, T, M>>
 {
-    pub fn resume(self, manager: &mut Manager<B>) -> CancelReport<'a, PoolStore<B, N, S, L, D, T>> {
+    pub fn resume<const R: usize, const W: usize>(
+        self,
+        manager: &mut SizedManager<B, R, W>,
+    ) -> CancelReport<'a, PoolStore<B, N, S, L, D, T, M>> {
         let GrowthReport {
             result,
             attempts,

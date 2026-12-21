@@ -1,4 +1,4 @@
-//! Optional support for an append-only, externally owned segment table.
+//! Optional support for an externally owned segment table.
 
 use crate::{Attempt, Backend, Fault, Rebase, RebaseError};
 
@@ -16,7 +16,10 @@ pub trait SegmentGuard<C> {
 /// Extends a fixed store with cells governed by its *same* concurrency
 /// protocol. Ordinary backends need not implement this trait.
 pub trait SegmentedBackend: Backend {
-    /// Includes all per-cell metadata. Initializing a cell is local work.
+    /// Includes all per-cell metadata. Initialization and destruction are
+    /// local and infallible. No backend may retain pointers to retired cells
+    /// or require another attempt to finish releasing them. A panic during
+    /// destruction is fatal to further management of the affected store.
     type Cell: Send + Sync + 'static;
 
     fn init_cell(value: u32) -> Self::Cell;
@@ -27,9 +30,15 @@ pub trait SegmentedBackend: Backend {
 
     /// The STM part of one start. The trusted owner must already hold the
     /// table borrow and supply only cells belonging to this fixed store.
-    /// Never share a cell between tables, reuse an offset, change its fixed
-    /// prefix, or allow direct access to a live cell. Only the exclusive
-    /// publishing attempt may include a fully initialized provisional segment.
+    /// Never share a cell between tables, alias offsets, change the fixed
+    /// prefix of a segment or allow direct access to a live cell.
+    /// The same offset may name a replacement
+    /// only after all former guards and STM cleanup have ended, the original
+    /// mapping has been withdrawn and released, and the replacement has
+    /// been fully initialized with the saved generation for each node.
+    /// Only the trusted publication attempt can address provisional cells.
+    /// Do not carry raw slots or cell references across attempts. Recheck
+    /// publication, liveness and generation before following a pool reference.
     /// Slots 0..N address the prefix, slot N+i addresses guard offset i.
     /// Use one log and commit for both. On every exit release STM resources
     /// before dropping the guard. Retain the fixed backend's counter rules.

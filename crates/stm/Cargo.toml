@@ -7,6 +7,7 @@ publish.workspace = true
 
 [features]
 free-list = ["stm-macros?/free-list"]
+indexed = ["stm-macros?/indexed"]
 bitmap = ["stm-macros?/bitmap"]
 hierarchical-bitmap = ["stm-macros?/hierarchical-bitmap"]
 worker-free-list = ["stm-macros?/worker-free-list"]

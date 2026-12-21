@@ -224,13 +224,14 @@ fn sweep<P, const N: usize, T>(
     ) -> SegmentedReport<T>,
     encode: impl Fn(T) -> Output,
 ) {
-    sweep_with(d, initial, 0, grow::Context::new(), run, encode);
+    sweep_with::<_, N, _, _, _, 32, 32>(d, initial, 0, 0, grow::Context::new(), run, encode);
 }
 
-fn sweep_with<P, const N: usize, T, C, S: Image<N>>(
+fn sweep_with<P, const N: usize, T, C, S: Image<N>, const R: usize, const W: usize>(
     d: Definition,
     initial: [u32; N],
     published: usize,
+    worker: usize,
     mut cx: C,
     run: impl Fn(&Fixture<'_, P, S>, &mut C, Policy) -> SegmentedReport<T>,
     encode: impl Fn(T) -> Output,
@@ -242,7 +243,8 @@ fn sweep_with<P, const N: usize, T, C, S: Image<N>>(
     };
     let mut maxima = (0, 0, 0);
     let mut compare = |case: &Case<N, ()>| {
-        let (expected, outcome, cells, steps) = model::segmented(program, &d.inputs, case);
+        let (expected, outcome, cells, steps) =
+            model::segmented::<R, W, N>(program, &d.inputs, worker, case);
         let db = Fixture {
             store: S::init(initial, published),
             pool: PhantomData,
@@ -324,6 +326,38 @@ fn sweep_with<P, const N: usize, T, C, S: Image<N>>(
                 assert_eq!(attempts[1], baseline[0]);
             }
         }
+    }
+    // F0=1 followed by a second failed allocation: on the failed first
+    // attempt, present F0=2 and conflict at the next management read.
+    // The fresh attempt must report required=2, never 3.
+    if d.name == "refill"
+        && initial[base + 3] == 1
+        && d.inputs
+            .last()
+            .is_some_and(|i| matches!(i, Input::Bool(false)))
+    {
+        let f = baseline[0]
+            .events
+            .iter()
+            .position(|e| matches!(e,Event::Read(slot,Ok(1)) if *slot==base+3))
+            .unwrap();
+        assert!(matches!(baseline[0].events[f + 1], Event::Read(..)));
+        case.script = Script::from([
+            ((1, f), Action::Read(2)),
+            ((1, f + 1), Action::Conflict(ConflictReason::Read)),
+        ]);
+        case.limit = 2;
+        let attempts = compare(&case);
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[1], baseline[0]);
+        let (_, outcome, _, _) = model::segmented::<R, W, N>(program, &d.inputs, worker, &case);
+        assert_eq!(
+            outcome.result,
+            Err(SegmentedFailure::PoolExhausted {
+                owner: OWNER,
+                required: 2
+            })
+        );
     }
     maxima
 }
@@ -423,7 +457,7 @@ fn retry_reloads_the_pre_attempt_free_count() {
         ((1, 3), Action::Conflict(ConflictReason::Read)),
     ]);
     let d = definition!(pair, 0, Input::Scalar(7));
-    let (_, expected, cells, _) = model::segmented(d.program(), &d.inputs, &case);
+    let (_, expected, cells, _) = model::segmented::<32, 32, _>(d.program(), &d.inputs, 0, &case);
     assert_eq!(
         expected.result,
         Err(SegmentedFailure::PoolExhausted {
@@ -533,8 +567,8 @@ fn seglist_sweep<S: Image<21>>() {
             let bounds = (d.k, effects.read_bound(), effects.write_bound());
             assert_eq!(bounds, (seglist::$name::K, seglist::$name::READ_BOUND, seglist::$name::WRITE_BOUND));
             let (words, published) = $state;
-            let actual = sweep_with::<Shape, _, _, _, S>(
-                d, words, published, seglist::Context::<S::Backend, 13, 10>::new(),
+            let actual = sweep_with::<Shape, _, _, _, S, 13, 10>(
+                d, words, published, 0, seglist::Context::<S::Backend, 13, 10>::new(),
                 |db, cx, p| seglist::$name::bind(db, db.pool() $(, $arg)*).unwrap().run(cx, p),
                 $out,
             );
@@ -579,3 +613,6 @@ fn seglist_sweep<S: Image<21>>() {
     pair[14..16].fill(u32::MAX);
     check!(sum,(pair,2),Output::U32,false=>Input::Bool(false));
 }
+
+#[path = "segmented/policies.rs"]
+mod policies;

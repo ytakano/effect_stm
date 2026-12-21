@@ -36,11 +36,13 @@ pub struct State {
     pub epoch: u32,
     pub reserved: bool,
     pub budget: u64,
-    segment: u64,
+    first_publication: u64,
 }
 impl State {
     pub fn new<B: SegmentedBackend>() -> Self {
-        let segment = (4 * size_of::<B::Cell>()) as u64;
+        // These growth-only histories always have H = K, with L = 1.
+        let first_publication = (4 * size_of::<B::Cell>() + size_of::<u32>()) as u64;
+        let fixed = size_of::<Db<B>>() + 2 * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>());
         Self {
             used: Vec::new(),
             free: vec![0],
@@ -49,8 +51,8 @@ impl State {
             k: 1,
             epoch: 0,
             reserved: false,
-            budget: (size_of::<Db<B>>() + 2 * size_of::<Vec<B::Cell>>()) as u64 + 2 * segment,
-            segment,
+            budget: fixed as u64 + 2 * first_publication,
+            first_publication,
         }
     }
 
@@ -125,8 +127,11 @@ impl State {
         cells[5] = if self.reserved { self.k as u32 + 1 } else { 0 };
         cells[6] = self.epoch;
         for (i, n) in [
-            (7, self.budget - (2 - self.k) as u64 * self.segment),
-            (9, u64::from(self.reserved) * self.segment),
+            (
+                7,
+                self.budget - (2 - self.k) as u64 * self.first_publication,
+            ),
+            (9, u64::from(self.reserved) * self.first_publication),
             (11, self.budget),
         ] {
             cells[i] = n as u32;

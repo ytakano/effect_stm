@@ -4,6 +4,64 @@ use crate::{Input, Scalar, Store};
 use stm_ir::{Expression, Instruction, Level, PoolOperation, PoolPolicy, PoolStep::*, Value};
 use stm_spi::Fault;
 
+// The address model is deliberately independent of the target and IR layout
+// helpers. Every segment has room for the maximum number of words whose
+// first represented node belongs to it, even when some bands remain empty.
+#[derive(Clone, Copy)]
+pub(super) struct Segments {
+    length: u128,
+    pub header: u128,
+    pub padding: u128,
+}
+
+impl Segments {
+    pub fn new(length: u32, limit: u32, policy: PoolPolicy) -> Self {
+        use PoolPolicy::*;
+        let length = u128::from(length);
+        let extra = match policy {
+            WorkerFreeList(lists) => u128::from(lists - 1),
+            _ => 0,
+        };
+        let padding = match policy {
+            Indexed => length,
+            Bitmap => length.div_ceil(32),
+            HierarchicalBitmap => {
+                let mut width = 32;
+                let mut total = length.div_ceil(width);
+                while width < u128::from(limit) {
+                    width *= 32;
+                    total += length.div_ceil(width);
+                }
+                total
+            }
+            FreeList | WorkerFreeList(_) => 0,
+        };
+        Self {
+            length,
+            header: 13 + extra,
+            padding,
+        }
+    }
+
+    // Locate word q by its first node. The residue counts nodes between
+    // the segment start and that node. Each whole span contributes one
+    // earlier word in that band.
+    fn band(self, stride: u128, depth: u32, q: u32) -> u128 {
+        let mut prior = 0;
+        let mut span = 32;
+        for _ in 0..depth {
+            prior += self.length.div_ceil(span);
+            span *= 32;
+        }
+        let start = u128::from(q) * span;
+        self.tail(stride, start / self.length) + prior + start % self.length / span
+    }
+
+    fn tail(self, stride: u128, segment: u128) -> u128 {
+        (segment + 1) * self.length * stride + segment * self.padding
+    }
+}
+
 pub(super) struct Frame<'a> {
     pub initial_free: &'a mut Option<u32>,
     pub shortage: &'a mut Option<u32>,
@@ -40,7 +98,8 @@ impl Frame<'_> {
         };
         let mut accessible = self.len;
         let mut free = 0;
-        let first = self.base as u128 + if dynamic.is_some() { 13 } else { 2 };
+        let segments = dynamic.map(|l| Segments::new(l, self.len, self.policy));
+        let first = self.base as u128 + segments.map_or(2, |s| s.header);
         let management = if dynamic.is_some() {
             self.base as u128 + 2
         } else {
@@ -49,7 +108,23 @@ impl Frame<'_> {
         let at = |n: u128| usize::try_from(n).map_err(|_| Fault::OutOfBounds);
         let field = |id: u32, offset: u32| {
             let index = id.checked_sub(1).ok_or(Fault::InvalidRef)?;
-            at(first + stride * u128::from(index) + u128::from(offset))
+            let preceding = segments.map_or(0, |s| u128::from(index) / s.length * s.padding);
+            at(first + preceding + stride * u128::from(index) + u128::from(offset))
+        };
+        let word_slot = |level: Option<Level>, index: u32| match segments {
+            Some(s) => at(first + s.band(stride, level.map_or(0, |l| l.depth), index)),
+            None => at(management + u128::from(level.map_or(0, |l| l.offset)) + u128::from(index)),
+        };
+        let allocating = matches!(op, Instruction::Let(_, Expression::Alloc(_)));
+        let index_slot = |free: u32| {
+            let s = segments.unwrap();
+            let pos = u128::from(free - u32::from(allocating));
+            at(first + s.tail(stride, pos / s.length) + pos % s.length)
+        };
+        let unavailable = if segments.is_some() {
+            Fault::InvalidRef
+        } else {
+            Fault::WouldBlock
         };
         let radix = (self.len + 1).next_power_of_two();
         let lists = match self.policy {
@@ -64,15 +139,21 @@ impl Frame<'_> {
                 distance - (lists - start)
             }
         };
+        let head_slot = |index: u32| {
+            if segments.is_some() && index != 0 {
+                at(self.base as u128 + 12 + u128::from(index))
+            } else {
+                at(management + u128::from(index))
+            }
+        };
         let list_slot = |node: u32| {
             let index = node.checked_sub(1).ok_or(Fault::InvalidRef)?;
-            at(management + u128::from(index % lists))
+            head_slot(index % lists)
         };
         let valid_link = |node: u32, link: u32| {
             link == 0
                 || (link <= self.len && link != node && link.abs_diff(node).is_multiple_of(lists))
         };
-        let allocating = matches!(op, Instruction::Let(_, Expression::Alloc(_)));
         let mut selected = None;
         // The 31-bit maximum node count needs at most seven 5-bit levels.
         let mut words = [0u32; 7];
@@ -108,23 +189,23 @@ impl Frame<'_> {
                     unreachable!("typed accesses follow the declaration in evaluate")
                 }
                 ListRead(distance) => {
-                    head = store.read(at(management + u128::from(search(distance)))?)?;
+                    head = store.read(head_slot(search(distance))?)?;
                 }
                 ListCheck(distance) => {
                     if head != 0 {
-                        if head > self.len || (head - 1) % lists != search(distance) {
+                        if head > accessible || (head - 1) % lists != search(distance) {
                             return Err(Fault::InvalidRef);
                         }
                         while matches!(steps.peek(), Some(ListRead(_) | ListCheck(_))) {
                             steps.next();
                         }
                     } else if distance + 1 == lists {
-                        return Err(Fault::WouldBlock);
+                        return Err(unavailable);
                     }
                 }
-                ScanRead(index) => words[0] = store.read(at(management + u128::from(index))?)?,
+                ScanRead(index) => words[0] = store.read(word_slot(None, index)?)?,
                 ScanCheck(index) => {
-                    let left = self.len - index * 32;
+                    let left = accessible - index * 32;
                     if words[0].leading_zeros() + left.min(32) < 32 {
                         return Err(Fault::InvalidRef);
                     }
@@ -134,7 +215,7 @@ impl Frame<'_> {
                             steps.next();
                         }
                     } else if left <= 32 {
-                        return Err(Fault::WouldBlock);
+                        return Err(unavailable);
                     }
                 }
                 ReadWord(level) => {
@@ -143,9 +224,7 @@ impl Frame<'_> {
                     } else {
                         ordinal(level, head, code) / 32
                     };
-                    words[level.depth as usize] = store.read(at(management
-                        + u128::from(level.offset)
-                        + u128::from(index))?)?;
+                    words[level.depth as usize] = store.read(word_slot(Some(level), index)?)?;
                 }
                 CheckWord(level) => {
                     let word = words[level.depth as usize];
@@ -155,13 +234,13 @@ impl Frame<'_> {
                         ordinal(level, head, code) / 32
                     };
                     let width = u64::from(index) * 32 + u64::from(u32::BITS - word.leading_zeros());
-                    if width > u64::from(level.bits) {
+                    if width > u64::from(accessible.div_ceil(32u32.pow(level.depth))) {
                         return Err(Fault::InvalidRef);
                     }
                     if allocating {
                         if word == 0 {
                             return Err(if level.bits <= 32 {
-                                Fault::WouldBlock
+                                unavailable
                             } else {
                                 Fault::InvalidRef
                             });
@@ -184,8 +263,7 @@ impl Frame<'_> {
                 UpdateWord(level) => {
                     let word = words[level.depth as usize];
                     let position = ordinal(level, head, code);
-                    let slot =
-                        at(management + u128::from(level.offset) + u128::from(position / 32))?;
+                    let slot = word_slot(Some(level), position / 32)?;
                     // CheckWord and PickBit establish the bit's previous value.
                     store.write(slot, word ^ (1u32 << (position % 32)))?;
                 }
@@ -214,9 +292,18 @@ impl Frame<'_> {
                         *self.initial_free = Some(free);
                     }
                 }
-                CheckFreeCount => {
+                ReadIndex => head = store.read(index_slot(free)?)?,
+                CheckIndex => {
+                    if head > accessible || (head != 0) != allocating {
+                        return Err(Fault::InvalidRef);
+                    }
+                }
+                WriteIndex => {
+                    store.write(index_slot(free)?, if allocating { 0 } else { code % radix })?
+                }
+                CheckFreeCount | CheckCount => {
                     if free > accessible
-                        || (free == 0) != (head == 0)
+                        || (step == CheckFreeCount && (free == 0) != (head == 0))
                         || (!allocating && free == accessible)
                     {
                         return Err(Fault::InvalidRef);
@@ -264,7 +351,11 @@ impl Frame<'_> {
                 CheckNext => {
                     if next > accessible
                         || !valid_link(head, next)
-                        || (dynamic.is_some() && (next == 0) != (free == 1))
+                        || (dynamic.is_some() && free == 1 && next != 0)
+                        || (dynamic.is_some()
+                            && self.policy == PoolPolicy::FreeList
+                            && free > 1
+                            && next == 0)
                     {
                         return Err(Fault::InvalidRef);
                     }
@@ -298,7 +389,10 @@ impl Frame<'_> {
                 }
                 MarkFree => store.write(field(code % radix, 0)?, status - 1)?,
                 CheckHead => {
-                    if head > accessible || !valid_link(code % radix, head) {
+                    if head > accessible
+                        || !valid_link(code % radix, head)
+                        || (dynamic.is_some() && free == 0 && head != 0)
+                    {
                         return Err(Fault::InvalidRef);
                     }
                 }

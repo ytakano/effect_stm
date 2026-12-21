@@ -5,7 +5,7 @@ use stm_spi::{RebaseError, SegmentedRebase};
 
 enum Phase<C> {
     Reserved,
-    Prepared(Vec<C>, CancelCause),
+    Prepared(Vec<C>, Option<Vec<u32>>, CancelCause),
     Cancel(CancelCause),
 }
 
@@ -25,8 +25,15 @@ pub enum Resumed<'a, O: PoolOwner> {
     Cancel(Cancellation<'a, O>),
 }
 
-impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: u32, T>
-    Reservation<'_, PoolStore<B, N, S, L, D, T>>
+impl<
+    B: SegmentedRebase,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    const D: u32,
+    T,
+    M: SegmentedPolicy,
+> Reservation<'_, PoolStore<B, N, S, L, D, T, M>>
 {
     /// Park an uninitialized reservation. Failure returns the original right.
     pub fn park(self) -> Result<(), Self> {
@@ -34,19 +41,33 @@ impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: 
     }
 }
 
-impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: u32, T>
-    Prepared<'_, PoolStore<B, N, S, L, D, T>>
+impl<
+    B: SegmentedRebase,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    const D: u32,
+    T,
+    M: SegmentedPolicy,
+> Prepared<'_, PoolStore<B, N, S, L, D, T, M>>
 {
     /// Keep the original allocation for publication after maintenance.
     pub fn park(self) -> Result<(), Self> {
         self.reserved.db.park(self.reserved.key, self, |right| {
-            Phase::Prepared(right.cells, right.cause)
+            Phase::Prepared(right.cells, right.fresh, right.cause)
         })
     }
 }
 
-impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: u32, T>
-    Cancellation<'_, PoolStore<B, N, S, L, D, T>>
+impl<
+    B: SegmentedRebase,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    const D: u32,
+    T,
+    M: SegmentedPolicy,
+> Cancellation<'_, PoolStore<B, N, S, L, D, T, M>>
 {
     /// Keep only the original cause and the right to cancel.
     pub fn park(self) -> Result<(), Self> {
@@ -56,8 +77,15 @@ impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: 
     }
 }
 
-impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: u32, T>
-    PoolStore<B, N, S, L, D, T>
+impl<
+    B: SegmentedRebase,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    const D: u32,
+    T,
+    M: SegmentedPolicy,
+> PoolStore<B, N, S, L, D, T, M>
 {
     // Ordinary attempts never consult this lock. Only the unique holder
     // parks, and the exclusive owner retrieves the right using get_mut.
@@ -87,8 +115,15 @@ enum Action {
     Resume,
 }
 
-impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: u32, T: NodeCells>
-    PoolStore<B, N, S, L, D, T>
+impl<
+    B: SegmentedRebase,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    const D: u32,
+    T: NodeCells,
+    M: SegmentedPolicy,
+> PoolStore<B, N, S, L, D, T, M>
 {
     /// Stop admission and join all users, including readers and management
     /// workers. Park the outstanding growth right, if any, before borrowing
@@ -111,7 +146,8 @@ impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: 
             };
             match p.phase {
                 Phase::Reserved => Resumed::Reserved(reserved),
-                Phase::Prepared(cells, cause) => Resumed::Prepared(Prepared {
+                Phase::Prepared(cells, fresh, cause) => Resumed::Prepared(Prepared {
+                    fresh,
                     reserved,
                     cells,
                     cause,
@@ -132,7 +168,9 @@ impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: 
         })?;
         let pending = self.pending.get_mut().map_err(|_| Poisoned)?;
         // The type's products and offsets were checked by try_new.
-        let width = L as usize * (1 + T::CELLS + D as usize);
+        let layout = Self::layout().ok_or(Mismatch)?;
+        let width = layout.segment_words();
+        let base = N - layout.header_words();
         let k = table.segments.len();
         if table.owner != store.id
             || table.width != width
@@ -145,23 +183,51 @@ impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: 
 
         let mut header = [0; WORDS];
         for (i, word) in header.iter_mut().enumerate() {
-            *word = B::fixed_word(&mut store.fixed, N - WORDS + i).ok_or(Mismatch)?;
+            *word = B::fixed_word(&mut store.fixed, base + i).ok_or(Mismatch)?;
         }
         let bytes = |i: usize| u64::from(header[i]) | (u64::from(header[i + 1]) << 32);
         let nodes = k as u32 * L;
         let bits = (S as u32 * L).ilog2() + 1;
         let valid =
             |r: u32| r == 0 || (r >> bits != 0 && (1..=nodes).contains(&(r & ((1 << bits) - 1))));
-        let segment = (width * size_of::<B::Cell>()) as u64;
-        let base = (size_of::<Self>() + S * size_of::<Vec<B::Cell>>()) as u64;
-        let used = (k as u64)
-            .checked_mul(segment)
-            .and_then(|n| n.checked_add(base))
-            .ok_or(Mismatch)?;
+        let high = *self.high_water.get_mut();
+        let history = self.history.get_mut().map_err(|_| Poisoned)?;
+        if *self.retiring.get_mut()
+            || history.len() != high
+            || history.capacity() < S
+            || history.iter().any(|v| v.len() != L as usize)
+        {
+            return Err(Mismatch);
+        }
+        let cost = Self::charges(width, high, k).ok_or(Mismatch)?;
+        let used = cost.used;
+        match M::POLICY {
+            Kind::FreeList | Kind::WorkerFreeList(_) => {
+                let lists = layout.header_words() - WORDS + 1;
+                let mut nonempty = 0;
+                for list in 0..lists as u32 {
+                    let head = if list == 0 {
+                        header[HEAD]
+                    } else {
+                        let slot = layout.head(base, list).ok_or(Mismatch)?;
+                        B::fixed_word(&mut store.fixed, slot).ok_or(Mismatch)?
+                    };
+                    if head != 0 {
+                        if head > nodes || (head - 1) % lists as u32 != list {
+                            return Err(Mismatch);
+                        }
+                        nonempty += 1;
+                    }
+                }
+                if (nonempty == 0) != (header[FREE] == 0) || nonempty > header[FREE] {
+                    return Err(Mismatch);
+                }
+            }
+            _ if header[HEAD] != 0 => return Err(Mismatch),
+            _ => {}
+        }
         if header[PUBLISHED] as usize != k
             || header[FREE] > nodes
-            || header[HEAD] > nodes
-            || (header[FREE] == 0) != (header[HEAD] == 0)
             || !valid(header[ROOT])
             || !valid(header[TAIL])
             || bytes(BUDGET) != self.budget
@@ -179,12 +245,21 @@ impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: 
                 || header[RESERVED] != k as u32 + 1
                 || p.key.epoch == 0
                 || header[EPOCH] != p.key.epoch
-                || bytes(RESERVED_BYTES) != segment
+                || bytes(RESERVED_BYTES) != cost.reservation
             {
                 return Err(Mismatch);
             }
-            if let Phase::Prepared(cells, cause) = &p.phase {
-                if cells.len() != width || *cause == CancelCause::Allocation {
+            if let Phase::Prepared(cells, fresh, cause) = &p.phase {
+                if cells.len() != width
+                    || matches!(
+                        cause,
+                        CancelCause::Allocation | CancelCause::Initialization(_)
+                    )
+                    || fresh.is_some() != (high == k)
+                    || fresh.as_ref().is_some_and(|slot| {
+                        slot.len() != L as usize || slot.iter().any(|&g| g != 0)
+                    })
+                {
                     return Err(Mismatch);
                 }
                 if matches!(action, Action::Rebase) {
@@ -198,6 +273,9 @@ impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, const D: 
         if matches!(action, Action::Resume) {
             if pending.as_ref().is_some_and(|p| !p.maintained) {
                 return Err(NotRebased);
+            }
+            if table.segments.iter().any(|v| v.len() != width) {
+                return Err(Mismatch);
             }
             return Ok(pending.take());
         }

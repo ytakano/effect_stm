@@ -1,10 +1,15 @@
-//! Typed bindings and outcomes for the single append-only pool of a store.
+//! Typed bindings and outcomes for a store's single segmented pool.
+//! The host owner explicitly adds and trims segments outside DSL transactions.
 
 use crate::{AttemptState, Error, Fault, Report};
 use core::{marker::PhantomData, ops::ControlFlow, ptr};
 use stm_spi::SegmentedStore;
 
-/// The last words of the fixed prefix. All byte quantities use low word first.
+mod layout;
+pub use layout::{Indexed, Layout, Policy, PoolShape, SegmentedPolicy};
+
+/// The common header at the end of the fixed prefix, before extra heads.
+/// All byte quantities use the low word first.
 pub mod header {
     pub const ROOT: usize = 0;
     pub const TAIL: usize = 1;
@@ -53,6 +58,24 @@ impl<O, K> Handle<'_, O, K> {
     }
 }
 
+impl<O: PoolOwner<Pool = K>, K: PoolShape> Handle<'_, O, K> {
+    #[doc(hidden)]
+    pub fn bind_worker(self, owner: &O) -> Result<(usize, usize), Error> {
+        // Reject another owner before consulting its layout.
+        let slot = self.bind(owner)?;
+        let base = owner.header_base();
+        let lists = usize::try_from(K::LISTS).map_err(|_| Error::OutOfBounds)?;
+        let worker = slot
+            .checked_sub(base)
+            .filter(|&i| i < lists)
+            .ok_or(Error::OutOfBounds)?;
+        base.checked_add(header::WORDS - 1)
+            .and_then(|n| n.checked_add(lists))
+            .ok_or(Error::OutOfBounds)?;
+        Ok((base, worker))
+    }
+}
+
 /// Trusted owner SPI. The fixed prefix ends with exactly one header,
 /// followed by the nodes of its pool. The full capacity must fit usize.
 /// The owner must have a unique, stable address during each borrow and
@@ -69,6 +92,27 @@ pub trait PoolOwner: SegmentedStore + Sized {
         Handle {
             owner: self,
             slot: self.header_base(),
+            marker: PhantomData,
+        }
+    }
+
+    /// Encode the preferred list in the existing slot word. The full
+    /// header has at least as many slots as lists, even for J = 1.
+    fn pool_for_worker(&self, worker: usize) -> Handle<'_, Self, Self::Pool>
+    where
+        Self::Pool: PoolShape,
+    {
+        let base = self.header_base();
+        // usize::MAX is outside any valid header. Invalid shapes and
+        // overflowing external bases are rejected when binding the handle.
+        let slot = usize::try_from(Self::Pool::LISTS)
+            .ok()
+            .and_then(|j| worker.checked_rem(j))
+            .and_then(|r| base.checked_add(r))
+            .unwrap_or(usize::MAX);
+        Handle {
+            owner: self,
+            slot,
             marker: PhantomData,
         }
     }
@@ -117,7 +161,7 @@ fn region<O: PoolOwner, K>(owner: &O, slot: usize, len: usize) -> Result<Handle<
 pub enum SegmentedError {
     Stm(Error),
     Poisoned,
-    /// Only the verified empty free-list path produces this outcome.
+    /// Only the verified empty pool path produces this outcome.
     PoolExhausted {
         owner: usize,
         required: u32,

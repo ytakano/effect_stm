@@ -47,8 +47,8 @@ pub struct Handle<'a> {
 struct Table<C> {
     owner: usize,
     width: usize,
-    // Reserve space for all descriptors once. No segment is resized,
-    // removed after publication, or allocated while holding this lock.
+    // Reserve all descriptors once. Only the exclusive pool owner can
+    // detach a trailing segment, and it releases the buffer outside the lock.
     segments: Vec<Vec<C>>,
 }
 
