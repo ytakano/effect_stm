@@ -1,4 +1,5 @@
-//! Typed bindings and outcomes for the single append-only pool of a store.
+//! Typed bindings and outcomes for a store's single segmented pool.
+//! The host owner explicitly adds and trims segments outside DSL transactions.
 
 use crate::{AttemptState, Error, Fault, Report};
 use core::{marker::PhantomData, ops::ControlFlow, ptr};

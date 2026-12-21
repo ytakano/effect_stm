@@ -2,6 +2,10 @@
 #![forbid(unsafe_code)]
 #[path = "segmented_matrix/model.rs"]
 mod model;
+#[path = "segmented_matrix/trim.rs"]
+mod trim;
+#[path = "segmented_matrix/trim_words.rs"]
+mod trim_words;
 include!("segmented_matrix/program.rs");
 
 use model::*;
@@ -16,6 +20,11 @@ use stm_spi::{
 type Db<B, M> = PoolStore<B, FIXED, 3, 2, 2, Pair, M>;
 type Context<B> = stack::Context<B, 32, 32>;
 
+enum Auxiliary {
+    Remember(bool),
+    Probe(u32),
+}
+
 trait Driver: SegmentedPolicy + Sized {
     const SCHEME: Scheme;
     fn call<B: SegmentedBackend, const R: usize, const W: usize>(
@@ -25,12 +34,32 @@ trait Driver: SegmentedPolicy + Sized {
         op: Op,
         policy: Policy,
     ) -> SegmentedReport<u32>;
+    fn auxiliary<B: SegmentedBackend>(
+        db: &Db<B, Self>,
+        cx: &mut Context<B>,
+        op: Auxiliary,
+    ) -> SegmentedReport<u32>;
 }
 
 macro_rules! driver {
     ($m:ty,$scheme:ident) => {
         impl Driver for $m {
             const SCHEME: Scheme = Scheme::$scheme;
+            fn auxiliary<B: SegmentedBackend>(
+                db: &Db<B, Self>,
+                cx: &mut Context<B>,
+                op: Auxiliary,
+            ) -> SegmentedReport<u32> {
+                let p = db.pool_for_worker(usize::MAX);
+                match op {
+                    Auxiliary::Remember(cancel) => stack::remember::bind(db, p, cancel)
+                        .unwrap()
+                        .run(cx, policy()),
+                    Auxiliary::Probe(mode) => {
+                        stack::probe::bind(db, p, mode).unwrap().run(cx, policy())
+                    }
+                }
+            }
             fn call<B: SegmentedBackend, const R: usize, const W: usize>(
                 db: &Db<B, Self>,
                 cx: &mut stack::Context<B, R, W>,
@@ -99,6 +128,11 @@ fn check<B: SegmentedBackend, M: Driver>(db: &Db<B, M>, state: &State) {
     let seen = snapshot(db, state.len());
     assert_eq!(seen, state.image(), "{} {:?}", B::ID, M::SCHEME);
     state.check_chain(&seen);
+    let info = db.storage_info().unwrap();
+    assert_eq!(
+        (info.published, info.high_water, info.retiring_bytes),
+        (state.k, state.high_water, 0)
+    );
 }
 
 fn request<B: SegmentedBackend, M: Driver>(
@@ -183,7 +217,19 @@ fn grow<B: SegmentedBackend, M: Driver>(
 
 fn fixture<B: SegmentedBackend, M: Driver>(k: usize) -> (Db<B, M>, State) {
     let segment = (M::SCHEME.width() * size_of::<B::Cell>()) as u64;
-    let budget = (size_of::<Db<B, M>>() + 3 * size_of::<Vec<B::Cell>>()) as u64 + 3 * segment;
+    let fixed = size_of::<Db<B, M>>() + 3 * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>());
+    let budget = fixed as u64 + 3 * (segment + HISTORY);
+    for h in 0..=3 {
+        for p in 0..=h {
+            let used = fixed as u64 + h as u64 * HISTORY + p as u64 * segment;
+            assert_eq!(Db::<B, M>::budget_for_state(h, p, false), Some(used));
+            let total = used + segment + u64::from(h == p) * HISTORY;
+            assert_eq!(
+                Db::<B, M>::budget_for_state(h, p, true),
+                (p < 3).then_some(total)
+            );
+        }
+    }
     let state = State::new(M::SCHEME, k, budget, segment);
     let db = Db::<B, M>::try_new([0; FIXED], k, budget).unwrap();
     assert_eq!(db.header_base(), M::SCHEME.base());

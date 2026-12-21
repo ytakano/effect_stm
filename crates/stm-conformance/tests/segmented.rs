@@ -305,7 +305,8 @@ fn budget_includes_the_table_and_only_initialized_segments() {
         const D: usize = 1;
         for k in [0, 1, S] {
             let bytes = (size_of::<Db<B>>()
-                + S * size_of::<Vec<B::Cell>>()
+                + S * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>())
+                + k * L * size_of::<u32>()
                 + k * L * (1 + C + D) * size_of::<B::Cell>()) as u64;
             let db = Db::<B>::try_new([0; 13], k, bytes).unwrap();
             let cells = snapshot(&db, 13 + k * L * (1 + C + D));
@@ -577,9 +578,10 @@ fn seglist_sizes_and_exact_budget() {
     }
     fn check<B: SegmentedBackend>() {
         type List<B> = PoolStore<B, 13, 2, 1, 1, Record>;
-        let base = size_of::<List<B>>() + 2 * size_of::<Vec<B::Cell>>();
+        let base = size_of::<List<B>>() + 2 * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>());
         let segment = 4 * size_of::<B::Cell>();
-        let total = (base + 2 * segment) as u64;
+        let history = size_of::<u32>();
+        let total = (base + 2 * (segment + history)) as u64;
         let db = List::<B>::try_new([0; 13], 2, total).unwrap();
         let (header, words) = db.into_values().unwrap();
         assert_eq!(words.count(), 8);
@@ -589,7 +591,7 @@ fn seglist_sizes_and_exact_budget() {
             Some(InitError::Budget)
         );
         println!(
-            "{} cell={:?} owner={:?} H(2)={base} segment={segment} total={total} scratch={:?} management_scratch={:?} manager={:?}",
+            "{} cell={:?} owner={:?} H(2)={base} segment={segment} total={total} scratch={:?} management_scratch={:?} manager={:?} history={history}",
             B::ID,
             layout::<B::Cell>(),
             layout::<List<B>>(),

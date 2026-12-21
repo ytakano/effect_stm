@@ -10,10 +10,12 @@ pub(super) type Db<B> = PoolStore<B, 13, 2, 2, 1>;
 
 #[derive(Default)]
 pub(super) struct Probe {
-    event: usize,
+    pub(super) event: usize,
     pub(super) inject: Option<(usize, Fault, usize)>,
     pub(super) allocations: usize,
     pub(super) deny_allocation: bool,
+    pub(super) deny_history: bool,
+    pub(super) histories: usize,
     pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
@@ -46,6 +48,14 @@ impl Probe {
             resume.recv_timeout(LIMIT).unwrap();
         }
         self.event()
+    }
+    pub(super) fn history_size(&mut self, len: usize) -> usize {
+        self.histories += 1;
+        if std::mem::take(&mut self.deny_history) {
+            usize::MAX
+        } else {
+            len
+        }
     }
     pub(super) fn allocation_size(&mut self, width: usize) -> usize {
         self.allocations += 1;
@@ -104,7 +114,10 @@ fn amount(state: &[u32], i: usize) -> u64 {
 }
 
 pub(super) fn budget<B: SegmentedBackend>() -> u64 {
-    (size_of::<Db<B>>() + 2 * size_of::<Vec<B::Cell>>() + 12 * size_of::<B::Cell>()) as u64
+    (size_of::<Db<B>>()
+        + 2 * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>())
+        + 12 * size_of::<B::Cell>()
+        + 4 * size_of::<u32>()) as u64
 }
 
 pub(super) fn published<B: SegmentedBackend>(db: &Db<B>, address: *const B::Cell) {
@@ -171,7 +184,7 @@ fn race<B: SegmentedBackend>(blocked: Option<ConflictReason>) {
     assert_eq!(reserved[RESERVED], 2);
     assert_eq!(
         amount(&reserved, RESERVED_BYTES),
-        6 * size_of::<B::Cell>() as u64
+        6 * size_of::<B::Cell>() as u64 + 8
     );
     let success = failure.prepared.publish(&mut first);
     assert_eq!((success.attempts, success.conflicts), (1, 0));
@@ -377,7 +390,7 @@ fn recovery<B: SegmentedBackend>() {
     ] {
         // Only internal tests can present an old or foreign key.
         for action in [Operation::Cancel(key), Operation::Publish(key)] {
-            let outcome = db.execute(action, &mut cx, Some(&mut prepared.cells));
+            let outcome = db.execute(action, &mut cx, Some(&mut prepared));
             assert_eq!(outcome.result.unwrap_err(), Mismatch);
             assert_eq!((outcome.attempts, outcome.conflicts), (1, 0));
             assert_eq!(values(&db), pending);
@@ -574,7 +587,7 @@ fn stop_after_poison_or_stranded_ownership() {
     assert_eq!(fixed[RESERVED], 2);
     assert_eq!(
         amount(&fixed, RESERVED_BYTES),
-        6 * size_of::<<Tl2 as SegmentedBackend>::Cell>() as u64
+        6 * size_of::<<Tl2 as SegmentedBackend>::Cell>() as u64 + 8
     );
     assert_eq!(cells.count(), 6);
 }

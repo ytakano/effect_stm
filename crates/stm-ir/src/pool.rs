@@ -149,7 +149,7 @@ pub enum NodeStep {
     CheckFreeCount,
     /// Other segmented policies validate F before any candidate search.
     CheckCount,
-    /// Read A[F-1] for a pop, or A[F] for a push.
+    /// Read `A[F-1]` for a pop, or `A[F]` for a push.
     ReadIndex,
     CheckIndex,
     WriteIndex,

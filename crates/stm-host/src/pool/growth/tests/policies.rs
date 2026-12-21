@@ -65,7 +65,8 @@ fn reject_unrepresentable_shapes_and_costs_before_allocation() {
         assert_eq!(need.writes, 9 + 2 * (words + 7));
         assert_eq!(
             Deep::budget_for(1).unwrap() - Deep::budget_for(0).unwrap(),
-            ((1073741825 * 3 + words) * size_of::<<Tl2 as SegmentedBackend>::Cell>()) as u64
+            ((1073741825 * 3 + words) * size_of::<<Tl2 as SegmentedBackend>::Cell>()
+                + 1073741825 * size_of::<u32>()) as u64
         );
     }
 }
@@ -245,6 +246,13 @@ fn publish_faults<B: SegmentedBackend, M: SegmentedPolicy>(
         .prepare(&mut cx)
         .unwrap();
     let staged = inspect(&p.cells);
+    let history = p.fresh.as_ref().unwrap().as_ptr();
+    let check_history = |fresh: &Option<Vec<u32>>| {
+        assert_eq!(fresh.as_ref().unwrap().as_ptr(), history);
+        assert_eq!(fresh.as_deref(), Some([0; 17].as_slice()));
+        assert_eq!(db.storage_info().unwrap().high_water, 1);
+    };
+    check_history(&p.fresh);
     assert_eq!(
         staged.iter().map(|cell| cell.0).collect::<Vec<_>>(),
         expected_words
@@ -271,6 +279,7 @@ fn publish_faults<B: SegmentedBackend, M: SegmentedPolicy>(
                 (expected, count as u32, if count == 1 { 0 } else { 2 })
             );
             p = e.prepared;
+            check_history(&p.fresh);
             assert_eq!((p.cells.as_ptr(), p.reserved.key), (ptr, key));
             assert_eq!(inspect(&p.cells), staged);
             assert_eq!(snapshot(&db), saved);
@@ -280,28 +289,22 @@ fn publish_faults<B: SegmentedBackend, M: SegmentedPolicy>(
     // preflight. One less instruction must abort before the commit.
     let mut state = policy(units - 1).start();
     assert!(matches!(
-        db.once(
-            Operation::Publish(key),
-            &mut cx,
-            &mut state,
-            Some(&mut p.cells)
-        ),
+        db.once(Operation::Publish(key), &mut cx, &mut state, Some(&mut p)),
         Err(Failure::Stm(Fault::Budget))
     ));
     assert_eq!(snapshot(&db), saved);
     assert_eq!((p.cells.as_ptr(), p.reserved.key), (ptr, key));
     assert_eq!(inspect(&p.cells), staged);
+    check_history(&p.fresh);
     let mut state = policy(units).start();
     assert!(
-        db.once(
-            Operation::Publish(key),
-            &mut cx,
-            &mut state,
-            Some(&mut p.cells)
-        )
-        .is_ok()
+        db.once(Operation::Publish(key), &mut cx, &mut state, Some(&mut p))
+            .is_ok()
     );
     assert!(p.cells.is_empty());
+    assert!(p.fresh.is_none());
+    assert_eq!(db.history.try_lock().unwrap()[1].as_ptr(), history);
+    assert_eq!(db.storage_info().unwrap().high_water, 2);
     assert_eq!(cx.probe.event, events);
     assert_eq!(cx.probe.allocations, 1);
     assert_eq!(db.store.table.try_read().unwrap().segments[1].as_ptr(), ptr);
@@ -532,8 +535,29 @@ fn diagnostics_and_staged_metadata_survive_maintenance() {
         assert_eq!(db.store.table.try_read().unwrap().segments[1].as_ptr(), ptr);
         assert!(db.resume_growth().unwrap().is_none());
         assert_eq!(cx.probe.allocations, 1);
+        let need = Sample::<B, M>::trim_bounds(2).unwrap();
+        let mut trim =
+            Sample::<B, M>::trim_manager::<83, 38>(policy(need.instructions), 2).unwrap();
+        let guard = db.store.table.try_read().unwrap();
+        let blocked = db.try_trim(&mut trim, Spare::None);
+        assert_eq!((blocked.attempts, blocked.conflicts), (2, 2));
+        assert_eq!(trim.take_counters().unwrap().cas_attempts, Some(0));
+        drop(guard);
+        assert!(matches!(
+            db.try_trim(&mut trim, Spare::KeepOne).result,
+            Ok(TrimOutcome::Removed { id: 1, .. })
+        ));
+        assert!(trim.take_counters().unwrap().cas_attempts.unwrap() > 0);
+        db.rebase().unwrap();
+        assert_eq!(trim.take_counters().unwrap().cas_attempts, Some(0));
+        assert!(matches!(
+            db.try_trim(&mut trim, Spare::None).result,
+            Ok(TrimOutcome::Removed { id: 0, .. })
+        ));
+        assert!(trim.take_counters().unwrap().cas_attempts.unwrap() > 0);
     }
     fn all<B: SegmentFixture>() {
+        verify::<B, FreeList>();
         verify::<B, WorkerFreeList<3>>();
         verify::<B, Indexed>();
         verify::<B, Bitmap>();

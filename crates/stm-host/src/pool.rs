@@ -4,6 +4,10 @@ mod growth;
 pub use growth::*;
 
 use crate::{InitError, Store};
+use std::sync::{
+    Mutex, TryLockError,
+    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+};
 use stm::{
     FreeList, PoolOwner, SegmentedPool,
     segmented::{Layout, NodeCells, Policy as Kind, SegmentedPolicy, header::*},
@@ -21,8 +25,42 @@ pub struct PoolStore<
 > {
     store: Store<B, N, S>,
     budget: u64,
-    pending: std::sync::Mutex<Option<growth::Pending<B::Cell>>>,
+    history: Mutex<Vec<Vec<u32>>>,
+    high_water: AtomicUsize,
+    retiring: AtomicBool,
+    pending: Mutex<Option<growth::Pending<B::Cell>>>,
     node: std::marker::PhantomData<(T, M)>,
+}
+
+/// Snapshot taken under the table borrow. This does not read the STM header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolStorage {
+    pub published: usize,
+    pub high_water: usize,
+    pub retiring_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Charges {
+    used: u64,
+    segment: u64,
+    reservation: u64,
+}
+
+fn lock_error<T>(err: TryLockError<T>) -> GrowthError {
+    match err {
+        TryLockError::Poisoned(_) => GrowthError::Poisoned,
+        TryLockError::WouldBlock => GrowthError::InProgress,
+    }
+}
+
+fn zeroes(len: usize) -> Result<Vec<u32>, GrowthError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| GrowthError::Allocation)?;
+    values.resize(len, 0);
+    Ok(values)
 }
 
 fn set_bytes(header: &mut [u32], slot: usize, bytes: u64) {
@@ -48,6 +86,62 @@ impl<
     M: SegmentedPolicy,
 > PoolStore<B, N, S, L, D, T, M>
 {
+    // Layout::array bounds each individual allocation. Use u128 for
+    // the aggregate, including a possible first publication at high water.
+    const fn charges(width: usize, high: usize, k: usize) -> Option<Charges> {
+        if k > high || high > S {
+            return None;
+        }
+        let base = size_of::<Self>() as u128
+            + S as u128 * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>()) as u128;
+        let segment = width as u128 * size_of::<B::Cell>() as u128;
+        let history = L as u128 * size_of::<u32>() as u128;
+        let used = base + high as u128 * history + k as u128 * segment;
+        let reservation = segment + if k == high { history } else { 0 };
+        if used > u64::MAX as u128 || reservation > u64::MAX as u128 {
+            return None;
+        }
+        Some(Charges {
+            used: used as u64,
+            segment: segment as u64,
+            reservation: reservation as u64,
+        })
+    }
+
+    pub fn storage_info(&self) -> Result<PoolStorage, GrowthError> {
+        let table = self.store.table.try_read().map_err(lock_error)?;
+        Ok(PoolStorage {
+            published: table.segments.len(),
+            high_water: self.high_water.load(SeqCst),
+            retiring_bytes: if self.retiring.load(SeqCst) {
+                (self.store.width * size_of::<B::Cell>()) as u64
+            } else {
+                0
+            },
+        })
+    }
+
+    /// Last saved generation, not the current generation of a published node.
+    #[cfg(feature = "test-hooks")]
+    pub fn saved_generation(&self, id: usize, offset: usize) -> Option<u32> {
+        let _table = self.store.table.try_read().ok()?;
+        self.history.try_lock().ok()?.get(id)?.get(offset).copied()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn segment_address(&self, id: usize) -> Option<usize> {
+        Some(
+            self.store
+                .table
+                .try_read()
+                .ok()?
+                .segments
+                .get(id)?
+                .as_ptr()
+                .addr(),
+        )
+    }
+
     // Header size and management bounds do not depend on the value type.
     // Preserve the original owner SPI for callers generic over an opaque T.
     fn scalar_layout() -> Layout {
@@ -83,28 +177,40 @@ impl<
             || width > (usize::MAX - N) / S
             || std::alloc::Layout::array::<B::Cell>(width).is_err()
             || std::alloc::Layout::array::<Vec<B::Cell>>(S).is_err()
+            || std::alloc::Layout::array::<Vec<u32>>(S).is_err()
+            || std::alloc::Layout::array::<u32>(L as usize).is_err()
         {
             return None;
         }
         Some(layout)
     }
 
-    /// Store, table descriptors and the requested number of physical segments.
-    /// Include any outstanding reservation in the segment count.
+    /// Budget for a newly created store with this many published segments.
     pub const fn budget_for(published: usize) -> Option<u64> {
+        Self::budget_for_state(published, published, false)
+    }
+
+    /// Include generations for every previously published segment, and
+    /// optionally the next reservation. Add any retiring segment separately.
+    pub const fn budget_for_state(
+        high_water: usize,
+        published: usize,
+        reserved: bool,
+    ) -> Option<u64> {
         let Some(layout) = Self::layout() else {
             return None;
         };
-        if published > S || Self::growth_bounds().is_none() {
+        if Self::growth_bounds().is_none() || (reserved && published >= S) {
             return None;
         }
-        let bytes = size_of::<Self>() as u128
-            + (S * size_of::<Vec<B::Cell>>()) as u128
-            + (layout.segment_words() * size_of::<B::Cell>()) as u128 * published as u128;
-        if bytes > u64::MAX as u128 {
+        let Some(cost) = Self::charges(layout.segment_words(), high_water, published) else {
             return None;
+        };
+        if reserved {
+            cost.used.checked_add(cost.reservation)
+        } else {
+            Some(cost.used)
         }
-        Some(bytes as u64)
     }
 
     // List links may span the initial prefix. A staged segment ends in
@@ -113,11 +219,12 @@ impl<
         width: usize,
         id: u32,
         initial_nodes: Option<u32>,
-    ) -> Result<Vec<B::Cell>, InitError> {
+        restore: Option<&Self>,
+    ) -> Result<Vec<B::Cell>, GrowthError> {
         let mut cells = Vec::new();
         cells
             .try_reserve_exact(width)
-            .map_err(|_| InitError::Allocation)?;
+            .map_err(|_| GrowthError::Allocation)?;
         let stride = 1 + T::CELLS + D as usize;
         let first = id * L;
         let last = initial_nodes.unwrap_or(first + L);
@@ -126,10 +233,32 @@ impl<
             Kind::WorkerFreeList(j) => j,
             _ => 0,
         };
+        // The reservation keeps this history stable. Release the lock
+        // before initializing cells, including on a partially filled chunk.
+        let mut saved = [0; 32];
+        let max_generation = u32::MAX >> ((S as u32 * L).ilog2() + 1);
         for index in 0..L {
+            let within = index as usize % saved.len();
+            if within == 0
+                && let Some(owner) = restore
+            {
+                let history = owner.history.try_lock().map_err(lock_error)?;
+                let slot = history
+                    .get(id as usize)
+                    .filter(|s| s.len() == L as usize)
+                    .ok_or(GrowthError::Mismatch)?;
+                let chunk = &slot[index as usize..];
+                let len = chunk.len().min(saved.len());
+                saved[..len].copy_from_slice(&chunk[..len]);
+            }
+            if saved[within] > max_generation {
+                return Err(GrowthError::Mismatch);
+            }
             let number = first + index + 1;
             for j in 0..stride {
-                let value = if step != 0 && j == stride - D as usize && number + step <= last {
+                let value = if j == 0 {
+                    saved[within] << 1
+                } else if step != 0 && j == stride - D as usize && number + step <= last {
                     number + step
                 } else {
                     0
@@ -145,7 +274,7 @@ impl<
                     }
                 }
                 Kind::Bitmap | Kind::HierarchicalBitmap => {
-                    let levels = Self::layout().ok_or(InitError::InvalidShape)?.levels();
+                    let levels = Self::layout().ok_or(GrowthError::Mismatch)?.levels();
                     for d in 0..levels {
                         let span = 1u64 << (5 * d);
                         let start = u64::from(first).div_ceil(span * 32);
@@ -198,15 +327,24 @@ impl<
         set_bytes(header, BUDGET, budget);
         let mut store = Store::<B, N, S>::try_new(initial, width, &[])?;
         let table = store.table.get_mut().expect("new unpublished table");
+        let mut history = Vec::new();
+        history
+            .try_reserve_exact(S)
+            .map_err(|_| InitError::Allocation)?;
         for id in 0..published {
-            table
-                .segments
-                .push(Self::allocate(width, id as u32, Some(count))?);
+            history.push(zeroes(L as usize).map_err(|_| InitError::Allocation)?);
+            table.segments.push(
+                Self::allocate(width, id as u32, Some(count), None)
+                    .map_err(|_| InitError::Allocation)?,
+            );
         }
         Ok(Self {
             store,
             budget,
-            pending: std::sync::Mutex::new(None),
+            history: Mutex::new(history),
+            high_water: AtomicUsize::new(published),
+            retiring: AtomicBool::new(false),
+            pending: Mutex::new(None),
             node: std::marker::PhantomData,
         })
     }

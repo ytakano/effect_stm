@@ -2,6 +2,7 @@
 //! read, write, bounded predicate, dispatch or exit. All header offsets
 //! are constants. Products below fit by construction (see try_new).
 use super::*;
+pub(super) mod trim;
 use stm::AttemptState;
 use stm_spi::Attempt;
 
@@ -13,9 +14,11 @@ struct Execution<'a> {
     owner: usize,
     layout: Layout,
     kind: Kind,
-    overhead: u64,
+    cost: Charges,
+    published: usize,
+    high: usize,
     budget: u64,
-    bytes: u64,
+
     #[cfg(test)]
     probe: &'a mut tests::Probe,
 }
@@ -30,77 +33,127 @@ impl<
     M: SegmentedPolicy,
 > PoolStore<B, N, S, L, D, T, M>
 {
+    fn execution<'a>(
+        &self,
+        table: &crate::Table<B::Cell>,
+        state: &'a mut AttemptState,
+        #[cfg(test)] probe: &'a mut tests::Probe,
+    ) -> Result<Execution<'a>, Failure> {
+        // All users acquire the table before testing the retirement flag.
+        if self.retiring.load(SeqCst) {
+            return Err(Failure::Rejected(GrowthError::InProgress));
+        }
+        let bad = || Failure::Rejected(GrowthError::Mismatch);
+        let layout = self.installed_layout().ok_or_else(bad)?;
+        let high = self.high_water.load(SeqCst);
+        let published = table.segments.len();
+        if table.owner != self.store.id
+            || table.width != self.store.width
+            || table.segments.capacity() < S
+        {
+            return Err(bad());
+        }
+        Ok(Execution {
+            state,
+            base: N - layout.header_words(),
+            owner: self.store.id,
+            layout,
+            kind: M::POLICY,
+            cost: Self::charges(table.width, high, published).ok_or_else(bad)?,
+            published,
+            high,
+            budget: self.budget,
+            #[cfg(test)]
+            probe,
+        })
+    }
+
     pub(super) fn once<const R: usize, const W: usize>(
         &self,
         op: Operation,
         manager: &mut SizedManager<B, R, W>,
         state: &mut AttemptState,
-        cells: Option<&mut Vec<B::Cell>>,
+        prepared: Option<&mut Prepared<'_, Self>>,
     ) -> Outcome {
         let store = &self.store;
-        let layout = self
-            .installed_layout()
-            .ok_or(Failure::Rejected(GrowthError::Mismatch))?;
-        let mut run = Execution {
-            state,
-            base: N - layout.header_words(),
-            owner: store.id,
-            layout,
-            kind: M::POLICY,
-            overhead: (size_of::<Self>() + S * size_of::<Vec<B::Cell>>()) as u64,
-            budget: self.budget,
-            bytes: (store.width * size_of::<B::Cell>()) as u64,
-            #[cfg(test)]
-            probe: &mut manager.probe,
-        };
         let Operation::Publish(key) = op else {
+            let table = store.table.try_read().map_err(crate::begin_error)?;
+            let mut run = self.execution(
+                &table,
+                state,
+                #[cfg(test)]
+                &mut manager.probe,
+            )?;
             #[cfg(test)]
             run.probe.begin()?;
-            let tx = store.begin(&mut manager.scratch)?;
-            return run.run::<_, S, L, D>(tx, op);
+            let mut tx = B::begin_with_segments(&store.fixed, &mut manager.scratch, &*table)?;
+            let result = run.body::<_, S, L, D>(&mut tx, op);
+            return run.finish(tx, result);
         };
 
-        // Begin includes exactly one table acquisition. The segment is
-        // moved, never copied or resized. Only this borrow can see it.
         let mut table = store.table.try_write().map_err(crate::begin_error)?;
-        let cells = cells.ok_or(Failure::Rejected(GrowthError::Mismatch))?;
-        if table.owner != store.id
-            || table.width != store.width
-            || key.owner != store.id
-            || key.id as usize != table.segments.len()
-            || table.segments.len() >= S
-            || table.segments.capacity() < S
-            || cells.len() != store.width
+        let mut run = self.execution(
+            &table,
+            state,
+            #[cfg(test)]
+            &mut manager.probe,
+        )?;
+        let prepared = prepared.ok_or(Failure::Rejected(GrowthError::Mismatch))?;
+        if key.owner != store.id
+            || key.id as usize != run.published
+            || run.published >= S
+            || prepared.cells.len() != store.width
+            || prepared.fresh.is_some() != (run.high == run.published)
+            || prepared
+                .fresh
+                .as_ref()
+                .is_some_and(|v| v.len() != L as usize)
         {
             return Err(Failure::Rejected(GrowthError::Mismatch));
         }
-        table.segments.push(std::mem::take(cells));
-        // No early returns while staged. The backend borrows the table,
-        // so even a failed backend begin leaves the exclusive lock held.
-        #[cfg(test)]
-        let start = run.probe.begin();
-        #[cfg(not(test))]
-        let start: Result<(), Fault> = Ok(());
-        let outcome = start
-            .and_then(|()| B::begin_with_segments(&store.fixed, &mut manager.scratch, &*table))
-            .map_err(Failure::Stm)
-            .and_then(|tx| run.run::<_, S, L, D>(tx, op));
+        table.segments.push(std::mem::take(&mut prepared.cells));
+        // No early return from the staging scope. A failed begin or commit
+        // must restore the same allocation before the table borrow ends.
+        let outcome = (|| {
+            #[cfg(test)]
+            run.probe.begin()?;
+            let mut tx = B::begin_with_segments(&store.fixed, &mut manager.scratch, &*table)?;
+            let mut locked = None;
+            let result = run.body::<_, S, L, D>(&mut tx, op).and_then(|value| {
+                let history = self
+                    .history
+                    .try_lock()
+                    .map_err(lock_error)
+                    .map_err(Failure::Rejected)?;
+                if history.len() != run.high
+                    || history.capacity() < S
+                    || history
+                        .get(run.published)
+                        .is_some_and(|v| v.len() != L as usize)
+                {
+                    return Err(Failure::Rejected(GrowthError::Mismatch));
+                }
+                locked = Some(history);
+                Ok(value)
+            });
+            let value = run.finish(tx, result)?;
+            if let Some(fresh) = prepared.fresh.take() {
+                locked.as_mut().expect("checked before commit").push(fresh);
+                self.high_water.store(run.high + 1, SeqCst);
+            }
+            Ok(value)
+        })();
         if outcome.is_err() {
-            // The sole push above cannot have been undone through &Table.
-            *cells = table.segments.pop().expect("exclusively staged segment");
+            prepared.cells = table.segments.pop().expect("exclusively staged segment");
         }
         outcome
     }
 }
 
 impl Execution<'_> {
-    fn run<A: Attempt, const S: usize, const L: u32, const D: u32>(
-        &mut self,
-        mut tx: A,
-        op: Operation,
-    ) -> Outcome {
-        let result = self.body::<_, S, L, D>(&mut tx, op).and_then(|value| {
-            self.state.charge()?; // successful exit
+    fn finish<T>(&mut self, tx: impl Attempt, result: Result<T, Failure>) -> Result<T, Failure> {
+        let result = result.and_then(|value| {
+            self.state.charge()?;
             #[cfg(test)]
             self.probe.commit()?;
             Ok(value)
@@ -159,16 +212,10 @@ impl Execution<'_> {
         let used = self.bytes(tx, USED_BYTES)?;
         let budget = self.bytes(tx, BUDGET)?;
         self.state.charge()?;
-        if budget != self.budget
-            || self
-                .bytes
-                .checked_mul(u64::from(id))
-                .and_then(|n| self.overhead.checked_add(n))
-                != Some(used)
-        {
+        if budget != self.budget || id as usize != self.published || used != self.cost.used {
             return Err(Failure::Rejected(GrowthError::Mismatch));
         }
-        used.checked_add(self.bytes)
+        used.checked_add(self.cost.reservation)
             .filter(|&next| next <= budget)
             .ok_or(Failure::Rejected(GrowthError::ByteBudget))
     }
@@ -308,7 +355,7 @@ impl Execution<'_> {
                     .ok_or(Failure::Rejected(EpochExhausted))?;
                 self.write(tx, RESERVED, id + 1)?;
                 self.write(tx, EPOCH, epoch)?;
-                self.set_bytes(tx, RESERVED_BYTES, self.bytes)?;
+                self.set_bytes(tx, RESERVED_BYTES, self.cost.reservation)?;
                 Ok(Some(Key {
                     owner: self.owner,
                     id,
@@ -318,7 +365,10 @@ impl Execution<'_> {
             Operation::Publish(key) | Operation::Cancel(key) => {
                 let id = self.read(tx, PUBLISHED)?;
                 self.require(
-                    self.owner == key.owner && key.id == id && (id as usize) < S,
+                    self.owner == key.owner
+                        && key.id == id
+                        && id as usize == self.published
+                        && (id as usize) < S,
                     Mismatch,
                 )?;
                 let reserved = self.read(tx, RESERVED)?;
@@ -326,7 +376,7 @@ impl Execution<'_> {
                 let epoch = self.read(tx, EPOCH)?;
                 self.require(epoch == key.epoch && epoch != 0, Mismatch)?;
                 let bytes = self.bytes(tx, RESERVED_BYTES)?;
-                self.require(bytes == self.bytes, Mismatch)?;
+                self.require(bytes == self.cost.reservation, Mismatch)?;
                 self.state.charge()?; // phase
                 if matches!(op, Operation::Publish(_)) {
                     let next = self.transfer(tx, id)?;

@@ -369,7 +369,7 @@ fn writeback_never_reenters_the_table_and_unlocks_before_releasing_it() {
 #[test]
 fn policy_storage_and_exact_segment_budgets() {
     use stm::{Bitmap, FreeList, HierarchicalBitmap, Indexed, Policy, WorkerFreeList};
-    use stm_host::{ManagementBounds, PoolStore, SizedManager};
+    use stm_host::{ManagementBounds, PoolStore, SizedManager, Spare, TrimOutcome};
 
     // Use the public manager without unit-test probes or an assumed ABI.
     macro_rules! measure {
@@ -382,8 +382,8 @@ fn policy_storage_and_exact_segment_budgets() {
                 .with_instruction_budget(NEED.instructions);
             Manager::new(policy).unwrap();
             type Cell = <Tl2 as SegmentedBackend>::Cell;
-            let fixed = size_of::<Db>() + 2 * size_of::<Vec<Cell>>();
-            let per_segment = $width * size_of::<Cell>();
+            let fixed = size_of::<Db>() + 2 * (size_of::<Vec<Cell>>() + size_of::<Vec<u32>>());
+            let per_segment = $width * size_of::<Cell>() + 17 * size_of::<u32>();
             for count in 0..=2 {
                 let budget = (fixed + count * per_segment) as u64;
                 assert_eq!(Db::budget_for(count), Some(budget));
@@ -395,11 +395,30 @@ fn policy_storage_and_exact_segment_budgets() {
                 let (_, published) = db.into_values().unwrap();
                 assert_eq!(published.count(), count * $width);
             }
+            const TRIM: ManagementBounds = Db::trim_bounds(2).unwrap();
+            let mut trimmer = Db::trim_manager::<{ TRIM.reads }, { TRIM.writes }>(
+                policy.with_instruction_budget(TRIM.instructions),
+                2,
+            )
+            .unwrap();
+            let db = Db::try_new([0; $n], 2, Db::budget_for(2).unwrap()).unwrap();
+            let amount = $width * size_of::<Cell>();
+            assert_eq!(
+                db.try_trim(&mut trimmer, Spare::KeepOne).result,
+                Ok(TrimOutcome::Removed { id: 1, bytes: amount as u64 })
+            );
+            let (header, stored) = db.into_values().unwrap();
+            assert_eq!(
+                header[stm::segmented::header::USED_BYTES] as usize,
+                fixed + per_segment + 17 * 4
+            );
+            assert_eq!(stored.count(), $width);
             println!(
-                "{} fixed {fixed}, segment {per_segment}, total {}, manager {}, {NEED:?}",
+                "{} fixed {fixed}, segment {per_segment}, total {}, manager {}, {NEED:?}, trim {}, {TRIM:?}",
                 stringify!($kind),
                 fixed + 2 * per_segment,
-                size_of::<Manager>()
+                size_of::<Manager>(),
+                size_of_val(&trimmer)
             );
         }};
     }

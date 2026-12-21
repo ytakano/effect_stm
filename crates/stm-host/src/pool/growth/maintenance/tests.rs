@@ -41,6 +41,7 @@ struct PendingImage {
     maintained: bool,
     cause: Option<CancelCause>,
     prepared: Option<Cells>,
+    fresh: Option<(usize, Vec<u32>)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -65,16 +66,21 @@ fn image<B: SegmentFixture, const N: usize, const S: usize>(
         table: (table.owner, table.width, table.segments.as_ptr().addr()),
         segments: table.segments.iter().map(cells).collect(),
         pending: pending.as_ref().map(|p| {
-            let (cause, prepared) = match &p.phase {
-                Phase::Reserved => (None, None),
-                Phase::Prepared(v, c) => (Some(*c), Some(cells(v))),
-                Phase::Cancel(c) => (Some(*c), None),
+            let (cause, prepared, fresh) = match &p.phase {
+                Phase::Reserved => (None, None, None),
+                Phase::Prepared(v, h, c) => (
+                    Some(*c),
+                    Some(cells(v)),
+                    h.as_ref().map(|a| (a.as_ptr().addr(), a.clone())),
+                ),
+                Phase::Cancel(c) => (Some(*c), None, None),
             };
             PendingImage {
                 key: p.key,
                 maintained: p.maintained,
                 cause,
                 prepared,
+                fresh,
             }
         }),
     }
@@ -303,6 +309,7 @@ fn cancellation<B: SegmentFixture>() {
         let stale = r.key;
         let before = image(&db);
         let failed = match cause {
+            CancelCause::Initialization(_) => unreachable!(),
             CancelCause::Requested => {
                 let p = r.prepare(&mut m).unwrap();
                 with_reader(&db, || p.cancel(&mut m))
@@ -369,7 +376,7 @@ fn cancellation<B: SegmentFixture>() {
         let before = image(owner);
         for op in [Operation::Cancel(stale), Operation::Publish(stale)] {
             assert_eq!(
-                single(owner.execute(op, &mut m, Some(&mut p.cells))).unwrap_err(),
+                single(owner.execute(op, &mut m, Some(&mut p))).unwrap_err(),
                 GrowthError::Mismatch
             );
             assert_eq!(image(owner), before);
@@ -385,8 +392,11 @@ fn cancellation<B: SegmentFixture>() {
 fn first_segment_with_an_ordinary_cell_before_the_header() {
     fn run<B: SegmentFixture>() {
         type Offset<B> = PoolStore<B, 14, 2, 2, 1>;
-        let base = u32::try_from(size_of::<Offset<B>>() + 2 * size_of::<Vec<B::Cell>>()).unwrap();
-        let segment = u32::try_from(6 * size_of::<B::Cell>()).unwrap();
+        let base = u32::try_from(
+            size_of::<Offset<B>>() + 2 * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>()),
+        )
+        .unwrap();
+        let segment = u32::try_from(6 * size_of::<B::Cell>() + 8).unwrap();
         let budget = base + segment;
         let mut db = Offset::<B>::try_new([0; 14], 0, budget.into()).unwrap();
         let mut m = manager::<B>();
@@ -468,7 +478,7 @@ fn prepared<B: SegmentFixture, const S: usize>(
     db: &mut PoolStore<B, 13, S, 2, 1>,
 ) -> &mut Vec<B::Cell> {
     let p = db.pending.get_mut().unwrap().as_mut().unwrap();
-    let Phase::Prepared(cells, _) = &mut p.phase else {
+    let Phase::Prepared(cells, _, _) = &mut p.phase else {
         panic!()
     };
     cells
@@ -558,7 +568,7 @@ fn inconsistent<B: SegmentFixture>() {
     rejected(&mut db, RebaseError::Mismatch);
     prepared(&mut db).push(missing);
     // Model a provisional segment that was never reclaimed.
-    let extra = Db::<B>::allocate(6, 1, Some(4)).unwrap();
+    let extra = Db::<B>::allocate(6, 1, Some(4), None).unwrap();
     db.store.table.get_mut().unwrap().segments.push(extra);
     rejected(&mut db, RebaseError::Mismatch);
     db.store.table.get_mut().unwrap().segments.pop();
@@ -712,7 +722,7 @@ fn poison_forgotten_borrows_and_stranded_rights_stop_maintenance() {
         rejected(&mut db, RebaseError::Poisoned);
         assert_eq!(db.resume_growth().err(), Some(RebaseError::Poisoned));
         let pending = db.pending.get_mut().unwrap_or_else(|e| e.into_inner());
-        let Phase::Prepared(cells, _) = &pending.as_ref().unwrap().phase else {
+        let Phase::Prepared(cells, _, _) = &pending.as_ref().unwrap().phase else {
             panic!()
         };
         assert_eq!(cells.as_ptr(), ptr);
@@ -751,7 +761,7 @@ fn owner_space_includes_only_one_parked_descriptor() {
             B::ID,
             size_of::<Db<B>>(),
             size_of::<std::sync::Mutex<Option<Pending<B::Cell>>>>(),
-            size_of::<Db<B>>() + 2 * size_of::<Vec<B::Cell>>(),
+            size_of::<Db<B>>() + 2 * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>()),
             6 * size_of::<B::Cell>()
         );
         assert_eq!(
@@ -762,4 +772,39 @@ fn owner_space_includes_only_one_parked_descriptor() {
     measure::<Tl2>();
     measure::<Norec>();
     additional_backends!(measure);
+}
+
+#[test]
+fn pending_history_must_match_the_reservation_before_reset_and_resume() {
+    let mut db = Db::<Tl2>::try_new([0; 13], 1, budget::<Tl2>()).unwrap();
+    let mut growth = manager::<Tl2>();
+    let p = reserve(&db, &mut growth).prepare(&mut growth).unwrap();
+    let ptr = p.fresh.as_ref().unwrap().as_ptr();
+    p.park().unwrap();
+    fn fresh(db: &mut Db<Tl2>) -> &mut Option<Vec<u32>> {
+        let slot = db.pending.get_mut().unwrap().as_mut().unwrap();
+        let Phase::Prepared(_, fresh, _) = &mut slot.phase else {
+            panic!()
+        };
+        fresh
+    }
+    let mut history = fresh(&mut db).take().unwrap();
+    rejected(&mut db, RebaseError::Mismatch);
+    history[1] = 1;
+    *fresh(&mut db) = Some(history);
+    rejected(&mut db, RebaseError::Mismatch);
+    fresh(&mut db).as_mut().unwrap()[1] = 0;
+    db.rebase().unwrap();
+    fresh(&mut db).as_mut().unwrap().pop();
+    assert_eq!(db.resume_growth().err(), Some(RebaseError::Mismatch));
+    fresh(&mut db).as_mut().unwrap().push(0);
+    let missing = db.store.table.get_mut().unwrap().segments[0].pop().unwrap();
+    assert_eq!(db.resume_growth().err(), Some(RebaseError::Mismatch));
+    db.store.table.get_mut().unwrap().segments[0].push(missing);
+    let Some(Resumed::Prepared(p)) = db.resume_growth().unwrap() else {
+        panic!()
+    };
+    assert_eq!(p.fresh.as_ref().unwrap().as_ptr(), ptr);
+    p.publish(&mut growth).result.unwrap();
+    assert_eq!(db.history.get_mut().unwrap()[1].as_ptr(), ptr);
 }

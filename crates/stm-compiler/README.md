@@ -3,7 +3,8 @@
 `stm_module!` はビルド時に DSL を `stm-ir` の検証済み命令に展開し、選択された方式ごとに Rust の本体を生成する。
 `stm` と `stm-workloads` は `no_std` のまま使える。試行でヒープを使わず、
 固定部と公開区画に対して同じ STM の `Attempt` を使う。区画の予約、追加と再投入は
-[ホスト所有者](../stm-host/README.md)が取引の外で制御する。末尾区画の回収はこの段階に含めない。
+[ホスト所有者](../stm-host/README.md)が取引の外で制御する。DSL の `free` はノードを空きに戻す。
+[空の末尾区画の回収](../stm-host/README.md#空の末尾区画の回収)はホスト側で `try_trim` を明示的に呼び出す。
 
 ## 使い方
 
@@ -73,6 +74,10 @@ Worker は共通ヘッダ13語の後に J−1 個の先頭を追加する。番�
 - 区画版の取引直下にある従来の `K`、`READ_BOUND`、`WRITE_BOUND`、`PROGRAM_HASH` は
   FreeList 選択時はその値、他の場合は最初の方式の値になる。照合には具体的な方式の
   `Bounds::<M>` と同じ方式の `VerifiedProgram` を使う。
+
+`stm-ir` の列挙型を網羅的に `match` するツールでは、`PoolPolicy::Indexed` と、
+`NodeStep` の `CheckCount`、`ReadIndex`、`CheckIndex`、`WriteIndex` を扱う分岐を追加する。
+各命令の意味は [空き管理の命令定義](../stm-ir/src/pool.rs) にある。
 
 ## 上限と失敗
 

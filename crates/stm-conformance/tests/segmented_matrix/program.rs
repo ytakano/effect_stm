@@ -25,6 +25,29 @@ stm::stm_module! {
             old.second
         }
 
+        // Deliberately retain a stale reference in a surviving node.
+        pub transaction remember(p: SegmentedPool<3,2,2,Pair>, cancel: bool) -> u32 {
+            let a = read(p.root);
+            let b = read(p[a].link[0]);
+            write(p.root,b);
+            write(p.tail,b);
+            write(p[b].link[1],a);
+            free(p,a);
+            if cancel { abort(17); }
+            1
+        }
+
+        pub transaction probe(p: SegmentedPool<3,2,2,Pair>, mode: u32) -> u32 {
+            let anchor = read(p.tail);
+            if mode == 0 { return read(p[anchor].value.first); }
+            if mode == 1 {
+                let old = read(p[anchor].link[1]);
+                return read(p[old].value.first);
+            }
+            let current = read(p.root);
+            read(p[current].value.first)
+        }
+
         pub transaction replace(p: SegmentedPool<3,2,2,Pair>, x: Pair, cancel: bool) -> u32 {
             let a = read(p.root);
             if is_null(a) { retry(); }

@@ -5,7 +5,7 @@ use stm_spi::{RebaseError, SegmentedRebase};
 
 enum Phase<C> {
     Reserved,
-    Prepared(Vec<C>, CancelCause),
+    Prepared(Vec<C>, Option<Vec<u32>>, CancelCause),
     Cancel(CancelCause),
 }
 
@@ -54,7 +54,7 @@ impl<
     /// Keep the original allocation for publication after maintenance.
     pub fn park(self) -> Result<(), Self> {
         self.reserved.db.park(self.reserved.key, self, |right| {
-            Phase::Prepared(right.cells, right.cause)
+            Phase::Prepared(right.cells, right.fresh, right.cause)
         })
     }
 }
@@ -146,7 +146,8 @@ impl<
             };
             match p.phase {
                 Phase::Reserved => Resumed::Reserved(reserved),
-                Phase::Prepared(cells, cause) => Resumed::Prepared(Prepared {
+                Phase::Prepared(cells, fresh, cause) => Resumed::Prepared(Prepared {
+                    fresh,
                     reserved,
                     cells,
                     cause,
@@ -189,8 +190,17 @@ impl<
         let bits = (S as u32 * L).ilog2() + 1;
         let valid =
             |r: u32| r == 0 || (r >> bits != 0 && (1..=nodes).contains(&(r & ((1 << bits) - 1))));
-        let segment = (width * size_of::<B::Cell>()) as u64;
-        let used = Self::budget_for(k).ok_or(Mismatch)?;
+        let high = *self.high_water.get_mut();
+        let history = self.history.get_mut().map_err(|_| Poisoned)?;
+        if *self.retiring.get_mut()
+            || history.len() != high
+            || history.capacity() < S
+            || history.iter().any(|v| v.len() != L as usize)
+        {
+            return Err(Mismatch);
+        }
+        let cost = Self::charges(width, high, k).ok_or(Mismatch)?;
+        let used = cost.used;
         match M::POLICY {
             Kind::FreeList | Kind::WorkerFreeList(_) => {
                 let lists = layout.header_words() - WORDS + 1;
@@ -235,12 +245,21 @@ impl<
                 || header[RESERVED] != k as u32 + 1
                 || p.key.epoch == 0
                 || header[EPOCH] != p.key.epoch
-                || bytes(RESERVED_BYTES) != segment
+                || bytes(RESERVED_BYTES) != cost.reservation
             {
                 return Err(Mismatch);
             }
-            if let Phase::Prepared(cells, cause) = &p.phase {
-                if cells.len() != width || *cause == CancelCause::Allocation {
+            if let Phase::Prepared(cells, fresh, cause) = &p.phase {
+                if cells.len() != width
+                    || matches!(
+                        cause,
+                        CancelCause::Allocation | CancelCause::Initialization(_)
+                    )
+                    || fresh.is_some() != (high == k)
+                    || fresh.as_ref().is_some_and(|slot| {
+                        slot.len() != L as usize || slot.iter().any(|&g| g != 0)
+                    })
+                {
                     return Err(Mismatch);
                 }
                 if matches!(action, Action::Rebase) {
@@ -254,6 +273,9 @@ impl<
         if matches!(action, Action::Resume) {
             if pending.as_ref().is_some_and(|p| !p.maintained) {
                 return Err(NotRebased);
+            }
+            if table.segments.iter().any(|v| v.len() != width) {
+                return Err(Mismatch);
             }
             return Ok(pending.take());
         }

@@ -44,10 +44,10 @@ impl Scheme {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Node {
-    generation: u32,
-    data: [u32; 2],
-    links: [u32; 2],
+pub(super) struct Node {
+    pub(super) generation: u32,
+    pub(super) data: [u32; 2],
+    pub(super) links: [u32; 2],
 }
 
 // Zero-based IDs. Even a freed node retains its payload and any links
@@ -56,20 +56,25 @@ struct Node {
 pub struct State {
     pub scheme: Scheme,
     pub k: usize,
+    pub high_water: usize,
     pub epoch: u32,
     pub reserved: bool,
     pub budget: u64,
-    segment: u64,
-    nodes: [Node; 6],
-    free: Vec<usize>,
-    live: Vec<usize>,
+    pub(super) segment: u64,
+    pub(super) nodes: [Node; 6],
+    pub(super) free: Vec<usize>,
+    pub(super) live: Vec<usize>,
+    pub(super) anchor: Option<usize>,
 }
+
+pub const HISTORY: u64 = 2 * size_of::<u32>() as u64;
 
 impl State {
     pub fn new(scheme: Scheme, k: usize, budget: u64, segment: u64) -> Self {
         Self {
             scheme,
             k,
+            high_water: k,
             budget,
             segment,
             epoch: 0,
@@ -77,6 +82,7 @@ impl State {
             nodes: [Node::default(); 6],
             free: (0..2 * k).rev().collect(),
             live: Vec::new(),
+            anchor: None,
         }
     }
 
@@ -85,6 +91,7 @@ impl State {
         let first = 2 * self.k;
         self.free.extend([first + 1, first]);
         self.k += 1;
+        self.high_water = self.high_water.max(self.k);
         self.reserved = false;
     }
 
@@ -174,13 +181,20 @@ impl State {
         let mut cells = [0; MAX];
         let base = self.scheme.base();
         cells[base] = self.top();
+        if let Some(i) = self.anchor {
+            cells[base + 1] = self.nodes[i].generation * 8 + i as u32 + 1;
+        }
         cells[base + 3] = self.free.len() as u32;
         cells[base + 4] = self.k as u32;
         cells[base + 5] = if self.reserved { self.k as u32 + 1 } else { 0 };
         cells[base + 6] = self.epoch;
+        let used = self.budget
+            - (3 - self.k) as u64 * self.segment
+            - (3 - self.high_water) as u64 * HISTORY;
+        let next = self.segment + u64::from(self.k == self.high_water) * HISTORY;
         for (offset, value) in [
-            (7, self.budget - (3 - self.k) as u64 * self.segment),
-            (9, u64::from(self.reserved) * self.segment),
+            (7, used),
+            (9, u64::from(self.reserved) * next),
             (11, self.budget),
         ] {
             cells[base + offset] = value as u32;
@@ -224,7 +238,9 @@ impl State {
             assert_eq!(code % 8, i as u32 + 1);
             assert!(code >= 8);
             assert_eq!(image[state], 2 * (code / 8) + 1);
-            assert_eq!(image[state + 4], code);
+            if self.anchor != Some(i) {
+                assert_eq!(image[state + 4], code);
+            }
             code = image[state + 3];
         }
         assert_eq!(code, 0);

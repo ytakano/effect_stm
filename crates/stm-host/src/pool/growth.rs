@@ -1,4 +1,4 @@
-//! Bounded host-side protocol for appending one physical segment.
+//! Bounded host-side protocols for adding or retiring a physical segment.
 //!
 //! Keep each outstanding right until publication or successful cancellation.
 //! Dropping it never runs STM and strands the reservation. Other workers
@@ -11,6 +11,7 @@ mod maintenance;
 mod program;
 pub(super) use maintenance::Pending;
 pub use maintenance::Resumed;
+pub use program::trim::{Spare, TrimManager, TrimOutcome};
 #[cfg(test)]
 mod tests;
 
@@ -119,13 +120,17 @@ impl<B: SegmentedBackend, const R: usize, const W: usize> SizedManager<B, R, W> 
     }
 
     fn check(&self, need: ManagementBounds) -> Result<(), GrowthError> {
+        Self::check_policy(self.policy, need)
+    }
+
+    fn check_policy(policy: Policy, need: ManagementBounds) -> Result<(), GrowthError> {
         // The constructor already checked the base instruction budget.
         if R < need.reads {
             Err(GrowthError::Stm(Error::ReadFull))
         } else if W < need.writes {
             Err(GrowthError::Stm(Error::WriteFull))
         } else if need.instructions > MANAGEMENT_INSTRUCTIONS
-            && self.policy.instruction_budget() < need.instructions
+            && policy.instruction_budget() < need.instructions
         {
             Err(GrowthError::Stm(Error::Budget))
         } else {
@@ -140,6 +145,7 @@ impl<B: SegmentedBackend, const R: usize, const W: usize> SizedManager<B, R, W> 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GrowthError {
+    Allocation,
     NotShortage,
     ForeignStore,
     InProgress,
@@ -161,6 +167,7 @@ pub struct GrowthReport<T, E = GrowthError> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CancelCause {
+    Initialization(GrowthError),
     Allocation,
     Requested,
     Publication(GrowthError),
@@ -216,6 +223,7 @@ pub struct Reservation<'a, O> {
 pub struct Prepared<'a, O: PoolOwner> {
     reserved: Reservation<'a, O>,
     cells: Vec<<O::Backend as SegmentedBackend>::Cell>,
+    fresh: Option<Vec<u32>>,
     cause: CancelCause,
 }
 
@@ -371,7 +379,7 @@ impl<
         &self,
         op: Operation,
         manager: &mut SizedManager<B, R, W>,
-        mut cells: Option<&mut Vec<B::Cell>>,
+        mut prepared: Option<&mut Prepared<'_, Self>>,
     ) -> GrowthReport<Option<Key>> {
         // A new manager may have been supplied after preparation or parking.
         // Never stage cells or start an attempt with insufficient capacity.
@@ -393,26 +401,34 @@ impl<
                 conflicts: 0,
             };
         }
-        let mut state = manager.policy.start();
-        loop {
-            let (outcome, rejected) = match self.once(op, manager, &mut state, cells.as_deref_mut())
-            {
-                Ok(value) => (Ok(value), None),
-                Err(Failure::Stm(fault)) => (Err(fault), None),
-                // This private abort marker only drives AttemptState accounting.
-                Err(Failure::Rejected(error)) => (Err(Fault::Aborted(0)), Some(error)),
-            };
-            match state.finish(outcome) {
-                ControlFlow::Continue(next) => state = next,
-                ControlFlow::Break(report) => {
-                    return GrowthReport {
-                        result: report
-                            .result
-                            .map_err(|error| rejected.unwrap_or(GrowthError::Stm(error))),
-                        attempts: report.attempts,
-                        conflicts: report.conflicts,
-                    };
-                }
+        management_request(manager.policy, |state| {
+            self.once(op, manager, state, prepared.as_deref_mut())
+        })
+    }
+}
+
+fn management_request<T>(
+    policy: Policy,
+    mut once: impl FnMut(&mut stm::AttemptState) -> Result<T, Failure>,
+) -> GrowthReport<T> {
+    let mut state = policy.start();
+    loop {
+        let (outcome, rejected) = match once(&mut state) {
+            Ok(value) => (Ok(value), None),
+            Err(Failure::Stm(fault)) => (Err(fault), None),
+            // This private abort marker only drives AttemptState accounting.
+            Err(Failure::Rejected(error)) => (Err(Fault::Aborted(0)), Some(error)),
+        };
+        match state.finish(outcome) {
+            ControlFlow::Continue(next) => state = next,
+            ControlFlow::Break(report) => {
+                return GrowthReport {
+                    result: report
+                        .result
+                        .map_err(|error| rejected.unwrap_or(GrowthError::Stm(error))),
+                    attempts: report.attempts,
+                    conflicts: report.conflicts,
+                };
             }
         }
     }
@@ -437,15 +453,38 @@ impl<
         let width = self.db.store.width;
         #[cfg(test)]
         let width = manager.probe.allocation_size(width);
-        match PoolStore::<B, N, S, L, D, T, M>::allocate(width, self.key.id, None) {
-            Ok(cells) => Ok(Prepared {
+        let id = self.key.id;
+        let high = self.db.high_water.load(SeqCst);
+        let allocated = (|| {
+            if high > S || id as usize > high {
+                return Err(GrowthError::Mismatch);
+            }
+            let restore = ((id as usize) < high).then_some(self.db);
+            let cells = PoolStore::<B, N, S, L, D, T, M>::allocate(width, id, None, restore)?;
+            let fresh = if restore.is_none() {
+                let len = L as usize;
+                #[cfg(test)]
+                let len = manager.probe.history_size(len);
+                Some(zeroes(len)?)
+            } else {
+                None
+            };
+            Ok((cells, fresh))
+        })();
+        // All partially initialized buffers are dropped before cancellation.
+        match allocated {
+            Ok((cells, fresh)) => Ok(Prepared {
                 reserved: self,
                 cells,
+                fresh,
                 cause: CancelCause::Requested,
             }),
-            Err(_) => Err(Cancellation {
+            Err(error) => Err(Cancellation {
                 reserved: self,
-                cause: CancelCause::Allocation,
+                cause: match error {
+                    GrowthError::Allocation => CancelCause::Allocation,
+                    other => CancelCause::Initialization(other),
+                },
             }
             .resume(manager)),
         }
@@ -486,7 +525,7 @@ impl<
         } = self.reserved.db.execute(
             Operation::Publish(self.reserved.key),
             manager,
-            Some(&mut self.cells),
+            Some(&mut self),
         );
         GrowthReport {
             result: result.map(|_| ()).map_err(|error| {
@@ -508,6 +547,7 @@ impl<
         manager: &mut SizedManager<B, R, W>,
     ) -> CancelReport<'a, PoolStore<B, N, S, L, D, T, M>> {
         drop(self.cells);
+        drop(self.fresh);
         Cancellation {
             reserved: self.reserved,
             cause: self.cause,
