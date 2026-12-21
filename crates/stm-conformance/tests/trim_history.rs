@@ -70,7 +70,7 @@ stm::stm_module! {
     }
 }
 
-const N: usize = 14;
+const N: usize = 15;
 const MAX: usize = N + 2 * 5;
 type Db<B, M> = PoolStore<B, N, 33, 1, 1, u32, M>;
 type Context<B> = stack::Context<B, 32, 32>;
@@ -99,11 +99,7 @@ impl Action {
     }
 
     fn management(self) -> bool {
-        self.exclusive() || matches!(self, Reserve | Cancel)
-    }
-
-    fn exclusive(self) -> bool {
-        self.trim() || matches!(self, Publish(_))
+        self.trim() || matches!(self, Publish(_) | Reserve | Cancel)
     }
 }
 
@@ -148,6 +144,14 @@ trait Driver: SegmentedPolicy + Sized + Send + Sync + 'static {
         db: &Db<B, Self>,
         cx: &mut Context<B>,
         action: Action,
+    ) -> SegmentedReport<u32> {
+        Self::call_with(db, cx, action, policy())
+    }
+    fn call_with<B: SegmentedBackend>(
+        db: &Db<B, Self>,
+        cx: &mut Context<B>,
+        action: Action,
+        policy: Policy,
     ) -> SegmentedReport<u32>;
 }
 
@@ -162,18 +166,19 @@ macro_rules! driver {
         impl Driver for $m {
             const SCHEME: Scheme = Scheme::$scheme;
 
-            fn call<B: SegmentedBackend>(
+            fn call_with<B: SegmentedBackend>(
                 db: &Db<B, Self>,
                 cx: &mut Context<B>,
                 action: Action,
+                policy: Policy,
             ) -> SegmentedReport<u32> {
                 let p = db.pool();
                 match action {
-                    Push(x) => stack::push::bind(db, p, x).unwrap().run(cx, policy()),
-                    Pop(abort) => stack::pop::bind(db, p, abort).unwrap().run(cx, policy()),
-                    Two => stack::two::bind(db, p).unwrap().run(cx, policy()),
-                    Peek => stack::peek::bind(db, p).unwrap().run(cx, policy()),
-                    Bump => stack::bump::bind(db, p).unwrap().run(cx, policy()),
+                    Push(x) => stack::push::bind(db, p, x).unwrap().run(cx, policy),
+                    Pop(abort) => stack::pop::bind(db, p, abort).unwrap().run(cx, policy),
+                    Two => stack::two::bind(db, p).unwrap().run(cx, policy),
+                    Peek => stack::peek::bind(db, p).unwrap().run(cx, policy),
+                    Bump => stack::bump::bind(db, p).unwrap().run(cx, policy),
                     _ => unreachable!(),
                 }
             }

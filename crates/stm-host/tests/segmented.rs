@@ -283,6 +283,11 @@ fn writeback_never_reenters_the_table_and_unlocks_before_releasing_it() {
 
     struct Borrow<'a, C>(&'a [C]);
     impl<C> SegmentGuard<C> for Borrow<'_, C> {
+        type Cell<'a>
+            = &'a C
+        where
+            Self: 'a,
+            C: 'a;
         fn cell(&self, offset: usize) -> Option<&C> {
             if STORES.load(SeqCst) != 0 {
                 REENTERED.store(true, SeqCst);
@@ -382,7 +387,7 @@ fn policy_storage_and_exact_segment_budgets() {
                 .with_instruction_budget(NEED.instructions);
             Manager::new(policy).unwrap();
             type Cell = <Tl2 as SegmentedBackend>::Cell;
-            let fixed = size_of::<Db>() + 2 * (size_of::<Vec<Cell>>() + size_of::<Vec<u32>>());
+            let fixed = size_of::<Db>() + 2 * (size_of::<atomic_refcell::AtomicRefCell<Option<Vec<Cell>>>>() + size_of::<std::sync::atomic::AtomicUsize>() + size_of::<Vec<u32>>());
             let per_segment = $width * size_of::<Cell>() + 17 * size_of::<u32>();
             for count in 0..=2 {
                 let budget = (fixed + count * per_segment) as u64;
@@ -422,9 +427,9 @@ fn policy_storage_and_exact_segment_budgets() {
             );
         }};
     }
-    measure!(FreeList, 13, 51);
-    measure!(WorkerFreeList<3>, 15, 51);
-    measure!(Indexed, 13, 68);
-    measure!(Bitmap, 13, 52);
-    measure!(HierarchicalBitmap, 13, 53);
+    measure!(FreeList, 14, 51);
+    measure!(WorkerFreeList<3>, 16, 51);
+    measure!(Indexed, 14, 68);
+    measure!(Bitmap, 14, 52);
+    measure!(HierarchicalBitmap, 14, 53);
 }

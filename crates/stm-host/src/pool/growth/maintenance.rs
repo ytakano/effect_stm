@@ -159,24 +159,43 @@ impl<
 
     fn maintain(&mut self, action: Action) -> Result<Option<Pending<B::Cell>>, RebaseError> {
         use RebaseError::*;
-        // Even a forgotten table guard must stop maintenance. get_mut on
-        // the table alone would bypass such a guard.
+        // Exclusive ownership rules out live attempts, but forgotten views
+        // and cell borrows (including those on old prefixes) must also stop us.
         let store = &mut self.store;
-        let mut table = store.table.try_write().map_err(|e| match e {
+        let table = &mut store.table;
+        let issued = table.issued.try_lock().map_err(|e| match e {
             TryLockError::Poisoned(_) => Poisoned,
             TryLockError::WouldBlock => Locked,
         })?;
+        if table.empty_users.load(SeqCst) != 0
+            || table
+                .segments
+                .iter()
+                .any(|d| d.users.load(SeqCst) != 0 || d.cells.try_borrow_mut().is_err())
+        {
+            return Err(Locked);
+        }
         let pending = self.pending.get_mut().map_err(|_| Poisoned)?;
         // The type's products and offsets were checked by try_new.
         let layout = Self::layout().ok_or(Mismatch)?;
         let width = layout.segment_words();
         let base = N - layout.header_words();
-        let k = table.segments.len();
+        let current = table.current();
+        let k = current.published();
         if table.owner != store.id
             || table.width != width
             || store.width != width
             || k > S
-            || table.segments.capacity() < S
+            || table.segments.len() != S
+            || current.generation() > *issued
+            || table
+                .segments
+                .iter_mut()
+                .enumerate()
+                .any(|(id, d)| match d.cells.get_mut() {
+                    Some(v) => id >= k || v.len() != width,
+                    None => id < k,
+                })
         {
             return Err(Mismatch);
         }
@@ -227,6 +246,7 @@ impl<
             _ => {}
         }
         if header[PUBLISHED] as usize != k
+            || header[TABLE_GENERATION] != current.generation()
             || header[FREE] > nodes
             || !valid(header[ROOT])
             || !valid(header[TAIL])
@@ -274,23 +294,18 @@ impl<
             if pending.as_ref().is_some_and(|p| !p.maintained) {
                 return Err(NotRebased);
             }
-            if table.segments.iter().any(|v| v.len() != width) {
-                return Err(Mismatch);
-            }
             return Ok(pending.take());
         }
 
         // The owned vectors are never detached from the published prefix.
         // Validate every descriptor before resetting even the first lock.
-        for cells in &table.segments {
-            if cells.len() != width {
-                return Err(Mismatch);
-            }
-            B::check_segment(cells, false)?;
+        let published = &mut table.segments[..k];
+        for slot in &mut *published {
+            B::check_segment(slot.cells.get_mut().as_ref().ok_or(Mismatch)?, false)?;
         }
         B::rebase(&mut store.fixed)?;
-        for cells in &mut table.segments {
-            B::reset_segment(cells);
+        for slot in published {
+            B::reset_segment(slot.cells.get_mut().as_mut().expect("validated prefix"));
         }
         if let Some(p) = pending {
             p.maintained = true;

@@ -21,9 +21,9 @@ use stm::{Error, Policy, SegmentedError};
 use stm_spi::{Counters, Fault};
 
 /// Worst-case sizes for the original FreeList programs.
-pub const MANAGEMENT_READS: usize = 11;
-pub const MANAGEMENT_WRITES: usize = 9;
-pub const MANAGEMENT_INSTRUCTIONS: u32 = 29;
+pub const MANAGEMENT_READS: usize = 12;
+pub const MANAGEMENT_WRITES: usize = 10;
+pub const MANAGEMENT_INSTRUCTIONS: u32 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ManagementBounds {
@@ -152,6 +152,7 @@ pub enum GrowthError {
     Capacity,
     ByteBudget,
     EpochExhausted,
+    TableGenerationExhausted,
     Mismatch,
     Poisoned,
     Stm(Error),
@@ -207,7 +208,7 @@ pub type PrepareResult<'a, O> = Result<Prepared<'a, O>, CancelReport<'a, O>>;
 /// ```compile_fail,E0382
 /// use stm_backends::Tl2;
 /// use stm_host::{Manager, PoolStore, Reservation};
-/// fn duplicate(r: Reservation<'_, PoolStore<Tl2,13,2,1,1>>, cx: &mut Manager<Tl2>) {
+/// fn duplicate(r: Reservation<'_, PoolStore<Tl2,14,2,1,1>>, cx: &mut Manager<Tl2>) {
 ///     let prepared = r.prepare(cx);
 ///     let _ = r.cancel(cx);
 /// }
@@ -232,7 +233,7 @@ pub struct Prepared<'a, O: PoolOwner> {
 /// ```compile_fail,E0599
 /// use stm_backends::Tl2;
 /// use stm_host::{Cancellation, Manager, PoolStore};
-/// fn restart(r: Cancellation<'_, PoolStore<Tl2,13,2,1,1>>, cx: &mut Manager<Tl2>) {
+/// fn restart(r: Cancellation<'_, PoolStore<Tl2,14,2,1,1>>, cx: &mut Manager<Tl2>) {
 ///     let _ = r.publish(cx);
 /// }
 /// ```
@@ -325,14 +326,19 @@ impl<
     /// any stranded reservation, and yield only published cells in slot order.
     /// Discard a poisoned store without trusting its contents.
     pub fn into_values(self) -> Result<([u32; N], impl Iterator<Item = u32>), GrowthError> {
-        let table = self
-            .store
-            .table
-            .into_inner()
-            .map_err(|_| GrowthError::Poisoned)?;
+        let table = self.store.table;
+        if table.issued.is_poisoned() {
+            return Err(GrowthError::Poisoned);
+        }
+        let published = table.current().published();
         Ok((
             B::into_values(self.store.fixed),
-            table.segments.into_iter().flatten().map(B::into_value),
+            table
+                .segments
+                .into_iter()
+                .take(published)
+                .flat_map(|d| d.cells.into_inner().expect("published segment"))
+                .map(B::into_value),
         ))
     }
 

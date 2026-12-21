@@ -1162,6 +1162,12 @@ impl Program {
             };
             // The capped counts cannot exceed the verified instruction count.
             let extra = |n: u32| u64::from(n).min(size).saturating_sub(1) as u32;
+            // Dynamic owners validate the pinned mapping once at begin.
+            // This log entry is separate from the DSL-addressable region.
+            if arg.is_segmented() {
+                effects.extra_reads += u32::from(effects.reads & (1 << i) != 0);
+                effects.reads |= 1 << i;
+            }
             effects.extra_reads += extra(reads[i]);
             effects.extra_writes += extra(writes[i]);
         }

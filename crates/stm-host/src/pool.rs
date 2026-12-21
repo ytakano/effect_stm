@@ -3,7 +3,7 @@
 mod growth;
 pub use growth::*;
 
-use crate::{InitError, Store};
+use crate::{Descriptor, InitError, Snapshot, Store};
 use std::sync::{
     Mutex, TryLockError,
     atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
@@ -12,7 +12,7 @@ use stm::{
     FreeList, PoolOwner, SegmentedPool,
     segmented::{Layout, NodeCells, Policy as Kind, SegmentedPolicy, header::*},
 };
-use stm_spi::{BeginError, SegmentedBackend, SegmentedStore};
+use stm_spi::{Attempt, BeginError, SegmentedBackend, SegmentedStore};
 
 pub struct PoolStore<
     B: SegmentedBackend,
@@ -32,7 +32,7 @@ pub struct PoolStore<
     node: std::marker::PhantomData<(T, M)>,
 }
 
-/// Snapshot taken under the table borrow. This does not read the STM header.
+/// Snapshot taken under management serialization. This does not read the STM header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolStorage {
     pub published: usize,
@@ -93,7 +93,7 @@ impl<
             return None;
         }
         let base = size_of::<Self>() as u128
-            + S as u128 * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>()) as u128;
+            + S as u128 * (size_of::<Descriptor<B::Cell>>() + size_of::<Vec<u32>>()) as u128;
         let segment = width as u128 * size_of::<B::Cell>() as u128;
         let history = L as u128 * size_of::<u32>() as u128;
         let used = base + high as u128 * history + k as u128 * segment;
@@ -108,10 +108,29 @@ impl<
         })
     }
 
+    fn begin_pinned<'a, const R: usize, const W: usize>(
+        &'a self,
+        cx: &'a mut B::Scratch<R, W>,
+        guard: crate::Guard<'a, B::Cell>,
+    ) -> Result<<Self as SegmentedStore>::Tx<'a, R, W>, BeginError> {
+        let generation = guard.snapshot.generation();
+        let mut tx =
+            B::begin_with_segments(&self.store.fixed, cx, guard).map_err(BeginError::Fault)?;
+        // The STM read also participates in subsequent validation. Between
+        // commit and table installation an old view cannot start a new body.
+        let error = match tx.read(self.header_base() + TABLE_GENERATION) {
+            Ok(observed) if observed == generation => return Ok(tx),
+            Ok(_) => crate::BUSY,
+            Err(fault) => BeginError::Fault(fault),
+        };
+        tx.abort();
+        Err(error)
+    }
+
     pub fn storage_info(&self) -> Result<PoolStorage, GrowthError> {
-        let table = self.store.table.try_read().map_err(lock_error)?;
+        let _management = self.store.table.issued.try_lock().map_err(lock_error)?;
         Ok(PoolStorage {
-            published: table.segments.len(),
+            published: self.store.table.current().published(),
             high_water: self.high_water.load(SeqCst),
             retiring_bytes: if self.retiring.load(SeqCst) {
                 (self.store.width * size_of::<B::Cell>()) as u64
@@ -124,19 +143,22 @@ impl<
     /// Last saved generation, not the current generation of a published node.
     #[cfg(feature = "test-hooks")]
     pub fn saved_generation(&self, id: usize, offset: usize) -> Option<u32> {
-        let _table = self.store.table.try_read().ok()?;
+        let _table = self.store.table.issued.try_lock().ok()?;
         self.history.try_lock().ok()?.get(id)?.get(offset).copied()
     }
 
     #[cfg(feature = "test-hooks")]
     pub fn segment_address(&self, id: usize) -> Option<usize> {
+        let table = &self.store.table;
+        let guard = table.acquire(false).ok()?;
         Some(
-            self.store
-                .table
-                .try_read()
-                .ok()?
+            guard
+                .view
                 .segments
                 .get(id)?
+                .cells
+                .borrow()
+                .as_ref()?
                 .as_ptr()
                 .addr(),
         )
@@ -176,7 +198,7 @@ impl<
         if N < layout.header_words()
             || width > (usize::MAX - N) / S
             || std::alloc::Layout::array::<B::Cell>(width).is_err()
-            || std::alloc::Layout::array::<Vec<B::Cell>>(S).is_err()
+            || std::alloc::Layout::array::<Descriptor<B::Cell>>(S).is_err()
             || std::alloc::Layout::array::<Vec<u32>>(S).is_err()
             || std::alloc::Layout::array::<u32>(L as usize).is_err()
         {
@@ -326,14 +348,15 @@ impl<
         set_bytes(header, USED_BYTES, used);
         set_bytes(header, BUDGET, budget);
         let mut store = Store::<B, N, S>::try_new(initial, width, &[])?;
-        let table = store.table.get_mut().expect("new unpublished table");
+        let table = &mut store.table;
+        *table.current.get_mut() = Snapshot::new(0, published).0;
         let mut history = Vec::new();
         history
             .try_reserve_exact(S)
             .map_err(|_| InitError::Allocation)?;
         for id in 0..published {
             history.push(zeroes(L as usize).map_err(|_| InitError::Allocation)?);
-            table.segments.push(
+            *table.segments[id].cells.get_mut() = Some(
                 Self::allocate(width, id as u32, Some(count), None)
                     .map_err(|_| InitError::Allocation)?,
             );
@@ -369,7 +392,8 @@ impl<
         &'a self,
         cx: &'a mut B::Scratch<R, W>,
     ) -> Result<Self::Tx<'a, R, W>, BeginError> {
-        self.store.begin(cx)
+        let guard = self.store.table.acquire(false)?;
+        self.begin_pinned(cx, guard)
     }
 }
 

@@ -5,7 +5,12 @@ use stm_spi::{Attempt, Fault, RebaseError, SegmentGuard, SegmentedRebase};
 pub(crate) struct Table<'a, C>(pub &'a [[C; 2]]);
 
 impl<C> SegmentGuard<C> for Table<'_, C> {
-    fn cell(&self, offset: usize) -> Option<&C> {
+    type Cell<'a>
+        = &'a C
+    where
+        Self: 'a,
+        C: 'a;
+    fn cell(&self, offset: usize) -> Option<Self::Cell<'_>> {
         self.0.get(offset / 2)?.get(offset % 2)
     }
 }
@@ -123,4 +128,116 @@ pub(crate) struct Limit<const MAX: u64>;
 impl<const MAX: u64> crate::atomic::Observer for Limit<MAX> {
     const COUNTER_LIMIT: u64 = MAX;
     fn step(_: crate::atomic::Step) {}
+}
+
+#[cfg(all(feature = "all-backends", feature = "test-hooks"))]
+mod pins {
+    use crate::layout::{Layout, Segments};
+    use crate::model::{self, Observer, Step};
+    use core::ops::Deref;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use stm_spi::{Attempt, Entry, Fault, SegmentGuard, SegmentedBackend};
+
+    // Private to one test. Record contract violations without panicking
+    // from instrumentation while locks are held or stores are in flight.
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    static AT_FIRST_STORE: AtomicUsize = AtomicUsize::new(0);
+    static LATE_ACCESS: AtomicBool = AtomicBool::new(false);
+
+    struct Trace;
+
+    impl Observer for Trace {
+        fn step(step: Step) {
+            if step == Step::Store(101) {
+                AT_FIRST_STORE.store(LIVE.load(SeqCst), SeqCst);
+            }
+        }
+    }
+
+    struct Pin<'a, C>(&'a C);
+
+    impl<C> Deref for Pin<'_, C> {
+        type Target = C;
+        fn deref(&self) -> &C {
+            if AT_FIRST_STORE.load(SeqCst) != 0 {
+                LATE_ACCESS.store(true, SeqCst);
+            }
+            self.0
+        }
+    }
+
+    impl<C> Drop for Pin<'_, C> {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, SeqCst);
+        }
+    }
+
+    struct Table<'a, C>(&'a [C]);
+
+    impl<C> SegmentGuard<C> for Table<'_, C> {
+        type Cell<'a>
+            = Pin<'a, C>
+        where
+            Self: 'a,
+            C: 'a;
+
+        fn cell(&self, offset: usize) -> Option<Self::Cell<'_>> {
+            if AT_FIRST_STORE.load(SeqCst) != 0 {
+                LATE_ACCESS.store(true, SeqCst);
+            }
+            let cell = self.0.get(offset)?;
+            LIVE.fetch_add(1, SeqCst);
+            Some(Pin(cell))
+        }
+    }
+
+    fn check<B: SegmentedBackend>(expected: usize) {
+        let store = B::init([10]);
+        let cells = [20, 30, 40].map(B::init_cell);
+        let mut cx = B::scratch::<3, 4>();
+        for abort in [true, false] {
+            let mut tx = B::begin_with_segments(&store, &mut cx, Table(&cells)).unwrap();
+            assert_eq!(tx.read(1), Ok(20));
+            assert_eq!(tx.read(3), Ok(40));
+            tx.write(0, 101).unwrap();
+            tx.write(1, 102).unwrap();
+            tx.write(2, 103).unwrap();
+            if abort {
+                assert_eq!(tx.write(4, 104), Err(Fault::OutOfBounds));
+                tx.abort();
+                assert_eq!(AT_FIRST_STORE.load(SeqCst), 0);
+            } else {
+                tx.commit().unwrap();
+                assert_eq!(AT_FIRST_STORE.swap(0, SeqCst), expected);
+            }
+            assert_eq!(LIVE.load(SeqCst), 0);
+            assert!(!LATE_ACCESS.load(SeqCst));
+        }
+        assert_eq!(B::into_values(store), [101]);
+        assert_eq!(cells.map(B::into_value), [102, 103, 40]);
+    }
+
+    #[test]
+    fn release_partial_borrows_and_resolve_before_first_store() {
+        let layout = Segments(Table(&[1]));
+        let entries = [0, 1].map(|slot| Entry {
+            slot,
+            value: 0,
+            metadata: (),
+        });
+        assert!(matches!(
+            layout.destinations::<2, _>(&[], &entries),
+            Err(Fault::OutOfBounds)
+        ));
+        assert_eq!(LIVE.load(SeqCst), 0);
+
+        check::<model::Global<Trace>>(2);
+        check::<model::Tl2<Trace>>(2);
+        check::<model::Norec<Trace>>(2);
+        check::<model::Dctl<Trace>>(2);
+        check::<model::Dcotl<Trace>>(2);
+        // The extra two borrows cover both reader-bit releases.
+        check::<model::TwoPlsf<Trace>>(4);
+        check::<model::Multiverse<Trace>>(2);
+    }
 }

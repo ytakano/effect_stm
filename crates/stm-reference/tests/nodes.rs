@@ -515,11 +515,11 @@ fn allocate_segmented(s: u32, l: u32, policy: PoolPolicy) -> stm_ir::VerifiedPro
 fn segmented_capacity_includes_all_heads_and_even_unused_bands() {
     use PoolPolicy::*;
     for (policy, capacity) in [
-        (FreeList, 13 + 3 * 17 * 3),
-        (WorkerFreeList(7), 19 + 3 * 17 * 3),
-        (Indexed, 13 + 3 * 17 * 4),
-        (Bitmap, 13 + 3 * 52),
-        (HierarchicalBitmap, 13 + 3 * 53),
+        (FreeList, 14 + 3 * 17 * 3),
+        (WorkerFreeList(7), 20 + 3 * 17 * 3),
+        (Indexed, 14 + 3 * 17 * 4),
+        (Bitmap, 14 + 3 * 52),
+        (HierarchicalBitmap, 14 + 3 * 53),
     ] {
         let p = allocate_segmented(3, 17, policy);
         for overflow in [false, true] {
@@ -551,12 +551,12 @@ fn segmented_search_stops_at_the_published_prefix() {
     use PoolPolicy::*;
     // The second leaf, child, index and partition head all point beyond n.
     for (policy, slot, word, reads) in [
-        (Bitmap, 64, 0, vec![4, 3, 64]),
-        (Bitmap, 64, 1 << 17, vec![4, 3, 64]),
-        (HierarchicalBitmap, 65, 2, vec![4, 3, 65]),
-        (HierarchicalBitmap, 65, 0, vec![4, 3, 65]),
-        (Indexed, 64, 18, vec![4, 3, 64]),
-        (WorkerFreeList(3), 2, 19, vec![4, 3, 2]),
+        (Bitmap, 65, 0, vec![4, 3, 65]),
+        (Bitmap, 65, 1 << 17, vec![4, 3, 65]),
+        (HierarchicalBitmap, 66, 2, vec![4, 3, 66]),
+        (HierarchicalBitmap, 66, 0, vec![4, 3, 66]),
+        (Indexed, 65, 18, vec![4, 3, 65]),
+        (WorkerFreeList(3), 2, 20, vec![4, 3, 2]),
     ] {
         let p = allocate_segmented(3, 17, policy);
         let mut store = Trace {
@@ -589,12 +589,12 @@ fn full_worker_number_selects_a_partition_before_wrapping() {
                 (4, 3),
                 (3, 2),
                 (2, 1),
-                (13, 0),
-                (14, 3),
-                (15, 0),
-                (17, 0),
-                (21, 0),
-                (23, 0),
+                (14, 0),
+                (15, 3),
+                (16, 0),
+                (18, 0),
+                (22, 0),
+                (24, 0),
             ],
             ..Trace::default()
         };
@@ -609,9 +609,9 @@ fn full_worker_number_selects_a_partition_before_wrapping() {
         .unwrap();
         assert_eq!(result.result, Ok(Output::U32(1)));
         let expected = match worker % 3 {
-            0 => vec![4, 3, 2, 15, 17],
-            1 => vec![4, 3, 13, 14, 21, 23],
-            _ => vec![4, 3, 14, 21, 23],
+            0 => vec![4, 3, 2, 16, 18],
+            1 => vec![4, 3, 14, 15, 22, 24],
+            _ => vec![4, 3, 15, 22, 24],
         };
         assert_eq!(store.reads, expected);
     }

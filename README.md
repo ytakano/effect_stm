@@ -11,7 +11,9 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 ホストが取引外で区画を確保し、固定部と公開済み区画を一つの試行で更新します。
 空き管理には `FreeList`、`Indexed`、`Bitmap`、`WorkerFreeList`、`HierarchicalBitmap` を選べます。
 [空の末尾区画の回収](crates/stm-host/README.md#空の末尾区画の回収)は明示的に1区画ずつ実行します。
-同じ区画番号を再利用するときも世代を引き継ぎます。32ビット版、`SeqCst` が対象です。
+通常試行は[区画表のスナップショット](crates/stm-host/README.md#区画表のスナップショット)をロックフリーで取得します。
+旧表を参照中でも論理回収でき、実体の解放待ちを示す `Retired` が返ったときは管理側が
+`try_reclaim` を呼びます。同じ区画番号を再利用するときも世代を引き継ぎます。32ビット版、`SeqCst` が対象です。
 [管理領域の決め方](crates/stm-host/README.md#区画の配置と管理領域の決め方)、
 [型付きリストの例と履歴の再生](crates/stm-conformance/README.md#区画をまたぐ型付きリスト)、
 [方式別のメモリ費用](crates/stm-host/README.md#型付きリストのメモリ費用)、

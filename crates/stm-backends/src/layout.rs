@@ -1,25 +1,43 @@
 //! Slot resolution shared by the fixed and segmented store paths.
 //! Only these two internal implementations provide publication code.
 
+use core::ops::Deref;
 use stm_spi::{Entry, Fault, SegmentGuard};
 
 pub struct Segments<G>(pub G);
+
+/// Keep every borrow alive, but finish even external Deref calls before
+/// publication. Only the returned internal lookup runs during writeback.
+pub trait Destinations<C> {
+    fn lookup<'a>(&'a self) -> impl Fn(usize, usize) -> &'a C
+    where
+        C: 'a;
+}
 
 pub trait Layout<C> {
     #[cfg(feature = "2plsf-bounded")]
     const SEGMENTED: bool;
 
-    fn get<'a>(&'a self, fixed: &'a [C], slot: usize) -> Result<&'a C, Fault>;
+    fn get<'a>(&'a self, fixed: &'a [C], slot: usize)
+    -> Result<impl Deref<Target = C> + 'a, Fault>;
 
-    /// Resolve a nonempty log before publication, including reader releases.
-    /// The returned lookup is internal and used in unchanged log order.
+    /// Pin a nonempty log in unchanged order, including reader releases.
     fn destinations<'a, const W: usize, M>(
         &'a self,
         fixed: &'a [C],
         entries: &[Entry<M>],
-    ) -> Result<impl Fn(usize, usize) -> &'a C, Fault>
+    ) -> Result<impl Destinations<C> + 'a, Fault>;
+}
+
+impl<C> Destinations<C> for &[C] {
+    #[inline]
+    fn lookup<'a>(&'a self) -> impl Fn(usize, usize) -> &'a C
     where
-        C: 'a;
+        C: 'a,
+    {
+        // Every entry was checked at read or write time. No extra stack array.
+        move |_, slot| &self[slot]
+    }
 }
 
 impl<C> Layout<C> for () {
@@ -27,7 +45,11 @@ impl<C> Layout<C> for () {
     const SEGMENTED: bool = false;
 
     #[inline]
-    fn get<'a>(&'a self, fixed: &'a [C], slot: usize) -> Result<&'a C, Fault> {
+    fn get<'a>(
+        &'a self,
+        fixed: &'a [C],
+        slot: usize,
+    ) -> Result<impl Deref<Target = C> + 'a, Fault> {
         fixed.get(slot).ok_or(Fault::OutOfBounds)
     }
 
@@ -36,12 +58,40 @@ impl<C> Layout<C> for () {
         &'a self,
         fixed: &'a [C],
         _: &[Entry<M>],
-    ) -> Result<impl Fn(usize, usize) -> &'a C, Fault>
+    ) -> Result<impl Destinations<C> + 'a, Fault> {
+        Ok(fixed)
+    }
+}
+
+enum CellRef<'a, C, P> {
+    Fixed(&'a C),
+    Segment(P),
+}
+
+impl<C, P: Deref<Target = C>> Deref for CellRef<'_, C, P> {
+    type Target = C;
+
+    #[inline]
+    fn deref(&self) -> &C {
+        match self {
+            Self::Fixed(cell) => cell,
+            Self::Segment(pin) => pin,
+        }
+    }
+}
+
+impl<C, P: Deref<Target = C>, const W: usize> Destinations<C> for [Option<P>; W] {
+    fn lookup<'a>(&'a self) -> impl Fn(usize, usize) -> &'a C
     where
         C: 'a,
     {
-        // Every entry was checked at read or write time. No extra stack array.
-        Ok(move |_, slot| &fixed[slot])
+        let first = self[0].as_deref().expect("nonempty log");
+        let mut cells = [first; W];
+        for (dst, pin) in cells.iter_mut().zip(self).skip(1) {
+            let Some(cell) = pin.as_deref() else { break };
+            *dst = cell;
+        }
+        move |index, _| cells[index]
     }
 }
 
@@ -50,11 +100,18 @@ impl<C, G: SegmentGuard<C>> Layout<C> for Segments<G> {
     const SEGMENTED: bool = true;
 
     #[inline]
-    fn get<'a>(&'a self, fixed: &'a [C], slot: usize) -> Result<&'a C, Fault> {
+    fn get<'a>(
+        &'a self,
+        fixed: &'a [C],
+        slot: usize,
+    ) -> Result<impl Deref<Target = C> + 'a, Fault> {
         if slot < fixed.len() {
-            Ok(&fixed[slot])
+            Ok(CellRef::Fixed(&fixed[slot]))
         } else {
-            self.0.cell(slot - fixed.len()).ok_or(Fault::OutOfBounds)
+            self.0
+                .cell(slot - fixed.len())
+                .map(CellRef::Segment)
+                .ok_or(Fault::OutOfBounds)
         }
     }
 
@@ -62,16 +119,11 @@ impl<C, G: SegmentGuard<C>> Layout<C> for Segments<G> {
         &'a self,
         fixed: &'a [C],
         entries: &[Entry<M>],
-    ) -> Result<impl Fn(usize, usize) -> &'a C, Fault>
-    where
-        C: 'a,
-    {
-        // Called only for nonempty logs. Never call the external guard
-        // during writeback, even for TL2's second pass over the locks.
-        let mut cells = [self.get(fixed, entries[0].slot)?; W];
-        for (dst, entry) in cells.iter_mut().zip(entries).skip(1) {
-            *dst = self.get(fixed, entry.slot)?;
+    ) -> Result<impl Destinations<C> + 'a, Fault> {
+        let mut pins = [const { None }; W];
+        for (dst, entry) in pins.iter_mut().zip(entries) {
+            *dst = Some(self.get(fixed, entry.slot)?);
         }
-        Ok(move |index, _| cells[index])
+        Ok(pins)
     }
 }

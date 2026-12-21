@@ -4,7 +4,7 @@
 //! publishes nothing. Successful updates serialize at reservation, once
 //! every original observation is confirmed to hold there.
 
-use crate::layout::{Layout, Segments};
+use crate::layout::{Destinations, Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
     diagnostics::{Counts, Diagnostics},
@@ -364,9 +364,10 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
     fn publish(&self, version: u32) -> Result<(), Fault> {
         // The log stays in lock order throughout both publication passes.
         let writes = self.scratch.log.writes();
-        let cell = self
+        let pins = self
             .layout
             .destinations::<W, _>(&self.store.cells, writes)?;
+        let cell = pins.lookup();
         for (i, entry) in writes.iter().enumerate() {
             atomic::store::<H>(&cell(i, entry.slot).value, entry.value);
         }

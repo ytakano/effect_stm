@@ -22,7 +22,9 @@ pub mod header {
     pub const USED_BYTES: usize = 7;
     pub const RESERVED_BYTES: usize = 9;
     pub const BUDGET: usize = 11;
-    pub const WORDS: usize = 13;
+    /// Published mapping, independent of the reservation epoch and node generations.
+    pub const TABLE_GENERATION: usize = 13;
+    pub const WORDS: usize = TABLE_GENERATION + 1;
 }
 
 /// A shape tag carried by the store and the generated binding.
@@ -82,6 +84,9 @@ impl<O: PoolOwner<Pool = K>, K: PoolShape> Handle<'_, O, K> {
 /// issue a distinct ID at construction. The ID and shape are immutable.
 /// Never reuse an ID, even after moving or dropping a store. Only verified
 /// transactions may access managed words via the low-level attempt SPI.
+/// A dynamic owner must read and validate TABLE_GENERATION against the
+/// pinned table in begin, before returning the attempt. READ_BOUND includes
+/// this one owner read. Immutable owners may omit the check.
 /// Direct application writes to the header or node storage are forbidden.
 pub trait PoolOwner: SegmentedStore + Sized {
     type Pool;

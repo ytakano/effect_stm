@@ -5,11 +5,14 @@ use crate::schedule::emit;
 use std::{
     cell::Cell,
     marker::PhantomData,
+    ops::Deref,
     sync::atomic::{AtomicUsize, Ordering::SeqCst},
 };
 use stm_spi::{Backend, SegmentGuard};
 
 thread_local! {
+    static FORGET_VIEW: Cell<bool> = const { Cell::new(false) };
+    static RECLAIMED: Cell<Option<Vec<u8>>> = const { Cell::new(None) };
     static NEXT: Cell<u8> = const { Cell::new(0) };
     static LAST: Cell<Option<[u8; MAX - N]>> = const { Cell::new(None) };
     static FAULT: Cell<Option<Action>> = const { Cell::new(None) };
@@ -19,6 +22,16 @@ thread_local! {
 
 pub(super) fn reset() {
     NEXT.set(0);
+}
+
+pub(super) fn reclaim(run: impl FnOnce()) -> Vec<u8> {
+    RECLAIMED.set(Some(Vec::new()));
+    run();
+    RECLAIMED.take().unwrap()
+}
+
+pub(super) fn forget_next_view() {
+    FORGET_VIEW.set(true);
 }
 
 pub(super) fn last() -> [u8; MAX - N] {
@@ -34,8 +47,8 @@ pub(super) fn request(action: Action, scheme: Scheme, run: impl FnOnce() -> Repo
     let report = run();
     FAULT.set(None);
     FIRST_RETIRED.set(false);
-    // Management attempts return from SPI with the owner still holding
-    // the table. The first destructor also witnesses unlock on removal.
+    // The manager releases its lock after SPI cleanup. For immediate
+    // retirement the first destructor witnesses this transition instead.
     if action.management() && LAST.get().is_some() {
         emit(Mark::Released);
     }
@@ -105,6 +118,10 @@ impl<C> Drop for Tagged<C> {
                 emit(Mark::Retiring);
             }
             drop(value);
+            if let Some(mut tags) = RECLAIMED.take() {
+                tags.push(self.identity());
+                RECLAIMED.set(Some(tags));
+            }
             emit(Mark::Dropped(self.identity()));
         }
     }
@@ -112,9 +129,26 @@ impl<C> Drop for Tagged<C> {
 
 pub(super) struct View<G>(G);
 
+pub(super) struct ViewCell<T>(T);
+
+impl<C, T: Deref<Target = Tagged<C>>> Deref for ViewCell<T> {
+    type Target = C;
+
+    fn deref(&self) -> &C {
+        // Only consuming paths take the value, after all borrows end.
+        self.0.value.as_ref().unwrap()
+    }
+}
+
 impl<C, G: SegmentGuard<Tagged<C>>> SegmentGuard<C> for View<G> {
-    fn cell(&self, offset: usize) -> Option<&C> {
-        self.0.cell(offset)?.value.as_ref()
+    type Cell<'a>
+        = ViewCell<G::Cell<'a>>
+    where
+        Self: 'a,
+        C: 'a;
+
+    fn cell(&self, offset: usize) -> Option<Self::Cell<'_>> {
+        self.0.cell(offset).map(ViewCell)
     }
 }
 
@@ -156,8 +190,14 @@ impl<B: SegmentedBackend> SegmentedBackend for Observed<B> {
         scratch: &'a mut B::Scratch<R, W>,
         guard: G,
     ) -> Result<Self::SegmentTx<'a, S, R, W, G>, Fault> {
+        // Isolate a forgotten table registration from backend locks and
+        // participant state. Only the maintenance rejection test uses this.
+        if FORGET_VIEW.replace(false) {
+            std::mem::forget(guard);
+            return Err(Fault::Conflict(ConflictReason::Begin));
+        }
         // Inspect identity only. All contents are accessed through SPI.
-        let mut ids = std::array::from_fn(|i| guard.cell(i).map_or(0, Tagged::identity));
+        let mut ids = std::array::from_fn(|i| guard.cell(i).map_or(0, |cell| cell.identity()));
         if guard.cell(MAX - N).is_some() {
             ids.fill(u8::MAX);
         }
@@ -168,6 +208,34 @@ impl<B: SegmentedBackend> SegmentedBackend for Observed<B> {
             tx.as_ref().map(|_| ()).map_err(|f| *f),
         )));
         tx.map(Live)
+    }
+}
+
+impl<B: stm_spi::Rebase> stm_spi::Rebase for Observed<B> {
+    fn rebase<const N: usize>(store: &mut B::Store<N>) -> Result<(), stm::RebaseError> {
+        B::rebase(store)
+    }
+}
+
+// These six backends check and reset per-cell metadata independently.
+// Forward each tagged cell without copying or moving its wrapped value.
+impl<B: stm_spi::SegmentedRebase> stm_spi::SegmentedRebase for Observed<B> {
+    fn fixed_word<const N: usize>(store: &mut B::Store<N>, slot: usize) -> Option<u32> {
+        B::fixed_word(store, slot)
+    }
+
+    fn check_segment(cells: &[Self::Cell], prepared: bool) -> Result<(), stm::RebaseError> {
+        for cell in cells {
+            let value = cell.value.as_ref().ok_or(stm::RebaseError::Mismatch)?;
+            B::check_segment(std::slice::from_ref(value), prepared)?;
+        }
+        Ok(())
+    }
+
+    fn reset_segment(cells: &mut [Self::Cell]) {
+        for cell in cells {
+            B::reset_segment(cell.value.as_mut_slice());
+        }
     }
 }
 

@@ -21,7 +21,7 @@ pub enum Op {
     Refill(Pair, bool),
 }
 
-pub const FIXED: usize = 16;
+pub const FIXED: usize = 17;
 pub const MAX: usize = FIXED + 3 * 12;
 pub type Image = [u32; MAX];
 
@@ -58,6 +58,8 @@ pub struct State {
     pub k: usize,
     pub high_water: usize,
     pub epoch: u32,
+    pub table_generation: u32,
+    pub next_table_generation: u32,
     pub reserved: bool,
     pub budget: u64,
     pub(super) segment: u64,
@@ -78,6 +80,8 @@ impl State {
             budget,
             segment,
             epoch: 0,
+            table_generation: 0,
+            next_table_generation: 1,
             reserved: false,
             nodes: [Node::default(); 6],
             free: (0..2 * k).rev().collect(),
@@ -87,6 +91,8 @@ impl State {
     }
 
     pub fn publish(&mut self) {
+        self.table_generation = self.next_table_generation;
+        self.next_table_generation += 1;
         assert!(self.k < 3 && self.reserved);
         let first = 2 * self.k;
         self.free.extend([first + 1, first]);
@@ -188,6 +194,7 @@ impl State {
         cells[base + 4] = self.k as u32;
         cells[base + 5] = if self.reserved { self.k as u32 + 1 } else { 0 };
         cells[base + 6] = self.epoch;
+        cells[base + 13] = self.table_generation;
         let used = self.budget
             - (3 - self.k) as u64 * self.segment
             - (3 - self.high_water) as u64 * HISTORY;
@@ -215,7 +222,7 @@ impl State {
             match self.scheme {
                 Scheme::List | Scheme::Workers => {
                     let slot = if matches!(self.scheme, Scheme::Workers) && i % 4 != 0 {
-                        12 + i % 4
+                        13 + i % 4
                     } else {
                         base + 2
                     };

@@ -62,18 +62,27 @@ fn read_all(tx: &mut impl Attempt, scheme: Scheme, image: &mut Image) -> Result<
 fn snapshot<B: SegmentedBackend, M: Driver>(db: &Db<B, M>) -> Image {
     let mut scratch = B::scratch::<MAX, 0>();
     let mut image = [0; MAX];
-    let mut tx = db.begin(&mut scratch).unwrap();
-    let k = match read_all(&mut tx, M::SCHEME, &mut image) {
+    let mut read = || {
+        let mut tx = db.begin(&mut scratch).map_err(|e| match e {
+            BeginError::Fault(f) => f,
+            BeginError::Poisoned => panic!("poisoned store"),
+        })?;
+        match read_all(&mut tx, M::SCHEME, &mut image) {
+            Ok(k) => tx.commit().map(|_| k),
+            Err(f) => {
+                tx.abort();
+                Err(f)
+            }
+        }
+    };
+    let k = match read() {
         Err(Fault::Conflict(ConflictReason::Read))
             if matches!(B::ID, "dctl-bounded" | "dcotl-bounded") =>
         {
-            tx.abort();
-            tx = db.begin(&mut scratch).unwrap();
-            read_all(&mut tx, M::SCHEME, &mut image).unwrap()
+            read().unwrap()
         }
         result => result.unwrap(),
     };
-    tx.commit().unwrap();
     let mut tx = db.begin(&mut scratch).unwrap();
     assert_eq!(
         tx.read(N + k as usize * M::SCHEME.width()),
@@ -332,6 +341,19 @@ pub(super) fn execute<B: SegmentedBackend, M: Driver>(
     };
     let result = check::validate(case, state, &run);
     if let Ok(final_state) = result {
+        if run.final_status.retiring > 0 {
+            let bytes = state.bytes;
+            let tags = instrument::reclaim(|| {
+                assert_eq!(
+                    db.try_reclaim(),
+                    Ok(Some(TrimOutcome::Removed { id: 1, bytes }))
+                );
+            });
+            let width = M::SCHEME.width();
+            assert_eq!(tags, state.tags(false)[width..2 * width]);
+            assert_eq!(status(&db), Some(final_state.status(false)));
+        }
+        assert_eq!(db.try_reclaim(), Ok(None));
         let mut workers = workers.map(|w| w.into_inner().unwrap());
         recover(
             &db,
@@ -358,6 +380,9 @@ pub(super) fn interrupt_at_drop(run: &Run) -> Option<String> {
 
 pub(super) fn smoke<B: SegmentedBackend, M: Driver>() {
     for &case in CASES {
+        if matches!(case.0, "alloc" | "republish-alloc") {
+            retry_after_switch::<Observed<B>, M>(case);
+        }
         for prefix in ["", "1", "001", "110"] {
             let (run, result) = execute::<B, M>(case, prefix, Mode::Sample);
             assert!(
@@ -384,6 +409,140 @@ pub(super) fn smoke<B: SegmentedBackend, M: Driver>() {
             }
         }
     }
+}
+
+// Exercise a real generated retry outside the single-attempt exploration.
+// Worker 1 has the old table but has not yet entered the backend. The
+// manager must finish before we let it perform even its first STM read.
+fn retry_after_switch<B: SegmentedBackend, M: Driver>(case: Case) {
+    use Event::*;
+    use Mark::*;
+    instrument::reset();
+    let mut state = State::new::<B, M>(case.1);
+    let db = Db::<B, M>::try_new([0; N], 2, state.budget).unwrap();
+    let (_, right) = setup(&db, case);
+    let pending = Mutex::new(right);
+    let old = state.tags(false);
+    let [change, user] = case.2;
+    assert_eq!(snapshot(&db), state.published());
+    let shortage = if change == Trim {
+        let err = M::call(&db, &mut Context::new(), Two).result.unwrap_err();
+        assert_eq!(
+            err,
+            SegmentedError::PoolExhausted {
+                owner: db.owner_id(),
+                required: 2
+            }
+        );
+        Some(err)
+    } else {
+        None
+    };
+    let mut managed = state.apply(change);
+    let bytes = state.bytes;
+    if change == Trim {
+        managed = Answer::Trimmed(Ok(TrimOutcome::Retired { id: 1, bytes }));
+    }
+    let new = state.tags(false);
+    let status_after = state.status(change == Trim);
+    let schedule = schedule::drive(
+        "110",
+        Mode::Sample,
+        &|id| {
+            instrument::request(case.2[id], M::SCHEME, || {
+                if id == 0 {
+                    let mut worker = Worker::new::<M>();
+                    let r = submit(&db, &mut worker, change, None, &pending);
+                    assert_eq!(r, managed.report());
+                    assert_eq!(status(&db), Some(status_after));
+                    if let Some(shortage) = shortage {
+                        assert_eq!(db.try_reclaim(), Err(GrowthError::InProgress));
+                        let r = db.reserve(shortage, &mut worker.growth);
+                        assert_eq!(
+                            (r.result.unwrap_err(), r.attempts, r.conflicts),
+                            (GrowthError::InProgress, 1, 0)
+                        );
+                        assert_eq!(status(&db), Some(status_after));
+                    }
+                    return r;
+                }
+                let r = M::call_with(
+                    &db,
+                    &mut Context::new(),
+                    user,
+                    Policy::max_attempts(2).unwrap(),
+                );
+                Report {
+                    answer: Answer::User(r.result),
+                    attempts: r.attempts,
+                    conflicts: r.conflicts,
+                }
+            });
+        },
+        || status(&db),
+    );
+    let mut calls = schedule
+        .trace
+        .iter()
+        .filter_map(|&(id, mark)| match (id, mark) {
+            (1, Spi(Atomic(_)) | Probe(_)) => None,
+            (1, mark) => Some(mark),
+            _ => None,
+        });
+    let generation = M::SCHEME.base() + 13;
+    let stale = if state.deferred {
+        Err(Fault::Conflict(ConflictReason::Read))
+    } else {
+        Ok(state.table_generation)
+    };
+    for expected in [
+        Invoke,
+        Acquired(old),
+        Spi(Began(Ok(()))),
+        Spi(Read(generation)),
+        Spi(ReadOut(stale)),
+        Spi(Abort),
+        Spi(Aborted),
+        Acquired(new),
+        Spi(Began(Ok(()))),
+        Spi(Read(generation)),
+        Spi(ReadOut(Ok(state.table_generation))),
+    ] {
+        assert_eq!(
+            calls.next(),
+            Some(expected),
+            "{} {:?} {}",
+            B::ID,
+            M::SCHEME,
+            case.0
+        );
+    }
+    let mut answer = state.apply(user);
+    if let Answer::User(Err(SegmentedError::PoolExhausted { owner, .. })) = &mut answer {
+        *owner = db.owner_id();
+    }
+    assert_eq!(
+        calls.next_back(),
+        Some(Returned(Report {
+            answer,
+            attempts: 2,
+            conflicts: 1
+        }))
+    );
+    assert_eq!(status(&db), Some(status_after));
+    assert_eq!(snapshot(&db), state.published());
+    let dropped = instrument::reclaim(|| {
+        let expected = (change == Trim).then_some(TrimOutcome::Removed { id: 1, bytes });
+        assert_eq!(db.try_reclaim(), Ok(expected));
+        assert_eq!(db.try_reclaim(), Ok(None));
+    });
+    let width = M::SCHEME.width();
+    if change == Trim {
+        assert_eq!(dropped, old[width..2 * width]);
+    } else {
+        assert!(dropped.is_empty());
+    }
+    assert_eq!(status(&db), Some(state.status(false)));
 }
 
 // A separate directed check can submit a fresh request on DCTL's next
@@ -431,8 +590,7 @@ fn use_during_release<B: SegmentedBackend, M: Driver>(case: Case, cut: &str) {
     assert_eq!(snapshot(&db), state.published());
 }
 
-// Parking and rebase have no STM operation of their own. Use the
-// unwrapped cells of the six rebasable backends for this separate test.
+// Exercise parking and maintenance outside the single-attempt exploration.
 mod parking {
     use super::*;
     use std::{cell::Cell, sync::mpsc, time::Duration};
@@ -505,12 +663,115 @@ mod parking {
         assert_eq!(db.segment_address(0), Some(address));
     }
 
+    // Hold a registration for K=1 without any backend locks. Once K=2
+    // has been installed and a fresh replacement is parked, looking at
+    // the current prefix alone would incorrectly allow maintenance.
+    fn forgotten<B: SegmentedRebase, M: Driver>() {
+        use stm::RebaseError::Locked;
+        instrument::reset();
+        let case = Case("forgotten", Readd, [Publish(false), Peek]);
+        let mut state = State::new::<B, M>(case.1);
+        let mut db = Db::<B, M>::try_new([0; N], 2, state.budget).unwrap();
+        let (_, Some(Right::Ready(ready))) = setup(&db, case) else {
+            unreachable!()
+        };
+        assert_eq!(snapshot(&db), state.published());
+        instrument::forget_next_view();
+        assert_eq!(
+            db.begin(&mut B::scratch::<1, 0>()).err(),
+            Some(BeginError::Fault(Fault::Conflict(ConflictReason::Begin)))
+        );
+        let mut manager = Manager::new(policy()).unwrap();
+        ready.publish(&mut manager).result.unwrap();
+        state.apply(Publish(false));
+        assert_eq!(snapshot(&db), state.published());
+        let shortage = M::call(&db, &mut Context::new(), Two).result.unwrap_err();
+        db.reserve(shortage, &mut manager)
+            .result
+            .unwrap()
+            .unwrap()
+            .prepare(&mut manager)
+            .unwrap()
+            .park()
+            .unwrap();
+        state.apply(Reserve);
+        assert_eq!(snapshot(&db), state.published());
+        assert_eq!(db.rebase(), Err(Locked));
+        assert_eq!(db.resume_growth().err(), Some(Locked));
+        assert_eq!(snapshot(&db), state.published());
+        assert_eq!(status(&db), Some(state.status(false)));
+    }
+
+    // A normal pin ends on abort. Its retirement charge still remains
+    // until the manager explicitly reclaims the unreachable allocation.
+    fn deferred<B: SegmentedRebase, M: Driver>() {
+        use stm::RebaseError::Mismatch;
+        instrument::reset();
+        let case = Case("deferred", Vacant, [Trim, Inspect(false)]);
+        let mut state = State::new::<B, M>(case.1);
+        let mut db = Db::<B, M>::try_new([0; N], 2, state.budget).unwrap();
+        assert!(matches!(setup(&db, case), (None, None)));
+        let old = state.tags(false);
+        assert_eq!(snapshot(&db), state.published());
+        let schedule = schedule::drive(
+            "110",
+            Mode::Sample,
+            &|id| {
+                let action = case.2[id];
+                instrument::request(action, M::SCHEME, || {
+                    submit(
+                        &db,
+                        &mut Worker::new::<M>(),
+                        action,
+                        None,
+                        &Mutex::new(None),
+                    )
+                });
+            },
+            || status(&db),
+        );
+        state.apply(Trim);
+        let bytes = state.bytes;
+        let retired = Answer::Trimmed(Ok(TrimOutcome::Retired { id: 1, bytes }));
+        assert!(
+            schedule
+                .trace
+                .contains(&(0, Mark::Returned(retired.report())))
+        );
+        assert_eq!(status(&db), Some(state.status(true)));
+        assert_eq!(snapshot(&db), state.published());
+        assert_eq!(db.rebase(), Err(Mismatch));
+        assert_eq!(db.resume_growth().err(), Some(Mismatch));
+        assert_eq!(status(&db), Some(state.status(true)));
+        assert_eq!(snapshot(&db), state.published());
+        let tags = instrument::reclaim(|| {
+            assert_eq!(
+                db.try_reclaim(),
+                Ok(Some(TrimOutcome::Removed { id: 1, bytes }))
+            );
+        });
+        assert_eq!(tags, old[M::SCHEME.width()..2 * M::SCHEME.width()]);
+        db.rebase().unwrap();
+        assert!(db.resume_growth().unwrap().is_none());
+        assert_eq!(status(&db), Some(state.status(false)));
+        assert_eq!(snapshot(&db), state.published());
+        assert_eq!(M::call(&db, &mut Context::new(), Bump).result, Ok(41));
+        state.apply(Bump);
+        assert_eq!(snapshot(&db), state.published());
+    }
+
+    fn maintenance<B: SegmentedRebase, M: Driver>() {
+        park::<B, M>();
+        forgotten::<Observed<B>, M>();
+        deferred::<Observed<B>, M>();
+    }
+
     fn policies<B: SegmentedRebase>() {
-        park::<B, stm::FreeList>();
-        park::<B, stm::WorkerFreeList<2>>();
-        park::<B, stm::Indexed>();
-        park::<B, stm::Bitmap>();
-        park::<B, stm::HierarchicalBitmap>();
+        maintenance::<B, stm::FreeList>();
+        maintenance::<B, stm::WorkerFreeList<2>>();
+        maintenance::<B, stm::Indexed>();
+        maintenance::<B, stm::Bitmap>();
+        maintenance::<B, stm::HierarchicalBitmap>();
     }
 
     #[test]

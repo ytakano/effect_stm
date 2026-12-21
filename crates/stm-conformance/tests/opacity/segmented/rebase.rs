@@ -94,7 +94,12 @@ impl Serial {
             _ => User(Op::Push(record(60))),
         };
         let commit = !matches!(self, Self::Shortage);
-        let physical = check::table(Case("serial", Pending, [mode, Inspect]), initial, &trace);
+        let name = if matches!(self, Self::Reserve) {
+            "reserve"
+        } else {
+            "serial"
+        };
+        let physical = check::table(Case(name, Pending, [mode, Inspect]), initial, &trace);
         let logical = history::failure_with(initial, &trace, None, |_, from, to| {
             commit && *from == initial && *to == expected
         });
@@ -257,7 +262,7 @@ fn run_pair<B: SegmentedRebase>(
         None => (None, None),
     };
     let mut state = State::new::<Observed<B>>();
-    let mut db = Db::<Observed<B>>::try_new([0; 13], 1, state.budget).unwrap();
+    let mut db = Db::<Observed<B>>::try_new([0; 14], 1, state.budget).unwrap();
     let owner = db.owner_id();
     let mut workers = Workers::new();
     let pending = if c.fresh {
@@ -398,9 +403,9 @@ fn run_pair<B: SegmentedRebase>(
     }
     if matches!(damage, Some(Damage::RecoveredValue)) {
         use stm_spi::{Attempt, SegmentedStore};
-        let mut scratch = B::scratch::<0, 1>();
+        let mut scratch = B::scratch::<1, 1>();
         let mut tx = db.begin(&mut scratch).unwrap();
-        tx.write(18, 99).unwrap();
+        tx.write(19, 99).unwrap();
         tx.commit().unwrap();
     }
     let final_store = snapshot(&db);
@@ -502,7 +507,7 @@ fn exhaust<B: SegmentedRebase>() {
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join(format!("{}.txt", B::ID));
     let mut log = BufWriter::new(fs::File::create(&file).unwrap());
-    writeln!(log, "# {} SeqCst slots=21 sides=2 workers_per_side=2 attempts=1 retries=0 max_preemptions_per_side={PER_SIDE} forced_switches_excluded=true", B::ID).unwrap();
+    writeln!(log, "# {} SeqCst slots=22 sides=2 workers_per_side=2 attempts=1 retries=0 max_preemptions_per_side={PER_SIDE} forced_switches_excluded=true", B::ID).unwrap();
     let mut total = 0;
     let mut prefixes = 0;
     let mut shortest = None;
@@ -624,7 +629,7 @@ fn targeted<B: SegmentedRebase>() {
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join(format!("{}.late.txt", B::ID));
     let mut log = BufWriter::new(fs::File::create(&file).unwrap());
-    writeln!(log, "# {} SeqCst slots=21 sides=2 workers_per_side=2 attempts=1 retries=0 preemptions_per_side=2 forced_switches_excluded=true", B::ID).unwrap();
+    writeln!(log, "# {} SeqCst slots=22 sides=2 workers_per_side=2 attempts=1 retries=0 preemptions_per_side=2 forced_switches_excluded=true", B::ID).unwrap();
     let mut total = 0;
     let mut checked = 0;
     let mut late = [[0; 2]; 2];
@@ -780,7 +785,7 @@ fn reject_publication_of_uninitialized_data_after_a_recovered_failure() {
     let failure = |trace: &[Event]| Serial::Publish.failure(initial, pair.final_store, trace);
     assert_eq!(failure(&trace), None);
     let index = trace.iter().position(|&e| e == Event::Commit).unwrap();
-    trace.splice(index..index, [Event::Write(18, 99), Event::Wrote(Ok(()))]);
+    trace.splice(index..index, [Event::Write(19, 99), Event::Wrote(Ok(()))]);
     assert_eq!(failure(&trace), Some(trace.len()));
 }
 
@@ -795,7 +800,7 @@ fn reject_a_stale_boundary_and_an_aborted_read_after_the_cut() {
     state.apply(Op::Push(record(60)), 0).unwrap();
     let before = check::validate(c.before, &state, &pair.first).unwrap();
     assert!(connected(pair.first.final_store, pair.boundary, &before));
-    for slot in 0..21 {
+    for slot in 0..22 {
         let mut damaged = pair.boundary;
         damaged[slot] ^= 1;
         assert!(!connected(pair.first.final_store, damaged, &before));
@@ -803,7 +808,7 @@ fn reject_a_stale_boundary_and_an_aborted_read_after_the_cut() {
     let trace = &mut pair.second.schedule.trace;
     let slot = trace
         .iter()
-        .position(|e| *e == (1, Event::Read(14)))
+        .position(|e| *e == (1, Event::Read(15)))
         .unwrap();
     let response = slot
         + trace[slot..]

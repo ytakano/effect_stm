@@ -111,11 +111,11 @@ fn mixed_bounds_match_a_valid_specialization() {
     let bounds = (K, READ_BOUND, WRITE_BOUND);
     assert!(
         [
-            (55, 16, 16),
-            (61, 19, 16),
-            (55, 16, 15),
-            (62, 17, 17),
-            (52, 15, 15)
+            (55, 17, 16),
+            (61, 20, 16),
+            (55, 17, 15),
+            (62, 18, 17),
+            (52, 16, 15)
         ]
         .contains(&bounds),
         "{bounds:?}"
@@ -128,6 +128,6 @@ fn mixed_indexed_bounds_match_compiler_fixture() {
     type B = mixed::selected::Bounds<stm::Indexed>;
     assert_eq!(
         (B::PROGRAM_HASH, B::K, B::READ_BOUND, B::WRITE_BOUND),
-        (8746384112835863707, 52, 15, 15)
+        (764490073178909930, 52, 16, 15)
     );
 }

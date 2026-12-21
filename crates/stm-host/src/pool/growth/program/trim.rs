@@ -1,4 +1,4 @@
-//! Explicitly retire one empty trailing segment under a single table borrow.
+//! Explicitly retire one empty trailing segment under management serialization.
 use super::*;
 use GrowthError::{Capacity, InProgress, Mismatch};
 
@@ -14,6 +14,11 @@ pub enum TrimOutcome {
     Empty,
     InUse,
     KeptSpare,
+    /// No longer visible to new attempts. Call try_reclaim to release it.
+    Retired {
+        id: usize,
+        bytes: u64,
+    },
     /// The physical segment has already been released. Its history remains.
     Removed {
         id: usize,
@@ -61,13 +66,14 @@ impl<
             words += x.div_ceil(32u64 << (5 * d));
             d += 1;
         }
+        let header = WORDS as u64;
         let (lists, reads, writes) = match M::POLICY {
-            Kind::FreeList => (1, 13 + 2 * x, 4 + L as u64),
-            Kind::WorkerFreeList(j) => (j as u64, 12 + j as u64 + 2 * x, 4 + L as u64),
-            Kind::Indexed => (0, 13 + 2 * x, 4 + x),
-            Kind::Bitmap | Kind::HierarchicalBitmap => (0, 13 + x + words, 4 + h as u64),
+            Kind::FreeList => (1, header + 2 * x, 5 + L as u64),
+            Kind::WorkerFreeList(j) => (j as u64, header - 1 + j as u64 + 2 * x, 5 + L as u64),
+            Kind::Indexed => (0, header + 2 * x, 5 + x),
+            Kind::Bitmap | Kind::HierarchicalBitmap => (0, header + x + words, 5 + h as u64),
         };
-        let instructions = 64 + 32 * x + 8 * lists + 160 * words + 8 * h as u64;
+        let instructions = 66 + 32 * x + 8 * lists + 160 * words + 8 * h as u64;
         if instructions > u32::MAX as u64
             || reads > usize::MAX as u64
             || writes > usize::MAX as u64
@@ -99,8 +105,9 @@ impl<
         })
     }
 
-    /// Try the table once per attempt. Only conflicts consume retry budget.
-    /// No allocator is called while the table or the STM is borrowed.
+    /// Try management serialization once per attempt. Only conflicts retry.
+    /// On Retired, the owner must call try_reclaim after readers exit.
+    /// The remaining prefix stays available to ordinary attempts.
     pub fn try_trim<const R: usize, const W: usize>(
         &self,
         cx: &mut TrimManager<B, R, W>,
@@ -126,9 +133,10 @@ impl<
         spare: Spare,
         state: &mut AttemptState,
     ) -> Result<TrimOutcome, Failure> {
-        let mut table = self.store.table.try_write().map_err(crate::begin_error)?;
+        let table = &self.store.table;
+        let mut issued = table.issued.try_lock().map_err(crate::begin_error)?;
         let mut run = self.execution(
-            &table,
+            &mut issued,
             state,
             #[cfg(test)]
             &mut cx.manager.probe,
@@ -136,14 +144,24 @@ impl<
         if run.published > cx.max_published {
             return Err(Failure::Rejected(Capacity));
         }
-        for cells in &table.segments {
-            run.require(cells.len() == table.width, Mismatch)?;
+        for slot in &table.segments[..run.published] {
+            run.require(
+                slot.cells
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|cells| cells.len() == table.width),
+                Mismatch,
+            )?;
         }
         let n = run.published * L as usize;
         let nodes = &mut cx.nodes[..n];
         #[cfg(test)]
         run.probe.begin()?;
-        let mut tx = B::begin_with_segments(&self.store.fixed, &mut cx.manager.scratch, &*table)?;
+        let mut tx = B::begin_with_segments(
+            &self.store.fixed,
+            &mut cx.manager.scratch,
+            table.view(run.published),
+        )?;
         // Lock history only after verifying there is no reservation. A
         // preparer may be reading it without borrowing the segment table.
         let mut locked = None;
@@ -167,26 +185,38 @@ impl<
             run.require(previous.len() == L as usize, Mismatch)?;
             run.remove::<S, L, D>(&mut tx, nodes, previous, &header, spare)
         })();
-        // Both slices and the nonempty descriptor stack were validated before
-        // committing. Only slot-local copies and ownership transfers follow.
+        // Resolve both slices and the descriptor before any shared write.
         let plan = result.map(|outcome| {
             let copy = if let TrimOutcome::Removed { id, .. } = outcome {
                 let dest = locked.as_mut().expect("checked history")[id].as_mut_slice();
-                Some((dest, &nodes[n - L as usize..]))
+                Some((
+                    dest,
+                    &nodes[n - L as usize..],
+                    &table.segments[id],
+                    Snapshot::new(*run.issued, id),
+                ))
             } else {
                 None
             };
             (outcome, copy)
         });
         let (outcome, copy) = run.finish(tx, plan)?;
-        if let Some((dest, source)) = copy {
+        if let Some((dest, source, slot, next)) = copy {
             for (generation, word) in dest.iter_mut().zip(source) {
                 *generation = word >> 1;
             }
             self.retiring.store(true, SeqCst);
-            let retired = table.segments.pop().expect("committed nonempty tail");
+            #[cfg(test)]
+            run.probe.switch();
+            table.current.store(next.0, SeqCst);
             drop(locked);
-            drop(table);
+            let Some(retired) = Self::detach(slot) else {
+                return Ok(TrimOutcome::Retired {
+                    id: next.published(),
+                    bytes: run.cost.segment,
+                });
+            };
+            drop(issued);
             #[cfg(test)]
             if let Some(pause) = cx.before_drop.take() {
                 pause();
@@ -194,6 +224,36 @@ impl<
             self.release_retired(retired);
         }
         Ok(outcome)
+    }
+
+    // At most one tail may be retiring. A larger prefix could only have
+    // disappeared after its own users drained. Thus this counter covers
+    // every validated view that could still address the retired cells.
+    fn detach(slot: &Descriptor<B::Cell>) -> Option<Vec<B::Cell>> {
+        if slot.users.load(SeqCst) != 0 {
+            return None;
+        }
+        slot.cells.try_borrow_mut().ok()?.take()
+    }
+
+    /// Release a previously retired segment outside the STM and manager lock.
+    /// Return None if nothing is retiring, or InProgress while still pinned
+    /// or already being destroyed by another manager.
+    pub fn try_reclaim(&self) -> Result<Option<TrimOutcome>, GrowthError> {
+        let table = &self.store.table;
+        let manager = table.issued.try_lock().map_err(lock_error)?;
+        if !self.retiring.load(SeqCst) {
+            return Ok(None);
+        }
+        let id = table.current().published();
+        let slot = table.segments.get(id).ok_or(Mismatch)?;
+        let cells = Self::detach(slot).ok_or(InProgress)?;
+        drop(manager);
+        self.release_retired(cells);
+        Ok(Some(TrimOutcome::Removed {
+            id,
+            bytes: (table.width * size_of::<B::Cell>()) as u64,
+        }))
     }
 
     fn release_retired(&self, cells: Vec<B::Cell>) {
@@ -216,6 +276,7 @@ impl Execution<'_> {
         let bytes = |i: usize| u64::from(header[i]) | u64::from(header[i + 1]) << 32;
         self.require(
             header[PUBLISHED] as usize == self.published
+                && header[TABLE_GENERATION] == self.current.generation()
                 && header[FREE] as usize <= n
                 && bytes(BUDGET) == self.budget
                 && bytes(USED_BYTES) == self.cost.used
@@ -329,6 +390,8 @@ impl Execution<'_> {
             Kind::Indexed => self.trim_index(tx, nodes, free, m)?,
             Kind::Bitmap | Kind::HierarchicalBitmap => self.trim_bits(tx, nodes, m, last_free)?,
         }
+        let next = self.candidate(self.published - 1)?;
+        self.write(tx, TABLE_GENERATION, next.generation())?;
         self.write(tx, PUBLISHED, self.published as u32 - 1)?;
         self.write(tx, FREE, free - L)?;
         self.set_bytes(tx, USED_BYTES, self.cost.used - self.cost.segment)?;

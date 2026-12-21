@@ -1,7 +1,7 @@
 //! Global lock backend (`global-try`).
 
 use crate::atomic::{self, Native, Observer};
-use crate::layout::{Layout, Segments};
+use crate::layout::{Destinations, Layout, Segments};
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Fault, Log, Read};
 use stm_spi::{SegmentGuard, SegmentedBackend};
@@ -195,9 +195,10 @@ impl<'a, H: Observer, L, const N: usize, const R: usize, const W: usize> Tx<'a, 
     {
         let writes = self.scratch.log.writes();
         if !writes.is_empty() {
-            let cell = self
+            let pins = self
                 .layout
                 .destinations::<W, _>(&self.store.cells, writes)?;
+            let cell = pins.lookup();
             for (i, entry) in writes.iter().enumerate() {
                 atomic::store::<H>(cell(i, entry.slot), entry.value);
             }
@@ -233,7 +234,9 @@ impl<H: Observer, L: Layout<AtomicU32>, const N: usize, const R: usize, const W:
         let cell = self.layout.get(&self.store.cells, slot)?;
         match self.scratch.log.read(slot)? {
             Read::Pending(value) => Ok(value),
-            Read::Shared(observation) => observation.record(atomic::candidate::<H>(slot, cell), ()),
+            Read::Shared(observation) => {
+                observation.record(atomic::candidate::<H>(slot, &cell), ())
+            }
         }
     }
 

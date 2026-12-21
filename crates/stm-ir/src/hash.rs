@@ -250,7 +250,8 @@ impl VerifiedProgram {
                 Argument::Cell => hash.byte(0),
                 Argument::Scalar => hash.byte(1),
                 Argument::SegmentedPool(s, l, d, record) => {
-                    hash.byte(8);
+                    // Tag 8 described the 13-word header without a table generation.
+                    hash.byte(9);
                     match self.pool_policy() {
                         PoolPolicy::FreeList => hash.byte(0),
                         PoolPolicy::Bitmap => hash.byte(1),

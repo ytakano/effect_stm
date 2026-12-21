@@ -26,6 +26,8 @@ impl State {
 
     fn detach(&mut self, id: usize, saved: &mut [u32; 6]) {
         assert_eq!(self.k, id + 1);
+        self.table_generation = self.next_table_generation;
+        self.next_table_generation += 1;
         self.k = id;
         self.free.retain(|&i| i < 2 * id);
         for i in [2 * id, 2 * id + 1] {
@@ -60,10 +62,10 @@ impl<B: SegmentedBackend, M: Driver> Run<B, M> {
         let (db, state) = fixture::<B, M>(k);
         let bounds = Db::<B, M>::trim_bounds(3).unwrap();
         let expected = match M::SCHEME {
-            Scheme::List => (25, 6, 264),
-            Scheme::Workers => (28, 6, 288),
-            Scheme::Index => (25, 10, 256),
-            Scheme::Bits | Scheme::Hierarchy => (20, 5, 424),
+            Scheme::List => (26, 7, 266),
+            Scheme::Workers => (29, 7, 290),
+            Scheme::Index => (26, 11, 258),
+            Scheme::Bits | Scheme::Hierarchy => (21, 6, 426),
         };
         assert_eq!((bounds.reads, bounds.writes, bounds.instructions), expected);
         let p = policy().with_instruction_budget(bounds.instructions);
@@ -135,7 +137,7 @@ impl<B: SegmentedBackend, M: Driver> Run<B, M> {
             let top = *live.last().unwrap();
             let code = |i: usize| self.state.nodes[i].generation * 8 + i as u32 + 1;
             let root = code(top);
-            let mut scratch = B::scratch::<0, 3>();
+            let mut scratch = B::scratch::<1, 3>();
             let mut tx = self.db.begin(&mut scratch).unwrap();
             tx.write(M::SCHEME.state(prev) + 3, old.links[0]).unwrap();
             tx.write(M::SCHEME.state(id) + 3, root).unwrap();
@@ -194,30 +196,28 @@ impl<B: SegmentedBackend, M: Driver> Run<B, M> {
             self.state.reserved = false;
             self.verify();
         } else {
-            // A second publication attempt must reuse the already restored
-            // segment, including every generation in its private buffer.
-            let ready = if self.state.k < self.state.high_water {
-                let mut scratch = B::scratch::<0, 0>();
+            // A backend lock may require a second publication request.
+            // It must reuse the restored allocation and all node generations.
+            let r = if self.state.k < self.state.high_water {
+                let mut scratch = B::scratch::<1, 0>();
                 let held = self.db.begin(&mut scratch).unwrap();
-                let blocked = ready.publish(&mut self.growth);
+                let result = ready.publish(&mut self.growth);
                 held.abort();
-                let failure = blocked.result.unwrap_err();
-                assert_eq!(
-                    (failure.error, blocked.attempts, blocked.conflicts),
-                    (
-                        GrowthError::Stm(Error::RetryLimit {
-                            last: ConflictReason::Begin
-                        }),
-                        2,
-                        2
-                    )
-                );
-                self.verify();
-                failure.prepared
+                if let Some(last) = locks::reader_conflict::<B>() {
+                    let failure = result.result.unwrap_err();
+                    assert_eq!(
+                        (failure.error, result.attempts, result.conflicts),
+                        (GrowthError::Stm(Error::RetryLimit { last }), 2, 2)
+                    );
+                    self.state.next_table_generation += 2;
+                    self.verify();
+                    failure.prepared.publish(&mut self.growth)
+                } else {
+                    result
+                }
             } else {
-                ready
+                ready.publish(&mut self.growth)
             };
-            let r = ready.publish(&mut self.growth);
             assert_eq!((r.attempts, r.conflicts), (1, 0));
             r.result.unwrap();
             self.published();
@@ -291,23 +291,39 @@ fn cycles<B: SegmentedBackend, M: Driver>() {
         for _ in 0..6 {
             run.op(Op::Pop(false), 0).unwrap();
         }
-        let mut scratch = B::scratch::<1, 0>();
+        let mut scratch = B::scratch::<2, 0>();
         let mut held = run.db.begin(&mut scratch).unwrap();
         assert_eq!(held.read(M::SCHEME.base() + 4), Ok(3));
         let r = run.db.try_trim(&mut run.trimmer, Spare::None);
-        held.abort();
-        assert_eq!(
-            (r.result, r.attempts, r.conflicts),
-            (
-                Err(GrowthError::Stm(Error::RetryLimit {
-                    last: ConflictReason::Begin
-                })),
-                2,
-                2
-            )
-        );
+        if let Some(last) = locks::reader_conflict::<B>() {
+            held.abort();
+            assert_eq!(
+                (r.result, r.attempts, r.conflicts),
+                (Err(GrowthError::Stm(Error::RetryLimit { last })), 2, 2)
+            );
+            // 2PLSF fails at commit, after reserving the candidate generation.
+            if last == ConflictReason::WriteLock {
+                run.state.next_table_generation += 2;
+            }
+        } else {
+            let bytes = run.state.segment;
+            assert_eq!(
+                (r.result, r.attempts, r.conflicts),
+                (Ok(TrimOutcome::Retired { id: 2, bytes }), 1, 0)
+            );
+            assert_eq!(run.db.storage_info().unwrap().retiring_bytes, bytes);
+            assert_eq!(run.db.try_reclaim(), Err(GrowthError::InProgress));
+            held.abort();
+            assert_eq!(
+                run.db.try_reclaim(),
+                Ok(Some(TrimOutcome::Removed { id: 2, bytes }))
+            );
+            run.state.detach(2, &mut run.saved);
+            run.addresses[2] = None;
+        }
+        assert_eq!(run.db.try_reclaim(), Ok(None));
         run.verify();
-        for k in [2, 1, 0] {
+        for k in (0..run.state.k).rev() {
             run.trim(Spare::None).unwrap();
             assert_eq!(run.state.k, k);
         }

@@ -1,5 +1,7 @@
 //! Generated transactions on real stores, compared to a separate stack model.
 #![forbid(unsafe_code)]
+#[path = "segmented/locks.rs"]
+mod locks;
 #[path = "segmented_matrix/model.rs"]
 mod model;
 #[path = "segmented_matrix/trim.rs"]
@@ -99,18 +101,22 @@ fn snapshot<B: SegmentedBackend, M: Driver>(db: &Db<B, M>, n: usize) -> Image {
     // An independent DCTL reader can conflict once on the last writer's
     // tick. Its new snapshot then advances past that committed write.
     for attempt in 1..=2 {
-        let mut tx = db.begin(&mut scratch).unwrap();
-        let observed = (0..n).try_for_each(|slot| tx.read(slot).map(|v| seen[slot] = v));
-        if attempt == 1
+        let retry = attempt == 1
             && matches!(
                 B::ID,
                 "dctl-bounded"
                     | "dcotl-bounded"
                     | "dctl-bounded-diagnostic"
                     | "dcotl-bounded-diagnostic"
-            )
-            && observed == Err(Fault::Conflict(ConflictReason::Read))
-        {
+            );
+        let mut tx = match db.begin(&mut scratch) {
+            Err(stm_spi::BeginError::Fault(Fault::Conflict(ConflictReason::Read))) if retry => {
+                continue;
+            }
+            result => result.unwrap(),
+        };
+        let observed = (0..n).try_for_each(|slot| tx.read(slot).map(|v| seen[slot] = v));
+        if retry && observed == Err(Fault::Conflict(ConflictReason::Read)) {
             tx.abort();
             continue;
         }
@@ -193,20 +199,20 @@ fn grow<B: SegmentedBackend, M: Driver>(
                 assert!(no_growth.result.unwrap().is_none());
                 check(db, state);
             }
-            let mut reader = B::scratch::<0, 0>();
+            let mut reader = B::scratch::<1, 0>();
             let held = db.begin(&mut reader).unwrap();
-            let blocked = ready.publish(&mut manager);
+            let published = ready.publish(&mut manager);
             held.abort();
-            assert_eq!((blocked.attempts, blocked.conflicts), (2, 2));
-            let failed = blocked.result.unwrap_err();
-            assert_eq!(
-                failed.error,
-                GrowthError::Stm(Error::RetryLimit {
-                    last: ConflictReason::Begin
-                })
-            );
-            check(db, state);
-            let published = failed.prepared.publish(&mut manager);
+            let published = if let Some(last) = locks::reader_conflict::<B>() {
+                assert_eq!((published.attempts, published.conflicts), (2, 2));
+                let failure = published.result.unwrap_err();
+                assert_eq!(failure.error, GrowthError::Stm(Error::RetryLimit { last }));
+                state.next_table_generation += 2;
+                check(db, state);
+                failure.prepared.publish(&mut manager)
+            } else {
+                published
+            };
             assert_eq!((published.attempts, published.conflicts), (1, 0));
             published.result.unwrap();
             state.publish();
@@ -217,7 +223,8 @@ fn grow<B: SegmentedBackend, M: Driver>(
 
 fn fixture<B: SegmentedBackend, M: Driver>(k: usize) -> (Db<B, M>, State) {
     let segment = (M::SCHEME.width() * size_of::<B::Cell>()) as u64;
-    let fixed = size_of::<Db<B, M>>() + 3 * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>());
+    let fixed = size_of::<Db<B, M>>()
+        + 3 * (size_of::<Vec<B::Cell>>() + 2 * size_of::<usize>() + size_of::<Vec<u32>>());
     let budget = fixed as u64 + 3 * (segment + HISTORY);
     for h in 0..=3 {
         for p in 0..=h {
@@ -350,7 +357,7 @@ matrix!(workers, stm::WorkerFreeList<4>);
 // Corrupt one committed word in a fixture only. A snapshot by a distinct
 // reader also resolves any DCTL same-tick conflict before the next call.
 fn inject<B: SegmentedBackend, M: Driver>(db: &Db<B, M>, slot: usize, word: u32) {
-    let mut scratch = B::scratch::<0, 1>();
+    let mut scratch = B::scratch::<1, 1>();
     let mut tx = db.begin(&mut scratch).unwrap();
     tx.write(slot, word).unwrap();
     tx.commit().unwrap();
@@ -400,7 +407,7 @@ fn boundaries<B: SegmentedBackend, M: Driver>() {
             }
         }};
     }
-    short_log!(3, 32, ReadFull);
+    short_log!(4, 32, ReadFull);
     short_log!(32, 3, WriteFull);
     let r = M::call(
         &db,
@@ -463,9 +470,9 @@ include!("segmented_matrix/words.rs");
 fn empty_and_revive_each_level_at_word_boundaries() {
     macro_rules! run {
         ($m:ty,$width:expr) => {{
-            type Store = PoolStore<GlobalLock, 13, 1025, 1, 1, u32, $m>;
+            type Store = PoolStore<GlobalLock, 14, 1025, 1, 1, u32, $m>;
             for n in [1usize, 31, 32, 33, 1024, 1025] {
-                let db = Store::try_new([0; 13], n - 1, u64::MAX).unwrap();
+                let db = Store::try_new([0; 14], n - 1, u64::MAX).unwrap();
                 let mut cx = words::Context::<GlobalLock, 64, 16>::new();
                 let mut take = || {
                     words::take::bind(&db, db.pool())
@@ -523,19 +530,19 @@ fn empty_and_revive_each_level_at_word_boundaries() {
 
 #[test]
 fn full_bitmap_scan_on_real_segments_requires_both_exact_log_capacities() {
-    type Store = PoolStore<GlobalLock, 13, 1025, 1, 1, u32, stm::Bitmap>;
-    const LAST: usize = 13 + 1024 * 4;
+    type Store = PoolStore<GlobalLock, 14, 1025, 1, 1, u32, stm::Bitmap>;
+    const LAST: usize = 14 + 1024 * 4;
     const LEN: usize = LAST + 4;
-    let db = Store::try_new([0; 13], 1025, u64::MAX).unwrap();
-    let mut exact = words::Context::<GlobalLock, 38, 6>::new();
+    let db = Store::try_new([0; 14], 1025, u64::MAX).unwrap();
+    let mut exact = words::Context::<GlobalLock, 39, 6>::new();
     let take = || words::take::bind(&db, db.pool()).unwrap();
     for _ in 0..1024 {
         assert_eq!(take().run(&mut exact, policy()).result, Ok(1));
     }
-    // Read in small batches so the observer does not need a 4,113-entry log.
+    // Read in small batches so the observer does not need a 4,114-entry log.
     let snapshot = || {
         let mut values = Vec::new();
-        let mut scratch = GlobalLock::scratch::<32, 0>();
+        let mut scratch = GlobalLock::scratch::<33, 0>();
         for start in (0..LEN).step_by(32) {
             let mut tx = db.begin(&mut scratch).unwrap();
             for slot in start..(start + 32).min(LEN) {
@@ -554,11 +561,11 @@ fn full_bitmap_scan_on_real_segments_requires_both_exact_log_capacities() {
         assert_eq!(snapshot(), before);
     };
     check_failure(
-        take().run(&mut words::Context::<GlobalLock, 37, 6>::new(), policy()),
+        take().run(&mut words::Context::<GlobalLock, 38, 6>::new(), policy()),
         Error::ReadFull,
     );
     check_failure(
-        take().run(&mut words::Context::<GlobalLock, 38, 5>::new(), policy()),
+        take().run(&mut words::Context::<GlobalLock, 39, 5>::new(), policy()),
         Error::WriteFull,
     );
     let r = take().run(&mut exact, policy());
@@ -590,7 +597,7 @@ stm::stm_module! {
 fn one_or_all_lists_use_the_full_worker_number() {
     use stm::WorkerFreeList;
     let db =
-        PoolStore::<GlobalLock, 13, 1, 1, 1, u32, WorkerFreeList<1>>::try_new([0; 13], 1, u64::MAX)
+        PoolStore::<GlobalLock, 14, 1, 1, 1, u32, WorkerFreeList<1>>::try_new([0; 14], 1, u64::MAX)
             .unwrap();
     let mut cx = ends::Context::<GlobalLock, 16, 16>::new();
     let r = ends::one::bind(&db, db.pool_for_worker(usize::MAX))
@@ -602,8 +609,8 @@ fn one_or_all_lists_use_the_full_worker_number() {
     assert_eq!(cells.collect::<Vec<_>>(), [2, 0, 0]);
 
     for worker in [0, 1, 2, (usize::MAX / 2) + 1, usize::MAX] {
-        let db = PoolStore::<GlobalLock, 15, 3, 1, 1, u32, WorkerFreeList<3>>::try_new(
-            [0; 15],
+        let db = PoolStore::<GlobalLock, 16, 3, 1, 1, u32, WorkerFreeList<3>>::try_new(
+            [0; 16],
             3,
             u64::MAX,
         )
@@ -614,6 +621,6 @@ fn one_or_all_lists_use_the_full_worker_number() {
         assert_eq!(r.result, Ok(1));
         let (fixed, _) = db.into_values().unwrap();
         assert_eq!(fixed[0], 5 + (worker % 3) as u32);
-        assert_eq!(fixed[[2, 13, 14][worker % 3]], 0);
+        assert_eq!(fixed[[2, 14, 15][worker % 3]], 0);
     }
 }

@@ -52,7 +52,7 @@ pub fn insert<O: PoolOwner<Pool = SegmentedPool<2,1,1,Indexed,Record>>>(
 | `hierarchical-bitmap` | `HierarchicalBitmap` | 最上位から子の非空語をたどる | 各段 d = 0..h−1 の ⌈L/32^(d+1)⌉ の和 |
 | `worker-free-list` | `WorkerFreeList<J>` | worker % J を起点に巡回する | 0 |
 
-Worker は共通ヘッダ13語の後に J−1 個の先頭を追加する。番号 x の所属は (x−1) % J。
+Worker は共通ヘッダ14語の後に J−1 個の先頭を追加する。番号 x の所属は (x−1) % J。
 既定は J = min(4,U)。DSL の `pub mod` の前に `#[worker_lists(3)]` を置くと J を固定できる。
 1 ≤ J ≤ U を要求する。Indexed は区画専用。返却時には A[F] が0であることを調べて番号を入れる。
 ビットマップでは段 d の通算語 q を、ゼロ始まりの位置 q × 32^(d+1) が属する区画に置く。
@@ -80,6 +80,10 @@ Worker は共通ヘッダ13語の後に J−1 個の先頭を追加する。番�
 各命令の意味は [空き管理の命令定義](../stm-ir/src/pool.rs) にある。
 
 ## 上限と失敗
+
+区画版の `READ_BOUND` には、各試行の開始時に所有者が表世代を照合するための1読取を含む。
+この読取は下表の操作ごとの回数と DSL 本体の命令予算 K に含めない。
+表世代の追加で区画版の `PROGRAM_HASH` が変わった。[旧版からの移行手順](../stm-host/README.md#区画表のスナップショット)を参照。
 
 試行中に最初に読んだ空き数を F₀ として保存する。解放が先でも同じである。
 確保で F = 0 なら全書込を破棄し、`PoolExhausted` に所有者と必要数 F₀+1 を入れる。

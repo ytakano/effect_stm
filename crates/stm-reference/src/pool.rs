@@ -38,7 +38,7 @@ impl Segments {
         };
         Self {
             length,
-            header: 13 + extra,
+            header: 14 + extra,
             padding,
         }
     }
@@ -141,7 +141,7 @@ impl Frame<'_> {
         };
         let head_slot = |index: u32| {
             if segments.is_some() && index != 0 {
-                at(self.base as u128 + 12 + u128::from(index))
+                at(self.base as u128 + 13 + u128::from(index))
             } else {
                 at(management + u128::from(index))
             }
