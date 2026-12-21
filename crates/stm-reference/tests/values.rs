@@ -266,12 +266,18 @@ fn validate_enum_inputs_before_begin_and_discard_inner_joins_on_early_return() {
 }
 
 #[test]
-fn integer_inputs_require_exact_signedness_and_width_before_begin() {
+fn numeric_inputs_require_exact_type_before_begin() {
     let mut store = Model::default();
     let cases = [
         (Type::I32, Input::I32(i32::MIN), Output::I32(i32::MIN)),
         (Type::I64, Input::I64(i64::MIN), Output::I64(i64::MIN)),
         (Type::U64, Input::U64(u64::MAX), Output::U64(u64::MAX)),
+        (
+            Type::F32,
+            Input::F32Bits(0xff80_0031),
+            Output::F32Bits(0xff80_0031),
+        ),
+        (Type::F64, Input::F64Bits(1 << 63), Output::F64Bits(1 << 63)),
     ];
     for (ty, input, output) in &cases {
         let p = Program {
@@ -310,7 +316,70 @@ fn integer_inputs_require_exact_signedness_and_width_before_begin() {
             Ok(output)
         );
     }
-    assert_eq!(store.0, 3);
+    assert_eq!(store.0, cases.len());
+}
+
+#[test]
+fn floats_round_at_each_operation_and_only_arithmetic_canonicalizes_nan() {
+    let mut store = Model::default();
+    let mut check = |ty, expression, expected| {
+        let p = Program {
+            arguments: vec![],
+            instructions: vec![Let(0, expression), Return(Register(0))],
+        }
+        .verify_typed(PoolPolicy::FreeList, ty)
+        .unwrap();
+        let mut run = |budget| {
+            run_typed(&p, &[], &mut store, NonZeroU32::MIN, budget)
+                .unwrap()
+                .result
+        };
+        assert_eq!(run(1), Err(Fault::Budget));
+        assert_eq!(run(2), Ok(expected), "{expression:?}");
+    };
+    let nan = F32Bits(0xff80_0042);
+    let one = F32Bits(0x3f80_0000);
+    check(Type::F32, FloatNeg(nan), Output::F32Bits(0x7f80_0042));
+    for op in [FloatAdd, FloatSub, FloatMul, FloatDiv] {
+        check(Type::F32, op(one, nan), Output::F32Bits(0x7fc0_0000));
+    }
+    for (op, bits) in [
+        (FloatAdd(one, F32Bits(0x3380_0000)), 0x3f80_0000),
+        (FloatAdd(one, F32Bits(0x3380_0001)), 0x3f80_0001),
+        (FloatSub(F32Bits(0x0080_0000), F32Bits(1)), 0x007f_ffff),
+        (
+            FloatMul(F32Bits(0x7f7f_ffff), F32Bits(0x4000_0000)),
+            0x7f80_0000,
+        ),
+        (FloatDiv(one, F32Bits(1 << 31)), 0xff80_0000),
+    ] {
+        check(Type::F32, op, Output::F32Bits(bits));
+    }
+    let nan = F64Bits(0x7ff0_0000_0000_0042);
+    let one = F64Bits(0x3ff0_0000_0000_0000);
+    check(
+        Type::F64,
+        FloatNeg(nan),
+        Output::F64Bits(0xfff0_0000_0000_0042),
+    );
+    for op in [FloatAdd, FloatSub, FloatMul, FloatDiv] {
+        check(
+            Type::F64,
+            op(nan, one),
+            Output::F64Bits(0x7ff8_0000_0000_0000),
+        );
+    }
+    for (op, bits) in [
+        (
+            FloatAdd(one, F64Bits(0x3ca0_0000_0000_0000)),
+            0x3ff0_0000_0000_0000,
+        ),
+        (FloatSub(F64Bits(1 << 52), F64Bits(1)), (1 << 52) - 1),
+        (FloatMul(F64Bits(1), F64Bits(0x3fe0_0000_0000_0000)), 0),
+        (FloatDiv(one, F64Bits(0)), 0x7ff0_0000_0000_0000),
+    ] {
+        check(Type::F64, op, Output::F64Bits(bits));
+    }
 }
 
 #[test]

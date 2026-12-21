@@ -30,12 +30,18 @@ pub mod header {
 /// A shape tag carried by the store and the generated binding.
 pub struct SegmentedPool<const S: usize, const L: u32, M, T = u32>(PhantomData<(M, T)>);
 
-/// Implemented by generated record types and the scalar default.
+/// Implemented by generated node types and supported scalar nodes.
 pub trait NodeCells {
     const CELLS: usize;
 }
 impl NodeCells for u32 {
     const CELLS: usize = 1;
+}
+impl NodeCells for f32 {
+    const CELLS: usize = 1;
+}
+impl NodeCells for f64 {
+    const CELLS: usize = 2;
 }
 
 /// Trusted owner SPI. The fixed prefix ends with exactly one header,

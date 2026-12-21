@@ -2,10 +2,14 @@
 //! FNV-1a-64 is only an identity check for accidental changes. It provides no
 //! authentication. v2 indices fit in one byte after verification (including PC 255).
 //! v3 adds little-endian u32 lengths and indices for new operands and types.
+use crate::containers::{Step, Store, Ty};
 use crate::{
     Argument, CompareOp, Expression, Instruction, Location, NodeStep, PoolPolicy, Type, TypeDef,
     Value, VerifiedProgram,
 };
+use std::fmt::{self, Write};
+
+const BASIS: u64 = 0xcbf29ce484222325;
 
 // Existing instructions keep their encodings and costs. Tags 33 through 36
 // identify new pool operations and their policy-specific step sequences.
@@ -20,6 +24,87 @@ struct Fingerprint {
 
 fn append(state: u64, byte: u8) -> u64 {
     (state ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+}
+
+struct ContainerHash(u64);
+
+impl Write for ContainerHash {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0 = text.bytes().fold(self.0, append);
+        Ok(())
+    }
+}
+
+impl ContainerHash {
+    // Retain the v1 Debug encoding around literals, even inside control
+    // flow. Only floating-point payloads use fixed-width binary bytes.
+    fn steps(&mut self, steps: &[Step]) -> fmt::Result {
+        self.write_char('[')?;
+        for (i, step) in steps.iter().enumerate() {
+            if i != 0 {
+                self.write_str(", ")?;
+            }
+            match step {
+                Step::Literal(Value::F32Bits(bits)) => {
+                    self.write_str("Literal(F32Bits(")?;
+                    self.0 = bits.to_le_bytes().into_iter().fold(self.0, append);
+                    self.write_str("))")?;
+                }
+                Step::Literal(Value::F64Bits(bits)) => {
+                    self.write_str("Literal(F64Bits(")?;
+                    self.0 = bits.to_le_bytes().into_iter().fold(self.0, append);
+                    self.write_str("))")?;
+                }
+                Step::If { condition, body } => {
+                    write!(self, "If {{ condition: {condition}, body: ")?;
+                    self.steps(body)?;
+                    self.write_str(" }")?;
+                }
+                Step::Inline { body, output } => {
+                    self.write_str("Inline { body: ")?;
+                    self.steps(body)?;
+                    write!(self, ", output: {output:?} }}")?;
+                }
+                Step::Match {
+                    subject,
+                    id,
+                    arms,
+                    output,
+                } => {
+                    write!(self, "Match {{ subject: {subject}, id: {id}, arms: [")?;
+                    for (j, arm) in arms.iter().enumerate() {
+                        if j != 0 {
+                            self.write_str(", ")?;
+                        }
+                        self.steps(arm)?;
+                    }
+                    write!(self, "], output: {output:?} }}")?;
+                }
+                _ => write!(self, "{step:?}")?,
+            }
+        }
+        self.write_char(']')
+    }
+}
+
+/// Fingerprint of a verified explicit or shared store transaction.
+pub fn container_program_hash(store: &Store, args: &[Ty], output: Ty, code: &[Step]) -> u64 {
+    let version = if store.shared_layout().is_some() {
+        "shared/v1"
+    } else {
+        "containers/v1"
+    };
+    let mut hash = ContainerHash(BASIS);
+    write!(
+        hash,
+        "effect-stm/{version}/{:?}/{:?}/{:?}/{args:?}/{output:?}/",
+        &store.definitions()[..],
+        store.fields(),
+        store.layout(),
+    )
+    .unwrap();
+    hash.steps(code).unwrap();
+    hash.0
 }
 
 impl Fingerprint {
@@ -77,6 +162,8 @@ impl Fingerprint {
                     Type::I8 => 10,
                     Type::U16 => 11,
                     Type::I16 => 12,
+                    Type::F32 => 13,
+                    Type::F64 => 14,
                     _ => unreachable!(),
                 });
             }
@@ -121,6 +208,8 @@ impl Fingerprint {
             Value::I8(n) => self.integer(11, n.to_le_bytes()),
             Value::U16(n) => self.integer(12, n.to_le_bytes()),
             Value::I16(n) => self.integer(13, n.to_le_bytes()),
+            Value::F32Bits(bits) => self.integer(14, bits.to_le_bytes()),
+            Value::F64Bits(bits) => self.integer(15, bits.to_le_bytes()),
             Value::Scalar(i) => {
                 self.byte(1);
                 self.byte(i as u8);
@@ -258,7 +347,6 @@ impl VerifiedProgram {
     pub fn program_hash(&self) -> u64 {
         // A typed operand can occur late in an otherwise v2 instruction stream.
         // Stream both versions in one pass without buffering their encoding.
-        const BASIS: u64 = 0xcbf29ce484222325;
         let mut hash = Fingerprint {
             v2: append(BASIS, 2),
             v3: append(BASIS, 3),
@@ -502,6 +590,14 @@ impl VerifiedProgram {
                         hash.value(v);
                     }
                     Expression::CheckedAdd(a, b) => hash.pair(3, a, b),
+                    Expression::FloatAdd(a, b) => hash.pair(54, a, b),
+                    Expression::FloatSub(a, b) => hash.pair(55, a, b),
+                    Expression::FloatMul(a, b) => hash.pair(56, a, b),
+                    Expression::FloatDiv(a, b) => hash.pair(57, a, b),
+                    Expression::FloatNeg(v) => {
+                        hash.byte(58);
+                        hash.value(v);
+                    }
                     Expression::CheckedSub(a, b) => hash.pair(4, a, b),
                     Expression::CheckedMul(a, b) => hash.pair(14, a, b),
                     Expression::CheckedDiv(a, b) => hash.pair(15, a, b),

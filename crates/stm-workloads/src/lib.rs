@@ -16,3 +16,6 @@ pub use sensor_transactions::telemetry;
 #[path = "priority.rs"]
 mod priority_transactions;
 pub use priority_transactions::priority;
+#[path = "calibration.rs"]
+mod calibration_transactions;
+pub use calibration_transactions::calibration;

@@ -12,6 +12,9 @@ use stm_spi::{BeginError, SegmentGuard, SegmentedBackend, SegmentedStore};
 
 include!("../segmented/program.rs");
 
+#[path = "float_nodes_segmented.rs"]
+mod float_nodes_segmented;
+
 const OWNER: usize = 47;
 
 trait Image<const N: usize>: SegmentedStore {

@@ -1,6 +1,6 @@
 //! Generate only fixed calls selected by checked instruction variants.
 mod storage;
-use super::{Binary, Kind, Method, Module, Operation, Step, Store, Transaction, Ty};
+use super::{Binary, CheckedModule, Kind, Method, Module, Operation, Step, Store, Transaction, Ty};
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote};
 use stm_ir::{Definitions, Type, TypeDef, containers::scalar_words};
@@ -113,7 +113,8 @@ pub(crate) fn codec_methods(i: usize, defs: &Definitions, words: usize) -> Token
     }
 }
 
-pub(super) fn module(m: &Module, rt: TokenStream) -> TokenStream {
+pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
+    let m = &checked.module;
     let name = &m.name;
     let defs = m.store.definitions();
     let codecs = (0..defs.len()).map(|i| codec(i, defs, &rt));
@@ -123,7 +124,9 @@ pub(super) fn module(m: &Module, rt: TokenStream) -> TokenStream {
     let txs = m
         .transactions
         .iter()
-        .map(|tx| transaction(tx, &m.store, &rt));
+        .zip(checked.arithmetic)
+        .map(|(tx, arithmetic)| transaction(tx, &m.store, &rt, arithmetic))
+        .collect::<TokenStream>();
     if m.shared.is_some() {
         let api = storage::emit(m, &rt);
         return quote! {
@@ -134,7 +137,7 @@ pub(super) fn module(m: &Module, rt: TokenStream) -> TokenStream {
                 pub use __c::{SymbolId,FixedStr};
                 #(#codecs)*
                 #api
-                #(#txs)*
+                #txs
             }
         };
     }
@@ -182,7 +185,7 @@ pub(super) fn module(m: &Module, rt: TokenStream) -> TokenStream {
             impl<S:__c::Managed> __Db<S> {
                 pub fn management(&self)->S::Management<'_>{self.0.management()}
             }
-            #(#txs)*
+            #txs
         }
     }
 }
@@ -278,7 +281,8 @@ fn value_access(store: &Store, op: Operation, args: &[TokenStream]) -> TokenStre
         if target == super::WORD {
             quote!(tx.write(#slot,#value)?)
         } else {
-            quote!(tx.store::<#t>(#slot,#value)?)
+            let high = (target == Ty::Value(Type::F64)).then(|| quote!(tx.tick()?;));
+            quote!({#high tx.store::<#t>(#slot,#value)?})
         }
     } else if target == super::WORD {
         quote!(tx.read(#slot)?)
@@ -366,6 +370,7 @@ fn step(
     rt: &TokenStream,
     helper: Option<&syn::Lifetime>,
     level: usize,
+    arithmetic: &mut impl Iterator<Item = Ty>,
 ) -> TokenStream {
     let dst = reg(pc);
     let failure = |code: Option<usize>| {
@@ -383,7 +388,7 @@ fn step(
             let a = arg(i);
             return quote!(let #dst=self.#a;);
         }
-        Step::Literal(v) => crate::generate::literal(v),
+        Step::Literal(v) => crate::generate::literal(v, quote!(__p)),
         Step::Call(op, ref operands) => call(store, op, operands),
         Step::Index { field, index } => {
             let Kind::Value(_, Some(n)) = store.fields()[field].kind else {
@@ -402,7 +407,12 @@ fn step(
         }
         Step::Neg(r) => {
             let r = reg(r);
-            quote!(#r.checked_neg().ok_or(__c::Failure::Stm(#rt::Fault::Arithmetic))?)
+            match arithmetic.next().expect("verified negation") {
+                t @ Ty::Value(f) if f.is_float() => {
+                    crate::generate::float_neg(f, &ty(t, store.definitions()), quote!(#r))
+                }
+                _ => quote!(#r.checked_neg().ok_or(__c::Failure::Stm(#rt::Fault::Arithmetic))?),
+            }
         }
         Step::Construct {
             ty: t,
@@ -436,7 +446,7 @@ fn step(
             let inner = body
                 .iter()
                 .enumerate()
-                .map(|(i, s)| step(store, pc + i, s, rt, helper, level));
+                .map(|(i, s)| step(store, pc + i, s, rt, helper, level, arithmetic));
             return quote!(tx.tick()?; if #test {#(#inner)*});
         }
         Step::Inline { ref body, output } => {
@@ -445,7 +455,7 @@ fn step(
             let inner = body
                 .iter()
                 .enumerate()
-                .map(|(i, s)| step(store, pc + i, s, rt, Some(&label), level + 1));
+                .map(|(i, s)| step(store, pc + i, s, rt, Some(&label), level + 1, arithmetic));
             return quote!(tx.tick()?;let #dst:#t=#label:{#(#inner)*};);
         }
         Step::Not(r) => {
@@ -460,11 +470,21 @@ fn step(
         Step::Binary(op, a, b) => {
             use Binary::*;
             let (a, b) = (reg(a), reg(b));
-            match op {
-                BitAnd => quote!(#a & #b),
-                BitOr => quote!(#a | #b),
-                BitXor => quote!(#a ^ #b),
-                Eq | Ne | Lt | Gt | Le | Ge => {
+            let result = arithmetic.next().expect("verified binary operation");
+            match (op, result) {
+                (Add | Sub | Mul | Div, Ty::Value(f)) if f.is_float() => {
+                    let expr = match op {
+                        Add => quote!(#a + #b),
+                        Sub => quote!(#a - #b),
+                        Mul => quote!(#a * #b),
+                        _ => quote!(#a / #b),
+                    };
+                    crate::generate::float_binary(f, &ty(result, store.definitions()), expr)
+                }
+                (BitAnd, _) => quote!(#a & #b),
+                (BitOr, _) => quote!(#a | #b),
+                (BitXor, _) => quote!(#a ^ #b),
+                (Eq | Ne | Lt | Gt | Le | Ge, _) => {
                     crate::generate::comparison(op.compare_op().unwrap(), quote!(#a), quote!(#b))
                 }
                 _ => {
@@ -502,7 +522,7 @@ fn step(
                 let body = arm
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| step(store, base + i, s, rt, helper, level));
+                    .map(|(i, s)| step(store, base + i, s, rt, helper, level, arithmetic));
                 quote!(super::#name::#variant { #(#fields),* } => { #(#body)* })
             });
             let dispatch = quote!(match #subject { #(#cases),* });
@@ -544,7 +564,12 @@ fn step(
     quote!(tx.tick()?;let #dst=#value;)
 }
 
-fn transaction(tx: &Transaction, store: &Store, rt: &TokenStream) -> TokenStream {
+fn transaction(
+    tx: &Transaction,
+    store: &Store,
+    rt: &TokenStream,
+    arithmetic: Vec<Ty>,
+) -> TokenStream {
     let name = &tx.name;
     let args = (0..tx.args.len()).map(arg).collect::<Vec<_>>();
     let types = tx
@@ -553,12 +578,16 @@ fn transaction(tx: &Transaction, store: &Store, rt: &TokenStream) -> TokenStream
         .map(|&t| ty(t, store.definitions()))
         .collect::<Vec<_>>();
     let output = ty(tx.output, store.definitions());
+    // Walk verified operations in emission order, including the canonical
+    // variant order of a match regardless of the source order of its arms.
+    let mut arithmetic = arithmetic.into_iter();
     let body = tx
         .code
         .iter()
         .enumerate()
-        .map(|(i, s)| step(store, i, s, rt, None, 0))
+        .map(|(i, s)| step(store, i, s, rt, None, 0, &mut arithmetic))
         .collect::<TokenStream>();
+    debug_assert!(arithmetic.next().is_none());
     let k = tx.bounds.ticks;
     let reads = tx.bounds.reads;
     let writes = tx.bounds.writes;

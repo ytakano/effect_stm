@@ -251,3 +251,6 @@ pub(super) fn segmented<const R: usize, const W: usize, const S: usize>(
     .unwrap();
     (model.attempts, outcome, model.cells, model.steps)
 }
+
+#[path = "float_shared.rs"]
+mod float_shared;

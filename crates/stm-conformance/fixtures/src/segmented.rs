@@ -22,6 +22,8 @@ pub(super) fn inject(module: &stm_compiler::Module, source: TokenStream) -> Toke
             Type::I32 => quote!(i32),
             Type::U64 => quote!(u64),
             Type::I64 => quote!(i64),
+            Type::F32 => quote!(f32),
+            Type::F64 => quote!(f64),
             Type::Bool => quote!(bool),
             Type::Struct(id) | Type::Enum(id) => {
                 let id = Ident::new(program.values().definitions[id].name(), Span::call_site());

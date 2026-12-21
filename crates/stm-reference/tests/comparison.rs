@@ -6,6 +6,119 @@ use stm_reference::containers::{Failure, Model, Value};
 
 const WORD: Ty = Ty::Value(Type::U32);
 
+#[test]
+fn float_comparisons_are_partial_and_preserve_operand_bits() {
+    use Binary::*;
+    use Step::{Param, Return};
+    use Value::{Bool, F32Bits, F64Bits};
+    let store = Store::new(Definitions::default(), &[Kind::Var], 0).unwrap();
+    let mut model = Model::new(&store);
+    for (ty, nan, zero, negative_zero, one) in [
+        (
+            Type::F32,
+            F32Bits(0xff80_1234),
+            F32Bits(0),
+            F32Bits(1 << 31),
+            F32Bits(0x3f80_0000),
+        ),
+        (
+            Type::F64,
+            F64Bits(0x7ff8_0000_0000_0001),
+            F64Bits(0),
+            F64Bits(1 << 63),
+            F64Bits(0x3ff0_0000_0000_0000),
+        ),
+    ] {
+        let signature = [Ty::Value(ty); 2];
+        let unordered = [false, true, false, false, false, false];
+        for (a, b, results) in [
+            (&nan, &nan, unordered),
+            (&nan, &one, unordered),
+            (&one, &nan, unordered),
+            (
+                &zero,
+                &negative_zero,
+                [true, false, false, true, false, true],
+            ),
+            (
+                &negative_zero,
+                &one,
+                [false, true, true, true, false, false],
+            ),
+        ] {
+            let inputs = [a.clone(), b.clone()];
+            for (op, expected) in [Eq, Ne, Lt, Le, Gt, Ge].into_iter().zip(results) {
+                let mut code = [Param(0), Param(1), Step::Binary(op, 0, 1), Return(2)];
+                assert_eq!(model.run(&signature, &code, &inputs), Ok(Bool(expected)));
+                code[3] = Return(0);
+                assert_eq!(model.run(&signature, &code, &inputs), Ok(a.clone()));
+            }
+        }
+        let code = [Param(0), Param(1), Step::Binary(Rem, 0, 1), Return(2)];
+        assert_eq!(
+            model.run(&signature, &code, &[one, zero]),
+            Err(Failure::Invalid)
+        );
+    }
+}
+
+#[test]
+fn list_membership_compares_active_float_fields_as_values() {
+    use Step::{Param, Return};
+    use Value::{Bool, F64Bits};
+    let defs = Definitions::new(vec![TypeDef::Enum(EnumDef {
+        name: "Sample".into(),
+        variants: ["First", "Second"]
+            .map(|name| StructDef {
+                name: name.into(),
+                fields: vec![("x".into(), Type::F64)],
+            })
+            .into(),
+    })]);
+    let ty = Ty::Value(Type::Enum(0));
+    let store = Store::new(defs, &[Kind::List(ty)], 1).unwrap();
+    let call = |method, arg, limit| {
+        Step::Call(
+            Operation {
+                field: 0,
+                method,
+                limit,
+            },
+            vec![arg],
+        )
+    };
+    let sample = |tag, bits| Value::Enum {
+        id: 0,
+        tag,
+        fields: vec![F64Bits(bits)],
+    };
+    let nan = sample(0, 0x7ff0_0000_0000_1234);
+    for (a, b, same) in [
+        (sample(0, 0), sample(0, 1 << 63), true),
+        (sample(0, 0), sample(1, 0), false),
+        (nan.clone(), nan, false),
+    ] {
+        let mut model = Model::new(&store);
+        let inputs = [a, b];
+        let code = [
+            Param(0),
+            Param(1),
+            call(Method::PushBack, 0, None),
+            call(Method::Contains, 1, Some(1)),
+            Return(3),
+        ];
+        assert_eq!(model.run(&[ty; 2], &code, &inputs), Ok(Bool(same)));
+        for (op, result) in [
+            (Binary::Eq, Ok(Bool(same))),
+            (Binary::Ne, Ok(Bool(!same))),
+            (Binary::Lt, Err(Failure::Invalid)),
+        ] {
+            let code = [Param(0), Param(1), Step::Binary(op, 0, 1), Return(2)];
+            assert_eq!(model.run(&[ty; 2], &code, &inputs), result);
+        }
+    }
+}
+
 // The positions in the supplied sequence are the independent order oracle.
 // Checking all pairs against this order covers every triple transitively.
 fn check_order(defs: Definitions, ty: Ty, ordered: &[Value]) {

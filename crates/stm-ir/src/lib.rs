@@ -138,6 +138,8 @@ pub enum Type {
     I32,
     U64,
     I64,
+    F32,
+    F64,
     Bool,
     Struct(usize),
     Enum(usize),
@@ -156,6 +158,10 @@ pub enum Type {
 }
 
 impl Type {
+    pub fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
+    }
+
     pub fn is_integer(self) -> bool {
         self.integer_bits().is_some()
     }
@@ -180,7 +186,7 @@ impl Type {
 
     /// Words for one scalar or reference. Aggregate layouts use their definitions.
     pub fn scalar_words(self) -> u32 {
-        if self.integer_bits() == Some(64) {
+        if matches!(self, Self::U64 | Self::I64 | Self::F64) {
             2
         } else {
             1
@@ -188,7 +194,7 @@ impl Type {
     }
 
     pub fn is_scalar(self) -> bool {
-        self == Self::Bool || self.is_integer()
+        self == Self::Bool || self.is_integer() || self.is_float()
     }
 }
 
@@ -209,6 +215,9 @@ pub enum Value {
     I32(i32),
     U64(u64),
     I64(i64),
+    /// TIR equality preserves signed zeros and all NaN payload bits.
+    F32Bits(u32),
+    F64Bits(u64),
     Bool(bool),
     /// Scalar field of a struct input.
     Component(usize, usize),
@@ -230,6 +239,8 @@ impl Value {
             Value::I32(_) => Type::I32,
             Value::U64(_) => Type::U64,
             Value::I64(_) => Type::I64,
+            Value::F32Bits(_) => Type::F32,
+            Value::F64Bits(_) => Type::F64,
             Value::Bool(_) => Type::Bool,
             _ => return None,
         })
@@ -262,6 +273,11 @@ pub enum Expression {
     CheckedDiv(Value, Value),
     CheckedRem(Value, Value),
     CheckedNeg(Value),
+    FloatAdd(Value, Value),
+    FloatSub(Value, Value),
+    FloatMul(Value, Value),
+    FloatDiv(Value, Value),
+    FloatNeg(Value),
     CheckedCast(Type, Value),
     CheckedShl(Value, Value),
     CheckedShr(Value, Value),
@@ -1075,9 +1091,12 @@ impl Program {
                                 _ => return Err(at(Error::InvalidArgument)),
                             }
                         }
-                        Expression::Copy(v) | Expression::Not(v) => match ty(v)? {
-                            t if t.is_scalar() => t,
-                            t @ Type::Ref(_) if matches!(expr, Expression::Copy(_)) => t,
+                        Expression::Copy(v) => match ty(v)? {
+                            t if t.is_scalar() || matches!(t, Type::Ref(_)) => t,
+                            _ => return Err(at(Error::TypeMismatch)),
+                        },
+                        Expression::Not(v) => match ty(v)? {
+                            t if t == Type::Bool || t.is_integer() => t,
                             _ => return Err(at(Error::TypeMismatch)),
                         },
                         Expression::Resolve(i, index) => {
@@ -1133,6 +1152,21 @@ impl Program {
                         Expression::Equal(a, b) => compare(CompareOp::Eq, a, b)?,
                         Expression::Less(a, b) => compare(CompareOp::Lt, a, b)?,
                         Expression::Compare(op, a, b) => compare(op, a, b)?,
+                        Expression::FloatNeg(v) => match ty(v)? {
+                            t if t.is_float() => t,
+                            _ => return Err(at(Error::TypeMismatch)),
+                        },
+                        Expression::FloatAdd(a, b)
+                        | Expression::FloatSub(a, b)
+                        | Expression::FloatMul(a, b)
+                        | Expression::FloatDiv(a, b) => {
+                            let t = ty(a)?;
+                            if !t.is_float() {
+                                return Err(at(Error::TypeMismatch));
+                            }
+                            expect(b, t)?;
+                            t
+                        }
                         Expression::CheckedNeg(v) => match ty(v)? {
                             t if t.is_signed() => t,
                             _ => return Err(at(Error::TypeMismatch)),

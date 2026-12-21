@@ -72,6 +72,36 @@ fn has_item(input: &TokenStream, keyword: &str) -> bool {
 }
 
 pub fn compile(tokens: TokenStream) -> Result<Module> {
+    Ok(compile_checked(tokens)?.module)
+}
+
+// Keep the verifier's arithmetic results paired with the immutable input to
+// emission. The public diagnostic Module remains freely editable.
+struct CheckedModule {
+    module: Module,
+    arithmetic: Vec<Vec<Ty>>,
+}
+
+impl CheckedModule {
+    fn new(name: Ident, store: Store, shared: Option<Vec<Declaration>>) -> Self {
+        Self {
+            module: Module {
+                name,
+                store,
+                shared,
+                transactions: Vec::new(),
+            },
+            arithmetic: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, (tx, arithmetic): (Transaction, Vec<Ty>)) {
+        self.module.transactions.push(tx);
+        self.arithmetic.push(arithmetic);
+    }
+}
+
+fn compile_checked(tokens: TokenStream) -> Result<CheckedModule> {
     check_nesting(&tokens)?;
     let shared = has_shared(&tokens);
     (|input: ParseStream| parse_module(input, shared)).parse2(tokens)
@@ -84,7 +114,7 @@ pub fn generated_source(tokens: TokenStream) -> Result<TokenStream> {
 }
 
 pub(super) fn expand(tokens: TokenStream, runtime: TokenStream) -> Result<TokenStream> {
-    Ok(emit::module(&compile(tokens)?, runtime))
+    Ok(emit::module(compile_checked(tokens)?, runtime))
 }
 
 fn number(input: ParseStream) -> Result<u32> {
@@ -195,11 +225,19 @@ fn parse_store(input: ParseStream, defs: Definitions) -> Result<(Store, HashMap<
                 ));
             }
             fields.parse::<Token![<]>()?;
-            if name(&fields)? != "u32" {
-                return Err(Error::new(id.span(), "expected Var<u32>"));
-            }
+            let element = name(&fields)?;
+            let kind = match scalar_type(&element.to_string()) {
+                Some(Type::U32) => Kind::Var,
+                Some(t) if t.is_float() => Kind::Value(Ty::Value(t), None),
+                _ => {
+                    return Err(Error::new(
+                        element.span(),
+                        "expected Var<u32>, Var<f32> or Var<f64>",
+                    ));
+                }
+            };
             fields.parse::<Token![>]>()?;
-            kinds.push(Kind::Var);
+            kinds.push(kind);
         } else {
             fields.parse::<Token![<]>()?;
             if id == "Pool" {
@@ -252,7 +290,7 @@ fn parse_store(input: ParseStream, defs: Definitions) -> Result<(Store, HashMap<
     Ok((store, indices))
 }
 
-fn parse_module(input: ParseStream, shared: bool) -> Result<Module> {
+fn parse_module(input: ParseStream, shared: bool) -> Result<CheckedModule> {
     input.parse::<Token![pub]>()?;
     input.parse::<Token![mod]>()?;
     let module = name(input)?;
@@ -301,23 +339,18 @@ fn parse_module(input: ParseStream, shared: bool) -> Result<Module> {
         }
     }
     let (store, fields) = parse_store(&body, Definitions::new(defs))?;
-    let mut transactions = Vec::new();
+    let mut checked = CheckedModule::new(module, store, None);
     while !body.is_empty() {
         body.parse::<Token![pub]>()?;
         body.parse::<transaction>()?;
         let id = name(&body)?;
         unique(&id)?;
-        transactions.push(Builder::parse(&body, id, &store, &fields)?);
+        checked.push(Builder::parse(&body, id, &checked.module.store, &fields)?);
     }
-    if transactions.is_empty() {
+    if checked.module.transactions.is_empty() {
         return Err(body.error("expected a transaction"));
     }
-    Ok(Module {
-        name: module,
-        store,
-        shared: None,
-        transactions,
-    })
+    Ok(checked)
 }
 
 struct Builder<'a> {
@@ -383,7 +416,7 @@ impl<'a> Builder<'a> {
         id: Ident,
         store: &'a Store,
         fields: &'a HashMap<Ident, usize>,
-    ) -> Result<Transaction> {
+    ) -> Result<(Transaction, Vec<Ty>)> {
         let mut builder = Self::new(store, fields, None);
         let mut args = Vec::new();
         let params;
@@ -409,16 +442,18 @@ impl<'a> Builder<'a> {
         builder.finish(id, args)
     }
 
-    fn finish(self, id: Ident, args: Vec<Ty>) -> Result<Transaction> {
+    fn finish(self, id: Ident, args: Vec<Ty>) -> Result<(Transaction, Vec<Ty>)> {
+        let (verified, arithmetic) = self
+            .store
+            .verify_with_types(&args, self.output, &self.code)
+            .ok_or_else(|| {
+                Error::new(
+                    id.span(),
+                    "invalid store transaction or resource bound overflow",
+                )
+            })?;
         let bounds = if self.store.shared_layout().is_some() {
-            self.store
-                .verify_shared(&args, self.output, &self.code)
-                .ok_or_else(|| {
-                    Error::new(
-                        id.span(),
-                        "invalid shared transaction or resource bound overflow",
-                    )
-                })?
+            verified
         } else {
             // An explicit store always includes its pool header.
             let mut bounds = self.exits;
@@ -432,13 +467,16 @@ impl<'a> Builder<'a> {
                 .ok_or_else(|| Error::new(id.span(), "temporary storage overflow"))?;
             bounds
         };
-        Ok(Transaction {
-            name: id,
-            args,
-            output: self.output,
-            code: self.code,
-            bounds,
-        })
+        Ok((
+            Transaction {
+                name: id,
+                args,
+                output: self.output,
+                code: self.code,
+                bounds,
+            },
+            arithmetic,
+        ))
     }
 
     fn bind(&mut self, id: Ident, r: usize) -> Result<()> {
@@ -734,7 +772,8 @@ impl<'a> Builder<'a> {
                 BOOL
             } else {
                 self.expect(rhs, if matches!(op, Shl | Shr) { WORD } else { ty }, span)?;
-                if !matches!(ty,Ty::Value(t) if t.is_integer()) {
+                if !matches!(ty,Ty::Value(t) if t.is_integer() || (t.is_float() && matches!(op,Add|Sub|Mul|Div)))
+                {
                     return Err(Error::new(span, "expected matching integer operands"));
                 }
                 ty
@@ -773,15 +812,28 @@ impl<'a> Builder<'a> {
         let neg = input.parse::<Option<Token![-]>>()?.is_some();
         if input.cursor().literal().is_some() {
             let token: Literal = input.parse()?;
-            let v = integer_literal(&token.to_string(), neg)
+            let text = token.to_string();
+            if let Some(v) = crate::float_literal(&text, token.span())? {
+                let ty = Ty::Value(v.literal_type().unwrap());
+                let r = self.push(Step::Literal(v), ty, token.span())?;
+                return if neg {
+                    self.push(Step::Neg(r), ty, span)
+                } else {
+                    Ok(r)
+                };
+            }
+            let v = integer_literal(&text, neg)
                 .ok_or_else(|| Error::new(span, "invalid integer literal"))?;
             let t = v.literal_type().expect("integer literal");
             return self.push(Step::Literal(v), Ty::Value(t), span);
         }
         if neg {
             let r = self.value_expr(input, 8, depth)?;
-            if !matches!(self.types[r], Ty::Value(t) if t.is_signed()) {
-                return Err(Error::new(span, "negation requires a signed integer"));
+            if !matches!(self.types[r], Ty::Value(t) if t.is_signed() || t.is_float()) {
+                return Err(Error::new(
+                    span,
+                    "negation requires a signed integer or float",
+                ));
             }
             return self.push(Step::Neg(r), self.types[r], span);
         }
@@ -799,9 +851,12 @@ impl<'a> Builder<'a> {
             if let Some(f) = helpers.get(&id) {
                 return self.inline(id, f, input, depth);
             }
-            if let Some(i) = self.store.definitions().type_id(&id.to_string()) {
-                return self.construct(i, input, depth);
-            }
+        }
+        // Explicit stores may have a field with the same name as a type.
+        if (input.peek(Token![::]) || input.peek(syn::token::Brace))
+            && let Some(i) = self.store.definitions().type_id(&id.to_string())
+        {
+            return self.construct(i, input, depth);
         }
         let args;
         let (field, method) = match id.to_string().as_str() {
@@ -933,22 +988,6 @@ impl Transaction {
     /// FNV-1a fingerprint over normalized declarations and SSA instructions.
     /// The v1 format excludes all spans, field aliases and local names.
     pub fn program_hash(&self, store: &Store) -> u64 {
-        let version = if store.shared_layout().is_some() {
-            "shared/v1"
-        } else {
-            "containers/v1"
-        };
-        let normalized = format!(
-            "effect-stm/{version}/{:?}/{:?}/{:?}/{:?}/{:?}/{:?}",
-            &store.definitions()[..],
-            store.fields(),
-            store.layout(),
-            self.args,
-            self.output,
-            self.code
-        );
-        normalized.bytes().fold(0xcbf29ce484222325, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-        })
+        stm_ir::containers::program_hash(store, &self.args, self.output, &self.code)
     }
 }

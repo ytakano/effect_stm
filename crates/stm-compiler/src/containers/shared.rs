@@ -159,13 +159,26 @@ fn constant(input: ParseStream, expected: Ty, defs: &Definitions) -> Result<Toke
             let v = b.value;
             Ok(quote!(#v))
         }
+        Ty::Value(t) if t.is_float() => {
+            let negative = input.parse::<Option<Token![-]>>()?.is_some();
+            let token: Literal = input.parse()?;
+            let value = crate::float_literal(&token.to_string(), token.span())?
+                .filter(|v| v.literal_type() == Some(t))
+                .ok_or_else(mismatch)?;
+            let value = match (negative, value) {
+                (true, Value::F32Bits(bits)) => Value::F32Bits(bits ^ (1 << 31)),
+                (true, Value::F64Bits(bits)) => Value::F64Bits(bits ^ (1 << 63)),
+                _ => value,
+            };
+            Ok(crate::generate::literal(value, quote!(__p)))
+        }
         Ty::Value(t) if t.is_integer() => {
             let negative = input.parse::<Option<Token![-]>>()?.is_some();
             let token: Literal = input.parse()?;
             let value = crate::integer_with_default(&token.to_string(), negative, t)
                 .filter(|v| v.literal_type() == Some(t))
                 .ok_or_else(mismatch)?;
-            Ok(crate::generate::literal(value))
+            Ok(crate::generate::literal(value, quote!(__p)))
         }
         _ => Err(mismatch()),
     }
@@ -212,7 +225,7 @@ pub(super) fn module(
     input: ParseStream,
     defs: Definitions,
     mut unique: impl FnMut(&Ident) -> Result<()>,
-) -> Result<Module> {
+) -> Result<CheckedModule> {
     let body;
     let braces = braced!(body in input);
     let mut fields = HashMap::new();
@@ -302,16 +315,15 @@ pub(super) fn module(
     for (id, function) in &helpers {
         Builder::compile_function(id.clone(), function, &store, &fields, &helpers)?;
     }
-    let transactions = public
-        .iter()
-        .map(|(id, function)| {
-            Builder::compile_function(id.clone(), function, &store, &fields, &helpers)
-        })
-        .collect::<Result<_>>()?;
-    Ok(Module {
-        name: module,
-        store,
-        shared: Some(declarations),
-        transactions,
-    })
+    let mut checked = CheckedModule::new(module, store, Some(declarations));
+    for (id, function) in public {
+        checked.push(Builder::compile_function(
+            id,
+            &function,
+            &checked.module.store,
+            &fields,
+            &helpers,
+        )?);
+    }
+    Ok(checked)
 }

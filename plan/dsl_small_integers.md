@@ -1,8 +1,9 @@
 # DSL の8・16ビット整数（S1〜S4）
 
 **S1〜S4 を実装した。** [利用例](../crates/stm-workloads/src/telemetry.rs)と[検証記録](../docs/small_integers_validation.md)を参照。専用ブランチ `feat/dsl-small-integers` で
-S1〜S4 を1本の PR にまとめる。[第9.2節の共通手順](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)で
-マージをローカルの `main` に反映した後、別ブランチで[比較規則 C1〜C5](dsl_comparison.md) に進む。
+S1〜S4 を[PR #32](https://github.com/ytakano/effect_stm/pull/32) にまとめた。
+[第9.2節の共通手順](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)で
+マージをローカルの `main` に反映した後、別ブランチで[比較規則 C1〜C5](dsl_comparison.md) に進んだ。
 
 ## 1. 型と演算
 

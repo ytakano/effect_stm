@@ -158,7 +158,7 @@ fn check_nesting(tokens: &TokenStream) -> Result<()> {
     Ok(())
 }
 
-const SCALARS: [(&str, Type); 9] = [
+const SCALARS: [(&str, Type); 11] = [
     ("u32", Type::U32),
     ("i32", Type::I32),
     ("u64", Type::U64),
@@ -168,12 +168,52 @@ const SCALARS: [(&str, Type); 9] = [
     ("u16", Type::U16),
     ("i16", Type::I16),
     ("bool", Type::Bool),
+    ("f32", Type::F32),
+    ("f64", Type::F64),
 ];
 
 fn scalar_type(name: &str) -> Option<Type> {
     SCALARS
         .iter()
         .find_map(|&(s, ty)| (s == name).then_some(ty))
+}
+
+// The suffix can also be the last digits of a hexadecimal integer.
+// Parse decimal text directly at the requested precision to avoid double rounding.
+fn float_literal(text: &str, span: Span) -> Result<Option<Value>> {
+    if text.starts_with("0x") || text.starts_with("0o") || text.starts_with("0b") {
+        return Ok(None);
+    }
+    let invalid = || {
+        Error::new(
+            span,
+            "expected a finite decimal literal with suffix f32 or f64",
+        )
+    };
+    let value = if let Some(digits) = text.strip_suffix("f32") {
+        let value = digits
+            .replace('_', "")
+            .parse::<f32>()
+            .map_err(|_| invalid())?;
+        if !value.is_finite() {
+            return Err(invalid());
+        }
+        Value::F32Bits(value.to_bits())
+    } else if let Some(digits) = text.strip_suffix("f64") {
+        let value = digits
+            .replace('_', "")
+            .parse::<f64>()
+            .map_err(|_| invalid())?;
+        if !value.is_finite() {
+            return Err(invalid());
+        }
+        Value::F64Bits(value.to_bits())
+    } else if text.contains(['.', 'e', 'E']) {
+        return Err(invalid());
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(value))
 }
 
 // Shape, index and loop literals are always u32.
@@ -821,7 +861,7 @@ impl Builder<'_> {
                                 .ok_or_else(|| {
                                     Error::new(
                                         field.span(),
-                                        "enum nodes have no addressable fields",
+                                        "scalar and enum nodes have no addressable fields",
                                     )
                                 })?
                                 .enumerate()
@@ -998,11 +1038,12 @@ impl Builder<'_> {
                         })?;
                     let record = match element(true)? {
                         Type::U32 => None,
+                        t if t.is_float() => t.float_node_id(),
                         Type::Struct(id) | Type::Enum(id) => Some(id),
                         _ => {
                             return Err(Error::new(
                                 ty.span(),
-                                "expected u32 or a DSL struct or enum",
+                                "expected u32, f32, f64 or a DSL struct or enum",
                             ));
                         }
                     };
@@ -1226,6 +1267,25 @@ impl Builder<'_> {
     }
 
     fn assign(&mut self, span: Span, expr: Expression) -> Result<Value> {
+        let expr = match expr {
+            Expression::CheckedNeg(v) if self.value_type(v).is_float() => Expression::FloatNeg(v),
+            Expression::CheckedAdd(a, b) if self.value_type(a).is_float() => {
+                Expression::FloatAdd(a, b)
+            }
+            Expression::CheckedSub(a, b) if self.value_type(a).is_float() => {
+                Expression::FloatSub(a, b)
+            }
+            Expression::CheckedMul(a, b) if self.value_type(a).is_float() => {
+                Expression::FloatMul(a, b)
+            }
+            Expression::CheckedDiv(a, b) if self.value_type(a).is_float() => {
+                Expression::FloatDiv(a, b)
+            }
+            Expression::Not(v) if self.value_type(v).is_float() => {
+                return Err(Error::new(span, "expected an integer or bool operand"));
+            }
+            _ => expr,
+        };
         if let Expression::Compare(op, a, b) = expr {
             let (lhs, rhs) = (self.value_type(a), self.value_type(b));
             let defs = &self.values.definitions;
@@ -1254,7 +1314,22 @@ impl Builder<'_> {
         }
         self.emit(span, Instruction::Let(dst, expr))?;
         self.types.push(match expr {
-            Expression::Copy(v) | Expression::Not(v) => self.value_type(v),
+            Expression::Copy(v) | Expression::Not(v) | Expression::FloatNeg(v) => {
+                self.value_type(v)
+            }
+            Expression::FloatAdd(a, b)
+            | Expression::FloatSub(a, b)
+            | Expression::FloatMul(a, b)
+            | Expression::FloatDiv(a, b) => {
+                let t = self.value_type(a);
+                if t != self.value_type(b) {
+                    return Err(Error::new(
+                        span,
+                        "expected matching floating-point operands",
+                    ));
+                }
+                t
+            }
             Expression::CheckedCast(target, value) => {
                 if !self.value_type(value).is_integer() {
                     return Err(Error::new(span, "expected an integer cast operand"));
@@ -1617,7 +1692,12 @@ impl Builder<'_> {
             let minus = input.parse::<Option<Token![-]>>()?.is_some();
             if minus && input.cursor().literal().is_some() {
                 let token: Literal = input.parse()?;
-                let v = integer_literal(&token.to_string(), true).ok_or_else(|| {
+                let text = token.to_string();
+                if let Some(v) = float_literal(&text, token.span())? {
+                    negations.push((span, true));
+                    return self.postfix(input, v, negations);
+                }
+                let v = integer_literal(&text, true).ok_or_else(|| {
                     Error::new(span, "expected an in-range signed integer literal")
                 })?;
                 return self.postfix(input, v, negations);
@@ -2004,7 +2084,11 @@ impl Builder<'_> {
     fn atom(&mut self, input: ParseStream, allow_struct: bool) -> Result<Value> {
         if input.cursor().literal().is_some() {
             let token: Literal = input.parse()?;
-            return integer_literal(&token.to_string(), false)
+            let text = token.to_string();
+            if let Some(v) = float_literal(&text, token.span())? {
+                return Ok(v);
+            }
+            return integer_literal(&text, false)
                 .ok_or_else(|| Error::new(token.span(), "expected an in-range integer literal"));
         }
         if input
@@ -2355,6 +2439,11 @@ fn substitute(
                 Not(v) => Not(val(v)),
                 CheckedCast(ty, v) => CheckedCast(ty, val(v)),
                 CheckedNeg(v) => CheckedNeg(val(v)),
+                FloatNeg(v) => FloatNeg(val(v)),
+                FloatAdd(a, b) => FloatAdd(val(a), val(b)),
+                FloatSub(a, b) => FloatSub(val(a), val(b)),
+                FloatMul(a, b) => FloatMul(val(a), val(b)),
+                FloatDiv(a, b) => FloatDiv(val(a), val(b)),
                 CheckedMul(a, b) => CheckedMul(val(a), val(b)),
                 CheckedDiv(a, b) => CheckedDiv(val(a), val(b)),
                 CheckedRem(a, b) => CheckedRem(val(a), val(b)),

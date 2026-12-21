@@ -94,7 +94,7 @@ impl<'a> Builder<'a> {
         store: &'a Store,
         fields: &'a HashMap<Ident, usize>,
         helpers: &'a HashMap<Ident, Function>,
-    ) -> Result<Transaction> {
+    ) -> Result<(Transaction, Vec<Ty>)> {
         let mut builder = Self::new(store, fields, Some(helpers));
         builder.output = f.result;
         let mut args = vec![];

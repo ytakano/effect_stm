@@ -826,6 +826,27 @@ cargo +stable test --locked -p stm-conformance --test differential comparison::
 cargo +stable test --locked --release -p stm-conformance --test comparisons --test differential
 ```
 
+## 浮動小数点と2語の観測
+
+[境界値の試験](tests/floating_point.rs)は通常・コンテナ両方の生成コードと参照実行を、
+既知のビット列と照合する。[固定領域](tests/differential/float_fixed.rs)、
+[ノード](tests/differential/float_nodes.rs)、[共有状態](tests/differential/float_shared.rs)では
+各語の操作と失敗時の全セルを確認する。
+[実スレッドの交互更新](tests/float_races.rs)と[停止点を指定した履歴](tests/opacity/floating.rs)は、
+中止試行が読み取った `f64` と自己書込みの途中までを検査する。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test floating_point --test float_races
+cargo +stable test --locked -p stm-conformance --test differential float_
+cargo +stable test --locked -p stm-conformance --release --features version64 --test floating_point --test float_races --test differential
+cargo +stable test --locked -p stm-conformance --features model,version64 --test opacity floating -- --skip exhaustive_
+cargo +stable run --release --locked -p stm-conformance --example float_resources
+python3 -B verification/floating-point/verify.py
+```
+
+最後のコマンドは2ターゲットのリンク、命令列検査、QEMU での実行を行う。
+必要なツール、計測範囲と結果は[浮動小数点の検証記録](../../docs/floating_point_validation.md)を参照。
+
 ## 列挙型のノード
 
 [格納仕様](../../plan/enum_nodes.md)と[使用例](../stm-workloads/src/states.rs)を参照。

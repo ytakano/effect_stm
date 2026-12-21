@@ -4,6 +4,7 @@
 use crate::{CompareOp, Comparison, Definitions, MAX_CELLS, Type, Value};
 mod shared;
 mod verify;
+pub use crate::hash::container_program_hash as program_hash;
 pub use shared::{Shared, SharedLayout};
 pub use verify::ConstantValue;
 
@@ -161,7 +162,9 @@ impl Store {
         let mut fields = Vec::with_capacity(kinds.len());
         let (mut prefix, mut payload) = (0u32, 1);
         for &kind in kinds {
-            if matches!(kind, Kind::Value(..)) {
+            if matches!(kind, Kind::Value(..))
+                && !matches!(kind, Kind::Value(Ty::Value(Type::F32 | Type::F64), None))
+            {
                 return None;
             }
             let field = Field::new(&definitions, kind, prefix, None)?;
@@ -241,7 +244,9 @@ impl Store {
                 Bounds {
                     reads,
                     writes,
-                    ticks: n + 1,
+                    // The call covers restoration or the first encoded word.
+                    // A standalone f64 write encodes its high word separately.
+                    ticks: n + 1 + u32::from(writes != 0 && ty == Ty::Value(Type::F64)),
                     // The direct u32 path bypasses the codec buffer.
                     temp_words: if ty == WORD { 1 } else { 64 + n },
                 },

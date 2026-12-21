@@ -200,6 +200,7 @@ impl Definitions {
             }
         }
         match ty {
+            t if t.is_float() => Comparison::Partial,
             t if t.is_scalar() => Total,
             Type::Struct(id) => self.structure(id).map_or(None, |d| aggregate(&d.fields)),
             Type::Enum(id) => self.enumeration(id).map_or(None, |d| {
@@ -287,7 +288,10 @@ impl Definitions {
             }
             Ok(())
         };
-        u32::try_from(types.len()).map_err(|_| Error::InvalidType)?;
+        // Leave the scalar region IDs outside the nominal declaration table.
+        if types.len() > F32_NODE_ID {
+            return Err(Error::InvalidType);
+        }
         let mut names = HashMap::new();
         for (id, def) in types.iter().enumerate() {
             if !identifier(def.name())
@@ -370,12 +374,31 @@ impl NodeField {
     }
 }
 
+// Keep region IDs stable across host pointer widths. Fingerprints encode
+// the actual scalar type, never these IDs or a synthetic declaration.
+const F32_NODE_ID: usize = u32::MAX as usize - 2;
+const F64_NODE_ID: usize = u32::MAX as usize - 1;
+
+impl Type {
+    pub fn float_node_id(self) -> Option<usize> {
+        match self {
+            Self::F32 => Some(F32_NODE_ID),
+            Self::F64 => Some(F64_NODE_ID),
+            _ => None,
+        }
+    }
+}
+
 impl Values {
     pub fn node_type(&self, id: usize) -> Option<Type> {
         self.definitions.0.index.as_ref().ok()?;
-        Some(match self.definitions.get(id)? {
-            TypeDef::Struct(_) => Type::Struct(id),
-            TypeDef::Enum(_) => Type::Enum(id),
+        Some(match id {
+            F32_NODE_ID => Type::F32,
+            F64_NODE_ID => Type::F64,
+            _ => match self.definitions.get(id)? {
+                TypeDef::Struct(_) => Type::Struct(id),
+                TypeDef::Enum(_) => Type::Enum(id),
+            },
         })
     }
 
