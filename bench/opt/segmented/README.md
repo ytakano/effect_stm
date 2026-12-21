@@ -46,9 +46,40 @@ cargo +stable clippy --offline --locked --manifest-path "$out/baseline/Cargo.tom
 SHA-256、条件、試行数、標本数と所要時間を検査して `summary.csv` を再生成する。
 メタデータ自体の真正性は別途保管した記録に依存する。
 
-処理率は成功件数を最初のワーカー開始から最後の終了までの秒数で割る。成功率は成功件数を
-要求数で割る。遅延は bind から再試行を含む応答までを ns で計り、成功・上限・全体別に
+処理率は成功件数を最初のワーカー開始から最後の終了までの秒数で割る。成功率は各実行の成功件数を
+要求数で割り、処理率測定の `success_rate` と遅延測定の `latency_success_rate` に分ける。
+遅延は bind から再試行を含む応答までを ns で計り、成功・上限・全体別に
 各反復の p99 を求める。管理操作は p50・p99 を求める。分位点は昇順の位置
 `(n−1)q` で線形補間する。`ratio` は候補÷比較元、`difference` は候補−比較元。
 同じ seed の対ごとに算出した後、反復を等重みとして第1四分位点、中央値、第3四分位点を出す。
 標本なし、分母ゼロ、片側欠測の対は `missing` に数え、有効な対がなければ `NA` とする。
+分位点の補間、処理率、成功率、比と差はすべて有理数で計算する。
+`q25`・`median`・`q75` は表示用の数値で、`median_exact` に丸める前の中央値を整数または分数で保存する。
+判定には `median_exact` を使い、例えば p99 比が 269.22 ÷ 256.4 = 21/20 なら上限内とする。
+
+## OPT5 の集計
+
+既存の測定結果を残し、別のディレクトリで遅延測定時の成功率と `median_exact` を追加して再集計する。
+比較元と候補のソースまたは実行ファイルの SHA-256 が一致する動作確認は判定から除く。
+
+```sh
+set -eu
+src=results/opt/pins-run
+out=$(mktemp -d results/opt/pins-replay-XXXXXXXX)
+cp "$src"/metadata.json "$src"/*.jsonl "$out"
+for side in baseline candidate
+do
+    mkdir "$out/$side"
+    cp "$src/$side/driver" "$out/$side"
+done
+python3 -B bench/opt/segmented/run.py summarize --out "$out"
+python3 -B bench/opt/decision.py pins-segmented "$out"
+```
+
+[採用条件](../README.md#測定前に固定する条件)の対象は TL2 の `replace_pair` 8条件
+（2幅 × 2並列度 × 2試行上限）。通常操作の残り32条件では処理率比の下限を調べる。
+全40条件で処理率・遅延の両測定の成功率差と、成功時の p99 比を調べる。
+管理操作の p99 比が 1.05 を超える条件は `management_p99_increase` に分ける。
+管理操作は5構成 × 6段階 × 2試行上限から Global Lock の `reclaim` 2条件を除いた58条件。
+各行の `total` は全条件数、`missing` は欠測を含む条件数、`missing_pairs` は欠測した対の総数を表す。
+12対がそろわない条件は目標達成数や悪化件数に含めない。

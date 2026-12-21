@@ -11,6 +11,7 @@ import platform
 import shutil
 import subprocess
 from collections import defaultdict
+from fractions import Fraction
 
 HERE = Path(__file__).resolve().parent
 SIDES = ("baseline", "candidate")
@@ -71,8 +72,8 @@ def quantile(ordered, percent):
         return None
     i, fraction = divmod((len(ordered) - 1) * percent, 100)
     if fraction == 0:
-        return ordered[i]
-    return ordered[i] + (ordered[i + 1] - ordered[i]) * fraction / 100
+        return Fraction(ordered[i])
+    return ordered[i] + (ordered[i + 1] - ordered[i]) * Fraction(fraction, 100)
 
 
 def check_times(values, count):
@@ -101,10 +102,12 @@ def metrics(row, workers, requests, limit, timed):
         failed.extend(w["limit_ns"])
         committed += ok
     if timed:
-        return {"success_p99_ns": quantile(sorted(success), 99),
+        return {"latency_success_rate": Fraction(committed, requests),
+                "success_p99_ns": quantile(sorted(success), 99),
                 "limit_p99_ns": quantile(sorted(failed), 99),
                 "all_p99_ns": quantile(sorted(success + failed), 99)}
-    return {"throughput": committed * 1e9 / row["elapsed_ns"], "success_rate": committed / requests}
+    return {"throughput": Fraction(committed * 10**9, row["elapsed_ns"]),
+            "success_rate": Fraction(committed, requests)}
 
 
 def validate(path, seed, meta):
@@ -150,8 +153,8 @@ def change(series, a, b):
     if a is None or b is None:
         return None
     if series == "ratio":
-        return b / a if a else None
-    return b - a
+        return Fraction(b, a) if a else None
+    return Fraction(b) - a
 
 
 def schedule():
@@ -188,17 +191,19 @@ def summarize(out):
                     grouped[*key, metric, "candidate"].append(b)
                     if metric != "throughput":
                         grouped[*key, metric, "difference"].append(change("difference", a, b))
-                    if metric != "success_rate":
+                    if metric not in ("success_rate", "latency_success_rate"):
                         grouped[*key, metric, "ratio"].append(change("ratio", a, b))
             pair.clear()
     with (out / "summary.csv").open("w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["backend", "operation", "workers", "max_attempts", "metric",
-                         "series", "n", "missing", "q25", "median", "q75"])
+                         "series", "n", "missing", "q25", "median", "q75", "median_exact"])
         for key, values in sorted(grouped.items()):
             valid = sorted(x for x in values if x is not None)
-            writer.writerow([*key, len(valid), ROUNDS - len(valid),
-                             *(quantile(valid, q) if valid else "NA" for q in (25, 50, 75))])
+            quartiles = [quantile(valid, q) for q in (25, 50, 75)]
+            display = ["NA" if value is None else float(value) for value in quartiles]
+            writer.writerow([*key, len(valid), ROUNDS - len(valid), *display,
+                             quartiles[1] if valid else "NA"])
 
 
 def compare(args):
