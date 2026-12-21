@@ -3,6 +3,7 @@
 //! writer blocks new readers, but may only publish after existing readers
 //! leave. Priority affects waiting only, never authority to access a value.
 
+use super::version::{self, AtomicVersion, Version};
 use crate::layout::{Destinations, Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
@@ -38,8 +39,8 @@ pub struct Cell {
 pub struct Store<const N: usize> {
     cells: [Cell; N],
     active: AtomicU32,
-    clock: AtomicU32,
-    announced: [AtomicU32; SLOTS],
+    clock: AtomicVersion,
+    announced: [AtomicVersion; SLOTS],
 }
 
 impl TwoPlsf {
@@ -63,7 +64,7 @@ pub struct Scratch<const R: usize, const W: usize, D> {
 struct Worker<'a, const N: usize, H> {
     store: &'a Store<N>,
     bit: u32,
-    priority: u32,
+    priority: Version,
     hook: PhantomData<H>,
 }
 
@@ -83,11 +84,7 @@ pub struct Tx<
 }
 
 impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
-    const ID: &'static str = if D::ENABLED {
-        "2plsf-bounded-diagnostic"
-    } else {
-        "2plsf-bounded"
-    };
+    const ID: &'static str = backend_id!("2plsf-bounded", Version, D::ENABLED);
     type Store<const N: usize> = Store<N>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W, D>;
     type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, D>;
@@ -96,8 +93,8 @@ impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
         Store {
             cells: initial.map(Self::init_cell),
             active: AtomicU32::new(0),
-            clock: AtomicU32::new(1),
-            announced: [const { AtomicU32::new(0) }; SLOTS],
+            clock: AtomicVersion::new(1),
+            announced: [const { AtomicVersion::new(0) }; SLOTS],
         }
     }
 
@@ -202,7 +199,7 @@ impl<H: Observer, D: Diagnostics> crate::model::FixedFixture for Bounded<H, D> {
 
     fn near_boundary<const N: usize>(initial: [u32; N]) -> Store<N> {
         let store = Self::init(initial);
-        atomic::reset(&store.clock, u32::MAX - 2);
+        version::reset(&store.clock, Version::MAX - 2);
         store
     }
 }
@@ -215,7 +212,7 @@ impl<H: Observer, D: Diagnostics> crate::model::SegmentFixture for Bounded<H, D>
 
     fn fixed_image<const N: usize>(store: &Store<N>) -> (u64, [(u32, u64); N]) {
         (
-            u64::from(atomic::load::<Native>(&store.clock)),
+            version::image(&store.clock),
             store.cells.each_ref().map(Self::cell_image),
         )
     }
@@ -240,7 +237,7 @@ pub fn two_plsf_locked_cell(value: u32) -> Cell {
 #[cfg(feature = "test-hooks")]
 pub fn two_plsf_locked_prefix<const N: usize>(initial: [u32; N]) -> Store<N> {
     let store = TwoPlsf::init(initial);
-    atomic::reset(&store.clock, 2);
+    version::reset(&store.clock, 2);
     if let Some(cell) = store.cells.last() {
         atomic::reset(&cell.writer, 1);
     }
@@ -253,13 +250,13 @@ impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
             return Err(RebaseError::Registered);
         }
         for rank in &store.announced {
-            if atomic::load::<Native>(rank) != 0 {
+            if version::load::<Native>(rank) != 0 {
                 return Err(RebaseError::Registered);
             }
         }
         Self::check_segment(&store.cells, false)?;
         // An old priority cannot be compared with a reused one.
-        atomic::reset(&store.clock, 1);
+        version::reset(&store.clock, 1);
         Ok(())
     }
 }
@@ -285,7 +282,7 @@ impl<H: Observer, D: Diagnostics> SegmentedRebase for Bounded<H, D> {
 }
 
 impl<const N: usize, H: Observer> Worker<'_, N, H> {
-    fn announcement(&self, bit: u32) -> &AtomicU32 {
+    fn announcement(&self, bit: u32) -> &AtomicVersion {
         &self.store.announced[bit.trailing_zeros() as usize]
     }
 
@@ -295,16 +292,16 @@ impl<const N: usize, H: Observer> Worker<'_, N, H> {
         }
         let clock = &self.store.clock;
         for _ in 0..PRIORITY_TRIES {
-            let stamp = atomic::load::<H>(clock);
+            let stamp = version::load::<H>(clock);
             let next = stamp.checked_add(1).ok_or(Fault::VersionExhausted)?;
             #[cfg(any(test, feature = "test-hooks"))]
-            if H::COUNTER_LIMIT != u64::MAX && u64::from(next) > H::COUNTER_LIMIT {
+            if next > version::limit::<H>(Version::MAX) {
                 return Err(Fault::VersionExhausted);
             }
             counts.cas();
-            if atomic::cas::<H>(clock, stamp, next).is_ok() {
+            if version::cas::<H>(clock, stamp, next).is_ok() {
                 self.priority = stamp;
-                atomic::store::<H>(self.announcement(self.bit), stamp);
+                version::store::<H>(self.announcement(self.bit), stamp);
                 return Ok(());
             }
         }
@@ -323,13 +320,13 @@ impl<const N: usize, H: Observer> Worker<'_, N, H> {
             peers &= !bit;
             let slot = self.announcement(bit);
             counts.scan();
-            let rank = atomic::load::<H>(slot);
+            let rank = version::load::<H>(slot);
             if rank != 0 && rank < self.priority {
                 // The slot might have been recycled. Confirm both the
                 // conflicting claim and its non-repeating announced rank.
                 let conflicts = atomic::load::<H>(&cell.writer) == bit
                     || (writing && atomic::load::<H>(&cell.readers) & bit != 0);
-                if conflicts && atomic::load::<H>(slot) == rank {
+                if conflicts && version::load::<H>(slot) == rank {
                     return true;
                 }
             }
@@ -450,7 +447,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<C
     fn leave(&mut self) {
         let worker = &mut self.worker;
         if worker.priority != 0 {
-            atomic::store::<H>(worker.announcement(worker.bit), 0);
+            version::store::<H>(worker.announcement(worker.bit), 0);
         }
         // All provisional claims have already been removed locally.
         // No further access to any shared slot after releasing the bit.
@@ -569,7 +566,9 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
 }
 
 #[cfg(test)]
+#[path = "two_plsf/tests.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "two_plsf/segmented_tests.rs"]
 mod segmented_tests;

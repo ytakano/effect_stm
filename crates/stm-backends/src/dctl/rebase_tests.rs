@@ -8,7 +8,7 @@ use stm_spi::ConflictReason::{Read, Validation, WriteLock};
 type Plain<const O: bool> = Bounded<Native, (), O>;
 type Measured<H, const O: bool> = Bounded<H, Counts, O>;
 
-fn state<const N: usize>(store: &Store<N>, clock: u32, cells: [(u32, u32, u32); N]) {
+fn state<const N: usize>(store: &Store<N>, clock: Version, cells: [(u32, Version, u32); N]) {
     assert_eq!(store.clock.load(SeqCst), clock);
     assert_eq!(
         store.cells.each_ref().map(|c| (
@@ -45,7 +45,7 @@ fn every_lock_prevents_all_changes_and_no_observer_runs() {
     fn run<const O: bool>() {
         let mut empty = Plain::<O>::init([]);
         Plain::<O>::rebase(black_box(&mut empty)).unwrap();
-        empty.clock.store(u32::MAX, SeqCst);
+        empty.clock.store(Version::MAX, SeqCst);
         Measured::<Trace, O>::rebase(black_box(&mut empty)).unwrap();
         state(black_box(&empty), 1, []);
 
@@ -95,7 +95,7 @@ impl Observer for Short {
     fn step(_: Step) {}
 }
 
-fn clock_cycles<H: Observer, const O: bool>(limit: u32) {
+fn clock_cycles<H: Observer, const O: bool>(limit: Version) {
     let mut store = Plain::<O>::init([10, 20]);
     let mut writer = Bounded::<H, (), O>::scratch::<2, 2>();
     let mut reader = Measured::<H, O>::scratch::<2, 2>();
@@ -184,12 +184,12 @@ fn final_tick_and_saturated_publication_allow_rebase_and_reuse() {
     #[cfg(feature = "dctl-bounded")]
     {
         clock_cycles::<Short, false>(3);
-        clock_cycles::<Native, false>(u32::MAX);
+        clock_cycles::<Native, false>(Version::MAX);
     }
     #[cfg(feature = "dcotl-bounded")]
     {
         clock_cycles::<Short, true>(3);
-        clock_cycles::<Native, true>(u32::MAX);
+        clock_cycles::<Native, true>(Version::MAX);
     }
 }
 

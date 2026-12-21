@@ -101,14 +101,7 @@ fn snapshot<B: SegmentedBackend, M: Driver>(db: &Db<B, M>, n: usize) -> Image {
     // An independent DCTL reader can conflict once on the last writer's
     // tick. Its new snapshot then advances past that committed write.
     for attempt in 1..=2 {
-        let retry = attempt == 1
-            && matches!(
-                B::ID,
-                "dctl-bounded"
-                    | "dcotl-bounded"
-                    | "dctl-bounded-diagnostic"
-                    | "dcotl-bounded-diagnostic"
-            );
+        let retry = attempt == 1 && (B::ID.starts_with("dctl-") || B::ID.starts_with("dcotl-"));
         let mut tx = match db.begin(&mut scratch) {
             Err(stm_spi::BeginError::Fault(Fault::Conflict(ConflictReason::Read))) if retry => {
                 continue;
@@ -345,6 +338,21 @@ macro_rules! matrix {
             diagnostics::<stm_backends::DcotlWithCounters, $m>();
             diagnostics::<stm_backends::TwoPlsfWithCounters, $m>();
             diagnostics::<stm_backends::MultiverseWithCounters, $m>();
+            #[cfg(feature = "version64")]
+            {
+                sequences::<stm_backends::Tl2Wide, $m>(rebase);
+                sequences::<stm_backends::NorecWide, $m>(rebase);
+                sequences::<stm_backends::DctlWide, $m>(rebase);
+                sequences::<stm_backends::DcotlWide, $m>(rebase);
+                sequences::<stm_backends::TwoPlsfWide, $m>(rebase);
+                sequences::<stm_backends::MultiverseWide, $m>(rebase);
+                diagnostics::<stm_backends::Tl2WideWithCounters, $m>();
+                diagnostics::<stm_backends::NorecWideWithCounters, $m>();
+                diagnostics::<stm_backends::DctlWideWithCounters, $m>();
+                diagnostics::<stm_backends::DcotlWideWithCounters, $m>();
+                diagnostics::<stm_backends::TwoPlsfWideWithCounters, $m>();
+                diagnostics::<stm_backends::MultiverseWideWithCounters, $m>();
+            }
         }
     };
 }

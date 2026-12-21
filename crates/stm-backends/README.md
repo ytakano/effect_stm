@@ -653,11 +653,17 @@ cargo +stable test --locked -p stm-backends --no-default-features --features mul
 ## 版幅を型で選ぶ
 
 方式の feature と `version64` を有効にすると、64ビットの atomic を持つターゲットで
-`Tl2Wide`・`NorecWide` と診断用の `Tl2WideWithCounters`・`NorecWideWithCounters` が使える。
+`Tl2Wide`、`NorecWide`、`DctlWide`、`DcotlWide`、`TwoPlsfWide`、`MultiverseWide` を選べる。
+診断用の型には `Tl2WideWithCounters` のように `WithCounters` を付ける。
+Global Lock は版を持たないため両幅で同じ型を使う。
 通常型の ID は従来の ID に `-64`、診断型は `-64-diagnostic` を付ける。
 同じバイナリ内で `Tl2` と `Tl2Wide` を異なるストアで使える。既存型は常に32ビット。
-通常型と診断型の双方で固定長ストアと全区画が一つの時計を共有し、排他保守は同じ手順で行う。
+区画版の固定部と全区画は一つの時計を共有する。排他保守の手順は版幅で変わらない。
 `version64` を有効にしても共有値、ノードの世代、ワーカー ID の幅は変わらない。
+
+DCTL・DCOTL では両幅、両方式の全ストアが同じ32ビットの ID 発行器を使う。
+`rebase` で発行済みの ID は再利用しない。2PLSF の参加上限は32のまま。
+Multiverse の読者登録数とセルごとの旧版数も維持する。
 
 `test-hooks` 使用時の `SegmentFixture` は両幅の時計とメタデータを `u64` にそろえて返す。
 `Step` は64ビット管理語のイベントを `Load64`・`Store64`・`Cas64` として記録する。

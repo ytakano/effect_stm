@@ -125,21 +125,41 @@ fn segmented_bounds_abort_drop_and_reuse() {
     {
         bounds_and_reuse::<crate::Dctl>(false);
         bounds_and_reuse::<crate::DctlWithCounters>(true);
+        #[cfg(feature = "version64")]
+        {
+            bounds_and_reuse::<crate::DctlWide>(false);
+            bounds_and_reuse::<crate::DctlWideWithCounters>(true);
+        }
     }
     #[cfg(feature = "dcotl-bounded")]
     {
         bounds_and_reuse::<crate::Dcotl>(false);
         bounds_and_reuse::<crate::DcotlWithCounters>(true);
+        #[cfg(feature = "version64")]
+        {
+            bounds_and_reuse::<crate::DcotlWide>(false);
+            bounds_and_reuse::<crate::DcotlWideWithCounters>(true);
+        }
     }
     #[cfg(feature = "2plsf-bounded")]
     {
         bounds_and_reuse::<crate::TwoPlsf>(false);
         bounds_and_reuse::<crate::TwoPlsfWithCounters>(true);
+        #[cfg(feature = "version64")]
+        {
+            bounds_and_reuse::<crate::TwoPlsfWide>(false);
+            bounds_and_reuse::<crate::TwoPlsfWideWithCounters>(true);
+        }
     }
     #[cfg(feature = "multiverse-bounded")]
     {
         bounds_and_reuse::<crate::Multiverse>(false);
         bounds_and_reuse::<crate::MultiverseWithCounters>(true);
+        #[cfg(feature = "version64")]
+        {
+            bounds_and_reuse::<crate::MultiverseWide>(false);
+            bounds_and_reuse::<crate::MultiverseWideWithCounters>(true);
+        }
     }
 }
 
@@ -258,6 +278,10 @@ mod pins {
         {
             check::<model::Tl2Wide<Trace>>(2);
             check::<model::NorecWide<Trace>>(2);
+            check::<model::DctlWide<Trace>>(2);
+            check::<model::DcotlWide<Trace>>(2);
+            check::<model::TwoPlsfWide<Trace>>(4);
+            check::<model::MultiverseWide<Trace>>(2);
         }
         check::<model::Dctl<Trace>>(2);
         check::<model::Dcotl<Trace>>(2);

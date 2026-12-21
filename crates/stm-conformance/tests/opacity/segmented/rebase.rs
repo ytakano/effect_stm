@@ -653,23 +653,31 @@ fn targeted<B: SegmentedRebase>() {
                 assert!(run.results[winner].result.is_ok());
                 assert_eq!(run.results[loser].conflicts, 1);
                 assert!(trace.contains(&(loser, Event::Wrote(Ok(())))));
-                if B::ID == <TwoPlsf<Recorder> as stm::Backend>::ID {
+                if B::ID.starts_with("2plsf-") {
                     // Only the losing writer encounters a conflict. It
                     // announces priority one again after maintenance.
-                    assert!(trace.contains(&(loser, Event::Atomic(Step::Cas(Ok(1))))));
-                    assert!(trace.contains(&(loser, Event::Atomic(Step::Store(1)))));
-                    assert!(trace.contains(&(loser, Event::Atomic(Step::Store(0)))));
+                    assert!(trace.contains(&(loser, Event::version_cas::<B>(1))));
+                    for rank in [1, 0] {
+                        let store = Step::Store(rank);
+                        #[cfg(feature = "version64")]
+                        let store = if B::ID.ends_with("-64") {
+                            Step::Store64(rank.into())
+                        } else {
+                            store
+                        };
+                        assert!(trace.contains(&(loser, Event::Atomic(store))));
+                    }
                 }
                 late[side][loser] += 1;
                 checked += trace.len();
             }
-            if B::ID == <Multiverse<Recorder> as stm::Backend>::ID {
+            if B::ID.starts_with("multiverse-") {
                 let first_loser = p.first.schedule.trace[0].0;
                 assert!(
                     p.second
                         .schedule
                         .trace
-                        .contains(&(first_loser, Event::Atomic(Step::Cas(Ok(0)))))
+                        .contains(&(first_loser, Event::version_cas::<B>(0)))
                 );
             }
             total += 1;
@@ -698,6 +706,13 @@ fn both_writers_stage_updates_before_and_after_rebase() {
     targeted::<Dcotl<Recorder>>();
     targeted::<TwoPlsf<Recorder>>();
     targeted::<Multiverse<Recorder>>();
+    #[cfg(feature = "version64")]
+    {
+        targeted::<DctlWide<Recorder>>();
+        targeted::<DcotlWide<Recorder>>();
+        targeted::<TwoPlsfWide<Recorder>>();
+        targeted::<MultiverseWide<Recorder>>();
+    }
 }
 
 // A quick check of both serial orders, including the new reservation
@@ -723,6 +738,13 @@ fn publication_and_recovery_in_both_orders() {
     serial::<Dcotl<Recorder>>();
     serial::<TwoPlsf<Recorder>>();
     serial::<Multiverse<Recorder>>();
+    #[cfg(feature = "version64")]
+    {
+        serial::<DctlWide<Recorder>>();
+        serial::<DcotlWide<Recorder>>();
+        serial::<TwoPlsfWide<Recorder>>();
+        serial::<MultiverseWide<Recorder>>();
+    }
 }
 
 fn replay_line<B: SegmentedRebase>(
@@ -855,4 +877,28 @@ suite!(
     NorecWide,
     exhaustive_rebase_norec_wide,
     replay_rebase_norec_wide
+);
+#[cfg(feature = "version64")]
+suite!(
+    DctlWide,
+    exhaustive_rebase_dctl_wide,
+    replay_rebase_dctl_wide
+);
+#[cfg(feature = "version64")]
+suite!(
+    DcotlWide,
+    exhaustive_rebase_dcotl_wide,
+    replay_rebase_dcotl_wide
+);
+#[cfg(feature = "version64")]
+suite!(
+    TwoPlsfWide,
+    exhaustive_rebase_2plsf_wide,
+    replay_rebase_2plsf_wide
+);
+#[cfg(feature = "version64")]
+suite!(
+    MultiverseWide,
+    exhaustive_rebase_multiverse_wide,
+    replay_rebase_multiverse_wide
 );

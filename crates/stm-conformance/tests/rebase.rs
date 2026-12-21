@@ -10,7 +10,11 @@ use stm_backends::{
     TwoPlsfWithCounters, model::FixedFixture,
 };
 #[cfg(feature = "version64")]
-use stm_backends::{NorecWide, NorecWideWithCounters, Tl2Wide, Tl2WideWithCounters};
+use stm_backends::{
+    DcotlWide, DcotlWideWithCounters, DctlWide, DctlWideWithCounters, MultiverseWide,
+    MultiverseWideWithCounters, NorecWide, NorecWideWithCounters, Tl2Wide, Tl2WideWithCounters,
+    TwoPlsfWide, TwoPlsfWideWithCounters,
+};
 use stm_workloads::{bank, chains};
 
 #[path = "rebase/cycles.rs"]
@@ -269,6 +273,17 @@ macro_rules! fixed_backends {
         $run::<DctlWithCounters>().unwrap();
         $run::<Dcotl>().unwrap();
         $run::<DcotlWithCounters>().unwrap();
+        #[cfg(feature = "version64")]
+        {
+            $run::<MultiverseWide>().unwrap();
+            $run::<MultiverseWideWithCounters>().unwrap();
+            $run::<TwoPlsfWide>().unwrap();
+            $run::<TwoPlsfWideWithCounters>().unwrap();
+            $run::<DctlWide>().unwrap();
+            $run::<DctlWideWithCounters>().unwrap();
+            $run::<DcotlWide>().unwrap();
+            $run::<DcotlWideWithCounters>().unwrap();
+        }
     }};
 }
 

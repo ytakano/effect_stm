@@ -111,6 +111,10 @@ pub fn cas<H: Observer>(word: &AtomicU32, old: u32, new: u32) -> Result<u32, u32
     result
 }
 
+// All DCTL and DCOTL stores, diagnostics and widths share one writer ID space.
+#[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
+pub static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
 /// Keep test schedules reproducible across allocations of process-wide IDs.
 /// The observer sees 0 (initial), 1 (self), 2 (other) or MAX (locked).
 /// Only the trace is projected. All comparisons use the actual ID.

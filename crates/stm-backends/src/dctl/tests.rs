@@ -3,7 +3,7 @@ use crate::atomic::Step;
 use core::sync::atomic::Ordering::SeqCst;
 use stm_spi::ConflictReason::{Begin, Read, Validation, WriteLock};
 
-fn state<const N: usize>(store: &Store<N>, clock: u32, cells: [(u32, u32, u32); N]) {
+fn state<const N: usize>(store: &Store<N>, clock: Version, cells: [(u32, Version, u32); N]) {
     assert_eq!(store.clock.load(SeqCst), clock);
     assert_eq!(
         store.cells.each_ref().map(|c| (
@@ -186,7 +186,7 @@ fn busy_second_lock_survives_rollback_and_guard_drop_releases_just_once() {
 #[test]
 fn last_tick_preserves_readability_and_further_failures_never_wrap() {
     let store = Dctl::init([1, 2]);
-    store.clock.store(u32::MAX - 1, SeqCst);
+    store.clock.store(Version::MAX - 1, SeqCst);
     let mut a = Dctl::scratch();
     let mut b = Dctl::scratch::<2, 2>();
     put(&store, &mut a, 0, 3).unwrap();
@@ -200,19 +200,31 @@ fn last_tick_preserves_readability_and_further_failures_never_wrap() {
     tx.abort();
     assert_eq!(stale.read(0), Err(Fault::VersionExhausted));
     stale.abort();
-    state(&store, u32::MAX, [(3, u32::MAX - 1, a.me), (2, 0, 0)]);
+    state(
+        &store,
+        Version::MAX,
+        [(3, Version::MAX - 1, a.me), (2, 0, 0)],
+    );
     let mut tx = Dctl::begin(&store, &mut b).unwrap();
     assert_eq!(tx.read(0), Ok(3));
     tx.write(1, 99).unwrap();
     tx.write(0, 99).unwrap();
     assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
-    state(&store, u32::MAX, [(3, u32::MAX - 1, a.me), (2, 0, 0)]);
+    state(
+        &store,
+        Version::MAX,
+        [(3, Version::MAX - 1, a.me), (2, 0, 0)],
+    );
     let mut tx = Dctl::begin(&store, &mut b).unwrap();
     assert_eq!(tx.read(0), Ok(3));
     assert_eq!(tx.read(1), Ok(2));
     tx.commit().unwrap();
     assert_eq!(put(&store, &mut a, 0, 4), Err(Fault::VersionExhausted));
-    state(&store, u32::MAX, [(3, u32::MAX - 1, a.me), (2, 0, 0)]);
+    state(
+        &store,
+        Version::MAX,
+        [(3, Version::MAX - 1, a.me), (2, 0, 0)],
+    );
 }
 
 #[test]
@@ -250,13 +262,13 @@ fn counters_include_failures_and_reset_only_when_taken() {
 
 #[test]
 fn last_clock_sample_survives_a_racing_tick_before_cas_or_publication() {
-    const LAST: u32 = u32::MAX - 1;
+    const LAST: Version = Version::MAX - 1;
     static STORE: Store<2> = Store {
-        clock: AtomicU32::new(LAST),
+        clock: AtomicVersion::new(LAST),
         cells: [const {
             Cell {
                 value: AtomicU32::new(5),
-                version: AtomicU32::new(0),
+                version: AtomicVersion::new(0),
                 writer: AtomicU32::new(0),
             }
         }; 2],
@@ -269,7 +281,7 @@ fn last_clock_sample_survives_a_racing_tick_before_cas_or_publication() {
         fn step(step: Step) {
             // Begin sampled LAST first. Both pre-lock versions are zero,
             // so its next occurrence is the conflict or publication clock.
-            if step == Step::Load(LAST) && CLOCK_LOADS.fetch_add(1, SeqCst) == 1 {
+            if step == version::Load(LAST) && CLOCK_LOADS.fetch_add(1, SeqCst) == 1 {
                 let mut peer = Dctl::scratch::<1, 0>();
                 if let Ok(mut reader) = Dctl::begin(&STORE, &mut peer) {
                     if reader.read(1) == Err(Fault::Conflict(Read)) {
@@ -278,7 +290,7 @@ fn last_clock_sample_survives_a_racing_tick_before_cas_or_publication() {
                     reader.abort();
                 }
             }
-            if step == Step::Cas(Err(u32::MAX)) {
+            if step == version::Cas(Err(Version::MAX)) {
                 RACE.fetch_or(2, SeqCst);
             }
         }
@@ -294,7 +306,7 @@ fn last_clock_sample_survives_a_racing_tick_before_cas_or_publication() {
     tx.write(1, 7).unwrap();
     assert_eq!(tx.commit(), Err(Fault::Conflict(WriteLock)));
     assert_eq!(RACE.load(SeqCst), 3);
-    state(&STORE, u32::MAX, [(5, 0, 0), (5, 0, LOCKED)]);
+    state(&STORE, Version::MAX, [(5, 0, 0), (5, 0, LOCKED)]);
     drop(locked);
     let mut tx = Dctl::begin(&STORE, &mut cx).unwrap();
     assert_eq!(tx.read(0), Ok(5));
@@ -310,7 +322,7 @@ fn last_clock_sample_survives_a_racing_tick_before_cas_or_publication() {
     tx.write(1, 7).unwrap();
     tx.commit().unwrap();
     assert_eq!(RACE.load(SeqCst), 1);
-    state(&STORE, u32::MAX, [(6, LAST, cx.me), (7, LAST, cx.me)]);
+    state(&STORE, Version::MAX, [(6, LAST, cx.me), (7, LAST, cx.me)]);
     let mut peer = Dctl::scratch::<2, 0>();
     let mut tx = Dctl::begin(&STORE, &mut peer).unwrap();
     assert_eq!(tx.read(0), Ok(6));

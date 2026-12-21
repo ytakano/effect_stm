@@ -5,13 +5,13 @@ use stm_spi::ConflictReason::{Read, Validation, WriteLock};
 
 type Test<const O: bool, H = Native> = Bounded<H, Counts, O>;
 
-fn image(store: &Store<1>, cells: &[[Cell; 2]; 2]) -> [[u32; 3]; 5] {
+fn image(store: &Store<1>, cells: &[[Cell; 2]; 2]) -> [(u32, Version, u32); 5] {
     let get = |c: &Cell| {
-        [
+        (
             c.value.load(SeqCst),
             c.version.load(SeqCst),
             c.writer.load(SeqCst),
-        ]
+        )
     };
     [
         get(&store.cells[0]),
@@ -38,11 +38,11 @@ fn interleavings<const O: bool>() {
         assert_eq!(store.clock.load(SeqCst), 1);
     }
     let mut expected = [
-        [12, 1, id],
-        [22, 1, id],
-        [30, 0, 0],
-        [40, 0, 0],
-        [52, 1, id],
+        (12, 1, id),
+        (22, 1, id),
+        (30, 0, 0),
+        (40, 0, 0),
+        (52, 1, id),
     ];
     assert_eq!(image(&store, &cells), expected);
 
@@ -56,7 +56,7 @@ fn interleavings<const O: bool>() {
     if O {
         // Only the writer changes. Self-lock validation must still fail.
         blind.commit().unwrap();
-        expected[4][2] = b.me;
+        expected[4].2 = b.me;
         assert_eq!(stale.commit(), Err(Fault::Conflict(Validation)));
     } else {
         assert_eq!(blind.commit(), Err(Fault::Conflict(WriteLock)));
@@ -76,7 +76,7 @@ fn interleavings<const O: bool>() {
     }
     assert_eq!(partial.commit(), Err(Fault::Conflict(WriteLock)));
     let mut locked = expected;
-    locked[4][2] = LOCKED;
+    locked[4].2 = LOCKED;
     assert_eq!(image(&store, &cells), locked);
     let mut reader = Test::<O>::begin_with_segments(&store, &mut a, Table(&cells)).unwrap();
     assert_eq!(reader.read(4), Err(Fault::Conflict(Read)));
@@ -94,7 +94,7 @@ fn interleavings<const O: bool>() {
     let mut peer = Test::<O>::begin_with_segments(&store, &mut b, Table(&cells)).unwrap();
     peer.write(4, 52).unwrap();
     peer.commit().unwrap();
-    expected[4] = [52, 4, b.me];
+    expected[4] = (52, 4, b.me);
     assert_eq!(prior.commit(), Err(Fault::Conflict(Validation)));
     assert_eq!(image(&store, &cells), expected);
     assert_eq!(store.clock.load(SeqCst), 5);
@@ -107,7 +107,7 @@ fn interleavings<const O: bool>() {
     let mut peer = Test::<O>::begin_with_segments(&store, &mut b, Table(&cells)).unwrap();
     peer.write(4, 52).unwrap();
     peer.commit().unwrap();
-    expected[4][1] = 5;
+    expected[4].1 = 5;
     let reason = if O { Validation } else { WriteLock };
     assert_eq!(stale.commit(), Err(Fault::Conflict(reason)));
     assert_eq!(image(&store, &cells), expected);
@@ -116,13 +116,13 @@ fn interleavings<const O: bool>() {
     for slot in [4, 1, 0] {
         retry.read(slot).unwrap();
         retry.write(slot, 66).unwrap();
-        expected[slot] = [66, 6, id];
+        expected[slot] = (66, 6, id);
     }
     retry.commit().unwrap();
     assert_eq!(image(&store, &cells), expected);
 }
 
-fn maintenance<const O: bool, H: Observer>(last: u32) {
+fn maintenance<const O: bool, H: Observer>(last: Version) {
     let mut store = Test::<O, H>::init([10]);
     let mut cells = [[20, 30], [40, 50]].map(|s| s.map(Test::<O, H>::init_cell));
     let prepared = [60, 70].map(Test::<O, H>::init_cell);
@@ -140,11 +140,11 @@ fn maintenance<const O: bool, H: Observer>(last: u32) {
         assert_eq!(peer.read(4), Err(Fault::Conflict(Read)));
         peer.abort();
         let expected = [
-            [55, last, id],
-            [55, last, id],
-            [30, 0, 0],
-            [40, 0, 0],
-            [55, last, id],
+            (55, last, id),
+            (55, last, id),
+            (30, 0, 0),
+            (40, 0, 0),
+            (55, last, id),
         ];
         {
             let mut tx = Test::<O, H>::begin_with_segments(&store, &mut a, Table(&cells)).unwrap();
@@ -178,14 +178,14 @@ fn maintenance<const O: bool, H: Observer>(last: u32) {
             Err(RebaseError::Locked)
         );
         let mut locked = expected;
-        locked[4][2] = LOCKED;
+        locked[4].2 = LOCKED;
         assert_eq!(image(&store, &cells), locked);
         assert_eq!(store.clock.load(SeqCst), last + 1);
         cells[1][1].writer.store(id, SeqCst);
         maintain::<Test<O, H>, 1>(&mut store, &mut cells, &prepared).unwrap();
         assert_eq!(store.clock.load(SeqCst), 1);
         assert_eq!(a.me, id);
-        assert_eq!(image(&store, &cells), expected.map(|[v, _, _]| [v, 0, 0]));
+        assert_eq!(image(&store, &cells), expected.map(|(v, _, _)| (v, 0, 0)));
         assert_eq!(prepared[1].value.load(SeqCst), 70);
     }
 }
@@ -195,7 +195,7 @@ fn maintenance<const O: bool, H: Observer>(last: u32) {
 fn dctl_segmented_conflicts_and_maintenance() {
     interleavings::<false>();
     maintenance::<false, Limit<2>>(1);
-    maintenance::<false, Native>(u32::MAX - 1);
+    maintenance::<false, Native>(Version::MAX - 1);
 }
 
 #[cfg(feature = "dcotl-bounded")]
@@ -203,5 +203,58 @@ fn dctl_segmented_conflicts_and_maintenance() {
 fn dcotl_segmented_conflicts_and_maintenance() {
     interleavings::<true>();
     maintenance::<true, Limit<2>>(1);
-    maintenance::<true, Native>(u32::MAX - 1);
+    maintenance::<true, Native>(Version::MAX - 1);
+}
+
+#[test]
+fn same_writer_and_low_bits_cannot_hide_a_changed_version() {
+    fn run<const O: bool>(self_lock: bool) {
+        const STRIDE: Version = 1 << (Version::BITS / 2);
+        let mut store = Test::<O>::init([10]);
+        let mut cells = [[20, 30].map(Test::<O>::init_cell)];
+        let mut reader = Test::<O>::scratch::<1, 2>();
+        let mut writer = Test::<O>::scratch::<0, 1>();
+        let mut first = Test::<O>::begin_with_segments(&store, &mut writer, Table(&cells)).unwrap();
+        first.write(1, 21).unwrap();
+        first.commit().unwrap();
+        store.clock.store(2, SeqCst);
+        let mut stale = Test::<O>::begin_with_segments(&store, &mut reader, Table(&cells)).unwrap();
+        assert_eq!(stale.read(1), Ok(21));
+        stale.write(0, 99).unwrap();
+        if self_lock {
+            stale.write(1, 99).unwrap();
+        }
+        // Skip unrelated conflicts. Keep both the writer and the value.
+        store.clock.store(STRIDE + 1, SeqCst);
+        let mut peer = Test::<O>::begin_with_segments(&store, &mut writer, Table(&cells)).unwrap();
+        peer.write(1, 21).unwrap();
+        peer.commit().unwrap();
+        let reason = if self_lock && !O {
+            WriteLock
+        } else {
+            Validation
+        };
+        assert_eq!(stale.commit(), Err(Fault::Conflict(reason)));
+        assert_eq!(store.clock.load(SeqCst), STRIDE + 2);
+        assert_eq!(store.cells[0].value.load(SeqCst), 10);
+        assert_eq!(store.cells[0].writer.load(SeqCst), 0);
+        assert_eq!(cells[0][0].value.load(SeqCst), 21);
+        assert_eq!(cells[0][0].version.load(SeqCst), STRIDE + 1);
+        assert_eq!(cells[0][0].writer.load(SeqCst), writer.me);
+        maintain::<Test<O>, 1>(&mut store, &mut cells, &[]).unwrap();
+        assert_eq!(cells[0][0].version.load(SeqCst), 0);
+        assert_eq!(cells[0][0].writer.load(SeqCst), 0);
+        let mut retry = Test::<O>::begin_with_segments(&store, &mut reader, Table(&cells)).unwrap();
+        assert_eq!(retry.read(1), Ok(21));
+        retry.write(0, 11).unwrap();
+        retry.commit().unwrap();
+        assert_eq!(Test::<O>::into_values(store), [11]);
+        assert_eq!(cells.map(|s| s.map(Test::<O>::into_value)), [[21, 30]]);
+    }
+    for self_lock in [false, true] {
+        #[cfg(feature = "dctl-bounded")]
+        run::<false>(self_lock);
+        #[cfg(feature = "dcotl-bounded")]
+        run::<true>(self_lock);
+    }
 }

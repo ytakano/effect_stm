@@ -16,7 +16,14 @@ fn norec_value(cell: &NorecCell) -> &core::sync::atomic::AtomicU32 {
     cell
 }
 
-#[cfg(any(feature = "tl2-bounded", feature = "norec-bounded"))]
+#[cfg(any(
+    feature = "tl2-bounded",
+    feature = "norec-bounded",
+    feature = "dctl-bounded",
+    feature = "dcotl-bounded",
+    feature = "2plsf-bounded",
+    feature = "multiverse-bounded"
+))]
 mod version {
     pub use crate::atomic::{cas, load, reset, store};
     pub use core::sync::atomic::AtomicU32 as AtomicVersion;
@@ -36,7 +43,14 @@ mod version {
     }
 }
 
-#[cfg(any(feature = "tl2-bounded", feature = "norec-bounded"))]
+#[cfg(any(
+    feature = "tl2-bounded",
+    feature = "norec-bounded",
+    feature = "dctl-bounded",
+    feature = "dcotl-bounded",
+    feature = "2plsf-bounded",
+    feature = "multiverse-bounded"
+))]
 macro_rules! backend_id {
     ($name:literal, $word:ty, $diagnostic:expr) => {
         match (<$word>::BITS, $diagnostic) {
@@ -51,22 +65,30 @@ macro_rules! backend_id {
 #[cfg(all(
     feature = "version64",
     target_has_atomic = "64",
-    any(feature = "tl2-bounded", feature = "norec-bounded")
+    any(
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
+    )
 ))]
 mod wide;
 
 #[cfg(all(
     feature = "version64",
     target_has_atomic = "64",
-    feature = "norec-bounded"
+    any(
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
+    )
 ))]
-pub use wide::norec::{Norec as NorecWide, NorecWithCounters as NorecWideWithCounters};
-#[cfg(all(
-    feature = "version64",
-    target_has_atomic = "64",
-    feature = "tl2-bounded"
-))]
-pub use wide::tl2::{Tl2 as Tl2Wide, Tl2WithCounters as Tl2WideWithCounters};
+pub use wide::exports::*;
 
 #[cfg(any(
     feature = "global-try",
@@ -89,6 +111,7 @@ mod dctl;
     feature = "multiverse-bounded"
 ))]
 mod diagnostics;
+
 #[cfg(feature = "global-try")]
 mod global;
 #[cfg(any(
@@ -109,6 +132,18 @@ mod norec;
 mod tl2;
 #[cfg(feature = "2plsf-bounded")]
 mod two_plsf;
+#[cfg(all(
+    test,
+    any(
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
+    )
+))]
+mod version_tests;
 
 #[cfg(feature = "dcotl-bounded")]
 pub use dctl::{Dcotl, DcotlWithCounters};
@@ -144,24 +179,16 @@ pub mod model {
     #[cfg(all(
         feature = "version64",
         target_has_atomic = "64",
-        feature = "tl2-bounded"
+        any(
+            feature = "tl2-bounded",
+            feature = "norec-bounded",
+            feature = "dctl-bounded",
+            feature = "dcotl-bounded",
+            feature = "2plsf-bounded",
+            feature = "multiverse-bounded"
+        )
     ))]
-    pub type Tl2Wide<H> = super::wide::tl2::Bounded<H, ()>;
-    #[cfg(all(
-        feature = "version64",
-        target_has_atomic = "64",
-        feature = "norec-bounded"
-    ))]
-    pub type NorecWide<H> = super::wide::norec::Bounded<H, ()>;
-    #[cfg(all(
-        feature = "version64",
-        target_has_atomic = "64",
-        feature = "tl2-bounded"
-    ))]
-    pub use super::wide::tl2::{
-        tl2_locked_cell as tl2_wide_locked_cell, tl2_locked_prefix as tl2_wide_locked_prefix,
-        tl2_near_exhaustion as tl2_wide_near_exhaustion,
-    };
+    pub use super::wide::model::*;
 
     /// Preserve the selected diagnostics while changing only test instrumentation.
     /// A fresh near-boundary store has room for two real counter advances

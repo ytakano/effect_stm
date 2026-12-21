@@ -197,7 +197,7 @@ fn reuse_during_read<B: SegmentedBackend>() {
     assert_eq!(old[0], 6);
     let count = match B::ID {
         stm_backends::GlobalLock::ID => 1,
-        stm_backends::TwoPlsf::ID => 32,
+        id if id.starts_with("2plsf-") => 32,
         _ => 0,
     };
     let mut shared: Vec<_> = (0..count).map(|_| B::scratch::<1, 0>()).collect();
@@ -262,12 +262,12 @@ fn reuse_during_read<B: SegmentedBackend>() {
         }
         assert_eq!(history::failure(old, &first, None), None);
         let mut retry = vec![(0, Begin)];
-        let mut versioned = B::ID == stm_backends::Multiverse::ID;
+        let mut versioned = B::ID.starts_with("multiverse-");
         loop {
             let e = gate.next();
             retry.push((0, e));
             if versioned && e == ReadOut(Ok(10)) {
-                assert!(retry.contains(&(0, Atomic(Step::Cas(Ok(0))))));
+                assert!(retry.contains(&(0, Event::version_cas::<B>(0))));
                 // Replace the same node once more while the registered
                 // reader still needs the second generation and its value.
                 assert_eq!(update(&mut state, Op::Pop), Ok(Value::Pair(record(80))));
@@ -310,6 +310,13 @@ fn generated_retry_reloads_the_recycled_root() {
     reuse_during_read::<Dcotl<Recorder>>();
     reuse_during_read::<TwoPlsf<Recorder>>();
     reuse_during_read::<Multiverse<Recorder>>();
+    #[cfg(feature = "version64")]
+    {
+        reuse_during_read::<DctlWide<Recorder>>();
+        reuse_during_read::<DcotlWide<Recorder>>();
+        reuse_during_read::<TwoPlsfWide<Recorder>>();
+        reuse_during_read::<MultiverseWide<Recorder>>();
+    }
 }
 
 #[test]

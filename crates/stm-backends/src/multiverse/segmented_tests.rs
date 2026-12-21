@@ -11,18 +11,18 @@ fn registered() -> Scratch<5, 1, Counts> {
     scratch
 }
 
-fn words(cell: &Cell) -> [u32; 8] {
-    let old = |v: &Version| {
+fn words(cell: &Cell) -> [Version; 8] {
+    let old = |v: &HistoryEntry| {
         [
             v.from.load(SeqCst),
             v.until.load(SeqCst),
-            v.value.load(SeqCst),
+            Version::from(v.value.load(SeqCst)),
         ]
     };
     let [a, b, c] = old(&cell.history[0]);
     let [d, e, f] = old(&cell.history[1]);
     [
-        cell.value.load(SeqCst),
+        Version::from(cell.value.load(SeqCst)),
         cell.from.load(SeqCst),
         a,
         b,
@@ -33,7 +33,10 @@ fn words(cell: &Cell) -> [u32; 8] {
     ]
 }
 
-fn image(store: &Store<1>, cells: &[[Cell; 2]; 2]) -> (u32, [u32; READERS], [[u32; 8]; 5]) {
+fn image(
+    store: &Store<1>,
+    cells: &[[Cell; 2]; 2],
+) -> (Version, [Version; READERS], [[Version; 8]; 5]) {
     (
         store.seq.load(SeqCst),
         store.readers.each_ref().map(|w| w.load(SeqCst)),
@@ -148,14 +151,7 @@ fn last_segment_history_overflow_rolls_back_every_plan_then_reuses_history() {
     let before = image(&store, &cells);
     assert_eq!(before.0, 8);
     assert_eq!(before.1, [0; READERS]);
-    for word in core::iter::once(&prepared[1].from).chain(
-        prepared[1]
-            .history
-            .iter()
-            .flat_map(|old| [&old.from, &old.until, &old.value]),
-    ) {
-        let saved = word.load(SeqCst);
-        word.store(17, SeqCst);
+    let mut reject = || {
         let pending = prepared.each_ref().map(words);
         assert_eq!(
             maintain::<Test, 1>(&mut store, &mut cells, &prepared),
@@ -163,7 +159,21 @@ fn last_segment_history_overflow_rolls_back_every_plan_then_reuses_history() {
         );
         assert_eq!(image(&store, &cells), before);
         assert_eq!(prepared.each_ref().map(words), pending);
+    };
+    for word in core::iter::once(&prepared[1].from).chain(
+        prepared[1]
+            .history
+            .iter()
+            .flat_map(|old| [&old.from, &old.until]),
+    ) {
+        let saved = word.swap(17, SeqCst);
+        reject();
         word.store(saved, SeqCst);
+    }
+    for old in &prepared[1].history {
+        old.value.store(17, SeqCst);
+        reject();
+        old.value.store(0, SeqCst);
     }
     store.readers[7].store(4, SeqCst);
     let rejected = image(&store, &cells);
@@ -187,7 +197,7 @@ fn last_segment_history_overflow_rolls_back_every_plan_then_reuses_history() {
         (
             2,
             [0; READERS],
-            [77, 77, 30, 40, 77].map(|v| [v, 2, 0, 0, 0, 0, 0, 0])
+            [77u32, 77, 30, 40, 77].map(|v| [Version::from(v), 2, 0, 0, 0, 0, 0, 0])
         )
     );
     a.versioned_next = true;
@@ -206,7 +216,7 @@ fn last_segment_history_overflow_rolls_back_every_plan_then_reuses_history() {
 
 #[test]
 fn final_publication_and_saturation_preserve_old_values_until_rebase() {
-    fn run<H: Observer>(last: u32) {
+    fn run<H: Observer>(last: Version) {
         type B<H> = Bounded<H, Counts>;
         let mut store = B::<H>::init([10]);
         let mut cells = [[20, 30], [40, 50]].map(|s| s.map(B::<H>::init_cell));
@@ -238,11 +248,71 @@ fn final_publication_and_saturation_preserve_old_values_until_rebase() {
                 (
                     2,
                     [0; READERS],
-                    [77 + i, 77 + i, 30, 40, 77 + i].map(|v| [v, 2, 0, 0, 0, 0, 0, 0])
+                    [77 + i, 77 + i, 30, 40, 77 + i].map(|v| [
+                        Version::from(v),
+                        2,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0
+                    ])
                 )
             );
         }
     }
-    run::<Native>(u32::MAX - 3);
+    run::<Native>(Version::MAX - 3);
     run::<Limit<4>>(2);
+}
+
+#[test]
+fn equal_low_bits_select_distinct_history_intervals() {
+    const STRIDE: Version = 1 << (Version::BITS / 2);
+    let mut store = Test::init([10]);
+    let mut cells = [[20, 30].map(Test::init_cell)];
+    let mut a = registered();
+    let mut b = registered();
+    let mut writer = Test::scratch::<0, 2>();
+    let mut first = Test::begin_with_segments(&store, &mut a, Table(&cells)).unwrap();
+    // Skip unrelated updates, then replace both cells at STRIDE + START.
+    store.seq.store(STRIDE, SeqCst);
+    let publish = |cx: &mut Scratch<0, 2, Counts>, delta: u32| {
+        let mut tx = Test::begin_with_segments(&store, cx, Table(&cells)).unwrap();
+        tx.write(0, 10 + delta).unwrap();
+        tx.write(1, 20 + delta).unwrap();
+        tx.commit().unwrap();
+    };
+    publish(&mut writer, 1);
+    let mut second = Test::begin_with_segments(&store, &mut b, Table(&cells)).unwrap();
+    assert_eq!(store.readers[0].load(SeqCst), START);
+    assert_eq!(store.readers[1].load(SeqCst), STRIDE + START);
+    publish(&mut writer, 2);
+    assert_eq!(
+        words(&cells[0][0]),
+        [
+            22,
+            STRIDE + 4,
+            2,
+            STRIDE + 2,
+            20,
+            STRIDE + 2,
+            STRIDE + 4,
+            21
+        ]
+    );
+    for (slot, value) in [(0, 10), (1, 20)] {
+        assert_eq!(first.read(slot), Ok(value));
+        assert_eq!(second.read(slot), Ok(value + 1));
+    }
+    first.commit().unwrap();
+    second.commit().unwrap();
+    maintain::<Test, 1>(&mut store, &mut cells, &[]).unwrap();
+    assert_eq!(words(&cells[0][0]), [22, START, 0, 0, 0, 0, 0, 0]);
+    a.versioned_next = true;
+    let mut fresh = Test::begin_with_segments(&store, &mut a, Table(&cells)).unwrap();
+    assert_eq!(fresh.start, START);
+    assert_eq!(fresh.read(0), Ok(12));
+    assert_eq!(fresh.read(1), Ok(22));
+    fresh.commit().unwrap();
 }

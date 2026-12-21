@@ -3,9 +3,10 @@
 //! updates serialize at the last acquired lock, after confirming that all
 //! original reads still held at that instant. Only conflicts tick the clock.
 
+use super::version::{self, AtomicVersion, Version};
 use crate::layout::{Destinations, Layout, Segments};
 use crate::{
-    atomic::{self, Native, Observer, Writer},
+    atomic::{self, NEXT_ID, Native, Observer, Writer},
     diagnostics::{Counts, Diagnostics},
 };
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
@@ -13,7 +14,6 @@ use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Reba
 use stm_spi::{SegmentGuard, SegmentedBackend, SegmentedRebase};
 
 const LOCKED: u32 = u32::MAX;
-static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// The worker is the exclusively borrowed scratch, even if moved between
 /// threads or stores. IDs are never recycled since a store can remember a
@@ -43,7 +43,7 @@ pub struct Bounded<H, D, const OVERWRITE: bool>(PhantomData<(H, D)>);
 #[repr(C)]
 pub struct Cell {
     value: AtomicU32,
-    version: AtomicU32,
+    version: AtomicVersion,
     writer: AtomicU32,
 }
 
@@ -57,7 +57,7 @@ impl Cell {
 }
 
 pub struct Store<const N: usize> {
-    clock: AtomicU32,
+    clock: AtomicVersion,
     cells: [Cell; N],
 }
 
@@ -77,12 +77,12 @@ impl<const OVERWRITE: bool> Bounded<Native, (), OVERWRITE> {
 #[derive(Copy, Clone, Default, Eq, PartialEq)]
 struct Stamp {
     writer: u32,
-    version: u32,
+    version: Version,
 }
 
 impl Stamp {
     // Valid for an unlocked observation or a saved pre-lock stamp only.
-    fn visible(self, me: u32, start: u32) -> bool {
+    fn visible(self, me: u32, start: Version) -> bool {
         self.writer == me || self.version < start
     }
 }
@@ -106,7 +106,7 @@ pub struct Tx<
     layout: L,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W, D>,
-    start: u32,
+    start: Version,
     acquired: usize,
     hook: PhantomData<H>,
 }
@@ -123,16 +123,16 @@ impl<const N: usize> Store<N> {
     // conflict already advanced this clock. MAX is reserved for readers.
     fn failure<H: Observer>(&self, fault: Fault, counts: &mut impl Diagnostics) -> Fault {
         if matches!(fault, Fault::Conflict(_)) {
-            let now = atomic::load::<H>(&self.clock);
+            let now = version::load::<H>(&self.clock);
             let Some(next) = now.checked_add(1) else {
                 return Fault::VersionExhausted;
             };
             #[cfg(any(test, feature = "test-hooks"))]
-            if H::COUNTER_LIMIT != u64::MAX && u64::from(next) > H::COUNTER_LIMIT {
+            if next > version::limit::<H>(Version::MAX) {
                 return Fault::VersionExhausted;
             }
             counts.cas();
-            let _ = atomic::cas::<H>(&self.clock, now, next);
+            let _ = version::cas::<H>(&self.clock, now, next);
         }
         fault
     }
@@ -160,7 +160,7 @@ impl<const N: usize> Store<N> {
             layout,
             store: self,
             scratch,
-            start: atomic::load::<H>(&self.clock),
+            start: version::load::<H>(&self.clock),
             acquired: 0,
             hook: PhantomData,
         })
@@ -168,11 +168,10 @@ impl<const N: usize> Store<N> {
 }
 
 impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> Backend for Bounded<H, D, OVERWRITE> {
-    const ID: &'static str = match (OVERWRITE, D::ENABLED) {
-        (false, false) => "dctl-bounded",
-        (false, true) => "dctl-bounded-diagnostic",
-        (true, false) => "dcotl-bounded",
-        (true, true) => "dcotl-bounded-diagnostic",
+    const ID: &'static str = if OVERWRITE {
+        backend_id!("dcotl-bounded", Version, D::ENABLED)
+    } else {
+        backend_id!("dctl-bounded", Version, D::ENABLED)
     };
     type Store<const N: usize> = Store<N>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W, D>;
@@ -180,7 +179,7 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> Backend for Bounded<H, 
 
     fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
         Store {
-            clock: AtomicU32::new(1),
+            clock: AtomicVersion::new(1),
             cells: initial.map(Self::init_cell),
         }
     }
@@ -231,7 +230,7 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> SegmentedBackend
     fn init_cell(value: u32) -> Cell {
         Cell {
             value: AtomicU32::new(value),
-            version: AtomicU32::new(0),
+            version: AtomicVersion::new(0),
             writer: AtomicU32::new(0),
         }
     }
@@ -264,7 +263,7 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> crate::model::FixedFixt
 
     fn near_boundary<const N: usize>(initial: [u32; N]) -> Store<N> {
         let store = Self::init(initial);
-        atomic::reset(&store.clock, u32::MAX - 2);
+        version::reset(&store.clock, Version::MAX - 2);
         store
     }
 }
@@ -279,7 +278,7 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> crate::model::SegmentFi
 
     fn fixed_image<const N: usize>(store: &Store<N>) -> (u64, [(u32, u64); N]) {
         (
-            u64::from(atomic::load::<Native>(&store.clock)),
+            version::image(&store.clock),
             store.cells.each_ref().map(Self::cell_image),
         )
     }
@@ -304,7 +303,7 @@ pub fn dctl_locked_cell(value: u32) -> Cell {
 #[cfg(feature = "test-hooks")]
 pub fn dctl_locked_prefix<const N: usize>(initial: [u32; N]) -> Store<N> {
     let store = Bounded::<Native, (), false>::init(initial);
-    atomic::reset(&store.clock, 2);
+    version::reset(&store.clock, 2);
     if let Some(cell) = store.cells.last() {
         atomic::reset(&cell.writer, LOCKED);
     }
@@ -316,7 +315,7 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> Rebase for Bounded<H, D
         Self::check_segment(&store.cells, false)?;
         // Only this store forgets its writers. Another store may still
         // use any issued ID to distinguish a self-write from a peer's.
-        atomic::reset(&store.clock, 1);
+        version::reset(&store.clock, 1);
         Self::reset_segment(&mut store.cells);
         Ok(())
     }
@@ -335,7 +334,7 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> SegmentedRebase
             if writer == LOCKED {
                 return Err(RebaseError::Locked);
             }
-            if prepared && (writer != 0 || atomic::load::<Native>(&cell.version) != 0) {
+            if prepared && (writer != 0 || version::load::<Native>(&cell.version) != 0) {
                 return Err(RebaseError::Mismatch);
             }
         }
@@ -344,7 +343,7 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> SegmentedRebase
 
     fn reset_segment(cells: &mut [Cell]) {
         for cell in cells {
-            atomic::reset(&cell.version, 0);
+            version::reset(&cell.version, 0);
             atomic::reset(&cell.writer, 0);
         }
     }
@@ -399,7 +398,7 @@ impl<
     L: Layout<Cell>,
 > Tx<'_, N, R, W, H, D, OVERWRITE, L>
 {
-    fn prepare(&mut self) -> Result<u32, Fault> {
+    fn prepare(&mut self) -> Result<Version, Fault> {
         let Scratch { log, me, counts } = &mut *self.scratch;
         for (slot, saved) in log.sorted_write_metadata() {
             let cell = self.layout.get(&self.store.cells, slot)?;
@@ -416,7 +415,7 @@ impl<
             // previous version stable, and the CAS confirmed its writer.
             *saved = Stamp {
                 writer,
-                version: atomic::load::<H>(&cell.version),
+                version: version::load::<H>(&cell.version),
             };
             self.acquired += 1;
             // A DCOTL lock covers one whole cell. Blind writes need no
@@ -445,25 +444,25 @@ impl<
                     .is_ok_and(|index| writes[index].metadata == read.metadata)
             } else {
                 writer == read.metadata.writer
-                    && atomic::load::<H>(&cell.version) == read.metadata.version
+                    && version::load::<H>(&cell.version) == read.metadata.version
             };
             if !valid {
                 return Err(Fault::Conflict(ConflictReason::Validation));
             }
         }
-        let now = atomic::load::<H>(&self.store.clock);
+        let now = version::load::<H>(&self.store.clock);
         #[cfg(any(test, feature = "test-hooks"))]
-        if H::COUNTER_LIMIT != u64::MAX && u64::from(now) >= H::COUNTER_LIMIT {
-            return Err(Fault::VersionExhausted);
-        }
-        if now == u32::MAX {
+        let limit = version::limit::<H>(Version::MAX);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let limit = Version::MAX;
+        if now >= limit {
             Err(Fault::VersionExhausted)
         } else {
             Ok(now)
         }
     }
 
-    fn publish(&self, version: u32) -> Result<(), Fault> {
+    fn publish(&self, version: Version) -> Result<(), Fault> {
         let writes = self.scratch.log.writes();
         let pins = self
             .layout
@@ -473,7 +472,7 @@ impl<
         for (i, entry) in writes.iter().enumerate() {
             let cell = destination(i, entry.slot);
             atomic::store::<H>(&cell.value, entry.value);
-            atomic::store::<H>(&cell.version, version);
+            version::store::<H>(&cell.version, version);
         }
         for (i, entry) in writes.iter().enumerate() {
             destination(i, entry.slot)
@@ -506,7 +505,7 @@ impl<
                 }
                 let stamp = Stamp {
                     writer,
-                    version: atomic::load::<H>(&cell.version),
+                    version: version::load::<H>(&cell.version),
                 };
                 if !stamp.visible(*me, self.start) {
                     return Err(Fault::Conflict(ConflictReason::Read));
@@ -557,11 +556,15 @@ impl<
 }
 
 #[cfg(all(test, feature = "dcotl-bounded"))]
+#[path = "dctl/dcotl_tests.rs"]
 mod dcotl_tests;
 #[cfg(test)]
+#[path = "dctl/rebase_tests.rs"]
 mod rebase_tests;
 #[cfg(all(test, feature = "dctl-bounded"))]
+#[path = "dctl/tests.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "dctl/segmented_tests.rs"]
 mod segmented_tests;

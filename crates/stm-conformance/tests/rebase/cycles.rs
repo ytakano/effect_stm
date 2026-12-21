@@ -174,6 +174,11 @@ fn publication_exhaustion() {
     // Multiverse checks each read and scans eight slots per publication.
     both::<Multiverse, 6>(Publication, false, [2, 4, 16], [1, 1, 8]);
     both::<MultiverseWithCounters, 6>(Publication, true, [2, 4, 16], [1, 1, 8]);
+    #[cfg(feature = "version64")]
+    {
+        both::<MultiverseWide, 6>(Publication, false, [2, 4, 16], [1, 1, 8]);
+        both::<MultiverseWideWithCounters, 6>(Publication, true, [2, 4, 16], [1, 1, 8]);
+    }
 }
 
 #[test]
@@ -184,6 +189,13 @@ fn conflict_clock_exhaustion() {
     both::<DctlWithCounters, 3>(Conflict, true, [3, 2, 4], [1, 1, 2]);
     both::<Dcotl, 3>(Conflict, false, [3, 2, 4], [1, 1, 2]);
     both::<DcotlWithCounters, 3>(Conflict, true, [3, 2, 4], [1, 1, 2]);
+    #[cfg(feature = "version64")]
+    {
+        both::<DctlWide, 3>(Conflict, false, [3, 2, 4], [1, 1, 2]);
+        both::<DctlWideWithCounters, 3>(Conflict, true, [3, 2, 4], [1, 1, 2]);
+        both::<DcotlWide, 3>(Conflict, false, [3, 2, 4], [1, 1, 2]);
+        both::<DcotlWideWithCounters, 3>(Conflict, true, [3, 2, 4], [1, 1, 2]);
+    }
 }
 
 #[test]
@@ -193,6 +205,11 @@ fn priority_exhaustion() {
     // After maintenance, one successful upgrade and one ranked conflict.
     both::<TwoPlsf, 3>(Priority, false, [11, 0, 8], [5, 0, 4]);
     both::<TwoPlsfWithCounters, 3>(Priority, true, [11, 0, 8], [5, 0, 4]);
+    #[cfg(feature = "version64")]
+    {
+        both::<TwoPlsfWide, 3>(Priority, false, [11, 0, 8], [5, 0, 4]);
+        both::<TwoPlsfWideWithCounters, 3>(Priority, true, [11, 0, 8], [5, 0, 4]);
+    }
 }
 
 #[test]

@@ -9,7 +9,11 @@ use stm_backends::{
 };
 
 #[cfg(feature = "version64")]
-use stm_backends::{NorecWide, NorecWideWithCounters, Tl2Wide, Tl2WideWithCounters};
+use stm_backends::{
+    DcotlWide, DcotlWideWithCounters, DctlWide, DctlWideWithCounters, MultiverseWide,
+    MultiverseWideWithCounters, NorecWide, NorecWideWithCounters, Tl2Wide, Tl2WideWithCounters,
+    TwoPlsfWide, TwoPlsfWideWithCounters,
+};
 
 // Compare the fixture's public projection. Backend unit tests also inspect
 // the hidden stamps, registrations, and history words.
@@ -32,6 +36,17 @@ macro_rules! additional_backends {
         $check::<DcotlWithCounters>();
         $check::<TwoPlsfWithCounters>();
         $check::<MultiverseWithCounters>();
+        #[cfg(feature = "version64")]
+        {
+            $check::<DctlWide>();
+            $check::<DcotlWide>();
+            $check::<TwoPlsfWide>();
+            $check::<MultiverseWide>();
+            $check::<DctlWideWithCounters>();
+            $check::<DcotlWideWithCounters>();
+            $check::<TwoPlsfWideWithCounters>();
+            $check::<MultiverseWideWithCounters>();
+        }
     };
 }
 use stm_spi::{Attempt, Backend, ConflictReason};
@@ -488,6 +503,17 @@ fn management_exhaustion_and_repeated_recovery() {
     run::<DcotlWithCounters>(Some((14, 2)));
     run::<MultiverseWithCounters>(Some((1, 22)));
     run::<TwoPlsfWithCounters>(Some((10, 0)));
+    #[cfg(feature = "version64")]
+    {
+        run::<DctlWide>(None);
+        run::<DcotlWide>(None);
+        run::<MultiverseWide>(None);
+        run::<TwoPlsfWide>(None);
+        run::<DctlWideWithCounters>(Some((14, 2)));
+        run::<DcotlWideWithCounters>(Some((14, 2)));
+        run::<MultiverseWideWithCounters>(Some((1, 22)));
+        run::<TwoPlsfWideWithCounters>(Some((10, 0)));
+    }
 }
 
 fn prepared<B: SegmentFixture, const S: usize>(
@@ -756,6 +782,35 @@ fn failed_checks_prevent_all_resets_and_retrieval() {
     rejection::<TwoPlsfWithCounters>(model::two_plsf_locked_cell, model::two_plsf_locked_prefix);
     rejection::<Multiverse>(model::multiverse_used_cell, model::multiverse_odd_prefix);
     rejection::<MultiverseWithCounters>(model::multiverse_used_cell, model::multiverse_odd_prefix);
+    #[cfg(feature = "version64")]
+    {
+        rejection::<DctlWide>(model::dctl_wide_locked_cell, model::dctl_wide_locked_prefix);
+        rejection::<DcotlWide>(model::dctl_wide_locked_cell, model::dctl_wide_locked_prefix);
+        rejection::<DctlWideWithCounters>(
+            model::dctl_wide_locked_cell,
+            model::dctl_wide_locked_prefix,
+        );
+        rejection::<DcotlWideWithCounters>(
+            model::dctl_wide_locked_cell,
+            model::dctl_wide_locked_prefix,
+        );
+        rejection::<TwoPlsfWide>(
+            model::two_plsf_wide_locked_cell,
+            model::two_plsf_wide_locked_prefix,
+        );
+        rejection::<TwoPlsfWideWithCounters>(
+            model::two_plsf_wide_locked_cell,
+            model::two_plsf_wide_locked_prefix,
+        );
+        rejection::<MultiverseWide>(
+            model::multiverse_wide_used_cell,
+            model::multiverse_wide_odd_prefix,
+        );
+        rejection::<MultiverseWideWithCounters>(
+            model::multiverse_wide_used_cell,
+            model::multiverse_wide_odd_prefix,
+        );
+    }
 }
 
 #[test]

@@ -151,7 +151,7 @@ fn stopped<B: Backend>(
     if limit > 1 {
         // C10: both contexts must be immediately reusable on this store.
         // DCTL and DCOTL switch writers twice at the current tick.
-        let retries = u32::from(matches!(B::ID, Dctl::ID | Dcotl::ID));
+        let retries = u32::from(B::ID.starts_with("dctl-") || B::ID.starts_with("dcotl-"));
         for (cx, next) in [(&mut second, 2), (&mut first, 3)] {
             assert_eq!(
                 Inc.run(&db, cx, 1 + retries),
@@ -175,6 +175,14 @@ fn after_reads(n: usize) -> impl FnMut(Event) -> bool {
 }
 
 impl Event {
+    fn version_cas<B: Backend>(old: u32) -> Self {
+        #[cfg(feature = "version64")]
+        if B::ID.ends_with("-64") {
+            return Self::Atomic(Step::Cas64(Ok(old.into())));
+        }
+        Self::Atomic(Step::Cas(Ok(old)))
+    }
+
     fn acquired(self) -> bool {
         match self {
             Self::Atomic(Step::Cas(Ok(_))) => true,
@@ -186,7 +194,7 @@ impl Event {
 }
 
 fn contention<B: Backend>(exclusive: bool, lock_conflict: ConflictReason) {
-    let locking_reader = B::ID == TwoPlsf::ID;
+    let locking_reader = B::ID.starts_with("2plsf-");
     let busy = Err(Error::RetryLimit {
         last: if locking_reader {
             ConflictReason::WriteLock
@@ -347,6 +355,17 @@ fn wide_contention_and_uninstrumented_readers() {
     concurrent::<Tl2Wide>();
     contention::<model::NorecWide<Recorder>>(false, ConflictReason::Begin);
     concurrent::<NorecWide>();
+    use stm_backends::{DcotlWide, DctlWide, MultiverseWide, TwoPlsfWide};
+    contention::<model::DctlWide<Recorder>>(false, ConflictReason::Read);
+    contention::<model::DcotlWide<Recorder>>(false, ConflictReason::Read);
+    contention::<model::TwoPlsfWide<Recorder>>(false, ConflictReason::Read);
+    contention::<model::MultiverseWide<Recorder>>(false, ConflictReason::Begin);
+    concurrent::<DctlWide>();
+    concurrent::<DcotlWide>();
+    concurrent::<TwoPlsfWide>();
+    concurrent::<MultiverseWide>();
+    switching_workers::<DctlWide>();
+    switching_workers::<DcotlWide>();
 }
 
 #[test]
@@ -843,7 +862,7 @@ fn prime_multiverse<B: Backend>(db: &Db<B>, cx: &mut Cx<B>, left: u32) {
         let writer = scope.spawn(|| port.run(|| Publish(left).run(db, &mut Cx::new(), 1)));
         loop {
             let event = gate.next();
-            if event == Event::Atomic(Step::Cas(Ok(2))) {
+            if event == Event::version_cas::<B>(2) {
                 break;
             }
             assert!(!event.terminal(), "missed writer acquisition");

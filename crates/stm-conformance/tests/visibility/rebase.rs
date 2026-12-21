@@ -245,7 +245,7 @@ fn main() {
     Wide::rebase(&mut store).unwrap();
 }
 "#;
-    for name in ["Norec", "Tl2"] {
+    for name in ["Norec", "Tl2", "Dctl", "Dcotl", "TwoPlsf", "Multiverse"] {
         let program = source.replace("NAME", name);
         package.check_source(&format!("same_{name}"), &program, None);
         for (kind, from, to) in [

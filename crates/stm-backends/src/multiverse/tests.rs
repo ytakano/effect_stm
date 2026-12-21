@@ -9,7 +9,7 @@ fn registered<const R: usize, const W: usize>() -> Scratch<R, W, ()> {
     cx
 }
 
-fn history(cell: &Cell) -> [(u32, u32, u32); HISTORY] {
+fn history(cell: &Cell) -> [(Version, Version, u32); HISTORY] {
     cell.history.each_ref().map(|old| {
         (
             old.from.load(SeqCst),
@@ -19,7 +19,12 @@ fn history(cell: &Cell) -> [(u32, u32, u32); HISTORY] {
     })
 }
 
-fn state<const N: usize>(store: &Store<N>, seq: u32, cells: [(u32, u32); N], stamps: &[u32]) {
+fn state<const N: usize>(
+    store: &Store<N>,
+    seq: Version,
+    cells: [(Version, u32); N],
+    stamps: &[Version],
+) {
     assert_eq!(store.seq.load(SeqCst), seq);
     assert_eq!(
         store
@@ -170,7 +175,7 @@ fn history_full_on_second_cell_restores_sequence_and_never_changes_first_cell() 
         tx.write(0, 11).unwrap();
         tx.commit()
     };
-    let unchanged = |stamps: &[u32]| {
+    let unchanged = |stamps: &[Version]| {
         state(&store, 6, [(2, 10), (6, 22)], stamps);
         assert_eq!(history(&store.cells[0]), [(0, 0, 0); HISTORY]);
         assert_eq!(history(&store.cells[1]), [(2, 4, 20), (4, 6, 21)]);
@@ -250,15 +255,15 @@ fn full_registration_table_allows_drop_and_immediate_slot_reuse() {
 #[test]
 fn registration_and_candidate_races_release_exactly_once_and_recheck_sequence() {
     static STORE: Store<1> = Store {
-        seq: AtomicU32::new(2),
-        readers: [const { AtomicU32::new(0) }; READERS],
+        seq: AtomicVersion::new(2),
+        readers: [const { AtomicVersion::new(0) }; READERS],
         cells: [Cell {
             value: AtomicU32::new(10),
-            from: AtomicU32::new(2),
+            from: AtomicVersion::new(2),
             history: [const {
-                Version {
-                    from: AtomicU32::new(0),
-                    until: AtomicU32::new(0),
+                HistoryEntry {
+                    from: AtomicVersion::new(0),
+                    until: AtomicVersion::new(0),
                     value: AtomicU32::new(0),
                 }
             }; HISTORY],
@@ -270,13 +275,13 @@ fn registration_and_candidate_races_release_exactly_once_and_recheck_sequence() 
         fn step(step: Step) {
             let next = match step {
                 // The writer samples an empty slot before our first CAS.
-                Step::Load(2) => 11,
+                version::Load(2) => 11,
                 // On retry the writer sees our unconfirmed registration.
-                Step::Cas(Ok(0)) if RELEASES.load(SeqCst) == 1 => 12,
+                version::Cas(Ok(0)) if RELEASES.load(SeqCst) == 1 => 12,
                 // Interrupt a current lookup and a historical lookup.
                 Step::Candidate(0, 12) => 13,
                 Step::Candidate(0, 13) => 15,
-                Step::Store(0) => {
+                version::Store(0) => {
                     RELEASES.fetch_add(1, SeqCst);
                     return;
                 }
@@ -328,7 +333,7 @@ fn registration_and_candidate_races_release_exactly_once_and_recheck_sequence() 
 #[test]
 fn exhaustion_preserves_the_last_snapshot_and_pinned_interval() {
     let store = Multiverse::init([10]);
-    let last = u32::MAX - 1;
+    let last = Version::MAX - 1;
     store.seq.store(last - 2, SeqCst);
     let mut reader = registered::<1, 0>();
     let mut tx = Multiverse::begin(&store, &mut reader).unwrap();
@@ -503,7 +508,7 @@ fn rebase_rejects_a_writer_or_any_registration_without_touching_history() {
 
     let mut empty = Multiverse::init([]);
     Multiverse::rebase(&mut empty).unwrap();
-    empty.seq.store(u32::MAX - 1, SeqCst);
+    empty.seq.store(Version::MAX - 1, SeqCst);
     MultiverseWithCounters::rebase(&mut empty).unwrap();
     state(&empty, 2, [], &[]);
 
@@ -558,7 +563,7 @@ fn rebase_allows_multiple_cycles_at_small_and_actual_sequence_limits() {
         fn step(_: Step) {}
     }
 
-    fn run<H: Observer>(last: u32) {
+    fn run<H: Observer>(last: Version) {
         let mut store = Multiverse::init([10]);
         let mut cx = MultiverseWithCounters::scratch::<1, 1>();
         for cycle in 0..2 {
@@ -598,5 +603,5 @@ fn rebase_allows_multiple_cycles_at_small_and_actual_sequence_limits() {
         state(&store, 4, [(4, 15)], &[]);
     }
     run::<Short>(6);
-    run::<Native>(u32::MAX - 1);
+    run::<Native>(Version::MAX - 1);
 }
