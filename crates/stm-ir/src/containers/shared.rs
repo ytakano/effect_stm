@@ -1,0 +1,174 @@
+//! Automatic placement. Both pools refer to the same prefix of user fields,
+//! but have disjoint headers, node identifiers and payload widths.
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shared {
+    pub kind: Kind,
+    pub capacity: u32,
+    /// None denotes fixed allocation, Some(0) starts with no segments.
+    pub initial: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedLayout {
+    /// (prefix words, number of nodes, payload words per node).
+    /// An empty fixed pool omits its management header.
+    pub fixed: (u32, u32, u32),
+    /// Includes the fixed pool in the prefix and rounds up to whole segments.
+    pub growable: Option<(u32, u32, u32)>,
+    pub per_segment: u32,
+    pub segments: u32,
+    pub initial_segments: u32,
+}
+
+pub(super) fn pool_words((prefix, capacity, payload): (u32, u32, u32)) -> Option<u32> {
+    // The packed node reference reserves at least one generation bit.
+    if capacity >= 1 << 31 {
+        return None;
+    }
+    prefix
+        .checked_add(crate::SEGMENTED_HEADER_WORDS)?
+        .checked_add(capacity.checked_mul(payload.checked_add(3)?)?)
+}
+
+impl Field {
+    pub(super) fn new(
+        definitions: &Definitions,
+        kind: Kind,
+        base: u32,
+        shared: Option<Shared>,
+    ) -> Option<Self> {
+        use Kind::*;
+        let width = |t: Ty| t.words(definitions).filter(|n| (1..=64).contains(n));
+        let (header, node) = match kind {
+            Var => (1, 0),
+            Value(t, n) => (n.unwrap_or(1).checked_mul(width(t)?)?, 0),
+            RingQueue(t, c) | RingDeque(t, c) if c > 0 => {
+                (2u32.checked_add(c.checked_mul(width(t)?)?)?, 0)
+            }
+            VecDeque(t, b) if b > 0 => (3, 4u32.checked_add(b.checked_mul(width(t)?)?)?),
+            List(t) => (3, 2 + width(t)?),
+            Tree(k, v, f @ (4 | 8 | 16), 1..=32) => {
+                let value = if let Some(t) = v { width(t)? } else { 1 };
+                (3, 2 + f * (width(k)? + value))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            kind,
+            base,
+            header,
+            node,
+            shared,
+        })
+    }
+}
+
+impl Shared {
+    fn physical_kind(self) -> Option<Kind> {
+        let n = self.capacity;
+        if n == 0 || self.initial.is_some_and(|i| i > n) {
+            return None;
+        }
+        match self.kind {
+            Kind::Value(Ty::Value(_), count)
+                if self.initial.is_none() && count.unwrap_or(1) == n =>
+            {
+                Some(self.kind)
+            }
+            Kind::RingQueue(t, c) | Kind::RingDeque(t, c) if c == n => {
+                Some(if self.initial.is_some() {
+                    Kind::VecDeque(t, n.min(8))
+                } else {
+                    self.kind
+                })
+            }
+            Kind::List(_) => Some(self.kind),
+            Kind::Tree(key, value, 4, _) => {
+                let leaves = (n / 2).max(1);
+                Some(Kind::Tree(key, value, 4, 1 + leaves.ilog2()))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Kind {
+    /// Maximum simultaneous nodes. In a block deque only the two ends
+    /// can be partially full. A tree with l leaves has at most l-1 parents.
+    fn nodes(self, n: u32) -> u32 {
+        match self {
+            _ if n == 0 => 0,
+            Self::List(_) => n,
+            Self::VecDeque(_, _) if n == 1 => 1,
+            Self::VecDeque(_, b) => 2 + (n - 2) / b,
+            Self::Tree(_, _, f, _) => 2 * (n / (f / 2)).max(1) - 1,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pool {
+    count: u32,
+    width: u32,
+}
+
+impl Store {
+    pub fn shared(definitions: Definitions, declarations: &[Shared]) -> Option<Self> {
+        if declarations.is_empty() || declarations.len() > MAX_CELLS || !definitions.is_valid() {
+            return None;
+        }
+        let mut fields = Vec::with_capacity(declarations.len());
+        let (mut fixed, mut grow) = (Pool::default(), Pool::default());
+        let (mut prefix, mut initial) = (0u32, 0u32);
+        for &decl in declarations {
+            let kind = decl.physical_kind()?;
+            let field = Field::new(&definitions, kind, prefix, Some(decl))?;
+            prefix = prefix.checked_add(field.header)?;
+            let pool = if let Some(i) = decl.initial {
+                initial = initial.checked_add(kind.nodes(i))?;
+                &mut grow
+            } else {
+                &mut fixed
+            };
+            pool.count = pool.count.checked_add(kind.nodes(decl.capacity))?;
+            pool.width = pool.width.max(field.node);
+            fields.push(field);
+        }
+        let fixed = (prefix, fixed.count, fixed.width.max(1));
+        let fixed_words = if fixed.1 == 0 {
+            prefix
+        } else {
+            pool_words(fixed)?
+        };
+        let mut shared = SharedLayout {
+            fixed,
+            growable: None,
+            per_segment: 0,
+            segments: 0,
+            initial_segments: 0,
+        };
+        if grow.count != 0 {
+            let size = grow.count.min(64);
+            let segments = grow.count.div_ceil(size);
+            let hosted = (fixed_words, size.checked_mul(segments)?, grow.width);
+            pool_words(hosted)?;
+            shared.growable = Some(hosted);
+            shared.per_segment = size;
+            shared.segments = segments;
+            shared.initial_segments = initial.div_ceil(size);
+        }
+        Some(Self {
+            definitions,
+            fields,
+            layout: shared.growable.unwrap_or(fixed),
+            shared_layout: Some(shared),
+        })
+    }
+
+    pub fn shared_layout(&self) -> Option<SharedLayout> {
+        self.shared_layout
+    }
+}

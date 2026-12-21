@@ -1,0 +1,420 @@
+use stm_ir::{
+    Definitions, EnumDef, StructDef, Type, TypeDef, Value,
+    containers::{
+        Binary, Kind, Method, Operation, Shared,
+        Step::{self, *},
+        Store, Ty,
+    },
+};
+
+const U: Ty = Ty::Value(Type::U32);
+const W: Ty = Ty::Value(Type::U64);
+const B: Ty = Ty::Value(Type::Bool);
+const E: Ty = Ty::Value(Type::Enum(0));
+
+fn store() -> Store {
+    let defs = Definitions::new(vec![
+        TypeDef::Enum(EnumDef {
+            name: "Choice".into(),
+            variants: vec![
+                StructDef {
+                    name: "Empty".into(),
+                    fields: vec![],
+                },
+                StructDef {
+                    name: "Number".into(),
+                    fields: vec![("n".into(), Type::U32)],
+                },
+            ],
+        }),
+        TypeDef::Struct(StructDef {
+            name: "Entry".into(),
+            fields: vec![("flag".into(), Type::Bool), ("total".into(), Type::U64)],
+        }),
+    ]);
+    let field = |t, n| Shared {
+        kind: Kind::Value(t, n),
+        capacity: n.unwrap_or(1),
+        initial: None,
+    };
+    Store::shared(
+        defs,
+        &[
+            field(U, Some(3)),
+            field(U, Some(3)),
+            field(W, None),
+            field(U, None),
+        ],
+    )
+    .unwrap()
+}
+
+fn lit(i: u32) -> Step {
+    Literal(Value::Constant(i))
+}
+fn index(field: usize, index: usize) -> Step {
+    Index { field, index }
+}
+fn call(field: usize, method: Method, args: &[usize]) -> Step {
+    Call(
+        Operation {
+            field,
+            method,
+            limit: None,
+        },
+        args.to_vec(),
+    )
+}
+
+#[test]
+fn each_array_access_consumes_its_own_field_specific_index() {
+    let s = store();
+    let read = |field, id| call(field, Method::Read, &[id]);
+    let valid = |code: &[Step]| s.verify_shared(&[U], U, code).is_some();
+    assert!(valid(&[
+        Param(0),
+        index(0, 0),
+        index(1, 0),
+        read(1, 2),
+        call(0, Method::Write, &[1, 3]),
+        Return(3)
+    ]));
+    assert!(!valid(&[Param(0), read(0, 0), Return(1)]));
+    assert!(!valid(&[Param(0), index(0, 0), read(1, 1), Return(2)]));
+    assert!(!valid(&[
+        Param(0),
+        index(0, 0),
+        read(0, 1),
+        read(0, 1),
+        Return(3)
+    ]));
+    assert!(!valid(&[Param(0), index(0, 0), read(0, 1), Return(1)]));
+    assert!(!valid(&[
+        Param(0),
+        index(0, 0),
+        index(1, 0),
+        read(0, 1),
+        read(1, 2),
+        Return(4)
+    ]));
+    assert!(!valid(&[Param(0), index(3, 0), Return(0)]));
+    assert!(!valid(&[Param(0), index(0, 0), Return(0)]));
+    assert!(!valid(&[
+        Param(0),
+        index(0, 0),
+        Inline {
+            body: vec![read(0, 1), Return(2)],
+            output: U
+        },
+        Return(2)
+    ]));
+}
+
+#[test]
+fn constant_indices_fold_checked_arithmetic_and_casts_without_replacing_faults() {
+    let s = store();
+    let program = |a, b| {
+        [
+            Literal(Value::I64(a)),
+            Literal(Value::I64(b)),
+            Step::Binary(Binary::Add, 0, 1),
+            Cast(2, U),
+            index(1, 3),
+            call(1, Method::Read, &[4]),
+            Return(5),
+        ]
+    };
+    assert!(s.verify_shared(&[], U, &program(-1, 3)).is_some());
+    assert!(s.verify_shared(&[], U, &program(-1, 4)).is_none());
+    assert!(s.verify_shared(&[], U, &program(i64::MAX, 1)).is_some());
+    assert!(s.verify_shared(&[], U, &program(-3, 1)).is_some());
+}
+
+#[test]
+fn early_returns_and_yielding_arms_have_distinct_successors() {
+    let s = store();
+    let branch = [
+        Param(0),
+        If {
+            condition: 0,
+            body: vec![call(2, Method::Read, &[]), Return(1)],
+        },
+        Literal(Value::U64(77)),
+        call(2, Method::Write, &[2]),
+        Return(2),
+    ];
+    let b = s.verify_shared(&[B], W, &branch).unwrap();
+    assert_eq!((b.reads, b.writes, b.ticks, b.temp_words), (2, 2, 6, 71));
+    let arms = vec![
+        vec![call(3, Method::Read, &[]), Yield(1)],
+        vec![call(3, Method::Write, &[1]), Return(1)],
+    ];
+    let code = [
+        Param(0),
+        Match {
+            subject: 0,
+            id: 0,
+            arms,
+            output: Some(U),
+        },
+        call(3, Method::Read, &[]),
+        Return(1),
+    ];
+    let b = s.verify_shared(&[E], U, &code).unwrap();
+    assert_eq!((b.reads, b.writes, b.ticks, b.temp_words), (2, 1, 7, 6));
+    let body = vec![
+        If {
+            condition: 0,
+            body: vec![lit(8), Return(1)],
+        },
+        lit(11),
+        Return(2),
+    ];
+    let code = [
+        Param(0),
+        Inline { body, output: U },
+        call(3, Method::Write, &[1]),
+        Return(1),
+    ];
+    let b = s.verify_shared(&[B], U, &code).unwrap();
+    assert_eq!((b.reads, b.writes, b.ticks, b.temp_words), (0, 1, 7, 5));
+}
+
+#[test]
+fn unreachable_steps_scope_leaks_and_ill_typed_returns_are_rejected() {
+    let s = store();
+    let inline = |body| Inline { body, output: U };
+    let bad = |code: &[Step]| assert!(s.verify_shared(&[B], U, code).is_none(), "{code:?}");
+    bad(&[]);
+    bad(&[Param(0), lit(0)]);
+    bad(&[Param(0), Retry, lit(0), Return(2)]);
+    bad(&[Param(0), Return(usize::MAX)]);
+    bad(&[Param(0), Yield(0)]);
+    bad(&[Param(0), Param(0), Retry]);
+    bad(&[Param(0), inline(vec![Return(0)]), Return(1)]);
+    bad(&[Param(0), inline(vec![lit(0)]), Return(1)]);
+    bad(&[Param(0), inline(vec![lit(1), lit(2), Return(1)]), Return(2)]);
+    bad(&[
+        Param(0),
+        If {
+            condition: 0,
+            body: vec![lit(1)],
+        },
+        Return(1),
+    ]);
+    bad(&[
+        Param(0),
+        If {
+            condition: 0,
+            body: vec![Return(0)],
+        },
+        lit(1),
+        Return(2),
+    ]);
+    bad(&[
+        Param(0),
+        If {
+            condition: 0,
+            body: vec![Yield(0)],
+        },
+        Retry,
+    ]);
+    bad(&[
+        Param(0),
+        lit(1),
+        If {
+            condition: 1,
+            body: vec![],
+        },
+        Retry,
+    ]);
+    bad(&[Param(0), lit(1), call(2, Method::Write, &[1]), Return(1)]);
+}
+
+#[test]
+fn matches_verify_all_arms_payload_types_and_result_join() {
+    let s = store();
+    let check = |arms, output| {
+        let mut code = vec![
+            Param(0),
+            Match {
+                subject: 0,
+                id: 0,
+                arms,
+                output,
+            },
+        ];
+        if output.is_some() {
+            code.push(Return(1));
+        }
+        s.verify_shared(&[E], U, &code).is_some()
+    };
+    assert!(check(vec![vec![Retry], vec![Return(1)]], None));
+    assert!(!check(vec![vec![Retry]], None));
+    assert!(!check(vec![vec![Return(1)], vec![Retry]], None));
+    assert!(!check(vec![vec![Retry], vec![Yield(1)]], None));
+    assert!(!check(vec![vec![Retry], vec![Return(1)]], Some(U)));
+    assert!(!check(vec![vec![Retry], vec![Yield(0)]], Some(U)));
+    assert!(!check(vec![vec![lit(2)], vec![Yield(1)]], Some(U)));
+}
+
+#[test]
+fn constructors_numeric_operations_and_projections_are_nominally_typed() {
+    let s = store();
+    let entry = Ty::Value(Type::Struct(1));
+    let construct = |ty, tag, fields| Construct { ty, tag, fields };
+    let verify = |op| s.verify_shared(&[B, W], U, &[Param(0), Param(1), op, lit(2), Return(3)]);
+    let code = [
+        Param(0),
+        Param(1),
+        construct(entry, 0, vec![0, 1]),
+        Project(2, "total".into()),
+        Return(3),
+    ];
+    assert!(s.verify_shared(&[B, W], W, &code).is_some());
+    for op in [
+        construct(entry, 0, vec![1, 0]),
+        construct(entry, 1, vec![0, 1]),
+        construct(E, 2, vec![]),
+        construct(E, 1, vec![0]),
+        Project(1, "total".into()),
+        Cast(0, U),
+        Cast(1, B),
+        Neg(1),
+        Step::Binary(Binary::Shl, 1, 1),
+        Step::Binary(Binary::Add, 0, 0),
+        Abort(0),
+        Literal(Value::Register(1)),
+    ] {
+        assert!(verify(op).is_none());
+    }
+}
+
+#[test]
+fn limits_count_all_blocks_and_separate_arguments_literals_and_computed_results() {
+    let s = store();
+    let params = |types: &[Ty]| {
+        let mut code = (0..types.len()).map(Param).collect::<Vec<_>>();
+        code.push(Retry);
+        s.verify_shared(types, U, &code).is_some()
+    };
+    assert!(params(&[E; 8]));
+    assert!(!params(&[E; 9]));
+    assert!(!params(&[Ty::Value(Type::Slot(0))]));
+    assert!(!params(&[Ty::Unit]));
+    let mut code = vec![Param(0)];
+    code.extend((0..64).map(Not));
+    code.extend((0..190).map(lit));
+    code.push(Return(64));
+    assert!(s.verify_shared(&[U], U, &code).is_some());
+    code[65] = Not(64);
+    assert!(s.verify_shared(&[U], U, &code).is_none());
+    code[65] = If {
+        condition: 0,
+        body: vec![Retry],
+    };
+    assert!(s.verify_shared(&[B], B, &code).is_none());
+    let mut nested = vec![Retry];
+    for _ in 0..32 {
+        nested = vec![If {
+            condition: 0,
+            body: nested,
+        }];
+    }
+    let mut code = vec![Param(0)];
+    code.extend(nested);
+    code.push(Retry);
+    assert!(s.verify_shared(&[B], U, &code).is_none());
+}
+
+#[test]
+fn hosted_begin_and_overflow_are_accounted_for_even_on_failure() {
+    let s = Store::shared(
+        Definitions::default(),
+        &[Shared {
+            kind: Kind::List(U),
+            // Each individual scan fits the store and u32 budget. Two
+            // such scans overflow without exceeding the declared length.
+            capacity: u32::MAX / 10,
+            initial: Some(0),
+        }],
+    )
+    .unwrap();
+    let start = s.verify_shared(&[], U, &[Retry]).unwrap();
+    assert_eq!((start.reads, start.writes, start.ticks), (1, 0, 1));
+    let scan = || {
+        Call(
+            Operation {
+                field: 0,
+                method: Method::Contains,
+                limit: Some(u32::MAX / 10),
+            },
+            vec![0],
+        )
+    };
+    assert!(
+        s.verify_shared(&[U], U, &[Param(0), scan(), Retry])
+            .is_some()
+    );
+    assert!(
+        s.verify_shared(&[U], U, &[Param(0), scan(), scan(), Retry])
+            .is_none()
+    );
+}
+
+#[test]
+fn folding_observes_the_actual_integer_width_and_signedness() {
+    use stm_ir::containers::ConstantValue::{self, Integer};
+    let binary = |op, ty, a, b| {
+        ConstantValue::infer(
+            &Step::Binary(op, 0, 1),
+            &Definitions::default(),
+            &[ty, ty],
+            &[Integer(a), Integer(b)],
+        )
+        .integer()
+    };
+    let signed = Ty::Value(Type::I32);
+    assert_eq!(binary(Binary::Rem, signed, i128::from(i32::MIN), -1), None);
+    assert_eq!(binary(Binary::Div, signed, i128::from(i32::MIN), -1), None);
+    assert_eq!(binary(Binary::Shl, U, 1 << 31, 1), Some(0));
+    assert_eq!(binary(Binary::Shl, U, 1, 32), None);
+    assert_eq!(binary(Binary::Shr, signed, -2, 1), Some(-1));
+    assert_eq!(binary(Binary::Add, W, i128::from(u64::MAX), 1), None);
+    assert_eq!(
+        ConstantValue::infer(
+            &Cast(0, U),
+            &Definitions::default(),
+            &[signed],
+            &[Integer(-1)]
+        )
+        .integer(),
+        None
+    );
+}
+
+#[test]
+fn aborting_a_helper_skips_the_callers_remaining_reads() {
+    let s = store();
+    let failing = || vec![call(2, Method::Read, &[]), Retry];
+    for body in [
+        failing(),
+        vec![
+            If {
+                condition: 0,
+                body: failing(),
+            },
+            lit(9),
+            Return(2),
+        ],
+    ] {
+        let code = [
+            Param(0),
+            Inline { body, output: U },
+            call(3, Method::Read, &[]),
+            Return(2),
+        ];
+        let b = s.verify_shared(&[B], U, &code).unwrap();
+        assert_eq!(b.reads, 2);
+    }
+}

@@ -2,7 +2,7 @@
 
 use stm::{Backend, Error, Policy, Report};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::loops::{Context, Layout, Stm, fill8, find8, stop, sum8};
+use stm_workloads::explicit::loops::{Context, Layout, Stm, fill8, find8, stop, sum8};
 
 fn once(result: Result<u32, Error>) -> Report<u32> {
     Report {

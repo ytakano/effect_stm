@@ -1,5 +1,5 @@
 use super::*;
-use stm_workloads::quota::{
+use stm_workloads::explicit::quota::{
     Admission, Context, Layout, Request, Stm, audited, record, reserve, reserve_scalar,
 };
 

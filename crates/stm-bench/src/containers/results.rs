@@ -1,7 +1,7 @@
 //! Save raw per-request latency, all conflict stages and the paired input
 //! digest. Recreate the full schedule before emitting any summaries.
 use super::{Action, Environment, Job, Method, REQUESTS, Request, SEEDS, run, schedule};
-use crate::stats::quantile;
+use crate::{metadata::binary_sha256, stats::quantile};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,6 +20,8 @@ struct Manifest {
     runs_sha256: String,
     requests_per_worker: usize,
     version_bits: u32,
+    explicit_layout: bool,
+    generator_revision: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -165,10 +167,12 @@ pub(super) fn measure(out: &Path) -> Result<()> {
     runs.flush()?;
     let manifest = Manifest {
         environment,
-        binary_sha256: crate::digest(fs::read(std::env::current_exe()?)?),
+        binary_sha256: binary_sha256()?,
         runs_sha256: crate::hex(digest.finalize()),
         requests_per_worker: REQUESTS,
         version_bits: 32,
+        explicit_layout: cfg!(feature = "explicit-layout"),
+        generator_revision: env!("GENERATOR_REVISION").into(),
     };
     serde_json::to_writer_pretty(fs::File::create_new(out.join("manifest.json"))?, &manifest)?;
     Ok(())
@@ -261,6 +265,21 @@ impl Group {
     }
 }
 
+// A generator revision alone cannot distinguish changes to the workload,
+// chosen log capacities, or the explicit-layout comparison binary.
+fn check_build(binary: &str, revision: &str, explicit: bool) -> Result<()> {
+    ensure!(
+        explicit == cfg!(feature = "explicit-layout"),
+        "container layout mismatch"
+    );
+    ensure!(
+        revision == env!("GENERATOR_REVISION"),
+        "container generator mismatch"
+    );
+    ensure!(binary == binary_sha256()?, "container binary mismatch");
+    Ok(())
+}
+
 pub(super) fn inspect(out: &Path, summarize: bool) -> Result<()> {
     let manifest: Manifest = serde_json::from_slice(&fs::read(out.join("manifest.json"))?)?;
     manifest.environment.check(false)?;
@@ -268,6 +287,11 @@ pub(super) fn inspect(out: &Path, summarize: bool) -> Result<()> {
         manifest.version_bits == 32 && manifest.requests_per_worker == REQUESTS,
         "invalid suite metadata"
     );
+    check_build(
+        &manifest.binary_sha256,
+        &manifest.generator_revision,
+        manifest.explicit_layout,
+    )?;
     let mut runs = BufReader::new(fs::File::open(out.join("runs.jsonl"))?);
     let mut digest = Sha256::new();
     let mut line = vec![];
@@ -296,6 +320,8 @@ pub(super) fn inspect(out: &Path, summarize: bool) -> Result<()> {
         let committed_latency_seeds = group.committed_latency[0].len();
         let [c50, c95, c99] = group.committed_latency.map(median);
         let summary = serde_json::json!({
+            "binary_sha256":manifest.binary_sha256, "runs_sha256":manifest.runs_sha256,
+            "explicit_layout":manifest.explicit_layout, "generator_revision":manifest.generator_revision,
             "job":job,"seeds":SEEDS,"median_success":median(group.success),
             "median_commits_per_s":median(group.rate),
             "read_commits":group.read_commits,"update_commits":group.update_commits,
@@ -319,6 +345,20 @@ pub(super) fn inspect(out: &Path, summarize: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::containers::{Profile, Work};
+
+    #[test]
+    fn container_archive_requires_the_measured_build() -> Result<()> {
+        let explicit = cfg!(feature = "explicit-layout");
+        let revision = env!("GENERATOR_REVISION");
+        let mut binary = binary_sha256()?;
+        check_build(&binary, revision, explicit)?;
+        assert!(check_build(&binary, revision, !explicit).is_err());
+        assert!(check_build(&binary, "different generator", explicit).is_err());
+        let different = if binary.starts_with('0') { "1" } else { "0" };
+        binary.replace_range(..1, different);
+        assert!(check_build(&binary, revision, explicit).is_err());
+        Ok(())
+    }
 
     #[test]
     fn separate_success_rates_follow_the_worker_order_and_mask() {

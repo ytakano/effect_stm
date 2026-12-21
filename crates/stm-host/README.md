@@ -1,8 +1,46 @@
 # 区画を所有するホスト側ストア
 
-アプリでは [DSL で型付きレイアウトを宣言](#区画版の-dsl)し、`stm_host::segmented(layout)` を
-生成された `Stm::<B>::with_layout` に渡す。通常の `run` は区画を増やさない。
+標準 API では [`pub shared`](../../docs/shared.md) のコンテナに `#[growable]` を付け、
+`Stm::<B>::hosted(stm_host::Host)` にバイト予算を設定する。通常の `run` は区画を増やさない。
 [自動拡張](#空き不足からの拡張と再投入)には `run_with_growth`、手動の追加や回収には `db.management()` を使う。
+
+次の例は `stm` の `macros` と `stm-backends` の `tl2-bounded` を有効にし、`stm-host` を使う。
+初期公開数は0で、最初の追加時に1区画を公開する。構築前に `initial_bytes()` で初期費用、
+`maximum_bytes()` で最大公開数までの共有予算を調べられる。
+
+```rust
+use stm::{Policy, stm_module};
+use stm_backends::Tl2;
+use stm_host::{GrowthPolicy, GrowthStatus, Host, Manager, run_with_growth};
+
+stm_module! {
+    pub mod work {
+        pub shared { #[growable] jobs: Queue<u32, 8> }
+        pub transaction enqueue(id: u32) -> u32 {
+            jobs.push_back(id);
+            jobs.len()
+        }
+    }
+}
+
+fn main() {
+    let builder = work::Stm::<Tl2>::hosted(Host);
+    let budget = builder.maximum_bytes().unwrap();
+    let db = builder.budget(budget).new().unwrap();
+    let mut cx = work::Context::<Tl2>::new();
+    let policy = Policy::max_attempts(3).unwrap();
+    let mut manager = Manager::<Tl2>::new(policy).unwrap();
+    let growth = GrowthPolicy { max_additions: 1, max_resubmissions: 1 };
+    let call = work::enqueue::bind(&db, 42).unwrap();
+    let run = run_with_growth(call, &mut cx, policy, &mut manager, growth);
+    assert!(matches!(run.status, GrowthStatus::Complete));
+    assert_eq!((run.user.result, run.additions), (Ok(1), 1));
+    assert!(db.into_values().unwrap().jobs().eq([42]));
+}
+```
+
+`Complete` には取引の中止も含まれる。失敗時は[管理操作の結果と保持する権利](#自動拡張)を確認する。
+区画数や空き管理方式を明示する場合は [区画版の DSL](#区画版の-dsl) を参照。
 
 ## ホスト実装とバックエンド試験用の SPI
 
@@ -143,7 +181,10 @@ cargo +stable test --locked -p stm-conformance --test backend
 
 ## 区画版の DSL
 
-アプリで `stm` の `macros` と使う空き管理の機能、`stm-backends` の利用方式を有効にする。
+以下の `pub layout` の例では `stm` の `features = ["macros", "explicit-layout"]` に
+各例の空き管理方式を加える。`stm-backends` は `tl2-bounded` を有効にする。
+[`pub layout` で宣言した配置](../../docs/typed_layout.md)は `stm_host::segmented(layout)` で包み、
+生成された `Stm::<B>::with_layout` に渡す。
 `SegmentedPool<S,L,T>` は1ストア1個。[ノード参照](../../plan/node_references.md)を含む T も使える。空き管理は全7バックエンドと独立に選べる。
 下の例は `free-list` を使い、初期区画が1個、最大2個、各区画に1ノード、各ノードに次の要素を参照する next フィールドを持つ。
 
@@ -272,7 +313,7 @@ FreeList と WorkerFreeList は、ノードが空きの間だけ状態から C �
 `budget_for(K)` は初期公開数 K の共有予算を返す。既に回収した区画を含む場合は
 [世代履歴と共有予算](#世代履歴と共有予算)の `budget_for_state` を使う。`growth_bounds()` は拡張に伴う全管理要求の
 読取・書込ログと命令予算の安全側の上限を返す。形状不正、表現できない容量や命令数は `None`。
-たとえばワーカー別のリストを4本使い、最大3区画まで追加できる初期0区画の構成は次のとおり。
+たとえば `worker-free-list` を有効にしてワーカー別のリストを4本使い、最大3区画まで追加できる初期0区画の構成は次のとおり。
 
 ```rust
 use stm::{Policy, stm_module};
@@ -493,7 +534,7 @@ cargo +stable test --release --locked -p stm-conformance --test segmented
 ## 空の末尾区画の回収
 
 `try_trim` は1要求で末尾1区画だけを対象にする。通常の `free` は区画を解放しない。
-例では最初に完全に空の予備を1区画残し、次に予備も回収する。
+例では `hierarchical-bitmap` を有効にし、最初に完全に空の予備を1区画残し、次に予備も回収する。
 
 ```rust
 use stm::{Policy, stm_module};

@@ -1,9 +1,11 @@
 //! Segmented ownership for generated container stores. The managed value
 //! consists of a payload, an owner word, and a final word for the free list.
-use crate::{GrowthRun, Host, Management, PoolStore, SizedManager};
+use crate::{
+    GrowthError, GrowthRun, Host, InitError, Management, ManagementBounds, PoolStore, SizedManager,
+};
 use stm::{
     PoolOwner,
-    containers::{Context, Factory, Failure, Layout, Managed, Result, Storage},
+    containers::{Context, Factory, Failure, Image, Layout, Managed, Result, Shared, Storage},
     segmented::{Grow, GrowthPolicy, NodeCells, UserReport, header},
 };
 use stm_spi::{BeginError, SegmentedBackend, SegmentedStore};
@@ -66,24 +68,77 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D:
 {
     type Management<'a> = Management<'a, Pool<B, N, S, L, D>>;
     fn empty(layout: Layout, published: usize, budget: u64, symbols: u64) -> Result<Self> {
+        Self::build(layout, [0; N], published, budget, symbols).map_err(|e| match e {
+            InitError::Allocation | InitError::Budget => Failure::PoolExhausted,
+            _ => Failure::Invalid,
+        })
+    }
+    fn management(&self) -> Self::Management<'_> {
+        stm::segmented::Managed::management(&self.pool)
+    }
+}
+
+pub struct Recovered<const N: usize> {
+    prefix: [u32; N],
+    pages: Vec<Vec<u32>>,
+    width: usize,
+}
+impl<const N: usize> Image for Recovered<N> {
+    fn words(&self, slot: usize, count: usize) -> &[u32] {
+        if slot < N {
+            return &self.prefix[slot..slot + count];
+        }
+        let offset = slot - N;
+        let start = offset % self.width;
+        &self.pages[offset / self.width][start..start + count]
+    }
+}
+
+impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: usize> Shared<N>
+    for ContainerStore<B, N, S, L, D>
+{
+    type Factory = Host;
+    type InitError = InitError;
+    type RecoveryError = GrowthError;
+    type Bounds = ManagementBounds;
+    type Values = Recovered<N>;
+    const INVALID: InitError = InitError::InvalidShape;
+    fn build(
+        layout: Layout,
+        initial: [u32; N],
+        published: usize,
+        budget: u64,
+        symbols: u64,
+    ) -> std::result::Result<Self, InitError> {
         if layout.prefix.checked_add(header::WORDS) != Some(N)
             || S.checked_mul(L as usize) != Some(layout.capacity)
             || D != layout.width
         {
-            return Err(Failure::Invalid);
+            return Err(InitError::InvalidShape);
         }
-        let pool = Pool::try_new([0; N], published, budget).map_err(|e| match e {
-            crate::InitError::Allocation | crate::InitError::Budget => Failure::PoolExhausted,
-            _ => Failure::Invalid,
-        })?;
+        let pool = Pool::try_new(initial, published, budget)?;
         Ok(Self {
             pool,
             layout,
             symbols,
         })
     }
-    fn management(&self) -> Self::Management<'_> {
-        stm::segmented::Managed::management(&self.pool)
+    fn budget_for(published: usize) -> Option<u64> {
+        Pool::<B, N, S, L, D>::budget_for(published)
+    }
+    fn growth_bounds() -> Option<ManagementBounds> {
+        Pool::<B, N, S, L, D>::growth_bounds()
+    }
+    fn trim_bounds(published: usize) -> Option<ManagementBounds> {
+        Pool::<B, N, S, L, D>::trim_bounds(published)
+    }
+    fn recover(self) -> std::result::Result<Self::Values, GrowthError> {
+        let (prefix, pages) = self.pool.into_pages()?;
+        Ok(Recovered {
+            prefix,
+            pages,
+            width: L as usize * (D + 3),
+        })
     }
 }
 impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: usize> Grow

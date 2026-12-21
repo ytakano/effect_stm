@@ -1,6 +1,6 @@
 use super::*;
 use stm_reference::Scalar::{Bool, U32};
-use stm_workloads::quota::{self, Admission, Context, Layout, Request, Stm};
+use stm_workloads::explicit::quota::{self, Admission, Context, Layout, Request, Stm};
 include!("enum_flow.rs");
 
 #[test]

@@ -1,5 +1,5 @@
 use super::*;
-use stm_workloads::integers::{
+use stm_workloads::explicit::integers::{
     Context, Layout, Number, Op, Signed32, Signed64, Stm, Unsigned64, Width, convert, signed32,
     signed64, unsigned64,
 };

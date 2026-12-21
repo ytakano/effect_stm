@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
@@ -18,12 +19,19 @@ def output(*args):
 
 
 def build(probe):
+    manifest = tomllib.loads(Path("crates/stm-workloads/Cargo.toml").read_text())
+    explicit = "explicit-layout" in manifest.get("features", {})
+    features = ["stm-backends/all-backends", "stm-backends/version64"]
+    if explicit:
+        features.append("stm-workloads/explicit-layout")
     artifacts = output("cargo", "+stable", "build", "--locked", "--release",
                        "-p", "stm-backends", "-p", "stm-workloads", "--features",
-                       "stm-backends/all-backends,stm-backends/version64",
+                       ",".join(features),
                        "--message-format=json-render-diagnostics")
     args = ["rustc", "+stable", "--edition=2024", "-O", "-Dwarnings",
             "-Crelocation-model=static", HERE / "probe.rs", "-o", probe]
+    if explicit:
+        args.extend(["--cfg", "explicit_layout"])
     for item in map(json.loads, artifacts.splitlines()):
         if item["reason"] != "compiler-artifact":
             continue

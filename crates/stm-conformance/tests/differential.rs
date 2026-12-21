@@ -42,7 +42,7 @@ use stm_reference::{
     Outcome,
 };
 use stm_spi::{ConflictReason, Fault};
-use stm_workloads::bank;
+use stm_workloads::explicit::bank;
 
 const N: usize = 8;
 const INITIAL: [u32; N] = [100, 200, 300, 400, 500, 600, 700, 800];

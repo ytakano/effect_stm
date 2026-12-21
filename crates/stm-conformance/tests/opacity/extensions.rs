@@ -1,7 +1,7 @@
 //! The same scheduler and prefix oracle as C05-C07, with an additional
 //! check of the transaction's public result and the complete physical state.
 use super::*;
-use stm_workloads::bits;
+use stm_workloads::explicit::bits;
 
 fn report_matches<const N: usize>(run: &Run<N>, id: usize, expected: Result<u32, Error>) -> bool {
     let report = &run.reports[id];
@@ -205,7 +205,7 @@ fn serial<const N: usize>(
 
 #[path = "../oracle/ring.rs"]
 mod fifo;
-use stm_workloads::ring;
+use stm_workloads::explicit::ring;
 
 #[derive(Clone, Copy, Debug)]
 struct Queue(&'static str, [u32; 5]);
@@ -286,7 +286,7 @@ impl Scenario<8> for SumFill {
         self,
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 8]) {
-        use stm_workloads::loops;
+        use stm_workloads::explicit::loops;
         let db =
             loops::Stm::<B>::with_layout(loops::Layout::fixed::<u32, _>(self.initial())).unwrap();
         let reports = drive(&|id| {

@@ -1,4 +1,14 @@
-# 区画版 Pool の生成と検証
+# 共有状態と区画版 Pool の生成・検証
+
+標準 API では `stm` の `macros` を有効にし、[`pub shared`](../../docs/shared.md) に
+値やコンテナを宣言する。コンパイラが容量から固定部と区画の配置を決め、各取引の
+`READ_BOUND` と `WRITE_BOUND` の最大値を `Context<B>` の既定値に使う。
+ホストで同じ共有宣言を検査するには `stm_compiler::containers::compile` を使う。
+通常のアプリは `stm-compiler` を実行時依存に加える必要がない。
+
+以下は区画の形状や空き管理方式を明示するための
+[型付き Layout](../../docs/typed_layout.md) の説明である。
+`stm` の `features = ["macros", "explicit-layout"]` と、必要な空き管理方式を有効にする。
 
 `stm_module!` はビルド時に DSL を `stm-ir` の検証済み命令に展開し、選択された方式ごとに Rust の本体を生成する。
 `stm` と `stm-workloads` は `no_std` のまま使える。試行でヒープを使わず、
@@ -13,12 +23,12 @@ T は `u32` または同じモジュールで宣言した型で、省略でき�
 2³¹ 未満。区画版 Pool は一つのストアに1個とし、追加の値や配列には `Fixed<L, T>` を使う。
 固定部では Fixed の宣言順を保ち、区画版のヘッダをその末尾に置く。
 
-例えば `stm-workloads` の `indexed` 機能を有効にして [seglist](../stm-workloads/src/seglist.rs)
+例えば `stm-workloads` の `explicit-layout` と `indexed` を有効にして [seglist](../stm-workloads/src/seglist.rs)
 の `ListIndexed` を選ぶ。以下は構築済みの型付きストアを借りる関数である。
 
 ```rust
 use stm::{Indexed, Policy, PoolOwner, SegmentedPool, SegmentedReport};
-use stm_workloads::seglist::{self, Record, push};
+use stm_workloads::explicit::seglist::{self, Record, push};
 
 pub fn insert<O: PoolOwner<Pool = SegmentedPool<2,1,Indexed,seglist::Node>>>(
     db: &seglist::ListIndexedStore<O>, worker: usize, value: Record, policy: Policy,
@@ -129,10 +139,10 @@ FreeList 単独の7バックエンドと、5方式を同時に生成した35組�
 cargo +stable test --locked --all-features -p stm-ir -p stm-compiler -p stm-macros -p stm -p stm-workloads
 for feature in free-list indexed bitmap hierarchical-bitmap worker-free-list
 do
-  cargo +stable test --locked -p stm-workloads --no-default-features --features "$feature" --test segmented_api || exit 1
+  cargo +stable test --locked -p stm-workloads --no-default-features --features "explicit-layout,$feature" --test segmented_api || exit 1
   for target in x86_64-unknown-none aarch64-unknown-none
   do
-    cargo +stable check --locked -p stm-workloads --target "$target" --no-default-features --features "$feature" || exit 1
+    cargo +stable check --locked -p stm-workloads --target "$target" --no-default-features --features "explicit-layout,$feature" || exit 1
   done
 done
 ```

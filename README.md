@@ -7,22 +7,24 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 [バックエンドの選び方と実装例](crates/stm-backends/README.md)と
 [追加4方式の仕様と制約](plan/rust_stm_implementation_plan.md#55-追加4方式)を参照してください。
 
-[型付き Layout の使い方と旧 API からの移行](docs/typed_layout.md)では、送金、複数語のレコード、Arena、固定長・区画版 Pool を扱います。
-取引の引数に `Var<u32>` や `Array<8, Account>` と書き、`Stm::<B>::with_layout` で初期化します。
-区画の自動追加は [run_with_growth](crates/stm-host/README.md#空き不足からの拡張と再投入) を呼ぶ場合に限ります。
+## 共有状態を使う
 
-[トランザクション対応コンテナ](plan/transactional_containers.md)では、固定容量の RingQueue・RingDeque、
-自動伸縮する VecDeque、List、B+木の TreeMap・TreeSet と `Var<u32>` を同じ DSL 取引で更新できます。
-[キューから取り出して登録する例](crates/stm-conformance/examples/dispatch.rs)と
-[通常起動での比較結果](bench/containers/README.md)を用意しています。
+[利用ガイド](docs/shared.md)の最小構成では `stm/macros` と使う方式だけを選びます。
+`pub shared` で宣言した値や配列を取引から直接読み書きし、`bind` でストアと要求の入力を指定します。
+`Stm::<B>::new()` は宣言した初期値を使い、`with_initial` は実行時の値を受け取ります。
+ワーカー別の `Context::<B>::new()` はモジュール内の取引に必要なログ容量を自動で選びます。
 
-[区画を増減できる `SegmentedPool`](crates/stm-host/README.md#区画版の-dsl) も全7方式で使えます。
-ホストが取引外で区画を確保し、固定部と公開済み区画を一つの試行で更新します。
-空き管理には `FreeList`、`Indexed`、`Bitmap`、`WorkerFreeList`、`HierarchicalBitmap` を選べます。
-[空の末尾区画の回収](crates/stm-host/README.md#空の末尾区画の回収)は明示的に1区画ずつ実行します。
-通常試行は[区画表のスナップショット](crates/stm-host/README.md#区画表のスナップショット)をロックフリーで取得します。
-旧表を参照中でも論理回収でき、実体の解放待ちを示す `Retired` が返ったときは管理側が
-`try_reclaim` を呼びます。同じ区画番号を再利用するときも世代を引き継ぎます。
+- [送金と失敗時のロールバック](docs/shared.md#送金と実行時初期化)では、入金先の加算に失敗した後も同じ作業領域を使います。
+- [コンテナの合成](docs/shared.md#コンテナを組み合わせる)では、Queue・Deque・List・Map・Set と値を同時に更新します。
+  [仕事の登録と辞書の例](crates/stm-conformance/examples/dispatch.rs)を
+  `cargo +stable run --locked -p stm-conformance --example dispatch` で実行できます。
+- [ホストでの拡張と回復](docs/shared.md#ホストでの拡張と回復)では、`#[growable]` を付けたコンテナを必要に応じて拡げます。
+  通常の試行では確保せず、`run_with_growth` が取引外で区画を追加します。
+- [明示レイアウト](docs/typed_layout.md)は `explicit-layout` を追加した場合に使えます。
+  Arena、世代付き Pool、[区画版の空き管理方式](crates/stm-host/README.md#区画の配置と管理領域の決め方)を選ぶ実験や互換試験に使います。
+  [ベアメタル向け](ports/baremetal/README.md)と [Awkernel 向け](ports/awkernel/README.md)の例は固定容量で別々にビルドします。
+
+## 検査と計測
 
 版管理語は既定で32ビットです。64ビット atomic 対応環境では、方式の feature と
 `stm-backends/version64` を有効にすると、固定長・区画版のどちらでも
@@ -33,9 +35,8 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 [方式別のメモリ費用](crates/stm-host/README.md#型付きリストのメモリ費用)、
 [版を持つ6方式の排他保守](docs/rebase.md)を参照してください。
 
-Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)と[全7方式の280行](bench/smoke-seven.toml)を
-同じバイナリで検査できます。両設定で異なるのは方式の一覧だけです。
-[G05 の判定と両設定の実行手順](bench/README.md)に沿って、標準5負荷の入力、生成された取引、
+Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7方式の280行](bench/smoke-seven.toml)、[拡張4負荷の96行](bench/smoke-extended.toml)を
+同じバイナリで検査できます。[G05 の判定と実行手順](bench/README.md)に沿って、入力、生成された取引、
 終了理由、最終状態を確認できます。3方式の本測定計画とは別に扱います。
 
 [4つの研究課題](plan/rust_stm_implementation_plan.md#研究課題と評価方法)のうち、RQ1〜RQ3では生成コードの実行時コスト、
@@ -51,6 +52,7 @@ DSLの静的解析と実行時の競合情報を組み合わせ、どの条件�
 Linuxの本測定用PCの準備は[HX90の設定と復帰](bench/hx90.md)を参照してください。
 
 [DSL の値型と入出力](plan/dsl_value_types.md)では、真偽値・32/64ビットの符号付き・符号なし整数・構造体・列挙型を取引の引数や戻り値に使えます。
+以下の低レベル例は `stm-workloads/explicit-layout` で有効になります。
 [予約判定の例](crates/stm-workloads/src/quota.rs)で列挙型の値に応じて処理を分ける `match` を使っています。
 [整数の例](crates/stm-workloads/src/integers.rs)では明示変換 `cast::<T>(x)` と演算を試せます。
 [名前付きノード参照](plan/node_references.md)では、`next: Ref<Node>` を宣言し、

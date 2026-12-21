@@ -628,7 +628,7 @@ fn seglist_sizes_and_exact_budget() {
         (size_of::<T>(), align_of::<T>())
     }
     fn check<B: SegmentedBackend>() {
-        type List<B> = PoolStore<B, 14, 2, 1, stm_workloads::seglist::Node>;
+        type List<B> = PoolStore<B, 14, 2, 1, stm_workloads::explicit::seglist::Node>;
         let base = size_of::<List<B>>()
             + 2 * (size_of::<Vec<B::Cell>>() + 2 * size_of::<usize>() + size_of::<Vec<u32>>());
         let segment = 4 * size_of::<B::Cell>();

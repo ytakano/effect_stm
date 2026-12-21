@@ -1,5 +1,6 @@
 //! Type-check the generated paths even when no host backend is linked.
 #![forbid(unsafe_code)]
+#![cfg(feature = "explicit-layout")]
 
 #[path = "segmented_api/mixed.rs"]
 mod transactions;
@@ -52,7 +53,7 @@ macro_rules! assert_api {
             // A foreign handle is rejected before consulting the owner again.
             assert_eq!(good.counts.headers.get(), 1);
             assert_eq!((good.counts.attempts.get(), good.counts.ids.get()), (0, 0));
-            use stm_workloads::seglist::{self, Record};
+            use stm_workloads::explicit::seglist::{self, Record};
             type Shape = SegmentedPool<2, 1, $list, seglist::Node>;
             type Db = Owner<Shape>;
             let make = |probe: Probe| {

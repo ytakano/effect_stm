@@ -21,7 +21,7 @@ use stm_backends::{
     MultiverseWideWithCounters, NorecWide, NorecWideWithCounters, Tl2Wide, Tl2WideWithCounters,
     TwoPlsfWide, TwoPlsfWideWithCounters,
 };
-use stm_workloads::bank;
+use stm_workloads::explicit::bank;
 
 #[path = "rebase/cycles.rs"]
 mod cycles;

@@ -4,7 +4,10 @@ use crate::{digest, measure::lookup};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
-use stm_workloads::{bank, bits, loops, nodes, ring};
+use stm_workloads::{
+    bank, bits, loops,
+    measured::{nodes, ring},
+};
 
 const BASELINE: [&str; 3] = ["global-try", "tl2-bounded", "norec-bounded"];
 pub const N: usize = 1024;

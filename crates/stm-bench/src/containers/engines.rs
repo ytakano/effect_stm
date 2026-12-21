@@ -1,18 +1,33 @@
 //! Identical logical operations under one lock, ordered container locks,
 //! or one generated transaction. The measured key set never grows.
+use super::lanes;
 use super::{Action, Job, Request, Work};
 use std::collections::{BTreeMap, BTreeSet, LinkedList, VecDeque};
 use std::sync::Mutex;
 use stm::{Backend, Policy, containers::Report};
-use stm_workloads::bench_containers::lanes;
 
-pub(super) trait Engine: Default + Sync {
+pub(super) trait Engine: Sized + Sync {
+    fn empty() -> anyhow::Result<Self>;
     type Scratch: Default;
     fn apply(&self, cx: &mut Self::Scratch, job: Job, op: Request) -> Report<u32>;
 }
 
 impl<B: Backend> Engine for lanes::Stm<B> {
+    #[cfg(feature = "explicit-layout")]
     type Scratch = lanes::Context<B, 256, 256>;
+    #[cfg(not(feature = "explicit-layout"))]
+    type Scratch = lanes::Context<B>;
+
+    fn empty() -> anyhow::Result<Self> {
+        #[cfg(feature = "explicit-layout")]
+        {
+            Ok(Self::new())
+        }
+        #[cfg(not(feature = "explicit-layout"))]
+        {
+            Self::new().map_err(|e| anyhow::anyhow!("invalid container store: {e:?}"))
+        }
+    }
 
     fn apply(&self, cx: &mut Self::Scratch, job: Job, op: Request) -> Report<u32> {
         let Request { lane, key, action } = op;
@@ -56,6 +71,7 @@ impl<B: Backend> Engine for lanes::Stm<B> {
                 Update => call!(rw_a, rw_b),
                 _ => unreachable!(),
             },
+            #[cfg(feature = "explicit-layout")]
             VecDeque => match action {
                 Len => call!(dlen_a, dlen_b),
                 Init => call!(di_a, di_b, key),
@@ -76,12 +92,16 @@ impl<B: Backend> Engine for lanes::Stm<B> {
                 _ => unreachable!(),
             },
             Map(4, _) => tree!(mlen4_a mlen4_b mi4_a mi4_b mr4_a mr4_b mw4_a mw4_b mg4_a mg4_b),
+            #[cfg(feature = "explicit-layout")]
             Map(8, _) => tree!(mlen8_a mlen8_b mi8_a mi8_b mr8_a mr8_b mw8_a mw8_b mg8_a mg8_b),
+            #[cfg(feature = "explicit-layout")]
             Map(16, _) => {
                 tree!(mlen16_a mlen16_b mi16_a mi16_b mr16_a mr16_b mw16_a mw16_b mg16_a mg16_b)
             }
             Set(4, _) => tree!(slen4_a slen4_b si4_a si4_b sr4_a sr4_b sw4_a sw4_b sg4_a sg4_b),
+            #[cfg(feature = "explicit-layout")]
             Set(8, _) => tree!(slen8_a slen8_b si8_a si8_b sr8_a sr8_b sw8_a sw8_b sg8_a sg8_b),
+            #[cfg(feature = "explicit-layout")]
             Set(16, _) => {
                 tree!(slen16_a slen16_b si16_a si16_b sr16_a sr16_b sw16_a sw16_b sg16_a sg16_b)
             }
@@ -224,6 +244,9 @@ pub(super) struct Single(Mutex<[(Sequence, Index); 2]>);
 
 impl Engine for Single {
     type Scratch = ();
+    fn empty() -> anyhow::Result<Self> {
+        Ok(Self::default())
+    }
     fn apply(&self, _: &mut (), job: Job, op: Request) -> Report<u32> {
         let mut lanes = self.0.lock().unwrap();
         let (seq, index) = &mut lanes[op.lane];
@@ -240,6 +263,9 @@ pub(super) struct Split([(Mutex<Sequence>, Mutex<Index>); 2]);
 
 impl Engine for Split {
     type Scratch = ();
+    fn empty() -> anyhow::Result<Self> {
+        Ok(Self::default())
+    }
     fn apply(&self, _: &mut (), job: Job, op: Request) -> Report<u32> {
         let (seq, index) = &self.0[op.lane];
         success(match job.work {

@@ -3,7 +3,7 @@
 use super::inspect::Inspect;
 use stm::{Backend, Error, Policy, Report};
 use stm_backends::{GlobalLock, Norec, Tl2};
-use stm_workloads::bits;
+use stm_workloads::explicit::bits;
 
 struct Samples(u64);
 
@@ -146,7 +146,7 @@ fn c09_arithmetic_after_a_tentative_write() {
 
 #[path = "../oracle/ring.rs"]
 mod fifo;
-use stm_workloads::ring;
+use stm_workloads::explicit::ring;
 
 fn queues<B: Backend>() {
     macro_rules! check {

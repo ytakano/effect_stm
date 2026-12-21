@@ -9,8 +9,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
 };
 use stm::{
-    FreeList, PoolOwner, SegmentedPool,
-    segmented::{Layout, NodeCells, Policy as Kind, SegmentedPolicy, header::*},
+    FreeList, PoolOwner,
+    segmented::{Layout, NodeCells, Policy as Kind, SegmentedPolicy, SegmentedPool, header::*},
 };
 use stm_spi::{Attempt, BeginError, SegmentedBackend, SegmentedStore};
 
@@ -130,6 +130,38 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: Se
                 0
             },
         })
+    }
+
+    /// Recover a stopped image with random access for container cursors.
+    /// Reuse the history table and release one segment at a time. No space
+    /// is allocated for unpublished segments or a flattened copy.
+    pub(crate) fn into_pages(self) -> Result<([u32; N], Vec<Vec<u32>>), GrowthError> {
+        let table = self.store.table;
+        if table.issued.is_poisoned() || self.pending.is_poisoned() {
+            return Err(GrowthError::Poisoned);
+        }
+        let prefix = B::into_values(self.store.fixed);
+        let header = &prefix[N - Self::scalar_layout().header_words()..];
+        if header[RESERVED] != 0 {
+            return Err(GrowthError::InProgress);
+        }
+        let published = table.current().published();
+        let mut pages = self
+            .history
+            .into_inner()
+            .map_err(|_| GrowthError::Poisoned)?;
+        if published != header[PUBLISHED] as usize || published > pages.len() {
+            return Err(GrowthError::Mismatch);
+        }
+        pages.truncate(published);
+        for (page, descriptor) in pages.iter_mut().zip(table.segments) {
+            let cells = descriptor.cells.into_inner().ok_or(GrowthError::Mismatch)?;
+            page.clear();
+            page.try_reserve_exact(cells.len())
+                .map_err(|_| GrowthError::Allocation)?;
+            page.extend(cells.into_iter().map(B::into_value));
+        }
+        Ok((prefix, pages))
     }
 
     /// Last saved generation, not the current generation of a published node.

@@ -7,7 +7,7 @@ mod probe;
 
 use probe::{Event::*, Probe, TRACE};
 use stm::{Backend, ConflictReason, Error, Policy, Report};
-use stm_workloads::bank::{Context, Layout, Stm, transfer};
+use stm_workloads::explicit::bank::{Context, Layout, Stm, transfer};
 
 #[test]
 fn metadata_matches_the_workload_source() {
@@ -16,7 +16,7 @@ fn metadata_matches_the_workload_source() {
     assert!(invocation.path.segments.last().unwrap().ident == "stm_module");
     let module = stm_compiler::compile(invocation.tokens).unwrap();
     assert_eq!(module.name, "bank");
-    use stm_workloads::bank::{increment, read_one, read8};
+    use stm_workloads::explicit::bank::{increment, read_one, read8};
     macro_rules! metadata {
         ($name:ident) => {{
             let tx = module
@@ -280,3 +280,6 @@ fn c04_early_conflicts_report_the_last_reason_and_allow_reuse() -> Result<(), Er
     }
     Ok(())
 }
+
+#[path = "transfer/shared.rs"]
+mod shared;

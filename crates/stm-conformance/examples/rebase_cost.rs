@@ -12,7 +12,7 @@ use stm::{Backend, Policy, Rebase, RebaseError};
 use stm_backends::{Dcotl, Dctl, Multiverse, Norec, Tl2, TwoPlsf};
 
 use stm_spi::SegmentedRebase;
-use stm_workloads::bank;
+use stm_workloads::explicit::bank;
 
 stm::stm_module! {
     pub mod nodes {

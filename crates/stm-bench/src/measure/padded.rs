@@ -2,50 +2,50 @@
 //! Initialization and extraction both run outside the measurement interval.
 use crate::input::{HEAD, N, RING_LEN, TAIL};
 
-include!(concat!(env!("OUT_DIR"), "/ring.rs"));
-include!(concat!(env!("OUT_DIR"), "/nodes.rs"));
+use anyhow::{Result, ensure};
+use stm_workloads::measured::{nodes, ring};
 
-pub(super) fn ring(values: [u32; N]) -> ring::Ring {
-    ring::Ring {
+pub(super) fn ring(values: [u32; N]) -> Result<ring::Initial> {
+    Ok(ring::Initial {
         queue: values[..RING_LEN].try_into().unwrap(),
-        head: [values[HEAD]],
-        tail: [values[TAIL]],
+        head: values[HEAD],
+        tail: values[TAIL],
         padding: values[TAIL + 1..].try_into().unwrap(),
-    }
+    })
 }
 
-pub(super) fn ring_image(layout: ring::Ring) -> [u32; N] {
+pub(super) fn ring_image(layout: ring::Values) -> [u32; N] {
     let mut values = [0; N];
     values[..RING_LEN].copy_from_slice(&layout.queue);
-    values[HEAD] = layout.head[0];
-    values[TAIL] = layout.tail[0];
+    values[HEAD] = layout.head;
+    values[TAIL] = layout.tail;
     values[TAIL + 1..].copy_from_slice(&layout.padding);
     values
 }
 
 const LIST_WORDS: usize = 1 + 32 * 2;
 
-pub(super) fn list(values: [u32; N]) -> nodes::List {
-    // The input file uses zero for null and one-based node numbers.
-    // with_layout validates the root and every link, including unused nodes.
-    nodes::List {
-        nodes: nodes::ArenaInit {
-            root: values[0].checked_sub(1),
-            nodes: std::array::from_fn(|i| nodes::ListNodeInit {
-                value: values[1 + 2 * i],
-                next: values[2 + 2 * i].checked_sub(1),
-            }),
-        },
-        padding: values[LIST_WORDS..].try_into().unwrap(),
+pub(super) fn list(values: [u32; N]) -> Result<nodes::Initial> {
+    // Zero is null. Even links unreachable from the root must be valid.
+    for slot in (0..LIST_WORDS).step_by(2) {
+        ensure!(values[slot] <= 32, "invalid list link at slot {slot}");
     }
+    Ok(nodes::Initial {
+        root: values[0],
+        nodes: std::array::from_fn(|i| nodes::ListNode {
+            value: values[1 + 2 * i],
+            next: values[2 + 2 * i],
+        }),
+        padding: values[LIST_WORDS..].try_into().unwrap(),
+    })
 }
 
-pub(super) fn list_image(layout: nodes::List) -> [u32; N] {
+pub(super) fn list_image(layout: nodes::Values) -> [u32; N] {
     let mut values = [0; N];
-    values[0] = layout.nodes.root.map_or(0, |i| i + 1);
-    for (i, node) in layout.nodes.nodes.into_iter().enumerate() {
+    values[0] = layout.root;
+    for (i, node) in layout.nodes.into_iter().enumerate() {
         values[1 + 2 * i] = node.value;
-        values[2 + 2 * i] = node.next.map_or(0, |i| i + 1);
+        values[2 + 2 * i] = node.next;
     }
     values[LIST_WORDS..].copy_from_slice(&layout.padding);
     values
@@ -100,15 +100,8 @@ mod tests {
     #[test]
     fn store_offsets_and_full_padding_survive_updates() {
         let policy = Policy::max_attempts(1).unwrap();
-        let db = ring::RingStore::<Checked>::init(image()).unwrap();
-        let call = ring::enqueue::bind(
-            &db,
-            db.queue().array(),
-            db.head().at(0).unwrap(),
-            db.tail().at(0).unwrap(),
-            42,
-        )
-        .unwrap();
+        let db = ring::Stm::<Checked>::init(image()).unwrap();
+        let call = ring::enqueue::bind(&db, 42).unwrap();
         assert_eq!(
             call.run(&mut ring::Context::<_, 2, 2>::new(), policy)
                 .result,
@@ -119,8 +112,8 @@ mod tests {
         expected[TAIL] = 2;
         assert_eq!(db.into_image(), expected);
 
-        let db = nodes::ListStore::<Checked>::init(image()).unwrap();
-        let call = nodes::swap_front::bind(&db, db.nodes()).unwrap();
+        let db = nodes::Stm::<Checked>::init(image()).unwrap();
+        let call = nodes::swap_front::bind(&db).unwrap();
         assert_eq!(
             call.run(&mut nodes::Context::<_, 3, 3>::new(), policy)
                 .result,
@@ -135,20 +128,20 @@ mod tests {
 
     #[test]
     fn invalid_list_references_never_reach_the_backend() {
-        for (i, invalid) in [(0, 33), (64, u32::MAX), (2, 33)] {
+        for i in (0..LIST_WORDS).step_by(2) {
             let mut values = image();
-            values[i] = invalid;
-            assert!(nodes::ListStore::<Checked>::init(values).is_err());
+            values[0] = 0;
+            values[i] = 33;
+            assert!(nodes::Stm::<Checked>::init(values).is_err());
         }
     }
 
     #[test]
-    fn manifest_programs_match_the_measured_layouts() {
+    fn padding_preserves_instruction_and_access_bounds() {
         macro_rules! check {
             ($module:ident, $tx:ident) => {{
                 use stm_workloads::$module::$tx as shared;
                 use $module::$tx as measured;
-                assert_eq!(measured::PROGRAM_HASH, shared::PROGRAM_HASH);
                 assert_eq!(measured::K, shared::K);
                 assert_eq!(measured::READ_BOUND, shared::READ_BOUND);
                 assert_eq!(measured::WRITE_BOUND, shared::WRITE_BOUND);

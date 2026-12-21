@@ -1,10 +1,14 @@
 //! Measure the two array transactions in isolation between debugger markers.
 #![forbid(unsafe_code)]
 
+use loops::{Context, Stm, fill8, sum8};
 use std::hint::black_box;
 use stm::{Backend, Error, Policy, Report};
 use stm_backends::*;
-use stm_workloads::loops::{Context, Stm, fill8, sum8};
+#[cfg(explicit_layout)]
+use stm_workloads::explicit::loops;
+#[cfg(not(explicit_layout))]
+use stm_workloads::loops;
 
 #[inline(never)]
 fn marker() {
@@ -15,7 +19,11 @@ type State<B> = (Stm<B, 1024>, Context<B, 17, 8>);
 
 #[inline(never)]
 fn sum<B: Backend>((db, cx): &mut State<B>, budget: u32) -> Report<u32> {
-    let call = sum8::bind(db, db.array(black_box(8)).unwrap()).unwrap();
+    #[cfg(typed_layout)]
+    let array = db.values().slice::<8>(black_box(8)).unwrap();
+    #[cfg(not(typed_layout))]
+    let array = db.array(black_box(8)).unwrap();
+    let call = sum8::bind(db, array).unwrap();
     call.run(
         cx,
         Policy::max_attempts(1)
@@ -26,7 +34,11 @@ fn sum<B: Backend>((db, cx): &mut State<B>, budget: u32) -> Report<u32> {
 
 #[inline(never)]
 fn fill<B: Backend>((db, cx): &mut State<B>, budget: u32) -> Report<u32> {
-    let call = fill8::bind(db, db.array(black_box(8)).unwrap(), black_box(10)).unwrap();
+    #[cfg(typed_layout)]
+    let array = db.values().slice::<8>(black_box(8)).unwrap();
+    #[cfg(not(typed_layout))]
+    let array = db.array(black_box(8)).unwrap();
+    let call = fill8::bind(db, array, black_box(10)).unwrap();
     call.run(
         cx,
         Policy::max_attempts(1)
@@ -49,7 +61,11 @@ fn check(report: Report<u32>, result: Result<u32, Error>) {
 #[inline(never)]
 fn probe<B: Backend>() {
     println!("{}", B::ID);
-    let mut state = (Stm::new(black_box([1; 1024])), Context::new());
+    #[cfg(typed_layout)]
+    let db = Stm::<B>::with_layout(loops::Layout::fixed(black_box([1; 1024]))).unwrap();
+    #[cfg(not(typed_layout))]
+    let db = Stm::new(black_box([1; 1024]));
+    let mut state = (db, Context::new());
     marker();
     check(sum::<B>(&mut state, sum8::K - 1), Err(Error::Budget));
     marker();

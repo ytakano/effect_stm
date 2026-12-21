@@ -2,6 +2,12 @@
 
 [対象の API と容量契約](../../plan/transactional_containers.md)・[測定条件](manifest.json)・[全2,720条件の集計](summary.csv)
 
+以下の表は I18 当時の実測記録である。現行の標準ビルドは [共有状態 DSL](../../docs/shared.md) の
+8負荷で、4通りのワーカー数なら15,360行になる。木の最大子数は4、ログはモジュール上限に従う。
+I18 の17負荷、複合取引の最大子数8、R=W=256 を選ぶには下記の `explicit-layout` 指定を使う。
+当時のバイナリを再現するときは記録したリビジョンとビルド条件に戻す。
+新旧の[構成・資源差](../../docs/shared_validation.md)は区別して扱う。
+
 ## 観測結果
 
 キュー先頭の仕事に対応する Map の値を読み、更新時にはその値を増やして仕事を末尾へ戻す。
@@ -69,7 +75,7 @@ Set 更新の最大書込セル数は166、55、53。木が浅くなる効果と
 測定バイナリには参照実装や TIR の実行ループが入らない。新しいビルドではハッシュが変わり得る。
 
 ```sh
-cargo +stable build --release --locked -p stm-bench
+cargo +stable build --release --locked -p stm-bench --features explicit-layout
 mkdir -p results
 out=results/containers
 target/release/stm-bench containers --out "$out"
@@ -78,6 +84,7 @@ target/release/stm-bench containers summarize "$out" > "$out/summary.jsonl"
 python3 bench/containers/export.py < "$out/summary.jsonl" > "$out/summary.csv"
 ```
 
+現行版では測定、verify、summarize に同じ実行ファイルを使う。バイナリと生成器、配置の設定を照合する。
 verify と summarize は予定表、入力ハッシュ、件数、成功ビット列、理由、遅延標本、生データのハッシュを再検査する。
 リポジトリには集計と条件を保存し、個々の要求の記録は測定ディレクトリに残す。
 
@@ -93,7 +100,7 @@ TL2 が20,568バイト。R=W=256 の Context は各方式ともワーカーご�
 
 ```sh
 mkdir -p results/containers-probe
-cargo +stable run --locked --release -p stm-bench --example container_resources > results/containers-probe/layout.csv
+cargo +stable run --locked --release -p stm-bench --features explicit-layout --example container_resources > results/containers-probe/layout.csv
 (
   cd results/containers-probe
   gdb --batch -q -x ../../bench/containers/watermark.gdb ../../target/release/examples/container_resources

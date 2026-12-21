@@ -27,6 +27,8 @@ mod model;
 mod rebase;
 #[path = "../seglist/run.rs"]
 mod run;
+#[path = "segmented/shared.rs"]
+mod shared;
 use model::*;
 use run::{call, deferred_clock, snapshot};
 

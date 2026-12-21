@@ -1,15 +1,21 @@
 //! Store-bound transactions with scoped SSA registers and exhaustive matches.
+mod control;
 mod emit;
+mod shared;
 use crate::{
     check_nesting, enums, integer, integer_literal, kw::transaction, name, parse_fields,
     scalar_type,
 };
 pub(crate) use emit::codec_methods;
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
+pub use shared::Declaration;
 use std::collections::{HashMap, HashSet};
 use stm_ir::{
     Definitions, MAX_INSTRUCTIONS, MAX_REGISTERS, MAX_SCALARS, Type, TypeDef, Value, Values,
-    containers::{Binary, Bounds, Kind, MAX_EXPRESSION_DEPTH, Method, Operation, Step, Store, Ty},
+    containers::{
+        Binary, Bounds, ConstantValue, Kind, MAX_EXPRESSION_DEPTH, Method, Operation, Step, Store,
+        Ty,
+    },
 };
 use syn::{
     Error, Ident, Result, Token, braced, parenthesized,
@@ -18,12 +24,14 @@ use syn::{
 
 mod kw {
     syn::custom_keyword!(store);
+    syn::custom_keyword!(shared);
 }
 
 #[derive(Debug)]
 pub struct Module {
     pub name: Ident,
     pub store: Store,
+    pub shared: Option<Vec<Declaration>>,
     pub transactions: Vec<Transaction>,
 }
 
@@ -39,6 +47,14 @@ pub struct Transaction {
 // Scan only top-level items, ignoring transactions and type bodies. This
 // also preserves the old grammar for a transaction named 'store'.
 pub fn has_store(input: &TokenStream) -> bool {
+    has_item(input, "store")
+}
+
+pub fn has_shared(input: &TokenStream) -> bool {
+    has_item(input, "shared")
+}
+
+fn has_item(input: &TokenStream, keyword: &str) -> bool {
     let Some(TokenTree::Group(group)) = input.clone().into_iter().last() else {
         return false;
     };
@@ -47,7 +63,7 @@ pub fn has_store(input: &TokenStream) -> bool {
     }
     let mut public = false;
     for token in group.stream() {
-        if public && matches!(&token,TokenTree::Ident(id) if id=="store") {
+        if public && matches!(&token,TokenTree::Ident(id) if id==keyword) {
             return true;
         }
         public = matches!(token,TokenTree::Ident(id) if id=="pub");
@@ -57,7 +73,8 @@ pub fn has_store(input: &TokenStream) -> bool {
 
 pub fn compile(tokens: TokenStream) -> Result<Module> {
     check_nesting(&tokens)?;
-    parse_module.parse2(tokens)
+    let shared = has_shared(&tokens);
+    (|input: ParseStream| parse_module(input, shared)).parse2(tokens)
 }
 
 /// As in the macro, only tokens can enter the generator. A caller modifying
@@ -182,7 +199,7 @@ fn parse_store(input: ParseStream, defs: Definitions) -> Result<(Store, HashMap<
     Ok((store, indices))
 }
 
-fn parse_module(input: ParseStream) -> Result<Module> {
+fn parse_module(input: ParseStream, shared: bool) -> Result<Module> {
     input.parse::<Token![pub]>()?;
     input.parse::<Token![mod]>()?;
     let module = name(input)?;
@@ -193,6 +210,7 @@ fn parse_module(input: ParseStream) -> Result<Module> {
     let mut unique = |id: &Ident| {
         let s = id.to_string();
         if stm_ir::reserved_type(&s)
+            || (shared && shared::reserved(&s))
             || s.starts_with("__")
             || matches!(
                 s.as_str(),
@@ -206,6 +224,13 @@ fn parse_module(input: ParseStream) -> Result<Module> {
     };
     loop {
         body.parse::<Token![pub]>()?;
+        if body.peek(kw::shared) {
+            body.parse::<kw::shared>()?;
+            return shared::module(module, &body, Definitions::new(defs), unique);
+        }
+        if shared && (body.peek(kw::store) || body.peek(Ident)) {
+            return Err(body.error("pub shared cannot be mixed with pub layout or pub store"));
+        }
         if body.peek(kw::store) {
             body.parse::<kw::store>()?;
             break;
@@ -237,18 +262,23 @@ fn parse_module(input: ParseStream) -> Result<Module> {
     Ok(Module {
         name: module,
         store,
+        shared: None,
         transactions,
     })
 }
 
 struct Builder<'a> {
     store: &'a Store,
+    helpers: Option<&'a HashMap<Ident, control::Function>>,
+    active: Vec<Ident>,
+    constants: Vec<ConstantValue>,
+    in_loop: bool,
     fields: &'a HashMap<Ident, usize>,
     locals: HashMap<Ident, usize>,
     bindings: Vec<Ident>,
     types: Vec<Ty>,
     code: Vec<Step>,
-    // Cumulative cost to the current instruction and maximum over exits.
+    // Legacy stores accumulate costs here. Shared stores are verified in IR.
     bounds: Bounds,
     exits: Bounds,
     output: Ty,
@@ -262,13 +292,16 @@ const WORD: Ty = Ty::Value(Type::U32);
 const BOOL: Ty = Ty::Value(Type::Bool);
 
 impl<'a> Builder<'a> {
-    fn parse(
-        input: ParseStream,
-        id: Ident,
+    fn new(
         store: &'a Store,
         fields: &'a HashMap<Ident, usize>,
-    ) -> Result<Transaction> {
-        let mut builder = Self {
+        helpers: Option<&'a HashMap<Ident, control::Function>>,
+    ) -> Self {
+        Self {
+            helpers,
+            active: Vec::new(),
+            constants: Vec::new(),
+            in_loop: false,
             store,
             fields,
             locals: HashMap::new(),
@@ -277,7 +310,7 @@ impl<'a> Builder<'a> {
             code: vec![],
             // The segmented backend reads the publication count on begin.
             bounds: Bounds {
-                reads: 1,
+                reads: u32::from(store.shared_layout().is_none_or(|s| s.growable.is_some())),
                 ..Bounds::default()
             },
             exits: Bounds::default(),
@@ -289,7 +322,16 @@ impl<'a> Builder<'a> {
                 definitions: store.definitions().clone(),
                 ..Values::default()
             },
-        };
+        }
+    }
+
+    fn parse(
+        input: ParseStream,
+        id: Ident,
+        store: &'a Store,
+        fields: &'a HashMap<Ident, usize>,
+    ) -> Result<Transaction> {
+        let mut builder = Self::new(store, fields, None);
         let mut args = Vec::new();
         let params;
         parenthesized!(params in input);
@@ -311,22 +353,37 @@ impl<'a> Builder<'a> {
         braced!(body in input);
         builder.output = output;
         builder.block(&body, 0)?;
-        let mut bounds = builder.exits;
-        // Store::new checked the entire physical layout. Repeated visits
-        // consume ticks but can never require more distinct slots than this.
-        let (prefix, capacity, width) = store.layout();
-        let words = prefix + stm_ir::SEGMENTED_HEADER_WORDS + capacity * (width + 3);
-        bounds.reads = bounds.reads.min(words);
-        bounds.writes = bounds.writes.min(words);
-        bounds.temp_words = bounds
-            .temp_words
-            .checked_add(builder.register_words)
-            .ok_or_else(|| body.error("temporary storage overflow"))?;
+        builder.finish(id, args)
+    }
+
+    fn finish(self, id: Ident, args: Vec<Ty>) -> Result<Transaction> {
+        let bounds = if self.store.shared_layout().is_some() {
+            self.store
+                .verify_shared(&args, self.output, &self.code)
+                .ok_or_else(|| {
+                    Error::new(
+                        id.span(),
+                        "invalid shared transaction or resource bound overflow",
+                    )
+                })?
+        } else {
+            // An explicit store always includes its pool header.
+            let mut bounds = self.exits;
+            let (prefix, capacity, width) = self.store.layout();
+            let words = prefix + stm_ir::SEGMENTED_HEADER_WORDS + capacity * (width + 3);
+            bounds.reads = bounds.reads.min(words);
+            bounds.writes = bounds.writes.min(words);
+            bounds.temp_words = bounds
+                .temp_words
+                .checked_add(self.register_words)
+                .ok_or_else(|| Error::new(id.span(), "temporary storage overflow"))?;
+            bounds
+        };
         Ok(Transaction {
             name: id,
             args,
-            output,
-            code: builder.code,
+            output: self.output,
+            code: self.code,
             bounds,
         })
     }
@@ -336,6 +393,10 @@ impl<'a> Builder<'a> {
             return Err(Error::new(id.span(), "expected a value"));
         }
         if crate::builtin(&id)
+            || (self.helpers.is_some()
+                && (shared::reserved(&id.to_string())
+                    || id.to_string().starts_with("__")
+                    || stm_ir::reserved_type(&id.to_string())))
             || self.fields.contains_key(&id)
             || self.locals.insert(id.clone(), r).is_some()
         {
@@ -352,6 +413,7 @@ impl<'a> Builder<'a> {
         }
         self.instructions += 1;
         self.components += match t {
+            _ if self.helpers.is_some() && matches!(step, Step::Literal(_)) => 0,
             Ty::Value(t) => self.values.width(t).expect("verified type"),
             Ty::FixedStr(_) | Ty::SymbolId => 1,
             Ty::Unit => 0,
@@ -362,9 +424,27 @@ impl<'a> Builder<'a> {
         if self.components > MAX_REGISTERS {
             return Err(Error::new(span, "too many register components"));
         }
-        self.register_words += t.words(self.store.definitions()).expect("checked type");
-        if !matches!(step, Step::Call(..) | Step::Param(_) | Step::Match { .. }) {
-            self.tick(span)?;
+        if self.helpers.is_none() {
+            self.register_words += t.words(self.store.definitions()).expect("checked type");
+            if !matches!(
+                step,
+                Step::Call(..)
+                    | Step::Param(_)
+                    | Step::Match { .. }
+                    | Step::If { .. }
+                    | Step::Inline { .. }
+            ) {
+                self.tick(span)?;
+            }
+        } else {
+            self.constants.resize(r, ConstantValue::Unknown);
+            let constant = ConstantValue::infer(
+                &step,
+                self.store.definitions(),
+                &self.types,
+                &self.constants,
+            );
+            self.constants.push(constant);
         }
         self.code.push(step);
         self.types.push(t);
@@ -513,7 +593,13 @@ impl<'a> Builder<'a> {
             let arm;
             let block = braced!(arm in body);
             self.bounds = entry;
-            if let Some(result) = self.block(&arm, depth)? {
+            let result = if self.helpers.is_some() {
+                self.shared_block(&arm, depth, control::Block::Arm, None)?
+                    .yield_type()
+            } else {
+                self.block(&arm, depth)?
+            };
+            if let Some(result) = result {
                 if output.is_some_and(|previous| previous != result) {
                     return Err(Error::new(block.span.close(), "match arm type mismatch"));
                 }
@@ -525,6 +611,7 @@ impl<'a> Builder<'a> {
                 self.locals.remove(&binding);
             }
             self.types.truncate(base);
+            self.constants.truncate(base);
             body.parse::<Option<Token![,]>>()?;
         }
         if arms.iter().any(Vec::is_empty) {
@@ -575,41 +662,12 @@ impl<'a> Builder<'a> {
         }
         loop {
             use Binary::*;
-            let (op, prec) = if input.peek(Token![==]) {
-                (Eq, 1)
-            } else if input.peek(Token![!=]) {
-                (Ne, 1)
-            } else if input.peek(Token![<=]) {
-                (Le, 1)
-            } else if input.peek(Token![>=]) {
-                (Ge, 1)
-            } else if input.peek(Token![<]) {
-                (Lt, 1)
-            } else if input.peek(Token![>]) {
-                (Gt, 1)
-            } else if input.peek(Token![+]) {
-                (Add, 2)
-            } else if input.peek(Token![-]) {
-                (Sub, 2)
-            } else if input.peek(Token![*]) {
-                (Mul, 3)
-            } else if input.peek(Token![/]) {
-                (Div, 3)
-            } else if input.peek(Token![%]) {
-                (Rem, 3)
-            } else {
+            let Some((op, prec)) = control::operator(input, min, self.helpers.is_some())? else {
                 break;
             };
-            if prec < min {
-                break;
-            }
-            input.parse::<proc_macro2::Punct>()?;
-            if matches!(op, Eq | Ne | Ge | Le) {
-                input.parse::<Token![=]>()?;
-            }
             let rhs = self.value_expr(input, prec + 1, depth + 1)?;
             let ty = self.types[r];
-            self.expect(rhs, ty, span)?;
+            self.expect(rhs, if matches!(op, Shl | Shr) { WORD } else { ty }, span)?;
             let output = if prec == 1 && ty != Ty::Unit {
                 BOOL
             } else if matches!(ty,Ty::Value(t) if t.is_integer()) {
@@ -638,9 +696,19 @@ impl<'a> Builder<'a> {
         }
         if input.peek(Token![!]) {
             input.parse::<Token![!]>()?;
-            let r = self.value_expr(input, 4, depth)?;
-            self.expect(r, BOOL, span)?;
-            return self.push(Step::Not(r), BOOL, span);
+            let r = self.value_expr(input, 8, depth)?;
+            if self.helpers.is_none() || !matches!(self.types[r], Ty::Value(t) if t.is_integer()) {
+                self.expect(r, BOOL, span)?;
+            }
+            return self.push(Step::Not(r), self.types[r], span);
+        }
+        if self.helpers.is_some() && input.peek(Token![-]) && !input.peek2(syn::LitInt) {
+            input.parse::<Token![-]>()?;
+            let r = self.value_expr(input, 8, depth)?;
+            if !matches!(self.types[r], Ty::Value(Type::I32 | Type::I64)) {
+                return Err(Error::new(span, "negation requires a signed integer"));
+            }
+            return self.push(Step::Neg(r), self.types[r], span);
         }
         if input.peek(syn::LitBool) {
             let v: syn::LitBool = input.parse()?;
@@ -663,6 +731,20 @@ impl<'a> Builder<'a> {
         let id = name(input)?;
         if let Some(&r) = self.locals.get(&id) {
             return Ok(r);
+        }
+        if let Some(helpers) = self.helpers {
+            if id == "read" || id == "write" {
+                return self.access(id, input, depth);
+            }
+            if id == "cast" {
+                return self.cast(input, depth);
+            }
+            if let Some(f) = helpers.get(&id) {
+                return self.inline(id, f, input, depth);
+            }
+            if let Some(i) = self.store.definitions().type_id(&id.to_string()) {
+                return self.construct(i, input, depth);
+            }
         }
         let args;
         let (field, method) = match id.to_string().as_str() {
@@ -758,6 +840,10 @@ impl<'a> Builder<'a> {
             method,
             limit,
         };
+        self.operation(op, operands, span)
+    }
+
+    fn operation(&mut self, op: Operation, operands: Vec<usize>, span: Span) -> Result<usize> {
         let types = operands.iter().map(|&r| self.types[r]).collect::<Vec<_>>();
         let (output, bounds) = self.store.verify(op, &types).ok_or_else(|| {
             Error::new(
@@ -765,9 +851,11 @@ impl<'a> Builder<'a> {
                 "invalid container operation, operand types, destination or literal scan bound",
             )
         })?;
-        self.bounds
-            .append(bounds)
-            .ok_or_else(|| Error::new(span, "container bounds overflow"))?;
+        if self.helpers.is_none() {
+            self.bounds
+                .append(bounds)
+                .ok_or_else(|| Error::new(span, "container bounds overflow"))?;
+        }
         self.push(Step::Call(op, operands), output, span)
     }
 
@@ -788,8 +876,13 @@ impl Transaction {
     /// FNV-1a fingerprint over normalized declarations and SSA instructions.
     /// The v1 format excludes all spans, field aliases and local names.
     pub fn program_hash(&self, store: &Store) -> u64 {
+        let version = if store.shared_layout().is_some() {
+            "shared/v1"
+        } else {
+            "containers/v1"
+        };
         let normalized = format!(
-            "effect-stm/containers/v1/{:?}/{:?}/{:?}/{:?}/{:?}/{:?}",
+            "effect-stm/{version}/{:?}/{:?}/{:?}/{:?}/{:?}/{:?}",
             &store.definitions()[..],
             store.fields(),
             store.layout(),

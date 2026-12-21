@@ -50,7 +50,7 @@ type BackendUnderTest = Contended;
 fn exercise(input: &Input, data: &mut Measurement) -> Result<()> {
     const LATENCY: bool = !cfg!(feature = "diagnostic");
     let policy = Policy::max_attempts(8).unwrap();
-    let db = ring::RingStore::<BackendUnderTest>::init(input.initial.as_slice().try_into()?)?;
+    let db = ring::Stm::<BackendUnderTest>::init(input.initial.as_slice().try_into()?)?;
     let start = Instant::now();
     for (stream, worker) in input.streams.iter().zip(&mut data.workers) {
         let mut out = Output::new::<LATENCY>(worker.cpu, stream.requests.len())?;
@@ -59,12 +59,7 @@ fn exercise(input: &Input, data: &mut Measurement) -> Result<()> {
             ring::Context::new(),
         ];
         for (i, &op) in stream.requests.iter().enumerate() {
-            let QueueOp {
-                queue,
-                head,
-                tail,
-                enqueue,
-            } = QueueOp::new(&db, op)?;
+            let QueueOp(enqueue) = QueueOp::new(op)?;
             out.operations[i] = op.kind();
             // Fill for 128 pairs, drain for 256, then add 16 IDs so
             // worker 1 can execute all 400 pairs without blocking.
@@ -82,27 +77,13 @@ fn exercise(input: &Input, data: &mut Measurement) -> Result<()> {
             DENY.set(denied);
             let cx = &mut contexts[usize::from(enqueue.is_none())];
             if let Some(id) = enqueue {
-                record!(
-                    out,
-                    i,
-                    LATENCY,
-                    cx,
-                    policy,
-                    ring::enqueue::bind(&db, queue, head, tail, id)
-                );
+                record!(out, i, LATENCY, cx, policy, ring::enqueue::bind(&db, id));
             } else {
-                record!(
-                    out,
-                    i,
-                    LATENCY,
-                    cx,
-                    policy,
-                    ring::dequeue::bind(&db, queue, head, tail)
-                );
+                record!(out, i, LATENCY, cx, policy, ring::dequeue::bind(&db));
             }
             assert_eq!(DENY.get(), 0);
             if denied == 1 {
-                assert_eq!(out.reports[i].result, Err(Error::WouldBlock));
+                assert_eq!(out.reports[i].result, Err(Failure::Stm(Fault::WouldBlock)));
                 assert_eq!((out.reports[i].attempts, out.reports[i].conflicts), (2, 1));
                 #[cfg(feature = "diagnostic")]
                 {
@@ -113,7 +94,7 @@ fn exercise(input: &Input, data: &mut Measurement) -> Result<()> {
             }
         }
         #[cfg(feature = "diagnostic")]
-        <ring::RingStore<BackendUnderTest> as Benchmark>::finish(contexts, &mut out)?;
+        <ring::Stm<BackendUnderTest> as Benchmark>::finish(contexts, &mut out)?;
         *worker = out.stats(stream.worker);
     }
     data.elapsed_ns = nanos(start.elapsed());

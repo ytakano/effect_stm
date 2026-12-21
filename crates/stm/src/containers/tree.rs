@@ -9,7 +9,7 @@ use core::marker::PhantomData;
 
 /// The three header cells hold size, root reference and height. A zeroed
 /// header represents an empty tree and consumes no pool nodes.
-pub struct Tree<K, V, const F: usize, const H: usize> {
+pub struct Tree<K, V, const F: usize, const H: usize, const MAX: u32 = { u32::MAX }> {
     base: usize,
     types: PhantomData<(K, V)>,
 }
@@ -27,7 +27,7 @@ enum Payload<V> {
     Value(V),
 }
 
-impl<K: Codec, V: Codec, const F: usize, const H: usize> Tree<K, V, F, H> {
+impl<K: Codec, V: Codec, const F: usize, const H: usize, const MAX: u32> Tree<K, V, F, H, MAX> {
     pub const HEADER: usize = 3;
     const STRIDE: usize = K::WORDS + if V::WORDS == 0 { 1 } else { V::WORDS };
     pub const NODE: usize = 2 + F * Self::STRIDE;
@@ -252,6 +252,9 @@ impl<K: Codec, V: Codec, const F: usize, const H: usize> Tree<K, V, F, H> {
         let (id, height) = self.root(tx)?;
         let mut path = [Page::default(); H];
         if height == 0 {
+            if MAX == 0 {
+                return Err(Failure::Full);
+            }
             let root = self.allocate(tx)?;
             self.add(tx, root, key, Payload::Value(value), true)?;
             self.set_root(tx, root.id, 1)?;
@@ -263,10 +266,21 @@ impl<K: Codec, V: Codec, const F: usize, const H: usize> Tree<K, V, F, H> {
             tx.store(Self::slot(page, page.pos) + K::WORDS, value)?;
             return Ok(false);
         }
-        if height == H && page.count == F && path[..height - 1].iter().all(|p| p.count == F) {
+        // Only a new key consumes capacity. Reuse this descent even when
+        // the tree is full. Explicit layouts keep their height check first.
+        let too_high =
+            height == H && page.count == F && path[..height - 1].iter().all(|p| p.count == F);
+        if MAX == u32::MAX && too_high {
             return Err(Failure::Limit);
         }
-        let size = self.len(tx)?.checked_add(1).ok_or(Failure::Full)?;
+        let size = self
+            .len(tx)?
+            .checked_add(1)
+            .filter(|n| *n <= MAX)
+            .ok_or(Failure::Full)?;
+        if too_high {
+            return Err(Failure::Limit);
+        }
         let mut right = self.add(tx, page, key, Payload::Value(value), true)?;
         // A new minimum is the only separator change independent of splits.
         let mut changed = page.pos == 0;

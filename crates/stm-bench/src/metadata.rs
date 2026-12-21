@@ -9,7 +9,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
-use stm_workloads::{bank, bits, loops, nodes, ring};
+use stm_workloads::{
+    bank, bits, loops,
+    measured::{nodes, ring},
+};
 
 mod audit;
 use audit::{Audit, file_sha256};
@@ -28,17 +31,22 @@ pub struct Build {
     transactions: BTreeMap<String, (u32, String, u32, u32)>,
 }
 
+pub(crate) fn binary_sha256() -> Result<String> {
+    #[cfg(target_os = "linux")]
+    let executable = Path::new("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let executable = &std::env::current_exe()?;
+    file_sha256(executable)
+}
+
 impl Build {
     fn inspect() -> Result<Self> {
         let generator_revision = env!("GENERATOR_REVISION").to_owned();
         let generator_settings = String::from(
-            "stm_module! AOT; verified forward TIR; inline helpers; unrolled loops; static and metered budgets; checked u32 arithmetic; linear logs; no external backoff",
+            "stm_module! shared AOT; verified container TIR; logical indices; inline helpers; unrolled loops; static and metered budgets; checked u32 arithmetic; linear logs; no external backoff",
         );
         let generator_id = hash(&(&generator_revision, &generator_settings))?;
-        #[cfg(target_os = "linux")]
-        let binary_sha256 = file_sha256(std::path::Path::new("/proc/self/exe"))?;
-        #[cfg(not(target_os = "linux"))]
-        let binary_sha256 = file_sha256(&std::env::current_exe()?)?;
+        let binary_sha256 = binary_sha256()?;
         let conditions = include_str!(concat!(env!("OUT_DIR"), "/build.txt")).to_owned();
         macro_rules! transaction {
             ($module:ident, $name:ident) => {{
@@ -82,12 +90,17 @@ fn generator_revision_includes_nested_pool_codegen() {
     let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut sources = Vec::new();
     for path in [
+        "../stm-ir/src/containers/shared.rs",
+        "../stm-ir/src/containers/verify.rs",
         "../stm-ir/src/containers.rs",
         "../stm-ir/src/hash.rs",
         "../stm-ir/src/lib.rs",
         "../stm-ir/src/pool.rs",
         "../stm-ir/src/values.rs",
+        "../stm-compiler/src/containers/control.rs",
+        "../stm-compiler/src/containers/emit/storage.rs",
         "../stm-compiler/src/containers/emit.rs",
+        "../stm-compiler/src/containers/shared.rs",
         "../stm-compiler/src/containers.rs",
         "../stm-compiler/src/enums.rs",
         "../stm-compiler/src/generate/layout.rs",

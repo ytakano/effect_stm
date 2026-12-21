@@ -1,0 +1,291 @@
+# 共有状態 DSL の使い方
+
+`stm_module!` の `pub shared` に名前、型、初期値をまとめる。取引内の名前は `bind` で指定したストアに属する。
+同じモジュールから二つのストアを作れば、値、空き領域、版、ロックはそれぞれ独立する。
+`pub` は構築、取引、回収の API を公開する。生のセルや書換え用の参照は公開しない。
+
+## 最小構成
+
+Stable Rust、Edition 2024 を使う。例えばリポジトリ直下に独立した利用クレートを置く場合は
+その `Cargo.toml` に以下を加える。方式は[バックエンド一覧](../crates/stm-backends/README.md)から選ぶ。
+固定容量ならターゲットにアロケータは不要である。
+
+```toml
+[workspace]
+
+[dependencies]
+stm = { path = "../crates/stm", features = ["macros"] }
+stm-backends = { path = "../crates/stm-backends", default-features = false, features = ["tl2-bounded"] }
+```
+
+各 Rust 例を別々の `src/main.rs` として `cargo +stable run` で実行できる。
+`Policy::max_attempts` は0を拒否する。1なら初回だけ、3なら初回と最大2回の競合再試行を許す。
+
+```rust
+use stm::{Policy, stm_module};
+use stm_backends::Tl2;
+
+stm_module! {
+    pub mod counter {
+        pub shared { count: u32 = 41 }
+        pub transaction increment() -> u32 {
+            let n = read(count) + 1;
+            write(count, n);
+            n
+        }
+    }
+}
+
+fn main() {
+    let db = counter::Stm::<Tl2>::new().unwrap();
+    let other = counter::Stm::<Tl2>::new().unwrap();
+    let mut cx = counter::Context::<Tl2>::new();
+    let policy = Policy::max_attempts(3).unwrap();
+    let call = counter::increment::bind(&db).unwrap();
+    let report = call.run(&mut cx, policy);
+    assert_eq!((report.result, report.attempts), (Ok(42), 1));
+    assert_eq!(db.into_values().count, 42);
+    assert_eq!(other.into_values().count, 41);
+}
+```
+
+ストアはワーカー間で共有する。各ワーカーは専用の `Context` を作り、同じモジュールの取引で使い回す。
+`bind` で入力を確定し、競合時は新しいログとローカル変数で同じ入力を再実行する。
+通知、ファイル入出力、任意の Rust 関数は取引の外で実行する。外部への通知は確定した結果を見て行う。
+
+## 送金と実行時初期化
+
+`Initial` の各フィールドは宣言と同じ型を持つ。配列の添字は0始まりの `u32`。
+ここでは口座を実行時に与え、件数の既定値だけを使う。入金先でのオーバーフローは先行する出金も取り消す。
+
+```rust
+use stm::{Fault, Policy, containers::Failure, stm_module};
+use stm_backends::Tl2;
+
+stm_module! {
+    pub mod bank {
+        pub shared {
+            accounts: [u32; 3] = [1000, 500, 0],
+            transfers: u32 = 0,
+        }
+
+        pub transaction transfer(from: u32, to: u32, amount: u32) -> u32 {
+            if from == to { abort(1); }
+            let a = read(accounts[from]);
+            if a < amount { abort(2); }
+            let b = read(accounts[to]);
+            let left = a - amount;
+            write(accounts[from], left);
+            write(accounts[to], b + amount);
+            write(transfers, read(transfers) + 1);
+            left
+        }
+    }
+}
+
+fn main() {
+    let balances = [1000, 500, u32::MAX];
+    let db = bank::Stm::<Tl2>::with_initial(bank::Initial {
+        accounts: balances,
+        ..Default::default()
+    }).unwrap();
+    let mut cx = bank::Context::<Tl2>::new();
+    let policy = Policy::max_attempts(3).unwrap();
+    let mut send = |to| bank::transfer::bind(&db, 0, to, 100)
+        .unwrap().run(&mut cx, policy).result;
+    assert_eq!(send(0), Err(Failure::Stm(Fault::Aborted(1))));
+    assert_eq!(send(3), Err(Failure::Stm(Fault::OutOfBounds)));
+    assert_eq!(send(2), Err(Failure::Stm(Fault::Arithmetic)));
+    assert_eq!(send(1), Ok(900));
+    let state = db.into_values();
+    assert_eq!(state.accounts, [900, 600, u32::MAX]);
+    assert_eq!(state.transfers, 1);
+}
+```
+
+- 値は `u32`、`i32`、`u64`、`i64`、`bool`、モジュール内の参照を含まない構造体・列挙型と、その固定長配列を使える。
+  初期値は型の合う定数、構築式、配列リテラル、`[value; N]` を受け付ける。長さ1の配列にも添字が要る。
+- 一つでも値の `=` を省くと `Stm::new` と `Initial::default` は生成されない。
+  `with_initial` にコンテナ以外の全フィールドを渡す。初期値の検査と符号化は構築時に一度だけ行う。
+- 整数定数、検査に成功する定数演算・型変換、構築した構造体のフィールド、分岐のない補助関数の戻り値から
+  範囲外と分かる添字はコンパイルエラーになる。入力や共有値、制御フローに依存する添字はその式の実行時に検査する。
+  `write(rows[i].amount, n)` 後の `read(rows[i])` には新しい金額が見える。全体を書いて個別フィールドを読んでも同様である。
+- 共有名を引数、局所変数、パターンで再定義できない。算術は検査付きで、整数の幅を変えるときは
+  `cast::<u64>(x)` を使う。`if` と早期 `return`、網羅的な `match`、非再帰の補助関数、
+  `for i in 0..8` のような反復を使える。反復は1〜32回で入れ子を禁止する。
+  [反復と構造体の実例](../crates/stm-workloads/src/shared.rs)も参照。
+
+## コンテナを組み合わせる
+
+コンテナは空の状態から始まる。正の定数 N は各コンテナの最大要素数である。
+同じ試行で取り出した直後の空きも使える。どの型でも `len()` で現在の長さを取得する。
+
+| 宣言 | 操作例 | 回収順 |
+|---|---|---|
+| `Queue<T, N>` | `push_back(x)`、`pop_front()`、`peek_front()` | 先頭から |
+| `Deque<T, N>` | Queue の操作と `push_front(x)`、`pop_back()`、`peek_back()` | 先頭から |
+| `List<T, N>` | 両端操作と `at(i, m)`、`insert(i, x, m)`、`remove(i, m)`、`contains(x, m)` | 先頭から |
+| `Map<K, V, N>` | `insert(k, v)`、`get(k)`、`contains(k)`、`remove(k)`、`range(lo, hi, m)` | キー順の組 |
+| `Set<K, N>` | `insert(k)`、`contains(k)`、`remove(k)`、`range(lo, hi, m)` | キー順 |
+
+走査上限 m はリテラルで指定する。木には `at(i, m)` と `range_at(lo, hi, i, m)` もある。
+[範囲と上限の契約](../plan/transactional_containers.md#利用例)を参照。
+列の `move_to(dst)` は先頭を、List の `move_to(dst, i, m)` は指定した要素を、同じ要素型の別の列の末尾へ移す。
+同じプールの List 間ではノードをつなぎ替える。異なる領域間では値を移し、両方の変更を一緒に確定する。
+
+```rust
+use stm::{Policy, containers::Failure, stm_module};
+use stm_backends::Tl2;
+
+stm_module! {
+    pub mod jobs {
+        pub shared {
+            pending: Queue<u32, 2>,
+            active: Map<u32, u64, 1>,
+            count: u32 = 0,
+        }
+        pub transaction enqueue(id: u32) -> u32 {
+            pending.push_back(id);
+            pending.len()
+        }
+        pub transaction register(value: u64) -> u32 {
+            let id = pending.pop_front();
+            let added = active.insert(id, value);
+            if added { write(count, read(count) + 1); }
+            id
+        }
+    }
+}
+
+fn main() {
+    let db = jobs::Stm::<Tl2>::new().unwrap();
+    let mut cx = jobs::Context::<Tl2>::new();
+    let p = Policy::max_attempts(4).unwrap()
+        .with_instruction_budget(jobs::register::K.max(jobs::enqueue::K));
+    for id in [7, 8] {
+        jobs::enqueue::bind(&db, id).unwrap().run(&mut cx, p).result.unwrap();
+    }
+    let add = jobs::register::bind(&db, 90).unwrap();
+    assert_eq!(add.run(&mut cx, p).result, Ok(7));
+    assert_eq!(add.run(&mut cx, p).result, Err(Failure::Full));
+    let state = db.into_values();
+    assert_eq!(state.count, 1);
+    assert!(state.pending().eq([8]));
+    assert!(state.active().eq([(7, 90)]));
+}
+```
+
+満杯でも Map の既存キーの置換と Set の重複挿入は成功し、`insert` は `false` を返す。
+新規追加は `true` を返す。[辞書と固定長文字列の例](../crates/stm-conformance/examples/dispatch.rs)では
+`SymbolId` 用の `&Symbols` を構築時の最後の引数に渡す。別の辞書に属する入力は束縛時に拒否する。
+
+## ホストでの拡張と回復
+
+依存に `stm-host = { path = "../crates/stm-host" }` を追加する。
+`#[growable(initial = I)]` は初期に I 件分の空きを見込む。要素の投入は取引で行う。
+`#[growable]` は I=0 と同じで、許容範囲は 0〜N。拡張対象は空きノードを共有する。
+通常の `run` は領域を追加しない。次の例では先にカウンターを書き、空き不足でその書込みも戻ることを確認する。
+
+```rust
+use stm::{Policy, containers::Failure, stm_module};
+use stm_backends::Tl2;
+use stm_host::{GrowthPolicy, GrowthStatus, Host, Manager, run_with_growth};
+
+stm_module! {
+    pub mod journal {
+        pub shared {
+            count: u32 = 0,
+            #[growable]
+            events: List<u32, 65>,
+        }
+        pub transaction append(id: u32) -> u32 {
+            write(count, read(count) + 1);
+            events.push_back(id);
+            read(count)
+        }
+    }
+}
+
+fn main() {
+    let builder = journal::Stm::<Tl2>::hosted(Host);
+    let budget = builder.maximum_bytes().unwrap();
+    assert!(builder.initial_bytes().unwrap() < budget);
+    let db = builder.budget(budget).new().unwrap();
+    let mut cx = journal::Context::<Tl2>::new();
+    let p = Policy::max_attempts(3).unwrap().with_instruction_budget(journal::append::K);
+    let call = journal::append::bind(&db, 42).unwrap();
+    assert_eq!(call.run(&mut cx, p).result, Err(Failure::PoolExhausted));
+    assert_eq!(db.management().storage_info().unwrap().published, 0);
+    let mut manager = Manager::<Tl2>::new(Policy::max_attempts(3).unwrap()).unwrap();
+    let limit = GrowthPolicy { max_additions: 1, max_resubmissions: 1 };
+    let run = run_with_growth(call, &mut cx, p, &mut manager, limit);
+    assert!(matches!(run.status, GrowthStatus::Complete));
+    assert_eq!((run.additions, run.resubmissions), (1, 1));
+    assert_eq!(run.user.result, Ok(1));
+    let state = db.into_values().unwrap();
+    assert_eq!(state.count, 1);
+    assert!(state.events().eq([42]));
+}
+```
+
+初期予算を下回る構築は `InitError::Budget` になる。最大予算未満で始めると、論理上限に届く前に
+追加が `GrowthError::ByteBudget` で止まり得る。管理処理は不足を所有者に照合し、空きが戻っていれば追加を省く。
+公開した区画は再投入後の取引が中止されても残る。
+
+- `run.user` は最後の利用者取引、`run.status` は管理処理の結果である。`Complete` のときも `user.result` を確認する。
+  `user_counts` と `management_counts` で試行回数と競合回数を別々に集計する。
+- `AdditionLimit`、`ResubmissionLimit`、`Reserve` では上限や予算と不足情報を確認する。
+  `Prepare` や `Publish` の失敗が返した権利を保持し、[再公開・取消しの手順](../crates/stm-host/README.md#手動の予約と再投入)に従う。
+- 末尾の空き区画は [明示的に回収](../crates/stm-host/README.md#空の末尾区画の回収)できる。
+  版の上限で止まった場合は全利用者を停止し、[排他保守と予約の再開](rebase.md)を行う。
+
+## 状態の回収と失敗理由
+
+全ワーカーが終了して借用がなくなったら `db.into_values()` でストアを消費する。
+単一の値も宣言名を持つ。コンテナは回収した `Values` を借用する読取り専用イテレータで走査する。
+拡張版は `Result` を返す。未処理の予約は `GrowthError::InProgress` となるため、消費する前に解決しておく。
+回収時に失敗してもストアの所有権は戻らない。
+
+| 取引結果の `Failure` | 発生条件と呼出し側の対応 |
+|---|---|
+| `Empty`、`Missing`、`Limit` | 空からの取出し、対象なし、走査上限。データや探索条件を確認する |
+| `Full` | 各宣言の上限に達した。取り出して空きを作るか宣言容量を再検討する |
+| `PoolExhausted` | 公開済みノードの不足。拡張可能な場合は `shortage` と追加上限を確認する |
+| `Stm(Fault::WouldBlock)` | `retry()` または偽の `check`。呼出し側で再投入の時期を決める |
+| `Stm(Fault::Aborted(code))` | 明示中止。アプリケーションのコードを確認する |
+| `Stm(Fault::OutOfBounds)`、`Stm(Fault::Arithmetic)` | 動的添字、変換、演算の失敗。入力を確認する |
+| `Stm(Fault::Budget)`、`Stm(Fault::ReadFull)`、`Stm(Fault::WriteFull)` | 命令予算、読取ログ、書込ログの不足。生成定数を確認する |
+| `RetryLimit { last }` | 競合で試行上限に達した。最後の理由と `reasons` を確認する |
+| `Stm(Fault::VersionExhausted)`、`Stm(Fault::GenerationExhausted)` | 版またはノード世代の枯渇。版の保守でノード世代は巻き戻らない |
+| `Invalid`、`Poisoned`、`Stm(Fault::InvalidRef)` | 所属、内部状態、ホスト管理状態を確認する |
+
+## 資源の見積もり
+
+- `CELLS` は全区画を含む最大物理セル数、`FIXED_CELLS` は区画管理ヘッダを含む固定部のセル数。
+  共有値は1セル4バイトで、方式別のロック、版、区画表、世代履歴は別に数える。
+  `INITIAL_SEGMENTS`、`SEGMENTS`、`PER_SEGMENT` は初期公開数、最大区画数、1区画のノード数を示す。
+- `Context<B>` の読取・書込容量はモジュール内でそれぞれ最大の `READ_BOUND` と `WRITE_BOUND`。
+  ワーカー数 P に対するログ領域は O(P×(R+W))。計測などで `Context<B,R,W>` と明記するときは、
+  実行する全取引の上限を満たすことを確認する。管理取引には `growth_bounds()`、`trim_bounds(k)` を使う。
+- 命令予算の既定値は256。取引の `K` 以上なら逐次の残量検査を省き、未満なら実行経路に従って消費する。
+  `run_metered` は常に残量を検査する。`TEMP_WORDS` は値変換とレジスタの保守的な語数で、
+  機械語のスタック高水位は別に測る。試行上限 A、再投入上限 U なら利用者試行は最大 A×(1+U) 回。
+- 初期化と回収には固定配列の符号化・復号がある。固定部にコンテナを含む場合、回収した物理画像と復号した値・配列が共存する。
+  ホスト回収では区画ごとに履歴バッファを拡げて値を移すため、構築予算の外に一時領域を要し、確保失敗もあり得る。
+  [配置の計算](../plan/shared.md#必要ノード数)と[検証記録](shared_validation.md)に詳細を示す。
+
+## 明示レイアウトからの移行
+
+| 従来の指定 | 標準の書き方 |
+|---|---|
+| `Fixed<1, T>`、`Fixed<N, T>` | `T`、`[T; N]` |
+| `Var<T>`、`Array<N, T>` の引数 | 共有名を直接使い、選択する添字や先頭位置を入力にする |
+| `pub store`、`RingQueue`、`RingDeque` | `pub shared`、`Queue`、`Deque` |
+| `VecDeque<T, B>`、`TreeMap<K,V,F,H>`、`TreeSet<K,F,H>` | 最大要素数 N を決めて `Deque<T,N>`、`Map<K,V,N>`、`Set<K,N>`。拡張は `#[growable]` で選ぶ |
+| `with_layout` と領域ハンドル | `new` または `with_initial`、`bind(&db, 入力…)` |
+| `Context<B,R,W>` | 通常は `Context<B>`。計測や境界試験では明記可能 |
+
+Arena の参照や世代付き Pool、管理方式の比較には [明示レイアウト](typed_layout.md)を使う。
+`stm` で `macros` と `explicit-layout` を有効にする。旧ワークロードは
+`stm-workloads/explicit-layout` を有効にして `stm_workloads::explicit` から読み込む。
+二つの API は別々のモジュールで併用できる。Cargo で feature が統合されるため、標準だけの構成も独立に検査する。

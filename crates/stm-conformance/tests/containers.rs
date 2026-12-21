@@ -5,7 +5,7 @@ use stm::{
 };
 use stm_backends::*;
 use stm_spi::SegmentedBackend;
-use stm_workloads::dictionary as text;
+use stm_workloads::explicit::dictionary as text;
 mod fixture {
     use stm_fixtures as stm;
     include!("../../stm-workloads/src/dispatch.rs");

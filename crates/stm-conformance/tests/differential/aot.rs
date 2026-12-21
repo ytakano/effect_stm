@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use stm::{Attempt, Backend, Error, Fault, Policy};
 use stm_reference::Outcome;
 use stm_spi::{Log, Read};
-use stm_workloads::bank;
+use stm_workloads::explicit::bank;
 
 thread_local! {
     static SCRIPT: RefCell<Script> = const { RefCell::new(Script::new()) };

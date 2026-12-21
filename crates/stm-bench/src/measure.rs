@@ -17,16 +17,20 @@ use std::{
     thread,
     time::Instant,
 };
-use stm::{Backend, ConflictReason, Error, Policy, Report};
+use stm::{Backend, ConflictReason, Policy, containers::Failure};
 #[cfg(any(test, not(feature = "diagnostic")))]
 use stm_backends::{Dcotl, Dctl, Multiverse, TwoPlsf};
 use stm_backends::{GlobalLock, Norec, Tl2};
 #[cfg(feature = "diagnostic")]
 use stm_backends::{NorecWithCounters, Tl2WithCounters};
-use stm_workloads::{bank, bits, loops};
+use stm_workloads::{
+    bank, bits, loops,
+    measured::{nodes, ring},
+};
 
+#[cfg(all(test, feature = "explicit-layout"))]
+mod migration;
 mod padded;
-use padded::{nodes, ring};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -103,7 +107,7 @@ fn registration<B: stm::spi::SegmentedBackend>(
         update_only_conflicts,
         offsets,
         #[cfg(not(feature = "diagnostic"))]
-        measure: select_mode::<bank::Stm<B, N>>,
+        measure: select_mode::<bank::Stm<B>>,
         #[cfg(feature = "diagnostic")]
         measure: |_, _| anyhow::bail!("diagnostics unavailable"),
     }
@@ -126,11 +130,11 @@ impl Registration {
         self.measured_id = B::ID;
         self.worker_layout = worker_layout::<B>;
         self.measure = |trial, policy| match trial.group.workload {
-            Workload::ArraySum8 => select_mode::<loops::Stm<B, N>>(trial, policy),
-            Workload::List8 => select_mode::<ListStore<B>>(trial, policy),
-            Workload::Ring => select_mode::<ring::RingStore<B>>(trial, policy),
-            Workload::BitFlip => select_mode::<bits::Stm<B, N>>(trial, policy),
-            _ => select_mode::<bank::Stm<B, N>>(trial, policy),
+            Workload::ArraySum8 => select_mode::<loops::Stm<B>>(trial, policy),
+            Workload::List8 => select_mode::<nodes::Stm<B>>(trial, policy),
+            Workload::Ring => select_mode::<ring::Stm<B>>(trial, policy),
+            Workload::BitFlip => select_mode::<bits::Stm<B>>(trial, policy),
+            _ => select_mode::<bank::Stm<B>>(trial, policy),
         };
         self
     }
@@ -581,9 +585,17 @@ pub struct Worker {
     pub longest_retry_limit_streak: u64,
 }
 
+// Keep only the fields used by the benchmark. The generated report also
+// includes per-reason totals and growth state for other applications.
+struct Outcome {
+    result: stm::containers::Result<u32>,
+    attempts: u32,
+    conflicts: u32,
+}
+
 struct Output {
     cpu: usize,
-    reports: Vec<Report<u32>>,
+    reports: Vec<Outcome>,
     operations: Vec<Kind>,
     latency: Option<Latency>,
     #[cfg(feature = "diagnostic")]
@@ -600,8 +612,8 @@ impl Output {
             diagnostic: diagnostic::Summary::new(count),
             cpu,
             reports: (0..count)
-                .map(|_| Report {
-                    result: Err(Error::InvalidMaxAttempts),
+                .map(|_| Outcome {
+                    result: Err(Failure::Invalid),
                     attempts: 0,
                     conflicts: 0,
                 })
@@ -647,7 +659,7 @@ impl Output {
                     stats.commits += 1;
                     streak = 0;
                 }
-                Err(Error::RetryLimit { last }) => {
+                Err(Failure::RetryLimit { last }) => {
                     stats.terminal.push(Terminal::RetryLimit(last.into()));
                     stats.retry_limit += 1;
                     streak += 1;
@@ -655,9 +667,13 @@ impl Output {
                     *stats.last_conflicts.entry(last.into()).or_default() += 1;
                 }
                 Err(error) => {
-                    stats.terminal.push(Terminal::Failed(format!("{error:?}")));
+                    let reason = match error {
+                        Failure::Stm(fault) => format!("{fault:?}"),
+                        other => format!("{other:?}"),
+                    };
+                    stats.terminal.push(Terminal::Failed(reason.clone()));
                     streak = 0;
-                    *stats.errors.entry(format!("{error:?}")).or_default() += 1;
+                    *stats.errors.entry(reason).or_default() += 1;
                 }
             }
         }
@@ -698,30 +714,21 @@ impl Measurement {
     }
 }
 
-// Handles borrow the same live store as bind. Do the slot and region
-// checks before signalling readiness, including all eight read handles.
-enum Prepared<'a, B: Backend> {
-    Increment(bank::TVar<'a, B, N>),
-    Transfer(bank::TVar<'a, B, N>, bank::TVar<'a, B, N>, u32),
-    Read8([bank::TVar<'a, B, N>; 8]),
+// Validate the complete input and convert host indices to DSL arguments
+// before workers signal readiness. Only bind + run belongs inside the clock.
+enum Prepared {
+    Increment(u32),
+    Transfer(u32, u32, u32),
+    Read8([u32; 8]),
 }
 
-impl<'a, B: Backend> Prepared<'a, B> {
-    fn new(db: &'a bank::Stm<B, N>, op: Operation) -> Result<Self> {
-        let cell = |slot| {
-            db.values()
-                .at(slot)
-                .map_err(|e| anyhow::anyhow!("slot {slot}: {e:?}"))
+impl Prepared {
+    fn new(op: Operation) -> Result<Self> {
+        let cell = |slot: usize| -> Result<u32> {
+            ensure!(slot < N, "slot {slot}: OutOfBounds");
+            Ok(slot as u32)
         };
         Ok(match op {
-            Operation::BitFlip(..)
-            | Operation::Enqueue(..)
-            | Operation::Dequeue(..)
-            | Operation::Contains8(..)
-            | Operation::SwapFront(_)
-            | Operation::Sum8(_) => {
-                anyhow::bail!("unexpected extended operation")
-            }
             Operation::Increment(slot) => Self::Increment(cell(slot)?),
             Operation::Transfer(from, to, n) => Self::Transfer(cell(from)?, cell(to)?, n),
             Operation::Read8([a, b, c, d, e, f, g, h]) => Self::Read8([
@@ -734,88 +741,58 @@ impl<'a, B: Backend> Prepared<'a, B> {
                 cell(g)?,
                 cell(h)?,
             ]),
+            _ => anyhow::bail!("unexpected extended operation"),
         })
     }
 }
 
-struct Flip<'a, B: Backend>(bits::TVar<'a, B, N>, u32);
+struct Flip(u32);
 
-impl<'a, B: Backend> Flip<'a, B> {
-    fn new(db: &'a bits::Stm<B, N>, op: Operation) -> Result<Self> {
+impl Flip {
+    fn new(op: Operation) -> Result<Self> {
         let Operation::BitFlip(0, bit @ 0..=31) = op else {
             anyhow::bail!("invalid bit-flip input")
         };
-        let word = db
-            .values()
-            .at(0)
-            .map_err(|e| anyhow::anyhow!("slot 0: {e:?}"))?;
-        Ok(Self(word, bit))
+        Ok(Self(bit))
     }
 }
 
-struct Sum8<'a, B: Backend>(loops::TArray<'a, B, N, 8>);
+struct Sum8(u32);
 
-impl<'a, B: Backend> Sum8<'a, B> {
-    fn new(db: &'a loops::Stm<B, N>, op: Operation) -> Result<Self> {
+impl Sum8 {
+    fn new(op: Operation) -> Result<Self> {
         let Operation::Sum8(base) = op else {
             anyhow::bail!("invalid array-sum8 input")
         };
-        ensure!(base.is_multiple_of(8), "unaligned array-sum8 base");
-        Ok(Self(
-            db.values()
-                .slice::<8>(base)
-                .map_err(|e| anyhow::anyhow!("array at {base}: {e:?}"))?,
-        ))
+        ensure!(
+            base.is_multiple_of(8) && base <= N - 8,
+            "invalid array-sum8 base"
+        );
+        Ok(Self(base as u32))
     }
 }
 
-type ListStore<B> = nodes::ListStore<B>;
+struct ListOp(Option<u32>);
 
-struct ListOp<'a, B: Backend> {
-    arena: nodes::TArena<'a, B, N, 32, nodes::ListNode>,
-    key: Option<u32>,
-}
-
-impl<'a, B: Backend> ListOp<'a, B> {
-    fn new(db: &'a ListStore<B>, op: Operation) -> Result<Self> {
-        let key = match op {
-            Operation::Contains8(0, key @ 0..=8) => Some(key),
-            Operation::SwapFront(0) => None,
+impl ListOp {
+    fn new(op: Operation) -> Result<Self> {
+        match op {
+            Operation::Contains8(0, key @ 0..=8) => Ok(Self(Some(key))),
+            Operation::SwapFront(0) => Ok(Self(None)),
             _ => anyhow::bail!("invalid list8 input"),
-        };
-        Ok(Self {
-            arena: db.nodes(),
-            key,
-        })
+        }
     }
 }
 
-struct QueueOp<'a, B: Backend> {
-    queue: ring::TArray<'a, B, N, 256>,
-    head: ring::TVar<'a, B, N>,
-    tail: ring::TVar<'a, B, N>,
-    enqueue: Option<u32>,
-}
+struct QueueOp(Option<u32>);
 
-impl<'a, B: Backend> QueueOp<'a, B> {
-    fn new(db: &'a ring::RingStore<B>, op: Operation) -> Result<Self> {
-        let enqueue = match op {
-            Operation::Enqueue(0, HEAD, TAIL, id) => Some(id),
-            Operation::Dequeue(0, HEAD, TAIL) => None,
+impl QueueOp {
+    fn new(op: Operation) -> Result<Self> {
+        match op {
+            Operation::Enqueue(0, HEAD, TAIL, id) => Ok(Self(Some(id))),
+            Operation::Dequeue(0, HEAD, TAIL) => Ok(Self(None)),
             _ => anyhow::bail!("invalid ring input"),
-        };
-        Ok(Self {
-            queue: db.queue().array(),
-            head: db
-                .head()
-                .at(0)
-                .map_err(|e| anyhow::anyhow!("head: {e:?}"))?,
-            tail: db
-                .tail()
-                .at(0)
-                .map_err(|e| anyhow::anyhow!("tail: {e:?}"))?,
-            enqueue,
-        })
+        }
     }
 }
 
@@ -824,7 +801,7 @@ impl<'a, B: Backend> QueueOp<'a, B> {
 macro_rules! record {
     ($out:ident, $i:ident, $latency:ident, $cx:ident, $policy:ident, $bind:expr) => {{
         let start = $latency.then(Instant::now);
-        let report = $bind.expect("same store").run($cx, $policy);
+        let report = $bind.expect("validated input").run($cx, $policy);
         if let Some(t0) = start {
             let ns = nanos(t0.elapsed());
             $out.latency.as_mut().expect("latency buffer").ns[$i] = ns;
@@ -832,18 +809,22 @@ macro_rules! record {
         #[cfg(feature = "diagnostic")]
         $out.diagnostic.record($i);
         $out.successes[$i / 64] |= u64::from(report.result.is_ok()) << ($i % 64);
-        $out.reports[$i] = report;
+        $out.reports[$i] = Outcome {
+            result: report.result,
+            attempts: report.attempts,
+            conflicts: report.conflicts,
+        };
     }};
 }
 
 // Keep named monomorphized entries for release disassembly.
 #[inline(never)]
-fn execute<'a, B: Backend, const LATENCY: bool>(
-    db: &'a bank::Stm<B, N>,
+fn execute<B: Backend, const LATENCY: bool>(
+    db: &bank::Stm<B>,
     #[cfg(not(feature = "diagnostic"))] cx: &mut bank::Context<B, R, W>,
     #[cfg(feature = "diagnostic")] contexts: &mut [bank::Context<B, R, W>],
     policy: Policy,
-    requests: &mut std::vec::IntoIter<Prepared<'a, B>>,
+    requests: &mut std::vec::IntoIter<Prepared>,
     out: &mut Output,
 ) {
     for (i, request) in requests.enumerate() {
@@ -878,146 +859,109 @@ fn execute<'a, B: Backend, const LATENCY: bool>(
 }
 
 #[inline(never)]
-fn execute_bit_flip<'a, B: Backend, const LATENCY: bool>(
-    db: &'a bits::Stm<B, N>,
+fn execute_bit_flip<B: Backend, const LATENCY: bool>(
+    db: &bits::Stm<B>,
     #[cfg(not(feature = "diagnostic"))] cx: &mut bits::Context<B, EXTENDED_R, W>,
     #[cfg(feature = "diagnostic")] contexts: &mut [bits::Context<B, EXTENDED_R, W>],
     policy: Policy,
-    requests: &mut std::vec::IntoIter<Flip<'a, B>>,
+    requests: &mut std::vec::IntoIter<Flip>,
     out: &mut Output,
 ) {
     #[cfg(feature = "diagnostic")]
     let cx = &mut contexts[0];
-    for (i, Flip(word, bit)) in requests.enumerate() {
+    for (i, Flip(bit)) in requests.enumerate() {
         record!(
             out,
             i,
             LATENCY,
             cx,
             policy,
-            bits::bit_flip::bind(db, word, bit)
+            bits::bit_flip::bind(db, 0, bit)
         );
     }
 }
 
 #[inline(never)]
-fn execute_array_sum8<'a, B: Backend, const LATENCY: bool>(
-    db: &'a loops::Stm<B, N>,
+fn execute_array_sum8<B: Backend, const LATENCY: bool>(
+    db: &loops::Stm<B>,
     #[cfg(not(feature = "diagnostic"))] cx: &mut loops::Context<B, EXTENDED_R, W>,
     #[cfg(feature = "diagnostic")] contexts: &mut [loops::Context<B, EXTENDED_R, W>],
     policy: Policy,
-    requests: &mut std::vec::IntoIter<Sum8<'a, B>>,
+    requests: &mut std::vec::IntoIter<Sum8>,
     out: &mut Output,
 ) {
     #[cfg(feature = "diagnostic")]
     let cx = &mut contexts[0];
-    for (i, Sum8(array)) in requests.enumerate() {
-        record!(out, i, LATENCY, cx, policy, loops::sum8::bind(db, array));
+    for (i, Sum8(base)) in requests.enumerate() {
+        record!(out, i, LATENCY, cx, policy, loops::sum8::bind(db, base));
     }
 }
 
 #[inline(never)]
-fn execute_list8<'a, B: Backend, const LATENCY: bool>(
-    db: &'a ListStore<B>,
+fn execute_list8<B: Backend, const LATENCY: bool>(
+    db: &nodes::Stm<B>,
     #[cfg(not(feature = "diagnostic"))] cx: &mut nodes::Context<B, EXTENDED_R, W>,
     #[cfg(feature = "diagnostic")] contexts: &mut [nodes::Context<B, EXTENDED_R, W>],
     policy: Policy,
-    requests: &mut std::vec::IntoIter<ListOp<'a, B>>,
+    requests: &mut std::vec::IntoIter<ListOp>,
     out: &mut Output,
 ) {
-    for (i, ListOp { arena, key }) in requests.enumerate() {
+    for (i, ListOp(key)) in requests.enumerate() {
         match key {
             Some(key) => {
                 #[cfg(feature = "diagnostic")]
                 let cx = &mut contexts[0];
-                record!(
-                    out,
-                    i,
-                    LATENCY,
-                    cx,
-                    policy,
-                    nodes::contains8::bind(db, arena, key)
-                )
+                record!(out, i, LATENCY, cx, policy, nodes::contains8::bind(db, key))
             }
             None => {
                 #[cfg(feature = "diagnostic")]
                 let cx = &mut contexts[1];
-                record!(
-                    out,
-                    i,
-                    LATENCY,
-                    cx,
-                    policy,
-                    nodes::swap_front::bind(db, arena)
-                )
+                record!(out, i, LATENCY, cx, policy, nodes::swap_front::bind(db))
             }
         }
     }
 }
 
 #[inline(never)]
-fn execute_ring<'a, B: Backend, const LATENCY: bool>(
-    db: &'a ring::RingStore<B>,
+fn execute_ring<B: Backend, const LATENCY: bool>(
+    db: &ring::Stm<B>,
     #[cfg(not(feature = "diagnostic"))] cx: &mut ring::Context<B, EXTENDED_R, W>,
     #[cfg(feature = "diagnostic")] contexts: &mut [ring::Context<B, EXTENDED_R, W>],
     policy: Policy,
-    requests: &mut std::vec::IntoIter<QueueOp<'a, B>>,
+    requests: &mut std::vec::IntoIter<QueueOp>,
     out: &mut Output,
 ) {
-    for (
-        i,
-        QueueOp {
-            queue,
-            head,
-            tail,
-            enqueue,
-        },
-    ) in requests.enumerate()
-    {
+    for (i, QueueOp(enqueue)) in requests.enumerate() {
         match enqueue {
             Some(id) => {
                 #[cfg(feature = "diagnostic")]
                 let cx = &mut contexts[0];
-                record!(
-                    out,
-                    i,
-                    LATENCY,
-                    cx,
-                    policy,
-                    ring::enqueue::bind(db, queue, head, tail, id)
-                )
+                record!(out, i, LATENCY, cx, policy, ring::enqueue::bind(db, id))
             }
             None => {
                 #[cfg(feature = "diagnostic")]
                 let cx = &mut contexts[1];
-                record!(
-                    out,
-                    i,
-                    LATENCY,
-                    cx,
-                    policy,
-                    ring::dequeue::bind(db, queue, head, tail)
-                )
+                record!(out, i, LATENCY, cx, policy, ring::dequeue::bind(db))
             }
         }
     }
 }
 
-// Generated modules have distinct store, context and handle types. Share
+// Generated modules have distinct store and request types. Share
 // worker setup, gating and teardown without erasing the types in the loop.
 trait Benchmark: Sized + Sync + 'static {
     type Backend: Backend;
     type Context: Send;
-    type Request<'a>: Send;
+    type Request: Send;
     fn init(values: [u32; N]) -> Result<Self>;
     fn into_image(self) -> [u32; N];
     fn context() -> Self::Context;
-    fn prepare(&self, op: Operation) -> Result<Self::Request<'_>>;
-    fn execute<'a, const LATENCY: bool>(
-        &'a self,
+    fn prepare(op: Operation) -> Result<Self::Request>;
+    fn execute<const LATENCY: bool>(
+        &self,
         cx: &mut Self::Context,
         policy: Policy,
-        requests: &mut std::vec::IntoIter<Self::Request<'a>>,
+        requests: &mut std::vec::IntoIter<Self::Request>,
         out: &mut Output,
     );
     #[cfg(feature = "diagnostic")]
@@ -1027,19 +971,19 @@ trait Benchmark: Sized + Sync + 'static {
 macro_rules! benchmark {
     ($module:ident, $cap:ident, $prepared:ident, $execute:ident, [$($kind:ident),+]) => {
         benchmark!($module, $cap, $prepared, $execute, [$($kind),+],
-            $module::Stm<B, N>, $module::Layout::fixed::<u32, N>, std::convert::identity);
+            |values| Ok::<_, anyhow::Error>($module::Initial { values }), |state: $module::Values| state.values);
     };
-    ($module:ident, $cap:ident, $prepared:ident, $execute:ident, [$($kind:ident),+], $store:ty, $init:expr, $image:expr) => {
-        impl<B: Backend> Benchmark for $store {
+    ($module:ident, $cap:ident, $prepared:ident, $execute:ident, [$($kind:ident),+], $init:expr, $image:expr) => {
+        impl<B: Backend> Benchmark for $module::Stm<B> {
             type Backend = B;
-            type Request<'a> = $prepared<'a, B>;
+            type Request = $prepared;
             #[cfg(not(feature = "diagnostic"))]
             type Context = $module::Context<B, $cap, W>;
             #[cfg(feature = "diagnostic")]
             type Context = [$module::Context<B, $cap, W>; [$(Kind::$kind),+].len()];
 
             fn init(values: [u32; N]) -> Result<Self> {
-                $module::Stm::<B>::with_layout(($init)(values))
+                $module::Stm::<B>::with_initial(($init)(values)?)
                     .map_err(|e| anyhow::anyhow!("invalid {} initial image: {e:?}", stringify!($module)))
             }
             fn into_image(self) -> [u32; N] { ($image)(self.into_values()) }
@@ -1049,11 +993,11 @@ macro_rules! benchmark {
                 #[cfg(feature = "diagnostic")]
                 { std::array::from_fn(|_| $module::Context::new()) }
             }
-            fn prepare(&self, op: Operation) -> Result<Self::Request<'_>> {
-                $prepared::new(self, op)
+            fn prepare(op: Operation) -> Result<Self::Request> {
+                $prepared::new(op)
             }
-            fn execute<'a, const LATENCY: bool>(&'a self, cx: &mut Self::Context, policy: Policy,
-                requests: &mut std::vec::IntoIter<Self::Request<'a>>, out: &mut Output) {
+            fn execute<const LATENCY: bool>(&self, cx: &mut Self::Context, policy: Policy,
+                requests: &mut std::vec::IntoIter<Self::Request>, out: &mut Output) {
                 $execute::<B, LATENCY>(self, cx, policy, requests, out);
             }
             #[cfg(feature = "diagnostic")]
@@ -1077,7 +1021,6 @@ benchmark!(
     ListOp,
     execute_list8,
     [Contains8, SwapFront],
-    ListStore<B>,
     padded::list,
     padded::list_image
 );
@@ -1087,7 +1030,6 @@ benchmark!(
     QueueOp,
     execute_ring,
     [Enqueue, Dequeue],
-    ring::RingStore<B>,
     padded::ring,
     padded::ring_image
 );
@@ -1161,7 +1103,7 @@ fn run_workers<S: Benchmark, const LATENCY: bool>(
                 let mut output = Output::new::<LATENCY>(cpu, stream.requests.len())?;
                 let mut prepared = Vec::with_capacity(stream.requests.len());
                 for (i, &op) in stream.requests.iter().enumerate() {
-                    prepared.push(db.prepare(op).with_context(|| format!("request {i}"))?);
+                    prepared.push(S::prepare(op).with_context(|| format!("request {i}"))?);
                     output.operations[i] = op.kind();
                 }
                 let mut requests = prepared.into_iter();
@@ -1240,7 +1182,7 @@ fn run_workers<S: Benchmark, const LATENCY: bool>(
 #[test]
 #[cfg(target_os = "linux")]
 fn failed_preparations_cancel_ready_workers_and_report_all_causes() {
-    let db = bank::Stm::<GlobalLock, N>::init([0; N]).unwrap();
+    let db = bank::Stm::<GlobalLock>::init([0; N]).unwrap();
     let streams = [
         Stream {
             worker: 0,
@@ -1273,7 +1215,7 @@ fn failed_preparations_cancel_ready_workers_and_report_all_causes() {
         "{err}"
     );
     assert!(!err.contains("cancelled"));
-    assert_eq!(db.into_values(), [0; N]);
+    assert_eq!(db.into_image(), [0; N]);
 }
 
 #[test]
@@ -1284,8 +1226,8 @@ fn retry_reasons_preserve_the_saved_json_and_histogram() {
         .into_iter()
         .enumerate()
     {
-        output.reports[i] = Report {
-            result: Err(Error::RetryLimit { last }),
+        output.reports[i] = Outcome {
+            result: Err(Failure::RetryLimit { last }),
             attempts: 2,
             conflicts: 2,
         };
@@ -1310,16 +1252,17 @@ fn retry_reasons_preserve_the_saved_json_and_histogram() {
 
 #[test]
 fn pool_failures_are_distinct_terminal_reasons() {
+    use stm::Fault;
     let mut output = Output::new::<false>(0, 3).unwrap();
     for (index, error) in [
-        Error::InvalidRef,
-        Error::GenerationExhausted,
-        Error::InvalidRef,
+        Failure::Stm(Fault::InvalidRef),
+        Failure::Stm(Fault::GenerationExhausted),
+        Failure::Stm(Fault::InvalidRef),
     ]
     .into_iter()
     .enumerate()
     {
-        output.reports[index] = Report {
+        output.reports[index] = Outcome {
             result: Err(error),
             attempts: 1,
             conflicts: 0,
@@ -1344,11 +1287,11 @@ fn pool_failures_are_distinct_terminal_reasons() {
 fn benchmark_stores_preserve_the_measured_backend_layout() {
     fn check<B: Backend>() {
         let expected = TypeLayout::of::<B::Store<N>>();
-        assert_eq!(TypeLayout::of::<bank::Stm<B, N>>(), expected);
-        assert_eq!(TypeLayout::of::<bits::Stm<B, N>>(), expected);
-        assert_eq!(TypeLayout::of::<loops::Stm<B, N>>(), expected);
-        assert_eq!(TypeLayout::of::<ListStore<B>>(), expected);
-        assert_eq!(TypeLayout::of::<ring::RingStore<B>>(), expected);
+        assert_eq!(TypeLayout::of::<bank::Stm<B>>(), expected);
+        assert_eq!(TypeLayout::of::<bits::Stm<B>>(), expected);
+        assert_eq!(TypeLayout::of::<loops::Stm<B>>(), expected);
+        assert_eq!(TypeLayout::of::<nodes::Stm<B>>(), expected);
+        assert_eq!(TypeLayout::of::<ring::Stm<B>>(), expected);
     }
     check::<GlobalLock>();
     check::<Tl2>();

@@ -1,0 +1,456 @@
+//! Structured control flow for shared declarations. Arm, branch and inlined
+//! helper registers are lexical extensions of the enclosing register file.
+use super::*;
+use syn::bracketed;
+
+pub(super) struct Function {
+    params: Vec<(Ident, Ty)>,
+    result: Ty,
+    body: TokenStream,
+}
+
+impl Function {
+    pub(super) fn parse(input: ParseStream, defs: &Definitions) -> Result<Self> {
+        let args;
+        parenthesized!(args in input);
+        let mut params = vec![];
+        while !args.is_empty() {
+            let id = name(&args)?;
+            args.parse::<Token![:]>()?;
+            params.push((id, ty(&args, defs)?));
+            if !args.is_empty() {
+                args.parse::<Token![,]>()?;
+            }
+        }
+        input.parse::<Token![->]>()?;
+        let result = ty(input, defs)?;
+        let body;
+        braced!(body in input);
+        Ok(Self {
+            params,
+            result,
+            body: body.parse()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Block {
+    Function,
+    Arm,
+    Statements,
+}
+pub(super) enum Flow {
+    Exit,
+    Yield(Ty),
+    Continue,
+}
+impl Flow {
+    pub(super) fn yield_type(&self) -> Option<Ty> {
+        if let Self::Yield(t) = self {
+            Some(*t)
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) fn operator(input: ParseStream, min: u8, shared: bool) -> Result<Option<(Binary, u8)>> {
+    use Binary::*;
+    macro_rules! op {
+        ($token:tt,$name:ident,$prec:literal) => {
+            if input.peek(Token![$token]) {
+                if $prec < min {
+                    return Ok(None);
+                }
+                input.parse::<Token![$token]>()?;
+                return Ok(Some(($name, $prec)));
+            }
+        };
+    }
+    if shared {
+        op!(<<, Shl,5);
+        op!(>>, Shr,5);
+        op!(&,BitAnd,4);
+        op!(^,BitXor,3);
+        op!(|,BitOr,2);
+    }
+    op!(==,Eq,1);
+    op!(!=,Ne,1);
+    op!(<=,Le,1);
+    op!(>=,Ge,1);
+    op!(<,Lt,1);
+    op!(>,Gt,1);
+    op!(+,Add,6);
+    op!(-,Sub,6);
+    op!(*,Mul,7);
+    op!(/,Div,7);
+    op!(%,Rem,7);
+    Ok(None)
+}
+
+impl<'a> Builder<'a> {
+    pub(super) fn compile_function(
+        id: Ident,
+        f: &Function,
+        store: &'a Store,
+        fields: &'a HashMap<Ident, usize>,
+        helpers: &'a HashMap<Ident, Function>,
+    ) -> Result<Transaction> {
+        let mut builder = Self::new(store, fields, Some(helpers));
+        builder.output = f.result;
+        let mut args = vec![];
+        for (arg, t) in &f.params {
+            let r = builder.push(Step::Param(args.len()), *t, arg.span())?;
+            builder.bind(arg.clone(), r)?;
+            args.push(*t);
+        }
+        builder.components = 0;
+        builder.active.push(id.clone());
+        (|body: ParseStream| builder.shared_block(body, 0, Block::Function, None))
+            .parse2(f.body.clone())?;
+        builder.finish(id, args)
+    }
+
+    fn leave_scope(&mut self, scope: usize) {
+        for id in self.bindings.drain(scope..) {
+            self.locals.remove(&id);
+        }
+    }
+
+    pub(super) fn shared_block(
+        &mut self,
+        input: ParseStream,
+        depth: usize,
+        block: Block,
+        mut carry: Option<&Ident>,
+    ) -> Result<Flow> {
+        if depth >= MAX_EXPRESSION_DEPTH {
+            return Err(input.error("shared block nesting too deep"));
+        }
+        while !input.is_empty() {
+            let span = input.span();
+            if input.peek(Token![let]) {
+                input.parse::<Token![let]>()?;
+                let mutable = input.parse::<Option<Token![mut]>>()?.is_some();
+                let id = name(input)?;
+                input.parse::<Token![=]>()?;
+                let r = self.value_expr(input, 0, depth)?;
+                self.bind(id.clone(), r)?;
+                input.parse::<Token![;]>()?;
+                if mutable {
+                    self.unroll(input, depth, Some(&id))?;
+                }
+            } else if input.peek(Token![for]) {
+                self.unroll(input, depth, None)?;
+            } else if input.peek(Ident) && input.peek2(Token![=]) && !input.peek2(Token![==]) {
+                let id = name(input)?;
+                if carry.take() != Some(&id) {
+                    return Err(Error::new(id.span(), "only the loop carry can be assigned"));
+                }
+                input.parse::<Token![=]>()?;
+                let r = self.value_expr(input, 0, depth)?;
+                self.expect(r, self.types[self.locals[&id]], span)?;
+                self.locals.insert(id, r);
+                input.parse::<Token![;]>()?;
+                if !input.is_empty() {
+                    return Err(input.error("carry assignment must end the iteration"));
+                }
+            } else if input.peek(Token![if]) {
+                input.parse::<Token![if]>()?;
+                let condition = self.value_expr(input, 0, depth)?;
+                self.expect(condition, BOOL, span)?;
+                let branch;
+                braced!(branch in input);
+                let scope = self.bindings.len();
+                let base = self.types.len();
+                let outer = std::mem::take(&mut self.code);
+                self.shared_block(&branch, depth + 1, Block::Statements, None)?;
+                self.leave_scope(scope);
+                self.types.truncate(base);
+                self.constants.truncate(base);
+                let body = std::mem::replace(&mut self.code, outer);
+                self.push(Step::If { condition, body }, Ty::Unit, span)?;
+            } else {
+                let explicit = input.parse::<Option<Token![return]>>()?.is_some();
+                let before = self.code.len();
+                let r = self.expr(input, 0, depth)?;
+                let terminal = self.code.len() > before
+                    && matches!(
+                        self.code.last(),
+                        Some(Step::Abort(_) | Step::Retry | Step::Match { output: None, .. })
+                    );
+                if explicit {
+                    self.expect(r, self.output, span)?;
+                    input.parse::<Token![;]>()?;
+                } else if terminal {
+                    if matches!(self.code.last(), Some(Step::Match { .. })) {
+                        input.parse::<Option<Token![;]>>()?;
+                    } else {
+                        input.parse::<Token![;]>()?;
+                    }
+                } else if input.peek(Token![;]) {
+                    input.parse::<Token![;]>()?;
+                    continue;
+                } else if block == Block::Statements {
+                    return Err(input.error("expected a semicolon after statement"));
+                }
+                if !input.is_empty() {
+                    return Err(input.error("unreachable instruction"));
+                }
+                if !terminal {
+                    if !explicit && block == Block::Arm {
+                        let t = self.types[r];
+                        if t == Ty::Unit {
+                            return Err(Error::new(span, "expected a match result"));
+                        }
+                        self.push(Step::Yield(r), Ty::Unit, span)?;
+                        return Ok(Flow::Yield(t));
+                    }
+                    self.expect(r, self.output, span)?;
+                    self.push(Step::Return(r), Ty::Unit, span)?;
+                }
+                return Ok(Flow::Exit);
+            }
+        }
+        if carry.is_some() {
+            return Err(input.error("missing loop carry assignment"));
+        }
+        if block != Block::Statements {
+            return Err(input.error("missing transaction or arm result"));
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn unroll(&mut self, input: ParseStream, depth: usize, carry: Option<&Ident>) -> Result<()> {
+        if self.in_loop {
+            return Err(input.error("nested loops are not supported"));
+        }
+        input.parse::<Token![for]>()?;
+        let index = name(input)?;
+        input.parse::<Token![in]>()?;
+        if number(input)? != 0 {
+            return Err(input.error("loop must start at zero"));
+        }
+        input.parse::<Token![..]>()?;
+        let count = number(input)?;
+        if !(1..=32).contains(&count) {
+            return Err(input.error("expected loop bound in 1..=32"));
+        }
+        let body;
+        braced!(body in input);
+        let scope = self.bindings.len();
+        self.in_loop = true;
+        for i in 0..count {
+            let r = self.push(Step::Literal(Value::Constant(i)), WORD, index.span())?;
+            self.bind(index.clone(), r)?;
+            let pass = body.fork();
+            if matches!(
+                self.shared_block(&pass, depth + 1, Block::Statements, carry)?,
+                Flow::Exit
+            ) {
+                return Err(body.error("unconditional exit from loop body"));
+            }
+            self.leave_scope(scope);
+        }
+        body.parse::<TokenStream>()?;
+        self.in_loop = false;
+        Ok(())
+    }
+
+    pub(super) fn inline(
+        &mut self,
+        id: Ident,
+        f: &Function,
+        input: ParseStream,
+        depth: usize,
+    ) -> Result<usize> {
+        if self.active.contains(&id) {
+            return Err(Error::new(id.span(), "recursive helper"));
+        }
+        let args;
+        parenthesized!(args in input);
+        let mut bindings = vec![];
+        for (i, (param, ty)) in f.params.iter().enumerate() {
+            if i > 0 {
+                args.parse::<Token![,]>()?;
+            }
+            let r = self.value_expr(&args, 0, depth)?;
+            self.expect(r, *ty, id.span())?;
+            bindings.push((param.clone(), r));
+        }
+        if !args.is_empty() {
+            return Err(args.error("unexpected helper argument"));
+        }
+        self.active.push(id.clone());
+        let outer = std::mem::take(&mut self.code);
+        let params = std::mem::take(&mut self.locals);
+        let scope = self.bindings.len();
+        let base = self.types.len();
+        let output = std::mem::replace(&mut self.output, f.result);
+        for (param, r) in bindings {
+            self.bind(param, r)?;
+        }
+        (|body: ParseStream| self.shared_block(body, depth, Block::Function, None))
+            .parse2(f.body.clone())?;
+        self.output = output;
+        let body = std::mem::replace(&mut self.code, outer);
+        let result = ConstantValue::returned(&body, &self.constants);
+        self.types.truncate(base);
+        self.constants.truncate(base);
+        self.bindings.truncate(scope);
+        self.locals = params;
+        self.active.pop();
+        let register = self.push(
+            Step::Inline {
+                body,
+                output: f.result,
+            },
+            f.result,
+            id.span(),
+        )?;
+        self.constants[register] = result;
+        Ok(register)
+    }
+
+    pub(super) fn access(&mut self, id: Ident, input: ParseStream, depth: usize) -> Result<usize> {
+        let args;
+        parenthesized!(args in input);
+        let field = self.field(&args)?;
+        let Kind::Value(t, count) = self.store.fields()[field].kind else {
+            return Err(Error::new(id.span(), "expected a shared value or array"));
+        };
+        let mut operands = vec![];
+        if let Some(len) = count {
+            let index;
+            let brackets = bracketed!(index in args);
+            let r = self.value_expr(&index, 0, depth)?;
+            self.expect(r, WORD, brackets.span.open())?;
+            if !index.is_empty() {
+                return Err(index.error("expected one index"));
+            }
+            if self
+                .constants
+                .get(r)
+                .and_then(ConstantValue::integer)
+                .is_some_and(|n| n >= i128::from(len))
+            {
+                return Err(Error::new(
+                    brackets.span.open(),
+                    "constant shared index out of bounds",
+                ));
+            }
+            operands.push(self.push(
+                Step::Index { field, index: r },
+                WORD,
+                brackets.span.open(),
+            )?);
+        }
+        let projection = if args.peek(Token![.]) {
+            args.parse::<Token![.]>()?;
+            let member = name(&args)?;
+            let Ty::Value(Type::Struct(i)) = t else {
+                return Err(Error::new(member.span(), "expected a shared struct"));
+            };
+            Some(
+                self.store
+                    .definitions()
+                    .structure(i)
+                    .unwrap()
+                    .fields
+                    .iter()
+                    .position(|(n, _)| member == n)
+                    .ok_or_else(|| Error::new(member.span(), "unknown shared field"))?,
+            )
+        } else {
+            None
+        };
+        let method = if id == "write" {
+            args.parse::<Token![,]>()?;
+            operands.push(self.value_expr(&args, 0, depth)?);
+            projection.map_or(Method::Write, Method::WriteField)
+        } else {
+            projection.map_or(Method::Read, Method::ReadField)
+        };
+        if !args.is_empty() {
+            return Err(args.error("unexpected shared access operand"));
+        }
+        self.operation(
+            Operation {
+                field,
+                method,
+                limit: None,
+            },
+            operands,
+            id.span(),
+        )
+    }
+
+    pub(super) fn cast(&mut self, input: ParseStream, depth: usize) -> Result<usize> {
+        input.parse::<Token![::]>()?;
+        input.parse::<Token![<]>()?;
+        let t = ty(input, self.store.definitions())?;
+        input.parse::<Token![>]>()?;
+        let args;
+        parenthesized!(args in input);
+        let r = self.value_expr(&args, 0, depth)?;
+        if !args.is_empty()
+            || ![t, self.types[r]]
+                .iter()
+                .all(|ty| matches!(ty,Ty::Value(n) if n.is_integer()))
+        {
+            return Err(args.error("cast requires integer types"));
+        }
+        self.push(Step::Cast(r, t), t, input.span())
+    }
+
+    pub(super) fn construct(
+        &mut self,
+        i: usize,
+        input: ParseStream,
+        depth: usize,
+    ) -> Result<usize> {
+        let span = input.span();
+        let (ty, tag, def) = match &self.store.definitions()[i] {
+            TypeDef::Struct(def) => (Ty::Value(Type::Struct(i)), 0, def),
+            TypeDef::Enum(def) => {
+                let tag = enums::variant(def, input)?;
+                (Ty::Value(Type::Enum(i)), tag, &def.variants[tag])
+            }
+        };
+        let mut fields = vec![None; def.fields.len()];
+        if !fields.is_empty() {
+            let body;
+            braced!(body in input);
+            while !body.is_empty() {
+                let field = name(&body)?;
+                let j = def
+                    .fields
+                    .iter()
+                    .position(|(n, _)| field == n)
+                    .ok_or_else(|| Error::new(field.span(), "unknown constructor field"))?;
+                let r = if body.peek(Token![:]) {
+                    body.parse::<Token![:]>()?;
+                    self.value_expr(&body, 0, depth)?
+                } else {
+                    *self
+                        .locals
+                        .get(&field)
+                        .ok_or_else(|| Error::new(field.span(), "expected a bound field value"))?
+                };
+                self.expect(r, Ty::Value(def.fields[j].1), field.span())?;
+                if fields[j].replace(r).is_some() {
+                    return Err(Error::new(field.span(), "duplicate constructor field"));
+                }
+                if !body.is_empty() {
+                    body.parse::<Token![,]>()?;
+                }
+            }
+        }
+        let fields = fields
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Error::new(span, "missing constructor field"))?;
+        self.push(Step::Construct { ty, tag, fields }, ty, span)
+    }
+}

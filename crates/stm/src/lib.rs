@@ -11,9 +11,9 @@ pub mod segmented;
 #[doc(hidden)]
 pub use pool::PoolKind;
 pub use pool::{Bitmap, FreeList, HierarchicalBitmap, PoolPolicy, WorkerFreeList};
-pub use segmented::{
-    Indexed, PoolOwner, SegmentedError, SegmentedPolicy, SegmentedPool, SegmentedReport,
-};
+#[cfg(feature = "explicit-layout")]
+pub use segmented::SegmentedPool;
+pub use segmented::{Indexed, PoolOwner, SegmentedError, SegmentedPolicy, SegmentedReport};
 
 pub use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Rebase, RebaseError};
 
@@ -30,10 +30,54 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 
 /// Compile a module of bounded transactions and its typed store API.
 ///
-/// A `pub mod` contains one or more `pub transaction` definitions taking
-/// `Var<T>`, `Array<L, T>`, `Arena<L, T>`, `Pool<L, T>` and
-/// `SegmentedPool<S, L, T>` handles. Every element type is required. Inputs and
-/// results can be `u32`, `i32`, `u64`, `i64`, `bool` or module-local structs such as
+/// Declare one `pub shared` block per module. Shared names refer to the
+/// instance passed to `bind`. Each retry starts with fresh locals and the
+/// original arguments. Use `read(x)`, `write(a[i], value)` or a named struct
+/// field such as `read(rows[i].amount)`. Dynamic indices are checked before
+/// touching an element. A failure discards the pending writes.
+///
+/// ```
+/// use stm::{Backend, Policy, containers::Failure, stm_module};
+///
+/// stm_module! {
+///     pub mod counter {
+///         pub shared { count: u32 = 41 }
+///         pub transaction increment() -> u32 {
+///             let next = read(count) + 1;
+///             write(count, next);
+///             next
+///         }
+///     }
+/// }
+///
+/// fn example<B: Backend>() -> Result<(), Failure> {
+///     let db = counter::Stm::<B>::new()?;
+///     let mut cx = counter::Context::<B>::new();
+///     let call = counter::increment::bind(&db)?;
+///     let report = call.run(&mut cx, Policy::max_attempts(3).unwrap());
+///     assert_eq!(report.result?, 42);
+///     assert_eq!(db.into_values().count, 42);
+///     Ok(())
+/// }
+/// ```
+///
+/// Use `Stm::with_initial(Initial { ... })` to supply values once at runtime.
+/// Only fully initialized declarations generate `new` and `Initial::default`.
+/// Containers start empty. `Queue<T, N>`, `Deque<T, N>`, `List<T, N>`,
+/// `Map<K, V, N>` and `Set<K, N>` hold at most N entries each. Adding
+/// `#[growable(initial = I)]` selects segmented storage and requires a host
+/// factory and a byte budget. Only the host can publish more segments.
+/// `into_values` consumes the store and provides ordered container iterators.
+///
+/// `Context<B>` reserves the maximum read and write bounds of the module.
+/// Each transaction exposes `READ_BOUND`, `WRITE_BOUND`, `TEMP_WORDS`,
+/// `PROGRAM_HASH` and the per-attempt instruction budget `K`. The result is
+/// a [container report](containers::Report). Execution retries conflicts
+/// only. Other STM faults are retained in [`containers::Failure::Stm`].
+///
+/// # Values and control flow
+///
+/// Inputs and results can be `u32`, `i32`, `u64`, `i64`, `bool` or module-local structs such as
 /// `pub struct Update { next: u32, enabled: bool }`. The macro generates a
 /// public Copy type for these value records. Construct it by naming every
 /// field exactly once. Expressions run in source order. Access a field with
@@ -50,9 +94,9 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// The DSL supports immutable
 /// `let` bindings, `if` without `else`, `return` or a final expression, checked
 /// `+`, `-`, `*`, `/`, `%`, shifts, bitwise `&`, `^`, `|`, unary `!` (also on
-/// booleans), comparisons `<` and `==`, and the built-ins `same_slot`, `read`,
-/// `write`, `abort(code)`, `check(condition)` and `retry()`. A false check or
-/// `retry()` returns [`Error::WouldBlock`]. Arbitrary Rust calls, macros,
+/// booleans), comparisons, and the built-ins `read`, `write`, `abort(code)`,
+/// `check(condition)` and `retry()`. A false check or `retry()` raises
+/// [`Fault::WouldBlock`]. Arbitrary Rust calls, macros,
 /// external state and unbounded loops are forbidden.
 ///
 /// Unsuffixed integer literals are `u32`. Use suffixes for other widths and
@@ -62,9 +106,14 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// discard displaced bits. Signed right shifts extend the sign bit.
 /// Out-of-range conversions, arithmetic overflow, division or remainder by
 /// zero, signed minimum divided by or reduced modulo -1, and shifts by the
-/// operand width or more return [`Error::Arithmetic`]. Only executed
+/// operand width or more raise [`Fault::Arithmetic`]. Only executed
 /// operations can fail.
 ///
+/// # Explicit layouts
+///
+/// With the additional `explicit-layout` feature a separate module may use
+/// `pub layout` or `pub store` and the handle-based DSL. The remaining notes
+/// apply to these low-level declarations. Every handle needs an element type.
 /// Construct a store via `Stm::<B>::with_layout`. For a single region of
 /// `u32` values use `Layout::fixed([1, 2])` and `db.values()`. For named
 /// regions declare e.g. `pub layout Accounts { rows: Fixed<2, Account> }`
@@ -150,7 +199,7 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// set. Enable every policy you use explicitly and prefer `Bounds::<M>`
 /// even when building with only one policy.
 ///
-/// For a [`SegmentedPool`] declare `nodes: SegmentedPool<S, L, Node, FreeList>`
+/// For a `SegmentedPool` declare `nodes: SegmentedPool<S, L, Node, FreeList>`
 /// in a layout and `SegmentedPool<S, L, Node>` in the transaction.
 /// Pass `stm_host::segmented(layout)` to `with_layout`. Bind `db.nodes()`
 /// or `db.pool_for_worker(worker_id)` before calling `run`. Only
@@ -183,30 +232,6 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// `K` bounds instructions per attempt. `READ_BOUND` and `WRITE_BOUND` bound
 /// distinct shared cells read and written. `PROGRAM_HASH` identifies the
 /// normalized program for comparison with host-side builds.
-///
-/// ```
-/// use stm::{Backend, Error, Policy, stm_module};
-///
-/// stm_module! {
-///     pub mod counter {
-///         pub transaction increment(cell: Var<u32>) -> u32 {
-///             let next = read(cell) + 1;
-///             write(cell, next);
-///             next
-///         }
-///     }
-/// }
-///
-/// fn example<B: Backend>() -> Result<(), Error> {
-///     let db = counter::Stm::<B>::with_layout(counter::Layout::fixed([41]))?;
-///     let mut cx = counter::Context::<B, 1, 1>::new();
-///     let call = counter::increment::bind(&db, db.values().at(0)?)?;
-///     let report = call.run(&mut cx, Policy::max_attempts(3)?);
-///     assert_eq!(report.result?, 42);
-///     assert_eq!(db.into_values(), [42]);
-///     Ok(())
-/// }
-/// ```
 #[cfg(feature = "macros")]
 #[macro_export]
 macro_rules! stm_module {

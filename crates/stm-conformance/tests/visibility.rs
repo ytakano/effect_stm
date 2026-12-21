@@ -61,8 +61,23 @@ impl Package {
     }
 
     fn new() -> Self {
+        Self::features(&["macros", "explicit-layout"])
+    }
+
+    fn features(features: &[&str]) -> Self {
         let stamp = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let package = Self::claim(Path::new(env!("CARGO_TARGET_TMPDIR")), stamp).unwrap();
+        package.configure(features);
+        fs::create_dir_all(package.0.join("src/bin")).unwrap();
+        fs::write(
+            package.0.join("src/counter.rs"),
+            include_str!("counter/mod.rs"),
+        )
+        .unwrap();
+        package
+    }
+
+    fn configure(&self, features: &[&str]) {
         let stm = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stm");
         let manifest = format!(
             r#"[workspace]
@@ -71,17 +86,10 @@ name = "stm-visibility"
 version = "0.0.0"
 edition = "2024"
 [dependencies]
-renamed = {{ package = "stm", path = {stm:?}, features = ["macros"] }}
+renamed = {{ package = "stm", path = {stm:?}, features = {features:?} }}
 "#
         );
-        fs::write(package.0.join("Cargo.toml"), manifest).unwrap();
-        fs::create_dir_all(package.0.join("src/bin")).unwrap();
-        fs::write(
-            package.0.join("src/counter.rs"),
-            include_str!("counter/mod.rs"),
-        )
-        .unwrap();
-        package
+        fs::write(self.0.join("Cargo.toml"), manifest).unwrap();
     }
 
     fn with_host() -> Self {
@@ -772,8 +780,7 @@ fn main() {}"#;
             "HierarchicalBitmap",
         ),
     ] {
-        let features = format!(r#"["macros","{feature}"]"#);
-        fs::write(&path, manifest.replace(r#"["macros"]"#, &features)).unwrap();
+        package.configure(&["macros", "explicit-layout", feature]);
         package.check_source("selected", &source.replace("POLICY", selected), None);
         package.check_source(
             "disabled",
@@ -832,12 +839,10 @@ fn main() {}"#;
 
 #[test]
 fn worker_only_build_runs_an_explicit_non_power_of_two_split() {
-    let package = Package::new();
+    let package = Package::features(&["macros", "explicit-layout", "worker-free-list"]);
     let path = package.0.join("Cargo.toml");
     let spi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stm-spi");
-    let mut manifest = fs::read_to_string(&path)
-        .unwrap()
-        .replace(r#"["macros"]"#, r#"["macros","worker-free-list"]"#);
+    let mut manifest = fs::read_to_string(&path).unwrap();
     manifest.push_str(&format!("stm-spi = {{ path = {spi:?} }}\n"));
     fs::write(&path, manifest).unwrap();
 
@@ -1335,5 +1340,114 @@ fn a_64_bit_integer_uses_one_value_slot_and_one_register_per_cast() {
             assert_eq!(p.longest_path(), p.expanded_len());
         }
         package.check_source(case, &(source + "\nfn main() {}"), expected);
+    }
+}
+
+#[test]
+fn a_downstream_crate_must_opt_into_physical_declarations() {
+    const SHARED: &str = r#"
+        ::renamed::stm_module! {
+            pub mod bank {
+                pub shared { accounts:[u32;2]=[10,20] }
+                pub transaction deposit(i:u32)->u32 {
+                    write(accounts[i],read(accounts[i])+1);
+                    read(accounts[i])
+                }
+            }
+        }
+        fn example<B: ::renamed::Backend>() {
+            let db=bank::Stm::<B>::new().unwrap();
+            let mut cx=bank::Context::<B>::new();
+            let call=bank::deposit::bind(&db,0).unwrap();
+            let _report=call.run(&mut cx,::renamed::Policy::max_attempts(1).unwrap());
+            let _values=db.into_values().accounts;
+        }
+    "#;
+    let both = Package::new();
+    let old = [
+        "pub layout Typed { rows: Fixed<2,u32> } pub transaction get(i:u32)->u32 { i }",
+        "pub store { value:Var<u32> } pub transaction get()->u32 { read(value) }",
+        "pub transaction get(x:Var<u32>)->u32 { read(x) }",
+    ];
+    for features in [&["macros"][..], &["macros", "free-list", "indexed"][..]] {
+        let standard = Package::features(features);
+        standard.check_source(
+            "default_api",
+            &format!("#![no_implicit_prelude] {SHARED} fn main(){{}}"),
+            None,
+        );
+        standard.check_source(
+            "unconditional_exit",
+            r#"
+            #![deny(warnings)]
+            ::renamed::stm_module! {
+                pub mod guard {
+                    pub shared { flag:u32=0 }
+                    fn fail()->u32 { abort(4); }
+                    fn wait()->u32 { retry(); }
+                    pub transaction update()->u32 { write(flag,fail()); read(flag) }
+                    pub transaction poll()->u32 { wait() }
+                }
+            }
+            fn main() {}
+        "#,
+            None,
+        );
+        for (i, decl) in old.iter().enumerate() {
+            let source = format!("::renamed::stm_module!{{pub mod low {{ {decl} }} }}");
+            standard.check_source(
+                &format!("old{i}"),
+                &format!("{source} fn main(){{}}"),
+                Some(("pub shared", "explicit-layout")),
+            );
+            both.check_source(
+                &format!("both{i}"),
+                &format!("{source} {SHARED} fn main(){{}}"),
+                None,
+            );
+        }
+        for (i, (extra, code, item)) in [
+            ("let _=bank::Layout::fixed([1,2]);", "E0433", "Layout"),
+            (
+                "let _=bank::Stm::<B>::with_layout(());",
+                "E0599",
+                "with_layout",
+            ),
+            ("let _=db.accounts();", "E0599", "accounts"),
+            ("let _=&db.0;", "E0616", "private"),
+            ("let _=db.begin();", "E0599", "begin"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let probe = SHARED.replace("let mut cx=", &format!("{extra} let mut cx="));
+            standard.check_source(
+                &format!("raw{i}"),
+                &format!("{probe} fn main(){{}}"),
+                Some((code, item)),
+            );
+        }
+        standard.check_source(
+            "no_pool_alias",
+            "use renamed::SegmentedPool; fn main() {}",
+            Some(("E0432", "SegmentedPool")),
+        );
+        let required = SHARED.replace("=[10,20]", "");
+        standard.check_source(
+            "incomplete",
+            &format!("{required} fn main(){{}}"),
+            Some(("E0599", "new")),
+        );
+        standard.check_source(
+            "missing_default",
+            &format!(
+                "{} fn main(){{}}",
+                required.replace(
+                    "bank::Stm::<B>::new()",
+                    "bank::Stm::<B>::with_initial(bank::Initial::default())"
+                )
+            ),
+            Some(("E0599", "default")),
+        );
     }
 }

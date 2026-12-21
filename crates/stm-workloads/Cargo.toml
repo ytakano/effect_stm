@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+explicit-layout = ["stm/explicit-layout"]
 free-list = ["stm/free-list"]
 indexed = ["stm/indexed"]
 bitmap = ["stm/bitmap"]

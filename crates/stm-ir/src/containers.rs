@@ -2,6 +2,10 @@
 //! A field is identified by its declaration index. No instruction accepts a
 //! raw offset or a runtime field handle.
 use crate::{Definitions, MAX_CELLS, Type, Value};
+mod shared;
+mod verify;
+pub use shared::{Shared, SharedLayout};
+pub use verify::ConstantValue;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ty {
@@ -44,6 +48,8 @@ impl Ty {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Var,
+    /// Scalar or fixed array. Even length-one arrays require an index.
+    Value(Ty, Option<u32>),
     RingQueue(Ty, u32),
     RingDeque(Ty, u32),
     VecDeque(Ty, u32),
@@ -51,27 +57,46 @@ pub enum Kind {
     Tree(Ty, Option<Ty>, u32, u32),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Field {
     pub kind: Kind,
     pub base: u32,
     pub header: u32,
     pub node: u32,
+    /// Original declaration, before selecting physical storage.
+    pub shared: Option<Shared>,
+}
+
+// Keep the v1 fingerprint of explicit layouts stable.
+impl std::fmt::Debug for Field {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut field = f.debug_struct("Field");
+        field
+            .field("kind", &self.kind)
+            .field("base", &self.base)
+            .field("header", &self.header)
+            .field("node", &self.node);
+        if let Some(shared) = self.shared {
+            field.field("shared", &shared);
+        }
+        field.finish()
+    }
 }
 
 #[derive(Debug)]
 pub struct Store {
     definitions: Definitions,
     fields: Vec<Field>,
-    prefix: u32,
-    capacity: u32,
-    payload: u32,
+    layout: (u32, u32, u32),
+    shared_layout: Option<SharedLayout>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Read,
     Write,
+    ReadField(usize),
+    WriteField(usize),
     Len,
     PushFront,
     PushBack,
@@ -126,54 +151,30 @@ impl Bounds {
 
 impl Store {
     pub fn new(definitions: Definitions, kinds: &[Kind], capacity: u32) -> Option<Self> {
-        if kinds.is_empty()
-            || kinds.len() > MAX_CELLS
-            || definitions
-                .iter()
-                .enumerate()
-                .any(|(i, d)| definitions.type_id(d.name()) != Some(i))
-        {
+        if kinds.is_empty() || kinds.len() > MAX_CELLS || !definitions.is_valid() {
             return None;
         }
-        let width = |t: Ty| t.words(&definitions).filter(|n| (1..=64).contains(n));
         let mut fields = Vec::with_capacity(kinds.len());
         let (mut prefix, mut payload) = (0u32, 1);
         for &kind in kinds {
-            use Kind::*;
-            let (header, node) = match kind {
-                Var => (1, 0),
-                RingQueue(t, c) | RingDeque(t, c) if c > 0 => {
-                    (2u32.checked_add(c.checked_mul(width(t)?)?)?, 0)
-                }
-                VecDeque(t, b) if b > 0 => (3, 4u32.checked_add(b.checked_mul(width(t)?)?)?),
-                List(t) => (3, 2 + width(t)?),
-                Tree(k, v, f @ (4 | 8 | 16), 1..=32) => {
-                    let value = if let Some(t) = v { width(t)? } else { 1 };
-                    (3, 2 + f * (width(k)? + value))
-                }
-                _ => return None,
-            };
-            if node != 0 && capacity == 0 {
+            if matches!(kind, Kind::Value(..)) {
                 return None;
             }
-            fields.push(Field {
-                kind,
-                base: prefix,
-                header,
-                node,
-            });
-            prefix = prefix.checked_add(header)?;
-            payload = payload.max(node);
+            let field = Field::new(&definitions, kind, prefix, None)?;
+            if field.node != 0 && capacity == 0 {
+                return None;
+            }
+            prefix = prefix.checked_add(field.header)?;
+            payload = payload.max(field.node);
+            fields.push(field);
         }
-        prefix
-            .checked_add(crate::SEGMENTED_HEADER_WORDS)?
-            .checked_add(capacity.checked_mul(payload.checked_add(3)?)?)?;
+        let layout = (prefix, capacity, payload);
+        shared::pool_words(layout)?;
         Some(Self {
             definitions,
             fields,
-            prefix,
-            payload,
-            capacity,
+            layout,
+            shared_layout: None,
         })
     }
 
@@ -184,7 +185,20 @@ impl Store {
         &self.definitions
     }
     pub fn layout(&self) -> (u32, u32, u32) {
-        (self.prefix, self.capacity, self.payload)
+        self.layout
+    }
+
+    /// Lists in the same pool can change node ownership without consuming
+    /// a generation or writing the free list. Other moves transfer a value.
+    pub fn relinks(&self, src: usize, dst: usize) -> bool {
+        let (Some(a), Some(b)) = (self.fields.get(src), self.fields.get(dst)) else {
+            return false;
+        };
+        src != dst
+            && matches!(a.kind, Kind::List(_))
+            && a.kind == b.kind
+            && a.shared.is_some_and(|s| s.initial.is_some())
+                == b.shared.is_some_and(|s| s.initial.is_some())
     }
 
     /// Check the complete signature before computing any resource bound.
@@ -193,6 +207,70 @@ impl Store {
         use Method::*;
         use Ty::Unit;
         let field = *self.fields.get(op.field)?;
+        if let Value(ty, count) = field.kind {
+            let args = if count.is_some() {
+                args.strip_prefix(&[WORD])?
+            } else {
+                args
+            };
+            let ty = match op.method {
+                Read | Write => ty,
+                ReadField(i) | WriteField(i) => {
+                    let Ty::Value(Type::Struct(id)) = ty else {
+                        return None;
+                    };
+                    Ty::Value(self.definitions.structure(id)?.fields.get(i)?.1)
+                }
+                _ => return None,
+            };
+            let n = ty.words(&self.definitions)?;
+            if op.limit.is_some() {
+                return None;
+            }
+            let (output, reads, writes) = match (op.method, args) {
+                (Read | ReadField(_), []) => (ty, n, 0),
+                (Write | WriteField(_), [value]) if *value == ty => (Unit, 0, n),
+                _ => return None,
+            };
+            return Some((
+                output,
+                Bounds {
+                    reads,
+                    writes,
+                    ticks: n + 1,
+                    // The direct u32 path bypasses the codec buffer.
+                    temp_words: if ty == WORD { 1 } else { 64 + n },
+                },
+            ));
+        }
+        if let Some(decl) = field.shared {
+            if matches!(decl.kind, RingQueue(..))
+                && matches!(op.method, PushFront | PopBack | PeekBack)
+            {
+                return None;
+            }
+            if let MoveTo(dst) = op.method
+                && !self.relinks(op.field, dst)
+            {
+                if dst == op.field {
+                    return None;
+                }
+                // Moves transfer values, never references, between pools.
+                let method = if matches!(field.kind, List(_)) {
+                    Remove
+                } else {
+                    PopFront
+                };
+                let (element, mut bounds) = self.verify(Operation { method, ..op }, args)?;
+                let push = Operation {
+                    field: dst,
+                    method: PushBack,
+                    limit: None,
+                };
+                bounds.append(self.verify(push, &[element])?.1)?;
+                return Some((Unit, bounds));
+            }
+        }
         let mut scan = false;
         let result = match (field.kind, op.method, args) {
             (Var, Read, []) => WORD,
@@ -248,6 +326,8 @@ impl Store {
         if scan != op.limit.is_some() {
             return None;
         }
+        // The per-field limit is checked during the operation itself.
+        // In particular, replacing a full tree entry descends only once.
         Some((result, self.cost(field, op)?))
     }
 
@@ -255,15 +335,23 @@ impl Store {
         use Kind::*;
         use Method::*;
         let width = |ty: Ty| ty.words(&self.definitions).map(u64::from);
-        let limit = u64::from(op.limit.unwrap_or(0));
+        // A longer user limit still affects Limit vs Missing, but a valid
+        // collection cannot cause a walk past its own logical capacity.
+        let limit = op.limit.unwrap_or(0);
+        let limit = u64::from(field.shared.map_or(limit, |decl| limit.min(decl.capacity)));
         let modifies = matches!(
             op.method,
             Write | PushFront | PushBack | PopFront | PopBack | Insert | Remove | MoveTo(_)
         );
-        let payload = u64::from(self.payload);
+        let pool = match (self.shared_layout, field.shared) {
+            (Some(layout), Some(Shared { initial: None, .. })) => layout.fixed,
+            _ => self.layout,
+        };
+        let payload = u64::from(pool.2);
         // Count even repeated word accesses. A read or write consumes one
         // tick. Additional ticks cover control flow and bounded scans.
         let (reads, writes, steps, temp) = match (field.kind, op.method) {
+            (Value(..), _) => return None,
             (Var, Read) => (1, 0, 0, 1),
             (Var, _) => (0, 1, 0, 1),
             (_, Len) => (3, 0, 0, 3),
@@ -271,6 +359,12 @@ impl Store {
                 let n = width(t)?;
                 let ends = if matches!(method, MoveTo(_)) { 2 } else { 1 };
                 (ends * (2 + n), ends * (2 + n), 3 * ends, 4 * n + 128)
+            }
+            (List(_), MoveTo(dst)) if field.shared.is_some() && self.relinks(op.field, dst) => {
+                // One resolve and one link per visited node. Detach writes
+                // two links, reassign one owner, attach four links, and
+                // updating the two lengths brings the total to nine.
+                (40 + 4 * limit, 9, limit + 32, 128)
             }
             (List(t) | VecDeque(t, _), _) => {
                 let n = width(t)?;
@@ -315,6 +409,11 @@ pub enum Binary {
     Mul,
     Div,
     Rem,
+    Shl,
+    Shr,
+    BitAnd,
+    BitOr,
+    BitXor,
     Lt,
     Eq,
     Ne,
@@ -330,6 +429,26 @@ pub enum Step {
     Call(Operation, Vec<usize>),
     Binary(Binary, usize, usize),
     Not(usize),
+    Neg(usize),
+    Cast(usize, Ty),
+    /// Resolve the index before evaluating any write operand.
+    Index {
+        field: usize,
+        index: usize,
+    },
+    Construct {
+        ty: Ty,
+        tag: usize,
+        fields: Vec<usize>,
+    },
+    If {
+        condition: usize,
+        body: Vec<Step>,
+    },
+    Inline {
+        body: Vec<Step>,
+        output: Ty,
+    },
     Project(usize, String),
     /// Arms are indexed by tag. Each arm extends the preceding registers
     /// with the selected payload in declaration order, then its own steps.

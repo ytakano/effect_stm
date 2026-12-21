@@ -1,12 +1,16 @@
 # 型付き Layout の使い方
 
+通常の値・配列・コンテナは [`pub shared` の利用ガイド](shared.md)を参照。
+このページは、領域ハンドル、ノードの参照や空き管理方式を明示する `explicit-layout` 用のガイドである。
+
 取引を定義する `stm_module!` と同じモジュールの `Stm::<B>::with_layout` に初期値を渡す。
 `B` はバックエンドの型である。ストアから借りたハンドルを `bind` に渡し、ワーカーごとの
 `Context` と試行上限を指定して `run` を呼ぶ。ハンドルに使う添字は各領域で0から始まる。
 
-各例は独立に実行できる。`stm` の `macros`、`stm-backends` の `tl2-bounded` を使う。
-既存の取引には `stm-workloads`、Pool の例には同クレートの `free-list`、
-区画版にはさらに `stm-host` が必要になる。
+各例は独立に実行できる。`stm` の `features = ["macros", "explicit-layout"]` と
+`stm-backends` の `tl2-bounded` を有効にする。既存の取引を使う例では
+`stm-workloads` の `explicit-layout` も有効にし、`stm_workloads::explicit` から読み込む。
+Pool の例には同クレートの `free-list`、区画版にはさらに `stm-host` が必要になる。
 
 ## 送金
 
@@ -15,7 +19,7 @@
 ```rust
 use stm::Policy;
 use stm_backends::Tl2;
-use stm_workloads::bank;
+use stm_workloads::explicit::bank;
 
 fn main() -> Result<(), stm::Error> {
     let db = bank::Stm::<Tl2>::with_layout(bank::Layout::fixed::<u32, 2>([1000, 500]))?;
@@ -91,7 +95,7 @@ fn main() -> Result<(), Error> {
 ```rust
 use stm::Policy;
 use stm_backends::Tl2;
-use stm_workloads::nodes::{self, ArenaInit, List, ListNodeInit};
+use stm_workloads::explicit::nodes::{self, ArenaInit, List, ListNodeInit};
 
 fn main() -> Result<(), stm::Error> {
     let mut items = [ListNodeInit { value: 0, next: None }; 32];
@@ -117,7 +121,7 @@ fn main() -> Result<(), stm::Error> {
 ```rust
 use stm::{Error, Policy};
 use stm_backends::Tl2;
-use stm_workloads::pools;
+use stm_workloads::explicit::pools;
 
 fn main() -> Result<(), Error> {
     let db = pools::Stm::<Tl2>::with_layout(pools::Single::empty())?;
@@ -144,7 +148,7 @@ fn main() -> Result<(), Error> {
 use stm::{Policy, SegmentedError};
 use stm_backends::Tl2;
 use stm_host::{GrowthPolicy, GrowthStatus, Manager, requirements, run_with_growth, segmented};
-use stm_workloads::seglist::{self, List, Record};
+use stm_workloads::explicit::seglist::{self, List, Record};
 
 fn main() {
     let layout = List::new().initial_segments(0);
@@ -175,6 +179,9 @@ fn main() {
 [ホスト側の手順](../crates/stm-host/README.md#空き不足からの拡張と再投入) を参照。
 
 ## 旧 API からの移行
+
+以下は生のセル位置を使っていたコードを `explicit-layout` に移す場合の対応表である。
+標準 API に移る場合は [共有状態の宣言と移行例](shared.md)を参照。
 
 | 旧 API | 移行先 |
 |---|---|

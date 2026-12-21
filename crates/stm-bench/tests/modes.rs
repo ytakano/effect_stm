@@ -481,7 +481,7 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
         })));
         assert_eq!(
             m["build"]["transactions"]["bit_flip"],
-            json!([7, "00efcc869fe2039b", 1, 1])
+            json!([12, "e9451923ab8fded6", 1, 1])
         );
         assert_eq!(m["schedule"]["inputs"].as_object().unwrap().len(), 4);
         let input = read("inputs/bit-flip-2-11.json.zst");
@@ -516,7 +516,7 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
             assert_eq!(row["mode"], mode);
             assert_eq!(row["schema_version"], 6);
             assert_eq!(row["read_cap"], 17);
-            assert_eq!(row["program_hash"], "00efcc869fe2039b");
+            assert_eq!(row["program_hash"], "e9451923ab8fded6");
             let path = format!(
                 "inputs/bit-flip-{}-{}.json.zst",
                 row["workers"], row["seed"]
@@ -728,11 +728,11 @@ fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
         assert_eq!(m["schema_version"], 6);
         assert_eq!(
             m["build"]["transactions"]["enqueue"],
-            json!([16, "ea9049c49b91149f", 2, 2])
+            json!([24, "025c1439f9234247", 2, 2])
         );
         assert_eq!(
             m["build"]["transactions"]["dequeue"],
-            json!([16, "7eef5d02419e7c8f", 3, 1])
+            json!([24, "bd85a0baa6de9e7d", 3, 1])
         );
         let rules = m["expected_terminals"].as_array().unwrap();
         assert_eq!(rules.len(), 12);
@@ -798,7 +798,7 @@ fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
             let mut row: Value = serde_json::from_str(line).unwrap();
             assert_eq!(
                 row["program_hash"],
-                "87662bd56bbe49073fa920a3f4121f609616154c7abd672b97cf09f5ec8525a4"
+                "b3a83cb4ad523fde30d610072e9cccb2f089cf61bb046be0393cc91dfe40fb06"
             );
             let id = row["run_id"].as_str().unwrap();
             let file = format!("workers/{id}.json.zst");
@@ -888,7 +888,7 @@ fn array_sum8_replays_bases_and_rejects_corruption_across_whole_groups() {
         let m = read("manifest.json");
         assert_eq!(
             m["build"]["transactions"]["sum8"],
-            json!([26, "3136f17839b289eb", 8, 0])
+            json!([50, "075ff9a411ae652b", 8, 0])
         );
         let rules = m["expected_terminals"].as_array().unwrap();
         assert_eq!(rules.len(), 6);
@@ -933,7 +933,7 @@ fn array_sum8_replays_bases_and_rejects_corruption_across_whole_groups() {
         let mut changed = String::new();
         for line in rows.lines() {
             let mut row: Value = serde_json::from_str(line).unwrap();
-            assert_eq!(row["program_hash"], "3136f17839b289eb");
+            assert_eq!(row["program_hash"], "075ff9a411ae652b");
             assert_eq!(row["read_cap"], 17);
             assert_eq!(row["read_commits"], row["commits"]);
             let path = format!(
@@ -1158,11 +1158,11 @@ fn list8_replays_blocks_checks_separate_search_depths_and_rejects_rehashed_corru
         let programs = &m["build"]["transactions"];
         assert_eq!(
             programs["contains8"],
-            json!([69, "416c3fd9e9471add", 17, 0])
+            json!([119, "ca9312329961af84", 17, 0])
         );
         assert_eq!(
             programs["swap_front"],
-            json!([19, "c44bade759e7a578", 3, 3])
+            json!([30, "051f72126bc925e9", 3, 3])
         );
         let rules = m["expected_terminals"].as_array().unwrap();
         assert_eq!(rules.len(), 12);
@@ -1257,7 +1257,7 @@ fn list8_replays_blocks_checks_separate_search_depths_and_rejects_rehashed_corru
             let mut row: Value = serde_json::from_str(line).unwrap();
             assert_eq!(
                 row["program_hash"],
-                "ad0d7e3d6e3071fd7aa1a4df272f5ee6d74ecaffa1f13a50d9504713915f4364"
+                "e83689ebd6291dd22152491e429709ab241aaf6bf592583c3266786385d32f67"
             );
             let path = format!("inputs/list8-{}-{}.json.zst", row["workers"], row["seed"]);
             assert_eq!(row["input_hash"], m["schedule"]["inputs"][&path]["sha256"]);

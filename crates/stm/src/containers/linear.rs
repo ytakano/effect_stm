@@ -293,9 +293,9 @@ impl Chain {
 /// A deque of B-element circular blocks in the shared pool. Only the two
 /// outer blocks can be partially full. No operation relocates a live item.
 #[derive(Clone, Copy)]
-pub struct Deque<T, const B: usize>(Chain, PhantomData<T>);
+pub struct Deque<T, const B: usize, const MAX: u32 = { u32::MAX }>(Chain, PhantomData<T>);
 
-impl<T: Codec, const B: usize> Deque<T, B> {
+impl<T: Codec, const B: usize, const MAX: u32> Deque<T, B, MAX> {
     pub const HEADER: usize = Chain::HEADER;
     pub const NODE: usize = Chain::LINKS.saturating_add(Ring::<T, B>::HEADER);
 
@@ -325,7 +325,10 @@ impl<T: Codec, const B: usize> Deque<T, B> {
         value: T,
     ) -> Result<()> {
         let len = self.len(tx)?;
-        let new_len = len.checked_add(1).ok_or(Failure::Full)?;
+        let new_len = len
+            .checked_add(1)
+            .filter(|n| *n <= MAX)
+            .ok_or(Failure::Full)?;
         tx.tick()?;
         if len != 0 {
             let id = self.0.endpoint(tx, end)?;
@@ -376,9 +379,9 @@ impl<T: Codec, const B: usize> Deque<T, B> {
 /// Doubly linked list of typed values. Indexed walks start at the front.
 /// Each visited node, including the requested one, consumes a unit of limit.
 #[derive(Clone, Copy)]
-pub struct List<T>(Chain, PhantomData<T>);
+pub struct List<T, const MAX: u32 = { u32::MAX }>(Chain, PhantomData<T>);
 
-impl<T: Codec> List<T> {
+impl<T: Codec, const MAX: u32> List<T, MAX> {
     pub const HEADER: usize = Chain::HEADER;
     pub const NODE: usize = Chain::LINKS.saturating_add(T::WORDS);
 
@@ -405,7 +408,11 @@ impl<T: Codec> List<T> {
         end: End,
         value: T,
     ) -> Result<()> {
-        let new_len = self.len(tx)?.checked_add(1).ok_or(Failure::Full)?;
+        let new_len = self
+            .len(tx)?
+            .checked_add(1)
+            .filter(|n| *n <= MAX)
+            .ok_or(Failure::Full)?;
         let node = self.new_node(tx, value)?;
         self.0.extend(tx, node, end)?;
         tx.write(self.0.base, new_len)
@@ -515,6 +522,9 @@ impl<T: Codec> List<T> {
         limit: u32,
     ) -> Result<()> {
         let len = self.len(tx)?;
+        if len >= MAX {
+            return Err(Failure::Full);
+        }
         tx.tick()?;
         if index == len {
             return self.push_back(tx, value);
@@ -546,10 +556,26 @@ impl<T: Codec> List<T> {
         index: u32,
         limit: u32,
     ) -> Result<()> {
+        self.relink(tx, dst, index, limit)
+    }
+
+    /// Same-pool transfer between lists with independent logical limits.
+    #[doc(hidden)]
+    pub fn relink<const M: bool, const DST_MAX: u32>(
+        &self,
+        tx: &mut Tx<'_, impl Attempt, M>,
+        dst: &List<T, DST_MAX>,
+        index: u32,
+        limit: u32,
+    ) -> Result<()> {
         disjoint(self.0.base, Self::HEADER, dst.0.base, Self::HEADER)?;
         let len = self.len(tx)?;
         let node = self.locate(tx, index, len, limit)?;
-        let new_len = dst.len(tx)?.checked_add(1).ok_or(Failure::Full)?;
+        let new_len = dst
+            .len(tx)?
+            .checked_add(1)
+            .filter(|n| *n <= DST_MAX)
+            .ok_or(Failure::Full)?;
         self.0.detach(tx, node)?;
         tx.reassign(self.0.base, node.id, dst.0.base)?;
         dst.0.extend(tx, node, Back)?;

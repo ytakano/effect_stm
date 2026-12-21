@@ -390,7 +390,7 @@ fn other_reservation_and_free_before_allocation() {
 #[test]
 fn container_abort_after_publication_keeps_the_new_segment_and_original_queue() {
     use stm::containers::{Context, Failure};
-    use stm_workloads::dispatch as d;
+    use stm_workloads::explicit::dispatch as d;
     let db = d::Stm::<Tl2>::segmented::<32, 1, _>(stm_host::Host, 0, 1 << 20).unwrap();
     let mut cx = Context::<Tl2, 128, 128>::new();
     let mut manager = stm_host::Manager::<Tl2>::new(policy()).unwrap();

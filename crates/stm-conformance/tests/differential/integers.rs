@@ -1,6 +1,6 @@
 use super::*;
 use stm_reference::Scalar as Field;
-use stm_workloads::integers::{self, Context, Layout, Number, Op, Stm, Width};
+use stm_workloads::explicit::integers::{self, Context, Layout, Number, Op, Stm, Width};
 include!("integer_literals.rs");
 
 // Both the wider word and its high bit must survive binding and every retry.

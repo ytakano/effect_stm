@@ -312,7 +312,7 @@ fn bit_flip_checks_budget_capacity_backend_set_and_word_layout() {
         let mut config: Config = toml::from_str(include_str!("../../../bench/smoke.toml")).unwrap();
         config.workloads = vec![Workload::BitFlip];
         config.read_cap = 17;
-        config.instruction_budget = 7;
+        config.instruction_budget = Workload::BitFlip.program().0;
         config.modes = vec![Throughput, Latency, Diagnostic];
         config
     };
@@ -320,7 +320,7 @@ fn bit_flip_checks_budget_capacity_backend_set_and_word_layout() {
         let cfg = suite().resolve(mode, 2).unwrap();
         assert_eq!(Schedule::generate(&cfg).unwrap().rows.len(), 24);
         for bad in [
-            |c: &mut Config| c.instruction_budget = 6,
+            |c: &mut Config| c.instruction_budget = Workload::BitFlip.program().0 - 1,
             |c: &mut Config| c.read_cap = 16,
             |c: &mut Config| c.write_cap = 1,
             |c: &mut Config| c.cells = 1,
@@ -357,9 +357,9 @@ fn ring_validates_budget_pairs_ids_and_cursor_slots() {
     let mut cfg: Config = toml::from_str(include_str!("../../../bench/smoke.toml")).unwrap();
     cfg.workloads = vec![Workload::Ring];
     cfg.read_cap = 17;
-    cfg.instruction_budget = 15;
+    cfg.instruction_budget = Workload::Ring.program().0 - 1;
     assert!(cfg.validate().is_err());
-    cfg.instruction_budget = 16;
+    cfg.instruction_budget = Workload::Ring.program().0;
     cfg.requests_per_worker = 99;
     assert!(cfg.validate().is_err());
     cfg.requests_per_worker = 100;
@@ -389,9 +389,9 @@ fn array_sum8_checks_static_budget_and_all_aligned_bases() {
     cfg.workloads = vec![Workload::ArraySum8];
     assert!(cfg.validate().is_err());
     cfg.read_cap = 17;
-    cfg.instruction_budget = 25;
+    cfg.instruction_budget = Workload::ArraySum8.program().0 - 1;
     assert!(cfg.validate().is_err());
-    cfg.instruction_budget = 26;
+    cfg.instruction_budget = Workload::ArraySum8.program().0;
     cfg.validate().unwrap();
     let group = cfg
         .groups()
@@ -462,14 +462,14 @@ fn extended_suites_fix_capacity_schedule_and_list_blocks() {
         |c: &mut Config| c.write_cap = 7,
         |c: &mut Config| c.workloads.push(Mixed),
         |c: &mut Config| c.backends[1] = "dctl-bounded".into(),
-        |c: &mut Config| c.instruction_budget = 68,
+        |c: &mut Config| c.instruction_budget = Workload::List8.program().0 - 1,
         |c: &mut Config| c.requests_per_worker = 12,
     ] {
         let mut config = smoke();
         bad(&mut config);
         assert!(config.validate().is_err());
     }
-    cfg.instruction_budget = 69;
+    cfg.instruction_budget = Workload::List8.program().0;
     cfg.validate().unwrap();
     let group = cfg.groups().find(|g| g.workload == List8).unwrap();
     let mut input = group.generate(20);

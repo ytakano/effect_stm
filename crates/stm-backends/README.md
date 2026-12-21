@@ -1,6 +1,6 @@
 # STM バックエンドの選択と実装
 
-`stm-backends` の feature で方式を選び、生成された `Stm` に型を渡す。
+`stm-backends` の feature で方式を選び、[`pub shared`](../../docs/shared.md) から生成された `Stm` に型を渡す。
 ストア作成後は同じ方式を使い、各ワーカーが自分の `Context` を使い回す。
 最初の3方式の手順は[実装計画 §5.1〜5.4](../../plan/rust_stm_implementation_plan.md#5-各バックエンドの実装仕様)、
 試験は[履歴検査と再生](../stm-conformance/README.md)、計測は[短縮試験と G05](../../bench/README.md)を参照。
@@ -19,24 +19,26 @@
 以下の語数と上限は既定の32ビット版の値である。[64ビット型](#版幅を型で選ぶ)の
 [方式ごとの上限](../../plan/version_width.md#2-幅をそろえる情報)と
 [実際の配置](../../docs/version_width.md#vw3-の資源記録)も参照。
-次の例は `stm`、`stm-workloads` と、`dctl-bounded` を有効にした `stm-backends` を使用する。
+以下の例は `stm`、`stm-workloads` と、各方式の feature を有効にした `stm-backends` を使用する。
+`stm-workloads` の標準の `bank` と `loops` は1,024セルを持つ。`explicit-layout` は不要。
+最初の例では `dctl-bounded` を使い、作業領域を切り替えた後の再試行を確認する。
 
 ```rust
-use stm::{Error, Policy};
+use stm::{Policy, containers::Failure};
 use stm_backends::Dctl;
-use stm_workloads::bank::{Context, Layout, Stm, increment};
+use stm_workloads::bank::{Context, Initial, Stm, increment};
 
-fn example() -> Result<(), Error> {
-    let db = Stm::<Dctl>::with_layout(Layout::fixed([0]))?;
-    let mut a = Context::<_, 1, 1>::new();
-    let mut b = Context::<_, 1, 1>::new();
-    let policy = Policy::max_attempts(2)?;
-    let call = || increment::bind(&db, db.values().at(0)?);
+fn main() -> Result<(), Failure> {
+    let db = Stm::<Dctl>::with_initial(Initial { values: [0; 1024] })?;
+    let mut a = Context::<Dctl>::new();
+    let mut b = Context::<Dctl>::new();
+    let policy = Policy::max_attempts(2).unwrap();
+    let call = || increment::bind(&db, 0);
     assert_eq!(call()?.run(&mut a, policy).result?, 1);
     assert_eq!(call()?.run(&mut a, policy).result?, 2);
     let report = call()?.run(&mut b, policy);
     assert_eq!((report.result?, report.attempts, report.conflicts), (3, 2, 1));
-    assert_eq!(db.into_values(), [3]);
+    assert_eq!(db.into_values().values[0], 3);
     Ok(())
 }
 ```
@@ -62,7 +64,7 @@ CPU がその操作を実現するために要する命令数や実時間の上�
 
 上表の7方式の通常型と、Global Lock を除く6方式の診断型が
 [`SegmentedBackend`](../stm-spi/src/segmented.rs) を実装する。
-ホストでは [`PoolStore` と `FreeList`](../stm-host/README.md#区画版の-dsl) を使う。
+ホストでは [`#[growable]` と `stm_host::Host`](../stm-host/README.md) を使う。
 固定部 N₀ セルと、幅 M セルの公開済み K 区画を論理的に連結し、N = N₀ + KM とする。
 区画 j の位置 i はスロット N₀ + jM + i で、読取、重複判定、候補値の観測、ロック順に同じ番号を使う。
 すべての区画に共通の時計や登録表は固定部に1組だけ置き、全領域の操作を一つのログで確定する。
@@ -179,7 +181,7 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 2. 所有者が生成型の `db.rebase()` を呼ぶ。低水準 SPI なら `Tl2::rebase(&mut store)` を使う。
    区画ストアの固定部だけに適用してはならない。`RebaseError::Locked` は残存ロックを示す。
    この場合はデータも版も変わらない。運用を止めて原因を調べる。破損や強制終了の復旧は対象外。
-3. 成功後にストアを再共有し、新しいハンドルで `bind` し直す。同じ `Context` を使える。
+3. 成功後にストアを再共有し、`bind` し直す。`explicit-layout` のハンドルは再取得する。同じ `Context` を使える。
    次の `begin` でログが空になり、診断の累積値は `take_counters` まで残る。
 
 次の例は1ワーカーで上限前に保守する。`stm`、`stm-workloads` と `stm-backends` を使う。
@@ -187,18 +189,20 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 ```rust
 use stm::{Policy, RebaseError};
 use stm_backends::Tl2;
-use stm_workloads::bank::{Context, Layout, Stm, increment};
+use stm_workloads::bank::{Context, Initial, Stm, increment};
 
-fn example() -> Result<(), RebaseError> {
-    let mut db = Stm::<Tl2>::with_layout(Layout::fixed([40])).unwrap();
-    let mut cx = Context::<_, 1, 1>::new();
+fn main() -> Result<(), RebaseError> {
+    let mut values = [0; 1024];
+    values[0] = 40;
+    let mut db = Stm::<Tl2>::with_initial(Initial { values }).unwrap();
+    let mut cx = Context::<Tl2>::new();
     let policy = Policy::max_attempts(2).unwrap();
     {
-        let call = increment::bind(&db, db.values().at(0).unwrap()).unwrap();
+        let call = increment::bind(&db, 0).unwrap();
         assert_eq!(call.run(&mut cx, policy).result, Ok(41));
     }
     db.rebase()?;
-    let next = increment::bind(&db, db.values().at(0).unwrap()).unwrap();
+    let next = increment::bind(&db, 0).unwrap();
     assert_eq!(next.run(&mut cx, policy).result, Ok(42));
     Ok(())
 }
@@ -337,22 +341,22 @@ DCTL と異なるのは書込ロックの取得条件である。DCOTL は他者
 各要求の上限は1試行で、どのセルも先に読まない。
 
 ```rust
-use stm::{Backend, ConflictReason, Error, Policy};
+use stm::{Backend, ConflictReason, Policy, containers::Failure};
 use stm_backends::{Dcotl, Dctl};
-use stm_workloads::loops::{Context, Layout, Stm, fill8};
+use stm_workloads::loops::{Context, Initial, Stm, fill8};
 
-fn overwrite<B: Backend>() -> Result<u32, Error> {
-    let db = Stm::<B>::with_layout(Layout::fixed([0; 8]))?;
-    let mut a = Context::<_, 0, 8>::new();
-    let mut b = Context::<_, 0, 8>::new();
-    let once = Policy::max_attempts(1)?;
-    let fill = |base| fill8::bind(&db, db.values().array(), base);
+fn overwrite<B: Backend>() -> Result<u32, Failure> {
+    let db = Stm::<B>::with_initial(Initial { values: [0; 1024] })?;
+    let mut a = Context::<B>::new();
+    let mut b = Context::<B>::new();
+    let once = Policy::max_attempts(1).unwrap();
+    let fill = |base| fill8::bind(&db, 0, base);
     fill(10)?.run(&mut a, once).result?;
     fill(20)?.run(&mut b, once).result
 }
 
-fn example() -> Result<(), Error> {
-    let busy = Error::RetryLimit { last: ConflictReason::WriteLock };
+fn main() -> Result<(), Failure> {
+    let busy = Failure::RetryLimit { last: ConflictReason::WriteLock };
     assert_eq!(overwrite::<Dctl>(), Err(busy));
     assert_eq!(overwrite::<Dcotl>()?, 8);
     Ok(())
@@ -364,7 +368,7 @@ fn example() -> Result<(), Error> {
 `Dctl`、`Dcotl` と両診断型で[固定長 TL2 の停止・合流・再共有手順](#固定長-tl2-の排他保守)を使う。
 上限直前の更新は時計が飽和した後に書き戻しを完了することがある。
 読取専用を含む全要求が終わってから所有者が `db.rebase()` を呼ぶ。
-成功後は同じ `Context` を使い、新しく取得したハンドルで `bind` し直す。
+成功後は同じ `Context` を使い、再共有したストアに `bind` し直す。
 終了済みの要求を再投入する場合は別要求になる。
 
 時計の初期値は1で、最大 2³²−2 回の加算で読取専用の上限に達する。
@@ -413,20 +417,22 @@ done
 2回目は両方の口座で読取ロックから書込ロックに昇格する。
 
 ```rust
-use stm::{Error, Policy};
+use stm::{Fault, Policy, containers::Failure};
 use stm_backends::TwoPlsf;
-use stm_workloads::bank::{Context, Layout, Stm, transfer};
+use stm_workloads::bank::{Context, Initial, Stm, transfer};
 
-fn example() -> Result<(), Error> {
-    let db = Stm::<TwoPlsf>::with_layout(Layout::fixed([100, 40]))?;
-    let mut cx = Context::<_, 2, 2>::new();
-    let policy = Policy::max_attempts(3)?;
-    let send = |amount| transfer::bind(&db, db.values().at(0)?, db.values().at(1)?, amount);
+fn main() -> Result<(), Failure> {
+    let mut values = [0; 1024];
+    values[..2].copy_from_slice(&[100, 40]);
+    let db = Stm::<TwoPlsf>::with_initial(Initial { values })?;
+    let mut cx = Context::<TwoPlsf>::new();
+    let policy = Policy::max_attempts(3).unwrap();
+    let send = |amount| transfer::bind(&db, 0, 1, amount);
     let rejected = send(110)?.run(&mut cx, policy);
-    assert_eq!(rejected.result, Err(Error::Aborted(2)));
+    assert_eq!(rejected.result, Err(Failure::Stm(Fault::Aborted(2))));
     assert_eq!((rejected.attempts, rejected.conflicts), (1, 0));
     assert_eq!(send(10)?.run(&mut cx, policy).result?, 90);
-    assert_eq!(db.into_values(), [90, 50]);
+    assert_eq!(db.into_values().values[..2], [90, 50]);
     Ok(())
 }
 ```
@@ -524,31 +530,32 @@ cargo +stable test --locked -p stm-backends --no-default-features --features 2pl
 [停止点試験と再生](../stm-conformance/README.md#並行実行の検査と再生)を使う。
 
 ```rust
-use stm::{Error, Policy};
+use stm::{Policy, containers::Failure};
 use stm_backends::Multiverse;
-use stm_workloads::bank::{Context, Layout, Stm, read8, transfer};
+use stm_workloads::bank::{Context, Initial, Stm, read8, transfer};
 
-fn example() -> Result<(), Error> {
-    let db = Stm::<Multiverse>::with_layout(Layout::fixed([100; 8]))?;
-    let mut reader = Context::<_, 8, 0>::new();
-    let policy = Policy::max_attempts(3)?;
-    let a = |i| db.values().at(i);
-    let total = || read8::bind(&db, a(0)?, a(1)?, a(2)?, a(3)?, a(4)?, a(5)?, a(6)?, a(7)?);
-    let send = transfer::bind(&db, a(0)?, a(7)?, 10)?;
+fn main() -> Result<(), Failure> {
+    let mut values = [0; 1024];
+    values[..8].fill(100);
+    let db = Stm::<Multiverse>::with_initial(Initial { values })?;
+    let mut reader = Context::<Multiverse>::new();
+    let policy = Policy::max_attempts(3).unwrap();
+    let total = || read8::bind(&db, 0, 1, 2, 3, 4, 5, 6, 7);
+    let send = transfer::bind(&db, 0, 7, 10)?;
     std::thread::scope(|s| {
         s.spawn(|| {
-            let mut writer = Context::<_, 2, 2>::new();
+            let mut writer = Context::<Multiverse>::new();
             assert_eq!(send.run(&mut writer, policy).result, Ok(90));
         });
         match total()?.run(&mut reader, policy).result {
             Ok(sum) => assert_eq!(sum, 800),
-            Err(Error::RetryLimit { .. }) => {}
+            Err(Failure::RetryLimit { .. }) => {}
             Err(e) => return Err(e),
         }
         Ok(())
     })?;
     assert_eq!(total()?.run(&mut reader, policy).result?, 800);
-    assert_eq!(db.into_values(), [90, 100, 100, 100, 100, 100, 100, 110]);
+    assert_eq!(db.into_values().values[..8], [90, 100, 100, 100, 100, 100, 100, 110]);
     Ok(())
 }
 ```

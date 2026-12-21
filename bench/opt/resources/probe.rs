@@ -5,7 +5,10 @@ use std::hint::black_box;
 use stm::{Backend, Policy};
 use stm_backends::*;
 use stm_spi::SegmentedBackend;
+#[cfg(not(explicit_layout))]
 use stm_workloads::bank;
+#[cfg(explicit_layout)]
+use stm_workloads::explicit::bank;
 
 #[inline(never)]
 fn marker() {

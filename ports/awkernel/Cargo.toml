@@ -1,0 +1,19 @@
+[package]
+name = "stm-awkernel"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[workspace]
+resolver = "3"
+
+[features]
+default = ["global-try"]
+global-try = ["stm-backends/global-try"]
+tl2-bounded = ["stm-backends/tl2-bounded"]
+norec-bounded = ["stm-backends/norec-bounded"]
+
+[dependencies]
+stm = { path = "../../crates/stm", default-features = false, features = ["macros"] }
+stm-backends = { path = "../../crates/stm-backends", default-features = false }

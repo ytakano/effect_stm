@@ -4,7 +4,7 @@ use super::*;
 use aot::Mock;
 use stm::{Policy, Report};
 use stm_reference::Output;
-use stm_workloads::bits;
+use stm_workloads::explicit::bits;
 
 macro_rules! definition {
     ($module:ident::$tx:ident, $inputs:expr) => {{
@@ -379,7 +379,7 @@ macro_rules! plain {
 }
 
 use stm_reference::Input::Array;
-use stm_workloads::ring;
+use stm_workloads::explicit::ring;
 
 #[test]
 fn g02_g04_queue_boundaries() {
