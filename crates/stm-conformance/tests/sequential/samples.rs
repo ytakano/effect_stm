@@ -4,8 +4,8 @@ use super::*;
 use crate::pool_oracle::{Strategy, for_managers};
 use crate::sample_oracle::{Pair, Record, Request, Slot, Stack, sample_words};
 use stm_workloads::samples::{
-    Context, Packet, Sample, Stm, assign, fetch, inspect, publish, push_packet, recycle,
-    revise_packet, start, take_packet,
+    Context, Packet, PacketNode, Sample, SampleNode, Stm, assign, fetch, inspect, publish,
+    push_packet, recycle, revise_packet, start, take_packet,
 };
 
 fn flag(rng: &mut Samples) -> bool {
@@ -75,14 +75,14 @@ fn packet(x: Record) -> Packet {
 
 fn sample_cells(values: [Pair; 2]) -> [u32; 9] {
     let [[a, b, c], [d, e, f]] = values.map(sample_words);
-    [0, a, b, c, 0, d, e, f, 0]
+    [0, a, b, c, d, e, f, 0, 0]
 }
 
 fn arena<B: Backend>() -> Result<(), Error> {
     let policy = Policy::max_attempts(3)?;
     for seed in 1..=100 {
         let mut rng = Samples(seed);
-        let db = Stm::<Inspect<B>, 9>::with_typed_arena::<2, 1, Sample>(0)?;
+        let db = Stm::<Inspect<B>, 9>::with_typed_arena::<2, Sample>(0)?;
         let mut cx = Context::<_, 9, 9>::new();
         let mut values = [Pair::default(); 2];
         assert_eq!(Inspect::<B>::snapshot(), sample_cells(values));
@@ -129,10 +129,10 @@ fn packet_arena<B: Backend>() -> Result<(), Error> {
     let policy = Policy::max_attempts(3)?;
     for seed in 1..=100 {
         let mut rng = Samples(seed);
-        let db = Stm::<Inspect<B>, 21>::with_typed_arena::<2, 2, Packet>(0)?;
-        let mut cx = Context::<_, 21, 21>::new();
+        let db = Stm::<Inspect<B>, 19>::with_typed_arena::<2, PacketNode>(0)?;
+        let mut cx = Context::<_, 19, 19>::new();
         let mut values = [Record::default(); 2];
-        let mut cells = [0; 21];
+        let mut cells = [0; 19];
         assert_eq!(Inspect::<B>::snapshot(), cells);
         for i in 0..1000 {
             let j = index(&mut rng);
@@ -144,10 +144,10 @@ fn packet_arena<B: Backend>() -> Result<(), Error> {
                 .get_mut(j as usize)
                 .ok_or(Error::OutOfBounds)
                 .map(|dest| {
-                    let start = 1 + 10 * j as usize;
+                    let start = 1 + 9 * j as usize;
                     cells[0] = j + 1;
                     cells[start..start + 8].copy_from_slice(&x.words());
-                    cells[start + 9] = j + 1;
+                    cells[start + 8] = j + 1;
                     packet(std::mem::replace(dest, x))
                 });
             assert_eq!(
@@ -174,7 +174,7 @@ fn slot<B: Backend>() -> Result<(), Error> {
     for_managers!(1, |M| {
         for seed in 1..=100 {
             let mut rng = Samples(seed);
-            let db = Stm::<Inspect<B>, 9>::with_typed_pool::<1, 2, Sample, M>(0)?;
+            let db = Stm::<Inspect<B>, 9>::with_typed_pool::<1, SampleNode, M>(0)?;
             let mut cx = Context::<_, 9, 9>::new();
             let mut model = Slot::new(M::SCHEME);
             // Each node pops one reference and pushes two, so reserve 1 + L.
@@ -242,23 +242,22 @@ fn slot<B: Backend>() -> Result<(), Error> {
 fn stack<B: Backend>() -> Result<(), Error> {
     let policy = Policy::max_attempts(3)?;
     for_managers!(2, |M| {
-        let mut initial = Stm::<B, 26>::with_typed_pool::<2, 2, Packet, M>(0)?.into_values();
+        let mut initial = Stm::<B, 24>::with_typed_pool::<2, PacketNode, M>(0)?.into_values();
         let empty = Stack::new(M::SCHEME);
         if let Some(sentinel) = empty.sentinel {
-            assert_eq!(initial[25], 0);
-            initial[25] = sentinel;
+            assert_eq!(initial[23], 0);
+            initial[23] = sentinel;
         }
         assert_eq!(initial, empty.cells());
         for seed in 1..=100 {
             let mut rng = Samples(seed);
             let db = from_snapshot(initial, || {
-                Stm::<Fixture<Inspect<B>>, 26>::with_typed_pool::<2, 2, Packet, M>(0)
+                Stm::<Fixture<Inspect<B>>, 24>::with_typed_pool::<2, PacketNode, M>(0)
             })?;
-            assert_eq!(db.tvar(25).is_ok(), empty.sentinel.is_some());
-            let mut cx = Context::<_, 26, 26>::new();
+            assert_eq!(db.tvar(23).is_ok(), empty.sentinel.is_some());
+            let mut cx = Context::<_, 24, 24>::new();
             let mut model = Stack::new(M::SCHEME);
-            // Each node pops one reference and pushes two, so reserve 1 + L.
-            let mut todo = Vec::with_capacity(1 + 2);
+            let mut todo = Vec::with_capacity(1);
             let mut counts = [[0; 2]; 2];
             let mut pushes = 1000;
             for i in 0..2000 {
@@ -386,7 +385,7 @@ fn adjust_cases<B: Backend>() -> Result<(), Error> {
     adjustments::<B, _>(
         [2, 0, 17, 35, 2, 1, 51, 68, 1],
         1,
-        || Stm::<Observed<B>, 9>::with_typed_arena::<2, 1, Sample>(0),
+        || Stm::<Observed<B>, 9>::with_typed_arena::<2, Sample>(0),
         |db, cx, policy, n, repair| {
             Ok(adjust_arena::bind(db, db.typed_arena()?, n, repair)?.run(cx, policy))
         },
@@ -396,7 +395,7 @@ fn adjust_cases<B: Backend>() -> Result<(), Error> {
         adjustments::<B, _>(
             [3, 0, 3, 0, 17, 35, 0, 0, 0],
             3,
-            || Stm::<Observed<B>, 9>::with_typed_pool::<1, 2, Sample, M>(0),
+            || Stm::<Observed<B>, 9>::with_typed_pool::<1, Sample, M>(0),
             |db, cx, policy, n, repair| {
                 Ok(adjust_pool::bind(db, db.pool_for_worker(0)?, n, repair)?.run(cx, policy))
             },

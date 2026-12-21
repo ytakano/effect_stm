@@ -17,7 +17,7 @@ fn cut_writes<B: Backend>() {
             }
             macro_rules! cut {
                 ($tx:ident $(, $arg:expr)?) => {
-                    boundaries!(B, M, structures::$tx, 4, 1, 0, [$($arg)?], before, after, result)
+                    boundaries!(B, M, structures::$tx, 4, 0, [$($arg)?], before, after, result)
                 };
             }
             match op {
@@ -40,8 +40,8 @@ fn cut_writes<B: Backend>() {
             }
             let after = model.cells(0);
             match op {
-                Insert(x) => boundaries!(B, M, structures::insert, 3, 2, 0, [x], before, after, 1),
-                Remove(x) => boundaries!(B, M, structures::remove, 3, 2, 0, [x], before, after, 1),
+                Insert(x) => boundaries!(B, M, structures::insert, 3, 0, [x], before, after, 1),
+                Remove(x) => boundaries!(B, M, structures::remove, 3, 0, [x], before, after, 1),
                 _ => unreachable!(),
             }
         }
@@ -58,12 +58,12 @@ fn interrupt_every_buffered_structure_write_and_reuse_scratch() {
 fn small<B: Backend>() {
     let policy = Policy::max_attempts(3).unwrap();
     macro_rules! capacity {
-        ($manager:ty, $len:literal, $links:literal, $kind:ident, $values:expr,
+        ($manager:ty, $len:literal, $kind:ident, $values:expr,
          $tx:ident, [$($arg:expr),*], $op:expr, $r:literal, $probe:ident) => {{
             let mut model = Model::seeded(Kind::$kind, <$manager>::SCHEME, $values);
             let before = model.cells::<18>(0);
             let db = from_snapshot(before, || {
-                structures::Stm::<Fixture<Inspect<B>>, 18>::with_pool::<$len, $links, $manager>(0)
+                structures::Stm::<Fixture<Inspect<B>>, 18>::with_typed_pool::<$len, _, $manager>(0)
                     .unwrap()
             });
             let call = || structures::$tx::bind(&db, db.pool_for_worker(1).unwrap(), $($arg),*).unwrap();
@@ -82,7 +82,7 @@ fn small<B: Backend>() {
             // list/tree. The backend and concrete store type are unchanged.
             let empty = Model::seeded(Kind::$kind, <$manager>::SCHEME, &[]).cells::<18>(0);
             let fresh = from_snapshot(empty, || {
-                structures::Stm::<Fixture<Inspect<B>>, 18>::with_pool::<$len, $links, $manager>(0)
+                structures::Stm::<Fixture<Inspect<B>>, 18>::with_typed_pool::<$len, _, $manager>(0)
                     .unwrap()
             });
             let probe = || structures::$probe::bind(&fresh, fresh.pool_for_worker(1).unwrap(), 7)
@@ -93,16 +93,16 @@ fn small<B: Backend>() {
         }};
     }
     for_managers!(4, |M| {
-        capacity!(M, 4, 1, Stack, &[1], push, [2], Push(2), 3, erase);
-        capacity!(M, 4, 1, Queue, &[1], enqueue, [2], Enqueue(2), 3, erase);
-        capacity!(M, 4, 1, List, &[1], prepend, [2], Prepend(2), 3, erase);
-        capacity!(M, 4, 1, Stack, &[1, 2], pop, [], Pop, 5, erase);
-        capacity!(M, 4, 1, Queue, &[1, 2], dequeue, [], Dequeue, 5, erase);
-        capacity!(M, 4, 1, List, &[1, 2, 3], erase, [2], Erase(2), 8, erase);
+        capacity!(M, 4, Stack, &[1], push, [2], Push(2), 3, erase);
+        capacity!(M, 4, Queue, &[1], enqueue, [2], Enqueue(2), 3, erase);
+        capacity!(M, 4, List, &[1], prepend, [2], Prepend(2), 3, erase);
+        capacity!(M, 4, Stack, &[1, 2], pop, [], Pop, 5, erase);
+        capacity!(M, 4, Queue, &[1, 2], dequeue, [], Dequeue, 5, erase);
+        capacity!(M, 4, List, &[1, 2, 3], erase, [2], Erase(2), 8, erase);
     });
     for_managers!(3, |M| {
-        capacity!(M, 3, 2, Tree, &[5], insert, [2], Insert(2), 3, remove);
-        capacity!(M, 3, 2, Tree, &[5, 2, 8], remove, [5], Remove(5), 8, remove);
+        capacity!(M, 3, Tree, &[5], insert, [2], Insert(2), 3, remove);
+        capacity!(M, 3, Tree, &[5, 2, 8], remove, [5], Remove(5), 8, remove);
     });
 }
 

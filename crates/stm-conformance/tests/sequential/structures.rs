@@ -74,10 +74,10 @@ fn suite<B: Backend>(kind: Kind) {
         let requests = requests(kind, seed);
         let mut previous = None;
         macro_rules! run {
-            ($len:literal, $links:literal, $call:ident) => {
+            ($len:literal, $call:ident) => {
                 for_managers!($len, |M| {
-                    let db =
-                        structures::Stm::<Inspect<B>, 20>::with_pool::<$len, $links, M>(1).unwrap();
+                    let db = structures::Stm::<Inspect<B>, 20>::with_typed_pool::<$len, _, M>(1)
+                        .unwrap();
                     let mut cx = structures::Context::<_, 18, 18>::new();
                     let trace = compare::<B>(kind, M::SCHEME, seed, &requests, |worker, op| {
                         $call!(db, worker, op, cx, policy)
@@ -94,9 +94,9 @@ fn suite<B: Backend>(kind: Kind) {
             };
         }
         if kind == Kind::Tree {
-            run!(3, 2, run_tree);
+            run!(3, run_tree);
         } else {
-            run!(4, 1, run_chain);
+            run!(4, run_chain);
         }
     }
 }

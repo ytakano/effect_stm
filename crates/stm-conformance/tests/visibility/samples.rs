@@ -17,24 +17,24 @@ pub mod primitive {}
         pub struct Mixed { ready: bool, offset: i32, delta: i64, count: u64 }
         pub struct Twin { ready: bool, offset: i32, delta: i64, count: u64 }
 
-        pub transaction exchange(a: Arena<1,1,Mixed>, x: Mixed) -> Mixed {
+        pub transaction exchange(a: Arena<1,Mixed>, x: Mixed) -> Mixed {
             let q = node(a, 0);
-            let old = read(a[q].value);
-            write(a[q].value, x);
+            let old = read(a[q]);
+            write(a[q], x);
             old
         }
 
-        pub transaction push(p: Pool<1,1,Mixed>, x: Mixed) -> u64 {
+        pub transaction push(p: Pool<1,Mixed>, x: Mixed) -> u64 {
             let q = alloc(p);
-            write(p[q].value, x);
+            write(p[q], x);
             write(p.root, q);
-            read(p[q].value.count)
+            read(p[q].count)
         }
     }
 }
 fn run<B: ::renamed::Backend>() -> ::core::result::Result<(), ::renamed::Error> {
-    let a = m::Stm::<B, 8>::with_typed_arena::<1,1,m::Mixed>(0)?;
-    let p = m::Stm::<B, 11>::with_typed_pool::<1,1,m::Mixed,::renamed::FreeList>(0)?;
+    let a = m::Stm::<B, 8>::with_typed_arena::<1,m::Mixed>(0)?;
+    let p = m::Stm::<B, 11>::with_typed_pool::<1,m::Mixed,::renamed::FreeList>(0)?;
     let x = m::Mixed { ready: true, offset: -7, delta: -9223372036854775808, count: 4294967298 };
     let policy = ::renamed::Policy::max_attempts(1)?;
     let mut cx = m::Context::<B, 11, 11>::new();
@@ -50,12 +50,12 @@ fn main() {}"#;
         (
             "arena_twin",
             "a.typed_arena()?",
-            "m::Stm::<B, 8>::with_typed_arena::<1,1,m::Twin>(0)?.typed_arena().unwrap()",
+            "m::Stm::<B, 8>::with_typed_arena::<1,m::Twin>(0)?.typed_arena().unwrap()",
         ),
         (
             "pool_twin",
             "p.pool_for_worker(0)?",
-            "m::Stm::<B, 11>::with_typed_pool::<1,1,m::Twin,::renamed::FreeList>(0)?.pool_for_worker(0).unwrap()",
+            "m::Stm::<B, 11>::with_typed_pool::<1,m::Twin,::renamed::FreeList>(0)?.pool_for_worker(0).unwrap()",
         ),
     ] {
         let input = source.replace(parameter, expression);
@@ -78,16 +78,16 @@ fn field_type_errors_point_to_the_source_access() {
             ("unsigned_offset", "offset", "0"),
             ("unsigned_delta", "delta", "0u64"),
             ("signed_count", "count", "0i64"),
-            ("raw_half", "count", "read(a[q].value.tag)"),
+            ("raw_half", "count", "read(a[q].tag)"),
             ("reference", "count", "q"),
         ] {
             let source = format!(
                 r#"::renamed::stm_module! {{
     pub mod m {{
         pub struct Mixed {{ ready: bool, tag: u32, offset: i32, delta: i64, count: u64 }}
-        pub transaction store(a: {region}<1,1,Mixed>) -> u32 {{
+        pub transaction store(a: {region}<1,Mixed>) -> u32 {{
             let q = null(a);
-            write(a[q].value.{field}, {value});
+            write(a[q].{field}, {value});
             1
         }}
     }}
@@ -125,16 +125,16 @@ fn private_word_registers_and_steps_count_towards_the_limits() {
                 .map(|i| format!("let v{i}=true;"))
                 .collect::<String>();
             let checks = "check(true);".repeat(instructions - steps - count * cost - 1 - extra);
-            let writes = "write(a[q].value,x);".repeat(count - 1);
+            let writes = "write(a[q],x);".repeat(count - 1);
             let input = format!(
                 r#"::renamed::stm_module! {{
     pub mod m {{
         pub struct Sample {{ valid: bool, count: u64 }}
-        pub transaction store(a: {region}<1,1,Sample>, x: Sample) -> Sample {{
+        pub transaction store(a: {region}<1,Sample>, x: Sample) -> Sample {{
             let q={reference};
             {lets}{checks}
             {writes}
-            write(a[q].value,x);
+            write(a[q],x);
             x
         }}
     }}

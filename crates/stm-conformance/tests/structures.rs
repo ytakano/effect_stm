@@ -23,7 +23,9 @@ fn g01_field_references(tx: &stm_compiler::Transaction) {
         arguments: program.arguments().to_vec(),
         instructions: program.instructions().to_vec(),
     };
-    let verified = original().verify_for(policy).unwrap();
+    let verify =
+        |p: Program| p.verify_values(policy, program.result_type(), program.values().clone());
+    let verified = verify(original()).unwrap();
     assert_eq!(verified.program_hash(), program.program_hash());
 
     let (pc, dst, pool, reference, link) = program
@@ -36,7 +38,7 @@ fn g01_field_references(tx: &stm_compiler::Transaction) {
         })
         .expect("each structure operation accesses a node field");
     let reject = |case, forged: Program| {
-        let error = forged.verify_for(policy).unwrap_err();
+        let error = verify(forged).unwrap_err();
         assert_eq!(error.pc, Some(pc), "{} {policy:?} {case}", tx.name);
         assert_eq!(error.reason, TypeMismatch, "{} {policy:?} {case}", tx.name);
         println!(
@@ -53,9 +55,16 @@ fn g01_field_references(tx: &stm_compiler::Transaction) {
 
     let mut foreign = original();
     let other = foreign.arguments.len();
-    foreign.arguments.push(foreign.arguments[pool]);
-    foreign.instructions[pc] = Let(dst, Field(other, reference, link));
-    reject("foreign-pool", foreign);
+    foreign.arguments.push(stm_ir::Argument::Arena(4));
+    foreign.instructions[pc] = Let(dst, Field(other, reference, None));
+    reject("foreign-arena", foreign);
+
+    let mut duplicate = original();
+    duplicate.arguments.push(duplicate.arguments[pool]);
+    assert_eq!(
+        verify(duplicate).unwrap_err().reason,
+        stm_ir::Error::InvalidArgument
+    );
 }
 
 #[test]
@@ -121,7 +130,9 @@ fn linear<B: Backend>(steps: &[(Linear, Result<u32, Error>, &[u32])]) {
     use Linear::*;
     let policy = Policy::max_attempts(3).unwrap();
     for_managers!(4, |M| {
-        let db = Stm::<Inspect<B>, N>::with_pool::<4, 1, M>(0).unwrap();
+        let db =
+            Stm::<Inspect<B>, N>::with_typed_pool::<4, stm_workloads::structures::ListNode, M>(0)
+                .unwrap();
         let audit = Allocator::<4, 1>::new(M::SCHEME);
         let mut cx = Context::<_, N, N>::new();
         for (worker, &(op, expected, order)) in steps.iter().enumerate() {
@@ -229,7 +240,9 @@ fn tree<B: Backend>() {
     let policy = Policy::max_attempts(3).unwrap();
     let slot = |edge: u32| 2 + 4 * ((edge & 3) as usize - 1);
     for_managers!(3, |M| {
-        let db = Stm::<Inspect<B>, N>::with_pool::<3, 2, M>(0).unwrap();
+        let db =
+            Stm::<Inspect<B>, N>::with_typed_pool::<3, stm_workloads::structures::TreeNode, M>(0)
+                .unwrap();
         let audit = Allocator::<3, 2>::new(M::SCHEME);
         let mut cx = Context::<_, N, N>::new();
         let mut worker = 0;

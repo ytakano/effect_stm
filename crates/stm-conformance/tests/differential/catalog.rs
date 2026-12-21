@@ -3,10 +3,10 @@ use super::*;
 use crate::catalog_calls::{run_list, run_tree};
 use crate::catalog_oracle::{CASES, Item, Kind, Model, Op, Op::*};
 use stm_reference::Scalar::U32;
-use stm_workloads::chains::{self, Context, Reading, Stm};
+use stm_workloads::chains::{self, Context, Stm};
 
 macro_rules! runner {
-    ($m:ty, $len:literal, $links:literal, $run:ident, $add:ident, $delete:ident) => {
+    ($m:ty, $len:literal, $run:ident, $add:ident, $delete:ident) => {
         fn check<const R: usize, const W: usize>(
             initial: [u32; 22],
             op: Op,
@@ -30,8 +30,7 @@ macro_rules! runner {
                 initial,
                 |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, _>::with_typed_pool::<$len, $links, Reading, $m>(0)
-                            .unwrap()
+                        Stm::<Fixture<Mock>, _>::with_typed_pool::<$len, _, $m>(0).unwrap()
                     });
                     let mut cx = Context::<_, R, W>::new();
                     let report = $run!(db, 0, op, cx, policy);
@@ -127,7 +126,7 @@ fn check_payload_reads(items: &[Item], op: Op, events: &[Event]) {
 #[test]
 fn g02_g04_list_search_and_unlink() {
     for_managers!(4, |M| {
-        runner!(M, 4, 1, run_list, prepend, erase);
+        runner!(M, 4, run_list, prepend, erase);
         check_cases(Kind::List, M::SCHEME, check::<22, 22>);
         let initial = Model::seeded(Kind::List, M::SCHEME, &[(2, 20), (1, 10), (3, 30)]).cells();
         let add = check::<22, 2>(initial, Prepend((1, 11)), Err(Fault::WriteFull));
@@ -142,7 +141,7 @@ fn g02_g04_list_search_and_unlink() {
 #[test]
 fn g02_g04_tree_search_and_successor() {
     for_managers!(3, |M| {
-        runner!(M, 3, 2, run_tree, insert, remove);
+        runner!(M, 3, run_tree, insert, remove);
         check_cases(Kind::Tree, M::SCHEME, check::<22, 22>);
         let full = Model::seeded(Kind::Tree, M::SCHEME, &[(2, 20), (1, 10), (3, 30)]).cells();
         let write = check::<22, 1>(full, Remove(2), Err(Fault::WriteFull));

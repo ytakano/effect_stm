@@ -2,27 +2,29 @@
 // pool, a disjoint array and an additional scalar cell.
 stm::stm_module! {
     pub mod layout {
-        pub transaction mixed(p: Pool<2, 2>, a: Array<3>, cell: Var, x: u32) -> u32 {
+        pub struct Node { value: u32, left: Ref<Node>, right: Ref<Node> }
+
+        pub transaction mixed(p: Pool<2, Node>, a: Array<3>, cell: Var, x: u32) -> u32 {
             let q = alloc(p);
             write(p.tail, q);
-            write(p[q].link[1], q);
-            check(is_null(read(p[q].link[0])));
+            write(p[q].right, q);
+            check(is_null(read(p[q].left)));
             write(p[q].value, x);
             let r = read(p.tail);
-            let s = read(p[r].link[1]);
+            let s = read(p[r].right);
             write(a[2], read(p[s].value));
             write(cell, x + 1);
             read(a[2])
         }
 
-        pub transaction clear(p: Pool<2, 2>) -> u32 {
+        pub transaction clear(p: Pool<2, Node>) -> u32 {
             let q = read(p.tail);
             write(p.tail, null(p));
             free(p, q);
             let r = alloc(p);
             check(!same_ref(q, r));
-            check(is_null(read(p[r].link[0])));
-            check(is_null(read(p[r].link[1])));
+            check(is_null(read(p[r].left)));
+            check(is_null(read(p[r].right)));
             write(p.root, r);
             read(p[r].value)
         }

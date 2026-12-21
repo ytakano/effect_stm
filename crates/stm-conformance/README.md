@@ -347,7 +347,7 @@ STM_REPLAY="$(grep -m1 '^sum8-fill8 ' target/stm-opacity/loops-tl2-bounded.txt)"
     replay_tl2 -- --ignored --nocapture
 ```
 
-**list8**　スロット0から `Arena<32, 1>` を置き、ルートは1、ノード番号 `i = 1..=8` の
+**list8**　スロット0から `Arena<32, ListNode>` を置き、ルートは1、ノード番号 `i = 1..=8` の
 値はスロット `2i−1` に `i`、リンクは `2i` に次の番号を入れる。末尾リンクと残りは0。
 10要求ごとにキー0〜8と交換を表す9を昇順に並べ、`i` を9から1まで下げながら
 `i` 番目と `next() % (i+1)` 番目を交換する（0始まり、1組9乱数）。
@@ -416,7 +416,7 @@ STM_REPLAY="$(grep -m1 '^search-swap ' target/stm-opacity/nodes-tl2-bounded.txt)
 | nodes | pop_front | 14 | 3 | 2 |
 | nodes | swap_front | 19 | 3 | 3 |
 | nodes | child | 10 | 4 | 0 |
-| nodes | edit | 16 | 3 | 3 |
+| nodes | edit | 37 | 3 | 6 |
 
 `ring` は配列の後に先頭と末尾を置く。長さ256と3のそれぞれについて挿入と取出しを
 各 seed で1,000件ずつ混ぜ、独立した `VecDeque` と突き合わせる。長さ3の並行試験では
@@ -433,8 +433,8 @@ STM_REPLAY="$(grep -m1 '^search-swap ' target/stm-opacity/nodes-tl2-bounded.txt)
 復元し、切り離したノードの値とリンクも照合する。8件目での一致には16セル、
 続きの有無の判定には17セルが必要になる。左右の子は3ノードの木で別に確認する。
 `child` の静的上限は左右両方の命令を合算して4読取、実行時は片側の最大2読取。
-`edit` は単一セルと右リンクまたは値の位置を重ねる。不正な符号を自分で書いた場合も
-参照の読取時に拒否し、先行するルート更新ごと破棄する。
+`edit` は `value`、`left`、`right` を選んで更新する。右の子に範囲外の番号を指定すると
+`node` が `OutOfBounds` を返し、先行するルート更新も破棄する。
 
 `nodes-<方式ID>.txt` は同じ先頭の切離し、先頭2個の交換と探索、不正な末尾リンクに
 達する探索と切離しを記録する。初期リストは2件、各試行は読書き合計最大6回。
@@ -447,16 +447,16 @@ STM_REPLAY="$(grep -m1 '^search-swap ' target/stm-opacity/nodes-tl2-bounded.txt)
 
 ### 固定プールと空き管理
 
-`Stm::<B, N>::with_pool::<L, D, FreeList>(base)` で1つのプールを予約し、
-`db.pool_for_worker(worker)` を各取引に渡す。複数のプール引数は同じ形状の同じ予約に束縛する。予約外には通常のハンドルも作れる。
-先頭の2セルは root、tail。その後にノードごとの状態、値、D 個のリンクを置く。
+[参照フィールド](../../plan/node_references.md)を持つ型 T では `Stm::<B, N>::with_typed_pool::<L, T, FreeList>(base)` で1つのプールを予約し、
+`db.pool_for_worker(worker)` を各取引に渡す。スカラーの `with_pool::<L, FreeList>` では複数のプール引数を同じ形状の同じ予約に束縛する。予約外には通常のハンドルも作れる。
+先頭の2セルは root、tail。その後にノードごとの状態1セルと参照を含む全フィールド C セルを置く。
 状態は `(世代 << 1) | 使用中フラグ`、参照は `(世代 << b) | 1始まりの番号` で、
 `b` は L のビット長。空は0。FreeList は末尾1セルに空き先頭の番号を置き、
-空きノードの第1リンクに次の番号を持つ。
+空きノードの最終語に次の番号を持つ。
 
 `stm-ir` の検証器が生成した固定手順を命令ごとに数える。例えば FreeList の
 `alloc` は先頭読取、候補検査、状態読取、空き検査、次番号読取、番号検査、
-先頭更新、世代更新の計算、状態更新、値と全リンクのゼロ書込の順で `10 + D` 命令。
+先頭更新、世代更新の計算、状態更新、値と全リンクのゼロ書込の順で `9 + C` 命令。
 状態の再確認を要する場所解決や書込にも予算がかかる。空を許す場所で0を復号したときは
 状態読取と世代照合を短絡する。表の `I` は展開後の全命令数、`K` は前方分岐を含む
 最長経路、`regs` は内部読取の一時レジスタを含む。各方式の定数は
@@ -520,9 +520,9 @@ cargo +stable test --locked -p stm-conformance --release --features wide --test 
 
 | 方式と操作 | 命令数 | 読取 | 書込 |
 |---|---:|---:|---:|
-| Bitmap 確保 | 2m + 7 + D | m + 1 | 3 + D |
+| Bitmap 確保 | 2m + 6 + C | m + 1 | 2 + C |
 | Bitmap 解放 | 7 | 2 | 2 |
-| HierarchicalBitmap 確保 | 5h + 4 + D | h + 1 | h + 2 + D |
+| HierarchicalBitmap 確保 | 5h + 3 + C | h + 1 | h + 1 + C |
 | HierarchicalBitmap 解放 | 4h + 3 | h + 1 | h + 1 |
 
 `words::changeL` は0で取出し、他の入力で追加する取引。L は31、32、33、1023、
@@ -551,7 +551,7 @@ cargo +stable test --locked -p stm-conformance --release --features wide --test 
 
 `stm::WorkerFreeList<S>` はノード i をリスト `(i - 1) % S` に割り当てる。
 管理領域は S 個の先頭番号。初期状態は各リスト内で昇順、返却は常に所属リストの
-先頭に行う。空きノードの第1リンクを次の番号に使う。確保は固定した
+先頭に行う。空きノードの最終語を次の番号に使う。確保は固定した
 `worker_id % S` から順に調べ、最後のリストから先頭に戻る。
 1要求の試行中も再試行間も論理ワーカー番号は変化しない。頭の番号、リンク先ともに
 範囲とリストの所属を確認し、世代を使い切った候補は飛ばさない。
@@ -562,7 +562,7 @@ cargo +stable test --locked -p stm-conformance --release --features wide --test 
 必要になる。ホストで同じ既定構成を調べるには `stm_compiler::Selection::WorkerLists`、
 固定構成を調べるには `stm_ir::PoolPolicy::WorkerFreeList(S)` を `compile_for` に渡す。
 
-確保は最大 `2S + 8 + D` 命令、読取 `S + 2` 回、書込 `3 + D` 回。
+確保は最大 `2S + 7 + C` 命令、読取 `S + 2` 回、書込 `2 + C` 回。
 解放は8命令、読取2回、書込3回。管理対象の探索費は確保 O(S)、解放 O(1)。
 既読ログの照合費は別途必要で、空のログから全リストを調べると最悪 O(S²) になる。
 初期化以外に S 個の先頭を丸ごとコピーする操作はない。
@@ -603,15 +603,15 @@ cargo +stable test --locked -p stm-conformance --test pool_faults
 
 | 構造 | プール | 追加 | 削除 | 境界と順序 |
 |---|---|---|---|---|
-| スタック | `Pool<4, 1>` | `push` | `pop` | 最後に追加した値を返す |
-| FIFO | `Pool<4, 1>` | `enqueue` | `dequeue` | 最初に追加した値を返す。空からの追加と最後の削除では root と tail を同時更新 |
-| 単方向リスト | `Pool<4, 1>` | `prepend` | `erase` | 先頭に追加。先頭から最大3件で最初の一致を1件削除。未探索の4件目が残れば `Aborted(3)` |
-| 二分探索木 | `Pool<3, 2>` | `insert` | `remove` | 根と左右の葉まで。孫の追加が必要なら `Aborted(3)`。2子の根を消すときは右部分木の最小キーを根に移し、元の右の葉を外して解放 |
+| スタック | `Pool<4, ListNode>` | `push` | `pop` | 最後に追加した値を返す |
+| FIFO | `Pool<4, ListNode>` | `enqueue` | `dequeue` | 最初に追加した値を返す。空からの追加と最後の削除では root と tail を同時更新 |
+| 単方向リスト | `Pool<4, ListNode>` | `prepend` | `erase` | 先頭に追加。先頭から最大3件で最初の一致を1件削除。未探索の4件目が残れば `Aborted(3)` |
+| 二分探索木 | `Pool<3, TreeNode>` | `insert` | `remove` | 根と左右の葉まで。孫の追加が必要なら `Aborted(3)`。2子の根を消すときは右部分木の最小キーを根に移し、元の右の葉を外して解放 |
 
 追加とキー指定の削除は変更したときに1を返す。リストと木で調べ終えた不在、木の重複挿入は
 変更せずに0を返す。木は重複判定、探索境界の判定、確保の順。空の取出しと確保時の枯渇は
 `WouldBlock`。0と `u32::MAX` も通常の値・キーとして扱う。
-木では左リンクを0、右リンクを1とする。両子が常に葉であることは空から帰納的に保たれる。
+木では左右の参照を `left` と `right` に格納する。両子が常に葉であることは空から帰納的に保たれる。
 リストの4件目の探索や孫の挿入と後継の探索を同じ手順で展開すると64レジスタを超える。
 この境界を越える入力で失敗しても、探索した部分の変更は残らない。
 
@@ -799,16 +799,16 @@ STM_REPLAY="$(grep '^integers-i64-rem ' target/stm-opacity/integers-tl2-bounded.
 ## 型付き Arena
 
 [readings](../stm-workloads/src/readings.rs) は `Reading { id: u32, value: u32 }` を
-`Arena<2, 1, Reading>` に格納する。先頭が0なら `[root, id0, value0, link0, id1, value1, link1]`
-の7セル。ゼロ初期化はストア構築時の1回だけで、`typed_arena()` は同じ予約へのハンドルを返す。
+`Arena<2, Node>` の `item` フィールドに格納する。先頭が0なら `[root, id0, value0, next0, id1, value1, next1]`
+の7セル。`with_typed_arena` では構築時に一度ゼロ初期化し、`typed_arena()` は同じ予約へのハンドルを返す。
 予約は1件まで。型・所属・形の違いはコンパイル時に、別ストアのハンドルは `bind` で
 `ForeignStore` として拒否する。予約と重なる変数・配列・従来の Arena は `OutOfBounds`。
 予約領域の外では従来どおりそれらを重ねられる。
 
 ```rust
-use stm_workloads::readings::{Context, Reading, Stm, replace};
+use stm_workloads::readings::{Context, Node, Reading, Stm, replace};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
-    let db = Stm::<B, 7>::with_typed_arena::<2, 1, Reading>(0)?;
+    let db = Stm::<B, 7>::with_typed_arena::<2, Node>(0)?;
     let x = Reading { id: 1, value: 10 };
     let call = replace::bind(&db, db.typed_arena()?, x)?;
     let mut cx = Context::<_, 2, 2>::new();
@@ -830,7 +830,7 @@ fn example<B: stm::Backend>() -> Result<(), stm::Error> {
 `replace` は各アクセスで1回だけ場所を解決し、宣言順に2セルずつ読む・書く。
 予算6では第1フィールドの書込後に `Budget`、書込容量1では第2フィールドで `WriteFull` となり、
 どちらも予約領域と隣接セルは不変。`observe` は全体の読取とフィールドごとの読取を選べる。
-`read(a[p].value).id` は両セルを読み、`read(a[p].value.id)` は先頭セルだけを読む。
+`read(a[p].item).id` は両セルを読み、`read(a[p].item.id)` は先頭セルだけを読む。
 `revise` は値全体を記録し、その値をフィールドごとに読み直して更新し、最後に全体を返す。
 このため読取は全て保留中の書込で満たせる。表の上限は全分岐と再アクセスを含めて算出した。
 `connect` は root とリンクを書き、`follow` はそれらをたどって次の値を得る。
@@ -854,15 +854,15 @@ STM_REPLAY="$(grep '^readings-fields ' target/stm-opacity/readings-tl2-bounded.t
 ## 型付き Pool
 
 [chains](../stm-workloads/src/chains.rs) の `prepend` と `pop` は
-`Pool<4, 1, Reading>` の先頭に追加・取出しを行う。空なら `pop` は `WouldBlock`。
+`Pool<4, ListNode>` の先頭に追加・取出しを行う。空なら `pop` は `WouldBlock`。
 FreeList で先頭が0なら19セルを使う。root と tail の後に
 `[状態, id, value, link]` が4組、その後に空きリストの先頭が続く。
 使用中の参照は番号と世代を含み、空きノードの link は次の空き番号を保持する。
 
 ```rust
-use stm_workloads::chains::{Context, Reading, Stm, pop, prepend};
+use stm_workloads::chains::{Context, ListNode, Reading, Stm, pop, prepend};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
-    let db = Stm::<B, 19>::with_typed_pool::<4, 1, Reading, stm::FreeList>(0)?;
+    let db = Stm::<B, 19>::with_typed_pool::<4, ListNode, stm::FreeList>(0)?;
     let mut cx = Context::<_, 11, 9>::new();
     let policy = stm::Policy::max_attempts(3)?;
     let x = Reading { id: 1, value: 10 };
@@ -874,7 +874,7 @@ fn example<B: stm::Backend>() -> Result<(), stm::Error> {
 }
 ```
 
-`install`、`peek`、`exchange`、`cycle` は別ストアの `Pool<1, 2, Reading>` 用。
+`install`、`peek`、`exchange`、`cycle` は別ストアの `Pool<1, TreeNode>` 用。
 全方式で8セルを使う。`install` は確保直後に両リンクが空であることを調べ、
 新しい値を書き込む前に読んだ初期値を返す。`peek` は全体またはフィールド単位で読む。
 `exchange` はモード0で全体、1で第2フィールドを更新し、更新後の値を返す。
@@ -948,9 +948,9 @@ STM_REPLAY="$(grep '^chains-worker-fields ' target/stm-opacity/chains-tl2-bounde
 根の番号は変わらない。
 
 ```rust
-use stm_workloads::chains::{Context, Reading, Stm, insert, remove};
+use stm_workloads::chains::{Context, Reading, Stm, TreeNode, insert, remove};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
-    let db = Stm::<B, 18>::with_typed_pool::<3, 2, Reading, stm::FreeList>(0)?;
+    let db = Stm::<B, 18>::with_typed_pool::<3, TreeNode, stm::FreeList>(0)?;
     let mut cx = Context::<_, 18, 18>::new();
     let policy = stm::Policy::max_attempts(3)?;
     for (id, value) in [(2, 20), (1, 10), (3, 30)] {
@@ -1008,7 +1008,7 @@ STM_REPLAY="$(grep '^catalog-worker-successor ' target/stm-opacity/catalog-tl2-b
 ```rust
 use stm_workloads::samples::{Context, Sample, Stm, assign, fetch};
 fn example<B: stm::Backend>() -> Result<(), stm::Error> {
-    let db = Stm::<B, 9>::with_typed_arena::<2, 1, Sample>(0)?;
+    let db = Stm::<B, 7>::with_typed_arena::<2, Sample>(0)?;
     let nodes = db.typed_arena()?;
     let x = Sample { valid: true, count: 4_294_967_298 };
     let mut cx = Context::<_, 3, 3>::new();
@@ -1017,14 +1017,14 @@ fn example<B: stm::Backend>() -> Result<(), stm::Error> {
     assert_eq!(set.run(&mut cx, policy).result?, Sample { valid: false, count: 0 });
     let get = fetch::bind(&db, db.typed_arena()?, 0, true)?;
     assert_eq!(get.run(&mut cx, policy).result?, x);
-    assert_eq!(db.into_values(), [0, 1, 2, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(db.into_values(), [0, 1, 2, 1, 0, 0, 0]);
     Ok(())
 }
 ```
 
 `Packet` は宣言順に `bool, i32, u32, i64, bool, u64` の6成分を8セルに格納する。
-符号付き整数は2の補数で表す。`revise_packet` は旧値を読み、root と第2リンクを対象ノードに向け、
-全体またはフィールドごとに書き込む。この Arena は21セル。単一の64ビットフィールドを
+符号付き整数は2の補数で表す。`revise_packet` は旧値を読み、root と `next`を対象ノードに向け、
+全体またはフィールドごとに書き込む。この Arena は19セル。単一の64ビットフィールドを
 選んだときはその2語だけを読み書きする。配置と命令の内訳は
 [符号化と課金](../../plan/typed_nodes.md#n4-の符号化と課金)を参照。
 
@@ -1034,16 +1034,16 @@ fn example<B: stm::Backend>() -> Result<(), stm::Error> {
 | fetch | 19 | 14 | 11 | 6 | 0 |
 | revise_packet | 61 | 38 | 44 | 8 | 18 |
 
-`Pool<1, 2, Sample>` は全方式で9セル。`start` は1件を確保し、ゼロ化された値と
+`Pool<1, SampleNode>` は全方式で9セル。`start` は1件を確保し、ゼロ化された値と
 両リンクを確認してから格納する。`inspect` は値を読み、`publish` のモード0と1は
 全体またはフィールド単位で書き込んで全体を読み返す。モード2は `count` の右辺で
 解放・再確保するため、符号化後の宛先検査が `InvalidRef` を返す。モード3は書込記録後に
 `Aborted(7)` で中止する。`recycle` は値を取り出して解放し、`remove=false` なら
 再確保して初期値を返す。空の読取・更新・解放と満杯時の確保は `WouldBlock` になる。
 
-`Pool<2, 2, Packet>` のスタックは第2リンクを使う。`push_packet` は確保後の初期値を返し、
+`Pool<2, PacketNode>` のスタックは `next`を使う。`push_packet` は確保後の初期値を返し、
 `take_packet` は各フィールドを読んでから先頭を外す。WorkerFreeList の分割数は
-Sample で1、Packet で2。スタックの予約は WorkerFreeList で26セル、他の方式で25セル。
+SampleNode で1、PacketNode で2。スタックの予約は WorkerFreeList で24セル、他の方式で23セル。
 各欄は I / レジスタ数 / K / R / W。分岐の組合せや同じセルへの再アクセスを含む静的上限を示す。
 
 | 取引 | FreeList | Bitmap | HierarchicalBitmap | WorkerFreeList |
@@ -1052,7 +1052,7 @@ Sample で1、Packet で2。スタックの予約は WorkerFreeList で26セル�
 | inspect | 35/20/23/9/0 | 35/20/23/9/0 | 35/20/23/9/0 | 35/20/23/9/0 |
 | publish | 113/50/61/9/9 | 111/52/59/9/9 | 111/50/59/9/9 | 113/51/61/9/9 |
 | recycle | 84/39/82/9/9 | 82/41/80/9/9 | 82/39/80/9/9 | 84/40/82/9/9 |
-| push_packet | 82/38/82/20/22 | 81/40/81/19/22 | 81/38/81/19/22 | 84/40/84/21/22 |
+| push_packet | 81/38/81/20/21 | 80/40/80/19/21 | 80/38/80/19/21 | 83/40/83/21/21 |
 | take_packet | 69/37/68/22/4 | 68/37/67/22/3 | 68/37/67/22/3 | 69/37/68/22/4 |
 
 全体の読取は全語を読んでから、宣言順にすべての真偽値を検査し、各成分を復元する。
@@ -1074,7 +1074,7 @@ Sample で1、Packet で2。スタックの予約は WorkerFreeList で26セル�
 
 | 取引 | FreeList | Bitmap | HierarchicalBitmap | WorkerFreeList |
 |---|---|---|---|---|
-| adjust_pool | 38/20/38/9/3 | 38/20/38/9/3 | 38/20/38/9/3 | 38/20/38/9/3 |
+| adjust_pool | 38/20/38/7/3 | 38/20/38/7/3 | 38/20/38/7/3 | 38/20/38/7/3 |
 
 有限探索は各方式で2ワーカー各1試行、途中交代は最大2回。初期値・試行ごとの読書きの
 合計上限・選択列を次のファイルに記録する。上位語を読む前に相手が更新した場合や、
@@ -1083,8 +1083,8 @@ Sample で1、Packet で2。スタックの予約は WorkerFreeList で26セル�
 | ファイル名末尾が `<方式ID>.txt` の記録 | セル数 | 場面数 | 読書き合計の最大値 |
 |---|---:|---:|---:|
 | `samples-` | 9 | 42 | 32 |
-| `samples-packet-` | 21 | 1 | 18 |
-| `samples-stack-` | 26 | 4 | 43 |
+| `samples-packet-` | 19 | 1 | 18 |
+| `samples-stack-` | 24 | 4 | 42 |
 | `samples-failure-` | 9 | 10 | 13 |
 
 ```sh
@@ -1110,7 +1110,7 @@ STM_REPLAY="$(grep '^samples-failure-worker-invalid ' target/stm-opacity/samples
 
 [実ストアの比較](tests/segmented_matrix.rs) は7バックエンドそれぞれで
 FreeList、Indexed、Bitmap、HierarchicalBitmap、WorkerFreeList<4> を使う。
-[取引](tests/segmented_matrix/program.rs) は2語の構造体、リンク2本、1区画2ノード、
+[取引](tests/segmented_matrix/program.rs) は2語の `item` と参照フィールド `next`、`saved` を持ち、1区画2ノード、
 最大3区画。固定部17語のうちヘッダの開始は WorkerFreeList が0、他方式が3。
 `db.pool_for_worker(worker)` で選んだワーカーを各要求に渡す。通常の作業領域と
 `SizedManager` はいずれも R=W=32、初回を含む試行上限は2。
@@ -1180,7 +1180,7 @@ cargo +stable test --release --locked -p stm-conformance --test segmented_matrix
   全語を照合し、生成した pop で解放する。リストから先頭・途中・末尾や連続する番号を
   外す場合と、Indexed で交互に残る番号を順に詰め直す場合を含む。
   回収直後は残った範囲だけを満杯にして不足を確認し、再追加後も重複なく満杯まで使う。
-- 生成した remember は生き残るノードの第2リンクに意図的に旧参照を残し、末尾最後の
+- 生成した remember は生き残るノードの `saved` に意図的に旧参照を残し、末尾最後の
   ノードを解放する。明示中止時には回収できず、確定後はすぐ回収できる。別の確保が
   先行すれば回収できない。旧参照を保持したまま未公開時、再公開直後、同一番号の再確保後に
   probe でたどり、いずれも `InvalidRef` を確認する。同時に残存参照と新規参照で値を読める。
@@ -1237,7 +1237,7 @@ K=H の場合だけ L 個の u32。退役中は実体1区画分を別に計上�
 ## 区画をまたぐ型付きリスト
 
 [seglist](../stm-workloads/src/seglist.rs) は区画版の各方式で使用できる。以下の試験は FreeList を使う。
-アプリでは `PoolStore<B,14,2,1,1,seglist::Record>` を1区画で初期化し、
+アプリでは `PoolStore<B,14,2,1,seglist::Node>` を1区画で初期化し、
 `seglist::Context::<B,14,10>::new()` をワーカーごとに用意する。
 両フィールドに同じ `u32` を入れ、`seglist::push::bind(&db, db.pool(), x)` で先頭に加える。
 `pop` は先頭のレコードを返す。1区画1ノードなので2件目の追加で空き不足になる。

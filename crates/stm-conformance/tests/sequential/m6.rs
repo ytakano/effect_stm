@@ -143,7 +143,9 @@ fn list<B: Backend>() {
     assert!(nodes::contains8::K.max(nodes::swap_front::K) <= policy.instruction_budget());
     for seed in 1..=100 {
         let mut cells = inputs::list_cells(0);
-        let db = nodes::Stm::<Inspect<B>, N>::new(cells);
+        let db =
+            nodes::Stm::<Inspect<B>, N>::with_typed_arena_initial::<32, nodes::ListNode>(0, cells)
+                .unwrap();
         let mut cx = nodes::Context::<_, R, W>::new();
         let mut swaps = 0;
         let mut counts = [0; 9];

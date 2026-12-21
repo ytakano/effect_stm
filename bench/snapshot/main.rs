@@ -14,6 +14,8 @@ use stm_backends::{GlobalLock, Norec, Tl2};
 use stm_host::{GrowthError, Manager, PoolStore, Spare, TrimOutcome};
 use stm_spi::{Attempt, SegmentedBackend, SegmentedStore};
 
+// The historical comparison tree predates named reference fields.
+#[cfg(not(feature = "named-fields"))]
 stm::stm_module! {
     pub mod workload {
         pub transaction push(p: SegmentedPool<2,1,1>, x: u32) -> u32 {
@@ -32,7 +34,31 @@ stm::stm_module! {
     }
 }
 
+#[cfg(not(feature = "named-fields"))]
 type Db<B> = PoolStore<B, { header::WORDS }, 2, 1, 1>;
+
+#[cfg(feature = "named-fields")]
+stm::stm_module! {
+    pub mod workload {
+        pub struct Node { value: u32, next: Ref<Node> }
+        pub transaction push(p: SegmentedPool<2,1,Node>, x: u32) -> u32 {
+            let fresh = alloc(p);
+            write(p[fresh].value, x);
+            write(p[fresh].next, read(p.root));
+            write(p.root, fresh);
+            x
+        }
+
+        pub transaction peek(p: SegmentedPool<2,1,Node>) -> u32 {
+            let first = read(p.root);
+            if is_null(first) { retry(); }
+            read(p[first].value)
+        }
+    }
+}
+
+#[cfg(feature = "named-fields")]
+type Db<B> = PoolStore<B, { header::WORDS }, 2, 1, workload::Node>;
 type Context<B> = workload::Context<B, 16, 12>;
 const ATTEMPTS: u32 = 8;
 const MANAGER_ATTEMPTS: u32 = 128;

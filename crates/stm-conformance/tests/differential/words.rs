@@ -30,7 +30,6 @@ macro_rules! first_bit {
                 words::$tx,
                 $manager,
                 $l,
-                1,
                 64,
                 16,
                 cells,
@@ -42,7 +41,7 @@ macro_rules! first_bit {
             route(&empty, first, &[], &[]);
             assert!(empty.attempts[0].writes.is_empty());
 
-            let inserted = pool_case!(words::$tx, $manager, $l, 1, 64, 16, cells, 0, 0, [1], Ok(1));
+            let inserted = pool_case!(words::$tx, $manager, $l, 64, 16, cells, 0, 0, [1], Ok(1));
             route(&inserted, first, $reads, &[0]);
             assert_eq!(model.apply(Request::Put(0)), Ok(1));
             assert_eq!(inserted.cells, model.cells(0));
@@ -53,7 +52,6 @@ macro_rules! first_bit {
                 words::$tx,
                 $manager,
                 $l,
-                1,
                 64,
                 1,
                 cells,
@@ -72,7 +70,6 @@ macro_rules! first_bit {
                 words::$tx,
                 $manager,
                 $l,
-                1,
                 $short,
                 16,
                 cells,
@@ -111,7 +108,7 @@ macro_rules! last_bit {
                         assert_eq!(e, stm::Error::WouldBlock);
                         Fault::WouldBlock
                     });
-                    let trace = pool_case!(words::$tx, M, $l, 1, 64, 16, cells, 0, 0, [insert], result);
+                    let trace = pool_case!(words::$tx, M, $l, 64, 16, cells, 0, 0, [insert], result);
                     assert_eq!(trace.cells, model.cells(0));
                     model.check(&trace.cells, 0);
                     let all: Vec<_> = (0..=$leaf).collect();
@@ -150,7 +147,6 @@ fn stop_propagation_at_the_first_unchanged_summary() {
                 words::change1025,
                 HierarchicalBitmap,
                 1025,
-                1,
                 64,
                 16,
                 cells,
@@ -165,7 +161,6 @@ fn stop_propagation_at_the_first_unchanged_summary() {
                 words::change1025,
                 HierarchicalBitmap,
                 1025,
-                1,
                 64,
                 16,
                 trace.cells,
@@ -195,7 +190,6 @@ fn invalid_leaf_or_parent_is_never_followed() {
             words::change1025,
             HierarchicalBitmap,
             1025,
-            1,
             64,
             16,
             initial,
@@ -216,7 +210,6 @@ fn invalid_leaf_or_parent_is_never_followed() {
         words::change33,
         Bitmap,
         33,
-        1,
         64,
         16,
         cells,
@@ -238,7 +231,6 @@ fn log_exhaustion_before_and_during_propagation() {
         words::change1025,
         HierarchicalBitmap,
         1025,
-        1,
         64,
         2,
         cells,
@@ -254,7 +246,6 @@ fn log_exhaustion_before_and_during_propagation() {
         words::change1025,
         HierarchicalBitmap,
         1025,
-        1,
         64,
         4,
         full,
@@ -273,7 +264,6 @@ fn log_exhaustion_before_and_during_propagation() {
         words::change1025,
         Bitmap,
         1025,
-        1,
         32,
         16,
         cells,
@@ -297,7 +287,6 @@ fn flat_scan_stops_at_the_second_word() {
         words::change1025,
         Bitmap,
         1025,
-        1,
         64,
         16,
         initial,

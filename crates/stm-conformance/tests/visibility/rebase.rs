@@ -74,7 +74,7 @@ renamed::stm_module! {
             write(x, next);
             next
         }
-        pub transaction insert(p: Pool<1,1>) -> u32 {
+        pub transaction insert(p: Pool<1>) -> u32 {
             let q = alloc(p);
             write(p.root,q);
             1
@@ -105,7 +105,7 @@ fn main() {
         ),
         (
             "pool",
-            "let mut db = m::Stm::<Tl2,16>::with_pool::<1,1,FreeList>(0).unwrap();
+            "let mut db = m::Stm::<Tl2,16>::with_pool::<1,FreeList>(0).unwrap();
              let p = db.pool_for_worker(0).unwrap();",
             "let _ = m::insert::bind(&db, p).unwrap();",
             "db.rebase().unwrap();",
@@ -165,14 +165,14 @@ use stm_backends::Norec;
 use stm_host::{Manager, PoolStore, Resumed};
 renamed::stm_module! {
     pub mod m {
-        pub transaction push(p: SegmentedPool<2,1,1>) -> u32 {
+        pub transaction push(p: SegmentedPool<2,1>) -> u32 {
             let x = alloc(p);
             write(p.root, x);
             1
         }
     }
 }
-fn exercise(mut db: PoolStore<Norec,14,2,1,1>, shortage: SegmentedError) {
+fn exercise(mut db: PoolStore<Norec,14,2,1>, shortage: SegmentedError) {
     let policy = Policy::max_attempts(1).unwrap();
     let mut manager = Manager::<Norec>::new(policy).unwrap();
     BODY
@@ -236,7 +236,7 @@ fn main() {}
         ),
         (
             "unsupported",
-            "let mut global = PoolStore::<GlobalLock,14,2,1,1>::try_new([0;14],1,4096).unwrap(); global.rebase().unwrap();",
+            "let mut global = PoolStore::<GlobalLock,14,2,1>::try_new([0;14],1,4096).unwrap(); global.rebase().unwrap();",
             "E0599",
             "`rebase`",
         ),

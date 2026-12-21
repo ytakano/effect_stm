@@ -2,7 +2,9 @@
 //! payloads, and independently walk the live chain in logical order.
 use super::*;
 use crate::pool_oracle::{Allocator, Scheme, Strategy, for_managers};
-use stm_workloads::chains::{Context, Reading, Stm, cycle, exchange, install, peek, pop, prepend};
+use stm_workloads::chains::{
+    Context, ListNode, Reading, Stm, TreeNode, cycle, exchange, install, peek, pop, prepend,
+};
 
 use super::fixture::{Fixture, from_snapshot};
 
@@ -95,7 +97,7 @@ fn one<B: Backend>() -> Result<(), Error> {
     use Request::*;
     let policy = Policy::max_attempts(3)?;
     for_managers!(1, |M| {
-        let initial = Stm::<B, 10>::with_typed_pool::<1, 2, Reading, M>(1)?.into_values();
+        let initial = Stm::<B, 10>::with_typed_pool::<1, TreeNode, M>(1)?.into_values();
         assert_eq!(
             initial,
             Allocator::<1, 2>::new(M::SCHEME).payload_cells(1, 0, 0, &[[0; 2]])
@@ -103,7 +105,7 @@ fn one<B: Backend>() -> Result<(), Error> {
         for seed in 1..=100 {
             let mut rng = Samples(seed);
             let db = from_snapshot(guarded(initial), || {
-                Stm::<Fixture<Inspect<B>>, 10>::with_typed_pool::<1, 2, Reading, M>(1)
+                Stm::<Fixture<Inspect<B>>, 10>::with_typed_pool::<1, TreeNode, M>(1)
             })?;
             let mut cx = Context::<_, 8, 8>::new();
             let mut model = Slot {
@@ -209,7 +211,7 @@ impl Chain {
 fn four<B: Backend>() -> Result<(), Error> {
     let policy = Policy::max_attempts(3)?;
     for_managers!(4, |M| {
-        let initial = Stm::<B, 24>::with_typed_pool::<4, 1, Reading, M>(1)?.into_values();
+        let initial = Stm::<B, 24>::with_typed_pool::<4, ListNode, M>(1)?.into_values();
         assert_eq!(
             initial,
             Allocator::<4, 1>::new(M::SCHEME).payload_cells(1, 0, 0, &[[0; 2]; 4])
@@ -217,7 +219,7 @@ fn four<B: Backend>() -> Result<(), Error> {
         for seed in 1..=100 {
             let mut rng = Samples(seed);
             let db = from_snapshot(guarded(initial), || {
-                Stm::<Fixture<Inspect<B>>, 24>::with_typed_pool::<4, 1, Reading, M>(1)
+                Stm::<Fixture<Inspect<B>>, 24>::with_typed_pool::<4, ListNode, M>(1)
             })?;
             let mut cx = Context::<_, 22, 22>::new();
             let mut model = Chain {
@@ -296,67 +298,59 @@ fn reservations<B: Backend>() -> Result<(), Error> {
                 Scheme::Workers(n) => n,
                 _ => 1,
             };
-        let db = Stm::<B, 28>::with_typed_pool::<4, 1, Reading, M>(3)?;
+        let db = Stm::<B, 28>::with_typed_pool::<4, ListNode, M>(3)?;
         for i in 3..end {
             assert_eq!(db.tvar(i).err(), invalid);
         }
         for start in 1..end {
             assert_eq!(db.array::<3>(start).err(), invalid);
-            assert_eq!(db.arena::<1, 1>(start).err(), invalid);
+            assert_eq!(db.arena::<2>(start).err(), invalid);
         }
         assert_eq!(db.array::<28>(0).err(), invalid);
         for start in [0, end] {
             db.array::<3>(start)?;
-            db.arena::<1, 1>(start)?;
+            db.arena::<2>(start)?;
             for i in start..start + 3 {
                 db.tvar(i)?;
             }
         }
-        let other = Stm::<B, 28>::with_typed_pool::<4, 1, Reading, M>(3)?;
+        let other = Stm::<B, 28>::with_typed_pool::<4, ListNode, M>(3)?;
         assert_eq!(
             prepend::bind(&db, other.pool_for_worker(0)?, ZERO).err(),
             Some(Error::ForeignStore)
         );
         assert_eq!(other.into_values(), db.into_values());
         let size = end - 3;
-        Stm::<B, 28>::with_typed_pool::<4, 1, Reading, M>(28 - size)?;
+        Stm::<B, 28>::with_typed_pool::<4, ListNode, M>(28 - size)?;
         for base in [29 - size, usize::MAX - size + 1, usize::MAX] {
             assert_eq!(
-                Stm::<B, 28>::with_typed_pool::<4, 1, Reading, M>(base).err(),
+                Stm::<B, 28>::with_typed_pool::<4, ListNode, M>(base).err(),
                 invalid
             );
         }
         assert_eq!(
-            Stm::<B, 28>::with_typed_pool::<0, 1, Reading, M>(0).err(),
+            Stm::<B, 28>::with_typed_pool::<0, ListNode, M>(0).err(),
             invalid
         );
         assert_eq!(
-            Stm::<B, 28>::with_typed_pool::<1, 0, Reading, M>(0).err(),
-            invalid
-        );
-        assert_eq!(
-            Stm::<B, 28>::with_typed_pool::<1, 3, Reading, M>(0).err(),
-            invalid
-        );
-        assert_eq!(
-            Stm::<B, 28>::with_typed_pool::<{ 1 << 31 }, 1, Reading, M>(0).err(),
+            Stm::<B, 28>::with_typed_pool::<{ 1 << 31 }, ListNode, M>(0).err(),
             invalid
         );
     });
     assert_eq!(
-        Stm::<B, 28>::with_typed_pool::<4, 1, Reading, stm::WorkerFreeList<0>>(0).err(),
+        Stm::<B, 28>::with_typed_pool::<4, ListNode, stm::WorkerFreeList<0>>(0).err(),
         invalid
     );
     assert_eq!(
-        Stm::<B, 28>::with_typed_pool::<4, 1, Reading, stm::WorkerFreeList<5>>(0).err(),
+        Stm::<B, 28>::with_typed_pool::<4, ListNode, stm::WorkerFreeList<5>>(0).err(),
         invalid
     );
     assert_eq!(
-        Stm::<B, 18>::with_typed_pool::<4, 1, Reading, stm::FreeList>(0).err(),
+        Stm::<B, 18>::with_typed_pool::<4, ListNode, stm::FreeList>(0).err(),
         invalid
     );
 
-    let db = Stm::<Inspect<B>, 19>::with_typed_pool::<4, 1, Reading, stm::FreeList>(0)?;
+    let db = Stm::<Inspect<B>, 19>::with_typed_pool::<4, ListNode, stm::FreeList>(0)?;
     let mut initial = [0; 19];
     initial[5] = 2;
     initial[9] = 3;
@@ -384,7 +378,7 @@ fn reservations<B: Backend>() -> Result<(), Error> {
 }
 
 fn workers<B: Backend>() -> Result<(), Error> {
-    let db = Stm::<Inspect<B>, 22>::with_typed_pool::<4, 1, Reading, stm::WorkerFreeList<4>>(0)?;
+    let db = Stm::<Inspect<B>, 22>::with_typed_pool::<4, ListNode, stm::WorkerFreeList<4>>(0)?;
     let policy = Policy::max_attempts(3)?;
     let mut cx = Context::<_, 22, 6>::new();
     let x = Reading {
@@ -423,7 +417,7 @@ fn typed_pool_reservation_and_worker_wraparound() -> Result<(), Error> {
 #[test]
 fn typed_pool_size_checks_precede_initialization() {
     for_managers!(4, |M| {
-        type Pool = stm::TypedPool<4, 1, Reading, M>;
+        type Pool = stm::TypedPool<4, ListNode, M>;
         let original = [u32::MAX; 24];
         let mut cells = original;
         let max = usize::MAX;
@@ -443,7 +437,7 @@ fn typed_pool_size_checks_precede_initialization() {
         };
         expected[0] = u32::MAX;
         expected[end..].fill(u32::MAX);
-        Pool::initialize_with_cells(&mut cells, 1, 2).unwrap();
+        Pool::initialize_with_cells(&mut cells, 1, 3).unwrap();
         assert_eq!(cells, expected);
     });
 }

@@ -16,15 +16,15 @@ use stm_workloads::bank;
 
 stm::stm_module! {
     pub mod nodes {
-        pub transaction insert(p: SegmentedPool<64,16,1>, value: u32) -> u32 {
+        pub transaction insert(p: SegmentedPool<64, 16>, value: u32) -> u32 {
             let q = alloc(p);
-            write(p[q].value, value);
+            write(p[q], value);
             write(p.root, q);
-            read(p[q].value)
+            read(p[q])
         }
-        pub transaction lookup(p: SegmentedPool<64,16,1>) -> u32 {
+        pub transaction lookup(p: SegmentedPool<64, 16>) -> u32 {
             let q = read(p.root);
-            read(p[q].value)
+            read(p[q])
         }
     }
 }
@@ -155,7 +155,7 @@ fn fixed<B: Rebase, const N: usize>(workers: usize) -> [u128; 3] {
     sample
 }
 
-type Pool<B> = PoolStore<B, 14, 64, 16, 1>;
+type Pool<B> = PoolStore<B, 14, 64, 16>;
 
 fn snapshot<B: SegmentedRebase>(db: &Pool<B>, cells: usize, after_insert: bool) -> Vec<u32> {
     let mut scratch = B::scratch::<2, 0>();
@@ -197,7 +197,7 @@ fn segmented<B: SegmentedRebase>(workers: usize, segments: usize) -> [u128; 3] {
         (update.result, update.attempts, update.conflicts),
         (Ok(VALUE), 1, 0)
     );
-    let cells = 14 + segments * 16 * 3;
+    let cells = 14 + segments * 16 * 2;
     let before = snapshot(&db, cells, true);
     let sample = cycle(
         &mut db,

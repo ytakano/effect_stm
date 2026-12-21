@@ -208,7 +208,11 @@ fn m6_array_sum8_without_a_shared_log() {
 }
 
 fn list<B: Backend>(seed: u64, limit: u32) {
-    let db = nodes::Stm::<B, N>::new(inputs::list_cells(0));
+    let db = nodes::Stm::<B, N>::with_typed_arena_initial::<32, nodes::ListNode>(
+        0,
+        inputs::list_cells(0),
+    )
+    .unwrap();
     let start = Barrier::new(2);
     let policy = policy(limit);
     let worker = |id| {

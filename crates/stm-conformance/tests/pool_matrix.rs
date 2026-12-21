@@ -139,7 +139,7 @@ fn suite<B: Backend>() -> Vec<Record> {
     let mut records = Vec::new();
     let policy = Policy::max_attempts(3).unwrap();
     for_managers!(1, |M| {
-        let db = pools::Stm::<Inspect<B>, 8>::with_pool::<1, 1, M>(1).unwrap();
+        let db = pools::Stm::<Inspect<B>, 8>::with_typed_pool::<1, pools::Node, M>(1).unwrap();
         let mut cx = pools::Context::<_, 6, 6>::new();
         records.push(run::<B, 1, 8>(
             M::SCHEME,
@@ -158,7 +158,7 @@ fn suite<B: Backend>() -> Vec<Record> {
         assert_eq!(Inspect::<B>::snapshot(), db.into_values());
     });
     for_managers!(4, |M| {
-        let db = pools::Stm::<Inspect<B>, 20>::with_pool::<4, 1, M>(1).unwrap();
+        let db = pools::Stm::<Inspect<B>, 20>::with_typed_pool::<4, pools::Node, M>(1).unwrap();
         let mut cx = pools::Context::<_, 18, 18>::new();
         records.push(run::<B, 4, 20>(
             M::SCHEME,

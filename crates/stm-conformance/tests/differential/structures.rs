@@ -26,7 +26,7 @@ fn g02_g04_stack_queue_and_list() {
             let (model, initial, expected) = prepare(kind, M::SCHEME, values, op);
             macro_rules! run {
                 ($tx:ident $(, $arg:expr)?) => {
-                    pool_case!(structures::$tx, M, 4, 1, 18, 18, initial, 1, 0, [$($arg)?], expected)
+                    pool_case!(structures::$tx, M, 4, 18, 18, initial, 1, 0, [$($arg)?], expected)
                 };
             }
             let trace = match op {
@@ -53,7 +53,6 @@ fn g02_g04_tree_children_and_successor() {
                     structures::insert,
                     M,
                     3,
-                    2,
                     18,
                     18,
                     initial,
@@ -66,7 +65,6 @@ fn g02_g04_tree_children_and_successor() {
                     structures::remove,
                     M,
                     3,
-                    2,
                     18,
                     18,
                     initial,
@@ -87,13 +85,12 @@ fn g02_g04_tree_children_and_successor() {
 #[test]
 fn g02_g04_structure_capacity_after_buffered_writes() {
     macro_rules! limits {
-        ($m:ty, $tx:ident, $len:literal, $d:literal, $r:literal, $values:expr, $args:tt) => {{
+        ($m:ty, $tx:ident, $len:literal, $r:literal, $values:expr, $args:tt) => {{
             let initial = $values;
             let write = pool_case!(
                 structures::$tx,
                 $m,
                 $len,
-                $d,
                 18,
                 2,
                 initial,
@@ -107,7 +104,6 @@ fn g02_g04_structure_capacity_after_buffered_writes() {
                 structures::$tx,
                 $m,
                 $len,
-                $d,
                 $r,
                 18,
                 initial,
@@ -121,16 +117,16 @@ fn g02_g04_structure_capacity_after_buffered_writes() {
     }
     for_managers!(4, |M| {
         let image = |kind, values: &[u32]| Model::seeded(kind, M::SCHEME, values).cells::<20>(1);
-        limits!(M, push, 4, 1, 3, image(Kind::Stack, &[1]), [2]);
-        limits!(M, enqueue, 4, 1, 3, image(Kind::Queue, &[1]), [2]);
-        limits!(M, prepend, 4, 1, 3, image(Kind::List, &[1]), [2]);
-        limits!(M, pop, 4, 1, 5, image(Kind::Stack, &[1, 2]), []);
-        limits!(M, dequeue, 4, 1, 5, image(Kind::Queue, &[1, 2]), []);
-        limits!(M, erase, 4, 1, 8, image(Kind::List, &[1, 2, 3]), [2]);
+        limits!(M, push, 4, 3, image(Kind::Stack, &[1]), [2]);
+        limits!(M, enqueue, 4, 3, image(Kind::Queue, &[1]), [2]);
+        limits!(M, prepend, 4, 3, image(Kind::List, &[1]), [2]);
+        limits!(M, pop, 4, 5, image(Kind::Stack, &[1, 2]), []);
+        limits!(M, dequeue, 4, 5, image(Kind::Queue, &[1, 2]), []);
+        limits!(M, erase, 4, 8, image(Kind::List, &[1, 2, 3]), [2]);
     });
     for_managers!(3, |M| {
         let full = Model::seeded(Kind::Tree, M::SCHEME, &[5, 2, 8]).cells::<20>(1);
-        limits!(M, remove, 3, 2, 8, full, [5]);
+        limits!(M, remove, 3, 8, full, [5]);
         // Insert checks the search path before allocation, then reads only
         // its own pending node and the previously read parent state.
         let one = Model::seeded(Kind::Tree, M::SCHEME, &[5]).cells::<20>(1);
@@ -138,7 +134,6 @@ fn g02_g04_structure_capacity_after_buffered_writes() {
             structures::insert,
             M,
             3,
-            2,
             18,
             2,
             one,
@@ -152,7 +147,6 @@ fn g02_g04_structure_capacity_after_buffered_writes() {
             structures::insert,
             M,
             3,
-            2,
             3,
             18,
             one,

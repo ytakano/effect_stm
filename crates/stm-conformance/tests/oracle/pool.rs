@@ -59,15 +59,15 @@ macro_rules! for_managers {
 pub(crate) use for_managers;
 
 #[derive(Debug, Clone)]
-pub struct Allocator<const L: usize, const D: usize> {
+pub struct Allocator<const L: usize, const EDGES: usize> {
     scheme: Scheme,
     free: VecDeque<usize>,
     generation: [u32; L],
     pub values: [u32; L],
-    pub links: [[u32; D]; L],
+    pub links: [[u32; EDGES]; L],
 }
 
-impl<const L: usize, const D: usize> Allocator<L, D> {
+impl<const L: usize, const EDGES: usize> Allocator<L, EDGES> {
     const BITS: u32 = L.ilog2() + 1;
 
     pub fn new(scheme: Scheme) -> Self {
@@ -79,7 +79,7 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
             free: (0..L).collect(),
             generation: [0; L],
             values: [0; L],
-            links: [[0; D]; L],
+            links: [[0; EDGES]; L],
         }
     }
 
@@ -116,7 +116,7 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
         assert_eq!(self.free.remove(position), Some(id));
         self.generation[id] += 1;
         self.values[id] = 0;
-        self.links[id] = [0; D];
+        self.links[id] = [0; EDGES];
         Ok(id)
     }
 
@@ -144,7 +144,7 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
         tail: u32,
         values: &[[u32; C]; L],
     ) -> [u32; N] {
-        let stride = 1 + C + D;
+        let stride = 1 + C + EDGES;
         let mut cells = [0; N];
         let pool = &mut cells[base..];
         pool[0] = root;
@@ -163,7 +163,7 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
             Scheme::List | Scheme::Workers(_) => {
                 let n = self.partitions();
                 for &i in self.free.iter().rev() {
-                    nodes[2 + i * stride + 1 + C] = words[i % n];
+                    nodes[2 + (i + 1) * stride - 1] = words[i % n];
                     words[i % n] = (i + 1) as u32;
                 }
             }
@@ -204,7 +204,7 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
         base: usize,
         todo: &mut Vec<u32>,
     ) {
-        let stride = 1 + C + D;
+        let stride = 1 + C + EDGES;
         let pool = &cells[base..];
         let mut seen = [false; L];
         todo.clear();
@@ -247,7 +247,7 @@ impl<const L: usize, const D: usize> Allocator<L, D> {
                         assert!(id <= L);
                         assert_eq!((id - 1) % n, list, "misplaced free node {id}");
                         visit_free(id - 1);
-                        id = pool[2 + (id - 1) * stride + 1 + C] as usize;
+                        id = pool[2 + id * stride - 1] as usize;
                     }
                 }
             }

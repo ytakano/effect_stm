@@ -759,3 +759,6 @@ mod integer_cases;
 
 #[path = "readings.rs"]
 mod reading_cases;
+
+#[path = "named_references.rs"]
+mod named_reference_cases;

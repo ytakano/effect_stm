@@ -36,6 +36,9 @@ name = "segmented-comparison"
 version = "0.0.0"
 edition = "2024"
 
+[features]
+named-fields = []
+
 [dependencies]
 rustix = { version = "1", features = ["thread"] }
 serde_json = "1"
@@ -55,8 +58,10 @@ serde_json = "1"
     shutil.copyfile(HERE / "main.rs", project / "src/main.rs")
     shutil.copyfile(root / "Cargo.lock", project / "Cargo.lock")
     # Cargo prunes unrelated workspace entries and adds the local driver.
-    subprocess.run(["cargo", "+stable", "build", "--release", "--offline",
-                    "--target-dir", "target"], cwd=project, check=True)
+    command = ["cargo", "+stable", "build", "--release", "--offline", "--target-dir", "target"]
+    if "NodeRef(" in (root / "crates/stm-ir/src/lib.rs").read_text():
+        command += ["--features", "named-fields"]
+    subprocess.run(command, cwd=project, check=True)
     shutil.copy(project / "target/release/segmented-comparison", project / "driver")
     return {"root": str(root), "sources_sha256": digest.hexdigest(),
             "binary_sha256": sha256(project / "driver"), "lock_sha256": sha256(project / "Cargo.lock")}

@@ -2,7 +2,7 @@ stm::stm_module! {
     pub mod edit {
         pub enum Action { Set { next: u32 }, Remove }
 
-        fn replacement(p: Pool<1, 1>, action: Action) -> u32 {
+        fn replacement(p: Pool<1>, action: Action) -> u32 {
             match action {
                 Action::Set { next } => { next },
                 Action::Remove => {
@@ -14,9 +14,9 @@ stm::stm_module! {
             }
         }
 
-        pub transaction apply(p: Pool<1, 1>, x: Action) -> Action {
+        pub transaction apply(p: Pool<1>, x: Action) -> Action {
             let q = read(p.root);
-            write(p[q].value, replacement(p, x));
+            write(p[q], replacement(p, x));
             x
         }
     }

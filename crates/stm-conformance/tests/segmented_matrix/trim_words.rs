@@ -28,7 +28,7 @@ fn expected(k: usize, live: usize, width: usize) -> Vec<u32> {
 macro_rules! policies {
     ($name:ident,$m:ty,$width:literal) => {
         fn $name<B: SegmentedBackend>() {
-            type Store<B> = PoolStore<B, 14, 1025, 1, 1, u32, $m>;
+            type Store<B> = PoolStore<B, 14, 1025, 1, words::Node, $m>;
             const WIDTH: usize = $width;
             let fixed = size_of::<Store<B>>()
                 + 1025

@@ -226,7 +226,7 @@ impl State {
                     } else {
                         base + 2
                     };
-                    cells[self.scheme.state(i) + 3] = cells[slot];
+                    cells[self.scheme.state(i) + 4] = cells[slot];
                     cells[slot] = i as u32 + 1;
                 }
                 Scheme::Index => cells[FIXED + t / 2 * 12 + 10 + t % 2] = i as u32 + 1,

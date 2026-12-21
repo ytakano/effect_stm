@@ -11,29 +11,35 @@ const FREE: [u32; 8] = [0, 0, 2, 1, 10, 0, 0, 1];
 
 type Observed<B> = Fixture<AfterWrite<Inspect<B>>>;
 
-pub(super) fn store<B: Backend, M: stm::PoolPolicy, const L: u32, const D: u32, const N: usize>(
+pub(super) fn store<
+    B: Backend,
+    M: stm::PoolPolicy,
+    const L: u32,
+    T: stm_workloads::chains::NodeValue,
+    const N: usize,
+>(
     cells: [u32; N],
-) -> Stm<Observed<B>, N, stm::TypedPool<L, D, Reading, M>> {
+) -> Stm<Observed<B>, N, stm::TypedPool<L, T, M>> {
     from_snapshot(cells, || {
-        Stm::<Observed<B>, N>::with_typed_pool::<L, D, Reading, M>(0).unwrap()
+        Stm::<Observed<B>, N>::with_typed_pool::<L, T, M>(0).unwrap()
     })
 }
 
 // A failing DSL path is recovered with a read of the original record.
 // Otherwise rerun the exact same transaction after each interruption.
 macro_rules! cut {
-    ($b:ty, $m:ty, $l:literal, $d:literal, $tx:ident($($arg:expr),*), $before:expr,
+    ($b:ty, $m:ty, $l:literal, $tx:ident($($arg:expr),*), $before:expr,
      $after:expr, $value:expr) => {
-        cut!(@run $b, $m, $l, $d, $tx($($arg),*), $before, $after,
+        cut!(@run $b, $m, $l, $tx($($arg),*), $before, $after,
             Ok($value), $tx($($arg),*), $value)
     };
     ($b:ty, $m:ty, $tx:ident($($arg:expr),*), $err:expr) => {
-        cut!(@run $b, $m, 1, 2, $tx($($arg),*), LIVE, LIVE, Err($err), peek(false), OLD)
+        cut!(@run $b, $m, 1, $tx($($arg),*), LIVE, LIVE, Err($err), peek(false), OLD)
     };
-    (@run $b:ty, $m:ty, $l:literal, $d:literal, $tx:ident($($arg:expr),*), $before:expr,
+    (@run $b:ty, $m:ty, $l:literal, $tx:ident($($arg:expr),*), $before:expr,
      $after:expr, $result:expr, $recover:ident($($input:expr),*), $value:expr) => {{
         interrupt($before, $after, $result, $tx::Bounds::<$m>::K, &|policy| {
-            let db = store::<$b, $m, $l, $d, _>($before);
+            let db = store::<$b, $m, $l, _, _>($before);
             let pool = || db.pool_for_worker(0).unwrap();
             let mut cx = Context::<_, 16, 8>::new();
             assert_eq!(Inspect::<$b>::snapshot(), $before);
@@ -51,10 +57,10 @@ macro_rules! cut {
 
 fn dirty(scheme: Scheme) -> [u32; 8] {
     let mut free = FREE;
-    free[6] = u32::MAX;
-    // Lists borrow link zero for the next free number.
+    free[5] = u32::MAX;
+    // Lists borrow the final word for the next free number.
     if matches!(scheme, Scheme::Bitmap | Scheme::Hierarchy) {
-        free[5] = 3;
+        free[6] = 3;
     }
     free
 }
@@ -63,15 +69,15 @@ fn writes<B: Backend>() {
     for_managers!(1, |M| {
         let free = dirty(M::SCHEME);
         let next = [5, 0, 5, 2, 20, 0, 0, 0];
-        cut!(B, M, 1, 2, install(NEW), free, next, ZERO);
+        cut!(B, M, 1, install(NEW), free, next, ZERO);
         let replaced = [3, 0, 3, 2, 20, 0, 0, 0];
-        cut!(B, M, 1, 2, exchange(NEW, 0), LIVE, replaced, NEW);
+        cut!(B, M, 1, exchange(NEW, 0), LIVE, replaced, NEW);
         let partial = [3, 0, 3, 1, 20, 0, 0, 0];
         let mixed = Reading { id: 1, value: 20 };
-        cut!(B, M, 1, 2, exchange(NEW, 1), LIVE, partial, mixed);
+        cut!(B, M, 1, exchange(NEW, 1), LIVE, partial, mixed);
         let renewed = [5, 0, 5, 0, 0, 0, 0, 0];
-        cut!(B, M, 1, 2, cycle(0), LIVE, renewed, ZERO);
-        cut!(B, M, 1, 2, cycle(7), LIVE, FREE, OLD);
+        cut!(B, M, 1, cycle(0), LIVE, renewed, ZERO);
+        cut!(B, M, 1, cycle(7), LIVE, FREE, OLD);
 
         // The RHS can release or even reallocate the resolved destination.
         for mode in [2, 3, 4] {
@@ -103,11 +109,11 @@ fn writes<B: Backend>() {
             values[i] = [x.id, x.value];
             head = model.code(i);
             let after = model.payload_cells(0, head, 0, &values);
-            cut!(B, M, 4, 1, prepend(x), before, after, 1);
+            cut!(B, M, 4, prepend(x), before, after, 1);
             let mut popped = model.clone();
             popped.release(i);
             let released = popped.payload_cells(0, model.links[i][0], 0, &values);
-            cut!(B, M, 4, 1, pop(), after, released, x);
+            cut!(B, M, 4, pop(), after, released, x);
         }
     });
 }
@@ -122,7 +128,7 @@ fn rollback_and_retry_after_every_typed_pool_write() {
 fn capacity<B: Backend>() {
     let policy = Policy::max_attempts(3).unwrap();
     for_managers!(1, |M| {
-        let db = store::<B, M, 1, 2, _>(LIVE);
+        let db = store::<B, M, 1, _, _>(LIVE);
         let pool = || db.pool_for_worker(0).unwrap();
         let swap = |mode| exchange::bind(&db, pool(), NEW, mode).unwrap();
         let mut one = Context::<_, 4, 1>::new();
@@ -164,7 +170,7 @@ fn capacity<B: Backend>() {
         model.allocate(1).unwrap();
         model.links[1][0] = model.code(0);
         let two = model.payload_cells::<22, 2>(0, model.code(1), 0, &values);
-        let db = store::<B, M, 4, 1, _>(two);
+        let db = store::<B, M, 4, _, _>(two);
         let push = || prepend::bind(&db, db.pool_for_worker(2).unwrap(), OLD).unwrap();
         let take = || pop::bind(&db, db.pool_for_worker(0).unwrap()).unwrap();
         // Pop needs a seventh read to return the head to its manager.
@@ -202,7 +208,7 @@ fn generations<B: Backend>() {
     for_managers!(1, |M| {
         let mut penultimate = dirty(M::SCHEME);
         penultimate[2] = u32::MAX - 3;
-        let db = store::<B, M, 1, 2, _>(penultimate);
+        let db = store::<B, M, 1, _, _>(penultimate);
         let mut cx = Context::<_, 16, 8>::new();
         let pool = || db.pool_for_worker(0).unwrap();
         let put = || install::bind(&db, pool(), NEW).unwrap();
@@ -226,7 +232,7 @@ fn generations<B: Backend>() {
         let read = peek::bind(&db, pool(), false).unwrap();
         assert_eq!(read.run(&mut cx, policy), once(Err(Error::WouldBlock)));
         assert_eq!(db.into_values(), retired);
-        let fresh = store::<B, M, 1, 2, _>(FREE);
+        let fresh = store::<B, M, 1, _, _>(FREE);
         let put = install::bind(&fresh, fresh.pool_for_worker(0).unwrap(), NEW).unwrap();
         assert_eq!(put.run(&mut cx, policy), once(Ok(ZERO)));
         assert_eq!(fresh.into_values(), [5, 0, 5, 2, 20, 0, 0, 0]);
@@ -241,7 +247,7 @@ fn generations<B: Backend>() {
         let mut before = model.payload_cells::<22, 2>(0, model.code(0), 0, &values);
         before[6] = 2 * (u32::MAX >> 3);
         model.audit_payload::<2>(&before, 0);
-        let db = store::<B, M, 4, 1, _>(before);
+        let db = store::<B, M, 4, _, _>(before);
         let mut cx = Context::<_, 16, 8>::new();
         let put = prepend::bind(&db, db.pool_for_worker(0).unwrap(), NEW).unwrap();
         assert_eq!(Inspect::<B>::snapshot(), before);
@@ -283,7 +289,7 @@ fn malformed<B: Backend>() {
         for root in [0, 1, 2, 3, 5] {
             let mut bad = FREE;
             bad[0] = root;
-            let db = store::<B, M, 1, 2, _>(bad);
+            let db = store::<B, M, 1, _, _>(bad);
             let pool = || db.pool_for_worker(0).unwrap();
             let edit = exchange::bind(&db, pool(), NEW, 0).unwrap();
             assert_eq!(edit.run(&mut cx, policy), once(Err(Error::InvalidRef)));
@@ -299,7 +305,7 @@ fn malformed<B: Backend>() {
         for word in [1, 2] {
             let mut bad = LIVE;
             bad[7] = word;
-            let db = store::<B, M, 1, 2, _>(bad);
+            let db = store::<B, M, 1, _, _>(bad);
             let pool = || db.pool_for_worker(0).unwrap();
             let put = install::bind(&db, pool(), NEW).unwrap();
             assert_eq!(put.run(&mut cx, policy), once(Err(Error::InvalidRef)));
@@ -321,7 +327,7 @@ fn malformed<B: Backend>() {
             model.links[0][0] = link;
             let mut values = [[1, 10], [0, 0], [0, 0], [0, 0]];
             let bad = model.payload_cells::<22, 2>(0, model.code(0), 0, &values);
-            let db = store::<B, M, 4, 1, _>(bad);
+            let db = store::<B, M, 4, _, _>(bad);
             let pool = || db.pool_for_worker(0).unwrap();
             let take = pop::bind(&db, pool()).unwrap();
             assert_eq!(take.run(&mut cx, policy), once(Err(Error::InvalidRef)));

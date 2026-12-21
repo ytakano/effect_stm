@@ -3,7 +3,7 @@
 use super::*;
 use crate::pool_oracle::Allocator;
 use stm_reference::Scalar::U32;
-use stm_workloads::chains::{self, Context, Reading, Stm};
+use stm_workloads::chains::{self, Context, ListNode, Reading, Stm, TreeNode};
 
 const ZERO: Reading = Reading { id: 0, value: 0 };
 const FIRST: Reading = Reading { id: 1, value: 10 };
@@ -70,7 +70,7 @@ fn singleton_generation_and_access_order() {
                 initial,
                 |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, _>::with_typed_pool::<1, 2, Reading, M>(1).unwrap()
+                        Stm::<Fixture<Mock>, _>::with_typed_pool::<1, TreeNode, M>(1).unwrap()
                     });
                     let h = db.pool_for_worker(usize::MAX).unwrap();
                     let mut cx = Context::<_, R, W>::new();
@@ -208,9 +208,9 @@ fn singleton_generation_and_access_order() {
         let take = check::<8, 7>(Cycle(7), LIVE, Ok(FIRST));
         assert_eq!(take.cells, [71, 0, 0, 2, 1, 10, 0, 0, 1, 72]);
         let mut free = take.cells;
-        free[7] = u32::MAX;
+        free[6] = u32::MAX;
         if matches!(M::SCHEME, Scheme::Bitmap | Scheme::Hierarchy) {
-            free[6] = u32::MAX;
+            free[7] = u32::MAX;
         }
         let reused = check::<3, 7>(Install, free, Ok(ZERO));
         assert_eq!(reused.cells, [71, 5, 0, 5, 1, 10, 0, 0, 0, 72]);
@@ -236,7 +236,7 @@ fn singleton_generation_and_access_order() {
             check::<3, 7>(Install, bad, Err(InvalidRef));
         }
         if matches!(M::SCHEME, Scheme::List | Scheme::Workers(_)) {
-            free[6] = 1;
+            free[7] = 1;
             check::<3, 7>(Install, free, Err(InvalidRef));
         }
     });
@@ -267,7 +267,7 @@ fn prepend_pop_and_retry_choose_the_current_generation_and_candidate() {
         fn prepend(initial: [u32; SIZE]) -> impl Fn(Policy) -> (Report<u32>, [u32; SIZE]) {
             move |policy| {
                 let db = from_snapshot(initial, || {
-                    Stm::<Fixture<Mock>, _>::with_typed_pool::<4, 1, Reading, M>(1).unwrap()
+                    Stm::<Fixture<Mock>, _>::with_typed_pool::<4, ListNode, M>(1).unwrap()
                 });
                 let call =
                     chains::prepend::bind(&db, db.pool_for_worker(0).unwrap(), SECOND).unwrap();
@@ -292,7 +292,7 @@ fn prepend_pop_and_retry_choose_the_current_generation_and_candidate() {
                 initial,
                 |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, _>::with_typed_pool::<4, 1, Reading, M>(1).unwrap()
+                        Stm::<Fixture<Mock>, _>::with_typed_pool::<4, ListNode, M>(1).unwrap()
                     });
                     let pool = db.pool_for_worker(usize::MAX).unwrap();
                     let r = chains::pop::bind(&db, pool)
@@ -463,7 +463,7 @@ fn last_word_and_parent_updates_share_the_payload_commit() {
                 initial,
                 |policy| {
                     let db = from_snapshot(initial, || {
-                        Stm::<Fixture<Mock>, N>::with_typed_pool::<1025, 1, Reading, M>(1).unwrap()
+                        Stm::<Fixture<Mock>, N>::with_typed_pool::<1025, edge::typed_words::Node, M>(1).unwrap()
                     });
                     let call = visit::bind(&db, db.pool_for_worker(worker).unwrap(), x).unwrap();
                     let r = call.run(&mut Context::<_, 48, 15>::new(), policy);

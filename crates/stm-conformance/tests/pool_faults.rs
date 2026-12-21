@@ -126,14 +126,14 @@ fn interrupt<const N: usize, T: Copy + Eq + std::fmt::Debug>(
 }
 
 macro_rules! boundaries {
-    ($backend:ty, $manager:ty, $module:ident::$tx:ident, $l:literal, $d:literal, $worker:expr,
+    ($backend:ty, $manager:ty, $module:ident::$tx:ident, $l:literal, $worker:expr,
      [$($arg:expr),*], $initial:expr, $expected:expr, $result:expr) => {{
         let initial=$initial;
         let worker=$worker;
         let k=$module::$tx::Bounds::<$manager>::K;
         interrupt(initial,$expected,Ok($result),k,&|policy| {
             let db=from_snapshot(initial, || {
-                $module::Stm::<Fixture<AfterWrite<Inspect<$backend>>>,_>::with_pool::<$l,$d,$manager>(0).unwrap()
+                $module::Stm::<Fixture<AfterWrite<Inspect<$backend>>>,_>::with_typed_pool::<$l, _, $manager>(0).unwrap()
             });
             let mut cx=$module::Context::<_,64,32>::new();
             let mut run=|p| {
@@ -157,26 +157,15 @@ const RELEASED: [u32; 6] = [0, 0, 2, 37, 0, 1];
 
 fn boundaries<B: Backend>() {
     for_managers!(1, |M| {
-        boundaries!(B, M, pools::put, 1, 1, usize::MAX, [37], EMPTY, FULL, 1);
-        boundaries!(B, M, pools::take, 1, 1, 3, [], FULL, RELEASED, 37);
-        boundaries!(
-            B,
-            M,
-            pools::cycle,
-            1,
-            1,
-            11,
-            [0],
-            FULL,
-            [5, 0, 5, 0, 0, 0],
-            0
-        );
+        boundaries!(B, M, pools::put, 1, usize::MAX, [37], EMPTY, FULL, 1);
+        boundaries!(B, M, pools::take, 1, 3, [], FULL, RELEASED, 37);
+        boundaries!(B, M, pools::cycle, 1, 11, [0], FULL, [5, 0, 5, 0, 0, 0], 0);
     });
 }
 
 fn capacity<B: Backend, const W: usize>() {
     for_managers!(1, |M| {
-        let db = pools::Stm::<Inspect<B>, 6>::with_pool::<1, 1, M>(0).unwrap();
+        let db = pools::Stm::<Inspect<B>, 6>::with_typed_pool::<1, pools::Node, M>(0).unwrap();
         let policy = Policy::max_attempts(3).unwrap();
         let mut cx = pools::Context::<_, 6, W>::new();
         let put = || pools::put::bind(&db, db.pool_for_worker(0).unwrap(), 37).unwrap();
@@ -204,7 +193,7 @@ fn invalid<B: Backend>() {
         let mut cx = pools::Context::<Fixture<Inspect<B>>, 6, 6>::new();
         let full = [u32::MAX, 0, u32::MAX, 37, 0, 0];
         let db = from_snapshot(full, || {
-            pools::Stm::<_, 6>::with_pool::<1, 1, M>(0).unwrap()
+            pools::Stm::<_, 6>::with_typed_pool::<1, pools::Node, M>(0).unwrap()
         });
         let cycle = pools::cycle::bind(&db, db.pool_for_worker(0).unwrap(), 0).unwrap();
         assert_eq!(
@@ -224,7 +213,7 @@ fn invalid<B: Backend>() {
         assert_eq!(db.into_values(), exhausted);
         for mode in 1..=7 {
             let db = from_snapshot(FULL, || {
-                pools::Stm::<_, 6>::with_pool::<1, 1, M>(0).unwrap()
+                pools::Stm::<_, 6>::with_typed_pool::<1, pools::Node, M>(0).unwrap()
             });
             let expected = match mode {
                 6 => Error::Aborted(7),
@@ -264,7 +253,8 @@ fn exhausted_head<B: Backend>() {
     // generation bits. Taking node two would silently skip a failure.
     let cells = [0, 0, 0x3fff_fffe, 73, 2, 0, 0, 3, 0, 0, 4, 0, 0, 0, 1];
     let db = from_snapshot(cells, || {
-        pools::Stm::<Fixture<Inspect<B>>, 15>::with_pool::<4, 1, FreeList>(0).unwrap()
+        pools::Stm::<Fixture<Inspect<B>>, 15>::with_typed_pool::<4, pools::Node, FreeList>(0)
+            .unwrap()
     });
     let mut cx = pools::Context::<_, 15, 15>::new();
     let policy = Policy::max_attempts(3).unwrap();
@@ -280,7 +270,8 @@ fn exhausted_head<B: Backend>() {
     let mut fresh = cells;
     fresh[2] = 0;
     let db = from_snapshot(fresh, || {
-        pools::Stm::<Fixture<Inspect<B>>, 15>::with_pool::<4, 1, FreeList>(0).unwrap()
+        pools::Stm::<Fixture<Inspect<B>>, 15>::with_typed_pool::<4, pools::Node, FreeList>(0)
+            .unwrap()
     });
     let put = pools::put4::bind(&db, db.pool_for_worker(2).unwrap(), 90).unwrap();
     assert_eq!(put.run(&mut cx, policy), once(Ok(1)));
@@ -300,7 +291,7 @@ fn an_exhausted_head_does_not_select_another_candidate() {
 fn small_logs<B: Backend>() {
     use stm_workloads::layout;
     let policy = Policy::max_attempts(3).unwrap();
-    let db = pools::Stm::<Inspect<B>, 15>::with_pool::<4, 1, FreeList>(0).unwrap();
+    let db = pools::Stm::<Inspect<B>, 15>::with_typed_pool::<4, pools::Node, FreeList>(0).unwrap();
     let put = || pools::put4::bind(&db, db.pool_for_worker(0).unwrap(), 9).unwrap();
     let take = || pools::take4::bind(&db, db.pool_for_worker(1).unwrap()).unwrap();
     let mut few_reads = pools::Context::<_, 3, 5>::new();
@@ -339,7 +330,7 @@ fn small_logs<B: Backend>() {
     );
 
     // The two smaller contexts can both handle a successful peek.
-    let one = pools::Stm::<Inspect<B>, 6>::with_pool::<1, 1, FreeList>(0).unwrap();
+    let one = pools::Stm::<Inspect<B>, 6>::with_typed_pool::<1, pools::Node, FreeList>(0).unwrap();
     let pool = || one.pool_for_worker(0).unwrap();
     assert_eq!(
         pools::put::bind(&one, pool(), 37)
@@ -352,7 +343,8 @@ fn small_logs<B: Backend>() {
     assert_eq!(peek().run(&mut few_writes, policy), once(Ok(37)));
     assert_eq!(one.into_values(), FULL);
 
-    let db = layout::Stm::<Inspect<B>, 17>::with_pool::<2, 2, FreeList>(3).unwrap();
+    let db =
+        layout::Stm::<Inspect<B>, 17>::with_typed_pool::<2, layout::Node, FreeList>(3).unwrap();
     let mut seven = layout::Context::<_, 17, 7>::new();
     let mut six = layout::Context::<_, 17, 6>::new();
     let mut one = layout::Context::<_, 1, 0>::new();
@@ -370,7 +362,7 @@ fn small_logs<B: Backend>() {
     assert_eq!(mix().run(&mut seven, policy), once(Err(Error::WriteFull)));
     assert_eq!(
         Inspect::<B>::snapshot(),
-        [0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+        [0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0]
     );
     assert_eq!(sum(14).run(&mut seven, policy), once(Ok(0)));
     assert_eq!(
@@ -406,10 +398,10 @@ fn last_word<B: Backend>() {
         let last = model.cells::<3113>(0);
         model.apply(Request::Put(0)).unwrap();
         let full = model.cells::<3113>(0);
-        boundaries!(B, M, words::change1025, 1025, 1, 0, [1], last, full, 1);
+        boundaries!(B, M, words::change1025, 1025, 0, [1], last, full, 1);
         model.apply(Request::Take).unwrap();
         let released = model.cells::<3113>(0);
-        boundaries!(B, M, words::change1025, 1025, 1, 1, [0], full, released, 0);
+        boundaries!(B, M, words::change1025, 1025, 1, [0], full, released, 0);
     });
 }
 
@@ -429,7 +421,8 @@ fn small_bitmap_logs<B: Backend>() {
     }
     let initial = model.cells::<3110>(0);
     let db = from_snapshot(initial, || {
-        words::Stm::<Fixture<Inspect<B>>, 3110>::with_pool::<1025, 1, Bitmap>(0).unwrap()
+        words::Stm::<Fixture<Inspect<B>>, 3110>::with_typed_pool::<1025, words::Node, Bitmap>(0)
+            .unwrap()
     });
     let mut short = words::Context::<_, 32, 16>::new();
     let call =
@@ -446,8 +439,12 @@ fn small_bitmap_logs<B: Backend>() {
     }
     let initial = model.cells::<3113>(0);
     let db = from_snapshot(initial, || {
-        words::Stm::<Fixture<Inspect<B>>, 3113>::with_pool::<1025, 1, HierarchicalBitmap>(0)
-            .unwrap()
+        words::Stm::<Fixture<Inspect<B>>, 3113>::with_typed_pool::<
+            1025,
+            words::Node,
+            HierarchicalBitmap,
+        >(0)
+        .unwrap()
     });
     let call =
         |insert| words::change1025::bind(&db, db.pool_for_worker(0).unwrap(), insert).unwrap();
@@ -491,7 +488,7 @@ fn circular_scan<B: Backend>() {
     let initial = model.cells::<18>(0);
     assert_eq!(&initial[14..], &[0, 0, 3, 0]);
     let db = from_snapshot(initial, || {
-        pools::Stm::<Fixture<Inspect<B>>, 18>::with_pool::<4, 1, Lists>(0).unwrap()
+        pools::Stm::<Fixture<Inspect<B>>, 18>::with_typed_pool::<4, pools::Node, Lists>(0).unwrap()
     });
     let policy = Policy::max_attempts(3).unwrap();
     let put = |worker| pools::put4::bind(&db, db.pool_for_worker(worker).unwrap(), 41).unwrap();
@@ -529,7 +526,10 @@ fn circular_scan<B: Backend>() {
     assert_eq!(db.into_values(), full);
 
     let db = from_snapshot(FULL, || {
-        pools::Stm::<Fixture<Inspect<B>>, 6>::with_pool::<1, 1, WorkerFreeList<1>>(0).unwrap()
+        pools::Stm::<Fixture<Inspect<B>>, 6>::with_typed_pool::<1, pools::Node, WorkerFreeList<1>>(
+            0,
+        )
+        .unwrap()
     });
     let peek = pools::peek::bind(&db, db.pool_for_worker(99).unwrap()).unwrap();
     assert_eq!(peek.run(&mut small, policy), once(Ok(37)));

@@ -19,9 +19,9 @@ type Observed<B> = Fixture<AfterWrite<Inspect<B>>>;
 
 fn store<B: Backend, M: stm::PoolPolicy>(
     cells: [u32; N],
-) -> Stm<Observed<B>, N, stm::TypedPool<1025, 1, Reading, M>> {
+) -> Stm<Observed<B>, N, stm::TypedPool<1025, edge::typed_words::Node, M>> {
     from_snapshot(cells, || {
-        Stm::<Observed<B>, N>::with_typed_pool::<1025, 1, Reading, M>(1).unwrap()
+        Stm::<Observed<B>, N>::with_typed_pool::<1025, edge::typed_words::Node, M>(1).unwrap()
     })
 }
 

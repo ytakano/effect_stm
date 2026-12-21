@@ -56,10 +56,10 @@ fn successor_requires_a_whole_record_in_the_verified_program() {
 #[test]
 fn remove_at_both_expansion_limits() {
     let package = Package::new();
-    let scalar = "write(p[root].value, read(p[right].value.id));";
+    let scalar = "write(p[root].item, read(p[right].item.id));";
     let invalid = CHAINS
         .replacen("stm::", "::renamed::", 1)
-        .replace("write(p[root].value, read(p[right].value));", scalar)
+        .replace("write(p[root].item, read(p[right].item));", scalar)
         + "\nfn main() {}";
     package.check_source(
         "remove_scalar",

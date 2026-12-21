@@ -106,11 +106,14 @@ impl Scenario<65> for Links {
         self,
         drive: impl FnOnce(Workers<'_>) -> [Report<u32>; 2],
     ) -> ([Report<u32>; 2], [u32; 65]) {
-        let db = nodes::Stm::<B, _>::new(self.initial());
+        let db = crate::fixture::from_snapshot(self.initial(), || {
+            nodes::Stm::<crate::fixture::Fixture<B>, 65>::with_typed_arena::<32, nodes::ListNode>(0)
+                .unwrap()
+        });
         let reports = drive(&|id| {
             let mut cx = nodes::Context::<_, 17, 3>::new();
             let p = Policy::max_attempts(1).unwrap();
-            let a = db.arena(0).unwrap();
+            let a = db.typed_arena().unwrap();
             match (self, id) {
                 (Self::Reorder, 0) => nodes::swap_front::bind(&db, a).unwrap().run(&mut cx, p),
                 (Self::Reorder, 1) => nodes::contains8::bind(&db, a, 20).unwrap().run(&mut cx, p),
