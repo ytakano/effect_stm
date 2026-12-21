@@ -7,6 +7,7 @@ publish.workspace = true
 
 [features]
 diagnostic = []
+version64 = ["stm-backends/version64"]
 
 [dependencies]
 anyhow = "1"

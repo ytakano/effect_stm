@@ -293,7 +293,7 @@ fn run(out: &Path, manifest: &Manifest, budget: &Budget, metadata: &[u8]) -> Res
                 .expect("validated limit")
                 .with_instruction_budget(cfg.instruction_budget);
             for (order, id) in group.order(cfg) {
-                let backend = lookup(id)?;
+                let backend = lookup(id, cfg.version_bits)?;
                 let trial = Trial {
                     manifest,
                     group,

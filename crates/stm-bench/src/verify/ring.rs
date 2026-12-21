@@ -298,12 +298,17 @@ mod tests {
             mode: Mode::Throughput,
             backend: "global-try".into(),
             measured_id: String::new(),
+            version_bits: 32,
+            backend_version_bits: None,
             run_id: String::new(),
             input_hash: String::new(),
             build_id: String::new(),
             environment_id: String::new(),
             elapsed_ns: 1,
-            layout: lookup("global-try").unwrap().layout(group, 4, 64).unwrap(),
+            layout: lookup("global-try", 32)
+                .unwrap()
+                .layout(group, 4, 64)
+                .unwrap(),
             workers,
             final_cells: cells,
         };
@@ -362,7 +367,7 @@ mod tests {
 
     #[test]
     fn ring_norec_write_lock_requires_a_peer_update_after_both_cursors_wrap() {
-        let backend = lookup(Norec::ID).unwrap();
+        let backend = lookup(Norec::ID, 32).unwrap();
         for (workers, count, possible) in [
             (2, 100, false),
             (2, 512, false),

@@ -157,10 +157,14 @@ fn check_artifact(path: &Path, build: &Build) -> Result<()> {
     use serde_json::{Value, json};
     let artifact: Value = read_json(path)?;
     let exe = std::env::current_exe()?;
-    let (suffix, features) = if build.diagnostic {
-        ("target/diagnostic/release/stm-bench", json!(["diagnostic"]))
-    } else {
-        ("target/release/stm-bench", json!([]))
+    let (suffix, features) = match (build.version64, build.diagnostic) {
+        (false, false) => ("target/release/stm-bench", json!([])),
+        (false, true) => ("target/diagnostic/release/stm-bench", json!(["diagnostic"])),
+        (true, false) => ("target/version64/release/stm-bench", json!(["version64"])),
+        (true, true) => (
+            "target/version64-diagnostic/release/stm-bench",
+            json!(["diagnostic", "version64"]),
+        ),
     };
     ensure!(
         artifact["reason"] == "compiler-artifact"

@@ -58,11 +58,14 @@ impl Fixture {
     }
 
     fn isolated(&self) -> PathBuf {
-        self.0.join(if cfg!(feature = "diagnostic") {
-            "target/diagnostic/release/stm-bench"
-        } else {
-            "target/release/stm-bench"
-        })
+        self.0.join(
+            match (cfg!(feature = "version64"), cfg!(feature = "diagnostic")) {
+                (false, false) => "target/release/stm-bench",
+                (false, true) => "target/diagnostic/release/stm-bench",
+                (true, false) => "target/version64/release/stm-bench",
+                (true, true) => "target/version64-diagnostic/release/stm-bench",
+            },
+        )
     }
 
     fn invoke(&self, args: &[&str], success: bool) -> String {
@@ -359,10 +362,17 @@ fn synthetic_approval(f: &Fixture, diagnostic: bool) -> (PathBuf, PathBuf) {
     let audit = f.0.join("external-audit");
     fs::create_dir(&audit).unwrap();
     copy_executable(&exe, audit.join("stm-bench"));
+    let mut features = vec![];
+    if diagnostic {
+        features.push("diagnostic");
+    }
+    if cfg!(feature = "version64") {
+        features.push("version64");
+    }
     let artifact = json!({
         "reason": "compiler-artifact", "target": {"name": "stm-bench", "kind": ["bin"]},
         "profile": {"test": false, "opt_level": "3"}, "executable": exe,
-        "features": if diagnostic { vec!["diagnostic"] } else { vec![] },
+        "features": features,
     })
     .to_string();
     fs::write(audit.join("artifact.json"), &artifact).unwrap();

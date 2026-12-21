@@ -167,7 +167,7 @@ fn ring_real_aot_full_and_empty_verify_and_summarize() -> Result<()> {
         group,
         limit: 8,
         order: 0,
-        backend: lookup(GlobalLock::ID)?,
+        backend: lookup(GlobalLock::ID, 32)?,
         input: &input,
         input_hash: &input_hash,
     };

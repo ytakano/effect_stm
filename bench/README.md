@@ -16,6 +16,18 @@
 使用する AOT 取引のすべてで最長経路の上限以上になる。
 短縮試験は正しさと比較手順の検査に使う。3方式の本測定は[別の計画](../plan/rust_stm_implementation_plan.md#72-実行条件)である。
 
+## 版幅の選択
+
+既定と本測定は32ビット。[64ビットの標準3方式](smoke-64.toml)、
+[7方式](smoke-seven-64.toml)、[拡張4負荷](smoke-extended-64.toml)には `--features version64` が必要。
+方式名は共通で、`version_bits` と診断の有無から実行型を決める。両幅を比較するときは
+[専用の G05 手順と資源記録](../docs/version_width.md)に従う。
+
+`build.version64` はビルドの対応、`config.version_bits` は選択幅を表す。64ビット設定の実行 ID は
+`v64-` で始まる。`schedule.backends` に実行型の `measured_id`、適用した幅 `backend_version_bits`、
+ストア・セル・作業領域・試行のサイズと整列を保存する。Global Lock の適用幅は `null`。
+旧形式の再検査には測定当時のバイナリと証跡を使う。
+
 ## 実行予定表と明示配置
 
 [full.toml](full.toml) は標準5負荷、[full-extended.toml](full-extended.toml) は拡張4負荷で、どちらも3方式、各ワーカー10万要求、seed 1〜12 を使う。
@@ -779,7 +791,7 @@ cargo +stable test --locked --release -p stm-bench --target-dir target/resume-te
 
 ### 再集計と異常の調査
 
-許容終了理由を保存する manifest と測定行は標準・拡張とも `schema_version = 5`。
+許容終了理由を保存する manifest と測定行は標準・拡張とも `schema_version = 6`。
 保存予算を使った場合は[共通ルートの手順](#6設定の保存上限と見積もり)に従い、予定表作成時と同じ絶対パスの
 実行ファイルを使って、再集計先もルートの下に置く。
 以下は保存予算なしの短縮試験の例。旧形式（版1〜4）の再検査・再集計にも測定時の

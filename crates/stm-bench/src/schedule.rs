@@ -16,15 +16,25 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
     pub rows: Vec<String>,
+    pub backends: BTreeMap<String, PlannedBackend>,
     pub inputs: BTreeMap<String, Archive>,
     pub estimates: Vec<Estimate>,
     pub estimated_bytes: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedBackend {
+    pub measured_id: String,
+    pub backend_version_bits: Option<u32>,
+    pub geometry: crate::measure::Geometry,
 }
 
 impl Schedule {
     pub fn new() -> Self {
         Self {
             rows: vec![],
+            backends: BTreeMap::new(),
             inputs: BTreeMap::new(),
             estimates: vec![],
             estimated_bytes: 0,
@@ -43,6 +53,19 @@ impl Schedule {
     // Reuse the input generated for run verification. Do not keep its
     // bytes or decoded streams beyond this group.
     pub fn append(&mut self, cfg: &Config, group: Group, input: &Input) -> Result<Archive> {
+        if self.backends.is_empty() {
+            for id in &cfg.backends {
+                let backend = crate::measure::lookup(id, cfg.version_bits)?;
+                self.backends.insert(
+                    id.clone(),
+                    PlannedBackend {
+                        measured_id: backend.measured_id.into(),
+                        backend_version_bits: backend.backend_version_bits,
+                        geometry: backend.geometry(cfg.read_cap),
+                    },
+                );
+            }
+        }
         validate_input(group, input, cfg.requests_per_worker)?;
         let archive = details::write(std::io::sink(), input)?;
         self.estimated_bytes = add(
@@ -58,7 +81,7 @@ impl Schedule {
             .insert(group.file().display().to_string(), archive.clone());
         for limit in group.limits(cfg) {
             for (_, backend) in group.order(cfg) {
-                self.rows.push(group.id(limit, backend));
+                self.rows.push(group.id(limit, backend, cfg.version_bits));
             }
         }
         Ok(archive)

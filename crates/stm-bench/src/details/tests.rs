@@ -186,7 +186,7 @@ fn compare_suite(suite: &str, mode: Mode, tables: &[std::path::PathBuf; 2]) -> R
                     group,
                     limit,
                     order,
-                    backend: lookup(id)?,
+                    backend: lookup(id, cfg.version_bits)?,
                     input: &replayed,
                     input_hash: &hash,
                 };

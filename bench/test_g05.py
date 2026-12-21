@@ -29,9 +29,12 @@ class AuditTest(unittest.TestCase):
         self.review = self.out / "review.md"
         self.fixture(False)
 
-    def fixture(self, diagnostic):
+    def fixture(self, diagnostic, version64=False):
         self.flags = ["--diagnostic"] if diagnostic else []
         root = Path("target/diagnostic" if diagnostic else "target")
+        if version64:
+            self.flags.append("--version64")
+            root = Path("target/version64-diagnostic" if diagnostic else "target/version64")
         self.exe = root / "release/stm-bench"
         self.exe.parent.mkdir(parents=True, exist_ok=True)
         self.exe.write_bytes(b"\x7fELFrevision=" + REVISION + b"\n" + str(root).encode())
@@ -41,7 +44,11 @@ class AuditTest(unittest.TestCase):
             "profile": {"test": False, "opt_level": "3"}, "executable": str(self.exe.absolute()),
             "features": ["diagnostic"] if diagnostic else [],
         }
-        self.messages = [self.artifact]
+        if version64:
+            self.artifact["features"].append("version64")
+        self.backend = {"reason": "compiler-artifact", "target": {"name": "stm_backends"},
+                        "features": ["version64"] if version64 else []}
+        self.messages = [self.artifact, self.backend]
         native = "stm_backends::atomic::Native"
         stats = "stm_backends::diagnostics::Counts" if diagnostic else "()"
         backends = ["stm_backends::global::GlobalLock"]
@@ -55,6 +62,11 @@ class AuditTest(unittest.TestCase):
         symbols = [f"stm_bench::measure::execute::<{b}, {clock}>" for b in backends for clock in clocks]
         symbols.extend(f"stm_bench::measure::execute_{family}::<{b}, {clock}>"
                        for family in ("bit_flip", "ring", "array_sum8", "list8") for b in backends[:3] for clock in clocks)
+        if version64:
+            symbols.extend([s.replace("::tl2::", "::wide::tl2::").replace("::norec::", "::wide::norec::")
+                            .replace("::dctl::", "::wide::dctl::").replace("::two_plsf::", "::wide::two_plsf::")
+                            .replace("::multiverse::", "::wide::multiverse::")
+                            for s in symbols if "GlobalLock" not in s])
         # Alias two entries to one address, as objdump can show only one label.
         rows = [(max(i, 1), name) for i, name in enumerate(symbols)]
         self.link.write_text("".join(f" {a:x} {a:x} 20 1   {name}\n" for a, name in rows))
@@ -114,6 +126,37 @@ class AuditTest(unittest.TestCase):
                 "evidence": str(self.out.absolute()), "hashes": g05.inventory(self.out),
             })
 
+    def test_version64_requires_both_widths_and_the_matching_feature(self):
+        for diagnostic in (False, True):
+            self.fixture(diagnostic, True)
+            self.out = Path(f"dual-{diagnostic}")
+            self.review = self.out / "review.md"
+            self.runner.reset_mock()
+            self.collect()
+            cmd = self.runner.call_args_list[0].args[0]
+            self.assertEqual(cmd[cmd.index("--features") + 1],
+                             "diagnostic,version64" if diagnostic else "version64")
+            self.assertEqual(cmd[cmd.index("--target-dir") + 1], str(self.exe.parents[1]))
+            self.assertEqual(len(self.tools["nm"].splitlines()), 25 if diagnostic else 66)
+            self.review.write_text("Reviewed dual build " + g05.sha256(self.exe))
+            with self.assertRaises(SystemExit):
+                g05.main(["approve", str(self.out), str(self.review), *self.flags[:-1]])
+            self.approve()
+            self.out = Path(f"no-feature-{diagnostic}")
+            self.backend["features"] = []
+            with self.assertRaisesRegex(SystemExit, "stm-backends features"):
+                self.collect()
+            self.fixture(diagnostic, True)
+            self.out = Path(f"missing-wide-{diagnostic}")
+
+            def drop_wide(text):
+                return "".join(line for line in text.splitlines(keepends=True) if "::wide::" not in line)
+
+            self.link.write_text(drop_wide(self.link.read_text()))
+            self.tools["nm"] = drop_wide(self.tools["nm"])
+            with self.assertRaisesRegex(SystemExit, "coverage"):
+                self.collect()
+
     def test_wrong_cargo_artifacts(self):
         for i, messages in enumerate([
             [], [self.artifact] * 2, [{}],
@@ -124,7 +167,7 @@ class AuditTest(unittest.TestCase):
                              "features": ["test-hooks"]}],
         ]):
             self.out = Path(str(i))
-            self.messages = messages
+            self.messages = messages + [self.backend]
             with self.subTest(i=i), self.assertRaises(SystemExit):
                 self.collect()
             self.assertFalse((self.out / "hashes.json").exists())
