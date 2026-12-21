@@ -164,6 +164,13 @@ fn publication_exhaustion() {
     // NOrec takes only the sequence, with no interfering commits.
     both::<Norec, 4>(Publication, false, [2, 0, 0], [1, 0, 0]);
     both::<NorecWithCounters, 4>(Publication, true, [2, 0, 0], [1, 0, 0]);
+    #[cfg(feature = "version64")]
+    {
+        both::<Tl2Wide, 2>(Publication, false, [5, 2, 4], [2, 1, 2]);
+        both::<Tl2WideWithCounters, 2>(Publication, true, [5, 2, 4], [2, 1, 2]);
+        both::<NorecWide, 4>(Publication, false, [2, 0, 0], [1, 0, 0]);
+        both::<NorecWideWithCounters, 4>(Publication, true, [2, 0, 0], [1, 0, 0]);
+    }
     // Multiverse checks each read and scans eight slots per publication.
     both::<Multiverse, 6>(Publication, false, [2, 4, 16], [1, 1, 8]);
     both::<MultiverseWithCounters, 6>(Publication, true, [2, 4, 16], [1, 1, 8]);

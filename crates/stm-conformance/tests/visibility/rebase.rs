@@ -216,3 +216,60 @@ fn main() {}
         package.check_source(case, &source.replace("BODY", body), Some((error, name)));
     }
 }
+
+#[cfg(feature = "version64")]
+#[test]
+fn version_width_is_part_of_the_store_scratch_and_cell_types() {
+    let package = Package::new();
+    let manifest = package.0.join("Cargo.toml");
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let backends = crates.join("stm-backends");
+    let spi = crates.join("stm-spi");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str(&format!(
+        "stm-backends = {{ path = {backends:?}, features = [\"all-backends\", \"version64\"] }}\nstm-spi = {{ path = {spi:?} }}\n"
+    ));
+    fs::write(manifest, text).unwrap();
+    let source = r#"
+use stm_backends::*;
+use stm_spi::{Backend, Rebase, SegmentedBackend};
+fn main() {
+    type Narrow = NAME;
+    type Wide = NAMEWide;
+    let mut store = Wide::init([1]);
+    let mut scratch = Wide::scratch::<1, 1>();
+    let cell = Wide::init_cell(1);
+    let _: &<Wide as SegmentedBackend>::Cell = &cell;
+    let tx = Wide::begin(&store, &mut scratch).unwrap();
+    drop(tx);
+    Wide::rebase(&mut store).unwrap();
+}
+"#;
+    for name in ["Norec", "Tl2"] {
+        let program = source.replace("NAME", name);
+        package.check_source(&format!("same_{name}"), &program, None);
+        for (kind, from, to) in [
+            ("scratch", "Wide::scratch", "Narrow::scratch"),
+            ("segment", "<Wide as", "<Narrow as"),
+            ("store", "Wide::init([", "Narrow::init(["),
+        ] {
+            let code = program
+                .replace(from, to)
+                .replace("Wide::rebase(&mut store).unwrap();", "");
+            package.check_source(
+                &format!("mixed_{kind}_{name}"),
+                &code,
+                Some(("E0308", "mismatched types")),
+            );
+        }
+        let borrowed = program.replace("    drop(tx);", "").replace(
+            "    Wide::rebase(&mut store).unwrap();",
+            "    Wide::rebase(&mut store).unwrap(); drop(tx);",
+        );
+        package.check_source(
+            &format!("borrowed_{name}"),
+            &borrowed,
+            Some(("E0502", "store")),
+        );
+    }
+}

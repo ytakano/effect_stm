@@ -617,10 +617,7 @@ fn targeted<B: SegmentedRebase>() {
             // Exclude participant and snapshot registration at begin.
             let mut updates = events(next);
             let commit = updates.position(|e| e == Event::Commit).unwrap() + 1;
-            let acquire = updates
-                .position(|e| matches!(e, Event::Atomic(Step::Cas(Ok(_)))))
-                .unwrap()
-                + 1;
+            let acquire = updates.position(Event::acquired).unwrap() + 1;
             let locked = next.to_string().repeat(commit + acquire);
             format!("{staged}{locked}{id}")
         })
@@ -692,6 +689,11 @@ fn targeted<B: SegmentedRebase>() {
 fn both_writers_stage_updates_before_and_after_rebase() {
     targeted::<Tl2<Recorder>>();
     targeted::<Norec<Recorder>>();
+    #[cfg(feature = "version64")]
+    {
+        targeted::<Tl2Wide<Recorder>>();
+        targeted::<NorecWide<Recorder>>();
+    }
     targeted::<Dctl<Recorder>>();
     targeted::<Dcotl<Recorder>>();
     targeted::<TwoPlsf<Recorder>>();
@@ -845,4 +847,12 @@ suite!(
     Multiverse,
     exhaustive_rebase_multiverse,
     replay_rebase_multiverse
+);
+#[cfg(feature = "version64")]
+suite!(Tl2Wide, exhaustive_rebase_tl2_wide, replay_rebase_tl2_wide);
+#[cfg(feature = "version64")]
+suite!(
+    NorecWide,
+    exhaustive_rebase_norec_wide,
+    replay_rebase_norec_wide
 );

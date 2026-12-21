@@ -8,9 +8,12 @@ use stm_backends::{
     model::{self, SegmentFixture},
 };
 
+#[cfg(feature = "version64")]
+use stm_backends::{NorecWide, NorecWideWithCounters, Tl2Wide, Tl2WideWithCounters};
+
 // Compare the fixture's public projection. Backend unit tests also inspect
 // the hidden stamps, registrations, and history words.
-fn initial<B: SegmentFixture>() -> (u32, u32) {
+fn initial<B: SegmentFixture>() -> (u64, u64) {
     match B::ID.split('-').next().unwrap() {
         "tl2" | "norec" => (0, 0),
         "dctl" | "dcotl" | "2plsf" => (1, 0),
@@ -33,7 +36,7 @@ macro_rules! additional_backends {
 }
 use stm_spi::{Attempt, Backend, ConflictReason};
 
-type Cells = (usize, Vec<(u32, u32)>);
+type Cells = (usize, Vec<(u32, u64)>);
 
 #[derive(Debug, PartialEq)]
 struct PendingImage {
@@ -46,8 +49,8 @@ struct PendingImage {
 
 #[derive(Debug, PartialEq)]
 struct Image<const N: usize> {
-    counter: u32,
-    fixed: [(u32, u32); N],
+    counter: u64,
+    fixed: [(u32, u64); N],
     table: (usize, usize, usize),
     segments: Vec<Cells>,
     pending: Option<PendingImage>,
@@ -451,6 +454,11 @@ fn first_segment_with_an_ordinary_cell_before_the_header() {
     }
     run::<Tl2>();
     run::<Norec>();
+    #[cfg(feature = "version64")]
+    {
+        run::<Tl2Wide>();
+        run::<NorecWide>();
+    }
     additional_backends!(run);
 }
 
@@ -465,6 +473,13 @@ fn management_exhaustion_and_repeated_recovery() {
     run::<Norec>(None);
     run::<Tl2WithCounters>(Some((15, 1)));
     run::<NorecWithCounters>(Some((1, 0)));
+    #[cfg(feature = "version64")]
+    {
+        run::<Tl2Wide>(None);
+        run::<NorecWide>(None);
+        run::<Tl2WideWithCounters>(Some((15, 1)));
+        run::<NorecWideWithCounters>(Some((1, 0)));
+    }
     run::<Dctl>(None);
     run::<Dcotl>(None);
     run::<Multiverse>(None);
@@ -598,6 +613,11 @@ fn inconsistent<B: SegmentFixture>() {
 fn whole_store_checks_reject_inconsistent_tables_headers_and_rights() {
     inconsistent::<Tl2>();
     inconsistent::<Norec>();
+    #[cfg(feature = "version64")]
+    {
+        inconsistent::<Tl2Wide>();
+        inconsistent::<NorecWide>();
+    }
     additional_backends!(inconsistent);
     let mut db = fresh::<Tl2>();
     let mut m = manager::<Tl2>();
@@ -726,6 +746,8 @@ fn rejection<B: SegmentFixture>(
 #[test]
 fn failed_checks_prevent_all_resets_and_retrieval() {
     rejection::<Tl2>(model::tl2_locked_cell, model::tl2_locked_prefix);
+    #[cfg(feature = "version64")]
+    rejection::<Tl2Wide>(model::tl2_wide_locked_cell, model::tl2_wide_locked_prefix);
     rejection::<Dctl>(model::dctl_locked_cell, model::dctl_locked_prefix);
     rejection::<Dcotl>(model::dctl_locked_cell, model::dctl_locked_prefix);
     rejection::<DctlWithCounters>(model::dctl_locked_cell, model::dctl_locked_prefix);
@@ -806,6 +828,11 @@ fn owner_space_includes_only_one_parked_descriptor() {
     }
     measure::<Tl2>();
     measure::<Norec>();
+    #[cfg(feature = "version64")]
+    {
+        measure::<Tl2Wide>();
+        measure::<NorecWide>();
+    }
     additional_backends!(measure);
 }
 

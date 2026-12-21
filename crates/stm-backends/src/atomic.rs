@@ -23,6 +23,12 @@ pub enum Step {
     FetchAnd(u32),
     Store(u32),
     Cas(Result<u32, u32>),
+    #[cfg(feature = "version64")]
+    Load64(u64),
+    #[cfg(feature = "version64")]
+    Store64(u64),
+    #[cfg(feature = "version64")]
+    Cas64(Result<u64, u64>),
 }
 
 /// Trusted test instrumentation only. A step must never panic, including

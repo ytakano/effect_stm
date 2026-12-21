@@ -174,6 +174,17 @@ fn after_reads(n: usize) -> impl FnMut(Event) -> bool {
     }
 }
 
+impl Event {
+    fn acquired(self) -> bool {
+        match self {
+            Self::Atomic(Step::Cas(Ok(_))) => true,
+            #[cfg(feature = "version64")]
+            Self::Atomic(Step::Cas64(Ok(_))) => true,
+            _ => false,
+        }
+    }
+}
+
 fn contention<B: Backend>(exclusive: bool, lock_conflict: ConflictReason) {
     let locking_reader = B::ID == TwoPlsf::ID;
     let busy = Err(Error::RetryLimit {
@@ -248,7 +259,7 @@ fn contention<B: Backend>(exclusive: bool, lock_conflict: ConflictReason) {
         [0, 0],
         [Inc, Inc],
         |e| {
-            successes += usize::from(matches!(e, Event::Atomic(Step::Cas(Ok(_)))));
+            successes += usize::from(e.acquired());
             successes == 1 + usize::from(locking_reader)
         },
         3,
@@ -326,6 +337,16 @@ fn concurrent<B: Backend>() {
 #[test]
 fn c07_global_without_a_shared_log() {
     concurrent::<GlobalLock>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+fn wide_contention_and_uninstrumented_readers() {
+    use stm_backends::{NorecWide, Tl2Wide, model};
+    contention::<model::Tl2Wide<Recorder>>(false, ConflictReason::Read);
+    concurrent::<Tl2Wide>();
+    contention::<model::NorecWide<Recorder>>(false, ConflictReason::Begin);
+    concurrent::<NorecWide>();
 }
 
 #[test]

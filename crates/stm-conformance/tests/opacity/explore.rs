@@ -587,3 +587,29 @@ fn exhaustive_multiverse() {
 fn replay_multiverse() {
     replay::<ModelMultiverse<Recorder>>();
 }
+
+#[cfg(feature = "version64")]
+#[test]
+fn exhaustive_wide_tl2() {
+    exhaustive::<stm_backends::model::Tl2Wide<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/tl2-bounded-64.txt"]
+fn replay_wide_tl2() {
+    replay::<stm_backends::model::Tl2Wide<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+fn exhaustive_wide_norec() {
+    exhaustive::<stm_backends::model::NorecWide<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/norec-bounded-64.txt"]
+fn replay_wide_norec() {
+    replay::<stm_backends::model::NorecWide<Recorder>>();
+}

@@ -6,9 +6,9 @@ use stm_spi::ConflictReason::*;
 fn state<const R: usize, const W: usize, D>(
     store: &Store<2>,
     scratch: &Scratch<R, W, D>,
-    clock: u32,
+    clock: Version,
     values: [u32; 2],
-    locks: [u32; 2],
+    locks: [Version; 2],
 ) {
     assert_eq!(store.clock.load(SeqCst), clock);
     assert_eq!(store.cells.each_ref().map(|c| c.value.load(SeqCst)), values);
@@ -47,7 +47,8 @@ fn actual_offsets_include_both_private_words() {
 
 #[test]
 fn lock_order_and_publication_cover_exactly_the_distinct_slots() {
-    use Step::*;
+    use super::version::{Cas, Load, Store};
+    use Step::Store as StoreValue;
     const EXPECTED: &[Step] = &[
         Load(1),
         Load(2),
@@ -56,8 +57,8 @@ fn lock_order_and_publication_cover_exactly_the_distinct_slots() {
         Cas(Ok(0)),
         Load(1),
         Cas(Ok(1)),
-        Store(20),
-        Store(21),
+        StoreValue(20),
+        StoreValue(21),
         Store(4),
         Store(4),
     ];
@@ -73,7 +74,14 @@ fn lock_order_and_publication_cover_exactly_the_distinct_slots() {
         }
     }
 
-    assert_eq!(Tl2::ID, "tl2-bounded");
+    assert_eq!(
+        Tl2::ID,
+        if Version::BITS == 64 {
+            "tl2-bounded-64"
+        } else {
+            "tl2-bounded"
+        }
+    );
     assert_eq!(Bounded::<Trace, ()>::ID, Tl2::ID);
     let store = Tl2::init([10, 11]);
     update(&store, 0, 12).unwrap();
@@ -93,11 +101,11 @@ fn lock_order_and_publication_cover_exactly_the_distinct_slots() {
 #[test]
 fn intervening_commits_at_read_lock_clock_and_validation_boundaries() {
     static STORE: Store<2> = Store {
-        clock: AtomicU32::new(0),
+        clock: AtomicVersion::new(0),
         cells: [const {
             Cell {
                 value: AtomicU32::new(0),
-                lock: AtomicU32::new(0),
+                lock: AtomicVersion::new(0),
             }
         }; 2],
     };
@@ -216,7 +224,7 @@ fn a_busy_foreign_lock_is_never_treated_as_ours_or_released() {
 fn update_both_after_rebase(
     store: &Store<2>,
     scratch: &mut Scratch<2, 2, Counts>,
-    limit: u32,
+    limit: Version,
     old: [u32; 2],
     new: [u32; 2],
 ) {
@@ -244,7 +252,7 @@ fn exhaustion_allows_reads_and_never_wraps_or_leaks_a_lock() {
             tx.write(0, 11 + cycle).unwrap();
             tx.commit_with_limit(limit).unwrap();
             let values = [11 + cycle, 20 + cycle];
-            let locks = [limit << 1, cycle << 1];
+            let locks = [limit << 1, Version::from(cycle) << 1];
             state(&store, &scratch, limit, values, locks);
 
             let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
@@ -324,7 +332,7 @@ fn failed_validation_can_consume_the_last_reservation() {
 #[test]
 fn prepared_segments_must_still_have_initial_lock_words() {
     let mut cells = [Tl2::init_cell(9), Tl2::init_cell(8)];
-    for word in [1, 2, u32::MAX - 1, u32::MAX] {
+    for word in [1, 2, Version::MAX - 1, Version::MAX] {
         cells[1].lock.store(word, SeqCst);
         let locked = word & LOCKED != 0;
         assert_eq!(
@@ -357,7 +365,7 @@ fn rebase_rejects_any_locked_word_before_changing_anything() {
     update(&store, 0, 11).unwrap();
     update(&store, 1, 21).unwrap();
     let mut scratch = Tl2::scratch::<2, 2>();
-    for locks in [[3, 4], [2, 1], [2, u32::MAX]] {
+    for locks in [[3, 4], [2, 1], [2, Version::MAX]] {
         for (cell, lock) in store.cells.iter().zip(locks) {
             cell.lock.store(lock, SeqCst);
         }
@@ -428,7 +436,14 @@ fn a_newer_unlocked_version_cannot_enter_an_older_snapshot() {
 
 #[test]
 fn diagnostics_include_failed_lookups_aborts_and_reuse_until_taken() {
-    assert_eq!(Tl2WithCounters::ID, "tl2-bounded-diagnostic");
+    assert_eq!(
+        Tl2WithCounters::ID,
+        if Version::BITS == 64 {
+            "tl2-bounded-64-diagnostic"
+        } else {
+            "tl2-bounded-diagnostic"
+        }
+    );
     assert_ne!(Tl2WithCounters::ID, Tl2::ID);
     let store = Tl2::init([10, 20]);
     let mut scratch = Tl2WithCounters::scratch::<1, 1>();
@@ -495,4 +510,60 @@ fn bounds_drop_and_forgotten_guards_cannot_transfer_old_entries() {
     Tl2::begin(&empty, &mut scratch).unwrap().commit().unwrap();
     assert_eq!(Tl2::into_values(empty), []);
     state(&store, &scratch, 1, [10, 20], [0, 0]);
+}
+
+#[test]
+fn segmented_self_lock_distinguishes_high_bits_and_rolls_back_at_exhaustion() {
+    use crate::segmented_tests::{Limit, Table, maintain};
+
+    // The first reservation crosses the old 31-bit ceiling on a wide store.
+    // Its lock differs from the initial word only in the upper half.
+    exercise::<Limit<{ (1 << (Version::BITS / 2 - 1)) + 1 }>>();
+    exercise::<Native>();
+
+    fn exercise<H: Observer>() {
+        let limit = version::limit::<H>(MAX_VERSION);
+        let mut store = Tl2::init([10, 20]);
+        store.clock.store(limit - 2, SeqCst);
+        let mut segments = [[30, 40].map(Tl2::init_cell)];
+        let mut cx = Tl2WithCounters::scratch::<1, 2>();
+        let mut rival = Tl2::scratch::<0, 2>();
+        let mut tx =
+            Bounded::<H, Counts>::begin_with_segments(&store, &mut cx, Table(&segments)).unwrap();
+        assert_eq!(tx.read(2), Ok(30));
+        tx.write(0, 99).unwrap();
+        tx.write(2, 99).unwrap();
+
+        let mut other =
+            Bounded::<H, ()>::begin_with_segments(&store, &mut rival, Table(&segments)).unwrap();
+        other.write(0, 11).unwrap();
+        other.write(2, 30).unwrap();
+        other.commit().unwrap();
+        let lock = (limit - 1) << 1;
+        assert_eq!(tx.commit(), Err(Fault::Conflict(Validation)));
+        state(&store, &cx, limit, [11, 20], [lock, 0]);
+        assert_eq!(segments[0][0].lock.load(SeqCst), lock);
+
+        let mut tx =
+            Bounded::<H, Counts>::begin_with_segments(&store, &mut cx, Table(&segments)).unwrap();
+        tx.write(0, 99).unwrap();
+        tx.write(2, 99).unwrap();
+        assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
+        state(&store, &cx, limit, [11, 20], [lock, 0]);
+        assert_eq!(segments[0][0].lock.load(SeqCst), lock);
+        assert_eq!(segments[0][0].value.load(SeqCst), 30);
+
+        maintain::<Tl2WithCounters, _>(&mut store, &mut segments, &[]).unwrap();
+        state(&store, &cx, 0, [11, 20], [0; 2]);
+        assert_eq!(segments[0][0].lock.load(SeqCst), 0);
+        let mut tx =
+            Bounded::<H, Counts>::begin_with_segments(&store, &mut cx, Table(&segments)).unwrap();
+        assert_eq!(tx.read(2), Ok(30));
+        tx.write(0, 12).unwrap();
+        tx.write(2, 31).unwrap();
+        tx.commit().unwrap();
+        state(&store, &cx, 1, [12, 20], [2, 0]);
+        assert_eq!(segments[0][0].lock.load(SeqCst), 2);
+        assert_eq!(segments.map(|s| s.map(Tl2::into_value)), [[31, 40]]);
+    }
 }

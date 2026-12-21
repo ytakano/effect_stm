@@ -5,16 +5,18 @@
 //! exclusive ownership by changing that snapshot to odd and serializes at
 //! publication of the next even sequence. Failed attempts own no resources.
 
+use super::version::{self, AtomicVersion, Version};
+use super::{NorecCell as Cell, norec_value};
 use crate::layout::{Destinations, Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
     diagnostics::{Counts, Diagnostics},
 };
-use core::{marker::PhantomData, sync::atomic::AtomicU32};
+use core::marker::PhantomData;
 use stm_spi::{Attempt, Backend, ConflictReason, Counters, Entry, Fault, Log, Read};
 use stm_spi::{Rebase, RebaseError, SegmentGuard, SegmentedBackend, SegmentedRebase};
 
-const MAX_SEQUENCE: u32 = u32::MAX - 1;
+const MAX_SEQUENCE: Version = Version::MAX - 1;
 
 /// At most one revalidation per shared read and one per updating commit.
 /// Writers use at most two strong CAS operations and never wait.
@@ -29,8 +31,8 @@ pub type NorecWithCounters = Bounded<Native, Counts>;
 pub struct Bounded<H, D>(PhantomData<(H, D)>);
 
 pub struct Store<const N: usize> {
-    seq: AtomicU32,
-    cells: [AtomicU32; N],
+    seq: AtomicVersion,
+    cells: [Cell; N],
 }
 
 impl Norec {
@@ -38,7 +40,7 @@ impl Norec {
     pub fn cell_offsets<const N: usize>(slot: usize) -> Option<(usize, Option<usize>)> {
         (slot < N).then(|| {
             (
-                core::mem::offset_of!(Store<N>, cells) + slot * size_of::<AtomicU32>(),
+                core::mem::offset_of!(Store<N>, cells) + slot * size_of::<Cell>(),
                 None,
             )
         })
@@ -54,29 +56,25 @@ pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H, D, L = ()> 
     layout: L,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W, D>,
-    snapshot: u32,
+    snapshot: Version,
     hook: PhantomData<H>,
 }
 
 impl<H: Observer, D: Diagnostics> Backend for Bounded<H, D> {
-    const ID: &'static str = if D::ENABLED {
-        "norec-bounded-diagnostic"
-    } else {
-        "norec-bounded"
-    };
+    const ID: &'static str = backend_id!("norec-bounded", Version, D::ENABLED);
     type Store<const N: usize> = Store<N>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W, D>;
     type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, D>;
 
     fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
         Store {
-            seq: AtomicU32::new(0),
-            cells: initial.map(AtomicU32::new),
+            seq: AtomicVersion::new(0),
+            cells: initial.map(Cell::new),
         }
     }
 
     fn into_values<const N: usize>(store: Store<N>) -> [u32; N] {
-        store.cells.map(AtomicU32::into_inner)
+        store.cells.map(Cell::into_inner)
     }
 
     fn scratch<const R: usize, const W: usize>() -> Scratch<R, W, D> {
@@ -112,65 +110,65 @@ impl<H: Observer, D: Diagnostics> crate::model::FixedFixture for Bounded<H, D> {
 impl<H: Observer, D: Diagnostics> Rebase for Bounded<H, D> {
     fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
         // Exclusive access rules out changes between inspection and reset.
-        if atomic::load::<Native>(&store.seq) & 1 != 0 {
+        if version::load::<Native>(&store.seq) & 1 != 0 {
             return Err(RebaseError::Locked);
         }
-        atomic::reset(&store.seq, 0);
+        version::reset(&store.seq, 0);
         Ok(())
     }
 }
 
 impl<H: Observer, D: Diagnostics> SegmentedRebase for Bounded<H, D> {
     fn fixed_word<const N: usize>(store: &mut Store<N>, slot: usize) -> Option<u32> {
-        Some(atomic::load::<Native>(store.cells.get(slot)?))
+        Some(atomic::load::<Native>(norec_value(store.cells.get(slot)?)))
     }
 
     // The one sequence in the fixed store covers every segment.
-    fn check_segment(_: &[AtomicU32], _: bool) -> Result<(), RebaseError> {
+    fn check_segment(_: &[Cell], _: bool) -> Result<(), RebaseError> {
         Ok(())
     }
 
-    fn reset_segment(_: &mut [AtomicU32]) {}
+    fn reset_segment(_: &mut [Cell]) {}
 }
 
 #[cfg(feature = "test-hooks")]
 impl<H: Observer, D: Diagnostics> crate::model::SegmentFixture for Bounded<H, D> {
     fn near_limit<const N: usize>(initial: [u32; N]) -> Store<N> {
         Store {
-            seq: AtomicU32::new(MAX_SEQUENCE - 4),
-            cells: initial.map(AtomicU32::new),
+            seq: AtomicVersion::new(MAX_SEQUENCE - 4),
+            cells: initial.map(Cell::new),
         }
     }
 
-    fn fixed_image<const N: usize>(store: &Store<N>) -> (u32, [(u32, u32); N]) {
+    fn fixed_image<const N: usize>(store: &Store<N>) -> (u64, [(u32, u64); N]) {
         (
-            atomic::load::<Native>(&store.seq),
+            version::image(&store.seq),
             store.cells.each_ref().map(Self::cell_image),
         )
     }
 
-    fn cell_image(cell: &AtomicU32) -> (u32, u32) {
-        (atomic::load::<Native>(cell), 0)
+    fn cell_image(cell: &Cell) -> (u32, u64) {
+        (atomic::load::<Native>(norec_value(cell)), 0)
     }
 }
 
 impl<H: Observer, D: Diagnostics> SegmentedBackend for Bounded<H, D> {
-    type Cell = AtomicU32;
-    fn init_cell(value: u32) -> AtomicU32 {
-        AtomicU32::new(value)
+    type Cell = Cell;
+    fn init_cell(value: u32) -> Cell {
+        Cell::new(value)
     }
-    fn into_value(cell: AtomicU32) -> u32 {
+    fn into_value(cell: Cell) -> u32 {
         cell.into_inner()
     }
 
-    type SegmentTx<'a, const N: usize, const R: usize, const W: usize, G: SegmentGuard<AtomicU32>> =
+    type SegmentTx<'a, const N: usize, const R: usize, const W: usize, G: SegmentGuard<Cell>> =
         Tx<'a, N, R, W, H, D, Segments<G>>;
     fn begin_with_segments<
         'a,
         const N: usize,
         const R: usize,
         const W: usize,
-        G: SegmentGuard<AtomicU32>,
+        G: SegmentGuard<Cell>,
     >(
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W, D>,
@@ -180,7 +178,7 @@ impl<H: Observer, D: Diagnostics> SegmentedBackend for Bounded<H, D> {
     }
 }
 
-impl<'a, const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<AtomicU32>>
+impl<'a, const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<Cell>>
     Tx<'a, N, R, W, H, D, L>
 {
     fn begin(
@@ -190,7 +188,7 @@ impl<'a, const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layo
     ) -> Result<Self, Fault> {
         // A forgotten SPI guard may have left entries for another store.
         scratch.log.reset();
-        let snapshot = atomic::load::<H>(&store.seq);
+        let snapshot = version::load::<H>(&store.seq);
         if snapshot & 1 != 0 {
             return Err(Fault::Conflict(ConflictReason::Begin));
         }
@@ -207,24 +205,24 @@ impl<'a, const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layo
 impl<const N: usize> Store<N> {
     fn revalidate<H: Observer>(
         &self,
-        layout: &impl Layout<AtomicU32>,
+        layout: &impl Layout<Cell>,
         reads: &[Entry<()>],
         counts: &mut impl Diagnostics,
-    ) -> Result<u32, Fault> {
+    ) -> Result<Version, Fault> {
         let conflict = Fault::Conflict(ConflictReason::Validation);
         counts.validation();
-        let seq = atomic::load::<H>(&self.seq);
+        let seq = version::load::<H>(&self.seq);
         if seq & 1 != 0 {
             return Err(conflict);
         }
         for read in reads {
             counts.scan();
             let cell = layout.get(&self.cells, read.slot)?;
-            if atomic::candidate::<H>(read.slot, &cell) != read.value {
+            if atomic::candidate::<H>(read.slot, norec_value(&cell)) != read.value {
                 return Err(conflict);
             }
         }
-        if atomic::load::<H>(&self.seq) != seq {
+        if version::load::<H>(&self.seq) != seq {
             return Err(conflict);
         }
         Ok(seq)
@@ -232,31 +230,25 @@ impl<const N: usize> Store<N> {
 
     fn try_acquire<H: Observer>(
         &self,
-        snapshot: u32,
-        limit: u32,
+        snapshot: Version,
+        limit: Version,
         counts: &mut impl Diagnostics,
-    ) -> Result<Option<u32>, Fault> {
+    ) -> Result<Option<Version>, Fault> {
         let next = snapshot
             .checked_add(2)
             .filter(|&v| v <= limit)
             .ok_or(Fault::VersionExhausted)?;
         counts.cas();
-        Ok(atomic::cas::<H>(&self.seq, snapshot, snapshot + 1)
+        Ok(version::cas::<H>(&self.seq, snapshot, snapshot + 1)
             .ok()
             .map(|_| next))
     }
 }
 
-impl<
-    const N: usize,
-    const R: usize,
-    const W: usize,
-    H: Observer,
-    D: Diagnostics,
-    L: Layout<AtomicU32>,
-> Tx<'_, N, R, W, H, D, L>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
+    Tx<'_, N, R, W, H, D, L>
 {
-    fn commit_with_limit(self, limit: u32) -> Result<(), Fault> {
+    fn commit_with_limit(self, limit: Version) -> Result<(), Fault> {
         let Scratch { log, counts } = &mut *self.scratch;
         let writes = log.writes();
         if writes.is_empty() {
@@ -280,9 +272,9 @@ impl<
         // Only write() populated this log, checking every slot against
         // this store. No fallible work remains while the sequence is odd.
         for (i, write) in writes.iter().enumerate() {
-            atomic::store::<H>(cell(i, write.slot), write.value);
+            atomic::store::<H>(norec_value(cell(i, write.slot)), write.value);
         }
-        atomic::store::<H>(&self.store.seq, next);
+        version::store::<H>(&self.store.seq, next);
         Ok(())
     }
 }
@@ -293,14 +285,8 @@ impl<const N: usize, const R: usize, const W: usize, H, D, L> Drop for Tx<'_, N,
     }
 }
 
-impl<
-    const N: usize,
-    const R: usize,
-    const W: usize,
-    H: Observer,
-    D: Diagnostics,
-    L: Layout<AtomicU32>,
-> Attempt for Tx<'_, N, R, W, H, D, L>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
+    Attempt for Tx<'_, N, R, W, H, D, L>
 {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         let cell = self.layout.get(&self.store.cells, slot)?;
@@ -308,14 +294,14 @@ impl<
         match log.read_with_scan(slot, || counts.scan())? {
             Read::Pending(value) => Ok(value),
             Read::Shared(observation) => {
-                let mut value = atomic::candidate::<H>(slot, &cell);
-                if atomic::load::<H>(&self.store.seq) != self.snapshot {
+                let mut value = atomic::candidate::<H>(slot, norec_value(&cell));
+                if version::load::<H>(&self.store.seq) != self.snapshot {
                     self.snapshot =
                         self.store
                             .revalidate::<H>(&self.layout, observation.reads(), counts)?;
                     // The first candidate may predate the new snapshot.
-                    value = atomic::candidate::<H>(slot, &cell);
-                    if atomic::load::<H>(&self.store.seq) != self.snapshot {
+                    value = atomic::candidate::<H>(slot, norec_value(&cell));
+                    if version::load::<H>(&self.store.seq) != self.snapshot {
                         return Err(Fault::Conflict(ConflictReason::Read));
                     }
                 }
@@ -333,7 +319,7 @@ impl<
     fn commit(self) -> Result<(), Fault> {
         let limit = MAX_SEQUENCE;
         #[cfg(any(test, feature = "test-hooks"))]
-        let limit = limit.min(H::COUNTER_LIMIT.try_into().unwrap_or(limit));
+        let limit = version::limit::<H>(limit);
         self.commit_with_limit(limit)
     }
 
@@ -343,4 +329,5 @@ impl<
 }
 
 #[cfg(test)]
+#[path = "norec/tests.rs"]
 mod tests;

@@ -252,7 +252,7 @@ fn reuse_during_read<B: SegmentedBackend>() {
                     break;
                 }
             }
-            let reason = if B::ID == stm_backends::Norec::ID {
+            let reason = if B::ID.starts_with("norec-") {
                 ConflictReason::Validation
             } else {
                 ConflictReason::Read
@@ -301,6 +301,11 @@ fn generated_retry_reloads_the_recycled_root() {
     reuse_during_read::<Global<Recorder>>();
     reuse_during_read::<Tl2<Recorder>>();
     reuse_during_read::<Norec<Recorder>>();
+    #[cfg(feature = "version64")]
+    {
+        reuse_during_read::<Tl2Wide<Recorder>>();
+        reuse_during_read::<NorecWide<Recorder>>();
+    }
     reuse_during_read::<Dctl<Recorder>>();
     reuse_during_read::<Dcotl<Recorder>>();
     reuse_during_read::<TwoPlsf<Recorder>>();

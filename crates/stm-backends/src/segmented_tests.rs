@@ -101,6 +101,26 @@ fn bounds_and_reuse<B: SegmentedRebase>(diagnostic: bool) {
 
 #[test]
 fn segmented_bounds_abort_drop_and_reuse() {
+    #[cfg(feature = "tl2-bounded")]
+    {
+        bounds_and_reuse::<crate::Tl2>(false);
+        bounds_and_reuse::<crate::Tl2WithCounters>(true);
+        #[cfg(feature = "version64")]
+        {
+            bounds_and_reuse::<crate::Tl2Wide>(false);
+            bounds_and_reuse::<crate::Tl2WideWithCounters>(true);
+        }
+    }
+    #[cfg(feature = "norec-bounded")]
+    {
+        bounds_and_reuse::<crate::Norec>(false);
+        bounds_and_reuse::<crate::NorecWithCounters>(true);
+        #[cfg(feature = "version64")]
+        {
+            bounds_and_reuse::<crate::NorecWide>(false);
+            bounds_and_reuse::<crate::NorecWideWithCounters>(true);
+        }
+    }
     #[cfg(feature = "dctl-bounded")]
     {
         bounds_and_reuse::<crate::Dctl>(false);
@@ -234,6 +254,11 @@ mod pins {
         check::<model::Global<Trace>>(2);
         check::<model::Tl2<Trace>>(2);
         check::<model::Norec<Trace>>(2);
+        #[cfg(feature = "version64")]
+        {
+            check::<model::Tl2Wide<Trace>>(2);
+            check::<model::NorecWide<Trace>>(2);
+        }
         check::<model::Dctl<Trace>>(2);
         check::<model::Dcotl<Trace>>(2);
         // The extra two borrows cover both reader-bit releases.

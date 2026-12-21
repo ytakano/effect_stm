@@ -241,17 +241,17 @@ impl<H: Observer, D: Diagnostics> crate::model::SegmentFixture for Bounded<H, D>
         <Self as crate::model::FixedFixture>::near_boundary(initial)
     }
 
-    fn fixed_image<const N: usize>(store: &Store<N>) -> (u32, [(u32, u32); N]) {
+    fn fixed_image<const N: usize>(store: &Store<N>) -> (u64, [(u32, u64); N]) {
         (
-            atomic::load::<Native>(&store.seq),
+            u64::from(atomic::load::<Native>(&store.seq)),
             store.cells.each_ref().map(Self::cell_image),
         )
     }
 
-    fn cell_image(cell: &Cell) -> (u32, u32) {
+    fn cell_image(cell: &Cell) -> (u32, u64) {
         (
             atomic::load::<Native>(&cell.value),
-            atomic::load::<Native>(&cell.from),
+            u64::from(atomic::load::<Native>(&cell.from)),
         )
     }
 }

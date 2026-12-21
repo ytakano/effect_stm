@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+version64 = ["stm-backends/version64"]
 model = []
 # Repeat the complete C09 matrix on stores of over 3,000 cells.
 wide = []

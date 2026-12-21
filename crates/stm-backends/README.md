@@ -649,3 +649,15 @@ Multiverse と 2PLSF の小上限は試験専用の `Observer::COUNTER_LIMIT` �
 ```sh
 cargo +stable test --locked -p stm-backends --no-default-features --features multiverse-bounded
 ```
+
+## 版幅を型で選ぶ
+
+方式の feature と `version64` を有効にすると、64ビットの atomic を持つターゲットで
+`Tl2Wide`・`NorecWide` と診断用の `Tl2WideWithCounters`・`NorecWideWithCounters` が使える。
+通常型の ID は従来の ID に `-64`、診断型は `-64-diagnostic` を付ける。
+同じバイナリ内で `Tl2` と `Tl2Wide` を異なるストアで使える。既存型は常に32ビット。
+通常型と診断型の双方で固定長ストアと全区画が一つの時計を共有し、排他保守は同じ手順で行う。
+`version64` を有効にしても共有値、ノードの世代、ワーカー ID の幅は変わらない。
+
+`test-hooks` 使用時の `SegmentFixture` は両幅の時計とメタデータを `u64` にそろえて返す。
+`Step` は64ビット管理語のイベントを `Load64`・`Store64`・`Cas64` として記録する。

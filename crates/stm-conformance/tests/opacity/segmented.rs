@@ -13,6 +13,8 @@ use std::{
 };
 use stm::{ConflictReason, Error, Fault, Policy, PoolOwner, SegmentedError};
 use stm_backends::model::{Dcotl, Dctl, Global, Multiverse, Norec, Step, Tl2, TwoPlsf};
+#[cfg(feature = "version64")]
+use stm_backends::model::{NorecWide, Tl2Wide};
 use stm_host::{GrowthError, Manager};
 use stm_spi::SegmentedBackend;
 #[path = "segmented/check.rs"]
@@ -474,4 +476,16 @@ suite!(
     Multiverse,
     exhaustive_segmented_multiverse,
     replay_segmented_multiverse
+);
+#[cfg(feature = "version64")]
+suite!(
+    Tl2Wide,
+    exhaustive_segmented_tl2_wide,
+    replay_segmented_tl2_wide
+);
+#[cfg(feature = "version64")]
+suite!(
+    NorecWide,
+    exhaustive_segmented_norec_wide,
+    replay_segmented_norec_wide
 );
