@@ -1,0 +1,37 @@
+--- a/crates/stm-host/src/pool/growth/tests/snapshots.rs
++++ b/crates/stm-host/src/pool/growth/tests/snapshots.rs
+@@ -92,6 +92,8 @@
+ fn validated_prefix_lives_until_cleanup_and_late_registration_cannot_revive_it() {
+     handoff::<GlobalLock>();
+     handoff::<Tl2>();
++    #[cfg(feature = "version64")]
++    handoff::<stm_backends::Tl2Wide>();
+     handoff::<Norec>();
+     handoff::<Dctl>();
+     handoff::<Dcotl>();
+--- a/crates/stm-host/src/pool/growth/tests.rs
++++ b/crates/stm-host/src/pool/growth/tests.rs
+@@ -342,6 +342,8 @@
+         assert_eq!(words, READY);
+     });
+     exercise::<Tl2>();
++    #[cfg(feature = "version64")]
++    exercise::<stm_backends::Tl2Wide>();
+     exercise::<Norec>();
+     exercise::<Dctl>();
+     exercise::<Dcotl>();
+--- a/crates/stm-conformance/tests/trim_history.rs
++++ b/crates/stm-conformance/tests/trim_history.rs
+@@ -237,6 +237,12 @@
+
+ #[test]
++#[cfg(feature = "version64")]
++fn trim_and_publication_wide_tl2() {
++    matrix::<stm_backends::model::Tl2Wide<Recorder>>();
++}
++
++#[test]
+ fn trim_and_publication_on_every_layout() {
+     matrix::<Global<Recorder>>();
+     matrix::<Tl2<Recorder>>();
+     matrix::<Norec<Recorder>>();

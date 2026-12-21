@@ -1,0 +1,274 @@
+--- a/crates/stm-backends/src/layout.rs
++++ b/crates/stm-backends/src/layout.rs
+@@ -15,7 +15,7 @@
+ }
+
+ pub trait Layout<C> {
+-    #[cfg(feature = "2plsf-bounded")]
++    #[cfg(any(feature = "2plsf-bounded", feature = "tl2-bounded"))]
+     const SEGMENTED: bool;
+
+     fn get<'a>(&'a self, fixed: &'a [C], slot: usize)
+@@ -41,7 +41,7 @@
+ }
+
+ impl<C> Layout<C> for () {
+-    #[cfg(feature = "2plsf-bounded")]
++    #[cfg(any(feature = "2plsf-bounded", feature = "tl2-bounded"))]
+     const SEGMENTED: bool = false;
+
+     #[inline]
+@@ -96,7 +96,7 @@
+ }
+
+ impl<C, G: SegmentGuard<C>> Layout<C> for Segments<G> {
+-    #[cfg(feature = "2plsf-bounded")]
++    #[cfg(any(feature = "2plsf-bounded", feature = "tl2-bounded"))]
+     const SEGMENTED: bool = true;
+
+     #[inline]
+--- a/crates/stm-backends/src/tl2.rs
++++ b/crates/stm-backends/src/tl2.rs
+@@ -290,24 +290,38 @@
+ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics, L: Layout<Cell>>
+     Tx<'_, N, R, W, H, D, L>
+ {
++    fn acquire(lock: &AtomicVersion, counts: &mut D) -> Result<Version, Fault> {
++        let old = version::load::<H>(lock);
++        if old & LOCKED != 0 {
++            return Err(Fault::Conflict(ConflictReason::WriteLock));
++        }
++        counts.cas();
++        version::cas::<H>(lock, old, old | LOCKED)
++            .map_err(|_| Fault::Conflict(ConflictReason::WriteLock))?;
++        Ok(old)
++    }
++
+     fn prepare(&mut self, limit: Version) -> Result<Version, Fault> {
+         let Scratch { log, counts } = &mut *self.scratch;
+         for (slot, saved) in log.sorted_write_metadata() {
+             let lock = &self.layout.get(&self.store.cells, slot)?.lock;
+-            let old = version::load::<H>(lock);
+-            if old & LOCKED != 0 {
+-                return Err(Fault::Conflict(ConflictReason::WriteLock));
+-            }
+-            counts.cas();
+-            version::cas::<H>(lock, old, old | LOCKED)
+-                .map_err(|_| Fault::Conflict(ConflictReason::WriteLock))?;
+-            *saved = old;
++            *saved = Self::acquire(lock, counts)?;
+             self.acquired += 1;
+         }
+
++        Self::reserve_and_validate(&self.layout, self.store, self.scratch, limit)
++    }
++
++    fn reserve_and_validate(
++        layout: &L,
++        store: &Store<N>,
++        scratch: &mut Scratch<R, W, D>,
++        limit: Version,
++    ) -> Result<Version, Fault> {
++        let Scratch { log, counts } = scratch;
+         // The clock is unencoded. Even a later validation failure consumes
+         // this reservation, preventing reuse of a snapshot timestamp.
+-        let clock = &self.store.clock;
++        let clock = &store.clock;
+         let current = version::load::<H>(clock);
+         if current >= limit {
+             return Err(Fault::VersionExhausted);
+@@ -320,7 +334,7 @@
+         counts.validation();
+         for read in log.reads() {
+             counts.scan();
+-            let word = version::load::<H>(&self.layout.get(&self.store.cells, read.slot)?.lock);
++            let word = version::load::<H>(&layout.get(&store.cells, read.slot)?.lock);
+             let valid = if word & LOCKED == 0 {
+                 word == read.metadata
+             } else {
+@@ -341,29 +355,67 @@
+         Ok(wv << 1)
+     }
+
++    // Keep the W-sized frame off the common small-write path.
++    #[inline(never)]
++    fn commit_segmented<const P: usize>(&mut self, limit: Version) -> Result<(), Fault> {
++        let mut pins = [const { None }; P];
++        let result = (|| {
++            let Scratch { log, counts } = &mut *self.scratch;
++            for (i, (slot, saved)) in log.sorted_write_metadata().enumerate() {
++                // P covers the entire sorted log, including the fixed prefix.
++                let pin = pins[i].insert(self.layout.get(&self.store.cells, slot)?);
++                *saved = Self::acquire(&pin.lock, counts)?;
++                self.acquired += 1;
++            }
++            Self::reserve_and_validate(&self.layout, self.store, self.scratch, limit)
++        })();
++        match result {
++            Ok(version) => self.write_back(&pins, version),
++            Err(_) => {
++                // Release just the acquired prefix before dropping any pins.
++                let writes = self.scratch.log.writes();
++                for (pin, entry) in pins.iter().zip(writes).take(self.acquired) {
++                    let cell = pin.as_deref().expect("acquired lock has a pin");
++                    version::store::<H>(&cell.lock, entry.metadata);
++                }
++            }
++        }
++        self.acquired = 0;
++        result.map(|_| ())
++    }
++
+     fn commit_with_limit(mut self, limit: Version) -> Result<(), Fault> {
+         if self.scratch.log.writes().is_empty() {
+             self.scratch.log.reset();
+             return Ok(());
+         }
+-        if let Err(fault) = self
+-            .prepare(limit)
+-            .and_then(|version| self.publish(version))
+-        {
+-            self.rollback();
+-            return Err(fault);
++        if L::SEGMENTED {
++            let w = self.scratch.log.writes().len();
++            let result = if W > 4 && w <= 4 {
++                self.commit_segmented::<4>(limit)
++            } else {
++                self.commit_segmented::<W>(limit)
++            };
++            self.scratch.log.reset();
++            return result;
+         }
++        // Fixed slots were checked before locking. No segment pins needed.
++        let version = match self.prepare(limit) {
++            Ok(version) => version,
++            Err(fault) => {
++                self.rollback();
++                return Err(fault);
++            }
++        };
++        self.write_back(&&self.store.cells[..], version);
+         self.acquired = 0;
+         self.scratch.log.reset();
+         Ok(())
+     }
+
+-    fn publish(&self, version: Version) -> Result<(), Fault> {
+-        // The log stays in lock order throughout both publication passes.
++    fn write_back(&self, pins: &impl Destinations<Cell>, version: Version) {
++        // Finish every external dereference before publishing any value.
+         let writes = self.scratch.log.writes();
+-        let pins = self
+-            .layout
+-            .destinations::<W, _>(&self.store.cells, writes)?;
+         let cell = pins.lookup();
+         for (i, entry) in writes.iter().enumerate() {
+             atomic::store::<H>(&cell(i, entry.slot).value, entry.value);
+@@ -371,7 +423,6 @@
+         for (i, entry) in writes.iter().enumerate() {
+             version::store::<H>(&cell(i, entry.slot).lock, version);
+         }
+-        Ok(())
+     }
+ }
+
+--- a/crates/stm-backends/src/tl2/tests.rs
++++ b/crates/stm-backends/src/tl2/tests.rs
+@@ -567,3 +567,96 @@
+         assert_eq!(segments.map(|s| s.map(Tl2::into_value)), [[31, 40]]);
+     }
+ }
++
++#[test]
++fn segmented_pins_survive_until_publication_or_prefix_restore() {
++    use core::cell::Cell as Counter;
++
++    struct Table<'a> {
++        cells: &'a [Cell],
++        lookups: Counter<usize>,
++        live: Counter<usize>,
++        peak: Counter<usize>,
++        early_drop: Counter<bool>,
++    }
++
++    struct Pin<'a>(&'a Table<'a>, &'a Cell);
++    impl core::ops::Deref for Pin<'_> {
++        type Target = Cell;
++
++        fn deref(&self) -> &Cell {
++            self.1
++        }
++    }
++
++    impl Drop for Pin<'_> {
++        fn drop(&mut self) {
++            let table = self.0;
++            // The first lock is ours and must be released before any pin.
++            if table.cells[0].lock.load(SeqCst) & LOCKED != 0 {
++                table.early_drop.set(true);
++            }
++            table.live.set(table.live.get() - 1);
++        }
++    }
++
++    impl SegmentGuard<Cell> for &Table<'_> {
++        type Cell<'a>
++            = Pin<'a>
++        where
++            Self: 'a;
++        fn cell(&self, offset: usize) -> Option<Pin<'_>> {
++            let cell = self.cells.get(offset)?;
++            self.lookups.set(self.lookups.get() + 1);
++            self.live.set(self.live.get() + 1);
++            self.peak.set(self.peak.get().max(self.live.get()));
++            Some(Pin(self, cell))
++        }
++    }
++
++    let mut scratch = Tl2::scratch::<0, 10>();
++    for n in [2, 4, 5, 10] {
++        let store = Tl2::init([]);
++        let cells = [7; 10].map(Tl2::init_cell);
++        let table = Table {
++            cells: &cells,
++            lookups: Counter::new(0),
++            live: Counter::new(0),
++            peak: Counter::new(0),
++            early_drop: Counter::new(false),
++        };
++        let attempt = |scratch: &mut Scratch<0, 10, ()>| {
++            let mut tx = Tl2::begin_with_segments(&store, scratch, &table).unwrap();
++            for i in (0..n).rev() {
++                tx.write(i, i as u32).unwrap();
++            }
++            tx.commit()
++        };
++        for busy in 1..n {
++            cells[busy].lock.store(LOCKED, SeqCst);
++            assert_eq!(attempt(&mut scratch), Err(Fault::Conflict(WriteLock)));
++            assert_eq!(store.clock.load(SeqCst), 0);
++            assert_eq!(table.lookups.take(), n + busy + 1);
++            assert_eq!(table.live.get(), 0);
++            assert_eq!(table.peak.take(), busy + 1);
++            assert!(!table.early_drop.get());
++            assert!(scratch.log.writes().is_empty());
++            for (i, cell) in cells.iter().enumerate() {
++                assert_eq!(cell.value.load(SeqCst), 7);
++                assert_eq!(cell.lock.load(SeqCst), Version::from(i == busy));
++            }
++            cells[busy].lock.store(0, SeqCst);
++        }
++        attempt(&mut scratch).unwrap();
++        assert_eq!(store.clock.load(SeqCst), 1);
++        assert_eq!(table.lookups.take(), 2 * n);
++        assert_eq!(table.live.get(), 0);
++        assert_eq!(table.peak.get(), n);
++        assert!(!table.early_drop.get());
++        assert!(scratch.log.writes().is_empty());
++        for (i, cell) in cells.iter().enumerate() {
++            assert_eq!(cell.value.load(SeqCst), if i < n { i as u32 } else { 7 });
++            assert_eq!(cell.lock.load(SeqCst), if i < n { 2 } else { 0 });
++        }
++    }
++}
