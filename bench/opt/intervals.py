@@ -126,7 +126,7 @@ def rule(name, key):
     target = ((name in ("pins", "combined") and store == "segmented"
                and backend == "tl2-bounded" and workload == "replace_pair")
               or (name in ("dsl", "generator", "combined") and workload == "array-sum8")
-              or (name == "mask" and workload in ("read8", "list8")))
+              or (name == "mask" and workload in ("array-sum8", "list8")))
     return ("target", Fraction("1.05")) if target else ("min", Fraction("0.97"))
 
 

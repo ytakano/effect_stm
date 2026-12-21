@@ -1,12 +1,12 @@
 """OPT6–10 normal-boot paired comparisons. Run as python3 -B -m bench.opt.precision."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import time
-from itertools import product
 
 from bench import hx90_snapshot
 from . import run as fixed
@@ -57,11 +57,13 @@ def environment():
 
 
 def check_environment(before, after):
+    policies = before["policies"]
     require(before["product"] == "HX90" and before["smt_active"] == "1"
-            and not before["isolated"] and all(before["policies"][str(i)]["scaling_governor"]
-            == "powersave" for i in CPUS), "normal boot")
-    for k in ("product", "model", "bios", "microcode", "online", "topology", "policies", "smt_active", "clocksource", "kernel",
-              "isolated", "affinity", "cgroup_limits"):
+            and not before["isolated"]
+            and all(policies[str(i)]["scaling_governor"] == "powersave" for i in CPUS),
+            "normal boot")
+    for k in ("product", "model", "bios", "microcode", "online", "topology", "policies",
+              "smt_active", "clocksource", "kernel", "isolated", "affinity", "cgroup_limits"):
         require(before[k] == after[k], f"environment changed: {k}")
     topology = before["topology"]
     require(len({topology[str(i)]["core_id"] for i in CPUS}) == 3, "physical cores")
@@ -100,6 +102,7 @@ def identify(root, meta):
         digest = sha256(binary)
         hashes.append(digest)
         if kind == "fixed":
+            require(meta["builds"][side]["sha256"] == digest, "fixed binary")
             receipt = binary.with_name(f"stm-bench.{digest}.g05.json")
             require(fixed.reviewed({"g05": json.loads(receipt.read_text())}, digest), "G05")
         else:

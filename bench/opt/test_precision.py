@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from . import intervals as stats, precision as p
+from bench.opt import intervals as stats, precision as p
 
 
 class Precision(unittest.TestCase):
@@ -33,6 +33,9 @@ class Precision(unittest.TestCase):
             self.assertEqual(len(keys), n)
             self.assertEqual(sum(stats.rule("combined", k)[0] == "target" for k in keys), targets)
             self.assertFalse(any(stats.rule("aa", k)[0] == "target" for k in keys))
+            mask = {k for k in keys if stats.rule("mask", k)[0] == "target"}
+            self.assertEqual(len(mask), 48 if kind == "fixed" else 0)
+            self.assertTrue(all(k[3] in ("array-sum8", "list8") for k in mask))
         for (i, a), (j, b) in zip(p.schedule(False), p.schedule(True), strict=True):
             self.assertEqual(i, j)
             self.assertEqual(a, b[::-1])
@@ -55,6 +58,14 @@ class Precision(unittest.TestCase):
             (root / "candidate/driver").write_bytes(b"other")
             with self.assertRaises(ValueError):
                 p.identify(root, meta)
+
+    def test_mismatched_fixed_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "base").mkdir()
+            (root / "base/stm-bench").write_bytes(b"other")
+            with self.assertRaisesRegex(ValueError, "fixed binary"):
+                p.identify(root, dict(kind="fixed", builds={"base": {"sha256": "stale"}}))
 
     def test_units(self):
         key = "tl2-bounded-64", "replace_pair", 2, 8
