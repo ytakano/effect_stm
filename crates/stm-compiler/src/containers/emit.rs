@@ -1,0 +1,400 @@
+//! Generate only fixed calls selected by checked instruction variants.
+use super::{Binary, Kind, Method, Module, Operation, Step, Store, Transaction, Ty};
+use proc_macro2::{Ident, Span, TokenStream};
+use quote::{format_ident, quote};
+use stm_ir::{Definitions, Type, TypeDef, Value, containers::scalar_words};
+
+fn ident(name: &str) -> Ident {
+    Ident::new(name, Span::call_site())
+}
+
+fn ty(t: Ty, defs: &Definitions) -> TokenStream {
+    match t {
+        Ty::Value(Type::U32) => quote!(__p::u32),
+        Ty::Value(Type::I32) => quote!(__p::i32),
+        Ty::Value(Type::U64) => quote!(__p::u64),
+        Ty::Value(Type::I64) => quote!(__p::i64),
+        Ty::Value(Type::Bool) => quote!(__p::bool),
+        Ty::SymbolId => quote!(__c::SymbolId),
+        Ty::FixedStr(n) => {
+            let n = n as usize;
+            quote!(__c::FixedStr<#n>)
+        }
+        Ty::Value(Type::Struct(i) | Type::Enum(i)) => {
+            let name = ident(defs[i].name());
+            quote!(super::#name)
+        }
+        Ty::Unit => quote!(()),
+        _ => unreachable!(),
+    }
+}
+
+fn codec(i: usize, defs: &Definitions, rt: &TokenStream) -> TokenStream {
+    let def = &defs[i];
+    let name = ident(def.name());
+    let decl = crate::generate::declaration(def, rt);
+    let (t, variants) = match def {
+        TypeDef::Struct(s) => (Type::Struct(i), std::slice::from_ref(s)),
+        TypeDef::Enum(e) => (Type::Enum(i), e.variants.as_slice()),
+    };
+    let words = Ty::Value(t).words(defs).unwrap() as usize;
+    let tagged = matches!(t, Type::Enum(_));
+    let mut enc = vec![];
+    let mut dec = vec![];
+    for (tag, v) in variants.iter().enumerate() {
+        let tag = tag as u32;
+        let variant = ident(&v.name);
+        let constructor = if tagged {
+            quote!(Self::#variant)
+        } else {
+            quote!(Self)
+        };
+        let mut offset = usize::from(tagged);
+        let mut bindings = vec![];
+        let mut reads = vec![];
+        let mut writes = vec![];
+        for (j, (field, t)) in v.fields.iter().enumerate() {
+            let f = ident(field);
+            let local = format_ident!("__field{j}");
+            let start = offset;
+            offset += scalar_words(*t) as usize;
+            let ty = ty(Ty::Value(*t), defs);
+            bindings.push(quote!(#f:#local));
+            writes.push(quote!(__c::Codec::encode(#local,&mut __out[#start..#offset]);));
+            reads.push(quote!(#f:<#ty as __c::Codec>::decode(&__input[#start..#offset])?));
+        }
+        let store_tag = tagged.then(|| quote!(__out[0]=#tag;));
+        let check_padding = (offset < words).then(|| {
+            quote! {
+                if __input[#offset..].iter().any(|&w|w!=0) {return __r::Err(__c::Failure::Invalid);}
+            }
+        });
+        enc.push(quote!(#constructor {#(#bindings),*} => {#store_tag #(#writes)*}));
+        let decode = quote!({#check_padding __r::Ok(#constructor {#(#reads),*})});
+        dec.push(if tagged {
+            quote!(#tag=>#decode,)
+        } else {
+            decode
+        });
+    }
+    let decode = if tagged {
+        quote!(match __input[0]{#(#dec)* _=>__r::Err(__c::Failure::Invalid)})
+    } else {
+        quote!(#(#dec)*)
+    };
+    quote! {
+        #[derive(#rt::__core::cmp::PartialOrd,#rt::__core::cmp::Ord)]
+        #decl
+        impl __c::Codec for #name {
+            const WORDS:__p::usize=#words;
+            fn encode(self,__out:&mut [__p::u32]) {
+                if __out.len()!=#words {return;}
+                __out.fill(0);
+                match self {#(#enc),*}
+            }
+            fn decode(__input:&[__p::u32])->__c::Result<Self>{
+                if __input.len()!=#words {return __r::Err(__c::Failure::Invalid);}
+                #decode
+            }
+        }
+    }
+}
+
+pub(super) fn module(m: &Module, rt: TokenStream) -> TokenStream {
+    let name = &m.name;
+    let defs = m.store.definitions();
+    let codecs = (0..defs.len()).map(|i| codec(i, defs, &rt));
+    let (p, n, d) = m.store.layout();
+    let (p, n, d) = (p as usize, n as usize, d as usize);
+    let txs = m
+        .transactions
+        .iter()
+        .map(|tx| transaction(tx, &m.store, &rt));
+    quote! {
+        pub mod #name {
+            use #rt::containers as __c;
+            use #rt::__core::{primitive as __p,result::Result as __r};
+            pub use __c::{Context,SymbolId,FixedStr};
+            #(#codecs)*
+            pub const LAYOUT:__c::Layout=__c::Layout::new(#p,#n,#d);
+            pub const TOTAL:__p::usize=LAYOUT.words();
+            pub struct __Db<S>(S);
+            pub type Database<S>=__Db<S>;
+            pub type Stm<B>=__Db<__c::Fixed<B,TOTAL>>;
+            impl<B:#rt::Backend> #rt::__core::default::Default for Stm<B> {
+                fn default()->Self{Self::new()}
+            }
+            impl<B:#rt::Backend> Stm<B> {
+                pub fn new()->Self {Self(__c::Fixed::new(LAYOUT))}
+                pub fn with_symbols<const N:__p::usize>(table:&__c::Symbols<'_,N>)->Self{
+                    Self(__c::Fixed::new(LAYOUT).with_symbols(table.key()))
+                }
+                pub fn into_values(self)->[__p::u32;TOTAL]{self.0.into_values()}
+            }
+            impl<S:__c::Maintain> __Db<S>{
+                pub fn rebase(&mut self)->__r<(),#rt::RebaseError>{self.0.rebase()}
+            }
+            impl<S:__c::Resume> __Db<S>{
+                pub fn resume_growth(&mut self)->__r<#rt::__core::option::Option<S::Right<'_>>,#rt::RebaseError>{
+                    self.0.resume_growth()
+                }
+            }
+            impl<S:__c::Managed> __Db<S> {
+                pub fn segmented(published:__p::usize,budget:__p::u64)->__c::Result<Self>{
+                    __r::Ok(Self(S::empty(LAYOUT,published,budget,0)?))
+                }
+                pub fn segmented_with_symbols<const N:__p::usize>(published:__p::usize,budget:__p::u64,table:&__c::Symbols<'_,N>)->__c::Result<Self>{
+                    __r::Ok(Self(S::empty(LAYOUT,published,budget,table.key())?))
+                }
+                pub fn management(&self)->S::Management<'_>{self.0.management()}
+            }
+            #(#txs)*
+        }
+    }
+}
+
+fn container(store: &Store, field: usize) -> TokenStream {
+    let field = store.fields()[field];
+    let base = field.base as usize;
+    let value = |t| ty(t, store.definitions());
+    match field.kind {
+        Kind::RingQueue(t, c) | Kind::RingDeque(t, c) | Kind::VecDeque(t, c) => {
+            let name = if matches!(field.kind, Kind::VecDeque(..)) {
+                quote!(Deque)
+            } else {
+                quote!(Ring)
+            };
+            let t = value(t);
+            let c = c as usize;
+            quote!(__c::#name::<#t,#c>::new(#base))
+        }
+        Kind::List(t) => {
+            let t = value(t);
+            quote!(__c::List::<#t>::new(#base))
+        }
+        Kind::Tree(k, v, f, h) => {
+            let (k, v, f, h) = (
+                value(k),
+                value(v.unwrap_or(Ty::Unit)),
+                f as usize,
+                h as usize,
+            );
+            quote!(__c::Tree::<#k,#v,#f,#h>::new(#base))
+        }
+        Kind::Var => unreachable!(),
+    }
+}
+
+fn reg(i: usize) -> Ident {
+    format_ident!("_r{i}")
+}
+fn arg(i: usize) -> Ident {
+    format_ident!("_a{i}")
+}
+
+fn call(store: &Store, op: Operation, operands: &[usize]) -> TokenStream {
+    use Method::*;
+    let mut args = operands
+        .iter()
+        .map(|&r| {
+            let id = reg(r);
+            quote!(#id)
+        })
+        .collect::<Vec<_>>();
+    let field = store.fields()[op.field];
+    let base = field.base as usize;
+    let method = ident(match op.method {
+        Read => return quote!(tx.read(#base)?),
+        Write => return quote!(tx.write(#base,#(#args),*)?),
+        Len => "len",
+        PushBack => "push_back",
+        PushFront => "push_front",
+        PopBack => "pop_back",
+        PopFront => "pop_front",
+        PeekBack => "peek_back",
+        PeekFront => "peek_front",
+        Contains => "contains",
+        At => "at",
+        Get => "get",
+        Range => "range",
+        RangeAt => "range_at",
+        Remove => "remove",
+        Insert => {
+            if matches!(field.kind, Kind::Tree(_, None, ..)) {
+                args.push(quote!(()));
+            }
+            "insert"
+        }
+        MoveTo(d) => {
+            let dst = container(store, d);
+            args.insert(0, quote!(&#dst));
+            "move_to"
+        }
+    });
+    if let Some(limit) = op.limit {
+        args.push(quote!(#limit));
+    }
+    let src = container(store, op.field);
+    quote!(#src.#method(tx,#(#args),*)?)
+}
+
+fn step(store: &Store, pc: usize, s: &Step, rt: &TokenStream) -> TokenStream {
+    let dst = reg(pc);
+    let failure = |code: Option<usize>| {
+        let f = match code {
+            Some(r) => {
+                let r = reg(r);
+                quote!(#rt::Fault::Aborted(#r))
+            }
+            None => quote!(#rt::Fault::WouldBlock),
+        };
+        quote!(__r::Err(__c::Failure::Stm(#f)))
+    };
+    let value = match *s {
+        Step::Param(i) => {
+            let a = arg(i);
+            return quote!(let #dst=self.#a;);
+        }
+        Step::Literal(v) => match v {
+            Value::Constant(n) => quote!(#n),
+            Value::U64(n) => quote!(#n),
+            Value::I32(n) => quote!(#n),
+            Value::I64(n) => quote!(#n),
+            Value::Bool(n) => quote!(#n),
+            _ => unreachable!(),
+        },
+        Step::Call(op, ref operands) => call(store, op, operands),
+        Step::Not(r) => {
+            let r = reg(r);
+            quote!(!#r)
+        }
+        Step::Project(r, ref field) => {
+            let r = reg(r);
+            let f = ident(field);
+            quote!(#r.#f)
+        }
+        Step::Binary(op, a, b) => {
+            use Binary::*;
+            let (a, b) = (reg(a), reg(b));
+            match op {
+                Eq => quote!(#a==#b),
+                Ne => quote!(#a!=#b),
+                Lt => quote!(#a<#b),
+                Gt => quote!(#a>#b),
+                Le => quote!(#a<=#b),
+                Ge => quote!(#a>=#b),
+                _ => {
+                    let method = ident(match op {
+                        Add => "checked_add",
+                        Sub => "checked_sub",
+                        Mul => "checked_mul",
+                        Div => "checked_div",
+                        Rem => "checked_rem",
+                        _ => unreachable!(),
+                    });
+                    quote!(#a.#method(#b).ok_or(__c::Failure::Stm(#rt::Fault::Arithmetic))?)
+                }
+            }
+        }
+        Step::Guard(cond, code) => {
+            let cond = reg(cond);
+            let f = failure(code);
+            return quote!(tx.tick()?;if #cond {return #f;});
+        }
+        Step::Check(cond) => {
+            let cond = reg(cond);
+            let f = failure(None);
+            return quote!(tx.tick()?;if !#cond {return #f;});
+        }
+        Step::Abort(r) => {
+            let f = failure(Some(r));
+            return quote!(tx.tick()?;#f);
+        }
+        Step::Retry => {
+            let f = failure(None);
+            return quote!(tx.tick()?;#f);
+        }
+        Step::Return(r) => {
+            let r = reg(r);
+            return quote!(tx.tick()?;__r::Ok(#r));
+        }
+    };
+    quote!(tx.tick()?;let #dst=#value;)
+}
+
+fn transaction(tx: &Transaction, store: &Store, rt: &TokenStream) -> TokenStream {
+    let name = &tx.name;
+    let args = (0..tx.args.len()).map(arg).collect::<Vec<_>>();
+    let types = tx
+        .args
+        .iter()
+        .map(|&t| ty(t, store.definitions()))
+        .collect::<Vec<_>>();
+    let output = ty(tx.output, store.definitions());
+    let body = tx
+        .code
+        .iter()
+        .enumerate()
+        .map(|(i, s)| step(store, i, s, rt))
+        .collect::<TokenStream>();
+    let k = tx.bounds.ticks;
+    let reads = tx.bounds.reads;
+    let writes = tx.bounds.writes;
+    let temp = tx.bounds.temp_words;
+    let hash = tx.program_hash(store);
+    quote! {
+        pub mod #name {
+            use super::{__c,__p,__r};
+            pub const K:__p::u32=#k;
+            pub const READ_BOUND:__p::u32=#reads;
+            pub const WRITE_BOUND:__p::u32=#writes;
+            pub const TEMP_WORDS:__p::u32=#temp;
+            pub const PROGRAM_HASH:__p::u64=#hash;
+            pub struct Call<'a,S:__c::Storage>{db:&'a super::__Db<S>,#(#args:#types),*}
+            #[allow(clippy::too_many_arguments,reason="bind preserves the positional DSL signature")]
+            pub fn bind<'a,S:__c::Storage>(db:&'a super::__Db<S>,#(#args:#types),*)-> __c::Result<Call<'a,S>> {
+                if db.0.layout()!=super::LAYOUT #(|| !__c::Codec::valid(&#args,db.0.symbols()))* {
+                    return __r::Err(__c::Failure::Invalid);
+                }
+                __r::Ok(Call{db,#(#args),*})
+            }
+            impl<S:__c::Storage> Call<'_,S> {
+                fn body<A:#rt::Attempt,const M:__p::bool>(&self,tx:&mut __c::Tx<'_,A,M>)->__c::Result<#output>{#body}
+                fn run_inner<const R:__p::usize,const W:__p::usize,const M:__p::bool>(&self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy)->__c::Report<#output>{
+                    use #rt::__core::option::Option::{None,Some};
+                    let db=&self.db.0;
+                    let mut retries=__c::Retries::default();
+                    loop {
+                        let mut shortage=None;
+                        let result=match db.begin(cx) {
+                            __r::Err(e)=>__r::Err(e),
+                            __r::Ok(mut attempt)=>{
+                                let mut tx=__c::Tx::<_,M>::begin(&mut attempt,db,policy);
+                                match self.body(&mut tx){
+                                    __r::Ok(value)=>#rt::Attempt::commit(attempt).map(|()|value).map_err(__c::Failure::Stm),
+                                    __r::Err(e)=>{
+                                        if e==__c::Failure::PoolExhausted{shortage=tx.shortage(db.owner_id());}
+                                        #rt::Attempt::abort(attempt);
+                                        __r::Err(e)
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(report)=retries.finish(policy,result,shortage){return report;}
+                    }
+                }
+                #[doc(hidden)]
+                pub fn run_metered<const R:__p::usize,const W:__p::usize>(&self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy)->__c::Report<#output>{
+                    self.run_inner::<R,W,true>(cx,policy)
+                }
+                pub fn run<const R:__p::usize,const W:__p::usize>(&self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy)->__c::Report<#output>{
+                    if policy.instruction_budget()>=K {
+                        self.run_inner::<R,W,false>(cx,policy)
+                    } else {
+                        self.run_inner::<R,W,true>(cx,policy)
+                    }
+                }
+            }
+        }
+    }
+}

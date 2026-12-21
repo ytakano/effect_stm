@@ -82,10 +82,13 @@ fn generator_revision_includes_nested_pool_codegen() {
     let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut sources = Vec::new();
     for path in [
+        "../stm-ir/src/containers.rs",
         "../stm-ir/src/hash.rs",
         "../stm-ir/src/lib.rs",
         "../stm-ir/src/pool.rs",
         "../stm-ir/src/values.rs",
+        "../stm-compiler/src/containers/emit.rs",
+        "../stm-compiler/src/containers.rs",
         "../stm-compiler/src/enums.rs",
         "../stm-compiler/src/generate/pool.rs",
         "../stm-compiler/src/generate/segmented.rs",

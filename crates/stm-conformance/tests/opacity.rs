@@ -971,3 +971,6 @@ fn multiverse_retries_the_same_request_with_a_protected_snapshot() {
     });
     assert_eq!(db.into_values(), [50, 50]);
 }
+
+#[path = "opacity/containers.rs"]
+mod containers;

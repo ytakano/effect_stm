@@ -7,6 +7,11 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 [バックエンドの選び方と実装例](crates/stm-backends/README.md)と
 [追加4方式の仕様と制約](plan/rust_stm_implementation_plan.md#55-追加4方式)を参照してください。
 
+[トランザクション対応コンテナ](plan/transactional_containers.md)では、固定容量の RingQueue・RingDeque、
+自動伸縮する VecDeque、List、B+木の TreeMap・TreeSet と Var を同じ DSL 取引で更新できます。
+[キューから取り出して登録する例](crates/stm-conformance/examples/dispatch.rs)と
+[通常起動での比較結果](bench/containers/README.md)を用意しています。
+
 [区画を増減できる `SegmentedPool`](crates/stm-host/README.md#区画版の-dsl) も全7方式で使えます。
 ホストが取引外で区画を確保し、固定部と公開済み区画を一つの試行で更新します。
 空き管理には `FreeList`、`Indexed`、`Bitmap`、`WorkerFreeList`、`HierarchicalBitmap` を選べます。

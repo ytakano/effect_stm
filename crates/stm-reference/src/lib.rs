@@ -2,6 +2,7 @@
 //! the SPI fault vocabulary. The store supplies independent observations.
 #![forbid(unsafe_code)]
 
+pub mod containers;
 mod pool;
 
 use std::num::NonZeroU32;

@@ -1,0 +1,114 @@
+{
+  "environment": {
+    "os": "Linux version 6.8.0-155-generic (buildd@lcy02-amd64-014) (x86_64-linux-gnu-gcc-13 (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #155-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 12:32:28 UTC 2026",
+    "policy": "ascending affinity, separate control core when available; one worker per physical core; default OS preemption, interrupts enabled; std::time::Instant; full separate-store warmup",
+    "explicit": false,
+    "initial_affinity": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "smt_active": true,
+    "control": null,
+    "cpus": [
+      {
+        "id": 0,
+        "package": 0,
+        "core": 0,
+        "kind": "AMD Ryzen 9 5900HX with Radeon Graphics",
+        "siblings": "0-1",
+        "numa": 0,
+        "frequency_khz": 3884284,
+        "line_bytes": 64
+      },
+      {
+        "id": 2,
+        "package": 0,
+        "core": 1,
+        "kind": "AMD Ryzen 9 5900HX with Radeon Graphics",
+        "siblings": "2-3",
+        "numa": 0,
+        "frequency_khz": 400000,
+        "line_bytes": 64
+      },
+      {
+        "id": 4,
+        "package": 0,
+        "core": 2,
+        "kind": "AMD Ryzen 9 5900HX with Radeon Graphics",
+        "siblings": "4-5",
+        "numa": 0,
+        "frequency_khz": 400000,
+        "line_bytes": 64
+      },
+      {
+        "id": 6,
+        "package": 0,
+        "core": 3,
+        "kind": "AMD Ryzen 9 5900HX with Radeon Graphics",
+        "siblings": "6-7",
+        "numa": 0,
+        "frequency_khz": 3564438,
+        "line_bytes": 64
+      },
+      {
+        "id": 8,
+        "package": 0,
+        "core": 4,
+        "kind": "AMD Ryzen 9 5900HX with Radeon Graphics",
+        "siblings": "8-9",
+        "numa": 0,
+        "frequency_khz": 400000,
+        "line_bytes": 64
+      },
+      {
+        "id": 10,
+        "package": 0,
+        "core": 5,
+        "kind": "AMD Ryzen 9 5900HX with Radeon Graphics",
+        "siblings": "10-11",
+        "numa": 0,
+        "frequency_khz": 400000,
+        "line_bytes": 64
+      },
+      {
+        "id": 12,
+        "package": 0,
+        "core": 6,
+        "kind": "AMD Ryzen 9 5900HX with Radeon Graphics",
+        "siblings": "12-13",
+        "numa": 0,
+        "frequency_khz": 4430862,
+        "line_bytes": 64
+      },
+      {
+        "id": 14,
+        "package": 0,
+        "core": 7,
+        "kind": "AMD Ryzen 9 5900HX with Radeon Graphics",
+        "siblings": "14-15",
+        "numa": 0,
+        "frequency_khz": 400000,
+        "line_bytes": 64
+      }
+    ],
+    "line_bytes": 64
+  },
+  "binary_sha256": "8fe636624e0c3d9520e96b79fd11a5761c8dcfebe22eb52a5d1cd56128dce2c5",
+  "runs_sha256": "b8f939a8c2f108588d38661553da8dc18d9bb10ba57cfa8ae24cacb01e2b1635",
+  "requests_per_worker": 512,
+  "version_bits": 32
+}

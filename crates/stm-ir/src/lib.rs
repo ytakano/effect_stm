@@ -1,6 +1,7 @@
 //! Host-side, single-assignment transaction IR. All indices are zero based.
 //! Arguments retain declaration order, including when cell and scalar inputs mix.
 #![forbid(unsafe_code)]
+pub mod containers;
 mod hash;
 mod values;
 pub use values::{

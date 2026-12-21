@@ -78,3 +78,11 @@ mod seglist_transactions;
 /// Two one-node segments. The sum operation checks that each record
 /// stores two copies of the same value before adding the two records.
 pub use seglist_transactions::seglist;
+
+#[path = "dispatch.rs"]
+mod dispatch_transactions;
+pub use dispatch_transactions::dispatch;
+#[path = "dictionary.rs"]
+mod dictionary_transactions;
+pub use dictionary_transactions::dictionary;
+pub mod bench_containers;

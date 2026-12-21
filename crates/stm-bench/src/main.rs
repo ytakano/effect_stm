@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod budget;
+mod containers;
 mod details;
 #[cfg(feature = "diagnostic")]
 mod diagnostic;
@@ -412,6 +413,11 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
+        [cmd, mode, out]
+            if cmd == "containers" && matches!(mode.as_str(), "--out" | "verify" | "summarize") =>
+        {
+            containers::command(mode, Path::new(out))
+        }
         [cmd, prior, flag, out] if cmd == "resume" && flag == "--out" => {
             recovery::resume(Path::new(prior), Path::new(out))
         }
@@ -425,7 +431,7 @@ fn main() -> Result<()> {
             inspect(Path::new(out), cmd, Some(Path::new(dir)))
         }
         _ => bail!(
-            "usage: stm-bench (plan|run) --config FILE --out DIR [--budget-root ROOT] [--mode MODE] [--control-cpu N --worker-cpus N,...] | run --plan DIR --out DIR [--preflight] | resume PRIOR --out NEW | (preflight|verify-plan|verify) DIR | summarize DIR [--out NEW] | budget ROOT"
+            "usage: stm-bench (plan|run) --config FILE --out DIR [--budget-root ROOT] [--mode MODE] [--control-cpu N --worker-cpus N,...] | run --plan DIR --out DIR [--preflight] | resume PRIOR --out NEW | (preflight|verify-plan|verify) DIR | summarize DIR [--out NEW] | budget ROOT | containers (--out|verify|summarize) DIR"
         ),
     }
 }
