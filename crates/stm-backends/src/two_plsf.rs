@@ -3,7 +3,7 @@
 //! writer blocks new readers, but may only publish after existing readers
 //! leave. Priority affects waiting only, never authority to access a value.
 
-use crate::layout::{Layout, Segments};
+use crate::layout::{Destinations, Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
     diagnostics::{Counts, Diagnostics},
@@ -466,12 +466,12 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<C
         let Scratch { log, counts } = &mut *self.scratch;
         let store = self.worker.store;
         for (slot, _) in log.sorted_write_metadata() {
-            let cell = if L::SEGMENTED {
-                self.layout.get(&store.cells, slot)?
+            if L::SEGMENTED {
+                let cell = self.layout.get(&store.cells, slot)?;
+                self.worker.write_lock(&cell, counts)?;
             } else {
-                &store.cells[slot]
-            };
-            self.worker.write_lock(cell, counts)?;
+                self.worker.write_lock(&store.cells[slot], counts)?;
+            }
             self.acquired += 1;
         }
         Ok(())
@@ -481,14 +481,16 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D, L: Layout<C
         let cells = &self.worker.store.cells;
         let writes = self.scratch.log.writes();
         let reads = self.scratch.log.reads();
-        let writer = self.layout.destinations::<W, _>(cells, writes)?;
+        let write_pins = self.layout.destinations::<W, _>(cells, writes)?;
         // Even read-only slots must be pinned for the release pass. No
         // external lookup can run once the first value has been stored.
-        let reader = if reads.is_empty() {
+        let read_pins = if reads.is_empty() {
             None
         } else {
             Some(self.layout.destinations::<R, _>(cells, reads)?)
         };
+        let writer = write_pins.lookup();
+        let reader = read_pins.as_ref().map(Destinations::lookup);
         for (i, entry) in writes.iter().enumerate() {
             atomic::store::<H>(&writer(i, entry.slot).value, entry.value);
         }
@@ -521,7 +523,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         match log.read_with_scan(slot, || counts.scan())? {
             Read::Pending(value) => Ok(value),
             Read::Shared(observation) => {
-                let fresh = self.worker.read_lock(cell, counts)?;
+                let fresh = self.worker.read_lock(&cell, counts)?;
                 let value = atomic::candidate::<H>(slot, &cell.value);
                 let result = observation.record(value, ());
                 if fresh && result.is_err() {

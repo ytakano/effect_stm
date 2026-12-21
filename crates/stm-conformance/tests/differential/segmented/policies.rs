@@ -168,22 +168,22 @@ fn partial_words_and_propagation_at_the_end_of_the_published_prefix() {
     let invalid = Err(SegmentedFailure::Fault(Fault::InvalidRef));
     macro_rules! cases {
         ($m:ty,$policy:expr,$width:expr) => {{
-            let mut cells = [0; 211];
+            let mut cells = [0; 212];
             cells[0] = 2048 + 32;
             cells[3] = 1;
             cells[4] = 33;
             for i in 0..32 {
-                cells[13 + i * $width] = 3;
+                cells[14 + i * $width] = 3;
                 if i > 0 {
-                    cells[15 + i * $width] = 2048 + i as u32;
+                    cells[16 + i * $width] = 2048 + i as u32;
                 }
             }
-            let last = 13 + 32 * $width;
+            let last = 14 + 32 * $width;
             cells[last + 3] = 1;
             if $width == 6 {
-                cells[17] = 2;
-                cells[18] = 1;
-                for slot in [17, 18] {
+                cells[18] = 2;
+                cells[19] = 1;
+                for slot in [18, 19] {
                     let mut bad = cells;
                     bad[slot] = 4;
                     sweep_word!($m, $policy, take, bad, invalid);
@@ -201,7 +201,7 @@ fn partial_words_and_propagation_at_the_end_of_the_published_prefix() {
             cells[3] = 0;
             cells[last + 3] = 0;
             if $width == 6 {
-                cells[17..19].fill(0);
+                cells[18..20].fill(0);
             }
             sweep_word!($m, $policy, give, cells, Ok(Output::U32(2)));
         }};
@@ -212,7 +212,7 @@ fn partial_words_and_propagation_at_the_end_of_the_published_prefix() {
 
 #[test]
 fn last_bitmap_leaf_matches_all_budgets_and_log_limits() {
-    // Flat fixtures and the reference each copy 4,113 words by value.
+    // Flat fixtures and the reference each copy 4,114 words by value.
     // Give this one sweep a bounded host stack independent of RUST_MIN_STACK.
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
@@ -225,24 +225,24 @@ fn last_bitmap_leaf_matches_all_budgets_and_log_limits() {
 fn long_scan() {
     // One node and one reserved leaf slot per segment. Only the first
     // segment of each 32-node group owns a leaf, including segment 1024.
-    let mut initial = [0; 13 + 1025 * 4];
+    let mut initial = [0; 14 + 1025 * 4];
     initial[0] = 2048 + 1024;
     initial[3] = 1;
     initial[4] = 1025;
     for i in 0..1024 {
-        initial[13 + 4 * i] = 3;
+        initial[14 + 4 * i] = 3;
         if i > 0 {
-            initial[15 + 4 * i] = 2048 + i as u32;
+            initial[16 + 4 * i] = 2048 + i as u32;
         }
     }
-    let last = 13 + 4 * 1024;
+    let last = 14 + 4 * 1024;
     initial[last + 3] = 1;
     let mut committed = initial;
     committed[0] = 2048 + 1025;
     committed[3] = 0;
     committed[last..].copy_from_slice(&[3, 0, initial[0], 0]);
 
-    // Read K, F, 33 leaves, the selected state, root and the old root's
+    // Read the table generation, K, F, 33 leaves, the selected state, root and the old root's
     // state. Write the leaf, state, value, link, F and root (link twice).
     let (history, cells, max) = sweep_word!(
         stm::Bitmap,
@@ -254,11 +254,11 @@ fn long_scan() {
         16
     );
     assert_eq!(cells, committed);
-    assert_eq!(max, (words::take::Bounds::<stm::Bitmap>::K, 38, 6));
+    assert_eq!(max, (words::take::Bounds::<stm::Bitmap>::K, 39, 6));
     let reads = &history[0].reads;
-    assert_eq!(reads.len(), 38);
+    assert_eq!(reads.len(), 39);
     for i in 0..33 {
-        assert_eq!(reads[&(16 + 128 * i)], u32::from(i == 32));
+        assert_eq!(reads[&(17 + 128 * i)], u32::from(i == 32));
     }
     let (exact, image, exact_max) = sweep_word!(
         stm::Bitmap,
@@ -266,7 +266,7 @@ fn long_scan() {
         take,
         initial,
         Ok(Output::U32(1)),
-        38,
+        39,
         6
     );
     assert_eq!(exact, history);
@@ -278,18 +278,18 @@ fn long_scan() {
         take,
         initial,
         Err(SegmentedFailure::Fault(Fault::ReadFull)),
-        37,
+        38,
         6
     );
     assert_eq!(image, initial);
-    assert_eq!(short.1, 37);
+    assert_eq!(short.1, 38);
     let (_, image, short) = sweep_word!(
         stm::Bitmap,
         PoolPolicy::Bitmap,
         take,
         initial,
         Err(SegmentedFailure::Fault(Fault::WriteFull)),
-        38,
+        39,
         5
     );
     assert_eq!(image, initial);

@@ -3,7 +3,7 @@
 //! updates serialize at the last acquired lock, after confirming that all
 //! original reads still held at that instant. Only conflicts tick the clock.
 
-use crate::layout::{Layout, Segments};
+use crate::layout::{Destinations, Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer, Writer},
     diagnostics::{Counts, Diagnostics},
@@ -465,9 +465,10 @@ impl<
 
     fn publish(&self, version: u32) -> Result<(), Fault> {
         let writes = self.scratch.log.writes();
-        let destination = self
+        let pins = self
             .layout
             .destinations::<W, _>(&self.store.cells, writes)?;
+        let destination = pins.lookup();
         // Both passes use the same locked cells, in unchanged log order.
         for (i, entry) in writes.iter().enumerate() {
             let cell = destination(i, entry.slot);

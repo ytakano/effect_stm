@@ -24,13 +24,13 @@ pub(super) fn request<R>(fail: bool, run: impl FnOnce() -> R) -> R {
         emit(Event::TableReleased(end == Event::Committed(Ok(()))));
         emit(end);
     } else {
-        // try_read/try_write did not reach the backend.
+        // Admission failed before reaching the backend.
         emit(Event::Began(Err(Fault::Conflict(ConflictReason::Begin))));
     }
     out
 }
 
-// Only the separate deterministic reader can retry. Its shared guard
+// Only the separate deterministic reader can retry. Its snapshot
 // has already been dropped when the backend reports its terminal event.
 // Publishers must defer their response through the owner's table cleanup.
 fn end(event: Event) {
@@ -114,7 +114,7 @@ impl<T: Attempt> Attempt for Live<T> {
 
 fn initialize<B: SegmentedBackend>() {
     let mut state = State::new::<Observed<B>>();
-    let db = Db::<Observed<B>>::try_new([0; 13], 1, state.budget).unwrap();
+    let db = Db::<Observed<B>>::try_new([0; 14], 1, state.budget).unwrap();
     let mut user = Context::new();
     let policy = Policy::max_attempts(1).unwrap();
     let mut manager = Manager::new(policy).unwrap();
@@ -167,7 +167,7 @@ fn reuse_during_read<B: SegmentedBackend>() {
     use Event::*;
     use stm_spi::SegmentedStore;
     let mut state = State::new::<Observed<B>>();
-    let db = Db::<Observed<B>>::try_new([0; 13], 1, state.budget).unwrap();
+    let db = Db::<Observed<B>>::try_new([0; 14], 1, state.budget).unwrap();
     let mut writer = Context::new();
     let policy = Policy::max_attempts(2).unwrap();
     let mut update = |state: &mut State, op| {
@@ -200,7 +200,7 @@ fn reuse_during_read<B: SegmentedBackend>() {
         stm_backends::TwoPlsf::ID => 32,
         _ => 0,
     };
-    let mut shared: Vec<_> = (0..count).map(|_| B::scratch::<0, 0>()).collect();
+    let mut shared: Vec<_> = (0..count).map(|_| B::scratch::<1, 0>()).collect();
     let holders: Vec<_> = shared.iter_mut().map(|cx| db.begin(cx).unwrap()).collect();
     let result = std::thread::scope(|scope| {
         let db = &db;
@@ -242,7 +242,7 @@ fn reuse_during_read<B: SegmentedBackend>() {
         update(&mut state, Op::Push(record(80))).unwrap();
         let new = state.image();
         assert_eq!(new[0], 10);
-        assert_eq!(new[20], 5);
+        assert_eq!(new[21], 5);
         if count == 0 {
             loop {
                 let e = gate.next();
@@ -282,7 +282,7 @@ fn reuse_during_read<B: SegmentedBackend>() {
         }
         assert!(!versioned);
         assert_eq!(history::failure(new, &retry, None), None);
-        for (slot, expected) in [(0, 10), (20, 5), (18, 80), (14, 40)] {
+        for (slot, expected) in [(0, 10), (21, 5), (19, 80), (15, 40)] {
             let i = retry.iter().position(|&e| e == (0, Read(slot))).unwrap();
             let response = retry[i..].iter().find(|(_, e)| matches!(e, ReadOut(_)));
             assert_eq!(response, Some(&(0, ReadOut(Ok(expected)))));
@@ -312,12 +312,12 @@ fn two_plsf_root_reader_prevents_reuse_until_it_finishes() {
     use stm_spi::SegmentedStore;
     type B = Observed<TwoPlsf<Recorder>>;
     let mut state = State::new::<B>();
-    let mut db = Db::<B>::try_new([0; 13], 1, state.budget).unwrap();
+    let mut db = Db::<B>::try_new([0; 14], 1, state.budget).unwrap();
     let policy = Policy::max_attempts(1).unwrap();
     let mut manager = Manager::new(policy).unwrap();
     let case = cases().into_iter().find(|c| c.0 == "sum-pop").unwrap();
     assert!(setup(case, &db, &mut state, &mut manager).is_none());
-    let mut scratch = B::scratch::<2, 0>();
+    let mut scratch = B::scratch::<3, 0>();
     let mut reader = db.begin(&mut scratch).unwrap();
     assert_eq!(reader.read(0), Ok(6));
     let mut cx = Context::new();
@@ -332,7 +332,7 @@ fn two_plsf_root_reader_prevents_reuse_until_it_finishes() {
     assert!(events.contains(&Event::Wrote(Ok(()))));
     assert!(events.contains(&Event::Atomic(Step::Store(1))));
     assert_eq!(snapshot(&db), state.image());
-    assert_eq!(reader.read(20), Ok(5));
+    assert_eq!(reader.read(21), Ok(5));
     reader.commit().unwrap();
     for op in [Op::Pop, Op::Push(record(80))] {
         let r = call(&db, &mut cx, op, policy);
@@ -356,12 +356,12 @@ fn same_tick_inspector_conflicts_then_observes_every_new_cell() {
     fn run<B: SegmentedBackend>() {
         let case = cases().into_iter().find(|c| c.0 == "inspect").unwrap();
         let mut state = State::new::<Observed<B>>();
-        let db = Db::<Observed<B>>::try_new([0; 13], 1, state.budget).unwrap();
+        let db = Db::<Observed<B>>::try_new([0; 14], 1, state.budget).unwrap();
         let mut manager = Manager::new(Policy::max_attempts(1).unwrap()).unwrap();
         let ready = setup(case, &db, &mut state, &mut manager).unwrap();
         let before = snapshot(&db);
         assert_eq!(before, state.image());
-        let mut scratch = B::scratch::<5, 0>();
+        let mut scratch = B::scratch::<6, 0>();
         let (published, events) = capture(|| request(false, || ready.publish(&mut manager)));
         assert_eq!((published.attempts, published.conflicts), (1, 0));
         published.result.unwrap();

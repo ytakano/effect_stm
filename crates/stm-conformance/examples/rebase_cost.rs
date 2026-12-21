@@ -150,10 +150,10 @@ fn fixed<B: Rebase, const N: usize>(workers: usize) -> [u128; 3] {
     sample
 }
 
-type Pool<B> = PoolStore<B, 13, 64, 16, 1>;
+type Pool<B> = PoolStore<B, 14, 64, 16, 1>;
 
 fn snapshot<B: SegmentedRebase>(db: &Pool<B>, cells: usize) -> Vec<u32> {
-    let mut scratch = B::scratch::<1, 0>();
+    let mut scratch = B::scratch::<2, 0>();
     (0..cells)
         .map(|i| {
             let mut tx = db.begin(&mut scratch).unwrap();
@@ -165,7 +165,7 @@ fn snapshot<B: SegmentedRebase>(db: &Pool<B>, cells: usize) -> Vec<u32> {
 }
 
 fn segmented<B: SegmentedRebase>(workers: usize, segments: usize) -> [u128; 3] {
-    let mut db = Pool::<B>::try_new([0; 13], segments, u64::MAX).unwrap();
+    let mut db = Pool::<B>::try_new([0; 14], segments, u64::MAX).unwrap();
     let mut contexts: Vec<_> = (0..workers)
         .map(|_| nodes::Context::<B, 16, 16>::new())
         .collect();
@@ -177,7 +177,7 @@ fn segmented<B: SegmentedRebase>(workers: usize, segments: usize) -> [u128; 3] {
         (update.result, update.attempts, update.conflicts),
         (Ok(VALUE), 1, 0)
     );
-    let cells = 13 + segments * 16 * 3;
+    let cells = 14 + segments * 16 * 3;
     let before = snapshot(&db, cells);
     let sample = cycle(
         &mut db,
@@ -187,7 +187,11 @@ fn segmented<B: SegmentedRebase>(workers: usize, segments: usize) -> [u128; 3] {
             wait_for_close(ready);
             let r = call.run(cx, policy);
             let done = Instant::now();
-            assert_eq!((r.result, r.attempts, r.conflicts), (Ok(VALUE), 1, 0));
+            // Concurrent readers can race to register their snapshots.
+            let limit = if workers == 1 { 1 } else { 3 };
+            assert_eq!(r.result, Ok(VALUE));
+            assert!((1..=limit).contains(&r.attempts));
+            assert_eq!(r.conflicts, r.attempts - 1);
             done
         },
         Pool::rebase,
@@ -238,8 +242,8 @@ fn main() {
         sizes::<Dctl>(workers);
         sizes::<Dcotl>(workers);
         for k in [2, 64] {
-            measure::<Tl2>(workers, 13, k, || segmented::<Tl2>(workers, k));
-            measure::<Norec>(workers, 13, k, || segmented::<Norec>(workers, k));
+            measure::<Tl2>(workers, 14, k, || segmented::<Tl2>(workers, k));
+            measure::<Norec>(workers, 14, k, || segmented::<Norec>(workers, k));
         }
     }
 }

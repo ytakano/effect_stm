@@ -119,20 +119,20 @@ fn expansion_counts_the_new_reads_writes_and_private_registers() {
             p.effects().write_bound(),
             p.registers().len()
         ),
-        (16, 16, 5, 5, 6)
+        (16, 16, 6, 5, 6)
     );
 }
 
 #[test]
-fn previously_generated_hashes_and_budgets_are_unchanged() {
+fn hashes_and_bounds_distinguish_the_new_header_and_preserve_fixed_pools() {
     use PoolPolicy::*;
     for (arg, policy, hash, k, r, w, registers) in [
         (
             SegmentedPool(2, 2, 1, None),
             FreeList,
-            16588748726901077718,
+            6457934103170242207,
             16,
-            5,
+            6,
             5,
             6,
         ),
@@ -195,6 +195,9 @@ fn policy_and_split_affect_hash_even_without_allocation() {
         }
         .verify_for(policy)
         .unwrap();
+        // Even a constant result still needs the owner's generation read.
+        assert_eq!(p.effects().read_bound(), 1);
+        assert_eq!(p.effects().reads, 1);
         assert!(hashes.insert(p.program_hash()));
     }
 }
@@ -204,10 +207,10 @@ fn closed_steps_and_bounds_include_search_and_count_updates() {
     use PoolPolicy::*;
     use stm_ir::NodeStep::*;
     for (policy, k, r, w, registers) in [
-        (Indexed, 14, 4, 5, 5),
-        (Bitmap, 79, 36, 5, 40),
-        (HierarchicalBitmap, 25, 6, 7, 10),
-        (WorkerFreeList(4), 22, 8, 5, 10),
+        (Indexed, 14, 5, 5, 5),
+        (Bitmap, 79, 37, 5, 40),
+        (HierarchicalBitmap, 25, 7, 7, 10),
+        (WorkerFreeList(4), 22, 9, 5, 10),
     ] {
         let verify = |instructions| {
             Program {

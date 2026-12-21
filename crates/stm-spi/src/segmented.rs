@@ -7,10 +7,19 @@ use crate::{Attempt, Backend, Fault, Rebase, RebaseError};
 /// This is part of the trusted storage implementation. Given an offset from
 /// the end of the fixed prefix, return the same cell throughout the borrow
 /// or None for an inaccessible slot. Distinct offsets must never alias.
-/// Lookup and release must be bounded, nonblocking and infallible. In
-/// particular neither may invoke application code or panic.
+/// Multiple borrows of any accessible offset must coexist, including
+/// during cleanup. Lookup, dereferencing and release of both kinds of
+/// guard must be bounded, nonblocking and infallible. They must never
+/// allocate, reclaim memory, invoke application code or panic.
 pub trait SegmentGuard<C> {
-    fn cell(&self, offset: usize) -> Option<&C>;
+    /// A shared borrow of a cell in this snapshot. A plain reference
+    /// suffices for storage already borrowed for the whole attempt.
+    type Cell<'a>: core::ops::Deref<Target = C>
+    where
+        Self: 'a,
+        C: 'a;
+
+    fn cell(&self, offset: usize) -> Option<Self::Cell<'_>>;
 }
 
 /// Extends a fixed store with cells governed by its *same* concurrency
@@ -30,10 +39,11 @@ pub trait SegmentedBackend: Backend {
 
     /// The STM part of one start. The trusted owner must already hold the
     /// table borrow and supply only cells belonging to this fixed store.
-    /// Never share a cell between tables, alias offsets, change the fixed
-    /// prefix of a segment or allow direct access to a live cell.
-    /// The same offset may name a replacement
-    /// only after all former guards and STM cleanup have ended, the original
+    /// Snapshots of the same store may share unchanged cells at the same
+    /// offsets. Never share cells across stores, alias offsets, change the
+    /// fixed prefix of a segment or allow direct access to a live cell.
+    /// The same offset may name a replacement only after every guard that
+    /// could access the old cell and its STM cleanup have ended, the original
     /// mapping has been withdrawn and released, and the replacement has
     /// been fully initialized with the saved generation for each node.
     /// Only the trusted publication attempt can address provisional cells.
@@ -56,7 +66,8 @@ pub trait SegmentedBackend: Backend {
 }
 
 /// Trusted owner SPI for whole-store maintenance. Keep the store and all
-/// segments private. Under exclusive ownership, acquire the table first,
+/// segments private. Under exclusive ownership, rule out outstanding
+/// borrows of every snapshot and account for retired cells first. Then
 /// match the header and pending right, check all published segments and
 /// any prepared segment, then rebase the prefix and reset each published
 /// segment before releasing the table. Never rebase the prefix alone.
@@ -92,9 +103,12 @@ pub trait SegmentedStore {
     where
         Self: 'a;
 
-    /// Includes exactly one nonblocking shared table acquisition. Busy
-    /// means a begin conflict, consuming one attempt. A successful borrow
-    /// exposes only published segments and stays pinned through cleanup.
+    /// Includes exactly one nonblocking table acquisition. Busy means a
+    /// begin conflict, consuming one attempt. Only published segments in
+    /// the snapshot are accessible, and it stays pinned through cleanup.
+    /// If publication can race with this start, validate the snapshot
+    /// generation in the same STM attempt before exposing the transaction.
+    /// Abort on mismatch and report a conflict for a fresh attempt.
     fn begin<'a, const R: usize, const W: usize>(
         &'a self,
         scratch: &'a mut <Self::Backend as Backend>::Scratch<R, W>,

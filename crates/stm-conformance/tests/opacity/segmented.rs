@@ -91,13 +91,13 @@ struct Run {
 
 // A trusted read-only SPI probe observes K and every cell in the new
 // segment, including value words that alloc would overwrite before use.
-fn inspect<B: SegmentedBackend>(db: &Db<B>, scratch: &mut B::Scratch<5, 0>) -> ResultRow {
+fn inspect<B: SegmentedBackend>(db: &Db<B>, scratch: &mut B::Scratch<6, 0>) -> ResultRow {
     use stm_spi::{Attempt, BeginError, SegmentedStore};
     let outcome = match db.begin(scratch) {
         Ok(mut tx) => {
             let result = tx.read(4).and_then(|k| {
                 if k == 2 {
-                    for slot in 17..21 {
+                    for slot in 18..22 {
                         tx.read(slot)?;
                     }
                 }
@@ -262,7 +262,7 @@ fn phase<'a, B: SegmentedBackend>(
 
 fn run<B: SegmentedBackend>(case: Case, prefix: &str, branches: Option<&mut Vec<String>>) -> Run {
     let mut state = State::new::<Observed<B>>();
-    let db = Db::<Observed<B>>::try_new([0; 13], 1, state.budget).unwrap();
+    let db = Db::<Observed<B>>::try_new([0; 14], 1, state.budget).unwrap();
     let policy = Policy::max_attempts(1).unwrap();
     let mut workers = Workers::new();
     let right = setup(case, &db, &mut state, workers.management.get_mut().unwrap());
@@ -311,7 +311,7 @@ fn count_inspect(observed: &mut [usize; 2], result: &ResultRow) {
 }
 
 // After successful publication a different worker at the same tick
-// cannot read K yet. An unrelated read conflict is not evidence of this.
+// cannot read the generation yet. An unrelated read conflict is not evidence of this.
 fn inspect_conflict(run: &Run) -> usize {
     let conflict = Err(SegmentedError::Stm(Error::RetryLimit {
         last: ConflictReason::Read,
@@ -319,7 +319,9 @@ fn inspect_conflict(run: &Run) -> usize {
     if run.results[1].result != conflict {
         return 0;
     }
-    assert!(run.results[0].result.is_ok());
+    if run.results[0].result.is_err() {
+        return 0;
+    }
     let trace = &run.schedule.trace;
     let release = trace
         .iter()
@@ -329,7 +331,11 @@ fn inspect_conflict(run: &Run) -> usize {
         .iter()
         .position(|e| *e == (1, Event::TableAcquired))
         .unwrap();
-    assert!(release < start);
+    // Overlapping inspectors can also lose a backend read while the
+    // publishing writer holds the STM metadata. Count only later starts.
+    if release >= start {
+        return 0;
+    }
     assert!(
         trace
             .iter()
@@ -341,7 +347,7 @@ fn inspect_conflict(run: &Run) -> usize {
                     None
                 }
             })
-            .eq([4])
+            .eq([13])
     );
     1
 }
@@ -357,7 +363,7 @@ fn exhaust<B: SegmentedBackend>() {
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join(format!("{}.txt", B::ID));
     let mut log = BufWriter::new(fs::File::create(&file).unwrap());
-    writeln!(log,"# {} SeqCst workers=2 slots=21 attempts=1 retries=0 max_preemptions={LIMIT} forced_switches_excluded=true",B::ID).unwrap();
+    writeln!(log,"# {} SeqCst workers=2 slots=22 attempts=1 retries=0 max_preemptions={LIMIT} forced_switches_excluded=true",B::ID).unwrap();
     let mut total = 0;
     let mut shortest = None;
     for case in cases() {

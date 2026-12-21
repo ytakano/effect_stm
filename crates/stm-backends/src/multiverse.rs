@@ -6,7 +6,7 @@
 //! Versioned execution ends at the first write. Updates must still acquire
 //! the original sequence and serialize at the next even publication.
 
-use crate::layout::{Layout, Segments};
+use crate::layout::{Destinations, Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
     diagnostics::{Counts, Diagnostics},
@@ -450,9 +450,10 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         // No write (including an old value) until every destination
         // is known. Only write() and plan() supply indices below.
         let writes = log.writes();
-        let destination = self
+        let pins = self
             .layout
             .destinations::<W, _>(&self.store.cells, writes)?;
+        let destination = pins.lookup();
         for (i, write) in writes.iter().enumerate() {
             let cell = destination(i, write.slot);
             let save = write.metadata;

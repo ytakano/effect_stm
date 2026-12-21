@@ -28,14 +28,15 @@ fn expected(k: usize, live: usize, width: usize) -> Vec<u32> {
 macro_rules! policies {
     ($name:ident,$m:ty,$width:literal) => {
         fn $name<B: SegmentedBackend>() {
-            type Store<B> = PoolStore<B, 13, 1025, 1, 1, u32, $m>;
+            type Store<B> = PoolStore<B, 14, 1025, 1, 1, u32, $m>;
             const WIDTH: usize = $width;
-            let fixed =
-                size_of::<Store<B>>() + 1025 * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>());
+            let fixed = size_of::<Store<B>>()
+                + 1025
+                    * (size_of::<Vec<B::Cell>>() + 2 * size_of::<usize>() + size_of::<Vec<u32>>());
             let bytes = WIDTH * size_of::<B::Cell>();
             let mut cx = words::Context::<B, 64, 16>::new();
             let need = Store::<B>::trim_bounds(1025).unwrap();
-            let mut trim = Store::<B>::trim_manager::<1074, 7>(
+            let mut trim = Store::<B>::trim_manager::<1075, 8>(
                 policy().with_instruction_budget(need.instructions),
                 1025,
             )
@@ -45,7 +46,7 @@ macro_rules! policies {
                     let k = n - 1;
                     let live = k - spare;
                     let budget = (fixed + n * (bytes + size_of::<u32>())) as u64;
-                    let db = Store::<B>::try_new([0; 13], n, budget).unwrap();
+                    let db = Store::<B>::try_new([0; 14], n, budget).unwrap();
                     for _ in 0..live {
                         let r = words::take::bind(&db, db.pool())
                             .unwrap()
@@ -82,12 +83,13 @@ macro_rules! policies {
                         assert_eq!(db.segment_address(k - 1), Some(previous));
                     }
                     let (header, segments) = db.into_values().unwrap();
-                    let mut target = [0u32; 13];
+                    let mut target = [0u32; 14];
                     if live > 0 {
                         target[0] = 2048 + live as u32;
                     }
                     target[3] = spare as u32;
                     target[4] = k as u32;
+                    target[13] = 1;
                     for (offset, value) in [(7, budget - bytes as u64), (11, budget)] {
                         target[offset] = value as u32;
                         target[offset + 1] = (value >> 32) as u32;

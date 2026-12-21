@@ -58,13 +58,17 @@ fn image<B: SegmentFixture, const N: usize, const S: usize>(
 ) -> Image<N> {
     let (counter, fixed) = B::fixed_image(&db.store.fixed);
     let cells = |v: &Vec<B::Cell>| (v.as_ptr().addr(), v.iter().map(B::cell_image).collect());
-    let table = db.store.table.read().unwrap_or_else(|e| e.into_inner());
+    let table = &db.store.table;
     let pending = db.pending.lock().unwrap_or_else(|e| e.into_inner());
     Image {
         counter,
         fixed,
         table: (table.owner, table.width, table.segments.as_ptr().addr()),
-        segments: table.segments.iter().map(cells).collect(),
+        segments: table
+            .segments
+            .iter()
+            .filter_map(|d| d.cells.borrow().as_ref().map(cells))
+            .collect(),
         pending: pending.as_ref().map(|p| {
             let (cause, prepared, fresh) = match &p.phase {
                 Phase::Reserved => (None, None, None),
@@ -102,7 +106,7 @@ fn rebase<B: SegmentFixture, const N: usize, const S: usize>(db: &mut PoolStore<
     }
     db.rebase().unwrap();
     assert_eq!(image(db), expected);
-    let mut cx = B::scratch::<1, 0>();
+    let mut cx = B::scratch::<2, 0>();
     let mut tx = db.begin(&mut cx).unwrap();
     assert_eq!(
         tx.read(N + 6 * expected.segments.len()),
@@ -112,7 +116,7 @@ fn rebase<B: SegmentFixture, const N: usize, const S: usize>(db: &mut PoolStore<
 }
 
 fn rejected<B: SegmentFixture, const S: usize>(
-    db: &mut PoolStore<B, 13, S, 2, 1>,
+    db: &mut PoolStore<B, 14, S, 2, 1>,
     error: RebaseError,
 ) {
     let before = image(db);
@@ -125,12 +129,12 @@ fn write<B: SegmentFixture, const N: usize, const S: usize>(
     slot: usize,
     value: u32,
 ) {
-    write_as(db, &mut B::scratch::<0, 1>(), slot, value);
+    write_as(db, &mut B::scratch::<1, 1>(), slot, value);
 }
 
 fn write_as<B: SegmentFixture, const N: usize, const S: usize>(
     db: &PoolStore<B, N, S, 2, 1>,
-    scratch: &mut B::Scratch<0, 1>,
+    scratch: &mut B::Scratch<1, 1>,
     slot: usize,
     value: u32,
 ) {
@@ -142,7 +146,7 @@ fn write_as<B: SegmentFixture, const N: usize, const S: usize>(
 // Updates alone do not advance the clock for the contention-driven
 // protocols. Force exactly one real conflict after each successful update.
 fn advance<B: SegmentFixture>(db: &Db<B>, slot: usize) {
-    let mut reader = B::scratch::<1, 0>();
+    let mut reader = B::scratch::<2, 0>();
     if B::ID.starts_with("dctl-") || B::ID.starts_with("dcotl-") {
         let mut tx = db.begin(&mut reader).unwrap();
         assert_eq!(tx.read(slot), Err(Fault::Conflict(ConflictReason::Read)));
@@ -150,7 +154,7 @@ fn advance<B: SegmentFixture>(db: &Db<B>, slot: usize) {
     } else if B::ID.starts_with("2plsf-") {
         let mut tx = db.begin(&mut reader).unwrap();
         tx.read(slot).unwrap();
-        let mut other = B::scratch::<0, 1>();
+        let mut other = B::scratch::<1, 1>();
         let mut writer = db.begin(&mut other).unwrap();
         writer.write(slot, 99).unwrap();
         assert_eq!(
@@ -165,7 +169,7 @@ fn advance<B: SegmentFixture>(db: &Db<B>, slot: usize) {
 // A reader prevents the upgrade of RESERVED during reservation or cancel.
 fn with_reader<B: SegmentFixture, T>(db: &Db<B>, action: impl FnOnce() -> T) -> T {
     if B::ID.starts_with("2plsf-") {
-        let mut reader = B::scratch::<1, 0>();
+        let mut reader = B::scratch::<2, 0>();
         let mut tx = db.begin(&mut reader).unwrap();
         tx.read(RESERVED).unwrap();
         let result = action();
@@ -176,27 +180,23 @@ fn with_reader<B: SegmentFixture, T>(db: &Db<B>, action: impl FnOnce() -> T) -> 
     }
 }
 
-// Publication holds the exclusive table and cannot face a 2PLSF peer.
-// Inject at precommit only in that case, after staging all nine writes.
+// Force a real 2PLSF upgrade conflict at the saturated priority.
 fn fail_publication<'a, B: SegmentFixture>(
     p: Prepared<'a, Db<B>>,
     m: &mut Manager<B>,
 ) -> PublishFailure<'a, Db<B>> {
-    if B::ID.starts_with("2plsf-") {
-        m.probe.inject = Some((21, Fault::VersionExhausted, 1));
-    }
-    let failed = single(p.publish(m)).unwrap_err();
+    let failed = with_reader(p.reserved.db, || single(p.publish(m))).unwrap_err();
     assert_eq!(failed.error, EXHAUSTED);
     failed
 }
 
 fn fresh<B: SegmentFixture>() -> Db<B> {
-    let mut db = Db::<B>::try_new([0; 13], 1, budget::<B>()).unwrap();
+    let mut db = Db::<B>::try_new([0; 14], 1, budget::<B>()).unwrap();
     // Supply the exact initialized header to a new near-limit store.
     let initial = B::fixed_image(&db.store.fixed).1.map(|c| c.0);
     db.store.fixed = B::near_limit(initial);
-    write(&db, 14, 0);
-    advance(&db, 14);
+    write(&db, 15, 0);
+    advance(&db, 15);
     db
 }
 
@@ -209,8 +209,8 @@ const EXHAUSTED: GrowthError = GrowthError::Stm(Error::VersionExhausted);
 
 fn before_reservation<B: SegmentFixture>() {
     let mut db = fresh::<B>();
-    write(&db, 15, 2);
-    advance(&db, 15);
+    write(&db, 16, 2);
+    advance(&db, 16);
     let err = shortage(&db);
     let mut m = manager::<B>();
     let before = image(&db);
@@ -391,21 +391,21 @@ fn cancellation<B: SegmentFixture>() {
 #[test]
 fn first_segment_with_an_ordinary_cell_before_the_header() {
     fn run<B: SegmentFixture>() {
-        type Offset<B> = PoolStore<B, 14, 2, 2, 1>;
+        type Offset<B> = PoolStore<B, 15, 2, 2, 1>;
         let base = u32::try_from(
-            size_of::<Offset<B>>() + 2 * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>()),
+            size_of::<Offset<B>>() + 2 * (size_of::<Descriptor<B::Cell>>() + size_of::<Vec<u32>>()),
         )
         .unwrap();
         let segment = u32::try_from(6 * size_of::<B::Cell>() + 8).unwrap();
         let budget = base + segment;
-        let mut db = Offset::<B>::try_new([0; 14], 0, budget.into()).unwrap();
+        let mut db = Offset::<B>::try_new([0; 15], 0, budget.into()).unwrap();
         let mut m = manager::<B>();
         let metadata = initial::<B>().1;
         rebase(&mut db);
         rebase(&mut db);
         // A real commit changes the prefix even when K = 0.
         write(&db, 0, 42);
-        let mut expected = [0; 14];
+        let mut expected = [0; 15];
         expected[0] = 42;
         expected[1 + USED_BYTES] = base;
         expected[1 + BUDGET] = budget;
@@ -434,6 +434,7 @@ fn first_segment_with_an_ordinary_cell_before_the_header() {
         single(p.publish(&mut m)).unwrap();
         expected[1 + HEAD] = 1;
         expected[1 + FREE] = 2;
+        expected[1 + TABLE_GENERATION] = 1;
         expected[1 + PUBLISHED] = 1;
         expected[1 + RESERVED] = 0;
         expected[1 + USED_BYTES] = budget;
@@ -462,20 +463,20 @@ fn management_exhaustion_and_repeated_recovery() {
     }
     run::<Tl2>(None);
     run::<Norec>(None);
-    run::<Tl2WithCounters>(Some((14, 1)));
+    run::<Tl2WithCounters>(Some((15, 1)));
     run::<NorecWithCounters>(Some((1, 0)));
     run::<Dctl>(None);
     run::<Dcotl>(None);
     run::<Multiverse>(None);
     run::<TwoPlsf>(None);
-    run::<DctlWithCounters>(Some((13, 2)));
-    run::<DcotlWithCounters>(Some((13, 2)));
-    run::<MultiverseWithCounters>(Some((1, 21)));
-    run::<TwoPlsfWithCounters>(Some((6, 0)));
+    run::<DctlWithCounters>(Some((14, 2)));
+    run::<DcotlWithCounters>(Some((14, 2)));
+    run::<MultiverseWithCounters>(Some((1, 22)));
+    run::<TwoPlsfWithCounters>(Some((10, 0)));
 }
 
 fn prepared<B: SegmentFixture, const S: usize>(
-    db: &mut PoolStore<B, 13, S, 2, 1>,
+    db: &mut PoolStore<B, 14, S, 2, 1>,
 ) -> &mut Vec<B::Cell> {
     let p = db.pending.get_mut().unwrap().as_mut().unwrap();
     let Phase::Prepared(cells, _, _) = &mut p.phase else {
@@ -485,7 +486,7 @@ fn prepared<B: SegmentFixture, const S: usize>(
 }
 
 fn inconsistent<B: SegmentFixture>() {
-    let mut db = Db::<B>::try_new([0; 13], 1, budget::<B>()).unwrap();
+    let mut db = Db::<B>::try_new([0; 14], 1, budget::<B>()).unwrap();
     let mut m = manager::<B>();
     let p = reserve(&db, &mut m).prepare(&mut m).unwrap();
     let ptr = p.cells.as_ptr();
@@ -526,9 +527,9 @@ fn inconsistent<B: SegmentFixture>() {
         assert_eq!(image(&db), before);
     }
     db.pending.get_mut().unwrap().as_mut().unwrap().key = key;
-    write(&db, 14, 0);
+    write(&db, 15, 0);
     let header = values(&db);
-    let mut editor = B::scratch::<0, 1>();
+    let mut editor = B::scratch::<1, 1>();
     for (slot, value) in [
         (PUBLISHED, 2),
         (PUBLISHED, u32::MAX),
@@ -555,23 +556,34 @@ fn inconsistent<B: SegmentFixture>() {
         assert_eq!(image(&db), before);
         write_as(&db, &mut editor, slot, header[slot]);
     }
-    db.store.table.get_mut().unwrap().owner = usize::MAX;
+    db.store.table.owner = usize::MAX;
     rejected(&mut db, RebaseError::Mismatch);
-    db.store.table.get_mut().unwrap().owner = key.owner;
-    db.store.table.get_mut().unwrap().width = 5;
+    db.store.table.owner = key.owner;
+    db.store.table.width = 5;
     rejected(&mut db, RebaseError::Mismatch);
-    db.store.table.get_mut().unwrap().width = 6;
-    let missing = db.store.table.get_mut().unwrap().segments[0].pop().unwrap();
+    db.store.table.width = 6;
+    let missing = db.store.table.segments[0]
+        .cells
+        .get_mut()
+        .as_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
     rejected(&mut db, RebaseError::Mismatch);
-    db.store.table.get_mut().unwrap().segments[0].push(missing);
+    db.store.table.segments[0]
+        .cells
+        .get_mut()
+        .as_mut()
+        .unwrap()
+        .push(missing);
     let missing = prepared(&mut db).pop().unwrap();
     rejected(&mut db, RebaseError::Mismatch);
     prepared(&mut db).push(missing);
     // Model a provisional segment that was never reclaimed.
     let extra = Db::<B>::allocate(6, 1, Some(4), None).unwrap();
-    db.store.table.get_mut().unwrap().segments.push(extra);
+    *db.store.table.segments[1].cells.get_mut() = Some(extra);
     rejected(&mut db, RebaseError::Mismatch);
-    db.store.table.get_mut().unwrap().segments.pop();
+    *db.store.table.segments[1].cells.get_mut() = None;
     rebase(&mut db);
     let Some(Resumed::Prepared(p)) = db.resume_growth().unwrap() else {
         panic!()
@@ -593,7 +605,11 @@ fn whole_store_checks_reject_inconsistent_tables_headers_and_rights() {
     // Replace the last cell with a zero-valued but versioned cell.
     std::mem::swap(
         &mut p.cells[5],
-        &mut db.store.table.try_write().unwrap().segments[0][1],
+        &mut db.store.table.segments[0]
+            .cells
+            .borrow_mut()
+            .as_mut()
+            .unwrap()[1],
     );
     p.park().unwrap();
     rejected(&mut db, RebaseError::Mismatch);
@@ -602,15 +618,15 @@ fn whole_store_checks_reject_inconsistent_tables_headers_and_rights() {
 
 fn rejection<B: SegmentFixture>(
     invalid_cell: fn(u32) -> B::Cell,
-    invalid_prefix: fn([u32; 13]) -> B::Store<13>,
+    invalid_prefix: fn([u32; 14]) -> B::Store<14>,
 ) {
-    let mut db = PoolStore::<B, 13, 3, 2, 1>::try_new([0; 13], 2, u64::MAX).unwrap();
+    let mut db = PoolStore::<B, 14, 3, 2, 1>::try_new([0; 14], 2, u64::MAX).unwrap();
     if B::ID.starts_with("2plsf-") {
         let initial = B::fixed_image(&db.store.fixed).1.map(|c| c.0);
         db.store.fixed = B::near_limit(initial);
     }
-    write(&db, 14, 42);
-    write(&db, 20, 17);
+    write(&db, 15, 42);
+    write(&db, 21, 17);
     let mut m = manager::<B>();
     let shortage = SegmentedError::PoolExhausted {
         owner: db.owner_id(),
@@ -652,20 +668,31 @@ fn rejection<B: SegmentFixture>(
     // Multiverse has no per-cell locks. Corrupt the last descriptor
     // instead, preserving ownership of the removed cell throughout.
     if mv {
-        let removed = db.store.table.get_mut().unwrap().segments[1].pop().unwrap();
+        let removed = db.store.table.segments[1]
+            .cells
+            .get_mut()
+            .as_mut()
+            .unwrap()
+            .pop()
+            .unwrap();
         rejected(&mut db, RebaseError::Mismatch);
-        assert_eq!(db.resume_growth().err(), Some(RebaseError::NotRebased));
-        db.store.table.get_mut().unwrap().segments[1].push(removed);
+        assert_eq!(db.resume_growth().err(), Some(RebaseError::Mismatch));
+        db.store.table.segments[1]
+            .cells
+            .get_mut()
+            .as_mut()
+            .unwrap()
+            .push(removed);
     } else {
         std::mem::swap(
             &mut invalid,
-            &mut db.store.table.get_mut().unwrap().segments[1][5],
+            &mut db.store.table.segments[1].cells.get_mut().as_mut().unwrap()[5],
         );
         rejected(&mut db, RebaseError::Locked);
         assert_eq!(db.resume_growth().err(), Some(RebaseError::NotRebased));
         std::mem::swap(
             &mut invalid,
-            &mut db.store.table.get_mut().unwrap().segments[1][5],
+            &mut db.store.table.segments[1].cells.get_mut().as_mut().unwrap()[5],
         );
     }
     assert_eq!(image(&db), expected);
@@ -684,7 +711,15 @@ fn rejection<B: SegmentFixture>(
     assert_eq!(p.cells.as_ptr(), ptr);
     single(p.publish(&mut m)).unwrap();
     assert_eq!(m.probe.allocations, 1);
-    assert_eq!(db.store.table.get_mut().unwrap().segments[2].as_ptr(), ptr);
+    assert_eq!(
+        db.store.table.segments[2]
+            .cells
+            .get_mut()
+            .as_mut()
+            .unwrap()
+            .as_ptr(),
+        ptr
+    );
     assert!(db.resume_growth().unwrap().is_none());
 }
 
@@ -710,14 +745,14 @@ fn poison_forgotten_borrows_and_stranded_rights_stop_maintenance() {
         let p = reserve(&db, &mut m).prepare(&mut m).unwrap();
         let ptr = p.cells.as_ptr();
         p.park().unwrap();
-        let poisoned = catch_unwind(|| {
+        let poisoned = catch_unwind(std::panic::AssertUnwindSafe(|| {
             if poison_table {
-                let _table = db.store.table.try_write().unwrap();
+                let _table = db.store.table.issued.try_lock().unwrap();
                 panic!("table");
             }
             let _pending = db.pending.try_lock().unwrap();
             panic!("pending");
-        });
+        }));
         assert!(poisoned.is_err());
         rejected(&mut db, RebaseError::Poisoned);
         assert_eq!(db.resume_growth().err(), Some(RebaseError::Poisoned));
@@ -730,10 +765,10 @@ fn poison_forgotten_borrows_and_stranded_rights_stop_maintenance() {
     let mut db = fresh::<Tl2>();
     let p = reserve(&db, &mut m).prepare(&mut m).unwrap();
     let ptr = p.cells.as_ptr();
-    let poisoned = catch_unwind(|| {
+    let poisoned = catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _pending = db.pending.try_lock().unwrap();
         panic!("pending before park");
-    });
+    }));
     assert!(poisoned.is_err());
     let p = p.park().unwrap_err();
     assert_eq!(p.cells.as_ptr(), ptr);
@@ -748,7 +783,7 @@ fn poison_forgotten_borrows_and_stranded_rights_stop_maintenance() {
     assert_eq!(db.resume_growth().err(), Some(RebaseError::Mismatch));
 
     let mut db = fresh::<Norec>();
-    let mut scratch = Norec::scratch::<0, 0>();
+    let mut scratch = Norec::scratch::<2, 0>();
     std::mem::forget(db.begin(&mut scratch).unwrap());
     rejected(&mut db, RebaseError::Locked);
 }
@@ -761,12 +796,12 @@ fn owner_space_includes_only_one_parked_descriptor() {
             B::ID,
             size_of::<Db<B>>(),
             size_of::<std::sync::Mutex<Option<Pending<B::Cell>>>>(),
-            size_of::<Db<B>>() + 2 * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>()),
+            size_of::<Db<B>>() + 2 * (size_of::<Descriptor<B::Cell>>() + size_of::<Vec<u32>>()),
             6 * size_of::<B::Cell>()
         );
         assert_eq!(
             size_of::<Db<B>>(),
-            size_of::<PoolStore<B, 13, 999, 1000, 1>>()
+            size_of::<PoolStore<B, 14, 999, 1000, 1>>()
         );
     }
     measure::<Tl2>();
@@ -776,7 +811,7 @@ fn owner_space_includes_only_one_parked_descriptor() {
 
 #[test]
 fn pending_history_must_match_the_reservation_before_reset_and_resume() {
-    let mut db = Db::<Tl2>::try_new([0; 13], 1, budget::<Tl2>()).unwrap();
+    let mut db = Db::<Tl2>::try_new([0; 14], 1, budget::<Tl2>()).unwrap();
     let mut growth = manager::<Tl2>();
     let p = reserve(&db, &mut growth).prepare(&mut growth).unwrap();
     let ptr = p.fresh.as_ref().unwrap().as_ptr();
@@ -798,9 +833,20 @@ fn pending_history_must_match_the_reservation_before_reset_and_resume() {
     fresh(&mut db).as_mut().unwrap().pop();
     assert_eq!(db.resume_growth().err(), Some(RebaseError::Mismatch));
     fresh(&mut db).as_mut().unwrap().push(0);
-    let missing = db.store.table.get_mut().unwrap().segments[0].pop().unwrap();
+    let missing = db.store.table.segments[0]
+        .cells
+        .get_mut()
+        .as_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
     assert_eq!(db.resume_growth().err(), Some(RebaseError::Mismatch));
-    db.store.table.get_mut().unwrap().segments[0].push(missing);
+    db.store.table.segments[0]
+        .cells
+        .get_mut()
+        .as_mut()
+        .unwrap()
+        .push(missing);
     let Some(Resumed::Prepared(p)) = db.resume_growth().unwrap() else {
         panic!()
     };

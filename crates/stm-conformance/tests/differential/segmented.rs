@@ -44,23 +44,28 @@ impl<const N: usize> SegmentedStore for Flat<N> {
 // Only the published prefix is materialized. Its length comes from the
 // fixture, independently of the (possibly malformed) logical header.
 struct Physical<B: SegmentedBackend> {
-    fixed: B::Store<13>,
+    fixed: B::Store<14>,
     segments: Vec<Vec<B::Cell>>,
 }
 
 struct Guard<'a, C>(&'a [Vec<C>]);
 impl<C> SegmentGuard<C> for Guard<'_, C> {
+    type Cell<'a>
+        = &'a C
+    where
+        Self: 'a,
+        C: 'a;
     fn cell(&self, offset: usize) -> Option<&C> {
         self.0.get(offset / 4)?.get(offset % 4)
     }
 }
 
-impl<B: SegmentedBackend> Image<21> for Physical<B> {
-    fn init(initial: [u32; 21], published: usize) -> Self {
+impl<B: SegmentedBackend> Image<22> for Physical<B> {
+    fn init(initial: [u32; 22], published: usize) -> Self {
         assert!(published <= 2);
         Self {
-            fixed: B::init(initial[..13].try_into().unwrap()),
-            segments: initial[13..13 + 4 * published]
+            fixed: B::init(initial[..14].try_into().unwrap()),
+            segments: initial[14..14 + 4 * published]
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -68,11 +73,11 @@ impl<B: SegmentedBackend> Image<21> for Physical<B> {
                 .collect(),
         }
     }
-    fn recover(self, mut initial: [u32; 21]) -> [u32; 21] {
+    fn recover(self, mut initial: [u32; 22]) -> [u32; 22] {
         // Leave the reference image's inaccessible padding unchanged.
-        initial[..13].copy_from_slice(&B::into_values(self.fixed));
+        initial[..14].copy_from_slice(&B::into_values(self.fixed));
         for (i, cell) in self.segments.into_iter().flatten().enumerate() {
-            initial[13 + i] = B::into_value(cell);
+            initial[14 + i] = B::into_value(cell);
         }
         initial
     }
@@ -81,7 +86,7 @@ impl<B: SegmentedBackend> Image<21> for Physical<B> {
 impl<B: SegmentedBackend> SegmentedStore for Physical<B> {
     type Backend = B;
     type Tx<'a, const R: usize, const W: usize>
-        = B::SegmentTx<'a, 13, R, W, Guard<'a, B::Cell>>
+        = B::SegmentTx<'a, 14, R, W, Guard<'a, B::Cell>>
     where
         Self: 'a;
     fn begin<'a, const R: usize, const W: usize>(
@@ -196,11 +201,18 @@ impl<P, S: SegmentedStore> SegmentedStore for Fixture<'_, P, S> {
             .unwrap()
             .events
             .push(Event::Begin(result.as_ref().map(|_| ()).map_err(|&e| e)));
-        Ok(Recorded {
+        let mut tx = Recorded {
             tx: result.map_err(BeginError::Fault)?,
             log: &self.log,
             script: self.script,
-        })
+        };
+        // The fixtures keep an immutable table. Charge the actual SPI
+        // generation read, including its fault and cleanup paths.
+        if let Err(fault) = tx.read(self.base + 13) {
+            tx.abort();
+            return Err(BeginError::Fault(fault));
+        }
+        Ok(tx)
     }
 }
 
@@ -374,13 +386,13 @@ macro_rules! definition{
 #[test]
 fn scalar_attempts_across_every_budget_and_injected_operation() {
     type Shape = SegmentedPool<2, 2, 1, FreeList>;
-    let mut empty = [0; 19];
+    let mut empty = [0; 20];
     empty[2..5].copy_from_slice(&[1, 2, 1]);
-    empty[15] = 2;
+    empty[16] = 2;
     let mut occupied = empty;
     occupied[0] = 9;
     occupied[2..4].copy_from_slice(&[2, 1]);
-    occupied[13..16].copy_from_slice(&[3, 7, 0]);
+    occupied[14..17].copy_from_slice(&[3, 7, 0]);
     macro_rules! scalar {
         ($tx:ident,$initial:expr $(,$val:expr=>$input:expr)*) => {
             sweep::<Shape,_,_>(definition!($tx,0 $(,$input)*),$initial,|db,cx,p|grow::$tx::bind(db,db.pool() $(,$val)*).unwrap().run(cx,p),Output::U32);
@@ -398,7 +410,7 @@ fn scalar_attempts_across_every_budget_and_injected_operation() {
     for flag in [true, false] {
         scalar!(condition,empty,flag=>Input::Bool(flag));
     }
-    for (slot, value) in [(15, 3), (13, (u32::MAX >> 3) << 1), (4, u32::MAX), (3, 0)] {
+    for (slot, value) in [(16, 3), (14, (u32::MAX >> 3) << 1), (4, u32::MAX), (3, 0)] {
         let mut malformed = empty;
         malformed[slot] = value;
         scalar!(one,malformed,1=>Input::Scalar(1));
@@ -408,9 +420,9 @@ fn scalar_attempts_across_every_budget_and_injected_operation() {
 #[test]
 fn typed_cross_segment_access_and_post_rhs_validation() {
     type Shape = SegmentedPool<2, 1, 2, FreeList, grow::Data>;
-    let mut image = [0; 26];
+    let mut image = [0; 27];
     image[3..6].copy_from_slice(&[1, 2, 2]);
-    image[18] = 2;
+    image[19] = 2;
     let value = grow::Data {
         ok: true,
         count: u64::MAX,
@@ -434,8 +446,8 @@ fn typed_cross_segment_access_and_post_rhs_validation() {
     );
     image[1] = 5;
     image[3..5].copy_from_slice(&[2, 1]);
-    image[14] = 3;
-    image[18] = 0;
+    image[15] = 3;
+    image[19] = 0;
     sweep::<Shape, _, _>(
         definition!(stale_target, 1),
         image,
@@ -446,15 +458,15 @@ fn typed_cross_segment_access_and_post_rhs_validation() {
 
 #[test]
 fn retry_reloads_the_pre_attempt_free_count() {
-    let mut initial = [0; 19];
+    let mut initial = [0; 20];
     initial[2..5].copy_from_slice(&[2, 1, 1]);
-    initial[13] = 3;
+    initial[14] = 3;
     let mut case = Case::new(initial, ());
     // First snapshot has two free cells. A competing allocation conflicts
     // at the head read. The second snapshot has only one free cell.
     case.script = Script::from([
-        ((1, 2), Action::Read(2)),
-        ((1, 3), Action::Conflict(ConflictReason::Read)),
+        ((1, 3), Action::Read(2)),
+        ((1, 4), Action::Conflict(ConflictReason::Read)),
     ]);
     let d = definition!(pair, 0, Input::Scalar(7));
     let (_, expected, cells, _) = model::segmented::<32, 32, _>(d.program(), &d.inputs, 0, &case);
@@ -467,7 +479,7 @@ fn retry_reloads_the_pre_attempt_free_count() {
     );
     assert_eq!((expected.attempts, expected.conflicts), (2, 1));
     assert_eq!(cells, initial);
-    let db = Fixture::<SegmentedPool<2, 2, 1, FreeList>, Flat<19>> {
+    let db = Fixture::<SegmentedPool<2, 2, 1, FreeList>, Flat<20>> {
         store: Flat::init(initial, 0),
         pool: PhantomData,
         base: 0,
@@ -514,7 +526,7 @@ fn mixed_module_reconstructs_fixed_bitmap_and_segmented_free_list() {
     check!(fixed, stm::Bitmap, Bitmap);
     check!(impossible, stm::FreeList, FreeList);
 
-    let mut image = [0; 16];
+    let mut image = [0; 17];
     image[2..5].copy_from_slice(&[1, 1, 1]);
     sweep::<SegmentedPool<1, 1, 1, stm::FreeList>, _, _>(
         definition!(impossible, 0),
@@ -527,7 +539,7 @@ fn mixed_module_reconstructs_fixed_bitmap_and_segmented_free_list() {
 #[test]
 fn seglist_bounds_all_budgets_and_retry_positions() {
     use stm_backends::{Dcotl, Dctl, Multiverse, Norec, Tl2, TwoPlsf};
-    seglist_sweep::<Flat<21>>();
+    seglist_sweep::<Flat<22>>();
     seglist_sweep::<Physical<GlobalLock>>();
     seglist_sweep::<Physical<Tl2>>();
     seglist_sweep::<Physical<Norec>>();
@@ -537,7 +549,7 @@ fn seglist_bounds_all_budgets_and_retry_positions() {
     seglist_sweep::<Physical<Multiverse>>();
 }
 
-fn seglist_sweep<S: Image<21>>() {
+fn seglist_sweep<S: Image<22>>() {
     use stm_workloads::seglist::{self, Record};
     type Shape = SegmentedPool<2, 1, 1, FreeList, Record>;
     let x = Record {
@@ -567,8 +579,8 @@ fn seglist_sweep<S: Image<21>>() {
             let bounds = (d.k, effects.read_bound(), effects.write_bound());
             assert_eq!(bounds, (seglist::$name::K, seglist::$name::READ_BOUND, seglist::$name::WRITE_BOUND));
             let (words, published) = $state;
-            let actual = sweep_with::<Shape, _, _, _, S, 13, 10>(
-                d, words, published, 0, seglist::Context::<S::Backend, 13, 10>::new(),
+            let actual = sweep_with::<Shape, _, _, _, S, 14, 10>(
+                d, words, published, 0, seglist::Context::<S::Backend, 14, 10>::new(),
                 |db, cx, p| seglist::$name::bind(db, db.pool() $(, $arg)*).unwrap().run(cx, p),
                 $out,
             );
@@ -576,18 +588,18 @@ fn seglist_sweep<S: Image<21>>() {
                 stringify!($name), line!(), std::any::type_name::<S>());
         }};
     }
-    let mut empty = [0; 21];
+    let mut empty = [0; 22];
     empty[2..5].copy_from_slice(&[1, 1, 1]);
     let mut single = empty;
     single[0] = 5;
     single[2..4].fill(0);
-    single[13..17].copy_from_slice(&[3, 40, 40, 0]);
+    single[14..18].copy_from_slice(&[3, 40, 40, 0]);
     let mut grown = single;
     grown[2..5].copy_from_slice(&[2, 1, 2]);
     let mut pair = single;
     pair[0] = 6;
     pair[4] = 2;
-    pair[17..21].copy_from_slice(&[3, 60, 60, 5]);
+    pair[18..22].copy_from_slice(&[3, 60, 60, 5]);
     for image in [(empty, 1), (single, 1), (grown, 2), (pair, 2)] {
         check!(push,image,Output::U32,x=>input(x));
         check!(pop, image, output);
@@ -599,10 +611,10 @@ fn seglist_sweep<S: Image<21>>() {
     for (slot, value) in [
         (0, 10),
         (4, 1),
-        (20, 9),
-        (20, 0),
-        (14, 41),
-        (19, 1),
+        (21, 9),
+        (21, 0),
+        (15, 41),
+        (20, 1),
         (4, u32::MAX),
     ] {
         let mut malformed = pair;
@@ -610,7 +622,7 @@ fn seglist_sweep<S: Image<21>>() {
         check!(sum,(malformed,2),Output::U32,false=>Input::Bool(false));
         check!(replace_pair,(malformed,2),Output::U32,x=>input(x),y=>input(y),false=>Input::Bool(false));
     }
-    pair[14..16].fill(u32::MAX);
+    pair[15..17].fill(u32::MAX);
     check!(sum,(pair,2),Output::U32,false=>Input::Bool(false));
 }
 

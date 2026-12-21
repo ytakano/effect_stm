@@ -155,7 +155,7 @@ fn indexed_only_mixed_macro_keeps_default_fixed_variants() {
                 p.effects().read_bound(),
                 p.effects().write_bound()
             ),
-            (8746384112835863707, 52, 15, 15)
+            (764490073178909930, 52, 16, 15)
         );
         variants.push(m.transactions[1].program.pool_policy());
     }

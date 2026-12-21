@@ -6,9 +6,10 @@
 mod pool;
 pub use pool::*;
 
+use atomic_refcell::{AtomicRef, AtomicRefCell};
 use std::sync::{
-    RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
-    atomic::{AtomicUsize, Ordering::SeqCst},
+    Mutex, TryLockError,
+    atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
 use stm_spi::{BeginError, ConflictReason, Fault, SegmentGuard, SegmentedBackend, SegmentedStore};
 
@@ -44,12 +45,38 @@ pub struct Handle<'a> {
     slot: usize,
 }
 
+struct Descriptor<C> {
+    cells: AtomicRefCell<Option<Vec<C>>>,
+    // Counts users of the prefix ending here, not individual cell borrows.
+    users: AtomicUsize,
+}
+
 struct Table<C> {
     owner: usize,
     width: usize,
-    // Reserve all descriptors once. Only the exclusive pool owner can
-    // detach a trailing segment, and it releases the buffer outside the lock.
-    segments: Vec<Vec<C>>,
+    segments: Vec<Descriptor<C>>,
+    empty_users: AtomicUsize,
+    // The prefix is immutable for as long as a validated reader holds it.
+    current: AtomicU64,
+    // Only management requests serialize. Even failed candidates consume IDs.
+    issued: Mutex<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Snapshot(u64);
+
+impl Snapshot {
+    fn new(generation: u32, published: usize) -> Self {
+        Self((u64::from(generation) << 32) | published as u64)
+    }
+
+    fn published(self) -> usize {
+        self.0 as u32 as usize
+    }
+
+    fn generation(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
 }
 
 /// Fixed prefix of N cells and at most S separately allocated segments.
@@ -57,39 +84,108 @@ pub struct Store<B: SegmentedBackend, const N: usize, const S: usize> {
     id: usize,
     width: usize,
     fixed: B::Store<N>,
-    table: RwLock<Table<B::Cell>>,
+    table: Table<B::Cell>,
 }
 
-enum Borrow<'a, C> {
-    Shared(RwLockReadGuard<'a, Table<C>>),
-    Exclusive(RwLockWriteGuard<'a, Table<C>>),
+struct View<'a, C> {
+    segments: &'a [Descriptor<C>],
+    width: usize,
 }
 
-/// Keeps the table borrowed until the backend has finished with its cells.
-pub struct Guard<'a, C>(Borrow<'a, C>);
+impl<C> SegmentGuard<C> for View<'_, C> {
+    type Cell<'a>
+        = AtomicRef<'a, C>
+    where
+        Self: 'a,
+        C: 'a;
+
+    fn cell(&self, offset: usize) -> Option<Self::Cell<'_>> {
+        let cells = self.segments.get(offset / self.width)?.cells.borrow();
+        AtomicRef::filter_map(cells, |v| v.as_ref()?.get(offset % self.width))
+    }
+}
+
+/// Pins a snapshot through all backend cleanup, including implicit abort.
+pub struct Guard<'a, C> {
+    view: View<'a, C>,
+    users: &'a AtomicUsize,
+    snapshot: Snapshot,
+    exclusive: bool,
+}
 
 impl<C> SegmentGuard<C> for Guard<'_, C> {
-    fn cell(&self, offset: usize) -> Option<&C> {
-        let table: &Table<C> = match &self.0 {
-            Borrow::Shared(t) => t,
-            Borrow::Exclusive(t) => t,
-        };
-        table.get(offset)
+    type Cell<'a>
+        = AtomicRef<'a, C>
+    where
+        Self: 'a,
+        C: 'a;
+
+    fn cell(&self, offset: usize) -> Option<Self::Cell<'_>> {
+        self.view.cell(offset)
     }
 }
 
-// The publishing operation keeps the exclusive guard across STM cleanup.
-impl<C> SegmentGuard<C> for &Table<C> {
-    fn cell(&self, offset: usize) -> Option<&C> {
-        self.get(offset)
+impl<C> Drop for Guard<'_, C> {
+    fn drop(&mut self) {
+        if self.exclusive {
+            self.users.store(0, SeqCst);
+        } else {
+            self.users.fetch_sub(1, SeqCst);
+        }
     }
 }
+
+const BUSY: BeginError = BeginError::Fault(Fault::Conflict(ConflictReason::Begin));
 
 impl<C> Table<C> {
-    fn get(&self, offset: usize) -> Option<&C> {
-        self.segments
-            .get(offset / self.width)?
-            .get(offset % self.width)
+    fn current(&self) -> Snapshot {
+        Snapshot(self.current.load(SeqCst))
+    }
+
+    fn view(&self, published: usize) -> View<'_, C> {
+        View {
+            segments: &self.segments[..published],
+            width: self.width,
+        }
+    }
+
+    fn acquire(&self, exclusive: bool) -> Result<Guard<'_, C>, BeginError> {
+        if self.issued.is_poisoned() {
+            return Err(BeginError::Poisoned);
+        }
+        self.register(self.current(), exclusive)
+    }
+
+    fn register(&self, snapshot: Snapshot, exclusive: bool) -> Result<Guard<'_, C>, BeginError> {
+        let published = snapshot.published();
+        let view = self.view(published);
+        let users = view.segments.last().map_or(&self.empty_users, |d| &d.users);
+        // Reserve MAX for the raw Store's exclusive API. Pool management
+        // never claims that sentinel and never waits for this CAS.
+        let (old, new) = if exclusive {
+            (0, usize::MAX)
+        } else {
+            let n = users.load(SeqCst);
+            if n >= usize::MAX - 1 {
+                return Err(BUSY);
+            }
+            (n, n + 1)
+        };
+        users
+            .compare_exchange(old, new, SeqCst, SeqCst)
+            .map_err(|_| BUSY)?;
+        let guard = Guard {
+            view,
+            users,
+            snapshot,
+            exclusive,
+        };
+        // No descriptor contents may be accessed before this second load.
+        // A late registration after retirement fails even after K is reused.
+        if self.current() != snapshot {
+            return Err(BUSY);
+        }
+        Ok(guard)
     }
 }
 
@@ -107,6 +203,7 @@ impl<B: SegmentedBackend, const N: usize, const S: usize> Store<B, N, S> {
         if width == 0
             || S == 0
             || std::alloc::Layout::array::<B::Cell>(width).is_err()
+            || initial.len() > u32::MAX as usize
             || initial.len() > S
             || width
                 .checked_mul(S)
@@ -126,8 +223,15 @@ impl<B: SegmentedBackend, const N: usize, const S: usize> Store<B, N, S> {
                 .try_reserve_exact(width)
                 .map_err(|_| InitError::Allocation)?;
             cells.extend(values.iter().copied().map(B::init_cell));
-            segments.push(cells);
+            segments.push(Descriptor {
+                cells: AtomicRefCell::new(Some(cells)),
+                users: AtomicUsize::new(0),
+            });
         }
+        segments.resize_with(S, || Descriptor {
+            cells: AtomicRefCell::new(None),
+            users: AtomicUsize::new(0),
+        });
         // A single process-wide namespace across all shapes and backends.
         // Only construction can retry ID issuance, never a start or commit.
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -138,11 +242,14 @@ impl<B: SegmentedBackend, const N: usize, const S: usize> Store<B, N, S> {
             id,
             width,
             fixed: B::init(fixed),
-            table: RwLock::new(Table {
+            table: Table {
                 owner: id,
                 width,
                 segments,
-            }),
+                current: AtomicU64::new(Snapshot::new(0, initial.len()).0),
+                empty_users: AtomicUsize::new(0),
+                issued: Mutex::new(0),
+            },
         })
     }
 
@@ -182,9 +289,8 @@ impl<B: SegmentedBackend, const N: usize, const S: usize> Store<B, N, S> {
         &'a self,
         scratch: &'a mut B::Scratch<R, W>,
     ) -> Result<<Self as SegmentedStore>::Tx<'a, R, W>, BeginError> {
-        let table = self.table.try_write().map_err(begin_error)?;
-        B::begin_with_segments(&self.fixed, scratch, Guard(Borrow::Exclusive(table)))
-            .map_err(BeginError::Fault)
+        let guard = self.table.acquire(true)?;
+        B::begin_with_segments(&self.fixed, scratch, guard).map_err(BeginError::Fault)
     }
 }
 
@@ -196,9 +302,8 @@ impl<B: SegmentedBackend, const N: usize, const S: usize> SegmentedStore for Sto
         &'a self,
         scratch: &'a mut B::Scratch<R, W>,
     ) -> Result<Self::Tx<'a, R, W>, BeginError> {
-        let table = self.table.try_read().map_err(begin_error)?;
-        B::begin_with_segments(&self.fixed, scratch, Guard(Borrow::Shared(table)))
-            .map_err(BeginError::Fault)
+        let guard = self.table.acquire(false)?;
+        B::begin_with_segments(&self.fixed, scratch, guard).map_err(BeginError::Fault)
     }
 }
 
@@ -212,10 +317,10 @@ mod tests {
     fn a_poisoned_table_stops_both_entry_paths() {
         let db = Store::<GlobalLock, 1, 1>::try_new([0], 1, &[]).unwrap();
         let mut cx = GlobalLock::scratch::<0, 0>();
-        let result = std::panic::catch_unwind(|| {
-            let _guard = db.table.try_write().unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = db.table.issued.try_lock().unwrap();
             panic!("poison the table");
-        });
+        }));
         assert!(result.is_err());
         assert_eq!(db.begin(&mut cx).err(), Some(BeginError::Poisoned));
         assert_eq!(

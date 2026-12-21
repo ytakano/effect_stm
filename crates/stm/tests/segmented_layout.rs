@@ -18,13 +18,13 @@ fn checked_shapes_and_addresses() {
     }
     let layout = Layout::new(WorkerFreeList(4), 2, 2, 2, 2).unwrap();
     assert_eq!(layout.segment_words(), 10);
-    assert_eq!(layout.header_words(), 16);
+    assert_eq!(layout.header_words(), 17);
     assert_eq!(layout.head(3, 0), Some(5));
-    assert_eq!(layout.head(3, 1), Some(16));
-    assert_eq!(layout.head(3, 3), Some(18));
+    assert_eq!(layout.head(3, 1), Some(17));
+    assert_eq!(layout.head(3, 3), Some(19));
     assert_eq!(layout.head(3, 4), None);
     assert_eq!(layout.head(usize::MAX, 1), None);
-    assert_eq!(layout.state(15, 1), None);
+    assert_eq!(layout.state(16, 1), None);
     assert_eq!(layout.state(19, 0), None);
     assert_eq!(layout.state(19, 1), Some(19));
     assert_eq!(layout.state(19, 4), Some(34));
@@ -40,7 +40,7 @@ fn trailing_bands_are_disjoint_from_nodes_and_padding() {
         for l in [1u32, 17, 31, 32, 33, 1024, 1025] {
             let n = 17;
             let layout = Layout::new(policy, 5, l, 2, 3).unwrap();
-            assert_eq!(layout.header_words(), 13);
+            assert_eq!(layout.header_words(), 14);
             assert_eq!(layout.head(0, 0), None);
             let mut used = std::collections::HashSet::new();
             let width = layout.segment_words();
@@ -88,8 +88,8 @@ fn trailing_bands_are_disjoint_from_nodes_and_padding() {
 fn top_level_spans_more_than_u32() {
     let layout = Layout::new(HierarchicalBitmap, 1, 0x7fff_ffff, 1, 1).unwrap();
     assert_eq!(layout.levels(), 7);
-    assert_eq!(layout.word(13, 6, 0), Some(13 + layout.segment_words() - 1));
-    assert_eq!(layout.word(13, 6, 1), None);
-    assert_eq!(layout.word(13, 6, u32::MAX), None);
-    assert_eq!(layout.word(13, u32::MAX, 0), None);
+    assert_eq!(layout.word(14, 6, 0), Some(14 + layout.segment_words() - 1));
+    assert_eq!(layout.word(14, 6, 1), None);
+    assert_eq!(layout.word(14, 6, u32::MAX), None);
+    assert_eq!(layout.word(14, u32::MAX, 0), None);
 }

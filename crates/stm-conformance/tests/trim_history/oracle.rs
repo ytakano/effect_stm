@@ -29,7 +29,7 @@ impl Scheme {
     pub fn metadata(self) -> usize {
         match self {
             Self::List => self.base() + 2,
-            Self::Worker => 13,
+            Self::Worker => 14,
             Self::Index | Self::Bits | Self::Tree => N + 3,
         }
     }
@@ -52,6 +52,8 @@ pub(super) struct State {
     pub budget: u64,
     pub bytes: u64,
     pub deferred: bool,
+    pub table_generation: u32,
+    pub issued: u32,
     epoch: u32,
     bottom: u32,
     live: bool,
@@ -62,8 +64,8 @@ pub(super) struct State {
 
 impl State {
     pub fn new<B: SegmentedBackend, M: Driver>(setup: Setup) -> Self {
-        let fixed =
-            size_of::<Db<B, M>>() + 33 * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>());
+        let fixed = size_of::<Db<B, M>>()
+            + 33 * (size_of::<Vec<B::Cell>>() + 2 * size_of::<usize>() + size_of::<Vec<u32>>());
         let bytes = (M::SCHEME.width() * size_of::<B::Cell>()) as u64;
         // H=2 throughout the scheduled interval. A reservation can
         // either reuse row two or pay for one more history row.
@@ -76,6 +78,8 @@ impl State {
             bytes,
             deferred: matches!(B::ID, "dctl-bounded" | "dcotl-bounded"),
             epoch: 0,
+            table_generation: 0,
+            issued: 0,
             bottom: 40,
             live: true,
             generation: 1,
@@ -146,6 +150,7 @@ impl State {
         words[base + 4] = self.k as u32;
         words[base + 5] = if self.reserved { self.k as u32 + 1 } else { 0 };
         words[base + 6] = self.epoch;
+        words[base + 13] = self.table_generation;
         let used = self.budget - 4 - (3 - self.k) as u64 * self.bytes;
         let reservation = u64::from(self.reserved) * (self.bytes + 4 * u64::from(self.k == 2));
         assert!(used + reservation <= self.budget);
@@ -187,6 +192,8 @@ impl State {
             Trim if self.reserved => Trimmed(Err(InProgress)),
             Trim if self.k == 1 || self.live => Trimmed(Ok(TrimOutcome::InUse)),
             Trim => {
+                self.issued += 1;
+                self.table_generation = self.issued;
                 self.k = 1;
                 self.saved = self.generation;
                 Trimmed(Ok(TrimOutcome::Removed {
@@ -203,6 +210,8 @@ impl State {
             }
             Publish(true) => Managed(Err(Stm(validation))),
             Publish(false) => {
+                self.issued += 1;
+                self.table_generation = self.issued;
                 self.k = 2;
                 self.reserved = false;
                 Managed(Ok(()))

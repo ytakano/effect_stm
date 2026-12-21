@@ -17,6 +17,8 @@ struct Execution<'a> {
     cost: Charges,
     published: usize,
     high: usize,
+    current: Snapshot,
+    issued: &'a mut u32,
     budget: u64,
 
     #[cfg(test)]
@@ -35,21 +37,24 @@ impl<
 {
     fn execution<'a>(
         &self,
-        table: &crate::Table<B::Cell>,
+        issued: &'a mut u32,
         state: &'a mut AttemptState,
         #[cfg(test)] probe: &'a mut tests::Probe,
     ) -> Result<Execution<'a>, Failure> {
-        // All users acquire the table before testing the retirement flag.
+        // Only the manager may inspect or change the retirement state.
         if self.retiring.load(SeqCst) {
             return Err(Failure::Rejected(GrowthError::InProgress));
         }
         let bad = || Failure::Rejected(GrowthError::Mismatch);
         let layout = self.installed_layout().ok_or_else(bad)?;
         let high = self.high_water.load(SeqCst);
-        let published = table.segments.len();
+        let table = &self.store.table;
+        let current = table.current();
+        let published = current.published();
         if table.owner != self.store.id
             || table.width != self.store.width
-            || table.segments.capacity() < S
+            || table.segments.len() != S
+            || current.generation() > *issued
         {
             return Err(bad());
         }
@@ -62,6 +67,8 @@ impl<
             cost: Self::charges(table.width, high, published).ok_or_else(bad)?,
             published,
             high,
+            current,
+            issued,
             budget: self.budget,
             #[cfg(test)]
             probe,
@@ -76,28 +83,25 @@ impl<
         prepared: Option<&mut Prepared<'_, Self>>,
     ) -> Outcome {
         let store = &self.store;
-        let Operation::Publish(key) = op else {
-            let table = store.table.try_read().map_err(crate::begin_error)?;
-            let mut run = self.execution(
-                &table,
-                state,
-                #[cfg(test)]
-                &mut manager.probe,
-            )?;
-            #[cfg(test)]
-            run.probe.begin()?;
-            let mut tx = B::begin_with_segments(&store.fixed, &mut manager.scratch, &*table)?;
-            let result = run.body::<_, S, L, D>(&mut tx, op);
-            return run.finish(tx, result);
-        };
-
-        let mut table = store.table.try_write().map_err(crate::begin_error)?;
+        let table = &store.table;
+        let mut issued = table.issued.try_lock().map_err(crate::begin_error)?;
         let mut run = self.execution(
-            &table,
+            &mut issued,
             state,
             #[cfg(test)]
             &mut manager.probe,
         )?;
+        let Operation::Publish(key) = op else {
+            #[cfg(test)]
+            run.probe.begin()?;
+            let mut tx = B::begin_with_segments(
+                &store.fixed,
+                &mut manager.scratch,
+                table.view(run.published),
+            )?;
+            let result = run.body::<_, S, L, D>(&mut tx, op);
+            return run.finish(tx, result);
+        };
         let prepared = prepared.ok_or(Failure::Rejected(GrowthError::Mismatch))?;
         if key.owner != store.id
             || key.id as usize != run.published
@@ -111,13 +115,26 @@ impl<
         {
             return Err(Failure::Rejected(GrowthError::Mismatch));
         }
-        table.segments.push(std::mem::take(&mut prepared.cells));
+        let slot = &table.segments[run.published].cells;
+        let mut dest = slot
+            .try_borrow_mut()
+            .map_err(|_| Failure::Rejected(GrowthError::InProgress))?;
+        if dest.is_some() {
+            return Err(Failure::Rejected(GrowthError::Mismatch));
+        }
+        let next = run.candidate(run.published + 1)?;
+        *dest = Some(std::mem::take(&mut prepared.cells));
+        drop(dest);
         // No early return from the staging scope. A failed begin or commit
         // must restore the same allocation before the table borrow ends.
         let outcome = (|| {
             #[cfg(test)]
             run.probe.begin()?;
-            let mut tx = B::begin_with_segments(&store.fixed, &mut manager.scratch, &*table)?;
+            let mut tx = B::begin_with_segments(
+                &store.fixed,
+                &mut manager.scratch,
+                table.view(next.published()),
+            )?;
             let mut locked = None;
             let result = run.body::<_, S, L, D>(&mut tx, op).and_then(|value| {
                 let history = self
@@ -141,16 +158,30 @@ impl<
                 locked.as_mut().expect("checked before commit").push(fresh);
                 self.high_water.store(run.high + 1, SeqCst);
             }
+            #[cfg(test)]
+            run.probe.switch();
+            table.current.store(next.0, SeqCst);
             Ok(value)
         })();
         if outcome.is_err() {
-            prepared.cells = table.segments.pop().expect("exclusively staged segment");
+            prepared.cells = slot
+                .borrow_mut()
+                .take()
+                .expect("exclusively staged segment");
         }
         outcome
     }
 }
 
 impl Execution<'_> {
+    fn candidate(&mut self, count: usize) -> Result<Snapshot, Failure> {
+        *self.issued = self
+            .issued
+            .checked_add(1)
+            .ok_or(Failure::Rejected(GrowthError::TableGenerationExhausted))?;
+        Ok(Snapshot::new(*self.issued, count))
+    }
+
     fn finish<T>(&mut self, tx: impl Attempt, result: Result<T, Failure>) -> Result<T, Failure> {
         let result = result.and_then(|value| {
             self.state.charge()?;
@@ -379,10 +410,13 @@ impl Execution<'_> {
                 self.require(bytes == self.cost.reservation, Mismatch)?;
                 self.state.charge()?; // phase
                 if matches!(op, Operation::Publish(_)) {
+                    let generation = self.read(tx, TABLE_GENERATION)?;
+                    self.require(generation == self.current.generation(), Mismatch)?;
                     let next = self.transfer(tx, id)?;
                     let free = self.attach::<L, D>(tx, id * L)?;
                     self.write(tx, FREE, free + L)?;
                     self.write(tx, PUBLISHED, id + 1)?;
+                    self.write(tx, TABLE_GENERATION, *self.issued)?;
                     self.set_bytes(tx, USED_BYTES, next)?;
                 }
                 self.write(tx, RESERVED, 0)?;

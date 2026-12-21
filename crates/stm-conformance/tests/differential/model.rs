@@ -9,6 +9,7 @@ struct Model<'a, const S: usize> {
     cells: [u32; S],
     steps: Vec<u32>,
     read_cap: usize,
+    table_generation: Option<usize>,
     write_cap: usize,
     script: &'a Script,
     attempts: Vec<History>,
@@ -59,6 +60,7 @@ fn scripted_read_respects_store_bounds_and_aborts_without_recording_a_slot() {
     let mut model = Model {
         cells: super::INITIAL,
         read_cap: 1,
+        table_generation: None,
         write_cap: 1,
         script: &script,
         steps: Vec::new(),
@@ -87,7 +89,14 @@ impl<const S: usize> Store for Model<'_, S> {
             _ => Ok(()),
         };
         self.current().events.push(Event::Begin(result));
-        result
+        result?;
+        if let Some(slot) = self.table_generation
+            && let Err(fault) = self.read(slot)
+        {
+            self.abort(fault);
+            return Err(fault);
+        }
+        Ok(())
     }
 
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
@@ -184,6 +193,7 @@ pub(super) fn counted<const R: usize, const W: usize, const S: usize, T: Evaluat
     let mut model = Model {
         cells: case.initial,
         read_cap: R,
+        table_generation: None,
         write_cap: W,
         script: &case.script,
         steps: Vec::new(),
@@ -220,11 +230,16 @@ pub(super) fn segmented<const R: usize, const W: usize, const S: usize>(
     let mut model = Model {
         cells: case.initial,
         read_cap: R,
+        table_generation: None,
         write_cap: W,
         script: &case.script,
         steps: Vec::new(),
         attempts: Vec::new(),
     };
+    let Input::SegmentedPool { base, .. } = inputs[0] else {
+        unreachable!()
+    };
+    model.table_generation = Some(base + 13);
     let outcome = stm_reference::run_segmented_for_worker(
         program,
         inputs,

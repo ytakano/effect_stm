@@ -5,7 +5,7 @@
 //! exclusive ownership by changing that snapshot to odd and serializes at
 //! publication of the next even sequence. Failed attempts own no resources.
 
-use crate::layout::{Layout, Segments};
+use crate::layout::{Destinations, Layout, Segments};
 use crate::{
     atomic::{self, Native, Observer},
     diagnostics::{Counts, Diagnostics},
@@ -219,8 +219,8 @@ impl<const N: usize> Store<N> {
         }
         for read in reads {
             counts.scan();
-            if atomic::candidate::<H>(read.slot, layout.get(&self.cells, read.slot)?) != read.value
-            {
+            let cell = layout.get(&self.cells, read.slot)?;
+            if atomic::candidate::<H>(read.slot, &cell) != read.value {
                 return Err(conflict);
             }
         }
@@ -262,9 +262,10 @@ impl<
         if writes.is_empty() {
             return Ok(());
         }
-        let cell = self
+        let pins = self
             .layout
             .destinations::<W, _>(&self.store.cells, writes)?;
+        let cell = pins.lookup();
         let next = match self.store.try_acquire::<H>(self.snapshot, limit, counts)? {
             Some(next) => next,
             None => {
@@ -307,13 +308,13 @@ impl<
         match log.read_with_scan(slot, || counts.scan())? {
             Read::Pending(value) => Ok(value),
             Read::Shared(observation) => {
-                let mut value = atomic::candidate::<H>(slot, cell);
+                let mut value = atomic::candidate::<H>(slot, &cell);
                 if atomic::load::<H>(&self.store.seq) != self.snapshot {
                     self.snapshot =
                         self.store
                             .revalidate::<H>(&self.layout, observation.reads(), counts)?;
                     // The first candidate may predate the new snapshot.
-                    value = atomic::candidate::<H>(slot, cell);
+                    value = atomic::candidate::<H>(slot, &cell);
                     if atomic::load::<H>(&self.store.seq) != self.snapshot {
                         return Err(Fault::Conflict(ConflictReason::Read));
                     }

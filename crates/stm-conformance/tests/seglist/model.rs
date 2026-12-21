@@ -5,9 +5,9 @@ use stm_host::PoolStore;
 use stm_spi::SegmentedBackend;
 pub use stm_workloads::seglist::{self, Record};
 
-pub type Db<B> = PoolStore<B, 13, 2, 1, 1, Record>;
-pub type Context<B> = seglist::Context<B, 13, 10>;
-pub type Image = [u32; 21];
+pub type Db<B> = PoolStore<B, 14, 2, 1, 1, Record>;
+pub type Context<B> = seglist::Context<B, 14, 10>;
+pub type Image = [u32; 22];
 pub fn record(v: u32) -> Record {
     Record { left: v, right: v }
 }
@@ -34,6 +34,8 @@ pub struct State {
     data: [Record; 2],
     pub k: usize,
     pub epoch: u32,
+    pub table_generation: u32,
+    pub next_table_generation: u32,
     pub reserved: bool,
     pub budget: u64,
     first_publication: u64,
@@ -42,7 +44,8 @@ impl State {
     pub fn new<B: SegmentedBackend>() -> Self {
         // These growth-only histories always have H = K, with L = 1.
         let first_publication = (4 * size_of::<B::Cell>() + size_of::<u32>()) as u64;
-        let fixed = size_of::<Db<B>>() + 2 * (size_of::<Vec<B::Cell>>() + size_of::<Vec<u32>>());
+        let fixed = size_of::<Db<B>>()
+            + 2 * (size_of::<Vec<B::Cell>>() + 2 * size_of::<usize>() + size_of::<Vec<u32>>());
         Self {
             used: Vec::new(),
             free: vec![0],
@@ -50,6 +53,8 @@ impl State {
             data: [record(0); 2],
             k: 1,
             epoch: 0,
+            table_generation: 0,
+            next_table_generation: 1,
             reserved: false,
             budget: fixed as u64 + 2 * first_publication,
             first_publication,
@@ -114,6 +119,8 @@ impl State {
         self.reserved = true;
     }
     pub fn publish(&mut self) {
+        self.table_generation = self.next_table_generation;
+        self.next_table_generation += 1;
         assert!(self.reserved);
         self.free.push(self.k);
         self.k += 1;
@@ -121,11 +128,12 @@ impl State {
     }
 
     pub fn image(&self) -> Image {
-        let mut cells = [0; 21];
+        let mut cells = [0; 22];
         cells[3] = self.free.len() as u32;
         cells[4] = self.k as u32;
         cells[5] = if self.reserved { self.k as u32 + 1 } else { 0 };
         cells[6] = self.epoch;
+        cells[13] = self.table_generation;
         for (i, n) in [
             (
                 7,
@@ -139,7 +147,7 @@ impl State {
         }
         for (live, stack, root) in [(false, &self.free, 2), (true, &self.used, 0)] {
             for &id in stack {
-                let i = 13 + 4 * id;
+                let i = 14 + 4 * id;
                 let g = self.generation[id];
                 cells[i] = 2 * g + u32::from(live);
                 cells[i + 1] = self.data[id].left;
@@ -168,7 +176,7 @@ pub fn covers(cells: &Image) -> bool {
                 return false;
             }
             seen |= 1 << number;
-            let i = 13 + 4 * (number - 1) as usize;
+            let i = 14 + 4 * (number - 1) as usize;
             if live {
                 if reference < 4 || cells[i] != (reference >> 2) * 2 + 1 {
                     return false;

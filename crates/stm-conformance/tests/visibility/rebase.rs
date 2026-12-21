@@ -130,7 +130,7 @@ renamed::stm_module! {
         }
     }
 }
-fn exercise(mut db: PoolStore<Norec,13,2,1,1>, shortage: SegmentedError) {
+fn exercise(mut db: PoolStore<Norec,14,2,1,1>, shortage: SegmentedError) {
     let policy = Policy::max_attempts(1).unwrap();
     let mut manager = Manager::<Norec>::new(policy).unwrap();
     BODY
@@ -196,7 +196,7 @@ fn main() {}
         ),
         (
             "unsupported",
-            "let mut global = PoolStore::<GlobalLock,13,2,1,1>::try_new([0;13],1,4096).unwrap(); global.rebase().unwrap();",
+            "let mut global = PoolStore::<GlobalLock,14,2,1,1>::try_new([0;14],1,4096).unwrap(); global.rebase().unwrap();",
             "E0599",
             "`rebase`",
         ),
