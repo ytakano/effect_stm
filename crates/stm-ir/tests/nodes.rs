@@ -1189,3 +1189,91 @@ fn g01_fixed_elements_cannot_be_projected_or_reinterpreted_as_words() {
         }
     }
 }
+
+#[test]
+fn narrow_node_fields_validate_before_restore_and_use_one_word_each() {
+    use stm_ir::NodeStep::*;
+    let ty = Type::Struct(0);
+    let values = Values {
+        definitions: Definitions::from(vec![StructDef {
+            name: "Sample".into(),
+            fields: vec![
+                ("temp".into(), Type::I16),
+                ("active".into(), Type::Bool),
+                ("charge".into(), Type::U8),
+            ],
+        }]),
+        ..Values::default()
+    };
+    let [a, b, c]: [_; 3] = values
+        .node_fields(ty)
+        .unwrap()
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let p = Program {
+        arguments: vec![A],
+        instructions: vec![NODE, WHOLE, READ, DONE],
+    }
+    .verify_values(POLICY, Type::U32, values.clone())
+    .unwrap();
+    assert_eq!(
+        p.node_operation(2).unwrap().steps,
+        [
+            ReadValue(0),
+            ReadValue(1),
+            ReadValue(2),
+            CheckSmall(a),
+            CheckBool(1),
+            CheckSmall(c),
+            Restore(a),
+            Restore(b),
+            Restore(c)
+        ]
+    );
+    assert_eq!(p.effects().read_bound(), 3);
+    assert_eq!(p.registers().len(), 8);
+    let p = Program {
+        arguments: vec![A, Typed(ty)],
+        instructions: vec![
+            NODE,
+            WHOLE,
+            WriteNode {
+                slot: 1,
+                value: Record(0),
+            },
+            DONE,
+        ],
+    }
+    .verify_values(
+        POLICY,
+        Type::U32,
+        Values {
+            records: vec![Group {
+                pc: 2,
+                id: 0,
+                fields: vec![
+                    (0, Component(1, 0)),
+                    (1, Component(1, 1)),
+                    (2, Component(1, 2)),
+                ]
+                .into(),
+            }],
+            ..values
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        p.node_operation(2).unwrap().steps,
+        [
+            Encode(a),
+            Encode(b),
+            Encode(c),
+            WriteValue(0),
+            WriteValue(1),
+            WriteValue(2)
+        ]
+    );
+    assert_eq!(p.effects().write_bound(), 3);
+    assert_eq!(p.registers().len(), 5);
+}

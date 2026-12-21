@@ -66,13 +66,17 @@ impl Fingerprint {
                 });
                 self.number(index);
             }
-            Type::Bool | Type::I32 | Type::U64 | Type::I64 => {
+            t if t.is_scalar() => {
                 self.typed = true;
                 self.byte(match ty {
                     Type::Bool => 1,
                     Type::I32 => 4,
                     Type::U64 => 5,
                     Type::I64 => 6,
+                    Type::U8 => 9,
+                    Type::I8 => 10,
+                    Type::U16 => 11,
+                    Type::I16 => 12,
                     _ => unreachable!(),
                 });
             }
@@ -113,6 +117,10 @@ impl Fingerprint {
             Value::I32(n) => self.integer(7, n.to_le_bytes()),
             Value::U64(n) => self.integer(8, n.to_le_bytes()),
             Value::I64(n) => self.integer(9, n.to_le_bytes()),
+            Value::U8(n) => self.integer(10, n.to_le_bytes()),
+            Value::I8(n) => self.integer(11, n.to_le_bytes()),
+            Value::U16(n) => self.integer(12, n.to_le_bytes()),
+            Value::I16(n) => self.integer(13, n.to_le_bytes()),
             Value::Scalar(i) => {
                 self.byte(1);
                 self.byte(i as u8);
@@ -213,8 +221,9 @@ impl Fingerprint {
                 self.number(word);
                 return;
             }
-            Restore(field) | Encode(field) | EncodeHigh(field) => {
+            CheckSmall(field) | Restore(field) | Encode(field) | EncodeHigh(field) => {
                 self.byte(match step {
+                    CheckSmall(_) => 44,
                     Restore(_) => 32,
                     Encode(_) => 33,
                     EncodeHigh(_) => 34,

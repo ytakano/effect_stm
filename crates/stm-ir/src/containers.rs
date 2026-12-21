@@ -21,11 +21,7 @@ const WORD: Ty = Ty::Value(Type::U32);
 const BOOL: Ty = Ty::Value(Type::Bool);
 
 pub fn scalar_words(t: Type) -> u32 {
-    if matches!(t, Type::I64 | Type::U64) {
-        2
-    } else {
-        1
-    }
+    t.scalar_words()
 }
 
 impl Ty {

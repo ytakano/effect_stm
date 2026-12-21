@@ -101,6 +101,10 @@ impl Argument {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
+    U8,
+    I8,
+    U16,
+    I16,
     U32,
     I32,
     U64,
@@ -124,7 +128,34 @@ pub enum Type {
 
 impl Type {
     pub fn is_integer(self) -> bool {
-        matches!(self, Self::U32 | Self::I32 | Self::U64 | Self::I64)
+        self.integer_bits().is_some()
+    }
+
+    pub fn integer_bits(self) -> Option<u32> {
+        match self {
+            Self::U8 | Self::I8 => Some(8),
+            Self::U16 | Self::I16 => Some(16),
+            Self::U32 | Self::I32 => Some(32),
+            Self::U64 | Self::I64 => Some(64),
+            _ => None,
+        }
+    }
+
+    pub fn is_small_integer(self) -> bool {
+        matches!(self.integer_bits(), Some(8 | 16))
+    }
+
+    pub fn is_signed(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
+    }
+
+    /// Words for one scalar or reference. Aggregate layouts use their definitions.
+    pub fn scalar_words(self) -> u32 {
+        if self.integer_bits() == Some(64) {
+            2
+        } else {
+            1
+        }
     }
 
     pub fn is_scalar(self) -> bool {
@@ -141,6 +172,10 @@ pub enum Location {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
     Constant(u32),
     I32(i32),
     U64(u64),
@@ -153,6 +188,23 @@ pub enum Value {
     Record(usize),
     Scalar(usize),
     Register(usize),
+}
+
+impl Value {
+    pub fn literal_type(self) -> Option<Type> {
+        Some(match self {
+            Value::U8(_) => Type::U8,
+            Value::I8(_) => Type::I8,
+            Value::U16(_) => Type::U16,
+            Value::I16(_) => Type::I16,
+            Value::Constant(_) => Type::U32,
+            Value::I32(_) => Type::I32,
+            Value::U64(_) => Type::U64,
+            Value::I64(_) => Type::I64,
+            Value::Bool(_) => Type::Bool,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -688,11 +740,6 @@ impl Program {
                         .map(|f| f.1)
                         .ok_or_else(|| at(Error::InvalidArgument))
                 }
-                Value::Constant(_) => Ok(Type::U32),
-                Value::I32(_) => Ok(Type::I32),
-                Value::U64(_) => Ok(Type::U64),
-                Value::I64(_) => Ok(Type::I64),
-                Value::Bool(_) => Ok(Type::Bool),
                 Value::Scalar(i) => self
                     .arguments
                     .get(i)
@@ -709,6 +756,9 @@ impl Program {
                     }
                     Ok(result)
                 }
+                literal => literal
+                    .literal_type()
+                    .ok_or_else(|| at(Error::InvalidArgument)),
             };
             let ty = |value| {
                 let Value::Record(i) = value else {
@@ -1047,7 +1097,7 @@ impl Program {
                             Type::Bool
                         }
                         Expression::CheckedNeg(v) => match ty(v)? {
-                            t @ (Type::I32 | Type::I64) => t,
+                            t if t.is_signed() => t,
                             _ => return Err(at(Error::TypeMismatch)),
                         },
                         Expression::CheckedCast(target, v) => {

@@ -162,25 +162,10 @@ fn constant(input: ParseStream, expected: Ty, defs: &Definitions) -> Result<Toke
         Ty::Value(t) if t.is_integer() => {
             let negative = input.parse::<Option<Token![-]>>()?.is_some();
             let token: Literal = input.parse()?;
-            let mut text = token.to_string();
-            if !["u32", "i32", "u64", "i64"]
-                .iter()
-                .any(|s| text.ends_with(s))
-            {
-                text.push_str(match t {
-                    Type::U64 => "u64",
-                    Type::I32 => "i32",
-                    Type::I64 => "i64",
-                    _ => "u32",
-                });
-            }
-            match (integer_literal(&text, negative), t) {
-                (Some(Value::Constant(n)), Type::U32) => Ok(quote!(#n)),
-                (Some(Value::I32(n)), Type::I32) => Ok(quote!(#n)),
-                (Some(Value::U64(n)), Type::U64) => Ok(quote!(#n)),
-                (Some(Value::I64(n)), Type::I64) => Ok(quote!(#n)),
-                _ => Err(mismatch()),
-            }
+            let value = crate::integer_with_default(&token.to_string(), negative, t)
+                .filter(|v| v.literal_type() == Some(t))
+                .ok_or_else(mismatch)?;
+            Ok(crate::generate::literal(value))
         }
         _ => Err(mismatch()),
     }

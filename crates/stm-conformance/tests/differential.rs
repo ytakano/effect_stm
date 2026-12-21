@@ -29,6 +29,8 @@ mod extensions;
 mod model;
 #[path = "differential/segmented.rs"]
 mod segmented;
+#[path = "differential/small.rs"]
+mod small;
 #[path = "differential/typed_layout.rs"]
 mod typed_layout;
 include!("differential/fixtures.rs");

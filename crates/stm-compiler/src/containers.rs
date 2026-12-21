@@ -662,7 +662,7 @@ impl<'a> Builder<'a> {
         }
         loop {
             use Binary::*;
-            let Some((op, prec)) = control::operator(input, min, self.helpers.is_some())? else {
+            let Some((op, prec)) = control::operator(input, min)? else {
                 break;
             };
             let rhs = self.value_expr(input, prec + 1, depth + 1)?;
@@ -697,47 +697,40 @@ impl<'a> Builder<'a> {
         if input.peek(Token![!]) {
             input.parse::<Token![!]>()?;
             let r = self.value_expr(input, 8, depth)?;
-            if self.helpers.is_none() || !matches!(self.types[r], Ty::Value(t) if t.is_integer()) {
+            if !matches!(self.types[r], Ty::Value(t) if t.is_integer()) {
                 self.expect(r, BOOL, span)?;
             }
             return self.push(Step::Not(r), self.types[r], span);
-        }
-        if self.helpers.is_some() && input.peek(Token![-]) && !input.peek2(syn::LitInt) {
-            input.parse::<Token![-]>()?;
-            let r = self.value_expr(input, 8, depth)?;
-            if !matches!(self.types[r], Ty::Value(Type::I32 | Type::I64)) {
-                return Err(Error::new(span, "negation requires a signed integer"));
-            }
-            return self.push(Step::Neg(r), self.types[r], span);
         }
         if input.peek(syn::LitBool) {
             let v: syn::LitBool = input.parse()?;
             return self.push(Step::Literal(Value::Bool(v.value)), BOOL, span);
         }
-        if input.fork().parse::<Literal>().is_ok() || input.peek(Token![-]) {
-            let neg = input.parse::<Option<Token![-]>>()?.is_some();
+        let neg = input.parse::<Option<Token![-]>>()?.is_some();
+        if input.cursor().literal().is_some() {
             let token: Literal = input.parse()?;
             let v = integer_literal(&token.to_string(), neg)
                 .ok_or_else(|| Error::new(span, "invalid integer literal"))?;
-            let t = match v {
-                Value::Constant(_) => Type::U32,
-                Value::U64(_) => Type::U64,
-                Value::I32(_) => Type::I32,
-                Value::I64(_) => Type::I64,
-                _ => unreachable!(),
-            };
+            let t = v.literal_type().expect("integer literal");
             return self.push(Step::Literal(v), Ty::Value(t), span);
         }
+        if neg {
+            let r = self.value_expr(input, 8, depth)?;
+            if !matches!(self.types[r], Ty::Value(t) if t.is_signed()) {
+                return Err(Error::new(span, "negation requires a signed integer"));
+            }
+            return self.push(Step::Neg(r), self.types[r], span);
+        }
         let id = name(input)?;
+        if id == "cast" && input.peek(Token![::]) {
+            return self.cast(input, depth);
+        }
         if let Some(&r) = self.locals.get(&id) {
             return Ok(r);
         }
         if let Some(helpers) = self.helpers {
             if id == "read" || id == "write" {
                 return self.access(id, input, depth);
-            }
-            if id == "cast" {
-                return self.cast(input, depth);
             }
             if let Some(f) = helpers.get(&id) {
                 return self.inline(id, f, input, depth);

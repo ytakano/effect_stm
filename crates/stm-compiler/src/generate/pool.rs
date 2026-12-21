@@ -155,7 +155,7 @@ pub(super) fn emit(
             code.extend(charge.clone());
         }
         code.extend(match step {
-            ReadValue(_) | WriteValue(_) | CheckBool(_) | Restore(_) | Encode(_)
+            ReadValue(_) | WriteValue(_) | CheckBool(_) | CheckSmall(_) | Restore(_) | Encode(_)
             | EncodeHigh(_) | CheckRef(..) => access(step),
             ListRead(i) => {
                 let slot = list(ring(i));

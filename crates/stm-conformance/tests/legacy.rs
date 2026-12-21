@@ -253,3 +253,93 @@ fn workload_signatures_hashes_and_resource_bounds() {
     }
     assert_eq!(actual, include_str!("v2.txt"));
 }
+
+// Capture SH7 before adding more value types (d2b2a61). Include both compact
+// and padded benchmark layouts, plus the shared container transactions.
+#[test]
+fn shared_program_hashes_and_budgets() {
+    use stm_workloads::{bank, bits, dictionary, dispatch, loops, measured, nodes, ring};
+    macro_rules! check {
+        ($path:path, $hash:expr, $k:expr, $r:expr, $w:expr, $temp:expr) => {{
+            use $path as t;
+            assert_eq!(
+                (
+                    t::PROGRAM_HASH,
+                    t::K,
+                    t::READ_BOUND,
+                    t::WRITE_BOUND,
+                    t::TEMP_WORDS
+                ),
+                ($hash, $k, $r, $w, $temp),
+                "{}",
+                stringify!($path)
+            );
+        }};
+    }
+    check!(bank::read_one, 0x5d887a0dcbb4f224, 4, 1, 0, 4);
+    check!(bank::read8, 0x77af238ba19dfa2e, 32, 8, 0, 32);
+    check!(bank::increment, 0x92a5a92e8932a78c, 9, 1, 1, 7);
+    check!(bank::transfer, 0xca448b127670ccc4, 19, 2, 2, 16);
+    check!(bits::test_and_set, 0x871ce607834e42be, 12, 1, 1, 11);
+    check!(bits::bit_flip, 0xe9451923ab8fded6, 12, 1, 1, 11);
+    check!(loops::sum8, 0x075ff9a411ae652b, 50, 8, 0, 43);
+    check!(loops::find8, 0x6361780b71aecab4, 60, 8, 0, 45);
+    check!(loops::fill8, 0x748debf36e94eea3, 50, 0, 8, 36);
+    check!(ring::enqueue, 0x7f206a73732ac1e0, 24, 2, 2, 18);
+    check!(measured::ring::enqueue, 0x025c1439f9234247, 24, 2, 2, 18);
+    check!(ring::dequeue, 0x9be744ac3fe0f07c, 24, 3, 1, 18);
+    check!(measured::ring::dequeue, 0xbd85a0baa6de9e7d, 24, 3, 1, 18);
+    check!(nodes::contains8, 0x3473429c01a4bcf9, 119, 17, 0, 103);
+    check!(
+        measured::nodes::contains8,
+        0xca9312329961af84,
+        119,
+        17,
+        0,
+        103
+    );
+    check!(nodes::pop_front, 0x13a0ef5592ac14bd, 20, 3, 2, 12);
+    check!(measured::nodes::pop_front, 0x536143524ec237b0, 20, 3, 2, 12);
+    check!(nodes::swap_front, 0x2cec6bf730c34e28, 30, 3, 3, 18);
+    check!(
+        measured::nodes::swap_front,
+        0x051f72126bc925e9,
+        30,
+        3,
+        3,
+        18
+    );
+    check!(dispatch::enqueue, 0xe4de5f8d42cd23be, 15, 6, 3, 134);
+    check!(dispatch::move_job, 0xb991c452e1b18409, 25, 9, 6, 133);
+    check!(dispatch::receive, 0x107cdb60122c92c9, 11, 3, 3, 133);
+    check!(dispatch::first, 0x72f9d523b14efe60, 8, 3, 0, 133);
+    check!(dispatch::register, 0x92c827f94523312d, 1447, 675, 680, 272);
+    check!(dispatch::completed, 0xfe849db665fbcbe9, 3, 1, 0, 2);
+    check!(dispatch::put, 0xa039bd751d07e4f9, 1429, 671, 676, 267);
+    check!(dispatch::lookup, 0x2dc32e25eda2a111, 229, 179, 0, 266);
+    check!(dispatch::erase, 0x26d83dca9f879ce7, 1429, 671, 676, 266);
+    check!(dispatch::scan, 0xd4ddd98f4a2c2baf, 1253, 915, 0, 267);
+    check!(dispatch::nth, 0x883df37a5ef7075e, 1253, 915, 0, 266);
+    check!(dispatch::select, 0xd7b730740f35a1a7, 1253, 915, 0, 268);
+    check!(dispatch::add_key, 0x042b49a307115ff6, 1429, 671, 676, 266);
+    check!(dispatch::del_key, 0x9075fe383a0b6f23, 1433, 674, 676, 266);
+    check!(dispatch::front, 0x7f1ba750810acc90, 15, 6, 3, 134);
+    check!(dispatch::back, 0x0a1a0778a7b96446, 15, 6, 3, 134);
+    check!(dispatch::shift, 0xd2887ebd5850bc40, 11, 3, 3, 133);
+    check!(dispatch::pop, 0x0daad67e23090264, 11, 3, 3, 133);
+    check!(dispatch::roll, 0xb58a9ddc91de5dc4, 27, 9, 6, 136);
+    check!(dispatch::append, 0x8f33dfd35537757e, 114, 44, 35, 138);
+    check!(dispatch::found, 0x3bc011b2f723812c, 267, 201, 0, 138);
+    check!(dispatch::move_node, 0x0815183c8d67c2e0, 247, 171, 9, 130);
+    check!(dispatch::finish, 0xab7fb2bb5e6ff405, 110, 41, 35, 137);
+    check!(dispatch::left, 0xee229daa6ee7da8a, 15, 6, 3, 134);
+    check!(dispatch::right, 0xc95836a6ea6c4d59, 11, 3, 3, 133);
+    check!(dictionary::save, 0xb73fdb40ac75d289, 3546, 1140, 1140, 505);
+    check!(dictionary::first, 0x660fb0a549073c83, 1712, 1140, 0, 501);
+    check!(dictionary::find, 0xc5e59873a6810441, 431, 389, 0, 504);
+    check!(dictionary::before, 0xf84361ff00c89535, 2, 0, 0, 9);
+    check!(dictionary::mark, 0x43d05a4d462c9af7, 2394, 1114, 1140, 382);
+    check!(dictionary::status, 0x233b7bd351c24759, 311, 269, 0, 381);
+    check!(dictionary::copy, 0x8e4c2a51de5e8f74, 3563, 1140, 1140, 506);
+    check!(dictionary::take, 0xf5b8837d3f9a8ca7, 17, 6, 6, 148);
+}

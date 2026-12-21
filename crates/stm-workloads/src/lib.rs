@@ -10,3 +10,6 @@ pub mod bench_containers;
 
 #[cfg(feature = "explicit-layout")]
 pub mod explicit;
+#[path = "telemetry.rs"]
+mod sensor_transactions;
+pub use sensor_transactions::telemetry;

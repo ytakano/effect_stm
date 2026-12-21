@@ -14,6 +14,10 @@ pub(super) fn inject(module: &stm_compiler::Module, source: TokenStream) -> Toke
         }
         let name = &tx.name;
         let value_type = |ty| match ty {
+            Type::U8 => quote!(u8),
+            Type::I8 => quote!(i8),
+            Type::U16 => quote!(u16),
+            Type::I16 => quote!(i16),
             Type::U32 => quote!(u32),
             Type::I32 => quote!(i32),
             Type::U64 => quote!(u64),

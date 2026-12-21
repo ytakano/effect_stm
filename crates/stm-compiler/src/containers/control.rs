@@ -55,7 +55,7 @@ impl Flow {
     }
 }
 
-pub(super) fn operator(input: ParseStream, min: u8, shared: bool) -> Result<Option<(Binary, u8)>> {
+pub(super) fn operator(input: ParseStream, min: u8) -> Result<Option<(Binary, u8)>> {
     use Binary::*;
     macro_rules! op {
         ($token:tt,$name:ident,$prec:literal) => {
@@ -68,13 +68,11 @@ pub(super) fn operator(input: ParseStream, min: u8, shared: bool) -> Result<Opti
             }
         };
     }
-    if shared {
-        op!(<<, Shl,5);
-        op!(>>, Shr,5);
-        op!(&,BitAnd,4);
-        op!(^,BitXor,3);
-        op!(|,BitOr,2);
-    }
+    op!(<<, Shl,5);
+    op!(>>, Shr,5);
+    op!(&,BitAnd,4);
+    op!(^,BitXor,3);
+    op!(|,BitOr,2);
     op!(==,Eq,1);
     op!(!=,Ne,1);
     op!(<=,Le,1);

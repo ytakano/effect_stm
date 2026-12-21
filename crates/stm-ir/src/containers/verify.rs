@@ -64,6 +64,10 @@ impl ConstantValue {
 fn fold_integer(step: &Step, types: &[Ty], get: impl Fn(usize) -> Option<i128>) -> Option<i128> {
     use Binary::*;
     let (lhs, ty) = match *step {
+        Step::Literal(Value::U8(n)) => return Some(n.into()),
+        Step::Literal(Value::I8(n)) => return Some(n.into()),
+        Step::Literal(Value::U16(n)) => return Some(n.into()),
+        Step::Literal(Value::I16(n)) => return Some(n.into()),
         Step::Literal(Value::Constant(n)) => return Some(n.into()),
         Step::Literal(Value::U64(n)) => return Some(n.into()),
         Step::Literal(Value::I32(n)) => return Some(n.into()),
@@ -103,6 +107,10 @@ fn fold_integer(step: &Step, types: &[Ty], get: impl Fn(usize) -> Option<i128>) 
         }};
     }
     match ty {
+        Ty::Value(Type::U8) => evaluate!(u8),
+        Ty::Value(Type::I8) => evaluate!(i8),
+        Ty::Value(Type::U16) => evaluate!(u16),
+        Ty::Value(Type::I16) => evaluate!(i16),
         Ty::Value(Type::U32) => evaluate!(u32),
         Ty::Value(Type::U64) => evaluate!(u64),
         Ty::Value(Type::I32) => evaluate!(i32),
@@ -428,14 +436,7 @@ impl Verifier<'_> {
     fn expression(&self, step: &Step) -> Option<Ty> {
         let defs = &self.store.definitions;
         match *step {
-            Step::Literal(value) => Some(Ty::Value(match value {
-                Value::Constant(_) => Type::U32,
-                Value::I32(_) => Type::I32,
-                Value::U64(_) => Type::U64,
-                Value::I64(_) => Type::I64,
-                Value::Bool(_) => Type::Bool,
-                _ => return None,
-            })),
+            Step::Literal(value) => value.literal_type().map(Ty::Value),
             Step::Construct {
                 ty,
                 tag,
@@ -477,7 +478,7 @@ impl Verifier<'_> {
             }
             Step::Neg(i) => {
                 let ty = self.reg(i)?;
-                matches!(ty, Ty::Value(Type::I32 | Type::I64)).then_some(ty)
+                matches!(ty, Ty::Value(t) if t.is_signed()).then_some(ty)
             }
             Step::Cast(i, ty) => (integer(self.reg(i)?) && integer(ty)).then_some(ty),
             Step::Check(i) | Step::Guard(i, _) => {

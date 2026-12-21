@@ -18,6 +18,31 @@ impl Codec for () {
         Ok(())
     }
 }
+// Preserve the narrow two's-complement bit pattern without sign extension.
+macro_rules! small_integer {
+    ($t:ty, $bits:ty) => {
+        impl Codec for $t {
+            const WORDS: usize = 1;
+            fn encode(self, out: &mut [u32]) {
+                if let [word] = out {
+                    *word = u32::from(self as $bits);
+                }
+            }
+            fn decode(input: &[u32]) -> Result<Self> {
+                let &[word] = input else {
+                    return Err(Failure::Invalid);
+                };
+                let bits = <$bits>::try_from(word).map_err(|_| Failure::Invalid)?;
+                Ok(bits as Self)
+            }
+        }
+    };
+}
+small_integer!(u8, u8);
+small_integer!(i8, u8);
+small_integer!(u16, u16);
+small_integer!(i16, u16);
+
 macro_rules! integer {
     ($t:ty,$words:literal) => {
         impl Codec for $t {
@@ -167,5 +192,42 @@ impl<'a, const N: usize> Symbols<'a, N> {
     #[doc(hidden)]
     pub fn key(&self) -> u64 {
         u64::from(self.id) << 32 | N as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_integers_use_one_canonical_word() {
+        macro_rules! check {
+            ($t:ty) => {{
+                assert_eq!(<$t>::WORDS, 1);
+                <$t>::MAX.encode(&mut []);
+                let mut oversized = [1, 2];
+                <$t>::MAX.encode(&mut oversized);
+                assert_eq!(oversized, [1, 2]);
+                let limit = 1u32 << <$t>::BITS;
+                for word in 0..limit {
+                    let value = word as $t;
+                    let mut encoded = [u32::MAX];
+                    value.encode(&mut encoded);
+                    assert_eq!(encoded, [word]);
+                    assert_eq!(<$t>::decode(&[word]), Ok(value));
+                    assert_eq!(<$t>::decode(&[word | limit]), Err(Failure::Invalid));
+                }
+                for bit in <$t>::BITS..32 {
+                    assert_eq!(<$t>::decode(&[1 << bit]), Err(Failure::Invalid));
+                }
+                for input in [&[][..], &[0, 0], &[u32::MAX]] {
+                    assert_eq!(<$t>::decode(input), Err(Failure::Invalid));
+                }
+            }};
+        }
+        check!(u8);
+        check!(i8);
+        check!(u16);
+        check!(i16);
     }
 }

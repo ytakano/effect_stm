@@ -3,7 +3,7 @@ mod storage;
 use super::{Binary, Kind, Method, Module, Operation, Step, Store, Transaction, Ty};
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote};
-use stm_ir::{Definitions, Type, TypeDef, Value, containers::scalar_words};
+use stm_ir::{Definitions, Type, TypeDef, containers::scalar_words};
 
 fn ident(name: &str) -> Ident {
     Ident::new(name, Span::call_site())
@@ -11,11 +11,10 @@ fn ident(name: &str) -> Ident {
 
 fn ty(t: Ty, defs: &Definitions) -> TokenStream {
     match t {
-        Ty::Value(Type::U32) => quote!(__p::u32),
-        Ty::Value(Type::I32) => quote!(__p::i32),
-        Ty::Value(Type::U64) => quote!(__p::u64),
-        Ty::Value(Type::I64) => quote!(__p::i64),
-        Ty::Value(Type::Bool) => quote!(__p::bool),
+        Ty::Value(t) if t.is_scalar() => {
+            let name = crate::generate::scalar_ident(t);
+            quote!(__p::#name)
+        }
         Ty::SymbolId => quote!(__c::SymbolId),
         Ty::FixedStr(n) => {
             let n = n as usize;
@@ -385,14 +384,7 @@ fn step(
             let a = arg(i);
             return quote!(let #dst=self.#a;);
         }
-        Step::Literal(v) => match v {
-            Value::Constant(n) => quote!(#n),
-            Value::U64(n) => quote!(#n),
-            Value::I32(n) => quote!(#n),
-            Value::I64(n) => quote!(#n),
-            Value::Bool(n) => quote!(#n),
-            _ => unreachable!(),
-        },
+        Step::Literal(v) => crate::generate::literal(v),
         Step::Call(op, ref operands) => call(store, op, operands),
         Step::Index { field, index } => {
             let Kind::Value(_, Some(n)) = store.fields()[field].kind else {

@@ -1296,3 +1296,39 @@ fn enum_nodes_span_one_tag_through_fifteen_wide_payload_fields() {
     assert_eq!(p.registers().len(), 2 + 16 + 31);
     assert_eq!(p.longest_path(), 2 + 31 + 1 + 1);
 }
+
+#[test]
+fn small_fields_check_all_words_before_restoring_and_charge_per_conversion() {
+    let t = program(
+        "pub struct Data { a:u8, b:i8, c:u16, d:i16 }
+         pub transaction replace(a:Arena<2,Data>, x:Data)->Data {
+             let p=node(a,0); let old=read(a[p]); write(a[p],x); old
+         }",
+    )
+    .unwrap();
+    let fields = [Type::U8, Type::I8, Type::U16, Type::I16]
+        .into_iter()
+        .enumerate()
+        .map(|(i, ty)| stm_ir::NodeField {
+            index: i,
+            register: i,
+            word: i,
+            words: 1,
+            ty,
+        })
+        .collect::<Vec<_>>();
+    let mut read = (0..4).map(ReadValue).collect::<Vec<_>>();
+    read.extend(fields.iter().copied().map(CheckSmall));
+    read.extend(fields.iter().copied().map(Restore));
+    let mut write = fields.into_iter().map(Encode).collect::<Vec<_>>();
+    write.extend((0..4).map(WriteValue));
+    assert_eq!(t.node_operation(2).unwrap().steps, read);
+    assert_eq!(t.node_operation(4).unwrap().steps, write);
+    assert_eq!(t.values().node_cells(0), Some(4));
+    assert_eq!(
+        (t.effects().read_bound(), t.effects().write_bound()),
+        (4, 4)
+    );
+    assert_eq!(t.longest_path(), 4 + 12 + 8);
+    assert_eq!(t.registers().len(), t.outer_registers().len() + 8);
+}

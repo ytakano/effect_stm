@@ -4,7 +4,7 @@
 [利用ガイド](../docs/shared.md)に標準 API と移行例、[検証記録](../docs/shared_validation.md)に
 受入条件ごとの確認内容、資源差と未検証範囲をまとめた。低レベルの指定には
 [型付き Layout](../docs/typed_layout.md)と[コンテナ](transactional_containers.md)を参照する。
-次は[小幅整数の S1](dsl_small_integers.md) に着手する。以降の順序とブランチは[実装計画 第9.2節](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)に従う。
+続いて[小幅整数](dsl_small_integers.md)を実装した。以降の順序とブランチは[実装計画 第9.2節](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)に従う。
 
 ## 1. 利用者が宣言する共有状態
 
