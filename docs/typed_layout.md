@@ -39,6 +39,83 @@ fn main() -> Result<(), stm::Error> {
 取得範囲を超えると `OutOfBounds`、別のストアのハンドルを束縛すると `ForeignStore` で、どちらも取引は始まらない。
 DSL 内で動的な添字が範囲を超えるとその試行が中止される。
 
+## 長い取引と命令予算
+
+通常のハンドルを取る取引では、同じ試行の中で最大32,768回の反復ができる。
+次の `add` は4セルを順に更新し、更新後の値を合計する。`add_until` は指定した添字への
+書込直後にループを抜ける。どちらも1要求の更新をまとめてコミットする。
+`stm` の `macros` と `explicit-layout`、`stm-backends` の `tl2-bounded` を使う。
+
+```rust
+use stm::{Error, Policy};
+use stm_backends::Tl2;
+
+stm::stm_module! {
+    pub mod counters {
+        fn increment(v: u32) -> u32 { v + 1 }
+
+        pub transaction add(a: Array<4, u32>, n: u32) -> u32 {
+            let mut total = 0;
+            for i in 0..bounded(n, 64) {
+                let j = i % 4;
+                write(a[j], increment(read(a[j])));
+                total = total + read(a[j]);
+            }
+            total
+        }
+
+        pub transaction add_until(a: Array<4, u32>, stop: u32) -> u32 {
+            let mut completed = 0;
+            for i in 0..4 {
+                write(a[i], increment(read(a[i])));
+                if i == stop { break; }
+                completed = completed + 1;
+            }
+            completed
+        }
+    }
+}
+
+fn main() -> Result<(), Error> {
+    use counters::{Context, Layout, Stm, add, add_until};
+    let db = Stm::<Tl2>::with_layout(Layout::fixed([0u32; 4]))?;
+    let mut cx = Context::<Tl2, 4, 4>::new();
+    let bind = || add::bind(&db, db.values().slice(0)?, 64);
+    let policy = Policy::max_attempts(2)?;
+    assert_eq!((add::K, add::READ_BOUND, add::WRITE_BOUND), (579, 4, 4));
+    assert_eq!(bind()?.run(&mut cx, policy).result, Err(Error::Budget));
+    let report = bind()?.run(&mut cx, policy.with_instruction_budget(add::K));
+    assert_eq!(report.result?, 544);
+    let call = add_until::bind(&db, db.values().slice(0)?, 1)?;
+    assert_eq!(call.run(&mut cx, policy).result?, 1);
+    assert_eq!(db.into_values(), [17, 17, 16, 16]);
+    Ok(())
+}
+```
+
+`add` の1回の反復は剰余1、場所解決3、読取2、加算2、書込1で9命令になる。
+初期化・回数検査・返却の3命令を加えると `K = 3 + 9 × 64 = 579`。
+既定予算256では途中で中止され、仮書込がすべて破棄される。次の要求では同じ作業領域を使える。
+予算が `K` 未満でも、実際に通る経路が収まれば成功する。
+
+`add_until` では `i == 1` のとき、2個目のセルを書いた直後に `break` する。
+2個の更新が確定し、末尾まで実行した回数 `completed` は1になる。
+
+- 固定回数は `for i in 0..32768` のように書く。1〜32回の既存の取引は従来の展開を優先する。
+  33回以上、または短い反復の展開で静的な命令・レジスタ上限に収まらない場合は、
+  条件を満たす本体を1組だけ生成する。`pub shared` と `pub store` の規則は従来どおり。
+- `bounded(n, MAX)` の `n` は初期化済みの `u32` の名前か定数、`MAX` は1〜32,768のリテラル。
+  入るたびに回数を検査する。0回なら初期値を返し、上限を超えると `OutOfBounds` で試行を中止する。
+- 直前の `let mut` で初期化した `u32` を1個だけ引き継ぎ、本体末尾で1回代入する。
+  `if 条件 { break; }` は最も内側のループを抜ける。その回の代入は行わず、それまでの仮書込は残る。
+  入れ子は外側と内側の2段までで、各段に別の引継ぎ変数を置く。
+- 使えるのは整数演算、比較、局所束縛、`u32` の変数と配列の読み書き、
+  同じモジュールの検証済みの純粋な補助関数。補助関数は引数と結果が `u32` で、
+  ループや別の呼出しを含まない直線的な計算に限る。
+
+[入れ子と早期終了の実例](../crates/stm-workloads/src/long.rs)、
+[上限の計算法](../plan/long_transactions.md)、[検証結果](long_transactions_validation.md)を参照。
+
 ## 小幅整数の領域
 
 `Fixed` の要素、Arena・Pool の値フィールドでも[標準 API と同じ整数型](shared.md#816ビット整数)を使える。

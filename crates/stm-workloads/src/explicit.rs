@@ -90,3 +90,15 @@ pub use named_reference_transactions::named_references;
 #[path = "states.rs"]
 mod state_transactions;
 pub use state_transactions::states;
+
+mod batch_transactions {
+    use stm::stm_module as batch_module;
+    include!("batch.rs");
+}
+/// Sixteen reads and one update with a fixed amount of local computation.
+pub use batch_transactions::batch;
+
+#[path = "long.rs"]
+mod long_transactions;
+/// Checked iteration, shared accesses and nested loops.
+pub use long_transactions::long;

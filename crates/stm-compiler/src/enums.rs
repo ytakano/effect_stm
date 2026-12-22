@@ -88,7 +88,7 @@ pub(super) fn pattern(
 impl Builder<'_> {
     pub(super) fn allocate(&mut self, span: proc_macro2::Span, ty: Type) -> Result<()> {
         if self.types.len() + self.values.width(ty).unwrap() > MAX_REGISTERS {
-            return Err(self.limit_error(span, "registers", MAX_REGISTERS));
+            return Err(self.register_limit(span));
         }
         self.types.extend(self.values.components(ty).unwrap());
         Ok(())
@@ -161,7 +161,7 @@ impl Builder<'_> {
                 .as_mut()
                 .is_some_and(|limits| limits.finish_join(dst, ty, &self.values).is_err())
         {
-            return Err(self.limit_error(span, "registers", MAX_REGISTERS));
+            return Err(self.register_limit(span));
         }
         Ok(())
     }

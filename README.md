@@ -7,8 +7,10 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 [バックエンドの選び方と実装例](crates/stm-backends/README.md)と
 [追加4方式の仕様と制約](plan/rust_stm_implementation_plan.md#55-追加4方式)を参照してください。
 
-**次の作業は[長い取引のための反復とレジスタ再利用](plan/long_transactions.md)です。**
-まず L1 で反復の中間表現と検証を実装し、L2 で検証済みの補助関数を同じ試行内で繰り返し呼べるようにします。
+[明示レイアウトの上限付きループ](docs/typed_layout.md#長い取引と命令予算)では、1試行内で
+最大32,768回の計算、共有値の読み書き、早期終了、2段の入れ子を使えます。
+[L1〜L5 の検証結果](docs/long_transactions_validation.md)を踏まえ、次は
+[I19 の一括更新と Mutex との比較](plan/controlled_evaluation.md)を準備します。
 
 ## 共有状態を使う
 

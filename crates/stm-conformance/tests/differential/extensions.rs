@@ -770,3 +770,6 @@ mod reading_cases;
 
 #[path = "named_references.rs"]
 mod named_reference_cases;
+
+#[path = "long.rs"]
+mod long;

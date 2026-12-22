@@ -21,7 +21,8 @@ cells = 1024
 read_cap = 16
 write_cap = 16
 budget_mode = "static"
-instruction_budget = 256
+# Verified for the current batch prototypes. Recompute max_k before scheduling.
+instruction_budget = 98344
 
 # Start with disjoint data, then add only the specified multi-worker cases.
 [base]
@@ -39,7 +40,7 @@ ww_writes = [1, 16]
 # Take the union of the two sweeps with the base and overlap cases.
 [length]
 writes = 1
-iterations_at_16_cells = [0, 3, 8]
+iterations_at_16_cells = [0, 64, 512, 4096, 32768]
 cells_at_0_iterations = [4, 8, 16]
 anchors = [
   { workers = 1, overlap = "disjoint", shared_request_percent = 0 },
@@ -48,10 +49,9 @@ anchors = [
 ]
 optional_anchors_max = 1
 
-# After L2, replace length.iterations_at_16_cells and resolve a single
-# instruction budget for all STM runs in this suite before scheduling.
+# Use the same five lengths and one static budget across all STM runs.
 [long_compute]
-enabled = false
+enabled = true
 unique_cells = 16
 writes = 1
 iterations = [0, 64, 512, 4096, 32768]

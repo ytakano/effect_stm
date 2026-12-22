@@ -2,7 +2,9 @@
 //! FNV-1a-64 is only an identity check for accidental changes. It provides no
 //! authentication. v2 indices fit in one byte after verification (including PC 255).
 //! v3 adds little-endian u32 lengths and indices for new operands and types.
+//! v4 uses wide operand IDs and a first-use helper dictionary for loops.
 use crate::containers::{Step, Store, Ty};
+use crate::repeat::{Repeat, Step as LoopStep};
 use crate::{
     Argument, CompareOp, Expression, Instruction, Location, NodeStep, PoolPolicy, Type, TypeDef,
     Value, VerifiedProgram,
@@ -18,6 +20,9 @@ struct Fingerprint {
     v2: u64,
     v3: u64,
     typed: bool,
+    wide: bool,
+    helpers: Vec<usize>,
+    helper_ids: std::collections::BTreeMap<usize, usize>,
     ids: std::collections::HashMap<usize, usize>,
     definitions: Vec<usize>,
 }
@@ -210,13 +215,17 @@ impl Fingerprint {
             Value::I16(n) => self.integer(13, n.to_le_bytes()),
             Value::F32Bits(bits) => self.integer(14, bits.to_le_bytes()),
             Value::F64Bits(bits) => self.integer(15, bits.to_le_bytes()),
-            Value::Scalar(i) => {
-                self.byte(1);
-                self.byte(i as u8);
-            }
-            Value::Register(i) => {
-                self.byte(2);
-                self.byte(i as u8);
+            Value::Scalar(i) | Value::Register(i) => {
+                self.byte(if matches!(value, Value::Scalar(_)) {
+                    1
+                } else {
+                    2
+                });
+                if self.wide {
+                    self.number(i);
+                } else {
+                    self.byte(i as u8);
+                }
             }
         }
     }
@@ -341,15 +350,191 @@ impl Fingerprint {
         self.value(a);
         self.value(b);
     }
+    fn expression(&mut self, expr: Expression, outer: &[Type]) {
+        match expr {
+            Expression::Copy(v) => {
+                self.byte(0);
+                self.value(v);
+            }
+            Expression::Null(i) => {
+                self.byte(27);
+                self.byte(i as u8);
+            }
+            Expression::Node(i, v) => {
+                self.byte(28);
+                self.byte(i as u8);
+                self.value(v);
+            }
+            Expression::IsNull(v) => {
+                self.byte(29);
+                self.value(v);
+            }
+            Expression::SameRef(a, b) => self.pair(30, a, b),
+            Expression::Tail(i) => {
+                self.byte(34);
+                self.byte(i as u8);
+            }
+            Expression::Alloc(i) => {
+                self.byte(35);
+                self.byte(i as u8);
+            }
+            Expression::Root(i) => {
+                self.byte(31);
+                self.byte(i as u8);
+            }
+            Expression::Field(i, r, field) => {
+                self.byte(32);
+                self.byte(i as u8);
+                self.value(r);
+                self.byte(field.map_or(0, |j| j as u8 + 1));
+            }
+            Expression::NodeValue(i, r, field) => {
+                self.byte(47);
+                self.number(i);
+                self.value(r);
+                self.number(field.map_or(0, |j| usize::from(j) + 1));
+            }
+            Expression::Resolve(i, v) => {
+                self.byte(23);
+                self.byte(i as u8);
+                self.value(v);
+            }
+            Expression::ReadAt(reg) => {
+                self.byte(24);
+                self.byte(reg as u8);
+            }
+            Expression::SameAt(a, b) => {
+                self.byte(25);
+                self.location(a);
+                self.location(b);
+            }
+            Expression::Read(i) => {
+                self.byte(1);
+                self.byte(i as u8);
+            }
+            Expression::SameSlot(a, b) => {
+                self.byte(2);
+                self.byte(a as u8);
+                self.byte(b as u8);
+            }
+            // The verified SSA operands fix the operation width and
+            // signedness. Only a cast needs a separate target type.
+            Expression::CheckedNeg(v) => {
+                self.typed = true;
+                self.byte(45);
+                self.value(v);
+            }
+            Expression::CheckedCast(ty, v) => {
+                self.typed = true;
+                self.byte(46);
+                self.ty(ty);
+                self.value(v);
+            }
+            Expression::CheckedAdd(a, b) => self.pair(3, a, b),
+            Expression::FloatAdd(a, b) => self.pair(54, a, b),
+            Expression::FloatSub(a, b) => self.pair(55, a, b),
+            Expression::FloatMul(a, b) => self.pair(56, a, b),
+            Expression::FloatDiv(a, b) => self.pair(57, a, b),
+            Expression::FloatNeg(v) => {
+                self.byte(58);
+                self.value(v);
+            }
+            Expression::CheckedSub(a, b) => self.pair(4, a, b),
+            Expression::CheckedMul(a, b) => self.pair(14, a, b),
+            Expression::CheckedDiv(a, b) => self.pair(15, a, b),
+            Expression::CheckedRem(a, b) => self.pair(16, a, b),
+            Expression::CheckedShl(a, b) => self.pair(17, a, b),
+            Expression::CheckedShr(a, b) => self.pair(18, a, b),
+            Expression::BitAnd(a, b) => self.pair(19, a, b),
+            Expression::BitXor(a, b) => self.pair(20, a, b),
+            Expression::BitOr(a, b) => self.pair(21, a, b),
+            Expression::Not(v) => {
+                self.byte(22);
+                self.value(v);
+            }
+            Expression::Compare(CompareOp::Ne, a, b) => self.pair(50, a, b),
+            Expression::Compare(CompareOp::Le, a, b) => self.pair(51, a, b),
+            Expression::Compare(CompareOp::Gt, a, b) => self.pair(52, a, b),
+            Expression::Compare(CompareOp::Ge, a, b) => self.pair(53, a, b),
+            Expression::Compare(CompareOp::Lt, a, b) | Expression::Less(a, b) => self.pair(5, a, b),
+            Expression::Compare(CompareOp::Eq, a, b) | Expression::Equal(a, b) => {
+                // Only legacy programs need to distinguish v2 and v3 here.
+                if matches!(a, Value::Register(i) if outer.get(i) == Some(&Type::Bool)) {
+                    self.typed = true;
+                }
+                self.pair(6, a, b)
+            }
+        }
+    }
+    fn repeat(&mut self, body: &Repeat) {
+        self.number(body.limit as usize);
+        self.byte(u8::from(body.count.is_some()));
+        self.number(body.captures.len());
+        for input in body.inputs() {
+            self.value(input);
+        }
+        self.loop_steps(&body.steps);
+        self.value(body.next);
+    }
+    fn loop_steps(&mut self, steps: &[LoopStep]) {
+        self.number(steps.len());
+        for step in steps {
+            match *step {
+                LoopStep::Let(dst, expr) => {
+                    self.byte(0);
+                    self.number(dst);
+                    self.expression(expr, &[]);
+                }
+                LoopStep::Call {
+                    dst,
+                    helper,
+                    ref args,
+                } => {
+                    self.byte(1);
+                    self.number(dst);
+                    let normalized = *self.helper_ids.entry(helper).or_insert_with(|| {
+                        self.helpers.push(helper);
+                        self.helpers.len() - 1
+                    });
+                    self.number(normalized);
+                    self.number(args.len());
+                    for &v in args {
+                        self.value(v);
+                    }
+                }
+                LoopStep::Write(i, v) | LoopStep::WriteAt(i, v) => {
+                    self.byte(if matches!(step, LoopStep::Write(..)) {
+                        2
+                    } else {
+                        3
+                    });
+                    self.number(i);
+                    self.value(v);
+                }
+                LoopStep::BreakIf(v) => {
+                    self.byte(4);
+                    self.value(v);
+                }
+                LoopStep::Repeat { dst, ref body } => {
+                    self.byte(5);
+                    self.number(dst);
+                    self.repeat(body);
+                }
+            }
+        }
+    }
 }
 
 impl VerifiedProgram {
     pub fn program_hash(&self) -> u64 {
         // A typed operand can occur late in an otherwise v2 instruction stream.
         // Stream both versions in one pass without buffering their encoding.
+        let wide = !self.repeats().bodies.is_empty();
         let mut hash = Fingerprint {
+            wide,
+            typed: wide,
             v2: append(BASIS, 2),
-            v3: append(BASIS, 3),
+            v3: append(BASIS, if wide { 4 } else { 3 }),
             ..Fingerprint::default()
         };
         hash.byte(self.arguments().len() as u8);
@@ -510,121 +695,12 @@ impl VerifiedProgram {
                     hash.byte(44);
                     hash.value(value);
                 }
-                Instruction::Let(_, expr) => match expr {
-                    Expression::Copy(v) => {
-                        hash.byte(0);
-                        hash.value(v);
-                    }
-                    Expression::Null(i) => {
-                        hash.byte(27);
-                        hash.byte(i as u8);
-                    }
-                    Expression::Node(i, v) => {
-                        hash.byte(28);
-                        hash.byte(i as u8);
-                        hash.value(v);
-                    }
-                    Expression::IsNull(v) => {
-                        hash.byte(29);
-                        hash.value(v);
-                    }
-                    Expression::SameRef(a, b) => hash.pair(30, a, b),
-                    Expression::Tail(i) => {
-                        hash.byte(34);
-                        hash.byte(i as u8);
-                    }
-                    Expression::Alloc(i) => {
-                        hash.byte(35);
-                        hash.byte(i as u8);
-                    }
-                    Expression::Root(i) => {
-                        hash.byte(31);
-                        hash.byte(i as u8);
-                    }
-                    Expression::Field(i, r, field) => {
-                        hash.byte(32);
-                        hash.byte(i as u8);
-                        hash.value(r);
-                        hash.byte(field.map_or(0, |j| j as u8 + 1));
-                    }
-                    Expression::NodeValue(i, r, field) => {
-                        hash.byte(47);
-                        hash.number(i);
-                        hash.value(r);
-                        hash.number(field.map_or(0, |j| usize::from(j) + 1));
-                    }
-                    Expression::Resolve(i, v) => {
-                        hash.byte(23);
-                        hash.byte(i as u8);
-                        hash.value(v);
-                    }
-                    Expression::ReadAt(reg) => {
-                        hash.byte(24);
-                        hash.byte(reg as u8);
-                    }
-                    Expression::SameAt(a, b) => {
-                        hash.byte(25);
-                        hash.location(a);
-                        hash.location(b);
-                    }
-                    Expression::Read(i) => {
-                        hash.byte(1);
-                        hash.byte(i as u8);
-                    }
-                    Expression::SameSlot(a, b) => {
-                        hash.byte(2);
-                        hash.byte(a as u8);
-                        hash.byte(b as u8);
-                    }
-                    // The verified SSA operands fix the operation width and
-                    // signedness. Only a cast needs a separate target type.
-                    Expression::CheckedNeg(v) => {
-                        hash.typed = true;
-                        hash.byte(45);
-                        hash.value(v);
-                    }
-                    Expression::CheckedCast(ty, v) => {
-                        hash.typed = true;
-                        hash.byte(46);
-                        hash.ty(ty);
-                        hash.value(v);
-                    }
-                    Expression::CheckedAdd(a, b) => hash.pair(3, a, b),
-                    Expression::FloatAdd(a, b) => hash.pair(54, a, b),
-                    Expression::FloatSub(a, b) => hash.pair(55, a, b),
-                    Expression::FloatMul(a, b) => hash.pair(56, a, b),
-                    Expression::FloatDiv(a, b) => hash.pair(57, a, b),
-                    Expression::FloatNeg(v) => {
-                        hash.byte(58);
-                        hash.value(v);
-                    }
-                    Expression::CheckedSub(a, b) => hash.pair(4, a, b),
-                    Expression::CheckedMul(a, b) => hash.pair(14, a, b),
-                    Expression::CheckedDiv(a, b) => hash.pair(15, a, b),
-                    Expression::CheckedRem(a, b) => hash.pair(16, a, b),
-                    Expression::CheckedShl(a, b) => hash.pair(17, a, b),
-                    Expression::CheckedShr(a, b) => hash.pair(18, a, b),
-                    Expression::BitAnd(a, b) => hash.pair(19, a, b),
-                    Expression::BitXor(a, b) => hash.pair(20, a, b),
-                    Expression::BitOr(a, b) => hash.pair(21, a, b),
-                    Expression::Not(v) => {
-                        hash.byte(22);
-                        hash.value(v);
-                    }
-                    Expression::Compare(CompareOp::Ne, a, b) => hash.pair(50, a, b),
-                    Expression::Compare(CompareOp::Le, a, b) => hash.pair(51, a, b),
-                    Expression::Compare(CompareOp::Gt, a, b) => hash.pair(52, a, b),
-                    Expression::Compare(CompareOp::Ge, a, b) => hash.pair(53, a, b),
-                    Expression::Compare(CompareOp::Lt, a, b) | Expression::Less(a, b) => {
-                        hash.pair(5, a, b)
-                    }
-                    Expression::Compare(CompareOp::Eq, a, b) | Expression::Equal(a, b) => {
-                        if matches!(a, Value::Register(i) if self.registers()[i]==Type::Bool) {
-                            hash.typed = true;
-                        }
-                        hash.pair(6, a, b)
-                    }
-                },
+                Instruction::Repeat { dst, body } => {
+                    hash.byte(59);
+                    hash.number(dst);
+                    hash.repeat(&self.repeats().bodies[body]);
+                }
+                Instruction::Let(_, expr) => hash.expression(expr, self.registers()),
                 Instruction::Free(i, v) => {
                     hash.byte(36);
                     hash.byte(i as u8);
@@ -686,6 +762,16 @@ impl VerifiedProgram {
             while let Some((_, id)) = mentions.next_if(|&(at, _)| at == pc) {
                 hash.byte(40);
                 hash.ty(Type::Struct(id));
+            }
+        }
+        if wide {
+            hash.byte(60);
+            hash.number(hash.helpers.len());
+            for i in 0..hash.helpers.len() {
+                let helper = &self.repeats().helpers[hash.helpers[i]];
+                hash.number(helper.arity());
+                hash.loop_steps(helper.steps());
+                hash.value(helper.result());
             }
         }
         if hash.typed {

@@ -5,7 +5,7 @@ SECTIONS {
   .text : { *(.text .text.*) }
   .probe : ALIGN(8) {
     probe_ptr = .;
-    KEEP(*(*11float_probe5PROBE))
+    KEEP(*(*11float_probe5PROBE *10long_probe5PROBE))
   }
   ASSERT(SIZEOF(.probe) == 8, "expected one Rust probe pointer")
   .rodata : { *(.rodata .rodata.*) }

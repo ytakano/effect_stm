@@ -183,6 +183,7 @@ pub(super) fn declaration(
 }
 
 mod layout;
+mod repeat;
 
 fn emit(
     Module {
@@ -244,6 +245,13 @@ fn emit(
     let images = layout::codecs(values, &runtime);
     let transactions = transactions.iter().enumerate().map(|(index, Transaction { name, program })| {
         let api = transaction(program, index, variants, &runtime);
+        // Pool expansion can force only a subset of policies to retain a short loop.
+        let retained = !program.repeats().bodies.is_empty()
+            || variants.iter().any(|m| !m.transactions[index].program.repeats().bodies.is_empty());
+        let loop_ops = retained.then(|| quote! {
+            #[allow(unused_imports)]
+            use #runtime::__core::ops as __ops;
+        });
         quote! {
             pub mod #name {
                 use #runtime::{Attempt, AttemptState, Backend, Error, Fault, Policy, Report};
@@ -252,6 +260,7 @@ fn emit(
                 use super::#seal::EnumValue as _EnumValue;
                 #[allow(unused_imports)]
                 use #runtime::__core::cmp as __cmp;
+                #loop_ops
                 #api
             }
         }
@@ -664,8 +673,8 @@ fn expression(
     expr: Expression,
     t: Type,
     ty: &TokenStream,
+    value: impl Fn(Value) -> TokenStream,
 ) -> TokenStream {
-    let value = |v| value(program, v);
     let checked = |a, b, op: TokenStream| {
         let (a, b) = (value(a), value(b));
         quote!(#ty::#op(#a, #b).ok_or(Fault::Arithmetic)?)
@@ -888,7 +897,7 @@ fn body(program: &VerifiedProgram) -> TokenStream {
     }
     let mut blocks = Vec::new();
     let mut labels: Vec<syn::Lifetime> = Vec::new();
-    let mut code = TokenStream::new();
+    let mut code = repeat::helpers(program);
     for pc in 0..=program.instructions().len() {
         while matches!(blocks.last(), Some((end, _, _)) if *end == pc) {
             let (_, condition, mut parent): (_, _, TokenStream) = blocks.pop().unwrap();
@@ -958,10 +967,18 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             }
             continue;
         }
-        code.extend(quote!(if METERED {
-            state.charge()?;
-        }));
+        // A structured loop charges its executed operations, never the loop itself.
+        if !matches!(op, Instruction::Repeat { .. }) {
+            code.extend(quote!(if METERED {
+                state.charge()?;
+            }));
+        }
         match op {
+            Instruction::Repeat { dst, body } => {
+                let reg = register(dst);
+                let expr = repeat::emit(program, body);
+                code.extend(quote!(let #reg: primitive::u32 = #expr;));
+            }
             Instruction::Reserve { .. } => {}
             Instruction::Match { arms, end, .. } => {
                 let next = program.values().arms[arms]
@@ -1004,7 +1021,7 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             Instruction::Let(dst, expr) => {
                 let reg = register(dst);
                 let ty = rust_type(program, program.registers()[dst]);
-                let expr = expression(program, expr, program.registers()[dst], &ty);
+                let expr = expression(program, expr, program.registers()[dst], &ty, value);
                 code.extend(quote!(let #reg: #ty = #expr;));
             }
             Instruction::Free(..) => unreachable!("verified pool expansion"),

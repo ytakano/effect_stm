@@ -6,11 +6,15 @@ pub mod containers;
 mod enums;
 mod generate;
 pub mod layout;
+mod repeat;
 pub use generate::{expand, expand_for, expand_shared, generated_source, generated_source_for};
 pub use stm_ir::PoolPolicy;
 
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
+use repeat::LoopMode;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use stm_ir::repeat::{PureHelper, Repeats};
 use stm_ir::{
     Argument, CompareOp, ExpansionLimits, Expression, Instruction, Location, MAX_CELLS,
     MAX_INSTRUCTIONS, MAX_REGISTERS, MAX_SCALARS, Program, Record, StructDef, Type, TypeDef, Value,
@@ -399,7 +403,14 @@ fn dependencies(tokens: TokenStream) -> Vec<Ident> {
     let mut groups = vec![tokens];
     while let Some(group) = groups.pop() {
         let mut previous = None;
+        let mut dots = 0usize;
         for token in group {
+            let range_end = dots == 2;
+            if matches!(&token, TokenTree::Punct(p) if p.as_char() == '.') {
+                dots += 1;
+            } else {
+                dots = 0;
+            }
             previous = match token {
                 TokenTree::Group(g) => {
                     if g.delimiter() == Delimiter::Parenthesis
@@ -414,6 +425,9 @@ fn dependencies(tokens: TokenStream) -> Vec<Ident> {
                     groups.push(g.stream());
                     None
                 }
+                // The marker in 0..bounded(n, MAX) is not a helper call.
+                // A regular function named bounded still participates in the graph.
+                TokenTree::Ident(id) if range_end && id == "bounded" => None,
                 TokenTree::Ident(id) => Some(normalized_ident(id)),
                 _ => None,
             };
@@ -621,14 +635,18 @@ fn parse_module(
     let mut programs = HashMap::new();
     while let Some(i) = ready.pop() {
         let def = &helpers[i];
-        let program = def.lower(
+        let mut program = def.lower(
             &programs,
             &indices,
             policy,
             declarations.clone(),
             dynamic_policy,
-            Program::verify_helper_values,
+            |p, policy, result, values, _| p.verify_helper_values(policy, result, values),
         )?;
+        // Inlining and unrolling erase the source-level restrictions on calls.
+        if def.dependencies.is_empty() && !program.contains_loop {
+            program.pure = PureHelper::certify(&program.program).ok();
+        }
         programs.insert(def.name.clone(), program);
         for &caller in &callers[i] {
             pending[caller] -= 1;
@@ -653,7 +671,7 @@ fn parse_module(
                     policy,
                     declarations.clone(),
                     dynamic_policy,
-                    Program::verify_values,
+                    Program::verify_repeats,
                 )?
                 .program;
             Ok(Transaction {
@@ -687,11 +705,17 @@ struct Lowered<T> {
     program: T,
     spans: Vec<(Span, Option<u32>)>,
     contains_loop: bool,
+    pure: Option<PureHelper>,
 }
 
 type Helpers = HashMap<Ident, Lowered<VerifiedHelper>>;
-type Verify<T> =
-    fn(Program, PoolPolicy, Type, Values) -> std::result::Result<T, stm_ir::VerificationError>;
+type Verify<T> = fn(
+    Program,
+    PoolPolicy,
+    Type,
+    Values,
+    Repeats,
+) -> std::result::Result<T, stm_ir::VerificationError>;
 
 impl Definition {
     fn lower<T>(
@@ -703,36 +727,54 @@ impl Definition {
         dynamic_policy: Selection,
         verify: Verify<T>,
     ) -> Result<Lowered<T>> {
-        let builder = Builder {
-            helpers,
-            indices,
-            policy: match policy {
-                Selection::Exact(p) => p,
-                Selection::WorkerLists => PoolPolicy::WorkerFreeList(4),
-            },
-            program: Program::default(),
-            values,
-            limits: None,
-            names: Vec::new(),
-            spans: Vec::new(),
-            types: Vec::new(),
-            iteration: None,
-            contains_loop: false,
-            call_depth: 0,
-            subject_depth: 0,
-            payload_types: HashMap::new(),
-            result: Type::U32,
-            diverging_result: None,
+        let loops = Cell::new(if indices.contains_key(&self.name) {
+            LoopMode::Helper
+        } else {
+            LoopMode::Original
+        });
+        let lower = || {
+            let builder = Builder {
+                helpers,
+                loops: &loops,
+                repeats: Repeats::default(),
+                repeat_helpers: Vec::new(),
+                repeat_steps: 0,
+                indices,
+                policy: match policy {
+                    Selection::Exact(p) => p,
+                    Selection::WorkerLists => PoolPolicy::WorkerFreeList(4),
+                },
+                program: Program::default(),
+                values: values.clone(),
+                limits: None,
+                names: Vec::new(),
+                spans: Vec::new(),
+                types: Vec::new(),
+                iteration: None,
+                contains_loop: false,
+                call_depth: 0,
+                subject_depth: 0,
+                payload_types: HashMap::new(),
+                result: Type::U32,
+                diverging_result: None,
+            };
+            (|input: ParseStream| {
+                builder.transaction(
+                    input,
+                    policy == Selection::WorkerLists,
+                    dynamic_policy,
+                    verify,
+                )
+            })
+            .parse2(self.signature_and_body.clone())
         };
-        (|input: ParseStream| {
-            builder.transaction(
-                input,
-                policy == Selection::WorkerLists,
-                dynamic_policy,
-                verify,
-            )
-        })
-        .parse2(self.signature_and_body.clone())
+        let first = lower();
+        if first.is_err() && loops.get() == LoopMode::Retry {
+            loops.set(LoopMode::Compact);
+            lower()
+        } else {
+            first
+        }
     }
 }
 
@@ -768,6 +810,10 @@ enum Block {
 
 struct Builder<'a> {
     helpers: &'a Helpers,
+    loops: &'a Cell<LoopMode>,
+    repeats: Repeats,
+    repeat_helpers: Vec<Ident>,
+    repeat_steps: usize,
     policy: PoolPolicy,
     indices: &'a HashMap<Ident, usize>,
     call_depth: usize,
@@ -1183,23 +1229,49 @@ impl Builder<'_> {
         let braces = braced!(body in input);
         self.block(&body, Block::Function, None)?;
         let policy = self.policy_suffix();
-        let program =
-            verify(self.program, self.policy, self.result, self.values).map_err(|error| {
-                let (span, iteration) = error
-                    .pc
-                    .map_or((braces.span.close(), None), |pc| self.spans[pc]);
-                let context = iteration.map_or_else(String::new, |n| format!(" in iteration {n}"));
-                let message = match error.reason {
-                    stm_ir::Error::TooManyInstructions => {
-                        format!("too many instructions (limit {MAX_INSTRUCTIONS}){context}{policy}")
-                    }
-                    stm_ir::Error::TooManyRegisters => {
-                        format!("too many registers (limit {MAX_REGISTERS}){context}{policy}")
-                    }
-                    _ => format!("invalid transaction{context}: {:?}", error.reason),
-                };
-                Error::new(span, message)
-            })?;
+        self.repeats.helpers = self
+            .repeat_helpers
+            .iter()
+            .map(|id| {
+                self.helpers[id]
+                    .pure
+                    .clone()
+                    .expect("certified loop helper")
+            })
+            .collect();
+        let program = verify(
+            self.program,
+            self.policy,
+            self.result,
+            self.values,
+            self.repeats,
+        )
+        .map_err(|error| {
+            let (span, iteration) = error
+                .pc
+                .map_or((braces.span.close(), None), |pc| self.spans[pc]);
+            let context = iteration.map_or_else(String::new, |n| format!(" in iteration {n}"));
+            if matches!(
+                error.reason,
+                stm_ir::Error::TooManyInstructions | stm_ir::Error::TooManyRegisters
+            ) {
+                LoopMode::capacity_error(self.loops);
+            }
+            let message = match error.reason {
+                stm_ir::Error::TooManyInstructions => {
+                    format!("too many instructions (limit {MAX_INSTRUCTIONS}){context}{policy}")
+                }
+                stm_ir::Error::TooManyRegisters => {
+                    format!("too many registers (limit {MAX_REGISTERS}){context}{policy}")
+                }
+                stm_ir::Error::BoundOverflow => format!(
+                    "instruction budget or log bound exceeds u32 (limit {}){context}{policy}",
+                    u32::MAX
+                ),
+                _ => format!("invalid transaction{context}: {:?}", error.reason),
+            };
+            Error::new(span, message)
+        })?;
         // Low-level TIR can describe independent regions for diagnostics.
         // Keep its type and reference-domain errors ahead of the DSL check.
         if let Some(span) = incompatible_region {
@@ -1212,6 +1284,7 @@ impl Builder<'_> {
             program,
             spans: self.spans,
             contains_loop: self.contains_loop,
+            pure: None,
         })
     }
 
@@ -1221,6 +1294,16 @@ impl Builder<'_> {
         } else {
             String::new()
         }
+    }
+
+    fn register_limit(&self, span: Span) -> Error {
+        LoopMode::capacity_error(self.loops);
+        self.limit_error(span, "registers", MAX_REGISTERS)
+    }
+
+    fn instruction_limit(&self, span: Span) -> Error {
+        LoopMode::capacity_error(self.loops);
+        self.limit_error(span, "instructions", MAX_INSTRUCTIONS)
     }
 
     fn limit_error(&self, span: Span, resource: &str, limit: usize) -> Error {
@@ -1238,19 +1321,15 @@ impl Builder<'_> {
 
     fn emit(&mut self, span: Span, op: Instruction) -> Result<()> {
         if self.program.instructions.len() == MAX_INSTRUCTIONS {
-            return Err(self.limit_error(span, "instructions", MAX_INSTRUCTIONS));
+            return Err(self.instruction_limit(span));
         }
         if let Some(limits) = &mut self.limits
             && let Err(reason) =
                 limits.charge_values(&self.program.arguments, self.policy, op, &self.values)
         {
             return Err(match reason {
-                stm_ir::Error::TooManyInstructions => {
-                    self.limit_error(span, "instructions", MAX_INSTRUCTIONS)
-                }
-                stm_ir::Error::TooManyRegisters => {
-                    self.limit_error(span, "registers", MAX_REGISTERS)
-                }
+                stm_ir::Error::TooManyInstructions => self.instruction_limit(span),
+                stm_ir::Error::TooManyRegisters => self.register_limit(span),
                 _ => Error::new(span, format!("invalid transaction: {reason:?}")),
             });
         }
@@ -1310,7 +1389,7 @@ impl Builder<'_> {
         }
         let dst = self.types.len();
         if dst == MAX_REGISTERS {
-            return Err(self.limit_error(span, "registers", MAX_REGISTERS));
+            return Err(self.register_limit(span));
         }
         self.emit(span, Instruction::Let(dst, expr))?;
         self.types.push(match expr {
@@ -1416,25 +1495,13 @@ impl Builder<'_> {
         }
     }
 
-    fn unroll(&mut self, input: ParseStream, carry: Option<usize>) -> Result<()> {
-        if self.iteration.is_some() {
-            return Err(input.error("nested loops are not supported"));
-        }
-        self.contains_loop = true;
-        input.parse::<Token![for]>()?;
-        let index = name(input)?;
-        input.parse::<Token![in]>()?;
-        let start: Literal = input.parse()?;
-        if integer(&start.to_string()) != Some(0) {
-            return Err(Error::new(start.span(), "loop must start at zero"));
-        }
-        input.parse::<Token![..]>()?;
-        let bound: Literal = input.parse()?;
-        let count = integer(&bound.to_string())
-            .filter(|n| (1..=32).contains(n))
-            .ok_or_else(|| Error::new(bound.span(), "expected loop bound in 1..=32"))?;
-        let body;
-        braced!(body in input);
+    fn unroll(
+        &mut self,
+        body: ParseStream,
+        index: Ident,
+        count: u32,
+        carry: Option<usize>,
+    ) -> Result<()> {
         let scope = self.names.len();
         for i in 0..count {
             self.iteration = Some(i + 1);
@@ -1442,7 +1509,7 @@ impl Builder<'_> {
             // Reuse the same token buffer. Only the last pass consumes it.
             let fork;
             let pass = if i + 1 == count {
-                &body
+                body
             } else {
                 fork = body.fork();
                 &fork
@@ -1514,7 +1581,7 @@ impl Builder<'_> {
                 continue;
             }
             if input.peek(Token![for]) {
-                self.unroll(input, None)?;
+                self.for_loop(input, None)?;
                 continue;
             }
             if input.peek(Ident) && input.peek2(Token![=]) && !input.peek2(Token![==]) {
@@ -1533,7 +1600,7 @@ impl Builder<'_> {
                     if !input.peek(Token![for]) {
                         return Err(input.error("let mut must immediately precede a for loop"));
                     }
-                    self.unroll(input, Some(self.names.len() - 1))?;
+                    self.for_loop(input, Some(self.names.len() - 1))?;
                 }
                 continue;
             } else if input.peek(Token![return]) {
@@ -1659,30 +1726,7 @@ impl Builder<'_> {
     }
 
     fn parse_expression(&mut self, input: ParseStream, allow_struct: bool) -> Result<Value> {
-        // Strictly increasing precedence bounds this stack to seven entries.
-        // Reduce equal precedence left to right before parsing the next operand.
-        let mut pending: Vec<(u8, Span, Binary, Value)> = Vec::new();
-        let mut result = self.unary(input, allow_struct)?;
-        loop {
-            let span = input.span();
-            let next = operator(input)?;
-            let precedence = next.map_or(0, |(level, _)| level);
-            while let Some(&(level, at, op, lhs)) = pending.last() {
-                if level < precedence {
-                    break;
-                }
-                if level == 1 && precedence == 1 {
-                    return Err(Error::new(span, "chained comparison"));
-                }
-                pending.pop();
-                result = self.assign(at, op(lhs, result))?;
-            }
-            let Some((_, op)) = next else {
-                return Ok(result);
-            };
-            pending.push((precedence, span, op, result));
-            result = self.unary(input, allow_struct)?;
-        }
+        parse_binary(self, input, |p, i| p.unary(i, allow_struct), Self::assign)
     }
 
     fn unary(&mut self, input: ParseStream, allow_struct: bool) -> Result<Value> {
@@ -1795,7 +1839,7 @@ impl Builder<'_> {
         // Even before actual arguments are lowered, each pending call will
         // require a result register. Bound recursion for nested call syntax.
         if self.call_depth + self.types.len() >= MAX_REGISTERS {
-            return Err(self.limit_error(span, "registers", MAX_REGISTERS));
+            return Err(self.register_limit(span));
         }
         self.call_depth += 1;
         let args;
@@ -1890,7 +1934,7 @@ impl Builder<'_> {
         let result = substitute_type(helper.result_type(), &bindings);
         let width = self.values.width(result).unwrap();
         if dst + width > MAX_REGISTERS {
-            return Err(self.limit_error(span, "registers", MAX_REGISTERS));
+            return Err(self.register_limit(span));
         }
         let returns = can_return(helper);
         let op = match (returns, result) {
@@ -1990,7 +2034,7 @@ impl Builder<'_> {
                 _ => 0,
             };
             if limit > MAX_REGISTERS {
-                return Err(self.limit_error(at, "registers", MAX_REGISTERS));
+                return Err(self.register_limit(at));
             }
             self.emit(at, op)?;
         }
@@ -2153,7 +2197,7 @@ impl Builder<'_> {
         let args;
         parenthesized!(args in input);
         if self.call_depth + self.types.len() >= MAX_REGISTERS {
-            return Err(self.limit_error(span, "registers", MAX_REGISTERS));
+            return Err(self.register_limit(span));
         }
         self.call_depth += 1;
         let v = self.expression(&args)?;
@@ -2283,6 +2327,38 @@ fn comparison_error(span: Span, op: CompareOp, lhs: String, rhs: String) -> Erro
 
 type Binary = fn(Value, Value) -> Expression;
 
+fn parse_binary<P>(
+    parser: &mut P,
+    input: ParseStream,
+    unary: impl Fn(&mut P, ParseStream) -> Result<Value>,
+    assign: impl Fn(&mut P, Span, Expression) -> Result<Value>,
+) -> Result<Value> {
+    // Strictly increasing precedence bounds this stack to seven entries.
+    // Reduce equal precedence left to right before parsing the next operand.
+    let mut pending: Vec<(u8, Span, Binary, Value)> = Vec::new();
+    let mut result = unary(parser, input)?;
+    loop {
+        let span = input.span();
+        let next = operator(input)?;
+        let precedence = next.map_or(0, |(level, _)| level);
+        while let Some(&(level, at, op, lhs)) = pending.last() {
+            if level < precedence {
+                break;
+            }
+            if level == 1 && precedence == 1 {
+                return Err(Error::new(span, "chained comparison"));
+            }
+            pending.pop();
+            result = assign(parser, at, op(lhs, result))?;
+        }
+        let Some((_, op)) = next else {
+            return Ok(result);
+        };
+        pending.push((precedence, span, op, result));
+        result = unary(parser, input)?;
+    }
+}
+
 fn operator(input: ParseStream) -> Result<Option<(u8, Binary)>> {
     macro_rules! parse_op {
         ($token:tt, $level:literal, $op:ident) => {
@@ -2388,6 +2464,7 @@ fn substitute(
     use Expression::*;
     use Instruction::*;
     match op {
+        Repeat { .. } => unreachable!("helpers cannot contain structured loops"),
         Construct {
             dst,
             id,
