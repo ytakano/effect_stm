@@ -21,7 +21,7 @@ def fixed_rows():
             ["1", "2"], ["1", "8"], decision.FIXED):
         yield dict(backend=backend, version_bits=width, workload=load, mode=mode, metric=metric,
                    workers=workers, max_attempts=limit, operation="all", target="True",
-                   backend_version_bits="NA" if backend == "global-try" else width,
+                   backend_version_bits="NA" if backend == "global-try" else width, writer_id_bits="NA",
                    guard="True", median="1.05", n="12", na="0")
 
 
@@ -44,6 +44,12 @@ def segmented_rows():
 
 
 class DecisionTest(unittest.TestCase):
+    def test_fixed_suite_rejects_writer_width(self):
+        rows = list(fixed_rows())
+        rows[0]["writer_id_bits"] = "32"
+        with self.assertRaisesRegex(ValueError, "writer ID"):
+            decision.count(rows, "mask")
+
     def test_scopes_and_thresholds(self):
         for name, total in (("mask", 72), ("ordered", 24), ("sort", 8), ("pins-fixed", 0)):
             rows = list(fixed_rows())

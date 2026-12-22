@@ -317,6 +317,7 @@ impl Inspection {
                             && data.measured_id == trial.backend.measured_id
                             && data.version_bits == cfg.version_bits
                             && data.backend_version_bits == trial.backend.backend_version_bits
+                            && data.writer_id_bits == trial.backend.writer_id_bits
                             && data.layout.geometry == trial.backend.geometry(cfg.read_cap)
                             && data
                                 .workers

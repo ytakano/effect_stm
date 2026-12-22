@@ -63,6 +63,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Audit {
     result: String,
+    writer_id_bits: BTreeMap<String, u32>,
     binary_sha256: String,
     pub(super) evidence: String,
     hashes: BTreeMap<String, String>,
@@ -84,6 +85,7 @@ impl Audit {
     pub(crate) fn check(&self, sha: &str) -> Result<()> {
         ensure!(
             self.result == "pass"
+                && self.writer_id_bits == crate::writer::inventory()
                 && !self.review.trim().eq_ignore_ascii_case(sha)
                 && self
                     .review

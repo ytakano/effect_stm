@@ -779,6 +779,7 @@ mod tests {
                 },
                 seed: 101,
                 backend: "global-try".into(),
+                writer_id_bits: None,
                 policies: POLICIES,
                 input_hash: String::new(),
             };

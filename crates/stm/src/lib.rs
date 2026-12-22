@@ -278,7 +278,9 @@ pub enum Error {
     InvalidMaxAttempts,
     ForeignStore,
     OutOfBounds,
-    RetryLimit { last: ConflictReason },
+    RetryLimit {
+        last: ConflictReason,
+    },
     Aborted(u32),
     WouldBlock,
     ReadFull,
@@ -286,6 +288,8 @@ pub enum Error {
     Arithmetic,
     Budget,
     VersionExhausted,
+    /// No fresh writer ID remains for this scratch. Rebase cannot restore IDs.
+    WriterIdExhausted,
     InvalidRef,
     GenerationExhausted,
 }
@@ -385,6 +389,7 @@ impl AttemptState {
                 Fault::Arithmetic => Error::Arithmetic,
                 Fault::Budget => Error::Budget,
                 Fault::VersionExhausted => Error::VersionExhausted,
+                Fault::WriterIdExhausted => Error::WriterIdExhausted,
                 Fault::InvalidRef => Error::InvalidRef,
                 Fault::GenerationExhausted => Error::GenerationExhausted,
                 Fault::OutOfBounds => Error::OutOfBounds,

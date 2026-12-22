@@ -24,6 +24,8 @@ pub struct Run {
     pub measured_id: String,
     pub version_bits: u32,
     pub backend_version_bits: Option<u32>,
+    #[serde(default = "crate::writer::missing")]
+    pub writer_id_bits: Option<u32>,
     backend_config: String,
     pub mode: Mode,
     execution: String,
@@ -80,7 +82,8 @@ impl Trial<'_> {
             data.backend == self.backend.id
                 && data.measured_id == self.backend.measured_id
                 && data.version_bits == self.manifest.config.version_bits
-                && data.backend_version_bits == self.backend.backend_version_bits,
+                && data.backend_version_bits == self.backend.backend_version_bits
+                && data.writer_id_bits == self.backend.writer_id_bits,
             bounded_message(format_args!(
                 "measured backend mismatch: expected {}, got {:?}",
                 self.backend.id, data.backend
@@ -350,6 +353,7 @@ impl Trial<'_> {
             measured_id: data.measured_id.clone(),
             version_bits: data.version_bits,
             backend_version_bits: data.backend_version_bits,
+            writer_id_bits: data.writer_id_bits,
             backend_config: self.backend.config.into(),
             mode: m.mode,
             execution: "aot".into(),
@@ -409,6 +413,7 @@ impl Trial<'_> {
                 && run.backend == self.backend.id
                 && run.version_bits == m.config.version_bits
                 && run.backend_version_bits == self.backend.backend_version_bits
+                && run.writer_id_bits == self.backend.writer_id_bits
                 && run.measured_id == self.backend.measured_id
                 && run.backend_config == self.backend.config
                 && run.run_order == self.order
@@ -438,7 +443,8 @@ impl Trial<'_> {
             run.backend == self.backend.id
                 && run.measured_id == self.backend.measured_id
                 && run.version_bits == self.manifest.config.version_bits
-                && run.backend_version_bits == self.backend.backend_version_bits,
+                && run.backend_version_bits == self.backend.backend_version_bits
+                && run.writer_id_bits == self.backend.writer_id_bits,
             bounded_message(format_args!(
                 "run backend mismatch: expected {}, got {:?}",
                 self.backend.id, run.backend

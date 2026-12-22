@@ -1,4 +1,6 @@
-"""Pair verified 32/64-bit runs from one dual-width stm-bench executable."""
+"""Compare 32/64-bit versions from one binary. For DCTL and DCOTL this also
+changes the writer ID width, so their ratios include both effects.
+"""
 import argparse
 import csv
 import hashlib
@@ -11,6 +13,7 @@ import sys
 KEY = ("backend", "workload", "workers", "seed", "max_attempts", "mode")
 SAME = ("input_hash", "program_hash", "generator_id", "requests", "run_order")
 GLOBAL = "global-try"
+WRITERS = {"dctl-bounded", "dcotl-bounded"}
 
 
 def placement(environment):
@@ -35,7 +38,9 @@ def indexed(rows, width):
                 measured += "-64"
             if row["mode"] == "diagnostic":
                 measured += "-diagnostic"
-        if (key in result or row["version_bits"] != width or row["backend_version_bits"] != applied
+        writer = width if backend in WRITERS else None
+        if (key in result or row["schema_version"] != 7 or row["version_bits"] != width
+                or row["backend_version_bits"] != applied or row["writer_id_bits"] != writer
                 or row["measured_id"] != measured or row["status"] != "ok" or row["elapsed_ns"] <= 0):
             raise ValueError(f"duplicate or invalid {width}-bit result for {key}")
         result[key] = row
@@ -51,7 +56,7 @@ def pairs(left, right):
             raise ValueError(f"different measurement conditions for {key}")
         if a["backend"] == GLOBAL:
             continue
-        yield (*key, a["run_id"], b["run_id"], a["elapsed_ns"], b["elapsed_ns"],
+        yield (*key, a["writer_id_bits"] or "NA", b["writer_id_bits"] or "NA", a["run_id"], b["run_id"], a["elapsed_ns"], b["elapsed_ns"],
                a["commits"], b["commits"], b["elapsed_ns"] / a["elapsed_ns"])
 
 
@@ -59,7 +64,9 @@ def verified(binary, digest, path, width):
     subprocess.run([binary, "verify", path], check=True, stdout=sys.stderr)
     manifest = json.loads((path / "manifest.json").read_text())
     config = manifest["config"]
-    if (config.pop("version_bits") != width or not manifest["build"]["version64"]
+    expected = width if WRITERS.intersection(config["backends"]) else None
+    if (manifest["schema_version"] != 7 or config.pop("version_bits") != width
+            or config.pop("writer_id_bits") != expected or not manifest["build"]["version64"]
             or manifest["build"]["binary_sha256"] != digest):
         raise ValueError(f"wrong executable or width in {path}")
     with (path / "runs.jsonl").open() as rows:
@@ -88,7 +95,8 @@ def main():
     if not rows:
         raise ValueError("no versioned backend")
     writer = csv.writer(sys.stdout)
-    writer.writerow((*KEY, "run32", "run64", "ns32", "ns64", "commits32", "commits64", "ns64_over_ns32"))
+    writer.writerow((*KEY, "writer_id_bits32", "writer_id_bits64", "run32", "run64",
+                     "ns32", "ns64", "commits32", "commits64", "ns64_over_ns32"))
     writer.writerows(rows)
 
 

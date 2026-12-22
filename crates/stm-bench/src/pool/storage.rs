@@ -60,6 +60,8 @@ pub(super) fn load(dir: &Path) -> Result<Plan> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
+    #[serde(default = "crate::writer::missing")]
+    writer_id_bits: Option<u32>,
     plan: String,
     group: usize,
     index: usize,
@@ -101,6 +103,10 @@ pub(super) fn inspect<T>(
         let mut input = std::io::BufReader::new(decoder.take(g.row_limit() + 1));
         let saved: Saved = serde_json::from_reader(&mut input)?;
         ensure!(input.get_ref().limit() > 0, "oversized row");
+        ensure!(
+            saved.writer_id_bits == g.writer_id_bits,
+            crate::writer::Mismatch
+        );
         ensure!(
             saved.plan == id
                 && saved.group == n
@@ -193,6 +199,7 @@ fn run(dir: &Path, id: &str, n: usize, g: &Group, cpus: &[usize]) -> Result<()> 
         let row = engine::run(g, policy, &inputs, &cpus[..count])
             .with_context(|| format!("{policy:?} {:?}", g.condition))?;
         let saved = Saved {
+            writer_id_bits: g.writer_id_bits,
             plan: id.into(),
             group: n,
             index,
@@ -261,6 +268,9 @@ pub(super) fn execute(p: Plan, prior: Option<&Path>, out: &Path) -> Result<()> {
         for (i, g) in p.groups.iter().enumerate() {
             let dir = prev.join(format!("group-{i:04}"));
             if let Err(e) = inspect(&dir, &id, i, g, None, |_, _, _| Ok(())) {
+                if e.is::<crate::writer::Mismatch>() {
+                    return Err(e);
+                }
                 retry.insert(i, crate::bounded_message(format_args!("{e:#}")));
             }
         }

@@ -78,11 +78,12 @@ fn windows<B: Backend>(stores: usize) -> [u128; 3] {
     [50, 95, 100].map(|p| samples[(p * SAMPLES).div_ceil(100) - 1])
 }
 
-fn measure<B: FixedFixture + SegmentedBackend, const STORES: usize>() {
+fn measure<B: FixedFixture + SegmentedBackend, const STORES: usize>(bits: Option<u32>) {
     let [median, p95, max] = windows::<B::Instrumented<Probe<STORES>>>(STORES);
     println!(
-        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{median},{p95},{max}",
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{median},{p95},{max}",
         B::ID,
+        bits.map_or_else(String::new, |b| b.to_string()),
         size_of::<B::Store<64>>(),
         size_of::<B::Store<256>>(),
         size_of::<B::Store<1024>>(),
@@ -101,25 +102,25 @@ fn measure<B: FixedFixture + SegmentedBackend, const STORES: usize>() {
 
 fn main() {
     println!(
-        "backend,store64,store256,store1024,store_align,cell,cell_align,scratch8_4,scratch16_8,scratch17_8,scratch_align,tx,tx_align,stores,hold_p50_ns,hold_p95_ns,hold_max_ns"
+        "backend,writer_id_bits,store64,store256,store1024,store_align,cell,cell_align,scratch8_4,scratch16_8,scratch17_8,scratch_align,tx,tx_align,stores,hold_p50_ns,hold_p95_ns,hold_max_ns"
     );
     // One value and one unlock. Deferred clocks and Multiverse also
     // write the version of the cell. Multiverse has no registered reader.
-    measure::<Tl2, 2>();
-    measure::<Norec, 2>();
-    measure::<Dctl, 3>();
-    measure::<Dcotl, 3>();
-    measure::<TwoPlsf, 2>();
-    measure::<Multiverse, 3>();
+    measure::<Tl2, 2>(None);
+    measure::<Norec, 2>(None);
+    measure::<Dctl, 3>(Some(Dctl::WRITER_ID_BITS));
+    measure::<Dcotl, 3>(Some(Dcotl::WRITER_ID_BITS));
+    measure::<TwoPlsf, 2>(None);
+    measure::<Multiverse, 3>(None);
     #[cfg(feature = "version64")]
     {
         use stm_backends::{DcotlWide, DctlWide, MultiverseWide, NorecWide, Tl2Wide, TwoPlsfWide};
-        measure::<Tl2Wide, 2>();
-        measure::<NorecWide, 2>();
-        measure::<DctlWide, 3>();
-        measure::<DcotlWide, 3>();
-        measure::<TwoPlsfWide, 2>();
-        measure::<MultiverseWide, 3>();
+        measure::<Tl2Wide, 2>(None);
+        measure::<NorecWide, 2>(None);
+        measure::<DctlWide, 3>(Some(DctlWide::WRITER_ID_BITS));
+        measure::<DcotlWide, 3>(Some(DcotlWide::WRITER_ID_BITS));
+        measure::<TwoPlsfWide, 2>(None);
+        measure::<MultiverseWide, 3>(None);
     }
 }
 

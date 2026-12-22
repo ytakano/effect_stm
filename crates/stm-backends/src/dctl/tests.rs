@@ -3,7 +3,7 @@ use crate::atomic::Step;
 use core::sync::atomic::Ordering::SeqCst;
 use stm_spi::ConflictReason::{Begin, Read, Validation, WriteLock};
 
-fn state<const N: usize>(store: &Store<N>, clock: Version, cells: [(u32, Version, u32); N]) {
+fn state<const N: usize>(store: &Store<N>, clock: Version, cells: [(u32, Version, WriterId); N]) {
     assert_eq!(store.clock.load(SeqCst), clock);
     assert_eq!(
         store.cells.each_ref().map(|c| (
@@ -75,11 +75,11 @@ fn scratch_identity_survives_moves_but_is_never_reissued() {
 
 #[test]
 fn deferred_id_allocation_handles_cas_loss_and_exhaustion() {
-    static NEXT: AtomicU32 = AtomicU32::new(9);
+    static NEXT: AtomicWriter = AtomicWriter::new(9);
     struct Rival;
     impl Observer for Rival {
         fn step(step: Step) {
-            if step == Step::Load(9) {
+            if step == version::Load(9) {
                 NEXT.store(10, SeqCst);
             }
         }
@@ -110,13 +110,13 @@ fn deferred_id_allocation_handles_cas_loss_and_exhaustion() {
         Some(4)
     );
 
-    let next = AtomicU32::new(LOCKED - 1);
+    let next = AtomicWriter::new(LOCKED - 1);
     assert_eq!(allocate::<Native>(&next, &mut ()), Ok(LOCKED - 1));
     cx.me = 0;
     for _ in 0..2 {
         assert!(matches!(
             store.begin::<_, _, Native, _, false, _>(&mut cx, &next, ()),
-            Err(Fault::VersionExhausted)
+            Err(Fault::WriterIdExhausted)
         ));
         assert_eq!((cx.me, next.load(SeqCst)), (0, LOCKED));
         state(&store, 2, [(5, 2, 10)]);
@@ -156,7 +156,7 @@ fn busy_second_lock_survives_rollback_and_guard_drop_releases_just_once() {
     struct Trace;
     impl Observer for Trace {
         fn step(step: Step) {
-            if matches!(step, Step::Store(_)) {
+            if matches!(step, version::Store(_)) {
                 STORES.fetch_add(1, SeqCst);
             }
         }
@@ -269,7 +269,7 @@ fn last_clock_sample_survives_a_racing_tick_before_cas_or_publication() {
             Cell {
                 value: AtomicU32::new(5),
                 version: AtomicVersion::new(0),
-                writer: AtomicU32::new(0),
+                writer: AtomicWriter::new(0),
             }
         }; 2],
     };

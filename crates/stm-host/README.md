@@ -469,6 +469,9 @@ assert_eq!((run.user_counts.attempts, run.management_counts.attempts), (2, 2));
 
 予約の所有者が停止すると他の利用者は拡張できない。所有者の再開まで権利を保管する。
 権利の破棄では取引を実行せず、予約も自動で戻らない。強制終了からの自動復旧は保証しない。
+DCTL・DCOTL の `Stm(Error::WriterIdExhausted)` では、発行済みの作業領域を持つ
+`Manager` に切り替え、元の権利で公開または取消しだけを再開する。
+[ID 枯渇だけなら退避しない](../../docs/rebase.md#dctldcotl-の書き手-id-枯渇への移行)。
 管理中の `Stm(Error::VersionExhausted)` や `Poisoned` では更新を停止する。
 全利用者を停止し、未完了の権利を退避してから[保守](#区画版の排他保守と再開)を行う。
 破損した表では値を信頼せずストアを破棄する。

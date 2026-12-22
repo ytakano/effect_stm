@@ -201,6 +201,14 @@ fn after_reads(n: usize) -> impl FnMut(Event) -> bool {
 }
 
 impl Event {
+    fn version_load<B: Backend>(word: u32) -> Self {
+        #[cfg(feature = "version64")]
+        if B::ID.ends_with("-64") {
+            return Self::Atomic(Step::Load64(word.into()));
+        }
+        Self::Atomic(Step::Load(word))
+    }
+
     fn version_cas<B: Backend>(old: u32) -> Self {
         #[cfg(feature = "version64")]
         if B::ID.ends_with("-64") {
@@ -755,11 +763,15 @@ fn typed_receipts_without_an_observer() {
 #[test]
 fn dctl_reader_after_a_tick_checks_a_paused_publisher_before_loading() {
     paused_publisher::<ModelDctl<Recorder>>();
+    #[cfg(feature = "version64")]
+    paused_publisher::<stm_backends::model::DctlWide<Recorder>>();
 }
 
 #[test]
 fn dcotl_reader_after_a_tick_checks_a_paused_publisher_before_loading() {
     paused_publisher::<ModelDcotl<Recorder>>();
+    #[cfg(feature = "version64")]
+    paused_publisher::<stm_backends::model::DcotlWide<Recorder>>();
 }
 
 fn paused_publisher<B: Backend>() {
@@ -771,15 +783,15 @@ fn paused_publisher<B: Backend>() {
         for _ in 0..2 {
             loop {
                 let event = gate.next();
-                if matches!(event, Event::Atomic(Step::Cas(Ok(0)))) {
+                if event == Event::version_cas::<B>(0) {
                     break;
                 }
                 assert!(!event.terminal());
             }
         }
         // The second pre-lock version and the publication clock.
-        assert_eq!(gate.next(), Event::Atomic(Step::Load(0)));
-        assert_eq!(gate.next(), Event::Atomic(Step::Load(1)));
+        assert_eq!(gate.next(), Event::version_load::<B>(0));
+        assert_eq!(gate.next(), Event::version_load::<B>(1));
         let conflict = Report {
             result: Err(Error::RetryLimit {
                 last: ConflictReason::Read,
@@ -791,7 +803,7 @@ fn paused_publisher<B: Backend>() {
         let (reads, recorder) = Gate::new();
         let result = s.spawn(|| recorder.run(|| Sum(false).run(&db, &mut reader, 1)));
         assert_eq!(reads.next(), Event::Begin);
-        assert_eq!(reads.next(), Event::Atomic(Step::Load(2)));
+        assert_eq!(reads.next(), Event::version_load::<B>(2));
         loop {
             let event = reads.next();
             // Loading old x here and checking it after publication would

@@ -670,3 +670,71 @@ fn exhaustive_wide_multiverse() {
 fn replay_wide_multiverse() {
     replay::<stm_backends::model::MultiverseWide<Recorder>>();
 }
+
+#[cfg(feature = "version64")]
+#[test]
+fn wide_equal_low_halves_preserve_every_prefix() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use stm_backends::model::{DcotlWide, DctlWide, Observer};
+
+    // Each setup allocates just two scratches, in sequence. Skip unused
+    // numbers so that their actual IDs differ by exactly 2^32.
+    static PEER_LOADS: AtomicU64 = AtomicU64::new(0);
+    struct High;
+    impl Observer for High {
+        fn writer_ids_64() -> Option<&'static AtomicU64> {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            NEXT.fetch_add(u64::from(u32::MAX), SeqCst);
+            Some(&NEXT)
+        }
+
+        fn writer_step(step: Step) {
+            if step == Step::Load64(2) {
+                PEER_LOADS.fetch_add(1, SeqCst);
+            }
+            Recorder::step(step);
+        }
+
+        fn step(step: Step) {
+            Recorder::step(step);
+        }
+    }
+
+    fn check<B: Backend>() {
+        let case = Deferred {
+            case: Case("abort-after-old-x", [60, 40], [Publish(30), Sum(true)]),
+            tick: true,
+        };
+        // This serial order reaches the explicit abort. Pause after x and
+        // insert a complete update, forcing rejection before returning y.
+        let serial = run::<B, _>(case, "1", None);
+        assert_eq!(serial.failure(case), None);
+        assert_eq!(serial.reports[1].result, Err(Error::Aborted(7)));
+        let first = serial
+            .trace
+            .iter()
+            .position(|e| *e == (1, Event::ReadOut(Ok(60))))
+            .unwrap();
+        PEER_LOADS.store(0, SeqCst);
+        let split = run::<B, _>(case, &format!("{}0", "1".repeat(first + 1)), None);
+        assert_eq!(split.failure(case), None);
+        assert_eq!(split.values, [30, 70]);
+        assert_eq!(split.reports[0].result, Ok(30));
+        assert_eq!(
+            split.reports[1].result,
+            Err(Error::RetryLimit {
+                last: ConflictReason::Read
+            })
+        );
+        assert!(PEER_LOADS.load(SeqCst) > 0);
+        assert_eq!(
+            split
+                .events(1)
+                .filter(|e| matches!(e, Event::ReadOut(Ok(_))))
+                .count(),
+            1
+        );
+    }
+    check::<DctlWide<High>>();
+    check::<DcotlWide<High>>();
+}

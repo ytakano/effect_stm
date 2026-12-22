@@ -29,8 +29,16 @@ mod version {
     pub use core::sync::atomic::AtomicU32 as AtomicVersion;
     pub type Version = u32;
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "dctl-bounded", feature = "dcotl-bounded"))]
     pub use crate::atomic::Step::{Cas, Load, Store};
+
+    #[cfg(all(
+        feature = "test-hooks",
+        any(feature = "dctl-bounded", feature = "dcotl-bounded")
+    ))]
+    pub fn writer_issuer<H: crate::atomic::Observer>(default: &AtomicVersion) -> &AtomicVersion {
+        H::writer_ids_32().unwrap_or(default)
+    }
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn limit<H: crate::atomic::Observer>(max: Version) -> Version {

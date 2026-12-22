@@ -387,7 +387,9 @@ fn synthetic_approval(f: &Fixture, diagnostic: bool) -> (PathBuf, PathBuf) {
         fs::write(audit.join(name), name).unwrap();
         hashes[name] = json!(hash(name.as_bytes()));
     }
-    let audit_json = json!({"binary_sha256": sha, "result":"pass", "evidence": audit,
+    let widths: Value =
+        serde_json::from_slice(&output(Command::new(&exe).arg("writer-id-bits")).stdout).unwrap();
+    let audit_json = json!({"writer_id_bits": widths, "binary_sha256": sha, "result":"pass", "evidence": audit,
                     "review":format!("fixture only {sha}"), "hashes":hashes});
     fs::write(&receipt, audit_json.to_string()).unwrap();
     fs::copy(&receipt, audit.join("g05.json")).unwrap();

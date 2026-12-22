@@ -93,6 +93,14 @@ fn digest(bytes: impl AsRef<[u8]>) -> String {
     hex
 }
 
+fn prefix(backend: &str) -> &'static str {
+    if matches!(backend, "dctl-bounded" | "dcotl-bounded") {
+        "w32-"
+    } else {
+        ""
+    }
+}
+
 fn check_complete(out: &Path, count: usize) -> Vec<Value> {
     let manifest: Value =
         serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap();
@@ -132,7 +140,17 @@ fn check_complete(out: &Path, count: usize) -> Vec<Value> {
                 let baseline = rate(group.iter().find(|r| r["backend"] == "global-try").unwrap());
                 for (i, row) in group.iter().enumerate() {
                     let backend = BACKENDS[(shift + i) % count];
-                    let id = format!("{workload}-1-{seed}-{limit}-{backend}");
+                    let id = format!("{}{workload}-1-{seed}-{limit}-{backend}", prefix(backend));
+                    let width = if prefix(backend).is_empty() {
+                        Value::Null
+                    } else {
+                        json!(32)
+                    };
+                    assert_eq!(row.get("writer_id_bits"), Some(&width));
+                    assert_eq!(
+                        manifest["schedule"]["backends"][backend].get("writer_id_bits"),
+                        Some(&width)
+                    );
                     assert_eq!(row["run_id"], id);
                     assert_eq!(row["backend"], backend);
                     assert_eq!(row["run_order"], i);
@@ -145,6 +163,7 @@ fn check_complete(out: &Path, count: usize) -> Vec<Value> {
                     assert_eq!(row["details_sha256"], digest(&details));
                     let details: Value = serde_json::from_slice(&details).unwrap();
                     assert_eq!(details["backend"], backend);
+                    assert_eq!(details.get("writer_id_bits"), Some(&width));
                     for key in ["run_id", "input_hash", "build_id", "environment_id"] {
                         assert_eq!(details[key], row[key], "{key} for {id}");
                     }
@@ -353,8 +372,8 @@ fn corrupt_seven(out: &Path, rows: &mut Vec<Value>) {
         "read8-1-11-1-global-try",
         "read8-1-11-1-multiverse-bounded",
     );
-    row_mut(rows, "read8-1-29-1-dctl-bounded")["backend"] = json!("dcotl-bounded");
-    row_mut(rows, "read8-1-29-1-dcotl-bounded")["backend_config"] = json!("wrong");
+    row_mut(rows, "w32-read8-1-29-1-dctl-bounded")["backend"] = json!("dcotl-bounded");
+    row_mut(rows, "w32-read8-1-29-1-dcotl-bounded")["backend_config"] = json!("wrong");
     row_mut(rows, "read8-1-29-1-2plsf-bounded")["run_order"] = json!(0);
     rows.retain(|r| r["run_id"] != "hot-inc-1-11-8-multiverse-bounded");
     let duplicate = row_mut(rows, "hot-inc-1-11-8-2plsf-bounded").clone();
@@ -366,7 +385,10 @@ fn corrupt_seven(out: &Path, rows: &mut Vec<Value>) {
         ("dctl-bounded", "input_hash"),
         ("dcotl-bounded", "details_sha256"),
     ] {
-        row_mut(rows, &format!("transfer-1-11-1-{backend}"))[field] = json!("wrong");
+        row_mut(
+            rows,
+            &format!("{}transfer-1-11-1-{backend}", prefix(backend)),
+        )[field] = json!("wrong");
     }
     let path = out.join("workers/private-inc-1-29-8-multiverse-bounded.json.zst");
     let mut raw: Value = serde_json::from_slice(&support::read(&path)).unwrap();
@@ -376,10 +398,10 @@ fn corrupt_seven(out: &Path, rows: &mut Vec<Value>) {
         &raw,
         row_mut(rows, "private-inc-1-29-8-multiverse-bounded"),
     );
-    let path = out.join("workers/mixed-1-29-1-dcotl-bounded.json.zst");
+    let path = out.join("workers/w32-mixed-1-29-1-dcotl-bounded.json.zst");
     let mut raw: Value = serde_json::from_slice(&support::read(&path)).unwrap();
     raw["final_cells"][0] = json!(0);
-    support::save_details(path, &raw, row_mut(rows, "mixed-1-29-1-dcotl-bounded"));
+    support::save_details(path, &raw, row_mut(rows, "w32-mixed-1-29-1-dcotl-bounded"));
 }
 
 fn check_exclusions(out: &Path, pairs: &str, report: &str) {
@@ -419,7 +441,15 @@ fn check_exclusions(out: &Path, pairs: &str, report: &str) {
     let mut seen = std::collections::BTreeSet::new();
     for line in summary.lines().skip(1) {
         let fields: Vec<_> = line.split(',').collect();
-        assert_eq!(fields.len(), 19);
+        assert_eq!(fields.len(), 20);
+        assert_eq!(
+            fields[19],
+            if prefix(fields[0]).is_empty() {
+                "NA"
+            } else {
+                "32"
+            }
+        );
         assert_eq!(fields[16], "32");
         assert_eq!(
             fields[17],
@@ -545,7 +575,7 @@ fn seven_backends_detect_mislabeled_measurements_and_keep_every_planned_conditio
 #[test]
 fn missing_baseline_counts_only_included_seeds() {
     let dir = directory("no-baseline");
-    let cfg = compact(SEVEN);
+    let cfg = compact(SMOKE);
     let axis = cfg.lines().find(|s| s.starts_with("backends = ")).unwrap();
     let out = run_suite(
         &dir,
@@ -592,7 +622,7 @@ fn worker_files_are_bound_to_the_exact_bytes_and_trial_even_for_the_same_backend
     );
 
     // The frame and its digest remain unchanged. Trailing bytes are invalid.
-    let file = out.join("workers/read8-1-29-8-dctl-bounded.json.zst");
+    let file = out.join("workers/w32-read8-1-29-8-dctl-bounded.json.zst");
     let mut bytes = fs::read(&file).unwrap();
     bytes.push(b'\n');
     fs::write(&file, &bytes).unwrap();
@@ -603,7 +633,7 @@ fn worker_files_are_bound_to_the_exact_bytes_and_trial_even_for_the_same_backend
         ("2plsf-bounded", "build_id"),
         ("multiverse-bounded", "environment_id"),
     ] {
-        let id = format!("read8-1-11-1-{backend}");
+        let id = format!("{}read8-1-11-1-{backend}", prefix(backend));
         let path = out.join(format!("workers/{id}.json.zst"));
         let mut raw: Value = serde_json::from_slice(&support::read(&path)).unwrap();
         raw[field] = json!("wrong");
@@ -679,7 +709,7 @@ fn preflight_replays_one_plan_and_checks_physical_jsonl_order_across_limits() {
     let bytes = fs::read(&path).unwrap();
     let mut plan: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(plan["mode"], "throughput");
-    assert_eq!(plan["schema_version"], 6);
+    assert_eq!(plan["schema_version"], 7);
     assert_eq!(plan["source_sha256"], digest(&cfg));
     assert_eq!(
         plan["build"]["binary_sha256"],
@@ -836,7 +866,16 @@ fn planned_execution_rechecks_adjacent_receipt_but_archive_readers_do_not() {
         true,
     );
     // A synthetic receipt stays isolated from every actual build.
+    let widths: Value = serde_json::from_slice(
+        &Command::new(&bin)
+            .arg("writer-id-bits")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
     let mut fake = json!({
+        "writer_id_bits": widths,
         "binary_sha256": sha, "result": "pass", "review": format!("test only {}", sha.to_ascii_uppercase()), "evidence": "test only",
         "hashes": {
             "stm-bench": sha, "artifact.json": sha, "expanded.rs": sha, "link.map": sha,
@@ -848,6 +887,10 @@ fn planned_execution_rechecks_adjacent_receipt_but_archive_readers_do_not() {
     run(&["plan", "--config", "test.toml", "--out", "plan"], true);
     run(&["run", "--plan", "plan", "--out", "test"], true);
     let reject = ["run", "--plan", "plan", "--out", "rejected"];
+    let mut wrong = fake.clone();
+    wrong["writer_id_bits"]["dctl-bounded"] = json!(64);
+    fs::write(&receipt, wrong.to_string()).unwrap();
+    run(&reject, false);
     for replacement in [
         format!("replaced {sha}"),
         format!("malformed 0{sha}"),
@@ -1197,4 +1240,83 @@ fn oversized_worker_errors_retain_bounded_reasons_for_each_affected_group() {
         }
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn writer_width_binds_settings_runs_details_and_pairs() {
+    let mut versions = vec![(32, 32)];
+    if cfg!(feature = "version64") {
+        versions.push((64, 64));
+    }
+    for (version, width) in versions {
+        let dir = directory("writer-width");
+        let config = compact(SEVEN)
+            .lines()
+            .map(|line| {
+                if line.starts_with("backends = ") {
+                    r#"backends = ["dctl-bounded", "dcotl-bounded"]"#
+                } else if line.starts_with("workloads = ") {
+                    r#"workloads = ["read8"]"#
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("version_bits = 32", &format!("version_bits = {version}"))
+            .replace("writer_id_bits = 32", &format!("writer_id_bits = {width}"));
+        let field = format!("writer_id_bits = {width}");
+        for replacement in [String::new(), format!("writer_id_bits = {}", 96 - width)] {
+            fs::write(dir.join("test.toml"), config.replace(&field, &replacement)).unwrap();
+            let error = invoke(
+                &dir,
+                &["plan", "--config", "test.toml", "--out", "refused"],
+                false,
+            );
+            assert!(error.contains("writer_id_bits"), "{error}");
+            assert!(!dir.join("refused").exists());
+        }
+        let out = run_suite(&dir, &config);
+        let journal = out.join("runs.jsonl");
+        let mut rows: Vec<Value> = fs::read_to_string(&journal)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let start = if version == 64 { "v64-w64-" } else { "w32-" };
+        for row in &rows {
+            assert!(row["run_id"].as_str().unwrap().starts_with(start));
+            assert_eq!(row["writer_id_bits"], width);
+        }
+        rows[0]["writer_id_bits"] = json!(96 - width);
+        rows[2].as_object_mut().unwrap().remove("writer_id_bits");
+        let path = out.join(format!(
+            "workers/{}.json.zst",
+            rows[4]["run_id"].as_str().unwrap()
+        ));
+        let mut raw: Value = serde_json::from_slice(&support::read(&path)).unwrap();
+        raw["writer_id_bits"] = json!(96 - width);
+        support::save_details(path, &raw, &mut rows[4]);
+        fs::write(
+            journal,
+            rows.iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let errors = invoke(&dir, &["verify", "test"], false);
+        assert_eq!(
+            errors.matches("run backend mismatch").count(),
+            2,
+            "{errors}"
+        );
+        assert!(errors.contains("measured backend mismatch"), "{errors}");
+        invoke(&dir, &["summarize", "test"], true);
+        let table = fs::read_to_string(out.join("paired.csv")).unwrap();
+        assert_eq!(table.lines().count(), 5);
+        for line in table.lines().skip(1) {
+            assert!(line.ends_with(&format!(",{width}")));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

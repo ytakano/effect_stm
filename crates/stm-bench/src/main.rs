@@ -21,6 +21,7 @@ mod schedule;
 mod stats;
 mod summary;
 mod verify;
+mod writer;
 
 use anyhow::{Context, Result, bail, ensure};
 use budget::{Binding, Budget, RootLock};
@@ -417,6 +418,10 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
+        [cmd] if cmd == "writer-id-bits" => {
+            println!("{}", serde_json::to_string(&writer::inventory())?);
+            Ok(())
+        }
         #[cfg(all(feature = "explicit-layout", target_os = "linux"))]
         [cmd, options @ ..] if cmd == "controlled" => controlled::command(options),
         #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]

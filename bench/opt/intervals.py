@@ -54,7 +54,8 @@ def segment_pairs(pair):
 
 def fixed_pairs(pair, seed):
     for group, row in fixed.pairs(pair["base"], pair["candidate"], seed):
-        mode, bits, _, backend, workload, workers, limit, operation, metric = group
+        mode, bits, _, writer_bits, backend, workload, workers, limit, operation, metric = group
+        require(writer_bits is None, "unexpected writer ID width in the three-backend suite")
         require(row[1] == seed, "seed")
         if operation == "all" and (mode, metric) in FIXED:
             yield ("fixed", bits, backend, workload, workers, limit, FIXED[mode, metric]), row[-1]

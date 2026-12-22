@@ -42,6 +42,10 @@ pub struct Config {
     pub read_cap: usize,
     pub write_cap: usize,
     pub version_bits: u32,
+    // TOML cannot represent a null width. A missing key in the source
+    // becomes explicit null in a resolved manifest for non-writer suites.
+    #[serde(default = "crate::writer::missing", deserialize_with = "config_width")]
+    pub writer_id_bits: Option<u32>,
     pub ordering: String,
     pub backoff: String,
 }
@@ -208,32 +212,45 @@ pub(crate) fn check_counter_bound(id: &str, bits: u32, requests: u64, attempts: 
     Ok(())
 }
 
+fn config_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    match Option::<u32>::deserialize(d)? {
+        value @ (None | Some(32 | 64)) => Ok(value),
+        _ => Err(serde::de::Error::custom("invalid writer_id_bits")),
+    }
+}
+
 fn check_writer_ids(cfg: &Config) -> Result<()> {
-    let variants = cfg
-        .backends
-        .iter()
-        .filter(|s| matches!(s.as_str(), "dctl-bounded" | "dcotl-bounded"))
-        .count();
+    // The command runs one resolved mode. Resume starts a fresh process
+    // and can repeat at most the entire schedule, including every warmup.
     let workers = cfg
         .workers
         .iter()
-        .copied()
-        .try_fold(0usize, usize::checked_add)
+        .try_fold(0u64, |sum, &n| sum.checked_add(n as u64))
         .context("worker count overflow")?;
-    let total = [
-        variants,
-        workers,
-        cfg.max_attempts.len(),
-        cfg.workloads.len(),
-        cfg.seeds.len(),
-        2,
-    ]
-    .into_iter()
-    .try_fold(1u64, |n, axis| n.checked_mul(u64::try_from(axis).ok()?))
-    .context("writer ID count overflow")?;
+    let mut ids = crate::writer::Budget::default();
+    let mut selected = false;
+    for backend in &cfg.backends {
+        if let Some(bits) = crate::writer::bits(backend, cfg.version_bits) {
+            selected = true;
+            ensure!(
+                cfg.writer_id_bits == Some(bits),
+                "{backend} requires writer_id_bits = {bits}"
+            );
+            ids.add(
+                bits,
+                &[
+                    workers,
+                    cfg.max_attempts.len() as u64,
+                    cfg.workloads.len() as u64,
+                    cfg.seeds.len() as u64,
+                    2,
+                ],
+            )?;
+        }
+    }
     ensure!(
-        total < u64::from(u32::MAX),
-        "process-wide writer ID exhaustion"
+        selected || cfg.writer_id_bits.is_none() || cfg.writer_id_bits == crate::writer::missing(),
+        "writer_id_bits without DCTL or DCOTL"
     );
     Ok(())
 }
@@ -275,6 +292,9 @@ impl Config {
                     && self.requests_per_worker == 100_000,
                 "invalid full suite"
             );
+        }
+        if self.writer_id_bits == crate::writer::missing() {
+            self.writer_id_bits = None;
         }
         self.modes = vec![mode];
         self.validate()?;
@@ -391,9 +411,6 @@ impl Config {
         .try_fold(1usize, usize::checked_mul)
         .context("suite size overflow")?;
         ensure!(rows <= 100_000, "suite too large");
-        // One invocation executes one suite, with one scratch per worker and
-        // separate warmup and measured stores. Both DCTL variants and both
-        // widths draw from the same non-recycling 32-bit ID allocator.
         check_writer_ids(self)?;
 
         Ok(())
@@ -436,8 +453,9 @@ impl Group {
     }
     pub fn id(self, limit: u32, backend: &str, bits: u32) -> String {
         format!(
-            "{}{}-{}-{}-{limit}-{backend}",
+            "{}{}{}-{}-{}-{limit}-{backend}",
             if bits == 64 { "v64-" } else { "" },
+            crate::writer::bits(backend, bits).map_or_else(String::new, |bits| format!("w{bits}-")),
             self.workload.name(),
             self.workers,
             self.seed
@@ -645,7 +663,7 @@ mod tests {
         let shared = |source: &'static str| {
             source
                 .lines()
-                .filter(|s| !s.starts_with("backends = "))
+                .filter(|s| !s.starts_with("backends = ") && !s.starts_with("writer_id_bits = "))
                 .collect::<Vec<_>>()
         };
         assert_eq!(shared(base), shared(seven));
@@ -807,6 +825,8 @@ fn version_selection_preserves_the_attempt_limit_and_shared_id_budget() {
         assert!(cfg.validate().is_err());
     }
     // Isolate ID accounting from parser limits with synthetic worker counts.
+    cfg.version_bits = 32;
+    cfg.writer_id_bits = Some(32);
     cfg.backends = vec!["dctl-bounded".into(), "dcotl-bounded".into()];
     cfg.seeds = vec![1];
     cfg.workers = vec![1, (u32::MAX as usize / 4) - 1];
@@ -815,6 +835,16 @@ fn version_selection_preserves_the_attempt_limit_and_shared_id_budget() {
     assert!(check_writer_ids(&cfg).is_err());
     cfg.backends.pop();
     assert!(check_writer_ids(&cfg).is_ok());
+    #[cfg(feature = "version64")]
+    {
+        cfg.version_bits = 64;
+        cfg.writer_id_bits = Some(stm_backends::DctlWide::WRITER_ID_BITS);
+        cfg.workers = vec![1 << 31];
+        assert_eq!(
+            check_writer_ids(&cfg).is_ok(),
+            cfg.writer_id_bits == Some(64)
+        );
+    }
     cfg.workers = vec![1, usize::MAX];
     assert!(check_writer_ids(&cfg).is_err());
 }

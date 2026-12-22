@@ -27,6 +27,8 @@ pub struct Schedule {
 pub struct PlannedBackend {
     pub measured_id: String,
     pub backend_version_bits: Option<u32>,
+    #[serde(default = "crate::writer::missing")]
+    pub writer_id_bits: Option<u32>,
     pub geometry: crate::measure::Geometry,
 }
 
@@ -61,6 +63,7 @@ impl Schedule {
                     PlannedBackend {
                         measured_id: backend.measured_id.into(),
                         backend_version_bits: backend.backend_version_bits,
+                        writer_id_bits: backend.writer_id_bits,
                         geometry: backend.geometry(cfg.read_cap),
                     },
                 );

@@ -89,7 +89,7 @@ mod release {
                 .lines()
                 .find(|s| s.starts_with("backends = "))
                 .unwrap();
-            config = config.replace(old, &format!("backends = {list}]"));
+            config = config.replace(old, &format!("backends = {list}]\nwriter_id_bits = 32"));
         }
         fs::write(path, config).unwrap();
         f.plan("store/a");
@@ -199,6 +199,35 @@ mod release {
         excluded(&f, "store/done", "compressed length mismatch");
         resume(&f, "store/done", "store/repaired", &ids[..6]);
         check_tables(&f, "store/repaired");
+    }
+
+    #[test]
+    #[cfg(not(feature = "diagnostic"))]
+    fn incompatible_writer_width_is_not_a_remeasurement_candidate() {
+        let f = fixture("resume-writer", true);
+        let root = f.0.join("store/out");
+        let log = root.join("runs.jsonl");
+        let mut rows = lines(&log);
+        let mut row: Value = serde_json::from_str(&rows[3]).unwrap();
+        assert_eq!(row["writer_id_bits"], 32);
+        let save = |lines: &mut Vec<String>, row: &Value| {
+            lines[3] = format!("{row}\n");
+            fs::write(&log, lines.concat()).unwrap();
+            refused(&f, "store/out", "incompatible");
+        };
+        row["writer_id_bits"] = json!(64);
+        save(&mut rows, &row);
+        row.as_object_mut().unwrap().remove("writer_id_bits");
+        save(&mut rows, &row);
+        row["writer_id_bits"] = json!(32);
+        let file = root.join(format!(
+            "workers/{}.json.zst",
+            row["run_id"].as_str().unwrap()
+        ));
+        let mut raw: Value = serde_json::from_slice(&crate::support::read(&file)).unwrap();
+        raw.as_object_mut().unwrap().remove("writer_id_bits");
+        crate::support::save_details(&file, &raw, &mut row);
+        save(&mut rows, &row);
     }
 
     #[test]
@@ -394,12 +423,13 @@ mod release {
             "run_order",
             "version_bits",
             "backend_version_bits",
+            "writer_id_bits",
             "measured_id",
         ] {
             let mut row: Value = serde_json::from_str(&rows[0]).unwrap();
             row[field] = match field {
                 "run_order" => json!(1),
-                "version_bits" | "backend_version_bits" => json!(64),
+                "version_bits" | "backend_version_bits" | "writer_id_bits" => json!(64),
                 _ => json!("other"),
             };
             fs::write(&log, format!("{row}\n{}", rows[1..].concat())).unwrap();

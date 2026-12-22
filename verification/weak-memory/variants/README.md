@@ -23,7 +23,7 @@ CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 python3 -B verification/weak-memory/varia
 ルート相対パスからファイル内容の SHA-256 への対応表、`sha256` はその表を
 Python の `json.dumps(files, sort_keys=True, separators=(",", ":"))` で
 ASCII に直列化したバイト列の SHA-256 とする。
-今回の基本・追加検査で期待する `copied.sha256` は
+旧 WM2 で記録した `copied.sha256` は
 `f5a127e6e5affa95841782cd7b6dd67b107437f76919e429c83bbd3ac74a18bd`。
 
 同じ引数に `--check-inputs` を加えると、現在のソースから一時コピーを再構成し、
@@ -45,7 +45,9 @@ Cargo を起動せずに両状態を照合する。記録の欠落や不一致�
 | `multiverse` | publish の最終 seq |
 
 `version64` を有効にして32・64ビット版を同じバイナリで検査する。
-Global に版幅はなく、DCTL・DCOTL・2PLSF の writer は両幅とも32ビット。
+Global に版幅はなく、2PLSF の writer は両幅とも32ビット。
+DCTL・DCOTL の [writer](../../../crates/stm-backends/src/dctl/writer.rs) は現在、版と同幅である。
+以下の旧 WM2 の結果は両幅とも ID 32 のもの。ID 64 は再検証まで WM3 から除外する。
 方式別・ホスト単体試験、C01〜C10、区画、保守、失敗・再利用と共有履歴を
 記録しない並行試験を含む。実行したテスト名と絞り込みは
 `results/wm/expanded/<ID>/test.log`、実装差分は同じ場所の `candidate.patch` に保存する。

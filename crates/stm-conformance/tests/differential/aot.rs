@@ -143,6 +143,7 @@ pub(super) fn fault(error: Error) -> Fault {
         Error::Arithmetic => Fault::Arithmetic,
         Error::Budget => Fault::Budget,
         Error::VersionExhausted => Fault::VersionExhausted,
+        Error::WriterIdExhausted => Fault::WriterIdExhausted,
         Error::InvalidRef => Fault::InvalidRef,
         Error::GenerationExhausted => Fault::GenerationExhausted,
         Error::OutOfBounds => Fault::OutOfBounds,

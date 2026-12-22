@@ -62,6 +62,8 @@ struct Request {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Job {
+    #[serde(default = "crate::writer::missing")]
+    writer_id_bits: Option<u32>,
     backend: String,
     attempts: Option<u32>,
 }
@@ -105,6 +107,7 @@ struct Row {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Calibration {
+    writer_id_bits: u32,
     counts: Vec<(Condition, usize)>,
     anchor: Option<Condition>,
 }

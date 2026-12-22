@@ -212,6 +212,7 @@ fn reduce(g: &Group, policy: Policy, inputs: &Inputs, row: &Row) -> Result<Metri
 
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 struct Key {
+    writer_id_bits: Option<u32>,
     condition: Condition,
     mode: Mode,
     backend: String,
@@ -309,6 +310,7 @@ fn aggregates(out: &Path, pairs: &Pairs, stage: Stage) -> Result<()> {
             }
             let Some(other) = pairs.get(&Key {
                 backend: backend.into(),
+                writer_id_bits: crate::writer::bits(backend, 32),
                 ..key.clone()
             }) else {
                 continue;
@@ -325,7 +327,7 @@ fn aggregates(out: &Path, pairs: &Pairs, stage: Stage) -> Result<()> {
             writeln!(
                 cross,
                 "{}",
-                json!({"left":key,"right":backend,"ratio_of_ratios":ratios,"difference_of_deltas":deltas})
+                json!({"left":key,"right":backend,"right_writer_id_bits":crate::writer::bits(backend, 32),"ratio_of_ratios":ratios,"difference_of_deltas":deltas})
             )?;
         }
     }
@@ -335,6 +337,7 @@ fn aggregates(out: &Path, pairs: &Pairs, stage: Stage) -> Result<()> {
         let choices: Vec<_> = selection
             .into_iter()
             .map(|((backend, condition), reasons)| schedule::Selection {
+                writer_id_bits: crate::writer::bits(&backend, 32),
                 backend,
                 condition,
                 reasons,
@@ -392,6 +395,7 @@ pub(super) fn write(dirs: &[String], out: &Path) -> Result<()> {
                         condition: g.condition.clone(),
                         mode: g.mode,
                         backend: g.backend.clone(),
+                        writer_id_bits: g.writer_id_bits,
                         policy,
                     })
                     .or_default();
@@ -445,6 +449,7 @@ pub(super) fn write(dirs: &[String], out: &Path) -> Result<()> {
                     condition: g.condition.clone(),
                     mode: g.mode,
                     backend: g.backend.clone(),
+                    writer_id_bits: g.writer_id_bits,
                     policy: m.policy,
                 };
                 let pair = Pair::new(m, base).filter(|_| comparable);
@@ -488,6 +493,7 @@ mod tests {
             },
             mode: Mode::Throughput,
             backend: "global-try".into(),
+            writer_id_bits: None,
             policy: Policy::Bitmap,
         };
         let range10 = |x| range(std::iter::repeat_n(x, 10));
@@ -529,6 +535,7 @@ mod tests {
             mode: Mode::Latency,
             seed: 1,
             backend: "dctl-bounded".into(),
+            writer_id_bits: Some(32),
             policies: POLICIES,
             input_hash: String::new(),
         };

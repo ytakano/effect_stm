@@ -25,6 +25,8 @@ pub(super) enum Stage {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Selection {
+    #[serde(default = "crate::writer::missing")]
+    pub writer_id_bits: Option<u32>,
     pub backend: String,
     pub condition: Condition,
     pub reasons: Vec<String>,
@@ -116,6 +118,30 @@ fn order<T: Copy, const N: usize>(mut items: [T; N], index: usize) -> [T; N] {
     items
 }
 
+// Each process runs at most one plan, including on resume. A diagnostic
+// wrapper owns one underlying scratch. Offline verification constructs none.
+fn count_ids(ids: &mut crate::writer::Budget, bits: u32, c: &Condition) -> Result<()> {
+    let policies = POLICIES.len() as u64;
+    if c.kind == Kind::Steady {
+        // Setup, snapshot and one context per worker, twice with warmup.
+        let contexts = (c.requests.len() as u64)
+            .checked_add(2)
+            .context("too many workers")?;
+        return ids.add(bits, &[policies, 2, contexts]);
+    }
+    // Every warmup/sample builds a store, takes a snapshot and creates
+    // both grow and trim managers. Grow also runs a user request. Trim
+    // needs a second snapshot and a preparatory user and grow manager.
+    let fixed = if c.kind == Kind::Grow { 5 } else { 7 };
+    let contexts = (c.readers as u64)
+        .checked_add(fixed)
+        .context("too many readers")?;
+    let samples = (c.samples as u64)
+        .checked_add(1)
+        .context("too many samples")?;
+    ids.add(bits, &[policies, samples, contexts])
+}
+
 fn groups(
     stage: Stage,
     mode: Mode,
@@ -133,6 +159,7 @@ fn groups(
         base.attempts = 1;
         ensure!(
             BACKENDS.contains(&s.backend.as_str())
+                && s.writer_id_bits == crate::writer::bits(&s.backend, 32)
                 && cases.contains(&base)
                 && matches!(s.condition.attempts, 1 | 8)
                 && !s.reasons.is_empty()
@@ -150,6 +177,7 @@ fn groups(
         Stage::Detail => 201..=210,
     };
     let mut groups = Vec::new();
+    let mut ids = crate::writer::Budget::default();
     for (index, seed) in seeds.enumerate() {
         for case in &cases {
             let mut c = case.clone();
@@ -176,7 +204,12 @@ fn groups(
                         + c.requests.iter().sum::<usize>() as u64
                         + c.readers as u64 * 1_000_000;
                     check_counter_bound(backend, 32, count, count * 8)?;
+                    let writer_id_bits = crate::writer::bits(backend, 32);
+                    if let Some(bits) = writer_id_bits {
+                        count_ids(&mut ids, bits, &c)?;
+                    }
                     groups.push(Group {
+                        writer_id_bits,
                         condition: c.clone(),
                         mode,
                         seed,
@@ -235,7 +268,7 @@ impl Plan {
     ) -> Result<Self> {
         let binary = crate::metadata::binary_sha256()?;
         let mut p = Self {
-            schema: "pool-v1".into(),
+            schema: "pool-v2".into(),
             source,
             stage,
             mode,
@@ -256,12 +289,15 @@ impl Plan {
     }
     pub(super) fn resolve(&mut self) -> Result<()> {
         // v1 fixes all axes. Reject even plausible edits to avoid mixing protocols.
+        let source = toml::from_str::<toml::Value>(&self.source)?;
         ensure!(
-            toml::from_str::<toml::Value>(&self.source)? == toml::from_str::<toml::Value>(CONFIG)?,
+            source == toml::from_str::<toml::Value>(CONFIG)?
+                && source["version_bits"].as_integer() == Some(32)
+                && source["writer_id_bits"].as_integer() == Some(32),
             "expected pool protocol v1"
         );
         ensure!(
-            self.schema == "pool-v1"
+            self.schema == "pool-v2"
                 && self.programs == programs()
                 && self.compiler == env!("GENERATOR_REVISION")
                 && self.revision == env!("POOL_SOURCE"),
@@ -327,6 +363,22 @@ impl Plan {
 mod tests {
     use super::*;
     #[test]
+    fn preflight_counts_every_warmup_manager_reader_and_policy() -> Result<()> {
+        for c in cases(true, 2) {
+            let count = match c.kind {
+                Kind::Steady => 10 * (2 + c.requests.len() as u64),
+                Kind::Grow => 15 * (5 + c.readers as u64),
+                Kind::Trim => 15 * (7 + c.readers as u64),
+            };
+            let mut ids = crate::writer::Budget::default();
+            ids.add(32, &[u64::from(u32::MAX) - 1 - count])?;
+            count_ids(&mut ids, 32, &c)?;
+            assert!(ids.add(32, &[1]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn exact_matrix_and_order() -> Result<()> {
         let mut counts = [0; 2];
         for mode in [Mode::Throughput, Mode::Latency, Mode::Diagnostic] {
@@ -369,6 +421,7 @@ mod tests {
             }
             selection.push(Selection {
                 backend: BACKENDS[0].into(),
+                writer_id_bits: None,
                 condition: c,
                 reasons: vec!["p95".into()],
             });

@@ -15,7 +15,7 @@ else:
 def sample(commits=90, elapsed=100, p99="100", **changes):
     row = dict.fromkeys(run.SAME, 1)
     row.update(run_id="r", status="ok", elapsed_ns=elapsed, commits=commits, requests=100,
-               mode="throughput", version_bits=32, backend_version_bits=32,
+               mode="throughput", version_bits=32, backend_version_bits=32, writer_id_bits=None, schema_version=7,
                backend="tl2-bounded", measured_id="tl2-bounded", workload="read8",
                input_hash="input", generator_id="old")
     row.update(changes)
@@ -76,7 +76,7 @@ class ComparisonTest(unittest.TestCase):
         other = {key: sample(generator_id="new")}
         self.assertEqual(len(list(run.pairs(base, other, 1))), 2)
         for peer in ({}, {("r", "read8"): sample()}, {key: sample(input_hash="other")},
-                     {key: sample(program_hash="other")}, {key: sample(run_order=2)}):
+                     {key: sample(writer_id_bits=32)}, {key: sample(program_hash="other")}, {key: sample(run_order=2)}):
             with self.assertRaises(ValueError):
                 list(run.pairs(base, peer, 1))
 
@@ -88,9 +88,9 @@ class ComparisonTest(unittest.TestCase):
             journal = path / "runs.jsonl"
             row = json.dumps(sample()[0]) + "\n"
             journal.write_text(row)
-            header = "run_id,operation,input_hash,requests,commits\nr,all,input,100,90\n"
+            header = "run_id,operation,input_hash,requests,commits,writer_id_bits\nr,all,input,100,90,NA\n"
             for count in (0, 1, 2):
-                (path / "paired.csv").write_text(header + "r,read8,input,100,90\n" * count)
+                (path / "paired.csv").write_text(header + "r,read8,input,100,90,NA\n" * count)
                 if count == 1:
                     self.assertEqual(len(run.operations(path, manifest, 32, path)), 2)
                 else:

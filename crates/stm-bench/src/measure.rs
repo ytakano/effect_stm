@@ -81,6 +81,7 @@ pub struct Registration {
     pub update_only_conflicts: &'static [Reason],
     offsets: Offsets,
     pub backend_version_bits: Option<u32>,
+    pub writer_id_bits: Option<u32>,
     store: TypeLayout,
     cell: TypeLayout,
     worker_layout: fn(usize) -> (TypeLayout, TypeLayout),
@@ -98,6 +99,7 @@ fn registration<B: stm::spi::SegmentedBackend>(
     Registration {
         id,
         backend_version_bits,
+        writer_id_bits: backend_version_bits.and_then(|bits| crate::writer::bits(id, bits)),
         store: TypeLayout::of::<B::Store<N>>(),
         cell: TypeLayout::of::<B::Cell>(),
         worker_layout: worker_layout::<B>,
@@ -686,6 +688,8 @@ impl Output {
 pub struct Measurement {
     pub version_bits: u32,
     pub backend_version_bits: Option<u32>,
+    #[serde(default = "crate::writer::missing")]
+    pub writer_id_bits: Option<u32>,
     pub mode: Mode,
     pub measured_id: String,
     pub backend: String,
@@ -1068,6 +1072,7 @@ fn measure<S: Benchmark, const LATENCY: bool>(
         backend: trial.backend.id.to_owned(),
         version_bits: trial.manifest.config.version_bits,
         backend_version_bits: trial.backend.backend_version_bits,
+        writer_id_bits: trial.backend.writer_id_bits,
         measured_id: S::Backend::ID.to_owned(),
         mode: trial.manifest.mode,
         run_id: trial.id(),
@@ -1248,6 +1253,33 @@ fn retry_reasons_preserve_the_saved_json_and_histogram() {
         assert_eq!(json["last_conflicts"][reason], 1);
     }
     assert_eq!(serde_json::from_value::<Worker>(json).unwrap(), worker);
+}
+
+#[test]
+fn faults_keep_exhaustion_causes_and_prior_conflicts() {
+    let mut output = Output::new::<false>(0, 2).unwrap();
+    for (i, fault) in [stm::Fault::WriterIdExhausted, stm::Fault::VersionExhausted]
+        .into_iter()
+        .enumerate()
+    {
+        output.reports[i] = Outcome {
+            result: Err(Failure::Stm(fault)),
+            attempts: 2,
+            conflicts: 1,
+        };
+    }
+    let stats = output.stats(0);
+    assert_eq!(
+        stats.errors,
+        BTreeMap::from([
+            ("WriterIdExhausted".into(), 1),
+            ("VersionExhausted".into(), 1)
+        ])
+    );
+    assert_eq!(stats.attempts, [2; 2]);
+    assert_eq!(stats.conflicts, [1; 2]);
+    assert_eq!(stats.nonfinal_conflicts, [1; 2]);
+    assert_eq!(stats.retry_limit, 0);
 }
 
 #[test]

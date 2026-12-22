@@ -13,7 +13,14 @@ typedef uint64_t word;
 #error Select 32 or 64 bit metadata
 #endif
 #define MAX_CLOCK ((word)-1)
-#define LOCKED UINT32_MAX
+#define LOCKED ((word)-1)
+// On wide stores the two owners differ only above bit 31.
+#define A_ID ((word)1)
+#if BITS == 64
+#define B_ID ((word)0x100000001ULL)
+#else
+#define B_ID ((word)2)
+#endif
 enum scenario {
     INC, SKEW, PAIR, REVERSE, CANCEL, REPEAT, BLIND, SELF, PEER, EXTERNAL, TORN, LIMIT, NEXT
 };
@@ -23,11 +30,11 @@ enum status {
 };
 
 struct stamp {
-    uint32_t writer;
+    word writer;
     word version;
 };
 struct trace {
-    uint32_t me;
+    word me;
     word start, published;
     bool returned[2], writes[2], ticked;
     uint32_t observed[2], pending[2];
@@ -36,9 +43,10 @@ struct trace {
     unsigned acquired;
 };
 
-// A, B have distinct scratch IDs 1, 2. Each has at most two attempts.
+// A, B have distinct scratch IDs A_ID, B_ID. Each has at most two attempts.
 static struct trace a, a2, b, b2;
-static _Atomic uint32_t value[2], owner[2];
+static _Atomic uint32_t value[2];
+static _Atomic word owner[2];
 static _Atomic word version[2], clock_word;
 
 static bool visible(struct trace *t, const struct stamp *s)
@@ -48,7 +56,7 @@ static bool visible(struct trace *t, const struct stamp *s)
 
 static bool read_cell(struct trace *t, unsigned i)
 {
-    uint32_t before = atomic_load(&owner[i]);
+    word before = atomic_load(&owner[i]);
     if (before == LOCKED) {
         t->result = READ_BUSY;
         return false;
@@ -73,7 +81,7 @@ static bool acquire(struct trace *t, unsigned i)
 {
     if (!t->writes[i])
         return true;
-    uint32_t w = atomic_load(&owner[i]);
+    word w = atomic_load(&owner[i]);
     if (w == LOCKED) {
         t->result = BUSY;
         return false;
@@ -95,7 +103,7 @@ static bool validate(struct trace *t, unsigned i)
 {
     if (!t->returned[i])
         return true;
-    uint32_t w = atomic_load(&owner[i]);
+    word w = atomic_load(&owner[i]);
     if (w == LOCKED) {
         if (t->writes[i]) {
             bool same_id = t->read[i].writer == t->saved[i].writer;
@@ -146,7 +154,7 @@ static void publish(struct trace *t, unsigned i)
 static void commit(struct trace *t)
 {
     // Sorted write set. Only SKEW can read y before x.
-    unsigned first = CASE == SKEW ? t->me - 1 : 0;
+    unsigned first = CASE == SKEW && t->me == B_ID;
     if (acquire(t, 0) && acquire(t, 1) && validate(t, first) && validate(t, 1 - first)) {
         word now = atomic_load(&clock_word);
         if (now < MAX_CLOCK) {
@@ -184,7 +192,7 @@ static void put(struct trace *t, unsigned i, uint32_t data)
 
 static void attempt(struct trace *t, unsigned me, bool second)
 {
-    t->me = me;
+    t->me = me == 1 ? A_ID : B_ID;
     t->start = atomic_load(&clock_word);
     unsigned own = me - 1;
     if (CASE == INC) {
@@ -256,11 +264,11 @@ static struct state initial(void)
         s.y = 100 - s.x;
     }
     if (CASE == SELF || CASE == TORN)
-        s.sy = (struct stamp){1, 1};
+        s.sy = (struct stamp){A_ID, 1};
     if (CASE == PEER || CASE == EXTERNAL)
-        s.sy = (struct stamp){2, 1};
+        s.sy = (struct stamp){B_ID, 1};
     if (CASE == LIMIT)
-        s.sy = (struct stamp){2, MAX_CLOCK - 1};
+        s.sy = (struct stamp){B_ID, MAX_CLOCK - 1};
     return s;
 }
 

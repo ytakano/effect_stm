@@ -117,6 +117,8 @@ def count(rows, name):
             continue
         workload = op if pins else row["workload"]
         width = None if pins else row["version_bits"]
+        if not pins and row["writer_id_bits"] != "NA":
+            raise ValueError("unexpected writer ID width")
         if not pins and row["backend_version_bits"] != ("NA" if backend == "global-try" else width):
             raise ValueError("inconsistent version width")
         key = (backend, width), workload, row["workers"], row["max_attempts"], scope

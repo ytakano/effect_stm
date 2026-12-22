@@ -62,6 +62,8 @@ struct Condition {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Group {
+    #[serde(default = "crate::writer::missing")]
+    writer_id_bits: Option<u32>,
     condition: Condition,
     mode: Mode,
     seed: u64,

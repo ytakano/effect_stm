@@ -51,6 +51,55 @@ pub trait Observer: Send + Sync + 'static {
     ))]
     const COUNTER_LIMIT: u64 = u64::MAX;
 
+    /// Simulate exhaustion without modifying the process-wide issuer.
+    #[cfg(all(
+        feature = "test-hooks",
+        any(feature = "dctl-bounded", feature = "dcotl-bounded")
+    ))]
+    fn writer_ids_exhausted() -> bool {
+        false
+    }
+
+    /// Simulate losing all setup attempts so that begin must allocate.
+    #[cfg(all(
+        feature = "test-hooks",
+        any(feature = "dctl-bounded", feature = "dcotl-bounded")
+    ))]
+    fn defer_writer_id() -> bool {
+        false
+    }
+
+    /// Use an isolated issuer for boundary tests. Start at a nonzero
+    /// ID, never rewind it, and use the same issuer for every scratch that
+    /// can touch those stores, including via other observers or diagnostics.
+    /// Never mix these fixtures with native stores, segments or scratch.
+    #[cfg(all(
+        feature = "test-hooks",
+        any(feature = "dctl-bounded", feature = "dcotl-bounded")
+    ))]
+    fn writer_ids_32() -> Option<&'static AtomicU32> {
+        None
+    }
+
+    /// As for `writer_ids_32`, for a separate group of wide fixtures.
+    #[cfg(all(
+        feature = "test-hooks",
+        feature = "version64",
+        target_has_atomic = "64",
+        any(feature = "dctl-bounded", feature = "dcotl-bounded")
+    ))]
+    fn writer_ids_64() -> Option<&'static core::sync::atomic::AtomicU64> {
+        None
+    }
+
+    /// One operation on a DCTL/DCOTL cell's writer/lock word. Distinguish
+    /// this position from an equal clock, version or value in the trace.
+    #[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
+    #[inline]
+    fn writer_step(step: Step) {
+        Self::step(step);
+    }
+
     fn step(step: Step);
 }
 
@@ -109,52 +158,6 @@ pub fn cas<H: Observer>(word: &AtomicU32, old: u32, new: u32) -> Result<u32, u32
     let result = word.compare_exchange(old, new, SeqCst, SeqCst);
     H::step(Step::Cas(result));
     result
-}
-
-// All DCTL and DCOTL stores, diagnostics and widths share one writer ID space.
-#[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
-pub static NEXT_ID: AtomicU32 = AtomicU32::new(1);
-
-/// Keep test schedules reproducible across allocations of process-wide IDs.
-/// The observer sees 0 (initial), 1 (self), 2 (other) or MAX (locked).
-/// Only the trace is projected. All comparisons use the actual ID.
-#[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
-pub struct Writer<'a> {
-    pub word: &'a AtomicU32,
-    pub me: u32,
-}
-
-#[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
-impl Writer<'_> {
-    fn label(&self, writer: u32) -> u32 {
-        match writer {
-            0 | u32::MAX => writer,
-            id if id == self.me => 1,
-            _ => 2,
-        }
-    }
-
-    #[inline]
-    pub fn load<H: Observer>(&self) -> u32 {
-        let writer = self.word.load(SeqCst);
-        H::step(Step::Load(self.label(writer)));
-        writer
-    }
-
-    #[inline]
-    pub fn store<H: Observer>(&self, writer: u32) {
-        self.word.store(writer, SeqCst);
-        H::step(Step::Store(self.label(writer)));
-    }
-
-    #[inline]
-    pub fn cas<H: Observer>(&self, old: u32, new: u32) -> Result<u32, u32> {
-        let result = self.word.compare_exchange(old, new, SeqCst, SeqCst);
-        H::step(Step::Cas(
-            result.map(|v| self.label(v)).map_err(|v| self.label(v)),
-        ));
-        result
-    }
 }
 
 // The old masks are unused, allowing native single-instruction bit updates.
