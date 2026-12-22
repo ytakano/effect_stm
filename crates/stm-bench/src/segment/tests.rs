@@ -120,11 +120,11 @@ fn startup_failure_cancels_waiting_peer() {
 }
 
 fn record_replay(job: &Job) -> Result<Value> {
-    let inputs = job.inputs();
-    let (row, raw) = dispatch(job, &inputs, None)?;
+    let raw = Raw::measure(job.clone(), job.inputs(), "test".into())?;
+    let row = raw.check()?;
     let bytes = serde_json::to_vec(&raw)?;
     assert!(bytes.len() <= 2048 * job.requests * job.cpus.len() + 262144);
-    let replay = dispatch(job, &inputs, Some(serde_json::from_slice(&bytes)?))?.0;
+    let replay = serde_json::from_slice::<Raw>(&bytes)?.check()?;
     assert_eq!(row, replay);
     Ok(row)
 }
@@ -132,13 +132,40 @@ fn record_replay(job: &Job) -> Result<Value> {
 fn replay_rejects_bad_results_or_header() -> Result<()> {
     let j = job(Workload::Sum);
     let inputs = j.inputs();
-    let (_, Data::Normal(mut raw)) = dispatch(&j, &inputs, None)? else {
+    let mut record = Raw::measure(j, inputs, "test".into())?;
+    let Data::Normal(raw) = &mut record.data else {
         unreachable!()
     };
     raw.workers[0].slots[0].conflicts = u32::MAX;
-    assert!(raw.check(&j, &inputs).is_err());
+    assert!(raw.check(&record.job, &record.inputs).is_err());
     raw.workers[0].slots[0].conflicts = 0;
     raw.image.header.as_mut().unwrap()[stm::segmented::header::USED_BYTES] ^= 1;
-    assert!(dispatch(&j, &inputs, Some(Data::Normal(raw))).is_err());
+    assert!(record.check().is_err());
+    Ok(())
+}
+
+#[test]
+fn invalid_completed_sample_is_saved_before_validation() -> Result<()> {
+    let j = job(Workload::Sum);
+    let inputs = j.inputs();
+    let mut record = Raw::measure(j, inputs, "test".into())?;
+    let Data::Normal(raw) = &mut record.data else {
+        unreachable!()
+    };
+    raw.image.header = None;
+    let path = std::env::temp_dir().join(format!("stm-segment-bad-{}.zst", std::process::id()));
+    let error = record.save_and_check(&path).unwrap_err();
+    assert_eq!(error.to_string(), "missing segment header");
+    let contents = std::fs::read(&path)?;
+    std::fs::remove_file(path)?;
+    let bytes = zstd::decode_all(&contents[..])?;
+    assert_eq!(bytes, serde_json::to_vec(&record)?);
+    assert_eq!(
+        serde_json::from_slice::<Raw>(&bytes)?
+            .check()
+            .unwrap_err()
+            .to_string(),
+        error.to_string()
+    );
     Ok(())
 }

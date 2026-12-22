@@ -48,6 +48,7 @@ impl Workload {
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
 #[serde(deny_unknown_fields)]
 struct Job {
     backend: String,
@@ -158,19 +159,13 @@ pub(crate) fn sample(spec: &str, replay: bool) -> Result<()> {
             raw.job == job && raw.build_id == build_id && raw.inputs == inputs,
             "segment recording mismatch"
         );
-        (dispatch(&job, &inputs, Some(raw.data))?.0, archive)
+        (raw.check()?, archive)
     } else {
         if let Some(cpu) = job.control {
             pin(cpu)?;
         }
-        let (result, data) = dispatch(&job, &inputs, None)?;
-        let archive = crate::ordering::save_raw(&Raw {
-            job,
-            build_id: build_id.clone(),
-            inputs,
-            data,
-        })?;
-        (result, archive)
+        let raw = Raw::measure(job, inputs, build_id.clone())?;
+        raw.save_and_check(&crate::ordering::raw_path()?)?
     };
     result["archive"] = json!(archive);
     result["build_id"] = json!(build_id);
@@ -178,34 +173,66 @@ pub(crate) fn sample(spec: &str, replay: bool) -> Result<()> {
     Ok(())
 }
 
-fn dispatch(job: &Job, inputs: &[Vec<Op>], saved: Option<Data>) -> Result<(Value, Data)> {
-    use stm_backends::*;
-    macro_rules! backend {
-        ($normal:ty,$diagnostic:ty) => {{
-            #[cfg(feature = "diagnostic")]
-            type B = diagnostic::Probe<$diagnostic>;
-            #[cfg(not(feature = "diagnostic"))]
-            type B = $normal;
-            trial::<B>(job, inputs, saved)
-        }};
+macro_rules! dispatch {
+    ($job:expr, $action:ident, $($arg:expr),*) => {{
+        use stm_backends::*;
+        macro_rules! backend {
+            ($normal:ty,$diagnostic:ty) => {{
+                #[cfg(feature = "diagnostic")]
+                type B = diagnostic::Probe<$diagnostic>;
+                #[cfg(not(feature = "diagnostic"))]
+                type B = $normal;
+                $action::<B>($($arg),*)
+            }};
+        }
+        match ($job.backend.as_str(), $job.bits) {
+            (GlobalLock::ID, 32) => backend!(GlobalLock, GlobalLock),
+            (Tl2::ID, 32) => backend!(Tl2, Tl2WithCounters),
+            (Norec::ID, 32) => backend!(Norec, NorecWithCounters),
+            #[cfg(feature = "version64")]
+            (Tl2::ID, 64) => backend!(Tl2Wide, Tl2WideWithCounters),
+            #[cfg(feature = "version64")]
+            (Norec::ID, 64) => backend!(NorecWide, NorecWideWithCounters),
+            _ => bail!("unsupported backend or version width"),
+        }
+    }};
+}
+
+impl Raw {
+    fn measure(job: Job, inputs: Vec<Vec<Op>>, build_id: String) -> Result<Self> {
+        let data = dispatch!(job, measure, &job, &inputs)?;
+        Ok(Self {
+            job,
+            build_id,
+            inputs,
+            data,
+        })
     }
-    match (job.backend.as_str(), job.bits) {
-        (GlobalLock::ID, 32) => backend!(GlobalLock, GlobalLock),
-        (Tl2::ID, 32) => backend!(Tl2, Tl2WithCounters),
-        (Norec::ID, 32) => backend!(Norec, NorecWithCounters),
-        #[cfg(feature = "version64")]
-        (Tl2::ID, 64) => backend!(Tl2Wide, Tl2WideWithCounters),
-        #[cfg(feature = "version64")]
-        (Norec::ID, 64) => backend!(NorecWide, NorecWideWithCounters),
-        _ => bail!("unsupported backend or version width"),
+
+    fn check(&self) -> Result<Value> {
+        dispatch!(self.job, check_row, self)
+    }
+
+    fn save_and_check(&self, path: &std::path::Path) -> Result<(Value, crate::details::Archive)> {
+        let archive = crate::ordering::save_raw(path, self)?;
+        Ok((self.check()?, archive))
     }
 }
 
-fn trial<B: SegmentedBackend>(
-    job: &Job,
-    inputs: &[Vec<Op>],
-    saved: Option<Data>,
-) -> Result<(Value, Data)> {
+fn measure<B: SegmentedBackend>(job: &Job, inputs: &[Vec<Op>]) -> Result<Data> {
+    if job.workload.management() {
+        Ok(Data::Growth(growth::measure::<B>(job, &inputs[0])?))
+    } else if job.store == "fixed" {
+        Ok(Data::Normal(normal::<Fixed<B>>(job, inputs)?))
+    } else {
+        Ok(Data::Normal(normal::<Db<B>>(job, inputs)?))
+    }
+}
+
+fn check_row<B: SegmentedBackend>(raw: &Raw) -> Result<Value> {
+    let Raw {
+        job, inputs, data, ..
+    } = raw;
     let fixed = job.store == "fixed";
     macro_rules! programs {
         ($m:ident,$($op:ident),*)=>{{
@@ -223,13 +250,7 @@ fn trial<B: SegmentedBackend>(
     } else {
         programs!(seglist, push, pop, sum, replace_pair)
     };
-    let data = match saved {
-        Some(data) => data,
-        None if job.workload.management() => Data::Growth(growth::measure::<B>(job, &inputs[0])?),
-        None if fixed => Data::Normal(normal::<Fixed<B>>(job, inputs)?),
-        None => Data::Normal(normal::<Db<B>>(job, inputs)?),
-    };
-    let mut row = match &data {
+    let mut row = match data {
         Data::Growth(growth) if job.workload.management() => growth.check::<B>(job, &inputs[0])?,
         Data::Normal(r) if !job.workload.management() => {
             r.image.validate::<B>(job)?;
@@ -265,7 +286,7 @@ fn trial<B: SegmentedBackend>(
         "trim_manager_bytes":if job.workload==Workload::Grow {size_of::<stm_host::TrimManager<B,24,12>>()+2*size_of::<u32>()}else{0},
         "cleanup_scratch_bytes":if job.workload==Workload::Grow {size_of::<B::Scratch<22,0>>()}else{0}
     });
-    Ok((row, data))
+    Ok(row)
 }
 
 #[derive(Default)]

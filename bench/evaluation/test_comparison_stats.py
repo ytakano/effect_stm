@@ -30,6 +30,42 @@ def records(g):
 
 
 class Stats(unittest.TestCase):
+    def test_compact_percentiles_and_tables_match_full_rows(self):
+        for workload in ("churn", "grow", "cancel"):
+            g = group(workload=workload, mode="latency")
+            raw = records(g)
+            for i, row in enumerate(raw):
+                d = row["data"]
+                samples = [2**63 + i, 9, 3, 1, 10, 7, 10, 0]
+                d["latency_ns"] = samples
+                if workload in stats.STAGES:
+                    d["extra"]["stages_ns"] = dict.fromkeys(stats.STAGES[workload], samples)
+                    d["extra"]["stages_ns"]["prepare"] = [0] * len(samples)
+            compact = json.loads(json.dumps(stats.compact_rows(g, raw)))
+            self.assertNotIn("latency_ns", compact[0]["data"])
+            self.assertNotIn("stages_ns", compact[0]["data"]["extra"])
+            self.assertIn("latency_ns", raw[0]["data"])
+            expected = stats.group_metrics(g, raw, True)
+            self.assertEqual(expected[1, "A", "p99_ns"], F(93 * 2**63 + 70, 100))
+            self.assertEqual(stats.group_metrics(g, compact, True), expected)
+            before, _ = self.summary([(0, g, raw, None)])
+            after, _ = self.summary([(0, g, compact, None)])
+            for path in before.iterdir():
+                self.assertEqual(path.read_bytes(), (after / path.name).read_bytes())
+
+    def test_compact_latency_distinguishes_missing_and_zero(self):
+        for samples, p99 in [([], None), ([0], 0), ([0, 1], F(99, 100)), ([1] * 101, 1)]:
+            summary = stats.latency_summary(samples)
+            stats.validate_latency_summary(dict(latency_summary=summary), len(samples))
+            self.assertEqual(stats.p99_ns(summary), p99)
+        for count, total, scaled in [(0, 0, 0), (1, 5, 499), (2, -1, 0), (2, 1, 101),
+                                     (2, 10, None), (False, 0, None), (2, 10, True)]:
+            summary = dict(count=count, total_ns=total, p99_x100=scaled)
+            with self.assertRaisesRegex(ValueError, "latency summary"):
+                stats.validate_latency_summary(dict(latency_summary=summary), count)
+        with self.assertRaisesRegex(ValueError, "latency summary"):
+            stats.validate_latency_summary(dict(latency_summary=stats.latency_summary([1])), 2)
+
     def summary(self, source, profile="smoke", groups=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

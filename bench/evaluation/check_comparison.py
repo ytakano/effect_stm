@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from comparison import PRIMARY, BACKENDS, raw_name, filename, require
+from comparison import PRIMARY, BACKENDS, filename, require
 
 
 def verify_recovery(invoke, root, workload, candidate):
@@ -14,8 +14,8 @@ def verify_recovery(invoke, root, workload, candidate):
     invoke("plan", "--ids", candidate, "--modes", "throughput", "--widths", "32",
            "--workloads", workload, "--out", plan)
     invoke("run", "--plan", plan, "--out", broken)
-    (broken / raw_name(0, 0)).unlink()
-    shutil.copyfile(broken / raw_name(1, 1), broken / raw_name(1, 0))
+    (broken / filename(0)).unlink()
+    shutil.copyfile(broken / filename(3), broken / filename(1))
     (broken / filename(2)).write_bytes(b'{"interrupted":""}')
     invoke("verify", broken, fail=True)
     for action in ("resume", "summarize"):
@@ -29,6 +29,7 @@ def verify_recovery(invoke, root, workload, candidate):
     result = invoke("resume", broken, "--out", recovered)
     require("3 groups measured" in result, result)
     invoke("verify", recovered)
+    require(not any(recovered.glob("raw-*")), "raw samples retained after recovery")
     for path in broken.iterdir():
         if path.name.startswith(("raw-", "group-")) and int(path.name.split("-")[1][:6]) >= 3:
             require(path.read_bytes() == (recovered/path.name).read_bytes(), "valid data changed")
@@ -53,6 +54,7 @@ def check(builds, out, suite, ids, audit, recovery):
     if audit and suite == "segment":
         invoke("audit", plan)
     invoke("run", "--plan", plan, "--out", run)
+    require(not any(run.glob("raw-*")), "raw samples retained after successful run")
     invoke("verify", run)
     for name in ("tables", "replay"):
         invoke("summarize", run, "--out", out / name)

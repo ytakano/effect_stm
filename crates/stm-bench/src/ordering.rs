@@ -3,7 +3,7 @@ use crate::{
     details::{self, Archive},
     hash,
     input::{EXTENDED_R, Mode, Workload},
-    measure::{Terminal, lookup},
+    measure::{Measurement, Terminal, lookup},
     metadata::Manifest,
     placement::{Environment, Placement},
     verify::Trial,
@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -60,12 +61,12 @@ pub fn check_candidate(candidate: Option<&str>, args: &[String]) -> Result<()> {
     }
 }
 
-fn raw_path() -> Result<std::path::PathBuf> {
+pub(crate) fn raw_path() -> Result<std::path::PathBuf> {
     Ok(std::env::var("STM_COMPARISON_RAW")?.into())
 }
 
-pub fn save_raw(value: &impl serde::Serialize) -> Result<Archive> {
-    let file = std::fs::File::create_new(raw_path()?)?;
+pub fn save_raw(path: &Path, value: &impl serde::Serialize) -> Result<Archive> {
+    let file = std::fs::File::create_new(path)?;
     let archive = details::write(&file, value)?;
     file.sync_all()?;
     Ok(archive)
@@ -146,6 +147,20 @@ struct Recording<E, I, M> {
     environment: E,
     input: I,
     measurement: M,
+}
+
+fn save_measurement(path: &Path, trial: &Trial<'_>, data: &Measurement) -> Result<Archive> {
+    // Keep the completed measurement for diagnosis even if its final check fails.
+    let archive = save_raw(
+        path,
+        &Recording {
+            environment: &trial.manifest.environment,
+            input: trial.input,
+            measurement: data,
+        },
+    )?;
+    trial.check(data)?;
+    Ok(archive)
 }
 
 #[derive(Deserialize)]
@@ -249,11 +264,6 @@ pub fn sample(spec: &str, replay: bool) -> Result<()> {
     let policy = stm::Policy::max_attempts(p.attempts)
         .unwrap()
         .with_instruction_budget(manifest.config.instruction_budget);
-    let run = || {
-        let data = (trial.backend.measure)(&trial, policy)?;
-        trial.check(&data)?;
-        Ok::<_, anyhow::Error>(data)
-    };
     let (data, archive) = if let Some((record, archive)) = saved {
         let Recording {
             input: stored,
@@ -264,13 +274,9 @@ pub fn sample(spec: &str, replay: bool) -> Result<()> {
         trial.check(&data)?;
         (data, archive)
     } else {
-        drop(run()?);
-        let data = run()?;
-        let archive = save_raw(&Recording {
-            environment: &manifest.environment,
-            input: &input,
-            measurement: &data,
-        })?;
+        trial.check(&(trial.backend.measure)(&trial, policy)?)?;
+        let data = (trial.backend.measure)(&trial, policy)?;
+        let archive = save_measurement(&raw_path()?, &trial, &data)?;
         (data, archive)
     };
     let mut terminals = BTreeMap::<&str, usize>::new();
@@ -365,6 +371,51 @@ fn release_probes_require_an_eligible_handoff() {
     assert!(check_candidate(Some("tl2"), &sync).is_ok());
     assert!(check_candidate(Some("norec"), &sync).is_err());
     assert!(check_candidate(Some("global"), &["run".into()]).is_err());
+}
+
+#[test]
+fn failed_trial_check_keeps_the_completed_measurement() -> Result<()> {
+    let mode = if cfg!(feature = "diagnostic") {
+        Mode::Diagnostic
+    } else {
+        Mode::Throughput
+    };
+    let source = include_str!("../../../bench/smoke.toml")
+        .replace("throughput", &format!("{mode:?}").to_ascii_lowercase())
+        .replace("workers = [1, 2]", "workers = [1]")
+        .replace("1000", "100");
+    let manifest = Manifest::new(&source, mode, None)?;
+    let group = manifest.config.groups().next().unwrap();
+    let input = group.generate(manifest.config.requests_per_worker);
+    let mut backend = lookup("global-try", 32)?;
+    backend.handoff = true;
+    let trial = Trial {
+        manifest: &manifest,
+        group,
+        limit: 1,
+        order: 0,
+        backend,
+        input: &input,
+        input_hash: &hash(&input)?,
+    };
+    let policy = stm::Policy::max_attempts(1)
+        .unwrap()
+        .with_instruction_budget(manifest.config.instruction_budget);
+    let mut data = (trial.backend.measure)(&trial, policy)?;
+    trial.check(&data)?;
+    data.elapsed_ns = 0;
+    let path = std::env::temp_dir().join(format!("stm-wm3-bad-{}.zst", std::process::id()));
+    let error = save_measurement(&path, &trial, &data).unwrap_err();
+    assert_eq!(error.to_string(), "zero elapsed time");
+    let contents = std::fs::read(&path)?;
+    std::fs::remove_file(path)?;
+    let decoded = zstd::decode_all(&contents[..])?;
+    let record: Recording<Environment, crate::input::Input, Measurement> =
+        serde_json::from_slice(&decoded)?;
+    assert_eq!(hash(&record.input)?, trial.input_hash);
+    assert_eq!(record.environment, manifest.environment);
+    assert_eq!(hash(&record.measurement)?, hash(&data)?);
+    Ok(())
 }
 
 #[test]

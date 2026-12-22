@@ -36,6 +36,70 @@ def quantile(values, percent):
     return F(ordered[i]) + F(remainder, 100) * (ordered[i + bool(remainder)] - ordered[i])
 
 
+def latency_summary(samples):
+    # Linear interpolation at the 99th percentile is exact in hundredths of a ns.
+    p99 = quantile(samples, 99)
+    return dict(count=len(samples), total_ns=sum(samples),
+                p99_x100=None if p99 is None else int(p99 * 100))
+
+
+def validate_latency_summary(data, expected_count):
+    summary = data["latency_summary"]
+    if ("latency_ns" in data or not isinstance(summary, dict)
+            or set(summary) != {"count", "total_ns", "p99_x100"}):
+        raise ValueError("invalid latency summary")
+    count, total_ns, scaled = summary["count"], summary["total_ns"], summary["p99_x100"]
+    if (type(count) is not int or count != expected_count or count < 0
+            or type(total_ns) is not int or not 0 <= total_ns <= count * (2**64 - 1)
+            or (count == 0 and scaled is not None)
+            or (count > 0 and (type(scaled) is not int or not 0 <= scaled <= 100 * min(total_ns, 2**64 - 1)))
+            or (count == 1 and scaled != 100 * total_ns)):
+        raise ValueError("inconsistent latency summary")
+
+
+def compact_rows(g, records):
+    """Preserve all aggregate inputs after the full group has passed replay."""
+    saved = []
+    for record in records:
+        data = record["data"].copy()
+        data["latency_summary"] = latency_summary(data.pop("latency_ns"))
+        if g["workload"] in STAGES:
+            extra = data["extra"] = data["extra"].copy()
+            extra["stage_summaries"] = {key: latency_summary(values)
+                                        for key, values in extra.pop("stages_ns").items()}
+        saved.append(record | {"data": data})
+    return saved
+
+
+def p99_ns(summary):
+    return F(summary["p99_x100"], 100) if summary["count"] else None
+
+
+def validate_operations(g, data):
+    """Cross-check the saved breakdown against the independent terminal counts."""
+    workload = g["workload"]
+    allowed = OPERATIONS.get(workload, (workload,))
+    counts = Counter()
+    for operation, outcomes in data["extra"]["operations"].items():
+        if operation not in allowed or not outcomes:
+            raise ValueError("invalid operation")
+        for terminal, result in outcomes.items():
+            count = result["count"]
+            if type(count) is not int or count <= 0:
+                raise ValueError("invalid operation count")
+            counts[terminal] += count
+            times = [result[name] for name in TIMES]
+            if g["mode"] == "latency":
+                if (type(times[-1]) is not int or not 0 <= times[-1] < 2**64
+                        or not all(type(t) in (int, float) and 0 <= t <= float(times[-1]) for t in times[:-1])
+                        or times[:-1] != sorted(times[:-1])):
+                    raise ValueError("invalid operation latency")
+            elif any(t is not None for t in times):
+                raise ValueError("unexpected operation latency")
+    if counts != Counter(data["terminals"]):
+        raise ValueError("operation terminal counts differ")
+
+
 def ratio(x, y):
     return None if x is None or not y else F(x, y)
 
@@ -100,9 +164,14 @@ def observations(g, data=None, *, segment=False):
     result = dict.fromkeys(names)
     if workload in STAGES:
         for stage in STAGES[workload]:
-            samples = extra.get("stages_ns", {}).get(stage, [])
-            result[stage + "_count"] = len(samples) if data else None
-            result[stage + "_p99_ns"] = quantile(samples, 99)
+            if "stage_summaries" in extra:
+                summary = extra["stage_summaries"][stage]
+                result[stage + "_count"] = summary["count"]
+                result[stage + "_p99_ns"] = p99_ns(summary)
+            else:
+                samples = extra.get("stages_ns", {}).get(stage, [])
+                result[stage + "_count"] = len(samples) if data else None
+                result[stage + "_p99_ns"] = quantile(samples, 99)
     else:
         operations = extra.get("operations", {})
         for op in OPERATIONS.get(workload, (workload,)):
@@ -132,7 +201,8 @@ def observations(g, data=None, *, segment=False):
     if mode == "throughput":
         result["commits_s"] = F(data["successes"] * 10**9, data["elapsed_ns"])
     if mode == "latency":
-        result["p99_ns"] = quantile(data["latency_ns"], 99)
+        result["p99_ns"] = (p99_ns(data["latency_summary"]) if "latency_summary" in data
+                            else quantile(data["latency_ns"], 99))
     if segment:
         result.update({k: extra["memory"][k] for k in MEMORY})
         result.update({k: extra["memory"].get(k) for k in BREAKDOWN})

@@ -25,6 +25,8 @@ EXTENDED = ("bit-flip", "ring", "array-sum8", "list8")
 MANAGEMENT = ("grow", "cancel")
 MODES = ("throughput", "latency", "diagnostic")
 READ_ONLY = ("sum", "read8", "array-sum8")
+METADATA_BYTES = 16 << 20
+DEFAULT_COMPRESSED_BYTES_PER_REQUEST = 128
 
 
 def require(value, message):
@@ -171,13 +173,6 @@ def evidence(root, groups, full):
     return result
 
 
-def estimate(groups):
-    # Each run retains at most this many bytes, plus metadata and summaries.
-    # Reserve a second complete copy for recovery. Include filesystem rounding.
-    return (16 << 20) + 2 * sum(ceiling(g) + 8192 + 2 * len(g["labels"]) *
-                                 (raw_limit(g) + 8192) for g in groups)
-
-
 def raw_limit(g):
     # Combined JSON inputs, final image and results. Allow bulky diagnostic traces.
     per_request = 512
@@ -188,16 +183,42 @@ def raw_limit(g):
     return 262144 + per_request * g["requests"] * g["workers"]
 
 
-def ceiling(g):
+def compressed_limit(g, rate=DEFAULT_COMPRESSED_BYTES_PER_REQUEST):
+    maximum = raw_limit(g) + 4096
+    if g["workload"] in MANAGEMENT:
+        return maximum
+    return min(maximum, 65536 + rate * g["requests"] * g["workers"])
+
+
+def ceiling(g, schema):
+    if schema == 2:
+        return 2 * len(g["labels"]) * (32 << 10)
     per_request = 512 if g["workload"] in MANAGEMENT else 24
     return 2 * len(g["labels"]) * (65536 + per_request * g["requests"] * g["workers"])
 
 
-def manifest(o, builds, env):
+def estimate(groups, rate=DEFAULT_COMPRESSED_BYTES_PER_REQUEST):
+    require(type(rate) is int and 1 <= rate <= 1152, "--compressed-bytes-per-request must be 1..1152")
+    # Finish validation and remove temporary archives before the next group.
+    # Reserve a whole interrupted group plus one oversized probe per copy.
+    transient = max(raw_limit(g) + 4096 for g in groups)
+    archives = max(2 * len(g["labels"]) * (compressed_limit(g, rate) + 8192) for g in groups)
+    retained = sum(ceiling(g, 2) + 8192 for g in groups)
+    return METADATA_BYTES + 2 * (transient + archives + retained)
+
+
+def manifest(o, builds, env, schema=2):
+    require(type(schema) is int and schema in (1, 2), "unknown comparison schema")
     groups, excluded = schedule(o)
-    needed = estimate(groups)
+    if schema == 2:
+        o = dict(compressed_bytes_per_request=DEFAULT_COMPRESSED_BYTES_PER_REQUEST) | o
+        needed = estimate(groups, o["compressed_bytes_per_request"])
+    else:
+        require("compressed_bytes_per_request" not in o, "unexpected schema 1 compressed budget")
+        needed = (16 << 20) + 2 * sum(ceiling(g, 1) + 8192 + 2 * len(g["labels"]) *
+                                       (raw_limit(g) + 8192) for g in groups)
     require(needed <= o["storage_bytes"], f"storage limit below {needed} bytes")
-    return dict(schema=1, options=o, groups=groups, exclusions=excluded, builds=builds,
+    return dict(schema=schema, options=o, groups=groups, exclusions=excluded, builds=builds,
                 environment=env, thresholds=comparison_stats.THRESHOLDS,
                 target_workloads=sorted(comparison_stats.TARGETS), estimated_bytes=needed)
 
@@ -208,13 +229,19 @@ def read_plan(directory, suite):
     o = m["options"]
     require(o["suite"] == suite, "wrong comparison suite")
     builds = evidence(Path(o["builds"]), schedule(o)[0], o["profile"] == "full")
-    require(encode(manifest(o, builds, m["environment"])) == encode(m), "plan or build mismatch")
+    require(encode(manifest(o, builds, m["environment"], m["schema"])) == encode(m),
+            "plan or build mismatch")
     return m
 
 
-def prepare(out, m):
+def prepare(out, m, *, recovery=False):
     out.parent.mkdir(parents=True, exist_ok=True)
-    require(shutil.disk_usage(out.parent).free >= m["estimated_bytes"], "insufficient space")
+    needed = m["estimated_bytes"]
+    if recovery and m["schema"] == 2:
+        # The original already exists. Only one new copy and the fixed metadata
+        # allowance need to fit on the destination filesystem.
+        needed = METADATA_BYTES + (needed - METADATA_BYTES) // 2
+    require(shutil.disk_usage(out.parent).free >= needed, f"insufficient space: need {needed} bytes")
     out.mkdir()
     save(out / "plan.json", m)
     (out / "plan.sha256").write_text(digest(m))
@@ -250,12 +277,37 @@ def probe(m, g, label, limit, raw_path, prior=None, audit=None):
     return dict(label=label, spec=spec, build_id=data["build_id"], data=data)
 
 
+def check_archive(m, g, archive, path=None):
+    compression = archive["compression"]
+    size = compression["compressed_bytes"]
+    expanded = compression["bytes"]
+    require(type(expanded) is int and 0 < expanded <= raw_limit(g), "raw archive size")
+    require(type(size) is int and size > 0, "invalid compressed size")
+    if path is not None:
+        require(path.is_file() and path.stat().st_size == size, f"{path.name}: missing or wrong size")
+    budget = (raw_limit(g) + 4096 if m["schema"] == 1
+              else compressed_limit(g, m["options"]["compressed_bytes_per_request"]))
+    require(size <= budget, f"{path.name if path else 'archive'}: compressed size {size} exceeds "
+            f"budget {budget} bytes")
+    if m["schema"] == 2:
+        require(compression["codec"] == "zstd" and compression["level"] == 3,
+                "unexpected archive compression")
+        for checksum in (archive["sha256"], compression["compressed_sha256"]):
+            require(isinstance(checksum, str) and len(checksum) == 64
+                    and all(c in "0123456789abcdef" for c in checksum), "invalid archive checksum")
+
+
 def measure(m, g, out, index, audit=None):
-    return [probe(m, g, label, limit, out / raw_name(index, position), audit=audit)
-            for position, (label, limit) in enumerate(rows(g))]
+    records = []
+    for position, (label, limit) in enumerate(rows(g)):
+        raw = out / raw_name(index, position)
+        record = probe(m, g, label, limit, raw, audit=audit)
+        check_archive(m, g, record["data"]["archive"], raw)
+        records.append(record)
+    return records
 
 
-def validate(m, g, records):
+def validate(m, g, records, *, compact=False):
     require(len(records) == len(g["labels"]) * 2, "missing or extra row")
     references = {}
     hashes = set()
@@ -265,9 +317,7 @@ def validate(m, g, records):
                 r["build_id"] == m["builds"][build_key(g, label)]["build_id"], "wrong side or run")
         d = r["data"]
         require(d["build_id"] == r["build_id"], "actual build ID mismatch")
-        compression = d["archive"]["compression"]
-        require(0 < compression["bytes"] <= raw_limit(g) and
-                0 < compression["compressed_bytes"] <= raw_limit(g) + 4096, "raw archive size")
+        check_archive(m, g, d["archive"])
         total = spec["requests"] * g["workers"]
         require(d["requests"] == total and type(d["successes"]) is int
                 and 0 <= d["successes"] <= total and type(d["elapsed_ns"]) is int
@@ -282,8 +332,15 @@ def validate(m, g, records):
                 and sum(terms.values()) == total
                 and terms.get("success", 0) + terms.get("cancelled", 0) == d["successes"],
                 "invalid terminal counts")
-        require(len(d["latency_ns"]) == (d["successes"] if g["mode"] == "latency" else 0)
-                and all(type(x) is int and x >= 0 for x in d["latency_ns"]), "invalid latency")
+        expected = d["successes"] if g["mode"] == "latency" else 0
+        if compact:
+            require("latency_ns" not in d and "stages_ns" not in d["extra"], "unexpected raw samples")
+            comparison_stats.validate_latency_summary(d, expected)
+            if g["workload"] not in MANAGEMENT:
+                comparison_stats.validate_operations(g, d)
+        else:
+            require(len(d["latency_ns"]) == expected
+                    and all(type(x) is int and x >= 0 for x in d["latency_ns"]), "invalid latency")
         require(len(d["input_hash"]) == 64, "invalid input hash")
         hashes.add(d["input_hash"])
         e = d["extra"]
@@ -307,19 +364,28 @@ def validate(m, g, records):
                     "wrong backend or width")
             require([w["cpu"] for w in e["workers"]] == spec["cpus"], "wrong CPU")
         if g["workload"] in MANAGEMENT:
-            stages = e["stages_ns"]
             grow = g["workload"] == "grow"
             active = {"initial", "reserve", "prepare", "whole"}
             active.update({"publish", "resubmit", "pop", "trim"} if grow else {"cancel"})
             if grow and g["candidate"] != "global":
                 active.add("reclaim")
             require(e["attempts"] == total * (4 if grow else 3) and not e["conflicts"]
-                    and e["resubmission_limit"] == 1 and stages["whole"] == d["latency_ns"]
-                    and sum(stages["whole"]) == d["elapsed_ns"]
-                    and active == {k for k, v in stages.items() if v}
-                    and all(len(stages[k]) == total for k in active)
-                    and all(type(t) is int and t >= 0 for values in stages.values() for t in values),
-                    "invalid growth stages")
+                    and e["resubmission_limit"] == 1, "invalid growth attempts")
+            if compact:
+                stages = e["stage_summaries"]
+                require(set(stages) == set().union(*comparison_stats.STAGES.values())
+                        and stages["whole"] == d["latency_summary"]
+                        and stages["whole"]["total_ns"] == d["elapsed_ns"], "invalid growth summaries")
+                for stage, summary in stages.items():
+                    comparison_stats.validate_latency_summary(
+                        {"latency_summary": summary}, total if stage in active else 0)
+            else:
+                stages = e["stages_ns"]
+                require(stages["whole"] == d["latency_ns"] and sum(stages["whole"]) == d["elapsed_ns"]
+                        and active == {k for k, v in stages.items() if v}
+                        and all(len(stages[k]) == total for k in active)
+                        and all(type(t) is int and t >= 0 for values in stages.values() for t in values),
+                        "invalid growth stages")
         key = spec.get("store")
         require(references.setdefault(key, identity) == identity, "layout or program mismatch")
     require(len(hashes) == 1, "input mismatch")
@@ -333,22 +399,31 @@ def packet(plan_hash, index, records):
     return {"rows": records, "sha256": digest([plan_hash, index, records])}
 
 
+def replay(directory, m, g, index, records):
+    for pos, (record, (label, limit)) in enumerate(zip(records, rows(g), strict=True)):
+        raw = directory / raw_name(index, pos)
+        archive = record["data"]["archive"]
+        check_archive(m, g, archive, raw)
+        replayed = probe(m, g, label, limit, raw, archive)
+        require(encode(replayed) == encode(record), "saved row differs from replay")
+
+
 def read_group(path, m, plan_hash, index):
     g = m["groups"][index]
-    require(path.is_file() and path.stat().st_size <= ceiling(g), "missing or oversized group")
+    schema = m["schema"]
+    require(path.is_file() and path.stat().st_size <= ceiling(g, schema), "missing or oversized group")
     value = load(path)
     require(isinstance(value, dict), "invalid group object")
     require("interrupted" not in value, f"interrupted: {value.get('interrupted')}")
     records = value["rows"]
     require(value == packet(plan_hash, index, records), "group checksum")
-    validate(m, g, records)
-    for pos, (record, (label, limit)) in enumerate(zip(records, rows(g), strict=True)):
-        raw = path.parent / raw_name(index, pos)
-        archive = record["data"]["archive"]
-        require(raw.is_file() and raw.stat().st_size == archive["compression"]["compressed_bytes"],
-                "missing raw archive or wrong size")
-        replayed = probe(m, g, label, limit, raw, archive)
-        require(encode(replayed) == encode(record), "saved row differs from replay")
+    validate(m, g, records, compact=schema == 2)
+    if schema == 1:
+        replay(path.parent, m, g, index, records)
+    else:
+        require(not any(os.path.lexists(path.parent / raw_name(index, pos))
+                        for pos in range(len(records))), "unfinished raw archive cleanup")
+        comparison_stats.group_metrics(g, records, m["options"]["suite"] == "segment")
     return records
 
 
@@ -364,7 +439,7 @@ def inspect(directory, m, parallel=False):
         i, g = item
         try:
             records = read_group(directory / filename(i), m, key, i)
-        except (OSError, TypeError, ValueError, KeyError, AttributeError, IndexError, OverflowError, RecursionError,
+        except (OSError, TypeError, ValueError, KeyError, AttributeError, IndexError, ArithmeticError, RecursionError,
                 subprocess.SubprocessError) as exc:
             return i, g, None, str(exc)[:300] or type(exc).__name__
         return i, g, records, None
@@ -382,30 +457,49 @@ def run(m, out, previous=None):
     require(cpu_environment(o) == m["environment"], "environment changed")
     if o["profile"] == "full":
         subprocess.run(["python3", "-B", HERE.parent / "hx90.py", "check"], check=True)
-    prepare(out, m)
+    prepare(out, m, recovery=previous is not None)
     key = digest(m)
     count = 0
     source = inspect(previous, m) if previous else (
         (i, g, None, None) for i, g in enumerate(m["groups"]))
     for i, g, records, _ in source:
+        measured = records is None
         try:
-            if records is None:
+            if measured:
                 records = measure(m, g, out, i)
                 validate(m, g, records)
+                if m["schema"] == 2:
+                    replay(out, m, g, i, records)
+                    segment = o["suite"] == "segment"
+                    metrics = comparison_stats.group_metrics(g, records, segment)
+                    records = comparison_stats.compact_rows(g, records)
+                    validate(m, g, records, compact=True)
+                    require(comparison_stats.group_metrics(g, records, segment) == metrics,
+                            "compact rows changed group metrics")
                 count += 1
-            else:
-                for pos, _ in enumerate(records):
+            elif m["schema"] == 1:
+                for pos, record in enumerate(records):
                     name = raw_name(i, pos)
                     shutil.copyfile(previous / name, out / name)
+                    check_archive(m, g, record["data"]["archive"], out / name)
             payload = encode(packet(key, i, records))
-            require(len(payload) <= ceiling(g), "group exceeds storage estimate")
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+            require(len(payload) <= ceiling(g, m["schema"]), "group exceeds storage estimate")
+        except (Exception, KeyboardInterrupt) as exc:
             save(out / filename(i), {"interrupted": repr(exc)[:3000]})
             raise
         with (out / filename(i)).open("xb") as stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
+        if measured and m["schema"] == 2:
+            # Persist the directory entry as well as the file before cleanup.
+            fd = os.open(out, os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            for pos in range(len(records)):
+                (out / raw_name(i, pos)).unlink()
     print(f"{count} groups measured, {len(m['groups']) - count} reused")
 
 
@@ -430,7 +524,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=["segment", "ordering"])
     actions = parser.add_subparsers(required=True, dest="action")
-    plan = actions.add_parser("plan")
+    plan = argparse.ArgumentParser(add_help=False)
     plan.add_argument("--profile", choices=["smoke", "full"], default="smoke")
     plan.add_argument("--control-cpu", type=int, default=0)
     plan.add_argument("--worker-cpus", default="2,4")
@@ -440,9 +534,15 @@ def main():
     plan.add_argument("--workloads", help="comma-separated workload subset")
     plan.add_argument("--workers", type=int, help="partition a full plan by worker count")
     plan.add_argument("--modes", default=",".join(MODES))
-    plan.add_argument("--storage-bytes", type=int, required=True)
-    plan.add_argument("--builds", type=Path, required=True)
-    plan.add_argument("--out", type=Path, required=True)
+    plan.add_argument("--compressed-bytes-per-request", type=int,
+                      default=DEFAULT_COMPRESSED_BYTES_PER_REQUEST,
+                      help="temporary compressed bytes per request plus 64 KiB per row "
+                           "(1..1152, default 128, grow/cancel unchanged)")
+    actions.add_parser("estimate", parents=[plan], help="estimate space before building")
+    create = actions.add_parser("plan", parents=[plan])
+    create.add_argument("--storage-bytes", type=int, required=True)
+    create.add_argument("--builds", type=Path, required=True)
+    create.add_argument("--out", type=Path, required=True)
     for name in ("verify-plan", "run", "resume", "verify", "summarize", "audit"):
         action = actions.add_parser(name)
         if name == "run":
@@ -452,16 +552,24 @@ def main():
         if name in ("run", "resume", "summarize"):
             action.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    if args.action == "plan":
+    if args.action in ("estimate", "plan"):
         default = PRIMARY if args.suite == "segment" else BACKENDS
         o = dict(suite=args.suite, profile=args.profile, control=args.control_cpu,
                  cpus=list(map(int, args.worker_cpus.split(","))),
                  ids=args.ids.split(",") if args.ids else list(default),
                  widths=list(map(int, args.widths.split(","))), modes=args.modes.split(","),
-                 builds=str(args.builds.resolve()), storage_bytes=args.storage_bytes,
+                 compressed_bytes_per_request=args.compressed_bytes_per_request,
                  baseline_only=args.baseline_only, workers=args.workers,
                  workloads=args.workloads.split(",") if args.workloads else None)
-        builds = evidence(args.builds, schedule(o)[0], o["profile"] == "full")
+        groups, _ = schedule(o)
+        if args.action == "estimate":
+            needed = estimate(groups, args.compressed_bytes_per_request)
+            count = sum(len(g["order"]) for g in groups)
+            requests = sum(len(g["order"]) * g["requests"] * g["workers"] for g in groups)
+            print(f"{len(groups)} groups, {count} rows, {requests} requests, {needed} estimated bytes")
+            return
+        o.update(builds=str(args.builds.resolve()), storage_bytes=args.storage_bytes)
+        builds = evidence(args.builds, groups, o["profile"] == "full")
         m = manifest(o, builds, cpu_environment(o))
         prepare(args.out, m)
     else:
