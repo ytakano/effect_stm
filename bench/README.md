@@ -2,9 +2,10 @@
 
 ## 評価の設計と実装状況
 
-[主評価の設定案](evaluation/main.toml)は[4軸で STM 7方式と Mutex 2方式を比較する実験](../plan/controlled_evaluation.md)、
+[4軸で STM 7方式と Mutex 2方式を比較する実験](../plan/controlled_evaluation.md)は
+[専用の CLI と短縮設定](evaluation/README.md)で実行する。
 [Pool の設定案](evaluation/pool.toml)は[空き管理35構成の代表測定と区画増減](../plan/pool_evaluation.md)に使う。
-どちらも設計用で、現行の `stm-bench --config` には渡せない。以下で「本測定」と呼ぶ `full = true` の手順は
+Pool 用の設定は設計段階にある。以下で「本測定」と呼ぶ `full = true` の手順は
 従来の固定9負荷の保存・再生用であり、主評価の完了判定には使わない。
 
 主評価では[ワーカー専用の記録領域](../plan/controlled_evaluation.md#計測中のデータ記録)を事前に確保して常駐させる。

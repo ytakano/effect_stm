@@ -95,7 +95,8 @@ mod batch_transactions {
     use stm::stm_module as batch_module;
     include!("batch.rs");
 }
-/// Sixteen reads and one update with a fixed amount of local computation.
+/// Read 4, 8 or 16 distinct counters, then update none, the first or all.
+/// The 16-counter single-update variants also vary the local computation.
 pub use batch_transactions::batch;
 
 #[path = "long.rs"]

@@ -149,21 +149,29 @@ fn batch_costs_and_results_across_the_unrolling_cutover() {
 
     let initial = std::array::from_fn::<_, 16, _>(|i| (i as u32 + 1) * 1111);
     let salt = 65520;
-    let limit = 65520;
     let mut retained = None;
     macro_rules! check {
-        ($tx:ident, $count:literal, $k:expr, $legacy:expr) => {{
+        ($tx:ident, $count:literal, $k:expr, $legacy:expr) => {
+            check!($tx, $count, $k, $legacy, 1)
+        };
+        ($tx:ident, $count:literal, $k:expr, $legacy:expr, $writes:literal) => {
+            check!($tx, $count, $k, $legacy, $writes, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+        };
+        ($tx:ident, $count:literal, $k:expr, $legacy:expr, $writes:literal, $($i:literal),+) => {{
             use batch::$tx as tx;
-            let inputs = (0..16)
+            let slots = [$($i),+];
+            let reads = slots.len();
+            let result = oracle(&initial[..reads], salt, $count);
+            let inputs = slots.into_iter()
                 .map(Slot)
-                .chain([Scalar(salt), Scalar(limit)])
+                .chain([Scalar(salt), Scalar(result)])
                 .collect();
-            let d = Definition::compile(BATCH, stringify!($tx), tx::PROGRAM_HASH, tx::K, inputs);
+            let mut d = Definition::compile(BATCH, stringify!($tx), tx::PROGRAM_HASH, tx::K, inputs);
             let p = d.program();
-            assert_eq!((d.k, tx::READ_BOUND, tx::WRITE_BOUND), ($k, 16, 1));
+            assert_eq!((d.k, tx::READ_BOUND, tx::WRITE_BOUND), ($k, reads as u32, $writes));
             assert_eq!(
                 (p.effects().read_bound(), p.effects().write_bound()),
-                (16, 1)
+                (reads as u32, $writes)
             );
             let shape = (p.expanded_len(), p.registers().len());
             println!(
@@ -179,57 +187,98 @@ fn batch_costs_and_results_across_the_unrolling_cutover() {
                     assert_eq!(*retained.get_or_insert(shape), shape);
                 }
             }
-            let result = oracle(&initial, salt, $count);
-            let t = boundaries::<16, 1, _>(
-                d,
-                initial,
-                |policy| {
-                    let db =
-                        batch::Stm::<Mock>::with_layout(batch::Layout::fixed(initial)).unwrap();
-                    let s = |i| db.values().at(i).unwrap();
-                    let call = tx::bind(
-                        &db,
-                        s(0),
-                        s(1),
-                        s(2),
-                        s(3),
-                        s(4),
-                        s(5),
-                        s(6),
-                        s(7),
-                        s(8),
-                        s(9),
-                        s(10),
-                        s(11),
-                        s(12),
-                        s(13),
-                        s(14),
-                        s(15),
-                        salt,
-                        limit,
-                    )
-                    .unwrap();
-                    (
-                        call.run(&mut batch::Context::<_, 16, 1>::new(), policy),
-                        db.into_values(),
-                    )
-                },
-                Ok(result),
-            );
+            let run = |limit, policy| {
+                let db = batch::Stm::<Mock>::with_layout(batch::Layout::fixed(initial)).unwrap();
+                let s = |i| db.values().at(i).unwrap();
+                let call = tx::bind(&db, $(s($i),)+ salt, limit).unwrap();
+                (
+                    call.run(&mut batch::Context::<_, 16, 16>::new(), policy),
+                    db.into_values(),
+                )
+            };
+            // Compare the precise stopping points as well as public results
+            // between the helper and direct versions of each long loop.
+            let sample = |d: &Definition, limit, budget| {
+                let mut case = Case::new(initial, &d.inputs);
+                case.budget = budget;
+                compare::<16, 16, _, _>(d, &case, |p| run(limit, p), &mut Usage::new())
+            };
+            let stopped = sample(&d, result, tx::K - 1);
+            assert_eq!(stopped.0.outcome.result, Err(Fault::Budget));
+            *d.inputs.last_mut().unwrap() = Scalar(result - 1);
+            let rejected = sample(&d, result - 1, tx::K);
+            assert_eq!(rejected.0.outcome.result, Err(Fault::Aborted(1)));
+            assert!(rejected.0.attempts[0].writes.is_empty());
+            *d.inputs.last_mut().unwrap() = Scalar(result);
+            let t = boundaries::<16, 16, _>(d, initial, |p| run(result, p), Ok(result));
             let mut want = initial;
-            want[0] += 1 + (result & 1);
+            for cell in &mut want[..$writes] {
+                *cell += 1 + (result & 1);
+            }
             assert_eq!(t.cells, want);
+            (t, stopped, rejected)
         }};
     }
+    check!(base4, 0, 16, Some(13), 1, 0, 1, 2, 3);
+    check!(base8, 0, 24, Some(21), 1, 0, 1, 2, 3, 4, 5, 6, 7);
+    check!(read16, 0, 36, Some(34), 0);
+    check!(write16, 0, 70, Some(52), 16);
     check!(base, 0, 40, Some(37));
     check!(direct9, 9, 67, Some(64));
     check!(direct10, 10, 70, None::<usize>);
     check!(mix6, 6, 70, Some(61));
     check!(mix7, 7, 61, None::<usize>);
-    check!(mix64, 64, 232, None::<usize>);
-    check!(mix512, 512, 1576, None::<usize>);
-    check!(mix4096, 4096, 12328, None::<usize>);
-    check!(mix32768, 32768, 98344, None::<usize>);
+    macro_rules! paired {
+        ($mix:ident, $direct:ident, $count:literal) => {
+            assert_eq!(
+                check!($mix, $count, 40 + 3 * $count, None::<usize>),
+                check!($direct, $count, 40 + 3 * $count, None::<usize>)
+            );
+        };
+    }
+    paired!(mix64, direct64, 64);
+    paired!(mix512, direct512, 512);
+    paired!(mix4096, direct4096, 4096);
+    paired!(mix32768, direct32768, 32768);
+}
+
+#[test]
+fn batch_failures_before_and_after_buffering_writes() {
+    fn check<const R: usize, const W: usize>(initial: [u32; 16], fault: Fault, buffered: usize) {
+        use batch::write16 as tx;
+        let inputs = (0..16)
+            .map(Slot)
+            .chain([Scalar(0), Scalar(65520)])
+            .collect();
+        let d = Definition::compile(BATCH, "write16", tx::PROGRAM_HASH, tx::K, inputs);
+        let trace = boundaries::<R, W, _>(
+            d,
+            initial,
+            |policy| {
+                let db = batch::Stm::<Mock>::with_layout(batch::Layout::fixed(initial)).unwrap();
+                let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] =
+                    std::array::from_fn(|slot| db.values().at(slot).unwrap());
+                let call = tx::bind(
+                    &db, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, 0, 65520,
+                )
+                .unwrap();
+                (
+                    call.run(&mut batch::Context::<_, R, W>::new(), policy),
+                    db.into_values(),
+                )
+            },
+            Err(fault),
+        );
+        assert_eq!(trace.attempts[0].writes.len(), buffered);
+        assert_eq!(trace.cells, initial);
+    }
+    let mut overflow = [0; 16];
+    overflow[15] = u32::MAX;
+    check::<16, 16>(overflow, Fault::Arithmetic, 15);
+    overflow[0] = 1;
+    check::<16, 16>(overflow, Fault::Arithmetic, 0);
+    check::<15, 16>([1; 16], Fault::ReadFull, 0);
+    check::<16, 15>([1; 16], Fault::WriteFull, 15);
 }
 
 #[test]

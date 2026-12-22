@@ -14,7 +14,7 @@ use stm_workloads::{
     measured::{nodes, ring},
 };
 
-mod audit;
+pub(crate) mod audit;
 use audit::{Audit, file_sha256};
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]

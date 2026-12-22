@@ -1,4 +1,4 @@
-# Design input for issue #19. The current stm-bench --config accepts only the older suites.
+# Controlled evaluation protocol v1. Use stm-bench controlled plan with explicit-layout.
 design_version = 1
 experiment = "controlled"
 workload = "batch"

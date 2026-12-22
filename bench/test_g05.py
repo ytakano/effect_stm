@@ -107,6 +107,40 @@ class AuditTest(unittest.TestCase):
     def approve(self):
         g05.main(["approve", str(self.out), str(self.review), *self.flags])
 
+    def test_controlled_evidence_requires_both_mutexes_and_seven_backends(self):
+        for diagnostic in (False, True):
+            self.assertEqual(g05.cargo_features(diagnostic, False, True),
+                             (["diagnostic"] if diagnostic else []) + ["explicit-layout"])
+            self.assertEqual(g05.target_root(diagnostic, False, True),
+                             Path("target/controlled-diagnostic" if diagnostic else "target/controlled"))
+            out = Path(f"controlled-{diagnostic}")
+            out.mkdir()
+            paths = sorted(g05.expected_paths(diagnostic, controlled=True))
+            self.assertEqual(len(paths), 9)
+            self.assertEqual(sum("::Shard;" in name for name in paths), 1)
+            self.assertEqual(sum("::Mutex<" in name for name in paths), 1)
+            self.assertEqual(sum("::Measured<" in name for name in paths), 7 if diagnostic else 0)
+            for count in (9, 8):
+                rows = list(enumerate(paths[:count], 1))
+                (out / "symbols.txt").write_text("".join(f"{a:x} 10 t {n}\n" for a, n in rows))
+                (out / "link.map").write_text("".join(f"{a:x} {a:x} 10 1 {n}\n" for a, n in rows))
+                (out / "disassembly.txt").write_text("".join(f"{a:x} <{n}>:\n" for a, n in rows))
+                if count == 9:
+                    g05.check_paths(out, diagnostic, controlled=True)
+                    with self.assertRaisesRegex(SystemExit, "coverage"):
+                        g05.check_paths(out, not diagnostic, controlled=True)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "coverage"):
+                        g05.check_paths(out, diagnostic, controlled=True)
+
+    def test_controlled_rejects_shared_expansion_or_wrong_counter_width(self):
+        with self.assertRaisesRegex(SystemExit, "missing batch"):
+            g05.check_batch(expansion(g05.TRANSACTIONS))
+        with self.assertRaisesRegex(SystemExit, "invalid batch"):
+            g05.check_batch(expansion(["mix32768"]))
+        with self.assertRaisesRegex(SystemExit, "32-bit"):
+            g05.cargo_features(False, True, True)
+
     def test_builds_are_separate_and_approval_is_manual(self):
         for diagnostic in (False, True):
             self.fixture(diagnostic)

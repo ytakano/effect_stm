@@ -3,6 +3,8 @@
 
 #[path = "support/backends.rs"]
 mod backends;
+#[path = "support/batch.rs"]
+mod batches;
 
 use stm::{Backend, Error, Policy, Report};
 use stm_workloads::explicit::{batch, long};
@@ -76,6 +78,94 @@ fn batch_cases<B: Backend>() {
 #[test]
 fn long_computation_rejection_and_reuse() {
     backends::for_backends!(B => batch_cases::<B>());
+}
+
+fn batch_model<B: Backend>() {
+    use batches::{OPS, Request};
+    let policy = Policy::max_attempts(3)
+        .unwrap()
+        .with_instruction_budget(batch::mix32768::K);
+    for seed in 1u32..=100 {
+        let mut state = seed;
+        let mut cells = [0; 16];
+        let db = batch::Stm::<B>::with_layout(batch::Layout::fixed(cells)).unwrap();
+        let mut cx = batch::Context::new();
+        for i in 0..1_000 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            // Include each long transaction once per seed, then vary the
+            // shorter requests to keep debug runs bounded.
+            let request = Request {
+                op: OPS.get(i).copied().unwrap_or(OPS[state as usize % 5]),
+                start: (state >> 8) as usize % 16,
+                salt: state % 65521,
+                limit: if state & 1 == 0 { 65520 } else { 20000 },
+            };
+            let expected = request.apply(&mut cells);
+            assert_eq!(
+                request.run(&db, &mut cx, policy),
+                once(expected),
+                "{} seed={seed} i={i} {request:?}",
+                B::ID
+            );
+        }
+        assert_eq!(db.into_values(), cells, "{} seed={seed}", B::ID);
+    }
+}
+
+#[test]
+fn c09_batch_model() {
+    backends::for_backends!(B => batch_model::<B>());
+}
+
+fn batch_rollback<B: Backend>() {
+    use batches::{Op::*, Request};
+    let policy = Policy::max_attempts(3).unwrap();
+    let update = Request {
+        op: Write16,
+        start: 0,
+        salt: 0,
+        limit: 65520,
+    };
+    let mut overflow = [0u32; 16];
+    overflow[15] = u32::MAX;
+    // The last addition overflows after fifteen buffered writes. Reuse the
+    // same context on a shorter prefix, leaving the last cell untouched.
+    for (mut cells, request, budget, reason) in [
+        (overflow, update, batch::write16::K, Error::Arithmetic),
+        ([1; 16], update, batch::write16::K - 1, Error::Budget),
+        (
+            [1; 16],
+            Request {
+                limit: 15,
+                ..update
+            },
+            batch::write16::K,
+            Error::Aborted(1),
+        ),
+    ] {
+        let db = batch::Stm::<B>::with_layout(batch::Layout::fixed(cells)).unwrap();
+        let mut cx = batch::Context::new();
+        assert_eq!(
+            request.run(&db, &mut cx, policy.with_instruction_budget(budget)),
+            once(Err(reason))
+        );
+        let reuse = Request {
+            op: Base8,
+            ..update
+        };
+        assert_eq!(
+            reuse.run(&db, &mut cx, policy),
+            once(reuse.apply(&mut cells))
+        );
+        assert_eq!(db.into_values(), cells, "{}", B::ID);
+    }
+}
+
+#[test]
+fn batch_private_writes_are_discarded_before_reuse() {
+    backends::for_backends!(B => batch_rollback::<B>());
 }
 
 fn reuse<B: Backend, const R: usize, const W: usize>(

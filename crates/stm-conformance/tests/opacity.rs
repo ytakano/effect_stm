@@ -16,6 +16,8 @@ mod images {
     include!("../../stm-workloads/src/seglist.rs");
 }
 
+#[path = "opacity/batch.rs"]
+mod batch;
 #[cfg(feature = "model")]
 #[path = "opacity/explore.rs"]
 mod explore;

@@ -188,7 +188,7 @@ impl Mode {
 // Each trial (including its warmup) starts from a fresh store. A request
 // publishes at most once. Failed attempts may still reserve a TL2 version,
 // acquire a 2PLSF priority or advance the DCTL clock.
-fn check_counter_bound(id: &str, bits: u32, requests: u64, attempts: u64) -> Result<()> {
+pub(crate) fn check_counter_bound(id: &str, bits: u32, requests: u64, attempts: u64) -> Result<()> {
     let max = match bits {
         32 => u64::from(u32::MAX),
         64 => u64::MAX,
@@ -532,9 +532,9 @@ pub struct Input {
     pub streams: Vec<Stream>,
 }
 
-struct SplitMix64(u64);
+pub(crate) struct SplitMix64(pub(crate) u64);
 impl SplitMix64 {
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

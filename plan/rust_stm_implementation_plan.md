@@ -21,7 +21,8 @@ WM2 に続き、[コンテナ（I18）](transactional_containers.md)、[名前�
 
 [長い取引のための反復とレジスタ再利用](long_transactions.md)（L1〜L5）を実装し、
 [差分試験、履歴、資源の検証結果](../docs/long_transactions_validation.md)を記録した。
-**次の作業は [I19 の一括更新と比較対象の実装](controlled_evaluation.md)である。**
+[I19 の一括更新と比較対象](controlled_evaluation.md)を実装し、[通常起動の短縮試験](../docs/controlled_validation.md)を終えた。
+I19 では専用起動での予備測定、要求数の決定と本測定条件の確定が残る。
 [4軸の主評価](controlled_evaluation.md)と[区画版の空き管理の評価](pool_evaluation.md)を準備する。
 M6-3b の生成コード比較、M6-3c の資源計測、D5a・WM3a の目的と区別する。
 基準と追加実験の本測定には同じリビジョンを使う。第7節の本測定条件は計画値である。
@@ -1076,7 +1077,7 @@ L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_tran
 
 | 完了 | 作業単位と依存 | 実装内容 | 完了条件 |
 |---|---|---|---|
-| [ ] | I19　取引と比較対象 ／ F6、長い計算は L2 | [一括更新](controlled_evaluation.md)を全7方式と単一・分割 Mutex に実装し、入力と重複を検査 | 全9実装で逐次結果と失敗後の無変更が一致。小規模履歴、最終状態、処理量上限、偽共有、計算の残存を検査 |
+| [x] | I19　取引と比較対象 ／ F6、長い計算は L2 | [一括更新](controlled_evaluation.md)を全7方式と単一・分割 Mutex に実装し、入力と重複を検査 | 全9実装で逐次結果と失敗後の無変更が一致。小規模履歴、最終状態、処理量上限、偽共有、計算の残存を検査 |
 | [ ] | I19　計測と予備測定 ／ 取引と比較対象 | モード別の計時、ワーカー専用領域への記録、16行単位の予定・検査・復旧、Mutex 別の対比較を実装 | [記録経路の検査](controlled_evaluation.md#計測中のデータ記録)に合格し、欠落・取り違え、分母ゼロ、再開、既知の交差条件を再現。既存120・280・96行を維持。予備測定で取引長の範囲と所要時間を確認し、本番条件を凍結 |
 | [ ] | I20　測定準備 ／ I10・I11 | [全35構成](pool_evaluation.md)の入力生成、空き率・局所不足の診断、区画増減の計時、5方式単位の検査・復旧 | 成功・中止・不足後の到達性、空き集合、世代、解放と予算が一致。全構成で短縮試験と再集計に合格 |
 | [ ] | M6-3b　手書き比較の実装 ／ F6 | 第7.2節の送金で1対を通し、拡張4負荷へ展開。比較用設定、G05、対の検査・集計を追加 | 5負荷で操作列と結果が一致。短縮試験で片側欠落や取り違えを検出し、時間比を再計算できる。通常APIを維持 |
@@ -1240,8 +1241,8 @@ backoff = "none"
 
 形式5では測定時の実行ファイルで `verify DIR`、`summarize DIR --out NEW` を実行する。旧形式1〜4も[測定時のバイナリで再検査](../bench/README.md#再集計と異常の調査)する。
 
-**M6 の設定と実装状況**　[主評価](../bench/evaluation/main.toml)と[Pool](../bench/evaluation/pool.toml)は設計用の TOML である。
-現行の `stm-bench --config` は未対応。実装後は予定表に全条件を展開し、第7.4節の比較組と件数、G05、保存予算を検査する。
+**M6 の設定と実装状況**　[主評価](../bench/evaluation/main.toml)は [`stm-bench controlled` の手順](../bench/evaluation/README.md)に従う。
+第7.4節の比較組と件数、G05、保存予算を検査する。[Pool](../bench/evaluation/pool.toml) は設計用の TOML である。
 
 **既存の固定9負荷の再生**　標準5負荷の [full.toml](../bench/full.toml) と拡張4負荷の [full-extended.toml](../bench/full-extended.toml) は `plan --config CONFIG --mode MODE --control-cpu CPU --worker-cpus LIST --budget-root ROOT --out DIR` と `verify-plan DIR` で確認する。6予定表とも同じ ROOT 配下に置き、`budget ROOT` で合算する。
 [事前検査と再生](../bench/README.md#実行予定表と明示配置)では元設定、解決したモード・並列度・配置、全入力の SHA-256 と実行 ID の予定順を保存する。

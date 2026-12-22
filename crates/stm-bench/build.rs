@@ -34,6 +34,19 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let value = |name| env::var(name).unwrap();
     let profile = value("PROFILE");
+    let mut sources = Sha256::new();
+    println!("cargo:rerun-if-changed=src/controlled");
+    println!("cargo:rerun-if-changed=src/controlled.rs");
+    sources.update(fs::read("src/controlled.rs").unwrap());
+    hash_sources(Path::new("src/controlled"), &mut sources);
+    println!(
+        "cargo:rustc-env=CONTROLLED_SOURCE={}",
+        sources
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
     if value("CARGO_CFG_TARGET_OS") == "linux" && profile == "release" {
         let map = out.ancestors().nth(3).unwrap().join("stm-bench.map");
         println!(

@@ -3,6 +3,8 @@
 
 mod budget;
 mod containers;
+#[cfg(all(feature = "explicit-layout", target_os = "linux"))]
+mod controlled;
 mod details;
 #[cfg(feature = "diagnostic")]
 mod diagnostic;
@@ -413,6 +415,12 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
+        #[cfg(all(feature = "explicit-layout", target_os = "linux"))]
+        [cmd, options @ ..] if cmd == "controlled" => controlled::command(options),
+        #[cfg(not(all(feature = "explicit-layout", target_os = "linux")))]
+        [cmd, ..] if cmd == "controlled" => {
+            bail!("controlled requires Linux and --features explicit-layout")
+        }
         [cmd, mode, out]
             if cmd == "containers" && matches!(mode.as_str(), "--out" | "verify" | "summarize") =>
         {

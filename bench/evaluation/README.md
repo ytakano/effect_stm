@@ -1,0 +1,94 @@
+# I19 一括更新の測定
+
+[主評価の仕様](../../plan/controlled_evaluation.md)と[通常起動での検証記録](../../docs/controlled_validation.md)を参照。
+Linux で `stm-bench controlled` を使う。計測用の通常版には `explicit-layout`、診断版には
+`explicit-layout,diagnostic` を指定する。両者とも32ビット版の7方式を使う。
+[固定9負荷の形式5](../README.md)のコマンドと出力先は分ける。
+
+## 通常起動での短縮試験
+
+リポジトリのルートから実行する。2物理コア以上、64バイトのキャッシュライン、プロセスの
+仮想領域をロックできる `RLIMIT_MEMLOCK` が必要。出力先の親を用意し、各コマンドに新しいディレクトリを渡す。
+
+```sh
+set -eu
+cargo +stable build --locked --release -p stm-bench --features explicit-layout --target-dir target/controlled
+cargo +stable build --locked --release -p stm-bench --features explicit-layout,diagnostic --target-dir target/controlled-diagnostic
+root=$(mktemp -d target/i19.XXXXXXXX)
+bin=target/controlled/release/stm-bench
+diag=target/controlled-diagnostic/release/stm-bench
+for mode in throughput latency diagnostic
+do
+    runner=$bin
+    if [ "$mode" = diagnostic ]; then runner=$diag; fi
+    "$runner" controlled plan --config bench/evaluation/smoke.toml --mode "$mode" --out "$root/$mode-plan"
+    "$runner" controlled verify-plan "$root/$mode-plan"
+    "$runner" controlled run --plan "$root/$mode-plan" --out "$root/$mode"
+    "$runner" controlled verify "$root/$mode"
+done
+"$bin" controlled summarize "$root/throughput" "$root/latency" "$root/diagnostic" --out "$root/tables"
+```
+
+[短縮設定](smoke.toml)は seed 101、各ワーカー16要求。1・2人、非重複6条件、重複6条件、
+長さの追加18条件で、診断を含む各モード30組 × 16行。手順の検査用であり、性能の判断には使わない。
+別の seed を試す場合も同じ条件の要求数を統一する。短縮用の要求数は2〜1,024の偶数とする。
+
+再開時は元データを保持し、次のように新しい出力先を指定する。処理率の例を示す。
+
+```sh
+"$bin" controlled resume "$root/throughput" --out "$root/recovered"
+"$bin" controlled verify "$root/recovered"
+```
+
+`plan.json` は設定、環境、ビルド、入力ハッシュ、実行順、資源見積もり、重複の統計を持つ。
+`overlaps` の `cells` と `nonempty` は W–W、W–R、R–W、R–R の順で、分母は `pairs`。
+方向はワーカー番号の小さい側から見たもの。1人では分母が0となり、割合は定義しない。
+`run.json` は予定表の識別子、再開元、取り直しの理由を持つ。各組の `00.json` から `15.json` は
+予定順の測定記録で、`complete.json` に各ファイルの SHA-256 がそろって初めて組が成立する。
+`resume` は成立した組を検査してコピーし、未完了・破損した組を16行とも取り直す。
+`verify` は不成立の組があれば失敗する。`summarize` はその組を除外して理由を残す。
+同じ実装・配置の結果をまとめ、重複した組、異なる件数や同一 seed の入力不一致を拒否する。
+
+- `paired.csv` は各 seed の実装別の結果と、各 Mutex に対する比と差を収録する。
+- `summary.csv` は有効数、欠測数、処理率と遅延で共通の seed 数、四分位点、四分位範囲を示す。
+- `report.md` は除外理由、計測区間の合計時間、保存した行の大きさ、処理率比の中央値が1をまたぐ隣接条件を示す。
+- 診断の `read_slots` と `write_slots` は試行ごとに成功した SPI 操作の異なるセル数の合計。
+  競合の原因を特定できない場合は `unknown` とする。時間は ns 単位。分割 Mutex の保持時間は各ロックの合計で、重複区間も含む。
+- 正常時に要求列や戻り値を保存しない。異常を検出した行の `NN.anomaly.json` だけに調査用の入力と記録済みの応答を残す。
+  後日の再検査で復元できるのは入力、件数、理由別の遅延分布と集計値である。
+
+## 記録経路と復旧の検査
+
+`python3 bench/evaluation/check.py "$root/check" --audit` は3モードの短縮試験を実施する。
+Linux/glibc、C コンパイラ、strace と子プロセスの追跡権限が必要。
+[検査用ライブラリ](recording.c)を短縮試験のプロセスにだけ読み込み、各行の2回の
+`getrusage(RUSAGE_SELF)` の間に全スレッドのアロケータ呼び出しとファイル・記述子・マッピング操作がないか確認する。
+`--audit` を省けば追跡を省略する。どちらも欠落、行の取り違え、重複、保存中断、常駐失敗、ページフォルト、
+再開後の検査、再集計表の一致を検査する。専用起動での測定に追跡や障害注入を持ち込まない。
+
+## 予備測定から本測定へ
+
+[通常版と診断版の G05 手順](../README.md#証跡の収集と判定)の `collect` と `approve` にそれぞれ
+`--controlled` を追加する。診断版は `--diagnostic` も付ける。証跡の対象は一括更新9取引と9実装。
+両ビルドで `Engine::execute`、ロック内の更新、計算と戻り値の依存、`Output::execute` の時刻取得位置と専用配列への格納を調べる。
+承認後に同じバイナリで予定表を作り直す。
+
+[専用起動と環境検査](../hx90.md)を行い、短縮例の `plan` に
+`--config bench/evaluation/main.toml --stage STAGE --control-cpu 0 --worker-cpus 2,4,6,8,10,12,14 --storage-bytes BYTES`
+を指定する。実機の CPU 配置は事前に確認する。各段階・モードで出力先を分ける。
+`BYTES` はこの予定表に割り当てる保存上限。出力の2回分、異常行の記録、管理領域を含む見積もりを検査する。
+別の予定表や G05、集計表、過去の失敗分を含む実験全体の空き容量も事前に確認する。
+
+1. `pilot` は第1・2段階を seed 101〜104、各ワーカー10万要求で実行する。処理率を含めて
+   `summarize` し、`calibration.json` の追加配置と件数候補を得る。
+2. `length` は `--calibration FILE` にそのファイルを渡し、取引長の追加条件を同じ予備 seed で実行する。
+   `pilot` と `length` の結果をまとめて再集計する。件数候補は有効な処理率測定の経過時間の中央値が
+   約1秒になるよう丸め、50%共有では偶数にする。予測時間は計測区間の線形換算である。
+3. 必要な RAM、常駐上限、遅延標本数、保存量、時間、除外理由を確認し、採用した件数と根拠を記録する。
+   `main` は凍結済みの全条件の `--calibration FILE` を使い、seed 1〜16 で実行する。
+   通常モードは各48〜54条件、診断は30または36条件。全条件の件数がそろわない場合は開始できない。
+
+`max_memory` は入力・結果・集計・スタックなどの RAM 見積もり。ロック対象の仮想領域は
+スレッド準備後に別途 `VmSize` で検査してから `mlockall(MCL_CURRENT)` を行う。
+`run` は専用測定の G05 証跡、SMT 無効、CPU 配置を確認する。周波数、隔離、割り込みや温度の確認は
+HX90 の環境記録手順に従う。

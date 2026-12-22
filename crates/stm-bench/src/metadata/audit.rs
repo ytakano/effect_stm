@@ -61,7 +61,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Audit {
+pub(crate) struct Audit {
     result: String,
     binary_sha256: String,
     pub(super) evidence: String,
@@ -70,7 +70,7 @@ pub(super) struct Audit {
 }
 
 impl Audit {
-    pub(super) fn current(sha: &str) -> Result<Option<Self>> {
+    pub(crate) fn current(sha: &str) -> Result<Option<Self>> {
         let path = std::env::current_exe()?.with_file_name(format!("stm-bench.{sha}.g05.json"));
         if !path.try_exists()? {
             eprintln!("G05 not reviewed for this binary. Unreviewed binary.");
@@ -81,7 +81,7 @@ impl Audit {
         Ok(Some(audit))
     }
 
-    pub(super) fn check(&self, sha: &str) -> Result<()> {
+    pub(crate) fn check(&self, sha: &str) -> Result<()> {
         ensure!(
             self.result == "pass"
                 && !self.review.trim().eq_ignore_ascii_case(sha)
@@ -106,6 +106,40 @@ impl Audit {
     }
 
     pub(super) fn verify_evidence(&self, build: &Build) -> Result<()> {
+        check_artifact(&self.verify_files()?.join("artifact.json"), build)
+    }
+
+    #[cfg(all(feature = "explicit-layout", target_os = "linux"))]
+    pub(crate) fn verify_controlled(&self) -> Result<()> {
+        use serde_json::{Value, json};
+        let artifact: Value = read_json(&self.verify_files()?.join("artifact.json"))?;
+        let exe = std::env::current_exe()?;
+        let (suffix, features) = if cfg!(feature = "diagnostic") {
+            (
+                "target/controlled-diagnostic/release/stm-bench",
+                json!(["diagnostic", "explicit-layout"]),
+            )
+        } else {
+            (
+                "target/controlled/release/stm-bench",
+                json!(["explicit-layout"]),
+            )
+        };
+        ensure!(
+            artifact["reason"] == "compiler-artifact"
+                && artifact["target"]["name"] == "stm-bench"
+                && artifact["target"]["kind"] == json!(["bin"])
+                && artifact["profile"]["test"] == false
+                && artifact["profile"]["opt_level"] == "3"
+                && artifact["features"] == features
+                && artifact["executable"] == json!(exe)
+                && exe.ends_with(suffix),
+            "wrong controlled G05 artifact"
+        );
+        Ok(())
+    }
+
+    fn verify_files(&self) -> Result<&Path> {
         let dir = Path::new(&self.evidence);
         ensure!(
             dir.is_absolute() && dir.canonicalize()? == dir,
@@ -148,7 +182,7 @@ impl Audit {
                 "SHA-256 mismatch for {key}"
             );
         }
-        check_artifact(&dir.join("artifact.json"), build)
+        Ok(dir)
     }
 }
 

@@ -1,0 +1,6 @@
+# Exercise every transaction and placement with a single pilot seed.
+design_version = 1
+experiment = "controlled"
+smoke = true
+requests_per_worker = 16
+seed = 101

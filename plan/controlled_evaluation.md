@@ -2,7 +2,8 @@
 
 [Issue #19](https://github.com/ytakano/effect_stm/issues/19) の問いは、同じ要求を処理するとき、
 どの条件で各 STM が単一・分割 Mutex より多くの要求を成功させ、どの条件で待ち時間や失敗が増えるかである。
-[設計用の設定](../bench/evaluation/main.toml)は予備測定前の案。現行の `stm-bench --config` では実行できない。
+[評価設定](../bench/evaluation/main.toml)は [`stm-bench controlled`](../bench/evaluation/README.md) で扱う。
+[通常起動の短縮試験](../docs/controlled_validation.md)を完了し、専用起動での予備測定と条件の確定を残す。
 共通の機材、検証、保存は[実装計画第7節](rust_stm_implementation_plan.md#7-比較評価プロトコル)に従う。
 
 ## 1. 共通の取引
@@ -25,7 +26,7 @@
 **実現性の確認**　`explicit-layout` 用の `Var<u32>` をセルごとに渡し、各読取値を一度束縛する。
 左からの加算と各反復を展開し、拒否は `abort(1)` とする。設計時に
 [コンパイラ](../crates/stm-compiler/src/lib.rs)で試作した TIR の値は次の通り。
-実装時は採用したソースから再生成して記録する。
+採用した取引の再生成結果は[検証記録](../docs/controlled_validation.md)に示す。
 
 | U | w | I | 最長経路 K | レジスタ数 |
 |---:|---:|---:|---:|---:|

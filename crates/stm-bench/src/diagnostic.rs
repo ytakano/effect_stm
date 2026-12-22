@@ -142,6 +142,11 @@ thread_local! {
     static REQUEST: Cell<Request> = Cell::default();
 }
 
+#[cfg(all(feature = "explicit-layout", target_os = "linux"))]
+pub(crate) fn take_batch_counts() -> Counts {
+    REQUEST.take().counts
+}
+
 fn record_attempt(counts: Counts, fault: Option<Fault>) {
     let mut request = REQUEST.get();
     request.final_conflict = match fault {

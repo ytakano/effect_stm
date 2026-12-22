@@ -9,8 +9,8 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 
 [明示レイアウトの上限付きループ](docs/typed_layout.md#長い取引と命令予算)では、1試行内で
 最大32,768回の計算、共有値の読み書き、早期終了、2段の入れ子を使えます。
-[L1〜L5 の検証結果](docs/long_transactions_validation.md)を踏まえ、次は
-[I19 の一括更新と Mutex との比較](plan/controlled_evaluation.md)を準備します。
+[L1〜L5 の検証結果](docs/long_transactions_validation.md)を利用した
+[I19 の一括更新と Mutex との比較](bench/evaluation/README.md)を Linux で短縮実行できます。
 
 ## 共有状態を使う
 
@@ -45,10 +45,10 @@ Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7
 終了理由、最終状態を確認できます。[共有状態 DSL の検証記録](docs/shared_validation.md)には、新旧 API の
 資源差と短縮試験の結果を掲載しています。固定9負荷は回帰検査に使います。
 
-[Linux の主評価案](plan/controlled_evaluation.md)では、取引長・並列度・競合度・読み書き構成を変え、
+[Linux の主評価](plan/controlled_evaluation.md)では、取引長・並列度・競合度・読み書き構成を変え、
 全7方式と単一・分割 Mutex の成功毎秒、成功率、要求の p99、終了理由を比較します。
 [Pool の評価案](plan/pool_evaluation.md)では、7方式 × 空き管理5方式で通常の確保・解放と区画の追加・回収を分けます。
-どちらも[設計段階](bench/README.md#評価の設計と実装状況)です。
+[主評価の短縮試験](docs/controlled_validation.md)を完了し、専用起動での予備測定を残しています。Pool の評価は設計段階です。
 
 [4つの研究課題](plan/rust_stm_implementation_plan.md#研究課題と評価方法)のうち、RQ1〜RQ3では生成コードの実行時コスト、
 [STAMPアプリケーションでの性能と進捗性](plan/rust_stm_implementation_plan.md#76-stampアプリケーションの評価)、

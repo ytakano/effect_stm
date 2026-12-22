@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-explicit-layout = ["stm-workloads/explicit-layout"]
+explicit-layout = ["stm-workloads/explicit-layout", "dep:nix"]
 diagnostic = []
 version64 = ["stm-backends/version64"]
 
@@ -26,6 +26,7 @@ workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["thread", "fs"] }
+nix = { version = "0.31", optional = true, default-features = false, features = ["mman", "resource"] }
 
 [build-dependencies]
 sha2 = "0.11"

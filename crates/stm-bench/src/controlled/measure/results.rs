@@ -1,0 +1,383 @@
+//! Fixed-size records in the timed path. Allocate maps and format failures
+//! only once all workers have finished and memory has been unlocked.
+use super::*;
+use serde_json::json;
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) enum Diagnostic {
+    #[default]
+    Missing,
+    Stm {
+        conflicts: [u64; 5],
+        read_slots: u64,
+        write_slots: u64,
+        cas_attempts: Option<u64>,
+        validations: Option<u64>,
+        scanned_entries: Option<u64>,
+        lock_hold_ns: Option<u64>,
+    },
+    Mutex {
+        wait_ns: u64,
+        hold_ns: u64,
+    },
+}
+
+impl Diagnostic {
+    fn add(&mut self, other: Self) -> Result<()> {
+        fn add_option(a: &mut Option<u64>, b: Option<u64>) -> Result<()> {
+            match (a, b) {
+                (Some(a), Some(b)) => *a = a.checked_add(b).context("counter overflow")?,
+                (None, None) => (),
+                _ => bail!("inconsistent diagnostic coverage"),
+            }
+            Ok(())
+        }
+        match (self, other) {
+            (
+                Self::Stm {
+                    conflicts,
+                    read_slots,
+                    write_slots,
+                    cas_attempts,
+                    validations,
+                    scanned_entries,
+                    lock_hold_ns,
+                },
+                Self::Stm {
+                    conflicts: f,
+                    read_slots: r,
+                    write_slots: w,
+                    cas_attempts: a,
+                    validations: v,
+                    scanned_entries: s,
+                    lock_hold_ns: h,
+                },
+            ) => {
+                for (dst, count) in conflicts.iter_mut().zip(f) {
+                    *dst += count;
+                }
+                *read_slots += r;
+                *write_slots += w;
+                add_option(cas_attempts, a)?;
+                add_option(validations, v)?;
+                add_option(scanned_entries, s)?;
+                add_option(lock_hold_ns, h)?;
+            }
+            (
+                Self::Mutex { wait_ns, hold_ns },
+                Self::Mutex {
+                    wait_ns: w,
+                    hold_ns: h,
+                },
+            ) => {
+                *wait_ns = wait_ns.checked_add(w).context("wait time overflow")?;
+                *hold_ns = hold_ns.checked_add(h).context("hold time overflow")?;
+            }
+            (v @ Self::Missing, other) => *v = other,
+            _ => bail!("diagnostic type changed"),
+        }
+        Ok(())
+    }
+
+    fn summary(self, job: &Job) -> serde_json::Value {
+        // SPI phases cannot always distinguish the actual contested object.
+        // Keep those categories unknown, notably Multiverse registration.
+        let mut value = json!({"totals":self});
+        if let Self::Stm {
+            conflicts: [begin, read, write, clock, validation],
+            ..
+        } = self
+        {
+            let mut cell = 0;
+            let mut shared_clock = clock;
+            let mut global_lock = 0;
+            let mut registration = 0;
+            let mut unknown = 0;
+            match job.backend.as_str() {
+                GlobalLock::ID => global_lock = begin,
+                Norec::ID => {
+                    shared_clock += begin + read + write;
+                    unknown = validation;
+                }
+                Multiverse::ID => {
+                    // WriteLock covers both sequence CAS and history exhaustion.
+                    unknown = begin + read + write;
+                    shared_clock += validation;
+                }
+                TwoPlsf::ID => {
+                    // Both lock phases can also report a failed priority CAS.
+                    registration = begin;
+                    unknown = read + write;
+                }
+                _ => {
+                    registration = begin;
+                    cell = read + write + validation;
+                }
+            }
+            value["conflict_source"] = json!({"cell":cell,"shared_clock":shared_clock,
+                "global_lock":global_lock,"registration":registration,"unknown":unknown});
+        }
+        value
+    }
+}
+
+pub(in crate::controlled) fn check_diagnostic(
+    c: Condition,
+    job: &Job,
+    mode: Mode,
+    worker: &Worker,
+) -> Result<()> {
+    if mode != Mode::Diagnostic {
+        ensure!(worker.diagnostic.is_none(), "unexpected diagnostics");
+        return Ok(());
+    }
+    let value = worker.diagnostic.as_ref().context("missing diagnostics")?;
+    let totals: Diagnostic = serde_json::from_value(value["totals"].clone())?;
+    match totals {
+        Diagnostic::Stm {
+            conflicts,
+            read_slots,
+            write_slots,
+            cas_attempts,
+            validations,
+            scanned_entries,
+            lock_hold_ns,
+        } if job.attempts.is_some() => {
+            let global = job.backend == GlobalLock::ID;
+            let attempts = worker.attempts.context("missing attempts")?;
+            let count = conflicts
+                .into_iter()
+                .try_fold(0u64, u64::checked_add)
+                .context("conflict total overflow")?;
+            ensure!(
+                Some(count) == worker.conflicts
+                    && (global == lock_hold_ns.is_some())
+                    && [cas_attempts, validations, scanned_entries]
+                        .iter()
+                        .all(|x| x.is_none() == global),
+                "missing or inconsistent STM diagnostics"
+            );
+            let successful = worker.success + worker.rejected;
+            ensure!(
+                (successful * c.u as u64..=attempts * c.u as u64).contains(&read_slots)
+                    && (worker.success * c.w as u64..=attempts * c.w as u64).contains(&write_slots),
+                "invalid log usage"
+            );
+            if global {
+                ensure!(count == conflicts[0], "invalid global lock conflicts");
+            }
+            let [begin, _, _, clock, validation] = conflicts;
+            ensure!(
+                (job.backend == Tl2::ID || clock == 0)
+                    && (job.backend != Tl2::ID || begin == 0)
+                    && (job.backend != TwoPlsf::ID || validation == 0),
+                "unsupported conflict phase"
+            );
+        }
+        Diagnostic::Mutex { .. } if job.attempts.is_none() => (),
+        _ => bail!("incorrect diagnostic engine"),
+    }
+    ensure!(totals.summary(job) == *value, "invalid diagnostic summary");
+    Ok(())
+}
+
+pub(super) trait Sample: Copy + Default + Send + Serialize {
+    type Start;
+    fn start() -> Self::Start;
+    fn end<E: Engine>(start: Self::Start, cx: &mut E::Scratch) -> Self;
+    fn elapsed(self) -> Option<u64> {
+        None
+    }
+    fn diagnostic(self) -> Option<Diagnostic> {
+        None
+    }
+}
+
+impl Sample for () {
+    type Start = ();
+    fn start() {}
+    fn end<E: Engine>(_: (), _: &mut E::Scratch) {}
+}
+impl Sample for u64 {
+    type Start = Instant;
+    fn start() -> Instant {
+        Instant::now()
+    }
+    fn end<E: Engine>(start: Instant, _: &mut E::Scratch) -> u64 {
+        ns(start.elapsed())
+    }
+    fn elapsed(self) -> Option<u64> {
+        Some(self)
+    }
+}
+#[cfg(feature = "diagnostic")]
+impl Sample for Diagnostic {
+    type Start = ();
+    fn start() {}
+    fn end<E: Engine>(_: (), cx: &mut E::Scratch) -> Self {
+        E::observe(cx)
+    }
+    fn diagnostic(self) -> Option<Self> {
+        Some(self)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Slot<S> {
+    result: Option<Result<u32, Error>>,
+    attempts: u32,
+    conflicts: u32,
+    sample: S,
+}
+impl<S> Slot<S> {
+    pub(super) fn record(report: Report<u32>, sample: S) -> Self {
+        Self {
+            result: Some(report.result),
+            attempts: report.attempts,
+            conflicts: report.conflicts,
+            sample,
+        }
+    }
+}
+
+pub(super) fn summarize<S: Sample>(
+    trial: &Trial<'_>,
+    buffers: &[Output<S>],
+    cells: &[u32; N],
+) -> Result<Vec<Worker>> {
+    let mut expected = [0u32; N];
+    let mut workers = Vec::new();
+    for (out, input) in buffers.iter().zip(trial.inputs) {
+        ensure!(
+            out.finished.is_some() && out.slots.len() == input.len(),
+            "incomplete worker"
+        );
+        let mut worker = Worker::default();
+        let mut diagnostic = Diagnostic::Missing;
+        let (mut attempts, mut conflicts, mut streak, mut longest) = (0, 0, 0, 0);
+        for (slot, req) in out.slots.iter().zip(input) {
+            let result = slot.result.context("missing response")?;
+            let retry = matches!(result, Err(Error::RetryLimit { .. }));
+            if let Some(limit) = trial.job.attempts {
+                ensure!(
+                    (1..=limit).contains(&slot.attempts)
+                        && slot.conflicts == slot.attempts - u32::from(!retry)
+                        && (!retry || slot.attempts == limit),
+                    "incorrect attempt count"
+                );
+                attempts += u64::from(slot.attempts);
+                conflicts += u64::from(slot.conflicts);
+            } else {
+                ensure!(
+                    slot.attempts == 0 && slot.conflicts == 0 && !retry,
+                    "mutex retried"
+                );
+            }
+            streak = if retry { streak + 1 } else { 0 };
+            longest = longest.max(streak);
+            let reason = match result {
+                Ok(x) if x <= 65520 && x <= req.limit => {
+                    worker.success += 1;
+                    for &id in &req.ids[..trial.c.w] {
+                        expected[id] = expected[id]
+                            .checked_add(1 + (x & 1))
+                            .context("reconstruction overflow")?;
+                    }
+                    "success"
+                }
+                Err(Error::RetryLimit { .. }) => {
+                    worker.retry_limit += 1;
+                    "retry_limit"
+                }
+                Err(Error::Aborted(1)) if req.limit < 65520 => {
+                    worker.rejected += 1;
+                    "rejected"
+                }
+                _ => bail!("unexpected response {result:?}"),
+            };
+            if let Some(time) = slot.sample.elapsed() {
+                if !worker.histogram.contains_key(reason) {
+                    worker.histogram.insert(reason.into(), Default::default());
+                }
+                *worker
+                    .histogram
+                    .get_mut(reason)
+                    .unwrap()
+                    .entry(time)
+                    .or_default() += 1;
+            }
+            if let Some(item) = slot.sample.diagnostic() {
+                if let Diagnostic::Stm { conflicts, .. } = item {
+                    ensure!(
+                        conflicts.into_iter().sum::<u64>() == u64::from(slot.conflicts),
+                        "conflict count mismatch"
+                    );
+                }
+                diagnostic.add(item)?;
+            }
+        }
+        if trial.job.attempts.is_some() {
+            worker.attempts = Some(attempts);
+            worker.conflicts = Some(conflicts);
+            worker.max_streak = Some(longest);
+        }
+        if trial.mode == Mode::Diagnostic {
+            worker.diagnostic = Some(diagnostic.summary(trial.job));
+        }
+        check_diagnostic(trial.c, trial.job, trial.mode, &worker)?;
+        workers.push(worker);
+    }
+    ensure!(
+        &expected == cells,
+        "final counter image does not match committed increments"
+    );
+    Ok(workers)
+}
+
+pub(super) fn save_anomaly<S: Sample>(
+    trial: &Trial<'_>,
+    error: &anyhow::Error,
+    buffers: &[Output<S>],
+    cells: &[u32; N],
+) -> Result<()> {
+    let mut file = BufWriter::new(File::create_new(trial.anomaly)?);
+    let counts: Vec<_> = buffers
+        .iter()
+        .map(|out| {
+            out.slots
+                .iter()
+                .filter(|slot| slot.result.is_some())
+                .count()
+        })
+        .collect();
+    file.write_all(b"{\"measurement\":")?;
+    serde_json::to_writer(
+        &mut file,
+        &json!({"condition":trial.c,"mode":trial.mode,"job":trial.job,
+        "error":format!("{error:#}"),"recorded":counts,"cells":cells.as_slice()}),
+    )?;
+    file.write_all(b",\"inputs\":")?;
+    serde_json::to_writer(&mut file, trial.inputs)?;
+    file.write_all(b",\"responses\":[")?;
+    let mut comma = false;
+    for (worker, out) in buffers.iter().enumerate() {
+        for (index, slot) in out.slots.iter().enumerate() {
+            if let Some(result) = slot.result {
+                if comma {
+                    file.write_all(b",")?;
+                }
+                serde_json::to_writer(
+                    &mut file,
+                    &json!({"worker":worker,"index":index,"outcome":format!("{result:?}"),
+                    "attempts":slot.attempts,"conflicts":slot.conflicts,"sample":slot.sample}),
+                )?;
+                comma = true;
+            }
+        }
+    }
+    file.write_all(b"]}\n")?;
+    file.flush()?;
+    file.get_ref().sync_all()?;
+    Ok(())
+}

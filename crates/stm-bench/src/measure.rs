@@ -490,7 +490,7 @@ fn nanos(duration: std::time::Duration) -> u64 {
 }
 
 impl Clock {
-    fn calibrate() -> Result<Self> {
+    pub(crate) fn calibrate() -> Result<Self> {
         let mut min = u64::MAX;
         let mut prev = Instant::now();
         for _ in 0..CLOCK_SAMPLES {
@@ -514,7 +514,7 @@ impl Clock {
         Ok(clock)
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         ensure!(
             self.samples == CLOCK_SAMPLES
                 && (1..u64::MAX).contains(&self.min_positive_delta_ns)
