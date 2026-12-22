@@ -2,7 +2,7 @@
 
 [Issue #5](https://github.com/ytakano/effect_stm/issues/5) の目的は、既存のノードを移動せず、
 必要になった区画の実メモリだけを追加し、区画をまたぐリストや木を一つの取引で更新できるようにすること。
-**実装には以下の改訂設計を使う。原案と異なる箇所はこの文書を優先する。** D1〜D4、[7方式への拡張](https://github.com/ytakano/effect_stm/issues/9)、[5種類の空き管理と末尾区画の回収](https://github.com/ytakano/effect_stm/issues/10) が完了し、D5a・D5b は未完了。
+**実装には以下の改訂設計を使う。原案と異なる箇所はこの文書を優先する。** D1〜D4、[7方式への拡張](https://github.com/ytakano/effect_stm/issues/9)、[5種類の空き管理と末尾区画の回収](https://github.com/ytakano/effect_stm/issues/10) が完了し、[D5a](../docs/d5a_wm3a_validation.md) は完了し、D5b は未完了。
 [型付きノード N4](typed_nodes.md) の完了を前提とし、[実装計画](rust_stm_implementation_plan.md) 第4節・第6節・第9節を適用する。
 
 [型付き Layout](../docs/typed_layout.md) で構築する。手動追加と自動拡張の使い分けは
@@ -175,7 +175,7 @@ D4 の直後に[排他的リセット（RB1〜RB5）](counter_rebase.md)を実�
 VW4 の実装を比較基準として保存し、[`SeqCst` を維持した最適化（OPT1〜OPT10）](seq_cst_optimization.md)を行う。
 OPT5 で維持した VW4 を比較元に区画版 TL2 などを再評価し、[OPT10 で VW4 の構成を維持した](../bench/opt/precision.md#wm1-に渡す構成)。次に WM1〜WM2 に進む。
 WM2 → I18 → I24 → I21 に続き、[I27](typed_layout.md) で区画版も要素型を必須とし、ホスト側の自動拡張を追加した。
-[共有状態 DSL](shared.md)（SH1〜SH7）に続いて[値型拡張](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)を終えてから、M6-3b・M6-3c、D5a・WM3a の順に測定を準備する。D5b は HX90 での本測定と再集計の段階で行う。
+[共有状態 DSL](shared.md)（SH1〜SH7）に続いて[値型拡張](rust_stm_implementation_plan.md#dsl-の値型拡張とマージ手順)を終えてから、M6-3b・M6-3c、D5a・WM3a の順に短縮試験を行った。D5b は HX90 での本測定と再集計の段階で行う。
 
 | 段階 | 変更範囲 | 合格条件 |
 |---|---|---|
@@ -187,7 +187,7 @@ WM2 → I18 → I24 → I21 に続き、[I27](typed_layout.md) で区画版も�
 | [x] I10A　空き管理5方式と区画追加 | [5種類の生成・検証](../crates/stm-compiler/README.md)と管理取引 | 実ストア35組の追加と横断、初期0区画と管理語の境界、公開失敗・保守を検査 |
 | [x] I10　空の末尾区画の回収 | [末尾の回収と再追加](#末尾の回収と再追加) | 7方式と5種類の空き管理で回収と再追加を検査。既存ノードを動かさず、古い参照を拒否し、空き情報と予算を保つ |
 | [x] I11　区画表のスナップショット | [Issue #11](https://github.com/ytakano/effect_stm/issues/11) | 読者が旧表を保持中も区画を増減し、物理解放まで予算を維持。保守と再開も区画表の読書きロックに依存させない |
-| [ ] D5a　回復・上限・回帰と予備試験 | 予約込みの上限ちょうどと超過、確保失敗、キャンセル、全停止後の回収、TL2・NOrec の版数枯渇と保守後の再開を検査 | 未公開メモリのリーク・二重解放がなく、固定長版の全12組の回帰検査に合格。予備試験で第4節の通常操作と拡張の費用を分けて記録・再集計できる |
+| [x] D5a　回復・上限・回帰と予備試験 | 予約込みの上限ちょうどと超過、確保失敗、キャンセル、全停止後の回収、TL2・NOrec の版数枯渇と保守後の再開を検査 | 未公開メモリのリーク・二重解放がなく、固定長版の全12組の回帰検査に合格。予備試験で第4節の通常操作と拡張の費用を分けて記録・再集計できる |
 | [ ] D5b　HX90 での本評価と利用手順 | Global Lock・TL2・NOrec の各方式で `FreeList` を使い、第4節の費用を比較する | 保存した結果から処理時間とメモリ使用量の比較を再現できる。API の使用例、検査と再生手順を記録 |
 
 各段階で [第6.3〜6.5節と第9.3節](rust_stm_implementation_plan.md) の該当する検査を行う。D4 までに3方式それぞれで

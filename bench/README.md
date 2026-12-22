@@ -9,6 +9,8 @@
 [生成コードと手書き Rust の比較](evaluation/codegen.md)は `stm-bench codegen` で実行する。
 [M6-3c の資源計測](evaluation/resources/README.md)は別ビルドで型サイズ、コード・静的領域、
 スタック高水位を取得する。[通常起動での検証結果](../docs/resources_validation.md)も参照。
+[固定長と区画版の比較・メモリ順序の比較](evaluation/comparison.md)は
+[専用の候補ビルド](evaluation/variants.md)を使い、`stm-bench segment` と `stm-bench ordering` で実行する。
 以下で「本測定」と呼ぶ `full = true` の手順は
 従来の固定9負荷の保存・再生用であり、主評価の完了判定には使わない。
 
