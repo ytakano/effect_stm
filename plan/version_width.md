@@ -9,6 +9,9 @@
 [両幅の試験と履歴再生](../crates/stm-conformance/README.md#版幅ごとの回帰試験)を参照。
 VW4 コミットを両幅の `SeqCst` 版の比較元とする。
 
+現行の DCTL・DCOTL は両幅で32ビットの書き手 ID を共有する。
+[64ビット版の ID 拡張と枯渇原因の区別](exhaustion.md)は後続の設計案である。
+
 ## 1. 選択方法と互換性
 
 - [`stm-backends` の `version64`](../crates/stm-backends/Cargo.toml) と各方式の feature を併用すると、
