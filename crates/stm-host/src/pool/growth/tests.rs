@@ -4,6 +4,8 @@ use GrowthError::*;
 use std::{sync::mpsc, time::Duration};
 const LIMIT: Duration = Duration::from_secs(5);
 use stm_backends::{Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf};
+#[cfg(feature = "version64")]
+use stm_backends::{NorecWide, Tl2Wide};
 use stm_spi::{Attempt, ConflictReason};
 
 // Use record-shaped payloads to exercise offsets beyond a single word.
@@ -353,6 +355,11 @@ fn failures_at_every_management_boundary() {
     });
     exercise::<Tl2>();
     exercise::<Norec>();
+    #[cfg(feature = "version64")]
+    {
+        exercise::<Tl2Wide>();
+        exercise::<NorecWide>();
+    }
     exercise::<Dctl>();
     exercise::<Dcotl>();
     exercise::<TwoPlsf>();
@@ -363,14 +370,19 @@ fn failures_at_every_management_boundary() {
     exercise::<MultiverseWithCounters>();
 }
 
-fn recovery<B: SegmentedBackend>() {
+fn recovery<B: SegmentedBackend>(deny_history: bool) {
     let db = Db::<B>::try_new([0; 14], 1, budget::<B>()).unwrap();
     let mut cx = manager::<B>();
     let original = values(&db);
     let r = reserve(&db, &mut cx);
     let stale = r.key;
     let first = values(&db);
-    cx.probe.deny_allocation = true;
+    let reserved = 6 * size_of::<B::Cell>() as u64 + 8;
+    assert_eq!(amount(&first, USED_BYTES), budget::<B>() - reserved);
+    assert_eq!(amount(&first, RESERVED_BYTES), reserved);
+    // A failed history allocation must also discard the initialized cells.
+    cx.probe.deny_allocation = !deny_history;
+    cx.probe.deny_history = deny_history;
     let exclusive = db.store.table.issued.try_lock().unwrap();
     let failed = r.prepare(&mut cx).unwrap_err();
     assert_eq!(failed.cause, CancelCause::Allocation);
@@ -383,6 +395,10 @@ fn recovery<B: SegmentedBackend>() {
         })
     );
     drop(exclusive);
+    assert_eq!(cx.probe.allocations, 1);
+    assert_eq!(cx.probe.histories, usize::from(deny_history));
+    assert_eq!(db.storage_info().unwrap().high_water, 1);
+    assert!(db.store.table.segments[1].cells.borrow().is_none());
     assert_eq!(values(&db), first);
     assert_eq!(
         db.reserve(shortage(&db), &mut cx).result.unwrap_err(),
@@ -440,6 +456,7 @@ fn recovery<B: SegmentedBackend>() {
         .result
         .unwrap();
     assert_eq!(cx.probe.allocations, 3);
+    assert_eq!(cx.probe.histories, 2 + usize::from(deny_history));
     let (header, cells) = db.into_values().unwrap();
     assert_eq!(header[EPOCH], 3);
     assert_eq!(amount(&header, USED_BYTES), budget::<B>());
@@ -484,9 +501,14 @@ fn limits<B: SegmentedBackend>() {
             (reason, 0, 0)
         );
     }
+    let rejected = low.reserve(shortage(&low), &mut cx);
     assert_eq!(
-        low.reserve(shortage(&low), &mut cx).result.unwrap_err(),
-        ByteBudget
+        (
+            rejected.result.unwrap_err(),
+            rejected.attempts,
+            rejected.conflicts
+        ),
+        (ByteBudget, 1, 0)
     );
     assert_eq!(values(&low), before);
     let mut seed = B::scratch::<1, 1>();
@@ -547,13 +569,20 @@ fn instructions<B: SegmentedBackend>() {
 
 #[test]
 fn cancellation_preserves_cause_and_rejects_stale_rights() {
-    recovery::<GlobalLock>();
-    recovery::<Tl2>();
-    recovery::<Norec>();
-    recovery::<Dctl>();
-    recovery::<Dcotl>();
-    recovery::<TwoPlsf>();
-    recovery::<Multiverse>();
+    for deny_history in [false, true] {
+        recovery::<GlobalLock>(deny_history);
+        recovery::<Tl2>(deny_history);
+        recovery::<Norec>(deny_history);
+        #[cfg(feature = "version64")]
+        {
+            recovery::<Tl2Wide>(deny_history);
+            recovery::<NorecWide>(deny_history);
+        }
+        recovery::<Dctl>(deny_history);
+        recovery::<Dcotl>(deny_history);
+        recovery::<TwoPlsf>(deny_history);
+        recovery::<Multiverse>(deny_history);
+    }
 }
 
 #[test]
@@ -561,6 +590,11 @@ fn byte_and_epoch_limits_and_owner_binding() {
     limits::<GlobalLock>();
     limits::<Tl2>();
     limits::<Norec>();
+    #[cfg(feature = "version64")]
+    {
+        limits::<Tl2Wide>();
+        limits::<NorecWide>();
+    }
     limits::<Dctl>();
     limits::<Dcotl>();
     limits::<TwoPlsf>();
@@ -572,6 +606,11 @@ fn private_program_bounds_are_tight() {
     instructions::<GlobalLock>();
     instructions::<Tl2>();
     instructions::<Norec>();
+    #[cfg(feature = "version64")]
+    {
+        instructions::<Tl2Wide>();
+        instructions::<NorecWide>();
+    }
     instructions::<Dctl>();
     instructions::<Dcotl>();
     instructions::<TwoPlsf>();
@@ -612,6 +651,51 @@ fn stop_after_poison_or_stranded_ownership() {
         6 * size_of::<<Tl2 as SegmentedBackend>::Cell>() as u64 + 8
     );
     assert_eq!(cells.count(), 6);
+}
+
+fn stopped<B: SegmentedBackend>() {
+    let db = Db::<B>::try_new([0; 14], 1, budget::<B>()).unwrap();
+    let mut cx = manager::<B>();
+    let right = reserve(&db, &mut cx);
+    let reserved = values(&db);
+    // The worker stops after staging the candidate twice. No cancellation
+    // can run once the worker drops its unique right.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let ready = right.prepare(&mut cx).unwrap();
+            let last = ConflictReason::Validation;
+            cx.probe.inject = Some((23, Fault::Conflict(last), 2));
+            let failed = ready.publish(&mut cx);
+            assert_eq!((failed.attempts, failed.conflicts), (2, 2));
+            assert_eq!(
+                failed.result.unwrap_err().error,
+                Stm(Error::RetryLimit { last })
+            );
+        });
+    });
+    assert_eq!((cx.probe.allocations, cx.probe.histories), (1, 1));
+    assert!(db.store.table.segments[1].cells.borrow().is_none());
+    assert_eq!(db.history.try_lock().unwrap().len(), 1);
+    assert_eq!(
+        db.reserve(shortage(&db), &mut cx).result.unwrap_err(),
+        InProgress
+    );
+    assert_eq!(values(&db), reserved);
+    let (fixed, cells) = db.into_values().unwrap();
+    assert_eq!(fixed, reserved[..WORDS]);
+    assert_eq!(cells.collect::<Vec<_>>(), reserved[WORDS..]);
+}
+
+#[test]
+fn stopped_owner_recovers_only_the_published_prefix_after_abandoned_publication() {
+    stopped::<GlobalLock>();
+    stopped::<Tl2>();
+    stopped::<Norec>();
+    #[cfg(feature = "version64")]
+    {
+        stopped::<Tl2Wide>();
+        stopped::<NorecWide>();
+    }
 }
 
 mod policies;

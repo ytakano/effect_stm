@@ -120,15 +120,35 @@ fn handoff<B: SegmentedBackend>() {
     assert_eq!(db.try_reclaim(), Ok(None));
     assert!(table.segments[1].cells.borrow().is_none());
     assert_eq!(db.storage_info().unwrap().retiring_bytes, 0);
+    // Reuse the retained history at exactly the original byte limit, even
+    // when a prepared re-addition was cancelled and has to be started over.
+    let history = db.history.try_lock().unwrap()[1].as_ptr();
+    let mut expected = values(&db);
+    let right = reserve(&db, &mut growth);
+    let state = values(&db);
+    assert_eq!(amount(&state, RESERVED_BYTES), bytes);
+    assert_eq!(amount(&state, USED_BYTES) + bytes, budget::<B>());
+    let prepared = right.prepare(&mut growth).unwrap();
+    assert!(prepared.fresh.is_none());
+    let cancelled = prepared.cancel(&mut growth);
+    assert_eq!(cancelled.cause, CancelCause::Requested);
+    cancelled.result.unwrap();
+    expected[EPOCH] += 1;
+    assert_eq!(values(&db), expected);
     reserve(&db, &mut growth)
         .prepare(&mut growth)
         .unwrap()
         .publish(&mut growth)
         .result
         .unwrap();
+    assert_eq!(db.history.try_lock().unwrap()[1].as_ptr(), history);
+    assert_eq!((growth.probe.allocations, growth.probe.histories), (3, 1));
+    let state = values(&db);
+    assert_eq!(amount(&state, USED_BYTES), budget::<B>());
+    assert_eq!(amount(&state, RESERVED_BYTES), 0);
     assert_eq!(table.register(second, false).err(), Some(crate::BUSY));
     assert!(retained.cell(6).is_none());
-    assert_eq!(values(&db)[TABLE_GENERATION], 3);
+    assert_eq!(state[TABLE_GENERATION], 3);
     drop(retained);
     db.begin(&mut scratch).unwrap().commit().unwrap();
 }
@@ -138,6 +158,11 @@ fn validated_prefix_lives_until_cleanup_and_late_registration_cannot_revive_it()
     handoff::<GlobalLock>();
     handoff::<Tl2>();
     handoff::<Norec>();
+    #[cfg(feature = "version64")]
+    {
+        handoff::<Tl2Wide>();
+        handoff::<NorecWide>();
+    }
     handoff::<Dctl>();
     handoff::<Dcotl>();
     handoff::<Multiverse>();
