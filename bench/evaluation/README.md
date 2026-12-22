@@ -1,5 +1,7 @@
 # I19 一括更新の測定
 
+D5a・WM3a の実行手順は[候補ビルド](variants.md)と[固定長・区画版、メモリ順序の比較](comparison.md)を参照。
+
 [主評価の仕様](../../plan/controlled_evaluation.md)と[通常起動での検証記録](../../docs/controlled_validation.md)を参照。
 Linux で `stm-bench controlled` を使う。計測用の通常版には `explicit-layout`、診断版には
 `explicit-layout,diagnostic` を指定する。両者とも32ビット版の7方式を使う。

@@ -240,15 +240,31 @@ impl Manifest {
     }
 
     pub fn new(source: &str, mode: Mode, placement: Option<Placement>) -> Result<Self> {
+        Self::from_config(digest(source), toml::from_str(source)?, mode, placement)
+    }
+
+    pub(crate) fn from_config(
+        source_sha256: String,
+        source: Config,
+        mode: Mode,
+        placement: Option<Placement>,
+    ) -> Result<Self> {
         mode.check_build()?;
-        let source_sha256 = digest(source);
-        let source: Config = toml::from_str(source)?;
         ensure!(
             !source.full || placement.is_some(),
             "full suite requires explicit control and worker CPUs"
         );
         let count = source.workers.iter().copied().max().unwrap_or_default();
         let environment = Environment::inspect(placement, count)?;
+        Self::with_environment(source_sha256, source, mode, environment)
+    }
+
+    pub(crate) fn with_environment(
+        source_sha256: String,
+        source: Config,
+        mode: Mode,
+        environment: Environment,
+    ) -> Result<Self> {
         let config = source.resolve(mode, environment.cpus.len())?;
         let build = Build::inspect()?;
         let g05 = Audit::current(&build.binary_sha256)?;

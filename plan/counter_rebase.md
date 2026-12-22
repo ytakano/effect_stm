@@ -149,7 +149,7 @@ G05 と短縮試験の120・280・96行を確認する。
 ## 6. 実装後の PR と Issue の完了
 
 1. 前提の D1〜D4 は [PR #8](https://github.com/ytakano/effect_stm/pull/8) で既定ブランチに反映し、
-   [Issue #5](segmented_pool.md#6-実装後の-pr-と-issue-の完了) を閉じた。D5a・D5b は未完了。
+   [Issue #5](segmented_pool.md#6-実装後の-pr-と-issue-の完了) を閉じた。[D5a](../docs/d5a_wm3a_validation.md) は完了し、D5b は未完了。
 2. RB5 で32ビット版の保守を検証し、[PR #14](https://github.com/ytakano/effect_stm/pull/14) を既定ブランチにマージした。
 3. [Issue #7](https://github.com/ytakano/effect_stm/issues/7) のクローズとローカルへの反映を確認した。
    64ビット版は版幅選択の専用ブランチで実装する。

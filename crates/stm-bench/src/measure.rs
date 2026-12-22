@@ -74,6 +74,8 @@ fn worker_layout<B: Backend>(cap: usize) -> (TypeLayout, TypeLayout) {
 type Offsets = fn(usize) -> Option<(usize, Option<usize>)>;
 type Conflicts = fn(Workload) -> &'static [Reason];
 pub struct Registration {
+    #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+    pub handoff: bool,
     pub measured_id: &'static str,
     pub id: &'static str,
     pub config: &'static str,
@@ -103,6 +105,8 @@ fn registration<B: stm::spi::SegmentedBackend>(
         store: TypeLayout::of::<B::Store<N>>(),
         cell: TypeLayout::of::<B::Cell>(),
         worker_layout: worker_layout::<B>,
+        #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+        handoff: false,
         measured_id: B::ID,
         config,
         terminal_conflicts,
@@ -597,6 +601,8 @@ struct Outcome {
 
 struct Output {
     cpu: usize,
+    #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+    turn: Option<crate::ordering::Turn>,
     reports: Vec<Outcome>,
     operations: Vec<Kind>,
     latency: Option<Latency>,
@@ -608,6 +614,8 @@ struct Output {
 impl Output {
     fn new<const LATENCY: bool>(cpu: usize, count: usize) -> Result<Self> {
         Ok(Self {
+            #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+            turn: None,
             operations: vec![Kind::Read8; count],
             latency: LATENCY.then(|| Latency::new(count)).transpose()?,
             #[cfg(feature = "diagnostic")]
@@ -804,6 +812,10 @@ impl QueueOp {
 // constant for each entry point and absent from throughput builds.
 macro_rules! record {
     ($out:ident, $i:ident, $latency:ident, $cx:ident, $policy:ident, $bind:expr) => {{
+        #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+        if let Some(turn) = &$out.turn {
+            turn.wait();
+        }
         let start = $latency.then(Instant::now);
         let report = $bind.expect("validated input").run($cx, $policy);
         if let Some(t0) = start {
@@ -812,6 +824,10 @@ macro_rules! record {
         }
         #[cfg(feature = "diagnostic")]
         $out.diagnostic.record($i);
+        #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+        if let Some(turn) = &$out.turn {
+            turn.pass();
+        }
         $out.successes[$i / 64] |= u64::from(report.result.is_ok()) << ($i % 64);
         $out.reports[$i] = Outcome {
             result: report.result,
@@ -1063,6 +1079,8 @@ fn measure<S: Benchmark, const LATENCY: bool>(
     let (elapsed_ns, workers) = run_workers::<S, LATENCY>(
         &db,
         policy,
+        #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+        trial.backend.handoff,
         &input.streams,
         env.cpus.iter().map(|cpu| cpu.id),
     )?;
@@ -1089,9 +1107,12 @@ fn measure<S: Benchmark, const LATENCY: bool>(
 fn run_workers<S: Benchmark, const LATENCY: bool>(
     db: &S,
     policy: Policy,
+    #[cfg(all(feature = "pool-evaluation", target_os = "linux"))] handoff: bool,
     streams: &[Stream],
     cpus: impl Iterator<Item = usize>,
 ) -> Result<(u64, Vec<Worker>)> {
+    #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+    let turns = crate::ordering::Turn::group(handoff, streams.len());
     let gate = RwLock::new(false);
     let (elapsed_ns, outputs) = thread::scope(|scope| -> Result<_> {
         let mut start = gate.write().unwrap();
@@ -1099,6 +1120,8 @@ fn run_workers<S: Benchmark, const LATENCY: bool>(
         let mut threads = Vec::with_capacity(streams.len());
         let mut errors = vec![];
         for (stream, cpu) in streams.iter().zip(cpus) {
+            #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+            let turn = turns.as_ref().map(|turns| turns.for_worker(stream.worker));
             let tx = tx.clone();
             let gate = &gate;
             let worker = stream.worker;
@@ -1106,6 +1129,10 @@ fn run_workers<S: Benchmark, const LATENCY: bool>(
                 let cpu = pin(cpu)?;
                 let mut cx = S::context();
                 let mut output = Output::new::<LATENCY>(cpu, stream.requests.len())?;
+                #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+                {
+                    output.turn = turn;
+                }
                 let mut prepared = Vec::with_capacity(stream.requests.len());
                 for (i, &op) in stream.requests.iter().enumerate() {
                     prepared.push(S::prepare(op).with_context(|| format!("request {i}"))?);
@@ -1206,6 +1233,8 @@ fn failed_preparations_cancel_ready_workers_and_report_all_causes() {
     let err = run_workers::<_, false>(
         &db,
         Policy::max_attempts(1).unwrap(),
+        #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+        false,
         &streams,
         std::iter::repeat(cpu),
     )

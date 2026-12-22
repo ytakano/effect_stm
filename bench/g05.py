@@ -101,10 +101,14 @@ def build(diagnostic, version64, features, target_dir, controlled=False, pool=Fa
          "--message-format=json-render-diagnostics", *features, *target_dir],
         stdout=subprocess.PIPE, check=True, text=True,
     )
+    return check_messages(result.stdout, diagnostic, version64, controlled, pool, codegen)
+
+
+def check_messages(messages, diagnostic, version64, controlled=False, pool=False, codegen=False):
     artifacts = []
     backend_seen = False
     layout_crates = {"stm", "stm_macros", "stm_workloads"}
-    for message in map(json.loads, result.stdout.splitlines()):
+    for message in map(json.loads, messages.splitlines()):
         if message["reason"] != "compiler-artifact":
             continue
         name = message["target"]["name"]
@@ -137,7 +141,7 @@ ENGINE = "stm_bench::controlled::measure::engines"
 ENGINE_SUFFIX = f" as {ENGINE}::Engine>::execute"
 
 
-def entries(text, columns, *, lld=False, controlled=False, pool=False):
+def entries(text, columns, *, lld=False, controlled=False, pool=False, segment=False):
     # LLD may expose a numeric LLVM suffix that GNU nm and objdump omit.
     # Compare the underlying name, still rejecting duplicates after normalization.
     suffix = r"(?: \(\.llvm\.[0-9]+\))?" if lld else ""
@@ -146,6 +150,8 @@ def entries(text, columns, *, lld=False, controlled=False, pool=False):
         symbol = r"stm_bench::pool::engine::bindings::execute::<.+>"
     if not controlled and not pool:
         symbol += "|" + re.escape(CODEGEN_EXECUTE) + r"\w+"
+    if segment:
+        symbol += r"|stm_bench::segment::(?:execute::<.+>|timed_window)"
     pattern = re.compile(columns + "(" + symbol + ")" + suffix)
     found = {}
     for line in text.splitlines():
@@ -155,10 +161,12 @@ def entries(text, columns, *, lld=False, controlled=False, pool=False):
         elif controlled:
             if ENGINE_SUFFIX not in line or ENGINE_SUFFIX + "::" in line:
                 continue
-        elif CODEGEN_EXECUTE not in line and (
-            EXECUTE not in line or not re.search(r"\bstm_bench::measure::execute\w*::", line)
-        ):
-            continue
+        elif CODEGEN_EXECUTE not in line:
+            fixed = EXECUTE in line and re.search(r"\bstm_bench::measure::execute\w*::", line)
+            comparison = segment and (" stm_bench::segment::execute::<" in line
+                                      or " stm_bench::segment::timed_window" in line)
+            if not fixed and not comparison:
+                continue
         match = pattern.fullmatch(line)
         if not match:
             raise SystemExit(f"malformed execute symbol: {line}")
@@ -216,16 +224,19 @@ def expected_paths(diagnostic, version64=False, controlled=False, pool=False, co
     return paths
 
 
-def check_paths(out, diagnostic, version64=False, controlled=False, pool=False, codegen=False):
-    nm = entries(runtime_text(out, "symbols.txt"), r"([0-9a-f]+) +([0-9a-f]+) +[tT] +", controlled=controlled, pool=pool)
+def check_paths(out, diagnostic, version64=False, controlled=False, pool=False, codegen=False, *, segment=()):
+    options = dict(controlled=controlled, pool=pool, segment=bool(segment))
+    nm = entries(runtime_text(out, "symbols.txt"), r"([0-9a-f]+) +([0-9a-f]+) +[tT] +", **options)
     lld = entries(runtime_text(out, "link.map"),
-                  r" *([0-9a-f]+) +[0-9a-f]+ +([0-9a-f]+) +[0-9]+ +", lld=True, controlled=controlled, pool=pool)
+                  r" *([0-9a-f]+) +[0-9a-f]+ +([0-9a-f]+) +[0-9]+ +", lld=True, **options)
     if not nm or nm != lld:
         raise SystemExit("missing or stale LLD map (check stm-bench link flags)")
     # Require the exact backend and clock matrix for each workload family.
-    if not controlled and not pool and any(("stm_bench::diagnostic::Measured<" in name) != diagnostic for name in nm):
+    if not controlled and not pool and any(
+        ("stm_bench::diagnostic::Measured<" in name) != diagnostic for name in nm if name not in segment
+    ):
         raise SystemExit("wrong build in execute symbols")
-    unexpected = set(nm) ^ expected_paths(diagnostic, version64, controlled, pool, codegen)
+    unexpected = set(nm) ^ (expected_paths(diagnostic, version64, controlled, pool, codegen) | set(segment))
     if unexpected:
         raise SystemExit(f"unexpected execute coverage: {sorted(unexpected)}")
     # objdump may pick only one label for aliased functions.

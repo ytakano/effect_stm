@@ -15,11 +15,15 @@ mod input;
 mod journal;
 mod measure;
 mod metadata;
+#[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+mod ordering;
 mod placement;
 #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
 mod pool;
 mod recovery;
 mod schedule;
+#[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+mod segment;
 mod stats;
 mod summary;
 mod verify;
@@ -419,7 +423,37 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
 
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+    ordering::check_candidate(option_env!("STM_COMPARISON_ID"), &args)?;
     match args.as_slice() {
+        #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+        [cmd] if cmd == "variant-build" => {
+            let build = metadata::Build::inspect()?;
+            println!(
+                "{}",
+                serde_json::json!({"build_id": hash(&build)?, "build": build,
+                    "candidate":option_env!("STM_COMPARISON_ID"),"pool_source":env!("POOL_SOURCE")})
+            );
+            Ok(())
+        }
+        #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+        [cmd, action, spec]
+            if cmd == "segment" && matches!(action.as_str(), "sample" | "replay") =>
+        {
+            segment::sample(spec, action == "replay")
+        }
+        #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+        [cmd, action, spec]
+            if cmd == "ordering" && matches!(action.as_str(), "sample" | "replay") =>
+        {
+            ordering::sample(spec, action == "replay")
+        }
+        #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+        [cmd, ..] if matches!(cmd.as_str(), "segment" | "ordering") => ordering::command(&args),
+        #[cfg(not(all(feature = "pool-evaluation", target_os = "linux")))]
+        [cmd, ..] if matches!(cmd.as_str(), "segment" | "ordering") => {
+            bail!("comparison requires Linux and --features pool-evaluation,version64")
+        }
         [cmd] if cmd == "writer-id-bits" => {
             println!("{}", serde_json::to_string(&writer::inventory())?);
             Ok(())
