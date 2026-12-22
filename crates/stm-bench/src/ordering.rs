@@ -138,6 +138,16 @@ impl Drop for Turn {
     }
 }
 
+// The details codec accepts a single JSON object and checks its final byte.
+// Borrow each component when writing, and own the same fields on replay.
+#[derive(serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recording<E, I, M> {
+    environment: E,
+    input: I,
+    measurement: M,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Probe {
@@ -199,15 +209,14 @@ pub fn sample(spec: &str, replay: bool) -> Result<()> {
     };
     p.mode.check_build()?;
     let saved = if replay {
-        Some(load_raw::<(
-            Environment,
-            crate::input::Input,
-            crate::measure::Measurement,
-        )>()?)
+        Some(load_raw::<
+            Recording<Environment, crate::input::Input, crate::measure::Measurement>,
+        >()?)
     } else {
         None
     };
-    let environment = if let Some(((env, _, _), _)) = &saved {
+    let environment = if let Some((record, _)) = &saved {
+        let env = &record.environment;
         env.check(true)?;
         ensure!(
             env.control.as_ref().map(|cpu| cpu.id) == Some(p.control)
@@ -245,14 +254,23 @@ pub fn sample(spec: &str, replay: bool) -> Result<()> {
         trial.check(&data)?;
         Ok::<_, anyhow::Error>(data)
     };
-    let (data, archive) = if let Some(((_, stored, data), archive)) = saved {
+    let (data, archive) = if let Some((record, archive)) = saved {
+        let Recording {
+            input: stored,
+            measurement: data,
+            ..
+        } = record;
         ensure!(hash(&stored)? == input_hash, "saved input mismatch");
         trial.check(&data)?;
         (data, archive)
     } else {
         drop(run()?);
         let data = run()?;
-        let archive = save_raw(&(&manifest.environment, &input, &data))?;
+        let archive = save_raw(&Recording {
+            environment: &manifest.environment,
+            input: &input,
+            measurement: &data,
+        })?;
         (data, archive)
     };
     let mut terminals = BTreeMap::<&str, usize>::new();
@@ -347,4 +365,24 @@ fn release_probes_require_an_eligible_handoff() {
     assert!(check_candidate(Some("tl2"), &sync).is_ok());
     assert!(check_candidate(Some("norec"), &sync).is_err());
     assert!(check_candidate(Some("global"), &["run".into()]).is_err());
+}
+
+#[test]
+fn recording_round_trips_through_the_details_codec() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("stm-wm3-{}-record.zst", std::process::id()));
+    let input = vec![1_u32, 2, 3];
+    let record = Recording {
+        environment: &42_u32,
+        input: &input,
+        measurement: &17_u32,
+    };
+    let archive = details::write(std::fs::File::create_new(&path)?, &record)?;
+    let decoded = details::load::<Recording<u32, Vec<u32>, u32>>(&path, &archive.compression, 1024);
+    std::fs::remove_file(path)?;
+    let (value, hash) = decoded?;
+    assert_eq!(value.input, input);
+    assert_eq!(value.measurement, 17);
+    assert_eq!(value.environment, 42);
+    assert_eq!(hash, archive.sha256);
+    Ok(())
 }
