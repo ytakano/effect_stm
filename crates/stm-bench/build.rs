@@ -7,6 +7,14 @@ use std::{
 
 const GENERATOR_ROOTS: [&str; 3] = ["../stm-ir/src", "../stm-compiler/src", "../stm-macros/src"];
 
+// Resolve the workload definitions' stm::stm_module! to the build-only
+// token collector. The compiler stays out of the benchmark runtime.
+#[cfg(feature = "codegen-evaluation")]
+extern crate self as stm;
+#[cfg(feature = "codegen-evaluation")]
+#[path = "build/codegen.rs"]
+mod codegen;
+
 fn hash_sources(dir: &Path, sources: &mut Sha256) {
     let mut entries = fs::read_dir(dir)
         .unwrap()
@@ -32,6 +40,8 @@ fn hash_sources(dir: &Path, sources: &mut Sha256) {
 
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    #[cfg(feature = "codegen-evaluation")]
+    codegen::generate(&out);
     let value = |name| env::var(name).unwrap();
     let profile = value("PROFILE");
     let mut sources = Sha256::new();

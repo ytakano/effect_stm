@@ -325,14 +325,18 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "nix",
+ "quote",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
  "stm",
  "stm-backends",
+ "stm-compiler",
  "stm-host",
+ "stm-spi",
  "stm-workloads",
+ "syn 2.0.119",
  "toml",
  "zstd",
 ]
