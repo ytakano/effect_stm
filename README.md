@@ -7,6 +7,9 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 [バックエンドの選び方と実装例](crates/stm-backends/README.md)と
 [追加4方式の仕様と制約](plan/rust_stm_implementation_plan.md#55-追加4方式)を参照してください。
 
+**次の作業は[長い取引のための反復とレジスタ再利用](plan/long_transactions.md)です。**
+まず L1 で反復の中間表現と検証を実装し、L2 で検証済みの補助関数を同じ試行内で繰り返し呼べるようにします。
+
 ## 共有状態を使う
 
 [利用ガイド](docs/shared.md)の最小構成では `stm/macros` と使う方式だけを選びます。

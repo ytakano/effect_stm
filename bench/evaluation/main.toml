@@ -48,9 +48,13 @@ anchors = [
 ]
 optional_anchors_max = 1
 
-# Candidate sweep after bounded loops can run without full unrolling.
+# After L2, replace length.iterations_at_16_cells and resolve a single
+# instruction budget for all STM runs in this suite before scheduling.
 [long_compute]
 enabled = false
 unique_cells = 16
 writes = 1
-iterations = [0, 512, 4096]
+iterations = [0, 64, 512, 4096, 32768]
+body = "verified_helper"
+helper = "mix"
+instruction_budget = "max_k"
