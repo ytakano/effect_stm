@@ -23,7 +23,8 @@ WM2 に続き、[コンテナ（I18）](transactional_containers.md)、[名前�
 [差分試験、履歴、資源の検証結果](../docs/long_transactions_validation.md)を記録した。
 [I19 の一括更新と比較対象](controlled_evaluation.md)を実装し、[通常起動の短縮試験](../docs/controlled_validation.md)を終えた。
 I19 では専用起動での予備測定、要求数の決定と本測定条件の確定が残る。
-[4軸の主評価](controlled_evaluation.md)と[区画版の空き管理の評価](pool_evaluation.md)を準備する。
+[I20 の区画版 Pool 評価](pool_evaluation.md)は[計測基盤と短縮試験](../docs/pool_evaluation_validation.md)を整備した。
+専用起動での予備測定、代表測定と選定条件の追加測定が残る。
 M6-3b の生成コード比較、M6-3c の資源計測、D5a・WM3a の目的と区別する。
 基準と追加実験の本測定には同じリビジョンを使う。第7節の本測定条件は計画値である。
 
@@ -768,7 +769,7 @@ HX90 の `P=7` では処理率と遅延が各2,592行、診断が1,296行で計6
 
 ### 7.5 Poolの空き管理と区画管理
 
-[詳細設計](pool_evaluation.md)と[設定案](../bench/evaluation/pool.toml)に従い、全7バックエンドで
+[詳細設計](pool_evaluation.md)と[設定](../bench/evaluation/pool.toml)に従い、全7バックエンドで
 FreeList・Indexed・Bitmap・WorkerFreeList・HierarchicalBitmap の **35構成** を測る。
 Indexed を含められる区画版を共通に使い、固定長 Pool の12構成は第6.5節の回帰に残す。
 
@@ -930,7 +931,7 @@ WM3では、[WM2](#メモリ順序の検証と最適化)で安全性を確認し
 [DSL の値型拡張](#dsl-の値型拡張とマージ手順)と[長い取引のための反復とレジスタ再利用](#長い取引のための反復とレジスタ再利用)を完了した。設計、実装、短縮試験、実機測定、再集計の完了を区別する。
 
 1. **実装と検証**　M6-3a → D1〜D4 → RB1〜RB5 → #9 → #10 → #11 → VW1〜VW4 → OPT1〜OPT5 → OPT6〜OPT10 → WM1〜WM2 → #18 → #24 → #21 → #27 → SH1〜SH7 → S1〜S4 → C1〜C5（#30）→ F1〜F6（#29）→ L1〜L5。両幅で区画をまたぐ取引と全利用者停止後の保守を検証する。VW4 の実装を保存し、`SeqCst` のまま各変更の効果を測る。OPT5 の結果を基に区画版 TL2 と DSL の特殊化を優先して再評価する。OPT10 で確定した実装を使って弱メモリ下の検証範囲を決める。
-2. **本測定の準備**　I19 の長い計算には L2 の検証済み補助関数を使う。I19・I20 の取引と計測基盤、M6-3b・3c の生成コード比較と資源計測、D5a・WM3a を準備する。短縮試験で保存量・時間と復旧手順を確認する。
+2. **本測定の準備**　I19 の長い計算には L2 の検証済み補助関数を使う。I19・I20 の予備測定、M6-3b・3c の生成コード比較と資源計測、D5a・WM3a を準備する。短縮試験で保存量・時間と復旧手順を確認する。
 3. **HX90での本測定と再現**　M6-3d（I19）・3e、I20、D5b、WM3b → M6-4。同じリビジョンと専用起動の条件で実験を順に実行し、設定・バイナリ・出力先を区別する。
 4. **適用範囲の拡大と新方式**　RQ2の追加実験とM7の移植・実機評価を進める。M8で両環境の結果から仮説と留保条件を確定してから新方式を実装する。
 
@@ -1079,7 +1080,7 @@ L3 以降の共有アクセスと制御を含む[検証記録](../docs/long_tran
 |---|---|---|---|
 | [x] | I19　取引と比較対象 ／ F6、長い計算は L2 | [一括更新](controlled_evaluation.md)を全7方式と単一・分割 Mutex に実装し、入力と重複を検査 | 全9実装で逐次結果と失敗後の無変更が一致。小規模履歴、最終状態、処理量上限、偽共有、計算の残存を検査 |
 | [ ] | I19　計測と予備測定 ／ 取引と比較対象 | モード別の計時、ワーカー専用領域への記録、16行単位の予定・検査・復旧、Mutex 別の対比較を実装 | [記録経路の検査](controlled_evaluation.md#計測中のデータ記録)に合格し、欠落・取り違え、分母ゼロ、再開、既知の交差条件を再現。既存120・280・96行を維持。予備測定で取引長の範囲と所要時間を確認し、本番条件を凍結 |
-| [ ] | I20　測定準備 ／ I10・I11 | [全35構成](pool_evaluation.md)の入力生成、空き率・局所不足の診断、区画増減の計時、5方式単位の検査・復旧 | 成功・中止・不足後の到達性、空き集合、世代、解放と予算が一致。全構成で短縮試験と再集計に合格 |
+| [x] | I20　測定準備 ／ I10・I11 | [全35構成](pool_evaluation.md)の入力生成、空き率・局所不足の診断、区画増減の計時、5方式単位の検査・復旧 | 成功・中止・不足後の到達性、空き集合、世代、解放と予算が一致。全構成で[短縮試験と再集計に合格](../docs/pool_evaluation_validation.md) |
 | [ ] | M6-3b　手書き比較の実装 ／ F6 | 第7.2節の送金で1対を通し、拡張4負荷へ展開。比較用設定、G05、対の検査・集計を追加 | 5負荷で操作列と結果が一致。短縮試験で片側欠落や取り違えを検出し、時間比を再計算できる。通常APIを維持 |
 | [ ] | M6-3c　資源計測 ／ F6 | 第7.3節の型サイズ、単一方式ビルドのコード・静的領域、スタック高水位、逆アセンブリを記録する手順を作る | 対象バイナリと測定範囲を特定でき、初期化と実行、静的サイズと実測値を区別。計測用の処理が基準の時間測定に混入しない |
 | [ ] | D5a　上限・回帰と測定準備 ／ M6-3b・3c | 予約込みの資源上限、回復、固定長版の回帰と第7.12節の短縮試験 | 3方式の回収・再利用、固定長版12構成の回帰、通常操作と拡張の分離を確認 |
@@ -1242,7 +1243,7 @@ backoff = "none"
 形式5では測定時の実行ファイルで `verify DIR`、`summarize DIR --out NEW` を実行する。旧形式1〜4も[測定時のバイナリで再検査](../bench/README.md#再集計と異常の調査)する。
 
 **M6 の設定と実装状況**　[主評価](../bench/evaluation/main.toml)は [`stm-bench controlled` の手順](../bench/evaluation/README.md)に従う。
-第7.4節の比較組と件数、G05、保存予算を検査する。[Pool](../bench/evaluation/pool.toml) は設計用の TOML である。
+第7.4節の比較組と件数、G05、保存予算を検査する。[Pool](../bench/evaluation/pool.toml) は [`stm-bench pool` の手順](../bench/evaluation/pool.md)に従う。
 
 **既存の固定9負荷の再生**　標準5負荷の [full.toml](../bench/full.toml) と拡張4負荷の [full-extended.toml](../bench/full-extended.toml) は `plan --config CONFIG --mode MODE --control-cpu CPU --worker-cpus LIST --budget-root ROOT --out DIR` と `verify-plan DIR` で確認する。6予定表とも同じ ROOT 配下に置き、`budget ROOT` で合算する。
 [事前検査と再生](../bench/README.md#実行予定表と明示配置)では元設定、解決したモード・並列度・配置、全入力の SHA-256 と実行 ID の予定順を保存する。
@@ -1255,7 +1256,7 @@ backoff = "none"
 | `bench/full-extended.toml` | 拡張4負荷。`throughput` と `latency` で各 `288p` 行、診断ビルドで `288d` 行 |
 | `bench/codegen.toml`（M6-3b で追加予定） | 比較専用バイナリで5負荷 × 本体2種 × 12組の120行 |
 | [bench/evaluation/main.toml](../bench/evaluation/main.toml)（設計） | 第7.1節の制御実験。1条件・モードにつき16行 × 16 seed |
-| [bench/evaluation/pool.toml](../bench/evaluation/pool.toml)（設計） | 第7.5節の代表18,200行。詳細測定は別表 |
+| [bench/evaluation/pool.toml](../bench/evaluation/pool.toml)（`pool plan`） | 第7.5節の代表18,200行。詳細測定は別表 |
 
 **M6-3a の回帰確認と各実験の準備**
 

@@ -11,6 +11,7 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 最大32,768回の計算、共有値の読み書き、早期終了、2段の入れ子を使えます。
 [L1〜L5 の検証結果](docs/long_transactions_validation.md)を利用した
 [I19 の一括更新と Mutex との比較](bench/evaluation/README.md)を Linux で短縮実行できます。
+[I20 の区画版 Pool 評価](bench/evaluation/pool.md)では、7方式と空き管理5方式の全35構成で、確保・解放と区画の追加・回収を測定できます。
 
 ## 共有状態を使う
 
