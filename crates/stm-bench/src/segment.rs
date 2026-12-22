@@ -1,0 +1,374 @@
+//! D5a/WM3a. Each invocation measures one configuration on fresh stores.
+use crate::{input::Mode, ordering::Turn, placement::pin};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use nix::sys::resource::{UsageWho, getrusage};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    hint::spin_loop,
+    sync::atomic::{
+        AtomicBool, AtomicUsize,
+        Ordering::{Acquire, Release},
+    },
+    thread,
+    time::Instant,
+};
+use stm::{Backend, Error, Policy, SegmentedError, SegmentedReport, spi::SegmentedBackend};
+use stm_host::{Manager, spi::PoolStore};
+use stm_workloads::explicit::{fixedlist, seglist};
+
+mod bindings;
+mod check;
+#[cfg(feature = "diagnostic")]
+mod diagnostic;
+mod growth;
+use bindings::{Db, Fixed, List};
+use check::Image;
+const R: usize = 14;
+const W: usize = 10;
+const K: u32 = 512;
+const TOTAL: u32 = 100_000_000;
+const STACK: usize = 2 << 20;
+type Response = SegmentedReport<u32>;
+
+#[derive(Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Workload {
+    Sum,
+    ReplacePair,
+    Churn,
+    Grow,
+    Cancel,
+}
+impl Workload {
+    fn management(self) -> bool {
+        matches!(self, Self::Grow | Self::Cancel)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Job {
+    backend: String,
+    bits: u32,
+    store: String,
+    workload: Workload,
+    mode: Mode,
+    cpus: Vec<usize>,
+    attempts: u32,
+    requests: usize,
+    seed: u64,
+    sync: String,
+    control: Option<usize>,
+}
+#[derive(Clone, Copy, Serialize)]
+enum Op {
+    Sum,
+    Replace(u32),
+    Push(u32),
+    Pop,
+}
+impl Job {
+    fn validate(&self) -> Result<()> {
+        self.mode.check_build()?;
+        ensure!(
+            matches!(self.sync.as_str(), "parallel" | "handoff")
+                && matches!(self.store.as_str(), "fixed" | "segmented"),
+            "store or synchronization"
+        );
+        ensure!(
+            (1..=32).contains(&self.cpus.len())
+                && self.cpus.iter().collect::<BTreeSet<_>>().len() == self.cpus.len()
+                && self.control.is_none_or(|cpu| !self.cpus.contains(&cpu)),
+            "CPU placement"
+        );
+        ensure!(
+            (1..=1_000_000).contains(&self.requests) && matches!(self.attempts, 1 | 8),
+            "request bounds"
+        );
+        ensure!(
+            !self.workload.management()
+                || (self.store == "segmented"
+                    && self.cpus.len() == 1
+                    && self.mode == Mode::Latency),
+            "growth requires single-worker segmented latency"
+        );
+        Ok(())
+    }
+    fn policy(&self) -> Policy {
+        Policy::max_attempts(self.attempts)
+            .unwrap()
+            .with_instruction_budget(K)
+    }
+    fn inputs(&self) -> Vec<Vec<Op>> {
+        // Unique nonzero IDs under the validated request and worker bounds.
+        let offset = (self.seed % u64::from(TOTAL - 1)) as u32;
+        (0..self.cpus.len())
+            .map(|w| {
+                (0..self.requests)
+                    .map(|i| {
+                        let n = (i * self.cpus.len() + w) as u32;
+                        let x = (offset + n) % (TOTAL - 1) + 1;
+                        match self.workload {
+                            Workload::Sum => Op::Sum,
+                            Workload::ReplacePair => Op::Replace(x),
+                            Workload::Churn if (i + w) % 2 == 1 => Op::Pop,
+                            _ => Op::Push(x),
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn sample(args: &[String]) -> Result<()> {
+    let [spec] = args else {
+        bail!("expected one segment job")
+    };
+    let job: Job = serde_json::from_str(spec)?;
+    job.validate()?;
+    if let Some(cpu) = job.control {
+        pin(cpu)?;
+    }
+    let result = dispatch(&job)?;
+    println!("{result}");
+    Ok(())
+}
+
+fn dispatch(job: &Job) -> Result<Value> {
+    use stm_backends::*;
+    macro_rules! backend {
+        ($normal:ty,$diagnostic:ty) => {{
+            #[cfg(feature = "diagnostic")]
+            type B = diagnostic::Probe<$diagnostic>;
+            #[cfg(not(feature = "diagnostic"))]
+            type B = $normal;
+            trial::<B>(job)
+        }};
+    }
+    match (job.backend.as_str(), job.bits) {
+        (GlobalLock::ID, 32) => backend!(GlobalLock, GlobalLock),
+        (Tl2::ID, 32) => backend!(Tl2, Tl2WithCounters),
+        (Norec::ID, 32) => backend!(Norec, NorecWithCounters),
+        #[cfg(feature = "version64")]
+        (Tl2::ID, 64) => backend!(Tl2Wide, Tl2WideWithCounters),
+        #[cfg(feature = "version64")]
+        (Norec::ID, 64) => backend!(NorecWide, NorecWideWithCounters),
+        _ => bail!("unsupported backend or version width"),
+    }
+}
+
+fn trial<B: SegmentedBackend>(job: &Job) -> Result<Value> {
+    let inputs = job.inputs();
+    let fixed = job.store == "fixed";
+    macro_rules! programs {
+        ($m:ident,$($op:ident),*)=>{{
+            let mut programs=BTreeMap::new();
+            $({
+                use $m::$op::Bounds;
+                type P=Bounds<stm::FreeList>;
+                programs.insert(stringify!($op),(format!("{:016x}",P::PROGRAM_HASH),P::K,P::READ_BOUND,P::WRITE_BOUND));
+            })*
+            programs
+        }}
+    }
+    let programs = if fixed {
+        programs!(fixedlist, push, pop, sum, replace_pair)
+    } else {
+        programs!(seglist, push, pop, sum, replace_pair)
+    };
+    let mut row = if job.workload.management() {
+        growth::measure::<B>(job, &inputs[0])?
+    } else if fixed {
+        normal::<Fixed<B>>(job, &inputs)?
+    } else {
+        normal::<Db<B>>(job, &inputs)?
+    };
+    let k = if job.workload.management() { 1 } else { 2 };
+    let base = Db::<B>::budget_for(0).unwrap();
+    let shared = if fixed {
+        size_of::<Fixed<B>>() as u64
+    } else {
+        Db::<B>::budget_for(k).unwrap()
+    };
+    let segment_bytes = if fixed { 0 } else { 4 * size_of::<B::Cell>() };
+    row["input_hash"] = json!(crate::hash(&(job.workload, job.seed, &inputs))?);
+    let extra = &mut row["extra"];
+    extra["programs"] = json!(programs);
+    extra["backend"] = json!(job.backend);
+    extra["bits"] = json!(job.bits);
+    extra["cpus"] = json!(job.cpus);
+    extra["backend_id"] = json!(B::ID);
+    extra["layout"] = json!({"fixed_words":if fixed {11}else{14},"node_words":4,"segments":if fixed {0}else{k},"segment_words":if fixed {0}else{4},"capacity":2,"read_cap":R,"write_cap":W,"instruction_budget":K});
+    extra["memory"] = json!({
+        "shared_bytes":shared, "base_bytes":if fixed {shared}else{base},
+        "segment_bytes":segment_bytes,"history_bytes":if fixed {0}else{k*4},
+        "peak_shared_bytes":if fixed {shared}else{Db::<B>::budget_for(2).unwrap()},
+        "scratch_bytes":size_of::<B::Scratch<R,W>>(),
+        "manager_bytes":if job.workload.management(){size_of::<Manager<B>>()}else{0},
+        "input_bytes_per_worker":job.requests*size_of::<Op>(),
+        "record_bytes_per_worker":if job.workload.management(){0}else{job.requests*size_of::<Slot>()},
+        "worker_stack_limit":STACK,
+        "trim_manager_bytes":if job.workload==Workload::Grow {size_of::<stm_host::TrimManager<B,24,12>>()+2*size_of::<u32>()}else{0},
+        "cleanup_scratch_bytes":if job.workload==Workload::Grow {size_of::<B::Scratch<22,0>>()}else{0}
+    });
+    Ok(row)
+}
+
+#[derive(Default)]
+struct Gate {
+    ready: AtomicUsize,
+    start: AtomicBool,
+    done: AtomicUsize,
+    release: AtomicBool,
+    cancel: AtomicBool,
+}
+struct Cancel<'a>(&'a Gate);
+impl Drop for Cancel<'_> {
+    fn drop(&mut self) {
+        self.0.cancel.store(true, Release);
+    }
+}
+impl Gate {
+    fn wait(&self, ready: impl Fn() -> bool) -> Result<()> {
+        while !ready() {
+            ensure!(!self.cancel.load(Acquire), "worker cancelled");
+            spin_loop();
+        }
+        Ok(())
+    }
+}
+
+#[inline(never)]
+fn timed_window(gate: &Gate, n: usize) -> Result<(Instant, i64, i64)> {
+    let before = getrusage(UsageWho::RUSAGE_SELF)?;
+    let start = Instant::now();
+    gate.start.store(true, Release);
+    gate.wait(|| gate.done.load(Acquire) == n)?;
+    let after = getrusage(UsageWho::RUSAGE_SELF)?;
+    gate.release.store(true, Release);
+    Ok((
+        start,
+        after.minor_page_faults() - before.minor_page_faults(),
+        after.major_page_faults() - before.major_page_faults(),
+    ))
+}
+
+#[inline(never)]
+fn execute<D: List>(db: &D, cx: &mut D::Cx, op: Op, policy: Policy) -> Response {
+    db.request(cx, op, policy)
+}
+
+#[derive(Default)]
+struct Slot {
+    report: Option<Response>,
+    ns: u64,
+}
+struct Worker {
+    finish: Instant,
+    slots: Vec<Slot>,
+    diagnostics: Value,
+}
+
+fn run<D: List>(job: &Job, inputs: &[Vec<Op>]) -> Result<Value> {
+    let db = D::new();
+    let policy = job.policy();
+    let mut setup = D::context();
+    for x in [TOTAL, 0]
+        .into_iter()
+        .take(if job.workload == Workload::Churn {
+            1
+        } else {
+            2
+        })
+    {
+        let report = execute(&db, &mut setup, Op::Push(x), policy);
+        ensure!(report.result == Ok(x) && report.attempts == 1, "list setup");
+    }
+    let n = inputs.len();
+    let turn = Turn::group(job.sync == "handoff", n);
+    let gate = &Gate::default();
+    let ((start, minor, major), workers) = thread::scope(|scope| -> Result<_> {
+        let _guard = Cancel(gate);
+        let mut threads = Vec::with_capacity(n);
+        let db = &db;
+        for (id, input) in inputs.iter().enumerate() {
+            let turn = turn.as_ref().map(|t| t.for_worker(id));
+            let cpu = job.cpus[id];
+            let mode = job.mode;
+            threads.push(
+                thread::Builder::new()
+                    .stack_size(STACK)
+                    .spawn_scoped(scope, move || {
+                        worker(db, gate, turn, input, cpu, mode, policy)
+                    })?,
+            );
+        }
+        gate.wait(|| gate.ready.load(Acquire) == n)?;
+        let times = timed_window(gate, n)?;
+        let workers = threads
+            .into_iter()
+            .map(|t| t.join().map_err(|_| anyhow!("worker panic"))?)
+            .collect::<Result<Vec<_>>>()?;
+        Ok((times, workers))
+    })?;
+    let end = workers.iter().map(|w| w.finish).max().unwrap();
+    let mut row = check::normal(job, inputs, &workers, db.finish(job.workload)?)?;
+    row["elapsed_ns"] = json!((end - start).as_nanos());
+    row["extra"]["page_faults"] = json!([minor, major]);
+    Ok(row)
+}
+fn normal<D: List>(job: &Job, inputs: &[Vec<Op>]) -> Result<Value> {
+    run::<D>(job, inputs)?;
+    run::<D>(job, inputs)
+}
+fn ns(start: Instant) -> u64 {
+    start.elapsed().as_nanos() as u64
+}
+
+fn worker<D: List>(
+    db: &D,
+    gate: &Gate,
+    turn: Option<Turn>,
+    input: &[Op],
+    cpu: usize,
+    mode: Mode,
+    policy: Policy,
+) -> Result<Worker> {
+    let guard = Cancel(gate);
+    pin(cpu)?;
+    let mut cx = D::context();
+    let mut slots: Vec<Slot> = (0..input.len()).map(|_| Slot::default()).collect();
+    std::hint::black_box(&mut slots);
+    gate.ready.fetch_add(1, Release);
+    gate.wait(|| gate.start.load(Acquire))?;
+    for (&op, slot) in input.iter().zip(&mut slots) {
+        if let Some(t) = &turn {
+            t.wait();
+        }
+        let before = (mode == Mode::Latency).then(Instant::now);
+        let report = execute(db, &mut cx, op, policy);
+        slot.ns = before.map_or(0, ns);
+        slot.report = Some(report);
+        if let Some(t) = &turn {
+            t.pass();
+        }
+    }
+    let finish = Instant::now();
+    gate.done.fetch_add(1, Release);
+    gate.wait(|| gate.release.load(Acquire))?;
+    std::mem::forget(guard);
+    let c = D::counters(&mut cx).unwrap_or_default();
+    let diagnostics = json!({"cas_attempts":c.cas_attempts,"validations":c.validations,"scanned_entries":c.scanned_entries});
+    #[cfg(feature = "diagnostic")]
+    let diagnostics = json!({"backend":diagnostics,"spi":diagnostic::take()});
+    Ok(Worker {
+        finish,
+        slots,
+        diagnostics,
+    })
+}
+#[cfg(test)]
+mod tests;

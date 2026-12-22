@@ -70,6 +70,11 @@ mod sample_transactions;
 /// Use a separate store for each arena or pool shape.
 pub use sample_transactions::samples;
 
+#[path = "fixedlist.rs"]
+mod fixedlist_transactions;
+/// Fixed two-node FreeList counterpart of the segmented list.
+pub use fixedlist_transactions::fixedlist;
+
 #[path = "seglist.rs"]
 mod seglist_transactions;
 /// Two one-node segments. The sum operation checks that each record

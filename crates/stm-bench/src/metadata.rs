@@ -240,9 +240,16 @@ impl Manifest {
     }
 
     pub fn new(source: &str, mode: Mode, placement: Option<Placement>) -> Result<Self> {
+        Self::from_config(digest(source), toml::from_str(source)?, mode, placement)
+    }
+
+    pub(crate) fn from_config(
+        source_sha256: String,
+        source: Config,
+        mode: Mode,
+        placement: Option<Placement>,
+    ) -> Result<Self> {
         mode.check_build()?;
-        let source_sha256 = digest(source);
-        let source: Config = toml::from_str(source)?;
         ensure!(
             !source.full || placement.is_some(),
             "full suite requires explicit control and worker CPUs"
