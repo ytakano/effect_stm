@@ -39,6 +39,11 @@ pub type DcotlWithCounters = Bounded<Native, Counts, true>;
 
 pub struct Bounded<H, D, const OVERWRITE: bool>(PhantomData<(H, D)>);
 
+impl<H, D, const OVERWRITE: bool> Bounded<H, D, OVERWRITE> {
+    /// Width of the writer ID and lock word, in bits.
+    pub const WRITER_ID_BITS: u32 = u32::BITS;
+}
+
 // Keep the version between the two endpoints checked for private placement.
 #[repr(C)]
 pub struct Cell {
@@ -111,9 +116,19 @@ pub struct Tx<
     hook: PhantomData<H>,
 }
 
+#[inline]
+fn issuer<H: Observer>(next: &AtomicU32) -> &AtomicU32 {
+    #[cfg(feature = "test-hooks")]
+    if H::writer_ids_exhausted() {
+        static EXHAUSTED: AtomicU32 = AtomicU32::new(LOCKED);
+        return &EXHAUSTED;
+    }
+    next
+}
+
 fn allocate<H: Observer>(next: &AtomicU32, counts: &mut impl Diagnostics) -> Result<u32, Fault> {
     let id = atomic::load::<H>(next);
-    let new = id.checked_add(1).ok_or(Fault::VersionExhausted)?;
+    let new = id.checked_add(1).ok_or(Fault::WriterIdExhausted)?;
     counts.cas();
     atomic::cas::<H>(next, id, new).map_err(|_| Fault::Conflict(ConflictReason::Begin))
 }
@@ -153,7 +168,7 @@ impl<const N: usize> Store<N> {
     ) -> Result<Tx<'a, N, R, W, H, D, OVERWRITE, L>, Fault> {
         scratch.log.reset();
         if scratch.me == 0 {
-            scratch.me = allocate::<H>(next, &mut scratch.counts)
+            scratch.me = allocate::<H>(issuer::<H>(next), &mut scratch.counts)
                 .map_err(|fault| self.failure::<H>(fault, &mut scratch.counts))?;
         }
         Ok(Tx {
@@ -192,8 +207,13 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> Backend for Bounded<H, 
         // Setup is outside the attempt and timed region. If contended,
         // defer to a single checked allocation per begin after 64 losses.
         let mut me = 0;
-        for _ in 0..64 {
-            match allocate::<Native>(&NEXT_ID, &mut ()) {
+        let next = issuer::<H>(&NEXT_ID);
+        #[cfg(feature = "test-hooks")]
+        let tries = if H::defer_writer_id() { 0 } else { 64 };
+        #[cfg(not(feature = "test-hooks"))]
+        let tries = 64;
+        for _ in 0..tries {
+            match allocate::<Native>(next, &mut ()) {
                 Ok(id) => {
                     me = id;
                     break;

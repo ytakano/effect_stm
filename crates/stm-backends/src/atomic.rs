@@ -51,6 +51,24 @@ pub trait Observer: Send + Sync + 'static {
     ))]
     const COUNTER_LIMIT: u64 = u64::MAX;
 
+    /// Simulate exhaustion without modifying the process-wide issuer.
+    #[cfg(all(
+        feature = "test-hooks",
+        any(feature = "dctl-bounded", feature = "dcotl-bounded")
+    ))]
+    fn writer_ids_exhausted() -> bool {
+        false
+    }
+
+    /// Simulate losing all setup attempts so that begin must allocate.
+    #[cfg(all(
+        feature = "test-hooks",
+        any(feature = "dctl-bounded", feature = "dcotl-bounded")
+    ))]
+    fn defer_writer_id() -> bool {
+        false
+    }
+
     fn step(step: Step);
 }
 

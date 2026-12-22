@@ -154,7 +154,7 @@ fn failed_start_abort_stale_commit_and_saturation_allow_reuse() {
     let next = AtomicU32::new(core::mem::take(&mut cx.me));
     assert!(matches!(
         store.begin::<_, _, Native, _, true, _>(&mut cx, &AtomicU32::new(LOCKED), ()),
-        Err(Fault::VersionExhausted)
+        Err(Fault::WriterIdExhausted)
     ));
     state(&store, 1, [(1, 0, 0), (2, 0, 0)]);
     let mut tx = store

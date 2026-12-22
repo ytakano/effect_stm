@@ -351,6 +351,7 @@ fn main() {
 | `Stm(Fault::OutOfBounds)`、`Stm(Fault::Arithmetic)` | 動的添字、変換、演算の失敗。入力を確認する |
 | `Stm(Fault::Budget)`、`Stm(Fault::ReadFull)`、`Stm(Fault::WriteFull)` | 命令予算、読取ログ、書込ログの不足。生成定数を確認する |
 | `RetryLimit { last }` | 競合で試行上限に達した。最後の理由と `reasons` を確認する |
+| `Stm(Fault::WriterIdExhausted)` | DCTL・DCOTL の ID 発行不能。発行済みの作業領域を再利用する。版の保守では復旧できない |
 | `Stm(Fault::VersionExhausted)`、`Stm(Fault::GenerationExhausted)` | 版またはノード世代の枯渇。版の保守でノード世代は巻き戻らない |
 | `Invalid`、`Poisoned`、`Stm(Fault::InvalidRef)` | 所属、内部状態、ホスト管理状態を確認する |
 

@@ -36,6 +36,8 @@ pub enum Fault {
     Budget,
     /// A new version cannot be issued without wrapping.
     VersionExhausted,
+    /// No fresh writer ID remains for this scratch. Rebase cannot restore IDs.
+    WriterIdExhausted,
     /// A malformed, stale or disallowed null pool reference.
     InvalidRef,
     /// The selected free node has no unused generation.

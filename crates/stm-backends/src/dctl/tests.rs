@@ -116,7 +116,7 @@ fn deferred_id_allocation_handles_cas_loss_and_exhaustion() {
     for _ in 0..2 {
         assert!(matches!(
             store.begin::<_, _, Native, _, false, _>(&mut cx, &next, ()),
-            Err(Fault::VersionExhausted)
+            Err(Fault::WriterIdExhausted)
         ));
         assert_eq!((cx.me, next.load(SeqCst)), (0, LOCKED));
         state(&store, 2, [(5, 2, 10)]);

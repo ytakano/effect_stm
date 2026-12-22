@@ -194,6 +194,78 @@ fn final_tick_and_saturated_publication_allow_rebase_and_reuse() {
 }
 
 #[test]
+fn both_begins_load_the_last_id_before_either_cas() {
+    extern crate std;
+    use std::sync::{Barrier, LazyLock};
+
+    struct Race;
+    impl Observer for Race {
+        const COUNTER_LIMIT: u64 = 3;
+        fn step(step: Step) {
+            static BOTH: LazyLock<Barrier> = LazyLock::new(|| Barrier::new(2));
+            if step == Step::Load(LOCKED - 1) {
+                BOTH.wait();
+            }
+        }
+    }
+
+    fn run<const O: bool>() {
+        for (clock, error, after, cas) in [
+            (1, Fault::Conflict(ConflictReason::Begin), 2, 2),
+            (3, Fault::VersionExhausted, 3, 1),
+        ] {
+            let next = AtomicU32::new(LOCKED - 1);
+            let store = Measured::<Race, O>::init([10]);
+            store.clock.store(clock, SeqCst);
+            let begin = || {
+                let mut cx = Scratch::<1, 1, Counts> {
+                    log: Log::new(),
+                    me: 0,
+                    counts: Counts::default(),
+                };
+                let result = store
+                    .begin::<_, _, Race, _, O, _>(&mut cx, &next, ())
+                    .map(Attempt::abort);
+                (result, cx)
+            };
+            let mut pair = std::thread::scope(|scope| {
+                let peer = scope.spawn(begin);
+                [begin(), peer.join().unwrap()]
+            });
+            if pair[0].0.is_err() {
+                pair.swap(0, 1);
+            }
+            let [(ok, mut winner), (failed, mut loser)] = pair;
+            assert_eq!((ok, failed), (Ok(()), Err(error)));
+            assert_eq!((winner.me, loser.me), (LOCKED - 1, 0));
+            assert_eq!(next.load(SeqCst), LOCKED);
+            assert_eq!(
+                Measured::<Race, O>::take_counters(&mut winner),
+                counters(1, 0, 0)
+            );
+            assert_eq!(
+                Measured::<Race, O>::take_counters(&mut loser),
+                counters(cas, 0, 0)
+            );
+            state(&store, after, [(10, 0, 0)]);
+            assert!(matches!(
+                store.begin::<_, _, Race, _, O, _>(&mut loser, &next, ()),
+                Err(Fault::WriterIdExhausted)
+            ));
+            assert_eq!(
+                Measured::<Race, O>::take_counters(&mut loser),
+                counters(0, 0, 0)
+            );
+            state(&store, after, [(10, 0, 0)]);
+        }
+    }
+    #[cfg(feature = "dctl-bounded")]
+    run::<false>();
+    #[cfg(feature = "dcotl-bounded")]
+    run::<true>();
+}
+
+#[test]
 fn local_id_exhaustion_survives_a_clock_rebase() {
     fn run<const O: bool>() {
         // A private allocator reaches its real 32-bit boundary, even with
@@ -218,7 +290,7 @@ fn local_id_exhaustion_survives_a_clock_rebase() {
         let rejected = |s: &Store<1>, cx: &mut Scratch<1, 1, Counts>| {
             assert!(matches!(
                 s.begin::<_, _, Short, _, O, _>(cx, &next, ()),
-                Err(Fault::VersionExhausted)
+                Err(Fault::WriterIdExhausted)
             ));
             assert_eq!((cx.me, next.load(SeqCst)), (0, LOCKED));
             assert!(cx.log.reads().is_empty() && cx.log.writes().is_empty());
@@ -226,6 +298,8 @@ fn local_id_exhaustion_survives_a_clock_rebase() {
         rejected(&store, &mut unassigned);
         state(&store, 1, [(11, 1, LOCKED - 1)]);
         store.clock.store(3, SeqCst);
+        rejected(&store, &mut unassigned);
+        state(&store, 3, [(11, 1, LOCKED - 1)]);
         let mut tx = store
             .begin::<_, _, Short, _, O, _>(&mut issued, &next, ())
             .unwrap();
