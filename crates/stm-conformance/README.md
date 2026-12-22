@@ -29,6 +29,24 @@ cargo +stable test --locked -p stm-bench --test cli
 以下の `STM_REPLAY` は保存した有限探索の交代順を再生するために使う。
 長時間の `exhaustive_` 試験は明示依頼時に限る。下記の過去の探索件数は通常の回帰試験には含めない。
 
+## 長い取引
+
+[上限付きループ](../../plan/long_transactions.md)の検証では、生成コードを論理 ID で動く参照実装と照合する。
+予算は実行経路長 `k` と静的上限 `K` の前後を含める。競合は各 SPI 操作へ個別に注入する。
+実際の方式では同じワーカーを中止直後に再利用し、独立した配列モデルとも照合する。
+`opacity` では最終回に失敗する試行も含め、実行履歴の全接頭辞を検査する。
+
+```sh
+cargo +stable test --locked -p stm-ir -p stm-compiler --test repeat
+cargo +stable test --locked -p stm-compiler --test repeat_codegen
+cargo +stable test --locked -p stm-conformance --test differential -- long::
+cargo +stable test --locked -p stm-conformance --features version64 --test long_transactions
+cargo +stable test --locked --release -p stm-conformance --features version64 --test differential -- long::
+cargo +stable test --locked -p stm-conformance --features model,version64 --test opacity -- long:: --skip exhaustive_
+```
+
+[検証記録](../../docs/long_transactions_validation.md)にスタックとコードサイズ、QEMU の再実行手順を示す。
+
 ## 版幅ごとの回帰試験
 
 `version64` で既存の型に Wide 型を加える。Global Lock は共通。
@@ -44,7 +62,7 @@ cargo +stable test --locked -p stm-conformance --features version64 \
   --test shared --test shared_model --test shared_storage \
   --test common --test transfer --test sequential --test pool_matrix --test differential \
   --test rebase --test seglist --test segmented --test segmented_matrix \
-  --test typed_layout --test growth
+  --test typed_layout --test growth --test long_transactions
 cargo +stable test --locked -p stm-conformance --features version64 --test visibility rebase
 cargo +stable test --locked --release -p stm-conformance --features version64 --test differential
 cargo +stable test --locked -p stm-conformance --features model,version64 --test opacity -- --skip exhaustive_
