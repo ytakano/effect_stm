@@ -1,6 +1,9 @@
 # 版カウンタの排他保守
 
-長時間使うストアは、全要求が終わる保守点を設けて明示的に `rebase` する。
+版が尽きたら、既定の運用例では失敗した `Report` を返して対象ストアを停止する。
+所有者が再開を選ぶ場合は、全要求が終わる保守点で明示的に `rebase` する。
+版が尽きる前に予防保守することもできる。32・64ビットのどちらでも選択は同じで、
+定期保守は必須ではない。
 同じストアの確定値、配置、ノードの世代・使用状態、ルート、[ノード内の参照フィールド](../plan/node_references.md)、空き管理情報を保てる。
 リスト方式では空きノードの最終語に記録した次の空き番号も保持する。
 保守前の有効な参照は有効なまま、解放済みの参照は無効なままになる。
@@ -57,9 +60,30 @@ P ワーカーの作業領域は O(P(R+W+1))。区画版では更新時に書戻
 - `VersionExhausted` で終了した要求をそのまま再開できない。未確定の書込みは破棄される。
   読者や順位を必要としない 2PLSF の試行などがまだ成功しても、新規受付を止める。
   アプリが再投入する場合は保守成功後の別要求として扱う。自動周回や取引内の保守は行わない。
-- DCTL・DCOTL は未割当の作業領域で共有 ID が尽きても `VersionExhausted` を返す。
-  この状態は保守で解消できない。既発行の作業領域を再利用する。
-  ノードの `GenerationExhausted` や予約の `EpochExhausted` も保守の対象外である。
+- ノードの `GenerationExhausted`、予約の `EpochExhausted`、区画表の
+  `TableGenerationExhausted` は保守の対象外である。
+
+### DCTL・DCOTL の書き手 ID 枯渇への移行
+
+`Fault` と `Error` を網羅的に `match` するコードに `WriterIdExhausted` の分岐を追加する。
+従来の `VersionExhausted` のうち ID 不足の処理をこの分岐へ移す。古い記録は原因を区別できないため、
+当時の終了理由を残す。両エラーともその要求は終了する。失敗した `begin` を含めて試行を数え、
+それまでの競合数を保つ。発行 CAS に負けても競合時計が飽和していれば `VersionExhausted` になる。
+保守後に別要求で `WriterIdExhausted` が返ったら、保守を繰り返さない。
+
+- 同じプロセス・同じ幅の両方式、診断型、固定長・区画版が発行器を共有する。
+  ID は作業領域ごとに1個、32ビット型で最大 2³²−2 個、64ビット型で最大 2⁶⁴−2 個。
+  `Context` や `Manager` が作成できても未割当の場合があり、最初の `begin` まで確保は保証されない。
+  発行済みの作業領域は破棄せず、必要な容量のものを排他的に借りて別要求を開始できる。
+  使えるものがなければ停止する。ストアの作り直しや保守で ID は戻らず、他方の幅へ自動移行もしない。
+- 共有状態 DSL とコンテナでは `Failure::Stm(Fault::WriterIdExhausted)`、
+  区画の管理では `GrowthError::Stm(Error::WriterIdExhausted)` を調べる。
+  `run_with_growth` の `status` が `Complete` でも `user.result` は失敗し得る。
+  逆に通常要求が空き不足で、管理要求が ID 枯渇で失敗することもある。
+- 公開失敗なら `failure.prepared`、取消し失敗なら `failure.pending` と元の原因を保持する。
+  ID 枯渇だけなら退避せず、発行済みの `Manager` で同じ実体の `publish` または取消しの
+  `resume` だけを新しい管理要求として行う。再確保や二重解放を避ける。
+  利用できる管理用作業領域がなければ、権利を保持したまま停止する。版も尽きた場合は下記の手順に従う。
 
 ## 停止から再開まで
 
@@ -73,6 +97,29 @@ P ワーカーの作業領域は O(P(R+W+1))。区画版では更新時に書戻
 3. 区画版の保留処理を完了してからストアを再共有する。ハンドルを取得し直し、新たに `bind` する。
    同じ `Context` を使うと次の `begin` でログが空になる。診断の累積値は
    `take_counters` で取り出すまで残る。管理用の `Manager` も再利用できる。
+
+### 枯渇を再現する利用例
+
+[所有者による復旧例](../crates/stm-conformance/examples/exhaustion.rs)では試験用の上限を指定し、
+固定長 TL2 で3ワーカーが別々のセルに加算する。残り1版なので1件だけ成功し、2件が枯渇を通知する。
+最初の通知で受付を閉じ、同じ稼働期間の全件の結果を回収し、合流後にまとめて1回だけ保守できる。
+停止、再開のみ、未確定の1件を選んで新規投入する場合を比較する。出力の `original` は元の結果で、
+成功するワーカーの番号は実行ごとに変わり得る。成功済み・結果不明の要求は再投入しない。
+残存ロックで保守を拒否する例では `open=false` を維持する。区画版では公開時に枯渇させ、
+退避した同じ実体を保守後に公開してから、元の入力を新たに束縛する。
+例中の `unwrap` は想定結果を照合するために使う。実運用では下記の退避・復元の失敗時にも権利を保持する。
+
+所有者の再投入上限を B、各呼出しの `GrowthPolicy::max_resubmissions` を G（固定長は0）、
+試行上限を A とする。入力1件につき通常要求は最大 (B+1)(G+1) 件、試行は最大 (B+1)(G+1)A 回。
+例では自動の管理要求を最大 2(B+1)G 件とし、復元後の手動の公開は別に1件まで、
+排他保守も1回までとする。設定時に合計や試行数の積が `u64` を超えれば拒否する。
+これらは要求数や試行数の上限であり、停止待ち時間の上限はない。
+
+```sh
+cargo +stable run --locked -p stm-conformance --example exhaustion
+cargo +stable test --locked -p stm-conformance --features version64 --example exhaustion --test exhaustion
+cargo +stable test --locked -p stm-host --features version64 --lib writer_ids::
+```
 
 次は固定長 TL2 の予防保守を1ワーカーで行う例。テスト用に入力と期待値を固定している。
 `stm-backends` の `tl2-bounded` と `version64` を有効にして
@@ -141,7 +188,7 @@ cargo +stable test --locked -p stm-conformance --test seglist --test rebase
 
 [保守の実行例](../crates/stm-conformance/examples/rebase_cost.rs)は通常型、予防保守、保留なしのケースを扱う。
 固定長・区画版の6方式を両幅で実行する。32ビット版だけを測るときは `--features version64` を外す。
-引数は取らない。リポジトリのルートで実行し、出力先を実験ごとに分ける。
+両 CSV に `writer_id_bits` を出力する。対象外は空欄。引数は取らない。リポジトリのルートで実行し、出力先を実験ごとに分ける。
 
 ```sh
 set -eu
@@ -202,4 +249,5 @@ Ryzen 9 5900HX、Linux 6.8.0-155-generic、rustc 1.99.1 の release ビルド。
 CPU 0〜15 の範囲で配置は OS に任せ、履歴探索など他の検査を並行して実行した。
 時計源は HPET。別途 `Instant::now()` 連続2回の差を1,001回測ると p50 は1,886 ns、p95 は1,956 ns だった。
 短い保守や[単独書込みの保持時間](version_width.md#時間と上限)はこの費用に近く、版幅による差を判定できない。
-測定した `rebase_cost` の SHA-256 は `0dad06bcc93dadd5523f64a421bcab2655eb7d01156d7a03e118a657bec1b5eb`。
+上記の旧測定では両幅の DCTL・DCOTL の ID は32ビットだった。[拡張後の測定結果](../bench/exhaustion/README.md)も参照。
+旧測定の `rebase_cost` の SHA-256 は `0dad06bcc93dadd5523f64a421bcab2655eb7d01156d7a03e118a657bec1b5eb`。

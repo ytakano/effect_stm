@@ -701,7 +701,7 @@ STM の計数では、要求数を `Q`、試行数を `A`、成功コミット�
 主評価以外の実験では入力列と要求別の結果も保存する。
 同じ論理仕様・入力ハッシュ、比較条件と事前登録した実装別の識別子を検査する。
 同じ DSL・配置間では TIR と生成条件も照合する。Mutex には手書きソースのハッシュを残す。
-現行形式5の3方式を前提とした組や容量見積もりは流用しない。
+旧形式5の3方式を前提とした組や容量見積もりは流用しない。
 
 主評価では 1 測定（1 行）ごとに全ワーカーの完了後、メモリ上で要求別の結果と最終状態を検査する。
 [ワーカー別集計と検査結果](controlled_evaluation.md#測定ごとの保存内容)を保存し、遅延測定では整数 ns ごとの度数分布を残す。
@@ -1241,7 +1241,7 @@ backoff = "none"
 [smoke-extended.toml](../bench/smoke-extended.toml) で拡張4負荷をまとめ、処理率は各ワーカー1,000要求、
 [縮小した遅延・診断](../bench/README.md#遅延と診断の短縮試験)では100要求とする。各モード96行、除外0組で `paired.csv` はヘッダー以外240行になる。
 
-形式5では測定時の実行ファイルで `verify DIR`、`summarize DIR --out NEW` を実行する。旧形式1〜4も[測定時のバイナリで再検査](../bench/README.md#再集計と異常の調査)する。
+現在の固定長形式7では測定時の実行ファイルで `verify DIR`、`summarize DIR --out NEW` を実行する。旧形式1〜6も[測定時のバイナリで再検査](../bench/README.md#再集計と異常の調査)する。
 
 **M6 の設定と実装状況**　[主評価](../bench/evaluation/main.toml)は [`stm-bench controlled` の手順](../bench/evaluation/README.md)に従う。
 第7.4節の比較組と件数、G05、保存予算を検査する。[Pool](../bench/evaluation/pool.toml) は [`stm-bench pool` の手順](../bench/evaluation/pool.md)に従う。
@@ -1269,8 +1269,8 @@ backoff = "none"
 
 ## 10. 次段階の機能と移行条件
 
-[版枯渇時の復旧と DCTL・DCOTL の書き手 ID](exhaustion.md)は未実装の提案である。
-版と ID の枯渇を区別し、64ビット版では書き手 ID も64ビットに広げる。
+[版枯渇時の復旧と DCTL・DCOTL の書き手 ID](exhaustion.md)を実装した。
+版と ID の枯渇を区別し、64ビット版では書き手 ID も64ビットに広げた。
 現行の第5.4節に従い、復旧の選択と再投入はストアの所有者側で扱う。
 
 複合型は [値型](dsl_value_types.md) と [共有ノードへの配置](typed_nodes.md) の2段階で導入した。

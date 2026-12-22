@@ -13,6 +13,9 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 [I19 の一括更新と Mutex との比較](bench/evaluation/README.md)を Linux で短縮実行できます。
 [I20 の区画版 Pool 評価](bench/evaluation/pool.md)では、7方式と空き管理5方式の全35構成で、確保・解放と区画の追加・回収を測定できます。
 
+DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` には `WriterIdExhausted` を追加してください。
+[版枯渇と ID 枯渇への対応](docs/rebase.md)と[両幅の検証結果](bench/exhaustion/README.md)を参照してください。
+
 ## 共有状態を使う
 
 [利用ガイド](docs/shared.md)の最小構成では `stm/macros` と使う方式だけを選びます。

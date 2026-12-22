@@ -938,3 +938,147 @@ fn pending_history_must_match_the_reservation_before_reset_and_resume() {
     p.publish(&mut growth).result.unwrap();
     assert_eq!(db.history.get_mut().unwrap()[1].as_ptr(), ptr);
 }
+
+mod writer_ids {
+    use super::*;
+    use model::{FixedFixture, Observer, Step};
+
+    thread_local! {
+        static EXHAUSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    struct Issuer;
+    impl Observer for Issuer {
+        fn step(_: Step) {}
+        fn writer_ids_exhausted() -> bool {
+            EXHAUSTED.get()
+        }
+    }
+
+    const NO_ID: GrowthError = GrowthError::Stm(Error::WriterIdExhausted);
+
+    fn cancellation_after_rebase<B: SegmentFixture>() {
+        let mut db = fresh::<B>();
+        let mut issued = manager::<B>();
+        let r = reserve(&db, &mut issued);
+        advance(&db, RESERVED);
+        let failed = fail_publication(r.prepare(&mut issued).unwrap(), &mut issued);
+        let cause = CancelCause::Publication(super::EXHAUSTED);
+        let cancellation = failed.prepared.cancel(&mut issued);
+        assert_eq!(cancellation.cause, cause);
+        let failed = cancellation.result.unwrap_err();
+        assert_eq!(failed.error, super::EXHAUSTED);
+        assert!(failed.pending.park().is_ok());
+        db.rebase().unwrap();
+        let expected = image(&db).fixed;
+
+        // A different exhausted resource after maintenance does not require
+        // another rebase. The original publication failure survives both.
+        EXHAUSTED.set(true);
+        let Some(Resumed::Cancel(cancel)) = db.resume_growth().unwrap() else {
+            panic!("expected pending cancellation");
+        };
+        let retry = cancel.resume(&mut manager::<B>());
+        assert_eq!(
+            (retry.attempts, retry.conflicts, retry.cause),
+            (1, 0, cause)
+        );
+        let failed = retry.result.unwrap_err();
+        assert_eq!(failed.error, NO_ID);
+        assert_eq!(image(failed.pending.reserved.db).fixed, expected);
+        let done = failed.pending.resume(&mut issued);
+        assert_eq!((done.attempts, done.conflicts, done.cause), (1, 0, cause));
+        done.result.unwrap();
+        assert!(db.resume_growth().unwrap().is_none());
+        assert_eq!(image(&db).fixed[RESERVED_BYTES].0, 0);
+        assert_eq!(issued.probe.allocations, 1);
+        EXHAUSTED.set(false);
+    }
+
+    fn recovery<B: SegmentFixture>() {
+        cancellation_after_rebase::<B>();
+        for cancel in [false, true] {
+            let db = Db::<B>::try_new([0; 14], 1, budget::<B>()).unwrap();
+            let mut issued = manager::<B>();
+            let original = image(&db);
+            EXHAUSTED.set(true);
+            let mut blocked = manager::<B>();
+            let failed = single(db.reserve(shortage(&db), &mut blocked)).unwrap_err();
+            assert_eq!(failed, NO_ID);
+            assert_eq!(image(&db), original);
+
+            // The issued manager must still work while new issuance is impossible.
+            let r = single(db.reserve(shortage(&db), &mut issued))
+                .unwrap()
+                .unwrap();
+            let key = r.key;
+            let prepared = r.prepare(&mut issued).unwrap();
+            let cells = prepared.cells.as_ptr();
+            let history = prepared.fresh.as_ref().unwrap().as_ptr();
+            let reserved = image(&db);
+            assert_eq!(reserved.fixed[RESERVED].0, 2);
+            assert_eq!(
+                reserved.fixed[RESERVED_BYTES].0 as usize,
+                6 * size_of::<B::Cell>() + 8
+            );
+            let failure = single(prepared.publish(&mut blocked)).unwrap_err();
+            assert_eq!(failure.error, NO_ID);
+            assert_eq!(failure.prepared.reserved.key, key);
+            assert_eq!(failure.prepared.cells.as_ptr(), cells);
+            assert_eq!(failure.prepared.fresh.as_ref().unwrap().as_ptr(), history);
+            B::check_segment(&failure.prepared.cells, true).unwrap();
+            // The candidate consumed a generation but the table never switched.
+            assert_eq!(image(&db), reserved);
+            assert_eq!(db.store.table.current().published(), 1);
+            assert!(db.store.table.segments[1].cells.borrow().is_none());
+            assert_eq!(db.history.lock().unwrap().len(), 1);
+
+            if cancel {
+                let report = failure.prepared.cancel(&mut blocked);
+                assert_eq!((report.attempts, report.conflicts), (1, 0));
+                assert_eq!(report.cause, CancelCause::Publication(NO_ID));
+                let failed = report.result.unwrap_err();
+                assert_eq!(failed.error, NO_ID);
+                assert_eq!(failed.pending.reserved.key, key);
+                assert_eq!(image(&db), reserved);
+                // Cancellation holds no buffers. Resume only the pending request.
+                let done = failed.pending.resume(&mut issued);
+                assert_eq!((done.attempts, done.conflicts), (1, 0));
+                assert_eq!(done.cause, report.cause);
+                done.result.unwrap();
+                let mut expected = original.fixed.map(|c| c.0);
+                expected[EPOCH] = key.epoch;
+                assert_eq!(image(&db).fixed.map(|c| c.0), expected);
+                let next = single(db.reserve(shortage(&db), &mut issued))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!((next.key.id, next.key.epoch), (key.id, key.epoch + 1));
+                next.cancel(&mut issued).result.unwrap();
+            } else {
+                single(failure.prepared.publish(&mut issued)).unwrap();
+                assert_eq!(db.history.lock().unwrap()[1].as_ptr(), history);
+            }
+            assert_eq!((blocked.probe.allocations, blocked.probe.histories), (0, 0));
+            assert_eq!((issued.probe.allocations, issued.probe.histories), (1, 1));
+            EXHAUSTED.set(false);
+            if !cancel {
+                published(&db, cells);
+            }
+        }
+    }
+
+    #[test]
+    fn unassigned_manager_preserves_rights_until_an_issued_manager_resumes() {
+        recovery::<<Dctl as FixedFixture>::Instrumented<Issuer>>();
+        recovery::<<Dcotl as FixedFixture>::Instrumented<Issuer>>();
+        recovery::<<DctlWithCounters as FixedFixture>::Instrumented<Issuer>>();
+        recovery::<<DcotlWithCounters as FixedFixture>::Instrumented<Issuer>>();
+        #[cfg(feature = "version64")]
+        {
+            recovery::<<DctlWide as FixedFixture>::Instrumented<Issuer>>();
+            recovery::<<DcotlWide as FixedFixture>::Instrumented<Issuer>>();
+            recovery::<<DctlWideWithCounters as FixedFixture>::Instrumented<Issuer>>();
+            recovery::<<DcotlWideWithCounters as FixedFixture>::Instrumented<Issuer>>();
+        }
+    }
+}

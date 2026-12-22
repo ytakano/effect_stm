@@ -218,12 +218,22 @@ fn percentiles(mut values: [u128; SAMPLES]) -> [u128; 2] {
     [50, 95].map(|p| values[(p * SAMPLES).div_ceil(100) - 1])
 }
 
-fn measure<B: Rebase>(workers: usize, fixed: usize, segments: usize, run: impl Fn() -> [u128; 3]) {
+fn measure<B: Rebase>(
+    bits: Option<u32>,
+    workers: usize,
+    fixed: usize,
+    segments: usize,
+    run: impl Fn() -> [u128; 3],
+) {
     for _ in 0..WARMUP {
         run();
     }
     let rows: [_; SAMPLES] = std::array::from_fn(|_| run());
-    let key = format!("{},{fixed},{segments},{workers}", B::ID);
+    let key = format!(
+        "{},{},{fixed},{segments},{workers}",
+        B::ID,
+        bits.map_or_else(String::new, |b| b.to_string())
+    );
     for (i, [stop, body, restart]) in rows.iter().enumerate() {
         println!("{key},{i},{stop},{body},{restart}");
     }
@@ -235,38 +245,38 @@ fn measure<B: Rebase>(workers: usize, fixed: usize, segments: usize, run: impl F
     eprintln!();
 }
 
-fn sizes<B: SegmentedRebase>(workers: usize) {
-    measure::<B>(workers, 64, 0, || fixed::<B, 64>(workers));
-    measure::<B>(workers, 4096, 0, || fixed::<B, 4096>(workers));
+fn sizes<B: SegmentedRebase>(workers: usize, bits: Option<u32>) {
+    measure::<B>(bits, workers, 64, 0, || fixed::<B, 64>(workers));
+    measure::<B>(bits, workers, 4096, 0, || fixed::<B, 4096>(workers));
     for k in [2, 64] {
-        measure::<B>(workers, 14, k, || segmented::<B>(workers, k));
+        measure::<B>(bits, workers, 14, k, || segmented::<B>(workers, k));
     }
 }
 
 fn main() {
     assert_eq!(std::env::args_os().len(), 1, "expected no arguments");
-    println!("backend,fixed,segments,workers,sample,stop_ns,rebase_ns,restart_ns");
+    println!("backend,writer_id_bits,fixed,segments,workers,sample,stop_ns,rebase_ns,restart_ns");
     eprintln!(
-        "backend,fixed,segments,workers,n,stop_p50_ns,stop_p95_ns,rebase_p50_ns,rebase_p95_ns,restart_p50_ns,restart_p95_ns"
+        "backend,writer_id_bits,fixed,segments,workers,n,stop_p50_ns,stop_p95_ns,rebase_p50_ns,rebase_p95_ns,restart_p50_ns,restart_p95_ns"
     );
     for workers in [1, 2] {
-        sizes::<Tl2>(workers);
-        sizes::<Norec>(workers);
-        sizes::<Multiverse>(workers);
-        sizes::<TwoPlsf>(workers);
-        sizes::<Dctl>(workers);
-        sizes::<Dcotl>(workers);
+        sizes::<Tl2>(workers, None);
+        sizes::<Norec>(workers, None);
+        sizes::<Multiverse>(workers, None);
+        sizes::<TwoPlsf>(workers, None);
+        sizes::<Dctl>(workers, Some(Dctl::WRITER_ID_BITS));
+        sizes::<Dcotl>(workers, Some(Dcotl::WRITER_ID_BITS));
         #[cfg(feature = "version64")]
         {
             use stm_backends::{
                 DcotlWide, DctlWide, MultiverseWide, NorecWide, Tl2Wide, TwoPlsfWide,
             };
-            sizes::<Tl2Wide>(workers);
-            sizes::<NorecWide>(workers);
-            sizes::<MultiverseWide>(workers);
-            sizes::<TwoPlsfWide>(workers);
-            sizes::<DctlWide>(workers);
-            sizes::<DcotlWide>(workers);
+            sizes::<Tl2Wide>(workers, None);
+            sizes::<NorecWide>(workers, None);
+            sizes::<MultiverseWide>(workers, None);
+            sizes::<TwoPlsfWide>(workers, None);
+            sizes::<DctlWide>(workers, Some(DctlWide::WRITER_ID_BITS));
+            sizes::<DcotlWide>(workers, Some(DcotlWide::WRITER_ID_BITS));
         }
     }
 }
