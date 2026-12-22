@@ -181,6 +181,11 @@ pub(super) fn initial_hash(state: &Value) -> Result<String> {
 // the global lock so offline checks never allocate a DCTL/DCOTL writer ID.
 pub(super) fn check_initial(c: &Condition, policy: Policy, actual: &str) -> Result<()> {
     use std::{cell::RefCell, collections::BTreeMap};
+    // Reuse the same five GlobalLock specializations as dispatch in each build.
+    #[cfg(feature = "diagnostic")]
+    type B = diagnostic::Measured<stm_backends::GlobalLock>;
+    #[cfg(not(feature = "diagnostic"))]
+    type B = stm_backends::GlobalLock;
     type Key = (Kind, usize, usize, Policy);
     thread_local! {
         static IMAGES: RefCell<BTreeMap<Key, String>> = const { RefCell::new(BTreeMap::new()) };
@@ -189,7 +194,7 @@ pub(super) fn check_initial(c: &Condition, policy: Policy, actual: &str) -> Resu
     IMAGES.with_borrow_mut(|images| {
         macro_rules! reference {
             ($m:ty,$n:literal) => {{
-                let db = setup::<stm_backends::GlobalLock, $m, $n>(c)?;
+                let db = setup::<B, $m, $n>(c)?;
                 if c.kind == Kind::Trim {
                     // The rejected push only establishes the shortage.
                     management::prepare_trim(&db, Op::Push(1000), c.attempts)?;
