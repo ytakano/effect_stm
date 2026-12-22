@@ -18,9 +18,18 @@ else:
 REVISION = b"e" * 40
 
 
-def expansion(transactions):
+def expansion(transactions, *, paired=False):
+    loop = "{ loop { self.body(&mut tx) } }" if paired else "{}"
+    extra = (
+        "fn body<A>() {} fn body_handwritten<A>() {} "
+        "fn run_inner_handwritten<const R: __p::usize, const W: __p::usize, const M: __p::bool,>() "
+        "{ loop { self.body_handwritten(&mut tx) } } "
+        "pub fn run_handwritten<const R: __p::usize, const W: __p::usize>() { "
+        "if policy.instruction_budget() >= K { self.run_inner_handwritten::<R, W, false>(cx, policy) } "
+        "else { self.run_inner::<R, W, true>(cx, policy) } } "
+    ) if paired else ""
     return "".join(
-        f"pub mod {tx} {{ fn run_inner<const R: __p::usize, const W: __p::usize, const M: __p::bool>() {{}} "
+        f"pub mod {tx} {{ fn run_inner<const R: __p::usize, const W: __p::usize, const M: __p::bool>() {loop} {extra}"
         "pub fn run_metered<const R: __p::usize, const W: __p::usize>() { "
         "self.run_inner::<R, W, true>(cx, policy) } "
         "pub fn run<const R: __p::usize, const W: __p::usize>() { "
@@ -42,7 +51,7 @@ class AuditTest(unittest.TestCase):
         self.review = self.out / "review.md"
         self.fixture(False)
 
-    def fixture(self, diagnostic, version64=False):
+    def fixture(self, diagnostic, version64=False, *, codegen=False):
         self.widths = {} if diagnostic else {"dctl-bounded": 32, "dcotl-bounded": 32}
         if version64 and not diagnostic:
             self.widths.update({"dctl-bounded-64": 64, "dcotl-bounded-64": 64})
@@ -51,6 +60,9 @@ class AuditTest(unittest.TestCase):
         if version64:
             self.flags.append("--version64")
             root = Path("target/version64-diagnostic" if diagnostic else "target/version64")
+        if codegen:
+            self.flags.append("--codegen")
+            root = Path("target/codegen")
         self.exe = root / "release/stm-bench"
         self.exe.parent.mkdir(parents=True, exist_ok=True)
         self.exe.write_bytes(b"\x7fELFrevision=" + REVISION + b"\n" + str(root).encode())
@@ -65,6 +77,10 @@ class AuditTest(unittest.TestCase):
         self.backend = {"reason": "compiler-artifact", "target": {"name": "stm_backends"},
                         "features": ["version64"] if version64 else []}
         self.messages = [self.artifact, self.backend]
+        if codegen:
+            self.artifact["features"].append("codegen-evaluation")
+            self.messages.extend({"reason": "compiler-artifact", "target": {"name": name}, "features": []}
+                                 for name in ("stm", "stm_macros", "stm_workloads"))
         native = "stm_backends::atomic::Native"
         stats = "stm_backends::diagnostics::Counts" if diagnostic else "()"
         backends = ["stm_backends::global::GlobalLock"]
@@ -83,6 +99,10 @@ class AuditTest(unittest.TestCase):
                             .replace("::dctl::", "::wide::dctl::").replace("::two_plsf::", "::wide::two_plsf::")
                             .replace("::multiverse::", "::wide::multiverse::")
                             for s in symbols if "GlobalLock" not in s])
+        if codegen:
+            symbols.extend(f"stm_bench::codegen::engine::execute_{workload}_{side}"
+                           for workload in ("transfer", "ring", "bit_flip", "list8", "array_sum8")
+                           for side in ("generated", "handwritten"))
         # Alias two entries to one address, as objdump can show only one label.
         rows = [(max(i, 1), name) for i, name in enumerate(symbols)]
         self.link.write_text("".join(f" {a:x} {a:x} 20 1   {name}\n" for a, name in rows))
@@ -95,6 +115,10 @@ class AuditTest(unittest.TestCase):
             "padded": expansion(g05.PADDED),
         }
 
+        if codegen:
+            txs = ("transfer", "bit_flip", "sum8", "enqueue", "dequeue", "contains8", "swap_front")
+            self.tools["bodies"] = expansion(txs, paired=True)
+
     def run_tool(self, cmd, *, stdout, check, **kwargs):
         self.assertTrue(check)
         tool = cmd[2] if cmd[0] == "cargo" else cmd[0]
@@ -102,6 +126,8 @@ class AuditTest(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "\n".join(map(json.dumps, self.messages)))
         if tool == "expand" and cmd[-1] == "shared::measured":
             tool = "padded"
+        if tool == "expand" and cmd[-1] == "codegen::bodies":
+            tool = "bodies"
         stdout.write(self.tools[tool].encode())
         return subprocess.CompletedProcess(cmd, 0)
 
@@ -110,6 +136,53 @@ class AuditTest(unittest.TestCase):
 
     def approve(self):
         g05.main(["approve", str(self.out), str(self.review), *self.flags])
+
+    def test_codegen_audits_dedicated_build_and_both_paths(self):
+        self.fixture(False, codegen=True)
+        self.collect()
+        build, tree, _, _, expand, _, _ = [call.args[0] for call in self.runner.call_args_list]
+        for cmd in (build, tree, expand):
+            self.assertEqual(cmd[cmd.index("--features") + 1], "codegen-evaluation")
+            self.assertEqual(cmd[cmd.index("-p") + 1], "stm-bench")
+        for cmd in (build, expand):
+            self.assertEqual(cmd[cmd.index("--target-dir") + 1], "target/codegen")
+        self.assertEqual(expand[-1], "codegen::bodies")
+        digest = g05.sha256(self.exe)
+        self.review.write_text(f"Reviewed paired synthetic paths {digest}")
+        with self.assertRaisesRegex(SystemExit, "wrong Cargo artifact"):
+            g05.approve(self.out, self.review)
+        self.approve()
+        sidecar = self.exe.with_name(f"stm-bench.{digest}.g05.json")
+        self.assertEqual(json.loads(sidecar.read_text())["writer_id_bits"], self.widths)
+
+    def test_codegen_rejects_missing_pairs_and_different_attempt_loops(self):
+        for i, (old, new) in enumerate([
+            ("self.body_handwritten(", "self.body("),
+            ("self.body_handwritten(", "extra();self.body_handwritten("),
+            ("run_inner_handwritten::<R, W, false>", "run_inner_handwritten::<R, W, true>"),
+            ("pub mod swap_front", "pub mod other"),
+        ]):
+            self.fixture(False, codegen=True)
+            self.out = Path(f"audit-{i}")
+            self.tools["bodies"] = self.tools["bodies"].replace(old, new, 1)
+            with self.subTest(old=old), self.assertRaises(SystemExit):
+                self.collect()
+        self.fixture(False, codegen=True)
+        self.out = Path("missing")
+        self.link.write_text(self.link.read_text().rsplit("\n", 2)[0])
+        self.tools["nm"] = self.tools["nm"].rsplit("\n", 2)[0]
+        with self.assertRaisesRegex(SystemExit, "coverage"):
+            self.collect()
+
+    def test_codegen_rejects_conflicting_features(self):
+        for option in ("diagnostic", "controlled", "pool", "version64"):
+            with self.assertRaisesRegex(SystemExit, "codegen evaluation"):
+                g05.cargo_features(option == "diagnostic", option == "version64",
+                                   option == "controlled", option == "pool", codegen=True)
+        self.fixture(False, codegen=True)
+        self.messages[-1]["features"].append("explicit-layout")
+        with self.assertRaisesRegex(SystemExit, "unexpected explicit-layout"):
+            self.collect()
 
     def test_pool_requires_35_distinct_specializations_and_dedicated_builds(self):
         for diagnostic in [False, True]:

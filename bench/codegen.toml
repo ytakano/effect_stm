@@ -1,0 +1,15 @@
+# RQ1. The transfer and smoke stages reduce only the sample size and scope.
+backend = "tl2-bounded"
+version_bits = 32
+ordering = "seq_cst"
+workers = 1
+max_attempts = 1
+instruction_budget = 256
+cells = 1024
+read_cap = 16
+extended_read_cap = 17
+write_cap = 8
+workloads = ["transfer", "bit-flip", "ring", "array-sum8", "list8"]
+seeds = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+requests = 100000
+smoke_requests = 1000

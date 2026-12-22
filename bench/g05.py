@@ -37,7 +37,11 @@ def runtime_text(out, name):
     return text
 
 
-def cargo_features(diagnostic, version64, controlled=False, pool=False):
+def cargo_features(diagnostic, version64, controlled=False, pool=False, codegen=False):
+    if codegen:
+        if diagnostic or version64 or controlled or pool:
+            raise SystemExit("codegen evaluation requires its own non-diagnostic 32-bit build")
+        return ["codegen-evaluation"]
     if pool:
         if version64 or controlled:
             raise SystemExit("pool evaluation requires its own 32-bit build")
@@ -49,7 +53,9 @@ def cargo_features(diagnostic, version64, controlled=False, pool=False):
     return (["diagnostic"] if diagnostic else []) + (["version64"] if version64 else [])
 
 
-def target_root(diagnostic, version64, controlled=False, pool=False):
+def target_root(diagnostic, version64, controlled=False, pool=False, codegen=False):
+    if codegen:
+        return Path("target/codegen")
     if pool:
         return Path("target/pool-diagnostic" if diagnostic else "target/pool")
     if controlled:
@@ -59,8 +65,8 @@ def target_root(diagnostic, version64, controlled=False, pool=False):
     return Path("target/diagnostic" if diagnostic else "target")
 
 
-def executable(diagnostic, version64=False, controlled=False, pool=False):
-    target = target_root(diagnostic, version64, controlled, pool)
+def executable(diagnostic, version64=False, controlled=False, pool=False, codegen=False):
+    target = target_root(diagnostic, version64, controlled, pool, codegen)
     binary = target / "release/stm-bench"
     for path in (binary, binary.with_suffix(".map")):
         if path.resolve() != path.absolute():
@@ -68,28 +74,28 @@ def executable(diagnostic, version64=False, controlled=False, pool=False):
     return binary
 
 
-def check_artifact(artifact, diagnostic, version64=False, controlled=False, pool=False):
-    binary = executable(diagnostic, version64, controlled, pool)
+def check_artifact(artifact, diagnostic, version64=False, controlled=False, pool=False, codegen=False):
+    binary = executable(diagnostic, version64, controlled, pool, codegen)
     if not (
         artifact["reason"] == "compiler-artifact"
         and artifact["target"]["name"] == "stm-bench"
         and artifact["target"]["kind"] == ["bin"]
         and artifact["profile"]["test"] is False
         and artifact["profile"]["opt_level"] == "3"
-        and artifact["features"] == cargo_features(diagnostic, version64, controlled, pool)
+        and artifact["features"] == cargo_features(diagnostic, version64, controlled, pool, codegen)
         and artifact["executable"] == str(binary.absolute())
     ):
-        raise SystemExit("wrong Cargo artifact; check target, profile, --diagnostic and --version64")
+        raise SystemExit("wrong Cargo artifact; check target, profile and selected features")
     return binary
 
 
-def build(diagnostic, version64, features, target_dir, controlled=False, pool=False):
+def build(diagnostic, version64, features, target_dir, controlled=False, pool=False, codegen=False):
     for key, value in os.environ.items():
         if value and (key in {"CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET",
                              "CARGO_BUILD_DIR", "CARGO_BUILD_BUILD_DIR"}
                       or key.startswith("CARGO_PROFILE_RELEASE_")):
             raise SystemExit(f"unset {key} for the standard host release build")
-    executable(diagnostic, version64, controlled, pool)  # Reject aliases before Cargo can overwrite the other build.
+    executable(diagnostic, version64, controlled, pool, codegen)  # Reject aliases before Cargo can overwrite the other build.
     result = subprocess.run(
         ["cargo", "+stable", "build", "--locked", "--release", "-p", "stm-bench",
          "--message-format=json-render-diagnostics", *features, *target_dir],
@@ -116,8 +122,8 @@ def build(diagnostic, version64, features, target_dir, controlled=False, pool=Fa
             backend_seen = True
         if name == "stm-bench" and message["target"]["kind"] == ["bin"]:
             artifacts.append(message)
-    if (controlled or pool) and layout_crates:
-        raise SystemExit("missing explicit-layout artifacts")
+    if (controlled or pool or codegen) and layout_crates:
+        raise SystemExit("missing layout artifacts")
     if not backend_seen:
         raise SystemExit("missing stm-backends artifact")
     if len(artifacts) != 1:
@@ -125,6 +131,8 @@ def build(diagnostic, version64, features, target_dir, controlled=False, pool=Fa
     return artifacts[0]
 
 
+CODEGEN_MARKER = "\n// stm-bench::codegen::bodies\n"
+CODEGEN_EXECUTE = "stm_bench::codegen::engine::execute_"
 ENGINE = "stm_bench::controlled::measure::engines"
 ENGINE_SUFFIX = f" as {ENGINE}::Engine>::execute"
 
@@ -136,6 +144,8 @@ def entries(text, columns, *, lld=False, controlled=False, pool=False):
     symbol = r"<.+?" + re.escape(ENGINE_SUFFIX) if controlled else r"stm_bench::measure::execute\w*::<.+>"
     if pool:
         symbol = r"stm_bench::pool::engine::bindings::execute::<.+>"
+    if not controlled and not pool:
+        symbol += "|" + re.escape(CODEGEN_EXECUTE) + r"\w+"
     pattern = re.compile(columns + "(" + symbol + ")" + suffix)
     found = {}
     for line in text.splitlines():
@@ -145,7 +155,9 @@ def entries(text, columns, *, lld=False, controlled=False, pool=False):
         elif controlled:
             if ENGINE_SUFFIX not in line or ENGINE_SUFFIX + "::" in line:
                 continue
-        elif EXECUTE not in line or not re.search(r"\bstm_bench::measure::execute\w*::", line):
+        elif CODEGEN_EXECUTE not in line and (
+            EXECUTE not in line or not re.search(r"\bstm_bench::measure::execute\w*::", line)
+        ):
             continue
         match = pattern.fullmatch(line)
         if not match:
@@ -157,7 +169,7 @@ def entries(text, columns, *, lld=False, controlled=False, pool=False):
     return found
 
 
-def expected_paths(diagnostic, version64=False, controlled=False, pool=False):
+def expected_paths(diagnostic, version64=False, controlled=False, pool=False, codegen=False):
     counts = "stm_backends::diagnostics::Counts" if diagnostic else "()"
     native = f"stm_backends::atomic::Native, {counts}"
     types = [
@@ -197,10 +209,14 @@ def expected_paths(diagnostic, version64=False, controlled=False, pool=False):
         # The observer and diagnostic types remain in their original modules.
         paths |= {name.replace("stm_backends::", "stm_backends::wide::", 1)
                   for name in paths if "global::GlobalLock" not in name}
+    if codegen:
+        paths.update(f"{CODEGEN_EXECUTE}{workload}_{body}"
+                     for workload in ("transfer", "bit_flip", "ring", "array_sum8", "list8")
+                     for body in ("generated", "handwritten"))
     return paths
 
 
-def check_paths(out, diagnostic, version64=False, controlled=False, pool=False):
+def check_paths(out, diagnostic, version64=False, controlled=False, pool=False, codegen=False):
     nm = entries(runtime_text(out, "symbols.txt"), r"([0-9a-f]+) +([0-9a-f]+) +[tT] +", controlled=controlled, pool=pool)
     lld = entries(runtime_text(out, "link.map"),
                   r" *([0-9a-f]+) +[0-9a-f]+ +([0-9a-f]+) +[0-9]+ +", lld=True, controlled=controlled, pool=pool)
@@ -209,7 +225,7 @@ def check_paths(out, diagnostic, version64=False, controlled=False, pool=False):
     # Require the exact backend and clock matrix for each workload family.
     if not controlled and not pool and any(("stm_bench::diagnostic::Measured<" in name) != diagnostic for name in nm):
         raise SystemExit("wrong build in execute symbols")
-    unexpected = set(nm) ^ expected_paths(diagnostic, version64, controlled, pool)
+    unexpected = set(nm) ^ expected_paths(diagnostic, version64, controlled, pool, codegen)
     if unexpected:
         raise SystemExit(f"unexpected execute coverage: {sorted(unexpected)}")
     # objdump may pick only one label for aliased functions.
@@ -218,7 +234,38 @@ def check_paths(out, diagnostic, version64=False, controlled=False, pool=False):
         raise SystemExit("missing execute disassembly")
 
 
-def check_expansion(source, expected):
+def check_attempts(name, code):
+    # The generated attempt loops have no strings or comments containing braces.
+    # Require the loops to differ only in the statically selected body.
+    loops = []
+    for suffix in ("", "_handwritten"):
+        if code.count(f"fnbody{suffix}<") != 1:
+            raise SystemExit(f"missing or duplicate body for {name}")
+        start = f"fnrun_inner{suffix}<"
+        if code.count(start) != 1:
+            raise SystemExit(f"missing or duplicate attempt loop for {name}")
+        # rustfmt may wrap only the longer signature and add a trailing comma.
+        method = code.split(start)[1]
+        loop = method[method.find("{"):]
+        depth = 0
+        for i, char in enumerate(loop):
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+        else:
+            raise SystemExit(f"incomplete attempt loop for {name}")
+        call = f"self.body{suffix}(&muttx)"
+        if loop[:i].count(call) != 1:
+            raise SystemExit(f"wrong body in attempt loop for {name}")
+        loops.append(loop[:i].replace(call, "BODY"))
+    if loops[0] != loops[1]:
+        raise SystemExit(f"mismatched attempt loops for {name}")
+
+
+def check_expansion(source, expected, *, paired=False):
     # The shared emitter uses const M on run_inner, with R and W preceding
     # it. Check each complete entry body so the forced metered path cannot
     # mask an absent or inverted budget check in the ordinary entry.
@@ -228,6 +275,8 @@ def check_expansion(source, expected):
         "run": "{ifpolicy.instruction_budget()>=K{" + static + "}else{" + metered + "}}",
         "run_metered": "{" + metered + "}",
     }
+    if paired:
+        entries["run_handwritten"] = entries["run"].replace("run_inner", "run_inner_handwritten", 1)
     parts = re.split(r"\bpub mod (\w+)\s*\{", source)
     found = set()
     for name, body in zip(parts[1::2], parts[2::2]):
@@ -240,6 +289,10 @@ def check_expansion(source, expected):
             signatures = list(re.finditer(f"pubfn{entry}" + r"<[^{};]*(?=\{)", code))
             if len(signatures) != 1 or not code.startswith(required, signatures[0].end()):
                 raise SystemExit(f"invalid budget dispatch for {name}::{entry}")
+        if paired:
+            if name in found:
+                raise SystemExit(f"duplicate paired expansion for {name}")
+            check_attempts(name, code)
         found.add(name)
     if set(expected) - found:
         raise SystemExit("incomplete workload expansion")
@@ -310,8 +363,8 @@ def writer_id_bits(binary, diagnostic, version64, controlled, pool):
     return widths
 
 
-def check_evidence(out, diagnostic, version64=False, controlled=False, pool=False):
-    binary = check_artifact(json.loads((out / "artifact.json").read_text()), diagnostic, version64, controlled, pool)
+def check_evidence(out, diagnostic, version64=False, controlled=False, pool=False, codegen=False):
+    binary = check_artifact(json.loads((out / "artifact.json").read_text()), diagnostic, version64, controlled, pool, codegen)
     files = inventory(out)
     if sha256(binary) != files["stm-bench"] or sha256(binary.with_suffix(".map")) != files["link.map"]:
         raise SystemExit("binary or link map changed")
@@ -332,18 +385,21 @@ def check_evidence(out, diagnostic, version64=False, controlled=False, pool=Fals
         check_batch(shared)
     else:
         check_expansion(shared, TRANSACTIONS)
+        padded, _, bodies = padded.partition(CODEGEN_MARKER)
         check_expansion(padded, PADDED)
-    check_paths(out, diagnostic, version64, controlled, pool)
+        if codegen:
+            check_expansion(bodies, ("transfer", "bit_flip", "sum8", *PADDED), paired=True)
+    check_paths(out, diagnostic, version64, controlled, pool, codegen)
     return files, writer_id_bits(binary, diagnostic, version64, controlled, pool)
 
 
-def collect(out, diagnostic=False, version64=False, controlled=False, pool=False):
+def collect(out, diagnostic=False, version64=False, controlled=False, pool=False, codegen=False):
+    enabled = cargo_features(diagnostic, version64, controlled, pool, codegen)
     out.mkdir(parents=True)
-    enabled = cargo_features(diagnostic, version64, controlled, pool)
     features = ["--features", ",".join(enabled)] if enabled else []
-    target_dir = ["--target-dir", str(target_root(diagnostic, version64, controlled, pool))] if enabled else []
-    artifact = build(diagnostic, version64, features, target_dir, controlled, pool)
-    source = check_artifact(artifact, diagnostic, version64, controlled, pool)
+    target_dir = ["--target-dir", str(target_root(diagnostic, version64, controlled, pool, codegen))] if enabled else []
+    artifact = build(diagnostic, version64, features, target_dir, controlled, pool, codegen)
+    source = check_artifact(artifact, diagnostic, version64, controlled, pool, codegen)
     (out / "artifact.json").write_text(json.dumps(artifact, indent=2))
     binary = out / "stm-bench"
     shutil.copy2(source, binary)
@@ -369,13 +425,19 @@ def collect(out, diagnostic=False, version64=False, controlled=False, pool=False
                 subprocess.run(["cargo", "+stable", "expand", "--locked", "--release",
                                 "-p", "stm-workloads", *target_dir,
                                 "shared::measured"], check=True, stdout=f)
-    files, widths = check_evidence(out, diagnostic, version64, controlled, pool)
+                if codegen:
+                    f.write(CODEGEN_MARKER.encode())
+                    f.flush()
+                    subprocess.run(["cargo", "+stable", "expand", "--locked", "--release",
+                                    "-p", "stm-bench", "--bin", "stm-bench", *target_dir, *features,
+                                    "codegen::bodies"], check=True, stdout=f)
+    files, widths = check_evidence(out, diagnostic, version64, controlled, pool, codegen)
     (out / "hashes.json").write_text(json.dumps(files, indent=2))
     print("Review the evidence before approval.", files["stm-bench"], "writer_id_bits", widths)
 
 
-def approve(out, review, diagnostic=False, version64=False, controlled=False, pool=False):
-    files, widths = check_evidence(out, diagnostic, version64, controlled, pool)
+def approve(out, review, diagnostic=False, version64=False, controlled=False, pool=False, codegen=False):
+    files, widths = check_evidence(out, diagnostic, version64, controlled, pool, codegen)
     if files != json.loads((out / "hashes.json").read_text()):
         raise SystemExit("evidence changed")
     digest = files["stm-bench"]
@@ -386,7 +448,7 @@ def approve(out, review, diagnostic=False, version64=False, controlled=False, po
         raise SystemExit("review notes and the reviewed ELF SHA-256 are required")
     result = dict(result="pass", binary_sha256=digest, evidence=str(out.resolve()),
                   hashes=files, review=notes, writer_id_bits=widths)
-    path = executable(diagnostic, version64, controlled, pool).with_name(f"stm-bench.{digest}.g05.json")
+    path = executable(diagnostic, version64, controlled, pool, codegen).with_name(f"stm-bench.{digest}.g05.json")
     with (out / "g05.json").open("x") as f:
         json.dump(result, f, indent=2)
     # Publish a complete receipt next to this build, even for a repeated audit.
@@ -406,6 +468,7 @@ def main(argv=None):
         command.add_argument("out", type=Path)
         command.add_argument("--diagnostic", action="store_true", help="use the separate diagnostic build")
         variant = command.add_mutually_exclusive_group()
+        variant.add_argument("--codegen", action="store_true", help="audit the paired RQ1 bodies")
         variant.add_argument("--pool", action="store_true", help="audit the I20 pool engines")
         variant.add_argument("--controlled", action="store_true", help="audit the I19 STM and Mutex engines")
         variant.add_argument("--version64", action="store_true", help="audit both version widths in a separate build")

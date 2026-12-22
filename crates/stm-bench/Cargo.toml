@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+codegen-evaluation = ["dep:stm-compiler", "dep:syn", "dep:quote"]
 explicit-layout = ["stm-workloads/explicit-layout", "dep:nix"]
 pool-evaluation = ["explicit-layout", "dep:stm-host", "stm-workloads/free-list", "stm-workloads/indexed", "stm-workloads/bitmap", "stm-workloads/worker-free-list", "stm-workloads/hierarchical-bitmap"]
 diagnostic = ["stm-host?/pool-diagnostic"]
@@ -32,3 +33,9 @@ nix = { version = "0.31", optional = true, default-features = false, features = 
 
 [build-dependencies]
 sha2 = "0.11"
+stm-compiler = { workspace = true, optional = true }
+syn = { version = "2", features = ["full", "visit-mut", "extra-traits"], optional = true }
+quote = { version = "1", optional = true }
+
+[dev-dependencies]
+stm-spi.workspace = true

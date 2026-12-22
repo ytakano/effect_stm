@@ -5,7 +5,9 @@
 [4軸で STM 7方式と Mutex 2方式を比較する実験](../plan/controlled_evaluation.md)は
 [専用の CLI と短縮設定](evaluation/README.md)で実行する。
 [空き管理35構成の代表測定と区画増減](../plan/pool_evaluation.md)には
-[Pool 専用の CLI と短縮手順](evaluation/pool.md)を使う。以下で「本測定」と呼ぶ `full = true` の手順は
+[Pool 専用の CLI と短縮手順](evaluation/pool.md)を使う。
+[生成コードと手書き Rust の比較](evaluation/codegen.md)は `stm-bench codegen` で実行する。
+以下で「本測定」と呼ぶ `full = true` の手順は
 従来の固定9負荷の保存・再生用であり、主評価の完了判定には使わない。
 
 主評価では[ワーカー専用の記録領域](../plan/controlled_evaluation.md#計測中のデータ記録)を事前に確保して常駐させる。

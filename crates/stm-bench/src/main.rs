@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 mod budget;
+#[cfg(all(feature = "codegen-evaluation", target_os = "linux"))]
+mod codegen;
 mod containers;
 #[cfg(all(feature = "explicit-layout", target_os = "linux"))]
 mod controlled;
@@ -421,6 +423,12 @@ fn main() -> Result<()> {
         [cmd] if cmd == "writer-id-bits" => {
             println!("{}", serde_json::to_string(&writer::inventory())?);
             Ok(())
+        }
+        #[cfg(all(feature = "codegen-evaluation", target_os = "linux"))]
+        [cmd, options @ ..] if cmd == "codegen" => codegen::command(options),
+        #[cfg(not(all(feature = "codegen-evaluation", target_os = "linux")))]
+        [cmd, ..] if cmd == "codegen" => {
+            bail!("codegen requires Linux and --features codegen-evaluation")
         }
         #[cfg(all(feature = "explicit-layout", target_os = "linux"))]
         [cmd, options @ ..] if cmd == "controlled" => controlled::command(options),

@@ -113,29 +113,33 @@ impl Audit {
 
     #[cfg(all(feature = "explicit-layout", target_os = "linux"))]
     pub(crate) fn verify_controlled(&self) -> Result<()> {
-        self.verify_experiment("controlled", false)
+        self.verify_experiment("controlled", vec!["explicit-layout"])
     }
 
     #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
     pub(crate) fn verify_pool(&self) -> Result<()> {
-        self.verify_experiment("pool", true)
+        self.verify_experiment("pool", vec!["explicit-layout", "pool-evaluation"])
     }
 
-    #[cfg(all(feature = "explicit-layout", target_os = "linux"))]
-    fn verify_experiment(&self, name: &str, pool: bool) -> Result<()> {
+    #[cfg(all(feature = "codegen-evaluation", target_os = "linux"))]
+    pub(crate) fn verify_codegen(&self) -> Result<()> {
+        self.verify_experiment("codegen", vec!["codegen-evaluation"])
+    }
+
+    #[cfg(all(
+        any(feature = "explicit-layout", feature = "codegen-evaluation"),
+        target_os = "linux"
+    ))]
+    fn verify_experiment(&self, name: &str, mut features: Vec<&str>) -> Result<()> {
         use serde_json::{Value, json};
         let artifact: Value = read_json(&self.verify_files()?.join("artifact.json"))?;
         let exe = std::env::current_exe()?;
-        let mut features = vec!["explicit-layout"];
         let variant = if cfg!(feature = "diagnostic") {
             features.insert(0, "diagnostic");
             "-diagnostic"
         } else {
             ""
         };
-        if pool {
-            features.push("pool-evaluation");
-        }
         let suffix = format!("target/{name}{variant}/release/stm-bench");
         ensure!(
             artifact["reason"] == "compiler-artifact"

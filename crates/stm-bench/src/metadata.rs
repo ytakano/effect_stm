@@ -40,7 +40,7 @@ pub(crate) fn binary_sha256() -> Result<String> {
 }
 
 impl Build {
-    fn inspect() -> Result<Self> {
+    pub(crate) fn inspect() -> Result<Self> {
         let generator_revision = env!("GENERATOR_REVISION").to_owned();
         let generator_settings = String::from(
             "stm_module! shared AOT; verified container TIR; logical indices; inline helpers; unrolled loops; static and metered budgets; checked u32 arithmetic; linear logs; no external backoff",
