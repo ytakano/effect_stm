@@ -1,4 +1,4 @@
-# Design input for Issue #20. Unsupported by stm-bench --config.
+# I20 protocol v1 for stm-bench pool plan.
 design_version = 1
 experiment = "pool"
 backends = [

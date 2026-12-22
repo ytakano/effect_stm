@@ -47,6 +47,33 @@ fn main() {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     );
+    if env::var_os("CARGO_FEATURE_POOL_EVALUATION").is_some() {
+        let mut sources = Sha256::new();
+        for path in [
+            "src/pool.rs",
+            "src/pool",
+            "../stm-host/src",
+            "../stm-workloads/src/pool_eval.rs",
+            "../stm-backends/src",
+            "../stm-spi/src",
+            "../stm/src",
+        ] {
+            println!("cargo:rerun-if-changed={path}");
+            if Path::new(path).is_dir() {
+                hash_sources(Path::new(path), &mut sources);
+            } else {
+                sources.update(fs::read(path).unwrap());
+            }
+        }
+        println!(
+            "cargo:rustc-env=POOL_SOURCE={}",
+            sources
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+    }
     if value("CARGO_CFG_TARGET_OS") == "linux" && profile == "release" {
         let map = out.ancestors().nth(3).unwrap().join("stm-bench.map");
         println!(

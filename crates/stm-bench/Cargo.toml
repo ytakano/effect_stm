@@ -7,7 +7,8 @@ publish.workspace = true
 
 [features]
 explicit-layout = ["stm-workloads/explicit-layout", "dep:nix"]
-diagnostic = []
+pool-evaluation = ["explicit-layout", "dep:stm-host", "stm-workloads/free-list", "stm-workloads/indexed", "stm-workloads/bitmap", "stm-workloads/worker-free-list", "stm-workloads/hierarchical-bitmap"]
+diagnostic = ["stm-host?/pool-diagnostic"]
 version64 = ["stm-backends/version64"]
 
 [dependencies]
@@ -18,6 +19,7 @@ zstd = { version = "0.13", default-features = false }
 sha2 = "0.11"
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 stm.workspace = true
+stm-host = { workspace = true, optional = true }
 stm-backends = { workspace = true, features = ["all-backends"] }
 stm-workloads.workspace = true
 

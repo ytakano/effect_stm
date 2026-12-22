@@ -2,8 +2,8 @@
 
 [Issue #20](https://github.com/ytakano/effect_stm/issues/20) に基づく
 [実装計画 第7.5節](rust_stm_implementation_plan.md#75-poolの空き管理と区画管理) の詳細設計。
-[pool.toml](../bench/evaluation/pool.toml) は予定表を作るための設計入力で、現行の
-`stm-bench --config` には渡せない。以下の規模・閾値は予備測定で妥当性を確認する案である。
+[pool.toml](../bench/evaluation/pool.toml) は [`stm-bench pool plan`](../bench/evaluation/pool.md) で使う。
+[検証記録](../docs/pool_evaluation_validation.md)に通常起動での結果を示す。以下の規模・閾値は予備測定で妥当性を確認する案である。
 固定長 `Pool` の12構成は回帰検査に残し、固定長と区画版の差は第7.12節で扱う。
 
 ## 比較単位と規模

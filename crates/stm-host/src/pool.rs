@@ -408,7 +408,12 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: Se
         &'a self,
         cx: &'a mut B::Scratch<R, W>,
     ) -> Result<Self::Tx<'a, R, W>, BeginError> {
-        let guard = self.store.table.acquire(false)?;
+        let guard = self.store.table.acquire(false);
+        #[cfg(feature = "pool-diagnostic")]
+        if matches!(guard, Err(crate::BUSY)) {
+            crate::pool_diagnostic::failed_begin();
+        }
+        let guard = guard?;
         self.begin_pinned(cx, guard)
     }
 }

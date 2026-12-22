@@ -6,9 +6,13 @@
 mod containers;
 mod hosted;
 mod pool;
+#[cfg(feature = "pool-diagnostic")]
+mod pool_diagnostic;
 pub use hosted::*;
 use pool::PoolStore;
 pub use pool::{PoolStorage, growth::*};
+#[cfg(feature = "pool-diagnostic")]
+pub use pool_diagnostic::{PoolTimestamps, take_pool_begin_failures, take_pool_timestamps};
 use spi::{BindError, Handle, Store};
 
 /// Low-level ownership SPI for independent backend tests and implementations.

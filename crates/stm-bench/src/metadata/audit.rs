@@ -111,30 +111,40 @@ impl Audit {
 
     #[cfg(all(feature = "explicit-layout", target_os = "linux"))]
     pub(crate) fn verify_controlled(&self) -> Result<()> {
+        self.verify_experiment("controlled", false)
+    }
+
+    #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+    pub(crate) fn verify_pool(&self) -> Result<()> {
+        self.verify_experiment("pool", true)
+    }
+
+    #[cfg(all(feature = "explicit-layout", target_os = "linux"))]
+    fn verify_experiment(&self, name: &str, pool: bool) -> Result<()> {
         use serde_json::{Value, json};
         let artifact: Value = read_json(&self.verify_files()?.join("artifact.json"))?;
         let exe = std::env::current_exe()?;
-        let (suffix, features) = if cfg!(feature = "diagnostic") {
-            (
-                "target/controlled-diagnostic/release/stm-bench",
-                json!(["diagnostic", "explicit-layout"]),
-            )
+        let mut features = vec!["explicit-layout"];
+        let variant = if cfg!(feature = "diagnostic") {
+            features.insert(0, "diagnostic");
+            "-diagnostic"
         } else {
-            (
-                "target/controlled/release/stm-bench",
-                json!(["explicit-layout"]),
-            )
+            ""
         };
+        if pool {
+            features.push("pool-evaluation");
+        }
+        let suffix = format!("target/{name}{variant}/release/stm-bench");
         ensure!(
             artifact["reason"] == "compiler-artifact"
                 && artifact["target"]["name"] == "stm-bench"
                 && artifact["target"]["kind"] == json!(["bin"])
                 && artifact["profile"]["test"] == false
                 && artifact["profile"]["opt_level"] == "3"
-                && artifact["features"] == features
+                && artifact["features"] == json!(features)
                 && artifact["executable"] == json!(exe)
                 && exe.ends_with(suffix),
-            "wrong controlled G05 artifact"
+            "wrong {name} G05 artifact"
         );
         Ok(())
     }

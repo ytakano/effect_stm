@@ -14,6 +14,7 @@ mod images {
     include!("../../stm-workloads/src/readings.rs");
     include!("../../stm-workloads/src/named_references.rs");
     include!("../../stm-workloads/src/seglist.rs");
+    include!("../../stm-workloads/src/pool_eval.rs");
 }
 
 #[path = "support/backends.rs"]

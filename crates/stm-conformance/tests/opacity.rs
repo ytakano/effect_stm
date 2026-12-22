@@ -14,6 +14,8 @@ mod images {
     include!("../../stm-workloads/src/readings.rs");
     #[cfg(feature = "model")]
     include!("../../stm-workloads/src/seglist.rs");
+    #[cfg(feature = "model")]
+    include!("../../stm-workloads/src/pool_eval.rs");
 }
 
 #[path = "opacity/batch.rs"]

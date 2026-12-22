@@ -23,6 +23,8 @@ mod check;
 mod instrument;
 #[path = "../seglist/model.rs"]
 mod model;
+#[path = "segmented/pool_eval.rs"]
+mod pool_eval;
 #[path = "segmented/rebase.rs"]
 mod rebase;
 #[path = "../seglist/run.rs"]
