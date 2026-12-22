@@ -14,6 +14,7 @@ const MAIN: &str = include_str!("../../../../bench/evaluation/main.toml");
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Smoke {
+    writer_id_bits: u32,
     design_version: u32,
     experiment: String,
     smoke: bool,
@@ -251,12 +252,14 @@ fn jobs(seed: u64) -> Vec<Job> {
     let stm = BACKENDS.into_iter().flat_map(|backend| {
         [1, 8].map(|a| Job {
             backend: backend.into(),
+            writer_id_bits: crate::writer::bits(backend, 32),
             attempts: Some(a),
         })
     });
     let all = stm
         .chain(MUTEXES.map(|backend| Job {
             backend: backend.into(),
+            writer_id_bits: crate::writer::bits(backend, 32),
             attempts: None,
         }))
         .collect::<Vec<_>>();
@@ -344,6 +347,7 @@ fn settings(source: &str, stage: Stage) -> Result<(usize, Vec<u64>)> {
         let s: Smoke = toml::from_str(source)?;
         ensure!(
             s.design_version == 1
+                && s.writer_id_bits == 32
                 && s.experiment == "controlled"
                 && s.smoke
                 && s.seed > 0
@@ -361,7 +365,7 @@ fn settings(source: &str, stage: Stage) -> Result<(usize, Vec<u64>)> {
         "backends":BACKENDS,"mutex":MUTEXES,"workers":[1,2,4,7],
         "modes":["throughput","latency","diagnostic"],"diagnostic_workers":[1,7],
         "requests_per_worker":100000,"pilot_seeds":pilot,"seeds":main,"order":"williams-16",
-        "stm":{"max_attempts":[1,8],"version_bits":32,"ordering":"seq_cst","backoff":"none",
+        "stm":{"max_attempts":[1,8],"version_bits":32,"writer_id_bits":32,"ordering":"seq_cst","backoff":"none",
             "cells":N,"read_cap":16,"write_cap":16,"budget_mode":"static","instruction_budget":BUDGET},
         "base":{"unique_cells":16,"iterations":0,"writes":[0,1,16],"overlap":"disjoint"},
         "overlap":{"workers":[2,4,7],"shared_request_percent":[50,100],"rw_writes":[1],"ww_writes":[1,16]},
@@ -397,7 +401,7 @@ impl Plan {
         let env = Environment::inspect(placement, if stage == Stage::Smoke { 2 } else { 7 })?;
         let binary = crate::metadata::binary_sha256()?;
         let mut plan = Self {
-            schema: "controlled-v1".into(),
+            schema: "controlled-v2".into(),
             source,
             stage,
             mode,
@@ -422,7 +426,7 @@ impl Plan {
 
     fn resolve(&mut self) -> Result<()> {
         ensure!(
-            self.schema == "controlled-v1"
+            self.schema == "controlled-v2"
                 && self.generator == GENERATOR
                 && self.programs == programs()
                 && self.compiler == env!("GENERATOR_REVISION")
@@ -452,6 +456,10 @@ impl Plan {
         let anchor = self.calibration.as_ref().and_then(|a| a.anchor);
         let cases = conditions(self.stage, self.mode, anchor)?;
         if let Some(cal) = &self.calibration {
+            ensure!(
+                cal.writer_id_bits == 32,
+                "wrong calibration writer ID width"
+            );
             let allowed = conditions(Stage::Main, Mode::Throughput, anchor)?;
             for &(c, q) in &cal.counts {
                 ensure!(
@@ -476,7 +484,8 @@ impl Plan {
         let mut bytes = 0u64;
         let mut peak = 0u64;
         let mut anomaly = 0u64;
-        let mut ids = 0u64;
+        let mut ids = crate::writer::Budget::default();
+        let jobs_per_seed = jobs(1);
         self.overlaps.clear();
         for &c in &cases {
             let q = if self.stage == Stage::Main {
@@ -503,9 +512,14 @@ impl Plan {
                 };
             bytes += row * 16 * seeds.len() as u64;
             anomaly = anomaly.max(requests * (1024 + per * 8));
-            ids += c.workers as u64 * 2 * 2 * 2 * seeds.len() as u64;
+            // One fresh scratch per worker in both the warmup and timed
+            // phases of each job, including diagnostics and resumed groups.
+            for job in &jobs_per_seed {
+                if let Some(bits) = job.writer_id_bits {
+                    ids.add(bits, &[c.workers as u64, 2, seeds.len() as u64])?;
+                }
+            }
         }
-        ensure!(ids < u64::from(u32::MAX), "writer IDs exhausted");
         self.storage_bytes = bytes * 2 + anomaly + 16 * 1024 * 1024;
         self.max_memory = peak;
         ensure!(
@@ -596,6 +610,23 @@ mod tests {
         assert_eq!(settings(MAIN, Stage::Main)?.1.len(), 16);
         assert!(settings(&MAIN.replace("98344", "98343"), Stage::Main).is_err());
         assert!(settings(&MAIN.replace("seq_cst", "relaxed"), Stage::Pilot).is_err());
+        for (cfg, stage) in [
+            (MAIN, Stage::Pilot),
+            (
+                include_str!("../../../../bench/evaluation/smoke.toml"),
+                Stage::Smoke,
+            ),
+        ] {
+            settings(cfg, stage)?;
+            assert!(settings(&cfg.replace("writer_id_bits = 32", ""), stage).is_err());
+            assert!(
+                settings(
+                    &cfg.replace("writer_id_bits = 32", "writer_id_bits = 64"),
+                    stage
+                )
+                .is_err()
+            );
+        }
         let extra = Condition {
             workers: 7,
             overlap: Overlap::Rw,

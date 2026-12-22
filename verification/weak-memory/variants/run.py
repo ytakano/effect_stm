@@ -44,9 +44,9 @@ def patch(candidate, sources):
         path = SRC / f"{module}.rs"
         changed[path] = replace(sources[path], old, new)
 
-    def duplicate(module, signature, store, observer, indent=""):
+    def duplicate(module, signature, store, observer, indent="", visibility="pub"):
         original = (
-            f"{indent}#[inline]\n{indent}pub fn store<H: Observer>({signature}) {{\n"
+            f"{indent}#[inline]\n{indent}{visibility} fn store<H: Observer>({signature}) {{\n"
             f"{indent}    {store}\n{indent}    {observer}\n{indent}}}"
         )
         release = original.replace("fn store<", "fn release_store<").replace(
@@ -55,8 +55,8 @@ def patch(candidate, sources):
         edit(module, original, original + "\n\n" + release)
 
     if backend in ("dctl", "dcotl"):
-        duplicate("atomic", "&self, writer: u32", "self.word.store(writer, SeqCst);",
-                  "H::step(Step::Store(self.label(writer)));", "    ")
+        duplicate("dctl/writer", "&self, writer: WriterId", "self.word.store(writer, SeqCst);",
+                  "H::writer_step(version::Store(self.label(writer)));", "    ", "pub(super)")
         condition = "OVERWRITE" if backend == "dcotl" else "!OVERWRITE"
         old = "destination(i, entry.slot)\n                .owner(self.scratch.me)\n                " + call
         edit(module, old, f"""let owner = destination(i, entry.slot).owner(self.scratch.me);
@@ -108,7 +108,7 @@ def prepare(work):
     shutil.copy(HERE / "replay.rs", harness / "wm.rs")
     with (harness / "segmented.rs").open("a") as f:
         f.write('\n#[path = "wm.rs"]\nmod wm;\n')
-    sources = {p.relative_to(work): p.read_text() for p in (work / SRC).glob("*.rs")}
+    sources = {p.relative_to(work): p.read_text() for p in (work / SRC).rglob("*.rs")}
     return sources, copied
 
 

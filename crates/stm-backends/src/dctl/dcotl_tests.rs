@@ -3,7 +3,7 @@ use crate::atomic::Step;
 use core::sync::atomic::Ordering::SeqCst;
 use stm_spi::ConflictReason::{Read, Validation, WriteLock};
 
-fn state(store: &Store<2>, clock: Version, cells: [(u32, Version, u32); 2]) {
+fn state(store: &Store<2>, clock: Version, cells: [(u32, Version, WriterId); 2]) {
     assert_eq!(store.clock.load(SeqCst), clock);
     assert_eq!(
         store.cells.each_ref().map(|c| (
@@ -101,7 +101,7 @@ fn busy_second_lock_restores_the_first_peer_stamp_and_drop_releases_once() {
     struct Trace;
     impl Observer for Trace {
         fn step(step: Step) {
-            if matches!(step, Step::Store(_)) {
+            if matches!(step, version::Store(_)) {
                 STORES.fetch_add(1, SeqCst);
             }
         }
@@ -151,9 +151,9 @@ fn failed_start_abort_stale_commit_and_saturation_allow_reuse() {
     // Reserve a real unique ID for a deterministic local allocator so
     // parallel tests cannot race the deferred allocation at begin.
     let mut cx = DcotlWithCounters::scratch::<1, 1>();
-    let next = AtomicU32::new(core::mem::take(&mut cx.me));
+    let next = AtomicWriter::new(core::mem::take(&mut cx.me));
     assert!(matches!(
-        store.begin::<_, _, Native, _, true, _>(&mut cx, &AtomicU32::new(LOCKED), ()),
+        store.begin::<_, _, Native, _, true, _>(&mut cx, &AtomicWriter::new(LOCKED), ()),
         Err(Fault::WriterIdExhausted)
     ));
     state(&store, 1, [(1, 0, 0), (2, 0, 0)]);

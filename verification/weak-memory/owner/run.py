@@ -25,7 +25,7 @@ PROBES = {
     },
     "BLIND": {"partial": "a.result == BUSY && a.acquired == 1"},
     "EXTERNAL": {"validation": "a.result == OTHER_STALE && a.acquired == 1"},
-    "TORN": {"mixed": "a.returned[1] && a.read[1].writer == 1 && a.read[1].version == 2"},
+    "TORN": {"mixed": "a.returned[1] && a.read[1].writer == A_ID && a.read[1].version == 2"},
     "LIMIT": {"max": "a.ticked && a2.result == EXHAUSTED && a2.acquired == 2"},
 }
 
@@ -41,7 +41,7 @@ def jobs():
             probes = PROBES.get(case, {}).copy()
             if case == "BLIND":
                 expected = "UPDATED" if overwrite else "REJECTED"
-                probes["overwrite"] = f"b.result == UPDATED && a.result == {expected} && a.saved[1].writer == 2"
+                probes["overwrite"] = f"b.result == UPDATED && a.result == {expected} && a.saved[1].writer == B_ID"
             if case == "SELF":
                 probes["owner"] = "a.result == SELF_STALE" if overwrite else "b.result == REJECTED"
             if case == "PEER":
@@ -65,9 +65,12 @@ def check_ir(ir, flags):
     cas = [line for line in body.splitlines() if " = cmpxchg " in line]
     if not cas or any("seq_cst seq_cst" not in line or "weak" in line for line in cas):
         return False
+    word = "i64" if "-DBITS=64" in flags else "i32"
+    if any(f" {word} " not in line for line in cas):
+        return False
     releases = re.findall(r"store atomic (i\d+).* release,", body)
     return (bool(releases) == ("-DPUBLISH=memory_order_release" in flags)
-            and all(width == "i32" for width in releases))
+            and all(width == word for width in releases))
 
 
 def check(out, job):

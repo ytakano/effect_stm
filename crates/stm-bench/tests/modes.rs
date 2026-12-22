@@ -464,7 +464,7 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
             serde_json::from_slice(&support::read(out.join(file))).unwrap()
         };
         let m = read("manifest.json");
-        assert_eq!(m["schema_version"], 6);
+        assert_eq!(m["schema_version"], 7);
         let rules = m["expected_terminals"].as_array().unwrap();
         assert_eq!(rules.len(), 6);
         for rule in rules {
@@ -514,7 +514,7 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
             let mut row: Value = serde_json::from_str(line).unwrap();
             assert_eq!(row["workload"], "bit-flip");
             assert_eq!(row["mode"], mode);
-            assert_eq!(row["schema_version"], 6);
+            assert_eq!(row["schema_version"], 7);
             assert_eq!(row["read_cap"], 17);
             assert_eq!(row["program_hash"], "e9451923ab8fded6");
             let path = format!(
@@ -666,7 +666,7 @@ fn mixed_terminal_rules_are_operation_specific_and_rechecked_before_replay() {
     invoke(&dir, &run, true);
     let path = dir.join("out/manifest.json");
     let mut result: Value = serde_json::from_slice(&support::read(&path)).unwrap();
-    assert_eq!(result["schema_version"], 6);
+    assert_eq!(result["schema_version"], 7);
     result["expected_terminals"][0]["allowed"] = json!(["Committed", {"Failed":"WouldBlock"}]);
     fs::write(path, result.to_string()).unwrap();
     for cmd in ["verify", "summarize"] {
@@ -725,7 +725,7 @@ fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
             serde_json::from_slice(&support::read(out.join(name))).unwrap()
         };
         let m = read("manifest.json");
-        assert_eq!(m["schema_version"], 6);
+        assert_eq!(m["schema_version"], 7);
         assert_eq!(
             m["build"]["transactions"]["enqueue"],
             json!([24, "025c1439f9234247", 2, 2])

@@ -193,6 +193,10 @@ fn read_group(
         let max = 65536 + 48 * (g.q * g.condition.workers) as u64;
         let saved: Saved = read(&dir.join(&name), max)?;
         ensure!(
+            saved.job.writer_id_bits == job.writer_id_bits,
+            crate::writer::Mismatch
+        );
+        ensure!(
             saved.plan == id && saved.group == n && saved.index == i && &saved.job == job,
             "wrong measurement ID"
         );
@@ -290,6 +294,9 @@ pub(super) fn execute(mut p: Plan, prior: Option<&Path>, out: &Path) -> Result<(
         for (i, g) in p.groups.iter().enumerate() {
             let dir = prev.join(format!("group-{i:04}"));
             if let Err(e) = read_group(&dir, &id, i, g, None) {
+                if e.is::<crate::writer::Mismatch>() {
+                    return Err(e);
+                }
                 retry.insert(i, crate::bounded_message(format_args!("{e:#}")));
             }
         }

@@ -89,7 +89,7 @@ mod release {
                 .lines()
                 .find(|s| s.starts_with("backends = "))
                 .unwrap();
-            config = config.replace(old, &format!("backends = {list}]"));
+            config = config.replace(old, &format!("backends = {list}]\nwriter_id_bits = 32"));
         }
         fs::write(path, config).unwrap();
         f.plan("store/a");
@@ -394,12 +394,13 @@ mod release {
             "run_order",
             "version_bits",
             "backend_version_bits",
+            "writer_id_bits",
             "measured_id",
         ] {
             let mut row: Value = serde_json::from_str(&rows[0]).unwrap();
             row[field] = match field {
                 "run_order" => json!(1),
-                "version_bits" | "backend_version_bits" => json!(64),
+                "version_bits" | "backend_version_bits" | "writer_id_bits" => json!(64),
                 _ => json!("other"),
             };
             fs::write(&log, format!("{row}\n{}", rows[1..].concat())).unwrap();

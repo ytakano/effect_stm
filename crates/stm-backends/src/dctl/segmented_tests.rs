@@ -5,7 +5,7 @@ use stm_spi::ConflictReason::{Read, Validation, WriteLock};
 
 type Test<const O: bool, H = Native> = Bounded<H, Counts, O>;
 
-fn image(store: &Store<1>, cells: &[[Cell; 2]; 2]) -> [(u32, Version, u32); 5] {
+fn image(store: &Store<1>, cells: &[[Cell; 2]; 2]) -> [(u32, Version, WriterId); 5] {
     let get = |c: &Cell| {
         (
             c.value.load(SeqCst),
@@ -25,8 +25,7 @@ fn image(store: &Store<1>, cells: &[[Cell; 2]; 2]) -> [(u32, Version, u32); 5] {
 fn interleavings<const O: bool>() {
     let store = Test::<O>::init([10]);
     let cells = [[20, 30], [40, 50]].map(|s| s.map(Test::<O>::init_cell));
-    let mut a = Test::<O>::scratch::<3, 3>();
-    let mut b = Test::<O>::scratch::<3, 3>();
+    let [mut a, mut b] = matching_low_halves::<3, 3, Counts>(false);
     let id = a.me;
     for i in [1, 2] {
         let mut tx = Test::<O>::begin_with_segments(&store, &mut a, Table(&cells)).unwrap();

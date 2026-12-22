@@ -35,13 +35,17 @@ class AuditTest(unittest.TestCase):
         self.enterContext(contextlib.chdir(self.enterContext(tempfile.TemporaryDirectory())))
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
-        self.enterContext(mock.patch.object(subprocess, "check_output", return_value=REVISION))
+        self.enterContext(mock.patch.object(subprocess, "check_output", side_effect=lambda cmd:
+            REVISION if cmd[0] == "git" else json.dumps(self.widths).encode()))
         self.runner = self.enterContext(mock.patch.object(subprocess, "run", side_effect=self.run_tool))
         self.out = Path("audit")
         self.review = self.out / "review.md"
         self.fixture(False)
 
     def fixture(self, diagnostic, version64=False):
+        self.widths = {} if diagnostic else {"dctl-bounded": 32, "dcotl-bounded": 32}
+        if version64 and not diagnostic:
+            self.widths.update({"dctl-bounded-64": 64, "dcotl-bounded-64": 64})
         self.flags = ["--diagnostic"] if diagnostic else []
         root = Path("target/diagnostic" if diagnostic else "target")
         if version64:
@@ -196,9 +200,16 @@ class AuditTest(unittest.TestCase):
             sidecar = self.exe.with_name(f"stm-bench.{digest}.g05.json")
             self.assertEqual(sidecar.read_bytes(), (self.out / "g05.json").read_bytes())
             self.assertEqual(json.loads(sidecar.read_text()), {
+                "writer_id_bits": self.widths,
                 "result": "pass", "binary_sha256": digest, "review": self.review.read_text(),
                 "evidence": str(self.out.absolute()), "hashes": g05.inventory(self.out),
             })
+
+    def test_writer_id_widths_are_checked_before_approval(self):
+        self.fixture(False, True)
+        self.widths["dcotl-bounded-64"] = 32
+        with self.assertRaisesRegex(SystemExit, "writer ID"):
+            self.collect()
 
     def test_version64_requires_both_widths_and_the_matching_feature(self):
         for diagnostic in (False, True):

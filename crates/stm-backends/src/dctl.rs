@@ -6,14 +6,23 @@
 use super::version::{self, AtomicVersion, Version};
 use crate::layout::{Destinations, Layout, Segments};
 use crate::{
-    atomic::{self, NEXT_ID, Native, Observer, Writer},
+    atomic::{self, Native, Observer},
     diagnostics::{Counts, Diagnostics},
 };
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Rebase, RebaseError};
 use stm_spi::{SegmentGuard, SegmentedBackend, SegmentedRebase};
 
-const LOCKED: u32 = u32::MAX;
+#[path = "dctl/writer.rs"]
+mod writer;
+use writer::Writer;
+
+type WriterId = Version;
+type AtomicWriter = AtomicVersion;
+const LOCKED: WriterId = WriterId::MAX;
+
+// One issuer per compiled width, shared across stores and diagnostics.
+static NEXT_ID: AtomicWriter = AtomicWriter::new(1);
 
 /// The worker is the exclusively borrowed scratch, even if moved between
 /// threads or stores. IDs are never recycled since a store can remember a
@@ -41,7 +50,7 @@ pub struct Bounded<H, D, const OVERWRITE: bool>(PhantomData<(H, D)>);
 
 impl<H, D, const OVERWRITE: bool> Bounded<H, D, OVERWRITE> {
     /// Width of the writer ID and lock word, in bits.
-    pub const WRITER_ID_BITS: u32 = u32::BITS;
+    pub const WRITER_ID_BITS: u32 = WriterId::BITS;
 }
 
 // Keep the version between the two endpoints checked for private placement.
@@ -49,11 +58,11 @@ impl<H, D, const OVERWRITE: bool> Bounded<H, D, OVERWRITE> {
 pub struct Cell {
     value: AtomicU32,
     version: AtomicVersion,
-    writer: AtomicU32,
+    writer: AtomicWriter,
 }
 
 impl Cell {
-    fn owner(&self, me: u32) -> Writer<'_> {
+    fn owner(&self, me: WriterId) -> Writer<'_> {
         Writer {
             word: &self.writer,
             me,
@@ -81,20 +90,20 @@ impl<const OVERWRITE: bool> Bounded<Native, (), OVERWRITE> {
 
 #[derive(Copy, Clone, Default, Eq, PartialEq)]
 struct Stamp {
-    writer: u32,
+    writer: WriterId,
     version: Version,
 }
 
 impl Stamp {
     // Valid for an unlocked observation or a saved pre-lock stamp only.
-    fn visible(self, me: u32, start: Version) -> bool {
+    fn visible(self, me: WriterId, start: Version) -> bool {
         self.writer == me || self.version < start
     }
 }
 
 pub struct Scratch<const R: usize, const W: usize, D> {
     log: Log<R, W, Stamp, Stamp>,
-    me: u32,
+    me: WriterId,
     counts: D,
 }
 
@@ -117,20 +126,29 @@ pub struct Tx<
 }
 
 #[inline]
-fn issuer<H: Observer>(next: &AtomicU32) -> &AtomicU32 {
+fn issuer<H: Observer>(next: &AtomicWriter) -> &AtomicWriter {
     #[cfg(feature = "test-hooks")]
     if H::writer_ids_exhausted() {
-        static EXHAUSTED: AtomicU32 = AtomicU32::new(LOCKED);
+        static EXHAUSTED: AtomicWriter = AtomicWriter::new(LOCKED);
         return &EXHAUSTED;
     }
+    #[cfg(feature = "test-hooks")]
+    let next = version::writer_issuer::<H>(next);
     next
 }
 
-fn allocate<H: Observer>(next: &AtomicU32, counts: &mut impl Diagnostics) -> Result<u32, Fault> {
-    let id = atomic::load::<H>(next);
+fn allocate<H: Observer>(
+    next: &AtomicWriter,
+    counts: &mut impl Diagnostics,
+) -> Result<WriterId, Fault> {
+    let id = version::load::<H>(next);
+    #[cfg(feature = "test-hooks")]
+    if id == 0 {
+        return Err(Fault::WriterIdExhausted);
+    }
     let new = id.checked_add(1).ok_or(Fault::WriterIdExhausted)?;
     counts.cas();
-    atomic::cas::<H>(next, id, new).map_err(|_| Fault::Conflict(ConflictReason::Begin))
+    version::cas::<H>(next, id, new).map_err(|_| Fault::Conflict(ConflictReason::Begin))
 }
 
 impl<const N: usize> Store<N> {
@@ -163,7 +181,7 @@ impl<const N: usize> Store<N> {
     >(
         &'a self,
         scratch: &'a mut Scratch<R, W, D>,
-        next: &AtomicU32,
+        next: &AtomicWriter,
         layout: L,
     ) -> Result<Tx<'a, N, R, W, H, D, OVERWRITE, L>, Fault> {
         scratch.log.reset();
@@ -251,7 +269,7 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> SegmentedBackend
         Cell {
             value: AtomicU32::new(value),
             version: AtomicVersion::new(0),
-            writer: AtomicU32::new(0),
+            writer: AtomicWriter::new(0),
         }
     }
     fn into_value(cell: Cell) -> u32 {
@@ -306,7 +324,7 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> crate::model::SegmentFi
     fn cell_image(cell: &Cell) -> (u32, u64) {
         (
             atomic::load::<Native>(&cell.value),
-            u64::from(atomic::load::<Native>(&cell.writer)),
+            version::image(&cell.writer),
         )
     }
 }
@@ -315,7 +333,7 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> crate::model::SegmentFi
 #[cfg(feature = "test-hooks")]
 pub fn dctl_locked_cell(value: u32) -> Cell {
     let cell = Bounded::<Native, (), false>::init_cell(value);
-    atomic::reset(&cell.writer, LOCKED);
+    version::reset(&cell.writer, LOCKED);
     cell
 }
 
@@ -325,7 +343,7 @@ pub fn dctl_locked_prefix<const N: usize>(initial: [u32; N]) -> Store<N> {
     let store = Bounded::<Native, (), false>::init(initial);
     version::reset(&store.clock, 2);
     if let Some(cell) = store.cells.last() {
-        atomic::reset(&cell.writer, LOCKED);
+        version::reset(&cell.writer, LOCKED);
     }
     store
 }
@@ -350,7 +368,7 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> SegmentedRebase
 
     fn check_segment(cells: &[Cell], prepared: bool) -> Result<(), RebaseError> {
         for cell in cells {
-            let writer = atomic::load::<Native>(&cell.writer);
+            let writer = version::load::<Native>(&cell.writer);
             if writer == LOCKED {
                 return Err(RebaseError::Locked);
             }
@@ -364,7 +382,7 @@ impl<H: Observer, D: Diagnostics, const OVERWRITE: bool> SegmentedRebase
     fn reset_segment(cells: &mut [Cell]) {
         for cell in cells {
             version::reset(&cell.version, 0);
-            atomic::reset(&cell.writer, 0);
+            version::reset(&cell.writer, 0);
         }
     }
 }
@@ -573,6 +591,26 @@ impl<
     fn abort(mut self) {
         self.rollback();
     }
+}
+
+/// Skip unused ranges in a private issuer. The workers differ only in
+/// their upper halves. On wide backends the low 32 bits can be all zero
+/// or all one without denoting either of the reserved writer values.
+#[cfg(test)]
+fn matching_low_halves<const R: usize, const W: usize, D: Default>(
+    ones: bool,
+) -> [Scratch<R, W, D>; 2] {
+    const STRIDE: WriterId = 1 << (WriterId::BITS / 2);
+    let first = if ones { STRIDE - 1 } else { STRIDE };
+    let next = AtomicWriter::new(first);
+    [first, first + STRIDE].map(|id| {
+        version::reset(&next, id);
+        Scratch {
+            log: Log::new(),
+            me: allocate::<Native>(&next, &mut ()).unwrap(),
+            counts: D::default(),
+        }
+    })
 }
 
 #[cfg(all(test, feature = "dcotl-bounded"))]

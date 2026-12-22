@@ -287,6 +287,7 @@ fn preparation_failure_and_page_faults_preserve_only_recorded_responses() {
     let inputs = generate(c, 12, 3).unwrap();
     let job = Job {
         backend: "mutex-single".into(),
+        writer_id_bits: None,
         attempts: None,
     };
     let anomaly =

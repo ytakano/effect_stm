@@ -300,6 +300,7 @@ mod tests {
             measured_id: String::new(),
             version_bits: 32,
             backend_version_bits: None,
+            writer_id_bits: None,
             run_id: String::new(),
             input_hash: String::new(),
             build_id: String::new(),

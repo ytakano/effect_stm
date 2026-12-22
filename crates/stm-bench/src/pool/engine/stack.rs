@@ -87,6 +87,7 @@ pub(in crate::pool) fn run() -> Result<()> {
                     mode: Mode::Latency,
                     seed: 101,
                     backend: backend.into(),
+                    writer_id_bits: crate::writer::bits(backend, 32),
                     policies: POLICIES,
                     input_hash: String::new(),
                 };

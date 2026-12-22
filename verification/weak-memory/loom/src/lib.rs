@@ -134,7 +134,14 @@ mod tests {
     handoff!(norec, AtomicU32, 1, 2, AtomicU32, 0);
     handoff!(norec_wide, AtomicU64, 1, 2, AtomicU32, 0);
     handoff!(dctl_and_dcotl, AtomicU32, u32::MAX, 1, AtomicU32, 1);
-    handoff!(dctl_and_dcotl_wide, AtomicU32, u32::MAX, 1, AtomicU64, 1);
+    handoff!(
+        dctl_and_dcotl_wide,
+        AtomicU64,
+        u64::MAX,
+        0x1_0000_0001,
+        AtomicU64,
+        1
+    );
     handoff!(two_plsf, AtomicU32, 1, 0, AtomicU32, 0);
     handoff!(multiverse, AtomicU32, 3, 4, AtomicU32, 4);
     handoff!(multiverse_wide, AtomicU64, 3, 4, AtomicU64, 4);

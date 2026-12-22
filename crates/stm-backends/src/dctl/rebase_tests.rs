@@ -8,7 +8,7 @@ use stm_spi::ConflictReason::{Read, Validation, WriteLock};
 type Plain<const O: bool> = Bounded<Native, (), O>;
 type Measured<H, const O: bool> = Bounded<H, Counts, O>;
 
-fn state<const N: usize>(store: &Store<N>, clock: Version, cells: [(u32, Version, u32); N]) {
+fn state<const N: usize>(store: &Store<N>, clock: Version, cells: [(u32, Version, WriterId); N]) {
     assert_eq!(store.clock.load(SeqCst), clock);
     assert_eq!(
         store.cells.each_ref().map(|c| (
@@ -203,7 +203,7 @@ fn both_begins_load_the_last_id_before_either_cas() {
         const COUNTER_LIMIT: u64 = 3;
         fn step(step: Step) {
             static BOTH: LazyLock<Barrier> = LazyLock::new(|| Barrier::new(2));
-            if step == Step::Load(LOCKED - 1) {
+            if step == version::Load(LOCKED - 1) {
                 BOTH.wait();
             }
         }
@@ -214,7 +214,7 @@ fn both_begins_load_the_last_id_before_either_cas() {
             (1, Fault::Conflict(ConflictReason::Begin), 2, 2),
             (3, Fault::VersionExhausted, 3, 1),
         ] {
-            let next = AtomicU32::new(LOCKED - 1);
+            let next = AtomicWriter::new(LOCKED - 1);
             let store = Measured::<Race, O>::init([10]);
             store.clock.store(clock, SeqCst);
             let begin = || {
@@ -268,9 +268,9 @@ fn both_begins_load_the_last_id_before_either_cas() {
 #[test]
 fn local_id_exhaustion_survives_a_clock_rebase() {
     fn run<const O: bool>() {
-        // A private allocator reaches its real 32-bit boundary, even with
+        // A private allocator reaches its real boundary, even with
         // a much smaller test ceiling on the store clock.
-        let next = AtomicU32::new(LOCKED - 1);
+        let next = AtomicWriter::new(LOCKED - 1);
         let deferred = || Scratch::<1, 1, Counts> {
             log: Log::new(),
             me: 0,
@@ -408,11 +408,52 @@ fn global_ids_and_other_stores_survive_maintenance() {
 }
 
 #[test]
+fn a_peer_with_the_same_low_bits_is_never_self_after_a_move() {
+    fn run<const O: bool>() {
+        for ones in [false, true] {
+            let [mut writer, mut peer] = matching_low_halves::<2, 2, ()>(ones);
+            let id = writer.me;
+            let mut local = Plain::<O>::init([10, 11]);
+            let remote = Plain::<O>::init([20, 21]);
+            for store in [&local, &remote] {
+                let mut tx = Plain::<O>::begin(store, &mut writer).unwrap();
+                tx.write(1, 41).unwrap();
+                tx.commit().unwrap();
+            }
+            Plain::<O>::rebase(&mut local).unwrap();
+            state(&local, 1, [(10, 0, 0), (41, 0, 0)]);
+            let mut moved = writer;
+            let mut tx = Plain::<O>::begin(&remote, &mut moved).unwrap();
+            assert_eq!(tx.read(1), Ok(41));
+            tx.write(1, 42).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(moved.me, id);
+
+            let mut tx = Plain::<O>::begin(&remote, &mut peer).unwrap();
+            assert_eq!(tx.read(0), Ok(20));
+            tx.write(0, 99).unwrap();
+            assert_eq!(tx.read(1), Err(Fault::Conflict(Read)));
+            tx.abort();
+            state(&remote, 2, [(20, 0, 0), (42, 1, id)]);
+            let mut tx = Plain::<O>::begin(&remote, &mut peer).unwrap();
+            assert_eq!(tx.read(0), Ok(20));
+            assert_eq!(tx.read(1), Ok(42));
+            tx.write(1, 43).unwrap();
+            tx.commit().unwrap();
+            state(&remote, 2, [(20, 0, 0), (43, 2, peer.me)]);
+        }
+    }
+    #[cfg(feature = "dctl-bounded")]
+    run::<false>();
+    #[cfg(feature = "dcotl-bounded")]
+    run::<true>();
+}
+
+#[test]
 fn after_rebase_blind_writes_and_self_locked_validation_still_differ() {
     fn run<const O: bool>() {
         let mut store = Plain::<O>::init([10, 20]);
-        let mut a = Plain::<O>::scratch::<1, 2>();
-        let mut b = Plain::<O>::scratch::<1, 2>();
+        let [mut a, mut b] = matching_low_halves::<1, 2, ()>(true);
         let mut tx = Plain::<O>::begin(&store, &mut b).unwrap();
         tx.write(0, 11).unwrap();
         tx.commit().unwrap();

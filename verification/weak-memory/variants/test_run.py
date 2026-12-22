@@ -11,7 +11,7 @@ class CandidateTest(unittest.TestCase):
     def setUpClass(cls):
         cls.sources = {
             file.relative_to(run.ROOT): file.read_text()
-            for file in (run.ROOT / run.SRC).glob("*.rs")
+            for file in (run.ROOT / run.SRC).rglob("*.rs")
         }
 
     def test_unique_match_required(self):
@@ -50,13 +50,17 @@ class CandidateTest(unittest.TestCase):
                 versions = candidate in ("tl2", "norec", "multiverse")
                 self.assertEqual(run.SRC / "wide.rs" in changes, versions)
                 self.assertEqual(run.SRC / "lib.rs" in changes, versions)
+                if candidate in ("dctl", "dcotl"):
+                    path = run.SRC / "dctl/writer.rs"
+                    self.assertEqual(changes[path].count("Ordering::Release"), 1)
+                    self.assertEqual(changes[path].count("H::writer_step(version::Store(self.label(writer)));"), 2)
+                    self.assertEqual(changes[path].count("SeqCst"), self.sources[path].count("SeqCst"))
+                    continue
                 for file in ("atomic.rs", "wide.rs") if versions else ("atomic.rs",):
                     path = run.SRC / file
                     added = changes[path]
                     self.assertEqual(added.count("Ordering::Release"), 1)
                     hook = "Store64(value)" if file == "wide.rs" else "Store(value)"
-                    if candidate in ("dctl", "dcotl"):
-                        hook = "Store(self.label(writer))"
                     self.assertEqual(added.count(f"H::step(Step::{hook});"), 2)
                     self.assertEqual(added.count("SeqCst"), self.sources[path].count("SeqCst"))
 

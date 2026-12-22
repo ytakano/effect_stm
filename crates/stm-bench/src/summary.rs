@@ -406,7 +406,10 @@ impl Summary {
         for field in &fields[3..] {
             write!(pairs, ",{}", field.name)?;
         }
-        writeln!(pairs, ",version_bits,backend_version_bits,measured_id")?;
+        writeln!(
+            pairs,
+            ",version_bits,backend_version_bits,measured_id,writer_id_bits"
+        )?;
 
         // Iteration order can be 8 then 1. Resolve both partners from
         // fully verified groups, using the same regenerated input.
@@ -471,11 +474,13 @@ impl Summary {
                 }
                 writeln!(
                     pairs,
-                    ",{},{},{}",
+                    ",{},{},{},{}",
                     r.version_bits,
                     r.backend_version_bits
                         .map_or_else(|| "NA".to_owned(), |bits| bits.to_string()),
-                    r.measured_id
+                    r.measured_id,
+                    r.writer_id_bits
+                        .map_or_else(|| "NA".to_owned(), |bits| bits.to_string())
                 )?;
                 samples
                     .entry((backend, key, operation))
@@ -487,7 +492,7 @@ impl Summary {
         self.introduction(&mut report, m, &conditions)?;
         writeln!(
             csv,
-            "backend,workload,workers,max_attempts,metric,samples,missing,median,q1,q3,iqr,operation,planned,included,excluded,mode,version_bits,backend_version_bits,measured_id"
+            "backend,workload,workers,max_attempts,metric,samples,missing,median,q1,q3,iqr,operation,planned,included,excluded,mode,version_bits,backend_version_bits,measured_id,writer_id_bits"
         )?;
         writeln!(report, "\n## Statistics by seed\n")?;
         if m.mode == Mode::Diagnostic && cfg.workloads.contains(&Workload::List8) {
@@ -514,6 +519,9 @@ impl Summary {
             let selected = &m.schedule.backends[backend];
             let measured_id = &selected.measured_id;
             let version_bits = cfg.version_bits;
+            let writer_bits = selected
+                .writer_id_bits
+                .map_or_else(|| "NA".to_owned(), |bits| bits.to_string());
             let backend_bits = selected
                 .backend_version_bits
                 .map_or_else(|| "NA".to_owned(), |bits| bits.to_string());
@@ -533,7 +541,7 @@ impl Summary {
                         let missing = included - n;
                         writeln!(
                             csv,
-                            "{backend},{workload_name},{workers},{limit},{metric},{n},{missing},{median},{q1},{q3},{iqr},{operation},{planned},{included},{excluded},{mode},{version_bits},{backend_bits},{measured_id}"
+                            "{backend},{workload_name},{workers},{limit},{metric},{n},{missing},{median},{q1},{q3},{iqr},{operation},{planned},{included},{excluded},{mode},{version_bits},{backend_bits},{measured_id},{writer_bits}"
                         )?;
                         writeln!(
                             report,

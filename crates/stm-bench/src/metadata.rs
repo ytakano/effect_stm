@@ -120,7 +120,7 @@ fn generator_revision_includes_nested_pool_codegen() {
     assert_eq!(env!("GENERATOR_REVISION"), digest(sources));
 }
 
-const SCHEMA_VERSION: u32 = 6;
+const SCHEMA_VERSION: u32 = 7;
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]

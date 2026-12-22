@@ -295,6 +295,21 @@ def check_pool(source):
         raise SystemExit(f"missing pool transactions: {sorted(expected)}")
 
 
+def writer_id_bits(binary, diagnostic, version64, controlled, pool):
+    widths = json.loads(subprocess.check_output([binary, "writer-id-bits"]))
+    expected = {}
+    if not diagnostic or controlled or pool:
+        expected = {"dctl-bounded": 32, "dcotl-bounded": 32}
+        if version64:
+            wide = widths.get("dctl-bounded-64")
+            if wide not in (32, 64):
+                raise SystemExit("missing or invalid wide writer ID width")
+            expected.update({"dctl-bounded-64": wide, "dcotl-bounded-64": wide})
+    if widths != expected or any(type(bits) is not int for bits in widths.values()):
+        raise SystemExit("unexpected writer ID widths")
+    return widths
+
+
 def check_evidence(out, diagnostic, version64=False, controlled=False, pool=False):
     binary = check_artifact(json.loads((out / "artifact.json").read_text()), diagnostic, version64, controlled, pool)
     files = inventory(out)
@@ -319,7 +334,7 @@ def check_evidence(out, diagnostic, version64=False, controlled=False, pool=Fals
         check_expansion(shared, TRANSACTIONS)
         check_expansion(padded, PADDED)
     check_paths(out, diagnostic, version64, controlled, pool)
-    return files
+    return files, writer_id_bits(binary, diagnostic, version64, controlled, pool)
 
 
 def collect(out, diagnostic=False, version64=False, controlled=False, pool=False):
@@ -354,13 +369,13 @@ def collect(out, diagnostic=False, version64=False, controlled=False, pool=False
                 subprocess.run(["cargo", "+stable", "expand", "--locked", "--release",
                                 "-p", "stm-workloads", *target_dir,
                                 "shared::measured"], check=True, stdout=f)
-    files = check_evidence(out, diagnostic, version64, controlled, pool)
+    files, widths = check_evidence(out, diagnostic, version64, controlled, pool)
     (out / "hashes.json").write_text(json.dumps(files, indent=2))
-    print("Review the evidence before approval.", files["stm-bench"])
+    print("Review the evidence before approval.", files["stm-bench"], "writer_id_bits", widths)
 
 
 def approve(out, review, diagnostic=False, version64=False, controlled=False, pool=False):
-    files = check_evidence(out, diagnostic, version64, controlled, pool)
+    files, widths = check_evidence(out, diagnostic, version64, controlled, pool)
     if files != json.loads((out / "hashes.json").read_text()):
         raise SystemExit("evidence changed")
     digest = files["stm-bench"]
@@ -370,7 +385,7 @@ def approve(out, review, diagnostic=False, version64=False, controlled=False, po
     if not re.search(rf"(?<![0-9a-f]){digest}(?![0-9a-f])", notes, re.I) or notes.lower() == digest:
         raise SystemExit("review notes and the reviewed ELF SHA-256 are required")
     result = dict(result="pass", binary_sha256=digest, evidence=str(out.resolve()),
-                  hashes=files, review=notes)
+                  hashes=files, review=notes, writer_id_bits=widths)
     path = executable(diagnostic, version64, controlled, pool).with_name(f"stm-bench.{digest}.g05.json")
     with (out / "g05.json").open("x") as f:
         json.dump(result, f, indent=2)

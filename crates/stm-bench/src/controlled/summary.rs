@@ -496,7 +496,7 @@ pub(super) fn write(out: &Path, groups: &[Entry], class: &str) -> Result<()> {
     let mut pairs = create("paired.csv")?;
     let mut summary = create("summary.csv")?;
     let mut report = create("report.md")?;
-    let keys = "workers,u,w,iterations,overlap,percent,mode,q,backend,max_attempts";
+    let keys = "workers,u,w,iterations,overlap,percent,mode,q,backend,max_attempts,writer_id_bits";
     writeln!(
         summary,
         "{keys},metric,planned,valid,common_seeds,n,na,q1,median,q3,iqr"
@@ -581,7 +581,10 @@ pub(super) fn write(out: &Path, groups: &[Entry], class: &str) -> Result<()> {
             "| {name} | {mode:?} | {planned} | {valid} | {common} | {recommendation} |"
         )?;
         for job in first.jobs.iter().collect::<BTreeSet<_>>() {
-            let prefix = format!("{name},{mode:?},{q},{},{}", job.backend, limit(job));
+            let bits = job
+                .writer_id_bits
+                .map_or_else(|| "NA".to_owned(), |bits| bits.to_string());
+            let prefix = format!("{name},{mode:?},{q},{},{},{bits}", job.backend, limit(job));
             let mut columns = BTreeMap::<String, Vec<Value>>::new();
             for &(g, result) in &entries {
                 let row = metrics(g, job, result.as_deref().unwrap_or_default());
@@ -657,7 +660,14 @@ pub(super) fn write(out: &Path, groups: &[Entry], class: &str) -> Result<()> {
             writeln!(report, "- {mode:?}, {n} conditions, {seconds:.3} s")?;
         }
         let mut file = create("calibration.json")?;
-        serde_json::to_writer_pretty(&mut file, &Calibration { counts, anchor })?;
+        serde_json::to_writer_pretty(
+            &mut file,
+            &Calibration {
+                counts,
+                anchor,
+                writer_id_bits: 32,
+            },
+        )?;
         file.flush()?;
     }
     pairs.flush()?;
@@ -738,6 +748,7 @@ mod tests {
         assert!(check_q(SHARED, capped + 2).is_err());
         let job = Job {
             backend: BACKENDS[0].into(),
+            writer_id_bits: None,
             attempts: Some(1),
         };
         let key = |c| (c, &job, MUTEXES[0]);
@@ -777,11 +788,13 @@ mod tests {
             .flat_map(|backend| {
                 [1, 8].map(|n| Job {
                     backend: backend.into(),
+                    writer_id_bits: crate::writer::bits(backend, 32),
                     attempts: Some(n),
                 })
             })
             .chain(MUTEXES.map(|backend| Job {
                 backend: backend.into(),
+                writer_id_bits: crate::writer::bits(backend, 32),
                 attempts: None,
             }))
             .collect();
