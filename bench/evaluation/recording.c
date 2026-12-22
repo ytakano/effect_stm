@@ -56,4 +56,9 @@ static void check(void) {
     const char *expected = getenv("I19_WINDOWS");
     if (!expected || atomic_load(&active) || windows != strtoul(expected, NULL, 10)
         || atomic_load(&calls) != 0) _exit(90);
+    if (getenv("COMPARISON_AUDIT")) {
+        static const char message[] = "comparison-audit-ok\n";
+        if (write(STDERR_FILENO, message, sizeof(message) - 1) != sizeof(message) - 1)
+            _exit(91);
+    }
 }
