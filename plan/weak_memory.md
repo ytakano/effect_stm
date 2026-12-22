@@ -9,6 +9,8 @@
 OPT の実験用特殊化は入っていない。既定の実装を保ち、実験用コピーに毎回一つのパッチを当てる。
 本書は検査すべき条件を示す。WM2 で実際に到達した分岐、境界と判定は
 [検証記録](../verification/weak-memory/README.md)で確認する。
+以下の DCTL・DCOTL の位置と幅は[ID 拡張後](exhaustion.md)のもの。旧 WM2 は両幅で writer が U だった。
+ID 64 の固定長・区画版は再検証まで WM3 の対象から外す。
 
 ## 1. 共通のイベントと変更点
 
@@ -28,7 +30,7 @@ OPT の実験用特殊化は入っていない。既定の実装を保ち、実�
 
 初期化を含め位置と書込イベントに別々の ID を付ける。同じ数値でも読取り元を区別する。
 `Step` の引数だけでは位置、順序、同じ ID の再公開や RMW の旧値を復元できない。
-特に `Writer` の自他ラベルは記録用で、比較には実 ID を使う。
+特に `Writer` の自他ラベルは記録用で、比較には実 ID を使う。セルの writer のみ [writer_step](../crates/stm-backends/src/dctl/writer.rs) で区別する。
 診断版と通常版、Native と試験用の観測器で同じ呼出しに達する。観測器による同期は弱メモリモデルに加えない。
 
 | パッチ ID と P の実装位置 | 位置と変更後の値 | 固定長への適用 | 区画版への適用 |
@@ -36,8 +38,8 @@ OPT の実験用特殊化は入っていない。既定の実装を保ち、実�
 | [global](../crates/stm-backends/src/global.rs#L212) | `release` の lock (U) ← 0 | 取得後の全終了 | 同左 |
 | [tl2](../crates/stm-backends/src/tl2.rs#L372) | `publish` の各 lock (V) ← wv << 1 | 更新成功 | 更新成功 |
 | [norec](../crates/stm-backends/src/norec.rs#L277) | `commit_with_limit` の seq (V) ← 次の偶数 | 更新成功 | 更新成功 |
-| [dctl](../crates/stm-backends/src/dctl.rs#L480) | `publish` の各 writer (U) ← me、OVERWRITE=false | 更新成功 | 更新成功 |
-| [dcotl](../crates/stm-backends/src/dctl.rs#L480) | 同じ呼出しで OVERWRITE=true のみ | 更新成功 | 更新成功 |
+| [dctl](../crates/stm-backends/src/dctl.rs#L518) | `publish` の各 writer (V) ← me、OVERWRITE=false | 更新成功 | 更新成功 |
+| [dcotl](../crates/stm-backends/src/dctl.rs#L518) | 同じ呼出しで OVERWRITE=true のみ | 更新成功 | 更新成功 |
 | [2plsf-release](../crates/stm-backends/src/two_plsf.rs#L435) | `release` の各 writer (U) ← 0 | 更新成功、失敗時の取得済み分 | 失敗時の取得済み分のみ |
 | [2plsf-segmented](../crates/stm-backends/src/two_plsf.rs#L495) | `publish_segmented` の各 writer (U) ← 0 | 到達しない | 更新成功のみ |
 | [multiverse](../crates/stm-backends/src/multiverse.rs#L470) | `publish` の seq (V) ← 次の偶数 | 更新成功 | 更新成功 |
@@ -68,8 +70,8 @@ Acquire を含み、P より前の書込みがその後の読取りに happens-b
 | [Global Lock](../crates/stm-backends/src/global.rs#L171) | lock=0 から C+(0→1)、D または書込記録、成功なら全値 S、P。C− は Begin 競合 | 次の C+ は直前の解放を読む。同時に二人が保持する、解放後の取得者が直前の更新の一部だけを読む、失敗者の値が残ることを禁じる |
 | [TL2](../crates/stm-backends/src/tl2.rs#L245) | clock、各 lock は V で初期 0。L(clock)=rv、L(lock)・D・L(lock) が同じ未ロック版で版≦rv。昇順に L・C+(下位ビットを立てる)、全取得後 L・C+(clock+1) で wv を予約、既読 lock を L で再検証、全値 S、全 lock に P | 新版を前後で確認しながら旧値を返す、旧版のまま更新途中の値を返すことを禁じる。自己取得分も保存した旧版と読取版を比較し、古い読取りからの更新を防ぐ |
 | [NOrec](../crates/stm-backends/src/norec.rs#L184) | seq は V で初期 0。L で偶数 s、D・L(seq)。不一致なら L(偶数)・全既読値 D・同じ偶数 L の後に候補を捨て D・L し直す。更新は C+(s→s+1)、全値 S、P(s+2) | 新しい s を取得後に古い値を返す、前の候補を再利用する、同じ偶数の検査を通って異なる更新の値を混ぜることを禁じる |
-| [DCTL](../crates/stm-backends/src/dctl.rs#L401) | clock は V で初期 1、writer (U) と version (V) は初期 0。L(clock)=start。L(writer) で MAX を拒否、D、同じ writer を L、L(version)。自分または版 < start を要求。昇順に L(writer)・C+(writer→MAX)・L(version)、保存した組にも可視性を要求。既読の組を再検証、L(clock)、各値 S・版 S、全 writer に P | P が値と版を公開する。同一 ID の再登場、同一時刻の別 ID、時計取得後の競合を含めて検査する。読取応答が一つの逐次履歴に収まらない、自己ロックの直前に他者が更新した既読値で確定することを禁じる |
-| [DCOTL](../crates/stm-backends/src/dctl.rs#L424) | DCTL と同じイベントで、取得後の保存した組に対する可視性条件だけを省く。未読セルへの上書きを許す | 同じ時刻に別 ID が上書きしても、既読セルでは writer と版の双方を検証する。先に読んだ値に基づく更新の喪失を禁じる |
+| [DCTL](../crates/stm-backends/src/dctl.rs#L439) | clock は V で初期 1、writer (V) と version (V) は初期 0。L(clock)=start。L(writer) で MAX を拒否、D、同じ writer を L、L(version)。自分または版 < start を要求。昇順に L(writer)・C+(writer→MAX)・L(version)、保存した組にも可視性を要求。既読の組を再検証、L(clock)、各値 S・版 S、全 writer に P | P が値と版を公開する。同一 ID の再登場、同一時刻の別 ID、時計取得後の競合を含めて検査する。読取応答が一つの逐次履歴に収まらない、自己ロックの直前に他者が更新した既読値で確定することを禁じる |
+| [DCOTL](../crates/stm-backends/src/dctl.rs#L462) | DCTL と同じイベントで、取得後の保存した組に対する可視性条件だけを省く。未読セルへの上書きを許す | 同じ時刻に別 ID が上書きしても、既読セルでは writer と版の双方を検証する。先に読んだ値に基づく更新の喪失を禁じる |
 | [2PLSF](../crates/stm-backends/src/two_plsf.rs#L339) | readers、writer は U で初期 0。読者は L(readers)、新規なら OR、L(writer)=0、D。再読は既存の権利で D。昇順に C+(writer 0→自ビット)、L(readers) で他者なしを確認。全値 S、全 writer 解放、読者 AND、参加解除 | OR と writer 検査、C+ と readers 検査の交差で双方が相手を見落とすことを禁じる。解放を読む次の読者・書き手へ値を渡す。昇格中の読取権消失、解放途中の混在、参加枠再利用後の古い権利も禁止 |
 | [Multiverse](../crates/stm-backends/src/multiverse.rs#L414) | seq、from は V で初期 2。L(seq)=偶数 start、通常は D・L(seq)=start。更新は C+(start→start+1)、読者枠 L、保存先を全件計画、必要な旧版の from・until (V) と値 (U) を S、各現値 S・from S、最後に P(start+2) | P が履歴と現値をまとめて公開する。新しい偶数で未完成の履歴を採用する、保護中の区間を再利用する、異なる開始版の値を返すことを禁じる |
 
@@ -82,9 +84,9 @@ writer が自分なら更新前に読取応答を直列化できる場合があ�
   TL2 のロックまたは時計 C−、版枯渇、検証・宛先解決失敗では取得済みだけを旧版 S で戻す。
   予約した時計は戻さない。NOrec の開始奇数は失敗。更新 C− の後は全既読値を再検証して
   上限を調べ直し、あと 1 回だけ CAS できる。奇数取得後に失敗可能な処理を残さない。
-- [DCTL・DCOTL の ID 発行と競合](../crates/stm-backends/src/dctl.rs#L114)では両幅共通の
-  NEXT_ID (U、初期 1) に L・C+(+1)。作業領域作成時に最大 64 回、未発行なら begin ごとに 1 回。
-  C− は競合。取得や検証の失敗時は旧 writer を S で復元する。競合時には最終試行でも clock の
+- [DCTL・DCOTL の ID 発行と競合](../crates/stm-backends/src/dctl.rs#L140)では幅ごとに両方式で共有する
+  NEXT_ID (V、初期 1) に L・C+(+1)。作業領域作成時に最大 64 回、未発行なら begin ごとに 1 回。
+  発行器が V の最大値なら CAS 前に WriterIdExhausted で終了する。C− は開始競合。取得や検証の失敗時は旧 writer を S で復元する。競合時には最終試行でも clock の
   L・CAS(+1) を行い、C− でも他者が進めている。上限なら枯渇を返す。成功時には時計を進めない。
 - [2PLSF の参加](../crates/stm-backends/src/two_plsf.rs#L136)は active (U) の L・CAS で
   32 枠から 1 ビットを最大 4 回で取得する。最初の競合で clock (V、初期 1) の L・CAS(+1) を
@@ -148,7 +150,7 @@ PUBLISHED、予約番号、epoch、リンク、ノード世代、使用額の各
 | イベントと実装 | 確認する状態と効果 |
 |---|---|
 | 退避・検査 [park・maintain](../crates/stm-host/src/pool/growth/maintenance.rs#L92) | 未完の予約・準備・取消しを park し、所有者を排他借用。管理ロック、空表を含む全 users=0、借用なし、退役なし、表・履歴・ヘッダ・退避権・準備済み区画と全公開区画を検査する |
-| 固定部と区画の Z | [TL2](../crates/stm-backends/src/tl2.rs#L127) はロックなしで clock と lock を 0、[NOrec](../crates/stm-backends/src/norec.rs#L111) は偶数 seq を 0。[DCTL・DCOTL](../crates/stm-backends/src/dctl.rs#L314) はロックなしで clock を 1、版と writer を 0。NEXT_ID は維持 |
+| 固定部と区画の Z | [TL2](../crates/stm-backends/src/tl2.rs#L127) はロックなしで clock と lock を 0、[NOrec](../crates/stm-backends/src/norec.rs#L111) は偶数 seq を 0。[DCTL・DCOTL](../crates/stm-backends/src/dctl.rs#L352) はロックなしで clock を 1、版と writer を 0。NEXT_ID は維持 |
 | 登録と履歴の Z | [2PLSF](../crates/stm-backends/src/two_plsf.rs#L248) は参加・順位・読者・書き手なしで clock を 1。[Multiverse](../crates/stm-backends/src/multiverse.rs#L277) は偶数 seq・読者なしで seq と現版 from を 2、履歴の区間と値を 0。Global Lock は対象外 |
 | 再開 [resume_growth](../crates/stm-host/src/pool/growth/maintenance.rs#L140) | 失敗時は変更前の状態で停止を維持。成功時に残る権利を一度だけ取り出し、追加または取消しを終えて受付を再開する。枯渇した要求を自動再投入しない |
 

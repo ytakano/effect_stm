@@ -3,7 +3,13 @@
 [主評価の仕様](../../plan/controlled_evaluation.md)と[通常起動での検証記録](../../docs/controlled_validation.md)を参照。
 Linux で `stm-bench controlled` を使う。計測用の通常版には `explicit-layout`、診断版には
 `explicit-layout,diagnostic` を指定する。両者とも32ビット版の7方式を使う。
-[固定9負荷の形式5](../README.md)のコマンドと出力先は分ける。
+[固定9負荷の形式7](../README.md)のコマンドと出力先は分ける。
+測定記録は `controlled-v2`。実験の軸は従来どおり。書き手 ID の設定は
+[主評価](main.toml)の `[stm]` と[短縮設定](smoke.toml)のトップレベルで `writer_id_bits = 32` に固定する。
+予熱と本番で各ワーカーの作業領域を別々に数える。
+予定表と保存行の `job.writer_id_bits` および集計表の `writer_id_bits` は DCTL・DCOTL で32、
+ほかの方式で `null`（CSV は `NA`）。幅の異なる計画は再開・集計できない。
+旧形式の再生には測定時のバイナリを使う。
 
 ## 通常起動での短縮試験
 

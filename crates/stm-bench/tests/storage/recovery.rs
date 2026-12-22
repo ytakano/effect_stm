@@ -203,6 +203,35 @@ mod release {
 
     #[test]
     #[cfg(not(feature = "diagnostic"))]
+    fn incompatible_writer_width_is_not_a_remeasurement_candidate() {
+        let f = fixture("resume-writer", true);
+        let root = f.0.join("store/out");
+        let log = root.join("runs.jsonl");
+        let mut rows = lines(&log);
+        let mut row: Value = serde_json::from_str(&rows[3]).unwrap();
+        assert_eq!(row["writer_id_bits"], 32);
+        let save = |lines: &mut Vec<String>, row: &Value| {
+            lines[3] = format!("{row}\n");
+            fs::write(&log, lines.concat()).unwrap();
+            refused(&f, "store/out", "incompatible");
+        };
+        row["writer_id_bits"] = json!(64);
+        save(&mut rows, &row);
+        row.as_object_mut().unwrap().remove("writer_id_bits");
+        save(&mut rows, &row);
+        row["writer_id_bits"] = json!(32);
+        let file = root.join(format!(
+            "workers/{}.json.zst",
+            row["run_id"].as_str().unwrap()
+        ));
+        let mut raw: Value = serde_json::from_slice(&crate::support::read(&file)).unwrap();
+        raw.as_object_mut().unwrap().remove("writer_id_bits");
+        crate::support::save_details(&file, &raw, &mut row);
+        save(&mut rows, &row);
+    }
+
+    #[test]
+    #[cfg(not(feature = "diagnostic"))]
     fn latency_recomputes_samples_from_the_selected_generation() {
         let f = Fixture::new("latency-resume");
         synthetic_approval(&f, false);

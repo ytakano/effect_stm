@@ -19,9 +19,9 @@ from version_width import indexed, placement
 
 AXES = dict(suites=["smoke", "smoke-extended"], widths=[32, 64], modes=["throughput", "latency"])
 SIDES = ("base", "candidate")
-GROUP = ("mode", "version_bits", "backend_version_bits", "backend", "workload",
+GROUP = ("mode", "version_bits", "backend_version_bits", "writer_id_bits", "backend", "workload",
          "workers", "max_attempts", "operation", "metric")
-SAME = ("mode", "version_bits", "backend_version_bits", "backend", "backend_config",
+SAME = ("mode", "version_bits", "backend_version_bits", "writer_id_bits", "backend", "backend_config",
         "workload", "workers", "max_attempts", "seed", "run_order", "program_hash",
         "input_hash", "requests", "read_cap", "write_cap", "instruction_budget")
 LIMITS = dict(target="1.05", throughput_min="0.97", success_min_pp="-1", p99_max="1.05")
@@ -69,7 +69,8 @@ def process(binary, directory, config, cpus, log, tables):
 def conditions(manifest, digest, cpus):
     env = placement(manifest["environment"])
     build = manifest["build"]
-    if (not env["explicit"] or [env["control"]["id"], *(c["id"] for c in env["cpus"])] != cpus
+    if (manifest["schema_version"] != 7 or manifest["config"]["writer_id_bits"] is not None
+            or not env["explicit"] or [env["control"]["id"], *(c["id"] for c in env["cpus"])] != cpus
             or not build["version64"] or build["diagnostic"] or build["binary_sha256"] != digest):
         raise ValueError("different placement or executable")
     # Revisions and code generators may change. Keep compiler flags and TIR fixed.
@@ -100,7 +101,9 @@ def operations(directory, manifest, width, tables):
         for op in csv.DictReader(stream):
             key = op["run_id"], op["operation"]
             run = by_id[key[0]]
+            writer = run["writer_id_bits"]
             if (key not in expected or key in data or op["input_hash"] != run["input_hash"]
+                    or op["writer_id_bits"] != ("NA" if writer is None else str(writer))
                     or (key[1] == "all" and any(Fraction(op[k]) != run[k] for k in ("requests", "commits")))):
                 raise ValueError(f"duplicate or inconsistent operation {key}")
             data[key] = run, op

@@ -1241,3 +1241,82 @@ fn oversized_worker_errors_retain_bounded_reasons_for_each_affected_group() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn writer_width_binds_settings_runs_details_and_pairs() {
+    let mut versions = vec![(32, 32)];
+    if cfg!(feature = "version64") {
+        versions.push((64, 64));
+    }
+    for (version, width) in versions {
+        let dir = directory("writer-width");
+        let config = compact(SEVEN)
+            .lines()
+            .map(|line| {
+                if line.starts_with("backends = ") {
+                    r#"backends = ["dctl-bounded", "dcotl-bounded"]"#
+                } else if line.starts_with("workloads = ") {
+                    r#"workloads = ["read8"]"#
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("version_bits = 32", &format!("version_bits = {version}"))
+            .replace("writer_id_bits = 32", &format!("writer_id_bits = {width}"));
+        let field = format!("writer_id_bits = {width}");
+        for replacement in [String::new(), format!("writer_id_bits = {}", 96 - width)] {
+            fs::write(dir.join("test.toml"), config.replace(&field, &replacement)).unwrap();
+            let error = invoke(
+                &dir,
+                &["plan", "--config", "test.toml", "--out", "refused"],
+                false,
+            );
+            assert!(error.contains("writer_id_bits"), "{error}");
+            assert!(!dir.join("refused").exists());
+        }
+        let out = run_suite(&dir, &config);
+        let journal = out.join("runs.jsonl");
+        let mut rows: Vec<Value> = fs::read_to_string(&journal)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let start = if version == 64 { "v64-w64-" } else { "w32-" };
+        for row in &rows {
+            assert!(row["run_id"].as_str().unwrap().starts_with(start));
+            assert_eq!(row["writer_id_bits"], width);
+        }
+        rows[0]["writer_id_bits"] = json!(96 - width);
+        rows[2].as_object_mut().unwrap().remove("writer_id_bits");
+        let path = out.join(format!(
+            "workers/{}.json.zst",
+            rows[4]["run_id"].as_str().unwrap()
+        ));
+        let mut raw: Value = serde_json::from_slice(&support::read(&path)).unwrap();
+        raw["writer_id_bits"] = json!(96 - width);
+        support::save_details(path, &raw, &mut rows[4]);
+        fs::write(
+            journal,
+            rows.iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let errors = invoke(&dir, &["verify", "test"], false);
+        assert_eq!(
+            errors.matches("run backend mismatch").count(),
+            2,
+            "{errors}"
+        );
+        assert!(errors.contains("measured backend mismatch"), "{errors}");
+        invoke(&dir, &["summarize", "test"], true);
+        let table = fs::read_to_string(out.join("paired.csv")).unwrap();
+        assert_eq!(table.lines().count(), 5);
+        for line in table.lines().skip(1) {
+            assert!(line.ends_with(&format!(",{width}")));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

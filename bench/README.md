@@ -24,7 +24,7 @@
 | [smoke-seven.toml](smoke-seven.toml) | 同じ条件で DCTL、DCOTL、2PLSF、Multiverse を加えた比較 | 280 |
 | [smoke-extended.toml](smoke-extended.toml) | 拡張4負荷。Global Lock、TL2、NOrec | 96 |
 
-標準2設定の違いは `backends` だけ。両方で `read8`、`private-inc`、`hot-inc`、`transfer`、`mixed` を使う。
+標準2設定は `backends` と、7方式で必要な `writer_id_bits` が異なる。両方で `read8`、`private-inc`、`hot-inc`、`transfer`、`mixed` を使う。
 拡張4負荷は `bit-flip`、`ring`、`array-sum8`、`list8`。容量 N/R/W は標準が1024/16/8、拡張が1024/17/8。
 各負荷にワーカー数1・2、試行上限1・8、seed 11・29 を組み合わせ、標準40組、拡張32組を作る。
 1組に全対象方式が1行ずつ入り、各行はワーカーあたり1,000要求。命令予算256は
@@ -41,7 +41,21 @@
 `build.version64` はビルドの対応、`config.version_bits` は選択幅を表す。64ビット設定の実行 ID は
 `v64-` で始まる。`schedule.backends` に実行型の `measured_id`、適用した幅 `backend_version_bits`、
 ストア・セル・作業領域・試行のサイズと整列を保存する。Global Lock の適用幅は `null`。
-旧形式の再検査には測定当時のバイナリと証跡を使う。
+
+DCTL・DCOTL の一方でも選ぶ場合は TOML に `writer_id_bits` を指定する。
+版32では32、版64では64を指定し、実行型と違う値や指定漏れは測定前に拒否する。
+ほかの方式だけを選ぶ TOML では省略する。実行 ID には DCTL・DCOTL の場合に限り
+`w32-` または `w64-` を負荷名の直前に付ける。
+例は `v64-w64-read8-1-11-1-dctl-bounded`。予定表、測定行、ワーカー詳細と集計表の
+`writer_id_bits` は当該2方式で実際の幅、それ以外は JSON の `null` または CSV の `NA` とする。
+[版幅比較](version_width.py)では、この2方式は版幅と書き手 ID 幅が同時に変わる。
+書き手 ID 幅だけの効果は[専用の比較](exhaustion/README.md)で検査する。
+
+`stm-bench writer-id-bits` でビルド内の対象方式と書き手 ID 幅を確認できる。
+固定9負荷の診断版は対象方式がないので `{}` になる。G05 の承認記録にこの対応表を含め、
+再生時も実行型と照合する。旧形式の再検査には測定当時のバイナリと証跡を使う。
+旧記録の `VersionExhausted` を再分類しない。新形式では `VersionExhausted`、
+`WriterIdExhausted` のどちらも測定失敗として扱う。
 
 ## 実行予定表と明示配置
 
@@ -229,7 +243,8 @@ Global Lock は解放状態から始めるため最初の強い CAS は必ず成
 
 [DCTL](../crates/stm-backends/README.md#dctl) は `dctl-bounded`、
 [DCOTL](../crates/stm-backends/README.md#dcotl) は `dcotl-bounded` で選択する。
-計測用のワーカーごとに作業領域と ID を開始ゲートの手前で用意する。
+計測用のワーカーごとに開始ゲートの手前で作業領域を用意し、ID 発行を試みる。
+未割当の場合は計測中の `begin` で発行を試みる。
 `private-inc` の配置検査では値から書き手兼ロック語までの間に版がある。
 同じワーカーは同一版で連続更新できるが、別のワーカーへの交代では
 読取競合による時計の更新があり得る。試行上限1の競合も記録に含める。
@@ -638,7 +653,7 @@ diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/i
 
 ## 保存形式と再生
 
-形式5では、計測ホストで入力とワーカー詳細をそれぞれ Zstandard レベル3の単一フレームに保存する。
+形式7では、計測ホストで入力とワーカー詳細をそれぞれ Zstandard レベル3の単一フレームに保存する。
 ビルドには C コンパイラも必要。実行時には `zstd` コマンドは不要。
 入力はウォームアップ前に保存・再生する。ワーカー詳細は計時終了後に圧縮を完了し、
 対応する測定行を書き終えてから次のウォームアップに進む。非圧縮の JSON ファイルは作らない。
@@ -756,7 +771,7 @@ done
   7方式の短縮設定は14行になる。欠落、不完全な末尾、入力や詳細の破損、検査失敗のある単位を、
   最初の未完単位から元の予定順に全行取り直す。途中まで成功した行は採用しない。
   欠落より後の完了単位も保持する。検査・集計の除外は従来どおり試行上限別の全方式1組で行う。
-- ID の重複や順序の矛盾、異なるビルド・環境・予定入力の識別情報、追跡できない履歴では
+- ID の重複や順序の矛盾、書き手 ID 幅の欠落や不一致、異なるビルド・環境・予定入力の識別情報、追跡できない履歴では
   再開を拒否する。予定外の ID や組を特定できない破損では `verify` と `summarize` も両方失敗する。
   元記録を修正して再利用せず、異常の原因を取り除いて別の保存先で実行する。
 - `budget ROOT` は未完の予定表に対して全行の実行を見込む。`resume` の事前検査では対象予定分を
@@ -814,10 +829,10 @@ cargo +stable test --locked --release -p stm-bench --target-dir target/resume-te
 
 ### 再集計と異常の調査
 
-許容終了理由を保存する manifest と測定行は標準・拡張とも `schema_version = 6`。
+許容終了理由を保存する manifest と測定行は標準・拡張とも `schema_version = 7`。
 保存予算を使った場合は[共通ルートの手順](#6設定の保存上限と見積もり)に従い、予定表作成時と同じ絶対パスの
 実行ファイルを使って、再集計先もルートの下に置く。
-以下は保存予算なしの短縮試験の例。旧形式（版1〜4）の再検査・再集計にも測定時の
+以下は保存予算なしの短縮試験の例。旧形式（版1〜6）の再検査・再集計にも測定時の
 `$audit/stm-bench` を使える。診断は `$diag/stm-bench` を使う。
 版番号を書き換えず、保存したバイナリで `verify DIR` を実行する。集計列と対応オプションは当時の版に従う。
 `summarize DIR` は DIR の集計3ファイルを更新する。新しい保存先を指定すると元の表も保持できる。
@@ -837,7 +852,7 @@ done
 異常時には元の出力先を保存し、`verify` のエラーと `summarize DIR --out NEW` の除外理由を確認する。
 `manifest.json` の `schedule.rows`、`started.txt`、`runs.jsonl` を照合し、該当 ID の `workers/<run_id>.json.zst` と
 `inputs/<workload>-<workers>-<seed>.json.zst` の SHA-256 や操作順、終了理由を調べる。
-形式5の `smoke` で検査済みのファイルを個別に照合する例を示す。Bash と `zstd` コマンドを使う。
+形式7の `smoke` で検査済みのファイルを個別に照合する例を示す。Bash と `zstd` コマンドを使う。
 各ファイルで最初の出力が圧縮後、次の出力が圧縮前の SHA-256 になる。
 
 ```bash

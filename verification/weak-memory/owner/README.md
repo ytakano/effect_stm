@@ -2,7 +2,10 @@
 
 [WM1](../../../plan/weak_memory.md) の `dctl` と `dcotl` を個別に扱う。
 [実験用コピー](../variants/README.md)で、更新成功時に各セルの writer へ自分の ID を
-書く [1 箇所](../../../crates/stm-backends/src/dctl.rs#L480)だけを SeqCst（SC）から Release にする。
+書く [1 箇所](../../../crates/stm-backends/src/dctl.rs#L518)だけを SeqCst（SC）から Release にする。
+
+表と WM2 の集計は旧構成（版幅32・64とも ID 32）での記録である。
+**ID 64 への拡張後は両方式とも固定長・区画版を WM3 の比較から除外し、再検証を待つ。**
 
 | 方式 | 版幅 | 固定長ストアの通常の DSL 要求 | 区画版 |
 |---|---|---|---|
@@ -98,7 +101,7 @@ F が LOCKED、G が F と異なる、または他者で V が start 以上な�
 - 自分の書込先なら、その更新は自分の取得より mo で前にある。後なら両者の K が逆順になる。
   従って取得時に保存した組は、介在した最後の更新の ID と start 以上の版を持つ。
   検証時は自分の C と解放の間に writer を読み、同一位置の一貫性から自分の LOCKED を読む。
-  [自己ロックの検証](../../../crates/stm-backends/src/dctl.rs#L433)はこの保存した組の両フィールドを照合する。
+  [自己ロックの検証](../../../crates/stm-backends/src/dctl.rs#L471)はこの保存した組の両フィールドを照合する。
 - 書込先以外なら、K より後の検証で LOCKED を読めば失敗する。未ロックを読めば上記 3 により、
   介在した更新かそれ以降の更新の ID を読む。ID が一致して続く版読取へ進めば、版は start 以上である。
 - 最初の共有読取で記録した ID が自分なら、介在後は自分の ID に戻れないので ID 比較が失敗する。
@@ -125,18 +128,18 @@ K より後の変更はその後に順序付けてよい。
 応答から次の呼出しへの HB を両側のプログラム順で挟めるため実時間順に反しない。
 以上は接頭辞ごとに順序を選ぶ議論であり、各接頭辞の逐次履歴を一つの逐次履歴の接頭辞に固定しない。
 
-- [失敗時](../../../crates/stm-backends/src/dctl.rs#L540)は宛先解決失敗を含め、取得済みの先頭部分だけを
+- [失敗時](../../../crates/stm-backends/src/dctl.rs#L578)は宛先解決失敗を含め、取得済みの先頭部分だけを
   復元して件数をゼロにする。Drop での重複解放はない。実行中の容量・添字・算術・予算エラー、
   明示中止などは取得前で、ローカルの未確定書込を破棄する。次の begin はログをリセットする。
 - 競合時の時計 CAS は最終試行でも 1 回まで。CAS 不一致なら他者が進めており、上限で加算できなければ
   枯渇となる。上限を読んだ更新準備も枯渇し、すでに上限未満を標本化済みの更新は完了できる。
-  ID も [割当](../../../crates/stm-backends/src/dctl.rs#L114)時の検査付き加算と強い CAS で
+  ID も [割当](../../../crates/stm-backends/src/dctl.rs#L140)時の検査付き加算と強い CAS で
   0、LOCKED、再発行を避ける。確保できなければ共有セルへの読書きはない。
   次の試行は新しい B から始まる。この議論は競合時のみ同じ入力で上限内の再試行を行う実行器に適用できる。
 
 ### 区画版で必要な前提
 
-両幅の [begin_with_segments](../../../crates/stm-backends/src/dctl.rs#L243) は同じ時計と
+両幅の [begin_with_segments](../../../crates/stm-backends/src/dctl.rs#L281) は同じ時計と
 同じ Tx を使う。[Layout](../../../crates/stm-backends/src/layout.rs) がスロットごとに一意で
 安定したセルを返し、取得時から復元まで再解決でき、全書込宛先を公開終了まで保持するなら、
 別区画をまたいでも上記の順序関係を使える。固定部だけの操作や管理取引内部のセル操作も同様である。
@@ -151,7 +154,6 @@ GNU time、Python 3.12.3 を使用した。ルートで `GENMC` と必要なラ�
 
 ```bash
 python3 -B verification/weak-memory/owner/run.py results/wm/owner-final --workers 6
-cmp results/wm/owner-final/summary.tsv verification/weak-memory/owner/summary.tsv
 ```
 
 [実行器](run.py)は [C11 入力](owner.c)を RC11、モデル自動選択なし、探索数推定なし、
@@ -159,18 +161,24 @@ cmp results/wm/owner-final/summary.tsv verification/weak-memory/owner/summary.ts
 対象プログラムにはループがなく、`--workers` は独立な GenMC プロセスの同時実行数である。
 各検査のコマンドとログ、変換後 IR、意図的停止時のグラフ、ツールの版を保存する。
 変換時にメモリ組込み関数を展開する旨の警告が出るため、変換後に該当の呼出しが残らず、
-強い CAS が両順序とも SC で、Release 格納が候補だけに出現しすべて 32 bit であることを検査する。
+強い CAS が両順序とも SC で、Release 格納が候補だけに出現し時計と同幅であることを検査する。CAS も時計と同幅であることを確認する。
+旧 `summary.tsv` との件数一致だけで新構成の判定を引き継がない。
 
 | [Rust](../../../crates/stm-backends/src/dctl.rs) | C での対応と順序 |
 |---|---|
 | `begin`、`failure`、`prepare` の時計 | `attempt`、`tick`、`commit` の clock_word（版幅 32 または 64）を SC load、競合時に強い CAS（成功・失敗 SC） |
-| `read_shared` | `read_cell` の owner、value、owner、version の SC load。owner と value は 32 bit、version は時計と同幅 |
+| `read_shared` | `read_cell` の owner、value、owner、version の SC load。value は 32 bit、owner と version は時計と同幅 |
 | `prepare` の取得 | `acquire` の owner の SC load と強い CAS（成功・失敗 SC）、version の SC load。DCTL だけが取得時の可視性を要求 |
 | `prepare` の再検証 | `validate` の owner と必要時の version の SC load。自己ロックなら保存した組、他者のロックなら失敗 |
 | `rollback` | `commit` 失敗時の取得済み owner の SC store |
 | `publish` | `save` で全 value と version に SC store。次いで `publish` で各 owner に SC または Release store |
 
-2 ワーカー A・B（ID 1・2）、2 セル x・y、各 1 試行を基本に、表の一部を各 2 試行まで拡張した。
+現行の入力は ID を発行済みとする。A・B は32ビットで 1・2、64ビットで 1・2³²+1。
+64ビットの SELF に限った再検査では、SC / Release とも DCTL 31、DCOTL 22 実行が完了した。
+全4構成で期待した拒否に到達し、DCOTL で ID 比較を省く対照は両順序で異常を検出した。
+時計と発行器の競合、区画の寿命はこの検査の範囲外である。
+
+以下は旧入力の結果。2 ワーカー A・B（ID 1・2）、2 セル x・y、各 1 試行を基本に、表の一部を各 2 試行まで拡張した。
 断りのない初期値は (10,20)、時計 1、両セルの (writer, version) は (0,0)。
 事前更新のあるケースではその時点の確定状態を入力する。各ワーカー専用の記録を join 後に照合する。
 双方の試行順を保つ最大 6 通りで、途中失敗を含む返却値と、成功分だけを適用した最終値・版・ID の一致を要求し、
