@@ -138,11 +138,27 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// resolves its destination before evaluating the value. Overlapping handles
 /// use the same log entry for the same absolute slot.
 ///
-/// A `for i in 0..B` loop requires a literal bound from 1 through 32.
-/// The compiler unrolls all iterations and substitutes the constant index.
+/// A `for i in 0..B` loop with literal bound 1 through 32 normally unrolls.
 /// A single `let mut` immediately before the loop may carry a value across
 /// iterations. Assign it once at the end of the body. After the loop it
-/// becomes immutable. Nested loops, including those in helpers, are rejected.
+/// becomes immutable.
+///
+/// In handle-based transactions outside `pub store`, a `u32` carry also
+/// supports bounds up to 32,768 and `for i in 0..bounded(n, MAX)`. The
+/// latter checks the current `u32` count once on entry. Zero iterations
+/// preserve the initial value. Counts above the literal maximum raise
+/// [`Fault::OutOfBounds`]. These loops may nest once, each with its own
+/// carry. An `if condition { break; }` keeps the current carry and pending
+/// writes, then resumes after the innermost loop.
+///
+/// Retained loops allow local integer operations, straight-line pure
+/// `u32` helpers and reads and writes of `Var<u32>` or `Array<L, u32>`.
+/// The compiler also tries this form once if unrolling a short transaction
+/// loop would exceed the static instruction or register limit. The index,
+/// carry and reusable temporaries have fixed storage. Arithmetic, comparisons,
+/// address resolution, accesses, dynamic bound checks and break tests each
+/// cost one instruction. Use [`Policy::with_instruction_budget`] to cover
+/// the generated `K`, which may exceed the default budget of 256.
 ///
 /// An `Arena<L, u32>` region has a root and `L` scalar nodes. Arenas,
 /// pools and segmented pools also accept `f32` and `f64` nodes.
@@ -229,11 +245,13 @@ pub use {core as __core, stm_macros::stm_module as __stm_module};
 /// starting at `worker_id % S`. A freed node returns to its original list.
 ///
 /// Private `fn` definitions use the same argument and result types. Calls
-/// evaluate arguments once from left to right and inline the helper body.
+/// evaluate arguments once from left to right. Retained loops call verified
+/// integer helpers directly, charging only the operations in their bodies.
+/// Other calls inline the helper body.
 /// A helper return resumes the caller. Faults terminate the entire attempt.
 /// Cycles are forbidden even in unused definitions. Each inlined entry and
 /// return costs one instruction, and each entry reserves the result width.
-/// Expanded programs allow 256 instructions, 64 registers, 32 cell inputs
+/// Programs allow 256 static instructions, 64 work slots, 32 cell inputs
 /// and a total value input width of 16. A scalar occupies one component.
 /// A struct occupies one component per field, up to 16. An enum has at
 /// most 16 variants and uses one tag plus its largest payload, up to 16

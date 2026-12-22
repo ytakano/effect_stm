@@ -571,6 +571,7 @@ impl ExpansionLimits {
             Let(dst, _)
             | ReadNode { dst, .. }
             | Instruction::Construct { dst, .. }
+            | Instruction::Repeat { dst, .. }
             | Instruction::CopyEnum { dst, .. }
             | Inline { dst, .. }
             | Instruction::TypedInline { dst, .. }

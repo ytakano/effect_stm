@@ -80,7 +80,7 @@ def audit(arch, elf):
                 require(re.search(rf"\b{op}\s+{width}\d+", asm), f"missing {op} {width}")
 
 
-def replay(arch, elf):
+def execute(arch, elf):
     qemu = (
         f"qemu-system-{arch}", "-accel", "tcg", "-m", "128M",
         "-nodefaults", "-display", "none", "-no-reboot"
@@ -101,8 +101,12 @@ def replay(arch, elf):
             "-kernel", elf, "-serial", "stdio", "-semihosting-config", "enable=on,target=native",
             timeout=30
         )
-    rows = output.splitlines()
-    require(len(rows) == 1 + len(BACKENDS), f"missing results\n{output}")
+    return output.splitlines()
+
+
+def replay(arch, elf):
+    rows = execute(arch, elf)
+    require(len(rows) == 1 + len(BACKENDS), f"missing results\n{rows}")
     for i, row in enumerate(rows):
         case, high, low, stack = (int(field, 16) for field in row.split())
         require(case == i and high and low and 0 < stack < 0x40000, f"probe failed at {row}")

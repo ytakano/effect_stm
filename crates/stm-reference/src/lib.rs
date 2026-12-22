@@ -4,6 +4,7 @@
 
 pub mod containers;
 mod pool;
+mod repeat;
 
 use std::{cmp::Ordering, num::NonZeroU32};
 use stm_ir::{
@@ -979,6 +980,22 @@ fn evaluate(
             }
         };
         let instruction = program.instructions()[pc];
+        if let Instruction::Repeat { dst, body } = instruction {
+            // The loop itself is free. Each dynamic bound and executed
+            // operation consumes the same budget as the enclosing attempt.
+            let value = repeat::Evaluator {
+                program,
+                inputs,
+                store,
+                budget: &mut budget,
+            }
+            .run(&program.repeats().bodies[body], &|v| {
+                operand(v, inputs, &registers, &payloads).word()
+            })?;
+            registers[dst] = Scalar::U32(value);
+            pc += 1;
+            continue;
+        }
         if let Instruction::ReadNode { slot, .. } | Instruction::WriteNode { slot, .. } =
             instruction
         {
@@ -1111,6 +1128,7 @@ fn evaluate(
         };
         pc += 1;
         match instruction {
+            Instruction::Repeat { .. } => unreachable!("handled before charging"),
             Instruction::Reserve { .. } => {}
             Instruction::Construct {
                 dst, tag, fields, ..

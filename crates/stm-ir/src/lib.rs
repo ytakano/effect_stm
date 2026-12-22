@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 pub mod containers;
 mod hash;
+pub mod repeat;
 mod values;
 pub use values::{
     Arm, Definitions, EnumDef, NodeField, Record, StructDef, TypeDef, Values, normalized_name,
@@ -333,6 +334,11 @@ pub enum Instruction {
         condition: Value,
         end: usize,
     },
+    /// Evaluate a closed loop and assign its final carry on normal completion.
+    Repeat {
+        dst: usize,
+        body: usize,
+    },
     /// Evaluate a helper. Return initializes dst and resumes at end.
     Inline {
         dst: usize,
@@ -386,7 +392,7 @@ impl Effects {
     }
 }
 
-/// Only [`Program::verify`] can construct a verified program and its analysis.
+/// Only verification can construct a program together with its analysis.
 ///
 /// ```compile_fail,E0451
 /// use stm_ir::{Program, VerifiedProgram};
@@ -410,6 +416,8 @@ pub struct VerifiedProgram {
     operations: Vec<Option<NodeOperation>>,
     expanded_len: usize,
     public_registers: usize,
+    repeats: repeat::Repeats,
+    allocations: Vec<repeat::Allocation>,
 }
 
 /// A checked helper can be inspected and inlined, but its signature may
@@ -443,12 +451,20 @@ impl VerifiedProgram {
     pub fn instructions(&self) -> &[Instruction] {
         &self.program.instructions
     }
+    /// Outer registers followed by the maximum private workspace. Repeated
+    /// blocks reuse this space with types given by [`Self::allocation`].
     pub fn registers(&self) -> &[Type] {
         &self.registers
     }
     /// Registers addressable by the outer program, excluding block-private temporaries.
     pub fn outer_registers(&self) -> &[Type] {
         &self.registers[..self.public_registers]
+    }
+    pub fn repeats(&self) -> &repeat::Repeats {
+        &self.repeats
+    }
+    pub fn allocation(&self, body: usize) -> &repeat::Allocation {
+        &self.allocations[body]
     }
     pub fn expanded_len(&self) -> usize {
         self.expanded_len
@@ -485,6 +501,8 @@ pub enum Error {
     InvalidBranch,
     Unreachable,
     MissingExit,
+    InvalidRepeat,
+    BoundOverflow,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -496,7 +514,17 @@ pub struct VerificationError {
 #[derive(Clone, Copy, Default)]
 struct Path {
     initialized: u64,
-    length: usize,
+    length: u32,
+}
+
+impl Path {
+    fn charge(&mut self, amount: u32) -> Result<(), Error> {
+        self.length = self
+            .length
+            .checked_add(amount)
+            .ok_or(Error::BoundOverflow)?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -539,7 +567,19 @@ impl Program {
         result: Type,
         values: Values,
     ) -> Result<VerifiedProgram, VerificationError> {
-        self.verify_body(policy, result, values, false)
+        self.verify_repeats(policy, result, values, repeat::Repeats::default())
+    }
+
+    /// Verify one body per [`Instruction::Repeat`] in instruction order.
+    /// Only reachable certified helpers contribute to static size and identity.
+    pub fn verify_repeats(
+        self,
+        policy: PoolPolicy,
+        result: Type,
+        values: Values,
+        repeats: repeat::Repeats,
+    ) -> Result<VerifiedProgram, VerificationError> {
+        self.verify_body(policy, result, values, false, repeats)
     }
 
     /// Verify an internal helper before inlining. Only helpers may take or
@@ -550,7 +590,7 @@ impl Program {
         result: Type,
         values: Values,
     ) -> Result<VerifiedHelper, VerificationError> {
-        self.verify_body(policy, result, values, true)
+        self.verify_body(policy, result, values, true, repeat::Repeats::default())
             .map(VerifiedHelper)
     }
 
@@ -560,6 +600,7 @@ impl Program {
         result: Type,
         values: Values,
         helper: bool,
+        repeats: repeat::Repeats,
     ) -> Result<VerifiedProgram, VerificationError> {
         let fail = |reason| VerificationError { pc: None, reason };
         // Even a program with no pools must not carry an impossible policy.
@@ -684,6 +725,7 @@ impl Program {
         let mut operations = Vec::new();
         let mut expanded_len = 0;
         let mut temporaries = 0;
+        let mut analysis = repeat::Analysis::default();
         // A pool field slot remembers its defining reference for revalidation.
         let mut fields = [None; MAX_REGISTERS];
         // Typed locations are linear. Nested RHS accesses must finish before
@@ -691,8 +733,8 @@ impl Program {
         // location belonging to an outer scope.
         let mut pending_slots = Vec::new();
         let mut effects = Effects::default();
-        let mut reads = vec![0u32; self.arguments.len()];
-        let mut writes = vec![0u32; self.arguments.len()];
+        let mut reads = vec![0u64; self.arguments.len()];
+        let mut writes = vec![0u64; self.arguments.len()];
         let mut longest_path = 0;
         let mut entries = vec![None; len + 1];
         entries[0] = Some(Path::default());
@@ -735,15 +777,17 @@ impl Program {
                         .components(ty)
                         .ok_or_else(|| at(Error::InvalidType))?,
                 );
-                if registers.len() + temporaries > MAX_REGISTERS {
+                if registers.len() + temporaries.max(analysis.peak) > MAX_REGISTERS {
                     return Err(at(Error::TooManyRegisters));
                 }
             }
             scope_ends[pc] = *ends.last().unwrap();
             let mut path = entries[pc].ok_or_else(|| at(Error::Unreachable))?;
-            path.length += 1;
+            if !matches!(instruction, Instruction::Repeat { .. }) {
+                path.charge(1).map_err(at)?;
+            }
             expanded_len += 1;
-            if expanded_len > MAX_INSTRUCTIONS {
+            if expanded_len + analysis.instructions > MAX_INSTRUCTIONS {
                 return Err(at(Error::TooManyInstructions));
             }
             let mut expansion = None;
@@ -1007,6 +1051,41 @@ impl Program {
                     yielded[end] = true;
                     merge(&mut entries[end], path);
                     continue;
+                }
+                Instruction::Repeat { dst, body } => {
+                    if !frames.is_empty() || body != analysis.allocations.len() {
+                        return Err(at(Error::InvalidRepeat));
+                    }
+                    if dst != registers.len() {
+                        return Err(at(Error::InvalidRegister));
+                    }
+                    if dst == MAX_REGISTERS {
+                        return Err(at(Error::TooManyRegisters));
+                    }
+                    let block = repeats
+                        .bodies
+                        .get(body)
+                        .ok_or_else(|| at(Error::InvalidRepeat))?;
+                    for input in block.inputs() {
+                        expect(input, Type::U32)?;
+                    }
+                    let cost = analysis
+                        .verify(
+                            block,
+                            repeat::Context {
+                                arguments: &self.arguments,
+                                helpers: &repeats.helpers,
+                                reads: &mut reads,
+                                writes: &mut writes,
+                            },
+                        )
+                        .map_err(at)?;
+                    path.charge(cost).map_err(at)?;
+                    if expanded_len + analysis.instructions > MAX_INSTRUCTIONS {
+                        return Err(at(Error::TooManyInstructions));
+                    }
+                    registers.push(Type::U32);
+                    path.initialized |= 1 << dst;
                 }
                 Instruction::Let(dst, expr) => {
                     if registers.len() == MAX_REGISTERS {
@@ -1328,14 +1407,14 @@ impl Program {
                 op.specialize(self.arguments[op.argument], policy);
                 let delta = op.steps.len() - 1;
                 expanded_len += delta;
-                path.length += delta;
-                if expanded_len > MAX_INSTRUCTIONS {
+                if expanded_len + analysis.instructions > MAX_INSTRUCTIONS {
                     return Err(at(Error::TooManyInstructions));
                 }
+                path.charge(delta as u32).map_err(at)?;
                 let (r, w, t) = op.counts();
                 let i = op.argument;
-                reads[i] += r;
-                writes[i] += w;
+                reads[i] += u64::from(r);
+                writes[i] += u64::from(w);
                 if r > 0 {
                     effects.reads |= 1 << i;
                 }
@@ -1348,7 +1427,7 @@ impl Program {
                 }
                 operations[pc] = Some(op);
             }
-            if registers.len() + temporaries > MAX_REGISTERS {
+            if registers.len() + temporaries.max(analysis.peak) > MAX_REGISTERS {
                 return Err(at(Error::TooManyRegisters));
             }
             if frames.last().is_some_and(|&(end, _, _)| end == pc + 1)
@@ -1357,6 +1436,9 @@ impl Program {
                 return Err(at(Error::MissingExit));
             }
             merge(&mut entries[pc + 1], path);
+        }
+        if analysis.allocations.len() != repeats.bodies.len() {
+            return Err(fail(Error::InvalidRepeat));
         }
         if arms_seen != values.arms.len() || payloads_seen != values.payloads.len() {
             return Err(fail(Error::InvalidArgument));
@@ -1370,6 +1452,8 @@ impl Program {
         if entries[len].is_some() {
             return Err(fail(Error::MissingExit));
         }
+        let mut extra_reads = 0u64;
+        let mut extra_writes = 0u64;
         for (i, arg) in self.arguments.iter().enumerate() {
             let size = match *arg {
                 Argument::Var(t) => values.fixed_cells(t).unwrap() as u64,
@@ -1381,29 +1465,45 @@ impl Program {
                 | Argument::SegmentedPool(..) => typed_region.unwrap(),
                 _ => continue,
             };
-            // The capped counts cannot exceed the verified instruction count.
-            let extra = |n: u32| u64::from(n).min(size).saturating_sub(1) as u32;
+            if reads[i] != 0 {
+                effects.reads |= 1 << i;
+            }
+            if writes[i] != 0 {
+                effects.writes |= 1 << i;
+            }
+            let extra = |n: u64| n.min(size).saturating_sub(1);
             // Dynamic owners validate the pinned mapping once at begin.
             // This log entry is separate from the DSL-addressable region.
             if arg.is_segmented() {
-                effects.extra_reads += u32::from(effects.reads & (1 << i) != 0);
+                extra_reads += u64::from(effects.reads & (1 << i) != 0);
                 effects.reads |= 1 << i;
             }
-            effects.extra_reads += extra(reads[i]);
-            effects.extra_writes += extra(writes[i]);
+            extra_reads += extra(reads[i]);
+            extra_writes += extra(writes[i]);
         }
+        // Effects are a union over branches, so even a valid longest path
+        // does not by itself guarantee that the combined log bounds fit.
+        if extra_reads + u64::from(effects.reads.count_ones()) > u64::from(u32::MAX)
+            || extra_writes + u64::from(effects.writes.count_ones()) > u64::from(u32::MAX)
+        {
+            return Err(fail(Error::BoundOverflow));
+        }
+        effects.extra_reads = extra_reads as u32;
+        effects.extra_writes = extra_writes as u32;
         let public_registers = registers.len();
-        registers.resize(public_registers + temporaries, Type::U32);
+        registers.resize(public_registers + temporaries.max(analysis.peak), Type::U32);
         Ok(VerifiedProgram {
             program: self,
             values,
             result,
             policy,
             operations,
-            expanded_len,
+            expanded_len: expanded_len + analysis.instructions,
+            repeats,
+            allocations: analysis.allocations,
             public_registers,
             registers,
-            longest_path,
+            longest_path: longest_path as usize,
             effects,
         })
     }
