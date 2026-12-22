@@ -48,7 +48,7 @@ fn number(input: ParseStream) -> Result<u32> {
 }
 
 impl Header {
-    fn parse(input: ParseStream) -> Result<Self> {
+    fn parse(input: ParseStream, structured: bool) -> Result<Self> {
         input.parse::<Token![for]>()?;
         let index = name(input)?;
         input.parse::<Token![in]>()?;
@@ -57,20 +57,21 @@ impl Header {
             return Err(Error::new(start, "loop must start at zero"));
         }
         input.parse::<Token![..]>()?;
+        let max = if structured { MAX_ITERATIONS } else { 32 };
         let bound = |tokens: ParseStream| {
             let span = tokens.span();
-            let limit = number(tokens)?;
-            if !(1..=MAX_ITERATIONS).contains(&limit) {
-                return Err(Error::new(
-                    span,
-                    format!("expected loop bound in 1..={MAX_ITERATIONS}"),
-                ));
-            }
-            Ok(limit)
+            number(tokens)
+                .ok()
+                .filter(|n| (1..=max).contains(n))
+                .ok_or_else(|| Error::new(span, format!("expected loop bound in 1..={max}")))
         };
-        let (limit, count) = if input.peek(Ident) {
-            if name(input)? != "bounded" {
-                return Err(input.error("expected a literal or bounded(count, MAX)"));
+        let (limit, count) = if structured && input.peek(Ident) {
+            let id = name(input)?;
+            if id != "bounded" {
+                return Err(Error::new(
+                    id.span(),
+                    "expected a literal or bounded(count, MAX)",
+                ));
             }
             let args;
             parenthesized!(args in input);
@@ -116,23 +117,18 @@ fn structured_control(input: ParseStream) -> bool {
 impl Builder<'_> {
     pub(super) fn for_loop(&mut self, input: ParseStream, carry: Option<usize>) -> Result<()> {
         if self.iteration.is_some() {
-            return Err(input.error("nested loops require a structured outer loop"));
+            return Err(input.error("nested loops are not supported in unrolled loops"));
         }
         self.contains_loop = true;
         let span = input.span();
-        let header = Header::parse(input)?;
+        let slot = carry.filter(|_| self.loops.get() != LoopMode::Helper);
+        let header = Header::parse(input, slot.is_some())?;
         let body;
         braced!(body in input);
-        let short = header.limit <= 32 && header.count.is_none();
-        let Some(slot) = carry.filter(|_| self.loops.get() != LoopMode::Helper) else {
-            if !short {
-                return Err(Error::new(
-                    span,
-                    "expected loop bound in 1..=32 without a transaction carry",
-                ));
-            }
+        let Some(slot) = slot else {
             return self.unroll(&body, header.index, header.limit, carry);
         };
+        let short = header.limit <= 32 && header.count.is_none();
         let required = !short || structured_control(&body);
         if self.loops.get() == LoopMode::Compact || required {
             // A failed eligibility check must not leak helper IDs, operands
@@ -364,7 +360,7 @@ impl Body<'_, '_> {
                 return Err(input.error(format!("maximum structured loop depth is {MAX_DEPTH}")));
             }
             let span = input.span();
-            let header = Header::parse(input)?;
+            let header = Header::parse(input, true)?;
             let block;
             braced!(block in input);
             let body = Box::new(self.parse(&block, id.clone(), initial, &header)?);

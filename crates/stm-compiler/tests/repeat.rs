@@ -359,6 +359,40 @@ fn pre_expansion_loops_calls_effects_and_non_u32_helpers_cannot_be_certified() {
 }
 
 #[test]
+fn loop_diagnostics_report_the_limit_for_the_selected_syntax() {
+    for bound in ["0", "33", "32769", "4294967296", "bounded(n,4)"] {
+        let body = format!("for i in 0..{bound} {{}} 0");
+        let error = transaction("", "n:u32", &body).unwrap_err().to_string();
+        assert_eq!(error, "expected loop bound in 1..=32");
+    }
+    for bound in [
+        "0",
+        "32769",
+        "4294967296",
+        "bounded(n,0)",
+        "bounded(n,32769)",
+    ] {
+        let body = looped(bound, "x=x+1;");
+        let error = transaction("", "n:u32", &body).unwrap_err().to_string();
+        assert_eq!(error, "expected loop bound in 1..=32768");
+    }
+    let error = transaction("", "", "for i in 0..1 { for j in 0..1 {} } 0")
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with("nested loops are not supported"));
+}
+
+#[test]
+fn literal_dynamic_counts_still_check_the_bound_at_entry() {
+    for n in [0, 1, 32_768, 32_769, u32::MAX] {
+        let source = looped(&format!("bounded({n},32768)"), "x=x+1;");
+        let p = transaction("", "", &source).unwrap();
+        assert_eq!(p.repeats().bodies[0].count, Some(Constant(n)));
+        assert_eq!(p.longest_path(), 1 + 1 + 32_768 + 1);
+    }
+}
+
+#[test]
 fn invalid_bounds_operands_and_flow_are_diagnosed() {
     let invalid = |body: &str| {
         assert!(
@@ -399,6 +433,11 @@ fn invalid_bounds_operands_and_flow_are_diagnosed() {
         "x=mix(x,false);",
         "x=mix(x,uninitialized);",
         "x=read(a[true]);",
+        "x=read(a[i],n);",
+        "x=read(n);",
+        "x=read(a[i,n]);",
+        "x=x+a;",
+        "write(n,x); x=x+1;",
         "write(a[i],false); x=x+1;",
         "abort(i); x=x+1;",
         "retry(); x=x+1;",
@@ -412,6 +451,8 @@ fn invalid_bounds_operands_and_flow_are_diagnosed() {
         invalid(&looped("33", statements));
     }
     invalid("for i in 0..33 {write(a[i],0);} 0");
+    invalid("let mut x=0; for i in 1..33 {x=x+1;} x");
+    invalid(&looped("33", &format!("x={}x;", "!".repeat(65))));
     invalid("let mut x=true; for i in 0..33{x=!x;} 0");
     invalid("let mut x=0; for i in 0..33{x=x+i;} x=x+1; x");
 }

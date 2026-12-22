@@ -52,6 +52,17 @@ edge_cases! {
             }
             x
         }
+
+        pub transaction shift_until(out: Var<u32>, shift: u32, stop: u32) -> u32 {
+            let mut v = read(out);
+            for i in 0..4 {
+                if !(i < stop) { break; }
+                let word = !(v << shift);
+                write(out, word | i);
+                v = read(out);
+            }
+            v
+        }
     }
 }
 
@@ -326,6 +337,42 @@ fn failed_destination_stops_before_the_rhs_division_by_zero() {
         assert_eq!(t.cells, initial);
     }
     exercise::<0, 4, _, _>(d, initial, run, Err(Fault::OutOfBounds));
+}
+
+#[test]
+fn a_short_literal_loop_can_break_before_a_failing_shift() {
+    use edges::shift_until as tx;
+    let initial = [0x8000_0001u32];
+    for (shift, stop) in [(0, 4), (31, 1), (1, 2), (32, 0), (32, 1)] {
+        let d = Definition::compile(
+            EDGES,
+            "shift_until",
+            tx::PROGRAM_HASH,
+            tx::K,
+            vec![Slot(0), Scalar(shift), Scalar(stop)],
+        );
+        assert_eq!(d.program().repeats().bodies.len(), 1);
+        let expected = (0..stop).try_fold(initial[0], |v, i| {
+            v.checked_shl(shift)
+                .map(|x| !x | i)
+                .ok_or(Fault::Arithmetic)
+        });
+        let t = exercise::<1, 1, _, _>(
+            d,
+            initial,
+            |policy| {
+                let db = edges::Stm::<Mock>::with_layout(edges::Layout::fixed(initial)).unwrap();
+                let call = tx::bind(&db, db.values().at(0).unwrap(), shift, stop).unwrap();
+                (
+                    call.run(&mut edges::Context::<_, 1, 1>::new(), policy),
+                    db.into_values(),
+                )
+            },
+            expected,
+        );
+        assert_eq!(t.cells, [expected.unwrap_or(initial[0])]);
+        assert_eq!(t.attempts[0].writes.is_empty(), stop == 0 || shift == 32);
+    }
 }
 
 #[test]
