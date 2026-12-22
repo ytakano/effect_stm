@@ -2,6 +2,51 @@
 use super::*;
 use stm_spi::{Backend, RebaseError, SegmentGuard};
 
+#[cfg(feature = "pool-diagnostic")]
+#[test]
+fn manager_timestamps_distinguish_retirement_reclamation_and_immediate_release() {
+    use crate::{PoolTimestamps, take_pool_begin_failures, take_pool_timestamps};
+    let db = Db::<GlobalLock>::try_new([0; WORDS], 1, budget::<GlobalLock>()).unwrap();
+    let mut growth = manager::<GlobalLock>();
+    let prepared = reserve(&db, &mut growth).prepare(&mut growth).unwrap();
+    assert!(take_pool_timestamps().commit.is_some());
+    prepared.publish(&mut growth).result.unwrap();
+    let events = take_pool_timestamps();
+    assert!(events.commit.unwrap() <= events.switch.unwrap());
+    assert_eq!(events.release, None);
+    let pin = db.store.table.acquire(false).unwrap();
+    let mut trim =
+        Db::<GlobalLock>::trim_manager::<22, 7>(Policy::max_attempts(1).unwrap(), 2).unwrap();
+    assert!(matches!(
+        db.try_trim(&mut trim, Spare::None).result,
+        Ok(TrimOutcome::Retired { .. })
+    ));
+    let events = take_pool_timestamps();
+    assert!(events.commit.unwrap() <= events.switch.unwrap());
+    assert_eq!(events.release, None);
+    assert_eq!(db.try_reclaim(), Err(InProgress));
+    assert_eq!(take_pool_timestamps(), PoolTimestamps::default());
+    drop(pin);
+    db.try_reclaim().unwrap().unwrap();
+    let events = take_pool_timestamps();
+    assert!(events.release.is_some());
+    assert_eq!((events.commit, events.switch), (None, None));
+    let exclusive = db.store.table.acquire(true).unwrap();
+    let mut scratch = GlobalLock::scratch::<1, 0>();
+    take_pool_begin_failures();
+    assert_eq!(db.begin(&mut scratch).err(), Some(crate::BUSY));
+    assert_eq!(take_pool_begin_failures(), 1);
+    assert_eq!(take_pool_begin_failures(), 0);
+    drop(exclusive);
+    assert!(matches!(
+        db.try_trim(&mut trim, Spare::None).result,
+        Ok(TrimOutcome::Removed { .. })
+    ));
+    let events = take_pool_timestamps();
+    assert!(events.commit.unwrap() <= events.switch.unwrap());
+    assert!(events.switch.unwrap() <= events.release.unwrap());
+}
+
 fn handoff<B: SegmentedBackend>() {
     let db = Db::<B>::try_new([0; WORDS], 1, budget::<B>()).unwrap();
     let mut growth = manager::<B>();

@@ -107,6 +107,29 @@ class AuditTest(unittest.TestCase):
     def approve(self):
         g05.main(["approve", str(self.out), str(self.review), *self.flags])
 
+    def test_pool_requires_35_distinct_specializations_and_dedicated_builds(self):
+        for diagnostic in [False, True]:
+            out = Path(f"pool-{diagnostic}")
+            out.mkdir()
+            paths = sorted(g05.expected_paths(diagnostic, pool=True))
+            self.assertEqual(len(paths), 35)
+            self.assertEqual(sum("WorkerFreeList<7>" in x for x in paths), 7)
+            self.assertEqual(sum("::Measured<" in x for x in paths), 35 if diagnostic else 0)
+            rows = list(enumerate(paths, 1))
+            (out / "symbols.txt").write_text("".join(f"{a:x} 10 t {n}\n" for a, n in rows))
+            (out / "link.map").write_text("".join(f"{a:x} {a:x} 10 1 {n}\n" for a, n in rows))
+            (out / "disassembly.txt").write_text("".join(f"{a:x} <{n}>:\n" for a, n in rows))
+            g05.check_paths(out, diagnostic, pool=True)
+            with self.assertRaisesRegex(SystemExit, "coverage"):
+                g05.check_paths(out, not diagnostic, pool=True)
+            (out / "symbols.txt").write_text("".join(f"{a:x} 10 t {n}\n" for a, n in rows[1:]))
+            with self.assertRaisesRegex(SystemExit, "stale"):
+                g05.check_paths(out, diagnostic, pool=True)
+        with self.assertRaisesRegex(SystemExit, "32-bit"):
+            g05.cargo_features(True, True, pool=True)
+        with self.assertRaisesRegex(SystemExit, "missing pool"):
+            g05.check_pool(expansion(g05.TRANSACTIONS))
+
     def test_controlled_evidence_requires_both_mutexes_and_seven_backends(self):
         for diagnostic in (False, True):
             self.assertEqual(g05.cargo_features(diagnostic, False, True),

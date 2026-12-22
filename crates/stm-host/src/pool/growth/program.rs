@@ -154,6 +154,8 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: Se
             #[cfg(test)]
             run.probe.switch();
             table.current.store(next.0, SeqCst);
+            #[cfg(feature = "pool-diagnostic")]
+            crate::pool_diagnostic::switch();
             Ok(value)
         })();
         if outcome.is_err() {
@@ -185,6 +187,8 @@ impl Execution<'_> {
         match result {
             Ok(value) => {
                 tx.commit()?;
+                #[cfg(feature = "pool-diagnostic")]
+                crate::pool_diagnostic::commit();
                 Ok(value)
             }
             Err(error) => {

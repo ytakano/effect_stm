@@ -208,6 +208,8 @@ impl<
             #[cfg(test)]
             run.probe.switch();
             table.current.store(next.0, SeqCst);
+            #[cfg(feature = "pool-diagnostic")]
+            crate::pool_diagnostic::switch();
             drop(locked);
             let Some(retired) = Self::detach(slot) else {
                 return Ok(TrimOutcome::Retired {
@@ -258,6 +260,8 @@ impl<
     fn release_retired(&self, cells: Vec<B::Cell>) {
         // An unwinding destructor must leave further management disabled.
         drop(cells);
+        #[cfg(feature = "pool-diagnostic")]
+        crate::pool_diagnostic::release();
         self.retiring.store(false, SeqCst);
     }
 }

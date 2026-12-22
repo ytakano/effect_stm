@@ -1,0 +1,386 @@
+//! Freeze logical input, treatment order and binary identities before execution.
+use super::*;
+use crate::input::{SplitMix64, check_counter_bound};
+
+const CONFIG: &str = include_str!("../../../../bench/evaluation/pool.toml");
+pub(super) const BACKENDS: [&str; 7] = [
+    "global-try",
+    "tl2-bounded",
+    "norec-bounded",
+    "dctl-bounded",
+    "dcotl-bounded",
+    "2plsf-bounded",
+    "multiverse-bounded",
+];
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Stage {
+    Smoke,
+    Pilot,
+    Main,
+    Detail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Selection {
+    pub backend: String,
+    pub condition: Condition,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Plan {
+    schema: String,
+    source: String,
+    pub stage: Stage,
+    pub mode: Mode,
+    pub env: Environment,
+    pub binary: String,
+    pub build: String,
+    revision: String,
+    compiler: String,
+    g05: Option<Audit>,
+    programs: BTreeMap<Policy, Value>,
+    pub selection: Option<Vec<Selection>>,
+    pub groups: Vec<Group>,
+    pub storage_bytes: u64,
+    limit: u64,
+}
+
+pub(super) fn generate(c: &Condition, seed: u64) -> Inputs {
+    let mut id = 1000;
+    if c.kind != Kind::Steady {
+        return vec![(0..c.samples as u32).map(|i| Op::Push(id + i)).collect()];
+    }
+    c.requests
+        .iter()
+        .enumerate()
+        .map(|(worker, &n)| {
+            let mut rng = SplitMix64(seed ^ ((worker as u64) << 32));
+            let mut stream = Vec::with_capacity(n);
+            for i in 0..n / 2 {
+                let push = Op::Push(id);
+                id += 1;
+                stream.extend(if (worker == 0 && i == 0) || rng.below(2) == 0 {
+                    [push, Op::Pop]
+                } else {
+                    [Op::Pop, push]
+                });
+            }
+            stream
+        })
+        .collect()
+}
+
+fn cases(smoke: bool, workers: usize) -> Vec<Condition> {
+    let mut out = Vec::new();
+    let unit = if smoke { 4 } else { 1024 };
+    let mut skew = vec![unit; workers];
+    skew[0] = unit * (workers + 1);
+    let profiles = [vec![2 * unit * workers], vec![2 * unit; workers], skew];
+    for initial_free in [128, 4] {
+        for requests in &profiles {
+            out.push(Condition {
+                kind: Kind::Steady,
+                initial_free,
+                requests: requests.clone(),
+                readers: 0,
+                samples: 0,
+                attempts: 1,
+            });
+        }
+    }
+    for (kind, initial_free) in [(Kind::Grow, 0), (Kind::Trim, 64)] {
+        for readers in [0, workers - 1] {
+            out.push(Condition {
+                kind,
+                initial_free,
+                requests: vec![],
+                readers,
+                samples: if smoke { 2 } else { 64 },
+                attempts: 1,
+            });
+        }
+    }
+    out
+}
+
+fn order<T: Copy, const N: usize>(mut items: [T; N], index: usize) -> [T; N] {
+    items.rotate_left(index % 5);
+    if index >= 5 {
+        items.reverse();
+    }
+    items
+}
+
+fn groups(
+    stage: Stage,
+    mode: Mode,
+    workers: usize,
+    selection: Option<&[Selection]>,
+) -> Result<Vec<Group>> {
+    ensure!(
+        (stage == Stage::Detail) == selection.is_some(),
+        "only detail requires --selection"
+    );
+    let mut cases = cases(stage == Stage::Smoke, workers);
+    let mut selected = BTreeSet::new();
+    for s in selection.into_iter().flatten() {
+        let mut base = s.condition.clone();
+        base.attempts = 1;
+        ensure!(
+            BACKENDS.contains(&s.backend.as_str())
+                && cases.contains(&base)
+                && matches!(s.condition.attempts, 1 | 8)
+                && !s.reasons.is_empty()
+                && selected.insert((s.backend.as_str(), s.condition.clone())),
+            "invalid detail selection"
+        );
+    }
+    if mode == Mode::Throughput {
+        cases.retain(|c| c.kind == Kind::Steady);
+    }
+    let seeds = match stage {
+        Stage::Smoke => 101..=101,
+        Stage::Pilot => 101..=102,
+        Stage::Main => 1..=10,
+        Stage::Detail => 201..=210,
+    };
+    let mut groups = Vec::new();
+    for (index, seed) in seeds.enumerate() {
+        for case in &cases {
+            let mut c = case.clone();
+            if stage == Stage::Detail {
+                c.requests.iter_mut().for_each(|n| *n *= 8);
+                c.samples *= 8;
+            }
+            let input_hash = hash(&(
+                c.kind,
+                c.initial_free,
+                &c.requests,
+                c.readers,
+                generate(&c, seed),
+            ))?;
+            for backend in order(BACKENDS, index) {
+                for attempts in if index < 5 { [1, 8] } else { [8, 1] } {
+                    let mut base = case.clone();
+                    base.attempts = attempts;
+                    if stage == Stage::Detail && !selected.contains(&(backend, base)) {
+                        continue;
+                    }
+                    c.attempts = attempts;
+                    let count = 512
+                        + c.requests.iter().sum::<usize>() as u64
+                        + c.readers as u64 * 1_000_000;
+                    check_counter_bound(backend, 32, count, count * 8)?;
+                    groups.push(Group {
+                        condition: c.clone(),
+                        mode,
+                        seed,
+                        backend: backend.into(),
+                        policies: order(POLICIES, index),
+                        input_hash: input_hash.clone(),
+                    });
+                }
+            }
+        }
+    }
+    ensure!(!groups.is_empty(), "no selected conditions for this mode");
+    Ok(groups)
+}
+
+impl Group {
+    // Budget the compressed representation independently of the decoder cap.
+    // Pilot runs must confirm these allowances before using the same protocol.
+    pub(super) fn compressed_limit(&self) -> u64 {
+        let c = &self.condition;
+        let record = match self.mode {
+            Mode::Diagnostic => 128 + 64 * u64::from(c.attempts),
+            Mode::Latency => 64,
+            Mode::Throughput => 32,
+        };
+        65536 + c.requests.iter().sum::<usize>() as u64 * record + c.samples as u64 * 16384
+    }
+
+    // Uncompressed row ceiling, including inputs, terminal images and metadata.
+    pub(super) fn row_limit(&self) -> u64 {
+        let c = &self.condition;
+        let record = if self.mode == Mode::Diagnostic {
+            256 + 2048 * u64::from(c.attempts)
+        } else {
+            256
+        };
+        65536 + c.requests.iter().sum::<usize>() as u64 * record + c.samples as u64 * 131072
+    }
+}
+
+fn programs() -> BTreeMap<Policy, Value> {
+    POLICIES
+        .into_iter()
+        .map(|p| (p, engine::metadata(p)))
+        .collect()
+}
+
+impl Plan {
+    pub(super) fn new(
+        source: String,
+        stage: Stage,
+        mode: Mode,
+        env: Environment,
+        selection: Option<Vec<Selection>>,
+        limit: u64,
+    ) -> Result<Self> {
+        let binary = crate::metadata::binary_sha256()?;
+        let mut p = Self {
+            schema: "pool-v1".into(),
+            source,
+            stage,
+            mode,
+            env,
+            g05: Audit::current(&binary)?,
+            binary,
+            build: include_str!(concat!(env!("OUT_DIR"), "/build.txt")).into(),
+            revision: env!("POOL_SOURCE").into(),
+            compiler: env!("GENERATOR_REVISION").into(),
+            programs: programs(),
+            selection,
+            groups: vec![],
+            storage_bytes: 0,
+            limit,
+        };
+        p.resolve()?;
+        Ok(p)
+    }
+    pub(super) fn resolve(&mut self) -> Result<()> {
+        // v1 fixes all axes. Reject even plausible edits to avoid mixing protocols.
+        ensure!(
+            toml::from_str::<toml::Value>(&self.source)? == toml::from_str::<toml::Value>(CONFIG)?,
+            "expected pool protocol v1"
+        );
+        ensure!(
+            self.schema == "pool-v1"
+                && self.programs == programs()
+                && self.compiler == env!("GENERATOR_REVISION")
+                && self.revision == env!("POOL_SOURCE"),
+            "implementation mismatch"
+        );
+        self.env.check(self.stage != Stage::Smoke)?;
+        ensure!(
+            self.env.line_bytes == 64
+                && (self.env.cpus.len() == 7
+                    || (self.stage == Stage::Smoke && self.env.cpus.len() == 2)),
+            "wrong worker count or cache line"
+        );
+        if let Some(audit) = &self.g05 {
+            audit.check(&self.binary)?;
+        }
+        self.groups = groups(
+            self.stage,
+            self.mode,
+            self.env.cpus.len(),
+            self.selection.as_deref(),
+        )?;
+        self.storage_bytes = 64 * 1024 * 1024
+            + self
+                .groups
+                .iter()
+                .map(|g| 10 * (g.compressed_limit() + 8192))
+                .sum::<u64>();
+        ensure!(
+            self.storage_bytes <= self.limit,
+            "estimated {} bytes exceed limit {}",
+            self.storage_bytes,
+            self.limit
+        );
+        Ok(())
+    }
+    pub(super) fn preflight(&self) -> Result<()> {
+        self.mode.check_build()?;
+        ensure!(
+            self.binary == crate::metadata::binary_sha256()?
+                && self.build == include_str!(concat!(env!("OUT_DIR"), "/build.txt")),
+            "wrong measurement binary"
+        );
+        ensure!(
+            Audit::current(&self.binary)? == self.g05,
+            "G05 approval changed"
+        );
+        if self.stage != Stage::Smoke {
+            self.g05
+                .as_ref()
+                .context("G05 approval required")?
+                .verify_pool()?;
+            ensure!(
+                fs::read_to_string("/sys/devices/system/cpu/smt/active")?.trim() == "0",
+                "dedicated boot required"
+            );
+        }
+        self.env.clone().refresh()?;
+        self.env.pin_control()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_matrix_and_order() -> Result<()> {
+        let mut counts = [0; 2];
+        for mode in [Mode::Throughput, Mode::Latency, Mode::Diagnostic] {
+            let plan = groups(Stage::Main, mode, 7, None)?;
+            let mut unique = BTreeSet::new();
+            for g in &plan {
+                counts[usize::from(g.condition.kind != Kind::Steady)] += 5;
+                ensure!(
+                    unique.insert((&g.backend, &g.condition, g.seed)),
+                    "duplicate group"
+                );
+                assert_eq!(g.policies.into_iter().collect::<BTreeSet<_>>().len(), 5);
+            }
+            assert_eq!(plan[0].policies, POLICIES);
+            assert_eq!(plan[plan.len() / 2].policies, order(POLICIES, 5));
+            assert_eq!(plan[plan.len() / 2].condition.attempts, 8);
+            assert_eq!(plan[plan.len() / 2].backend, BACKENDS[6]);
+        }
+        assert_eq!(counts, [12600, 5600]);
+        Ok(())
+    }
+
+    #[test]
+    fn streams_and_detail_replay() -> Result<()> {
+        let mut selection = vec![];
+        for c in cases(false, 7) {
+            let inputs = generate(&c, 1);
+            if c.kind == Kind::Steady {
+                let mut ids = BTreeSet::new();
+                assert_eq!(inputs[0][0], Op::Push(1000));
+                for pair in inputs.iter().flat_map(|stream| stream.as_chunks::<2>().0) {
+                    match *pair {
+                        [Op::Push(id), Op::Pop] | [Op::Pop, Op::Push(id)] => {
+                            assert!(ids.insert(id))
+                        }
+                        _ => panic!("unbalanced stream"),
+                    }
+                }
+                assert_eq!(ids.len(), 7168);
+            }
+            selection.push(Selection {
+                backend: BACKENDS[0].into(),
+                condition: c,
+                reasons: vec!["p95".into()],
+            });
+        }
+        let detail = groups(Stage::Detail, Mode::Latency, 7, Some(&selection))?;
+        assert_eq!(detail.len(), 100);
+        assert_eq!(detail[0].condition.requests, [14336 * 8]);
+        assert_eq!(detail.last().unwrap().condition.samples, 512);
+        assert_eq!(detail.last().unwrap().seed, 210);
+        selection.push(selection[0].clone());
+        assert!(groups(Stage::Detail, Mode::Latency, 7, Some(&selection)).is_err());
+        assert!(groups(Stage::Main, Mode::Latency, 7, Some(&selection)).is_err());
+        Ok(())
+    }
+}

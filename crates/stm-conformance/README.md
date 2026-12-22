@@ -1193,6 +1193,33 @@ STM_REPLAY="$(grep '^samples-failure-worker-invalid ' target/stm-opacity/samples
     replay_tl2 -- --ignored --nocapture
 ```
 
+## I20 の7本のスタック
+
+[評価用 DSL](../stm-workloads/src/pool_eval.rs) と同じソースを試験用に生成し、
+7バックエンド × 空き管理5方式を32ビット版で検査する。固定部は
+`WorkerFreeList<7>` が20語、他方式が14語。通常取引の共通上限は K=87、R=34、W=15。
+
+```sh
+cargo +stable test --locked -p stm-conformance --test pool_eval
+cargo +stable test --locked -p stm-conformance --test differential pool_eval -- --nocapture
+cargo +stable test --release --locked -p stm-conformance --test differential pool_eval -- --nocapture
+cargo +stable test --locked -p stm-conformance --features model --test opacity pool_eval -- --skip exhaustive_ --nocapture
+```
+
+- [逐次試験](tests/pool_eval.rs) は各構成で seed 0〜99、初期化を含む各1,000要求を
+  [独立モデル](tests/pool_eval/model.rs)と照合する。初期空き128件と4件を交互に使い、
+  各要求の応答と初期化後・終端の全セルを比較する。別途、短いログと命令予算の失敗、
+  3区画の枯渇、予約、公開、再投入、回収、再追加の各段階で共有値と世代を検査する。
+  Global Lock と 2PLSF は即時解放、他の5方式は旧表を保持した退役と最終解放を検査する。
+- [差分試験](tests/differential/segmented/pool_eval.rs) は5方式で `init`、各先頭の
+  push・pop、`peek` を参照実行と照合する。各予算0〜K+1、各操作の競合注入と再試行、
+  最後の1件の確保と枯渇、空の取出しを含む。静的上限と観測最大値を表示する。
+- [有限履歴](tests/opacity/segmented/pool_eval.rs) は1区画、2人、各1試行で、
+  最後の空きの競合、同一先頭の取出し、読取中の取出し、空からの追加と取出し、
+  コミット直前に中止する追加と読取の5組を検査する。逐次順と先頭または空き数の
+  読取直後に1回交代する順の計350履歴について、中止を含む各接頭辞と終端を照合する。
+  `--nocapture` で各選択列を確認できる。全交代位置の網羅探索と実機計測は含まない。
+
 ## 区画版の空き管理5方式
 
 [実ストアの比較](tests/segmented_matrix.rs) は7バックエンドそれぞれで

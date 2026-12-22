@@ -103,3 +103,8 @@ pub use batch_transactions::batch;
 mod long_transactions;
 /// Checked iteration, shared accesses and nested loops.
 pub use long_transactions::long;
+
+#[path = "pool_eval.rs"]
+mod pool_eval_transactions;
+/// Seven private stack heads sharing one segmented allocator.
+pub use pool_eval_transactions::pool_eval;

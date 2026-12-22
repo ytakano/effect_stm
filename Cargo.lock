@@ -331,6 +331,7 @@ dependencies = [
  "sha2",
  "stm",
  "stm-backends",
+ "stm-host",
  "stm-workloads",
  "toml",
  "zstd",

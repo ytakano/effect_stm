@@ -14,6 +14,8 @@ mod journal;
 mod measure;
 mod metadata;
 mod placement;
+#[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+mod pool;
 mod recovery;
 mod schedule;
 mod stats;
@@ -417,6 +419,10 @@ fn main() -> Result<()> {
     match args.as_slice() {
         #[cfg(all(feature = "explicit-layout", target_os = "linux"))]
         [cmd, options @ ..] if cmd == "controlled" => controlled::command(options),
+        #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+        [cmd, options @ ..] if cmd == "pool" => pool::command(options),
+        #[cfg(not(all(feature = "pool-evaluation", target_os = "linux")))]
+        [cmd, ..] if cmd == "pool" => bail!("pool requires Linux and --features pool-evaluation"),
         #[cfg(not(all(feature = "explicit-layout", target_os = "linux")))]
         [cmd, ..] if cmd == "controlled" => {
             bail!("controlled requires Linux and --features explicit-layout")
