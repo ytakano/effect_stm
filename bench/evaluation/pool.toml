@@ -1,0 +1,71 @@
+# Design input for Issue #20. Unsupported by stm-bench --config.
+design_version = 1
+experiment = "pool"
+backends = [
+  "global-try", "tl2-bounded", "norec-bounded", "dctl-bounded",
+  "dcotl-bounded", "2plsf-bounded", "multiverse-bounded",
+]
+pool_policies = ["free-list", "indexed", "bitmap", "worker-free-list", "hierarchical-bitmap"]
+worker_lists = 7
+host = "HX90"
+execution = "aot"
+version_bits = 32
+ordering = "seq_cst"
+backoff = "none"
+max_attempts = [1, 8]
+max_segments = 4
+nodes_per_segment = 64
+node_fields = [
+  "id: u32", "head0: Ref<Node>", "head1: Ref<Node>", "head2: Ref<Node>",
+  "head3: Ref<Node>", "head4: Ref<Node>", "head5: Ref<Node>", "head6: Ref<Node>",
+]
+permanent_root_nodes = 1
+stack_link = "head0"
+pilot_seeds = [101, 102]
+seeds = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+comparison_unit = "five-policies-per-backend"
+policy_order = "cyclic-and-reversed"
+representative_rows = 18200
+
+[steady]
+modes = ["throughput", "latency", "diagnostic"]
+published_segments = 4
+operations = ["push", "pop"]
+requests_per_row = 14336
+prefill_worker = 0
+prefill_stack_order = "round-robin-active-workers"
+minimum_in_band_fraction = 0.80
+rows = 12600
+occupancy = [
+  { initial_free = 128, free_range = [64, 192] },
+  { initial_free = 4, free_range = [0, 12] },
+]
+profiles = [
+  { name = "single", requests = [14336] },
+  { name = "uniform", requests = [2048, 2048, 2048, 2048, 2048, 2048, 2048] },
+  { name = "skewed", requests = [8192, 1024, 1024, 1024, 1024, 1024, 1024] },
+]
+
+[management]
+modes = ["latency", "diagnostic"]
+prefill_segments = 3
+operations = [
+  { name = "grow", initial_segments = 3, initial_live = 192 },
+  { name = "trim", initial_segments = 4, initial_live = 192 },
+]
+managers = 1
+background_operation = "peek"
+background_workers = [0, 6]
+max_requests_per_reader = 1000000
+samples_per_row = 64
+max_additions = 1
+max_resubmissions = 1
+max_reclaim_polls = 1024
+rows = 5600
+
+[detail]
+seeds = [201, 202, 203, 204, 205, 206, 207, 208, 209, 210]
+baseline = "free-list"
+minimum_relative_change = 0.10
+minimum_success_rate_difference = 0.05
+sample_multiplier = 8

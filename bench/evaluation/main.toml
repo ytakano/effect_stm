@@ -1,0 +1,56 @@
+# Design input for issue #19. The current stm-bench --config accepts only the older suites.
+design_version = 1
+experiment = "controlled"
+workload = "batch"
+backends = ["global-try", "tl2-bounded", "norec-bounded", "dctl-bounded", "dcotl-bounded", "2plsf-bounded", "multiverse-bounded"]
+mutex = ["mutex-single", "mutex-sharded"]
+workers = [1, 2, 4, 7]
+modes = ["throughput", "latency", "diagnostic"]
+diagnostic_workers = [1, 7]
+requests_per_worker = 100000
+pilot_seeds = [101, 102, 103, 104]
+seeds = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+order = "williams-16"
+
+[stm]
+max_attempts = [1, 8]
+version_bits = 32
+ordering = "seq_cst"
+backoff = "none"
+cells = 1024
+read_cap = 16
+write_cap = 16
+budget_mode = "static"
+instruction_budget = 256
+
+# Start with disjoint data, then add only the specified multi-worker cases.
+[base]
+unique_cells = 16
+iterations = 0
+writes = [0, 1, 16]
+overlap = "disjoint"
+
+[overlap]
+workers = [2, 4, 7]
+shared_request_percent = [50, 100]
+rw_writes = [1]
+ww_writes = [1, 16]
+
+# Take the union of the two sweeps with the base and overlap cases.
+[length]
+writes = 1
+iterations_at_16_cells = [0, 3, 8]
+cells_at_0_iterations = [4, 8, 16]
+anchors = [
+  { workers = 1, overlap = "disjoint", shared_request_percent = 0 },
+  { workers = 7, overlap = "disjoint", shared_request_percent = 0 },
+  { workers = 7, overlap = "ww", shared_request_percent = 100 },
+]
+optional_anchors_max = 1
+
+# Candidate sweep after bounded loops can run without full unrolling.
+[long_compute]
+enabled = false
+unique_cells = 16
+writes = 1
+iterations = [0, 512, 4096]
