@@ -167,6 +167,55 @@ pub(super) fn run(group: &Group, policy: Policy, inputs: &Inputs, cpus: &[usize]
     })
 }
 
+pub(super) fn initial_hash(state: &Value) -> Result<String> {
+    let mut initial: Vec<u32> = Vec::deserialize(&state["initial"])?;
+    // Charged bytes vary with the backend's cell size.
+    initial
+        .get_mut(header::USED_BYTES..header::USED_BYTES + 2)
+        .context("incomplete image")?
+        .fill(0);
+    crate::hash(&initial)
+}
+
+// Rebuild each distinct initial image once, outside the timed path. Use
+// the global lock so offline checks never allocate a DCTL/DCOTL writer ID.
+pub(super) fn check_initial(c: &Condition, policy: Policy, actual: &str) -> Result<()> {
+    use std::{cell::RefCell, collections::BTreeMap};
+    type Key = (Kind, usize, usize, Policy);
+    thread_local! {
+        static IMAGES: RefCell<BTreeMap<Key, String>> = const { RefCell::new(BTreeMap::new()) };
+    }
+    let key = (c.kind, c.initial_free, c.requests.len(), policy);
+    IMAGES.with_borrow_mut(|images| {
+        macro_rules! reference {
+            ($m:ty,$n:literal) => {{
+                let db = setup::<stm_backends::GlobalLock, $m, $n>(c)?;
+                if c.kind == Kind::Trim {
+                    // The rejected push only establishes the shortage.
+                    management::prepare_trim(&db, Op::Push(1000), c.attempts)?;
+                }
+                initial_hash(&image::snapshot(&db, policy)?)?
+            }};
+        }
+        let expected = match images.entry(key) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => e.insert(select!(policy, reference)),
+        };
+        ensure!(expected == actual, "inconsistent initial image");
+        Ok(())
+    })
+}
+
+pub(super) fn expected_resources(group: &Group, policy: Policy) -> Result<Value> {
+    let job = Job {
+        group,
+        policy,
+        inputs: &Vec::new(),
+        cpus: &[],
+    };
+    Ok(dispatch(job, false)?.resources)
+}
+
 pub(super) fn verify(group: &Group, policy: Policy, inputs: &Inputs, row: &Row) -> Result<()> {
     let job = Job {
         group,
@@ -174,8 +223,10 @@ pub(super) fn verify(group: &Group, policy: Policy, inputs: &Inputs, row: &Row) 
         inputs,
         cpus: &[],
     };
-    let expected = dispatch(job, false)?;
-    ensure!(row.resources == expected.resources, "resources mismatch");
+    ensure!(
+        row.resources == expected_resources(group, policy)?,
+        "resources mismatch"
+    );
     let initial_k = if group.condition.kind == Kind::Grow {
         3
     } else {

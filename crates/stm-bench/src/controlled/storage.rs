@@ -1,8 +1,15 @@
 //! A group is complete only after all sixteen row files and their inventory
 //! are durable. Recovery never opens the original files for writing.
 use super::*;
+use crate::details::{self, Archive};
 use serde::de::DeserializeOwned;
-use std::io::Read;
+use std::io::{self, Read};
+
+mod histogram;
+#[cfg(test)]
+pub(super) mod tests;
+
+const INVENTORY: u64 = 8192;
 
 pub(super) type Entry = (Group, Result<Vec<summary::Sample>, String>);
 const HEADER: u64 = 16 * 1024 * 1024;
@@ -172,8 +179,95 @@ struct Saved {
     group: usize,
     index: usize,
     job: Job,
-    row: Row,
+    row: Row<histogram::Deltas>,
 }
+
+// Hash either representation without allocating an expanded JSON buffer.
+fn row_hash(value: &impl Serialize) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    struct Sink(Sha256);
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = Sink(Sha256::new());
+    let mut buffer = io::BufWriter::new(&mut sink);
+    serde_json::to_writer(&mut buffer, value)?;
+    buffer.into_inner().map_err(|e| e.into_error())?;
+    Ok(crate::hex(sink.0.finalize()))
+}
+
+// Preserve even an oversized frame for investigation. The plan reserves
+// space for one such failure, and the group gets no completion marker.
+pub(super) fn archive(path: &Path, data: &impl Serialize, limit: u64) -> Result<Archive> {
+    let file = File::create_new(path)?;
+    let meta = details::write(&file, data)?;
+    file.sync_all()?;
+    File::open(path.parent().context("missing archive parent")?)?.sync_all()?;
+    ensure!(
+        meta.compression.compressed_bytes <= limit,
+        "{} exceeds compressed budget ({} > {limit})",
+        path.display(),
+        meta.compression.compressed_bytes
+    );
+    Ok(meta)
+}
+
+fn load_row(
+    path: &Path,
+    meta: &Archive,
+    id: &str,
+    n: usize,
+    g: &Group,
+    index: usize,
+    copy: Option<&Path>,
+) -> Result<Row> {
+    let info = path.symlink_metadata()?;
+    ensure!(
+        info.is_file()
+            && info.len() == meta.compression.compressed_bytes
+            && info.len() <= g.compressed_limit(),
+        "invalid compressed row"
+    );
+    // Verify the actual bytes in the new tree before marking a copy complete.
+    let source = if let Some(target) = copy {
+        let mut dst = File::create_new(target)?;
+        let mut src = File::open(path)?.take(info.len());
+        ensure!(io::copy(&mut src, &mut dst)? == info.len(), "short copy");
+        dst.sync_all()?;
+        target
+    } else {
+        path
+    };
+    let (saved, digest): (Saved, _) = details::load(source, &meta.compression, g.row_limit())?;
+    let job = &g.jobs[index];
+    ensure!(
+        saved.job.writer_id_bits == job.writer_id_bits,
+        crate::writer::Mismatch
+    );
+    ensure!(
+        saved.plan == id && saved.group == n && saved.index == index && &saved.job == job,
+        "wrong measurement ID"
+    );
+    // Canonical JSON also rejects duplicate reason keys hidden by map decoding.
+    ensure!(
+        digest == meta.sha256 && row_hash(&saved)? == digest,
+        "row checksum mismatch"
+    );
+    ensure!(
+        saved.row.workers.len() == g.condition.workers,
+        "wrong worker count"
+    );
+    let row = saved.row.map_bins(|bins| histogram::decode(bins, g.q))?;
+    check(&row, g.condition, g.mode, g.q, job)?;
+    Ok(row)
+}
+
 fn read_group(
     dir: &Path,
     id: &str,
@@ -182,43 +276,31 @@ fn read_group(
     copy: Option<&Path>,
 ) -> Result<Vec<summary::Sample>> {
     ensure!(dir.symlink_metadata()?.is_dir(), "missing group");
-    let hashes: Vec<String> = read(&dir.join("complete.json"), 4096)?;
+    let inventory: [Archive; 16] = read(&dir.join("complete.json"), INVENTORY)?;
     ensure!(
-        hashes.len() == 16 && fs::read_dir(dir)?.count() == 17,
+        g.jobs.len() == 16 && fs::read_dir(dir)?.count() == 17,
         "incomplete or duplicate results"
     );
     let mut samples = vec![];
-    for (i, (job, sha)) in g.jobs.iter().zip(&hashes).enumerate() {
-        let name = format!("{i:02}.json");
-        let max = 65536 + 48 * (g.q * g.condition.workers) as u64;
-        let saved: Saved = read(&dir.join(&name), max)?;
-        ensure!(
-            saved.job.writer_id_bits == job.writer_id_bits,
-            crate::writer::Mismatch
-        );
-        ensure!(
-            saved.plan == id && saved.group == n && saved.index == i && &saved.job == job,
-            "wrong measurement ID"
-        );
-        let bytes = serde_json::to_vec(&saved)?;
-        ensure!(
-            crate::digest(&bytes) == *sha
-                && fs::metadata(dir.join(&name))?.len() == bytes.len() as u64,
-            "row checksum mismatch"
-        );
-        check(&saved.row, g.condition, g.mode, g.q, job)?;
-        samples.push(summary::reduce(&saved.row)?);
-        if let Some(out) = copy {
-            save(&out.join(name), &bytes)?;
-        }
+    for (i, meta) in inventory.iter().enumerate() {
+        let name = format!("{i:02}.json.zst");
+        let target = copy.map(|out| out.join(&name));
+        let row = load_row(&dir.join(&name), meta, id, n, g, i, target.as_deref()).context(name)?;
+        samples.push(summary::reduce(&row)?);
     }
     if let Some(out) = copy {
-        finish(out, &hashes)?;
+        finish(out, &inventory)?;
     }
     Ok(samples)
 }
-fn finish(dir: &Path, hashes: &[String]) -> Result<()> {
-    save(&dir.join("complete.json"), &serde_json::to_vec(hashes)?)?;
+
+fn finish(dir: &Path, inventory: &[Archive]) -> Result<()> {
+    let data = serde_json::to_vec(inventory)?;
+    ensure!(
+        inventory.len() == 16 && data.len() as u64 <= INVENTORY,
+        "invalid inventory"
+    );
+    save(&dir.join("complete.json"), &data)?;
     File::open(dir)?.sync_all()?;
     Ok(())
 }
@@ -269,25 +351,49 @@ pub(super) fn inspect(dir: &Path, p: &Plan) -> Result<Vec<Entry>> {
         .collect())
 }
 
+fn parent(out: &Path) -> &Path {
+    out.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+pub(super) fn separate(input: &Path, out: &Path) -> Result<()> {
+    ensure!(
+        !parent(out)
+            .canonicalize()?
+            .starts_with(input.canonicalize()?),
+        "output would modify the input archive"
+    );
+    Ok(())
+}
+
+fn check_space(budget: &File, required: u64) -> Result<()> {
+    let stat = rustix::fs::fstatvfs(budget)?;
+    ensure!(
+        stat.f_bavail.saturating_mul(stat.f_frsize) >= required,
+        "insufficient disk space"
+    );
+    Ok(())
+}
+
 pub(super) fn execute(mut p: Plan, prior: Option<&Path>, out: &Path) -> Result<()> {
     if let Some(prev) = prior {
+        separate(prev, out)?;
         check_tree(prev, &p)?;
     }
     p.preflight()?;
-    let parent = out
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let budget = File::open(parent)?;
+    let budget = File::open(parent(out))?;
     budget
         .try_lock()
         .context("another measurement is using this directory")?;
-    let stat = rustix::fs::fstatvfs(&budget)?;
-    ensure!(
-        stat.f_bavail.saturating_mul(stat.f_frsize) >= p.storage_bytes,
-        "insufficient disk space"
-    );
+    let required = if prior.is_some() {
+        p.storage_bytes / 2
+    } else {
+        p.storage_bytes
+    };
+    check_space(&budget, required)?;
     publish(out, &p)?;
+    budget.sync_all()?;
     let id = hash(&p)?;
     let mut retry = BTreeMap::new();
     if let Some(prev) = prior {
@@ -306,12 +412,16 @@ pub(super) fn execute(mut p: Plan, prior: Option<&Path>, out: &Path) -> Result<(
         prior: prior.map(Path::to_owned),
         remeasure: retry,
     };
-    save(&out.join("run.json"), &serde_json::to_vec(&log)?)?;
+    let log_bytes = serde_json::to_vec(&log)?;
+    ensure!(log_bytes.len() as u64 <= HEADER, "recovery log too large");
+    save(&out.join("run.json"), &log_bytes)?;
     File::open(out)?.sync_all()?;
     for (i, g) in p.groups.iter().enumerate() {
         let name = format!("group-{i:04}");
         let dir = out.join(&name);
+        check_space(&budget, g.group_limit())?;
         fs::create_dir(&dir)?;
+        File::open(out)?.sync_all()?;
         if let Some(prev) = prior
             && !log.remeasure.contains_key(&i)
         {
@@ -323,29 +433,30 @@ pub(super) fn execute(mut p: Plan, prior: Option<&Path>, out: &Path) -> Result<(
             schedule::input_hash(g.condition, &inputs)? == g.input_hash,
             "input changed"
         );
-        let mut hashes = vec![];
+        let mut inventory = Vec::with_capacity(16);
         for (index, job) in g.jobs.iter().enumerate() {
-            let anomaly = dir.join(format!("{index:02}.anomaly.json"));
-            let row = measure::run(g.condition, job, g.mode, &p.env, &inputs, &anomaly)
+            let anomaly = dir.join(format!("{index:02}.anomaly.json.zst"));
+            let row = measure::run(g, job, &p.env, &inputs, &anomaly)
                 .with_context(|| format!("{name} row {index} {job:?} {:?}", g.condition))?;
+            let original = row_hash(&row)?;
             let saved = Saved {
                 plan: id.clone(),
                 group: i,
                 index,
                 job: job.clone(),
-                row,
+                row: row.map_bins(histogram::encode)?,
             };
-            let bytes = serde_json::to_vec(&saved)?;
+            let path = dir.join(format!("{index:02}.json.zst"));
+            let meta = archive(&path, &saved, g.compressed_limit())?;
+            drop(saved);
+            let replayed = load_row(&path, &meta, &id, i, g, index, None)?;
             ensure!(
-                bytes.len() <= 65536 + 48 * g.q * g.condition.workers,
-                "row exceeds budget"
+                row_hash(&replayed)? == original,
+                "stored measurement changed"
             );
-            save(&dir.join(format!("{index:02}.json")), &bytes)?;
-            File::open(&dir)?.sync_all()?;
-            hashes.push(crate::digest(bytes));
+            inventory.push(meta);
         }
-        finish(&dir, &hashes)?;
-        File::open(out)?.sync_all()?;
+        finish(&dir, &inventory)?;
     }
     println!(
         "completed {} groups ({} rows), {} groups remeasured",

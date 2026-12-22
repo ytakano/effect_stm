@@ -1,6 +1,7 @@
 //! Protocol v1. Changing an experimental axis requires a new protocol, not
 //! silently accepting a different comparison matrix in an existing plan.
 use super::*;
+use crate::archive_budget::{Estimate, FILE_OVERHEAD, frame_space};
 use crate::input::{SplitMix64, check_counter_bound};
 use crate::metadata::audit::Audit;
 use sha2::{Digest, Sha256};
@@ -51,6 +52,7 @@ pub(super) struct Plan {
     overlaps: Vec<OverlapReport>,
     pub max_memory: u64,
     pub storage_bytes: u64,
+    latency_row_bytes: u64,
     pub limit: u64,
 }
 
@@ -384,6 +386,221 @@ fn settings(source: &str, stage: Stage) -> Result<(usize, Vec<u64>)> {
     Ok((100000, if stage == Stage::Main { main } else { pilot }))
 }
 
+pub(super) const DEFAULT_LATENCY_BYTES: u64 = 128 << 10;
+
+impl Group {
+    fn requests(&self) -> u64 {
+        (self.q * self.condition.workers) as u64
+    }
+
+    pub(super) fn compressed_limit(&self) -> u64 {
+        if self.mode == Mode::Latency {
+            self.latency_row_bytes
+        } else {
+            16 << 10
+        }
+    }
+
+    // Even if every sample has a distinct timestamp, it must be decodable.
+    pub(super) fn row_limit(&self) -> u64 {
+        65536
+            + if self.mode == Mode::Latency {
+                self.requests() * 48
+            } else {
+                0
+            }
+    }
+
+    pub(super) fn anomaly_limit(&self) -> u64 {
+        // Each input contains 16 indices <= 1023 and two u16-range values.
+        // Allow for a full response, including the diagnostic counters.
+        let per = if self.mode == Mode::Diagnostic {
+            1024
+        } else {
+            512
+        };
+        frame_space(65536 + self.requests() * per)
+    }
+
+    pub(super) fn group_limit(&self) -> u64 {
+        16 * self.compressed_limit() + 19 * FILE_OVERHEAD + self.anomaly_limit()
+    }
+}
+
+struct Matrix {
+    groups: Vec<Group>,
+    overlaps: Vec<OverlapReport>,
+    budget: Estimate,
+    peak: u64,
+}
+
+// Resolve the exact job matrix without inspecting this host or hashing the
+// generated requests. Only real plans go on to generate the input digests.
+fn matrix(
+    source: &str,
+    stage: Stage,
+    mode: Mode,
+    calibration: Option<&Calibration>,
+    latency_row_bytes: u64,
+) -> Result<Matrix> {
+    ensure!(
+        (1..=1 << 32).contains(&latency_row_bytes)
+            && (mode == Mode::Latency || latency_row_bytes == DEFAULT_LATENCY_BYTES),
+        "invalid latency row budget"
+    );
+    let (initial, seeds) = settings(source, stage)?;
+    let calibrated = matches!(stage, Stage::Length | Stage::Main);
+    ensure!(
+        calibration.is_some() == calibrated,
+        "length and main stages require calibration"
+    );
+    let mut counts = BTreeMap::new();
+    let anchor = calibration.and_then(|a| a.anchor);
+    let cases = conditions(stage, mode, anchor)?;
+    if let Some(cal) = calibration {
+        ensure!(
+            cal.writer_id_bits == 32,
+            "wrong calibration writer ID width"
+        );
+        let allowed = conditions(Stage::Main, Mode::Throughput, anchor)?;
+        for &(c, q) in &cal.counts {
+            ensure!(
+                allowed.contains(&c) && counts.insert(c, q).is_none(),
+                "invalid or duplicate calibration"
+            );
+            check_q(c, q)?;
+        }
+        let required = if stage == Stage::Length {
+            Stage::Pilot
+        } else {
+            Stage::Main
+        };
+        ensure!(
+            conditions(required, Mode::Throughput, anchor)?
+                .iter()
+                .all(|c| counts.contains_key(c)),
+            "incomplete calibration"
+        );
+    }
+    let mut q_for = BTreeMap::new();
+    let mut overlaps = Vec::new();
+    let mut bytes = 0u64;
+    let mut peak = 0u64;
+    let mut anomaly = 0u64;
+    let mut ids = crate::writer::Budget::default();
+    let jobs_per_seed = jobs(1);
+
+    for &c in &cases {
+        let q = if stage == Stage::Main {
+            counts[&c]
+        } else {
+            initial
+        };
+        check_q(c, q)?;
+        q_for.insert(c, q);
+        overlaps.push(overlap(c, q)?);
+
+        let requests = (c.workers * q) as u64;
+        let per = measure::record_bytes(mode) as u64;
+        // Include the input, results, temporary exact histogram, worker
+        // stacks and a process allowance. Check actual mappings at run time.
+        peak = peak.max(
+            (64 + 8 * c.workers as u64) * 1024 * 1024
+                + requests * (per + size_of::<Request>() as u64 + 192),
+        );
+        let row = 65536
+            + if mode == Mode::Latency {
+                requests * 48
+            } else {
+                0
+            };
+        bytes += row * 16 * seeds.len() as u64;
+        anomaly = anomaly.max(requests * (1024 + per * 8));
+        // One fresh scratch per worker in both the warmup and timed
+        // phases of each job, including diagnostics and resumed groups.
+        for job in &jobs_per_seed {
+            if let Some(bits) = job.writer_id_bits {
+                ids.add(bits, &[c.workers as u64, 2, seeds.len() as u64])?;
+            }
+        }
+    }
+
+    let mut budget = Estimate::new();
+    let mut groups = vec![];
+    for seed in seeds {
+        let mut order = cases.clone();
+        shuffle(&mut order, SplitMix64(seed ^ 0x4000_0000_0000_0000));
+        for condition in order {
+            let group = Group {
+                condition,
+                mode,
+                seed,
+                q: q_for[&condition],
+                jobs: jobs(seed),
+                latency_row_bytes,
+                input_hash: String::new(),
+            };
+            // An oversized normal row or a measurement anomaly stops the run.
+            // The anomaly allowance is larger than one expanded normal row.
+            budget.group(
+                16,
+                group.compressed_limit(),
+                0,
+                group.anomaly_limit() + FILE_OVERHEAD,
+                group.row_limit(),
+            )?;
+            groups.push(group);
+        }
+    }
+    Ok(Matrix {
+        groups,
+        overlaps,
+        budget: budget.finish(bytes * 2 + anomaly + 16 * 1024 * 1024)?,
+        peak,
+    })
+}
+
+pub(super) fn estimate(
+    source: &str,
+    stage: Stage,
+    mode: Mode,
+    calibration: Option<Calibration>,
+    latency_row_bytes: u64,
+) -> Result<()> {
+    // Before calibration use the widest possible matrix at the pilot count.
+    // This example is never accepted as a calibration file by plan.
+    let example = calibration.is_none() && matches!(stage, Stage::Length | Stage::Main);
+    let calibration = if example {
+        let anchor = Some(Condition {
+            workers: 7,
+            u: 16,
+            w: 1,
+            iterations: 0,
+            overlap: Overlap::Rw,
+            percent: 50,
+        });
+        let q = settings(source, stage)?.0;
+        Some(Calibration {
+            counts: conditions(Stage::Main, Mode::Throughput, anchor)?
+                .into_iter()
+                .map(|c| (c, q))
+                .collect(),
+            anchor,
+            writer_id_bits: 32,
+        })
+    } else {
+        calibration
+    };
+    let Matrix { budget, peak, .. } =
+        matrix(source, stage, mode, calibration.as_ref(), latency_row_bytes)?;
+    println!(
+        "{}",
+        serde_json::json!({"stage":stage,"mode":mode,"uncalibrated_example":example,
+        "latency_row_bytes":latency_row_bytes,"max_memory":peak,"budget":budget})
+    );
+    Ok(())
+}
+
 impl Plan {
     pub fn anchor(&self) -> Option<Option<Condition>> {
         self.calibration.as_ref().map(|c| c.anchor)
@@ -395,13 +612,14 @@ impl Plan {
         calibration: Option<Calibration>,
         placement: Option<Placement>,
         limit: u64,
+        latency_row_bytes: u64,
     ) -> Result<Self> {
         mode.check_build()?;
         settings(&source, stage)?;
         let env = Environment::inspect(placement, if stage == Stage::Smoke { 2 } else { 7 })?;
         let binary = crate::metadata::binary_sha256()?;
         let mut plan = Self {
-            schema: "controlled-v2".into(),
+            schema: "controlled-v3".into(),
             source,
             stage,
             mode,
@@ -418,6 +636,7 @@ impl Plan {
             overlaps: vec![],
             max_memory: 0,
             storage_bytes: 0,
+            latency_row_bytes,
             limit,
         };
         plan.resolve()?;
@@ -426,7 +645,7 @@ impl Plan {
 
     fn resolve(&mut self) -> Result<()> {
         ensure!(
-            self.schema == "controlled-v2"
+            self.schema == "controlled-v3"
                 && self.generator == GENERATOR
                 && self.programs == programs()
                 && self.compiler == env!("GENERATOR_REVISION")
@@ -446,81 +665,19 @@ impl Plan {
         if let Some(receipt) = &self.g05 {
             receipt.check(&self.binary)?;
         }
-        let (initial, seeds) = settings(&self.source, self.stage)?;
-        let calibrated = matches!(self.stage, Stage::Length | Stage::Main);
-        ensure!(
-            self.calibration.is_some() == calibrated,
-            "length and main stages require calibration"
-        );
-        let mut counts = BTreeMap::new();
-        let anchor = self.calibration.as_ref().and_then(|a| a.anchor);
-        let cases = conditions(self.stage, self.mode, anchor)?;
-        if let Some(cal) = &self.calibration {
-            ensure!(
-                cal.writer_id_bits == 32,
-                "wrong calibration writer ID width"
-            );
-            let allowed = conditions(Stage::Main, Mode::Throughput, anchor)?;
-            for &(c, q) in &cal.counts {
-                ensure!(
-                    allowed.contains(&c) && counts.insert(c, q).is_none(),
-                    "invalid or duplicate calibration"
-                );
-                check_q(c, q)?;
-            }
-            let required = if self.stage == Stage::Length {
-                Stage::Pilot
-            } else {
-                Stage::Main
-            };
-            ensure!(
-                conditions(required, Mode::Throughput, anchor)?
-                    .iter()
-                    .all(|c| counts.contains_key(c)),
-                "incomplete calibration"
-            );
-        }
-        let mut q_for = BTreeMap::new();
-        let mut bytes = 0u64;
-        let mut peak = 0u64;
-        let mut anomaly = 0u64;
-        let mut ids = crate::writer::Budget::default();
-        let jobs_per_seed = jobs(1);
-        self.overlaps.clear();
-        for &c in &cases {
-            let q = if self.stage == Stage::Main {
-                counts[&c]
-            } else {
-                initial
-            };
-            check_q(c, q)?;
-            q_for.insert(c, q);
-            self.overlaps.push(overlap(c, q)?);
-            let requests = (c.workers * q) as u64;
-            let per = measure::record_bytes(self.mode) as u64;
-            // Include the input, results, temporary exact histogram, worker
-            // stacks and a process allowance. Check actual mappings at run time.
-            peak = peak.max(
-                (64 + 8 * c.workers as u64) * 1024 * 1024
-                    + requests * (per + size_of::<Request>() as u64 + 192),
-            );
-            let row = 65536
-                + if self.mode == Mode::Latency {
-                    requests * 48
-                } else {
-                    0
-                };
-            bytes += row * 16 * seeds.len() as u64;
-            anomaly = anomaly.max(requests * (1024 + per * 8));
-            // One fresh scratch per worker in both the warmup and timed
-            // phases of each job, including diagnostics and resumed groups.
-            for job in &jobs_per_seed {
-                if let Some(bits) = job.writer_id_bits {
-                    ids.add(bits, &[c.workers as u64, 2, seeds.len() as u64])?;
-                }
-            }
-        }
-        self.storage_bytes = bytes * 2 + anomaly + 16 * 1024 * 1024;
+        let Matrix {
+            mut groups,
+            overlaps,
+            budget,
+            peak,
+        } = matrix(
+            &self.source,
+            self.stage,
+            self.mode,
+            self.calibration.as_ref(),
+            self.latency_row_bytes,
+        )?;
+        self.storage_bytes = budget.storage_bytes;
         self.max_memory = peak;
         ensure!(
             self.storage_bytes <= self.limit,
@@ -529,23 +686,12 @@ impl Plan {
             self.limit
         );
         measure::check_memory(peak)?;
-        self.groups.clear();
-        for seed in seeds {
-            let mut order = cases.clone();
-            shuffle(&mut order, SplitMix64(seed ^ 0x4000_0000_0000_0000));
-            for condition in order {
-                let q = q_for[&condition];
-                let input_hash = digest_inputs(condition, q, |i| stream(condition, i, seed, q))?;
-                self.groups.push(Group {
-                    condition,
-                    mode: self.mode,
-                    seed,
-                    q,
-                    jobs: jobs(seed),
-                    input_hash,
-                });
-            }
+        self.overlaps = overlaps;
+        for g in &mut groups {
+            g.input_hash =
+                digest_inputs(g.condition, g.q, |i| stream(g.condition, i, g.seed, g.q))?;
         }
+        self.groups = groups;
         Ok(())
     }
 
@@ -601,6 +747,39 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capacity_tracks_compressed_rows_and_separate_failure_reserve() -> Result<()> {
+        let plan = |limit| matrix(MAIN, Stage::Pilot, Mode::Latency, None, limit);
+        let m = plan(DEFAULT_LATENCY_BYTES)?;
+        assert_eq!(m.budget.rows, 1920);
+        assert_eq!(m.budget.v2_storage_bytes, 74_847_635_456);
+        assert!(m.budget.storage_bytes < m.budget.v2_storage_bytes);
+        assert!(
+            m.groups
+                .iter()
+                .all(|g| g.group_limit() <= m.budget.recovery_bytes)
+        );
+        let larger = plan(DEFAULT_LATENCY_BYTES + 1)?;
+        assert_eq!(
+            larger.budget.storage_bytes,
+            m.budget.storage_bytes + 2 * 1920
+        );
+        assert_eq!(larger.budget.max_expanded_row_bytes, 65536 + 48 * 700_000);
+        assert_eq!(larger.budget.failure_bytes, m.budget.failure_bytes);
+        assert!(plan(0).is_err() && plan(u64::MAX).is_err());
+        assert!(
+            matrix(
+                MAIN,
+                Stage::Main,
+                Mode::Latency,
+                None,
+                DEFAULT_LATENCY_BYTES
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn protocol_and_stream_replay() -> Result<()> {
         assert_eq!(

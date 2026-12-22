@@ -253,7 +253,7 @@ pub(super) fn summarize<S: Sample>(
             out.finished.is_some() && out.slots.len() == input.len(),
             "incomplete worker"
         );
-        let mut worker = Worker::default();
+        let mut worker: Worker = Worker::default();
         let mut diagnostic = Diagnostic::Missing;
         let (mut attempts, mut conflicts, mut streak, mut longest) = (0, 0, 0, 0);
         for (slot, req) in out.slots.iter().zip(input) {
@@ -335,13 +335,40 @@ pub(super) fn summarize<S: Sample>(
     Ok(workers)
 }
 
+// Stream the exceptional request records without retaining a second
+// result array or constructing a JSON tree for every worker.
+#[derive(Serialize)]
+struct Anomaly<'a, S: Sample> {
+    measurement: serde_json::Value,
+    inputs: &'a [Vec<Request>],
+    responses: Responses<'a, S>,
+}
+
+struct Responses<'a, S>(&'a [Output<S>]);
+
+impl<S: Sample> Serialize for Responses<'_, S> {
+    fn serialize<T: serde::Serializer>(&self, serializer: T) -> Result<T::Ok, T::Error> {
+        serializer.collect_seq(self.0.iter().enumerate().flat_map(|(worker, out)| {
+            out.slots
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, slot)| {
+                    let result = slot.result?;
+                    Some(
+                        json!({"worker":worker,"index":index,"outcome":format!("{result:?}"),
+                    "attempts":slot.attempts,"conflicts":slot.conflicts,"sample":slot.sample}),
+                    )
+                })
+        }))
+    }
+}
+
 pub(super) fn save_anomaly<S: Sample>(
     trial: &Trial<'_>,
     error: &anyhow::Error,
     buffers: &[Output<S>],
     cells: &[u32; N],
 ) -> Result<()> {
-    let mut file = BufWriter::new(File::create_new(trial.anomaly)?);
     let counts: Vec<_> = buffers
         .iter()
         .map(|out| {
@@ -351,33 +378,13 @@ pub(super) fn save_anomaly<S: Sample>(
                 .count()
         })
         .collect();
-    file.write_all(b"{\"measurement\":")?;
-    serde_json::to_writer(
-        &mut file,
-        &json!({"condition":trial.c,"mode":trial.mode,"job":trial.job,
-        "error":format!("{error:#}"),"recorded":counts,"cells":cells.as_slice()}),
-    )?;
-    file.write_all(b",\"inputs\":")?;
-    serde_json::to_writer(&mut file, trial.inputs)?;
-    file.write_all(b",\"responses\":[")?;
-    let mut comma = false;
-    for (worker, out) in buffers.iter().enumerate() {
-        for (index, slot) in out.slots.iter().enumerate() {
-            if let Some(result) = slot.result {
-                if comma {
-                    file.write_all(b",")?;
-                }
-                serde_json::to_writer(
-                    &mut file,
-                    &json!({"worker":worker,"index":index,"outcome":format!("{result:?}"),
-                    "attempts":slot.attempts,"conflicts":slot.conflicts,"sample":slot.sample}),
-                )?;
-                comma = true;
-            }
-        }
-    }
-    file.write_all(b"]}\n")?;
-    file.flush()?;
-    file.get_ref().sync_all()?;
+    let data = Anomaly {
+        measurement: json!({"condition":trial.c,"mode":trial.mode,"job":trial.job,
+            "error":crate::bounded_message(format_args!("{error:#}")),
+            "recorded":counts,"cells":cells.as_slice()}),
+        inputs: trial.inputs,
+        responses: Responses(buffers),
+    };
+    crate::controlled::storage::archive(trial.anomaly, &data, trial.anomaly_limit)?;
     Ok(())
 }

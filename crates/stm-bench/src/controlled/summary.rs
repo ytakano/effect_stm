@@ -57,6 +57,7 @@ const DIAGNOSTICS: [(&str, &str); 18] = [
 ];
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Sample {
     ns: u64,
     bytes: u64,
@@ -632,7 +633,7 @@ pub(super) fn write(out: &Path, groups: &[Entry], class: &str) -> Result<()> {
     crossings(&mut report, &points)?;
     writeln!(
         report,
-        "\n## Observed valid rows\n\nSum of measurement intervals and compact JSON row payloads, excluding setup, envelopes, compression and failed runs.\n"
+        "\n## Observed valid rows\n\nSum of measurement intervals and logical JSON payloads with absolute latency keys. For actual compressed sizes see compression.compressed_bytes in each complete.json.\n"
     )?;
     for (mode, (ns, bytes)) in totals {
         writeln!(report, "- {mode:?} {ns} ns, {bytes} bytes")?;
@@ -829,6 +830,7 @@ mod tests {
                 seed,
                 jobs,
                 q: 100,
+                latency_row_bytes: super::super::schedule::DEFAULT_LATENCY_BYTES,
                 input_hash: String::new(),
             },
             Ok(rows),

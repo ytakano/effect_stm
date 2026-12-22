@@ -76,27 +76,28 @@ struct Group {
     seed: u64,
     q: usize,
     jobs: Vec<Job>,
+    latency_row_bytes: u64,
     input_hash: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Worker {
+struct Worker<H = BTreeMap<u64, u64>> {
     success: u64,
     rejected: u64,
     retry_limit: u64,
     attempts: Option<u64>,
     conflicts: Option<u64>,
     max_streak: Option<u64>,
-    histogram: BTreeMap<String, BTreeMap<u64, u64>>,
+    histogram: BTreeMap<String, H>,
     diagnostic: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Row {
+struct Row<H = BTreeMap<u64, u64>> {
     elapsed_ns: u64,
-    workers: Vec<Worker>,
+    workers: Vec<Worker<H>>,
     cells: Vec<u32>,
     minor: u64,
     major: u64,
@@ -112,7 +113,7 @@ struct Calibration {
     anchor: Option<Condition>,
 }
 
-fn plan(options: &[String]) -> Result<()> {
+fn plan(options: &[String], estimate: bool) -> Result<()> {
     use schedule::Stage;
     let mut args = BTreeMap::new();
     ensure!(
@@ -125,7 +126,7 @@ fn plan(options: &[String]) -> Result<()> {
             "duplicate option"
         );
     }
-    let out = Path::new(args.remove("--out").context("missing --out")?);
+
     let source = crate::metadata::Manifest::read_config(&fs::canonicalize(
         args.remove("--config").context("missing --config")?,
     )?)?;
@@ -142,6 +143,20 @@ fn plan(options: &[String]) -> Result<()> {
         "diagnostic" => Mode::Diagnostic,
         _ => bail!("unknown mode"),
     };
+    let calibration = args
+        .remove("--calibration")
+        .map(|f| storage::read(Path::new(f), 1024 * 1024))
+        .transpose()?;
+    let latency_row_bytes = match args.remove("--latency-row-bytes") {
+        Some(v) if mode == Mode::Latency => v.parse()?,
+        Some(_) => bail!("--latency-row-bytes requires latency mode"),
+        None => schedule::DEFAULT_LATENCY_BYTES,
+    };
+    if estimate {
+        ensure!(args.is_empty(), "unexpected options {args:?}");
+        return schedule::estimate(&source, stage, mode, calibration, latency_row_bytes);
+    }
+    let out = Path::new(args.remove("--out").context("missing --out")?);
     let placement = match (args.remove("--control-cpu"), args.remove("--worker-cpus")) {
         (None, None) => None,
         (Some(c), Some(w)) => Some(Placement {
@@ -150,17 +165,21 @@ fn plan(options: &[String]) -> Result<()> {
         }),
         _ => bail!("provide control and worker CPUs together"),
     };
-    let calibration = args
-        .remove("--calibration")
-        .map(|f| storage::read(Path::new(f), 1024 * 1024))
-        .transpose()?;
     let limit = match args.remove("--storage-bytes") {
         Some(v) => v.parse()?,
         None if stage == Stage::Smoke => 512 * 1024 * 1024,
         None => bail!("specify --storage-bytes for this experiment"),
     };
     ensure!(args.is_empty(), "unexpected options {args:?}");
-    let p = Plan::new(source, stage, mode, calibration, placement, limit)?;
+    let p = Plan::new(
+        source,
+        stage,
+        mode,
+        calibration,
+        placement,
+        limit,
+        latency_row_bytes,
+    )?;
     storage::publish(out, &p)?;
     println!(
         "{} groups, {} rows, estimated peak {} bytes, storage {} bytes",
@@ -184,6 +203,7 @@ fn summarize(inputs: &[String], out: &Path) -> Result<()> {
     let mut anchor = None;
     for dir in inputs {
         let dir = Path::new(dir);
+        storage::separate(dir, out)?;
         let p = storage::load(dir)?;
         let class = match p.stage {
             Stage::Smoke => "smoke",
@@ -232,13 +252,16 @@ fn summarize(inputs: &[String], out: &Path) -> Result<()> {
 
 pub(super) fn command(args: &[String]) -> Result<()> {
     match args {
-        [cmd, options @ ..] if cmd == "plan" => plan(options),
+        [cmd, options @ ..] if cmd == "plan" || cmd == "estimate" => {
+            plan(options, cmd == "estimate")
+        }
         [cmd, dir] if cmd == "verify-plan" => {
             let p = storage::load(Path::new(dir))?;
             println!("verified {} planned rows", p.groups.len() * 16);
             Ok(())
         }
         [cmd, flag, dir, output, out] if cmd == "run" && flag == "--plan" && output == "--out" => {
+            storage::separate(Path::new(dir), Path::new(out))?;
             let p = storage::load(Path::new(dir))?;
             storage::execute(p, None, Path::new(out))
         }
@@ -269,7 +292,7 @@ pub(super) fn command(args: &[String]) -> Result<()> {
             summarize(dirs, Path::new(out))
         }
         _ => bail!(
-            "usage: stm-bench controlled plan --config FILE --out DIR [--stage smoke|pilot|length|main] [--mode throughput|latency|diagnostic] [--calibration FILE] [--control-cpu N --worker-cpus LIST] [--storage-bytes N] | verify-plan DIR | run --plan DIR --out NEW | resume DIR --out NEW | verify DIR | summarize DIR... --out NEW"
+            "usage: stm-bench controlled plan|estimate --config FILE [--out DIR] [--latency-row-bytes N] [--stage smoke|pilot|length|main] [--mode throughput|latency|diagnostic] [--calibration FILE] [--control-cpu N --worker-cpus LIST] [--storage-bytes N] | verify-plan DIR | run --plan DIR --out NEW | resume DIR --out NEW | verify DIR | summarize DIR... --out NEW"
         ),
     }
 }

@@ -6,7 +6,7 @@ D5a・WM3a の実行手順は[候補ビルド](variants.md)と[固定長・区�
 Linux で `stm-bench controlled` を使う。計測用の通常版には `explicit-layout`、診断版には
 `explicit-layout,diagnostic` を指定する。両者とも32ビット版の7方式を使う。
 [固定9負荷の形式7](../README.md)のコマンドと出力先は分ける。
-測定記録は `controlled-v2`。実験の軸は従来どおり。書き手 ID の設定は
+測定記録は `controlled-v3`。実験の軸は従来どおり。書き手 ID の設定は
 [主評価](main.toml)の `[stm]` と[短縮設定](smoke.toml)のトップレベルで `writer_id_bits = 32` に固定する。
 予熱と本番で各ワーカーの作業領域を別々に数える。
 予定表と保存行の `job.writer_id_bits` および集計表の `writer_id_bits` は DCTL・DCOTL で32、
@@ -51,24 +51,40 @@ done
 `plan.json` は設定、環境、ビルド、入力ハッシュ、実行順、資源見積もり、重複の統計を持つ。
 `overlaps` の `cells` と `nonempty` は W–W、W–R、R–W、R–R の順で、分母は `pairs`。
 方向はワーカー番号の小さい側から見たもの。1人では分母が0となり、割合は定義しない。
-`run.json` は予定表の識別子、再開元、取り直しの理由を持つ。各組の `00.json` から `15.json` は
-予定順の測定記録で、`complete.json` に各ファイルの SHA-256 がそろって初めて組が成立する。
+`run.json` は予定表の識別子、再開元、取り直しの理由を持つ。各組の `00.json.zst` から `15.json.zst` は
+予定順の測定記録。各行は単一の Zstandard フレームで、`complete.json` に圧縮前後の長さと SHA-256 を記録する。
+遅延はワーカー・終了理由ごとに整数 ns を昇順に並べ、先頭は絶対値、以降は前の値との差を度数と組にする。
+0 ns も保持する。展開時には差分の加算、度数の合計、終了理由別の件数を検査する。
 `resume` は成立した組を検査してコピーし、未完了・破損した組を16行とも取り直す。
 `verify` は不成立の組があれば失敗する。`summarize` はその組を除外して理由を残す。
 同じ実装・配置の結果をまとめ、重複した組、異なる件数や同一 seed の入力不一致を拒否する。
 
 - `paired.csv` は各 seed の実装別の結果と、各 Mutex に対する比と差を収録する。
 - `summary.csv` は有効数、欠測数、処理率と遅延で共通の seed 数、四分位点、四分位範囲を示す。
-- `report.md` は除外理由、計測区間の合計時間、保存した行の大きさ、処理率比の中央値が1をまたぐ隣接条件を示す。
+- `report.md` は除外理由、計測区間の合計時間、整数 ns を絶対値で表した行本体の JSON 長、処理率比の中央値が1をまたぐ隣接条件を示す。
+  圧縮ファイルの大きさは `complete.json` の各行の `compression.compressed_bytes` を使う。
 - 診断の `read_slots` と `write_slots` は試行ごとに成功した SPI 操作の異なるセル数の合計。
   競合の原因を特定できない場合は `unknown` とする。時間は ns 単位。分割 Mutex の保持時間は各ロックの合計で、重複区間も含む。
-- 正常時に要求列や戻り値を保存しない。異常を検出した行の `NN.anomaly.json` だけに調査用の入力と記録済みの応答を残す。
+- 正常時に要求列や戻り値を保存しない。異常を検出した行の `NN.anomaly.json.zst` だけに調査用の入力と記録済みの応答を残す。
   後日の再検査で復元できるのは入力、件数、理由別の遅延分布と集計値である。
+
+## 保存容量の見積もり
+
+```sh
+target/controlled/release/stm-bench controlled estimate --config bench/evaluation/main.toml --stage main --mode latency
+```
+
+`pilot`・`length`・`main` と各モードで実行する。校正前の `length`・`main` は追加配置あり、各ワーカー10万要求の例。
+校正後は `estimate` と `plan` に同じ `--calibration FILE` を渡す。
+圧縮後の行上限は処理率と診断が16 KiB、遅延が既定128 KiB。
+遅延では両コマンドに `--latency-row-bytes N` を指定できる。超過時は当該行を残して停止する。
+分布を丸めず、上限と空き容量を見直して新しい予定表を作る。
+[予約額の内訳と実測](../../docs/evaluation_storage.md)を参照。
 
 ## 記録経路と復旧の検査
 
 `python3 bench/evaluation/check.py "$root/check" --audit` は3モードの短縮試験を実施する。
-Linux/glibc、C コンパイラ、strace と子プロセスの追跡権限が必要。
+短縮試験には Linux、zstd と GNU time が必要。監査時は glibc、C コンパイラ、strace と子プロセスの追跡権限も必要。
 [検査用ライブラリ](recording.c)を短縮試験のプロセスにだけ読み込み、各行の2回の
 `getrusage(RUSAGE_SELF)` の間に全スレッドのアロケータ呼び出しとファイル・記述子・マッピング操作がないか確認する。
 `--audit` を省けば追跡を省略する。どちらも欠落、行の取り違え、重複、保存中断、常駐失敗、ページフォルト、

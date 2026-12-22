@@ -9,7 +9,7 @@ mod observe;
 #[cfg(feature = "diagnostic")]
 pub use observe::{Measured, begin, end, take};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Conflict {
     Pin,
     Begin,
@@ -19,7 +19,7 @@ pub enum Conflict {
     Validation,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Site {
     Free,
     Head,
@@ -151,6 +151,28 @@ pub(super) fn validate(outcome: &Outcome, policy: Policy, op: Op, backend: &str)
     Ok(())
 }
 
+impl Conflict {
+    pub(super) fn allowed(self, backend: &str) -> bool {
+        match self {
+            Self::Pin => true,
+            Self::Begin => backend != "tl2-bounded",
+            Self::ClockReservation => backend == "tl2-bounded",
+            Self::Validation => backend != "global-try" && backend != "2plsf-bounded",
+            Self::Read | Self::WriteLock => backend != "global-try",
+        }
+    }
+}
+
+pub(super) fn access_limits(policy: Policy) -> (u32, u32, u32, u32) {
+    match policy {
+        Policy::FreeList => (1, 0, 0, 0),
+        Policy::WorkerFreeList => (7, 0, 0, 0),
+        Policy::Indexed => (0, 1, 0, 0),
+        Policy::Bitmap => (0, 0, 8, 1),
+        Policy::HierarchicalBitmap => (0, 0, 2, 2),
+    }
+}
+
 impl Attempt {
     fn validate_backend(&self, backend: &str) -> Result<()> {
         let native = backend != "global-try";
@@ -160,13 +182,7 @@ impl Attempt {
                 .all(|v| v.is_some() == native),
             "pool diagnostic native counters"
         );
-        let allowed = match self.conflict {
-            None | Some(Conflict::Pin) => true,
-            Some(Conflict::Begin) => backend != "tl2-bounded",
-            Some(Conflict::ClockReservation) => backend == "tl2-bounded",
-            Some(Conflict::Validation) => native && backend != "2plsf-bounded",
-            Some(Conflict::Read | Conflict::WriteLock) => native,
-        };
+        let allowed = self.conflict.is_none_or(|reason| reason.allowed(backend));
         let located = self.conflict_site.is_some();
         ensure!(
             allowed
@@ -196,13 +212,7 @@ impl Attempt {
     fn validate_search(&self, policy: Policy, push: bool) -> Result<()> {
         let worker = policy == Policy::WorkerFreeList;
         let lists = matches!(policy, Policy::FreeList | Policy::WorkerFreeList);
-        let (max_head, max_index, max_bitmap, max_updates) = match policy {
-            Policy::FreeList => (1, 0, 0, 0),
-            Policy::WorkerFreeList => (7, 0, 0, 0),
-            Policy::Indexed => (0, 1, 0, 0),
-            Policy::Bitmap => (0, 0, 8, 1),
-            Policy::HierarchicalBitmap => (0, 0, 2, 2),
-        };
+        let (max_head, max_index, max_bitmap, max_updates) = access_limits(policy);
         ensure!(
             self.free.reads <= 1
                 && self.free.writes <= 1

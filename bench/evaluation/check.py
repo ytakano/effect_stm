@@ -5,16 +5,10 @@ import os
 from pathlib import Path
 import resource
 import shutil
-import subprocess
+
+from smoke_archive import check_archive, decompress, extra_frame, invoke, make_plan
 
 HERE = Path(__file__).resolve().parent
-
-
-def invoke(*args, fail=False, **kw):
-    result = subprocess.run(args, text=True, capture_output=True, **kw)
-    if (result.returncode == 0) == fail or result.returncode < 0 or result.returncode == 90:
-        raise RuntimeError(f"{args}: {result.returncode} {result.stdout} {result.stderr}")
-    return result
 
 
 def audit(root, binary, plan, mode, rows):
@@ -44,22 +38,30 @@ def check_recovery(root, binary, plan):
     broken = root / "interrupted"
     shutil.copytree(original, broken)
     # A missing row, a switched job, a duplicate and an interrupted inventory.
-    (broken / "group-0000/08.json").unlink()
-    shutil.copyfile(broken / "group-0001/00.json", broken / "group-0001/01.json")
-    shutil.copyfile(broken / "group-0002/02.json", broken / "group-0002/extra.json")
+    (broken / "group-0000/08.json.zst").unlink()
+    shutil.copyfile(broken / "group-0001/00.json.zst", broken / "group-0001/01.json.zst")
+    shutil.copyfile(broken / "group-0002/02.json.zst", broken / "group-0002/extra.json.zst")
     (broken / "group-0003/complete.json").write_text("[")
+    extra_frame(broken / "group-0005/00.json.zst", 0)
     invoke(*command, "verify", broken, fail=True)
     invoke(*command, "summarize", broken, "--out", root / "partial")
+    invoke(*command, "run", "--plan", plan, "--out", plan / "child", fail=True)
+    if (plan / "child").exists():
+        raise RuntimeError("run modified its source plan")
+    for action in ("resume", "summarize"):
+        invoke(*command, action, broken, "--out", broken / "child", fail=True)
+        if (broken / "child").exists():
+            raise RuntimeError(f"{action} modified the source archive")
     recovered = root / "recovered"
     invoke(*command, "resume", broken, "--out", recovered)
     invoke(*command, "verify", recovered)
     retry = json.loads((recovered / "run.json").read_text())["remeasure"]
-    if set(retry) != {"0", "1", "2", "3"}:
+    if set(retry) != {"0", "1", "2", "3", "5"}:
         raise RuntimeError(f"wrong recovery units {retry}")
     for f in (original / "group-0004").iterdir():
         if f.read_bytes() != (recovered / "group-0004" / f.name).read_bytes():
             raise RuntimeError("changed complete group")
-    if (broken / "group-0000/08.json").exists():
+    if (broken / "group-0000/08.json.zst").exists():
         raise RuntimeError("recovery changed original data")
     invoke(*command, "run", "--plan", plan, "--out", root / "no-lock", fail=True,
            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_MEMLOCK, (0, 0)))
@@ -68,8 +70,10 @@ def check_recovery(root, binary, plan):
            env=dict(os.environ, LD_PRELOAD=str((root / "recording.so").resolve()),
                     I19_INJECT_FAULT="1", I19_WINDOWS="1"))
     for path, message in [(fault, "page faults"), (root / "no-lock", "RLIMIT_MEMLOCK")]:
-        record = json.loads((path / "group-0000/00.anomaly.json").read_text())
-        if message not in record["measurement"]["error"]:
+        record = json.loads(decompress(path / "group-0000/00.anomaly.json.zst"))
+        counts = record["measurement"]["recorded"]
+        if (message not in record["measurement"]["error"] or not record["inputs"]
+                or sum(counts) != len(record["responses"]) or bool(sum(counts)) != (path == fault)):
             raise RuntimeError("missing investigation record")
     # A corrupt recovery header invalidates the run even with intact row files.
     (recovered / "run.json").write_text("{}")
@@ -79,7 +83,7 @@ def check_recovery(root, binary, plan):
     other = root / "different-q"
     config = root / "different-q.toml"
     config.write_text((HERE / "smoke.toml").read_text().replace("= 16", "= 12").replace("= 101", "= 102"))
-    invoke(*command, "plan", "--config", config, "--out", other)
+    make_plan(*command, other, "--config", config)
     (other / "run.json").write_text(json.dumps({
         "plan": (other / "plan.sha256").read_text(), "prior": None, "remeasure": {},
     }))
@@ -99,21 +103,30 @@ def main():
     invoke("cc", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
            HERE / "recording.c", "-o", root / "recording.so")
     regular = Path("target/controlled/release/stm-bench")
+    invoke(regular, "controlled", "plan", "--config", HERE / "smoke.toml",
+           "--storage-bytes", "1", "--out", root / "over-budget", fail=True)
+    tiny = root / "tiny-plan"
+    make_plan(regular, "controlled", tiny, "--config", HERE / "smoke.toml",
+              "--mode", "latency", "--latency-row-bytes", "1")
+    oversized = root / "oversized"
+    failure = invoke(regular, "controlled", "run", "--plan", tiny, "--out", oversized, fail=True)
+    group = oversized / "group-0000"
+    if ("exceeds compressed budget" not in failure.stderr or (group / "complete.json").exists()
+            or not json.loads(decompress(group / "00.json.zst"))["row"]["workers"]):
+        raise RuntimeError("missing oversized row or group marked complete")
+    invoke(regular, "controlled", "verify", oversized, fail=True)
     runs = []
     for mode in ["throughput", "latency", "diagnostic"]:
         binary = Path("target/controlled-diagnostic/release/stm-bench") if mode == "diagnostic" else regular
         plan = root / f"{mode}-plan"
         run = root / mode
-        invoke(binary, "controlled", "plan", "--config", HERE / "smoke.toml",
-               "--mode", mode, "--out", plan)
-        invoke(binary, "controlled", "verify-plan", plan)
+        make_plan(binary, "controlled", plan, "--config", HERE / "smoke.toml", "--mode", mode)
         if args.audit:
             audit(root, binary, plan, mode, 480)
         else:
             invoke(binary, "controlled", "run", "--plan", plan, "--out", run)
         invoke(binary, "controlled", "verify", run)
-        if len(list(run.glob("group-*/[0-9][0-9].json"))) != 480 or list(run.rglob("*.anomaly.json")):
-            raise RuntimeError("unexpected smoke coverage")
+        check_archive(run, "controlled", 480)
         runs.append(run)
     for name in ["combined", "replayed"]:
         invoke(regular, "controlled", "summarize", *runs, "--out", root / name)

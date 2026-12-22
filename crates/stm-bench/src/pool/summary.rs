@@ -8,93 +8,101 @@ fn ratio(a: f64, b: f64) -> Option<f64> {
     (b > 0.).then(|| a / b)
 }
 
-fn percentiles(mut times: Vec<u64>) -> [Option<f64>; 3] {
-    times.sort_unstable();
-    [50, 95, 99].map(|p| crate::stats::scaled_quantile(&times, p, 100).map(|n| n as f64 / 100.))
-}
+mod management;
+mod steady;
+use management::Management;
+use steady::Steady;
 
-#[derive(Default)]
-struct Counts {
-    n: usize,
-    success: usize,
-    attempts: u64,
-    conflicts: u64,
-    exhausted: usize,
-    blocked: usize,
-    limit: usize,
-    times: BTreeMap<Terminal, Vec<u64>>,
+// The interpolated ranks have denominator 100. Defer the conversion to
+// floating point until the same reporting step for live and saved results.
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Times {
+    count: u32,
+    hundredths_ns: Option<[u128; 3]>,
 }
-
-impl Counts {
-    fn add(&mut self, o: &Outcome) {
-        self.n += 1;
-        self.attempts += u64::from(o.attempts);
-        self.conflicts += u64::from(o.conflicts);
-        match o.terminal {
-            Terminal::Success => self.success += 1,
-            Terminal::Exhausted => self.exhausted += 1,
-            Terminal::WouldBlock => self.blocked += 1,
-            Terminal::RetryLimit => self.limit += 1,
-        }
-        if let Some(ns) = o.ns {
-            self.times.entry(o.terminal).or_default().push(ns);
+impl Times {
+    fn new(mut values: Vec<u64>) -> Self {
+        values.sort_unstable();
+        Self {
+            count: values.len() as u32,
+            hundredths_ns: (!values.is_empty()).then(|| {
+                [50, 95, 99]
+                    .map(|p| crate::stats::scaled_quantile(&values, p, 100).unwrap() as u128)
+            }),
         }
     }
-    fn report(self, seconds: Option<f64>) -> Value {
-        let distributions: BTreeMap<_, _> = self
-            .times
-            .into_iter()
-            .map(|(k, times)| (k, percentiles(times)))
-            .collect();
-        json!({"requests":self.n,"success":self.success,"attempts":self.attempts,"conflicts":self.conflicts,
-            "pool_exhausted":self.exhausted,"would_block":self.blocked,"retry_limit":self.limit,
-            "success_per_second":seconds.map(|s|self.success as f64/s),
-            "success_rate":ratio(self.success as f64,self.n as f64),
-            "conflict_fraction":ratio(self.conflicts as f64,self.attempts as f64),
-            "retry_limit_fraction":ratio(self.limit as f64,self.n as f64),"p50_p95_p99_ns":distributions})
-    }
-}
-
-#[derive(Default)]
-struct Occupancy {
-    distribution: [BTreeMap<u32, usize>; 4],
-    end: [BTreeMap<usize, u32>; 4],
-    local: usize,
-    other: usize,
-    other_aborts: usize,
-}
-impl Occupancy {
-    fn record(&mut self, o: &Outcome, worker: usize, period: usize) -> Result<()> {
-        let attempts = &o.diagnostic;
-        ensure!(attempts.len() == o.attempts as usize, "missing diagnostics");
-        for a in attempts {
-            self.local += usize::from(a.local_shortage == Some(true));
-            if a.other_list == Some(true) {
-                self.other += 1;
-                self.other_aborts += usize::from(!a.committed);
-            }
-            if let Some(n) = a.free_after {
-                *self.distribution[period].entry(n).or_default() += 1;
-                self.end[period].insert(worker, n);
-            }
-        }
+    fn check(&self, count: u32, bound: u64) -> Result<()> {
+        ensure!(
+            self.count == count
+                && self.hundredths_ns.is_some() == (count > 0)
+                && self.hundredths_ns.is_none_or(|q| q.is_sorted()
+                    && q[2] <= 100 * u128::from(bound)
+                    && (count != 1 || (q[0] == q[2] && q[0] % 100 == 0))),
+            "invalid latency distribution"
+        );
         Ok(())
     }
-    fn report(self, initial: usize) -> Value {
-        let band = if initial == 128 { 64..=192 } else { 0..=12 };
-        let fractions = self.distribution.each_ref().map(|dist| {
-            let all = dist.values().sum::<usize>();
-            let inside = dist.range(band.clone()).map(|(_, n)| n).sum::<usize>();
-            ratio(inside as f64, all as f64)
-        });
-        let sustained = fractions
-            .iter()
-            .all(Option::is_some)
-            .then(|| fractions.iter().all(|f| f.is_some_and(|x| x >= 0.80)));
-        json!({"free_by_period":self.distribution,"last_free_by_worker":self.end,"in_band":fractions,"sustained":sustained,
-            "local_shortage":self.local,"other_list":self.other,"aborted_after_other_list":self.other_aborts})
+    fn report(&self) -> [Option<f64>; 3] {
+        self.hundredths_ns
+            .map_or([None; 3], |q| q.map(|v| Some(v as f64 / 100.)))
     }
 }
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Aggregate {
+    Steady(Box<Steady>),
+    Management(Box<Management>),
+}
+
+impl Aggregate {
+    pub(super) fn collect(g: &Group, inputs: &Inputs, row: &Row) -> Result<Self> {
+        Ok(if g.condition.kind == Kind::Steady {
+            Self::Steady(Box::new(Steady::collect(g, inputs, row)?))
+        } else {
+            Self::Management(Box::new(Management::collect(g, row)?))
+        })
+    }
+    pub(super) fn check(
+        &self,
+        g: &Group,
+        policy: Policy,
+        elapsed: u64,
+        resources: &Value,
+    ) -> Result<()> {
+        match self {
+            Self::Steady(s) if g.condition.kind == Kind::Steady => s.check(g, policy, elapsed),
+            Self::Management(m) if g.condition.kind != Kind::Steady => {
+                m.check(g, elapsed, resources)
+            }
+            _ => bail!("wrong pool series"),
+        }
+    }
+    fn report(&self, g: &Group, policy: Policy, elapsed: u64, resources: &Value) -> Metrics {
+        let seconds = (g.mode == Mode::Throughput).then(|| elapsed as f64 / 1e9);
+        let (n, success, times, released, details) = match self {
+            Self::Steady(s) => s.report(g, seconds),
+            Self::Management(m) => m.report(g),
+        };
+        let [p50, p95, p99] = if g.mode == Mode::Latency {
+            times.report()
+        } else {
+            [None; 3]
+        };
+        Metrics {
+            policy,
+            rate: seconds.map(|s| success as f64 / s),
+            success: ratio(success as f64, n as f64),
+            p95,
+            p99,
+            released,
+            details: json!({"operations":details,"p50_ns":p50,"resources":resources,"elapsed_ns":elapsed}),
+        }
+    }
+}
+
+type Report<'a> = (u32, u32, &'a Times, Option<f64>, Value);
 
 #[derive(Debug, Serialize)]
 struct Metrics {
@@ -105,109 +113,6 @@ struct Metrics {
     p99: Option<f64>,
     released: Option<f64>,
     details: Value,
-}
-
-fn management(samples: &[&Sample], mode: Mode) -> Value {
-    let mut phases = BTreeMap::new();
-    for name in [
-        "initial",
-        "reserve",
-        "prepare",
-        "publish",
-        "cancel",
-        "resubmit",
-        "trim",
-        "release_ns",
-        "wait_ns",
-    ] {
-        let mut statuses = BTreeMap::new();
-        let mut values = vec![];
-        for s in samples {
-            let v = &s.phases[name];
-            if let Some(status) = v["status"].as_str() {
-                *statuses.entry(status).or_insert(0usize) += 1;
-            }
-            if let Some(ns) = v.as_u64().or_else(|| v["ns"].as_u64()) {
-                values.push(ns);
-            }
-        }
-        phases.insert(
-            name,
-            json!({"count":values.len(),"statuses":statuses,
-            "p50_p95_p99_ns":(mode==Mode::Latency).then(||percentiles(values))}),
-        );
-    }
-    json!({"samples":samples.len(),"success":samples.iter().filter(|s|s.success).count(),
-        "release_completed":samples.iter().filter(|s|s.released==Some(true)).count(),
-        "release_pending":samples.iter().filter(|s|s.released==Some(false)).count(),
-        "p50_p95_p99_ns":(mode==Mode::Latency).then(||percentiles(samples.iter().map(|s|s.ns).collect())),
-        "phases":phases})
-}
-
-fn reduce(g: &Group, policy: Policy, inputs: &Inputs, row: &Row) -> Result<Metrics> {
-    let c = &g.condition;
-    let seconds = (g.mode == Mode::Throughput).then(|| row.elapsed_ns as f64 / 1e9);
-    let (n, success, times, released, details) = if c.kind == Kind::Steady {
-        let mut counts = [Counts::default(), Counts::default(), Counts::default()];
-        let mut times = Vec::new();
-        let mut occupancy = Occupancy::default();
-        for (w, (worker, ops)) in row.workers.iter().zip(inputs).enumerate() {
-            for (i, (o, op)) in worker.outcomes.iter().zip(ops).enumerate() {
-                counts[0].add(o);
-                counts[if matches!(op, Op::Push(_)) { 1 } else { 2 }].add(o);
-                times.extend(o.ns);
-                if g.mode == Mode::Diagnostic {
-                    occupancy.record(o, w, 4 * i / ops.len())?;
-                }
-            }
-        }
-        let n = counts[0].n;
-        let success = counts[0].success;
-        let [all, push, pop] = counts.map(|c| c.report(seconds));
-        (
-            n,
-            success,
-            times,
-            None,
-            json!({"all":all,"push":push,"pop":pop,
-            "occupancy":(g.mode==Mode::Diagnostic).then(||occupancy.report(c.initial_free))}),
-        )
-    } else {
-        let (eligible, missed): (Vec<_>, Vec<_>) = row
-            .samples
-            .iter()
-            .partition(|s| c.readers == 0 || s.phases["overlap"] == true);
-        let n = eligible.len();
-        let success = eligible.iter().filter(|s| s.success).count();
-        let released = eligible.iter().filter(|s| s.released == Some(true)).count();
-        let times = if g.mode == Mode::Latency {
-            eligible.iter().map(|s| s.ns).collect()
-        } else {
-            vec![]
-        };
-        (
-            n,
-            success,
-            times,
-            if c.kind == Kind::Trim {
-                ratio(released as f64, success as f64)
-            } else {
-                None
-            },
-            json!({"eligible":management(&eligible,g.mode),"unconfirmed_overlap":management(&missed,g.mode)}),
-        )
-    };
-    let [p50, p95, p99] = percentiles(times);
-    ensure!(seconds != Some(0.), "invalid row duration or sample count");
-    Ok(Metrics {
-        policy,
-        rate: seconds.map(|s| success as f64 / s),
-        success: ratio(success as f64, n as f64),
-        p95,
-        p99,
-        released,
-        details: json!({"operations":details,"p50_ns":p50,"resources":row.resources}),
-    })
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -385,7 +290,6 @@ pub(super) fn write(dirs: &[String], out: &Path) -> Result<()> {
     let mut pairs = Pairs::new();
     let mut excluded = 0;
     let mut valid = 0;
-    let mut initial_images = BTreeMap::new();
     for (dir, p) in plans.values() {
         let id = hash(p)?;
         for (i, g) in p.groups.iter().enumerate() {
@@ -401,26 +305,18 @@ pub(super) fn write(dirs: &[String], out: &Path) -> Result<()> {
                     .or_default();
             }
             let path = dir.join(format!("group-{i:04}"));
-            let rows = match storage::inspect(&path, &id, i, g, None, |policy, inputs, row| {
-                // Charged bytes depend on the backend cell size. Every other
-                // word of an identical prefill must match across backends.
-                let mut initial: Vec<u32> = Vec::deserialize(&row.state["initial"])?;
-                let used = stm::segmented::header::USED_BYTES;
-                initial[used..used + 2].fill(0);
-                let digest = hash(&initial)?;
-                let key = (
-                    g.condition.kind,
-                    g.condition.initial_free,
-                    g.condition.requests.len(),
-                    policy,
-                );
-                ensure!(
-                    initial_images.entry(key).or_insert_with(|| digest.clone()) == &digest,
-                    "inconsistent initial image"
-                );
-                reduce(g, policy, inputs, row)
-            }) {
-                Ok(rows) => rows,
+            let rows = match storage::inspect(&path, &id, i, g, None) {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|record| {
+                        record.metrics.report(
+                            g,
+                            record.policy,
+                            record.elapsed_ns,
+                            &record.resources,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
                 Err(e) => {
                     excluded += 1;
                     writeln!(
@@ -477,9 +373,136 @@ pub(super) fn write(dirs: &[String], out: &Path) -> Result<()> {
     Ok(())
 }
 
+// Native counters that are unavailable (e.g. on the global lock) remain
+// absent, distinct from observed zero counts.
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Probes {
+    attempts: u32,
+    committed: u32,
+    conflicts: BTreeMap<diagnostic::Conflict, u32>,
+    sites: BTreeMap<diagnostic::Site, u32>,
+    read_slots: u64,
+    write_slots: u64,
+    max_read_slots: usize,
+    max_write_slots: usize,
+    search_nodes: u64,
+    search_lists: u64,
+    search_words: u64,
+    free: diagnostic::Access,
+    head: diagnostic::Access,
+    index: diagnostic::Access,
+    bitmap: diagnostic::Access,
+    stack_head: diagnostic::Access,
+    cas_attempts: Option<u64>,
+    validations: Option<u64>,
+    scanned_entries: Option<u64>,
+}
+impl Probes {
+    fn record(&mut self, a: &diagnostic::Attempt) -> Result<()> {
+        self.attempts += 1;
+        self.committed += u32::from(a.committed);
+        if let Some(reason) = a.conflict {
+            *self.conflicts.entry(reason).or_default() += 1;
+        }
+        if let Some(site) = a.conflict_site {
+            *self.sites.entry(site).or_default() += 1;
+        }
+        self.max_read_slots = self.max_read_slots.max(a.read_slots);
+        self.max_write_slots = self.max_write_slots.max(a.write_slots);
+        self.read_slots = self
+            .read_slots
+            .checked_add(a.read_slots as u64)
+            .context("read slots overflow")?;
+        self.write_slots = self
+            .write_slots
+            .checked_add(a.write_slots as u64)
+            .context("write slots overflow")?;
+        self.search_nodes += u64::from(a.search_nodes);
+        self.search_lists += u64::from(a.search_lists);
+        self.search_words += u64::from(a.search_words);
+        for (total, value) in [
+            (&mut self.free, a.free),
+            (&mut self.head, a.head),
+            (&mut self.index, a.index),
+            (&mut self.bitmap, a.bitmap),
+            (&mut self.stack_head, a.stack_head),
+        ] {
+            total.reads = total
+                .reads
+                .checked_add(value.reads)
+                .context("reads overflow")?;
+            total.writes = total
+                .writes
+                .checked_add(value.writes)
+                .context("writes overflow")?;
+        }
+        for (total, value) in [
+            (&mut self.cas_attempts, a.cas_attempts),
+            (&mut self.validations, a.validations),
+            (&mut self.scanned_entries, a.scanned_entries),
+        ] {
+            if let Some(v) = value {
+                *total = Some(
+                    total
+                        .unwrap_or(0)
+                        .checked_add(v)
+                        .context("counter overflow")?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn check(
+        &self,
+        g: &Group,
+        attempts: u32,
+        conflicts: u32,
+        committed: u32,
+        logs: (usize, usize),
+    ) -> Result<()> {
+        use super::diagnostic::Conflict;
+        let count =
+            |reason: Conflict| u64::from(self.conflicts.get(&reason).copied().unwrap_or_default());
+        let located = count(Conflict::Read)
+            ..=count(Conflict::Read) + count(Conflict::WriteLock) + count(Conflict::Validation);
+        let native = g.backend != "global-try" && attempts > 0;
+        let widen = |&n: &u32| u64::from(n);
+        ensure!(
+            self.attempts == attempts
+                && self.committed == committed
+                && self.conflicts.values().map(widen).sum::<u64>() == u64::from(conflicts)
+                && located.contains(&self.sites.values().map(widen).sum::<u64>())
+                && self
+                    .conflicts
+                    .keys()
+                    .all(|reason| reason.allowed(&g.backend))
+                && self
+                    .conflicts
+                    .values()
+                    .chain(self.sites.values())
+                    .all(|&v| v > 0)
+                && [self.cas_attempts, self.validations, self.scanned_entries]
+                    .iter()
+                    .all(|v| v.is_some() == native)
+                && self.max_read_slots <= logs.0
+                && self.max_write_slots <= logs.1
+                && (self.max_read_slots as u64..=u64::from(attempts) * self.max_read_slots as u64)
+                    .contains(&self.read_slots)
+                && (self.max_write_slots as u64
+                    ..=u64::from(attempts) * self.max_write_slots as u64)
+                    .contains(&self.write_slots),
+            "inconsistent attempt totals"
+        );
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use steady::Occupancy;
     #[test]
     fn thresholds_require_complete_pairs() {
         let mut key = Key {
@@ -517,7 +540,7 @@ mod tests {
         assert!(qualifies(&key, &missing, &range10(1.10), &range10(0.)));
         assert_eq!(ratio(1., 0.), None);
         assert_eq!(
-            percentiles(vec![10, 1, 4, 2]),
+            Times::new(vec![10, 1, 4, 2]).report(),
             [Some(3.), Some(9.1), Some(9.82)]
         );
     }
@@ -539,29 +562,47 @@ mod tests {
             policies: POLICIES,
             input_hash: String::new(),
         };
+        let sample = |overlap: bool, ns: u64, success: bool, reads: u64| Sample {
+            success,
+            ns,
+            phases: json!({
+                "overlap":overlap,
+                "readers":[{"overlap":overlap,"success":reads,"failed":1,"attempts":reads+1,"new_id_reads":0,"capped":false}],
+                "initial":{"status":"exhausted","ns":4,"attempts":1,"conflicts":0},
+                "reserve":{"status":"success","ns":2,"attempts":1,"conflicts":0},
+                "prepare":{"status":"success","ns":2,"attempts":0,"conflicts":0},
+                "publish":{"status":"success","ns":5,"attempts":1,"conflicts":0},
+                "resubmit":{"status":if success {"success"} else {"retry_limit"},"ns":2,"attempts":1,"conflicts":u32::from(!success)}
+            }),
+            ..Sample::default()
+        };
         let mut row = Row {
             elapsed_ns: 1000,
-            samples: vec![
-                Sample {
-                    success: false,
-                    ns: 100,
-                    phases: json!({"overlap":true,"publish":{"status":"success","ns":5},
-                "resubmit":{"status":"retry_limit","ns":2}}),
-                    ..Sample::default()
-                },
-                Sample {
-                    success: true,
-                    ns: 900,
-                    phases: json!({"overlap":false}),
-                    ..Sample::default()
-                },
-            ],
+            samples: vec![sample(true, 100, false, 2), sample(false, 900, true, 9)],
+            resources: json!({"delta":512}),
             ..Row::default()
         };
-        let m = reduce(&group, Policy::FreeList, &vec![], &row)?;
+        let aggregate = Aggregate::collect(&group, &vec![], &row)?;
+        let check =
+            |a: &Aggregate| a.check(&group, Policy::FreeList, row.elapsed_ns, &row.resources);
+        check(&aggregate)?;
+        let mut changed = serde_json::to_value(&aggregate)?;
+        changed["management"]["eligible"]["ns"]["hundredths_ns"] = json!([0, 0, 0]);
+        assert!(check(&serde_json::from_slice(&serde_json::to_vec(&changed)?)?).is_err());
+        let m = aggregate.report(&group, Policy::FreeList, row.elapsed_ns, &row.resources);
         assert_eq!((m.success, m.p95), (Some(0.), Some(100.)));
         let report = &m.details["operations"];
         assert_eq!(report["unconfirmed_overlap"]["success"], 1);
+        assert_eq!(
+            report["eligible"]["readers"],
+            json!({"overlap":1,"success":2,"failed":1,"attempts":3,"new_id_reads":0,"capped":0})
+        );
+        assert_eq!(report["unconfirmed_overlap"]["readers"]["success"], 9);
+        assert_eq!(report["eligible"]["phases"]["resubmit"]["conflicts"], 1);
+        assert_eq!(
+            report["eligible"]["phases"]["publish"]["p50_p95_p99_ns"],
+            json!([5., 5., 5.])
+        );
         assert_eq!(
             report["eligible"]["phases"]["publish"]["statuses"]["success"],
             1
@@ -570,8 +611,40 @@ mod tests {
             report["eligible"]["phases"]["resubmit"]["statuses"]["retry_limit"],
             1
         );
+        // The 10% boundary must give the same decision after a round trip.
+        row.samples[0].ns = 110;
+        let candidate = Aggregate::collect(&group, &vec![], &row)?;
+        let restored: Aggregate = serde_json::from_slice(&serde_json::to_vec(&candidate)?)?;
+        let key = Key {
+            condition: group.condition.clone(),
+            mode: group.mode,
+            backend: group.backend.clone(),
+            writer_id_bits: group.writer_id_bits,
+            policy: Policy::Bitmap,
+        };
+        let root = std::env::temp_dir().join(format!("pool-selection-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let mut selections = Vec::new();
+        for (name, a) in [("live", candidate), ("restored", restored)] {
+            let out = root.join(name);
+            fs::create_dir(&out)?;
+            let metrics = a.report(&group, key.policy, row.elapsed_ns, &row.resources);
+            let pair = Pair::new(&metrics, &m).unwrap();
+            let records = (1..=10).map(|seed| (seed, pair)).collect();
+            aggregates(&out, &Pairs::from([(key.clone(), records)]), Stage::Main)?;
+            let bytes = fs::read(out.join("selection.json"))?;
+            assert_eq!(serde_json::from_slice::<Vec<Value>>(&bytes)?.len(), 1);
+            selections.push(bytes);
+        }
+        assert_eq!(selections[0], selections[1]);
+        fs::remove_dir_all(root)?;
         row.samples[0].phases["overlap"] = json!(false);
-        let missing = reduce(&group, Policy::Bitmap, &vec![], &row)?;
+        let missing = Aggregate::collect(&group, &vec![], &row)?.report(
+            &group,
+            Policy::Bitmap,
+            row.elapsed_ns,
+            &row.resources,
+        );
         assert!(Pair::new(&missing, &m).is_none());
         Ok(())
     }

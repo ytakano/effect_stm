@@ -1,6 +1,6 @@
 //! One independent warmup and one measurement. Only the control signals
 //! and the engine itself communicate between workers in the timed interval.
-use super::{BUDGET, Condition, Job, Mode, N, Request, Row, STRIDE, Worker};
+use super::{BUDGET, Condition, Group, Job, Mode, N, Request, Row, STRIDE, Worker};
 use crate::{
     measure::Clock,
     placement::{self, Environment},
@@ -12,9 +12,8 @@ use nix::sys::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
+    fs,
     hint::{black_box, spin_loop},
-    io::{BufWriter, Write},
     path::Path,
     sync::atomic::{
         AtomicBool, AtomicUsize,
@@ -179,6 +178,7 @@ struct Trial<'a> {
     cpus: Vec<usize>,
     inputs: &'a [Vec<Request>],
     anomaly: &'a Path,
+    anomaly_limit: u64,
     policy: Policy,
 }
 
@@ -335,13 +335,14 @@ impl Trial<'_> {
 }
 
 pub(super) fn run(
-    c: Condition,
+    group: &Group,
     job: &Job,
-    mode: Mode,
     env: &Environment,
     inputs: &[Vec<Request>],
     anomaly: &Path,
 ) -> Result<Row> {
+    let c = group.condition;
+    let mode = group.mode;
     mode.check_build()?;
     ensure!(
         env.line_bytes == 64 && env.cpus.len() >= c.workers,
@@ -357,6 +358,7 @@ pub(super) fn run(
         cpus: env.cpus.iter().take(c.workers).map(|cpu| cpu.id).collect(),
         inputs,
         anomaly,
+        anomaly_limit: group.anomaly_limit(),
         policy,
     };
     macro_rules! stm {

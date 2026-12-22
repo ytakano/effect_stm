@@ -1,5 +1,7 @@
 # I20　区画版 Pool の測定準備と検証
 
+以下は保存形式の変更前の記録。形式3の短縮試験、復旧と容量の検証は[保存容量の検証](evaluation_storage.md)を参照。
+
 [仕様](../plan/pool_evaluation.md)のうち測定準備を、実装 `7a2e530`、Ryzen 9 5900HX の通常起動、
 SMT 有効、Linux x86_64、Stable Rust 1.99.1 で検査した。[再生手順](../bench/evaluation/pool.md)に従って
 通常版と診断版を別々にビルドする。以下の短縮試験から性能の順位は決められない。

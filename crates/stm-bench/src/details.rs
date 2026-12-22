@@ -31,6 +31,30 @@ pub struct Archive {
     pub compression: Compression,
 }
 
+#[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+impl Archive {
+    // A compact pool row retains the digests of the checked raw frame.
+    // Its bytes are only available for the pre-publication check.
+    pub fn check_receipt(&self, expanded: u64, compressed: u64) -> Result<()> {
+        let hash = |s: &str| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        };
+        let c = &self.compression;
+        ensure!(
+            hash(&self.sha256)
+                && hash(&c.compressed_sha256)
+                && c.codec == "zstd"
+                && c.level == LEVEL
+                && (1..=expanded).contains(&c.bytes)
+                && (1..=compressed).contains(&c.compressed_bytes),
+            "invalid raw frame metadata"
+        );
+        Ok(())
+    }
+}
+
 // Only use axes from the validated configuration. Allow for the 1024
 // cells and provenance, per-worker maps/counters, then the request arrays.
 // Latency adds a sample and a possible histogram entry per request.

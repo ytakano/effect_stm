@@ -1,6 +1,8 @@
 //! Host-side benchmark runner, result validation, and aggregation.
 #![forbid(unsafe_code)]
 
+#[cfg(all(feature = "explicit-layout", target_os = "linux"))]
+mod archive_budget;
 mod budget;
 #[cfg(all(feature = "codegen-evaluation", target_os = "linux"))]
 mod codegen;

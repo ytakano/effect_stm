@@ -121,7 +121,7 @@ struct Row {
     resources: Value,
 }
 
-fn plan(options: &[String]) -> Result<()> {
+fn plan(options: &[String], estimate: bool) -> Result<()> {
     let mut args = BTreeMap::new();
     ensure!(
         options.len().is_multiple_of(2),
@@ -133,7 +133,6 @@ fn plan(options: &[String]) -> Result<()> {
             "duplicate option"
         );
     }
-    let out = Path::new(args.remove("--out").context("missing --out")?);
     let source = crate::metadata::Manifest::read_config(&fs::canonicalize(
         args.remove("--config").context("missing --config")?,
     )?)?;
@@ -150,6 +149,21 @@ fn plan(options: &[String]) -> Result<()> {
         "diagnostic" => Mode::Diagnostic,
         _ => bail!("unknown mode"),
     };
+    let workers = if stage == Stage::Smoke {
+        args.remove("--workers").unwrap_or("2").parse()?
+    } else {
+        7
+    };
+    ensure!(matches!(workers, 2 | 7), "smoke supports --workers 2 or 7");
+    let selection = args
+        .remove("--selection")
+        .map(|path| storage::read(Path::new(path), 1 << 20))
+        .transpose()?;
+    if estimate {
+        ensure!(args.is_empty(), "unknown options {args:?}");
+        return schedule::estimate(&source, stage, mode, workers, selection);
+    }
+    let out = Path::new(args.remove("--out").context("missing --out")?);
     mode.check_build()?;
     let placement = match (args.remove("--control-cpu"), args.remove("--worker-cpus")) {
         (None, None) => None,
@@ -164,16 +178,6 @@ fn plan(options: &[String]) -> Result<()> {
         None if stage == Stage::Smoke => 4 << 30,
         None => bail!("specify --storage-bytes"),
     };
-    let workers = if stage == Stage::Smoke {
-        args.remove("--workers").unwrap_or("2").parse()?
-    } else {
-        7
-    };
-    ensure!(matches!(workers, 2 | 7), "smoke supports --workers 2 or 7");
-    let selection = args
-        .remove("--selection")
-        .map(|path| storage::read(Path::new(path), 1 << 20))
-        .transpose()?;
     ensure!(args.is_empty(), "unknown options {args:?}");
     let env = Environment::inspect(placement, workers)?;
     let p = Plan::new(source, stage, mode, env, selection, limit)?;
@@ -190,13 +194,14 @@ fn plan(options: &[String]) -> Result<()> {
 pub(super) fn command(args: &[String]) -> Result<()> {
     match args {
         [cmd] if cmd == "stack" => engine::stack_probe(),
-        [cmd, opts @ ..] if cmd == "plan" => plan(opts),
+        [cmd, opts @ ..] if cmd == "plan" || cmd == "estimate" => plan(opts, cmd == "estimate"),
         [cmd, dir] if cmd == "verify-plan" => {
             let p = storage::load(Path::new(dir))?;
             println!("verified {} planned rows", p.groups.len() * 5);
             Ok(())
         }
         [cmd, flag, dir, output, out] if cmd == "run" && flag == "--plan" && output == "--out" => {
+            storage::separate(Path::new(dir), Path::new(out))?;
             storage::execute(storage::load(Path::new(dir))?, None, Path::new(out))
         }
         [cmd, dir, output, out] if cmd == "resume" && output == "--out" => storage::execute(
@@ -209,7 +214,7 @@ pub(super) fn command(args: &[String]) -> Result<()> {
             summary::write(dirs, Path::new(out))
         }
         _ => bail!(
-            "usage: stm-bench pool plan --config FILE --out DIR [--stage smoke|pilot|main|detail] [--mode throughput|latency|diagnostic] [--workers 2|7] [--selection FILE] [--control-cpu N --worker-cpus LIST] [--storage-bytes N] | stack | verify-plan DIR | run --plan DIR --out NEW | resume DIR --out NEW | verify DIR | summarize DIR... --out NEW"
+            "usage: stm-bench pool plan|estimate --config FILE [--out DIR] [--stage smoke|pilot|main|detail] [--mode throughput|latency|diagnostic] [--workers 2|7] [--selection FILE] [--control-cpu N --worker-cpus LIST] [--storage-bytes N] | stack | verify-plan DIR | run --plan DIR --out NEW | resume DIR --out NEW | verify DIR | summarize DIR... --out NEW"
         ),
     }
 }

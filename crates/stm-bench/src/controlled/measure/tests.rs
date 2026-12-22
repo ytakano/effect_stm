@@ -291,7 +291,7 @@ fn preparation_failure_and_page_faults_preserve_only_recorded_responses() {
         attempts: None,
     };
     let anomaly =
-        std::env::temp_dir().join(format!("controlled-faults-{}.json", std::process::id()));
+        std::env::temp_dir().join(format!("controlled-faults-{}.json.zst", std::process::id()));
     let trial = Trial {
         c,
         mode,
@@ -299,10 +299,12 @@ fn preparation_failure_and_page_faults_preserve_only_recorded_responses() {
         cpus: vec![rustix::thread::sched_getcpu()],
         inputs: &inputs,
         anomaly: &anomaly,
+        anomaly_limit: 65536,
         policy: policy(),
     };
     let saved = || {
-        let json: serde_json::Value = serde_json::from_slice(&fs::read(&anomaly).unwrap()).unwrap();
+        let bytes = zstd::decode_all(std::fs::File::open(&anomaly).unwrap()).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         fs::remove_file(&anomaly).unwrap();
         assert_eq!(json["inputs"], serde_json::to_value(&inputs).unwrap());
         json
@@ -333,6 +335,7 @@ fn preparation_failure_and_page_faults_preserve_only_recorded_responses() {
             let mut row = row.unwrap();
             assert!(!anomaly.exists());
             assert_eq!(row.workers[0].success, 3);
+            crate::controlled::storage::tests::roundtrip(c, mode, &job, &row).unwrap();
             check_layout(c, &job, mode, 3, &row.layout).unwrap();
             row.layout["buffers"][0][0] = row.layout["base"].clone();
             assert!(check_layout(c, &job, mode, 3, &row.layout).is_err());

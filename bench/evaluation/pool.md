@@ -5,7 +5,7 @@ Linux 上で `stm-bench pool` を使う。[設定](pool.toml)の方式・件数�
 7バックエンドのそれぞれで FreeList、Indexed、Bitmap、WorkerFreeList〈7〉、HierarchicalBitmap を比較する。
 通常の確保・解放を系列 A、管理者による区画の追加・回収を系列 B とする。
 
-測定記録は `pool-v2`。版幅と書き手 ID 幅は32に固定する。
+測定記録は `pool-v3`。版幅と書き手 ID 幅は32に固定する。
 予定表の組、保存行、集計キー、詳細条件の `writer_id_bits` は DCTL・DCOTL で32、ほかの方式で `null`。
 幅の異なる計画は再開・集計できない。旧形式の再生には測定時のバイナリを使う。
 発行数の上限は5方式分を合算する。系列 A は予熱と本番のそれぞれで、初期化・状態の読取りと各ワーカー分を数える。
@@ -25,7 +25,7 @@ root=$(mktemp -d target/i20.XXXXXXXX)
 python3 -B bench/evaluation/check_pool.py "$root/check"
 ```
 
-[検査スクリプト](check_pool.py)は3モードの実行、保存、再検査、2回の集計結果の照合と破損時の復旧を行う。
+[検査スクリプト](check_pool.py)には zstd と GNU time が必要。スクリプトは3モードの実行、保存、再検査、2回の集計結果の照合と破損時の復旧を行う。
 7物理コア以上では `python3 -B bench/evaluation/check_pool.py "$root/check7" --workers 7` も使える。
 短縮時は seed 101 のみ。系列 A は単独・均等・偏りのいずれも合計16要求、7人設定では56要求。
 系列 B は管理者単独と1人または6人の読者並走で各2試料。処理率420行、遅延700行、診断700行。
@@ -49,8 +49,11 @@ bin=target/pool/release/stm-bench
   論理 ID は初期化時に1から、要求列で1,000から割り当てる。ワーカー別に SplitMix64 を使い、
   2要求ごとに push と pop の順を決める。0番の最初の操作は push に固定する。
 - バックエンド・条件・試行上限・モード・seed ごとに5方式を1組とする。
-  `group-NNNN/0.json.zst` から `4.json.zst` に入力、応答、停止後の状態と資源量を保存する。
-  5行の検査後に圧縮ファイルの SHA-256 一覧を `complete.json` として保存する。
+  `group-NNNN/raw-0.json.zst` から `raw-4.json.zst` に入力、応答、停止後の状態と資源量を一時保存する。
+  5行を読み直して入力と状態を検査し、再計算した値を実行直後の集計と照合する。
+  `0.json.zst` から `4.json.zst` に集計と原記録の長さ・ハッシュを保存して再読し、
+  圧縮前後の長さと SHA-256 の一覧 `complete.json` まで同期してから原記録を削除する。
+  検査に失敗した場合は作成済みの原記録を残す。削除途中の中断で原記録が残った組も未完了とする。
   再開時は元記録を保持し、正常な組をコピーして未完了・破損組の全5行を取り直す。
   `run.json` に再開元と取り直し理由が残る。入力ディレクトリ内への出力は拒否する。
 - `verify` は欠落・破損を検出すると失敗する。`summarize` は同じ段階・配置・ビルドの結果を
@@ -65,6 +68,20 @@ bin=target/pool/release/stm-bench
   並走時は全読者の実行区間が管理操作または解放確認と交差し、読者の上限にも達していない試料を使う。
   不成立分は `unconfirmed_overlap` に分ける。1方式でも有効試料がなければ5方式ともその seed を対比較に使わない。
   診断版は内部イベント直後に時計を読み、通常版は API 応答で解放を確認した時刻を使う。
+
+正常終了後に再現できるのは保存した件数、診断・資源量、各遅延の p50・p95・p99（補間値を 1/100 ns 単位の整数で保持）と、
+これらから作る表・選定結果。要求別の応答、終端状態の再検証、任意の分位点の再計算はできない。
+
+## 保存容量の見積もり
+
+```sh
+target/pool/release/stm-bench pool estimate --config bench/evaluation/pool.toml --stage detail --mode diagnostic
+```
+
+`pilot`・`main`・`detail` の各モードで実行する。`detail` の見積もりは選定前なら全条件を仮定する。
+選定後は `estimate` と `plan` に同じ `--selection FILE` を渡す。
+集計行の圧縮上限は32 KiB、展開上限は512 KiB。原記録には別の上限を設け、最大1組と超過1行の差額を計上する。
+[予約額の内訳と実測](../../docs/evaluation_storage.md)を参照。
 
 ## 専用起動での予定表
 

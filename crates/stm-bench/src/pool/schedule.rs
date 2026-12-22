@@ -1,5 +1,6 @@
 //! Freeze logical input, treatment order and binary identities before execution.
 use super::*;
+use crate::archive_budget::{Estimate, FILE_OVERHEAD, frame_space};
 use crate::input::{SplitMix64, check_counter_bound};
 
 const CONFIG: &str = include_str!("../../../../bench/evaluation/pool.toml");
@@ -148,6 +149,16 @@ fn groups(
     workers: usize,
     selection: Option<&[Selection]>,
 ) -> Result<Vec<Group>> {
+    matrix(stage, mode, workers, selection, true)
+}
+
+fn matrix(
+    stage: Stage,
+    mode: Mode,
+    workers: usize,
+    selection: Option<&[Selection]>,
+    hash_inputs: bool,
+) -> Result<Vec<Group>> {
     ensure!(
         (stage == Stage::Detail) == selection.is_some(),
         "only detail requires --selection"
@@ -185,13 +196,17 @@ fn groups(
                 c.requests.iter_mut().for_each(|n| *n *= 8);
                 c.samples *= 8;
             }
-            let input_hash = hash(&(
-                c.kind,
-                c.initial_free,
-                &c.requests,
-                c.readers,
-                generate(&c, seed),
-            ))?;
+            let input_hash = if hash_inputs {
+                hash(&(
+                    c.kind,
+                    c.initial_free,
+                    &c.requests,
+                    c.readers,
+                    generate(&c, seed),
+                ))?
+            } else {
+                String::new()
+            };
             for backend in order(BACKENDS, index) {
                 for attempts in if index < 5 { [1, 8] } else { [8, 1] } {
                     let mut base = case.clone();
@@ -226,6 +241,24 @@ fn groups(
 }
 
 impl Group {
+    pub(super) fn compact_limit(&self) -> u64 {
+        32 << 10
+    }
+
+    fn temporary(&self) -> u64 {
+        5 * (self.compressed_limit() + FILE_OVERHEAD)
+    }
+
+    fn overflow(&self) -> u64 {
+        // One raw row can exceed the compression allowance. Preserve it,
+        // but stop before another one is created.
+        frame_space(self.row_limit()).saturating_sub(self.compressed_limit())
+    }
+
+    pub(super) fn group_limit(&self) -> u64 {
+        5 * self.compact_limit() + 7 * FILE_OVERHEAD + self.temporary() + self.overflow()
+    }
+
     // Budget the compressed representation independently of the decoder cap.
     // Pilot runs must confirm these allowances before using the same protocol.
     pub(super) fn compressed_limit(&self) -> u64 {
@@ -250,6 +283,76 @@ impl Group {
     }
 }
 
+fn validate(source: &str) -> Result<()> {
+    // v1 fixes all axes. Reject even plausible edits to avoid mixing protocols.
+    let source = toml::from_str::<toml::Value>(source)?;
+    ensure!(
+        source == toml::from_str::<toml::Value>(CONFIG)?
+            && source["version_bits"].as_integer() == Some(32)
+            && source["writer_id_bits"].as_integer() == Some(32),
+        "expected pool protocol v1"
+    );
+
+    Ok(())
+}
+
+fn budget(groups: &[Group]) -> Result<Estimate> {
+    let mut budget = Estimate::new();
+    let mut old = 64 << 20;
+    for g in groups {
+        budget.group(
+            5,
+            g.compact_limit(),
+            g.temporary(),
+            g.overflow(),
+            g.row_limit(),
+        )?;
+        old += 10 * (g.compressed_limit() + 8192);
+    }
+    budget.finish(old)
+}
+
+fn all_selections() -> Vec<Selection> {
+    let mut selections = Vec::new();
+    for backend in BACKENDS {
+        for mut condition in cases(false, 7) {
+            for attempts in [1, 8] {
+                condition.attempts = attempts;
+                selections.push(Selection {
+                    backend: backend.into(),
+                    writer_id_bits: crate::writer::bits(backend, 32),
+                    condition: condition.clone(),
+                    reasons: vec!["capacity estimate only".into()],
+                });
+            }
+        }
+    }
+    selections
+}
+
+pub(super) fn estimate(
+    source: &str,
+    stage: Stage,
+    mode: Mode,
+    workers: usize,
+    selection: Option<Vec<Selection>>,
+) -> Result<()> {
+    validate(source)?;
+    let all = stage == Stage::Detail && selection.is_none();
+    let selection = if all {
+        Some(all_selections())
+    } else {
+        selection
+    };
+    let groups = matrix(stage, mode, workers, selection.as_deref(), false)?;
+    println!(
+        "{}",
+        serde_json::json!({"stage":stage,"mode":mode,"all_selected_example":all,
+        "budget":budget(&groups)?})
+    );
+    Ok(())
+}
+
 fn programs() -> BTreeMap<Policy, Value> {
     POLICIES
         .into_iter()
@@ -268,7 +371,7 @@ impl Plan {
     ) -> Result<Self> {
         let binary = crate::metadata::binary_sha256()?;
         let mut p = Self {
-            schema: "pool-v2".into(),
+            schema: "pool-v3".into(),
             source,
             stage,
             mode,
@@ -288,16 +391,9 @@ impl Plan {
         Ok(p)
     }
     pub(super) fn resolve(&mut self) -> Result<()> {
-        // v1 fixes all axes. Reject even plausible edits to avoid mixing protocols.
-        let source = toml::from_str::<toml::Value>(&self.source)?;
+        validate(&self.source)?;
         ensure!(
-            source == toml::from_str::<toml::Value>(CONFIG)?
-                && source["version_bits"].as_integer() == Some(32)
-                && source["writer_id_bits"].as_integer() == Some(32),
-            "expected pool protocol v1"
-        );
-        ensure!(
-            self.schema == "pool-v2"
+            self.schema == "pool-v3"
                 && self.programs == programs()
                 && self.compiler == env!("GENERATOR_REVISION")
                 && self.revision == env!("POOL_SOURCE"),
@@ -319,12 +415,7 @@ impl Plan {
             self.env.cpus.len(),
             self.selection.as_deref(),
         )?;
-        self.storage_bytes = 64 * 1024 * 1024
-            + self
-                .groups
-                .iter()
-                .map(|g| 10 * (g.compressed_limit() + 8192))
-                .sum::<u64>();
+        self.storage_bytes = budget(&self.groups)?.storage_bytes;
         ensure!(
             self.storage_bytes <= self.limit,
             "estimated {} bytes exceed limit {}",
@@ -375,6 +466,25 @@ mod tests {
             count_ids(&mut ids, 32, &c)?;
             assert!(ids.add(32, &[1]).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reserve_one_temporary_group_per_run_and_recovery() -> Result<()> {
+        let all = all_selections();
+        let groups = matrix(Stage::Detail, Mode::Diagnostic, 7, Some(&all), false)?;
+        let b = budget(&groups)?;
+        assert_eq!(b.rows, 7000);
+        assert_eq!(b.storage_bytes, b.recovery_bytes * 2);
+        assert_eq!(
+            b.temporary_bytes,
+            groups.iter().map(Group::temporary).max().unwrap()
+        );
+        assert!(b.storage_bytes < b.v2_storage_bytes);
+        assert!(groups.iter().all(|g| g.group_limit() <= b.recovery_bytes));
+        let subset = matrix(Stage::Detail, Mode::Diagnostic, 7, Some(&all[..1]), false)?;
+        assert_eq!(budget(&subset)?.rows, 50);
+        assert!(budget(&subset)?.storage_bytes < b.storage_bytes);
         Ok(())
     }
 
