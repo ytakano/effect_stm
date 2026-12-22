@@ -256,6 +256,15 @@ impl Manifest {
         );
         let count = source.workers.iter().copied().max().unwrap_or_default();
         let environment = Environment::inspect(placement, count)?;
+        Self::with_environment(source_sha256, source, mode, environment)
+    }
+
+    pub(crate) fn with_environment(
+        source_sha256: String,
+        source: Config,
+        mode: Mode,
+        environment: Environment,
+    ) -> Result<Self> {
         let config = source.resolve(mode, environment.cpus.len())?;
         let build = Build::inspect()?;
         let g05 = Audit::current(&build.binary_sha256)?;

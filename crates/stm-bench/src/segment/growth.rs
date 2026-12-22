@@ -4,7 +4,23 @@ use super::*;
 use stm::{Attempt, segmented::header, spi::SegmentedStore};
 use stm_host::{CancelCause, Spare, TrimManager, TrimOutcome};
 
-#[derive(Default, Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Growth {
+    stages: Stages,
+    responses: Vec<Outcome>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Outcome {
+    attempts: u32,
+    conflicts: u32,
+    returned: Option<u32>,
+    before_cleanup: Option<[u32; 22]>,
+    stopped: Image,
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Stages {
     initial: Vec<u64>,
     reserve: Vec<u64>,
@@ -17,12 +33,12 @@ struct Stages {
     trim: Vec<u64>,
     reclaim: Vec<u64>,
 }
-pub(super) fn measure<B: SegmentedBackend>(job: &Job, input: &[Op]) -> Result<Value> {
+pub(super) fn measure<B: SegmentedBackend>(job: &Job, input: &[Op]) -> Result<Growth> {
     thread::scope(|s| {
         thread::Builder::new()
             .stack_size(STACK)
             .spawn_scoped(s, move || {
-                run::<B>(job, input)?;
+                run::<B>(job, input)?.check::<B>(job, input)?;
                 run::<B>(job, input)
             })?
             .join()
@@ -30,10 +46,11 @@ pub(super) fn measure<B: SegmentedBackend>(job: &Job, input: &[Op]) -> Result<Va
     })
 }
 
-fn run<B: SegmentedBackend>(job: &Job, input: &[Op]) -> Result<Value> {
+fn run<B: SegmentedBackend>(job: &Job, input: &[Op]) -> Result<Growth> {
     pin(job.cpus[0])?;
     let mut manager = Manager::<B>::new(job.policy()).unwrap();
     let mut stages = Stages::default();
+    let mut responses = Vec::with_capacity(input.len());
     let grow = job.workload == Workload::Grow;
     let mut trim = grow.then(|| Db::<B>::trim_manager::<24, 12>(job.policy(), 2).unwrap());
     for &op in input {
@@ -70,6 +87,8 @@ fn run<B: SegmentedBackend>(job: &Job, input: &[Op]) -> Result<Value> {
         let prepare = ns(t);
         let prepared = result.map_err(|e| anyhow!("{e:?}"))?;
         let t = Instant::now();
+        let mut attempts = first.attempts + reserve.attempts;
+        let returned;
         if grow {
             let report = prepared.publish(&mut manager);
             let publish = ns(t);
@@ -86,10 +105,14 @@ fn run<B: SegmentedBackend>(job: &Job, input: &[Op]) -> Result<Value> {
                 (user.attempts, user.conflicts, user.result) == (1, 0, Ok(x)),
                 "resubmission"
             );
+            returned = user.result.ok();
+            attempts += report.attempts + user.attempts;
             stages.publish.push(publish);
         } else {
             let report = prepared.cancel(&mut manager);
             let now = Instant::now();
+            returned = None;
+            attempts += report.attempts;
             stages.cancel.push((now - t).as_nanos() as u64);
             stages.whole.push((now - start).as_nanos() as u64);
             ensure!(
@@ -102,17 +125,89 @@ fn run<B: SegmentedBackend>(job: &Job, input: &[Op]) -> Result<Value> {
         stages.initial.push(initial);
         stages.reserve.push(reserve_ns);
         stages.prepare.push(prepare);
-        if let Some(trim) = &mut trim {
-            cleanup(&db, trim, &mut stages, x, policy, &mut cx)?;
-        }
-        db.finish(job.workload)?.pair(None, TOTAL)?;
+        let before_cleanup = if let Some(trim) = &mut trim {
+            Some(cleanup(&db, trim, &mut stages, x, policy, &mut cx)?)
+        } else {
+            None
+        };
+        let conflicts = first.conflicts + reserve.conflicts;
+        let stopped = db.finish(job.workload)?;
+        responses.push(Outcome {
+            attempts,
+            conflicts,
+            returned,
+            before_cleanup,
+            stopped,
+        });
     }
-    let terminal = if grow { "success" } else { "cancelled" };
-    let n = input.len();
-    Ok(
-        json!({"elapsed_ns":stages.whole.iter().sum::<u64>(),"requests":n,"successes":n,"terminals":{(terminal):n},"latency_ns":stages.whole,
+    Ok(Growth { stages, responses })
+}
+
+impl Growth {
+    pub(super) fn check<B: SegmentedBackend>(&self, job: &Job, input: &[Op]) -> Result<Value> {
+        let stages = &self.stages;
+        let grow = job.workload == Workload::Grow;
+        let n = input.len();
+        ensure!(self.responses.len() == n, "missing growth outcome");
+        for (times, active) in [
+            (&stages.initial, true),
+            (&stages.reserve, true),
+            (&stages.prepare, true),
+            (&stages.whole, true),
+            (&stages.publish, grow),
+            (&stages.resubmit, grow),
+            (&stages.cancel, !grow),
+            (&stages.pop, grow),
+            (&stages.trim, grow),
+            (
+                &stages.reclaim,
+                grow && B::ID != stm_backends::GlobalLock::ID,
+            ),
+        ] {
+            ensure!(
+                times.len() == if active { n } else { 0 },
+                "growth stage count"
+            );
+        }
+        let mut elapsed = 0u64;
+        for (i, (response, &op)) in self.responses.iter().zip(input).enumerate() {
+            let Op::Push(x) = op else {
+                bail!("unexpected growth input")
+            };
+            ensure!(
+                response.returned == grow.then_some(x)
+                    && response.attempts == if grow { 4 } else { 3 }
+                    && response.conflicts == 0,
+                "growth response"
+            );
+            ensure!(
+                response.before_cleanup == grow.then(|| published::<B>(x)),
+                "growth published image"
+            );
+            response.stopped.validate::<B>(job)?;
+            response.stopped.pair(None, TOTAL)?;
+            let parts = u128::from(stages.initial[i])
+                + u128::from(stages.reserve[i])
+                + u128::from(stages.prepare[i])
+                + if grow {
+                    u128::from(stages.publish[i]) + u128::from(stages.resubmit[i])
+                } else {
+                    u128::from(stages.cancel[i])
+                };
+            ensure!(
+                parts <= u128::from(stages.whole[i]) && stages.whole[i] > 0,
+                "growth duration"
+            );
+            elapsed = elapsed
+                .checked_add(stages.whole[i])
+                .context("elapsed overflow")?;
+        }
+        let terminal = if grow { "success" } else { "cancelled" };
+        Ok(
+            json!({"elapsed_ns":elapsed,"requests":n,"successes":n,"terminals":{(terminal):n},"latency_ns":stages.whole,
             "extra":{"attempts":n*if grow {4}else{3},"conflicts":0,"stages_ns":stages,"resubmission_limit":1}}),
-    )
+        )
+    }
 }
 
 // Inspect the full committed header and both nodes before any cleanup.
@@ -124,27 +219,19 @@ fn cleanup<B: SegmentedBackend>(
     x: u32,
     policy: Policy,
     cx: &mut seglist::Context<B, R, W>,
-) -> Result<()> {
+) -> Result<[u32; 22]> {
     let info = db.storage_info().map_err(|e| anyhow!("{e:?}"))?;
     ensure!(
         (info.published, info.high_water, info.retiring_bytes) == (2, 2, 0),
         "growth ownership"
     );
-    let budget = Db::<B>::budget_for(2).unwrap();
-    let mut expected = [0; 22];
-    expected[header::ROOT] = 6;
-    expected[header::PUBLISHED] = 2;
-    expected[header::EPOCH] = 1;
-    expected[header::TABLE_GENERATION] = 1;
-    for i in [header::USED_BYTES, header::BUDGET] {
-        expected[i] = budget as u32;
-        expected[i + 1] = (budget >> 32) as u32;
-    }
-    expected[14..].copy_from_slice(&[3, TOTAL, TOTAL, 0, 3, x, x, 5]);
+    let expected = published::<B>(x);
+    let mut observed = [0; 22];
     let mut scratch = B::scratch::<22, 0>();
     let mut tx = db.begin(&mut scratch).map_err(|e| anyhow!("{e:?}"))?;
     for (slot, value) in expected.into_iter().enumerate() {
-        ensure!(tx.read(slot) == Ok(value), "growth image slot {slot}");
+        observed[slot] = tx.read(slot).map_err(|e| anyhow!("{e:?}"))?;
+        ensure!(observed[slot] == value, "growth image slot {slot}");
     }
     tx.abort();
     let t = Instant::now();
@@ -186,5 +273,20 @@ fn cleanup<B: SegmentedBackend>(
     } else {
         ensure!(report.result == Ok(removed), "immediate reclaim");
     }
-    Ok(())
+    Ok(observed)
+}
+
+fn published<B: SegmentedBackend>(x: u32) -> [u32; 22] {
+    let budget = Db::<B>::budget_for(2).unwrap();
+    let mut expected = [0; 22];
+    expected[header::ROOT] = 6;
+    expected[header::PUBLISHED] = 2;
+    expected[header::EPOCH] = 1;
+    expected[header::TABLE_GENERATION] = 1;
+    for i in [header::USED_BYTES, header::BUDGET] {
+        expected[i] = budget as u32;
+        expected[i + 1] = (budget >> 32) as u32;
+    }
+    expected[14..].copy_from_slice(&[3, TOTAL, TOTAL, 0, 3, x, x, 5]);
+    expected
 }

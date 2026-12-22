@@ -154,6 +154,7 @@ impl<B: Backend> List for Fixed<B> {
             root: raw[0],
             tail: raw[1],
             head: raw[10],
+            header: None,
             free: None,
             cells: raw[2..10].to_vec(),
         })
@@ -189,6 +190,38 @@ impl<B: SegmentedBackend> List for Db<B> {
             "segment ownership"
         );
         let (raw, cells) = self.into_values().map_err(|e| anyhow!("{e:?}"))?;
+        let cells: Vec<_> = cells.collect();
+        ensure!(cells.len() == 4 * k, "segment size");
+        Ok(Image {
+            root: raw[ROOT],
+            tail: raw[TAIL],
+            head: raw[HEAD],
+            header: Some(raw),
+            free: Some(raw[FREE]),
+            cells,
+        })
+    }
+}
+
+impl Image {
+    pub(super) fn validate<B: SegmentedBackend>(&self, job: &Job) -> Result<()> {
+        use stm::segmented::header::*;
+        let workload = job.workload;
+        let k = if workload.management() { 1 } else { 2 };
+        let high = if workload == Workload::Cancel { 1 } else { 2 };
+        ensure!(self.cells.len() == k * 4, "node count");
+        if job.store == "fixed" {
+            ensure!(self.header.is_none() && self.free.is_none(), "fixed header");
+            return Ok(());
+        }
+        let raw = self.header.context("missing segment header")?;
+        ensure!(
+            self.root == raw[ROOT]
+                && self.tail == raw[TAIL]
+                && self.head == raw[HEAD]
+                && self.free == Some(raw[FREE]),
+            "header disagrees with nodes"
+        );
         let mut expected = [0u32; 14];
         for i in [ROOT, HEAD, FREE] {
             expected[i] = raw[i];
@@ -197,8 +230,11 @@ impl<B: SegmentedBackend> List for Db<B> {
         expected[EPOCH] = u32::from(workload.management());
         expected[TABLE_GENERATION] = 2 * u32::from(workload == Workload::Grow);
         for (index, value) in [
-            (USED_BYTES, Self::budget_for_state(high, k, false).unwrap()),
-            (BUDGET, Self::budget_for(2).unwrap()),
+            (
+                USED_BYTES,
+                Db::<B>::budget_for_state(high, k, false).unwrap(),
+            ),
+            (BUDGET, Db::<B>::budget_for(2).unwrap()),
         ] {
             expected[index] = value as u32;
             expected[index + 1] = (value >> 32) as u32;
@@ -207,14 +243,7 @@ impl<B: SegmentedBackend> List for Db<B> {
             raw == expected,
             "segment header or budget mismatch: {raw:?}"
         );
-        let cells: Vec<_> = cells.collect();
-        ensure!(cells.len() == 4 * k, "segment size");
-        Ok(Image {
-            root: raw[ROOT],
-            tail: raw[TAIL],
-            head: raw[HEAD],
-            free: Some(raw[FREE]),
-            cells,
-        })
+
+        Ok(())
     }
 }

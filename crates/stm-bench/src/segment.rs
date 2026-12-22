@@ -47,7 +47,7 @@ impl Workload {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Job {
     backend: String,
@@ -62,7 +62,7 @@ struct Job {
     sync: String,
     control: Option<usize>,
 }
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 enum Op {
     Sum,
     Replace(u32),
@@ -123,21 +123,62 @@ impl Job {
     }
 }
 
-pub(crate) fn sample(args: &[String]) -> Result<()> {
-    let [spec] = args else {
-        bail!("expected one segment job")
-    };
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Raw {
+    job: Job,
+    build_id: String,
+    inputs: Vec<Vec<Op>>,
+    data: Data,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Data {
+    Normal(Normal),
+    Growth(growth::Growth),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Normal {
+    workers: Vec<Worker>,
+    elapsed_ns: u64,
+    page_faults: [i64; 2],
+    image: Image,
+}
+
+pub(crate) fn sample(spec: &str, replay: bool) -> Result<()> {
     let job: Job = serde_json::from_str(spec)?;
     job.validate()?;
-    if let Some(cpu) = job.control {
-        pin(cpu)?;
-    }
-    let result = dispatch(&job)?;
+    let build_id = crate::hash(&crate::metadata::Build::inspect()?)?;
+    let inputs = job.inputs();
+    let (mut result, archive) = if replay {
+        let (raw, archive) = crate::ordering::load_raw::<Raw>()?;
+        ensure!(
+            raw.job == job && raw.build_id == build_id && raw.inputs == inputs,
+            "segment recording mismatch"
+        );
+        (dispatch(&job, &inputs, Some(raw.data))?.0, archive)
+    } else {
+        if let Some(cpu) = job.control {
+            pin(cpu)?;
+        }
+        let (result, data) = dispatch(&job, &inputs, None)?;
+        let archive = crate::ordering::save_raw(&Raw {
+            job,
+            build_id: build_id.clone(),
+            inputs,
+            data,
+        })?;
+        (result, archive)
+    };
+    result["archive"] = json!(archive);
+    result["build_id"] = json!(build_id);
     println!("{result}");
     Ok(())
 }
 
-fn dispatch(job: &Job) -> Result<Value> {
+fn dispatch(job: &Job, inputs: &[Vec<Op>], saved: Option<Data>) -> Result<(Value, Data)> {
     use stm_backends::*;
     macro_rules! backend {
         ($normal:ty,$diagnostic:ty) => {{
@@ -145,7 +186,7 @@ fn dispatch(job: &Job) -> Result<Value> {
             type B = diagnostic::Probe<$diagnostic>;
             #[cfg(not(feature = "diagnostic"))]
             type B = $normal;
-            trial::<B>(job)
+            trial::<B>(job, inputs, saved)
         }};
     }
     match (job.backend.as_str(), job.bits) {
@@ -160,8 +201,11 @@ fn dispatch(job: &Job) -> Result<Value> {
     }
 }
 
-fn trial<B: SegmentedBackend>(job: &Job) -> Result<Value> {
-    let inputs = job.inputs();
+fn trial<B: SegmentedBackend>(
+    job: &Job,
+    inputs: &[Vec<Op>],
+    saved: Option<Data>,
+) -> Result<(Value, Data)> {
     let fixed = job.store == "fixed";
     macro_rules! programs {
         ($m:ident,$($op:ident),*)=>{{
@@ -179,12 +223,19 @@ fn trial<B: SegmentedBackend>(job: &Job) -> Result<Value> {
     } else {
         programs!(seglist, push, pop, sum, replace_pair)
     };
-    let mut row = if job.workload.management() {
-        growth::measure::<B>(job, &inputs[0])?
-    } else if fixed {
-        normal::<Fixed<B>>(job, &inputs)?
-    } else {
-        normal::<Db<B>>(job, &inputs)?
+    let data = match saved {
+        Some(data) => data,
+        None if job.workload.management() => Data::Growth(growth::measure::<B>(job, &inputs[0])?),
+        None if fixed => Data::Normal(normal::<Fixed<B>>(job, inputs)?),
+        None => Data::Normal(normal::<Db<B>>(job, inputs)?),
+    };
+    let mut row = match &data {
+        Data::Growth(growth) if job.workload.management() => growth.check::<B>(job, &inputs[0])?,
+        Data::Normal(r) if !job.workload.management() => {
+            r.image.validate::<B>(job)?;
+            r.check(job, inputs)?
+        }
+        _ => bail!("unexpected segment record kind"),
     };
     let k = if job.workload.management() { 1 } else { 2 };
     let base = Db::<B>::budget_for(0).unwrap();
@@ -214,7 +265,7 @@ fn trial<B: SegmentedBackend>(job: &Job) -> Result<Value> {
         "trim_manager_bytes":if job.workload==Workload::Grow {size_of::<stm_host::TrimManager<B,24,12>>()+2*size_of::<u32>()}else{0},
         "cleanup_scratch_bytes":if job.workload==Workload::Grow {size_of::<B::Scratch<22,0>>()}else{0}
     });
-    Ok(row)
+    Ok((row, data))
 }
 
 #[derive(Default)]
@@ -261,18 +312,43 @@ fn execute<D: List>(db: &D, cx: &mut D::Cx, op: Op, policy: Policy) -> Response 
     db.request(cx, op, policy)
 }
 
-#[derive(Default)]
-struct Slot {
-    report: Option<Response>,
-    ns: u64,
+#[derive(Serialize, Deserialize, Clone, Copy)]
+enum Failure {
+    Blocked,
+    Exhausted { owner: usize, required: u32 },
+    Retry(crate::measure::Reason),
+    Unexpected,
 }
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Slot {
+    result: Option<Result<u32, Failure>>,
+    attempts: u32,
+    conflicts: u32,
+    ns: Option<u64>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Worker {
-    finish: Instant,
     slots: Vec<Slot>,
     diagnostics: Value,
 }
-
-fn run<D: List>(job: &Job, inputs: &[Vec<Op>]) -> Result<Value> {
+impl Normal {
+    fn check(&self, job: &Job, inputs: &[Vec<Op>]) -> Result<Value> {
+        ensure!(
+            self.elapsed_ns > 0
+                && self.page_faults.iter().all(|&x| x >= 0)
+                && self.workers.len() == inputs.len()
+                && self.workers.iter().all(|w| w.slots.len() == job.requests),
+            "invalid worker or elapsed data"
+        );
+        let mut row = check::normal(job, inputs, &self.workers, &self.image)?;
+        row["elapsed_ns"] = json!(self.elapsed_ns);
+        row["extra"]["page_faults"] = json!(self.page_faults);
+        Ok(row)
+    }
+}
+fn run<D: List>(job: &Job, inputs: &[Vec<Op>]) -> Result<Normal> {
     let db = D::new();
     let policy = job.policy();
     let mut setup = D::context();
@@ -314,14 +390,16 @@ fn run<D: List>(job: &Job, inputs: &[Vec<Op>]) -> Result<Value> {
             .collect::<Result<Vec<_>>>()?;
         Ok((times, workers))
     })?;
-    let end = workers.iter().map(|w| w.finish).max().unwrap();
-    let mut row = check::normal(job, inputs, &workers, db.finish(job.workload)?)?;
-    row["elapsed_ns"] = json!((end - start).as_nanos());
-    row["extra"]["page_faults"] = json!([minor, major]);
-    Ok(row)
+    let end = workers.iter().map(|w| w.0).max().unwrap();
+    Ok(Normal {
+        workers: workers.into_iter().map(|w| w.1).collect(),
+        elapsed_ns: (end - start).as_nanos() as u64,
+        page_faults: [minor, major],
+        image: db.finish(job.workload)?,
+    })
 }
-fn normal<D: List>(job: &Job, inputs: &[Vec<Op>]) -> Result<Value> {
-    run::<D>(job, inputs)?;
+fn normal<D: List>(job: &Job, inputs: &[Vec<Op>]) -> Result<Normal> {
+    run::<D>(job, inputs)?.check(job, inputs)?;
     run::<D>(job, inputs)
 }
 fn ns(start: Instant) -> u64 {
@@ -336,7 +414,7 @@ fn worker<D: List>(
     cpu: usize,
     mode: Mode,
     policy: Policy,
-) -> Result<Worker> {
+) -> Result<(Instant, Worker)> {
     let guard = Cancel(gate);
     pin(cpu)?;
     let mut cx = D::context();
@@ -350,8 +428,17 @@ fn worker<D: List>(
         }
         let before = (mode == Mode::Latency).then(Instant::now);
         let report = execute(db, &mut cx, op, policy);
-        slot.ns = before.map_or(0, ns);
-        slot.report = Some(report);
+        slot.ns = before.map(ns);
+        slot.attempts = report.attempts;
+        slot.conflicts = report.conflicts;
+        slot.result = Some(report.result.map_err(|e| match e {
+            SegmentedError::Stm(Error::RetryLimit { last }) => Failure::Retry(last.into()),
+            SegmentedError::Stm(Error::WouldBlock) => Failure::Blocked,
+            SegmentedError::PoolExhausted { owner, required } => {
+                Failure::Exhausted { owner, required }
+            }
+            _ => Failure::Unexpected,
+        }));
         if let Some(t) = &turn {
             t.pass();
         }
@@ -364,11 +451,7 @@ fn worker<D: List>(
     let diagnostics = json!({"cas_attempts":c.cas_attempts,"validations":c.validations,"scanned_entries":c.scanned_entries});
     #[cfg(feature = "diagnostic")]
     let diagnostics = json!({"backend":diagnostics,"spi":diagnostic::take()});
-    Ok(Worker {
-        finish,
-        slots,
-        diagnostics,
-    })
+    Ok((finish, Worker { slots, diagnostics }))
 }
 #[cfg(test)]
 mod tests;

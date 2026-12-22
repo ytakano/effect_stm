@@ -1,10 +1,11 @@
 //! Isolated WM3 probes. Only this entry point enables a synchronized handoff.
 use crate::{
+    details::{self, Archive},
     hash,
     input::{EXTENDED_R, Mode, Workload},
     measure::{Terminal, lookup},
     metadata::Manifest,
-    placement::Placement,
+    placement::{Environment, Placement},
     verify::Trial,
 };
 use anyhow::{Result, ensure};
@@ -25,6 +26,58 @@ pub fn command(args: &[String]) -> Result<()> {
         .status()?;
     ensure!(status.success(), "comparison failed: {status}");
     Ok(())
+}
+
+// The patched executable must never be used as a regular SeqCst runner.
+pub fn check_candidate(candidate: Option<&str>, args: &[String]) -> Result<()> {
+    let Some(id) = candidate.filter(|&name| name != "baseline") else {
+        return Ok(());
+    };
+    match args {
+        [command] if matches!(command.as_str(), "writer-id-bits" | "variant-build") => Ok(()),
+        [cmd, action, spec]
+            if matches!(cmd.as_str(), "segment" | "ordering")
+                && matches!(action.as_str(), "sample" | "replay") =>
+        {
+            let job: serde_json::Value = serde_json::from_str(spec)?;
+            let backend = match id {
+                "global" => "global-try",
+                "tl2" => "tl2-bounded",
+                "norec" => "norec-bounded",
+                "dctl" => "dctl-bounded",
+                "dcotl" => "dcotl-bounded",
+                "2plsf-release" => "2plsf-bounded",
+                "multiverse" => "multiverse-bounded",
+                _ => anyhow::bail!("unknown WM2 candidate"),
+            };
+            ensure!(
+                job["backend"] == backend && job["sync"] == "handoff",
+                "candidate outside validated handoff"
+            );
+            Ok(())
+        }
+        _ => anyhow::bail!("isolated Release binary only supports its synchronized comparison"),
+    }
+}
+
+fn raw_path() -> Result<std::path::PathBuf> {
+    Ok(std::env::var("STM_COMPARISON_RAW")?.into())
+}
+
+pub fn save_raw(value: &impl serde::Serialize) -> Result<Archive> {
+    let file = std::fs::File::create_new(raw_path()?)?;
+    let archive = details::write(&file, value)?;
+    file.sync_all()?;
+    Ok(archive)
+}
+
+pub fn load_raw<T: serde::de::DeserializeOwned>() -> Result<(T, Archive)> {
+    let archive: Archive = serde_json::from_reader(std::io::stdin().lock())?;
+    // The external schedule additionally enforces the experiment-specific
+    // bound. Cap decoding even for a direct, malformed replay invocation.
+    let (value, sha) = details::load(&raw_path()?, &archive.compression, 1 << 30)?;
+    ensure!(sha == archive.sha256, "raw observations changed");
+    Ok((value, archive))
 }
 
 // Use a single token for the entire request (including retries). Release
@@ -100,7 +153,7 @@ struct Probe {
     sync: String,
 }
 
-pub fn sample(spec: &str) -> Result<()> {
+pub fn sample(spec: &str, replay: bool) -> Result<()> {
     let p: Probe = serde_json::from_str(spec)?;
     let mut backend = lookup(&p.backend, p.bits)?;
     ensure!(
@@ -144,15 +197,34 @@ pub fn sample(spec: &str) -> Result<()> {
         ordering: "seq_cst".into(),
         backoff: "none".into(),
     };
-    let manifest = Manifest::from_config(
-        hash(&config)?,
-        config,
-        p.mode,
-        Some(Placement {
-            control: p.control,
-            workers: p.cpus,
-        }),
-    )?;
+    p.mode.check_build()?;
+    let saved = if replay {
+        Some(load_raw::<(
+            Environment,
+            crate::input::Input,
+            crate::measure::Measurement,
+        )>()?)
+    } else {
+        None
+    };
+    let environment = if let Some(((env, _, _), _)) = &saved {
+        env.check(true)?;
+        ensure!(
+            env.control.as_ref().map(|cpu| cpu.id) == Some(p.control)
+                && env.cpus.iter().map(|cpu| cpu.id).eq(p.cpus.iter().copied()),
+            "saved CPU mismatch"
+        );
+        env.clone()
+    } else {
+        Environment::inspect(
+            Some(Placement {
+                control: p.control,
+                workers: p.cpus,
+            }),
+            config.workers[0],
+        )?
+    };
+    let manifest = Manifest::with_environment(hash(&config)?, config, p.mode, environment)?;
     let group = manifest.config.groups().next().unwrap();
     let input = group.generate(p.requests);
     let input_hash = hash(&input)?;
@@ -173,11 +245,20 @@ pub fn sample(spec: &str) -> Result<()> {
         trial.check(&data)?;
         Ok::<_, anyhow::Error>(data)
     };
-    drop(run()?);
-    let data = run()?;
+    let (data, archive) = if let Some(((_, stored, data), archive)) = saved {
+        ensure!(hash(&stored)? == input_hash, "saved input mismatch");
+        trial.check(&data)?;
+        (data, archive)
+    } else {
+        drop(run()?);
+        let data = run()?;
+        let archive = save_raw(&(&manifest.environment, &input, &data))?;
+        (data, archive)
+    };
     let mut terminals = BTreeMap::<&str, usize>::new();
     let mut latency = Vec::new();
     let mut workers = Vec::new();
+    let mut operations = BTreeMap::new();
     for w in &data.workers {
         for (i, t) in w.terminal.iter().enumerate() {
             let key = match t {
@@ -191,6 +272,13 @@ pub fn sample(spec: &str) -> Result<()> {
                 Terminal::Failed(_) => "would_block",
             };
             *terminals.entry(key).or_default() += 1;
+            let (count, times) = operations
+                .entry((w.operations[i], key))
+                .or_insert_with(|| (0usize, Vec::new()));
+            *count += 1;
+            if let Some(latency) = &w.latency {
+                times.push(latency.ns[i]);
+            }
         }
         #[cfg(feature = "diagnostic")]
         let diagnostics = json!([w.diagnostic.totals, w.diagnostic.native_by_operation]);
@@ -201,14 +289,21 @@ pub fn sample(spec: &str) -> Result<()> {
             "conflicts":w.conflicts.iter().sum::<u32>(),"diagnostics":diagnostics}),
         );
     }
+    let mut breakdown = json!({});
+    for ((op, terminal), (count, mut times)) in operations {
+        times.sort_unstable();
+        let q = |p| crate::stats::scaled_quantile(&times, p, 100).map(|v| v as f64 / 100.0);
+        let name = serde_json::to_value(op)?;
+        breakdown[name.as_str().unwrap()][terminal] = json!({"count":count, "p50_ns":q(50), "p95_ns":q(95),"p99_ns":q(99),"max_ns":times.last()});
+    }
     let geometry = data.layout.geometry;
     println!(
         "{}",
         json!({
-            "elapsed_ns":data.elapsed_ns,"requests":p.requests * group.workers,
+            "archive":archive,"build_id":hash(&manifest.build)?,"elapsed_ns":data.elapsed_ns,"requests":p.requests * group.workers,
             "successes":terminals.get("success").copied().unwrap_or(0),
             "latency_ns":latency,"terminals":terminals,"input_hash":input_hash,
-            "extra":{"layout":geometry,"programs":p.workload.program(),"workers":workers,
+            "extra":{"operations":breakdown,"layout":geometry,"programs":p.workload.program(),"workers":workers,
                 "writer_id_bits":data.writer_id_bits,"final_hash":hash(&data.final_cells)?,
                 "backend":data.backend, "bits":data.version_bits}
         })
@@ -234,4 +329,22 @@ fn rotated_handoffs_do_not_overwrite_cancellation() {
     );
     assert!(std::panic::catch_unwind(|| group.pass()).is_err());
     assert!(std::panic::catch_unwind(|| group.wait()).is_err());
+}
+
+#[test]
+fn release_probes_require_an_eligible_handoff() {
+    let args = |spec: &str| {
+        [
+            "segment".to_string(),
+            "sample".to_string(),
+            spec.to_string(),
+        ]
+    };
+    let parallel = args(r#"{"backend":"tl2-bounded","sync":"parallel"}"#);
+    let sync = args(r#"{"backend":"tl2-bounded","sync":"handoff"}"#);
+    assert!(check_candidate(Some("baseline"), &parallel).is_ok());
+    assert!(check_candidate(Some("tl2"), &parallel).is_err());
+    assert!(check_candidate(Some("tl2"), &sync).is_ok());
+    assert!(check_candidate(Some("norec"), &sync).is_err());
+    assert!(check_candidate(Some("global"), &["run".into()]).is_err());
 }

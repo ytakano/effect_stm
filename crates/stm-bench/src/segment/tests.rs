@@ -32,10 +32,10 @@ fn matched_inputs_and_successful_samples() -> Result<()> {
         } else {
             0
         };
-        let segmented = dispatch(&j)?;
+        let segmented = record_replay(&j)?;
         j.store = "fixed".into();
         j.attempts = 1;
-        let fixed = dispatch(&j)?;
+        let fixed = record_replay(&j)?;
         assert_eq!(fixed["input_hash"], segmented["input_hash"]);
         for row in [fixed, segmented] {
             assert_eq!(row["terminals"], json!({"success":j.requests}));
@@ -63,6 +63,7 @@ fn invalid_profiles_and_corrupt_images_are_rejected() {
     j.attempts = 0;
     assert!(j.validate().is_err());
     let mut image = Image {
+        header: None,
         root: 6,
         tail: 0,
         head: 0,
@@ -86,7 +87,7 @@ fn growth_cancellation_and_deferred_cleanup() -> Result<()> {
         for workload in [Workload::Grow, Workload::Cancel] {
             let mut j = job(workload);
             j.backend = backend.into();
-            let row = dispatch(&j)?;
+            let row = record_replay(&j)?;
             let stages = &row["extra"]["stages_ns"];
             let grow = workload == Workload::Grow;
             for (k, active) in [
@@ -115,5 +116,29 @@ fn growth_cancellation_and_deferred_cleanup() -> Result<()> {
 fn startup_failure_cancels_waiting_peer() {
     let mut j = job(Workload::Sum);
     j.cpus.push(CpuSet::MAX_CPU);
-    assert!(dispatch(&j).is_err());
+    assert!(record_replay(&j).is_err());
+}
+
+fn record_replay(job: &Job) -> Result<Value> {
+    let inputs = job.inputs();
+    let (row, raw) = dispatch(job, &inputs, None)?;
+    let bytes = serde_json::to_vec(&raw)?;
+    assert!(bytes.len() <= 2048 * job.requests * job.cpus.len() + 262144);
+    let replay = dispatch(job, &inputs, Some(serde_json::from_slice(&bytes)?))?.0;
+    assert_eq!(row, replay);
+    Ok(row)
+}
+#[test]
+fn replay_rejects_bad_results_or_header() -> Result<()> {
+    let j = job(Workload::Sum);
+    let inputs = j.inputs();
+    let (_, Data::Normal(mut raw)) = dispatch(&j, &inputs, None)? else {
+        unreachable!()
+    };
+    raw.workers[0].slots[0].conflicts = u32::MAX;
+    assert!(raw.check(&j, &inputs).is_err());
+    raw.workers[0].slots[0].conflicts = 0;
+    raw.image.header.as_mut().unwrap()[stm::segmented::header::USED_BYTES] ^= 1;
+    assert!(dispatch(&j, &inputs, Some(Data::Normal(raw))).is_err());
+    Ok(())
 }

@@ -2,7 +2,10 @@
 //! allocates slot 1 first, then slot 2, and releases in reverse order.
 use super::*;
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Image {
+    pub header: Option<[u32; 14]>,
     pub root: u32,
     pub tail: u32,
     pub head: u32,
@@ -82,9 +85,10 @@ pub(super) fn normal(
     job: &Job,
     inputs: &[Vec<Op>],
     workers: &[Worker],
-    image: Image,
+    image: &Image,
 ) -> Result<Value> {
     let mut terminals = BTreeMap::new();
+    let mut operations = BTreeMap::<_, BTreeMap<_, (u64, Vec<u64>)>>::new();
     let mut latency = Vec::new();
     let mut attempts = 0u64;
     let mut conflicts = 0u64;
@@ -96,20 +100,24 @@ pub(super) fn normal(
     let mut stack = vec![TOTAL];
     for (i, _) in inputs[0].iter().enumerate() {
         for (w, worker) in workers.iter().enumerate() {
-            let slot = &worker.slots[i];
-            let r = slot.report.as_ref().context("missing response")?;
+            let r = &worker.slots[i];
+            let result = r.result.context("missing response")?;
+            ensure!(
+                r.ns.is_some() == (job.mode == Mode::Latency),
+                "unexpected latency data"
+            );
             let op = inputs[w][i];
-            let retry = matches!(r.result, Err(SegmentedError::Stm(Error::RetryLimit { .. })));
+            let retry = matches!(result, Err(Failure::Retry(_)));
             ensure!(
                 (1..=job.attempts).contains(&r.attempts)
-                    && r.attempts == r.conflicts + u32::from(!retry)
+                    && r.conflicts == r.attempts - u32::from(!retry)
                     && (!retry || r.attempts == job.attempts)
                     && (!serial || r.conflicts == 0),
                 "attempt accounting"
             );
             attempts += u64::from(r.attempts);
             conflicts += u64::from(r.conflicts);
-            let terminal = match r.result {
+            let terminal = match result {
                 Ok(x) => {
                     match op {
                         Op::Sum => ensure!(x == TOTAL, "invalid sum"),
@@ -134,31 +142,46 @@ pub(super) fn normal(
                     }
                     successes += 1;
                     if job.mode == Mode::Latency {
-                        latency.push(slot.ns);
+                        latency.push(r.ns.unwrap());
                     }
                     "success"
                 }
                 Err(_) if retry => "retry_limit",
-                Err(SegmentedError::Stm(Error::WouldBlock))
-                    if matches!(op, Op::Pop) && (!serial || stack.is_empty()) =>
-                {
+                Err(Failure::Blocked) if matches!(op, Op::Pop) && (!serial || stack.is_empty()) => {
                     "would_block"
                 }
-                Err(SegmentedError::Stm(Error::WouldBlock))
+                Err(Failure::Blocked)
                     if job.store == "fixed"
                         && matches!(op, Op::Push(_))
                         && (!serial || stack.len() == 2) =>
                 {
                     "would_block"
                 }
-                Err(SegmentedError::PoolExhausted { required: 1, .. })
-                    if matches!(op, Op::Push(_)) && (!serial || stack.len() == 2) =>
+                Err(Failure::Exhausted { required: 1, .. })
+                    if job.store == "segmented"
+                        && matches!(op, Op::Push(_))
+                        && (!serial || stack.len() == 2) =>
                 {
                     "would_block"
                 }
-                other => bail!("unexpected segment response: {other:?}"),
+                _ => bail!("unexpected segment response"),
             };
             *terminals.entry(terminal).or_insert(0usize) += 1;
+            let operation = match op {
+                Op::Pop => "pop",
+                Op::Push(_) => "push",
+                Op::Sum => "sum",
+                Op::Replace(_) => "replace_pair",
+            };
+            let (count, times) = operations
+                .entry(operation)
+                .or_default()
+                .entry(terminal)
+                .or_default();
+            *count += 1;
+            if let Some(t) = r.ns {
+                times.push(t);
+            }
         }
     }
     match job.workload {
@@ -188,9 +211,17 @@ pub(super) fn normal(
         }
         _ => bail!("unexpected management operation"),
     }
+    let mut stats = json!({});
+    for (op, outcomes) in operations {
+        for (terminal, (count, mut times)) in outcomes {
+            times.sort_unstable();
+            let q = |p| crate::stats::scaled_quantile(&times, p, 100).map(|v| v as f64 / 100.0);
+            stats[op][terminal] = json!({"count":count,"p50_ns":q(50),"p95_ns":q(95),"p99_ns":q(99),"max_ns":times.last()});
+        }
+    }
     let diagnostics: Vec<_> = workers.iter().map(|w| &w.diagnostics).collect();
     Ok(
         json!({"successes":successes,"requests":job.requests*workers.len(),"latency_ns":latency,"terminals":terminals,
-        "extra":{"attempts":attempts,"conflicts":conflicts,"diagnostics":diagnostics}}),
+        "extra":{"operations":stats,"attempts":attempts,"conflicts":conflicts,"diagnostics":diagnostics}}),
     )
 }
