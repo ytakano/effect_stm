@@ -269,3 +269,23 @@ fn small_initializers_and_expressions_keep_integer_width_and_signedness() {
         parsed(&module(fields, &body));
     }
 }
+
+#[test]
+fn dispatch_is_specific_to_fixed_shared_modules() {
+    for (declaration, fixed) in [
+        ("pub shared { a:u32, queue:Queue<u32,2> }", true),
+        (
+            "pub shared { a:u32, #[growable] queue:Queue<u32,2> }",
+            false,
+        ),
+        ("pub store { a:Var<u32> }", false),
+    ] {
+        let source =
+            format!("pub mod m {{ {declaration} pub transaction get()->u32 {{ read(a) }} }}");
+        let code = generated_source(source.parse().unwrap())
+            .unwrap()
+            .to_string();
+        assert_eq!(code.contains("BoundCall"), fixed);
+        assert_eq!(code.contains("into_dispatch"), fixed);
+    }
+}

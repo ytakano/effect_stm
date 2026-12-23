@@ -500,6 +500,65 @@ fn solo_exhaustion_counts_the_first_conflict_and_preserves_the_last_reason() {
 }
 
 #[test]
+fn container_failures_survive_handoff_and_do_not_trigger_retries() {
+    use stm::{containers::Failure::Full, dispatch::SharedError};
+
+    struct Typed;
+    impl Adapter<SharedError> for Typed {
+        type Request = Result<u32, SharedError>;
+        type Context = Vec<Policy>;
+        type Output = u32;
+
+        fn key(&self, _: Self::Request) -> Option<usize> {
+            Some(0)
+        }
+
+        fn run(
+            &self,
+            cx: &mut Self::Context,
+            result: Self::Request,
+            policy: Policy,
+        ) -> Report<u32, SharedError> {
+            cx.push(policy);
+            Report {
+                result,
+                attempts: 1,
+                conflicts: 0,
+            }
+        }
+    }
+
+    let group = Group::new(Typed, 2, 1, 8).unwrap();
+    let leader = group.worker().unwrap();
+    let mut member = group.worker().unwrap();
+    let lane = &group.lanes[0].0;
+    let failure = Err(SharedError::Container(Full));
+    let lead = leader.admit(lane, Ok(37));
+    let joined = member.admit(lane, failure);
+    let mut executor = Vec::new();
+    let mut issuer = Vec::new();
+    assert_eq!(
+        leader.finish(&mut executor, Ok(37), lane, lead).0.result,
+        Ok(37)
+    );
+    let (reply, role) = member.finish(&mut issuer, failure, lane, joined);
+    assert!(matches!(role, Role::Member(_)));
+    assert_eq!(
+        (reply.result, reply.attempts, reply.conflicts),
+        (failure, 2, 1)
+    );
+    assert_eq!(executor, [policy(7), policy(7)]);
+    assert!(issuer.is_empty());
+
+    let (direct, role) = member.run(&mut issuer, failure, true);
+    assert_eq!(
+        (direct.result, direct.attempts, role),
+        (failure, 1, Role::Solo)
+    );
+    assert_eq!(issuer, [policy(1)]);
+}
+
+#[test]
 fn full_group_preserves_order_payload_and_independent_results() {
     let coordinator = group(255, u32::MAX);
     let lane = &coordinator.lanes[0].0;

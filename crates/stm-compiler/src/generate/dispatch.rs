@@ -75,6 +75,7 @@ pub(super) fn store(transactions: &[Transaction], rt: &TokenStream) -> TokenStre
             type Context = super::Context<B, #reads, #writes>;
             type Request = Request<'s, B, { N }>;
             type Reply = Reply;
+            type Failure = #rt::Error;
 
             fn key_count(&self) -> primitive::usize { #keys }
             fn context(&self) -> Self::Context { Self::Context::new() }
@@ -83,7 +84,7 @@ pub(super) fn store(transactions: &[Transaction], rt: &TokenStream) -> TokenStre
             }
             fn run(
                 &self, cx: &mut Self::Context, request: Self::Request, policy: #rt::Policy,
-            ) -> #rt::Report<Self::Reply> {
+            ) -> #rt::dispatch::Report<Self::Reply, Self::Failure> {
                 match request { #arms }
             }
         }

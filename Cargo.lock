@@ -358,6 +358,7 @@ dependencies = [
  "stm",
  "stm-backends",
  "stm-compiler",
+ "stm-delegation",
  "stm-fixtures",
  "stm-host",
  "stm-ir",

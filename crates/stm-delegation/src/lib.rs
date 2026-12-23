@@ -21,7 +21,10 @@ use std::{
     },
     thread,
 };
-use stm::{Error, Policy, Report};
+use stm::{
+    Error, Policy,
+    dispatch::{Failure, Report},
+};
 
 mod runtime;
 mod selector;
@@ -46,10 +49,10 @@ const BLOCK_SIZE: usize = 16;
 /// Implementations must preserve the complete immutable input, bind the same
 /// transaction on every worker, and call its generated `run` with the supplied
 /// policy. Return its result, attempt and conflict counts after cleanup. Only
-/// a conflict that exhausted the policy may produce [`Error::RetryLimit`].
+/// a conflict that exhausted the policy may satisfy [`Failure::is_retry_limit`].
 /// The worker context must be interchangeable for the operation's semantics.
 /// Keep user callbacks, external effects and extra allocation out of this path.
-pub trait Adapter: Sync {
+pub trait Adapter<E: Failure = Error>: Sync {
     /// Complete operation, including any operation tag and all arguments.
     type Request: Copy + Send;
     /// Value returned by one successful transaction.
@@ -84,7 +87,7 @@ pub trait Adapter: Sync {
         context: &mut Self::Context,
         request: Self::Request,
         policy: Policy,
-    ) -> Report<Self::Output>;
+    ) -> Report<Self::Output, E>;
 }
 
 /// Invalid group configuration or inability to reserve the fixed storage.
@@ -215,22 +218,25 @@ pub enum Role {
     Member(Batch),
 }
 
+/// One issuer's transaction report and its role during this request.
+pub type RunReport<T, E = Error> = (Report<T, E>, Role);
+
 #[derive(Default)]
 #[repr(align(128))]
 struct Lane(AtomicU64);
 
-enum Message<R, T> {
+enum Message<R, T, E: Failure> {
     Pending(R),
-    Reply(Report<T>),
+    Reply(Report<T, E>),
 }
 
 #[repr(align(128))]
-struct Slot<R, T> {
+struct Slot<R, T, E: Failure = Error> {
     ready: AtomicBool,
-    message: Mutex<Option<Message<R, T>>>,
+    message: Mutex<Option<Message<R, T, E>>>,
 }
 
-impl<R, T> Default for Slot<R, T> {
+impl<R, T, E: Failure> Default for Slot<R, T, E> {
     fn default() -> Self {
         Self {
             ready: AtomicBool::new(false),
@@ -239,7 +245,7 @@ impl<R, T> Default for Slot<R, T> {
     }
 }
 
-impl<R, T> Slot<R, T> {
+impl<R, T, E: Failure> Slot<R, T, E> {
     // The caller releases the mutex before the append CAS. Only a winning
     // leader can consume the input, and only its caller consumes the reply.
     fn publish(&self, request: R) {
@@ -253,12 +259,12 @@ impl<R, T> Slot<R, T> {
         request
     }
 
-    fn send(&self, report: Report<T>) {
+    fn send(&self, report: Report<T, E>) {
         *self.message.try_lock().unwrap() = Some(Message::Reply(report));
         self.ready.store(true, SeqCst);
     }
 
-    fn receive(&self, failed: &AtomicBool) -> Report<T> {
+    fn receive(&self, failed: &AtomicBool) -> Report<T, E> {
         loop {
             for _ in 0..SPINS {
                 if self.ready.load(SeqCst) {
@@ -353,14 +359,14 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-type Block<A> = Vec<Slot<<A as Adapter>::Request, <A as Adapter>::Output>>;
+type Block<A, E> = Vec<Slot<<A as Adapter<E>>::Request, <A as Adapter<E>>::Output, E>>;
 
 /// Shared host-side coordination for one store, adapter and attempt limit.
 ///
 /// An unwinding call poisons the group. Waiting workers without a reply
 /// panic, and no new calls may start. Discard the group after joining the
 /// workers. Earlier commits remain committed. Never replay an uncertain call.
-pub struct Group<A: Adapter> {
+pub struct Group<A: Adapter<E>, E: Failure = Error> {
     adapter: A,
     layout: BatchLayout,
     max_delegates: usize,
@@ -368,11 +374,11 @@ pub struct Group<A: Adapter> {
     budget: u32,
     lanes: Vec<Lane>,
     free: Mutex<Vec<u16>>,
-    blocks: Vec<OnceLock<Block<A>>>,
+    blocks: Vec<OnceLock<Block<A, E>>>,
     failed: AtomicBool,
 }
 
-impl<A: Adapter> Group<A> {
+impl<A: Adapter<E>, E: Failure> Group<A, E> {
     /// Allocate the lanes, free list and block directory. The limit
     /// includes the initial attempt. Registration allocates the mailboxes.
     pub fn new(
@@ -441,14 +447,14 @@ impl<A: Adapter> Group<A> {
 
     /// Claim an exclusive mailbox. When capacity is exhausted the returned
     /// handle runs directly for its entire lifetime, even if a slot frees up.
-    pub fn worker(&self) -> Result<Worker<'_, A>, WorkerError> {
+    pub fn worker(&self) -> Result<Worker<'_, A, E>, WorkerError> {
         self.register(allocate)
     }
 
     fn register(
         &self,
-        allocate_block: impl FnOnce(usize) -> Result<Block<A>, ConfigError>,
-    ) -> Result<Worker<'_, A>, WorkerError> {
+        allocate_block: impl FnOnce(usize) -> Result<Block<A, E>, ConfigError>,
+    ) -> Result<Worker<'_, A, E>, WorkerError> {
         let mut free = self.free.lock().map_err(|_| WorkerError::Poisoned)?;
         if self.failed.load(SeqCst) {
             return Err(WorkerError::Poisoned);
@@ -479,7 +485,7 @@ impl<A: Adapter> Group<A> {
         })
     }
 
-    fn slot(&self, id: usize) -> &Slot<A::Request, A::Output> {
+    fn slot(&self, id: usize) -> &Slot<A::Request, A::Output, E> {
         &self.blocks[id / BLOCK_SIZE].get().unwrap()[id % BLOCK_SIZE]
     }
 
@@ -491,12 +497,12 @@ impl<A: Adapter> Group<A> {
 
 /// A unique issuing handle. Use fresh scratch for every new handle, and
 /// borrow both mutably for one synchronous call at a time.
-pub struct Worker<'a, A: Adapter> {
-    group: &'a Group<A>,
+pub struct Worker<'a, A: Adapter<E>, E: Failure = Error> {
+    group: &'a Group<A, E>,
     id: Option<usize>,
 }
 
-impl<A: Adapter> Drop for Worker<'_, A> {
+impl<A: Adapter<E>, E: Failure> Drop for Worker<'_, A, E> {
     fn drop(&mut self) {
         // The exclusive run borrow ends only after consuming a reply or
         // finishing all turns. Unwinding through run poisons the group first.
@@ -561,7 +567,7 @@ impl Recruitment<'_> {
     }
 }
 
-impl<A: Adapter> Worker<'_, A> {
+impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
     /// The group-local ID used by [`Batch::ids`], or `None` for a
     /// direct-only handle issued when all IDs were in use.
     pub fn id(&self) -> Option<usize> {
@@ -590,7 +596,7 @@ impl<A: Adapter> Worker<'_, A> {
         cx: &mut A::Context,
         request: A::Request,
         participate: bool,
-    ) -> (Report<A::Output>, Role) {
+    ) -> RunReport<A::Output, E> {
         let group = self.group;
         assert!(!group.failed.load(SeqCst), "poisoned delegation group");
         // A normal call from a destructor during an unrelated unwind must
@@ -606,7 +612,7 @@ impl<A: Adapter> Worker<'_, A> {
         cx: &mut A::Context,
         request: A::Request,
         participate: bool,
-    ) -> (Report<A::Output>, Role) {
+    ) -> RunReport<A::Output, E> {
         let group = self.group;
         let key = if participate && self.can_delegate() {
             group
@@ -622,7 +628,7 @@ impl<A: Adapter> Worker<'_, A> {
         };
 
         let first = group.adapter.run(cx, request, group.policy(1));
-        if !matches!(first.result, Err(Error::RetryLimit { .. })) {
+        if !first.result.as_ref().is_err_and(Failure::is_retry_limit) {
             return (first, Role::Solo);
         }
         assert_eq!((first.attempts, first.conflicts), (1, 1));
@@ -689,7 +695,7 @@ impl<A: Adapter> Worker<'_, A> {
         request: A::Request,
         lane: &AtomicU64,
         admission: Admission,
-    ) -> (Report<A::Output>, Role) {
+    ) -> RunReport<A::Output, E> {
         let group = self.group;
         let policy = group.policy(group.limit - 1);
         let (mut report, role) = match admission {
@@ -699,6 +705,8 @@ impl<A: Adapter> Worker<'_, A> {
                 Role::Member(prefix),
             ),
             Admission::Leader => {
+                #[cfg(test)]
+                runtime::handoff::after_election(lane);
                 let mut recruitment = Recruitment {
                     lane,
                     owner: group.layout.start(self.delegate_id()),

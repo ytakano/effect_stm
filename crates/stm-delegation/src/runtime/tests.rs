@@ -1,4 +1,5 @@
 use super::*;
+use crate::Role;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use stm::ConflictReason;
 use stm_backends::Norec;
@@ -23,6 +24,7 @@ const LIMIT: Error = Error::RetryLimit {
 
 impl Store for &Db {
     type Backend = Norec;
+    type Failure = Error;
     type Context = Vec<(Op, Policy)>;
     type Request = Op;
     type Reply = u32;

@@ -1,5 +1,5 @@
 use crate::{AdaptiveParticipation, Role};
-use stm::{Error, Report};
+use stm::dispatch::{Failure, Report};
 
 enum Mode {
     Direct { previous_high: bool },
@@ -58,7 +58,7 @@ impl Selector {
 
     /// Record exactly one completion by this issuer. A zero-attempt report
     /// indicates rejection before the first `begin` and leaves history intact.
-    pub fn observe<T>(&mut self, report: &Report<T>, role: Role) {
+    pub fn observe<T, E: Failure>(&mut self, report: &Report<T, E>, role: Role) {
         if report.attempts == 0 {
             return;
         }
@@ -68,7 +68,7 @@ impl Selector {
         match self.mode {
             Mode::Direct { .. } => {
                 window.severe += u8::from(
-                    matches!(report.result, Err(Error::RetryLimit { .. }))
+                    report.result.as_ref().is_err_and(Failure::is_retry_limit)
                         || (report.result.is_ok() && report.conflicts >= 8),
                 );
             }
@@ -109,7 +109,7 @@ impl Selector {
 mod tests {
     use super::*;
     use crate::{BatchLayout, MAX_TURNS, Turns};
-    use stm::ConflictReason;
+    use stm::{ConflictReason, Error};
 
     fn success(conflicts: u32) -> Report<()> {
         Report {

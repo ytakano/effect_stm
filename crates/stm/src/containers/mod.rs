@@ -26,6 +26,18 @@ pub enum Failure {
     Stm(Fault),
     RetryLimit { last: crate::ConflictReason },
 }
+impl core::fmt::Display for Failure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Stm(fault) => write!(f, "transaction fault: {fault:?}"),
+            Self::RetryLimit { last } => write!(f, "retry limit reached at {last:?}"),
+            other => write!(f, "container operation failed: {other:?}"),
+        }
+    }
+}
+
+impl core::error::Error for Failure {}
+
 impl From<Fault> for Failure {
     fn from(value: Fault) -> Self {
         Self::Stm(value)
@@ -363,6 +375,24 @@ pub struct Report<T> {
     pub reasons: [u32; 5],
     pub shortage: Option<crate::SegmentedError>,
 }
+impl<T> Report<T> {
+    /// Convert a fixed-store report for a synchronous dispatcher. Growth
+    /// details and diagnostic counters stay on the direct API.
+    #[doc(hidden)]
+    pub fn into_dispatch(self) -> crate::dispatch::Report<T, crate::dispatch::SharedError> {
+        use crate::{Error, dispatch::SharedError};
+        crate::dispatch::Report {
+            result: self.result.map_err(|failure| match failure {
+                Failure::Stm(fault) => SharedError::Stm(Error::terminal(fault)),
+                Failure::RetryLimit { last } => SharedError::Stm(Error::RetryLimit { last }),
+                other => SharedError::Container(other),
+            }),
+            attempts: self.attempts,
+            conflicts: self.conflicts,
+        }
+    }
+}
+
 /// Retry accounting only. The generated module owns the private loop.
 ///
 /// ```compile_fail

@@ -1,4 +1,5 @@
 //! Generate only fixed calls selected by checked instruction variants.
+mod dispatch;
 mod storage;
 use super::{Binary, CheckedModule, Kind, Method, Module, Operation, Step, Store, Transaction, Ty};
 use proc_macro2::{Ident, Span, TokenStream};
@@ -121,11 +122,18 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
     let header = stm_ir::SEGMENTED_HEADER_WORDS as usize;
     let (p, n, d) = m.store.layout();
     let (p, n, d) = (p as usize, n as usize, d as usize);
+    let fixed = m
+        .store
+        .shared_layout()
+        .is_some_and(|layout| layout.growable.is_none());
     let txs = m
         .transactions
         .iter()
         .zip(checked.arithmetic)
-        .map(|(tx, arithmetic)| transaction(tx, &m.store, &rt, arithmetic))
+        .enumerate()
+        .map(|(index, (tx, arithmetic))| {
+            transaction(tx, &m.store, &rt, arithmetic, fixed.then_some(index))
+        })
         .collect::<TokenStream>();
     let controls = crate::generate::waiter_controls(&rt, quote!(self.1));
     let rebase = crate::generate::rebase_method(
@@ -190,6 +198,7 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
     };
     if m.shared.is_some() {
         let api = storage::emit(m, &rt);
+        let dispatch = fixed.then(|| dispatch::store(m, &rt));
         return quote! {
             pub mod #name {
                 use #rt::containers as __c;
@@ -199,6 +208,7 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
                 #(#codecs)*
                 #database
                 #api
+                #dispatch
                 #txs
             }
         };
@@ -787,6 +797,7 @@ fn transaction(
     store: &Store,
     rt: &TokenStream,
     arithmetic: Vec<Ty>,
+    dispatch_index: Option<usize>,
 ) -> TokenStream {
     let name = &tx.name;
     let args = (0..tx.args.len()).map(arg).collect::<Vec<_>>();
@@ -796,6 +807,12 @@ fn transaction(
         .map(|&t| ty(t, store.definitions()))
         .collect::<Vec<_>>();
     let output = ty(tx.output, store.definitions());
+    // A fixed module's private dispatch table can rebuild the original call.
+    // Neither the table nor the fields are visible outside the DSL module.
+    let scope = dispatch_index
+        .map(|_| quote!(pub(super)))
+        .unwrap_or_default();
+    let dispatch = dispatch_index.map(|index| dispatch::call(index, tx, store, rt));
     // Walk verified operations in emission order, including the canonical
     // variant order of a match regardless of the source order of its arms.
     let mut metadata = Metadata {
@@ -852,7 +869,10 @@ fn transaction(
             pub const WRITE_BOUND:__p::u32=#writes;
             pub const TEMP_WORDS:__p::u32=#temp;
             pub const PROGRAM_HASH:__p::u64=#hash;
-            pub struct Call<'a,S:super::__View>{db:&'a super::__Database<S>,#(#args:#types),*}
+            pub struct Call<'a,S:super::__View>{
+                #scope db:&'a super::__Database<S>,#(#scope #args:#types),*
+            }
+            #dispatch
             #[allow(clippy::too_many_arguments,reason="bind preserves the positional DSL signature")]
             pub fn bind<'a,S:super::__View>(db:&'a super::__Database<S>,#(#args:#types),*)-> __c::Result<Call<'a,S>> {
                 if db.0.layout()!=super::__LAYOUT #(|| !__c::Codec::valid(&#args,db.0.symbols()))* {

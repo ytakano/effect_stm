@@ -8,7 +8,7 @@ use stm::{
 use stm_backends::Tl2;
 use stm_host::HostWaitPort;
 
-fn execute<S: Store, C: BoundCall<S>>(
+fn execute<S: Store<Failure = Error>, C: BoundCall<S>>(
     store: S,
     cx: &mut S::Context,
     call: C,

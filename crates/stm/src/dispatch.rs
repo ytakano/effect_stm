@@ -2,11 +2,77 @@
 //! schedulers. The store borrow travels with the request. No host runtime or
 //! allocation is required to use the generated code on a bare-metal target.
 
-use crate::{Backend, Error, Policy, Report};
+use crate::{Backend, Error, Policy, containers};
+
+/// Issuer-visible outcome, including a final conflict in both counters.
+#[must_use = "check the report's result to determine whether the transaction committed"]
+#[derive(Debug, Eq, PartialEq)]
+pub struct Report<T, E = Error> {
+    pub result: Result<T, E>,
+    /// All calls to `begin`, including failed starts.
+    pub attempts: u32,
+    /// All conflicts, including the one that exhausted the attempt limit.
+    pub conflicts: u32,
+}
+
+impl<T, E> Report<T, E> {
+    /// Transform a committed value without changing failure or attempt accounting.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Report<U, E> {
+        Report {
+            result: self.result.map(f),
+            attempts: self.attempts,
+            conflicts: self.conflicts,
+        }
+    }
+}
+
+/// The only failure that permits a dispatcher to try the remaining budget.
+pub trait Failure: Copy + Send + From<Error> {
+    fn is_retry_limit(&self) -> bool;
+}
+
+impl Failure for Error {
+    fn is_retry_limit(&self) -> bool {
+        matches!(self, Self::RetryLimit { .. })
+    }
+}
+
+/// Terminal failure of a dispatched fixed `pub shared` transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SharedError {
+    /// Includes pre-execution rejection, explicit abort and condition waits.
+    Stm(Error),
+    /// A container-specific failure, such as an empty or full queue.
+    Container(containers::Failure),
+}
+
+impl From<Error> for SharedError {
+    fn from(error: Error) -> Self {
+        Self::Stm(error)
+    }
+}
+
+impl Failure for SharedError {
+    fn is_retry_limit(&self) -> bool {
+        matches!(self, Self::Stm(Error::RetryLimit { .. }))
+    }
+}
+
+impl core::fmt::Display for SharedError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Stm(e) => core::fmt::Display::fmt(e, f),
+            Self::Container(e) => core::fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl core::error::Error for SharedError {}
 
 /// A module's dispatch table, implemented on a borrowed generated store.
 pub trait Store: Sync {
     type Backend: Backend;
+    type Failure: Failure;
     /// Worker-local scratch for any dispatchable transaction in this module.
     /// Size the worker stack for the largest verified read and write bounds,
     /// even if a smaller instruction budget is selected at run time.
@@ -26,7 +92,7 @@ pub trait Store: Sync {
         cx: &mut Self::Context,
         request: Self::Request,
         policy: Policy,
-    ) -> Report<Self::Reply>;
+    ) -> Report<Self::Reply, Self::Failure>;
 }
 
 /// Conversion between a typed call and the module's common mailbox types.

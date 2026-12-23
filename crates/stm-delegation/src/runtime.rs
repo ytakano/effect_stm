@@ -1,7 +1,7 @@
-use crate::{Adapter, BatchLayout, ConfigError, Group, Role, Selector, Worker, WorkerError};
+use crate::{Adapter, BatchLayout, ConfigError, Group, RunReport, Selector, Worker, WorkerError};
 use stm::{
-    Error, Policy, Report,
-    dispatch::{BoundCall, Prepared, Store},
+    Error, Policy,
+    dispatch::{BoundCall, Prepared, Report, Store},
 };
 
 /// Use the issuing worker's recent completions to enter and leave delegation.
@@ -34,7 +34,7 @@ impl Delegation for SingleKeyDelegation {
 /// Workers start in direct mode. A successful handoff depends on continued
 /// progress by the leader. The attempt limit cannot bound the wait for a reply.
 pub struct Runtime<S: Store, P = AdaptiveParticipation, D: Delegation = MultiKeyDelegation> {
-    group: Group<Generated<S, D>>,
+    group: Group<Generated<S, D>, S::Failure>,
     participation: P,
 }
 
@@ -126,7 +126,7 @@ struct Generated<S, D> {
     _delegation: D,
 }
 
-impl<S: Store, D: Delegation> Adapter for Generated<S, D> {
+impl<S: Store, D: Delegation> Adapter<S::Failure> for Generated<S, D> {
     type Request = Prepared<S::Request>;
     type Output = S::Reply;
     type Context = S::Context;
@@ -148,7 +148,7 @@ impl<S: Store, D: Delegation> Adapter for Generated<S, D> {
         cx: &mut Self::Context,
         request: Self::Request,
         policy: Policy,
-    ) -> Report<Self::Output> {
+    ) -> Report<Self::Output, S::Failure> {
         self.store.run(cx, request.request, policy)
     }
 }
@@ -199,7 +199,7 @@ impl<S: Store, D: Delegation> Runtime<S, AdaptiveParticipation, D> {
 pub struct RuntimeWorker<'a, S: Store, D: Delegation = MultiKeyDelegation> {
     context: S::Context,
     selector: Selector,
-    worker: Worker<'a, Generated<S, D>>,
+    worker: Worker<'a, Generated<S, D>, S::Failure>,
 }
 
 impl<S: Store, D: Delegation> RuntimeWorker<'_, S, D> {
@@ -213,11 +213,12 @@ impl<S: Store, D: Delegation> RuntimeWorker<'_, S, D> {
         self.selector.enabled() && self.worker.can_delegate()
     }
 
-    /// Return the committed value or the terminal error.
+    /// Return the committed value or the store-specific terminal error.
+    /// Preparation errors are converted from [`Error`] into that same type.
     ///
     /// # Panics
     /// A poisoned group can panic as described by [`Worker::run`].
-    pub fn run<C: BoundCall<S>>(&mut self, call: C) -> Result<C::Output, Error> {
+    pub fn run<C: BoundCall<S>>(&mut self, call: C) -> Result<C::Output, S::Failure> {
         self.run_report(call)?.0.result
     }
 
@@ -231,7 +232,7 @@ impl<S: Store, D: Delegation> RuntimeWorker<'_, S, D> {
     pub fn run_report<C: BoundCall<S>>(
         &mut self,
         call: C,
-    ) -> Result<(Report<C::Output>, Role), Error> {
+    ) -> Result<RunReport<C::Output, S::Failure>, Error> {
         let request = call.prepare(&self.worker.group.adapter.store)?;
         let participate = self.delegation_enabled();
         let (report, role) = self.worker.run(&mut self.context, request, participate);
@@ -240,5 +241,7 @@ impl<S: Store, D: Delegation> RuntimeWorker<'_, S, D> {
     }
 }
 
+#[cfg(test)]
+pub(super) mod handoff;
 #[cfg(test)]
 mod tests;
