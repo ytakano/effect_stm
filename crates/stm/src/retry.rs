@@ -1,0 +1,300 @@
+//! Condition waiting between complete, independently bounded STM requests.
+
+use crate::{
+    Attempt, AttemptLog, Fault, NoWait, Notify, Policy, Report, SegmentedError, WaitError,
+    WaitHandle, WaitRegistry, segmented::UserReport,
+};
+use stm_spi::WaitPort;
+
+/// Limit on fresh requests after the initial request, including the
+/// mandatory recheck immediately after registration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WaitPolicy {
+    limit: u32,
+}
+
+impl WaitPolicy {
+    /// Zero permits only the initial request.
+    pub const fn max_resubmissions(limit: u32) -> Self {
+        Self { limit }
+    }
+
+    /// Upper bound on calls to begin across every request.
+    pub const fn attempt_bound(self, policy: Policy) -> u64 {
+        (self.limit as u64 + 1) * policy.max_attempts as u64
+    }
+}
+
+/// Counts across the entire wait, including the last request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WaitStats {
+    pub attempts: u64,
+    pub conflicts: u64,
+    /// Requests ended by retry or a failed check.
+    pub retries: u64,
+    pub resubmissions: u32,
+    /// Times control returned to the caller with a pending registration.
+    pub suspensions: u64,
+    /// Resumptions, including spurious ones.
+    pub wakes: u64,
+    /// Resumptions with no notification or terminal event.
+    pub spurious: u64,
+    /// An unbounded diagnostic counter would have exceeded u64::MAX.
+    pub saturated: bool,
+}
+
+fn increment(count: &mut u64, saturated: &mut bool) {
+    if *count == u64::MAX {
+        *saturated = true;
+    } else {
+        *count += 1;
+    }
+}
+
+/// The original request report and any failure of the wait protocol.
+/// A transaction error is retained in the last report even when waiting
+/// itself completed normally.
+#[derive(Debug, Eq, PartialEq)]
+#[must_use]
+pub struct WaitReport<T> {
+    /// Absent only when admission failed before the initial request.
+    pub last: Option<T>,
+    pub error: Option<WaitError>,
+    pub stats: WaitStats,
+}
+
+/// One completed request. Only an explicit condition wait sets retry.
+/// The boolean records whether the body added any shared read dependency.
+pub struct Request<T> {
+    pub report: T,
+    pub retry: Option<bool>,
+}
+
+impl<T> UserReport for Report<T> {
+    fn counts(&self) -> (u32, u32) {
+        (self.attempts, self.conflicts)
+    }
+
+    fn shortage(&self) -> Option<SegmentedError> {
+        None
+    }
+}
+
+/// Generated ordinary calls check admission before their first attempt.
+pub trait Admission {
+    fn closed(&self) -> bool;
+}
+
+/// Only generated executors use this interface with live attempts.
+pub trait Watch<A: Attempt>: Admission {
+    fn reads(&self, tx: &A) -> usize;
+    fn commit(&self, tx: A) -> Result<(), Fault>;
+}
+
+impl Admission for NoWait {
+    #[inline]
+    fn closed(&self) -> bool {
+        false
+    }
+}
+
+impl<A: Attempt> Watch<A> for NoWait {
+    #[inline]
+    fn reads(&self, _: &A) -> usize {
+        0
+    }
+
+    #[inline]
+    fn commit(&self, tx: A) -> Result<(), Fault> {
+        tx.commit()
+    }
+}
+
+impl<P: WaitPort<Q>, const Q: usize> Admission for WaitRegistry<P, Q> {
+    #[inline]
+    fn closed(&self) -> bool {
+        self.is_closed()
+    }
+}
+
+impl<P: WaitPort<Q>, const Q: usize, A: AttemptLog> Watch<A> for WaitRegistry<P, Q> {
+    #[inline]
+    fn reads(&self, tx: &A) -> usize {
+        tx.read_count()
+    }
+
+    #[inline]
+    fn commit(&self, tx: A) -> Result<(), Fault> {
+        let updated = tx.write_count() != 0;
+        tx.commit()?;
+        // Commit consumed the attempt and released the STM resources.
+        if updated {
+            self.notify();
+        }
+        Ok(())
+    }
+}
+
+impl<H: Admission + ?Sized> Admission for &H {
+    #[inline]
+    fn closed(&self) -> bool {
+        H::closed(self)
+    }
+}
+
+impl<A: Attempt, H: Watch<A> + ?Sized> Watch<A> for &H {
+    #[inline]
+    fn reads(&self, tx: &A) -> usize {
+        H::reads(self, tx)
+    }
+
+    #[inline]
+    fn commit(&self, tx: A) -> Result<(), Fault> {
+        H::commit(self, tx)
+    }
+}
+
+/// An event-loop call is either complete or owns one live registration.
+#[must_use = "dropping a pending call cancels its registration"]
+pub enum WaitPoll<'a, P: WaitPort<Q>, const Q: usize, F, T> {
+    Ready(WaitReport<T>),
+    Pending(WaitPending<'a, P, Q, F, T>),
+}
+
+/// A suspended call retains the bound inputs and the exclusive context
+/// borrow. Dropping it releases its slot without submitting another request.
+#[must_use = "dropping a pending call cancels its registration"]
+pub struct WaitPending<'a, P: WaitPort<Q>, const Q: usize, F, T> {
+    registration: WaitHandle<'a, P, Q>,
+    request: F,
+    wait: WaitPolicy,
+    report: WaitReport<T>,
+}
+
+impl<T: UserReport> WaitReport<T> {
+    // Return true only if another complete request may be submitted.
+    fn record(&mut self, request: Request<T>, wait: WaitPolicy) -> bool {
+        let (attempts, conflicts) = request.report.counts();
+        // At most 2^32 requests, each with at most 2^32 - 1 attempts.
+        self.stats.attempts += u64::from(attempts);
+        self.stats.conflicts += u64::from(conflicts);
+        if self.last.is_some() {
+            self.stats.resubmissions += 1;
+        }
+        self.last = Some(request.report);
+        let Some(dependency) = request.retry else {
+            return false;
+        };
+        self.stats.retries += 1;
+        if !dependency {
+            self.error = Some(WaitError::EmptyReadSet);
+        } else if self.stats.resubmissions == wait.limit {
+            self.error = Some(WaitError::ResubmissionLimit);
+        }
+        self.error.is_none()
+    }
+
+    fn stop(mut self, error: WaitError) -> Self {
+        self.error = Some(error);
+        self
+    }
+}
+
+/// Start a generated request. The closure owns the binding and borrows
+/// idle scratch between calls. Every returned request has finished cleanup.
+pub fn poll<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport>(
+    registry: &'a WaitRegistry<P, Q>,
+    wait: WaitPolicy,
+    mut request: F,
+) -> WaitPoll<'a, P, Q, F, T> {
+    let mut report = WaitReport {
+        last: None,
+        error: None,
+        stats: WaitStats::default(),
+    };
+    if registry.closed() {
+        return WaitPoll::Ready(report.stop(WaitError::Maintenance));
+    }
+    if !report.record(request(), wait) {
+        return WaitPoll::Ready(report);
+    }
+    let registration = match registry.register() {
+        Ok(handle) => handle,
+        Err(error) => return WaitPoll::Ready(report.stop(error)),
+    };
+    WaitPending {
+        registration,
+        request,
+        wait,
+        report,
+    }
+    .recheck()
+}
+
+impl<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport>
+    WaitPending<'a, P, Q, F, T>
+{
+    /// Borrow the current registration, for example to route a wake.
+    pub fn registration(&self) -> &WaitHandle<'a, P, Q> {
+        &self.registration
+    }
+
+    pub fn stats(&self) -> &WaitStats {
+        &self.report.stats
+    }
+
+    /// Release the registration and return the last completed report.
+    pub fn cancel(self) -> WaitReport<T> {
+        let reason = self
+            .registration
+            .is_armed()
+            .err()
+            .unwrap_or(WaitError::Cancelled);
+        self.report.stop(reason)
+    }
+
+    /// Check a wake. A spurious wake leaves the request budget untouched.
+    pub fn resume(mut self) -> WaitPoll<'a, P, Q, F, T> {
+        let stats = &mut self.report.stats;
+        increment(&mut stats.wakes, &mut stats.saturated);
+        match self.registration.is_armed() {
+            Err(error) => WaitPoll::Ready(self.report.stop(error)),
+            Ok(true) => {
+                increment(&mut stats.spurious, &mut stats.saturated);
+                self.suspend()
+            }
+            Ok(false) => match self.registration.rearm() {
+                Err(error) => WaitPoll::Ready(self.report.stop(error)),
+                Ok(()) => self.recheck(),
+            },
+        }
+    }
+
+    fn suspend(mut self) -> WaitPoll<'a, P, Q, F, T> {
+        let stats = &mut self.report.stats;
+        increment(&mut stats.suspensions, &mut stats.saturated);
+        WaitPoll::Pending(self)
+    }
+
+    // Every entry follows a successful register or rearm, which checked
+    // maintenance and interruption. Recheck even if the bit was just cleared.
+    fn recheck(mut self) -> WaitPoll<'a, P, Q, F, T> {
+        loop {
+            if !self.report.record((self.request)(), self.wait) {
+                return WaitPoll::Ready(self.report);
+            }
+            match self.registration.is_armed() {
+                Err(error) => return WaitPoll::Ready(self.report.stop(error)),
+                Ok(true) => return self.suspend(),
+                Ok(false) => {
+                    if let Err(error) = self.registration.rearm() {
+                        return WaitPoll::Ready(self.report.stop(error));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

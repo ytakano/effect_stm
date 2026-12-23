@@ -7,11 +7,14 @@ use core::ops::ControlFlow;
 
 pub mod containers;
 mod pool;
+#[doc(hidden)]
+pub mod retry;
 pub mod segmented;
 mod wait;
 #[doc(hidden)]
 pub use pool::PoolKind;
 pub use pool::{Bitmap, FreeList, HierarchicalBitmap, PoolPolicy, WorkerFreeList};
+pub use retry::{WaitPending, WaitPolicy, WaitPoll, WaitReport, WaitStats};
 #[cfg(feature = "explicit-layout")]
 pub use segmented::SegmentedPool;
 pub use segmented::{Indexed, PoolOwner, SegmentedError, SegmentedPolicy, SegmentedReport};

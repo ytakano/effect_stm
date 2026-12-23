@@ -1,0 +1,315 @@
+use super::*;
+use crate::{ConflictReason, Error};
+use core::cell::Cell;
+use stm_spi::WaitInterrupt;
+
+#[derive(Default)]
+struct Port {
+    registrations: Cell<usize>,
+    live: Cell<bool>,
+    in_attempt: Cell<bool>,
+    interrupt: Cell<Option<WaitInterrupt>>,
+}
+
+impl WaitPort<1> for Port {
+    fn register(&self, _: usize) {
+        assert!(!self.live.replace(true));
+        self.registrations.set(self.registrations.get() + 1);
+    }
+
+    fn unregister(&self, _: usize) {
+        assert!(self.live.replace(false));
+        self.interrupt.set(None);
+    }
+
+    fn wake(&self, _: usize) {
+        assert!(!self.in_attempt.get());
+    }
+
+    fn interruption(&self, _: usize) -> Option<WaitInterrupt> {
+        self.interrupt.get()
+    }
+}
+
+fn retry() -> Request<Report<u32>> {
+    Request {
+        report: Report {
+            result: Err(Error::WouldBlock),
+            attempts: 3,
+            conflicts: 2,
+        },
+        retry: Some(true),
+    }
+}
+
+fn success() -> Request<Report<u32>> {
+    Request {
+        report: Report {
+            result: Ok(7),
+            attempts: 1,
+            conflicts: 0,
+        },
+        retry: None,
+    }
+}
+
+#[test]
+fn widen_before_adding_the_initial_request() {
+    let wait = WaitPolicy::max_resubmissions(u32::MAX);
+    let policy = Policy::max_attempts(u32::MAX).unwrap();
+    let upper = u64::from(u32::MAX) << 32;
+    assert_eq!(wait.attempt_bound(policy), upper);
+    let before = upper - u64::from(u32::MAX);
+    let mut report = WaitReport {
+        last: Some(retry().report),
+        error: None,
+        stats: WaitStats {
+            attempts: before,
+            conflicts: before - u64::from(u32::MAX),
+            retries: u64::from(u32::MAX),
+            resubmissions: u32::MAX - 1,
+            ..WaitStats::default()
+        },
+    };
+    let mut final_request = retry();
+    final_request.report.attempts = u32::MAX;
+    final_request.report.conflicts = u32::MAX - 1;
+    assert!(!report.record(final_request, wait));
+    assert_eq!(report.error, Some(WaitError::ResubmissionLimit));
+    assert_eq!(report.stats.attempts, upper);
+    assert_eq!(report.stats.conflicts, upper - (1 << 32));
+    assert_eq!(report.stats.retries, 1 << 32);
+    assert_eq!(report.stats.resubmissions, u32::MAX);
+    assert!(!report.stats.saturated);
+}
+
+#[test]
+fn no_registration_on_terminal_failure_empty_set_or_zero_limit() {
+    let registry = WaitRegistry::new(Port::default());
+    for (reason, error) in [
+        (None, None),
+        (Some(false), Some(WaitError::EmptyReadSet)),
+        (Some(true), Some(WaitError::ResubmissionLimit)),
+    ] {
+        let WaitPoll::Ready(report) =
+            poll(&registry, WaitPolicy::max_resubmissions(0), || Request {
+                retry: reason,
+                ..retry()
+            })
+        else {
+            panic!()
+        };
+        assert_eq!(report.last, Some(retry().report));
+        assert_eq!(report.error, error);
+        assert_eq!(report.stats.retries, u64::from(reason.is_some()));
+        assert_eq!(report.stats.resubmissions, 0);
+    }
+    assert_eq!(registry.port().registrations.get(), 0);
+}
+
+#[test]
+fn notification_during_recheck_reuses_slot_and_spurious_resume_costs_no_request() {
+    let registry = WaitRegistry::new(Port::default());
+    let calls = Cell::new(0);
+    let WaitPoll::Pending(pending) = poll(&registry, WaitPolicy::max_resubmissions(3), || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 2 {
+            registry.notify();
+        }
+        if calls.get() == 4 { success() } else { retry() }
+    }) else {
+        panic!()
+    };
+    assert_eq!(calls.get(), 3);
+    let WaitPoll::Pending(pending) = pending.resume() else {
+        panic!()
+    };
+    assert_eq!(calls.get(), 3);
+    assert_eq!(pending.registration().slot(), 0);
+    registry.notify();
+    let WaitPoll::Ready(report) = pending.resume() else {
+        panic!()
+    };
+    assert_eq!(report.last, Some(success().report));
+    assert_eq!(report.error, None);
+    assert_eq!(
+        report.stats,
+        WaitStats {
+            attempts: 10,
+            conflicts: 6,
+            retries: 3,
+            resubmissions: 3,
+            suspensions: 2,
+            wakes: 2,
+            spurious: 1,
+            saturated: false,
+        }
+    );
+    assert_eq!(registry.port().registrations.get(), 1);
+    assert!(registry.is_idle());
+}
+
+#[test]
+fn final_recheck_never_suspends_or_leaks_a_slot() {
+    let registry = WaitRegistry::new(Port::default());
+    for notified in [false, true] {
+        let WaitPoll::Ready(report) = poll(&registry, WaitPolicy::max_resubmissions(1), || {
+            if notified {
+                registry.notify();
+            }
+            retry()
+        }) else {
+            panic!()
+        };
+        assert_eq!(report.error, Some(WaitError::ResubmissionLimit));
+        assert_eq!(report.stats.resubmissions, 1);
+        assert_eq!(report.stats.suspensions, 0);
+        assert_eq!(report.stats.attempts, 6);
+        assert!(registry.is_idle());
+    }
+}
+
+#[test]
+fn cancellation_timeout_close_and_drop_do_not_resubmit() {
+    let registry = WaitRegistry::new(Port::default());
+    let wait = WaitPolicy::max_resubmissions(2);
+    let WaitPoll::Pending(pending) = poll(&registry, wait, retry) else {
+        panic!()
+    };
+    let WaitPoll::Ready(full) = poll(&registry, wait, retry) else {
+        panic!()
+    };
+    assert_eq!(full.error, Some(WaitError::WaiterFull));
+    assert_eq!(full.stats.resubmissions, 0);
+    let cancelled = pending.cancel();
+    assert_eq!(cancelled.error, Some(WaitError::Cancelled));
+    assert_eq!(cancelled.last, Some(retry().report));
+    assert!(registry.is_idle());
+    drop(poll(&registry, wait, retry));
+    assert!(registry.is_idle());
+    for error in [WaitError::TimedOut, WaitError::Maintenance] {
+        let WaitPoll::Pending(pending) = poll(&registry, wait, retry) else {
+            panic!()
+        };
+        if error == WaitError::TimedOut {
+            registry.port().interrupt.set(Some(WaitInterrupt::TimedOut));
+            registry.notify();
+        } else {
+            registry.close();
+        }
+        let WaitPoll::Ready(report) = pending.resume() else {
+            panic!()
+        };
+        assert_eq!(report.error, Some(error));
+        assert_eq!(report.stats.resubmissions, 1);
+        assert!(registry.is_idle());
+    }
+    let WaitPoll::Ready(closed) = poll(&registry, wait, success) else {
+        panic!()
+    };
+    assert_eq!(closed.last, None);
+    assert_eq!(closed.error, Some(WaitError::Maintenance));
+    assert_eq!(closed.stats, WaitStats::default());
+}
+
+#[test]
+fn only_unbounded_diagnostics_saturate() {
+    let registry = WaitRegistry::new(Port::default());
+    let WaitPoll::Pending(mut pending) = poll(&registry, WaitPolicy::max_resubmissions(2), retry)
+    else {
+        panic!()
+    };
+    let stats = &mut pending.report.stats;
+    stats.spurious = u64::MAX;
+    stats.wakes = u64::MAX;
+    stats.suspensions = u64::MAX;
+    let WaitPoll::Pending(pending) = pending.resume() else {
+        panic!()
+    };
+    let stats = pending.stats();
+    assert!(stats.saturated);
+    assert_eq!(stats.spurious, u64::MAX);
+    assert_eq!(stats.wakes, u64::MAX);
+    assert_eq!(stats.suspensions, u64::MAX);
+    assert_eq!(stats.resubmissions, 1);
+}
+
+struct Tx<'a> {
+    port: &'a Port,
+    writes: usize,
+    outcome: Result<(), Fault>,
+}
+
+impl Attempt for Tx<'_> {
+    fn read(&mut self, _: usize) -> Result<u32, Fault> {
+        unreachable!()
+    }
+    fn write(&mut self, _: usize, _: u32) -> Result<(), Fault> {
+        unreachable!()
+    }
+    fn commit(self) -> Result<(), Fault> {
+        self.port.in_attempt.set(false);
+        self.outcome
+    }
+    fn abort(self) {
+        unreachable!()
+    }
+}
+
+impl AttemptLog for Tx<'_> {
+    fn read_count(&self) -> usize {
+        1
+    }
+    fn write_count(&self) -> usize {
+        self.writes
+    }
+}
+
+#[test]
+fn completed_update_wins_over_a_late_interruption() {
+    let registry = WaitRegistry::new(Port::default());
+    let wait = WaitPolicy::max_resubmissions(1);
+    let WaitPoll::Ready(report) = poll(&registry, wait, || {
+        let port = registry.port();
+        if !port.live.get() {
+            return retry();
+        }
+        port.in_attempt.set(true);
+        registry
+            .commit(Tx {
+                port,
+                writes: 1,
+                outcome: Ok(()),
+            })
+            .unwrap();
+        port.interrupt.set(Some(WaitInterrupt::Cancelled));
+        success()
+    }) else {
+        panic!()
+    };
+    assert_eq!(report.error, None);
+    assert_eq!(report.last, Some(success().report));
+    assert_eq!(report.stats.resubmissions, 1);
+    assert_eq!(report.stats.suspensions, 0);
+    assert!(registry.is_idle());
+}
+
+#[test]
+fn only_successful_writes_notify_after_release() {
+    let registry = WaitRegistry::new(Port::default());
+    let handle = registry.register().unwrap();
+    let conflict = Err(Fault::Conflict(ConflictReason::Validation));
+    for (writes, outcome, armed) in [(0, Ok(()), true), (1, conflict, true), (1, Ok(()), false)] {
+        let port = registry.port();
+        port.in_attempt.set(true);
+        let tx = Tx {
+            port,
+            writes,
+            outcome,
+        };
+        assert_eq!(Watch::reads(&&registry, &tx), 1);
+        assert_eq!(NoWait.reads(&tx), 0);
+        assert_eq!(Watch::commit(&&registry, tx), outcome);
+        assert_eq!(handle.is_armed(), Ok(armed));
+    }
+}
