@@ -130,10 +130,7 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
         .transactions
         .iter()
         .zip(checked.arithmetic)
-        .enumerate()
-        .map(|(index, (tx, arithmetic))| {
-            transaction(tx, &m.store, &rt, arithmetic, fixed.then_some(index))
-        })
+        .map(|(tx, arithmetic)| transaction(tx, &m.store, &rt, arithmetic, fixed))
         .collect::<TokenStream>();
     let controls = crate::generate::waiter_controls(&rt, quote!(self.1));
     let rebase = crate::generate::rebase_method(
@@ -797,7 +794,7 @@ fn transaction(
     store: &Store,
     rt: &TokenStream,
     arithmetic: Vec<Ty>,
-    dispatch_index: Option<usize>,
+    fixed: bool,
 ) -> TokenStream {
     let name = &tx.name;
     let args = (0..tx.args.len()).map(arg).collect::<Vec<_>>();
@@ -809,10 +806,11 @@ fn transaction(
     let output = ty(tx.output, store.definitions());
     // A fixed module's private dispatch table can rebuild the original call.
     // Neither the table nor the fields are visible outside the DSL module.
-    let scope = dispatch_index
-        .map(|_| quote!(pub(super)))
-        .unwrap_or_default();
-    let dispatch = dispatch_index.map(|index| dispatch::call(index, tx, store, rt));
+    let scope = if fixed {
+        quote!(pub(super))
+    } else {
+        TokenStream::new()
+    };
     // Walk verified operations in emission order, including the canonical
     // variant order of a match regardless of the source order of its arms.
     let mut metadata = Metadata {
@@ -872,7 +870,6 @@ fn transaction(
             pub struct Call<'a,S:super::__View>{
                 #scope db:&'a super::__Database<S>,#(#scope #args:#types),*
             }
-            #dispatch
             #[allow(clippy::too_many_arguments,reason="bind preserves the positional DSL signature")]
             pub fn bind<'a,S:super::__View>(db:&'a super::__Database<S>,#(#args:#types),*)-> __c::Result<Call<'a,S>> {
                 if db.0.layout()!=super::__LAYOUT #(|| !__c::Codec::valid(&#args,db.0.symbols()))* {

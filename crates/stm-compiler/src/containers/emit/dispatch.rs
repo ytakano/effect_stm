@@ -1,6 +1,6 @@
 //! Fixed shared declarations have a single layout, so the compiler can
 //! select scheduling keys without running any part of a transaction.
-use super::{Kind, Method, Module, Step, Store, Transaction, arg, ty, value_location};
+use super::{Kind, Method, Module, Step, Store, arg, ty, value_location};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
@@ -69,6 +69,8 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
     let mut requests = TokenStream::new();
     let mut replies = TokenStream::new();
     let mut arms = TokenStream::new();
+    // Keep order-dependent tags out of the public transaction modules.
+    let mut calls = TokenStream::new();
     for (index, tx) in m.transactions.iter().enumerate() {
         let name = &tx.name;
         let tag = format_ident!("T{index}");
@@ -81,6 +83,39 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
             Args::#tag(#(#args),*) => super::#name::Call { db: request.db, #(#args,)* }
                 .run(cx, policy).into_dispatch().map(Reply::#tag),
         });
+        let slots = destinations(&m.store, &tx.code);
+        calls.extend(quote! {
+            impl<'a, S: super::__View> #rt::dispatch::BoundCall<&'a super::__Database<S>>
+                for super::#name::Call<'a, S>
+            where
+                &'a super::__Database<S>: #rt::dispatch::Store<
+                    Request = Request<'a, S>, Reply = Reply,
+                >,
+            {
+                type Output = #output;
+                fn prepare(
+                    self, store: &&'a super::__Database<S>,
+                ) -> __r<#rt::dispatch::Prepared<Request<'a, S>>, #rt::Error> {
+                    if !#rt::__core::ptr::eq(self.db, *store) {
+                        return __r::Err(#rt::Error::ForeignStore);
+                    }
+                    let request = Request {
+                        db: self.db,
+                        args: Args::#tag(#(self.#args),*),
+                    };
+                    __r::Ok(#rt::dispatch::Prepared::new(
+                        request, super::#name::WRITE_BOUND, &[#(#slots),*],
+                    ))
+                }
+                fn decode(output: Reply) -> Self::Output {
+                    match output {
+                        Reply::#tag(value) => value,
+                        #[allow(unreachable_patterns)]
+                        _ => #rt::__core::unreachable!("reply for a different transaction"),
+                    }
+                }
+            }
+        });
     }
     let attempt =
         quote!(<S::Storage as __c::Storage>::Tx<'t, { super::READ_BOUND }, { super::WRITE_BOUND }>);
@@ -92,14 +127,14 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
             use super::{__c, __p, __r};
             #[derive(#rt::__core::marker::Copy, #rt::__core::clone::Clone)]
             #[allow(clippy::large_enum_variant, reason = "fixed-size mailboxes cannot box arguments")]
-            pub(super) enum Args { #requests }
+            enum Args { #requests }
             #[derive(#rt::__core::marker::Copy, #rt::__core::clone::Clone)]
             #[allow(clippy::large_enum_variant, reason = "fixed-size mailboxes cannot box replies")]
             pub enum Reply { #replies }
 
             pub struct Request<'a, S: super::__View> {
-                pub(super) db: &'a super::__Database<S>,
-                pub(super) args: Args,
+                db: &'a super::__Database<S>,
+                args: Args,
             }
             // Derive would also impose Copy on the store.
             impl<S: super::__View> #rt::__core::marker::Copy for Request<'_, S> {}
@@ -107,6 +142,7 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
                 fn clone(&self) -> Self { *self }
             }
 
+            #calls
             impl<'a, S: super::__View> #rt::dispatch::Store for &'a super::__Database<S>
             where
                 super::__Database<S>: #rt::__core::marker::Sync,
@@ -136,43 +172,6 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
                         };
                     }
                     match request.args { #arms }
-                }
-            }
-        }
-    }
-}
-
-pub(super) fn call(index: usize, tx: &Transaction, store: &Store, rt: &TokenStream) -> TokenStream {
-    let tag = format_ident!("T{index}");
-    let output = ty(tx.output, store.definitions());
-    let args = (0..tx.args.len()).map(arg);
-    let slots = destinations(store, &tx.code);
-    quote! {
-        impl<'a, S: super::__View> #rt::dispatch::BoundCall<&'a super::__Database<S>>
-            for Call<'a, S>
-        where
-            &'a super::__Database<S>: #rt::dispatch::Store<
-                Request = super::__dispatch::Request<'a, S>, Reply = super::__dispatch::Reply,
-            >,
-        {
-            type Output = #output;
-            fn prepare(
-                self, store: &&'a super::__Database<S>,
-            ) -> __r<#rt::dispatch::Prepared<super::__dispatch::Request<'a, S>>, #rt::Error> {
-                if !#rt::__core::ptr::eq(self.db, *store) {
-                    return __r::Err(#rt::Error::ForeignStore);
-                }
-                let request = super::__dispatch::Request {
-                    db: self.db,
-                    args: super::__dispatch::Args::#tag(#(self.#args),*),
-                };
-                __r::Ok(#rt::dispatch::Prepared::new(request, WRITE_BOUND, &[#(#slots),*]))
-            }
-            fn decode(output: super::__dispatch::Reply) -> Self::Output {
-                match output {
-                    super::__dispatch::Reply::#tag(value) => value,
-                    #[allow(unreachable_patterns)]
-                    _ => #rt::__core::unreachable!("reply for a different transaction"),
                 }
             }
         }

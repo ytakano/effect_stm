@@ -339,20 +339,32 @@ fn transaction_order_and_private_helpers_do_not_shift_arithmetic_types() {
 
     // Compare each entire generated transaction, including its bounds and hash,
     // against the same transaction generated in isolation.
-    fn transactions(source: String) -> Vec<(String, String)> {
+    fn transactions(source: String, fixed_shared: bool) -> Vec<(String, String)> {
         let tokens = containers::generated_source(source.parse().unwrap()).unwrap();
         let Some(TokenTree::Group(module)) = tokens.into_iter().last() else {
             panic!("expected a generated module");
         };
         let mut tokens = module.stream().into_iter();
         let mut transactions = Vec::new();
+        let mut public = false;
+        let mut dispatch_tables = 0;
         while let Some(token) = tokens.next() {
-            if matches!(token, TokenTree::Ident(id) if id=="mod") {
+            if matches!(&token, TokenTree::Ident(id) if id=="mod") {
                 let name = tokens.next().unwrap().to_string();
                 let body = tokens.next().unwrap().to_string();
-                transactions.push((name, body));
+                if name == "__dispatch" {
+                    // Only this private table depends on sibling transactions.
+                    assert!(!public);
+                    assert!(body.contains("BoundCall"));
+                    dispatch_tables += 1;
+                } else {
+                    assert!(public, "expected public transaction {name}");
+                    transactions.push((name, body));
+                }
             }
+            public = matches!(token, TokenTree::Ident(id) if id=="pub");
         }
+        assert_eq!(dispatch_tables, usize::from(fixed_shared));
         transactions
     }
 
@@ -365,9 +377,12 @@ fn transaction_order_and_private_helpers_do_not_shift_arithmetic_types() {
         ("pub store {v:Var<f64>}", "-x * 2f64"),
     ] {
         let build = |body: &str| {
-            transactions(format!(
-                "pub mod m {{ pub enum Event {{ Scalar{{x:f64}}, Count{{i:i32}} }} {store} {body} }}"
-            ))
+            transactions(
+                format!(
+                    "pub mod m {{ pub enum Event {{ Scalar{{x:f64}}, Count{{i:i32}} }} {store} {body} }}"
+                ),
+                store.starts_with("pub shared"),
+            )
         };
         let mixed = format!(
             "pub transaction mixed(e:Event)->f64 {{
