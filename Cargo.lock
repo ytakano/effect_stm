@@ -358,6 +358,7 @@ dependencies = [
  "stm",
  "stm-backends",
  "stm-compiler",
+ "stm-delegation",
  "stm-fixtures",
  "stm-host",
  "stm-ir",
@@ -365,6 +366,14 @@ dependencies = [
  "stm-spi",
  "stm-workloads",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "stm-delegation"
+version = "0.1.0"
+dependencies = [
+ "stm",
+ "stm-backends",
 ]
 
 [[package]]

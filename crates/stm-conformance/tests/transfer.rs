@@ -69,13 +69,13 @@ fn example<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c01_transfer_example() -> Result<(), Error> {
-    backends::for_backends!(B => example::<B>()?);
+    backends::for_backends!(fixed B => example::<B>()?);
     Ok(())
 }
 
 #[test]
 fn transfer_charges_before_branch_exits_arithmetic_and_return() -> Result<(), Error> {
-    backends::for_backends!(B => transfer_budget::<B>()?);
+    backends::for_backends!(fixed B => transfer_budget::<B>()?);
     Ok(())
 }
 
@@ -147,7 +147,7 @@ fn rollbacks<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c01_transfer_rollbacks_and_reuse() -> Result<(), Error> {
-    backends::for_backends!(B => rollbacks::<B>()?);
+    backends::for_backends!(fixed B => rollbacks::<B>()?);
     Ok(())
 }
 
@@ -196,7 +196,7 @@ fn foreign_handles<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c02_foreign_handles_rejected_in_either_position_before_begin() -> Result<(), Error> {
-    backends::for_backends!(B => foreign_handles::<B>()?);
+    backends::for_backends!(fixed B => foreign_handles::<B>()?);
     TRACE.set(Some(Vec::with_capacity(12)));
     foreign_handles::<Probe>()?;
     let events = TRACE.take().unwrap();

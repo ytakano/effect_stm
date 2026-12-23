@@ -3,7 +3,7 @@ EffectSTM: Software transactional memory for Rust with restricted transaction ef
 
 [実装計画](plan/rust_stm_implementation_plan.md) · [DSL拡張](plan/dsl_extensions.md) · [取引例](crates/stm-workloads/src/lib.rs) · [検証と再生](crates/stm-conformance/README.md) · [関連研究](docs/related_work.md) · [作業別の論文索引と解説](docs/papers/README.md)
 
-Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の取引で使えます。
+Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse と、固定長ストアの SS-STM を同じ DSL の取引で使えます。
 [バックエンドの選び方と実装例](crates/stm-backends/README.md)と
 [追加4方式の仕様と制約](plan/rust_stm_implementation_plan.md#55-追加4方式)を参照してください。
 
@@ -15,6 +15,12 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 
 DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` には `WriterIdExhausted` を追加してください。
 [版枯渇と ID 枯渇への対応](docs/rebase.md)と[両幅の検証結果](bench/exhaustion/README.md)を参照してください。
+
+固定長の [SS-STM](crates/stm-backends/README.md#固定長の-ss-stm) はセルごとに版を持ちます。
+既定は32ビットで、長時間の集中更新には `SsStmWide` を選べます。
+ホストでは [`stm-delegation`](crates/stm-delegation/README.md) を使うと、
+競合した要求の残りの試行を同じストアの別ワーカーに委譲できます。
+[比較結果と再現手順](bench/ss-stm/README.md)では直接実行、単一キー、複数キーを比べています。
 
 ## 共有状態を使う
 
@@ -42,13 +48,13 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
 ## 検査と計測
 
 版管理語は既定で32ビットです。64ビット atomic 対応環境では、方式の feature と
-`stm-backends/version64` を有効にすると、固定長・区画版のどちらでも
-`Tl2` と `Tl2Wide` のようにストアごとに[版幅を選べます](docs/version_width.md)。
+`stm-backends/version64` を有効にすると、`Tl2` と `Tl2Wide` のようにストアごとに
+[版幅を選べます](docs/version_width.md)。区画版に対応する方式では区画版でも選べます。
 両幅とも共有値は32ビット、順序は `SeqCst` です。
 [管理領域の決め方](crates/stm-host/README.md#区画の配置と管理領域の決め方)、
 [型付きリストの例と履歴の再生](crates/stm-conformance/README.md#区画をまたぐ型付きリスト)、
 [方式別のメモリ費用](crates/stm-host/README.md#型付きリストのメモリ費用)、
-[版を持つ6方式の排他保守](docs/rebase.md)を参照してください。
+[版カウンタの排他保守](docs/rebase.md)を参照してください。
 
 Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7方式の280行](bench/smoke-seven.toml)、[拡張4負荷の96行](bench/smoke-extended.toml)を
 同じバイナリで検査できます。[G05 の判定と実行手順](bench/README.md)に沿って、入力、生成された取引、

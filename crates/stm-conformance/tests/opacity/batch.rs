@@ -141,6 +141,8 @@ fn schedules<B: Backend>() {
 
 #[test]
 fn batch_commits_rejections_and_aborted_observations() {
+    schedules::<SsStm<Recorder>>();
+    schedules::<SsStmBase<Recorder>>();
     schedules::<Global<Recorder>>();
     schedules::<Tl2<Recorder>>();
     schedules::<Dctl<Recorder>>();
@@ -150,6 +152,8 @@ fn batch_commits_rejections_and_aborted_observations() {
     schedules::<Multiverse<Recorder>>();
     #[cfg(feature = "version64")]
     {
+        schedules::<SsStmWide<Recorder>>();
+        schedules::<SsStmBaseWide<Recorder>>();
         schedules::<Tl2Wide<Recorder>>();
         schedules::<DctlWide<Recorder>>();
         schedules::<DcotlWide<Recorder>>();
@@ -157,4 +161,73 @@ fn batch_commits_rejections_and_aborted_observations() {
         schedules::<NorecWide<Recorder>>();
         schedules::<MultiverseWide<Recorder>>();
     }
+}
+
+#[test]
+fn ss_stm_uses_the_bound_read_prefix_on_every_attempt() {
+    check_prefix::<SsStm<Recorder>>();
+    check_prefix::<SsStmBase<Recorder>>();
+    #[cfg(feature = "version64")]
+    {
+        check_prefix::<SsStmWide<Recorder>>();
+        check_prefix::<SsStmBaseWide<Recorder>>();
+    }
+}
+
+fn check_prefix<B: Backend>() {
+    let db = Stm::<Observed<B>>::with_layout(Layout::fixed(INITIAL)).unwrap();
+    let mut cx = Context::new();
+    let policy = Policy::max_attempts(2).unwrap();
+    thread::scope(|s| {
+        let (gate, port) = Gate::new();
+        let worker = s.spawn(|| port.run(|| WRITER.run(&db, &mut cx, policy)));
+        assert_eq!(gate.next(), Event::Begin);
+        for attempt in 1..=2 {
+            assert_eq!(gate.next(), Event::Began(Ok(())));
+            assert_eq!(gate.next(), Event::Prefetch);
+            let version = if attempt == 1 { 0 } else { 2 };
+            assert_eq!(gate.batch(16), [Event::version_load::<B>(version); 16]);
+            assert_eq!(gate.next(), Event::Prefetched);
+            if attempt == 1 {
+                // Force a retry after the snapshot, before the first value.
+                assert_eq!(WRITER.run(&db, &mut Context::new(), policy).result, Ok(651));
+                assert_eq!(gate.next(), Event::Read(0));
+                let mut rejected = false;
+                loop {
+                    let event = gate.next();
+                    if let Event::ReadOut(result) = event {
+                        assert_eq!(result, Err(stm::Fault::Conflict(stm::ConflictReason::Read)));
+                        rejected = true;
+                    }
+                    if event.terminal() {
+                        assert_eq!(event, Event::Aborted);
+                        break;
+                    }
+                }
+                assert!(rejected);
+                gate.expect_retry();
+            } else {
+                let rest = gate.batch(usize::MAX);
+                assert_eq!(rest.last(), Some(&Event::Committed(Ok(()))));
+                assert_eq!(
+                    rest.iter()
+                        .filter(|e| **e == Event::version_cas::<B>(version))
+                        .count(),
+                    16
+                );
+                assert_eq!(
+                    rest.iter()
+                        .filter(|e| **e == Event::version_load::<B>(version))
+                        .count(),
+                    16
+                );
+            }
+        }
+        let report = worker.join().unwrap();
+        assert_eq!(
+            (report.attempts, report.conflicts, report.result),
+            (2, 1, Ok(683))
+        );
+    });
+    assert_eq!(db.into_values(), [44; 16]);
 }

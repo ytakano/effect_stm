@@ -2,6 +2,9 @@
 
 ## 評価の設計と実装状況
 
+[SS-STM と要求委譲](ss-stm/README.md)では集中増分・送金・読取混在・負荷切替・複数セル更新について、
+直接実行と単一・複数キーの受付を比較する。既存の短縮設定と本測定から独立したホスト用の実行例を使う。
+
 [4軸で STM 7方式と Mutex 2方式を比較する実験](../plan/controlled_evaluation.md)は
 [専用の CLI と短縮設定](evaluation/README.md)で実行する。
 [空き管理35構成の代表測定と区画増減](../plan/pool_evaluation.md)には

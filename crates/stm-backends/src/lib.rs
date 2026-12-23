@@ -17,6 +17,7 @@ fn norec_value(cell: &NorecCell) -> &core::sync::atomic::AtomicU32 {
 }
 
 #[cfg(any(
+    feature = "ss-stm",
     feature = "tl2-bounded",
     feature = "norec-bounded",
     feature = "dctl-bounded",
@@ -52,6 +53,7 @@ mod version {
 }
 
 #[cfg(any(
+    feature = "ss-stm",
     feature = "tl2-bounded",
     feature = "norec-bounded",
     feature = "dctl-bounded",
@@ -117,6 +119,7 @@ macro_rules! impl_log_access {
     feature = "version64",
     target_has_atomic = "64",
     any(
+        feature = "ss-stm",
         feature = "tl2-bounded",
         feature = "norec-bounded",
         feature = "dctl-bounded",
@@ -131,6 +134,7 @@ mod wide;
     feature = "version64",
     target_has_atomic = "64",
     any(
+        feature = "ss-stm",
         feature = "tl2-bounded",
         feature = "norec-bounded",
         feature = "dctl-bounded",
@@ -142,6 +146,7 @@ mod wide;
 pub use wide::exports::*;
 
 #[cfg(any(
+    feature = "ss-stm",
     feature = "global-try",
     feature = "tl2-bounded",
     feature = "norec-bounded",
@@ -181,6 +186,8 @@ mod layout;
 mod multiverse;
 #[cfg(feature = "norec-bounded")]
 mod norec;
+#[cfg(feature = "ss-stm")]
+mod ss_stm;
 #[cfg(feature = "tl2-bounded")]
 mod tl2;
 #[cfg(feature = "2plsf-bounded")]
@@ -188,6 +195,7 @@ mod two_plsf;
 #[cfg(all(
     test,
     any(
+        feature = "ss-stm",
         feature = "tl2-bounded",
         feature = "norec-bounded",
         feature = "dctl-bounded",
@@ -208,6 +216,8 @@ pub use global::GlobalLock;
 pub use multiverse::{Multiverse, MultiverseWithCounters};
 #[cfg(feature = "norec-bounded")]
 pub use norec::{Norec, NorecWithCounters};
+#[cfg(feature = "ss-stm")]
+pub use ss_stm::{SsStm, SsStmBase};
 #[cfg(feature = "tl2-bounded")]
 pub use tl2::{Tl2, Tl2WithCounters};
 #[cfg(feature = "2plsf-bounded")]
@@ -217,6 +227,7 @@ pub use two_plsf::{TwoPlsf, TwoPlsfWithCounters};
 #[cfg(all(
     feature = "test-hooks",
     any(
+        feature = "ss-stm",
         feature = "global-try",
         feature = "tl2-bounded",
         feature = "norec-bounded",
@@ -233,6 +244,7 @@ pub mod model {
         feature = "version64",
         target_has_atomic = "64",
         any(
+            feature = "ss-stm",
             feature = "tl2-bounded",
             feature = "norec-bounded",
             feature = "dctl-bounded",
@@ -271,6 +283,10 @@ pub mod model {
     pub type Multiverse<H> = super::multiverse::Bounded<H, ()>;
     #[cfg(feature = "norec-bounded")]
     pub type Norec<H> = super::norec::Bounded<H, ()>;
+    #[cfg(feature = "ss-stm")]
+    pub type SsStm<H> = super::ss_stm::Bounded<H, super::ss_stm::History>;
+    #[cfg(feature = "ss-stm")]
+    pub type SsStmBase<H> = super::ss_stm::Bounded<H, ()>;
     #[cfg(feature = "tl2-bounded")]
     pub type Tl2<H> = super::tl2::Bounded<H, ()>;
     #[cfg(feature = "tl2-bounded")]

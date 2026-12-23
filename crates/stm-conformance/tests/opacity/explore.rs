@@ -402,6 +402,54 @@ fn replay_global() {
 }
 
 #[test]
+fn exhaustive_ss_stm() {
+    exhaustive::<stm_backends::model::SsStm<Recorder>>();
+}
+
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/ss-stm.txt"]
+fn replay_ss_stm() {
+    replay::<stm_backends::model::SsStm<Recorder>>();
+}
+
+#[test]
+fn exhaustive_ss_stm_base() {
+    exhaustive::<stm_backends::model::SsStmBase<Recorder>>();
+}
+
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/ss-stm-base.txt"]
+fn replay_ss_stm_base() {
+    replay::<stm_backends::model::SsStmBase<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+fn exhaustive_wide_ss_stm() {
+    exhaustive::<stm_backends::model::SsStmWide<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/ss-stm-64.txt"]
+fn replay_wide_ss_stm() {
+    replay::<stm_backends::model::SsStmWide<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+fn exhaustive_wide_ss_stm_base() {
+    exhaustive::<stm_backends::model::SsStmBaseWide<Recorder>>();
+}
+
+#[cfg(feature = "version64")]
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/ss-stm-base-64.txt"]
+fn replay_wide_ss_stm_base() {
+    replay::<stm_backends::model::SsStmBaseWide<Recorder>>();
+}
+
+#[test]
 fn exhaustive_tl2() {
     exhaustive::<ModelTl2<Recorder>>();
 }

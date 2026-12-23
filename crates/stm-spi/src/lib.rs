@@ -25,6 +25,14 @@ pub enum ConflictReason {
     Validation,
 }
 
+/// Outcome of a completed attempt for local contention management.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttemptOutcome {
+    Committed,
+    Conflict(ConflictReason),
+    Aborted,
+}
+
 /// Why a transaction body stopped without returning a value. Only an
 /// explicit retry or a failed check requests a condition wait. In particular,
 /// a fixed pool can fail with `Failure(Fault::WouldBlock)`.
@@ -111,6 +119,10 @@ pub struct Counters {
 pub trait Backend: Sized + Send + Sync + 'static {
     /// Unique identifier for backend selection and measurement.
     const ID: &'static str;
+    /// Request optional direct-read hints on fixed stores.
+    const PREFETCH_READS: bool = false;
+    /// Request completion and retry hooks for short fixed-store updates.
+    const RETRY_BACKOFF: bool = false;
     /// The store must have nonzero size even for zero cells so that references
     /// to distinct live stores have distinct addresses.
     type Store<const N: usize>: Send + Sync + 'static;
@@ -148,6 +160,34 @@ pub trait Backend: Sized + Send + Sync + 'static {
 
     /// Creates idle worker state with supported counters initialized to zero.
     fn scratch<const R: usize, const W: usize>() -> Self::Scratch<R, W>;
+
+    /// Optional physical cell responsible for the latest conflict. Read
+    /// after cleanup, before the next begin, which must invalidate the hint.
+    /// A scheduling hint must never substitute for validation.
+    fn last_conflict_slot<const R: usize, const W: usize>(
+        _scratch: &Self::Scratch<R, W>,
+    ) -> Option<usize> {
+        None
+    }
+
+    /// Update worker-local history after cleanup, including the last attempt.
+    /// Generated callers select fixed-store updates with a fully budgeted
+    /// path of at most 256 instructions and either a multi-write bound or
+    /// one direct destination among the first 16 direct prefix reads.
+    fn record_attempt<const R: usize, const W: usize>(
+        _scratch: &mut Self::Scratch<R, W>,
+        _outcome: AttemptOutcome,
+    ) {
+    }
+
+    /// Bounded delay only when another attempt follows `record_attempt`.
+    /// The count includes this conflict and starts at one per execution.
+    fn retry_backoff<const R: usize, const W: usize>(
+        _scratch: &Self::Scratch<R, W>,
+        _reason: ConflictReason,
+        _conflicts: u32,
+    ) {
+    }
 
     /// Returns accumulated measurements and resets supported counters to zero.
     /// Include failed starts, aborts, successful commits and failed commits.
@@ -227,6 +267,10 @@ pub trait Rebase: Backend {
 /// }
 /// ```
 pub trait Attempt: Sized {
+    /// Optional metadata hint. Slots may be invalid, duplicated, or unused.
+    /// Never expose values, charge capacity or fail because of a hint.
+    fn prefetch_reads(&mut self, _slots: &[usize]) {}
+
     /// Reads the latest pending write first, without using read capacity.
     /// Shared reads count distinct slots and must remain mutually consistent.
     /// Return [`Fault::ReadFull`] for a new shared read beyond capacity and

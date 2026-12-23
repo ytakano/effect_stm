@@ -386,7 +386,11 @@ fn c07_global_without_a_shared_log() {
 #[cfg(feature = "version64")]
 #[test]
 fn wide_contention_and_uninstrumented_readers() {
-    use stm_backends::{NorecWide, Tl2Wide, model};
+    use stm_backends::{NorecWide, SsStmBaseWide, SsStmWide, Tl2Wide, model};
+    contention::<model::SsStmWide<Recorder>>(false, ConflictReason::Read);
+    contention::<model::SsStmBaseWide<Recorder>>(false, ConflictReason::Read);
+    concurrent::<SsStmWide>();
+    concurrent::<SsStmBaseWide>();
     contention::<model::Tl2Wide<Recorder>>(false, ConflictReason::Read);
     concurrent::<Tl2Wide>();
     contention::<model::NorecWide<Recorder>>(false, ConflictReason::Begin);
@@ -402,6 +406,18 @@ fn wide_contention_and_uninstrumented_readers() {
     concurrent::<MultiverseWide>();
     switching_workers::<DctlWide>();
     switching_workers::<DcotlWide>();
+}
+
+#[test]
+fn c05_c06_c07_c10_ss_stm() {
+    contention::<stm_backends::model::SsStm<Recorder>>(false, ConflictReason::Read);
+    contention::<stm_backends::model::SsStmBase<Recorder>>(false, ConflictReason::Read);
+}
+
+#[test]
+fn c07_ss_stm_without_a_shared_log() {
+    concurrent::<stm_backends::SsStm>();
+    concurrent::<stm_backends::SsStmBase>();
 }
 
 #[test]

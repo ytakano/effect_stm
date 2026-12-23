@@ -16,6 +16,7 @@ stm-fixtures = { path = "fixtures" }
 stm = { workspace = true, features = ["macros", "explicit-layout"] }
 syn = "2"
 stm-spi.workspace = true
+stm-delegation.workspace = true
 stm-host = { workspace = true, features = ["test-hooks"] }
 stm-backends = { workspace = true, features = ["all-backends", "test-hooks"] }
 # Request every tested specialization even if another crate selects just one.

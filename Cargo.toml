@@ -9,6 +9,7 @@ members = [
     "crates/stm-reference",
     "crates/stm-backends",
     "crates/stm-host",
+    "crates/stm-delegation",
     "crates/stm-workloads",
     "crates/stm-conformance",
     "crates/stm-conformance/fixtures",
@@ -31,6 +32,7 @@ stm = { path = "crates/stm" }
 stm-reference = { path = "crates/stm-reference" }
 stm-backends = { path = "crates/stm-backends" }
 stm-host = { path = "crates/stm-host" }
+stm-delegation = { path = "crates/stm-delegation" }
 stm-workloads = { path = "crates/stm-workloads" }
 
 [workspace.lints.rust]

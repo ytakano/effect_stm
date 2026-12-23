@@ -6,6 +6,7 @@
 use core::ops::ControlFlow;
 
 pub mod containers;
+pub mod dispatch;
 mod pool;
 #[doc(hidden)]
 pub mod retry;
@@ -302,16 +303,50 @@ pub enum Error {
     GenerationExhausted,
 }
 
-/// Outcome of a bound request. Only a successful commit yields a value.
-#[must_use = "check the report's result to determine whether the transaction committed"]
-#[derive(Debug, Eq, PartialEq)]
-pub struct Report<T> {
-    pub result: Result<T, Error>,
-    /// All calls to `begin`, including failed starts.
-    pub attempts: u32,
-    /// All conflicts, including the one that exhausted the attempt limit.
-    pub conflicts: u32,
+impl Error {
+    fn terminal(fault: Fault) -> Self {
+        match fault {
+            Fault::Conflict(last) => Error::RetryLimit { last },
+            Fault::Aborted(code) => Error::Aborted(code),
+            Fault::WouldBlock => Error::WouldBlock,
+            Fault::ReadFull => Error::ReadFull,
+            Fault::WriteFull => Error::WriteFull,
+            Fault::Arithmetic => Error::Arithmetic,
+            Fault::Budget => Error::Budget,
+            Fault::VersionExhausted => Error::VersionExhausted,
+            Fault::WriterIdExhausted => Error::WriterIdExhausted,
+            Fault::InvalidRef => Error::InvalidRef,
+            Fault::GenerationExhausted => Error::GenerationExhausted,
+            Fault::OutOfBounds => Error::OutOfBounds,
+        }
+    }
 }
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidMaxAttempts => "the attempt limit must be positive",
+            Self::ForeignStore => "the transaction or handle belongs to another store",
+            Self::OutOfBounds => "the index is outside the store",
+            Self::RetryLimit { last } => return write!(f, "retry limit reached at {last:?}"),
+            Self::Aborted(code) => return write!(f, "transaction aborted with code {code}"),
+            Self::WouldBlock => "the transaction would block",
+            Self::ReadFull => "the read log is full",
+            Self::WriteFull => "the write log is full",
+            Self::Arithmetic => "transaction arithmetic failed",
+            Self::Budget => "the instruction budget is exhausted",
+            Self::VersionExhausted => "no fresh version remains",
+            Self::WriterIdExhausted => "no fresh writer ID remains",
+            Self::InvalidRef => "invalid pool reference",
+            Self::GenerationExhausted => "no fresh generation remains",
+        })
+    }
+}
+
+impl core::error::Error for Error {}
+
+/// Outcome of a bound request. Only a successful commit yields a value.
+pub type Report<T> = dispatch::Report<T, Error>;
 
 /// Independent limits on calls to `begin` and instructions per attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -364,6 +399,29 @@ pub struct AttemptState {
 }
 
 impl AttemptState {
+    /// Record an eligible attempt after cleanup. The ordinary retry decision
+    /// determines whether there is an interval in which to delay.
+    #[doc(hidden)]
+    #[inline]
+    pub fn finish_with_backoff<B: Backend, T, const R: usize, const W: usize>(
+        self,
+        outcome: Result<T, Fault>,
+        scratch: &mut B::Scratch<R, W>,
+    ) -> ControlFlow<Report<T>, Self> {
+        use stm_spi::AttemptOutcome::*;
+        let event = match outcome {
+            Ok(_) => Committed,
+            Err(Fault::Conflict(reason)) => Conflict(reason),
+            Err(_) => Aborted,
+        };
+        B::record_attempt(scratch, event);
+        let decision = self.finish(outcome);
+        if let (Conflict(reason), ControlFlow::Continue(next)) = (event, &decision) {
+            B::retry_backoff(scratch, reason, next.conflicts);
+        }
+        decision
+    }
+
     /// Charge before each TIR instruction, including branches, exits and
     /// fallible operations. On failure abort without executing the instruction.
     #[inline]
@@ -379,30 +437,14 @@ impl AttemptState {
         // All prior attempts conflicted. Continue requires conflicts < limit,
         // so counting this attempt is safe even for a limit of u32::MAX.
         let attempts = self.conflicts + 1;
-        let result = match outcome {
-            Ok(value) => Ok(value),
-            Err(fault) => Err(match fault {
-                Fault::Conflict(last) => {
-                    self.conflicts = attempts;
-                    if attempts < self.policy.max_attempts {
-                        self.remaining = self.policy.instruction_budget;
-                        return ControlFlow::Continue(self);
-                    }
-                    Error::RetryLimit { last }
-                }
-                Fault::Aborted(code) => Error::Aborted(code),
-                Fault::WouldBlock => Error::WouldBlock,
-                Fault::ReadFull => Error::ReadFull,
-                Fault::WriteFull => Error::WriteFull,
-                Fault::Arithmetic => Error::Arithmetic,
-                Fault::Budget => Error::Budget,
-                Fault::VersionExhausted => Error::VersionExhausted,
-                Fault::WriterIdExhausted => Error::WriterIdExhausted,
-                Fault::InvalidRef => Error::InvalidRef,
-                Fault::GenerationExhausted => Error::GenerationExhausted,
-                Fault::OutOfBounds => Error::OutOfBounds,
-            }),
-        };
+        if let Err(Fault::Conflict(_)) = outcome {
+            self.conflicts = attempts;
+            if attempts < self.policy.max_attempts {
+                self.remaining = self.policy.instruction_budget;
+                return ControlFlow::Continue(self);
+            }
+        }
+        let result = outcome.map_err(Error::terminal);
         ControlFlow::Break(Report {
             result,
             attempts,

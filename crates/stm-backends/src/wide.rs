@@ -15,6 +15,9 @@ mod multiverse;
 #[cfg(feature = "norec-bounded")]
 #[path = "norec.rs"]
 mod norec;
+#[cfg(feature = "ss-stm")]
+#[path = "ss_stm.rs"]
+mod ss_stm;
 #[cfg(feature = "tl2-bounded")]
 #[path = "tl2.rs"]
 mod tl2;
@@ -36,6 +39,8 @@ pub mod exports {
     };
     #[cfg(feature = "norec-bounded")]
     pub use super::norec::{Norec as NorecWide, NorecWithCounters as NorecWideWithCounters};
+    #[cfg(feature = "ss-stm")]
+    pub use super::ss_stm::{SsStm as SsStmWide, SsStmBase as SsStmBaseWide};
     #[cfg(feature = "tl2-bounded")]
     pub use super::tl2::{Tl2 as Tl2Wide, Tl2WithCounters as Tl2WideWithCounters};
     #[cfg(feature = "2plsf-bounded")]
@@ -54,6 +59,10 @@ pub mod model {
     pub type TwoPlsfWide<H> = super::two_plsf::Bounded<H, ()>;
     #[cfg(feature = "multiverse-bounded")]
     pub type MultiverseWide<H> = super::multiverse::Bounded<H, ()>;
+    #[cfg(feature = "ss-stm")]
+    pub type SsStmWide<H> = super::ss_stm::Bounded<H, super::ss_stm::History>;
+    #[cfg(feature = "ss-stm")]
+    pub type SsStmBaseWide<H> = super::ss_stm::Bounded<H, ()>;
     #[cfg(feature = "tl2-bounded")]
     pub type Tl2Wide<H> = super::tl2::Bounded<H, ()>;
     #[cfg(feature = "norec-bounded")]

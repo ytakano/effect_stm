@@ -114,6 +114,27 @@ mod branches;
 
 impl<B: Backend> Backend for Observed<B> {
     const ID: &'static str = B::ID;
+    const PREFETCH_READS: bool = B::PREFETCH_READS;
+    const RETRY_BACKOFF: bool = B::RETRY_BACKOFF;
+    fn record_attempt<const R: usize, const W: usize>(
+        scratch: &mut Self::Scratch<R, W>,
+        outcome: stm::spi::AttemptOutcome,
+    ) {
+        B::record_attempt(scratch, outcome);
+    }
+    fn retry_backoff<const R: usize, const W: usize>(
+        scratch: &Self::Scratch<R, W>,
+        reason: stm::ConflictReason,
+        conflicts: u32,
+    ) {
+        B::retry_backoff(scratch, reason, conflicts);
+    }
+    fn last_conflict_slot<const R: usize, const W: usize>(
+        scratch: &Self::Scratch<R, W>,
+    ) -> Option<usize> {
+        B::last_conflict_slot(scratch)
+    }
+
     type Store<const N: usize> = B::Store<N>;
     type Scratch<const R: usize, const W: usize> = B::Scratch<R, W>;
     type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<B::Tx<'a, N, R, W>>;
@@ -142,6 +163,12 @@ impl<B: Backend> Backend for Observed<B> {
 }
 
 impl<T: Attempt> Attempt for Tx<T> {
+    fn prefetch_reads(&mut self, slots: &[usize]) {
+        emit(Event::Prefetch);
+        self.0.prefetch_reads(slots);
+        emit(Event::Prefetched);
+    }
+
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         emit(Event::Read(slot));
         let result = self.0.read(slot);

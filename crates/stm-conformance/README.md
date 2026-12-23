@@ -16,6 +16,7 @@
 `stm-workloads/explicit-layout` を有効にする。従来の命令数と計測版の差は[検証記録](../../docs/shared_validation.md)にまとめた。
 
 標準の取引は Global Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverse で検査する。
+固定長の共通試験、送金、逐次照合と途中観測には [SS-STM の2型](#ss-stm-と要求委譲)も加える。
 共通試験では各方式で同じ AOT 取引を使い、C09 は方式ごとに 100 seed × 1,000 要求を
 独立した配列モデルと照合する。C04 の再試行回数や入力の評価回数は試験用の方式で検査する。
 固定長の DSL 拡張の従来の固有試験と履歴探索には主に3方式を使う。
@@ -39,6 +40,55 @@ cargo +stable test --locked -p stm-bench --test cli
 別々に保存する。両設定で同じ要求列を使うが、ワーカーの交代順は測定ごとに変わり得る。
 以下の `STM_REPLAY` は保存した有限探索の交代順を再生するために使う。
 長時間の `exhaustive_` 試験は明示依頼時に限る。下記の過去の探索件数は通常の回帰試験には含めない。
+
+## SS-STM と要求委譲
+
+[バックエンド単体](../stm-backends/src/ss_stm/tests.rs)で先読み、ログ容量、ロック失敗、検証、解放、
+版枯渇と保守を検査する。[バックオフ](tests/common/backoff.rs)では経路長、読取接頭辞、書込上限、
+予算、競合後の呼出順を確認する。固定長の比較用の一覧には `SsStm` と `SsStmBase` を加え、
+`version64` で両方の Wide 型も検査する。区画版や固定9負荷の対象方式は従来どおり。
+
+[ホストの委譲試験](../stm-delegation/src/tests.rs)は ID の再利用、受付の競合、返信、panic を検査する。
+[生成した要求の引渡し](../stm-delegation/src/runtime/handoff.rs)は競合箇所と担当者を制御し、
+型の異なる取引、最後の試行の結果、発行元の履歴を照合する。
+[固定容量の共有状態](tests/delegation.rs)では直接実行と独立の参照実行に照らして、
+合成、明示中止、条件未成立、キュー操作、選択と再利用を検査する。
+[排他保守の借用検査](tests/visibility/rebase.rs)では、ワーカー登録中や今後も使う `Runtime` の
+借用中に `db.rebase()` を呼ぶと拒否され、借用終了後にはコンパイルできることを確認する。
+
+```sh
+set -eu
+cargo +stable test --locked -p stm-delegation
+cargo +stable test --locked -p stm-delegation --features wait-timing
+cargo +stable test --locked -p stm-conformance --features version64 \
+  --test common --test transfer --test sequential --test rebase --test selective \
+  --test dispatch --test shared_dispatch --test delegation
+cargo +stable test --locked -p stm-conformance --features version64 --test visibility rebase
+cargo +stable test --locked -p stm-conformance --features model,version64 --test opacity -- --skip exhaustive_
+mkdir -p target/stm-audit
+for target in x86_64-unknown-none aarch64-unknown-none
+do
+  for feature in ss-stm all-backends ss-stm,stm-backends/version64 all-backends,stm-backends/version64
+  do
+    cargo +stable check --locked --target "$target" --no-default-features \
+      -p stm-workloads -p stm-backends --features "stm-backends/$feature"
+    label=$(printf '%s' "$feature" | tr / -)
+    report="target/stm-audit/$target-$label.txt"
+    cargo +stable tree --locked --target "$target" --no-default-features \
+      -p stm-workloads -p stm-backends --features "stm-backends/$feature" \
+      --edges normal,no-proc-macro --prefix none > "$report"
+    test -s "$report"
+    if grep -E '^stm-(reference|compiler|ir|macros|fixtures|host|delegation|bench) ' "$report"
+    then
+      exit 1
+    fi
+  done
+done
+cargo +stable tree --locked -p stm-delegation --edges normal,no-proc-macro
+```
+
+最後のコマンドでは `stm-delegation → stm → stm-spi` だけになる。
+[比較と計測範囲](../../bench/ss-stm/README.md)に通常版と返信待ち計測版の実行手順を示す。
 
 ## 長い取引
 

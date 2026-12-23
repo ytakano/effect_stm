@@ -158,7 +158,7 @@ fn fixed<B: Backend>() {
 
 #[test]
 fn projections_records_and_ring_share_one_commit() {
-    backends::for_backends!(B=>fixed::<B>());
+    backends::for_backends!(fixed B=>fixed::<B>());
 }
 
 stm::stm_module! {
@@ -203,7 +203,7 @@ fn or_else_nested_rollback_keeps_left_observations() {
         .with_instruction_budget(u32::MAX);
     let mut runs = 0;
     let mut prefixes = 0;
-    backends::for_backends!(B => {
+    backends::for_backends!(fixed B => {
         schedules(|first, stop, abort| {
             let db = Stm::<Observed<B>>::new().unwrap();
             let (commit, finished, len) =

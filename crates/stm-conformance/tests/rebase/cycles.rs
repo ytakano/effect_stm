@@ -157,6 +157,21 @@ fn both<B: FixedFixture, const LIMIT: u64>(
 }
 
 #[test]
+fn ss_stm_exhaustion_and_preventive_rebase() {
+    fn check<B: FixedFixture>() {
+        // The observer limit is the largest even per-cell version.
+        both::<B, 4>(Advance::Publication, false, [0; 3], [0; 3]);
+    }
+    check::<stm_backends::SsStm>();
+    check::<stm_backends::SsStmBase>();
+    #[cfg(feature = "version64")]
+    {
+        check::<stm_backends::SsStmWide>();
+        check::<stm_backends::SsStmBaseWide>();
+    }
+}
+
+#[test]
 fn publication_exhaustion() {
     use Advance::Publication;
     // TL2 locks and reserves separately. Exhaustion precedes validation.

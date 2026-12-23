@@ -148,6 +148,60 @@ fn main() {
 }
 
 #[test]
+fn delegated_shared_rebase_requires_runtime_and_worker_borrows_to_end() {
+    let package = Package::features(&["macros"]);
+    let path = package.0.join("Cargo.toml");
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let backends = crates.join("stm-backends");
+    let delegation = crates.join("stm-delegation");
+    let mut manifest = fs::read_to_string(&path).unwrap();
+    manifest.push_str(&format!(
+        "stm-backends = {{ path = {backends:?}, features = [\"ss-stm\"{VERSION_FEATURE}] }}\nstm-delegation = {{ path = {delegation:?} }}\n"
+    ));
+    fs::write(path, manifest).unwrap();
+    let source = r#"
+use stm_backends::SsStm;
+use stm_delegation::Runtime;
+renamed::stm_module! {
+    pub mod m {
+        pub shared { value: u32 = 0 }
+        pub transaction increment() -> u32 {
+            let next = read(value) + 1;
+            write(value, next);
+            next
+        }
+    }
+}
+fn main() {
+    let mut db = m::Stm::<SsStm>::new().unwrap();
+    BODY
+}
+"#;
+    for (case, acquire, finish) in [
+        ("runtime", "", "drop(runtime.worker().unwrap());"),
+        (
+            "registered_worker",
+            "let mut worker = runtime.worker().unwrap();
+             worker.run(m::increment::bind(&db).unwrap()).unwrap();",
+            "drop(worker);",
+        ),
+    ] {
+        let start = format!(
+            "{{ let runtime = Runtime::builder(&db).max_attempts(16).build().unwrap(); {acquire}"
+        );
+        let end = format!("{finish} }}");
+        check_borrow(
+            &package,
+            source,
+            "SsStm",
+            case,
+            (&start, &end, "db.rebase().unwrap();"),
+            "`db`",
+        );
+    }
+}
+
+#[test]
 fn segmented_rebase_requires_the_entire_owner_and_return_of_growth_rights() {
     let package = Package::with_host();
     let path = package.0.join("Cargo.toml");
@@ -288,25 +342,36 @@ fn version_width_is_part_of_the_store_scratch_and_cell_types() {
     fs::write(manifest, text).unwrap();
     let source = r#"
 use stm_backends::*;
-use stm_spi::{Backend, Rebase, SegmentedBackend};
+use stm_spi::{Backend, Rebase};
 fn main() {
     type Narrow = NAME;
     type Wide = NAMEWide;
     let mut store = Wide::init([1]);
     let mut scratch = Wide::scratch::<1, 1>();
-    let cell = Wide::init_cell(1);
-    let _: &<Wide as SegmentedBackend>::Cell = &cell;
+    CELL_CHECK
     let tx = Wide::begin(&store, &mut scratch).unwrap();
     drop(tx);
     Wide::rebase(&mut store).unwrap();
 }
 "#;
-    for name in ["Norec", "Tl2", "Dctl", "Dcotl", "TwoPlsf", "Multiverse"] {
-        let program = source.replace("NAME", name);
+    let cell_check = r#"
+    use stm_spi::SegmentedBackend;
+    let cell = Wide::init_cell(1);
+    let _: &<Wide as SegmentedBackend>::Cell = &cell;
+"#;
+    let segmented = ["Norec", "Tl2", "Dctl", "Dcotl", "TwoPlsf", "Multiverse"];
+    for name in segmented.into_iter().chain(["SsStm", "SsStmBase"]) {
+        let program = source.replace("NAME", name).replace(
+            "CELL_CHECK",
+            if segmented.contains(&name) {
+                cell_check
+            } else {
+                ""
+            },
+        );
         package.check_source(&format!("same_{name}"), &program, None);
         for (kind, from, to) in [
             ("scratch", "Wide::scratch", "Narrow::scratch"),
-            ("segment", "<Wide as", "<Narrow as"),
             ("store", "Wide::init([", "Narrow::init(["),
         ] {
             let code = program
@@ -315,6 +380,13 @@ fn main() {
             package.check_source(
                 &format!("mixed_{kind}_{name}"),
                 &code,
+                Some(("E0308", "mismatched types")),
+            );
+        }
+        if segmented.contains(&name) {
+            package.check_source(
+                &format!("mixed_segment_{name}"),
+                &program.replace("<Wide as", "<Narrow as"),
                 Some(("E0308", "mismatched types")),
             );
         }

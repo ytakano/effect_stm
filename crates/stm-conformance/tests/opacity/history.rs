@@ -14,6 +14,8 @@ pub enum Event {
     TableReleased(bool),
     Begin,
     Began(Result<(), Fault>),
+    Prefetch,
+    Prefetched,
     Read(usize),
     ReadOut(Result<u32, Fault>),
     Write(usize, u32),
@@ -58,6 +60,12 @@ impl Attempt {
                 self.after_other = other_finished;
                 self.pending = Some(event);
             }
+            (None, Prefetch) if self.started && !self.failed => self.pending = Some(event),
+            (Some(Prefetch), Atomic(Step::Load(_))) => {}
+            #[cfg(feature = "version64")]
+            (Some(Prefetch), Atomic(Step::Load64(_))) => {}
+            (Some(Prefetch), Prefetched) => self.pending = None,
+            (Some(Prefetch), _) => return false,
             (Some(_), Atomic(_)) => {}
             #[cfg(feature = "model")]
             (Some(Begin), TableAcquired) if self.table.is_none() => self.table = Some(true),
@@ -389,5 +397,36 @@ fn or_else_restore_discards_overwrites_and_appends_only() {
         let saved = std::mem::replace(&mut h[i].1, event);
         assert_eq!(failure([0; 2], &h, None), Some(i + 1));
         h[i].1 = saved;
+    }
+}
+
+#[test]
+fn prefetch_allows_only_metadata_loads() {
+    let mut trace = [
+        (0, Begin),
+        (0, Began(Ok(()))),
+        (0, Prefetch),
+        (0, Atomic(Step::Load(0))),
+        (0, Prefetched),
+        (0, Abort),
+        (0, Aborted),
+    ];
+    assert_eq!(failure([0], &trace, None), None);
+    #[cfg(feature = "version64")]
+    {
+        trace[3].1 = Atomic(Step::Load64(1 << 32));
+        assert_eq!(failure([0], &trace, None), None);
+    }
+    for step in [
+        Step::Candidate(0, 0),
+        Step::Store(0),
+        Step::Cas(Ok(0)),
+        #[cfg(feature = "version64")]
+        Step::Store64(0),
+        #[cfg(feature = "version64")]
+        Step::Cas64(Ok(0)),
+    ] {
+        trace[3].1 = Atomic(step);
+        assert_eq!(failure([0], &trace, None), Some(4));
     }
 }

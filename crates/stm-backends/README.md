@@ -14,6 +14,8 @@
 | `dcotl-bounded` | `Dcotl` | `DcotlWithCounters` |
 | `2plsf-bounded` | `TwoPlsf` | `TwoPlsfWithCounters` |
 | `multiverse-bounded` | `Multiverse` | `MultiverseWithCounters` |
+| `ss-stm` | [`SsStm`](#固定長の-ss-stm) | なし |
+| `ss-stm`（ID は `ss-stm-base`） | `SsStmBase` | なし |
 
 `all-backends` で全方式を選べる。通常の計測では診断用の型を使わない。
 以下の語数と上限は既定の32ビット版の値である。[64ビット型](#版幅を型で選ぶ)の
@@ -51,7 +53,7 @@ fn main() -> Result<(), Failure> {
 生成側が初回の `begin` を含む上限まで同じ入力でやり直す。
 未完了のガードを破棄すると取得済みの資源を解放する。強制終了やガードの意図的なリークからの復旧は保証しない。
 
-全7方式の固定長・区画版は [`BranchWrites`](../stm-spi/src/attempt_log.rs) に対応する。
+固定長の全方式と既存7方式の区画版は [`BranchWrites`](../stm-spi/src/attempt_log.rs) に対応する。
 [`or_else`](../../docs/or_else.md) の切替では、整列前の書込ログの値と長さを復元する。
 左の読取記録と検証義務を残し、ロックや参加状態は同じ試行の規則に従う。
 入口の書込数 p に対して保存と各復元は O(1+p)。復元は最大2回で、追加の共有アクセスや CAS はない。
@@ -68,7 +70,7 @@ CPU がその操作を実現するために要する命令数や実時間の上�
 
 ## 固定部と区画を一括更新する
 
-上表の7方式の通常型と、Global Lock を除く6方式の診断型が
+上表の Global Lock から Multiverse までの7方式の通常型と、Global Lock を除く6方式の診断型が
 [`SegmentedBackend`](../stm-spi/src/segmented.rs) を実装する。
 ホストでは [`#[growable]` と `stm_host::Host`](../stm-host/README.md) を使う。
 固定部 N₀ セルと、幅 M セルの公開済み K 区画を論理的に連結し、N = N₀ + KM とする。
@@ -175,6 +177,31 @@ cargo +stable test --locked -p stm-conformance --test rebase --test pool_matrix 
 cargo +stable test --release --locked -p stm-conformance --test rebase --test pool_matrix -- --show-output
 cargo +stable test --locked -p stm-conformance --test visibility rebase
 ```
+
+## 固定長の SS-STM
+
+[`ss-stm`](src/ss_stm.rs) で `SsStm` と比較用の `SsStmBase` を使える。
+`version64` を併用すると `SsStmWide` と `SsStmBaseWide` も選べる。
+4型とも値は `AtomicU32`、セルごとの版付きロックは通常型で `AtomicU32`、Wide 型で `AtomicU64`。
+ストア全体で共有する時計はない。区画追加には対応しない。
+
+- 先読みした版と読取後の版の一致とロック解除を確認してから値を渡す。
+  各読取の有効区間は版の先読み完了時点で重なる。新しいセルでは版を採取してから既読集合を再検証し、
+  その採取時点まで共通の区間を延ばす。読取専用なら最後に成立したスナップショットで完了する。
+- 書込ログの重複をまとめ、セル番号順にロックする。既読の更新先は読取版を CAS で照合する。
+  他の既読セルは全ロック取得後に検証し、その検証開始時点に更新を直列化できる。
+  途中で失敗すれば元の版で解放する。成功時は値をすべて書き戻してから、各版を2増やして解放する。
+- 同じセルを1要求で何度書いても1コミットで版の増加は2。初期値0から最大 2³¹−1 回、
+  Wide 型では 2⁶³−1 回の成功更新が可能。次は `VersionExhausted` で終了し、周回しない。
+  [排他的な `rebase`](../../docs/rebase.md) は全セルのロック解除を確認後、版だけを0に戻す。
+
+`SsStm` と `SsStmWide` は[対象取引](../../plan/ss_stm.md#3-ss-stm-の試行とバックオフ)に限り、
+実行者の競合履歴から再試行前の待機を決める。最終試行も履歴に数える。
+1試行のログ走査と検証はセル操作 T 回に対して O(T(R+W))、整列は O(W log(W+1))。
+ロック中の CAS は最大 W 回、全ロックの取得後は O(R+W)。1要求の追加スピンは最大 64(A−1) 回。
+`SsStmBase` と `SsStmBaseWide` は同じ読取・コミット手順でこの待機と履歴を省く。
+[ホストの委譲](../stm-delegation/README.md)は4型すべてと既存7方式で選択できる。
+[ストア、作業領域とスタックの実測](../../bench/ss-stm/README.md)も参照。
 
 ## 固定長 TL2 の排他保守
 
@@ -675,7 +702,8 @@ cargo +stable test --locked -p stm-backends --no-default-features --features mul
 ## 版幅を型で選ぶ
 
 方式の feature と `version64` を有効にすると、64ビットの atomic を持つターゲットで
-`Tl2Wide`、`NorecWide`、`DctlWide`、`DcotlWide`、`TwoPlsfWide`、`MultiverseWide` を選べる。
+`Tl2Wide`、`NorecWide`、`DctlWide`、`DcotlWide`、`TwoPlsfWide`、`MultiverseWide`、
+`SsStmWide`、`SsStmBaseWide` を選べる。
 診断用の型には `Tl2WideWithCounters` のように `WithCounters` を付ける。
 Global Lock は版を持たないため両幅で同じ型を使う。
 通常型の ID は従来の ID に `-64`、診断型は `-64-diagnostic` を付ける。

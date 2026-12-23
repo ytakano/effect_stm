@@ -1,6 +1,17 @@
 // Keep the direct and differential comparisons on the same backend matrix.
 // Global Lock has no version word and runs only once.
 macro_rules! for_backends {
+    // Keep the original matrix for tests requiring segmented stores.
+    (fixed $backend:ident => $check:expr) => {{
+        backends::for_backends!($backend => $check);
+        { type $backend = stm_backends::SsStm; $check; }
+        { type $backend = stm_backends::SsStmBase; $check; }
+        #[cfg(feature = "version64")]
+        {
+            { type $backend = stm_backends::SsStmWide; $check; }
+            { type $backend = stm_backends::SsStmBaseWide; $check; }
+        }
+    }};
     ($backend:ident => $check:expr) => {{
         macro_rules! run {
             ($ty:ty) => {{

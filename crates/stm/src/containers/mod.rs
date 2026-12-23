@@ -26,6 +26,18 @@ pub enum Failure {
     Stm(Fault),
     RetryLimit { last: crate::ConflictReason },
 }
+impl core::fmt::Display for Failure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Stm(fault) => write!(f, "transaction fault: {fault:?}"),
+            Self::RetryLimit { last } => write!(f, "retry limit reached at {last:?}"),
+            other => write!(f, "container operation failed: {other:?}"),
+        }
+    }
+}
+
+impl core::error::Error for Failure {}
+
 impl From<Fault> for Failure {
     fn from(value: Fault) -> Self {
         Self::Stm(value)
@@ -348,6 +360,10 @@ impl<B: Backend, const R: usize, const W: usize> Context<B, R, W> {
     pub fn take_counters(&mut self) -> Option<crate::Counters> {
         B::take_counters(&mut self.0)
     }
+    /// Scheduling hint after a conflict, invalidated on the next begin.
+    pub fn last_conflict_slot(&self) -> Option<usize> {
+        B::last_conflict_slot(&self.0)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -359,6 +375,24 @@ pub struct Report<T> {
     pub reasons: [u32; 5],
     pub shortage: Option<crate::SegmentedError>,
 }
+impl<T> Report<T> {
+    /// Convert a fixed-store report for a synchronous dispatcher. Growth
+    /// details and diagnostic counters stay on the direct API.
+    #[doc(hidden)]
+    pub fn into_dispatch(self) -> crate::dispatch::Report<T, crate::dispatch::SharedError> {
+        use crate::{Error, dispatch::SharedError};
+        crate::dispatch::Report {
+            result: self.result.map_err(|failure| match failure {
+                Failure::Stm(fault) => SharedError::Stm(Error::terminal(fault)),
+                Failure::RetryLimit { last } => SharedError::Stm(Error::RetryLimit { last }),
+                other => SharedError::Container(other),
+            }),
+            attempts: self.attempts,
+            conflicts: self.conflicts,
+        }
+    }
+}
+
 /// Retry accounting only. The generated module owns the private loop.
 ///
 /// ```compile_fail
@@ -371,6 +405,30 @@ pub struct Retries {
     conflicts: u32,
 }
 impl Retries {
+    #[inline]
+    pub fn finish_with_backoff<B: Backend, T, const R: usize, const W: usize>(
+        &mut self,
+        policy: Policy,
+        result: Result<T>,
+        shortage: Option<crate::SegmentedError>,
+        cx: &mut Context<B, R, W>,
+    ) -> Option<Report<T>> {
+        use stm_spi::AttemptOutcome::*;
+        let event = match result {
+            Ok(_) => Committed,
+            Err(Failure::Stm(Fault::Conflict(reason))) => Conflict(reason),
+            Err(_) => Aborted,
+        };
+        B::record_attempt(&mut cx.0, event);
+        let report = self.finish(policy, result, shortage);
+        if let Conflict(reason) = event
+            && report.is_none()
+        {
+            B::retry_backoff(&cx.0, reason, self.conflicts);
+        }
+        report
+    }
+
     pub fn finish<T>(
         &mut self,
         policy: Policy,

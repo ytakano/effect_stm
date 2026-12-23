@@ -182,6 +182,7 @@ pub(super) fn declaration(
     }
 }
 
+mod dispatch;
 mod layout;
 mod repeat;
 
@@ -243,8 +244,9 @@ fn emit(
         })
     });
     let images = layout::codecs(values, &runtime);
+    let dispatch = dispatch::store(transactions, &runtime);
     let transactions = transactions.iter().enumerate().map(|(index, Transaction { name, program })| {
-        let api = transaction(program, index, variants, &runtime);
+        let api = transaction(program, index, variants, &seal, &runtime);
         // Pool expansion can force only a subset of policies to retain a short loop.
         let retained = !program.repeats().bodies.is_empty()
             || variants.iter().any(|m| !m.transactions[index].program.repeats().bodies.is_empty());
@@ -279,6 +281,7 @@ fn emit(
                 }
                 #(#codecs)*
                 #images
+                #dispatch
             }
             #storage
 
@@ -293,6 +296,11 @@ fn emit(
 
                 pub fn take_counters(&mut self) -> #runtime::__core::option::Option<#runtime::Counters> {
                     B::take_counters(&mut self.scratch)
+                }
+
+                /// Scheduling hint after a conflict, invalidated on the next begin.
+                pub fn last_conflict_slot(&self) -> #runtime::__core::option::Option<#usize> {
+                    B::last_conflict_slot(&self.scratch)
                 }
             }
 
@@ -460,6 +468,7 @@ fn transaction(
     program: &VerifiedProgram,
     index: usize,
     variants: &[Module],
+    seal: &Ident,
     runtime: &TokenStream,
 ) -> TokenStream {
     let pool = pool_argument(program);
@@ -556,6 +565,7 @@ fn transaction(
             #[allow(clippy::too_many_arguments, reason = "bind preserves the typed positional DSL signature")]
         }
     });
+    let dispatch = dispatch::call(program, index, &fields, seal, runtime);
     quote! {
         #constants
         pub struct Bounds<M>(#runtime::__core::marker::PhantomData<M>);
@@ -567,6 +577,7 @@ fn transaction(
             #marker
             #fields
         }
+        #dispatch
 
         #bind_lint
         pub fn bind<'s, B: Backend, const N: primitive::usize #param>(
@@ -614,6 +625,81 @@ fn policy_marker(policy: PoolPolicy, runtime: &TokenStream) -> TokenStream {
     }
 }
 
+pub(crate) const READ_PREFIX: usize = 16;
+
+// Hints never evaluate an index, branch, or user computation early. Keep
+// duplicates: the limit counts instructions, including aliases.
+fn attempt_hooks(program: &VerifiedProgram) -> (TokenStream, TokenStream) {
+    let mut slots = Vec::new();
+    for op in program.instructions() {
+        let (i, width) = match *op {
+            Instruction::Let(_, Expression::Read(i)) => (i, 1),
+            Instruction::ReadNode { slot, .. } => {
+                // The verifier accepts only Resolve(i, 0) for a typed Var.
+                // A typed array or region also uses ReadNode, but its base
+                // may depend on a checked index or a previous observation.
+                let Type::NodeSlot(i, None) = program.outer_registers()[slot] else {
+                    break;
+                };
+                let Argument::Var(ty) = program.arguments()[i] else {
+                    break;
+                };
+                (i, program.values().fixed_cells(ty).unwrap())
+            }
+            Instruction::Let(
+                _,
+                Expression::ReadAt(_)
+                | Expression::Alloc(_)
+                | Expression::Field(..)
+                | Expression::NodeValue(..),
+            ) => break,
+            Instruction::Let(..) | Instruction::Construct { .. } | Instruction::CopyEnum { .. } => {
+                continue;
+            }
+            _ => break,
+        };
+        slots.extend((0..width).take(READ_PREFIX - slots.len()).map(|j| (i, j)));
+        if slots.len() == READ_PREFIX {
+            break;
+        }
+    }
+    let effects = program.effects();
+    let eligible = program.longest_path() <= 256
+        && match effects.write_bound() {
+            0 => false,
+            1 => slots.contains(&(effects.writes.trailing_zeros() as usize, 0)),
+            _ => true,
+        };
+    let hints = (slots.len() >= 2).then(|| {
+        let slots = slots.into_iter().map(|(i, j)| {
+            let arg = argument(i);
+            if j == 0 {
+                quote!(self.#arg)
+            } else {
+                // The entire Var reservation already fits in the store.
+                quote!(self.#arg + #j)
+            }
+        });
+        quote! {
+            if B::PREFETCH_READS {
+                Attempt::prefetch_reads(_tx, &[#(#slots),*]);
+            }
+        }
+    });
+    let finish = if eligible {
+        quote! {
+            if B::RETRY_BACKOFF && !METERED {
+                state.finish_with_backoff::<B, _, { R }, { W }>(outcome, &mut cx.scratch)
+            } else {
+                state.finish(outcome)
+            }
+        }
+    } else {
+        quote!(state.finish(outcome))
+    };
+    (quote!(#hints), finish)
+}
+
 fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream {
     let policy = policy_type(program, runtime);
     let (bound_type, specialization) = if let Some(arg) = pool_argument(program) {
@@ -633,6 +719,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
     let constants = bounds(program);
     let result = rust_type(program, program.result_type());
     let body = body(program);
+    let (hints, finish) = attempt_hooks(program);
     let cx = quote!(super::Context<B,{R},{W}>);
     let report = quote!(Report<#result>);
     let attempt = quote!(B::Tx<'t, { N }, { R }, { W }>);
@@ -694,7 +781,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
                             }
                         }
                     };
-                    match state.finish(outcome) {
+                    match #finish {
                         ControlFlow::Break(report) => return #runtime::retry::Request{report,retry},
                         ControlFlow::Continue(next) => state = next,
                     }
@@ -705,6 +792,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
             fn body<const METERED: primitive::bool>(
                 &self, _tx: &mut impl Attempt, state: &mut AttemptState,
             ) -> Result<#result, BodyExit<Fault>> {
+                #hints
                 #body
             }
         }

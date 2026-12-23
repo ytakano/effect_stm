@@ -1,4 +1,5 @@
 //! Generate only fixed calls selected by checked instruction variants.
+mod dispatch;
 mod storage;
 use super::{Binary, CheckedModule, Kind, Method, Module, Operation, Step, Store, Transaction, Ty};
 use proc_macro2::{Ident, Span, TokenStream};
@@ -121,11 +122,15 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
     let header = stm_ir::SEGMENTED_HEADER_WORDS as usize;
     let (p, n, d) = m.store.layout();
     let (p, n, d) = (p as usize, n as usize, d as usize);
+    let fixed = m
+        .store
+        .shared_layout()
+        .is_some_and(|layout| layout.growable.is_none());
     let txs = m
         .transactions
         .iter()
         .zip(checked.arithmetic)
-        .map(|(tx, arithmetic)| transaction(tx, &m.store, &rt, arithmetic))
+        .map(|(tx, arithmetic)| transaction(tx, &m.store, &rt, arithmetic, fixed))
         .collect::<TokenStream>();
     let controls = crate::generate::waiter_controls(&rt, quote!(self.1));
     let rebase = crate::generate::rebase_method(
@@ -190,6 +195,7 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
     };
     if m.shared.is_some() {
         let api = storage::emit(m, &rt);
+        let dispatch = fixed.then(|| dispatch::store(m, &rt));
         return quote! {
             pub mod #name {
                 use #rt::containers as __c;
@@ -199,6 +205,7 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
                 #(#codecs)*
                 #database
                 #api
+                #dispatch
                 #txs
             }
         };
@@ -298,13 +305,12 @@ fn select(store: &Store, field: usize) -> TokenStream {
     }
 }
 
-fn value_access(store: &Store, op: Operation, args: &[TokenStream]) -> TokenStream {
+fn value_location(store: &Store, op: Operation) -> (usize, Ty) {
     let field = store.fields()[op.field];
-    let Kind::Value(item, count) = field.kind else {
+    let Kind::Value(item, _) = field.kind else {
         unreachable!()
     };
     let defs = store.definitions();
-    let width = item.words(defs).unwrap() as usize;
     let (offset, target) = match op.method {
         Method::ReadField(i) | Method::WriteField(i) => {
             let Ty::Value(Type::Struct(id)) = item else {
@@ -319,7 +325,16 @@ fn value_access(store: &Store, op: Operation, args: &[TokenStream]) -> TokenStre
         }
         _ => (0, item),
     };
-    let base = field.base as usize + offset;
+    (field.base as usize + offset, target)
+}
+
+fn value_access(store: &Store, op: Operation, args: &[TokenStream]) -> TokenStream {
+    let Kind::Value(item, count) = store.fields()[op.field].kind else {
+        unreachable!()
+    };
+    let defs = store.definitions();
+    let width = item.words(defs).unwrap() as usize;
+    let (base, target) = value_location(store, op);
     let slot = if count.is_some() {
         let r = &args[0];
         quote!(#base + (#r as __p::usize) * #width)
@@ -685,11 +700,101 @@ fn step(
     quote!(tx.tick()?;let #dst=#value;)
 }
 
+// A direct access is known from the verified layout. Never evaluate an
+// array index or inspect a container to obtain speculative addresses.
+fn direct_words(store: &Store, op: Operation) -> Option<core::ops::Range<usize>> {
+    let field = store.fields()[op.field];
+    let (base, width) = match field.kind {
+        Kind::Var => (field.base as usize, 1),
+        Kind::Value(_, None) => {
+            let (base, ty) = value_location(store, op);
+            (base, ty.words(store.definitions())? as usize)
+        }
+        _ => return None,
+    };
+    Some(base..base + width)
+}
+
+fn unique_write(store: &Store, code: &[Step], slot: &mut Option<usize>) -> bool {
+    code.iter().all(|step| match step {
+        Step::If { body, .. } | Step::Inline { body, .. } => unique_write(store, body, slot),
+        Step::OrElse { left, right, .. } => {
+            unique_write(store, left, slot) && unique_write(store, right, slot)
+        }
+        Step::Match { arms, .. } => arms.iter().all(|arm| unique_write(store, arm, slot)),
+        Step::Call(op, _) if matches!(op.method, Method::Write | Method::WriteField(_)) => {
+            direct_words(store, *op).is_some_and(|words| {
+                words.len() == 1 && *slot.get_or_insert(words.start) == words.start
+            })
+        }
+        _ => true,
+    })
+}
+
+fn attempt_hooks(tx: &Transaction, store: &Store, rt: &TokenStream) -> (TokenStream, TokenStream) {
+    use crate::generate::READ_PREFIX;
+    let mut slots = Vec::new();
+    for step in &tx.code {
+        match step {
+            Step::Call(op, _) if matches!(op.method, Method::Read | Method::ReadField(_)) => {
+                let Some(words) = direct_words(store, *op) else {
+                    break;
+                };
+                slots.extend(words.take(READ_PREFIX - slots.len()));
+                if slots.len() == READ_PREFIX {
+                    break;
+                }
+            }
+            Step::Param(_)
+            | Step::Literal(_)
+            | Step::Binary(..)
+            | Step::Not(_)
+            | Step::Neg(_)
+            | Step::Cast(..)
+            | Step::Construct { .. }
+            | Step::Project(..) => (),
+            _ => break,
+        }
+    }
+    let backend = quote!(<<S::Storage as __c::Storage>::Backend as #rt::Backend>);
+    let fixed = quote!(<S::Storage as __c::Storage>::FIXED_CELLS.is_some());
+    let hints = (slots.len() >= 2).then(|| {
+        quote! {
+            if #backend::PREFETCH_READS && #fixed {
+                #rt::Attempt::prefetch_reads(&mut attempt, &[#(#slots),*]);
+            }
+        }
+    });
+    let mut slot = None;
+    let eligible = tx.bounds.ticks <= 256
+        && match tx.bounds.writes {
+            0 => false,
+            1 => {
+                unique_write(store, &tx.code, &mut slot) && slot.is_some_and(|i| slots.contains(&i))
+            }
+            _ => true,
+        };
+    let ordinary = quote!(retries.finish(policy, result, shortage));
+    let finish = if eligible {
+        quote! {
+            if #backend::RETRY_BACKOFF && #fixed && policy.instruction_budget() >= K {
+                retries.finish_with_backoff(policy,result,shortage,cx)
+            } else {
+                #ordinary
+            }
+        }
+    } else {
+        ordinary
+    };
+    (quote!(#hints), finish)
+}
+
 fn transaction(
     tx: &Transaction,
     store: &Store,
     rt: &TokenStream,
     arithmetic: Vec<Ty>,
+    fixed: bool,
 ) -> TokenStream {
     let name = &tx.name;
     let args = (0..tx.args.len()).map(arg).collect::<Vec<_>>();
@@ -699,6 +804,13 @@ fn transaction(
         .map(|&t| ty(t, store.definitions()))
         .collect::<Vec<_>>();
     let output = ty(tx.output, store.definitions());
+    // A fixed module's private dispatch table can rebuild the original call.
+    // Neither the table nor the fields are visible outside the DSL module.
+    let scope = if fixed {
+        quote!(pub(super))
+    } else {
+        TokenStream::new()
+    };
     // Walk verified operations in emission order, including the canonical
     // variant order of a match regardless of the source order of its arms.
     let mut metadata = Metadata {
@@ -718,6 +830,7 @@ fn transaction(
     let writes = tx.bounds.writes;
     let temp = tx.bounds.temp_words;
     let hash = tx.program_hash(store);
+    let (hints, finish) = attempt_hooks(tx, store, rt);
     let context = quote!(__c::Context<<S::Storage as __c::Storage>::Backend,R,W>);
     let report = quote!(__c::Report<#output>);
     let attempt = quote!(<S::Storage as __c::Storage>::Tx<'t, R, W>);
@@ -754,7 +867,9 @@ fn transaction(
             pub const WRITE_BOUND:__p::u32=#writes;
             pub const TEMP_WORDS:__p::u32=#temp;
             pub const PROGRAM_HASH:__p::u64=#hash;
-            pub struct Call<'a,S:super::__View>{db:&'a super::__Database<S>,#(#args:#types),*}
+            pub struct Call<'a,S:super::__View>{
+                #scope db:&'a super::__Database<S>,#(#scope #args:#types),*
+            }
             #[allow(clippy::too_many_arguments,reason="bind preserves the positional DSL signature")]
             pub fn bind<'a,S:super::__View>(db:&'a super::__Database<S>,#(#args:#types),*)-> __c::Result<Call<'a,S>> {
                 if db.0.layout()!=super::__LAYOUT #(|| !__c::Codec::valid(&#args,db.0.symbols()))* {
@@ -778,6 +893,7 @@ fn transaction(
                             __r::Err(e)=>__r::Err(e),
                             __r::Ok(mut attempt)=>{
                                 let before=#rt::retry::Watch::reads(&self.db.1,&attempt);
+                                #hints
                                 let mut tx=__c::Tx::<_,M>::begin(&mut attempt,db,policy);
                                 match self.body(&mut tx){
                                     __r::Ok(value)=>#rt::retry::Watch::commit(&self.db.1,attempt).map(|()|value).map_err(__c::Failure::Stm),
@@ -792,7 +908,7 @@ fn transaction(
                                 }
                             }
                         };
-                        if let Some(report)=retries.finish(policy,result,shortage){
+                        if let Some(report)=#finish {
                             return #rt::retry::Request{report,retry};
                         }
                     }
