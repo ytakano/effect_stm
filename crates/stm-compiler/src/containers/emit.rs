@@ -373,15 +373,12 @@ fn step(
     arithmetic: &mut impl Iterator<Item = Ty>,
 ) -> TokenStream {
     let dst = reg(pc);
-    let failure = |code: Option<usize>| {
-        let f = match code {
-            Some(r) => {
-                let r = reg(r);
-                quote!(#rt::Fault::Aborted(#r))
-            }
-            None => quote!(#rt::Fault::WouldBlock),
-        };
-        quote!(__r::Err(__c::Failure::Stm(#f)))
+    let failure = |code: Option<usize>| match code {
+        Some(r) => {
+            let r = reg(r);
+            quote!(__r::Err(__exit::Failure(__c::Failure::Stm(#rt::Fault::Aborted(#r)))))
+        }
+        None => quote!(__r::Err(__exit::Retry)),
     };
     let value = match *s {
         Step::Param(i) => {
@@ -396,7 +393,7 @@ fn step(
             };
             let i = reg(index);
             quote!({
-                if #i >= #n {return __r::Err(__c::Failure::Stm(#rt::Fault::OutOfBounds));}
+                if #i >= #n {return __r::Err(__exit::Failure(__c::Failure::Stm(#rt::Fault::OutOfBounds)));}
                 #i
             })
         }
@@ -596,6 +593,7 @@ fn transaction(
     quote! {
         pub mod #name {
             use super::{__c,__p,__r};
+            use #rt::spi::BodyExit as __exit;
             #[allow(unused_imports)]
             use #rt::__core::cmp as __cmp;
             pub const K:__p::u32=#k;
@@ -613,7 +611,7 @@ fn transaction(
             }
             impl<S:__c::Storage> Call<'_,S> {
                 #[allow(unreachable_code, reason="an inlined DSL helper may abort or retry on every path")]
-                fn body<A:#rt::Attempt,const M:__p::bool>(&self,tx:&mut __c::Tx<'_,A,M>)->__c::Result<#output>{#body}
+                fn body<A:#rt::Attempt,const M:__p::bool>(&self,tx:&mut __c::Tx<'_,A,M>)->__r<#output,__exit<__c::Failure>>{#body}
                 fn run_inner<const R:__p::usize,const W:__p::usize,const M:__p::bool>(&self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy)->__c::Report<#output>{
                     use #rt::__core::option::Option::{None,Some};
                     let db=&self.db.0;
@@ -626,10 +624,10 @@ fn transaction(
                                 let mut tx=__c::Tx::<_,M>::begin(&mut attempt,db,policy);
                                 match self.body(&mut tx){
                                     __r::Ok(value)=>#rt::Attempt::commit(attempt).map(|()|value).map_err(__c::Failure::Stm),
-                                    __r::Err(e)=>{
-                                        if e==__c::Failure::PoolExhausted{shortage=tx.shortage(db.owner_id());}
+                                    __r::Err(exit)=>{
+                                        if exit==__exit::Failure(__c::Failure::PoolExhausted){shortage=tx.shortage(db.owner_id());}
                                         #rt::Attempt::abort(attempt);
-                                        __r::Err(e)
+                                        __r::Err(exit.into_error(__c::Failure::Stm(#rt::Fault::WouldBlock)))
                                     }
                                 }
                             }

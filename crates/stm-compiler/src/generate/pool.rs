@@ -96,7 +96,7 @@ pub(super) fn emit(
     let check_link = |link: TokenStream| {
         let foreign =
             (lists > 1).then(|| quote!(|| (#link!=0 && (#link-1)%#lists!=(#number-1)%#lists)));
-        quote!(if #link>#limit || #link==#number #foreign {return Err(Fault::InvalidRef);})
+        quote!(if #link>#limit || #link==#number #foreign {return Err(BodyExit::Failure(Fault::InvalidRef));})
     };
     let charge = quote!(if METERED {
         state.charge()?;
@@ -165,10 +165,10 @@ pub(super) fn emit(
                 let index = ring(i);
                 let foreign = (lists > 1).then(|| quote!(|| (_candidate-1)%#lists!=#index));
                 let missing = if dynamic.is_some() {quote!(Fault::InvalidRef)} else {quote!(Fault::WouldBlock)};
-                let exhausted = (i + 1 == lists).then(|| quote!(return Err(#missing);));
+                let exhausted = (i + 1 == lists).then(|| quote!(return Err(BodyExit::Failure(#missing));));
                 quote!(
                     if _candidate!=0 {
-                        if _candidate>#limit #foreign {return Err(Fault::InvalidRef);}
+                        if _candidate>#limit #foreign {return Err(BodyExit::Failure(Fault::InvalidRef));}
                         break 'lists _candidate;
                     }
                     #exhausted
@@ -181,14 +181,14 @@ pub(super) fn emit(
                 // F > 0 implies at least one published bit. Stop at the
                 // last published word, including a partial final word.
                 let invalid = if i+1 == len.div_ceil(32) {
-                    quote!(return Err(Fault::InvalidRef);)
+                    quote!(return Err(BodyExit::Failure(Fault::InvalidRef));)
                 } else {
-                    quote!(if #i==_last {return Err(Fault::InvalidRef);})
+                    quote!(if #i==_last {return Err(BodyExit::Failure(Fault::InvalidRef));})
                 };
                 quote!(
                     let _last=(_published-1)>>5;
                     if #i==_last && _scan_word > primitive::u32::MAX >> (31-((_published-1)&31)) {
-                        return Err(Fault::InvalidRef);
+                        return Err(BodyExit::Failure(Fault::InvalidRef));
                     }
                     if _scan_word!=0 {break 'scan (#i,_scan_word);}
                     #invalid
@@ -202,8 +202,8 @@ pub(super) fn emit(
                 let valid = valid_mask(len);
                 if last {
                     quote!(
-                        if _scan_word > #valid {return Err(Fault::InvalidRef);}
-                        if _scan_word==0 {return Err(Fault::WouldBlock);}
+                        if _scan_word > #valid {return Err(BodyExit::Failure(Fault::InvalidRef));}
+                        if _scan_word==0 {return Err(BodyExit::Failure(Fault::WouldBlock));}
                         break 'scan (#i,_scan_word);
                     )
                 } else {
@@ -226,21 +226,21 @@ pub(super) fn emit(
                     } else {
                         quote!(Fault::InvalidRef)
                     };
-                    quote!(if #w==0 {return Err(#failure);})
+                    quote!(if #w==0 {return Err(BodyExit::Failure(#failure));})
                 } else {
                     let bit = bit(layer);
-                    quote!(if #w & #bit!=0 {return Err(Fault::InvalidRef);})
+                    quote!(if #w & #bit!=0 {return Err(BodyExit::Failure(Fault::InvalidRef));})
                 };
                 let mask = if dynamic.is_some() {
                     let shift = layer.depth*5;
                     quote!(
                         let _end=(_published-1)>>#shift;
                         if #i==(_end>>5) && #w>primitive::u32::MAX >> (31-(_end&31)) {
-                            return Err(Fault::InvalidRef);
+                            return Err(BodyExit::Failure(Fault::InvalidRef));
                         }
                     )
                 } else {
-                    quote!(if #i==#last && #w>#valid {return Err(Fault::InvalidRef);})
+                    quote!(if #i==#last && #w>#valid {return Err(BodyExit::Failure(Fault::InvalidRef));})
                 };
                 quote!(#mask #check)
             }
@@ -277,7 +277,7 @@ pub(super) fn emit(
                 quote!(
                     let _published = Attempt::read(_tx,self.#base+header::PUBLISHED)?
                         .checked_mul(#l).ok_or(Fault::InvalidRef)?;
-                    if _published > #len { return Err(Fault::InvalidRef); }
+                    if _published > #len { return Err(BodyExit::Failure(Fault::InvalidRef)); }
                 )
             }
             ReadFreeCount => quote!(
@@ -287,9 +287,9 @@ pub(super) fn emit(
             ReadIndex => quote!(let _entry=Attempt::read(_tx,#index_slot)?;),
             CheckIndex if allocating => quote!(
                 let head=_entry;
-                if head==0 || head>_published {return Err(Fault::InvalidRef);}
+                if head==0 || head>_published {return Err(BodyExit::Failure(Fault::InvalidRef));}
             ),
-            CheckIndex => quote!(if _entry!=0 {return Err(Fault::InvalidRef);}),
+            CheckIndex => quote!(if _entry!=0 {return Err(BodyExit::Failure(Fault::InvalidRef));}),
             WriteIndex => {
                 let value=if allocating {quote!(0)} else {number.clone()};
                 quote!(Attempt::write(_tx,#index_slot,#value)?;)
@@ -303,15 +303,15 @@ pub(super) fn emit(
                             owner: _owner,
                             required,
                         });
-                        return Err(Fault::WouldBlock);
+                        return Err(BodyExit::Failure(Fault::WouldBlock));
                     })
                 } else {
                     quote!(if _free == _published {
-                        return Err(Fault::InvalidRef);
+                        return Err(BodyExit::Failure(Fault::InvalidRef));
                     })
                 };
                 quote!(
-                    if _free>_published #mismatch {return Err(Fault::InvalidRef);}
+                    if _free>_published #mismatch {return Err(BodyExit::Failure(Fault::InvalidRef));}
                     #full
                 )
             }
@@ -325,22 +325,22 @@ pub(super) fn emit(
             }
             ReadHead => quote!(let head=Attempt::read(_tx,#list_slot)?;),
             RequireCandidate => quote!(
-                if head==0 {return Err(Fault::WouldBlock);}
-                if head>#limit {return Err(Fault::InvalidRef);}
+                if head==0 {return Err(BodyExit::Failure(Fault::WouldBlock));}
+                if head>#limit {return Err(BodyExit::Failure(Fault::InvalidRef));}
             ),
             ReadState => quote!(let status=Attempt::read(_tx,#state_slot)?;),
             RequireFree => {
-                quote!(if status&1!=0 || (status>>1)>#max {return Err(Fault::InvalidRef);})
+                quote!(if status&1!=0 || (status>>1)>#max {return Err(BodyExit::Failure(Fault::InvalidRef));})
             }
             ReadNext => quote!(let next=Attempt::read(_tx,#state_slot+#link)?;),
             CheckNext => {
                 let valid = check_link(quote!(next));
                 let count = dynamic.map(|_| {
                     if matches!(program.pool_policy(),PoolPolicy::WorkerFreeList(_)) {
-                        return quote!(if _free==1 && next!=0 {return Err(Fault::InvalidRef);});
+                        return quote!(if _free==1 && next!=0 {return Err(BodyExit::Failure(Fault::InvalidRef));});
                     }
                     quote!(if (next == 0) != (_free == 1) {
-                        return Err(Fault::InvalidRef);
+                        return Err(BodyExit::Failure(Fault::InvalidRef));
                     })
                 });
                 quote!(#valid #count)
@@ -352,7 +352,7 @@ pub(super) fn emit(
                 };
                 let dst = register(dst);
                 quote!(
-                    if (status>>1)==#max {return Err(Fault::GenerationExhausted);}
+                    if (status>>1)==#max {return Err(BodyExit::Failure(Fault::GenerationExhausted));}
                     let #dst=(((status>>1)+1)<<#bits)|#number;
                 )
             }
@@ -369,9 +369,9 @@ pub(super) fn emit(
                 quote!(
                     let encoded=#r;
                     if encoded==0 {
-                        if !#nullable {return Err(Fault::InvalidRef);}
+                        if !#nullable {return Err(BodyExit::Failure(Fault::InvalidRef));}
                     } else if #number==0 || #number>#limit || (encoded>>#bits)==0 {
-                        return Err(Fault::InvalidRef);
+                        return Err(BodyExit::Failure(Fault::InvalidRef));
                     }
                 )
             }
@@ -384,14 +384,14 @@ pub(super) fn emit(
             RequireLive => quote!(
                 if encoded!=0 {
                     #charge
-                    if status!=(((encoded>>#bits)<<1)|1) {return Err(Fault::InvalidRef);}
+                    if status!=(((encoded>>#bits)<<1)|1) {return Err(BodyExit::Failure(Fault::InvalidRef));}
                 }
             ),
             MarkFree => quote!(Attempt::write(_tx,#state_slot,status&!1u32)?;),
             CheckHead => {
                 let valid=check_link(quote!(head));
                 let mismatch=(dynamic.is_some() && matches!(program.pool_policy(),PoolPolicy::WorkerFreeList(_)))
-                    .then(||quote!(if _free==0 && head!=0 {return Err(Fault::InvalidRef);}));
+                    .then(||quote!(if _free==0 && head!=0 {return Err(BodyExit::Failure(Fault::InvalidRef));}));
                 quote!(#valid #mismatch)
             }
             PushLink => quote!(Attempt::write(_tx,#state_slot+#link,head)?;),

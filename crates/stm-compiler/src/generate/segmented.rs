@@ -168,9 +168,9 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
                         }
                         Ok(mut tx) => match self.body::<{METERED}>(&mut tx,&mut state,&mut terminal,_owner) {
                             Ok(value) => Attempt::commit(tx).map(|()| value),
-                            Err(fault) => {
+                            Err(exit) => {
                                 Attempt::abort(tx);
-                                Err(fault)
+                                Err(exit.into_error(Fault::WouldBlock))
                             }
                         }
                     };
@@ -184,7 +184,7 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
             #[inline]
             fn body<const METERED:primitive::bool>(
                 &self, _tx:&mut impl Attempt, state:&mut AttemptState, _terminal:&mut Option<SegmentedError>, _owner:primitive::usize
-            ) -> Result<#result,Fault> {
+            ) -> Result<#result,BodyExit<Fault>> {
                 let _layout = <#shape as selected::Shape>::LAYOUT.ok_or(Fault::OutOfBounds)?;
                 let _prefix = self.#base.checked_add(_layout.header_words()).ok_or(Fault::OutOfBounds)?;
                 let mut _initial_free = Option::<primitive::u32>::None;

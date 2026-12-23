@@ -254,7 +254,7 @@ fn emit(
         });
         quote! {
             pub mod #name {
-                use #runtime::{Attempt, AttemptState, Backend, Error, Fault, Policy, Report};
+                use #runtime::{Attempt, AttemptState, Backend, Error, Fault, Policy, Report, spi::BodyExit};
                 use #runtime::__core::{convert::TryFrom, ops::ControlFlow, primitive, ptr, result::Result::{self, Ok, Err}};
                 #[allow(unused_imports)]
                 use super::#seal::EnumValue as _EnumValue;
@@ -550,9 +550,9 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
                         Err(fault) => Err(fault),
                         Ok(mut tx) => match self.body::<{ METERED }>(&mut tx, &mut state) {
                             Ok(value) => Attempt::commit(tx).map(|()| value),
-                            Err(fault) => {
+                            Err(exit) => {
                                 Attempt::abort(tx);
-                                Err(fault)
+                                Err(exit.into_error(Fault::WouldBlock))
                             }
                         },
                     };
@@ -566,7 +566,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
             #[inline]
             fn body<const METERED: primitive::bool>(
                 &self, _tx: &mut impl Attempt, state: &mut AttemptState,
-            ) -> Result<#result, Fault> {
+            ) -> Result<#result, BodyExit<Fault>> {
                 #body
             }
         }
@@ -690,7 +690,7 @@ fn expression(
             let index = value(index);
             quote!({
                 let index=#index;
-                if index>=#len {return Err(Fault::OutOfBounds);}
+                if index>=#len {return Err(BodyExit::Failure(Fault::OutOfBounds));}
                 index.checked_add(1).ok_or(Fault::OutOfBounds)?
             })
         }
@@ -746,7 +746,7 @@ fn expression(
             let index = value(index);
             quote!({
                 let index = #index;
-                if index >= #len {return Err(Fault::OutOfBounds);}
+                if index >= #len {return Err(BodyExit::Failure(Fault::OutOfBounds));}
                 let offset = <primitive::usize as TryFrom<primitive::u32>>::try_from(index)
                     .map_err(|_| Fault::OutOfBounds)?;
                 #scale
@@ -762,7 +762,7 @@ fn expression(
                 };
                 quote!({
                     let code=Attempt::read(_tx,#reg)?;
-                    if code>#len {return Err(Fault::OutOfBounds);}
+                    if code>#len {return Err(BodyExit::Failure(Fault::OutOfBounds));}
                     code
                 })
             } else {
@@ -1055,7 +1055,7 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             }
             Instruction::Check(v) => {
                 let v = value(v);
-                code.extend(quote!(if !#v { return Err(Fault::WouldBlock); }));
+                code.extend(quote!(if !#v { return Err(BodyExit::Retry); }));
             }
             Instruction::Return(v) => {
                 let v = value(v);
@@ -1067,9 +1067,9 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             }
             Instruction::Abort(v) => {
                 let v = value(v);
-                code.extend(quote!(return Err(Fault::Aborted(#v));));
+                code.extend(quote!(return Err(BodyExit::Failure(Fault::Aborted(#v)));));
             }
-            Instruction::Retry => code.extend(quote!(return Err(Fault::WouldBlock);)),
+            Instruction::Retry => code.extend(quote!(return Err(BodyExit::Retry);)),
         }
     }
     code
@@ -1130,16 +1130,16 @@ fn node_access(
                 unreachable!()
             };
             let word = value(program, reference);
-            quote!(if #word > #len {return Err(Fault::OutOfBounds);})
+            quote!(if #word > #len {return Err(BodyExit::Failure(Fault::OutOfBounds));})
         }
         (Instruction::ReadNode { .. }, CheckBool(j)) => {
             let word = raw(j);
-            quote!(if #word > 1 {return Err(Fault::OutOfBounds);})
+            quote!(if #word > 1 {return Err(BodyExit::Failure(Fault::OutOfBounds));})
         }
         (Instruction::ReadNode { .. }, CheckSmall(f)) => {
             let word = raw(f.word);
             let max = small_word_mask(f.ty);
-            quote!(if #word > #max {return Err(Fault::OutOfBounds);})
+            quote!(if #word > #max {return Err(BodyExit::Failure(Fault::OutOfBounds));})
         }
         (Instruction::ReadNode { dst, .. }, Restore(f)) => {
             let reg = register(dst + f.register);
