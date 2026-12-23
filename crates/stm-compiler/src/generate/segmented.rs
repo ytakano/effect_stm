@@ -154,6 +154,12 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
     );
     let observer = quote!(#runtime::retry::SegmentWatch::<O,{R},{W}>);
     let watch = quote!(where H: #runtime::retry::SegmentWatch<O,{R},{W}>);
+    let run = quote! {
+        if #runtime::retry::Admission::closed(&self.watch) {
+            return SegmentedReport{result:Err(SegmentedError::Stm(Error::WouldBlock)),attempts:0,conflicts:0};
+        }
+        self.request(cx,policy).report
+    };
     quote! {
         impl selected::Shape for #shape {
             const LAYOUT: Option<#runtime::segmented::Layout> =
@@ -168,10 +174,7 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
             pub fn run<const R:primitive::usize,const W:primitive::usize>(
                 self,cx:&mut #cx,policy:Policy,
             ) -> #report #watch {
-                if #runtime::retry::Admission::closed(&self.watch) {
-                    return SegmentedReport{result:Err(SegmentedError::Stm(Error::WouldBlock)),attempts:0,conflicts:0};
-                }
-                self.request(cx,policy).report
+                #run
             }
 
             fn request<const R:primitive::usize,const W:primitive::usize>(
@@ -239,6 +242,21 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
             fn submit(self,cx:&mut #cx,policy:Policy,manager:&mut Self::Manager,
                 growth:#runtime::segmented::GrowthPolicy)->Self::Output{
                 self.db.grow::<_,MR,MW>(||self.request(cx,policy).report,manager,growth)
+            }
+        }
+        impl<'s,O:#owner + 'static,const __Q:primitive::usize,__Port:#runtime::spi::WaitPort<{__Q}>,
+            const R:primitive::usize,const W:primitive::usize,
+            const MR:primitive::usize,const MW:primitive::usize>
+            #runtime::segmented::GrowthCall<#cx,MR,MW>
+            for Call<'s,O,#shape,&'s #runtime::WaitRegistry<__Port,{__Q}>>
+        where O:#runtime::segmented::WaitGrow<#runtime::WaitRegistry<__Port,{__Q}>>,
+            for<'t> O::Tx<'t,{R},{W}>:#runtime::AttemptLog
+        {
+            type Manager = O::Manager<MR,MW>;
+            type Output = O::Output<'s,SegmentedReport<#result>>;
+            fn submit(self,cx:&mut #cx,policy:Policy,manager:&mut Self::Manager,
+                growth:#runtime::segmented::GrowthPolicy)->Self::Output{
+                self.db.wait_grow::<_,MR,MW>(self.watch,||{ #run },manager,growth)
             }
         }
     }

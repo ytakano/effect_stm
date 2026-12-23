@@ -186,6 +186,13 @@ pub(super) fn storage(
     let named = layouts.iter().map(|l| named_layout(l, values, seal, rt));
     let owned = segmented.then(|| segmented_owner(values, rt));
     let region = region(false, rt);
+    let maintenance = super::maintenance(
+        rt,
+        quote!(self.watch),
+        quote!(B:#rt::Rebase),
+        quote!(<B as #rt::Rebase>::rebase::<{N}>(&mut self.store)),
+        None,
+    );
     quote! {
         pub struct Stm<B:#rt::Backend, const N:#p::usize=0, P=(), D=Fixed<#p::u32,{N}>, H=#rt::NoWait> {
             store: B::Store<{N}>,
@@ -198,6 +205,10 @@ pub(super) fn storage(
             ) -> Stm<B,{N},P,D,#rt::WaitRegistry<T,{Q}>> {
                 Stm{store:self.store,layout:self.layout,watch:#rt::WaitRegistry::new(port)}
             }
+        }
+        impl<B:#rt::Backend,const N:#p::usize,P,D,const __Q:#p::usize,__Port:#rt::spi::WaitPort<{__Q}>>
+            Stm<B,{N},P,D,#rt::WaitRegistry<__Port,{__Q}>> {
+            #maintenance
         }
         pub trait Build<B:#rt::Backend>: #seal::Sealed {
             type Store;
@@ -320,6 +331,13 @@ fn segmented_owner(values: &Values, rt: &TokenStream) -> TokenStream {
     });
     let region = region(true, rt);
     let header = stm_ir::SEGMENTED_HEADER_WORDS as usize;
+    let maintenance = super::maintenance(
+        rt,
+        quote!(self.watch),
+        quote!(S:#seg::Maintain),
+        quote!(#seg::Maintain::rebase(&mut self.owner)),
+        Some(quote!(self.owner)),
+    );
     quote! {
         const _: [(); #header] = [(); #seg::header::WORDS];
         #(#nodes)*
@@ -330,6 +348,10 @@ fn segmented_owner(values: &Values, rt: &TokenStream) -> TokenStream {
             ) -> Segmented<O,D,#rt::WaitRegistry<P,{Q}>> {
                 Segmented{owner:self.owner,layout:self.layout,watch:#rt::WaitRegistry::new(port)}
             }
+        }
+        impl<S,D,const __Q:#p::usize,__Port:#rt::spi::WaitPort<{__Q}>>
+            Segmented<S,D,#rt::WaitRegistry<__Port,{__Q}>> {
+            #maintenance
         }
         pub struct SegHandle<'s,O,T>{owner:&'s O,slot:#p::usize,record:#marker<T>}
         pub struct SegVar<T>(#marker<T>);

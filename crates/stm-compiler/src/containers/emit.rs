@@ -127,6 +127,13 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
         .zip(checked.arithmetic)
         .map(|(tx, arithmetic)| transaction(tx, &m.store, &rt, arithmetic))
         .collect::<TokenStream>();
+    let maintenance = crate::generate::maintenance(
+        &rt,
+        quote!(self.1),
+        quote!(S:__c::Maintain),
+        quote!(__c::Maintain::rebase(&mut self.0)),
+        Some(quote!(self.0)),
+    );
     // Keep bind's single type parameter, including explicit storage types.
     // Only a generated constructor pairs the storage with its notification policy.
     let database = quote! {
@@ -152,6 +159,10 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
             ) -> __Db<__Waiting<S,P,{Q}>> {
                 __Db(self.0,#rt::WaitRegistry::new(port))
             }
+        }
+        impl<S:__c::Storage,const __Q:__p::usize,__Port:#rt::spi::WaitPort<{__Q}>>
+            __Db<__Waiting<S,__Port,{__Q}>> {
+            #maintenance
         }
     };
     if m.shared.is_some() {
@@ -722,6 +733,20 @@ fn transaction(
                 fn submit(self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy,
                     manager:&mut Self::Manager,growth:#rt::segmented::GrowthPolicy)->Self::Output{
                     self.db.0.grow::<_,MR,MW>(||self.run(cx,policy),manager,growth)
+                }
+            }
+            impl<'a,S:__c::Storage,const __Q:__p::usize,__Port:#rt::spi::WaitPort<{__Q}>,
+                const R:__p::usize,const W:__p::usize,const MR:__p::usize,const MW:__p::usize>
+                #rt::segmented::GrowthCall<__c::Context<S::Backend,R,W>,MR,MW>
+                for Call<'a,super::__Waiting<S,__Port,{__Q}>>
+            where S:#rt::segmented::WaitGrow<#rt::WaitRegistry<__Port,{__Q}>>,
+                for<'t> S::Tx<'t,R,W>:#rt::AttemptLog
+            {
+                type Manager=S::Manager<MR,MW>;
+                type Output=S::Output<'a,__c::Report<#output>>;
+                fn submit(self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy,
+                    manager:&mut Self::Manager,growth:#rt::segmented::GrowthPolicy)->Self::Output{
+                    self.db.0.wait_grow::<_,MR,MW>(&self.db.1,||self.run(cx,policy),manager,growth)
                 }
             }
         }

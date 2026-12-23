@@ -311,6 +311,56 @@ fn emit(
     }
 }
 
+/// Keep the same admission and recovery rules for all generated waiting stores.
+/// Segmented stores also give management operations the original registry.
+pub(crate) fn maintenance(
+    rt: &TokenStream,
+    watch: TokenStream,
+    maintain: TokenStream,
+    rebase: TokenStream,
+    owner: Option<TokenStream>,
+) -> TokenStream {
+    let result = quote!(#rt::__core::result::Result);
+    let seg = quote!(#rt::segmented);
+    let registry = quote!(#rt::WaitRegistry<__Port,{__Q}>);
+    let management = owner.map(|db| {
+        quote! {
+            pub fn management(&self) -> <S as #seg::WaitManage<#registry>>::Management<'_>
+            where S:#seg::WaitManage<#registry> {
+                #seg::WaitManage::wait_management(&#db, &#watch)
+            }
+            pub fn resume_growth(&mut self) -> #result<
+                #rt::__core::option::Option<<S as #seg::WaitResume<#registry>>::Right<'_>>,
+                #rt::RebaseError
+            > where S:#seg::WaitResume<#registry> {
+                #seg::WaitResume::wait_resume(&mut #db, &#watch)
+            }
+        }
+    });
+    quote! {
+        /// Stop admission and wake registered callers before joining them.
+        pub fn close_waiters(&self) {
+            #rt::Notify::close(&#watch);
+        }
+        pub fn waiters_closed(&self) -> #rt::__core::primitive::bool {
+            #rt::Notify::is_closed(&#watch)
+        }
+        /// Reopen only after successful exclusive maintenance. Obtain fresh
+        /// handles and resolve parked growth rights before resuming users.
+        pub fn rebase(&mut self) -> #result<(), #rt::RebaseError>
+        where #maintain {
+            self.close_waiters();
+            if !#rt::Notify::is_idle(&#watch) {
+                return #result::Err(#rt::RebaseError::Registered);
+            }
+            #rebase?;
+            #rt::Notify::reopen(&mut #watch);
+            #result::Ok(())
+        }
+        #management
+    }
+}
+
 /// The pending closure owns only the bound call and the context borrow.
 /// A fresh request reacquires every attempt and resets all local state.
 pub(crate) fn poll_method(

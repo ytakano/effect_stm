@@ -54,6 +54,8 @@ fn layout_definitions_are_checked_even_without_a_user_of_the_region() {
         "pool_for_worker",
         "with_layout",
         "with_waiters",
+        "close_waiters",
+        "waiters_closed",
         "into_values",
         "__initial_segments",
         "__byte_budget",
