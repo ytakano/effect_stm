@@ -13,6 +13,8 @@ pub enum Event {
     TableReleased(bool),
     Begin,
     Began(Result<(), Fault>),
+    Prefetch,
+    Prefetched,
     Read(usize),
     ReadOut(Result<u32, Fault>),
     Write(usize, u32),
@@ -61,6 +63,10 @@ impl Attempt {
                 self.after_other = other_finished;
                 self.pending = Some(event);
             }
+            (None, Prefetch) if self.started && !self.failed => self.pending = Some(event),
+            (Some(Prefetch), Atomic(Step::Load(_))) => {}
+            (Some(Prefetch), Prefetched) => self.pending = None,
+            (Some(Prefetch), _) => return false,
             (Some(_), Atomic(_)) => {}
             #[cfg(feature = "model")]
             (Some(Begin), TableAcquired) if self.table.is_none() => self.table = Some(true),
@@ -258,6 +264,24 @@ fn observe(left: u32, right: u32) -> [(usize, Event); 9] {
         (1, Abort),
         (1, Aborted),
     ]
+}
+
+#[test]
+fn prefetch_allows_only_metadata_loads() {
+    let mut trace = [
+        (0, Begin),
+        (0, Began(Ok(()))),
+        (0, Prefetch),
+        (0, Atomic(Step::Load(0))),
+        (0, Prefetched),
+        (0, Abort),
+        (0, Aborted),
+    ];
+    assert_eq!(failure([0], &trace, None), None);
+    for step in [Step::Candidate(0, 0), Step::Store(0), Step::Cas(Ok(0))] {
+        trace[3].1 = Atomic(step);
+        assert_eq!(failure([0], &trace, None), Some(4));
+    }
 }
 
 #[test]

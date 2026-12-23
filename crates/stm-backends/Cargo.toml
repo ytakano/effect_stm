@@ -14,6 +14,8 @@ dctl-bounded = []
 dcotl-bounded = []
 2plsf-bounded = []
 multiverse-bounded = []
+# Experimental fixed-size backend, separate from the seven reference configurations.
+ss-stm = []
 all-backends = ["global-try", "tl2-bounded", "norec-bounded", "dctl-bounded", "dcotl-bounded", "2plsf-bounded", "multiverse-bounded"]
 version64 = []
 

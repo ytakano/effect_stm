@@ -509,6 +509,34 @@ fn policy_marker(policy: PoolPolicy, runtime: &TokenStream) -> TokenStream {
     }
 }
 
+// Limit the temporary slot array to 128 bytes on 64-bit targets. Stop at
+// the first indirect read, control transfer or write. Checked arithmetic
+// may still terminate the prefix early, so these are only hints.
+fn read_hints(program: &VerifiedProgram) -> TokenStream {
+    let mut slots = Vec::new();
+    for op in program.instructions() {
+        match *op {
+            Instruction::Let(_, Expression::Read(i)) => {
+                slots.push(argument(i));
+                if slots.len() == 16 {
+                    break;
+                }
+            }
+            Instruction::Let(_, Expression::ReadAt(_)) => break,
+            Instruction::Let(..) => continue,
+            _ => break,
+        }
+    }
+    if slots.len() < 2 {
+        return TokenStream::new();
+    }
+    quote! {
+        if B::PREFETCH_READS {
+            Attempt::prefetch_reads(_tx, &[#(self.#slots),*]);
+        }
+    }
+}
+
 fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream {
     let policy = policy_type(program, runtime);
     let (bound_type, specialization) = if let Some(arg) = pool_argument(program) {
@@ -528,6 +556,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
     let constants = bounds(program);
     let result = rust_type(program, program.result_type());
     let body = body(program);
+    let hints = read_hints(program);
     quote! {
         #bound_type { #constants }
         impl<B: Backend, const N: primitive::usize> Call<'_, B, { N } #specialization> {
@@ -567,6 +596,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
             fn body<const METERED: primitive::bool>(
                 &self, _tx: &mut impl Attempt, state: &mut AttemptState,
             ) -> Result<#result, Fault> {
+                #hints
                 #body
             }
         }

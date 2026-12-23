@@ -17,6 +17,31 @@ fn transaction(args: &str, body: &str) -> Result<VerifiedProgram, syn::Error> {
 }
 
 #[test]
+fn hints_follow_the_direct_read_prefix_including_aliases() {
+    let expand = |body: &str| {
+        let source =
+            format!("pub mod m {{ pub transaction f(a:Var<u32>,b:Var<u32>) -> u32 {{ {body} }} }}");
+        let module = compile(source.parse().unwrap()).unwrap();
+        stm_compiler::generated_source(&module)
+            .to_string()
+            .replace(' ', "")
+    };
+    let source = expand("let n=read(b)+read(a)+read(b); if n==0 {return read(a);} n");
+    assert!(source.contains("Attempt::prefetch_reads(_tx,&[self._arg1,self._arg0,self._arg1])"));
+    assert!(!expand("let n=read(a); write(b,n); read(b)").contains("prefetch_reads"));
+    let source = expand(&["read(a)"; 17].join("+"));
+    let (_, hint) = source.split_once("prefetch_reads").unwrap();
+    assert_eq!(
+        hint.split(']')
+            .next()
+            .unwrap()
+            .matches("self._arg0")
+            .count(),
+        16
+    );
+}
+
+#[test]
 fn positional_inputs_and_nested_operators_preserve_source_order() {
     let p = transaction(
         "a:Var<u32>, n:u32, b:Var<u32>",

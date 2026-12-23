@@ -81,6 +81,9 @@ pub struct Counters {
 pub trait Backend: Sized + Send + Sync + 'static {
     /// Unique identifier for backend selection and measurement.
     const ID: &'static str;
+    /// Request optional read hints from generated fixed-store transactions.
+    /// The protocol must also work when the caller supplies no hints.
+    const PREFETCH_READS: bool = false;
     /// The store must have nonzero size even for zero cells so that references
     /// to distinct live stores have distinct addresses.
     type Store<const N: usize>: Send + Sync + 'static;
@@ -197,6 +200,12 @@ pub trait Rebase: Backend {
 /// }
 /// ```
 pub trait Attempt: Sized {
+    /// Hint at upcoming slots in program order. This may inspect metadata
+    /// but must never charge capacity, expose a value or report a fault.
+    /// Hints may be incomplete, duplicated, invalid, or never used. A caller
+    /// can supply them at any time, including after a previous observation.
+    fn prefetch_reads(&mut self, _slots: &[usize]) {}
+
     /// Reads the latest pending write first, without using read capacity.
     /// Shared reads count distinct slots and must remain mutually consistent.
     /// Return [`Fault::ReadFull`] for a new shared read beyond capacity and

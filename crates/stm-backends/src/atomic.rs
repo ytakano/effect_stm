@@ -9,6 +9,7 @@ pub enum Step {
     // Value loads are tentative until read() returns to the body.
     Candidate(usize, u32),
     #[cfg(any(
+        feature = "ss-stm",
         feature = "tl2-bounded",
         feature = "norec-bounded",
         feature = "dctl-bounded",
@@ -118,6 +119,7 @@ pub fn candidate<H: Observer>(slot: usize, cell: &AtomicU32) -> u32 {
 }
 
 #[cfg(any(
+    feature = "ss-stm",
     feature = "tl2-bounded",
     feature = "norec-bounded",
     feature = "dctl-bounded",
@@ -141,6 +143,7 @@ pub fn store<H: Observer>(word: &AtomicU32, value: u32) {
 /// Exclusive maintenance runs outside observed attempts. Do not call
 /// instrumentation once the first metadata word has changed.
 #[cfg(any(
+    feature = "ss-stm",
     feature = "tl2-bounded",
     feature = "norec-bounded",
     feature = "multiverse-bounded",

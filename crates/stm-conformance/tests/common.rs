@@ -59,6 +59,16 @@ fn once(result: Result<u32, Error>) -> Report<u32> {
     }
 }
 
+#[cfg(feature = "ss-stm")]
+#[test]
+fn ss_stm_fixed_store_contract() -> Result<(), Error> {
+    use stm_backends::SsStm;
+    aliases::<SsStm>()?;
+    zero_capacity::<SsStm>()?;
+    full_logs::<SsStm>()?;
+    nonconflicts::<SsStm>()
+}
+
 fn aliases<B: Backend>() -> Result<(), Error> {
     let db = Stm::<B>::with_layout(Layout::fixed::<u32, 1>([10])).unwrap();
     let policy = Policy::max_attempts(3)?;

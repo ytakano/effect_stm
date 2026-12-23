@@ -168,6 +168,16 @@ fn batch_private_writes_are_discarded_before_reuse() {
     backends::for_backends!(B => batch_rollback::<B>());
 }
 
+#[cfg(feature = "ss-stm")]
+#[test]
+fn ss_stm_batch_and_dynamic_reads() {
+    use stm_backends::SsStm;
+    batch_cases::<SsStm>();
+    batch_model::<SsStm>();
+    batch_rollback::<SsStm>();
+    rollback::<SsStm>();
+}
+
 fn reuse<B: Backend, const R: usize, const W: usize>(
     seed: u32,
     count: u32,
