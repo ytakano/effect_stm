@@ -5,9 +5,12 @@
 pub mod containers;
 mod enums;
 mod generate;
+mod join_transfer;
 pub mod layout;
 mod repeat;
 pub use generate::{expand, expand_for, expand_shared, generated_source, generated_source_for};
+#[doc(hidden)]
+pub use join_transfer::joined_transfer_source;
 pub use stm_ir::PoolPolicy;
 
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};

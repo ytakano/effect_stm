@@ -48,3 +48,7 @@ required-features = ["ss-stm"]
 [[example]]
 name = "ss_stm_paths"
 required-features = ["ss-stm"]
+
+[[example]]
+name = "ss_stm_join"
+required-features = ["ss-stm", "codegen-evaluation"]

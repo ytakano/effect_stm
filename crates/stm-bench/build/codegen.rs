@@ -10,6 +10,10 @@ use syn::{
 #[path = "../../stm-workloads/src/shared.rs"]
 mod workloads;
 
+#[cfg(feature = "ss-stm")]
+#[path = "../../stm-workloads/src/transactions.rs"]
+mod explicit;
+
 #[macro_export]
 macro_rules! stm_module {
     (pub mod $name:ident $body:tt) => {
@@ -85,6 +89,8 @@ fn attach(module: &mut ItemMod, mut handwritten: ImplItemFn, hash: &mut Sha256) 
 }
 
 pub fn generate(out: &Path) {
+    #[cfg(feature = "ss-stm")]
+    generate_transfer(out);
     use workloads::{
         bank, bits, loops,
         measured::{nodes, ring},
@@ -137,4 +143,26 @@ pub fn generate(out: &Path) {
         let hex = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
         println!("cargo:rustc-env=CODEGEN_{name}={hex}");
     }
+}
+
+#[cfg(feature = "ss-stm")]
+fn generate_transfer(out: &Path) {
+    println!("cargo:rerun-if-changed=../stm-workloads/src/transactions.rs");
+    // Reject unsupported shapes only when the experiment includes this
+    // file. Ordinary benchmark builds never depend on specialization.
+    let source = match stm_compiler::joined_transfer_source(explicit::bank().parse().unwrap()) {
+        Ok(Some(bank)) => quote::quote! {
+            #[allow(
+                dead_code, unused_imports, unused_braces,
+                clippy::possible_missing_else, clippy::chunks_exact_to_as_chunks,
+                clippy::needless_return, clippy::let_unit_value, clippy::identity_op,
+                reason = "complete DSL expansion serialized as tokens"
+            )]
+            #[allow(clippy::new_without_default, reason = "generated Context uses explicit initialization")]
+            #bank
+        },
+        Ok(None) => quote::quote! { compile_error!("ineligible bank transfer"); },
+        Err(error) => error.into_compile_error(),
+    };
+    fs::write(out.join("join_transfer.rs"), source.to_string()).unwrap();
 }

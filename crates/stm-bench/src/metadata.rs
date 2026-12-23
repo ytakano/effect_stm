@@ -109,6 +109,7 @@ fn generator_revision_includes_nested_pool_codegen() {
         "../stm-compiler/src/generate/repeat.rs",
         "../stm-compiler/src/generate/segmented.rs",
         "../stm-compiler/src/generate.rs",
+        "../stm-compiler/src/join_transfer.rs",
         "../stm-compiler/src/layout.rs",
         "../stm-compiler/src/lib.rs",
         "../stm-compiler/src/repeat.rs",
