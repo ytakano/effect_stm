@@ -24,10 +24,10 @@ def write(name, records):
                           for k, v in record.items()})
 
 
-def read(mode, methods, loads, rounds, q):
+def read(mode, methods, loads, rounds, q, *, prefix="", limit=8, check_busy=("busy", "burst", "confirm")):
     diagnostic = mode == "diagnostic"
     data = {}
-    for r in rows(mode):
+    for r in rows(prefix + mode):
         p, phase, trial = [int(r[k]) for k in ("workers", "phase", "round")]
         key = p, r["load"], phase, r["method"], trial
         assert key not in data and r["mode"] == ("diagnostic" if diagnostic else "speed"), key
@@ -38,13 +38,19 @@ def read(mode, methods, loads, rounds, q):
         failures = list(map(int, r["worker_exhausted"].split("|")))
         assert n == p*q == ok+lost and len(failures) == p
         assert sum(failures) == lost and 0 <= min(failures) <= max(failures) <= q
-        assert ok + lost*8 <= m["attempts"] <= 8*n
+        assert ok + lost*limit <= m["attempts"] <= limit*n
         joined, won = m["joined"], m["joined_ok"]
         batches, committed = m["batches"], m["batch_ok"]
         assert ok == m["commits"]+won and committed <= batches
         assert committed <= won <= 7*committed
         assert batches-committed <= joined-won <= 7*(batches-committed)
-        assert n-joined <= m["physical_attempts"] <= m["attempts"]-joined
+        # Failed requests use the full budget. Followers inherit the leader's
+        # attempts, but do not execute a second hot update themselves.
+        executed, commits = n-joined, m["commits"]
+        physical = m["physical_attempts"]
+        assert commits <= executed
+        assert commits + limit*(executed-commits) <= physical <= limit*executed
+        assert won + limit*(joined-won) <= m["attempts"]-physical <= limit*joined
         assert batches+joined+m["withdrawn"] <= m["cold_attempts"] == n-m["direct"]
         if mode in ("speed", "diagnostic"):
             assert m["local"]+m["patient"] <= m["cold_attempts"]
@@ -54,7 +60,7 @@ def read(mode, methods, loads, rounds, q):
             leaders = m["cold_attempts"] - offers
             if diagnostic:
                 assert leaders <= m["election_cas"] <= m["cold_attempts"]
-                if r["method"] not in ("busy", "burst", "confirm"):
+                if r["method"] not in check_busy:
                     assert m["election_cas"] == m["cold_attempts"]
                 assert m["words"] <= leaders and m["rmws"] <= 7*leaders
             else:

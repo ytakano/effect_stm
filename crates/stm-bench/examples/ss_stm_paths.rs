@@ -266,7 +266,19 @@ impl Worker {
         role: &Role,
         range: std::ops::Range<usize>,
     ) {
-        let policy = Policy::max_attempts(ATTEMPTS).unwrap();
+        self.execute_range_with_limit(db, cx, path, role, range, ATTEMPTS);
+    }
+
+    fn execute_range_with_limit<B: Backend>(
+        &mut self,
+        db: &batch::Stm<B, N>,
+        cx: &mut batch::Context<B, 16, 16>,
+        path: Path,
+        role: &Role,
+        range: std::ops::Range<usize>,
+        attempts: u32,
+    ) {
+        let policy = Policy::max_attempts(attempts).unwrap();
         let once = Policy::max_attempts(1).unwrap();
         let at = |i| db.values().at(self.slots[i]).unwrap();
         for (&salt, report) in self.salts[range.clone()]
@@ -301,7 +313,7 @@ impl Worker {
                             loop {
                                 let mut hot = update(sum).run(cx, once);
                                 if matches!(hot.result, Err(Error::RetryLimit { .. }))
-                                    && prior + 1 < ATTEMPTS
+                                    && prior + 1 < attempts
                                 {
                                     prior += 1;
                                     if path == Path::Repeat {
@@ -354,8 +366,18 @@ struct Stats {
 
 fn verify(
     team: &[Worker],
+    expected: [u32; N],
+    actual: [u32; N],
+    predecessor: impl Fn(usize, usize) -> Option<(usize, usize)>,
+) -> Stats {
+    verify_with_limit(team, expected, actual, ATTEMPTS, predecessor)
+}
+
+fn verify_with_limit(
+    team: &[Worker],
     mut expected: [u32; N],
     actual: [u32; N],
+    attempts: u32,
     predecessor: impl Fn(usize, usize) -> Option<(usize, usize)>,
 ) -> Stats {
     let requests = team.len() * team[0].salts.len();
@@ -377,7 +399,7 @@ fn verify(
         let mut failures = 0;
         stats.cold_attempts += worker.cold_attempts;
         for (i, report) in worker.reports.iter().enumerate() {
-            assert!((1..=ATTEMPTS).contains(&report.attempts));
+            assert!((1..=attempts).contains(&report.attempts));
             // A partial last group can have a single writer even while
             // workers updating other destinations contend with each other.
             if lengths[hot] == worker.salts.len() {
@@ -418,8 +440,8 @@ fn verify(
                 }
                 Err(Error::RetryLimit { .. }) => {
                     assert!(team.len() > 1);
-                    assert_eq!(report.attempts, ATTEMPTS);
-                    assert_eq!(report.conflicts, ATTEMPTS);
+                    assert_eq!(report.attempts, attempts);
+                    assert_eq!(report.conflicts, attempts);
                     failures += 1;
                 }
                 Err(e) => panic!("unexpected error: {e:?}"),
@@ -561,6 +583,69 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stm::{ConflictReason, Fault};
+
+    // Fail the first 15 starts per context, then delegate to the real backend.
+    // This separates both shorter limits from a success on attempt 16.
+    pub(super) struct Contended;
+
+    impl Backend for Contended {
+        const ID: &'static str = "contended";
+        type Store<const N: usize> = <SsStm as Backend>::Store<N>;
+        type Scratch<const R: usize, const W: usize> = (u32, <SsStm as Backend>::Scratch<R, W>);
+        type Tx<'a, const N: usize, const R: usize, const W: usize> =
+            <SsStm as Backend>::Tx<'a, N, R, W>;
+
+        fn init<const N: usize>(initial: [u32; N]) -> Self::Store<N> {
+            SsStm::init(initial)
+        }
+
+        fn into_values<const N: usize>(store: Self::Store<N>) -> [u32; N] {
+            SsStm::into_values(store)
+        }
+
+        fn scratch<const R: usize, const W: usize>() -> Self::Scratch<R, W> {
+            (15, SsStm::scratch())
+        }
+
+        fn begin<'a, const N: usize, const R: usize, const W: usize>(
+            store: &'a Self::Store<N>,
+            scratch: &'a mut Self::Scratch<R, W>,
+        ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
+            if scratch.0 > 0 {
+                scratch.0 -= 1;
+                return Err(Fault::Conflict(ConflictReason::Begin));
+            }
+            SsStm::begin(store, &mut scratch.1)
+        }
+    }
+
+    #[test]
+    fn direct_execution_and_verification_agree_on_the_attempt_limit() {
+        for attempts in [4, 8, 16] {
+            let db = batch::Stm::<Contended>::with_layout(batch::Layout::fixed([0; N])).unwrap();
+            let mut team = [Worker::new(0, 0, 1), Worker::new(1, 0, 1)];
+            for worker in &mut team {
+                worker.execute_range_with_limit(
+                    &db,
+                    &mut batch::Context::new(),
+                    Path::First,
+                    &Role::Solo,
+                    0..1,
+                    attempts,
+                );
+                assert_eq!(worker.reports[0].attempts, attempts);
+            }
+            let actual = db.into_values();
+            let check = |limit| verify_with_limit(&team, [0; N], actual, limit, |_, _| None);
+            let stats = check(attempts);
+            assert_eq!(stats.successes, if attempts == 16 { 2 } else { 0 });
+            assert_eq!(stats.exhausted, 2 - stats.successes);
+            // Reject premature exhaustion and successes beyond the configured limit.
+            let wrong = if attempts == 16 { 8 } else { 16 };
+            assert!(std::panic::catch_unwind(|| check(wrong)).is_err());
+        }
+    }
 
     #[test]
     #[should_panic(expected = "uncontended update failed or retried: worker 2")]

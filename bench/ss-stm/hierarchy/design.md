@@ -1,5 +1,7 @@
 # 階層探索と適応的な要求集約の設計
 
+> この資源見積もりは初回実験（`440a0d1`）のもの。返信の幅情報、Hub のサイズ変更、木での選出の追加コストは[追試](confirm/README.md)を参照。
+
 [結果](README.md) · [先行研究と代替案](related.md) · [実行器](../../../crates/stm-bench/examples/ss_stm_paths/hierarchy.rs) · [受付](../../../crates/stm-bench/examples/ss_stm_paths/hierarchy/index.rs) · [返信](../../../crates/stm-bench/examples/ss_stm_paths/hierarchy/dispatch.rs)
 
 ## 適用条件と変更範囲

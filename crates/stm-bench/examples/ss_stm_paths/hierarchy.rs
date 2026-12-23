@@ -1,6 +1,8 @@
 //! Host experiment for bounded, destination-specific request combining.
 use super::*;
 
+#[path = "hierarchy/budget.rs"]
+mod budget;
 #[path = "hierarchy/dispatch.rs"]
 mod dispatch;
 #[path = "hierarchy/index.rs"]
@@ -36,20 +38,54 @@ enum Method {
     Busy,
     Burst,
     Confirm,
+    Surge,
+    Ratio,
+    Learn,
+    Fixed96,
+    Work,
+    Loss,
+    Breadth,
+    Surge160,
+    Surge192,
+    Exit,
+    Combined,
+    Steady,
+    Tree,
     FixedDouble,
 }
 
 impl Method {
+    fn fast_threshold(self) -> Option<usize> {
+        match self {
+            Self::Surge | Self::Combined | Self::Steady => Some(128),
+            Self::Surge160 => Some(160),
+            Self::Surge192 => Some(192),
+            _ => None,
+        }
+    }
+
+    fn confirms(self) -> bool {
+        self.fast_threshold().is_some()
+            || matches!(
+                self,
+                Self::Confirm
+                    | Self::Exit
+                    | Self::Tree
+                    | Self::Ratio
+                    | Self::Learn
+                    | Self::Work
+                    | Self::Fixed96
+                    | Self::Loss
+                    | Self::Breadth
+            )
+    }
+
     fn adaptive(self) -> bool {
-        matches!(
-            self,
-            Self::Adaptive
-                | Self::AdaptiveHint
-                | Self::AdaptiveFlat
-                | Self::Busy
-                | Self::Burst
-                | Self::Confirm
-        )
+        self.confirms()
+            || matches!(
+                self,
+                Self::Adaptive | Self::AdaptiveHint | Self::AdaptiveFlat | Self::Busy | Self::Burst
+            )
     }
 }
 
@@ -83,12 +119,42 @@ const METHODS: &[(Method, &str)] = &[
     (Method::Confirm, "confirm"),
     (Method::FixedDouble, "fixed_double"),
 ];
+const FOLLOWUP: &[(Method, &str)] = &[
+    (Method::Double, "double"),
+    (Method::Burst, "burst"),
+    (Method::Confirm, "confirm"),
+    (Method::Surge, "surge"),
+    (Method::Exit, "exit"),
+    (Method::Combined, "combined"),
+    (Method::Tree, "tree"),
+];
+
+const REFINE: &[(Method, &str)] = &[
+    (Method::Double, "double"),
+    (Method::Burst, "burst"),
+    (Method::Confirm, "confirm"),
+    (Method::Surge, "surge"),
+    (Method::Exit, "exit"),
+    (Method::Combined, "combined"),
+    (Method::Steady, "steady"),
+];
+
+const THRESHOLD: &[(Method, &str)] = &[
+    (Method::Double, "double"),
+    (Method::Burst, "burst"),
+    (Method::Confirm, "confirm"),
+    (Method::Surge, "surge"),
+    (Method::Surge160, "surge160"),
+    (Method::Surge192, "surge192"),
+];
+
 const LOADS: &[&str] = &[
     "private", "pairs", "four", "eight", "hot", "striped", "change", "skew", "delay",
 ];
 
 #[derive(Clone, Copy)]
 struct Stage {
+    attempts: u32,
     workers: usize,
     load: &'static str,
     phase: usize,
@@ -152,9 +218,11 @@ enum Route {
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Selector {
+    history: budget::History,
     route: Route,
     quiet: bool,
     pending_high: bool,
+    pending_pair: bool,
     cursor: usize,
 }
 
@@ -209,7 +277,65 @@ impl Selector {
         }
     }
 
-    fn config(&self, strategy: Method, delay: bool) -> Option<Config> {
+    fn enter(&mut self, method: Method, conflicts: usize, attempts: u32, counts: &mut Decisions) {
+        // Ordinary two-window confirmation takes precedence. A learned
+        // threshold can be below 64 even after a previous high window.
+        if self.pending_high && conflicts >= 64 {
+            self.confirm(conflicts);
+            return;
+        }
+        let threshold = self.history.threshold(method, attempts);
+        if matches!(method, Method::Work | Method::Learn) {
+            let base = if method == Method::Work {
+                Method::Fixed96
+            } else {
+                Method::Ratio
+            };
+            let initial = self.history.threshold(base, attempts);
+            if threshold != initial {
+                counts.adjusted += 1;
+                counts.changed += usize::from(
+                    threshold.is_some_and(|v| conflicts >= v)
+                        != initial.is_some_and(|v| conflicts >= v),
+                );
+            }
+        }
+        if threshold.is_some_and(|limit| conflicts >= limit) {
+            self.pending_high = false;
+            self.route = Route::Wide;
+            counts.fast += 1;
+        } else {
+            self.confirm(conflicts);
+        }
+    }
+
+    fn feedback(
+        &mut self,
+        method: Method,
+        conflicts: usize,
+        grouped: usize,
+        pairs: usize,
+        withdrawals: usize,
+        counts: &mut Decisions,
+    ) {
+        // Give a quiet group of two a chance to resume direct execution.
+        let narrow = matches!(method, Method::Exit | Method::Combined | Method::Steady)
+            && grouped > 0
+            && pairs == grouped
+            && conflicts < 16
+            && withdrawals < 16;
+        if narrow && (method != Method::Steady || self.pending_pair) {
+            self.pending_pair = false;
+            self.route = Route::Direct;
+            self.quiet = false;
+            counts.exits += 1;
+        } else {
+            self.advance(conflicts, grouped, withdrawals, false);
+            self.pending_pair = narrow && self.route != Route::Direct;
+        }
+    }
+
+    fn config(&self, strategy: Method, delay: bool, attempts: u32) -> Option<Config> {
         let method = match strategy {
             Method::FixedDouble => Method::Medium,
             m if m.adaptive() => match self.route {
@@ -246,8 +372,9 @@ impl Selector {
             search.depth = 1;
         }
         Some(Config {
+            attempts,
             search,
-            check_busy: matches!(strategy, Method::Busy | Method::Burst | Method::Confirm),
+            check_busy: strategy.confirms() || matches!(strategy, Method::Busy | Method::Burst),
             cap,
             leader_spins,
             offer_spins,
@@ -265,7 +392,16 @@ impl Drop for Guard<'_> {
     }
 }
 
+#[derive(Default)]
+struct Decisions {
+    adjusted: usize,
+    changed: usize,
+    fast: usize,
+    exits: usize,
+}
+
 struct Log {
+    decisions: Decisions,
     records: Vec<Record>,
     latency: Vec<u64>,
     probes: Probes,
@@ -276,6 +412,8 @@ struct Log {
 
 #[derive(Default)]
 struct ResultRow {
+    decisions: Decisions,
+    pairs: usize,
     switches: usize,
     local: usize,
     patient: usize,
@@ -300,13 +438,18 @@ fn stage<const TRACK: bool, B: Backend>(
     let (mut team, initial) = s.layout();
     let q = s.windows * WINDOW;
     let db = batch::Stm::<B>::with_layout(batch::Layout::fixed(initial)).unwrap();
-    let hub = Hub::new(
-        s.workers,
-        s.workers,
-        matches!(method, Method::Hint | Method::AdaptiveHint),
-    );
+    let hub = if method == Method::Tree {
+        Hub::with_tree(s.workers, s.workers, false)
+    } else {
+        Hub::new(
+            s.workers,
+            s.workers,
+            matches!(method, Method::Hint | Method::AdaptiveHint),
+        )
+    };
     let mut logs: Vec<_> = (0..s.workers)
         .map(|_| Log {
+            decisions: Decisions::default(),
             records: vec![Record::Direct; q],
             latency: vec![0; if TRACK { q } else { 0 }],
             probes: Probes::default(),
@@ -322,19 +465,27 @@ fn stage<const TRACK: bool, B: Backend>(
         let slot = worker.slots[0];
         let mut selector = *state;
         let mut probes = Probes::default();
+        let mut decisions = Decisions::default();
         let mut switches = 0;
         let mut local = 0;
         let mut patient = 0;
         let mut start = 0;
         while start < q {
-            let short = matches!(method, Method::Burst | Method::Confirm)
-                && selector.route == Route::Direct;
-            let end = (start + if short { 32 } else { WINDOW }).min(q);
+            let short =
+                (method == Method::Burst || method.confirms()) && selector.route == Route::Direct;
+            let end = (start + if short { budget::DIRECT } else { WINDOW }).min(q);
             let range = start..end;
             start = end;
-            let config = selector.config(method, s.load == "delay");
+            let config = selector.config(method, s.load == "delay", s.attempts);
             if !TRACK && config.is_none() {
-                worker.execute_range(&db, cx, Path::First, &Role::Solo, range.clone());
+                worker.execute_range_with_limit(
+                    &db,
+                    cx,
+                    Path::First,
+                    &Role::Solo,
+                    range.clone(),
+                    s.attempts,
+                );
             } else {
                 for i in range.clone() {
                     let begin = TRACK.then(Instant::now);
@@ -354,7 +505,14 @@ fn stage<const TRACK: bool, B: Backend>(
                         worker.reports[i] = report;
                         selector.cursor = (selector.cursor + 1) % s.workers;
                     } else {
-                        worker.execute_range(&db, cx, Path::First, &Role::Solo, i..i + 1);
+                        worker.execute_range_with_limit(
+                            &db,
+                            cx,
+                            Path::First,
+                            &Role::Solo,
+                            i..i + 1,
+                            s.attempts,
+                        );
                     }
                     if let Some(begin) = begin {
                         log.latency[i] = begin.elapsed().as_nanos() as u64;
@@ -367,11 +525,17 @@ fn stage<const TRACK: bool, B: Backend>(
                     .iter()
                     .map(|r| r.conflicts as usize)
                     .sum();
-                let (mut grouped, mut withdrawals) = (0, 0);
+                let (mut grouped, mut pairs, mut withdrawals) = (0, 0, 0);
                 if config.is_some() {
-                    for r in &log.records[range] {
-                        grouped += usize::from(matches!(r, Record::Batch(..) | Record::Joined(_)));
-                        withdrawals += usize::from(*r == Record::Withdrawn);
+                    for r in &log.records[range.clone()] {
+                        match r {
+                            Record::Batch(_, n) | Record::Joined(_, n) => {
+                                grouped += 1;
+                                pairs += usize::from(*n == 2);
+                            }
+                            Record::Withdrawn => withdrawals += 1,
+                            _ => {}
+                        }
                     }
                 }
                 let before = selector.route;
@@ -380,8 +544,41 @@ fn stage<const TRACK: bool, B: Backend>(
                 } else {
                     local += length * usize::from(before == Route::Nearby);
                     patient += length * usize::from(before == Route::Patient);
-                    if short && method == Method::Confirm {
-                        selector.confirm(conflicts);
+                    if short && method.confirms() {
+                        if matches!(method, Method::Loss | Method::Breadth) {
+                            selector.enter_pressure(
+                                method,
+                                conflicts,
+                                &worker.reports[range],
+                                &mut decisions,
+                            );
+                        } else {
+                            selector.enter(method, conflicts, s.attempts, &mut decisions);
+                        }
+                    } else if config.is_some() && length == WINDOW && method.confirms() {
+                        if method == Method::Learn {
+                            let wide_ok = log.records[range.clone()]
+                                .iter()
+                                .zip(&worker.reports[range])
+                                .filter(|(r, outcome)| {
+                                    matches!(r, Record::Batch(_, 3..) | Record::Joined(_, 3..))
+                                        && outcome.result.is_ok()
+                                })
+                                .count();
+                            selector.history.learn(wide_ok, pairs, withdrawals);
+                        } else if method == Method::Work {
+                            selector
+                                .history
+                                .observe_work(&log.records[range.clone()], &worker.reports[range]);
+                        }
+                        selector.feedback(
+                            method,
+                            conflicts,
+                            grouped,
+                            pairs,
+                            withdrawals,
+                            &mut decisions,
+                        );
                     } else if short || length == WINDOW {
                         selector.advance(conflicts, grouped, withdrawals, short);
                     }
@@ -389,6 +586,7 @@ fn stage<const TRACK: bool, B: Backend>(
                 }
             }
         }
+        log.decisions = decisions;
         log.switches = switches;
         log.local = local;
         log.patient = patient;
@@ -404,6 +602,11 @@ fn stage<const TRACK: bool, B: Backend>(
     let mut previous = vec![vec![None; q]; s.workers];
     let mut latency = Vec::new();
     for (id, (log, worker)) in logs.iter().zip(&team).enumerate() {
+        result.decisions.adjusted += log.decisions.adjusted;
+        result.decisions.changed += log.decisions.changed;
+        result.decisions.fast += log.decisions.fast;
+        result.decisions.exits += log.decisions.exits;
+        result.probes.group_cas += log.probes.group_cas;
         result.switches += log.switches;
         result.local += log.local;
         result.patient += log.patient;
@@ -420,10 +623,11 @@ fn stage<const TRACK: bool, B: Backend>(
             result.attempts += u64::from(worker.reports[i].attempts);
             match record {
                 Record::Direct => result.direct += 1,
-                Record::Solo | Record::Joined(_) => (),
+                Record::Solo | Record::Joined(..) => (),
                 Record::Withdrawn => result.withdrawn += 1,
                 Record::Batch(members, n) => {
                     assert!((2..=8).contains(&n));
+                    result.pairs += usize::from(n == 2);
                     result.batches += 1;
                     result.committed += usize::from(worker.reports[i].result.is_ok());
                     assert_eq!(members[0], ticket(id, i));
@@ -433,7 +637,7 @@ fn stage<const TRACK: bool, B: Backend>(
                         let (peer, j) = position(pair[1]);
                         assert!(!seen[peer]);
                         seen[peer] = true;
-                        assert_eq!(logs[peer].records[j], Record::Joined(members[0]));
+                        assert_eq!(logs[peer].records[j], Record::Joined(members[0], n));
                         assert!(previous[peer][j].replace(position(pair[0])).is_none());
                     }
                 }
@@ -448,11 +652,11 @@ fn stage<const TRACK: bool, B: Backend>(
         result.p95 = quantile(95);
         result.p99 = quantile(99);
     }
-    result.stats = verify(&team, initial, db.into_values(), |id, i| {
+    result.stats = verify_with_limit(&team, initial, db.into_values(), s.attempts, |id, i| {
         let pred = previous[id][i];
         assert_eq!(
             pred.is_some(),
-            matches!(logs[id].records[i], Record::Joined(_))
+            matches!(logs[id].records[i], Record::Joined(..))
         );
         pred
     });
@@ -476,9 +680,33 @@ fn suite<const TRACK: bool>(
     loads: &[&'static str],
     rounds: usize,
     windows: usize,
+    followup_offset: Option<usize>,
 ) {
+    run_suite::<TRACK>(methods, loads, rounds, windows, followup_offset, None);
+}
+
+fn run_suite<const TRACK: bool>(
+    methods: &[(Method, &str)],
+    loads: &[&'static str],
+    rounds: usize,
+    windows: usize,
+    followup_offset: Option<usize>,
+    budget: Option<u32>,
+) {
+    let extended = followup_offset.is_some();
+    let attempts = budget.unwrap_or(ATTEMPTS);
+    let history = if budget.is_some() {
+        ",attempt_limit,input_round,adjusted,changed"
+    } else {
+        ""
+    };
+    let extra = if extended {
+        ",pair_batches,fast_entries,pair_exits,group_cas"
+    } else {
+        ""
+    };
     println!(
-        "mode,workers,load,phase,round,method,requests,elapsed_ns,successes,exhausted,attempts,cold_attempts,physical_attempts,commits,direct,batches,batch_ok,joined,joined_ok,withdrawn,words,rmws,levels,p95_ns,p99_ns,worker_exhausted,switches,local,patient,election_cas,delays"
+        "mode,workers,load,phase,round,method,requests,elapsed_ns,successes,exhausted,attempts,cold_attempts,physical_attempts,commits,direct,batches,batch_ok,joined,joined_ok,withdrawn,words,rmws,levels,p95_ns,p99_ns,worker_exhausted,switches,local,patient,election_cas,delays{extra}{history}"
     );
     for p in WORKERS {
         for &load in loads {
@@ -489,10 +717,11 @@ fn suite<const TRACK: bool>(
                     let phases = if load == "change" { 5 } else { 1 };
                     for phase in 0..phases {
                         let s = Stage {
+                            attempts,
                             workers: p,
                             load,
                             phase,
-                            round,
+                            round: round + followup_offset.unwrap_or(0),
                             windows,
                         };
                         measure::<TRACK>(
@@ -510,8 +739,24 @@ fn suite<const TRACK: bool>(
                             .join("|");
                         let mode = if TRACK { "diagnostic" } else { "speed" };
                         let requests = p * windows * WINDOW;
+                        let extra = if extended {
+                            format!(
+                                ",{},{},{},{}",
+                                r.pairs, r.decisions.fast, r.decisions.exits, r.probes.group_cas
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let history = if budget.is_some() {
+                            format!(
+                                ",{attempts},{},{},{}",
+                                s.round, r.decisions.adjusted, r.decisions.changed
+                            )
+                        } else {
+                            String::new()
+                        };
                         println!(
-                            "{mode},{p},{load},{phase},{round},{name},{requests},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{failures},{},{},{},{},{}",
+                            "{mode},{p},{load},{phase},{round},{name},{requests},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{failures},{},{},{},{},{}{extra}{history}",
                             r.ns,
                             t.successes,
                             t.exhausted,
@@ -545,11 +790,52 @@ fn suite<const TRACK: bool>(
 
 pub(super) fn run(args: &[String]) {
     match args {
-        [mode] if mode == "speed" => suite::<false>(METHODS, LOADS, METHODS.len(), 48),
-        [mode] if mode == "diagnostic" => suite::<true>(METHODS, LOADS, 3, 24),
+        [mode, limit]
+            if matches!(
+                mode.as_str(),
+                "budget" | "budget-diagnostic" | "pressure" | "pressure-diagnostic"
+            ) =>
+        {
+            let attempts = limit.parse::<u32>().unwrap();
+            assert!(matches!(attempts, 4 | 8 | 16));
+            let (methods, offset) = if mode.starts_with("pressure") {
+                (budget::PRESSURE, 27)
+            } else {
+                (budget::METHODS, 20)
+            };
+            if mode.ends_with("-diagnostic") {
+                run_suite::<true>(methods, LOADS, 3, 24, Some(offset), Some(attempts));
+            } else {
+                run_suite::<false>(
+                    methods,
+                    LOADS,
+                    methods.len(),
+                    48,
+                    Some(offset),
+                    Some(attempts),
+                );
+            }
+        }
+        [mode] if mode == "confirm" => suite::<false>(FOLLOWUP, LOADS, FOLLOWUP.len(), 48, Some(0)),
+        [mode] if mode == "confirm-diagnostic" => suite::<true>(FOLLOWUP, LOADS, 3, 24, Some(0)),
+        [mode] if mode == "refine" => {
+            suite::<false>(REFINE, LOADS, REFINE.len(), 48, Some(FOLLOWUP.len()))
+        }
+        [mode] if mode == "refine-diagnostic" => {
+            suite::<true>(REFINE, LOADS, 3, 24, Some(FOLLOWUP.len()))
+        }
+        [mode] if mode == "threshold" => {
+            suite::<false>(THRESHOLD, LOADS, THRESHOLD.len(), 48, Some(14))
+        }
+        [mode] if mode == "threshold-diagnostic" => {
+            suite::<true>(THRESHOLD, LOADS, 3, 24, Some(14))
+        }
+        [mode] if mode == "tree" => simulation::tree(),
+        [mode] if mode == "speed" => suite::<false>(METHODS, LOADS, METHODS.len(), 48, None),
+        [mode] if mode == "diagnostic" => suite::<true>(METHODS, LOADS, 3, 24, None),
         [mode] if mode == "simulate" => simulation::run(),
-        [mode] if mode == "pilot" => suite::<false>(PILOT, &["private", "hot"], 5, 48),
-        [mode] if mode == "tuning" => suite::<false>(TUNING, &["hot"], 6, 48),
+        [mode] if mode == "pilot" => suite::<false>(PILOT, &["private", "hot"], 5, 48, None),
+        [mode] if mode == "tuning" => suite::<false>(TUNING, &["hot"], 6, 48, None),
         [mode] if mode == "sizes" => {
             let (slot, target) = dispatch::sizes();
             println!(
@@ -568,7 +854,9 @@ pub(super) fn run(args: &[String]) {
                 size_of::<batch::Stm<SsStmDouble, 8192>>()
             );
         }
-        _ => panic!("usage: ss_stm_paths --hierarchy pilot|tuning|speed|diagnostic|simulate|sizes"),
+        _ => panic!(
+            "usage: ss_stm_paths --hierarchy pilot|tuning|speed|diagnostic|simulate|sizes|confirm|confirm-diagnostic|refine|refine-diagnostic|threshold|threshold-diagnostic|tree|budget A|budget-diagnostic A|pressure A|pressure-diagnostic A"
+        ),
     }
 }
 

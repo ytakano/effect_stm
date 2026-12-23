@@ -29,13 +29,19 @@ fn entry_escalation_and_two_quiet_windows() {
 
 #[test]
 fn independent_workers_recover_and_partial_groups_replay() {
-    for (method, _) in METHODS {
+    for (method, _) in METHODS
+        .iter()
+        .chain(FOLLOWUP)
+        .chain(REFINE)
+        .chain(THRESHOLD)
+    {
         let mut states = [Selector {
             route: Route::Patient,
             ..Default::default()
         }; 7];
         for load in ["private", "four", "striped", "delay"] {
             let s = Stage {
+                attempts: ATTEMPTS,
                 workers: 7,
                 load,
                 phase: 0,
@@ -151,5 +157,224 @@ fn short_confirm_requires_consecutive_high_windows() {
         s.confirm(conflicts);
         assert_eq!(s.route, route);
         assert!(!s.pending_high);
+    }
+}
+
+#[test]
+fn only_severe_contention_can_skip_the_second_window() {
+    for (m, _) in FOLLOWUP.iter().chain(REFINE).filter(|(m, _)| m.confirms()) {
+        for conflicts in [63, 64, 127, 128, 256] {
+            let mut counts = Decisions::default();
+            let mut s = Selector::default();
+            s.enter(*m, conflicts, ATTEMPTS, &mut counts);
+            let early =
+                matches!(m, Method::Surge | Method::Combined | Method::Steady) && conflicts >= 128;
+            assert_eq!(counts.fast, usize::from(early));
+            if early {
+                assert_eq!(s.route, Route::Wide);
+                assert!(!s.pending_high);
+            } else {
+                assert_eq!(s.route, Route::Direct);
+                assert_eq!(s.pending_high, conflicts >= 64);
+                s.enter(*m, 96, ATTEMPTS, &mut counts);
+                assert_eq!(s.route == Route::Wide, conflicts >= 64);
+                assert_eq!(counts.fast, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn surge_threshold_changes_only_first_window_entry() {
+    for (method, limit) in [
+        (Method::Surge, 128),
+        (Method::Surge160, 160),
+        (Method::Surge192, 192),
+    ] {
+        assert!(method.confirms());
+        let mut s = Selector::default();
+        let mut counts = Decisions::default();
+        s.enter(method, limit, ATTEMPTS, &mut counts);
+        assert_eq!(s.route, Route::Wide);
+        assert!(!s.pending_high);
+        assert_eq!(counts.fast, 1);
+
+        // A second high window is ordinary confirmation even at the fast threshold.
+        for (second, route) in [(95, Route::Nearby), (96, Route::Wide), (limit, Route::Wide)] {
+            let mut s = Selector::default();
+            let mut counts = Decisions::default();
+            s.enter(method, limit - 1, ATTEMPTS, &mut counts);
+            assert_eq!(s.route, Route::Direct);
+            assert!(s.pending_high);
+            s.enter(method, second, ATTEMPTS, &mut counts);
+            assert_eq!(s.route, route);
+            assert!(!s.pending_high);
+            assert_eq!(counts.fast, 0);
+        }
+    }
+}
+
+#[test]
+fn quiet_pairs_trigger_exit_only_in_the_selected_methods() {
+    for (method, _) in FOLLOWUP
+        .iter()
+        .chain(REFINE)
+        .chain(THRESHOLD)
+        .filter(|(m, _)| m.confirms())
+    {
+        for (conflicts, grouped, pairs, withdrawals, eligible) in [
+            (15, 64, 64, 15, true),
+            (16, 64, 64, 0, false),
+            (0, 64, 64, 16, false),
+            (0, 64, 63, 0, false),
+            (0, 0, 0, 0, false),
+        ] {
+            let mut counts = Decisions::default();
+            let mut s = Selector {
+                route: Route::Wide,
+                ..Default::default()
+            };
+            s.feedback(*method, conflicts, grouped, pairs, withdrawals, &mut counts);
+            let leave = eligible && matches!(method, Method::Exit | Method::Combined);
+            assert_eq!(s.route == Route::Direct, leave);
+            assert_eq!(counts.exits, usize::from(leave));
+            if leave {
+                assert!(!s.quiet && !s.pending_high);
+                s.enter(*method, 64, ATTEMPTS, &mut counts);
+                assert_eq!(s.route, Route::Direct);
+            }
+        }
+    }
+}
+
+#[test]
+fn steady_forgets_interrupted_pairs_and_resets_on_exit() {
+    let mut s = Selector {
+        route: Route::Wide,
+        ..Default::default()
+    };
+    let mut counts = Decisions::default();
+    for (pairs, pending) in [(64, true), (63, false), (64, true), (64, false)] {
+        s.feedback(Method::Steady, 0, 64, pairs, 0, &mut counts);
+        assert_eq!(s.pending_pair, pending);
+    }
+    assert_eq!(counts.exits, 1);
+    assert_eq!(s, Selector::default());
+    s.enter(Method::Steady, 128, ATTEMPTS, &mut counts);
+    s.feedback(Method::Steady, 0, 0, 0, 0, &mut counts);
+    s.feedback(Method::Steady, 0, 1, 1, 0, &mut counts);
+    assert_eq!(counts.exits, 1);
+    assert_eq!(s, Selector::default());
+}
+
+#[test]
+fn normalized_gate_and_learned_reentry_are_budget_local() {
+    for attempts in [4, 8, 16] {
+        let gate = attempts as usize * 16;
+        for conflicts in [gate - 1, gate] {
+            for method in [Method::Ratio, Method::Learn] {
+                let mut counts = Decisions::default();
+                let mut s = Selector::default();
+                s.enter(method, conflicts, attempts, &mut counts);
+                assert_eq!(counts.fast, usize::from(conflicts == gate));
+                assert_eq!(s.route == Route::Wide, conflicts == gate);
+                assert_eq!((counts.adjusted, counts.changed), (0, 0));
+            }
+        }
+    }
+    let mut s = Selector {
+        pending_high: true,
+        ..Default::default()
+    };
+    let mut counts = Decisions::default();
+    s.history.learn(128, 0, 0);
+    s.enter(Method::Learn, 48, 4, &mut counts);
+    assert_eq!(s.route, Route::Wide);
+    assert!(!s.pending_high);
+    assert_eq!((counts.fast, counts.adjusted, counts.changed), (1, 1, 1));
+}
+
+#[test]
+fn pressure_uses_request_counts_only_on_the_first_high_window() {
+    use Route::*;
+    // Each group describes a number of requests and their conflicts per request.
+    let check = |limit: u32, groups: &[(usize, u32)], loss: bool, breadth: bool| {
+        let mut per_request = [0; budget::DIRECT];
+        let mut start = 0;
+        for &(n, conflicts) in groups {
+            per_request[start..start + n].fill(conflicts);
+            start += n;
+        }
+        let conflicts: usize = per_request.iter().map(|&n| n as usize).sum();
+        let reports = per_request.map(|n| Report {
+            attempts: (n + 1).min(limit),
+            conflicts: n,
+            result: if n == limit {
+                Err(Error::RetryLimit {
+                    last: ConflictReason::Read,
+                })
+            } else {
+                Ok(batch::Receipt { before: 0, x: 0 })
+            },
+        });
+        for (method, fast) in [(Method::Loss, loss), (Method::Breadth, breadth)] {
+            assert!(method.confirms());
+            let mut s = Selector::default();
+            let mut counts = Decisions::default();
+            s.enter_pressure(method, conflicts, &reports, &mut counts);
+            assert_eq!(s.route, if fast { Wide } else { Direct });
+            assert_eq!(s.pending_high, !fast && conflicts >= 64);
+            assert_eq!(counts.fast, usize::from(fast));
+
+            let mut pending = Selector {
+                pending_high: true,
+                ..Selector::default()
+            };
+            let mut counts = Decisions::default();
+            pending.enter_pressure(method, conflicts, &reports, &mut counts);
+            assert_eq!(
+                pending.route,
+                match conflicts {
+                    0..64 => Direct,
+                    64..96 => Nearby,
+                    _ => Wide,
+                }
+            );
+            assert!(!pending.pending_high);
+            assert_eq!(counts.fast, 0);
+        }
+    };
+    // Both counts qualify, but 63 conflicts do not trigger the extra scan.
+    check(4, &[(8, 4), (10, 3), (1, 1)], false, false);
+    check(4, &[(8, 4), (10, 3), (1, 2)], true, true);
+    // Identical totals of 64 can represent concentrated or widespread retries.
+    check(8, &[(7, 8), (2, 4)], false, false);
+    check(8, &[(8, 8)], true, false);
+    check(8, &[(1, 8), (14, 4)], false, false);
+    check(8, &[(16, 4)], false, true);
+    check(16, &[(4, 16)], false, false);
+    check(8, &[(8, 8), (8, 4)], true, true);
+}
+
+#[test]
+fn retry_limits_apply_to_every_route_and_partial_group() {
+    for attempts in [4, 8, 16] {
+        for &(method, _) in budget::METHODS.iter().chain(budget::PRESSURE) {
+            let mut selectors = [Selector::default(); 5];
+            for phase in 0..5 {
+                let s = Stage {
+                    attempts,
+                    workers: 5,
+                    load: "change",
+                    phase,
+                    round: 20,
+                    windows: 4,
+                };
+                let r = measure::<false>(s, method, &mut selectors);
+                assert!(r.attempts <= u64::from(attempts) * 5 * 4 * WINDOW as u64);
+                assert!(r.decisions.changed <= r.decisions.adjusted);
+                assert!(r.decisions.adjusted * budget::DIRECT <= r.direct);
+            }
+        }
     }
 }

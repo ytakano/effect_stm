@@ -11,13 +11,17 @@ struct Burst {
     probes: Probes,
 }
 
-fn burst(p: usize, stride: usize, search: Search, cap: usize) -> Burst {
+fn burst(p: usize, stride: usize, search: Search, cap: usize, tree: bool) -> Burst {
     assert!((1..=512).contains(&p) && (2..=8).contains(&cap));
     let mut initial: [u32; CELLS] = std::array::from_fn(|i| (i % 31 + 1) as u32);
     initial[0] = 0;
     let db = batch::Stm::<SsStm>::with_layout(batch::Layout::fixed(initial)).unwrap();
     let mut cx = batch::Context::<SsStm, 16, 16>::new();
-    let hub = Hub::new(p, 1, search.hint);
+    let hub = if tree {
+        Hub::with_tree(p, 1, search.hint)
+    } else {
+        Hub::new(p, 1, search.hint)
+    };
     let request = |id| Request {
         id,
         i: 0,
@@ -41,6 +45,7 @@ fn burst(p: usize, stride: usize, search: Search, cap: usize) -> Burst {
         }
         assert!(hub.reclaim(request(id)));
         let config = Config {
+            attempts: ATTEMPTS,
             search: Search {
                 cursor: id + 1,
                 ..search
@@ -62,7 +67,7 @@ fn burst(p: usize, stride: usize, search: Search, cap: usize) -> Burst {
         assert!(n <= cap);
         let replies = members[1..n].iter().map(|&me| {
             let (record, report) = hub.receive(me);
-            assert_eq!(record, Record::Joined(members[0]));
+            assert_eq!(record, Record::Joined(members[0], n));
             report
         });
         for (&me, report) in members[..n].iter().zip(std::iter::once(own).chain(replies)) {
@@ -105,7 +110,7 @@ pub(super) fn run() {
                         take: 3,
                         cursor: 0,
                     };
-                    let b = burst(p, stride, search, cap);
+                    let b = burst(p, stride, search, cap, false);
                     println!(
                         "{p},{stride},{hint},{depth},{cap},{},{},{},{},{}",
                         b.requests, b.commits, b.probes.words, b.probes.rmws, b.probes.levels
@@ -127,19 +132,46 @@ fn bursts_with_partial_words_and_sparse_offers() {
                 take: 2,
                 cursor: 0,
             };
-            let a = burst(p, stride, config, 8);
-            let b = burst(
-                p,
-                stride,
-                Search {
-                    hint: true,
-                    ..config
-                },
-                8,
-            );
+            let a = burst(p, stride, config, 8, false);
             assert_eq!(a.commits, a.requests.div_ceil(8));
-            assert_eq!(b.commits, a.commits);
-            assert!(b.probes.words <= a.probes.words);
+            for tree in [false, true] {
+                for hint in [false, true] {
+                    let b = burst(p, stride, Search { hint, ..config }, 8, tree);
+                    assert_eq!(b.commits, a.commits);
+                    assert!(b.probes.words <= a.probes.words);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn tree() {
+    println!("workers,stride,nodes,requests,commits,root_cas,group_cas");
+    for p in [1, 4, 5, 16, 18, 32, 64, 65, 128, 256, 257, 511, 512] {
+        for stride in [1, 73] {
+            let search = Search {
+                hint: false,
+                fanout: [4; 5],
+                depth: 5,
+                take: 3,
+                cursor: 0,
+            };
+            let b = burst(p, stride, search, 8, true);
+            let depth = [4, 16, 64, 256]
+                .into_iter()
+                .filter(|size| *size < p)
+                .count();
+            assert_eq!(b.commits, b.requests.div_ceil(8));
+            assert_eq!(b.probes.election_cas, b.commits);
+            assert_eq!(b.probes.group_cas, depth * b.commits);
+            println!(
+                "{p},{stride},{},{},{},{},{}",
+                dispatch::tree_nodes(p),
+                b.requests,
+                b.commits,
+                b.probes.election_cas,
+                b.probes.group_cas
+            );
         }
     }
 }

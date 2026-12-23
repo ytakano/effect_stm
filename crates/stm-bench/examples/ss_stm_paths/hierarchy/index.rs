@@ -33,6 +33,7 @@ pub struct Search {
 #[derive(Clone, Copy, Default)]
 pub struct Probes {
     pub election_cas: usize,
+    pub group_cas: usize,
     pub delays: usize,
     pub words: usize,
     pub rmws: usize,
