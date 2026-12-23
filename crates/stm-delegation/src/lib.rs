@@ -23,6 +23,14 @@ use std::{
 };
 use stm::{Error, Policy, Report};
 
+mod runtime;
+mod selector;
+pub use runtime::{
+    AdaptiveParticipation, Delegation, MultiKeyDelegation, Runtime, RuntimeBuilder, RuntimeWorker,
+    SingleKeyDelegation,
+};
+pub use selector::Selector;
+
 /// Maximum number of simultaneously registered delegates, including leaders.
 pub const MAX_DELEGATES: usize = u16::MAX as usize;
 /// Maximum batch capacity across all layouts, including the leader.

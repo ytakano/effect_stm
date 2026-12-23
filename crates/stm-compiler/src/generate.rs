@@ -182,6 +182,7 @@ pub(super) fn declaration(
     }
 }
 
+mod dispatch;
 mod layout;
 mod repeat;
 
@@ -243,8 +244,9 @@ fn emit(
         })
     });
     let images = layout::codecs(values, &runtime);
+    let dispatch = dispatch::store(transactions, &runtime);
     let transactions = transactions.iter().enumerate().map(|(index, Transaction { name, program })| {
-        let api = transaction(program, index, variants, &runtime);
+        let api = transaction(program, index, variants, &seal, &runtime);
         // Pool expansion can force only a subset of policies to retain a short loop.
         let retained = !program.repeats().bodies.is_empty()
             || variants.iter().any(|m| !m.transactions[index].program.repeats().bodies.is_empty());
@@ -279,6 +281,7 @@ fn emit(
                 }
                 #(#codecs)*
                 #images
+                #dispatch
             }
             #storage
 
@@ -465,6 +468,7 @@ fn transaction(
     program: &VerifiedProgram,
     index: usize,
     variants: &[Module],
+    seal: &Ident,
     runtime: &TokenStream,
 ) -> TokenStream {
     let pool = pool_argument(program);
@@ -561,6 +565,7 @@ fn transaction(
             #[allow(clippy::too_many_arguments, reason = "bind preserves the typed positional DSL signature")]
         }
     });
+    let dispatch = dispatch::call(program, index, &fields, seal, runtime);
     quote! {
         #constants
         pub struct Bounds<M>(#runtime::__core::marker::PhantomData<M>);
@@ -572,6 +577,7 @@ fn transaction(
             #marker
             #fields
         }
+        #dispatch
 
         #bind_lint
         pub fn bind<'s, B: Backend, const N: primitive::usize #param>(

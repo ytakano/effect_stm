@@ -1,0 +1,244 @@
+use crate::{Adapter, BatchLayout, ConfigError, Group, Role, Selector, Worker, WorkerError};
+use stm::{
+    Error, Policy, Report,
+    dispatch::{BoundCall, Prepared, Store},
+};
+
+/// Use the issuing worker's recent completions to enter and leave delegation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AdaptiveParticipation;
+
+/// Choose the candidate set to probe after an initial conflict.
+pub trait Delegation: Sync {
+    /// Whether to probe generated write destinations in addition to the primary.
+    const MULTI_KEY: bool;
+}
+
+/// Probe the primary and up to three generated write destinations.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MultiKeyDelegation;
+
+impl Delegation for MultiKeyDelegation {
+    const MULTI_KEY: bool = true;
+}
+
+/// Use only the conflict hint, or the first candidate if the hint is absent.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SingleKeyDelegation;
+
+impl Delegation for SingleKeyDelegation {
+    const MULTI_KEY: bool = false;
+}
+
+/// Shared coordination and policy for a borrowed, generated fixed store.
+/// Workers start in direct mode. A successful handoff depends on continued
+/// progress by the leader. The attempt limit cannot bound the wait for a reply.
+pub struct Runtime<S: Store, P = AdaptiveParticipation, D: Delegation = MultiKeyDelegation> {
+    group: Group<Generated<S, D>>,
+    participation: P,
+}
+
+/// Configure delegation for one store. The attempt limit is required.
+#[must_use]
+pub struct RuntimeBuilder<S, D = MultiKeyDelegation> {
+    store: S,
+    participation: AdaptiveParticipation,
+    delegation: D,
+    max_delegates: usize,
+    max_attempts: u32,
+    budget: u32,
+}
+
+impl<S: Store> Runtime<S> {
+    /// Start with adaptive participation, multi-key admission, at most 255
+    /// delegates and a budget of 256 instructions per attempt.
+    pub fn builder(store: S) -> RuntimeBuilder<S> {
+        RuntimeBuilder {
+            store,
+            participation: AdaptiveParticipation,
+            delegation: MultiKeyDelegation,
+            max_delegates: 255,
+            max_attempts: 0,
+            budget: Policy::max_attempts(1).unwrap().instruction_budget(),
+        }
+    }
+}
+
+impl<S: Store, D: Delegation> RuntimeBuilder<S, D> {
+    /// Choose the policy that initializes each issuer's participation history.
+    pub fn participation(mut self, policy: AdaptiveParticipation) -> Self {
+        self.participation = policy;
+        self
+    }
+
+    /// Choose the keys probed after an initial conflict.
+    pub fn delegation<T: Delegation>(self, delegation: T) -> RuntimeBuilder<S, T> {
+        RuntimeBuilder {
+            store: self.store,
+            participation: self.participation,
+            delegation,
+            max_delegates: self.max_delegates,
+            max_attempts: self.max_attempts,
+            budget: self.budget,
+        }
+    }
+
+    /// Maximum simultaneous registrations, including leaders, in 1..=65,535.
+    /// Additional workers execute directly for the lifetime of their handle.
+    pub fn max_delegates(mut self, capacity: usize) -> Self {
+        self.max_delegates = capacity;
+        self
+    }
+
+    /// Set a positive attempt limit including each request's first attempt.
+    pub fn max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = max_attempts;
+        self
+    }
+
+    /// Set the instruction budget for every attempt, including delegated ones.
+    pub fn instruction_budget(mut self, budget: u32) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Validate the configuration and reserve initial coordination storage.
+    pub fn build(self) -> Result<Runtime<S, AdaptiveParticipation, D>, ConfigError> {
+        let mut keys = self.store.key_count();
+        if self.max_delegates == 1 || self.max_attempts == 1 {
+            keys = keys.min(1);
+        }
+        let adapter = Generated {
+            store: self.store,
+            _delegation: self.delegation,
+        };
+        let group = Group::new(adapter, self.max_delegates, keys, self.max_attempts)?
+            .with_instruction_budget(self.budget);
+        Ok(Runtime {
+            group,
+            participation: self.participation,
+        })
+    }
+}
+
+struct Generated<S, D> {
+    store: S,
+    _delegation: D,
+}
+
+impl<S: Store, D: Delegation> Adapter for Generated<S, D> {
+    type Request = Prepared<S::Request>;
+    type Output = S::Reply;
+    type Context = S::Context;
+
+    fn key(&self, request: Self::Request) -> Option<usize> {
+        (request.write_bound > 0 && request.keys[0] != usize::MAX).then_some(request.keys[0])
+    }
+
+    fn alternate_keys(&self, request: Self::Request) -> Option<[usize; 3]> {
+        D::MULTI_KEY.then_some(request.keys)
+    }
+
+    fn conflict_key(&self, cx: &Self::Context, _: Self::Request) -> Option<usize> {
+        S::conflict_slot(cx)
+    }
+
+    fn run(
+        &self,
+        cx: &mut Self::Context,
+        request: Self::Request,
+        policy: Policy,
+    ) -> Report<Self::Output> {
+        self.store.run(cx, request.request, policy)
+    }
+}
+
+impl<S: Store, D: Delegation> Runtime<S, AdaptiveParticipation, D> {
+    /// Create an issuing handle with fresh STM scratch and participation history.
+    /// Call once per worker, outside the request loop.
+    ///
+    /// Generated contexts reserve the largest static read and write bounds
+    /// across the module's eligible transactions, even for a short call or
+    /// a small instruction budget. Check [`Self::worker_bytes`] before
+    /// registration. Large contexts can overflow a thread's stack during
+    /// construction, including for workers that will only execute directly.
+    pub fn worker(&self) -> Result<RuntimeWorker<'_, S, D>, WorkerError> {
+        let worker = self.group.worker()?;
+        Ok(RuntimeWorker {
+            context: self.group.adapter.store.context(),
+            selector: self.participation.selector(),
+            worker,
+        })
+    }
+
+    /// Inline size in bytes of one issuing handle, including its STM context.
+    /// This query does not construct a worker or allocate a mailbox.
+    ///
+    /// A single large transaction can make every worker several MiB in size.
+    /// Consider moving oversized transactions to a separate module or using
+    /// [`std::thread::Builder::stack_size`]. Allow additional stack space for
+    /// construction, moves, and temporary storage during calls. This size
+    /// excludes those costs and the coordinator's [`Self::allocated_bytes`].
+    pub fn worker_bytes(&self) -> usize {
+        size_of::<RuntimeWorker<'_, S, D>>()
+    }
+
+    /// The ID packing and batch capacity for this runtime.
+    pub fn batch_layout(&self) -> BatchLayout {
+        self.group.batch_layout()
+    }
+
+    /// Coordinator heap bytes, including all allocated mailbox blocks.
+    /// See [`Group::allocated_bytes`] for exclusions and locking.
+    pub fn allocated_bytes(&self) -> usize {
+        self.group.allocated_bytes()
+    }
+}
+
+/// Exclusive synchronous issuer with private scratch and participation history.
+pub struct RuntimeWorker<'a, S: Store, D: Delegation = MultiKeyDelegation> {
+    context: S::Context,
+    selector: Selector,
+    worker: Worker<'a, Generated<S, D>>,
+}
+
+impl<S: Store, D: Delegation> RuntimeWorker<'_, S, D> {
+    /// Registration ID, or `None` for a worker exceeding delegate capacity.
+    pub fn id(&self) -> Option<usize> {
+        self.worker.id()
+    }
+
+    /// Whether the next eligible request can participate in delegation.
+    pub fn delegation_enabled(&self) -> bool {
+        self.selector.enabled() && self.worker.can_delegate()
+    }
+
+    /// Return the committed value or the terminal error.
+    ///
+    /// # Panics
+    /// A poisoned group can panic as described by [`Worker::run`].
+    pub fn run<C: BoundCall<S>>(&mut self, call: C) -> Result<C::Output, Error> {
+        self.run_report(call)?.0.result
+    }
+
+    /// Return the typed report and role. A foreign call returns an outer
+    /// error. Neither that error nor a zero-attempt report changes history.
+    /// Each completed request, including a read or transaction failure,
+    /// advances history exactly once.
+    ///
+    /// # Panics
+    /// A poisoned group can panic as described by [`Worker::run`].
+    pub fn run_report<C: BoundCall<S>>(
+        &mut self,
+        call: C,
+    ) -> Result<(Report<C::Output>, Role), Error> {
+        let request = call.prepare(&self.worker.group.adapter.store)?;
+        let participate = self.delegation_enabled();
+        let (report, role) = self.worker.run(&mut self.context, request, participate);
+        self.selector.observe(&report, role);
+        Ok((report.map(C::decode), role))
+    }
+}
+
+#[cfg(test)]
+mod tests;
