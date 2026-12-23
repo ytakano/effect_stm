@@ -373,7 +373,26 @@ impl AttemptState {
     /// Record one failed start, aborted body or commit outcome after cleanup.
     /// Pass `Ok` only after commit. On `Continue`, reuse the bound input with
     /// fresh locals, logs and the returned state's full instruction budget.
-    pub fn finish<T>(mut self, outcome: Result<T, Fault>) -> ControlFlow<Report<T>, Self> {
+    #[inline]
+    pub fn finish<T>(self, outcome: Result<T, Fault>) -> ControlFlow<Report<T>, Self> {
+        self.finish_with(outcome, |_, _| {})
+    }
+
+    /// Like [`Self::finish`], with a backend delay only on an eligible retry.
+    #[inline]
+    pub fn finish_with_backoff<B: Backend, T>(
+        self,
+        outcome: Result<T, Fault>,
+    ) -> ControlFlow<Report<T>, Self> {
+        self.finish_with(outcome, B::retry_backoff)
+    }
+
+    #[inline]
+    fn finish_with<T>(
+        mut self,
+        outcome: Result<T, Fault>,
+        on_retry: impl FnOnce(ConflictReason, u32),
+    ) -> ControlFlow<Report<T>, Self> {
         // All prior attempts conflicted. Continue requires conflicts < limit,
         // so counting this attempt is safe even for a limit of u32::MAX.
         let attempts = self.conflicts + 1;
@@ -384,6 +403,7 @@ impl AttemptState {
                     self.conflicts = attempts;
                     if attempts < self.policy.max_attempts {
                         self.remaining = self.policy.instruction_budget;
+                        on_retry(last, attempts);
                         return ControlFlow::Continue(self);
                     }
                     Error::RetryLimit { last }

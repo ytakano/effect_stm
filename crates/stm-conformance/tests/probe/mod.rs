@@ -11,6 +11,7 @@ use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read};
 #[derive(Debug, PartialEq)]
 pub(super) enum Event {
     Begin,
+    Backoff(ConflictReason, u32),
     Read(usize, u32),
     Write(usize, u32),
     WriteConflict(usize, u32),
@@ -103,6 +104,10 @@ impl<const FAILED_COMMITS: u32, const ALLOW_BEGIN: bool, const EARLY_CONFLICTS: 
             validations: Some(mem::take(&mut scratch.validations)),
             scanned_entries: None,
         })
+    }
+
+    fn retry_backoff(reason: ConflictReason, conflicts: u32) {
+        record(Event::Backoff(reason, conflicts));
     }
 
     fn begin<'a, const N: usize, const R: usize, const W: usize>(

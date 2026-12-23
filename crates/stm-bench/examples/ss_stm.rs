@@ -6,9 +6,10 @@ use std::{
     thread,
     time::Instant,
 };
-use stm::{Backend, Error, Policy, Report};
+use stm::{Backend, ConflictReason, Error, Policy, Report};
 use stm_backends::{
-    Dcotl, Dctl, SsStm, SsStmBackoff, SsStmEarly, SsStmEarlyBackoff, SsStmGrowing, Tl2,
+    Dcotl, Dctl, SsStm, SsStmBackoff, SsStmBothBackoff, SsStmEarly, SsStmEarlyBackoff,
+    SsStmGrowing, SsStmReadBackoff, SsStmWriteBackoff, Tl2,
 };
 use stm_workloads::explicit::batch;
 
@@ -21,6 +22,7 @@ struct Case {
     workers: usize,
     writes: usize,
     shared: bool,
+    reasons: bool,
 }
 
 impl Case {
@@ -43,6 +45,40 @@ struct Finish<'a>(&'a Barrier);
 impl Drop for Finish<'_> {
     fn drop(&mut self) {
         self.0.wait();
+    }
+}
+
+#[derive(Default)]
+struct Limits {
+    reads: usize,
+    locks: usize,
+    validations: usize,
+    worst_worker: usize,
+    longest_streak: usize,
+}
+
+impl Limits {
+    // Count the last conflict of failed requests only. A streak must
+    // never cross a worker boundary.
+    fn observe_worker(&mut self, reports: &[Report<u32>]) {
+        let mut total = 0;
+        let mut streak = 0;
+        for report in reports {
+            let Err(Error::RetryLimit { last }) = report.result else {
+                streak = 0;
+                continue;
+            };
+            total += 1;
+            streak += 1;
+            self.longest_streak = self.longest_streak.max(streak);
+            match last {
+                ConflictReason::Read => self.reads += 1,
+                ConflictReason::WriteLock => self.locks += 1,
+                ConflictReason::Validation => self.validations += 1,
+                _ => panic!("unexpected SS-STM conflict: {last:?}"),
+            }
+        }
+        self.worst_worker = self.worst_worker.max(total);
     }
 }
 
@@ -111,7 +147,11 @@ fn run<B: Backend>(case: Case, round: usize, q: usize) {
     let mut expected = [0u32; N];
     let mut attempts = 0u64;
     let mut exhausted = 0;
+    let mut limits = Limits::default();
     for (worker, (_, salts, reports)) in results.into_iter().enumerate() {
+        if case.reasons {
+            limits.observe_worker(&reports);
+        }
         for (salt, report) in salts.into_iter().zip(reports) {
             attempts += u64::from(report.attempts);
             assert!((1..=ATTEMPTS).contains(&report.attempts));
@@ -142,8 +182,21 @@ fn run<B: Backend>(case: Case, round: usize, q: usize) {
     if q == REQUESTS {
         let total = case.workers * q;
         let successes = total - exhausted;
+        let diagnostics = if case.reasons {
+            assert_eq!(exhausted, limits.reads + limits.locks + limits.validations);
+            format!(
+                ",{},{},{},{},{}",
+                limits.reads,
+                limits.locks,
+                limits.validations,
+                limits.worst_worker,
+                limits.longest_streak
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "{round},{},{},{},{},{ATTEMPTS},{total},{successes},{attempts},{exhausted},{},{:.2},{:.8}",
+            "{round},{},{},{},{},{ATTEMPTS},{total},{successes},{attempts},{exhausted},{},{:.2},{:.8}{diagnostics}",
             B::ID,
             case.workers,
             case.writes,
@@ -155,18 +208,55 @@ fn run<B: Backend>(case: Case, round: usize, q: usize) {
     }
 }
 
+#[test]
+fn limits_count_only_final_failures_and_reset_streaks() {
+    let failed = |last| Report {
+        result: Err(Error::RetryLimit { last }),
+        attempts: ATTEMPTS,
+        conflicts: ATTEMPTS,
+    };
+    let mut limits = Limits::default();
+    limits.observe_worker(&[
+        failed(ConflictReason::Read),
+        Report {
+            result: Ok(1),
+            attempts: 2,
+            conflicts: 1,
+        },
+        failed(ConflictReason::WriteLock),
+        failed(ConflictReason::Read),
+    ]);
+    limits.observe_worker(&[failed(ConflictReason::Validation)]);
+    assert_eq!((limits.reads, limits.locks, limits.validations), (2, 1, 1));
+    assert_eq!((limits.worst_worker, limits.longest_streak), (3, 2));
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
-    let retry = match (args.next().as_deref(), args.next()) {
-        (None, None) => false,
-        (Some("--retry"), None) => true,
-        _ => panic!("usage: ss_stm [--retry]"),
+    let (retry, reasons) = match (args.next().as_deref(), args.next()) {
+        (None, None) => (false, false),
+        (Some("--retry"), None) => (true, false),
+        (Some("--reason"), None) => (true, true),
+        _ => panic!("usage: ss_stm [--retry|--reason]"),
+    };
+    let diagnostics = if reasons {
+        ",read_limits,lock_limits,validation_limits,worst_worker_limits,longest_streak"
+    } else {
+        ""
     };
     println!(
-        "round,backend,workers,writes,shared,max_attempts,requests,successes,attempts,exhausted,elapsed_ns,successes_per_s,exhausted_rate"
+        "round,backend,workers,writes,shared,max_attempts,requests,successes,attempts,exhausted,elapsed_ns,successes_per_s,exhausted_rate{diagnostics}"
     );
     type Engine = fn(Case, usize, usize);
-    let engines: &[Engine] = if retry {
+    let engines: &[Engine] = if reasons {
+        &[
+            run::<SsStm>,
+            run::<SsStmGrowing>,
+            run::<SsStmBothBackoff>,
+            run::<SsStmReadBackoff>,
+            run::<SsStmWriteBackoff>,
+        ]
+    } else if retry {
         &[
             run::<SsStm>,
             run::<SsStmEarly>,
@@ -209,6 +299,7 @@ fn main() {
                 workers,
                 writes,
                 shared,
+                reasons,
             };
             for &position in order {
                 let engine = engines[(round + position) % engines.len()];

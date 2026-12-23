@@ -311,6 +311,55 @@ fn stale_overlap_restores_the_locked_prefix_and_blind_writes_use_current_version
 }
 
 #[test]
+fn single_write_uses_the_observed_version_or_the_latest_for_a_blind_write() {
+    let store = SsStm::init([60, 40]);
+    let mut scratch = SsStm::scratch::<1, 4>();
+    let mut stale = SsStm::begin(&store, &mut scratch).unwrap();
+    assert_eq!(stale.read(1), Ok(40));
+    stale.write(1, 50).unwrap();
+    replace_pair(&store);
+    assert_eq!(stale.commit(), Err(Fault::Conflict(WriteLock)));
+    assert_eq!(versions(&store), [2, 2]);
+    let mut check = SsStm::begin(&store, &mut scratch).unwrap();
+    assert_eq!(check.read(1), Ok(70));
+    check.commit().unwrap();
+    let mut blind = SsStm::begin(&store, &mut scratch).unwrap();
+    blind.write(1, 55).unwrap();
+    blind.write(1, 60).unwrap();
+    assert_eq!(blind.read(1), Ok(60));
+    replace_pair(&store);
+    blind.commit().unwrap();
+    assert_eq!(versions(&store), [4, 6]);
+    assert_eq!(SsStm::into_values(store), [30, 60]);
+}
+
+#[test]
+fn single_write_exhaustion_releases_the_lock_and_preserves_the_last_commit() {
+    let store = SsStm::init([1, 2]);
+    store.cells[0].version.store(u32::MAX - 3, SeqCst);
+    let mut scratch = SsStm::scratch::<1, 2>();
+    let mut last = SsStm::begin(&store, &mut scratch).unwrap();
+    assert_eq!(last.read(0), Ok(1));
+    last.write(0, 3).unwrap();
+    last.commit().unwrap();
+    for blind in [true, false] {
+        let mut tx = SsStm::begin(&store, &mut scratch).unwrap();
+        if !blind {
+            assert_eq!(tx.read(0), Ok(3));
+        }
+        tx.write(0, 4).unwrap();
+        assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
+        assert_eq!(versions(&store), [u32::MAX - 1, 0]);
+    }
+    let mut reuse = SsStm::begin(&store, &mut scratch).unwrap();
+    assert_eq!(reuse.read(0), Ok(3));
+    reuse.write(1, 5).unwrap();
+    reuse.commit().unwrap();
+    assert_eq!(versions(&store), [u32::MAX - 1, 2]);
+    assert_eq!(SsStm::into_values(store), [3, 5]);
+}
+
+#[test]
 fn write_skew_fails_validation_and_releases_the_other_lock() {
     let store = SsStm::init([1, 1]);
     let [mut left, mut right] = [(); 2].map(|_| SsStm::scratch::<2, 1>());
@@ -401,6 +450,41 @@ fn retry_modes_lock_once_and_keep_the_same_snapshot_rules() {
     run::<Retry<true, false>>(true);
     run::<Retry<true, true>>(true);
     run::<Growing>(false);
+    run::<ByReason<true, false>>(false);
+    run::<ByReason<false, true>>(false);
+    run::<ByReason<true, true>>(false);
+}
+
+#[test]
+fn retry_spins_use_the_last_reason_and_total_conflicts_with_a_fixed_cap() {
+    use ConflictReason::{Begin, ClockReservation};
+    let counts = [0, 1, 2, 3, 4, 5, 6, 7, u32::MAX];
+    let waits = [0, 2, 4, 8, 16, 32, 32, 32, 32];
+    let none = [0; 9];
+    for (reason, read, write, both) in [
+        (Begin, none, none, none),
+        (ReadConflict, waits, none, waits),
+        (WriteLock, none, waits, waits),
+        (ClockReservation, none, none, none),
+        (Validation, none, waits, waits),
+    ] {
+        assert_eq!(
+            counts.map(|n| ByReason::<true, false>::retry_spins(reason, n)),
+            read
+        );
+        assert_eq!(
+            counts.map(|n| ByReason::<false, true>::retry_spins(reason, n)),
+            write
+        );
+        assert_eq!(
+            counts.map(|n| ByReason::<true, true>::retry_spins(reason, n)),
+            both
+        );
+        assert_eq!(counts.map(|n| <()>::retry_spins(reason, n)), none);
+    }
+    assert_eq!(SsStmReadBackoff::ID, "ss-stm-read-backoff");
+    assert_eq!(SsStmWriteBackoff::ID, "ss-stm-write-backoff");
+    assert_eq!(SsStmBothBackoff::ID, "ss-stm-both-backoff");
 }
 
 #[test]

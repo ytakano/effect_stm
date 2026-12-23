@@ -135,6 +135,13 @@ pub trait Backend: Sized + Send + Sync + 'static {
         None
     }
 
+    /// Optional bounded delay after cleanup and before the next `begin`.
+    /// Generated callers use the same transaction eligibility as
+    /// [`Attempt::prepare_retry`], independently of [`Self::PREPARE_RETRY`].
+    /// They pass the latest reason and total conflicts in this request.
+    /// Keep the delay bounded even for arbitrary counts.
+    fn retry_backoff(_reason: ConflictReason, _conflicts: u32) {}
+
     /// Starts one attempt with empty logs. Even a failed start counts as an
     /// attempt. On failure, release all acquired resources before returning,
     /// leaving shared values unchanged and scratch immediately reusable.

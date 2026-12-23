@@ -28,24 +28,57 @@ pub type SsStmEarlyBackoff = Bounded<Native, Retry<true, true>>;
 /// On retries eligible for [`SsStmEarly`], start with two spin hints after
 /// the third conflict and double up to 32. Lock at commit as in [`SsStm`].
 pub type SsStmGrowing = Bounded<Native, Growing>;
+/// On retries eligible for [`SsStmEarly`] after a read conflict, issue
+/// 2, 4, 8, 16 or 32 spin hints by total conflict count. Lock at commit.
+pub type SsStmReadBackoff = Bounded<Native, ByReason<true, false>>;
+/// Like [`SsStmReadBackoff`] after a write lock or validation conflict.
+pub type SsStmWriteBackoff = Bounded<Native, ByReason<false, true>>;
+/// Use the same delay after read, write lock and validation conflicts.
+pub type SsStmBothBackoff = Bounded<Native, ByReason<true, true>>;
 
 pub struct Bounded<H, P = ()>(PhantomData<(H, P)>);
 
 // The baseline needs neither a retry flag nor an ownership check.
 pub trait Policy: Default + Send + Sync + 'static {
     const ID: &'static str;
-    const EARLY: bool;
-    const BACKOFF: bool;
-    fn request_lock(&mut self, conflicts: u32) -> bool;
+    const EARLY: bool = false;
+    const PREPARE_RETRY: bool = false;
+
+    fn retry_spins(_reason: ConflictReason, _conflicts: u32) -> u32 {
+        0
+    }
+
+    fn request_lock(&mut self, _: u32) -> bool {
+        false
+    }
 }
 
 impl Policy for () {
     const ID: &'static str = "ss-stm";
-    const EARLY: bool = false;
-    const BACKOFF: bool = false;
+}
 
-    fn request_lock(&mut self, _: u32) -> bool {
-        false
+#[derive(Default)]
+pub struct ByReason<const READ: bool, const WRITE: bool>;
+
+impl<const READ: bool, const WRITE: bool> Policy for ByReason<READ, WRITE> {
+    const ID: &'static str = match (READ, WRITE) {
+        (true, false) => "ss-stm-read-backoff",
+        (false, true) => "ss-stm-write-backoff",
+        (true, true) => "ss-stm-both-backoff",
+        (false, false) => "ss-stm",
+    };
+
+    fn retry_spins(reason: ConflictReason, conflicts: u32) -> u32 {
+        let wait = match reason {
+            ConflictReason::Read => READ,
+            ConflictReason::WriteLock | ConflictReason::Validation => WRITE,
+            ConflictReason::Begin | ConflictReason::ClockReservation => false,
+        };
+        if wait && conflicts != 0 {
+            1 << conflicts.min(5)
+        } else {
+            0
+        }
     }
 }
 
@@ -62,7 +95,7 @@ impl<const EARLY: bool, const BACKOFF: bool> Policy for Retry<EARLY, BACKOFF> {
         (false, false) => "ss-stm",
     };
     const EARLY: bool = EARLY;
-    const BACKOFF: bool = BACKOFF;
+    const PREPARE_RETRY: bool = EARLY || BACKOFF;
 
     fn request_lock(&mut self, _: u32) -> bool {
         if self.used {
@@ -95,8 +128,7 @@ impl Growing {
 
 impl Policy for Growing {
     const ID: &'static str = "ss-stm-growing";
-    const EARLY: bool = false;
-    const BACKOFF: bool = true;
+    const PREPARE_RETRY: bool = true;
 
     fn request_lock(&mut self, conflicts: u32) -> bool {
         if !self.used {
@@ -151,7 +183,7 @@ pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer, P
 impl<H: Observer, P: Policy> Backend for Bounded<H, P> {
     const ID: &'static str = P::ID;
     const PREFETCH_READS: bool = true;
-    const PREPARE_RETRY: bool = P::EARLY || P::BACKOFF;
+    const PREPARE_RETRY: bool = P::PREPARE_RETRY;
     type Store<const N: usize> = Store<N>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W>;
     type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, P>;
@@ -174,6 +206,13 @@ impl<H: Observer, P: Policy> Backend for Bounded<H, P> {
         Scratch {
             reads: [Observation::default(); R],
             writes: [Entry::default(); W],
+        }
+    }
+
+    #[inline]
+    fn retry_backoff(reason: ConflictReason, conflicts: u32) {
+        for _ in 0..P::retry_spins(reason, conflicts) {
+            core::hint::spin_loop();
         }
     }
 

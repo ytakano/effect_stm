@@ -33,6 +33,13 @@ stm_module! {
             read(y)
         }
 
+        pub transaction update_twice(x: Var<u32>) -> u32 {
+            let old = read(x);
+            write(x, old + 1);
+            write(x, old + 2);
+            read(x)
+        }
+
         pub transaction pair(x: Var<u32>, y: Var<u32>) -> u32 {
             write(x, 41);
             write(y, 42);
@@ -62,11 +69,117 @@ fn once(result: Result<u32, Error>) -> Report<u32> {
 #[cfg(feature = "ss-stm")]
 #[test]
 fn ss_stm_fixed_store_contract() -> Result<(), Error> {
-    use stm_backends::SsStm;
-    aliases::<SsStm>()?;
-    zero_capacity::<SsStm>()?;
-    full_logs::<SsStm>()?;
-    nonconflicts::<SsStm>()
+    fn check<B: Backend>() -> Result<(), Error> {
+        aliases::<B>()?;
+        zero_capacity::<B>()?;
+        full_logs::<B>()?;
+        nonconflicts::<B>()
+    }
+    check::<stm_backends::SsStm>()?;
+    check::<stm_backends::SsStmReadBackoff>()?;
+    check::<stm_backends::SsStmWriteBackoff>()?;
+    check::<stm_backends::SsStmBothBackoff>()
+}
+
+#[test]
+fn generated_backoff_runs_only_between_eligible_attempts() -> Result<(), Error> {
+    use stm::ConflictReason;
+    type B = Probe<2, true, true>;
+    let db = Stm::<B>::with_layout(Layout::fixed::<u32, 2>([10, u32::MAX])).unwrap();
+    let mut cx = Context::<B, 1, 1>::new();
+    let policy = Policy::max_attempts(3)?.with_instruction_budget(update::K);
+    let call = |i| update::bind(&db, db.values().at(i)?, db.values().at(i)?);
+    TRACE.set(Some(Vec::new()));
+    let report = call(0)?.run(&mut cx, policy);
+    assert_eq!((report.attempts, report.conflicts), (3, 3));
+    assert_eq!(
+        report.result,
+        Err(Error::RetryLimit {
+            last: ConflictReason::Validation
+        })
+    );
+    assert_eq!(call(0)?.run(&mut cx, policy), once(Ok(11)));
+    assert_eq!(call(1)?.run(&mut cx, policy), once(Err(Error::Arithmetic)));
+    assert_eq!(
+        TRACE.take().unwrap(),
+        [
+            Begin,
+            Backoff(ConflictReason::Begin, 1),
+            Begin,
+            Read(0, 10),
+            Write(0, 11),
+            Read(0, 11),
+            Commit,
+            Backoff(ConflictReason::Validation, 2),
+            Begin,
+            Read(0, 10),
+            Write(0, 11),
+            Read(0, 11),
+            Commit,
+            Begin,
+            Read(0, 10),
+            Write(0, 11),
+            Read(0, 11),
+            Commit,
+            Begin,
+            Read(1, u32::MAX),
+            Abort,
+        ]
+    );
+    // A metered attempt retries after a failed start without a delay.
+    TRACE.set(Some(Vec::new()));
+    let report = call(0)?.run(
+        &mut Context::<B, 1, 1>::new(),
+        policy.with_instruction_budget(0),
+    );
+    assert_eq!(
+        (report.attempts, report.conflicts, report.result),
+        (2, 1, Err(Error::Budget))
+    );
+    assert_eq!(TRACE.take().unwrap(), [Begin, Begin, Abort]);
+    assert_eq!(db.into_values(), [11, u32::MAX]);
+    Ok(())
+}
+
+#[test]
+fn generated_backoff_follows_abort_on_a_body_conflict() -> Result<(), Error> {
+    use ops::update_twice;
+    use stm::ConflictReason;
+    type B = Probe<0, true, true>;
+    assert_eq!(update_twice::WRITE_BOUND, 1);
+    let db = Stm::<B>::with_layout(Layout::fixed::<u32, 1>([10])).unwrap();
+    let mut cx = Context::<B, 1, 1>::new();
+    let policy = Policy::max_attempts(3)?;
+    let x = db.values().at(0)?;
+    TRACE.set(Some(Vec::new()));
+    let report = update_twice::bind(&db, x)?.run(&mut cx, policy);
+    assert_eq!(
+        (report.attempts, report.conflicts, report.result),
+        (3, 2, Ok(12))
+    );
+    assert_eq!(
+        TRACE.take().unwrap(),
+        [
+            Begin,
+            Backoff(ConflictReason::Begin, 1),
+            Begin,
+            Read(0, 10),
+            Write(0, 11),
+            WriteConflict(0, 12),
+            Abort,
+            Backoff(ConflictReason::WriteLock, 2),
+            Begin,
+            Read(0, 10),
+            Write(0, 11),
+            Write(0, 12),
+            Read(0, 12),
+            Commit,
+        ]
+    );
+    let reuse = update_twice::bind(&db, db.values().at(0)?)?.run(&mut cx, policy);
+    assert_eq!(reuse, once(Ok(14)));
+    assert_eq!(db.into_values(), [14]);
+    Ok(())
 }
 
 fn aliases<B: Backend>() -> Result<(), Error> {

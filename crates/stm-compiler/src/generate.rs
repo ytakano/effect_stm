@@ -512,7 +512,7 @@ fn policy_marker(policy: PoolPolicy, runtime: &TokenStream) -> TokenStream {
 // Limit the temporary slot array to 128 bytes on 64-bit targets. Stop at
 // the first indirect read, control transfer or write. Checked arithmetic
 // may still terminate the prefix early, so these are only hints.
-fn read_hints(program: &VerifiedProgram) -> TokenStream {
+fn attempt_hooks(program: &VerifiedProgram) -> (TokenStream, TokenStream) {
     let mut slots = Vec::new();
     for op in program.instructions() {
         match *op {
@@ -528,6 +528,7 @@ fn read_hints(program: &VerifiedProgram) -> TokenStream {
         }
     }
     let mut hints = TokenStream::new();
+    let mut finish = quote!(state.finish(outcome));
     // Only short transactions with a single, statically named destination
     // in the direct read prefix are eligible. The write can be conditional.
     if program.longest_path() <= 256
@@ -542,6 +543,9 @@ fn read_hints(program: &VerifiedProgram) -> TokenStream {
                 Attempt::prepare_retry(_tx, self.#dest, state.prior_conflicts())?;
             }
         });
+        finish = quote! {
+            if METERED { #finish } else { state.finish_with_backoff::<B, _>(outcome) }
+        };
     }
     if slots.len() >= 2 {
         let slots = slots.into_iter().map(argument);
@@ -551,7 +555,7 @@ fn read_hints(program: &VerifiedProgram) -> TokenStream {
             }
         });
     }
-    hints
+    (hints, finish)
 }
 
 fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream {
@@ -573,7 +577,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
     let constants = bounds(program);
     let result = rust_type(program, program.result_type());
     let body = body(program);
-    let hints = read_hints(program);
+    let (hints, finish) = attempt_hooks(program);
     quote! {
         #bound_type { #constants }
         impl<B: Backend, const N: primitive::usize> Call<'_, B, { N } #specialization> {
@@ -602,7 +606,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
                             }
                         },
                     };
-                    match state.finish(outcome) {
+                    match #finish {
                         ControlFlow::Break(report) => return report,
                         ControlFlow::Continue(next) => state = next,
                     }
