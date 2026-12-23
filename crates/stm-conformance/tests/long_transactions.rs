@@ -171,11 +171,14 @@ fn batch_private_writes_are_discarded_before_reuse() {
 #[cfg(feature = "ss-stm")]
 #[test]
 fn ss_stm_batch_and_dynamic_reads() {
-    use stm_backends::SsStm;
-    batch_cases::<SsStm>();
-    batch_model::<SsStm>();
-    batch_rollback::<SsStm>();
-    rollback::<SsStm>();
+    fn check<B: Backend>() {
+        batch_cases::<B>();
+        batch_model::<B>();
+        batch_rollback::<B>();
+        rollback::<B>();
+    }
+    check::<stm_backends::SsStm>();
+    check::<stm_backends::SsStmLate>();
 }
 
 #[cfg(feature = "ss-stm")]

@@ -44,3 +44,7 @@ stm-spi.workspace = true
 [[example]]
 name = "ss_stm"
 required-features = ["ss-stm"]
+
+[[example]]
+name = "ss_stm_paths"
+required-features = ["ss-stm"]

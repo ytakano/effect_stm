@@ -76,6 +76,7 @@ fn ss_stm_fixed_store_contract() -> Result<(), Error> {
         nonconflicts::<B>()
     }
     check::<stm_backends::SsStm>()?;
+    check::<stm_backends::SsStmLate>()?;
     check::<stm_backends::SsStmReadBackoff>()?;
     check::<stm_backends::SsStmWriteBackoff>()?;
     check::<stm_backends::SsStmBothBackoff>()?;

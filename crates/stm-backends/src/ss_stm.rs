@@ -15,6 +15,9 @@ const BLIND: u32 = u32::MAX;
 /// Experimental fixed-size STM with per-cell versioned locks and an optional
 /// pass over known read addresses. No clock or reader registration is shared.
 pub type SsStm = Bounded<Native>;
+/// Omit the last version hint so the final direct read can see a newer
+/// value after revalidating the earlier reads. The caller chooses read order.
+pub type SsStmLate = Bounded<Native, Late>;
 /// Reserve the hinted single write target at the start of a retry.
 /// Generated retry hints require a fixed store, a budget covering the full
 /// path (at most 256 instructions), and one static write destination among
@@ -95,6 +98,7 @@ pub struct Bounded<H, P = ()>(PhantomData<(H, P)>);
 // The baseline needs neither a retry flag nor an ownership check.
 pub trait Policy: Default + Send + Sync + 'static {
     const ID: &'static str;
+    const DEFER_LAST: bool = false;
     const EARLY: bool = false;
     const PREPARE_RETRY: bool = false;
 
@@ -109,6 +113,14 @@ pub trait Policy: Default + Send + Sync + 'static {
 
 impl Policy for () {
     const ID: &'static str = "ss-stm";
+}
+
+#[derive(Default)]
+pub struct Late;
+
+impl Policy for Late {
+    const ID: &'static str = "ss-stm-late";
+    const DEFER_LAST: bool = true;
 }
 
 #[derive(Default)]
@@ -618,7 +630,10 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> Att
         }
         self.next = 0;
         self.end = 0;
-        for &slot in slots.iter().take(R) {
+        // Leave the last hinted read to extend_snapshot. A short log can
+        // already truncate the prefix, in which case keep all usable hints.
+        let count = slots.len().saturating_sub(usize::from(P::DEFER_LAST));
+        for &slot in slots.iter().take(R.min(count)) {
             if let Some(cell) = self.store.cells.get(slot) {
                 self.scratch.reads[self.end] = Observation {
                     slot,

@@ -169,8 +169,8 @@ pub use norec::{Norec, NorecWithCounters};
 #[cfg(feature = "ss-stm")]
 pub use ss_stm::{
     SsStm, SsStmAdaptive, SsStmBackoff, SsStmBothBackoff, SsStmDouble, SsStmDoublePrime,
-    SsStmEarly, SsStmEarlyBackoff, SsStmGrowing, SsStmHistory, SsStmPrime, SsStmPrimeTable,
-    SsStmReadBackoff, SsStmWriteBackoff,
+    SsStmEarly, SsStmEarlyBackoff, SsStmGrowing, SsStmHistory, SsStmLate, SsStmPrime,
+    SsStmPrimeTable, SsStmReadBackoff, SsStmWriteBackoff,
 };
 #[cfg(feature = "tl2-bounded")]
 pub use tl2::{Tl2, Tl2WithCounters};
@@ -238,6 +238,8 @@ pub mod model {
     pub type Norec<H> = super::norec::Bounded<H, ()>;
     #[cfg(feature = "ss-stm")]
     pub type SsStm<H> = super::ss_stm::Bounded<H>;
+    #[cfg(feature = "ss-stm")]
+    pub type SsStmLate<H> = super::ss_stm::Bounded<H, super::ss_stm::Late>;
     #[cfg(feature = "ss-stm")]
     pub type SsStmEarly<H> = super::ss_stm::Bounded<H, super::ss_stm::Retry<true, false>>;
     #[cfg(feature = "tl2-bounded")]

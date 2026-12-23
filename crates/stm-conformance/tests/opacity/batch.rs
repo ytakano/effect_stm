@@ -347,6 +347,8 @@ fn batch_commits_rejections_and_aborted_observations() {
     schedules::<Multiverse<Recorder>>();
     #[cfg(feature = "ss-stm")]
     schedules::<SsStm<Recorder>>();
+    #[cfg(feature = "ss-stm")]
+    schedules::<SsStmLate<Recorder>>();
     #[cfg(feature = "version64")]
     {
         schedules::<Tl2Wide<Recorder>>();

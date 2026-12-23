@@ -60,6 +60,63 @@ fn ordered_prefetch_reads_versions_only_and_locks_from_observed_versions() {
 }
 
 #[test]
+fn deferred_read_admits_a_new_target_only_if_the_prefix_still_matches() {
+    for change_prefix in [false, true] {
+        let store = SsStmLate::init([60, 40]);
+        let mut scratch = SsStmLate::scratch::<2, 1>();
+        let mut tx = SsStmLate::begin(&store, &mut scratch).unwrap();
+        tx.prefetch_reads(&[0, 1]);
+        assert_eq!(tx.read(0), Ok(60));
+        let mut other = SsStmLate::scratch::<0, 2>();
+        let mut writer = SsStmLate::begin(&store, &mut other).unwrap();
+        if change_prefix {
+            writer.write(0, 30).unwrap();
+        }
+        writer.write(1, 70).unwrap();
+        writer.commit().unwrap();
+
+        if change_prefix {
+            assert_eq!(tx.read(1), Err(Fault::Conflict(ReadConflict)));
+            tx.abort();
+            assert_eq!(versions(&store), [2, 2]);
+            let mut retry = SsStmLate::begin(&store, &mut scratch).unwrap();
+            retry.prefetch_reads(&[0, 1]);
+            assert_eq!(retry.read(0), Ok(30));
+            assert_eq!(retry.read(1), Ok(70));
+            retry.commit().unwrap();
+            assert_eq!(SsStmLate::into_values(store), [30, 70]);
+        } else {
+            assert_eq!(tx.read(1), Ok(70));
+            tx.write(1, 71).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(SsStmLate::into_values(store), [60, 71]);
+        }
+    }
+}
+
+#[test]
+fn deferred_alias_cannot_replace_the_original_observation_in_a_full_log() {
+    let store = SsStmLate::init([40]);
+    let mut scratch = SsStmLate::scratch::<1, 1>();
+    let mut tx = SsStmLate::begin(&store, &mut scratch).unwrap();
+    tx.prefetch_reads(&[0, 0]);
+    assert_eq!(tx.read(0), Ok(40));
+    let mut other = SsStmLate::scratch::<0, 1>();
+    let mut writer = SsStmLate::begin(&store, &mut other).unwrap();
+    writer.write(0, 41).unwrap();
+    writer.commit().unwrap();
+    assert_eq!(tx.read(0), Err(Fault::Conflict(ReadConflict)));
+    tx.abort();
+    let mut retry = SsStmLate::begin(&store, &mut scratch).unwrap();
+    retry.prefetch_reads(&[0, 0]);
+    assert_eq!(retry.read(0), Ok(41));
+    assert_eq!(retry.read(0), Ok(41));
+    retry.write(0, 42).unwrap();
+    retry.commit().unwrap();
+    assert_eq!(SsStmLate::into_values(store), [42]);
+}
+
+#[test]
 fn mixed_observations_fail_before_return_even_with_late_or_reordered_hints() {
     for hints in [&[0, 1][..], &[0], &[], &[1, 0]] {
         let store = SsStm::init([60, 40]);
