@@ -1,5 +1,8 @@
 # 並行実行の検査と再生
 
+[`retry()` の検証記録](../../docs/retry_validation.md)では、条件未成立による中止、起床と取消し、
+保守との競合、実装の履歴探索、待機コストの測定を個別に再現できる。
+
 [共有状態 DSL](../../docs/shared.md) の `common`、`transfer`、`sequential` は同じ入力でハンドル版とも照合する。
 `shared` は値・別名と失敗時の再利用、`shared_model` は独立モデル、`shared_storage` は回収と拡張を検査する。
 `opacity` の `shared::` は各語の直後に相手を実行し、`model` 有効時には固定部と区画が混在する例も検査する。

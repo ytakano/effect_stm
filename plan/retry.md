@@ -1,7 +1,8 @@
 # 条件待ちを伴う `retry()` と Rust の非同期実行
 
-**[Issue #35](https://github.com/ytakano/effect_stm/issues/35) の設計案。RT1〜RT8 は未実装。**
-[実装計画](rust_stm_implementation_plan.md)の第4節の試行・公開規則と第10節の条件待ちを具体化する。
+**[Issue #35](https://github.com/ytakano/effect_stm/issues/35) の実装仕様。**
+RT1〜RT8 の[利用例](../docs/retry.md)と[検証結果・測定条件](../docs/retry_validation.md)を参照。
+[実装計画](rust_stm_implementation_plan.md)の第4節の試行・公開規則と第9節の条件待ちを具体化する。
 全7方式で、条件が成立しなければ試行を中止して資源を解放し、更新通知を受けたら同じ入力で先頭から実行する。
 待機の単位はストアとし、初版では更新のたびに登録者全員を起こす。
 同期処理、イベントループ、Rust の `Future` でこの手順を共有する。
@@ -32,7 +33,7 @@ stm_module! {
 }
 ```
 
-待機対応はストアの構築時に選ぶ。以下は提案する呼出し方の概略であり、名前と型引数は仮である。
+待機対応はストアの構築時に選ぶ。以下は非同期で呼び出す場合の概略である。
 `cx` はタスク専用の STM 作業領域、`policy` は既存の競合・命令予算、`wait` は再投入の上限を持つ。
 
 ```text
@@ -41,11 +42,11 @@ call = jobs::dequeue::bind(&db)?
 report = call.run_async(&mut cx, policy, wait).await
 ```
 
-| 呼出し案 | 条件未成立時の動作 |
+| 呼出し | 条件未成立時の動作 |
 |---|---|
 | `call.run(&mut cx, policy)` | 従来どおり登録せず `WouldBlock` を返す |
 | `call.poll(&mut cx, policy, wait)` | 登録と再確認を行い、未成立なら再開・解除できるハンドルを返す。イベントループ向け |
-| `call.run_wait(&mut cx, policy, waiter, wait)` | ポートでタスクを休止し、起床後に再投入する |
+| `call.run_wait(&mut cx, policy, wait)` | ポートでタスクを休止し、起床後に再投入する |
 | `call.run_async(&mut cx, policy, wait)` | `Future` を返す。待機中は executor に制御を返す |
 
 待機対応ストアでは **通常の `run()` で行った更新も通知する**。生成ストアが唯一の登録表を所有し、
@@ -56,10 +57,13 @@ report = call.run_async(&mut cx, policy, wait).await
 
 [通常の TIR](../crates/stm-ir/src/lib.rs) の `Instruction::Retry` と
 [コンテナの TIR](../crates/stm-ir/src/containers.rs) の `Step::Retry` は既にある。
-現在の[通常の生成器](../crates/stm-compiler/src/generate.rs)と
-[コンテナの生成器](../crates/stm-compiler/src/containers/emit.rs)は、
-明示的な条件待ちを `Fault::WouldBlock` に変換する。低レベルの固定 Pool の枯渇にも同じ値が使われる。
-生成器と[参照実装](../crates/stm-reference/src/lib.rs)で内部の終了理由を
+[通常の生成器](../crates/stm-compiler/src/generate.rs)と
+[コンテナの生成器](../crates/stm-compiler/src/containers/emit.rs)では、
+通常の `run` が明示的な条件待ちを `WouldBlock` として返す。
+公開型は明示レイアウトの固定長で `Error::WouldBlock`、区画版で `SegmentedError::Stm(Error::WouldBlock)`、
+`pub shared` と `pub store` で `Failure::Stm(Fault::WouldBlock)` となる。
+低レベルの固定 Pool の枯渇にも同じ終了理由が使われる。
+両生成器と[参照実装](../crates/stm-reference/src/lib.rs)で内部の終了理由を
 `Retry` と `Failure(E)` に分け、公開する直前まで保持する。ガード、補助関数、
 偽の `check`、[区画版](../crates/stm-compiler/src/generate/segmented.rs)も対象にする。
 
@@ -131,11 +135,11 @@ report = call.run_async(&mut cx, policy, wait).await
 同期用の `park_if_armed` と非同期用の `register_waker` を個別に実装できるようにする。
 通知側の `wake(slot)` は両者に共通とする。
 
-| 環境 | 実装案 |
+| 環境 | 実装 |
 |---|---|
-| ホスト | 専用の park/unpark または条件変数で先行通知を保持する |
+| ホスト | 枠ごとの mutex と条件変数で休止と通知を同期させる。非同期では Waker を保管する |
 | 固定容量のベアメタル | `poll` が返した登録をイベントループで管理し、実行可能な別タスクへ制御を渡す。WFE/SEV 等はポートの CPU アイドル処理に限る |
-| Awkernel | タスクの待機登録と Runnable への遷移を同期させる。executor を使う構成では Waker に起床を委ねる |
+| Awkernel | 固定枠に Waker を保管してタスク側で通知を配送する。[スケジューラとの接続](../ports/awkernel/README.md#awkernel-側との接続手順)と Runnable への遷移は移植先で実装する |
 | 検証用 | 登録、再確認、休止、通知、解除の各境界で実行順を制御する |
 
 [Issue #12](https://github.com/ytakano/effect_stm/issues/12) に従い、ロック保持中、IRQ マスク中、

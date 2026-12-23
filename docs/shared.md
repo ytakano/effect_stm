@@ -346,7 +346,7 @@ fn main() {
 | `Empty`、`Missing`、`Limit` | 空からの取出し、対象なし、走査上限。データや探索条件を確認する |
 | `Full` | 各宣言の上限に達した。取り出して空きを作るか宣言容量を再検討する |
 | `PoolExhausted` | 公開済みノードの不足。拡張可能な場合は `shortage` と追加上限を確認する |
-| `Stm(Fault::WouldBlock)` | `retry()` または偽の `check`。呼出し側で再投入の時期を決める |
+| `Stm(Fault::WouldBlock)` | 通常の `run` で `retry()` または偽の `check` に到達した。待機対応ストアの受付停止中にも0試行で返る |
 | `Stm(Fault::Aborted(code))` | 明示中止。アプリケーションのコードを確認する |
 | `Stm(Fault::OutOfBounds)`、`Stm(Fault::Arithmetic)` | 動的添字、変換、演算の失敗。入力を確認する |
 | `Stm(Fault::Budget)`、`Stm(Fault::ReadFull)`、`Stm(Fault::WriteFull)` | 命令予算、読取ログ、書込ログの不足。生成定数を確認する |
@@ -354,6 +354,11 @@ fn main() {
 | `Stm(Fault::WriterIdExhausted)` | DCTL・DCOTL の ID 発行不能。発行済みの作業領域を再利用する。版の保守では復旧できない |
 | `Stm(Fault::VersionExhausted)`、`Stm(Fault::GenerationExhausted)` | 版またはノード世代の枯渇。版の保守でノード世代は巻き戻らない |
 | `Invalid`、`Poisoned`、`Stm(Fault::InvalidRef)` | 所属、内部状態、ホスト管理状態を確認する |
+
+条件が成立するまで待つには、共有する前に `with_waiters::<Q, _>(port)` を呼び、
+[イベントループ・同期待機・非同期実行](retry.md)のいずれかで実行する。
+通常の `run` による更新も通知される。空や満杯のエラーで待つには、操作前に
+`check` で対応する条件を明示する。区画の自動拡張は待機とは別に設定する。
 
 ## 資源の見積もり
 
