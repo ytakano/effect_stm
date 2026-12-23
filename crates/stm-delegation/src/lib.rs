@@ -463,6 +463,8 @@ impl<A: Adapter<E>, E: Failure> Group<A, E> {
             return Ok(Worker {
                 group: self,
                 id: None,
+                #[cfg(feature = "wait-timing")]
+                reply_wait: None,
             });
         };
         // Reserve by holding the lock. Only consume the ID after the entire
@@ -482,6 +484,8 @@ impl<A: Adapter<E>, E: Failure> Group<A, E> {
         Ok(Worker {
             group: self,
             id: Some(id),
+            #[cfg(feature = "wait-timing")]
+            reply_wait: None,
         })
     }
 
@@ -500,6 +504,8 @@ impl<A: Adapter<E>, E: Failure> Group<A, E> {
 pub struct Worker<'a, A: Adapter<E>, E: Failure = Error> {
     group: &'a Group<A, E>,
     id: Option<usize>,
+    #[cfg(feature = "wait-timing")]
+    reply_wait: Option<std::time::Duration>,
 }
 
 impl<A: Adapter<E>, E: Failure> Drop for Worker<'_, A, E> {
@@ -608,11 +614,15 @@ impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
     }
 
     fn execute(
-        &self,
+        &mut self,
         cx: &mut A::Context,
         request: A::Request,
         participate: bool,
     ) -> RunReport<A::Output, E> {
+        #[cfg(feature = "wait-timing")]
+        {
+            self.reply_wait = None;
+        }
         let group = self.group;
         let key = if participate && self.can_delegate() {
             group
@@ -638,7 +648,14 @@ impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
             .filter(|&key| key < group.lanes.len())
             .unwrap_or(key);
         let (lane, admission) = self.route(primary, request);
-        self.finish(cx, request, lane, admission)
+        #[cfg(feature = "wait-timing")]
+        let start = matches!(admission, Admission::Member(_)).then(std::time::Instant::now);
+        let outcome = self.finish(cx, request, lane, admission);
+        #[cfg(feature = "wait-timing")]
+        {
+            self.reply_wait = start.map(|instant| instant.elapsed());
+        }
+        outcome
     }
 
     fn route(&self, primary: usize, request: A::Request) -> (&AtomicU64, Admission) {

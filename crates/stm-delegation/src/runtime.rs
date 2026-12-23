@@ -213,6 +213,15 @@ impl<S: Store, D: Delegation> RuntimeWorker<'_, S, D> {
         self.selector.enabled() && self.worker.can_delegate()
     }
 
+    /// Diagnostic interval from completed admission through receipt and
+    /// retry accounting, before updating participation or decoding the reply.
+    /// Present only for a member's most recent completed request. A rejected
+    /// foreign call leaves the previous observation unchanged.
+    #[cfg(feature = "wait-timing")]
+    pub fn last_reply_wait(&self) -> Option<std::time::Duration> {
+        self.worker.reply_wait
+    }
+
     /// Return the committed value or the store-specific terminal error.
     /// Preparation errors are converted from [`Error`] into that same type.
     ///

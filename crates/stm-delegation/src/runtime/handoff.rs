@@ -93,6 +93,8 @@ fn handoff(old: u32, budget: u32, expected: Result<bool, SharedError>, balance: 
     use mixed::*;
     assert!(budget >= add::K.max(current::K));
     let db = Stm::<Script>::new().unwrap();
+    #[cfg(feature = "wait-timing")]
+    let other = Stm::<Script>::new().unwrap();
     {
         let rt = Runtime::builder(&db)
             .max_attempts(8)
@@ -102,6 +104,8 @@ fn handoff(old: u32, budget: u32, expected: Result<bool, SharedError>, balance: 
         let mut leader = rt.worker().unwrap();
         let mut member = rt.worker().unwrap();
         for issuer in [&mut leader, &mut member] {
+            #[cfg(feature = "wait-timing")]
+            assert_eq!(issuer.last_reply_wait(), None);
             for i in 0..32 {
                 let result = issuer.run(current::bind(&db).unwrap());
                 if i < 8 {
@@ -139,12 +143,24 @@ fn handoff(old: u32, budget: u32, expected: Result<bool, SharedError>, balance: 
             assert!(turns.batches().eq([prefix]));
             assert_eq!((own.result, own.attempts, own.conflicts), (Ok(12), 2, 1));
         });
+        #[cfg(feature = "wait-timing")]
+        {
+            assert!(member.last_reply_wait().is_some());
+            assert_eq!(leader.last_reply_wait(), None);
+            assert_eq!(
+                member.run_report(current::bind(&other).unwrap()),
+                Err(Error::ForeignStore)
+            );
+            assert!(member.last_reply_wait().is_some());
+        }
         // Exactly one completed request per issuer. Reads always stay local.
         for issuer in [&mut leader, &mut member] {
             for _ in 1..256 {
                 assert!(issuer.delegation_enabled());
                 let (report, role) = issuer.run_report(current::bind(&db).unwrap()).unwrap();
                 assert_eq!((report.result, role), (Ok(balance), Role::Solo));
+                #[cfg(feature = "wait-timing")]
+                assert_eq!(issuer.last_reply_wait(), None);
             }
             assert!(!issuer.delegation_enabled());
         }
