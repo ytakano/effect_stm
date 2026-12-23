@@ -152,6 +152,8 @@ fn batch_commits_rejections_and_aborted_observations() {
     schedules::<Multiverse<Recorder>>();
     #[cfg(feature = "version64")]
     {
+        schedules::<SsStmWide<Recorder>>();
+        schedules::<SsStmBaseWide<Recorder>>();
         schedules::<Tl2Wide<Recorder>>();
         schedules::<DctlWide<Recorder>>();
         schedules::<DcotlWide<Recorder>>();
@@ -163,7 +165,17 @@ fn batch_commits_rejections_and_aborted_observations() {
 
 #[test]
 fn ss_stm_uses_the_bound_read_prefix_on_every_attempt() {
-    let db = Stm::<Observed<SsStm<Recorder>>>::with_layout(Layout::fixed(INITIAL)).unwrap();
+    check_prefix::<SsStm<Recorder>>();
+    check_prefix::<SsStmBase<Recorder>>();
+    #[cfg(feature = "version64")]
+    {
+        check_prefix::<SsStmWide<Recorder>>();
+        check_prefix::<SsStmBaseWide<Recorder>>();
+    }
+}
+
+fn check_prefix<B: Backend>() {
+    let db = Stm::<Observed<B>>::with_layout(Layout::fixed(INITIAL)).unwrap();
     let mut cx = Context::new();
     let policy = Policy::max_attempts(2).unwrap();
     thread::scope(|s| {
@@ -174,7 +186,7 @@ fn ss_stm_uses_the_bound_read_prefix_on_every_attempt() {
             assert_eq!(gate.next(), Event::Began(Ok(())));
             assert_eq!(gate.next(), Event::Prefetch);
             let version = if attempt == 1 { 0 } else { 2 };
-            assert_eq!(gate.batch(16), [Event::Atomic(Step::Load(version)); 16]);
+            assert_eq!(gate.batch(16), [Event::version_load::<B>(version); 16]);
             assert_eq!(gate.next(), Event::Prefetched);
             if attempt == 1 {
                 // Force a retry after the snapshot, before the first value.
@@ -199,13 +211,13 @@ fn ss_stm_uses_the_bound_read_prefix_on_every_attempt() {
                 assert_eq!(rest.last(), Some(&Event::Committed(Ok(()))));
                 assert_eq!(
                     rest.iter()
-                        .filter(|e| matches!(e, Event::Atomic(Step::Cas(_))))
+                        .filter(|e| **e == Event::version_cas::<B>(version))
                         .count(),
                     16
                 );
                 assert_eq!(
                     rest.iter()
-                        .filter(|e| matches!(e, Event::Atomic(Step::Load(_))))
+                        .filter(|e| **e == Event::version_load::<B>(version))
                         .count(),
                     16
                 );

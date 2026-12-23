@@ -6,6 +6,11 @@ macro_rules! for_backends {
         backends::for_backends!($backend => $check);
         { type $backend = stm_backends::SsStm; $check; }
         { type $backend = stm_backends::SsStmBase; $check; }
+        #[cfg(feature = "version64")]
+        {
+            { type $backend = stm_backends::SsStmWide; $check; }
+            { type $backend = stm_backends::SsStmBaseWide; $check; }
+        }
     }};
     ($backend:ident => $check:expr) => {{
         macro_rules! run {

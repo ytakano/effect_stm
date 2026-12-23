@@ -17,6 +17,7 @@ fn norec_value(cell: &NorecCell) -> &core::sync::atomic::AtomicU32 {
 }
 
 #[cfg(any(
+    feature = "ss-stm",
     feature = "tl2-bounded",
     feature = "norec-bounded",
     feature = "dctl-bounded",
@@ -52,6 +53,7 @@ mod version {
 }
 
 #[cfg(any(
+    feature = "ss-stm",
     feature = "tl2-bounded",
     feature = "norec-bounded",
     feature = "dctl-bounded",
@@ -117,6 +119,7 @@ macro_rules! impl_log_access {
     feature = "version64",
     target_has_atomic = "64",
     any(
+        feature = "ss-stm",
         feature = "tl2-bounded",
         feature = "norec-bounded",
         feature = "dctl-bounded",
@@ -131,6 +134,7 @@ mod wide;
     feature = "version64",
     target_has_atomic = "64",
     any(
+        feature = "ss-stm",
         feature = "tl2-bounded",
         feature = "norec-bounded",
         feature = "dctl-bounded",
@@ -191,6 +195,7 @@ mod two_plsf;
 #[cfg(all(
     test,
     any(
+        feature = "ss-stm",
         feature = "tl2-bounded",
         feature = "norec-bounded",
         feature = "dctl-bounded",
@@ -239,6 +244,7 @@ pub mod model {
         feature = "version64",
         target_has_atomic = "64",
         any(
+            feature = "ss-stm",
             feature = "tl2-bounded",
             feature = "norec-bounded",
             feature = "dctl-bounded",

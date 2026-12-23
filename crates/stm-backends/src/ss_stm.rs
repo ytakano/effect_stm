@@ -3,6 +3,7 @@
 //! A successful update serializes at the start of final validation. Every
 //! overlap matched at CAS and all remaining observations still match.
 
+use super::version::{self, AtomicVersion, Version};
 use crate::atomic::{self, Native, Observer};
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{
@@ -10,7 +11,7 @@ use stm_spi::{
     Fault, Rebase, RebaseError,
 };
 
-const LOCKED: u32 = 1;
+const LOCKED: Version = 1;
 
 /// Fixed-size STM with per-cell versioned locks and worker-local retry delays.
 pub type SsStm = Bounded<Native, History>;
@@ -27,7 +28,7 @@ pub trait Backoff: Default + Send + Sync + 'static {
 }
 
 impl Backoff for () {
-    const ID: &'static str = "ss-stm-base";
+    const ID: &'static str = backend_id!("ss-stm-base", Version, false);
     const ENABLED: bool = false;
     fn record(&mut self, _: AttemptOutcome) {}
     fn spins(&self, _: ConflictReason, _: u32) -> u32 {
@@ -39,7 +40,7 @@ impl Backoff for () {
 pub struct History(u8);
 
 impl Backoff for History {
-    const ID: &'static str = "ss-stm";
+    const ID: &'static str = backend_id!("ss-stm", Version, false);
     const ENABLED: bool = true;
 
     fn record(&mut self, outcome: AttemptOutcome) {
@@ -66,7 +67,7 @@ impl Backoff for History {
 
 struct Cell {
     value: AtomicU32,
-    version: AtomicU32,
+    version: AtomicVersion,
 }
 
 pub struct Store<const N: usize> {
@@ -78,7 +79,7 @@ pub struct Store<const N: usize> {
 #[derive(Clone, Copy, Default)]
 struct Observation {
     slot: usize,
-    version: u32,
+    version: Version,
     locked: bool,
 }
 
@@ -88,7 +89,7 @@ struct Write {
     value: u32,
     // Index in the retained read prefix, or usize::MAX for a blind write.
     read: usize,
-    old: u32,
+    old: Version,
 }
 
 pub struct Scratch<const R: usize, const W: usize, P> {
@@ -124,7 +125,7 @@ impl<H: Observer, P: Backoff> Backend for Bounded<H, P> {
         Store {
             cells: initial.map(|value| Cell {
                 value: AtomicU32::new(value),
-                version: AtomicU32::new(0),
+                version: AtomicVersion::new(0),
             }),
             _identity: 0,
         }
@@ -185,17 +186,32 @@ impl<H: Observer, P: Backoff> Backend for Bounded<H, P> {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+impl<H: Observer, P: Backoff> crate::model::FixedFixture for Bounded<H, P> {
+    type Instrumented<T: Observer> = Bounded<T, P>;
+
+    fn near_boundary<const N: usize>(initial: [u32; N]) -> Store<N> {
+        let store = Self::init(initial);
+        // Two more publications fit independently on every cell.
+        for cell in &store.cells {
+            version::reset(&cell.version, Version::MAX - 5);
+            debug_assert_eq!(version::image(&cell.version) & 1, 0);
+        }
+        store
+    }
+}
+
 impl<H: Observer, P: Backoff> Rebase for Bounded<H, P> {
     fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
         if store
             .cells
             .iter()
-            .any(|cell| atomic::load::<Native>(&cell.version) & LOCKED != 0)
+            .any(|cell| version::load::<Native>(&cell.version) & LOCKED != 0)
         {
             return Err(RebaseError::Locked);
         }
         for cell in &store.cells {
-            atomic::reset(&cell.version, 0);
+            version::reset(&cell.version, 0);
         }
         Ok(())
     }
@@ -203,6 +219,9 @@ impl<H: Observer, P: Backoff> Rebase for Bounded<H, P> {
 
 impl<const N: usize, const R: usize, const W: usize, H: Observer, P> Tx<'_, N, R, W, H, P> {
     fn prepare(&mut self) -> Result<(), Fault> {
+        let limit = Version::MAX - 1;
+        #[cfg(any(test, feature = "test-hooks"))]
+        let limit = version::limit::<H>(limit);
         let writes = &mut self.scratch.writes[..self.write_len];
         writes.sort_unstable_by_key(|write| write.slot);
         for write in writes {
@@ -210,15 +229,17 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, P> Tx<'_, N, R
             let read = self.scratch.reads.get_mut(write.read);
             let old = match &read {
                 Some(read) => read.version,
-                None => atomic::load::<H>(word),
+                None => version::load::<H>(word),
             };
-            if old & LOCKED != 0 || atomic::cas::<H>(word, old, old | LOCKED).is_err() {
+            if old & LOCKED != 0 || version::cas::<H>(word, old, old | LOCKED).is_err() {
                 self.scratch.conflict = write.slot;
                 return Err(Fault::Conflict(ConflictReason::WriteLock));
             }
             write.old = old;
             self.acquired += 1;
-            old.checked_add(2).ok_or(Fault::VersionExhausted)?;
+            if old.checked_add(2).is_none_or(|next| next > limit) {
+                return Err(Fault::VersionExhausted);
+            }
             // Only surviving writes can discharge a validation obligation.
             if let Some(read) = read {
                 read.locked = true;
@@ -230,7 +251,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, P> Tx<'_, N, R
     fn validate(&mut self, reason: ConflictReason) -> Result<(), Fault> {
         for read in &self.scratch.reads[..self.read_len] {
             if !read.locked
-                && atomic::load::<H>(&self.store.cells[read.slot].version) != read.version
+                && version::load::<H>(&self.store.cells[read.slot].version) != read.version
             {
                 self.scratch.conflict = read.slot;
                 return Err(Fault::Conflict(reason));
@@ -241,7 +262,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, P> Tx<'_, N, R
 
     fn rollback(&mut self) {
         for write in &self.scratch.writes[..self.acquired] {
-            atomic::store::<H>(&self.store.cells[write.slot].version, write.old);
+            version::store::<H>(&self.store.cells[write.slot].version, write.old);
         }
         self.acquired = 0;
     }
@@ -268,7 +289,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, P> Attempt
             if let Some(cell) = self.store.cells.get(slot) {
                 self.scratch.reads[self.end] = Observation {
                     slot,
-                    version: atomic::load::<H>(&cell.version),
+                    version: version::load::<H>(&cell.version),
                     locked: false,
                 };
                 self.end += 1;
@@ -301,12 +322,12 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, P> Attempt
         } else {
             // Even reads with pending writes must span this new version load.
             self.end = 0;
-            let version = atomic::load::<H>(&cell.version);
+            let version = version::load::<H>(&cell.version);
             self.validate(ConflictReason::Read)?;
             version
         };
         let value = atomic::candidate::<H>(slot, &cell.value);
-        if version & LOCKED != 0 || atomic::load::<H>(&cell.version) != version {
+        if version & LOCKED != 0 || version::load::<H>(&cell.version) != version {
             self.scratch.conflict = slot;
             return Err(Fault::Conflict(ConflictReason::Read));
         }
@@ -375,7 +396,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, P> Attempt
             atomic::store::<H>(&self.store.cells[write.slot].value, write.value);
         }
         for write in writes {
-            atomic::store::<H>(&self.store.cells[write.slot].version, write.old + 2);
+            version::store::<H>(&self.store.cells[write.slot].version, write.old + 2);
         }
         self.acquired = 0;
         Ok(())
@@ -438,4 +459,5 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, P> BranchWrite
 }
 
 #[cfg(test)]
+#[path = "ss_stm/tests.rs"]
 mod tests;

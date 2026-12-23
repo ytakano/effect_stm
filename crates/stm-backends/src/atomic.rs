@@ -42,6 +42,7 @@ pub trait Observer: Send + Sync + 'static {
     #[cfg(all(
         any(test, feature = "test-hooks"),
         any(
+            feature = "ss-stm",
             feature = "tl2-bounded",
             feature = "norec-bounded",
             feature = "multiverse-bounded",

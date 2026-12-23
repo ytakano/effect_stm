@@ -386,7 +386,11 @@ fn c07_global_without_a_shared_log() {
 #[cfg(feature = "version64")]
 #[test]
 fn wide_contention_and_uninstrumented_readers() {
-    use stm_backends::{NorecWide, Tl2Wide, model};
+    use stm_backends::{NorecWide, SsStmBaseWide, SsStmWide, Tl2Wide, model};
+    contention::<model::SsStmWide<Recorder>>(false, ConflictReason::Read);
+    contention::<model::SsStmBaseWide<Recorder>>(false, ConflictReason::Read);
+    concurrent::<SsStmWide>();
+    concurrent::<SsStmBaseWide>();
     contention::<model::Tl2Wide<Recorder>>(false, ConflictReason::Read);
     concurrent::<Tl2Wide>();
     contention::<model::NorecWide<Recorder>>(false, ConflictReason::Begin);

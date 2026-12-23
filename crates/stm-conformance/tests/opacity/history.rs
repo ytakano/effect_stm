@@ -62,6 +62,8 @@ impl Attempt {
             }
             (None, Prefetch) if self.started && !self.failed => self.pending = Some(event),
             (Some(Prefetch), Atomic(Step::Load(_))) => {}
+            #[cfg(feature = "version64")]
+            (Some(Prefetch), Atomic(Step::Load64(_))) => {}
             (Some(Prefetch), Prefetched) => self.pending = None,
             (Some(Prefetch), _) => return false,
             (Some(_), Atomic(_)) => {}
@@ -410,7 +412,20 @@ fn prefetch_allows_only_metadata_loads() {
         (0, Aborted),
     ];
     assert_eq!(failure([0], &trace, None), None);
-    for step in [Step::Candidate(0, 0), Step::Store(0), Step::Cas(Ok(0))] {
+    #[cfg(feature = "version64")]
+    {
+        trace[3].1 = Atomic(Step::Load64(1 << 32));
+        assert_eq!(failure([0], &trace, None), None);
+    }
+    for step in [
+        Step::Candidate(0, 0),
+        Step::Store(0),
+        Step::Cas(Ok(0)),
+        #[cfg(feature = "version64")]
+        Step::Store64(0),
+        #[cfg(feature = "version64")]
+        Step::Cas64(Ok(0)),
+    ] {
         trace[3].1 = Atomic(step);
         assert_eq!(failure([0], &trace, None), Some(4));
     }

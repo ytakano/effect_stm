@@ -3,7 +3,7 @@ use crate::atomic::Step;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use stm_spi::ConflictReason::{Read as ReadConflict, Validation, WriteLock};
 
-fn versions<const N: usize>(store: &Store<N>) -> [u32; N] {
+fn versions<const N: usize>(store: &Store<N>) -> [Version; N] {
     store.cells.each_ref().map(|cell| cell.version.load(SeqCst))
 }
 
@@ -17,23 +17,25 @@ fn replace_pair(store: &Store<2>) {
 
 #[test]
 fn ordered_prefetch_reads_versions_only_and_locks_from_observed_versions() {
-    use Step::*;
+    use super::version::{Cas, Load, Store};
+    use Step::{Candidate, Store as StoreValue};
     struct Trace;
     static INDEX: AtomicUsize = AtomicUsize::new(0);
     static MISMATCH: AtomicBool = AtomicBool::new(false);
+    const HIGH: Version = 1 << (Version::BITS / 2);
     const EXPECTED: &[Step] = &[
-        Load(0),
-        Load(4),
+        Load(HIGH - 2),
+        Load(HIGH + 4),
         Candidate(0, 60),
-        Load(0),
+        Load(HIGH - 2),
         Candidate(1, 40),
-        Load(4),
-        Cas(Ok(0)),
-        Cas(Ok(4)),
-        Store(30),
-        Store(70),
-        Store(2),
-        Store(6),
+        Load(HIGH + 4),
+        Cas(Ok(HIGH - 2)),
+        Cas(Ok(HIGH + 4)),
+        StoreValue(30),
+        StoreValue(70),
+        Store(HIGH),
+        Store(HIGH + 6),
     ];
     impl Observer for Trace {
         fn step(step: Step) {
@@ -43,7 +45,8 @@ fn ordered_prefetch_reads_versions_only_and_locks_from_observed_versions() {
         }
     }
     let store = SsStm::init([60, 40]);
-    store.cells[1].version.store(4, SeqCst);
+    store.cells[0].version.store(HIGH - 2, SeqCst);
+    store.cells[1].version.store(HIGH + 4, SeqCst);
     let mut scratch = SsStm::scratch::<2, 2>();
     let mut tx = Bounded::<Trace, History>::begin(&store, &mut scratch).unwrap();
     tx.prefetch_reads(&[0, 1]);
@@ -258,7 +261,7 @@ fn extending_after_writes_rechecks_every_overlap_including_compacted_reads() {
 #[test]
 fn single_write_exhaustion_releases_the_lock_and_preserves_the_last_commit() {
     let store = SsStm::init([1, 2]);
-    store.cells[0].version.store(u32::MAX - 3, SeqCst);
+    store.cells[0].version.store(Version::MAX - 3, SeqCst);
     let mut scratch = SsStm::scratch::<1, 2>();
     let mut last = SsStm::begin(&store, &mut scratch).unwrap();
     assert_eq!(last.read(0), Ok(1));
@@ -271,13 +274,13 @@ fn single_write_exhaustion_releases_the_lock_and_preserves_the_last_commit() {
         }
         tx.write(0, 4).unwrap();
         assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
-        assert_eq!(versions(&store), [u32::MAX - 1, 0]);
+        assert_eq!(versions(&store), [Version::MAX - 1, 0]);
     }
     let mut reuse = SsStm::begin(&store, &mut scratch).unwrap();
     assert_eq!(reuse.read(0), Ok(3));
     reuse.write(1, 5).unwrap();
     reuse.commit().unwrap();
-    assert_eq!(versions(&store), [u32::MAX - 1, 2]);
+    assert_eq!(versions(&store), [Version::MAX - 1, 2]);
     assert_eq!(SsStm::into_values(store), [3, 5]);
 }
 
@@ -286,7 +289,7 @@ fn exhaustion_restores_every_version_and_exclusive_rebase_preserves_values() {
     fn check<P: Backoff>() {
         type B<P> = Bounded<Native, P>;
         let mut store = B::<P>::init([1, 2]);
-        store.cells[1].version.store(u32::MAX - 3, SeqCst);
+        store.cells[1].version.store(Version::MAX - 3, SeqCst);
         replace_pair(&store);
         let mut scratch = B::<P>::scratch::<1, 2>();
         let mut tx = B::<P>::begin(&store, &mut scratch).unwrap();
@@ -294,14 +297,14 @@ fn exhaustion_restores_every_version_and_exclusive_rebase_preserves_values() {
         tx.write(0, 90).unwrap();
         tx.write(1, 10).unwrap();
         assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
-        assert_eq!(versions(&store), [2, u32::MAX - 1]);
+        assert_eq!(versions(&store), [2, Version::MAX - 1]);
         let mut tx = B::<P>::begin(&store, &mut scratch).unwrap();
         assert_eq!(tx.read(1), Ok(70));
         tx.commit().unwrap();
-        store.cells[1].version.store(u32::MAX, SeqCst);
+        store.cells[1].version.store(Version::MAX, SeqCst);
         assert_eq!(B::<P>::rebase(&mut store), Err(RebaseError::Locked));
-        assert_eq!(versions(&store), [2, u32::MAX]);
-        store.cells[1].version.store(u32::MAX - 1, SeqCst);
+        assert_eq!(versions(&store), [2, Version::MAX]);
+        store.cells[1].version.store(Version::MAX - 1, SeqCst);
         B::<P>::rebase(&mut store).unwrap();
         assert_eq!(versions(&store), [0, 0]);
         let mut tx = B::<P>::begin(&store, &mut scratch).unwrap();
@@ -422,8 +425,13 @@ fn retry_thresholds_are_worker_local_bounded_and_use_the_updated_score() {
         SsStm::record_attempt(&mut cx, Committed);
         assert_eq!(cx.history.0, 31u8.saturating_sub(2 * i));
     }
-    assert_eq!(SsStm::ID, "ss-stm");
-    assert_eq!(SsStmBase::ID, "ss-stm-base");
+    if Version::BITS == 64 {
+        assert_eq!(SsStm::ID, "ss-stm-64");
+        assert_eq!(SsStmBase::ID, "ss-stm-base-64");
+    } else {
+        assert_eq!(SsStm::ID, "ss-stm");
+        assert_eq!(SsStmBase::ID, "ss-stm-base");
+    }
     const {
         assert!(!SsStmBase::RETRY_BACKOFF);
     }
@@ -468,6 +476,58 @@ fn restored_branch_retains_read_for_validation_and_wait_dependencies() {
         next.commit().unwrap();
         assert_eq!(B::<P>::last_conflict_slot(&cx), None);
         assert_eq!(B::<P>::into_values(store), [13, 22, 30]);
+    }
+    check::<History>();
+    check::<()>();
+}
+
+#[test]
+fn crossing_the_low_half_preserves_upper_bits_for_every_check_and_rollback() {
+    const HIGH: Version = 1 << (Version::BITS / 2);
+    fn check<P: Backoff>() {
+        type B<P> = Bounded<Native, P>;
+        let mut store = B::<P>::init([10, 20]);
+        store.cells[0].version.store(HIGH - 2, SeqCst);
+        let mut cx = B::<P>::scratch::<2, 2>();
+        let mut first = B::<P>::begin(&store, &mut cx).unwrap();
+        assert_eq!(first.read(0), Ok(10));
+        first.write(0, 11).unwrap();
+        first.commit().unwrap();
+        assert_eq!(versions(&store), [HIGH, 0]);
+        for reason in [ReadConflict, WriteLock, Validation] {
+            let mut tx = B::<P>::begin(&store, &mut cx).unwrap();
+            tx.prefetch_reads(&[0, 1]);
+            assert_eq!(tx.read(0), Ok(11));
+            if reason != ReadConflict {
+                assert_eq!(tx.read(1), Ok(20));
+            }
+            tx.write(0, 99).unwrap();
+            if reason == WriteLock {
+                tx.write(1, 88).unwrap();
+            }
+
+            // Simulate many same-value updates to slot 1, changing only
+            // the upper half of its version while this attempt is live.
+            store.cells[1].version.fetch_add(HIGH, SeqCst);
+            if reason == ReadConflict {
+                assert_eq!(tx.read(1), Err(Fault::Conflict(reason)));
+                tx.abort();
+            } else {
+                assert_eq!(tx.commit(), Err(Fault::Conflict(reason)));
+            }
+            assert_eq!(B::<P>::last_conflict_slot(&cx), Some(1));
+            assert_eq!(versions(&store)[0], HIGH);
+        }
+        assert_eq!(versions(&store), [HIGH, 3 * HIGH]);
+        let mut reuse = B::<P>::begin(&store, &mut cx).unwrap();
+        assert_eq!(reuse.read(0), Ok(11));
+        assert_eq!(reuse.read(1), Ok(20));
+        reuse.write(1, 21).unwrap();
+        reuse.commit().unwrap();
+        assert_eq!(versions(&store), [HIGH, 3 * HIGH + 2]);
+        B::<P>::rebase(&mut store).unwrap();
+        assert_eq!(versions(&store), [0, 0]);
+        assert_eq!(B::<P>::into_values(store), [11, 21]);
     }
     check::<History>();
     check::<()>();
