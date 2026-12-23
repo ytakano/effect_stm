@@ -1,10 +1,11 @@
 //! Host wake destinations and registration-scoped cancellation.
 
 use std::{
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     task::Waker,
+    time::{Duration, Instant},
 };
-use stm_spi::{InterruptPort, WaitInterrupt, WaitPort, WakerPort};
+use stm_spi::{InterruptPort, ParkPort, WaitInterrupt, WaitPort, WakerPort};
 
 /// Fixed host wake slots for one store. Pass `&port` to `with_waiters` to
 /// retain access to [Self::ticket]. Slot registration allocates nothing.
@@ -13,17 +14,20 @@ use stm_spi::{InterruptPort, WaitInterrupt, WaitPort, WakerPort};
 /// `Waker::clone`. A repeated poll can reuse the allocation when
 /// `Waker::will_wake` recognizes an equivalent target.
 ///
-/// Notification only copies the Arc under a short mutex, then invokes
-/// `wake_by_ref` after unlocking. The notifying thread can also drop the
-/// final Arc. The executor must guarantee that Waker wake and drop callbacks
-/// do not panic, block or require fallible allocation.
+/// Notification signals a per-slot condition variable and copies any Arc
+/// under a short mutex, then invokes `wake_by_ref` after unlocking.
+/// The notifying thread can also drop the final Arc. The executor must
+/// guarantee that Waker wake and drop callbacks do not panic, block or
+/// require fallible allocation.
 pub struct HostWait<const Q: usize> {
     slots: [Slot; Q],
+    timeout: Option<Duration>,
 }
 
 #[derive(Default)]
 struct Slot {
     state: Mutex<State>,
+    ready: Condvar,
 }
 
 #[derive(Default)]
@@ -32,6 +36,7 @@ struct State {
     generation: u64,
     reason: Option<WaitInterrupt>,
     waker: Option<Arc<Waker>>,
+    started: Option<Instant>,
 }
 
 impl Slot {
@@ -39,12 +44,30 @@ impl Slot {
         // No executor callbacks or fallible operations run under this lock.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn notify(&self, state: &State) -> Option<Arc<Waker>> {
+        self.ready.notify_one();
+        state.waker.clone()
+    }
 }
 
 impl<const Q: usize> HostWait<Q> {
     pub fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| Slot::default()),
+            timeout: None,
+        }
+    }
+
+    /// Set a synchronous parking timeout measured from registration. Rearms
+    /// and spurious wakes keep the same start time. Expiration is checked
+    /// only while parking with the bit still armed. It cannot interrupt a
+    /// transaction. For async or event-loop waits, deliver an external
+    /// timer through [WaitTicket::timeout].
+    pub fn with_timeout(timeout: Duration) -> Self {
+        Self {
+            timeout: Some(timeout),
+            ..Self::new()
         }
     }
 
@@ -97,7 +120,7 @@ impl WaitTicket<'_> {
                 return false;
             }
             state.reason = Some(reason);
-            state.waker.clone()
+            self.slot.notify(&state)
         };
         if let Some(waker) = target {
             waker.wake_by_ref();
@@ -112,6 +135,7 @@ impl<const Q: usize> WaitPort<Q> for HostWait<Q> {
         state.generation = state.generation.saturating_add(1);
         state.live = true;
         state.reason = None;
+        state.started = self.timeout.map(|_| Instant::now());
     }
 
     fn unregister(&self, slot: usize) {
@@ -119,13 +143,15 @@ impl<const Q: usize> WaitPort<Q> for HostWait<Q> {
             let mut state = self.slots[slot].lock();
             state.live = false;
             state.reason = None;
+            state.started = None;
             state.waker.take()
         };
         drop(retired);
     }
 
     fn wake(&self, slot: usize) {
-        let target = self.slots[slot].lock().waker.clone();
+        let slot = &self.slots[slot];
+        let target = slot.notify(&slot.lock());
         if let Some(waker) = target {
             waker.wake_by_ref();
         }
@@ -133,6 +159,37 @@ impl<const Q: usize> WaitPort<Q> for HostWait<Q> {
 
     fn interruption(&self, slot: usize) -> Option<WaitInterrupt> {
         self.slots[slot].lock().reason
+    }
+}
+
+impl<const Q: usize> ParkPort<Q> for HostWait<Q> {
+    fn park_if_armed(&self, slot: usize, armed: impl Fn() -> bool) -> Result<(), WaitInterrupt> {
+        let slot = &self.slots[slot];
+        let mut state = slot.lock();
+        // The notifier clears the registry bit before taking this mutex.
+        // Condvar binds the calling thread and releases the mutex atomically.
+        if state.reason.is_none() && armed() {
+            if let Some((limit, start)) = self.timeout.zip(state.started) {
+                let left = limit.saturating_sub(start.elapsed());
+                if !left.is_zero() {
+                    // Bound the OS interval even for Duration::MAX.
+                    state = slot
+                        .ready
+                        .wait_timeout(state, left.min(Duration::from_secs(86_400)))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                if state.reason.is_none() && start.elapsed() >= limit && armed() {
+                    state.reason = Some(WaitInterrupt::TimedOut);
+                }
+            } else {
+                state = slot
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        state.reason.map_or(Ok(()), Err)
     }
 }
 
@@ -165,9 +222,10 @@ impl<const Q: usize> WakerPort<Q> for HostWait<Q> {
 mod tests {
     use super::*;
     use std::{
+        cell::Cell,
         sync::{
             Weak,
-            atomic::{AtomicUsize, Ordering::SeqCst},
+            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
             mpsc,
         },
         task::Wake,
@@ -175,6 +233,100 @@ mod tests {
         time::Duration,
     };
     use stm::{Notify, WaitError, WaitRegistry};
+
+    #[test]
+    fn a_clear_before_the_check_or_between_check_and_park_cannot_be_lost() {
+        let port = HostWait::<1>::new();
+        let registry = WaitRegistry::new(&port);
+        let mut handle = registry.register().unwrap();
+        registry.notify();
+        assert_eq!(handle.park_if_armed(), Ok(()));
+        assert_eq!(handle.is_armed(), Ok(false));
+        handle.rearm().unwrap();
+        // Model the registry bit separately so we can pause inside its
+        // final read under the slot mutex, just before Condvar::wait.
+        let armed = AtomicBool::new(true);
+        let (checked, read) = mpsc::channel();
+        let (clear, cleared) = mpsc::channel();
+        let (returned, done) = mpsc::channel();
+        thread::scope(|scope| {
+            let port = &port;
+            let armed = &armed;
+            scope.spawn(move || {
+                let result = port.park_if_armed(0, || {
+                    let bit = armed.load(SeqCst);
+                    checked.send(()).unwrap();
+                    cleared.recv_timeout(Duration::from_secs(10)).unwrap();
+                    bit
+                });
+                returned.send(result).unwrap();
+            });
+            read.recv_timeout(Duration::from_secs(10)).unwrap();
+            armed.store(false, SeqCst);
+            clear.send(()).unwrap();
+            port.wake(0);
+            let result = done.recv_timeout(Duration::from_secs(10));
+            if result.is_err() {
+                // Release a stranded waiter before reporting a regression.
+                port.wake(0);
+            }
+            assert_eq!(result.unwrap(), Ok(()));
+        });
+        assert_eq!(port.park_if_armed(0, || armed.load(SeqCst)), Ok(()));
+    }
+
+    #[test]
+    fn ticket_interrupts_a_parked_thread_and_does_not_follow_slot_reuse() {
+        let port = HostWait::<1>::with_timeout(Duration::from_secs(10));
+        let registry = WaitRegistry::new(&port);
+        let handle = registry.register().unwrap();
+        let old = port.ticket(0).unwrap();
+        let (checked, read) = mpsc::channel();
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let first = Cell::new(true);
+                loop {
+                    let result = port.park_if_armed(0, || {
+                        if first.replace(false) {
+                            checked.send(()).unwrap();
+                        }
+                        true
+                    });
+                    if let Err(reason) = result {
+                        break reason;
+                    }
+                }
+            });
+            // Cancellation takes the slot mutex after the waiter has
+            // released it as part of parking.
+            read.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(old.cancel());
+            assert_eq!(waiter.join().unwrap(), WaitInterrupt::Cancelled);
+        });
+        drop(handle);
+        let next = registry.register().unwrap();
+        assert!(!old.timeout());
+        assert_eq!(next.is_armed(), Ok(true));
+    }
+
+    #[test]
+    fn synchronous_timeout_is_latched_across_rearms_until_removal() {
+        let limit = Duration::from_millis(1);
+        let port = HostWait::<1>::with_timeout(limit);
+        let registry = WaitRegistry::new(&port);
+        let mut handle = registry.register().unwrap();
+        let start = port.slots[0].lock().started.unwrap();
+        registry.notify();
+        handle.rearm().unwrap();
+        assert_eq!(port.slots[0].lock().started, Some(start));
+        while handle.park_if_armed().is_ok() {}
+        assert!(start.elapsed() >= limit);
+        assert_eq!(handle.rearm(), Err(WaitError::TimedOut));
+        assert!(!port.ticket(0).unwrap().cancel());
+        drop(handle);
+        let next = registry.register().unwrap();
+        assert_eq!(next.is_armed(), Ok(true));
+    }
 
     #[derive(Default)]
     struct Counter(AtomicUsize);
