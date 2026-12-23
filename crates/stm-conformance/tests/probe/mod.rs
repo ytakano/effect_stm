@@ -148,6 +148,16 @@ impl<const N: usize, const R: usize, const W: usize> Drop for Tx<'_, N, R, W> {
     }
 }
 
+impl<const N: usize, const R: usize, const W: usize> stm_spi::AttemptLog for Tx<'_, N, R, W> {
+    fn read_count(&self) -> usize {
+        self.scratch.log.reads().len()
+    }
+
+    fn write_count(&self) -> usize {
+        self.scratch.log.writes().len()
+    }
+}
+
 impl<const N: usize, const R: usize, const W: usize> Attempt for Tx<'_, N, R, W> {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         let cell = self.store.cells.get(slot).ok_or(Fault::OutOfBounds)?;

@@ -101,3 +101,11 @@ mod tests {
         check(norec);
     }
 }
+
+pub mod events;
+
+/// Bare-metal smoke entry point for a board or emulator harness.
+#[cfg(feature = "global-try")]
+pub fn wait_global() -> bool {
+    events::trial::<stm_backends::GlobalLock>() == Ok(true)
+}

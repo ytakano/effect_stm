@@ -8,12 +8,14 @@ mod hosted;
 mod pool;
 #[cfg(feature = "pool-diagnostic")]
 mod pool_diagnostic;
+mod wait;
 pub use hosted::*;
 use pool::PoolStore;
 pub use pool::{PoolStorage, growth::*};
 #[cfg(feature = "pool-diagnostic")]
 pub use pool_diagnostic::{PoolTimestamps, take_pool_begin_failures, take_pool_timestamps};
 use spi::{BindError, Handle, Store};
+pub use wait::{HostWait, WaitTicket};
 
 /// Low-level ownership SPI for independent backend tests and implementations.
 /// No SPI object can be recovered from an application database.

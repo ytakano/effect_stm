@@ -106,9 +106,17 @@ class ElfTests(unittest.TestCase):
         self.symbols.append(call + "::run_handwritten::<16, 8>")
         self.reports()
         elf.inspect_elf(self.out, *case)
-        self.reports(call + "::run::<16, 8>")
-        with self.assertRaises(ValueError):
-            elf.inspect_elf(self.out, *case)
+        self.reports(call + "::request_handwritten::<16, 8>")
+        elf.inspect_elf(self.out, *case)
+        for method in ("run", "request"):
+            self.reports(call + f"::{method}::<16, 8>")
+            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "unexpected RQ1 body"):
+                elf.inspect_elf(self.out, *case)
+        self.symbols[1] = f"probe::selected::<{ty}, 3, 1>"
+        self.symbols[-1] = call + "::run::<16, 8>"
+        self.reports(call + "::request_handwritten::<16, 8>")
+        with self.assertRaisesRegex(ValueError, "unexpected RQ1 body"):
+            elf.inspect_elf(self.out, "tl2-bounded", "transfer", "generated")
 
     def test_page_probes(self):
         unrolled = ["1: sub $0x1000,%rsp", "2: movq $0x0,(%rsp)", "3: sub $0x28,%rsp", "4: ret"]

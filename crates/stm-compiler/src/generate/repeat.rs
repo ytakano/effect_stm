@@ -87,7 +87,7 @@ fn loop_expression(
             let check = quote! {
                 if METERED { state.charge()?; }
                 let _count: primitive::u32 = #count;
-                if _count > #limit { return Err(Fault::OutOfBounds); }
+                if _count > #limit { return Err(BodyExit::Failure(Fault::OutOfBounds)); }
             };
             (check, quote!(_count))
         }

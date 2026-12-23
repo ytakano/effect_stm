@@ -19,24 +19,52 @@ REVISION = b"e" * 40
 
 
 def expansion(transactions, *, paired=False):
-    loop = "{ loop { self.body(&mut tx) } }" if paired else "{}"
-    extra = (
-        "fn body<A>() {} fn body_handwritten<A>() {} "
-        "fn run_inner_handwritten<const R: __p::usize, const W: __p::usize, const M: __p::bool,>() "
-        "{ loop { self.body_handwritten(&mut tx) } } "
-        "pub fn run_handwritten<const R: __p::usize, const W: __p::usize>() { "
-        "if policy.instruction_budget() >= K { self.run_inner_handwritten::<R, W, false>(cx, policy) } "
-        "else { self.run_inner::<R, W, true>(cx, policy) } } "
-    ) if paired else ""
-    return "".join(
-        f"pub mod {tx} {{ fn run_inner<const R: __p::usize, const W: __p::usize, const M: __p::bool>() {loop} {extra}"
-        "pub fn run_metered<const R: __p::usize, const W: __p::usize>() { "
-        "self.run_inner::<R, W, true>(cx, policy) } "
-        "pub fn run<const R: __p::usize, const W: __p::usize>() { "
-        "if policy.instruction_budget() >= K { self.run_inner::<R, W, false>(cx, policy) } "
-        "else { self.run_inner::<R, W, true>(cx, policy) } } }\n"
-        for tx in transactions
-    )
+    admission = """
+        if ::stm::retry::Admission::closed(&self.db.1) {
+            return __c::Report {
+                result: __r::Err(__c::Failure::Stm(::stm::Fault::WouldBlock),),
+                attempts: 0, conflicts: 0, reasons: [0; 5],
+                shortage: ::stm::__core::option::Option::None,
+            };
+        }
+    """
+    methods = """
+        fn body<A>() {}
+        fn run_inner<const R: __p::usize, const W: __p::usize, const M: __p::bool,>() {
+            loop {
+                let mut tx = __c::Tx::<_, M,>::begin(&mut attempt, db, policy);
+                self.body(&mut tx)
+            }
+        }
+        pub fn run_metered<const R: __p::usize, const W: __p::usize>() {
+            ADMISSION self.run_inner::<R, W, true>(cx, policy).report
+        }
+        pub fn run<const R: __p::usize, const W: __p::usize>() {
+            ADMISSION self.request(cx, policy).report
+        }
+        fn request<const R: __p::usize, const W: __p::usize>() {
+            if policy.instruction_budget() >= K { self.run_inner::<R, W, false>(cx, policy) } else { self.run_inner::<R, W, true>(cx, policy) }
+        }
+    """
+    if paired:
+        methods += """
+        fn body_handwritten<A>() {}
+        fn run_inner_handwritten<const R: __p::usize, const W: __p::usize, const M: __p::bool>() {
+            loop {
+                let mut tx = __c::Tx::<_, M,>::begin(&mut attempt, db, policy);
+                self.body_handwritten(&mut tx)
+            }
+        }
+        pub fn run_handwritten<const R: __p::usize, const W: __p::usize>() {
+            ADMISSION self.request_handwritten(cx, policy).report
+        }
+        fn request_handwritten<const R: __p::usize, const W: __p::usize>() {
+            if policy.instruction_budget() >= K { self.run_inner_handwritten::<R, W, false>(cx, policy) }
+            else { self.run_inner::<R, W, true>(cx, policy) }
+        }
+        """
+    methods = methods.replace("ADMISSION", admission)
+    return "".join(f"pub mod {tx} {{ {methods} }}\n" for tx in transactions)
 
 
 class AuditTest(unittest.TestCase):
@@ -160,10 +188,17 @@ class AuditTest(unittest.TestCase):
             ("self.body_handwritten(", "self.body("),
             ("self.body_handwritten(", "extra();self.body_handwritten("),
             ("run_inner_handwritten::<R, W, false>", "run_inner_handwritten::<R, W, true>"),
+            ("self.request_handwritten(", "self.request("),
+            ("self.request(", "self.request_handwritten("),
+            ("fn request_handwritten<", "fn missing<"),
+            ("run_inner_handwritten::<R, W, false>", "run_inner::<R, W, false>"),
+            ("\n            else { self.run_inner::<R, W, true>",
+             "\n            else { self.run_inner_handwritten::<R, W, true>"),
             ("pub mod swap_front", "pub mod other"),
         ]):
             self.fixture(False, codegen=True)
             self.out = Path(f"audit-{i}")
+            self.assertIn(old, self.tools["bodies"])
             self.tools["bodies"] = self.tools["bodies"].replace(old, new, 1)
             with self.subTest(old=old), self.assertRaises(SystemExit):
                 self.collect()
@@ -435,12 +470,19 @@ class AuditTest(unittest.TestCase):
         branches = "{ " + static + " } else { " + metered + " }"
         swapped = "{ " + metered + " } else { " + static + " }"
         for i, (entry, before, after) in enumerate([
-            ("run", branches, swapped),
-            ("run", branches, "{ " + static + " }"),
-            ("run", branches, "{ " + static + " } else { " + static + " }"),
-            ("run", ">= K", "> K"),
-            ("run", ">= K", ">= 1"),
+            ("request", branches, swapped),
+            ("request", branches, "{ " + static + " }"),
+            ("request", branches, "{ " + static + " } else { " + static + " }"),
+            ("request", ">= K", "> K"),
+            ("request", ">= K", ">= 1"),
+            ("request", "fn request<", "fn missing<"),
+            ("request", "fn request<", "fn request<T>() {} fn request<"),
             ("run", "pub fn run<", "pub fn missing<"),
+            ("run", "self.request(cx, policy).report", static + ".report"),
+            ("run", "self.request(cx, policy).report", "self.request(cx, policy)"),
+            ("run", "self.request(", "extra(); self.request("),
+            ("run_metered", "Admission::closed", "Admission::open"),
+            ("run_metered", "attempts: 0", "attempts: 1"),
             ("run_metered", "pub fn run_metered<", "pub fn missing<"),
             ("run_metered", metered, static),
         ]):
@@ -452,6 +494,34 @@ class AuditTest(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, rf"invalid budget dispatch for \w+::{entry}$"):
                         self.collect()
                     self.assertFalse((self.out / "hashes.json").exists())
+
+    def test_metering_reaches_the_attempt_and_body(self):
+        source = expansion(["transfer"])
+        for old, new in [("Tx::<_, M,>", "Tx::<_, false>"),
+                         ("self.body(", "self.other("),
+                         ("fn body<", "fn other<")]:
+            with self.subTest(old=old), self.assertRaises(SystemExit):
+                g05.check_expansion(source.replace(old, new), ["transfer"])
+
+    def test_layout_dispatch_cannot_skip_the_request_or_invert_the_static_branch(self):
+        for segmented in (False, True):
+            report = ("SegmentedReport{result:Err(SegmentedError::Stm(Error::WouldBlock))"
+                      if segmented else "Report{result:Err(Error::WouldBlock)")
+            body = ("self.body::<{METERED},>(&muttx,&mutstate,&mutterminal,_owner)"
+                    if segmented else "self.body::<{METERED}>(&muttx,&mutstate)")
+            code = ("pubfnrun<constR:usize>(self,cx:Context<{R},{W}>){"
+                    "if::stm::retry::Admission::closed(&self.watch){return" + report
+                    + ",attempts:0,conflicts:0,};}self.request(cx,policy).report}"
+                      "fnrequest<constR:usize>(){ifpolicy.instruction_budget()>=16u32{"
+                      "self.run_inner::<false,{R},{W}>(cx,policy)}else{"
+                      "self.run_inner::<true,{R},{W}>(cx,policy)}}"
+                      "fnrun_inner<constMETERED:primitive::bool,>(){" + body + "}")
+            g05.check_layout_dispatch("example", code, 16, segmented=segmented)
+            for old, new in [("self.request(", "self.other("), ("fnrequest", "fnother"),
+                             ("16u32", "17u32"), ("false", "true"), ("true", "false"),
+                             ("{METERED}", "true"), (body, body + ";" + body)]:
+                with self.subTest(old=old, segmented=segmented), self.assertRaises(SystemExit):
+                    g05.check_layout_dispatch("example", code.replace(old, new), 16, segmented=segmented)
 
     def test_approval_requires_review_of_this_binary(self):
         self.collect()

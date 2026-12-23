@@ -39,3 +39,46 @@ Awkernel でのタスク生成、計時、QEMU での競合やプリエンプシ
 実機評価にはLinux用のHX90とは別に、[Awkernel専用のx86マシン](../../plan/rust_stm_implementation_plan.md#awkernel専用のx86マシン)を用意します。
 移植後は固定長メモリプールとタスク間メッセージキューを候補に、[Awkernelの実機能への適用評価（RQ3）](../../plan/rust_stm_implementation_plan.md#77-awkernelの実機能への適用評価)を行う予定です。
 [リアルタイム性の本測定](../../plan/rust_stm_implementation_plan.md#710-リアルタイム性の評価)では、実機で周期タスクの優先度と競合条件を変え、応答時間、期限内成功率、締切超過率を比較します。
+
+## 非同期タスクの待機
+
+[Tasks](src/tasks.rs) はストアごとに固定数の Waker 格納先と通知用の `AtomicU32` を持ちます。
+[ホストでの模擬実行](examples/wait.rs)では、実行中と待機中のタスクへの通知、Waker の置換、
+複数枠の一斉通知、再利用後の遅延通知を検査します。
+
+```sh
+cargo +stable run --locked --manifest-path ports/awkernel/Cargo.toml --all-features --example wait
+cargo +stable test --locked --manifest-path ports/awkernel/Cargo.toml --all-features --all-targets
+```
+
+### Awkernel 側との接続手順
+
+Awkernel のリビジョン `e9ef59c88f6c232f633e6d9dcd1cbf9990bf743d` で
+`awkernel_async_lib/src/task.rs` と `scheduler/prioritized_fifo.rs` のソースを確認しました。
+この例では OS をリンクせず、ホストの Mutex と模擬タスクで順序を検査しています。
+
+1. OS 側で各 `Slot` を空の `Option<Waker>` で初期化します。例えば
+   `awkernel_lib::sync::mutex::Mutex` に格納し、`Slot::with` ごとにローカルの
+   `MCSNode::new()` を用意して `lock(&mut node)` のガード内で格納先を操作します。
+   移植先でプリエンプションと CPU 間の排他が保たれることを確認します。
+   ロック中の Waker 複製は参照数の増加だけで完了するものに限定します。複製、起床、破棄は
+   確保、休止、panic を伴わず有限の手順で完了する必要があります。所有する Waker が遅延通知の
+   終了までタスクの同一性を保ち、終了済みタスクへの通知は無害であることも必要です。
+2. 専用の配列と通知関数で `Tasks::new(slots, signal)` を構築して、
+   `db.with_waiters::<Q, _>(&tasks)` を使います。各タスクは専用の作業領域で
+   `run_async(&mut cx, policy, wait).await` を実行します。`awkernel_async_lib::spawn` で
+   起動する場合は `Send + 'static` を満たすようストアとポートの寿命を確保します。
+3. 更新後はビットを立て、事前確保した通知先へ `signal` でディスパッチを依頼します。
+   この関数は確保や休止を行わず、ディスパッチャの休止直前でも通知を保持する必要があります。
+   OS 側でこの通知経路を実装します。ISR は外部入力の通知だけを行い、STM 操作はタスクへ委ねます。
+4. タスク側で `dispatch` に現在の実行状態を渡します。ISR 内、外側の IRQ 禁止中、ロック保持中は
+   未処理ビットを残して失敗するので、タスクへ復帰して再実行します。通常は起床先の所有権を
+   確保して排他区間を抜けてから `wake()` を呼びます。実行中に届いた通知は次回処理します。
+5. Awkernel の `Task` の `ArcWake` 実装は `Waiting` を `Runnable` にします。
+   `Running` 中の通知は `need_sched` に記録し、`Poll::Pending` を返した直後に再度起床します。
+   タスク ID を保存し直して起床先を検索する処理は不要です。
+
+実機でのスケジューラ連携と割り当て上限は未検証です。特に `PrioritizedFIFO` の
+`invoke_preemption` は実行タスクの一覧を `Vec` に収集します。起床先の呼び出しを
+ディスパッチャに分けても、タスク生成、実行キュー、Future の自己起床を含むシステム全体の
+無割り当ては保証できません。実機に合わせて事前確保と起床処理の検証が必要です。

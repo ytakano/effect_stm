@@ -9,7 +9,7 @@ use stm_ir::{
     CompareOp, Comparison, Definitions, StructDef, Type, Value as Literal,
     containers::{Binary, Kind, MAX_EXPRESSION_DEPTH, Method, Operation, Step, Store, Ty},
 };
-use stm_spi::Fault;
+use stm_spi::{BodyExit, Fault};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
@@ -834,6 +834,18 @@ impl<'a> Model<'a> {
         inputs: &[Value],
         observer: &mut impl Observer,
     ) -> Result<Value> {
+        self.run_body(signature, code, inputs, observer)
+            .map_err(|exit| exit.into_error(Failure::Stm(Fault::WouldBlock)))
+    }
+
+    /// Preserve condition waits separately from collection and observer errors.
+    pub fn run_body(
+        &mut self,
+        signature: &[Ty],
+        code: &[Step],
+        inputs: &[Value],
+        observer: &mut impl Observer,
+    ) -> std::result::Result<Value, BodyExit<Failure>> {
         let defs = self.schema.definitions();
         // Every shared value or array has at least one element.
         if self
@@ -846,14 +858,14 @@ impl<'a> Model<'a> {
                 .zip(inputs)
                 .all(|(&t, v)| v.matches(t, defs, self.symbols))
         {
-            return Err(Failure::Invalid);
+            return Err(Failure::Invalid.into());
         }
         let mut pending = self.clone();
         let mut regs = Vec::with_capacity(code.len());
         let Exit::Return(_, value) =
             pending.block(signature, code, inputs, observer, &mut regs, 0)?
         else {
-            return Err(Failure::Invalid);
+            return Err(Failure::Invalid.into());
         };
         self.fields = pending.fields;
         Ok(value)
@@ -867,9 +879,9 @@ impl<'a> Model<'a> {
         observer: &mut impl Observer,
         regs: &mut Vec<(Ty, Value)>,
         depth: usize,
-    ) -> Result<Exit> {
+    ) -> std::result::Result<Exit, BodyExit<Failure>> {
         if depth >= MAX_EXPRESSION_DEPTH {
-            return Err(Failure::Invalid);
+            return Err(Failure::Invalid.into());
         }
         let defs = self.schema.definitions();
         for step in code {
@@ -895,11 +907,11 @@ impl<'a> Model<'a> {
                     Literal::I64(n) => (Ty::Value(Type::I64), Value::I64(n)),
                     Literal::F32Bits(n) => (Ty::Value(Type::F32), Value::F32Bits(n)),
                     Literal::F64Bits(n) => (Ty::Value(Type::F64), Value::F64Bits(n)),
-                    _ => return Err(Failure::Invalid),
+                    _ => return Err(Failure::Invalid.into()),
                 },
                 Step::Project(i, name) => {
                     let Value::Struct { id, fields } = &reg(*i)?.1 else {
-                        return Err(Failure::Invalid);
+                        return Err(Failure::Invalid.into());
                     };
                     let def = defs.structure(*id).ok_or(Failure::Invalid)?;
                     let n = def
@@ -931,7 +943,7 @@ impl<'a> Model<'a> {
                         *ty
                     };
                     if rhs != *other || *ty == Ty::Unit {
-                        return Err(Failure::Invalid);
+                        return Err(Failure::Invalid.into());
                     }
                     x.binary(*ty, *op, y, defs)?
                 }
@@ -947,7 +959,7 @@ impl<'a> Model<'a> {
                         Value::U32(n) => Value::U32(!n),
                         Value::I64(n) => Value::I64(!n),
                         Value::U64(n) => Value::U64(!n),
-                        _ => return Err(Failure::Invalid),
+                        _ => return Err(Failure::Invalid.into()),
                     };
                     (*ty, v)
                 }
@@ -960,7 +972,7 @@ impl<'a> Model<'a> {
                         Value::I64(n) => n.checked_neg().map(Value::I64),
                         Value::F32Bits(n) => Some(Value::F32Bits(n ^ (1 << 31))),
                         Value::F64Bits(n) => Some(Value::F64Bits(n ^ (1 << 63))),
-                        _ => return Err(Failure::Invalid),
+                        _ => return Err(Failure::Invalid.into()),
                     }
                     .ok_or(Failure::Stm(Fault::Arithmetic))?;
                     (*ty, v)
@@ -969,11 +981,11 @@ impl<'a> Model<'a> {
                 Step::Index { field, index } => {
                     let d = self.schema.fields().get(*field).ok_or(Failure::Invalid)?;
                     let Kind::Value(_, Some(count)) = d.kind else {
-                        return Err(Failure::Invalid);
+                        return Err(Failure::Invalid.into());
                     };
                     let i = reg(*index)?.1.word()?;
                     if i >= count {
-                        return Err(Failure::Stm(Fault::OutOfBounds));
+                        return Err(Failure::Stm(Fault::OutOfBounds).into());
                     }
                     (WORD, Value::U32(i))
                 }
@@ -989,10 +1001,10 @@ impl<'a> Model<'a> {
                             tag: *tag,
                             fields,
                         },
-                        _ => return Err(Failure::Invalid),
+                        _ => return Err(Failure::Invalid.into()),
                     };
                     if !value.matches(*ty, defs, self.symbols) {
-                        return Err(Failure::Invalid);
+                        return Err(Failure::Invalid.into());
                     }
                     (*ty, value)
                 }
@@ -1014,7 +1026,7 @@ impl<'a> Model<'a> {
                     regs.truncate(base);
                     match exit {
                         Exit::Return(ty, value) if ty == *output => (ty, value),
-                        _ => return Err(Failure::Invalid),
+                        _ => return Err(Failure::Invalid.into()),
                     }
                 }
                 Step::Match {
@@ -1030,19 +1042,19 @@ impl<'a> Model<'a> {
                         fields,
                     } = value
                     else {
-                        return Err(Failure::Invalid);
+                        return Err(Failure::Invalid.into());
                     };
                     let def = defs.enumeration(*id).ok_or(Failure::Invalid)?;
                     if actual != id
                         || *ty != Ty::Value(Type::Enum(*id))
                         || arms.len() != def.variants.len()
                     {
-                        return Err(Failure::Invalid);
+                        return Err(Failure::Invalid.into());
                     }
                     let arm = arms.get(*tag).ok_or(Failure::Invalid)?;
                     let payload = &def.variants[*tag].fields;
                     if fields.len() != payload.len() {
-                        return Err(Failure::Invalid);
+                        return Err(Failure::Invalid.into());
                     }
                     let base = regs.len();
                     let fields = fields.clone();
@@ -1057,7 +1069,7 @@ impl<'a> Model<'a> {
                     match exit {
                         Exit::Return(..) => return Ok(exit),
                         Exit::Yield(t, v) if *output == Some(t) && t != Ty::Unit => (t, v),
-                        _ => return Err(Failure::Invalid),
+                        _ => return Err(Failure::Invalid.into()),
                     }
                 }
                 Step::Yield(i) => {
@@ -1066,22 +1078,23 @@ impl<'a> Model<'a> {
                 }
                 Step::Guard(i, code) => {
                     if reg(*i)?.1.boolean()? {
-                        let fault = match code {
-                            Some(k) => Fault::Aborted(reg(*k)?.1.word()?),
-                            None => Fault::WouldBlock,
-                        };
-                        return Err(Failure::Stm(fault));
+                        return Err(match code {
+                            Some(k) => Failure::Stm(Fault::Aborted(reg(*k)?.1.word()?)).into(),
+                            None => BodyExit::Retry,
+                        });
                     }
                     unit
                 }
                 Step::Check(i) => {
                     if !reg(*i)?.1.boolean()? {
-                        return Err(Failure::Stm(Fault::WouldBlock));
+                        return Err(BodyExit::Retry);
                     }
                     unit
                 }
-                Step::Abort(i) => return Err(Failure::Stm(Fault::Aborted(reg(*i)?.1.word()?))),
-                Step::Retry => return Err(Failure::Stm(Fault::WouldBlock)),
+                Step::Abort(i) => {
+                    return Err(Failure::Stm(Fault::Aborted(reg(*i)?.1.word()?)).into());
+                }
+                Step::Retry => return Err(BodyExit::Retry),
                 Step::Return(i) => {
                     let (ty, v) = reg(*i)?;
                     return Ok(Exit::Return(*ty, v.clone()));

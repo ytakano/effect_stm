@@ -254,7 +254,7 @@ fn emit(
         });
         quote! {
             pub mod #name {
-                use #runtime::{Attempt, AttemptState, Backend, Error, Fault, Policy, Report};
+                use #runtime::{Attempt, AttemptState, Backend, Error, Fault, Policy, Report, spi::BodyExit};
                 use #runtime::__core::{convert::TryFrom, ops::ControlFlow, primitive, ptr, result::Result::{self, Ok, Err}};
                 #[allow(unused_imports)]
                 use super::#seal::EnumValue as _EnumValue;
@@ -268,7 +268,6 @@ fn emit(
     // Keep the outer scope free of imports that could collide with a
     // transaction name, including primitive names and runtime aliases.
     let u32 = quote!(#runtime::__core::primitive::u32);
-    let result = quote!(#runtime::__core::result::Result);
     quote! {
         pub mod #name {
             #(#types)*
@@ -287,15 +286,6 @@ fn emit(
                 scratch: B::Scratch<{ R }, { W }>,
             }
 
-            impl<B: #runtime::Rebase, const N: #usize, P, D> Stm<B, { N }, P, D> {
-                /// Reset version metadata after all requests have ended.
-                /// On success acquire new handles and bind new calls.
-                /// On error the store is unchanged and must stay offline.
-                pub fn rebase(&mut self) -> #result<(), #runtime::RebaseError> {
-                    <B as #runtime::Rebase>::rebase::<{ N }>(&mut self.store)
-                }
-            }
-
             impl<B: #runtime::Backend, const R: #usize, const W: #usize> Context<B, { R }, { W }> {
                 pub fn new() -> Self {
                     Self { scratch: B::scratch() }
@@ -307,6 +297,103 @@ fn emit(
             }
 
             #(#transactions)*
+        }
+    }
+}
+
+pub(crate) fn waiter_controls(rt: &TokenStream, watch: TokenStream) -> TokenStream {
+    quote! {
+        /// Stop admission and wake registered callers before joining them.
+        pub fn close_waiters(&self) {
+            #rt::Notify::close(&#watch);
+        }
+        pub fn waiters_closed(&self) -> #rt::__core::primitive::bool {
+            #rt::Notify::is_closed(&#watch)
+        }
+    }
+}
+
+/// The NoWait hooks are no-ops. A failed waiting rebase stays closed.
+pub(crate) fn rebase_method(
+    rt: &TokenStream,
+    watch: TokenStream,
+    rebase: TokenStream,
+) -> TokenStream {
+    let result = quote!(#rt::__core::result::Result);
+    quote! {
+        /// Reset version metadata after all requests have ended. Reopen only
+        /// on success, then obtain fresh handles and resolve parked rights.
+        /// On error the store must stay offline.
+        pub fn rebase(&mut self) -> #result<(), #rt::RebaseError> {
+            #rt::Notify::close(&#watch);
+            if !#rt::Notify::is_idle(&#watch) {
+                return #result::Err(#rt::RebaseError::Registered);
+            }
+            #rebase?;
+            #rt::Notify::reopen(&mut #watch);
+            #result::Ok(())
+        }
+    }
+}
+
+pub(crate) fn waiting_management(
+    rt: &TokenStream,
+    watch: TokenStream,
+    db: TokenStream,
+) -> TokenStream {
+    let seg = quote!(#rt::segmented);
+    let registry = quote!(#rt::WaitRegistry<__Port,{__Q}>);
+    quote! {
+        pub fn management(&self) -> <S as #seg::WaitManage<#registry>>::Management<'_>
+        where S:#seg::WaitManage<#registry> {
+            #seg::WaitManage::wait_management(&#db, &#watch)
+        }
+        pub fn resume_growth(&mut self) -> #rt::retry::ResumeResult<
+            <S as #seg::WaitResume<#registry>>::Right<'_>
+        > where S:#seg::WaitResume<#registry> {
+            #seg::WaitResume::wait_resume(&mut #db, &#watch)
+        }
+    }
+}
+
+/// The pending closure owns only the bound call and the context borrow.
+/// A fresh request reacquires every attempt and resets all local state.
+pub(crate) fn poll_method(
+    rt: &TokenStream,
+    context: TokenStream,
+    report: TokenStream,
+    attempt: TokenStream,
+    registry: TokenStream,
+) -> TokenStream {
+    let p = quote!(#rt::__core::primitive);
+    quote! {
+        pub fn poll<'w, const R:#p::usize, const W:#p::usize>(
+            self, cx:&'w mut #context, policy:#rt::Policy, wait:#rt::WaitPolicy
+        ) -> #rt::WaitPoll<'w,__Port,{__Q},
+            impl #rt::__core::ops::FnMut()->#rt::retry::Request<#report> + 'w, #report>
+        where 's:'w, for<'t> #attempt: #rt::AttemptLog
+        {
+            #rt::retry::poll(#registry, wait, move || self.request(cx,policy))
+        }
+
+        /// Park the calling task between requests. Only call from a context
+        /// where the port allows sleeping, with no locks needed for progress.
+        pub fn run_wait<const R:#p::usize, const W:#p::usize>(
+            self, cx:&mut #context, policy:#rt::Policy, wait:#rt::WaitPolicy
+        ) -> #rt::WaitReport<#report>
+        where __Port:#rt::spi::ParkPort<{__Q}>, for<'t> #attempt: #rt::AttemptLog
+        {
+            #rt::retry::run_wait(#registry, wait, move || self.request(cx,policy))
+        }
+
+        /// Submit on the first poll, then resubmit at most once per poll.
+        /// Dropping a pending future unregisters it and releases the context.
+        pub fn run_async<'w, const R:#p::usize, const W:#p::usize>(
+            self, cx:&'w mut #context, policy:#rt::Policy, wait:#rt::WaitPolicy
+        ) -> impl #rt::__core::future::Future<Output=#rt::WaitReport<#report>> + 'w
+        where 's:'w, __Port:#rt::spi::WakerPort<{__Q}>, for<'t> #attempt: #rt::AttemptLog
+        {
+            #rt::retry::run_async(#registry, wait, move || self.request(cx,policy))
         }
     }
 }
@@ -465,8 +552,9 @@ fn transaction(
         pub struct Bounds<M>(#runtime::__core::marker::PhantomData<M>);
         #implementations
 
-        pub struct Call<'s, B: Backend, const N: primitive::usize #param> {
+        pub struct Call<'s, B: Backend, const N: primitive::usize #param, H=#runtime::NoWait> {
             db: &'s B::Store<{ N }>,
+            watch: H,
             #marker
             #fields
         }
@@ -476,7 +564,15 @@ fn transaction(
             db: &'s super::Stm<B, { N }, #reservation, impl #runtime::__core::marker::Sized>, #params
         ) -> Result<Call<'s, B, { N } #param>, Error> {
             #checks
-            Ok(Call { db: &db.store, #init #bindings })
+            Ok(Call { db: &db.store, watch:#runtime::NoWait, #init #bindings })
+        }
+
+        #bind_lint
+        pub fn bind_wait<'s, B: Backend, const N: primitive::usize #param, const Q:primitive::usize,T:#runtime::spi::WaitPort<{Q}>>(
+            db: &'s super::Stm<B,{N},#reservation,impl #runtime::__core::marker::Sized,#runtime::WaitRegistry<T,{Q}>>, #params
+        ) -> Result<Call<'s,B,{N} #param,&'s #runtime::WaitRegistry<T,{Q}>>,Error> {
+            #checks
+            Ok(Call { db:&db.store, watch:&db.watch, #init #bindings })
         }
 
     }
@@ -528,12 +624,36 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
     let constants = bounds(program);
     let result = rust_type(program, program.result_type());
     let body = body(program);
+    let cx = quote!(super::Context<B,{R},{W}>);
+    let report = quote!(Report<#result>);
+    let attempt = quote!(B::Tx<'t, { N }, { R }, { W }>);
+    let watch = quote!(where for<'t> H:#runtime::retry::Watch<#attempt>);
+    let poll = poll_method(
+        runtime,
+        cx.clone(),
+        report.clone(),
+        attempt,
+        quote!(self.watch),
+    );
     quote! {
         #bound_type { #constants }
-        impl<B: Backend, const N: primitive::usize> Call<'_, B, { N } #specialization> {
+        impl<'s,B:Backend,const N:primitive::usize,const __Q:primitive::usize,__Port:#runtime::spi::WaitPort<{__Q}>>
+            Call<'s,B,{N} #specialization,&'s #runtime::WaitRegistry<__Port,{__Q}>> {
+            #poll
+        }
+        impl<B: Backend, const N: primitive::usize,H> Call<'_, B, { N } #specialization,H> {
             pub fn run<const R: primitive::usize, const W: primitive::usize>(
-                self, cx: &mut super::Context<B, { R }, { W }>, policy: Policy,
-            ) -> Report<#result> {
+                self, cx: &mut #cx, policy: Policy,
+            ) -> #report #watch {
+                if #runtime::retry::Admission::closed(&self.watch) {
+                    return Report{result:Err(Error::WouldBlock),attempts:0,conflicts:0};
+                }
+                self.request(cx,policy).report
+            }
+
+            fn request<const R: primitive::usize, const W: primitive::usize>(
+                &self, cx:&mut #cx, policy:Policy,
+            ) -> #runtime::retry::Request<#report> #watch {
                 if policy.instruction_budget() >= #k {
                     self.run_inner::<false, { R }, { W }>(cx, policy)
                 } else {
@@ -542,22 +662,30 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
             }
 
             fn run_inner<const METERED: primitive::bool, const R: primitive::usize, const W: primitive::usize>(
-                self, cx: &mut super::Context<B, { R }, { W }>, policy: Policy,
-            ) -> Report<#result> {
+                &self, cx: &mut #cx, policy: Policy,
+            ) -> #runtime::retry::Request<#report> #watch {
+                use #runtime::__core::option::Option::{None,Some};
                 let mut state = policy.start();
                 loop {
+                    let mut retry=None;
                     let outcome = match B::begin::<{ N }, { R }, { W }>(self.db, &mut cx.scratch) {
                         Err(fault) => Err(fault),
-                        Ok(mut tx) => match self.body::<{ METERED }>(&mut tx, &mut state) {
-                            Ok(value) => Attempt::commit(tx).map(|()| value),
-                            Err(fault) => {
-                                Attempt::abort(tx);
-                                Err(fault)
+                        Ok(mut tx) => {
+                            let before=#runtime::retry::Watch::reads(&self.watch,&tx);
+                            match self.body::<{ METERED }>(&mut tx, &mut state) {
+                                Ok(value) => #runtime::retry::Watch::commit(&self.watch,tx).map(|()| value),
+                                Err(exit) => {
+                                    if let BodyExit::Retry=exit {
+                                        retry=Some(#runtime::retry::Watch::reads(&self.watch,&tx)>before);
+                                    }
+                                    Attempt::abort(tx);
+                                    Err(exit.into_error(Fault::WouldBlock))
+                                }
                             }
-                        },
+                        }
                     };
                     match state.finish(outcome) {
-                        ControlFlow::Break(report) => return report,
+                        ControlFlow::Break(report) => return #runtime::retry::Request{report,retry},
                         ControlFlow::Continue(next) => state = next,
                     }
                 }
@@ -566,7 +694,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
             #[inline]
             fn body<const METERED: primitive::bool>(
                 &self, _tx: &mut impl Attempt, state: &mut AttemptState,
-            ) -> Result<#result, Fault> {
+            ) -> Result<#result, BodyExit<Fault>> {
                 #body
             }
         }
@@ -690,7 +818,7 @@ fn expression(
             let index = value(index);
             quote!({
                 let index=#index;
-                if index>=#len {return Err(Fault::OutOfBounds);}
+                if index>=#len {return Err(BodyExit::Failure(Fault::OutOfBounds));}
                 index.checked_add(1).ok_or(Fault::OutOfBounds)?
             })
         }
@@ -746,7 +874,7 @@ fn expression(
             let index = value(index);
             quote!({
                 let index = #index;
-                if index >= #len {return Err(Fault::OutOfBounds);}
+                if index >= #len {return Err(BodyExit::Failure(Fault::OutOfBounds));}
                 let offset = <primitive::usize as TryFrom<primitive::u32>>::try_from(index)
                     .map_err(|_| Fault::OutOfBounds)?;
                 #scale
@@ -762,7 +890,7 @@ fn expression(
                 };
                 quote!({
                     let code=Attempt::read(_tx,#reg)?;
-                    if code>#len {return Err(Fault::OutOfBounds);}
+                    if code>#len {return Err(BodyExit::Failure(Fault::OutOfBounds));}
                     code
                 })
             } else {
@@ -1055,7 +1183,7 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             }
             Instruction::Check(v) => {
                 let v = value(v);
-                code.extend(quote!(if !#v { return Err(Fault::WouldBlock); }));
+                code.extend(quote!(if !#v { return Err(BodyExit::Retry); }));
             }
             Instruction::Return(v) => {
                 let v = value(v);
@@ -1067,9 +1195,9 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             }
             Instruction::Abort(v) => {
                 let v = value(v);
-                code.extend(quote!(return Err(Fault::Aborted(#v));));
+                code.extend(quote!(return Err(BodyExit::Failure(Fault::Aborted(#v)));));
             }
-            Instruction::Retry => code.extend(quote!(return Err(Fault::WouldBlock);)),
+            Instruction::Retry => code.extend(quote!(return Err(BodyExit::Retry);)),
         }
     }
     code
@@ -1130,16 +1258,16 @@ fn node_access(
                 unreachable!()
             };
             let word = value(program, reference);
-            quote!(if #word > #len {return Err(Fault::OutOfBounds);})
+            quote!(if #word > #len {return Err(BodyExit::Failure(Fault::OutOfBounds));})
         }
         (Instruction::ReadNode { .. }, CheckBool(j)) => {
             let word = raw(j);
-            quote!(if #word > 1 {return Err(Fault::OutOfBounds);})
+            quote!(if #word > 1 {return Err(BodyExit::Failure(Fault::OutOfBounds));})
         }
         (Instruction::ReadNode { .. }, CheckSmall(f)) => {
             let word = raw(f.word);
             let max = small_word_mask(f.ty);
-            quote!(if #word > #max {return Err(Fault::OutOfBounds);})
+            quote!(if #word > #max {return Err(BodyExit::Failure(Fault::OutOfBounds));})
         }
         (Instruction::ReadNode { dst, .. }, Restore(f)) => {
             let reg = register(dst + f.register);

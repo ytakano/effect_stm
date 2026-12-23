@@ -7,15 +7,22 @@ use core::ops::ControlFlow;
 
 pub mod containers;
 mod pool;
+#[doc(hidden)]
+pub mod retry;
 pub mod segmented;
+mod wait;
 #[doc(hidden)]
 pub use pool::PoolKind;
 pub use pool::{Bitmap, FreeList, HierarchicalBitmap, PoolPolicy, WorkerFreeList};
+pub use retry::{WaitPending, WaitPolicy, WaitPoll, WaitReport, WaitStats};
 #[cfg(feature = "explicit-layout")]
 pub use segmented::SegmentedPool;
 pub use segmented::{Indexed, PoolOwner, SegmentedError, SegmentedPolicy, SegmentedReport};
+pub use wait::{NoWait, Notify, WaitError, WaitHandle, WaitRegistry};
 
-pub use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Rebase, RebaseError};
+pub use stm_spi::{
+    Attempt, AttemptLog, Backend, ConflictReason, Counters, Fault, Rebase, RebaseError,
+};
 
 /// Low-level contracts for backends and generated code. These physical
 /// reservation types never grant access to a generated application's store.

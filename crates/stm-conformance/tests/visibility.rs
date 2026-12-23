@@ -337,6 +337,51 @@ fn main() {{}}
         " }".repeat(253),
     );
     package.check_source("names_and_depth", &nested, None);
+    let waiting = r#"#![no_implicit_prelude]
+::renamed::stm_module! {
+    pub mod direct {
+        pub transaction take(x:Var<u32>)->u32 { check(read(x)!=0); read(x) }
+    }
+}
+::renamed::stm_module! {
+    pub mod shared {
+        pub struct Q { value:u32 }
+        pub shared { x:u32 = 0 }
+        pub transaction take()->u32 { check(read(x)!=0); read(x) }
+    }
+}
+fn test<B: ::renamed::Backend,P: ::renamed::spi::WaitPort<1>>(p:P, other:P)
+where for<'t> B::Tx<'t,1,1,1>: ::renamed::AttemptLog {
+    let policy=::renamed::Policy::max_attempts(1).unwrap();
+    let wait=::renamed::WaitPolicy::max_resubmissions(2);
+    let db=direct::Stm::<B>::with_layout(direct::Layout::fixed([0u32])).unwrap().with_waiters::<1,_>(p);
+    let mut cx=direct::Context::<B,1,1>::new();
+    let call=direct::take::bind_wait(&db,db.values().at(0).unwrap()).unwrap();
+    let _=call.poll(&mut cx,policy,wait);
+    let store=shared::Stm::<B>::new().unwrap();
+    let _=shared::take::bind::<_>(&store).unwrap();
+    let _=shared::take::bind::<::renamed::containers::Static<B,1,1,0,1>>(&store).unwrap();
+    let store=store.with_waiters::<1,_>(other);
+    let mut shared_cx=shared::Context::<B,1,1>::new();
+    let _=shared::take::bind::<_>(&store).unwrap().poll(&mut shared_cx,policy,wait);
+}
+fn main() {}"#;
+    package.check_source("waiting", waiting, None);
+    package.check_source(
+        "waiting_bypass",
+        &waiting
+            .replace(
+                "let call=direct::take::bind_wait",
+                "let call=direct::take::bind",
+            )
+            .replace("let _=call.poll(&mut cx,policy,wait);", ""),
+        Some(("E0308", "mismatched types")),
+    );
+    package.check_source(
+        "waiting_registry",
+        &waiting.replace("let _=call.poll", "let _=&db.watch; let _=call.poll"),
+        Some(("E0616", "`watch`")),
+    );
     for (name, body, expected) in [
         (
             "pool_api",

@@ -562,6 +562,25 @@ impl<
     D: Diagnostics,
     const OVERWRITE: bool,
     L: Layout<Cell>,
+> stm_spi::AttemptLog for Tx<'_, N, R, W, H, D, OVERWRITE, L>
+{
+    fn read_count(&self) -> usize {
+        self.scratch.log.reads().len()
+    }
+
+    fn write_count(&self) -> usize {
+        self.scratch.log.writes().len()
+    }
+}
+
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    D: Diagnostics,
+    const OVERWRITE: bool,
+    L: Layout<Cell>,
 > Attempt for Tx<'_, N, R, W, H, D, OVERWRITE, L>
 {
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {

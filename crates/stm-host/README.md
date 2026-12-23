@@ -4,6 +4,9 @@
 `Stm::<B>::hosted(stm_host::Host)` にバイト予算を設定する。通常の `run` は区画を増やさない。
 [自動拡張](#空き不足からの拡張と再投入)には `run_with_growth`、手動の追加や回収には `db.management()` を使う。
 
+固定長と区画版のどちらでも、[条件待ち](../../docs/retry.md)には `HostWait` を使える。
+待機中の取引を起こす更新、タイムアウトと取消し、保守時の受付停止も同ガイドを参照。
+
 次の例は `stm` の `macros` と `stm-backends` の `tl2-bounded` を有効にし、`stm-host` を使う。
 初期公開数は0で、最初の追加時に1区画を公開する。構築前に `initial_bytes()` で初期費用、
 `maximum_bytes()` で最大公開数までの共有予算を調べられる。

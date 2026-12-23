@@ -10,7 +10,7 @@ use std::{cmp::Ordering, num::NonZeroU32};
 use stm_ir::{
     Argument, CompareOp, Expression, Instruction, Location, Type, Value, VerifiedProgram,
 };
-use stm_spi::Fault;
+use stm_spi::{BodyExit, Fault};
 
 /// Arguments in declaration order, after checking handle ownership and bounds.
 #[derive(Clone, Debug)]
@@ -212,6 +212,10 @@ pub trait Store {
     fn read(&mut self, slot: usize) -> Result<u32, Fault>;
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault>;
     fn abort(&mut self, fault: Fault);
+    /// Observe why a body stopped, before mapping a condition wait to WouldBlock.
+    fn abort_body(&mut self, exit: BodyExit<Fault>) {
+        self.abort(exit.into_error(Fault::WouldBlock));
+    }
     fn commit(&mut self) -> Result<(), Fault>;
 }
 
@@ -487,9 +491,9 @@ fn checked_request(
         let result = store.begin().and_then(|()| {
             match evaluate(program, inputs, store, budget, shortage, segmented_worker) {
                 Ok(value) => store.commit().map(|()| value),
-                Err(fault) => {
-                    store.abort(fault);
-                    Err(fault)
+                Err(exit) => {
+                    store.abort_body(exit);
+                    Err(exit.into_error(Fault::WouldBlock))
                 }
             }
         });
@@ -935,7 +939,7 @@ fn evaluate(
     mut budget: u32,
     shortage: &mut Option<u32>,
     segmented_worker: usize,
-) -> Result<Output, Fault> {
+) -> Result<Output, BodyExit<Fault>> {
     let mut initial_free = None;
     let slot = |i: usize| match inputs[i] {
         Input::Slot(s) => s,
@@ -1182,7 +1186,7 @@ fn evaluate(
                 let (base, len, fields) = arena(i);
                 let code = word(r);
                 if code == 0 || code > len {
-                    return Err(Fault::OutOfBounds);
+                    return Err(Fault::OutOfBounds.into());
                 }
                 let first = base as u128 + 1 + u128::from(code - 1) * fields as u128;
                 let field = match expr {
@@ -1203,12 +1207,12 @@ fn evaluate(
                 };
                 let offset = word(index);
                 if offset >= len {
-                    return Err(Fault::OutOfBounds);
+                    return Err(Fault::OutOfBounds.into());
                 }
                 let width = word_count(program, ty) as u128;
                 let first = base as u128 + u128::from(offset) * width;
                 if first + width - 1 > usize::MAX as u128 {
-                    return Err(Fault::OutOfBounds);
+                    return Err(Fault::OutOfBounds.into());
                 }
                 slots[dst] = first as usize;
             }
@@ -1229,7 +1233,7 @@ fn evaluate(
                     Expression::Node(i, index) => {
                         let code = u64::from(word(index)) + 1;
                         if code > u64::from(arena(i).1) {
-                            return Err(Fault::OutOfBounds);
+                            return Err(Fault::OutOfBounds.into());
                         }
                         Scalar::U32(code as u32)
                     }
@@ -1240,7 +1244,7 @@ fn evaluate(
                         if let stm_ir::Type::Ref(i) = program.registers()[dst]
                             && data > arena(i).1
                         {
-                            return Err(Fault::OutOfBounds);
+                            return Err(Fault::OutOfBounds.into());
                         }
                         Scalar::U32(data)
                     }
@@ -1283,7 +1287,7 @@ fn evaluate(
                     Expression::CheckedDiv(a, b) | Expression::CheckedRem(a, b) => {
                         let (a, b) = (number(a), number(b));
                         if b == 0 {
-                            return Err(Fault::Arithmetic);
+                            return Err(Fault::Arithmetic.into());
                         }
                         // Both division and remainder require a representable quotient.
                         let quotient = Scalar::checked(ty, a / b)?;
@@ -1297,7 +1301,7 @@ fn evaluate(
                         let (a, b) = (number(a), word(b));
                         let width = ty.integer_bits().expect("verified integer");
                         if b >= width {
-                            return Err(Fault::Arithmetic);
+                            return Err(Fault::Arithmetic.into());
                         }
                         let shifted = if matches!(expr, Expression::CheckedShl(..)) {
                             a << b
@@ -1324,7 +1328,7 @@ fn evaluate(
             }
             Instruction::Check(v) => {
                 if value(v) == Scalar::Bool(false) {
-                    return Err(Fault::WouldBlock);
+                    return Err(BodyExit::Retry);
                 }
             }
             Instruction::Return(v) | Instruction::Yield(v) => {
@@ -1386,11 +1390,11 @@ fn evaluate(
                 registers[dst] = result;
                 pc = end;
             }
-            Instruction::Abort(v) => return Err(Fault::Aborted(word(v))),
-            Instruction::Retry => return Err(Fault::WouldBlock),
+            Instruction::Abort(v) => return Err(Fault::Aborted(word(v)).into()),
+            Instruction::Retry => return Err(BodyExit::Retry),
         }
     }
-    Err(Fault::Budget)
+    Err(Fault::Budget.into())
 }
 
 fn operand(v: Value, inputs: &[Input], registers: &[Scalar], payloads: &[Vec<Scalar>]) -> Scalar {

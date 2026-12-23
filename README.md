@@ -24,6 +24,9 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
 ワーカー別の `Context::<B>::new()` はモジュール内の取引に必要なログ容量を自動で選びます。
 
 - [送金と失敗時のロールバック](docs/shared.md#送金と実行時初期化)では、入金先の加算に失敗した後も同じ作業領域を使います。
+- [条件待ちと非同期実行](docs/retry.md)では、空のキューに仕事が届くまで `retry()` で待ちます。
+  イベントループ、同期の `run_wait`、非同期の `run_async` で同じ取引を使えます。
+  [検証と計測結果](docs/retry_validation.md)には通常の `run` への影響と待機に必要な資源をまとめています。
 - [コンテナの合成](docs/shared.md#コンテナを組み合わせる)では、Queue・Deque・List・Map・Set と値を同時に更新します。
   [仕事の登録と辞書の例](crates/stm-conformance/examples/dispatch.rs)を
   `cargo +stable run --locked -p stm-conformance --example dispatch` で実行できます。

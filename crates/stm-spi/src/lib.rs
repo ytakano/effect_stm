@@ -6,10 +6,14 @@
 #[cfg(not(target_has_atomic = "32"))]
 compile_error!("EffectSTM requires 32-bit atomic operations");
 
+mod attempt_log;
 mod log;
 mod segmented;
+mod wait;
+pub use attempt_log::AttemptLog;
 pub use log::{Entry, Log, Read, SharedRead};
 pub use segmented::{BeginError, SegmentGuard, SegmentedBackend, SegmentedRebase, SegmentedStore};
+pub use wait::{InterruptPort, ParkPort, WaitInterrupt, WaitPort, WakerPort};
 
 /// The stage at which an attempt encountered contention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,6 +25,32 @@ pub enum ConflictReason {
     Validation,
 }
 
+/// Why a transaction body stopped without returning a value. Only an
+/// explicit retry or a failed check requests a condition wait. In particular,
+/// a fixed pool can fail with `Failure(Fault::WouldBlock)`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BodyExit<E> {
+    Retry,
+    Failure(E),
+}
+
+impl<E> From<E> for BodyExit<E> {
+    fn from(error: E) -> Self {
+        Self::Failure(error)
+    }
+}
+
+impl<E> BodyExit<E> {
+    /// Map condition waits to the caller's non-waiting error representation.
+    #[inline]
+    pub fn into_error(self, retry: E) -> E {
+        match self {
+            Self::Retry => retry,
+            Self::Failure(error) => error,
+        }
+    }
+}
+
 /// A failure of one attempt, including failures in the transaction body.
 /// Only `Conflict` allows another attempt with the same input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,7 +58,7 @@ pub enum Fault {
     Conflict(ConflictReason),
     /// An explicit abort with an application-defined code.
     Aborted(u32),
-    /// A retry request or failed condition returned to the caller.
+    /// A retry request, failed condition or exhausted fixed pool.
     WouldBlock,
     ReadFull,
     WriteFull,

@@ -68,12 +68,12 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: Se
         })
     }
 
-    pub(super) fn once<const R: usize, const W: usize>(
+    pub(super) fn once<const R: usize, const W: usize, J>(
         &self,
         op: Operation,
         manager: &mut SizedManager<B, R, W>,
         state: &mut AttemptState,
-        prepared: Option<&mut Prepared<'_, Self>>,
+        prepared: Option<&mut Prepared<'_, Self, J>>,
     ) -> Outcome {
         let store = &self.store;
         let table = &store.table;

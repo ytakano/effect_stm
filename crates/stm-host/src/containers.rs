@@ -4,9 +4,11 @@ use crate::{
     GrowthError, GrowthRun, Host, InitError, Management, ManagementBounds, PoolStore, SizedManager,
 };
 use stm::{
-    PoolOwner,
+    Notify, PoolOwner,
     containers::{Context, Factory, Failure, Image, Layout, Managed, Result, Shared, Storage},
-    segmented::{Grow, GrowthPolicy, NodeCells, UserReport, header},
+    segmented::{
+        Grow, GrowthPolicy, NodeCells, UserReport, WaitGrow, WaitManage, WaitResume, header,
+    },
 };
 use stm_spi::{BeginError, SegmentedBackend, SegmentedStore};
 
@@ -169,5 +171,57 @@ impl<B: stm_spi::SegmentedRebase, const N: usize, const S: usize, const L: u32, 
     type Right<'a> = crate::Resumed<'a, Pool<B, N, S, L, D>>;
     fn resume_growth(&mut self) -> core::result::Result<Option<Self::Right<'_>>, stm::RebaseError> {
         self.pool.resume_growth()
+    }
+}
+
+impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: usize, H: Notify>
+    WaitManage<H> for ContainerStore<B, N, S, L, D>
+{
+    type Management<'a>
+        = Management<'a, Pool<B, N, S, L, D>, &'a H>
+    where
+        H: 'a;
+    fn wait_management<'a>(&'a self, notify: &'a H) -> Self::Management<'a> {
+        self.pool.wait_management(notify)
+    }
+}
+
+impl<
+    B: stm_spi::SegmentedRebase,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    const D: usize,
+    H: Notify,
+> WaitResume<H> for ContainerStore<B, N, S, L, D>
+{
+    type Right<'a>
+        = crate::Resumed<'a, Pool<B, N, S, L, D>, &'a H>
+    where
+        H: 'a;
+    fn wait_resume<'a>(
+        &'a mut self,
+        notify: &'a H,
+    ) -> core::result::Result<Option<Self::Right<'a>>, stm::RebaseError> {
+        self.pool.wait_resume(notify)
+    }
+}
+
+impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: usize, H: Notify>
+    WaitGrow<H> for ContainerStore<B, N, S, L, D>
+{
+    type Manager<const R: usize, const W: usize> = SizedManager<B, R, W>;
+    type Output<'a, U>
+        = GrowthRun<'a, Pool<B, N, S, L, D>, U, &'a H>
+    where
+        H: 'a;
+    fn wait_grow<'a, U: UserReport, const R: usize, const W: usize>(
+        &'a self,
+        notify: &'a H,
+        request: impl FnMut() -> U,
+        manager: &mut Self::Manager<R, W>,
+        growth: GrowthPolicy,
+    ) -> Self::Output<'a, U> {
+        self.pool.wait_grow(notify, request, manager, growth)
     }
 }
