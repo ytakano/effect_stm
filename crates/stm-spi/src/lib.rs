@@ -6,9 +6,11 @@
 #[cfg(not(target_has_atomic = "32"))]
 compile_error!("EffectSTM requires 32-bit atomic operations");
 
+mod attempt_log;
 mod log;
 mod segmented;
 mod wait;
+pub use attempt_log::AttemptLog;
 pub use log::{Entry, Log, Read, SharedRead};
 pub use segmented::{BeginError, SegmentGuard, SegmentedBackend, SegmentedRebase, SegmentedStore};
 pub use wait::{InterruptPort, ParkPort, WaitInterrupt, WaitPort, WakerPort};

@@ -17,7 +17,9 @@ pub use segmented::SegmentedPool;
 pub use segmented::{Indexed, PoolOwner, SegmentedError, SegmentedPolicy, SegmentedReport};
 pub use wait::{NoWait, Notify, WaitError, WaitHandle, WaitRegistry};
 
-pub use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Rebase, RebaseError};
+pub use stm_spi::{
+    Attempt, AttemptLog, Backend, ConflictReason, Counters, Fault, Rebase, RebaseError,
+};
 
 /// Low-level contracts for backends and generated code. These physical
 /// reservation types never grant access to a generated application's store.
