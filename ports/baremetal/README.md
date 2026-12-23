@@ -37,3 +37,28 @@ done
 選択した方式の `stm-backends`、`stm-spi` が現れます。`explicit-layout` は使いません。
 起動処理とパニック処理を含む最小バイナリへのリンク、リンクマップの検査、
 両ターゲットでの実行確認は[移植計画の M7-1](../../plan/rust_stm_implementation_plan.md#8-no_stdとawkernelへの移植)で行います。
+
+## 1枠の待機と割り込み通知
+
+[固定容量の例](src/events.rs)では、1個の `AtomicU32` に生産者と消費者の実行要求を記録します。
+待機登録表の枠0は常に消費者専用です。[ホスト用の入口](examples/wait.rs)は次のコマンドで動きます。
+
+```sh
+cargo +stable run --locked --manifest-path ports/baremetal/Cargo.toml --all-features --example wait
+cargo +stable test --locked --manifest-path ports/baremetal/Cargo.toml --all-features --all-targets
+```
+
+ボードや QEMU の起動コードから既定の `stm_baremetal::wait_global()` を1回呼び、
+`true` を確認します。空キューを読んだ消費者は `WaitPoll::Pending` を保持して制御を返します。
+例は割り込みを模擬して `signal_from_isr()` を呼び、次のディスパッチで生産者が42を書き込みます。
+更新通知を受けた消費者は `resume()` で42を取得します。成功時は初回、登録後、起床後の計3試行です。
+ホスト試験では別スレッドの生産者からの通知も検査します。
+
+- ISR はデバイス側の処理と `signal_from_isr()` だけを行います。通知は合流するため、
+  個々の入力を保存する必要があればデバイス側のキューを用意します。
+- 単一のディスパッチャが実際の実行状態を `dispatch` に渡します。ISR 内、外側の割り込み禁止が
+  残る場合、ロック保持中はイベントを消費せずにエラーを返します。復帰後に改めて取り出します。
+  両ビットが立っていたら両タスクを実行し、消費者の登録がない時点の遅延通知は無視します。
+- 空なら他タスクへ制御を返します。ボードで CPU を休止する場合は通知を保持するスケジューラの
+  アイドル処理に接続します。イベント取得後に無条件に休止するとその間の通知を失います。
+  実機の割り込み制御、CPU 間通知、WFE/SEV などはこの例の範囲外です。
