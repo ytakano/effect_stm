@@ -83,9 +83,10 @@ pub(super) fn transaction(
                 const LAYOUT: #runtime::__core::option::Option<#runtime::segmented::Layout>;
             }
         }
-        pub struct Call<'s,O:#owner,P=<O as #owner>::Pool> {
+        pub struct Call<'s,O:#owner,P=<O as #owner>::Pool,H=#runtime::NoWait> {
             _shape: #runtime::__core::marker::PhantomData<P>,
             db: &'s O,
+            watch:H,
             #fields
         }
 
@@ -98,7 +99,18 @@ pub(super) fn transaction(
         pub(super) fn bind_owner<'s,O:#owner>(db:&'s O,#params) -> Result<Call<'s,O>,Error> where O::Pool: selected::Shape {
             #checks
             #check_pool
-            Ok(Call { db, _shape:#runtime::__core::marker::PhantomData, #bindings })
+            Ok(Call { db, watch:#runtime::NoWait, _shape:#runtime::__core::marker::PhantomData, #bindings })
+        }
+
+        #bind_lint
+        pub fn bind_wait<'s,O:#owner,const Q:primitive::usize,T:#runtime::spi::WaitPort<{Q}>>(
+            db:&'s super::Segmented<O,impl #runtime::__core::marker::Sized,#runtime::WaitRegistry<T,{Q}>>, #params
+        ) -> Result<Call<'s,O,O::Pool,&'s #runtime::WaitRegistry<T,{Q}>>,Error> where O::Pool:selected::Shape {
+            let watch=&db.watch;
+            let db=&db.owner;
+            #checks
+            #check_pool
+            Ok(Call { db, watch, _shape:#runtime::__core::marker::PhantomData, #bindings })
         }
 
         #(#implementations)*
@@ -122,6 +134,16 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
     let result = rust_type(program, program.result_type());
     let body = body(program);
     let cx = quote!(super::Context<O::Backend, {R}, {W}>);
+    let report = quote!(SegmentedReport<#result>);
+    let attempt = quote!(O::Tx<'t, { R }, { W }>);
+
+    let poll = super::poll_method(
+        runtime,
+        cx.clone(),
+        report.clone(),
+        attempt,
+        quote!(self.watch),
+    );
     let cells = pool.pool_layout(program.values()).unwrap().cells as usize;
     let base = argument(
         program
@@ -130,22 +152,31 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
             .position(|a| a.is_segmented())
             .unwrap(),
     );
+    let observer = quote!(#runtime::retry::SegmentWatch::<O,{R},{W}>);
+    let watch = quote!(where H: #runtime::retry::SegmentWatch<O,{R},{W}>);
     quote! {
         impl selected::Shape for #shape {
             const LAYOUT: Option<#runtime::segmented::Layout> =
                 #runtime::segmented::Layout::new(<#policy as #runtime::SegmentedPolicy>::POLICY,#s,#l,#cells);
         }
         impl Bounds<#policy> { #constants }
-        impl<O:#owner> Call<'_,O,#shape> {
+        impl<'s,O:#owner+'static,const __Q:primitive::usize,__Port:#runtime::spi::WaitPort<{__Q}>>
+            Call<'s,O,#shape,&'s #runtime::WaitRegistry<__Port,{__Q}>> {
+            #poll
+        }
+        impl<O:#owner,H> Call<'_,O,#shape,H> {
             pub fn run<const R:primitive::usize,const W:primitive::usize>(
                 self,cx:&mut #cx,policy:Policy,
-            ) -> SegmentedReport<#result> {
-                self.request(cx,policy)
+            ) -> #report #watch {
+                if #runtime::retry::Admission::closed(&self.watch) {
+                    return SegmentedReport{result:Err(SegmentedError::Stm(Error::WouldBlock)),attempts:0,conflicts:0};
+                }
+                self.request(cx,policy).report
             }
 
             fn request<const R:primitive::usize,const W:primitive::usize>(
                 &self,cx:&mut #cx,policy:Policy,
-            ) -> SegmentedReport<#result> {
+            ) -> #runtime::retry::Request<#report> #watch {
                 if policy.instruction_budget() >= #k {
                     self.run_inner::<false,{R},{W}>(cx,policy)
                 } else {
@@ -155,27 +186,34 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
 
             fn run_inner<const METERED:primitive::bool,const R:primitive::usize,const W:primitive::usize>(
                 &self,cx:&mut #cx,policy:Policy,
-            ) -> SegmentedReport<#result> {
+            ) -> #runtime::retry::Request<#report> #watch {
                 let _owner = self.db.owner_id();
                 let mut state = policy.start();
                 loop {
                     let mut terminal = Option::None;
+                    let mut retry = Option::None;
                     let outcome = match self.db.begin(&mut cx.scratch) {
                         Err(BeginError::Fault(fault)) => Err(fault),
                         Err(BeginError::Poisoned) => {
                             terminal = Option::Some(SegmentedError::Poisoned);
                             Err(Fault::WouldBlock)
                         }
-                        Ok(mut tx) => match self.body::<{METERED}>(&mut tx,&mut state,&mut terminal,_owner) {
-                            Ok(value) => Attempt::commit(tx).map(|()| value),
-                            Err(exit) => {
-                                Attempt::abort(tx);
-                                Err(exit.into_error(Fault::WouldBlock))
+                        Ok(mut tx) => {
+                            let before=#observer::reads(&self.watch,&tx);
+                            match self.body::<{METERED}>(&mut tx,&mut state,&mut terminal,_owner) {
+                                Ok(value) => #observer::commit(&self.watch,tx).map(|()| value),
+                                Err(exit) => {
+                                    if let BodyExit::Retry=exit {
+                                        retry=Option::Some(#observer::reads(&self.watch,&tx)>before);
+                                    }
+                                    Attempt::abort(tx);
+                                    Err(exit.into_error(Fault::WouldBlock))
+                                }
                             }
                         }
                     };
                     match state.finish_segmented(outcome,terminal) {
-                        ControlFlow::Break(report) => return report,
+                        ControlFlow::Break(report) => return #runtime::retry::Request{report,retry},
                         ControlFlow::Continue(next) => state = next,
                     }
                 }
@@ -200,7 +238,7 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
             type Output = O::Output<'s,SegmentedReport<#result>>;
             fn submit(self,cx:&mut #cx,policy:Policy,manager:&mut Self::Manager,
                 growth:#runtime::segmented::GrowthPolicy)->Self::Output{
-                self.db.grow::<_,MR,MW>(||self.request(cx,policy),manager,growth)
+                self.db.grow::<_,MR,MW>(||self.request(cx,policy).report,manager,growth)
             }
         }
     }

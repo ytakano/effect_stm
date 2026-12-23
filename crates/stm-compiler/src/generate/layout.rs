@@ -187,10 +187,17 @@ pub(super) fn storage(
     let owned = segmented.then(|| segmented_owner(values, rt));
     let region = region(false, rt);
     quote! {
-        #[repr(transparent)]
-        pub struct Stm<B:#rt::Backend, const N:#p::usize=0, P=(), D=Fixed<#p::u32,{N}>> {
+        pub struct Stm<B:#rt::Backend, const N:#p::usize=0, P=(), D=Fixed<#p::u32,{N}>, H=#rt::NoWait> {
             store: B::Store<{N}>,
             layout: #marker<fn()->(P,D)>,
+            watch: H,
+        }
+        impl<B:#rt::Backend,const N:#p::usize,P,D> Stm<B,{N},P,D> {
+            pub fn with_waiters<const Q:#p::usize,T:#rt::spi::WaitPort<{Q}>>(
+                self,port:T
+            ) -> Stm<B,{N},P,D,#rt::WaitRegistry<T,{Q}>> {
+                Stm{store:self.store,layout:self.layout,watch:#rt::WaitRegistry::new(port)}
+            }
         }
         pub trait Build<B:#rt::Backend>: #seal::Sealed {
             type Store;
@@ -215,10 +222,10 @@ pub(super) fn storage(
                 if L==0 || L>#p::u32::MAX as #p::usize {
                     return #result::Err(#rt::Error::OutOfBounds);
                 }
-                #result::Ok(Stm{store:B::init(self.0),layout:#marker})
+                #result::Ok(Stm{store:B::init(self.0),layout:#marker,watch:#rt::NoWait})
             }
         }
-        impl<B:#rt::Backend,const N:#p::usize> Stm<B,{N}> {
+        impl<B:#rt::Backend,const N:#p::usize,H> Stm<B,{N},(),Fixed<#p::u32,{N}>,H> {
             pub fn values(&self)->Region<'_, B,{N},{N},#p::u32>{
                 Region{owner:&self.store,slot:0,stride:1,record:#marker}
             }
@@ -316,8 +323,14 @@ fn segmented_owner(values: &Values, rt: &TokenStream) -> TokenStream {
     quote! {
         const _: [(); #header] = [(); #seg::header::WORDS];
         #(#nodes)*
-        #[repr(transparent)]
-        pub struct Segmented<O,D> { owner:O, layout:#marker<fn()->D> }
+        pub struct Segmented<O,D,H=#rt::NoWait> { owner:O, layout:#marker<fn()->D>, watch:H }
+        impl<O,D> Segmented<O,D> {
+            pub fn with_waiters<const Q:#p::usize,P:#rt::spi::WaitPort<{Q}>>(
+                self,port:P
+            ) -> Segmented<O,D,#rt::WaitRegistry<P,{Q}>> {
+                Segmented{owner:self.owner,layout:self.layout,watch:#rt::WaitRegistry::new(port)}
+            }
+        }
         pub struct SegHandle<'s,O,T>{owner:&'s O,slot:#p::usize,record:#marker<T>}
         pub struct SegVar<T>(#marker<T>);
         pub struct SegArray<const L:#p::usize,T>(#marker<T>);
@@ -489,7 +502,7 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
                 #[derive(#rt::__core::clone::Clone, #rt::__core::fmt::Debug,
                     #traits)]
                 pub struct #result_name { #fields }
-                impl<O:#seg::Recover<#n>> Segmented<O,self::#name>{
+                impl<O:#seg::Recover<#n>,H> Segmented<O,self::#name,H>{
                     pub fn into_values(self)->#result<self::#result_name,O::Error>{
                         let raw=self.owner.into_prefix()?;
                         #result::Ok(self::#result_name { #recover })
@@ -514,7 +527,7 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
                 #[must_use]
                 pub fn byte_budget(mut self,n:#p::u64)->Self{self.__byte_budget=n;self}
             }
-            pub type #store<O>=Segmented<O,self::#name>;
+            pub type #store<O,H=#rt::NoWait>=Segmented<O,self::#name,H>;
             impl<F> #seal::Sealed for #seg::Hosted<self::#name,F>{}
             impl<B:#rt::spi::SegmentedBackend,F:#factory> #seg::Plan<B,F> for self::#name {
                 type Owner=F::Owner;
@@ -529,10 +542,10 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
                     if #rt::PoolOwner::header_base(&owner) != #base {
                         return #result::Err(F::INVALID_SHAPE);
                     }
-                    #result::Ok(Segmented{owner,layout:#marker})
+                    #result::Ok(Segmented{owner,layout:#marker,watch:#rt::NoWait})
                 }
             }
-            impl<O:#rt::PoolOwner<Pool=#shape>> Segmented<O,self::#name>{#methods}
+            impl<O:#rt::PoolOwner<Pool=#shape>,H> Segmented<O,self::#name,H>{#methods}
         }
     } else {
         let empty = fields.is_empty().then(|| {
@@ -564,7 +577,7 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
                 #traits)]
             pub struct #name { #fields }
             #empty
-            pub type #store<B>=Stm<B,#n,#reservation,self::#name>;
+            pub type #store<B,H=#rt::NoWait>=Stm<B,#n,#reservation,self::#name,H>;
             impl #seal::Sealed for #name{}
             impl<B:#rt::Backend> Build<B> for self::#name{
                 type Store=self::#store<B>;
@@ -573,10 +586,10 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
                     #prepare
                     let mut raw=[0u32;#n];
                     #init
-                    #result::Ok(Stm{store:B::init(raw),layout:#marker})
+                    #result::Ok(Stm{store:B::init(raw),layout:#marker,watch:#rt::NoWait})
                 }
             }
-            impl<B:#rt::Backend> Stm<B,#n,#reservation,self::#name>{
+            impl<B:#rt::Backend,H> Stm<B,#n,#reservation,self::#name,H>{
                 #methods
                 #read
             }

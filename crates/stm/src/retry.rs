@@ -6,6 +6,9 @@ use crate::{
 };
 use stm_spi::WaitPort;
 
+mod segmented;
+pub use segmented::SegmentWatch;
+
 /// Limit on fresh requests after the initial request, including the
 /// mandatory recheck immediately after registration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

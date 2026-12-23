@@ -127,6 +127,33 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
         .zip(checked.arithmetic)
         .map(|(tx, arithmetic)| transaction(tx, &m.store, &rt, arithmetic))
         .collect::<TokenStream>();
+    // Keep bind's single type parameter, including explicit storage types.
+    // Only a generated constructor pairs the storage with its notification policy.
+    let database = quote! {
+        #[doc(hidden)]
+        pub trait __View {
+            type Storage: __c::Storage;
+            type Hook;
+        }
+        impl<S:__c::Storage> __View for S {
+            type Storage=S;
+            type Hook=#rt::NoWait;
+        }
+        #[doc(hidden)]
+        pub struct __Waiting<S,P,const Q:__p::usize>(#rt::__core::marker::PhantomData<(S,P)>);
+        impl<S:__c::Storage,P:#rt::spi::WaitPort<{Q}>,const Q:__p::usize> __View for __Waiting<S,P,{Q}> {
+            type Storage=S;
+            type Hook=#rt::WaitRegistry<P,{Q}>;
+        }
+        pub struct __Db<S:__View>(S::Storage,S::Hook);
+        impl<S:__c::Storage> __Db<S> {
+            pub fn with_waiters<const Q:__p::usize,P:#rt::spi::WaitPort<{Q}>>(
+                self,port:P
+            ) -> __Db<__Waiting<S,P,{Q}>> {
+                __Db(self.0,#rt::WaitRegistry::new(port))
+            }
+        }
+    };
     if m.shared.is_some() {
         let api = storage::emit(m, &rt);
         return quote! {
@@ -136,6 +163,7 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
                 use #rt::__core::{primitive as __p,result::Result as __r};
                 pub use __c::{SymbolId,FixedStr};
                 #(#codecs)*
+                #database
                 #api
                 #txs
             }
@@ -151,27 +179,27 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
             const _: [(); #header] = [(); #rt::segmented::header::WORDS];
             const __LAYOUT:__c::Layout=__c::Layout::new(#p,#n,#d);
             const __TOTAL:__p::usize=__LAYOUT.words();
-            pub struct __Db<S>(S);
+            #database
             pub type Stm<B>=__Db<__c::Fixed<B,__TOTAL>>;
             impl<B:#rt::Backend> #rt::__core::default::Default for Stm<B> {
                 fn default()->Self{Self::new()}
             }
             impl<B:#rt::Backend> Stm<B> {
-                pub fn new()->Self {Self(__c::Fixed::new(__LAYOUT))}
+                pub fn new()->Self {Self(__c::Fixed::new(__LAYOUT),#rt::NoWait)}
                 pub fn with_symbols<const N:__p::usize>(table:&__c::Symbols<'_,N>)->Self{
-                    Self(__c::Fixed::new(__LAYOUT).with_symbols(table.key()))
+                    Self(__c::Fixed::new(__LAYOUT).with_symbols(table.key()),#rt::NoWait)
                 }
                 pub fn segmented<const S:__p::usize,const L:__p::u32,F>(
                     _host:F,published:__p::usize,budget:__p::u64,
                 )->__c::Result<__Db<F::Store>>
                 where F:__c::Factory<B,{#p+#header},S,L,#d> {
-                    __r::Ok(__Db(<F::Store as __c::Managed>::empty(__LAYOUT,published,budget,0)?))
+                    __r::Ok(__Db(<F::Store as __c::Managed>::empty(__LAYOUT,published,budget,0)?,#rt::NoWait))
                 }
                 pub fn segmented_with_symbols<const S:__p::usize,const L:__p::u32,F,const N:__p::usize>(
                     _host:F,published:__p::usize,budget:__p::u64,table:&__c::Symbols<'_,N>,
                 )->__c::Result<__Db<F::Store>>
                 where F:__c::Factory<B,{#p+#header},S,L,#d> {
-                    __r::Ok(__Db(<F::Store as __c::Managed>::empty(__LAYOUT,published,budget,table.key())?))
+                    __r::Ok(__Db(<F::Store as __c::Managed>::empty(__LAYOUT,published,budget,table.key())?,#rt::NoWait))
                 }
             }
             impl<S:__c::Maintain> __Db<S>{
@@ -590,10 +618,30 @@ fn transaction(
     let writes = tx.bounds.writes;
     let temp = tx.bounds.temp_words;
     let hash = tx.program_hash(store);
+    let context = quote!(__c::Context<<S::Storage as __c::Storage>::Backend,R,W>);
+    let report = quote!(__c::Report<#output>);
+    let attempt = quote!(<S::Storage as __c::Storage>::Tx<'t, R, W>);
+    let watch = quote!(where for<'t> S::Hook:#rt::retry::Watch<#attempt>);
+    let poll = crate::generate::poll_method(
+        rt,
+        quote!(__c::Context<S::Backend,R,W>),
+        report.clone(),
+        quote!(S::Tx<'t, R, W>),
+        quote!(&self.db.1),
+    );
+    let closed = quote! {
+        if #rt::retry::Admission::closed(&self.db.1) {
+            return __c::Report {
+                result:__r::Err(__c::Failure::Stm(#rt::Fault::WouldBlock)),
+                attempts:0, conflicts:0, reasons:[0;5], shortage:#rt::__core::option::Option::None,
+            };
+        }
+    };
     quote! {
         pub mod #name {
             use super::{__c,__p,__r};
             use #rt::spi::BodyExit as __exit;
+            use __c::Storage as _;
             #[allow(unused_imports)]
             use #rt::__core::cmp as __cmp;
             pub const K:__p::u32=#k;
@@ -601,51 +649,69 @@ fn transaction(
             pub const WRITE_BOUND:__p::u32=#writes;
             pub const TEMP_WORDS:__p::u32=#temp;
             pub const PROGRAM_HASH:__p::u64=#hash;
-            pub struct Call<'a,S:__c::Storage>{db:&'a super::__Db<S>,#(#args:#types),*}
+            pub struct Call<'a,S:super::__View>{db:&'a super::__Db<S>,#(#args:#types),*}
             #[allow(clippy::too_many_arguments,reason="bind preserves the positional DSL signature")]
-            pub fn bind<'a,S:__c::Storage>(db:&'a super::__Db<S>,#(#args:#types),*)-> __c::Result<Call<'a,S>> {
+            pub fn bind<'a,S:super::__View>(db:&'a super::__Db<S>,#(#args:#types),*)-> __c::Result<Call<'a,S>> {
                 if db.0.layout()!=super::__LAYOUT #(|| !__c::Codec::valid(&#args,db.0.symbols()))* {
                     return __r::Err(__c::Failure::Invalid);
                 }
                 __r::Ok(Call{db,#(#args),*})
             }
-            impl<S:__c::Storage> Call<'_,S> {
+            impl<S:super::__View> Call<'_,S> {
                 #[allow(unreachable_code, reason="an inlined DSL helper may abort or retry on every path")]
                 fn body<A:#rt::Attempt,const M:__p::bool>(&self,tx:&mut __c::Tx<'_,A,M>)->__r<#output,__exit<__c::Failure>>{#body}
-                fn run_inner<const R:__p::usize,const W:__p::usize,const M:__p::bool>(&self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy)->__c::Report<#output>{
+                fn run_inner<const R:__p::usize,const W:__p::usize,const M:__p::bool>(
+                    &self,cx:&mut #context,policy:#rt::Policy
+                )->#rt::retry::Request<#report> #watch {
                     use #rt::__core::option::Option::{None,Some};
                     let db=&self.db.0;
                     let mut retries=<__c::Retries as #rt::__core::default::Default>::default();
                     loop {
                         let mut shortage=None;
+                        let mut retry=None;
                         let result=match db.begin(cx) {
                             __r::Err(e)=>__r::Err(e),
                             __r::Ok(mut attempt)=>{
+                                let before=#rt::retry::Watch::reads(&self.db.1,&attempt);
                                 let mut tx=__c::Tx::<_,M>::begin(&mut attempt,db,policy);
                                 match self.body(&mut tx){
-                                    __r::Ok(value)=>#rt::Attempt::commit(attempt).map(|()|value).map_err(__c::Failure::Stm),
+                                    __r::Ok(value)=>#rt::retry::Watch::commit(&self.db.1,attempt).map(|()|value).map_err(__c::Failure::Stm),
                                     __r::Err(exit)=>{
                                         if exit==__exit::Failure(__c::Failure::PoolExhausted){shortage=tx.shortage(db.owner_id());}
+                                        if let __exit::Retry=exit {
+                                            retry=Some(#rt::retry::Watch::reads(&self.db.1,&attempt)>before);
+                                        }
                                         #rt::Attempt::abort(attempt);
                                         __r::Err(exit.into_error(__c::Failure::Stm(#rt::Fault::WouldBlock)))
                                     }
                                 }
                             }
                         };
-                        if let Some(report)=retries.finish(policy,result,shortage){return report;}
+                        if let Some(report)=retries.finish(policy,result,shortage){
+                            return #rt::retry::Request{report,retry};
+                        }
                     }
                 }
                 #[doc(hidden)]
-                pub fn run_metered<const R:__p::usize,const W:__p::usize>(&self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy)->__c::Report<#output>{
-                    self.run_inner::<R,W,true>(cx,policy)
+                pub fn run_metered<const R:__p::usize,const W:__p::usize>(&self,cx:&mut #context,policy:#rt::Policy)->#report #watch {
+                    #closed
+                    self.run_inner::<R,W,true>(cx,policy).report
                 }
-                pub fn run<const R:__p::usize,const W:__p::usize>(&self,cx:&mut __c::Context<S::Backend,R,W>,policy:#rt::Policy)->__c::Report<#output>{
+                pub fn run<const R:__p::usize,const W:__p::usize>(&self,cx:&mut #context,policy:#rt::Policy)->#report #watch {
+                    #closed
+                    self.request(cx,policy).report
+                }
+                fn request<const R:__p::usize,const W:__p::usize>(&self,cx:&mut #context,policy:#rt::Policy)->#rt::retry::Request<#report> #watch {
                     if policy.instruction_budget()>=K {
                         self.run_inner::<R,W,false>(cx,policy)
                     } else {
                         self.run_inner::<R,W,true>(cx,policy)
                     }
                 }
+            }
+            impl<'s,S:__c::Storage,const __Q:__p::usize,__Port:#rt::spi::WaitPort<{__Q}>>
+                Call<'s,super::__Waiting<S,__Port,{__Q}>> {
+                #poll
             }
             impl<'a,S:__c::Storage+#rt::segmented::Grow,
                 const R:__p::usize,const W:__p::usize,const MR:__p::usize,const MW:__p::usize>

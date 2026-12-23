@@ -107,7 +107,7 @@ pub(super) fn inject(module: &stm_compiler::Module, source: TokenStream) -> Toke
             }
             impl<B: ::stm::Backend,const N:usize,P> Image<B,N,P>{
                 pub(crate) fn install(raw:[u32;N],reservation:P)->Self{
-                    Self{db:Stm{store:B::init(raw),layout: ::core::marker::PhantomData},reservation}
+                    Self{db:Stm{store:B::init(raw),layout: ::core::marker::PhantomData,watch: ::stm::NoWait},reservation}
                 }
                 pub(crate) fn image(self)->[u32;N]{B::into_values(self.db.store)}
             }

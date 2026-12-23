@@ -86,6 +86,7 @@ impl Layout {
                 || matches!(
                     field.to_string().as_str(),
                     "with_layout"
+                        | "with_waiters"
                         | "into_values"
                         | "rebase"
                         | "resume_growth"

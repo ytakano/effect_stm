@@ -53,6 +53,7 @@ fn layout_definitions_are_checked_even_without_a_user_of_the_region() {
         "resume_growth",
         "pool_for_worker",
         "with_layout",
+        "with_waiters",
         "into_values",
         "__initial_segments",
         "__byte_budget",

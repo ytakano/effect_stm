@@ -311,6 +311,28 @@ fn emit(
     }
 }
 
+/// The pending closure owns only the bound call and the context borrow.
+/// A fresh request reacquires every attempt and resets all local state.
+pub(crate) fn poll_method(
+    rt: &TokenStream,
+    context: TokenStream,
+    report: TokenStream,
+    attempt: TokenStream,
+    registry: TokenStream,
+) -> TokenStream {
+    let p = quote!(#rt::__core::primitive);
+    quote! {
+        pub fn poll<'w, const R:#p::usize, const W:#p::usize>(
+            self, cx:&'w mut #context, policy:#rt::Policy, wait:#rt::WaitPolicy
+        ) -> #rt::WaitPoll<'w,__Port,{__Q},
+            impl #rt::__core::ops::FnMut()->#rt::retry::Request<#report> + 'w, #report>
+        where 's:'w, for<'t> #attempt: #rt::AttemptLog
+        {
+            #rt::retry::poll(#registry, wait, move || self.request(cx,policy))
+        }
+    }
+}
+
 fn argument(i: usize) -> Ident {
     format_ident!("_arg{i}")
 }
@@ -465,8 +487,9 @@ fn transaction(
         pub struct Bounds<M>(#runtime::__core::marker::PhantomData<M>);
         #implementations
 
-        pub struct Call<'s, B: Backend, const N: primitive::usize #param> {
+        pub struct Call<'s, B: Backend, const N: primitive::usize #param, H=#runtime::NoWait> {
             db: &'s B::Store<{ N }>,
+            watch: H,
             #marker
             #fields
         }
@@ -476,7 +499,15 @@ fn transaction(
             db: &'s super::Stm<B, { N }, #reservation, impl #runtime::__core::marker::Sized>, #params
         ) -> Result<Call<'s, B, { N } #param>, Error> {
             #checks
-            Ok(Call { db: &db.store, #init #bindings })
+            Ok(Call { db: &db.store, watch:#runtime::NoWait, #init #bindings })
+        }
+
+        #bind_lint
+        pub fn bind_wait<'s, B: Backend, const N: primitive::usize #param, const Q:primitive::usize,T:#runtime::spi::WaitPort<{Q}>>(
+            db: &'s super::Stm<B,{N},#reservation,impl #runtime::__core::marker::Sized,#runtime::WaitRegistry<T,{Q}>>, #params
+        ) -> Result<Call<'s,B,{N} #param,&'s #runtime::WaitRegistry<T,{Q}>>,Error> {
+            #checks
+            Ok(Call { db:&db.store, watch:&db.watch, #init #bindings })
         }
 
     }
@@ -528,12 +559,36 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
     let constants = bounds(program);
     let result = rust_type(program, program.result_type());
     let body = body(program);
+    let cx = quote!(super::Context<B,{R},{W}>);
+    let report = quote!(Report<#result>);
+    let attempt = quote!(B::Tx<'t, { N }, { R }, { W }>);
+    let watch = quote!(where for<'t> H:#runtime::retry::Watch<#attempt>);
+    let poll = poll_method(
+        runtime,
+        cx.clone(),
+        report.clone(),
+        attempt,
+        quote!(self.watch),
+    );
     quote! {
         #bound_type { #constants }
-        impl<B: Backend, const N: primitive::usize> Call<'_, B, { N } #specialization> {
+        impl<'s,B:Backend,const N:primitive::usize,const __Q:primitive::usize,__Port:#runtime::spi::WaitPort<{__Q}>>
+            Call<'s,B,{N} #specialization,&'s #runtime::WaitRegistry<__Port,{__Q}>> {
+            #poll
+        }
+        impl<B: Backend, const N: primitive::usize,H> Call<'_, B, { N } #specialization,H> {
             pub fn run<const R: primitive::usize, const W: primitive::usize>(
-                self, cx: &mut super::Context<B, { R }, { W }>, policy: Policy,
-            ) -> Report<#result> {
+                self, cx: &mut #cx, policy: Policy,
+            ) -> #report #watch {
+                if #runtime::retry::Admission::closed(&self.watch) {
+                    return Report{result:Err(Error::WouldBlock),attempts:0,conflicts:0};
+                }
+                self.request(cx,policy).report
+            }
+
+            fn request<const R: primitive::usize, const W: primitive::usize>(
+                &self, cx:&mut #cx, policy:Policy,
+            ) -> #runtime::retry::Request<#report> #watch {
                 if policy.instruction_budget() >= #k {
                     self.run_inner::<false, { R }, { W }>(cx, policy)
                 } else {
@@ -542,22 +597,30 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
             }
 
             fn run_inner<const METERED: primitive::bool, const R: primitive::usize, const W: primitive::usize>(
-                self, cx: &mut super::Context<B, { R }, { W }>, policy: Policy,
-            ) -> Report<#result> {
+                &self, cx: &mut #cx, policy: Policy,
+            ) -> #runtime::retry::Request<#report> #watch {
+                use #runtime::__core::option::Option::{None,Some};
                 let mut state = policy.start();
                 loop {
+                    let mut retry=None;
                     let outcome = match B::begin::<{ N }, { R }, { W }>(self.db, &mut cx.scratch) {
                         Err(fault) => Err(fault),
-                        Ok(mut tx) => match self.body::<{ METERED }>(&mut tx, &mut state) {
-                            Ok(value) => Attempt::commit(tx).map(|()| value),
-                            Err(exit) => {
-                                Attempt::abort(tx);
-                                Err(exit.into_error(Fault::WouldBlock))
+                        Ok(mut tx) => {
+                            let before=#runtime::retry::Watch::reads(&self.watch,&tx);
+                            match self.body::<{ METERED }>(&mut tx, &mut state) {
+                                Ok(value) => #runtime::retry::Watch::commit(&self.watch,tx).map(|()| value),
+                                Err(exit) => {
+                                    if let BodyExit::Retry=exit {
+                                        retry=Some(#runtime::retry::Watch::reads(&self.watch,&tx)>before);
+                                    }
+                                    Attempt::abort(tx);
+                                    Err(exit.into_error(Fault::WouldBlock))
+                                }
                             }
-                        },
+                        }
                     };
                     match state.finish(outcome) {
-                        ControlFlow::Break(report) => return report,
+                        ControlFlow::Break(report) => return #runtime::retry::Request{report,retry},
                         ControlFlow::Continue(next) => state = next,
                     }
                 }

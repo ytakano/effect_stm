@@ -308,7 +308,7 @@ fn only_successful_writes_notify_after_release() {
             outcome,
         };
         assert_eq!(Watch::reads(&&registry, &tx), 1);
-        assert_eq!(NoWait.reads(&tx), 0);
+        assert_eq!(Watch::reads(&NoWait, &tx), 0);
         assert_eq!(Watch::commit(&&registry, tx), outcome);
         assert_eq!(handle.is_armed(), Ok(armed));
     }
