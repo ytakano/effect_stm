@@ -48,6 +48,13 @@ pub struct SsStmAdaptive;
 pub struct SsStmPrime;
 /// Double the delay of [`SsStmAdaptive`], up to 64 spin hints.
 pub struct SsStmDouble;
+/// Like [`SsStmDouble`], with the physical slot of the failed check available
+/// through [`Backend::last_conflict_slot`] until the next attempt begins.
+pub struct SsStmDoubleConflict;
+/// Like [`SsStmDoubleConflict`], extending the same worker-local history
+/// and delay to transactions eligible for [`Backend::MULTI_WRITE_BACKOFF`].
+/// All write locks are still acquired at commit.
+pub struct SsStmMultiCellDouble;
 /// Vary the delay of [`SsStmDouble`] as in [`SsStmPrime`], up to 96 hints.
 pub struct SsStmDoublePrime;
 /// Replace each delay of [`SsStmDouble`] with a fixed prime chosen per worker.
@@ -231,13 +238,40 @@ struct Observation {
     written: bool,
 }
 
-pub struct Scratch<const R: usize, const W: usize> {
+// The uninstrumented backends use the zero-sized implementation.
+pub trait ConflictSlot: Copy {
+    const EMPTY: Self;
+    fn record(&mut self, slot: usize);
+    fn slot(self) -> Option<usize>;
+}
+
+impl ConflictSlot for () {
+    const EMPTY: Self = ();
+    fn record(&mut self, _: usize) {}
+    fn slot(self) -> Option<usize> {
+        None
+    }
+}
+
+impl ConflictSlot for usize {
+    // Every recorded slot is strictly less than N.
+    const EMPTY: Self = usize::MAX;
+    fn record(&mut self, slot: usize) {
+        *self = slot;
+    }
+    fn slot(self) -> Option<usize> {
+        (self != Self::EMPTY).then_some(self)
+    }
+}
+
+pub struct Scratch<const R: usize, const W: usize, C = ()> {
+    conflict: C,
     reads: [Observation; R],
     writes: [Entry<u32>; W],
 }
 
-pub struct AdaptiveScratch<const R: usize, const W: usize, S = ()> {
-    logs: Scratch<R, W>,
+pub struct AdaptiveScratch<const R: usize, const W: usize, S = (), C = ()> {
+    logs: Scratch<R, W, C>,
     history: SsStmHistory,
     sequence: S,
 }
@@ -319,10 +353,13 @@ impl Sequence for PrimeTable {
 
 macro_rules! adaptive_backend {
     ($backend:ident, $id:literal, $scale:literal, $sequence:ty) => {
+        adaptive_backend!($backend, $id, $scale, $sequence, ());
+    };
+    ($backend:ident, $id:literal, $scale:literal, $sequence:ty, $conflict:ty $(, multi_write = $multi:literal)?) => {
         impl $backend {
             #[inline]
             fn retry_spins<const R: usize, const W: usize>(
-                scratch: &AdaptiveScratch<R, W, $sequence>,
+                scratch: &AdaptiveScratch<R, W, $sequence, $conflict>,
                 reason: ConflictReason,
                 conflicts: u32,
             ) -> u32 {
@@ -334,10 +371,12 @@ macro_rules! adaptive_backend {
         impl Backend for $backend {
             const ID: &'static str = $id;
             const PREFETCH_READS: bool = SsStm::PREFETCH_READS;
+            $(const MULTI_WRITE_BACKOFF: bool = $multi;)?
             type Store<const N: usize> = Store<N>;
-            type Scratch<const R: usize, const W: usize> = AdaptiveScratch<R, W, $sequence>;
+            type Scratch<const R: usize, const W: usize> =
+                AdaptiveScratch<R, W, $sequence, $conflict>;
             type Tx<'a, const N: usize, const R: usize, const W: usize> =
-                <SsStm as Backend>::Tx<'a, N, R, W>;
+                Tx<'a, N, R, W, Native, (), $conflict>;
 
             fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
                 SsStm::init(initial)
@@ -347,9 +386,9 @@ macro_rules! adaptive_backend {
                 SsStm::into_values(store)
             }
 
-            fn scratch<const R: usize, const W: usize>() -> AdaptiveScratch<R, W, $sequence> {
+            fn scratch<const R: usize, const W: usize>() -> Self::Scratch<R, W> {
                 AdaptiveScratch {
-                    logs: SsStm::scratch(),
+                    logs: Scratch::new(),
                     history: SsStmHistory::default(),
                     sequence: <$sequence>::seeded(0),
                 }
@@ -364,14 +403,20 @@ macro_rules! adaptive_backend {
 
             fn begin<'a, const N: usize, const R: usize, const W: usize>(
                 store: &'a Store<N>,
-                scratch: &'a mut AdaptiveScratch<R, W, $sequence>,
+                scratch: &'a mut Self::Scratch<R, W>,
             ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
-                SsStm::begin(store, &mut scratch.logs)
+                Ok(Tx::new(store, &mut scratch.logs))
+            }
+
+            fn last_conflict_slot<const R: usize, const W: usize>(
+                scratch: &Self::Scratch<R, W>,
+            ) -> Option<usize> {
+                scratch.logs.conflict.slot()
             }
 
             #[inline]
             fn record_attempt<const R: usize, const W: usize>(
-                scratch: &mut AdaptiveScratch<R, W, $sequence>,
+                scratch: &mut Self::Scratch<R, W>,
                 outcome: Result<(), Fault>,
             ) {
                 match outcome {
@@ -383,7 +428,7 @@ macro_rules! adaptive_backend {
 
             #[inline]
             fn retry_backoff_with_scratch<const R: usize, const W: usize>(
-                scratch: &AdaptiveScratch<R, W, $sequence>,
+                scratch: &Self::Scratch<R, W>,
                 reason: ConflictReason,
                 conflicts: u32,
             ) {
@@ -404,14 +449,31 @@ macro_rules! adaptive_backend {
 adaptive_backend!(SsStmAdaptive, "ss-stm-adaptive", 1, ());
 adaptive_backend!(SsStmPrime, "ss-stm-prime", 1, PrimeSequence);
 adaptive_backend!(SsStmDouble, "ss-stm-double", 2, ());
+adaptive_backend!(SsStmDoubleConflict, "ss-stm-double-conflict", 2, (), usize);
+adaptive_backend!(
+    SsStmMultiCellDouble,
+    "ss-stm-multi-cell-double",
+    2,
+    (),
+    usize,
+    multi_write = true
+);
 adaptive_backend!(SsStmDoublePrime, "ss-stm-double-prime", 2, PrimeSequence);
 adaptive_backend!(SsStmPrimeTable, "ss-stm-prime-table", 2, PrimeTable);
 
-pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> {
+pub struct Tx<
+    'a,
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    P: Policy,
+    C: ConflictSlot = (),
+> {
     hook: PhantomData<H>,
     policy: P,
     store: &'a Store<N>,
-    scratch: &'a mut Scratch<R, W>,
+    scratch: &'a mut Scratch<R, W, C>,
     read_len: usize,
     write_len: usize,
     seen: u64,
@@ -445,10 +507,7 @@ impl<H: Observer, P: Policy> Backend for Bounded<H, P> {
     }
 
     fn scratch<const R: usize, const W: usize>() -> Scratch<R, W> {
-        Scratch {
-            reads: [Observation::default(); R],
-            writes: [Entry::default(); W],
-        }
+        Scratch::new()
     }
 
     #[inline]
@@ -462,18 +521,17 @@ impl<H: Observer, P: Policy> Backend for Bounded<H, P> {
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W>,
     ) -> Result<Tx<'a, N, R, W, H, P>, Fault> {
-        Ok(Tx {
-            hook: PhantomData,
-            policy: P::default(),
-            store,
-            scratch,
-            read_len: 0,
-            write_len: 0,
-            seen: 0,
-            next: 0,
-            end: 0,
-            acquired: 0,
-        })
+        Ok(Tx::new(store, scratch))
+    }
+}
+
+impl<const R: usize, const W: usize, C: ConflictSlot> Scratch<R, W, C> {
+    fn new() -> Self {
+        Self {
+            conflict: C::EMPTY,
+            reads: [Observation::default(); R],
+            writes: [Entry::default(); W],
+        }
     }
 }
 
@@ -493,7 +551,25 @@ impl<H: Observer, P: Policy> Rebase for Bounded<H, P> {
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> Tx<'_, N, R, W, H, P> {
+impl<'a, const N: usize, const R: usize, const W: usize, H: Observer, P: Policy, C: ConflictSlot>
+    Tx<'a, N, R, W, H, P, C>
+{
+    fn new(store: &'a Store<N>, scratch: &'a mut Scratch<R, W, C>) -> Self {
+        scratch.conflict = C::EMPTY;
+        Self {
+            hook: PhantomData,
+            policy: P::default(),
+            store,
+            scratch,
+            read_len: 0,
+            write_len: 0,
+            seen: 0,
+            next: 0,
+            end: 0,
+            acquired: 0,
+        }
+    }
+
     fn lock_writes(&mut self) -> Result<(), Fault> {
         let writes = &mut self.scratch.writes[..self.write_len];
         writes.sort_unstable_by_key(|write| write.slot);
@@ -505,6 +581,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> Tx<
                 write.metadata
             };
             if old & LOCKED != 0 || atomic::cas::<H>(word, old, old | LOCKED).is_err() {
+                self.scratch.conflict.record(write.slot);
                 return Err(Fault::Conflict(ConflictReason::WriteLock));
             }
             write.metadata = old;
@@ -530,6 +607,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> Tx<
             if !read.written
                 && atomic::load::<H>(&self.store.cells[read.slot].version) != read.version
             {
+                self.scratch.conflict.record(read.slot);
                 return Err(Fault::Conflict(ConflictReason::Validation));
             }
         }
@@ -550,6 +628,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> Tx<
         let version = atomic::load::<H>(&cell.version);
         for read in &self.scratch.reads[..self.read_len] {
             if atomic::load::<H>(&self.store.cells[read.slot].version) != read.version {
+                self.scratch.conflict.record(read.slot);
                 return Err(Fault::Conflict(ConflictReason::Read));
             }
         }
@@ -586,16 +665,16 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> Tx<
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> Drop
-    for Tx<'_, N, R, W, H, P>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy, C: ConflictSlot> Drop
+    for Tx<'_, N, R, W, H, P, C>
 {
     fn drop(&mut self) {
         self.rollback();
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> Attempt
-    for Tx<'_, N, R, W, H, P>
+impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy, C: ConflictSlot>
+    Attempt for Tx<'_, N, R, W, H, P, C>
 {
     fn prepare_retry(&mut self, slot: usize, conflicts: u32) -> Result<(), Fault> {
         if self.read_len != 0
@@ -612,6 +691,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> Att
         };
         let old = atomic::load::<H>(&cell.version);
         if old & LOCKED != 0 || atomic::cas::<H>(&cell.version, old, old | LOCKED).is_err() {
+            self.scratch.conflict.record(slot);
             return Err(Fault::Conflict(ConflictReason::WriteLock));
         }
         // Keep rollback metadata in the first entry. It remains invisible
@@ -673,6 +753,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> Att
         let value = atomic::candidate::<H>(slot, &cell.value);
         let owned = P::EARLY && self.acquired != 0 && self.scratch.writes[0].slot == slot;
         if (version & LOCKED != 0 && !owned) || atomic::load::<H>(&cell.version) != version {
+            self.scratch.conflict.record(slot);
             return Err(Fault::Conflict(ConflictReason::Read));
         }
         // Versions cannot wrap. A repeat is covered by the common hint

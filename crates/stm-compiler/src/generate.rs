@@ -306,6 +306,12 @@ fn emit(
                     B::seed_backoff(&mut self.scratch, seed)
                 }
 
+                /// Scheduling hint for the last conflicting attempt on this worker.
+                /// Read after retry exhaustion, before reusing the context.
+                pub fn last_conflict_slot(&self) -> #runtime::__core::option::Option<#usize> {
+                    B::last_conflict_slot(&self.scratch)
+                }
+
                 pub fn take_counters(&mut self) -> #runtime::__core::option::Option<#runtime::Counters> {
                     B::take_counters(&mut self.scratch)
                 }
@@ -533,27 +539,31 @@ fn attempt_hooks(program: &VerifiedProgram) -> (TokenStream, TokenStream) {
         }
     }
     let mut hints = TokenStream::new();
-    let mut finish = quote!(state.finish(outcome));
-    // Only short transactions with a single, statically named destination
-    // in the direct read prefix are eligible. The write can be conditional.
-    if program.longest_path() <= 256
-        && program.effects().write_bound() == 1
+    let short = program.longest_path() <= 256;
+    let writes = program.effects().write_bound();
+    let backoff =
+        quote!(state.finish_with_backoff_in::<B, _, { R }, { W }>(outcome, &mut cx.scratch));
+    // Retry preparation requires one statically named destination in the
+    // direct read prefix. Multi-write backoff runs only after cleanup.
+    let finish = if short
+        && writes == 1
         && let Some(dest) = program.instructions().iter().find_map(|op| match op {
             Instruction::Write(i, _) if slots.contains(i) => Some(argument(*i)),
             _ => None,
-        })
-    {
+        }) {
         hints.extend(quote! {
             if B::PREPARE_RETRY && !METERED && state.prior_conflicts() != 0 {
                 Attempt::prepare_retry(_tx, self.#dest, state.prior_conflicts())?;
             }
         });
-        finish = quote! {
-            if METERED { #finish } else {
-                state.finish_with_backoff_in::<B, _, { R }, { W }>(outcome, &mut cx.scratch)
-            }
-        };
-    }
+        quote! { if METERED { state.finish(outcome) } else { #backoff } }
+    } else if short && writes > 1 {
+        quote! {
+            if B::MULTI_WRITE_BACKOFF && !METERED { #backoff } else { state.finish(outcome) }
+        }
+    } else {
+        quote!(state.finish(outcome))
+    };
     if slots.len() >= 2 {
         let slots = slots.into_iter().map(argument);
         hints.extend(quote! {

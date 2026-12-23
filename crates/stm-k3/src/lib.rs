@@ -52,6 +52,23 @@ pub trait Adapter: Sync {
     /// `None` for reads and all operations that must stay with their caller.
     fn key(&self, request: Self::Request) -> Option<usize>;
 
+    /// Optionally route an eligible update using its first failed attempt.
+    /// Called only after a one-attempt conflict and cleanup, before admission.
+    /// Missing or out-of-range hints keep the original [`Self::key`] lane.
+    #[inline]
+    fn conflict_key(&self, _context: &Self::Context, _request: Self::Request) -> Option<usize> {
+        None
+    }
+
+    /// Opt into probing open batches after an eligible initial conflict.
+    /// Probe the effective primary key first, then these keys in order,
+    /// skipping duplicates and out-of-range keys. Only the primary key
+    /// can start a new batch. `None` keeps single-key admission.
+    #[inline]
+    fn alternate_keys(&self, _request: Self::Request) -> Option<[usize; 3]> {
+        None
+    }
+
     /// Bind and execute the fixed DSL call on this adapter's store.
     fn run(
         &self,
@@ -379,15 +396,15 @@ impl<A: Adapter> Worker<'_, A> {
         participate: bool,
     ) -> (Report<A::Output>, Role) {
         let group = self.group;
-        let lane = if participate && group.limit > 1 {
+        let key = if participate && group.limit > 1 {
             group
                 .adapter
                 .key(request)
-                .and_then(|key| group.lanes.get(key))
+                .filter(|&key| key < group.lanes.len())
         } else {
             None
         };
-        let Some(lane) = lane else {
+        let Some(key) = key else {
             let policy = Policy::max_attempts(group.limit).unwrap();
             return (group.adapter.run(cx, request, policy), Role::Solo);
         };
@@ -399,8 +416,33 @@ impl<A: Adapter> Worker<'_, A> {
             return (first, Role::Solo);
         }
         assert_eq!((first.attempts, first.conflicts), (1, 1));
-        let admission = self.admit(&lane.0, request);
-        self.finish(cx, request, &lane.0, admission)
+        let primary = group
+            .adapter
+            .conflict_key(cx, request)
+            .filter(|&key| key < group.lanes.len())
+            .unwrap_or(key);
+        let (lane, admission) = self.route(primary, request);
+        self.finish(cx, request, lane, admission)
+    }
+
+    fn route(&self, primary: usize, request: A::Request) -> (&AtomicU64, Admission) {
+        let group = self.group;
+        if let Some([a, b, c]) = group.adapter.alternate_keys(request) {
+            let keys = [primary, a, b, c];
+            for (index, &key) in keys.iter().enumerate() {
+                if key >= group.lanes.len() || keys[..index].contains(&key) {
+                    continue;
+                }
+                let lane = &group.lanes[key].0;
+                let open = Batch(lane.load(SeqCst));
+                if open.0 != 0 && !open.full() {
+                    // Attempt a single handoff. A lost CAS runs solo.
+                    return (lane, self.append(lane, open, request));
+                }
+            }
+        }
+        let lane = &group.lanes[primary].0;
+        (lane, self.admit(lane, request))
     }
 
     fn admit(&self, lane: &AtomicU64, request: A::Request) -> Admission {

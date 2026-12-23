@@ -47,12 +47,31 @@ fn hints_follow_the_direct_read_prefix_including_aliases() {
     }
     for body in [
         "let x=read(a); write(b,x); x",
-        "let x=read(b)+read(a); write(a,x); write(b,x); x",
         "if same_slot(a,b) {abort(1);} let x=read(a); write(a,x); x",
     ] {
         let source = expand(body);
         assert!(!source.contains("prepare_retry"), "{body}");
         assert!(!source.contains("finish_with_backoff"), "{body}");
+    }
+    let multi = "ifB::MULTI_WRITE_BACKOFF&&!METERED{state.finish_with_backoff_in::<B,_,{R},{W}>(outcome,&mutcx.scratch)}else{state.finish(outcome)}";
+    for body in [
+        "let x=read(b)+read(a); write(a,x); write(b,x); x",
+        "write(a,1); write(b,2); 0",
+        "if same_slot(a,b) {return 0;} write(a,1); write(b,2); 1",
+    ] {
+        let source = expand(body);
+        assert!(!source.contains("prepare_retry"), "{body}");
+        assert!(source.contains(multi), "{body}");
+    }
+    for n in [252, 253] {
+        let body =
+            format!("let mut x=read(a); for i in 0..{n} {{x=x+i;}} write(a,x); write(b,x); x");
+        let program = transaction("a:Var<u32>,b:Var<u32>", &body).unwrap();
+        assert_eq!(program.longest_path(), n + 4);
+        let source = expand(&body);
+        assert!(!source.contains("prepare_retry"));
+        assert_eq!(source.contains("finish_with_backoff"), n == 252);
+        assert_eq!(source.contains(multi), n == 252);
     }
     assert!(!expand("let n=read(a); write(b,n); read(b)").contains("prefetch_reads"));
     let source = expand(&["read(a)"; 17].join("+"));

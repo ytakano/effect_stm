@@ -1,9 +1,10 @@
 //! Scripted adapter outcomes exercise the coordinator independently of a backend.
 use super::*;
 use std::{
+    cell::Cell,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{atomic::AtomicU32, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use stm::ConflictReason;
 
@@ -20,12 +21,18 @@ enum Op {
 #[derive(Default)]
 struct Context {
     calls: Vec<(Op, Policy)>,
-    conflict: bool,
+    conflict: Option<u32>,
+    hint: Option<usize>,
+    queries: Cell<usize>,
     control: Option<(mpsc::Sender<usize>, mpsc::Receiver<()>)>,
 }
 
 #[derive(Default)]
-struct Store(AtomicU32);
+struct Store {
+    value: AtomicU32,
+    alternates: Option<[usize; 3]>,
+    alternate_queries: AtomicU32,
+}
 
 fn exhausted(attempts: u32, last: ConflictReason) -> Report<u32> {
     Report {
@@ -52,15 +59,26 @@ impl Adapter for Store {
         }
     }
 
+    fn conflict_key(&self, cx: &Context, request: Op) -> Option<usize> {
+        assert_eq!(cx.calls.last(), Some(&(request, policy(1))));
+        cx.queries.set(cx.queries.get() + 1);
+        cx.hint
+    }
+
+    fn alternate_keys(&self, _request: Op) -> Option<[usize; 3]> {
+        self.alternate_queries.fetch_add(1, SeqCst);
+        self.alternates
+    }
+
     fn run(&self, cx: &mut Context, request: Op, budget: Policy) -> Report<u32> {
         cx.calls.push((request, budget));
-        if std::mem::take(&mut cx.conflict) {
-            assert_eq!(budget, policy(1));
-            return exhausted(1, ConflictReason::Begin);
+        if let Some(attempts) = cx.conflict.take() {
+            assert_eq!(budget, policy(attempts));
+            return exhausted(attempts, ConflictReason::Begin);
         }
         let result = match request {
-            Op::Read => Ok(self.0.load(SeqCst)),
-            Op::Add(_, amount) => Ok(self.0.fetch_add(amount, SeqCst) + amount),
+            Op::Read => Ok(self.value.load(SeqCst)),
+            Op::Add(_, amount) => Ok(self.value.fetch_add(amount, SeqCst) + amount),
             Op::Exhaust(n) => {
                 assert_eq!(budget, policy(n));
                 return exhausted(n, ConflictReason::Validation);
@@ -70,7 +88,7 @@ impl Adapter for Store {
                 let (paused, resume) = cx.control.as_ref().unwrap();
                 paused.send(i).unwrap();
                 resume.recv_timeout(Duration::from_secs(5)).unwrap();
-                Ok(self.0.load(SeqCst))
+                Ok(self.value.load(SeqCst))
             }
             Op::Panic => panic!("injected adapter failure"),
         };
@@ -123,6 +141,8 @@ fn direct_paths_and_terminal_failures_never_recruit() {
         let mut cx = Context::default();
         let mut w = k3.worker(0).unwrap();
         let (receipt, role) = w.run(&mut cx, op, active);
+        assert_eq!(cx.queries.get(), 0);
+        assert_eq!(k3.adapter.alternate_queries.load(SeqCst), 0);
         assert_eq!(role, Role::Solo);
         assert_eq!(receipt.result, result);
         assert_eq!((receipt.attempts, receipt.conflicts), (1, 0));
@@ -144,12 +164,197 @@ fn direct_paths_and_terminal_failures_never_recruit() {
 }
 
 #[test]
+fn direct_conflicts_do_not_consult_a_hint() {
+    for (request, active, limit) in [
+        (Op::Read, true, 8),
+        (Op::Add(2, 1), true, 8),
+        (Op::Add(0, 1), false, 8),
+        (Op::Add(0, 1), true, 1),
+    ] {
+        let k3 = group(1, limit);
+        let mut cx = Context {
+            conflict: Some(limit),
+            hint: Some(1),
+            ..Context::default()
+        };
+        let mut worker = k3.worker(0).unwrap();
+        let (report, role) = worker.run(&mut cx, request, active);
+        assert_eq!(role, Role::Solo);
+        assert_eq!(report, exhausted(limit, ConflictReason::Begin));
+        assert_eq!(cx.calls, [(request, policy(limit))]);
+        assert_eq!(cx.queries.get(), 0);
+        assert_eq!(k3.adapter.alternate_queries.load(SeqCst), 0);
+        assert_eq!(k3.adapter.value.load(SeqCst), 0);
+    }
+}
+
+#[test]
+fn first_conflict_routes_to_the_hint_or_original_lane_and_reuses_the_slot() {
+    let k3 = group(2, 4);
+    let leader = k3.worker(0).unwrap();
+    let mut worker = k3.worker(1).unwrap();
+    let mut cx = Context::default();
+    for (hint, expected) in [(Some(1), 1), (None, 0), (Some(2), 0)] {
+        let lane = &k3.lanes[expected].0;
+        let own = Op::Add(expected, 0);
+        let lead = leader.admit(lane, own);
+        cx.conflict = Some(1);
+        cx.hint = hint;
+        let request = Op::Exhaust(3);
+        let (report, role) = thread::scope(|scope| {
+            // Hold only the expected lane open until the caller joins or runs solo.
+            let mut guard = PanicFlag::new(&k3.failed);
+            let member = scope.spawn(|| worker.run(&mut cx, request, true));
+            let start = Instant::now();
+            while lane.load(SeqCst) == Batch::start(0).0 && !member.is_finished() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::yield_now();
+            }
+            let mut leader_cx = Context::default();
+            let (reply, role) = leader.finish(&mut leader_cx, own, lane, lead);
+            assert_eq!(reply.result, Ok(0));
+            assert!(matches!(role, Role::Leader(_)));
+            guard.armed = false;
+            let outcome = member.join().unwrap();
+            assert_eq!(leader_cx.calls, [(own, policy(3)), (request, policy(3))]);
+            outcome
+        });
+        assert!(matches!(role, Role::Member(prefix) if prefix.ids().eq([0, 1])));
+        assert_eq!(report, exhausted(4, ConflictReason::Validation));
+        assert_eq!(cx.queries.replace(0), 1);
+        assert_eq!(cx.calls, [(request, policy(1))]);
+        cx.calls.clear();
+        assert_eq!(k3.adapter.value.load(SeqCst), 0);
+        assert!(k3.lanes.iter().all(|lane| lane.0.load(SeqCst) == 0));
+        assert!(k3.slots[1].message.try_lock().unwrap().is_none());
+        assert!(!k3.slots[1].ready.load(SeqCst));
+    }
+    assert_eq!(worker.run(&mut cx, Op::Add(0, 7), true).0.result, Ok(7));
+}
+
+#[test]
+fn multi_key_joins_only_the_first_open_batch_and_reuses_the_slot() {
+    let store = Store {
+        alternates: Some([2, 1, 0]),
+        ..Store::default()
+    };
+    let k3 = K3::new(store, 3, 3, 4).unwrap();
+    let leaders = [k3.worker(1).unwrap(), k3.worker(2).unwrap()];
+    let mut worker = k3.worker(0).unwrap();
+    let mut cx = Context::default();
+    for (hint, expected, request, result) in [
+        (
+            Some(1),
+            1,
+            Op::Exhaust(3),
+            Err(Error::RetryLimit {
+                last: ConflictReason::Validation,
+            }),
+        ),
+        (None, 2, Op::Add(0, 5), Ok(5)),
+        (Some(3), 2, Op::Add(0, 7), Ok(12)),
+    ] {
+        for leader in &leaders {
+            let lane = &k3.lanes[leader.id()].0;
+            let own = Op::Add(leader.id(), 0);
+            assert!(matches!(leader.admit(lane, own), Admission::Leader));
+        }
+        cx.hint = hint;
+        cx.conflict = Some(1);
+        let (report, role) = thread::scope(|scope| {
+            let mut guard = PanicFlag::new(&k3.failed);
+            let member = scope.spawn(|| worker.run(&mut cx, request, true));
+            let start = Instant::now();
+            while !member.is_finished()
+                && leaders.iter().all(|leader| {
+                    k3.lanes[leader.id()].0.load(SeqCst) == Batch::start(leader.id()).0
+                })
+            {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::yield_now();
+            }
+            for leader in &leaders {
+                let lane = &k3.lanes[leader.id()].0;
+                let mut leader_cx = Context::default();
+                let own = Op::Add(leader.id(), 0);
+                let (_, role) = leader.finish(&mut leader_cx, own, lane, Admission::Leader);
+                if leader.id() == expected {
+                    assert!(matches!(role, Role::Leader(_)));
+                    assert_eq!(leader_cx.calls, [(own, policy(3)), (request, policy(3))]);
+                } else {
+                    assert_eq!(role, Role::Solo);
+                    assert_eq!(leader_cx.calls, [(own, policy(3))]);
+                }
+            }
+            guard.armed = false;
+            member.join().unwrap()
+        });
+        assert!(matches!(role, Role::Member(batch) if batch.ids().eq([expected, 0])));
+        assert_eq!(report.result, result);
+        assert_eq!(
+            (report.attempts, report.conflicts),
+            if result.is_ok() { (2, 1) } else { (4, 4) }
+        );
+        assert_eq!(cx.calls, [(request, policy(1))]);
+        cx.calls.clear();
+        assert_eq!(k3.adapter.alternate_queries.swap(0, SeqCst), 1);
+        assert_eq!(k3.adapter.value.load(SeqCst), result.unwrap_or(0));
+        assert!(k3.lanes.iter().all(|lane| lane.0.load(SeqCst) == 0));
+        assert!(k3.slots[0].message.try_lock().unwrap().is_none());
+        assert!(!k3.slots[0].ready.load(SeqCst));
+    }
+}
+
+#[test]
+fn multi_key_skips_full_duplicate_and_invalid_lanes_and_only_recruits_on_primary() {
+    let store = Store {
+        alternates: Some([usize::MAX, 1, 0]),
+        ..Store::default()
+    };
+    let k3 = K3::new(store, WIDTH + 2, 2, 3).unwrap();
+    let mut cx = Context::default();
+    let op = Op::Add(1, 1);
+    let primary = &k3.lanes[1].0;
+    let other = &k3.lanes[0].0;
+    let mut staged = Vec::new();
+    for id in 0..WIDTH {
+        let worker = k3.worker(id).unwrap();
+        let (_, admission) = worker.route(1, op);
+        staged.push((worker, admission));
+    }
+    assert!(Batch(primary.load(SeqCst)).full());
+    let extra = k3.worker(WIDTH).unwrap();
+    let (_, solo) = extra.route(1, op);
+    assert!(matches!(solo, Admission::Solo));
+    assert_eq!(other.load(SeqCst), 0);
+    assert_eq!(extra.finish(&mut cx, op, primary, solo).0.result, Ok(1));
+    let leader = k3.worker(WIDTH + 1).unwrap();
+    let own = Op::Add(0, 1);
+    let lead = leader.admit(other, own);
+    let (_, member) = extra.route(1, op);
+    assert!(matches!(member, Admission::Member(batch) if batch.ids().eq([WIDTH + 1, WIDTH])));
+    assert_eq!(leader.finish(&mut cx, own, other, lead).0.result, Ok(2));
+    assert_eq!(extra.finish(&mut cx, op, other, member).0.result, Ok(3));
+    for (index, (worker, admission)) in staged.into_iter().enumerate() {
+        let (reply, _) = worker.finish(&mut cx, op, primary, admission);
+        assert_eq!(reply.result, Ok(index as u32 + 4));
+    }
+    assert_eq!(k3.adapter.value.load(SeqCst), WIDTH as u32 + 3);
+    assert!(k3.lanes.iter().all(|lane| lane.0.load(SeqCst) == 0));
+    assert!(
+        k3.slots
+            .iter()
+            .all(|slot| slot.message.try_lock().unwrap().is_none())
+    );
+}
+
+#[test]
 fn solo_exhaustion_counts_the_first_conflict_and_preserves_the_last_reason() {
     for limit in [2, 3, 8, 16, u32::MAX] {
         let k3 = group(1, limit);
         let mut w = k3.worker(0).unwrap();
         let mut cx = Context {
-            conflict: true,
+            conflict: Some(1),
             ..Context::default()
         };
         let request = Op::Exhaust(limit - 1);
@@ -160,7 +365,7 @@ fn solo_exhaustion_counts_the_first_conflict_and_preserves_the_last_reason() {
             cx.calls,
             [(request, policy(1)), (request, policy(limit - 1))]
         );
-        cx.conflict = true;
+        cx.conflict = Some(1);
         let (next, _) = w.run(&mut cx, Op::Add(0, 4), true);
         assert_eq!((next.result, next.attempts, next.conflicts), (Ok(4), 2, 1));
     }
@@ -225,7 +430,7 @@ fn full_group_preserves_order_payload_and_independent_results() {
     }
     assert_eq!(cx.calls, calls.map(|(op, _)| (op, policy(u32::MAX - 1))));
     assert_eq!(lane.load(SeqCst), 0);
-    assert_eq!(k3.adapter.0.load(SeqCst), 125);
+    assert_eq!(k3.adapter.value.load(SeqCst), 125);
 }
 
 #[test]
@@ -253,7 +458,7 @@ fn delayed_append_can_join_an_identical_later_recruitment() {
         late.finish(&mut cx, Op::Add(0, 10), lane, delayed).0.result,
         Ok(14)
     );
-    assert_eq!(k3.adapter.0.load(SeqCst), 14);
+    assert_eq!(k3.adapter.value.load(SeqCst), 14);
 }
 
 #[test]
@@ -387,7 +592,7 @@ fn poison_blocks_new_calls_and_unanswered_followers_never_resubmit() {
     drop(leader);
     assert!(k3.worker(0).is_none());
     assert!(k3.worker(4).is_none());
-    assert_eq!(k3.into_adapter().0.into_inner(), 2);
+    assert_eq!(k3.into_adapter().value.into_inner(), 2);
 }
 
 #[test]
@@ -426,7 +631,19 @@ fn public_panic_disables_existing_handles() {
 
 #[test]
 fn simultaneous_issuers_receive_each_increment_once() {
-    let k3 = group(8, 8);
+    check_concurrent_increments(group(8, 8), 1);
+}
+
+#[test]
+fn multi_key_simultaneous_issuers_receive_each_increment_once() {
+    let store = Store {
+        alternates: Some([0, 1, 2]),
+        ..Store::default()
+    };
+    check_concurrent_increments(K3::new(store, 8, 3, 8).unwrap(), 3);
+}
+
+fn check_concurrent_increments(k3: K3<Store>, keys: usize) {
     let reports: Vec<_> = thread::scope(|scope| {
         let handles: Vec<_> = (0..8)
             .map(|id| {
@@ -434,9 +651,9 @@ fn simultaneous_issuers_receive_each_increment_once() {
                 scope.spawn(move || {
                     let mut cx = Context::default();
                     (0..128)
-                        .map(|_| {
-                            cx.conflict = true;
-                            let (reply, _) = worker.run(&mut cx, Op::Add(0, 1), true);
+                        .map(|i| {
+                            cx.conflict = Some(1);
+                            let (reply, _) = worker.run(&mut cx, Op::Add((id + i) % keys, 1), true);
                             assert_eq!((reply.attempts, reply.conflicts), (2, 1));
                             reply.result.unwrap()
                         })
@@ -452,5 +669,5 @@ fn simultaneous_issuers_receive_each_increment_once() {
     let mut sorted = reports;
     sorted.sort_unstable();
     assert!(sorted.into_iter().eq(1..=1024));
-    assert_eq!(k3.into_adapter().0.into_inner(), 1024);
+    assert_eq!(k3.into_adapter().value.into_inner(), 1024);
 }

@@ -113,3 +113,9 @@ pub use long_transactions::long;
 mod pool_eval_transactions;
 /// Seven private stack heads sharing one segmented allocator.
 pub use pool_eval_transactions::pool_eval;
+
+#[path = "vacation.rs"]
+mod vacation_transactions;
+/// One outstanding bundle per customer. The caller supplies the same
+/// three inventory cells on cancellation as on the matching reservation.
+pub use vacation_transactions::vacation;

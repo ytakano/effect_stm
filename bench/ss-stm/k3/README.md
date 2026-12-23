@@ -1,5 +1,8 @@
 # K3 と NOrec・SS-STM Double の比較
 
+[STAMP 簡略版3アプリの比較表](stamp/README.md)では、Multi-cell Double ＋ uniform ＋ Multi-key K3 と
+既存の STM 8方式、Mutex を比較した。
+
 [独立版 K3](../../../crates/stm-k3/README.md) は STM の外で初回競合後の更新を委譲する。
 各要求は同じ DSL のまま個別にコミットする。K3 は最大8人の組を同じ担当者が最大3組処理する。
 従来の競合判定を uniform、読取が半数以上の窓で参加を止める判定を ratio と呼ぶ。

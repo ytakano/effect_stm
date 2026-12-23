@@ -545,14 +545,122 @@ fn retry_spins_use_the_last_reason_and_total_conflicts_with_a_fixed_cap() {
 }
 
 #[test]
+fn double_conflict_reports_the_failed_observation_even_on_snapshot_extension() {
+    type B = SsStmDoubleConflict;
+    let store = B::init([10, 20, 30]);
+    let mut scratch = B::scratch::<3, 1>();
+    let mut other = B::scratch::<0, 1>();
+    assert_eq!(B::last_conflict_slot(&scratch), None);
+    for (extend, slot) in [(false, 0), (true, 2)] {
+        let mut tx = B::begin(&store, &mut scratch).unwrap();
+        tx.prefetch_reads(&[1, slot]);
+        assert_eq!(tx.read(1), Ok(20));
+        if extend {
+            assert_eq!(tx.read(slot), Ok(30));
+        }
+        tx.write(1, 99).unwrap();
+        let mut writer = B::begin(&store, &mut other).unwrap();
+        writer.write(slot, 42).unwrap();
+        writer.commit().unwrap();
+
+        // On extension, reading slot 0 detects an invalidated read of slot 2.
+        assert_eq!(tx.read(0), Err(Fault::Conflict(ReadConflict)));
+        tx.abort();
+        assert_eq!(B::last_conflict_slot(&scratch), Some(slot));
+        assert_eq!(B::last_conflict_slot(&other), None);
+    }
+    let mut next = B::begin(&store, &mut scratch).unwrap();
+    assert_eq!(next.read(3), Err(Fault::OutOfBounds));
+    next.abort();
+    assert_eq!(B::last_conflict_slot(&scratch), None);
+    assert_eq!(versions(&store), [2, 0, 2]);
+    assert_eq!(B::into_values(store), [42, 20, 42]);
+}
+
+#[test]
+fn double_conflict_reports_failed_cas_or_validation_and_restores_locks() {
+    type B = SsStmDoubleConflict;
+    for reason in [WriteLock, Validation] {
+        let store = B::init([10, 20, 30]);
+        let mut scratch = B::scratch::<2, 2>();
+        let mut tx = B::begin(&store, &mut scratch).unwrap();
+        assert_eq!(tx.read(1), Ok(20));
+        assert_eq!(tx.read(2), Ok(30));
+        if reason == WriteLock {
+            tx.write(2, 99).unwrap();
+        }
+        tx.write(0, 88).unwrap();
+        let mut other = B::scratch::<0, 1>();
+        let mut writer = B::begin(&store, &mut other).unwrap();
+        writer.write(2, 42).unwrap();
+        writer.commit().unwrap();
+
+        let result = tx.commit();
+        assert_eq!(result, Err(Fault::Conflict(reason)));
+        B::record_attempt(&mut scratch, result);
+        assert_eq!(B::last_conflict_slot(&scratch), Some(2));
+        assert_eq!(versions(&store), [0, 0, 2]);
+        let mut retry = B::begin(&store, &mut scratch).unwrap();
+        assert_eq!(retry.read(0), Ok(10));
+        assert_eq!(retry.read(2), Ok(42));
+        retry.write(0, 11).unwrap();
+        retry.commit().unwrap();
+        assert_eq!(B::last_conflict_slot(&scratch), None);
+        assert_eq!(B::into_values(store), [11, 20, 42]);
+    }
+}
+
+#[test]
+fn multi_cell_double_restores_both_locks_before_backoff_and_keeps_the_hint() {
+    type B = SsStmMultiCellDouble;
+    const {
+        assert!(B::MULTI_WRITE_BACKOFF);
+        assert!(!B::PREPARE_RETRY);
+        assert!(!SsStmDoubleConflict::MULTI_WRITE_BACKOFF);
+        assert!(!SsStmDouble::MULTI_WRITE_BACKOFF);
+    }
+    let store = B::init([10, 20, 30]);
+    let mut scratch = B::scratch::<1, 2>();
+    let mut other = B::scratch::<0, 1>();
+    for n in 1..=2 {
+        let mut tx = B::begin(&store, &mut scratch).unwrap();
+        assert_eq!(tx.read(2), Ok(29 + n));
+        tx.write(1, 22).unwrap();
+        tx.write(0, 11).unwrap();
+        assert_eq!(versions(&store), [0, 0, 2 * (n - 1)]);
+        let mut writer = B::begin(&store, &mut other).unwrap();
+        writer.write(2, 30 + n).unwrap();
+        writer.commit().unwrap();
+        let result = tx.commit();
+        assert_eq!(result, Err(Fault::Conflict(Validation)));
+        assert_eq!(versions(&store), [0, 0, 2 * n]);
+        B::record_attempt(&mut scratch, result);
+        B::retry_backoff_with_scratch(&scratch, Validation, n);
+        assert_eq!(B::last_conflict_slot(&scratch), Some(2));
+        assert_eq!(u32::from(scratch.history.score()), n);
+    }
+    let mut retry = B::begin(&store, &mut scratch).unwrap();
+    assert_eq!(retry.read(0), Ok(10));
+    retry.write(0, 11).unwrap();
+    retry.commit().unwrap();
+    B::record_attempt(&mut scratch, Ok(()));
+    assert_eq!(scratch.history.score(), 0);
+    assert_eq!(B::last_conflict_slot(&scratch), None);
+    assert_eq!(B::into_values(store), [11, 20, 32]);
+}
+
+#[test]
 fn adaptive_thresholds_use_updated_history_and_request_local_counts() {
     use ConflictReason::{Begin, ClockReservation};
     assert_eq!(SsStmAdaptive::ID, "ss-stm-adaptive");
     assert_eq!(SsStmDouble::ID, "ss-stm-double");
+    assert_eq!(SsStmDoubleConflict::ID, "ss-stm-double-conflict");
+    assert_eq!(SsStmMultiCellDouble::ID, "ss-stm-multi-cell-double");
     assert_eq!(SsStmPrime::ID, "ss-stm-prime");
     assert_eq!(SsStmDoublePrime::ID, "ss-stm-double-prime");
     assert_eq!(SsStmPrimeTable::ID, "ss-stm-prime-table");
     let mut fixed = SsStmAdaptive::scratch::<0, 0>();
+    let mut tracked = SsStmDoubleConflict::scratch::<0, 0>();
     let mut prime = SsStmPrime::scratch::<0, 0>();
     let mut double_prime = SsStmDoublePrime::scratch::<0, 0>();
     let mut table = SsStmPrimeTable::scratch::<0, 0>();
@@ -561,6 +669,7 @@ fn adaptive_thresholds_use_updated_history_and_request_local_counts() {
     for n in 1..=40 {
         history.conflict();
         fixed.history = history;
+        tracked.history = history;
         prime.history = history;
         double_prime.history = history;
         table.history = history;
@@ -578,6 +687,14 @@ fn adaptive_thresholds_use_updated_history_and_request_local_counts() {
                 let base = if enabled { wait } else { 0 };
                 assert_eq!(SsStmAdaptive::retry_spins(&fixed, reason, count), base);
                 assert_eq!(SsStmDouble::retry_spins(&fixed, reason, count), base * 2);
+                assert_eq!(
+                    SsStmDoubleConflict::retry_spins(&tracked, reason, count),
+                    base * 2
+                );
+                assert_eq!(
+                    SsStmMultiCellDouble::retry_spins(&tracked, reason, count),
+                    base * 2
+                );
                 assert_eq!(
                     SsStmPrimeTable::retry_spins(&table, reason, count),
                     if enabled {

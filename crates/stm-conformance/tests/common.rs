@@ -83,8 +83,76 @@ fn ss_stm_fixed_store_contract() -> Result<(), Error> {
     check::<stm_backends::SsStmAdaptive>()?;
     check::<stm_backends::SsStmPrime>()?;
     check::<stm_backends::SsStmDouble>()?;
+    check::<stm_backends::SsStmDoubleConflict>()?;
+    check::<stm_backends::SsStmMultiCellDouble>()?;
     check::<stm_backends::SsStmDoublePrime>()?;
     check::<stm_backends::SsStmPrimeTable>()
+}
+
+#[test]
+fn multi_write_backoff_is_opt_in_and_only_between_cleaned_up_attempts() -> Result<(), Error> {
+    use stm::ConflictReason::{Begin as Start, Validation, WriteLock};
+    type B = Probe<1, true, true, true>;
+    let db = Stm::<B>::with_layout(Layout::fixed::<u32, 2>([10, 20])).unwrap();
+    let mut cx = Context::<B, 0, 2>::new();
+    let call = || pair::bind(&db, db.values().at(0)?, db.values().at(1)?);
+    let policy = Policy::max_attempts(3)?.with_instruction_budget(pair::K);
+    TRACE.set(Some(Vec::new()));
+    let report = call()?.run(&mut cx, policy);
+    assert_eq!((report.attempts, report.conflicts), (3, 3));
+    assert_eq!(report.result, Err(Error::RetryLimit { last: Validation }));
+    assert_eq!(
+        TRACE.take().unwrap(),
+        [
+            Begin,
+            Record(Err(Fault::Conflict(Start))),
+            Backoff(Start, 1),
+            Begin,
+            Write(0, 41),
+            WriteConflict(1, 42),
+            Abort,
+            Record(Err(Fault::Conflict(WriteLock))),
+            Backoff(WriteLock, 2),
+            Begin,
+            Write(0, 41),
+            Write(1, 42),
+            Read(0, 41),
+            Commit,
+            Record(Err(Fault::Conflict(Validation))),
+        ]
+    );
+    // A failed commit and a metered abort must leave both cells untouched.
+    TRACE.set(Some(Vec::new()));
+    assert_eq!(
+        call()?.run(&mut cx, policy.with_instruction_budget(0)),
+        once(Err(Error::Budget))
+    );
+    assert_eq!(TRACE.take().unwrap(), [Begin, Abort]);
+    assert_eq!(db.into_values(), [10, 20]);
+    let next = Stm::<B>::with_layout(Layout::fixed::<u32, 2>([10, 20])).unwrap();
+    TRACE.set(Some(Vec::new()));
+    let retry = pair::bind(&next, next.values().at(0)?, next.values().at(1)?)?;
+    assert_eq!(retry.run(&mut cx, policy), once(Ok(41)));
+    assert_eq!(TRACE.take().unwrap().last(), Some(&Record(Ok(()))));
+    assert_eq!(next.into_values(), [41, 42]);
+
+    type Legacy = Probe<1>;
+    let legacy = Stm::<Legacy>::with_layout(Layout::fixed::<u32, 2>([10, 20])).unwrap();
+    let call = pair::bind(&legacy, legacy.values().at(0)?, legacy.values().at(1)?)?;
+    TRACE.set(Some(Vec::new()));
+    let result = call.run(&mut Context::<Legacy, 0, 2>::new(), policy);
+    assert_eq!(
+        (result.attempts, result.conflicts, result.result),
+        (2, 1, Ok(41))
+    );
+    assert!(
+        !TRACE
+            .take()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, Record(_) | Backoff(..)))
+    );
+    Ok(())
 }
 
 #[test]

@@ -42,6 +42,7 @@ pub struct Probe<
     const FAILED_COMMITS: u32 = 0,
     const ALLOW_BEGIN: bool = true,
     const EARLY_CONFLICTS: bool = false,
+    const MULTI: bool = false,
 >;
 
 pub struct Store<const N: usize> {
@@ -67,10 +68,15 @@ pub struct Tx<'a, const N: usize, const R: usize, const W: usize> {
     active: bool,
 }
 
-impl<const FAILED_COMMITS: u32, const ALLOW_BEGIN: bool, const EARLY_CONFLICTS: bool> Backend
-    for Probe<FAILED_COMMITS, ALLOW_BEGIN, EARLY_CONFLICTS>
+impl<
+    const FAILED_COMMITS: u32,
+    const ALLOW_BEGIN: bool,
+    const EARLY_CONFLICTS: bool,
+    const MULTI: bool,
+> Backend for Probe<FAILED_COMMITS, ALLOW_BEGIN, EARLY_CONFLICTS, MULTI>
 {
     const ID: &'static str = "test-probe";
+    const MULTI_WRITE_BACKOFF: bool = MULTI;
     type Store<const N: usize> = Store<N>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W>;
     type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W>;

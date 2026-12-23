@@ -86,6 +86,11 @@ pub trait Backend: Sized + Send + Sync + 'static {
     const PREFETCH_READS: bool = false;
     /// Opt into retry preparation for eligible fixed-store transactions.
     const PREPARE_RETRY: bool = false;
+    /// Also record attempts and delay retries for fixed-store transactions
+    /// with a static write bound above one, a longest path of at most 256
+    /// instructions and a budget covering that path. These transactions
+    /// never receive an [`Attempt::prepare_retry`] hint.
+    const MULTI_WRITE_BACKOFF: bool = false;
     /// The store must have nonzero size even for zero cells so that references
     /// to distinct live stores have distinct addresses.
     type Store<const N: usize>: Send + Sync + 'static;
@@ -132,6 +137,16 @@ pub trait Backend: Sized + Send + Sync + 'static {
     ) {
     }
 
+    /// Optional physical slot that caused the last attempt to conflict.
+    /// Inspect only after cleanup of a conflicting attempt on this scratch,
+    /// before the next begin. A backend providing hints must invalidate the
+    /// previous hint on begin. A hint may guide scheduling, never validation.
+    fn last_conflict_slot<const R: usize, const W: usize>(
+        _scratch: &Self::Scratch<R, W>,
+    ) -> Option<usize> {
+        None
+    }
+
     /// Returns accumulated measurements and resets supported counters to zero.
     /// Include failed starts, aborts, successful commits and failed commits.
     /// Starting a new attempt must preserve the totals since the last reset.
@@ -144,8 +159,9 @@ pub trait Backend: Sized + Send + Sync + 'static {
     }
 
     /// Optional bounded delay after cleanup and before the next `begin`.
-    /// Generated callers use the same transaction eligibility as
-    /// [`Attempt::prepare_retry`], independently of [`Self::PREPARE_RETRY`].
+    /// Generated callers use the transactions eligible for
+    /// [`Attempt::prepare_retry`], independently of [`Self::PREPARE_RETRY`],
+    /// plus those enabled by [`Self::MULTI_WRITE_BACKOFF`].
     /// They pass the latest reason and total conflicts in this request.
     /// Keep the delay bounded even for arbitrary counts.
     fn retry_backoff(_reason: ConflictReason, _conflicts: u32) {}
