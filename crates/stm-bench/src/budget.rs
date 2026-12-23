@@ -1,7 +1,9 @@
 //! One cooperative writer per measurement tree. Rebuild usage from physical
 //! files on every invocation, including interrupted writes and abandoned runs.
+#[cfg(target_os = "linux")]
+use crate::estimate::multiply;
 use crate::{
-    estimate::{Estimate, add, multiply},
+    estimate::{Estimate, add},
     metadata::Manifest,
 };
 use anyhow::{Context, Result, ensure};

@@ -21,7 +21,6 @@ zstd = { version = "0.13", default-features = false }
 sha2 = "0.11"
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 stm.workspace = true
-stm-host = { workspace = true, optional = true }
 stm-backends = { workspace = true, features = ["all-backends"] }
 stm-workloads.workspace = true
 
@@ -29,6 +28,7 @@ stm-workloads.workspace = true
 workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+stm-host = { workspace = true, optional = true }
 rustix = { version = "1", features = ["thread", "fs"] }
 nix = { version = "0.31", optional = true, default-features = false, features = ["mman", "resource"] }
 

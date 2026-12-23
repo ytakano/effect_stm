@@ -377,9 +377,9 @@ impl<
         history
             .try_reserve_exact(S)
             .map_err(|_| InitError::Allocation)?;
-        for id in 0..published {
+        for (id, segment) in table.segments[..published].iter_mut().enumerate() {
             history.push(zeroes(L as usize).map_err(|_| InitError::Allocation)?);
-            *table.segments[id].cells.get_mut() = Some(
+            *segment.cells.get_mut() = Some(
                 Self::allocate(width, id as u32, Some(count), None)
                     .map_err(|_| InitError::Allocation)?,
             );

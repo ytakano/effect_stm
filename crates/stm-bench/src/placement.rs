@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 #[derive(Debug)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "Only Linux affinity code reads the CPU list")
+)]
 pub struct Placement {
     pub control: usize,
     pub workers: Vec<usize>,
