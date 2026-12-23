@@ -259,6 +259,50 @@ fn extending_after_writes_rechecks_every_overlap_including_compacted_reads() {
 }
 
 #[test]
+fn invalid_write_precedes_capacity_check_and_abort_preserves_store() {
+    fn check<P: Backoff>() {
+        type B<P> = Bounded<Native, P>;
+        let mut scratch = B::<P>::scratch::<1, 2>();
+        let empty = B::<P>::init([]);
+        let mut tx = B::<P>::begin(&empty, &mut scratch).unwrap();
+        assert_eq!(tx.write(0, 99), Err(Fault::OutOfBounds));
+        tx.abort();
+        assert_eq!(B::<P>::last_conflict_slot(&scratch), None);
+
+        let store = B::<P>::init([10, 20, 30]);
+        for (pending, slot, fault) in [
+            (1, 3, Fault::OutOfBounds),
+            (1, usize::MAX, Fault::OutOfBounds),
+            (2, 3, Fault::OutOfBounds),
+            (2, usize::MAX, Fault::OutOfBounds),
+            (2, 2, Fault::WriteFull),
+        ] {
+            let mut tx = B::<P>::begin(&store, &mut scratch).unwrap();
+            for i in 0..pending {
+                tx.write(i, 88).unwrap();
+            }
+            assert_eq!(tx.write(slot, 99), Err(fault));
+            assert_eq!(tx.write_count(), pending);
+            tx.abort();
+            assert_eq!(B::<P>::last_conflict_slot(&scratch), None);
+            assert_eq!(versions(&store), [0, 0, 0]);
+            let values = store.cells.each_ref().map(|c| c.value.load(SeqCst));
+            assert_eq!(values, [10, 20, 30]);
+        }
+        let mut retry = B::<P>::begin(&store, &mut scratch).unwrap();
+        assert_eq!(retry.write_count(), 0);
+        assert_eq!(retry.read(0), Ok(10));
+        retry.write(1, 21).unwrap();
+        retry.write(2, 31).unwrap();
+        retry.commit().unwrap();
+        assert_eq!(versions(&store), [0, 2, 2]);
+        assert_eq!(B::<P>::into_values(store), [10, 21, 31]);
+    }
+    check::<History>();
+    check::<()>();
+}
+
+#[test]
 fn single_write_exhaustion_releases_the_lock_and_preserves_the_last_commit() {
     let store = SsStm::init([1, 2]);
     store.cells[0].version.store(Version::MAX - 3, SeqCst);
