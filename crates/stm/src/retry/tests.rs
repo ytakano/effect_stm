@@ -9,6 +9,8 @@ struct Port {
     live: Cell<bool>,
     in_attempt: Cell<bool>,
     interrupt: Cell<Option<WaitInterrupt>>,
+    parks: Cell<usize>,
+    park_error: Cell<Option<WaitInterrupt>>,
 }
 
 impl WaitPort<1> for Port {
@@ -28,6 +30,22 @@ impl WaitPort<1> for Port {
 
     fn interruption(&self, _: usize) -> Option<WaitInterrupt> {
         self.interrupt.get()
+    }
+}
+
+impl ParkPort<1> for Port {
+    fn park_if_armed(&self, slot: usize, armed: impl Fn() -> bool) -> Result<(), WaitInterrupt> {
+        assert_eq!(slot, 0);
+        assert!(self.live.get() && !self.in_attempt.get() && armed());
+        let n = self.parks.get();
+        self.parks.set(n + 1);
+        match n {
+            0 => Ok(()),
+            // Exercise a port reporting a terminal event directly, without
+            // a separate interruption latch.
+            1 => Err(self.park_error.get().unwrap()),
+            _ => panic!("park after terminal event"),
+        }
     }
 }
 
@@ -51,6 +69,63 @@ fn success() -> Request<Report<u32>> {
         },
         retry: None,
     }
+}
+
+#[test]
+fn synchronous_spurious_wake_then_interruption_releases_the_slot() {
+    let registry = WaitRegistry::new(Port::default());
+    let port = registry.port();
+    for reason in [WaitInterrupt::TimedOut, WaitInterrupt::Cancelled] {
+        port.parks.set(0);
+        port.park_error.set(Some(reason));
+        let report = run_wait(&registry, WaitPolicy::max_resubmissions(2), retry);
+        assert_eq!(report.error, Some(reason.into()));
+        assert_eq!(report.last, Some(retry().report));
+        assert_eq!(port.parks.get(), 2);
+        assert_eq!(
+            report.stats,
+            WaitStats {
+                attempts: 6,
+                conflicts: 4,
+                retries: 2,
+                resubmissions: 1,
+                suspensions: 2,
+                wakes: 2,
+                spurious: 1,
+                saturated: false,
+            }
+        );
+        assert!(registry.is_idle());
+        assert!(!port.live.get());
+    }
+}
+
+#[test]
+fn synchronous_wait_skips_park_on_early_notification_or_exhaustion() {
+    let registry = WaitRegistry::new(Port::default());
+    let limit = run_wait(&registry, WaitPolicy::max_resubmissions(1), retry);
+    assert_eq!(limit.error, Some(WaitError::ResubmissionLimit));
+    assert_eq!(limit.stats.suspensions, 0);
+    assert!(registry.is_idle());
+
+    let mut calls = 0;
+    let report = run_wait(&registry, WaitPolicy::max_resubmissions(2), || {
+        calls += 1;
+        match calls {
+            1 => retry(),
+            2 => {
+                registry.notify();
+                retry()
+            }
+            _ => success(),
+        }
+    });
+    assert_eq!(report.last, Some(success().report));
+    assert_eq!(report.error, None);
+    assert_eq!(report.stats.resubmissions, 2);
+    assert_eq!(report.stats.suspensions, 0);
+    assert_eq!(registry.port().parks.get(), 0);
+    assert!(registry.is_idle());
 }
 
 #[test]

@@ -4,14 +4,12 @@ use crate::{
     Attempt, AttemptLog, Fault, NoWait, Notify, Policy, Report, SegmentedError, WaitError,
     WaitHandle, WaitRegistry, segmented::UserReport,
 };
-use stm_spi::WaitPort;
+use core::future::{Future, poll_fn};
+use core::task::{Poll, Waker};
+use stm_spi::{ParkPort, WaitPort, WakerPort};
 
 mod segmented;
 pub use segmented::SegmentWatch;
-
-use core::future::{Future, poll_fn};
-use core::task::{Poll, Waker};
-use stm_spi::WakerPort;
 
 /// Limit on fresh requests after the initial request, including the
 /// mandatory recheck immediately after registration.
@@ -40,9 +38,10 @@ pub struct WaitStats {
     /// Requests ended by retry or a failed check.
     pub retries: u64,
     pub resubmissions: u32,
-    /// Times control returned to the caller with a pending registration.
+    /// Pending returns or synchronous handoffs to park_if_armed. An early
+    /// notification can complete a handoff without an OS context switch.
     pub suspensions: u64,
-    /// Resumptions, including spurious ones.
+    /// Resumptions, including spurious wakes and interrupted park calls.
     pub wakes: u64,
     /// Resumptions with no notification or terminal event.
     pub spurious: u64,
@@ -272,13 +271,17 @@ impl<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport
 
     /// Check a wake. A spurious wake leaves the request budget untouched.
     pub fn resume(self) -> WaitPoll<'a, P, Q, F, T> {
-        self.resume_inner(None)
+        self.resume_inner(Ok(()), None)
     }
 
-    fn resume_inner(mut self, defer: Option<&Waker>) -> WaitPoll<'a, P, Q, F, T> {
+    fn resume_inner(
+        mut self,
+        wake: Result<(), WaitError>,
+        defer: Option<&Waker>,
+    ) -> WaitPoll<'a, P, Q, F, T> {
         let stats = &mut self.report.stats;
         increment(&mut stats.wakes, &mut stats.saturated);
-        match self.registration.is_armed() {
+        match wake.and_then(|()| self.registration.is_armed()) {
             Err(error) => WaitPoll::Ready(self.report.stop(error)),
             Ok(true) => {
                 increment(&mut stats.spurious, &mut stats.saturated);
@@ -323,6 +326,25 @@ impl<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport
     }
 }
 
+/// Park only between complete requests, after the mandatory recheck.
+/// The port may return spuriously or report an interruption directly.
+pub fn run_wait<P: ParkPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport>(
+    registry: &WaitRegistry<P, Q>,
+    wait: WaitPolicy,
+    request: F,
+) -> WaitReport<T> {
+    let mut next = poll(registry, wait, request);
+    loop {
+        match next {
+            WaitPoll::Ready(report) => return report,
+            WaitPoll::Pending(mut pending) => {
+                let wake = pending.registration.park_if_armed();
+                next = pending.resume_inner(wake, None);
+            }
+        }
+    }
+}
+
 /// A lazy generated request. Retain only one binding, either unstarted or
 /// suspended. Dropping the future drops any registration synchronously.
 pub fn run_async<
@@ -354,7 +376,7 @@ pub fn run_async<
             ),
             Some(State::Waiting(mut pending)) => {
                 pending.registration.register_waker(waker);
-                pending.resume_inner(Some(waker))
+                pending.resume_inner(Ok(()), Some(waker))
             }
             None => panic!("condition wait polled after completion"),
         };

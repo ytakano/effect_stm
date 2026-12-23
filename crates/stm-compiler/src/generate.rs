@@ -331,6 +331,16 @@ pub(crate) fn poll_method(
             #rt::retry::poll(#registry, wait, move || self.request(cx,policy))
         }
 
+        /// Park the calling task between requests. Only call from a context
+        /// where the port allows sleeping, with no locks needed for progress.
+        pub fn run_wait<const R:#p::usize, const W:#p::usize>(
+            self, cx:&mut #context, policy:#rt::Policy, wait:#rt::WaitPolicy
+        ) -> #rt::WaitReport<#report>
+        where __Port:#rt::spi::ParkPort<{__Q}>, for<'t> #attempt: #rt::AttemptLog
+        {
+            #rt::retry::run_wait(#registry, wait, move || self.request(cx,policy))
+        }
+
         /// Submit on the first poll, then resubmit at most once per poll.
         /// Dropping a pending future unregisters it and releases the context.
         pub fn run_async<'w, const R:#p::usize, const W:#p::usize>(
