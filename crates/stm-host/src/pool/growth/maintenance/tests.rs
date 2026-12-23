@@ -396,7 +396,7 @@ fn cancellation<B: SegmentFixture>() {
         let before = image(owner);
         for op in [Operation::Cancel(stale), Operation::Publish(stale)] {
             assert_eq!(
-                single(owner.execute(op, &mut m, Some(&mut p))).unwrap_err(),
+                single(owner.execute(op, &mut m, Some(&mut p), NoWait)).unwrap_err(),
                 GrowthError::Mismatch
             );
             assert_eq!(image(owner), before);
@@ -546,11 +546,16 @@ fn inconsistent<B: SegmentFixture>() {
     let wrong = Reservation {
         db: &db,
         key: foreign,
+        change: NoWait,
     };
     assert_eq!(wrong.park().unwrap_err().key.owner, foreign.owner);
     p.park().unwrap();
     let parked = image(&db);
-    let duplicate = Reservation { db: &db, key };
+    let duplicate = Reservation {
+        db: &db,
+        key,
+        change: NoWait,
+    };
     assert_eq!(duplicate.park().unwrap_err().key.epoch, key.epoch);
     assert_eq!(image(&db), parked);
 

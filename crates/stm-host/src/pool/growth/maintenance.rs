@@ -19,14 +19,14 @@ pub(in crate::pool) struct Pending<C> {
 
 /// The original, single-use right, borrowed again from its original owner.
 #[must_use]
-pub enum Resumed<'a, O: PoolOwner> {
-    Reserved(Reservation<'a, O>),
-    Prepared(Prepared<'a, O>),
-    Cancel(Cancellation<'a, O>),
+pub enum Resumed<'a, O: PoolOwner, J = NoWait> {
+    Reserved(Reservation<'a, O, J>),
+    Prepared(Prepared<'a, O, J>),
+    Cancel(Cancellation<'a, O, J>),
 }
 
-impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
-    Reservation<'_, PoolStore<B, N, S, L, T, M>>
+impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy, J>
+    Reservation<'_, PoolStore<B, N, S, L, T, M>, J>
 {
     /// Park an uninitialized reservation. Failure returns the original right.
     pub fn park(self) -> Result<(), Self> {
@@ -34,8 +34,8 @@ impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, T, M: Seg
     }
 }
 
-impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
-    Prepared<'_, PoolStore<B, N, S, L, T, M>>
+impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy, J>
+    Prepared<'_, PoolStore<B, N, S, L, T, M>, J>
 {
     /// Keep the original allocation for publication after maintenance.
     pub fn park(self) -> Result<(), Self> {
@@ -45,8 +45,8 @@ impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, T, M: Seg
     }
 }
 
-impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
-    Cancellation<'_, PoolStore<B, N, S, L, T, M>>
+impl<B: SegmentedRebase, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy, J>
+    Cancellation<'_, PoolStore<B, N, S, L, T, M>, J>
 {
     /// Keep only the original cause and the right to cancel.
     pub fn park(self) -> Result<(), Self> {
@@ -109,11 +109,22 @@ impl<
     /// On another failure retain the returned right, parking it again if
     /// another maintenance pass is needed.
     pub fn resume_growth(&mut self) -> Result<Option<Resumed<'_, Self>>, RebaseError> {
+        self.resume_with(NoWait)
+    }
+
+    pub(crate) fn resume_with<J: Change>(
+        &mut self,
+        change: J,
+    ) -> Result<Option<Resumed<'_, Self, J>>, RebaseError> {
+        if change.management_closed() {
+            return Err(RebaseError::NotRebased);
+        }
         let pending = self.maintain(Action::Resume)?;
         Ok(pending.map(|p| {
             let reserved = Reservation {
                 db: &*self,
                 key: p.key,
+                change,
             };
             match p.phase {
                 Phase::Reserved => Resumed::Reserved(reserved),

@@ -105,12 +105,35 @@ pub trait Managed {
     fn management(&self) -> Self::Management<'_>;
 }
 
+/// Borrow the owner and the store's notification policy together. Growth
+/// rights obtained from this view must retain the same policy until retired
+/// or parked for exclusive maintenance.
+pub trait WaitManage<H: crate::Notify> {
+    type Management<'a>
+    where
+        Self: 'a,
+        H: 'a;
+    fn wait_management<'a>(&'a self, notify: &'a H) -> Self::Management<'a>;
+}
+
 pub trait Maintain {
     type Right<'a>
     where
         Self: 'a;
     fn rebase(&mut self) -> Result<(), crate::RebaseError>;
     fn resume_growth(&mut self) -> Result<Option<Self::Right<'_>>, crate::RebaseError>;
+}
+
+/// Reattach a parked right to the original notification policy after rebase.
+pub trait WaitResume<H: crate::Notify> {
+    type Right<'a>
+    where
+        Self: 'a,
+        H: 'a;
+    fn wait_resume<'a>(
+        &'a mut self,
+        notify: &'a H,
+    ) -> Result<Option<Self::Right<'a>>, crate::RebaseError>;
 }
 
 /// Independent limits on physical additions and fresh user requests.
@@ -130,6 +153,23 @@ pub trait Grow {
         Self: 'a;
     fn grow<'a, U: UserReport, const R: usize, const W: usize>(
         &'a self,
+        request: impl FnMut() -> U,
+        manager: &mut Self::Manager<R, W>,
+        growth: GrowthPolicy,
+    ) -> Self::Output<'a, U>;
+}
+
+/// As for Grow, with the same notifications as manual management operations.
+#[doc(hidden)]
+pub trait WaitGrow<H: crate::Notify> {
+    type Manager<const R: usize, const W: usize>;
+    type Output<'a, U>
+    where
+        Self: 'a,
+        H: 'a;
+    fn wait_grow<'a, U: UserReport, const R: usize, const W: usize>(
+        &'a self,
+        notify: &'a H,
         request: impl FnMut() -> U,
         manager: &mut Self::Manager<R, W>,
         growth: GrowthPolicy,

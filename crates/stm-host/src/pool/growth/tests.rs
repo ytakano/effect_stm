@@ -428,7 +428,7 @@ fn recovery<B: SegmentedBackend>(deny_history: bool) {
     ] {
         // Only internal tests can present an old or foreign key.
         for action in [Operation::Cancel(key), Operation::Publish(key)] {
-            let outcome = db.execute(action, &mut cx, Some(&mut prepared));
+            let outcome = db.execute(action, &mut cx, Some(&mut prepared), NoWait);
             assert_eq!(outcome.result.unwrap_err(), Mismatch);
             assert_eq!((outcome.attempts, outcome.conflicts), (1, 0));
             assert_eq!(values(&db), pending);
@@ -703,3 +703,4 @@ mod policies;
 mod snapshots;
 
 mod automatic;
+mod notifications;

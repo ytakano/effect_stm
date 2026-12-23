@@ -17,8 +17,32 @@ mod tests;
 
 use super::*;
 use std::{fmt, ops::ControlFlow};
-use stm::{Error, Policy, SegmentedError};
+use stm::{Error, NoWait, Notify, Policy, SegmentedError};
 use stm_spi::{Counters, Fault};
+
+/// Carried by value in management views and rights. Ordinary owners use
+/// NoWait so they need no pointer to a registry.
+#[doc(hidden)]
+pub trait Change: Copy {
+    fn management_closed(self) -> bool;
+    fn notify_change(self);
+}
+
+impl Change for NoWait {
+    fn management_closed(self) -> bool {
+        false
+    }
+    fn notify_change(self) {}
+}
+
+impl<H: Notify> Change for &H {
+    fn management_closed(self) -> bool {
+        self.is_closed()
+    }
+    fn notify_change(self) {
+        self.notify()
+    }
+}
 
 /// Worst-case sizes for the original FreeList programs.
 pub const MANAGEMENT_READS: usize = 12;
@@ -148,6 +172,8 @@ pub enum GrowthError {
     NotShortage,
     AdditionLimit,
     ForeignStore,
+    /// Another management operation is active or the store has closed
+    /// admission for maintenance.
     InProgress,
     Capacity,
     ByteBudget,
@@ -175,23 +201,23 @@ pub enum CancelCause {
 }
 
 #[must_use]
-pub struct CancelReport<'a, O> {
+pub struct CancelReport<'a, O, J = NoWait> {
     pub cause: CancelCause,
-    pub result: Result<(), CancelFailure<'a, O>>,
+    pub result: Result<(), CancelFailure<'a, O, J>>,
     pub attempts: u32,
     pub conflicts: u32,
 }
 
 #[must_use]
-pub struct PublishFailure<'a, O: PoolOwner> {
+pub struct PublishFailure<'a, O: PoolOwner, J = NoWait> {
     pub error: GrowthError,
-    pub prepared: Prepared<'a, O>,
+    pub prepared: Prepared<'a, O, J>,
 }
 
 #[must_use]
-pub struct CancelFailure<'a, O> {
+pub struct CancelFailure<'a, O, J = NoWait> {
     pub error: GrowthError,
-    pub pending: Cancellation<'a, O>,
+    pub pending: Cancellation<'a, O, J>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,7 +227,7 @@ struct Key {
     epoch: u32,
 }
 
-pub type PrepareResult<'a, O> = Result<Prepared<'a, O>, CancelReport<'a, O>>;
+pub type PrepareResult<'a, O, J = NoWait> = Result<Prepared<'a, O, J>, CancelReport<'a, O, J>>;
 
 /// The unique right to initialize or cancel a reservation.
 ///
@@ -214,15 +240,16 @@ pub type PrepareResult<'a, O> = Result<Prepared<'a, O>, CancelReport<'a, O>>;
 /// }
 /// ```
 #[must_use]
-pub struct Reservation<'a, O> {
+pub struct Reservation<'a, O, J = NoWait> {
     db: &'a O,
+    change: J,
     key: Key,
 }
 
 /// Holds the original allocation even after all publication attempts fail.
 #[must_use]
-pub struct Prepared<'a, O: PoolOwner> {
-    reserved: Reservation<'a, O>,
+pub struct Prepared<'a, O: PoolOwner, J = NoWait> {
+    reserved: Reservation<'a, O, J>,
     cells: Vec<<O::Backend as SegmentedBackend>::Cell>,
     fresh: Option<Vec<u32>>,
     cause: CancelCause,
@@ -238,12 +265,12 @@ pub struct Prepared<'a, O: PoolOwner> {
 /// }
 /// ```
 #[must_use]
-pub struct Cancellation<'a, O> {
-    reserved: Reservation<'a, O>,
+pub struct Cancellation<'a, O, J = NoWait> {
+    reserved: Reservation<'a, O, J>,
     cause: CancelCause,
 }
 
-impl<O> fmt::Debug for CancelReport<'_, O> {
+impl<O, J> fmt::Debug for CancelReport<'_, O, J> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CancelReport")
             .field("cause", &self.cause)
@@ -254,13 +281,13 @@ impl<O> fmt::Debug for CancelReport<'_, O> {
     }
 }
 
-impl<O> fmt::Debug for Reservation<'_, O> {
+impl<O, J> fmt::Debug for Reservation<'_, O, J> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.key.fmt(f)
     }
 }
 
-impl<O: PoolOwner> fmt::Debug for Prepared<'_, O> {
+impl<O: PoolOwner, J> fmt::Debug for Prepared<'_, O, J> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Prepared")
             .field("reservation", &self.reserved)
@@ -269,7 +296,7 @@ impl<O: PoolOwner> fmt::Debug for Prepared<'_, O> {
     }
 }
 
-impl<O: PoolOwner> fmt::Debug for PublishFailure<'_, O> {
+impl<O: PoolOwner, J> fmt::Debug for PublishFailure<'_, O, J> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PublishFailure")
             .field("error", &self.error)
@@ -278,7 +305,7 @@ impl<O: PoolOwner> fmt::Debug for PublishFailure<'_, O> {
     }
 }
 
-impl<O> fmt::Debug for CancelFailure<'_, O> {
+impl<O, J> fmt::Debug for CancelFailure<'_, O, J> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CancelFailure")
             .field("error", &self.error)
@@ -345,15 +372,16 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: Se
         shortage: SegmentedError,
         manager: &mut SizedManager<B, R, W>,
     ) -> GrowthReport<Option<Reservation<'_, Self>>> {
-        self.reserve_if(shortage, manager, true)
+        self.reserve_if(shortage, manager, true, NoWait)
     }
 
-    pub(crate) fn reserve_if<const R: usize, const W: usize>(
+    pub(crate) fn reserve_if<const R: usize, const W: usize, J: Change>(
         &self,
         shortage: SegmentedError,
         manager: &mut SizedManager<B, R, W>,
         allow_addition: bool,
-    ) -> GrowthReport<Option<Reservation<'_, Self>>> {
+        change: J,
+    ) -> GrowthReport<Option<Reservation<'_, Self, J>>> {
         let reject = |error| GrowthReport {
             result: Err(error),
             attempts: 0,
@@ -382,20 +410,35 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: Se
             },
             manager,
             None,
+            change,
         );
         GrowthReport {
-            result: result.map(|key| key.map(|key| Reservation { db: self, key })),
+            result: result.map(|key| {
+                key.map(|key| Reservation {
+                    db: self,
+                    key,
+                    change,
+                })
+            }),
             attempts,
             conflicts,
         }
     }
 
-    fn execute<const R: usize, const W: usize>(
+    fn execute<const R: usize, const W: usize, J: Change>(
         &self,
         op: Operation,
         manager: &mut SizedManager<B, R, W>,
-        mut prepared: Option<&mut Prepared<'_, Self>>,
+        mut prepared: Option<&mut Prepared<'_, Self, J>>,
+        change: J,
     ) -> GrowthReport<Option<Key>> {
+        if change.management_closed() {
+            return GrowthReport {
+                result: Err(GrowthError::InProgress),
+                attempts: 0,
+                conflicts: 0,
+            };
+        }
         // A new manager may have been supplied after preparation or parking.
         // Never stage cells or start an attempt with insufficient capacity.
         let need = match op {
@@ -416,9 +459,19 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: Se
                 conflicts: 0,
             };
         }
-        management_request(manager.policy, |state| {
+        let report = management_request(manager.policy, |state| {
             self.once(op, manager, state, prepared.as_deref_mut())
-        })
+        });
+        // The table now matches the committed header. The attempt, issued
+        // lock and any staging borrows have all been released by once().
+        if matches!(
+            (op, report.result),
+            (Operation::Reserve { .. }, Ok(Some(_)))
+                | (Operation::Publish(_) | Operation::Cancel(_), Ok(_))
+        ) {
+            change.notify_change();
+        }
+        report
     }
 }
 
@@ -457,19 +510,23 @@ impl<
     const L: u32,
     T: NodeCells,
     M: SegmentedPolicy,
-> Reservation<'a, PoolStore<B, N, S, L, T, M>>
+    J: Change,
+> Reservation<'a, PoolStore<B, N, S, L, T, M>, J>
 {
     /// Initialize outside STM. Allocation failure starts a separate cancel request.
     pub fn prepare<const R: usize, const W: usize>(
         self,
         manager: &mut SizedManager<B, R, W>,
-    ) -> PrepareResult<'a, PoolStore<B, N, S, L, T, M>> {
-        let width = self.db.store.width;
-        #[cfg(test)]
-        let width = manager.probe.allocation_size(width);
-        let id = self.key.id;
-        let high = self.db.high_water.load(SeqCst);
+    ) -> PrepareResult<'a, PoolStore<B, N, S, L, T, M>, J> {
         let allocated = (|| {
+            if self.change.management_closed() {
+                return Err(GrowthError::InProgress);
+            }
+            let width = self.db.store.width;
+            #[cfg(test)]
+            let width = manager.probe.allocation_size(width);
+            let id = self.key.id;
+            let high = self.db.high_water.load(SeqCst);
             if high > S || id as usize > high {
                 return Err(GrowthError::Mismatch);
             }
@@ -507,7 +564,7 @@ impl<
     pub fn cancel<const R: usize, const W: usize>(
         self,
         manager: &mut SizedManager<B, R, W>,
-    ) -> CancelReport<'a, PoolStore<B, N, S, L, T, M>> {
+    ) -> CancelReport<'a, PoolStore<B, N, S, L, T, M>, J> {
         Cancellation {
             reserved: self,
             cause: CancelCause::Requested,
@@ -516,14 +573,23 @@ impl<
     }
 }
 
-impl<'a, B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
-    Prepared<'a, PoolStore<B, N, S, L, T, M>>
+impl<
+    'a,
+    B: SegmentedBackend,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    T,
+    M: SegmentedPolicy,
+    J: Change,
+> Prepared<'a, PoolStore<B, N, S, L, T, M>, J>
 {
     /// Retry only publication, returning the original allocation on failure.
     pub fn publish<const R: usize, const W: usize>(
         mut self,
         manager: &mut SizedManager<B, R, W>,
-    ) -> GrowthReport<(), PublishFailure<'a, PoolStore<B, N, S, L, T, M>>> {
+    ) -> GrowthReport<(), PublishFailure<'a, PoolStore<B, N, S, L, T, M>, J>> {
+        let change = self.reserved.change;
         let GrowthReport {
             result,
             attempts,
@@ -532,6 +598,7 @@ impl<'a, B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M
             Operation::Publish(self.reserved.key),
             manager,
             Some(&mut self),
+            change,
         );
         GrowthReport {
             result: result.map(|_| ()).map_err(|error| {
@@ -551,7 +618,7 @@ impl<'a, B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M
     pub fn cancel<const R: usize, const W: usize>(
         self,
         manager: &mut SizedManager<B, R, W>,
-    ) -> CancelReport<'a, PoolStore<B, N, S, L, T, M>> {
+    ) -> CancelReport<'a, PoolStore<B, N, S, L, T, M>, J> {
         drop(self.cells);
         drop(self.fresh);
         Cancellation {
@@ -562,21 +629,31 @@ impl<'a, B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M
     }
 }
 
-impl<'a, B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: SegmentedPolicy>
-    Cancellation<'a, PoolStore<B, N, S, L, T, M>>
+impl<
+    'a,
+    B: SegmentedBackend,
+    const N: usize,
+    const S: usize,
+    const L: u32,
+    T,
+    M: SegmentedPolicy,
+    J: Change,
+> Cancellation<'a, PoolStore<B, N, S, L, T, M>, J>
 {
     pub fn resume<const R: usize, const W: usize>(
         self,
         manager: &mut SizedManager<B, R, W>,
-    ) -> CancelReport<'a, PoolStore<B, N, S, L, T, M>> {
+    ) -> CancelReport<'a, PoolStore<B, N, S, L, T, M>, J> {
         let GrowthReport {
             result,
             attempts,
             conflicts,
-        } = self
-            .reserved
-            .db
-            .execute(Operation::Cancel(self.reserved.key), manager, None);
+        } = self.reserved.db.execute(
+            Operation::Cancel(self.reserved.key),
+            manager,
+            None,
+            self.reserved.change,
+        );
         CancelReport {
             cause: self.cause,
             result: result.map(|_| ()).map_err(|error| CancelFailure {
