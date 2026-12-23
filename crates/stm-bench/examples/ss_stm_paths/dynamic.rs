@@ -175,7 +175,7 @@ struct Client<'a> {
 }
 
 impl Worker {
-    fn prepare<B: Backend>(
+    pub(super) fn prepare<B: Backend>(
         &mut self,
         db: &batch::Stm<B, N>,
         cx: &mut batch::Context<B, 16, 16>,

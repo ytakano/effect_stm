@@ -14,6 +14,8 @@ use stm_backends::{SsStm, SsStmLate};
 
 #[path = "ss_stm_paths/dynamic.rs"]
 mod dynamic;
+#[path = "ss_stm_paths/hierarchy.rs"]
+mod hierarchy;
 #[path = "ss_stm_paths/switch.rs"]
 mod switch;
 
@@ -514,6 +516,7 @@ fn timed<B: Backend, T: Send>(
 fn main() {
     match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => {}
+        [flag, rest @ ..] if flag == "--hierarchy" => return hierarchy::run(rest),
         [flag, rest @ ..] if flag == "--scale" => return dynamic::width::scale::run(rest),
         [flag] if flag == "--switch" => return switch::run(),
         [flag] if flag == "--dynamic" => return dynamic::run(),
@@ -521,7 +524,7 @@ fn main() {
         [flag] if flag == "--bitmap" => return dynamic::width::bitmap::run::<false>(),
         [flag] if flag == "--bitmap-counts" => return dynamic::width::bitmap::run::<true>(),
         _ => panic!(
-            "usage: ss_stm_paths [--switch | --dynamic | --width | --bitmap | --bitmap-counts | --scale P]"
+            "usage: ss_stm_paths [--switch | --dynamic | --width | --bitmap | --bitmap-counts | --scale P | --hierarchy MODE]"
         ),
     }
     println!(
