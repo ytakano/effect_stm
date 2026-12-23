@@ -2,7 +2,8 @@
 //!
 //! A worker tries its own transaction first. After a conflict it may delegate
 //! the remaining attempts to another worker on the same key. The leader runs
-//! its own retry once, then up to three successive batches of seven followers.
+//! its own retry once, then up to three successive batches of followers.
+//! Each batch accepts three to seven followers depending on the group size.
 //! Each request commits or fails independently. No STM resource is held while
 //! waiting for a peer. A stalled leader can delay followers indefinitely.
 //!
@@ -25,9 +26,10 @@ mod selector;
 pub use selector::Selector;
 
 /// Maximum number of distinct workers in a group.
-pub const MAX_WORKERS: usize = 18;
-/// Maximum number of IDs in a batch, including the leader.
-pub const WIDTH: usize = 8;
+pub const MAX_WORKERS: usize = u16::MAX as usize;
+/// Maximum batch capacity across all layouts, including the leader.
+/// Use [`BatchLayout::width`] for the configured capacity.
+pub const WIDTH: usize = BatchLayout::Bits8.width();
 /// Maximum batches handled in one recruitment, including the first.
 pub const MAX_TURNS: usize = 3;
 const SPINS: usize = 32;
@@ -91,45 +93,103 @@ pub enum ConfigError {
     Capacity,
 }
 
-/// Leader followed by admitted followers in successful CAS order.
+/// Packing of worker IDs in one 64-bit lane, fixed at group construction.
+/// Each field stores ID + 1, reserving zero for an unused position.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Batch(u64);
+pub enum BatchLayout {
+    /// Up to 255 workers, eight IDs per batch.
+    Bits8 = 8,
+    /// Up to 1,023 workers, six IDs per batch.
+    Bits10 = 10,
+    /// Up to 4,095 workers, five IDs per batch.
+    Bits12 = 12,
+    /// Up to 65,535 workers, four IDs per batch.
+    Bits16 = 16,
+}
 
-impl Batch {
-    // Zero is an unused field. A nonempty prefix contains no holes.
-    const BITS: usize = 5;
-
-    fn start(id: usize) -> Self {
-        Self(id as u64 + 1)
+impl BatchLayout {
+    /// Select the narrowest supported field that fits every worker.
+    pub const fn new(workers: usize) -> Result<Self, ConfigError> {
+        match workers {
+            1..=255 => Ok(Self::Bits8),
+            256..=1023 => Ok(Self::Bits10),
+            1024..=4095 => Ok(Self::Bits12),
+            4096..=MAX_WORKERS => Ok(Self::Bits16),
+            _ => Err(ConfigError::Workers),
+        }
     }
 
+    /// Number of bits per encoded worker ID.
+    pub const fn id_bits(self) -> usize {
+        self as usize
+    }
+
+    /// Maximum number of IDs including the leader. Partial fields are unused.
+    pub const fn width(self) -> usize {
+        // The leader checks capacity on every spin without dividing.
+        match self {
+            Self::Bits8 => 8,
+            Self::Bits10 => 6,
+            Self::Bits12 => 5,
+            Self::Bits16 => 4,
+        }
+    }
+
+    fn batch(self, word: u64) -> Batch {
+        Batch { word, layout: self }
+    }
+
+    fn start(self, id: usize) -> Batch {
+        self.batch(id as u64 + 1)
+    }
+}
+
+/// Leader followed by admitted followers in successful CAS order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Batch {
+    word: u64,
+    layout: BatchLayout,
+}
+
+impl Batch {
+    // A nonempty prefix contains no holes.
     fn count(self) -> usize {
-        ((u64::BITS - self.0.leading_zeros()) as usize).div_ceil(Self::BITS)
+        (u64::BITS - self.word.leading_zeros()).div_ceil(self.layout as u32) as usize
     }
 
     fn full(self) -> bool {
-        self.0 >> ((WIDTH - 1) * Self::BITS) != 0
+        self.word >> ((self.layout.width() - 1) * self.layout.id_bits()) != 0
     }
 
     fn append(self, id: usize) -> Self {
-        Self(self.0 | ((id as u64 + 1) << (Self::BITS * self.count())))
+        debug_assert!(!self.full());
+        let shift = self.layout.id_bits() * self.count();
+        self.layout.batch(self.word | ((id as u64 + 1) << shift))
     }
 
     /// Worker IDs in order, with the leader in position zero.
     pub fn ids(self) -> impl ExactSizeIterator<Item = usize> {
-        (0..self.count()).map(move |i| ((self.0 >> (i * Self::BITS)) & 31) as usize - 1)
+        let bits = self.layout.id_bits();
+        let mask = (1u64 << bits) - 1;
+        (0..self.count()).map(move |i| ((self.word >> (i * bits)) & mask) as usize - 1)
     }
 }
 
 /// The nonempty batches handled by a single leader call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Turns([Batch; MAX_TURNS]);
+pub struct Turns {
+    words: [u64; MAX_TURNS],
+    layout: BatchLayout,
+}
 
 impl Turns {
     /// Return successive batches. The same leader ID heads each batch,
     /// but the leader's own request executes only before the first batch.
     pub fn batches(self) -> impl Iterator<Item = Batch> {
-        self.0.into_iter().take_while(|batch| batch.0 != 0)
+        self.words
+            .into_iter()
+            .take_while(|&word| word != 0)
+            .map(move |word| self.layout.batch(word))
     }
 }
 
@@ -246,6 +306,7 @@ fn allocate<T: Default>(count: usize) -> Result<Box<[T]>, ConfigError> {
 /// the group after joining the workers. Earlier commits remain committed.
 pub struct K3<A: Adapter> {
     adapter: A,
+    layout: BatchLayout,
     limit: u32,
     lanes: Box<[Lane]>,
     slots: Box<[Slot<A::Request, A::Output>]>,
@@ -261,9 +322,7 @@ impl<A: Adapter> K3<A> {
         keys: usize,
         max_attempts: u32,
     ) -> Result<Self, ConfigError> {
-        if !(1..=MAX_WORKERS).contains(&workers) {
-            return Err(ConfigError::Workers);
-        }
+        let layout = BatchLayout::new(workers)?;
         if keys == 0 {
             return Err(ConfigError::Keys);
         }
@@ -272,11 +331,17 @@ impl<A: Adapter> K3<A> {
         }
         Ok(Self {
             adapter,
+            layout,
             limit: max_attempts,
             lanes: allocate(keys)?,
             slots: allocate(workers)?,
             failed: AtomicBool::new(false),
         })
+    }
+
+    /// The ID packing and batch capacity shared by all lanes.
+    pub fn batch_layout(&self) -> BatchLayout {
+        self.layout
     }
 
     /// Claim a worker ID. Unknown IDs, duplicate claims and poisoned groups
@@ -329,7 +394,7 @@ impl Recruitment<'_> {
     fn first(&mut self) -> Option<Batch> {
         let mut observed = self.owner;
         for _ in 0..SPINS {
-            observed = Batch(self.lane.load(SeqCst));
+            observed = self.owner.layout.batch(self.lane.load(SeqCst));
             if observed.full() {
                 break;
             }
@@ -342,7 +407,7 @@ impl Recruitment<'_> {
         if self.remaining == 0 {
             return None;
         }
-        self.take(Batch(self.lane.load(SeqCst)))
+        self.take(self.owner.layout.batch(self.lane.load(SeqCst)))
     }
 
     fn take(&mut self, observed: Batch) -> Option<Batch> {
@@ -352,8 +417,12 @@ impl Recruitment<'_> {
         }
         // Close on the last turn or empty observation. Even a follower
         // racing that observation must be served if it won before the swap.
-        let next = if self.remaining == 0 { 0 } else { self.owner.0 };
-        let batch = Batch(self.lane.swap(next, SeqCst));
+        let next = if self.remaining == 0 {
+            0
+        } else {
+            self.owner.word
+        };
+        let batch = self.owner.layout.batch(self.lane.swap(next, SeqCst));
         (batch != self.owner).then_some(batch)
     }
 }
@@ -434,8 +503,8 @@ impl<A: Adapter> Worker<'_, A> {
                     continue;
                 }
                 let lane = &group.lanes[key].0;
-                let open = Batch(lane.load(SeqCst));
-                if open.0 != 0 && !open.full() {
+                let open = group.layout.batch(lane.load(SeqCst));
+                if open.word != 0 && !open.full() {
                     // Attempt a single handoff. A lost CAS runs solo.
                     return (lane, self.append(lane, open, request));
                 }
@@ -446,9 +515,10 @@ impl<A: Adapter> Worker<'_, A> {
     }
 
     fn admit(&self, lane: &AtomicU64, request: A::Request) -> Admission {
-        match lane.compare_exchange(0, Batch::start(self.id).0, SeqCst, SeqCst) {
+        let layout = self.group.layout;
+        match lane.compare_exchange(0, layout.start(self.id).word, SeqCst, SeqCst) {
             Ok(_) => Admission::Leader,
-            Err(open) => self.append(lane, Batch(open), request),
+            Err(open) => self.append(lane, layout.batch(open), request),
         }
     }
 
@@ -462,7 +532,7 @@ impl<A: Adapter> Worker<'_, A> {
         // An identical later prefix is equally eligible. Only this CAS
         // transfers ownership to the leader of the current recruitment.
         if lane
-            .compare_exchange(open.0, next.0, SeqCst, SeqCst)
+            .compare_exchange(open.word, next.word, SeqCst, SeqCst)
             .is_ok()
         {
             Admission::Member(next)
@@ -490,15 +560,18 @@ impl<A: Adapter> Worker<'_, A> {
             Admission::Leader => {
                 let mut recruitment = Recruitment {
                     lane,
-                    owner: Batch::start(self.id),
+                    owner: group.layout.start(self.id),
                     remaining: MAX_TURNS,
                 };
                 let mut batch = recruitment.first();
                 let own = group.adapter.run(cx, request, policy);
-                let mut turns = Turns([Batch(0); MAX_TURNS]);
+                let mut turns = Turns {
+                    words: [0; MAX_TURNS],
+                    layout: group.layout,
+                };
                 let mut count = 0;
                 while let Some(current) = batch {
-                    turns.0[count] = current;
+                    turns.words[count] = current.word;
                     count += 1;
                     for peer in current.ids().skip(1) {
                         let slot = &group.slots[peer];

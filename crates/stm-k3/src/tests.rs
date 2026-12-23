@@ -105,10 +105,41 @@ fn group(workers: usize, limit: u32) -> K3<Store> {
 }
 
 #[test]
+fn layout_changes_only_at_worker_count_boundaries() {
+    assert_eq!((MAX_WORKERS, WIDTH), (65_535, 8));
+    for workers in [0, 65_536, usize::MAX] {
+        assert_eq!(BatchLayout::new(workers), Err(ConfigError::Workers));
+        assert_eq!(
+            K3::new(Store::default(), workers, 1, 1).err(),
+            Some(ConfigError::Workers)
+        );
+    }
+    for (workers, bits, width) in [
+        (1, 8, 8),
+        (255, 8, 8),
+        (256, 10, 6),
+        (1023, 10, 6),
+        (1024, 12, 5),
+        (4095, 12, 5),
+        (4096, 16, 4),
+        (65_535, 16, 4),
+    ] {
+        let layout = BatchLayout::new(workers).unwrap();
+        assert_eq!((layout.id_bits(), layout.width()), (bits, width));
+        let k3 = group(workers, 1);
+        assert_eq!(k3.batch_layout(), layout);
+        assert!(k3.worker(workers).is_none());
+        let last = k3.worker(workers - 1).unwrap();
+        assert_eq!(last.id(), workers - 1);
+        assert!(k3.worker(last.id()).is_none());
+        drop(last);
+        assert!(k3.worker(workers - 1).is_some());
+    }
+}
+
+#[test]
 fn construction_and_unique_worker_lifetimes() {
     for (workers, keys, limit, error) in [
-        (0, 1, 1, ConfigError::Workers),
-        (19, 1, 1, ConfigError::Workers),
         (1, 0, 1, ConfigError::Keys),
         (1, 1, 0, ConfigError::Attempts),
         (1, usize::MAX, 1, ConfigError::Capacity),
@@ -118,13 +149,13 @@ fn construction_and_unique_worker_lifetimes() {
             Some(error)
         );
     }
-    let k3 = group(18, 1);
-    let handle = k3.worker(17).unwrap();
-    assert_eq!(handle.id(), 17);
-    assert!(k3.worker(18).is_none());
-    assert!(k3.worker(17).is_none());
-    drop(handle);
-    assert!(k3.worker(17).is_some());
+    let k3 = group(255, 1);
+    let handles: Vec<_> = (0..255).map(|id| k3.worker(id).unwrap()).collect();
+    assert_eq!(handles[254].id(), 254);
+    assert!(k3.worker(255).is_none());
+    assert!(k3.worker(254).is_none());
+    drop(handles);
+    assert!(k3.worker(254).is_some());
 }
 
 #[test]
@@ -206,7 +237,7 @@ fn first_conflict_routes_to_the_hint_or_original_lane_and_reuses_the_slot() {
             let mut guard = PanicFlag::new(&k3.failed);
             let member = scope.spawn(|| worker.run(&mut cx, request, true));
             let start = Instant::now();
-            while lane.load(SeqCst) == Batch::start(0).0 && !member.is_finished() {
+            while lane.load(SeqCst) == k3.layout.start(0).word && !member.is_finished() {
                 assert!(start.elapsed() < Duration::from_secs(5));
                 thread::yield_now();
             }
@@ -267,7 +298,7 @@ fn multi_key_joins_only_the_first_open_batch_and_reuses_the_slot() {
             let start = Instant::now();
             while !member.is_finished()
                 && leaders.iter().all(|leader| {
-                    k3.lanes[leader.id()].0.load(SeqCst) == Batch::start(leader.id()).0
+                    k3.lanes[leader.id()].0.load(SeqCst) == k3.layout.start(leader.id()).word
                 })
             {
                 assert!(start.elapsed() < Duration::from_secs(5));
@@ -307,44 +338,71 @@ fn multi_key_joins_only_the_first_open_batch_and_reuses_the_slot() {
 
 #[test]
 fn multi_key_skips_full_duplicate_and_invalid_lanes_and_only_recruits_on_primary() {
+    for workers in [255, 256, 1023, 1024, 4095, 4096, 65_535] {
+        check_full_primary(workers);
+    }
+}
+
+fn check_full_primary(workers: usize) {
     let store = Store {
         alternates: Some([usize::MAX, 1, 0]),
         ..Store::default()
     };
-    let k3 = K3::new(store, WIDTH + 2, 2, 3).unwrap();
+    let k3 = K3::new(store, workers, 2, 3).unwrap();
+    let layout = k3.batch_layout();
+    let width = layout.width();
     let mut cx = Context::default();
     let op = Op::Add(1, 1);
     let primary = &k3.lanes[1].0;
     let other = &k3.lanes[0].0;
     let mut staged = Vec::new();
-    for id in 0..WIDTH {
+    let ids: Vec<_> = (0..width - 1).chain([workers - 1]).collect();
+    let mut expected = 0u64;
+    for (index, &id) in ids.iter().enumerate() {
         let worker = k3.worker(id).unwrap();
         let (_, admission) = worker.route(1, op);
+        expected |= (id as u64 + 1) << (index * layout.id_bits());
+        assert_eq!(primary.load(SeqCst), expected);
+        let batch = layout.batch(expected);
+        assert_eq!(batch.full(), index + 1 == width);
+        assert_eq!(batch.ids().len(), index + 1);
+        assert!(batch.ids().eq(ids[..=index].iter().copied()));
         staged.push((worker, admission));
     }
-    assert!(Batch(primary.load(SeqCst)).full());
-    let extra = k3.worker(WIDTH).unwrap();
+    let extra = k3.worker(workers - 2).unwrap();
     let (_, solo) = extra.route(1, op);
     assert!(matches!(solo, Admission::Solo));
+    assert_eq!(primary.load(SeqCst), expected);
     assert_eq!(other.load(SeqCst), 0);
     assert_eq!(extra.finish(&mut cx, op, primary, solo).0.result, Ok(1));
-    let leader = k3.worker(WIDTH + 1).unwrap();
+    let leader = k3.worker(workers - 3).unwrap();
     let own = Op::Add(0, 1);
     let lead = leader.admit(other, own);
     let (_, member) = extra.route(1, op);
-    assert!(matches!(member, Admission::Member(batch) if batch.ids().eq([WIDTH + 1, WIDTH])));
+    assert!(
+        matches!(member, Admission::Member(batch) if batch.ids().eq([leader.id(), extra.id()]))
+    );
     assert_eq!(leader.finish(&mut cx, own, other, lead).0.result, Ok(2));
     assert_eq!(extra.finish(&mut cx, op, other, member).0.result, Ok(3));
     for (index, (worker, admission)) in staged.into_iter().enumerate() {
-        let (reply, _) = worker.finish(&mut cx, op, primary, admission);
+        let (reply, role) = worker.finish(&mut cx, op, primary, admission);
         assert_eq!(reply.result, Ok(index as u32 + 4));
+        match role {
+            Role::Leader(turns) if index == 0 => {
+                assert!(turns.batches().eq([layout.batch(expected)]));
+            }
+            Role::Member(prefix) if index > 0 => {
+                assert!(prefix.ids().eq(ids[..=index].iter().copied()))
+            }
+            _ => panic!("unexpected role"),
+        }
     }
-    assert_eq!(k3.adapter.value.load(SeqCst), WIDTH as u32 + 3);
+    assert_eq!(k3.adapter.value.load(SeqCst), width as u32 + 3);
     assert!(k3.lanes.iter().all(|lane| lane.0.load(SeqCst) == 0));
     assert!(
         k3.slots
             .iter()
-            .all(|slot| slot.message.try_lock().unwrap().is_none())
+            .all(|slot| !slot.ready.load(SeqCst) && slot.message.try_lock().unwrap().is_none())
     );
 }
 
@@ -373,10 +431,10 @@ fn solo_exhaustion_counts_the_first_conflict_and_preserves_the_last_reason() {
 
 #[test]
 fn full_group_preserves_order_payload_and_independent_results() {
-    let k3 = group(18, u32::MAX);
+    let k3 = group(255, u32::MAX);
     let lane = &k3.lanes[0].0;
     let mut cx = Context::default();
-    let ids = [17, 4, 12, 1, 0, 11, 7, 3];
+    let ids = [253, 32, 31, 127, 0, 63, 128, 254];
     let calls = [
         (Op::Add(0, 1), Ok(1)),
         (Op::Add(0, 4), Ok(5)),
@@ -401,6 +459,7 @@ fn full_group_preserves_order_payload_and_independent_results() {
             (w, admission, op, result)
         })
         .collect();
+    assert_eq!(lane.load(SeqCst), 0xff81_4001_8020_21fe);
     let extra = k3.worker(5).unwrap();
     assert!(matches!(
         extra.admit(lane, Op::Add(0, 128)),
@@ -435,23 +494,23 @@ fn full_group_preserves_order_payload_and_independent_results() {
 
 #[test]
 fn delayed_append_can_join_an_identical_later_recruitment() {
-    let k3 = group(3, 2);
+    let k3 = group(255, 2);
     let lane = &k3.lanes[0].0;
     let mut cx = Context::default();
     let leader = k3.worker(0).unwrap();
-    let peer = k3.worker(1).unwrap();
+    let peer = k3.worker(254).unwrap();
     let late = k3.worker(2).unwrap();
     let op = Op::Add(0, 1);
     let first = leader.admit(lane, op);
     let joined = peer.admit(lane, op);
-    let old = Batch(lane.load(SeqCst));
+    let old = k3.layout.batch(lane.load(SeqCst));
     assert_eq!(leader.finish(&mut cx, op, lane, first).0.result, Ok(1));
     assert_eq!(peer.finish(&mut cx, op, lane, joined).0.result, Ok(2));
     assert_eq!(lane.load(SeqCst), 0);
     let second = leader.admit(lane, op);
     let joined = peer.admit(lane, op);
     let delayed = late.append(lane, old, Op::Add(0, 10));
-    assert!(matches!(delayed, Admission::Member(prefix) if prefix.ids().eq([0,1,2])));
+    assert!(matches!(delayed, Admission::Member(prefix) if prefix.ids().eq([0, 254, 2])));
     assert_eq!(leader.finish(&mut cx, op, lane, second).0.result, Ok(3));
     assert_eq!(peer.finish(&mut cx, op, lane, joined).0.result, Ok(4));
     assert_eq!(
@@ -473,10 +532,10 @@ fn empty_observation_does_not_drop_a_racing_append_and_loser_runs_solo() {
     assert!(matches!(leader.admit(lane, op), Admission::Leader));
     let mut recruitment = Recruitment {
         lane,
-        owner: Batch::start(0),
+        owner: k3.layout.start(0),
         remaining: MAX_TURNS,
     };
-    let observed = Batch(lane.load(SeqCst));
+    let observed = k3.layout.batch(lane.load(SeqCst));
     let joined = winner.admit(lane, op);
     let lost = loser.append(lane, observed, Op::Add(0, 10));
     assert!(matches!(lost, Admission::Solo));
@@ -495,12 +554,19 @@ fn empty_observation_does_not_drop_a_racing_append_and_loser_runs_solo() {
 
 #[test]
 fn three_turns_allow_rejoining_and_close_before_serving_the_last_batch() {
-    let k3 = group(4, 8);
+    for workers in [4, 1023, 4095, 65_535] {
+        check_three_turns(workers);
+    }
+}
+
+fn check_three_turns(workers: usize) {
+    let k3 = group(workers, 8);
     let lane = &k3.lanes[0].0;
-    let leader = k3.worker(0).unwrap();
-    let peer = k3.worker(1).unwrap();
-    let second = k3.worker(2).unwrap();
-    let third = k3.worker(3).unwrap();
+    let owner = workers - 1;
+    let leader = k3.worker(owner).unwrap();
+    let peer = k3.worker(owner - 1).unwrap();
+    let second = k3.worker(owner - 2).unwrap();
+    let third = k3.worker(0).unwrap();
     let lead = leader.admit(lane, Op::Pause(0));
     let first = peer.admit(lane, Op::Add(0, 2));
     let (pause_tx, pause_rx) = mpsc::channel();
@@ -538,7 +604,14 @@ fn three_turns_allow_rejoining_and_close_before_serving_the_last_batch() {
             .batches()
             .map(|b| b.ids().collect::<Vec<_>>())
             .collect();
-        assert_eq!(batches, [vec![0, 1], vec![0, 2], vec![0, 1, 3]]);
+        assert_eq!(
+            batches,
+            [
+                vec![owner, peer.id()],
+                vec![owner, second.id()],
+                vec![owner, peer.id(), third.id()]
+            ]
+        );
         assert_eq!(
             second.finish(&mut cx, Op::Pause(1), lane, next).0.result,
             Ok(2)

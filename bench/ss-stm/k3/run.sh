@@ -1,11 +1,12 @@
 #!/bin/sh
 # Run from the repository root and keep the archived observations untouched.
 set -eu
-if [ "$#" -ne 1 ]; then
-    echo "usage: sh bench/ss-stm/k3/run.sh NEW_OUTPUT_DIRECTORY" >&2
+if [ "$#" -ne 1 ] && { [ "$#" -ne 3 ] || [ "$2" != "--workers" ]; }; then
+    echo "usage: sh bench/ss-stm/k3/run.sh NEW_OUTPUT_DIRECTORY [--workers P1,P2,...]" >&2
     exit 2
 fi
 out=$1
+shift
 mkdir "$out"
 mkdir "$out/raw"
 cargo +stable build --release --locked -p stm-bench --features ss-stm --example k3_focus \
@@ -20,11 +21,12 @@ if len(paths) != 1:
 print(paths[0])
 ' < "$out/build.jsonl")
 shasum -a 256 "$exe" > "$out/release.sha256"
+"$exe" --plan "$@" > "$out/plan.csv"
 for action in speed0 latency0 latency1 speed1 speed2 latency2 latency3 speed3; do
     series=${action%?}
     launch=${action#"$series"}
     echo "Running $series $launch"
-    "$exe" "$series" "$launch" > "$out/raw/$action.csv"
+    "$exe" "$series" "$launch" "$@" > "$out/raw/$action.csv"
 done
 shasum -a 256 -c "$out/release.sha256"
-python3 -B bench/ss-stm/k3/summarize.py "$out"
+python3 -B bench/ss-stm/k3/summarize.py "$out" "$@"

@@ -1,6 +1,7 @@
 //! Validate every completion, then compute the output fields outside timing.
-use super::{Error, Event, HOT, INITIAL, Load, Mode, N, Request, Role, STRIDE, initial};
-use stm_k3::{MAX_TURNS, WIDTH};
+use super::{Error, Event, HOT, INITIAL, Load, Mode, Request, Role, initial, source};
+use std::collections::HashMap;
+use stm_k3::{BatchLayout, MAX_TURNS, WIDTH};
 
 #[derive(Default)]
 pub(super) struct Stats {
@@ -44,32 +45,48 @@ pub(super) fn verify_member(
     }
 }
 
+pub(super) fn verify_batch(
+    ids: impl ExactSizeIterator<Item = usize>,
+    leader: usize,
+    workers: usize,
+) {
+    let width = BatchLayout::new(workers).unwrap().width();
+    assert!((2..=width).contains(&ids.len()));
+    let mut seen = [0; WIDTH];
+    for (position, id) in ids.enumerate() {
+        assert!(id < workers && !seen[..position].contains(&id));
+        seen[position] = id;
+    }
+    assert_eq!(seen[0], leader);
+}
+
 fn verify_turns(logs: &[Vec<Event>], increments: bool, stats: &mut Stats) {
     let p = logs.len();
-    // Match successive admissions of the same worker to the same leader.
-    let mut members = vec![Vec::new(); p * p];
+    let width = BatchLayout::new(p).unwrap().width();
+    // Store only pairs that actually delegated. Pop followers in admission order.
+    let mut members = HashMap::<_, Vec<_>>::new();
     for (id, events) in logs.iter().enumerate() {
         for event in events.iter().rev() {
             if let Role::Member(prefix) = event.role {
                 let mut ids = prefix.ids();
-                assert!((2..=WIDTH).contains(&ids.len()));
+                assert!((2..=width).contains(&ids.len()));
                 let leader = ids.next().unwrap();
                 assert!(leader < p && leader != id);
                 assert_eq!(ids.last(), Some(id));
-                members[leader * p + id].push(event);
+                members.entry((leader, id)).or_default().push(event);
                 stats.joined += 1;
             }
         }
     }
     // The two workers must also agree on the order when roles alternate.
-    let mut owners = vec![Vec::new(); p * p];
+    let mut owners = HashMap::<_, Vec<_>>::new();
     for (id, events) in logs.iter().enumerate() {
         for event in events {
             let turns = match event.role {
                 Role::Solo => continue,
                 Role::Member(prefix) => {
                     let leader = prefix.ids().next().unwrap();
-                    owners[id * p + leader].push(leader);
+                    owners.entry((id, leader)).or_default().push(leader);
                     continue;
                 }
                 Role::Leader(turns) => turns,
@@ -79,44 +96,42 @@ fn verify_turns(logs: &[Vec<Event>], increments: bool, stats: &mut Stats) {
             let mut count = 0;
             for batch in turns.batches() {
                 count += 1;
-                let mut ids = batch.ids();
-                assert!((2..=WIDTH).contains(&ids.len()));
-                assert_eq!(ids.next(), Some(id));
-                let mut seen = 1u32 << id;
-                for (position, peer) in ids.enumerate() {
-                    assert!(peer < p && seen & (1 << peer) == 0);
-                    seen |= 1 << peer;
-                    owners[id * p + peer].push(id);
-                    let member = members[id * p + peer].pop().map(|event| {
-                        let Role::Member(prefix) = event.role else {
-                            unreachable!()
-                        };
-                        let increment = if increments {
-                            event.report.result.ok()
-                        } else {
-                            None
-                        };
-                        (prefix.ids(), increment)
-                    });
+                verify_batch(batch.ids(), id, p);
+                for (position, peer) in batch.ids().skip(1).enumerate() {
+                    owners.entry((id, peer)).or_default().push(id);
+                    let member = members
+                        .get_mut(&(id, peer))
+                        .and_then(Vec::pop)
+                        .map(|event| {
+                            let Role::Member(prefix) = event.role else {
+                                unreachable!()
+                            };
+                            let increment = if increments {
+                                event.report.result.ok()
+                            } else {
+                                None
+                            };
+                            (prefix.ids(), increment)
+                        });
                     verify_member(batch.ids().take(position + 2), member, &mut last);
                 }
             }
             assert!((1..=MAX_TURNS).contains(&count));
         }
-        for peer in 0..id {
-            assert_eq!(owners[id * p + peer], owners[peer * p + id]);
-        }
     }
-    assert!(members.iter().all(Vec::is_empty));
+    for (&(id, peer), order) in &owners {
+        assert_eq!(owners.get(&(peer, id)), Some(order));
+    }
+    assert!(members.values().all(Vec::is_empty));
 }
 
-pub(super) fn verify<const LATENCY: bool>(
+pub(super) fn verify<const LATENCY: bool, const CELLS: usize>(
     input: &[Vec<Request>],
     logs: &[Vec<Event>],
     load: Load,
     mode: Mode,
     limit: u32,
-    actual: [u32; N],
+    actual: [u32; CELLS],
     ns: u128,
 ) -> Stats {
     assert_eq!(logs.len(), input.len());
@@ -126,7 +141,7 @@ pub(super) fn verify<const LATENCY: bool>(
         ..Stats::default()
     };
     let mut timings = [Vec::new(), Vec::new(), Vec::new()];
-    let mut expected = initial();
+    let mut expected = initial::<CELLS>();
     let immutable = expected[HOT + 1..HOT + 8].iter().sum::<u32>();
     let mut seen = if load == Load::Transfer {
         Vec::new()
@@ -206,7 +221,7 @@ pub(super) fn verify<const LATENCY: bool>(
                     expected[HOT] += 1;
                 }
                 Request::Transfer { from, amount } => {
-                    assert_eq!(from, id * STRIDE);
+                    assert_eq!(from, source(id));
                     assert!((1..=7).contains(&amount));
                     expected[from] -= amount;
                     expected[HOT] += amount;

@@ -120,7 +120,7 @@ impl Selector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Batch, Turns};
+    use crate::{BatchLayout, MAX_TURNS, Turns};
     use stm::ConflictReason;
 
     fn success(conflicts: u32) -> Report<()> {
@@ -195,11 +195,15 @@ mod tests {
 
     #[test]
     fn either_active_threshold_interrupts_the_two_quiet_windows() {
-        let batch = Batch::start(0).append(1);
+        let layout = BatchLayout::new(2).unwrap();
+        let batch = layout.start(0).append(1);
         for role in [
             Role::Solo,
             Role::Member(batch),
-            Role::Leader(Turns([batch; 3])),
+            Role::Leader(Turns {
+                words: [batch.word; MAX_TURNS],
+                layout,
+            }),
         ] {
             let mut selector = Selector::uniform();
             repeat(&mut selector, 32, success(8));
