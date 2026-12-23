@@ -312,10 +312,12 @@ LLD のシンボル名に付くことがある ` (.llvm.数字列)` は、GNU nm
 
 1. `tree.txt` の通常依存、`link.map` の入力、`symbols.txt`、`disassembly.txt` に
    参照実装、コンパイラや TIR 実行器が入っていないことを確認する。
-2. `expanded.rs` の increment、transfer、read8、bit_flip、enqueue、dequeue、sum8、contains8、swap_front の `run`、`run_inner`、`body`
+2. `expanded.rs` の increment、transfer、read8、bit_flip、enqueue、dequeue、sum8、contains8、swap_front の `run`、`request`、`run_inner`、`body`
    を追う。ring と list8 の4取引は `// stm-workloads::shared::measured` 以降の計測用の展開も照合する。
-   `run` の予算が K 以上なら `run_inner::<R,W,false>`、未満なら `true` に進むことと、
-   `run_metered` が常に `true` に進むことを確認する。静的経路は
+   受付確認を通った `run` は `request` を呼び、命令予算が K 以上なら `run_inner::<R,W,false>`、
+   未満なら `run_inner::<R,W,true>` に進む。`run_metered` は受付確認後に直接 `true` の経路を呼ぶ。
+   手書き比較では `run_handwritten` から `request_handwritten` を経て、K 以上の場合だけ
+   `run_inner_handwritten::<R,W,false>` に進み、未満では生成版と同じ経路を使うことを確かめる。静的経路は
    [Tx::tick](../crates/stm/src/containers/mod.rs) の定数条件 `M=false` で残量検査を除去できる。
 3. `disassembly.txt` で各方式の `stm_bench::measure::execute` と同モジュールの `execute_bit_flip`、`execute_ring`、`execute_array_sum8`、`execute_list8` から、
    インライン化された箇所と呼出先の両方を調べる。入力の取引種別の選択と

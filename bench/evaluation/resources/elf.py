@@ -216,7 +216,7 @@ def check_selection(entries, functions, backend, workload, body):
             if tx not in TRANSACTIONS[workload]:
                 raise ValueError(f"unexpected transaction: {name}")
         if "probe::bodies::" in name or "stm_workloads::" in name:
-            for method in re.findall(r"::((?:run_inner|run|body)(?:_handwritten)?)\b", name):
+            for method in re.findall(r"::((?:run_inner|run|request|body)(?:_handwritten)?)\b", name):
                 if method.endswith("_handwritten") != (body == "handwritten"):
                     raise ValueError(f"unexpected RQ1 body: {name}")
 

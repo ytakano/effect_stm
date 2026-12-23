@@ -245,15 +245,16 @@ def check_paths(out, diagnostic, version64=False, controlled=False, pool=False, 
         raise SystemExit("missing execute disassembly")
 
 
-def check_attempts(name, code):
+def check_attempts(name, code, paired):
     # The generated attempt loops have no strings or comments containing braces.
     # Require the loops to differ only in the statically selected body.
     loops = []
-    for suffix in ("", "_handwritten"):
+    for suffix in (("", "_handwritten") if paired else ("",)):
         if code.count(f"fnbody{suffix}<") != 1:
             raise SystemExit(f"missing or duplicate body for {name}")
         start = f"fnrun_inner{suffix}<"
-        if code.count(start) != 1:
+        params = r"constR:__p::usize,constW:__p::usize,constM:__p::bool,?>"
+        if code.count(start) != 1 or not re.search(start + params, code):
             raise SystemExit(f"missing or duplicate attempt loop for {name}")
         # rustfmt may wrap only the longer signature and add a trailing comma.
         method = code.split(start)[1]
@@ -269,44 +270,65 @@ def check_attempts(name, code):
         else:
             raise SystemExit(f"incomplete attempt loop for {name}")
         call = f"self.body{suffix}(&muttx)"
+        if not re.search(r"letmuttx=__c::Tx::<_,M,?>::begin\(&mutattempt,db,policy\);", loop[:i]):
+            raise SystemExit(f"wrong metering mode in attempt loop for {name}")
         if loop[:i].count(call) != 1:
             raise SystemExit(f"wrong body in attempt loop for {name}")
         loops.append(loop[:i].replace(call, "BODY"))
-    if loops[0] != loops[1]:
+    if paired and loops[0] != loops[1]:
         raise SystemExit(f"mismatched attempt loops for {name}")
 
 
+def check_entry(name, code, entry, required):
+    # The explicit-layout signatures also contain const arguments {N}, {R}, {W}.
+    signature = rf"(pub)?fn{entry}<(?:[^{{}};]|\{{[NRW]\}})*(?=\{{)"
+    matches = list(re.finditer(signature, code))
+    if (len(matches) != 1 or bool(matches[0][1]) != entry.startswith("run")
+            or not code.startswith(required, matches[0].end())):
+        raise SystemExit(f"invalid budget dispatch for {name}::{entry}")
+
+
 def check_expansion(source, expected, *, paired=False):
-    # The shared emitter uses const M on run_inner, with R and W preceding
-    # it. Check each complete entry body so the forced metered path cannot
-    # mask an absent or inverted budget check in the ordinary entry.
+    # Check complete bodies, including the early return for closed stores.
+    # The two paired callers must share the original metered fallback.
+    admission = ("{if::stm::retry::Admission::closed(&self.db.1){return__c::Report{"
+                 "result:__r::Err(__c::Failure::Stm(::stm::Fault::WouldBlock),),"
+                 "attempts:0,conflicts:0,reasons:[0;5],shortage:::stm::__core::option::Option::None,};}")
     metered = "self.run_inner::<R,W,true>(cx,policy)"
-    static = "self.run_inner::<R,W,false>(cx,policy)"
-    entries = {
-        "run": "{ifpolicy.instruction_budget()>=K{" + static + "}else{" + metered + "}}",
-        "run_metered": "{" + metered + "}",
-    }
-    if paired:
-        entries["run_handwritten"] = entries["run"].replace("run_inner", "run_inner_handwritten", 1)
+    entries = {"run_metered": admission + metered + ".report}"}
+    for suffix in (("", "_handwritten") if paired else ("",)):
+        entries["run" + suffix] = admission + "self.request" + suffix + "(cx,policy).report}"
+        entries["request" + suffix] = ("{ifpolicy.instruction_budget()>=K{self.run_inner" + suffix
+                                       + "::<R,W,false>(cx,policy)}else{" + metered + "}}")
     parts = re.split(r"\bpub mod (\w+)\s*\{", source)
     found = set()
     for name, body in zip(parts[1::2], parts[2::2]):
         if name not in expected:
             continue
         code = re.sub(r"\s+", "", body)
-        if not re.search(r"fnrun_inner<[^>]*constM:__p::bool,?>", code):
-            raise SystemExit(f"incomplete workload expansion for {name}")
         for entry, required in entries.items():
-            signatures = list(re.finditer(f"pubfn{entry}" + r"<[^{};]*(?=\{)", code))
-            if len(signatures) != 1 or not code.startswith(required, signatures[0].end()):
-                raise SystemExit(f"invalid budget dispatch for {name}::{entry}")
-        if paired:
-            if name in found:
-                raise SystemExit(f"duplicate paired expansion for {name}")
-            check_attempts(name, code)
+            check_entry(name, code, entry, required)
+        if paired and name in found:
+            raise SystemExit(f"duplicate paired expansion for {name}")
+        check_attempts(name, code, paired)
         found.add(name)
     if set(expected) - found:
         raise SystemExit("incomplete workload expansion")
+
+
+def check_layout_dispatch(name, code, k, *, segmented=False):
+    report = ("SegmentedReport{result:Err(SegmentedError::Stm(Error::WouldBlock))"
+              if segmented else "Report{result:Err(Error::WouldBlock)")
+    check_entry(name, code, "run", "{if::stm::retry::Admission::closed(&self.watch){return" + report
+                + ",attempts:0,conflicts:0,};}self.request(cx,policy).report}")
+    check_entry(name, code, "request", "{ifpolicy.instruction_budget()>=" + str(k)
+                + "u32{self.run_inner::<false,{R},{W}>(cx,policy)}else{"
+                  "self.run_inner::<true,{R},{W}>(cx,policy)}}")
+    args = "&muttx,&mutstate" + (",&mutterminal,_owner" if segmented else "")
+    if (code.count("fnrun_inner<constMETERED:primitive::bool,") != 1
+            or code.count("self.body::<") != 1
+            or not re.search(r"self\.body::<\{METERED\},?>" + re.escape(f"({args})"), code)):
+        raise SystemExit(f"invalid body metering for {name}")
 
 
 def check_batch(source):
@@ -323,16 +345,12 @@ def check_batch(source):
             f"pubconstK:primitive::u32={k}u32;",
             f"pubconstREAD_BOUND:primitive::u32={reads}u32;",
             f"pubconstWRITE_BOUND:primitive::u32={writes}u32;",
-            f"ifpolicy.instruction_budget()>={k}u32{{"
-            "self.run_inner::<false,{R},{W}>(cx,policy)}else{"
-            "self.run_inner::<true,{R},{W}>(cx,policy)}",
-            "fnrun_inner<constMETERED:primitive::bool,",
-            "self.body::<{METERED}>(&muttx,&mutstate)",
         ]
         if name.startswith("mix"):
             required.append(f"for_index0in0u32..{name[3:]}u32{{")
         if not all(part in code for part in required):
             raise SystemExit(f"invalid batch expansion for {name}")
+        check_layout_dispatch(name, code, k)
     if bounds:
         raise SystemExit(f"missing batch transactions: {sorted(bounds)}")
 
@@ -348,13 +366,13 @@ def check_pool(source):
             continue
         bounds = expected.pop(name)
         code = re.sub(r"\s+", "", body)
-        dispatch = (r"ifpolicy.instruction_budget\(\)>=(\d+)u32\{"
-                    r"self.run_inner::<false,\{R\},\{W\}>\(cx,policy\)\}else\{"
-                    r"self.run_inner::<true,\{R\},\{W\}>\(cx,policy\)\}")
-        if (re.findall(r"implBounds<::stm::(.+?)>\{", code) != policies
-                or list(map(int, re.findall(dispatch, code))) != bounds
-                or code.count("fnrun_inner<constMETERED:primitive::bool,") != 5):
+        specializations = re.split(r"implBounds<::stm::(.+?)>\{", code)
+        if (specializations[1::2] != policies
+                or code.count("fnrun_inner<constMETERED:primitive::bool,") != 5
+                or code.count("ifpolicy.instruction_budget()") != 5):
             raise SystemExit(f"invalid pool expansion for {name}")
+        for k, body in zip(bounds, specializations[2::2], strict=True):
+            check_layout_dispatch(name, body, k, segmented=True)
     if expected:
         raise SystemExit(f"missing pool transactions: {sorted(expected)}")
 
