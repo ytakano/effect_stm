@@ -83,6 +83,32 @@ fn mixed_observations_fail_before_return_even_with_late_or_reordered_hints() {
 }
 
 #[test]
+fn repeated_read_rejects_a_changed_version_with_or_without_a_second_hint() {
+    for hints in [&[0, 0][..], &[0]] {
+        let store = SsStm::init([1]);
+        let mut scratch = SsStm::scratch::<2, 0>();
+        let mut tx = SsStm::begin(&store, &mut scratch).unwrap();
+        tx.prefetch_reads(hints);
+        assert_eq!(tx.read(0), Ok(1));
+
+        let mut other = SsStm::scratch::<0, 1>();
+        let mut writer = SsStm::begin(&store, &mut other).unwrap();
+        writer.write(0, 2).unwrap();
+        writer.commit().unwrap();
+        assert_eq!(tx.read(0), Err(Fault::Conflict(ReadConflict)));
+        tx.abort();
+
+        let mut retry = SsStm::begin(&store, &mut scratch).unwrap();
+        retry.prefetch_reads(hints);
+        assert_eq!(retry.read(0), Ok(2));
+        assert_eq!(retry.read(0), Ok(2));
+        retry.commit().unwrap();
+        assert_eq!(versions(&store), [2]);
+        assert_eq!(SsStm::into_values(store), [2]);
+    }
+}
+
+#[test]
 fn out_of_order_read_advances_the_snapshot_and_discards_stale_hints() {
     let store = SsStm::init([60, 40]);
     let mut scratch = SsStm::scratch::<2, 0>();
@@ -125,6 +151,108 @@ fn unused_locked_hints_and_duplicates_do_not_consume_capacity() {
     drop(lock);
     assert_eq!(versions(&store), [0, 0, 0]);
     assert_eq!(SsStm::into_values(store), [1, 2, 3]);
+}
+
+#[test]
+fn pending_and_duplicate_hints_leave_room_for_unplanned_reads() {
+    let store = SsStm::init([10, 11, 12, 13, 14, 15]);
+    let mut scratch = SsStm::scratch::<4, 2>();
+    let mut tx = SsStm::begin(&store, &mut scratch).unwrap();
+    tx.prefetch_reads(&[2, 0, 0, 1]);
+    tx.write(2, 22).unwrap();
+    assert_eq!(tx.read(2), Ok(22));
+    assert_eq!(tx.read(0), Ok(10));
+    assert_eq!(tx.read(0), Ok(10));
+    assert_eq!(tx.read(1), Ok(11));
+    assert_eq!(tx.read(3), Ok(13));
+    assert_eq!(tx.read(4), Ok(14));
+    assert_eq!(tx.read(1), Ok(11));
+    assert_eq!(tx.read(5), Err(Fault::ReadFull));
+    tx.abort();
+    assert_eq!(versions(&store), [0; 6]);
+
+    let mut retry = SsStm::begin(&store, &mut scratch).unwrap();
+    retry.prefetch_reads(&[0, 1, 2, 3]);
+    assert_eq!(retry.read(0), Ok(10));
+    // The unexpected read must replace the unused hint for slot 1.
+    assert_eq!(retry.read(4), Ok(14));
+    let mut other = SsStm::scratch::<0, 1>();
+    let mut writer = SsStm::begin(&store, &mut other).unwrap();
+    writer.write(1, 21).unwrap();
+    writer.commit().unwrap();
+    retry.write(0, 20).unwrap();
+    retry.write(4, 24).unwrap();
+    retry.commit().unwrap();
+    assert_eq!(versions(&store), [2, 2, 0, 0, 2, 0]);
+    assert_eq!(SsStm::into_values(store), [20, 21, 12, 13, 24, 15]);
+}
+
+#[test]
+fn colliding_slots_keep_distinct_versions_and_reordered_writes_stay_unique() {
+    let store = SsStm::init([1; 129]);
+    store.cells[64].version.store(4, SeqCst);
+    store.cells[128].version.store(8, SeqCst);
+    let mut scratch = SsStm::scratch::<3, 3>();
+    for conflict in [true, false] {
+        let mut tx = SsStm::begin(&store, &mut scratch).unwrap();
+        tx.prefetch_reads(&[0, 64, 128]);
+        assert_eq!(tx.read(0), Ok(1));
+        assert_eq!(tx.read(64), Ok(1));
+        assert_eq!(tx.read(128), Ok(if conflict { 1 } else { 2 }));
+        assert_eq!(tx.read(64), Ok(1));
+        tx.write(64, 3).unwrap();
+        // The next write index now points at the already buffered slot.
+        tx.write(64, 4).unwrap();
+        tx.write(128, 5).unwrap();
+        tx.write(0, 6).unwrap();
+        tx.write(64, 7).unwrap();
+        assert_eq!(tx.read(64), Ok(7));
+        if conflict {
+            let mut other = SsStm::scratch::<0, 1>();
+            let mut writer = SsStm::begin(&store, &mut other).unwrap();
+            writer.write(128, 2).unwrap();
+            writer.commit().unwrap();
+            assert_eq!(tx.commit(), Err(Fault::Conflict(WriteLock)));
+            let restored = versions(&store);
+            assert_eq!([restored[0], restored[64], restored[128]], [0, 4, 10]);
+        } else {
+            tx.commit().unwrap();
+        }
+    }
+    let final_versions = versions(&store);
+    assert_eq!(
+        [final_versions[0], final_versions[64], final_versions[128]],
+        [2, 6, 12]
+    );
+    let values = SsStm::into_values(store);
+    assert_eq!([values[0], values[64], values[128]], [6, 7, 5]);
+}
+
+#[test]
+fn extending_after_writes_rechecks_every_overlap_including_compacted_reads() {
+    let store = SsStm::init([1, 2, 3]);
+    let mut scratch = SsStm::scratch::<3, 2>();
+    let mut tx = SsStm::begin(&store, &mut scratch).unwrap();
+    tx.prefetch_reads(&[0, 0, 1]);
+    assert_eq!(tx.read(0), Ok(1));
+    assert_eq!(tx.read(0), Ok(1));
+    assert_eq!(tx.read(1), Ok(2));
+    tx.write(0, 10).unwrap();
+    tx.write(1, 20).unwrap();
+    let mut other = SsStm::scratch::<0, 2>();
+    let mut writer = SsStm::begin(&store, &mut other).unwrap();
+    writer.write(1, 21).unwrap();
+    writer.write(2, 31).unwrap();
+    writer.commit().unwrap();
+    assert_eq!(tx.read(2), Err(Fault::Conflict(ReadConflict)));
+    tx.abort();
+    let mut retry = SsStm::begin(&store, &mut scratch).unwrap();
+    assert_eq!(retry.read(1), Ok(21));
+    retry.write(1, 22).unwrap();
+    assert_eq!(retry.read(2), Ok(31));
+    retry.commit().unwrap();
+    assert_eq!(versions(&store), [0, 4, 2]);
+    assert_eq!(SsStm::into_values(store), [1, 22, 31]);
 }
 
 #[test]

@@ -178,6 +178,70 @@ fn ss_stm_batch_and_dynamic_reads() {
     rollback::<SsStm>();
 }
 
+#[cfg(feature = "ss-stm")]
+#[test]
+fn ss_stm_bound_aliases_use_one_log_entry_per_distinct_cell() {
+    use stm_backends::SsStm;
+    // The first five arguments include aliases. Later reads extend the
+    // snapshot, and multiple writes to one cell all use its original value.
+    let mut cells = std::array::from_fn::<u32, 321, _>(|i| i as u32);
+    let db = batch::Stm::<SsStm>::with_layout(batch::Layout::fixed(cells)).unwrap();
+    let policy = Policy::max_attempts(1).unwrap();
+    let mut cx = batch::Context::<SsStm, 5, 5>::new();
+    let mut extra_read = batch::Context::<SsStm, 6, 5>::new();
+    for distinct in [6, 5, 1, 4, 6, 5] {
+        // All slots collide in a low-six-bit membership filter.
+        let slots = [4, 1, 4, 0, 1, 3, 2, 5, 1, 3, 1, 0, 4, 2, 2, 0].map(|i| (i % distinct) * 64);
+        let at = |i: usize| db.values().at(slots[i]).unwrap();
+        let bind = || {
+            batch::write16::bind(
+                &db,
+                at(0),
+                at(1),
+                at(2),
+                at(3),
+                at(4),
+                at(5),
+                at(6),
+                at(7),
+                at(8),
+                at(9),
+                at(10),
+                at(11),
+                at(12),
+                at(13),
+                at(14),
+                at(15),
+                7,
+                65520,
+            )
+            .unwrap()
+        };
+        if distinct == 6 {
+            assert_eq!(bind().run(&mut cx, policy), once(Err(Error::ReadFull)));
+            assert_eq!(
+                bind().run(&mut extra_read, policy),
+                once(Err(Error::WriteFull))
+            );
+            continue;
+        }
+        for use_tight_capacity in [true, false] {
+            let before = cells;
+            let x = (7 + slots.iter().map(|&slot| before[slot]).sum::<u32>()) % 65521;
+            let result = if use_tight_capacity {
+                bind().run(&mut cx, policy)
+            } else {
+                bind().run(&mut extra_read, policy)
+            };
+            assert_eq!(result, once(Ok(x)));
+            for slot in slots {
+                cells[slot] = before[slot] + 1 + (x & 1);
+            }
+        }
+    }
+    assert_eq!(db.into_values(), cells);
+}
+
 fn reuse<B: Backend, const R: usize, const W: usize>(
     seed: u32,
     count: u32,

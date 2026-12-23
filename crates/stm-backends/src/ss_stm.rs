@@ -5,7 +5,7 @@
 
 use crate::atomic::{self, Native, Observer};
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
-use stm_spi::{Attempt, Backend, ConflictReason, Fault, Log, Read, Rebase, RebaseError};
+use stm_spi::{Attempt, Backend, ConflictReason, Entry, Fault, Rebase, RebaseError};
 
 const LOCKED: u32 = 1;
 // All observed versions are even. This sentinel only occurs in the write log.
@@ -28,15 +28,28 @@ pub struct Store<const N: usize> {
     _identity: u8,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Observation {
+    slot: usize,
+    version: u32,
+    // Only commit can skip validation, after locking from this version.
+    written: bool,
+}
+
 pub struct Scratch<const R: usize, const W: usize> {
-    log: Log<R, W, u32, u32>,
-    hints: [(usize, u32); R],
+    reads: [Observation; R],
+    writes: [Entry<u32>; W],
 }
 
 pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer> {
     hook: PhantomData<H>,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W>,
+    read_len: usize,
+    write_len: usize,
+    seen: u64,
+    // Unused hints occupy reads[next..end]. Consuming a duplicate or
+    // a pending write can leave a gap after the active read prefix.
     next: usize,
     end: usize,
     acquired: usize,
@@ -65,8 +78,8 @@ impl<H: Observer> Backend for Bounded<H> {
 
     fn scratch<const R: usize, const W: usize>() -> Scratch<R, W> {
         Scratch {
-            log: Log::new(),
-            hints: [(0, 0); R],
+            reads: [Observation::default(); R],
+            writes: [Entry::default(); W],
         }
     }
 
@@ -74,11 +87,13 @@ impl<H: Observer> Backend for Bounded<H> {
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W>,
     ) -> Result<Tx<'a, N, R, W, H>, Fault> {
-        scratch.log.reset();
         Ok(Tx {
             hook: PhantomData,
             store,
             scratch,
+            read_len: 0,
+            write_len: 0,
+            seen: 0,
             next: 0,
             end: 0,
             acquired: 0,
@@ -104,29 +119,27 @@ impl<H: Observer> Rebase for Bounded<H> {
 
 impl<const N: usize, const R: usize, const W: usize, H: Observer> Tx<'_, N, R, W, H> {
     fn prepare(&mut self) -> Result<(), Fault> {
-        let log = &mut self.scratch.log;
-        for (slot, saved) in log.sorted_write_metadata() {
-            let word = &self.store.cells[slot].version;
-            let old = if *saved == BLIND {
+        let writes = &mut self.scratch.writes[..self.write_len];
+        writes.sort_unstable_by_key(|write| write.slot);
+        for write in writes {
+            let word = &self.store.cells[write.slot].version;
+            let old = if write.metadata == BLIND {
                 atomic::load::<H>(word)
             } else {
-                *saved
+                write.metadata
             };
             if old & LOCKED != 0 || atomic::cas::<H>(word, old, old | LOCKED).is_err() {
                 return Err(Fault::Conflict(ConflictReason::WriteLock));
             }
-            *saved = old;
+            write.metadata = old;
             self.acquired += 1;
             old.checked_add(2).ok_or(Fault::VersionExhausted)?;
         }
 
-        for read in log.reads() {
+        for read in &self.scratch.reads[..self.read_len] {
             // Each overlap was locked directly from its observed version.
-            if log
-                .writes()
-                .binary_search_by_key(&read.slot, |w| w.slot)
-                .is_err()
-                && atomic::load::<H>(&self.store.cells[read.slot].version) != read.metadata
+            if !read.written
+                && atomic::load::<H>(&self.store.cells[read.slot].version) != read.version
             {
                 return Err(Fault::Conflict(ConflictReason::Validation));
             }
@@ -135,11 +148,52 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer> Tx<'_, N, R, W
     }
 
     fn rollback(&mut self) {
-        for write in self.scratch.log.writes().iter().take(self.acquired) {
+        for write in &self.scratch.writes[..self.acquired] {
             atomic::store::<H>(&self.store.cells[write.slot].version, write.metadata);
         }
         self.acquired = 0;
-        self.scratch.log.reset();
+    }
+
+    fn extend_snapshot(&mut self, cell: &Cell) -> Result<u32, Fault> {
+        // A new observation can overwrite any remaining hint. Even reads
+        // with pending writes must span this new version load.
+        self.end = 0;
+        let version = atomic::load::<H>(&cell.version);
+        for read in &self.scratch.reads[..self.read_len] {
+            if atomic::load::<H>(&self.store.cells[read.slot].version) != read.version {
+                return Err(Fault::Conflict(ConflictReason::Read));
+            }
+        }
+        Ok(version)
+    }
+
+    fn write_other(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        if let Some(write) = self.scratch.writes[..self.write_len]
+            .iter_mut()
+            .find(|write| write.slot == slot)
+        {
+            write.value = value;
+            return Ok(());
+        }
+        let write = self
+            .scratch
+            .writes
+            .get_mut(self.write_len)
+            .ok_or(Fault::WriteFull)?;
+        let metadata = self.scratch.reads[..self.read_len]
+            .iter_mut()
+            .find(|read| read.slot == slot)
+            .map_or(BLIND, |read| {
+                read.written = true;
+                read.version
+            });
+        *write = Entry {
+            slot,
+            value,
+            metadata,
+        };
+        self.write_len += 1;
+        Ok(())
     }
 }
 
@@ -153,70 +207,95 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer> Attempt for Tx
     fn prefetch_reads(&mut self, slots: &[usize]) {
         // Replacing a snapshot after the first observation would require
         // validating that observation against the new snapshot.
-        if !self.scratch.log.reads().is_empty() {
+        if self.read_len != 0 {
             return;
         }
         self.next = 0;
         self.end = 0;
         for &slot in slots.iter().take(R) {
             if let Some(cell) = self.store.cells.get(slot) {
-                self.scratch.hints[self.end] = (slot, atomic::load::<H>(&cell.version));
+                self.scratch.reads[self.end] = Observation {
+                    slot,
+                    version: atomic::load::<H>(&cell.version),
+                    written: false,
+                };
                 self.end += 1;
             }
         }
     }
 
+    #[inline]
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         let cell = self.store.cells.get(slot).ok_or(Fault::OutOfBounds)?;
-        let access = self.scratch.log.read(slot)?;
-        let hint = if self.next < self.end && self.scratch.hints[self.next].0 == slot {
-            self.next += 1;
-            Some(self.scratch.hints[self.next - 1].1)
+        let hinted = self.next < self.end && self.scratch.reads[self.next].slot == slot;
+        if let Some(write) = self.scratch.writes[..self.write_len]
+            .iter()
+            .find(|write| write.slot == slot)
+        {
+            self.next += usize::from(hinted);
+            return Ok(write.value);
+        }
+        // A clear bit proves absence. On a collision check the actual slot.
+        let bit = 1u64.wrapping_shl(slot as u32);
+        let repeated = self.seen & bit != 0
+            && self.scratch.reads[..self.read_len]
+                .iter()
+                .any(|read| read.slot == slot);
+        if self.read_len == R && !repeated {
+            return Err(Fault::ReadFull);
+        }
+        let version = if hinted {
+            self.scratch.reads[self.next].version
         } else {
-            None
-        };
-        let observation = match access {
-            Read::Pending(value) => return Ok(value),
-            Read::Shared(observation) => observation,
-        };
-        let before = if let Some(version) = hint {
-            version
-        } else {
-            // Unused hints belong to the old snapshot. Every previous
-            // observation must span this new version load.
-            self.next = self.end;
-            let version = atomic::load::<H>(&cell.version);
-            for read in observation.reads() {
-                if atomic::load::<H>(&self.store.cells[read.slot].version) != read.metadata {
-                    return Err(Fault::Conflict(ConflictReason::Read));
-                }
-            }
-            version
+            self.extend_snapshot(cell)?
         };
         let value = atomic::candidate::<H>(slot, &cell.value);
-        if before & LOCKED != 0 || atomic::load::<H>(&cell.version) != before {
+        if version & LOCKED != 0 || atomic::load::<H>(&cell.version) != version {
             return Err(Fault::Conflict(ConflictReason::Read));
         }
-        observation.record(value, before)
+        // Versions cannot wrap. A repeat is covered by the common hint
+        // snapshot or by extend_snapshot's validation of the original read.
+        if !repeated {
+            if !hinted || self.read_len != self.next {
+                self.scratch.reads[self.read_len] = Observation {
+                    slot,
+                    version,
+                    written: false,
+                };
+            }
+            self.read_len += 1;
+            self.seen |= bit;
+        }
+        self.next += usize::from(hinted);
+        Ok(value)
     }
 
+    #[inline]
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
         if slot >= N {
             return Err(Fault::OutOfBounds);
         }
-        // Once buffered, all later reads of this slot hit the pending write.
-        // Resolve overlaps here so acquiring a lock needs no read-set scan.
-        let log = &mut self.scratch.log;
-        let expected = log
-            .reads()
-            .iter()
-            .find(|read| read.slot == slot)
-            .map_or(BLIND, |read| read.metadata);
-        log.write(slot, value, expected)
+        // A blind write cannot later enter the read set: pending writes
+        // win on every read. So an unmarked match is always a new write.
+        let index = self.write_len;
+        if index < self.read_len && index < W {
+            let read = &mut self.scratch.reads[index];
+            if read.slot == slot && !read.written {
+                read.written = true;
+                self.scratch.writes[index] = Entry {
+                    slot,
+                    value,
+                    metadata: read.version,
+                };
+                self.write_len += 1;
+                return Ok(());
+            }
+        }
+        self.write_other(slot, value)
     }
 
     fn commit(mut self) -> Result<(), Fault> {
-        if self.scratch.log.writes().is_empty() {
+        if self.write_len == 0 {
             return Ok(());
         }
         if let Err(fault) = self.prepare() {
@@ -224,7 +303,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer> Attempt for Tx
             return Err(fault);
         }
         // All indices and increments were checked before publication.
-        let writes = self.scratch.log.writes();
+        let writes = &self.scratch.writes[..self.write_len];
         for write in writes {
             atomic::store::<H>(&self.store.cells[write.slot].value, write.value);
         }
