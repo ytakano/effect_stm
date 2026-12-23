@@ -22,7 +22,7 @@ macro_rules! stm_module {
 const HANDWRITTEN: &str = include_str!("../src/codegen/bodies/handwritten.rs");
 
 // Match the entire call and fail closed on generator changes. In particular,
-// the metered fallback in run() must keep calling the ordinary run_inner().
+// the metered fallback in request() must keep calling the ordinary run_inner().
 struct Redirect {
     call: ExprMethodCall,
     count: usize,
@@ -74,14 +74,18 @@ fn attach(module: &mut ItemMod, mut handwritten: ImplItemFn, hash: &mut Sha256) 
         method(implementation, "run_inner"),
         parse_quote!(self.body(&mut tx)),
     );
+    let request = alternate(
+        method(implementation, "request"),
+        parse_quote!(self.run_inner::<R, W, false>(cx, policy)),
+    );
     let run = alternate(
         method(implementation, "run"),
-        parse_quote!(self.run_inner::<R, W, false>(cx, policy)),
+        parse_quote!(self.request(cx, policy)),
     );
     handwritten.sig.ident = parse_quote!(body_handwritten);
     implementation
         .items
-        .extend([ImplItem::Fn(handwritten), inner, run]);
+        .extend([ImplItem::Fn(handwritten), inner, request, run]);
 }
 
 pub fn generate(out: &Path) {
