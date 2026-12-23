@@ -70,6 +70,17 @@ impl ContainerHash {
                     self.steps(body)?;
                     write!(self, ", output: {output:?} }}")?;
                 }
+                Step::OrElse {
+                    left,
+                    right,
+                    output,
+                } => {
+                    self.write_str("OrElse { left: ")?;
+                    self.steps(left)?;
+                    self.write_str(", right: ")?;
+                    self.steps(right)?;
+                    write!(self, ", output: {output:?} }}")?;
+                }
                 Step::Match {
                     subject,
                     id,

@@ -12,6 +12,8 @@ mod history;
 mod instrument;
 #[path = "trim_history/oracle.rs"]
 mod oracle;
+#[path = "opacity/replay.rs"]
+mod replay;
 #[path = "trim_history/run.rs"]
 mod run;
 #[path = "trim_history/schedule.rs"]

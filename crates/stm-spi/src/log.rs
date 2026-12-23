@@ -55,6 +55,32 @@ impl<const R: usize, const W: usize, RM: Copy + Default, WM: Copy + Default> Log
         &self.writes[..self.write_len]
     }
 
+    /// Save only values. During the body, writes append new slots and
+    /// replace duplicates in place. Do not sort or reset between a save
+    /// and its matching restore.
+    pub fn save_writes(&self, dst: &mut [u32]) -> Option<usize> {
+        let prefix = dst.get_mut(..self.write_len)?;
+        for (value, entry) in prefix.iter_mut().zip(self.writes()) {
+            *value = entry.value;
+        }
+        Some(self.write_len)
+    }
+
+    /// Restore values in place, leaving slot identities and metadata alone.
+    /// A backend with meaningful write-time metadata must also account for
+    /// any changes to that metadata before resuming the body.
+    #[must_use]
+    pub fn restore_writes(&mut self, saved: &[u32]) -> bool {
+        if saved.len() > self.write_len {
+            return false;
+        }
+        for (entry, &value) in self.writes.iter_mut().zip(saved) {
+            entry.value = value;
+        }
+        self.write_len = saved.len();
+        true
+    }
+
     /// Sorts the active write set in place. Only metadata is mutable so a
     /// backend can save lock versions without invalidating slot uniqueness.
     /// The order persists in [`Self::writes`] until another write or reset.
@@ -340,6 +366,50 @@ mod tests {
         assert_eq!(shared(log.read(4)).record(99, 8), Ok(99));
         log.write(5, 1, false).unwrap();
         assert!(matches!(log.read(5), Ok(Read::Pending(1))));
+    }
+
+    #[test]
+    fn branches_restore_only_values_in_the_active_prefix() {
+        let mut log = Log::<1, 3, u32, u32>::new();
+        shared(log.read(7)).record(4, 42).unwrap();
+        log.write(7, 8, 11).unwrap();
+        log.write(1, 9, 12).unwrap();
+        let mut short = [99];
+        assert_eq!(log.save_writes(&mut short), None);
+        assert_eq!(short, [99]);
+        let mut saved = [99; 3];
+        assert_eq!(log.save_writes(&mut saved), Some(2));
+        assert_eq!(saved, [8, 9, 99]);
+        log.write(7, 13, 11).unwrap();
+        log.write(1, 14, 12).unwrap();
+        log.write(0, 15, 17).unwrap();
+        assert!(log.restore_writes(&saved[..2]));
+        assert!(!log.restore_writes(&[20, 21, 22]));
+        assert_eq!(
+            log.writes(),
+            &[
+                Entry {
+                    slot: 7,
+                    value: 8,
+                    metadata: 11
+                },
+                Entry {
+                    slot: 1,
+                    value: 9,
+                    metadata: 12
+                },
+            ]
+        );
+        assert!(log.restore_writes(&[]));
+        assert!(log.writes().is_empty());
+        assert_eq!(
+            log.reads(),
+            &[Entry {
+                slot: 7,
+                value: 4,
+                metadata: 42
+            }]
+        );
     }
 
     #[test]

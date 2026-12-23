@@ -119,6 +119,21 @@ fn fold_integer(step: &Step, types: &[Ty], get: impl Fn(usize) -> Option<i128>) 
     }
 }
 
+/// Conservative 32-bit words for a saved slice, three usize layout fields,
+/// per-segment count and optional initial free count, including 64-bit padding.
+/// The backing array of saved write values is accounted for separately.
+pub const BRANCH_FRAME_WORDS: u32 = 14;
+
+/// Per-instruction metadata follows emission order, including unreachable
+/// code. Visit alternatives left first and match arms in tag order.
+#[derive(Debug)]
+pub struct Emission {
+    pub bounds: Bounds,
+    pub arithmetic: Vec<Ty>,
+    /// One entry per OrElse, before its nested alternatives.
+    pub branch_writes: Vec<u32>,
+}
+
 struct Verifier<'a> {
     store: &'a Store,
     values: Values,
@@ -127,7 +142,13 @@ struct Verifier<'a> {
     instructions: usize,
     components: usize,
     register_words: u32,
-    failures: Path,
+    // Record consumption even on paths whose writes will be discarded.
+    stops: Path,
+    retries: Path,
+    cells: u32,
+    saved: u32,
+    peak_saved: u32,
+    branch_writes: Vec<u32>,
     arithmetic: Vec<Ty>,
 }
 
@@ -151,8 +172,10 @@ impl Path {
     }
 }
 
+#[derive(Default)]
 struct Frame {
-    output: Ty,
+    // None bars a return across an alternative, including in if/match.
+    output: Option<Ty>,
     returns: Path,
     constant: ConstantValue,
 }
@@ -187,9 +210,20 @@ impl Store {
         output: Ty,
         code: &[Step],
     ) -> Option<(Bounds, Vec<Ty>)> {
+        let checked = self.verify_for_emission(args, output, code)?;
+        Some((checked.bounds, checked.arithmetic))
+    }
+
+    /// Verify the whole program and derive all code generation metadata.
+    pub fn verify_for_emission(&self, args: &[Ty], output: Ty, code: &[Step]) -> Option<Emission> {
         if args.len() > MAX_SCALARS || code.len() > MAX_INSTRUCTIONS {
             return None;
         }
+        let cells = if self.shared_layout().is_some() && self.layout.1 == 0 {
+            self.layout.0
+        } else {
+            shared::pool_words(self.layout)?
+        };
         let mut v = Verifier {
             store: self,
             values: Values {
@@ -201,7 +235,12 @@ impl Store {
             instructions: args.len(),
             components: 0,
             register_words: 0,
-            failures: Path::default(),
+            stops: Path::default(),
+            retries: Path::default(),
+            cells,
+            saved: 0,
+            peak_saved: 0,
+            branch_writes: Vec::new(),
             arithmetic: Vec::new(),
         };
         for (i, &ty) in args.iter().enumerate() {
@@ -219,17 +258,19 @@ impl Store {
             ..Bounds::default()
         }));
         let mut paths = v.function(&code[args.len()..], output, start, 0)?.returns;
-        paths.include_path(v.failures);
+        paths.include_path(v.stops);
         let mut bounds = paths.0?;
-        let cells = if self.shared_layout().is_some() && self.layout.1 == 0 {
-            self.layout.0
-        } else {
-            shared::pool_words(self.layout)?
-        };
         bounds.reads = bounds.reads.min(cells);
         bounds.writes = bounds.writes.min(cells);
-        bounds.temp_words = bounds.temp_words.checked_add(v.register_words)?;
-        Some((bounds, v.arithmetic))
+        bounds.temp_words = bounds
+            .temp_words
+            .checked_add(v.register_words)?
+            .checked_add(v.peak_saved)?;
+        Some(Emission {
+            bounds,
+            arithmetic: v.arithmetic,
+            branch_writes: v.branch_writes,
+        })
     }
 }
 
@@ -278,12 +319,53 @@ impl Verifier<'_> {
             return None;
         }
         let mut frame = Frame {
-            output,
-            returns: Path::default(),
-            constant: ConstantValue::Unknown,
+            output: Some(output),
+            ..Frame::default()
         };
         self.block(body, start, &mut frame, Scope::Function, depth)?;
         Some(frame)
+    }
+
+    fn or_else(
+        &mut self,
+        left: &[Step],
+        right: &[Step],
+        output: Option<Ty>,
+        entry: Path,
+        depth: usize,
+    ) -> Option<Flow> {
+        self.store.shared_layout()?;
+        let writes = entry.0.map_or(0, |b| b.writes.min(self.cells));
+        self.branch_writes.push(writes);
+        let saved = self.saved;
+        if entry.0.is_some() {
+            self.saved = saved.checked_add(BRANCH_FRAME_WORDS)?.checked_add(writes)?;
+            self.peak_saved = self.peak_saved.max(self.saved);
+        }
+
+        // A helper installs its own return frame but keeps the retry target.
+        // Only the left branch gets a new retry target. The right branch
+        // propagates retries to the enclosing alternative or transaction.
+        let mut frame = Frame::default();
+        let outer = std::mem::take(&mut self.retries);
+        let lhs = self.block(left, entry, &mut frame, Scope::Arm(output), depth)?;
+        let mut fallback = std::mem::replace(&mut self.retries, outer);
+        if let Some(bounds) = &mut fallback.0 {
+            // Keep all reads and ticks up to the retry, including nested ones.
+            bounds.writes = writes;
+        }
+        let rhs = self.block(right, fallback, &mut frame, Scope::Arm(output), depth)?;
+        self.saved = saved;
+        let mut join = Flow::Exit;
+        for arm in [lhs, rhs] {
+            if let Flow::Continue(normal) = arm {
+                match &mut join {
+                    Flow::Exit => join = Flow::Continue(normal),
+                    Flow::Continue(path) => path.include_path(normal),
+                }
+            }
+        }
+        (output.is_some() == matches!(join, Flow::Continue(_))).then_some(join)
     }
 
     fn block(
@@ -369,6 +451,17 @@ impl Verifier<'_> {
                     inline = Some(helper.constant);
                     output
                 }
+                Step::OrElse {
+                    ref left,
+                    ref right,
+                    output,
+                } => {
+                    match self.or_else(left, right, output, path, depth + 1)? {
+                        Flow::Continue(normal) => path = normal,
+                        Flow::Exit => flow = Some(Flow::Exit),
+                    }
+                    output.unwrap_or(Ty::Unit)
+                }
                 Step::Match {
                     subject,
                     id,
@@ -416,17 +509,28 @@ impl Verifier<'_> {
                     Ty::Unit
                 }
                 Step::Return(i) => {
-                    self.expect(i, frame.output)?;
+                    self.expect(i, frame.output?)?;
                     frame.returns.include_path(path);
                     flow = Some(Flow::Exit);
+                    Ty::Unit
+                }
+                Step::Check(i) | Step::Guard(i, _) => {
+                    self.expect(i, BOOL)?;
+                    if let Step::Guard(_, Some(code)) = *step {
+                        self.expect(code, WORD)?;
+                    } else {
+                        self.retries.include_path(path);
+                    }
+                    self.stops.include_path(path);
                     Ty::Unit
                 }
                 Step::Retry | Step::Abort(_) => {
                     if let Step::Abort(i) = *step {
                         self.expect(i, WORD)?;
+                    } else {
+                        self.retries.include_path(path);
                     }
-                    // A failed helper terminates the entire transaction.
-                    self.failures.include_path(path);
+                    self.stops.include_path(path);
                     flow = Some(Flow::Exit);
                     Ty::Unit
                 }
@@ -502,13 +606,6 @@ impl Verifier<'_> {
                 matches!(ty, Ty::Value(t) if t.is_signed() || t.is_float()).then_some(ty)
             }
             Step::Cast(i, ty) => (integer(self.reg(i)?) && integer(ty)).then_some(ty),
-            Step::Check(i) | Step::Guard(i, _) => {
-                self.expect(i, BOOL)?;
-                if let Step::Guard(_, Some(code)) = *step {
-                    self.expect(code, WORD)?;
-                }
-                Some(Ty::Unit)
-            }
             _ => None,
         }
     }

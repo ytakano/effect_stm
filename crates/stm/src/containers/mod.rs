@@ -2,6 +2,9 @@
 //! Only the generated module owns the store. No public application handle
 //! gives access to its underlying attempt or to allocation metadata.
 use crate::{Attempt, Backend, Fault, Policy, segmented::header};
+mod branch;
+#[doc(hidden)]
+pub use branch::Branch;
 mod codec;
 pub use codec::{Codec, FixedStr, SymbolId, Symbols};
 mod linear;

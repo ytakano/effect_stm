@@ -1,12 +1,14 @@
 //! Bounded SC replay of one producer, one consumer, one wait slot and one
-//! preemption. No segment-table mutation. The Queue lives in the fixed prefix
-//! of both layouts. The segmented path also validates its table generation.
+//! preemption. No segment-table mutation. The single queue lives in the fixed
+//! prefix. The alternative queues also exercise published segment cells.
 #![forbid(unsafe_code)]
 
 #[path = "retry_history/oracle.rs"]
 mod oracle;
 #[path = "retry_history/record.rs"]
 mod record;
+#[path = "opacity/replay.rs"]
+mod replay;
 
 use record::{Observed, Port, Recorder};
 use stm::{Fault, Policy, WaitPolicy, WaitPoll, containers::Failure};
@@ -34,6 +36,7 @@ enum Event {
     ReadOut(Result<u32, Fault>),
     Write(usize, u32),
     Wrote(Result<(), Fault>),
+    Branch(replay::Branch),
     Commit,
     Committed(Result<(), Fault>),
     Abort,
@@ -68,6 +71,39 @@ macro_rules! queue {
 }
 queue!(fixed,);
 queue!(segmented, #[growable] list: List<u32, 1>);
+
+macro_rules! alternatives {
+    ($name:ident, $($attrs:tt)*) => {
+        stm::stm_module! {
+            pub mod $name {
+                pub shared {
+                    marker: u32 = 0,
+                    $($attrs)* left: Queue<u32, 1>,
+                    $($attrs)* right: Queue<u32, 1>,
+                }
+                pub transaction take() -> u32 {
+                    write(marker, 10);
+                    or_else({
+                        write(marker, 20);
+                        check(left.len() != 0);
+                        left.pop_front()
+                    }, {
+                        if read(marker) != 10 { abort(9); }
+                        check(right.len() != 0);
+                        right.pop_front()
+                    })
+                }
+                pub transaction put(a: bool, b: bool) -> u32 {
+                    if a { left.push_back(41); }
+                    if b { right.push_back(42); }
+                    1
+                }
+            }
+        }
+    }
+}
+alternatives!(fixed_pair,);
+alternatives!(segmented_pair, #[growable(initial = 1)]);
 
 const WAIT: WaitPolicy = WaitPolicy::max_resubmissions(2);
 
@@ -187,11 +223,13 @@ fn explore(name: &str, backend: &str, mut replay: impl FnMut(Actor, usize, u32) 
 }
 
 macro_rules! sample {
-    ($module:ident,$backend:ty,$constructor:expr,|$db:ident| $finish:expr) => {{
+    ($module:ident, $backend:ty, $constructor:expr, |$db:ident| $finish:expr,
+     $label:expr, $expected:expr, [$($arg:expr),*],
+     |$values:ident, $produced:ident, $consumed:ident, $trace:ident| $verify:block) => {{
         use $module::*;
         type B = Observed<$backend>;
         explore(
-            concat!(stringify!($module), "/", stringify!($backend)),
+            &format!("{}{}/{}", stringify!($module), $label, stringify!($backend)),
             <B as stm::Backend>::ID,
             |first, at, attempts| {
                 let db = ($constructor).with_waiters::<1, _>(Port);
@@ -203,7 +241,7 @@ macro_rules! sample {
                         .unwrap()
                         .with_instruction_budget(u32::MAX);
                     let take = take::bind(&db).unwrap();
-                    let put = put::bind(&db).unwrap();
+                    let put = put::bind(&db $(, $arg)*).unwrap();
                     let read_policy = Policy::max_attempts(attempts)
                         .unwrap()
                         .with_instruction_budget(u32::MAX);
@@ -253,24 +291,26 @@ macro_rules! sample {
                                 && report.stats.resubmissions <= 2
                         );
                         let result = report.last.unwrap().result;
-                        assert!(matches!(result, Ok(42) | Err(Failure::RetryLimit { .. })));
+                        assert!(
+                            result == Ok($expected) || matches!(result, Err(Failure::RetryLimit { .. })),
+                            "{result:?} {trace:?}"
+                        );
+                        let starts = trace.iter()
+                            .filter(|e| **e == (Actor::Take, Event::Begin))
+                            .count();
+                        assert_eq!(report.stats.attempts, starts as u64);
+                        assert_eq!(
+                            report.stats.attempts,
+                            report.stats.conflicts + report.stats.retries + u64::from(result.is_ok())
+                        );
                         result.is_ok()
                     });
                     (trace, produced, consumed, resumed)
                 };
                 let $db = db;
-                let values = $finish;
-                assert_eq!(
-                    values.marker,
-                    if consumed {
-                        8
-                    } else if produced {
-                        7
-                    } else {
-                        0
-                    }
-                );
-                assert!(values.q().eq((produced && !consumed).then_some(42)));
+                let $values = $finish;
+                let ($produced, $consumed, $trace) = (produced, consumed, &trace);
+                $verify
                 Sample {
                     initial,
                     final_words: record::image(),
@@ -285,42 +325,100 @@ macro_rules! sample {
 }
 
 macro_rules! check {
-    ($backend:ty) => {{
-        sample!(fixed, $backend, Stm::<B>::new().unwrap(), |db| db
-            .into_values());
+    ($backend:ty, $fixed:ident, $segmented:ident, $($case:tt)*) => {{
+        sample!($fixed, $backend, Stm::<B>::new().unwrap(), |db| db.into_values(), $($case)*);
         sample!(
-            segmented,
+            $segmented,
             $backend,
             {
                 let builder = Stm::<B>::hosted(stm_host::Host);
                 let bytes = builder.maximum_bytes().unwrap();
                 builder.budget(bytes).new().unwrap()
             },
-            |db| db.into_values().unwrap()
+            |db| db.into_values().unwrap(),
+            $($case)*
         );
+    }};
+}
+
+macro_rules! each_backend {
+    ($($case:tt)*) => {{
+        check!(model::Global<Recorder>, $($case)*);
+        #[cfg(feature = "model")]
+        {
+            check!(model::Tl2<Recorder>, $($case)*);
+            check!(model::Norec<Recorder>, $($case)*);
+            check!(model::Dctl<Recorder>, $($case)*);
+            check!(model::Dcotl<Recorder>, $($case)*);
+            check!(model::TwoPlsf<Recorder>, $($case)*);
+            check!(model::Multiverse<Recorder>, $($case)*);
+            #[cfg(feature = "version64")]
+            {
+                check!(model::Tl2Wide<Recorder>, $($case)*);
+                check!(model::NorecWide<Recorder>, $($case)*);
+                check!(model::DctlWide<Recorder>, $($case)*);
+                check!(model::DcotlWide<Recorder>, $($case)*);
+                check!(model::TwoPlsfWide<Recorder>, $($case)*);
+                check!(model::MultiverseWide<Recorder>, $($case)*);
+            }
+        }
     }};
 }
 
 #[test]
 fn one_preemption_at_each_boundary() {
-    check!(model::Global<Recorder>);
-    #[cfg(feature = "model")]
-    {
-        check!(model::Tl2<Recorder>);
-        check!(model::Norec<Recorder>);
-        check!(model::Dctl<Recorder>);
-        check!(model::Dcotl<Recorder>);
-        check!(model::TwoPlsf<Recorder>);
-        check!(model::Multiverse<Recorder>);
-        #[cfg(feature = "version64")]
-        {
-            check!(model::Tl2Wide<Recorder>);
-            check!(model::NorecWide<Recorder>);
-            check!(model::DctlWide<Recorder>);
-            check!(model::DcotlWide<Recorder>);
-            check!(model::TwoPlsfWide<Recorder>);
-            check!(model::MultiverseWide<Recorder>);
+    each_backend!(
+        fixed,
+        segmented,
+        "",
+        42,
+        [],
+        |values, produced, consumed, _trace| {
+            assert_eq!(
+                values.marker,
+                if consumed {
+                    8
+                } else if produced {
+                    7
+                } else {
+                    0
+                }
+            );
+            assert!(values.q().eq((produced && !consumed).then_some(42)));
         }
+    );
+}
+
+#[test]
+fn or_else_one_preemption_at_each_boundary() {
+    for (label, left, right) in [
+        ("/both", true, true),
+        ("/left", true, false),
+        ("/right", false, true),
+    ] {
+        let expected = if left { 41 } else { 42 };
+        let marker = if left { 20 } else { 10 };
+        each_backend!(
+            fixed_pair,
+            segmented_pair,
+            label,
+            expected,
+            [left, right],
+            |values, produced, consumed, trace| {
+                assert!(oracle::valid_choices(trace, left), "{trace:?}");
+                assert_eq!(values.marker, if consumed { marker } else { 0 });
+                assert!(
+                    values
+                        .left()
+                        .eq((produced && left && !consumed).then_some(41))
+                );
+                assert!(
+                    values
+                        .right()
+                        .eq((produced && right && (!consumed || left)).then_some(42))
+                );
+            }
+        );
     }
 }
 

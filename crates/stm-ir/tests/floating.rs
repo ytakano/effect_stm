@@ -476,6 +476,25 @@ fn fingerprints_preserve_raw_little_endian_literals_and_v1_control_flow() {
         expected.extend_from_slice(b")), Return(0)]");
         assert_eq!(hash, fnv(&expected));
         assert!(hashes.insert(hash));
+
+        let code = [
+            Step::OrElse {
+                left: vec![Step::Literal(value), Step::Yield(0)],
+                right: vec![Step::Retry],
+                output: Some(t),
+            },
+            Step::Return(0),
+        ];
+        store.verify_shared(&[], t, &code).unwrap();
+        let mut expected =
+            format!("{prefix}[]/{t:?}/[OrElse {{ left: [Literal({ty:?}Bits(").into_bytes();
+        expected.extend_from_slice(&bytes);
+        expected.extend_from_slice(
+            format!(")), Yield(0)], right: [Retry], output: Some({t:?}) }}, Return(0)]").as_bytes(),
+        );
+        let hash = program_hash(&store, &[], t, &code);
+        assert_eq!(hash, fnv(&expected));
+        assert!(hashes.insert(hash));
     }
     let args = [Ty::Value(Type::Enum(1))];
     let output = Ty::Value(Type::U32);

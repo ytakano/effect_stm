@@ -10,7 +10,7 @@ mod attempt_log;
 mod log;
 mod segmented;
 mod wait;
-pub use attempt_log::AttemptLog;
+pub use attempt_log::{AttemptLog, BranchWrites};
 pub use log::{Entry, Log, Read, SharedRead};
 pub use segmented::{BeginError, SegmentGuard, SegmentedBackend, SegmentedRebase, SegmentedStore};
 pub use wait::{InterruptPort, ParkPort, WaitInterrupt, WaitPort, WakerPort};

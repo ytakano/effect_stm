@@ -109,6 +109,9 @@ impl Observer for Recorder {
 pub struct Observed<B>(PhantomData<B>);
 pub struct Tx<T>(pub(super) T);
 
+#[path = "branches.rs"]
+mod branches;
+
 impl<B: Backend> Backend for Observed<B> {
     const ID: &'static str = B::ID;
     type Store<const N: usize> = B::Store<N>;

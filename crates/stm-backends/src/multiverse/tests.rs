@@ -1,7 +1,10 @@
 use super::*;
 use crate::atomic::Step;
 use core::sync::atomic::Ordering::SeqCst;
-use stm_spi::ConflictReason::{Begin, Read, Validation, WriteLock};
+use stm_spi::{
+    BranchWrites,
+    ConflictReason::{Begin, Read, Validation, WriteLock},
+};
 
 fn registered<const R: usize, const W: usize>() -> Scratch<R, W, ()> {
     let mut cx = Multiverse::scratch();
@@ -114,13 +117,21 @@ fn conflict_switches_modes_and_a_stale_reader_cannot_promote() {
 
 #[test]
 fn shared_read_after_promotion_rejects_a_concurrent_pair_update() {
-    for keep_history in [false, true] {
+    for (keep_history, restore) in [(false, false), (true, false), (false, true), (true, true)] {
         let store = Multiverse::init([60, 40]);
         let mut cx = registered::<2, 1>();
         let mut tx = Multiverse::begin(&store, &mut cx).unwrap();
+        if restore {
+            assert_eq!(tx.save_writes(&mut []), Some(0));
+        }
         assert_eq!(tx.read(0), Ok(60));
         state(&store, 2, [(2, 60), (2, 40)], &[2]);
         tx.write(0, 99).unwrap();
+        if restore {
+            assert!(tx.restore_writes(&[]));
+            assert!(tx.registration.is_none());
+            assert_eq!(tx.read(0), Ok(60));
+        }
         state(&store, 2, [(2, 60), (2, 40)], &[]);
 
         // The promoted attempt must reject the read even if another

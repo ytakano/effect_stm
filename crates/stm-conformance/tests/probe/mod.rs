@@ -47,7 +47,7 @@ pub struct Store<const N: usize> {
 }
 
 pub struct Scratch<const R: usize, const W: usize> {
-    log: Log<R, W>,
+    pub(super) log: Log<R, W>,
     pub(super) reject_start: bool,
     reject_second_write: bool,
     commits_to_reject: u32,
@@ -59,7 +59,7 @@ pub struct Scratch<const R: usize, const W: usize> {
 
 pub struct Tx<'a, const N: usize, const R: usize, const W: usize> {
     store: &'a Store<N>,
-    scratch: &'a mut Scratch<R, W>,
+    pub(super) scratch: &'a mut Scratch<R, W>,
     active: bool,
 }
 

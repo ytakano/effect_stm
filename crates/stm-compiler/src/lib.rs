@@ -138,6 +138,15 @@ fn compile_module(
     (|input: ParseStream| parse_module(input, policy, dynamic_policy)).parse2(tokens)
 }
 
+// A normal call to a user-defined helper named or_else remains valid.
+fn or_else_blocks(id: &Ident, input: ParseStream) -> bool {
+    id == "or_else"
+        && input
+            .cursor()
+            .group(Delimiter::Parenthesis)
+            .is_some_and(|(args, _, _)| args.group(Delimiter::Brace).is_some())
+}
+
 fn check_nesting(tokens: &TokenStream) -> Result<()> {
     let mut stack = vec![tokens.clone().into_iter()];
     while let Some(iter) = stack.last_mut() {
@@ -1825,6 +1834,9 @@ impl Builder<'_> {
     }
 
     fn call(&mut self, id: Ident, input: ParseStream) -> Result<Value> {
+        if or_else_blocks(&id, input) {
+            return Err(Error::new(id.span(), "or_else blocks require pub shared"));
+        }
         let span = id.span();
         let helper = self
             .helpers

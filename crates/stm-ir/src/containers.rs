@@ -6,7 +6,7 @@ mod shared;
 mod verify;
 pub use crate::hash::container_program_hash as program_hash;
 pub use shared::{Shared, SharedLayout};
-pub use verify::ConstantValue;
+pub use verify::{BRANCH_FRAME_WORDS, ConstantValue, Emission};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ty {
@@ -475,6 +475,13 @@ pub enum Step {
     Inline {
         body: Vec<Step>,
         output: Ty,
+    },
+    /// Both blocks extend the same lexical register prefix. Only a Retry
+    /// from the left selects the right. None means neither block yields.
+    OrElse {
+        left: Vec<Step>,
+        right: Vec<Step>,
+        output: Option<Ty>,
     },
     Project(usize, String),
     /// Arms are indexed by tag. Each arm extends the preceding registers

@@ -2,6 +2,7 @@
 //! orders independently at every prefix. A later response can never repair
 //! a prefix for which neither order had a legal completion.
 
+use crate::replay::{Branch, Op, replay};
 use stm::Fault;
 use stm_backends::model::Step;
 
@@ -17,6 +18,7 @@ pub enum Event {
     ReadOut(Result<u32, Fault>),
     Write(usize, u32),
     Wrote(Result<(), Fault>),
+    Branch(Branch),
     Commit,
     Committed(Result<(), Fault>),
     Abort,
@@ -29,11 +31,6 @@ impl Event {
     pub fn terminal(self) -> bool {
         matches!(self, Began(Err(_)) | Committed(_) | Aborted)
     }
-}
-
-enum Op {
-    Read(usize, u32),
-    Write(usize, u32),
 }
 
 #[derive(Default)]
@@ -75,6 +72,9 @@ impl Attempt {
                 }
             }
             (None, Read(i) | Write(i, _)) if i >= size => return false,
+            (None, Branch(b)) if self.started && !self.failed => {
+                self.operations.push(Op::Branch(b));
+            }
             (None, Read(_) | Write(_, _) | Commit | Abort)
                 if self.started && (!self.failed || event == Abort) =>
             {
@@ -108,14 +108,8 @@ impl Attempt {
     }
 
     fn execute<const N: usize>(&self, mut cells: [u32; N]) -> Option<[u32; N]> {
-        for op in &self.operations {
-            match *op {
-                Op::Read(i, v) if cells[i] != v => return None,
-                Op::Read(..) => {}
-                Op::Write(i, v) => cells[i] = v,
-            }
-        }
-        Some(cells)
+        let committing = self.pending == Some(Commit) || self.committed == Some(true);
+        replay(&self.operations, &mut cells, committing).then_some(cells)
     }
 }
 
@@ -320,4 +314,80 @@ fn own_last_write_is_visible_until_abort_and_private_afterward() {
     assert_eq!(failure([60, 40], &h, Some([60, 40])), None);
     h[9].1 = ReadOut(Ok(30));
     assert_eq!(failure([60, 40], &h, None), Some(10));
+}
+
+#[test]
+fn or_else_batch_cannot_be_split_even_by_an_aborted_consumer() {
+    use crate::replay::Branch::*;
+    // The two words are lengths of queues published together.
+    let mut h = vec![
+        (1, Begin),
+        (1, Began(Ok(()))),
+        (1, Branch(Enter)),
+        (1, Read(0)),
+        (1, ReadOut(Ok(0))),
+        (1, Branch(Restore)),
+        (0, Begin),
+        (0, Began(Ok(()))),
+        (0, Write(0, 1)),
+        (0, Wrote(Ok(()))),
+        (0, Write(1, 1)),
+        (0, Wrote(Ok(()))),
+        (0, Commit),
+        (0, Committed(Ok(()))),
+        (1, Read(1)),
+        (1, ReadOut(Ok(1))),
+    ];
+    let bad = h.len();
+    for end in [[Commit, Committed(Ok(()))], [Abort, Aborted]] {
+        h.push((1, Branch(Select)));
+        h.extend(end.map(|e| (1, e)));
+        assert_eq!(failure([0; 2], &h, Some([1; 2])), Some(bad));
+        h.truncate(bad);
+    }
+    // The same consumer could have seen both queues empty and retried.
+    h[bad - 1].1 = ReadOut(Ok(0));
+    h.extend([(1, Branch(Restore)), (1, Abort), (1, Aborted)]);
+    assert_eq!(failure([0; 2], &h, Some([1; 2])), None);
+}
+
+#[test]
+fn or_else_restore_discards_overwrites_and_appends_only() {
+    use crate::replay::Branch::*;
+    let mut h = vec![
+        (0, Begin),
+        (0, Began(Ok(()))),
+        (0, Write(0, 10)),
+        (0, Wrote(Ok(()))),
+        (0, Branch(Enter)),
+        (0, Write(0, 20)),
+        (0, Wrote(Ok(()))),
+        (0, Write(1, 30)),
+        (0, Wrote(Ok(()))),
+        (0, Branch(Restore)),
+        (0, Read(0)),
+        (0, ReadOut(Ok(10))),
+        (0, Read(1)),
+        (0, ReadOut(Ok(0))),
+        (0, Branch(Select)),
+        (0, Commit),
+        (0, Committed(Ok(()))),
+        (1, Begin),
+        (1, Began(Ok(()))),
+        (1, Branch(Enter)),
+        (1, Abort),
+        (1, Aborted),
+    ];
+    assert_eq!(failure([0; 2], &h, Some([10, 0])), None);
+    for (i, event) in [
+        (11, ReadOut(Ok(20))),
+        (13, ReadOut(Ok(30))),
+        (14, Commit),
+        (19, Branch(Select)),
+        (19, Branch(Restore)),
+    ] {
+        let saved = std::mem::replace(&mut h[i].1, event);
+        assert_eq!(failure([0; 2], &h, None), Some(i + 1));
+        h[i].1 = saved;
+    }
 }

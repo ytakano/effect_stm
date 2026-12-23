@@ -6,3 +6,6 @@ pub mod shared {}
 
 #[doc = include_str!("../../../docs/retry.md")]
 pub mod retry {}
+
+#[doc = include_str!("../../../docs/or_else.md")]
+pub mod or_else {}

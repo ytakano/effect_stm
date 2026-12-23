@@ -360,6 +360,16 @@ fn hosted_begin_and_overflow_are_accounted_for_even_on_failure() {
         s.verify_shared(&[U], U, &[Param(0), scan(), scan(), Retry])
             .is_none()
     );
+    let choice = |exit| {
+        let branches = OrElse {
+            left: vec![scan(), exit],
+            right: vec![scan(), Yield(1)],
+            output: Some(B),
+        };
+        s.verify_shared(&[U], B, &[Param(0), branches, Return(1)])
+    };
+    assert!(choice(Retry).is_none());
+    assert!(choice(Yield(1)).is_some());
 }
 
 #[test]

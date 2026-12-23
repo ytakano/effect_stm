@@ -18,7 +18,10 @@ cargo +stable test --locked -p stm-conformance --test trim_history
 cargo +stable test --release --locked -p stm-conformance --test trim_history
 ```
 
-全列探索には `model` を指定する。方式を絞る場合は `explore::` を
+通常の検査で `model` が有効な場合は `-- --skip exhaustive_ --skip explore::` を付ける。
+この試験の全列探索は `explore::` で始まり、実行すると保存済みの探索ログを上書きする。
+
+全列探索を明示的に行う場合は `model` を指定する。方式を絞る場合は `explore::` を
 `explore::two_plsf --exact` などに置き換える。
 
 ```sh

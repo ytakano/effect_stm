@@ -70,6 +70,45 @@ macro_rules! backend_id {
     };
 }
 
+// All current backends append or overwrite in place, with constant write
+// metadata until commit preparation. Restoration changes only the worker log.
+#[cfg(any(
+    feature = "global-try",
+    feature = "tl2-bounded",
+    feature = "norec-bounded",
+    feature = "dctl-bounded",
+    feature = "dcotl-bounded",
+    feature = "2plsf-bounded",
+    feature = "multiverse-bounded"
+))]
+macro_rules! impl_log_access {
+    ($tx:ty, $($params:tt)*) => {
+        impl<const N: usize, const R: usize, const W: usize, $($params)*>
+            stm_spi::AttemptLog for $tx
+        {
+            fn read_count(&self) -> usize {
+                self.scratch.log.reads().len()
+            }
+
+            fn write_count(&self) -> usize {
+                self.scratch.log.writes().len()
+            }
+        }
+
+        impl<const N: usize, const R: usize, const W: usize, $($params)*>
+            stm_spi::BranchWrites for $tx
+        {
+            fn save_writes(&self, dst: &mut [u32]) -> Option<usize> {
+                self.scratch.log.save_writes(dst)
+            }
+
+            fn restore_writes(&mut self, saved: &[u32]) -> bool {
+                self.scratch.log.restore_writes(saved)
+            }
+        }
+    };
+}
+
 #[cfg(all(
     feature = "version64",
     target_has_atomic = "64",
@@ -108,6 +147,8 @@ pub use wide::exports::*;
     feature = "multiverse-bounded"
 ))]
 mod atomic;
+#[cfg(test)]
+mod branch_tests;
 #[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
 mod dctl;
 #[cfg(any(

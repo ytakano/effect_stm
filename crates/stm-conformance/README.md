@@ -3,6 +3,9 @@
 [`retry()` の検証記録](../../docs/retry_validation.md)では、条件未成立による中止、起床と取消し、
 保守との競合、実装の履歴探索、待機コストの測定を個別に再現できる。
 
+[`or_else` の検証記録](../../docs/or_else_validation.md)には、固定長の参照実行との照合、
+区画と待機の統合試験、左の読取を保持した履歴の検査、退避領域と処理量の測定手順を示す。
+
 [共有状態 DSL](../../docs/shared.md) の `common`、`transfer`、`sequential` は同じ入力でハンドル版とも照合する。
 `shared` は値・別名と失敗時の再利用、`shared_model` は独立モデル、`shared_storage` は回収と拡張を検査する。
 `opacity` の `shared::` は各語の直後に相手を実行し、`model` 有効時には固定部と区画が混在する例も検査する。
@@ -22,6 +25,8 @@
 ```sh
 cargo +stable test --locked -p stm-conformance --test common --test transfer --test sequential
 cargo +stable test --locked -p stm-conformance --test shared --test shared_model --test shared_storage
+cargo +stable test --locked -p stm-conformance --features version64 --test or_else --test or_else_wait
+cargo +stable test --locked -p stm-conformance --features model,version64 --test retry_history -- --skip exhaustive_
 cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 cargo +stable test --locked -p stm-bench --test cli
 ```

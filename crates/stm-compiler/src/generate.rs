@@ -363,6 +363,7 @@ pub(crate) fn poll_method(
     context: TokenStream,
     report: TokenStream,
     attempt: TokenStream,
+    extra_bounds: Option<TokenStream>,
     registry: TokenStream,
 ) -> TokenStream {
     let p = quote!(#rt::__core::primitive);
@@ -371,7 +372,7 @@ pub(crate) fn poll_method(
             self, cx:&'w mut #context, policy:#rt::Policy, wait:#rt::WaitPolicy
         ) -> #rt::WaitPoll<'w,__Port,{__Q},
             impl #rt::__core::ops::FnMut()->#rt::retry::Request<#report> + 'w, #report>
-        where 's:'w, for<'t> #attempt: #rt::AttemptLog
+        where 's:'w, for<'t> #attempt: #rt::AttemptLog #extra_bounds
         {
             #rt::retry::poll(#registry, wait, move || self.request(cx,policy))
         }
@@ -381,7 +382,7 @@ pub(crate) fn poll_method(
         pub fn run_wait<const R:#p::usize, const W:#p::usize>(
             self, cx:&mut #context, policy:#rt::Policy, wait:#rt::WaitPolicy
         ) -> #rt::WaitReport<#report>
-        where __Port:#rt::spi::ParkPort<{__Q}>, for<'t> #attempt: #rt::AttemptLog
+        where __Port:#rt::spi::ParkPort<{__Q}>, for<'t> #attempt: #rt::AttemptLog #extra_bounds
         {
             #rt::retry::run_wait(#registry, wait, move || self.request(cx,policy))
         }
@@ -391,7 +392,7 @@ pub(crate) fn poll_method(
         pub fn run_async<'w, const R:#p::usize, const W:#p::usize>(
             self, cx:&'w mut #context, policy:#rt::Policy, wait:#rt::WaitPolicy
         ) -> impl #rt::__core::future::Future<Output=#rt::WaitReport<#report>> + 'w
-        where 's:'w, __Port:#rt::spi::WakerPort<{__Q}>, for<'t> #attempt: #rt::AttemptLog
+        where 's:'w, __Port:#rt::spi::WakerPort<{__Q}>, for<'t> #attempt: #rt::AttemptLog #extra_bounds
         {
             #rt::retry::run_async(#registry, wait, move || self.request(cx,policy))
         }
@@ -633,6 +634,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
         cx.clone(),
         report.clone(),
         attempt,
+        None,
         quote!(self.watch),
     );
     quote! {

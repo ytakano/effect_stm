@@ -65,7 +65,7 @@ fn run<B: SegmentedBackend>() {
         let builder = Stm::<Observed<B>>::hosted(stm_host::Host);
         let budget = builder.maximum_bytes().unwrap();
         let db = builder.budget(budget).new().unwrap();
-        let (commit, finished) = overlap(
+        let (commit, finished, _) = overlap(
             image(budget, false),
             image(budget, true),
             first,

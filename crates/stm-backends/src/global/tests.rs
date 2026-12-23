@@ -1,5 +1,6 @@
 use super::*;
 use core::sync::atomic::Ordering::SeqCst;
+use stm_spi::BranchWrites;
 
 fn assert_idle<const N: usize, const R: usize, const W: usize>(
     store: &Store<N>,
@@ -42,6 +43,26 @@ fn contention_leaves_the_holder_in_control_and_other_stores_available() {
     assert_eq!(next.read(0), Ok(11));
     next.commit().unwrap();
     assert_idle(&store, &second, 2, [11]);
+}
+
+#[test]
+fn discarded_branch_keeps_the_store_locked() {
+    let store = GlobalLock::init([10]);
+    let mut first = GlobalLock::scratch::<1, 1>();
+    let mut second = GlobalLock::scratch::<0, 0>();
+    let mut holder = GlobalLock::begin(&store, &mut first).unwrap();
+    assert_eq!(holder.save_writes(&mut []), Some(0));
+    holder.write(0, 11).unwrap();
+    assert!(holder.restore_writes(&[]));
+    assert!(matches!(
+        GlobalLock::begin(&store, &mut second),
+        Err(Fault::Conflict(ConflictReason::Begin))
+    ));
+    assert_eq!(holder.read(0), Ok(10));
+    holder.commit().unwrap();
+    assert_idle(&store, &first, 1, [10]);
+    GlobalLock::begin(&store, &mut second).unwrap().abort();
+    assert_idle(&store, &second, 1, [10]);
 }
 
 #[test]

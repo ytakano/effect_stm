@@ -108,6 +108,9 @@ impl WaitPort<1> for Port {
 pub(super) struct Observed<B>(PhantomData<B>);
 pub(super) struct Tx<T>(T);
 
+#[path = "../opacity/branches.rs"]
+mod branches;
+
 fn begin<T>(start: impl FnOnce() -> Result<T, Fault>) -> Result<Tx<T>, Fault> {
     emit(Event::Begin);
     let result = start();
@@ -143,10 +146,13 @@ impl<B: Backend> Backend for Observed<B> {
 impl<B: SegmentedBackend> SegmentedBackend for Observed<B> {
     type Cell = B::Cell;
     fn init_cell(v: u32) -> Self::Cell {
+        IMAGE.with_borrow_mut(|words| words.push(v));
         B::init_cell(v)
     }
     fn into_value(cell: Self::Cell) -> u32 {
-        B::into_value(cell)
+        let word = B::into_value(cell);
+        IMAGE.with_borrow_mut(|words| words.push(word));
+        word
     }
     type SegmentTx<'a, const N: usize, const R: usize, const W: usize, G: SegmentGuard<B::Cell>> =
         Tx<B::SegmentTx<'a, N, R, W, G>>;

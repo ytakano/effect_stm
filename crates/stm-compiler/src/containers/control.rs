@@ -171,18 +171,29 @@ impl<'a> Builder<'a> {
                 self.push(Step::If { condition, body }, Ty::Unit, span)?;
             } else {
                 let explicit = input.parse::<Option<Token![return]>>()?.is_some();
+                if explicit && self.in_alternative {
+                    return Err(Error::new(span, "return cannot exit an or_else branch"));
+                }
                 let before = self.code.len();
                 let r = self.expr(input, 0, depth)?;
                 let terminal = self.code.len() > before
                     && matches!(
                         self.code.last(),
-                        Some(Step::Abort(_) | Step::Retry | Step::Match { output: None, .. })
+                        Some(
+                            Step::Abort(_)
+                                | Step::Retry
+                                | Step::Match { output: None, .. }
+                                | Step::OrElse { output: None, .. }
+                        )
                     );
                 if explicit {
                     self.expect(r, self.output, span)?;
                     input.parse::<Token![;]>()?;
                 } else if terminal {
-                    if matches!(self.code.last(), Some(Step::Match { .. })) {
+                    if matches!(
+                        self.code.last(),
+                        Some(Step::Match { .. } | Step::OrElse { .. })
+                    ) {
                         input.parse::<Option<Token![;]>>()?;
                     } else {
                         input.parse::<Token![;]>()?;
@@ -200,7 +211,7 @@ impl<'a> Builder<'a> {
                     if !explicit && block == Block::Arm {
                         let t = self.types[r];
                         if t == Ty::Unit {
-                            return Err(Error::new(span, "expected a match result"));
+                            return Err(Error::new(span, "expected a branch result"));
                         }
                         self.push(Step::Yield(r), Ty::Unit, span)?;
                         return Ok(Flow::Yield(t));
@@ -218,6 +229,56 @@ impl<'a> Builder<'a> {
             return Err(input.error("missing transaction or arm result"));
         }
         Ok(Flow::Continue)
+    }
+
+    pub(super) fn or_else(
+        &mut self,
+        input: ParseStream,
+        depth: usize,
+        span: Span,
+    ) -> Result<usize> {
+        let args;
+        parenthesized!(args in input);
+        let mut output = None;
+        let outer = std::mem::take(&mut self.code);
+        let enclosing = std::mem::replace(&mut self.in_alternative, true);
+        let mut branch = || -> Result<Vec<Step>> {
+            let body;
+            let braces = braced!(body in args);
+            let scope = self.bindings.len();
+            let base = self.types.len();
+            if let Flow::Yield(ty) = self.shared_block(&body, depth, Block::Arm, None)? {
+                if output.is_some_and(|other| other != ty) {
+                    return Err(Error::new(
+                        braces.span.close(),
+                        "or_else branch type mismatch",
+                    ));
+                }
+                output = Some(ty);
+            }
+            self.leave_scope(scope);
+            self.types.truncate(base);
+            self.constants.truncate(base);
+            Ok(std::mem::take(&mut self.code))
+        };
+        let left = branch()?;
+        args.parse::<Token![,]>()?;
+        let right = branch()?;
+        args.parse::<Option<Token![,]>>()?;
+        if !args.is_empty() {
+            return Err(args.error("or_else expects two blocks"));
+        }
+        self.in_alternative = enclosing;
+        self.code = outer;
+        self.push(
+            Step::OrElse {
+                left,
+                right,
+                output,
+            },
+            output.unwrap_or(Ty::Unit),
+            span,
+        )
     }
 
     fn unroll(&mut self, input: ParseStream, depth: usize, carry: Option<&Ident>) -> Result<()> {
@@ -289,8 +350,10 @@ impl<'a> Builder<'a> {
         for (param, r) in bindings {
             self.bind(param, r)?;
         }
+        let enclosing = std::mem::replace(&mut self.in_alternative, false);
         (|body: ParseStream| self.shared_block(body, depth, Block::Function, None))
             .parse2(f.body.clone())?;
+        self.in_alternative = enclosing;
         self.output = output;
         let body = std::mem::replace(&mut self.code, outer);
         let result = ConstantValue::returned(&body, &self.constants);

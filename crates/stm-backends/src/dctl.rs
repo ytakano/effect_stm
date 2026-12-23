@@ -554,24 +554,10 @@ impl<
     }
 }
 
-impl<
-    const N: usize,
-    const R: usize,
-    const W: usize,
-    H: Observer,
-    D: Diagnostics,
-    const OVERWRITE: bool,
-    L: Layout<Cell>,
-> stm_spi::AttemptLog for Tx<'_, N, R, W, H, D, OVERWRITE, L>
-{
-    fn read_count(&self) -> usize {
-        self.scratch.log.reads().len()
-    }
-
-    fn write_count(&self) -> usize {
-        self.scratch.log.writes().len()
-    }
-}
+impl_log_access!(
+    Tx<'_, N, R, W, H, D, OVERWRITE, L>,
+    H: Observer, D: Diagnostics, const OVERWRITE: bool, L: Layout<Cell>
+);
 
 impl<
     const N: usize,

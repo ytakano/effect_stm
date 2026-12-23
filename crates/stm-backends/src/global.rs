@@ -227,17 +227,10 @@ impl<H: Observer, L, const N: usize, const R: usize, const W: usize> Drop
     }
 }
 
-impl<H: Observer, L: Layout<AtomicU32>, const N: usize, const R: usize, const W: usize>
-    stm_spi::AttemptLog for Tx<'_, N, R, W, H, L>
-{
-    fn read_count(&self) -> usize {
-        self.scratch.log.reads().len()
-    }
-
-    fn write_count(&self) -> usize {
-        self.scratch.log.writes().len()
-    }
-}
+impl_log_access!(
+    Tx<'_, N, R, W, H, L>,
+    H: Observer, L: Layout<AtomicU32>
+);
 
 impl<H: Observer, L: Layout<AtomicU32>, const N: usize, const R: usize, const W: usize> Attempt
     for Tx<'_, N, R, W, H, L>

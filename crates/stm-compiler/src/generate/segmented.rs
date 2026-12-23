@@ -142,6 +142,7 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
         cx.clone(),
         report.clone(),
         attempt,
+        None,
         quote!(self.watch),
     );
     let cells = pool.pool_layout(program.values()).unwrap().cells as usize;

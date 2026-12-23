@@ -16,7 +16,7 @@ pub(crate) fn overlap<const N: usize>(
     stop: usize,
     abort: [bool; 2],
     run: impl Fn(usize) -> Report<u32> + Sync,
-) -> (bool, bool) {
+) -> (bool, bool, usize) {
     let mut trace = Vec::new();
     let mut finished = false;
     let [writer, reader] = thread::scope(|s| {
@@ -78,7 +78,7 @@ pub(crate) fn overlap<const N: usize>(
             }
         }
     }
-    (committed, finished)
+    (committed, finished, trace.len())
 }
 
 pub(crate) fn schedules(mut run: impl FnMut(usize, usize, [bool; 2]) -> bool) {
@@ -132,7 +132,7 @@ fn fixed<B: Backend>() {
     let p = Policy::max_attempts(1).unwrap();
     schedules(|first, stop, abort| {
         let db = Stm::<Observed<B>>::new().unwrap();
-        let (commit, finished) =
+        let (commit, finished, _) =
             overlap([0; 6], [3, 2, 1, 1, 0, 99], first, stop, abort, |worker| {
                 let mut cx = Context::<Observed<B>>::new();
                 if worker == 0 {
@@ -159,4 +159,70 @@ fn fixed<B: Backend>() {
 #[test]
 fn projections_records_and_ring_share_one_commit() {
     backends::for_backends!(B=>fixed::<B>());
+}
+
+stm::stm_module! {
+    pub mod pair {
+        pub shared { left: Queue<u32, 1>, right: Queue<u32, 1>, marker: u32 = 0 }
+        pub transaction publish(cancel: bool) -> u32 {
+            left.push_back(11);
+            right.push_back(22);
+            if cancel { abort(8); }
+            1
+        }
+        pub transaction inspect(cancel: bool) -> u32 {
+            let n = or_else({
+                write(marker, 10);
+                let v = or_else({
+                    write(marker, 20);
+                    left.len();
+                    retry();
+                }, {
+                    if read(marker) != 10 { abort(9); }
+                    check(left.len() != 0);
+                    write(marker, 30);
+                    read(marker)
+                });
+                if v != 30 { abort(9); }
+                retry();
+            }, {
+                if read(marker) != 0 { abort(9); }
+                right.len()
+            });
+            if cancel { abort(7); }
+            n
+        }
+    }
+}
+
+#[test]
+fn or_else_nested_rollback_keeps_left_observations() {
+    use pair::*;
+    let p = Policy::max_attempts(1)
+        .unwrap()
+        .with_instruction_budget(u32::MAX);
+    let mut runs = 0;
+    let mut prefixes = 0;
+    backends::for_backends!(B => {
+        schedules(|first, stop, abort| {
+            let db = Stm::<Observed<B>>::new().unwrap();
+            let (commit, finished, len) =
+                overlap([0; 7], [1, 0, 11, 1, 0, 22, 0], first, stop, abort, |id| {
+                    let mut cx = Context::<Observed<B>>::new();
+                    if id == 0 {
+                        publish::bind(&db, abort[0]).unwrap().run(&mut cx, p)
+                    } else {
+                        inspect::bind(&db, abort[1]).unwrap().run(&mut cx, p)
+                    }
+                });
+            let values = db.into_values();
+            assert_eq!(values.marker, 0);
+            assert!(values.left().eq(commit.then_some(11)));
+            assert!(values.right().eq(commit.then_some(22)));
+            runs += 1;
+            prefixes += len;
+            finished
+        });
+    });
+    println!("or_else nested schedules={runs} prefixes={prefixes}");
 }

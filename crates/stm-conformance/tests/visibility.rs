@@ -337,6 +337,31 @@ fn main() {{}}
         " }".repeat(253),
     );
     package.check_source("names_and_depth", &nested, None);
+    let choice = r#"#![no_implicit_prelude]
+::renamed::stm_module! {
+    pub mod jobs {
+        pub shared { x:u32 = 0 }
+        pub transaction ordinary()->u32 { read(x) }
+        pub transaction choose()->u32 { or_else({ check(read(x)!=0); read(x) }, { 1 }) }
+    }
+}
+fn test<B: ::renamed::Backend>() {
+    let db = jobs::Stm::<B>::new().unwrap();
+    let mut cx = jobs::Context::<B>::new();
+    let policy = ::renamed::Policy::max_attempts(1).unwrap();
+    let call = jobs::ordinary::bind(&db).unwrap();
+    let _ = call.run(&mut cx, policy);
+    let _ = call.run_metered(&mut cx, policy);
+    let choice = jobs::choose::bind(&db).unwrap();
+    // RUN_CHOICE
+}
+fn main() {}"#;
+    package.check_source("ordinary_with_choice", choice, None);
+    package.check_source(
+        "unsupported_choice",
+        &choice.replace("// RUN_CHOICE", "let _ = choice.run(&mut cx, policy);"),
+        Some(("E0277", "BranchWrites")),
+    );
     let waiting = r#"#![no_implicit_prelude]
 ::renamed::stm_module! {
     pub mod direct {

@@ -33,6 +33,8 @@ mod long;
 mod m6;
 #[path = "opacity/observe.rs"]
 mod observe;
+#[path = "opacity/replay.rs"]
+mod replay;
 #[path = "opacity/shared.rs"]
 mod shared;
 

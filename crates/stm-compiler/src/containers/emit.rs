@@ -407,22 +407,44 @@ fn call(store: &Store, op: Operation, operands: &[usize]) -> TokenStream {
     quote!({#region #src.#method(tx,#(#args),*)?})
 }
 
+#[derive(Clone, Copy, Default)]
+struct Targets<'a> {
+    helper: Option<&'a syn::Lifetime>,
+    retry: Option<&'a syn::Lifetime>,
+    level: usize,
+}
+
+impl Targets<'_> {
+    fn retry(self) -> TokenStream {
+        if let Some(label) = self.retry {
+            quote!(break #label)
+        } else {
+            quote!(return __r::Err(__exit::Retry))
+        }
+    }
+}
+
+struct Metadata<'a> {
+    arithmetic: std::vec::IntoIter<Ty>,
+    branch_writes: std::slice::Iter<'a, u32>,
+}
+
 fn step(
     store: &Store,
     pc: usize,
     s: &Step,
     rt: &TokenStream,
-    helper: Option<&syn::Lifetime>,
-    level: usize,
-    arithmetic: &mut impl Iterator<Item = Ty>,
+    targets: Targets<'_>,
+    metadata: &mut Metadata<'_>,
 ) -> TokenStream {
     let dst = reg(pc);
+    let level = targets.level;
     let failure = |code: Option<usize>| match code {
         Some(r) => {
             let r = reg(r);
-            quote!(__r::Err(__exit::Failure(__c::Failure::Stm(#rt::Fault::Aborted(#r)))))
+            quote!(return __r::Err(__exit::Failure(__c::Failure::Stm(#rt::Fault::Aborted(#r)))))
         }
-        None => quote!(__r::Err(__exit::Retry)),
+        None => targets.retry(),
     };
     let value = match *s {
         Step::Param(i) => {
@@ -448,7 +470,7 @@ fn step(
         }
         Step::Neg(r) => {
             let r = reg(r);
-            match arithmetic.next().expect("verified negation") {
+            match metadata.arithmetic.next().expect("verified negation") {
                 t @ Ty::Value(f) if f.is_float() => {
                     crate::generate::float_neg(f, &ty(t, store.definitions()), quote!(#r))
                 }
@@ -487,17 +509,65 @@ fn step(
             let inner = body
                 .iter()
                 .enumerate()
-                .map(|(i, s)| step(store, pc + i, s, rt, helper, level, arithmetic));
+                .map(|(i, s)| step(store, pc + i, s, rt, targets, metadata));
             return quote!(tx.tick()?; if #test {#(#inner)*});
         }
         Step::Inline { ref body, output } => {
             let label = syn::Lifetime::new(&format!("'_helper{level}"), Span::call_site());
             let t = ty(output, store.definitions());
+            let inner_targets = Targets {
+                helper: Some(&label),
+                level: level + 1,
+                ..targets
+            };
             let inner = body
                 .iter()
                 .enumerate()
-                .map(|(i, s)| step(store, pc + i, s, rt, Some(&label), level + 1, arithmetic));
+                .map(|(i, s)| step(store, pc + i, s, rt, inner_targets, metadata));
             return quote!(tx.tick()?;let #dst:#t=#label:{#(#inner)*};);
+        }
+        Step::OrElse {
+            ref left,
+            ref right,
+            output,
+        } => {
+            let size = *metadata.branch_writes.next().expect("verified or_else") as usize;
+            let selected = syn::Lifetime::new(&format!("'_selected{level}"), Span::call_site());
+            let retry = syn::Lifetime::new(&format!("'_retry{level}"), Span::call_site());
+            let inner = Targets {
+                retry: Some(&retry),
+                level: level + 1,
+                ..targets
+            };
+            // Each block falls through to restore only on a retry. A direct
+            // Yield selects the whole choice, unlike a nested match's Yield.
+            let mut arm = |steps: &[Step]| {
+                let code = steps.iter().enumerate().map(|(i, s)| {
+                    if let Step::Yield(r) = s {
+                        let r = reg(*r);
+                        quote!(tx.tick()?; break #selected #r;)
+                    } else {
+                        step(store, pc + i, s, rt, inner, metadata)
+                    }
+                });
+                quote!(#retry: { #(#code)* } tx.restore_branch(&__branch)?;)
+            };
+            let left = arm(left);
+            let right = arm(right);
+            let propagate = targets.retry();
+            let body = quote! {
+                let mut __saved=[0u32;#size];
+                let __branch=tx.save_branch(&mut __saved)?;
+                #left
+                #right
+                #propagate;
+            };
+            return if let Some(output) = output {
+                let t = ty(output, store.definitions());
+                quote!(tx.tick()?;let #dst:#t=#selected:{#body}; tx.select_branch();)
+            } else {
+                quote!(tx.tick()?; {#body})
+            };
         }
         Step::Not(r) => {
             let r = reg(r);
@@ -511,7 +581,10 @@ fn step(
         Step::Binary(op, a, b) => {
             use Binary::*;
             let (a, b) = (reg(a), reg(b));
-            let result = arithmetic.next().expect("verified binary operation");
+            let result = metadata
+                .arithmetic
+                .next()
+                .expect("verified binary operation");
             match (op, result) {
                 (Add | Sub | Mul | Div, Ty::Value(f)) if f.is_float() => {
                     let expr = match op {
@@ -563,7 +636,7 @@ fn step(
                 let body = arm
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| step(store, base + i, s, rt, helper, level, arithmetic));
+                    .map(|(i, s)| step(store, base + i, s, rt, targets, metadata));
                 quote!(super::#name::#variant { #(#fields),* } => { #(#body)* })
             });
             let dispatch = quote!(match #subject { #(#cases),* });
@@ -579,24 +652,24 @@ fn step(
         Step::Guard(cond, code) => {
             let cond = reg(cond);
             let f = failure(code);
-            return quote!(tx.tick()?;if #cond {return #f;});
+            return quote!(tx.tick()?;if #cond {#f;});
         }
         Step::Check(cond) => {
             let cond = reg(cond);
             let f = failure(None);
-            return quote!(tx.tick()?;if !#cond {return #f;});
+            return quote!(tx.tick()?;if !#cond {#f;});
         }
         Step::Abort(r) => {
             let f = failure(Some(r));
-            return quote!(tx.tick()?;return #f;);
+            return quote!(tx.tick()?;#f;);
         }
         Step::Retry => {
             let f = failure(None);
-            return quote!(tx.tick()?;return #f;);
+            return quote!(tx.tick()?;#f;);
         }
         Step::Return(r) => {
             let r = reg(r);
-            if let Some(label) = helper {
+            if let Some(label) = targets.helper {
                 return quote!(tx.tick()?;break #label #r;);
             }
             return quote!(tx.tick()?;return __r::Ok(#r););
@@ -621,14 +694,18 @@ fn transaction(
     let output = ty(tx.output, store.definitions());
     // Walk verified operations in emission order, including the canonical
     // variant order of a match regardless of the source order of its arms.
-    let mut arithmetic = arithmetic.into_iter();
+    let mut metadata = Metadata {
+        arithmetic: arithmetic.into_iter(),
+        branch_writes: tx.branch_writes.iter(),
+    };
     let body = tx
         .code
         .iter()
         .enumerate()
-        .map(|(i, s)| step(store, i, s, rt, None, 0, &mut arithmetic))
+        .map(|(i, s)| step(store, i, s, rt, Targets::default(), &mut metadata))
         .collect::<TokenStream>();
-    debug_assert!(arithmetic.next().is_none());
+    debug_assert!(metadata.arithmetic.next().is_none());
+    debug_assert!(metadata.branch_writes.next().is_none());
     let k = tx.bounds.ticks;
     let reads = tx.bounds.reads;
     let writes = tx.bounds.writes;
@@ -637,12 +714,17 @@ fn transaction(
     let context = quote!(__c::Context<<S::Storage as __c::Storage>::Backend,R,W>);
     let report = quote!(__c::Report<#output>);
     let attempt = quote!(<S::Storage as __c::Storage>::Tx<'t, R, W>);
-    let watch = quote!(where for<'t> S::Hook:#rt::retry::Watch<#attempt>);
+    let choice = !tx.branch_writes.is_empty();
+    let branch = choice.then(|| quote!(+ #rt::BranchWrites));
+    let run_bound = choice.then(|| quote!(, for<'t> #attempt:#rt::BranchWrites));
+    let growth_bound = choice.then(|| quote!(where for<'t> S::Tx<'t,R,W>:#rt::BranchWrites));
+    let watch = quote!(where for<'t> S::Hook:#rt::retry::Watch<#attempt> #run_bound);
     let poll = crate::generate::poll_method(
         rt,
         quote!(__c::Context<S::Backend,R,W>),
         report.clone(),
         quote!(S::Tx<'t, R, W>),
+        branch.clone(),
         quote!(&self.db.1),
     );
     let closed = quote! {
@@ -675,7 +757,7 @@ fn transaction(
             }
             impl<S:super::__View> Call<'_,S> {
                 #[allow(unreachable_code, reason="an inlined DSL helper may abort or retry on every path")]
-                fn body<A:#rt::Attempt,const M:__p::bool>(&self,tx:&mut __c::Tx<'_,A,M>)->__r<#output,__exit<__c::Failure>>{#body}
+                fn body<A:#rt::Attempt #branch,const M:__p::bool>(&self,tx:&mut __c::Tx<'_,A,M>)->__r<#output,__exit<__c::Failure>>{#body}
                 fn run_inner<const R:__p::usize,const W:__p::usize,const M:__p::bool>(
                     &self,cx:&mut #context,policy:#rt::Policy
                 )->#rt::retry::Request<#report> #watch {
@@ -732,6 +814,7 @@ fn transaction(
             impl<'a,S:__c::Storage+#rt::segmented::Grow,
                 const R:__p::usize,const W:__p::usize,const MR:__p::usize,const MW:__p::usize>
                 #rt::segmented::GrowthCall<__c::Context<S::Backend,R,W>,MR,MW> for Call<'a,S>
+            #growth_bound
             {
                 type Manager=S::Manager<MR,MW>;
                 type Output=S::Output<'a,__c::Report<#output>>;
@@ -745,7 +828,7 @@ fn transaction(
                 #rt::segmented::GrowthCall<__c::Context<S::Backend,R,W>,MR,MW>
                 for Call<'a,super::__Waiting<S,__Port,{__Q}>>
             where S:#rt::segmented::WaitGrow<#rt::WaitRegistry<__Port,{__Q}>>,
-                for<'t> S::Tx<'t,R,W>:#rt::AttemptLog
+                for<'t> S::Tx<'t,R,W>:#rt::AttemptLog #branch
             {
                 type Manager=S::Manager<MR,MW>;
                 type Output=S::Output<'a,__c::Report<#output>>;

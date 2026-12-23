@@ -42,6 +42,8 @@ pub struct Transaction {
     pub output: Ty,
     pub code: Vec<Step>,
     pub bounds: Bounds,
+    /// Maximum live writes at each or_else entry, in preorder.
+    pub branch_writes: Vec<u32>,
 }
 
 // Scan only top-level items, ignoring transactions and type bodies. This
@@ -359,6 +361,7 @@ struct Builder<'a> {
     active: Vec<Ident>,
     constants: Vec<ConstantValue>,
     in_loop: bool,
+    in_alternative: bool,
     fields: &'a HashMap<Ident, usize>,
     locals: HashMap<Ident, usize>,
     bindings: Vec<Ident>,
@@ -388,6 +391,7 @@ impl<'a> Builder<'a> {
             active: Vec::new(),
             constants: Vec::new(),
             in_loop: false,
+            in_alternative: false,
             store,
             fields,
             locals: HashMap::new(),
@@ -443,9 +447,9 @@ impl<'a> Builder<'a> {
     }
 
     fn finish(self, id: Ident, args: Vec<Ty>) -> Result<(Transaction, Vec<Ty>)> {
-        let (verified, arithmetic) = self
+        let verified = self
             .store
-            .verify_with_types(&args, self.output, &self.code)
+            .verify_for_emission(&args, self.output, &self.code)
             .ok_or_else(|| {
                 Error::new(
                     id.span(),
@@ -453,7 +457,7 @@ impl<'a> Builder<'a> {
                 )
             })?;
         let bounds = if self.store.shared_layout().is_some() {
-            verified
+            verified.bounds
         } else {
             // An explicit store always includes its pool header.
             let mut bounds = self.exits;
@@ -474,8 +478,9 @@ impl<'a> Builder<'a> {
                 output: self.output,
                 code: self.code,
                 bounds,
+                branch_writes: verified.branch_writes,
             },
-            arithmetic,
+            verified.arithmetic,
         ))
     }
 
@@ -838,6 +843,12 @@ impl<'a> Builder<'a> {
             return self.push(Step::Neg(r), self.types[r], span);
         }
         let id = name(input)?;
+        if crate::or_else_blocks(&id, input) {
+            if self.helpers.is_none() {
+                return Err(Error::new(span, "or_else blocks require pub shared"));
+            }
+            return self.or_else(input, depth, span);
+        }
         if id == "cast" && input.peek(Token![::]) {
             return self.cast(input, depth);
         }

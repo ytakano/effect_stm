@@ -1,7 +1,10 @@
 use super::*;
 use crate::atomic::Step;
 use core::sync::atomic::Ordering::SeqCst;
-use stm_spi::ConflictReason::{Begin, Read, WriteLock};
+use stm_spi::{
+    BranchWrites,
+    ConflictReason::{Begin, Read, WriteLock},
+};
 
 fn state<const N: usize>(
     store: &Store<N>,
@@ -81,6 +84,32 @@ fn all_readers_coexist_and_the_last_bit_can_be_reused_after_drop() {
     tx.write(0, 9).unwrap();
     tx.commit().unwrap();
     state(&store, 2, 0, [(9, 0, 0)]);
+}
+
+#[test]
+fn discarded_branch_keeps_its_read_right_until_attempt_end() {
+    let store = TwoPlsf::init([10, 20]);
+    let mut a = TwoPlsf::scratch::<1, 1>();
+    let mut b = TwoPlsf::scratch::<0, 1>();
+    let mut reader = TwoPlsf::begin(&store, &mut a).unwrap();
+    assert_eq!(reader.save_writes(&mut []), Some(0));
+    assert_eq!(reader.read(0), Ok(10));
+    reader.write(1, 99).unwrap();
+    assert!(reader.restore_writes(&[]));
+    state(&store, 1, 1, [(10, 1, 0), (20, 0, 0)]);
+    let mut writer = TwoPlsf::begin(&store, &mut b).unwrap();
+    writer.write(0, 11).unwrap();
+    assert_eq!(writer.commit(), Err(Fault::Conflict(WriteLock)));
+    let mut writer = TwoPlsf::begin(&store, &mut b).unwrap();
+    writer.write(1, 21).unwrap();
+    writer.commit().unwrap();
+    state(&store, 2, 1, [(10, 1, 0), (21, 0, 0)]);
+    reader.abort();
+    state(&store, 2, 0, [(10, 0, 0), (21, 0, 0)]);
+    let mut writer = TwoPlsf::begin(&store, &mut a).unwrap();
+    writer.write(0, 11).unwrap();
+    writer.commit().unwrap();
+    state(&store, 2, 0, [(11, 0, 0), (21, 0, 0)]);
 }
 
 #[test]

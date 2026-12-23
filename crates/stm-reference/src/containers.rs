@@ -602,10 +602,26 @@ enum Field {
     Tree(Ordered),
 }
 
+/// An Enter is closed by a selection, a second restore, or a failure.
+/// Restore events occur after discarding the respective branch's changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchEvent {
+    Enter,
+    RestoreLeft,
+    RestoreRight,
+    SelectLeft,
+    SelectRight,
+    Failure,
+}
+
 /// Hooks for host-side differential checks. An observer can fail an attempt
 /// but cannot supply operands or change the result of a successful operation.
 /// The caller owns any observer state and decides when to publish it.
 pub trait Observer {
+    /// These events consume no budget. Observers may restore their staged
+    /// writes but must keep observations and charges from both alternatives.
+    fn branch(&mut self, _event: BranchEvent) {}
+
     /// Called before each charged step. Parameter bindings are free.
     fn tick(&mut self) -> Result<()> {
         Ok(())
@@ -1027,6 +1043,44 @@ impl<'a> Model<'a> {
                     match exit {
                         Exit::Return(ty, value) if ty == *output => (ty, value),
                         _ => return Err(Failure::Invalid.into()),
+                    }
+                }
+                Step::OrElse {
+                    left,
+                    right,
+                    output,
+                } => {
+                    if self.schema.shared_layout().is_none() {
+                        return Err(Failure::Invalid.into());
+                    }
+                    let base = regs.len();
+                    let entry = self.fields.clone();
+                    observer.branch(BranchEvent::Enter);
+                    let mut result = self.block(signature, left, inputs, observer, regs, depth + 1);
+                    regs.truncate(base);
+                    let selected = if matches!(result, Err(BodyExit::Retry)) {
+                        self.fields.clone_from(&entry);
+                        observer.branch(BranchEvent::RestoreLeft);
+                        result = self.block(signature, right, inputs, observer, regs, depth + 1);
+                        regs.truncate(base);
+                        BranchEvent::SelectRight
+                    } else {
+                        BranchEvent::SelectLeft
+                    };
+                    match result {
+                        Ok(Exit::Yield(t, v)) if *output == Some(t) && t != Ty::Unit => {
+                            observer.branch(selected);
+                            (t, v)
+                        }
+                        Err(BodyExit::Retry) => {
+                            self.fields = entry;
+                            observer.branch(BranchEvent::RestoreRight);
+                            return Err(BodyExit::Retry);
+                        }
+                        other => {
+                            observer.branch(BranchEvent::Failure);
+                            return Err(other.err().unwrap_or(Failure::Invalid.into()));
+                        }
                     }
                 }
                 Step::Match {

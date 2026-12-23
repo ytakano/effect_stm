@@ -434,6 +434,9 @@ impl Body<'_, '_> {
     }
 
     fn call(&mut self, id: Ident, input: ParseStream) -> Result<Value> {
+        if crate::or_else_blocks(&id, input) {
+            return Err(Error::new(id.span(), "or_else blocks require pub shared"));
+        }
         let span = id.span();
         let definition = self
             .root
