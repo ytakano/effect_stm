@@ -8,5 +8,9 @@ publish.workspace = true
 [dependencies]
 stm.workspace = true
 
+[dev-dependencies]
+stm-backends = { workspace = true, features = ["ss-stm"] }
+stm-workloads = { workspace = true, features = ["explicit-layout"] }
+
 [lints]
 workspace = true

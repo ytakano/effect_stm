@@ -402,6 +402,8 @@ name = "stm-k3"
 version = "0.1.0"
 dependencies = [
  "stm",
+ "stm-backends",
+ "stm-workloads",
 ]
 
 [[package]]

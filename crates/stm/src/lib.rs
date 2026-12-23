@@ -6,6 +6,8 @@
 use core::ops::ControlFlow;
 
 pub mod containers;
+#[doc(hidden)]
+pub mod dispatch;
 mod pool;
 pub mod segmented;
 #[doc(hidden)]
@@ -294,6 +296,29 @@ pub enum Error {
     GenerationExhausted,
 }
 
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidMaxAttempts => "the attempt limit must be positive",
+            Self::ForeignStore => "the transaction or handle belongs to another store",
+            Self::OutOfBounds => "the index is outside the store",
+            Self::RetryLimit { last } => return write!(f, "retry limit reached at {last:?}"),
+            Self::Aborted(code) => return write!(f, "transaction aborted with code {code}"),
+            Self::WouldBlock => "the transaction would block",
+            Self::ReadFull => "the read log is full",
+            Self::WriteFull => "the write log is full",
+            Self::Arithmetic => "transaction arithmetic failed",
+            Self::Budget => "the instruction budget is exhausted",
+            Self::VersionExhausted => "no fresh version remains",
+            Self::WriterIdExhausted => "no fresh writer ID remains",
+            Self::InvalidRef => "invalid pool reference",
+            Self::GenerationExhausted => "no fresh generation remains",
+        })
+    }
+}
+
+impl core::error::Error for Error {}
+
 /// Outcome of a bound request. Only a successful commit yields a value.
 #[must_use = "check the report's result to determine whether the transaction committed"]
 #[derive(Debug, Eq, PartialEq)]
@@ -305,6 +330,17 @@ pub struct Report<T> {
     pub conflicts: u32,
 }
 
+impl<T> Report<T> {
+    /// Transform a committed value without changing failure or attempt accounting.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Report<U> {
+        Report {
+            result: self.result.map(f),
+            attempts: self.attempts,
+            conflicts: self.conflicts,
+        }
+    }
+}
+
 /// Independent limits on calls to `begin` and instructions per attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Policy {
@@ -313,6 +349,8 @@ pub struct Policy {
 }
 
 impl Policy {
+    pub(crate) const DEFAULT_BUDGET: u32 = 256;
+
     /// The limit includes the initial attempt and must be positive.
     /// Each attempt starts with a budget of 256 TIR instructions.
     pub const fn max_attempts(limit: u32) -> Result<Self, Error> {
@@ -321,7 +359,7 @@ impl Policy {
         }
         Ok(Self {
             max_attempts: limit,
-            instruction_budget: 256,
+            instruction_budget: Self::DEFAULT_BUDGET,
         })
     }
 

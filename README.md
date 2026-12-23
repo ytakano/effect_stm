@@ -7,6 +7,10 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse を同じ DSL の�
 [バックエンドの選び方と実装例](crates/stm-backends/README.md)と
 [追加4方式の仕様と制約](plan/rust_stm_implementation_plan.md#55-追加4方式)を参照してください。
 
+ホストで SS-STM Multi-cell Double と uniform、Multi-key K3 を組み合わせる場合は
+[固定ストア用の Runtime API](crates/stm-k3/README.md#固定ストア用の-runtime-api) と
+[8 ワーカーの実行例](crates/stm-bench/examples/k3_runtime.rs)を参照してください。
+
 [明示レイアウトの上限付きループ](docs/typed_layout.md#長い取引と命令予算)では、1試行内で
 最大32,768回の計算、共有値の読み書き、早期終了、2段の入れ子を使えます。
 [L1〜L5 の検証結果](docs/long_transactions_validation.md)を利用した

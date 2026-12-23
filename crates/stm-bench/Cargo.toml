@@ -59,6 +59,10 @@ name = "k3_focus"
 required-features = ["ss-stm"]
 
 [[example]]
+name = "k3_runtime"
+required-features = ["ss-stm"]
+
+[[example]]
 name = "k3_vacation"
 required-features = ["ss-stm"]
 

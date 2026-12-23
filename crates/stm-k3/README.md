@@ -7,7 +7,88 @@ K3 は複数の STM に共通して使う、要求単位の競合制御方式で
 [銀行 DSL の接続例](../stm-bench/examples/k3_focus.rs)では同じアダプタを NOrec と SS-STM Double に適用する。
 [測定結果](../../bench/ss-stm/k3/README.md)には処理率、p99、試行上限到達率、ワーカー別の公平性を掲載した。
 
-## 責務と使い方
+## 固定ストア用の Runtime API
+
+`stm` の `macros` と `explicit-layout`、`stm-backends` の `ss-stm` を有効にし、
+ホスト側で `stm-k3` を使う。次の例は同じストアの3セルを1取引で更新する。
+
+```rust
+use stm_backends::SsStmMultiCellDouble;
+use stm_k3::{MultiKeyK3, Runtime, Uniform};
+
+stm::stm_module! {
+    pub mod counters {
+        pub transaction bump(a: Var<u32>, b: Var<u32>, c: Var<u32>) -> u32 {
+            let x = read(a);
+            let y = read(b);
+            let z = read(c);
+            write(a, x + 1);
+            write(b, y + 1);
+            write(c, z + 1);
+            x + 1
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let db = counters::Stm::<SsStmMultiCellDouble>::with_layout(counters::Layout::fixed([0; 3]))?;
+    let runtime = Runtime::builder()
+        .backend::<SsStmMultiCellDouble>()
+        .selector(Uniform)
+        .delegation(MultiKeyK3)
+        .workers(8)
+        .max_attempts(16)
+        .build(&db)?;
+
+    let mut worker = runtime.worker(0)?;
+    let cells = db.values();
+    let value = worker.run(counters::bump::bind(&db, cells.at(0)?, cells.at(1)?, cells.at(2)?)?)?;
+    assert_eq!(value, 1);
+    Ok(())
+}
+```
+
+`workers(8)` は ID 0〜7 を用意する。スレッドの起動は呼出側で行う。
+[8人で更新し、成功件数と全セルを照合する例](../stm-bench/examples/k3_runtime.rs)は次のコマンドで実行できる。
+
+```sh
+cargo +stable run --locked -p stm-bench --features ss-stm --example k3_runtime
+```
+
+- `build(&db)` はストアを借用する。同じストアの `bind` が返した `Call` を渡す。
+  別ストアの要求は初回の試行前に `stm::Error::ForeignStore` で拒否する。
+  `db.into_values()` で回収するときは、先に全ワーカーとランタイムを破棄する。
+- ワーカーは作業領域と uniform の履歴を持つ。**ループの外で1回取得し、使い回す**。
+  解放した ID を再取得すると履歴は初期化される。ワーカー数と試行上限の既定値はそれぞれ1。
+  委譲には両方とも2以上が必要で、初回の試行も上限に含める。
+- `worker.run(call)` は元の取引の成功値か `stm::Error` を返す。
+  `retry()` や不成立の `check` は `WouldBlock` を返す。自動再試行は競合時だけ行う。
+  計測には `let (report, role) = worker.run_report(call)?;` を使う。
+  取引結果は `report.result`、試行数と競合数は `report.attempts` と `report.conflicts` で得られる。
+  どちらの API でも、読取や失敗を含む完了1件につき発行元の履歴を1回だけ更新する。
+  実行前の拒否は数えない。次の更新に参加できるかは `worker.delegation_enabled()` で確認する。
+
+### 自動生成と適用範囲
+
+明示レイアウトの固定ストアで、値引数、`Var`、`Array` を使う取引に対応する。
+同一モジュールの異なる取引を同じワーカーで実行でき、返値の型も取引ごとに保たれる。
+`pub shared`、`pub store`、および Arena・Pool・SegmentedPool を引数に持つ取引は対象外。
+従来の `call.run(&mut context, policy)` も引き続き使える。
+
+コンパイラは検証済みの書込命令から `Var` の候補を抽出する。`Var` への書き込みがない場合は
+書込対象の `Array` の先頭セルを使う。添字式や条件分岐を受付のために先行実行しない。
+同じ物理位置への別名をまとめ、最後に現れる異なる3件までを命令順に並べる。
+例えば [Vacation](../stm-workloads/src/vacation.rs) の予約では顧客に続く車、航空券、ホテルが残る。
+初回の競合セルが分かればそのセル、分からなければ候補の先頭を主キーにする。
+読取専用の取引は直接実行する。受付キーはヒントであり、検証や書込範囲には影響しない。
+タイル番号など独自のキーが必要なら、下記の `Adapter` を使える。
+
+通常の受付欄は物理セル当たり128バイト。ワーカー数か試行上限が1の場合と、対象取引がすべて
+読取専用の場合は1欄だけ確保する。要求・返信の領域はモジュール内の最大の対象型に依存する。
+ワーカーごとの読取・書込ログには対象取引の最大の必要件数をそれぞれ採用し、1試行の既定命令予算
+256を上限とする。長い取引で別の命令予算が必要なら直接実行の `Policy` で指定する。
+
+## Adapter を手動で実装する場合
 
 1. ストアを持つアダプタを一つ用意する。要求には操作種別と再実行に必要な入力をすべて含める。
    各実行は対応する DSL の生成済み bind と run を呼び、指定された Policy を守って結果を返す。

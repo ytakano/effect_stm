@@ -22,7 +22,11 @@ use std::{
 };
 use stm::{Error, Policy, Report};
 
+mod runtime;
 mod selector;
+pub use runtime::{
+    BoundRuntime, MultiKeyK3, Runtime, RuntimeBuilder, RuntimeWorker, Uniform, WorkerError,
+};
 pub use selector::Selector;
 
 /// Maximum number of distinct workers in a group.
@@ -347,14 +351,17 @@ impl<A: Adapter> K3<A> {
     /// Claim a worker ID. Unknown IDs, duplicate claims and poisoned groups
     /// return `None`. Dropping a healthy handle releases its ID for reuse.
     pub fn worker(&self, id: usize) -> Option<Worker<'_, A>> {
-        let slot = self.slots.get(id)?;
-        slot.claimed
-            .compare_exchange(false, true, SeqCst, SeqCst)
-            .ok()?;
+        self.claim(id).ok()
+    }
+
+    fn claim(&self, id: usize) -> Result<Worker<'_, A>, WorkerError> {
+        let slot = self.slots.get(id).ok_or(WorkerError::OutOfRange)?;
+        let claim = slot.claimed.compare_exchange(false, true, SeqCst, SeqCst);
         if self.failed.load(SeqCst) {
-            return None;
+            return Err(WorkerError::Poisoned);
         }
-        Some(Worker { group: self, id })
+        claim.map_err(|_| WorkerError::InUse)?;
+        Ok(Worker { group: self, id })
     }
 
     /// Recover the adapter and its store when the group is no longer borrowed.

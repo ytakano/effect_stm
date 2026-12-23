@@ -104,6 +104,7 @@ fn generator_revision_includes_nested_pool_codegen() {
         "../stm-compiler/src/containers/shared.rs",
         "../stm-compiler/src/containers.rs",
         "../stm-compiler/src/enums.rs",
+        "../stm-compiler/src/generate/dispatch.rs",
         "../stm-compiler/src/generate/layout.rs",
         "../stm-compiler/src/generate/pool.rs",
         "../stm-compiler/src/generate/repeat.rs",
