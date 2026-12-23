@@ -1,9 +1,10 @@
 # SS-STM と競合時の要求委譲（Issue #36）
 
-**設計案。** [Issue #36](https://github.com/ytakano/effect_stm/issues/36) の実験結果を基に、
-`main` に導入する API と受入条件を定める。以下のコードは実装後の利用イメージである。
+[Issue #36](https://github.com/ytakano/effect_stm/issues/36) の実験結果を基に実装した API と受入条件を示す。
+[利用ガイド](../crates/stm-delegation/README.md)、[実行可能な送金例](../crates/stm-delegation/examples/bank.rs)、
+[比較結果と再現手順](../bench/ss-stm/README.md)も参照。
 [実験版の API](https://github.com/ytakano/effect_stm/blob/289d90fc5050aaeb35df6af650fcd59e9e3ee6a2/crates/stm-k3/README.md)
-から、名称、設定の既定値、ワーカー登録方法、標準 DSL への対応を変更する。
+から、名称、設定の既定値、ワーカー登録方法、標準 DSL への対応を変更した。
 
 ## 1. 利用方法
 
@@ -34,6 +35,12 @@ assert_eq!(balance, 900);
 `worker.run_report(call)?` では取引の結果、試行数、競合数を含むレポートと、
 直接実行・担当・加入の別を返す。取引ごとの返値型と失敗理由を保持する。
 別ストアの要求は初回の試行前に `ForeignStore` で拒否する。
+`run_report` では別ストアの拒否を外側の `Err` で返す。レポート内の失敗型は明示レイアウトで
+`stm::Error`、固定容量の `pub shared` で `stm::dispatch::SharedError` である。
+後者は `Stm` と `Container` で失敗理由を区別する。`run` では別ストアの拒否もこの取引の失敗型に変換する。
+`close_waiters()` により最初の `begin` 前に拒否された場合はレポート内の `WouldBlock` となり、
+試行数と競合数はともに0で、参加履歴には加えない。初回競合後に残りの実行区間が閉鎖を検出した場合は
+初回の試行数と競合数を各1回保持する。
 
 ### 直接実行と他の方式
 
@@ -66,7 +73,7 @@ let balance = worker.run(bank::transfer::bind(&db, 0, 1, 100)?)?;
 
 ## 2. 公開名と設定の境界
 
-| 実験版 | 導入する名前 | 役割 |
+| 実験版 | 公開名 | 役割 |
 |---|---|---|
 | `SsStmMultiCellDouble` | `stm_backends::SsStm` | 単一・複数書込みで実行者の競合履歴に応じて待機する正式版 |
 | 実験版の `SsStm` | `stm_backends::SsStmBase` | 同じ読取・コミットに待機を加えない比較用の基本方式 |
@@ -75,9 +82,13 @@ let balance = worker.run(bank::transfer::bind(&db, 0, 1, 100)?)?;
 | `MultiKeyK3` | `MultiKeyDelegation` | 競合セルと追加候補から受付先を探す |
 | 単一キーの受付 | `SingleKeyDelegation` | 追加候補を調べず、主キーだけを使う |
 
-`stm-backends` の `ss-stm` feature で選択できるようにする。計測用 ID は正式版を
+`stm-backends` の `ss-stm` feature で選択できる。計測用 ID は正式版を
 `ss-stm`、基本方式を `ss-stm-base` とする。過去の実験記録は書き換えず、比較時には
 リビジョン、実験時の型名と ID を併記する。旧 `ss-stm` の記録を新しい正式版として集計しない。
+
+`ss-stm` と `version64` を有効にすると、64ビット atomic 対応ターゲットでは
+`SsStmWide`（`ss-stm-64`）と `SsStmBaseWide`（`ss-stm-base-64`）も選べる。
+既定の2型は32ビットのままであり、同じプログラムでストアごとに選択できる。
 
 [明示レイアウトの Stm](../crates/stm-compiler/src/generate/layout.rs) の第2引数はセル数
 `const N: usize` であり、後続の引数もレイアウトと待機ポートに使う。
@@ -113,7 +124,8 @@ let balance = worker.run(bank::transfer::bind(&db, 0, 1, 100)?)?;
 ## 3. SS-STM の試行とバックオフ
 
 [実験版の方式](https://github.com/ytakano/effect_stm/blob/289d90fc5050aaeb35df6af650fcd59e9e3ee6a2/crates/stm-backends/src/ss_stm.rs)
-に従い、固定ストアの各セルに値と版付きロックを `AtomicU32` で持つ。共有時計は置かない。
+に従い、固定ストアの各セルに値と版付きロックを持つ。共有時計は置かない。
+値は `AtomicU32`、版付きロックは既定で `AtomicU32`、Wide 型では `AtomicU64` とする。
 共有値、版、委譲の atomic 操作はすべて `SeqCst` とする。
 
 1. 仮書込みを優先して読む。既知の読取先は先に版を採取し、値を返す前に未ロックと版の一致を確かめる。
@@ -122,6 +134,11 @@ let balance = worker.run(bank::transfer::bind(&db, 0, 1, 100)?)?;
    期待値にする。全更新先の版を2増やせることを調べ、ロックで検査済みのものを除く既読集合を再検証する。
 3. 全検査後に全値を書き戻し、続いて新しい偶数版で全ロックを解放する。準備途中の失敗では取得した
    ロックを元の版に戻し、仮書込みを破棄する。版を周回させず、枯渇後は排他的なリセットで回復する。
+
+初期版0から、同じセルで 2³¹−1 回、Wide 型では 2⁶³−1 回まで更新できる。
+次の更新は `VersionExhausted` で終了する。保守では全ワーカーと `Runtime` の借用終了後に
+[`db.rebase()`](../docs/rebase.md#いつ止めるか) を呼ぶ。全セルの未ロックを確認してから各版を0に戻す。
+確定値は変えず、ロック検出時にはどの版も変えない。保守本体は O(N) 時間、追加 O(1) 領域。
 
 正式版の待機対象は固定ストアで、最長経路 `K ≤ 256`、命令予算 `n ≥ K` を満たす次の取引とする。
 
@@ -204,12 +221,15 @@ FIFO や飢餓回避も保証しない。担当者の panic を検出したら�
 - SS-STM の1試行は DSL の計算に加え、ログ走査と再検証に最大 `O(T(R+W))`、
   整列に `O(W log(W+1))`、ロック取得に最大 `W` 回の CAS、最終検証と公開に `O(R+W)`。
   バックオフはロック解放後に行い、1要求で最大 `64(A−1)` 回のスピンを加える。
-- 1試行の費用を `C` とすると1要求の STM 実行は `O(AC)`。複数キー探索は最大4欄、重複比較は最大6回、
+- 1試行の費用を `C` とすると1要求の STM 実行は `O(AC)`。要求の準備で明示レイアウトの引数候補を
+  最大32件、固定容量の `pub shared` では最大3件調べる。受付時の複数キー探索は最大4欄、重複比較は最大6回、
   担当者選出と加入は計2回以下の CAS。担当1回は最大 `k = 1 + 3 min(B−1, Q−1)` 要求で、
   担当者自身の試行は最大 `1 + k(A−1)` 回、コピー込みで `O(k(AC+S+1))`。返信待ちは別に測る。
 - 共有ストアは `O(N)`。ホストの追加領域はセル別受付欄、登録表、返信欄で `O(N+Q+M(1+S))`。
-  登録時の空き探索は単純走査でも最大 `Q` 枠。各ワーカーの SS-STM 作業領域は `O(R+W+1)`、
-  委譲用の追加スタックは逐次処理で `O(1+S)`。容量超過分を含む `P` 人分の作業領域を別に計上する。
+  空き ID の取得・返却は登録ロックの下で O(1)、新しいブロックは最大16枠を初期化する。
+  各ワーカーの SS-STM 作業領域は `O(R+W+1)`、委譲用の追加スタックは逐次処理で `O(1+S)`。
+  容量超過分を含む `P` 人分の作業領域を別に計上する。同じモジュールの最大ログ容量と
+  最大の要求・返信型に注意する。[型サイズ、確保量とスタック計測](../bench/ss-stm/README.md#記憶領域)も参照。
 
 ## 7. 実装順とマージ条件
 
@@ -233,3 +253,7 @@ NOrec でも委譲の有無を比較する。容量超過時は枠あり・な�
 fmt、Clippy、ワークスペース試験、`ss-stm` 単独と全方式の x86_64・AArch64 ベアメタル検査、
 通常依存の検査を行う。ターゲットにホスト用同期機構が入らないことを確認する。
 明示依頼のない長時間の網羅探索は実行しない。
+
+[比較用の実行例](../crates/stm-delegation/examples/compare.rs)は既存の `stm-bench` の設定から独立している。
+[全要求の遅延](../bench/ss-stm/timed.md)、[開始と完了だけを計時した処理率](../bench/ss-stm/throughput.md)、
+[加入後の待ち時間](../bench/ss-stm/wait.md)を別々に集計する。

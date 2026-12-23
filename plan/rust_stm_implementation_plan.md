@@ -928,9 +928,10 @@ WM3では、[WM2](#メモリ順序の検証と最適化)で安全性を確認し
 | `stm-macros` | `stm_module!` の入口。ソース位置の診断と生成済みトークンの出力 | ビルドホスト |
 | `stm` | `Policy`、`Report`、結果・再試行規則、SPIとマクロの再公開。生成される型の共通処理 | no_std |
 | `stm-reference` | TIRを逐次評価する独立した参照インタプリタ | 検証ホストのみ |
-| `stm-backends` | `global.rs`、`tl2.rs`、`norec.rs`、`dctl.rs`（DCTL・DCOTL）、`two_plsf.rs`、`multiverse.rs`。各方式を個別featureで選択 | no_std |
+| `stm-backends` | `global.rs`、`tl2.rs`、`norec.rs`、`dctl.rs`（DCTL・DCOTL）、`two_plsf.rs`、`multiverse.rs`、固定長の `ss_stm.rs`。各方式を個別featureで選択 | no_std |
 | `stm-workloads` | 共通DSL定義、マクロが生成する取引とストアの型、固定入力の読込 | no_std |
 | [`stm-host`](../crates/stm-host/README.md) | 区画の所有、追加・回収と区画表の借用 | ホスト |
+| [`stm-delegation`](../crates/stm-delegation/README.md) | 固定長ストアのワーカー登録、参加判定、競合時の要求と返信の受渡し | 64ビット atomic 対応ホスト |
 | `stm-conformance` | 共通試験、配列モデル、差分試験、履歴検査、モデル検査、試験用バックエンド | 検証ホスト |
 | `stm-bench` | AOTコードの実行、入力生成、方式登録、計測、JSONLの検査と集計 | 計測ホスト |
 | `ports/baremetal`、`ports/awkernel` | 最小リンク試験、Awkernel用タスク、時計・結果回収 | 別ビルド |
@@ -1126,15 +1127,16 @@ HX90 での本測定の順序は変更しない。
 
 #### SS-STM と競合時の要求委譲（#36）
 
-[Issue #36](https://github.com/ytakano/effect_stm/issues/36) の[設計案と受入条件](ss_stm.md)に従い、
-固定ストアの `SsStm` と、ホストで明示的に選択する `stm-delegation` を段階的に導入する。
-既存の直接実行、固定9負荷の回帰、HX90 の本測定条件を維持する。
+[Issue #36](https://github.com/ytakano/effect_stm/issues/36) の[仕様と受入条件](ss_stm.md)に従い、
+固定ストアの `SsStm` と、ホストで明示的に選択する `stm-delegation` を導入した。
+`ss-stm` の既定は32ビット、`version64` を併用すると64ビット型を追加できる。
+[比較と資源計測](../bench/ss-stm/README.md)では既存の直接実行、固定9負荷の回帰、HX90 の本測定条件を維持する。
 
 | 完了 | 作業単位 | マージ条件 |
 |---|---|---|
-| [ ] | SS1〜SS2　`SsStm` と比較用の `SsStmBase` | 途中観測、解放、版枯渇、待機条件と競合履歴を検証 |
-| [ ] | SS3〜SS4　ワーカー登録、参加判定、単一・複数キーの委譲 | 明示レイアウトで試行上限、実行権と返信の対応、容量超過時の直接実行を検証 |
-| [ ] | SS5〜SS6　固定容量の `pub shared`、比較と利用ガイド | 合成と失敗時の契約、既存方式への接続、処理率・遅延・公平性、資源と依存関係を検証 |
+| [x] | SS1〜SS2　`SsStm` と比較用の `SsStmBase` | 途中観測、解放、版枯渇、待機条件と競合履歴を検証 |
+| [x] | SS3〜SS4　ワーカー登録、参加判定、単一・複数キーの委譲 | 明示レイアウトで試行上限、実行権と返信の対応、容量超過時の直接実行を検証 |
+| [x] | SS5〜SS6　固定容量の `pub shared`、比較と利用ガイド | 合成と失敗時の契約、既存方式への接続、処理率・遅延・公平性、資源と依存関係を検証 |
 
 #### M6-3〜M6-4　HX90での準備・本測定・再現
 
@@ -1198,7 +1200,7 @@ cargo +stable test --locked -p stm-conformance --test differential
 cargo +stable test --locked -p stm-conformance --release --test differential
 cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 rustup target add --toolchain stable x86_64-unknown-none aarch64-unknown-none
-for feature in global-try tl2-bounded norec-bounded dctl-bounded dcotl-bounded 2plsf-bounded multiverse-bounded
+for feature in global-try tl2-bounded norec-bounded dctl-bounded dcotl-bounded 2plsf-bounded multiverse-bounded ss-stm ss-stm,version64
 do
   cargo +stable test --locked -p stm-backends --no-default-features --features "$feature"
   for target in x86_64-unknown-none aarch64-unknown-none
@@ -1217,6 +1219,8 @@ do
 done
 cargo +stable tree --locked -p stm-bench --edges normal,no-proc-macro \
   --prefix none > target/stm-audit/bench.txt
+cargo +stable tree --locked -p stm-delegation --edges normal,no-proc-macro \
+  --prefix none > target/stm-audit/delegation.txt
 for report in target/stm-audit/*.txt
 do
   test -s "$report"
@@ -1227,7 +1231,9 @@ do
 done
 ```
 
-上記の32ビット版の検査に加え、[版幅ごとの検査](version_width.md#4-実装順とマージ条件)も行う。
+[SS-STM の試験と依存検査](../crates/stm-conformance/README.md#ss-stm-と要求委譲)では、
+ターゲット側にホスト用の `stm-delegation` が入らないことも確認する。
+上記に加え、[版幅ごとの検査](version_width.md#4-実装順とマージ条件)も行う。
 [両幅の試験コマンド](../crates/stm-conformance/README.md#版幅ごとの回帰試験)と
 [両幅の G05・短縮試験](../docs/version_width.md#同じ実行ファイルでの短縮試験)を参照。
 依存検査はターゲットの通常依存を対象にする。G05の最終判定では計測・移植対象のリンクマップと逆アセンブリも調べる。
