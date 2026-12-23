@@ -9,6 +9,10 @@ use stm_spi::WaitPort;
 mod segmented;
 pub use segmented::SegmentWatch;
 
+use core::future::{Future, poll_fn};
+use core::task::{Poll, Waker};
+use stm_spi::WakerPort;
+
 /// Limit on fresh requests after the initial request, including the
 /// mandatory recheck immediately after registration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -208,7 +212,17 @@ impl<T: UserReport> WaitReport<T> {
 pub fn poll<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport>(
     registry: &'a WaitRegistry<P, Q>,
     wait: WaitPolicy,
+    request: F,
+) -> WaitPoll<'a, P, Q, F, T> {
+    start(registry, wait, request, || registry.register(), None)
+}
+
+fn start<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport>(
+    registry: &'a WaitRegistry<P, Q>,
+    wait: WaitPolicy,
     mut request: F,
+    register: impl FnOnce() -> Result<WaitHandle<'a, P, Q>, WaitError>,
+    defer: Option<&Waker>,
 ) -> WaitPoll<'a, P, Q, F, T> {
     let mut report = WaitReport {
         last: None,
@@ -221,7 +235,7 @@ pub fn poll<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: Use
     if !report.record(request(), wait) {
         return WaitPoll::Ready(report);
     }
-    let registration = match registry.register() {
+    let registration = match register() {
         Ok(handle) => handle,
         Err(error) => return WaitPoll::Ready(report.stop(error)),
     };
@@ -231,7 +245,7 @@ pub fn poll<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: Use
         wait,
         report,
     }
-    .recheck()
+    .recheck(defer)
 }
 
 impl<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport>
@@ -257,7 +271,11 @@ impl<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport
     }
 
     /// Check a wake. A spurious wake leaves the request budget untouched.
-    pub fn resume(mut self) -> WaitPoll<'a, P, Q, F, T> {
+    pub fn resume(self) -> WaitPoll<'a, P, Q, F, T> {
+        self.resume_inner(None)
+    }
+
+    fn resume_inner(mut self, defer: Option<&Waker>) -> WaitPoll<'a, P, Q, F, T> {
         let stats = &mut self.report.stats;
         increment(&mut stats.wakes, &mut stats.saturated);
         match self.registration.is_armed() {
@@ -268,7 +286,7 @@ impl<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport
             }
             Ok(false) => match self.registration.rearm() {
                 Err(error) => WaitPoll::Ready(self.report.stop(error)),
-                Ok(()) => self.recheck(),
+                Ok(()) => self.recheck(defer),
             },
         }
     }
@@ -281,7 +299,7 @@ impl<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport
 
     // Every entry follows a successful register or rearm, which checked
     // maintenance and interruption. Recheck even if the bit was just cleared.
-    fn recheck(mut self) -> WaitPoll<'a, P, Q, F, T> {
+    fn recheck(mut self, defer: Option<&Waker>) -> WaitPoll<'a, P, Q, F, T> {
         loop {
             if !self.report.record((self.request)(), self.wait) {
                 return WaitPoll::Ready(self.report);
@@ -290,6 +308,12 @@ impl<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport
                 Err(error) => return WaitPoll::Ready(self.report.stop(error)),
                 Ok(true) => return self.suspend(),
                 Ok(false) => {
+                    if let Some(waker) = defer {
+                        // One resubmission per Future poll. Keep the bit clear
+                        // so the next poll recognizes the pending notification.
+                        waker.wake_by_ref();
+                        return self.suspend();
+                    }
                     if let Err(error) = self.registration.rearm() {
                         return WaitPoll::Ready(self.report.stop(error));
                     }
@@ -299,5 +323,52 @@ impl<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport
     }
 }
 
+/// A lazy generated request. Retain only one binding, either unstarted or
+/// suspended. Dropping the future drops any registration synchronously.
+pub fn run_async<
+    'a,
+    P: WakerPort<Q>,
+    const Q: usize,
+    F: FnMut() -> Request<T> + 'a,
+    T: UserReport + 'a,
+>(
+    registry: &'a WaitRegistry<P, Q>,
+    wait: WaitPolicy,
+    request: F,
+) -> impl Future<Output = WaitReport<T>> + 'a {
+    enum State<'a, P: WaitPort<Q>, const Q: usize, F, T> {
+        Initial(F),
+        Waiting(WaitPending<'a, P, Q, F, T>),
+    }
+
+    let mut state = Some(State::<P, Q, F, T>::Initial(request));
+    poll_fn(move |cx| {
+        let waker = cx.waker();
+        let next = match state.take() {
+            Some(State::Initial(request)) => start(
+                registry,
+                wait,
+                request,
+                || registry.register_waker(waker),
+                Some(waker),
+            ),
+            Some(State::Waiting(mut pending)) => {
+                pending.registration.register_waker(waker);
+                pending.resume_inner(Some(waker))
+            }
+            None => panic!("condition wait polled after completion"),
+        };
+        match next {
+            WaitPoll::Ready(report) => Poll::Ready(report),
+            WaitPoll::Pending(pending) => {
+                state = Some(State::Waiting(pending));
+                Poll::Pending
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod async_tests;
 #[cfg(test)]
 mod tests;
