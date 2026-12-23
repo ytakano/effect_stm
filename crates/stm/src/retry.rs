@@ -11,6 +11,8 @@ use stm_spi::{ParkPort, WaitPort, WakerPort};
 mod segmented;
 pub use segmented::SegmentWatch;
 
+pub type ResumeResult<T> = Result<Option<T>, crate::RebaseError>;
+
 /// Limit on fresh requests after the initial request, including the
 /// mandatory recheck immediately after registration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

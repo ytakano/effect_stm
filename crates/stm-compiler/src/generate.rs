@@ -268,7 +268,6 @@ fn emit(
     // Keep the outer scope free of imports that could collide with a
     // transaction name, including primitive names and runtime aliases.
     let u32 = quote!(#runtime::__core::primitive::u32);
-    let result = quote!(#runtime::__core::result::Result);
     quote! {
         pub mod #name {
             #(#types)*
@@ -287,15 +286,6 @@ fn emit(
                 scratch: B::Scratch<{ R }, { W }>,
             }
 
-            impl<B: #runtime::Rebase, const N: #usize, P, D> Stm<B, { N }, P, D> {
-                /// Reset version metadata after all requests have ended.
-                /// On success acquire new handles and bind new calls.
-                /// On error the store is unchanged and must stay offline.
-                pub fn rebase(&mut self) -> #result<(), #runtime::RebaseError> {
-                    <B as #runtime::Rebase>::rebase::<{ N }>(&mut self.store)
-                }
-            }
-
             impl<B: #runtime::Backend, const R: #usize, const W: #usize> Context<B, { R }, { W }> {
                 pub fn new() -> Self {
                     Self { scratch: B::scratch() }
@@ -311,32 +301,7 @@ fn emit(
     }
 }
 
-/// Keep the same admission and recovery rules for all generated waiting stores.
-/// Segmented stores also give management operations the original registry.
-pub(crate) fn maintenance(
-    rt: &TokenStream,
-    watch: TokenStream,
-    maintain: TokenStream,
-    rebase: TokenStream,
-    owner: Option<TokenStream>,
-) -> TokenStream {
-    let result = quote!(#rt::__core::result::Result);
-    let seg = quote!(#rt::segmented);
-    let registry = quote!(#rt::WaitRegistry<__Port,{__Q}>);
-    let management = owner.map(|db| {
-        quote! {
-            pub fn management(&self) -> <S as #seg::WaitManage<#registry>>::Management<'_>
-            where S:#seg::WaitManage<#registry> {
-                #seg::WaitManage::wait_management(&#db, &#watch)
-            }
-            pub fn resume_growth(&mut self) -> #result<
-                #rt::__core::option::Option<<S as #seg::WaitResume<#registry>>::Right<'_>>,
-                #rt::RebaseError
-            > where S:#seg::WaitResume<#registry> {
-                #seg::WaitResume::wait_resume(&mut #db, &#watch)
-            }
-        }
-    });
+pub(crate) fn waiter_controls(rt: &TokenStream, watch: TokenStream) -> TokenStream {
     quote! {
         /// Stop admission and wake registered callers before joining them.
         pub fn close_waiters(&self) {
@@ -345,11 +310,22 @@ pub(crate) fn maintenance(
         pub fn waiters_closed(&self) -> #rt::__core::primitive::bool {
             #rt::Notify::is_closed(&#watch)
         }
-        /// Reopen only after successful exclusive maintenance. Obtain fresh
-        /// handles and resolve parked growth rights before resuming users.
-        pub fn rebase(&mut self) -> #result<(), #rt::RebaseError>
-        where #maintain {
-            self.close_waiters();
+    }
+}
+
+/// The NoWait hooks are no-ops. A failed waiting rebase stays closed.
+pub(crate) fn rebase_method(
+    rt: &TokenStream,
+    watch: TokenStream,
+    rebase: TokenStream,
+) -> TokenStream {
+    let result = quote!(#rt::__core::result::Result);
+    quote! {
+        /// Reset version metadata after all requests have ended. Reopen only
+        /// on success, then obtain fresh handles and resolve parked rights.
+        /// On error the store must stay offline.
+        pub fn rebase(&mut self) -> #result<(), #rt::RebaseError> {
+            #rt::Notify::close(&#watch);
             if !#rt::Notify::is_idle(&#watch) {
                 return #result::Err(#rt::RebaseError::Registered);
             }
@@ -357,7 +333,26 @@ pub(crate) fn maintenance(
             #rt::Notify::reopen(&mut #watch);
             #result::Ok(())
         }
-        #management
+    }
+}
+
+pub(crate) fn waiting_management(
+    rt: &TokenStream,
+    watch: TokenStream,
+    db: TokenStream,
+) -> TokenStream {
+    let seg = quote!(#rt::segmented);
+    let registry = quote!(#rt::WaitRegistry<__Port,{__Q}>);
+    quote! {
+        pub fn management(&self) -> <S as #seg::WaitManage<#registry>>::Management<'_>
+        where S:#seg::WaitManage<#registry> {
+            #seg::WaitManage::wait_management(&#db, &#watch)
+        }
+        pub fn resume_growth(&mut self) -> #rt::retry::ResumeResult<
+            <S as #seg::WaitResume<#registry>>::Right<'_>
+        > where S:#seg::WaitResume<#registry> {
+            #seg::WaitResume::wait_resume(&mut #db, &#watch)
+        }
     }
 }
 

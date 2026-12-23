@@ -200,9 +200,6 @@ pub(super) fn emit(m: &Module, rt: &TokenStream) -> TokenStream {
         pub const WRITE_BOUND:__p::usize = #writes;
         pub type Context<B,const R:__p::usize=READ_BOUND,const W:__p::usize=WRITE_BOUND>
             = __c::Context<B,R,W>;
-        impl<S:__c::Maintain> __Db<S> {
-            pub fn rebase(&mut self)->__r<(),#rt::RebaseError>{ self.0.rebase() }
-        }
         pub struct Initial { #(#fields,)* }
         #default_impl
         #encoder
@@ -267,7 +264,7 @@ fn constructors(
                     __r::Ok(Self(#build,#rt::NoWait))
                 }
             }
-            impl<B:#rt::Backend,S:__View<Storage=#storage>> __Db<S> {
+            impl<B:#rt::Backend,S:__View<Storage=#storage>> __Database<S> {
                 pub fn into_values(self)->Values { Values::__recover(self.0.into_values()) }
             }
         };
@@ -310,20 +307,12 @@ fn constructors(
             #new
             pub fn with_initial #generic (self,initial:Initial,#table)->__r<__Db<S>,S::InitError> {
                 let words=initial.__encode(#key).map_err(|_|S::INVALID)?;
-                S::build(__LAYOUT,words,INITIAL_SEGMENTS,self.1,#key).map(|db|__Db(db,#rt::NoWait))
+                S::build(__LAYOUT,words,INITIAL_SEGMENTS,self.1,#key).map(|db|__Store(db,#rt::NoWait))
             }
         }
-        impl<S:__c::Shared<FIXED_CELLS>,V:__View<Storage=S>> __Db<V> {
+        impl<S:__c::Shared<FIXED_CELLS>,V:__View<Storage=S>> __Database<V> {
             pub fn into_values(self)->__r<Values<S::Values>,S::RecoveryError> {
                 self.0.recover().map(Values::__recover)
-            }
-        }
-        impl<S:__c::Shared<FIXED_CELLS>> __Db<S> {
-            pub fn management(&self)->S::Management<'_>{self.0.management()}
-        }
-        impl<S:__c::Resume> __Db<S> {
-            pub fn resume_growth(&mut self)->__r<#rt::__core::option::Option<S::Right<'_>>,#rt::RebaseError>{
-                self.0.resume_growth()
             }
         }
     }

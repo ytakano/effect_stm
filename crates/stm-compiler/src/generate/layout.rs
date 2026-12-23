@@ -186,12 +186,11 @@ pub(super) fn storage(
     let named = layouts.iter().map(|l| named_layout(l, values, seal, rt));
     let owned = segmented.then(|| segmented_owner(values, rt));
     let region = region(false, rt);
-    let maintenance = super::maintenance(
+    let controls = super::waiter_controls(rt, quote!(self.watch));
+    let rebase = super::rebase_method(
         rt,
         quote!(self.watch),
-        quote!(B:#rt::Rebase),
         quote!(<B as #rt::Rebase>::rebase::<{N}>(&mut self.store)),
-        None,
     );
     quote! {
         pub struct Stm<B:#rt::Backend, const N:#p::usize=0, P=(), D=Fixed<#p::u32,{N}>, H=#rt::NoWait> {
@@ -208,7 +207,10 @@ pub(super) fn storage(
         }
         impl<B:#rt::Backend,const N:#p::usize,P,D,const __Q:#p::usize,__Port:#rt::spi::WaitPort<{__Q}>>
             Stm<B,{N},P,D,#rt::WaitRegistry<__Port,{__Q}>> {
-            #maintenance
+            #controls
+        }
+        impl<B:#rt::Rebase,const N:#p::usize,P,D,H:#rt::Notify> Stm<B,{N},P,D,H> {
+            #rebase
         }
         pub trait Build<B:#rt::Backend>: #seal::Sealed {
             type Store;
@@ -322,7 +324,6 @@ fn region(segmented: bool, rt: &TokenStream) -> TokenStream {
 fn segmented_owner(values: &Values, rt: &TokenStream) -> TokenStream {
     let p = quote!(#rt::__core::primitive);
     let marker = quote!(#rt::__core::marker::PhantomData);
-    let result = quote!(#rt::__core::result::Result);
     let seg = quote!(#rt::segmented);
     let nodes = values.definitions.iter().enumerate().map(|(i, d)| {
         let name = ident(d.name());
@@ -331,41 +332,48 @@ fn segmented_owner(values: &Values, rt: &TokenStream) -> TokenStream {
     });
     let region = region(true, rt);
     let header = stm_ir::SEGMENTED_HEADER_WORDS as usize;
-    let maintenance = super::maintenance(
+    let controls = super::waiter_controls(rt, quote!(self.watch));
+    let rebase = super::rebase_method(
         rt,
         quote!(self.watch),
-        quote!(S:#seg::Maintain),
         quote!(#seg::Maintain::rebase(&mut self.owner)),
-        Some(quote!(self.owner)),
     );
+    let management = super::waiting_management(rt, quote!(self.watch), quote!(self.owner));
     quote! {
         const _: [(); #header] = [(); #seg::header::WORDS];
         #(#nodes)*
-        pub struct Segmented<O,D,H=#rt::NoWait> { owner:O, layout:#marker<fn()->D>, watch:H }
+        // Fix the hook in the original type name so UFCS resolves ordinary
+        // management and growth rights before normalizing their loan types.
+        #[doc(hidden)]
+        pub struct SegNodes<O,D,H> { owner:O, layout:#marker<fn()->D>, watch:H }
+        pub type Segmented<O,D>=SegNodes<O,D,#rt::NoWait>;
         impl<O,D> Segmented<O,D> {
             pub fn with_waiters<const Q:#p::usize,P:#rt::spi::WaitPort<{Q}>>(
                 self,port:P
-            ) -> Segmented<O,D,#rt::WaitRegistry<P,{Q}>> {
-                Segmented{owner:self.owner,layout:self.layout,watch:#rt::WaitRegistry::new(port)}
+            ) -> SegNodes<O,D,#rt::WaitRegistry<P,{Q}>> {
+                SegNodes{owner:self.owner,layout:self.layout,watch:#rt::WaitRegistry::new(port)}
             }
         }
         impl<S,D,const __Q:#p::usize,__Port:#rt::spi::WaitPort<{__Q}>>
-            Segmented<S,D,#rt::WaitRegistry<__Port,{__Q}>> {
-            #maintenance
+            SegNodes<S,D,#rt::WaitRegistry<__Port,{__Q}>> {
+            #controls
+            #management
+        }
+        impl<S:#seg::Maintain,D,H:#rt::Notify> SegNodes<S,D,H> {
+            #rebase
+        }
+        impl<O:#seg::Managed,D> Segmented<O,D>{
+            pub fn management(&self)->O::Management<'_>{self.owner.management()}
+        }
+        impl<O:#seg::Maintain,D> Segmented<O,D>{
+            pub fn resume_growth(&mut self)->#rt::retry::ResumeResult<O::Right<'_>>{
+                self.owner.resume_growth()
+            }
         }
         pub struct SegHandle<'s,O,T>{owner:&'s O,slot:#p::usize,record:#marker<T>}
         pub struct SegVar<T>(#marker<T>);
         pub struct SegArray<const L:#p::usize,T>(#marker<T>);
         #region
-        impl<O:#seg::Managed,D> Segmented<O,D>{
-            pub fn management(&self)->O::Management<'_>{self.owner.management()}
-        }
-        impl<O:#seg::Maintain,D> Segmented<O,D>{
-            pub fn rebase(&mut self)->#result<(),#rt::RebaseError>{self.owner.rebase()}
-            pub fn resume_growth(&mut self)->#result<#rt::__core::option::Option<O::Right<'_>>,#rt::RebaseError>{
-                self.owner.resume_growth()
-            }
-        }
     }
 }
 
@@ -524,7 +532,7 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
                 #[derive(#rt::__core::clone::Clone, #rt::__core::fmt::Debug,
                     #traits)]
                 pub struct #result_name { #fields }
-                impl<O:#seg::Recover<#n>,H> Segmented<O,self::#name,H>{
+                impl<O:#seg::Recover<#n>,H> SegNodes<O,self::#name,H>{
                     pub fn into_values(self)->#result<self::#result_name,O::Error>{
                         let raw=self.owner.into_prefix()?;
                         #result::Ok(self::#result_name { #recover })
@@ -549,7 +557,7 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
                 #[must_use]
                 pub fn byte_budget(mut self,n:#p::u64)->Self{self.__byte_budget=n;self}
             }
-            pub type #store<O,H=#rt::NoWait>=Segmented<O,self::#name,H>;
+            pub type #store<O>=Segmented<O,self::#name>;
             impl<F> #seal::Sealed for #seg::Hosted<self::#name,F>{}
             impl<B:#rt::spi::SegmentedBackend,F:#factory> #seg::Plan<B,F> for self::#name {
                 type Owner=F::Owner;
@@ -564,10 +572,10 @@ fn named_layout(layout: &Layout, v: &Values, seal: &Ident, rt: &TokenStream) -> 
                     if #rt::PoolOwner::header_base(&owner) != #base {
                         return #result::Err(F::INVALID_SHAPE);
                     }
-                    #result::Ok(Segmented{owner,layout:#marker,watch:#rt::NoWait})
+                    #result::Ok(SegNodes{owner,layout:#marker,watch:#rt::NoWait})
                 }
             }
-            impl<O:#rt::PoolOwner<Pool=#shape>,H> Segmented<O,self::#name,H>{#methods}
+            impl<O:#rt::PoolOwner<Pool=#shape>,H> SegNodes<O,self::#name,H>{#methods}
         }
     } else {
         let empty = fields.is_empty().then(|| {

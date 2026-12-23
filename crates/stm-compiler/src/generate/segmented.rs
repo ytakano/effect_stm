@@ -104,7 +104,7 @@ pub(super) fn transaction(
 
         #bind_lint
         pub fn bind_wait<'s,O:#owner,const Q:primitive::usize,T:#runtime::spi::WaitPort<{Q}>>(
-            db:&'s super::Segmented<O,impl #runtime::__core::marker::Sized,#runtime::WaitRegistry<T,{Q}>>, #params
+            db:&'s super::SegNodes<O,impl #runtime::__core::marker::Sized,#runtime::WaitRegistry<T,{Q}>>, #params
         ) -> Result<Call<'s,O,O::Pool,&'s #runtime::WaitRegistry<T,{Q}>>,Error> where O::Pool:selected::Shape {
             let watch=&db.watch;
             let db=&db.owner;

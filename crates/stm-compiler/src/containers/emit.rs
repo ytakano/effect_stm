@@ -127,13 +127,13 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
         .zip(checked.arithmetic)
         .map(|(tx, arithmetic)| transaction(tx, &m.store, &rt, arithmetic))
         .collect::<TokenStream>();
-    let maintenance = crate::generate::maintenance(
+    let controls = crate::generate::waiter_controls(&rt, quote!(self.1));
+    let rebase = crate::generate::rebase_method(
         &rt,
         quote!(self.1),
-        quote!(S:__c::Maintain),
         quote!(__c::Maintain::rebase(&mut self.0)),
-        Some(quote!(self.0)),
     );
+    let management = crate::generate::waiting_management(&rt, quote!(self.1), quote!(self.0));
     // Keep bind's single type parameter, including explicit storage types.
     // Only a generated constructor pairs the storage with its notification policy.
     let database = quote! {
@@ -152,17 +152,33 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
             type Storage=S;
             type Hook=#rt::WaitRegistry<P,{Q}>;
         }
-        pub struct __Db<S:__View>(S::Storage,S::Hook);
+        #[doc(hidden)]
+        pub struct __Store<S:__View,H>(S::Storage,H);
+        pub type __Db<S>=__Store<S,#rt::NoWait>;
+        #[doc(hidden)]
+        pub type __Database<S>=__Store<S,<S as __View>::Hook>;
         impl<S:__c::Storage> __Db<S> {
             pub fn with_waiters<const Q:__p::usize,P:#rt::spi::WaitPort<{Q}>>(
                 self,port:P
-            ) -> __Db<__Waiting<S,P,{Q}>> {
-                __Db(self.0,#rt::WaitRegistry::new(port))
+            ) -> __Database<__Waiting<S,P,{Q}>> {
+                __Store(self.0,#rt::WaitRegistry::new(port))
             }
         }
         impl<S:__c::Storage,const __Q:__p::usize,__Port:#rt::spi::WaitPort<{__Q}>>
-            __Db<__Waiting<S,__Port,{__Q}>> {
-            #maintenance
+            __Database<__Waiting<S,__Port,{__Q}>> {
+            #controls
+            #management
+        }
+        impl<S:__View> __Database<S> where S::Storage:__c::Maintain,S::Hook:#rt::Notify {
+            #rebase
+        }
+        impl<S:__c::Managed> __Db<S> {
+            pub fn management(&self)->S::Management<'_>{self.0.management()}
+        }
+        impl<S:__c::Resume> __Db<S>{
+            pub fn resume_growth(&mut self)->#rt::retry::ResumeResult<S::Right<'_>>{
+                self.0.resume_growth()
+            }
         }
     };
     if m.shared.is_some() {
@@ -204,25 +220,14 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
                     _host:F,published:__p::usize,budget:__p::u64,
                 )->__c::Result<__Db<F::Store>>
                 where F:__c::Factory<B,{#p+#header},S,L,#d> {
-                    __r::Ok(__Db(<F::Store as __c::Managed>::empty(__LAYOUT,published,budget,0)?,#rt::NoWait))
+                    __r::Ok(__Store(<F::Store as __c::Managed>::empty(__LAYOUT,published,budget,0)?,#rt::NoWait))
                 }
                 pub fn segmented_with_symbols<const S:__p::usize,const L:__p::u32,F,const N:__p::usize>(
                     _host:F,published:__p::usize,budget:__p::u64,table:&__c::Symbols<'_,N>,
                 )->__c::Result<__Db<F::Store>>
                 where F:__c::Factory<B,{#p+#header},S,L,#d> {
-                    __r::Ok(__Db(<F::Store as __c::Managed>::empty(__LAYOUT,published,budget,table.key())?,#rt::NoWait))
+                    __r::Ok(__Store(<F::Store as __c::Managed>::empty(__LAYOUT,published,budget,table.key())?,#rt::NoWait))
                 }
-            }
-            impl<S:__c::Maintain> __Db<S>{
-                pub fn rebase(&mut self)->__r<(),#rt::RebaseError>{self.0.rebase()}
-            }
-            impl<S:__c::Resume> __Db<S>{
-                pub fn resume_growth(&mut self)->__r<#rt::__core::option::Option<S::Right<'_>>,#rt::RebaseError>{
-                    self.0.resume_growth()
-                }
-            }
-            impl<S:__c::Managed> __Db<S> {
-                pub fn management(&self)->S::Management<'_>{self.0.management()}
             }
             #txs
         }
@@ -660,9 +665,9 @@ fn transaction(
             pub const WRITE_BOUND:__p::u32=#writes;
             pub const TEMP_WORDS:__p::u32=#temp;
             pub const PROGRAM_HASH:__p::u64=#hash;
-            pub struct Call<'a,S:super::__View>{db:&'a super::__Db<S>,#(#args:#types),*}
+            pub struct Call<'a,S:super::__View>{db:&'a super::__Database<S>,#(#args:#types),*}
             #[allow(clippy::too_many_arguments,reason="bind preserves the positional DSL signature")]
-            pub fn bind<'a,S:super::__View>(db:&'a super::__Db<S>,#(#args:#types),*)-> __c::Result<Call<'a,S>> {
+            pub fn bind<'a,S:super::__View>(db:&'a super::__Database<S>,#(#args:#types),*)-> __c::Result<Call<'a,S>> {
                 if db.0.layout()!=super::__LAYOUT #(|| !__c::Codec::valid(&#args,db.0.symbols()))* {
                     return __r::Err(__c::Failure::Invalid);
                 }

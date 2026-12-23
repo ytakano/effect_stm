@@ -586,3 +586,54 @@ fn explicit_fixed_and_legacy_stores_resume_with_fresh_bindings() {
         );
     }
 }
+
+// Assign the method items before the compiler knows the concrete owner.
+// The return type must still use the ordinary owner's own GAT at each loan.
+#[test]
+fn maintenance_methods_coerce_to_the_original_function_pointers() {
+    type Resumption<R> = Result<Option<R>, RebaseError>;
+    type Reset<S> = fn(&mut S) -> Result<(), RebaseError>;
+    type Explicit<O> = linked::Segmented<O, linked::Pair>;
+    type Container<O> = jobs::__Db<O>;
+
+    fn explicit<O: stm::segmented::Managed + stm::segmented::Maintain>(db: &mut Explicit<O>) {
+        let view: fn(&Explicit<O>) -> O::Management<'_> = linked::Segmented::management;
+        let reset: Reset<Explicit<O>> = linked::Segmented::rebase;
+        let resume: fn(&mut Explicit<O>) -> Resumption<O::Right<'_>> =
+            linked::Segmented::resume_growth;
+        let _ = view(db);
+        reset(db).unwrap();
+        assert!(resume(db).unwrap().is_none());
+    }
+
+    fn container<O: stm::containers::Shared<{ jobs::FIXED_CELLS }> + stm::containers::Resume>(
+        db: &mut Container<O>,
+    ) {
+        let view: fn(&Container<O>) -> O::Management<'_> = jobs::__Db::management;
+        let reset: Reset<Container<O>> = jobs::__Db::rebase;
+        let resume: fn(&mut Container<O>) -> Resumption<O::Right<'_>> = jobs::__Db::resume_growth;
+        let _ = view(db);
+        reset(db).unwrap();
+        assert!(resume(db).unwrap().is_none());
+    }
+
+    fn reset<S>(db: &mut S, reset: Reset<S>) {
+        reset(db).unwrap();
+    }
+    reset(
+        &mut direct::Stm::<Tl2>::with_layout(direct::Layout::fixed([0u32])).unwrap(),
+        direct::Stm::rebase,
+    );
+    reset(&mut fixed::Stm::<Tl2>::new().unwrap(), fixed::Stm::rebase);
+    reset(&mut legacy::Stm::<Tl2>::new(), legacy::Stm::rebase);
+    explicit(
+        &mut linked::Stm::<Tl2>::with_layout(segmented(linked::Pair::new().initial_segments(1)))
+            .unwrap(),
+    );
+    container(
+        &mut jobs::Stm::<Tl2>::hosted(Host)
+            .budget(1 << 22)
+            .new()
+            .unwrap(),
+    );
+}
