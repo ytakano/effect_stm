@@ -10,7 +10,7 @@ mod index;
 #[path = "hierarchy/simulation.rs"]
 mod simulation;
 
-use dispatch::{Config, Hub, Record, Request, position, ticket};
+use dispatch::{Config, Hub, Record, Request, Variant, position, ticket};
 use index::{Probes, Search};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use stm_backends::SsStmDouble;
@@ -45,6 +45,11 @@ enum Method {
     Work,
     Loss,
     Breadth,
+    Deep,
+    Uniform,
+    Recent,
+    Queued,
+    Execution(Variant),
     Surge160,
     Surge192,
     Exit,
@@ -64,8 +69,16 @@ impl Method {
         }
     }
 
+    fn loss_variant(self) -> bool {
+        matches!(
+            self,
+            Self::Deep | Self::Uniform | Self::Recent | Self::Queued | Self::Execution(_)
+        )
+    }
+
     fn confirms(self) -> bool {
         self.fast_threshold().is_some()
+            || self.loss_variant()
             || matches!(
                 self,
                 Self::Confirm
@@ -88,6 +101,21 @@ impl Method {
             )
     }
 }
+
+const PIPELINE: &[(Method, &str)] = &[
+    (Method::Execution(Variant::Baseline), "uniform"),
+    (Method::Execution(Variant::Pipeline), "pipeline"),
+];
+const REPLIES: &[(Method, &str)] = &[
+    (Method::Execution(Variant::Baseline), "uniform"),
+    (Method::Execution(Variant::Compact), "compact"),
+    (Method::Execution(Variant::Distributed), "distributed"),
+];
+const COMPOSITION: &[(Method, &str)] = &[
+    (Method::Execution(Variant::Baseline), "uniform"),
+    (Method::Execution(Variant::Distributed), "distributed"),
+    (Method::Execution(Variant::Composed), "composed"),
+];
 
 const PILOT: &[(Method, &str)] = &[
     (Method::First, "first"),
@@ -499,8 +527,18 @@ fn stage<const TRACK: bool, B: Backend>(
                             sum,
                         };
                         cfg.search.cursor = selector.cursor;
-                        let (record, report) =
-                            hub.execute::<TRACK, B, N>(&db, cx, request, cfg, &mut probes);
+                        let (record, report) = if let Method::Execution(variant) = method {
+                            hub.execute_variant::<TRACK, B, N>(
+                                &db,
+                                cx,
+                                request,
+                                cfg,
+                                &mut probes,
+                                variant,
+                            )
+                        } else {
+                            hub.execute::<TRACK, B, N>(&db, cx, request, cfg, &mut probes)
+                        };
                         log.records[i] = record;
                         worker.reports[i] = report;
                         selector.cursor = (selector.cursor + 1) % s.workers;
@@ -545,7 +583,18 @@ fn stage<const TRACK: bool, B: Backend>(
                     local += length * usize::from(before == Route::Nearby);
                     patient += length * usize::from(before == Route::Patient);
                     if short && method.confirms() {
-                        if matches!(method, Method::Loss | Method::Breadth) {
+                        if method.loss_variant() {
+                            selector.enter_loss_variant(
+                                match method {
+                                    Method::Execution(_) => Method::Uniform,
+                                    m => m,
+                                },
+                                conflicts,
+                                &worker.reports[range],
+                                || hub.queued(target),
+                                &mut decisions,
+                            );
+                        } else if matches!(method, Method::Loss | Method::Breadth) {
                             selector.enter_pressure(
                                 method,
                                 conflicts,
@@ -616,6 +665,12 @@ fn stage<const TRACK: bool, B: Backend>(
         result.probes.words += log.probes.words;
         result.probes.rmws += log.probes.rmws;
         result.probes.levels += log.probes.levels;
+        result.probes.pipeline_passes += log.probes.pipeline_passes;
+        result.probes.pipeline_busy += log.probes.pipeline_busy;
+        result.probes.gather_ns += log.probes.gather_ns;
+        result.probes.update_ns += log.probes.update_ns;
+        result.probes.claim_ns += log.probes.claim_ns;
+        result.probes.withdraw_ns += log.probes.withdraw_ns;
         result
             .failures
             .push(worker.reports.iter().filter(|r| r.result.is_err()).count());
@@ -694,6 +749,15 @@ fn run_suite<const TRACK: bool>(
     budget: Option<u32>,
 ) {
     let extended = followup_offset.is_some();
+    let execution = matches!(methods[0].0, Method::Execution(_));
+    let pipeline = methods == PIPELINE;
+    let timing = if pipeline {
+        ",gather_ns,update_ns,claim_ns,withdraw_ns,pipeline_passes,pipeline_busy"
+    } else if execution {
+        ",gather_ns,update_ns,claim_ns,withdraw_ns"
+    } else {
+        ""
+    };
     let attempts = budget.unwrap_or(ATTEMPTS);
     let history = if budget.is_some() {
         ",attempt_limit,input_round,adjusted,changed"
@@ -706,7 +770,7 @@ fn run_suite<const TRACK: bool>(
         ""
     };
     println!(
-        "mode,workers,load,phase,round,method,requests,elapsed_ns,successes,exhausted,attempts,cold_attempts,physical_attempts,commits,direct,batches,batch_ok,joined,joined_ok,withdrawn,words,rmws,levels,p95_ns,p99_ns,worker_exhausted,switches,local,patient,election_cas,delays{extra}{history}"
+        "mode,workers,load,phase,round,method,requests,elapsed_ns,successes,exhausted,attempts,cold_attempts,physical_attempts,commits,direct,batches,batch_ok,joined,joined_ok,withdrawn,words,rmws,levels,p95_ns,p99_ns,worker_exhausted,switches,local,patient,election_cas,delays{extra}{history}{timing}"
     );
     for p in WORKERS {
         for &load in loads {
@@ -755,8 +819,26 @@ fn run_suite<const TRACK: bool>(
                         } else {
                             String::new()
                         };
+                        let mut timing = if execution {
+                            let t = r.probes;
+                            format!(
+                                ",{},{},{},{}",
+                                t.gather_ns, t.update_ns, t.claim_ns, t.withdraw_ns
+                            )
+                        } else {
+                            String::new()
+                        };
+                        if pipeline {
+                            use std::fmt::Write;
+                            write!(
+                                timing,
+                                ",{},{}",
+                                r.probes.pipeline_passes, r.probes.pipeline_busy
+                            )
+                            .unwrap();
+                        }
                         println!(
-                            "{mode},{p},{load},{phase},{round},{name},{requests},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{failures},{},{},{},{},{}{extra}{history}",
+                            "{mode},{p},{load},{phase},{round},{name},{requests},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{failures},{},{},{},{},{}{extra}{history}{timing}",
                             r.ns,
                             t.successes,
                             t.exhausted,
@@ -790,26 +872,35 @@ fn run_suite<const TRACK: bool>(
 
 pub(super) fn run(args: &[String]) {
     match args {
-        [mode, limit]
-            if matches!(
-                mode.as_str(),
-                "budget" | "budget-diagnostic" | "pressure" | "pressure-diagnostic"
-            ) =>
-        {
+        [mode, limit] => {
+            let series = mode.strip_suffix("-diagnostic").unwrap_or(mode);
+            let (methods, offset, cycles, diagnostics) = match series {
+                "budget" => (budget::METHODS, 20, 1, 3),
+                "pressure" => (budget::PRESSURE, 27, 1, 3),
+                "loss-a" => (budget::LOSS_A, 32, 2, budget::LOSS_A.len()),
+                "loss-b" => (budget::LOSS_B, 32, 2, budget::LOSS_B.len()),
+                "pipeline" => (PIPELINE, 46, 3, 4),
+                "replies" => (REPLIES, 40, 2, REPLIES.len()),
+                "composition" => (COMPOSITION, 40, 2, COMPOSITION.len()),
+                "loss-c" => (budget::LOSS_C, 32, 2, budget::LOSS_C.len()),
+                _ => panic!("unknown hierarchy series: {mode}"),
+            };
             let attempts = limit.parse::<u32>().unwrap();
             assert!(matches!(attempts, 4 | 8 | 16));
-            let (methods, offset) = if mode.starts_with("pressure") {
-                (budget::PRESSURE, 27)
-            } else {
-                (budget::METHODS, 20)
-            };
             if mode.ends_with("-diagnostic") {
-                run_suite::<true>(methods, LOADS, 3, 24, Some(offset), Some(attempts));
+                run_suite::<true>(
+                    methods,
+                    LOADS,
+                    diagnostics,
+                    24,
+                    Some(offset),
+                    Some(attempts),
+                );
             } else {
                 run_suite::<false>(
                     methods,
                     LOADS,
-                    methods.len(),
+                    cycles * methods.len(),
                     48,
                     Some(offset),
                     Some(attempts),
@@ -855,7 +946,7 @@ pub(super) fn run(args: &[String]) {
             );
         }
         _ => panic!(
-            "usage: ss_stm_paths --hierarchy pilot|tuning|speed|diagnostic|simulate|sizes|confirm|confirm-diagnostic|refine|refine-diagnostic|threshold|threshold-diagnostic|tree|budget A|budget-diagnostic A|pressure A|pressure-diagnostic A"
+            "usage: ss_stm_paths --hierarchy pilot|tuning|speed|diagnostic|simulate|sizes|confirm|confirm-diagnostic|refine|refine-diagnostic|threshold|threshold-diagnostic|tree|(budget|pressure|loss-a|loss-b|loss-c|replies|composition|pipeline)[-diagnostic] A"
         ),
     }
 }

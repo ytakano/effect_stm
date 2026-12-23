@@ -133,6 +133,124 @@ stm::stm_module! {
             write(a0, v8);
             before
         }
+
+        pub struct Mask { before: u32, bits: u32 }
+
+        // Bit i records the extra unit added by request i in commit order.
+        pub transaction combine_mask(
+            a0: Var<u32>, count: u32,
+            s0: u32, s1: u32, s2: u32, s3: u32,
+            s4: u32, s5: u32, s6: u32, s7: u32
+        ) -> Mask {
+            let before = read(a0);
+            if count < 2 { abort(2); }
+            if count > 8 { abort(2); }
+            let t0 = ((s0 + before) % 65521) & 1;
+            let v1 = before + (1 + t0);
+            let t1 = ((s1 + v1) % 65521) & 1;
+            let v2 = v1 + (1 + t1);
+            let bits2 = t0 | (t1 << 1);
+            if count == 2 { write(a0, v2); return Mask { before, bits: bits2 }; }
+            let t2 = ((s2 + v2) % 65521) & 1;
+            let v3 = v2 + (1 + t2);
+            let bits3 = bits2 | (t2 << 2);
+            if count == 3 { write(a0, v3); return Mask { before, bits: bits3 }; }
+            let t3 = ((s3 + v3) % 65521) & 1;
+            let v4 = v3 + (1 + t3);
+            let bits4 = bits3 | (t3 << 3);
+            if count == 4 { write(a0, v4); return Mask { before, bits: bits4 }; }
+            let t4 = ((s4 + v4) % 65521) & 1;
+            let v5 = v4 + (1 + t4);
+            let bits5 = bits4 | (t4 << 4);
+            if count == 5 { write(a0, v5); return Mask { before, bits: bits5 }; }
+            let t5 = ((s5 + v5) % 65521) & 1;
+            let v6 = v5 + (1 + t5);
+            let bits6 = bits5 | (t5 << 5);
+            if count == 6 { write(a0, v6); return Mask { before, bits: bits6 }; }
+            let t6 = ((s6 + v6) % 65521) & 1;
+            let v7 = v6 + (1 + t6);
+            let bits7 = bits6 | (t6 << 6);
+            if count == 7 { write(a0, v7); return Mask { before, bits: bits7 }; }
+            let t7 = ((s7 + v7) % 65521) & 1;
+            let v8 = v7 + (1 + t7);
+            let bits8 = bits7 | (t7 << 7);
+            write(a0, v8);
+            Mask { before, bits: bits8 }
+        }
+
+        // Compose adjacent updates. Both remainders use the pair's starting
+        // value. Adding the first bit flips the second parity except at
+        // r = 65520, where the increment wraps to zero. For 0 <= r <= 65520,
+        // (r + 16) >> 16 detects precisely that boundary.
+        // The low two bits encode both increments, the rest their sum.
+        fn pair_delta(start: u32, left: u32, right: u32) -> u32 {
+            let first_bit = ((left + start) % 65521) & 1;
+            let base = right + start + 1;
+            // Preserve the original sum's overflow check before publishing.
+            let checked = base + first_bit;
+            let r = base % 65521;
+            let second_bit = (r & 1) ^ (first_bit & (1 ^ ((r + 16) >> 16)));
+            first_bit | (second_bit << 1) | ((2 + first_bit + second_bit) << 2)
+        }
+
+        // Single-iteration loops give each composition reusable DSL registers.
+        pub transaction compose_mask(
+            a0: Var<u32>, count: u32,
+            s0: u32, s1: u32, s2: u32, s3: u32,
+            s4: u32, s5: u32, s6: u32, s7: u32
+        ) -> Mask {
+            let before = read(a0);
+            if count < 2 { abort(2); }
+            if count > 8 { abort(2); }
+
+            let mut p0 = 0;
+            for i in 0..1 {
+                p0 = pair_delta(before, s0, s1);
+            }
+            let v2 = before + (p0 >> 2);
+            let bits2 = p0 & 3;
+            if count == 2 { write(a0, v2); return Mask { before, bits: bits2 }; }
+
+            if count == 3 {
+                let t2 = ((s2 + v2) % 65521) & 1;
+                write(a0, v2 + (1 + t2));
+                return Mask { before, bits: bits2 | (t2 << 2) };
+            }
+            let mut p2 = 0;
+            for i in 0..1 {
+                p2 = pair_delta(v2, s2, s3);
+            }
+            let v4 = v2 + (p2 >> 2);
+            let bits4 = bits2 | ((p2 & 3) << 2);
+            if count == 4 { write(a0, v4); return Mask { before, bits: bits4 }; }
+
+            if count == 5 {
+                let t4 = ((s4 + v4) % 65521) & 1;
+                write(a0, v4 + (1 + t4));
+                return Mask { before, bits: bits4 | (t4 << 4) };
+            }
+            let mut p4 = 0;
+            for i in 0..1 {
+                p4 = pair_delta(v4, s4, s5);
+            }
+            let v6 = v4 + (p4 >> 2);
+            let bits6 = bits4 | ((p4 & 3) << 4);
+            if count == 6 { write(a0, v6); return Mask { before, bits: bits6 }; }
+
+            if count == 7 {
+                let t6 = ((s6 + v6) % 65521) & 1;
+                write(a0, v6 + (1 + t6));
+                return Mask { before, bits: bits6 | (t6 << 6) };
+            }
+            let mut p6 = 0;
+            for i in 0..1 {
+                p6 = pair_delta(v6, s6, s7);
+            }
+            let v8 = v6 + (p6 >> 2);
+            let bits8 = bits6 | ((p6 & 3) << 6);
+            write(a0, v8);
+            Mask { before, bits: bits8 }
+        }
     }
 }
 
@@ -618,6 +736,115 @@ mod tests {
             }
             SsStm::begin(store, &mut scratch.1)
         }
+    }
+
+    fn check_masks(start: u32, count: u32, sums: [u32; 8], expected: Result<u32, Error>) {
+        let policy = Policy::max_attempts(ATTEMPTS).unwrap();
+        let [a, b, c, d, e, f, g, h] = sums;
+        let reference = batch::Stm::<SsStm>::with_layout(batch::Layout::fixed([start])).unwrap();
+        let original = batch::combine_many::bind(
+            &reference,
+            reference.values().at(0).unwrap(),
+            count,
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            g,
+            h,
+        )
+        .unwrap()
+        .run(&mut batch::Context::<SsStm, 16, 16>::new(), policy);
+        assert_eq!(original.result, expected.map(|_| start));
+        let final_value = reference.into_values()[0];
+        for compose in [false, true] {
+            let db = batch::Stm::<SsStm>::with_layout(batch::Layout::fixed([start])).unwrap();
+            let hot = db.values().at(0).unwrap();
+            let mut cx = batch::Context::<SsStm, 16, 16>::new();
+            macro_rules! invoke {
+                ($tx:ident) => {
+                    batch::$tx::bind(&db, hot, count, a, b, c, d, e, f, g, h)
+                        .unwrap()
+                        .run(&mut cx, policy)
+                };
+            }
+            let report = if compose {
+                invoke!(compose_mask)
+            } else {
+                invoke!(combine_mask)
+            };
+            assert_eq!((report.attempts, report.conflicts), (1, 0));
+            assert_eq!(
+                report.result,
+                expected.map(|bits| batch::Mask {
+                    before: start,
+                    bits
+                })
+            );
+            if expected.is_err() {
+                // Check that the original hot value and the context are both reusable.
+                assert_eq!(final_value, start);
+                let next = batch::update::bind(&db, db.values().at(0).unwrap(), 0, LIMIT)
+                    .unwrap()
+                    .run(&mut cx, policy);
+                assert_eq!(next.result.unwrap().before, start);
+                assert_eq!(db.into_values(), [start + 1 + ((start % 65521) & 1)]);
+            } else {
+                assert_eq!(db.into_values(), [final_value]);
+            }
+        }
+    }
+
+    #[test]
+    fn masks_preserve_each_prefix_across_remainder_wraps() {
+        for count in 2..=8 {
+            for bits in 0..(1 << count) {
+                let start = 65520;
+                let mut value = start;
+                // Inactive inputs would overflow if a short batch evaluated them.
+                let mut sums = [u32::MAX; 8];
+                for (i, sum) in sums[..count as usize].iter_mut().enumerate() {
+                    let bit = (bits >> i) & 1;
+                    // A second remainder of zero following an extra unit exercises
+                    // the wrap from a base remainder of 65520 in the composition.
+                    *sum = (65521 + bit - value % 65521) % 65521;
+                    value += 1 + bit;
+                }
+                check_masks(start, count, sums, Ok(bits));
+            }
+            let sums = [5, 65520, 1, 2, 3, 4, 65521, 0];
+            let mut value = 23;
+            let mut bits = 0;
+            for (i, sum) in sums[..count as usize].iter().enumerate() {
+                let bit = ((sum + value) % 65521) & 1;
+                bits |= bit << i;
+                value += 1 + bit;
+            }
+            check_masks(23, count, sums, Ok(bits));
+        }
+    }
+
+    #[test]
+    fn mask_errors_preserve_hot_cell_and_context() {
+        for count in [0, 1, 9, u32::MAX] {
+            check_masks(17, count, [u32::MAX; 8], Err(Error::Aborted(2)));
+        }
+        for count in 2..=8 {
+            let mut sums = [0; 8];
+            sums[count as usize - 1] = u32::MAX;
+            check_masks(17, count, sums, Err(Error::Arithmetic));
+        }
+        // The second base fits exactly but its extra unit overflows.
+        check_masks(
+            0,
+            2,
+            [1, u32::MAX - 1, 0, 0, 0, 0, 0, 0],
+            Err(Error::Arithmetic),
+        );
+        check_masks(u32::MAX - 2, 2, [0; 8], Err(Error::Arithmetic));
+        check_masks(u32::MAX - 2, 2, [0, 1, 0, 0, 0, 0, 0, 0], Ok(0));
     }
 
     #[test]

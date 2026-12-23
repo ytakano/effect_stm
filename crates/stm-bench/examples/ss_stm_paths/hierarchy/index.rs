@@ -32,6 +32,12 @@ pub struct Search {
 /// Cumulative dispatch and gather costs. Counts exclude upper operations and withdrawals.
 #[derive(Clone, Copy, Default)]
 pub struct Probes {
+    pub pipeline_passes: usize,
+    pub pipeline_busy: usize,
+    pub gather_ns: u64,
+    pub update_ns: u64,
+    pub claim_ns: u64,
+    pub withdraw_ns: u64,
     pub election_cas: usize,
     pub group_cas: usize,
     pub delays: usize,
@@ -70,6 +76,18 @@ fn nominations(
 }
 
 impl Index {
+    // A policy hint only. Different words may reflect different instants.
+    pub(super) fn queued(&self, workers: usize) -> usize {
+        self.lower[..workers.div_ceil(BITS)]
+            .iter()
+            .enumerate()
+            .map(|(i, word)| {
+                let mask = u64::MAX >> ((i + 1) * BITS).saturating_sub(workers);
+                (word.0.load(SeqCst) & mask).count_ones() as usize
+            })
+            .sum()
+    }
+
     pub fn publish(&self, id: usize, hint: bool) {
         let word = id / BITS;
         let old = self.lower[word].0.fetch_or(1 << (id % BITS), SeqCst);
@@ -198,6 +216,22 @@ mod tests {
             take: 7,
             cursor: 0,
         }
+    }
+
+    #[test]
+    fn queued_masks_partial_words_and_never_claims_an_offer() {
+        let index = Index::default();
+        for id in [0, 62, 63, 64, 65, 511] {
+            index.publish(id, true);
+        }
+        for (workers, count) in [(63, 2), (64, 3), (65, 4), (66, 5), (511, 5), (512, 6)] {
+            assert_eq!(index.queued(workers), count);
+        }
+        for id in [0, 62, 63, 64, 65, 511] {
+            assert!(index.withdraw(id, true));
+        }
+        assert_eq!(index.queued(512), 0);
+        assert!(index.empty());
     }
 
     #[test]

@@ -52,6 +52,15 @@ pub enum Record {
     Batch([u32; 8], usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Variant {
+    Baseline,
+    Compact,
+    Distributed,
+    Composed,
+    Pipeline,
+}
+
 // A successful receipt has x <= LIMIT. Reserve the next tags for
 // Aborted(code) and the other errors, preserving the entire low word.
 const ABORT: u32 = LIMIT + 1;
@@ -89,6 +98,34 @@ fn pack(high: u32, low: u32) -> u64 {
     (u64::from(high) << 32) | u64::from(low)
 }
 
+// In a successful packed reply, bits 0..16 of the high word hold x or
+// an 8-bit increment mask followed by a 3-bit zero-based rank. The two
+// counters use five bits each. Legacy success and error tags never set PACKED.
+const PACKED: u32 = 1 << 31;
+const MASKED: u32 = 1 << 30;
+const _: () = assert!(ABORT as usize + ERRORS.len() < PACKED as usize);
+
+fn packed_counts(attempts: u32, conflicts: u32) -> u32 {
+    debug_assert!(attempts < 32 && conflicts < 32);
+    PACKED | (attempts << 16) | (conflicts << 21)
+}
+
+// The committed DSL already checked every prefix and each sum + before.
+fn restore(start: u32, bits: u32, rank: u32, sum: u32) -> batch::Receipt {
+    let before = start + rank + (bits & ((1 << rank) - 1)).count_ones();
+    batch::Receipt {
+        before,
+        x: (sum + before) % 65521,
+    }
+}
+
+fn accumulate(start: Option<Instant>, total: &mut u64) {
+    if let Some(start) = start {
+        let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        *total = total.saturating_add(ns);
+    }
+}
+
 #[derive(Default)]
 #[repr(align(128))]
 struct Slot {
@@ -119,6 +156,15 @@ impl Slot {
         self.result.store(result, SeqCst);
         self.counts
             .store(pack(report.conflicts, report.attempts), SeqCst);
+        self.notify(recipient, leader, width);
+    }
+
+    fn send_packed(&self, recipient: u32, leader: u32, width: usize, value: u64) {
+        self.result.store(value, SeqCst);
+        self.notify(recipient, leader, width);
+    }
+
+    fn notify(&self, recipient: u32, leader: u32, width: usize) {
         // The top three bits of the leader ticket hold the follower count.
         debug_assert!((2..=8).contains(&width));
         let group = leader | ((width as u32 - 1) << TICKET_BITS);
@@ -127,33 +173,49 @@ impl Slot {
         self.reply.store(pack(group, recipient), SeqCst);
     }
 
-    fn wait(&self, me: u32, failed: &AtomicBool) -> (Record, Outcome) {
+    fn decode(&self, sum: u32) -> Outcome {
+        let value = self.result.load(SeqCst);
+        let high = (value >> 32) as u32;
+        let before = value as u32;
+        if high & PACKED != 0 {
+            let receipt = if high & MASKED != 0 {
+                restore(before, high & 255, (high >> 8) & 7, sum)
+            } else {
+                batch::Receipt {
+                    before,
+                    x: high & 65535,
+                }
+            };
+            return Report {
+                result: Ok(receipt),
+                attempts: (high >> 16) & 31,
+                conflicts: (high >> 21) & 31,
+            };
+        }
+        let counts = self.counts.load(SeqCst);
+        let result = match high {
+            x @ 0..=LIMIT => Ok(batch::Receipt { before, x }),
+            ABORT => Err(Error::Aborted(before)),
+            tag => Err(ERRORS[(tag - ABORT - 1) as usize]),
+        };
+        Report {
+            result,
+            attempts: counts as u32,
+            conflicts: (counts >> 32) as u32,
+        }
+    }
+
+    fn wait(&self, me: u32, failed: &AtomicBool, sum: u32) -> (Record, Outcome) {
         loop {
             for _ in 0..64 {
                 let reply = self.reply.load(SeqCst);
                 if reply != 0 {
                     assert_eq!(reply as u32, me);
-                    let counts = self.counts.load(SeqCst);
-                    let value = self.result.load(SeqCst);
-                    let result = match (value >> 32) as u32 {
-                        x @ 0..=LIMIT => Ok(batch::Receipt {
-                            before: value as u32,
-                            x,
-                        }),
-                        ABORT => Err(Error::Aborted(value as u32)),
-                        tag => Err(ERRORS[(tag - ABORT - 1) as usize]),
-                    };
+                    let report = self.decode(sum);
                     let group = (reply >> 32) as u32;
                     let width = (group >> TICKET_BITS) as usize + 1;
                     self.reply.store(0, SeqCst);
-                    return (
-                        Record::Joined(group & TICKET_MASK, width),
-                        Report {
-                            result,
-                            attempts: counts as u32,
-                            conflicts: (counts >> 32) as u32,
-                        },
-                    );
+                    return (Record::Joined(group & TICKET_MASK, width), report);
                 }
                 spin_loop();
             }
@@ -164,8 +226,12 @@ impl Slot {
 }
 
 #[derive(Default)]
-#[repr(align(128))]
-struct Election(AtomicBool);
+#[repr(C, align(128))]
+struct Election {
+    gathering: AtomicBool,
+    // Only the root uses this flag. Both fit in the original election line.
+    updating: AtomicBool,
+}
 
 struct Leader<'a>(&'a AtomicBool);
 
@@ -175,7 +241,7 @@ impl Election {
         check_busy: bool,
         attempts: &mut usize,
     ) -> Option<Leader<'_>> {
-        if check_busy && self.0.load(SeqCst) {
+        if check_busy && self.gathering.load(SeqCst) {
             return None;
         }
         if TRACK {
@@ -185,10 +251,45 @@ impl Election {
     }
 
     fn try_lead(&self) -> Option<Leader<'_>> {
-        self.0
+        self.gathering
             .compare_exchange(false, true, SeqCst, SeqCst)
             .ok()
-            .map(|_| Leader(&self.0))
+            .map(|_| Leader(&self.gathering))
+    }
+
+    // Only the current gatherer can start a pipelined update. A stalled
+    // predecessor must not prevent us from running the already claimed batch.
+    // In that case keep the gathering guard and let the STM resolve conflicts.
+    fn handoff<'a, const TRACK: bool>(
+        &'a self,
+        gather: Leader<'a>,
+        probes: &mut Probes,
+    ) -> Leader<'a> {
+        let mut busy = self.updating.load(SeqCst);
+        if TRACK && busy {
+            probes.pipeline_busy += 1;
+        }
+        for _ in 0..64 {
+            if !busy {
+                break;
+            }
+            spin_loop();
+            busy = self.updating.load(SeqCst);
+        }
+        if busy
+            || self
+                .updating
+                .compare_exchange(false, true, SeqCst, SeqCst)
+                .is_err()
+        {
+            return gather;
+        }
+        let update = Leader(&self.updating);
+        drop(gather);
+        if TRACK {
+            probes.pipeline_passes += 1;
+        }
+        update
     }
 }
 
@@ -279,16 +380,21 @@ impl Hub {
     pub fn check_empty(&self) {
         assert!(!self.failed.load(SeqCst));
         for nodes in &self.groups {
-            assert!(nodes.iter().all(|node| !node.0.load(SeqCst)));
+            assert!(nodes.iter().all(|node| !node.gathering.load(SeqCst)));
         }
         for target in &self.targets {
-            assert!(!target.election.0.load(SeqCst));
+            assert!(!target.election.gathering.load(SeqCst));
+            assert!(!target.election.updating.load(SeqCst));
             assert!(target.index.empty());
         }
         for slot in &self.slots {
             assert_eq!(slot.offer.load(SeqCst), 0);
             assert_eq!(slot.reply.load(SeqCst), 0);
         }
+    }
+
+    pub(super) fn queued(&self, target: usize) -> usize {
+        self.targets[target].index.queued(self.slots.len())
     }
 
     pub(super) fn publish(&self, req: Request) {
@@ -306,10 +412,10 @@ impl Hub {
         !self.claimed(req, 0)
     }
 
-    pub(super) fn receive(&self, me: u32) -> (Record, Outcome) {
+    pub(super) fn receive(&self, me: u32, sum: u32) -> (Record, Outcome) {
         let slot = &self.slots[position(me).0];
         assert_ne!(slot.reply.load(SeqCst), 0);
-        slot.wait(me, &self.failed)
+        slot.wait(me, &self.failed, sum)
     }
 
     fn claimed(&self, req: Request, spins: usize) -> bool {
@@ -335,6 +441,32 @@ impl Hub {
         cfg: Config,
         probes: &mut Probes,
     ) -> (Record, Outcome) {
+        self.execute_inner::<TRACK, false, B, SIZE>(db, cx, req, cfg, probes, Variant::Baseline)
+    }
+
+    pub(super) fn execute_variant<const TRACK: bool, B: Backend, const SIZE: usize>(
+        &self,
+        db: &batch::Stm<B, SIZE>,
+        cx: &mut batch::Context<B, 16, 16>,
+        req: Request,
+        cfg: Config,
+        probes: &mut Probes,
+        variant: Variant,
+    ) -> (Record, Outcome) {
+        // Every attempt and conflict count must fit in five bits on success.
+        assert!(cfg.attempts < 32);
+        self.execute_inner::<TRACK, true, B, SIZE>(db, cx, req, cfg, probes, variant)
+    }
+
+    fn execute_inner<const TRACK: bool, const PROFILE: bool, B: Backend, const SIZE: usize>(
+        &self,
+        db: &batch::Stm<B, SIZE>,
+        cx: &mut batch::Context<B, 16, 16>,
+        req: Request,
+        cfg: Config,
+        probes: &mut Probes,
+        variant: Variant,
+    ) -> (Record, Outcome) {
         assert_eq!(cfg.search.hint, self.hint);
         assert!((2..=8).contains(&cfg.cap));
         let target = &self.targets[req.target];
@@ -347,19 +479,23 @@ impl Hub {
                 .run(cx, policy)
         };
         let Some(guard) = self.elect::<TRACK>(req, cfg.check_busy, probes) else {
+            let start = (TRACK && PROFILE).then(Instant::now);
             self.publish(req);
             if !self.claimed(req, cfg.offer_spins) {
+                accumulate(start, &mut probes.withdraw_ns);
                 return (Record::Withdrawn, update(cx));
             }
+            accumulate(start, &mut probes.claim_ns);
             // Only withdrawal permits a fallback. A stalled leader may
             // already have committed, so the reply wait is unbounded.
-            return self.slots[req.id].wait(me, &self.failed);
+            return self.slots[req.id].wait(me, &self.failed, req.sum);
         };
 
         for _ in 0..cfg.leader_spins {
             spin_loop();
         }
         let mut peers = [0; 7];
+        let gather = (TRACK && PROFILE).then(Instant::now);
         let n = target.index.gather::<TRACK>(
             req.id,
             self.slots.len(),
@@ -379,6 +515,12 @@ impl Hub {
             // ticket. Read the payload only after acquiring its current bit.
             (members[i + 1], sums[i + 1]) = self.slots[peer].take();
         }
+        accumulate(gather, &mut probes.gather_ns);
+        let guard = if variant == Variant::Pipeline {
+            target.election.handoff::<TRACK>(guard, probes)
+        } else {
+            guard
+        };
         if cfg.delay && req.id.is_multiple_of(4) {
             if TRACK {
                 probes.delays += 1;
@@ -388,14 +530,53 @@ impl Hub {
             }
         }
         let [a, b, c, d, e, f, g, h] = sums;
-        let report = batch::combine_many::bind(db, hot(), (n + 1) as u32, a, b, c, d, e, f, g, h)
-            .unwrap()
-            .run(cx, policy);
+        let width = n + 1;
+        let start = (TRACK && PROFILE).then(Instant::now);
+        let report = match variant {
+            Variant::Baseline | Variant::Compact | Variant::Pipeline => {
+                let r = batch::combine_many::bind(db, hot(), width as u32, a, b, c, d, e, f, g, h)
+                    .unwrap()
+                    .run(cx, policy);
+                Report {
+                    result: r.result.map(|before| batch::Mask { before, bits: 0 }),
+                    attempts: r.attempts,
+                    conflicts: r.conflicts,
+                }
+            }
+            Variant::Distributed => {
+                batch::combine_mask::bind(db, hot(), width as u32, a, b, c, d, e, f, g, h)
+                    .unwrap()
+                    .run(cx, policy)
+            }
+            Variant::Composed => {
+                batch::compose_mask::bind(db, hot(), width as u32, a, b, c, d, e, f, g, h)
+                    .unwrap()
+                    .run(cx, policy)
+            }
+        };
+        accumulate(start, &mut probes.update_ns);
         drop(guard);
+
+        if matches!(variant, Variant::Distributed | Variant::Composed)
+            && let Ok(mask) = report.result
+        {
+            let high = packed_counts(report.attempts, report.conflicts) | MASKED | mask.bits;
+            for (i, &peer) in peers[..n].iter().enumerate() {
+                let rank = i + 1;
+                let value = pack(high | ((rank as u32) << 8), mask.before);
+                self.slots[peer].send_packed(members[rank], me, width, value);
+            }
+            let own = Report {
+                result: Ok(restore(mask.before, mask.bits, 0, req.sum)),
+                attempts: report.attempts,
+                conflicts: report.conflicts,
+            };
+            return (Record::Batch(members, width), own);
+        }
 
         // Replay only the arithmetic checked by the committed DSL path.
         // Every failure returns the same reason and counts to all members.
-        let mut next = report.result.unwrap_or_default();
+        let mut next = report.result.map_or(0, |v| v.before);
         let mut receipt = |sum: u32| Report {
             attempts: report.attempts,
             conflicts: report.conflicts,
@@ -408,9 +589,20 @@ impl Hub {
         };
         let own = receipt(req.sum);
         for (i, &peer) in peers[..n].iter().enumerate() {
-            self.slots[peer].send(members[i + 1], me, n + 1, receipt(sums[i + 1]));
+            let reply = receipt(sums[i + 1]);
+            if variant == Variant::Compact
+                && let Ok(v) = reply.result
+            {
+                let value = pack(
+                    packed_counts(reply.attempts, reply.conflicts) | v.x,
+                    v.before,
+                );
+                self.slots[peer].send_packed(members[i + 1], me, width, value);
+            } else {
+                self.slots[peer].send(members[i + 1], me, width, reply);
+            }
         }
-        (Record::Batch(members, n + 1), own)
+        (Record::Batch(members, width), own)
     }
 }
 
@@ -447,9 +639,33 @@ mod tests {
     }
 
     #[test]
+    fn queued_counts_only_outstanding_offers_for_one_destination() {
+        let hub = Hub::new(65, 2, false);
+        for i in 0..3 {
+            let other = Request {
+                target: 1,
+                ..request(1, i, 0)
+            };
+            hub.publish(other);
+            for id in [0, 2, 63, 64] {
+                hub.publish(request(id, i, 0));
+            }
+            assert_eq!((hub.queued(0), hub.queued(1)), (4, 1));
+            assert!(hub.reclaim(request(64, i, 0)));
+            assert_eq!((hub.queued(0), hub.queued(1)), (3, 1));
+            for id in [0, 2, 63] {
+                assert!(hub.reclaim(request(id, i, 0)));
+            }
+            assert!(hub.reclaim(other));
+            hub.check_empty();
+        }
+    }
+
+    #[test]
     fn tree_omits_duplicate_root_and_covers_partial_groups() {
         assert!(Hub::new(512, 1, false).groups.is_empty());
         assert_eq!(size_of::<Election>(), 128);
+        assert_eq!(size_of::<Target>(), 1280);
         for (workers, nodes, depth) in [
             (1, 0, 0),
             (4, 0, 0),
@@ -470,13 +686,117 @@ mod tests {
             let guard = hub.elect::<true>(req, false, &mut probes).unwrap();
             assert_eq!((probes.group_cas, probes.election_cas), (depth, 1));
             // Even with the root held, every subgroup is available again.
-            assert!(hub.groups[0].iter().all(|g| !g.0.load(SeqCst)));
+            assert!(hub.groups[0].iter().all(|g| !g.gathering.load(SeqCst)));
             let other = request(0, 1, 0);
             assert!(hub.elect::<true>(other, false, &mut probes).is_none());
             assert_eq!((probes.group_cas, probes.election_cas), (2 * depth, 1));
             drop(guard);
             hub.check_empty();
         }
+    }
+
+    #[test]
+    fn pipeline_overlaps_collection_but_keeps_the_next_gatherer_on_timeout() {
+        let hub = Hub::new(4, 2, false);
+        let root = &hub.targets[0].election;
+        let mut probes = Probes::default();
+        let prior = root.handoff::<true>(root.try_lead().unwrap(), &mut probes);
+        assert!(root.updating.load(SeqCst));
+        assert!(!root.gathering.load(SeqCst));
+        assert_eq!((probes.pipeline_busy, probes.pipeline_passes), (0, 1));
+
+        // The prior update cannot finish while this thread holds its guard.
+        let fallback = root.handoff::<true>(root.try_lead().unwrap(), &mut probes);
+        assert!(root.try_lead().is_none());
+        assert_eq!((probes.pipeline_busy, probes.pipeline_passes), (1, 1));
+        let other = &hub.targets[1].election;
+        let independent = other.handoff::<true>(other.try_lead().unwrap(), &mut probes);
+        assert_eq!((probes.pipeline_busy, probes.pipeline_passes), (1, 2));
+        drop(independent);
+        drop(fallback);
+        assert!(!root.gathering.load(SeqCst));
+        assert!(root.updating.load(SeqCst));
+        drop(prior);
+        hub.check_empty();
+    }
+
+    #[test]
+    fn pipeline_delivers_claimed_results_even_with_a_stalled_updater() {
+        let hub = Hub::new(4, 1, false);
+        let root = &hub.targets[0].election;
+        let stalled = root.handoff::<false>(root.try_lead().unwrap(), &mut Probes::default());
+        let db =
+            batch::Stm::<crate::tests::Contended>::with_layout(batch::Layout::fixed([0])).unwrap();
+        let mut cx = batch::Context::new();
+        let mut probes = Probes::default();
+        let mut next = 0;
+        for i in 0..2 {
+            hub.publish(request(3, i, 1));
+            let (record, leader) = hub.execute_variant::<true, _, _>(
+                &db,
+                &mut cx,
+                request(2, i, 0),
+                config(false),
+                &mut probes,
+                Variant::Pipeline,
+            );
+            assert!(matches!(record, Record::Batch(_, 2)));
+            let (role, peer) = hub.receive(ticket(3, i), 1);
+            assert_eq!(role, Record::Joined(ticket(2, i), 2));
+            for report in [leader, peer] {
+                assert_eq!(report.attempts, 8);
+                if i == 0 {
+                    assert_eq!(report.conflicts, 8);
+                    assert_eq!(
+                        report.result,
+                        Err(Error::RetryLimit {
+                            last: ConflictReason::Begin
+                        })
+                    );
+                } else {
+                    assert_eq!(report.conflicts, 7);
+                    assert_eq!(
+                        report.result,
+                        Ok(batch::Receipt {
+                            before: next,
+                            x: next * 2
+                        })
+                    );
+                    next += 1;
+                }
+            }
+            assert!(root.updating.load(SeqCst));
+            assert!(!root.gathering.load(SeqCst));
+        }
+        assert_eq!((probes.pipeline_busy, probes.pipeline_passes), (2, 0));
+        drop(stalled);
+        hub.check_empty();
+
+        // The next batch can hand off again. A solo execution never hands off.
+        hub.publish(request(3, 2, 1));
+        for i in 2..=3 {
+            let (record, report) = hub.execute_variant::<true, _, _>(
+                &db,
+                &mut cx,
+                request(2, i, 0),
+                config(false),
+                &mut probes,
+                Variant::Pipeline,
+            );
+            assert_eq!(report.result.unwrap().before, next);
+            next += 1;
+            if i == 2 {
+                assert!(matches!(record, Record::Batch(_, 2)));
+                let (_, peer) = hub.receive(ticket(3, i), 1);
+                assert_eq!(peer.result.unwrap().before, next);
+                next += 1;
+            } else {
+                assert_eq!(record, Record::Solo);
+            }
+            hub.check_empty();
+            assert_eq!((probes.pipeline_busy, probes.pipeline_passes), (2, 1));
+        }
+        assert_eq!(db.into_values(), [5]);
     }
 
     #[test]
@@ -490,7 +810,7 @@ mod tests {
             assert!(hub.elect::<true>(req, true, &mut probes).is_none());
             assert_eq!((probes.group_cas, probes.election_cas), (depth, 0));
             for (i, node) in hub.groups[0].iter().enumerate() {
-                assert_eq!(node.0.load(SeqCst), i == index);
+                assert_eq!(node.gathering.load(SeqCst), i == index);
             }
             let other = Request { target: 1, ..req };
             let guard = hub.elect::<false>(other, true, &mut probes).unwrap();
@@ -505,6 +825,80 @@ mod tests {
         [false, true]
             .into_iter()
             .flat_map(|hint| [Hub::new(512, 1, hint), Hub::with_tree(512, 1, hint)])
+    }
+
+    const VARIANTS: [Variant; 5] = [
+        Variant::Baseline,
+        Variant::Compact,
+        Variant::Distributed,
+        Variant::Composed,
+        Variant::Pipeline,
+    ];
+
+    #[test]
+    fn variants_preserve_every_receipt_and_reuse_slots_after_failure() {
+        for variant in VARIANTS {
+            let hub = Hub::new(8, 1, false);
+            let db =
+                batch::Stm::<crate::tests::Contended>::with_layout(batch::Layout::fixed([65519]))
+                    .unwrap();
+            let mut cx = batch::Context::new();
+            let cfg = Config {
+                attempts: 16,
+                ..config(false)
+            };
+            let mut probes = Probes::default();
+            let mut next = 65519;
+            for (i, width) in [2, 8, 3, 4, 5, 6, 7, 8].into_iter().enumerate() {
+                let mut sums = [0, LIMIT, 5, 7, 65521, 10, 2, 1];
+                if i == 1 {
+                    sums[7] = u32::MAX;
+                }
+                for (id, &sum) in sums[..width].iter().enumerate().skip(1) {
+                    hub.publish(request(id, i, sum));
+                }
+                let (record, own) = hub.execute_variant::<false, _, _>(
+                    &db,
+                    &mut cx,
+                    request(0, i, sums[0]),
+                    cfg,
+                    &mut probes,
+                    variant,
+                );
+                let Record::Batch(members, count) = record else {
+                    panic!("expected a batch")
+                };
+                assert_eq!(count, width);
+                let replies = (1..width).map(|id| {
+                    let slot = &hub.slots[id];
+                    assert_ne!(slot.reply.load(SeqCst), 0);
+                    let packed = (slot.result.load(SeqCst) >> 32) as u32 & PACKED != 0;
+                    assert_eq!(
+                        packed,
+                        !matches!(variant, Variant::Baseline | Variant::Pipeline) && i != 1
+                    );
+                    let (role, report) = hub.receive(ticket(id, i), sums[id]);
+                    assert_eq!(role, Record::Joined(ticket(0, i), width));
+                    report
+                });
+                for (id, report) in std::iter::once(own).chain(replies).enumerate() {
+                    assert_eq!(members[id], ticket(id, i));
+                    let counts = if i == 0 { (16, 15) } else { (1, 0) };
+                    assert_eq!((report.attempts, report.conflicts), counts);
+                    if i == 1 {
+                        assert_eq!(report.result, Err(Error::Arithmetic));
+                    } else {
+                        let x = (sums[id] + next) % 65521;
+                        assert_eq!(report.result, Ok(batch::Receipt { before: next, x }));
+                        next += 1 + (x & 1);
+                    }
+                }
+                hub.check_empty();
+            }
+            assert_eq!((probes.gather_ns, probes.update_ns), (0, 0));
+            assert_eq!((probes.pipeline_busy, probes.pipeline_passes), (0, 0));
+            assert_eq!(db.into_values(), [next]);
+        }
     }
 
     #[test]
@@ -526,7 +920,7 @@ mod tests {
                 cfg,
                 &mut Probes::default(),
             );
-            let (role, peer) = hub.receive(ticket(1, 0));
+            let (role, peer) = hub.receive(ticket(1, 0), 1);
             assert_eq!(role, Record::Joined(ticket(0, 0), 2));
             for report in [leader, peer] {
                 assert_eq!(report.attempts, attempts);
@@ -624,12 +1018,8 @@ mod tests {
             for i in [999_998, 999_999] {
                 let fail = i == 999_998;
                 let members = ids.map(|id| ticket(id, i));
-                for (step, &id) in ids.iter().enumerate().skip(1) {
-                    let sum = if fail && step == 7 {
-                        u32::MAX
-                    } else {
-                        step as u32
-                    };
+                let sums = [0, 1, 2, 3, 4, 5, 6, if fail { u32::MAX } else { 7 }];
+                for (&id, sum) in ids.iter().zip(sums).skip(1) {
                     hub.publish(request(id, i, sum));
                 }
                 let (record, own) = hub.execute::<true, _, _>(
@@ -640,9 +1030,9 @@ mod tests {
                     &mut Probes::default(),
                 );
                 assert_eq!(record, Record::Batch(members, 8));
-                let replies = members[1..].iter().map(|&me| {
+                let replies = members.iter().zip(sums).skip(1).map(|(&me, sum)| {
                     assert_eq!(position(me).1, i);
-                    let (role, report) = hub.receive(me);
+                    let (role, report) = hub.receive(me, sum);
                     assert_eq!(role, Record::Joined(members[0], 8));
                     report
                 });
@@ -690,7 +1080,7 @@ mod tests {
             for width in [2, 8] {
                 slot.send(me, leader, width, report());
                 assert_eq!(
-                    slot.wait(me, &failed),
+                    slot.wait(me, &failed, 0),
                     (Record::Joined(leader, width), report())
                 );
                 assert_eq!(slot.reply.load(SeqCst), 0);
@@ -755,7 +1145,7 @@ mod tests {
                 conflicts: ATTEMPTS,
             },
         );
-        let (role, report) = hub.receive(me);
+        let (role, report) = hub.receive(me, sum);
         assert_eq!(role, Record::Joined(ticket(0, 0), 2));
         assert_eq!(report.result, Err(error));
         assert_eq!(db.into_values(), [1]);
@@ -764,7 +1154,10 @@ mod tests {
 
     #[test]
     fn concurrent_slot_reuse_replays_across_distant_words() {
-        for hub in hubs() {
+        for (hub, variant) in VARIANTS
+            .into_iter()
+            .flat_map(|v| hubs().map(move |hub| (hub, v)))
+        {
             let hint = hub.hint;
             let db = batch::Stm::<SsStm>::with_layout(batch::Layout::fixed([0])).unwrap();
             let mut receipts = thread::scope(|scope| {
@@ -780,12 +1173,13 @@ mod tests {
                         let mut receipts = Vec::new();
                         for i in 0..512 {
                             let req = request(id, i, (37 * id + i) as u32);
-                            let (_, report) = hub.execute::<false, _, _>(
+                            let (_, report) = hub.execute_variant::<false, _, _>(
                                 db,
                                 &mut cx,
                                 req,
                                 cfg,
                                 &mut Probes::default(),
+                                variant,
                             );
                             match report.result {
                                 Ok(v) => {
@@ -822,11 +1216,13 @@ mod tests {
 
     #[test]
     fn panic_after_claim_releases_election_and_stops_waiter() {
-        check_panic_after_claim(Hub::new(2, 1, true));
-        check_panic_after_claim(Hub::with_tree(512, 1, true));
+        for variant in [Variant::Baseline, Variant::Pipeline] {
+            check_panic_after_claim(Hub::new(2, 1, true), variant);
+            check_panic_after_claim(Hub::with_tree(512, 1, true), variant);
+        }
     }
 
-    fn check_panic_after_claim(hub: Hub) {
+    fn check_panic_after_claim(hub: Hub, variant: Variant) {
         let db = batch::Stm::<SsStm>::with_layout(batch::Layout::fixed([0])).unwrap();
         hub.publish(request(1, 0, 1));
         // An invalid hot slot forces a panic after claiming, before commit.
@@ -837,24 +1233,28 @@ mod tests {
         assert!(
             std::panic::catch_unwind(|| {
                 let _guard = Guard(&hub.failed);
-                hub.execute::<false, _, _>(
+                hub.execute_variant::<false, _, _>(
                     &db,
                     &mut batch::Context::new(),
                     invalid,
                     config(true),
                     &mut Probes::default(),
+                    variant,
                 )
             })
             .is_err()
         );
         assert!(hub.failed.load(SeqCst));
         assert!(hub.targets[0].index.empty());
-        assert!(!hub.targets[0].election.0.load(SeqCst));
+        assert!(!hub.targets[0].election.gathering.load(SeqCst));
+        assert!(!hub.targets[0].election.updating.load(SeqCst));
         for nodes in &hub.groups {
-            assert!(nodes.iter().all(|g| !g.0.load(SeqCst)));
+            assert!(nodes.iter().all(|g| !g.gathering.load(SeqCst)));
         }
         assert_eq!(hub.slots[1].offer.load(SeqCst), 0);
-        assert!(std::panic::catch_unwind(|| hub.slots[1].wait(ticket(1, 0), &hub.failed)).is_err());
+        assert!(
+            std::panic::catch_unwind(|| hub.slots[1].wait(ticket(1, 0), &hub.failed, 0)).is_err()
+        );
         assert_eq!(db.into_values(), [0]);
     }
 }

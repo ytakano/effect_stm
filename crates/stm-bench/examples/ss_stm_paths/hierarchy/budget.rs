@@ -19,7 +19,34 @@ pub(super) const PRESSURE: &[(Method, &str)] = &[
     (Method::Breadth, "breadth"),
 ];
 
+pub(super) const LOSS_A: &[(Method, &str)] = &[
+    (Method::Loss, "loss"),
+    (Method::Fixed96, "fixed96"),
+    (Method::Deep, "deep"),
+];
+
+pub(super) const LOSS_B: &[(Method, &str)] = &[
+    (Method::Loss, "loss"),
+    (Method::Fixed96, "fixed96"),
+    (Method::Uniform, "uniform"),
+    (Method::Recent, "recent"),
+];
+
+pub(super) const LOSS_C: &[(Method, &str)] = &[
+    (Method::Loss, "loss"),
+    (Method::Fixed96, "fixed96"),
+    (Method::Queued, "queued"),
+];
+
 pub(super) const DIRECT: usize = 32;
+
+fn exhausted(report: &Outcome) -> bool {
+    matches!(report.result, Err(Error::RetryLimit { .. }))
+}
+
+fn loss(reports: &[Outcome]) -> bool {
+    reports.iter().filter(|r| exhausted(r)).count() >= 8
+}
 
 impl Selector {
     pub(super) fn enter_pressure(
@@ -35,17 +62,61 @@ impl Selector {
             return;
         }
         let fast = match method {
-            Method::Loss => {
-                reports
-                    .iter()
-                    .filter(|r| matches!(r.result, Err(Error::RetryLimit { .. })))
-                    .count()
-                    >= 8
-            }
+            Method::Loss => loss(reports),
             Method::Breadth => reports.iter().filter(|r| r.conflicts > 0).count() >= 16,
             _ => unreachable!(),
         };
         if fast {
+            self.route = Route::Wide;
+            counts.fast += 1;
+        } else {
+            self.confirm(conflicts);
+        }
+    }
+
+    pub(super) fn enter_loss_variant(
+        &mut self,
+        method: Method,
+        conflicts: usize,
+        reports: &[Outcome],
+        queued: impl FnOnce() -> usize,
+        counts: &mut Decisions,
+    ) {
+        if reports.len() != DIRECT {
+            return;
+        }
+        if conflicts == 0 || (self.pending_high && conflicts >= 64) {
+            self.confirm(conflicts);
+            return;
+        }
+
+        // Compare with loss on this same window, before changing the route.
+        counts.adjusted += 1;
+        let (baseline, fast) = if method == Method::Queued {
+            let baseline = conflicts >= 64 && loss(reports);
+            (baseline, baseline || queued() >= 4)
+        } else if conflicts < 64 {
+            (false, false)
+        } else {
+            let include_success = method != Method::Deep || conflicts >= 96;
+            let mut losses = 0;
+            let mut score = 0;
+            for (i, report) in reports.iter().enumerate() {
+                let failed = exhausted(report);
+                losses += usize::from(failed);
+                if failed || (include_success && report.result.is_ok() && report.conflicts >= 8) {
+                    score += if method == Method::Recent {
+                        [0, 1, 1, 2][i / 8]
+                    } else {
+                        1
+                    };
+                }
+            }
+            (losses >= 8, score >= 8)
+        };
+        counts.changed += usize::from(fast != baseline);
+        if fast {
+            self.pending_high = false;
             self.route = Route::Wide;
             counts.fast += 1;
         } else {

@@ -66,7 +66,7 @@ fn burst(p: usize, stride: usize, search: Search, cap: usize, tree: bool) -> Bur
         assert_eq!(members[0], ticket(id, 0));
         assert!(n <= cap);
         let replies = members[1..n].iter().map(|&me| {
-            let (record, report) = hub.receive(me);
+            let (record, report) = hub.receive(me, request(position(me).0).sum);
             assert_eq!(record, Record::Joined(members[0], n));
             report
         });

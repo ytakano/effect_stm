@@ -1,5 +1,9 @@
 # SS-STM の階層探索と適応集約を512人まで検査する
 
+> [uniform での返信・更新・収集の比較](execution.md)に続いて、[送金の競合時合流と部分集約](../join/README.md)を検証した。
+
+> [loss の改良実験](loss.md)で、深い競合、直近の競合、同一更新先の受付件数を順に評価した。
+
 > [試行上限を4・8・16に変えた追試](budget/README.md)で、固定閾値、予算比、各人の実績による早期参加を比較した。
 
 [設計・正しさ・資源上限](design.md) · [先行研究と候補](related.md) · [全条件の集計](summary.csv) · [従来方式の再測定](legacy-summary.csv) · [逐次検査](simulation.csv) · [外挿](scenarios.csv)

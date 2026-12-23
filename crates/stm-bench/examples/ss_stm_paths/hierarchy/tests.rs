@@ -294,29 +294,35 @@ fn normalized_gate_and_learned_reentry_are_budget_local() {
     assert_eq!((counts.fast, counts.adjusted, counts.changed), (1, 1, 1));
 }
 
+// Each group describes a number of requests and their conflicts per request.
+fn direct_window(limit: u32, groups: &[(usize, u32)]) -> (usize, [Outcome; budget::DIRECT]) {
+    let mut per_request = [0; budget::DIRECT];
+    let mut start = 0;
+    for &(n, conflicts) in groups {
+        assert!(conflicts <= limit);
+        per_request[start..start + n].fill(conflicts);
+        start += n;
+    }
+    let conflicts: usize = per_request.iter().map(|&n| n as usize).sum();
+    let reports = per_request.map(|n| Report {
+        attempts: (n + 1).min(limit),
+        conflicts: n,
+        result: if n == limit {
+            Err(Error::RetryLimit {
+                last: ConflictReason::Read,
+            })
+        } else {
+            Ok(batch::Receipt { before: 0, x: 0 })
+        },
+    });
+    (conflicts, reports)
+}
+
 #[test]
 fn pressure_uses_request_counts_only_on_the_first_high_window() {
     use Route::*;
-    // Each group describes a number of requests and their conflicts per request.
     let check = |limit: u32, groups: &[(usize, u32)], loss: bool, breadth: bool| {
-        let mut per_request = [0; budget::DIRECT];
-        let mut start = 0;
-        for &(n, conflicts) in groups {
-            per_request[start..start + n].fill(conflicts);
-            start += n;
-        }
-        let conflicts: usize = per_request.iter().map(|&n| n as usize).sum();
-        let reports = per_request.map(|n| Report {
-            attempts: (n + 1).min(limit),
-            conflicts: n,
-            result: if n == limit {
-                Err(Error::RetryLimit {
-                    last: ConflictReason::Read,
-                })
-            } else {
-                Ok(batch::Receipt { before: 0, x: 0 })
-            },
-        });
+        let (conflicts, reports) = direct_window(limit, groups);
         for (method, fast) in [(Method::Loss, loss), (Method::Breadth, breadth)] {
             assert!(method.confirms());
             let mut s = Selector::default();
@@ -357,9 +363,113 @@ fn pressure_uses_request_counts_only_on_the_first_high_window() {
 }
 
 #[test]
+fn deep_and_uniform_match_loss_for_small_budgets() {
+    for limit in [4, 8] {
+        for n in 0..=budget::DIRECT {
+            let (c, reports) = direct_window(limit, &[(n, limit), (budget::DIRECT - n, limit - 1)]);
+            let mut baseline = Selector::default();
+            baseline.enter_pressure(Method::Loss, c, &reports, &mut Decisions::default());
+            for m in [Method::Deep, Method::Uniform] {
+                let mut s = Selector::default();
+                let mut counts = Decisions::default();
+                s.enter_loss_variant(m, c, &reports, || unreachable!(), &mut counts);
+                assert_eq!(s, baseline);
+                assert_eq!((counts.adjusted, counts.changed), (1, 0));
+            }
+        }
+    }
+}
+
+#[test]
+fn recovered_requests_and_recency_change_only_the_first_window() {
+    use Method::*;
+    let check = |m: Method, a: u32, groups: &[(usize, u32)], fast: bool, changed: bool| {
+        let (c, reports) = direct_window(a, groups);
+        let mut s = Selector::default();
+        let mut counts = Decisions::default();
+        s.enter_loss_variant(m, c, &reports, || unreachable!(), &mut counts);
+        assert_eq!(s.route, if fast { Route::Wide } else { Route::Direct });
+        assert_eq!(s.pending_high, !fast && c >= 64);
+        assert_eq!(
+            (counts.fast, counts.adjusted, counts.changed),
+            (usize::from(fast), 1, usize::from(changed))
+        );
+    };
+    check(Deep, 16, &[(8, 11), (1, 7)], false, false);
+    check(Deep, 16, &[(8, 12)], true, true);
+    check(Deep, 16, &[(6, 16)], false, false);
+    check(Deep, 16, &[(7, 16), (1, 8)], true, true);
+    check(Uniform, 16, &[(8, 8)], true, true);
+    check(Uniform, 16, &[(7, 8), (2, 4)], false, false);
+    check(Recent, 8, &[(8, 8)], false, true);
+    check(Recent, 8, &[(8, 0), (4, 8), (4, 0), (4, 8)], true, false);
+    check(Recent, 16, &[(8, 4), (16, 0), (4, 8)], true, true);
+    check(Recent, 16, &[(7, 4), (1, 3), (16, 0), (4, 8)], false, false);
+    check(Recent, 16, &[(8, 4), (1, 8), (15, 0), (3, 8)], false, false);
+}
+
+#[test]
+fn candidates_skip_partial_quiet_and_confirmed_windows() {
+    for m in [
+        Method::Deep,
+        Method::Uniform,
+        Method::Recent,
+        Method::Queued,
+    ] {
+        assert!(m.confirms() && m.loss_variant());
+        let mut counts = Decisions::default();
+        let mut s = Selector {
+            pending_high: true,
+            ..Default::default()
+        };
+        let (c, reports) = direct_window(8, &[(8, 8)]);
+        s.enter_loss_variant(m, c, &reports[..31], || unreachable!(), &mut counts);
+        assert!(s.pending_high && s.route == Route::Direct);
+        s.enter_loss_variant(m, c, &reports, || unreachable!(), &mut counts);
+        assert!(!s.pending_high && s.route == Route::Nearby);
+        let (c, reports) = direct_window(8, &[]);
+        let mut s = Selector {
+            pending_high: true,
+            ..Default::default()
+        };
+        s.enter_loss_variant(m, c, &reports, || unreachable!(), &mut counts);
+        assert_eq!(s, Selector::default());
+        assert_eq!((counts.fast, counts.adjusted, counts.changed), (0, 0, 0));
+    }
+}
+
+#[test]
+fn queued_can_enter_after_a_high_window_without_overriding_confirmation() {
+    let mut counts = Decisions::default();
+    let mut s = Selector::default();
+    let (high, reports) = direct_window(8, &[(16, 4)]);
+    s.enter_loss_variant(Method::Queued, high, &reports, || 3, &mut counts);
+    assert!(s.pending_high);
+    let (low, reports) = direct_window(8, &[(1, 1)]);
+    s.enter_loss_variant(Method::Queued, low, &reports, || 4, &mut counts);
+    assert_eq!(s.route, Route::Wide);
+    assert!(!s.pending_high);
+    assert_eq!((counts.fast, counts.adjusted, counts.changed), (1, 2, 1));
+    for _ in 0..2 {
+        s.feedback(Method::Queued, 0, 0, 0, 0, &mut counts);
+    }
+    assert_eq!(s, Selector::default());
+    let (c, reports) = direct_window(8, &[(8, 8)]);
+    s.enter_loss_variant(Method::Queued, c, &reports, || unreachable!(), &mut counts);
+    assert_eq!(s.route, Route::Wide);
+    assert_eq!((counts.fast, counts.adjusted, counts.changed), (2, 3, 1));
+}
+
+#[test]
 fn retry_limits_apply_to_every_route_and_partial_group() {
     for attempts in [4, 8, 16] {
-        for &(method, _) in budget::METHODS.iter().chain(budget::PRESSURE) {
+        for &(method, _) in budget::METHODS
+            .iter()
+            .chain(budget::PRESSURE)
+            .chain(budget::LOSS_A)
+            .chain(budget::LOSS_B)
+            .chain(budget::LOSS_C)
+        {
             let mut selectors = [Selector::default(); 5];
             for phase in 0..5 {
                 let s = Stage {
