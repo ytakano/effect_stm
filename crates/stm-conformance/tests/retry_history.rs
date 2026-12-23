@@ -42,6 +42,8 @@ enum Event {
     Abort,
     Aborted,
     Atomic(Step),
+    Summary,
+    Storage,
     Register,
     Status,
     Wake,
@@ -223,7 +225,7 @@ fn explore(name: &str, backend: &str, mut replay: impl FnMut(Actor, usize, u32) 
 }
 
 macro_rules! sample {
-    ($module:ident, $backend:ty, $constructor:expr, |$db:ident| $finish:expr,
+    ($module:ident, $backend:ty, $selective:expr, $constructor:expr, |$db:ident| $finish:expr,
      $label:expr, $expected:expr, [$($arg:expr),*],
      |$values:ident, $produced:ident, $consumed:ident, $trace:ident| $verify:block) => {{
         use $module::*;
@@ -232,7 +234,8 @@ macro_rules! sample {
             &format!("{}{}/{}", stringify!($module), $label, stringify!($backend)),
             <B as stm::Backend>::ID,
             |first, at, attempts| {
-                let db = ($constructor).with_waiters::<1, _>(Port);
+                let db = ($constructor).with_waiters::<1, _>(Port::default());
+                assert_eq!(db.wait_buckets() != 0, $selective);
                 let initial = record::image();
                 let (trace, produced, consumed, resumed) = {
                     let mut reader = Context::<B>::new();
@@ -305,6 +308,7 @@ macro_rules! sample {
                         );
                         result.is_ok()
                     });
+                    assert!(oracle::valid_summaries(&trace, $selective), "{trace:?}");
                     (trace, produced, consumed, resumed)
                 };
                 let $db = db;
@@ -326,10 +330,11 @@ macro_rules! sample {
 
 macro_rules! check {
     ($backend:ty, $fixed:ident, $segmented:ident, $($case:tt)*) => {{
-        sample!($fixed, $backend, Stm::<B>::new().unwrap(), |db| db.into_values(), $($case)*);
+        sample!($fixed, $backend, true, Stm::<B>::new().unwrap(), |db| db.into_values(), $($case)*);
         sample!(
             $segmented,
             $backend,
+            false,
             {
                 let builder = Stm::<B>::hosted(stm_host::Host);
                 let bytes = builder.maximum_bytes().unwrap();
@@ -431,7 +436,7 @@ fn omitting_the_recheck_strands_a_real_item() {
     let policy = Policy::max_attempts(1)
         .unwrap()
         .with_instruction_budget(u32::MAX);
-    let registry = WaitRegistry::new(Port);
+    let registry = WaitRegistry::new(Port::default());
     let take = fixed::take::bind(&db).unwrap();
     assert_eq!(
         take.run(&mut cx, policy).result,

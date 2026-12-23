@@ -1,4 +1,4 @@
-use crate::{ConflictReason, Fault};
+use crate::{AttemptAccess, ConflictReason, Fault};
 
 /// A distinct slot and its observation or buffered write.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -18,6 +18,18 @@ pub struct Log<const R: usize, const W: usize, ReadMeta = (), WriteMeta = ()> {
     read_len: usize,
     writes: [Entry<WriteMeta>; W],
     write_len: usize,
+}
+
+impl<const R: usize, const W: usize, RM: Copy + Default, WM: Copy + Default> AttemptAccess
+    for Log<R, W, RM, WM>
+{
+    fn read_slot(&self, index: usize) -> Option<usize> {
+        self.reads().get(index).map(|entry| entry.slot)
+    }
+
+    fn write_slot(&self, index: usize) -> Option<usize> {
+        self.writes().get(index).map(|entry| entry.slot)
+    }
 }
 
 impl<const R: usize, const W: usize, RM: Copy + Default, WM: Copy + Default> Default

@@ -15,6 +15,7 @@ use stm_spi::WaitInterrupt;
 
 #[derive(Default)]
 struct Port {
+    storage: stm_spi::WaitStorage<1, 32>,
     target: Mutex<Option<Waker>>,
     delayed: Mutex<Option<Waker>>,
     hold: AtomicBool,
@@ -22,6 +23,10 @@ struct Port {
 }
 
 impl WaitPort<1> for Port {
+    fn storage(&self) -> stm_spi::WaitStorageRef<'_> {
+        self.storage.as_ref()
+    }
+
     fn register(&self, _: usize) {
         self.cancel.store(false, SeqCst);
     }
@@ -69,7 +74,7 @@ fn request(ready: bool) -> Request<Report<u32>> {
             attempts: 1,
             conflicts: 0,
         },
-        retry: (!ready).then_some(true),
+        retry: (!ready).then_some(Access::All),
     }
 }
 

@@ -28,7 +28,8 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
   [検証記録](docs/or_else_validation.md)では、取り消した枝の読取や、両方が空のときの待機を検査しています。
 - [条件待ちと非同期実行](docs/retry.md)では、空のキューに仕事が届くまで `retry()` で待ちます。
   イベントループ、同期の `run_wait`、非同期の `run_async` で同じ取引を使えます。
-  [検証と計測結果](docs/retry_validation.md)には通常の `run` への影響と待機に必要な資源をまとめています。
+  待機枠数はポートが決め、固定長ストアは読取先に応じて起床するタスクを絞ります。
+  [検証と計測結果](docs/selective_wakeup_validation.md)には全員通知との比較と待機に必要な資源をまとめています。
 - [コンテナの合成](docs/shared.md#コンテナを組み合わせる)では、Queue・Deque・List・Map・Set と値を同時に更新します。
   [仕事の登録と辞書の例](crates/stm-conformance/examples/dispatch.rs)を
   `cargo +stable run --locked -p stm-conformance --example dispatch` で実行できます。

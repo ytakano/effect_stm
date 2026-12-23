@@ -39,7 +39,7 @@ fn run(mode: Mode, counts: &Coverage) {
     let queue = Arc::new(Queue::default());
     let producer = queue.clone();
     let writer = thread::spawn(move || {
-        let notify = || producer.armed.fetch_and(1 << 31, SeqCst);
+        let notify = || producer.armed.fetch_and(0, SeqCst);
         let early = (mode == Mode::PrematureNotify).then(notify);
         producer.payload.store(42, SeqCst);
         producer.length.store(1, SeqCst);

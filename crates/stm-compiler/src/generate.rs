@@ -303,6 +303,14 @@ fn emit(
 
 pub(crate) fn waiter_controls(rt: &TokenStream, watch: TokenStream) -> TokenStream {
     quote! {
+        /// Maximum simultaneous registrations for this store.
+        pub fn wait_capacity(&self) -> #rt::__core::primitive::usize {
+            (#watch).capacity()
+        }
+        /// Selected bucket count. Zero indicates broadcast notifications.
+        pub fn wait_buckets(&self) -> #rt::__core::primitive::usize {
+            (#watch).bucket_count()
+        }
         /// Stop admission and wake registered callers before joining them.
         pub fn close_waiters(&self) {
             #rt::Notify::close(&#watch);
@@ -655,7 +663,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
 
             fn request<const R: primitive::usize, const W: primitive::usize>(
                 &self, cx:&mut #cx, policy:Policy,
-            ) -> #runtime::retry::Request<#report> #watch {
+            ) -> #runtime::retry::Request<#report, <H as #runtime::retry::Admission>::Dependency> #watch {
                 if policy.instruction_budget() >= #k {
                     self.run_inner::<false, { R }, { W }>(cx, policy)
                 } else {
@@ -665,7 +673,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
 
             fn run_inner<const METERED: primitive::bool, const R: primitive::usize, const W: primitive::usize>(
                 &self, cx: &mut #cx, policy: Policy,
-            ) -> #runtime::retry::Request<#report> #watch {
+            ) -> #runtime::retry::Request<#report, <H as #runtime::retry::Admission>::Dependency> #watch {
                 use #runtime::__core::option::Option::{None,Some};
                 let mut state = policy.start();
                 loop {
@@ -678,7 +686,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
                                 Ok(value) => #runtime::retry::Watch::commit(&self.watch,tx).map(|()| value),
                                 Err(exit) => {
                                     if let BodyExit::Retry=exit {
-                                        retry=Some(#runtime::retry::Watch::reads(&self.watch,&tx)>before);
+                                        retry=Some(#runtime::retry::Watch::dependency(&self.watch,&tx,before));
                                     }
                                     Attempt::abort(tx);
                                     Err(exit.into_error(Fault::WouldBlock))

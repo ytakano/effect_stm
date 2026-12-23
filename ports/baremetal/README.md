@@ -41,7 +41,9 @@ done
 ## 1枠の待機と割り込み通知
 
 [固定容量の例](src/events.rs)では、1個の `AtomicU32` に生産者と消費者の実行要求を記録します。
-待機登録表の枠0は常に消費者専用です。[ホスト用の入口](examples/wait.rs)は次のコマンドで動きます。
+`Events` は消費者専用の1枠と読取先4バケット分の登録領域を持ちます。
+ボード側で `static EVENTS: Events = Events::new();` と配置し、`db.with_waiters(&EVENTS)` で
+1ストアに取り付けられます。[ホスト用の入口](examples/wait.rs)は次のコマンドで動きます。
 
 ```sh
 cargo +stable run --locked --manifest-path ports/baremetal/Cargo.toml --all-features --example wait
@@ -52,7 +54,8 @@ cargo +stable test --locked --manifest-path ports/baremetal/Cargo.toml --all-fea
 `true` を確認します。空キューを読んだ消費者は `WaitPoll::Pending` を保持して制御を返します。
 例は割り込みを模擬して `signal_from_isr()` を呼び、次のディスパッチで生産者が42を書き込みます。
 更新通知を受けた消費者は `resume()` で42を取得します。成功時は初回、登録後、起床後の計3試行です。
-ホスト試験では別スレッドの生産者からの通知も検査します。
+ホスト試験では別スレッドの生産者からの通知、外部イベントと更新通知の同時到着、
+満杯時の `WaiterFull` と解放後の枠の再利用も検査します。
 
 - ISR はデバイス側の処理と `signal_from_isr()` だけを行います。通知は合流するため、
   個々の入力を保存する必要があればデバイス側のキューを用意します。

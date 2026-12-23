@@ -71,8 +71,8 @@ where
     for<'a> B::Tx<'a, { jobs::CELLS }, { jobs::READ_BOUND }, { jobs::WRITE_BOUND }>: AttemptLog,
 {
     let doorbell = AtomicBool::new(false);
-    let tasks = Tasks::new([Target::default()], || doorbell.store(true, SeqCst));
-    let db = jobs::Stm::<B>::new().unwrap().with_waiters::<1, _>(&tasks);
+    let tasks = Tasks::<_, _, 1, 1, 1>::new([Target::default()], || doorbell.store(true, SeqCst));
+    let db = jobs::Stm::<B>::new().unwrap().with_waiters(&tasks);
     let mut reader = jobs::Context::<B>::new();
     let mut writer = jobs::Context::<B>::new();
     let policy = Policy::max_attempts(1)
@@ -142,7 +142,7 @@ fn runnable_before_or_after_waiting() {
 #[test]
 fn dispatch_observes_the_latest_target_and_handles_slot_reuse() {
     use stm::{Notify, WaitRegistry, spi::WaitPort};
-    let tasks = Tasks::new([Target::default(), Target::default()], || {});
+    let tasks = Tasks::<_, _, 2>::new([Target::default(), Target::default()], || {});
     let registry = WaitRegistry::new(&tasks);
     let waiting = || Arc::new(Task(Mutex::new(State::Waiting)));
     let old = waiting();
@@ -165,4 +165,100 @@ fn dispatch_observes_the_latest_target_and_handles_slot_reuse() {
     assert_eq!(*old.0.lock().unwrap(), State::Runnable);
     assert_eq!(reused.is_armed(), Ok(true));
     assert_eq!(second.is_armed(), Ok(false));
+}
+
+#[cfg(test)]
+mod multi_block {
+    use super::*;
+    use std::{sync::Barrier, thread};
+    use stm::{
+        Notify, WaitRegistry,
+        spi::{WaitPort, WakerPort},
+    };
+
+    const Q: usize = 65;
+    const M: usize = Q.div_ceil(32);
+    const WORDS: usize = M * 4;
+
+    struct OnWake<F>(F);
+
+    impl<F: Fn() + Send + Sync + 'static> Wake for OnWake<F> {
+        fn wake(self: Arc<Self>) {
+            (self.0)();
+        }
+    }
+
+    #[test]
+    fn arrivals_during_dispatch_follow_the_block_scan() {
+        let doorbell = Arc::new(AtomicBool::new(false));
+        let signal = doorbell.clone();
+        let tasks = Arc::new(Tasks::<Target, _, Q, M, WORDS>::new(
+            std::array::from_fn(|_| Target::default()),
+            move || signal.store(true, SeqCst),
+        ));
+        let port = Arc::downgrade(&tasks);
+        let first = OnWake(move || {
+            let port = port.upgrade().unwrap();
+            for slot in [31, 32, 63, 64] {
+                port.wake(slot);
+            }
+        });
+        tasks.register_waker(0, &Arc::new(first).into());
+        let peers = [31, 32, 63, 64].map(|slot| {
+            let peer = Arc::new(Task(Mutex::new(State::Waiting)));
+            tasks.register_waker(slot, &peer.clone().into());
+            peer
+        });
+        tasks.wake(Q);
+        assert!(!doorbell.load(SeqCst));
+        assert_eq!(tasks.dispatch(Location::Task), Ok(0));
+        tasks.wake(0);
+        assert!(doorbell.swap(false, SeqCst));
+        assert_eq!(tasks.dispatch(Location::Task), Ok(4));
+        assert_eq!(*peers[0].0.lock().unwrap(), State::Waiting);
+        for peer in &peers[1..] {
+            assert_eq!(*peer.0.lock().unwrap(), State::Runnable);
+        }
+        assert!(doorbell.swap(false, SeqCst));
+        assert_eq!(tasks.dispatch(Location::Task), Ok(1));
+        assert_eq!(*peers[0].0.lock().unwrap(), State::Runnable);
+        assert_eq!(tasks.dispatch(Location::Task), Ok(0));
+    }
+
+    #[test]
+    fn concurrent_notifications_and_dispatchers_deliver_each_armed_slot_once() {
+        let tasks =
+            Tasks::<Target, _, Q, M, WORDS>::new(std::array::from_fn(|_| Target::default()), || {});
+        let registry = WaitRegistry::new(&tasks);
+        let peers = std::array::from_fn::<_, Q, _>(|_| Arc::new(Task(Mutex::new(State::Waiting))));
+        let handles = peers
+            .each_ref()
+            .map(|peer| registry.register_waker(&peer.clone().into()).unwrap());
+        let start = Barrier::new(4);
+        let delivered = thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    registry.notify();
+                });
+            }
+            let dispatchers = [(); 2].map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    tasks.dispatch(Location::Task).unwrap()
+                })
+            });
+            dispatchers
+                .into_iter()
+                .map(|d| d.join().unwrap())
+                .sum::<usize>()
+        });
+        assert_eq!(delivered + tasks.dispatch(Location::Task).unwrap(), Q);
+        for (handle, peer) in handles.iter().zip(&peers) {
+            assert_eq!(handle.is_armed(), Ok(false));
+            assert_eq!(*peer.0.lock().unwrap(), State::Runnable);
+        }
+        drop(handles);
+        assert!(registry.is_idle());
+    }
 }

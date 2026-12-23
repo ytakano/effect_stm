@@ -1,12 +1,22 @@
 //! Two permanently assigned tasks. The ISR only signals the producer.
 use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
-use stm::{AttemptLog, Backend, Policy, WaitPolicy, WaitPoll, containers::Result, spi::WaitPort};
+use stm::{
+    AttemptLog, Backend, Policy, WaitPolicy, WaitPoll,
+    containers::Result,
+    spi::{WaitPort, WaitStorage, WaitStorageRef},
+};
 
 const PRODUCER: u32 = 1;
 const CONSUMER: u32 = 2;
+const WAITERS: usize = 1;
+const BLOCKS: usize = WAITERS.div_ceil(32);
+const READER_WORDS: usize = BLOCKS * 4;
 
 #[derive(Default)]
-pub struct Events(AtomicU32);
+pub struct Events {
+    ready: AtomicU32,
+    storage: WaitStorage<BLOCKS, READER_WORDS>,
+}
 
 /// The board must include any outer IRQ mask and locks in this decision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,12 +35,15 @@ pub struct Ready {
 
 impl Events {
     pub const fn new() -> Self {
-        Self(AtomicU32::new(0))
+        Self {
+            ready: AtomicU32::new(0),
+            storage: WaitStorage::new(),
+        }
     }
 
     /// Coalescing doorbell only. Keep payloads in the device or a device queue.
     pub fn signal_from_isr(&self) {
-        self.0.fetch_or(PRODUCER, SeqCst);
+        self.ready.fetch_or(PRODUCER, SeqCst);
     }
 
     /// Drain one batch in the sole dispatcher. Empty means return control
@@ -39,7 +52,7 @@ impl Events {
         if context != Context::Task {
             return Err(context);
         }
-        let bits = self.0.swap(0, SeqCst);
+        let bits = self.ready.swap(0, SeqCst);
         Ok(Ready {
             produce: bits & PRODUCER != 0,
             consume: bits & CONSUMER != 0,
@@ -49,17 +62,21 @@ impl Events {
 
 // Slot zero always names the same consumer. A notification delayed past
 // unregister can only request a spurious dispatch, never change registry bits.
-impl WaitPort<1> for Events {
+impl WaitPort<WAITERS> for Events {
+    fn storage(&self) -> WaitStorageRef<'_> {
+        self.storage.as_ref()
+    }
+
     fn register(&self, _: usize) {
-        self.0.fetch_and(!CONSUMER, SeqCst);
+        self.ready.fetch_and(!CONSUMER, SeqCst);
     }
 
     fn unregister(&self, _: usize) {
-        self.0.fetch_and(!CONSUMER, SeqCst);
+        self.ready.fetch_and(!CONSUMER, SeqCst);
     }
 
     fn wake(&self, _: usize) {
-        self.0.fetch_or(CONSUMER, SeqCst);
+        self.ready.fetch_or(CONSUMER, SeqCst);
     }
 }
 
@@ -90,7 +107,7 @@ where
     for<'a> B::Tx<'a, { work::CELLS }, { work::READ_BOUND }, { work::WRITE_BOUND }>: AttemptLog,
 {
     let events = Events::new();
-    let db = work::Stm::<B>::new()?.with_waiters::<1, _>(&events);
+    let db = work::Stm::<B>::new()?.with_waiters(&events);
     let mut reader = work::Context::<B>::new();
     let mut writer = work::Context::<B>::new();
     let wait = WaitPolicy::max_resubmissions(2);
@@ -180,6 +197,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn static_events_keep_one_consumer_and_retain_both_notifications() {
+        use stm::{Notify, WaitError, WaitRegistry};
+
+        static EVENTS: Events = Events::new();
+        let registry = WaitRegistry::new(&EVENTS);
+        let first = registry.register().unwrap();
+        assert!(matches!(registry.register(), Err(WaitError::WaiterFull)));
+        std::thread::scope(|scope| {
+            scope.spawn(|| EVENTS.signal_from_isr());
+            scope.spawn(|| registry.notify());
+        });
+        assert_eq!(first.is_armed(), Ok(false));
+        assert_eq!(EVENTS.dispatch(Context::Isr), Err(Context::Isr));
+        assert_eq!(
+            EVENTS.dispatch(Context::Task),
+            Ok(Ready {
+                produce: true,
+                consume: true
+            })
+        );
+        drop(first);
+        let next = registry.register().unwrap();
+        assert_eq!(next.slot(), 0);
+        assert_eq!(next.is_armed(), Ok(true));
+    }
+
     #[cfg(feature = "global-try")]
     #[test]
     fn a_peer_can_publish_before_the_dispatcher_runs_again() {
@@ -187,7 +231,7 @@ mod tests {
         let events = Events::new();
         let db = work::Stm::<GlobalLock>::new()
             .unwrap()
-            .with_waiters::<1, _>(&events);
+            .with_waiters(&events);
         let mut reader = work::Context::<GlobalLock>::new();
         let WaitPoll::Pending(pending) = work::consume::bind(&db).unwrap().poll(
             &mut reader,

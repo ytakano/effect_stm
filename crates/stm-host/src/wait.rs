@@ -5,7 +5,29 @@ use std::{
     task::Waker,
     time::{Duration, Instant},
 };
-use stm_spi::{InterruptPort, ParkPort, WaitInterrupt, WaitPort, WakerPort};
+use stm_spi::{
+    InterruptPort, ParkPort, WaitBlock, WaitBuffers, WaitInitError, WaitInterrupt, WaitLayout,
+    WaitPort, WaitReader, WaitStorageRef, WakerPort,
+};
+
+/// Runtime-sized host port. `HostWait::new()` reserves 256 slots and
+/// 256 reader words per block of 32 slots, enough for up to 256 buckets.
+///
+/// To keep a capacity in the type, replace `HostWait::<Q>::new()` with
+/// [`HostWaitPort::<Q>::new()`](HostWaitPort::new).
+pub type HostWait = HostWaitPort<0>;
+
+const DEFAULT_CAPACITY: usize = 256;
+const DEFAULT_BUCKETS: usize = 256;
+
+fn reserve<T: Default>(count: usize) -> Result<Vec<T>, WaitInitError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| WaitInitError::Allocation)?;
+    values.resize_with(count, T::default);
+    Ok(values)
+}
 
 /// Fixed host wake slots for one store. Pass `&port` to `with_waiters` to
 /// retain access to [Self::ticket]. Slot registration allocates nothing.
@@ -19,8 +41,12 @@ use stm_spi::{InterruptPort, ParkPort, WaitInterrupt, WaitPort, WakerPort};
 /// The notifying thread can also drop the final Arc. The executor must
 /// guarantee that Waker wake and drop callbacks do not panic, block or
 /// require fallible allocation.
-pub struct HostWait<const Q: usize> {
-    slots: [Slot; Q],
+pub struct HostWaitPort<const Q: usize> {
+    // Keep the reserved vectors private and fixed in length. Converting
+    // overallocated vectors to boxed slices could reallocate infallibly.
+    slots: Vec<Slot>,
+    reserved_bytes: usize,
+    storage: WaitBuffers<Vec<WaitBlock>, Vec<WaitReader>>,
     timeout: Option<Duration>,
 }
 
@@ -51,12 +77,54 @@ impl Slot {
     }
 }
 
-impl<const Q: usize> HostWait<Q> {
+impl<const Q: usize> HostWaitPort<Q> {
+    /// Use the static capacity, or the host default for [HostWait].
+    /// Panics on allocation failure. See [Self::with_capacity] for a
+    /// fallible constructor.
     pub fn new() -> Self {
-        Self {
-            slots: std::array::from_fn(|_| Slot::default()),
-            timeout: None,
+        Self::with_capacity(if Q == 0 { DEFAULT_CAPACITY } else { Q })
+            .expect("failed to reserve host wait slots")
+    }
+
+    /// Reserve `capacity` slots and 256 reader words per block of 32 slots.
+    pub fn with_capacity(capacity: usize) -> Result<Self, WaitInitError> {
+        Self::with_reader_budget(capacity, DEFAULT_BUCKETS)
+    }
+
+    /// Allocate all destinations and reserve space for up to `buckets`
+    /// reader words per block. Zero requests broadcast-only storage.
+    pub fn with_reader_budget(capacity: usize, buckets: usize) -> Result<Self, WaitInitError> {
+        if Q != 0 && Q != capacity {
+            return Err(WaitInitError::CapacityMismatch);
         }
+        let layout = WaitLayout::new(capacity, buckets)?;
+        std::alloc::Layout::array::<Slot>(capacity)
+            .and_then(|slots| slots.extend(layout.buffers))
+            .map_err(|_| WaitInitError::Overflow)?;
+        let slots = reserve(capacity)?;
+        let blocks = reserve(layout.blocks)?;
+        let readers = reserve(layout.reader_words)?;
+        let reserved_bytes = (slots.capacity() * size_of::<Slot>())
+            .checked_add(blocks.capacity() * size_of::<WaitBlock>())
+            .and_then(|n| n.checked_add(readers.capacity() * size_of::<WaitReader>()))
+            .ok_or(WaitInitError::Overflow)?;
+        Ok(Self {
+            slots,
+            reserved_bytes,
+            storage: WaitBuffers::from_buffers(blocks, readers),
+            timeout: None,
+        })
+    }
+
+    /// Heap buffer capacities in bytes. Excludes the port object, allocator
+    /// overhead and any Waker allocations installed later by polling.
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved_bytes
+    }
+
+    /// Number of simultaneous registrations, fixed at construction.
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
     }
 
     /// Set a synchronous parking timeout measured from registration. Rearms
@@ -88,7 +156,7 @@ impl<const Q: usize> HostWait<Q> {
     }
 }
 
-impl<const Q: usize> Default for HostWait<Q> {
+impl<const Q: usize> Default for HostWaitPort<Q> {
     fn default() -> Self {
         Self::new()
     }
@@ -129,7 +197,15 @@ impl WaitTicket<'_> {
     }
 }
 
-impl<const Q: usize> WaitPort<Q> for HostWait<Q> {
+impl<const Q: usize> WaitPort<Q> for HostWaitPort<Q> {
+    fn capacity(&self) -> usize {
+        self.capacity()
+    }
+
+    fn storage(&self) -> WaitStorageRef<'_> {
+        self.storage.as_ref()
+    }
+
     fn register(&self, slot: usize) {
         let mut state = self.slots[slot].lock();
         state.generation = state.generation.saturating_add(1);
@@ -162,7 +238,7 @@ impl<const Q: usize> WaitPort<Q> for HostWait<Q> {
     }
 }
 
-impl<const Q: usize> ParkPort<Q> for HostWait<Q> {
+impl<const Q: usize> ParkPort<Q> for HostWaitPort<Q> {
     fn park_if_armed(&self, slot: usize, armed: impl Fn() -> bool) -> Result<(), WaitInterrupt> {
         let slot = &self.slots[slot];
         let mut state = slot.lock();
@@ -193,13 +269,13 @@ impl<const Q: usize> ParkPort<Q> for HostWait<Q> {
     }
 }
 
-impl<const Q: usize> InterruptPort<Q> for HostWait<Q> {
+impl<const Q: usize> InterruptPort<Q> for HostWaitPort<Q> {
     fn interrupt(&self, slot: usize, reason: WaitInterrupt) {
         self.slots[slot].lock().reason.get_or_insert(reason);
     }
 }
 
-impl<const Q: usize> WakerPort<Q> for HostWait<Q> {
+impl<const Q: usize> WakerPort<Q> for HostWaitPort<Q> {
     fn register_waker(&self, slot: usize, waker: &Waker) {
         let slot = &self.slots[slot];
         if slot
@@ -236,7 +312,7 @@ mod tests {
 
     #[test]
     fn a_clear_before_the_check_or_between_check_and_park_cannot_be_lost() {
-        let port = HostWait::<1>::new();
+        let port = HostWaitPort::<1>::new();
         let registry = WaitRegistry::new(&port);
         let mut handle = registry.register().unwrap();
         registry.notify();
@@ -277,7 +353,7 @@ mod tests {
 
     #[test]
     fn ticket_interrupts_a_parked_thread_and_does_not_follow_slot_reuse() {
-        let port = HostWait::<1>::with_timeout(Duration::from_secs(10));
+        let port = HostWaitPort::<1>::with_timeout(Duration::from_secs(10));
         let registry = WaitRegistry::new(&port);
         let handle = registry.register().unwrap();
         let old = port.ticket(0).unwrap();
@@ -312,7 +388,7 @@ mod tests {
     #[test]
     fn synchronous_timeout_is_latched_across_rearms_until_removal() {
         let limit = Duration::from_millis(1);
-        let port = HostWait::<1>::with_timeout(limit);
+        let port = HostWaitPort::<1>::with_timeout(limit);
         let registry = WaitRegistry::new(&port);
         let mut handle = registry.register().unwrap();
         let start = port.slots[0].lock().started.unwrap();
@@ -338,8 +414,121 @@ mod tests {
     }
 
     #[test]
+    fn default_port_supports_256_slots_and_256_buckets() {
+        let port = HostWait::new();
+        assert_eq!(port.capacity(), 256);
+        let attachment = stm_spi::WaitAttachment::try_new(&port).unwrap();
+        assert_eq!(attachment.reader_words(), 8 * 256);
+        drop(attachment);
+        let registry = WaitRegistry::try_with_cells(port, Some(256)).unwrap();
+        assert_eq!(registry.bucket_count(), 256);
+    }
+
+    #[test]
+    fn host_reservations_reject_invalid_sizes_and_report_allocation_errors() {
+        assert_eq!(
+            HostWait::with_capacity(0).err(),
+            Some(WaitInitError::ZeroCapacity)
+        );
+        assert_eq!(
+            HostWait::with_capacity(usize::MAX).err(),
+            Some(WaitInitError::Overflow)
+        );
+        let too_many_slots = isize::MAX as usize / size_of::<Slot>() + 1;
+        assert_eq!(
+            HostWait::with_reader_budget(too_many_slots, 0).err(),
+            Some(WaitInitError::Overflow)
+        );
+        // The slot array alone fits, but the registry pushes the total
+        // beyond the layout limit. Reject it before attempting allocation.
+        assert_eq!(
+            HostWait::with_reader_budget(too_many_slots - 1, 0).err(),
+            Some(WaitInitError::Overflow)
+        );
+        assert_eq!(
+            HostWaitPort::<1>::with_capacity(2).err(),
+            Some(WaitInitError::CapacityMismatch)
+        );
+        // Exercise the allocator error mapping without exhausting memory.
+        assert_eq!(
+            reserve::<u32>(usize::MAX).err(),
+            Some(WaitInitError::Allocation)
+        );
+        let port = HostWait::with_reader_budget(33, 4).unwrap();
+        assert!(port.reserved_bytes() >= 33 * size_of::<Slot>() + 2 * (3 + 4) * 4);
+    }
+
+    #[test]
+    fn an_idle_spi_attachment_cannot_poison_the_next_registry() {
+        use stm_spi::WaitAttachment;
+        let port = HostWait::with_reader_budget(1, 2).unwrap();
+        for _ in 0..2 {
+            let attachment = WaitAttachment::try_new(&port).unwrap();
+            let block = attachment.block(0);
+            assert_eq!(block.armed.load(SeqCst), 0);
+            assert_eq!(block.checking.load(SeqCst), 0);
+            assert_eq!(attachment.reader(1).load(SeqCst), 0);
+            block.armed.store(1 << 31, SeqCst);
+            block.checking.store(u32::MAX, SeqCst);
+            attachment.reader(1).store(u32::MAX, SeqCst);
+        }
+        let registry = WaitRegistry::new(&port);
+        registry.notify();
+        let handle = registry.register().unwrap();
+        assert!(matches!(
+            WaitAttachment::try_new(&port),
+            Err(WaitInitError::AlreadyAttached)
+        ));
+        assert_eq!(handle.is_armed(), Ok(true));
+        registry.notify();
+        assert_eq!(handle.is_armed(), Ok(false));
+    }
+
+    #[test]
+    fn full_host_blocks_and_tails_deliver_once_and_reuse_every_slot() {
+        for q in [1, 31, 32, 33, 63, 64, 65, 128, 256, 1024] {
+            let port = HostWait::with_capacity(q).unwrap();
+            let registry = WaitRegistry::try_new(&port).unwrap();
+            assert_eq!(registry.capacity(), q);
+            let counters: Vec<_> = (0..q).map(|_| Arc::new(Counter::default())).collect();
+            let mut handles: Vec<_> = counters
+                .iter()
+                .enumerate()
+                .map(|(slot, counter)| {
+                    let handle = registry.register_waker(&counter.clone().into()).unwrap();
+                    assert_eq!(handle.slot(), slot);
+                    handle
+                })
+                .collect();
+            assert!(matches!(registry.register(), Err(WaitError::WaiterFull)));
+            assert!(!registry.is_idle());
+            thread::scope(|scope| {
+                scope.spawn(|| registry.notify());
+                registry.notify();
+            });
+            for (handle, count) in handles.iter_mut().zip(&counters) {
+                assert_eq!(handle.is_armed(), Ok(false));
+                assert_eq!(count.0.load(SeqCst), 1);
+                handle.rearm().unwrap();
+            }
+            let old = port.ticket(q - 1).unwrap();
+            drop(handles.pop());
+            let last = registry.register().unwrap();
+            assert_eq!(last.slot(), q - 1);
+            assert!(!old.cancel());
+            drop(handles);
+            assert!(!registry.is_idle());
+            drop(last);
+            assert!(registry.is_idle());
+            let next: Vec<_> = (0..q).map(|_| registry.register().unwrap()).collect();
+            assert!(matches!(registry.register(), Err(WaitError::WaiterFull)));
+            assert!(next.iter().all(|h| h.is_armed() == Ok(true)));
+        }
+    }
+
+    #[test]
     fn a_ticket_survives_rearming_but_never_reaches_a_reused_slot() {
-        let port = HostWait::<1>::new();
+        let port = HostWaitPort::<1>::new();
         let registry = WaitRegistry::new(&port);
         assert!(port.ticket(0).is_none());
         assert!(port.ticket(1).is_none());
@@ -368,7 +557,7 @@ mod tests {
 
     #[test]
     fn saturated_ticket_ids_leave_ordinary_notifications_available() {
-        let port = HostWait::<1>::default();
+        let port = HostWaitPort::<1>::default();
         port.slots[0].lock().generation = u64::MAX - 2;
         let registry = WaitRegistry::new(&port);
         let first = registry.register().unwrap();
@@ -385,7 +574,7 @@ mod tests {
         }
     }
 
-    struct CheckLock(Weak<HostWait<1>>);
+    struct CheckLock(Weak<HostWaitPort<1>>);
 
     impl Wake for CheckLock {
         fn wake(self: Arc<Self>) {
@@ -401,7 +590,7 @@ mod tests {
 
     #[test]
     fn replacement_wake_and_last_drop_run_executor_code_after_unlocking() {
-        let port = Arc::new(HostWait::<1>::new());
+        let port = Arc::new(HostWaitPort::<1>::new());
         let registry = WaitRegistry::new(port.as_ref());
         let make = || Waker::from(Arc::new(CheckLock(Arc::downgrade(&port))));
         let mut handle = registry.register_waker(&make()).unwrap();
@@ -439,7 +628,7 @@ mod tests {
 
     #[test]
     fn dropping_and_reusing_a_slot_does_not_wait_for_an_in_flight_callback() {
-        let registry = WaitRegistry::new(HostWait::<1>::new());
+        let registry = WaitRegistry::new(HostWaitPort::<1>::new());
         let (started, waiting) = mpsc::channel();
         let (resume, ready) = mpsc::channel();
         let target = Arc::new(Paused {

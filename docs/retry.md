@@ -36,7 +36,10 @@ stm_module! {
 fn main() {
     use stm::WaitPoll;
 
-    let db = jobs::Stm::<Tl2>::new().unwrap().with_waiters::<1, _>(HostWait::new());
+    let port = HostWait::with_capacity(1).unwrap();
+    let db = jobs::Stm::<Tl2>::new().unwrap().with_waiters(port);
+    assert_eq!(db.wait_capacity(), 1);
+    assert_eq!(db.wait_buckets(), jobs::CELLS.next_power_of_two());
     let mut consumer = jobs::Context::<Tl2>::new();
     let mut producer = jobs::Context::<Tl2>::new();
     let policy = Policy::max_attempts(3).unwrap();
@@ -62,17 +65,132 @@ fn main() {
 
 | 束縛した取引の呼出し | 戻り値と使い方 |
 |---|---|
-| `run(&mut cx, policy)` | 従来の報告。条件未成立は `WouldBlock`。待機登録はせず、待機対応ストアで更新を確定すれば全員に通知する |
+| `run(&mut cx, policy)` | 従来の報告。条件未成立は `WouldBlock`。待機登録はせず、待機対応ストアで更新を確定すれば依存する待機者に通知する |
 | `poll(&mut cx, policy, wait)` | `WaitPoll::Ready(report)` または `Pending(handle)`。一度イベントループへ戻り、起床時に `handle.resume()` する |
 | `run_wait(&mut cx, policy, wait)` | `ParkPort` が休止と起床を担当する。呼出しスレッドを休止してよい場合に使う |
 | `run_async(&mut cx, policy, wait).await` | `WakerPort` が現在のタスクの Waker を保管する。初回 poll から実行し、待機中は executor に制御を返す |
 
 既定のストアに待機領域はない。ストア構築後、共有やハンドルの取得より前に
-`with_waiters::<Q, _>(port)` で1～31枠を選ぶ。ポートの起床先は登録表ごとに専用にする。
+`with_waiters(port)` を呼ぶ。ポートが提供する起床先の数を `db.wait_capacity()` で確認できる。
+1件の待機呼出しは、初回の条件未成立後に枠を取得し、再投入中も含めて終了まで同じ枠を使う。
+実行中に枠は増えない。必要数は同時に待つ呼出しの数で見積もる。
 共有状態 DSL と `pub store` では `bind` を使う。`explicit-layout` のハンドルを使う取引では
 既定ストアに `bind`、待機対応ストアに `bind_wait` を使う。後者でも通常の `run` を使える。
 作業領域は待機中もその呼出しが借用する。別の仕事には別の `Context` を使う。
 待機ハンドルを消費するか Future を破棄すると、同じ作業領域を再利用できる。
+
+### ポートの選択と旧 API からの移行
+
+| 用途 | 構築例 |
+|---|---|
+| ホストの既定容量（256枠、最大256バケット） | `db.with_waiters(HostWait::new())` |
+| ホストで1,024枠を確保 | `db.with_waiters(HostWait::with_capacity(1024)?)` |
+| 256枠で読取先を最大64バケットに分類 | `db.with_waiters(HostWait::with_reader_budget(256, 64)?)` |
+| 64枠の全員通知 | `db.with_waiters(HostWait::with_reader_budget(64, 0)?)` |
+| タイマーやイベントループからポートを借用 | `db.try_with_waiters(&port)?` |
+| 旧 `HostWait::<8>::new()` と同じ枠数を型で指定 | `db.with_waiters::<8, _>(stm_host::HostWaitPort::<8>::new())` |
+
+`HostWait` は実行時に容量を決める型になった。以前の `HostWait<Q>` は
+`HostWaitPort<Q>` に置き換えられる。型に枠数が必要なければ `with_waiters` の型引数も省く。
+ホストは構築時に起床先と登録表をまとめて用意する。`HostWait::new()` は確保に失敗すると panic する。
+確保失敗を扱うには `HostWait::with_capacity` または `with_reader_budget` を使う。
+容量ゼロ、サイズ計算の桁あふれ、確保失敗は
+`stm::WaitInitError` の `ZeroCapacity`、`Overflow`、`Allocation` で区別できる。
+
+同じ起床先には一度に一つのストアだけを接続する。構成の誤りや二重接続を
+エラーとして扱う場合は `try_with_waiters` を使う。静的容量の不一致、領域長の不一致、
+接続中のポートはそれぞれ `CapacityMismatch`、`StorageMismatch`、`AlreadyAttached` となる。
+失敗時も渡したストアとポートを消費する。借用して渡したポートの所有権は呼出し側に残る。
+`with_waiters` はこれらの構築エラーで panic する。
+
+外部の `WaitPort<Q>` には `storage(&self) -> stm::spi::WaitStorageRef<'_>` を追加する。
+静的な実装では、ポートに `stm::spi::WaitStorage<M, WORDS>` を保持し、
+`storage` からそのフィールドの `as_ref()` を返す。M は `Q.div_ceil(32)`、
+WORDS は M とブロック当たりの読取バケット数の積で、全員通知なら0でよい。
+例えば65枠、64バケットには `WaitStorage<3, 192>` を使う。
+ラッパーは `storage()` と `capacity()` を内側のポートに転送する。起床先の実数はポートが
+保証する。例えば33枠と34枠は同じ2ブロックに収まるので、領域長だけでは区別できない。
+旧ポートには二重接続を検出する
+共有状態がないため、任意の借用ポートを自動的に変換するアダプタは提供しない。
+実行時に容量を決める実装は `WaitPort<0>` で `capacity()` を実装し、常に同じ正の値を返す。
+低水準の `WaitRegistry::new` は接続を検査するため `const fn` ではなくなった。
+静的構成ではポートの領域を定数で用意し、起動時に登録表を接続する。
+
+## どの更新で起きるか
+
+たとえば、空のキュー A と B の長さをそれぞれ10人が読んで待っているとする。
+全員が登録後の再確認を済ませ、読取先と書込先を列挙できるとする。
+A への追加で書く**すべてのセル**のバケットが B 側の読取バケットと重ならなければ、
+その追加で起きるのは A を読んだ10人だけである。B 側の再投入枠は残る。
+長さのセル同士が別バケットでも、A の要素を書き込む先が B の長さと衝突すれば両群が起きる。
+同じセルを読んだ人は全員がそのセルの更新の通知対象になる。引数名や別名は区別しない。
+
+`db.wait_capacity()` は同じストアに同時に登録できる枠数 Q、`db.wait_buckets()` は構築時に選んだ
+バケット数 H を返す。H が0なら全員通知となる。固定長版はセル数 N を覆う最小の2のべき乗を
+上限256まで求め、ポートの読者領域に収まるまで半分にする。セル番号を H で割った余りを使うので、
+H が N 以上なら直接対応する。H が小さい場合、例えば H=64 のセル0と64は同じバケットで、
+片方への書込みでも余分な再実行が起こる。
+
+- 1ブロックは32枠。ホストの `with_reader_budget(Q, h)` は各ブロックに h 個の32ビット語を予約する。
+  `new()` と `with_capacity(Q)` は h=256 を使う。[測定例](selective_wakeup_validation.md#ホストの既定値)では
+  既定の256枠で22,624バイトを確保した。空きが多い場合も更新時に全ブロックを調べるので、
+  同時待機数の上限が分かるときは必要な枠数を指定するとよい。
+  h が2のべき乗でなくてもよい。例えば h=63 なら H は最大32になる。H が予約数を下回っても予約は残る。
+  `port.reserved_bytes()` は起床先と登録表のヒープ領域を返し、ポート自身と Waker は含めない。
+- 区画のあるストアは固定部だけに触れる取引も含めて H=0 とする。h=0 を指定すれば読者語の予約を省ける。
+  低水準の `WaitRegistry::new(port)` も全員通知を使う。
+- 外部方式は [AttemptLog](../crates/stm-spi/src/attempt_log.rs) の件数だけでも待機できる。
+  選択的に通知するには `access()` で生きたログを貸し出し、`AttemptAccess` で全セル番号を列挙する。
+  H が正でも、読取先が1件でも不明な待機者は全更新を受け、書込先が1件でも不明な更新は全員に通知する。
+  ログの一部を無視して通知対象を狭めることはない。
+
+次の例ではセル0の更新を待つ。セル1を更新しても、待機者には最後の再投入が残る。
+セル0への書込みが確定すると通常の `run` から通知される。
+
+```rust
+use stm::{Policy, WaitPolicy, WaitPoll, stm_module};
+use stm_backends::Tl2;
+use stm_host::HostWait;
+
+stm_module! {
+    pub mod flags {
+        pub shared { ready: [u32; 2] = [0; 2] }
+        pub transaction wait_for(i: u32) -> u32 {
+            let value = read(ready[i]);
+            check(value != 0);
+            value
+        }
+        pub transaction signal(i: u32) -> u32 {
+            write(ready[i], 1);
+            i
+        }
+    }
+}
+
+fn main() {
+    let db = flags::Stm::<Tl2>::new().unwrap().with_waiters(HostWait::new());
+    assert_eq!(db.wait_buckets(), 2);
+    let policy = Policy::max_attempts(1).unwrap();
+    let wait = WaitPolicy::max_resubmissions(2);
+    let mut reader = flags::Context::<Tl2>::new();
+    let mut writer = flags::Context::<Tl2>::new();
+    let call = flags::wait_for::bind(&db, 0).unwrap();
+    let WaitPoll::Pending(pending) = call.poll(&mut reader, policy, wait) else {
+        panic!("expected to wait for cell 0");
+    };
+    let mut signal = |i| flags::signal::bind(&db, i).unwrap().run(&mut writer, policy).result;
+    assert_eq!(signal(1), Ok(1));
+    assert_eq!(pending.registration().is_armed(), Ok(true));
+    assert_eq!(pending.stats().resubmissions, 1);
+    assert_eq!(signal(0), Ok(0));
+    let WaitPoll::Ready(done) = pending.resume() else {
+        panic!("expected a notification for cell 0");
+    };
+    assert_eq!(done.error, None);
+    assert_eq!(done.last.unwrap().result, Ok(1));
+    assert_eq!(done.stats.resubmissions, 2);
+}
+```
 
 ## 終了理由と上限
 
@@ -97,7 +215,8 @@ fn main() {
 通知も終了理由もなく戻った回数だけを `spurious` に数える。期限切れや取消しによる復帰は含めない。
 上限のない診断値が飽和すると `saturated` が立つ。
 
-通知はストア単位でまとめられる。別の条件の更新で起きても再実行すれば1要求を使う。
+複数のセルが一致しても同じ登録への通知はまとめられる。バケットの衝突や再確認中の更新で
+起きた場合も、再実行すれば1要求を使う。
 通知のない再 poll は再投入を消費しない。更新した値が前と同じでも書込みがあれば通知する。
 読取専用の成功、競合、中止、待機では通知しない。別の消費者が先に取得する場合があり、
 個別の成功や公平性、待ち時間の上限は保証しない。
@@ -132,8 +251,8 @@ stm_module! {
 fn main() {
     use core::{future::Future, pin::pin, task::{Context, Poll, Waker}};
 
-    let port = HostWait::new();
-    let db = jobs::Stm::<Tl2>::new().unwrap().with_waiters::<1, _>(&port);
+    let port = HostWait::with_capacity(1).unwrap();
+    let db = jobs::Stm::<Tl2>::new().unwrap().try_with_waiters(&port).unwrap();
     let mut cx = jobs::Context::<Tl2>::new();
     let policy = Policy::max_attempts(3).unwrap();
     let wait = WaitPolicy::max_resubmissions(2);
@@ -183,29 +302,38 @@ panic、ブロック、失敗し得る確保を伴わないものを使う。
 
 ## 通知を取りこぼさない仕組み
 
-1. 条件が未成立なら本体が共有値を読んだかを控えて試行を中止する。仮書込みやノードの確保・解放を破棄し、
+1. 最上位の条件が未成立なら中止前に共有読取先を要約する。仮書込みやノードの確保・解放を破棄し、
    ロック、参加者枠、読者登録、区画表のガードを返す。待機中は試行を保持しない。
-2. 空き枠に起床先を設定してから通知ビットを立て、同じ入力で取引を最初から実行する。
-   登録前に更新された場合も、この再確認で公開後の値を読める。成功したらこの結果を返す。
-3. 更新者は書込みを確定して STM の資源を返した後、通知ビットをまとめて落とし、対象を全員起こす。
-   再確認中の通知でも、ビットが落ちていれば新たな通知を待たずに再実行できる。
-   ビット確認から休止までの通知を保持するのはポートの役割である。
-4. 待機終了時にはビット、起床先、枠を順に解放する。前の通知が遅れて届いてもビットは再び落とさない。
-   起床先を同期下で取得してから呼ぶまでの間に対象のタスクが終了する可能性をポートで扱う。
+2. 枠と起床先を確保する。選択的起床では再確認中の印 `checking` を付けてから通知ビット `armed`
+   を立てる。閉鎖と解除を確認し、前回の依存を外し、同じ入力で取引を先頭から実行する。
+   登録前の更新は再確認で観測できる。通知後の再投入にも同じ枠と手順を使う。
+3. 選択的起床で再確認後も待つ場合、試行の中止後に今回の読取先をすべて `readers` に登録し、
+   最後に `checking` を外す。監視先が A から B に変わっても、この間はどの更新でも通知される。
+   1件でも読取先が不明なら、その枠は `checking` を残したまま待つ。
+   ここで `armed` を立て直すと再確認中の通知を失うため、消えていれば休止せず再投入する。
+4. 更新者は確定直前に最終書込先を要約し、確定に成功して STM の資源を返した後だけ通知する。
+   各ブロックで先に `checking`、次に書込先の `readers` を読み、その和集合の `armed` を落とす。
+   H=0 または書込先が1件でも不明なら、ブロック内のすべての `armed` を落とす。
+   自分がビットを落とした枠だけに配送する。休止直前の通知を保持するのはポートの役割である。
+5. 待機終了時には通知ビットと依存、起床先、枠を順に解放する。以前の配送だけが遅れて届いても、
+   新しい登録のビットは操作しない。通知対象の読取とビット消去の間に枠が再利用された場合は、
+   この競合1回につき新しい待機者に余分な通知と再投入が1回生じ得る。起床先を取得した後にタスクが終了する場合も
+   ポートが扱う。
 
-コアは `WaitRegistry<P, Q>` ごとに `SeqCst` の `AtomicU32` を2個使う。
-通知世代の一致に頼らず、空き枠の探索は最大 Q 枠で打ち切る。並行して空いた枠を取り逃す場合もある。
-既存のバックエンドを直接拡張する場合は [AttemptLog](../crates/stm-spi/src/attempt_log.rs) が必要になる。
+登録表は32枠ずつのブロックで所有と通知のビットを管理し、受付停止は独立したフラグで管理する。
+操作はすべて `SeqCst`。登録側は通知ビットを立てた後に受付を再確認する。停止側は先に受付を閉じ、
+全ブロックを走査する。走査が済んだブロックで登録が進んでも、停止を見た呼出しは休止しない。
+空き枠の探索は最大 Q 枠で打ち切る。並行して空いた枠を取り逃す場合もある。
 `explicit-layout` の区画版で待機させる場合、所有者の型は `'static` を満たす必要がある。
 ストアや作業領域の借用期間、ポートの借用期間にこの制約はない。明示レイアウトの領域名
-`with_waiters`、`close_waiters`、`waiters_closed` は生成メソッド用に予約されている。
+`with_waiters`、`try_with_waiters`、`wait_capacity`、`wait_buckets`、`close_waiters`、`waiters_closed` は生成メソッド用に予約されている。
 
 ## 区画の追加と保守
 
 [区画の自動拡張](shared.md#ホストでの拡張と回復)と条件待ちは別々に選ぶ。
 待機 API は区画を追加しない。区画不足なら最終要求の不足情報に従って回復する。
 `run_with_growth` は通常の `run` を使うので条件未成立で待機しない。
-待機対応ストアでは、手動と自動のどちらでも更新を確定した利用者取引、区画の予約・公開・取消し、
+区画版の待機対応ストアでは、手動と自動のどちらでも更新を確定した利用者取引、区画の予約・公開・取消し、
 末尾の論理的な切離しが全員に通知する。予約不要の確認、確保だけの処理、物理的な回収だけでは通知しない。
 待機者は再実行時に所属と世代も読み直す。古い参照の誤りは通常の参照エラーとして扱う。
 
@@ -232,4 +360,5 @@ ISR、外側を含む IRQ 禁止中、進行に必要なロックの保持中に
 - [Awkernel 用アダプタ](../ports/awkernel/README.md#非同期タスクの待機)はタスクの Waker を
   固定長の枠に保存し、通知をタスク側に渡す。割込み制御やスケジューラへの接続は移植先が担当する。
 
-[検証結果と測定条件](retry_validation.md)に試験範囲、資源と処理量、未検証の環境をまとめた。
+[選択的起床の検証と測定](selective_wakeup_validation.md)に試験範囲、資源と処理量、未検証の環境をまとめた。
+初版の全員通知については[従来の検証記録](retry_validation.md)を参照。

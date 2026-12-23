@@ -5,6 +5,11 @@
 [自動拡張](#空き不足からの拡張と再投入)には `run_with_growth`、手動の追加や回収には `db.management()` を使う。
 
 固定長と区画版のどちらでも、[条件待ち](../../docs/retry.md)には `HostWait` を使える。
+`HostWait::new()` の既定は256枠で、32枠ごとに256個の読者語を予約する。
+`HostWait::with_capacity(1024)?` で同時待機枠数を指定できる。
+区画版では常に全員に通知するため、`HostWait::with_reader_budget(1024, 0)?` とすれば読者語の予約を省ける。
+[測定例](../../docs/selective_wakeup_validation.md#ホストの既定値)に各構成の費用を示す。
+旧 `HostWait<Q>` は [`HostWaitPort<Q>` に移行](../../docs/retry.md#ポートの選択と旧-api-からの移行)する。
 待機中の取引を起こす更新、タイムアウトと取消し、保守時の受付停止も同ガイドを参照。
 
 次の例は `stm` の `macros` と `stm-backends` の `tl2-bounded` を有効にし、`stm-host` を使う。

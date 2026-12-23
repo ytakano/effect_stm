@@ -27,6 +27,7 @@ impl Attempt {
                 }
             }
             (None, Branch(b)) => self.ops.push(Op::Branch(b)),
+            (None, Summary) => {}
             (None, Read(_) | Write(..) | Abort | Commit) => {
                 self.pending = Some(event);
                 self.committing = event == Commit;
@@ -101,7 +102,7 @@ pub(super) fn failure(trace: &Trace, initial: &[u32], final_words: &[u32]) -> Op
             // These steps do not change the externally visible history.
             // In particular, tentative candidate loads are not read results.
             Atomic(_) => continue,
-            Register | Unregister | Status | Wake | Done => {
+            Storage | Register | Unregister | Status | Wake | Done => {
                 // The port runs outside attempts, including abort cleanup.
                 let last = txs.iter().rev().find(|tx| tx.actor == actor);
                 if last.is_some_and(|tx| tx.end.is_none())
@@ -145,6 +146,57 @@ pub(super) fn failure(trace: &Trace, initial: &[u32], final_words: &[u32]) -> Op
     }
     assert!(txs.iter().all(|tx| tx.end.is_some()));
     (!legal(&txs, initial, Some(final_words))).then_some(trace.len())
+}
+
+// Both programs commit writes. Every non-conflict abort is a retry
+// with a shared read. Check each attempt, including those that fail commit.
+pub(super) fn valid_summaries(trace: &Trace, selective: bool) -> bool {
+    for actor in [Actor::Take, Actor::Put] {
+        let mut failed = false;
+        let mut summary = false;
+        for &(_, event) in trace.iter().filter(|(a, _)| *a == actor) {
+            match event {
+                Commit | Abort => {
+                    if summary != (selective && !failed) {
+                        return false;
+                    }
+                    summary = false;
+                }
+                _ if summary => return false,
+                Summary => summary = true,
+                Begin => failed = false,
+                ReadOut(Err(_)) | Wrote(Err(_)) => failed = true,
+                _ => {}
+            }
+        }
+        if summary {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn summary_belongs_to_the_live_attempt_but_storage_access_must_follow_it() {
+    use Actor::Take;
+    let mut trace = vec![
+        (Take, Begin),
+        (Take, Began(Ok(()))),
+        (Take, Read(0)),
+        (Take, ReadOut(Ok(0))),
+        (Take, Summary),
+        (Take, Abort),
+        (Take, Aborted),
+        (Take, Storage),
+    ];
+    assert_eq!(failure(&trace, &[0], &[0]), None);
+    assert!(valid_summaries(&trace, true));
+    assert!(!valid_summaries(&trace, false));
+    trace.remove(4);
+    assert!(!valid_summaries(&trace, true));
+    assert!(valid_summaries(&trace, false));
+    trace.insert(4, (Take, Storage));
+    assert_eq!(failure(&trace, &[0], &[0]), Some(5));
 }
 
 #[test]
@@ -214,7 +266,7 @@ pub(super) fn valid_choices(trace: &Trace, expect_left: bool) -> bool {
     let mut selected = false;
     let mut phase = Body;
     for &(actor, event) in trace {
-        if actor != Actor::Take || matches!(event, Atomic(_)) {
+        if actor != Actor::Take || matches!(event, Atomic(_) | Summary) {
             continue;
         }
         // After an operation fault or the second restore, only abort

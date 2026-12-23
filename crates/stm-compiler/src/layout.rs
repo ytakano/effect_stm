@@ -87,6 +87,9 @@ impl Layout {
                     field.to_string().as_str(),
                     "with_layout"
                         | "with_waiters"
+                        | "try_with_waiters"
+                        | "wait_capacity"
+                        | "wait_buckets"
                         | "close_waiters"
                         | "waiters_closed"
                         | "into_values"

@@ -8,7 +8,9 @@ use core::future::{Future, poll_fn};
 use core::task::{Poll, Waker};
 use stm_spi::{ParkPort, WaitPort, WakerPort};
 
+mod access;
 mod segmented;
+pub use access::{Access, Buckets, MAX_BUCKETS};
 pub use segmented::SegmentWatch;
 
 pub type ResumeResult<T> = Result<Option<T>, crate::RebaseError>;
@@ -72,10 +74,10 @@ pub struct WaitReport<T> {
 }
 
 /// One completed request. Only an explicit condition wait sets retry.
-/// The boolean records whether the body added any shared read dependency.
-pub struct Request<T> {
+/// Ordinary stores keep the original compact retry flag.
+pub struct Request<T, D = Access> {
     pub report: T,
-    pub retry: Option<bool>,
+    pub retry: Option<D>,
 }
 
 impl<T> UserReport for Report<T> {
@@ -90,16 +92,20 @@ impl<T> UserReport for Report<T> {
 
 /// Generated ordinary calls check admission before their first attempt.
 pub trait Admission {
+    type Dependency;
     fn closed(&self) -> bool;
 }
 
 /// Only generated executors use this interface with live attempts.
 pub trait Watch<A: Attempt>: Admission {
     fn reads(&self, tx: &A) -> usize;
+    fn dependency(&self, tx: &A, initial: usize) -> Self::Dependency;
     fn commit(&self, tx: A) -> Result<(), Fault>;
 }
 
 impl Admission for NoWait {
+    type Dependency = bool;
+
     #[inline]
     fn closed(&self) -> bool {
         false
@@ -113,12 +119,19 @@ impl<A: Attempt> Watch<A> for NoWait {
     }
 
     #[inline]
+    fn dependency(&self, _: &A, _: usize) -> bool {
+        false
+    }
+
+    #[inline]
     fn commit(&self, tx: A) -> Result<(), Fault> {
         tx.commit()
     }
 }
 
 impl<P: WaitPort<Q>, const Q: usize> Admission for WaitRegistry<P, Q> {
+    type Dependency = Access;
+
     #[inline]
     fn closed(&self) -> bool {
         self.is_closed()
@@ -132,18 +145,23 @@ impl<P: WaitPort<Q>, const Q: usize, A: AttemptLog> Watch<A> for WaitRegistry<P,
     }
 
     #[inline]
+    fn dependency(&self, tx: &A, initial: usize) -> Access {
+        Access::reads(tx, initial, self.bucket_count())
+    }
+
+    #[inline]
     fn commit(&self, tx: A) -> Result<(), Fault> {
-        let updated = tx.write_count() != 0;
+        let writes = Access::writes(&tx, self.bucket_count());
         tx.commit()?;
         // Commit consumed the attempt and released the STM resources.
-        if updated {
-            self.notify();
-        }
+        self.notify_writes(writes);
         Ok(())
     }
 }
 
 impl<H: Admission + ?Sized> Admission for &H {
+    type Dependency = H::Dependency;
+
     #[inline]
     fn closed(&self) -> bool {
         H::closed(self)
@@ -154,6 +172,11 @@ impl<A: Attempt, H: Watch<A> + ?Sized> Watch<A> for &H {
     #[inline]
     fn reads(&self, tx: &A) -> usize {
         H::reads(self, tx)
+    }
+
+    #[inline]
+    fn dependency(&self, tx: &A, initial: usize) -> Self::Dependency {
+        H::dependency(self, tx, initial)
     }
 
     #[inline]
@@ -180,8 +203,8 @@ pub struct WaitPending<'a, P: WaitPort<Q>, const Q: usize, F, T> {
 }
 
 impl<T: UserReport> WaitReport<T> {
-    // Return true only if another complete request may be submitted.
-    fn record(&mut self, request: Request<T>, wait: WaitPolicy) -> bool {
+    // Keep dependencies only if another complete request may be submitted.
+    fn record(&mut self, request: Request<T>, wait: WaitPolicy) -> Option<Access> {
         let (attempts, conflicts) = request.report.counts();
         // At most 2^32 requests, each with at most 2^32 - 1 attempts.
         self.stats.attempts += u64::from(attempts);
@@ -190,16 +213,14 @@ impl<T: UserReport> WaitReport<T> {
             self.stats.resubmissions += 1;
         }
         self.last = Some(request.report);
-        let Some(dependency) = request.retry else {
-            return false;
-        };
+        let dependency = request.retry?;
         self.stats.retries += 1;
-        if !dependency {
+        if dependency == Access::Empty {
             self.error = Some(WaitError::EmptyReadSet);
         } else if self.stats.resubmissions == wait.limit {
             self.error = Some(WaitError::ResubmissionLimit);
         }
-        self.error.is_none()
+        self.error.is_none().then_some(dependency)
     }
 
     fn stop(mut self, error: WaitError) -> Self {
@@ -233,7 +254,7 @@ fn start<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserRe
     if registry.closed() {
         return WaitPoll::Ready(report.stop(WaitError::Maintenance));
     }
-    if !report.record(request(), wait) {
+    if report.record(request(), wait).is_none() {
         return WaitPoll::Ready(report);
     }
     let registration = match register() {
@@ -306,9 +327,10 @@ impl<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport
     // maintenance and interruption. Recheck even if the bit was just cleared.
     fn recheck(mut self, defer: Option<&Waker>) -> WaitPoll<'a, P, Q, F, T> {
         loop {
-            if !self.report.record((self.request)(), self.wait) {
+            let Some(reads) = self.report.record((self.request)(), self.wait) else {
                 return WaitPoll::Ready(self.report);
-            }
+            };
+            self.registration.publish(reads);
             match self.registration.is_armed() {
                 Err(error) => return WaitPoll::Ready(self.report.stop(error)),
                 Ok(true) => return self.suspend(),

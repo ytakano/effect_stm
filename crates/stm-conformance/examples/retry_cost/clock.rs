@@ -74,4 +74,7 @@ impl<A: AttemptLog> AttemptLog for Tx<A> {
     fn write_count(&self) -> usize {
         self.0.write_count()
     }
+    fn access(&self) -> Option<&(impl stm::AttemptAccess + ?Sized)> {
+        self.0.access()
+    }
 }

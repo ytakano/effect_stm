@@ -20,7 +20,7 @@ def empty(graph):
 
 def producer(graph, early):
     def notify():
-        # Q=1 and no close. fetch_and(CLOSED) always stores zero.
+        # The broadcast RMW clears the only armed bit. No closure.
         graph.rmw(1, "armed", Int("old"), 0)
         return graph.threads[1][-1]
 

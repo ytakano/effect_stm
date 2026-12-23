@@ -5,6 +5,7 @@ use stm_spi::WaitInterrupt;
 
 #[derive(Default)]
 struct Port {
+    storage: stm_spi::WaitStorage<1, 32>,
     registrations: Cell<usize>,
     live: Cell<bool>,
     in_attempt: Cell<bool>,
@@ -14,6 +15,11 @@ struct Port {
 }
 
 impl WaitPort<1> for Port {
+    fn storage(&self) -> stm_spi::WaitStorageRef<'_> {
+        assert!(!self.in_attempt.get());
+        self.storage.as_ref()
+    }
+
     fn register(&self, _: usize) {
         assert!(!self.live.replace(true));
         self.registrations.set(self.registrations.get() + 1);
@@ -56,7 +62,7 @@ fn retry() -> Request<Report<u32>> {
             attempts: 3,
             conflicts: 2,
         },
-        retry: Some(true),
+        retry: Some(Access::All),
     }
 }
 
@@ -149,7 +155,7 @@ fn widen_before_adding_the_initial_request() {
     let mut final_request = retry();
     final_request.report.attempts = u32::MAX;
     final_request.report.conflicts = u32::MAX - 1;
-    assert!(!report.record(final_request, wait));
+    assert!(report.record(final_request, wait).is_none());
     assert_eq!(report.error, Some(WaitError::ResubmissionLimit));
     assert_eq!(report.stats.attempts, upper);
     assert_eq!(report.stats.conflicts, upper - (1 << 32));
@@ -163,8 +169,8 @@ fn no_registration_on_terminal_failure_empty_set_or_zero_limit() {
     let registry = WaitRegistry::new(Port::default());
     for (reason, error) in [
         (None, None),
-        (Some(false), Some(WaitError::EmptyReadSet)),
-        (Some(true), Some(WaitError::ResubmissionLimit)),
+        (Some(Access::Empty), Some(WaitError::EmptyReadSet)),
+        (Some(Access::All), Some(WaitError::ResubmissionLimit)),
     ] {
         let WaitPoll::Ready(report) =
             poll(&registry, WaitPolicy::max_resubmissions(0), || Request {
@@ -327,7 +333,16 @@ impl Attempt for Tx<'_> {
         self.outcome
     }
     fn abort(self) {
-        unreachable!()
+        self.port.in_attempt.set(false);
+    }
+}
+
+impl crate::AttemptAccess for Tx<'_> {
+    fn read_slot(&self, index: usize) -> Option<usize> {
+        (index == 0).then_some(0)
+    }
+    fn write_slot(&self, index: usize) -> Option<usize> {
+        (index < self.writes).then_some(index)
     }
 }
 
@@ -337,6 +352,9 @@ impl AttemptLog for Tx<'_> {
     }
     fn write_count(&self) -> usize {
         self.writes
+    }
+    fn access(&self) -> Option<&(impl crate::AttemptAccess + ?Sized)> {
+        Some(self)
     }
 }
 
@@ -371,8 +389,21 @@ fn completed_update_wins_over_a_late_interruption() {
 
 #[test]
 fn only_successful_writes_notify_after_release() {
-    let registry = WaitRegistry::new(Port::default());
-    let handle = registry.register().unwrap();
+    let registry = WaitRegistry::try_with_cells(Port::default(), Some(8)).unwrap();
+    let mut handle = registry.register().unwrap();
+    let port = registry.port();
+    port.in_attempt.set(true);
+    let tx = Tx {
+        port,
+        writes: 0,
+        outcome: Ok(()),
+    };
+    let reads = Watch::dependency(&&registry, &tx, 0);
+    assert!(matches!(reads, Access::Buckets(_)));
+    assert_eq!(Watch::dependency(&&registry, &tx, 1), Access::Empty);
+    assert!(!Watch::dependency(&NoWait, &tx, 0));
+    tx.abort();
+    handle.publish(reads);
     let conflict = Err(Fault::Conflict(ConflictReason::Validation));
     for (writes, outcome, armed) in [(0, Ok(()), true), (1, conflict, true), (1, Ok(()), false)] {
         let port = registry.port();

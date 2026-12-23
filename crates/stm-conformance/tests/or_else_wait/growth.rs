@@ -1,4 +1,6 @@
-use super::{Failure, Host, HostWait, WAIT, WaitError, WaitPoll, backends, check_stats, policy};
+use super::{
+    Failure, Host, HostWaitPort, WAIT, WaitError, WaitPoll, backends, check_stats, policy,
+};
 use stm::SegmentedError;
 use stm_host::{GrowthPolicy, GrowthStatus, Manager, Spare, TrimOutcome, run_with_growth};
 
@@ -127,7 +129,7 @@ fn empty_full_and_fixed_node_exhaustion_neither_switch_nor_grow() {
         assert!(db.into_values().unwrap().pinned().eq([17, 17]));
     });
     type Injected = Mirror<stm_backends::GlobalLock, true>;
-    let db = store!(Injected).with_waiters::<1, _>(HostWait::new());
+    let db = store!(Injected).with_waiters::<1, _>(HostWaitPort::new());
     let mut cx = Context::<Injected>::new();
     let mut manager = Manager::new(policy()).unwrap();
     let fixed = run_with_growth(
@@ -160,7 +162,7 @@ fn empty_full_and_fixed_node_exhaustion_neither_switch_nor_grow() {
 fn only_primary_shortages_reach_growth_on_either_side() {
     use lists::*;
     backends::for_backends!(B => {
-        let port = HostWait::new();
+        let port = HostWaitPort::new();
         let db = store!(B).with_waiters::<1, _>(&port);
         let mut cx = Context::<B>::new();
         let mut manager = Manager::new(policy()).unwrap();
@@ -192,7 +194,7 @@ fn only_primary_shortages_reach_growth_on_either_side() {
 fn pending_does_not_pin_a_node_or_its_table_across_trim_and_republication() {
     use lists::*;
     backends::for_backends!(B => {
-        let port = HostWait::new();
+        let port = HostWaitPort::new();
         let db = store!(B).with_waiters::<1, _>(&port);
         let mut cx = Context::<B>::new();
         let empty = ready!(table_only::bind(&db).unwrap().poll(&mut cx, policy(), WAIT));

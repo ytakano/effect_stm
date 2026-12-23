@@ -21,7 +21,7 @@ use stm::{
     AttemptLog, Backend, WaitPolicy, WaitPoll, WaitRegistry, WaitStats,
     spi::{ParkPort, WaitInterrupt, WaitPort},
 };
-use stm_host::HostWait;
+use stm_host::HostWaitPort;
 use ticks::{Context, Stm, publish, watch};
 
 const Q: usize = 4;
@@ -41,7 +41,7 @@ fn distribution(backend: &str, case: &str, mut times: Vec<u128>) {
 }
 
 fn registration(n: u32) {
-    let registry = WaitRegistry::new(HostWait::<Q>::new());
+    let registry = WaitRegistry::new(HostWaitPort::<Q>::new());
     let mut register = Vec::with_capacity(n as usize);
     let mut release = Vec::with_capacity(n as usize);
     for _ in 0..n {
@@ -64,7 +64,7 @@ where
     let disabled = Stm::<B>::new().unwrap();
     let db = Stm::<B>::new()
         .unwrap()
-        .with_waiters::<Q, _>(HostWait::new());
+        .with_waiters::<Q, _>(HostWaitPort::new());
     let mut cx = Context::<B>::new();
     let p = policy();
     ordinary::updates::<B>("zero", n, |epoch| {
@@ -73,15 +73,15 @@ where
     assert_eq!(db.into_values().epoch, 2 * n);
     let db = Stm::<B>::new()
         .unwrap()
-        .with_waiters::<Q, _>(HostWait::new());
+        .with_waiters::<Q, _>(HostWaitPort::new());
     let future = watch::bind(&db, 1).unwrap().run_async(&mut cx, p, WAIT);
     println!(
         "size backend={} slots={Q} ordinary={} enabled={} registry={} port={} context={} future={}",
         B::ID,
         size_of_val(&disabled),
         size_of_val(&db),
-        size_of::<WaitRegistry<HostWait<Q>, Q>>(),
-        size_of::<HostWait<Q>>(),
+        size_of::<WaitRegistry<HostWaitPort<Q>, Q>>(),
+        size_of::<HostWaitPort<Q>>(),
         size_of::<Context<B>>(),
         size_of_val(&future)
     );
@@ -167,7 +167,7 @@ where
 {
     let db = Stm::<B>::new()
         .unwrap()
-        .with_waiters::<Q, _>(HostWait::new());
+        .with_waiters::<Q, _>(HostWaitPort::new());
     let mut writer = Context::<B>::new();
     let mut readers: [_; Q] = std::array::from_fn(|_| Context::<B>::new());
     let p = policy();
@@ -247,11 +247,14 @@ where
 
 // The publisher may run just before or after the OS parks the reader.
 struct Ready {
-    host: HostWait<1>,
+    host: HostWaitPort<1>,
     signal: mpsc::SyncSender<()>,
     sent: AtomicBool,
 }
 impl WaitPort<1> for Ready {
+    fn storage(&self) -> stm::spi::WaitStorageRef<'_> {
+        self.host.storage()
+    }
     fn register(&self, slot: usize) {
         self.sent.store(false, SeqCst);
         self.host.register(slot);
@@ -317,7 +320,7 @@ fn threaded(n: u32, cpus: Option<(u32, u32)>) {
     let limit = Duration::from_secs(10);
     let (signal, parked) = mpsc::sync_channel(1);
     let port = Ready {
-        host: HostWait::with_timeout(limit),
+        host: HostWaitPort::with_timeout(limit),
         signal,
         sent: AtomicBool::new(false),
     };

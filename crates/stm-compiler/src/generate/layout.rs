@@ -199,10 +199,17 @@ pub(super) fn storage(
             watch: H,
         }
         impl<B:#rt::Backend,const N:#p::usize,P,D> Stm<B,{N},P,D> {
+            /// Attach a dedicated port. Panics if its storage is invalid or busy.
             pub fn with_waiters<const Q:#p::usize,T:#rt::spi::WaitPort<{Q}>>(
                 self,port:T
             ) -> Stm<B,{N},P,D,#rt::WaitRegistry<T,{Q}>> {
-                Stm{store:self.store,layout:self.layout,watch:#rt::WaitRegistry::new(port)}
+                self.try_with_waiters(port).expect("invalid or busy wait port")
+            }
+            /// Consume this store and attach a port with preallocated storage.
+            pub fn try_with_waiters<const Q:#p::usize,T:#rt::spi::WaitPort<{Q}>>(
+                self,port:T
+            ) -> #rt::__core::result::Result<Stm<B,{N},P,D,#rt::WaitRegistry<T,{Q}>>, #rt::WaitInitError> {
+                #rt::__core::result::Result::Ok(Stm{store:self.store,layout:self.layout,watch:#rt::WaitRegistry::try_with_cells(port,#rt::__core::option::Option::Some(N))?})
             }
         }
         impl<B:#rt::Backend,const N:#p::usize,P,D,const __Q:#p::usize,__Port:#rt::spi::WaitPort<{__Q}>>
@@ -348,10 +355,17 @@ fn segmented_owner(values: &Values, rt: &TokenStream) -> TokenStream {
         pub struct SegNodes<O,D,H> { owner:O, layout:#marker<fn()->D>, watch:H }
         pub type Segmented<O,D>=SegNodes<O,D,#rt::NoWait>;
         impl<O,D> Segmented<O,D> {
+            /// Attach a dedicated port. Panics if its storage is invalid or busy.
             pub fn with_waiters<const Q:#p::usize,P:#rt::spi::WaitPort<{Q}>>(
                 self,port:P
             ) -> SegNodes<O,D,#rt::WaitRegistry<P,{Q}>> {
-                SegNodes{owner:self.owner,layout:self.layout,watch:#rt::WaitRegistry::new(port)}
+                self.try_with_waiters(port).expect("invalid or busy wait port")
+            }
+            /// Consume this store and attach a port with preallocated storage.
+            pub fn try_with_waiters<const Q:#p::usize,P:#rt::spi::WaitPort<{Q}>>(
+                self,port:P
+            ) -> #rt::__core::result::Result<SegNodes<O,D,#rt::WaitRegistry<P,{Q}>>, #rt::WaitInitError> {
+                #rt::__core::result::Result::Ok(SegNodes{owner:self.owner,layout:self.layout,watch:#rt::WaitRegistry::try_new(port)?})
             }
         }
         impl<S,D,const __Q:#p::usize,__Port:#rt::spi::WaitPort<{__Q}>>

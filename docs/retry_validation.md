@@ -1,5 +1,9 @@
 # 条件待ちの検証と測定
 
+このページは RT1〜RT8 の全員通知版の記録である。掲載した型名、容量、命令数、
+割り当て区間、再現例は当時の構成に対応する。現行の [API と移行方法](retry.md) および
+[選択的起床の検証と測定](selective_wakeup_validation.md) を参照。
+
 [利用ガイド](retry.md)の `poll`、`run_wait`、`run_async` を[実装仕様](../plan/retry.md)に沿って検査した。
 通常の `run` は待機登録を行わず、待機対応ストアで更新を確定した場合は同じストアで通知ビットが立っている全枠に通知する。
 対応する版数幅は6方式で32・64ビット、Global Lock は両構成で共通。
@@ -172,14 +176,15 @@ p95 と p99 は1,467 ns だった。上の登録・解除の各 p50 も1,397 ns 
 
 [利用ガイド](retry.md#1枠のイベントループ)と同じ依存関係で次の例を `src/main.rs` に置き、
 `cargo +stable build --release` 後に `taskset -c 0` で生成された実行ファイルを3回起動した。
+現行版でも同じ操作を確認できるよう、この例のポート型は移行後の名前にした。
 
 ```rust
 use std::{hint::black_box, time::Instant};
 use stm::WaitRegistry;
-use stm_host::HostWait;
+use stm_host::HostWaitPort;
 
 fn main() {
-    let registry = WaitRegistry::new(HostWait::<4>::new());
+    let registry = WaitRegistry::new(HostWaitPort::<4>::new());
     const N: usize = 10_000;
     let mut times = Vec::with_capacity(N);
     for _ in 0..N {
@@ -311,7 +316,8 @@ cargo +stable build --locked -p stm-conformance --example retry_alloc
 gdb -q -nx -batch -x verification/retry/alloc.gdb target/debug/examples/retry_alloc
 ```
 
-[計測スクリプト](../verification/retry/alloc.gdb)は、開始と終了の目印の間で Rust のアロケータ関数に入った回数を数え、全18区間の実測値と正常終了を検査する。各行で複数区間をまとめた場合は1区間ごとの回数を示す。
+当時の計測では、開始と終了の目印の間で Rust のアロケータ関数に入った回数を数え、全18区間の実測値と正常終了を検査した。各行で複数区間をまとめた場合は1区間ごとの回数を示す。
+現行の[計測スクリプト](../verification/retry/alloc.gdb)はポートの解放を加えた[19区間](selective_wakeup_validation.md#ホストの割り当て)を検査する。
 
 | 区間 | alloc | alloc_zeroed | realloc | dealloc |
 | --- | ---: | ---: | ---: | ---: |

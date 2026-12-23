@@ -3,7 +3,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering::SeqCst},
     task::Waker,
 };
-use stm::spi::{WaitPort, WakerPort};
+use stm::spi::{WaitPort, WaitStorage, WaitStorageRef, WakerPort};
 
 /// One initially empty, synchronized task destination. The OS supplies
 /// preemption-safe exclusion across CPUs. The lock must be released on return.
@@ -16,12 +16,15 @@ pub trait Slot {
     fn with<T>(&self, access: impl FnOnce(&mut Option<Waker>) -> T) -> T;
 }
 
+/// Supply `M = Q.div_ceil(32)` blocks and `WORDS = M * buckets` reader words.
+/// A zero reader budget selects broadcast notifications.
 /// The scheduler supplies a retained, nonblocking signal to its dispatcher.
 /// The signal must not allocate, panic or invoke task code. The dispatcher
 /// must eventually run, even when a signal arrives just before it goes idle.
-pub struct Tasks<L, D, const Q: usize> {
+pub struct Tasks<L, D, const Q: usize, const M: usize = 1, const WORDS: usize = 0> {
     slots: [L; Q],
-    ready: AtomicU32,
+    storage: WaitStorage<M, WORDS>,
+    ready: [AtomicU32; M],
     signal: D,
 }
 
@@ -34,54 +37,79 @@ pub enum Context {
     LockHeld,
 }
 
-impl<L: Slot, D: Fn(), const Q: usize> Tasks<L, D, Q> {
+impl<L: Slot, D: Fn(), const Q: usize, const M: usize, const WORDS: usize>
+    Tasks<L, D, Q, M, WORDS>
+{
     pub const fn new(slots: [L; Q], signal: D) -> Self {
-        const { assert!(Q >= 1 && Q <= 31) };
+        const {
+            assert!(Q > 0 && M == Q.div_ceil(32));
+            assert!(WORDS.is_multiple_of(M));
+        }
         Self {
             slots,
-            ready: AtomicU32::new(0),
+            storage: WaitStorage::new(),
+            ready: [const { AtomicU32::new(0) }; M],
             signal,
         }
     }
 
-    /// Drain one batch in task context. Reentrant signals remain pending
-    /// for the next batch. An old batch can only cause a spurious wake.
+    /// Take each block once in task context. Signals for a block already
+    /// taken remain pending for the next pass. An old batch can only cause
+    /// a spurious wake.
     pub fn dispatch(&self, context: Context) -> Result<usize, Context> {
         if context != Context::Task {
             return Err(context);
         }
-        let mut ready = self.ready.swap(0, SeqCst);
         let mut delivered = 0;
-        while ready != 0 {
-            let slot = ready.trailing_zeros() as usize;
-            ready &= ready - 1;
-            let owned = self.slots[slot].with(|target| target.clone());
-            if let Some(waker) = owned {
-                waker.wake();
-                delivered += 1;
+        for (block, word) in self.ready.iter().enumerate() {
+            let mut ready = word.swap(0, SeqCst);
+            while ready != 0 {
+                let slot = block * 32 + ready.trailing_zeros() as usize;
+                ready &= ready - 1;
+                let owned = self.slots[slot].with(|target| target.clone());
+                if let Some(waker) = owned {
+                    waker.wake();
+                    delivered += 1;
+                }
             }
         }
         Ok(delivered)
     }
+
+    fn clear_ready(&self, slot: usize) {
+        self.ready[slot / 32].fetch_and(!(1 << (slot % 32)), SeqCst);
+    }
 }
 
-impl<L: Slot, D: Fn(), const Q: usize> WaitPort<Q> for Tasks<L, D, Q> {
+impl<L: Slot, D: Fn(), const Q: usize, const M: usize, const WORDS: usize> WaitPort<Q>
+    for Tasks<L, D, Q, M, WORDS>
+{
+    fn storage(&self) -> WaitStorageRef<'_> {
+        self.storage.as_ref()
+    }
+
     fn register(&self, slot: usize) {
-        self.ready.fetch_and(!(1 << slot), SeqCst);
+        self.clear_ready(slot);
     }
 
     fn unregister(&self, slot: usize) {
-        self.ready.fetch_and(!(1 << slot), SeqCst);
+        self.clear_ready(slot);
         drop(self.slots[slot].with(Option::take));
     }
 
     fn wake(&self, slot: usize) {
-        self.ready.fetch_or(1 << slot, SeqCst);
+        // A direct caller must not queue a padding bit for the dispatcher.
+        if slot >= Q {
+            return;
+        }
+        self.ready[slot / 32].fetch_or(1 << (slot % 32), SeqCst);
         (self.signal)();
     }
 }
 
-impl<L: Slot, D: Fn(), const Q: usize> WakerPort<Q> for Tasks<L, D, Q> {
+impl<L: Slot, D: Fn(), const Q: usize, const M: usize, const WORDS: usize> WakerPort<Q>
+    for Tasks<L, D, Q, M, WORDS>
+{
     fn register_waker(&self, slot: usize, waker: &Waker) {
         let next = waker.clone();
         drop(self.slots[slot].with(|target| target.replace(next)));

@@ -158,10 +158,17 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
         #[doc(hidden)]
         pub type __Database<S>=__Store<S,<S as __View>::Hook>;
         impl<S:__c::Storage> __Db<S> {
+            /// Attach a dedicated port. Panics if its storage is invalid or busy.
             pub fn with_waiters<const Q:__p::usize,P:#rt::spi::WaitPort<{Q}>>(
                 self,port:P
             ) -> __Database<__Waiting<S,P,{Q}>> {
-                __Store(self.0,#rt::WaitRegistry::new(port))
+                self.try_with_waiters(port).expect("invalid or busy wait port")
+            }
+            /// Consume this store and attach a port with preallocated storage.
+            pub fn try_with_waiters<const Q:__p::usize,P:#rt::spi::WaitPort<{Q}>>(
+                self,port:P
+            ) -> #rt::__core::result::Result<__Database<__Waiting<S,P,{Q}>>, #rt::WaitInitError> {
+                #rt::__core::result::Result::Ok(__Store(self.0,#rt::WaitRegistry::try_with_cells(port, S::FIXED_CELLS)?))
             }
         }
         impl<S:__c::Storage,const __Q:__p::usize,__Port:#rt::spi::WaitPort<{__Q}>>
@@ -760,7 +767,7 @@ fn transaction(
                 fn body<A:#rt::Attempt #branch,const M:__p::bool>(&self,tx:&mut __c::Tx<'_,A,M>)->__r<#output,__exit<__c::Failure>>{#body}
                 fn run_inner<const R:__p::usize,const W:__p::usize,const M:__p::bool>(
                     &self,cx:&mut #context,policy:#rt::Policy
-                )->#rt::retry::Request<#report> #watch {
+                )->#rt::retry::Request<#report, <S::Hook as #rt::retry::Admission>::Dependency> #watch {
                     use #rt::__core::option::Option::{None,Some};
                     let db=&self.db.0;
                     let mut retries=<__c::Retries as #rt::__core::default::Default>::default();
@@ -777,7 +784,7 @@ fn transaction(
                                     __r::Err(exit)=>{
                                         if exit==__exit::Failure(__c::Failure::PoolExhausted){shortage=tx.shortage(db.owner_id());}
                                         if let __exit::Retry=exit {
-                                            retry=Some(#rt::retry::Watch::reads(&self.db.1,&attempt)>before);
+                                            retry=Some(#rt::retry::Watch::dependency(&self.db.1,&attempt,before));
                                         }
                                         #rt::Attempt::abort(attempt);
                                         __r::Err(exit.into_error(__c::Failure::Stm(#rt::Fault::WouldBlock)))
@@ -799,7 +806,7 @@ fn transaction(
                     #closed
                     self.request(cx,policy).report
                 }
-                fn request<const R:__p::usize,const W:__p::usize>(&self,cx:&mut #context,policy:#rt::Policy)->#rt::retry::Request<#report> #watch {
+                fn request<const R:__p::usize,const W:__p::usize>(&self,cx:&mut #context,policy:#rt::Policy)->#rt::retry::Request<#report, <S::Hook as #rt::retry::Admission>::Dependency> #watch {
                     if policy.instruction_budget()>=K {
                         self.run_inner::<R,W,false>(cx,policy)
                     } else {

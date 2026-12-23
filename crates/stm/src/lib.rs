@@ -21,8 +21,8 @@ pub use segmented::{Indexed, PoolOwner, SegmentedError, SegmentedPolicy, Segment
 pub use wait::{NoWait, Notify, WaitError, WaitHandle, WaitRegistry};
 
 pub use stm_spi::{
-    Attempt, AttemptLog, Backend, BranchWrites, ConflictReason, Counters, Fault, Rebase,
-    RebaseError,
+    Attempt, AttemptAccess, AttemptLog, Backend, BranchWrites, ConflictReason, Counters, Fault,
+    Rebase, RebaseError, WaitInitError,
 };
 
 /// Low-level contracts for backends and generated code. These physical

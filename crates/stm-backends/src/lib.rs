@@ -93,6 +93,10 @@ macro_rules! impl_log_access {
             fn write_count(&self) -> usize {
                 self.scratch.log.writes().len()
             }
+
+            fn access(&self) -> Option<&(impl stm_spi::AttemptAccess + ?Sized)> {
+                Some(&self.scratch.log)
+            }
         }
 
         impl<const N: usize, const R: usize, const W: usize, $($params)*>

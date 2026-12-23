@@ -226,6 +226,8 @@ impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
 
 #[doc(hidden)]
 pub trait Storage: 'static {
+    /// Set only for stores whose slots keep their identity across attempts.
+    const FIXED_CELLS: Option<usize> = None;
     type Backend: Backend;
     type Tx<'a, const R: usize, const W: usize>: Attempt
     where
@@ -272,6 +274,7 @@ impl<B: Backend, const N: usize> Fixed<B, N> {
     }
 }
 impl<B: Backend, const N: usize> Storage for Fixed<B, N> {
+    const FIXED_CELLS: Option<usize> = Some(N);
     type Backend = B;
     type Tx<'a, const R: usize, const W: usize> = B::Tx<'a, N, R, W>;
     fn begin<'a, const R: usize, const W: usize>(
@@ -307,6 +310,7 @@ impl<B: Backend, const N: usize, const P: usize, const C: usize, const D: usize>
 impl<B: Backend, const N: usize, const P: usize, const C: usize, const D: usize> Storage
     for Static<B, N, P, C, D>
 {
+    const FIXED_CELLS: Option<usize> = Some(N);
     type Backend = B;
     type Tx<'a, const R: usize, const W: usize> = B::Tx<'a, N, R, W>;
     fn begin<'a, const R: usize, const W: usize>(

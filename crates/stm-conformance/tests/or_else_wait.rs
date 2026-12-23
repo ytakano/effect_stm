@@ -24,7 +24,7 @@ use stm::{
     spi::{ParkPort, WaitInterrupt, WaitPort},
 };
 use stm_backends::model::{Global, Observer, Step};
-use stm_host::{Host, HostWait};
+use stm_host::{Host, HostWaitPort};
 
 const WAIT: WaitPolicy = WaitPolicy::max_resubmissions(2);
 
@@ -57,7 +57,7 @@ mod growth;
 
 stm::stm_module! {
     pub mod deps {
-        pub shared { prefix: u32 = 0, left: u32 = 0, right: u32 = 0 }
+        pub shared { prefix: u32 = 0, left: u32 = 0, right: u32 = 0, noise: u32 = 0 }
         pub transaction block(p: bool, l: bool, r: bool, duplicate: bool) -> u32 {
             if p { read(prefix); }
             or_else({
@@ -73,6 +73,21 @@ stm::stm_module! {
                 retry();
             })
         }
+        pub transaction discard() -> u32 {
+            or_else({
+                write(left, 99);
+                retry();
+            }, {
+                write(noise, read(noise) + 1);
+                read(noise)
+            })
+        }
+        pub transaction touch(slot: u32) -> u32 {
+            if slot == 0 { write(prefix, 0); }
+            if slot == 1 { write(left, 0); }
+            if slot == 2 { write(right, 0); }
+            slot
+        }
     }
 }
 
@@ -80,7 +95,7 @@ stm::stm_module! {
 fn abort_keeps_the_union_of_observations_and_discards_both_write_sets() {
     use deps::*;
     use logged::{Event, Logged};
-    let port = HostWait::new();
+    let port = HostWaitPort::new();
     let db = Stm::<Logged>::new().unwrap().with_waiters::<1, _>(&port);
     let mut cx = Context::<Logged>::new();
     for (p, l, r, duplicate, slots) in [
@@ -147,12 +162,53 @@ fn abort_keeps_the_union_of_observations_and_discards_both_write_sets() {
     assert_eq!(db.into_values().prefix, 0);
 }
 
+#[test]
+fn only_shared_reads_in_the_prefix_and_both_branches_match_committed_writes() {
+    use deps::*;
+    backends::for_backends!(B => {
+        let port = HostWaitPort::<1>::new();
+        let db = Stm::<B>::new().unwrap().with_waiters(&port);
+        assert_eq!(db.wait_buckets(), 4);
+        let mut cx = Context::<B>::new();
+        let mut writer = Context::<B>::new();
+        let empty = ready!(block::bind(&db, false, false, false, false)
+            .unwrap().poll(&mut cx, policy(), WAIT));
+        assert_eq!(empty.error, Some(WaitError::EmptyReadSet));
+        assert!(port.ticket(0).is_none());
+        for slot in 0..3 {
+            let handle = pending!(block::bind(&db, true, true, true, false)
+                .unwrap().poll(&mut cx, policy(), WAIT));
+            // A real commit writes noise, but its left-side write was rolled back.
+            let discarded = discard::bind(&db).unwrap().run_metered(&mut writer, policy());
+            assert_eq!(discarded.result, Ok(slot + 1));
+            assert_eq!(handle.registration().is_armed(), Ok(true));
+            let update = touch::bind(&db, slot).unwrap().run(&mut writer, policy());
+            assert_eq!(update.result, Ok(slot));
+            assert_eq!(handle.registration().is_armed(), Ok(false));
+            let report = ready!(handle.resume());
+            assert_eq!(report.error, Some(WaitError::ResubmissionLimit));
+            assert_eq!(report.last.unwrap().result, Err(Failure::Stm(Fault::WouldBlock)));
+            assert_eq!((report.stats.retries, report.stats.resubmissions), (3, 2));
+            assert!(port.ticket(0).is_none());
+        }
+        // Reuse the same slot without reading prefix before its pending writes.
+        let handle = pending!(block::bind(&db, false, true, true, false)
+            .unwrap().poll(&mut cx, policy(), WAIT));
+        assert_eq!(touch::bind(&db, 0).unwrap().run(&mut writer, policy()).result, Ok(0));
+        assert_eq!(handle.registration().is_armed(), Ok(true));
+        assert_eq!(handle.cancel().error, Some(WaitError::Cancelled));
+        let values = db.into_values();
+        assert_eq!((values.prefix, values.left, values.right, values.noise), (0, 0, 0, 3));
+    });
+}
+
 macro_rules! queues {
     ($name:ident, $($attrs:tt)*) => {
         stm::stm_module! {
             pub mod $name {
                 pub shared {
                     taken: u32 = 0,
+                    noise: u32 = 0,
                     $($attrs)* urgent: Queue<u32, 1>,
                     $($attrs)* normal: Queue<u32, 1>,
                 }
@@ -174,6 +230,7 @@ macro_rules! queues {
                 pub transaction readonly() -> u32 {
                     or_else({ write(taken, 99); retry(); }, { read(taken) })
                 }
+                pub transaction unrelated() -> u32 { write(noise, 1); 1 }
             }
         }
     };
@@ -187,20 +244,21 @@ macro_rules! each_store {
     };
     ($backend:ty, |$db:ident,$cx:ident,$writer:ident,$port:ident| $body:block) => {{
         macro_rules! check_store {
-            ($module:ident, $init:expr) => {{
+            ($module:ident, $init:expr, $buckets:expr) => {{
                 use $module::*;
                 let $db = ($init).with_waiters::<1, _>(&$port);
+                assert_eq!($db.wait_buckets(), $buckets);
                 let mut $cx = Context::<$backend>::new();
                 let mut $writer = Context::<$backend>::new();
                 $body
             }};
         }
-        check_store!(fixed, fixed::Stm::<$backend>::new().unwrap());
+        check_store!(fixed, fixed::Stm::<$backend>::new().unwrap(), fixed::CELLS.next_power_of_two());
         check_store!(segmented, {
             let builder = segmented::Stm::<$backend>::hosted(Host);
             let bytes = builder.maximum_bytes().unwrap();
             builder.budget(bytes).new().unwrap()
-        });
+        }, 0);
     }};
 }
 
@@ -231,7 +289,7 @@ enum Stage {
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Gate {
-    port: HostWait<1>,
+    port: HostWaitPort<1>,
     stage: Stage,
     entered: mpsc::Sender<()>,
     release: Mutex<mpsc::Receiver<()>>,
@@ -250,6 +308,9 @@ impl Gate {
 }
 
 impl WaitPort<1> for Gate {
+    fn storage(&self) -> stm::spi::WaitStorageRef<'_> {
+        self.port.storage()
+    }
     fn register(&self, slot: usize) {
         assert_eq!(self.registered.fetch_add(1, SeqCst), 0);
         self.pause(Stage::BeforeArm);
@@ -301,7 +362,7 @@ fn a_single_update_on_either_side_survives_each_registration_and_park_boundary()
             let (entered, ready) = mpsc::channel();
             let (go, release) = mpsc::channel();
             let port = Gate {
-                port: HostWait::with_timeout(TIMEOUT),
+                port: HostWaitPort::with_timeout(TIMEOUT),
                 stage,
                 entered,
                 release: Mutex::new(release),
@@ -315,6 +376,11 @@ fn a_single_update_on_either_side_survives_each_registration_and_park_boundary()
                     let task =
                         scope.spawn(|| take::bind(&db).unwrap().run_wait(&mut cx, policy(), WAIT));
                     ready.recv_timeout(TIMEOUT).unwrap();
+                    if stage == BeforePark && db.wait_buckets() != 0 {
+                        let update = unrelated::bind(&db).unwrap().run(&mut writer, policy());
+                        assert_eq!(update.result, Ok(1));
+                        assert_eq!(port.wakes.load(SeqCst), 0);
+                    }
                     let result = put::bind(&db, left).unwrap().run(&mut writer, policy());
                     if stage != Parked {
                         go.send(()).unwrap();
@@ -382,7 +448,7 @@ impl Observer for SecondAbort {
 
 #[test]
 fn notification_during_the_second_abort_resubmits_without_parking() {
-    let port = HostWait::new();
+    let port = HostWaitPort::new();
     for left in [false, true] {
         each_store!(Global<SecondAbort>, |db, cx, writer, port| {
             let (entered, ready) = mpsc::sync_channel(1);
@@ -429,7 +495,7 @@ impl Wake for Wakes {
 
 #[test]
 fn a_discarded_write_cannot_wake_a_waiter_and_resumption_always_starts_on_the_left() {
-    let port = HostWait::new();
+    let port = HostWaitPort::new();
     each_store!(|db, cx, writer, port| {
         let take = || take::bind(&db).unwrap();
         let first = pending!(take().poll(&mut cx, policy(), WAIT));

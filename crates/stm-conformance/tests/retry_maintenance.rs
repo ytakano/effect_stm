@@ -23,8 +23,8 @@ use stm::{
 };
 use stm_backends::Tl2;
 use stm_host::{
-    GrowthError, GrowthPolicy, GrowthStatus, Host, HostWait, Manager, Resumed, Spare, TrimOutcome,
-    run_with_growth, segmented,
+    GrowthError, GrowthPolicy, GrowthStatus, Host, HostWaitPort, Manager, Resumed, Spare,
+    TrimOutcome, run_with_growth, segmented,
 };
 
 fn policy() -> Policy {
@@ -68,7 +68,7 @@ where
     for<'t> B::Tx<'t, { fixed::CELLS }, { fixed::READ_BOUND }, { fixed::WRITE_BOUND }>: AttemptLog,
 {
     use fixed::*;
-    let port = HostWait::new();
+    let port = HostWaitPort::new();
     let db = Stm::<B>::new().unwrap().with_waiters::<1, _>(&port);
     let mut cx = Context::<B>::new();
     let write = put::bind(&db).unwrap();
@@ -109,7 +109,7 @@ impl Wake for Count {
 #[test]
 fn async_maintenance_retires_the_waker_before_ready() {
     use fixed::*;
-    let port = HostWait::new();
+    let port = HostWaitPort::new();
     let mut db = Stm::<Tl2>::new().unwrap().with_waiters::<1, _>(&port);
     let mut cx = Context::<Tl2>::new();
     let count = Arc::new(Count::default());
@@ -133,7 +133,7 @@ fn async_maintenance_retires_the_waker_before_ready() {
 }
 
 struct Gate {
-    host: HostWait<1>,
+    host: HostWaitPort<1>,
     before_arm: bool,
     entered: mpsc::Sender<()>,
     release: Mutex<mpsc::Receiver<()>>,
@@ -149,6 +149,9 @@ impl Gate {
     }
 }
 impl WaitPort<1> for Gate {
+    fn storage(&self) -> stm::spi::WaitStorageRef<'_> {
+        self.host.storage()
+    }
     fn register(&self, slot: usize) {
         self.host.register(slot);
         if self.before_arm {
@@ -177,7 +180,7 @@ fn close_during_registration_or_immediately_before_park_ends_the_sync_call() {
         let (entered, ready) = mpsc::channel();
         let (go, release) = mpsc::channel();
         let port = Gate {
-            host: HostWait::with_timeout(Duration::from_secs(10)),
+            host: HostWaitPort::with_timeout(Duration::from_secs(10)),
             before_arm,
             entered,
             release: Mutex::new(release),
@@ -202,7 +205,7 @@ fn a_forgotten_waiter_prevents_reopening() {
     use fixed::*;
     let mut db = Stm::<Tl2>::new()
         .unwrap()
-        .with_waiters::<1, _>(HostWait::new());
+        .with_waiters::<1, _>(HostWaitPort::new());
     let mut cx = Context::<Tl2>::new();
     std::mem::forget(pending!(watch::bind(&db).unwrap().poll(
         &mut cx,
@@ -275,8 +278,11 @@ stm::stm_module! {
 }
 
 #[derive(Default)]
-struct Events(AtomicUsize, AtomicUsize);
+struct Events(AtomicUsize, AtomicUsize, stm::spi::WaitStorage<1, 64>);
 impl WaitPort<2> for Events {
+    fn storage(&self) -> stm::spi::WaitStorageRef<'_> {
+        self.2.as_ref()
+    }
     fn register(&self, _: usize) {}
     fn unregister(&self, _: usize) {}
     fn wake(&self, slot: usize) {
@@ -290,6 +296,7 @@ impl WaitPort<2> for Events {
 macro_rules! management {
     ($db:ident, $port:ident, $cx:ident, $delayed:ident, $other:ident, $watch:expr, $put:ident, $remove:expr,
      $shortage:expr, $aborted:expr, $max:expr, $extra:block) => {{
+        assert_eq!($db.wait_buckets(), 0);
         let management = $db.management();
         let mut manager = Manager::new(policy()).unwrap();
         let mut trim = management.trim_manager::<270, 72>(policy(), $max).unwrap();
@@ -407,7 +414,7 @@ fn rebase_reopens_fixed_and_segmented_stores_after_draining() {
                 use fixed::*;
                 let mut db = Stm::<B>::new()
                     .unwrap()
-                    .with_waiters::<1, _>(HostWait::new());
+                    .with_waiters::<1, _>(HostWaitPort::new());
                 let mut cx = Context::<B>::new();
                 let pending = pending!(watch::bind(&db).unwrap().poll(&mut cx, policy(), WAIT));
                 db.close_waiters();
@@ -420,7 +427,7 @@ fn rebase_reopens_fixed_and_segmented_stores_after_draining() {
                 use linked::*;
                 let mut db = Stm::<B>::with_layout(segmented(Pair::new().initial_segments(1)))
                     .unwrap()
-                    .with_waiters::<1, _>(HostWait::new());
+                    .with_waiters::<1, _>(HostWaitPort::new());
                 let mut cx = Context::<B, 48, 48>::new();
                 let pending = pending!(watch::bind_wait(&db, db.nodes()).unwrap().poll(
                     &mut cx,
@@ -445,7 +452,7 @@ fn rebase_reopens_fixed_and_segmented_stores_after_draining() {
                     .budget(1 << 22)
                     .new()
                     .unwrap()
-                    .with_waiters::<1, _>(HostWait::new());
+                    .with_waiters::<1, _>(HostWaitPort::new());
                 let mut cx = Context::<B>::new();
                 let mut manager = Manager::new(policy()).unwrap();
                 let stop = put::bind(&db, 3, false).unwrap().run(&mut cx, policy());
@@ -503,7 +510,7 @@ fn a_lost_growth_right_leaves_admission_closed_on_maintenance_failure() {
         .budget(1 << 22)
         .new()
         .unwrap()
-        .with_waiters::<1, _>(HostWait::new());
+        .with_waiters::<1, _>(HostWaitPort::new());
     let mut cx = Context::<Tl2>::new();
     let mut manager = Manager::new(policy()).unwrap();
     let shortage = put::bind(&db, 3, false)
@@ -561,7 +568,7 @@ fn explicit_fixed_and_legacy_stores_resume_with_fresh_bindings() {
         use direct::*;
         let mut db = Stm::<Tl2>::with_layout(Layout::fixed([0u32]))
             .unwrap()
-            .with_waiters::<1, _>(HostWait::new());
+            .with_waiters::<1, _>(HostWaitPort::new());
         let mut cx = Context::<Tl2, 1, 1>::new();
         let mut other = Context::<Tl2, 1, 1>::new();
         restart!(
@@ -574,7 +581,7 @@ fn explicit_fixed_and_legacy_stores_resume_with_fresh_bindings() {
     }
     {
         use legacy::*;
-        let mut db = Stm::<Tl2>::new().with_waiters::<1, _>(HostWait::new());
+        let mut db = Stm::<Tl2>::new().with_waiters::<1, _>(HostWaitPort::new());
         let mut cx = Context::<Tl2, 8, 8>::new();
         let mut other = Context::<Tl2, 8, 8>::new();
         restart!(
@@ -636,4 +643,85 @@ fn maintenance_methods_coerce_to_the_original_function_pointers() {
             .new()
             .unwrap(),
     );
+}
+
+#[test]
+fn generated_wait_constructors_accept_runtime_and_static_ports_and_reject_double_attachment() {
+    use stm::WaitInitError;
+    use stm_host::HostWait;
+
+    let base = || fixed::Stm::<Tl2>::new().unwrap();
+    assert_eq!(base().with_waiters(HostWait::new()).wait_capacity(), 256);
+    let explicit = HostWait::with_capacity(1024).unwrap();
+    let db = base().try_with_waiters(&explicit).unwrap();
+    assert_eq!(db.wait_capacity(), 1024);
+    assert!(matches!(
+        base().try_with_waiters(&explicit),
+        Err(WaitInitError::AlreadyAttached)
+    ));
+    drop(db);
+    let db = direct::Stm::<Tl2>::with_layout(direct::Layout::fixed([0_u32]))
+        .unwrap()
+        .try_with_waiters(&explicit)
+        .unwrap();
+    assert_eq!(db.wait_capacity(), 1024);
+    drop(db);
+    let db = linked::Stm::<Tl2>::with_layout(segmented(linked::Pair::new().initial_segments(1)))
+        .unwrap()
+        .try_with_waiters(explicit)
+        .unwrap();
+    assert_eq!(db.wait_capacity(), 1024);
+    let legacy = base().with_waiters::<8, _>(HostWaitPort::new());
+    assert_eq!(legacy.wait_capacity(), 8);
+    assert_eq!(
+        base()
+            .with_waiters(HostWaitPort::<8>::new())
+            .wait_capacity(),
+        8
+    );
+}
+
+#[test]
+fn rebase_checks_the_last_block_and_only_reopens_after_draining() {
+    use fixed::*;
+    use stm::WaitInitError;
+    use stm_host::HostWait;
+
+    for forget in [false, true] {
+        let port = HostWait::with_capacity(33).unwrap();
+        let mut db = Stm::<Tl2>::new().unwrap().with_waiters(&port);
+        let mut contexts: Vec<_> = (0..33).map(|_| Context::<Tl2>::new()).collect();
+        let mut pending: Vec<_> = contexts
+            .iter_mut()
+            .map(|cx| pending!(watch::bind(&db).unwrap().poll(cx, policy(), WAIT)))
+            .collect();
+        let last = pending.pop().unwrap();
+        assert_eq!(last.registration().slot(), 32);
+        db.close_waiters();
+        for task in pending {
+            assert_eq!(ready!(task.resume()).error, Some(WaitError::Maintenance));
+        }
+        if forget {
+            std::mem::forget(last);
+            assert_eq!(db.rebase(), Err(RebaseError::Registered));
+            assert!(db.waiters_closed());
+            drop(db);
+            assert!(matches!(
+                Stm::<Tl2>::new().unwrap().try_with_waiters(&port),
+                Err(WaitInitError::AlreadyAttached)
+            ));
+        } else {
+            assert_eq!(ready!(last.resume()).error, Some(WaitError::Maintenance));
+            db.rebase().unwrap();
+            assert!(!db.waiters_closed());
+            assert_eq!(
+                put::bind(&db)
+                    .unwrap()
+                    .run(&mut contexts[32], policy())
+                    .result,
+                Ok(9)
+            );
+            assert_eq!(db.into_values().n, 9);
+        }
+    }
 }

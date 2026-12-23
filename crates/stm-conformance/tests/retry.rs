@@ -14,11 +14,15 @@ use stm_reference::containers::{Model, Value};
 
 #[derive(Default)]
 struct Events {
+    storage: stm::spi::WaitStorage<1, 64>,
     live: Cell<bool>,
     wakes: Cell<u32>,
 }
 
 impl WaitPort<1> for Events {
+    fn storage(&self) -> stm::spi::WaitStorageRef<'_> {
+        self.storage.as_ref()
+    }
     fn register(&self, slot: usize) {
         assert_eq!(slot, 0);
         assert!(!self.live.replace(true));

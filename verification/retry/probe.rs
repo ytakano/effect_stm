@@ -123,7 +123,7 @@ mod replay {
         use core::{cell::RefCell, task::Waker};
         use stm::{
             AttemptLog, WaitPolicy, WaitPoll,
-            spi::{WaitPort, WakerPort},
+            spi::{WaitPort, WaitStorageRef, WakerPort},
         };
         use stm_baremetal::events::{Context, Events, Ready};
 
@@ -135,6 +135,9 @@ mod replay {
             target: RefCell<Option<Waker>>,
         }
         impl WaitPort<1> for Local {
+            fn storage(&self) -> WaitStorageRef<'_> {
+                self.events.storage()
+            }
             fn register(&self, slot: usize) {
                 self.events.register(slot);
             }
@@ -163,7 +166,7 @@ mod replay {
                 AttemptLog,
         {
             let port = Local::default();
-            let db = queue::Stm::<B>::new().unwrap().with_waiters::<1, _>(&port);
+            let db = queue::Stm::<B>::new().unwrap().with_waiters(&port);
             let mut reader = queue::Context::<B>::new();
             let mut writer = queue::Context::<B>::new();
             let take = || queue::take::bind(&db).unwrap();

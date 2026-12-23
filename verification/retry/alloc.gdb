@@ -10,7 +10,7 @@ import gdb
 phases = [
     ("control",              0, 1, 1, 1),
     ("targets",              2, 0, 0, 0),
-    ("store_and_contexts",   0, 0, 0, 0),
+    ("store_and_contexts",   3, 0, 0, 0),
     ("sync_timeout",         0, 0, 0, 0),
     ("event_register",       0, 0, 0, 0),
     ("event_drop",           0, 0, 0, 0),
@@ -26,6 +26,7 @@ phases = [
     ("commit_notify",        0, 0, 0, 0),
     ("success_ready",        0, 0, 0, 1),
     ("release_targets",      0, 0, 0, 2),
+    ("release_port",         0, 0, 0, 3),
 ]
 ops = ("alloc", "alloc_zeroed", "realloc", "dealloc")
 

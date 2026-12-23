@@ -20,7 +20,7 @@ use stm::{
     spi::{WaitInterrupt, WaitPort, WakerPort},
 };
 use stm_backends::GlobalLock;
-use stm_host::HostWait;
+use stm_host::HostWaitPort;
 
 #[derive(Default)]
 struct Counter(AtomicUsize);
@@ -64,6 +64,15 @@ stm::stm_module! {
         }
         pub transaction observe() -> u32 { read(marker) }
         pub transaction touch() -> u32 { write(noise, read(noise) + 1); 0 }
+        pub transaction select_queue() -> u32 { write(marker, 1); 1 }
+        pub transaction watch_selected() -> u32 {
+            if read(marker) == 0 {
+                check(read(noise) != 0);
+                return read(noise);
+            }
+            check(q.len() != 0);
+            q.peek_front()
+        }
     }
 }
 
@@ -71,7 +80,7 @@ fn queue<B: Backend>()
 where
     for<'a> B::Tx<'a, { jobs::CELLS }, { jobs::READ_BOUND }, { jobs::WRITE_BOUND }>: AttemptLog,
 {
-    let port = HostWait::new();
+    let port = HostWaitPort::new();
     let db = jobs::Stm::<B>::new().unwrap().with_waiters::<1, _>(&port);
     let mut cx = jobs::Context::<B>::new();
     let first = Arc::default();
@@ -94,6 +103,14 @@ where
         assert!(poll(task.as_mut(), &second).is_pending());
         assert_eq!(Arc::strong_count(&first), 1);
         let mut other = jobs::Context::<B>::new();
+        assert_eq!(
+            jobs::touch::bind(&db)
+                .unwrap()
+                .run(&mut other, policy())
+                .result,
+            Ok(0)
+        );
+        assert_eq!(second.0.load(SeqCst), 0);
         assert_eq!(
             jobs::put::bind(&db, 42)
                 .unwrap()
@@ -136,7 +153,7 @@ fn spurious_poll_replaces_target_without_resubmission_then_commits_once() {
 #[test]
 fn pending_drop_releases_scratch_and_delayed_tickets_cannot_interrupt_reuse() {
     fn require_send(_: &impl Send) {}
-    let port = HostWait::new();
+    let port = HostWaitPort::new();
     let db = jobs::Stm::<GlobalLock>::new()
         .unwrap()
         .with_waiters::<1, _>(&port);
@@ -144,7 +161,11 @@ fn pending_drop_releases_scratch_and_delayed_tickets_cannot_interrupt_reuse() {
     let mut cx = jobs::Context::<GlobalLock>::new();
     let counter = Arc::default();
     let stale = {
-        let mut task = pin!(take().run_async(&mut cx, policy(), WAIT));
+        let mut task = pin!(jobs::watch_selected::bind(&db).unwrap().run_async(
+            &mut cx,
+            policy(),
+            WAIT
+        ));
         require_send(&task);
         assert!(poll(task.as_mut(), &counter).is_pending());
         port.ticket(0).unwrap()
@@ -157,6 +178,17 @@ fn pending_drop_releases_scratch_and_delayed_tickets_cannot_interrupt_reuse() {
         assert!(poll(task.as_mut(), &counter).is_pending());
         let ticket = port.ticket(0).unwrap();
         assert!(!stale.cancel() && !stale.timeout());
+        // The dropped future depended on noise, the replacement does not.
+        let previous = counter.0.load(SeqCst);
+        let mut writer = jobs::Context::<GlobalLock>::new();
+        assert_eq!(
+            jobs::touch::bind(&db)
+                .unwrap()
+                .run(&mut writer, policy())
+                .result,
+            Ok(0)
+        );
+        assert_eq!(counter.0.load(SeqCst), previous);
         // A delayed notification can still wake the new Waker, but it
         // cannot clear the new registration bit.
         port.wake(0);
@@ -199,7 +231,7 @@ enum Stage {
 
 #[derive(Default)]
 struct State {
-    host: HostWait<1>,
+    host: HostWaitPort<1>,
     hook: OnceCell<Box<dyn Fn(Stage)>>,
 }
 
@@ -213,6 +245,9 @@ impl Scripted {
 }
 
 impl WaitPort<1> for Scripted {
+    fn storage(&self) -> stm::spi::WaitStorageRef<'_> {
+        self.0.host.storage()
+    }
     fn register(&self, slot: usize) {
         self.0.host.register(slot);
     }
@@ -234,6 +269,76 @@ impl WakerPort<1> for Scripted {
         self.hit(Stage::Installing);
         self.0.host.register_waker(slot, waker);
     }
+}
+
+fn switch<B: Backend + 'static>()
+where
+    for<'a> B::Tx<'a, { jobs::CELLS }, { jobs::READ_BOUND }, { jobs::WRITE_BOUND }>: AttemptLog,
+{
+    use jobs::*;
+    // Change the selector before the first arm or after the first Pending.
+    for publish_on in [1, 2] {
+        let port = Scripted::default();
+        let db = Rc::new(Stm::<B>::new().unwrap().with_waiters(port.clone()));
+        let weak = Rc::downgrade(&db);
+        let calls = Cell::new(0);
+        let hook = move |stage| {
+            if stage != Stage::Installing {
+                return;
+            }
+            calls.set(calls.get() + 1);
+            if calls.get() == publish_on {
+                let db = weak.upgrade().unwrap();
+                let mut writer = Context::<B>::new();
+                assert_eq!(
+                    select_queue::bind(&db)
+                        .unwrap()
+                        .run(&mut writer, policy())
+                        .result,
+                    Ok(1)
+                );
+            }
+        };
+        assert!(port.0.hook.set(Box::new(hook)).is_ok());
+        let mut cx = Context::<B>::new();
+        let mut writer = Context::<B>::new();
+        let limit = publish_on + 1;
+        let mut task = pin!(watch_selected::bind(&db).unwrap().run_async(
+            &mut cx,
+            policy(),
+            WaitPolicy::max_resubmissions(limit),
+        ));
+        let first = Arc::default();
+        assert!(poll(task.as_mut(), &first).is_pending());
+        let second = Arc::default();
+        assert!(poll(task.as_mut(), &second).is_pending());
+        assert_eq!(first.0.load(SeqCst), (publish_on - 1) as usize);
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert_eq!(
+            touch::bind(&db).unwrap().run(&mut writer, policy()).result,
+            Ok(0)
+        );
+        assert_eq!(second.0.load(SeqCst), 0);
+        assert_eq!(
+            put::bind(&db, 99)
+                .unwrap()
+                .run(&mut writer, policy())
+                .result,
+            Ok(1)
+        );
+        assert_eq!(second.0.load(SeqCst), 1);
+        let report = ready(poll(task.as_mut(), &second));
+        assert_eq!(report.error, None);
+        assert_eq!(report.stats.resubmissions, limit);
+        assert_eq!(report.stats.spurious, u64::from(publish_on == 1));
+        assert_eq!(report.last.unwrap().result, Ok(99));
+        assert!(port.0.host.ticket(0).is_none());
+    }
+}
+
+#[test]
+fn a_selector_change_replaces_the_initial_or_previously_published_read_set() {
+    backends::for_backends!(B => switch::<B>());
 }
 
 #[test]
@@ -366,7 +471,7 @@ fn explicit_handles_use_the_same_wake_protocol_on_fixed_and_segmented_stores() {
     macro_rules! exercise {
         ($pool:ident, $layout:expr) => {{
             use $pool::*;
-            let port = HostWait::new();
+            let port = HostWaitPort::new();
             let db = Stm::<GlobalLock>::with_layout($layout)
                 .unwrap()
                 .with_waiters::<1, _>(&port);

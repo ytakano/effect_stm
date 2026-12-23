@@ -96,7 +96,8 @@ N を最大セル数、R と W をログ容量、P をワーカー数、A を1�
   再検証、確定または中止がある。左の読取も再検証に残る。Global Lock のロックや 2PLSF の読取権は
   右の実行中も保持するため、競合機会と保持時間が増え得る。
 - これらを含む1試行の上限を T とすれば1要求は O(AT)。待機時の利用者試行は最大 (B+1)A 回。
-  切替だけで試行を消費しない。登録表、休止時間、区画管理の費用は[条件待ちの検証記録](retry_validation.md#処理量の上限)を参照。
+  切替だけで試行を消費しない。登録表の費用は[選択的起床の検証記録](selective_wakeup_validation.md#処理量の上限)を参照。
+  休止時間と区画管理の費用はこの上限に含めない。
 - N セルの共有ストアと待機表に選択式専用の領域は増えない。ログは全ワーカー合計 O(P(R+W+1))。
   1ワーカーの論理的な退避は同時に生きる式の Σ(14+Sᵢ) 語の最大で、[検証器](../crates/stm-ir/src/containers/verify.rs)が
   `TEMP_WORDS` に含める。小さい W を指定しても生成された配列の長さは Sᵢ。退避配列は待機中のハンドルに残らない。
@@ -248,9 +249,9 @@ QEMU の高水位にはストアと作業領域の構築、1要求、値の回�
 
 | 重要度 | 発生条件と影響 | 対応 |
 |---|---|---|
-| 中 | 登録直後に更新するだけでは再確認中の通知取りこぼしを検出できない | [待機試験](../crates/stm-conformance/tests/or_else_wait.rs#L384)で2回目の中止処理中にも左右を個別に更新 |
-| 中 | 失敗した操作後の復元・選択・確定や、中止完了前の登録を検査器が許すと不正履歴を見逃す | [履歴検査器](../crates/stm-conformance/tests/retry_history/oracle.rs#L19)で順序を検査。[対照試験](../crates/stm-conformance/tests/retry_history/oracle.rs#L283)で中止処理中のアトミック操作は許す |
+| 中 | 登録直後に更新するだけでは再確認中の通知取りこぼしを検出できない | [待機試験](../crates/stm-conformance/tests/or_else_wait.rs#L450)で2回目の中止処理中にも左右を個別に更新 |
+| 中 | 失敗した操作後の復元・選択・確定や、中止完了前の登録を検査器が許すと不正履歴を見逃す | [履歴検査器](../crates/stm-conformance/tests/retry_history/oracle.rs#L19)で順序を検査。[対照試験](../crates/stm-conformance/tests/retry_history/oracle.rs#L335)で中止処理中のアトミック操作は許す |
 | 中 | 区画回収の試験も同じ履歴検査器を使うため、再生モジュールを読み込まない構成がビルドできない | [区画回収試験](../crates/stm-conformance/tests/trim_history.rs#L15)に逐次再生を接続し、分岐の記録部分を独立させた |
 | 中 | スタックを取引単位でまとめると成功・未成立の差が隠れる | [集計処理](../verification/or-else/summarize.py#L109)に入口件数・経路別の範囲を追加 |
-| 低 | 偽の起床時に試験の制御信号が重複し、その後の検査が不安定になる | [休止側](../crates/stm-conformance/tests/or_else_wait.rs#L275)で起床条件を再確認し、停止点の信号を1回に限定 |
+| 低 | 偽の起床時に試験の制御信号が重複し、その後の検査が不安定になる | [休止側](../crates/stm-conformance/tests/or_else_wait.rs#L336)で起床条件を再確認し、停止点の信号を1回に限定 |
 | 低 | 条件未成立で2回目の走査に進むときだけ発生する予算上限超過や、`match` 内の退避配列の取り違え | [上限検査](../crates/stm-ir/tests/shared_verify.rs#L363)と[複合型の実行試験](../crates/stm-conformance/tests/or_else/typed.rs#L143)を追加 |

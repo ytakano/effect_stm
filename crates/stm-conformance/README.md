@@ -1,5 +1,8 @@
 # 並行実行の検査と再生
 
+[選択的起床の検証記録](../../docs/selective_wakeup_validation.md)に、複数ブロックの登録表、
+依存先の切替、区画版の全員通知と再投入の比較を示す。
+
 [`retry()` の検証記録](../../docs/retry_validation.md)では、条件未成立による中止、起床と取消し、
 保守との競合、実装の履歴探索、待機コストの測定を個別に再現できる。
 
@@ -25,7 +28,7 @@
 ```sh
 cargo +stable test --locked -p stm-conformance --test common --test transfer --test sequential
 cargo +stable test --locked -p stm-conformance --test shared --test shared_model --test shared_storage
-cargo +stable test --locked -p stm-conformance --features version64 --test or_else --test or_else_wait
+cargo +stable test --locked -p stm-conformance --features version64 --test or_else --test or_else_wait --test selective --test attempt_access
 cargo +stable test --locked -p stm-conformance --features model,version64 --test retry_history -- --skip exhaustive_
 cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 cargo +stable test --locked -p stm-bench --test cli

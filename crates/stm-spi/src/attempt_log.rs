@@ -14,6 +14,27 @@ pub trait AttemptLog: Attempt {
     /// Number of distinct slots with pending writes, including writes of
     /// unchanged values. Replacing a pending write adds no entry.
     fn write_count(&self) -> usize;
+
+    /// Borrow the live slot lists when they can identify dependencies.
+    /// Leave this unavailable to request broadcast wakeups.
+    fn access(&self) -> Option<&(impl AttemptAccess + ?Sized)> {
+        None::<&dyn AttemptAccess>
+    }
+}
+
+/// Optional worker-local view of the active prefixes counted by [`AttemptLog`].
+///
+/// Each lookup takes constant time. Slot numbers must match those used by
+/// [`Attempt::read`] and [`Attempt::write`], including through aliases.
+/// Return `None` outside the active prefix. If a slot cannot be identified
+/// within it, return `None` to force a broadcast for the entire set.
+pub trait AttemptAccess {
+    /// Shared observations in insertion order, including those retained
+    /// across branch restores. Reading a pending write adds no observation.
+    fn read_slot(&self, index: usize) -> Option<usize>;
+
+    /// Currently pending writes, excluding entries discarded by a restore.
+    fn write_slot(&self, index: usize) -> Option<usize>;
 }
 
 /// Optional support for trying alternative branches within one attempt.

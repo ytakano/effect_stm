@@ -1,10 +1,14 @@
-//! Store-wide notifications. A waiter must recheck the transaction after
+//! Broadcast and selective notifications. A waiter must recheck the transaction after
 //! arming and check the bit again before parking or returning Pending.
 
-use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use crate::retry::{Access, Buckets, MAX_BUCKETS};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use core::task::Waker;
 
-use stm_spi::{InterruptPort, ParkPort, WaitInterrupt, WaitPort, WakerPort};
+use stm_spi::{
+    InterruptPort, ParkPort, WaitAttachment, WaitBlockRef, WaitInitError, WaitInterrupt, WaitPort,
+    WakerPort,
+};
 
 /// A terminal reason specific to condition waiting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,28 +69,103 @@ impl Notify for NoWait {
     }
 }
 
-const CLOSED: u32 = 1 << 31;
-
-/// One store's fixed wait slots. A port (including a borrowed port) must
-/// dedicate its destinations to this registry. Capacity is 1 through 31.
-pub struct WaitRegistry<P, const Q: usize> {
-    allocated: AtomicU32,
-    armed: AtomicU32,
-    port: P,
+/// A store's fixed registration slots. Q = 0 denotes a runtime-sized port.
+pub struct WaitRegistry<P: WaitPort<Q>, const Q: usize> {
+    attachment: WaitAttachment<P, Q>,
+    closed: AtomicBool,
+    buckets: usize,
 }
 
 impl<P: WaitPort<Q>, const Q: usize> WaitRegistry<P, Q> {
-    pub const fn new(port: P) -> Self {
-        const { assert!(Q >= 1 && Q <= 31, "wait capacity must be 1..=31") };
-        Self {
-            allocated: AtomicU32::new(0),
-            armed: AtomicU32::new(0),
-            port,
+    /// Attach a dedicated port. Panics if its storage is invalid or already
+    /// in use. Use [Self::try_new] for fallible attachment.
+    pub fn new(port: P) -> Self {
+        Self::try_new(port).expect("invalid or busy wait port")
+    }
+
+    pub fn try_new(port: P) -> Result<Self, WaitInitError> {
+        Self::try_with_cells(port, None)
+    }
+
+    /// Fixed stores supply their cell count. Segmented and standalone
+    /// registries cannot assume a stable slot mapping and use broadcast.
+    #[doc(hidden)]
+    pub fn try_with_cells(port: P, cells: Option<usize>) -> Result<Self, WaitInitError> {
+        let attachment = WaitAttachment::try_new(port)?;
+        let budget = attachment.reader_words() / attachment.capacity().div_ceil(32);
+        let mut buckets = cells.map_or(0, |n| n.min(MAX_BUCKETS).next_power_of_two());
+        while buckets > budget {
+            buckets >>= 1;
+        }
+        Ok(Self {
+            attachment,
+            closed: AtomicBool::new(false),
+            buckets,
+        })
+    }
+
+    /// Number of selected buckets, or zero for broadcast.
+    pub fn bucket_count(&self) -> usize {
+        self.buckets
+    }
+
+    fn reader(&self, index: usize, bucket: usize) -> &AtomicU32 {
+        // The selected number of rows fits the checked attachment layout.
+        self.attachment.reader(index * self.buckets + bucket)
+    }
+
+    fn candidates(&self, index: usize, block: &WaitBlockRef<'_>, writes: &Buckets) -> u32 {
+        // Read checking first. If a waiter has already cleared it, all of
+        // that waiter's dependencies are visible to the following loads.
+        let mut targets = block.checking.load(SeqCst);
+        for bucket in writes.iter() {
+            targets |= self.reader(index, bucket).load(SeqCst);
+        }
+        targets
+    }
+
+    pub(crate) fn notify_writes(&self, writes: Access) {
+        match writes {
+            Access::Empty => {}
+            Access::Buckets(set) if set.bucket_count() == self.buckets => {
+                for (index, block) in self.blocks().enumerate() {
+                    let targets = self.candidates(index, &block, &set);
+                    self.disarm_and_wake(index, &block, targets);
+                }
+            }
+            Access::All | Access::Buckets(_) => self.notify(),
+        }
+    }
+
+    fn disarm_and_wake(&self, index: usize, block: &WaitBlockRef<'_>, targets: u32) {
+        if targets == 0 {
+            return;
+        }
+        // A reused slot can receive a redundant notification from an old
+        // snapshot. Only the caller clearing the current bit delivers it.
+        let mut ready = block.armed.fetch_and(!targets, SeqCst) & targets & self.valid_bits(index);
+        while ready != 0 {
+            let slot = index * 32 + ready.trailing_zeros() as usize;
+            ready &= ready - 1;
+            self.port().wake(slot);
         }
     }
 
     pub fn port(&self) -> &P {
-        &self.port
+        self.attachment.port()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.attachment.capacity()
+    }
+
+    fn blocks(&self) -> impl Iterator<Item = WaitBlockRef<'_>> {
+        (0..self.capacity().div_ceil(32)).map(|i| self.attachment.block(i))
+    }
+
+    fn valid_bits(&self, index: usize) -> u32 {
+        let valid = (self.capacity() - index * 32).min(32);
+        u32::MAX >> (32 - valid)
     }
 
     /// Claim a slot, install the target and arm it. Run the transaction
@@ -109,20 +188,29 @@ impl<P: WaitPort<Q>, const Q: usize> WaitRegistry<P, Q> {
     }
 
     fn claim(&self) -> Result<WaitHandle<'_, P, Q>, WaitError> {
-        // One bounded scan. A concurrently freed slot can be missed.
-        let mut free = !self.allocated.load(SeqCst) & ((1 << Q) - 1);
-        while free != 0 {
-            let slot = free.trailing_zeros() as usize;
-            let bit = 1 << slot;
-            if self.allocated.fetch_or(bit, SeqCst) & bit == 0 {
-                let handle = WaitHandle {
-                    registry: self,
-                    slot,
-                };
-                self.port.register(slot);
-                return Ok(handle);
+        if self.is_closed() {
+            return Err(WaitError::Maintenance);
+        }
+        // Take one snapshot per block and attempt each candidate at most
+        // once. A concurrently freed slot can be missed.
+        for (index, block) in self.blocks().enumerate() {
+            let base = index * 32;
+            let mut free = !block.allocated.load(SeqCst) & self.valid_bits(index);
+            while free != 0 {
+                let offset = free.trailing_zeros() as usize;
+                let bit = 1 << offset;
+                if block.allocated.fetch_or(bit, SeqCst) & bit == 0 {
+                    let slot = base + offset;
+                    let handle = WaitHandle {
+                        registry: self,
+                        slot,
+                        readers: None,
+                    };
+                    self.port().register(slot);
+                    return Ok(handle);
+                }
+                free &= free - 1;
             }
-            free &= free - 1;
         }
         Err(if self.is_closed() {
             WaitError::Maintenance
@@ -136,34 +224,32 @@ impl<P: WaitPort<Q>, const Q: usize> Notify for WaitRegistry<P, Q> {
     const ENABLED: bool = true;
 
     fn notify(&self) {
-        // This is the sole change a notifier makes to the registry. A
-        // delayed wake may reach a reused slot but cannot clear its new bit.
-        let mut targets = self.armed.fetch_and(CLOSED, SeqCst) & !CLOSED;
-        while targets != 0 {
-            let slot = targets.trailing_zeros() as usize;
-            targets &= targets - 1;
-            self.port.wake(slot);
+        // Each notifier takes its targets once. A delayed delivery may
+        // reach a reused slot but cannot clear its new bit.
+        for (index, block) in self.blocks().enumerate() {
+            self.disarm_and_wake(index, &block, u32::MAX);
         }
     }
 
     fn close(&self) {
-        self.armed.fetch_or(CLOSED, SeqCst);
+        // An arm after the scan sees this store in its post-arm check.
+        self.closed.store(true, SeqCst);
         self.notify();
     }
 
     fn reopen(&mut self) {
         // A forgotten handle must keep maintenance closed.
         if self.is_idle() {
-            self.armed.store(0, SeqCst);
+            self.closed.store(false, SeqCst);
         }
     }
 
     fn is_closed(&self) -> bool {
-        self.armed.load(SeqCst) & CLOSED != 0
+        self.closed.load(SeqCst)
     }
 
     fn is_idle(&self) -> bool {
-        self.allocated.load(SeqCst) == 0
+        self.blocks().all(|block| block.allocated.load(SeqCst) == 0)
     }
 }
 
@@ -173,6 +259,7 @@ impl<P: WaitPort<Q>, const Q: usize> Notify for WaitRegistry<P, Q> {
 pub struct WaitHandle<'a, P: WaitPort<Q>, const Q: usize> {
     registry: &'a WaitRegistry<P, Q>,
     slot: usize,
+    readers: Option<Buckets>,
 }
 
 impl<P: WaitPort<Q>, const Q: usize> WaitHandle<'_, P, Q> {
@@ -182,14 +269,46 @@ impl<P: WaitPort<Q>, const Q: usize> WaitHandle<'_, P, Q> {
     }
 
     fn bit(&self) -> u32 {
-        1 << self.slot
+        1 << (self.slot % 32)
     }
 
-    fn status(&self, bits: u32) -> Result<(), WaitError> {
-        if bits & CLOSED != 0 {
+    fn block(&self) -> WaitBlockRef<'_> {
+        self.registry.attachment.block(self.slot / 32)
+    }
+
+    fn clear_readers(&mut self) {
+        if let Some(previous) = self.readers.take() {
+            for bucket in previous.iter() {
+                self.registry
+                    .reader(self.slot / 32, bucket)
+                    .fetch_and(!self.bit(), SeqCst);
+            }
+        }
+    }
+
+    /// Publish only the most recent recheck, after its attempt has ended.
+    /// Keep checking set for unknown dependencies so every update matches.
+    pub(crate) fn publish(&mut self, reads: Access) {
+        if let Access::Buckets(set) = reads
+            && set.bucket_count() == self.registry.buckets
+        {
+            for bucket in set.iter() {
+                self.registry
+                    .reader(self.slot / 32, bucket)
+                    .fetch_or(self.bit(), SeqCst);
+            }
+            self.readers = Some(set);
+            // A concurrent notification may already have consumed armed.
+            // Never set it again when switching to stable dependencies.
+            self.block().checking.fetch_and(!self.bit(), SeqCst);
+        }
+    }
+
+    fn status(&self) -> Result<(), WaitError> {
+        if self.registry.is_closed() {
             return Err(WaitError::Maintenance);
         }
-        if let Some(reason) = self.registry.port.interruption(self.slot) {
+        if let Some(reason) = self.registry.port().interruption(self.slot) {
             return Err(reason.into());
         }
         Ok(())
@@ -198,20 +317,28 @@ impl<P: WaitPort<Q>, const Q: usize> WaitHandle<'_, P, Q> {
     /// True while waiting, false after notification. Check after a failed
     /// transaction recheck and on each wake, including spurious wakes.
     pub fn is_armed(&self) -> Result<bool, WaitError> {
-        let bits = self.registry.armed.load(SeqCst);
-        self.status(bits)?;
+        let bits = self.block().armed.load(SeqCst);
+        self.status()?;
         Ok(bits & self.bit() != 0)
     }
 
     /// Reuse the installed target before resubmission. If a close raced
-    /// with arming, either this operation sees CLOSED or close sees the bit.
+    /// with arming, either this check sees closure or close sees the bit.
     pub fn rearm(&mut self) -> Result<(), WaitError> {
-        let old = self.registry.armed.fetch_or(self.bit(), SeqCst);
-        if let Err(error) = self.status(old) {
-            self.registry.armed.fetch_and(!self.bit(), SeqCst);
-            return Err(error);
+        let block = self.block();
+        if self.registry.buckets != 0 {
+            block.checking.fetch_or(self.bit(), SeqCst);
         }
-        Ok(())
+        block.armed.fetch_or(self.bit(), SeqCst);
+        let status = self.status();
+        if status.is_err() {
+            block.armed.fetch_and(!self.bit(), SeqCst);
+            if self.registry.buckets != 0 {
+                block.checking.fetch_and(!self.bit(), SeqCst);
+            }
+        }
+        self.clear_readers();
+        status
     }
 
     /// Replace the target before checking the bit on every subsequent poll.
@@ -219,7 +346,7 @@ impl<P: WaitPort<Q>, const Q: usize> WaitHandle<'_, P, Q> {
     where
         P: WakerPort<Q>,
     {
-        self.registry.port.register_waker(self.slot, waker);
+        self.registry.port().register_waker(self.slot, waker);
     }
 
     /// Consult the port's synchronized sleep protocol. Check [Self::is_armed]
@@ -237,8 +364,13 @@ impl<P: WaitPort<Q>, const Q: usize> WaitHandle<'_, P, Q> {
         P: ParkPort<Q>,
     {
         if self.is_armed()? {
-            self.registry.port.park_if_armed(self.slot, || {
-                self.registry.armed.load(SeqCst) & (CLOSED | self.bit()) == self.bit()
+            // The predicate may run under a scheduler lock. Resolve all
+            // port-provided storage before entering its critical section.
+            let armed = self.block().armed;
+            let bit = self.bit();
+            let closed = &self.registry.closed;
+            self.registry.port().park_if_armed(self.slot, || {
+                armed.load(SeqCst) & bit != 0 && !closed.load(SeqCst)
             })?;
         }
         Ok(())
@@ -249,16 +381,21 @@ impl<P: WaitPort<Q>, const Q: usize> WaitHandle<'_, P, Q> {
     where
         P: InterruptPort<Q>,
     {
-        self.registry.port.interrupt(self.slot, reason);
-        self.registry.port.wake(self.slot);
+        self.registry.port().interrupt(self.slot, reason);
+        self.registry.port().wake(self.slot);
     }
 }
 
 impl<P: WaitPort<Q>, const Q: usize> Drop for WaitHandle<'_, P, Q> {
     fn drop(&mut self) {
-        self.registry.armed.fetch_and(!self.bit(), SeqCst);
-        self.registry.port.unregister(self.slot);
-        self.registry.allocated.fetch_and(!self.bit(), SeqCst);
+        let block = self.registry.attachment.block(self.slot / 32);
+        block.armed.fetch_and(!self.bit(), SeqCst);
+        if self.registry.buckets != 0 && self.readers.is_none() {
+            block.checking.fetch_and(!self.bit(), SeqCst);
+        }
+        self.clear_readers();
+        self.registry.port().unregister(self.slot);
+        block.allocated.fetch_and(!self.bit(), SeqCst);
     }
 }
 
@@ -270,6 +407,8 @@ mod tests {
     use std::sync::{Arc, Barrier, Mutex};
     use std::task::Wake;
     use std::thread;
+    use std::vec::Vec;
+    use stm_spi::{WaitBlock, WaitBuffers, WaitReader, WaitStorageRef};
 
     #[derive(Default)]
     struct Slot {
@@ -291,14 +430,27 @@ mod tests {
 
     struct Port<const Q: usize> {
         slots: [Mutex<Slot>; Q],
+        storage: WaitBuffers<Vec<WaitBlock>, Vec<WaitReader>>,
+        pause_storage: AtomicU32,
         pause: Pause,
         barrier: Barrier,
     }
 
     impl<const Q: usize> Port<Q> {
         fn new(pause: Pause) -> Self {
+            Self::with_budget(pause, 0)
+        }
+
+        fn with_budget(pause: Pause, buckets: usize) -> Self {
             Self {
                 slots: core::array::from_fn(|_| Mutex::default()),
+                storage: WaitBuffers::from_buffers(
+                    (0..Q.div_ceil(32)).map(|_| WaitBlock::new()).collect(),
+                    (0..Q.div_ceil(32) * buckets)
+                        .map(|_| WaitReader::default())
+                        .collect(),
+                ),
+                pause_storage: AtomicU32::new(0),
                 pause,
                 barrier: Barrier::new(2),
             }
@@ -313,6 +465,18 @@ mod tests {
     }
 
     impl<const Q: usize> WaitPort<Q> for Port<Q> {
+        fn storage(&self) -> WaitStorageRef<'_> {
+            if self
+                .pause_storage
+                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                == Ok(1)
+            {
+                self.barrier.wait();
+                self.barrier.wait();
+            }
+            self.storage.as_ref()
+        }
+
         fn register(&self, slot: usize) {
             let mut target = self.slots[slot].lock().unwrap();
             assert!(!target.registered);
@@ -328,7 +492,9 @@ mod tests {
         }
 
         fn wake(&self, slot: usize) {
-            self.pause_at(Pause::Wake);
+            if slot == 0 {
+                self.pause_at(Pause::Wake);
+            }
             let waker = {
                 let mut target = self.slots[slot].lock().unwrap();
                 if !target.registered {
@@ -385,10 +551,206 @@ mod tests {
         }
     }
 
+    fn access(count: usize, slots: &[usize]) -> Access {
+        use crate::{Attempt, AttemptAccess, AttemptLog, Fault};
+        struct Reads<'a>(&'a [usize]);
+        impl Attempt for Reads<'_> {
+            fn read(&mut self, _: usize) -> Result<u32, Fault> {
+                unreachable!()
+            }
+            fn write(&mut self, _: usize, _: u32) -> Result<(), Fault> {
+                unreachable!()
+            }
+            fn commit(self) -> Result<(), Fault> {
+                unreachable!()
+            }
+            fn abort(self) {}
+        }
+        impl AttemptLog for Reads<'_> {
+            fn read_count(&self) -> usize {
+                self.0.len()
+            }
+            fn write_count(&self) -> usize {
+                0
+            }
+            fn access(&self) -> Option<&(impl AttemptAccess + ?Sized)> {
+                Some(self)
+            }
+        }
+        impl AttemptAccess for Reads<'_> {
+            fn read_slot(&self, index: usize) -> Option<usize> {
+                self.0.get(index).copied()
+            }
+            fn write_slot(&self, _: usize) -> Option<usize> {
+                None
+            }
+        }
+        Access::reads(&Reads(slots), 0, count)
+    }
+
     #[test]
-    fn default_policy_is_zero_sized_and_registry_adds_two_words() {
+    fn bucket_count_is_capped_before_rounding_and_fits_every_block() {
+        for (cells, budget, expected) in [
+            (None, 256, 0),
+            (Some(1), 0, 0),
+            (Some(1), 256, 1),
+            (Some(33), 256, 64),
+            (Some(33), 63, 32),
+            (Some(257), 1, 1),
+            (Some(usize::MAX), 512, 256),
+        ] {
+            let port = Port::<65>::with_budget(Pause::None, budget);
+            let registry = WaitRegistry::try_with_cells(port, cells).unwrap();
+            assert_eq!(registry.bucket_count(), expected);
+            assert_eq!(registry.capacity(), 65);
+        }
+    }
+
+    #[test]
+    fn a_recheck_publishes_new_dependencies_without_rearming_an_early_notification() {
+        let port = Port::<1>::with_budget(Pause::None, 8);
+        let registry = WaitRegistry::try_with_cells(port, Some(8)).unwrap();
+        let mut handle = registry.register().unwrap();
+        let a = access(8, &[1]);
+        let b = access(8, &[2]);
+        registry.notify_writes(a);
+        handle.publish(b);
+        assert_eq!(handle.is_armed(), Ok(false));
+        handle.rearm().unwrap();
+        assert_eq!(registry.reader(0, 2).load(SeqCst), 0);
+        handle.publish(a);
+        registry.notify_writes(b);
+        assert_eq!(handle.is_armed(), Ok(true));
+        registry.notify_writes(a);
+        assert_eq!(handle.is_armed(), Ok(false));
+        handle.rearm().unwrap();
+        handle.publish(b);
+        registry.notify_writes(a);
+        assert_eq!(handle.is_armed(), Ok(true));
+        handle.interrupt(WaitInterrupt::TimedOut);
+        assert_eq!(handle.rearm(), Err(WaitError::TimedOut));
+        drop(handle);
+        let block = registry.attachment.block(0);
+        assert_eq!(block.armed.load(SeqCst), 0);
+        assert_eq!(block.checking.load(SeqCst), 0);
+        assert!((0..8).all(|i| registry.reader(0, i).load(SeqCst) == 0));
+        assert!(registry.is_idle());
+    }
+
+    #[test]
+    fn missing_or_mismatched_log_identities_fall_back_to_broadcast_on_either_side() {
+        let port = Port::<1>::with_budget(Pause::None, 8);
+        let registry = WaitRegistry::try_with_cells(port, Some(8)).unwrap();
+        for fallback in [Access::All, access(4, &[0])] {
+            let mut handle = registry.register().unwrap();
+            handle.publish(fallback);
+            registry.notify_writes(access(8, &[1]));
+            assert_eq!(handle.is_armed(), Ok(false));
+            handle.rearm().unwrap();
+            handle.publish(access(8, &[1]));
+            registry.notify_writes(Access::Empty);
+            assert_eq!(handle.is_armed(), Ok(true));
+            registry.notify_writes(fallback);
+            assert_eq!(handle.is_armed(), Ok(false));
+        }
+    }
+
+    #[test]
+    fn concurrent_publishers_merge_multiple_buckets_across_blocks() {
+        let port = Port::<65>::with_budget(Pause::None, 256);
+        let registry = WaitRegistry::try_with_cells(port, Some(512)).unwrap();
+        let mut handles: [_; 65] = core::array::from_fn(|_| registry.register().unwrap());
+        for (i, handle) in handles.iter_mut().enumerate() {
+            let slots: &[usize] = match i % 3 {
+                0 => &[31, 32, 255],
+                1 => &[287],
+                _ => &[33],
+            };
+            handle.publish(access(256, slots));
+        }
+        thread::scope(|scope| {
+            scope.spawn(|| registry.notify_writes(access(256, &[31, 255])));
+            registry.notify_writes(access(256, &[31, 32]));
+        });
+        for (i, handle) in handles.iter().enumerate() {
+            assert_eq!(handle.is_armed(), Ok(i % 3 == 2));
+            assert_eq!(
+                registry.port().slots[i].lock().unwrap().wakes,
+                usize::from(i % 3 != 2)
+            );
+        }
+        registry.close();
+        drop(handles);
+        for block in registry.blocks() {
+            assert_eq!(block.armed.load(SeqCst) | block.checking.load(SeqCst), 0);
+        }
+        assert!(
+            (0..registry.attachment.reader_words()).all(|i| registry
+                .attachment
+                .reader(i)
+                .load(SeqCst)
+                == 0)
+        );
+        assert!(registry.is_idle());
+    }
+
+    #[test]
+    fn candidate_snapshot_sees_checking_before_reading_stable_buckets() {
+        let port = Port::<1>::with_budget(Pause::None, 8);
+        let registry = WaitRegistry::try_with_cells(&port, Some(8)).unwrap();
+        let mut handle = registry.register().unwrap();
+        let block = registry.attachment.block(0);
+        let Access::Buckets(writes) = access(8, &[1, 3]) else {
+            unreachable!()
+        };
+        thread::scope(|scope| {
+            // The writer has read bucket 1 as empty. Publish that dependency
+            // before it reads bucket 3. Reading checking last would miss it.
+            port.pause_storage.store(2, SeqCst);
+            let publisher = scope.spawn(|| {
+                let targets = registry.candidates(0, &block, &writes);
+                registry.disarm_and_wake(0, &block, targets);
+            });
+            port.barrier.wait();
+            handle.publish(access(8, &[1]));
+            port.barrier.wait();
+            publisher.join().unwrap();
+        });
+        assert_eq!(handle.is_armed(), Ok(false));
+        assert_eq!(port.slots[0].lock().unwrap().wakes, 1);
+    }
+
+    #[test]
+    fn a_stale_candidate_can_only_cause_an_extra_wake_after_reuse() {
+        let port = Port::<1>::with_budget(Pause::None, 8);
+        let registry = WaitRegistry::try_with_cells(port, Some(8)).unwrap();
+        let mut old = registry.register().unwrap();
+        let a = access(8, &[1]);
+        let b = access(8, &[2]);
+        old.publish(a);
+        let block = registry.attachment.block(0);
+        let Access::Buckets(writes) = a else {
+            unreachable!()
+        };
+        let snapshot = registry.candidates(0, &block, &writes);
+        drop(old);
+        let mut new = registry.register().unwrap();
+        new.publish(b);
+        registry.disarm_and_wake(0, &block, snapshot);
+        assert_eq!(new.is_armed(), Ok(false));
+        assert_eq!(registry.port().slots[0].lock().unwrap().wakes, 1);
+        new.rearm().unwrap();
+        new.publish(b);
+        registry.notify_writes(a);
+        assert_eq!(new.is_armed(), Ok(true));
+        registry.notify_writes(b);
+        assert_eq!(new.is_armed(), Ok(false));
+        assert_eq!(registry.port().slots[0].lock().unwrap().wakes, 2);
+    }
+
+    #[test]
+    fn default_policy_is_zero_sized() {
         assert_eq!(size_of::<NoWait>(), 0);
-        assert_eq!(size_of::<WaitRegistry<(), 31>>(), 2 * size_of::<u32>());
         NoWait.close();
         NoWait.notify();
         assert!(NoWait.is_idle());
@@ -440,6 +802,59 @@ mod tests {
     }
 
     #[test]
+    fn notification_excludes_unused_bits_in_the_last_block() {
+        let registry = WaitRegistry::new(Port::<33>::new(Pause::None));
+        let handles: [_; 33] = core::array::from_fn(|_| registry.register().unwrap());
+        registry.attachment.block(1).armed.store(u32::MAX, SeqCst);
+        registry.notify();
+        for handle in handles {
+            assert_eq!(handle.is_armed(), Ok(false));
+            assert_eq!(
+                registry.port().slots[handle.slot()].lock().unwrap().wakes,
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn park_predicate_never_reenters_the_port_to_resolve_storage() {
+        use core::cell::Cell;
+
+        #[derive(Default)]
+        struct Probe {
+            storage: stm_spi::WaitStorage<1>,
+            inside_park: Cell<bool>,
+            reentered: Cell<bool>,
+        }
+        impl WaitPort<1> for Probe {
+            fn storage(&self) -> WaitStorageRef<'_> {
+                if self.inside_park.get() {
+                    self.reentered.set(true);
+                }
+                self.storage.as_ref()
+            }
+            fn register(&self, _: usize) {}
+            fn unregister(&self, _: usize) {}
+            fn wake(&self, _: usize) {}
+        }
+        impl ParkPort<1> for Probe {
+            fn park_if_armed(
+                &self,
+                _: usize,
+                armed: impl Fn() -> bool,
+            ) -> Result<(), WaitInterrupt> {
+                self.inside_park.set(true);
+                assert!(armed());
+                self.inside_park.set(false);
+                Ok(())
+            }
+        }
+        let registry = WaitRegistry::new(Probe::default());
+        registry.register().unwrap().park_if_armed().unwrap();
+        assert!(!registry.port().reentered.get());
+    }
+
+    #[test]
     fn publication_just_before_and_after_parking() {
         for boundary in [Pause::BeforePark, Pause::Parked] {
             let port = Port::<1>::new(boundary);
@@ -462,21 +877,68 @@ mod tests {
 
     #[test]
     fn delayed_wake_after_drop_cannot_disarm_a_reused_slot() {
-        let port = Port::<1>::new(Pause::Wake);
-        let registry = WaitRegistry::new(&port);
-        let old = registry.register().unwrap();
+        let port = Port::<1>::with_budget(Pause::Wake, 8);
+        let registry = WaitRegistry::try_with_cells(&port, Some(8)).unwrap();
+        let mut old = registry.register().unwrap();
+        old.publish(access(8, &[1]));
         thread::scope(|scope| {
-            let publisher = scope.spawn(|| registry.notify());
+            let publisher = scope.spawn(|| registry.notify_writes(access(8, &[1])));
             port.barrier.wait();
             assert_eq!(old.is_armed(), Ok(false));
             drop(old);
-            let new = registry.register().unwrap();
+            let mut new = registry.register().unwrap();
+            new.publish(access(8, &[2]));
             port.barrier.wait();
             publisher.join().unwrap();
             assert_eq!(port.slots[0].lock().unwrap().wakes, 1);
             assert_eq!(new.is_armed(), Ok(true));
         });
         assert!(registry.is_idle());
+    }
+
+    #[test]
+    fn close_between_blocks_rejects_first_arms_and_rearms_on_both_sides() {
+        let port = Port::<35>::new(Pause::Wake);
+        let mut registry = WaitRegistry::new(&port);
+        // Pause new registrations after installing their destinations.
+        // Give slots 2 and 33 a previous complete notification cycle.
+        let mut handles: [_; 35] = core::array::from_fn(|_| registry.claim().unwrap());
+        for slot in [2, 33] {
+            handles[slot].rearm().unwrap();
+        }
+        registry.notify();
+        for slot in [0, 34] {
+            handles[slot].rearm().unwrap();
+        }
+        thread::scope(|scope| {
+            scope.spawn(|| registry.close());
+            port.barrier.wait();
+            // Block zero was scanned, block one is still armed. Release
+            // the closer before asserting to keep failures from hanging.
+            let first = handles[1].rearm();
+            let second = handles[32].rearm();
+            let early = handles[2].rearm();
+            let late = handles[33].rearm();
+            let stopped = registry.register().err();
+            let park = handles[34].park_if_armed();
+            port.barrier.wait();
+            for result in [first, second, early, late, park] {
+                assert_eq!(result, Err(WaitError::Maintenance));
+            }
+            assert_eq!(stopped, Some(WaitError::Maintenance));
+        });
+        for (slot, handle) in handles.iter().enumerate() {
+            assert_eq!(handle.is_armed(), Err(WaitError::Maintenance));
+            assert_eq!(
+                port.slots[slot].lock().unwrap().wakes,
+                usize::from(matches!(slot, 0 | 2 | 33 | 34))
+            );
+        }
+        assert!(registry.blocks().all(|b| b.armed.load(SeqCst) == 0));
+        drop(handles);
+        assert!(registry.is_idle());
+        registry.reopen();
+        assert_eq!(registry.register().unwrap().slot(), 0);
     }
 
     #[test]

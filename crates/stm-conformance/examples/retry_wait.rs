@@ -15,7 +15,7 @@ use stm::{
     spi::{ParkPort, WaitInterrupt, WaitPort},
 };
 use stm_backends::Tl2;
-use stm_host::HostWait;
+use stm_host::HostWaitPort;
 
 stm::stm_module! {
     pub mod clock {
@@ -33,14 +33,17 @@ stm::stm_module! {
 }
 
 // This adapter lets the example start updates only after both readers
-// have reached their first park. Applications can use HostWait directly.
+// have reached their first park. Applications can use HostWaitPort directly.
 struct Observed {
-    host: HostWait<2>,
+    host: HostWaitPort<2>,
     announced: [AtomicBool; 2],
     ready: mpsc::SyncSender<()>,
 }
 
 impl WaitPort<2> for Observed {
+    fn storage(&self) -> stm::spi::WaitStorageRef<'_> {
+        self.host.storage()
+    }
     fn register(&self, slot: usize) {
         self.host.register(slot);
     }
@@ -69,7 +72,7 @@ const LIMIT: Duration = Duration::from_secs(10);
 fn main() {
     let (ready, parked) = mpsc::sync_channel(2);
     let port = Observed {
-        host: HostWait::with_timeout(LIMIT),
+        host: HostWaitPort::with_timeout(LIMIT),
         announced: [const { AtomicBool::new(false) }; 2],
         ready,
     };
@@ -122,7 +125,7 @@ mod tests {
 
     #[test]
     fn timeout_releases_the_only_slot_and_context() {
-        let port = HostWait::with_timeout(Duration::ZERO);
+        let port = HostWaitPort::with_timeout(Duration::ZERO);
         let db = clock::Stm::<Tl2>::new()
             .unwrap()
             .with_waiters::<1, _>(&port);

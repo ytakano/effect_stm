@@ -180,7 +180,7 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
 
             fn request<const R:primitive::usize,const W:primitive::usize>(
                 &self,cx:&mut #cx,policy:Policy,
-            ) -> #runtime::retry::Request<#report> #watch {
+            ) -> #runtime::retry::Request<#report, <H as #runtime::retry::Admission>::Dependency> #watch {
                 if policy.instruction_budget() >= #k {
                     self.run_inner::<false,{R},{W}>(cx,policy)
                 } else {
@@ -190,7 +190,7 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
 
             fn run_inner<const METERED:primitive::bool,const R:primitive::usize,const W:primitive::usize>(
                 &self,cx:&mut #cx,policy:Policy,
-            ) -> #runtime::retry::Request<#report> #watch {
+            ) -> #runtime::retry::Request<#report, <H as #runtime::retry::Admission>::Dependency> #watch {
                 let _owner = self.db.owner_id();
                 let mut state = policy.start();
                 loop {
@@ -208,7 +208,7 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
                                 Ok(value) => #observer::commit(&self.watch,tx).map(|()| value),
                                 Err(exit) => {
                                     if let BodyExit::Retry=exit {
-                                        retry=Option::Some(#observer::reads(&self.watch,&tx)>before);
+                                        retry=Option::Some(#observer::dependency(&self.watch,&tx,before));
                                     }
                                     Attempt::abort(tx);
                                     Err(exit.into_error(Fault::WouldBlock))

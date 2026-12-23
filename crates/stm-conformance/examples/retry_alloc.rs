@@ -12,7 +12,7 @@ use std::{
 };
 use stm::{Policy, WaitError, WaitPolicy, WaitPoll};
 use stm_backends::Tl2;
-use stm_host::HostWait;
+use stm_host::HostWaitPort;
 
 stm::stm_module! {
     pub mod jobs {
@@ -48,7 +48,7 @@ fn main() {
     let a = Waker::from(first.clone());
     let b = Waker::from(second.clone());
     marker(2);
-    let port = HostWait::with_timeout(Duration::ZERO);
+    let port = HostWaitPort::with_timeout(Duration::ZERO);
     let db = jobs::Stm::<Tl2>::new().unwrap().with_waiters::<1, _>(&port);
     let mut reader = jobs::Context::<Tl2>::new();
     let mut writer = jobs::Context::<Tl2>::new();
@@ -132,4 +132,7 @@ fn main() {
     marker(17);
     drop((a, b, first, second));
     marker(18);
+    assert_eq!(db.into_values().n, 9);
+    drop(port);
+    marker(19);
 }

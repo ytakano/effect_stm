@@ -2,12 +2,15 @@
 //! Applying it to every call would force borrowed ordinary owners to be
 //! 'static due to the lifetime bound on SegmentedStore::Tx.
 
-use super::{Admission, Watch};
+use super::{Access, Admission, Watch};
 use crate::{AttemptLog, Fault, NoWait, WaitRegistry};
 use stm_spi::{SegmentedStore, WaitPort};
 
 pub trait SegmentWatch<O: SegmentedStore, const R: usize, const W: usize>: Admission {
     fn reads<'a>(&self, tx: &O::Tx<'a, R, W>) -> usize
+    where
+        O: 'a;
+    fn dependency<'a>(&self, tx: &O::Tx<'a, R, W>, initial: usize) -> Self::Dependency
     where
         O: 'a;
     fn commit<'a>(&self, tx: O::Tx<'a, R, W>) -> Result<(), Fault>
@@ -22,6 +25,14 @@ impl<O: SegmentedStore, const R: usize, const W: usize> SegmentWatch<O, R, W> fo
         O: 'a,
     {
         0
+    }
+
+    #[inline]
+    fn dependency<'a>(&self, _: &O::Tx<'a, R, W>, _: usize) -> bool
+    where
+        O: 'a,
+    {
+        false
     }
 
     #[inline]
@@ -45,6 +56,14 @@ where
         O: 'a,
     {
         Watch::reads(self, tx)
+    }
+
+    #[inline]
+    fn dependency<'a>(&self, tx: &O::Tx<'a, R, W>, initial: usize) -> Access
+    where
+        O: 'a,
+    {
+        Watch::dependency(self, tx, initial)
     }
 
     #[inline]

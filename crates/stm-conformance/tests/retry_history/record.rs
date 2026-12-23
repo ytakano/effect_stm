@@ -88,8 +88,13 @@ impl Observer for Recorder {
     }
 }
 
-pub(super) struct Port;
+#[derive(Default)]
+pub(super) struct Port(stm_spi::WaitStorage<1, 256>);
 impl WaitPort<1> for Port {
+    fn storage(&self) -> stm_spi::WaitStorageRef<'_> {
+        emit(Event::Storage);
+        self.0.as_ref()
+    }
     fn register(&self, _: usize) {
         emit(Event::Register);
     }
@@ -177,6 +182,12 @@ impl<T: AttemptLog> AttemptLog for Tx<T> {
     }
     fn write_count(&self) -> usize {
         self.0.write_count()
+    }
+    fn access(&self) -> Option<&(impl stm_spi::AttemptAccess + ?Sized)> {
+        let log = self.0.access();
+        assert!(log.is_some(), "a fixed backend failed to expose its log");
+        emit(Event::Summary);
+        log
     }
 }
 
