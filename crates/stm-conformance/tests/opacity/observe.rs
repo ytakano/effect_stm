@@ -112,6 +112,7 @@ pub struct Tx<T>(pub(super) T);
 impl<B: Backend> Backend for Observed<B> {
     const ID: &'static str = B::ID;
     const PREFETCH_READS: bool = B::PREFETCH_READS;
+    const PREPARE_RETRY: bool = B::PREPARE_RETRY;
     type Store<const N: usize> = B::Store<N>;
     type Scratch<const R: usize, const W: usize> = B::Scratch<R, W>;
     type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<B::Tx<'a, N, R, W>>;
@@ -140,6 +141,13 @@ impl<B: Backend> Backend for Observed<B> {
 }
 
 impl<T: Attempt> Attempt for Tx<T> {
+    fn prepare_retry(&mut self, slot: usize, conflicts: u32) -> Result<(), Fault> {
+        emit(Event::PrepareRetry(slot));
+        let result = self.0.prepare_retry(slot, conflicts);
+        emit(Event::PreparedRetry(result));
+        result
+    }
+
     fn prefetch_reads(&mut self, slots: &[usize]) {
         emit(Event::Prefetch);
         self.0.prefetch_reads(slots);

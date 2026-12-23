@@ -13,6 +13,8 @@ pub enum Event {
     TableReleased(bool),
     Begin,
     Began(Result<(), Fault>),
+    PrepareRetry(usize),
+    PreparedRetry(Result<(), Fault>),
     Prefetch,
     Prefetched,
     Read(usize),
@@ -63,6 +65,17 @@ impl Attempt {
                 self.after_other = other_finished;
                 self.pending = Some(event);
             }
+            (None, PrepareRetry(i))
+                if self.started && !self.failed && i < size && self.operations.is_empty() =>
+            {
+                self.pending = Some(event)
+            }
+            (Some(PrepareRetry(_)), Atomic(Step::Load(_) | Step::Cas(_))) => {}
+            (Some(PrepareRetry(_)), PreparedRetry(result)) => {
+                self.pending = None;
+                self.failed = result.is_err();
+            }
+            (Some(PrepareRetry(_)), _) => return false,
             (None, Prefetch) if self.started && !self.failed => self.pending = Some(event),
             (Some(Prefetch), Atomic(Step::Load(_))) => {}
             (Some(Prefetch), Prefetched) => self.pending = None,
@@ -264,6 +277,23 @@ fn observe(left: u32, right: u32) -> [(usize, Event); 9] {
         (1, Abort),
         (1, Aborted),
     ]
+}
+
+#[test]
+fn retry_preparation_can_lock_but_cannot_publish() {
+    let mut trace = [
+        (0, Begin),
+        (0, Began(Ok(()))),
+        (0, PrepareRetry(0)),
+        (0, Atomic(Step::Cas(Ok(0)))),
+        (0, PreparedRetry(Ok(()))),
+        (0, Abort),
+        (0, Atomic(Step::Store(0))),
+        (0, Aborted),
+    ];
+    assert_eq!(failure([0], &trace, None), None);
+    trace[3].1 = Atomic(Step::Store(1));
+    assert_eq!(failure([0], &trace, None), Some(4));
 }
 
 #[test]

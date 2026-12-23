@@ -356,6 +356,12 @@ pub struct AttemptState {
 }
 
 impl AttemptState {
+    /// Previous attempts that ended in conflict in the current request.
+    #[inline]
+    pub const fn prior_conflicts(&self) -> u32 {
+        self.conflicts
+    }
+
     /// Charge before each TIR instruction, including branches, exits and
     /// fallible operations. On failure abort without executing the instruction.
     #[inline]

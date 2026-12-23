@@ -28,6 +28,24 @@ fn hints_follow_the_direct_read_prefix_including_aliases() {
     };
     let source = expand("let n=read(b)+read(a)+read(b); if n==0 {return read(a);} n");
     assert!(source.contains("Attempt::prefetch_reads(_tx,&[self._arg1,self._arg0,self._arg1])"));
+    assert!(!source.contains("prepare_retry"));
+    let update = expand("let x=read(b)+read(a); if x==0 {abort(1);} write(a,x); x");
+    assert!(update.contains("ifB::PREPARE_RETRY&&!METERED&&state.prior_conflicts()!=0"));
+    assert!(update.contains("Attempt::prepare_retry(_tx,self._arg0,state.prior_conflicts())?;"));
+    assert!(update.find("prepare_retry").unwrap() < update.find("prefetch_reads").unwrap());
+    for n in [253, 254] {
+        let body = format!("let mut x=read(a); for i in 0..{n} {{x=x+i;}} write(a,x); x");
+        let program = transaction("a:Var<u32>,b:Var<u32>", &body).unwrap();
+        assert_eq!(program.longest_path(), n + 3);
+        assert_eq!(expand(&body).contains("prepare_retry"), n == 253);
+    }
+    for body in [
+        "let x=read(a); write(b,x); x",
+        "let x=read(b)+read(a); write(a,x); write(b,x); x",
+        "if same_slot(a,b) {abort(1);} let x=read(a); write(a,x); x",
+    ] {
+        assert!(!expand(body).contains("prepare_retry"), "{body}");
+    }
     assert!(!expand("let n=read(a); write(b,n); read(b)").contains("prefetch_reads"));
     let source = expand(&["read(a)"; 17].join("+"));
     let (_, hint) = source.split_once("prefetch_reads").unwrap();

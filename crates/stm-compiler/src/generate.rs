@@ -517,7 +517,7 @@ fn read_hints(program: &VerifiedProgram) -> TokenStream {
     for op in program.instructions() {
         match *op {
             Instruction::Let(_, Expression::Read(i)) => {
-                slots.push(argument(i));
+                slots.push(i);
                 if slots.len() == 16 {
                     break;
                 }
@@ -527,14 +527,31 @@ fn read_hints(program: &VerifiedProgram) -> TokenStream {
             _ => break,
         }
     }
-    if slots.len() < 2 {
-        return TokenStream::new();
+    let mut hints = TokenStream::new();
+    // Only short transactions with a single, statically named destination
+    // in the direct read prefix are eligible. The write can be conditional.
+    if program.longest_path() <= 256
+        && program.effects().write_bound() == 1
+        && let Some(dest) = program.instructions().iter().find_map(|op| match op {
+            Instruction::Write(i, _) if slots.contains(i) => Some(argument(*i)),
+            _ => None,
+        })
+    {
+        hints.extend(quote! {
+            if B::PREPARE_RETRY && !METERED && state.prior_conflicts() != 0 {
+                Attempt::prepare_retry(_tx, self.#dest, state.prior_conflicts())?;
+            }
+        });
     }
-    quote! {
-        if B::PREFETCH_READS {
-            Attempt::prefetch_reads(_tx, &[#(self.#slots),*]);
-        }
+    if slots.len() >= 2 {
+        let slots = slots.into_iter().map(argument);
+        hints.extend(quote! {
+            if B::PREFETCH_READS {
+                Attempt::prefetch_reads(_tx, &[#(self.#slots),*]);
+            }
+        });
     }
+    hints
 }
 
 fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStream {

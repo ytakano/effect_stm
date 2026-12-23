@@ -359,3 +359,213 @@ fn exhaustion_restores_every_version_and_exclusive_rebase_preserves_values() {
     tx.commit().unwrap();
     assert_eq!(SsStm::into_values(store), [30, 71]);
 }
+
+#[test]
+fn retry_modes_lock_once_and_keep_the_same_snapshot_rules() {
+    struct Trace;
+    static CAS: AtomicUsize = AtomicUsize::new(0);
+    impl Observer for Trace {
+        fn step(step: Step) {
+            if matches!(step, Step::Cas(_)) {
+                CAS.fetch_add(1, SeqCst);
+            }
+        }
+    }
+
+    fn run<P: Policy>(early: bool) {
+        let store = SsStm::init([10, 20, 30]);
+        store.cells[1].version.store(4, SeqCst);
+        let mut scratch = SsStm::scratch::<3, 1>();
+        let mut tx = Bounded::<Trace, P>::begin(&store, &mut scratch).unwrap();
+        tx.prepare_retry(1, 1).unwrap();
+        tx.prepare_retry(0, 1).unwrap();
+        assert_eq!(versions(&store), [0, if early { 5 } else { 4 }, 0]);
+        assert_eq!(CAS.load(SeqCst), usize::from(early));
+        tx.prefetch_reads(&[0, 1, 1]);
+        assert_eq!(tx.read(0), Ok(10));
+        assert_eq!(tx.read(1), Ok(20));
+        assert_eq!(tx.read(1), Ok(20));
+        assert_eq!(tx.read(1), Ok(20));
+        tx.write(1, 21).unwrap();
+        tx.write(1, 22).unwrap();
+        assert_eq!(tx.read(1), Ok(22));
+        assert_eq!(tx.read(2), Ok(30));
+        tx.commit().unwrap();
+        assert_eq!(CAS.swap(0, SeqCst), 1);
+        assert_eq!(versions(&store), [0, 6, 0]);
+        assert_eq!(SsStm::into_values(store), [10, 22, 30]);
+    }
+
+    run::<()>(false);
+    run::<Retry<false, true>>(false);
+    run::<Retry<true, false>>(true);
+    run::<Retry<true, true>>(true);
+    run::<Growing>(false);
+}
+
+#[test]
+fn growing_wait_is_bounded_even_for_an_untrusted_conflict_count() {
+    assert_eq!(
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, u32::MAX].map(Growing::spins),
+        [0, 0, 0, 2, 4, 8, 16, 32, 32, 32]
+    );
+    let store = SsStmGrowing::init([1]);
+    let mut scratch = SsStmGrowing::scratch::<1, 1>();
+    let mut tx = SsStmGrowing::begin(&store, &mut scratch).unwrap();
+    tx.prepare_retry(0, u32::MAX).unwrap();
+    assert_eq!(versions(&store), [0]);
+    assert_eq!(tx.read(0), Ok(1));
+    tx.write(0, 2).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(versions(&store), [2]);
+    assert_eq!(SsStmGrowing::into_values(store), [2]);
+}
+
+#[test]
+fn two_early_locks_with_equal_versions_do_not_confer_ownership_of_each_other() {
+    let store = SsStmEarly::init([1, 2]);
+    let [mut a, mut b] = [(); 2].map(|_| SsStmEarly::scratch::<2, 1>());
+    let mut holder = SsStmEarly::begin(&store, &mut a).unwrap();
+    holder.prepare_retry(0, 1).unwrap();
+    holder.write(0, 10).unwrap();
+
+    let mut tx = SsStmEarly::begin(&store, &mut b).unwrap();
+    assert_eq!(tx.prepare_retry(0, 1), Err(Fault::Conflict(WriteLock)));
+    tx.abort();
+    let mut tx = SsStmEarly::begin(&store, &mut b).unwrap();
+    tx.prepare_retry(1, 1).unwrap();
+    tx.prefetch_reads(&[1, 0]);
+    assert_eq!(tx.read(1), Ok(2));
+    assert_eq!(tx.read(0), Err(Fault::Conflict(ReadConflict)));
+    drop(tx);
+
+    let mut tx = SsStmEarly::begin(&store, &mut b).unwrap();
+    tx.write(0, 20).unwrap();
+    assert_eq!(tx.commit(), Err(Fault::Conflict(WriteLock)));
+    assert_eq!(versions(&store), [1, 0]);
+    holder.abort();
+    let mut tx = SsStmEarly::begin(&store, &mut b).unwrap();
+    tx.prepare_retry(0, 1).unwrap();
+    assert_eq!(tx.read(0), Ok(1));
+    tx.commit().unwrap();
+    assert_eq!(versions(&store), [0, 0]);
+    assert_eq!(SsStmEarly::into_values(store), [1, 2]);
+}
+
+#[test]
+fn early_lock_still_requires_validation_on_extension_and_at_commit() {
+    for extend in [true, false] {
+        let store = SsStmEarly::init([0, 60, 40]);
+        let mut scratch = SsStmEarly::scratch::<3, 1>();
+        let mut tx = SsStmEarly::begin(&store, &mut scratch).unwrap();
+        tx.prepare_retry(0, 1).unwrap();
+        tx.prefetch_reads(&[0, 1]);
+        assert_eq!(tx.read(0), Ok(0));
+        assert_eq!(tx.read(1), Ok(60));
+        tx.write(0, 1).unwrap();
+        let mut other = SsStm::scratch::<0, 2>();
+        let mut writer = SsStm::begin(&store, &mut other).unwrap();
+        writer.write(1, 30).unwrap();
+        writer.write(2, 70).unwrap();
+        writer.commit().unwrap();
+        if extend {
+            assert_eq!(tx.read(2), Err(Fault::Conflict(ReadConflict)));
+            tx.abort();
+        } else {
+            assert_eq!(tx.commit(), Err(Fault::Conflict(Validation)));
+        }
+        assert_eq!(versions(&store), [0, 2, 2]);
+        let mut tx = SsStmEarly::begin(&store, &mut scratch).unwrap();
+        tx.prepare_retry(0, 1).unwrap();
+        assert_eq!(tx.read(1), Ok(30));
+        tx.write(0, 2).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(SsStmEarly::into_values(store), [2, 30, 70]);
+    }
+}
+
+#[test]
+fn early_lock_at_the_last_version_allows_read_only_and_rejects_publication() {
+    let store = SsStmEarly::init([1]);
+    store.cells[0].version.store(u32::MAX - 1, SeqCst);
+    let mut scratch = SsStmEarly::scratch::<1, 1>();
+    for update in [true, false] {
+        let mut tx = SsStmEarly::begin(&store, &mut scratch).unwrap();
+        tx.prepare_retry(0, 1).unwrap();
+        assert_eq!(versions(&store), [u32::MAX]);
+        assert_eq!(tx.read(0), Ok(1));
+        if update {
+            tx.write(0, 2).unwrap();
+            assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
+        } else {
+            tx.commit().unwrap();
+        }
+        assert_eq!(versions(&store), [u32::MAX - 1]);
+    }
+    assert_eq!(SsStmEarly::into_values(store), [1]);
+}
+
+#[test]
+fn invalid_late_or_inaccurate_retry_hints_cannot_replace_live_logs() {
+    let store = SsStmEarly::init([1, 2]);
+    store.cells[1].version.store(4, SeqCst);
+    let mut scratch = SsStmEarly::scratch::<1, 2>();
+    for write_first in [false, true] {
+        let mut tx = SsStmEarly::begin(&store, &mut scratch).unwrap();
+        tx.prepare_retry(1, 1).unwrap();
+        if write_first {
+            tx.write(1, 20).unwrap();
+        }
+        assert_eq!(tx.write(0, 10), Err(Fault::Conflict(WriteLock)));
+        tx.abort();
+        assert_eq!(versions(&store), [0, 4]);
+    }
+    let mut tx = SsStmEarly::begin(&store, &mut scratch).unwrap();
+    tx.prepare_retry(usize::MAX, 1).unwrap();
+    tx.prepare_retry(0, 1).unwrap();
+    assert_eq!(versions(&store), [0, 4]);
+    tx.abort();
+    let mut tx = SsStmEarly::begin(&store, &mut scratch).unwrap();
+    tx.prefetch_reads(&[1]);
+    tx.prepare_retry(1, 1).unwrap();
+    assert_eq!(tx.read(1), Ok(2));
+    tx.prepare_retry(0, 1).unwrap();
+    assert_eq!(versions(&store), [0, 4]);
+    tx.abort();
+    let mut tx = SsStmEarly::begin(&store, &mut scratch).unwrap();
+    tx.write(1, 3).unwrap();
+    tx.prepare_retry(0, 1).unwrap();
+    assert_eq!(versions(&store), [0, 4]);
+    tx.commit().unwrap();
+    assert_eq!(versions(&store), [0, 6]);
+    assert_eq!(SsStmEarly::into_values(store), [1, 3]);
+}
+
+#[test]
+fn early_hints_preserve_capacity_and_bounds_faults() {
+    let store = SsStmEarly::init([1, 2]);
+    let mut zero = SsStmEarly::scratch::<0, 0>();
+    let mut tx = SsStmEarly::begin(&store, &mut zero).unwrap();
+    tx.prepare_retry(0, 1).unwrap();
+    assert_eq!(tx.write(0, 3), Err(Fault::WriteFull));
+    tx.abort();
+    let mut scratch = SsStmEarly::scratch::<0, 1>();
+    let mut tx = SsStmEarly::begin(&store, &mut scratch).unwrap();
+    tx.prepare_retry(0, 1).unwrap();
+    assert_eq!(tx.read(0), Err(Fault::ReadFull));
+    tx.abort();
+    for (slot, fault) in [(1, Fault::WriteFull), (2, Fault::OutOfBounds)] {
+        let mut tx = SsStmEarly::begin(&store, &mut scratch).unwrap();
+        tx.prepare_retry(0, 1).unwrap();
+        tx.write(0, 3).unwrap();
+        assert_eq!(tx.read(0), Ok(3));
+        assert_eq!(tx.write(slot, 4), Err(fault));
+        drop(tx);
+        assert_eq!(versions(&store), [0, 0]);
+    }
+    let mut tx = SsStmEarly::begin(&store, &mut scratch).unwrap();
+    tx.prepare_retry(1, 1).unwrap();
+    tx.write(1, 5).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(SsStmEarly::into_values(store), [1, 5]);
+}

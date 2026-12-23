@@ -1,5 +1,5 @@
-//! Each worker makes one attempt. Check every prefix and require a single
-//! serial order for the observed reads, public results and final store.
+//! Check every prefix of a pair of attempts and require a single serial
+//! order for the observed reads, public results and final store.
 #[path = "../support/batch.rs"]
 mod inputs;
 
@@ -197,6 +197,143 @@ fn ss_stm_uses_the_bound_read_prefix_on_every_attempt() {
         );
     });
     assert_eq!(db.into_values(), [44; 16]);
+}
+
+#[cfg(feature = "ss-stm")]
+fn pause_before_early_cas(
+    gate: &Gate,
+    db: &Stm<Observed<SsStmEarly<Recorder>>, 16>,
+) -> Vec<(usize, Event)> {
+    // The first attempt remains optimistic. Invalidate it after prefetch.
+    assert_eq!(gate.next(), Event::Begin);
+    assert_eq!(gate.next(), Event::Began(Ok(())));
+    assert_eq!(gate.next(), Event::Prefetch);
+    assert_eq!(gate.batch(16), [Event::Atomic(Step::Load(0)); 16]);
+    assert_eq!(gate.next(), Event::Prefetched);
+    let one = Policy::max_attempts(1).unwrap();
+    assert_eq!(WRITER.run(db, &mut Context::new(), one).result, Ok(651));
+    loop {
+        let e = gate.next();
+        if e.terminal() {
+            assert_eq!(e, Event::Aborted);
+            break;
+        }
+    }
+    gate.expect_retry();
+    // The new history starts at the completed writer's image.
+    let mut trace = vec![(0, Event::Begin)];
+    for expected in [
+        Event::Began(Ok(())),
+        Event::PrepareRetry(0),
+        Event::Atomic(Step::Load(2)),
+    ] {
+        assert_eq!(gate.next(), expected);
+        trace.push((0, expected));
+    }
+    trace
+}
+
+#[test]
+#[cfg(feature = "ss-stm")]
+fn early_retry_excludes_a_reader_and_releases_on_commit_or_rejection() {
+    for limit in [65520, 660] {
+        let db =
+            Stm::<Observed<SsStmEarly<Recorder>>>::with_layout(Layout::fixed(INITIAL)).unwrap();
+        let mut cx = Context::new();
+        let one = Policy::max_attempts(1).unwrap();
+        let update = Request {
+            op: Base,
+            limit,
+            ..WRITER
+        };
+        let reader = Request {
+            op: Read16,
+            ..WRITER
+        };
+        let (report, trace) = thread::scope(|s| {
+            let (gate, port) = Gate::new();
+            let worker =
+                s.spawn(|| port.run(|| update.run(&db, &mut cx, Policy::max_attempts(2).unwrap())));
+            let mut trace = pause_before_early_cas(&gate, &db);
+            for expected in [
+                Event::Atomic(Step::Cas(Ok(2))),
+                Event::PreparedRetry(Ok(())),
+            ] {
+                assert_eq!(gate.next(), expected);
+                trace.push((0, expected));
+            }
+            let (other, port) = Gate::new();
+            let peer = s.spawn(|| port.run(|| reader.run(&db, &mut Context::new(), one)));
+            trace.extend(other.batch(usize::MAX).into_iter().map(|e| (1, e)));
+            assert_eq!(
+                peer.join().unwrap().result,
+                Err(Error::RetryLimit {
+                    last: stm::ConflictReason::Read
+                })
+            );
+            trace.extend(gate.batch(usize::MAX).into_iter().map(|e| (0, e)));
+            (worker.join().unwrap(), trace)
+        });
+        assert_eq!((report.attempts, report.conflicts), (2, 1));
+        let mut expected = [42; 16];
+        assert_eq!(report.result, update.apply(&mut expected));
+        assert_eq!(
+            reader.run(&db, &mut cx, one).result,
+            reader.apply(&mut expected)
+        );
+        assert_eq!(db.into_values(), expected);
+        assert_eq!(history::failure([42; 16], &trace, Some(expected)), None);
+    }
+}
+
+#[test]
+#[cfg(feature = "ss-stm")]
+fn lost_early_cas_reports_retry_limit_and_preserves_the_winner() {
+    let db = Stm::<Observed<SsStmEarly<Recorder>>>::with_layout(Layout::fixed(INITIAL)).unwrap();
+    let mut cx = Context::new();
+    let one = Policy::max_attempts(1).unwrap();
+    let update = Request { op: Base, ..WRITER };
+    let (report, trace) = thread::scope(|s| {
+        let (gate, port) = Gate::new();
+        let worker =
+            s.spawn(|| port.run(|| update.run(&db, &mut cx, Policy::max_attempts(2).unwrap())));
+        let mut trace = pause_before_early_cas(&gate, &db);
+        let (other, port) = Gate::new();
+        let peer = s.spawn(|| port.run(|| WRITER.run(&db, &mut Context::new(), one)));
+        trace.extend(other.batch(usize::MAX).into_iter().map(|e| (1, e)));
+        assert_eq!(peer.join().unwrap().result, Ok(683));
+        let rest = gate.batch(usize::MAX);
+        assert_eq!(
+            rest,
+            [
+                Event::Atomic(Step::Cas(Err(4))),
+                Event::PreparedRetry(Err(stm::Fault::Conflict(stm::ConflictReason::WriteLock))),
+                Event::Abort,
+                Event::Aborted,
+            ]
+        );
+        trace.extend(rest.into_iter().map(|e| (0, e)));
+        (worker.join().unwrap(), trace)
+    });
+    assert_eq!((report.attempts, report.conflicts), (2, 2));
+    assert_eq!(
+        report.result,
+        Err(Error::RetryLimit {
+            last: stm::ConflictReason::WriteLock,
+        })
+    );
+    let reader = Request {
+        op: Read16,
+        ..WRITER
+    };
+    let mut expected = [44; 16];
+    assert_eq!(
+        reader.run(&db, &mut cx, one).result,
+        reader.apply(&mut expected)
+    );
+    let cells = db.into_values();
+    assert_eq!(cells, expected);
+    assert_eq!(history::failure([42; 16], &trace, Some(cells)), None);
 }
 
 #[test]

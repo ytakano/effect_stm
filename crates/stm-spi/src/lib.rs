@@ -84,6 +84,8 @@ pub trait Backend: Sized + Send + Sync + 'static {
     /// Request optional read hints from generated fixed-store transactions.
     /// The protocol must also work when the caller supplies no hints.
     const PREFETCH_READS: bool = false;
+    /// Opt into retry preparation for eligible fixed-store transactions.
+    const PREPARE_RETRY: bool = false;
     /// The store must have nonzero size even for zero cells so that references
     /// to distinct live stores have distinct addresses.
     type Store<const N: usize>: Send + Sync + 'static;
@@ -200,6 +202,17 @@ pub trait Rebase: Backend {
 /// }
 /// ```
 pub trait Attempt: Sized {
+    /// Optional contention management before the first operation on a retry.
+    /// The slot is a possible write target, never a promise to write.
+    /// Generated callers report prior conflicts in this request, starting
+    /// at one. Backends must bound any waiting even for arbitrary counts.
+    /// The hint must not consume log capacity or expose a value. A conflict
+    /// ends this attempt through the usual abort path. Any acquired resources
+    /// must also be released on a read-only commit, abort or drop.
+    fn prepare_retry(&mut self, _slot: usize, _conflicts: u32) -> Result<(), Fault> {
+        Ok(())
+    }
+
     /// Hint at upcoming slots in program order. This may inspect metadata
     /// but must never charge capacity, expose a value or report a fault.
     /// Hints may be incomplete, duplicated, invalid, or never used. A caller

@@ -1,21 +1,113 @@
 //! All successful hinted reads span the end of the prefetch pass. To extend
 //! that snapshot, sample a new version first, then validate every old read.
-//! A successful update serializes at its last lock acquisition: read/write
-//! overlaps matched at CAS, and other reads still match during validation.
+//! A successful update serializes at the start of final validation, after
+//! all reads and lock acquisitions. Every overlap matched at CAS or was
+//! read under our early lock. Other reads still match during validation.
 
 use crate::atomic::{self, Native, Observer};
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{Attempt, Backend, ConflictReason, Entry, Fault, Rebase, RebaseError};
 
 const LOCKED: u32 = 1;
-// All observed versions are even. This sentinel only occurs in the write log.
+// The write log stores unlocked (even) versions or this sentinel.
 const BLIND: u32 = u32::MAX;
 
 /// Experimental fixed-size STM with per-cell versioned locks and an optional
 /// pass over known read addresses. No clock or reader registration is shared.
 pub type SsStm = Bounded<Native>;
+/// Reserve the hinted single write target at the start of a retry.
+/// Generated retry hints require a fixed store, a budget covering the full
+/// path (at most 256 instructions), and one static write destination among
+/// the first 16 direct reads of the initial straight-line prefix.
+pub type SsStmEarly = Bounded<Native, Retry<true, false>>;
+/// Issue eight spin hints on retries eligible for [`SsStmEarly`].
+/// Lock at commit as in [`SsStm`].
+pub type SsStmBackoff = Bounded<Native, Retry<false, true>>;
+/// Issue eight spin hints before reserving the target as in [`SsStmEarly`].
+pub type SsStmEarlyBackoff = Bounded<Native, Retry<true, true>>;
+/// On retries eligible for [`SsStmEarly`], start with two spin hints after
+/// the third conflict and double up to 32. Lock at commit as in [`SsStm`].
+pub type SsStmGrowing = Bounded<Native, Growing>;
 
-pub struct Bounded<H>(PhantomData<H>);
+pub struct Bounded<H, P = ()>(PhantomData<(H, P)>);
+
+// The baseline needs neither a retry flag nor an ownership check.
+pub trait Policy: Default + Send + Sync + 'static {
+    const ID: &'static str;
+    const EARLY: bool;
+    const BACKOFF: bool;
+    fn request_lock(&mut self, conflicts: u32) -> bool;
+}
+
+impl Policy for () {
+    const ID: &'static str = "ss-stm";
+    const EARLY: bool = false;
+    const BACKOFF: bool = false;
+
+    fn request_lock(&mut self, _: u32) -> bool {
+        false
+    }
+}
+
+#[derive(Default)]
+pub struct Retry<const EARLY: bool, const BACKOFF: bool> {
+    used: bool,
+}
+
+impl<const EARLY: bool, const BACKOFF: bool> Policy for Retry<EARLY, BACKOFF> {
+    const ID: &'static str = match (EARLY, BACKOFF) {
+        (true, false) => "ss-stm-early",
+        (false, true) => "ss-stm-backoff",
+        (true, true) => "ss-stm-early-backoff",
+        (false, false) => "ss-stm",
+    };
+    const EARLY: bool = EARLY;
+    const BACKOFF: bool = BACKOFF;
+
+    fn request_lock(&mut self, _: u32) -> bool {
+        if self.used {
+            return false;
+        }
+        self.used = true;
+        if BACKOFF {
+            for _ in 0..8 {
+                core::hint::spin_loop();
+            }
+        }
+        EARLY
+    }
+}
+
+#[derive(Default)]
+pub struct Growing {
+    used: bool,
+}
+
+impl Growing {
+    fn spins(conflicts: u32) -> u32 {
+        match conflicts {
+            0..=2 => 0,
+            3..=6 => 2 << (conflicts - 3),
+            _ => 32,
+        }
+    }
+}
+
+impl Policy for Growing {
+    const ID: &'static str = "ss-stm-growing";
+    const EARLY: bool = false;
+    const BACKOFF: bool = true;
+
+    fn request_lock(&mut self, conflicts: u32) -> bool {
+        if !self.used {
+            self.used = true;
+            for _ in 0..Self::spins(conflicts) {
+                core::hint::spin_loop();
+            }
+        }
+        false
+    }
+}
 
 struct Cell {
     value: AtomicU32,
@@ -41,8 +133,9 @@ pub struct Scratch<const R: usize, const W: usize> {
     writes: [Entry<u32>; W],
 }
 
-pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer> {
+pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> {
     hook: PhantomData<H>,
+    policy: P,
     store: &'a Store<N>,
     scratch: &'a mut Scratch<R, W>,
     read_len: usize,
@@ -55,12 +148,13 @@ pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer> {
     acquired: usize,
 }
 
-impl<H: Observer> Backend for Bounded<H> {
-    const ID: &'static str = "ss-stm";
+impl<H: Observer, P: Policy> Backend for Bounded<H, P> {
+    const ID: &'static str = P::ID;
     const PREFETCH_READS: bool = true;
+    const PREPARE_RETRY: bool = P::EARLY || P::BACKOFF;
     type Store<const N: usize> = Store<N>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W>;
-    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H>;
+    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, P>;
 
     fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
         Store {
@@ -86,9 +180,10 @@ impl<H: Observer> Backend for Bounded<H> {
     fn begin<'a, const N: usize, const R: usize, const W: usize>(
         store: &'a Store<N>,
         scratch: &'a mut Scratch<R, W>,
-    ) -> Result<Tx<'a, N, R, W, H>, Fault> {
+    ) -> Result<Tx<'a, N, R, W, H, P>, Fault> {
         Ok(Tx {
             hook: PhantomData,
+            policy: P::default(),
             store,
             scratch,
             read_len: 0,
@@ -101,7 +196,7 @@ impl<H: Observer> Backend for Bounded<H> {
     }
 }
 
-impl<H: Observer> Rebase for Bounded<H> {
+impl<H: Observer, P: Policy> Rebase for Bounded<H, P> {
     fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
         if store
             .cells
@@ -117,8 +212,8 @@ impl<H: Observer> Rebase for Bounded<H> {
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer> Tx<'_, N, R, W, H> {
-    fn prepare(&mut self) -> Result<(), Fault> {
+impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> Tx<'_, N, R, W, H, P> {
+    fn lock_writes(&mut self) -> Result<(), Fault> {
         let writes = &mut self.scratch.writes[..self.write_len];
         writes.sort_unstable_by_key(|write| write.slot);
         for write in writes {
@@ -136,8 +231,21 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer> Tx<'_, N, R, W
             old.checked_add(2).ok_or(Fault::VersionExhausted)?;
         }
 
+        Ok(())
+    }
+
+    fn prepare(&mut self) -> Result<(), Fault> {
+        if P::EARLY && self.acquired != 0 {
+            self.scratch.writes[0]
+                .metadata
+                .checked_add(2)
+                .ok_or(Fault::VersionExhausted)?;
+        } else {
+            self.lock_writes()?;
+        }
         for read in &self.scratch.reads[..self.read_len] {
-            // Each overlap was locked directly from its observed version.
+            // Only commit-time locks set written. Early reads keep the lock
+            // bit in the observation, including during snapshot extension.
             if !read.written
                 && atomic::load::<H>(&self.store.cells[read.slot].version) != read.version
             {
@@ -197,13 +305,42 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer> Tx<'_, N, R, W
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer> Drop for Tx<'_, N, R, W, H> {
+impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> Drop
+    for Tx<'_, N, R, W, H, P>
+{
     fn drop(&mut self) {
         self.rollback();
     }
 }
 
-impl<const N: usize, const R: usize, const W: usize, H: Observer> Attempt for Tx<'_, N, R, W, H> {
+impl<const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> Attempt
+    for Tx<'_, N, R, W, H, P>
+{
+    fn prepare_retry(&mut self, slot: usize, conflicts: u32) -> Result<(), Fault> {
+        if self.read_len != 0
+            || self.write_len != 0
+            || self.end != 0
+            || !self.policy.request_lock(conflicts)
+        {
+            return Ok(());
+        }
+        let (Some(cell), Some(write)) =
+            (self.store.cells.get(slot), self.scratch.writes.first_mut())
+        else {
+            return Ok(());
+        };
+        let old = atomic::load::<H>(&cell.version);
+        if old & LOCKED != 0 || atomic::cas::<H>(&cell.version, old, old | LOCKED).is_err() {
+            return Err(Fault::Conflict(ConflictReason::WriteLock));
+        }
+        // Keep rollback metadata in the first entry. It remains invisible
+        // to reads until an actual write advances write_len.
+        write.slot = slot;
+        write.metadata = old;
+        self.acquired = 1;
+        Ok(())
+    }
+
     fn prefetch_reads(&mut self, slots: &[usize]) {
         // Replacing a snapshot after the first observation would require
         // validating that observation against the new snapshot.
@@ -250,7 +387,8 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer> Attempt for Tx
             self.extend_snapshot(cell)?
         };
         let value = atomic::candidate::<H>(slot, &cell.value);
-        if version & LOCKED != 0 || atomic::load::<H>(&cell.version) != version {
+        let owned = P::EARLY && self.acquired != 0 && self.scratch.writes[0].slot == slot;
+        if (version & LOCKED != 0 && !owned) || atomic::load::<H>(&cell.version) != version {
             return Err(Fault::Conflict(ConflictReason::Read));
         }
         // Versions cannot wrap. A repeat is covered by the common hint
@@ -275,6 +413,19 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer> Attempt for Tx
         if slot >= N {
             return Err(Fault::OutOfBounds);
         }
+        if P::EARLY && self.acquired != 0 {
+            let write = &mut self.scratch.writes[0];
+            if write.slot != slot {
+                return Err(if self.write_len == W {
+                    Fault::WriteFull
+                } else {
+                    Fault::Conflict(ConflictReason::WriteLock)
+                });
+            }
+            write.value = value;
+            self.write_len = 1;
+            return Ok(());
+        }
         // A blind write cannot later enter the read set: pending writes
         // win on every read. So an unmarked match is always a new write.
         let index = self.write_len;
@@ -296,6 +447,9 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer> Attempt for Tx
 
     fn commit(mut self) -> Result<(), Fault> {
         if self.write_len == 0 {
+            if P::EARLY {
+                self.rollback();
+            }
             return Ok(());
         }
         if let Err(fault) = self.prepare() {

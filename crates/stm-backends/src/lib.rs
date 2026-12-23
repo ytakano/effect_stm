@@ -167,7 +167,7 @@ pub use multiverse::{Multiverse, MultiverseWithCounters};
 #[cfg(feature = "norec-bounded")]
 pub use norec::{Norec, NorecWithCounters};
 #[cfg(feature = "ss-stm")]
-pub use ss_stm::SsStm;
+pub use ss_stm::{SsStm, SsStmBackoff, SsStmEarly, SsStmEarlyBackoff, SsStmGrowing};
 #[cfg(feature = "tl2-bounded")]
 pub use tl2::{Tl2, Tl2WithCounters};
 #[cfg(feature = "2plsf-bounded")]
@@ -234,6 +234,8 @@ pub mod model {
     pub type Norec<H> = super::norec::Bounded<H, ()>;
     #[cfg(feature = "ss-stm")]
     pub type SsStm<H> = super::ss_stm::Bounded<H>;
+    #[cfg(feature = "ss-stm")]
+    pub type SsStmEarly<H> = super::ss_stm::Bounded<H, super::ss_stm::Retry<true, false>>;
     #[cfg(feature = "tl2-bounded")]
     pub type Tl2<H> = super::tl2::Bounded<H, ()>;
     #[cfg(feature = "tl2-bounded")]

@@ -36,8 +36,13 @@ fn limit_includes_first_begin() {
 fn two_conflicts_then_success_or_limit() {
     let first = ConflictReason::Begin;
     let last = ConflictReason::Validation;
-    let state = retry(Policy::max_attempts(3).unwrap().start(), first);
+    let policy = Policy::max_attempts(3).unwrap();
+    let state = policy.start();
+    assert_eq!(state.prior_conflicts(), 0);
+    let state = retry(state, first);
+    assert_eq!(state.prior_conflicts(), 1);
     let state = retry(state, last);
+    assert_eq!(state.prior_conflicts(), 2);
     assert_eq!(
         state.finish(Ok(42)).break_value().unwrap(),
         Report {
@@ -46,6 +51,7 @@ fn two_conflicts_then_success_or_limit() {
             conflicts: 2,
         }
     );
+    assert_eq!(policy.start().prior_conflicts(), 0);
     let state = retry(Policy::max_attempts(2).unwrap().start(), first);
     let conflict = state.finish::<()>(Err(Fault::Conflict(last)));
     assert_eq!(

@@ -7,7 +7,9 @@ use std::{
     time::Instant,
 };
 use stm::{Backend, Error, Policy, Report};
-use stm_backends::{Dcotl, Dctl, SsStm, Tl2};
+use stm_backends::{
+    Dcotl, Dctl, SsStm, SsStmBackoff, SsStmEarly, SsStmEarlyBackoff, SsStmGrowing, Tl2,
+};
 use stm_workloads::explicit::batch;
 
 const N: usize = 1024;
@@ -28,7 +30,8 @@ impl Case {
         if self.shared && i == 0 {
             512
         } else {
-            (worker + 1) * 64 + i
+            // Skip the shared block at 512, including its neighbours.
+            (worker + 1 + usize::from(worker >= 7)) * 64 + i
         }
     }
 }
@@ -153,12 +156,37 @@ fn run<B: Backend>(case: Case, round: usize, q: usize) {
 }
 
 fn main() {
+    let mut args = std::env::args().skip(1);
+    let retry = match (args.next().as_deref(), args.next()) {
+        (None, None) => false,
+        (Some("--retry"), None) => true,
+        _ => panic!("usage: ss_stm [--retry]"),
+    };
     println!(
         "round,backend,workers,writes,shared,max_attempts,requests,successes,attempts,exhausted,elapsed_ns,successes_per_s,exhausted_rate"
     );
-    let engines = [run::<SsStm>, run::<Tl2>, run::<Dctl>, run::<Dcotl>];
-    for round in 0..4 {
-        for (workers, writes, shared) in [
+    type Engine = fn(Case, usize, usize);
+    let engines: &[Engine] = if retry {
+        &[
+            run::<SsStm>,
+            run::<SsStmEarly>,
+            run::<SsStmBackoff>,
+            run::<SsStmEarlyBackoff>,
+            run::<SsStmGrowing>,
+        ]
+    } else {
+        &[run::<SsStm>, run::<Tl2>, run::<Dctl>, run::<Dcotl>]
+    };
+    let cases: &[_] = if retry {
+        &[
+            (1, 1, false),
+            (4, 1, false),
+            (2, 1, true),
+            (4, 1, true),
+            (8, 1, true),
+        ]
+    } else {
+        &[
             (1, 1, false),
             (1, 16, false),
             (1, 0, false),
@@ -166,13 +194,23 @@ fn main() {
             (4, 16, false),
             (4, 0, false),
             (4, 1, true),
-        ] {
+        ]
+    };
+    // For five engines, reverse the second square to balance ordered pairs.
+    let rounds = if retry { 10 } else { 4 };
+    for round in 0..rounds {
+        let order: &[_] = match (retry, round < 5) {
+            (false, _) => &[0, 1, 3, 2],
+            (true, true) => &[0, 1, 4, 2, 3],
+            (true, false) => &[3, 2, 4, 1, 0],
+        };
+        for &(workers, writes, shared) in cases {
             let case = Case {
                 workers,
                 writes,
                 shared,
             };
-            for position in [0, 1, 3, 2] {
+            for &position in order {
                 let engine = engines[(round + position) % engines.len()];
                 engine(case, round, 2_000);
                 engine(case, round, REQUESTS);
