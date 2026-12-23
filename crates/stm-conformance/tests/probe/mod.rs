@@ -11,6 +11,8 @@ use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read};
 #[derive(Debug, PartialEq)]
 pub(super) enum Event {
     Begin,
+    Record(stm_spi::AttemptOutcome),
+    Backoff(ConflictReason, u32),
     Read(usize, u32),
     Write(usize, u32),
     WriteConflict(usize, u32),
@@ -39,6 +41,7 @@ pub struct Probe<
     const FAILED_COMMITS: u32 = 0,
     const ALLOW_BEGIN: bool = true,
     const EARLY_CONFLICTS: bool = false,
+    const BACKOFF: bool = false,
 >;
 
 pub struct Store<const N: usize> {
@@ -63,10 +66,15 @@ pub struct Tx<'a, const N: usize, const R: usize, const W: usize> {
     active: bool,
 }
 
-impl<const FAILED_COMMITS: u32, const ALLOW_BEGIN: bool, const EARLY_CONFLICTS: bool> Backend
-    for Probe<FAILED_COMMITS, ALLOW_BEGIN, EARLY_CONFLICTS>
+impl<
+    const FAILED_COMMITS: u32,
+    const ALLOW_BEGIN: bool,
+    const EARLY_CONFLICTS: bool,
+    const BACKOFF: bool,
+> Backend for Probe<FAILED_COMMITS, ALLOW_BEGIN, EARLY_CONFLICTS, BACKOFF>
 {
     const ID: &'static str = "test-probe";
+    const RETRY_BACKOFF: bool = BACKOFF;
     type Store<const N: usize> = Store<N>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W>;
     type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W>;
@@ -128,6 +136,23 @@ impl<const FAILED_COMMITS: u32, const ALLOW_BEGIN: bool, const EARLY_CONFLICTS: 
             return Err(Fault::Conflict(ConflictReason::Begin));
         }
         Ok(tx)
+    }
+
+    fn record_attempt<const R: usize, const W: usize>(
+        scratch: &mut Scratch<R, W>,
+        outcome: stm_spi::AttemptOutcome,
+    ) {
+        assert_eq!(scratch.acquisitions, scratch.releases);
+        record(Event::Record(outcome));
+    }
+
+    fn retry_backoff<const R: usize, const W: usize>(
+        scratch: &Scratch<R, W>,
+        reason: ConflictReason,
+        conflicts: u32,
+    ) {
+        assert_eq!(scratch.acquisitions, scratch.releases);
+        record(Event::Backoff(reason, conflicts));
     }
 }
 

@@ -132,7 +132,7 @@ where
 
 #[test]
 fn independent_queues_preserve_the_last_resubmission_across_blocks() {
-    backends::for_backends!(B => two_queues::<B>());
+    backends::for_backends!(fixed B => two_queues::<B>());
 }
 
 stm::stm_module! {
@@ -214,7 +214,7 @@ where
 
 #[test]
 fn explicit_layout_uses_physical_slots_and_fits_the_available_reader_words() {
-    backends::for_backends!(B => {
+    backends::for_backends!(fixed B => {
         for (budget, buckets) in [(0, 0), (1, 1), (3, 2), (255, 128), (256, 256), (512, 256)] {
             aliases::<B>(budget, buckets, false);
         }

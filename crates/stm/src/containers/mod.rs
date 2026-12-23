@@ -348,6 +348,10 @@ impl<B: Backend, const R: usize, const W: usize> Context<B, R, W> {
     pub fn take_counters(&mut self) -> Option<crate::Counters> {
         B::take_counters(&mut self.0)
     }
+    /// Scheduling hint after a conflict, invalidated on the next begin.
+    pub fn last_conflict_slot(&self) -> Option<usize> {
+        B::last_conflict_slot(&self.0)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -371,6 +375,30 @@ pub struct Retries {
     conflicts: u32,
 }
 impl Retries {
+    #[inline]
+    pub fn finish_with_backoff<B: Backend, T, const R: usize, const W: usize>(
+        &mut self,
+        policy: Policy,
+        result: Result<T>,
+        shortage: Option<crate::SegmentedError>,
+        cx: &mut Context<B, R, W>,
+    ) -> Option<Report<T>> {
+        use stm_spi::AttemptOutcome::*;
+        let event = match result {
+            Ok(_) => Committed,
+            Err(Failure::Stm(Fault::Conflict(reason))) => Conflict(reason),
+            Err(_) => Aborted,
+        };
+        B::record_attempt(&mut cx.0, event);
+        let report = self.finish(policy, result, shortage);
+        if let Conflict(reason) = event
+            && report.is_none()
+        {
+            B::retry_backoff(&cx.0, reason, self.conflicts);
+        }
+        report
+    }
+
     pub fn finish<T>(
         &mut self,
         policy: Policy,

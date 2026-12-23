@@ -1240,3 +1240,93 @@ fn worker_list_selection_is_explicit_and_shape_specific() {
         );
     }
 }
+
+#[test]
+fn direct_read_hints_and_backoff_use_verified_prefix_and_path_bounds() {
+    let expand = |body: &str| {
+        let source =
+            format!("pub mod m {{ pub transaction f(a:Var<u32>,b:Var<u32>) -> u32 {{ {body} }} }}");
+        let module = compile(source.parse().unwrap()).unwrap();
+        let program = &module.transactions[0].program;
+        let code = stm_compiler::generated_source(&module)
+            .to_string()
+            .replace(' ', "");
+        (
+            program.longest_path(),
+            program.effects().write_bound(),
+            code,
+        )
+    };
+    for n in [15, 16] {
+        let reads = ["read(a)"; 16][..n].join("+");
+        let (_, bound, code) = expand(&format!("let x={reads}+read(b); write(b,x); x"));
+        assert_eq!(bound, 1);
+        assert_eq!(code.contains("finish_with_backoff"), n == 15);
+        let hints = code
+            .split_once("Attempt::prefetch_reads(_tx,&[")
+            .unwrap()
+            .1
+            .split_once(']')
+            .unwrap()
+            .0;
+        assert_eq!(hints.matches("self._arg").count(), 16);
+        assert_eq!(hints.contains("self._arg1"), n == 15);
+    }
+    for writes in [1, 2] {
+        for k in [256, 257] {
+            let n = k - writes - 2;
+            let extra = if writes == 2 { "write(b,x);" } else { "" };
+            let (path, bound, code) = expand(&format!(
+                "let mut x=read(a); for i in 0..{n} {{x=x+i;}} write(a,x); {extra} x"
+            ));
+            assert_eq!((path, bound), (k, writes as u32));
+            assert_eq!(code.contains("finish_with_backoff"), k == 256);
+        }
+    }
+    for body in [
+        "let x=read(a); write(b,x); x",
+        "if same_slot(a,b) {abort(1);} let x=read(a); write(a,x); x",
+        "let n=read(b)+read(a)+read(b); if n==0 {return read(a);} n",
+    ] {
+        let (_, _, code) = expand(body);
+        assert!(!code.contains("finish_with_backoff"), "{body}");
+    }
+}
+
+#[test]
+fn typed_vars_contribute_direct_words_and_typed_arrays_end_the_prefix() {
+    let expand = |args: &str, body: &str| {
+        let source = format!("pub mod m {{pub transaction f({args})->u32{{{body}}}}}");
+        let module = compile(source.parse().unwrap()).unwrap();
+        assert_eq!(module.transactions[0].program.effects().write_bound(), 1);
+        stm_compiler::generated_source(&module)
+            .to_string()
+            .replace(' ', "")
+    };
+    let code = expand("flag:Var<bool>", "let b=read(flag); write(flag,b); 1");
+    assert!(code.contains("finish_with_backoff"));
+    let code = expand(
+        "xs:Array<2,bool>,i:u32,b:Var<u32>",
+        "let flag=read(xs[i]); let n=read(b); write(b,n); n",
+    );
+    assert!(!code.contains("finish_with_backoff"));
+    assert!(!code.contains("Attempt::prefetch_reads"));
+    for count in [13, 14] {
+        let reads = ["read(x)"; 14][..count].join("+");
+        let code = expand(
+            "a:Var<u64>,x:Var<u32>,b:Var<u32>",
+            &format!("let w=read(a); let n={reads}+read(b); write(b,n); n"),
+        );
+        let hints = code
+            .split_once("Attempt::prefetch_reads(_tx,&[")
+            .unwrap()
+            .1
+            .split_once(']')
+            .unwrap()
+            .0;
+        assert!(hints.starts_with("self._arg0,self._arg0+1usize,"));
+        assert_eq!(hints.matches("self._arg").count(), 16);
+        assert_eq!(hints.contains("self._arg2"), count == 13);
+        assert_eq!(code.contains("finish_with_backoff"), count == 13);
+    }
+}

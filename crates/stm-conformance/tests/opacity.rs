@@ -405,6 +405,18 @@ fn wide_contention_and_uninstrumented_readers() {
 }
 
 #[test]
+fn c05_c06_c07_c10_ss_stm() {
+    contention::<stm_backends::model::SsStm<Recorder>>(false, ConflictReason::Read);
+    contention::<stm_backends::model::SsStmBase<Recorder>>(false, ConflictReason::Read);
+}
+
+#[test]
+fn c07_ss_stm_without_a_shared_log() {
+    concurrent::<stm_backends::SsStm>();
+    concurrent::<stm_backends::SsStmBase>();
+}
+
+#[test]
 fn c05_c06_c07_c10_tl2() {
     contention::<ModelTl2<Recorder>>(false, ConflictReason::Read);
 }

@@ -74,7 +74,7 @@ fn aliases<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c02_aliases_repeat_shared_reads_and_overwrite_without_a_shared_read() -> Result<(), Error> {
-    backends::for_backends!(B => aliases::<B>()?);
+    backends::for_backends!(fixed B => aliases::<B>()?);
     Ok(())
 }
 
@@ -100,7 +100,7 @@ fn zero_capacity<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c03_zero_capacity_distinguishes_reads_and_writes() -> Result<(), Error> {
-    backends::for_backends!(B => zero_capacity::<B>()?);
+    backends::for_backends!(fixed B => zero_capacity::<B>()?);
     Ok(())
 }
 
@@ -132,7 +132,7 @@ fn full_logs<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c03_full_logs_reject_only_new_slots_and_allow_immediate_reuse() -> Result<(), Error> {
-    backends::for_backends!(B => full_logs::<B>()?);
+    backends::for_backends!(fixed B => full_logs::<B>()?);
     Ok(())
 }
 
@@ -161,7 +161,7 @@ fn nonconflicts<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c08_abort_would_block_and_budget_discard_writes_without_retry() -> Result<(), Error> {
-    backends::for_backends!(B => nonconflicts::<B>()?);
+    backends::for_backends!(fixed B => nonconflicts::<B>()?);
     Ok(())
 }
 
@@ -190,3 +190,6 @@ fn c08_abort_is_explicit_and_budget_stops_before_the_next_operation() -> Result<
 
 #[path = "common/shared.rs"]
 mod shared;
+
+#[path = "common/backoff.rs"]
+mod backoff;

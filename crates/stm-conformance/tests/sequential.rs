@@ -240,7 +240,7 @@ fn sequential<B: Backend>() -> Result<(), Error> {
 
 #[test]
 fn c09_all_requests_and_full_snapshots_match_the_array_model() -> Result<(), Error> {
-    backends::for_backends!(B => sequential::<B>()?);
+    backends::for_backends!(fixed B => sequential::<B>()?);
     Ok(())
 }
 

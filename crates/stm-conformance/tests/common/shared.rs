@@ -97,7 +97,7 @@ fn limits<B: Backend>() {
 
 #[test]
 fn c02_c03_shared_aliases_full_logs_and_immediate_reuse() {
-    backends::for_backends!(B => limits::<B>());
+    backends::for_backends!(fixed B => limits::<B>());
 }
 
 fn stops<B: Backend>() {
@@ -124,7 +124,7 @@ fn stops<B: Backend>() {
 
 #[test]
 fn c08_shared_nonconflicts_release_the_attempt_before_reuse() {
-    backends::for_backends!(B => stops::<B>());
+    backends::for_backends!(fixed B => stops::<B>());
     TRACE.set(Some(Vec::new()));
     stops::<Probe>();
     let events = TRACE.take().unwrap();

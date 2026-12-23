@@ -364,6 +364,29 @@ pub struct AttemptState {
 }
 
 impl AttemptState {
+    /// Record an eligible attempt after cleanup. The ordinary retry decision
+    /// determines whether there is an interval in which to delay.
+    #[doc(hidden)]
+    #[inline]
+    pub fn finish_with_backoff<B: Backend, T, const R: usize, const W: usize>(
+        self,
+        outcome: Result<T, Fault>,
+        scratch: &mut B::Scratch<R, W>,
+    ) -> ControlFlow<Report<T>, Self> {
+        use stm_spi::AttemptOutcome::*;
+        let event = match outcome {
+            Ok(_) => Committed,
+            Err(Fault::Conflict(reason)) => Conflict(reason),
+            Err(_) => Aborted,
+        };
+        B::record_attempt(scratch, event);
+        let decision = self.finish(outcome);
+        if let (Conflict(reason), ControlFlow::Continue(next)) = (event, &decision) {
+            B::retry_backoff(scratch, reason, next.conflicts);
+        }
+        decision
+    }
+
     /// Charge before each TIR instruction, including branches, exits and
     /// fallible operations. On failure abort without executing the instruction.
     #[inline]

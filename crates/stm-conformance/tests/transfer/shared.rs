@@ -91,7 +91,7 @@ fn example<B: Backend>() {
 
 #[test]
 fn c01_shared_transfer_and_budget_boundaries() {
-    backends::for_backends!(B => example::<B>());
+    backends::for_backends!(fixed B => example::<B>());
 }
 
 #[test]
