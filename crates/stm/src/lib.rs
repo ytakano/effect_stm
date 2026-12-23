@@ -8,12 +8,14 @@ use core::ops::ControlFlow;
 pub mod containers;
 mod pool;
 pub mod segmented;
+mod wait;
 #[doc(hidden)]
 pub use pool::PoolKind;
 pub use pool::{Bitmap, FreeList, HierarchicalBitmap, PoolPolicy, WorkerFreeList};
 #[cfg(feature = "explicit-layout")]
 pub use segmented::SegmentedPool;
 pub use segmented::{Indexed, PoolOwner, SegmentedError, SegmentedPolicy, SegmentedReport};
+pub use wait::{NoWait, Notify, WaitError, WaitHandle, WaitRegistry};
 
 pub use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Rebase, RebaseError};
 

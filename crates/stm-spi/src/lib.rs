@@ -8,8 +8,10 @@ compile_error!("EffectSTM requires 32-bit atomic operations");
 
 mod log;
 mod segmented;
+mod wait;
 pub use log::{Entry, Log, Read, SharedRead};
 pub use segmented::{BeginError, SegmentGuard, SegmentedBackend, SegmentedRebase, SegmentedStore};
+pub use wait::{InterruptPort, ParkPort, WaitInterrupt, WaitPort, WakerPort};
 
 /// The stage at which an attempt encountered contention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
