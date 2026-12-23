@@ -368,6 +368,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stm-delegation"
+version = "0.1.0"
+dependencies = [
+ "stm",
+ "stm-backends",
+]
+
+[[package]]
 name = "stm-fixtures"
 version = "0.1.0"
 dependencies = [

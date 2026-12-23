@@ -1,0 +1,733 @@
+//! Host-side delegation for generated STM calls.
+//!
+//! A worker tries its own transaction first. After a conflict it may delegate
+//! the remaining attempts to another worker on the same key. The leader runs
+//! its own retry once, then up to three successive batches of followers.
+//! Each batch accepts three to seven followers depending on the configured capacity.
+//! Each request commits or fails independently. No STM resource is held while
+//! waiting for a peer. A stalled leader can delay followers indefinitely.
+//!
+//! The host must provide 64-bit atomics. All atomic accesses use sequential
+//! consistency. Registration allocates mailboxes in blocks as needed. Issuing
+//! and serving requests never takes the registration lock or allocates storage.
+#![forbid(unsafe_code)]
+
+use std::{
+    fmt,
+    hint::spin_loop,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+    },
+    thread,
+};
+use stm::{Error, Policy, Report};
+
+/// Maximum number of simultaneously registered delegates, including leaders.
+pub const MAX_DELEGATES: usize = u16::MAX as usize;
+/// Maximum batch capacity across all layouts, including the leader.
+/// Use [`BatchLayout::width`] for the configured capacity.
+pub const WIDTH: usize = BatchLayout::Bits8.width();
+/// Maximum batches handled in one recruitment, including the first.
+pub const MAX_TURNS: usize = 3;
+const SPINS: usize = 32;
+const BLOCK_SIZE: usize = 16;
+
+/// A fixed binding to one store and its generated DSL entry points.
+///
+/// Implementations must preserve the complete immutable input, bind the same
+/// transaction on every worker, and call its generated `run` with the supplied
+/// policy. Return its result, attempt and conflict counts after cleanup. Only
+/// a conflict that exhausted the policy may produce [`Error::RetryLimit`].
+/// The worker context must be interchangeable for the operation's semantics.
+/// Keep user callbacks, external effects and extra allocation out of this path.
+pub trait Adapter: Sync {
+    /// Complete operation, including any operation tag and all arguments.
+    type Request: Copy + Send;
+    /// Value returned by one successful transaction.
+    type Output: Copy + Send;
+    /// Reusable scratch exclusive to the executing worker.
+    type Context: Send;
+
+    /// Return a key in the configured range for a delegable update. Return
+    /// `None` for reads and all operations that must stay with their caller.
+    fn key(&self, request: Self::Request) -> Option<usize>;
+
+    /// Optionally route an eligible update using its first failed attempt.
+    /// Called only after a one-attempt conflict and cleanup, before admission.
+    /// Missing or out-of-range hints keep the original [`Self::key`] lane.
+    #[inline]
+    fn conflict_key(&self, _context: &Self::Context, _request: Self::Request) -> Option<usize> {
+        None
+    }
+
+    /// Opt into probing open batches after an eligible initial conflict.
+    /// Probe the effective primary key first, then these keys in order,
+    /// skipping duplicates and out-of-range keys. Only the primary key
+    /// can start a new batch. `None` keeps single-key admission.
+    #[inline]
+    fn alternate_keys(&self, _request: Self::Request) -> Option<[usize; 3]> {
+        None
+    }
+
+    /// Bind and execute the fixed DSL call on this adapter's store.
+    fn run(
+        &self,
+        context: &mut Self::Context,
+        request: Self::Request,
+        policy: Policy,
+    ) -> Report<Self::Output>;
+}
+
+/// Invalid group configuration or inability to reserve the fixed storage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigError {
+    /// Delegate capacity outside `1..=MAX_DELEGATES`.
+    Delegates,
+    /// No recruitment lanes.
+    Keys,
+    /// Attempt limit was zero.
+    Attempts,
+    /// The storage size overflowed or the allocator refused the reservation.
+    Capacity,
+}
+
+/// Packing of worker IDs in one 64-bit lane, fixed at group construction.
+/// Each field stores ID + 1, reserving zero for an unused position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BatchLayout {
+    /// Up to 255 workers, eight IDs per batch.
+    Bits8 = 8,
+    /// Up to 1,023 workers, six IDs per batch.
+    Bits10 = 10,
+    /// Up to 4,095 workers, five IDs per batch.
+    Bits12 = 12,
+    /// Up to 65,535 workers, four IDs per batch.
+    Bits16 = 16,
+}
+
+impl BatchLayout {
+    /// Select the narrowest supported field that fits every worker.
+    pub const fn new(max_delegates: usize) -> Result<Self, ConfigError> {
+        match max_delegates {
+            1..=255 => Ok(Self::Bits8),
+            256..=1023 => Ok(Self::Bits10),
+            1024..=4095 => Ok(Self::Bits12),
+            4096..=MAX_DELEGATES => Ok(Self::Bits16),
+            _ => Err(ConfigError::Delegates),
+        }
+    }
+
+    /// Number of bits per encoded worker ID.
+    pub const fn id_bits(self) -> usize {
+        self as usize
+    }
+
+    /// Maximum number of IDs including the leader. Partial fields are unused.
+    pub const fn width(self) -> usize {
+        // The leader checks capacity on every spin without dividing.
+        match self {
+            Self::Bits8 => 8,
+            Self::Bits10 => 6,
+            Self::Bits12 => 5,
+            Self::Bits16 => 4,
+        }
+    }
+
+    fn batch(self, word: u64) -> Batch {
+        Batch { word, layout: self }
+    }
+
+    fn last_shift(self, max_delegates: usize) -> usize {
+        (self.width().min(max_delegates) - 1) * self.id_bits()
+    }
+
+    fn start(self, id: usize) -> Batch {
+        self.batch(id as u64 + 1)
+    }
+}
+
+/// Leader followed by admitted followers in successful CAS order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Batch {
+    word: u64,
+    layout: BatchLayout,
+}
+
+impl Batch {
+    // A nonempty prefix contains no holes.
+    fn count(self) -> usize {
+        (u64::BITS - self.word.leading_zeros()).div_ceil(self.layout as u32) as usize
+    }
+
+    fn full(self) -> bool {
+        self.word >> self.layout.last_shift(MAX_DELEGATES) != 0
+    }
+
+    fn append(self, id: usize) -> Self {
+        debug_assert!(!self.full());
+        let shift = self.layout.id_bits() * self.count();
+        self.layout.batch(self.word | ((id as u64 + 1) << shift))
+    }
+
+    /// Worker IDs in order, with the leader in position zero.
+    pub fn ids(self) -> impl ExactSizeIterator<Item = usize> {
+        let bits = self.layout.id_bits();
+        let mask = (1u64 << bits) - 1;
+        (0..self.count()).map(move |i| ((self.word >> (i * bits)) & mask) as usize - 1)
+    }
+}
+
+/// The nonempty batches handled by a single leader call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Turns {
+    words: [u64; MAX_TURNS],
+    layout: BatchLayout,
+}
+
+impl Turns {
+    /// Return successive batches. The same leader ID heads each batch,
+    /// but the leader's own request executes only before the first batch.
+    pub fn batches(self) -> impl Iterator<Item = Batch> {
+        self.words
+            .into_iter()
+            .take_while(|&word| word != 0)
+            .map(move |word| self.layout.batch(word))
+    }
+}
+
+/// Evidence for post-run matching of leader and follower records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Role {
+    /// No request was delegated by or to this worker.
+    Solo,
+    /// Handled at least one follower.
+    Leader(Turns),
+    /// Delegated to the first ID. The recorded prefix ends in the caller.
+    Member(Batch),
+}
+
+#[derive(Default)]
+#[repr(align(128))]
+struct Lane(AtomicU64);
+
+enum Message<R, T> {
+    Pending(R),
+    Reply(Report<T>),
+}
+
+#[repr(align(128))]
+struct Slot<R, T> {
+    ready: AtomicBool,
+    message: Mutex<Option<Message<R, T>>>,
+}
+
+impl<R, T> Default for Slot<R, T> {
+    fn default() -> Self {
+        Self {
+            ready: AtomicBool::new(false),
+            message: Mutex::new(None),
+        }
+    }
+}
+
+impl<R, T> Slot<R, T> {
+    // The caller releases the mutex before the append CAS. Only a winning
+    // leader can consume the input, and only its caller consumes the reply.
+    fn publish(&self, request: R) {
+        *self.message.try_lock().unwrap() = Some(Message::Pending(request));
+    }
+
+    fn take_request(&self) -> R {
+        let Some(Message::Pending(request)) = self.message.try_lock().unwrap().take() else {
+            unreachable!("missing request")
+        };
+        request
+    }
+
+    fn send(&self, report: Report<T>) {
+        *self.message.try_lock().unwrap() = Some(Message::Reply(report));
+        self.ready.store(true, SeqCst);
+    }
+
+    fn receive(&self, failed: &AtomicBool) -> Report<T> {
+        loop {
+            for _ in 0..SPINS {
+                if self.ready.load(SeqCst) {
+                    let Some(Message::Reply(report)) = self.message.try_lock().unwrap().take()
+                    else {
+                        unreachable!("missing reply")
+                    };
+                    self.ready.store(false, SeqCst);
+                    return report;
+                }
+                spin_loop();
+            }
+            self.after_spin(failed);
+        }
+    }
+
+    fn after_spin(&self, failed: &AtomicBool) {
+        if failed.load(SeqCst) {
+            // The leader may have sent this reply after our last poll,
+            // then panicked while processing a different request.
+            assert!(
+                self.ready.load(SeqCst),
+                "delegation group poisoned during handoff"
+            );
+        } else {
+            thread::yield_now();
+        }
+    }
+}
+
+struct PanicFlag<'a> {
+    failed: &'a AtomicBool,
+    armed: bool,
+}
+
+impl<'a> PanicFlag<'a> {
+    fn new(failed: &'a AtomicBool) -> Self {
+        Self {
+            failed,
+            armed: true,
+        }
+    }
+}
+
+impl Drop for PanicFlag<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.failed.store(true, SeqCst);
+        }
+    }
+}
+
+fn allocate<T: Default>(count: usize) -> Result<Vec<T>, ConfigError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| ConfigError::Capacity)?;
+    values.resize_with(count, T::default);
+    Ok(values)
+}
+
+/// Failed to allocate a block of mailboxes or register with a healthy group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerError {
+    /// A panic during execution invalidated the group.
+    Poisoned,
+    /// No storage for another block. The ID remains available.
+    Capacity,
+}
+
+impl fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Poisoned => "delegation group poisoned",
+            Self::Capacity => "could not reserve delegation mailboxes",
+        })
+    }
+}
+
+impl std::error::Error for WorkerError {}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Delegates => "delegate capacity must be between 1 and 65535",
+            Self::Keys => "at least one recruitment lane is required",
+            Self::Attempts => "a positive attempt limit is required",
+            Self::Capacity => "could not reserve delegation storage",
+        })
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+type Block<A> = Vec<Slot<<A as Adapter>::Request, <A as Adapter>::Output>>;
+
+/// Shared host-side coordination for one store, adapter and attempt limit.
+///
+/// An unwinding call poisons the group. Waiting workers without a reply
+/// panic, and no new calls may start. Discard the group after joining the
+/// workers. Earlier commits remain committed. Never replay an uncertain call.
+pub struct Group<A: Adapter> {
+    adapter: A,
+    layout: BatchLayout,
+    max_delegates: usize,
+    limit: u32,
+    budget: u32,
+    lanes: Vec<Lane>,
+    free: Mutex<Vec<u16>>,
+    blocks: Vec<OnceLock<Block<A>>>,
+    failed: AtomicBool,
+}
+
+impl<A: Adapter> Group<A> {
+    /// Allocate the lanes, free list and block directory. The limit
+    /// includes the initial attempt. Registration allocates the mailboxes.
+    pub fn new(
+        adapter: A,
+        max_delegates: usize,
+        keys: usize,
+        max_attempts: u32,
+    ) -> Result<Self, ConfigError> {
+        let layout = BatchLayout::new(max_delegates)?;
+        if keys == 0 {
+            return Err(ConfigError::Keys);
+        }
+        let policy = Policy::max_attempts(max_attempts).map_err(|_| ConfigError::Attempts)?;
+        let mut free = Vec::new();
+        free.try_reserve_exact(max_delegates)
+            .map_err(|_| ConfigError::Capacity)?;
+        free.extend((0..max_delegates as u16).rev());
+        Ok(Self {
+            adapter,
+            layout,
+            max_delegates,
+            limit: max_attempts,
+            budget: policy.instruction_budget(),
+            lanes: allocate(keys)?,
+            free: Mutex::new(free),
+            blocks: allocate(max_delegates.div_ceil(BLOCK_SIZE))?,
+            failed: AtomicBool::new(false),
+        })
+    }
+
+    /// Set the same instruction budget for direct and delegated attempts.
+    #[must_use]
+    pub fn with_instruction_budget(mut self, budget: u32) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    fn policy(&self, attempts: u32) -> Policy {
+        Policy::max_attempts(attempts)
+            .unwrap()
+            .with_instruction_budget(self.budget)
+    }
+
+    /// The ID packing and batch capacity shared by all lanes.
+    pub fn batch_layout(&self) -> BatchLayout {
+        self.layout
+    }
+
+    /// Heap bytes reserved by the coordinator, excluding the adapter and
+    /// allocator overhead. Takes the registration lock for a snapshot.
+    pub fn allocated_bytes(&self) -> usize {
+        fn bytes<T>(values: &Vec<T>) -> usize {
+            values.capacity() * size_of::<T>()
+        }
+        let free = self.free.lock().unwrap();
+        bytes(&self.lanes)
+            + bytes(&free)
+            + bytes(&self.blocks)
+            + self
+                .blocks
+                .iter()
+                .filter_map(OnceLock::get)
+                .map(bytes)
+                .sum::<usize>()
+    }
+
+    /// Claim an exclusive mailbox. When capacity is exhausted the returned
+    /// handle runs directly for its entire lifetime, even if a slot frees up.
+    pub fn worker(&self) -> Result<Worker<'_, A>, WorkerError> {
+        self.register(allocate)
+    }
+
+    fn register(
+        &self,
+        allocate_block: impl FnOnce(usize) -> Result<Block<A>, ConfigError>,
+    ) -> Result<Worker<'_, A>, WorkerError> {
+        let mut free = self.free.lock().map_err(|_| WorkerError::Poisoned)?;
+        if self.failed.load(SeqCst) {
+            return Err(WorkerError::Poisoned);
+        }
+        let Some(&id) = free.last() else {
+            return Ok(Worker {
+                group: self,
+                id: None,
+            });
+        };
+        // Reserve by holding the lock. Only consume the ID after the entire
+        // block is initialized, so allocation failure needs no rollback.
+        let id = usize::from(id);
+        let index = id / BLOCK_SIZE;
+        let block = &self.blocks[index];
+        if block.get().is_none() {
+            let count = BLOCK_SIZE.min(self.max_delegates - index * BLOCK_SIZE);
+            let slots = allocate_block(count).map_err(|_| WorkerError::Capacity)?;
+            assert!(block.set(slots).is_ok());
+        }
+        let slot = self.slot(id);
+        *slot.message.try_lock().unwrap() = None;
+        slot.ready.store(false, SeqCst);
+        free.pop();
+        Ok(Worker {
+            group: self,
+            id: Some(id),
+        })
+    }
+
+    fn slot(&self, id: usize) -> &Slot<A::Request, A::Output> {
+        &self.blocks[id / BLOCK_SIZE].get().unwrap()[id % BLOCK_SIZE]
+    }
+
+    /// Recover the adapter and its store when the group is no longer borrowed.
+    pub fn into_adapter(self) -> A {
+        self.adapter
+    }
+}
+
+/// A unique issuing handle. Use fresh scratch for every new handle, and
+/// borrow both mutably for one synchronous call at a time.
+pub struct Worker<'a, A: Adapter> {
+    group: &'a Group<A>,
+    id: Option<usize>,
+}
+
+impl<A: Adapter> Drop for Worker<'_, A> {
+    fn drop(&mut self) {
+        // The exclusive run borrow ends only after consuming a reply or
+        // finishing all turns. Unwinding through run poisons the group first.
+        if let Some(id) = self.id
+            && let Ok(mut free) = self.group.free.lock()
+            && !self.group.failed.load(SeqCst)
+        {
+            free.push(id as u16);
+        }
+    }
+}
+
+enum Admission {
+    Solo,
+    Leader,
+    Member(Batch),
+}
+
+struct Recruitment<'a> {
+    lane: &'a AtomicU64,
+    owner: Batch,
+    remaining: usize,
+}
+
+impl Recruitment<'_> {
+    fn first(&mut self, max_delegates: usize) -> Option<Batch> {
+        // No later append is possible once all registered IDs fit in
+        // this prefix, even if the packed word has spare fields.
+        let shift = self.owner.layout.last_shift(max_delegates);
+        let mut observed = self.owner;
+        for _ in 0..SPINS {
+            observed = self.owner.layout.batch(self.lane.load(SeqCst));
+            if observed.word >> shift != 0 {
+                break;
+            }
+            spin_loop();
+        }
+        self.take(observed)
+    }
+
+    fn next(&mut self) -> Option<Batch> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.take(self.owner.layout.batch(self.lane.load(SeqCst)))
+    }
+
+    fn take(&mut self, observed: Batch) -> Option<Batch> {
+        self.remaining -= 1;
+        if observed == self.owner {
+            self.remaining = 0;
+        }
+        // Close on the last turn or empty observation. Even a follower
+        // racing that observation must be served if it won before the swap.
+        let next = if self.remaining == 0 {
+            0
+        } else {
+            self.owner.word
+        };
+        let batch = self.owner.layout.batch(self.lane.swap(next, SeqCst));
+        (batch != self.owner).then_some(batch)
+    }
+}
+
+impl<A: Adapter> Worker<'_, A> {
+    /// The group-local ID used by [`Batch::ids`], or `None` for a
+    /// direct-only handle issued when all IDs were in use.
+    pub fn id(&self) -> Option<usize> {
+        self.id
+    }
+
+    fn can_delegate(&self) -> bool {
+        self.id.is_some() && self.group.limit > 1 && self.group.max_delegates > 1
+    }
+
+    fn delegate_id(&self) -> usize {
+        self.id.expect("only registered workers enter recruitment")
+    }
+
+    /// Execute with the group's fixed limit. Disabled participation, a limit
+    /// of one, and absent or out-of-range keys always use a direct call.
+    /// Otherwise only an initial `RetryLimit` can transfer execution rights.
+    /// A follower waits for its reply and never resubmits a delegated call.
+    ///
+    /// # Panics
+    /// Panics on detecting a poisoned group or an invalid retry count.
+    /// The adapter contract is trusted. Only some counts are checked.
+    /// Panics from the adapter propagate and poison the group.
+    pub fn run(
+        &mut self,
+        cx: &mut A::Context,
+        request: A::Request,
+        participate: bool,
+    ) -> (Report<A::Output>, Role) {
+        let group = self.group;
+        assert!(!group.failed.load(SeqCst), "poisoned delegation group");
+        // A normal call from a destructor during an unrelated unwind must
+        // leave the group usable, even though the thread is panicking.
+        let mut guard = PanicFlag::new(&group.failed);
+        let outcome = self.execute(cx, request, participate);
+        guard.armed = false;
+        outcome
+    }
+
+    fn execute(
+        &self,
+        cx: &mut A::Context,
+        request: A::Request,
+        participate: bool,
+    ) -> (Report<A::Output>, Role) {
+        let group = self.group;
+        let key = if participate && self.can_delegate() {
+            group
+                .adapter
+                .key(request)
+                .filter(|&key| key < group.lanes.len())
+        } else {
+            None
+        };
+        let Some(key) = key else {
+            let policy = group.policy(group.limit);
+            return (group.adapter.run(cx, request, policy), Role::Solo);
+        };
+
+        let first = group.adapter.run(cx, request, group.policy(1));
+        if !matches!(first.result, Err(Error::RetryLimit { .. })) {
+            return (first, Role::Solo);
+        }
+        assert_eq!((first.attempts, first.conflicts), (1, 1));
+        let primary = group
+            .adapter
+            .conflict_key(cx, request)
+            .filter(|&key| key < group.lanes.len())
+            .unwrap_or(key);
+        let (lane, admission) = self.route(primary, request);
+        self.finish(cx, request, lane, admission)
+    }
+
+    fn route(&self, primary: usize, request: A::Request) -> (&AtomicU64, Admission) {
+        let group = self.group;
+        if let Some([a, b, c]) = group.adapter.alternate_keys(request) {
+            let keys = [primary, a, b, c];
+            for (index, &key) in keys.iter().enumerate() {
+                if key >= group.lanes.len() || keys[..index].contains(&key) {
+                    continue;
+                }
+                let lane = &group.lanes[key].0;
+                let open = group.layout.batch(lane.load(SeqCst));
+                if open.word != 0 && !open.full() {
+                    // Attempt a single handoff. A lost CAS runs solo.
+                    return (lane, self.append(lane, open, request));
+                }
+            }
+        }
+        let lane = &group.lanes[primary].0;
+        (lane, self.admit(lane, request))
+    }
+
+    fn admit(&self, lane: &AtomicU64, request: A::Request) -> Admission {
+        let layout = self.group.layout;
+        match lane.compare_exchange(0, layout.start(self.delegate_id()).word, SeqCst, SeqCst) {
+            Ok(_) => Admission::Leader,
+            Err(open) => self.append(lane, layout.batch(open), request),
+        }
+    }
+
+    fn append(&self, lane: &AtomicU64, open: Batch, request: A::Request) -> Admission {
+        if open.full() {
+            return Admission::Solo;
+        }
+        let slot = self.group.slot(self.delegate_id());
+        slot.publish(request);
+        let next = open.append(self.delegate_id());
+        // An identical later prefix is equally eligible. Only this CAS
+        // transfers ownership to the leader of the current recruitment.
+        if lane
+            .compare_exchange(open.word, next.word, SeqCst, SeqCst)
+            .is_ok()
+        {
+            Admission::Member(next)
+        } else {
+            slot.take_request();
+            Admission::Solo
+        }
+    }
+
+    fn finish(
+        &self,
+        cx: &mut A::Context,
+        request: A::Request,
+        lane: &AtomicU64,
+        admission: Admission,
+    ) -> (Report<A::Output>, Role) {
+        let group = self.group;
+        let policy = group.policy(group.limit - 1);
+        let (mut report, role) = match admission {
+            Admission::Solo => (group.adapter.run(cx, request, policy), Role::Solo),
+            Admission::Member(prefix) => (
+                group.slot(self.delegate_id()).receive(&group.failed),
+                Role::Member(prefix),
+            ),
+            Admission::Leader => {
+                let mut recruitment = Recruitment {
+                    lane,
+                    owner: group.layout.start(self.delegate_id()),
+                    remaining: MAX_TURNS,
+                };
+                let mut batch = recruitment.first(group.max_delegates);
+                let own = group.adapter.run(cx, request, policy);
+                let mut turns = Turns {
+                    words: [0; MAX_TURNS],
+                    layout: group.layout,
+                };
+                let mut count = 0;
+                while let Some(current) = batch {
+                    turns.words[count] = current.word;
+                    count += 1;
+                    for peer in current.ids().skip(1) {
+                        let slot = group.slot(peer);
+                        let input = slot.take_request();
+                        slot.send(group.adapter.run(cx, input, policy));
+                    }
+                    batch = recruitment.next();
+                }
+                let role = if count == 0 {
+                    Role::Solo
+                } else {
+                    Role::Leader(turns)
+                };
+                (own, role)
+            }
+        };
+        // Each caller adds its own failed initial attempt after any handoff.
+        assert!(report.attempts < group.limit && report.conflicts <= report.attempts);
+        report.attempts += 1;
+        report.conflicts += 1;
+        (report, role)
+    }
+}
+
+#[cfg(test)]
+mod tests;

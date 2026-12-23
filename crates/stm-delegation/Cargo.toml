@@ -1,0 +1,16 @@
+[package]
+name = "stm-delegation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+stm.workspace = true
+
+[dev-dependencies]
+stm = { workspace = true, features = ["macros", "explicit-layout"] }
+stm-backends = { workspace = true, features = ["all-backends"] }
+
+[lints]
+workspace = true
