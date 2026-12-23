@@ -334,6 +334,7 @@ dependencies = [
  "stm-backends",
  "stm-compiler",
  "stm-host",
+ "stm-k3",
  "stm-spi",
  "stm-workloads",
  "syn 2.0.119",
@@ -394,6 +395,13 @@ version = "0.1.0"
 dependencies = [
  "unicode-ident",
  "unicode-normalization",
+]
+
+[[package]]
+name = "stm-k3"
+version = "0.1.0"
+dependencies = [
+ "stm",
 ]
 
 [[package]]

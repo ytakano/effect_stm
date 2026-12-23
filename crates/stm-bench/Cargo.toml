@@ -39,6 +39,7 @@ syn = { version = "2", features = ["full", "visit-mut", "extra-traits"], optiona
 quote = { version = "1", optional = true }
 
 [dev-dependencies]
+stm-k3.workspace = true
 stm-spi.workspace = true
 
 [[example]]
@@ -52,3 +53,7 @@ required-features = ["ss-stm"]
 [[example]]
 name = "ss_stm_join"
 required-features = ["ss-stm", "codegen-evaluation"]
+
+[[example]]
+name = "k3_focus"
+required-features = ["ss-stm"]
