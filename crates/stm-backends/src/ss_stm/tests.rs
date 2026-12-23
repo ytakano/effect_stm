@@ -491,10 +491,22 @@ fn retry_spins_use_the_last_reason_and_total_conflicts_with_a_fixed_cap() {
 fn adaptive_thresholds_use_updated_history_and_request_local_counts() {
     use ConflictReason::{Begin, ClockReservation};
     assert_eq!(SsStmAdaptive::ID, "ss-stm-adaptive");
+    assert_eq!(SsStmDouble::ID, "ss-stm-double");
+    assert_eq!(SsStmPrime::ID, "ss-stm-prime");
+    assert_eq!(SsStmDoublePrime::ID, "ss-stm-double-prime");
+    assert_eq!(SsStmPrimeTable::ID, "ss-stm-prime-table");
+    let mut fixed = SsStmAdaptive::scratch::<0, 0>();
+    let mut prime = SsStmPrime::scratch::<0, 0>();
+    let mut double_prime = SsStmDoublePrime::scratch::<0, 0>();
+    let mut table = SsStmPrimeTable::scratch::<0, 0>();
     let mut history = SsStmHistory::default();
     assert_eq!(history.score(), 0);
     for n in 1..=40 {
         history.conflict();
+        fixed.history = history;
+        prime.history = history;
+        double_prime.history = history;
+        table.history = history;
         assert_eq!(history.score(), n.min(31));
         let counts = [0, 1, 2, 3, 4, 5, 6, u32::MAX];
         let waits = [0, 2, 4, 8, 16, 32, 32, 32];
@@ -505,10 +517,31 @@ fn adaptive_thresholds_use_updated_history_and_request_local_counts() {
             (Validation, n >= 2),
             (ClockReservation, false),
         ] {
-            assert_eq!(
-                counts.map(|count| history.retry_spins(reason, count)),
-                if enabled { waits } else { [0; 8] },
-            );
+            for (count, wait) in counts.into_iter().zip(waits) {
+                let base = if enabled { wait } else { 0 };
+                assert_eq!(SsStmAdaptive::retry_spins(&fixed, reason, count), base);
+                assert_eq!(SsStmDouble::retry_spins(&fixed, reason, count), base * 2);
+                assert_eq!(
+                    SsStmPrimeTable::retry_spins(&table, reason, count),
+                    if enabled {
+                        [0, 3, 5, 13, 23, 61][count.min(5) as usize]
+                    } else {
+                        0
+                    }
+                );
+                let previous = prime.sequence.phase.get();
+                let a = SsStmPrime::retry_spins(&prime, reason, count);
+                let b = SsStmDoublePrime::retry_spins(&double_prime, reason, count);
+                let next = if base == 0 {
+                    previous
+                } else {
+                    (previous + 53) % 131
+                };
+                assert_eq!(prime.sequence.phase.get(), next);
+                assert_eq!(double_prime.sequence.phase.get(), next);
+                assert!((base / 2..=3 * base / 2).contains(&a));
+                assert!((base..=3 * base).contains(&b));
+            }
         }
     }
     for n in 1..=17 {
@@ -521,49 +554,158 @@ fn adaptive_thresholds_use_updated_history_and_request_local_counts() {
 }
 
 #[test]
+fn prime_tables_have_32_distinct_fixed_rows_and_complementary_seed_pairs() {
+    type B = SsStmPrimeTable;
+    let mut scratch = B::scratch::<0, 0>();
+    for _ in 0..2 {
+        B::record_attempt(&mut scratch, Err(Fault::Conflict(WriteLock)));
+    }
+    let delays = |s: &AdaptiveScratch<0, 0, PrimeTable>| {
+        [1, 2, 3, 4, u32::MAX].map(|count| B::retry_spins(s, WriteLock, count))
+    };
+    let rows: [[u32; 5]; 32] = core::array::from_fn(|seed| {
+        B::seed_backoff(&mut scratch, seed as u32);
+        let row = delays(&scratch);
+        assert_eq!(delays(&scratch), row);
+        B::seed_backoff(&mut scratch, seed as u32 | !31);
+        assert_eq!(delays(&scratch), row);
+        row
+    });
+    for (i, row) in rows.iter().enumerate() {
+        assert!(!rows[..i].contains(row));
+        assert!(row.iter().all(|&delay| delay <= 67));
+        let low = [3, 5, 13, 23, 61];
+        let high = [5, 11, 19, 41, 67];
+        for j in 0..5 {
+            let upper = (i % 2 == 1) != (j != 0 && (i >> j) % 2 == 1);
+            assert_eq!(row[j], if upper { high[j] } else { low[j] });
+            assert_eq!(row[j] + rows[i ^ 1][j], 2 * (4 << j));
+        }
+    }
+}
+
+#[test]
+fn prime_delays_visit_each_phase_once_and_preserve_the_mean() {
+    let mut seed = 0;
+    for p in (131..=251u16).filter(|p| (2..*p).all(|i| !p.is_multiple_of(i))) {
+        let sequence = PrimeSequence::seeded(seed);
+        assert_eq!(sequence.period, p);
+        let initial = sequence.phase.get();
+        assert_eq!(initial, (seed * 97 % u32::from(p)) as u16);
+        for n in [2, 4, 8, 16, 32, 64] {
+            let mut visited = [false; 251];
+            let mut total = 0;
+            for _ in 0..p {
+                let delay = sequence.spins(n);
+                let phase = sequence.phase.get();
+                assert!(phase < p);
+                assert!(!core::mem::replace(&mut visited[usize::from(phase)], true));
+                let distance = u32::from(phase.abs_diff(p / 2));
+                let offset = (distance * n + 128) / 256;
+                assert_eq!(
+                    delay,
+                    if phase < p / 2 {
+                        n - offset
+                    } else {
+                        n + offset
+                    }
+                );
+                assert!((n / 2..=3 * n / 2).contains(&delay));
+                total += delay;
+            }
+            assert_eq!(sequence.phase.get(), initial);
+            assert_eq!(total, u32::from(p) * n);
+        }
+        seed += 1;
+    }
+    assert_eq!(seed as usize, PERIODS.len());
+}
+
+#[test]
+fn prime_sequences_are_reproducible_and_advance_only_for_the_waiting_worker() {
+    type B = SsStmDoublePrime;
+    let [mut a, mut b] = [(); 2].map(|_| B::scratch::<1, 1>());
+    for _ in 0..2 {
+        B::record_attempt(&mut a, Err(Fault::Conflict(WriteLock)));
+    }
+    for seed in [0, 1, u32::MAX] {
+        B::seed_backoff(&mut a, seed);
+        B::seed_backoff(&mut b, seed);
+        let initial = b.sequence.phase.get();
+        let p = u32::from(PERIODS[(seed % 23) as usize]);
+        assert_eq!(
+            u32::from(initial),
+            ((u64::from(seed) * 97) % u64::from(p)) as u32
+        );
+        assert_eq!(a.history.score(), 2);
+        B::retry_backoff_with_scratch(&a, WriteLock, u32::MAX);
+        assert_eq!(
+            u32::from(a.sequence.phase.get()),
+            (u32::from(initial) + 53) % p
+        );
+        assert_eq!(b.sequence.phase.get(), initial);
+        assert_eq!(b.history.score(), 0);
+        B::seed_backoff(&mut a, seed);
+        for _ in 0..=p {
+            assert_eq!(a.sequence.spins(64), b.sequence.spins(64));
+        }
+    }
+}
+
+#[test]
 fn adaptive_history_survives_cleanup_and_is_private_to_each_scratch() {
-    type B = SsStmAdaptive;
+    check_adaptive_history::<SsStmAdaptive, _>();
+    check_adaptive_history::<SsStmDouble, _>();
+    check_adaptive_history::<SsStmPrime, _>();
+    check_adaptive_history::<SsStmDoublePrime, _>();
+    check_adaptive_history::<SsStmPrimeTable, _>();
+}
+
+fn check_adaptive_history<B, S>()
+where
+    B: Rebase<Store<2> = Store<2>, Scratch<2, 1> = AdaptiveScratch<2, 1, S>>,
+{
     let mut store = B::init([1, 2]);
     store.cells[1].version.store(u32::MAX - 1, SeqCst);
     let [mut scratch, mut other] = [(); 2].map(|_| B::scratch::<2, 1>());
 
     // Force a stale write, including one final conflict with no retry.
     for attempt in 1..=3 {
-        let mut tx = B::begin(&store, &mut scratch).unwrap();
+        let mut tx = B::begin::<2, 2, 1>(&store, &mut scratch).unwrap();
         assert_eq!(tx.read(0), Ok(attempt));
         tx.write(0, 99).unwrap();
-        let mut writer = B::begin(&store, &mut other).unwrap();
+        let mut writer = B::begin::<2, 2, 1>(&store, &mut other).unwrap();
         writer.write(0, attempt + 1).unwrap();
         writer.commit().unwrap();
         let result = tx.commit();
         assert_eq!(result, Err(Fault::Conflict(WriteLock)));
-        B::record_attempt(&mut scratch, result);
+        B::record_attempt::<2, 1>(&mut scratch, result);
         assert_eq!(u32::from(scratch.history.score()), attempt);
         if attempt < 3 {
-            B::retry_backoff_with_scratch(&scratch, WriteLock, attempt);
+            B::retry_backoff_with_scratch::<2, 1>(&scratch, WriteLock, attempt);
         }
         assert_eq!(other.history.score(), 0);
     }
-    let mut tx = B::begin(&store, &mut scratch).unwrap();
+    let mut tx = B::begin::<2, 2, 1>(&store, &mut scratch).unwrap();
     assert_eq!(tx.read(1), Ok(2));
     tx.write(1, 20).unwrap();
     let result = tx.commit();
     assert_eq!(result, Err(Fault::VersionExhausted));
-    B::record_attempt(&mut scratch, result);
+    B::record_attempt::<2, 1>(&mut scratch, result);
     assert_eq!(scratch.history.score(), 3);
     assert_eq!(versions(&store), [6, u32::MAX - 1]);
 
-    B::rebase(&mut store).unwrap();
-    let mut reuse = B::begin(&store, &mut scratch).unwrap();
+    B::rebase::<2>(&mut store).unwrap();
+    let mut reuse = B::begin::<2, 2, 1>(&store, &mut scratch).unwrap();
     reuse.prefetch_reads(&[0, 1]);
     assert_eq!(reuse.read(0), Ok(4));
     assert_eq!(reuse.read(1), Ok(2));
     reuse.write(1, 5).unwrap();
     reuse.commit().unwrap();
-    B::record_attempt(&mut scratch, Ok(()));
+    B::record_attempt::<2, 1>(&mut scratch, Ok(()));
     assert_eq!(scratch.history.score(), 1);
     assert_eq!(other.history.score(), 0);
-    assert_eq!(B::into_values(store), [4, 5]);
+    assert_eq!(B::into_values::<2>(store), [4, 5]);
 }
 
 #[test]

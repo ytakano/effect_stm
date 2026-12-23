@@ -39,6 +39,17 @@ pub type SsStmBothBackoff = Bounded<Native, ByReason<true, true>>;
 /// Like [`SsStm`], with worker-local backoff on retries eligible for
 /// [`SsStmEarly`]. Reusing scratch preserves the score across requests.
 pub struct SsStmAdaptive;
+/// Vary the delay of [`SsStmAdaptive`] over a worker-local prime period.
+/// [`Backend::seed_backoff`] selects a period by `seed % 23` (default seed
+/// zero). Use consecutive seeds to give up to 23 workers distinct periods.
+pub struct SsStmPrime;
+/// Double the delay of [`SsStmAdaptive`], up to 64 spin hints.
+pub struct SsStmDouble;
+/// Vary the delay of [`SsStmDouble`] as in [`SsStmPrime`], up to 96 hints.
+pub struct SsStmDoublePrime;
+/// Replace each delay of [`SsStmDouble`] with a fixed prime chosen per worker.
+/// Use seed pairs (2k, 2k+1) to preserve the mean at each delay level.
+pub struct SsStmPrimeTable;
 
 /// History of eligible attempts, initially zero. To replay a request,
 /// record every conflict (including the last), then any successful commit.
@@ -213,70 +224,176 @@ pub struct Scratch<const R: usize, const W: usize> {
     writes: [Entry<u32>; W],
 }
 
-pub struct AdaptiveScratch<const R: usize, const W: usize> {
+pub struct AdaptiveScratch<const R: usize, const W: usize, S = ()> {
     logs: Scratch<R, W>,
     history: SsStmHistory,
+    sequence: S,
 }
 
-impl Backend for SsStmAdaptive {
-    const ID: &'static str = "ss-stm-adaptive";
-    const PREFETCH_READS: bool = SsStm::PREFETCH_READS;
-    type Store<const N: usize> = Store<N>;
-    type Scratch<const R: usize, const W: usize> = AdaptiveScratch<R, W>;
-    type Tx<'a, const N: usize, const R: usize, const W: usize> =
-        <SsStm as Backend>::Tx<'a, N, R, W>;
+trait Sequence {
+    fn seeded(seed: u32) -> Self;
+    fn spins(&self, n: u32) -> u32;
+}
 
-    fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
-        SsStm::init(initial)
+impl Sequence for () {
+    fn seeded(_: u32) -> Self {}
+
+    fn spins(&self, n: u32) -> u32 {
+        n
     }
+}
 
-    fn into_values<const N: usize>(store: Store<N>) -> [u32; N] {
-        SsStm::into_values(store)
-    }
+const PERIODS: &[u16] = &[
+    131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227, 229,
+    233, 239, 241, 251,
+];
 
-    fn scratch<const R: usize, const W: usize>() -> AdaptiveScratch<R, W> {
-        AdaptiveScratch {
-            logs: SsStm::scratch(),
-            history: SsStmHistory::default(),
-        }
-    }
+pub struct PrimeSequence {
+    period: u16,
+    phase: core::cell::Cell<u16>,
+}
 
-    fn begin<'a, const N: usize, const R: usize, const W: usize>(
-        store: &'a Store<N>,
-        scratch: &'a mut AdaptiveScratch<R, W>,
-    ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
-        SsStm::begin(store, &mut scratch.logs)
-    }
-
-    #[inline]
-    fn record_attempt<const R: usize, const W: usize>(
-        scratch: &mut AdaptiveScratch<R, W>,
-        outcome: Result<(), Fault>,
-    ) {
-        match outcome {
-            Ok(()) => scratch.history.success(),
-            Err(Fault::Conflict(_)) => scratch.history.conflict(),
-            Err(_) => {}
+impl Sequence for PrimeSequence {
+    fn seeded(seed: u32) -> Self {
+        let period = PERIODS[(seed % PERIODS.len() as u32) as usize];
+        let phase = (seed % u32::from(period)) * 97 % u32::from(period);
+        Self {
+            period,
+            phase: core::cell::Cell::new(phase as u16),
         }
     }
 
     #[inline]
-    fn retry_backoff_with_scratch<const R: usize, const W: usize>(
-        scratch: &AdaptiveScratch<R, W>,
-        reason: ConflictReason,
-        conflicts: u32,
-    ) {
-        for _ in 0..scratch.history.retry_spins(reason, conflicts) {
-            core::hint::spin_loop();
+    fn spins(&self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
         }
+        // A step of 53 visits each phase once and needs at most one subtraction.
+        let mut phase = self.phase.get() + 53;
+        if phase >= self.period {
+            phase -= self.period;
+        }
+        self.phase.set(phase);
+
+        // Pair opposite offsets with symmetric rounding, including half ties.
+        // |d| <= 125 and n is even and bounded by 64.
+        let d = i32::from(phase) - i32::from(self.period >> 1);
+        let offset = (d * n as i32 + 128 - i32::from(d < 0)) >> 8;
+        (n as i32 + offset) as u32
     }
 }
 
-impl Rebase for SsStmAdaptive {
-    fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
-        SsStm::rebase(store)
+pub struct PrimeTable([u8; 5]);
+
+impl Sequence for PrimeTable {
+    fn seeded(seed: u32) -> Self {
+        const PAIRS: [[u8; 2]; 5] = [[3, 5], [5, 11], [13, 19], [23, 41], [61, 67]];
+        // Bit zero complements the entire row. Bits 1..=4 vary its suffix.
+        Self(core::array::from_fn(|i| {
+            let bit = if i == 0 { 0 } else { seed >> i };
+            PAIRS[i][((seed ^ bit) & 1) as usize]
+        }))
+    }
+
+    #[inline]
+    fn spins(&self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        // The doubled schedule has exactly five levels: 4, 8, 16, 32, 64.
+        u32::from(self.0[n.trailing_zeros() as usize - 2])
     }
 }
+
+macro_rules! adaptive_backend {
+    ($backend:ident, $id:literal, $scale:literal, $sequence:ty) => {
+        impl $backend {
+            #[inline]
+            fn retry_spins<const R: usize, const W: usize>(
+                scratch: &AdaptiveScratch<R, W, $sequence>,
+                reason: ConflictReason,
+                conflicts: u32,
+            ) -> u32 {
+                let n = scratch.history.retry_spins(reason, conflicts) * $scale;
+                scratch.sequence.spins(n)
+            }
+        }
+
+        impl Backend for $backend {
+            const ID: &'static str = $id;
+            const PREFETCH_READS: bool = SsStm::PREFETCH_READS;
+            type Store<const N: usize> = Store<N>;
+            type Scratch<const R: usize, const W: usize> = AdaptiveScratch<R, W, $sequence>;
+            type Tx<'a, const N: usize, const R: usize, const W: usize> =
+                <SsStm as Backend>::Tx<'a, N, R, W>;
+
+            fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
+                SsStm::init(initial)
+            }
+
+            fn into_values<const N: usize>(store: Store<N>) -> [u32; N] {
+                SsStm::into_values(store)
+            }
+
+            fn scratch<const R: usize, const W: usize>() -> AdaptiveScratch<R, W, $sequence> {
+                AdaptiveScratch {
+                    logs: SsStm::scratch(),
+                    history: SsStmHistory::default(),
+                    sequence: <$sequence>::seeded(0),
+                }
+            }
+
+            fn seed_backoff<const R: usize, const W: usize>(
+                scratch: &mut Self::Scratch<R, W>,
+                seed: u32,
+            ) {
+                scratch.sequence = <$sequence>::seeded(seed);
+            }
+
+            fn begin<'a, const N: usize, const R: usize, const W: usize>(
+                store: &'a Store<N>,
+                scratch: &'a mut AdaptiveScratch<R, W, $sequence>,
+            ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
+                SsStm::begin(store, &mut scratch.logs)
+            }
+
+            #[inline]
+            fn record_attempt<const R: usize, const W: usize>(
+                scratch: &mut AdaptiveScratch<R, W, $sequence>,
+                outcome: Result<(), Fault>,
+            ) {
+                match outcome {
+                    Ok(()) => scratch.history.success(),
+                    Err(Fault::Conflict(_)) => scratch.history.conflict(),
+                    Err(_) => {}
+                }
+            }
+
+            #[inline]
+            fn retry_backoff_with_scratch<const R: usize, const W: usize>(
+                scratch: &AdaptiveScratch<R, W, $sequence>,
+                reason: ConflictReason,
+                conflicts: u32,
+            ) {
+                for _ in 0..Self::retry_spins(scratch, reason, conflicts) {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+
+        impl Rebase for $backend {
+            fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
+                SsStm::rebase(store)
+            }
+        }
+    };
+}
+
+adaptive_backend!(SsStmAdaptive, "ss-stm-adaptive", 1, ());
+adaptive_backend!(SsStmPrime, "ss-stm-prime", 1, PrimeSequence);
+adaptive_backend!(SsStmDouble, "ss-stm-double", 2, ());
+adaptive_backend!(SsStmDoublePrime, "ss-stm-double-prime", 2, PrimeSequence);
+adaptive_backend!(SsStmPrimeTable, "ss-stm-prime-table", 2, PrimeTable);
 
 pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> {
     hook: PhantomData<H>,

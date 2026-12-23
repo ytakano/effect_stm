@@ -124,6 +124,14 @@ pub trait Backend: Sized + Send + Sync + 'static {
     /// Creates idle worker state with supported counters initialized to zero.
     fn scratch<const R: usize, const W: usize>() -> Self::Scratch<R, W>;
 
+    /// Select a deterministic retry delay sequence for this worker without
+    /// changing its contention history. Backends without sequences ignore it.
+    fn seed_backoff<const R: usize, const W: usize>(
+        _scratch: &mut Self::Scratch<R, W>,
+        _seed: u32,
+    ) {
+    }
+
     /// Returns accumulated measurements and resets supported counters to zero.
     /// Include failed starts, aborts, successful commits and failed commits.
     /// Starting a new attempt must preserve the totals since the last reset.

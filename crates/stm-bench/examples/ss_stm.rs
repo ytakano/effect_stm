@@ -8,8 +8,9 @@ use std::{
 };
 use stm::{Backend, ConflictReason, Error, Policy, Report};
 use stm_backends::{
-    Dcotl, Dctl, SsStm, SsStmAdaptive, SsStmBackoff, SsStmBothBackoff, SsStmEarly,
-    SsStmEarlyBackoff, SsStmGrowing, SsStmHistory, SsStmReadBackoff, SsStmWriteBackoff, Tl2,
+    Dcotl, Dctl, SsStm, SsStmAdaptive, SsStmBackoff, SsStmBothBackoff, SsStmDouble,
+    SsStmDoublePrime, SsStmEarly, SsStmEarlyBackoff, SsStmGrowing, SsStmHistory, SsStmPrime,
+    SsStmPrimeTable, SsStmReadBackoff, SsStmWriteBackoff, Tl2,
 };
 use stm_workloads::explicit::batch;
 
@@ -18,6 +19,8 @@ const ATTEMPTS: u32 = 8;
 const REQUESTS: usize = 100_000;
 // Ramp contention up and down, then switch directly from full to no sharing.
 const GROUPS: [usize; 9] = [1, 2, 4, 8, 4, 2, 1, 8, 1];
+const LARGE_N: usize = 4096;
+const PRIME_CASES: [(usize, usize); 6] = [(8, 8), (16, 1), (16, 4), (16, 8), (16, 16), (18, 18)];
 
 #[derive(Clone, Copy)]
 struct Case {
@@ -29,10 +32,10 @@ struct Case {
 }
 
 impl Case {
-    fn slot(self, worker: usize, i: usize) -> usize {
+    fn slot<const CELLS: usize>(self, worker: usize, i: usize) -> usize {
         if let Some(group) = self.group {
             return if i == 0 {
-                512 + 64 * (worker / group)
+                CELLS / 2 + 64 * (worker / group)
             } else {
                 worker * 64 + i
             };
@@ -143,11 +146,11 @@ fn run<B: Backend>(mut case: Case, round: usize, q: usize) {
             case.group = Some(group);
             case.shared = group > 1;
         }
-        contexts = run_phase(case, round, q, stage, contexts, &mut histories);
+        contexts = run_phase::<B, N>(case, round, q, stage, contexts, &mut histories);
     }
 }
 
-fn run_phase<B: Backend>(
+fn run_phase<B: Backend, const CELLS: usize>(
     case: Case,
     round: usize,
     q: usize,
@@ -155,7 +158,7 @@ fn run_phase<B: Backend>(
     contexts: Vec<Context<B>>,
     histories: &mut [SsStmHistory],
 ) -> Vec<Context<B>> {
-    let db = batch::Stm::<B>::with_layout(batch::Layout::fixed([0; N])).unwrap();
+    let db = batch::Stm::<B>::with_layout(batch::Layout::fixed([0; CELLS])).unwrap();
     let policy = Policy::max_attempts(ATTEMPTS).unwrap();
     let phase = &Barrier::new(case.workers + 1);
     let launch = &Mutex::new(());
@@ -169,7 +172,7 @@ fn run_phase<B: Backend>(
                 let db = &db;
                 scope.spawn(move || {
                     drop(launch.lock().unwrap());
-                    let slots: [usize; 16] = std::array::from_fn(|i| case.slot(worker, i));
+                    let slots: [usize; 16] = std::array::from_fn(|i| case.slot::<CELLS>(worker, i));
                     let at = |i| db.values().at(slots[i]).unwrap();
                     let salts: Vec<_> = (0..q)
                         .map(|i| ((1031 * i + 271 * round + 37 * worker) % 65521) as u32)
@@ -218,13 +221,20 @@ fn run_phase<B: Backend>(
         (end.duration_since(begin), results)
     });
 
-    let mut expected = [0u32; N];
+    let mut expected = [0u32; CELLS];
     let mut attempts = 0u64;
     let mut exhausted = 0;
     let mut limits = Limits::default();
     let mut contexts = Vec::with_capacity(case.workers);
     let mut replay = Replay::default();
-    let adaptive = B::ID == SsStmAdaptive::ID;
+    let adaptive = matches!(
+        B::ID,
+        SsStmAdaptive::ID
+            | SsStmPrime::ID
+            | SsStmDouble::ID
+            | SsStmDoublePrime::ID
+            | SsStmPrimeTable::ID
+    );
     for (worker, (_, salts, reports, cx)) in results.into_iter().enumerate() {
         contexts.push(cx);
         if adaptive {
@@ -245,11 +255,13 @@ fn run_phase<B: Backend>(
                     assert_eq!(report.conflicts, report.attempts - 1);
                     assert!(x < 65521);
                     if !case.shared {
-                        let sum: u32 = (0..16).map(|i| expected[case.slot(worker, i)]).sum();
+                        let sum: u32 = (0..16)
+                            .map(|i| expected[case.slot::<CELLS>(worker, i)])
+                            .sum();
                         assert_eq!(x, (sum + salt) % 65521);
                     }
                     for i in 0..case.writes {
-                        expected[case.slot(worker, i)] += 1 + (x & 1);
+                        expected[case.slot::<CELLS>(worker, i)] += 1 + (x & 1);
                     }
                 }
                 Err(Error::RetryLimit { .. }) => {
@@ -366,39 +378,115 @@ fn replay_counts_only_retries_but_learns_from_the_last_conflict() {
     assert_eq!(replay.max_recovery, 16);
 }
 
+fn grouped(workers: usize, group: usize) -> Case {
+    Case {
+        workers,
+        writes: 1,
+        shared: group > 1,
+        reasons: true,
+        group: Some(group),
+    }
+}
+
 #[test]
 fn each_group_shares_only_its_first_cell() {
-    for group in GROUPS {
-        let case = Case {
-            workers: 8,
-            writes: 1,
-            shared: group > 1,
-            reasons: true,
-            group: Some(group),
-        };
-        let mut counts = [0; N];
-        for worker in 0..8 {
+    fn check<const CELLS: usize>(workers: usize, group: usize) {
+        let case = grouped(workers, group);
+        let mut counts = [0; CELLS];
+        for worker in 0..workers {
             for i in 0..16 {
-                counts[case.slot(worker, i)] += 1;
+                counts[case.slot::<CELLS>(worker, i)] += 1;
             }
         }
-        for worker in 0..8 {
-            assert_eq!(counts[case.slot(worker, 0)], group);
+        for worker in 0..workers {
+            assert_eq!(counts[case.slot::<CELLS>(worker, 0)], group);
             for i in 1..16 {
-                assert_eq!(counts[case.slot(worker, i)], 1);
+                assert_eq!(counts[case.slot::<CELLS>(worker, i)], 1);
+            }
+        }
+    }
+    for group in GROUPS {
+        check::<N>(8, group);
+    }
+    for (workers, group) in PRIME_CASES {
+        check::<LARGE_N>(workers, group);
+    }
+}
+
+fn worker_seed(round: usize, worker: usize) -> u32 {
+    // Use two disjoint blocks of 18 seeds per pair of rounds. The second
+    // block preserves the low five bits and swaps complementary table rows.
+    let odd = round & 1;
+    (50 * (round / 2) + 32 * odd + (worker ^ odd)) as u32
+}
+
+#[test]
+fn seed_schedule_balances_table_rows_and_separates_periods() {
+    for (workers, _) in PRIME_CASES {
+        for round in 0..10 {
+            for worker in 0..workers {
+                let seed = worker_seed(round, worker);
+                assert_eq!(seed & 31, (worker_seed(round ^ 1, worker) & 31) ^ 1);
+                for other in 0..worker {
+                    let previous = worker_seed(round, other);
+                    assert_ne!(seed % 23, previous % 23);
+                    assert_ne!(seed & 31, previous & 31);
+                }
             }
         }
     }
 }
 
+fn prime_case<B: Backend>(case: Case, round: usize, q: usize) {
+    // Restart each case with fresh histories and deterministic worker phases.
+    let contexts = (0..case.workers)
+        .map(|worker| {
+            let mut cx = Context::<B>::new();
+            cx.seed_backoff(worker_seed(round, worker));
+            cx
+        })
+        .collect();
+    let mut histories = vec![SsStmHistory::default(); case.workers];
+    run_phase::<B, LARGE_N>(case, round, q, 0, contexts, &mut histories);
+}
+
+fn compare_prime() {
+    let engines = [
+        prime_case::<SsStmAdaptive>,
+        prime_case::<SsStmPrime>,
+        prime_case::<SsStmDouble>,
+        prime_case::<SsStmDoublePrime>,
+        prime_case::<SsStmPrimeTable>,
+    ];
+    let mut cases = PRIME_CASES;
+    for round in 0..10 {
+        // Balance positions and ordered neighbour pairs across ten rounds.
+        let order = if round < 5 {
+            [0, 1, 4, 2, 3]
+        } else {
+            [3, 2, 4, 1, 0]
+        };
+        for (workers, group) in cases {
+            let case = grouped(workers, group);
+            for position in order {
+                let engine = engines[(round + position) % engines.len()];
+                engine(case, round, 2_000);
+                engine(case, round, REQUESTS);
+            }
+        }
+        cases.reverse();
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
-    let (retry, reasons, staged) = match (args.next().as_deref(), args.next()) {
+    let mode = args.next();
+    let (retry, reasons, staged) = match (mode.as_deref(), args.next()) {
         (None, None) => (false, false, false),
         (Some("--retry"), None) => (true, false, false),
         (Some("--reason"), None) => (true, true, false),
-        (Some("--adaptive"), None) => (false, true, true),
-        _ => panic!("usage: ss_stm [--retry|--reason|--adaptive]"),
+        (Some("--adaptive" | "--prime"), None) => (false, true, true),
+        _ => panic!("usage: ss_stm [--retry|--reason|--adaptive|--prime]"),
     };
     let stages = if staged {
         ",stage,group,retry_off,retry_write,retry_both,max_recovery"
@@ -413,6 +501,9 @@ fn main() {
     println!(
         "round,backend,workers,writes,shared,max_attempts,requests,successes,attempts,exhausted,elapsed_ns,successes_per_s,exhausted_rate{diagnostics}{stages}"
     );
+    if mode.as_deref() == Some("--prime") {
+        return compare_prime();
+    }
     type Engine = fn(Case, usize, usize);
     let engines: &[Engine] = if staged {
         &[

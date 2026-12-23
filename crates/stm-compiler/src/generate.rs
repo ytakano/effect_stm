@@ -301,6 +301,11 @@ fn emit(
                     Self { scratch: B::scratch() }
                 }
 
+                /// Select this worker's retry delay sequence, if supported.
+                pub fn seed_backoff(&mut self, seed: #u32) {
+                    B::seed_backoff(&mut self.scratch, seed)
+                }
+
                 pub fn take_counters(&mut self) -> #runtime::__core::option::Option<#runtime::Counters> {
                     B::take_counters(&mut self.scratch)
                 }

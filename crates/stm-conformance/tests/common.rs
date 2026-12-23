@@ -79,7 +79,11 @@ fn ss_stm_fixed_store_contract() -> Result<(), Error> {
     check::<stm_backends::SsStmReadBackoff>()?;
     check::<stm_backends::SsStmWriteBackoff>()?;
     check::<stm_backends::SsStmBothBackoff>()?;
-    check::<stm_backends::SsStmAdaptive>()
+    check::<stm_backends::SsStmAdaptive>()?;
+    check::<stm_backends::SsStmPrime>()?;
+    check::<stm_backends::SsStmDouble>()?;
+    check::<stm_backends::SsStmDoublePrime>()?;
+    check::<stm_backends::SsStmPrimeTable>()
 }
 
 #[test]
@@ -90,6 +94,7 @@ fn generated_backoff_runs_only_between_eligible_attempts() -> Result<(), Error> 
     let mut cx = Context::<B, 1, 1>::new();
     let policy = Policy::max_attempts(3)?.with_instruction_budget(update::K);
     let call = |i| update::bind(&db, db.values().at(i)?, db.values().at(i)?);
+    cx.seed_backoff(u32::MAX);
     TRACE.set(Some(Vec::new()));
     let report = call(0)?.run(&mut cx, policy);
     assert_eq!((report.attempts, report.conflicts), (3, 3));
@@ -105,6 +110,7 @@ fn generated_backoff_runs_only_between_eligible_attempts() -> Result<(), Error> 
         TRACE.take().unwrap(),
         [
             Begin,
+            Seeded(u32::MAX),
             Record(Err(Fault::Conflict(ConflictReason::Begin))),
             Backoff(ConflictReason::Begin, 1),
             Begin,

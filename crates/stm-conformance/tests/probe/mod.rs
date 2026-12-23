@@ -12,6 +12,7 @@ use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read};
 pub(super) enum Event {
     Begin,
     Record(Result<(), Fault>),
+    Seeded(u32),
     Backoff(ConflictReason, u32),
     Read(usize, u32),
     Write(usize, u32),
@@ -50,6 +51,7 @@ pub struct Store<const N: usize> {
 
 pub struct Scratch<const R: usize, const W: usize> {
     log: Log<R, W>,
+    seed: Option<u32>,
     pub(super) reject_start: bool,
     reject_second_write: bool,
     commits_to_reject: u32,
@@ -87,6 +89,7 @@ impl<const FAILED_COMMITS: u32, const ALLOW_BEGIN: bool, const EARLY_CONFLICTS: 
     fn scratch<const R: usize, const W: usize>() -> Scratch<R, W> {
         Scratch {
             log: Log::new(),
+            seed: None,
             reject_start: EARLY_CONFLICTS,
             reject_second_write: EARLY_CONFLICTS,
             commits_to_reject: FAILED_COMMITS,
@@ -107,6 +110,10 @@ impl<const FAILED_COMMITS: u32, const ALLOW_BEGIN: bool, const EARLY_CONFLICTS: 
         })
     }
 
+    fn seed_backoff<const R: usize, const W: usize>(scratch: &mut Scratch<R, W>, seed: u32) {
+        scratch.seed = Some(seed);
+    }
+
     fn retry_backoff(reason: ConflictReason, conflicts: u32) {
         record(Event::Backoff(reason, conflicts));
     }
@@ -116,6 +123,9 @@ impl<const FAILED_COMMITS: u32, const ALLOW_BEGIN: bool, const EARLY_CONFLICTS: 
         outcome: Result<(), Fault>,
     ) {
         assert_eq!(scratch.acquisitions, scratch.releases);
+        if let Some(seed) = scratch.seed.take() {
+            record(Event::Seeded(seed));
+        }
         record(Event::Record(outcome));
     }
 
