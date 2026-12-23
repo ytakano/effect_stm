@@ -387,6 +387,22 @@ impl AttemptState {
         self.finish_with(outcome, B::retry_backoff)
     }
 
+    /// Record each eligible attempt after cleanup, then delay only on retry.
+    #[inline]
+    pub fn finish_with_backoff_in<B: Backend, T, const R: usize, const W: usize>(
+        self,
+        outcome: Result<T, Fault>,
+        scratch: &mut B::Scratch<R, W>,
+    ) -> ControlFlow<Report<T>, Self> {
+        B::record_attempt(
+            scratch,
+            outcome.as_ref().map(|_| ()).map_err(|&fault| fault),
+        );
+        self.finish_with(outcome, |reason, conflicts| {
+            B::retry_backoff_with_scratch(scratch, reason, conflicts);
+        })
+    }
+
     #[inline]
     fn finish_with<T>(
         mut self,

@@ -488,6 +488,85 @@ fn retry_spins_use_the_last_reason_and_total_conflicts_with_a_fixed_cap() {
 }
 
 #[test]
+fn adaptive_thresholds_use_updated_history_and_request_local_counts() {
+    use ConflictReason::{Begin, ClockReservation};
+    assert_eq!(SsStmAdaptive::ID, "ss-stm-adaptive");
+    let mut history = SsStmHistory::default();
+    assert_eq!(history.score(), 0);
+    for n in 1..=40 {
+        history.conflict();
+        assert_eq!(history.score(), n.min(31));
+        let counts = [0, 1, 2, 3, 4, 5, 6, u32::MAX];
+        let waits = [0, 2, 4, 8, 16, 32, 32, 32];
+        for (reason, enabled) in [
+            (Begin, false),
+            (ReadConflict, n >= 16),
+            (WriteLock, n >= 2),
+            (Validation, n >= 2),
+            (ClockReservation, false),
+        ] {
+            assert_eq!(
+                counts.map(|count| history.retry_spins(reason, count)),
+                if enabled { waits } else { [0; 8] },
+            );
+        }
+    }
+    for n in 1..=17 {
+        history.success();
+        let score = 31u8.saturating_sub(2 * n);
+        assert_eq!(history.score(), score);
+        assert_eq!(history.waits_on_read(), score >= 16);
+        assert_eq!(history.waits_on_write(), score >= 2);
+    }
+}
+
+#[test]
+fn adaptive_history_survives_cleanup_and_is_private_to_each_scratch() {
+    type B = SsStmAdaptive;
+    let mut store = B::init([1, 2]);
+    store.cells[1].version.store(u32::MAX - 1, SeqCst);
+    let [mut scratch, mut other] = [(); 2].map(|_| B::scratch::<2, 1>());
+
+    // Force a stale write, including one final conflict with no retry.
+    for attempt in 1..=3 {
+        let mut tx = B::begin(&store, &mut scratch).unwrap();
+        assert_eq!(tx.read(0), Ok(attempt));
+        tx.write(0, 99).unwrap();
+        let mut writer = B::begin(&store, &mut other).unwrap();
+        writer.write(0, attempt + 1).unwrap();
+        writer.commit().unwrap();
+        let result = tx.commit();
+        assert_eq!(result, Err(Fault::Conflict(WriteLock)));
+        B::record_attempt(&mut scratch, result);
+        assert_eq!(u32::from(scratch.history.score()), attempt);
+        if attempt < 3 {
+            B::retry_backoff_with_scratch(&scratch, WriteLock, attempt);
+        }
+        assert_eq!(other.history.score(), 0);
+    }
+    let mut tx = B::begin(&store, &mut scratch).unwrap();
+    assert_eq!(tx.read(1), Ok(2));
+    tx.write(1, 20).unwrap();
+    let result = tx.commit();
+    assert_eq!(result, Err(Fault::VersionExhausted));
+    B::record_attempt(&mut scratch, result);
+    assert_eq!(scratch.history.score(), 3);
+    assert_eq!(versions(&store), [6, u32::MAX - 1]);
+
+    B::rebase(&mut store).unwrap();
+    let mut reuse = B::begin(&store, &mut scratch).unwrap();
+    reuse.prefetch_reads(&[0, 1]);
+    assert_eq!(reuse.read(0), Ok(4));
+    assert_eq!(reuse.read(1), Ok(2));
+    reuse.write(1, 5).unwrap();
+    reuse.commit().unwrap();
+    B::record_attempt(&mut scratch, Ok(()));
+    assert_eq!(scratch.history.score(), 1);
+    assert_eq!(other.history.score(), 0);
+    assert_eq!(B::into_values(store), [4, 5]);
+}
+
+#[test]
 fn growing_wait_is_bounded_even_for_an_untrusted_conflict_count() {
     assert_eq!(
         [0, 1, 2, 3, 4, 5, 6, 7, 8, u32::MAX].map(Growing::spins),

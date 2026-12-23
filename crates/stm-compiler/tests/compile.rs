@@ -35,7 +35,7 @@ fn hints_follow_the_direct_read_prefix_including_aliases() {
     assert!(update.contains("Attempt::prepare_retry(_tx,self._arg0,state.prior_conflicts())?;"));
     assert!(update.find("prepare_retry").unwrap() < update.find("prefetch_reads").unwrap());
     assert!(update.contains(
-        "ifMETERED{state.finish(outcome)}else{state.finish_with_backoff::<B,_>(outcome)}"
+        "ifMETERED{state.finish(outcome)}else{state.finish_with_backoff_in::<B,_,{R},{W}>(outcome,&mutcx.scratch)}"
     ));
     for n in [253, 254] {
         let body = format!("let mut x=read(a); for i in 0..{n} {{x=x+i;}} write(a,x); x");

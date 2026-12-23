@@ -142,6 +142,26 @@ pub trait Backend: Sized + Send + Sync + 'static {
     /// Keep the delay bounded even for arbitrary counts.
     fn retry_backoff(_reason: ConflictReason, _conflicts: u32) {}
 
+    /// Record a completed attempt for the same transactions as
+    /// [`Self::retry_backoff`]. Called after cleanup, including on success
+    /// and the last conflict. Keep updates bounded and local to this worker.
+    /// History may guide delays only. It cannot affect correctness.
+    fn record_attempt<const R: usize, const W: usize>(
+        _scratch: &mut Self::Scratch<R, W>,
+        _outcome: Result<(), Fault>,
+    ) {
+    }
+
+    /// Delay only when a retry follows [`Self::record_attempt`]. The default
+    /// preserves the stateless backoff for existing implementations.
+    fn retry_backoff_with_scratch<const R: usize, const W: usize>(
+        _scratch: &Self::Scratch<R, W>,
+        reason: ConflictReason,
+        conflicts: u32,
+    ) {
+        Self::retry_backoff(reason, conflicts);
+    }
+
     /// Starts one attempt with empty logs. Even a failed start counts as an
     /// attempt. On failure, release all acquired resources before returning,
     /// leaving shared values unchanged and scratch immediately reusable.

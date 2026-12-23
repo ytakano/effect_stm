@@ -544,7 +544,9 @@ fn attempt_hooks(program: &VerifiedProgram) -> (TokenStream, TokenStream) {
             }
         });
         finish = quote! {
-            if METERED { #finish } else { state.finish_with_backoff::<B, _>(outcome) }
+            if METERED { #finish } else {
+                state.finish_with_backoff_in::<B, _, { R }, { W }>(outcome, &mut cx.scratch)
+            }
         };
     }
     if slots.len() >= 2 {

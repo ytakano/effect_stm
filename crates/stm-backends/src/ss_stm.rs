@@ -36,6 +36,49 @@ pub type SsStmWriteBackoff = Bounded<Native, ByReason<false, true>>;
 /// Use the same delay after read, write lock and validation conflicts.
 pub type SsStmBothBackoff = Bounded<Native, ByReason<true, true>>;
 
+/// Like [`SsStm`], with worker-local backoff on retries eligible for
+/// [`SsStmEarly`]. Reusing scratch preserves the score across requests.
+pub struct SsStmAdaptive;
+
+/// History of eligible attempts, initially zero. To replay a request,
+/// record every conflict (including the last), then any successful commit.
+/// Other failures leave the score unchanged.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SsStmHistory(u8);
+
+impl SsStmHistory {
+    pub fn conflict(&mut self) {
+        self.0 = (self.0 + 1).min(31);
+    }
+
+    pub fn success(&mut self) {
+        self.0 = self.0.saturating_sub(2);
+    }
+
+    pub fn score(&self) -> u8 {
+        self.0
+    }
+
+    /// Use the updated score for the retry after a read conflict.
+    pub fn waits_on_read(&self) -> bool {
+        self.0 >= 16
+    }
+
+    /// Write conflicts include both lock acquisition and validation.
+    pub fn waits_on_write(&self) -> bool {
+        self.0 >= 2
+    }
+
+    fn retry_spins(&self, reason: ConflictReason, conflicts: u32) -> u32 {
+        reason_spins(
+            reason,
+            conflicts,
+            self.waits_on_read(),
+            self.waits_on_write(),
+        )
+    }
+}
+
 pub struct Bounded<H, P = ()>(PhantomData<(H, P)>);
 
 // The baseline needs neither a retry flag nor an ownership check.
@@ -69,16 +112,21 @@ impl<const READ: bool, const WRITE: bool> Policy for ByReason<READ, WRITE> {
     };
 
     fn retry_spins(reason: ConflictReason, conflicts: u32) -> u32 {
-        let wait = match reason {
-            ConflictReason::Read => READ,
-            ConflictReason::WriteLock | ConflictReason::Validation => WRITE,
-            ConflictReason::Begin | ConflictReason::ClockReservation => false,
-        };
-        if wait && conflicts != 0 {
-            1 << conflicts.min(5)
-        } else {
-            0
-        }
+        reason_spins(reason, conflicts, READ, WRITE)
+    }
+}
+
+#[inline]
+fn reason_spins(reason: ConflictReason, conflicts: u32, read: bool, write: bool) -> u32 {
+    let wait = match reason {
+        ConflictReason::Read => read,
+        ConflictReason::WriteLock | ConflictReason::Validation => write,
+        ConflictReason::Begin | ConflictReason::ClockReservation => false,
+    };
+    if wait && conflicts != 0 {
+        1 << conflicts.min(5)
+    } else {
+        0
     }
 }
 
@@ -163,6 +211,71 @@ struct Observation {
 pub struct Scratch<const R: usize, const W: usize> {
     reads: [Observation; R],
     writes: [Entry<u32>; W],
+}
+
+pub struct AdaptiveScratch<const R: usize, const W: usize> {
+    logs: Scratch<R, W>,
+    history: SsStmHistory,
+}
+
+impl Backend for SsStmAdaptive {
+    const ID: &'static str = "ss-stm-adaptive";
+    const PREFETCH_READS: bool = SsStm::PREFETCH_READS;
+    type Store<const N: usize> = Store<N>;
+    type Scratch<const R: usize, const W: usize> = AdaptiveScratch<R, W>;
+    type Tx<'a, const N: usize, const R: usize, const W: usize> =
+        <SsStm as Backend>::Tx<'a, N, R, W>;
+
+    fn init<const N: usize>(initial: [u32; N]) -> Store<N> {
+        SsStm::init(initial)
+    }
+
+    fn into_values<const N: usize>(store: Store<N>) -> [u32; N] {
+        SsStm::into_values(store)
+    }
+
+    fn scratch<const R: usize, const W: usize>() -> AdaptiveScratch<R, W> {
+        AdaptiveScratch {
+            logs: SsStm::scratch(),
+            history: SsStmHistory::default(),
+        }
+    }
+
+    fn begin<'a, const N: usize, const R: usize, const W: usize>(
+        store: &'a Store<N>,
+        scratch: &'a mut AdaptiveScratch<R, W>,
+    ) -> Result<Self::Tx<'a, N, R, W>, Fault> {
+        SsStm::begin(store, &mut scratch.logs)
+    }
+
+    #[inline]
+    fn record_attempt<const R: usize, const W: usize>(
+        scratch: &mut AdaptiveScratch<R, W>,
+        outcome: Result<(), Fault>,
+    ) {
+        match outcome {
+            Ok(()) => scratch.history.success(),
+            Err(Fault::Conflict(_)) => scratch.history.conflict(),
+            Err(_) => {}
+        }
+    }
+
+    #[inline]
+    fn retry_backoff_with_scratch<const R: usize, const W: usize>(
+        scratch: &AdaptiveScratch<R, W>,
+        reason: ConflictReason,
+        conflicts: u32,
+    ) {
+        for _ in 0..scratch.history.retry_spins(reason, conflicts) {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+impl Rebase for SsStmAdaptive {
+    fn rebase<const N: usize>(store: &mut Store<N>) -> Result<(), RebaseError> {
+        SsStm::rebase(store)
+    }
 }
 
 pub struct Tx<'a, const N: usize, const R: usize, const W: usize, H: Observer, P: Policy> {

@@ -8,14 +8,16 @@ use std::{
 };
 use stm::{Backend, ConflictReason, Error, Policy, Report};
 use stm_backends::{
-    Dcotl, Dctl, SsStm, SsStmBackoff, SsStmBothBackoff, SsStmEarly, SsStmEarlyBackoff,
-    SsStmGrowing, SsStmReadBackoff, SsStmWriteBackoff, Tl2,
+    Dcotl, Dctl, SsStm, SsStmAdaptive, SsStmBackoff, SsStmBothBackoff, SsStmEarly,
+    SsStmEarlyBackoff, SsStmGrowing, SsStmHistory, SsStmReadBackoff, SsStmWriteBackoff, Tl2,
 };
 use stm_workloads::explicit::batch;
 
 const N: usize = 1024;
 const ATTEMPTS: u32 = 8;
 const REQUESTS: usize = 100_000;
+// Ramp contention up and down, then switch directly from full to no sharing.
+const GROUPS: [usize; 9] = [1, 2, 4, 8, 4, 2, 1, 8, 1];
 
 #[derive(Clone, Copy)]
 struct Case {
@@ -23,10 +25,18 @@ struct Case {
     writes: usize,
     shared: bool,
     reasons: bool,
+    group: Option<usize>,
 }
 
 impl Case {
     fn slot(self, worker: usize, i: usize) -> usize {
+        if let Some(group) = self.group {
+            return if i == 0 {
+                512 + 64 * (worker / group)
+            } else {
+                worker * 64 + i
+            };
+        }
         // Separate private blocks from each other and from store boundaries.
         // The W-W case shares only the first (updated) cell.
         if self.shared && i == 0 {
@@ -82,7 +92,69 @@ impl Limits {
     }
 }
 
-fn run<B: Backend>(case: Case, round: usize, q: usize) {
+// Reconstruct retry decisions after timing. Reports contain the count of
+// conflicts before the sole success (if any), but not each conflict reason.
+#[derive(Default)]
+struct Replay {
+    off: usize,
+    write: usize,
+    both: usize,
+    max_recovery: usize,
+}
+
+impl Replay {
+    fn worker(&mut self, history: &mut SsStmHistory, reports: &[Report<u32>], private: bool) {
+        let mut recovery = 0;
+        for report in reports {
+            if private && history.score() != 0 {
+                recovery += 1;
+            }
+            for attempt in 1..=report.conflicts {
+                history.conflict();
+                if attempt < report.attempts {
+                    if history.waits_on_read() {
+                        self.both += 1;
+                    } else if history.waits_on_write() {
+                        self.write += 1;
+                    } else {
+                        self.off += 1;
+                    }
+                }
+            }
+            if report.result.is_ok() {
+                history.success();
+            }
+        }
+        if private {
+            assert_eq!(history.score(), 0);
+            self.max_recovery = self.max_recovery.max(recovery);
+        }
+    }
+}
+
+type Context<B> = batch::Context<B, 16, 16>;
+
+fn run<B: Backend>(mut case: Case, round: usize, q: usize) {
+    let groups: &[_] = if case.group.is_some() { &GROUPS } else { &[0] };
+    let mut contexts: Vec<_> = (0..case.workers).map(|_| Context::<B>::new()).collect();
+    let mut histories = vec![SsStmHistory::default(); case.workers];
+    for (stage, &group) in groups.iter().enumerate() {
+        if group != 0 {
+            case.group = Some(group);
+            case.shared = group > 1;
+        }
+        contexts = run_phase(case, round, q, stage, contexts, &mut histories);
+    }
+}
+
+fn run_phase<B: Backend>(
+    case: Case,
+    round: usize,
+    q: usize,
+    stage: usize,
+    contexts: Vec<Context<B>>,
+    histories: &mut [SsStmHistory],
+) -> Vec<Context<B>> {
     let db = batch::Stm::<B>::with_layout(batch::Layout::fixed([0; N])).unwrap();
     let policy = Policy::max_attempts(ATTEMPTS).unwrap();
     let phase = &Barrier::new(case.workers + 1);
@@ -90,13 +162,15 @@ fn run<B: Backend>(case: Case, round: usize, q: usize) {
     let (elapsed, results) = thread::scope(|scope| {
         // If spawn panics, poisoning keeps the partial team out of the barrier.
         let launching = launch.lock().unwrap();
-        let handles: Vec<_> = (0..case.workers)
-            .map(|worker| {
+        let handles: Vec<_> = contexts
+            .into_iter()
+            .enumerate()
+            .map(|(worker, mut cx)| {
                 let db = &db;
                 scope.spawn(move || {
                     drop(launch.lock().unwrap());
-                    let mut cx = batch::Context::<B, 16, 16>::new();
-                    let at = |i| db.values().at(case.slot(worker, i)).unwrap();
+                    let slots: [usize; 16] = std::array::from_fn(|i| case.slot(worker, i));
+                    let at = |i| db.values().at(slots[i]).unwrap();
                     let salts: Vec<_> = (0..q)
                         .map(|i| ((1031 * i + 271 * round + 37 * worker) % 65521) as u32)
                         .collect();
@@ -130,7 +204,7 @@ fn run<B: Backend>(case: Case, round: usize, q: usize) {
                     }
                     let end = Instant::now();
                     drop(finish);
-                    (end, salts, reports)
+                    (end, salts, reports, cx)
                 })
             })
             .collect();
@@ -148,13 +222,24 @@ fn run<B: Backend>(case: Case, round: usize, q: usize) {
     let mut attempts = 0u64;
     let mut exhausted = 0;
     let mut limits = Limits::default();
-    for (worker, (_, salts, reports)) in results.into_iter().enumerate() {
+    let mut contexts = Vec::with_capacity(case.workers);
+    let mut replay = Replay::default();
+    let adaptive = B::ID == SsStmAdaptive::ID;
+    for (worker, (_, salts, reports, cx)) in results.into_iter().enumerate() {
+        contexts.push(cx);
+        if adaptive {
+            replay.worker(&mut histories[worker], &reports, !case.shared);
+        }
         if case.reasons {
             limits.observe_worker(&reports);
         }
         for (salt, report) in salts.into_iter().zip(reports) {
             attempts += u64::from(report.attempts);
             assert!((1..=ATTEMPTS).contains(&report.attempts));
+            if case.group == Some(1) {
+                assert_eq!(report.attempts, 1);
+                assert!(report.result.is_ok());
+            }
             match report.result {
                 Ok(x) => {
                     assert_eq!(report.conflicts, report.attempts - 1);
@@ -182,7 +267,7 @@ fn run<B: Backend>(case: Case, round: usize, q: usize) {
     if q == REQUESTS {
         let total = case.workers * q;
         let successes = total - exhausted;
-        let diagnostics = if case.reasons {
+        let mut diagnostics = if case.reasons {
             assert_eq!(exhausted, limits.reads + limits.locks + limits.validations);
             format!(
                 ",{},{},{},{},{}",
@@ -195,6 +280,26 @@ fn run<B: Backend>(case: Case, round: usize, q: usize) {
         } else {
             String::new()
         };
+        if let Some(group) = case.group {
+            diagnostics.push_str(&format!(",{stage},{group}"));
+            if adaptive {
+                assert_eq!(
+                    replay.off + replay.write + replay.both,
+                    attempts as usize - total
+                );
+                let recovery = if case.shared {
+                    String::from("NA")
+                } else {
+                    replay.max_recovery.to_string()
+                };
+                diagnostics.push_str(&format!(
+                    ",{},{},{},{recovery}",
+                    replay.off, replay.write, replay.both
+                ));
+            } else {
+                diagnostics.push_str(",NA,NA,NA,NA");
+            }
+        }
         println!(
             "{round},{},{},{},{},{ATTEMPTS},{total},{successes},{attempts},{exhausted},{},{:.2},{:.8}{diagnostics}",
             B::ID,
@@ -206,6 +311,7 @@ fn run<B: Backend>(case: Case, round: usize, q: usize) {
             exhausted as f64 / total as f64
         );
     }
+    contexts
 }
 
 #[test]
@@ -231,13 +337,73 @@ fn limits_count_only_final_failures_and_reset_streaks() {
     assert_eq!((limits.worst_worker, limits.longest_streak), (3, 2));
 }
 
+#[test]
+fn replay_counts_only_retries_but_learns_from_the_last_conflict() {
+    let mut replay = Replay::default();
+    let mut history = SsStmHistory::default();
+    let limit = || Report {
+        result: Err(Error::RetryLimit {
+            last: ConflictReason::Read,
+        }),
+        attempts: 8,
+        conflicts: 8,
+    };
+    replay.worker(&mut history, &[limit(), limit()], false);
+    assert_eq!((replay.off, replay.write, replay.both), (1, 13, 0));
+    assert_eq!(history.score(), 16);
+    let successes: [_; 16] = std::array::from_fn(|_| Report {
+        result: Ok(0),
+        attempts: 1,
+        conflicts: 0,
+    });
+    replay.worker(&mut history, &successes, true);
+    assert_eq!(replay.max_recovery, 8);
+    assert_eq!(history.score(), 0);
+    for _ in 0..31 {
+        history.conflict();
+    }
+    replay.worker(&mut history, &successes, true);
+    assert_eq!(replay.max_recovery, 16);
+}
+
+#[test]
+fn each_group_shares_only_its_first_cell() {
+    for group in GROUPS {
+        let case = Case {
+            workers: 8,
+            writes: 1,
+            shared: group > 1,
+            reasons: true,
+            group: Some(group),
+        };
+        let mut counts = [0; N];
+        for worker in 0..8 {
+            for i in 0..16 {
+                counts[case.slot(worker, i)] += 1;
+            }
+        }
+        for worker in 0..8 {
+            assert_eq!(counts[case.slot(worker, 0)], group);
+            for i in 1..16 {
+                assert_eq!(counts[case.slot(worker, i)], 1);
+            }
+        }
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
-    let (retry, reasons) = match (args.next().as_deref(), args.next()) {
-        (None, None) => (false, false),
-        (Some("--retry"), None) => (true, false),
-        (Some("--reason"), None) => (true, true),
-        _ => panic!("usage: ss_stm [--retry|--reason]"),
+    let (retry, reasons, staged) = match (args.next().as_deref(), args.next()) {
+        (None, None) => (false, false, false),
+        (Some("--retry"), None) => (true, false, false),
+        (Some("--reason"), None) => (true, true, false),
+        (Some("--adaptive"), None) => (false, true, true),
+        _ => panic!("usage: ss_stm [--retry|--reason|--adaptive]"),
+    };
+    let stages = if staged {
+        ",stage,group,retry_off,retry_write,retry_both,max_recovery"
+    } else {
+        ""
     };
     let diagnostics = if reasons {
         ",read_limits,lock_limits,validation_limits,worst_worker_limits,longest_streak"
@@ -245,10 +411,17 @@ fn main() {
         ""
     };
     println!(
-        "round,backend,workers,writes,shared,max_attempts,requests,successes,attempts,exhausted,elapsed_ns,successes_per_s,exhausted_rate{diagnostics}"
+        "round,backend,workers,writes,shared,max_attempts,requests,successes,attempts,exhausted,elapsed_ns,successes_per_s,exhausted_rate{diagnostics}{stages}"
     );
     type Engine = fn(Case, usize, usize);
-    let engines: &[Engine] = if reasons {
+    let engines: &[Engine] = if staged {
+        &[
+            run::<SsStm>,
+            run::<SsStmWriteBackoff>,
+            run::<SsStmBothBackoff>,
+            run::<SsStmAdaptive>,
+        ]
+    } else if reasons {
         &[
             run::<SsStm>,
             run::<SsStmGrowing>,
@@ -267,7 +440,9 @@ fn main() {
     } else {
         &[run::<SsStm>, run::<Tl2>, run::<Dctl>, run::<Dcotl>]
     };
-    let cases: &[_] = if retry {
+    let cases: &[_] = if staged {
+        &[(8, 1, false)]
+    } else if retry {
         &[
             (1, 1, false),
             (4, 1, false),
@@ -287,7 +462,13 @@ fn main() {
         ]
     };
     // For five engines, reverse the second square to balance ordered pairs.
-    let rounds = if retry { 10 } else { 4 };
+    let rounds = if staged {
+        8
+    } else if retry {
+        10
+    } else {
+        4
+    };
     for round in 0..rounds {
         let order: &[_] = match (retry, round < 5) {
             (false, _) => &[0, 1, 3, 2],
@@ -300,6 +481,7 @@ fn main() {
                 writes,
                 shared,
                 reasons,
+                group: staged.then_some(1),
             };
             for &position in order {
                 let engine = engines[(round + position) % engines.len()];

@@ -168,8 +168,8 @@ pub use multiverse::{Multiverse, MultiverseWithCounters};
 pub use norec::{Norec, NorecWithCounters};
 #[cfg(feature = "ss-stm")]
 pub use ss_stm::{
-    SsStm, SsStmBackoff, SsStmBothBackoff, SsStmEarly, SsStmEarlyBackoff, SsStmGrowing,
-    SsStmReadBackoff, SsStmWriteBackoff,
+    SsStm, SsStmAdaptive, SsStmBackoff, SsStmBothBackoff, SsStmEarly, SsStmEarlyBackoff,
+    SsStmGrowing, SsStmHistory, SsStmReadBackoff, SsStmWriteBackoff,
 };
 #[cfg(feature = "tl2-bounded")]
 pub use tl2::{Tl2, Tl2WithCounters};

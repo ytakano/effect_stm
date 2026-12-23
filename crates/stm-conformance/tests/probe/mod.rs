@@ -11,6 +11,7 @@ use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read};
 #[derive(Debug, PartialEq)]
 pub(super) enum Event {
     Begin,
+    Record(Result<(), Fault>),
     Backoff(ConflictReason, u32),
     Read(usize, u32),
     Write(usize, u32),
@@ -108,6 +109,14 @@ impl<const FAILED_COMMITS: u32, const ALLOW_BEGIN: bool, const EARLY_CONFLICTS: 
 
     fn retry_backoff(reason: ConflictReason, conflicts: u32) {
         record(Event::Backoff(reason, conflicts));
+    }
+
+    fn record_attempt<const R: usize, const W: usize>(
+        scratch: &mut Scratch<R, W>,
+        outcome: Result<(), Fault>,
+    ) {
+        assert_eq!(scratch.acquisitions, scratch.releases);
+        record(Event::Record(outcome));
     }
 
     fn begin<'a, const N: usize, const R: usize, const W: usize>(

@@ -6,7 +6,7 @@ mod backends;
 mod probe;
 
 use probe::{Event::*, Probe, TRACE};
-use stm::{Backend, Error, Policy, Report, stm_module};
+use stm::{Backend, Error, Fault, Policy, Report, stm_module};
 
 stm_module! {
     pub mod ops {
@@ -78,7 +78,8 @@ fn ss_stm_fixed_store_contract() -> Result<(), Error> {
     check::<stm_backends::SsStm>()?;
     check::<stm_backends::SsStmReadBackoff>()?;
     check::<stm_backends::SsStmWriteBackoff>()?;
-    check::<stm_backends::SsStmBothBackoff>()
+    check::<stm_backends::SsStmBothBackoff>()?;
+    check::<stm_backends::SsStmAdaptive>()
 }
 
 #[test]
@@ -104,26 +105,31 @@ fn generated_backoff_runs_only_between_eligible_attempts() -> Result<(), Error> 
         TRACE.take().unwrap(),
         [
             Begin,
+            Record(Err(Fault::Conflict(ConflictReason::Begin))),
             Backoff(ConflictReason::Begin, 1),
             Begin,
             Read(0, 10),
             Write(0, 11),
             Read(0, 11),
             Commit,
+            Record(Err(Fault::Conflict(ConflictReason::Validation))),
             Backoff(ConflictReason::Validation, 2),
             Begin,
             Read(0, 10),
             Write(0, 11),
             Read(0, 11),
             Commit,
+            Record(Err(Fault::Conflict(ConflictReason::Validation))),
             Begin,
             Read(0, 10),
             Write(0, 11),
             Read(0, 11),
             Commit,
+            Record(Ok(())),
             Begin,
             Read(1, u32::MAX),
             Abort,
+            Record(Err(Fault::Arithmetic)),
         ]
     );
     // A metered attempt retries after a failed start without a delay.
@@ -137,6 +143,11 @@ fn generated_backoff_runs_only_between_eligible_attempts() -> Result<(), Error> 
         (2, 1, Err(Error::Budget))
     );
     assert_eq!(TRACE.take().unwrap(), [Begin, Begin, Abort]);
+    // A read-only request neither trains the worker nor delays its retry.
+    TRACE.set(Some(Vec::new()));
+    let report = constant::bind(&db)?.run(&mut Context::<B, 1, 1>::new(), policy);
+    assert_eq!((report.attempts, report.conflicts), (3, 3));
+    assert_eq!(TRACE.take().unwrap(), [Begin, Begin, Commit, Begin, Commit]);
     assert_eq!(db.into_values(), [11, u32::MAX]);
     Ok(())
 }
@@ -161,12 +172,14 @@ fn generated_backoff_follows_abort_on_a_body_conflict() -> Result<(), Error> {
         TRACE.take().unwrap(),
         [
             Begin,
+            Record(Err(Fault::Conflict(ConflictReason::Begin))),
             Backoff(ConflictReason::Begin, 1),
             Begin,
             Read(0, 10),
             Write(0, 11),
             WriteConflict(0, 12),
             Abort,
+            Record(Err(Fault::Conflict(ConflictReason::WriteLock))),
             Backoff(ConflictReason::WriteLock, 2),
             Begin,
             Read(0, 10),
@@ -174,6 +187,7 @@ fn generated_backoff_follows_abort_on_a_body_conflict() -> Result<(), Error> {
             Write(0, 12),
             Read(0, 12),
             Commit,
+            Record(Ok(())),
         ]
     );
     let reuse = update_twice::bind(&db, db.values().at(0)?)?.run(&mut cx, policy);
@@ -290,7 +304,7 @@ fn c08_abort_would_block_and_budget_discard_writes_without_retry() -> Result<(),
 
 #[test]
 fn c08_abort_is_explicit_and_budget_stops_before_the_next_operation() -> Result<(), Error> {
-    TRACE.set(Some(Vec::with_capacity(45)));
+    TRACE.set(Some(Vec::with_capacity(50)));
     nonconflicts::<Probe>()?;
     let events = TRACE.take().unwrap();
     let mut trace = events.as_slice();
@@ -303,7 +317,14 @@ fn c08_abort_is_explicit_and_budget_stops_before_the_next_operation() -> Result<
     ] {
         assert_eq!(&trace[..failure.len()], failure);
         trace = &trace[failure.len()..];
-        let reuse = [Begin, Read(0, 10), Write(0, 11), Read(0, 11), Commit];
+        let reuse = [
+            Begin,
+            Read(0, 10),
+            Write(0, 11),
+            Read(0, 11),
+            Commit,
+            Record(Ok(())),
+        ];
         assert_eq!(&trace[..reuse.len()], reuse);
         trace = &trace[reuse.len()..];
     }
