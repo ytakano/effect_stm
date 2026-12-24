@@ -116,3 +116,23 @@ python3 bench/polymer/profile_summary.py < profile.csv > profile-summary.csv
 ## 測定記録
 
 [実測値と解釈](results/README.md)に、各実験の CSV と測定上の制約をまとめた。
+
+## セルの padding と false sharing（Issue #41）
+
+```sh
+python3 -B bench/polymer/padding_build.py
+python3 -B bench/polymer/padding.py > padding.csv
+python3 -B bench/polymer/padding_summary.py < padding.csv > padding-summary.csv
+```
+
+[ビルド](padding_build.py)は Git の HEAD から取り出した一時コピーだけを変更する。
+Python 3.12 以降を使用。SS-STM の Cell を repr(C) で各サイズに整列し、
+Store は128 B境界に置く。セルの幅、整列、値と版番号のオフセット、配列の先頭位置は
+コンパイル時に検査する。64-shift は先頭に64 Bの余白を置く。管理スレッドのスタック予約は
+全条件で1,536 MiB。配列は100万セル固定で、65,536条件では先頭の一部を使用する。
+
+[測定](padding.py)は16スレッド、400万要求、各5シード。各シードでサイズ・配置・
+モードの順をシャッフルし、個別プロセスで順次実行する。計時範囲は上の診断版と同じ。
+[集計](padding_summary.py)は全条件の重複・欠落、local と striped の変更数と最終結合数、
+独立した組での競合ゼロを確認し、各行の要求速度と変更速度の中央値を求める。
+[実測結果](results/README.md#セルの-padding-実験)を参照。

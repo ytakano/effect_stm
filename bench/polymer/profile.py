@@ -10,8 +10,8 @@ MODES = ("global", "block", "local", "striped", "read", "fixed", "local_read", "
 REQUESTS = 4_000_000
 
 
-def run(size, threads, seed, mode):
-    cmd = [BINARY, str(size), str(threads), str(seed), mode]
+def run(size, threads, seed, mode, binary=BINARY):
+    cmd = [binary, str(size), str(threads), str(seed), mode]
     row, = csv.DictReader(subprocess.check_output(cmd, text=True, timeout=60).splitlines())
     if (int(row["sites"]), int(row["threads"]), int(row["seed"]), row["mode"]) != (
         size, threads, seed, mode
