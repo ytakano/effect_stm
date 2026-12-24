@@ -1,6 +1,10 @@
 # SS-STM と競合時の要求委譲（Issue #36）
 
-[Issue #36](https://github.com/ytakano/effect_stm/issues/36) の実験結果を基に実装した API と受入条件を示す。
+[RQ4 の提案方式](rust_stm_implementation_plan.md#11-評価結果に基づくstmアルゴリズムの提案と検証)は、
+[Issue #36](https://github.com/ytakano/effect_stm/issues/36) の **SS-STM Multi-cell Double ＋ uniform ＋ Multi-key K3** とする。
+現在は `SsStm` のストアに [`Runtime`](../crates/stm-delegation/src/runtime.rs) を接続し、
+`AdaptiveParticipation` で委譲への参加・退出を、`MultiKeyDelegation` で委譲先の選択を行う。
+この構成でも各ワーカーは直接実行から始める。委譲を無効にした `SsStm` 単体は比較対象とする。
 [利用ガイド](../crates/stm-delegation/README.md)、[実行可能な送金例](../crates/stm-delegation/examples/bank.rs)、
 [比較結果と再現手順](../bench/ss-stm/README.md)も参照。
 [実験版の API](https://github.com/ytakano/effect_stm/blob/289d90fc5050aaeb35df6af650fcd59e9e3ee6a2/crates/stm-k3/README.md)

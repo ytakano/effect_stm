@@ -134,8 +134,10 @@ Linuxでの本測定には[型付き連結リストと二分探索木の性能�
 [既存のRust製STMライブラリとの性能比較](plan/rust_stm_implementation_plan.md#79-既存のrust製stmライブラリとの性能比較)を含めます。
 Awkernelの実機評価には[専用のx86マシン](plan/rust_stm_implementation_plan.md#awkernel専用のx86マシン)を用意し、[周期タスクの応答時間と締切超過率](plan/rust_stm_implementation_plan.md#710-リアルタイム性の評価)も測定します。
 
-RQ4では、LinuxとAwkernelでの評価結果をもとに[新しいSTMアルゴリズムを提案・検証します](plan/rust_stm_implementation_plan.md#11-評価結果に基づくstmアルゴリズムの提案と検証)。
-DSLの静的解析と実行時の競合情報を組み合わせ、どの条件で性能・進捗性・実時間性を改善できるかを調べます。
+RQ4 の提案方式は、[Issue #36](https://github.com/ytakano/effect_stm/issues/36) で導入した
+**SS-STM ＋ 適応的な参加判定 ＋ 複数キーによる要求委譲** です。
+[現在の型名](plan/ss_stm.md#2-公開名と設定の境界)は順に `SsStm`、`AdaptiveParticipation`（旧 uniform）、`MultiKeyDelegation` です。
+[既存方式との比較](plan/rust_stm_implementation_plan.md#11-評価結果に基づくstmアルゴリズムの提案と検証)では、SS-STM の直接実行や単一キー委譲も測り、処理率、遅延、公平性、期限内成功率への影響を調べます。
 
 Linuxの本測定用PCの準備は[HX90の設定と復帰](bench/hx90.md)を参照してください。
 
