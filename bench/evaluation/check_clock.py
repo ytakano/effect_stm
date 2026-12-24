@@ -7,9 +7,12 @@ from pathlib import Path
 import subprocess
 
 
-def check(binary, root, source, suite):
+BACKENDS = {"legacy": 7, "ss-stm": 1, "all": 8}
+
+
+def check(binary, root, source, suite, backends):
     root.mkdir()
-    groups, peers = {"smoke": (3, 18), "pool": (21, 5)}[suite]
+    groups, peers = {"smoke": (3, 18), "pool": (3 * BACKENDS[backends], 5)}[suite]
 
     def invoke(*args, valid=True):
         cmd = [binary, "controlled", "clock", *args]
@@ -18,7 +21,7 @@ def check(binary, root, source, suite):
             raise RuntimeError(f"{cmd}\n{result.stdout}\n{result.stderr}")
 
     raw = root / "raw"
-    params = ["--workers", "2"] if suite == "smoke" else []
+    params = ["--workers", "2"] if suite == "smoke" else ["--backends", backends]
     invoke("run", "--out", raw, "--clock", source, "--suite", suite,
            "--repetitions", "1", *params)
     invoke("verify", raw)
@@ -97,5 +100,8 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("--clock", choices=["instant", "tsc"], default="instant")
     parser.add_argument("--suite", choices=["smoke", "pool"], default="smoke")
+    parser.add_argument("--backends", choices=BACKENDS)
     args = parser.parse_args()
-    check(args.binary, args.root, args.clock, args.suite)
+    if args.backends and args.suite != "pool":
+        parser.error("--backends requires --suite pool")
+    check(args.binary, args.root, args.clock, args.suite, args.backends or "legacy")

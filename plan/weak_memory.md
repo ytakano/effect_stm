@@ -106,7 +106,7 @@ writer が自分なら更新前に読取応答を直列化できる場合があ�
 
 ## 3. 区画版で追加するイベント
 
-[区画表](../crates/stm-host/src/lib.rs#L49)の公開語 current は **両幅とも AtomicU64**。
+[区画表](../crates/stm-alloc/src/lib.rs#L83)の公開語 current は **両幅とも AtomicU64**。
 上位 32 ビットが表世代 g、下位 32 ビットが公開区画数 K。ヘッダの TABLE_GENERATION、
 PUBLISHED、予約番号、epoch、リンク、ノード世代、使用額の各半語は別々の U で、
 それぞれ第2節の STM 操作に展開する。表世代と時計とノード世代を同一視しない。
@@ -114,21 +114,24 @@ PUBLISHED、予約番号、epoch、リンク、ノード世代、使用額の各
 
 | イベントと位置 | 順序と同期 | 禁止する観測・失敗時の扱い |
 |---|---|---|
-| A 登録 [acquire・register](../crates/stm-host/src/lib.rs#L152) | L(current)、K が 0 なら empty_users、それ以外は末尾の users (AtomicUsize) を L、C+(n→n+1)、L(current) で両フィールドを再確認。生の Store の排他取得は C+(0→MAX) | 飽和・C−・世代または K の変化で開始を拒否。再確認前に実体へ触れない。K が元に戻っても遅れた登録は不成立。登録済みなら解除する |
-| B 開始 [begin_pinned](../crates/stm-host/src/pool.rs#L111) | PoolStore は A 後、方式の begin、ヘッダの表世代を STM で読み g と照合。既読集合にも残す | 新ヘッダと旧表が食い違えば abort し本体に入らない。旧表と整合する既存試行はその表の範囲だけを使う。生の Store にはこのヘッダ検査がない |
-| E 利用終了 [Guard](../crates/stm-host/src/lib.rs#L129) | セル借用を保持して書戻し・失敗時の復元まで行い、Guard の Drop で users を fetch_sub(1)、排他なら S(0) | 解除後の旧表の再利用、同じ試行での表再取得、先に利用者数を減らしてからの復元を禁じる |
-| R 予約 [reserve](../crates/stm-host/src/pool/growth.rs#L350)・[body](../crates/stm-host/src/pool/growth/program.rs#L361) | 管理用 View(K) で空き、上限、予算、既存予約を検査し RESERVED、EPOCH、予約額を STM で確定。キーは所有者・区画 ID・epoch | 不足解消なら予約不要。二重予約、別ストア・古いキーの使用、予約だけで K が増えることを禁じる |
-| I 初期化 [prepare](../crates/stm-host/src/pool/growth.rs#L455)・[allocate](../crates/stm-host/src/pool.rs#L240) | 予約を保ち管理試行外で high_water (AtomicUsize) を L。再追加なら history の世代を復元し、非公開の Vec にセルと方式別メタデータを構築 | 部分初期化を公開しない。割当・初期化失敗では途中のバッファを破棄して取消しへ進む |
-| T 仮置き [once](../crates/stm-host/src/pool/growth/program.rs#L78) | 未使用の末尾を排他借用、issued (Mutex 内の u32) を検査付きで進め、Vec を移して借用を解く。公開者だけが View(K+1) で開始 | 仮置きと公開を区別する。候補世代は失敗後も戻さない。通常試行が予約枠に到達してはならない |
-| H 公開コミット [finish](../crates/stm-host/src/pool/growth/program.rs#L185)・[body](../crates/stm-host/src/pool/growth/program.rs#L396) | キー、予約、旧 K、旧 g を検証し、空き管理、FREE、PUBLISHED、新世代、使用額、予約解除を一括更新。history の容量等も確認してから第2節の commit を実行 | H 失敗なら管理用の借用終了後に仮置きを take し同じ Prepared に戻す。公開語は不変。再公開か取消しを選べ、取消し失敗なら再開権を残す |
-| Q 切替 [once](../crates/stm-host/src/pool/growth/program.rs#L156) | H 成功後、初追加なら履歴を追加し high_water を S、最後に S(current=(新世代,K+1))。これを読む A に I、T、H が先行する | H と Q の間にも A・B が走る。新 K を返した読者が初期化前の値を返す、旧 K で新しいリンクをたどることを禁じる |
-| Q− 論理回収 [trim_once](../crates/stm-host/src/pool/growth/program/trim.rs#L130) | 予約なし・空の末尾と世代・空き管理等を検査し、切離しと新しいヘッダを STM で確定。世代履歴保存、retiring (AtomicBool) を S(true)、S(current=(新世代,K−1)) | 失敗なら旧表を保つ。切替後の新規利用者から末尾を隠す。旧 Guard の保持中に実体を解放しない |
-| F 実体解放 [detach・try_reclaim](../crates/stm-host/src/pool/growth/program/trim.rs#L232) | 切替後に対象 users を L、0 かつ排他借用成功で take。管理ロックを解き Vec を破棄した後で retiring を S(false) | 使用中なら Retired のまま解放を延期する。遅い A は再確認で失敗する。再回収の競合、二重解放、破棄完了前の再追加を禁じる |
+| A 登録 [acquire・register](../crates/stm-alloc/src/lib.rs#L173) | L(current)、K が 0 なら empty_users、それ以外は末尾の users (AtomicUsize) を L、C+(n→n+1)、L(current) で両フィールドを再確認。生の Store の排他取得は C+(0→MAX) | 飽和・C−・世代または K の変化で開始を拒否。再確認前に実体へ触れない。K が元に戻っても遅れた登録は不成立。登録済みなら解除する |
+| B 開始 [begin_pinned](../crates/stm-alloc/src/pool.rs#L102) | PoolStore は A 後、方式の begin、ヘッダの表世代を STM で読み g と照合。既読集合にも残す | 新ヘッダと旧表が食い違えば abort し本体に入らない。旧表と整合する既存試行はその表の範囲だけを使う。生の Store にはこのヘッダ検査がない |
+| E 利用終了 [Guard](../crates/stm-alloc/src/lib.rs#L130) | セル借用を保持して書戻し・失敗時の復元まで行い、Guard の Drop で users を fetch_sub(1)、排他なら S(0) | 解除後の旧表の再利用、同じ試行での表再取得、先に利用者数を減らしてからの復元を禁じる |
+| R 予約 [reserve](../crates/stm-alloc/src/pool/growth.rs#L370)・[body](../crates/stm-alloc/src/pool/growth/program.rs#L356) | 管理用 View(K) で空き、上限、予算、既存予約を検査し RESERVED、EPOCH、予約額を STM で確定。キーは所有者・区画 ID・epoch | 不足解消なら予約不要。二重予約、別ストア・古いキーの使用、予約だけで K が増えることを禁じる |
+| I 初期化 [prepare](../crates/stm-alloc/src/pool/growth.rs#L517)・[allocate](../crates/stm-alloc/src/pool.rs#L262) | 予約を保ち管理試行外で high_water (AtomicUsize) を L。再追加なら history の世代を復元し、非公開の Vec にセルと方式別メタデータを構築 | 部分初期化を公開しない。割当・初期化失敗では途中のバッファを破棄して取消しへ進む |
+| T 仮置き [once](../crates/stm-alloc/src/pool/growth/program.rs#L71) | 未使用の末尾を排他借用、issued (TryMutex 内の u32) を検査付きで進め、Vec を移して借用を解く。公開者だけが View(K+1) で開始 | 仮置きと公開を区別する。候補世代は失敗後も戻さない。通常試行が予約枠に到達してはならない |
+| H 公開コミット [finish](../crates/stm-alloc/src/pool/growth/program.rs#L184)・[body](../crates/stm-alloc/src/pool/growth/program.rs#L396) | キー、予約、旧 K、旧 g を検証し、空き管理、FREE、PUBLISHED、新世代、使用額、予約解除を一括更新。history の容量等も確認してから第2節の commit を実行 | H 失敗なら管理用の借用終了後に仮置きを take し同じ Prepared に戻す。公開語は不変。再公開か取消しを選べ、取消し失敗なら再開権を残す |
+| Q 切替 [once](../crates/stm-alloc/src/pool/growth/program.rs#L158) | H 成功後、初追加なら履歴を追加し high_water を S、最後に S(current=(新世代,K+1))。これを読む A に I、T、H が先行する | H と Q の間にも A・B が走る。新 K を返した読者が初期化前の値を返す、旧 K で新しいリンクをたどることを禁じる |
+| Q− 論理回収 [trim_once](../crates/stm-alloc/src/pool/growth/program/trim.rs#L130) | 予約なし・空の末尾と世代・空き管理等を検査し、切離しと新しいヘッダを STM で確定。世代履歴保存、retiring (AtomicBool) を S(true)、S(current=(新世代,K−1)) | 失敗なら旧表を保つ。切替後の新規利用者から末尾を隠す。旧 Guard の保持中に実体を解放しない |
+| F 実体解放 [detach・try_reclaim](../crates/stm-alloc/src/pool/growth/program/trim.rs#L241) | 切替後に対象 users を L、0 かつ排他借用成功で take。管理ロックを解き Vec を破棄した後で retiring を S(false) | 使用中なら Retired のまま解放を延期する。遅い A は再確認で失敗する。再回収の競合、二重解放、破棄完了前の再追加を禁じる |
 
 管理試行ごとに `issued.try_lock()` で予約・公開・取消し・論理回収・実体の取外しを直列化する。
 保持者の解放は次の取得に先行する。競合や poison は該当 API のエラー経路に進む。
 管理操作の間の初期化、実体の破棄、通常試行はこのロックの外で進む。通常試行は poison の確認だけで
-管理者と同期したと仮定しない。history と中断した権利 pending はそれぞれ別の Mutex で保護する。
+管理者と同期したと仮定しない。history と中断した権利 pending はそれぞれ別の TryMutex で保護する。
+[管理用 TryMutex](../crates/effect-stm-sync/README.md) は下記の排他借用を1回試し、競合なら待たずに返す。
+`try_with` とガードの `with` では、管理処理からの unwind 時に poison を SC で記録してから借用を解放する。
+区画表の公開語、利用者数、STM の値と版の順序は SC を維持する。
 退役中に通常試行は残存部分を利用できる。退役を一度に一つに制限し、それより長い表の利用者は
 既に退去しているため、末尾ごとの users で旧表の利用を追跡できる。
 
@@ -149,10 +152,10 @@ PUBLISHED、予約番号、epoch、リンク、ノード世代、使用額の各
 
 | イベントと実装 | 確認する状態と効果 |
 |---|---|
-| 退避・検査 [park・maintain](../crates/stm-host/src/pool/growth/maintenance.rs#L92) | 未完の予約・準備・取消しを park し、所有者を排他借用。管理ロック、空表を含む全 users=0、借用なし、退役なし、表・履歴・ヘッダ・退避権・準備済み区画と全公開区画を検査する |
+| 退避・検査 [park・maintain](../crates/stm-alloc/src/pool/growth/maintenance.rs#L148) | 未完の予約・準備・取消しを park し、所有者を排他借用。管理ロック、空表を含む全 users=0、借用なし、退役なし、表・履歴・ヘッダ・退避権・準備済み区画と全公開区画を検査する |
 | 固定部と区画の Z | [TL2](../crates/stm-backends/src/tl2.rs#L127) はロックなしで clock と lock を 0、[NOrec](../crates/stm-backends/src/norec.rs#L111) は偶数 seq を 0。[DCTL・DCOTL](../crates/stm-backends/src/dctl.rs#L352) はロックなしで clock を 1、版と writer を 0。NEXT_ID は維持 |
 | 登録と履歴の Z | [2PLSF](../crates/stm-backends/src/two_plsf.rs#L248) は参加・順位・読者・書き手なしで clock を 1。[Multiverse](../crates/stm-backends/src/multiverse.rs#L277) は偶数 seq・読者なしで seq と現版 from を 2、履歴の区間と値を 0。Global Lock は対象外 |
-| 再開 [resume_growth](../crates/stm-host/src/pool/growth/maintenance.rs#L140) | 失敗時は変更前の状態で停止を維持。成功時に残る権利を一度だけ取り出し、追加または取消しを終えて受付を再開する。枯渇した要求を自動再投入しない |
+| 再開 [resume_growth](../crates/stm-alloc/src/pool/growth/maintenance.rs#L117) | 失敗時は変更前の状態で停止を維持。成功時に残る権利を一度だけ取り出し、追加または取消しを終えて受付を再開する。枯渇した要求を自動再投入しない |
 
 固定長単独でも方式別の検査を Z の前に完了する。区画版では固定部の保守後、公開区画のメタデータを
 一括して戻す。準備済み区画は初期状態を検査する。確定値、表世代、ノード世代、回収済み世代履歴、

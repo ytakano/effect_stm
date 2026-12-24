@@ -47,6 +47,7 @@ class Variants(unittest.TestCase):
             for diagnostic in (False, True):
                 paths = v.segment_paths(diagnostic)
                 self.assertEqual(len(paths), 11)
+                self.assertEqual(sum("stm_alloc::pool::PoolStore<" in x for x in paths), 5)
                 names = sorted(v.g05.expected_paths(diagnostic, True)) + sorted(paths)
                 for name, row in [
                     ("symbols.txt", "{:x} 1 t {}\n"),

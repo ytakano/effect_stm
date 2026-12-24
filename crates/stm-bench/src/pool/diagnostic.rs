@@ -155,7 +155,7 @@ impl Conflict {
     pub(super) fn allowed(self, backend: &str) -> bool {
         match self {
             Self::Pin => true,
-            Self::Begin => backend != "tl2-bounded",
+            Self::Begin => !matches!(backend, "tl2-bounded" | "ss-stm"),
             Self::ClockReservation => backend == "tl2-bounded",
             Self::Validation => backend != "global-try" && backend != "2plsf-bounded",
             Self::Read | Self::WriteLock => backend != "global-try",

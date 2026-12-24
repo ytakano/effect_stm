@@ -1,5 +1,5 @@
-//! Fixed shared declarations have a single layout, so the compiler can
-//! select scheduling keys without running any part of a transaction.
+//! All scheduling keys refer to stable prefix cells. A conflict hint in
+//! a movable segment uses the shared free-count lane of the growable pool.
 use super::{Kind, Method, Module, Step, Store, arg, ty, value_location};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -12,25 +12,38 @@ fn destinations(store: &Store, code: &[Step]) -> Vec<usize> {
             slots.push(slot);
         }
     }
-    fn visit(store: &Store, code: &[Step], direct: &mut Vec<usize>, bases: &mut Vec<usize>) {
+    fn visit(
+        store: &Store,
+        code: &[Step],
+        direct: &mut Vec<usize>,
+        bases: &mut Vec<usize>,
+        dynamic: &mut Option<usize>,
+    ) {
         use Method::*;
         for step in code.iter().rev() {
             match step {
                 Step::If { body, .. } | Step::Inline { body, .. } => {
-                    visit(store, body, direct, bases);
+                    visit(store, body, direct, bases, dynamic);
                 }
                 Step::OrElse { left, right, .. } => {
-                    visit(store, right, direct, bases);
-                    visit(store, left, direct, bases);
+                    visit(store, right, direct, bases, dynamic);
+                    visit(store, left, direct, bases, dynamic);
                 }
                 Step::Match { arms, .. } => {
                     for arm in arms.iter().rev() {
-                        visit(store, arm, direct, bases);
+                        visit(store, arm, direct, bases, dynamic);
                     }
                 }
                 Step::Call(op, _) => {
                     let field = store.fields()[op.field];
                     let base = field.base as usize;
+                    let mut container = |index: usize| {
+                        let f = store.fields()[index];
+                        push(bases, f.base as usize);
+                        if f.shared.is_some_and(|s| s.initial.is_some()) {
+                            dynamic.get_or_insert(f.base as usize);
+                        }
+                    };
                     match op.method {
                         Write | WriteField(_) => {
                             if matches!(field.kind, Kind::Value(_, None)) {
@@ -42,11 +55,11 @@ fn destinations(store: &Store, code: &[Step]) -> Vec<usize> {
                             }
                         }
                         MoveTo(dst) => {
-                            push(bases, store.fields()[dst].base as usize);
-                            push(bases, base);
+                            container(dst);
+                            container(op.field);
                         }
                         PushFront | PushBack | PopFront | PopBack | Insert | Remove => {
-                            push(bases, base);
+                            container(op.field);
                         }
                         Read | ReadField(_) | Len | PeekFront | PeekBack | Contains | At | Get
                         | Range | RangeAt => {}
@@ -54,17 +67,45 @@ fn destinations(store: &Store, code: &[Step]) -> Vec<usize> {
                 }
                 _ => {}
             }
-            if direct.len() == 3 {
-                break;
-            }
         }
     }
-    let (mut direct, mut bases) = (Vec::new(), Vec::new());
-    visit(store, code, &mut direct, &mut bases);
-    if direct.is_empty() { bases } else { direct }
+    let (mut direct, mut bases, mut dynamic) = (Vec::new(), Vec::new(), None);
+    visit(store, code, &mut direct, &mut bases, &mut dynamic);
+    let mut keys = if direct.is_empty() { bases } else { direct };
+    if let Some(base) = dynamic {
+        // The scheduler reverses this list. Prefer a stable container
+        // position when a failed attempt touched a movable node.
+        keys.retain(|&slot| slot != base);
+        keys.truncate(2);
+        keys.push(base);
+    }
+    keys
 }
 
 pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
+    let growable = m.store.shared_layout().unwrap().growable.is_some();
+    let normalize = growable.then(|| quote! {
+        .map(|slot| {
+            if slot < super::FIXED_CELLS {
+                slot
+            } else {
+                super::FIXED_CELLS - #rt::segmented::header::WORDS + #rt::segmented::header::FREE
+            }
+        })
+    });
+    let (failure, convert, growth) = if growable {
+        (
+            quote!(#rt::dispatch::GrowableError<Shortage>),
+            quote!(convert),
+            growth(rt),
+        )
+    } else {
+        (
+            quote!(#rt::dispatch::SharedError),
+            quote!(__c::Report::into_dispatch),
+            TokenStream::new(),
+        )
+    };
     let defs = m.store.definitions();
     let mut requests = TokenStream::new();
     let mut replies = TokenStream::new();
@@ -80,8 +121,8 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
         requests.extend(quote!(#tag(#(#inputs),*),));
         replies.extend(quote!(#tag(#output),));
         arms.extend(quote! {
-            Args::#tag(#(#args),*) => super::#name::Call { db: request.db, #(#args,)* }
-                .run(cx, policy).into_dispatch().map(Reply::#tag),
+            Args::#tag(#(#args),*) => #convert(super::#name::Call { db: request.db, #(#args,)* }
+                .run(cx, policy)).map(Reply::#tag),
         });
         let slots = destinations(&m.store, &tx.code);
         calls.extend(quote! {
@@ -142,6 +183,7 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
                 fn clone(&self) -> Self { *self }
             }
 
+            #growth
             #calls
             impl<'a, S: super::__View> #rt::dispatch::Store for &'a super::__Database<S>
             where
@@ -153,21 +195,21 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
                 type Context = super::Context<Self::Backend>;
                 type Request = Request<'a, S>;
                 type Reply = Reply;
-                type Failure = #rt::dispatch::SharedError;
+                type Failure = #failure;
 
                 fn key_count(&self) -> __p::usize {
                     if super::WRITE_BOUND == 0 { 1 } else { super::FIXED_CELLS }
                 }
                 fn context(&self) -> Self::Context { Self::Context::new() }
                 fn conflict_slot(cx: &Self::Context) -> #rt::__core::option::Option<__p::usize> {
-                    cx.last_conflict_slot()
+                    cx.last_conflict_slot() #normalize
                 }
                 fn run(
                     &self, cx: &mut Self::Context, request: Self::Request, policy: #rt::Policy,
                 ) -> #rt::dispatch::Report<Self::Reply, Self::Failure> {
                     if !#rt::__core::ptr::eq(*self, request.db) {
                         return #rt::dispatch::Report {
-                            result: __r::Err(#rt::dispatch::SharedError::Stm(#rt::Error::ForeignStore)),
+                            result: __r::Err(<Self::Failure as #rt::__core::convert::From<#rt::Error>>::from(#rt::Error::ForeignStore)),
                             attempts: 0, conflicts: 0,
                         };
                     }
@@ -175,5 +217,77 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
                 }
             }
         }
+    }
+}
+
+// Keep the shortage constructor private to the generated table. The issuer
+// can inspect its contents but cannot substitute arbitrary allocation counts.
+fn growth(rt: &TokenStream) -> TokenStream {
+    let submit = |waiting: bool| {
+        let (params, view, bound, method, notify) = if waiting {
+            (
+                quote!(const Q:__p::usize,P:#rt::spi::WaitPort<{Q}>),
+                quote!(super::__Waiting<S,P,{Q}>),
+                quote!(#rt::segmented::WaitGrow<#rt::WaitRegistry<P,{Q}>>),
+                quote!(wait_grow),
+                quote!(&self.1,),
+            )
+        } else {
+            (
+                TokenStream::new(),
+                quote!(S),
+                quote!(#rt::segmented::Grow),
+                quote!(grow),
+                TokenStream::new(),
+            )
+        };
+        quote! {
+            impl<'a, S: __c::Storage + #bound, #params> #rt::dispatch::GrowthStore
+                for &'a super::__Database<#view>
+            {
+                type Shortage = Shortage;
+                type Manager<const R: __p::usize,const W: __p::usize> = S::Manager<R,W>;
+                type Output<T,Role> = S::Output<'a,#rt::dispatch::GrowthReport<T,Shortage,Role>>;
+                fn submit<T,Role,const R:__p::usize,const W:__p::usize>(
+                    self,
+                    request: impl #rt::__core::ops::FnMut() -> #rt::dispatch::GrowthReport<T,Shortage,Role>,
+                    manager: &mut Self::Manager<R,W>,
+                    growth: #rt::segmented::GrowthPolicy,
+                ) -> Self::Output<T,Role> {
+                    self.0.#method::<_,R,W>(#notify request, manager, growth)
+                }
+            }
+        }
+    };
+    let plain = submit(false);
+    let waiting = submit(true);
+    quote! {
+        #[derive(#rt::__core::marker::Copy, #rt::__core::clone::Clone,
+            #rt::__core::fmt::Debug,#rt::__core::cmp::PartialEq,#rt::__core::cmp::Eq)]
+        pub struct Shortage(#rt::SegmentedError);
+
+        impl #rt::__core::convert::From<Shortage> for #rt::SegmentedError {
+            fn from(s: Shortage) -> Self { s.0 }
+        }
+
+        fn convert<T>(report: __c::Report<T>)
+            -> #rt::dispatch::Report<T, #rt::dispatch::GrowableError<Shortage>>
+        {
+            use #rt::dispatch::{GrowableError, SharedError};
+            let shortage = report.shortage;
+            let report = report.into_dispatch();
+            #rt::dispatch::Report {
+                result: report.result.map_err(|failure| match (failure, shortage) {
+                    (SharedError::Container(__c::Failure::PoolExhausted),
+                        #rt::__core::option::Option::Some(s @ #rt::SegmentedError::PoolExhausted { .. }))
+                        => GrowableError::PoolExhausted(Shortage(s)),
+                    _ => GrowableError::Shared(failure),
+                }),
+                attempts: report.attempts,
+                conflicts: report.conflicts,
+            }
+        }
+        #plain
+        #waiting
     }
 }

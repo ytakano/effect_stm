@@ -1,10 +1,10 @@
 # 区画を所有するホスト側ストア
 
 標準 API では [`pub shared`](../../docs/shared.md) のコンテナに `#[growable]` を付け、
-`Stm::<B>::hosted(stm_host::Host)` にバイト予算を設定する。通常の `run` は区画を増やさない。
+`Stm::<B>::hosted(effect_stm::alloc::Host)` にバイト予算を設定する。通常の `run` は区画を増やさない。
 [自動拡張](#空き不足からの拡張と再投入)には `run_with_growth`、手動の追加や回収には `db.management()` を使う。
 
-固定長と区画版のどちらでも、[条件待ち](../../docs/retry.md)には `HostWait` を使える。
+`std` を有効にすると、固定長と区画版のどちらでも、[条件待ち](../../docs/retry.md)には `HostWait` を使える。
 `HostWait::new()` の既定は256枠で、32枠ごとに256個の読者語を予約する。
 `HostWait::with_capacity(1024)?` で同時待機枠数を指定できる。
 区画版では常に全員に通知するため、`HostWait::with_reader_budget(1024, 0)?` とすれば読者語の予約を省ける。
@@ -12,14 +12,14 @@
 旧 `HostWait<Q>` は [`HostWaitPort<Q>` に移行](../../docs/retry.md#ポートの選択と旧-api-からの移行)する。
 待機中の取引を起こす更新、タイムアウトと取消し、保守時の受付停止も同ガイドを参照。
 
-次の例は `stm` の `macros` と `stm-backends` の `tl2-bounded` を有効にし、`stm-host` を使う。
+次の例は `effect-stm` の `features = ["alloc"]` を使う。
 初期公開数は0で、最初の追加時に1区画を公開する。構築前に `initial_bytes()` で初期費用、
 `maximum_bytes()` で最大公開数までの共有予算を調べられる。
 
 ```rust
-use stm::{Policy, stm_module};
-use stm_backends::Tl2;
-use stm_host::{GrowthPolicy, GrowthStatus, Host, Manager, run_with_growth};
+use effect_stm::{Policy, stm_module};
+use effect_stm::backends::SsStm;
+use effect_stm::alloc::{GrowthPolicy, GrowthStatus, Host, Manager, run_with_growth};
 
 stm_module! {
     pub mod work {
@@ -32,12 +32,12 @@ stm_module! {
 }
 
 fn main() {
-    let builder = work::Stm::<Tl2>::hosted(Host);
+    let builder = work::Stm::<SsStm>::hosted(Host);
     let budget = builder.maximum_bytes().unwrap();
     let db = builder.budget(budget).new().unwrap();
-    let mut cx = work::Context::<Tl2>::new();
+    let mut cx = work::Context::<SsStm>::new();
     let policy = Policy::max_attempts(3).unwrap();
-    let mut manager = Manager::<Tl2>::new(policy).unwrap();
+    let mut manager = Manager::<SsStm>::new(policy).unwrap();
     let growth = GrowthPolicy { max_additions: 1, max_resubmissions: 1 };
     let call = work::enqueue::bind(&db, 42).unwrap();
     let run = run_with_growth(call, &mut cx, policy, &mut manager, growth);
@@ -52,7 +52,7 @@ fn main() {
 
 ## ホスト実装とバックエンド試験用の SPI
 
-`stm_host::spi` の `Store` と `PoolStore` はストアの内部実装に使う。
+`effect_stm::alloc::spi` の `Store` と `PoolStore` はストアの内部実装に使う。
 生成したストアや管理用の借用から SPI の所有者やセル位置は取得できない。
 `LayoutOwner<N>` は所有者ごとの固定部の長さと初期化実装を対応付ける。生成した構築処理はヘッダの位置も照合する。
 独自の所有者を実装するときは固定部の初期値を維持し、ヘッダの位置を構築時から変更しない。
@@ -61,7 +61,7 @@ fn main() {
 S が3なら未公開の3件目には表の記述子だけを予約する。ノードやセル別の管理語は確保しない。
 実行例は [segmented.rs](tests/segmented.rs) の `commit_abort_reuse` にある。
 
-- Global Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverse が使える。
+- SS-STM、Global Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverse が使える。
   Global Lock 以外は診断型と排他保守にも対応する。[32・64ビットの版幅](../../docs/version_width.md)で `SeqCst` を使う。
   以下の `PoolStore` で追加と末尾の回収を行う。
   ホストは64ビット atomic を要求し、通常依存に `atomic_refcell`、`stm`、`stm-spi` を使う。方式の feature はアプリ側で選ぶ。
@@ -127,6 +127,8 @@ S が3なら未公開の3件目には表の記述子だけを予約する。ノ�
 コンパイラによるコピーにも依存する。書込の整列がある方式の整列用スタックは O(log(W+2))。
 
 - Global Lock は開始 CAS が最大1回で、O(W) の準備と書戻しを含め試行全体をロックする。
+- SS-STM は最大 W 回の CAS。書込時に O(wR) の既読探索、読取時に O(rR) の再検証が加わる。
+  O(W log(W+1)) の整列後にロックを取得し、O(R+W) の検証・宛先解決・公開を行う。
 - TL2 は最大 W+1 回の CAS、ソートと検証を含め O((W+R) log(W+2))。
   ロック取得後の検証と宛先の解決はロック保持中に行う。
 - NOrec は更新 CAS が最大2回。再検証は共有読取ごとと更新時に各最大1回で O((r+1)R)。
@@ -148,6 +150,11 @@ S が3なら未公開の3件目には表の記述子だけを予約する。ノ�
 
 ## 型付きリストのメモリ費用
 
+管理用の3個のロックを [TryMutex](../effect-stm-sync/README.md) に移行した。
+以下の構成と[5方式の例](#5方式のバイト数の例)では共有固定費が旧版より24バイト増えた。
+ワーカーごとのログ容量と管理作業領域は変わらない。共有予算を固定値で指定している場合は
+構築時に `budget_for` で再計算する。
+
 [型付きリスト](../stm-workloads/src/seglist.rs) の `PoolStore<B,14,2,1,seglist::Node>` を
 Issue #24 移行前の同じセル配置で、x86_64 Linux、Stable Rust 1.99.1 の release で調べた。固定部14セル、最大2区画、
 1区画は状態、item の2語、next の1語の計4セル。表は `size_of` によるバイト数である。
@@ -156,12 +163,12 @@ Issue #24 移行前の同じセル配置で、x86_64 Linux、Stable Rust 1.99.1 
 
 | 方式 | セル | 所有者 | H₀(2) | 区画 | 合計 | 利用者 Scratch | 管理 Scratch | Manager |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Global Lock | 4 | 304 | 432 | 16 | 472 | 400 | 368 | 376 |
-| TL2 | 8 | 360 | 488 | 32 | 560 | 400 / 424 | 368 / 392 | 376 / 400 |
-| NOrec | 4 | 304 | 432 | 16 | 472 | 400 / 424 | 368 / 392 | 376 / 400 |
-| DCTL・DCOTL | 12 | 416 | 544 | 48 | 648 | 600 / 624 | 552 / 576 | 560 / 584 |
-| 2PLSF | 12 | 544 | 672 | 48 | 776 | 400 / 424 | 368 / 392 | 376 / 400 |
-| Multiverse | 32 | 728 | 856 | 128 | 1120 | 568 / 592 | 536 / 560 | 544 / 568 |
+| Global Lock | 4 | 328 | 456 | 16 | 496 | 400 | 368 | 376 |
+| TL2 | 8 | 384 | 512 | 32 | 584 | 400 / 424 | 368 / 392 | 376 / 400 |
+| NOrec | 4 | 328 | 456 | 16 | 496 | 400 / 424 | 368 / 392 | 376 / 400 |
+| DCTL・DCOTL | 12 | 440 | 568 | 48 | 672 | 600 / 624 | 552 / 576 | 560 / 584 |
+| 2PLSF | 12 | 568 | 696 | 48 | 800 | 400 / 424 | 368 / 392 | 376 / 400 |
+| Multiverse | 32 | 752 | 880 | 128 | 1144 | 568 / 592 | 536 / 560 | 544 / 568 |
 
 右3列の対は通常型 / 診断型。Global Lock は通常型のみ。共有側のサイズは両型で共通。
 `align_of` はセルが4、所有者・両 Scratch・Manager が8バイトだった。
@@ -182,24 +189,24 @@ cargo +stable test --release --locked -p stm-conformance --test segmented seglis
 リポジトリのルートで以下を実行する。最後のコマンドは拡張を実装しない外部方式の回帰試験。
 
 ```sh
-cargo +stable test --locked -p stm-host
+cargo +stable test --locked -p stm-host -p stm-alloc
 cargo +stable test --locked -p stm-spi -p stm-backends --all-features
 cargo +stable test --locked -p stm-conformance --test backend
 ```
 
 ## 区画版の DSL
 
-以下の `pub layout` の例では `stm` の `features = ["macros", "explicit-layout"]` に
-各例の空き管理方式を加える。`stm-backends` は `tl2-bounded` を有効にする。
-[`pub layout` で宣言した配置](../../docs/typed_layout.md)は `stm_host::segmented(layout)` で包み、
+以下の `pub layout` の例では `effect-stm` の `features = ["alloc", "tl2", "explicit-layout"]` に
+各例の空き管理方式を加える。
+[`pub layout` で宣言した配置](../../docs/typed_layout.md)は `effect_stm::alloc::segmented(layout)` で包み、
 生成された `Stm::<B>::with_layout` に渡す。
 `SegmentedPool<S,L,T>` は1ストア1個。[ノード参照](../../plan/node_references.md)を含む T も使える。空き管理は全7バックエンドと独立に選べる。
 下の例は `free-list` を使い、初期区画が1個、最大2個、各区画に1ノード、各ノードに次の要素を参照する next フィールドを持つ。
 
 ```rust
-use stm::{Policy, SegmentedError, stm_module};
-use stm_backends::Tl2;
-use stm_host::segmented;
+use effect_stm::{Policy, SegmentedError, stm_module};
+use effect_stm::backends::Tl2;
+use effect_stm::alloc::segmented;
 
 stm_module! {
     pub mod items {
@@ -260,10 +267,10 @@ ID を初期化時に一度発行する。通常ハンドルはストアを借�
 各操作の上限は生成された `Bounds::<M>::K`（命令数）、同型の `READ_BOUND`、`WRITE_BOUND` で確認できる。
 空き不足の要求を再試行しない。必要数はその試行の最初の空き数に1を加えた値で、
 最初の操作が解放でも、変更前の個数を用いる。通常の `retry()` や偽の `check` は
-`SegmentedError::Stm(stm::Error::WouldBlock)` を返す。
+`SegmentedError::Stm(effect_stm::Error::WouldBlock)` を返す。
 
-ホストの実区画を全7方式で検査する。[差分試験](../stm-conformance/tests/differential/segmented.rs)では
-連続配列の検査に加え、型付きリストの `push`、`pop`、`replace_pair`、`sum` を7方式の
+ホストの実区画を全8方式で検査する。[差分試験](../stm-conformance/tests/differential/segmented.rs)では
+連続配列の検査に加え、型付きリストの `push`、`pop`、`replace_pair`、`sum` を8方式の
 固定部14語と各4語の実区画で実行する。物理区画数は破損させたヘッダと独立に決める。
 各入力で予算0〜命令上限+1を通し、上限予算では開始・各読書き・コミット直前に
 個別に競合を注入する。試行上限1と2で履歴、終了理由、結果、試行・競合数、全語を参照実行と照合する。
@@ -316,7 +323,7 @@ FreeList と WorkerFreeList は、ノードが空きの間だけ状態から C �
 未使用領域と未公開のビットは0で保つ。例えば L=17 の第2区画の公開では、
 第1区画の葉0に上位15ビット、第2区画の葉1に下位2ビットを足す。
 
-構築前は `stm_host::requirements::<B, _>(&layout)` で共有予算と管理ログ上限を調べられる。
+構築前は `effect_stm::alloc::requirements::<B, _>(&layout)` で共有予算と管理ログ上限を調べられる。
 この呼出しは所有者を生成せず、ヒープ割り当ても行わない。構築後は `db.management()` でも同じ値を取得できる。
 `budget_for(K)` は初期公開数 K の共有予算を返す。既に回収した区画を含む場合は
 [世代履歴と共有予算](#世代履歴と共有予算)の `budget_for_state` を使う。`growth_bounds()` は拡張に伴う全管理要求の
@@ -324,9 +331,9 @@ FreeList と WorkerFreeList は、ノードが空きの間だけ状態から C �
 たとえば `worker-free-list` を有効にしてワーカー別のリストを4本使い、最大3区画まで追加できる初期0区画の構成は次のとおり。
 
 ```rust
-use stm::{Policy, stm_module};
-use stm_backends::Tl2;
-use stm_host::{SizedManager, segmented};
+use effect_stm::{Policy, stm_module};
+use effect_stm::backends::Tl2;
+use effect_stm::alloc::{SizedManager, segmented};
 
 stm_module! {
     pub mod workers {
@@ -339,7 +346,7 @@ stm_module! {
 }
 
 let layout = workers::Lists::new();
-let costs = stm_host::requirements::<Tl2, _>(&layout);
+let costs = effect_stm::alloc::requirements::<Tl2, _>(&layout);
 let budget = costs.budget_for(3).unwrap();
 let need = costs.growth_bounds().unwrap();
 let db = workers::Stm::<Tl2>::with_layout(segmented(layout.byte_budget(budget))).unwrap();
@@ -349,8 +356,8 @@ let policy = Policy::max_attempts(2).unwrap().with_instruction_budget(need.instr
 let mut manager = Management::new(policy).unwrap();
 let call = workers::take::bind(&db, worker_pool).unwrap();
 let mut cx = workers::Context::<Tl2, 32, 32>::new();
-let growth = stm_host::GrowthPolicy { max_additions: 1, max_resubmissions: 1 };
-let run = stm_host::run_with_growth(call, &mut cx, policy, &mut manager, growth);
+let growth = effect_stm::alloc::GrowthPolicy { max_additions: 1, max_resubmissions: 1 };
+let run = effect_stm::alloc::run_with_growth(call, &mut cx, policy, &mut manager, growth);
 assert_eq!(run.user.result, Ok(0));
 ```
 
@@ -368,11 +375,11 @@ x86_64 Linux、Stable Rust 1.99.1、release、通常型 TL2、S=2、L=17、T=u32
 
 | 方式 | 固定費 | 1区画 | 2区画込みの共有予算 | 追加 | 回収 |
 |---|---:|---:|---:|---:|---:|
-| FreeList | 488 | 340 | 1168 | 376 | 1720 |
-| WorkerFreeList<3> | 504 | 340 | 1184 | 520 | 1752 |
-| Indexed | 488 | 476 | 1440 | 1192 | 1992 |
-| Bitmap | 488 | 348 | 1184 | 472 | 952 |
-| HierarchicalBitmap | 488 | 356 | 1200 | 568 | 984 |
+| FreeList | 512 | 340 | 1192 | 376 | 1720 |
+| WorkerFreeList<3> | 528 | 340 | 1208 | 520 | 1752 |
+| Indexed | 512 | 476 | 1464 | 1192 | 1992 |
+| Bitmap | 512 | 348 | 1208 | 472 | 952 |
+| HierarchicalBitmap | 512 | 356 | 1224 | 568 | 984 |
 
 ```sh
 cargo +stable test --release --locked -p stm-host --test segmented policy_storage -- --nocapture
@@ -387,7 +394,7 @@ cargo +stable test --release --locked -p stm-host --test segmented policy_storag
 コンテナの区画版でも同じ関数を使える。
 
 ```rust
-use stm_host::{GrowthPolicy, GrowthStatus, Manager, run_with_growth};
+use effect_stm::alloc::{GrowthPolicy, GrowthStatus, Manager, run_with_growth};
 
 let mut manager = Manager::<Tl2>::new(policy).unwrap();
 let growth = GrowthPolicy { max_additions: 1, max_resubmissions: 1 };
@@ -419,7 +426,7 @@ assert_eq!((run.user_counts.attempts, run.management_counts.attempts), (2, 2));
 `user_counts` と `management_counts` は各合計を `u128` の `attempts` と `conflicts` に分けて数える。
 通常の `run` で追加の管理ログや再投入のための領域は確保しない。
 [公開 API の試験](../stm-conformance/tests/growth.rs)と
-[管理処理の失敗注入](src/pool/growth/tests/automatic.rs)で確認している。
+[管理処理の失敗注入](../stm-alloc/src/pool/growth/tests/automatic.rs)で確認している。
 
 ### 手動の予約と再投入
 
@@ -486,7 +493,7 @@ DCTL・DCOTL の `Stm(Error::WriterIdExhausted)` では、発行済みの作業�
 
 ### 管理操作の上限
 
-拡張の管理本体は [program.rs](src/pool/growth/program.rs) 内の3つの固定操作だけを許す。
+拡張の管理本体は [program.rs](../stm-alloc/src/pool/growth/program.rs) 内の3つの固定操作だけを許す。
 各セル読書き、定数時間の条件検査（検査付き演算を含む）、分岐、成功終了を各1命令とする。
 最長経路の読書きはすべて各ログ内で異なる宛先を使う。一般 DSL の TIR と管理命令は別に数える。
 次の表は `FreeList` で、予約・取消しの経路は他方式にも共通。
@@ -521,8 +528,8 @@ O(M) 初期化とアロケータ固有の確保・解放時間を加える。
 実体の移転では `Vec` の記述子だけを移す。アロケータの間接費・余分な確保と
 停止後の回収時の固定部 N セルは別枠である。以上は実装からの上限であり実測時間を示さない。
 
-[管理試験](src/pool/growth/tests.rs) は全7方式で上表の全箇所に競合と単発の失敗を注入する。
-[追加4方式の試験](src/pool/growth/tests/policies.rs) では L=17 で全7バックエンドの
+[管理試験](../stm-alloc/src/pool/growth/tests.rs) は全8方式で上表の全箇所に競合と単発の失敗を注入する。
+[追加4方式の試験](../stm-alloc/src/pool/growth/tests/policies.rs) では L=17 で全7バックエンドの
 公開の開始・各読書き・コミット直前に競合と版枯渇を注入する。
 `WorkerFreeList<3>`、`Indexed`、`Bitmap`、階層版の順で1方式あたりの箇所数は30、56、26、28、
 この入力の命令数は46、100、41、46。事前検査とは別に実際の命令数ちょうどと1不足を検査する。
@@ -536,9 +543,9 @@ O(M) 初期化とアロケータ固有の確保・解放時間を加える。
 後発の管理要求はバックエンドに入る前に管理ロックの取得で競合する。
 
 ```sh
-cargo +stable test --locked -p stm-host
+cargo +stable test --locked -p stm-host -p stm-alloc
 cargo +stable test --locked -p stm-conformance --test segmented
-cargo +stable test --release --locked -p stm-host
+cargo +stable test --release --locked -p stm-host -p stm-alloc
 cargo +stable test --release --locked -p stm-conformance --test segmented
 ```
 
@@ -548,9 +555,9 @@ cargo +stable test --release --locked -p stm-conformance --test segmented
 例では `hierarchical-bitmap` を有効にし、最初に完全に空の予備を1区画残し、次に予備も回収する。
 
 ```rust
-use stm::{Policy, stm_module};
-use stm_backends::Tl2;
-use stm_host::{Spare, TrimOutcome, segmented};
+use effect_stm::{Policy, stm_module};
+use effect_stm::backends::Tl2;
+use effect_stm::alloc::{Spare, TrimOutcome, segmented};
 
 stm_module! {
     pub mod heap {
@@ -662,20 +669,20 @@ J、V が O(X) でログをこの表に合わせると最悪 O(X²) に達する
 構築時に X>0 なら1回確保し O(X) で初期化する。試行中のヒープ確保は0回。
 大きな R、W では管理用の固定配列の初期化と移動、コミットの一時配列も含めてスタックを確保する。
 
-[障害注入](src/pool/growth/program/trim/checks.rs)では全7バックエンドで、L=17、K=2 の回収を検査する。
+[障害注入](../stm-alloc/src/pool/growth/program/trim/checks.rs)では全7バックエンドで、L=17、K=2 の回収を検査する。
 上表の順に各90、94、106、58、62箇所で単発の版枯渇と連続2回の競合を注入する。
 実際の TL2 の版枯渇、復元時の世代上限、退役中の再入と並行試行も別に調べる。
 階層版では K=8、L=1024 で先頭7区画の状態と葉を意図的に不一致にする。
 公称上限 R=8471、W=8、命令数304634 で `Mismatch` を返し、修復後は同じ管理領域で回収できることを確認する。
-[診断型の検査](src/pool/growth/tests/policies.rs)では6方式と全5種類の空き管理で、
+[診断型の検査](../stm-alloc/src/pool/growth/tests/policies.rs)では6方式と全5種類の空き管理で、
 管理ロックの競合時、成功時、保守後の再利用時の CAS 計数を確認する。
 `stm-host` の `test-hooks` 機能は照合専用で、`segment_address` は公開区画の先頭アドレス、
 `saved_generation` は最後に退避した世代（初回は0）を返す。いずれも取得できなければ
 `None` を返す。公開中の現在の世代の読取りや、アドレスによるセルへのアクセスには使えない。
 
 ```sh
-cargo +stable test --locked -p stm-host --lib growth::program::trim
-cargo +stable test --release --locked -p stm-host --lib growth::program::trim
+cargo +stable test --locked -p stm-alloc --lib growth::program::trim
+cargo +stable test --release --locked -p stm-alloc --lib growth::program::trim
 ```
 
 ## 区画版の排他保守と再開
@@ -723,8 +730,8 @@ cargo +stable test --release --locked -p stm-host --lib growth::program::trim
 
 [コンテナでの退避と再開](../stm-conformance/tests/containers.rs)では
 `parked_growth_and_values_survive_maintenance` が、退避した実体で取消しと公開の両方を検査する。
-64ビット版を使う場合はアプリで `stm-backends` の `tl2-bounded` と `version64` を指定し、
-`use stm_backends::Tl2Wide as Tl2;` に変更する。所有者、管理要求、各ワーカーの
+64ビット版を使う場合はアプリで `effect-stm` の `tl2` と `version64` を指定し、
+`use effect_stm::backends::Tl2Wide as Tl2;` に変更する。所有者、管理要求、各ワーカーの
 `Context` で型をそろえ、共有予算も方式ごとに再計算する。
 
 ### 保守費用と確認方法
@@ -754,16 +761,16 @@ Multiverse は偶数と登録8枠の空きを確認し、シーケンス番号�
 [世代履歴と共有予算](#世代履歴と共有予算)に含めた。実際のサイズはビルド環境に依存する。
 初期区画と予約予定の区画も含めて `budget_for` を確認する。
 
-[保守試験](src/pool/growth/maintenance/tests.rs)では初期化直後のストアだけを上限付近に設定し、
+[保守試験](../stm-alloc/src/pool/growth/maintenance/tests.rs)では初期化直後のストアだけを上限付近に設定し、
 予約・公開・取消しで枯渇と再開を調べる。2PLSF は3操作とも読者と競合させて実際に順位を枯渇させる。
 固定部・全区画の値と方式別の管理語、アドレス、権利、予算を照合する。
 [型付きリストの試験](../stm-conformance/tests/seglist.rs)では保守を挟む2区画の更新と中止、
 世代の違う古い参照の拒否を調べる。型・借用の拒否例は [visibility](../stm-conformance/tests/visibility/rebase.rs) にある。
 
 ```sh
-cargo +stable test --locked -p stm-host
-cargo +stable test --release --locked -p stm-host
-cargo +stable test --release --locked -p stm-host --lib owner_space -- --nocapture
+cargo +stable test --locked -p stm-host -p stm-alloc
+cargo +stable test --release --locked -p stm-host -p stm-alloc
+cargo +stable test --release --locked -p stm-alloc --lib owner_space -- --nocapture
 cargo +stable test --locked -p stm-conformance --test seglist --test segmented --test rebase
 cargo +stable test --release --locked -p stm-conformance --test seglist --test segmented --test rebase
 cargo +stable test --locked -p stm-conformance --test visibility rebase -- --nocapture

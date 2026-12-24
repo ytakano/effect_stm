@@ -194,7 +194,7 @@ Tokio、Embassy、Awkernel との互換性は個別に実行確認した範囲�
 | `stm-reference`、`stm-conformance` | 独立した逐次モデル、待機順序の制御、履歴と差分検査を担当する。検証用依存を実行時に持ち込まない |
 
 **読取依存。** `begin` 成功直後の共有読取件数を基準にし、試行を消費する前に本体による増分を調べる。
-[区画版の開始処理](../crates/stm-host/src/pool.rs)で読む `TABLE_GENERATION` は検証と容量計算に残し、
+[区画版の開始処理](../crates/stm-alloc/src/pool.rs)で読む `TABLE_GENERATION` は検証と容量計算に残し、
 それだけでは条件待ちを認めない。自己書込を読む前に同じセルの共有値を観測していた場合は依存を残す。
 
 **区画の増減。** [区画の管理](segmented_pool.md)では、利用者の取引と管理側の更新を別々に追う。

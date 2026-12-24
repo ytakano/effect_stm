@@ -15,6 +15,8 @@ use stm_spi::{Attempt, Backend, ConflictReason, Fault, SegmentedBackend};
 macro_rules! all_backends {
     ($check:ident $(, $arg:expr)*) => {
         $check::<GlobalLock>($($arg),*);
+        $check::<stm_backends::SsStm>($($arg),*);
+        $check::<stm_backends::SsStmBase>($($arg),*);
         $check::<Tl2>($($arg),*);
         $check::<Norec>($($arg),*);
         $check::<Dctl>($($arg),*);
@@ -23,6 +25,8 @@ macro_rules! all_backends {
         $check::<Multiverse>($($arg),*);
     #[cfg(feature = "version64")]
     {
+        $check::<stm_backends::SsStmWide>($($arg),*);
+        $check::<stm_backends::SsStmBaseWide>($($arg),*);
         $check::<stm_backends::Tl2Wide>($($arg),*);
         $check::<stm_backends::NorecWide>($($arg),*);
         $check::<stm_backends::DctlWide>($($arg),*);
@@ -653,6 +657,7 @@ fn seglist_sizes_and_exact_budget() {
         );
     }
     all_backends!(check);
+    check::<stm_backends::SsStmWithCounters>();
     check::<Tl2WithCounters>();
     check::<NorecWithCounters>();
     check::<DctlWithCounters>();
@@ -661,6 +666,7 @@ fn seglist_sizes_and_exact_budget() {
     check::<MultiverseWithCounters>();
     #[cfg(feature = "version64")]
     {
+        check::<stm_backends::SsStmWideWithCounters>();
         check::<stm_backends::Tl2WideWithCounters>();
         check::<stm_backends::NorecWideWithCounters>();
         check::<stm_backends::DctlWideWithCounters>();

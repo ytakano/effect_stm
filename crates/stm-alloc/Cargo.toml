@@ -1,0 +1,25 @@
+[package]
+name = "stm-alloc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+std = ["effect-stm-sync/std"]
+version64 = ["stm-backends/version64"]
+test-hooks = []
+pool-diagnostic = ["std"]
+
+[dependencies]
+effect-stm-sync.workspace = true
+atomic_refcell = "0.1.14"
+stm-spi.workspace = true
+stm.workspace = true
+
+[dev-dependencies]
+effect-stm-sync = { workspace = true, features = ["test-hooks"] }
+stm-backends = { workspace = true, features = ["all-backends", "test-hooks"] }
+
+[lints]
+workspace = true

@@ -13,6 +13,7 @@ wait-timing = []
 stm.workspace = true
 
 [dev-dependencies]
+stm-alloc.workspace = true
 stm = { workspace = true, features = ["macros", "explicit-layout"] }
 stm-backends = { workspace = true, features = ["all-backends"] }
 

@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "effect-stm"
+version = "0.1.0"
+dependencies = [
+ "stm",
+ "stm-backends",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -39,8 +47,7 @@ dependencies = [
 name = "stm-baremetal"
 version = "0.1.0"
 dependencies = [
- "stm",
- "stm-backends",
+ "effect-stm",
 ]
 
 [[package]]

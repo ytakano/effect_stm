@@ -264,6 +264,7 @@ macro_rules! matrix {
                 sequences::<B, $m, $n>();
             }
             run::<stm_backends::GlobalLock>();
+            run::<stm_backends::SsStm>();
             run::<stm_backends::Tl2>();
             run::<stm_backends::Norec>();
             run::<stm_backends::Dctl>();

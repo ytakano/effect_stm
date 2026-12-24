@@ -1,9 +1,10 @@
 # 競合した STM 要求の委譲
 
-同じ固定長ストアを使う複数のワーカーが、競合時に限り残りの試行を1人に任せられる。
+同じストアを使う複数のワーカーが、競合時に限り残りの試行を1人に任せられる。
 `stm-delegation` は64ビット atomic を持つホスト向け。通常依存は `stm` と `stm-spi` だけである。
 ターゲットで [SS-STM](../stm-backends/README.md#固定長の-ss-stm) を直接使う場合は、
-`stm` の `macros` と `stm-backends` の `ss-stm` を選ぶ。
+`effect-stm` の既定構成を使う。ホストでは `features = ["std"]` で委譲も有効になる。
+`Runtime` の構築は明示的に行う。直接実行だけなら委譲用の領域を確保しない。
 
 ## 送金を実行する
 
@@ -12,8 +13,8 @@
 SS-STM による委譲付き実行、排他保守と再開、直接実行、NOrec による委譲付き実行を確認できる。
 
 ```rust
-use stm_backends::SsStm;
-use stm_delegation::Runtime;
+use effect_stm::backends::SsStm;
+use effect_stm::delegation::Runtime;
 
 let db = bank::Stm::<SsStm>::new()?;
 let runtime = Runtime::builder(&db).max_attempts(16).build()?;
@@ -22,7 +23,7 @@ let call = bank::transfer::bind(&db, 0, 1, 100)?;
 let (report, role) = worker.run_report(call)?;
 assert_eq!(report.result?, 900);
 assert_eq!((report.attempts, report.conflicts), (1, 0));
-assert_eq!(role, stm_delegation::Role::Solo);
+assert_eq!(role, effect_stm::delegation::Role::Solo);
 ```
 
 ワーカーが1人の例では最初の試行で成功する。結果だけが必要なら `worker.run(call)?` を使う。
@@ -45,20 +46,41 @@ assert_eq!(role, stm_delegation::Role::Solo);
 そのハンドルは途中で枠を取得しない。正常に使い終えたハンドルの破棄で枠が空き、
 次の利用者は新しい作業領域・参加履歴で始める。
 
+## 動的ストアでの委譲と再投入
+
+全8方式で [`#[growable]` のある `pub shared`](../../docs/shared.md#ホストでの拡張と回復) に
+同じ `Runtime` を使える。`worker.run(call)` と `worker.run_report(call)` は区画を追加しない。
+空き不足からの自動拡張には、発行元ごとに `Manager` を用意して
+`worker.run_with_growth(call, &mut manager, growth)` を使う。利用例は
+[委譲と直接実行の比較試験](../stm-conformance/tests/delegation.rs) にある。
+
+委譲先が空き不足を検出すると、未確定の書込みを破棄し、ロックと区画表の借用を解放して返信する。
+発行元は空きを再確認し、必要な場合だけ区画を確保して公開する。再投入する同じ入力には
+新たな試行予算を与える。参加履歴には各要求の完了時に1件ずつ記録する。
+委譲先に管理者や予約を渡すことはない。区画の借用は毎回の試行で取得し直す。
+
+- 外側の `Err(Error::ForeignStore)` は管理処理を始める前の拒否を表す。
+- `GrowthRun` の `user.result`、`user.role`、`user.attempts`、`user.conflicts` は最後の要求に対応する。
+  `user_counts` は再投入分を含む合計、`management_counts` は管理要求の合計である。
+  `status` が `Complete` でも `user.result` を確認する。公開・取消しの失敗時には直接実行と同じ復旧手順を使う。
+- `GrowableError::Shared(e)` は固定容量と同じ `SharedError`、
+  `GrowableError::PoolExhausted(s)` は拡張対象の空き不足を表す。
+  `effect_stm::SegmentedError::from(s)` から所有者と必要数を確認できる。
+
 ## 結果と失敗
 
-`run_report` の外側の `Err(stm::Error::ForeignStore)` は別ストアに結び付けた要求の拒否を表す。
+`run_report` の外側の `Err(effect_stm::Error::ForeignStore)` は別ストアに結び付けた要求の拒否を表す。
 試行数や参加履歴を消費しない。受け付けた要求の `report` は結果、総試行数、総競合数を持つ。
 `Role::Solo` は自分の要求だけを実行した場合、`Leader` は他の要求も処理した場合、
 `Member` は自分の要求を渡した場合を表す。担当者のレポートは自分の要求の分だけを数える。
 
 - 固定容量の `pub shared` は、合成した取引全体で1要求になる。
-  `report.result` と `run` の失敗型は [`stm::dispatch::SharedError`](../stm/src/dispatch.rs)。
-  `Stm(stm::Error)` で取引の失敗を、`Container(stm::containers::Failure)` でキューの
+  `report.result` と `run` の失敗型は [`effect_stm::dispatch::SharedError`](../stm/src/dispatch.rs)。
+  `Stm(effect_stm::Error)` で取引の失敗を、`Container(effect_stm::containers::Failure)` でキューの
   `Empty` や `Full` などを区別する。`run` では事前拒否も `Stm` に入る。
   直接の `call.run` では従来のコンテナ用レポートに診断値も残る。
-- 明示レイアウトの値、`Var`、`Array` の要求には `stm::Error` を使う。
-  `pub store`、明示的な Arena・Pool 引数、動的拡張はこの委譲の対象外。
+- 明示レイアウトの値、`Var`、`Array` の要求には `effect_stm::Error` を使う。
+  `pub store`、明示的な Arena・Pool 引数はこの委譲の対象外。
   [条件待ち](../../docs/retry.md)の登録や非同期実行は従来の API を使う。
 - 再試行するのは競合だけである。明示中止は `Aborted(code)`、成立しなかった
   `check` や `retry()` は選択肢を使い切ると `WouldBlock` で終了する。
@@ -86,7 +108,9 @@ FIFO と飢餓回避の保証はない。実行中の panic が巻き戻され�
 
 ## メモリの見積もり
 
-受付欄は通常は物理セルごとに1つ、発行元の返信欄は必要になった時点で最大16枠ずつ確保する。
+受付欄は通常は固定部の物理セルごとに1つ用意する。動的ストアでは区画の増減に伴う受付欄の再確保はない。
+追加区画内の競合は共通の空き数の欄へ振り分ける。区画表の取得に失敗した場合は前回の競合情報を使わず、
+取引から選んだ固定部の候補を使う。発行元の返信欄は必要になった時点で最大16枠ずつ確保する。
 `allocated_bytes()` は登録ロックを取って確保済みの配列の容量を合計する。アロケータの管理分を含まない。
 要求の処理中には登録ロックを取らず、委譲用のヒープ領域を追加確保しない。
 

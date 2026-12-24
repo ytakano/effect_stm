@@ -8,6 +8,7 @@ Global Lock には版数の枯渇やリセットがない。
 ## 再実行
 
 Linux x86_64、Stable Rust 1.99.1 で、リポジトリのルートから実行した。
+以下は移行前のコマンドである。現行版で区画管理の単体試験を再実行する場合は `-p stm-host --features version64 --lib` を `-p stm-alloc --features version64 --lib` に置き換える。
 
 ```sh
 cargo +stable test --locked -p stm-host --features version64 --lib
@@ -35,7 +36,7 @@ HierarchicalBitmap、WorkerFreeList と3方式の全12組を検査した。版�
 
 ## 回復時に照合した状態
 
-[ホストの管理試験](../crates/stm-host/src/pool/growth/tests.rs)は固定部14セル、
+[ホストの管理試験](../crates/stm-alloc/src/pool/growth/tests.rs)は固定部14セル、
 最大2区画、1区画2ノードで各ノード3セルを使う。最初の区画の空き2件に対して
 必要数3を渡す。管理要求の上限は最初の開始を含め2試行。
 
@@ -49,11 +50,11 @@ HierarchicalBitmap、WorkerFreeList と3方式の全12組を検査した。版�
   実体・履歴の確保要求は各1回。仮置きは残らず、他者の予約は `InProgress` になる。
   全員の停止後に所有者を消費する `into_values` で未完了の予約を含む固定部と
   公開済みの全セルだけを回収した。権利を捨てると自動取消しは行われない。
-- [旧表の利用者がいる末尾回収](../crates/stm-host/src/pool/growth/tests/snapshots.rs)では、
+- [旧表の利用者がいる末尾回収](../crates/stm-alloc/src/pool/growth/tests/snapshots.rs)では、
   退役中の実体を予算に残す。解放は利用者の退出後に1回だけ成功する。
   退避した履歴を再利用する予約額は実体6セル分のみ。準備後に明示取消しを挟んでも、
   同じ予算と履歴で再追加でき、表世代は公開・回収の成功に対応する。
-- [保守試験](../crates/stm-host/src/pool/growth/maintenance/tests.rs)では
+- [保守試験](../crates/stm-alloc/src/pool/growth/maintenance/tests.rs)では
   TL2・NOrec の時計を上限手前から実際に進め、予約、公開、取消しの版数枯渇を検査する。
   全利用者を止めて権利を退避し、排他保守後に別要求で再開する。
   公開なら同じ実体、取消しなら元の原因と取消し専用の権利を保持する。
@@ -103,7 +104,7 @@ Q + D ≤ 1。固定費 F は所有者と S 件ずつの区画・履歴記述子
 
 [FreeList の管理取引](../crates/stm-host/README.md#管理操作の上限)は予約・公開・取消しの順に
 最大23・32・15命令。1要求では競合時の再試行を含め試行上限を掛ける。
-[自動拡張](../crates/stm-host/src/hosted.rs)で再投入上限を U、追加上限を G とすると、
+[自動拡張](../crates/stm-alloc/src/hosted.rs)で再投入上限を U、追加上限を G とすると、
 利用者要求は最大 U+1 件、予約の再確認は最大 U 件、準備は最大 min(U,G) 件。
 各準備に取引外の O(M) 初期化と確保・解放費用、公開または確保失敗後の取消しが加わる。
 公開失敗後の明示取消しや保守後の再開は別要求で、呼出し側の上限が必要になる。

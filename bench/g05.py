@@ -17,6 +17,7 @@ TRANSACTIONS = ("increment", "transfer", "read8", "bit_flip", "enqueue", "dequeu
                 "sum8", "contains8", "swap_front")
 PADDED = ("enqueue", "dequeue", "contains8", "swap_front")
 PADDED_MARKER = "\n// stm-workloads::shared::measured\n"
+POOL_CRATES = {"stm-host", "stm-alloc", "effect-stm-sync"}
 
 
 def sha256(path):
@@ -108,6 +109,9 @@ def check_messages(messages, diagnostic, version64, controlled=False, pool=False
     artifacts = []
     backend_seen = False
     layout_crates = {"stm", "stm_macros", "stm_workloads"}
+    probes = {"pool-diagnostic"} if diagnostic else set()
+    pool_features = {"stm_host": probes, "stm_alloc": probes | {"std"}, "effect_stm_sync": {"std"}}
+    missing_pool = set(pool_features)
     for message in map(json.loads, messages.splitlines()):
         if message["reason"] != "compiler-artifact":
             continue
@@ -116,9 +120,10 @@ def check_messages(messages, diagnostic, version64, controlled=False, pool=False
             if ("explicit-layout" in message["features"]) != (controlled or pool):
                 raise SystemExit(f"unexpected explicit-layout setting in {name}")
             layout_crates.discard(name)
-        if pool and name == "stm_host":
-            if set(message["features"]) != ({"pool-diagnostic"} if diagnostic else set()):
-                raise SystemExit("unexpected stm-host features")
+        if pool and name in pool_features:
+            if set(message["features"]) != pool_features[name]:
+                raise SystemExit(f"unexpected {name.replace('_', '-')} features")
+            missing_pool.discard(name)
         if name == "stm_backends":
             enabled = set(message["features"])
             if "test-hooks" in enabled or ("version64" in enabled) != version64:
@@ -128,6 +133,8 @@ def check_messages(messages, diagnostic, version64, controlled=False, pool=False
             artifacts.append(message)
     if (controlled or pool or codegen) and layout_crates:
         raise SystemExit("missing layout artifacts")
+    if pool and missing_pool:
+        raise SystemExit(f"missing pool artifacts: {sorted(missing_pool)}")
     if not backend_seen:
         raise SystemExit("missing stm-backends artifact")
     if len(artifacts) != 1:
@@ -192,6 +199,10 @@ def expected_paths(diagnostic, version64=False, controlled=False, pool=False, co
             f"stm_backends::two_plsf::Bounded<{native}>",
             f"stm_backends::multiverse::Bounded<{native}>",
         ]
+    if pool or (controlled and not diagnostic):
+        # The demangler elides the default diagnostics parameter.
+        suffix = f", {counts}" if diagnostic else ""
+        types.append(f"stm_backends::ss_stm::Bounded<stm_backends::atomic::Native, stm_backends::ss_stm::History{suffix}>")
     if pool:
         if diagnostic:
             types = [f"stm_bench::pool::diagnostic::observe::Measured<{ty}>" for ty in types]
@@ -199,13 +210,11 @@ def expected_paths(diagnostic, version64=False, controlled=False, pool=False, co
         # FreeList is the default generic argument, omitted by the demangler.
         policies = [(14, ""), (14, ", stm::segmented::layout::Indexed"), (14, ", stm::pool::Bitmap"),
                     (20, ", stm::pool::WorkerFreeList<7>"), (14, ", stm::pool::HierarchicalBitmap")]
-        return {f"stm_bench::pool::engine::bindings::execute::<{ty}, stm_host::pool::PoolStore<{ty}, "
+        return {f"stm_bench::pool::engine::bindings::execute::<{ty}, stm_alloc::pool::PoolStore<{ty}, "
                 f"{words}, 4, 64, {node}{policy}>>" for ty in types for words, policy in policies}
     if diagnostic:
         types = [f"stm_bench::diagnostic::Measured<{ty}>" for ty in types]
     if controlled:
-        if not diagnostic:
-            types.append("stm_backends::ss_stm::Bounded<stm_backends::atomic::Native, stm_backends::ss_stm::History>")
         batch = "stm_workloads::explicit::batch_transactions::batch::Stm"
         engines = [f"{batch}<{ty}, 1024>" for ty in types]
         engines += ["std::sync::poison::mutex::Mutex<[u32; 1024]>", f"[{ENGINE}::Shard; 8]"]
@@ -405,12 +414,12 @@ def check_evidence(out, diagnostic, version64=False, controlled=False, pool=Fals
         raise SystemExit("expected a release ELF built at the current Git revision")
     tree = runtime_text(out, "tree.txt")
     required = {"stm-bench", "stm", "stm-backends", "stm-spi", "stm-workloads"}
+    if pool:
+        required.update(POOL_CRATES)
     if required - set(re.findall(r"^(\S+) v\d", tree, re.M)):
         raise SystemExit("incomplete runtime dependency tree")
     shared, _, padded = (out / "expanded.rs").read_text().partition(PADDED_MARKER)
     if pool:
-        if "stm-host" not in tree:
-            raise SystemExit("missing pool host")
         check_pool(shared)
     elif controlled:
         check_batch(shared)

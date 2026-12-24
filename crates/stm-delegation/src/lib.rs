@@ -642,11 +642,15 @@ impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
             return (first, Role::Solo);
         }
         assert_eq!((first.attempts, first.conflicts), (1, 1));
-        let primary = group
-            .adapter
-            .conflict_key(cx, request)
-            .filter(|&key| key < group.lanes.len())
-            .unwrap_or(key);
+        let primary = if first.result.is_err_and(|e| e.can_route_by_conflict()) {
+            group
+                .adapter
+                .conflict_key(cx, request)
+                .filter(|&key| key < group.lanes.len())
+                .unwrap_or(key)
+        } else {
+            key
+        };
         let (lane, admission) = self.route(primary, request);
         #[cfg(feature = "wait-timing")]
         let start = matches!(admission, Admission::Member(_)).then(std::time::Instant::now);

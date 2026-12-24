@@ -219,14 +219,40 @@ class AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "unexpected explicit-layout"):
             self.collect()
 
-    def test_pool_requires_35_distinct_specializations_and_dedicated_builds(self):
+    def test_pool_requires_storage_artifacts_and_matching_diagnostics(self):
+        for diagnostic in (False, True):
+            self.fixture(diagnostic)
+            probes = ["pool-diagnostic"] if diagnostic else []
+            features = {"stm_host": probes, "stm_alloc": [*probes, "std"], "effect_stm_sync": ["std"]}
+            for name in ("stm", "stm_workloads", "stm_macros"):
+                features[name] = ["explicit-layout"]
+
+            def check(enabled):
+                messages = self.messages + [
+                    {"reason": "compiler-artifact", "target": {"name": name}, "features": flags}
+                    for name, flags in enabled.items()
+                ]
+                return g05.check_messages("\n".join(map(json.dumps, messages)), diagnostic, False, pool=True)
+
+            self.assertEqual(check(features), self.artifact)
+            for name in ("stm_host", "stm_alloc", "effect_stm_sync"):
+                with self.assertRaisesRegex(SystemExit, "missing pool artifacts"):
+                    check({k: v for k, v in features.items() if k != name})
+                with self.assertRaisesRegex(SystemExit, "unexpected .* features"):
+                    check(features | {name: [*features[name], "test-hooks"]})
+            with self.assertRaisesRegex(SystemExit, "unexpected stm-alloc features"):
+                check(features | {"stm_alloc": ["std"] if diagnostic else ["pool-diagnostic", "std"]})
+
+    def test_pool_requires_40_distinct_specializations_and_dedicated_builds(self):
         for diagnostic in [False, True]:
             out = Path(f"pool-{diagnostic}")
             out.mkdir()
             paths = sorted(g05.expected_paths(diagnostic, pool=True))
-            self.assertEqual(len(paths), 35)
-            self.assertEqual(sum("WorkerFreeList<7>" in x for x in paths), 7)
-            self.assertEqual(sum("::Measured<" in x for x in paths), 35 if diagnostic else 0)
+            self.assertEqual(len(paths), 40)
+            self.assertEqual(sum("::ss_stm::" in x for x in paths), 5)
+            self.assertTrue(all("stm_alloc::pool::PoolStore<" in x for x in paths))
+            self.assertEqual(sum("WorkerFreeList<7>" in x for x in paths), 8)
+            self.assertEqual(sum("::Measured<" in x for x in paths), 40 if diagnostic else 0)
             rows = list(enumerate(paths, 1))
             (out / "symbols.txt").write_text("".join(f"{a:x} 10 t {n}\n" for a, n in rows))
             (out / "link.map").write_text("".join(f"{a:x} {a:x} 10 1 {n}\n" for a, n in rows))

@@ -53,7 +53,7 @@ TL2 の送金では悪化も再現した。定期保守を省くために検査�
 ### 区画版で ID が尽きた場合
 
 [共有状態 DSL・コンテナ](../crates/stm/src/containers/mod.rs)は `Failure::Stm(Fault::WriterIdExhausted)`、
-[区画の管理操作](../crates/stm-host/src/pool/growth.rs)は `GrowthError::Stm(Error::WriterIdExhausted)`
+[区画の管理操作](../crates/stm-alloc/src/pool/growth.rs)は `GrowthError::Stm(Error::WriterIdExhausted)`
 として原因を保つ。`run_with_growth` では通常要求の結果と管理処理の状態を両方調べる。
 管理処理の `Complete` だけで通常要求の成功を判断しない。
 
@@ -86,7 +86,7 @@ ID 発行済みで必要な容量を持つ `Manager` で、同じ実体の `publ
 5. **任意の再投入**　利用者が未確定と確認できた入力を明示的に新しい要求として渡す。
    新しい状態で実行するため結果は変わり得る。元の `Report` は上書きしない。
    所有者による再投入上限を B、通常要求の試行上限を A とする。
-   [区画追加に伴う再投入](../crates/stm-host/src/hosted.rs)の各呼出しの上限
+   [区画追加に伴う再投入](../crates/stm-alloc/src/hosted.rs)の各呼出しの上限
    `GrowthPolicy::max_resubmissions` を G（使わない場合は0）とすれば、
    通常要求は最大 (B+1)(G+1) 件、試行は最大 (B+1)(G+1)A 回。
    管理要求と再保守にも別途上限を設け、上限計算の桁あふれは設定時に拒否する。

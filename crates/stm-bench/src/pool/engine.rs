@@ -128,6 +128,7 @@ fn dispatch(job: Job<'_>, live: bool, timing: Option<&mut timing::Capture<'_>>) 
         }};
     }
     match job.group.backend.as_str() {
+        SsStm::ID => backend!(SsStm, SsStmWithCounters),
         GlobalLock::ID => backend!(GlobalLock, GlobalLock),
         Tl2::ID => backend!(Tl2, Tl2WithCounters),
         Norec::ID => backend!(Norec, NorecWithCounters),

@@ -15,7 +15,7 @@ def invoke(binary, *args, fail=False):
     return run_command(binary, "pool", *args, fail=fail).stdout
 
 
-def recovery(root):
+def recovery(root, count):
     original = root / "throughput"
     broken = root / "broken"
     shutil.copytree(original, broken)
@@ -30,7 +30,7 @@ def recovery(root):
     if "6 excluded groups" not in report:
         raise RuntimeError(report)
     summaries = [json.loads(line) for line in (root / "exclusions/summary.jsonl").read_text().splitlines()]
-    if len(summaries) != 420 or sum(row["valid"] == 0 for row in summaries) != 30:
+    if len(summaries) != 60 * count or sum(row["valid"] == 0 for row in summaries) != 30:
         raise RuntimeError("missing fully excluded conditions")
     invoke(NORMAL, "resume", broken, "--out", broken / "child", fail=True)
     invoke(NORMAL, "summarize", broken, "--out", broken / "child", fail=True)
@@ -52,7 +52,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--workers", choices=["2", "7"], default="2")
+    backends = {"legacy": 7, "ss-stm": 1, "all": 8}
+    parser.add_argument("--backends", choices=backends, default="legacy")
     args = parser.parse_args()
+    count = backends[args.backends]
     root = args.out
     root.mkdir()
     invoke(NORMAL, "plan", "--config", HERE / "pool.toml", "--storage-bytes", "1",
@@ -61,25 +64,30 @@ def main():
     altered.write_text((HERE / "pool.toml").read_text().replace("seq_cst", "relaxed"))
     invoke(NORMAL, "plan", "--config", altered, "--out", root / "changed", fail=True)
     runs = []
-    for mode, rows in [("throughput", 420), ("latency", 700), ("diagnostic", 700)]:
+    for mode, rows in [("throughput", 60), ("latency", 100), ("diagnostic", 100)]:
         binary = DIAGNOSTIC if mode == "diagnostic" else NORMAL
         plan = root / f"{mode}-plan"
         run = root / mode
         make_plan(binary, "pool", plan, "--config", HERE / "pool.toml",
-                  "--mode", mode, "--workers", args.workers)
+                  "--mode", mode, "--workers", args.workers, "--backends", args.backends)
+        schedule = json.loads((plan / "plan.json").read_bytes())
+        selected = {group["backend"] for group in schedule["groups"]}
+        if (schedule["backends"] != args.backends or len(selected) != count
+                or ("ss-stm" in selected) != (args.backends != "legacy")):
+            raise RuntimeError("wrong backend selection")
         invoke(binary, "run", "--plan", plan, "--out", run)
         invoke(binary, "verify", run)
-        check_archive(run, "pool", rows)
+        check_archive(run, "pool", rows * count)
         runs.append(run)
     for name in ["tables", "replay"]:
         report = invoke(NORMAL, "summarize", *runs, "--out", root / name)
-        if "364 valid groups, 0 excluded groups" not in report:
+        if f"{52 * count} valid groups, 0 excluded groups" not in report:
             raise RuntimeError(report)
     for path in (root / "tables").iterdir():
         if path.read_bytes() != (root / "replay" / path.name).read_bytes():
             raise RuntimeError(f"replay mismatch {path}")
     invoke(NORMAL, "summarize", *runs, runs[0], "--out", root / "duplicate", fail=True)
-    recovery(root)
+    recovery(root, count)
 
 
 if __name__ == "__main__":

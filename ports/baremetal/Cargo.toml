@@ -9,11 +9,11 @@ license = "MIT"
 resolver = "3"
 
 [features]
-default = ["global-try"]
-global-try = ["stm-backends/global-try"]
-tl2-bounded = ["stm-backends/tl2-bounded"]
-norec-bounded = ["stm-backends/norec-bounded"]
+default = ["ss-stm"]
+ss-stm = ["effect-stm/ss-stm"]
+global-try = ["effect-stm/global"]
+tl2-bounded = ["effect-stm/tl2"]
+norec-bounded = ["effect-stm/norec"]
 
 [dependencies]
-stm = { path = "../../crates/stm", default-features = false, features = ["macros"] }
-stm-backends = { path = "../../crates/stm-backends", default-features = false }
+effect-stm = { path = "../../crates/effect-stm", default-features = false }

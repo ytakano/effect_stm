@@ -325,6 +325,7 @@ fn failures<B: SegmentedBackend>(check: fn(&[B::Cell])) {
 fn contenders_and_publication_retry() {
     race::<GlobalLock>();
     race::<TwoPlsf>();
+    race::<stm_backends::SsStm>();
     race::<Tl2>();
     race::<Norec>();
     race::<Dctl>();
@@ -353,10 +354,12 @@ fn failures_at_every_management_boundary() {
             .collect();
         assert_eq!(words, READY);
     });
+    exercise::<stm_backends::SsStm>();
     exercise::<Tl2>();
     exercise::<Norec>();
     #[cfg(feature = "version64")]
     {
+        exercise::<stm_backends::SsStmWide>();
         exercise::<Tl2Wide>();
         exercise::<NorecWide>();
     }
@@ -571,10 +574,12 @@ fn instructions<B: SegmentedBackend>() {
 fn cancellation_preserves_cause_and_rejects_stale_rights() {
     for deny_history in [false, true] {
         recovery::<GlobalLock>(deny_history);
+        recovery::<stm_backends::SsStm>(deny_history);
         recovery::<Tl2>(deny_history);
         recovery::<Norec>(deny_history);
         #[cfg(feature = "version64")]
         {
+            recovery::<stm_backends::SsStmWide>(deny_history);
             recovery::<Tl2Wide>(deny_history);
             recovery::<NorecWide>(deny_history);
         }
@@ -588,10 +593,12 @@ fn cancellation_preserves_cause_and_rejects_stale_rights() {
 #[test]
 fn byte_and_epoch_limits_and_owner_binding() {
     limits::<GlobalLock>();
+    limits::<stm_backends::SsStm>();
     limits::<Tl2>();
     limits::<Norec>();
     #[cfg(feature = "version64")]
     {
+        limits::<stm_backends::SsStmWide>();
         limits::<Tl2Wide>();
         limits::<NorecWide>();
     }
@@ -604,10 +611,12 @@ fn byte_and_epoch_limits_and_owner_binding() {
 #[test]
 fn private_program_bounds_are_tight() {
     instructions::<GlobalLock>();
+    instructions::<stm_backends::SsStm>();
     instructions::<Tl2>();
     instructions::<Norec>();
     #[cfg(feature = "version64")]
     {
+        instructions::<stm_backends::SsStmWide>();
         instructions::<Tl2Wide>();
         instructions::<NorecWide>();
     }
@@ -618,6 +627,29 @@ fn private_program_bounds_are_tight() {
 }
 
 #[test]
+fn panic_between_commit_and_switch_blocks_further_access() {
+    use stm_spi::Backend;
+    let db = Db::<Tl2>::try_new([0; 14], 1, budget::<Tl2>()).unwrap();
+    let mut cx = manager::<Tl2>();
+    let prepared = reserve(&db, &mut cx).prepare(&mut cx).unwrap();
+    // Disconnect the probe so the actual publish path unwinds after commit.
+    let (paused, rx) = mpsc::channel();
+    let (_, resume) = mpsc::channel();
+    cx.probe.before_switch = Some((paused, resume));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = prepared.publish(&mut cx);
+    }));
+    assert!(result.is_err());
+    rx.try_recv().unwrap();
+    assert_eq!(
+        db.begin(&mut Tl2::scratch::<2, 0>()).err(),
+        Some(BeginError::Poisoned)
+    );
+    assert_eq!(db.storage_info().err(), Some(Poisoned));
+    assert_eq!(db.into_values().err(), Some(Poisoned));
+}
+
+#[test]
 fn stop_after_poison_or_stranded_ownership() {
     use std::panic::catch_unwind;
     let db = Db::<Tl2>::try_new([0; 14], 1, budget::<Tl2>()).unwrap();
@@ -625,8 +657,11 @@ fn stop_after_poison_or_stranded_ownership() {
     let p = reserve(&db, &mut cx).prepare(&mut cx).unwrap();
     let ptr = p.cells.as_ptr();
     let _ = catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _guard = db.store.table.issued.try_lock().unwrap();
-        panic!("poison before publication")
+        db.store
+            .table
+            .issued
+            .try_with(|_| panic!("poison before publication"))
+            .unwrap()
     }));
     let r = p.publish(&mut cx);
     assert_eq!((r.attempts, r.conflicts), (1, 0));
@@ -689,10 +724,12 @@ fn stopped<B: SegmentedBackend>() {
 #[test]
 fn stopped_owner_recovers_only_the_published_prefix_after_abandoned_publication() {
     stopped::<GlobalLock>();
+    stopped::<stm_backends::SsStm>();
     stopped::<Tl2>();
     stopped::<Norec>();
     #[cfg(feature = "version64")]
     {
+        stopped::<stm_backends::SsStmWide>();
         stopped::<Tl2Wide>();
         stopped::<NorecWide>();
     }

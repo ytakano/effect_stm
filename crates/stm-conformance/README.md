@@ -21,7 +21,7 @@
 独立した配列モデルと照合する。C04 の再試行回数や入力の評価回数は試験用の方式で検査する。
 固定長の DSL 拡張の従来の固有試験と履歴探索には主に3方式を使う。
 [型付き Layout](../../docs/typed_layout.md) の公開境界、複数語の履歴、固定長 Pool と自動拡張の行列は全7方式を対象とする。
-[区画をまたぐ型付きリスト](#区画をまたぐ型付きリスト) は全7方式、排他保守は版のある6方式で検査する。
+[区画をまたぐ型付きリスト](#区画をまたぐ型付きリスト) は全8方式、排他保守は版のある7方式で検査する。
 
 ルートで以下を実行する。通常のテストでも、停止点を使った C05〜C07 と C10、履歴検査器の単体テスト、
 追加の同期ログを使わない C07 を実行する。`model` で有限探索が加わる。
@@ -46,11 +46,12 @@ cargo +stable test --locked -p stm-bench --test cli
 [バックエンド単体](../stm-backends/src/ss_stm/tests.rs)で先読み、ログ容量、ロック失敗、検証、解放、
 版枯渇と保守を検査する。[バックオフ](tests/common/backoff.rs)では経路長、読取接頭辞、書込上限、
 予算、競合後の呼出順を確認する。固定長の比較用の一覧には `SsStm` と `SsStmBase` を加え、
-`version64` で両方の Wide 型も検査する。区画版や固定9負荷の対象方式は従来どおり。
+`version64` で両方の Wide 型も検査する。区画版も両幅を検査する。固定9負荷の対象方式は従来どおり。
 
 [ホストの委譲試験](../stm-delegation/src/tests.rs)は ID の再利用、受付の競合、返信、panic を検査する。
 [生成した要求の引渡し](../stm-delegation/src/runtime/handoff.rs)は競合箇所と担当者を制御し、
 型の異なる取引、最後の試行の結果、発行元の履歴を照合する。
+動的ストアでは全8方式で空き不足、他ストアの拒否、再投入と状態の回収を検査する。
 [固定容量の共有状態](tests/delegation.rs)では直接実行と独立の参照実行に照らして、
 合成、明示中止、条件未成立、キュー操作、選択と再利用を検査する。
 [排他保守の借用検査](tests/visibility/rebase.rs)では、ワーカー登録中や今後も使う `Runtime` の
@@ -118,7 +119,7 @@ cargo +stable test --locked -p stm-conformance --features model,version64 --test
 ```sh
 set -eu
 cargo +stable test --locked -p stm-backends --all-features
-cargo +stable test --locked -p stm-host --features version64 --lib
+cargo +stable test --locked -p stm-alloc --features version64 --lib
 cargo +stable test --locked -p stm-conformance --features version64 \
   --test shared --test shared_model --test shared_storage \
   --test common --test transfer --test sequential --test pool_matrix --test differential \
@@ -1375,7 +1376,7 @@ cargo +stable test --release --locked -p stm-conformance --test segmented_matrix
   1要求ごとに左13、右17、左5の順に更新し、下位2ビットが0のときに回収を試す。
   各列で回収と再追加が各2回以上成功したことを検査する。`trim` で始まる出力には
   合計回収数、再追加数、取消し数を記録する。各試験は `trim::indexed` などで選べる。
-- [ビットの境界試験](tests/segmented_matrix/trim_words.rs) は全7方式で Bitmap と
+- [ビットの境界試験](tests/segmented_matrix/trim_words.rs) は全8方式で Bitmap と
   HierarchicalBitmap の公開数1、31、32、33、34、1,024、1,025を使う。1区画1番号とし、
   回収後の空きが0件と1件の両方が可能なら両方を試す。生き残る番号から親子のビットを
   独立に構成し、余分な帯を含め全セルを照合する。回収の R=1,075、W=8 のため
@@ -1452,7 +1453,7 @@ DCTL・DCOTL では別 ID の書き手が現在時刻で更新した語を読む
 モデルと同じ結果になることを要求する。
 
 [差分試験](tests/differential/segmented.rs) は同じソースを再コンパイルしてハッシュと上限を比較する。
-型付きリストの4操作は、従来の連続配列と、固定14語・各4語の実区画を持つ全7方式に適用する。
+型付きリストの4操作は、従来の連続配列と、固定14語・各4語の実区画を持つ全8方式に適用する。
 空、単一ノード、拡張直後、満杯、古い世代、未公開範囲、不正値、加算オーバーフローを含む。
 各入力で命令予算0〜K+1、開始・各読書き・コミット準備の個別競合と試行上限1・2を検査し、
 参照実行と生成コードの順序付き操作、ログ集合、結果、試行数、競合数、最終値を照合する。
@@ -1508,7 +1509,7 @@ cargo +stable test --release --locked -p stm-conformance --test differential seg
 実際の STM の load・store・CAS・ビット更新、SPI の呼出しと応答、区画表の取得と解放を選択の単位にする。
 通常試行は表の取得直後と STM 開始の間でも停止できる。管理要求は仮置き後、STM 開始前に取得を記録し、
 失敗時の復元または成功時の公開語切替の直後に解放を記録する。所有者内の登録 CAS、借用計数、
-アロケータとローカル計算は展開しない。登録・公開語切替の境界は[別の試験](../stm-host/src/pool/growth/tests/snapshots.rs)で検査する。
+アロケータとローカル計算は展開しない。登録・公開語切替の境界は[別の試験](../stm-alloc/src/pool/growth/tests/snapshots.rs)で検査する。
 [検査器](tests/opacity/segmented/check.rs) は各接頭辞で両方の実時間順候補を調べる。
 成功した読取応答を先行コミットと自己書込みから再現し、内部の仮読取を区別する。
 コミット応答待ちは成功・中止の両方を許し、それ以外の未完了試行は中止で補完する。
@@ -1612,7 +1613,7 @@ DCTL・DCOTL の `inspect` は各6,085列中、K=1 の成功2,721件、競合3,3
 両ノードを解放し、同じ番号を次世代の参照10と9で再取得した後、試験用 SPI で
 古い root と古い内部リンクを別々に戻す。連続保守後もそれぞれ `InvalidRef` となり、
 有効な参照を復元すれば同じ作業領域で再び読めること、ノード世代枯渇も保守では解消しないことを調べる。
-[所有者の試験](../stm-host/src/pool/growth/maintenance/tests.rs) は取消し後に同じ区画 ID を
+[所有者の試験](../stm-alloc/src/pool/growth/maintenance/tests.rs) は取消し後に同じ区画 ID を
 新たな予約世代で再取得し、保守後も旧予約での公開・取消しがともに拒否されることを確かめる。
 公開失敗・退避・保守・再開を繰り返した場合の実体アドレス、確保回数と管理用診断値もそこで検査する。
 
@@ -1703,7 +1704,7 @@ Multiverse の前半敗者は保守後に登録するため、前半を固定し
 
 ```sh
 cargo +stable test --locked -p stm-conformance --test seglist
-cargo +stable test --locked -p stm-host --lib maintenance::
+cargo +stable test --locked -p stm-alloc --lib maintenance::
 cargo +stable test --locked -p stm-conformance --features model --test opacity segmented::rebase::
 for backend in tl2 norec dctl dcotl 2plsf multiverse
 do

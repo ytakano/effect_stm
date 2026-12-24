@@ -1,13 +1,12 @@
 //! Fallible initialization of a single typed segmented pool.
 
+use alloc::vec::Vec;
 pub(crate) mod growth;
 pub use growth::*;
 
 use crate::{Descriptor, InitError, Snapshot, Store};
-use std::sync::{
-    Mutex, TryLockError,
-    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use effect_stm_sync::{TryLockError, TryMutex as Mutex};
 use stm::{
     FreeList, PoolOwner,
     segmented::{Layout, NodeCells, Policy as Kind, SegmentedPolicy, SegmentedPool, header::*},
@@ -28,7 +27,7 @@ pub struct PoolStore<
     high_water: AtomicUsize,
     retiring: AtomicBool,
     pending: Mutex<Option<growth::Pending<B::Cell>>>,
-    node: std::marker::PhantomData<(T, M)>,
+    node: core::marker::PhantomData<(T, M)>,
 }
 
 /// Snapshot taken under management serialization. This does not read the STM header.
@@ -46,9 +45,9 @@ struct Charges {
     reservation: u64,
 }
 
-fn lock_error<T>(err: TryLockError<T>) -> GrowthError {
+fn lock_error(err: TryLockError) -> GrowthError {
     match err {
-        TryLockError::Poisoned(_) => GrowthError::Poisoned,
+        TryLockError::Poisoned => GrowthError::Poisoned,
         TryLockError::WouldBlock => GrowthError::InProgress,
     }
 }
@@ -220,10 +219,10 @@ impl<
         let width = layout.segment_words();
         if N < layout.header_words()
             || width > (usize::MAX - N) / S
-            || std::alloc::Layout::array::<B::Cell>(width).is_err()
-            || std::alloc::Layout::array::<Descriptor<B::Cell>>(S).is_err()
-            || std::alloc::Layout::array::<Vec<u32>>(S).is_err()
-            || std::alloc::Layout::array::<u32>(L as usize).is_err()
+            || core::alloc::Layout::array::<B::Cell>(width).is_err()
+            || core::alloc::Layout::array::<Descriptor<B::Cell>>(S).is_err()
+            || core::alloc::Layout::array::<Vec<u32>>(S).is_err()
+            || core::alloc::Layout::array::<u32>(L as usize).is_err()
         {
             return None;
         }
@@ -391,7 +390,7 @@ impl<
             high_water: AtomicUsize::new(published),
             retiring: AtomicBool::new(false),
             pending: Mutex::new(None),
-            node: std::marker::PhantomData,
+            node: core::marker::PhantomData,
         })
     }
 }

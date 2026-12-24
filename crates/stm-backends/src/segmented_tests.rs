@@ -101,6 +101,18 @@ fn bounds_and_reuse<B: SegmentedRebase>(diagnostic: bool) {
 
 #[test]
 fn segmented_bounds_abort_drop_and_reuse() {
+    #[cfg(feature = "ss-stm")]
+    {
+        bounds_and_reuse::<crate::SsStm>(false);
+        bounds_and_reuse::<crate::SsStmBase>(false);
+        bounds_and_reuse::<crate::SsStmWithCounters>(true);
+        #[cfg(feature = "version64")]
+        {
+            bounds_and_reuse::<crate::SsStmWide>(false);
+            bounds_and_reuse::<crate::SsStmBaseWide>(false);
+            bounds_and_reuse::<crate::SsStmWideWithCounters>(true);
+        }
+    }
     #[cfg(feature = "tl2-bounded")]
     {
         bounds_and_reuse::<crate::Tl2>(false);
@@ -273,10 +285,12 @@ mod pins {
 
         check::<model::Global<Trace>>(2);
         check::<model::Tl2<Trace>>(2);
+        check::<model::SsStm<Trace>>(2);
         check::<model::Norec<Trace>>(2);
         #[cfg(feature = "version64")]
         {
             check::<model::Tl2Wide<Trace>>(2);
+            check::<model::SsStmWide<Trace>>(2);
             check::<model::NorecWide<Trace>>(2);
             check::<model::DctlWide<Trace>>(2);
             check::<model::DcotlWide<Trace>>(2);

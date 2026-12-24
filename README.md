@@ -3,7 +3,57 @@ EffectSTM: Software transactional memory for Rust with restricted transaction ef
 
 [実装計画](plan/rust_stm_implementation_plan.md) · [DSL拡張](plan/dsl_extensions.md) · [取引例](crates/stm-workloads/src/lib.rs) · [検証と再生](crates/stm-conformance/README.md) · [関連研究](docs/related_work.md) · [作業別の論文索引と解説](docs/papers/README.md)
 
-Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse と、固定長ストアの SS-STM を同じ DSL の取引で使えます。
+## Quick Start
+
+[`effect-stm`](crates/effect-stm/README.md) だけを依存に追加します。既定の SS-STM は固定容量ならアロケータ不要です。
+
+
+リポジトリ直下に独立した利用クレートを置く場合の `Cargo.toml` の設定です。
+
+```toml
+[workspace]
+
+[dependencies]
+effect-stm = { path = "../crates/effect-stm" }
+```
+
+```rust
+use effect_stm::prelude::*;
+
+stm_module! {
+    pub mod counter {
+        pub shared { count: u32 = 0 }
+        pub transaction increment() -> u32 {
+            let n = read(count) + 1;
+            write(count, n);
+            n
+        }
+    }
+}
+
+fn main() -> Result<(), Failure> {
+    let db = counter::Stm::<SsStm>::new()?;
+    let mut cx = counter::Context::<SsStm>::new();
+    let policy = Policy::max_attempts(3).unwrap();
+    let report = counter::increment::bind(&db)?.run(&mut cx, policy);
+    assert_eq!(report.result?, 1);
+    Ok(())
+}
+```
+
+| 用途 | 追加の feature |
+|---|---|
+| 固定容量の `no_std` | なし |
+| 区画を追加する SS-STM | `alloc` |
+| 区画を追加する TL2 | `alloc`, `tl2` |
+| 標準の待機と要求委譲 | `std`（`alloc` と `delegation` を含む） |
+
+`alloc` にはアロケータと64ビット atomic が必要です。[動的拡張の使い方](docs/shared.md#ホストでの拡張と回復)を参照してください。
+TL2 だけを組み込む場合は `default-features = false` と `features = ["tl2"]` を指定します。
+
+## バックエンド
+
+Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse と SS-STM を同じ DSL の取引で使えます。
 [バックエンドの選び方と実装例](crates/stm-backends/README.md)と
 [追加4方式の仕様と制約](plan/rust_stm_implementation_plan.md#55-追加4方式)を参照してください。
 
@@ -11,12 +61,12 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse と、固定長ス
 最大32,768回の計算、共有値の読み書き、早期終了、2段の入れ子を使えます。
 [L1〜L5 の検証結果](docs/long_transactions_validation.md)を利用した
 [I19 の一括更新と Mutex との比較](bench/evaluation/README.md)を Linux で短縮実行できます。
-[I20 の区画版 Pool 評価](bench/evaluation/pool.md)では、7方式と空き管理5方式の全35構成で、確保・解放と区画の追加・回収を測定できます。
+[I20 の区画版 Pool 評価](bench/evaluation/pool.md)では、`--backends all` で8方式と空き管理5方式の全40構成について、確保・解放と区画の追加・回収を測定できます。
 
 DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` には `WriterIdExhausted` を追加してください。
 [版枯渇と ID 枯渇への対応](docs/rebase.md)と[両幅の検証結果](bench/exhaustion/README.md)を参照してください。
 
-固定長の [SS-STM](crates/stm-backends/README.md#固定長の-ss-stm) はセルごとに版を持ちます。
+[SS-STM](crates/stm-backends/README.md#固定長の-ss-stm) はセルごとに版を持ちます。
 既定は32ビットで、長時間の集中更新には `SsStmWide` を選べます。
 ホストでは [`stm-delegation`](crates/stm-delegation/README.md) を使うと、
 競合した要求の残りの試行を同じストアの別ワーカーに委譲できます。
@@ -24,7 +74,7 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
 
 ## 共有状態を使う
 
-[利用ガイド](docs/shared.md)の最小構成では `stm/macros` と使う方式だけを選びます。
+[利用ガイド](docs/shared.md)の最小構成では `effect-stm` の既定構成を使います。
 `pub shared` で宣言した値や配列を取引から直接読み書きし、`bind` でストアと要求の入力を指定します。
 `Stm::<B>::new()` は宣言した初期値を使い、`with_initial` は実行時の値を受け取ります。
 ワーカー別の `Context::<B>::new()` はモジュール内の取引に必要なログ容量を自動で選びます。
@@ -48,7 +98,7 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
 ## 検査と計測
 
 版管理語は既定で32ビットです。64ビット atomic 対応環境では、方式の feature と
-`stm-backends/version64` を有効にすると、`Tl2` と `Tl2Wide` のようにストアごとに
+`effect-stm/version64` を有効にすると、`Tl2` と `Tl2Wide` のようにストアごとに
 [版幅を選べます](docs/version_width.md)。区画版に対応する方式では区画版でも選べます。
 両幅とも共有値は32ビット、順序は `SeqCst` です。
 [管理領域の決め方](crates/stm-host/README.md#区画の配置と管理領域の決め方)、
@@ -63,7 +113,7 @@ Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7
 
 [Linux の主評価](plan/controlled_evaluation.md)では、取引長・並列度・競合度・読み書き構成を変え、
 SS-STM を含む8方式と単一・分割 Mutex の成功毎秒、成功率、要求の p99、終了理由を比較する予定です。
-[Pool の評価案](plan/pool_evaluation.md)では、7方式 × 空き管理5方式で通常の確保・解放と区画の追加・回収を分けます。
+[Pool の評価案](plan/pool_evaluation.md)では、最大8方式 × 空き管理5方式で通常の確保・解放と区画の追加・回収を分けます。
 現行版で[主評価](docs/controlled_validation.md)と [Pool](docs/pool_evaluation_validation.md) の短縮試験、専用起動での予備測定を終えました。
 [実験一覧と一晩の実行計画](plan/experiment_schedule.md)では、各実験を予備から再集計まで独立して8時間以内に終えることを目標にしています。
 [I19 直接・SS-STM 委譲・I20](plan/overnight_evaluation.md)は別々に実行できるように計画し、[計時の比較と時計の検査（#38）](bench/evaluation/clock.md)を実装しました。

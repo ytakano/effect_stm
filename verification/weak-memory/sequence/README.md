@@ -161,9 +161,9 @@ seq load と、候補読取後の確認に上の区間の議論を使う。不�
 再追加した区画の実体は以前と別の位置とする。NOrec は取得前、Multiverse は取得後かつ
 最初の保存前に全宛先を解決し、借用を P まで保つ。管理用 View の処理も同じである。
 
-[begin_pinned](../../../crates/stm-host/src/pool.rs#L111) の表世代の読取は既読集合に残る。
+[begin_pinned](../../../crates/stm-alloc/src/pool.rs#L102) の表世代の読取は既読集合に残る。
 NOrec が新たな snapshot を採用するには元の表世代も一致する必要がある。Multiverse は
-その開始時点の表世代に対応する値しか返せない。管理コミット後、[current の切替](../../../crates/stm-host/src/pool/growth/program.rs#L156)
+その開始時点の表世代に対応する値しか返せない。管理コミット後、[current の切替](../../../crates/stm-alloc/src/pool/growth/program.rs#L158)
 前に旧表で開始して新しいヘッダを読んだ場合は本体に進まない。新表を取得した場合は
 その SC 公開と取得を介して先行する P と初期化が開始に HB で先行する。
 

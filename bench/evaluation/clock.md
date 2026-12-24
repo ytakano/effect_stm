@@ -38,8 +38,10 @@ cmp "$root/instant/summary.json" "$root/again.json"
 | `smoke`（既定） | 1人非重複、または `--workers 2`〜`7` の W–W 100%。U=16、w=1、I=0 | STM 8方式（SS-STM を含む）× 試行上限1・8 と Mutex 2方式で18行 |
 | `compare` | 1人非重複 w=1、7人 W–W 100% w=1・16 | 各18行 |
 | `matrix` | [I19 の54条件](../../plan/controlled_evaluation.md#3-条件の選定と実行順) | 各18行 |
-| `pool` | I20 系列 A の均等・空き4件・上限8、7人、7バックエンド | バックエンドごとに空き管理5方式 |
+| `pool` | I20 系列 A の均等・空き4件・上限8、7人、1・7・8バックエンド | バックエンドごとに空き管理5方式 |
 
+- `--suite pool` では `--backends legacy`（既定の7方式）、`ss-stm`（SS-STM 単独）、`all`（全8方式）を選ぶ。
+  [I20 の予定表](pool.md)と同じ方式集合を指定する。`check_clock.py` にも同じオプションを渡せる。
 - `pool` 以外は `--features explicit-layout` だけでもビルドできる。診断版は使わない。
 - `--repetitions` は1〜6。既定は smoke が1、ほかは6。seed 301〜306 に3系列の全6順列を割り当てる。
   各 seed の方式順、入力、測定件数を系列間でそろえる。抽出は各人の q 件から ⌊q/8⌋ 件を重複なく選ぶ。

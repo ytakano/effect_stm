@@ -220,7 +220,8 @@ def pool_source(patch):
             key = path.resolve().relative_to(ROOT)
             result.update(patch[key].encode() if key in patch else path.read_bytes())
 
-    for name in ("src/pool.rs", "src/pool", "../stm-host/src", "../stm-workloads/src/pool_eval.rs",
+    for name in ("src/pool.rs", "src/pool", "../stm-host/src", "../stm-alloc/src",
+                 "../effect-stm-sync/src", "../stm-workloads/src/pool_eval.rs",
                  "../stm-backends/src", "../stm-spi/src", "../stm/src"):
         append(Path(name))
     return result.hexdigest()
@@ -296,7 +297,7 @@ def segment_paths(diagnostic):
     for ty in types:
         if diagnostic:
             ty = f"stm_bench::segment::diagnostic::Probe<{ty}>"
-        paths.add(f"{execute}::<stm_host::pool::PoolStore<{ty}, 14, 2, 1, {node}>>")
+        paths.add(f"{execute}::<stm_alloc::pool::PoolStore<{ty}, 14, 2, 1, {node}>>")
         paths.add(f"{execute}::<{fixed}::Stm<stm_bench::segment::bindings::Capture<{ty}>, "
                   f"11, stm::pool::Pool<2, stm::pool::FreeList, {fixed}::Node>, {fixed}::List>>")
     return paths
@@ -304,7 +305,7 @@ def segment_paths(diagnostic):
 
 def check_g05(out, diagnostic):
     tree = g05.runtime_text(out, "tree.txt")
-    required = {"stm-bench", "stm", "stm-backends", "stm-host", "stm-spi", "stm-workloads"}
+    required = {"stm-bench", "stm", "stm-backends", "stm-spi", "stm-workloads"} | g05.POOL_CRATES
     if required - set(re.findall(r"^(\S+) v\d", tree, re.M)):
         raise ValueError("incomplete runtime dependency tree")
     check_expansion((out / "expanded.rs").read_text())

@@ -12,7 +12,7 @@ use std::{
     sync::Mutex,
 };
 use stm::{ConflictReason, Error, Fault, Policy, PoolOwner, SegmentedError};
-use stm_backends::model::{Dcotl, Dctl, Global, Multiverse, Norec, Step, Tl2, TwoPlsf};
+use stm_backends::model::{Dcotl, Dctl, Global, Multiverse, Norec, SsStm, Step, Tl2, TwoPlsf};
 #[cfg(feature = "version64")]
 use stm_backends::model::{DcotlWide, DctlWide, MultiverseWide, NorecWide, Tl2Wide, TwoPlsfWide};
 use stm_host::{GrowthError, Manager};
@@ -471,6 +471,7 @@ macro_rules! suite {
     };
 }
 suite!(Global, exhaustive_segmented_global, replay_segmented_global);
+suite!(SsStm, exhaustive_segmented_ss_stm, replay_segmented_ss_stm);
 suite!(Tl2, exhaustive_segmented_tl2, replay_segmented_tl2);
 suite!(Norec, exhaustive_segmented_norec, replay_segmented_norec);
 suite!(Dctl, exhaustive_segmented_dctl, replay_segmented_dctl);

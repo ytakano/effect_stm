@@ -22,6 +22,7 @@ mod schedule;
 mod storage;
 mod summary;
 pub(crate) use engine::{check_timed, timed};
+pub(crate) use schedule::BackendSet;
 use schedule::{Plan, Stage, generate};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -147,6 +148,7 @@ fn plan(options: &[String], estimate: bool) -> Result<()> {
     let source = crate::metadata::Manifest::read_config(&fs::canonicalize(
         args.remove("--config").context("missing --config")?,
     )?)?;
+    let backends = BackendSet::parse(args.remove("--backends").unwrap_or("legacy"))?;
     let stage = match args.remove("--stage").unwrap_or("smoke") {
         "smoke" => Stage::Smoke,
         "pilot" => Stage::Pilot,
@@ -172,7 +174,7 @@ fn plan(options: &[String], estimate: bool) -> Result<()> {
         .transpose()?;
     if estimate {
         ensure!(args.is_empty(), "unknown options {args:?}");
-        return schedule::estimate(&source, stage, mode, workers, selection);
+        return schedule::estimate(backends, &source, stage, mode, workers, selection);
     }
     let out = Path::new(args.remove("--out").context("missing --out")?);
     mode.check_build()?;
@@ -191,7 +193,7 @@ fn plan(options: &[String], estimate: bool) -> Result<()> {
     };
     ensure!(args.is_empty(), "unknown options {args:?}");
     let env = Environment::inspect(placement, workers)?;
-    let p = Plan::new(source, stage, mode, env, selection, limit)?;
+    let p = Plan::new(backends, source, stage, mode, env, selection, limit)?;
     storage::publish(out, &p)?;
     println!(
         "{} groups, {} rows, storage incl. recovery {} bytes",
@@ -225,7 +227,7 @@ pub(super) fn command(args: &[String]) -> Result<()> {
             summary::write(dirs, Path::new(out))
         }
         _ => bail!(
-            "usage: stm-bench pool plan|estimate --config FILE [--out DIR] [--stage smoke|pilot|main|detail] [--mode throughput|latency|diagnostic] [--workers 2|7] [--selection FILE] [--control-cpu N --worker-cpus LIST] [--storage-bytes N] | stack | verify-plan DIR | run --plan DIR --out NEW | resume DIR --out NEW | verify DIR | summarize DIR... --out NEW"
+            "usage: stm-bench pool plan|estimate --config FILE [--backends legacy|ss-stm|all] [--out DIR] [--stage smoke|pilot|main|detail] [--mode throughput|latency|diagnostic] [--workers 2|7] [--selection FILE] [--control-cpu N --worker-cpus LIST] [--storage-bytes N] | stack | verify-plan DIR | run --plan DIR --out NEW | resume DIR --out NEW | verify DIR | summarize DIR... --out NEW"
         ),
     }
 }

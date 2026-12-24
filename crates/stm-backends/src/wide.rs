@@ -40,7 +40,9 @@ pub mod exports {
     #[cfg(feature = "norec-bounded")]
     pub use super::norec::{Norec as NorecWide, NorecWithCounters as NorecWideWithCounters};
     #[cfg(feature = "ss-stm")]
-    pub use super::ss_stm::{SsStm as SsStmWide, SsStmBase as SsStmBaseWide};
+    pub use super::ss_stm::{
+        SsStm as SsStmWide, SsStmBase as SsStmBaseWide, SsStmWithCounters as SsStmWideWithCounters,
+    };
     #[cfg(feature = "tl2-bounded")]
     pub use super::tl2::{Tl2 as Tl2Wide, Tl2WithCounters as Tl2WideWithCounters};
     #[cfg(feature = "2plsf-bounded")]
@@ -59,6 +61,13 @@ pub mod model {
     pub type TwoPlsfWide<H> = super::two_plsf::Bounded<H, ()>;
     #[cfg(feature = "multiverse-bounded")]
     pub type MultiverseWide<H> = super::multiverse::Bounded<H, ()>;
+    #[cfg(feature = "ss-stm")]
+    pub use super::ss_stm::{
+        ss_stm_exhausted_cell as ss_stm_wide_exhausted_cell,
+        ss_stm_exhausted_prefix as ss_stm_wide_exhausted_prefix,
+        ss_stm_locked_cell as ss_stm_wide_locked_cell,
+        ss_stm_locked_prefix as ss_stm_wide_locked_prefix,
+    };
     #[cfg(feature = "ss-stm")]
     pub type SsStmWide<H> = super::ss_stm::Bounded<H, super::ss_stm::History>;
     #[cfg(feature = "ss-stm")]

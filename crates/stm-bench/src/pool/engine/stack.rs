@@ -102,6 +102,7 @@ pub(in crate::pool) fn run() -> Result<()> {
                     }};
                 }
                 match backend {
+                    SsStm::ID => call!(SsStm),
                     GlobalLock::ID => call!(GlobalLock),
                     Tl2::ID => call!(Tl2),
                     Norec::ID => call!(Norec),

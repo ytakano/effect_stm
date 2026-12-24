@@ -14,6 +14,11 @@
 
 - `crates/` 以下の `stm`、`stm-spi`、`stm-backends`、`stm-workloads` はターゲット用。
   `#![no_std]` と `#![forbid(unsafe_code)]` を維持し、ヒープ割り当てを使わない。
+- ユーザー向け API は `effect-stm` に集約する。既定の SS-STM は固定容量、ヒープ不要。
+  `alloc` は `stm-alloc` の区画管理、`std` はさらにホスト待機と要求委譲を有効にする。
+  `effect-stm-sync` は割り込みを禁止せずスピンしない。管理処理の変更には
+  unwind 時に poison を記録する `try_with` またはガードの `with` を使う。
+  新設3クレートでも `#![forbid(unsafe_code)]` を維持する。
 - `stm` は具体的なバックエンドに依存させない。方式固有の処理は `stm-backends` に置き、
   `stm-spi` の契約を通じて利用する。各方式は単独で選択できるようにする。
 - DSL の処理はビルドホストで `stm-macros` → `stm-compiler` → `stm-ir` の順に行う。
@@ -99,6 +104,8 @@ sub-agent が利用できない場合は、主担当が実装と両面のレビ�
 cargo +stable fmt --all -- --check
 cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo +stable test --workspace --locked
+cargo +stable test --locked -p stm-alloc --no-default-features
+cargo +stable test --locked -p effect-stm --features std
 ```
 
 ターゲット用コード、コード生成、依存関係を変更したら、次の2ターゲットも確認する。
@@ -109,6 +116,8 @@ for target in x86_64-unknown-none aarch64-unknown-none
 do
   cargo +stable check --locked --target "$target" --no-default-features \
     -p stm-workloads -p stm-backends --features stm-backends/all-backends || exit 1
+  cargo +stable check --locked --target "$target" -p effect-stm || exit 1
+  cargo +stable check --locked --target "$target" -p effect-stm --no-default-features --features alloc,tl2 || exit 1
 done
 ```
 

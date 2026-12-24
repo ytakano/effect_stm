@@ -156,10 +156,12 @@ fn handoff<B: SegmentedBackend>() {
 #[test]
 fn validated_prefix_lives_until_cleanup_and_late_registration_cannot_revive_it() {
     handoff::<GlobalLock>();
+    handoff::<stm_backends::SsStm>();
     handoff::<Tl2>();
     handoff::<Norec>();
     #[cfg(feature = "version64")]
     {
+        handoff::<stm_backends::SsStmWide>();
         handoff::<Tl2Wide>();
         handoff::<NorecWide>();
     }

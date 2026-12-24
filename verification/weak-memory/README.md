@@ -7,6 +7,9 @@
 [条件待ちと更新通知の検査](retry.md)では、全7方式の SC 実行で中止された試行を含む履歴を調べる。
 公開・登録・通知の順序は Z3 と Loom でも検査し、登録後の再確認を省いた対照と比較した。
 
+区画管理の実装と試験は [stm-alloc](../../crates/stm-alloc/README.md) に移動した。
+以下の既存の測定件数には [TryMutex](../../crates/effect-stm-sync/README.md) 移行後の再検証を含めていない。
+
 ## 書き手 ID の拡張後の範囲
 
 以下の WM1・WM2 の件数と判断は DCTL・DCOTL が両幅とも32ビットの ID を使った旧構成の記録である。
@@ -131,7 +134,7 @@ results/wm/python/bin/z3 results/wm/reviewed/smt/tl2-32-fixed-release/next-witne
 このモデルに含まない。管理操作と全方式の競合・取消しの組合せを尽くしていない。
 `cancel-exposed` は表の切替なしを仮定しているため、表の読取り元だけを確認する。
 `host/cancel-bound` はこれと別に、1 区画 4 語、公開 1 区画の表にオフセット 4 の不正なリンクを注入する。
-[View の境界検査](../../crates/stm-host/src/lib.rs#L102)を通って仮置き中の第 2 区画へ到達する制約は
+[View の境界検査](../../crates/stm-alloc/src/lib.rs#L123)を通って仮置き中の第 2 区画へ到達する制約は
 unsat、公開数を容量 2 で置換した故障例は sat になる。実際の取消し処理は D4 の Rust 履歴で検査する。
 通常試行の 2PLSF では参加済みの異なるビットと初回の権利取得成功を仮定し、
 Multiverse は未登録の読者だけを扱い、読者枠の走査と from の書込みは省略した。

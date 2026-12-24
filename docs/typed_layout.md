@@ -7,25 +7,24 @@
 `B` はバックエンドの型である。ストアから借りたハンドルを `bind` に渡し、ワーカーごとの
 `Context` と試行上限を指定して `run` を呼ぶ。ハンドルに使う添字は各領域で0から始まる。
 
-各例は独立に実行できる。`stm` の `features = ["macros", "explicit-layout"]` と
-`stm-backends` の `tl2-bounded` を有効にする。既存の取引を使う例では
+各例は独立に実行できる。`effect-stm` の `features = ["explicit-layout"]` を有効にする。既存の取引を使う例では
 `stm-workloads` の `explicit-layout` も有効にし、`stm_workloads::explicit` から読み込む。
-Pool の例には同クレートの `free-list`、区画版にはさらに `stm-host` が必要になる。
+Pool の例には同クレートの `free-list`、区画版には `effect-stm` の `alloc` が必要になる。
 
 ## 送金
 
 `u32` だけの配列には `Layout::fixed` が使える。1個だけなら `fixed::<u32, 1>([10])` と書く。
 
 ```rust
-use stm::Policy;
-use stm_backends::Tl2;
+use effect_stm::Policy;
+use effect_stm::backends::SsStm;
 use stm_workloads::explicit::bank;
 
-fn main() -> Result<(), stm::Error> {
-    let db = bank::Stm::<Tl2>::with_layout(bank::Layout::fixed::<u32, 2>([1000, 500]))?;
+fn main() -> Result<(), effect_stm::Error> {
+    let db = bank::Stm::<SsStm>::with_layout(bank::Layout::fixed::<u32, 2>([1000, 500]))?;
     let from = db.values().at(0)?;
     let to = db.values().at(1)?;
-    let mut cx = bank::Context::<Tl2, 2, 2>::new();
+    let mut cx = bank::Context::<SsStm, 2, 2>::new();
     let policy = Policy::max_attempts(3)?;
     let report = bank::transfer::bind(&db, from, to, 100)?.run(&mut cx, policy);
     assert_eq!(report.result?, 900);
@@ -44,13 +43,13 @@ DSL 内で動的な添字が範囲を超えるとその試行が中止される�
 通常のハンドルを取る取引では、同じ試行の中で最大32,768回の反復ができる。
 次の `add` は4セルを順に更新し、更新後の値を合計する。`add_until` は指定した添字への
 書込直後にループを抜ける。どちらも1要求の更新をまとめてコミットする。
-`stm` の `macros` と `explicit-layout`、`stm-backends` の `tl2-bounded` を使う。
+`effect-stm` の `explicit-layout` を使う。
 
 ```rust
-use stm::{Error, Policy};
-use stm_backends::Tl2;
+use effect_stm::{Error, Policy};
+use effect_stm::backends::SsStm;
 
-stm::stm_module! {
+effect_stm::stm_module! {
     pub mod counters {
         fn increment(v: u32) -> u32 { v + 1 }
 
@@ -78,8 +77,8 @@ stm::stm_module! {
 
 fn main() -> Result<(), Error> {
     use counters::{Context, Layout, Stm, add, add_until};
-    let db = Stm::<Tl2>::with_layout(Layout::fixed([0u32; 4]))?;
-    let mut cx = Context::<Tl2, 4, 4>::new();
+    let db = Stm::<SsStm>::with_layout(Layout::fixed([0u32; 4]))?;
+    let mut cx = Context::<SsStm, 4, 4>::new();
     let bind = || add::bind(&db, db.values().slice(0)?, 64);
     let policy = Policy::max_attempts(2)?;
     assert_eq!((add::K, add::READ_BOUND, add::WRITE_BOUND), (579, 4, 4));
@@ -132,8 +131,8 @@ fn main() -> Result<(), Error> {
 添字は要素単位で、片方の語を `Var<u32>` として取り出せない。
 
 ```rust
-use stm::{Policy, stm_module};
-use stm_backends::Tl2;
+use effect_stm::{Policy, stm_module};
+use effect_stm::backends::SsStm;
 
 stm_module! {
     pub mod sensor {
@@ -147,14 +146,14 @@ stm_module! {
     }
 }
 
-fn main() -> Result<(), stm::Error> {
+fn main() -> Result<(), effect_stm::Error> {
     let bits = 0xfff0_0123_4567_89ab;
     let samples = sensor::ArenaInit {
         root: None,
         nodes: [f64::from_bits(bits), 0.0],
     };
-    let db = sensor::Stm::<Tl2>::with_layout(sensor::Pair { samples })?;
-    let mut cx = sensor::Context::<Tl2, 2, 2>::new();
+    let db = sensor::Stm::<SsStm>::with_layout(sensor::Pair { samples })?;
+    let mut cx = sensor::Context::<SsStm, 2, 2>::new();
     let call = sensor::copy::bind(&db, db.samples())?;
     assert_eq!(call.run(&mut cx, Policy::max_attempts(2)?).result?.to_bits(), bits);
     assert_eq!(db.into_values().samples.nodes[1].to_bits(), bits);
@@ -196,8 +195,8 @@ TreeMap と TreeSet のキーには全順序が必要である。
 次の例では凍結口座への入金が中止され、先に成功した入金だけが残る。
 
 ```rust
-use stm::{Error, Policy, stm_module};
-use stm_backends::Tl2;
+use effect_stm::{Error, Policy, stm_module};
+use effect_stm::backends::SsStm;
 
 stm_module! {
     pub mod accounts {
@@ -216,13 +215,13 @@ stm_module! {
 
 fn main() -> Result<(), Error> {
     use accounts::{Account, Accounts};
-    let db = accounts::Stm::<Tl2>::with_layout(Accounts {
+    let db = accounts::Stm::<SsStm>::with_layout(Accounts {
         accounts: [
             Account { balance: 1000, frozen: false },
             Account { balance: 500, frozen: true },
         ],
     })?;
-    let mut cx = accounts::Context::<Tl2, 3, 3>::new();
+    let mut cx = accounts::Context::<SsStm, 3, 3>::new();
     let policy = Policy::max_attempts(3)?;
     for (i, expected) in [(0, Ok(1100)), (1, Err(Error::Aborted(1)))] {
         let call = accounts::deposit::bind(&db, db.accounts().at(i)?, 100)?;
@@ -243,16 +242,16 @@ fn main() -> Result<(), Error> {
 `Some(i)` は同じ領域の論理ノード i、`None` は空参照を表す。到達不能なノードのリンクも構築時に検査する。
 
 ```rust
-use stm::Policy;
-use stm_backends::Tl2;
+use effect_stm::Policy;
+use effect_stm::backends::SsStm;
 use stm_workloads::explicit::nodes::{self, ArenaInit, List, ListNodeInit};
 
-fn main() -> Result<(), stm::Error> {
+fn main() -> Result<(), effect_stm::Error> {
     let mut items = [ListNodeInit { value: 0, next: None }; 32];
     items[7] = ListNodeInit { value: 42, next: Some(0) };
     let list = List { nodes: ArenaInit { root: Some(7), nodes: items } };
-    let db = nodes::Stm::<Tl2>::with_layout(list)?;
-    let mut cx = nodes::Context::<Tl2, 4, 2>::new();
+    let db = nodes::Stm::<SsStm>::with_layout(list)?;
+    let mut cx = nodes::Context::<SsStm, 4, 2>::new();
     let pop = nodes::pop_front::bind(&db, db.nodes())?;
     assert_eq!(pop.run(&mut cx, Policy::max_attempts(3)?).result?, 42);
     let list = db.into_values();
@@ -269,13 +268,13 @@ fn main() -> Result<(), stm::Error> {
 満杯時の `WouldBlock` でノードは増えず、解放後は再び確保できる。
 
 ```rust
-use stm::{Error, Policy};
-use stm_backends::Tl2;
+use effect_stm::{Error, Policy};
+use effect_stm::backends::SsStm;
 use stm_workloads::explicit::pools;
 
 fn main() -> Result<(), Error> {
-    let db = pools::Stm::<Tl2>::with_layout(pools::Single::empty())?;
-    let mut cx = pools::Context::<Tl2, 16, 16>::new();
+    let db = pools::Stm::<SsStm>::with_layout(pools::Single::empty())?;
+    let mut cx = pools::Context::<SsStm, 16, 16>::new();
     let policy = Policy::max_attempts(3)?;
     let put = |x| pools::put::bind(&db, db.nodes(), x);
     assert_eq!(put(42)?.run(&mut cx, policy).result, Ok(1));
@@ -295,18 +294,18 @@ fn main() -> Result<(), Error> {
 取引外で再確認、予約、準備、公開を行う。別のワーカーが空きを戻していれば追加を省く。
 
 ```rust
-use stm::{Policy, SegmentedError};
-use stm_backends::Tl2;
-use stm_host::{GrowthPolicy, GrowthStatus, Manager, requirements, run_with_growth, segmented};
+use effect_stm::{Policy, SegmentedError};
+use effect_stm::backends::SsStm;
+use effect_stm::alloc::{GrowthPolicy, GrowthStatus, Manager, requirements, run_with_growth, segmented};
 use stm_workloads::explicit::seglist::{self, List, Record};
 
 fn main() {
     let layout = List::new().initial_segments(0);
-    let budget = requirements::<Tl2, _>(&layout).budget_for(2).unwrap();
-    let db = seglist::Stm::<Tl2>::with_layout(segmented(layout.byte_budget(budget))).unwrap();
-    let mut cx = seglist::Context::<Tl2, 16, 16>::new();
+    let budget = requirements::<SsStm, _>(&layout).budget_for(2).unwrap();
+    let db = seglist::Stm::<SsStm>::with_layout(segmented(layout.byte_budget(budget))).unwrap();
+    let mut cx = seglist::Context::<SsStm, 16, 16>::new();
     let policy = Policy::max_attempts(3).unwrap();
-    let mut manager = Manager::<Tl2>::new(policy).unwrap();
+    let mut manager = Manager::<SsStm>::new(policy).unwrap();
     let push = || {
         let item = Record { left: 42, right: 42 };
         seglist::push::bind(&db, db.nodes(), item).unwrap()
@@ -339,7 +338,7 @@ fn main() {
 | `tvar(slot)`、`array(base)` | `db.values().at(i)?`、`db.items().array()`、`db.items().slice::<K>(i)?` |
 | `db.arena(base)`、`with_typed_arena` | `pub layout` に `Arena<L, T>` を宣言し、ルートと型付きノードを渡す |
 | `with_pool`、`with_typed_pool` | `pub layout` に `Pool<L, T, M>` を宣言し、`db.nodes()` または `db.pool_for_worker(worker)` を使う |
-| 生の区画所有者からの束縛 | `Stm::<B>::with_layout(stm_host::segmented(layout))` で構築し、管理は `db.management()` に限定 |
+| 生の区画所有者からの束縛 | `Stm::<B>::with_layout(effect_stm::alloc::segmented(layout))` で構築し、管理は `db.management()` に限定 |
 | 型を省いた DSL 引数 | `Var<T>`、`Array<L, T>`、`Arena<L, T>`、`Pool<L, T>`、`SegmentedPool<S, L, T>` |
 
 領域名が `items` ならアクセサは `items()` となる。管理方式は取引引数に含めない。

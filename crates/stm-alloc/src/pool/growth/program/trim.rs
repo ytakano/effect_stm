@@ -76,7 +76,7 @@ impl<
         if instructions > u32::MAX as u64
             || reads > usize::MAX as u64
             || writes > usize::MAX as u64
-            || std::alloc::Layout::array::<u32>(x as usize).is_err()
+            || core::alloc::Layout::array::<u32>(x as usize).is_err()
         {
             return None;
         }
@@ -133,91 +133,99 @@ impl<
         state: &mut AttemptState,
     ) -> Result<TrimOutcome, Failure> {
         let table = &self.store.table;
-        let mut issued = table.issued.try_lock().map_err(crate::begin_error)?;
-        let mut run = self.execution(
-            &mut issued,
-            state,
-            #[cfg(test)]
-            &mut cx.manager.probe,
-        )?;
-        if run.published > cx.max_published {
-            return Err(Failure::Rejected(Capacity));
-        }
-        for slot in &table.segments[..run.published] {
-            run.require(
-                slot.cells
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|cells| cells.len() == table.width),
-                Mismatch,
-            )?;
-        }
-        let n = run.published * L as usize;
-        let nodes = &mut cx.nodes[..n];
-        #[cfg(test)]
-        run.probe.begin()?;
-        let mut tx = B::begin_with_segments(
-            &self.store.fixed,
-            &mut cx.manager.scratch,
-            table.view(run.published),
-        )?;
-        // Lock history only after verifying there is no reservation. A
-        // preparer may be reading it without borrowing the segment table.
-        let mut locked = None;
-        let result = (|| {
-            let header = run.trim_header::<S>(&mut tx, n)?;
-            let history = self
-                .history
-                .try_lock()
-                .map_err(lock_error)
-                .map_err(Failure::Rejected)?;
-            run.require(
-                history.len() == run.high && history.capacity() >= S,
-                Mismatch,
-            )?;
-            locked = Some(history);
-            if n == 0 {
-                return Ok(TrimOutcome::Empty);
-            }
-            let history = locked.as_ref().expect("just locked");
-            let previous = history[run.published - 1].as_slice();
-            run.require(previous.len() == L as usize, Mismatch)?;
-            run.remove::<S, L>(&mut tx, nodes, previous, &header, spare)
-        })();
-        // Resolve both slices and the descriptor before any shared write.
-        let plan = result.map(|outcome| {
-            let copy = if let TrimOutcome::Removed { id, .. } = outcome {
-                let dest = locked.as_mut().expect("checked history")[id].as_mut_slice();
-                Some((
-                    dest,
-                    &nodes[n - L as usize..],
-                    &table.segments[id],
-                    Snapshot::new(*run.issued, id),
-                ))
-            } else {
-                None
-            };
-            (outcome, copy)
-        });
-        let (outcome, copy) = run.finish(tx, plan)?;
-        if let Some((dest, source, slot, next)) = copy {
-            for (generation, word) in dest.iter_mut().zip(source) {
-                *generation = word >> 1;
-            }
-            self.retiring.store(true, SeqCst);
-            #[cfg(test)]
-            run.probe.switch();
-            table.current.store(next.0, SeqCst);
-            #[cfg(feature = "pool-diagnostic")]
-            crate::pool_diagnostic::switch();
-            drop(locked);
-            let Some(retired) = Self::detach(slot) else {
-                return Ok(TrimOutcome::Retired {
-                    id: next.published(),
-                    bytes: run.cost.segment,
+        let mut detached = None;
+        let outcome = table
+            .issued
+            .try_with(|issued| {
+                let mut run = self.execution(
+                    issued,
+                    state,
+                    #[cfg(test)]
+                    &mut cx.manager.probe,
+                )?;
+                if run.published > cx.max_published {
+                    return Err(Failure::Rejected(Capacity));
+                }
+                for slot in &table.segments[..run.published] {
+                    run.require(
+                        slot.cells
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|cells| cells.len() == table.width),
+                        Mismatch,
+                    )?;
+                }
+                let n = run.published * L as usize;
+                let nodes = &mut cx.nodes[..n];
+                #[cfg(test)]
+                run.probe.begin()?;
+                let mut tx = B::begin_with_segments(
+                    &self.store.fixed,
+                    &mut cx.manager.scratch,
+                    table.view(run.published),
+                )?;
+                // Lock history only after verifying there is no reservation. A
+                // preparer may be reading it without borrowing the segment table.
+                let mut locked = None;
+                let result = (|| {
+                    let header = run.trim_header::<S>(&mut tx, n)?;
+                    let history = self
+                        .history
+                        .try_lock()
+                        .map_err(lock_error)
+                        .map_err(Failure::Rejected)?;
+                    run.require(
+                        history.len() == run.high && history.capacity() >= S,
+                        Mismatch,
+                    )?;
+                    locked = Some(history);
+                    if n == 0 {
+                        return Ok(TrimOutcome::Empty);
+                    }
+                    let history = locked.as_ref().expect("just locked");
+                    let previous = history[run.published - 1].as_slice();
+                    run.require(previous.len() == L as usize, Mismatch)?;
+                    run.remove::<S, L>(&mut tx, nodes, previous, &header, spare)
+                })();
+                // Resolve both slices and the descriptor before any shared write.
+                let plan = result.map(|outcome| {
+                    let copy = if let TrimOutcome::Removed { id, .. } = outcome {
+                        let dest = locked.as_mut().expect("checked history")[id].as_mut_slice();
+                        Some((
+                            dest,
+                            &nodes[n - L as usize..],
+                            &table.segments[id],
+                            Snapshot::new(*run.issued, id),
+                        ))
+                    } else {
+                        None
+                    };
+                    (outcome, copy)
                 });
-            };
-            drop(issued);
+                let (outcome, copy) = run.finish(tx, plan)?;
+                if let Some((dest, source, slot, next)) = copy {
+                    for (generation, word) in dest.iter_mut().zip(source) {
+                        *generation = word >> 1;
+                    }
+                    self.retiring.store(true, SeqCst);
+                    #[cfg(test)]
+                    run.probe.switch();
+                    table.current.store(next.0, SeqCst);
+                    #[cfg(feature = "pool-diagnostic")]
+                    crate::pool_diagnostic::switch();
+                    drop(locked);
+                    let Some(retired) = Self::detach(slot) else {
+                        return Ok(TrimOutcome::Retired {
+                            id: next.published(),
+                            bytes: run.cost.segment,
+                        });
+                    };
+                    detached = Some(retired);
+                }
+                Ok(outcome)
+            })
+            .map_err(crate::begin_error)??;
+        if let Some(retired) = detached {
             #[cfg(test)]
             if let Some(pause) = cx.before_drop.take() {
                 pause();
@@ -242,14 +250,21 @@ impl<
     /// or already being destroyed by another manager.
     pub fn try_reclaim(&self) -> Result<Option<TrimOutcome>, GrowthError> {
         let table = &self.store.table;
-        let manager = table.issued.try_lock().map_err(lock_error)?;
-        if !self.retiring.load(SeqCst) {
+        let retired = table
+            .issued
+            .try_with(|_| {
+                if !self.retiring.load(SeqCst) {
+                    return Ok(None);
+                }
+                let id = table.current().published();
+                let slot = table.segments.get(id).ok_or(Mismatch)?;
+                let cells = Self::detach(slot).ok_or(InProgress)?;
+                Ok(Some((id, cells)))
+            })
+            .map_err(lock_error)??;
+        let Some((id, cells)) = retired else {
             return Ok(None);
-        }
-        let id = table.current().published();
-        let slot = table.segments.get(id).ok_or(Mismatch)?;
-        let cells = Self::detach(slot).ok_or(InProgress)?;
-        drop(manager);
+        };
         self.release_retired(cells);
         Ok(Some(TrimOutcome::Removed {
             id,

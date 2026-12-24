@@ -50,6 +50,7 @@ fn series_match_the_plan() {
 #[test]
 fn reject_inconsistent_clock_options() {
     for options in [
+        "--backends all",
         "--clock auto",
         "--clock instant --interval-ms 5",
         "--interval-ms 0",
@@ -64,5 +65,23 @@ fn reject_inconsistent_clock_options() {
             .map(String::from)
             .collect::<Vec<_>>();
         assert!(Settings::parse(&args).is_err(), "{options}");
+    }
+}
+
+#[cfg(feature = "pool-evaluation")]
+#[test]
+fn pool_clock_profiles_cover_only_the_requested_backends() {
+    for (name, size) in [("legacy", 7), ("ss-stm", 1), ("all", 8)] {
+        let args = ["--out", "x", "--suite", "pool", "--backends", name].map(String::from);
+        let (settings, _, _) = Settings::parse(&args).unwrap();
+        let cases = settings.cases().unwrap();
+        assert_eq!(cases.len(), size * 6);
+        assert_eq!(
+            cases
+                .iter()
+                .filter(|c| c.backend.as_deref() == Some("ss-stm"))
+                .count(),
+            if name == "legacy" { 0 } else { 6 },
+        );
     }
 }

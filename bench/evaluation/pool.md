@@ -4,11 +4,21 @@
 [個別計時の比較と時計検査](clock.md)は別の CLI で実行し、予定表を共用しない。
 
 [仕様](../../plan/pool_evaluation.md)と[検証記録](../../docs/pool_evaluation_validation.md)を参照。
-Linux 上で `stm-bench pool` を使う。[設定](pool.toml)の方式・件数・閾値はプロトコル v1 で固定する。
-7バックエンドのそれぞれで FreeList、Indexed、Bitmap、WorkerFreeList〈7〉、HierarchicalBitmap を比較する。
+Linux 上で `stm-bench pool` を使う。[設定](pool.toml)を基準に方式集合を選択する。各バックエンドで FreeList、Indexed、Bitmap、WorkerFreeList〈7〉、HierarchicalBitmap を比較する。
 通常の確保・解放を系列 A、管理者による区画の追加・回収を系列 B とする。
 
-測定記録は `pool-v3`。版幅と書き手 ID 幅は32に固定する。
+`pool plan`、`pool estimate`、`check_pool.py` は `--backends` で同じ方式集合を選択する。
+省略時は `legacy`。`pool.toml` は従来7方式の基準設定のまま使う。選択に応じて方式数と行数だけを変更する。
+SS-STM は直接実行で区画を利用し、固定長用のバックオフと委譲は使わない。
+
+| 選択 | 構成 | 短縮の行数（処理率・遅延・診断） | 代表測定の行数（A・B） |
+|---|---:|---:|---:|
+| `legacy` | 従来7方式 × 5 | 420・700・700 | 12,600・5,600 |
+| `ss-stm` | SS-STM × 5 | 60・100・100 | 1,800・800 |
+| `all` | 全8方式 × 5 | 480・800・800 | 14,400・6,400 |
+
+測定記録は `pool-v4`。予定表と追加測定の選定条件に方式集合を保存し、異なる集合の混在を拒否する。
+版幅と書き手 ID 幅は32に固定する。
 予定表の組、保存行、集計キー、詳細条件の `writer_id_bits` は DCTL・DCOTL で32、ほかの方式で `null`。
 幅の異なる計画は再開・集計できない。旧形式の再生には測定時のバイナリを使う。
 発行数の上限は5方式分を合算する。系列 A は予熱と本番のそれぞれで、初期化・状態の読取りと各ワーカー分を数える。
@@ -25,20 +35,20 @@ set -eu
 cargo +stable build --locked --release -p stm-bench --features pool-evaluation --target-dir target/pool
 cargo +stable build --locked --release -p stm-bench --features pool-evaluation,diagnostic --target-dir target/pool-diagnostic
 root=$(mktemp -d target/i20.XXXXXXXX)
-python3 -B bench/evaluation/check_pool.py "$root/check"
+python3 -B bench/evaluation/check_pool.py "$root/check" --backends all
 ```
 
 [検査スクリプト](check_pool.py)には zstd と GNU time が必要。スクリプトは3モードの実行、保存、再検査、2回の集計結果の照合と破損時の復旧を行う。
 7物理コア以上では `python3 -B bench/evaluation/check_pool.py "$root/check7" --workers 7` も使える。
 短縮時は seed 101 のみ。系列 A は単独・均等・偏りのいずれも合計16要求、7人設定では56要求。
-系列 B は管理者単独と1人または6人の読者並走で各2試料。処理率420行、遅延700行、診断700行。
+系列 B は管理者単独と1人または6人の読者並走で各2試料。方式集合ごとの行数は上表を参照。
 この件数は手順確認用であり、方式の優劣は判定しない。
 
 処理率だけの例を示す。遅延では `--mode latency`、診断では `--mode diagnostic` と診断バイナリを使う。
 
 ```sh
 bin=target/pool/release/stm-bench
-"$bin" pool plan --config bench/evaluation/pool.toml --mode throughput --out "$root/plan"
+"$bin" pool plan --config bench/evaluation/pool.toml --backends ss-stm --mode throughput --out "$root/plan"
 "$bin" pool verify-plan "$root/plan"
 "$bin" pool run --plan "$root/plan" --out "$root/run"
 "$bin" pool verify "$root/run"
@@ -90,7 +100,7 @@ target/pool/release/stm-bench pool estimate --config bench/evaluation/pool.toml 
 
 1. 通常版と診断版にそれぞれ[証跡の収集・確認・承認](../README.md#証跡の収集と判定)を行う。
    `bench/g05.py collect` と `approve` に `--pool` を指定し、診断版には `--diagnostic` も付ける。
-   展開した16取引の予算分岐、全35構成のシンボルと実行経路、計時位置、診断の有無を確認する。
+   展開した16取引の予算分岐、全40構成のシンボルと実行経路、計時位置、診断の有無を確認する。
 
    ```sh
    audit=$(mktemp -d target/i20-audit.XXXXXXXX)
@@ -110,7 +120,7 @@ target/pool/release/stm-bench pool estimate --config bench/evaluation/pool.toml 
    BYTES は当該予定表への割当額。通常実行と再開1回分の圧縮後の上限を見積もり、
    展開時の上限を別に検査する。再々開や G05、再集計も含めた全体の空き容量は別途確保する。
 3. 予備 seed 101・102 で時間・容量・重なりを確認する。代表測定は `--stage main` で seed 1〜10 を測る。
-   処理率4,200行、遅延と診断が各7,000行。全体の集計には3モードの出力を一緒に渡す。
+   各モードの行数は短縮時の10倍。全体の集計には3モードの出力を一緒に渡す。
 4. 代表表で10組が有効な条件から、対 FreeList の処理率比（A）または応答 p95 比（B）が
    1から10%以上離れるか、成功率差が5ポイント以上の条件を `selection.json` にまとめる。
    いずれも seed 間の中央値で判定する。追加測定は `--stage detail --selection FILE` で同じ選定ファイルを渡し、
@@ -119,7 +129,7 @@ target/pool/release/stm-bench pool estimate --config bench/evaluation/pool.toml 
 ## スタックの独立測定
 
 x86_64 Linux の通常版で、[GDB スクリプト](pool_stack.gdb)を新しい出力先から実行する。
-各構成で単独の確保・解放、追加、回収の初期化と実行を分け、戻り番地の下512 KiB の書換え範囲を記録する。
+全40構成で単独の確保・解放、追加、回収の初期化と実行を分け、戻り番地の下512 KiB の書換え範囲を記録する。
 この観測は呼出し側のフレームや他スレッドを含まず、最悪値の証明には使えない。
 
 ```sh

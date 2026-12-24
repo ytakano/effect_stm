@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/stm-alloc",
+    "crates/effect-stm",
+    "crates/effect-stm-sync",
     "crates/stm-spi",
     "crates/stm-ir",
     "crates/stm-compiler",
@@ -25,6 +28,9 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+effect-stm-sync = { path = "crates/effect-stm-sync" }
+stm-alloc = { path = "crates/stm-alloc" }
+effect-stm = { path = "crates/effect-stm" }
 stm-spi = { path = "crates/stm-spi" }
 stm-ir = { path = "crates/stm-ir" }
 stm-compiler = { path = "crates/stm-compiler" }

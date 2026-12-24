@@ -3,7 +3,7 @@ use core::{
     sync::atomic::{AtomicU32, Ordering::SeqCst},
     task::Waker,
 };
-use stm::spi::{WaitPort, WaitStorage, WaitStorageRef, WakerPort};
+use effect_stm::spi::{WaitPort, WaitStorage, WaitStorageRef, WakerPort};
 
 /// One initially empty, synchronized task destination. The OS supplies
 /// preemption-safe exclusion across CPUs. The lock must be released on return.

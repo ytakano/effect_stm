@@ -11,8 +11,8 @@
 試行上限を1にしても、緊急用が空なら通常用の仕事を取り出せる。
 
 ```rust
-use stm::{Fault, Policy, containers::Failure, stm_module};
-use stm_backends::Tl2;
+use effect_stm::{Fault, Policy, containers::Failure, stm_module};
+use effect_stm::backends::SsStm;
 
 stm_module! {
     pub mod jobs {
@@ -43,8 +43,8 @@ stm_module! {
 }
 
 fn main() {
-    let db = jobs::Stm::<Tl2>::new().unwrap();
-    let mut cx = jobs::Context::<Tl2>::new();
+    let db = jobs::Stm::<SsStm>::new().unwrap();
+    let mut cx = jobs::Context::<SsStm>::new();
     let policy = Policy::max_attempts(1).unwrap();
     let put = jobs::put_pair::bind(&db, 42, 17).unwrap();
     assert_eq!(put.run(&mut cx, policy).result, Ok(2));

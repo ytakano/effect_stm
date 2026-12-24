@@ -9,17 +9,17 @@
 
 ## 同じ実体を使い続けられる理由
 
-1. [表と Guard](../../crates/stm-host/src/lib.rs#L102) の記述子配列と幅は共有前に固定する。
+1. [表と Guard](../../crates/stm-alloc/src/lib.rs#L123) の記述子配列と幅は共有前に固定する。
    通常試行の A では current を読み、K=0 なら empty_users、それ以外は末尾の users を
    CAS で増やしてから current を再読する。これらはすべて SC。飽和、CAS 失敗では
    実体を使わず、再確認不一致でも登録分を解除して終了する。表世代 g は
-   [検査付き加算](../../crates/stm-host/src/pool/growth/program.rs#L177)により再使用しない。
+   [検査付き加算](../../crates/stm-alloc/src/pool/growth/program.rs#L177)により再使用しない。
    よって再確認に成功するには、最初の読取と再確認の間に表切替がないことが必要である。
    先に (g,K) を読み、回収と再追加後に同じ K の末尾に登録しても再確認は通らない。
 2. 正しく登録できた旧表の利用者は、末尾を外す切替 Q− より前に登録を終えている。
-   [detach](../../crates/stm-host/src/pool/growth/program/trim.rs#L232) の users 検査は切替後。
+   [detach](../../crates/stm-alloc/src/pool/growth/program/trim.rs#L241) の users 検査は切替後。
    より長い表の利用者については末尾を一つずつ回収することが重要になる。
-   [retiring 中の管理拒否](../../crates/stm-host/src/pool/growth/program.rs#L39)により、
+   [retiring 中の管理拒否](../../crates/stm-alloc/src/pool/growth/program.rs#L39)により、
    K+1 以上の表から K へ縮めたときの退役が完了するまで K から K−1 へ縮められない。
    従って末尾を外すたびに、帰納的にその末尾に届く有効な旧表は同じ末尾の users に含まれる。
    より短い表の利用者はその実体に届かない。切替後の遅い登録は一時的に回収を遅らせ得る。
@@ -37,33 +37,33 @@
 
 ## 管理用の表と通常試行の合成
 
-[管理操作](../../crates/stm-host/src/pool/growth/program.rs#L78)は一試行ごとに issued の
-Mutex を保持する。管理用 View の寿命はこの保持期間に含まれる。通常試行はこの Mutex を
+[管理操作](../../crates/stm-alloc/src/pool/growth/program.rs#L71)は一試行ごとに issued の
+TryMutex を保持する。管理用 View の寿命はこの保持期間に含まれる。通常試行はこの TryMutex を
 取得しないので、管理者間の同期だけで通常試行への公開を説明しない。
 
-- **予約と準備**　[R と I](../../crates/stm-host/src/pool/growth.rs#L350)では不足と所有者を確認し、
+- **予約と準備**　[R と I](../../crates/stm-alloc/src/pool/growth.rs#L370)では不足と所有者を確認し、
   予約なし、予算、上限と epoch を検査して予約額と権利を確定する。予約中は別の予約の確定と
   末尾の縮小ができない。通常の空き数が変わる競合は方式の検証規則に従う。実体と履歴の準備は
   私有のバッファで行い、再追加時は保存したノード世代を使う。初期化失敗では部分バッファを
   破棄して取消しに進む。予約自体では K も通常試行の到達範囲も変化しない。
 - **仮置きと失敗**　公開者は所有者・位置・長さを照合し、未使用の末尾を排他借用して
   初期化済み実体を移す。K+1 の View を使えるのはこの管理者だけ。通常試行の View は最大 K。
-  [公開と取消し](../../crates/stm-host/src/pool/growth/program.rs#L396)は位置、予約、epoch と
+  [公開と取消し](../../crates/stm-alloc/src/pool/growth/program.rs#L396)は位置、予約、epoch と
   予約額を再確認する。公開では旧世代も照合する。開始・本体・借用・検証・commit の失敗では
   方式の解除を終えてから同じ実体を Prepared に戻す。成功した表切替もヘッダ変更もない。
   再試行時は再度仮置きし、取消しなら実体を破棄して予約を STM で解除する。取消し失敗では
-  [再開権](../../crates/stm-host/src/pool/growth.rs#L544)を残し、他者に二重に権利を渡さない。
+  [再開権](../../crates/stm-alloc/src/pool/growth.rs#L544)を残し、他者に二重に権利を渡さない。
 - **論理的な公開と切替**　H はヘッダの世代・個数・空き数・使用額・予約解除とリンク変更を
   同じ方式の一取引に含める。成功時に必要な履歴容量等は commit 前に確認済み。
   初期化、移動、H、履歴の更新は current の SC store Q より前。新しい表を読む A によって
   これらが方式の開始とセル利用に HB で先行する。セルの初期化時点の版が時計より小さくても、
   新表を取得した利用者が初期化前の値を読むことはできない。
-- **世代境界**　[begin_pinned](../../crates/stm-host/src/pool.rs#L111) は必ず最初に
+- **世代境界**　[begin_pinned](../../crates/stm-alloc/src/pool.rs#L102) は必ず最初に
   TABLE_GENERATION を STM の読取集合に含める。H と Q の間に旧表で登録し、新ヘッダを読めば
   本体前に中止する。旧世代を受理した試行の全読取は、下表の理由でその世代が有効な
   一つの逐次状態に収まる。新リンクだけを使って旧表から次の世代に進むことはできない。
   更新成功にも同じ条件が要る。新表を使う試行は Q より後に開始するので H に先行できない。
-- **縮小**　[trim_once](../../crates/stm-host/src/pool/growth/program/trim.rs#L130) は
+- **縮小**　[trim_once](../../crates/stm-alloc/src/pool/growth/program/trim.rs#L129) は
   予約がなく末尾が空であることや空き管理を検査し、リンクの切離しと世代・個数等を一括更新する。
   旧表での利用が先に確定するならその状態に対して検査が成立する必要がある。切離しが先なら
   旧世代を読んだ更新をその後に確定できない。管理者はノード世代を保存し retiring を立てて

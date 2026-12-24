@@ -47,7 +47,9 @@ serde_json = "1"
     for crate, features in crates.items():
         path = json.dumps(str(root / "crates" / crate))
         manifest += f"{crate} = {{ path = {path}, features = {json.dumps(features)} }}\n"
-    for crate in [*crates, "stm-ir", "stm-compiler", "stm-macros"]:
+    # Older comparison trees keep segmented storage in stm-host.
+    storage = [name for name in ("stm-alloc", "effect-stm-sync") if (root / "crates" / name).is_dir()]
+    for crate in [*crates, "stm-ir", "stm-compiler", "stm-macros", *storage]:
         path = root / "crates" / crate
         sources += [path / "Cargo.toml", *sorted((path / "src").rglob("*.rs"))]
     digest = hashlib.sha256()

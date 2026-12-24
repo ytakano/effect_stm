@@ -1,6 +1,6 @@
 //! Two permanently assigned tasks. The ISR only signals the producer.
 use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
-use stm::{
+use effect_stm::{
     AttemptLog, Backend, Policy, WaitPolicy, WaitPoll,
     containers::Result,
     spi::{WaitPort, WaitStorage, WaitStorageRef},
@@ -80,7 +80,7 @@ impl WaitPort<WAITERS> for Events {
     }
 }
 
-stm::stm_module! {
+effect_stm::stm_module! {
     pub mod work {
         pub shared { queue: Queue<u32, 1> }
         pub transaction consume() -> u32 {
@@ -165,12 +165,14 @@ mod tests {
 
     #[test]
     fn the_producer_runs_while_the_consumer_is_suspended() {
+        #[cfg(feature = "ss-stm")]
+        assert!(crate::wait_ss_stm());
         #[cfg(feature = "global-try")]
-        assert!(trial::<stm_backends::GlobalLock>().unwrap());
+        assert!(trial::<effect_stm::backends::GlobalLock>().unwrap());
         #[cfg(feature = "tl2-bounded")]
-        assert!(trial::<stm_backends::Tl2>().unwrap());
+        assert!(trial::<effect_stm::backends::Tl2>().unwrap());
         #[cfg(feature = "norec-bounded")]
-        assert!(trial::<stm_backends::Norec>().unwrap());
+        assert!(trial::<effect_stm::backends::Norec>().unwrap());
     }
 
     #[test]
@@ -199,7 +201,7 @@ mod tests {
 
     #[test]
     fn static_events_keep_one_consumer_and_retain_both_notifications() {
-        use stm::{Notify, WaitError, WaitRegistry};
+        use effect_stm::{Notify, WaitError, WaitRegistry};
 
         static EVENTS: Events = Events::new();
         let registry = WaitRegistry::new(&EVENTS);
@@ -227,7 +229,7 @@ mod tests {
     #[cfg(feature = "global-try")]
     #[test]
     fn a_peer_can_publish_before_the_dispatcher_runs_again() {
-        use stm_backends::GlobalLock;
+        use effect_stm::backends::GlobalLock;
         let events = Events::new();
         let db = work::Stm::<GlobalLock>::new()
             .unwrap()

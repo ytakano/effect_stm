@@ -54,7 +54,8 @@ def check_archive(run, experiment, rows):
     digits = len(str(width))
     groups = sorted(run.glob("group-*"))
     plan = json.loads((run / "plan.json").read_bytes())
-    if len(groups) * width != rows or plan["schema"] != f"{experiment}-v3":
+    schema = {"controlled": "controlled-v3", "pool": "pool-v4"}[experiment]
+    if len(groups) * width != rows or plan["schema"] != schema:
         raise RuntimeError(f"incorrect schema or group count in {run}")
     encoded = decoded = raw_encoded = raw_decoded = 0
     for group in groups:

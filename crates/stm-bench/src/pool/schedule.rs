@@ -4,7 +4,7 @@ use crate::archive_budget::{Estimate, FILE_OVERHEAD, frame_space};
 use crate::input::{SplitMix64, check_counter_bound};
 
 const CONFIG: &str = include_str!("../../../../bench/evaluation/pool.toml");
-pub(super) const BACKENDS: [&str; 7] = [
+pub(super) const BACKENDS: [&str; 8] = [
     "global-try",
     "tl2-bounded",
     "norec-bounded",
@@ -12,7 +12,44 @@ pub(super) const BACKENDS: [&str; 7] = [
     "dcotl-bounded",
     "2plsf-bounded",
     "multiverse-bounded",
+    "ss-stm",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum BackendSet {
+    Legacy,
+    SsStm,
+    All,
+}
+
+impl BackendSet {
+    pub(crate) fn parse(value: &str) -> Result<Self> {
+        match value {
+            "legacy" => Ok(Self::Legacy),
+            "ss-stm" => Ok(Self::SsStm),
+            "all" => Ok(Self::All),
+            _ => bail!("expected legacy, ss-stm or all"),
+        }
+    }
+
+    pub(crate) fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::Legacy => &BACKENDS[..7],
+            Self::SsStm => &BACKENDS[7..],
+            Self::All => &BACKENDS,
+        }
+    }
+
+    pub(crate) fn order(self, index: usize) -> Vec<&'static str> {
+        let mut names = self.names().to_vec();
+        names.rotate_left((index % 5) % self.names().len());
+        if index >= 5 {
+            names.reverse();
+        }
+        names
+    }
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,6 +63,7 @@ pub(super) enum Stage {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Selection {
+    pub backends: BackendSet,
     #[serde(default = "crate::writer::missing")]
     pub writer_id_bits: Option<u32>,
     pub backend: String,
@@ -36,6 +74,7 @@ pub(super) struct Selection {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Plan {
+    pub backends: BackendSet,
     schema: String,
     source: String,
     pub stage: Stage,
@@ -144,15 +183,17 @@ fn count_ids(ids: &mut crate::writer::Budget, bits: u32, c: &Condition) -> Resul
 }
 
 fn groups(
+    backends: BackendSet,
     stage: Stage,
     mode: Mode,
     workers: usize,
     selection: Option<&[Selection]>,
 ) -> Result<Vec<Group>> {
-    matrix(stage, mode, workers, selection, true)
+    matrix(backends, stage, mode, workers, selection, true)
 }
 
 fn matrix(
+    backends: BackendSet,
     stage: Stage,
     mode: Mode,
     workers: usize,
@@ -169,7 +210,8 @@ fn matrix(
         let mut base = s.condition.clone();
         base.attempts = 1;
         ensure!(
-            BACKENDS.contains(&s.backend.as_str())
+            s.backends == backends
+                && backends.names().contains(&s.backend.as_str())
                 && s.writer_id_bits == crate::writer::bits(&s.backend, 32)
                 && cases.contains(&base)
                 && matches!(s.condition.attempts, 1 | 8)
@@ -207,7 +249,7 @@ fn matrix(
             } else {
                 String::new()
             };
-            for backend in order(BACKENDS, index) {
+            for backend in backends.order(index) {
                 for attempts in if index < 5 { [1, 8] } else { [8, 1] } {
                     let mut base = case.clone();
                     base.attempts = attempts;
@@ -312,13 +354,14 @@ fn budget(groups: &[Group]) -> Result<Estimate> {
     budget.finish(old)
 }
 
-fn all_selections() -> Vec<Selection> {
+fn all_selections(backends: BackendSet) -> Vec<Selection> {
     let mut selections = Vec::new();
-    for backend in BACKENDS {
+    for &backend in backends.names() {
         for mut condition in cases(false, 7) {
             for attempts in [1, 8] {
                 condition.attempts = attempts;
                 selections.push(Selection {
+                    backends,
                     backend: backend.into(),
                     writer_id_bits: crate::writer::bits(backend, 32),
                     condition: condition.clone(),
@@ -331,6 +374,7 @@ fn all_selections() -> Vec<Selection> {
 }
 
 pub(super) fn estimate(
+    backends: BackendSet,
     source: &str,
     stage: Stage,
     mode: Mode,
@@ -340,14 +384,14 @@ pub(super) fn estimate(
     validate(source)?;
     let all = stage == Stage::Detail && selection.is_none();
     let selection = if all {
-        Some(all_selections())
+        Some(all_selections(backends))
     } else {
         selection
     };
-    let groups = matrix(stage, mode, workers, selection.as_deref(), false)?;
+    let groups = matrix(backends, stage, mode, workers, selection.as_deref(), false)?;
     println!(
         "{}",
-        serde_json::json!({"stage":stage,"mode":mode,"all_selected_example":all,
+        serde_json::json!({"backends":backends,"stage":stage,"mode":mode,"all_selected_example":all,
         "budget":budget(&groups)?})
     );
     Ok(())
@@ -362,6 +406,7 @@ fn programs() -> BTreeMap<Policy, Value> {
 
 impl Plan {
     pub(super) fn new(
+        backends: BackendSet,
         source: String,
         stage: Stage,
         mode: Mode,
@@ -371,7 +416,8 @@ impl Plan {
     ) -> Result<Self> {
         let binary = crate::metadata::binary_sha256()?;
         let mut p = Self {
-            schema: "pool-v3".into(),
+            backends,
+            schema: "pool-v4".into(),
             source,
             stage,
             mode,
@@ -393,7 +439,7 @@ impl Plan {
     pub(super) fn resolve(&mut self) -> Result<()> {
         validate(&self.source)?;
         ensure!(
-            self.schema == "pool-v3"
+            self.schema == "pool-v4"
                 && self.programs == programs()
                 && self.compiler == env!("GENERATOR_REVISION")
                 && self.revision == env!("POOL_SOURCE"),
@@ -410,6 +456,7 @@ impl Plan {
             audit.check(&self.binary)?;
         }
         self.groups = groups(
+            self.backends,
             self.stage,
             self.mode,
             self.env.cpus.len(),
@@ -471,8 +518,15 @@ mod tests {
 
     #[test]
     fn reserve_one_temporary_group_per_run_and_recovery() -> Result<()> {
-        let all = all_selections();
-        let groups = matrix(Stage::Detail, Mode::Diagnostic, 7, Some(&all), false)?;
+        let all = all_selections(BackendSet::Legacy);
+        let groups = matrix(
+            BackendSet::Legacy,
+            Stage::Detail,
+            Mode::Diagnostic,
+            7,
+            Some(&all),
+            false,
+        )?;
         let b = budget(&groups)?;
         assert_eq!(b.rows, 7000);
         assert_eq!(b.storage_bytes, b.recovery_bytes * 2);
@@ -482,7 +536,14 @@ mod tests {
         );
         assert!(b.storage_bytes < b.v2_storage_bytes);
         assert!(groups.iter().all(|g| g.group_limit() <= b.recovery_bytes));
-        let subset = matrix(Stage::Detail, Mode::Diagnostic, 7, Some(&all[..1]), false)?;
+        let subset = matrix(
+            BackendSet::Legacy,
+            Stage::Detail,
+            Mode::Diagnostic,
+            7,
+            Some(&all[..1]),
+            false,
+        )?;
         assert_eq!(budget(&subset)?.rows, 50);
         assert!(budget(&subset)?.storage_bytes < b.storage_bytes);
         Ok(())
@@ -492,7 +553,7 @@ mod tests {
     fn exact_matrix_and_order() -> Result<()> {
         let mut counts = [0; 2];
         for mode in [Mode::Throughput, Mode::Latency, Mode::Diagnostic] {
-            let plan = groups(Stage::Main, mode, 7, None)?;
+            let plan = groups(BackendSet::Legacy, Stage::Main, mode, 7, None)?;
             let mut unique = BTreeSet::new();
             for g in &plan {
                 counts[usize::from(g.condition.kind != Kind::Steady)] += 5;
@@ -508,6 +569,58 @@ mod tests {
             assert_eq!(plan[plan.len() / 2].backend, BACKENDS[6]);
         }
         assert_eq!(counts, [12600, 5600]);
+        Ok(())
+    }
+
+    #[test]
+    fn extended_matrix_uses_the_selected_backends_in_every_mode() -> Result<()> {
+        for (set, count) in [
+            (BackendSet::Legacy, 7),
+            (BackendSet::SsStm, 1),
+            (BackendSet::All, 8),
+        ] {
+            let selection = all_selections(set);
+            assert_eq!(selection.len(), 20 * count);
+            for mode in [Mode::Throughput, Mode::Latency, Mode::Diagnostic] {
+                let rows = if mode == Mode::Throughput { 60 } else { 100 };
+                for (stage, seeds) in [
+                    (Stage::Smoke, 1),
+                    (Stage::Pilot, 2),
+                    (Stage::Main, 10),
+                    (Stage::Detail, 10),
+                ] {
+                    let detail = (stage == Stage::Detail).then_some(selection.as_slice());
+                    let plan = matrix(set, stage, mode, 7, detail, false)?;
+                    assert_eq!(plan.len() * 5, rows * seeds * count);
+                    for &id in set.names() {
+                        assert_eq!(
+                            plan.iter().filter(|g| g.backend == id).count() * 5,
+                            rows * seeds
+                        );
+                    }
+                }
+            }
+            for index in 0..5 {
+                assert!(
+                    set.order(index)
+                        .into_iter()
+                        .eq(set.order(index + 5).into_iter().rev())
+                );
+            }
+        }
+        let choices = all_selections(BackendSet::SsStm);
+        assert!(
+            matrix(
+                BackendSet::All,
+                Stage::Detail,
+                Mode::Latency,
+                7,
+                Some(&choices),
+                false
+            )
+            .is_err()
+        );
+        assert!(BackendSet::parse("ss-stm-base").is_err());
         Ok(())
     }
 
@@ -530,20 +643,45 @@ mod tests {
                 assert_eq!(ids.len(), 7168);
             }
             selection.push(Selection {
+                backends: BackendSet::Legacy,
                 backend: BACKENDS[0].into(),
                 writer_id_bits: None,
                 condition: c,
                 reasons: vec!["p95".into()],
             });
         }
-        let detail = groups(Stage::Detail, Mode::Latency, 7, Some(&selection))?;
+        let detail = groups(
+            BackendSet::Legacy,
+            Stage::Detail,
+            Mode::Latency,
+            7,
+            Some(&selection),
+        )?;
         assert_eq!(detail.len(), 100);
         assert_eq!(detail[0].condition.requests, [14336 * 8]);
         assert_eq!(detail.last().unwrap().condition.samples, 512);
         assert_eq!(detail.last().unwrap().seed, 210);
         selection.push(selection[0].clone());
-        assert!(groups(Stage::Detail, Mode::Latency, 7, Some(&selection)).is_err());
-        assert!(groups(Stage::Main, Mode::Latency, 7, Some(&selection)).is_err());
+        assert!(
+            groups(
+                BackendSet::Legacy,
+                Stage::Detail,
+                Mode::Latency,
+                7,
+                Some(&selection)
+            )
+            .is_err()
+        );
+        assert!(
+            groups(
+                BackendSet::Legacy,
+                Stage::Main,
+                Mode::Latency,
+                7,
+                Some(&selection)
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

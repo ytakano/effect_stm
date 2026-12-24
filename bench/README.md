@@ -10,10 +10,10 @@
 [ベアメタル・Awkernel](../plan/awkernel_evaluation.md)もそれぞれ独立して測る計画。共通の時間監督は未実装。
 
 [I19 直接・委譲・I20 の評価計画 v2](../plan/overnight_evaluation.md)のうち、[計時の比較と検査](evaluation/clock.md)には
-`stm-bench controlled clock` を使う。I19 は SS-STM を含む直接実行、I20 は系列 A の35構成に対応する。
+`stm-bench controlled clock` を使う。I19 は SS-STM を含む直接実行、I20 は系列 A の最大40構成に対応する。
 現行の I19（STM 7方式と Mutex 2方式）は
 [専用の CLI と短縮設定](evaluation/README.md)で実行する。
-[空き管理35構成の代表測定と区画増減](../plan/pool_evaluation.md)には
+[空き管理の最大40構成の代表測定と区画増減](../plan/pool_evaluation.md)には
 [Pool 専用の CLI と短縮手順](evaluation/pool.md)を使う。
 [生成コードと手書き Rust の比較](evaluation/codegen.md)は `stm-bench codegen` で実行する。
 [M6-3c の資源計測](evaluation/resources/README.md)は別ビルドで型サイズ、コード・静的領域、

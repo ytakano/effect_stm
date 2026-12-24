@@ -231,6 +231,7 @@ fn mixed_domains<B: SegmentedBackend>() {
 #[test]
 fn shortage_uses_only_growable_free_count_and_all_writes_roll_back() {
     mixed_domains::<GlobalLock>();
+    mixed_domains::<stm_backends::SsStm>();
     mixed_domains::<Tl2>();
     mixed_domains::<Norec>();
     mixed_domains::<Dctl>();
@@ -239,6 +240,7 @@ fn shortage_uses_only_growable_free_count_and_all_writes_roll_back() {
     mixed_domains::<Multiverse>();
     #[cfg(feature = "version64")]
     {
+        mixed_domains::<stm_backends::SsStmWide>();
         mixed_domains::<Tl2Wide>();
         mixed_domains::<NorecWide>();
         mixed_domains::<DctlWide>();

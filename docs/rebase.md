@@ -22,7 +22,7 @@ RB5 時点の区画版 TL2・NOrec に加え、DCTL・DCOTL・2PLSF・Multiverse
 | Multiverse | O(8 + N) | 対応 | 登録8枠の空きを確認し、開始版と番号を2に戻し、各セルの旧版2枠を消す |
 | 2PLSF | O(32 + N) | 対応 | 参加ビット・通知32枠と全ロックの解放を確認し、順位の時計を1に戻す |
 | DCTL・DCOTL | O(1 + N) | 対応 | 時計を1、各セルの版と書き手を0に戻す。共有 ID 発行器と割当済み ID を保つ |
-| SS-STM（Base を含む） | O(N) | 固定長のみ | セル全体で未ロックを確認し、版を0に戻す |
+| SS-STM（Base を含む） | O(N) | 対応 | セル全体で未ロックを確認し、版を0に戻す |
 | Global Lock | 対象外 | 区画版あり、保守対象外 | 版管理語なし |
 
 区画版では全5種類の空き管理で生成ストアの非公開の所有者が固定部と全公開区画を一括保守する。
@@ -35,7 +35,7 @@ RB5 時点の区画版 TL2・NOrec に加え、DCTL・DCOTL・2PLSF・Multiverse
 忘却したガードが旧表のものであっても `Locked` を返し、表世代と発行済み候補の上限を維持する。
 履歴 H 件の記述子と
 初回の公開に向けて準備済みの履歴 L 語の初期値も検査する。回収時に保存した世代は変更しない。
-TL2・DCTL・DCOTL・2PLSF・Multiverse は準備済み区画の検査も含め O(1 + N₀ + S + H + (K + Q)M)。
+SS-STM・TL2・DCTL・DCOTL・2PLSF・Multiverse は準備済み区画の検査も含め O(1 + N₀ + S + H + (K + Q)M)。
 2PLSF の通知32枠、Multiverse の登録8枠とセルごとの旧版2枠は固定数である。
 NOrec は区画表と履歴の検査込みで O(1 + S + H + QL)、`WorkerFreeList<J>` ではさらに O(J)。
 準備済みの実体は方式ごとのメタデータの初期状態を確認し、公開まで保持する。
@@ -132,7 +132,7 @@ P ワーカーの作業領域は O(P(R+W+1))。区画版では更新時に書戻
 ```sh
 cargo +stable run --locked -p stm-conformance --example exhaustion
 cargo +stable test --locked -p stm-conformance --features version64 --example exhaustion --test exhaustion
-cargo +stable test --locked -p stm-host --features version64 --lib writer_ids::
+cargo +stable test --locked -p stm-alloc --features version64 --lib writer_ids::
 ```
 
 次は固定長 TL2 の予防保守を1ワーカーで行う例。テスト用に入力と期待値を固定している。
@@ -180,13 +180,13 @@ fn main() -> Result<(), RebaseError> {
 保守前に退避した権利を取り出そうとすると `NotRebased` になる。照合失敗時は保管状態を保って停止する。
 再開した管理要求ごとに試行上限を設け、アプリで再投入回数も制限する。
 
-[保守試験](../crates/stm-host/src/pool/growth/maintenance/tests.rs)では、予約・公開・取消しを
+[保守試験](../crates/stm-alloc/src/pool/growth/maintenance/tests.rs)では、予約・公開・取消しを
 実上限付近で実行する。DCTL・DCOTL は別の作業領域による読取競合で時計を進める。
 2PLSF の予約・公開・取消しは予約語を保持する読者と競合させて順位枯渇を起こす。
 Multiverse は成功更新で進め、保守で旧版が全区画から消えることをバックエンドでも検査する。
 
 ```sh
-cargo +stable test --locked -p stm-host --lib pool::growth::maintenance::
+cargo +stable test --locked -p stm-alloc --lib pool::growth::maintenance::
 cargo +stable test --locked -p stm-conformance --test seglist --test rebase
 ```
 

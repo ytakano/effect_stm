@@ -6,7 +6,8 @@
 
 | feature | 呼び出し |
 |---|---|
-| `global-try`（既定） | `stm_baremetal::global()` |
+| `ss-stm`（既定） | `stm_baremetal::ss_stm()` |
+| `global-try` | `stm_baremetal::global()` |
 | `tl2-bounded` | `stm_baremetal::tl2()` |
 | `norec-bounded` | `stm_baremetal::norec()` |
 
@@ -20,7 +21,7 @@
 ```sh
 set -eu
 manifest=ports/baremetal/Cargo.toml
-for feature in global-try tl2-bounded norec-bounded
+for feature in ss-stm global-try tl2-bounded norec-bounded
 do
   cargo +stable test --locked --manifest-path "$manifest" --no-default-features --features "$feature"
   for target in x86_64-unknown-none aarch64-unknown-none
@@ -33,8 +34,9 @@ do
 done
 ```
 
-このディレクトリの `Cargo.lock` を使います。通常依存には `stm` の `macros`、
-選択した方式の `stm-backends`、`stm-spi` が現れます。`explicit-layout` は使いません。
+このディレクトリの `Cargo.lock` を使います。STM の直接依存は [`effect-stm`](../../crates/effect-stm/README.md) だけです。
+固定容量では実行時に `stm`、選択した方式の `stm-backends`、`stm-spi` を使い、
+アロケータは不要です。`explicit-layout` は使いません。
 起動処理とパニック処理を含む最小バイナリへのリンク、リンクマップの検査、
 両ターゲットでの実行確認は[移植計画の M7-1](../../plan/rust_stm_implementation_plan.md#8-no_stdとawkernelへの移植)で行います。
 
@@ -50,7 +52,7 @@ cargo +stable run --locked --manifest-path ports/baremetal/Cargo.toml --all-feat
 cargo +stable test --locked --manifest-path ports/baremetal/Cargo.toml --all-features --all-targets
 ```
 
-ボードや QEMU の起動コードから既定の `stm_baremetal::wait_global()` を1回呼び、
+ボードや QEMU の起動コードから既定の `stm_baremetal::wait_ss_stm()` を1回呼び、
 `true` を確認します。空キューを読んだ消費者は `WaitPoll::Pending` を保持して制御を返します。
 例は割り込みを模擬して `signal_from_isr()` を呼び、次のディスパッチで生産者が42を書き込みます。
 更新通知を受けた消費者は `resume()` で42を取得します。成功時は初回、登録後、起床後の計3試行です。

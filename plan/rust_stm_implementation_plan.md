@@ -1,6 +1,6 @@
 # Rust向けSoftware Transactional Memoryの設計レビューと実装計画
 
-**EffectSTM の通常実行と方式間比較には、コンパイル時に生成した Rust コードを使う。** 同じDSLの定義から生成したトランザクションをGlobal Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverseで実行できる。固定長では [SS-STM](ss_stm.md) も使える。ストアの作成時にSTM方式を選択する。DSL拡張4bでは固定プールの空き管理方式も独立に選択する。
+**EffectSTM の通常実行と方式間比較には、コンパイル時に生成した Rust コードを使う。** 同じDSLの定義から生成したトランザクションをGlobal Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverseで実行できる。固定長・区画版で [SS-STM](ss_stm.md) も使える。ストアの作成時にSTM方式を選択する。DSL拡張4bでは固定プールの空き管理方式も独立に選択する。
 
 | 用途 | 実行方法 | 成果物 |
 |---|---|---|
@@ -322,7 +322,7 @@ L1〜L5 の新形式では、静的に保持する命令数の上限256と、実
 | DCOTL | DCTL と同じ。取得時の版条件を緩和 | DCTL と同じ | 既読セルの競合を検出する段階が変わると中止の費用がどう変わるか |
 | 2PLSF | 共有読取時から既読セルを保護し、確定時に書込先を排他 | セル別の読者ビットと書き手、参加枠と優先順位 | 読取ロックの共存とビット更新の競合が処理率にどう影響するか |
 | Multiverse | 更新者が奇数の番号を保持する区間 | シーケンス番号、読者登録、各セルの開始版と旧版 | 旧版の保持と再利用が長い読取と並行更新にどう影響するか |
-| [SS-STM](ss_stm.md) | 書込先のロック取得から公開または復元まで | 固定長ストアのセル別の版付きロック | 短い更新での内部バックオフや要求委譲が競合中止率、処理率、公平性にどう影響するか |
+| [SS-STM](ss_stm.md) | 書込先のロック取得から公開または復元まで | 固定部と区画のセル別の版付きロック | 短い更新での内部バックオフや要求委譲が競合中止率、処理率、公平性にどう影響するか |
 
 ### 5.1 Global Lock — `global-try`
 
@@ -485,7 +485,7 @@ G02〜G04をdebugとreleaseの両方で行う。競合の順序を固定して�
 | 並行時の観測 | 空・満杯の境界をまたぐ挿入と取出し、探索中のリンク変更、同じ先頭の切離しを小規模化する。実際の操作数に応じて第6.3節のセル数と読書き回数を拡張し、試行中の読取と中止も含め全接頭辞を検査する。競合注入では再試行時に添字・参照を読み直すことを確認する |
 | ノードの再利用 | 最後の空き1件を争う2要求、解放と再割当を挟む読取、同一試行での二重解放と古い参照、世代上限を検査する。管理セルの更新後にも競合・容量不足・予算切れを注入し、部分更新が残らないことを確認する |
 | 固定長版の空き管理 | STM 3方式 × 管理4方式の全12組で共通の確保・解放試験と第4.5節の方式別試験を行う。各管理方式の空き情報を独立に復元してノード状態と照合する。中止後は管理セルも含めて開始前の状態に他要求の成功分を反映した結果と照合する |
-| 区画版の空き管理 | STM 7方式 × 管理5方式で[末尾回収と再追加](../crates/stm-conformance/README.md#末尾回収と再追加)を検査する。[並行履歴](../crates/stm-conformance/trim_history.md)では通常試行や他の管理要求と競合させ、退役中の予算と解放を確認する |
+| 区画版の空き管理 | STM 8方式 × 管理5方式で[末尾回収と再追加](../crates/stm-conformance/README.md#末尾回収と再追加)を検査する。[並行履歴](../crates/stm-conformance/trim_history.md)では通常試行や他の管理要求と競合させ、退役中の予算と解放を確認する |
 | データ構造 | 4cの各操作を独立モデルと照合する。コミット後に使用中と空きの集合が重ならず、合計が全ノードを一度ずつ覆うこと、ルートから全使用中ノードへ到達できることを検査する。管理方式間ではノード番号や空き順の違いを許し、同じ逐次操作列で外部に返す値と論理構造を比較する |
 
 探索ごとに対象プログラム、初期値、ワーカー数、操作・交代上限、完了数、打切り数、再生用の選択列を保存する。反例や未解決の打切りがある条件は未完了とする。有限探索の範囲と実機での観測範囲を分けて報告する。
@@ -915,6 +915,11 @@ D5b・WM3b は通常操作を各人16,000要求とする新しい予定表を準
 
 ## 8. no_stdとAwkernelへの移植
 
+両ポートは `effect-stm` に依存し、固定容量の SS-STM を既定にする。従来の3方式も単独選択できる。
+Awkernel の動的拡張例では既定の SS-STM に `alloc` を選び、アロケータと64ビット atomic を利用する。
+区画表の公開語は版幅によらず64ビットである。ポートのホスト試験とターゲット用ライブラリの
+ビルドは、M7 の最小バイナリのリンクと実機検証から区別する。
+
 - 基本条件は `target_has_atomic = "32"` とする。ロックフラグも32ビットにそろえる。32ビット版の[排他的リセット](counter_rebase.md)にもこの条件を適用する。[64ビット版](version_width.md)の有効化には追加で `target_has_atomic = "64"` を要求する。
 - Awkernel ではタスクから保守を行う。新規受付停止から全利用者が借用を返すまでの時間、管理情報の初期化時間、ハンドルの再取得と受付再開にかかる時間を分けて記録する。プリエンプトされた利用者の終了待ちを含めて停止時間を評価する。
 - ターゲット側の依存は `core` と `no_std` 対応crateに限定する。生成Rustでは `core` の型と演算を使う。TIRの解析・検証器、TIR命令列、参照インタプリタ、試験用の制御機構を実行バイナリから除く。依存グラフとリンクマップを保存する。
@@ -940,7 +945,10 @@ D5b・WM3b は通常操作を各人16,000要求とする新しい予定表を準
 | `stm-reference` | TIRを逐次評価する独立した参照インタプリタ | 検証ホストのみ |
 | `stm-backends` | `global.rs`、`tl2.rs`、`norec.rs`、`dctl.rs`（DCTL・DCOTL）、`two_plsf.rs`、`multiverse.rs`、固定長の `ss_stm.rs`。各方式を個別featureで選択 | no_std |
 | `stm-workloads` | 共通DSL定義、マクロが生成する取引とストアの型、固定入力の読込 | no_std |
-| [`stm-host`](../crates/stm-host/README.md) | 区画の所有、追加・回収と区画表の借用 | ホスト |
+| [`effect-stm`](../crates/effect-stm/README.md) | 利用者向け API と方式選択。既定は SS-STM、`std` で `alloc` と要求委譲を有効化 | no_std、任意で alloc または std |
+| [`effect-stm-sync`](../crates/effect-stm-sync/README.md) | 割り込み禁止やスピン待機を行わない管理用 TryMutex | no_std |
+| [`stm-alloc`](../crates/stm-alloc/README.md) | 区画の所有、追加・回収と区画表の借用 | no_std + alloc、64ビット atomic |
+| [`stm-host`](../crates/stm-host/README.md) | ホスト用待機ポートと区画 API の再公開 | ホスト |
 | [`stm-delegation`](../crates/stm-delegation/README.md) | 固定長ストアのワーカー登録、参加判定、競合時の要求と返信の受渡し | 64ビット atomic 対応ホスト |
 | `stm-conformance` | 共通試験、配列モデル、差分試験、履歴検査、モデル検査、試験用バックエンド | 検証ホスト |
 | `stm-bench` | AOTコードの実行、入力生成、方式登録、計測、JSONLの検査と集計 | 計測ホスト |
@@ -1138,6 +1146,10 @@ HX90 での本測定の順序は変更しない。
 
 #### SS-STM と競合時の要求委譲（#36）
 
+[区画版と委譲](ss_stm.md#区画版と委譲)では固定部と区画の一括更新・失敗時の復元を両幅で検査する。
+全8方式で動的な共有状態の委譲・不足情報の返信・再投入を検証する。
+[I20](pool_evaluation.md) は従来の7方式と SS-STM 単独、全8方式を選択できる。
+
 [Issue #36](https://github.com/ytakano/effect_stm/issues/36) の[仕様と受入条件](ss_stm.md)に従い、
 固定ストアの `SsStm` と、ホストで明示的に選択する `stm-delegation` を導入した。
 `ss-stm` の既定は32ビット、`version64` を併用すると64ビット型を追加できる。
@@ -1216,6 +1228,10 @@ set -eu
 cargo +stable fmt --all -- --check
 cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo +stable test --workspace --locked
+cargo +stable test --locked -p effect-stm-sync -p stm-alloc --no-default-features
+cargo +stable test --locked -p effect-stm --features alloc
+cargo +stable test --locked -p effect-stm --features std
+cargo +stable test --locked -p effect-stm --no-default-features --features alloc,tl2
 cargo +stable test --locked -p stm-conformance --test differential
 cargo +stable test --locked -p stm-conformance --release --test differential
 cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_

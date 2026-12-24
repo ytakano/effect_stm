@@ -9,14 +9,14 @@
 
 ## 1枠のイベントループ
 
-[最小構成](shared.md#最小構成)にホスト用の `stm-host = { path = "../crates/stm-host" }` を加える。
+[最小構成](shared.md#最小構成)の `effect-stm` に `features = ["std"]` を指定する。
 このページの Rust 例はそれぞれ単独の `src/main.rs` として実行できる。
 この例はタスクを一つずつ実行し、消費者が待っている間に生産者の通常の `run` を進める。
 
 ```rust
-use stm::{Policy, WaitPolicy, stm_module};
-use stm_backends::Tl2;
-use stm_host::HostWait;
+use effect_stm::{Policy, WaitPolicy, stm_module};
+use effect_stm::backends::SsStm;
+use effect_stm::host::HostWait;
 
 stm_module! {
     pub mod jobs {
@@ -34,14 +34,14 @@ stm_module! {
 }
 
 fn main() {
-    use stm::WaitPoll;
+    use effect_stm::WaitPoll;
 
     let port = HostWait::with_capacity(1).unwrap();
-    let db = jobs::Stm::<Tl2>::new().unwrap().with_waiters(port);
+    let db = jobs::Stm::<SsStm>::new().unwrap().with_waiters(port);
     assert_eq!(db.wait_capacity(), 1);
     assert_eq!(db.wait_buckets(), jobs::CELLS.next_power_of_two());
-    let mut consumer = jobs::Context::<Tl2>::new();
-    let mut producer = jobs::Context::<Tl2>::new();
+    let mut consumer = jobs::Context::<SsStm>::new();
+    let mut producer = jobs::Context::<SsStm>::new();
     let policy = Policy::max_attempts(3).unwrap();
     let wait = WaitPolicy::max_resubmissions(2);
     let call = jobs::take::bind(&db).unwrap();
@@ -88,14 +88,14 @@ fn main() {
 | 256枠で読取先を最大64バケットに分類 | `db.with_waiters(HostWait::with_reader_budget(256, 64)?)` |
 | 64枠の全員通知 | `db.with_waiters(HostWait::with_reader_budget(64, 0)?)` |
 | タイマーやイベントループからポートを借用 | `db.try_with_waiters(&port)?` |
-| 旧 `HostWait::<8>::new()` と同じ枠数を型で指定 | `db.with_waiters::<8, _>(stm_host::HostWaitPort::<8>::new())` |
+| 旧 `HostWait::<8>::new()` と同じ枠数を型で指定 | `db.with_waiters::<8, _>(effect_stm::host::HostWaitPort::<8>::new())` |
 
 `HostWait` は実行時に容量を決める型になった。以前の `HostWait<Q>` は
 `HostWaitPort<Q>` に置き換えられる。型に枠数が必要なければ `with_waiters` の型引数も省く。
 ホストは構築時に起床先と登録表をまとめて用意する。`HostWait::new()` は確保に失敗すると panic する。
 確保失敗を扱うには `HostWait::with_capacity` または `with_reader_budget` を使う。
 容量ゼロ、サイズ計算の桁あふれ、確保失敗は
-`stm::WaitInitError` の `ZeroCapacity`、`Overflow`、`Allocation` で区別できる。
+`effect_stm::WaitInitError` の `ZeroCapacity`、`Overflow`、`Allocation` で区別できる。
 
 同じ起床先には一度に一つのストアだけを接続する。構成の誤りや二重接続を
 エラーとして扱う場合は `try_with_waiters` を使う。静的容量の不一致、領域長の不一致、
@@ -103,8 +103,8 @@ fn main() {
 失敗時も渡したストアとポートを消費する。借用して渡したポートの所有権は呼出し側に残る。
 `with_waiters` はこれらの構築エラーで panic する。
 
-外部の `WaitPort<Q>` には `storage(&self) -> stm::spi::WaitStorageRef<'_>` を追加する。
-静的な実装では、ポートに `stm::spi::WaitStorage<M, WORDS>` を保持し、
+外部の `WaitPort<Q>` には `storage(&self) -> effect_stm::spi::WaitStorageRef<'_>` を追加する。
+静的な実装では、ポートに `effect_stm::spi::WaitStorage<M, WORDS>` を保持し、
 `storage` からそのフィールドの `as_ref()` を返す。M は `Q.div_ceil(32)`、
 WORDS は M とブロック当たりの読取バケット数の積で、全員通知なら0でよい。
 例えば65枠、64バケットには `WaitStorage<3, 192>` を使う。
@@ -148,9 +148,9 @@ H が N 以上なら直接対応する。H が小さい場合、例えば H=64 �
 セル0への書込みが確定すると通常の `run` から通知される。
 
 ```rust
-use stm::{Policy, WaitPolicy, WaitPoll, stm_module};
-use stm_backends::Tl2;
-use stm_host::HostWait;
+use effect_stm::{Policy, WaitPolicy, WaitPoll, stm_module};
+use effect_stm::backends::SsStm;
+use effect_stm::host::HostWait;
 
 stm_module! {
     pub mod flags {
@@ -168,12 +168,12 @@ stm_module! {
 }
 
 fn main() {
-    let db = flags::Stm::<Tl2>::new().unwrap().with_waiters(HostWait::new());
+    let db = flags::Stm::<SsStm>::new().unwrap().with_waiters(HostWait::new());
     assert_eq!(db.wait_buckets(), 2);
     let policy = Policy::max_attempts(1).unwrap();
     let wait = WaitPolicy::max_resubmissions(2);
-    let mut reader = flags::Context::<Tl2>::new();
-    let mut writer = flags::Context::<Tl2>::new();
+    let mut reader = flags::Context::<SsStm>::new();
+    let mut writer = flags::Context::<SsStm>::new();
     let call = flags::wait_for::bind(&db, 0).unwrap();
     let WaitPoll::Pending(pending) = call.poll(&mut reader, policy, wait) else {
         panic!("expected to wait for cell 0");
@@ -234,9 +234,9 @@ fn main() {
 実際の executor ではそのタスクの Waker が必要になる。
 
 ```rust
-use stm::{Policy, WaitError, WaitPolicy, stm_module};
-use stm_backends::Tl2;
-use stm_host::HostWait;
+use effect_stm::{Policy, WaitError, WaitPolicy, stm_module};
+use effect_stm::backends::SsStm;
+use effect_stm::host::HostWait;
 
 stm_module! {
     pub mod jobs {
@@ -252,8 +252,8 @@ fn main() {
     use core::{future::Future, pin::pin, task::{Context, Poll, Waker}};
 
     let port = HostWait::with_capacity(1).unwrap();
-    let db = jobs::Stm::<Tl2>::new().unwrap().try_with_waiters(&port).unwrap();
-    let mut cx = jobs::Context::<Tl2>::new();
+    let db = jobs::Stm::<SsStm>::new().unwrap().try_with_waiters(&port).unwrap();
+    let mut cx = jobs::Context::<SsStm>::new();
     let policy = Policy::max_attempts(3).unwrap();
     let wait = WaitPolicy::max_resubmissions(2);
     let mut task = pin!(async {

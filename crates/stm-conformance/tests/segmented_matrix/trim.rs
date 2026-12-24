@@ -510,6 +510,7 @@ macro_rules! matrix {
                     parked::<$b, $m>();
                 }};
             }
+            with_maintenance!(stm_backends::SsStm);
             with_maintenance!(Tl2);
             with_maintenance!(Norec);
             with_maintenance!(Dctl);
@@ -518,6 +519,7 @@ macro_rules! matrix {
             with_maintenance!(Multiverse);
             #[cfg(feature = "version64")]
             {
+                with_maintenance!(stm_backends::SsStmWide);
                 with_maintenance!(stm_backends::Tl2Wide);
                 with_maintenance!(stm_backends::NorecWide);
                 with_maintenance!(stm_backends::DctlWide);

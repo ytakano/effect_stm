@@ -89,6 +89,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "effect-stm"
+version = "0.1.0"
+dependencies = [
+ "stm",
+ "stm-alloc",
+ "stm-backends",
+ "stm-delegation",
+ "stm-host",
+]
+
+[[package]]
+name = "effect-stm-sync"
+version = "0.1.0"
+dependencies = [
+ "atomic_refcell",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -313,6 +331,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "stm-alloc"
+version = "0.1.0"
+dependencies = [
+ "atomic_refcell",
+ "effect-stm-sync",
+ "stm",
+ "stm-backends",
+ "stm-spi",
+]
+
+[[package]]
 name = "stm-backends"
 version = "0.1.0"
 dependencies = [
@@ -365,6 +394,7 @@ dependencies = [
 name = "stm-conformance"
 version = "0.1.0"
 dependencies = [
+ "effect-stm",
  "stm",
  "stm-backends",
  "stm-compiler",
@@ -383,6 +413,7 @@ name = "stm-delegation"
 version = "0.1.0"
 dependencies = [
  "stm",
+ "stm-alloc",
  "stm-backends",
 ]
 
@@ -403,6 +434,7 @@ version = "0.1.0"
 dependencies = [
  "atomic_refcell",
  "stm",
+ "stm-alloc",
  "stm-backends",
  "stm-spi",
 ]

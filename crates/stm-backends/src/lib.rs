@@ -161,6 +161,7 @@ mod branch_tests;
 #[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
 mod dctl;
 #[cfg(any(
+    feature = "ss-stm",
     feature = "tl2-bounded",
     feature = "norec-bounded",
     feature = "dctl-bounded",
@@ -173,6 +174,7 @@ mod diagnostics;
 #[cfg(feature = "global-try")]
 mod global;
 #[cfg(any(
+    feature = "ss-stm",
     feature = "global-try",
     feature = "tl2-bounded",
     feature = "norec-bounded",
@@ -217,7 +219,7 @@ pub use multiverse::{Multiverse, MultiverseWithCounters};
 #[cfg(feature = "norec-bounded")]
 pub use norec::{Norec, NorecWithCounters};
 #[cfg(feature = "ss-stm")]
-pub use ss_stm::{SsStm, SsStmBase};
+pub use ss_stm::{SsStm, SsStmBase, SsStmWithCounters};
 #[cfg(feature = "tl2-bounded")]
 pub use tl2::{Tl2, Tl2WithCounters};
 #[cfg(feature = "2plsf-bounded")]
@@ -265,7 +267,7 @@ pub mod model {
 
     /// Fresh boundary fixtures and read-only snapshots of quiescent
     /// storage. Each pair holds the value and one selected word (TL2
-    /// lock, NOrec zero, DCTL/DCOTL or 2PLSF writer, Multiverse start).
+    /// lock, SS-STM version, NOrec zero, DCTL/DCOTL or 2PLSF writer, Multiverse start).
     /// This is a projection, not a complete snapshot of metadata.
     /// No live counter can be seeded.
     pub trait SegmentFixture: stm_spi::SegmentedRebase {
@@ -283,6 +285,10 @@ pub mod model {
     pub type Multiverse<H> = super::multiverse::Bounded<H, ()>;
     #[cfg(feature = "norec-bounded")]
     pub type Norec<H> = super::norec::Bounded<H, ()>;
+    #[cfg(feature = "ss-stm")]
+    pub use super::ss_stm::{
+        ss_stm_exhausted_cell, ss_stm_exhausted_prefix, ss_stm_locked_cell, ss_stm_locked_prefix,
+    };
     #[cfg(feature = "ss-stm")]
     pub type SsStm<H> = super::ss_stm::Bounded<H, super::ss_stm::History>;
     #[cfg(feature = "ss-stm")]
@@ -304,6 +310,7 @@ pub mod model {
 #[cfg(all(
     test,
     any(
+        feature = "ss-stm",
         feature = "tl2-bounded",
         feature = "norec-bounded",
         feature = "dctl-bounded",

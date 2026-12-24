@@ -3,6 +3,28 @@
 version = 4
 
 [[package]]
+name = "atomic_refcell"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21e4227379beff4205943696e6c3e0cd809bacdf3f0edd6e3dd153e2269571a4"
+
+[[package]]
+name = "effect-stm"
+version = "0.1.0"
+dependencies = [
+ "stm",
+ "stm-alloc",
+ "stm-backends",
+]
+
+[[package]]
+name = "effect-stm-sync"
+version = "0.1.0"
+dependencies = [
+ "atomic_refcell",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -29,11 +51,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "stm-alloc"
+version = "0.1.0"
+dependencies = [
+ "atomic_refcell",
+ "effect-stm-sync",
+ "stm",
+ "stm-spi",
+]
+
+[[package]]
 name = "stm-awkernel"
 version = "0.1.0"
 dependencies = [
- "stm",
- "stm-backends",
+ "effect-stm",
 ]
 
 [[package]]

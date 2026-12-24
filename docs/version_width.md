@@ -4,7 +4,8 @@
 `version64` は型を追加する feature である。既定の型・共有値は32ビットのまま、順序は両幅とも `SeqCst`。
 [保守](rebase.md)でも同じ幅のまま全利用者を停止する。測定中は保守しない。
 
-固定長の [SS-STM](../crates/stm-backends/README.md#固定長の-ss-stm) は `ss-stm` で
+利用者は `effect-stm` の `features = ["version64"]` で既定方式の `effect_stm::backends::SsStmWide` を利用できる。
+固定長・区画版の [SS-STM](../crates/stm-backends/README.md#固定長の-ss-stm) は `ss-stm` で
 `SsStm` と `SsStmBase` を、`ss-stm,version64` でさらに `SsStmWide` と `SsStmBaseWide` を選べる。
 以下の既存の短縮試験とは別に、[4型の資源計測と比較](../bench/ss-stm/README.md)を行った。
 

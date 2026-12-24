@@ -3,20 +3,22 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub use stm::Policy;
-use stm::{
+pub use effect_stm::Policy;
+use effect_stm::{
     Backend,
     containers::{Report, Result},
 };
 
 #[cfg(feature = "global-try")]
-pub use stm_backends::GlobalLock;
+pub use effect_stm::backends::GlobalLock;
 #[cfg(feature = "norec-bounded")]
-pub use stm_backends::Norec;
+pub use effect_stm::backends::Norec;
+#[cfg(feature = "ss-stm")]
+pub use effect_stm::backends::SsStm;
 #[cfg(feature = "tl2-bounded")]
-pub use stm_backends::Tl2;
+pub use effect_stm::backends::Tl2;
 
-stm::stm_module! {
+effect_stm::stm_module! {
     pub mod bank {
         pub shared {
             balances: [u32; 64] = [1000; 64],
@@ -66,6 +68,7 @@ impl<B: Backend> Worker<B> {
 #[cfg(all(
     test,
     any(
+        feature = "ss-stm",
         feature = "global-try",
         feature = "tl2-bounded",
         feature = "norec-bounded"
@@ -73,7 +76,7 @@ impl<B: Backend> Worker<B> {
 ))]
 mod tests {
     use super::*;
-    use stm::{Fault, containers::Failure};
+    use effect_stm::{Fault, containers::Failure};
 
     fn check<B: Backend>() {
         let db = bank::Stm::<B>::new().unwrap();
@@ -103,6 +106,8 @@ mod tests {
 
     #[test]
     fn independent_workers_share_one_bank_and_release_failed_attempts() {
+        #[cfg(feature = "ss-stm")]
+        check::<SsStm>();
         #[cfg(feature = "global-try")]
         check::<GlobalLock>();
         #[cfg(feature = "tl2-bounded")]
@@ -113,3 +118,20 @@ mod tests {
 }
 
 pub mod tasks;
+
+#[cfg(feature = "alloc")]
+effect_stm::stm_module! {
+    pub mod journal {
+        pub shared {
+            count: u32 = 0,
+            #[growable]
+            events: List<u32, 65>,
+        }
+
+        pub transaction append(id: u32) -> u32 {
+            write(count, read(count) + 1);
+            events.push_back(id);
+            read(count)
+        }
+    }
+}

@@ -13,7 +13,7 @@
 | I27-3 | 部分配列、ルート・リンクの検査、複数領域の一括更新と取消し。ring・array-sum8・list8 の最終値と未使用領域 | [公開 API](../crates/stm-conformance/tests/typed_layout.rs)、[逐次モデル](../crates/stm-conformance/tests/sequential/m6.rs) |
 | I27-4 | 固定長 Pool の4管理方式で世代、枯渇、解放、再確保、失敗後の再利用。満杯時に容量不変 | [固定長 Pool](../crates/stm-conformance/tests/typed_layout.rs)、[方式別の照合](../crates/stm-conformance/tests/pool_matrix.rs) |
 | I27-5 | 区画版の5管理方式で初期0区画、予算境界、上限、固定部と区画の一括更新、末尾回収・再追加、版の保守 | [区画の状態](../crates/stm-conformance/tests/segmented_matrix.rs)、[公開 API と保守](../crates/stm-conformance/tests/growth.rs) |
-| I27-6 | 通常実行では拡張なし。追加と再投入の別々の上限、空きの回復、別ワーカーの予約、準備・公開・取消し失敗、保留権の退避と再開、試行数・競合数 | [拡張の発動条件](../crates/stm-conformance/tests/growth.rs)、[失敗時の権利と予算](../crates/stm-host/src/pool/growth/tests/automatic.rs) |
+| I27-6 | 通常実行では拡張なし。追加と再投入の別々の上限、空きの回復、別ワーカーの予約、準備・公開・取消し失敗、保留権の退避と再開、試行数・競合数 | [拡張の発動条件](../crates/stm-conformance/tests/growth.rs)、[失敗時の権利と予算](../crates/stm-alloc/src/pool/growth/tests/automatic.rs) |
 | I27-7 | 既存データ構造とベンチを移行。生セル、部分語、内部所有者、管理情報の取得を外部クレートから拒否。物理画像はテスト専用の生成モジュールに限定 | [公開境界](../crates/stm-conformance/tests/visibility/layout.rs)、[試験用マクロ](../crates/stm-conformance/fixtures/src/lib.rs)、[計測専用の配置](../crates/stm-bench/src/measure/padded.rs) |
 | I27-8 | 回帰、資源比較、G05、短縮試験と独立レビューを実施 | 以下の記録 |
 

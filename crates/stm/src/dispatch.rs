@@ -1,4 +1,4 @@
-//! Backend-independent bridge between generated fixed-store calls and host
+//! Backend-independent bridge between generated store calls and host
 //! schedulers. The store borrow travels with the request. No host runtime or
 //! allocation is required to use the generated code on a bare-metal target.
 
@@ -29,6 +29,11 @@ impl<T, E> Report<T, E> {
 /// The only failure that permits a dispatcher to try the remaining budget.
 pub trait Failure: Copy + Send + From<Error> {
     fn is_retry_limit(&self) -> bool;
+
+    /// Whether the failed attempt reached a backend that reset its hint.
+    fn can_route_by_conflict(&self) -> bool {
+        true
+    }
 }
 
 impl Failure for Error {
@@ -68,6 +73,88 @@ impl core::fmt::Display for SharedError {
 }
 
 impl core::error::Error for SharedError {}
+
+/// A growable shared transaction preserves verified allocation failures.
+/// The module's opaque shortage converts to [`crate::SegmentedError`] for
+/// inspection, but cannot be constructed from unverified owner IDs or counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrowableError<S> {
+    Shared(SharedError),
+    PoolExhausted(S),
+}
+
+impl<S> From<Error> for GrowableError<S> {
+    fn from(error: Error) -> Self {
+        Self::Shared(error.into())
+    }
+}
+
+impl<S: Copy + Send> Failure for GrowableError<S> {
+    fn is_retry_limit(&self) -> bool {
+        matches!(self, Self::Shared(e) if e.is_retry_limit())
+    }
+
+    fn can_route_by_conflict(&self) -> bool {
+        // A table pin can fail before the backend touches its scratch.
+        !matches!(
+            self,
+            Self::Shared(SharedError::Stm(Error::RetryLimit {
+                last: crate::ConflictReason::Begin,
+            }))
+        )
+    }
+}
+
+impl<S> core::fmt::Display for GrowableError<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Shared(e) => core::fmt::Display::fmt(e, f),
+            Self::PoolExhausted(_) => f.write_str("pool exhausted"),
+        }
+    }
+}
+
+impl<S: core::fmt::Debug> core::error::Error for GrowableError<S> {}
+
+/// Final dispatched request in a growth run. Each resubmission has a fresh
+/// attempt budget and can independently participate in delegation.
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub struct GrowthReport<T, S, Role> {
+    pub result: Result<T, GrowableError<S>>,
+    pub attempts: u32,
+    pub conflicts: u32,
+    pub role: Role,
+}
+
+impl<T, S: Copy + Into<crate::SegmentedError>, Role> crate::segmented::UserReport
+    for GrowthReport<T, S, Role>
+{
+    fn counts(&self) -> (u32, u32) {
+        (self.attempts, self.conflicts)
+    }
+    fn shortage(&self) -> Option<crate::SegmentedError> {
+        match self.result {
+            Err(GrowableError::PoolExhausted(s)) => Some(s.into()),
+            _ => None,
+        }
+    }
+}
+
+/// Generated bridge to the private owner. Only an actual empty-pool
+/// response can supply the module-specific shortage required by this API.
+#[doc(hidden)]
+pub trait GrowthStore: Copy {
+    type Shortage: Copy + Send + Into<crate::SegmentedError>;
+    type Manager<const R: usize, const W: usize>;
+    type Output<T, Role>;
+    fn submit<T, Role, const R: usize, const W: usize>(
+        self,
+        request: impl FnMut() -> GrowthReport<T, Self::Shortage, Role>,
+        manager: &mut Self::Manager<R, W>,
+        growth: crate::segmented::GrowthPolicy,
+    ) -> Self::Output<T, Role>;
+}
 
 /// A module's dispatch table, implemented on a borrowed generated store.
 pub trait Store: Sync {

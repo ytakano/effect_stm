@@ -12,13 +12,13 @@
 
 ## 独立ビルド
 
-リポジトリのルートで実行します。`global-try`（既定）、`tl2-bounded`、`norec-bounded` は、
-それぞれ `stm_awkernel` から `GlobalLock`、`Tl2`、`Norec` を公開します。
+リポジトリのルートで実行します。`ss-stm`（既定）、`global-try`、`tl2-bounded`、`norec-bounded` は、
+それぞれ `stm_awkernel` から `SsStm`、`GlobalLock`、`Tl2`、`Norec` を公開します。
 
 ```sh
 set -eu
 manifest=ports/awkernel/Cargo.toml
-for feature in global-try tl2-bounded norec-bounded
+for feature in ss-stm global-try tl2-bounded norec-bounded
 do
   cargo +stable test --locked --manifest-path "$manifest" --no-default-features --features "$feature"
   for target in x86_64-unknown-none aarch64-unknown-none
@@ -31,8 +31,9 @@ do
 done
 ```
 
-このディレクトリの `Cargo.lock` を使います。通常依存は `stm` の `macros`、選択した方式の
-`stm-backends`、`stm-spi` です。`explicit-layout` は使いません。
+このディレクトリの `Cargo.lock` を使います。STM の直接依存は [`effect-stm`](../../crates/effect-stm/README.md) だけです。
+固定容量では実行時に `stm`、選択した方式の `stm-backends`、`stm-spi` を使い、
+アロケータは不要です。`explicit-layout` は使いません。
 Awkernel でのタスク生成、計時、QEMU での競合やプリエンプションの検査は M7 で行います。
 
 初期構成と検査項目は[実装計画の第8節](../../plan/rust_stm_implementation_plan.md#8-no_stdとawkernelへの移植)を参照してください。
@@ -91,3 +92,24 @@ Awkernel のリビジョン `e9ef59c88f6c232f633e6d9dcd1cbf9990bf743d` で
 `invoke_preemption` は実行タスクの一覧を `Vec` に収集します。起床先の呼び出しを
 ディスパッチャに分けても、タスク生成、実行キュー、Future の自己起床を含むシステム全体の
 無割り当ては保証できません。実機に合わせて事前確保と起床処理の検証が必要です。
+
+## SS-STM での動的拡張
+
+区画を使う [journal](src/lib.rs) は既定の SS-STM に `alloc` を追加すると使えます。
+TL2 単独なら `--no-default-features --features alloc,tl2-bounded` を指定します。区画管理には64ビット atomic と実行環境が提供する
+アロケータが必要です。タスクから呼び出してください。
+
+[ホストの実行例](examples/growth.rs)では、空き不足で件数の加算が取り消された後に
+取引の外で1区画を追加します。同じ要求を再投入し、件数と記録が1件だけ増えたことを確認します。
+次のコマンドはホストでの模擬実行と、各ターゲット向けのライブラリ生成を行います。
+
+```sh
+set -eu
+manifest=ports/awkernel/Cargo.toml
+cargo +stable run --locked --manifest-path "$manifest" --features alloc --example growth
+for target in x86_64-unknown-none aarch64-unknown-none
+do
+  cargo +stable build --release --locked --manifest-path "$manifest" --target "$target" \
+    --features alloc
+done
+```

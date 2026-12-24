@@ -19,7 +19,7 @@ use stm_backends::{
 // the hidden stamps, registrations, and history words.
 fn initial<B: SegmentFixture>() -> (u64, u64) {
     match B::ID.split('-').next().unwrap() {
-        "tl2" | "norec" => (0, 0),
+        "ss" | "tl2" | "norec" => (0, 0),
         "dctl" | "dcotl" | "2plsf" => (1, 0),
         "multiverse" => (2, 2),
         _ => unreachable!(),
@@ -77,35 +77,36 @@ fn image<B: SegmentFixture, const N: usize, const S: usize>(
     let (counter, fixed) = B::fixed_image(&db.store.fixed);
     let cells = |v: &Vec<B::Cell>| (v.as_ptr().addr(), v.iter().map(B::cell_image).collect());
     let table = &db.store.table;
-    let pending = db.pending.lock().unwrap_or_else(|e| e.into_inner());
-    Image {
-        counter,
-        fixed,
-        table: (table.owner, table.width, table.segments.as_ptr().addr()),
-        segments: table
-            .segments
-            .iter()
-            .filter_map(|d| d.cells.borrow().as_ref().map(cells))
-            .collect(),
-        pending: pending.as_ref().map(|p| {
-            let (cause, prepared, fresh) = match &p.phase {
-                Phase::Reserved => (None, None, None),
-                Phase::Prepared(v, h, c) => (
-                    Some(*c),
-                    Some(cells(v)),
-                    h.as_ref().map(|a| (a.as_ptr().addr(), a.clone())),
-                ),
-                Phase::Cancel(c) => (Some(*c), None, None),
-            };
-            PendingImage {
-                key: p.key,
-                maintained: p.maintained,
-                cause,
-                prepared,
-                fresh,
-            }
-        }),
-    }
+    db.pending
+        .inspect(|pending| Image {
+            counter,
+            fixed,
+            table: (table.owner, table.width, table.segments.as_ptr().addr()),
+            segments: table
+                .segments
+                .iter()
+                .filter_map(|d| d.cells.borrow().as_ref().map(cells))
+                .collect(),
+            pending: pending.as_ref().map(|p| {
+                let (cause, prepared, fresh) = match &p.phase {
+                    Phase::Reserved => (None, None, None),
+                    Phase::Prepared(v, h, c) => (
+                        Some(*c),
+                        Some(cells(v)),
+                        h.as_ref().map(|a| (a.as_ptr().addr(), a.clone())),
+                    ),
+                    Phase::Cancel(c) => (Some(*c), None, None),
+                };
+                PendingImage {
+                    key: p.key,
+                    maintained: p.maintained,
+                    cause,
+                    prepared,
+                    fresh,
+                }
+            }),
+        })
+        .unwrap()
 }
 
 fn rebase<B: SegmentFixture, const N: usize, const S: usize>(
@@ -693,7 +694,11 @@ fn rejection<B: SegmentFixture>(
     let ptr = p.cells.as_ptr();
     p.park().unwrap();
     let expected = image(&db);
-    assert_ne!(expected.counter, 0);
+    if B::ID.starts_with("ss-stm") {
+        assert_eq!(expected.counter, 0);
+    } else {
+        assert_ne!(expected.counter, 0);
+    }
     if !B::ID.starts_with("2plsf-") {
         let initial = initial::<B>().1;
         assert_ne!(expected.fixed[RESERVED].1, initial);
@@ -778,6 +783,12 @@ fn rejection<B: SegmentFixture>(
 
 #[test]
 fn failed_checks_prevent_all_resets_and_retrieval() {
+    rejection::<stm_backends::SsStm>(model::ss_stm_locked_cell, model::ss_stm_locked_prefix);
+    #[cfg(feature = "version64")]
+    rejection::<stm_backends::SsStmWide>(
+        model::ss_stm_wide_locked_cell,
+        model::ss_stm_wide_locked_prefix,
+    );
     rejection::<Tl2>(model::tl2_locked_cell, model::tl2_locked_prefix);
     #[cfg(feature = "version64")]
     rejection::<Tl2Wide>(model::tl2_wide_locked_cell, model::tl2_wide_locked_prefix);
@@ -831,27 +842,29 @@ fn poison_forgotten_borrows_and_stranded_rights_stop_maintenance() {
         p.park().unwrap();
         let poisoned = catch_unwind(std::panic::AssertUnwindSafe(|| {
             if poison_table {
-                let _table = db.store.table.issued.try_lock().unwrap();
-                panic!("table");
+                db.store.table.issued.try_with(|_| panic!("table")).unwrap();
             }
-            let _pending = db.pending.try_lock().unwrap();
-            panic!("pending");
+            db.pending.try_with(|_| panic!("pending")).unwrap();
         }));
         assert!(poisoned.is_err());
         rejected(&mut db, RebaseError::Poisoned);
         assert_eq!(db.resume_growth().err(), Some(RebaseError::Poisoned));
-        let pending = db.pending.get_mut().unwrap_or_else(|e| e.into_inner());
-        let Phase::Prepared(cells, _, _) = &pending.as_ref().unwrap().phase else {
-            panic!()
-        };
-        assert_eq!(cells.as_ptr(), ptr);
+        db.pending
+            .inspect(|pending| {
+                let Phase::Prepared(cells, _, _) = &pending.as_ref().unwrap().phase else {
+                    panic!()
+                };
+                assert_eq!(cells.as_ptr(), ptr);
+            })
+            .unwrap();
     }
     let mut db = fresh::<Tl2>();
     let p = reserve(&db, &mut m).prepare(&mut m).unwrap();
     let ptr = p.cells.as_ptr();
     let poisoned = catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _pending = db.pending.try_lock().unwrap();
-        panic!("pending before park");
+        db.pending
+            .try_with(|_| panic!("pending before park"))
+            .unwrap();
     }));
     assert!(poisoned.is_err());
     let p = p.park().unwrap_err();
@@ -879,7 +892,7 @@ fn owner_space_includes_only_one_parked_descriptor() {
             "{} owner {}, pending {}, fixed H {}, segment {}",
             B::ID,
             size_of::<Db<B>>(),
-            size_of::<std::sync::Mutex<Option<Pending<B::Cell>>>>(),
+            size_of::<effect_stm_sync::TryMutex<Option<Pending<B::Cell>>>>(),
             size_of::<Db<B>>() + 2 * (size_of::<Descriptor<B::Cell>>() + size_of::<Vec<u32>>()),
             6 * size_of::<B::Cell>()
         );
@@ -1036,7 +1049,7 @@ mod writer_ids {
             assert_eq!(image(&db), reserved);
             assert_eq!(db.store.table.current().published(), 1);
             assert!(db.store.table.segments[1].cells.borrow().is_none());
-            assert_eq!(db.history.lock().unwrap().len(), 1);
+            assert_eq!(db.history.try_lock().unwrap().len(), 1);
 
             if cancel {
                 let report = failure.prepared.cancel(&mut blocked);
@@ -1061,7 +1074,7 @@ mod writer_ids {
                 next.cancel(&mut issued).result.unwrap();
             } else {
                 single(failure.prepared.publish(&mut issued)).unwrap();
-                assert_eq!(db.history.lock().unwrap()[1].as_ptr(), history);
+                assert_eq!(db.history.try_lock().unwrap()[1].as_ptr(), history);
             }
             assert_eq!((blocked.probe.allocations, blocked.probe.histories), (0, 0));
             assert_eq!((issued.probe.allocations, issued.probe.histories), (1, 1));
@@ -1085,5 +1098,38 @@ mod writer_ids {
             recovery::<<DctlWideWithCounters as FixedFixture>::Instrumented<Issuer>>();
             recovery::<<DcotlWideWithCounters as FixedFixture>::Instrumented<Issuer>>();
         }
+    }
+}
+
+#[test]
+fn ss_stm_exhaustion_is_local_to_the_reservation_word() {
+    fn check<B: SegmentFixture>() {
+        let mut db = fresh::<B>();
+        // Only this cell is one publication away from exhaustion.
+        write(&db, RESERVED, 0);
+        let mut m = manager::<B>();
+        let r = single(db.reserve(shortage(&db), &mut m)).unwrap().unwrap();
+        let p = r.prepare(&mut m).unwrap();
+        let ptr = p.cells.as_ptr();
+        let before = image(&db);
+        let failed = fail_publication(p, &mut m);
+        assert_eq!(image(&db), before);
+        B::check_segment(&failed.prepared.cells, true).unwrap();
+        failed.prepared.park().unwrap();
+        rebase(&mut db);
+        let Some(Resumed::Prepared(p)) = db.resume_growth().unwrap() else {
+            panic!("missing prepared segment");
+        };
+        assert_eq!(p.cells.as_ptr(), ptr);
+        single(p.publish(&mut m)).unwrap();
+        published(&db, ptr);
+        assert_eq!(m.probe.allocations, 1);
+    }
+    check::<stm_backends::SsStm>();
+    check::<stm_backends::SsStmBase>();
+    #[cfg(feature = "version64")]
+    {
+        check::<stm_backends::SsStmWide>();
+        check::<stm_backends::SsStmBaseWide>();
     }
 }

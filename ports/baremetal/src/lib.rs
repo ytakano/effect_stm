@@ -3,12 +3,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use stm::{
+use effect_stm::{
     Backend, Policy,
     containers::{Report, Result},
 };
 
-stm::stm_module! {
+effect_stm::stm_module! {
     pub mod bank {
         pub shared {
             balances: [u32; 2] = [1000, 500],
@@ -51,24 +51,30 @@ pub fn trial<B: Backend>() -> Result<Trial> {
     })
 }
 
+#[cfg(feature = "ss-stm")]
+pub fn ss_stm() -> Result<Trial> {
+    trial::<effect_stm::backends::SsStm>()
+}
+
 #[cfg(feature = "global-try")]
 pub fn global() -> Result<Trial> {
-    trial::<stm_backends::GlobalLock>()
+    trial::<effect_stm::backends::GlobalLock>()
 }
 
 #[cfg(feature = "tl2-bounded")]
 pub fn tl2() -> Result<Trial> {
-    trial::<stm_backends::Tl2>()
+    trial::<effect_stm::backends::Tl2>()
 }
 
 #[cfg(feature = "norec-bounded")]
 pub fn norec() -> Result<Trial> {
-    trial::<stm_backends::Norec>()
+    trial::<effect_stm::backends::Norec>()
 }
 
 #[cfg(all(
     test,
     any(
+        feature = "ss-stm",
         feature = "global-try",
         feature = "tl2-bounded",
         feature = "norec-bounded"
@@ -76,7 +82,7 @@ pub fn norec() -> Result<Trial> {
 ))]
 mod tests {
     use super::*;
-    use stm::{Fault, containers::Failure};
+    use effect_stm::{Fault, containers::Failure};
 
     fn check(run: fn() -> Result<Trial>) {
         let outcome = run().unwrap();
@@ -93,6 +99,8 @@ mod tests {
 
     #[test]
     fn abort_then_reuse() {
+        #[cfg(feature = "ss-stm")]
+        check(ss_stm);
         #[cfg(feature = "global-try")]
         check(global);
         #[cfg(feature = "tl2-bounded")]
@@ -107,5 +115,11 @@ pub mod events;
 /// Bare-metal smoke entry point for a board or emulator harness.
 #[cfg(feature = "global-try")]
 pub fn wait_global() -> bool {
-    events::trial::<stm_backends::GlobalLock>() == Ok(true)
+    events::trial::<effect_stm::backends::GlobalLock>() == Ok(true)
+}
+
+/// Bare-metal smoke entry point using the default backend.
+#[cfg(feature = "ss-stm")]
+pub fn wait_ss_stm() -> bool {
+    events::trial::<effect_stm::backends::SsStm>() == Ok(true)
 }

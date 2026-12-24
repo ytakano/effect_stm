@@ -16,7 +16,7 @@ pub use program::trim::{Spare, TrimManager, TrimOutcome};
 mod tests;
 
 use super::*;
-use std::{fmt, ops::ControlFlow};
+use core::{fmt, ops::ControlFlow};
 use stm::{Error, NoWait, Notify, Policy, SegmentedError};
 use stm_spi::{Counters, Fault};
 
@@ -233,7 +233,7 @@ pub type PrepareResult<'a, O, J = NoWait> = Result<Prepared<'a, O, J>, CancelRep
 ///
 /// ```compile_fail,E0382
 /// use stm_backends::Tl2;
-/// use stm_host::{Manager, spi::PoolStore, Reservation};
+/// use stm_alloc::{Manager, spi::PoolStore, Reservation};
 /// fn duplicate(r: Reservation<'_, PoolStore<Tl2,14,2,1>>, cx: &mut Manager<Tl2>) {
 ///     let prepared = r.prepare(cx);
 ///     let _ = r.cancel(cx);
@@ -259,7 +259,7 @@ pub struct Prepared<'a, O: PoolOwner, J = NoWait> {
 ///
 /// ```compile_fail,E0599
 /// use stm_backends::Tl2;
-/// use stm_host::{Cancellation, Manager, spi::PoolStore};
+/// use stm_alloc::{Cancellation, Manager, spi::PoolStore};
 /// fn restart(r: Cancellation<'_, PoolStore<Tl2,14,2,1>>, cx: &mut Manager<Tl2>) {
 ///     let _ = r.publish(cx);
 /// }

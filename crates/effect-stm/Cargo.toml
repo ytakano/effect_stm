@@ -1,0 +1,41 @@
+[package]
+name = "effect-stm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Bounded software transactional memory with a checked transaction DSL"
+
+[features]
+default = ["ss-stm"]
+alloc = ["dep:stm-alloc"]
+std = ["alloc", "dep:stm-host", "delegation"]
+delegation = ["dep:stm-delegation"]
+
+ss-stm = ["stm-backends/ss-stm"]
+global = ["stm-backends/global-try"]
+tl2 = ["stm-backends/tl2-bounded"]
+norec = ["stm-backends/norec-bounded"]
+dctl = ["stm-backends/dctl-bounded"]
+dcotl = ["stm-backends/dcotl-bounded"]
+2plsf = ["stm-backends/2plsf-bounded"]
+multiverse = ["stm-backends/multiverse-bounded"]
+all-backends = ["ss-stm", "global", "tl2", "norec", "dctl", "dcotl", "2plsf", "multiverse"]
+
+version64 = ["stm-backends/version64", "stm-alloc?/version64", "stm-host?/version64"]
+explicit-layout = ["stm/explicit-layout"]
+free-list = ["stm/free-list"]
+indexed = ["stm/indexed"]
+bitmap = ["stm/bitmap"]
+hierarchical-bitmap = ["stm/hierarchical-bitmap"]
+worker-free-list = ["stm/worker-free-list"]
+
+[dependencies]
+stm = { workspace = true, features = ["macros"] }
+stm-backends.workspace = true
+stm-alloc = { workspace = true, optional = true }
+stm-host = { workspace = true, optional = true }
+stm-delegation = { workspace = true, optional = true }
+
+[lints]
+workspace = true

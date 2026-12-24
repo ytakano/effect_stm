@@ -15,7 +15,7 @@ DCOTL の区画版で成功率が低下した条件を[性能の判定](#性能�
 - [方式別試験](../../crates/stm-backends/src/dctl/rebase_tests.rs)は下位32ビットだけでは
   0・最大値・別の書き手を区別できない値を使い、同一版の可視性、自己ロック、途中失敗後の復元、
   ストア間の移動を検査した。[実行器と生成コード](../../crates/stm-conformance/tests/exhaustion.rs)では
-  競合後の終了理由と試行数、[ホスト](../../crates/stm-host/src/pool/growth/maintenance/tests.rs)では
+  競合後の終了理由と試行数、[ホスト](../../crates/stm-alloc/src/pool/growth/maintenance/tests.rs)では
   未公開区画・世代履歴の同一性、予算、取消しの元の原因と復旧を確認した。
 - `model` の通常検査は既定幅93件、両幅95件。固定長の `writer-aba`、区画版の `writers`、
   保守を挟む `late-writers` の保存済み選択列を両方式・両幅で各1件再生した。

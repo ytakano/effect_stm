@@ -326,12 +326,14 @@ macro_rules! matrix {
         #[test]
         fn $name() {
             sequences::<GlobalLock, $m>(|_| {});
+            sequences::<stm_backends::SsStm, $m>(rebase);
             sequences::<Tl2, $m>(rebase);
             sequences::<Norec, $m>(rebase);
             sequences::<Dctl, $m>(rebase);
             sequences::<Dcotl, $m>(rebase);
             sequences::<TwoPlsf, $m>(rebase);
             sequences::<Multiverse, $m>(rebase);
+            diagnostics::<stm_backends::SsStmWithCounters, $m>();
             diagnostics::<stm_backends::Tl2WithCounters, $m>();
             diagnostics::<stm_backends::NorecWithCounters, $m>();
             diagnostics::<stm_backends::DctlWithCounters, $m>();
@@ -340,12 +342,14 @@ macro_rules! matrix {
             diagnostics::<stm_backends::MultiverseWithCounters, $m>();
             #[cfg(feature = "version64")]
             {
+                sequences::<stm_backends::SsStmWide, $m>(rebase);
                 sequences::<stm_backends::Tl2Wide, $m>(rebase);
                 sequences::<stm_backends::NorecWide, $m>(rebase);
                 sequences::<stm_backends::DctlWide, $m>(rebase);
                 sequences::<stm_backends::DcotlWide, $m>(rebase);
                 sequences::<stm_backends::TwoPlsfWide, $m>(rebase);
                 sequences::<stm_backends::MultiverseWide, $m>(rebase);
+                diagnostics::<stm_backends::SsStmWideWithCounters, $m>();
                 diagnostics::<stm_backends::Tl2WideWithCounters, $m>();
                 diagnostics::<stm_backends::NorecWideWithCounters, $m>();
                 diagnostics::<stm_backends::DctlWideWithCounters, $m>();

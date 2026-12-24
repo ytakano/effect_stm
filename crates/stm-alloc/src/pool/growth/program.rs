@@ -77,94 +77,98 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, T, M: Se
     ) -> Outcome {
         let store = &self.store;
         let table = &store.table;
-        let mut issued = table.issued.try_lock().map_err(crate::begin_error)?;
-        let mut run = self.execution(
-            &mut issued,
-            state,
-            #[cfg(test)]
-            &mut manager.probe,
-        )?;
-        let Operation::Publish(key) = op else {
-            #[cfg(test)]
-            run.probe.begin()?;
-            let mut tx = B::begin_with_segments(
-                &store.fixed,
-                &mut manager.scratch,
-                table.view(run.published),
-            )?;
-            let result = run.body::<_, S, L>(&mut tx, op);
-            return run.finish(tx, result);
-        };
-        let prepared = prepared.ok_or(Failure::Rejected(GrowthError::Mismatch))?;
-        if key.owner != store.id
-            || key.id as usize != run.published
-            || run.published >= S
-            || prepared.cells.len() != store.width
-            || prepared.fresh.is_some() != (run.high == run.published)
-            || prepared
-                .fresh
-                .as_ref()
-                .is_some_and(|v| v.len() != L as usize)
-        {
-            return Err(Failure::Rejected(GrowthError::Mismatch));
-        }
-        let slot = &table.segments[run.published].cells;
-        let mut dest = slot
-            .try_borrow_mut()
-            .map_err(|_| Failure::Rejected(GrowthError::InProgress))?;
-        if dest.is_some() {
-            return Err(Failure::Rejected(GrowthError::Mismatch));
-        }
-        let next = run.candidate(run.published + 1)?;
-        *dest = Some(std::mem::take(&mut prepared.cells));
-        drop(dest);
-        // No early return from the staging scope. A failed begin or commit
-        // must restore the same allocation before the table borrow ends.
-        let outcome = (|| {
-            #[cfg(test)]
-            run.probe.begin()?;
-            let mut tx = B::begin_with_segments(
-                &store.fixed,
-                &mut manager.scratch,
-                table.view(next.published()),
-            )?;
-            let mut locked = None;
-            let result = run.body::<_, S, L>(&mut tx, op).and_then(|value| {
-                let history = self
-                    .history
-                    .try_lock()
-                    .map_err(lock_error)
-                    .map_err(Failure::Rejected)?;
-                if history.len() != run.high
-                    || history.capacity() < S
-                    || history
-                        .get(run.published)
+        table
+            .issued
+            .try_with(|issued| {
+                let mut run = self.execution(
+                    issued,
+                    state,
+                    #[cfg(test)]
+                    &mut manager.probe,
+                )?;
+                let Operation::Publish(key) = op else {
+                    #[cfg(test)]
+                    run.probe.begin()?;
+                    let mut tx = B::begin_with_segments(
+                        &store.fixed,
+                        &mut manager.scratch,
+                        table.view(run.published),
+                    )?;
+                    let result = run.body::<_, S, L>(&mut tx, op);
+                    return run.finish(tx, result);
+                };
+                let prepared = prepared.ok_or(Failure::Rejected(GrowthError::Mismatch))?;
+                if key.owner != store.id
+                    || key.id as usize != run.published
+                    || run.published >= S
+                    || prepared.cells.len() != store.width
+                    || prepared.fresh.is_some() != (run.high == run.published)
+                    || prepared
+                        .fresh
+                        .as_ref()
                         .is_some_and(|v| v.len() != L as usize)
                 {
                     return Err(Failure::Rejected(GrowthError::Mismatch));
                 }
-                locked = Some(history);
-                Ok(value)
-            });
-            let value = run.finish(tx, result)?;
-            if let Some(fresh) = prepared.fresh.take() {
-                locked.as_mut().expect("checked before commit").push(fresh);
-                self.high_water.store(run.high + 1, SeqCst);
-            }
-            #[cfg(test)]
-            run.probe.switch();
-            table.current.store(next.0, SeqCst);
-            #[cfg(feature = "pool-diagnostic")]
-            crate::pool_diagnostic::switch();
-            Ok(value)
-        })();
-        if outcome.is_err() {
-            prepared.cells = slot
-                .borrow_mut()
-                .take()
-                .expect("exclusively staged segment");
-        }
-        outcome
+                let slot = &table.segments[run.published].cells;
+                let mut dest = slot
+                    .try_borrow_mut()
+                    .map_err(|_| Failure::Rejected(GrowthError::InProgress))?;
+                if dest.is_some() {
+                    return Err(Failure::Rejected(GrowthError::Mismatch));
+                }
+                let next = run.candidate(run.published + 1)?;
+                *dest = Some(core::mem::take(&mut prepared.cells));
+                drop(dest);
+                // No early return from the staging scope. A failed begin or commit
+                // must restore the same allocation before the table borrow ends.
+                let outcome = (|| {
+                    #[cfg(test)]
+                    run.probe.begin()?;
+                    let mut tx = B::begin_with_segments(
+                        &store.fixed,
+                        &mut manager.scratch,
+                        table.view(next.published()),
+                    )?;
+                    let mut locked = None;
+                    let result = run.body::<_, S, L>(&mut tx, op).and_then(|value| {
+                        let history = self
+                            .history
+                            .try_lock()
+                            .map_err(lock_error)
+                            .map_err(Failure::Rejected)?;
+                        if history.len() != run.high
+                            || history.capacity() < S
+                            || history
+                                .get(run.published)
+                                .is_some_and(|v| v.len() != L as usize)
+                        {
+                            return Err(Failure::Rejected(GrowthError::Mismatch));
+                        }
+                        locked = Some(history);
+                        Ok(value)
+                    });
+                    let value = run.finish(tx, result)?;
+                    if let Some(fresh) = prepared.fresh.take() {
+                        locked.as_mut().expect("checked before commit").push(fresh);
+                        self.high_water.store(run.high + 1, SeqCst);
+                    }
+                    #[cfg(test)]
+                    run.probe.switch();
+                    table.current.store(next.0, SeqCst);
+                    #[cfg(feature = "pool-diagnostic")]
+                    crate::pool_diagnostic::switch();
+                    Ok(value)
+                })();
+                if outcome.is_err() {
+                    prepared.cells = slot
+                        .borrow_mut()
+                        .take()
+                        .expect("exclusively staged segment");
+                }
+                outcome
+            })
+            .map_err(crate::begin_error)?
     }
 }
 

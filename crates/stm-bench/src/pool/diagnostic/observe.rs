@@ -45,6 +45,7 @@ impl Geometry {
 }
 
 struct Batch {
+    last_root: Option<usize>,
     geometry: Geometry,
     records: Vec<Attempt>,
     start: usize,
@@ -62,6 +63,7 @@ pub fn begin(worker: usize, layout: Layout, capacity: usize) {
     std::hint::black_box(&mut records);
     records.clear();
     BATCH.replace(Some(Batch {
+        last_root: None,
         geometry: Geometry {
             layout,
             preferred: layout
@@ -130,9 +132,10 @@ pub fn end(native: Option<Counters>, attempts: u32, push: bool) -> Result<()> {
     })
 }
 
-fn record(attempt: Attempt) {
+fn record(attempt: Attempt, root: Option<usize>) {
     BATCH.with_borrow_mut(|batch| {
         if let Some(batch) = batch {
+            batch.last_root = root;
             batch.record(attempt);
         }
     });
@@ -147,6 +150,18 @@ fn drain<B: Backend, const R: usize, const W: usize>(
 ) -> Option<Geometry> {
     BATCH.with_borrow_mut(|batch| {
         let batch = batch.as_mut()?;
+        // A snapshot extension can fail on an earlier observation. The
+        // backend also knows the exact slot of commit-time conflicts.
+        if let Some(last) = batch.records[batch.start..].last_mut()
+            && matches!(
+                last.conflict,
+                Some(Conflict::Read | Conflict::WriteLock | Conflict::Validation)
+            )
+            && let Some(slot) = B::last_conflict_slot(&scratch.inner)
+        {
+            last.conflict_slot = Some(slot);
+            last.conflict_site = Some(batch.geometry.site(slot, batch.last_root));
+        }
         let native = B::take_counters(&mut scratch.inner);
         if let Some(c) = native {
             if let Some(last) = batch.records[batch.start..].last_mut() {
@@ -245,10 +260,13 @@ impl<B: SegmentedBackend> SegmentedBackend for Measured<B> {
                 attempt: Attempt::default(),
             }),
             Err(fault) => {
-                record(Attempt {
-                    conflict: conflict(fault),
-                    ..Attempt::default()
-                });
+                record(
+                    Attempt {
+                        conflict: conflict(fault),
+                        ..Attempt::default()
+                    },
+                    None,
+                );
                 Err(fault)
             }
         }
@@ -370,13 +388,13 @@ impl<T: spi::Attempt> spi::Attempt for Tx<'_, T> {
             self.attempt.conflict = conflict(fault);
             self.attempt.free_after = None;
         }
-        record(self.attempt);
+        record(self.attempt, self.root);
         result
     }
     fn abort(mut self) {
         self.inner.abort();
         self.attempt.free_after = None;
-        record(self.attempt);
+        record(self.attempt, self.root);
     }
 }
 
@@ -458,6 +476,50 @@ mod tests {
         assert_eq!(pop.search_nodes, 0);
         let json = serde_json::to_string(&data).unwrap();
         assert_eq!(serde_json::from_str::<Vec<Attempt>>(&json).unwrap(), data);
+    }
+
+    #[test]
+    fn ss_stm_reports_the_invalidated_observation_and_commit_slot() {
+        type D = Measured<stm_backends::SsStmWithCounters>;
+        let layout = Layout::new(Kind::WorkerFreeList(7), 4, 64, 8).unwrap();
+        let db = Store::<D, 20, 4>::try_new([0; 20], layout.segment_words(), &[]).unwrap();
+        let mut cx = D::scratch::<2, 1>();
+        begin(0, layout, 3);
+        for reason in [Conflict::Read, Conflict::Validation, Conflict::WriteLock] {
+            let mut tx = db.begin(&mut cx).unwrap();
+            tx.read(header::FREE).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut other = D::scratch::<0, 1>();
+                    let mut writer = db.begin(&mut other).unwrap();
+                    writer.write(header::FREE, 1).unwrap();
+                    writer.commit().unwrap();
+                });
+            });
+            if reason == Conflict::Read {
+                assert!(tx.read(header::HEAD).is_err());
+                tx.abort();
+            } else {
+                let slot = if reason == Conflict::Validation {
+                    header::HEAD
+                } else {
+                    header::FREE
+                };
+                tx.write(slot, 2).unwrap();
+                assert!(tx.commit().is_err());
+            }
+            end(D::take_counters(&mut cx), 1, true).unwrap();
+        }
+        let records = take();
+        for (a, reason) in
+            records
+                .iter()
+                .zip([Conflict::Read, Conflict::Validation, Conflict::WriteLock])
+        {
+            assert_eq!(a.conflict, Some(reason));
+            assert_eq!(a.conflict_slot, Some(header::FREE));
+            assert_eq!(a.conflict_site, Some(Site::Free));
+        }
     }
 
     #[test]

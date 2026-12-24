@@ -6,16 +6,17 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-version64 = ["stm-backends/version64"]
-test-hooks = []
-pool-diagnostic = []
+version64 = ["stm-alloc/version64", "stm-backends/version64"]
+test-hooks = ["stm-alloc/test-hooks"]
+pool-diagnostic = ["stm-alloc/pool-diagnostic"]
 
 [dependencies]
-atomic_refcell = "0.1.13"
+stm-alloc = { workspace = true, features = ["std"] }
 stm-spi.workspace = true
 stm.workspace = true
 
 [dev-dependencies]
+atomic_refcell = "0.1.14"
 stm-backends = { workspace = true, features = ["all-backends", "test-hooks"] }
 
 [lints]

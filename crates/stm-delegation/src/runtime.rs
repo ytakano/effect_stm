@@ -1,7 +1,7 @@
 use crate::{Adapter, BatchLayout, ConfigError, Group, RunReport, Selector, Worker, WorkerError};
 use stm::{
     Error, Policy,
-    dispatch::{BoundCall, Prepared, Report, Store},
+    dispatch::{BoundCall, GrowableError, GrowthReport, GrowthStore, Prepared, Report, Store},
 };
 
 /// Use the issuing worker's recent completions to enter and leave delegation.
@@ -30,7 +30,7 @@ impl Delegation for SingleKeyDelegation {
     const MULTI_KEY: bool = false;
 }
 
-/// Shared coordination and policy for a borrowed, generated fixed store.
+/// Shared coordination and policy for a borrowed, generated store.
 /// Workers start in direct mode. A successful handoff depends on continued
 /// progress by the leader. The attempt limit cannot bound the wait for a reply.
 pub struct Runtime<S: Store, P = AdaptiveParticipation, D: Delegation = MultiKeyDelegation> {
@@ -243,10 +243,48 @@ impl<S: Store, D: Delegation> RuntimeWorker<'_, S, D> {
         call: C,
     ) -> Result<RunReport<C::Output, S::Failure>, Error> {
         let request = call.prepare(&self.worker.group.adapter.store)?;
+        Ok(self.issue::<C>(request))
+    }
+
+    fn issue<C: BoundCall<S>>(
+        &mut self,
+        request: Prepared<S::Request>,
+    ) -> RunReport<C::Output, S::Failure> {
         let participate = self.delegation_enabled();
         let (report, role) = self.worker.run(&mut self.context, request, participate);
         self.selector.observe(&report, role);
-        Ok((report.map(C::decode), role))
+        (report.map(C::decode), role)
+    }
+}
+
+impl<S, D: Delegation> RuntimeWorker<'_, S, D>
+where
+    S: GrowthStore + Store<Failure = GrowableError<S::Shortage>>,
+{
+    /// Dispatch a bound call and manage any verified shortage on the issuer.
+    /// Only the immutable packet is shared. Each fresh submission accounts
+    /// for its own participation, including any initial failed attempt.
+    pub fn run_with_growth<C: BoundCall<S>, const R: usize, const W: usize>(
+        &mut self,
+        call: C,
+        manager: &mut S::Manager<R, W>,
+        growth: stm::segmented::GrowthPolicy,
+    ) -> Result<S::Output<C::Output, crate::Role>, Error> {
+        let store = self.worker.group.adapter.store;
+        let request = call.prepare(&store)?;
+        Ok(store.submit::<_, _, R, W>(
+            || {
+                let (report, role) = self.issue::<C>(request);
+                GrowthReport {
+                    result: report.result,
+                    attempts: report.attempts,
+                    conflicts: report.conflicts,
+                    role,
+                }
+            },
+            manager,
+            growth,
+        ))
     }
 }
 

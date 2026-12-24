@@ -168,7 +168,7 @@ def pool_table(path):
         require(reader.fieldnames == ["backend", "policy", "operation", "phase",
                                       "touched_bytes_below_return_address"], "wrong Pool header")
         rows = list(reader)
-    expected = itertools.product(BACKENDS, POLICIES, ("steady", "grow", "trim"), PHASES)
+    expected = itertools.product((*BACKENDS, "ss-stm"), POLICIES, ("steady", "grow", "trim"), PHASES)
     for row, key in zip(rows, expected, strict=True):
         require(tuple(row.values())[:-1] == key, "wrong Pool observation")
         depth(row["touched_bytes_below_return_address"])

@@ -63,6 +63,8 @@ fn main() {
             "src/pool.rs",
             "src/pool",
             "../stm-host/src",
+            "../stm-alloc/src",
+            "../effect-stm-sync/src",
             "../stm-workloads/src/pool_eval.rs",
             "../stm-backends/src",
             "../stm-spi/src",

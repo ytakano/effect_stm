@@ -201,7 +201,7 @@ pub(crate) fn check_counter_bound(id: &str, bits: u32, requests: u64, attempts: 
     let valid = match id {
         "global-try" => true,
         "tl2-bounded" => attempts <= max >> 1,
-        "norec-bounded" => requests <= (max - 1) / 2,
+        "norec-bounded" | "ss-stm" => requests <= (max - 1) / 2,
         "multiverse-bounded" => requests <= (max - 3) / 2,
         "2plsf-bounded" => attempts < max,
         // The initial clock is 1, and MAX is reserved for readers.
@@ -804,6 +804,7 @@ fn counter_limits_include_aborts_and_initial_stamps() {
         }
         for (id, bound) in [
             ("norec-bounded", (max - 1) / 2),
+            ("ss-stm", (max - 1) / 2),
             ("multiverse-bounded", (max - 3) / 2),
         ] {
             assert!(check_counter_bound(id, bits, bound, max).is_ok());

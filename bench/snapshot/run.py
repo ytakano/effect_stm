@@ -69,7 +69,9 @@ named-fields = []
 def fingerprint(root):
     digest = hashlib.sha256()
     paths = [root / "Cargo.toml", root / "Cargo.lock"]
-    for crate in CRATES + ["stm-macros", "stm-compiler", "stm-ir"]:
+    # Older comparison trees keep segmented storage in stm-host.
+    storage = [name for name in ("stm-alloc", "effect-stm-sync") if (root / "crates" / name).is_dir()]
+    for crate in CRATES + ["stm-macros", "stm-compiler", "stm-ir", *storage]:
         path = root / "crates" / crate
         paths += [path / "Cargo.toml", *sorted((path / "src").rglob("*.rs"))]
     for path in paths:

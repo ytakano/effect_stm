@@ -122,15 +122,12 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
     let header = stm_ir::SEGMENTED_HEADER_WORDS as usize;
     let (p, n, d) = m.store.layout();
     let (p, n, d) = (p as usize, n as usize, d as usize);
-    let fixed = m
-        .store
-        .shared_layout()
-        .is_some_and(|layout| layout.growable.is_none());
+    let shared = m.shared.is_some();
     let txs = m
         .transactions
         .iter()
         .zip(checked.arithmetic)
-        .map(|(tx, arithmetic)| transaction(tx, &m.store, &rt, arithmetic, fixed))
+        .map(|(tx, arithmetic)| transaction(tx, &m.store, &rt, arithmetic, shared))
         .collect::<TokenStream>();
     let controls = crate::generate::waiter_controls(&rt, quote!(self.1));
     let rebase = crate::generate::rebase_method(
@@ -195,7 +192,7 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
     };
     if m.shared.is_some() {
         let api = storage::emit(m, &rt);
-        let dispatch = fixed.then(|| dispatch::store(m, &rt));
+        let dispatch = dispatch::store(m, &rt);
         return quote! {
             pub mod #name {
                 use #rt::containers as __c;
@@ -794,7 +791,7 @@ fn transaction(
     store: &Store,
     rt: &TokenStream,
     arithmetic: Vec<Ty>,
-    fixed: bool,
+    shared: bool,
 ) -> TokenStream {
     let name = &tx.name;
     let args = (0..tx.args.len()).map(arg).collect::<Vec<_>>();
@@ -804,9 +801,9 @@ fn transaction(
         .map(|&t| ty(t, store.definitions()))
         .collect::<Vec<_>>();
     let output = ty(tx.output, store.definitions());
-    // A fixed module's private dispatch table can rebuild the original call.
+    // A shared module's private dispatch table can rebuild the original call.
     // Neither the table nor the fields are visible outside the DSL module.
-    let scope = if fixed {
+    let scope = if shared {
         quote!(pub(super))
     } else {
         TokenStream::new()

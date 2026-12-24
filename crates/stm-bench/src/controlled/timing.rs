@@ -98,6 +98,9 @@ enum Suite {
 #[serde(deny_unknown_fields)]
 struct Settings {
     suite: Suite,
+    #[cfg(feature = "pool-evaluation")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backends: Option<crate::pool::BackendSet>,
     source: Source,
     config: Config,
     workers: usize,
@@ -119,6 +122,11 @@ impl Settings {
         ensure!(
             self.suite == Suite::Smoke || self.workers == 7,
             "the selected suite requires seven worker cores"
+        );
+        #[cfg(feature = "pool-evaluation")]
+        ensure!(
+            self.suite == Suite::Pool || self.backends.is_none(),
+            "backend selection requires the pool suite"
         );
         if self.suite == Suite::Pool {
             ensure!(
@@ -155,6 +163,11 @@ impl Settings {
             "pool" => Suite::Pool,
             _ => bail!("expected smoke, compare, matrix or pool"),
         };
+        #[cfg(feature = "pool-evaluation")]
+        let backends = args
+            .remove("--backends")
+            .map(crate::pool::BackendSet::parse)
+            .transpose()?;
         let source = match args.remove("--clock").unwrap_or("tsc") {
             "instant" => Source::Instant,
             "tsc" => Source::Tsc,
@@ -204,6 +217,8 @@ impl Settings {
         ensure!(args.is_empty(), "unknown options {args:?}");
         let settings = Self {
             suite,
+            #[cfg(feature = "pool-evaluation")]
+            backends,
             source,
             config,
             workers,
@@ -274,13 +289,10 @@ impl Settings {
                 check_q(c, q)?;
                 add(Some(c), None, q);
             }
+            #[cfg(feature = "pool-evaluation")]
             if self.suite == Suite::Pool {
-                let mut backends = BACKENDS;
-                backends.rotate_left(i % 5);
-                if i >= 5 {
-                    backends.reverse();
-                }
-                for backend in backends {
+                let backends = self.backends.unwrap_or(crate::pool::BackendSet::Legacy);
+                for backend in backends.order(i) {
                     add(None, Some(backend.to_string()), self.q);
                 }
             }
@@ -733,7 +745,7 @@ pub(super) fn command(options: &[String]) -> Result<()> {
             report::verify(&Plan::read(dir)?, dir)
         }
         _ => bail!(
-            "controlled clock run --out DIR [--clock tsc|instant] [--suite smoke|compare|matrix|pool] [--workers N] [--requests N] [--repetitions 1..6] [--interval-ms N] [--max-width-ns N] [--fixed-error-ns N] [--tolerance-ppm N] [--control-cpu N --worker-cpus LIST] | verify DIR | summarize DIR --out NEW.json | resume DIR --out NEW"
+            "controlled clock run --out DIR [--clock tsc|instant] [--suite smoke|compare|matrix|pool] [--backends legacy|ss-stm|all] [--workers N] [--requests N] [--repetitions 1..6] [--interval-ms N] [--max-width-ns N] [--fixed-error-ns N] [--tolerance-ppm N] [--control-cpu N --worker-cpus LIST] | verify DIR | summarize DIR --out NEW.json | resume DIR --out NEW"
         ),
     }
 }

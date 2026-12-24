@@ -14,6 +14,17 @@ pub trait Destinations<C> {
         C: 'a;
 }
 
+/// Logical destination of an entry in a backend's write or release log.
+pub trait Slot {
+    fn slot(&self) -> usize;
+}
+
+impl<M> Slot for Entry<M> {
+    fn slot(&self) -> usize {
+        self.slot
+    }
+}
+
 pub trait Layout<C> {
     #[cfg(feature = "2plsf-bounded")]
     const SEGMENTED: bool;
@@ -22,10 +33,10 @@ pub trait Layout<C> {
     -> Result<impl Deref<Target = C> + 'a, Fault>;
 
     /// Pin a nonempty log in unchanged order, including reader releases.
-    fn destinations<'a, const W: usize, M>(
+    fn destinations<'a, const W: usize, E: Slot>(
         &'a self,
         fixed: &'a [C],
-        entries: &[Entry<M>],
+        entries: &[E],
     ) -> Result<impl Destinations<C> + 'a, Fault>;
 }
 
@@ -54,10 +65,10 @@ impl<C> Layout<C> for () {
     }
 
     #[inline]
-    fn destinations<'a, const W: usize, M>(
+    fn destinations<'a, const W: usize, E: Slot>(
         &'a self,
         fixed: &'a [C],
-        _: &[Entry<M>],
+        _: &[E],
     ) -> Result<impl Destinations<C> + 'a, Fault> {
         Ok(fixed)
     }
@@ -115,14 +126,14 @@ impl<C, G: SegmentGuard<C>> Layout<C> for Segments<G> {
         }
     }
 
-    fn destinations<'a, const W: usize, M>(
+    fn destinations<'a, const W: usize, E: Slot>(
         &'a self,
         fixed: &'a [C],
-        entries: &[Entry<M>],
+        entries: &[E],
     ) -> Result<impl Destinations<C> + 'a, Fault> {
         let mut pins = [const { None }; W];
         for (dst, entry) in pins.iter_mut().zip(entries) {
-            *dst = Some(self.get(fixed, entry.slot)?);
+            *dst = Some(self.get(fixed, entry.slot())?);
         }
         Ok(pins)
     }

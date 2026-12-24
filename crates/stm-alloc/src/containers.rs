@@ -3,6 +3,7 @@
 use crate::{
     GrowthError, GrowthRun, Host, InitError, Management, ManagementBounds, PoolStore, SizedManager,
 };
+use alloc::vec::Vec;
 use stm::{
     Notify, PoolOwner,
     containers::{Context, Factory, Failure, Image, Layout, Managed, Result, Shared, Storage},
@@ -111,7 +112,7 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D:
         published: usize,
         budget: u64,
         symbols: u64,
-    ) -> std::result::Result<Self, InitError> {
+    ) -> core::result::Result<Self, InitError> {
         if layout.prefix.checked_add(header::WORDS) != Some(N)
             || S.checked_mul(L as usize) != Some(layout.capacity)
             || D != layout.width
@@ -134,7 +135,7 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D:
     fn trim_bounds(published: usize) -> Option<ManagementBounds> {
         Pool::<B, N, S, L, D>::trim_bounds(published)
     }
-    fn recover(self) -> std::result::Result<Self::Values, GrowthError> {
+    fn recover(self) -> core::result::Result<Self::Values, GrowthError> {
         let (prefix, pages) = self.pool.into_pages()?;
         Ok(Recovered {
             prefix,

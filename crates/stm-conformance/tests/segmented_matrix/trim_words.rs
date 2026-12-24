@@ -116,6 +116,7 @@ fn partial_leaf_and_parent_after_removal() {
                 hierarchy::<B>();
             }
             check::<GlobalLock>();
+            check::<stm_backends::SsStm>();
             check::<Tl2>();
             check::<Norec>();
             check::<Dctl>();
@@ -124,6 +125,7 @@ fn partial_leaf_and_parent_after_removal() {
             check::<Multiverse>();
             #[cfg(feature = "version64")]
             {
+                check::<stm_backends::SsStmWide>();
                 check::<stm_backends::Tl2Wide>();
                 check::<stm_backends::NorecWide>();
                 check::<stm_backends::DctlWide>();

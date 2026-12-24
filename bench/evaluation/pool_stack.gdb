@@ -7,7 +7,7 @@ import itertools
 
 # Match the order in pool/engine/stack.rs. Use a new working directory.
 backends = ["global-try", "tl2-bounded", "norec-bounded", "dctl-bounded",
-            "dcotl-bounded", "2plsf-bounded", "multiverse-bounded"]
+            "dcotl-bounded", "2plsf-bounded", "multiverse-bounded", "ss-stm"]
 policies = ["free-list", "indexed", "bitmap", "worker-free-list", "hierarchical-bitmap"]
 gdb.execute("break *'stm_bench::pool::engine::stack::marker'")
 gdb.execute("run pool stack")

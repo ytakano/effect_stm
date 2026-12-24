@@ -1,6 +1,8 @@
 # STM バックエンドの選択と実装
 
-`stm-backends` の feature で方式を選び、[`pub shared`](../../docs/shared.md) から生成された `Stm` に型を渡す。
+アプリケーションでは [`effect-stm` の feature](../effect-stm/README.md#バックエンドを選ぶ) で方式を選ぶ。
+例えば `tl2` で `effect_stm::backends::Tl2` が使える。以下の表は内部クレート `stm-backends` の feature と計測 ID を示す。
+[`pub shared`](../../docs/shared.md) から生成された `Stm` に型を渡す。
 ストア作成後は同じ方式を使い、各ワーカーが自分の `Context` を使い回す。
 最初の3方式の手順は[実装計画 §5.1〜5.4](../../plan/rust_stm_implementation_plan.md#5-各バックエンドの実装仕様)、
 試験は[履歴検査と再生](../stm-conformance/README.md)、計測は[短縮試験と G05](../../bench/README.md)を参照。
@@ -14,7 +16,7 @@
 | `dcotl-bounded` | `Dcotl` | `DcotlWithCounters` |
 | `2plsf-bounded` | `TwoPlsf` | `TwoPlsfWithCounters` |
 | `multiverse-bounded` | `Multiverse` | `MultiverseWithCounters` |
-| `ss-stm` | [`SsStm`](#固定長の-ss-stm) | なし |
+| `ss-stm` | [`SsStm`](#固定長の-ss-stm) | `SsStmWithCounters` |
 | `ss-stm`（ID は `ss-stm-base`） | `SsStmBase` | なし |
 
 `all-backends` で全方式を選べる。通常の計測では診断用の型を使わない。
@@ -53,7 +55,7 @@ fn main() -> Result<(), Failure> {
 生成側が初回の `begin` を含む上限まで同じ入力でやり直す。
 未完了のガードを破棄すると取得済みの資源を解放する。強制終了やガードの意図的なリークからの復旧は保証しない。
 
-固定長の全方式と既存7方式の区画版は [`BranchWrites`](../stm-spi/src/attempt_log.rs) に対応する。
+全8方式の固定長版と区画版は [`BranchWrites`](../stm-spi/src/attempt_log.rs) に対応する。
 [`or_else`](../../docs/or_else.md) の切替では、整列前の書込ログの値と長さを復元する。
 左の読取記録と検証義務を残し、ロックや参加状態は同じ試行の規則に従う。
 入口の書込数 p に対して保存と各復元は O(1+p)。復元は最大2回で、追加の共有アクセスや CAS はない。
@@ -70,12 +72,12 @@ CPU がその操作を実現するために要する命令数や実時間の上�
 
 ## 固定部と区画を一括更新する
 
-上表の Global Lock から Multiverse までの7方式の通常型と、Global Lock を除く6方式の診断型が
+上表の全8方式の通常型、`SsStmBase` と、Global Lock を除く7方式の診断型が
 [`SegmentedBackend`](../stm-spi/src/segmented.rs) を実装する。
-ホストでは [`#[growable]` と `stm_host::Host`](../stm-host/README.md) を使う。
+アロケータと64ビット atomic がある環境では [`#[growable]` と `effect_stm::alloc::Host`](../../docs/shared.md#ホストでの拡張と回復) を使う。
 固定部 N₀ セルと、幅 M セルの公開済み K 区画を論理的に連結し、N = N₀ + KM とする。
 区画 j の位置 i はスロット N₀ + jM + i で、読取、重複判定、候補値の観測、ロック順に同じ番号を使う。
-すべての区画に共通の時計や登録表は固定部に1組だけ置き、全領域の操作を一つのログで確定する。
+共有時計や登録表を使う方式ではそれらを固定部に1組だけ置き、全領域の操作を一つのログで確定する。
 
 通常試行は公開範囲のスナップショットを1回取得し、STM の解放が終わるまで保持する。
 表の取得競合は開始失敗で、方式内部の時計や登録を操作しない。動的 Pool では取得成功後に
@@ -106,6 +108,7 @@ CPU がその操作を実現するために要する命令数や実時間の上�
 | 方式 | 1セルの語数 | ストア共通 | ログ項目の追加情報と作業領域固有の状態 | 区画版の宛先数 |
 |---|---:|---:|---|---:|
 | Global Lock | 1 | 1 | なし | W |
+| SS-STM | 2 | 識別用の1バイト | 読取に版とロック状態、書込に既読位置と旧版、作業領域に競合位置と通常型の履歴 | W |
 | TL2 | 2 | 1 | 読取・書込とも版付きロック1語 | W |
 | NOrec | 1 | 1 | なし | W |
 | DCTL・DCOTL | 3 | 1 | 読取・書込とも版と書き手の2語、作業領域に ID 1語 | W |
@@ -125,14 +128,15 @@ O(W)、2PLSF では O(R+W) 加わる。固定長版には両配列を置かな�
 通常試行には全区画走査もヒープ割当もない。拡張は予約・公開・取消し・再投入のうち実際に行う各要求に
 取引外の確保、O(M) の初期化、必要な解放を加える。アロケータの待ち時間は含まない。
 
-Global Lock 以外の6方式で [所有者の排他保守](../stm-host/README.md#区画版の排他保守と再開) が使える。
+Global Lock 以外の7方式で [所有者の排他保守](../stm-host/README.md#区画版の排他保守と再開) が使える。
 全利用者を停止して保留中の権利を所有者に移し、旧表を含む利用者の残存がないことを確認する。
 準備済み・公開済みの区画と固定部をすべて検査してから
 方式別の初期化を行う。準備済みの実体は初期メタデータを検査するだけで保持する。
+SS-STM は固定部と全公開区画の各セルの版を0に戻す。
 DCTL・DCOTL は確定セルの版と書き手を0、時計を1に戻し、ID を保持する。
 2PLSF は全登録・通知と両ロック語が空なら順位時計だけを1に戻す。
 Multiverse は登録のない偶数状態でシーケンスと全開始版を2、全旧版の各3語を0に戻す。
-予約数 Q が0か1のとき、所有者による区画表の検査を除いた追加4方式の保守は
+予約数 Q が0か1のとき、所有者による区画表の検査を除いた SS-STM と追加4方式の保守は
 O(1 + N₀ + (K+Q)M)、追加スタック O(1)、割当0回。
 停止待ちに上限はない。診断の累積値は保守で変化しない。
 
@@ -183,7 +187,7 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 [`ss-stm`](src/ss_stm.rs) で `SsStm` と比較用の `SsStmBase` を使える。
 `version64` を併用すると `SsStmWide` と `SsStmBaseWide` も選べる。
 4型とも値は `AtomicU32`、セルごとの版付きロックは通常型で `AtomicU32`、Wide 型で `AtomicU64`。
-ストア全体で共有する時計はない。区画追加には対応しない。
+ストア全体で共有する時計はない。4型とも区画を追加できる。
 
 - 先読みした版と読取後の版の一致とロック解除を確認してから値を渡す。
   各読取の有効区間は版の先読み完了時点で重なる。新しいセルでは版を採取してから既読集合を再検証し、
@@ -202,6 +206,17 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 `SsStmBase` と `SsStmBaseWide` は同じ読取・コミット手順でこの待機と履歴を省く。
 [ホストの委譲](../stm-delegation/README.md)は4型すべてと既存7方式で選択できる。
 [ストア、作業領域とスタックの実測](../../bench/ss-stm/README.md)も参照。
+
+## 区画版の SS-STM
+
+固定部と全区画で上記の読取・コミット手順を使う。区画版の生成コードは表の世代を含め、
+先読みを行わず版の採取ごとに既読集合を再検証する。実行者の履歴による内部待機は固定長版に限る。
+書込みのある試行ではロック取得後、最初の値を書き戻す前に宛先を最大 W 件借用する。
+試行上限 A の1要求の時間は O(A(T(R+W)+W log(W+1))) で、区画管理と委譲の待ち時間は別途かかる。
+
+診断型 `SsStmWithCounters` と `SsStmWideWithCounters` は、ロック取得の CAS 試行、
+読取・コミット時の検証パス（空の検証も含む）、ログ探索と検証で調べた項目を数える。
+整列、書戻し、借用管理はこの走査数に含めない。通常型の作業領域には診断用カウンターを持たない。
 
 ## 固定長 TL2 の排他保守
 
@@ -708,7 +723,7 @@ cargo +stable test --locked -p stm-backends --no-default-features --features mul
 Global Lock は版を持たないため両幅で同じ型を使う。
 通常型の ID は従来の ID に `-64`、診断型は `-64-diagnostic` を付ける。
 同じバイナリ内で `Tl2` と `Tl2Wide` を異なるストアで使える。既存型は常に32ビット。
-区画版の固定部と全区画は一つの時計を共有する。排他保守の手順は版幅で変わらない。
+共有時計を持つ方式では固定部と全区画が一つの時計を共有する。排他保守の手順は版幅で変わらない。
 `version64` を有効にしても共有値とノードの世代の幅は変わらない。
 
 DCTL・DCOTL の `WRITER_ID_BITS` は版幅と等しい。既定型は32、Wide 型は64で、

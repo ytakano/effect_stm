@@ -200,3 +200,179 @@ fn exhaustion_is_terminal_until_exclusive_rebase_and_new_registration() {
         cycle::<model::SsStmBaseWide<TwoUpdates>>();
     }
 }
+
+stm::stm_module! {
+    pub mod journal {
+        pub shared {
+            count: u32 = 0,
+            #[growable]
+            items: List<u32, 65>,
+        }
+        pub transaction append(value: u32) -> u32 {
+            write(count, read(count) + 1);
+            items.push_back(value);
+            read(count)
+        }
+        pub transaction current() -> u32 { read(count) }
+    }
+}
+
+#[test]
+fn growth_is_explicit_and_foreign_requests_never_allocate() {
+    use journal::*;
+    use stm::dispatch::GrowableError;
+    use stm_host::{GrowthPolicy, GrowthStatus, Host, Manager};
+
+    fn check<B: stm::spi::SegmentedBackend>() {
+        let build = || {
+            let b = Stm::<B>::hosted(Host);
+            let budget = b.maximum_bytes().unwrap();
+            b.budget(budget).new().unwrap()
+        };
+        let db = build();
+        let other = build();
+        {
+            let rt = Runtime::builder(&db).max_attempts(8).build().unwrap();
+            let mut worker = rt.worker().unwrap();
+            let mut manager = Manager::<B>::new(Policy::max_attempts(8).unwrap()).unwrap();
+            let growth = GrowthPolicy {
+                max_additions: 1,
+                max_resubmissions: 1,
+            };
+            assert!(matches!(
+                worker.run_with_growth(append::bind(&other, 1).unwrap(), &mut manager, growth),
+                Err(Error::ForeignStore)
+            ));
+            let err = worker.run(append::bind(&db, 2).unwrap()).unwrap_err();
+            let GrowableError::PoolExhausted(shortage) = err else {
+                panic!("{err:?}")
+            };
+            assert!(matches!(
+                stm::SegmentedError::from(shortage),
+                stm::SegmentedError::PoolExhausted { required: 1, .. }
+            ));
+            assert_eq!(worker.run(current::bind(&db).unwrap()), Ok(0));
+            assert_eq!(db.management().storage_info().unwrap().published, 0);
+            assert_eq!(other.management().storage_info().unwrap().published, 0);
+            let run = worker
+                .run_with_growth(append::bind(&db, 3).unwrap(), &mut manager, growth)
+                .unwrap();
+            assert!(matches!(run.status, GrowthStatus::Complete));
+            assert_eq!((run.user.result, run.user.role), (Ok(1), Role::Solo));
+            assert_eq!((run.additions, run.resubmissions), (1, 1));
+            // DCTL and DCOTL can conflict on the manager's first publication.
+            let policy = Policy::max_attempts(8).unwrap();
+            let direct = stm_host::run_with_growth(
+                append::bind(&other, 3).unwrap(),
+                &mut Context::<B>::new(),
+                policy,
+                &mut Manager::<B>::new(policy).unwrap(),
+                growth,
+            );
+            assert_eq!(direct.user.result, Ok(1));
+            assert_eq!(run.user_counts, direct.user_counts);
+            assert_eq!(run.management_counts, direct.management_counts);
+            assert_eq!(worker.run(append::bind(&db, 4).unwrap()), Ok(2));
+        }
+        let values = db.into_values().unwrap();
+        assert_eq!(values.count, 2);
+        assert!(values.items().eq([3, 4]));
+    }
+    backends::for_backends!(segmented B => check::<B>());
+}
+
+#[test]
+fn single_key_growth_preserves_waiter_closure_and_avoids_spurious_allocation() {
+    use journal::*;
+    use stm::dispatch::GrowableError;
+    use stm_backends::SsStm;
+    use stm_delegation::SingleKeyDelegation;
+    use stm_host::{GrowthPolicy, GrowthStatus, Host, HostWaitPort, Manager};
+    let builder = Stm::<SsStm>::hosted(Host);
+    let budget = builder.maximum_bytes().unwrap();
+    let db = builder
+        .budget(budget)
+        .new()
+        .unwrap()
+        .with_waiters::<1, _>(HostWaitPort::new());
+    {
+        let runtime = Runtime::builder(&db)
+            .max_attempts(3)
+            .delegation(SingleKeyDelegation)
+            .build()
+            .unwrap();
+        let mut worker = runtime.worker().unwrap();
+        let mut manager = Manager::<SsStm>::new(Policy::max_attempts(3).unwrap()).unwrap();
+        let growth = GrowthPolicy {
+            max_additions: 1,
+            max_resubmissions: 1,
+        };
+        let run = worker
+            .run_with_growth(append::bind(&db, 42).unwrap(), &mut manager, growth)
+            .unwrap();
+        assert!(matches!(run.status, GrowthStatus::Complete));
+        assert_eq!((run.user.result, run.additions), (Ok(1), 1));
+        db.close_waiters();
+        let stopped = worker
+            .run_with_growth(append::bind(&db, 43).unwrap(), &mut manager, growth)
+            .unwrap();
+        assert_eq!(
+            stopped.user.result,
+            Err(GrowableError::Shared(SharedError::Stm(Error::WouldBlock)))
+        );
+        assert_eq!(
+            (
+                stopped.user_counts.attempts,
+                stopped.management_counts.attempts
+            ),
+            (0, 0)
+        );
+    }
+    let image = db.into_values().unwrap();
+    assert_eq!(image.count, 1);
+    assert!(image.items().eq([42]));
+}
+
+#[test]
+fn ss_stm_second_segment_preserves_mailboxes_and_survives_rebase() {
+    use journal::*;
+    use stm_backends::SsStm;
+    use stm_host::{GrowthPolicy, GrowthStatus, Host, Manager};
+    let builder = Stm::<SsStm>::hosted(Host);
+    let budget = builder.maximum_bytes().unwrap();
+    let mut db = builder.budget(budget).new().unwrap();
+    {
+        let runtime = Runtime::builder(&db)
+            .max_attempts(3)
+            .instruction_budget(append::K)
+            .build()
+            .unwrap();
+        let mut worker = runtime.worker().unwrap();
+        let bytes = runtime.allocated_bytes();
+        let mut manager = Manager::<SsStm>::new(Policy::max_attempts(3).unwrap()).unwrap();
+        let growth = GrowthPolicy {
+            max_additions: 1,
+            max_resubmissions: 1,
+        };
+        for id in 1..=65 {
+            let run = worker
+                .run_with_growth(append::bind(&db, id).unwrap(), &mut manager, growth)
+                .unwrap();
+            assert!(matches!(run.status, GrowthStatus::Complete));
+            assert_eq!(run.user.result, Ok(id));
+            let added = u32::from(id == 1 || id == 65);
+            assert_eq!((run.additions, run.resubmissions), (added, added));
+            assert_eq!(runtime.allocated_bytes(), bytes);
+        }
+    }
+    db.rebase().unwrap();
+    {
+        let rt = Runtime::builder(&db).max_attempts(3).build().unwrap();
+        assert_eq!(
+            rt.worker().unwrap().run(current::bind(&db).unwrap()),
+            Ok(65)
+        );
+    }
+    let values = db.into_values().unwrap();
+    assert!(values.items().eq(1..=65));
+}

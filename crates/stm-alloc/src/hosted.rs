@@ -50,12 +50,12 @@ impl<
 
 /// Shape-dependent costs for a generated layout. Computing them does not
 /// construct a store, issue an owner ID, or allocate an initial segment.
-pub struct Requirements<O>(std::marker::PhantomData<fn() -> O>);
+pub struct Requirements<O>(core::marker::PhantomData<fn() -> O>);
 
 pub const fn requirements<B: SegmentedBackend, D: Plan<B, Host>>(
     _layout: &D,
 ) -> Requirements<D::Owner> {
-    Requirements(std::marker::PhantomData)
+    Requirements(core::marker::PhantomData)
 }
 
 impl<

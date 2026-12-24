@@ -179,7 +179,7 @@ fn qualifies(key: &Key, rate: &Range, latency: &Range, success: &Range) -> bool 
                     .is_some_and(|x| (x - 1.).abs() + epsilon >= 0.10)))
 }
 
-fn aggregates(out: &Path, pairs: &Pairs, stage: Stage) -> Result<()> {
+fn aggregates(backends: BackendSet, out: &Path, pairs: &Pairs, stage: Stage) -> Result<()> {
     let mut table = BufWriter::new(File::create_new(out.join("summary.jsonl"))?);
     let mut cross = BufWriter::new(File::create_new(out.join("backends.jsonl"))?);
     let mut selection: BTreeMap<_, Vec<String>> = BTreeMap::new();
@@ -209,7 +209,7 @@ fn aggregates(out: &Path, pairs: &Pairs, stage: Stage) -> Result<()> {
             json!({"key":key,"planned":planned,"valid":records.len(),"missing":planned-records.len(),"rate_ratio":rate,"success_delta":success,
             "p95_ratio":latency,"p99_delta_ns":p99,"selected":selected})
         )?;
-        for &backend in &schedule::BACKENDS {
+        for &backend in backends.names() {
             if backend <= key.backend.as_str() {
                 continue;
             }
@@ -242,6 +242,7 @@ fn aggregates(out: &Path, pairs: &Pairs, stage: Stage) -> Result<()> {
         let choices: Vec<_> = selection
             .into_iter()
             .map(|((backend, condition), reasons)| schedule::Selection {
+                backends,
                 writer_id_bits: crate::writer::bits(&backend, 32),
                 backend,
                 condition,
@@ -265,13 +266,14 @@ pub(super) fn write(dirs: &[String], out: &Path) -> Result<()> {
         storage::check_tree(dir, &p)?;
         let key = (
             p.stage,
+            p.backends,
             p.env.placement_id()?,
             p.build.clone(),
             hash(&p.selection)?,
         );
         ensure!(
             experiment.get_or_insert_with(|| key.clone()) == &key,
-            "incompatible stages, placements, selections or builds"
+            "incompatible stages, backends, placements, selections or builds"
         );
         ensure!(
             binaries
@@ -282,11 +284,11 @@ pub(super) fn write(dirs: &[String], out: &Path) -> Result<()> {
         );
         ensure!(plans.insert(p.mode, (dir, p)).is_none(), "duplicate mode");
     }
-    let stage = experiment.context("missing results")?.0;
+    let (stage, backends, ..) = experiment.context("missing results")?;
     storage::create(out)?;
     let mut table = BufWriter::new(File::create_new(out.join("paired.jsonl"))?);
     let mut report = File::create_new(out.join("report.md"))?;
-    writeln!(report, "# I20 {stage:?}\n")?;
+    writeln!(report, "# I20 {stage:?} {backends:?}\n")?;
     let mut pairs = Pairs::new();
     let mut excluded = 0;
     let mut valid = 0;
@@ -364,7 +366,7 @@ pub(super) fn write(dirs: &[String], out: &Path) -> Result<()> {
         }
     }
     table.flush()?;
-    aggregates(out, &pairs, stage)?;
+    aggregates(backends, out, &pairs, stage)?;
     writeln!(
         report,
         "\n{valid} valid groups, {excluded} excluded groups."
@@ -631,7 +633,12 @@ mod tests {
             let metrics = a.report(&group, key.policy, row.elapsed_ns, &row.resources);
             let pair = Pair::new(&metrics, &m).unwrap();
             let records = (1..=10).map(|seed| (seed, pair)).collect();
-            aggregates(&out, &Pairs::from([(key.clone(), records)]), Stage::Main)?;
+            aggregates(
+                BackendSet::Legacy,
+                &out,
+                &Pairs::from([(key.clone(), records)]),
+                Stage::Main,
+            )?;
             let bytes = fs::read(out.join("selection.json"))?;
             assert_eq!(serde_json::from_slice::<Vec<Value>>(&bytes)?.len(), 1);
             selections.push(bytes);

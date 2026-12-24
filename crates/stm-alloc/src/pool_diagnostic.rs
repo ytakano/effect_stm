@@ -13,7 +13,7 @@ pub struct PoolTimestamps {
     pub release: Option<Instant>,
 }
 
-thread_local! {
+std::thread_local! {
     static TIMES: Cell<PoolTimestamps> = const { Cell::new(PoolTimestamps {
         commit: None, switch: None, release: None
     }) };

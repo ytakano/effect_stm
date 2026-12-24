@@ -14,16 +14,14 @@ Stable Rust、Edition 2024 を使う。例えばリポジトリ直下に独立�
 [workspace]
 
 [dependencies]
-stm = { path = "../crates/stm", features = ["macros"] }
-stm-backends = { path = "../crates/stm-backends", default-features = false, features = ["tl2-bounded"] }
+effect-stm = { path = "../crates/effect-stm" }
 ```
 
 各 Rust 例を別々の `src/main.rs` として `cargo +stable run` で実行できる。
 `Policy::max_attempts` は0を拒否する。1なら初回だけ、3なら初回と最大2回の競合再試行を許す。
 
 ```rust
-use stm::{Policy, stm_module};
-use stm_backends::Tl2;
+use effect_stm::prelude::*;
 
 stm_module! {
     pub mod counter {
@@ -37,9 +35,9 @@ stm_module! {
 }
 
 fn main() {
-    let db = counter::Stm::<Tl2>::new().unwrap();
-    let other = counter::Stm::<Tl2>::new().unwrap();
-    let mut cx = counter::Context::<Tl2>::new();
+    let db = counter::Stm::<SsStm>::new().unwrap();
+    let other = counter::Stm::<SsStm>::new().unwrap();
+    let mut cx = counter::Context::<SsStm>::new();
     let policy = Policy::max_attempts(3).unwrap();
     let call = counter::increment::bind(&db).unwrap();
     let report = call.run(&mut cx, policy);
@@ -59,8 +57,7 @@ fn main() {
 ここでは口座を実行時に与え、件数の既定値だけを使う。入金先でのオーバーフローは先行する出金も取り消す。
 
 ```rust
-use stm::{Fault, Policy, containers::Failure, stm_module};
-use stm_backends::Tl2;
+use effect_stm::prelude::*;
 
 stm_module! {
     pub mod bank {
@@ -85,11 +82,11 @@ stm_module! {
 
 fn main() {
     let balances = [1000, 500, u32::MAX];
-    let db = bank::Stm::<Tl2>::with_initial(bank::Initial {
+    let db = bank::Stm::<SsStm>::with_initial(bank::Initial {
         accounts: balances,
         ..Default::default()
     }).unwrap();
-    let mut cx = bank::Context::<Tl2>::new();
+    let mut cx = bank::Context::<SsStm>::new();
     let policy = Policy::max_attempts(3).unwrap();
     let mut send = |to| bank::transfer::bind(&db, 0, to, 100)
         .unwrap().run(&mut cx, policy).result;
@@ -145,8 +142,7 @@ fn main() {
 コピー・入出力・格納は NaN を含む全ビットを保ち、単項 `-` は符号ビットだけを反転する。
 
 ```rust
-use stm::{Policy, stm_module};
-use stm_backends::Tl2;
+use effect_stm::prelude::*;
 
 stm_module! {
     pub mod ratio {
@@ -159,8 +155,8 @@ stm_module! {
 }
 
 fn main() {
-    let db = ratio::Stm::<Tl2>::new().unwrap();
-    let mut cx = ratio::Context::<Tl2>::new();
+    let db = ratio::Stm::<SsStm>::new().unwrap();
+    let mut cx = ratio::Context::<SsStm>::new();
     let p = Policy::max_attempts(2).unwrap();
     let call = ratio::divide::bind(&db, 0.0, 0.0).unwrap();
     let report = call.run(&mut cx, p);
@@ -229,8 +225,7 @@ fn main() {
 同じプールの List 間ではノードをつなぎ替える。異なる領域間では値を移し、両方の変更を一緒に確定する。
 
 ```rust
-use stm::{Policy, containers::Failure, stm_module};
-use stm_backends::Tl2;
+use effect_stm::prelude::*;
 
 stm_module! {
     pub mod jobs {
@@ -253,8 +248,8 @@ stm_module! {
 }
 
 fn main() {
-    let db = jobs::Stm::<Tl2>::new().unwrap();
-    let mut cx = jobs::Context::<Tl2>::new();
+    let db = jobs::Stm::<SsStm>::new().unwrap();
+    let mut cx = jobs::Context::<SsStm>::new();
     let p = Policy::max_attempts(4).unwrap()
         .with_instruction_budget(jobs::register::K.max(jobs::enqueue::K));
     for id in [7, 8] {
@@ -276,15 +271,21 @@ fn main() {
 
 ## ホストでの拡張と回復
 
-依存に `stm-host = { path = "../crates/stm-host" }` を追加する。
+既定の SS-STM で区画を追加するには `alloc` を有効にする。`std` を指定した場合も利用できる。
+64ビット atomic とアロケータを備えた環境で使える。
+
+```toml
+effect-stm = { path = "../crates/effect-stm", features = ["alloc"] }
+```
+
 `#[growable(initial = I)]` は初期に I 件分の空きを見込む。要素の投入は取引で行う。
 `#[growable]` は I=0 と同じで、許容範囲は 0〜N。拡張対象は空きノードを共有する。
 通常の `run` は領域を追加しない。次の例では先にカウンターを書き、空き不足でその書込みも戻ることを確認する。
 
 ```rust
-use stm::{Policy, containers::Failure, stm_module};
-use stm_backends::Tl2;
-use stm_host::{GrowthPolicy, GrowthStatus, Host, Manager, run_with_growth};
+use effect_stm::{Policy, containers::Failure, stm_module};
+use effect_stm::backends::SsStm;
+use effect_stm::alloc::{GrowthPolicy, GrowthStatus, Host, Manager, run_with_growth};
 
 stm_module! {
     pub mod journal {
@@ -302,16 +303,16 @@ stm_module! {
 }
 
 fn main() {
-    let builder = journal::Stm::<Tl2>::hosted(Host);
+    let builder = journal::Stm::<SsStm>::hosted(Host);
     let budget = builder.maximum_bytes().unwrap();
     assert!(builder.initial_bytes().unwrap() < budget);
     let db = builder.budget(budget).new().unwrap();
-    let mut cx = journal::Context::<Tl2>::new();
+    let mut cx = journal::Context::<SsStm>::new();
     let p = Policy::max_attempts(3).unwrap().with_instruction_budget(journal::append::K);
     let call = journal::append::bind(&db, 42).unwrap();
     assert_eq!(call.run(&mut cx, p).result, Err(Failure::PoolExhausted));
     assert_eq!(db.management().storage_info().unwrap().published, 0);
-    let mut manager = Manager::<Tl2>::new(Policy::max_attempts(3).unwrap()).unwrap();
+    let mut manager = Manager::<SsStm>::new(Policy::max_attempts(3).unwrap()).unwrap();
     let limit = GrowthPolicy { max_additions: 1, max_resubmissions: 1 };
     let run = run_with_growth(call, &mut cx, p, &mut manager, limit);
     assert!(matches!(run.status, GrowthStatus::Complete));
@@ -333,6 +334,51 @@ fn main() {
   `Prepare` や `Publish` の失敗が返した権利を保持し、[再公開・取消しの手順](../crates/stm-host/README.md#手動の予約と再投入)に従う。
 - 末尾の空き区画は [明示的に回収](../crates/stm-host/README.md#空の末尾区画の回収)できる。
   版の上限で止まった場合は全利用者を停止し、[排他保守と予約の再開](rebase.md)を行う。
+
+### 動的ストアで要求を委譲する
+
+`features = ["std"]` で [委譲](../crates/stm-delegation/README.md) も使える。
+複数のスレッドで一つの `Runtime` を共有し、ワーカーと管理用の作業領域はスレッドごとに作る。
+以下は1ワーカーで空き不足からの再投入を確認する例である。
+
+```rust
+use effect_stm::prelude::*;
+use effect_stm::alloc::{GrowthPolicy, GrowthStatus, Host, Manager};
+use effect_stm::delegation::{Role, Runtime};
+
+stm_module! {
+    pub mod jobs {
+        pub shared {
+            #[growable]
+            items: List<u32, 65>,
+        }
+        pub transaction append(id: u32) -> u32 {
+            items.push_back(id);
+            items.len()
+        }
+    }
+}
+
+let builder = jobs::Stm::<SsStm>::hosted(Host);
+let budget = builder.maximum_bytes().unwrap();
+let db = builder.budget(budget).new().unwrap();
+let rt = Runtime::builder(&db)
+    .max_attempts(8)
+    .instruction_budget(jobs::append::K)
+    .build().unwrap();
+let mut worker = rt.worker().unwrap();
+let mut manager = Manager::<SsStm>::new(Policy::max_attempts(8).unwrap()).unwrap();
+let growth = GrowthPolicy { max_additions: 1, max_resubmissions: 1 };
+let call = jobs::append::bind(&db, 42).unwrap();
+let run = worker.run_with_growth(call, &mut manager, growth).unwrap();
+assert!(matches!(run.status, GrowthStatus::Complete));
+assert_eq!((run.additions, run.resubmissions), (1, 1));
+assert_eq!((run.user.result, run.user.role), (Ok(1), Role::Solo));
+```
+
+競合時に委譲された試行で空きが不足すると、担当者は不足情報を返す。
+発行元が空きを再確認し、必要な区画を追加して同じ入力で再投入する。
+`run.user.role` は最後の要求での役割を示す。`worker.run` と `worker.run_report` は区画を追加しない。
 
 ## 状態の回収と失敗理由
 

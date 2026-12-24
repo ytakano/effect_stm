@@ -1,4 +1,5 @@
 //! Host simulation of the Running -> Waiting transition and its wake race.
+use effect_stm::{AttemptLog, Backend, Policy, WaitPolicy};
 use std::{
     pin::pin,
     sync::{
@@ -7,7 +8,6 @@ use std::{
     },
     task::{Context, Poll, Wake, Waker},
 };
-use stm::{AttemptLog, Backend, Policy, WaitPolicy};
 use stm_awkernel::tasks::{Context as Location, Slot, Tasks};
 
 #[derive(Default)]
@@ -53,7 +53,7 @@ impl Wake for Task {
     }
 }
 
-stm::stm_module! {
+effect_stm::stm_module! {
     pub mod jobs {
         pub shared { pending: u32 = 0 }
         pub transaction receive() -> u32 {
@@ -120,6 +120,10 @@ where
 }
 
 fn main() {
+    #[cfg(feature = "ss-stm")]
+    [false, true]
+        .into_iter()
+        .for_each(simulate::<stm_awkernel::SsStm>);
     #[cfg(feature = "global-try")]
     [false, true]
         .into_iter()
@@ -141,7 +145,7 @@ fn runnable_before_or_after_waiting() {
 
 #[test]
 fn dispatch_observes_the_latest_target_and_handles_slot_reuse() {
-    use stm::{Notify, WaitRegistry, spi::WaitPort};
+    use effect_stm::{Notify, WaitRegistry, spi::WaitPort};
     let tasks = Tasks::<_, _, 2>::new([Target::default(), Target::default()], || {});
     let registry = WaitRegistry::new(&tasks);
     let waiting = || Arc::new(Task(Mutex::new(State::Waiting)));
@@ -170,11 +174,11 @@ fn dispatch_observes_the_latest_target_and_handles_slot_reuse() {
 #[cfg(test)]
 mod multi_block {
     use super::*;
-    use std::{sync::Barrier, thread};
-    use stm::{
+    use effect_stm::{
         Notify, WaitRegistry,
         spi::{WaitPort, WakerPort},
     };
+    use std::{sync::Barrier, thread};
 
     const Q: usize = 65;
     const M: usize = Q.div_ceil(32);

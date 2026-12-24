@@ -1,5 +1,6 @@
 //! G02-G04 for the segmented lowering. A contiguous logical image makes even
 //! malformed metadata reproducible. Replay the typed list with real segments too.
+use super::backends;
 use super::{Action, Case, Definition, Event, History, Script, aot, model};
 use std::{cell::RefCell, marker::PhantomData};
 use stm::{
@@ -582,7 +583,7 @@ fn mixed_module_reconstructs_fixed_bitmap_and_segmented_free_list() {
 #[test]
 fn seglist_bounds_all_budgets_and_retry_positions() {
     seglist_sweep::<Flat<22>>();
-    super::backends::for_backends!(B => seglist_sweep::<Physical<B>>());
+    backends::for_backends!(segmented B => seglist_sweep::<Physical<B>>());
 }
 
 fn seglist_sweep<S: Image<22>>() {

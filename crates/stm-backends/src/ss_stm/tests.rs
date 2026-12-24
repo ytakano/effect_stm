@@ -594,3 +594,84 @@ fn crossing_the_low_half_preserves_upper_bits_for_every_check_and_rollback() {
     check::<History>();
     check::<()>();
 }
+
+#[test]
+fn segment_exhaustion_restores_prefix_and_other_segments_until_rebase() {
+    use crate::segmented_tests::{Limit, Table, maintain};
+    type B = Bounded<Limit<2>, History>;
+    let mut store = B::init([10]);
+    let mut cells = [[20, 30], [40, 50]].map(|v| v.map(B::init_cell));
+    let mut scratch = B::scratch::<2, 3>();
+    let mut tx = B::begin_with_segments(&store, &mut scratch, Table(&cells)).unwrap();
+    tx.write(4, 51).unwrap();
+    tx.commit().unwrap();
+
+    let mut tx = B::begin_with_segments(&store, &mut scratch, Table(&cells)).unwrap();
+    assert_eq!(tx.read(4), Ok(51));
+    assert_eq!(tx.read(0), Ok(10));
+    for slot in [4, 2, 0] {
+        tx.write(slot, 88).unwrap();
+    }
+    assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
+    assert_eq!(versions(&store), [0]);
+    assert_eq!(cells[0][1].version.load(SeqCst), 0);
+    assert_eq!(cells[1][1].version.load(SeqCst), 2);
+    assert_eq!(
+        B::check_segment(&cells[1], true),
+        Err(RebaseError::Mismatch)
+    );
+    version::reset(&cells[0][0].version, LOCKED);
+    assert_eq!(
+        maintain::<B, 1>(&mut store, &mut cells, &[]),
+        Err(RebaseError::Locked)
+    );
+    assert_eq!(cells[1][1].version.load(SeqCst), 2);
+    version::reset(&cells[0][0].version, 0);
+    maintain::<B, 1>(&mut store, &mut cells, &[]).unwrap();
+    let mut tx = B::begin_with_segments(&store, &mut scratch, Table(&cells)).unwrap();
+    assert_eq!(tx.read(4), Ok(51));
+    assert_eq!(tx.read(2), Ok(30));
+    tx.write(4, 52).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(B::into_values(store), [10]);
+    assert_eq!(cells.map(|s| s.map(B::into_value)), [[20, 30], [40, 52]]);
+}
+
+#[test]
+fn segment_validation_detects_stale_overlap_and_tracks_costs() {
+    use crate::segmented_tests::Table;
+    type B = SsStmWithCounters;
+    let store = B::init([0]);
+    let cells = [[1, 2].map(B::init_cell)];
+    let mut cx = B::scratch::<1, 2>();
+    for (i, reason) in [Validation, WriteLock, ReadConflict]
+        .into_iter()
+        .enumerate()
+    {
+        let mut tx = B::begin_with_segments(&store, &mut cx, Table(&cells)).unwrap();
+        assert_eq!(tx.read(2), Ok(i as u32 + 2));
+        tx.write(0, 7).unwrap();
+        if reason == WriteLock {
+            tx.write(2, 8).unwrap();
+        }
+        let mut other = B::scratch::<0, 1>();
+        let mut writer = B::begin_with_segments(&store, &mut other, Table(&cells)).unwrap();
+        writer.write(2, i as u32 + 3).unwrap();
+        writer.commit().unwrap();
+        if reason == ReadConflict {
+            assert_eq!(tx.read(2), Err(Fault::Conflict(reason)));
+            tx.abort();
+        } else {
+            assert_eq!(tx.commit(), Err(Fault::Conflict(reason)));
+        }
+        assert_eq!(B::last_conflict_slot(&cx), Some(2));
+        assert_eq!(versions(&store), [0]);
+        let counts = B::take_counters(&mut cx).unwrap();
+        assert_eq!(counts.cas_attempts, Some([1, 2, 0][i]));
+        assert_eq!(counts.validations, Some([2, 1, 2][i]));
+        assert_eq!(counts.scanned_entries, Some([1, 2, 3][i]));
+        assert_eq!(B::take_counters(&mut cx).unwrap().cas_attempts, Some(0));
+    }
+    assert_eq!(B::into_values(store), [0]);
+    assert_eq!(cells.map(|s| s.map(B::into_value)), [[1, 5]]);
+}

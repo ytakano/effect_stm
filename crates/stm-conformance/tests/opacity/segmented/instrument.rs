@@ -154,6 +154,7 @@ fn initialize<B: SegmentedBackend>() {
 #[test]
 fn other_worker_can_recycle_while_initializing() {
     initialize::<Global<Recorder>>();
+    initialize::<stm_backends::model::SsStm<Recorder>>();
     initialize::<Tl2<Recorder>>();
     initialize::<Norec<Recorder>>();
     initialize::<Dctl<Recorder>>();
@@ -299,10 +300,12 @@ fn reuse_during_read<B: SegmentedBackend>() {
 #[test]
 fn generated_retry_reloads_the_recycled_root() {
     reuse_during_read::<Global<Recorder>>();
+    reuse_during_read::<stm_backends::model::SsStm<Recorder>>();
     reuse_during_read::<Tl2<Recorder>>();
     reuse_during_read::<Norec<Recorder>>();
     #[cfg(feature = "version64")]
     {
+        reuse_during_read::<stm_backends::model::SsStmWide<Recorder>>();
         reuse_during_read::<Tl2Wide<Recorder>>();
         reuse_during_read::<NorecWide<Recorder>>();
     }

@@ -144,6 +144,7 @@ fn pool_eval_prefixes() {
     macro_rules! matrix {
         ($m:ty,$n:literal) => {
             run::<Global<Recorder>, $m, $n>();
+            run::<stm_backends::model::SsStm<Recorder>, $m, $n>();
             run::<Tl2<Recorder>, $m, $n>();
             run::<Norec<Recorder>, $m, $n>();
             run::<Dctl<Recorder>, $m, $n>();
