@@ -790,7 +790,7 @@ mod tests {
                 inputs: &inputs,
                 cpus: &[],
             };
-            let mut row = dispatch(job, true).unwrap();
+            let mut row = dispatch(job, true, None).unwrap();
             let check = |row: &Row| super::super::verify(&group, job.policy, &inputs, row);
             check(&row).unwrap();
             let mut copy = row.clone();

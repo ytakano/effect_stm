@@ -76,6 +76,19 @@ pub struct Store<const N: usize> {
     _identity: u8,
 }
 
+impl SsStm {
+    /// Byte offsets of the value and version used by the benchmark layout audit.
+    pub fn cell_offsets<const N: usize>(slot: usize) -> Option<(usize, Option<usize>)> {
+        (slot < N).then(|| {
+            let base = core::mem::offset_of!(Store<N>, cells) + slot * size_of::<Cell>();
+            (
+                base + core::mem::offset_of!(Cell, value),
+                Some(base + core::mem::offset_of!(Cell, version)),
+            )
+        })
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Observation {
     slot: usize,

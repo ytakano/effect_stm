@@ -122,7 +122,7 @@ fn compare<E: Engine>() {
 }
 
 #[test]
-fn nine_engines_match_model_and_reuse_after_failure() {
+fn ten_engines_match_model_and_reuse_after_failure() {
     compare::<Single>();
     compare::<Sharded>();
     compare::<batch::Stm<GlobalLock, N>>();
@@ -132,6 +132,7 @@ fn nine_engines_match_model_and_reuse_after_failure() {
     compare::<batch::Stm<Dcotl, N>>();
     compare::<batch::Stm<TwoPlsf, N>>();
     compare::<batch::Stm<Multiverse, N>>();
+    compare::<batch::Stm<SsStm, N>>();
 }
 
 #[derive(Clone, Copy)]
@@ -260,7 +261,7 @@ fn control_waits_for_last_worker_and_releases_after_sampling() {
             assert!(!gate.release.load(Acquire));
             gate.done.fetch_add(1, Release);
         });
-        let _ = timed_window(gate, 2);
+        let _ = timed_window::<Monotonic<false>>(gate, 2);
         assert_eq!(gate.done.load(Acquire), 2);
         assert!(!gate.release.load(Acquire));
     });
@@ -293,6 +294,7 @@ fn preparation_failure_and_page_faults_preserve_only_recorded_responses() {
     let anomaly =
         std::env::temp_dir().join(format!("controlled-faults-{}.json.zst", std::process::id()));
     let trial = Trial {
+        timing: None,
         c,
         mode,
         job: &job,
@@ -309,7 +311,21 @@ fn preparation_failure_and_page_faults_preserve_only_recorded_responses() {
         assert_eq!(json["inputs"], serde_json::to_value(&inputs).unwrap());
         json
     };
-    let denied = trial.measure_with::<Single, TestSample>(
+    let unavailable = trial.measure_with::<Single, TestSample, Monitor>(
+        |_| bail!("TSC unavailable"),
+        || panic!("locked"),
+        || panic!("started"),
+        || panic!("unlocked"),
+    );
+    assert!(
+        unavailable
+            .unwrap_err()
+            .to_string()
+            .contains("TSC unavailable")
+    );
+    assert!(saved()["responses"].as_array().unwrap().is_empty());
+    let denied = trial.measure_with::<Single, TestSample, _>(
+        |_| Ok(Monotonic::<false>),
         || bail!("denied"),
         || panic!("started"),
         || panic!("unlocked"),
@@ -321,7 +337,8 @@ fn preparation_failure_and_page_faults_preserve_only_recorded_responses() {
 
     for (minor, major) in [(1, 0), (0, 1), (0, 0)] {
         let mut observations = [(0, 0), (minor, major)].into_iter();
-        let row = trial.measure_with::<Single, TestSample>(
+        let row = trial.measure_with::<Single, TestSample, _>(
+            |_| Ok(Monotonic::<false>),
             || Ok(()),
             || Ok(observations.next().unwrap()),
             || Ok(()),
@@ -332,7 +349,7 @@ fn preparation_failure_and_page_faults_preserve_only_recorded_responses() {
             assert_eq!(failure["measurement"]["recorded"][0], 3);
             assert_eq!(failure["responses"].as_array().unwrap().len(), 3);
         } else {
-            let mut row = row.unwrap();
+            let (mut row, _, _) = row.unwrap();
             assert!(!anomaly.exists());
             assert_eq!(row.workers[0].success, 3);
             crate::controlled::storage::tests::roundtrip(c, mode, &job, &row).unwrap();
@@ -340,5 +357,217 @@ fn preparation_failure_and_page_faults_preserve_only_recorded_responses() {
             row.layout["buffers"][0][0] = row.layout["base"].clone();
             assert!(check_layout(c, &job, mode, 3, &row.layout).is_err());
         }
+    }
+}
+
+#[test]
+fn sampled_failures_and_retried_requests_keep_independent_denominators() {
+    let c = Condition {
+        workers: 1,
+        overlap: Overlap::Disjoint,
+        percent: 0,
+        ..BASE
+    };
+    let mut inputs = generate(c, 301, 3).unwrap();
+    inputs[0][1].limit = 0;
+    let job = Job {
+        backend: SsStm::ID.into(),
+        writer_id_bits: None,
+        attempts: Some(8),
+    };
+    let trial = Trial {
+        timing: None,
+        c,
+        mode: Mode::Latency,
+        job: &job,
+        cpus: vec![],
+        inputs: &inputs,
+        anomaly: Path::new(""),
+        anomaly_limit: 0,
+        policy: policy(),
+    };
+    let mut out = Output::<u64>::new(3).unwrap();
+    out.finished = Some(Mark::Raw(4));
+    out.mask = vec![false, true, true];
+    let retry = Error::RetryLimit {
+        last: stm::ConflictReason::Begin,
+    };
+    for (slot, (result, attempts, conflicts, ns)) in out.slots.iter_mut().zip([
+        (Ok(2), 2, 1, 100),
+        (Err(Error::Aborted(1)), 1, 0, 0),
+        (Err(retry), 8, 8, 25),
+    ]) {
+        *slot = Slot::record(
+            Report {
+                result,
+                attempts,
+                conflicts,
+            },
+            ns,
+        );
+    }
+    let mut cells = [0; N];
+    cells[0] = 1;
+    let (workers, retried) = results::summarize(&trial, &[out], &cells).unwrap();
+    let worker = &workers[0];
+    assert_eq!(retried, [2]);
+    assert_eq!((worker.attempts, worker.conflicts), (Some(11), Some(9)));
+    assert_eq!(
+        (worker.success, worker.rejected, worker.retry_limit),
+        (1, 1, 1)
+    );
+    assert!(!worker.histogram.contains_key("success"));
+    assert_eq!(worker.histogram["retry_limit"][&25], 1);
+    assert_eq!(worker.histogram["rejected"][&0], 1);
+}
+
+#[test]
+fn timing_encloses_mutex_update_and_release_for_selected_requests_only() {
+    struct Probe<'a> {
+        db: &'a Single,
+        spans: Vec<(u32, u32)>,
+    }
+    impl Timer for Probe<'_> {
+        type Stamp = u32;
+        const FILTER: bool = true;
+        fn batch() -> Mark {
+            Mark::Raw(12)
+        }
+        fn stamp(&mut self) -> u32 {
+            self.db.try_lock().expect("mutex held at timestamp")[0]
+        }
+        fn elapsed(&mut self, start: u32) -> u64 {
+            let end = self.stamp();
+            self.spans.push((start, end));
+            1
+        }
+    }
+    let c = Condition {
+        workers: 1,
+        overlap: Overlap::Disjoint,
+        percent: 0,
+        ..BASE
+    };
+    let req = Request {
+        ids: std::array::from_fn(|i| i),
+        salt: 0,
+        limit: 65520,
+    };
+    let input = [req, Request { limit: 0, ..req }, req];
+    let db = Single::new([0; N]);
+    let mut timer = Probe {
+        db: &db,
+        spans: Vec::with_capacity(3),
+    };
+    Output::<()>::new(3).unwrap().execute(
+        &db,
+        &mut Single::scratch(),
+        c,
+        policy(),
+        &input,
+        &mut timer,
+    );
+    assert!(timer.spans.is_empty());
+    assert_eq!(db.values()[0], 3);
+    for (mask, expected) in [
+        (vec![false; 3], vec![]),
+        (vec![true; 3], vec![(0, 1), (1, 1), (1, 3)]),
+        (vec![false, true, false], vec![(1, 1)]),
+    ] {
+        let db = Single::new([0; N]);
+        let mut timer = Probe {
+            db: &db,
+            spans: Vec::with_capacity(3),
+        };
+        let mut out = Output::<u64>::new(3).unwrap();
+        out.mask = mask;
+        out.execute(&db, &mut Single::scratch(), c, policy(), &input, &mut timer);
+        assert_eq!(timer.spans, expected);
+        assert_eq!(db.values()[0], 3);
+    }
+}
+
+#[cfg(not(feature = "diagnostic"))]
+#[test]
+fn monitor_precedes_start_and_follows_last_response() {
+    static STEP: AtomicUsize = AtomicUsize::new(0);
+    struct Probe {
+        started: bool,
+    }
+    impl Timer for Probe {
+        type Stamp = ();
+        const MONITORED: bool = true;
+        const FILTER: bool = true;
+        fn start(&mut self) {
+            assert!(!self.started, "warmup monitor reused");
+            self.started = true;
+            assert!(matches!(STEP.fetch_add(1, SeqCst), 0 | 5));
+        }
+        fn batch() -> Mark {
+            let n = STEP.fetch_add(1, SeqCst);
+            assert!(matches!(n, 2 | 6 | 8));
+            Mark::Raw(n as u64)
+        }
+        fn stamp(&mut self) {
+            assert!(matches!(STEP.fetch_add(1, SeqCst), 1 | 7));
+        }
+        fn elapsed(&mut self, _: ()) -> u64 {
+            1
+        }
+        fn finish(&mut self, q: usize) {
+            assert_eq!(q, 8);
+            assert!(matches!(STEP.fetch_add(1, SeqCst), 3 | 9));
+        }
+    }
+    let c = Condition {
+        workers: 1,
+        overlap: Overlap::Disjoint,
+        percent: 0,
+        ..BASE
+    };
+    let inputs = generate(c, 301, 8).unwrap();
+    let job = Job {
+        backend: SsStm::ID.into(),
+        attempts: Some(8),
+        writer_id_bits: None,
+    };
+    let trial = Trial {
+        timing: Some(Timing {
+            seed: 301,
+            stride: 8,
+            calibrations: &[],
+        }),
+        c,
+        mode: Mode::Latency,
+        job: &job,
+        cpus: vec![rustix::thread::sched_getcpu()],
+        inputs: &inputs,
+        anomaly: Path::new(""),
+        anomaly_limit: 0,
+        policy: policy(),
+    };
+    let (row, traces, retried) = trial
+        .measure_with::<batch::Stm<SsStm, N>, u64, _>(
+            |_| Ok(Probe { started: false }),
+            || {
+                assert_eq!(STEP.fetch_add(1, SeqCst), 4);
+                Ok(())
+            },
+            || Ok((0, 0)),
+            || {
+                assert_eq!(STEP.load(SeqCst), 10);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(row.clock.is_none() && traces.is_empty());
+    assert_eq!(retried, [0]);
+    assert_eq!(row.elapsed_ns, 2);
+    assert_eq!(row.workers[0].success, 8);
+    assert_eq!(row.workers[0].histogram["success"][&1], 1);
+    check_layout(c, &job, Mode::Latency, 8, &row.layout).unwrap();
+    for (start, end) in [(10, 0), (0, 10), (11, 10)] {
+        let err = Mark::Raw(end).since(Mark::Raw(start)).unwrap_err();
+        assert!(err.to_string().starts_with("reference: "));
     }
 }

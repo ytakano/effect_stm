@@ -183,9 +183,12 @@ pub(in crate::controlled) fn check_diagnostic(
 }
 
 pub(super) trait Sample: Copy + Default + Send + Serialize {
-    type Start;
-    fn start() -> Self::Start;
-    fn end<E: Engine>(start: Self::Start, cx: &mut E::Scratch) -> Self;
+    fn start<C: Timer>(_: &mut C, _: &[bool], _: usize) -> Option<C::Stamp> {
+        None
+    }
+    fn end<E: Engine, C: Timer>(_: &mut C, _: Option<C::Stamp>, _: &mut E::Scratch) -> Self {
+        Self::default()
+    }
     fn elapsed(self) -> Option<u64> {
         None
     }
@@ -194,18 +197,14 @@ pub(super) trait Sample: Copy + Default + Send + Serialize {
     }
 }
 
-impl Sample for () {
-    type Start = ();
-    fn start() {}
-    fn end<E: Engine>(_: (), _: &mut E::Scratch) {}
-}
+impl Sample for () {}
 impl Sample for u64 {
-    type Start = Instant;
-    fn start() -> Instant {
-        Instant::now()
+    fn start<C: Timer>(clock: &mut C, mask: &[bool], index: usize) -> Option<C::Stamp> {
+        (!C::FILTER || mask[index]).then(|| clock.stamp())
     }
-    fn end<E: Engine>(start: Instant, _: &mut E::Scratch) -> u64 {
-        ns(start.elapsed())
+    fn end<E: Engine, C: Timer>(clock: &mut C, start: Option<C::Stamp>, _: &mut E::Scratch) -> u64 {
+        // The separate mask distinguishes unused slots from genuine zeroes.
+        start.map_or(0, |start| clock.elapsed(start))
     }
     fn elapsed(self) -> Option<u64> {
         Some(self)
@@ -213,9 +212,7 @@ impl Sample for u64 {
 }
 #[cfg(feature = "diagnostic")]
 impl Sample for Diagnostic {
-    type Start = ();
-    fn start() {}
-    fn end<E: Engine>(_: (), cx: &mut E::Scratch) -> Self {
+    fn end<E: Engine, C: Timer>(_: &mut C, _: Option<C::Stamp>, cx: &mut E::Scratch) -> Self {
         E::observe(cx)
     }
     fn diagnostic(self) -> Option<Self> {
@@ -245,9 +242,10 @@ pub(super) fn summarize<S: Sample>(
     trial: &Trial<'_>,
     buffers: &[Output<S>],
     cells: &[u32; N],
-) -> Result<Vec<Worker>> {
+) -> Result<(Vec<Worker>, Vec<u64>)> {
     let mut expected = [0u32; N];
     let mut workers = Vec::new();
+    let mut retries = Vec::new();
     for (out, input) in buffers.iter().zip(trial.inputs) {
         ensure!(
             out.finished.is_some() && out.slots.len() == input.len(),
@@ -256,7 +254,8 @@ pub(super) fn summarize<S: Sample>(
         let mut worker: Worker = Worker::default();
         let mut diagnostic = Diagnostic::Missing;
         let (mut attempts, mut conflicts, mut streak, mut longest) = (0, 0, 0, 0);
-        for (slot, req) in out.slots.iter().zip(input) {
+        let mut retried = 0;
+        for (index, (slot, req)) in out.slots.iter().zip(input).enumerate() {
             let result = slot.result.context("missing response")?;
             let retry = matches!(result, Err(Error::RetryLimit { .. }));
             if let Some(limit) = trial.job.attempts {
@@ -266,6 +265,7 @@ pub(super) fn summarize<S: Sample>(
                         && (!retry || slot.attempts == limit),
                     "incorrect attempt count"
                 );
+                retried += u64::from(slot.attempts > 1);
                 attempts += u64::from(slot.attempts);
                 conflicts += u64::from(slot.conflicts);
             } else {
@@ -296,7 +296,9 @@ pub(super) fn summarize<S: Sample>(
                 }
                 _ => bail!("unexpected response {result:?}"),
             };
-            if let Some(time) = slot.sample.elapsed() {
+            if out.selected(index)
+                && let Some(time) = slot.sample.elapsed()
+            {
                 if !worker.histogram.contains_key(reason) {
                     worker.histogram.insert(reason.into(), Default::default());
                 }
@@ -327,12 +329,13 @@ pub(super) fn summarize<S: Sample>(
         }
         check_diagnostic(trial.c, trial.job, trial.mode, &worker)?;
         workers.push(worker);
+        retries.push(retried);
     }
     ensure!(
         &expected == cells,
         "final counter image does not match committed increments"
     );
-    Ok(workers)
+    Ok((workers, retries))
 }
 
 // Stream the exceptional request records without retaining a second
@@ -342,6 +345,8 @@ struct Anomaly<'a, S: Sample> {
     measurement: serde_json::Value,
     inputs: &'a [Vec<Request>],
     responses: Responses<'a, S>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    traces: Vec<(usize, &'a Trace)>,
 }
 
 struct Responses<'a, S>(&'a [Output<S>]);
@@ -356,7 +361,7 @@ impl<S: Sample> Serialize for Responses<'_, S> {
                     let result = slot.result?;
                     Some(
                         json!({"worker":worker,"index":index,"outcome":format!("{result:?}"),
-                    "attempts":slot.attempts,"conflicts":slot.conflicts,"sample":slot.sample}),
+                    "attempts":slot.attempts,"conflicts":slot.conflicts,"sample":out.selected(index).then_some(slot.sample)}),
                     )
                 })
         }))
@@ -384,6 +389,11 @@ pub(super) fn save_anomaly<S: Sample>(
             "recorded":counts,"cells":cells.as_slice()}),
         inputs: trial.inputs,
         responses: Responses(buffers),
+        traces: buffers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, out)| Some((i, out.trace.as_ref()?)))
+            .collect(),
     };
     crate::controlled::storage::archive(trial.anomaly, &data, trial.anomaly_limit)?;
     Ok(())

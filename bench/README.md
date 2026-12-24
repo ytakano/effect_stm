@@ -5,7 +5,9 @@
 [SS-STM と要求委譲](ss-stm/README.md)では集中増分・送金・読取混在・負荷切替・複数セル更新について、
 直接実行と単一・複数キーの受付を比較する。既存の短縮設定と本測定から独立したホスト用の実行例を使う。
 
-[4軸で STM 7方式と Mutex 2方式を比較する実験](../plan/controlled_evaluation.md)は
+[一晩の評価計画 v2](../plan/overnight_evaluation.md)のうち、[計時の比較と検査](evaluation/clock.md)には
+`stm-bench controlled clock` を使う。I19 は SS-STM を含む直接実行、I20 は系列 A の35構成に対応する。
+現行の I19（STM 7方式と Mutex 2方式）は
 [専用の CLI と短縮設定](evaluation/README.md)で実行する。
 [空き管理35構成の代表測定と区画増減](../plan/pool_evaluation.md)には
 [Pool 専用の CLI と短縮手順](evaluation/pool.md)を使う。

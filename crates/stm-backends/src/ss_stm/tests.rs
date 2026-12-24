@@ -3,6 +3,24 @@ use crate::atomic::Step;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use stm_spi::ConflictReason::{Read as ReadConflict, Validation, WriteLock};
 
+#[test]
+fn layout_audit_addresses_match_the_actual_store() {
+    use core::ptr::from_ref;
+    let store = SsStm::init([0; 3]);
+    let base = from_ref(&store).addr();
+    for (i, cell) in store.cells.iter().enumerate() {
+        assert_eq!(
+            SsStm::cell_offsets::<3>(i),
+            Some((
+                from_ref(&cell.value).addr() - base,
+                Some(from_ref(&cell.version).addr() - base)
+            ))
+        );
+    }
+    assert_eq!(SsStm::cell_offsets::<0>(0), None);
+    assert_eq!(SsStm::cell_offsets::<3>(usize::MAX), None);
+}
+
 fn versions<const N: usize>(store: &Store<N>) -> [Version; N] {
     store.cells.each_ref().map(|cell| cell.version.load(SeqCst))
 }

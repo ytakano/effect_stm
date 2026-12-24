@@ -1,6 +1,7 @@
 //! Borrow the existing benchmark store for generated calls. Ownership remains
 //! with the driver so the complete physical image is available after joining.
 use super::*;
+use crate::controlled::timers::{Monotonic, Timer};
 use stm::{
     PoolOwner,
     segmented::{Factory, Hosted, LayoutOwner},
@@ -62,13 +63,13 @@ pub(super) enum Call {
 }
 
 pub(super) trait Driver<B: SegmentedBackend> {
-    fn request(
+    fn request<T: Timer>(
         &self,
         cx: &mut Cx<B>,
         worker: usize,
         op: Call,
         policy: stm::Policy,
-        latency: Option<&mut u64>,
+        latency: Option<(&mut T, &mut u64)>,
     ) -> Report;
 }
 
@@ -82,6 +83,7 @@ pub(super) fn execute<B: SegmentedBackend>(
     attempts: u32,
     latency: Option<&mut u64>,
 ) -> Report {
+    let mut clock = Monotonic::<false>;
     db.request(
         cx,
         worker,
@@ -89,16 +91,19 @@ pub(super) fn execute<B: SegmentedBackend>(
         stm::Policy::max_attempts(attempts)
             .unwrap()
             .with_instruction_budget(USER_K),
-        latency,
+        latency.map(|output| (&mut clock, output)),
     )
 }
 
 macro_rules! timed {
     ($latency:expr,$call:expr) => {{
-        let start = $latency.map(|output| (output, Instant::now()));
+        let start = $latency.map(|(timer, output)| {
+            let tick = timer.stamp();
+            (timer, output, tick)
+        });
         let report = $call;
-        if let Some((output, start)) = start {
-            *output = ns(start, Instant::now());
+        if let Some((timer, output, tick)) = start {
+            *output = timer.elapsed(tick);
         }
         report
     }};
@@ -108,13 +113,13 @@ macro_rules! driver {
     ($policy:ty,$n:literal,$layout:ident) => {
         impl<B: SegmentedBackend> Driver<B> for Db<B, $policy, $n> {
             #[inline(always)]
-            fn request(
+            fn request<T: Timer>(
                 &self,
                 cx: &mut Cx<B>,
                 worker: usize,
                 op: Call,
                 policy: stm::Policy,
-                latency: Option<&mut u64>,
+                latency: Option<(&mut T, &mut u64)>,
             ) -> Report {
                 let store = dsl::Stm::<B>::with_layout(Hosted(dsl::$layout::new(), Borrowed(self)))
                     .unwrap();
@@ -196,3 +201,44 @@ driver!(stm::Indexed, 14, ListIndexed);
 driver!(stm::Bitmap, 14, ListBitmap);
 driver!(stm::WorkerFreeList<7>, 20, ListWorkers);
 driver!(stm::HierarchicalBitmap, 14, ListHierarchy);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controlled::timers::Mark;
+    use std::cell::Cell;
+
+    struct Probe<'a>(&'a Cell<usize>);
+    impl Timer for Probe<'_> {
+        type Stamp = usize;
+        const FILTER: bool = true;
+        fn batch() -> Mark {
+            unreachable!()
+        }
+        fn stamp(&mut self) -> usize {
+            assert_eq!(self.0.replace(1), 0);
+            7
+        }
+        fn elapsed(&mut self, start: usize) -> u64 {
+            assert_eq!(self.0.replace(3), 2);
+            (19 - start) as u64
+        }
+    }
+
+    #[test]
+    fn reads_surround_the_entire_call_including_a_failed_response() {
+        for sample in [false, true] {
+            let order = Cell::new(0);
+            let mut timer = Probe(&order);
+            let mut ns = None;
+            let latency = sample.then(|| (&mut timer, ns.insert(0)));
+            let result: Result<(), u32> = timed!(latency, {
+                assert_eq!(order.replace(2), usize::from(sample));
+                Err(8)
+            });
+            assert_eq!(result, Err(8));
+            assert_eq!(ns, sample.then_some(12));
+            assert_eq!(order.get(), if sample { 3 } else { 2 });
+        }
+    }
+}

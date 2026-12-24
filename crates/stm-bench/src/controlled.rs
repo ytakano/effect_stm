@@ -15,9 +15,12 @@ use std::{
 };
 
 mod measure;
+#[cfg(feature = "pool-evaluation")]
+pub(crate) use measure::timers;
 mod schedule;
 mod storage;
 mod summary;
+pub(crate) mod timing;
 use schedule::{Plan, check_q, generate};
 const N: usize = 1024;
 const STRIDE: usize = 128;
@@ -252,6 +255,7 @@ fn summarize(inputs: &[String], out: &Path) -> Result<()> {
 
 pub(super) fn command(args: &[String]) -> Result<()> {
     match args {
+        [cmd, options @ ..] if cmd == "clock" => timing::command(options),
         [cmd, options @ ..] if cmd == "plan" || cmd == "estimate" => {
             plan(options, cmd == "estimate")
         }

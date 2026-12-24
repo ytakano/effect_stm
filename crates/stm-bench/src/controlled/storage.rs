@@ -27,7 +27,7 @@ pub(super) fn read<T: DeserializeOwned>(path: &Path, max: u64) -> Result<T> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn save(path: &Path, data: &[u8]) -> Result<()> {
+pub(super) fn save(path: &Path, data: &[u8]) -> Result<()> {
     let mut file = File::create_new(path)?;
     file.write_all(data)?;
     file.sync_all()?;
@@ -81,6 +81,17 @@ pub(super) fn check(row: &Row, c: Condition, mode: Mode, q: usize, j: &Job) -> R
         (None, Mode::Throughput | Mode::Diagnostic) => (),
         _ => bail!("wrong clock metadata"),
     }
+    check_results(row, c, mode, q, j, 1)
+}
+
+pub(super) fn check_results(
+    row: &Row,
+    c: Condition,
+    mode: Mode,
+    q: usize,
+    j: &Job,
+    stride: usize,
+) -> Result<()> {
     let q = q as u64;
     let mut updates = 0;
     for w in &row.workers {
@@ -124,6 +135,7 @@ pub(super) fn check(row: &Row, c: Condition, mode: Mode, q: usize, j: &Job) -> R
                     .all(|k| matches!(k.as_str(), "success" | "rejected" | "retry_limit")),
                 "unexpected histogram"
             );
+            let mut sampled = 0;
             for (name, n) in [
                 ("success", w.success),
                 ("retry_limit", w.retry_limit),
@@ -139,8 +151,13 @@ pub(super) fn check(row: &Row, c: Condition, mode: Mode, q: usize, j: &Job) -> R
                         count += freq;
                     }
                 }
-                ensure!(count == n, "missing latency samples");
+                ensure!(stride > 1 || count == n, "missing latency samples");
+                sampled += count;
             }
+            ensure!(
+                q.checked_div(stride as u64) == Some(sampled),
+                "wrong sample count"
+            );
         } else {
             ensure!(w.histogram.is_empty(), "unexpected latency data");
         }
@@ -367,7 +384,7 @@ pub(super) fn separate(input: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_space(budget: &File, required: u64) -> Result<()> {
+pub(super) fn check_space(budget: &File, required: u64) -> Result<()> {
     let stat = rustix::fs::fstatvfs(budget)?;
     ensure!(
         stat.f_bavail.saturating_mul(stat.f_frsize) >= required,

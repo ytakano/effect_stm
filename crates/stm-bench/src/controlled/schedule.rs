@@ -271,7 +271,11 @@ fn jobs(seed: u64) -> Vec<Job> {
         .collect()
 }
 
-fn conditions(stage: Stage, mode: Mode, anchor: Option<Condition>) -> Result<Vec<Condition>> {
+pub(super) fn conditions(
+    stage: Stage,
+    mode: Mode,
+    anchor: Option<Condition>,
+) -> Result<Vec<Condition>> {
     use Overlap::*;
     let base = Condition {
         workers: 1,

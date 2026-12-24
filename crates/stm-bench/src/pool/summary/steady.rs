@@ -74,7 +74,7 @@ impl Counts {
             self.conflicts,
         ]
     }
-    fn check(&self, g: &Group, n: u32, elapsed: u64) -> Result<()> {
+    fn check(&self, g: &Group, n: u32, elapsed: u64, samples: u32) -> Result<()> {
         let cap = g.condition.attempts;
         ensure!(
             self.totals()[..4]
@@ -92,15 +92,19 @@ impl Counts {
             (Terminal::WouldBlock, self.blocked),
             (Terminal::RetryLimit, self.limit),
         ] {
-            let q = self.times.get(&end);
-            ensure!(
-                q.is_some() == (g.mode == Mode::Latency && count > 0),
-                "missing or unexpected terminal latency"
-            );
-            if let Some(q) = q {
-                q.check(count, elapsed)?;
+            if let Some(q) = self.times.get(&end) {
+                ensure!(
+                    (1..=count).contains(&q.count),
+                    "invalid terminal sample count"
+                );
+                q.check(q.count, elapsed)?;
             }
         }
+        // With all requests sampled the individual upper bounds must be tight.
+        ensure!(
+            self.times.values().map(|q| q.count).sum::<u32>() == samples,
+            "missing or unexpected terminal latency"
+        );
         Ok(())
     }
     fn report(&self, seconds: Option<f64>) -> Value {
@@ -205,6 +209,76 @@ impl Steady {
         })
     }
     pub(super) fn check(&self, g: &Group, policy: Policy, elapsed: u64) -> Result<()> {
+        let n = g.condition.requests.iter().sum::<usize>() as u32;
+        let samples = if g.mode == Mode::Latency {
+            [n / 2; 2]
+        } else {
+            [0; 2]
+        };
+        self.check_samples(g, policy, elapsed, samples)
+    }
+
+    pub(in crate::pool) fn check_timed(
+        &self,
+        g: &Group,
+        policy: Policy,
+        observed: &crate::controlled::timing::Observation,
+        samples: [u32; 2],
+    ) -> Result<()> {
+        self.check_samples(g, policy, observed.elapsed_ns, samples)?;
+        let mut times = Vec::new();
+        let mut successful = Vec::new();
+        let mut totals = [0u128; 3];
+        ensure!(
+            observed.workers.len() == self.worker_elapsed_ns.len(),
+            "pool worker count"
+        );
+        let expected = self.latency.count as usize / observed.workers.len();
+        for (w, &elapsed) in observed.workers.iter().zip(&self.worker_elapsed_ns) {
+            let mut remaining = expected;
+            let mut total_ns = 0u128;
+            for (&ns, &count) in &w.histogram {
+                let count = usize::try_from(count)?;
+                ensure!(count > 0 && count <= remaining, "pool histogram size");
+                remaining -= count;
+                total_ns += u128::from(ns) * count as u128;
+                times.extend(std::iter::repeat_n(ns, count));
+            }
+            ensure!(
+                remaining == 0 && total_ns <= u128::from(elapsed),
+                "pool worker latency"
+            );
+            for (&ns, &count) in &w.success_histogram {
+                ensure!(
+                    count > 0 && w.histogram.get(&ns).is_some_and(|&n| count <= n),
+                    "pool success histogram"
+                );
+                successful.extend(std::iter::repeat_n(ns, count as usize));
+            }
+            totals[0] += u128::from(w.success);
+            totals[1] += u128::from(w.attempts.context("pool attempts")?);
+            totals[2] += u128::from(w.conflicts.context("pool conflicts")?);
+        }
+        let expected_success = self.all.times.get(&Terminal::Success);
+        ensure!(
+            expected_success.map_or(successful.is_empty(), |s| *s == Times::new(successful)),
+            "pool successful latency mismatch"
+        );
+        ensure!(
+            totals == [self.all.success, self.all.attempts, self.all.conflicts].map(u128::from)
+                && Times::new(times) == self.latency,
+            "inconsistent pool totals"
+        );
+        Ok(())
+    }
+
+    fn check_samples(
+        &self,
+        g: &Group,
+        policy: Policy,
+        elapsed: u64,
+        samples: [u32; 2],
+    ) -> Result<()> {
         let c = &g.condition;
         let n = c.requests.iter().sum::<usize>() as u32;
         let workers = c.requests.len();
@@ -217,11 +291,23 @@ impl Steady {
                 && self.diagnostics.is_some() == diagnostic,
             "steady mode or duration"
         );
-        self.latency
-            .check(if g.mode == Mode::Latency { n } else { 0 }, elapsed)?;
-        self.all.check(g, n, elapsed)?;
-        self.push.check(g, n / 2, elapsed)?;
-        self.pop.check(g, n / 2, elapsed)?;
+        let sampled = samples.iter().sum();
+        self.latency.check(sampled, elapsed)?;
+        self.all.check(g, n, elapsed, sampled)?;
+        self.push.check(g, n / 2, elapsed, samples[0])?;
+        self.pop.check(g, n / 2, elapsed, samples[1])?;
+        for end in [
+            Terminal::Success,
+            Terminal::Exhausted,
+            Terminal::WouldBlock,
+            Terminal::RetryLimit,
+        ] {
+            let count = |c: &Counts| c.times.get(&end).map_or(0, |q| q.count);
+            ensure!(
+                count(&self.all) == count(&self.push) + count(&self.pop),
+                "pool sample totals"
+            );
+        }
         ensure!(
             self.push.blocked == 0
                 && self.pop.exhausted == 0
@@ -239,7 +325,7 @@ impl Steady {
         // nonempty strata their ranks cannot be merged from quantiles.
         for (terminal, times) in &self.all.times {
             ensure!(
-                (times.count != n || *times == self.latency)
+                (times.count != sampled || *times == self.latency)
                     && [&self.push, &self.pop].iter().all(|c| c
                         .times
                         .get(terminal)

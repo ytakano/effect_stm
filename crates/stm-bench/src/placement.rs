@@ -55,6 +55,14 @@ impl Environment {
             .sum()
     }
 
+    #[cfg(all(feature = "explicit-layout", target_os = "linux"))]
+    pub(crate) fn use_raw_batch(&mut self) {
+        self.policy = self.policy.replace(
+            "std::time::Instant",
+            "CLOCK_MONOTONIC_RAW batch, checked TSC requests",
+        );
+    }
+
     pub fn check(&self, full: bool) -> Result<()> {
         ensure!(!self.cpus.is_empty(), "no worker CPU");
         ensure!(
@@ -82,16 +90,18 @@ impl Environment {
         Ok(())
     }
 
-    pub fn refresh(&mut self) -> Result<()> {
-        let placement = self
-            .control
+    pub(crate) fn explicit_placement(&self) -> Option<Placement> {
+        self.control
             .as_ref()
             .filter(|_| self.explicit)
             .map(|cpu| Placement {
                 control: cpu.id,
                 workers: self.cpus.iter().map(|cpu| cpu.id).collect(),
-            });
-        let current = Self::inspect(placement, self.cpus.len())?;
+            })
+    }
+
+    pub fn refresh(&mut self) -> Result<()> {
+        let current = Self::inspect(self.explicit_placement(), self.cpus.len())?;
         // Frequency samples are observations, not topology constraints.
         for (old, new) in self
             .control

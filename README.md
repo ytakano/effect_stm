@@ -62,9 +62,11 @@ Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7
 資源差と短縮試験の結果を掲載しています。固定9負荷は回帰検査に使います。
 
 [Linux の主評価](plan/controlled_evaluation.md)では、取引長・並列度・競合度・読み書き構成を変え、
-全7方式と単一・分割 Mutex の成功毎秒、成功率、要求の p99、終了理由を比較します。
+SS-STM を含む8方式と単一・分割 Mutex の成功毎秒、成功率、要求の p99、終了理由を比較する予定です。
 [Pool の評価案](plan/pool_evaluation.md)では、7方式 × 空き管理5方式で通常の確保・解放と区画の追加・回収を分けます。
-[主評価の短縮試験](docs/controlled_validation.md)を完了し、専用起動での予備測定を残しています。[Pool の短縮試験](docs/pool_evaluation_validation.md)も完了しています。
+現行版で[主評価](docs/controlled_validation.md)と [Pool](docs/pool_evaluation_validation.md) の短縮試験、専用起動での予備測定を終えました。
+[両実験を8時間以内に収める計画](plan/overnight_evaluation.md)に沿って、[計時の比較と時計の検査（#38）](bench/evaluation/clock.md)を実装しました。
+I19 の直接実行と I20 の通常の確保・解放で、一括計時だけの場合と、全件・抽出で個別計時した場合を比較できます。
 [RQ1 の比較手順](bench/evaluation/codegen.md)では、TL2 で生成コードと手書き Rust を同じ入力で実行し、[5負荷の照合と復旧](docs/codegen_validation.md)を検査できます。
 
 [4つの研究課題](plan/rust_stm_implementation_plan.md#研究課題と評価方法)のうち、RQ1〜RQ3では生成コードの実行時コスト、

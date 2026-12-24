@@ -18,7 +18,7 @@ type Histogram = BTreeMap<u64, u64>;
 
 // Integer rank selection keeps individual percentiles exact in hundredths
 // of a nanosecond, even beyond the precision of floating point timestamps.
-fn percentile(hist: &Histogram, percent: u64) -> Option<i128> {
+pub(super) fn percentile(hist: &Histogram, percent: u64) -> Option<i128> {
     let count = hist.values().sum::<u64>();
     let pos = u128::from(count.checked_sub(1)?) * u128::from(percent);
     let rank = |i: u128| {

@@ -204,6 +204,8 @@ def expected_paths(diagnostic, version64=False, controlled=False, pool=False, co
     if diagnostic:
         types = [f"stm_bench::diagnostic::Measured<{ty}>" for ty in types]
     if controlled:
+        if not diagnostic:
+            types.append("stm_backends::ss_stm::Bounded<stm_backends::atomic::Native, stm_backends::ss_stm::History>")
         batch = "stm_workloads::explicit::batch_transactions::batch::Stm"
         engines = [f"{batch}<{ty}, 1024>" for ty in types]
         engines += ["std::sync::poison::mutex::Mutex<[u32; 1024]>", f"[{ENGINE}::Shard; 8]"]

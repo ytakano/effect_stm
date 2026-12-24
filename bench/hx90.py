@@ -127,7 +127,7 @@ def check_ubuntu():
     return report
 
 
-def check(*, require_settings=True):
+def check(*, require_settings=True, clocksource="tsc"):
     errors = []
 
     def read(path, expected=None):
@@ -157,7 +157,7 @@ def check(*, require_settings=True):
         smt_active=read(f"{CPU}/smt/active", "0"),
         smt_control=read(f"{CPU}/smt/control", "off"),
         numa_online=read(f"{SYSTEM}/node/online", "0"),
-        clocksource=read(f"{SYSTEM}/clocksource/clocksource0/current_clocksource", "tsc"),
+        clocksource=read(f"{SYSTEM}/clocksource/clocksource0/current_clocksource", clocksource),
         amd_pstate=read(f"{CPU}/amd_pstate/status", "active"),
         topology={}, policies={},
     )
@@ -236,10 +236,10 @@ def configure(cpu, settings, attempted, rollback_errors=None):
         update(HIGH)
 
 
-def apply():
+def apply(*, clocksource="tsc"):
     if os.geteuid() != 0:
         return dict(ok=False, errors=["apply requires root"])
-    before = check(require_settings=False)
+    before = check(require_settings=False, clocksource=clocksource)
     if not before["ok"]:
         return before
     touched = {}
@@ -247,7 +247,7 @@ def apply():
         for cpu in CPUS:
             touched[cpu] = []
             configure(cpu, TARGET, touched[cpu])
-        after = check()
+        after = check(clocksource=clocksource)
         if after["ok"]:
             return after
         errors = after["errors"]
@@ -258,7 +258,7 @@ def apply():
     for cpu, attempted in reversed(touched.items()):
         if attempted:
             configure(cpu, before["policies"][str(cpu)], attempted, rollback_errors)
-    restored = check(require_settings=False)
+    restored = check(require_settings=False, clocksource=clocksource)
     errors.extend(rollback_errors)
     if rollback_errors or restored["policies"] != before["policies"] or not restored["ok"]:
         errors.append("rollback could not be verified; reboot normally")
@@ -271,9 +271,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(required=True, dest="action")
     actions.add_parser("boot-args", help="print the dedicated boot parameters")
-    actions.add_parser("check", help="check the running system without writing")
+    verify = actions.add_parser("check", help="check the running system without writing")
     actions.add_parser("check-ubuntu", help="verify the Ubuntu session after restoration and reboot")
-    actions.add_parser("apply", help="temporarily set CPU policies as root")
+    configure_cpu = actions.add_parser("apply", help="temporarily set CPU policies as root")
+    for action in (verify, configure_cpu):
+        action.add_argument("--expect-clocksource", choices=("tsc", "hpet", "acpi_pm"), default="tsc",
+                            help="verify the active clocksource without changing it")
     control = actions.add_parser("control", help="run a command pinned to CPU 0")
     control.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -292,7 +295,10 @@ def main(argv=None):
             os.execvp(args.command[1], args.command[1:])
         except OSError as error:
             parser.error(str(error))
-    report = {"apply": apply, "check": check, "check-ubuntu": check_ubuntu}[args.action]()
+    if args.action == "check-ubuntu":
+        report = check_ubuntu()
+    else:
+        report = {"apply": apply, "check": check}[args.action](clocksource=args.expect_clocksource)
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 

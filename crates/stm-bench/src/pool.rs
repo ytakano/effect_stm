@@ -21,6 +21,7 @@ mod engine;
 mod schedule;
 mod storage;
 mod summary;
+pub(crate) use engine::{check_timed, timed};
 use schedule::{Plan, Stage, generate};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -40,6 +41,16 @@ const POLICIES: [Policy; 5] = [
     Policy::WorkerFreeList,
     Policy::HierarchicalBitmap,
 ];
+
+pub(crate) fn timed_policy(index: usize) -> &'static str {
+    match POLICIES[index] {
+        Policy::FreeList => "free-list",
+        Policy::Indexed => "indexed",
+        Policy::Bitmap => "bitmap",
+        Policy::WorkerFreeList => "worker-free-list",
+        Policy::HierarchicalBitmap => "hierarchical-bitmap",
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

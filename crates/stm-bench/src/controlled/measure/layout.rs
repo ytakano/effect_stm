@@ -58,6 +58,7 @@ fn validate(layout: &Layout, c: Condition, job: &Job, mode: Mode, q: usize) -> R
         Dcotl::ID => backend!(Dcotl, DcotlWithCounters),
         TwoPlsf::ID => backend!(TwoPlsf, TwoPlsfWithCounters),
         Multiverse::ID => backend!(Multiverse, MultiverseWithCounters),
+        SsStm::ID if mode != Mode::Diagnostic => backend!(SsStm, SsStm),
         "mutex-single" => (size_of::<Single>(), mutex_scratch, None),
         "mutex-sharded" => (size_of::<Sharded>(), mutex_scratch, None),
         _ => bail!("unknown layout backend"),

@@ -29,7 +29,9 @@ mod bindings;
 mod image;
 mod management;
 mod steady;
+mod timing;
 use bindings::{Call, Driver, execute};
+pub(crate) use timing::{check_timed, timed};
 
 type Db<B, M, const N: usize> = PoolStore<B, N, 4, 64, dsl::Node, M>;
 type Report = stm::SegmentedReport<u32>;
@@ -98,7 +100,7 @@ struct Job<'a> {
     cpus: &'a [usize],
 }
 
-fn dispatch(job: Job<'_>, live: bool) -> Result<Row> {
+fn dispatch(job: Job<'_>, live: bool, timing: Option<&mut timing::Capture<'_>>) -> Result<Row> {
     use stm_backends::*;
     macro_rules! backend {
         ($plain:ty,$diagnostic:ty) => {{
@@ -108,7 +110,7 @@ fn dispatch(job: Job<'_>, live: bool) -> Result<Row> {
             type B = $plain;
             macro_rules! run {
                 ($m:ty,$n:literal) => {
-                    trial::<B, $m, $n>(job, live)
+                    trial::<B, $m, $n>(job, live, timing)
                 };
             }
             let mut row = select!(job.policy, run)?;
@@ -161,7 +163,7 @@ pub(super) fn run(group: &Group, policy: Policy, inputs: &Inputs, cpus: &[usize]
                 if group.condition.kind != Kind::Steady {
                     pin(cpus[0])?;
                 }
-                dispatch(job, true)
+                dispatch(job, true, None)
             })?;
         runner.join().map_err(|_| anyhow!("pool runner panicked"))?
     })
@@ -218,7 +220,7 @@ pub(super) fn expected_resources(group: &Group, policy: Policy) -> Result<Value>
         inputs: &Vec::new(),
         cpus: &[],
     };
-    Ok(dispatch(job, false)?.resources)
+    Ok(dispatch(job, false, None)?.resources)
 }
 
 pub(super) fn verify(group: &Group, policy: Policy, inputs: &Inputs, row: &Row) -> Result<()> {
@@ -251,6 +253,7 @@ pub(super) fn verify(group: &Group, policy: Policy, inputs: &Inputs, row: &Row) 
 fn trial<B: SegmentedBackend, M: SegmentedPolicy + Send + Sync, const N: usize>(
     job: Job<'_>,
     live: bool,
+    mut timing: Option<&mut timing::Capture<'_>>,
 ) -> Result<Row>
 where
     Db<B, M, N>: Driver<B>,
@@ -268,7 +271,10 @@ where
             let db = setup::<B, M, N>(c)?;
             let state = image::snapshot(&db, job.policy)?;
             image::initial(job, &state)?;
-            let workers = steady::measure(job, &db, warm)?;
+            let workers = match timing.as_deref_mut() {
+                Some(capture) => capture.measure(job, &db, warm)?,
+                _ => steady::measure(job, &db, warm)?,
+            };
             if !warm {
                 row.workers = workers;
                 row.elapsed_ns = row.workers.iter().map(|w| w.elapsed_ns).max().unwrap();

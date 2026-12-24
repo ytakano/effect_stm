@@ -14,6 +14,7 @@ members = [
     "crates/stm-conformance",
     "crates/stm-conformance/fixtures",
     "crates/stm-bench",
+    "crates/stm-bench-clock",
 ]
 exclude = ["ports/baremetal", "ports/awkernel"]
 

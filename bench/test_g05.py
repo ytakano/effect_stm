@@ -242,7 +242,7 @@ class AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "missing pool"):
             g05.check_pool(expansion(g05.TRANSACTIONS))
 
-    def test_controlled_evidence_requires_both_mutexes_and_seven_backends(self):
+    def test_controlled_evidence_requires_both_mutexes_and_clock_engines(self):
         for diagnostic in (False, True):
             self.assertEqual(g05.cargo_features(diagnostic, False, True),
                              (["diagnostic"] if diagnostic else []) + ["explicit-layout"])
@@ -251,16 +251,18 @@ class AuditTest(unittest.TestCase):
             out = Path(f"controlled-{diagnostic}")
             out.mkdir()
             paths = sorted(g05.expected_paths(diagnostic, controlled=True))
-            self.assertEqual(len(paths), 9)
+            expected = 9 if diagnostic else 10
+            self.assertEqual(len(paths), expected)
+            self.assertEqual(sum("::ss_stm::" in name for name in paths), 0 if diagnostic else 1)
             self.assertEqual(sum("::Shard;" in name for name in paths), 1)
             self.assertEqual(sum("::Mutex<" in name for name in paths), 1)
             self.assertEqual(sum("::Measured<" in name for name in paths), 7 if diagnostic else 0)
-            for count in (9, 8):
+            for count in (expected, expected - 1):
                 rows = list(enumerate(paths[:count], 1))
                 (out / "symbols.txt").write_text("".join(f"{a:x} 10 t {n}\n" for a, n in rows))
                 (out / "link.map").write_text("".join(f"{a:x} {a:x} 10 1 {n}\n" for a, n in rows))
                 (out / "disassembly.txt").write_text("".join(f"{a:x} <{n}>:\n" for a, n in rows))
-                if count == 9:
+                if count == expected:
                     g05.check_paths(out, diagnostic, controlled=True)
                     with self.assertRaisesRegex(SystemExit, "coverage"):
                         g05.check_paths(out, not diagnostic, controlled=True)

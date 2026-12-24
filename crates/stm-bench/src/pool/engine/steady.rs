@@ -94,11 +94,15 @@ pub(super) fn measure<B: SegmentedBackend>(
     })?;
     workers
         .into_iter()
-        .map(|(elapsed_ns, raw, attempts)| convert(elapsed_ns, raw, attempts))
+        .map(|(elapsed_ns, raw, attempts)| convert(elapsed_ns, &raw, attempts))
         .collect()
 }
 
-fn convert(elapsed_ns: u64, raw: Vec<Raw>, attempts: Vec<diagnostic::Attempt>) -> Result<Worker> {
+pub(super) fn convert(
+    elapsed_ns: u64,
+    raw: &[Raw],
+    attempts: Vec<diagnostic::Attempt>,
+) -> Result<Worker> {
     let mut offset = 0;
     let mut outcomes = Vec::with_capacity(raw.len());
     for (r, ns) in raw {
@@ -124,7 +128,7 @@ fn convert(elapsed_ns: u64, raw: Vec<Raw>, attempts: Vec<diagnostic::Attempt>) -
             id: r.result.ok(),
             attempts: r.attempts,
             conflicts: r.conflicts,
-            ns,
+            ns: *ns,
             diagnostic,
         });
     }
@@ -136,6 +140,12 @@ fn convert(elapsed_ns: u64, raw: Vec<Raw>, attempts: Vec<diagnostic::Attempt>) -
 }
 
 pub(super) fn verify(job: Job<'_>, row: &Row) -> Result<()> {
+    check(job, row, None)
+}
+
+// The comparison runner validates clock faults separately, retaining the
+// original trace and all request outcomes even for an invalid time interval.
+pub(super) fn check(job: Job<'_>, row: &Row, masks: Option<&[Vec<bool>]>) -> Result<()> {
     let c = &job.group.condition;
     let mode = job.group.mode;
     ensure!(
@@ -143,7 +153,7 @@ pub(super) fn verify(job: Job<'_>, row: &Row) -> Result<()> {
         "steady counts"
     );
     ensure!(
-        row.elapsed_ns > 0
+        (masks.is_some() || row.elapsed_ns > 0)
             && Some(row.elapsed_ns) == row.workers.iter().map(|w| w.elapsed_ns).max(),
         "elapsed time"
     );
@@ -152,7 +162,7 @@ pub(super) fn verify(job: Job<'_>, row: &Row) -> Result<()> {
     let mut pushes = 0;
     for (i, (w, ops)) in row.workers.iter().zip(job.inputs).enumerate() {
         ensure!(
-            w.outcomes.len() == ops.len() && w.elapsed_ns > 0,
+            w.outcomes.len() == ops.len() && (masks.is_some() || w.elapsed_ns > 0),
             "worker samples"
         );
         let stack = &mut stacks[i];
@@ -166,7 +176,7 @@ pub(super) fn verify(job: Job<'_>, row: &Row) -> Result<()> {
                     && (!retry || o.attempts == c.attempts)
                     && o.conflicts == o.attempts - u32::from(!retry)
                     && o.id.is_some() == success
-                    && o.ns.is_some() == (mode == Mode::Latency),
+                    && o.ns.is_some() == masks.map_or(mode == Mode::Latency, |m| m[i][index]),
                 "invalid request counts"
             );
             latency += u128::from(o.ns.unwrap_or(0));
@@ -213,7 +223,7 @@ pub(super) fn verify(job: Job<'_>, row: &Row) -> Result<()> {
             }
         }
         ensure!(
-            latency <= u128::from(w.elapsed_ns),
+            masks.is_some() || latency <= u128::from(w.elapsed_ns),
             "latency exceeds elapsed time"
         );
     }

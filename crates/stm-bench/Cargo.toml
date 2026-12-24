@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 codegen-evaluation = ["dep:stm-compiler", "dep:syn", "dep:quote"]
-explicit-layout = ["stm-workloads/explicit-layout", "dep:nix"]
+explicit-layout = ["stm-workloads/explicit-layout", "dep:nix", "dep:stm-bench-clock"]
 pool-evaluation = ["explicit-layout", "dep:stm-host", "stm-workloads/free-list", "stm-workloads/indexed", "stm-workloads/bitmap", "stm-workloads/worker-free-list", "stm-workloads/hierarchical-bitmap"]
 diagnostic = ["stm-host?/pool-diagnostic"]
 version64 = ["stm-backends/version64"]
@@ -29,6 +29,7 @@ workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["thread", "fs"] }
+stm-bench-clock = { path = "../stm-bench-clock", optional = true }
 nix = { version = "0.31", optional = true, default-features = false, features = ["mman", "resource"] }
 
 [build-dependencies]

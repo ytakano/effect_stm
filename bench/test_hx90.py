@@ -121,6 +121,16 @@ class HX90Test(unittest.TestCase):
             self.assertTrue(hx90.apply()["ok"])
             write.assert_not_called()
 
+    def test_reference_clock_is_opt_in_and_never_written(self):
+        path = hx90.ROOT / "sys/devices/system/clocksource/clocksource0/current_clocksource"
+        path.write_text("hpet")
+        self.assertFalse(hx90.apply()["ok"])
+        self.assertTrue(hx90.apply(clocksource="hpet")["ok"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(hx90.main(["check", "--expect-clocksource", "hpet"]), 0)
+            self.assertEqual(hx90.main(["check"]), 1)
+        self.assertEqual(path.read_text(), "hpet")
+
     def test_only_kernel_arguments_before_separator_count(self):
         cmdline = hx90.ROOT / "proc/cmdline"
         cmdline.write_text(BOOT + " preempt=voluntary -- isolcpus=2 unrelated")

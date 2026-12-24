@@ -1,5 +1,8 @@
 # I19 一括更新の測定
 
+以下はプロトコル v1 の手順。[8時間以内を目指す v2](../../plan/overnight_evaluation.md)の本測定手順は準備中。
+[個別計時の比較と時計検査](clock.md)は別の CLI で実行し、予定表を共用しない。
+
 D5a・WM3a の実行手順は[候補ビルド](variants.md)と[固定長・区画版、メモリ順序の比較](comparison.md)を参照。
 
 [主評価の仕様](../../plan/controlled_evaluation.md)と[通常起動での検証記録](../../docs/controlled_validation.md)を参照。
@@ -93,7 +96,7 @@ target/controlled/release/stm-bench controlled estimate --config bench/evaluatio
 ## 予備測定から本測定へ
 
 [通常版と診断版の G05 手順](../README.md#証跡の収集と判定)の `collect` と `approve` にそれぞれ
-`--controlled` を追加する。診断版は `--diagnostic` も付ける。証跡の対象は一括更新9取引と9実装。
+`--controlled` を追加する。診断版は `--diagnostic` も付ける。証跡の対象は一括更新9取引と、通常版は時計比較用の SS-STM を含む10実装、診断版は9実装。
 両ビルドで `Engine::execute`、ロック内の更新、計算と戻り値の依存、`Output::execute` の時刻取得位置と専用配列への格納を調べる。
 承認後に同じバイナリで予定表を作り直す。
 
