@@ -15,7 +15,7 @@
 - 同じ DSL で Global Lock、TL2、NOrec、DCTL、DCOTL、2PLSF、Multiverse を比較できる。異なる実装間ではデータ配置やログの費用まで変わるため、同一 DSL 内の比較と外部ライブラリとの比較を分ける。
 - [共有状態の DSL](https://github.com/ytakano/effect_stm/blob/main/docs/shared.md) では値、配列、キューなどを組み合わせられる。明示レイアウトでは世代付き Pool も使える。最初の試作は、固定容量の配列と小さな ID で表現できる範囲に絞る。
 - 評価にはコンパイル時に生成した Rust コードを使い、参照インタプリタは逐次結果の照合に使う。外部出力、通知、デバイス操作にはコミット後の専用処理を設ける。
-- STAMP の Vacation、Intruder、Labyrinth と、Awkernel の固定長メモリプール、メッセージキューは既存計画にある。本稿では、これらで評価しにくい局所構造の更新、複数資源の一括予約、配信と所有権の合成を重視した。
+- 調査時点では STAMP の Vacation、Intruder、Labyrinth と、Awkernel の固定長メモリプール、メッセージキューは既存計画にある。その後の[実験計画](stamp_evaluation.md)は K-means を加えた。本稿では、これらで評価しにくい局所構造の更新、複数資源の一括予約、配信と所有権の合成を重視した。
 
 ## 2. 具体的なソフトウェア
 

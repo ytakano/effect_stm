@@ -1,5 +1,8 @@
 # D5a・WM3a の予定表、実行、検査と再集計
 
+[D5b・WM3b を独立した各一晩に収める新計画](../../plan/linux_evaluation.md)では通常操作を各人16,000件にする予定。
+以下の現行 `full` は各人10万件で、新計画の予備測定と時間制御は未実装。
+
 [実装計画 §7.11〜7.12](../../plan/rust_stm_implementation_plan.md#711-メモリ順序の最適化の評価)の
 比較実験で使う。[ビルドと版別の G05](variants.md)を先に実行する。
 `segment` は FreeList の型付きリスト、`ordering` はプールを使わない固定9負荷を扱う。
