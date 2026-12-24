@@ -63,6 +63,11 @@ impl Environment {
         );
     }
 
+    #[cfg(all(feature = "stamp", target_os = "linux"))]
+    pub(crate) fn use_stamp_clock(&mut self) {
+        self.policy = "STAMP physical cores, same-store warmup and reset, CLOCK_MONOTONIC_RAW checkpoints, checked TSC calls".into();
+    }
+
     pub fn check(&self, full: bool) -> Result<()> {
         ensure!(!self.cpus.is_empty(), "no worker CPU");
         ensure!(

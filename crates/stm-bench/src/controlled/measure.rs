@@ -111,7 +111,7 @@ pub(super) fn check_memory(peak: u64) -> Result<()> {
     Ok(())
 }
 
-fn lock_pages() -> Result<()> {
+pub(crate) fn lock_pages() -> Result<()> {
     let size = bytes("/proc/self/status", "VmSize:")?;
     let (limit, _) = getrlimit(Resource::RLIMIT_MEMLOCK)?;
     ensure!(

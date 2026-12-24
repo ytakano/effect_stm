@@ -1,16 +1,17 @@
 # 評価計画、短縮スイートと G05
 
-## 評価の設計と実装状況
+## STAMP の本実験
+
+**次の作業は HX90 での [STAMP 4アプリの本実験](stamp/README.md)。**
+`bench/stamp/run.sh plan` で回数と時間を確認できる。[実施条件](../plan/experiment_schedule.md)と
+[時計検査](../plan/benchmark_clock.md)を参照。以下は従来の実験の再現手順。
+
+## 既存の比較と短縮試験
 
 [SS-STM と要求委譲](ss-stm/README.md)では集中増分・送金・読取混在・負荷切替・複数セル更新について、
 直接実行と単一・複数キーの受付を比較する。既存の短縮設定と本測定から独立したホスト用の実行例を使う。
 
-[実験別の8時間計画](../plan/experiment_schedule.md)に各夜の対象、比較組、予備測定からの開始判定、再集計と完了条件をまとめた。
-[Linux の生成コード・資源・区画・メモリ順序](../plan/linux_evaluation.md)、[STAMP の4本](../plan/stamp_evaluation.md)、
-[ベアメタル・Awkernel](../plan/awkernel_evaluation.md)もそれぞれ独立して測る計画。共通の時間監督は未実装。
-
-[I19 直接・委譲・I20 の評価計画 v2](../plan/overnight_evaluation.md)のうち、[計時の比較と検査](evaluation/clock.md)には
-`stm-bench controlled clock` を使う。I19 は SS-STM を含む直接実行、I20 は系列 A の最大40構成に対応する。
+I19・I20 の[計時の比較と検査](evaluation/clock.md)には `stm-bench controlled clock` を使う。
 現行の I19（STM 7方式と Mutex 2方式）は
 [専用の CLI と短縮設定](evaluation/README.md)で実行する。
 [空き管理の最大40構成の代表測定と区画増減](../plan/pool_evaluation.md)には

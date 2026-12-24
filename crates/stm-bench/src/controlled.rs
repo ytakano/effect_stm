@@ -15,7 +15,7 @@ use std::{
     path::Path,
 };
 
-mod measure;
+pub(crate) mod measure;
 #[cfg(feature = "pool-evaluation")]
 pub(crate) use measure::timers;
 mod schedule;

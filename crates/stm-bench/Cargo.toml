@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+stamp = ["explicit-layout", "stm/macros", "dep:stm-delegation"]
 codegen-evaluation = ["dep:stm-compiler", "dep:syn", "dep:quote"]
 explicit-layout = ["stm-workloads/explicit-layout", "dep:nix", "dep:stm-bench-clock"]
 pool-evaluation = ["explicit-layout", "dep:stm-host", "stm-workloads/free-list", "stm-workloads/indexed", "stm-workloads/bitmap", "stm-workloads/worker-free-list", "stm-workloads/hierarchical-bitmap"]
@@ -21,6 +22,7 @@ zstd = { version = "0.13", default-features = false }
 sha2 = "0.11"
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 stm.workspace = true
+stm-delegation = { workspace = true, optional = true, features = ["wait-timing"] }
 stm-host = { workspace = true, optional = true }
 stm-backends = { workspace = true, features = ["all-backends", "version64"] }
 stm-workloads.workspace = true

@@ -4,8 +4,8 @@
 
 [Issue #19](https://github.com/ytakano/effect_stm/issues/19) の問いは、同じ要求を処理するとき、
 どの条件で各 STM が単一・分割 Mutex より多くの要求を成功させ、どの条件で待ち時間や失敗が増えるかである。
-[独立実行の計画](overnight_evaluation.md#独立して実行する範囲)に沿って、以下を v2 の仕様とする。
-直接実行と要求委譲をそれぞれ一晩で完結させる。直接実行の比較に委譲の測定を要求しない。
+以下は旧実験の v2 仕様案。直接実行と要求委譲の検査は独立している。
+[次の実験](stamp_evaluation.md)では事前確保・常駐などの記録規則を引き継ぐ。
 [現行設定](../bench/evaluation/main.toml)と [CLI](../bench/evaluation/README.md) は v1 用。
 [通常起動の短縮試験](../docs/controlled_validation.md)と専用起動の予備測定を v1 で実施した。
 共通の機材、検証、保存は[実装計画第7節](rust_stm_implementation_plan.md#7-比較評価プロトコル)に従う。

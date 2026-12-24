@@ -1,5 +1,5 @@
 // Linux/glibc only. Load into a dedicated smoke process, never a timed run.
-// Observe calls from every thread between the two RUSAGE_SELF snapshots.
+// Observe every thread between residency boundaries (STAMP) or RUSAGE_SELF snapshots.
 #define _GNU_SOURCE
 #include <stdatomic.h>
 #include <errno.h>
@@ -37,6 +37,18 @@ int posix_memalign(void **p, size_t a, size_t n) {
     return 0;
 }
 
+#ifdef STAMP_WINDOWS
+int mlockall(int flags) {
+    int rc = syscall(SYS_mlockall, flags);
+    if (!rc && atomic_exchange(&active, 1)) _exit(92);
+    return rc;
+}
+int munlockall(void) {
+    if (!atomic_exchange(&active, 0)) _exit(93);
+    windows++;
+    return syscall(SYS_munlockall);
+}
+#else
 int getrusage(__rusage_who_t who, struct rusage *out) {
     int rc = syscall(SYS_getrusage, who, out);
     if (!rc && who == RUSAGE_SELF) {
@@ -50,6 +62,8 @@ int getrusage(__rusage_who_t who, struct rusage *out) {
     }
     return rc;
 }
+
+#endif
 
 __attribute__((destructor))
 static void check(void) {

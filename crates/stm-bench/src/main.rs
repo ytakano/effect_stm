@@ -26,6 +26,8 @@ mod recovery;
 mod schedule;
 #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
 mod segment;
+#[cfg(all(feature = "stamp", target_os = "linux"))]
+mod stamp;
 mod stats;
 mod summary;
 mod verify;
@@ -458,6 +460,8 @@ fn main() -> Result<()> {
                 "comparison requires Linux and --features pool-evaluation (add version32 for both widths)"
             )
         }
+        #[cfg(all(feature = "stamp", target_os = "linux"))]
+        [cmd, options @ ..] if cmd == "stamp" => stamp::command(options),
         [cmd] if cmd == "writer-id-bits" => {
             println!("{}", serde_json::to_string(&writer::inventory())?);
             Ok(())

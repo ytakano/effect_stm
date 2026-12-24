@@ -2,8 +2,8 @@
 
 [Issue #20](https://github.com/ytakano/effect_stm/issues/20) に基づく
 [実装計画 第7.5節](rust_stm_implementation_plan.md#75-poolの空き管理と区画管理) の詳細設計。
-[独立実行の計画](overnight_evaluation.md#独立して実行する範囲)に合わせ、v2 は代表測定と選定閾値を維持し、詳細測定の倍率を変更する。
-I20 は I19 や委譲の完了を待たず、代表・選定・詳細・再集計を一晩で行う。A または B だけの実行も開始前に指定できる。
+以下は旧実験の v2 仕様案。代表測定と選定閾値を維持し、詳細測定の倍率を変更した。
+[次の実験](stamp_evaluation.md)では STAMP 固有の入力と検査を使う。
 [現行設定](../bench/evaluation/pool.toml)、[CLI](../bench/evaluation/pool.md)、[短縮試験](../docs/pool_evaluation_validation.md)は v1 用。
 固定長 `Pool` の12構成は回帰検査に残し、固定長と区画版の差は第7.12節で扱う。
 

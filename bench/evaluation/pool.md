@@ -1,6 +1,6 @@
 # I20　区画版 Pool の比較を再生する
 
-以下はプロトコル v1 の手順。[8時間以内を目指す v2](../../plan/overnight_evaluation.md)の本測定手順は準備中。
+以下は旧プロトコル v1 の再現手順。[STAMP の本実験](../stamp/README.md)は専用の CLI を使う。
 [個別計時の比較と時計検査](clock.md)は別の CLI で実行し、予定表を共用しない。
 
 [仕様](../../plan/pool_evaluation.md)と[検証記録](../../docs/pool_evaluation_validation.md)を参照。

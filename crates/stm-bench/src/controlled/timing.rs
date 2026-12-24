@@ -4,7 +4,7 @@ use crate::{input::SplitMix64, placement};
 use serde_json::{Value, json};
 use stm_bench_clock::{Calibration as CalibrationCpu, Config, Trace};
 
-mod health;
+pub(crate) mod health;
 mod report;
 #[cfg(test)]
 mod tests;
@@ -80,7 +80,7 @@ pub(crate) fn sample_mask(seed: u64, worker: usize, q: usize, stride: usize) -> 
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Source {
+pub(crate) enum Source {
     Instant,
     Tsc,
 }

@@ -236,6 +236,13 @@ impl<S: Store, D: Delegation> RuntimeWorker<'_, S, D> {
         self.selector.enabled() && self.worker.can_delegate()
     }
 
+    /// Enable reply timing for subsequent calls on this worker (default on).
+    /// Disable it before unsampled calls to avoid reading the host clock.
+    #[cfg(feature = "wait-timing")]
+    pub fn set_reply_timing(&mut self, enabled: bool) {
+        self.worker.time_reply = enabled;
+    }
+
     /// Diagnostic interval from completed admission through receipt and
     /// retry accounting, before updating participation or decoding the reply.
     /// Present only for a member's most recent completed request. A rejected

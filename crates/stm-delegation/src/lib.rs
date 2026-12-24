@@ -596,6 +596,8 @@ impl<A: Adapter<E>, E: Failure> Group<A, E> {
             id,
             #[cfg(feature = "wait-timing")]
             reply_wait: None,
+            #[cfg(feature = "wait-timing")]
+            time_reply: true,
         })
     }
 
@@ -685,6 +687,8 @@ pub struct Worker<'a, A: Adapter<E>, E: Failure = Error> {
     id: Option<usize>,
     #[cfg(feature = "wait-timing")]
     reply_wait: Option<std::time::Duration>,
+    #[cfg(feature = "wait-timing")]
+    time_reply: bool,
 }
 
 impl<A: Adapter<E>, E: Failure> Drop for Worker<'_, A, E> {
@@ -837,7 +841,8 @@ impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
         };
         let (lane, admission) = self.route(primary, request);
         #[cfg(feature = "wait-timing")]
-        let start = matches!(admission, Admission::Member(_)).then(std::time::Instant::now);
+        let start = (self.time_reply && matches!(admission, Admission::Member(_)))
+            .then(std::time::Instant::now);
         let outcome = self.finish(cx, request, lane, admission);
         #[cfg(feature = "wait-timing")]
         {

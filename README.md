@@ -125,21 +125,11 @@ Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7
 終了理由、最終状態を確認できます。[共有状態 DSL の検証記録](docs/shared_validation.md)には、新旧 API の
 資源差と短縮試験の結果を掲載しています。固定9負荷は回帰検査に使います。
 
-[Linux の主評価](plan/controlled_evaluation.md)では、取引長・並列度・競合度・読み書き構成を変え、
-SS-STM を含む8方式と単一・分割 Mutex の成功毎秒、成功率、要求の p99、終了理由を比較する予定です。
-[Pool の評価案](plan/pool_evaluation.md)では、最大8方式 × 空き管理5方式で通常の確保・解放と区画の追加・回収を分けます。
-現行版で[主評価](docs/controlled_validation.md)と [Pool](docs/pool_evaluation_validation.md) の短縮試験、専用起動での予備測定を終えました。
-[実験一覧と一晩の実行計画](plan/experiment_schedule.md)では、各実験を予備から再集計まで独立して8時間以内に終えることを目標にしています。
-[I19 直接・SS-STM 委譲・I20](plan/overnight_evaluation.md)は別々に実行できるように計画し、[計時の比較と時計の検査（#38）](bench/evaluation/clock.md)を実装しました。
-I19 の直接実行と I20 の通常の確保・解放で、一括計時だけの場合と、全件・抽出で個別計時した場合を比較できます。
-[RQ1 の比較手順](bench/evaluation/codegen.md)では、TL2 で生成コードと手書き Rust を同じ入力で実行し、[5負荷の照合と復旧](docs/codegen_validation.md)を検査できます。
-
-[4つの研究課題](plan/rust_stm_implementation_plan.md#研究課題と評価方法)のうち、RQ1〜RQ3では生成コードの実行時コスト、
-[STAMP の4アプリケーションでの性能と進捗性](plan/stamp_evaluation.md)、
-[Awkernelの実機能への適用可能性](plan/rust_stm_implementation_plan.md#77-awkernelの実機能への適用評価)を扱います。
-Linuxでの本測定には[型付き連結リストと二分探索木の性能比較](plan/rust_stm_implementation_plan.md#78-型付きノードの性能比較)と
-[既存のRust製STMライブラリとの性能比較](plan/rust_stm_implementation_plan.md#79-既存のrust製stmライブラリとの性能比較)を含めます。
-Awkernelの実機評価には[専用のx86マシン](plan/rust_stm_implementation_plan.md#awkernel専用のx86マシン)を用意し、[周期タスクの応答時間と締切超過率](plan/rust_stm_implementation_plan.md#710-リアルタイム性の評価)も測定します。
+**次の作業は HX90 での [STAMP 4アプリの本実験](bench/stamp/README.md) です。**
+Vacation、Intruder、Labyrinth、K-means を各2入力、1・3・5・7ワーカーで実行します。
+[予定表](plan/experiment_schedule.md)は計4,648回、各2秒です。4時間を超える見込みを表示し、全条件を優先します。
+保存は5 GBまでで、要求別の生データは保存しません。
+[移植の差分と測定設計](plan/stamp_evaluation.md)と[時計の検査](plan/benchmark_clock.md)を参照してください。
 
 RQ4 の提案方式は、[Issue #36](https://github.com/ytakano/effect_stm/issues/36) で導入した
 **SS-STM ＋ 適応的な参加判定 ＋ 複数キーによる要求委譲** です。

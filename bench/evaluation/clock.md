@@ -2,7 +2,7 @@
 
 [Issue #38 の計時仕様](../../plan/benchmark_clock.md)を検査する Linux 用の短縮実験。
 同じ入力を使って、一括計時だけの場合、全要求の遅延を測る場合、各人の要求の 1/8 を事前抽出する場合を比較する。
-[一晩の本測定](../../plan/overnight_evaluation.md)の予備判断に使う。既存の v1 の結果と混ぜない。
+[STAMP の本実験](../stamp/README.md)には専用 CLI で同じ時計検査を適用する。
 
 ## 実行例
 
@@ -95,7 +95,7 @@ TSC 版の一括計時には全 CPU 共通の `CLOCK_MONOTONIC_RAW` を使う。
 python3 bench/evaluation/check_clock.py "$bin" "$root/check" --clock instant
 ```
 
-この CLI は時計比較専用。G05 の本測定承認、8時間の自動打切り、要求委譲、区画増減、診断版は対象外。
+この CLI は時計比較専用。G05 の本測定承認、要求委譲、区画増減、診断版は対象外。
 Pool は I19 のページ常駐・フォルト検査を適用していない。Pool の新しい呼出し経路も本測定前に別途監査する。
 
 ## 短縮試験の記録

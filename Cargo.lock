@@ -369,6 +369,7 @@ dependencies = [
  "stm-backends",
  "stm-bench-clock",
  "stm-compiler",
+ "stm-delegation",
  "stm-host",
  "stm-spi",
  "stm-workloads",

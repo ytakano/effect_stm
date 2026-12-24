@@ -5,7 +5,7 @@ use stm_bench_clock::{Monitor, check_cores};
 
 const SYS: &str = "/sys/devices/system/clocksource/clocksource0";
 
-pub(super) fn current() -> String {
+pub(crate) fn current() -> String {
     fs::read_to_string(Path::new(SYS).join("current_clocksource"))
         .map(|s| s.trim().to_owned())
         .unwrap_or_default()
@@ -13,7 +13,7 @@ pub(super) fn current() -> String {
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Evidence {
+pub(crate) struct Evidence {
     pub source: String,
     available: String,
     boot: String,
@@ -141,10 +141,10 @@ pub(super) struct Cost {
 
 const SAMPLES: usize = 2048;
 
-fn measure(cpu: usize, settings: &Settings) -> Result<(Option<CalibrationCpu>, Cost)> {
+fn measure(cpu: usize, source: Source, config: Config) -> Result<(Option<CalibrationCpu>, Cost)> {
     placement::pin(cpu)?;
-    let cal = (settings.source == Source::Tsc)
-        .then(|| CalibrationCpu::measure(cpu, settings.config))
+    let cal = (source == Source::Tsc)
+        .then(|| CalibrationCpu::measure(cpu, config))
         .transpose()?;
     let mut instant = [0u64; SAMPLES];
     for x in &mut instant {
@@ -189,7 +189,7 @@ fn measure(cpu: usize, settings: &Settings) -> Result<(Option<CalibrationCpu>, C
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Session {
+pub(crate) struct Session {
     pub before: Evidence,
     after: Evidence,
     pub cal: Vec<CalibrationCpu>,
@@ -197,18 +197,31 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub fn prepare(before: Evidence, plan: &Plan) -> Result<Self> {
-        before.validate(plan.settings.source)?;
+    pub(super) fn prepare(before: Evidence, plan: &Plan) -> Result<Self> {
+        Self::calibrate(
+            before,
+            &plan.env,
+            plan.settings.source,
+            plan.settings.config,
+        )
+    }
+
+    pub(crate) fn calibrate(
+        before: Evidence,
+        env: &Environment,
+        source: Source,
+        config: Config,
+    ) -> Result<Self> {
+        before.validate(source)?;
         let mut cal = vec![];
         let mut costs = vec![];
         thread::scope(|scope| -> Result<()> {
-            let handles = plan
-                .env
+            let handles = env
                 .cpus
                 .iter()
                 .map(|c| {
                     thread::Builder::new()
-                        .spawn_scoped(scope, move || measure(c.id, &plan.settings))
+                        .spawn_scoped(scope, move || measure(c.id, source, config))
                 })
                 .collect::<std::io::Result<Vec<_>>>()?;
             for h in handles {
@@ -245,18 +258,22 @@ impl Session {
             .collect()
     }
 
-    pub fn check(&self, plan: &Plan) -> Result<()> {
-        self.before.compare(&self.after, plan.settings.source)?;
-        let tsc = plan.settings.source == Source::Tsc;
+    pub(super) fn check(&self, plan: &Plan) -> Result<()> {
+        Self::validate(self, &plan.env, plan.settings.source, plan.settings.config)
+    }
+
+    pub(crate) fn validate(&self, env: &Environment, source: Source, config: Config) -> Result<()> {
+        self.before.compare(&self.after, source)?;
+        let tsc = source == Source::Tsc;
         ensure!(
-            self.costs.len() == plan.env.cpus.len()
+            self.costs.len() == env.cpus.len()
                 && self.cal.len() == if tsc { self.costs.len() } else { 0 },
             "uncheckable: clock probe count"
         );
         if tsc {
             check_cores(&self.cal)?;
         }
-        for (i, (cost, cpu)) in self.costs.iter().zip(&plan.env.cpus).enumerate() {
+        for (i, (cost, cpu)) in self.costs.iter().zip(&env.cpus).enumerate() {
             let count =
                 |freq: &BTreeMap<u64, u64>| freq.values().try_fold(0u64, |s, &n| s.checked_add(n));
             ensure!(
@@ -267,7 +284,7 @@ impl Session {
                 let c = &self.cal[i];
                 ensure!(
                     c.cpu == cpu.id
-                        && c.config == plan.settings.config
+                        && c.config == config
                         && count(&cost.tsc_pair_ns) == Some(SAMPLES as u64),
                     "uncheckable: wrong calibration"
                 );

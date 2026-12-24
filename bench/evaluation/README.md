@@ -1,6 +1,6 @@
 # I19 一括更新の測定
 
-以下はプロトコル v1 の手順。[8時間以内を目指す v2](../../plan/overnight_evaluation.md)の本測定手順は準備中。
+以下は旧プロトコル v1 の再現手順。[STAMP の本実験](../stamp/README.md)は専用の CLI を使う。
 [個別計時の比較と時計検査](clock.md)は別の CLI で実行し、予定表を共用しない。
 
 D5a・WM3a の実行手順は[候補ビルド](variants.md)と[固定長・区画版、メモリ順序の比較](comparison.md)を参照。
