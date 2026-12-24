@@ -35,11 +35,9 @@ stm_module! {
     }
 }
 
-let db = bank::Stm::<Tl2>::new()?;
-let mut cx = bank::Context::<Tl2>::new();
-let policy = Policy::max_attempts(3)?;
-let report = bank::transfer::bind(&db, 0, 1, 100)?.run(&mut cx, policy);
-assert_eq!(report.result?, 900);
+let db = bank::new()?;
+let mut worker = db.worker();
+assert_eq!(worker.transfer(0, 1, 100)?, 900);
 let state = db.into_values();
 assert_eq!(state.accounts, [900, 600]);
 assert_eq!(state.transfers, 1);
@@ -61,19 +59,35 @@ assert_eq!(state.transfers, 1);
 
 ### 初期化と回収
 
+`effect-stm` の固定容量ストアでは、`ss-stm` が有効ならモジュールの `new` と `with_initial` が
+SS-STM を選択する。方式を指定する場合もワーカーの使い方は共通である。
+
 | 呼出し | 契約 |
 |---|---|
+| `db.worker()` | 専用の `Context` を作る。各取引のメソッドは `bind` と `run` で初回を含む最大3試行、1試行あたり最大 `K` 命令を実行して結果を返す |
+| `db.worker_with(policy)` | 全取引で指定した試行上限と命令予算を使う |
 | `Stm::<B>::new()?` | 必要な初期値がすべて宣言されているときに生成する。コンテナは空で開始する |
 | `Stm::<B>::with_initial(Initial { ... })?` | Rust で用意した型付きの初期値を構築時に一度だけ検査する。再試行時には再評価しない |
 | `Context::<B>::new()` | モジュール内の取引を実行できるワーカー別の作業領域を生成する |
 | `db.into_values()` | ストアを消費し、単一フィールドの場合も宣言名で取り出せる `Values` を返す |
+
+既定の SS-STM では、次の設定を組み合わせて同じ取引名で実行する。
+
+- `alloc` と `#[growable]` があれば `new()` は最大予算を計算し、ワーカーが取引外で区画を追加する。
+  `builder().memory_budget(bytes).build()` で予算を絞れる。追加・再投入の上限はそれぞれ `SEGMENTS`。
+- `std` の `builder().waiters(n)` は条件待ちを有効にし、`wait()` と `wait_async()` を生成する。
+  再確認を含む条件待ちの再投入上限は拡張を挟んでも合計64回。
+- `std` の `builder().delegation(n)` はストアを所有する `AsyncRuntime` に委譲枠を設定し、
+  全取引の最大 `K` を使う。条件待ちと返信のポートは分離する。
+- 動的拡張または委譲のある `worker()` は `Result` を返す。追加機能の初期化失敗は `client::SetupError`、
+  実行失敗は `client::ExecutionError` で返す。拡張失敗時の回復権は発行元に戻す。
 
 初期値の DSL は型の合う定数、構造体・列挙型の構築、配列リテラルと `[value; N]` を受け付ける。
 値・配列で `=` を省略したフィールドは `Initial` で必須とする。全フィールドに初期値があるときだけ
 `Initial::default()` を生成し、DSL の既定値を使って次のように部分指定できる。
 
 ```text
-let db = bank::Stm::<Tl2>::with_initial(bank::Initial {
+let db = bank::with_initial(bank::Initial {
     accounts: load_accounts(),
     ..Default::default()
 })?;
@@ -189,7 +203,7 @@ pub transaction register(value: u64) -> u32 {
 予算が全区画分に満たないときは N 件に達する前に予算不足で終了し得る。構築前に初期・最大の必要量を照会可能にする。
 
 通常の `run` は拡張しない。未公開の容量が必要なら `PoolExhausted` と実際の不足情報を返す。
-自動拡張を使う呼出し側は [`stm_host::run_with_growth`](../crates/stm-host/README.md#自動拡張) に追加・再投入の上限を渡す。
+追加・再投入の上限を個別に設定する呼出し側は [`stm_host::run_with_growth`](../crates/stm-host/README.md#自動拡張) に両方の値を渡す。
 失敗した試行の仮書込と資源を破棄し、同一所有者で不足を再確認してから取引外で予約・準備・公開する。
 別ワーカーが空きを戻した場合は追加を省く。`Full`、`WouldBlock`、競合、算術・予算・世代の失敗では追加しない。
 公開後の再投入は同じ入力の新しい要求とする。追加済み区画は後続の取引が中止されても残る。

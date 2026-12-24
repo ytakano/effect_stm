@@ -1,4 +1,7 @@
 //! Storage and recovery for declarative shared state.
+mod client;
+
+use super::super::Facade;
 use super::*;
 
 fn local_ty(t: Ty, defs: &Definitions) -> TokenStream {
@@ -61,7 +64,12 @@ fn view(
     }
 }
 
-pub(super) fn emit(m: &Module, rt: &TokenStream) -> TokenStream {
+pub(super) fn emit(
+    m: &Module,
+    rt: &TokenStream,
+    api: Api,
+    parameters: &[Vec<Ident>],
+) -> TokenStream {
     let store = &m.store;
     let shape = store.shared_layout().unwrap();
     let hosted = shape.growable.is_some();
@@ -185,7 +193,16 @@ pub(super) fn emit(m: &Module, rt: &TokenStream) -> TokenStream {
             }
         }
     });
-    let constructors = constructors(m, rt, symbols, complete, direct);
+    let worker = (!hosted && api != Api::Core).then(|| worker(m, rt, parameters));
+    let client = match api {
+        Api::WorkerWithDefault(facade)
+            if facade == Facade::Std || (hosted && facade == Facade::Alloc) =>
+        {
+            client::emit(m, rt, facade, parameters, symbols, complete)
+        }
+        _ => TokenStream::new(),
+    };
+    let constructors = constructors(m, rt, api, symbols, complete, direct);
     quote! {
         const _: [(); #header] = [(); #rt::segmented::header::WORDS];
         const __FIXED:__c::Layout = __c::Layout::new(#p,#c,#d);
@@ -211,12 +228,79 @@ pub(super) fn emit(m: &Module, rt: &TokenStream) -> TokenStream {
             #(#views)*
         }
         #constructors
+        #worker
+        #client
+    }
+}
+
+fn arguments(names: &[Ident]) -> Vec<Ident> {
+    // A prelude variant in a parameter pattern would resolve to the
+    // constructor. Only these names need a reserved positional alias.
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, arg)| match arg.to_string().as_str() {
+            "Some" | "None" | "Ok" | "Err" => format_ident!("__a{i}"),
+            _ => arg.clone(),
+        })
+        .collect()
+}
+
+fn worker(m: &Module, rt: &TokenStream, parameters: &[Vec<Ident>]) -> TokenStream {
+    let defs = m.store.definitions();
+    debug_assert_eq!(m.transactions.len(), parameters.len());
+    let methods = m.transactions.iter().zip(parameters).map(|(tx, names)| {
+        let name = &tx.name;
+        let args = arguments(names);
+        let inputs = tx.args.iter().map(|&t| local_ty(t, defs));
+        let output = local_ty(tx.output, defs);
+        let branch = (!tx.branch_writes.is_empty()).then(|| {
+            quote! {
+                where for<'t> B::Tx<'t,FIXED_CELLS,READ_BOUND,WRITE_BOUND>: #rt::BranchWrites
+            }
+        });
+        quote! {
+            #[allow(clippy::too_many_arguments,non_snake_case,bindings_with_variant_name,
+                reason="preserve the DSL signature")]
+            pub fn #name(&mut self, #(#args: #inputs),*) -> __c::Result<#output> #branch {
+                let __call = self::#name::bind(self.db, #(#args),*)?;
+                let __policy = self.policy.unwrap_or(
+                    #rt::__WORKER_POLICY.with_instruction_budget(self::#name::K)
+                );
+                __call.run(&mut self.cx, __policy).result
+            }
+        }
+    });
+    quote! {
+        /// A fixed store and one reusable transaction context.
+        pub struct __Worker<'a, B: #rt::Backend> {
+            db: &'a Stm<B>,
+            cx: Context<B>,
+            policy: #rt::__core::option::Option<#rt::Policy>,
+        }
+
+        impl<B: #rt::Backend> Stm<B> {
+            /// Allow three attempts per request and each transaction's verified instruction bound.
+            pub fn worker(&self) -> __Worker<'_, B> {
+                __Worker { db: self, cx: Context::new(), policy: #rt::__core::option::Option::None }
+            }
+
+            /// Apply both limits of this policy to every transaction on the worker.
+            pub fn worker_with(&self, policy: #rt::Policy) -> __Worker<'_, B> {
+                __Worker { db: self, cx: Context::new(), policy: #rt::__core::option::Option::Some(policy) }
+            }
+        }
+
+        impl<B: #rt::Backend> __Worker<'_, B> {
+            #(#methods)*
+        }
     }
 }
 
 fn constructors(
     m: &Module,
     rt: &TokenStream,
+    api: Api,
     symbols: bool,
     complete: bool,
     direct: Option<&Ident>,
@@ -256,8 +340,32 @@ fn constructors(
                 }
             }
         });
+        let shortcuts = matches!(api, Api::WorkerWithDefault(_)).then(|| {
+            let db = quote!(Stm<#rt::__DefaultBackend>);
+            let new = complete.then(|| {
+                quote! {
+                    pub fn new #generic (#table) -> __c::Result<#db> {
+                        Stm::new(#pass)
+                    }
+                }
+            });
+            quote! {
+                #new
+                pub fn with_initial #generic (initial: Initial, #table) -> __c::Result<#db> {
+                    Stm::with_initial(initial, #pass)
+                }
+            }
+        });
+        let default_storage = (api == Api::WorkerWithDefault(Facade::Std)).then(|| {
+            quote! {
+                type __FixedStorage<B> = #storage;
+                type __Storage = __FixedStorage<#rt::__DefaultBackend>;
+            }
+        });
         return quote! {
+            #default_storage
             pub type Stm<B>=__Db<#storage>;
+            #shortcuts
             impl<B:#rt::Backend> Stm<B> {
                 #new
                 pub fn with_initial #generic (initial:Initial,#table)->__c::Result<Self> {

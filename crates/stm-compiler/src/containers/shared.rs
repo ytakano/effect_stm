@@ -324,6 +324,9 @@ pub(super) fn module(
             &fields,
             &helpers,
         )?);
+        checked
+            .parameter_names
+            .push(function.params.into_iter().map(|(name, _)| name).collect());
     }
     Ok(checked)
 }

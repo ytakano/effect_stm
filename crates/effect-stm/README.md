@@ -29,18 +29,31 @@ stm_module! {
 }
 
 fn main() -> Result<(), Failure> {
-    let db = counter::Stm::<SsStm>::new()?;
-    let mut cx = counter::Context::<SsStm>::new();
-    let policy = Policy::max_attempts(3).unwrap();
-    let report = counter::increment::bind(&db)?.run(&mut cx, policy);
-    assert_eq!(report.result?, 1);
+    let db = counter::new()?;
+    let mut worker = db.worker();
+    assert_eq!(worker.increment()?, 1);
     Ok(())
 }
 ```
 
-`Stm` を共有し、`Context` はワーカーごとに用意します。試行上限は最初の1回を含みます。
-競合だけを再試行し、算術エラーや明示中止では仮の更新を破棄します。
-[共有状態の使い方](../../docs/shared.md)に送金やキューの例があります。
+`db` を共有し、各スレッドで `db.worker()` を一度呼びます。ワーカーは全取引で作業領域を再利用します。
+メソッドの引数は取引の宣言順で、戻り値は `Result<取引の戻り値型, Failure>` です。
+競合時だけ同じ入力で最大3回（初回を含む）試行し、各試行にはその取引の命令数上限 `K` を使います。
+算術エラーや明示中止では仮の更新を破棄します。
+
+| 必要なこと | 使う API |
+|---|---|
+| 初期値を実行時に渡す | [`with_initial` と `Initial`](../../docs/shared.md#送金と実行時初期化) |
+| 試行回数や命令予算を制限する | [`db.worker_with(policy)`](../../docs/shared.md#試行上限の変更と実行結果の確認) |
+| 試行回数や競合理由を調べる | [`bind` と `run` の返すレポート](../../docs/shared.md#試行上限の変更と実行結果の確認) |
+| コンテナを動的に拡げる | [`#[growable]` と `new()`](../../docs/shared.md#ホストでの拡張と回復) |
+| 条件の成立を待つ | [`builder().waiters(n).build()` と `worker.wait()` または `worker.wait_async()`](../../docs/retry.md) |
+| 競合時に要求を委譲する | [`builder().delegation(n).build()`](../../docs/async_delegation.md) |
+
+既定の SS-STM では、動的拡張に `alloc`、条件待ちと委譲に `std` を使います。
+設定は[組み合わせられます](../../docs/async_delegation.md#ワーカーで拡張と待機と委譲を組み合わせる)。
+動的拡張か委譲を使うときは `db.worker()?` で作成します。
+これらの追加機能を使う場合、構築エラーは `client::SetupError`、取引のエラーは `client::ExecutionError` です。
 
 ## バックエンドを選ぶ
 
@@ -60,7 +73,9 @@ fn main() -> Result<(), Failure> {
 | `multiverse` | `Multiverse` |
 
 複数の方式を同時に選べます。`all-backends` は全8方式を有効にします。
-TL2 だけを利用する場合は依存設定を次のように変更し、上の例の `SsStm` を `Tl2` に置き換えます。
+固定容量の `counter::new()` と `counter::with_initial(...)` は `ss-stm` が有効なときに使えます。
+TL2 だけを利用する場合は依存設定を次のように変更し、上の例の `counter::new()?` を
+`counter::Stm::<Tl2>::new()?` に置き換えます。ワーカーと取引の呼び方は同じです。
 
 ```toml
 effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["tl2"] }
@@ -79,7 +94,7 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 
 `alloc`、`std`、`delegation`、`version64` は64ビット atomic 対応環境向けです。
 `alloc` だけを追加する場合は実行環境のアロケータを使います。既定の SS-STM で
-[`#[growable]` と `run_with_growth`](../../docs/shared.md#ホストでの拡張と回復) を利用できます。
+[`#[growable]` による自動拡張](../../docs/shared.md#ホストでの拡張と回復) を利用できます。
 
 ```toml
 effect-stm = { path = "../crates/effect-stm", features = ["alloc"] }
@@ -96,7 +111,7 @@ effect-stm = { path = "../crates/effect-stm", features = ["delegation"] }
 ```
 
 ホストで SS-STM の待機と要求委譲を使う場合は `std` を指定します。
-`Runtime` の構築は明示的です。直接実行するだけなら委譲用の領域を確保しません。
+`delegation(n)` を指定したときだけ、ビルダーが委譲用のランタイムを作ります。
 [動的ストアでの委譲例](../../docs/shared.md#動的ストアで要求を委譲する)では `worker.run_with_growth` を使います。
 
 ```toml

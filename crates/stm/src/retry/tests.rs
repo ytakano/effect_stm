@@ -359,6 +359,50 @@ impl AttemptLog for Tx<'_> {
 }
 
 #[test]
+fn interruption_during_recheck_stops_growth_and_preserves_the_shortage() {
+    use crate::containers::{Failure, Report};
+
+    let registry = WaitRegistry::new(Port::default());
+    let port = registry.port();
+    let shortage = SegmentedError::PoolExhausted {
+        owner: 7,
+        required: 1,
+    };
+    for reason in [WaitInterrupt::Cancelled, WaitInterrupt::TimedOut] {
+        for evidence in [Some(shortage), None] {
+            let report = run_wait(&registry, WaitPolicy::max_resubmissions(1), || {
+                let rechecking = port.live.get();
+                let failure = if rechecking {
+                    port.interrupt.set(Some(reason));
+                    Failure::PoolExhausted
+                } else {
+                    Failure::Stm(Fault::WouldBlock)
+                };
+                Request {
+                    report: Report::<u32> {
+                        result: Err(failure),
+                        attempts: 1,
+                        conflicts: 0,
+                        reasons: [0; 5],
+                        shortage: if rechecking { evidence } else { None },
+                    },
+                    retry: (!rechecking).then_some(Access::All),
+                }
+            });
+            // A failure without authenticated shortage information is terminal.
+            assert_eq!(report.error, evidence.map(|_| reason.into()));
+            let last = report.last.unwrap();
+            assert_eq!(last.result, Err(Failure::PoolExhausted));
+            assert_eq!(last.shortage, evidence);
+            assert_eq!(report.stats.resubmissions, 1);
+            assert_eq!(report.stats.suspensions, 0);
+            assert!(registry.is_idle());
+            assert!(!port.live.get());
+        }
+    }
+}
+
+#[test]
 fn completed_update_wins_over_a_late_interruption() {
     let registry = WaitRegistry::new(Port::default());
     let wait = WaitPolicy::max_resubmissions(1);

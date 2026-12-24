@@ -1,7 +1,9 @@
 //! Generate only fixed calls selected by checked instruction variants.
 mod dispatch;
 mod storage;
-use super::{Binary, CheckedModule, Kind, Method, Module, Operation, Step, Store, Transaction, Ty};
+use super::{
+    Api, Binary, CheckedModule, Kind, Method, Module, Operation, Step, Store, Transaction, Ty,
+};
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote};
 use stm_ir::{Definitions, Type, TypeDef, containers::scalar_words};
@@ -114,7 +116,7 @@ pub(crate) fn codec_methods(i: usize, defs: &Definitions, words: usize) -> Token
     }
 }
 
-pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
+pub(super) fn module(checked: CheckedModule, rt: TokenStream, api: Api) -> TokenStream {
     let m = &checked.module;
     let name = &m.name;
     let defs = m.store.definitions();
@@ -191,7 +193,7 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream) -> TokenStream {
         }
     };
     if m.shared.is_some() {
-        let api = storage::emit(m, &rt);
+        let api = storage::emit(m, &rt, api, &checked.parameter_names);
         let dispatch = dispatch::store(m, &rt);
         return quote! {
             pub mod #name {

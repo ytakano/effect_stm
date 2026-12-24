@@ -5,6 +5,62 @@
 委譲が成立すると、依頼したタスクは返信が届くまで実行権を返します。
 担当者は自分の要求と引き受けた要求をそれぞれ独立に確定します。
 
+## ワーカーで拡張と待機と委譲を組み合わせる
+
+既定の SS-STM と `std` で、委譲だけを使う場合は `jobs::builder().delegation(16).build()?` で始めます。
+`let mut worker = db.worker()?;` の後は `worker.put(42)` のように取引名で呼べます。
+`delegation(n)` は委譲に参加するワーカーの枠数です。枠に収まらないワーカーは自分で実行します。
+委譲枠は1〜65,535で、他のワーカーへの委譲には2枠以上必要です。
+条件待ちの枠数は `waiters(n)` で別に指定します。
+
+以下は動的に拡張するキューで、Tokio 1 の `rt-multi-thread` と `macros` を使う例です。
+`memory_budget` を省略すると、宣言の上限まで拡張できる予算を使います。
+
+```rust
+use effect_stm::prelude::*;
+
+stm_module! {
+    pub mod jobs {
+        pub shared {
+            #[growable]
+            items: List<u32, 65>,
+        }
+        pub transaction put(value: u32) -> u32 {
+            items.push_back(value);
+            items.len()
+        }
+        pub transaction take() -> u32 {
+            check(items.len() > 0);
+            items.pop_front()
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let db = jobs::builder()
+        .memory_budget(1024 * 1024)
+        .waiters(32)
+        .delegation(16)
+        .build().unwrap();
+    let mut reader = db.worker().unwrap();
+    let mut writer = db.worker().unwrap();
+    let (item, len) = tokio::join!(
+        reader.wait_async().take(),
+        writer.wait_async().put(42),
+    );
+    assert_eq!(len.unwrap(), 1);
+    assert_eq!(item.unwrap(), 42);
+}
+```
+
+同期呼出しでは委譲の返信までスレッドを休止することがあります。返信や条件待ちで初めて
+`Pending` になったとき、同期呼出し用の通知領域を確保します。非同期タスクからは上の例のように
+`wait_async()` を使います。条件を待たずに委譲の返信だけを非同期に待つには下記の `run_report_async` を使います。
+委譲後に Future を破棄しても取引が確定する場合があります。
+`client::ExecutionError::Delegation(AsyncError::Poisoned)` でも結果が不明なため、自動で再送しないでください。
+委譲中のストアの参照は `db.store()`、全ワーカーの終了後の回収には `db.into_store()` を使います。
+
 ## Tokio で優先度の異なるキューを扱う
 
 `effect-stm` の `std` と、アプリケーション側で Tokio 1 の `rt-multi-thread`、`macros` を

@@ -225,6 +225,21 @@ pub enum GrowthStatus<'a, O: PoolOwner, J = NoWait> {
     Publish(PublishFailure<'a, O, J>),
 }
 
+// The recovery rights have their own formatters. Neither the store nor
+// the notification port needs to implement Debug.
+impl<O: PoolOwner, J> core::fmt::Debug for GrowthStatus<'_, O, J> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Complete => f.write_str("Complete"),
+            Self::ResubmissionLimit => f.write_str("ResubmissionLimit"),
+            Self::AdditionLimit => f.write_str("AdditionLimit"),
+            Self::Reserve(error) => f.debug_tuple("Reserve").field(error).finish(),
+            Self::Prepare(report) => f.debug_tuple("Prepare").field(report).finish(),
+            Self::Publish(failure) => f.debug_tuple("Publish").field(failure).finish(),
+        }
+    }
+}
+
 /// The two management phases per resubmission can exceed u64::MAX attempts
 /// with maximum u32 limits. Use the same wider accounting for both domains.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

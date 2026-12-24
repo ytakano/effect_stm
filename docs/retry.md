@@ -7,6 +7,63 @@
 左の条件未成立で右へ進んでも、待機登録や再投入は発生しない。両方が空なら取引の先頭から
 両枝で読んだ共有セルに依存して待ち、通知後は左から選び直す。
 
+## ワーカーで待つ
+
+既定の SS-STM で `std` を有効にし、同時に待つ人数を `waiters(n)` で指定する。
+通常の `worker.take()` は条件が偽なら `WouldBlock` を返す。
+スレッドを休ませるときは `worker.wait().take()`、タスクを休ませるときは
+`worker.wait_async().take().await` を呼ぶ。
+
+```rust
+use effect_stm::prelude::*;
+
+stm_module! {
+    pub mod jobs {
+        pub shared { queue: Queue<u32, 8> }
+        pub transaction take() -> u32 {
+            check(queue.len() > 0);
+            queue.pop_front()
+        }
+        pub transaction put(value: u32) -> u32 {
+            queue.push_back(value);
+            queue.len()
+        }
+    }
+}
+
+fn main() {
+    let db = jobs::builder().waiters(1).build().unwrap();
+    let mut worker = db.worker();
+    worker.put(42).unwrap();
+    assert_eq!(worker.wait().take().unwrap(), 42);
+}
+```
+
+この例ではすでにキューに値があるので、待機枠を消費せずに取引が完了する。
+空の場合は、別のワーカーが値を入れるまで待つ。
+[非同期の例](async_delegation.md#ワーカーで拡張と待機と委譲を組み合わせる)では読取りと書込みを並行して実行する。
+
+### 取引が `retry()` を使わない場合
+
+`wait()` と `wait_async()` は、取引が条件未成立を報告したときだけ待機枠を使う。
+`retry()` を直接書かなくても、`check(...)` が偽なら同じように待つ。
+
+| 空のキューで実行する取引の本体 | `worker.take()` | `worker.wait().take()` と `worker.wait_async().take().await` |
+|---|---|---|
+| `queue.pop_front()` | `Empty` | `Empty`。枠が埋まっていても条件を待たない |
+| `check(queue.len() > 0); queue.pop_front()` | `WouldBlock` | 枠を取得して再確認し、まだ空なら通知を待つ |
+
+`Full` や算術エラーも条件待ちにはならない。委譲の返信待ちや区画追加後の再投入は別に発生し得る。
+`WouldBlock` は直接実行では `ExecutionError::Transaction(Failure::Stm(Fault::WouldBlock))`、
+委譲を有効にしたときは `ExecutionError::Dispatched(SharedError::Stm(Error::WouldBlock))` になる。
+
+条件の再確認を含めて再投入は1呼出しにつき最大64回で、
+時間制限はない。枠不足や再投入上限は `client::ExecutionError::Wait` で受け取る。
+取引自体を `wait` や `wait_async` と名付けた場合、待機対応ワーカーでは
+`worker.wait().wait()` のように呼ぶ。待たずに同名取引を実行するには `bind` と `run` を使う。
+この場合は自動拡張と委譲を経由しない。
+待機方法、上限、通知先を個別に制御したい場合は、以下の API を使う。
+
 ## 1枠のイベントループ
 
 [最小構成](shared.md#最小構成)の `effect-stm` に `features = ["std"]` を指定する。
@@ -331,7 +388,9 @@ panic、ブロック、失敗し得る確保を伴わないものを使う。
 ## 区画の追加と保守
 
 [区画の自動拡張](shared.md#ホストでの拡張と回復)と条件待ちは別々に選ぶ。
-待機 API は区画を追加しない。区画不足なら最終要求の不足情報に従って回復する。
+`#[growable]` のワーカーは `wait()` と `wait_async()` でも、登録を外してから区画を追加する。
+拡張前の条件の再確認も同じ64回の上限に含める。区画の追加後に再び条件を待つ場合は新しい登録になる。
+個別に `bind` した取引の `run_wait` と `run_async` は区画を追加しない。区画不足なら最終要求の不足情報に従って回復する。
 `run_with_growth` は通常の `run` を使うので条件未成立で待機しない。
 区画版の待機対応ストアでは、手動と自動のどちらでも更新を確定した利用者取引、区画の予約・公開・取消し、
 末尾の論理的な切離しが全員に通知する。予約不要の確認、確保だけの処理、物理的な回収だけでは通知しない。

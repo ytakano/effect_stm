@@ -33,6 +33,10 @@ stm_module! {
 #[cfg(any(feature = "alloc", feature = "delegation", feature = "std"))]
 fn grow() {
     use ledger::alloc::{GrowthPolicy, GrowthStatus, Host, Manager};
+    let db = journal::new().unwrap();
+    assert_eq!(db.worker().unwrap().append(7).unwrap(), 1);
+    assert!(db.into_values().unwrap().events().eq([7]));
+
     let builder = journal::Stm::<SsStm>::hosted(Host);
     let budget = builder.maximum_bytes().unwrap();
     let db = builder.budget(budget).new().unwrap();
@@ -72,7 +76,11 @@ fn grow() {
 fn main() {
     #[cfg(any(feature = "alloc", feature = "delegation", feature = "std"))]
     grow();
-    let db = jobs::Stm::<SsStm>::new().unwrap();
+    let db = jobs::new().unwrap();
+    let mut worker = db.worker();
+    assert_eq!(worker.take(), Err(Failure::Stm(Fault::WouldBlock)));
+    assert_eq!(worker.put(42), Ok(1));
+    assert_eq!(worker.take(), Ok(42));
     let mut cx = jobs::Context::<SsStm>::new();
     let policy = Policy::max_attempts(3).unwrap();
     let put = jobs::put::bind(&db, 41).unwrap();
@@ -116,6 +124,11 @@ fn main() {
     #[cfg(feature = "std")]
     {
         use ledger::{WaitPolicy, WaitPoll, host::HostWait};
+        let service = jobs::builder().waiters(1).delegation(2).build().unwrap();
+        let mut worker = service.worker().unwrap();
+        assert_eq!(worker.put(21).unwrap(), 1);
+        assert_eq!(worker.wait().take().unwrap(), 21);
+
         let db = jobs::Stm::<SsStm>::new()
             .unwrap()
             .with_waiters(HostWait::with_capacity(1).unwrap());

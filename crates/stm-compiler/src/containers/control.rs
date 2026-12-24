@@ -4,7 +4,7 @@ use super::*;
 use syn::bracketed;
 
 pub(super) struct Function {
-    params: Vec<(Ident, Ty)>,
+    pub(super) params: Vec<(Ident, Ty)>,
     result: Ty,
     body: TokenStream,
 }

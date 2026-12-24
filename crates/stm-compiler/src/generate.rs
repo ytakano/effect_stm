@@ -35,14 +35,36 @@ pub fn expand_for(
 }
 
 fn expand_sets(input: TokenStream, selected: Option<&[Selection]>) -> Result<TokenStream> {
+    use crate::containers::{Api, Facade};
     let mut tokens = input.into_iter();
     let runtime = match tokens.next() {
         Some(TokenTree::Ident(id)) if id == "$crate" => id,
         _ => return Err(Error::new(Span::call_site(), "use stm::stm_module!")),
     };
+    // Only the effect-stm facade supplies a marker before the DSL.
+    let mut tokens = tokens.peekable();
+    let api = match tokens.peek() {
+        Some(TokenTree::Ident(id)) if id == "__effect_worker" => {
+            tokens.next();
+            Api::Worker
+        }
+        Some(TokenTree::Ident(id)) if id == "__effect_default" => {
+            tokens.next();
+            let facade = match tokens.peek() {
+                Some(TokenTree::Ident(id)) if id == "__alloc" => Facade::Alloc,
+                Some(TokenTree::Ident(id)) if id == "__std" => Facade::Std,
+                _ => Facade::Fixed,
+            };
+            if facade != Facade::Fixed {
+                tokens.next();
+            }
+            Api::WorkerWithDefault(facade)
+        }
+        _ => Api::Core,
+    };
     let tokens: TokenStream = tokens.collect();
     if crate::containers::has_shared(&tokens) || crate::containers::has_store(&tokens) {
-        return crate::containers::expand(tokens, quote!(#runtime));
+        return crate::containers::expand(tokens, quote!(#runtime), api);
     }
     let (module, variants) = match selected {
         Some(policies) => compile_variants(tokens, policies)?,

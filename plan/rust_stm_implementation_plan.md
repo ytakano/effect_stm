@@ -59,8 +59,8 @@ SS-STM の直接実行と I20 系列 A に[時計検査と比較の CLI](../benc
 
 ## 2. 公開APIと差し替え方法
 
-標準 API は [共有状態 DSL](shared.md) を使う。各方式が同じ取引を実行し、共有状態は
-`bind` したインスタンスに属する。利用者は型と論理容量を決め、生成器が物理配置とログ上限を決める。
+標準 API は `effect-stm` の[共有状態 DSL](shared.md) を使う。各方式が同じ取引を実行し、共有状態は
+ストアのインスタンスに属する。利用者は型と論理容量を決め、生成器が物理配置とログ上限を決める。
 [利用ガイド](../docs/shared.md)に依存関係、固定容量とホスト構成の例を示す。
 
 ### 2.1 利用者が書くトランザクション
@@ -70,8 +70,7 @@ SS-STM の直接実行と I20 系列 A に[時計検査と比較の CLI](../benc
 配列を1,024語に拡げ、同じ順に操作する。
 
 ```rust
-use stm::{Policy, stm_module};
-use stm_backends::Tl2;
+use effect_stm::prelude::*;
 
 stm_module! {
     pub mod bank {
@@ -90,14 +89,12 @@ stm_module! {
     }
 }
 
-fn main() {
-    let db = bank::Stm::<Tl2>::new().unwrap();
-    let mut cx = bank::Context::<Tl2>::new();
-    let policy = Policy::max_attempts(4).unwrap();
-    let call = bank::transfer::bind(&db, 0, 1, 100).unwrap();
-    let report = call.run(&mut cx, policy);
-    assert_eq!(report.result, Ok(900));
+fn main() -> Result<(), Failure> {
+    let db = bank::new()?;
+    let mut worker = db.worker();
+    assert_eq!(worker.transfer(0, 1, 100)?, 900);
     assert_eq!(db.into_values().accounts, [900, 600]);
+    Ok(())
 }
 ```
 
@@ -105,8 +102,12 @@ fn main() {
   値と配列は整数、真偽値、参照を持たない構造体・列挙型を扱う。定数添字を生成時に、動的添字を実行時に検査する。
 - `new` は既定値がそろう場合に使える。`with_initial(Initial { ... })` は型付きの値を実行前に一度だけ受け取る。
   `into_values` はストアを消費し、宣言名で値を回収する。コンテナは空から始め、回収後は順に走査できる。
-- `Context<B>` は全取引の読取・書込上限を満たすワーカー別の作業領域である。同じ入力で競合時だけ再試行する。
-  `stm::containers::Report` には結果、初回を含む試行回数、競合回数と理由、不足情報を記録する。
+- 固定容量で待機・委譲を使わない `worker()` は全取引に必要な `Context<B>` を一つ持つ。各メソッドは入力を一度だけ束縛し、
+  取引の命令上限 `K` と初回を含む試行上限3で `run` を呼ぶ。同じ入力で競合時だけ再試行する。
+  `worker_with(policy)` は両上限を指定どおり適用する。
+- 既定の SS-STM では `alloc` と `#[growable]` で自動拡張し、`std` で `builder()` に
+  `waiters(n)` と `delegation(n)` を指定できる。[追加機能の上限とエラー](shared.md#初期化と回収)に従う。
+- `bind` と `run` を直接使うと、`stm::containers::Report` から結果、初回を含む試行回数、競合回数と理由、不足情報を取得できる。
   成功時だけ `Ok` になる。通知や I/O は取引外で行う。
 - `#[growable]` のあるコンテナにはホストの所有者とバイト予算を使う。通常の `run` は区画を増やさない。
   [run_with_growth](../docs/shared.md#ホストでの拡張と回復) は取引外で空きを再確認し、追加・再投入の上限を守る。

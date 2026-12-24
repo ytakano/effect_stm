@@ -69,6 +69,46 @@ fn selected_backends_reuse_the_same_context_after_failure() {
     rollback::<effect_stm::backends::SsStmWide>();
 }
 
+fn worker<B: Backend>() {
+    let db = counter::Stm::<B>::new().unwrap();
+    let mut worker = db.worker();
+    assert_eq!(worker.add(1, true), Err(Failure::Stm(Fault::Aborted(7))));
+    assert_eq!(
+        worker.add(u32::MAX, false),
+        Err(Failure::Stm(Fault::Arithmetic))
+    );
+    assert_eq!(worker.add(41, false), Ok(42));
+    let policy = Policy::max_attempts(1).unwrap().with_instruction_budget(0);
+    assert_eq!(
+        db.worker_with(policy).add(0, false),
+        Err(Failure::Stm(Fault::Budget))
+    );
+    assert_eq!(worker.add(0, false), Ok(43));
+    assert_eq!(db.into_values().count, 43);
+}
+
+#[test]
+fn selected_backends_support_direct_worker_calls() {
+    #[cfg(feature = "ss-stm")]
+    worker::<SsStm>();
+    #[cfg(feature = "global")]
+    worker::<GlobalLock>();
+    #[cfg(feature = "tl2")]
+    worker::<Tl2>();
+    #[cfg(feature = "norec")]
+    worker::<Norec>();
+    #[cfg(feature = "dctl")]
+    worker::<Dctl>();
+    #[cfg(feature = "dcotl")]
+    worker::<Dcotl>();
+    #[cfg(feature = "2plsf")]
+    worker::<TwoPlsf>();
+    #[cfg(feature = "multiverse")]
+    worker::<Multiverse>();
+    #[cfg(all(feature = "ss-stm", feature = "version64"))]
+    worker::<effect_stm::backends::SsStmWide>();
+}
+
 #[cfg(feature = "alloc")]
 #[test]
 fn grow_with_selected_backends() {

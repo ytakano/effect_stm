@@ -82,6 +82,9 @@ pub fn compile(tokens: TokenStream) -> Result<Module> {
 struct CheckedModule {
     module: Module,
     arithmetic: Vec<Vec<Ty>>,
+    // Shared DSL names are for the worker signatures only. The verified
+    // transaction and its program hash keep positional arguments.
+    parameter_names: Vec<Vec<Ident>>,
 }
 
 impl CheckedModule {
@@ -94,6 +97,7 @@ impl CheckedModule {
                 transactions: Vec::new(),
             },
             arithmetic: Vec::new(),
+            parameter_names: Vec::new(),
         }
     }
 
@@ -112,11 +116,25 @@ fn compile_checked(tokens: TokenStream) -> Result<CheckedModule> {
 /// As in the macro, only tokens can enter the generator. A caller modifying
 /// the host diagnostic representation cannot bypass verification.
 pub fn generated_source(tokens: TokenStream) -> Result<TokenStream> {
-    expand(tokens, quote::quote!(::stm))
+    expand(tokens, quote::quote!(::stm), Api::Core)
 }
 
-pub(super) fn expand(tokens: TokenStream, runtime: TokenStream) -> Result<TokenStream> {
-    Ok(emit::module(compile_checked(tokens)?, runtime))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Api {
+    Core,
+    Worker,
+    WorkerWithDefault(Facade),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Facade {
+    Fixed,
+    Alloc,
+    Std,
+}
+
+pub(super) fn expand(tokens: TokenStream, runtime: TokenStream, api: Api) -> Result<TokenStream> {
+    Ok(emit::module(compile_checked(tokens)?, runtime, api))
 }
 
 fn number(input: ParseStream) -> Result<u32> {
@@ -1001,4 +1019,30 @@ impl Transaction {
     pub fn program_hash(&self, store: &Store) -> u64 {
         stm_ir::containers::program_hash(store, &self.args, self.output, &self.code)
     }
+}
+
+#[test]
+fn worker_signatures_preserve_the_dsl_parameter_names() {
+    use quote::quote;
+
+    let input = quote! {
+        pub mod bank {
+            pub shared { accounts: [u32; 2] }
+            pub transaction transfer(from: u32, to: u32, amount: u32) -> u32 {
+                write(accounts[from], read(accounts[from]) - amount);
+                write(accounts[to], read(accounts[to]) + amount);
+                read(accounts[from])
+            }
+        }
+    };
+    let source = expand(
+        input,
+        quote!(::effect_stm),
+        Api::WorkerWithDefault(Facade::Fixed),
+    )
+    .unwrap()
+    .to_string()
+    .replace(' ', "");
+    assert!(source.contains("fntransfer(&mutself,from:__p::u32,to:__p::u32,amount:__p::u32)"));
+    assert!(!source.contains("pubfnnew("));
 }

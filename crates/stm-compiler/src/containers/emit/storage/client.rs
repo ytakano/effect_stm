@@ -1,0 +1,393 @@
+//! The facade selects the available constructors at macro expansion time.
+//! Each build method names a concrete store, so unused services have no
+//! representation in the store or its workers.
+use super::*;
+
+#[derive(Clone, Copy)]
+struct Variant {
+    grow: bool,
+    wait: bool,
+    delegate: bool,
+}
+
+impl Variant {
+    fn database(self) -> TokenStream {
+        if self.wait {
+            quote!(__Database<__Waiting<__Storage, __HostWait, 0>>)
+        } else {
+            quote!(__Db<__Storage>)
+        }
+    }
+
+    fn owner(self) -> Ident {
+        if self.wait {
+            format_ident!("__WaitingRuntime")
+        } else {
+            format_ident!("__Runtime")
+        }
+    }
+}
+
+pub(super) fn emit(
+    m: &Module,
+    rt: &TokenStream,
+    facade: Facade,
+    parameters: &[Vec<Ident>],
+    symbols: bool,
+    complete: bool,
+) -> TokenStream {
+    let dynamic = m.store.shared_layout().unwrap().growable;
+    let std = facade == Facade::Std;
+    let grow = dynamic.is_some();
+    let generic = symbols.then(|| quote!(<const __N: __p::usize>));
+    let table = symbols.then(|| quote!(__table: &__c::Symbols<'_, __N>));
+    let pass = symbols.then(|| quote!(__table));
+    let shortcuts = dynamic.map(|(_, _, width)| {
+        let width = width as usize;
+        let new = complete.then(|| {
+            quote! {
+                /// Use the declared initial values and allow growth up to the layout limit.
+                pub fn new #generic (#table) -> __r<__Db<__Storage>, __client::SetupError> {
+                    builder().build(#pass)
+                }
+            }
+        });
+        quote! {
+            type __Storage = <#rt::alloc::Host as __c::Factory<
+                #rt::__DefaultBackend, FIXED_CELLS, SEGMENTS, PER_SEGMENT, #width
+            >>::Store;
+            #new
+            /// Use explicit initial values and allow growth up to the layout limit.
+            pub fn with_initial #generic (initial: Initial, #table)
+                -> __r<__Db<__Storage>, __client::SetupError>
+            {
+                builder().with_initial(initial, #pass)
+            }
+        }
+    });
+    let budget = grow.then(|| quote!(budget: #rt::__core::option::Option<__p::u64>,));
+    let unset_budget = grow.then(|| quote!(budget: #rt::__core::option::Option::None,));
+    let copy_budget = grow.then(|| quote!(budget: self.budget,));
+    let memory_budget = grow.then(|| {
+        quote! {
+            /// Limit the bytes reserved for segmented storage.
+            pub fn memory_budget(mut self, bytes: __p::u64) -> Self {
+                self.budget = #rt::__core::option::Option::Some(bytes);
+                self
+            }
+        }
+    });
+    let capacities = std.then(|| quote!(waiters: __p::usize, delegates: __p::usize,));
+    let unset_capacities = std.then(|| quote!(waiters: 0, delegates: 0,));
+    let ports = std.then(|| quote!(use #rt::host::HostWait as __HostWait;));
+    let services = std.then(|| {
+        quote! {
+            /// Reserve capacity for concurrent condition waits.
+            pub fn waiters(self, waiters: __p::usize) -> __Options<true, __D> {
+                __Options { #copy_budget waiters, delegates: self.delegates }
+            }
+            /// Reserve worker slots for contention-driven request delegation.
+            pub fn delegation(self, delegates: __p::usize) -> __Options<__W, true> {
+                __Options { #copy_budget waiters: self.waiters, delegates }
+            }
+        }
+    });
+    let create = if grow {
+        quote! {
+            let base = Stm::<#rt::__DefaultBackend>::hosted(#rt::alloc::Host);
+            let bytes = self.budget.or_else(|| base.maximum_bytes())
+                .ok_or(__client::SetupError::BudgetOverflow)?;
+            base.budget(bytes).with_initial(initial, #pass).map_err(__client::SetupError::Init)
+        }
+    } else {
+        quote!(Stm::<#rt::__DefaultBackend>::with_initial(initial, #pass).map_err(__client::SetupError::Initial))
+    };
+    let mut variants = TokenStream::new();
+    for (wait, delegate) in [(false, false), (true, false), (false, true), (true, true)] {
+        if !std && (wait || delegate) {
+            continue;
+        }
+        let variant = Variant {
+            grow,
+            wait,
+            delegate,
+        };
+        let db = variant.database();
+        let attach = wait.then(|| {
+            // Match WaitRegistry::try_with_cells. Segmented stores broadcast.
+            let buckets = if grow {
+                quote!(0)
+            } else {
+                quote!(#rt::__core::cmp::min(FIXED_CELLS, #rt::retry::MAX_BUCKETS).next_power_of_two())
+            };
+            quote! {
+                let db = db.try_with_waiters(__HostWait::with_reader_budget(self.waiters, #buckets)?)?;
+            }
+        });
+        let (output, finish) = if delegate {
+            let owner = variant.owner();
+            let max_k = m
+                .transactions
+                .iter()
+                .map(|tx| tx.bounds.ticks)
+                .max()
+                .unwrap_or(0);
+            (
+                quote!(#owner),
+                quote!(#owner(__client::delegate::runtime(db, self.delegates, #max_k)?)),
+            )
+        } else {
+            (db, quote!(db))
+        };
+        let (required, initial) = if complete {
+            (
+                None,
+                quote!(<Initial as #rt::__core::default::Default>::default()),
+            )
+        } else {
+            (Some(quote!(initial: Initial,)), quote!(initial))
+        };
+        variants.extend(quote! {
+            impl __Options<#wait, #delegate> {
+                pub fn build #generic (self, #required #table)
+                    -> __r<#output, __client::SetupError>
+                {
+                    self.with_initial(#initial, #pass)
+                }
+                pub fn with_initial #generic (self, initial: Initial, #table)
+                    -> __r<#output, __client::SetupError>
+                {
+                    let db = self.__create(initial, #pass)?;
+                    #attach
+                    __r::Ok(#finish)
+                }
+            }
+        });
+        if grow || wait || delegate {
+            variants.extend(variant.worker(m, rt, parameters));
+        }
+    }
+    quote! {
+        use #rt::client as __client;
+        #ports
+        #shortcuts
+        /// Select optional services before constructing the store.
+        pub fn builder() -> __Options<false, false> {
+            __Options { #unset_budget #unset_capacities }
+        }
+        #[must_use]
+        pub struct __Options<const __W: __p::bool, const __D: __p::bool> {
+            #budget
+            #capacities
+        }
+        impl<const __W: __p::bool, const __D: __p::bool> __Options<__W, __D> {
+            #memory_budget
+            #services
+            fn __create #generic (&self, initial: Initial, #table)
+                -> __r<__Db<__Storage>, __client::SetupError>
+            {
+                #create
+            }
+        }
+        #variants
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Immediate,
+    Wait,
+    Async,
+}
+
+impl Variant {
+    fn worker(self, m: &Module, rt: &TokenStream, parameters: &[Vec<Ident>]) -> TokenStream {
+        let db = self.database();
+        let owner = self.owner();
+        let worker = match (self.delegate, self.wait) {
+            (false, false) => format_ident!("__GrowingWorker"),
+            (false, true) => format_ident!("__WaitingWorker"),
+            (true, false) => format_ident!("__DelegatingWorker"),
+            (true, true) => format_ident!("__WaitingDelegatingWorker"),
+        };
+        let (runtime, target, field, init) = if self.delegate {
+            (
+                quote! {
+                    /// Owns this store and the workers' delegation slots.
+                    pub struct #owner(__client::delegate::Runtime<#db>);
+                    impl #owner {
+                        pub fn store(&self) -> &#db { self.0.store() }
+                        pub fn into_store(self) -> #db { self.0.into_store() }
+                    }
+                },
+                quote!(#owner),
+                quote!(issuer: __client::delegate::Issuer<'a, #db>),
+                quote!(db: self.store(), issuer: self.0.worker()?),
+            )
+        } else {
+            (
+                TokenStream::new(),
+                db.clone(),
+                quote!(cx: Context<#rt::__DefaultBackend>),
+                quote!(db: self, cx: Context::new()),
+            )
+        };
+        let manager = self
+            .grow
+            .then(|| quote!(manager: #rt::alloc::Manager<#rt::__DefaultBackend>,));
+        let manager_init = self.grow.then(|| quote!(manager: __client::manager()?,));
+        let construct = quote!(#worker { #manager_init #init });
+        let factory = if self.grow || self.delegate {
+            quote! {
+                pub fn worker(&self) -> __r<#worker<'_>, __client::SetupError> {
+                    __r::Ok(#construct)
+                }
+            }
+        } else {
+            quote!(pub fn worker(&self) -> #worker<'_> { #construct })
+        };
+        let methods = |mode| {
+            m.transactions
+                .iter()
+                .zip(parameters)
+                .filter(|(tx, _)| {
+                    // A same-named transaction remains accessible via bind or either wait view.
+                    !(self.wait
+                        && mode == Mode::Immediate
+                        && (tx.name == "wait" || tx.name == "wait_async"))
+                })
+                .map(|(tx, names)| self.method(rt, m.store.definitions(), tx, names, mode))
+                .collect::<TokenStream>()
+        };
+        let direct = methods(Mode::Immediate);
+        let selectors = self.wait.then(|| {
+            let view = format_ident!("{worker}View");
+            let sync = methods(Mode::Wait);
+            let asynchronous = methods(Mode::Async);
+            quote! {
+                pub struct #view<'w, 'a, const __ASYNC: __p::bool>(&'w mut #worker<'a>);
+                impl<'a> #worker<'a> {
+                    /// Allow the calling thread to park when the transaction requests a retry.
+                    pub fn wait(&mut self) -> #view<'_, 'a, false> { #view(self) }
+                    /// Suspend the task when the transaction requests a retry.
+                    pub fn wait_async(&mut self) -> #view<'_, 'a, true> { #view(self) }
+                }
+                impl<'a> #view<'_, 'a, false> { #sync }
+                impl<'a> #view<'_, 'a, true> { #asynchronous }
+            }
+        });
+        quote! {
+            #runtime
+            pub struct #worker<'a> {
+                db: &'a #db,
+                #manager
+                #field
+            }
+            impl #target { #factory }
+            impl<'a> #worker<'a> { #direct }
+            #selectors
+        }
+    }
+
+    fn method(
+        self,
+        rt: &TokenStream,
+        defs: &Definitions,
+        tx: &Transaction,
+        names: &[Ident],
+        mode: Mode,
+    ) -> TokenStream {
+        let name = &tx.name;
+        let args = arguments(names);
+        let inputs = tx.args.iter().map(|&t| local_ty(t, defs));
+        let output = local_ty(tx.output, defs);
+        let error = if self.grow {
+            let hook = if self.wait {
+                quote!(#rt::WaitRegistry<__HostWait, 0>)
+            } else {
+                quote!(#rt::NoWait)
+            };
+            quote!(__client::ExecutionError<<__Storage as #rt::segmented::WaitGrowStep<#hook>>::Failure<'a>>)
+        } else {
+            quote!(__client::ExecutionError)
+        };
+        let (receiver, worker) = match mode {
+            Mode::Immediate => (quote!(&mut self), quote!(self)),
+            Mode::Wait | Mode::Async => (quote!(self), quote!(self.0)),
+        };
+        let asynchronous = (mode == Mode::Async).then(|| quote!(async));
+        let bind = quote!(self::#name::bind(__db, #(#args),*));
+        let body = if self.delegate {
+            self.delegated(bind, mode)
+        } else {
+            let run = self.direct(mode);
+            quote! {
+                let __call = #bind?;
+                let __policy = #rt::__WORKER_POLICY.with_instruction_budget(self::#name::K);
+                #run
+            }
+        };
+        quote! {
+            #[allow(clippy::too_many_arguments,non_snake_case,bindings_with_variant_name,
+                reason="preserve the DSL signature")]
+            pub #asynchronous fn #name(#receiver, #(#args: #inputs),*) -> __r<#output, #error> {
+                let __worker = #worker;
+                let __db = __worker.db;
+                #body
+            }
+        }
+    }
+
+    fn direct(self, mode: Mode) -> TokenStream {
+        let cx = quote!(&mut __worker.cx, __policy);
+        let awaited = (mode == Mode::Async).then(|| quote!(.await));
+        if self.grow {
+            let grow = quote!(
+                &__db.0,
+                &__db.1,
+                &mut __worker.manager,
+                __client::growth_policy(SEGMENTS)
+            );
+            if mode == Mode::Immediate {
+                return quote!(__client::grow(#grow, || __call.run(#cx)));
+            }
+            let method = if mode == Mode::Async {
+                quote!(wait_grow_async)
+            } else {
+                quote!(wait_grow)
+            };
+            return quote!(__client::#method(#grow, __client::WAIT, || __call.request(#cx)) #awaited);
+        }
+        let report = if mode == Mode::Immediate {
+            quote!(__call.run(#cx))
+        } else {
+            let method = if mode == Mode::Async {
+                quote!(run_async)
+            } else {
+                quote!(run_wait)
+            };
+            quote!(__client::wait_result(__call.#method(#cx, __client::WAIT) #awaited)?)
+        };
+        quote!(#report.result.map_err(__client::ExecutionError::Transaction))
+    }
+
+    fn delegated(self, bind: TokenStream, mode: Mode) -> TokenStream {
+        let issuer = quote!(&mut __worker.issuer);
+        let growth = quote!(&mut __worker.manager, __client::growth_policy(SEGMENTS));
+        let future = match (mode, self.grow) {
+            (Mode::Immediate, false) => return quote!(__client::delegate::run(#issuer, #bind?)),
+            (Mode::Immediate, true) => {
+                return quote!(__client::delegate::grow(#issuer, __db, || #bind, #growth));
+            }
+            (_, false) => quote!(__client::delegate::wait(#issuer, #bind?, __client::WAIT)),
+            (_, true) => {
+                quote!(__client::delegate::wait_grow(#issuer, #bind?, #growth, __client::WAIT))
+            }
+        };
+        if mode == Mode::Async {
+            quote!(#future.await)
+        } else {
+            quote!(__client::delegate::block_on(#future))
+        }
+    }
+}

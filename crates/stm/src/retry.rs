@@ -333,6 +333,18 @@ impl<'a, P: WaitPort<Q>, const Q: usize, F: FnMut() -> Request<T>, T: UserReport
     fn recheck(mut self, defer: Option<&Waker>) -> WaitPoll<'a, P, Q, F, T> {
         loop {
             let Some(reads) = self.report.record((self.request)(), self.wait) else {
+                // A verified shortage can lead to growth and another request.
+                // Check for interruption before dropping its registration.
+                if self.report.error.is_none()
+                    && self
+                        .report
+                        .last
+                        .as_ref()
+                        .and_then(UserReport::shortage)
+                        .is_some()
+                {
+                    self.report.error = self.registration.is_armed().err();
+                }
                 return WaitPoll::Ready(self.report);
             };
             self.registration.publish(reads);

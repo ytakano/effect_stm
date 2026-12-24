@@ -5,8 +5,8 @@ EffectSTM: Software transactional memory for Rust with restricted transaction ef
 
 ## Quick Start
 
-[`effect-stm`](crates/effect-stm/README.md) だけを依存に追加します。既定の SS-STM は固定容量ならアロケータ不要です。
-
+まずは [`effect-stm`](crates/effect-stm/README.md) の既定設定で始めてください。
+固定容量のストアは `no_std` でも使え、アロケータは不要です。
 
 リポジトリ直下に独立した利用クレートを置く場合の `Cargo.toml` の設定です。
 
@@ -32,25 +32,52 @@ stm_module! {
 }
 
 fn main() -> Result<(), Failure> {
-    let db = counter::Stm::<SsStm>::new()?;
-    let mut cx = counter::Context::<SsStm>::new();
-    let policy = Policy::max_attempts(3).unwrap();
-    let report = counter::increment::bind(&db)?.run(&mut cx, policy);
-    assert_eq!(report.result?, 1);
+    let db = counter::new()?;
+    let mut worker = db.worker();
+    assert_eq!(worker.increment()?, 1);
     Ok(())
 }
 ```
 
-| 用途 | 追加の feature |
-|---|---|
-| 固定容量の `no_std` | なし |
-| 区画を追加する SS-STM | `alloc` |
-| 区画を追加する TL2 | `alloc`, `tl2` |
-| `no_std` での同期・非同期の要求委譲 | `delegation`（`alloc` を含む） |
-| 標準の待機と要求委譲 | `std`（`alloc` と `delegation` を含む） |
+`db` を共有し、各スレッドで `worker` を一つ作って使い回します。
+取引名がそのままメソッド名になります。競合時だけ初回を含めて最大3回試行します。
+[送金の例](docs/shared.md#送金と実行時初期化)では、失敗した後も同じワーカーで次の取引を実行します。
 
-`alloc` にはアロケータと64ビット atomic が必要です。[動的拡張の使い方](docs/shared.md#ホストでの拡張と回復)を参照してください。
-TL2 だけを組み込む場合は `default-features = false` と `features = ["tl2"]` を指定します。
+| 追加したい機能 | feature | 既定の SS-STM での使い方 |
+|---|---|---|
+| [コンテナの動的拡張](docs/shared.md#ホストでの拡張と回復) | `alloc` | 宣言に `#[growable]` を付けて `new()` |
+| [条件待ち](docs/retry.md) | `std` | `builder().waiters(16).build()` で `worker.wait()` と `worker.wait_async()` を有効にする |
+| [競合時の要求委譲](docs/async_delegation.md) | `std` | `builder().delegation(16).build()` で有効にし、同じ取引メソッドを呼ぶ |
+| [`no_std` での要求委譲](crates/stm-delegation/README.md#no_std-での利用) | `delegation` | 実行環境に合わせて待機関数または返信ポートを指定する |
+
+`std` は `alloc` と `delegation` を含みます。[3機能を組み合わせる例](docs/async_delegation.md#ワーカーで拡張と待機と委譲を組み合わせる)もあります。
+動的拡張または委譲を使うときは `let mut worker = db.worker()?;` で初期化エラーを受け取ります。
+
+`alloc` にはアロケータと64ビット atomic が必要です。
+既定の SS-STM から方式を変更する場合は [バックエンドの設定](crates/effect-stm/README.md#バックエンドを選ぶ)を参照してください。
+
+## 共有状態を使う
+
+`pub shared` で宣言した値や配列を取引から直接読み書きします。
+`new()` は宣言した初期値を使い、`with_initial` は実行時の値を受け取ります。
+[試行上限の変更と実行結果の確認](docs/shared.md#試行上限の変更と実行結果の確認)では
+`worker_with` と、試行回数や競合理由を取得する `bind`・`run` の使い方を紹介します。
+
+- [送金と失敗時のロールバック](docs/shared.md#送金と実行時初期化)では、入金先の加算に失敗した後も同じ作業領域を使います。
+- [`or_else` で複数のキューから選ぶ](docs/or_else.md)例では、緊急用が空なら同じ試行で通常用から取り出します。
+  [検証記録](docs/or_else_validation.md)では、取り消した枝の読取や、両方が空のときの待機を検査しています。
+- [条件待ちと非同期実行](docs/retry.md)では、空のキューに仕事が届くまで `retry()` で待ちます。
+  イベントループ、同期の `run_wait`、非同期の `run_async` で同じ取引を使えます。
+  待機枠数はポートが決め、固定長ストアは読取先に応じて起床するタスクを絞ります。
+  [検証と計測結果](docs/selective_wakeup_validation.md)には全員通知との比較と待機に必要な資源をまとめています。
+- [コンテナの合成](docs/shared.md#コンテナを組み合わせる)では、Queue・Deque・List・Map・Set と値を同時に更新します。
+  [仕事の登録と辞書の例](crates/stm-conformance/examples/dispatch.rs)を
+  `cargo +stable run --locked -p stm-conformance --example dispatch` で実行できます。
+- [ホストでの拡張と回復](docs/shared.md#ホストでの拡張と回復)では、`#[growable]` を付けたコンテナを必要に応じて拡げます。
+  ワーカーが取引外で区画を追加します。追加回数や試行の内訳は `run_with_growth` で調べられます。
+- [明示レイアウト](docs/typed_layout.md)は `explicit-layout` を追加した場合に使えます。
+  Arena、世代付き Pool、[区画版の空き管理方式](crates/stm-host/README.md#区画の配置と管理領域の決め方)を選ぶ実験や互換試験に使います。
+  [ベアメタル向け](ports/baremetal/README.md)と [Awkernel 向け](ports/awkernel/README.md)の例は固定容量で別々にビルドします。
 
 ## バックエンド
 
@@ -74,29 +101,6 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
 [非同期の要求委譲](docs/async_delegation.md)では、Tokio のタスクから
 `retry`、`or_else`、区画の自動拡張を組み合わせて実行できます。
 [比較結果と再現手順](bench/ss-stm/README.md)では直接実行、単一キー、複数キーを比べています。
-
-## 共有状態を使う
-
-[利用ガイド](docs/shared.md)の最小構成では `effect-stm` の既定構成を使います。
-`pub shared` で宣言した値や配列を取引から直接読み書きし、`bind` でストアと要求の入力を指定します。
-`Stm::<B>::new()` は宣言した初期値を使い、`with_initial` は実行時の値を受け取ります。
-ワーカー別の `Context::<B>::new()` はモジュール内の取引に必要なログ容量を自動で選びます。
-
-- [送金と失敗時のロールバック](docs/shared.md#送金と実行時初期化)では、入金先の加算に失敗した後も同じ作業領域を使います。
-- [`or_else` で複数のキューから選ぶ](docs/or_else.md)例では、緊急用が空なら同じ試行で通常用から取り出します。
-  [検証記録](docs/or_else_validation.md)では、取り消した枝の読取や、両方が空のときの待機を検査しています。
-- [条件待ちと非同期実行](docs/retry.md)では、空のキューに仕事が届くまで `retry()` で待ちます。
-  イベントループ、同期の `run_wait`、非同期の `run_async` で同じ取引を使えます。
-  待機枠数はポートが決め、固定長ストアは読取先に応じて起床するタスクを絞ります。
-  [検証と計測結果](docs/selective_wakeup_validation.md)には全員通知との比較と待機に必要な資源をまとめています。
-- [コンテナの合成](docs/shared.md#コンテナを組み合わせる)では、Queue・Deque・List・Map・Set と値を同時に更新します。
-  [仕事の登録と辞書の例](crates/stm-conformance/examples/dispatch.rs)を
-  `cargo +stable run --locked -p stm-conformance --example dispatch` で実行できます。
-- [ホストでの拡張と回復](docs/shared.md#ホストでの拡張と回復)では、`#[growable]` を付けたコンテナを必要に応じて拡げます。
-  通常の試行では確保せず、`run_with_growth` が取引外で区画を追加します。
-- [明示レイアウト](docs/typed_layout.md)は `explicit-layout` を追加した場合に使えます。
-  Arena、世代付き Pool、[区画版の空き管理方式](crates/stm-host/README.md#区画の配置と管理領域の決め方)を選ぶ実験や互換試験に使います。
-  [ベアメタル向け](ports/baremetal/README.md)と [Awkernel 向け](ports/awkernel/README.md)の例は固定容量で別々にビルドします。
 
 ## 検査と計測
 
