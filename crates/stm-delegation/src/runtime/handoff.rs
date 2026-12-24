@@ -1,21 +1,30 @@
 //! Force a handoff between different generated calls. Hold the elected
 //! leader before its first poll so the test does not depend on scheduling.
 use super::Runtime;
-use crate::{AtomicU64, BatchLayout, Error, Role, SeqCst, thread};
+use crate::{AtomicBool, AtomicU64, BatchLayout, Error, Role, SeqCst};
 use std::{
     cell::Cell,
+    thread, thread_local,
     time::{Duration, Instant},
 };
 use stm::{Backend, ConflictReason, Fault, dispatch::SharedError};
 use stm_backends::GlobalLock;
 
-thread_local! {
-    static HOLD: Cell<bool> = const { Cell::new(false) };
+enum Hold {
+    Member,
+    Yield,
 }
 
-fn wait_for(lane: &AtomicU64, expected: usize) {
+thread_local! {
+    static HOLD: Cell<Option<Hold>> = const { Cell::new(None) };
+}
+
+// Only the generated typed-reply test installs this hook.
+static YIELDED: AtomicBool = AtomicBool::new(false);
+
+fn wait_until(ready: impl Fn() -> bool) {
     let start = Instant::now();
-    while BatchLayout::Bits8.batch(lane.load(SeqCst)).count() < expected {
+    while !ready() {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "missing participant"
@@ -24,9 +33,15 @@ fn wait_for(lane: &AtomicU64, expected: usize) {
     }
 }
 
+fn wait_for(lane: &AtomicU64, expected: usize) {
+    wait_until(|| BatchLayout::Bits8.batch(lane.load(SeqCst)).count() >= expected);
+}
+
 pub(crate) fn after_election(lane: &AtomicU64) {
-    if HOLD.replace(false) {
-        wait_for(lane, 2);
+    match HOLD.take() {
+        Some(Hold::Member) => wait_for(lane, 2),
+        Some(Hold::Yield) => wait_until(|| YIELDED.load(SeqCst)),
+        None => {}
     }
 }
 
@@ -107,6 +122,11 @@ fn handoff(old: u32, budget: u32, expected: Result<bool, SharedError>, balance: 
     let other = Stm::<Script>::new().unwrap();
     {
         let rt = Runtime::builder(&db)
+            .yield_hook(|| {
+                YIELDED.store(true, SeqCst);
+                thread::yield_now();
+            })
+            .delegation(crate::MultiKeyDelegation)
             .max_attempts(8)
             .instruction_budget(budget)
             .build()
@@ -129,9 +149,10 @@ fn handoff(old: u32, budget: u32, expected: Result<bool, SharedError>, balance: 
             }
             assert!(issuer.delegation_enabled());
         }
+        assert!(!YIELDED.load(SeqCst));
         thread::scope(|scope| {
             let job = scope.spawn(|| {
-                HOLD.set(true);
+                HOLD.set(Some(Hold::Yield));
                 leader.run_report(add::bind(&db, 12).unwrap()).unwrap()
             });
             wait_for(&rt.group.lanes[0].0, 1);
@@ -153,6 +174,7 @@ fn handoff(old: u32, budget: u32, expected: Result<bool, SharedError>, balance: 
             assert!(turns.batches().eq([prefix]));
             assert_eq!((own.result, own.attempts, own.conflicts), (Ok(12), 2, 1));
         });
+        assert!(YIELDED.swap(false, SeqCst));
         #[cfg(feature = "wait-timing")]
         {
             assert!(member.last_reply_wait().is_some());
@@ -262,7 +284,11 @@ fn member_grows_after_shortage_reply_and_resubmits_with_a_fresh_budget() {
         let budget = builder.maximum_bytes().unwrap();
         let db = builder.budget(budget).new().unwrap();
         {
-            let rt = Runtime::builder(&db).max_attempts(2).build().unwrap();
+            let rt = Runtime::builder(&db)
+                .max_attempts(2)
+                .yield_hook(thread::yield_now)
+                .build()
+                .unwrap();
             let mut leader = rt.worker().unwrap();
             let mut member = rt.worker().unwrap();
             let mut manager = Manager::<Script>::new(Policy::max_attempts(2).unwrap()).unwrap();
@@ -284,7 +310,7 @@ fn member_grows_after_shortage_reply_and_resubmits_with_a_fresh_budget() {
             let key = add::bind(&db).unwrap().prepare(&&db).unwrap().keys[0];
             thread::scope(|scope| {
                 let join = scope.spawn(|| {
-                    HOLD.set(true);
+                    HOLD.set(Some(Hold::Member));
                     FAIL_START.set(true);
                     leader.run_report(add::bind(&db).unwrap()).unwrap()
                 });

@@ -31,8 +31,10 @@
 //! ```
 //!
 //! Enable `alloc` with the default SS-STM backend for dynamic
-//! capacity. The `std` feature includes allocation, host waiting and
-//! delegation. Direct calls never construct a delegation runtime.
+//! capacity. The `delegation` feature includes `alloc` and supports
+//! synchronous delegation without `std`. Set `yield_hook` explicitly when
+//! delegation is enabled without `std`. The `std` feature includes
+//! delegation and host waiting. Direct calls never construct a runtime.
 
 #![no_std]
 #![forbid(unsafe_code)]

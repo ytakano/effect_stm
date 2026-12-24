@@ -78,7 +78,11 @@ where
     &'a T: Store<Backend = B, Failure = SharedError>,
     C: BoundCall<&'a T, Output = u32>,
 {
-    let runtime = Runtime::builder(db).max_attempts(16).build().unwrap();
+    let runtime = Runtime::builder(db)
+        .max_attempts(16)
+        .yield_hook(std::thread::yield_now)
+        .build()
+        .unwrap();
     let initial = runtime.allocated_bytes();
 
     marker();

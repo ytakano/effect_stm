@@ -72,7 +72,7 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 |---|---|
 | `alloc` | `effect_stm::alloc` で区画の追加、回収、動的コンテナを管理 |
 | `std` | `alloc` と `delegation`、[待機ポート](../../docs/retry.md) `effect_stm::host::HostWait` |
-| `delegation` | [要求委譲](../stm-delegation/README.md) `effect_stm::delegation::Runtime` をホストで単独利用 |
+| `delegation` | `alloc` と同期的な[要求委譲](../stm-delegation/README.md)。`no_std` でも `effect_stm::delegation::Runtime` を利用可能 |
 | `version64` | [64ビット版管理](../../docs/version_width.md)に対応する型を追加 |
 | `explicit-layout` | [明示レイアウト](../../docs/typed_layout.md) と領域ハンドル |
 | `free-list`、`indexed`、`bitmap`、`hierarchical-bitmap`、`worker-free-list` | 明示レイアウトの Pool の空き管理方式 |
@@ -83,6 +83,16 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 
 ```toml
 effect-stm = { path = "../crates/effect-stm", features = ["alloc"] }
+```
+
+`no_std` で要求を委譲するには次のように指定します。`Runtime` の構築時に
+`max_delegates` 枠分を確保します。`max_attempts` と `max_delegates` がともに2以上なら、
+`.yield_hook(platform_yield)` で返信待ちの関数を指定してください。省略すると
+`build()` が `ConfigError::MissingYieldHook` を返します。
+[容量と待機方法の選択](../stm-delegation/README.md#no_std-での利用)を参照してください。
+
+```toml
+effect-stm = { path = "../crates/effect-stm", features = ["delegation"] }
 ```
 
 ホストで SS-STM の待機と要求委譲を使う場合は `std` を指定します。

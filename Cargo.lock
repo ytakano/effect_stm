@@ -412,6 +412,7 @@ dependencies = [
 name = "stm-delegation"
 version = "0.1.0"
 dependencies = [
+ "effect-stm-sync",
  "stm",
  "stm-alloc",
  "stm-backends",

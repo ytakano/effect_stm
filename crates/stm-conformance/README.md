@@ -48,7 +48,7 @@ cargo +stable test --locked -p stm-bench --test cli
 予算、競合後の呼出順を確認する。固定長の比較用の一覧には `SsStm` と `SsStmBase` を加え、
 `version64` で両方の Wide 型も検査する。区画版も両幅を検査する。固定9負荷の対象方式は従来どおり。
 
-[ホストの委譲試験](../stm-delegation/src/tests.rs)は ID の再利用、受付の競合、返信、panic を検査する。
+[委譲試験](../stm-delegation/src/tests.rs)は両構成で ID の再利用、受付の競合、返信、panic を検査する。
 [生成した要求の引渡し](../stm-delegation/src/runtime/handoff.rs)は競合箇所と担当者を制御し、
 型の異なる取引、最後の試行の結果、発行元の履歴を照合する。
 動的ストアでは全8方式で空き不足、他ストアの拒否、再投入と状態の回収を検査する。
@@ -60,6 +60,8 @@ cargo +stable test --locked -p stm-bench --test cli
 ```sh
 set -eu
 cargo +stable test --locked -p stm-delegation
+cargo +stable test --locked -p stm-delegation --no-default-features
+cargo +stable test --locked -p effect-stm --features delegation
 cargo +stable test --locked -p stm-delegation --features wait-timing
 cargo +stable test --locked -p stm-conformance --features version64 \
   --test common --test transfer --test sequential --test rebase --test selective \
@@ -69,6 +71,11 @@ cargo +stable test --locked -p stm-conformance --features model,version64 --test
 mkdir -p target/stm-audit
 for target in x86_64-unknown-none aarch64-unknown-none
 do
+  cargo +stable check --locked --target "$target" -p stm-delegation --no-default-features
+  cargo +stable check --locked --target "$target" -p effect-stm --features delegation
+  cargo +stable check --locked --target "$target" -p effect-stm --no-default-features --features delegation,all-backends
+  cargo +stable tree --locked --target "$target" -p effect-stm --features delegation \
+    --edges normal,no-proc-macro --format '{p} [{f}]'
   for feature in ss-stm all-backends ss-stm,stm-backends/version64 all-backends,stm-backends/version64
   do
     cargo +stable check --locked --target "$target" --no-default-features \
@@ -88,7 +95,8 @@ done
 cargo +stable tree --locked -p stm-delegation --edges normal,no-proc-macro
 ```
 
-最後のコマンドでは `stm-delegation → stm → stm-spi` だけになる。
+委譲を選んだターゲットでは `stm-host` と `std` feature が入らないことを確認する。
+最後のコマンドでは `stm-delegation` から `stm → stm-spi` と `effect-stm-sync → atomic_refcell` の2経路になる。
 [比較と計測範囲](../../bench/ss-stm/README.md)に通常版と返信待ち計測版の実行手順を示す。
 
 ## 長い取引

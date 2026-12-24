@@ -33,6 +33,8 @@ impl Delegation for SingleKeyDelegation {
 /// Shared coordination and policy for a borrowed, generated store.
 /// Workers start in direct mode. A successful handoff depends on continued
 /// progress by the leader. The attempt limit cannot bound the wait for a reply.
+/// Without `std`, sharing a runtime between threads also requires the
+/// store's request, reply and failure types to be `Sync`.
 pub struct Runtime<S: Store, P = AdaptiveParticipation, D: Delegation = MultiKeyDelegation> {
     group: Group<Generated<S, D>, S::Failure>,
     participation: P,
@@ -47,6 +49,7 @@ pub struct RuntimeBuilder<S, D = MultiKeyDelegation> {
     max_delegates: usize,
     max_attempts: u32,
     budget: u32,
+    yield_hook: Option<fn()>,
 }
 
 impl<S: Store> Runtime<S> {
@@ -60,6 +63,7 @@ impl<S: Store> Runtime<S> {
             max_delegates: 255,
             max_attempts: 0,
             budget: Policy::max_attempts(1).unwrap().instruction_budget(),
+            yield_hook: None,
         }
     }
 }
@@ -80,6 +84,7 @@ impl<S: Store, D: Delegation> RuntimeBuilder<S, D> {
             max_delegates: self.max_delegates,
             max_attempts: self.max_attempts,
             budget: self.budget,
+            yield_hook: self.yield_hook,
         }
     }
 
@@ -102,7 +107,18 @@ impl<S: Store, D: Delegation> RuntimeBuilder<S, D> {
         self
     }
 
+    /// Yield after every 32 unsuccessful reply polls. With `std`, the default
+    /// is `std::thread::yield_now`. Without `std`, an explicit hook is required
+    /// when both the delegate capacity and attempt limit exceed one.
+    /// See [`Group::with_yield_hook`] for progress and panic requirements.
+    pub fn yield_hook(mut self, hook: fn()) -> Self {
+        self.yield_hook = Some(hook);
+        self
+    }
+
     /// Validate the configuration and reserve initial coordination storage.
+    /// Returns [`ConfigError::MissingYieldHook`] if [`Self::yield_hook`] was
+    /// required but omitted.
     pub fn build(self) -> Result<Runtime<S, AdaptiveParticipation, D>, ConfigError> {
         let mut keys = self.store.key_count();
         if self.max_delegates == 1 || self.max_attempts == 1 {
@@ -112,8 +128,15 @@ impl<S: Store, D: Delegation> RuntimeBuilder<S, D> {
             store: self.store,
             _delegation: self.delegation,
         };
-        let group = Group::new(adapter, self.max_delegates, keys, self.max_attempts)?
-            .with_instruction_budget(self.budget);
+        let group = Group::new_with_slots(
+            adapter,
+            self.max_delegates,
+            keys,
+            self.max_attempts,
+            self.yield_hook,
+            crate::allocate,
+        )?
+        .with_instruction_budget(self.budget);
         Ok(Runtime {
             group,
             participation: self.participation,
@@ -176,7 +199,7 @@ impl<S: Store, D: Delegation> Runtime<S, AdaptiveParticipation, D> {
     ///
     /// A single large transaction can make every worker several MiB in size.
     /// Consider moving oversized transactions to a separate module or using
-    /// [`std::thread::Builder::stack_size`]. Allow additional stack space for
+    /// `std::thread::Builder::stack_size` on the host. Allow additional stack space for
     /// construction, moves, and temporary storage during calls. This size
     /// excludes those costs and the coordinator's [`Self::allocated_bytes`].
     pub fn worker_bytes(&self) -> usize {
@@ -188,7 +211,7 @@ impl<S: Store, D: Delegation> Runtime<S, AdaptiveParticipation, D> {
         self.group.batch_layout()
     }
 
-    /// Coordinator heap bytes, including all allocated mailbox blocks.
+    /// Coordinator heap bytes, including all allocated mailboxes.
     /// See [`Group::allocated_bytes`] for exclusions and locking.
     pub fn allocated_bytes(&self) -> usize {
         self.group.allocated_bytes()
@@ -203,7 +226,7 @@ pub struct RuntimeWorker<'a, S: Store, D: Delegation = MultiKeyDelegation> {
 }
 
 impl<S: Store, D: Delegation> RuntimeWorker<'_, S, D> {
-    /// Registration ID, or `None` for a worker exceeding delegate capacity.
+    /// Registration ID, or `None` for a direct-only worker. See [`Group::worker`].
     pub fn id(&self) -> Option<usize> {
         self.worker.id()
     }

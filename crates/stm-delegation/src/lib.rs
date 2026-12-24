@@ -1,4 +1,4 @@
-//! Host-side delegation for generated STM calls.
+//! Synchronous delegation for generated STM calls.
 //!
 //! A worker tries its own transaction first. After a conflict it may delegate
 //! the remaining attempts to another worker on the same key. The leader runs
@@ -7,20 +7,36 @@
 //! Each request commits or fails independently. No STM resource is held while
 //! waiting for a peer. A stalled leader can delay followers indefinitely.
 //!
-//! The host must provide 64-bit atomics. All atomic accesses use sequential
-//! consistency. Registration allocates mailboxes in blocks as needed. Issuing
-//! and serving requests never takes the registration lock or allocates storage.
+//! Requires 64-bit atomics and an allocator. Delegation uses sequentially
+//! consistent atomics. With `std`, registration allocates mailboxes in blocks
+//! as needed. Without `std`, construction reserves all mailboxes up front and
+//! registration uses a bounded bitmap scan. If both the delegate capacity and
+//! attempt limit exceed one, a build without `std` requires an explicit
+//! [`RuntimeBuilder::yield_hook`] or [`Group::new_with_yield_hook`].
+//! Issuing and serving requests never takes the registration lock or allocates
+//! coordination storage.
+#![no_std]
 #![forbid(unsafe_code)]
 
-use std::{
+extern crate alloc;
+#[cfg(any(feature = "std", test))]
+extern crate std;
+
+#[cfg(not(target_has_atomic = "64"))]
+compile_error!("stm-delegation requires 64-bit atomic operations");
+
+use alloc::vec::Vec;
+use core::{
     fmt,
     hint::spin_loop,
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
-    },
-    thread,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
 };
+#[cfg(not(feature = "std"))]
+use effect_stm_sync::TryMutex as Mutex;
+#[cfg(feature = "std")]
+use std::sync::{Mutex, OnceLock};
+#[cfg(any(feature = "std", test))]
+use std::thread;
 use stm::{
     Error, Policy,
     dispatch::{Failure, Report},
@@ -42,7 +58,10 @@ pub const WIDTH: usize = BatchLayout::Bits8.width();
 /// Maximum batches handled in one recruitment, including the first.
 pub const MAX_TURNS: usize = 3;
 const SPINS: usize = 32;
+#[cfg(feature = "std")]
 const BLOCK_SIZE: usize = 16;
+#[cfg(not(feature = "std"))]
+const WORD_BITS: usize = u64::BITS as usize;
 
 /// A fixed binding to one store and its generated DSL entry points.
 ///
@@ -99,6 +118,8 @@ pub enum ConfigError {
     Keys,
     /// Attempt limit was zero.
     Attempts,
+    /// Delegation is possible but no reply wait hook was supplied without `std`.
+    MissingYieldHook,
     /// The storage size overflowed or the allocator refused the reservation.
     Capacity,
 }
@@ -248,28 +269,40 @@ impl<R, T, E: Failure> Default for Slot<R, T, E> {
 impl<R, T, E: Failure> Slot<R, T, E> {
     // The caller releases the mutex before the append CAS. Only a winning
     // leader can consume the input, and only its caller consumes the reply.
+    // Contention here would violate the handoff protocol.
+    fn with_message<U>(&self, f: impl FnOnce(&mut Option<Message<R, T, E>>) -> U) -> U {
+        #[cfg(feature = "std")]
+        return f(&mut self.message.try_lock().unwrap());
+        #[cfg(not(feature = "std"))]
+        self.message.try_with(f).unwrap()
+    }
+
+    fn reset(&self) {
+        self.with_message(|message| *message = None);
+        self.ready.store(false, SeqCst);
+    }
+
     fn publish(&self, request: R) {
-        *self.message.try_lock().unwrap() = Some(Message::Pending(request));
+        self.with_message(|message| *message = Some(Message::Pending(request)));
     }
 
     fn take_request(&self) -> R {
-        let Some(Message::Pending(request)) = self.message.try_lock().unwrap().take() else {
+        let Some(Message::Pending(request)) = self.with_message(Option::take) else {
             unreachable!("missing request")
         };
         request
     }
 
     fn send(&self, report: Report<T, E>) {
-        *self.message.try_lock().unwrap() = Some(Message::Reply(report));
+        self.with_message(|message| *message = Some(Message::Reply(report)));
         self.ready.store(true, SeqCst);
     }
 
-    fn receive(&self, failed: &AtomicBool) -> Report<T, E> {
+    fn receive(&self, failed: &AtomicBool, yield_hook: fn()) -> Report<T, E> {
         loop {
             for _ in 0..SPINS {
                 if self.ready.load(SeqCst) {
-                    let Some(Message::Reply(report)) = self.message.try_lock().unwrap().take()
-                    else {
+                    let Some(Message::Reply(report)) = self.with_message(Option::take) else {
                         unreachable!("missing reply")
                     };
                     self.ready.store(false, SeqCst);
@@ -277,11 +310,11 @@ impl<R, T, E: Failure> Slot<R, T, E> {
                 }
                 spin_loop();
             }
-            self.after_spin(failed);
+            self.after_spin(failed, yield_hook);
         }
     }
 
-    fn after_spin(&self, failed: &AtomicBool) {
+    fn after_spin(&self, failed: &AtomicBool, yield_hook: fn()) {
         if failed.load(SeqCst) {
             // The leader may have sent this reply after our last poll,
             // then panicked while processing a different request.
@@ -290,7 +323,7 @@ impl<R, T, E: Failure> Slot<R, T, E> {
                 "delegation group poisoned during handoff"
             );
         } else {
-            thread::yield_now();
+            yield_hook();
         }
     }
 }
@@ -344,7 +377,7 @@ impl fmt::Display for WorkerError {
     }
 }
 
-impl std::error::Error for WorkerError {}
+impl core::error::Error for WorkerError {}
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -352,16 +385,24 @@ impl fmt::Display for ConfigError {
             Self::Delegates => "delegate capacity must be between 1 and 65535",
             Self::Keys => "at least one recruitment lane is required",
             Self::Attempts => "a positive attempt limit is required",
+            Self::MissingYieldHook => "delegation without std requires an explicit yield hook",
             Self::Capacity => "could not reserve delegation storage",
         })
     }
 }
 
-impl std::error::Error for ConfigError {}
+impl core::error::Error for ConfigError {}
 
 type Block<A, E> = Vec<Slot<<A as Adapter<E>>::Request, <A as Adapter<E>>::Output, E>>;
+#[cfg(feature = "std")]
+type Mailboxes<A, E> = Vec<OnceLock<Block<A, E>>>;
+#[cfg(not(feature = "std"))]
+type Mailboxes<A, E> = Block<A, E>;
 
-/// Shared host-side coordination for one store, adapter and attempt limit.
+/// Shared coordination for one store, adapter and attempt limit.
+///
+/// Without `std`, sharing the group between threads also requires the
+/// request, output and failure types to be `Sync` for the mailbox mutex.
 ///
 /// An unwinding call poisons the group. Waiting workers without a reply
 /// panic, and no new calls may start. Discard the group after joining the
@@ -372,39 +413,113 @@ pub struct Group<A: Adapter<E>, E: Failure = Error> {
     max_delegates: usize,
     limit: u32,
     budget: u32,
+    yield_hook: fn(),
     lanes: Vec<Lane>,
+    #[cfg(feature = "std")]
     free: Mutex<Vec<u16>>,
-    blocks: Vec<OnceLock<Block<A, E>>>,
+    #[cfg(feature = "std")]
+    blocks: Mailboxes<A, E>,
+    #[cfg(not(feature = "std"))]
+    used: Vec<AtomicU64>,
+    #[cfg(not(feature = "std"))]
+    slots: Mailboxes<A, E>,
     failed: AtomicBool,
 }
 
 impl<A: Adapter<E>, E: Failure> Group<A, E> {
-    /// Allocate the lanes, free list and block directory. The limit
-    /// includes the initial attempt. Registration allocates the mailboxes.
+    /// Reserve the lanes and registration storage. The limit includes the
+    /// initial attempt. With `std`, mailbox blocks are allocated at registration.
+    /// Without `std`, this reserves all mailboxes and their occupancy bitmap.
+    ///
+    /// With `std`, waiting workers call `std::thread::yield_now`. Without `std`,
+    /// this returns [`ConfigError::MissingYieldHook`] if both `max_delegates` and
+    /// `max_attempts` exceed one. Use [`Self::new_with_yield_hook`] in that case.
     pub fn new(
         adapter: A,
         max_delegates: usize,
         keys: usize,
         max_attempts: u32,
     ) -> Result<Self, ConfigError> {
+        Self::new_with_slots(adapter, max_delegates, keys, max_attempts, None, allocate)
+    }
+
+    /// Construct a group as in [`Self::new`] with an explicit reply wait hook.
+    /// See [`Self::with_yield_hook`] for progress and panic requirements.
+    pub fn new_with_yield_hook(
+        adapter: A,
+        max_delegates: usize,
+        keys: usize,
+        max_attempts: u32,
+        hook: fn(),
+    ) -> Result<Self, ConfigError> {
+        Self::new_with_slots(
+            adapter,
+            max_delegates,
+            keys,
+            max_attempts,
+            Some(hook),
+            allocate,
+        )
+    }
+
+    fn new_with_slots(
+        adapter: A,
+        max_delegates: usize,
+        keys: usize,
+        max_attempts: u32,
+        yield_hook: Option<fn()>,
+        allocate_slots: impl FnOnce(usize) -> Result<Mailboxes<A, E>, ConfigError>,
+    ) -> Result<Self, ConfigError> {
         let layout = BatchLayout::new(max_delegates)?;
         if keys == 0 {
             return Err(ConfigError::Keys);
         }
         let policy = Policy::max_attempts(max_attempts).map_err(|_| ConfigError::Attempts)?;
-        let mut free = Vec::new();
-        free.try_reserve_exact(max_delegates)
-            .map_err(|_| ConfigError::Capacity)?;
-        free.extend((0..max_delegates as u16).rev());
+        let yield_hook = match yield_hook {
+            Some(hook) => hook,
+            #[cfg(feature = "std")]
+            None => thread::yield_now,
+            #[cfg(not(feature = "std"))]
+            None if max_delegates == 1 || max_attempts == 1 => {
+                || unreachable!("a direct-only group cannot wait for a reply")
+            }
+            #[cfg(not(feature = "std"))]
+            None => return Err(ConfigError::MissingYieldHook),
+        };
+        #[cfg(feature = "std")]
+        let free = {
+            let mut free = Vec::new();
+            free.try_reserve_exact(max_delegates)
+                .map_err(|_| ConfigError::Capacity)?;
+            free.extend((0..max_delegates as u16).rev());
+            Mutex::new(free)
+        };
+        #[cfg(not(feature = "std"))]
+        let used = {
+            let mut used = allocate::<AtomicU64>(max_delegates.div_ceil(WORD_BITS))?;
+            // Permanently mark nonexistent IDs in the last word as occupied.
+            let tail = max_delegates % WORD_BITS;
+            if tail != 0 {
+                *used.last_mut().unwrap().get_mut() = u64::MAX << tail;
+            }
+            used
+        };
         Ok(Self {
             adapter,
             layout,
             max_delegates,
             limit: max_attempts,
             budget: policy.instruction_budget(),
+            yield_hook,
             lanes: allocate(keys)?,
-            free: Mutex::new(free),
-            blocks: allocate(max_delegates.div_ceil(BLOCK_SIZE))?,
+            #[cfg(feature = "std")]
+            free,
+            #[cfg(feature = "std")]
+            blocks: allocate_slots(max_delegates.div_ceil(BLOCK_SIZE))?,
+            #[cfg(not(feature = "std"))]
+            used,
+            #[cfg(not(feature = "std"))]
+            slots: allocate_slots(max_delegates)?,
             failed: AtomicBool::new(false),
         })
     }
@@ -413,6 +528,18 @@ impl<A: Adapter<E>, E: Failure> Group<A, E> {
     #[must_use]
     pub fn with_instruction_budget(mut self, budget: u32) -> Self {
         self.budget = budget;
+        self
+    }
+
+    /// Replace the hook called after every 32 unsuccessful reply polls while
+    /// the group is healthy, with no STM resource or mailbox lock held.
+    /// The hook must return without requiring a wakeup from the leader.
+    /// Use [`core::hint::spin_loop`] only if the leader can make progress
+    /// while the caller spins. An unwinding hook poisons the group and the
+    /// delegated request may still commit.
+    #[must_use]
+    pub fn with_yield_hook(mut self, hook: fn()) -> Self {
+        self.yield_hook = hook;
         self
     }
 
@@ -428,44 +555,56 @@ impl<A: Adapter<E>, E: Failure> Group<A, E> {
     }
 
     /// Heap bytes reserved by the coordinator, excluding the adapter and
-    /// allocator overhead. Takes the registration lock for a snapshot.
+    /// allocator overhead. With `std`, takes the registration lock for a
+    /// snapshot. Without `std`, the allocation is fixed at construction.
     pub fn allocated_bytes(&self) -> usize {
         fn bytes<T>(values: &Vec<T>) -> usize {
             values.capacity() * size_of::<T>()
         }
-        let free = self.free.lock().unwrap();
-        bytes(&self.lanes)
-            + bytes(&free)
-            + bytes(&self.blocks)
-            + self
-                .blocks
-                .iter()
-                .filter_map(OnceLock::get)
-                .map(bytes)
-                .sum::<usize>()
+        #[cfg(feature = "std")]
+        let storage = {
+            let free = self.free.lock().unwrap();
+            bytes(&free)
+                + bytes(&self.blocks)
+                + self
+                    .blocks
+                    .iter()
+                    .filter_map(OnceLock::get)
+                    .map(bytes)
+                    .sum::<usize>()
+        };
+        #[cfg(not(feature = "std"))]
+        let storage = bytes(&self.used) + bytes(&self.slots);
+        bytes(&self.lanes) + storage
     }
 
     /// Claim an exclusive mailbox. When capacity is exhausted the returned
     /// handle runs directly for its entire lifetime, even if a slot frees up.
+    /// Without `std`, the bounded scan may miss a concurrently released ID.
     pub fn worker(&self) -> Result<Worker<'_, A, E>, WorkerError> {
-        self.register(allocate)
+        #[cfg(feature = "std")]
+        let id = self.register(allocate)?;
+        #[cfg(not(feature = "std"))]
+        let id = self.register()?;
+        Ok(Worker {
+            group: self,
+            id,
+            #[cfg(feature = "wait-timing")]
+            reply_wait: None,
+        })
     }
 
+    #[cfg(feature = "std")]
     fn register(
         &self,
         allocate_block: impl FnOnce(usize) -> Result<Block<A, E>, ConfigError>,
-    ) -> Result<Worker<'_, A, E>, WorkerError> {
+    ) -> Result<Option<usize>, WorkerError> {
         let mut free = self.free.lock().map_err(|_| WorkerError::Poisoned)?;
         if self.failed.load(SeqCst) {
             return Err(WorkerError::Poisoned);
         }
         let Some(&id) = free.last() else {
-            return Ok(Worker {
-                group: self,
-                id: None,
-                #[cfg(feature = "wait-timing")]
-                reply_wait: None,
-            });
+            return Ok(None);
         };
         // Reserve by holding the lock. Only consume the ID after the entire
         // block is initialized, so allocation failure needs no rollback.
@@ -477,20 +616,55 @@ impl<A: Adapter<E>, E: Failure> Group<A, E> {
             let slots = allocate_block(count).map_err(|_| WorkerError::Capacity)?;
             assert!(block.set(slots).is_ok());
         }
-        let slot = self.slot(id);
-        *slot.message.try_lock().unwrap() = None;
-        slot.ready.store(false, SeqCst);
+        self.slot(id).reset();
         free.pop();
-        Ok(Worker {
-            group: self,
-            id: Some(id),
-            #[cfg(feature = "wait-timing")]
-            reply_wait: None,
-        })
+        Ok(Some(id))
+    }
+
+    #[cfg(not(feature = "std"))]
+    fn register(&self) -> Result<Option<usize>, WorkerError> {
+        if self.failed.load(SeqCst) {
+            return Err(WorkerError::Poisoned);
+        }
+        let id = self.claim_id();
+        // Never recycle a claim if the group failed during the scan.
+        if self.failed.load(SeqCst) {
+            return Err(WorkerError::Poisoned);
+        }
+        if let Some(id) = id {
+            self.slot(id).reset();
+        }
+        Ok(id)
+    }
+
+    #[cfg(not(feature = "std"))]
+    fn claim_id(&self) -> Option<usize> {
+        for (index, word) in self.used.iter().enumerate() {
+            let mut candidates = !word.load(SeqCst);
+            while candidates != 0 {
+                let offset = candidates.trailing_zeros() as usize;
+                let bit = 1_u64 << offset;
+                let previous = word.fetch_or(bit, SeqCst);
+                if previous & bit == 0 {
+                    return Some(index * WORD_BITS + offset);
+                }
+                // Discard at least this lost candidate. Concurrent releases
+                // cannot add work, so each ID is tried at most once.
+                candidates &= !previous;
+            }
+        }
+        None
     }
 
     fn slot(&self, id: usize) -> &Slot<A::Request, A::Output, E> {
-        &self.blocks[id / BLOCK_SIZE].get().unwrap()[id % BLOCK_SIZE]
+        #[cfg(feature = "std")]
+        {
+            &self.blocks[id / BLOCK_SIZE].get().unwrap()[id % BLOCK_SIZE]
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            &self.slots[id]
+        }
     }
 
     /// Recover the adapter and its store when the group is no longer borrowed.
@@ -512,11 +686,16 @@ impl<A: Adapter<E>, E: Failure> Drop for Worker<'_, A, E> {
     fn drop(&mut self) {
         // The exclusive run borrow ends only after consuming a reply or
         // finishing all turns. Unwinding through run poisons the group first.
-        if let Some(id) = self.id
-            && let Ok(mut free) = self.group.free.lock()
+        let Some(id) = self.id else { return };
+        #[cfg(feature = "std")]
+        if let Ok(mut free) = self.group.free.lock()
             && !self.group.failed.load(SeqCst)
         {
             free.push(id as u16);
+        }
+        #[cfg(not(feature = "std"))]
+        if !self.group.failed.load(SeqCst) {
+            self.group.used[id / WORD_BITS].fetch_and(!(1_u64 << (id % WORD_BITS)), SeqCst);
         }
     }
 }
@@ -575,7 +754,7 @@ impl Recruitment<'_> {
 
 impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
     /// The group-local ID used by [`Batch::ids`], or `None` for a
-    /// direct-only handle issued when all IDs were in use.
+    /// direct-only handle that could not claim an ID during registration.
     pub fn id(&self) -> Option<usize> {
         self.id
     }
@@ -722,7 +901,9 @@ impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
         let (mut report, role) = match admission {
             Admission::Solo => (group.adapter.run(cx, request, policy), Role::Solo),
             Admission::Member(prefix) => (
-                group.slot(self.delegate_id()).receive(&group.failed),
+                group
+                    .slot(self.delegate_id())
+                    .receive(&group.failed, group.yield_hook),
                 Role::Member(prefix),
             ),
             Admission::Leader => {

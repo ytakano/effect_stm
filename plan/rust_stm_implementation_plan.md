@@ -945,11 +945,11 @@ Awkernel の動的拡張例では既定の SS-STM に `alloc` を選び、アロ
 | `stm-reference` | TIRを逐次評価する独立した参照インタプリタ | 検証ホストのみ |
 | `stm-backends` | `global.rs`、`tl2.rs`、`norec.rs`、`dctl.rs`（DCTL・DCOTL）、`two_plsf.rs`、`multiverse.rs`、固定長の `ss_stm.rs`。各方式を個別featureで選択 | no_std |
 | `stm-workloads` | 共通DSL定義、マクロが生成する取引とストアの型、固定入力の読込 | no_std |
-| [`effect-stm`](../crates/effect-stm/README.md) | 利用者向け API と方式選択。既定は SS-STM、`std` で `alloc` と要求委譲を有効化 | no_std、任意で alloc または std |
+| [`effect-stm`](../crates/effect-stm/README.md) | 利用者向け API と方式選択。既定は SS-STM、`delegation` で `alloc` と要求委譲、`std` でさらにホスト待機を有効化 | no_std、任意で alloc または std |
 | [`effect-stm-sync`](../crates/effect-stm-sync/README.md) | 割り込み禁止やスピン待機を行わない管理用 TryMutex | no_std |
 | [`stm-alloc`](../crates/stm-alloc/README.md) | 区画の所有、追加・回収と区画表の借用 | no_std + alloc、64ビット atomic |
 | [`stm-host`](../crates/stm-host/README.md) | ホスト用待機ポートと区画 API の再公開 | ホスト |
-| [`stm-delegation`](../crates/stm-delegation/README.md) | 固定長ストアのワーカー登録、参加判定、競合時の要求と返信の受渡し | 64ビット atomic 対応ホスト |
+| [`stm-delegation`](../crates/stm-delegation/README.md) | ワーカー登録、参加判定、競合時の要求と返信の受渡し | 64ビット atomic 対応の no_std + alloc または std |
 | `stm-conformance` | 共通試験、配列モデル、差分試験、履歴検査、モデル検査、試験用バックエンド | 検証ホスト |
 | `stm-bench` | AOTコードの実行、入力生成、方式登録、計測、JSONLの検査と集計 | 計測ホスト |
 | `stm-bench-clock` | Linux/x86-64 での TSC 校正、独立時計との照合、保存した検査記録の再判定 | 計測ホスト |
@@ -1151,7 +1151,9 @@ HX90 での本測定の順序は変更しない。
 [I20](pool_evaluation.md) は従来の7方式と SS-STM 単独、全8方式を選択できる。
 
 [Issue #36](https://github.com/ytakano/effect_stm/issues/36) の[仕様と受入条件](ss_stm.md)に従い、
-固定ストアの `SsStm` と、ホストで明示的に選択する `stm-delegation` を導入した。
+固定ストアの `SsStm` と、明示的に選択する `stm-delegation` を導入した。
+`no_std + alloc` での委譲は[構築時に返信欄を一括確保](ss_stm.md#4-ワーカーの動的登録)し、
+ビットマップで登録枠を管理する。`std` では登録時の遅延確保を維持する。
 `ss-stm` の既定は32ビット、`version64` を併用すると64ビット型を追加できる。
 [比較と資源計測](../bench/ss-stm/README.md)では既存の直接実行、固定9負荷の回帰、HX90 の v1 条件を維持した。
 
@@ -1268,7 +1270,7 @@ done
 ```
 
 [SS-STM の試験と依存検査](../crates/stm-conformance/README.md#ss-stm-と要求委譲)では、
-ターゲット側にホスト用の `stm-delegation` が入らないことも確認する。
+委譲を選ばないターゲットに `stm-delegation` が入らず、選んでも `stm-host` や `std` が入らないことも確認する。
 上記に加え、[版幅ごとの検査](version_width.md#4-実装順とマージ条件)も行う。
 [両幅の試験コマンド](../crates/stm-conformance/README.md#版幅ごとの回帰試験)と
 [両幅の G05・短縮試験](../docs/version_width.md#同じ実行ファイルでの短縮試験)を参照。

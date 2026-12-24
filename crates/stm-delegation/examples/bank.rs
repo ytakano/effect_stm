@@ -25,7 +25,10 @@ stm::stm_module! {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = bank::Stm::<SsStm>::new()?;
     {
-        let runtime = Runtime::builder(&db).max_attempts(16).build()?;
+        let runtime = Runtime::builder(&db)
+            .max_attempts(16)
+            .yield_hook(std::thread::yield_now)
+            .build()?;
         let mut worker = runtime.worker()?;
         let call = bank::transfer::bind(&db, 0, 1, 100)?;
         assert_eq!(worker.run(call)?, 900);
@@ -35,7 +38,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     db.rebase()
         .map_err(|error| format!("rebase failed: {error:?}"))?;
     {
-        let runtime = Runtime::builder(&db).max_attempts(16).build()?;
+        let runtime = Runtime::builder(&db)
+            .max_attempts(16)
+            .yield_hook(std::thread::yield_now)
+            .build()?;
         let mut worker = runtime.worker()?;
         assert_eq!(worker.run(bank::transfer::bind(&db, 1, 0, 100)?)?, 500);
     }
@@ -54,6 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .participation(AdaptiveParticipation)
             .delegation(MultiKeyDelegation)
             .max_attempts(16)
+            .yield_hook(std::thread::yield_now)
             .build()?;
         let mut worker = runtime.worker()?;
         let (report, role) = worker.run_report(bank::transfer::bind(&db, 0, 1, 100)?)?;

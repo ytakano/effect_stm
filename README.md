@@ -46,6 +46,7 @@ fn main() -> Result<(), Failure> {
 | 固定容量の `no_std` | なし |
 | 区画を追加する SS-STM | `alloc` |
 | 区画を追加する TL2 | `alloc`, `tl2` |
+| `no_std` での同期的な要求委譲 | `delegation`（`alloc` を含む） |
 | 標準の待機と要求委譲 | `std`（`alloc` と `delegation` を含む） |
 
 `alloc` にはアロケータと64ビット atomic が必要です。[動的拡張の使い方](docs/shared.md#ホストでの拡張と回復)を参照してください。
@@ -68,7 +69,7 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
 
 [SS-STM](crates/stm-backends/README.md#固定長の-ss-stm) はセルごとに版を持ちます。
 既定は32ビットで、長時間の集中更新には `SsStmWide` を選べます。
-ホストでは [`stm-delegation`](crates/stm-delegation/README.md) を使うと、
+[要求委譲](crates/stm-delegation/README.md)を有効にすると、
 競合した要求の残りの試行を同じストアの別ワーカーに委譲できます。
 [比較結果と再現手順](bench/ss-stm/README.md)では直接実行、単一キー、複数キーを比べています。
 

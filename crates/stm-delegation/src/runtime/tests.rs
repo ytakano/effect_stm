@@ -1,6 +1,10 @@
 use super::*;
 use crate::Role;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    vec,
+    vec::Vec,
+};
 use stm::ConflictReason;
 use stm_backends::Norec;
 
@@ -105,6 +109,7 @@ fn policy(limit: u32) -> Policy {
 fn builder(db: &Db) -> RuntimeBuilder<&Db> {
     Runtime::builder(db)
         .participation(AdaptiveParticipation)
+        .yield_hook(std::thread::yield_now)
         .delegation(MultiKeyDelegation)
         .max_delegates(2)
         .max_attempts(8)
@@ -190,12 +195,33 @@ fn generated_adapter_keeps_all_candidates_and_uses_the_conflict_hint() {
 #[test]
 fn no_per_cell_lane_table_without_possible_delegation() {
     let db = Db(usize::MAX);
-    for config in [builder(&db).max_delegates(1), builder(&db).max_attempts(1)] {
+    for config in [
+        Runtime::builder(&db).max_attempts(2).max_delegates(1),
+        Runtime::builder(&db).max_attempts(1),
+    ] {
         let runtime = config.build().unwrap();
         assert_eq!(runtime.group.lanes.len(), 1);
         let mut worker = runtime.worker().unwrap();
         assert_eq!(worker.run(Call(&db, Op::Read)), Ok(10));
     }
+}
+
+#[test]
+fn runtime_resolves_the_yield_hook_at_build_time() {
+    let db = Db(1);
+    let implicit = Runtime::builder(&db).max_attempts(2).build();
+    #[cfg(feature = "std")]
+    assert!(implicit.unwrap().worker().unwrap().worker.can_delegate());
+    #[cfg(not(feature = "std"))]
+    assert_eq!(implicit.err(), Some(ConfigError::MissingYieldHook));
+
+    let explicit = Runtime::builder(&db)
+        .yield_hook(core::hint::spin_loop)
+        .delegation(SingleKeyDelegation)
+        .max_attempts(2)
+        .build()
+        .unwrap();
+    assert!(explicit.worker().unwrap().worker.can_delegate());
 }
 
 #[test]
@@ -207,25 +233,39 @@ fn configuration_claim_reuse_and_poisoning() {
     );
     for capacity in [0, 65_536, usize::MAX] {
         assert_eq!(
-            builder(&db).max_delegates(capacity).build().err(),
+            Runtime::builder(&db)
+                .max_attempts(2)
+                .max_delegates(capacity)
+                .build()
+                .err(),
             Some(ConfigError::Delegates)
         );
     }
     assert_eq!(
-        builder(&db).max_attempts(0).build().err(),
+        Runtime::builder(&db).max_attempts(0).build().err(),
         Some(ConfigError::Attempts)
     );
-    assert_eq!(builder(&Db(0)).build().err(), Some(ConfigError::Keys));
+    assert_eq!(
+        Runtime::builder(&Db(0)).max_attempts(2).build().err(),
+        Some(ConfigError::Keys)
+    );
     assert_eq!(
         builder(&Db(usize::MAX)).build().err(),
         Some(ConfigError::Capacity)
     );
-    let runtime = Runtime::builder(&db).max_attempts(8).build().unwrap();
+    let runtime = Runtime::builder(&db)
+        .max_attempts(8)
+        .yield_hook(std::thread::yield_now)
+        .build()
+        .unwrap();
     assert_eq!(runtime.batch_layout(), BatchLayout::Bits8);
     assert_eq!(runtime.group.max_delegates, 255);
     let initial = runtime.allocated_bytes();
     let mut worker = runtime.worker().unwrap();
+    #[cfg(feature = "std")]
     assert!(initial < runtime.allocated_bytes());
+    #[cfg(not(feature = "std"))]
+    assert_eq!(initial, runtime.allocated_bytes());
     assert_eq!(worker.id(), Some(0));
     for _ in 0..32 {
         assert_eq!(worker.run(Call(&db, Op::Exhaust)), Err(LIMIT));

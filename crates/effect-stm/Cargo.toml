@@ -9,8 +9,8 @@ description = "Bounded software transactional memory with a checked transaction 
 [features]
 default = ["ss-stm"]
 alloc = ["dep:stm-alloc"]
-std = ["alloc", "dep:stm-host", "delegation"]
-delegation = ["dep:stm-delegation"]
+std = ["dep:stm-host", "delegation", "stm-delegation/std"]
+delegation = ["alloc", "dep:stm-delegation"]
 
 ss-stm = ["stm-backends/ss-stm"]
 global = ["stm-backends/global-try"]

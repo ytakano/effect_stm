@@ -16,7 +16,7 @@ stm_module! {
     }
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(any(feature = "alloc", feature = "delegation", feature = "std"))]
 stm_module! {
     pub mod journal {
         pub shared {
@@ -30,7 +30,7 @@ stm_module! {
     }
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(any(feature = "alloc", feature = "delegation", feature = "std"))]
 fn grow() {
     use ledger::alloc::{GrowthPolicy, GrowthStatus, Host, Manager};
     let builder = journal::Stm::<SsStm>::hosted(Host);
@@ -42,19 +42,21 @@ fn grow() {
         max_resubmissions: 1,
     };
     let call = journal::append::bind(&db, 42).unwrap();
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "delegation", feature = "std"))]
     {
         let runtime = ledger::delegation::Runtime::builder(&db)
             .max_attempts(3)
+            .yield_hook(std::thread::yield_now)
             .instruction_budget(journal::append::K)
             .build()
             .unwrap();
         let mut worker = runtime.worker().unwrap();
         let run = worker.run_with_growth(call, &mut manager, growth).unwrap();
         assert!(matches!(run.status, GrowthStatus::Complete));
+        assert_eq!((run.additions, run.resubmissions), (1, 1));
         assert_eq!(run.user.result, Ok(1));
     }
-    #[cfg(not(feature = "std"))]
+    #[cfg(not(any(feature = "delegation", feature = "std")))]
     {
         let mut cx = journal::Context::<SsStm>::new();
         let policy = Policy::max_attempts(3)
@@ -68,7 +70,7 @@ fn grow() {
 }
 
 fn main() {
-    #[cfg(feature = "alloc")]
+    #[cfg(any(feature = "alloc", feature = "delegation", feature = "std"))]
     grow();
     let db = jobs::Stm::<SsStm>::new().unwrap();
     let mut cx = jobs::Context::<SsStm>::new();
@@ -80,15 +82,40 @@ fn main() {
         Ok(41)
     );
 
+    #[cfg(any(feature = "delegation", feature = "std"))]
+    {
+        let builder = || {
+            ledger::delegation::Runtime::builder(&db)
+                .max_delegates(2)
+                .max_attempts(3)
+        };
+        #[cfg(not(feature = "std"))]
+        assert_eq!(
+            builder().build().err(),
+            Some(ledger::delegation::ConfigError::MissingYieldHook)
+        );
+        #[cfg(not(feature = "std"))]
+        let runtime = builder()
+            .yield_hook(std::thread::yield_now)
+            .build()
+            .unwrap();
+        #[cfg(feature = "std")]
+        let runtime = builder().build().unwrap();
+        let before = runtime.allocated_bytes();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut worker = runtime.worker().unwrap();
+                assert_eq!(worker.run(put).unwrap(), 1);
+                assert_eq!(worker.run(jobs::take::bind(&db).unwrap()).unwrap(), 41);
+            });
+        });
+        // Feature unification with a host dependency would enable lazy allocation.
+        assert_eq!(runtime.allocated_bytes() > before, cfg!(feature = "std"));
+    }
+
     #[cfg(feature = "std")]
     {
-        use ledger::{WaitPolicy, WaitPoll, delegation::Runtime, host::HostWait};
-
-        let runtime = Runtime::builder(&db).max_attempts(3).build().unwrap();
-        let mut worker = runtime.worker().unwrap();
-        assert_eq!(worker.run(put).unwrap(), 1);
-        assert_eq!(worker.run(jobs::take::bind(&db).unwrap()).unwrap(), 41);
-
+        use ledger::{WaitPolicy, WaitPoll, host::HostWait};
         let db = jobs::Stm::<SsStm>::new()
             .unwrap()
             .with_waiters(HostWait::with_capacity(1).unwrap());

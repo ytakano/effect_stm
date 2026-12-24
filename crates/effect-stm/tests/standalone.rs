@@ -20,7 +20,8 @@ version = "0.0.0"
 edition = "2024"
 [features]
 alloc = ["ledger/alloc"]
-std = ["ledger/std", "alloc"]
+delegation = ["ledger/delegation"]
+std = ["ledger/std"]
 [dependencies]
 ledger = {{ package = "effect-stm", path = {:?} }}
 "#,
@@ -33,6 +34,9 @@ ledger = {{ package = "effect-stm", path = {:?} }}
     let mut builds = vec![&[][..]];
     if cfg!(feature = "alloc") {
         builds.push(&["--features", "alloc"]);
+    }
+    if cfg!(feature = "delegation") {
+        builds.push(&["--features", "delegation"]);
     }
     if cfg!(feature = "std") {
         builds.push(&["--features", "std"]);

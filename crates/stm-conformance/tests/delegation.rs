@@ -76,7 +76,11 @@ where
         .unwrap();
 
     {
-        let runtime = Runtime::builder(&db).max_attempts(16).build().unwrap();
+        let runtime = Runtime::builder(&db)
+            .max_attempts(16)
+            .yield_hook(std::thread::yield_now)
+            .build()
+            .unwrap();
         let mut worker = runtime.worker().unwrap();
         assert_eq!(
             worker
@@ -167,7 +171,11 @@ fn exhaustion_is_terminal_until_exclusive_rebase_and_new_registration() {
         let mut db = Stm::<B>::new().unwrap();
         for first in [10, 8] {
             {
-                let rt = Runtime::builder(&db).max_attempts(8).build().unwrap();
+                let rt = Runtime::builder(&db)
+                    .max_attempts(8)
+                    .yield_hook(std::thread::yield_now)
+                    .build()
+                    .unwrap();
                 let mut worker = rt.worker().unwrap();
                 for n in [first - 1, first - 2] {
                     assert_eq!(worker.run(transfer::bind(&db).unwrap()), Ok(n));
@@ -232,7 +240,11 @@ fn growth_is_explicit_and_foreign_requests_never_allocate() {
         let db = build();
         let other = build();
         {
-            let rt = Runtime::builder(&db).max_attempts(8).build().unwrap();
+            let rt = Runtime::builder(&db)
+                .max_attempts(8)
+                .yield_hook(std::thread::yield_now)
+                .build()
+                .unwrap();
             let mut worker = rt.worker().unwrap();
             let mut manager = Manager::<B>::new(Policy::max_attempts(8).unwrap()).unwrap();
             let growth = GrowthPolicy {
@@ -298,6 +310,7 @@ fn single_key_growth_preserves_waiter_closure_and_avoids_spurious_allocation() {
     {
         let runtime = Runtime::builder(&db)
             .max_attempts(3)
+            .yield_hook(std::thread::yield_now)
             .delegation(SingleKeyDelegation)
             .build()
             .unwrap();
@@ -344,6 +357,7 @@ fn ss_stm_second_segment_preserves_mailboxes_and_survives_rebase() {
     {
         let runtime = Runtime::builder(&db)
             .max_attempts(3)
+            .yield_hook(std::thread::yield_now)
             .instruction_budget(append::K)
             .build()
             .unwrap();
@@ -367,7 +381,11 @@ fn ss_stm_second_segment_preserves_mailboxes_and_survives_rebase() {
     }
     db.rebase().unwrap();
     {
-        let rt = Runtime::builder(&db).max_attempts(3).build().unwrap();
+        let rt = Runtime::builder(&db)
+            .max_attempts(3)
+            .yield_hook(std::thread::yield_now)
+            .build()
+            .unwrap();
         assert_eq!(
             rt.worker().unwrap().run(current::bind(&db).unwrap()),
             Ok(65)

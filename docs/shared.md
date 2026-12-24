@@ -337,9 +337,10 @@ fn main() {
 
 ### 動的ストアで要求を委譲する
 
-`features = ["std"]` で [委譲](../crates/stm-delegation/README.md) も使える。
+`features = ["delegation"]` で [委譲](../crates/stm-delegation/README.md) を使える。`std` もこの機能を含む。
 複数のスレッドで一つの `Runtime` を共有し、ワーカーと管理用の作業領域はスレッドごとに作る。
-以下は1ワーカーで空き不足からの再投入を確認する例である。
+以下はホスト上で1ワーカーを使って空き不足からの再投入を確認する例である。
+`no_std` で委譲するときは `std::thread::yield_now` を[実行環境の待機関数](../crates/stm-delegation/README.md#no_std-での利用)に置き換える。
 
 ```rust
 use effect_stm::prelude::*;
@@ -364,6 +365,7 @@ let budget = builder.maximum_bytes().unwrap();
 let db = builder.budget(budget).new().unwrap();
 let rt = Runtime::builder(&db)
     .max_attempts(8)
+    .yield_hook(std::thread::yield_now)
     .instruction_budget(jobs::append::K)
     .build().unwrap();
 let mut worker = rt.worker().unwrap();

@@ -187,7 +187,7 @@ fn main() {
         ),
     ] {
         let start = format!(
-            "{{ let runtime = Runtime::builder(&db).max_attempts(16).build().unwrap(); {acquire}"
+            "{{ let runtime = Runtime::builder(&db).max_attempts(16).yield_hook(std::thread::yield_now).build().unwrap(); {acquire}"
         );
         let end = format!("{finish} }}");
         check_borrow(

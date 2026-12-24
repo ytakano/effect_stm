@@ -207,6 +207,7 @@ fn delegated<B: Backend, D: Delegation>(
         .delegation(mode)
         .max_attempts(LIMIT)
         .max_delegates(q)
+        .yield_hook(thread::yield_now)
         .build()
         .unwrap();
     let initial = runtime.allocated_bytes();

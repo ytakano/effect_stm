@@ -5,6 +5,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{atomic::AtomicU32, mpsc},
     time::{Duration, Instant},
+    vec,
 };
 use stm::ConflictReason;
 
@@ -101,7 +102,29 @@ impl Adapter for Store {
 }
 
 fn group(workers: usize, limit: u32) -> Group<Store> {
-    Group::new(Store::default(), workers, 2, limit).unwrap()
+    Group::new_with_yield_hook(Store::default(), workers, 2, limit, thread::yield_now).unwrap()
+}
+
+#[test]
+fn group_requires_a_reply_hook_only_for_delegation_without_std() {
+    for (workers, limit) in [(1, 2), (2, 1)] {
+        let group = Group::new(Store::default(), workers, 1, limit).unwrap();
+        let mut worker = group.worker().unwrap();
+        let mut cx = Context::default();
+        let request = Op::Add(0, 5);
+        let (report, role) = worker.run(&mut cx, request, true);
+        assert_eq!((report.result, role), (Ok(5), Role::Solo));
+        assert_eq!(cx.calls, [(request, policy(limit))]);
+    }
+
+    let implicit = Group::new(Store::default(), 2, 1, 2);
+    #[cfg(feature = "std")]
+    assert!(implicit.unwrap().worker().unwrap().can_delegate());
+    #[cfg(not(feature = "std"))]
+    assert_eq!(implicit.err(), Some(ConfigError::MissingYieldHook));
+
+    let explicit = Group::new_with_yield_hook(Store::default(), 2, 1, 2, spin_loop).unwrap();
+    assert!(explicit.worker().unwrap().can_delegate());
 }
 
 #[test]
@@ -128,6 +151,7 @@ fn layout_changes_only_at_capacity_boundaries() {
         assert_eq!((layout.id_bits(), layout.width()), (bits, width));
         let coordinator = group(workers, 1);
         assert_eq!(coordinator.batch_layout(), layout);
+        #[cfg(feature = "std")]
         assert!(coordinator.blocks.iter().all(|entry| entry.get().is_none()));
         let last = layout.start(workers - 1);
         assert_eq!(last.word, workers as u64);
@@ -136,10 +160,13 @@ fn layout_changes_only_at_capacity_boundaries() {
 }
 
 #[test]
-fn construction_and_unique_worker_lifetimes() {
+fn construction_rejects_invalid_lanes_and_attempts() {
     for (workers, keys, limit, error) in [
-        (1, 0, 1, ConfigError::Keys),
-        (1, 1, 0, ConfigError::Attempts),
+        (65_536, 0, 2, ConfigError::Delegates),
+        (2, 0, 2, ConfigError::Keys),
+        (2, 1, 0, ConfigError::Attempts),
+        #[cfg(not(feature = "std"))]
+        (2, usize::MAX, 2, ConfigError::MissingYieldHook),
         (1, usize::MAX, 1, ConfigError::Capacity),
     ] {
         assert_eq!(
@@ -147,6 +174,11 @@ fn construction_and_unique_worker_lifetimes() {
             Some(error)
         );
     }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn lazy_block_allocation_failure_preserves_the_last_id() {
     let group = group(BLOCK_SIZE + 1, 8);
     let initial = group.allocated_bytes();
     let first: Vec<_> = (0..BLOCK_SIZE).map(|_| group.worker().unwrap()).collect();
@@ -177,29 +209,113 @@ fn construction_and_unique_worker_lifetimes() {
     assert!(std::ptr::eq(slot, group.slot(0)));
 }
 
+#[cfg(not(feature = "std"))]
+#[test]
+fn mailbox_allocation_failure_is_reported_at_construction() {
+    let failed = Group::new_with_slots(
+        Store::default(),
+        65,
+        2,
+        8,
+        Some(thread::yield_now),
+        |count| {
+            assert_eq!(count, 65);
+            Err(ConfigError::Capacity)
+        },
+    );
+    assert_eq!(failed.err(), Some(ConfigError::Capacity));
+}
+
+#[test]
+fn registration_exhaustion_and_reuse_across_bitmap_boundaries() {
+    for capacity in [1, 2, 63, 64, 65, 127, 128, 255, 256, 65_535] {
+        let group = group(capacity, 8);
+        #[cfg(not(feature = "std"))]
+        let initial = {
+            assert_eq!(group.slots.len(), capacity);
+            assert_eq!(group.used.len(), capacity.div_ceil(64));
+            let bytes = group.lanes.capacity() * size_of::<Lane>()
+                + group.slots.capacity() * size_of::<Slot<Op, u32>>()
+                + group.used.capacity() * size_of::<AtomicU64>();
+            assert_eq!(group.allocated_bytes(), bytes);
+            bytes
+        };
+        let mut workers: Vec<_> = (0..capacity).map(|_| group.worker().unwrap()).collect();
+        assert!(workers.iter().map(Worker::id).eq((0..capacity).map(Some)));
+        let mut direct = group.worker().unwrap();
+        assert_eq!(direct.id(), None);
+        drop(workers.pop().unwrap());
+        let mut cx = Context::default();
+        let op = Op::Add(0, 7);
+        let (report, role) = direct.run(&mut cx, op, true);
+        assert_eq!(
+            (report.result, role, direct.id()),
+            (Ok(7), Role::Solo, None)
+        );
+        assert_eq!(cx.calls, [(op, policy(8))]);
+        let last = group.worker().unwrap();
+        assert_eq!(last.id(), Some(capacity - 1));
+        assert_eq!(group.worker().unwrap().id(), None);
+        drop(last);
+        drop(workers);
+        #[cfg(not(feature = "std"))]
+        assert_eq!(group.allocated_bytes(), initial);
+    }
+}
+
 #[test]
 fn simultaneous_registration_and_return_do_not_duplicate_ids() {
     use std::sync::Barrier;
-    let group = group(4, 3);
-    let barrier = Barrier::new(8);
-    thread::scope(|scope| {
-        for _ in 0..8 {
-            let mut handles = Vec::new();
+    for pinned in [0, 62] {
+        let group = group(pinned + 4, 3);
+        let _held: Vec<_> = (0..pinned).map(|_| group.worker().unwrap()).collect();
+        let barrier = Barrier::new(8);
+        thread::scope(|scope| {
             for _ in 0..8 {
-                handles.push(scope.spawn(|| {
-                    let worker = group.worker().unwrap();
-                    barrier.wait();
-                    worker.id()
-                }));
+                let mut handles = Vec::new();
+                for _ in 0..8 {
+                    handles.push(scope.spawn(|| {
+                        barrier.wait();
+                        let worker = group.worker();
+                        barrier.wait();
+                        worker.unwrap().id()
+                    }));
+                }
+                let mut ids = handles
+                    .into_iter()
+                    .filter_map(|h| h.join().unwrap())
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                assert!(ids.into_iter().eq(pinned..pinned + 4));
             }
-            let mut ids = handles
-                .into_iter()
-                .filter_map(|h| h.join().unwrap())
-                .collect::<Vec<_>>();
-            ids.sort_unstable();
-            assert_eq!(ids, [0, 1, 2, 3]);
-        }
-    });
+        });
+    }
+}
+
+#[cfg(not(feature = "std"))]
+#[test]
+fn claiming_and_returning_different_ids_in_one_word_preserves_both_updates() {
+    let group = group(2, 3);
+    let start = std::sync::Barrier::new(2);
+    for _ in 0..32 {
+        let first = group.worker().unwrap();
+        let second = group.worker().unwrap();
+        assert_eq!((first.id(), second.id()), (Some(0), Some(1)));
+        drop(first);
+        // ID 0 is the lowest free bit regardless of when ID 1 is released.
+        let claimed = thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                drop(second);
+            });
+            start.wait();
+            group.worker().unwrap()
+        });
+        assert_eq!(claimed.id(), Some(0));
+        let returned = group.worker().unwrap();
+        assert_eq!(returned.id(), Some(1));
+        assert_eq!(group.worker().unwrap().id(), None);
+    }
 }
 
 #[test]
@@ -270,7 +386,13 @@ fn direct_conflicts_do_not_consult_a_hint() {
 
 #[test]
 fn first_conflict_routes_to_the_hint_or_original_lane_and_reuses_the_slot() {
-    let coordinator = group(2, 4);
+    static YIELDS: AtomicU32 = AtomicU32::new(0);
+    assert_eq!(SPINS, 32);
+    let coordinator = Group::new_with_yield_hook(Store::default(), 2, 2, 4, || {
+        YIELDS.fetch_add(1, SeqCst);
+        thread::yield_now();
+    })
+    .unwrap();
     let leader = coordinator.worker().unwrap();
     let mut worker = coordinator.worker().unwrap();
     let mut cx = Context::default();
@@ -281,15 +403,18 @@ fn first_conflict_routes_to_the_hint_or_original_lane_and_reuses_the_slot() {
         cx.conflict = Some(1);
         cx.hint = hint;
         let request = Op::Exhaust(3);
+        YIELDS.store(0, SeqCst);
         let (report, role) = thread::scope(|scope| {
-            // Hold only the expected lane open until the caller joins or runs solo.
+            // Leave the member waiting through two complete polling rounds.
             let mut guard = PanicFlag::new(&coordinator.failed);
             let member = scope.spawn(|| worker.run(&mut cx, request, true));
             let start = Instant::now();
-            while lane.load(SeqCst) == coordinator.layout.start(0).word && !member.is_finished() {
+            while YIELDS.load(SeqCst) < 2 && !member.is_finished() {
                 assert!(start.elapsed() < Duration::from_secs(5));
                 thread::yield_now();
             }
+            assert!(YIELDS.load(SeqCst) >= 2);
+            assert_ne!(lane.load(SeqCst), coordinator.layout.start(0).word);
             let mut leader_cx = Context::default();
             let (reply, role) = leader.finish(&mut leader_cx, own, lane, lead);
             assert_eq!(reply.result, Ok(0));
@@ -323,7 +448,7 @@ fn multi_key_joins_only_the_first_open_batch_and_reuses_the_slot() {
         alternates: Some([2, 1, 0]),
         ..Store::default()
     };
-    let coordinator = Group::new(store, 3, 3, 4).unwrap();
+    let coordinator = Group::new_with_yield_hook(store, 3, 3, 4, thread::yield_now).unwrap();
     let mut worker = coordinator.worker().unwrap();
     let leaders = [coordinator.worker().unwrap(), coordinator.worker().unwrap()];
     let mut cx = Context::default();
@@ -408,7 +533,7 @@ fn check_full_primary(workers: usize) {
         alternates: Some([usize::MAX, 1, 0]),
         ..Store::default()
     };
-    let coordinator = Group::new(store, workers, 2, 3).unwrap();
+    let coordinator = Group::new_with_yield_hook(store, workers, 2, 3, thread::yield_now).unwrap();
     let layout = coordinator.batch_layout();
     let width = layout.width();
     let mut cx = Context::default();
@@ -468,10 +593,8 @@ fn check_full_primary(workers: usize) {
             .all(|lane| lane.0.load(SeqCst) == 0)
     );
     assert!(
-        coordinator
-            .blocks
-            .iter()
-            .flat_map(|b| b.get().unwrap())
+        (0..workers)
+            .map(|id| coordinator.slot(id))
             .all(|slot| !slot.ready.load(SeqCst) && slot.message.try_lock().unwrap().is_none())
     );
 }
@@ -528,7 +651,7 @@ fn container_failures_survive_handoff_and_do_not_trigger_retries() {
         }
     }
 
-    let group = Group::new(Typed, 2, 1, 8).unwrap();
+    let group = Group::new_with_yield_hook(Typed, 2, 1, 8, thread::yield_now).unwrap();
     let leader = group.worker().unwrap();
     let mut member = group.worker().unwrap();
     let lane = &group.lanes[0].0;
@@ -797,10 +920,48 @@ fn reply_sent_between_last_poll_and_poison_is_preserved() {
         conflicts: 0,
     });
     failed.store(true, SeqCst);
-    slot.after_spin(&failed);
-    assert_eq!(slot.receive(&failed).result, Ok(42));
+    let unexpected_yield = || panic!("poison must skip the yield hook");
+    slot.after_spin(&failed, unexpected_yield);
+    assert_eq!(slot.receive(&failed, unexpected_yield).result, Ok(42));
     assert!(!slot.ready.load(SeqCst));
     assert!(slot.message.try_lock().unwrap().is_none());
+}
+
+#[test]
+fn unwinding_yield_hook_poisons_group_without_reclaiming_the_request() {
+    let group = group(2, 4).with_yield_hook(|| panic!("injected yield failure"));
+    let leader = group.worker().unwrap();
+    let mut member = group.worker().unwrap();
+    let lane = &group.lanes[0].0;
+    let own = Op::Add(0, 1);
+    let delegated = Op::Add(0, 7);
+    let lead = leader.admit(lane, own);
+    let mut issuer = Context {
+        conflict: Some(1),
+        ..Context::default()
+    };
+    thread::scope(|scope| {
+        let mut guard = PanicFlag::new(&group.failed);
+        let job = scope.spawn(|| member.run(&mut issuer, delegated, true));
+        let start = Instant::now();
+        while !job.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+        assert!(job.join().is_err());
+        guard.armed = false;
+    });
+    assert_eq!(issuer.calls, [(delegated, policy(1))]);
+    assert!(group.failed.load(SeqCst));
+    drop(member);
+    assert_eq!(group.worker().err(), Some(WorkerError::Poisoned));
+    // The original leader still owns the request and can commit it once.
+    let mut executor = Context::default();
+    let (report, role) = leader.finish(&mut executor, own, lane, lead);
+    assert!(matches!(role, Role::Leader(_)));
+    assert_eq!(report.result, Ok(1));
+    assert_eq!(executor.calls, [(own, policy(3)), (delegated, policy(3))]);
+    assert_eq!(group.adapter.value.load(SeqCst), 8);
 }
 
 #[test]
@@ -839,7 +1000,10 @@ fn poison_blocks_new_calls_and_unanswered_followers_never_resubmit() {
     }
     drop(leader);
     assert_eq!(coordinator.worker().err(), Some(WorkerError::Poisoned));
+    #[cfg(feature = "std")]
     assert_eq!(*coordinator.free.lock().unwrap(), [4]);
+    #[cfg(not(feature = "std"))]
+    assert_eq!(coordinator.used[0].load(SeqCst), !(1 << 4));
     assert_eq!(coordinator.into_adapter().value.into_inner(), 2);
 }
 
@@ -888,7 +1052,10 @@ fn multi_key_simultaneous_issuers_receive_each_increment_once() {
         alternates: Some([0, 1, 2]),
         ..Store::default()
     };
-    check_concurrent_increments(Group::new(store, 8, 3, 8).unwrap(), 3);
+    check_concurrent_increments(
+        Group::new_with_yield_hook(store, 8, 3, 8, thread::yield_now).unwrap(),
+        3,
+    );
 }
 
 fn check_concurrent_increments(coordinator: Group<Store>, keys: usize) {

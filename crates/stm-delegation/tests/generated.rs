@@ -32,6 +32,7 @@ fn explicit_calls_reject_foreign_stores_and_keep_budget_and_typed_results() -> T
     let foreign = Stm::<SsStm>::with_layout(Layout::fixed([100, 10]))?;
     for budget in [0, transfer::K - 1, transfer::K] {
         let runtime = Runtime::builder(&db)
+            .yield_hook(std::thread::yield_now)
             .max_attempts(16)
             .instruction_budget(budget)
             .delegation(SingleKeyDelegation)
@@ -103,6 +104,7 @@ fn same_inputs_and_attempt_limits_before_and_after_participation() -> TestResult
     let policy = Policy::max_attempts(8)?.with_instruction_budget(add::K);
     {
         let runtime = Runtime::builder(&scheduled)
+            .yield_hook(std::thread::yield_now)
             .max_attempts(8)
             .instruction_budget(add::K)
             .build()?;
@@ -153,7 +155,7 @@ fn single_key_adapters_need_no_secondary_hint_methods() -> TestResult {
     assert_eq!(adapter.alternate_keys(7), None);
     let cx = &mut accounts::Context::new();
     assert_eq!(adapter.conflict_key(cx, 7), None);
-    let group = Group::new(adapter, 2, 2, 8)?;
+    let group = Group::new_with_yield_hook(adapter, 2, 2, 8, std::thread::yield_now)?;
     assert_eq!(group.worker()?.run(cx, 7, true).0.result, Ok(17));
     drop(group);
     assert_eq!(db.into_values(), [17, 20]);
