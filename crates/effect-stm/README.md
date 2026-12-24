@@ -117,3 +117,23 @@ effect-stm = { path = "../crates/effect-stm", features = ["delegation"] }
 ```toml
 effect-stm = { path = "../crates/effect-stm", features = ["std"] }
 ```
+
+## 確率的な鎖の生成と切断を測る
+
+[polymer](examples/polymer.rs) は、直線上の257個のモノマーを頂点とし、
+隣接する256組から一様に1組を選び、確率75%で結合、25%で切断を要求します。
+両端の接続情報を1取引で更新します。すでに指定の状態なら変更しません。
+分岐、環化、拡散、反応時間を扱わない、並行更新のための簡易モデルです。
+
+リポジトリ直下で次のコマンドを実行すると、全体を1個の Mutex で保護する実装、
+SS-STM、TL2 の測定値を CSV で取得できます。
+
+```sh
+cargo +stable run --locked --release -p effect-stm --example polymer --features tl2 > polymer.csv
+cargo +stable test --locked -p effect-stm --example polymer --features tl2
+```
+
+実際の書き換え速度は `(formed + broken) * 1e9 / elapsed_ns` 件/秒です。
+`requests` には無変更と試行上限到達（`limits`）も含みます。
+単量体も1本と数えると、最終的な鎖の本数は `257 - bonds`、数平均重合度は
+`257 / (257 - bonds)` です。並行時は処理順序が変わるため、同じ乱数種でも最終状態は変わります。
