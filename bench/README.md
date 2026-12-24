@@ -48,12 +48,14 @@
 
 ## 版幅の選択
 
-既定と本測定は32ビット。[64ビットの標準3方式](smoke-64.toml)、
-[7方式](smoke-seven-64.toml)、[拡張4負荷](smoke-extended-64.toml)には `--features version64` が必要。
+短縮試験と本測定の基準は64ビット。通常の `smoke*.toml` と対応する `*-64.toml` は同じ設定を使う。
+32ビットの[標準3方式](smoke-32.toml)、[7方式](smoke-seven-32.toml)、
+[拡張4負荷](smoke-extended-32.toml)を測る場合は `--features version32` で両幅を組み込む。
+G05 では `collect` と `approve` の両方に `--version32` を指定する。
 方式名は共通で、`version_bits` と診断の有無から実行型を決める。両幅を比較するときは
 [専用の G05 手順と資源記録](../docs/version_width.md)に従う。
 
-`build.version64` はビルドの対応、`config.version_bits` は選択幅を表す。64ビット設定の実行 ID は
+`build.version64` と `build.version32` はビルドの対応、`config.version_bits` は選択幅を表す。64ビット設定の実行 ID は
 `v64-` で始まる。`schedule.backends` に実行型の `measured_id`、適用した幅 `backend_version_bits`、
 ストア・セル・作業領域・試行のサイズと整列を保存する。Global Lock の適用幅は `null`。
 
@@ -670,7 +672,7 @@ diff -r "results/list8-latency-$stamp/inputs" "results/list8-diagnostic-$stamp/i
 
 ## 保存形式と再生
 
-形式7では、計測ホストで入力とワーカー詳細をそれぞれ Zstandard レベル3の単一フレームに保存する。
+形式8では、計測ホストで入力とワーカー詳細をそれぞれ Zstandard レベル3の単一フレームに保存する。
 ビルドには C コンパイラも必要。実行時には `zstd` コマンドは不要。
 入力はウォームアップ前に保存・再生する。ワーカー詳細は計時終了後に圧縮を完了し、
 対応する測定行を書き終えてから次のウォームアップに進む。非圧縮の JSON ファイルは作らない。
@@ -846,10 +848,10 @@ cargo +stable test --locked --release -p stm-bench --target-dir target/resume-te
 
 ### 再集計と異常の調査
 
-許容終了理由を保存する manifest と測定行は標準・拡張とも `schema_version = 7`。
+許容終了理由を保存する manifest と測定行は標準・拡張とも `schema_version = 8`。
 保存予算を使った場合は[共通ルートの手順](#6設定の保存上限と見積もり)に従い、予定表作成時と同じ絶対パスの
 実行ファイルを使って、再集計先もルートの下に置く。
-以下は保存予算なしの短縮試験の例。旧形式（版1〜6）の再検査・再集計にも測定時の
+以下は保存予算なしの短縮試験の例。旧形式（版1〜7）の再検査・再集計にも測定時の
 `$audit/stm-bench` を使える。診断は `$diag/stm-bench` を使う。
 版番号を書き換えず、保存したバイナリで `verify DIR` を実行する。集計列と対応オプションは当時の版に従う。
 `summarize DIR` は DIR の集計3ファイルを更新する。新しい保存先を指定すると元の表も保持できる。
@@ -869,12 +871,12 @@ done
 異常時には元の出力先を保存し、`verify` のエラーと `summarize DIR --out NEW` の除外理由を確認する。
 `manifest.json` の `schedule.rows`、`started.txt`、`runs.jsonl` を照合し、該当 ID の `workers/<run_id>.json.zst` と
 `inputs/<workload>-<workers>-<seed>.json.zst` の SHA-256 や操作順、終了理由を調べる。
-形式7の `smoke` で検査済みのファイルを個別に照合する例を示す。Bash と `zstd` コマンドを使う。
+形式8の `smoke` で検査済みのファイルを個別に照合する例を示す。Bash と `zstd` コマンドを使う。
 各ファイルで最初の出力が圧縮後、次の出力が圧縮前の SHA-256 になる。
 
 ```bash
 set -euo pipefail
-for path in "$out/inputs/read8-1-11.json.zst" "$out/workers/read8-1-11-1-global-try.json.zst"
+for path in "$out/inputs/read8-1-11.json.zst" "$out/workers/v64-read8-1-11-1-global-try.json.zst"
 do
   sha256sum "$path"
   zstd -dc "$path" | sha256sum

@@ -13,8 +13,6 @@ use std::{
 };
 use stm::{ConflictReason, Error, Fault, Policy, PoolOwner, SegmentedError};
 use stm_backends::model::{Dcotl, Dctl, Global, Multiverse, Norec, SsStm, Step, Tl2, TwoPlsf};
-#[cfg(feature = "version64")]
-use stm_backends::model::{DcotlWide, DctlWide, MultiverseWide, NorecWide, Tl2Wide, TwoPlsfWide};
 use stm_host::{GrowthError, Manager};
 use stm_spi::SegmentedBackend;
 #[path = "segmented/check.rs"]
@@ -457,6 +455,12 @@ fn replay<B: SegmentedBackend>() {
     assert_eq!(r.failure, None);
 }
 
+#[cfg(feature = "version32")]
+use stm_backends::v32::model::{
+    Dcotl as DcotlNarrow, Dctl as DctlNarrow, Multiverse as MultiverseNarrow, Norec as NorecNarrow,
+    SsStm as SsStmNarrow, Tl2 as Tl2Narrow, TwoPlsf as TwoPlsfNarrow,
+};
+
 macro_rules! suite {
     ($b:ident,$test:ident,$replay:ident) => {
         #[test]
@@ -471,50 +475,72 @@ macro_rules! suite {
     };
 }
 suite!(Global, exhaustive_segmented_global, replay_segmented_global);
-suite!(SsStm, exhaustive_segmented_ss_stm, replay_segmented_ss_stm);
-suite!(Tl2, exhaustive_segmented_tl2, replay_segmented_tl2);
-suite!(Norec, exhaustive_segmented_norec, replay_segmented_norec);
-suite!(Dctl, exhaustive_segmented_dctl, replay_segmented_dctl);
-suite!(Dcotl, exhaustive_segmented_dcotl, replay_segmented_dcotl);
-suite!(TwoPlsf, exhaustive_segmented_2plsf, replay_segmented_2plsf);
+#[cfg(feature = "version32")]
 suite!(
-    Multiverse,
+    SsStmNarrow,
+    exhaustive_segmented_ss_stm,
+    replay_segmented_ss_stm
+);
+suite!(
+    SsStm,
+    exhaustive_segmented_ss_stm_wide,
+    replay_segmented_ss_stm_wide
+);
+#[cfg(feature = "version32")]
+suite!(Tl2Narrow, exhaustive_segmented_tl2, replay_segmented_tl2);
+#[cfg(feature = "version32")]
+suite!(
+    NorecNarrow,
+    exhaustive_segmented_norec,
+    replay_segmented_norec
+);
+#[cfg(feature = "version32")]
+suite!(DctlNarrow, exhaustive_segmented_dctl, replay_segmented_dctl);
+#[cfg(feature = "version32")]
+suite!(
+    DcotlNarrow,
+    exhaustive_segmented_dcotl,
+    replay_segmented_dcotl
+);
+#[cfg(feature = "version32")]
+suite!(
+    TwoPlsfNarrow,
+    exhaustive_segmented_2plsf,
+    replay_segmented_2plsf
+);
+#[cfg(feature = "version32")]
+suite!(
+    MultiverseNarrow,
     exhaustive_segmented_multiverse,
     replay_segmented_multiverse
 );
-#[cfg(feature = "version64")]
 suite!(
-    Tl2Wide,
+    Tl2,
     exhaustive_segmented_tl2_wide,
     replay_segmented_tl2_wide
 );
-#[cfg(feature = "version64")]
 suite!(
-    NorecWide,
+    Norec,
     exhaustive_segmented_norec_wide,
     replay_segmented_norec_wide
 );
-#[cfg(feature = "version64")]
 suite!(
-    DctlWide,
+    Dctl,
     exhaustive_segmented_dctl_wide,
     replay_segmented_dctl_wide
 );
-#[cfg(feature = "version64")]
 suite!(
-    DcotlWide,
+    Dcotl,
     exhaustive_segmented_dcotl_wide,
     replay_segmented_dcotl_wide
 );
-#[cfg(feature = "version64")]
 suite!(
-    TwoPlsfWide,
+    TwoPlsf,
     exhaustive_segmented_2plsf_wide,
     replay_segmented_2plsf_wide
 );
-#[cfg(feature = "version64")]
 suite!(
-    MultiverseWide,
+    Multiverse,
     exhaustive_segmented_multiverse_wide,
     replay_segmented_multiverse_wide
 );

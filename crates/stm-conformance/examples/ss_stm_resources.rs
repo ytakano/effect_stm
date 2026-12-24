@@ -141,9 +141,9 @@ fn main() {
     );
     measure::<SsStm>();
     measure::<SsStmBase>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        measure::<stm_backends::SsStmWide>();
-        measure::<stm_backends::SsStmBaseWide>();
+        measure::<stm_backends::v32::SsStm>();
+        measure::<stm_backends::v32::SsStmBase>();
     }
 }

@@ -1,4 +1,5 @@
 //! D5a/WM3a. Each invocation measures one configuration on fresh stores.
+use crate::input::backend;
 use crate::{input::Mode, ordering::Turn, placement::pin};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nix::sys::resource::{UsageWho, getrusage};
@@ -186,13 +187,15 @@ macro_rules! dispatch {
             }};
         }
         match ($job.backend.as_str(), $job.bits) {
+            (GlobalLock::ID, 64) => backend!(GlobalLock, GlobalLock),
+            (backend::TL2, 64) => backend!(Tl2, Tl2WithCounters),
+            (backend::NOREC, 64) => backend!(Norec, NorecWithCounters),
+            #[cfg(feature = "version32")]
             (GlobalLock::ID, 32) => backend!(GlobalLock, GlobalLock),
-            (Tl2::ID, 32) => backend!(Tl2, Tl2WithCounters),
-            (Norec::ID, 32) => backend!(Norec, NorecWithCounters),
-            #[cfg(feature = "version64")]
-            (Tl2::ID, 64) => backend!(Tl2Wide, Tl2WideWithCounters),
-            #[cfg(feature = "version64")]
-            (Norec::ID, 64) => backend!(NorecWide, NorecWideWithCounters),
+            #[cfg(feature = "version32")]
+            (backend::TL2, 32) => backend!(v32::Tl2, v32::Tl2WithCounters),
+            #[cfg(feature = "version32")]
+            (backend::NOREC, 32) => backend!(v32::Norec, v32::NorecWithCounters),
             _ => bail!("unsupported backend or version width"),
         }
     }};

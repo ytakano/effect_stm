@@ -120,9 +120,9 @@ def checked_logs(output, backend):
             base = name.replace("two_plsf", "2plsf") + "-bounded"
             expected.update([base, base + "-64"])
     log = (output / "test.log").read_text()
-    # Two library suites, six integration suites, two opacity invocations,
+    # Four library suites, six integration suites, two opacity invocations,
     # segmented native/reuse tests and the independent C09 array oracle.
-    if len(re.findall(r"^test result: ok\. [1-9]\d* passed;", log, re.M)) != 12:
+    if len(re.findall(r"^test result: ok\. [1-9]\d* passed;", log, re.M)) != 14:
         raise RuntimeError(f"missing test suite in {output}")
     if "test c04_two_commit_conflicts_reuse_one_input_and_notify_only_on_success ... ok" not in log:
         raise RuntimeError(f"missing C04 generated input/notification test in {output}")
@@ -153,13 +153,13 @@ def execute(command, work, env, log, output):
 def check_borrows(work, output):
     command = [
         "cargo", "+stable", "test", "--locked", "-p", "stm-conformance",
-        "--features", "version64", "--test", "visibility", "rebase::",
+        "--features", "version32", "--test", "visibility", "rebase::",
     ]
     env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"), CARGO_PROFILE_TEST_DEBUG="0")
     with (output / "visibility.log").open("w") as log:
         print("$", " ".join(command), file=log, flush=True)
         execute(command, work, env, log, output)
-    if "test result: ok. 3 passed;" not in (output / "visibility.log").read_text():
+    if "test result: ok. 4 passed;" not in (output / "visibility.log").read_text():
         raise RuntimeError(f"missing maintenance borrow tests in {output}")
 
 
@@ -183,7 +183,7 @@ def run(work, sources, copied, candidate, results, check_inputs):
             ))
     backend = candidate.split("-")[0].replace("2plsf", "two_plsf")
     tests = ["cargo", "+stable", "test", "--locked"]
-    conformance = tests + ["-p", "stm-conformance", "--features", "model,version64"]
+    conformance = tests + ["-p", "stm-conformance", "--features", "model,version32"]
     commands = [
         ["rustc", "+stable", "-Vv"], ["cargo", "+stable", "-V"],
         tests + ["-p", "stm-backends", "-p", "stm-host", "-p", "stm-alloc", "-p", "effect-stm-sync", "--all-features", "--lib"],

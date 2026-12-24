@@ -30,19 +30,19 @@ Z3 の有限モデルは16件のうち sat 8件・unsat 8件。Loom は基準の
 
 ### 再実行
 
-リポジトリのルートで実行する。既定と `version64` で同じ待機試験を実行できる。
+リポジトリのルートで実行する。既定と `version32` で同じ待機試験を実行できる。
 長時間の `exhaustive_` は対象外とした。
 
 ```sh
 set -eu
 cargo +stable test --locked -p stm-conformance --doc retry
-for features in '' version64
+for features in '' version32
 do
   cargo +stable test --locked -p stm-host --features "$features"
   cargo +stable test --locked -p stm-conformance --features "$features" \
     --test body_exit --test retry --test retry_async --test retry_maintenance
 done
-for features in model model,version64
+for features in model model,version32
 do
   cargo +stable test --locked -p stm-conformance --features "$features" \
     --test retry_history --test opacity -- --skip exhaustive_
@@ -227,6 +227,9 @@ fn main() {
 
 ## ホストでの待機コストの再現
 
+現行版では `version32` を追加して両幅を測る。スレッド間の待機は現行の標準型
+`tl2-bounded-64` を使う。以下の過去の測定値は変更していない。
+
 リポジトリのルートで実行する。基準の `65dc3b6` に[通常取引の計測例](../crates/stm-conformance/examples/retry_ordinary.rs)だけをコピーし、現在の同じ例と比較する。2本のバイナリは別のディレクトリでビルドする。Linux で `taskset -pc $$` と `lscpu` を確認し、例の CPU 0 と 2 を実行可能な別々の物理コアの番号に置き換える。
 
 ```sh
@@ -239,7 +242,7 @@ cp "$src" "$dir/base/$src"
 cargo +stable build --locked --release --manifest-path "$dir/base/Cargo.toml" \
   --target-dir "$dir/old" -p stm-conformance --features version64 --example retry_ordinary
 cargo +stable build --locked --release --target-dir "$dir/new" -p stm-conformance \
-  --features version64 --example retry_ordinary --example retry_cost
+  --features version32 --example retry_ordinary --example retry_cost
 rustc +stable -Vv
 taskset -pc $$
 lscpu -e=CPU,CORE,SOCKET

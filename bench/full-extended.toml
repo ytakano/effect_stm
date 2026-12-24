@@ -11,6 +11,6 @@ modes = ["throughput", "latency", "diagnostic"]
 cells = 1024
 read_cap = 17
 write_cap = 8
-version_bits = 32
+version_bits = 64
 ordering = "seq_cst"
 backoff = "none"

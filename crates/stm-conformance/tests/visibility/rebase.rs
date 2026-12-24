@@ -1,7 +1,7 @@
 use super::*;
 
-const VERSION_FEATURE: &str = if cfg!(feature = "version64") {
-    ", \"version64\""
+const VERSION_FEATURE: &str = if cfg!(feature = "version32") {
+    ", \"version64\", \"version32\""
 } else {
     ""
 };
@@ -21,18 +21,21 @@ fn check_borrow(
         package.check_source(&format!("live_{label}"), live, Some(("E0502", name)));
     };
     check(case, &finished, &live);
-    if cfg!(feature = "version64") {
-        let wide = |code: &str| {
+    if cfg!(feature = "version32") {
+        let narrow = |code: &str| {
             code.replace(
                 &format!("use stm_backends::{backend};"),
-                &format!("use stm_backends::{backend}Wide as {backend};"),
+                &format!("use stm_backends::v32::{backend};"),
             )
         };
-        let finished = wide(&finished);
-        check(&format!("wide_{case}"), &finished, &wide(&live));
+        check(
+            &format!("narrow_{case}"),
+            &narrow(&finished),
+            &narrow(&live),
+        );
         if finish.contains("m::Context") {
             // Keep the store and bound call wide, then supply the narrow context.
-            let mixed = finished.replace("m::Context::<", "m::Context::<stm_backends::");
+            let mixed = finished.replace("m::Context::<", "m::Context::<stm_backends::v32::");
             package.check_source(
                 &format!("mixed_context_{case}"),
                 &mixed,
@@ -327,7 +330,7 @@ fn main() {}
     }
 }
 
-#[cfg(feature = "version64")]
+#[cfg(feature = "version32")]
 #[test]
 fn version_width_is_part_of_the_store_scratch_and_cell_types() {
     let package = Package::new();
@@ -337,15 +340,15 @@ fn version_width_is_part_of_the_store_scratch_and_cell_types() {
     let spi = crates.join("stm-spi");
     let mut text = fs::read_to_string(&manifest).unwrap();
     text.push_str(&format!(
-        "stm-backends = {{ path = {backends:?}, features = [\"all-backends\", \"version64\"] }}\nstm-spi = {{ path = {spi:?} }}\n"
+        "stm-backends = {{ path = {backends:?}, features = [\"all-backends\", \"version64\", \"version32\"] }}\nstm-spi = {{ path = {spi:?} }}\n"
     ));
     fs::write(manifest, text).unwrap();
     let source = r#"
 use stm_backends::*;
 use stm_spi::{Backend, Rebase};
 fn main() {
-    type Narrow = NAME;
-    type Wide = NAMEWide;
+    type Narrow = v32::NAME;
+    type Wide = NAME;
     let mut store = Wide::init([1]);
     let mut scratch = Wide::scratch::<1, 1>();
     CELL_CHECK

@@ -23,16 +23,16 @@ macro_rules! all_backends {
         $check::<Dcotl>($($arg),*);
         $check::<TwoPlsf>($($arg),*);
         $check::<Multiverse>($($arg),*);
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        $check::<stm_backends::SsStmWide>($($arg),*);
-        $check::<stm_backends::SsStmBaseWide>($($arg),*);
-        $check::<stm_backends::Tl2Wide>($($arg),*);
-        $check::<stm_backends::NorecWide>($($arg),*);
-        $check::<stm_backends::DctlWide>($($arg),*);
-        $check::<stm_backends::DcotlWide>($($arg),*);
-        $check::<stm_backends::TwoPlsfWide>($($arg),*);
-        $check::<stm_backends::MultiverseWide>($($arg),*);
+        $check::<stm_backends::v32::SsStm>($($arg),*);
+        $check::<stm_backends::v32::SsStmBase>($($arg),*);
+        $check::<stm_backends::v32::Tl2>($($arg),*);
+        $check::<stm_backends::v32::Norec>($($arg),*);
+        $check::<stm_backends::v32::Dctl>($($arg),*);
+        $check::<stm_backends::v32::Dcotl>($($arg),*);
+        $check::<stm_backends::v32::TwoPlsf>($($arg),*);
+        $check::<stm_backends::v32::Multiverse>($($arg),*);
     }
     }
 }
@@ -664,14 +664,14 @@ fn seglist_sizes_and_exact_budget() {
     check::<DcotlWithCounters>();
     check::<TwoPlsfWithCounters>();
     check::<MultiverseWithCounters>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        check::<stm_backends::SsStmWideWithCounters>();
-        check::<stm_backends::Tl2WideWithCounters>();
-        check::<stm_backends::NorecWideWithCounters>();
-        check::<stm_backends::DctlWideWithCounters>();
-        check::<stm_backends::DcotlWideWithCounters>();
-        check::<stm_backends::TwoPlsfWideWithCounters>();
-        check::<stm_backends::MultiverseWideWithCounters>();
+        check::<stm_backends::v32::SsStmWithCounters>();
+        check::<stm_backends::v32::Tl2WithCounters>();
+        check::<stm_backends::v32::NorecWithCounters>();
+        check::<stm_backends::v32::DctlWithCounters>();
+        check::<stm_backends::v32::DcotlWithCounters>();
+        check::<stm_backends::v32::TwoPlsfWithCounters>();
+        check::<stm_backends::v32::MultiverseWithCounters>();
     }
 }

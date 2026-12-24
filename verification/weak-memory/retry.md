@@ -77,7 +77,7 @@ DCTL・DCOTL は同一時刻の競合で試行上限に達し得る。この2方
 
 ```sh
 cargo +stable test --locked -p stm-conformance --features model --test retry_history -- --nocapture --skip exhaustive_
-cargo +stable test --locked -p stm-conformance --features model,version64 --test retry_history -- --nocapture --skip exhaustive_
+cargo +stable test --locked -p stm-conformance --features model,version32 --test retry_history -- --nocapture --skip exhaustive_
 ```
 
 SW9 の表は2番目の実行で、1番目の構成を含む。通常のワークスペース試験では Global Lock を使う。

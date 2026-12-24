@@ -1,5 +1,6 @@
 use super::*;
 use crate::controlled::{Overlap, generate};
+use crate::input::backend;
 use std::sync::{
     Barrier,
     atomic::{AtomicU32, Ordering::SeqCst},
@@ -371,7 +372,7 @@ fn sampled_failures_and_retried_requests_keep_independent_denominators() {
     let mut inputs = generate(c, 301, 3).unwrap();
     inputs[0][1].limit = 0;
     let job = Job {
-        backend: SsStm::ID.into(),
+        backend: backend::SS_STM.into(),
         writer_id_bits: None,
         attempts: Some(8),
     };
@@ -527,7 +528,7 @@ fn monitor_precedes_start_and_follows_last_response() {
     };
     let inputs = generate(c, 301, 8).unwrap();
     let job = Job {
-        backend: SsStm::ID.into(),
+        backend: backend::SS_STM.into(),
         attempts: Some(8),
         writer_id_bits: None,
     };

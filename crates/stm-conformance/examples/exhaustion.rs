@@ -215,8 +215,8 @@ fn main() {
 #[test]
 fn owner_scenarios() {
     main();
-    #[cfg(feature = "version64")]
-    fixed::<model::Tl2Wide<Short<1>>>(Recovery::RebaseOnce, true);
+    #[cfg(feature = "version32")]
+    fixed::<stm_backends::v32::model::Tl2<Short<1>>>(Recovery::RebaseOnce, true);
 }
 
 #[test]

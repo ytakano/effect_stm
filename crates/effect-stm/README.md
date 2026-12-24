@@ -78,7 +78,25 @@ TL2 だけを利用する場合は依存設定を次のように変更し、上�
 `counter::Stm::<Tl2>::new()?` に置き換えます。ワーカーと取引の呼び方は同じです。
 
 ```toml
-effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["tl2"] }
+effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["tl2", "version64"] }
+```
+
+既定機能を無効にするライブラリでは、他の依存が `version32` を有効にしても
+`Tl2` を使えるよう、上の例のように `version64` を明示してください。
+
+### 版管理語の幅を選ぶ
+
+Global Lock を除く標準型は64ビットの版管理語を使います。共有値は両幅とも `AtomicU32` です。
+版幅を指定しない場合も64ビットになります。従来の `backends::SsStmWide` は `SsStm` の別名です。
+既定に `version32` を追加すれば、同じバイナリで `SsStm` と `SsStm32` を別々のストアに使えます。
+`prelude` からも `SsStm32`、`Tl232` などの32ビット型を取得できます。
+
+`counter::new()` は両幅が有効な場合も64ビット版を使います。64ビット atomic のない環境では
+次の設定で32ビット版だけを有効にします。この場合は `counter::new()` が `SsStm32` を使い、
+`SsStm` は公開されません。
+
+```toml
+effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["ss-stm", "version32"] }
 ```
 
 ## 実行環境と追加機能
@@ -88,7 +106,8 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 | `alloc` | `effect_stm::alloc` で区画の追加、回収、動的コンテナを管理 |
 | `std` | `alloc` と `delegation`、[待機ポート](../../docs/retry.md) `effect_stm::host::HostWait` |
 | `delegation` | `alloc` と[同期](../stm-delegation/README.md)・[非同期](../../docs/async_delegation.md)の要求委譲。`no_std` でも `Runtime` と `AsyncRuntime` を利用可能 |
-| `version64` | [64ビット版管理](../../docs/version_width.md)に対応する型を追加 |
+| `version64`（既定） | [64ビット版管理](../../docs/version_width.md)の標準型と `Wide` 別名 |
+| `version32` | 32ビット版管理の型を追加 |
 | `explicit-layout` | [明示レイアウト](../../docs/typed_layout.md) と領域ハンドル |
 | `free-list`、`indexed`、`bitmap`、`hierarchical-bitmap`、`worker-free-list` | 明示レイアウトの Pool の空き管理方式 |
 

@@ -303,22 +303,22 @@ fn generated_retry_reloads_the_recycled_root() {
     reuse_during_read::<stm_backends::model::SsStm<Recorder>>();
     reuse_during_read::<Tl2<Recorder>>();
     reuse_during_read::<Norec<Recorder>>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        reuse_during_read::<stm_backends::model::SsStmWide<Recorder>>();
-        reuse_during_read::<Tl2Wide<Recorder>>();
-        reuse_during_read::<NorecWide<Recorder>>();
+        reuse_during_read::<stm_backends::v32::model::SsStm<Recorder>>();
+        reuse_during_read::<stm_backends::v32::model::Tl2<Recorder>>();
+        reuse_during_read::<stm_backends::v32::model::Norec<Recorder>>();
     }
     reuse_during_read::<Dctl<Recorder>>();
     reuse_during_read::<Dcotl<Recorder>>();
     reuse_during_read::<TwoPlsf<Recorder>>();
     reuse_during_read::<Multiverse<Recorder>>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        reuse_during_read::<DctlWide<Recorder>>();
-        reuse_during_read::<DcotlWide<Recorder>>();
-        reuse_during_read::<TwoPlsfWide<Recorder>>();
-        reuse_during_read::<MultiverseWide<Recorder>>();
+        reuse_during_read::<stm_backends::v32::model::Dctl<Recorder>>();
+        reuse_during_read::<stm_backends::v32::model::Dcotl<Recorder>>();
+        reuse_during_read::<stm_backends::v32::model::TwoPlsf<Recorder>>();
+        reuse_during_read::<stm_backends::v32::model::Multiverse<Recorder>>();
     }
 }
 
@@ -345,7 +345,7 @@ fn two_plsf_root_reader_prevents_reuse_until_it_finishes() {
         }))
     );
     assert!(events.contains(&Event::Wrote(Ok(()))));
-    assert!(events.contains(&Event::Atomic(Step::Store(1))));
+    assert!(events.contains(&Event::Atomic(Step::Store64(1))));
     assert_eq!(snapshot(&db), state.image());
     assert_eq!(reader.read(21), Ok(5));
     reader.commit().unwrap();

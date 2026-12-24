@@ -101,7 +101,7 @@ impl Schedule {
         let cfg: Config = toml::from_str(source)?;
         ensure!(
             cfg.backend == "tl2-bounded"
-                && cfg.version_bits == 32
+                && cfg.version_bits == 64
                 && cfg.ordering == "seq_cst"
                 && cfg.workers == 1
                 && cfg.max_attempts == 1
@@ -286,7 +286,7 @@ pub(super) fn command(args: &[String]) -> Result<()> {
     ensure!(
         !cfg!(any(
             feature = "diagnostic",
-            feature = "version64",
+            feature = "version32",
             feature = "explicit-layout"
         )),
         "use --features codegen-evaluation alone"

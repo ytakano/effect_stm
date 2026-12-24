@@ -27,9 +27,9 @@ def build(arch, base, width):
     print(f"{target}, {width}-bit versions", flush=True)
     target_dir = HERE / "target"
     features = ()
-    if width == 64:
-        target_dir /= "version64"
-        features = ("--features", "version64")
+    if width == 32:
+        target_dir /= "version32"
+        features = ("--features", "version32")
     cargo = ("cargo", "+stable")
     flags = ("--locked", "--release", "--target", target, "--target-dir", target_dir, *features)
     run(*cargo, "clippy", "--lib", *flags, "--", "-D", "warnings")

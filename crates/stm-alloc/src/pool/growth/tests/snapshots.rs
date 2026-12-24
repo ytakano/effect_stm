@@ -159,11 +159,11 @@ fn validated_prefix_lives_until_cleanup_and_late_registration_cannot_revive_it()
     handoff::<stm_backends::SsStm>();
     handoff::<Tl2>();
     handoff::<Norec>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        handoff::<stm_backends::SsStmWide>();
-        handoff::<Tl2Wide>();
-        handoff::<NorecWide>();
+        handoff::<stm_backends::v32::SsStm>();
+        handoff::<stm_backends::v32::Tl2>();
+        handoff::<stm_backends::v32::Norec>();
     }
     handoff::<Dctl>();
     handoff::<Dcotl>();
@@ -304,6 +304,7 @@ fn saturated_pin_count_and_read_failure_do_not_leak_resources() {
 
 #[test]
 fn quiescent_owner_reclaims_before_reset_and_resumes_with_the_same_history() {
+    let bytes = (6 * size_of::<<Tl2 as SegmentedBackend>::Cell>()) as u64;
     let mut db = Db::<Tl2>::try_new([0; WORDS], 2, budget::<Tl2>()).unwrap();
     let mut scratch = Tl2::scratch::<1, 1>();
     let mut tx = db.begin(&mut scratch).unwrap();
@@ -313,7 +314,7 @@ fn quiescent_owner_reclaims_before_reset_and_resumes_with_the_same_history() {
     let mut trim = Db::<Tl2>::trim_manager::<22, 7>(Policy::max_attempts(1).unwrap(), 2).unwrap();
     assert_eq!(
         db.try_trim(&mut trim, Spare::None).result,
-        Ok(TrimOutcome::Retired { id: 1, bytes: 48 })
+        Ok(TrimOutcome::Retired { id: 1, bytes })
     );
     drop(pinned);
     let before = values(&db);
@@ -324,7 +325,7 @@ fn quiescent_owner_reclaims_before_reset_and_resumes_with_the_same_history() {
     assert_eq!(values(&db), before);
     assert_eq!(
         db.try_reclaim(),
-        Ok(Some(TrimOutcome::Removed { id: 1, bytes: 48 }))
+        Ok(Some(TrimOutcome::Removed { id: 1, bytes }))
     );
     db.rebase().unwrap();
     assert!(db.resume_growth().unwrap().is_none());

@@ -113,8 +113,8 @@ def schedule(o):
         require(full and o["workers"] in (1, 2, 4, 7), "select workers only for a full plan")
     for identity in o["ids"]:
         for bits in o["widths"]:
-            if identity == "global" and bits != 32:
-                excluded.append("global is width-independent and represented by 32")
+            if identity == "global" and bits != max(o["widths"]):
+                excluded.append("global is width-independent and represented by 64")
                 continue
             for mode in o["modes"]:
                 for workload in workloads:
@@ -347,7 +347,7 @@ def validate(m, g, records, *, compact=False):
         identity = [e["programs"], e["layout"]]
         require(e["backend"] == spec["backend"] and e["bits"] == spec["bits"], "measured configuration")
         if "store" in spec:
-            suffix = "-64" if g["bits"] == 64 else ""
+            suffix = "-64" if g["bits"] == 64 and g["candidate"] != "global" else ""
             if g["mode"] == "diagnostic" and g["candidate"] != "global":
                 suffix += "-diagnostic"
             require(e["cpus"] == spec["cpus"] and e["backend_id"] == spec["backend"] + suffix,

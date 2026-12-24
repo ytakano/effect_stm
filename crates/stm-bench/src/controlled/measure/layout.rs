@@ -1,6 +1,7 @@
 //! Reconstruct the same addresses on replay using backend-provided offsets.
 //! The generated fixed Stm is repr(transparent) over the backend store.
 use super::*;
+use crate::input::backend;
 use serde_json::Value;
 use std::ptr::from_ref;
 
@@ -44,23 +45,34 @@ fn validate(layout: &Layout, c: Condition, job: &Job, mode: Mode, q: usize) -> R
             };
             (
                 size_of::<<$ty as Backend>::Store<N>>(),
+                align_of::<<$ty as Backend>::Store<N>>(),
                 scratch,
                 Some(<$ty>::cell_offsets::<N> as Offsets),
             )
         }};
     }
     let mutex_scratch = if mode == Mode::Diagnostic { 16 } else { 0 };
-    let (bytes, scratch, offsets) = match job.backend.as_str() {
+    let (bytes, alignment, scratch, offsets) = match job.backend.as_str() {
         GlobalLock::ID => backend!(GlobalLock, GlobalLock),
-        Tl2::ID => backend!(Tl2, Tl2WithCounters),
-        Norec::ID => backend!(Norec, NorecWithCounters),
-        Dctl::ID => backend!(Dctl, DctlWithCounters),
-        Dcotl::ID => backend!(Dcotl, DcotlWithCounters),
-        TwoPlsf::ID => backend!(TwoPlsf, TwoPlsfWithCounters),
-        Multiverse::ID => backend!(Multiverse, MultiverseWithCounters),
-        SsStm::ID if mode != Mode::Diagnostic => backend!(SsStm, SsStm),
-        "mutex-single" => (size_of::<Single>(), mutex_scratch, None),
-        "mutex-sharded" => (size_of::<Sharded>(), mutex_scratch, None),
+        backend::TL2 => backend!(Tl2, Tl2WithCounters),
+        backend::NOREC => backend!(Norec, NorecWithCounters),
+        backend::DCTL => backend!(Dctl, DctlWithCounters),
+        backend::DCOTL => backend!(Dcotl, DcotlWithCounters),
+        backend::TWO_PLSF => backend!(TwoPlsf, TwoPlsfWithCounters),
+        backend::MULTIVERSE => backend!(Multiverse, MultiverseWithCounters),
+        backend::SS_STM if mode != Mode::Diagnostic => backend!(SsStm, SsStm),
+        "mutex-single" => (
+            size_of::<Single>(),
+            align_of::<Single>(),
+            mutex_scratch,
+            None,
+        ),
+        "mutex-sharded" => (
+            size_of::<Sharded>(),
+            align_of::<Sharded>(),
+            mutex_scratch,
+            None,
+        ),
         _ => bail!("unknown layout backend"),
     };
     let base = layout.base;
@@ -74,7 +86,7 @@ fn validate(layout: &Layout, c: Condition, job: &Job, mode: Mode, q: usize) -> R
     );
     let sharded = job.backend == "mutex-sharded";
     ensure!(
-        base != 0 && base.is_multiple_of(if sharded { 64 } else { 4 }),
+        base != 0 && base.is_multiple_of(alignment),
         "misaligned store"
     );
     let end = base

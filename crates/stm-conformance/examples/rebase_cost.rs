@@ -112,8 +112,20 @@ fn cycle<S: Sync, C: Send>(
 fn delayed_clock<B: Backend>() -> bool {
     matches!(
         B::ID.strip_suffix("-64").unwrap_or(B::ID),
-        Dctl::ID | Dcotl::ID
+        "dctl-bounded" | "dcotl-bounded"
     )
+}
+
+#[test]
+fn only_deferred_clock_readers_advance_the_clock() {
+    assert!(delayed_clock::<Dctl>() && delayed_clock::<Dcotl>());
+    assert!(!delayed_clock::<Tl2>());
+    #[cfg(feature = "version32")]
+    {
+        use stm_backends::v32;
+        assert!(delayed_clock::<v32::Dctl>() && delayed_clock::<v32::Dcotl>());
+        assert!(!delayed_clock::<v32::Tl2>());
+    }
 }
 
 fn fixed<B: Rebase, const N: usize>(workers: usize) -> [u128; 3] {
@@ -266,17 +278,20 @@ fn main() {
         sizes::<TwoPlsf>(workers, None);
         sizes::<Dctl>(workers, Some(Dctl::WRITER_ID_BITS));
         sizes::<Dcotl>(workers, Some(Dcotl::WRITER_ID_BITS));
-        #[cfg(feature = "version64")]
+        #[cfg(feature = "version32")]
         {
-            use stm_backends::{
-                DcotlWide, DctlWide, MultiverseWide, NorecWide, Tl2Wide, TwoPlsfWide,
-            };
-            sizes::<Tl2Wide>(workers, None);
-            sizes::<NorecWide>(workers, None);
-            sizes::<MultiverseWide>(workers, None);
-            sizes::<TwoPlsfWide>(workers, None);
-            sizes::<DctlWide>(workers, Some(DctlWide::WRITER_ID_BITS));
-            sizes::<DcotlWide>(workers, Some(DcotlWide::WRITER_ID_BITS));
+            sizes::<stm_backends::v32::Tl2>(workers, None);
+            sizes::<stm_backends::v32::Norec>(workers, None);
+            sizes::<stm_backends::v32::Multiverse>(workers, None);
+            sizes::<stm_backends::v32::TwoPlsf>(workers, None);
+            sizes::<stm_backends::v32::Dctl>(
+                workers,
+                Some(stm_backends::v32::Dctl::WRITER_ID_BITS),
+            );
+            sizes::<stm_backends::v32::Dcotl>(
+                workers,
+                Some(stm_backends::v32::Dcotl::WRITER_ID_BITS),
+            );
         }
     }
 }

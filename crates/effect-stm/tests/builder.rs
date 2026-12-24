@@ -8,7 +8,10 @@ use effect_stm::{
     prelude::*,
 };
 
+#[cfg(any(feature = "version64", not(feature = "version32")))]
 type DefaultBackend = SsStm;
+#[cfg(all(feature = "version32", not(feature = "version64")))]
+type DefaultBackend = SsStm32;
 
 stm_module! {
     pub mod journal {

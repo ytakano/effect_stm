@@ -29,8 +29,8 @@
 ```sh
 cargo +stable test --locked -p stm-conformance --test common --test transfer --test sequential
 cargo +stable test --locked -p stm-conformance --test shared --test shared_model --test shared_storage
-cargo +stable test --locked -p stm-conformance --features version64 --test or_else --test or_else_wait --test selective --test attempt_access
-cargo +stable test --locked -p stm-conformance --features model,version64 --test retry_history -- --skip exhaustive_
+cargo +stable test --locked -p stm-conformance --features version32 --test or_else --test or_else_wait --test selective --test attempt_access
+cargo +stable test --locked -p stm-conformance --features model,version32 --test retry_history -- --skip exhaustive_
 cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 cargo +stable test --locked -p stm-bench --test cli
 ```
@@ -46,7 +46,7 @@ cargo +stable test --locked -p stm-bench --test cli
 [バックエンド単体](../stm-backends/src/ss_stm/tests.rs)で先読み、ログ容量、ロック失敗、検証、解放、
 版枯渇と保守を検査する。[バックオフ](tests/common/backoff.rs)では経路長、読取接頭辞、書込上限、
 予算、競合後の呼出順を確認する。固定長の比較用の一覧には `SsStm` と `SsStmBase` を加え、
-`version64` で両方の Wide 型も検査する。区画版も両幅を検査する。固定9負荷の対象方式は従来どおり。
+`version32` で両方式の32ビット型も検査する。区画版も両幅を検査する。固定9負荷の対象方式は従来どおり。
 
 [委譲試験](../stm-delegation/src/tests.rs)は両構成で ID の再利用、受付の競合、返信、panic を検査する。
 [生成した要求の引渡し](../stm-delegation/src/runtime/handoff.rs)は競合箇所と担当者を制御し、
@@ -63,11 +63,11 @@ cargo +stable test --locked -p stm-delegation
 cargo +stable test --locked -p stm-delegation --no-default-features
 cargo +stable test --locked -p effect-stm --features delegation
 cargo +stable test --locked -p stm-delegation --features wait-timing
-cargo +stable test --locked -p stm-conformance --features version64 \
+cargo +stable test --locked -p stm-conformance --features version32 \
   --test common --test transfer --test sequential --test rebase --test selective \
   --test dispatch --test shared_dispatch --test delegation
-cargo +stable test --locked -p stm-conformance --features version64 --test visibility rebase
-cargo +stable test --locked -p stm-conformance --features model,version64 --test opacity -- --skip exhaustive_
+cargo +stable test --locked -p stm-conformance --features version32 --test visibility rebase
+cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity -- --skip exhaustive_
 mkdir -p target/stm-audit
 for target in x86_64-unknown-none aarch64-unknown-none
 do
@@ -76,7 +76,7 @@ do
   cargo +stable check --locked --target "$target" -p effect-stm --no-default-features --features delegation,all-backends
   cargo +stable tree --locked --target "$target" -p effect-stm --features delegation \
     --edges normal,no-proc-macro --format '{p} [{f}]'
-  for feature in ss-stm all-backends ss-stm,stm-backends/version64 all-backends,stm-backends/version64
+  for feature in ss-stm all-backends ss-stm,stm-backends/version32 all-backends,stm-backends/version32
   do
     cargo +stable check --locked --target "$target" --no-default-features \
       -p stm-workloads -p stm-backends --features "stm-backends/$feature"
@@ -110,32 +110,32 @@ cargo +stable tree --locked -p stm-delegation --edges normal,no-proc-macro
 cargo +stable test --locked -p stm-ir -p stm-compiler --test repeat
 cargo +stable test --locked -p stm-compiler --test repeat_codegen
 cargo +stable test --locked -p stm-conformance --test differential -- long::
-cargo +stable test --locked -p stm-conformance --features version64 --test long_transactions
-cargo +stable test --locked --release -p stm-conformance --features version64 --test differential -- long::
-cargo +stable test --locked -p stm-conformance --features model,version64 --test opacity -- long:: --skip exhaustive_
+cargo +stable test --locked -p stm-conformance --features version32 --test long_transactions
+cargo +stable test --locked --release -p stm-conformance --features version32 --test differential -- long::
+cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity -- long:: --skip exhaustive_
 ```
 
 [検証記録](../../docs/long_transactions_validation.md)にスタックとコードサイズ、QEMU の再実行手順を示す。
 
 ## 版幅ごとの回帰試験
 
-`version64` で既存の型に Wide 型を加える。Global Lock は共通。
-固定長 Pool の基準12組では、4種類の空き管理と TL2・NOrec の組を64ビット版でも繰り返す。
+`version32` を有効にすると、既定の64ビット型に加えて `stm_backends::v32` の32ビット型も検査する。Global Lock は共通。
+固定長 Pool の基準12組では、4種類の空き管理と TL2・NOrec の組を32ビット版でも繰り返す。
 区画版の5種類の空き管理と6方式の排他保守では、全区画を同じ幅で扱う。
 `wide` は大きなセル数で C09 を繰り返す独立の feature である。
 
 ```sh
 set -eu
 cargo +stable test --locked -p stm-backends --all-features
-cargo +stable test --locked -p stm-alloc --features version64 --lib
-cargo +stable test --locked -p stm-conformance --features version64 \
+cargo +stable test --locked -p stm-alloc --features version32 --lib
+cargo +stable test --locked -p stm-conformance --features version32 \
   --test shared --test shared_model --test shared_storage \
   --test common --test transfer --test sequential --test pool_matrix --test differential \
   --test rebase --test seglist --test segmented --test segmented_matrix \
   --test typed_layout --test growth --test long_transactions
-cargo +stable test --locked -p stm-conformance --features version64 --test visibility rebase
-cargo +stable test --locked --release -p stm-conformance --features version64 --test differential
-cargo +stable test --locked -p stm-conformance --features model,version64 --test opacity -- --skip exhaustive_
+cargo +stable test --locked -p stm-conformance --features version32 --test visibility rebase
+cargo +stable test --locked --release -p stm-conformance --features version32 --test differential
+cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity -- --skip exhaustive_
 ```
 
 有限探索では下記の32ビット版と同じ交代回数、打切り、接頭辞検査を使う。
@@ -152,7 +152,7 @@ VW4 の比較では、両幅に共通する6方式の履歴から実行順と完
 割込みを組み合わせた探索に、両側で書込み後に交代する各方式4件を加えている。
 この件数は指定の上限内の探索に限られる。
 
-固定長・区画版・保守前後の履歴は方式 ID ごとに保存する。既定の型と区別するため64ビット型の ID は
+固定長・区画版・保守前後の履歴は方式 ID ごとに保存する。64ビット型の ID は
 `-64` で終わる。出力先が重なる探索は同時に起動しない。例えば TL2 の64ビット版は次のように1行ずつ再生する。
 
 ```sh
@@ -164,19 +164,19 @@ do
     rebase) dir=stm-rebase-opacity; test_name=explore::segmented::rebase::replay_rebase_tl2_wide ;;
   esac
   STM_REPLAY="$(grep -m1 -v '^#' "target/$dir/tl2-bounded-64.txt")" \
-    cargo +stable test --locked -p stm-conformance --features model,version64 --test opacity \
+    cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     "$test_name" -- --exact --ignored --nocapture
 done
 ```
 
 [実装計画第9.3節](../../plan/rust_stm_implementation_plan.md#93-ciと測定のコマンド仕様)の
-単独方式と全方式の構成を `version64` の有無で検査する。下記は Stable の各ターゲットが導入済みのときの例。
+単独方式と全方式を64ビット単独、32ビット単独、両幅の3構成で検査する。下記は Stable の各ターゲットが導入済みのときの例。
 
 ```sh
 set -eu
-for extra in '' ,version64
+for extra in '' ,version32 ,version32,version64
 do
-  for feature in global-try tl2-bounded norec-bounded dctl-bounded dcotl-bounded 2plsf-bounded multiverse-bounded all-backends
+  for feature in ss-stm global-try tl2-bounded norec-bounded dctl-bounded dcotl-bounded 2plsf-bounded multiverse-bounded all-backends
   do
     cargo +stable test --locked -p stm-backends --no-default-features --features "$feature$extra"
     for target in x86_64-unknown-none aarch64-unknown-none
@@ -185,9 +185,9 @@ do
     done
   done
 done
-cargo +stable check --locked -p stm-backends --target thumbv7em-none-eabi --features all-backends
+cargo +stable check --locked -p stm-backends --target thumbv7em-none-eabi --no-default-features --features all-backends,version32
 if cargo +stable check --locked -p stm-backends --target thumbv7em-none-eabi \
-    --features all-backends,version64 2>target/version64-negative.log
+    --features all-backends 2>target/version64-negative.log
 then
   exit 1
 fi
@@ -206,22 +206,24 @@ grep -F 'version64 requires 64-bit atomic operations' target/version64-negative.
 それぞれ 1 ステップとして進める。通信やローカル計算は選択の対象外とする。
 各ケースの交代回数ごとに最初の選択列を自動再生し、履歴・要求結果・最終値を照合する。
 個別に確認するには、記録した行を `STM_REPLAY` に指定する。
+以下で方式 ID に `-64` がない例は32ビット版の履歴を使う。
+従来の再生試験名を維持するため、32ビット版の再生には `version32` を指定する。
 
 ```sh
 STM_REPLAY="$(grep '^c05 ' target/stm-opacity/global-try.txt | head -n 1)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_global -- --ignored --nocapture
 STM_REPLAY="$(grep '^c05 ' target/stm-opacity/tl2-bounded.txt | head -n 1)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_tl2 -- --ignored --nocapture
 STM_REPLAY="$(grep '^c05 ' target/stm-opacity/norec-bounded.txt | head -n 1)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_norec -- --ignored --nocapture
 ```
 
-TL2 では時計と版付きロックの読取も `Load` として 1 ステップずつ実行する。
+TL2 では時計と版付きロックの読取も `Load`（64ビット版は `Load64`） として 1 ステップずつ実行する。
 C10 では更新先のロック取得直後に保持者を止め、同じセルの読取競合を確認する。
-NOrec では番号の読取を `Load`、既読値の再検証と候補の再読をそれぞれ `Candidate` として記録する。
+NOrec では番号の読取を `Load`（64ビット版は `Load64`）、既読値の再検証と候補の再読をそれぞれ `Candidate` として記録する。
 C10 では更新者が CAS で奇数を取得した直後に止め、競合側が開始時に試行上限に達することを確認する。
 
 [DCTL](../stm-backends/README.md#dctl) と [DCOTL](../stm-backends/README.md#dcotl) は
@@ -256,11 +258,11 @@ DCOTL の例はワーカー0の9ステップ目の `ReadOut` の直後にワー�
 ```sh
 cargo +stable test --locked -p stm-backends --no-default-features --features dctl-bounded
 STM_REPLAY="$(grep -Em1 '^writer-aba 1{6}0+1+$' target/stm-opacity/deferred-dctl-bounded.txt)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_dctl -- --ignored --nocapture
 cargo +stable test --locked -p stm-backends --no-default-features --features dcotl-bounded
 STM_REPLAY="$(grep -Em1 '^read-own-overwritten 0{9}1+0+$' target/stm-opacity/overwrite-dcotl-bounded.txt)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_dcotl -- --ignored --nocapture
 ```
 
@@ -279,7 +281,7 @@ C05〜C07 は、読取後に止まった試行が読取ロックを保持する�
 ```sh
 cargo +stable test --locked -p stm-backends --no-default-features --features 2plsf-bounded
 STM_REPLAY="$(grep -Em1 '^upgrade-priority 0{10}1{18}0+1+$' target/stm-opacity/locks-2plsf-bounded.txt)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_2plsf -- --ignored --nocapture
 ```
 
@@ -300,7 +302,7 @@ cargo +stable test --locked -p stm-backends --no-default-features --features mul
 for scenario in old-pair old-abort switch-update
 do
   STM_REPLAY="$(grep -Em1 "^$scenario 0{11}1+0+$" target/stm-opacity/versioned-multiverse-bounded.txt)" \
-    cargo +stable test --locked -p stm-conformance --features model --test opacity \
+    cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
       replay_multiverse -- --ignored --nocapture || exit 1
 done
 ```
@@ -324,7 +326,7 @@ done
 `--release` でも同じ検査を行う。`--test sequential` は各方式と独立モデルで
 100 seed × 1,000 要求を実行し、試験専用の SPI ラッパーから毎回全セルを再読する。
 
-拡張取引の有限探索も `--features model --test opacity` で実行する。
+拡張取引の有限探索も `--features model,version32 --test opacity` で実行する。
 `target/stm-opacity/<試験名>-<方式ID>.txt` にセル数、操作数上限、初期値、選択列、
 完了件数と打切り件数を残す。交代上限、失敗接頭辞の記録と再生は標準試験と共通。
 例えば `bits-global-try.txt` の `bit-flip` 行を `STM_REPLAY` に指定すると同じビットを
@@ -361,14 +363,14 @@ cargo +stable test --locked -p stm-conformance --test opacity m6_bit_flip_withou
 
 有限探索では初期値 `[0]` の1セルに対して2ワーカーがそれぞれビット31を反転する。
 各1試行、読書き合計最大2回、途中交代最大2回。中止・実行中を含む全接頭辞を検査する。
-上記の `--features model --test opacity` の全件実行後、`bits-<方式ID>.txt` で
+上記の `--features model,version32 --test opacity` の全件実行後、`bits-<方式ID>.txt` で
 `completed`、`cutoff=0`、`shortest_failure=None` と選択列を確認する。
 反例があれば `bits-<方式ID>.failure.txt` の先頭行を `STM_REPLAY` に渡し、続く
 `prefix` と履歴から最短の失敗接頭辞を調べる。例として TL2 の1列を再生する。
 
 ```sh
 STM_REPLAY="$(grep -m1 '^bit-flip ' target/stm-opacity/bits-tl2-bounded.txt)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
 
@@ -409,7 +411,7 @@ FIFO の並行履歴は長さ3の有限探索で確認する。初期5セルは 
 
 ```sh
 STM_REPLAY="$(grep -m1 '^ring-wrap ' target/stm-opacity/ring-norec-bounded.txt)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_norec -- --ignored --nocapture
 ```
 
@@ -447,7 +449,7 @@ cargo +stable test --locked -p stm-conformance --test opacity -- \
 
 ```sh
 STM_REPLAY="$(grep -m1 '^sum8-fill8 ' target/stm-opacity/loops-tl2-bounded.txt)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
 
@@ -490,7 +492,7 @@ cargo +stable test --locked -p stm-conformance --test opacity -- --exact \
 
 ```sh
 STM_REPLAY="$(grep -m1 '^search-swap ' target/stm-opacity/nodes-tl2-bounded.txt)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
 
@@ -765,7 +767,7 @@ cargo +stable test --locked -p stm-conformance --features model --test opacity -
 
 ```sh
 STM_REPLAY="$(grep '^worker-successor ' target/stm-opacity/structures-tl2-bounded.txt | head -n 1)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
 
@@ -813,7 +815,7 @@ cargo +stable test --locked -p stm-conformance --test differential value_cases -
 cargo +stable test --locked -p stm-conformance --release --test differential value_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 STM_REPLAY="$(grep '^advance-discard ' target/stm-opacity/values-tl2-bounded.txt | head -n 1)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
 
@@ -854,7 +856,7 @@ cargo +stable test --locked -p stm-conformance --test differential quota_cases -
 cargo +stable test --locked -p stm-conformance --release --test differential quota_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 STM_REPLAY="$(grep '^quota-audited ' target/stm-opacity/quota-norec-bounded.txt | head -n 1)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_norec -- --ignored --nocapture
 ```
 
@@ -903,7 +905,7 @@ cargo +stable test --locked -p stm-conformance --test differential integer_cases
 cargo +stable test --locked -p stm-conformance --release --test differential integer_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 STM_REPLAY="$(grep '^integers-i64-rem ' target/stm-opacity/integers-tl2-bounded.txt | head -n 1)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
 
@@ -931,8 +933,8 @@ cargo +stable test --locked --release -p stm-conformance --test comparisons --te
 ```sh
 cargo +stable test --locked -p stm-conformance --test floating_point --test float_races
 cargo +stable test --locked -p stm-conformance --test differential float_
-cargo +stable test --locked -p stm-conformance --release --features version64 --test floating_point --test float_races --test differential
-cargo +stable test --locked -p stm-conformance --features model,version64 --test opacity floating -- --skip exhaustive_
+cargo +stable test --locked -p stm-conformance --release --features version32 --test floating_point --test float_races --test differential
+cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity floating -- --skip exhaustive_
 cargo +stable run --release --locked -p stm-conformance --example float_resources
 python3 -B verification/floating-point/verify.py
 ```
@@ -946,8 +948,8 @@ python3 -B verification/floating-point/verify.py
 全7方式の固定長・区画版、各語で交代する2試行の履歴、List と TreeMap の分岐を次のコマンドで検査する。
 
 ```sh
-cargo +stable test --locked -p stm-conformance --features version64 --test state_nodes --test container_match
-cargo +stable test --locked -p stm-conformance --features version64 --test opacity enum_nodes
+cargo +stable test --locked -p stm-conformance --features version32 --test state_nodes --test container_match
+cargo +stable test --locked -p stm-conformance --features version32 --test opacity enum_nodes
 ```
 
 ## 型付き Arena
@@ -1003,7 +1005,7 @@ cargo +stable test --locked -p stm-conformance --test differential reading_cases
 cargo +stable test --locked -p stm-conformance --release --test differential reading_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 STM_REPLAY="$(grep '^readings-fields ' target/stm-opacity/readings-tl2-bounded.txt | head -n 1)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
 
@@ -1086,7 +1088,7 @@ cargo +stable test --locked -p stm-conformance --test differential chain_cases -
 cargo +stable test --locked -p stm-conformance --release --test differential chain_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 STM_REPLAY="$(grep '^chains-worker-fields ' target/stm-opacity/chains-tl2-bounded.txt | head -n 1)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
 
@@ -1153,7 +1155,7 @@ cargo +stable test --locked -p stm-conformance --test differential catalog_cases
 cargo +stable test --locked -p stm-conformance --release --test differential catalog_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 STM_REPLAY="$(grep '^catalog-worker-successor ' target/stm-opacity/catalog-tl2-bounded.txt | head -n 1)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
 
@@ -1258,20 +1260,20 @@ cargo +stable test --locked -p stm-conformance --test differential sample_cases 
 cargo +stable test --locked -p stm-conformance --release --test differential sample_cases -- --show-output
 cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 STM_REPLAY="$(grep '^samples-worker-renew ' target/stm-opacity/samples-tl2-bounded.txt | head -n 1)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_tl2 -- --ignored --nocapture
 STM_REPLAY="$(grep '^samples-stack-bitmap ' target/stm-opacity/samples-stack-norec-bounded.txt | head -n 1)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_norec -- --ignored --nocapture
 STM_REPLAY="$(grep '^samples-failure-worker-invalid ' target/stm-opacity/samples-failure-tl2-bounded.txt | head -n 1)" \
-  cargo +stable test --locked -p stm-conformance --features model --test opacity \
+  cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
     replay_tl2 -- --ignored --nocapture
 ```
 
 ## I20 の7本のスタック
 
 [評価用 DSL](../stm-workloads/src/pool_eval.rs) と同じソースを試験用に生成し、
-7バックエンド × 空き管理5方式を32ビット版で検査する。固定部は
+7バックエンド × 空き管理5方式を64ビット版で検査する。固定部は
 `WorkerFreeList<7>` が20語、他方式が14語。通常取引の共通上限は K=87、R=34、W=15。
 
 ```sh
@@ -1566,7 +1568,7 @@ Global Lock と2PLSF では読者が root を保持する間に他者が更新�
 [区画版の保守を挟んだ検査](#区画版の保守を挟んだ検査) のコマンドで実行する。
 
 ```sh
-cargo +stable test --locked -p stm-conformance --features model --test opacity segmented:: \
+cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity segmented:: \
   -- --skip segmented::rebase::
 for entry in global:global-try tl2:tl2-bounded norec:norec-bounded \
   dctl:dctl-bounded dcotl:dcotl-bounded 2plsf:2plsf-bounded multiverse:multiverse-bounded
@@ -1575,8 +1577,8 @@ do
   file=target/stm-segmented-opacity/${entry#*:}.txt
   grep '^#' "$file"
   STM_REPLAY="$(grep -m1 '^inspect ' "$file")" \
-    cargo +stable test --locked -p stm-conformance --features model --test opacity \
-      "replay_segmented_$backend" -- --ignored --nocapture || exit 1
+    cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
+      "explore::segmented::replay_segmented_$backend" -- --exact --ignored --nocapture || exit 1
 done
 ```
 
@@ -1713,7 +1715,7 @@ Multiverse の前半敗者は保守後に登録するため、前半を固定し
 ```sh
 cargo +stable test --locked -p stm-conformance --test seglist
 cargo +stable test --locked -p stm-alloc --lib maintenance::
-cargo +stable test --locked -p stm-conformance --features model --test opacity segmented::rebase::
+cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity segmented::rebase::
 for backend in tl2 norec dctl dcotl 2plsf multiverse
 do
   for suffix in .txt .late.txt
@@ -1721,8 +1723,8 @@ do
     file=target/stm-rebase-opacity/$backend-bounded$suffix
     grep '^#' "$file"
     STM_REPLAY="$(grep -m1 -E '^(new-rollback|late-writers) ' "$file")" \
-      cargo +stable test --locked -p stm-conformance --features model --test opacity \
-        "replay_rebase_$backend" -- --ignored --nocapture || exit 1
+      cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity \
+        "explore::segmented::rebase::replay_rebase_$backend" -- --exact --ignored --nocapture || exit 1
   done
 done
 ```

@@ -162,6 +162,14 @@ def depth(value):
     return n
 
 
+def measured_id(backend):
+    # Match the physical IDs reported by layout.rs, even for logical probe names.
+    if backend in ("global-try", "mutex-single", "mutex-sharded"):
+        return backend
+    require(backend in BACKENDS or backend == "ss-stm", "unknown resource backend")
+    return backend + "-64"
+
+
 def pool_table(path):
     with path.open() as f:
         reader = csv.DictReader(f)
@@ -172,6 +180,7 @@ def pool_table(path):
     for row, key in zip(rows, expected, strict=True):
         require(tuple(row.values())[:-1] == key, "wrong Pool observation")
         depth(row["touched_bytes_below_return_address"])
+        row["measured_id"] = measured_id(row["backend"])
     return rows
 
 
@@ -249,6 +258,7 @@ def verify(root):
                 == (folder / "symbols.txt").read_bytes(), f"wrong ELF {name}")
         sizes, symbols = inspect_elf(folder, *case)
         key = dict(zip(("backend", "workload", "body"), case, strict=True))
+        key["measured_id"] = measured_id(key["backend"])
         sections.append(dict(**key, **sizes, sha256=hashes[name + "/probe"]))
         frames.extend(dict(**key, **row) for row in symbols)
         require(name.encode() in (folder / "watermark").read_bytes(), f"wrong watermark ELF {name}")
@@ -267,6 +277,8 @@ def summarize(tables, out):
             writer.writerows(rows)
     with (out / "report.md").open("x") as f:
         print("# M6-3c host resources (bytes)\n", file=f)
+        print("Versioned execution probes use 64-bit metadata. Match measured_id to the "
+              "backend column of the two-width layout and growth tables.\n", file=f)
         print("Single worker, successful requests only. Fixed, RQ1 and I19 STM probes use one attempt. "
               "I19 touches one shard. Mutexes have no retry limit. Pool uses a limit of eight. "
               "Both RQ1 entries are noinline and require sufficient budget. "

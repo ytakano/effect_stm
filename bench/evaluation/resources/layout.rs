@@ -1,6 +1,7 @@
 //! Report static layouts separately from runtime stack observations.
 use stm::Backend;
-use stm_backends::*;
+use stm_backends::v32::{Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf};
+use stm_backends::{DcotlWide, DctlWide, MultiverseWide, NorecWide, Tl2Wide, TwoPlsfWide};
 use stm_workloads::{bank, explicit::batch};
 
 struct Layout {

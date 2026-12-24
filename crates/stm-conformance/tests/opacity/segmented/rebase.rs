@@ -658,12 +658,10 @@ fn targeted<B: SegmentedRebase>() {
                     // announces priority one again after maintenance.
                     assert!(trace.contains(&(loser, Event::version_cas::<B>(1))));
                     for rank in [1, 0] {
-                        let store = Step::Store(rank);
-                        #[cfg(feature = "version64")]
                         let store = if B::ID.ends_with("-64") {
                             Step::Store64(rank.into())
                         } else {
-                            store
+                            Step::Store(rank)
                         };
                         assert!(trace.contains(&(loser, Event::Atomic(store))));
                     }
@@ -697,21 +695,21 @@ fn targeted<B: SegmentedRebase>() {
 fn both_writers_stage_updates_before_and_after_rebase() {
     targeted::<Tl2<Recorder>>();
     targeted::<Norec<Recorder>>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        targeted::<Tl2Wide<Recorder>>();
-        targeted::<NorecWide<Recorder>>();
+        targeted::<stm_backends::v32::model::Tl2<Recorder>>();
+        targeted::<stm_backends::v32::model::Norec<Recorder>>();
     }
     targeted::<Dctl<Recorder>>();
     targeted::<Dcotl<Recorder>>();
     targeted::<TwoPlsf<Recorder>>();
     targeted::<Multiverse<Recorder>>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        targeted::<DctlWide<Recorder>>();
-        targeted::<DcotlWide<Recorder>>();
-        targeted::<TwoPlsfWide<Recorder>>();
-        targeted::<MultiverseWide<Recorder>>();
+        targeted::<stm_backends::v32::model::Dctl<Recorder>>();
+        targeted::<stm_backends::v32::model::Dcotl<Recorder>>();
+        targeted::<stm_backends::v32::model::TwoPlsf<Recorder>>();
+        targeted::<stm_backends::v32::model::Multiverse<Recorder>>();
     }
 }
 
@@ -738,12 +736,12 @@ fn publication_and_recovery_in_both_orders() {
     serial::<Dcotl<Recorder>>();
     serial::<TwoPlsf<Recorder>>();
     serial::<Multiverse<Recorder>>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        serial::<DctlWide<Recorder>>();
-        serial::<DcotlWide<Recorder>>();
-        serial::<TwoPlsfWide<Recorder>>();
-        serial::<MultiverseWide<Recorder>>();
+        serial::<stm_backends::v32::model::Dctl<Recorder>>();
+        serial::<stm_backends::v32::model::Dcotl<Recorder>>();
+        serial::<stm_backends::v32::model::TwoPlsf<Recorder>>();
+        serial::<stm_backends::v32::model::Multiverse<Recorder>>();
     }
 }
 
@@ -860,45 +858,41 @@ macro_rules! suite {
         }
     };
 }
-suite!(Tl2, exhaustive_rebase_tl2, replay_rebase_tl2);
-suite!(Norec, exhaustive_rebase_norec, replay_rebase_norec);
-suite!(Dctl, exhaustive_rebase_dctl, replay_rebase_dctl);
-suite!(Dcotl, exhaustive_rebase_dcotl, replay_rebase_dcotl);
-suite!(TwoPlsf, exhaustive_rebase_2plsf, replay_rebase_2plsf);
+#[cfg(feature = "version32")]
+suite!(Tl2Narrow, exhaustive_rebase_tl2, replay_rebase_tl2);
+#[cfg(feature = "version32")]
+suite!(NorecNarrow, exhaustive_rebase_norec, replay_rebase_norec);
+#[cfg(feature = "version32")]
+suite!(DctlNarrow, exhaustive_rebase_dctl, replay_rebase_dctl);
+#[cfg(feature = "version32")]
+suite!(DcotlNarrow, exhaustive_rebase_dcotl, replay_rebase_dcotl);
+#[cfg(feature = "version32")]
+suite!(TwoPlsfNarrow, exhaustive_rebase_2plsf, replay_rebase_2plsf);
+#[cfg(feature = "version32")]
 suite!(
-    Multiverse,
+    MultiverseNarrow,
     exhaustive_rebase_multiverse,
     replay_rebase_multiverse
 );
-#[cfg(feature = "version64")]
-suite!(Tl2Wide, exhaustive_rebase_tl2_wide, replay_rebase_tl2_wide);
-#[cfg(feature = "version64")]
+suite!(Tl2, exhaustive_rebase_tl2_wide, replay_rebase_tl2_wide);
 suite!(
-    NorecWide,
+    Norec,
     exhaustive_rebase_norec_wide,
     replay_rebase_norec_wide
 );
-#[cfg(feature = "version64")]
+suite!(Dctl, exhaustive_rebase_dctl_wide, replay_rebase_dctl_wide);
 suite!(
-    DctlWide,
-    exhaustive_rebase_dctl_wide,
-    replay_rebase_dctl_wide
-);
-#[cfg(feature = "version64")]
-suite!(
-    DcotlWide,
+    Dcotl,
     exhaustive_rebase_dcotl_wide,
     replay_rebase_dcotl_wide
 );
-#[cfg(feature = "version64")]
 suite!(
-    TwoPlsfWide,
+    TwoPlsf,
     exhaustive_rebase_2plsf_wide,
     replay_rebase_2plsf_wide
 );
-#[cfg(feature = "version64")]
 suite!(
-    MultiverseWide,
+    Multiverse,
     exhaustive_rebase_multiverse_wide,
     replay_rebase_multiverse_wide
 );

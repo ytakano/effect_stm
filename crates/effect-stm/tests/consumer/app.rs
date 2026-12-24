@@ -74,6 +74,8 @@ fn grow() {
 }
 
 fn main() {
+    assert_eq!(SsStm::ID, "ss-stm-64");
+    assert_eq!(ledger::backends::SsStmWide::ID, SsStm::ID);
     #[cfg(any(feature = "alloc", feature = "delegation", feature = "std"))]
     grow();
     let db = jobs::new().unwrap();

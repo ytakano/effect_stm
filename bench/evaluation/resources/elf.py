@@ -135,12 +135,12 @@ def frames(assembly, entries, functions):
 NATIVE = "stm_backends::atomic::Native, ()"
 TYPES = {
     "global-try": "stm_backends::global::GlobalLock",
-    "tl2-bounded": f"stm_backends::tl2::Bounded<{NATIVE}>",
-    "norec-bounded": f"stm_backends::norec::Bounded<{NATIVE}>",
-    "dctl-bounded": f"stm_backends::dctl::Bounded<{NATIVE}, false>",
-    "dcotl-bounded": f"stm_backends::dctl::Bounded<{NATIVE}, true>",
-    "2plsf-bounded": f"stm_backends::two_plsf::Bounded<{NATIVE}>",
-    "multiverse-bounded": f"stm_backends::multiverse::Bounded<{NATIVE}>",
+    "tl2-bounded": f"stm_backends::wide::tl2::Bounded<{NATIVE}>",
+    "norec-bounded": f"stm_backends::wide::norec::Bounded<{NATIVE}>",
+    "dctl-bounded": f"stm_backends::wide::dctl::Bounded<{NATIVE}, false>",
+    "dcotl-bounded": f"stm_backends::wide::dctl::Bounded<{NATIVE}, true>",
+    "2plsf-bounded": f"stm_backends::wide::two_plsf::Bounded<{NATIVE}>",
+    "multiverse-bounded": f"stm_backends::wide::multiverse::Bounded<{NATIVE}>",
 }
 MUTEX = {
     "mutex-single": "std::sync::poison::mutex::Mutex<[u32; 1024]>",
@@ -190,16 +190,16 @@ def check_selection(entries, functions, backend, workload, body):
         if names.count(name) != 1:
             raise ValueError(f"expected one {name}")
 
-    allowed = set(re.findall(r"stm_backends::(\w+)", ty))
+    allowed = set(re.findall(r"stm_backends::((?:wide::)?\w+)", ty))
     for _, name in entries:
         if (name.startswith("probe::selected") and name != selected
                 or f"probe::{other}::" in name
                 or "probe::marker" in name or "probe::warm_stack" in name):
             raise ValueError(f"unexpected probe entry: {name}")
-        if set(re.findall(r"stm_backends::(\w+)", name)) - allowed:
+        if set(re.findall(r"stm_backends::((?:wide::)?\w+)", name)) - allowed:
             raise ValueError(f"unexpected backend: {name}")
         # DCTL and DCOTL share a module, including their static NEXT_ID.
-        for overwrite in re.findall(r"stm_backends::dctl::(?:Bounded|Tx)<[^>]*, (true|false)>", name):
+        for overwrite in re.findall(r"stm_backends::wide::dctl::(?:Bounded|Tx)<[^>]*, (true|false)>", name):
             if (overwrite == "true") != (backend == "dcotl-bounded"):
                 raise ValueError(f"wrong DCTL overwrite mode: {name}")
         if " as probe::batch::engines::" in name and not name.startswith(f"<{engine} as "):

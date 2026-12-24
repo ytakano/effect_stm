@@ -32,7 +32,7 @@ instruction_budget = 256
 cells = 1024
 read_cap = 16
 write_cap = 8
-version_bits = 32
+version_bits = 64
 ordering = "seq_cst"
 backoff = "none"
 modes = ["{mode}"]
@@ -431,7 +431,7 @@ seeds = [11, 29, 37]
         let mut rows = fixture.rows();
         let peer = rows
             .iter_mut()
-            .find(|r| r["run_id"] == "read8-2-11-1-tl2-bounded")
+            .find(|r| r["run_id"] == "v64-read8-2-11-1-tl2-bounded")
             .unwrap();
         peer["input_hash"] = json!("wrong");
         fixture.save(&rows);
@@ -627,7 +627,7 @@ seeds = [11]
         let mut rows = fixture.rows();
         let row = rows
             .iter_mut()
-            .find(|r| r["run_id"] == "mixed-2-11-1-global-try")
+            .find(|r| r["run_id"] == "v64-mixed-2-11-1-global-try")
             .unwrap();
         // Worker 0 loses its transfer during worker 1's first read. Worker 1
         // loses its transfer during worker 0's next read. No balance changes.

@@ -281,6 +281,7 @@ mod tests {
     fn invalid_full_axes_and_bad_input_are_rejected() {
         assert!(full().resolve(Throughput, 0).is_err());
         for bad in [
+            |c: &mut Config| c.version_bits = 32,
             |c: &mut Config| c.modes.truncate(1),
             |c: &mut Config| c.workers.push(1),
             |c: &mut Config| c.seeds.swap(0, 1),

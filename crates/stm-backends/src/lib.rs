@@ -1,29 +1,51 @@
 //! STM backends selected through Cargo features.
+//!
+//! Unsuffixed and `Wide` types always use 64-bit version words. Enable
+//! `version32` for the explicit 32-bit types. To omit the 64-bit types,
+//! disable default features and select `version32` with the backend.
+//! Global Lock has no version words.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[cfg(all(feature = "version64", not(target_has_atomic = "64")))]
-compile_error!("version64 requires 64-bit atomic operations");
+#[cfg(all(
+    any(feature = "version64", not(feature = "version32")),
+    not(target_has_atomic = "64"),
+    any(
+        feature = "ss-stm",
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
+    )
+))]
+compile_error!(
+    "version64 requires 64-bit atomic operations; disable default features and select version32 with the backend"
+);
 
 // A backend's parent module selects the version representation at compile time.
-#[cfg(feature = "norec-bounded")]
+#[cfg(all(feature = "version32", feature = "norec-bounded"))]
 use core::sync::atomic::AtomicU32 as NorecCell;
 
-#[cfg(feature = "norec-bounded")]
+#[cfg(all(feature = "version32", feature = "norec-bounded"))]
 #[inline]
 fn norec_value(cell: &NorecCell) -> &core::sync::atomic::AtomicU32 {
     cell
 }
 
-#[cfg(any(
-    feature = "ss-stm",
-    feature = "tl2-bounded",
-    feature = "norec-bounded",
-    feature = "dctl-bounded",
-    feature = "dcotl-bounded",
-    feature = "2plsf-bounded",
-    feature = "multiverse-bounded"
+#[cfg(all(
+    feature = "version32",
+    any(
+        feature = "ss-stm",
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
+    )
 ))]
 mod version {
     pub use crate::atomic::{cas, load, reset, store};
@@ -115,36 +137,6 @@ macro_rules! impl_log_access {
     };
 }
 
-#[cfg(all(
-    feature = "version64",
-    target_has_atomic = "64",
-    any(
-        feature = "ss-stm",
-        feature = "tl2-bounded",
-        feature = "norec-bounded",
-        feature = "dctl-bounded",
-        feature = "dcotl-bounded",
-        feature = "2plsf-bounded",
-        feature = "multiverse-bounded"
-    )
-))]
-mod wide;
-
-#[cfg(all(
-    feature = "version64",
-    target_has_atomic = "64",
-    any(
-        feature = "ss-stm",
-        feature = "tl2-bounded",
-        feature = "norec-bounded",
-        feature = "dctl-bounded",
-        feature = "dcotl-bounded",
-        feature = "2plsf-bounded",
-        feature = "multiverse-bounded"
-    )
-))]
-pub use wide::exports::*;
-
 #[cfg(any(
     feature = "ss-stm",
     feature = "global-try",
@@ -158,6 +150,7 @@ pub use wide::exports::*;
 mod atomic;
 #[cfg(test)]
 mod branch_tests;
+#[cfg(feature = "version32")]
 #[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
 mod dctl;
 #[cfg(any(
@@ -170,6 +163,20 @@ mod dctl;
     feature = "multiverse-bounded"
 ))]
 mod diagnostics;
+#[cfg(all(
+    any(feature = "version64", not(feature = "version32")),
+    target_has_atomic = "64",
+    any(
+        feature = "ss-stm",
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
+    )
+))]
+mod wide;
 
 #[cfg(feature = "global-try")]
 mod global;
@@ -184,16 +191,17 @@ mod global;
     feature = "multiverse-bounded"
 ))]
 mod layout;
-#[cfg(feature = "multiverse-bounded")]
+#[cfg(all(feature = "version32", feature = "multiverse-bounded"))]
 mod multiverse;
-#[cfg(feature = "norec-bounded")]
+#[cfg(all(feature = "version32", feature = "norec-bounded"))]
 mod norec;
-#[cfg(feature = "ss-stm")]
+#[cfg(all(feature = "version32", feature = "ss-stm"))]
 mod ss_stm;
-#[cfg(feature = "tl2-bounded")]
+#[cfg(all(feature = "version32", feature = "tl2-bounded"))]
 mod tl2;
-#[cfg(feature = "2plsf-bounded")]
+#[cfg(all(feature = "version32", feature = "2plsf-bounded"))]
 mod two_plsf;
+#[cfg(feature = "version32")]
 #[cfg(all(
     test,
     any(
@@ -208,22 +216,42 @@ mod two_plsf;
 ))]
 mod version_tests;
 
-#[cfg(feature = "dcotl-bounded")]
-pub use dctl::{Dcotl, DcotlWithCounters};
-#[cfg(feature = "dctl-bounded")]
-pub use dctl::{Dctl, DctlWithCounters};
 #[cfg(feature = "global-try")]
 pub use global::GlobalLock;
-#[cfg(feature = "multiverse-bounded")]
-pub use multiverse::{Multiverse, MultiverseWithCounters};
-#[cfg(feature = "norec-bounded")]
-pub use norec::{Norec, NorecWithCounters};
-#[cfg(feature = "ss-stm")]
-pub use ss_stm::{SsStm, SsStmBase, SsStmWithCounters};
-#[cfg(feature = "tl2-bounded")]
-pub use tl2::{Tl2, Tl2WithCounters};
-#[cfg(feature = "2plsf-bounded")]
-pub use two_plsf::{TwoPlsf, TwoPlsfWithCounters};
+
+#[cfg(all(
+    any(feature = "version64", not(feature = "version32")),
+    target_has_atomic = "64",
+    any(
+        feature = "ss-stm",
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
+    )
+))]
+pub use wide::{aliases::*, exports::*};
+
+#[cfg(all(feature = "version32", feature = "dcotl-bounded"))]
+pub use dctl::{Dcotl as Dcotl32, DcotlWithCounters as Dcotl32WithCounters};
+#[cfg(all(feature = "version32", feature = "dctl-bounded"))]
+pub use dctl::{Dctl as Dctl32, DctlWithCounters as Dctl32WithCounters};
+#[cfg(all(feature = "version32", feature = "multiverse-bounded"))]
+pub use multiverse::{
+    Multiverse as Multiverse32, MultiverseWithCounters as Multiverse32WithCounters,
+};
+#[cfg(all(feature = "version32", feature = "norec-bounded"))]
+pub use norec::{Norec as Norec32, NorecWithCounters as Norec32WithCounters};
+#[cfg(all(feature = "version32", feature = "ss-stm"))]
+pub use ss_stm::{
+    SsStm as SsStm32, SsStmBase as SsStmBase32, SsStmWithCounters as SsStm32WithCounters,
+};
+#[cfg(all(feature = "version32", feature = "tl2-bounded"))]
+pub use tl2::{Tl2 as Tl232, Tl2WithCounters as Tl232WithCounters};
+#[cfg(all(feature = "version32", feature = "2plsf-bounded"))]
+pub use two_plsf::{TwoPlsf as TwoPlsf32, TwoPlsfWithCounters as TwoPlsf32WithCounters};
 
 /// Instrumented backend types for deterministic host tests only.
 #[cfg(all(
@@ -241,21 +269,6 @@ pub use two_plsf::{TwoPlsf, TwoPlsfWithCounters};
 ))]
 pub mod model {
     pub use super::atomic::{Observer, Step};
-
-    #[cfg(all(
-        feature = "version64",
-        target_has_atomic = "64",
-        any(
-            feature = "ss-stm",
-            feature = "tl2-bounded",
-            feature = "norec-bounded",
-            feature = "dctl-bounded",
-            feature = "dcotl-bounded",
-            feature = "2plsf-bounded",
-            feature = "multiverse-bounded"
-        )
-    ))]
-    pub use super::wide::model::*;
 
     /// Preserve the selected diagnostics while changing only test instrumentation.
     /// A fresh near-boundary store has room for two real counter advances
@@ -275,36 +288,82 @@ pub mod model {
         fn fixed_image<const N: usize>(store: &Self::Store<N>) -> (u64, [(u32, u64); N]);
         fn cell_image(cell: &Self::Cell) -> (u32, u64);
     }
-    #[cfg(feature = "dctl-bounded")]
-    pub type Dctl<H> = super::dctl::Bounded<H, (), false>;
-    #[cfg(feature = "dcotl-bounded")]
-    pub type Dcotl<H> = super::dctl::Bounded<H, (), true>;
     #[cfg(feature = "global-try")]
     pub use super::global::Global;
-    #[cfg(feature = "multiverse-bounded")]
-    pub type Multiverse<H> = super::multiverse::Bounded<H, ()>;
-    #[cfg(feature = "norec-bounded")]
-    pub type Norec<H> = super::norec::Bounded<H, ()>;
-    #[cfg(feature = "ss-stm")]
-    pub use super::ss_stm::{
-        ss_stm_exhausted_cell, ss_stm_exhausted_prefix, ss_stm_locked_cell, ss_stm_locked_prefix,
-    };
-    #[cfg(feature = "ss-stm")]
-    pub type SsStm<H> = super::ss_stm::Bounded<H, super::ss_stm::History>;
-    #[cfg(feature = "ss-stm")]
-    pub type SsStmBase<H> = super::ss_stm::Bounded<H, ()>;
-    #[cfg(feature = "tl2-bounded")]
-    pub type Tl2<H> = super::tl2::Bounded<H, ()>;
-    #[cfg(feature = "tl2-bounded")]
-    pub use super::tl2::{tl2_locked_cell, tl2_locked_prefix, tl2_near_exhaustion};
-    #[cfg(feature = "2plsf-bounded")]
-    pub type TwoPlsf<H> = super::two_plsf::Bounded<H, ()>;
-    #[cfg(any(feature = "dctl-bounded", feature = "dcotl-bounded"))]
-    pub use super::dctl::{dctl_locked_cell, dctl_locked_prefix};
-    #[cfg(feature = "multiverse-bounded")]
-    pub use super::multiverse::{multiverse_odd_prefix, multiverse_used_cell};
-    #[cfg(feature = "2plsf-bounded")]
-    pub use super::two_plsf::{two_plsf_locked_cell, two_plsf_locked_prefix};
+    #[cfg(all(
+        any(feature = "version64", not(feature = "version32")),
+        target_has_atomic = "64",
+        any(
+            feature = "ss-stm",
+            feature = "tl2-bounded",
+            feature = "norec-bounded",
+            feature = "dctl-bounded",
+            feature = "dcotl-bounded",
+            feature = "2plsf-bounded",
+            feature = "multiverse-bounded"
+        )
+    ))]
+    pub use crate::wide::{exports::model::*, model::*};
+}
+
+#[cfg(all(
+    feature = "version32",
+    any(
+        feature = "ss-stm",
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
+    )
+))]
+mod exports;
+
+/// 32-bit backends under their short names, for explicit width selection.
+#[cfg(feature = "version32")]
+pub mod v32 {
+    #[cfg(feature = "global-try")]
+    pub use crate::GlobalLock;
+    #[cfg(any(
+        feature = "ss-stm",
+        feature = "tl2-bounded",
+        feature = "norec-bounded",
+        feature = "dctl-bounded",
+        feature = "dcotl-bounded",
+        feature = "2plsf-bounded",
+        feature = "multiverse-bounded"
+    ))]
+    pub use crate::exports::*;
+
+    #[cfg(all(
+        feature = "test-hooks",
+        any(
+            feature = "ss-stm",
+            feature = "global-try",
+            feature = "tl2-bounded",
+            feature = "norec-bounded",
+            feature = "dctl-bounded",
+            feature = "dcotl-bounded",
+            feature = "2plsf-bounded",
+            feature = "multiverse-bounded"
+        )
+    ))]
+    pub mod model {
+        #[cfg(any(
+            feature = "ss-stm",
+            feature = "tl2-bounded",
+            feature = "norec-bounded",
+            feature = "dctl-bounded",
+            feature = "dcotl-bounded",
+            feature = "2plsf-bounded",
+            feature = "multiverse-bounded"
+        ))]
+        pub use crate::exports::model::*;
+        #[cfg(feature = "global-try")]
+        pub use crate::model::Global;
+        pub use crate::model::{FixedFixture, Observer, SegmentFixture, Step};
+    }
 }
 
 #[cfg(all(

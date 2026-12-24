@@ -164,10 +164,10 @@ fn ss_stm_exhaustion_and_preventive_rebase() {
     }
     check::<stm_backends::SsStm>();
     check::<stm_backends::SsStmBase>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        check::<stm_backends::SsStmWide>();
-        check::<stm_backends::SsStmBaseWide>();
+        check::<stm_backends::v32::SsStm>();
+        check::<stm_backends::v32::SsStmBase>();
     }
 }
 
@@ -180,20 +180,25 @@ fn publication_exhaustion() {
     // NOrec takes only the sequence, with no interfering commits.
     both::<Norec, 4>(Publication, false, [2, 0, 0], [1, 0, 0]);
     both::<NorecWithCounters, 4>(Publication, true, [2, 0, 0], [1, 0, 0]);
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        both::<Tl2Wide, 2>(Publication, false, [5, 2, 4], [2, 1, 2]);
-        both::<Tl2WideWithCounters, 2>(Publication, true, [5, 2, 4], [2, 1, 2]);
-        both::<NorecWide, 4>(Publication, false, [2, 0, 0], [1, 0, 0]);
-        both::<NorecWideWithCounters, 4>(Publication, true, [2, 0, 0], [1, 0, 0]);
+        both::<stm_backends::v32::Tl2, 2>(Publication, false, [5, 2, 4], [2, 1, 2]);
+        both::<stm_backends::v32::Tl2WithCounters, 2>(Publication, true, [5, 2, 4], [2, 1, 2]);
+        both::<stm_backends::v32::Norec, 4>(Publication, false, [2, 0, 0], [1, 0, 0]);
+        both::<stm_backends::v32::NorecWithCounters, 4>(Publication, true, [2, 0, 0], [1, 0, 0]);
     }
     // Multiverse checks each read and scans eight slots per publication.
     both::<Multiverse, 6>(Publication, false, [2, 4, 16], [1, 1, 8]);
     both::<MultiverseWithCounters, 6>(Publication, true, [2, 4, 16], [1, 1, 8]);
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        both::<MultiverseWide, 6>(Publication, false, [2, 4, 16], [1, 1, 8]);
-        both::<MultiverseWideWithCounters, 6>(Publication, true, [2, 4, 16], [1, 1, 8]);
+        both::<stm_backends::v32::Multiverse, 6>(Publication, false, [2, 4, 16], [1, 1, 8]);
+        both::<stm_backends::v32::MultiverseWithCounters, 6>(
+            Publication,
+            true,
+            [2, 4, 16],
+            [1, 1, 8],
+        );
     }
 }
 
@@ -205,12 +210,12 @@ fn conflict_clock_exhaustion() {
     both::<DctlWithCounters, 3>(Conflict, true, [3, 2, 4], [1, 1, 2]);
     both::<Dcotl, 3>(Conflict, false, [3, 2, 4], [1, 1, 2]);
     both::<DcotlWithCounters, 3>(Conflict, true, [3, 2, 4], [1, 1, 2]);
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        both::<DctlWide, 3>(Conflict, false, [3, 2, 4], [1, 1, 2]);
-        both::<DctlWideWithCounters, 3>(Conflict, true, [3, 2, 4], [1, 1, 2]);
-        both::<DcotlWide, 3>(Conflict, false, [3, 2, 4], [1, 1, 2]);
-        both::<DcotlWideWithCounters, 3>(Conflict, true, [3, 2, 4], [1, 1, 2]);
+        both::<stm_backends::v32::Dctl, 3>(Conflict, false, [3, 2, 4], [1, 1, 2]);
+        both::<stm_backends::v32::DctlWithCounters, 3>(Conflict, true, [3, 2, 4], [1, 1, 2]);
+        both::<stm_backends::v32::Dcotl, 3>(Conflict, false, [3, 2, 4], [1, 1, 2]);
+        both::<stm_backends::v32::DcotlWithCounters, 3>(Conflict, true, [3, 2, 4], [1, 1, 2]);
     }
 }
 
@@ -221,15 +226,17 @@ fn priority_exhaustion() {
     // After maintenance, one successful upgrade and one ranked conflict.
     both::<TwoPlsf, 3>(Priority, false, [11, 0, 8], [5, 0, 4]);
     both::<TwoPlsfWithCounters, 3>(Priority, true, [11, 0, 8], [5, 0, 4]);
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        both::<TwoPlsfWide, 3>(Priority, false, [11, 0, 8], [5, 0, 4]);
-        both::<TwoPlsfWideWithCounters, 3>(Priority, true, [11, 0, 8], [5, 0, 4]);
+        both::<stm_backends::v32::TwoPlsf, 3>(Priority, false, [11, 0, 8], [5, 0, 4]);
+        both::<stm_backends::v32::TwoPlsfWithCounters, 3>(Priority, true, [11, 0, 8], [5, 0, 4]);
     }
 }
 
+#[cfg(feature = "version32")]
 #[test]
 fn oversized_test_ceilings_preserve_real_limits() {
+    use stm_backends::v32::{Norec, Tl2};
     // A ceiling that fits the word can still exceed the TL2 lock encoding.
     // A larger one must not be truncated to the low bits of a sequence.
     type WideTl2 = <Tl2 as FixedFixture>::Instrumented<Short<0xffff_ffff>>;

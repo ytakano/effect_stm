@@ -30,6 +30,7 @@ fn schedule_preserves_workloads_caps_and_alternating_order() -> Result<()> {
         ("256", "15"),
         ("11, 12", "12, 12"),
         ("tl2-bounded", "global-try"),
+        ("version_bits = 64", "version_bits = 32"),
         ("100000", "99999"),
         ("17", "16"),
     ] {

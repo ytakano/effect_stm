@@ -5,13 +5,10 @@
 use core::hint::black_box;
 use stm::{Backend, Error, Policy};
 use stm_backends::GlobalLock;
-#[cfg(not(wide))]
+#[cfg(version32)]
+use stm_backends::v32::{Dcotl, Dctl, Multiverse, Norec, Tl2, TwoPlsf};
+#[cfg(not(version32))]
 use stm_backends::{Dcotl, Dctl, Multiverse, Norec, Tl2, TwoPlsf};
-#[cfg(wide)]
-use stm_backends::{
-    DcotlWide as Dcotl, DctlWide as Dctl, MultiverseWide as Multiverse, NorecWide as Norec,
-    Tl2Wide as Tl2, TwoPlsfWide as TwoPlsf,
-};
 use stm_workloads::explicit::{batch, long};
 
 #[cfg(short)]

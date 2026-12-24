@@ -359,15 +359,15 @@ L1〜L5 の新形式では、静的に保持する命令数の上限256と、実
 
 ### 5.4 版数の運用
 
-基本プロファイルは値と版管理語を32ビットに統一する。TL2の最大版は `2^31 - 1`、NOrecの最大偶数は `2^32 - 2`。いずれもゼロ開始で最大約21.5億回の版予約または更新が可能である。毎秒100万回なら約36分で上限に達する。TL2では中止した試行の予約も消費する。
-
-[Issue #7 の排他的リセット](counter_rebase.md)と[32・64ビットの版幅選択](version_width.md)を組み合わせる。[`version64`](../crates/stm-backends/src/lib.rs) は64ビット atomic 対応を検査し、[64ビット版の型](../crates/stm-backends/src/wide.rs)を追加する。
+共有値は1セル32ビット、版管理語の既定は64ビット。TL2 の最大版は `2^63 - 1`、NOrec の最大偶数は `2^64 - 2`。
+`version32` で追加する32ビット型の上限はそれぞれ `2^31 - 1`、`2^32 - 2`。TL2 では中止した試行の予約も消費する。
+[排他的リセット](counter_rebase.md)と[版幅選択](../docs/version_width.md)を組み合わせる。
 
 RB1〜RB5 で32ビット版に保守 API を追加した。[Issue #9](segmented_pool.md#5-実装順とマージ条件) で固定長と区画版の両方が TL2・NOrec・Multiverse・2PLSF・DCTL・DCOTL の保守に対応した。I10A で区画版の空き管理5方式に対応し、I10 では[回収済み区画の世代履歴も保守で維持する](counter_rebase.md#3-区画追加の中断と再開)。VW1〜VW4 で64ビット版にも対応した。ストアの作成時に型で版幅を選び、共有値は両幅とも32ビットに保つ。Global Lock に版管理語はない。
 
 両幅とも枯渇前の計画保守と枯渇後の復旧に同じ排他的な API を使う。呼出し側が新規受付を止め、読取専用を含む全要求と管理操作の終了を待ち、ストアの排他的な借用を取り戻す。共有値と Pool の世代・参照を保ち、方式ごとに必要な管理情報を一括して初期化する。稼働中の巻戻し、取引内の自動リセット、失敗した要求の自動再投入は禁止する。
 
-基準測定は32ビットで行う。64ビットの結果は別に集計し、方式間の比較では版幅をそろえる。測定中は保守を行わない。ストアごとに初期値と中止分を含む最大消費量を事前に調べ、上限を超え得る設定を拒否する。実行中に枯渇した場合は[第7.4節](#74-保存形式と検査)に従い検査失敗とする。
+基準測定は64ビットで行う。32ビットの結果は別に集計し、方式間の比較では版幅をそろえる。測定中は保守を行わない。ストアごとに初期値と中止分を含む最大消費量を事前に調べ、上限を超え得る設定を拒否する。実行中に枯渇した場合は[第7.4節](#74-保存形式と検査)に従い検査失敗とする。
 
 ### 5.5 追加4方式
 
@@ -628,7 +628,7 @@ CPU型番、物理コア数、メモリ構成は機種決定後に記録する�
 **主評価の10実装**　同じ初期状態・ワーカー別要求列・CPU配置・計時範囲を使う。
 [固定要求数による測定](controlled_evaluation.md#固定要求数による測定)を採用し、条件ごとに全方式で同じ件数を処理する。
 予備と本測定で同じ条件別件数を使い、全要求の完了まで計測する。
-全8方式で AOT、32ビット、`SeqCst`、外側のバックオフなし、試行上限1と8を測る。
+全8方式で AOT、64ビット、`SeqCst`、外側のバックオフなし、試行上限1と8を測る。
 待機型の単一・分割 Mutex は通常の Rust 配列を直接保護し、分割版は必要なロックだけを ID 昇順で取る。
 STM のログ・再実行を使わず、業務上の失敗を含む外部仕様をそろえる。`global-try` は独立した STM 方式である。
 
@@ -921,7 +921,7 @@ Awkernel の動的拡張例では既定の SS-STM に `alloc` を選び、アロ
 区画表の公開語は版幅によらず64ビットである。ポートのホスト試験とターゲット用ライブラリの
 ビルドは、M7 の最小バイナリのリンクと実機検証から区別する。
 
-- 基本条件は `target_has_atomic = "32"` とする。ロックフラグも32ビットにそろえる。32ビット版の[排他的リセット](counter_rebase.md)にもこの条件を適用する。[64ビット版](version_width.md)の有効化には追加で `target_has_atomic = "64"` を要求する。
+- 共有値には `target_has_atomic = "32"`、既定の版管理語にはさらに `target_has_atomic = "64"` を要求する。固定容量の32ビット専用構成は32ビット atomic で動作する。
 - Awkernel ではタスクから保守を行う。新規受付停止から全利用者が借用を返すまでの時間、管理情報の初期化時間、ハンドルの再取得と受付再開にかかる時間を分けて記録する。プリエンプトされた利用者の終了待ちを含めて停止時間を評価する。
 - ターゲット側の依存は `core` と `no_std` 対応crateに限定する。生成Rustでは `core` の型と演算を使う。TIRの解析・検証器、TIR命令列、参照インタプリタ、試験用の制御機構を実行バイナリから除く。依存グラフとリンクマップを保存する。
 - ライブラリの `cargo check` に加え、アロケータを提供しない最小バイナリをリンクし、3方式の送金を動作確認する。単一方式構成では未選択の方式のコードが含まれないことも確認する。
@@ -1155,7 +1155,7 @@ HX90 での本測定の順序は変更しない。
 固定ストアの `SsStm` と、明示的に選択する `stm-delegation` を導入した。
 `no_std + alloc` での委譲は[構築時に返信欄を一括確保](ss_stm.md#4-ワーカーの動的登録)し、
 ビットマップで登録枠を管理する。`std` では登録時の遅延確保を維持する。
-`ss-stm` の既定は32ビット、`version64` を併用すると64ビット型を追加できる。
+`ss-stm` の既定は64ビット、`version32` を併用すると32ビット型を追加できる。
 [比較と資源計測](../bench/ss-stm/README.md)では既存の直接実行、固定9負荷の回帰、HX90 の v1 条件を維持した。
 
 | 完了 | 作業単位 | マージ条件 |
@@ -1253,7 +1253,7 @@ cargo +stable test --locked -p stm-conformance --test differential
 cargo +stable test --locked -p stm-conformance --release --test differential
 cargo +stable test --locked -p stm-conformance --features model --test opacity -- --skip exhaustive_
 rustup target add --toolchain stable x86_64-unknown-none aarch64-unknown-none
-for feature in global-try tl2-bounded norec-bounded dctl-bounded dcotl-bounded 2plsf-bounded multiverse-bounded ss-stm ss-stm,version64
+for feature in global-try tl2-bounded norec-bounded dctl-bounded dcotl-bounded 2plsf-bounded multiverse-bounded ss-stm ss-stm,version32 ss-stm,version32,version64
 do
   cargo +stable test --locked -p stm-backends --no-default-features --features "$feature"
   for target in x86_64-unknown-none aarch64-unknown-none
@@ -1321,7 +1321,7 @@ modes = ["throughput"]
 cells = 1024
 read_cap = 16
 write_cap = 8
-version_bits = 32
+version_bits = 64
 ordering = "seq_cst"
 backoff = "none"
 ```

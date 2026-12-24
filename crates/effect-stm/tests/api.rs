@@ -47,26 +47,37 @@ fn rollback<B: Backend>() {
     assert_eq!(db.into_values().count, 42);
 }
 
+macro_rules! selected_backends {
+    ($check:ident) => {{
+        #[cfg(feature = "global")]
+        $check::<GlobalLock>();
+        macro_rules! versioned {
+            ($feature:literal, $normal:ident, $narrow:ident, $id:literal) => {
+                #[cfg(all(feature = $feature, any(feature = "version64", not(feature = "version32"))))]
+                {
+                    assert_eq!($normal::ID, concat!($id, "-64"));
+                    $check::<$normal>();
+                }
+                #[cfg(all(feature = $feature, feature = "version32"))]
+                {
+                    assert_eq!($narrow::ID, $id);
+                    $check::<$narrow>();
+                }
+            };
+        }
+        versioned!("ss-stm", SsStm, SsStm32, "ss-stm");
+        versioned!("tl2", Tl2, Tl232, "tl2-bounded");
+        versioned!("norec", Norec, Norec32, "norec-bounded");
+        versioned!("dctl", Dctl, Dctl32, "dctl-bounded");
+        versioned!("dcotl", Dcotl, Dcotl32, "dcotl-bounded");
+        versioned!("2plsf", TwoPlsf, TwoPlsf32, "2plsf-bounded");
+        versioned!("multiverse", Multiverse, Multiverse32, "multiverse-bounded");
+    }};
+}
+
 #[test]
 fn selected_backends_reuse_the_same_context_after_failure() {
-    #[cfg(feature = "ss-stm")]
-    rollback::<SsStm>();
-    #[cfg(feature = "global")]
-    rollback::<GlobalLock>();
-    #[cfg(feature = "tl2")]
-    rollback::<Tl2>();
-    #[cfg(feature = "norec")]
-    rollback::<Norec>();
-    #[cfg(feature = "dctl")]
-    rollback::<Dctl>();
-    #[cfg(feature = "dcotl")]
-    rollback::<Dcotl>();
-    #[cfg(feature = "2plsf")]
-    rollback::<TwoPlsf>();
-    #[cfg(feature = "multiverse")]
-    rollback::<Multiverse>();
-    #[cfg(all(feature = "ss-stm", feature = "version64"))]
-    rollback::<effect_stm::backends::SsStmWide>();
+    selected_backends!(rollback);
 }
 
 fn worker<B: Backend>() {
@@ -89,45 +100,13 @@ fn worker<B: Backend>() {
 
 #[test]
 fn selected_backends_support_direct_worker_calls() {
-    #[cfg(feature = "ss-stm")]
-    worker::<SsStm>();
-    #[cfg(feature = "global")]
-    worker::<GlobalLock>();
-    #[cfg(feature = "tl2")]
-    worker::<Tl2>();
-    #[cfg(feature = "norec")]
-    worker::<Norec>();
-    #[cfg(feature = "dctl")]
-    worker::<Dctl>();
-    #[cfg(feature = "dcotl")]
-    worker::<Dcotl>();
-    #[cfg(feature = "2plsf")]
-    worker::<TwoPlsf>();
-    #[cfg(feature = "multiverse")]
-    worker::<Multiverse>();
-    #[cfg(all(feature = "ss-stm", feature = "version64"))]
-    worker::<effect_stm::backends::SsStmWide>();
+    selected_backends!(worker);
 }
 
 #[cfg(feature = "alloc")]
 #[test]
 fn grow_with_selected_backends() {
-    #[cfg(feature = "ss-stm")]
-    grow::<SsStm>();
-    #[cfg(feature = "tl2")]
-    grow::<Tl2>();
-    #[cfg(feature = "global")]
-    grow::<GlobalLock>();
-    #[cfg(feature = "dctl")]
-    grow::<Dctl>();
-    #[cfg(feature = "dcotl")]
-    grow::<Dcotl>();
-    #[cfg(feature = "norec")]
-    grow::<Norec>();
-    #[cfg(feature = "2plsf")]
-    grow::<TwoPlsf>();
-    #[cfg(feature = "multiverse")]
-    grow::<Multiverse>();
+    selected_backends!(grow);
 }
 
 #[cfg(feature = "alloc")]

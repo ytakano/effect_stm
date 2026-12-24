@@ -19,6 +19,14 @@ class Resources(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    def test_measured_ids_match_wide_layout_rows(self):
+        for backend in ("tl2-bounded", "dctl-bounded", "ss-stm"):
+            self.assertEqual(m.measured_id(backend), backend + "-64")
+        for backend in ("global-try", *build.MUTEXES):
+            self.assertEqual(m.measured_id(backend), backend)
+        with self.assertRaises(ValueError):
+            m.measured_id("tl2-bounded-64")
+
     def test_matrix(self):
         cases = list(m.cases())
         self.assertEqual(len(set(cases)), 66)

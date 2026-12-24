@@ -59,10 +59,10 @@ class Comparison(unittest.TestCase):
         self.assertEqual(len(runs), 153)
         lines = list(ss.markdown(runs))
         # Median of paired ratios (1/3, 1/2, 4), not 2/3, the ratio of medians.
-        self.assertIn("| Hot | ss-stm-base | Single | 255 | 53333 | 0.500 | 100.0000% | "
+        self.assertIn("| Hot | ss-stm-base-64 | Single | 255 | 53333 | 0.500 | 100.0000% | "
                       "250.00 | 0.0000% | 0.0000% | 1.000000 | 0 |", lines)
-        self.assertIn("| ss-stm-base | Single | registered | 2 | 3333 | 50.0000% |", lines)
-        self.assertIn("| ss-stm-base | Single | overflow | 6 | 6667 | 0.0000% |", lines)
+        self.assertIn("| ss-stm-base-64 | Single | registered | 2 | 3333 | 50.0000% |", lines)
+        self.assertIn("| ss-stm-base-64 | Single | overflow | 6 | 6667 | 0.0000% |", lines)
 
     def test_undefined_jain_and_direct_ratio(self):
         for row in self.rows[:9]:
@@ -73,7 +73,7 @@ class Comparison(unittest.TestCase):
             read(self.rows)
         total["jain"] = "NA"
         lines = list(ss.markdown(read(self.rows)))
-        self.assertIn("| Hot | ss-stm-base | Direct | — | 40000 | NA | 100.0000% | "
+        self.assertIn("| Hot | ss-stm-base-64 | Direct | — | 40000 | NA | 100.0000% | "
                       "250.00 | 0.0000% | 0.0000% | NA | 0 |", lines)
 
     def test_clock_mode_must_be_uniform_and_explicit(self):
@@ -96,7 +96,7 @@ class Comparison(unittest.TestCase):
                 read(rows)
 
     def test_delegation_needs_a_distinct_registered_peer(self):
-        run = [row for row in self.rows if row["repeat"] == 0 and row["backend"] == "ss-stm"
+        run = [row for row in self.rows if row["repeat"] == 0 and row["backend"] == "ss-stm-64"
                and row["mode"] == "Single" and row["capacity"] == 2]
         for row in (run[0], run[8]):
             row.update(attempts=row["requests"] + 130, conflicts=130, leaders=1, members=1)
@@ -134,7 +134,7 @@ class Comparison(unittest.TestCase):
     def test_wait_quantile_matches_sole_contributor(self):
         for row in self.rows:
             row.update(p99_ns="NA", reply_wait_p99_ns="NA")
-        run = [r for r in self.rows if r["repeat"] == 0 and r["backend"] == "ss-stm"
+        run = [r for r in self.rows if r["repeat"] == 0 and r["backend"] == "ss-stm-64"
                and r["mode"] == "Single" and r["capacity"] == 2]
         run[0].update(attempts=20065, conflicts=65, leaders=1)
         run[1].update(attempts=20065, conflicts=65, members=1, reply_wait_p99_ns="80.00")
@@ -151,14 +151,14 @@ class Comparison(unittest.TestCase):
         # Each registered worker waits [0, x]. The pooled p99 is x even
         # though both local p99 values are lower, at 0.99*x.
         for rep, x in enumerate([100, 300, 200]):
-            run = [r for r in self.rows if r["repeat"] == rep and r["backend"] == "ss-stm"
+            run = [r for r in self.rows if r["repeat"] == rep and r["backend"] == "ss-stm-64"
                    and r["mode"] == "Single" and r["capacity"] == 2]
             for row in [run[0], run[1], run[8]]:
                 n = 2 if row["worker"] == "all" else 1
                 row.update(attempts=row["requests"] + 68 * n, conflicts=68 * n, leaders=2 * n,
                            members=2 * n, reply_wait_p99_ns=f"{x if n == 2 else x * 0.99:.2f}")
         lines = list(ss.markdown(read(self.rows, wait=True)))
-        self.assertIn("| Hot | ss-stm | Single | 2 | 53333 | 0.500 | 100.0000% | "
+        self.assertIn("| Hot | ss-stm-64 | Single | 2 | 53333 | 0.500 | 100.0000% | "
                       "200.00 | 0.0000% | 0.0000% | 1.000000 | 4 |", lines)
         for row, name, bad in [(run[0], "reply_wait_p99_ns", "NA"),
                                (run[0], "reply_wait_p99_ns", "-1.00"),
@@ -174,7 +174,7 @@ class Comparison(unittest.TestCase):
         for row in run:
             row.update(leaders=0, members=0, reply_wait_p99_ns="NA")
         lines = list(ss.markdown(read(self.rows, wait=True)))
-        self.assertIn("| Hot | ss-stm | Single | 2 | 53333 | 0.500 | 100.0000% | "
+        self.assertIn("| Hot | ss-stm-64 | Single | 2 | 53333 | 0.500 | 100.0000% | "
                       "NA | 0.0000% | 0.0000% | 1.000000 | 4 |", lines)
 
     def test_wait_header_and_clock_modes(self):

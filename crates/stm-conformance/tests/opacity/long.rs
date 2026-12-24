@@ -156,13 +156,13 @@ fn coherent_revisits_and_private_writes_even_when_the_last_iteration_fails() {
     schedules::<TwoPlsf<Recorder>>();
     schedules::<Norec<Recorder>>();
     schedules::<Multiverse<Recorder>>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        schedules::<Tl2Wide<Recorder>>();
-        schedules::<DctlWide<Recorder>>();
-        schedules::<DcotlWide<Recorder>>();
-        schedules::<TwoPlsfWide<Recorder>>();
-        schedules::<NorecWide<Recorder>>();
-        schedules::<MultiverseWide<Recorder>>();
+        schedules::<stm_backends::v32::model::Tl2<Recorder>>();
+        schedules::<stm_backends::v32::model::Dctl<Recorder>>();
+        schedules::<stm_backends::v32::model::Dcotl<Recorder>>();
+        schedules::<stm_backends::v32::model::TwoPlsf<Recorder>>();
+        schedules::<stm_backends::v32::model::Norec<Recorder>>();
+        schedules::<stm_backends::v32::model::Multiverse<Recorder>>();
     }
 }

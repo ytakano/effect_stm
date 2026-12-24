@@ -492,14 +492,14 @@ fn rebase_reopens_fixed_and_segmented_stores_after_draining() {
     backend!(stm_backends::TwoPlsf);
     backend!(stm_backends::Multiverse);
     backend!(stm_backends::Norec);
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        backend!(stm_backends::Tl2Wide);
-        backend!(stm_backends::DctlWide);
-        backend!(stm_backends::DcotlWide);
-        backend!(stm_backends::TwoPlsfWide);
-        backend!(stm_backends::MultiverseWide);
-        backend!(stm_backends::NorecWide);
+        backend!(stm_backends::v32::Tl2);
+        backend!(stm_backends::v32::Dctl);
+        backend!(stm_backends::v32::Dcotl);
+        backend!(stm_backends::v32::TwoPlsf);
+        backend!(stm_backends::v32::Multiverse);
+        backend!(stm_backends::v32::Norec);
     }
 }
 

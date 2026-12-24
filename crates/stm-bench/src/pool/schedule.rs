@@ -1,18 +1,19 @@
 //! Freeze logical input, treatment order and binary identities before execution.
 use super::*;
 use crate::archive_budget::{Estimate, FILE_OVERHEAD, frame_space};
+use crate::input::backend;
 use crate::input::{SplitMix64, check_counter_bound};
 
 const CONFIG: &str = include_str!("../../../../bench/evaluation/pool.toml");
 pub(super) const BACKENDS: [&str; 8] = [
     "global-try",
-    "tl2-bounded",
-    "norec-bounded",
-    "dctl-bounded",
-    "dcotl-bounded",
-    "2plsf-bounded",
-    "multiverse-bounded",
-    "ss-stm",
+    backend::TL2,
+    backend::NOREC,
+    backend::DCTL,
+    backend::DCOTL,
+    backend::TWO_PLSF,
+    backend::MULTIVERSE,
+    backend::SS_STM,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +65,7 @@ pub(super) enum Stage {
 #[serde(deny_unknown_fields)]
 pub(super) struct Selection {
     pub backends: BackendSet,
+    pub version_bits: u32,
     #[serde(default = "crate::writer::missing")]
     pub writer_id_bits: Option<u32>,
     pub backend: String,
@@ -211,8 +213,9 @@ fn matrix(
         base.attempts = 1;
         ensure!(
             s.backends == backends
+                && s.version_bits == 64
                 && backends.names().contains(&s.backend.as_str())
-                && s.writer_id_bits == crate::writer::bits(&s.backend, 32)
+                && s.writer_id_bits == crate::writer::bits(&s.backend, s.version_bits)
                 && cases.contains(&base)
                 && matches!(s.condition.attempts, 1 | 8)
                 && !s.reasons.is_empty()
@@ -260,8 +263,8 @@ fn matrix(
                     let count = 512
                         + c.requests.iter().sum::<usize>() as u64
                         + c.readers as u64 * 1_000_000;
-                    check_counter_bound(backend, 32, count, count * 8)?;
-                    let writer_id_bits = crate::writer::bits(backend, 32);
+                    check_counter_bound(backend, 64, count, count * 8)?;
+                    let writer_id_bits = crate::writer::bits(backend, 64);
                     if let Some(bits) = writer_id_bits {
                         count_ids(&mut ids, bits, &c)?;
                     }
@@ -330,8 +333,8 @@ fn validate(source: &str) -> Result<()> {
     let source = toml::from_str::<toml::Value>(source)?;
     ensure!(
         source == toml::from_str::<toml::Value>(CONFIG)?
-            && source["version_bits"].as_integer() == Some(32)
-            && source["writer_id_bits"].as_integer() == Some(32),
+            && source["version_bits"].as_integer() == Some(64)
+            && source["writer_id_bits"].as_integer() == Some(64),
         "expected pool protocol v1"
     );
 
@@ -362,8 +365,9 @@ fn all_selections(backends: BackendSet) -> Vec<Selection> {
                 condition.attempts = attempts;
                 selections.push(Selection {
                     backends,
+                    version_bits: 64,
                     backend: backend.into(),
-                    writer_id_bits: crate::writer::bits(backend, 32),
+                    writer_id_bits: crate::writer::bits(backend, 64),
                     condition: condition.clone(),
                     reasons: vec!["capacity estimate only".into()],
                 });
@@ -509,9 +513,9 @@ mod tests {
                 Kind::Trim => 15 * (7 + c.readers as u64),
             };
             let mut ids = crate::writer::Budget::default();
-            ids.add(32, &[u64::from(u32::MAX) - 1 - count])?;
-            count_ids(&mut ids, 32, &c)?;
-            assert!(ids.add(32, &[1]).is_err());
+            ids.add(64, &[u64::MAX - 1 - count])?;
+            count_ids(&mut ids, 64, &c)?;
+            assert!(ids.add(64, &[1]).is_err());
         }
         Ok(())
     }
@@ -551,6 +555,12 @@ mod tests {
 
     #[test]
     fn exact_matrix_and_order() -> Result<()> {
+        validate(CONFIG)?;
+        for key in ["version_bits", "writer_id_bits"] {
+            assert!(
+                validate(&CONFIG.replace(&format!("{key} = 64"), &format!("{key} = 32"))).is_err()
+            );
+        }
         let mut counts = [0; 2];
         for mode in [Mode::Throughput, Mode::Latency, Mode::Diagnostic] {
             let plan = groups(BackendSet::Legacy, Stage::Main, mode, 7, None)?;
@@ -625,6 +635,30 @@ mod tests {
     }
 
     #[test]
+    fn detail_requires_the_main_version_even_without_writer_ids() -> Result<()> {
+        let set = BackendSet::SsStm;
+        let mut selection = all_selections(set).pop().unwrap();
+        assert_eq!(selection.writer_id_bits, None);
+        let detail = |s: &Selection| {
+            matrix(
+                set,
+                Stage::Detail,
+                Mode::Latency,
+                7,
+                Some(std::slice::from_ref(s)),
+                false,
+            )
+        };
+        detail(&selection)?;
+        selection.version_bits = 32;
+        assert!(detail(&selection).is_err());
+        let mut legacy = serde_json::to_value(&selection)?;
+        legacy.as_object_mut().unwrap().remove("version_bits");
+        assert!(serde_json::from_value::<Selection>(legacy).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn streams_and_detail_replay() -> Result<()> {
         let mut selection = vec![];
         for c in cases(false, 7) {
@@ -644,6 +678,7 @@ mod tests {
             }
             selection.push(Selection {
                 backends: BackendSet::Legacy,
+                version_bits: 64,
                 backend: BACKENDS[0].into(),
                 writer_id_bits: None,
                 condition: c,

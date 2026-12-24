@@ -1,6 +1,7 @@
 //! Fixed-size records in the timed path. Allocate maps and format failures
 //! only once all workers have finished and memory has been unlocked.
 use super::*;
+use crate::input::backend;
 use serde_json::json;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -96,16 +97,16 @@ impl Diagnostic {
             let mut unknown = 0;
             match job.backend.as_str() {
                 GlobalLock::ID => global_lock = begin,
-                Norec::ID => {
+                backend::NOREC => {
                     shared_clock += begin + read + write;
                     unknown = validation;
                 }
-                Multiverse::ID => {
+                backend::MULTIVERSE => {
                     // WriteLock covers both sequence CAS and history exhaustion.
                     unknown = begin + read + write;
                     shared_clock += validation;
                 }
-                TwoPlsf::ID => {
+                backend::TWO_PLSF => {
                     // Both lock phases can also report a failed priority CAS.
                     registration = begin;
                     unknown = read + write;
@@ -169,9 +170,9 @@ pub(in crate::controlled) fn check_diagnostic(
             }
             let [begin, _, _, clock, validation] = conflicts;
             ensure!(
-                (job.backend == Tl2::ID || clock == 0)
-                    && (job.backend != Tl2::ID || begin == 0)
-                    && (job.backend != TwoPlsf::ID || validation == 0),
+                (job.backend == backend::TL2 || clock == 0)
+                    && (job.backend != backend::TL2 || begin == 0)
+                    && (job.backend != backend::TWO_PLSF || validation == 0),
                 "unsupported conflict phase"
             );
         }

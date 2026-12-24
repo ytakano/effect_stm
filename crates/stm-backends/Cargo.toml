@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+default = ["version64"]
+version32 = []
 test-hooks = []
 global-try = []
 tl2-bounded = []

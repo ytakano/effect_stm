@@ -104,14 +104,14 @@ fn range_and_rebalance_prefixes() {
         check::<Dcotl>(split);
         check::<TwoPlsf>(split);
         check::<Multiverse>(split);
-        #[cfg(feature = "version64")]
+        #[cfg(feature = "version32")]
         {
-            check::<Tl2Wide>(split);
-            check::<NorecWide>(split);
-            check::<DctlWide>(split);
-            check::<DcotlWide>(split);
-            check::<TwoPlsfWide>(split);
-            check::<MultiverseWide>(split);
+            check::<stm_backends::v32::Tl2>(split);
+            check::<stm_backends::v32::Norec>(split);
+            check::<stm_backends::v32::Dctl>(split);
+            check::<stm_backends::v32::Dcotl>(split);
+            check::<stm_backends::v32::TwoPlsf>(split);
+            check::<stm_backends::v32::Multiverse>(split);
         }
     }
 }
@@ -243,14 +243,14 @@ fn boundaries_and_reuse() {
         edges::<Dcotl>(race);
         edges::<TwoPlsf>(race);
         edges::<Multiverse>(race);
-        #[cfg(feature = "version64")]
+        #[cfg(feature = "version32")]
         {
-            edges::<Tl2Wide>(race);
-            edges::<NorecWide>(race);
-            edges::<DctlWide>(race);
-            edges::<DcotlWide>(race);
-            edges::<TwoPlsfWide>(race);
-            edges::<MultiverseWide>(race);
+            edges::<stm_backends::v32::Tl2>(race);
+            edges::<stm_backends::v32::Norec>(race);
+            edges::<stm_backends::v32::Dctl>(race);
+            edges::<stm_backends::v32::Dcotl>(race);
+            edges::<stm_backends::v32::TwoPlsf>(race);
+            edges::<stm_backends::v32::Multiverse>(race);
         }
     }
 }

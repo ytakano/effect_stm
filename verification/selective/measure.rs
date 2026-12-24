@@ -9,7 +9,10 @@ use stm::{
     AttemptLog, Backend, Fault, Policy, WaitError, WaitPolicy, WaitPoll, WaitRegistry, WaitStats,
     containers::{Failure, Report},
 };
+#[cfg(not(feature = "version32"))]
 use stm_backends::Tl2;
+#[cfg(feature = "version32")]
+use stm_backends::v32::Tl2;
 use ticks::{Context, Stm, publish, watch};
 
 stm::stm_module! {
@@ -325,6 +328,7 @@ fn readers<const K: usize>(cfg: Config) {
 }
 
 fn main() {
+    assert_eq!(Tl2::ID, "tl2-bounded");
     let mut args = std::env::args().skip(1);
     let cfg = Config {
         n: args.next().unwrap().parse().unwrap(),

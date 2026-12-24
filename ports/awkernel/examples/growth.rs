@@ -9,14 +9,29 @@ use effect_stm::{
 use stm_awkernel::journal;
 
 fn main() {
-    #[cfg(feature = "ss-stm")]
+    #[cfg(all(
+        feature = "ss-stm",
+        any(feature = "version64", not(feature = "version32"))
+    ))]
     exercise::<stm_awkernel::SsStm>();
-    #[cfg(feature = "tl2-bounded")]
+    #[cfg(all(feature = "ss-stm", feature = "version32"))]
+    exercise::<stm_awkernel::SsStm32>();
+    #[cfg(all(
+        feature = "tl2-bounded",
+        any(feature = "version64", not(feature = "version32"))
+    ))]
     exercise::<stm_awkernel::Tl2>();
+    #[cfg(all(feature = "tl2-bounded", feature = "version32"))]
+    exercise::<stm_awkernel::Tl232>();
     #[cfg(feature = "global-try")]
     exercise::<stm_awkernel::GlobalLock>();
-    #[cfg(feature = "norec-bounded")]
+    #[cfg(all(
+        feature = "norec-bounded",
+        any(feature = "version64", not(feature = "version32"))
+    ))]
     exercise::<stm_awkernel::Norec>();
+    #[cfg(all(feature = "norec-bounded", feature = "version32"))]
+    exercise::<stm_awkernel::Norec32>();
 }
 
 fn exercise<B: effect_stm::spi::SegmentedBackend>() {

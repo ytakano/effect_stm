@@ -62,7 +62,7 @@ python3 -B bench/evaluation/check_comparison.py ordering --builds "$root" \
 | 拡張・取消し | B | D | 1ワーカー |
 
 - [WM2 の判定](../../verification/weak-memory/README.md#判定と-wm3-への引継ぎ)に従い変更は1箇所ずつ。
-  Global Lock は幅共通で32に集約する。TL2、NOrec、2PLSF、Multiverse は32・64。
+  Global Lock は幅共通で、両幅を選ぶ場合は64に集約する。TL2、NOrec、2PLSF、Multiverse は32・64。
   DCTL・DCOTL は書き手 ID の変更により32だけ。`2plsf-segmented` は固定長側に適用箇所がない。
 - 固定9負荷の標準5負荷は7方式、拡張4負荷と診断は Global Lock・TL2・NOrec。
   Global Lock 以外は変更箇所に到達しない `read8` と `array-sum8` の対を作らない。

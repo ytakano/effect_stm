@@ -16,7 +16,7 @@ class ElfTests(unittest.TestCase):
         self.out = Path(temp.name)
         self.symbols = [
             "probe::main",
-            "probe::selected::<stm_backends::dctl::Bounded<stm_backends::atomic::Native, (), false>, 3, 0>",
+            "probe::selected::<stm_backends::wide::dctl::Bounded<stm_backends::atomic::Native, (), false>, 3, 0>",
             "probe::fixed::initialize",
             "probe::fixed::execute",
         ]
@@ -79,8 +79,9 @@ class ElfTests(unittest.TestCase):
                     self.inspect()
 
     def test_mixed_selection(self):
-        for extra in ["probe::marker", "probe::warm_stack", "stm_backends::tl2::Tx",
-                      "stm_backends::dctl::Tx<1024, 16, 8, stm_backends::atomic::Native, (), true>",
+        for extra in ["probe::marker", "probe::warm_stack", "stm_backends::wide::tl2::Tx",
+                      "stm_backends::dctl::Tx",
+                      "stm_backends::wide::dctl::Tx<1024, 16, 8, stm_backends::atomic::Native, (), true>",
                       "stm_workloads::shared::bank::read8::bind", "probe::fixed::execute"]:
             with self.subTest(extra=extra):
                 self.reports(extra)
@@ -96,7 +97,7 @@ class ElfTests(unittest.TestCase):
             elf.inspect_elf(self.out, "mutex-single", "batch", "standard")
 
     def test_rq1_requires_only_selected_transaction(self):
-        ty = "stm_backends::tl2::Bounded<stm_backends::atomic::Native, ()>"
+        ty = "stm_backends::wide::tl2::Bounded<stm_backends::atomic::Native, ()>"
         self.symbols[1] = f"probe::selected::<{ty}, 3, 2>"
         case = ("tl2-bounded", "transfer", "handwritten")
         call = f"<probe::bodies::bank::transfer::Call<stm::containers::Static<{ty}, 1024, 1024, 0, 1>>>"

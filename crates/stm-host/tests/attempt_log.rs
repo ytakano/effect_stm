@@ -77,19 +77,19 @@ fn distinct_entries_and_owner_baseline_survive_reuse() {
     exercise::<DcotlWithCounters>();
     exercise::<TwoPlsfWithCounters>();
     exercise::<MultiverseWithCounters>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        exercise::<Tl2Wide>();
-        exercise::<NorecWide>();
-        exercise::<DctlWide>();
-        exercise::<DcotlWide>();
-        exercise::<TwoPlsfWide>();
-        exercise::<MultiverseWide>();
-        exercise::<Tl2WideWithCounters>();
-        exercise::<NorecWideWithCounters>();
-        exercise::<DctlWideWithCounters>();
-        exercise::<DcotlWideWithCounters>();
-        exercise::<TwoPlsfWideWithCounters>();
-        exercise::<MultiverseWideWithCounters>();
+        exercise::<stm_backends::v32::Tl2>();
+        exercise::<stm_backends::v32::Norec>();
+        exercise::<stm_backends::v32::Dctl>();
+        exercise::<stm_backends::v32::Dcotl>();
+        exercise::<stm_backends::v32::TwoPlsf>();
+        exercise::<stm_backends::v32::Multiverse>();
+        exercise::<stm_backends::v32::Tl2WithCounters>();
+        exercise::<stm_backends::v32::NorecWithCounters>();
+        exercise::<stm_backends::v32::DctlWithCounters>();
+        exercise::<stm_backends::v32::DcotlWithCounters>();
+        exercise::<stm_backends::v32::TwoPlsfWithCounters>();
+        exercise::<stm_backends::v32::MultiverseWithCounters>();
     }
 }

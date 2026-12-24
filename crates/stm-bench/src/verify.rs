@@ -625,7 +625,7 @@ mod tests {
 
     #[test]
     fn two_workers_can_exhaust_an_allowed_conflict_only() {
-        let backend = lookup("global-try", 32).unwrap();
+        let backend = lookup("global-try", 64).unwrap();
         let committed = Worker {
             commits: 2,
             ..Worker::default()
@@ -652,11 +652,11 @@ mod tests {
             ..Worker::default()
         };
         let backends = [
-            lookup("tl2-bounded", 32).unwrap(),
-            lookup("norec-bounded", 32).unwrap(),
-            lookup("dctl-bounded", 32).unwrap(),
-            lookup("dcotl-bounded", 32).unwrap(),
-            lookup("multiverse-bounded", 32).unwrap(),
+            lookup("tl2-bounded", 64).unwrap(),
+            lookup("norec-bounded", 64).unwrap(),
+            lookup("dctl-bounded", 64).unwrap(),
+            lookup("dcotl-bounded", 64).unwrap(),
+            lookup("multiverse-bounded", 64).unwrap(),
         ];
         for backend in &backends {
             check_conflicts(backend, Workload::Read8, &worker, 2, 0).unwrap();
@@ -668,7 +668,7 @@ mod tests {
             check_conflicts(backend, Workload::Mixed, &worker, 2, 0).unwrap();
         }
         check_conflicts(
-            &lookup("global-try", 32).unwrap(),
+            &lookup("global-try", 64).unwrap(),
             Workload::Read8,
             &worker,
             2,
@@ -680,12 +680,12 @@ mod tests {
     #[test]
     fn terminal_conflicts_depend_on_the_shared_cells_and_protocol() {
         use Workload::*;
-        let tl2 = lookup("tl2-bounded", 32).unwrap();
-        let norec = lookup("norec-bounded", 32).unwrap();
-        let dctl = lookup("dctl-bounded", 32).unwrap();
-        let dcotl = lookup("dcotl-bounded", 32).unwrap();
-        let two_plsf = lookup("2plsf-bounded", 32).unwrap();
-        let multiverse = lookup("multiverse-bounded", 32).unwrap();
+        let tl2 = lookup("tl2-bounded", 64).unwrap();
+        let norec = lookup("norec-bounded", 64).unwrap();
+        let dctl = lookup("dctl-bounded", 64).unwrap();
+        let dcotl = lookup("dcotl-bounded", 64).unwrap();
+        let two_plsf = lookup("2plsf-bounded", 64).unwrap();
+        let multiverse = lookup("multiverse-bounded", 64).unwrap();
         for reason in [Begin, Read, WriteLock, Validation, ClockReservation] {
             let worker = Worker {
                 retry_limit: 1,
@@ -738,13 +738,13 @@ mod tests {
 
     #[test]
     fn mixed_update_only_conflicts_require_distinct_failed_transfers() {
-        let tl2 = lookup("tl2-bounded", 32).unwrap();
-        let norec = lookup("norec-bounded", 32).unwrap();
-        let dctl = lookup("dctl-bounded", 32).unwrap();
-        let dcotl = lookup("dcotl-bounded", 32).unwrap();
-        let two_plsf = lookup("2plsf-bounded", 32).unwrap();
-        let multiverse = lookup("multiverse-bounded", 32).unwrap();
-        let global = lookup("global-try", 32).unwrap();
+        let tl2 = lookup("tl2-bounded", 64).unwrap();
+        let norec = lookup("norec-bounded", 64).unwrap();
+        let dctl = lookup("dctl-bounded", 64).unwrap();
+        let dcotl = lookup("dcotl-bounded", 64).unwrap();
+        let two_plsf = lookup("2plsf-bounded", 64).unwrap();
+        let multiverse = lookup("multiverse-bounded", 64).unwrap();
+        let global = lookup("global-try", 64).unwrap();
         let mut worker = Worker {
             retry_limit: 1,
             ..Worker::default()
@@ -841,7 +841,7 @@ fn bit_flip_retry_reasons_allow_restored_words_but_no_clock_race() {
             ),
             ("norec-bounded", reason != ClockReservation),
         ] {
-            let backend = lookup(id, 32).unwrap();
+            let backend = lookup(id, 64).unwrap();
             assert_eq!(
                 backend.permits(Workload::BitFlip, 2, crate::input::Kind::BitFlip, reason),
                 valid,

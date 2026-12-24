@@ -1,5 +1,7 @@
 # `or_else` の検証と測定
 
+以下の記録では `version64` で両幅を有効にした。現行版で両幅を再検査するときは `version32` を追加する。
+
 [利用例](or_else.md)と[仕様の OE1〜OE5](../plan/or_else.md#6-処理量と実装順)に対応する。
 固定長・区画版の全7方式を検査した。Global Lock を1型、その他の6方式を版数幅32・64ビットの各2型と数え、計13型とする。
 DCTL・DCOTL の書き手 ID は版数と同じ幅。共有値、版、ロックのメモリ順序は既存の `SeqCst` を維持した。
@@ -176,7 +178,7 @@ Linux x86_64 で GDB による子プロセスの追跡が可能な環境を使�
 ```sh
 set -eu
 out=$(mktemp -d)
-cargo +stable build --locked --release -p stm-conformance --features version64 --example or_else_cost
+cargo +stable build --locked --release -p stm-conformance --features version32 --example or_else_cost
 bin=target/release/examples/or_else_cost
 LC_ALL=C gdb -nx -batch -x verification/or-else/host.gdb --args "$bin" --probe > "$out/host-gdb.log"
 for i in 1 2 3 4 5

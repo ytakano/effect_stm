@@ -238,14 +238,14 @@ fn maintenance_retains_both_halves_of_a_commit() {
     maintenance::<Dcotl>();
     maintenance::<TwoPlsf>();
     maintenance::<Multiverse>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        maintenance::<stm_backends::Tl2Wide>();
-        maintenance::<stm_backends::NorecWide>();
-        maintenance::<stm_backends::DctlWide>();
-        maintenance::<stm_backends::DcotlWide>();
-        maintenance::<stm_backends::TwoPlsfWide>();
-        maintenance::<stm_backends::MultiverseWide>();
+        maintenance::<stm_backends::v32::Tl2>();
+        maintenance::<stm_backends::v32::Norec>();
+        maintenance::<stm_backends::v32::Dctl>();
+        maintenance::<stm_backends::v32::Dcotl>();
+        maintenance::<stm_backends::v32::TwoPlsf>();
+        maintenance::<stm_backends::v32::Multiverse>();
     }
 }
 

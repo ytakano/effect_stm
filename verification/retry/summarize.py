@@ -95,7 +95,7 @@ def read(text, n, cost):
     if cost:
         for case in ("register", "unregister"):
             rows["host", case] = latency("host", case, n)
-        run("tl2-bounded", "threaded", n)
+        run("tl2-bounded-64", "threaded", n)
         threads = [take("pin", role, "", ["tid", "allowed"]) for role in ("writer", "reader")]
         check(0 < threads[0]["tid"] != threads[1]["tid"] > 0, "invalid thread IDs")
         pins = tuple(thread["allowed"] for thread in threads)

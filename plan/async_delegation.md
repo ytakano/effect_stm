@@ -67,9 +67,9 @@
 
 ```sh
 cargo +stable test --locked -p stm-delegation --lib handoff::tests
-cargo +stable test --locked -p stm-conformance --features version64 \
+cargo +stable test --locked -p stm-conformance --features version32 \
   --test async_delegation --test async_dispatch --test async_growth
-cargo +stable test --locked -p stm-conformance --features model,version64 --test opacity -- --skip exhaustive_
+cargo +stable test --locked -p stm-conformance --features model,version32 --test opacity -- --skip exhaustive_
 cargo +stable test --locked --manifest-path ports/awkernel/Cargo.toml --all-features --all-targets
 cargo +stable run --locked --release -p stm-conformance --example async_delegation_cost
 ```

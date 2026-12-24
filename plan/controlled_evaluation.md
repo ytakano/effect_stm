@@ -1,5 +1,7 @@
 # 固定長ストアでの STM と Mutex の比較
 
+現行の基準測定では版管理語と DCTL・DCOTL の書き手 ID を64ビットとする。
+
 [Issue #19](https://github.com/ytakano/effect_stm/issues/19) の問いは、同じ要求を処理するとき、
 どの条件で各 STM が単一・分割 Mutex より多くの要求を成功させ、どの条件で待ち時間や失敗が増えるかである。
 [独立実行の計画](overnight_evaluation.md#独立して実行する範囲)に沿って、以下を v2 の仕様とする。

@@ -16,7 +16,7 @@ def row(width, backend="tl2-bounded", mode="throughput"):
     suffix = "-64" if width == 64 and versioned else ""
     if mode == "diagnostic" and versioned:
         suffix += "-diagnostic"
-    return dict(schema_version=7, version_bits=width, backend_version_bits=width if versioned else None,
+    return dict(schema_version=8, version_bits=width, backend_version_bits=width if versioned else None,
                 writer_id_bits=width if backend in ("dctl-bounded", "dcotl-bounded") else None,
                 backend=backend, measured_id=backend + suffix, status="ok", mode=mode,
                 workload="transfer", workers=2, max_attempts=8, seed=11, run_order=0,
@@ -69,9 +69,9 @@ class WidthTest(unittest.TestCase):
             for width, build_id in [(32, "reviewed"), (64, "unreviewed")]:
                 local = row(width)
                 scheduled = [local["run_id"], row(width, "global-try")["run_id"]]
-                manifest = dict(schema_version=7, schedule=dict(rows=scheduled),
+                manifest = dict(schema_version=8, schedule=dict(rows=scheduled),
                                 config=dict(version_bits=width, writer_id_bits=None, backends=["tl2-bounded"]),
-                                build=dict(version64=True, binary_sha256="elf"), build_id=build_id,
+                                build=dict(version64=True, version32=True, binary_sha256="elf"), build_id=build_id,
                                 environment=dict(control=None, cpus=[]))
                 (root / "runs.jsonl").write_text(json.dumps(local))
                 path = root / "manifest.json"

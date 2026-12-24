@@ -15,12 +15,6 @@ use stm_backends::{
     MultiverseWithCounters, Norec, NorecWithCounters, Tl2, Tl2WithCounters, TwoPlsf,
     TwoPlsfWithCounters, model::FixedFixture,
 };
-#[cfg(feature = "version64")]
-use stm_backends::{
-    DcotlWide, DcotlWideWithCounters, DctlWide, DctlWideWithCounters, MultiverseWide,
-    MultiverseWideWithCounters, NorecWide, NorecWideWithCounters, Tl2Wide, Tl2WideWithCounters,
-    TwoPlsfWide, TwoPlsfWideWithCounters,
-};
 use stm_workloads::explicit::bank;
 
 #[path = "rebase/cycles.rs"]
@@ -153,8 +147,8 @@ fn once<T>(result: Result<T, Error>) -> Report<T> {
 #[test]
 fn exhausted_request_ends_before_maintenance_and_rebinding() {
     tl2_boundary::<Tl2WithCounters>();
-    #[cfg(feature = "version64")]
-    tl2_boundary::<Tl2WideWithCounters>();
+    #[cfg(feature = "version32")]
+    tl2_boundary::<stm_backends::v32::Tl2WithCounters>();
 }
 
 fn tl2_boundary<B: FixedFixture>() {
@@ -225,8 +219,8 @@ fn tl2_boundary<B: FixedFixture>() {
 #[test]
 fn successful_norec_revalidation_exhausts_before_a_second_cas() {
     norec_boundary::<NorecWithCounters>();
-    #[cfg(feature = "version64")]
-    norec_boundary::<NorecWideWithCounters>();
+    #[cfg(feature = "version32")]
+    norec_boundary::<stm_backends::v32::NorecWithCounters>();
 }
 
 fn norec_boundary<B: FixedFixture>() {
@@ -268,12 +262,12 @@ macro_rules! fixed_backends {
         $run::<Tl2WithCounters>().unwrap();
         $run::<Norec>().unwrap();
         $run::<NorecWithCounters>().unwrap();
-        #[cfg(feature = "version64")]
+        #[cfg(feature = "version32")]
         {
-            $run::<Tl2Wide>().unwrap();
-            $run::<Tl2WideWithCounters>().unwrap();
-            $run::<NorecWide>().unwrap();
-            $run::<NorecWideWithCounters>().unwrap();
+            $run::<stm_backends::v32::Tl2>().unwrap();
+            $run::<stm_backends::v32::Tl2WithCounters>().unwrap();
+            $run::<stm_backends::v32::Norec>().unwrap();
+            $run::<stm_backends::v32::NorecWithCounters>().unwrap();
         }
         $run::<Multiverse>().unwrap();
         $run::<MultiverseWithCounters>().unwrap();
@@ -283,16 +277,16 @@ macro_rules! fixed_backends {
         $run::<DctlWithCounters>().unwrap();
         $run::<Dcotl>().unwrap();
         $run::<DcotlWithCounters>().unwrap();
-        #[cfg(feature = "version64")]
+        #[cfg(feature = "version32")]
         {
-            $run::<MultiverseWide>().unwrap();
-            $run::<MultiverseWideWithCounters>().unwrap();
-            $run::<TwoPlsfWide>().unwrap();
-            $run::<TwoPlsfWideWithCounters>().unwrap();
-            $run::<DctlWide>().unwrap();
-            $run::<DctlWideWithCounters>().unwrap();
-            $run::<DcotlWide>().unwrap();
-            $run::<DcotlWideWithCounters>().unwrap();
+            $run::<stm_backends::v32::Multiverse>().unwrap();
+            $run::<stm_backends::v32::MultiverseWithCounters>().unwrap();
+            $run::<stm_backends::v32::TwoPlsf>().unwrap();
+            $run::<stm_backends::v32::TwoPlsfWithCounters>().unwrap();
+            $run::<stm_backends::v32::Dctl>().unwrap();
+            $run::<stm_backends::v32::DctlWithCounters>().unwrap();
+            $run::<stm_backends::v32::Dcotl>().unwrap();
+            $run::<stm_backends::v32::DcotlWithCounters>().unwrap();
         }
     }};
 }

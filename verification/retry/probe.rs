@@ -61,7 +61,9 @@ mod replay {
     use super::*;
     use core::hint::black_box;
     use stm::Backend;
-    #[cfg(not(wide))]
+    #[cfg(version32)]
+    use stm_backends::v32::{Dcotl, Dctl, Multiverse, Norec, Tl2, TwoPlsf};
+    #[cfg(not(any(wide, version32)))]
     use stm_backends::{Dcotl, Dctl, Multiverse, Norec, Tl2, TwoPlsf};
     #[cfg(wide)]
     use stm_backends::{

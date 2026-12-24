@@ -101,78 +101,29 @@ fn bounds_and_reuse<B: SegmentedRebase>(diagnostic: bool) {
 
 #[test]
 fn segmented_bounds_abort_drop_and_reuse() {
-    #[cfg(feature = "ss-stm")]
-    {
-        bounds_and_reuse::<crate::SsStm>(false);
-        bounds_and_reuse::<crate::SsStmBase>(false);
-        bounds_and_reuse::<crate::SsStmWithCounters>(true);
-        #[cfg(feature = "version64")]
-        {
-            bounds_and_reuse::<crate::SsStmWide>(false);
-            bounds_and_reuse::<crate::SsStmBaseWide>(false);
-            bounds_and_reuse::<crate::SsStmWideWithCounters>(true);
-        }
+    macro_rules! versioned {
+        ($feature:literal, $normal:ident, $diagnostic:ident $(, $base:ident)?) => {
+            #[cfg(all(feature = $feature, feature = "version32"))]
+            {
+                bounds_and_reuse::<crate::v32::$normal>(false);
+                bounds_and_reuse::<crate::v32::$diagnostic>(true);
+                $(bounds_and_reuse::<crate::v32::$base>(false);)?
+            }
+            #[cfg(all(feature = $feature, any(feature = "version64", not(feature = "version32"))))]
+            {
+                bounds_and_reuse::<crate::$normal>(false);
+                bounds_and_reuse::<crate::$diagnostic>(true);
+                $(bounds_and_reuse::<crate::$base>(false);)?
+            }
+        };
     }
-    #[cfg(feature = "tl2-bounded")]
-    {
-        bounds_and_reuse::<crate::Tl2>(false);
-        bounds_and_reuse::<crate::Tl2WithCounters>(true);
-        #[cfg(feature = "version64")]
-        {
-            bounds_and_reuse::<crate::Tl2Wide>(false);
-            bounds_and_reuse::<crate::Tl2WideWithCounters>(true);
-        }
-    }
-    #[cfg(feature = "norec-bounded")]
-    {
-        bounds_and_reuse::<crate::Norec>(false);
-        bounds_and_reuse::<crate::NorecWithCounters>(true);
-        #[cfg(feature = "version64")]
-        {
-            bounds_and_reuse::<crate::NorecWide>(false);
-            bounds_and_reuse::<crate::NorecWideWithCounters>(true);
-        }
-    }
-    #[cfg(feature = "dctl-bounded")]
-    {
-        bounds_and_reuse::<crate::Dctl>(false);
-        bounds_and_reuse::<crate::DctlWithCounters>(true);
-        #[cfg(feature = "version64")]
-        {
-            bounds_and_reuse::<crate::DctlWide>(false);
-            bounds_and_reuse::<crate::DctlWideWithCounters>(true);
-        }
-    }
-    #[cfg(feature = "dcotl-bounded")]
-    {
-        bounds_and_reuse::<crate::Dcotl>(false);
-        bounds_and_reuse::<crate::DcotlWithCounters>(true);
-        #[cfg(feature = "version64")]
-        {
-            bounds_and_reuse::<crate::DcotlWide>(false);
-            bounds_and_reuse::<crate::DcotlWideWithCounters>(true);
-        }
-    }
-    #[cfg(feature = "2plsf-bounded")]
-    {
-        bounds_and_reuse::<crate::TwoPlsf>(false);
-        bounds_and_reuse::<crate::TwoPlsfWithCounters>(true);
-        #[cfg(feature = "version64")]
-        {
-            bounds_and_reuse::<crate::TwoPlsfWide>(false);
-            bounds_and_reuse::<crate::TwoPlsfWideWithCounters>(true);
-        }
-    }
-    #[cfg(feature = "multiverse-bounded")]
-    {
-        bounds_and_reuse::<crate::Multiverse>(false);
-        bounds_and_reuse::<crate::MultiverseWithCounters>(true);
-        #[cfg(feature = "version64")]
-        {
-            bounds_and_reuse::<crate::MultiverseWide>(false);
-            bounds_and_reuse::<crate::MultiverseWideWithCounters>(true);
-        }
-    }
+    versioned!("ss-stm", SsStm, SsStmWithCounters, SsStmBase);
+    versioned!("tl2-bounded", Tl2, Tl2WithCounters);
+    versioned!("norec-bounded", Norec, NorecWithCounters);
+    versioned!("dctl-bounded", Dctl, DctlWithCounters);
+    versioned!("dcotl-bounded", Dcotl, DcotlWithCounters);
+    versioned!("2plsf-bounded", TwoPlsf, TwoPlsfWithCounters);
+    versioned!("multiverse-bounded", Multiverse, MultiverseWithCounters);
 }
 
 pub(crate) struct Limit<const MAX: u64>;
@@ -284,23 +235,21 @@ mod pins {
         assert_eq!(LIVE.load(SeqCst), 0);
 
         check::<model::Global<Trace>>(2);
-        check::<model::Tl2<Trace>>(2);
-        check::<model::SsStm<Trace>>(2);
-        check::<model::Norec<Trace>>(2);
-        #[cfg(feature = "version64")]
-        {
-            check::<model::Tl2Wide<Trace>>(2);
-            check::<model::SsStmWide<Trace>>(2);
-            check::<model::NorecWide<Trace>>(2);
-            check::<model::DctlWide<Trace>>(2);
-            check::<model::DcotlWide<Trace>>(2);
-            check::<model::TwoPlsfWide<Trace>>(4);
-            check::<model::MultiverseWide<Trace>>(2);
+        macro_rules! versioned {
+            ($backend:ident, $expected:expr) => {
+                #[cfg(feature = "version32")]
+                check::<crate::v32::model::$backend<Trace>>($expected);
+                #[cfg(any(feature = "version64", not(feature = "version32")))]
+                check::<model::$backend<Trace>>($expected);
+            };
         }
-        check::<model::Dctl<Trace>>(2);
-        check::<model::Dcotl<Trace>>(2);
+        versioned!(Tl2, 2);
+        versioned!(SsStm, 2);
+        versioned!(Norec, 2);
+        versioned!(Dctl, 2);
+        versioned!(Dcotl, 2);
         // The extra two borrows cover both reader-bit releases.
-        check::<model::TwoPlsf<Trace>>(4);
-        check::<model::Multiverse<Trace>>(2);
+        versioned!(TwoPlsf, 4);
+        versioned!(Multiverse, 2);
     }
 }

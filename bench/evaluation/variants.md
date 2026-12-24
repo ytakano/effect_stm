@@ -33,7 +33,10 @@ Cargo 成果物を別々に再利用する。証跡の出力先は再実行の�
 方式別の論証、[パッチ生成器](../../verification/weak-memory/variants/run.py)と現行バックエンドの
 ハッシュ一覧を照合する。変更時は適用範囲を再確認してから一覧の固定値を更新する。
 旧 WM2 以降に DSL・ホストと書き手 ID の実装が変わったため、旧検査時の全ファイル一致は主張しない。
-一度に変更するのは 1 箇所の store だけで、追加フェンスはない。Global Lock は 32 で代表する。
+現行の比較用ビルドは `version32` を追加して両幅を含める。既定幅の変更に伴う再照合では、
+WM2 の各候補の公開位置、atomic 操作と順序、版幅ごとの型、固定部と区画の宛先の順序を確認する。
+SS-STM は候補に含めない。各方式の証明の適用範囲と、以下の除外条件を維持する。
+一度に変更するのは 1 箇所の store だけで、追加フェンスはない。Global Lock は幅共通で、両幅を選ぶ場合は 64 で代表する。
 DCTL・DCOTL は 32 ビットだけを比較する。同じ ELF に入る 64 ビットの書き手 ID は
 WM2 の判定外で、固定長の計測入口でも拒否する。2PLSF は固定長の `release` に限る。
 プール比較と診断は Global Lock・TL2・NOrec に限る。候補は単一ワーカーまたは要求の応答から
@@ -60,7 +63,7 @@ WM2 の判定外で、固定長の計測入口でも拒否する。2PLSF は固�
 ## 本測定前の審査
 
 別の出力先へ上と同じ手順で `--smoke` を外してビルドする。通常版のコマンドは
-`cargo +stable build --release --locked -p stm-bench --features pool-evaluation,version64 --message-format=json-render-diagnostics`、
+`cargo +stable build --release --locked -p stm-bench --features pool-evaluation,version32 --message-format=json-render-diagnostics`、
 診断版は機能に `diagnostic` を加える。全逆アセンブリを保存する。
 
 [通常の G05 審査](../README.md#証跡の収集と判定)に加え、各版で

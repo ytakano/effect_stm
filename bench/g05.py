@@ -38,36 +38,36 @@ def runtime_text(out, name):
     return text
 
 
-def cargo_features(diagnostic, version64, controlled=False, pool=False, codegen=False):
+def cargo_features(diagnostic, version32, controlled=False, pool=False, codegen=False):
     if codegen:
-        if diagnostic or version64 or controlled or pool:
-            raise SystemExit("codegen evaluation requires its own non-diagnostic 32-bit build")
+        if diagnostic or version32 or controlled or pool:
+            raise SystemExit("codegen evaluation requires its own non-diagnostic 64-bit build")
         return ["codegen-evaluation"]
     if pool:
-        if version64 or controlled:
-            raise SystemExit("pool evaluation requires its own 32-bit build")
+        if version32 or controlled:
+            raise SystemExit("pool evaluation requires its own 64-bit build")
         return (["diagnostic"] if diagnostic else []) + ["explicit-layout", "pool-evaluation"]
     if controlled:
-        if version64:
-            raise SystemExit("controlled evaluation requires 32-bit counters")
+        if version32:
+            raise SystemExit("controlled evaluation requires 64-bit counters")
         return (["diagnostic"] if diagnostic else []) + ["explicit-layout"]
-    return (["diagnostic"] if diagnostic else []) + (["version64"] if version64 else [])
+    return (["diagnostic"] if diagnostic else []) + (["version32"] if version32 else [])
 
 
-def target_root(diagnostic, version64, controlled=False, pool=False, codegen=False):
+def target_root(diagnostic, version32, controlled=False, pool=False, codegen=False):
     if codegen:
         return Path("target/codegen")
     if pool:
         return Path("target/pool-diagnostic" if diagnostic else "target/pool")
     if controlled:
         return Path("target/controlled-diagnostic" if diagnostic else "target/controlled")
-    if version64:
-        return Path("target/version64-diagnostic" if diagnostic else "target/version64")
+    if version32:
+        return Path("target/version32-diagnostic" if diagnostic else "target/version32")
     return Path("target/diagnostic" if diagnostic else "target")
 
 
-def executable(diagnostic, version64=False, controlled=False, pool=False, codegen=False):
-    target = target_root(diagnostic, version64, controlled, pool, codegen)
+def executable(diagnostic, version32=False, controlled=False, pool=False, codegen=False):
+    target = target_root(diagnostic, version32, controlled, pool, codegen)
     binary = target / "release/stm-bench"
     for path in (binary, binary.with_suffix(".map")):
         if path.resolve() != path.absolute():
@@ -75,37 +75,37 @@ def executable(diagnostic, version64=False, controlled=False, pool=False, codege
     return binary
 
 
-def check_artifact(artifact, diagnostic, version64=False, controlled=False, pool=False, codegen=False):
-    binary = executable(diagnostic, version64, controlled, pool, codegen)
+def check_artifact(artifact, diagnostic, version32=False, controlled=False, pool=False, codegen=False):
+    binary = executable(diagnostic, version32, controlled, pool, codegen)
     if not (
         artifact["reason"] == "compiler-artifact"
         and artifact["target"]["name"] == "stm-bench"
         and artifact["target"]["kind"] == ["bin"]
         and artifact["profile"]["test"] is False
         and artifact["profile"]["opt_level"] == "3"
-        and artifact["features"] == cargo_features(diagnostic, version64, controlled, pool, codegen)
+        and artifact["features"] == cargo_features(diagnostic, version32, controlled, pool, codegen)
         and artifact["executable"] == str(binary.absolute())
     ):
         raise SystemExit("wrong Cargo artifact; check target, profile and selected features")
     return binary
 
 
-def build(diagnostic, version64, features, target_dir, controlled=False, pool=False, codegen=False):
+def build(diagnostic, version32, features, target_dir, controlled=False, pool=False, codegen=False):
     for key, value in os.environ.items():
         if value and (key in {"CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET",
                              "CARGO_BUILD_DIR", "CARGO_BUILD_BUILD_DIR"}
                       or key.startswith("CARGO_PROFILE_RELEASE_")):
             raise SystemExit(f"unset {key} for the standard host release build")
-    executable(diagnostic, version64, controlled, pool, codegen)  # Reject aliases before Cargo can overwrite the other build.
+    executable(diagnostic, version32, controlled, pool, codegen)  # Reject aliases before Cargo can overwrite the other build.
     result = subprocess.run(
         ["cargo", "+stable", "build", "--locked", "--release", "-p", "stm-bench",
          "--message-format=json-render-diagnostics", *features, *target_dir],
         stdout=subprocess.PIPE, check=True, text=True,
     )
-    return check_messages(result.stdout, diagnostic, version64, controlled, pool, codegen)
+    return check_messages(result.stdout, diagnostic, version32, controlled, pool, codegen)
 
 
-def check_messages(messages, diagnostic, version64, controlled=False, pool=False, codegen=False):
+def check_messages(messages, diagnostic, version32, controlled=False, pool=False, codegen=False):
     artifacts = []
     backend_seen = False
     layout_crates = {"stm", "stm_macros", "stm_workloads"}
@@ -126,7 +126,8 @@ def check_messages(messages, diagnostic, version64, controlled=False, pool=False
             missing_pool.discard(name)
         if name == "stm_backends":
             enabled = set(message["features"])
-            if "test-hooks" in enabled or ("version64" in enabled) != version64:
+            if ("test-hooks" in enabled or "version64" not in enabled
+                    or ("version32" in enabled) != version32):
                 raise SystemExit("unexpected stm-backends features")
             backend_seen = True
         if name == "stm-bench" and message["target"]["kind"] == ["bin"]:
@@ -184,25 +185,25 @@ def entries(text, columns, *, lld=False, controlled=False, pool=False, segment=F
     return found
 
 
-def expected_paths(diagnostic, version64=False, controlled=False, pool=False, codegen=False):
+def expected_paths(diagnostic, version32=False, controlled=False, pool=False, codegen=False):
     counts = "stm_backends::diagnostics::Counts" if diagnostic else "()"
     native = f"stm_backends::atomic::Native, {counts}"
     types = [
         "stm_backends::global::GlobalLock",
-        f"stm_backends::tl2::Bounded<{native}>",
-        f"stm_backends::norec::Bounded<{native}>",
+        f"stm_backends::wide::tl2::Bounded<{native}>",
+        f"stm_backends::wide::norec::Bounded<{native}>",
     ]
     if not diagnostic or controlled or pool:
         types += [
-            f"stm_backends::dctl::Bounded<{native}, false>",
-            f"stm_backends::dctl::Bounded<{native}, true>",
-            f"stm_backends::two_plsf::Bounded<{native}>",
-            f"stm_backends::multiverse::Bounded<{native}>",
+            f"stm_backends::wide::dctl::Bounded<{native}, false>",
+            f"stm_backends::wide::dctl::Bounded<{native}, true>",
+            f"stm_backends::wide::two_plsf::Bounded<{native}>",
+            f"stm_backends::wide::multiverse::Bounded<{native}>",
         ]
     if pool or (controlled and not diagnostic):
         # The demangler elides the default diagnostics parameter.
         suffix = f", {counts}" if diagnostic else ""
-        types.append(f"stm_backends::ss_stm::Bounded<stm_backends::atomic::Native, stm_backends::ss_stm::History{suffix}>")
+        types.append(f"stm_backends::wide::ss_stm::Bounded<stm_backends::atomic::Native, stm_backends::wide::ss_stm::History{suffix}>")
     if pool:
         if diagnostic:
             types = [f"stm_bench::pool::diagnostic::observe::Measured<{ty}>" for ty in types]
@@ -224,10 +225,8 @@ def expected_paths(diagnostic, version64=False, controlled=False, pool=False, co
     for workload in ("bit_flip", "ring", "array_sum8", "list8"):
         paths.update(f"{EXECUTE}_{workload}::<{ty}, {clock}>"
                      for ty in types[:3] for clock in clocks)
-    if version64:
-        # The observer and diagnostic types remain in their original modules.
-        paths |= {name.replace("stm_backends::", "stm_backends::wide::", 1)
-                  for name in paths if "global::GlobalLock" not in name}
+    if version32:
+        paths |= {name.replace("stm_backends::wide::", "stm_backends::") for name in paths}
     if codegen:
         paths.update(f"{CODEGEN_EXECUTE}{workload}_{body}"
                      for workload in ("transfer", "bit_flip", "ring", "array_sum8", "list8")
@@ -235,7 +234,7 @@ def expected_paths(diagnostic, version64=False, controlled=False, pool=False, co
     return paths
 
 
-def check_paths(out, diagnostic, version64=False, controlled=False, pool=False, codegen=False, *, segment=()):
+def check_paths(out, diagnostic, version32=False, controlled=False, pool=False, codegen=False, *, segment=()):
     options = dict(controlled=controlled, pool=pool, segment=bool(segment))
     nm = entries(runtime_text(out, "symbols.txt"), r"([0-9a-f]+) +([0-9a-f]+) +[tT] +", **options)
     lld = entries(runtime_text(out, "link.map"),
@@ -247,7 +246,7 @@ def check_paths(out, diagnostic, version64=False, controlled=False, pool=False, 
         ("stm_bench::diagnostic::Measured<" in name) != diagnostic for name in nm if name not in segment
     ):
         raise SystemExit("wrong build in execute symbols")
-    unexpected = set(nm) ^ (expected_paths(diagnostic, version64, controlled, pool, codegen) | set(segment))
+    unexpected = set(nm) ^ (expected_paths(diagnostic, version32, controlled, pool, codegen) | set(segment))
     if unexpected:
         raise SystemExit(f"unexpected execute coverage: {sorted(unexpected)}")
     # objdump may pick only one label for aliased functions.
@@ -388,23 +387,20 @@ def check_pool(source):
         raise SystemExit(f"missing pool transactions: {sorted(expected)}")
 
 
-def writer_id_bits(binary, diagnostic, version64, controlled, pool):
+def writer_id_bits(binary, diagnostic, version32, controlled, pool):
     widths = json.loads(subprocess.check_output([binary, "writer-id-bits"]))
     expected = {}
     if not diagnostic or controlled or pool:
-        expected = {"dctl-bounded": 32, "dcotl-bounded": 32}
-        if version64:
-            wide = widths.get("dctl-bounded-64")
-            if wide not in (32, 64):
-                raise SystemExit("missing or invalid wide writer ID width")
-            expected.update({"dctl-bounded-64": wide, "dcotl-bounded-64": wide})
+        expected = {"dctl-bounded-64": 64, "dcotl-bounded-64": 64}
+        if version32:
+            expected.update({"dctl-bounded": 32, "dcotl-bounded": 32})
     if widths != expected or any(type(bits) is not int for bits in widths.values()):
         raise SystemExit("unexpected writer ID widths")
     return widths
 
 
-def check_evidence(out, diagnostic, version64=False, controlled=False, pool=False, codegen=False):
-    binary = check_artifact(json.loads((out / "artifact.json").read_text()), diagnostic, version64, controlled, pool, codegen)
+def check_evidence(out, diagnostic, version32=False, controlled=False, pool=False, codegen=False):
+    binary = check_artifact(json.loads((out / "artifact.json").read_text()), diagnostic, version32, controlled, pool, codegen)
     files = inventory(out)
     if sha256(binary) != files["stm-bench"] or sha256(binary.with_suffix(".map")) != files["link.map"]:
         raise SystemExit("binary or link map changed")
@@ -429,17 +425,17 @@ def check_evidence(out, diagnostic, version64=False, controlled=False, pool=Fals
         check_expansion(padded, PADDED)
         if codegen:
             check_expansion(bodies, ("transfer", "bit_flip", "sum8", *PADDED), paired=True)
-    check_paths(out, diagnostic, version64, controlled, pool, codegen)
-    return files, writer_id_bits(binary, diagnostic, version64, controlled, pool)
+    check_paths(out, diagnostic, version32, controlled, pool, codegen)
+    return files, writer_id_bits(binary, diagnostic, version32, controlled, pool)
 
 
-def collect(out, diagnostic=False, version64=False, controlled=False, pool=False, codegen=False):
-    enabled = cargo_features(diagnostic, version64, controlled, pool, codegen)
+def collect(out, diagnostic=False, version32=False, controlled=False, pool=False, codegen=False):
+    enabled = cargo_features(diagnostic, version32, controlled, pool, codegen)
     out.mkdir(parents=True)
     features = ["--features", ",".join(enabled)] if enabled else []
-    target_dir = ["--target-dir", str(target_root(diagnostic, version64, controlled, pool, codegen))] if enabled else []
-    artifact = build(diagnostic, version64, features, target_dir, controlled, pool, codegen)
-    source = check_artifact(artifact, diagnostic, version64, controlled, pool, codegen)
+    target_dir = ["--target-dir", str(target_root(diagnostic, version32, controlled, pool, codegen))] if enabled else []
+    artifact = build(diagnostic, version32, features, target_dir, controlled, pool, codegen)
+    source = check_artifact(artifact, diagnostic, version32, controlled, pool, codegen)
     (out / "artifact.json").write_text(json.dumps(artifact, indent=2))
     binary = out / "stm-bench"
     shutil.copy2(source, binary)
@@ -471,13 +467,13 @@ def collect(out, diagnostic=False, version64=False, controlled=False, pool=False
                     subprocess.run(["cargo", "+stable", "expand", "--locked", "--release",
                                     "-p", "stm-bench", "--bin", "stm-bench", *target_dir, *features,
                                     "codegen::bodies"], check=True, stdout=f)
-    files, widths = check_evidence(out, diagnostic, version64, controlled, pool, codegen)
+    files, widths = check_evidence(out, diagnostic, version32, controlled, pool, codegen)
     (out / "hashes.json").write_text(json.dumps(files, indent=2))
     print("Review the evidence before approval.", files["stm-bench"], "writer_id_bits", widths)
 
 
-def approve(out, review, diagnostic=False, version64=False, controlled=False, pool=False, codegen=False):
-    files, widths = check_evidence(out, diagnostic, version64, controlled, pool, codegen)
+def approve(out, review, diagnostic=False, version32=False, controlled=False, pool=False, codegen=False):
+    files, widths = check_evidence(out, diagnostic, version32, controlled, pool, codegen)
     if files != json.loads((out / "hashes.json").read_text()):
         raise SystemExit("evidence changed")
     digest = files["stm-bench"]
@@ -488,7 +484,7 @@ def approve(out, review, diagnostic=False, version64=False, controlled=False, po
         raise SystemExit("review notes and the reviewed ELF SHA-256 are required")
     result = dict(result="pass", binary_sha256=digest, evidence=str(out.resolve()),
                   hashes=files, review=notes, writer_id_bits=widths)
-    path = executable(diagnostic, version64, controlled, pool, codegen).with_name(f"stm-bench.{digest}.g05.json")
+    path = executable(diagnostic, version32, controlled, pool, codegen).with_name(f"stm-bench.{digest}.g05.json")
     with (out / "g05.json").open("x") as f:
         json.dump(result, f, indent=2)
     # Publish a complete receipt next to this build, even for a repeated audit.
@@ -511,7 +507,7 @@ def main(argv=None):
         variant.add_argument("--codegen", action="store_true", help="audit the paired RQ1 bodies")
         variant.add_argument("--pool", action="store_true", help="audit the I20 pool engines")
         variant.add_argument("--controlled", action="store_true", help="audit the I19 STM and Mutex engines")
-        variant.add_argument("--version64", action="store_true", help="audit both version widths in a separate build")
+        variant.add_argument("--version32", action="store_true", help="audit both version widths in a separate build")
         if action == approve:
             command.add_argument("review", type=Path)
     options = vars(parser.parse_args(argv))

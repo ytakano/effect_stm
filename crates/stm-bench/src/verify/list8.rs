@@ -1,12 +1,13 @@
 //! Check the two possible lists and necessary bounds on peer updates.
 //! Prefix opacity is checked separately in stm-conformance.
+use crate::input::backend;
 use crate::{
     input::{Input, Kind},
     measure::{Measurement, Reason},
 };
 use anyhow::{Result, ensure};
 use stm::Backend;
-use stm_backends::{GlobalLock, Norec, Tl2};
+use stm_backends::GlobalLock;
 
 pub(super) fn check(input: &Input, data: &Measurement, cells: &mut [u32]) -> Result<()> {
     let swaps = |worker: &crate::measure::Worker| {
@@ -34,7 +35,7 @@ pub(super) fn check(input: &Input, data: &Measurement, cells: &mut [u32]) -> Res
         #[cfg(not(feature = "diagnostic"))]
         let _ = stream;
         let last = |reason| worker.last_conflicts.get(&reason).copied().unwrap_or(0);
-        if data.backend == Norec::ID {
+        if data.backend == backend::NOREC {
             // An odd sequence may block many starts. Each subsequent
             // successful start must have seen the completed publication.
             ensure!(
@@ -45,7 +46,7 @@ pub(super) fn check(input: &Input, data: &Measurement, cells: &mut [u32]) -> Res
                         <= peers,
                 "NOrec list8 conflicts exceed peer swaps"
             );
-        } else if data.backend == Tl2::ID {
+        } else if data.backend == backend::TL2 {
             // Validation only fails on a committed change to the root.
             ensure!(
                 last(Reason::Validation) <= peers,
@@ -540,7 +541,7 @@ mod diagnostics {
     pub(super) fn check(stream: &Stream, worker: &Worker, backend: &str, peers: u64) -> Result<()> {
         let mut search = Bounds::default();
         let mut swap = Bounds::default();
-        let tl2 = backend == Tl2::ID;
+        let tl2 = backend == backend::TL2;
         let mut reversed = false;
         let mut changes = 0u64;
         for (i, &op) in stream.requests.iter().enumerate() {

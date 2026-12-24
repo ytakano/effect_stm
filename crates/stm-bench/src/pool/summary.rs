@@ -215,7 +215,7 @@ fn aggregates(backends: BackendSet, out: &Path, pairs: &Pairs, stage: Stage) -> 
             }
             let Some(other) = pairs.get(&Key {
                 backend: backend.into(),
-                writer_id_bits: crate::writer::bits(backend, 32),
+                writer_id_bits: crate::writer::bits(backend, 64),
                 ..key.clone()
             }) else {
                 continue;
@@ -232,7 +232,7 @@ fn aggregates(backends: BackendSet, out: &Path, pairs: &Pairs, stage: Stage) -> 
             writeln!(
                 cross,
                 "{}",
-                json!({"left":key,"right":backend,"right_writer_id_bits":crate::writer::bits(backend, 32),"ratio_of_ratios":ratios,"difference_of_deltas":deltas})
+                json!({"left":key,"right":backend,"right_writer_id_bits":crate::writer::bits(backend, 64),"ratio_of_ratios":ratios,"difference_of_deltas":deltas})
             )?;
         }
     }
@@ -243,7 +243,8 @@ fn aggregates(backends: BackendSet, out: &Path, pairs: &Pairs, stage: Stage) -> 
             .into_iter()
             .map(|((backend, condition), reasons)| schedule::Selection {
                 backends,
-                writer_id_bits: crate::writer::bits(&backend, 32),
+                version_bits: 64,
+                writer_id_bits: crate::writer::bits(&backend, 64),
                 backend,
                 condition,
                 reasons,
@@ -560,7 +561,7 @@ mod tests {
             mode: Mode::Latency,
             seed: 1,
             backend: "dctl-bounded".into(),
-            writer_id_bits: Some(32),
+            writer_id_bits: Some(64),
             policies: POLICIES,
             input_hash: String::new(),
         };
@@ -640,7 +641,10 @@ mod tests {
                 Stage::Main,
             )?;
             let bytes = fs::read(out.join("selection.json"))?;
-            assert_eq!(serde_json::from_slice::<Vec<Value>>(&bytes)?.len(), 1);
+            let choices: Vec<schedule::Selection> = serde_json::from_slice(&bytes)?;
+            assert_eq!(choices.len(), 1);
+            assert_eq!(choices[0].version_bits, 64);
+            assert_eq!(choices[0].writer_id_bits, Some(64));
             selections.push(bytes);
         }
         assert_eq!(selections[0], selections[1]);

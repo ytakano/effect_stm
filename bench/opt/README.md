@@ -49,8 +49,9 @@
 証跡の絶対パスを維持する。実装比較では生成器やバイナリ自体の差を認めるため、
 幅だけを比較する `version_width.py` と分けている。
 
-リポジトリのルートで Python 3.11 以上を使う。以下の環境変数には各版の通常版
-（`--features version64`）の実行ファイルを指定する。出力先は未使用のものを選ぶ。
+リポジトリのルートで Python 3.11 以上を使う。以下の環境変数には各版の両幅に対応した通常版を指定する。
+現行の比較スクリプトは形式8と `--features version32` を使う。VW4 当時の結果の再生には
+当時のスクリプトと `--features version64` の実行ファイルを使う。出力先は未使用のものを選ぶ。
 
 ```sh
 python3 -B bench/opt/run.py "$base" "$candidate" --control-cpu 4 --worker-cpus 0,2 --out results/opt/pair

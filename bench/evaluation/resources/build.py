@@ -50,8 +50,8 @@ def libraries(backend, batch):
     if backend not in MUTEXES:
         args += ["-p", "stm-backends"]
         required.add("stm_backends")
-        enabled = (list(BACKENDS) + ["version64", "all-backends"]
-                   if backend == "layout" else [backend])
+        enabled = (list(BACKENDS) + ["ss-stm", "version32", "version64", "all-backends"]
+                   if backend == "layout" else [backend, "version64"])
         features.extend("stm-backends/" + f for f in enabled)
     if features:
         args += ["--features", ",".join(features)]

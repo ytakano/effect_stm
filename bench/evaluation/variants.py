@@ -59,11 +59,11 @@ def specification(candidate, diagnostic):
     if candidate not in (POOL if diagnostic else IDS):
         raise ValueError(f"unavailable candidate {candidate} (diagnostic={diagnostic})")
     records = wm2_records()
-    if checksum(records) != "785c4ec4dafa1ef0673c58bd658905b6f79f9c9b4db8c9e529fc18b421a1f02b":
+    if checksum(records) != "254bf87e089706b71e888eb4e226a16fd380f6ea39078193e8b4c57f35af60ce":
         raise ValueError("WM2 evidence, patch generator or backend changed; review eligibility")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    features = "pool-evaluation,version64" + (",diagnostic" if diagnostic else "")
-    widths = [32] if candidate in ("global", "dctl", "dcotl") else [32, 64]
+    features = "pool-evaluation,version32" + (",diagnostic" if diagnostic else "")
+    widths = [32] if candidate in ("dctl", "dcotl") else [32, 64]
     return dict(candidate=candidate, diagnostic=diagnostic, revision=revision,
                 command=[*COMMAND, "--features", features, "--message-format=json-render-diagnostics"],
                 environment={"STM_COMPARISON_ID": candidate},
@@ -273,7 +273,7 @@ def inspect(out, spec, record, profile, known_sha=None):
     if (info["candidate"] != spec["candidate"] or info["pool_source"] != marker
             or not build["conditions"].startswith(f"revision={revision}\n")
             or not expected_profile.issubset(build["conditions"].splitlines())
-            or build["diagnostic"] is not diagnostic or build["version64"] is not True
+            or build["diagnostic"] is not diagnostic or build["version64"] is not True or build["version32"] is not True
             or build["binary_sha256"] != sha
             or not re.fullmatch("[a-f0-9]{64}", info["build_id"])):
         raise ValueError("build identity mismatch")
@@ -309,7 +309,7 @@ def check_g05(out, diagnostic):
     if required - set(re.findall(r"^(\S+) v\d", tree, re.M)):
         raise ValueError("incomplete runtime dependency tree")
     check_expansion((out / "expanded.rs").read_text())
-    g05.check_paths(out, diagnostic, version64=True, segment=segment_paths(diagnostic))
+    g05.check_paths(out, diagnostic, version32=True, segment=segment_paths(diagnostic))
 
 
 def approval(out, manifest):

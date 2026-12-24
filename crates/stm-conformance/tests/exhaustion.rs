@@ -2,7 +2,6 @@
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::AtomicU32;
-#[cfg(feature = "version64")]
 use std::sync::atomic::AtomicU64;
 use stm::{
     Backend, Error, Fault, Policy, Report, SegmentedError,
@@ -31,7 +30,6 @@ impl<const OVERWRITE: bool> Observer for Issuer<OVERWRITE> {
         Some(&IDS[usize::from(OVERWRITE)])
     }
 
-    #[cfg(feature = "version64")]
     fn writer_ids_64() -> Option<&'static AtomicU64> {
         static IDS: [AtomicU64; 2] = [const { AtomicU64::new(u64::MAX - 6) }; 2];
         Some(&IDS[usize::from(OVERWRITE)])
@@ -45,12 +43,12 @@ impl<const OVERWRITE: bool> Observer for Issuer<OVERWRITE> {
         if RACE.take() {
             // The first observed step is the deferred ID load. Issue the
             // last ID before the pending CAS, forcing a real begin conflict.
+            #[cfg(feature = "version32")]
             if let Step::Load(_) = step {
-                let _ = model::Dctl::<Self>::scratch::<0, 0>();
+                let _ = stm_backends::v32::model::Dctl::<Self>::scratch::<0, 0>();
             }
-            #[cfg(feature = "version64")]
             if let Step::Load64(_) = step {
-                let _ = model::DctlWide::<Self>::scratch::<0, 0>();
+                let _ = model::Dctl::<Self>::scratch::<0, 0>();
             }
         }
     }
@@ -204,9 +202,9 @@ fn check<B: SegmentFixture>() {
 fn id_exhaustion_terminates_the_user_or_management_request_that_failed() {
     check::<<Dctl as FixedFixture>::Instrumented<Issuer<false>>>();
     check::<<Dcotl as FixedFixture>::Instrumented<Issuer<true>>>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        check::<<stm_backends::DctlWide as FixedFixture>::Instrumented<Issuer<false>>>();
-        check::<<stm_backends::DcotlWide as FixedFixture>::Instrumented<Issuer<true>>>();
+        check::<<stm_backends::v32::Dctl as FixedFixture>::Instrumented<Issuer<false>>>();
+        check::<<stm_backends::v32::Dcotl as FixedFixture>::Instrumented<Issuer<true>>>();
     }
 }

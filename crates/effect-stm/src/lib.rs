@@ -1,7 +1,7 @@
 //! Software transactional memory for fixed-capacity and growable stores.
 //!
 //! Start with the default features for a fixed-capacity store. It uses
-//! SS-STM with 32-bit cells, without an allocator.
+//! SS-STM with 64-bit version words and 32-bit cells, without an allocator.
 //! Share the store across threads and reuse one worker per thread.
 //!
 //! ```
@@ -71,9 +71,15 @@ pub use stm_host as host;
 
 // Resolve the feature set here, even when a consumer renames this crate
 // or enables a different set of features on its own package.
-#[cfg(feature = "ss-stm")]
+#[cfg(all(
+    feature = "ss-stm",
+    any(feature = "version64", not(feature = "version32"))
+))]
 #[doc(hidden)]
 pub use backends::SsStm as __DefaultBackend;
+#[cfg(all(feature = "ss-stm", feature = "version32", not(feature = "version64")))]
+#[doc(hidden)]
+pub use backends::SsStm32 as __DefaultBackend;
 
 #[doc(hidden)]
 pub const __WORKER_ATTEMPTS: u32 = 3;
@@ -130,81 +136,74 @@ macro_rules! stm_module {
     };
 }
 
-/// Backend types selected by the application's features.
+/// The shared-state DSL, common types and selected standard backend types.
+pub mod prelude {
+    pub use crate::{Backend, Fault, Policy, containers::Failure, stm_module};
+
+    #[cfg(feature = "global")]
+    pub use crate::backends::GlobalLock;
+
+    macro_rules! standard {
+        ($feature:literal, $normal:ident, $narrow:ident) => {
+            #[cfg(all(feature = $feature, feature = "version32"))]
+            pub use crate::backends::$narrow;
+            #[cfg(all(feature = $feature, any(feature = "version64", not(feature = "version32"))))]
+            pub use crate::backends::$normal;
+        };
+    }
+
+    standard!("ss-stm", SsStm, SsStm32);
+    standard!("tl2", Tl2, Tl232);
+    standard!("norec", Norec, Norec32);
+    standard!("dctl", Dctl, Dctl32);
+    standard!("dcotl", Dcotl, Dcotl32);
+    standard!("2plsf", TwoPlsf, TwoPlsf32);
+    standard!("multiverse", Multiverse, Multiverse32);
+}
+
+/// Unsuffixed types and the equivalent `Wide` aliases use 64-bit version
+/// words. Enable `version32` to select explicit 32-bit types like `SsStm32`.
+/// Global Lock has no version words.
 pub mod backends {
     #[cfg(feature = "global")]
     pub use stm_backends::GlobalLock;
 
     macro_rules! backend {
-        ($feature:literal, $normal:ident, $variant:ident, $wide:ident, $wide_variant:ident) => {
-            #[cfg(feature = $feature)]
-            pub use stm_backends::{$normal, $variant};
-            #[cfg(all(feature = $feature, feature = "version64"))]
-            pub use stm_backends::{$wide, $wide_variant};
+        ($feature:literal, $($normal:ident, $wide:ident, $narrow:ident);+ $(;)?) => {
+            #[cfg(all(feature = $feature, any(feature = "version64", not(feature = "version32"))))]
+            pub use stm_backends::{$($normal, $wide),+};
+            #[cfg(all(feature = $feature, feature = "version32"))]
+            pub use stm_backends::{$($narrow),+};
         };
     }
 
-    #[cfg(all(feature = "ss-stm", feature = "version64"))]
-    pub use stm_backends::SsStmWideWithCounters;
-    #[cfg(feature = "ss-stm")]
-    pub use stm_backends::SsStmWithCounters;
-    backend!("ss-stm", SsStm, SsStmBase, SsStmWide, SsStmBaseWide);
-    backend!("tl2", Tl2, Tl2WithCounters, Tl2Wide, Tl2WideWithCounters);
-    backend!(
-        "norec",
-        Norec,
-        NorecWithCounters,
-        NorecWide,
-        NorecWideWithCounters
+    backend!("ss-stm",
+        SsStm, SsStmWide, SsStm32;
+        SsStmBase, SsStmBaseWide, SsStmBase32;
+        SsStmWithCounters, SsStmWideWithCounters, SsStm32WithCounters;
     );
-    backend!(
-        "dctl",
-        Dctl,
-        DctlWithCounters,
-        DctlWide,
-        DctlWideWithCounters
+    backend!("tl2",
+        Tl2, Tl2Wide, Tl232;
+        Tl2WithCounters, Tl2WideWithCounters, Tl232WithCounters;
     );
-    backend!(
-        "dcotl",
-        Dcotl,
-        DcotlWithCounters,
-        DcotlWide,
-        DcotlWideWithCounters
+    backend!("norec",
+        Norec, NorecWide, Norec32;
+        NorecWithCounters, NorecWideWithCounters, Norec32WithCounters;
     );
-    backend!(
-        "2plsf",
-        TwoPlsf,
-        TwoPlsfWithCounters,
-        TwoPlsfWide,
-        TwoPlsfWideWithCounters
+    backend!("dctl",
+        Dctl, DctlWide, Dctl32;
+        DctlWithCounters, DctlWideWithCounters, Dctl32WithCounters;
     );
-    backend!(
-        "multiverse",
-        Multiverse,
-        MultiverseWithCounters,
-        MultiverseWide,
-        MultiverseWideWithCounters
+    backend!("dcotl",
+        Dcotl, DcotlWide, Dcotl32;
+        DcotlWithCounters, DcotlWideWithCounters, Dcotl32WithCounters;
     );
-}
-
-/// The shared-state DSL, common types and selected standard backend types.
-pub mod prelude {
-    pub use crate::{Backend, Fault, Policy, containers::Failure, stm_module};
-
-    #[cfg(feature = "dcotl")]
-    pub use crate::backends::Dcotl;
-    #[cfg(feature = "dctl")]
-    pub use crate::backends::Dctl;
-    #[cfg(feature = "global")]
-    pub use crate::backends::GlobalLock;
-    #[cfg(feature = "multiverse")]
-    pub use crate::backends::Multiverse;
-    #[cfg(feature = "norec")]
-    pub use crate::backends::Norec;
-    #[cfg(feature = "ss-stm")]
-    pub use crate::backends::SsStm;
-    #[cfg(feature = "tl2")]
-    pub use crate::backends::Tl2;
-    #[cfg(feature = "2plsf")]
-    pub use crate::backends::TwoPlsf;
+    backend!("2plsf",
+        TwoPlsf, TwoPlsfWide, TwoPlsf32;
+        TwoPlsfWithCounters, TwoPlsfWideWithCounters, TwoPlsf32WithCounters;
+    );
+    backend!("multiverse",
+        Multiverse, MultiverseWide, Multiverse32;
+        MultiverseWithCounters, MultiverseWideWithCounters, Multiverse32WithCounters;
+    );
 }

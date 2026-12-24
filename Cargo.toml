@@ -37,7 +37,7 @@ stm-compiler = { path = "crates/stm-compiler" }
 stm-macros = { path = "crates/stm-macros" }
 stm = { path = "crates/stm" }
 stm-reference = { path = "crates/stm-reference" }
-stm-backends = { path = "crates/stm-backends" }
+stm-backends = { path = "crates/stm-backends", default-features = false }
 stm-host = { path = "crates/stm-host" }
 stm-delegation = { path = "crates/stm-delegation", default-features = false }
 stm-workloads = { path = "crates/stm-workloads" }

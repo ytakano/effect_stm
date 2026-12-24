@@ -9,7 +9,9 @@ license = "MIT"
 resolver = "3"
 
 [features]
-default = ["ss-stm"]
+default = ["ss-stm", "version64"]
+version32 = ["effect-stm/version32"]
+version64 = ["effect-stm/version64"]
 ss-stm = ["effect-stm/ss-stm"]
 global-try = ["effect-stm/global"]
 tl2-bounded = ["effect-stm/tl2"]

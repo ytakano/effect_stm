@@ -348,7 +348,7 @@ impl Case {
                 jobs.push(Job {
                     backend: b.into(),
                     attempts: Some(limit),
-                    writer_id_bits: crate::writer::bits(b, 32),
+                    writer_id_bits: crate::writer::bits(b, 64),
                 });
             }
         }

@@ -3,7 +3,9 @@
 [Issue #36 の実装仕様](../../plan/ss_stm.md)に沿って、固定長ストアの3方式をホスト上で比較した。
 [呼出側の使い方](../../crates/stm-delegation/README.md)と
 [版幅の選び方](../../crates/stm-backends/README.md#固定長の-ss-stm)も参照。
-[既存の固定9負荷と本測定](../README.md)は従来の条件を保っている。
+現在は[固定9負荷と本測定](../README.md)と同じく、64ビット版管理語を使う。
+集計器は `ss-stm-base-64`、`ss-stm-64`、`norec-bounded-64` を検査する。
+以下の保存済み32ビット測定は当時のリビジョンの集計器で再生する。
 
 ## 結果の読み方
 
@@ -49,7 +51,7 @@
 ## 入力と集計
 
 [比較用の固定容量モジュール](../../crates/stm-delegation/examples/compare.rs)で、8ワーカーがそれぞれ
-20,000要求を処理する。上限 A=16、予算256、管理語32ビット、`SeqCst`。
+20,000要求を処理する。上限 A=16、予算256、旧測定の管理語32ビット、`SeqCst`。
 ワーカー番号と要求番号から同じ操作列を事前に作る。新しいストアと作業領域を毎回用意し、
 登録、入力準備、記録領域の確保と最初の書き込みを済ませてバリアで開始をそろえる。
 参加履歴は空から始める。処理中は入力参照と記録を含み、終了後の検査・整列・CSV 出力を含まない。
@@ -132,7 +134,7 @@ python3 -B bench/ss-stm/summarize.py --wait-timing "$out/wait.csv" > "$out/wait.
 python3 -B -m unittest discover -s bench/ss-stm
 
 root=$PWD
-cargo +stable run --release --locked -p stm-conformance --features version64 \
+cargo +stable run --release --locked -p stm-conformance --features version32 \
   --example ss_stm_resources > "$out/layout.csv"
 (cd "$out" && gdb -nx -q -batch -x "$root/bench/ss-stm/watermark.gdb" \
   "$root/target/release/examples/ss_stm_resources")

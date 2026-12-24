@@ -163,13 +163,13 @@ fn fixed_enum_and_flag_are_coherent_even_if_either_attempt_aborts() {
     check::<Dcotl<Recorder>>();
     check::<TwoPlsf<Recorder>>();
     check::<Multiverse<Recorder>>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        check::<Tl2Wide<Recorder>>();
-        check::<NorecWide<Recorder>>();
-        check::<DctlWide<Recorder>>();
-        check::<DcotlWide<Recorder>>();
-        check::<TwoPlsfWide<Recorder>>();
-        check::<MultiverseWide<Recorder>>();
+        check::<stm_backends::v32::model::Tl2<Recorder>>();
+        check::<stm_backends::v32::model::Norec<Recorder>>();
+        check::<stm_backends::v32::model::Dctl<Recorder>>();
+        check::<stm_backends::v32::model::Dcotl<Recorder>>();
+        check::<stm_backends::v32::model::TwoPlsf<Recorder>>();
+        check::<stm_backends::v32::model::Multiverse<Recorder>>();
     }
 }

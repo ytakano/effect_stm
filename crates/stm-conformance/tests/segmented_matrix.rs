@@ -340,22 +340,22 @@ macro_rules! matrix {
             diagnostics::<stm_backends::DcotlWithCounters, $m>();
             diagnostics::<stm_backends::TwoPlsfWithCounters, $m>();
             diagnostics::<stm_backends::MultiverseWithCounters, $m>();
-            #[cfg(feature = "version64")]
+            #[cfg(feature = "version32")]
             {
-                sequences::<stm_backends::SsStmWide, $m>(rebase);
-                sequences::<stm_backends::Tl2Wide, $m>(rebase);
-                sequences::<stm_backends::NorecWide, $m>(rebase);
-                sequences::<stm_backends::DctlWide, $m>(rebase);
-                sequences::<stm_backends::DcotlWide, $m>(rebase);
-                sequences::<stm_backends::TwoPlsfWide, $m>(rebase);
-                sequences::<stm_backends::MultiverseWide, $m>(rebase);
-                diagnostics::<stm_backends::SsStmWideWithCounters, $m>();
-                diagnostics::<stm_backends::Tl2WideWithCounters, $m>();
-                diagnostics::<stm_backends::NorecWideWithCounters, $m>();
-                diagnostics::<stm_backends::DctlWideWithCounters, $m>();
-                diagnostics::<stm_backends::DcotlWideWithCounters, $m>();
-                diagnostics::<stm_backends::TwoPlsfWideWithCounters, $m>();
-                diagnostics::<stm_backends::MultiverseWideWithCounters, $m>();
+                sequences::<stm_backends::v32::SsStm, $m>(rebase);
+                sequences::<stm_backends::v32::Tl2, $m>(rebase);
+                sequences::<stm_backends::v32::Norec, $m>(rebase);
+                sequences::<stm_backends::v32::Dctl, $m>(rebase);
+                sequences::<stm_backends::v32::Dcotl, $m>(rebase);
+                sequences::<stm_backends::v32::TwoPlsf, $m>(rebase);
+                sequences::<stm_backends::v32::Multiverse, $m>(rebase);
+                diagnostics::<stm_backends::v32::SsStmWithCounters, $m>();
+                diagnostics::<stm_backends::v32::Tl2WithCounters, $m>();
+                diagnostics::<stm_backends::v32::NorecWithCounters, $m>();
+                diagnostics::<stm_backends::v32::DctlWithCounters, $m>();
+                diagnostics::<stm_backends::v32::DcotlWithCounters, $m>();
+                diagnostics::<stm_backends::v32::TwoPlsfWithCounters, $m>();
+                diagnostics::<stm_backends::v32::MultiverseWithCounters, $m>();
             }
         }
     };

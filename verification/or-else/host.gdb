@@ -1,4 +1,4 @@
-# From the workspace root, with the version64 release example:
+# From the workspace root, with the dual-width release example built with --features version32:
 # gdb -nx -batch -x verification/or-else/host.gdb --args target/release/examples/or_else_cost --probe
 set pagination off
 set confirm off

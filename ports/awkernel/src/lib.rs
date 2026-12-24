@@ -11,12 +11,27 @@ use effect_stm::{
 
 #[cfg(feature = "global-try")]
 pub use effect_stm::backends::GlobalLock;
-#[cfg(feature = "norec-bounded")]
+#[cfg(all(
+    feature = "norec-bounded",
+    any(feature = "version64", not(feature = "version32"))
+))]
 pub use effect_stm::backends::Norec;
-#[cfg(feature = "ss-stm")]
+#[cfg(all(feature = "norec-bounded", feature = "version32"))]
+pub use effect_stm::backends::Norec32;
+#[cfg(all(
+    feature = "ss-stm",
+    any(feature = "version64", not(feature = "version32"))
+))]
 pub use effect_stm::backends::SsStm;
-#[cfg(feature = "tl2-bounded")]
+#[cfg(all(feature = "ss-stm", feature = "version32"))]
+pub use effect_stm::backends::SsStm32;
+#[cfg(all(
+    feature = "tl2-bounded",
+    any(feature = "version64", not(feature = "version32"))
+))]
 pub use effect_stm::backends::Tl2;
+#[cfg(all(feature = "tl2-bounded", feature = "version32"))]
+pub use effect_stm::backends::Tl232;
 
 effect_stm::stm_module! {
     pub mod bank {
@@ -106,14 +121,29 @@ mod tests {
 
     #[test]
     fn independent_workers_share_one_bank_and_release_failed_attempts() {
-        #[cfg(feature = "ss-stm")]
+        #[cfg(all(
+            feature = "ss-stm",
+            any(feature = "version64", not(feature = "version32"))
+        ))]
         check::<SsStm>();
+        #[cfg(all(feature = "ss-stm", feature = "version32"))]
+        check::<SsStm32>();
         #[cfg(feature = "global-try")]
         check::<GlobalLock>();
-        #[cfg(feature = "tl2-bounded")]
+        #[cfg(all(
+            feature = "tl2-bounded",
+            any(feature = "version64", not(feature = "version32"))
+        ))]
         check::<Tl2>();
-        #[cfg(feature = "norec-bounded")]
+        #[cfg(all(feature = "tl2-bounded", feature = "version32"))]
+        check::<Tl232>();
+        #[cfg(all(
+            feature = "norec-bounded",
+            any(feature = "version64", not(feature = "version32"))
+        ))]
         check::<Norec>();
+        #[cfg(all(feature = "norec-bounded", feature = "version32"))]
+        check::<Norec32>();
     }
 }
 

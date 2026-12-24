@@ -151,6 +151,8 @@ fn failures_at_every_trim_boundary_preserve_the_original_store() {
 }
 
 type Db = PoolStore<Tl2, 14, 2, 2, Words<2>>;
+const CELL_BYTES: u64 = size_of::<<Tl2 as SegmentedBackend>::Cell>() as u64;
+const SEGMENT_BYTES: u64 = 6 * CELL_BYTES;
 
 #[test]
 fn bounds_reject_short_managers_and_limit_actual_work() {
@@ -207,7 +209,10 @@ fn bounds_reject_short_managers_and_limit_actual_work() {
                 assert_eq!(state.charge(), Err(Fault::Budget));
                 assert_eq!(
                     db.try_trim(&mut limited, Spare::None).result,
-                    Ok(TrimOutcome::Removed { id: 0, bytes: 48 })
+                    Ok(TrimOutcome::Removed {
+                        id: 0,
+                        bytes: SEGMENT_BYTES
+                    })
                 );
                 assert_eq!(
                     db.try_trim(&mut limited, Spare::None).result,
@@ -243,7 +248,7 @@ fn retiring_blocks_management_but_neither_holds_the_table_nor_hides_retained_cel
                 PoolStorage {
                     published: 1,
                     high_water: 2,
-                    retiring_bytes: 48
+                    retiring_bytes: SEGMENT_BYTES
                 }
             );
             assert_eq!(owner.try_reclaim(), Err(InProgress));
@@ -267,7 +272,10 @@ fn retiring_blocks_management_but_neither_holds_the_table_nor_hides_retained_cel
     }));
     assert_eq!(
         db.try_trim(&mut cx, Spare::None).result,
-        Ok(TrimOutcome::Removed { id: 1, bytes: 48 })
+        Ok(TrimOutcome::Removed {
+            id: 1,
+            bytes: SEGMENT_BYTES
+        })
     );
     assert!(completed.load(SeqCst));
     assert_eq!(db.storage_info().unwrap().retiring_bytes, 0);
@@ -392,7 +400,10 @@ fn trim_and_republication_at_the_clock_generation_and_epoch_limits() {
     db.rebase().unwrap();
     assert_eq!(
         db.try_trim(&mut cx, Spare::None).result,
-        Ok(TrimOutcome::Removed { id: 1, bytes: 48 })
+        Ok(TrimOutcome::Removed {
+            id: 1,
+            bytes: SEGMENT_BYTES
+        })
     );
     db.rebase().unwrap();
     assert_eq!(db.history.try_lock().unwrap()[1], [G, G - 1]);
@@ -477,6 +488,17 @@ fn invalid_links_occupancy_summaries_and_headers_never_reach_commit() {
 
 #[test]
 fn invalid_descendants_do_not_exhaust_the_hierarchical_write_log() {
+    // Debug builds can keep several copies of the 8,471-entry read log
+    // on the stack while constructing the 64-bit TL2 trim manager.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(check_invalid_descendants)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn check_invalid_descendants() {
     type Tree = PoolStore<Tl2, 14, 8, 1024, Words<2>, HierarchicalBitmap>;
     const NEED: ManagementBounds = Tree::trim_bounds(8).unwrap();
     assert_eq!(
@@ -584,7 +606,13 @@ fn bad_history_or_a_forgotten_borrow_stops_removal_and_maintenance() {
     let mut scratch = Tl2::scratch::<1, 0>();
     std::mem::forget(db.begin(&mut scratch).unwrap());
     let r = db.try_trim(&mut cx, Spare::None);
-    assert_eq!(r.result, Ok(TrimOutcome::Retired { id: 0, bytes: 48 }));
+    assert_eq!(
+        r.result,
+        Ok(TrimOutcome::Retired {
+            id: 0,
+            bytes: SEGMENT_BYTES
+        })
+    );
     assert_eq!((r.attempts, r.conflicts), (1, 0));
     assert_eq!(db.try_reclaim(), Err(InProgress));
     assert_eq!(db.rebase(), Err(RebaseError::Locked));
@@ -601,7 +629,9 @@ fn large_budget_math_keeps_both_words_without_allocating_the_store() {
     assert!(amount > u32::MAX as u64);
     assert_eq!(
         amount,
-        Wide::budget_for(0).unwrap() + high as u64 * 4096 * 4 + (k as u64 + 1) * 4096 * 3 * 8
+        Wide::budget_for(0).unwrap()
+            + high as u64 * 4096 * 4
+            + (k as u64 + 1) * 4096 * 3 * CELL_BYTES
     );
     assert_eq!(Wide::budget_for_state(k, k, true), Wide::budget_for(k + 1));
 }

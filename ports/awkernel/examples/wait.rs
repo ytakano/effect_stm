@@ -120,22 +120,43 @@ where
 }
 
 fn main() {
-    #[cfg(feature = "ss-stm")]
+    #[cfg(all(
+        feature = "ss-stm",
+        any(feature = "version64", not(feature = "version32"))
+    ))]
     [false, true]
         .into_iter()
         .for_each(simulate::<stm_awkernel::SsStm>);
+    #[cfg(all(feature = "ss-stm", feature = "version32"))]
+    [false, true]
+        .into_iter()
+        .for_each(simulate::<stm_awkernel::SsStm32>);
     #[cfg(feature = "global-try")]
     [false, true]
         .into_iter()
         .for_each(simulate::<stm_awkernel::GlobalLock>);
-    #[cfg(feature = "tl2-bounded")]
+    #[cfg(all(
+        feature = "tl2-bounded",
+        any(feature = "version64", not(feature = "version32"))
+    ))]
     [false, true]
         .into_iter()
         .for_each(simulate::<stm_awkernel::Tl2>);
-    #[cfg(feature = "norec-bounded")]
+    #[cfg(all(feature = "tl2-bounded", feature = "version32"))]
+    [false, true]
+        .into_iter()
+        .for_each(simulate::<stm_awkernel::Tl232>);
+    #[cfg(all(
+        feature = "norec-bounded",
+        any(feature = "version64", not(feature = "version32"))
+    ))]
     [false, true]
         .into_iter()
         .for_each(simulate::<stm_awkernel::Norec>);
+    #[cfg(all(feature = "norec-bounded", feature = "version32"))]
+    [false, true]
+        .into_iter()
+        .for_each(simulate::<stm_awkernel::Norec32>);
 }
 
 #[test]

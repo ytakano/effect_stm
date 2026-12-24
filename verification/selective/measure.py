@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 import zipfile
 from pathlib import Path
@@ -61,9 +62,13 @@ def build(args, work):
                 shutil.copyfile(src, work / name)
 
     shutil.copyfile(HERE / "measure.rs", work / "crates/stm-conformance/examples/sw_measure.rs")
+    # Archived revisions used 32-bit TL2 by default.
+    manifest = tomllib.loads((work / "crates/stm-conformance/Cargo.toml").read_text())
+    features = ["--features", "version32"] if "version32" in manifest["features"] else []
     subprocess.run([
         "cargo", "+stable", "rustc", "--release", "--locked", "--target-dir", "target",
-        "-p", "stm-conformance", "--example", "sw_measure", "--",
+        "-p", "stm-conformance", *features, "--example", "sw_measure", "--",
+        '--check-cfg=cfg(feature, values("version32"))',
         "--check-cfg", "cfg(sw_base)", "--check-cfg", "cfg(sw_selective)",
         "--cfg", "sw_" + args.mode,
     ], cwd=work, check=True)

@@ -730,8 +730,8 @@ cargo +stable test --release --locked -p stm-alloc --lib growth::program::trim
 
 [コンテナでの退避と再開](../stm-conformance/tests/containers.rs)では
 `parked_growth_and_values_survive_maintenance` が、退避した実体で取消しと公開の両方を検査する。
-64ビット版を使う場合はアプリで `effect-stm` の `tl2` と `version64` を指定し、
-`use effect_stm::backends::Tl2Wide as Tl2;` に変更する。所有者、管理要求、各ワーカーの
+`Tl2` は既定で64ビット版を使う。32ビット版を使う場合はアプリで `effect-stm` の `tl2` と `version32` を指定し、
+`use effect_stm::backends::Tl232 as Tl2;` に変更する。所有者、管理要求、各ワーカーの
 `Context` で型をそろえ、共有予算も方式ごとに再計算する。
 
 ### 保守費用と確認方法

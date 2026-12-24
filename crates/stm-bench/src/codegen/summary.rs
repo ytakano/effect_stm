@@ -91,7 +91,7 @@ pub(super) fn write(p: &Plan, entries: &[storage::Entry], dir: &Path, out: &Path
         "unreviewed"
     };
     let report = format!(
-        "# RQ1 · {:?}\n\nTL2, 32-bit SeqCst, one worker, one attempt, {} requests per body. G05 {status}.\n\nThe ratio divides generated time per request by handwritten time per request. Values above one indicate slower generated code. Missing ratios include excluded pairs and zero denominators. Only the full stage is intended for performance evaluation.\n\nPlan `{}`\n\nBinary `{}`\n\n{table}",
+        "# RQ1 · {:?}\n\nTL2, 64-bit SeqCst, one worker, one attempt, {} requests per body. G05 {status}.\n\nThe ratio divides generated time per request by handwritten time per request. Values above one indicate slower generated code. Missing ratios include excluded pairs and zero denominators. Only the full stage is intended for performance evaluation.\n\nPlan `{}`\n\nBinary `{}`\n\n{table}",
         p.stage,
         p.schedule.pairs[0].requests,
         hash(p)?,

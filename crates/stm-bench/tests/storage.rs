@@ -59,11 +59,11 @@ impl Fixture {
 
     fn isolated(&self) -> PathBuf {
         self.0.join(
-            match (cfg!(feature = "version64"), cfg!(feature = "diagnostic")) {
+            match (cfg!(feature = "version32"), cfg!(feature = "diagnostic")) {
                 (false, false) => "target/release/stm-bench",
                 (false, true) => "target/diagnostic/release/stm-bench",
-                (true, false) => "target/version64/release/stm-bench",
-                (true, true) => "target/version64-diagnostic/release/stm-bench",
+                (true, false) => "target/version32/release/stm-bench",
+                (true, true) => "target/version32-diagnostic/release/stm-bench",
             },
         )
     }
@@ -366,8 +366,8 @@ fn synthetic_approval(f: &Fixture, diagnostic: bool) -> (PathBuf, PathBuf) {
     if diagnostic {
         features.push("diagnostic");
     }
-    if cfg!(feature = "version64") {
-        features.push("version64");
+    if cfg!(feature = "version32") {
+        features.push("version32");
     }
     let artifact = json!({
         "reason": "compiler-artifact", "target": {"name": "stm-bench", "kind": ["bin"]},

@@ -8,14 +8,15 @@
 
 ## 試験と再生
 
-リポジトリのルートで実行する。既定試験は各組・各ケースで両方の直列順と、
+リポジトリのルートで実行する。既定は64ビット版と Global Lock で、通常試験は `version32` を指定すると32ビット版も検査する。
+既定試験は各組・各ケースで両方の直列順と、
 各ワーカーの2ステップ後に相手を動かす2列を使う。さらにワーカー0が回収する6ケースで、
 最初のセルの破棄直後に相手へ交代する。計2,450列。これとは別に、旧表を取得した生成取引の再試行、退役中の残存区画の
 読取と更新、予約の保留と保守、検査器の異常例を試す。
 
 ```sh
 cargo +stable test --locked -p stm-conformance --test trim_history
-cargo +stable test --release --locked -p stm-conformance --test trim_history
+cargo +stable test --release --locked -p stm-conformance --features version32 --test trim_history
 ```
 
 通常の検査で `model` が有効な場合は `-- --skip exhaustive_ --skip explore::` を付ける。

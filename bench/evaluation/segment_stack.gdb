@@ -46,8 +46,8 @@ def run_measurements(tmp):
     rows = ["backend,bits,store,workload,touched_bytes_below_return_address"]
     for name in ("global", "tl2", "norec"):
         backend = name + ("-try" if name == "global" else "-bounded")
-        for bits in ([32] if name == "global" else [32, 64]):
-            ty = "stm_backends::" + ("wide::" if bits == 64 else "") + name + "::"
+        for bits in ([64] if name == "global" else [32, 64]):
+            ty = "stm_backends::" + ("wide::" if bits == 64 and name != "global" else "") + name + "::"
             for store in ("fixed", "segmented"):
                 for op in ("sum", "replace_pair", "churn", "grow", "cancel"):
                     growth = op in ("grow", "cancel")

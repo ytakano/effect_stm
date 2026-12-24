@@ -170,7 +170,7 @@ pub(super) fn measure(out: &Path) -> Result<()> {
         binary_sha256: binary_sha256()?,
         runs_sha256: crate::hex(digest.finalize()),
         requests_per_worker: REQUESTS,
-        version_bits: 32,
+        version_bits: 64,
         explicit_layout: cfg!(feature = "explicit-layout"),
         generator_revision: env!("GENERATOR_REVISION").into(),
     };
@@ -284,7 +284,7 @@ pub(super) fn inspect(out: &Path, summarize: bool) -> Result<()> {
     let manifest: Manifest = serde_json::from_slice(&fs::read(out.join("manifest.json"))?)?;
     manifest.environment.check(false)?;
     ensure!(
-        manifest.version_bits == 32 && manifest.requests_per_worker == REQUESTS,
+        manifest.version_bits == 64 && manifest.requests_per_worker == REQUESTS,
         "invalid suite metadata"
     );
     check_build(

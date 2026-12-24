@@ -95,7 +95,7 @@ fn digest(bytes: impl AsRef<[u8]>) -> String {
 
 fn prefix(backend: &str) -> &'static str {
     if matches!(backend, "dctl-bounded" | "dcotl-bounded") {
-        "w32-"
+        "w64-"
     } else {
         ""
     }
@@ -140,11 +140,14 @@ fn check_complete(out: &Path, count: usize) -> Vec<Value> {
                 let baseline = rate(group.iter().find(|r| r["backend"] == "global-try").unwrap());
                 for (i, row) in group.iter().enumerate() {
                     let backend = BACKENDS[(shift + i) % count];
-                    let id = format!("{}{workload}-1-{seed}-{limit}-{backend}", prefix(backend));
+                    let id = format!(
+                        "v64-{}{workload}-1-{seed}-{limit}-{backend}",
+                        prefix(backend)
+                    );
                     let width = if prefix(backend).is_empty() {
                         Value::Null
                     } else {
-                        json!(32)
+                        json!(64)
                     };
                     assert_eq!(row.get("writer_id_bits"), Some(&width));
                     assert_eq!(
@@ -369,14 +372,14 @@ fn corrupt_seven(out: &Path, rows: &mut Vec<Value>) {
     swap_measurements(
         out,
         rows,
-        "read8-1-11-1-global-try",
-        "read8-1-11-1-multiverse-bounded",
+        "v64-read8-1-11-1-global-try",
+        "v64-read8-1-11-1-multiverse-bounded",
     );
-    row_mut(rows, "w32-read8-1-29-1-dctl-bounded")["backend"] = json!("dcotl-bounded");
-    row_mut(rows, "w32-read8-1-29-1-dcotl-bounded")["backend_config"] = json!("wrong");
-    row_mut(rows, "read8-1-29-1-2plsf-bounded")["run_order"] = json!(0);
-    rows.retain(|r| r["run_id"] != "hot-inc-1-11-8-multiverse-bounded");
-    let duplicate = row_mut(rows, "hot-inc-1-11-8-2plsf-bounded").clone();
+    row_mut(rows, "v64-w64-read8-1-29-1-dctl-bounded")["backend"] = json!("dcotl-bounded");
+    row_mut(rows, "v64-w64-read8-1-29-1-dcotl-bounded")["backend_config"] = json!("wrong");
+    row_mut(rows, "v64-read8-1-29-1-2plsf-bounded")["run_order"] = json!(0);
+    rows.retain(|r| r["run_id"] != "v64-hot-inc-1-11-8-multiverse-bounded");
+    let duplicate = row_mut(rows, "v64-hot-inc-1-11-8-2plsf-bounded").clone();
     rows.push(duplicate);
     for (backend, field) in [
         ("global-try", "generator_id"),
@@ -387,21 +390,25 @@ fn corrupt_seven(out: &Path, rows: &mut Vec<Value>) {
     ] {
         row_mut(
             rows,
-            &format!("{}transfer-1-11-1-{backend}", prefix(backend)),
+            &format!("v64-{}transfer-1-11-1-{backend}", prefix(backend)),
         )[field] = json!("wrong");
     }
-    let path = out.join("workers/private-inc-1-29-8-multiverse-bounded.json.zst");
+    let path = out.join("workers/v64-private-inc-1-29-8-multiverse-bounded.json.zst");
     let mut raw: Value = serde_json::from_slice(&support::read(&path)).unwrap();
     raw["workers"][0]["errors"] = json!({"VersionExhausted":1});
     support::save_details(
         path,
         &raw,
-        row_mut(rows, "private-inc-1-29-8-multiverse-bounded"),
+        row_mut(rows, "v64-private-inc-1-29-8-multiverse-bounded"),
     );
-    let path = out.join("workers/w32-mixed-1-29-1-dcotl-bounded.json.zst");
+    let path = out.join("workers/v64-w64-mixed-1-29-1-dcotl-bounded.json.zst");
     let mut raw: Value = serde_json::from_slice(&support::read(&path)).unwrap();
     raw["final_cells"][0] = json!(0);
-    support::save_details(path, &raw, row_mut(rows, "w32-mixed-1-29-1-dcotl-bounded"));
+    support::save_details(
+        path,
+        &raw,
+        row_mut(rows, "v64-w64-mixed-1-29-1-dcotl-bounded"),
+    );
 }
 
 fn check_exclusions(out: &Path, pairs: &str, report: &str) {
@@ -447,19 +454,23 @@ fn check_exclusions(out: &Path, pairs: &str, report: &str) {
             if prefix(fields[0]).is_empty() {
                 "NA"
             } else {
-                "32"
+                "64"
             }
         );
-        assert_eq!(fields[16], "32");
+        assert_eq!(fields[16], "64");
         assert_eq!(
             fields[17],
             if fields[0] == "global-try" {
                 "NA"
             } else {
-                "32"
+                "64"
             }
         );
-        assert_eq!(fields[18], fields[0]);
+        if fields[0] == "global-try" {
+            assert_eq!(fields[18], fields[0]);
+        } else {
+            assert_eq!(fields[18], format!("{}-64", fields[0]));
+        }
         let [backend, name, workers, limit, metric] = fields[..5].try_into().unwrap();
         assert!(BACKENDS.contains(&backend) && WORKLOADS.contains(&name));
         assert_eq!(workers, "1");
@@ -586,7 +597,7 @@ fn missing_baseline_counts_only_included_seeds() {
     assert!(summary.contains("multiverse-bounded,read8,1,1,success_rate,2,0,1.000000000"));
     let report = fs::read_to_string(out.join("report.md")).unwrap();
     assert!(report.contains("| read8 | 1 | 1 | 2 | 2 | 0 | 2 |"));
-    fs::remove_file(out.join("workers/read8-1-11-1-multiverse-bounded.json.zst")).unwrap();
+    fs::remove_file(out.join("workers/v64-read8-1-11-1-multiverse-bounded.json.zst")).unwrap();
     invoke(&dir, &["summarize", "test"], true);
     let summary = fs::read_to_string(out.join("summary.csv")).unwrap();
     assert!(summary.contains("multiverse-bounded,read8,1,1,ratio_to_global,0,1,NA,NA,NA,NA"));
@@ -611,18 +622,18 @@ fn worker_files_are_bound_to_the_exact_bytes_and_trial_even_for_the_same_backend
     swap_measurements(
         &out,
         &mut rows,
-        "read8-1-11-1-global-try",
-        "read8-1-29-1-global-try",
+        "v64-read8-1-11-1-global-try",
+        "v64-read8-1-29-1-global-try",
     );
     swap_measurements(
         &out,
         &mut rows,
-        "read8-1-11-1-norec-bounded",
-        "read8-1-11-8-norec-bounded",
+        "v64-read8-1-11-1-norec-bounded",
+        "v64-read8-1-11-8-norec-bounded",
     );
 
     // The frame and its digest remain unchanged. Trailing bytes are invalid.
-    let file = out.join("workers/w32-read8-1-29-8-dctl-bounded.json.zst");
+    let file = out.join("workers/v64-w64-read8-1-29-8-dctl-bounded.json.zst");
     let mut bytes = fs::read(&file).unwrap();
     bytes.push(b'\n');
     fs::write(&file, &bytes).unwrap();
@@ -633,7 +644,7 @@ fn worker_files_are_bound_to_the_exact_bytes_and_trial_even_for_the_same_backend
         ("2plsf-bounded", "build_id"),
         ("multiverse-bounded", "environment_id"),
     ] {
-        let id = format!("{}read8-1-11-1-{backend}", prefix(backend));
+        let id = format!("v64-{}read8-1-11-1-{backend}", prefix(backend));
         let path = out.join(format!("workers/{id}.json.zst"));
         let mut raw: Value = serde_json::from_slice(&support::read(&path)).unwrap();
         raw[field] = json!("wrong");
@@ -709,7 +720,9 @@ fn preflight_replays_one_plan_and_checks_physical_jsonl_order_across_limits() {
     let bytes = fs::read(&path).unwrap();
     let mut plan: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(plan["mode"], "throughput");
-    assert_eq!(plan["schema_version"], 7);
+    assert_eq!(plan["schema_version"], 8);
+    assert_eq!(plan["build"]["version64"], true);
+    assert_eq!(plan["build"]["version32"], cfg!(feature = "version32"));
     assert_eq!(plan["source_sha256"], digest(&cfg));
     assert_eq!(
         plan["build"]["binary_sha256"],
@@ -888,7 +901,7 @@ fn planned_execution_rechecks_adjacent_receipt_but_archive_readers_do_not() {
     run(&["run", "--plan", "plan", "--out", "test"], true);
     let reject = ["run", "--plan", "plan", "--out", "rejected"];
     let mut wrong = fake.clone();
-    wrong["writer_id_bits"]["dctl-bounded"] = json!(64);
+    wrong["writer_id_bits"]["dctl-bounded-64"] = json!(32);
     fs::write(&receipt, wrong.to_string()).unwrap();
     run(&reject, false);
     for replacement in [
@@ -939,7 +952,7 @@ fn interrupted_suffix_and_invalid_rows_do_not_hide_other_seed_groups() {
     let full = fs::read_to_string(&journal).unwrap();
     let mut starts: Vec<_> = full.lines().collect();
     starts.swap(0, 3);
-    *starts.last_mut().unwrap() = "read8-";
+    *starts.last_mut().unwrap() = "v64-read8-";
     fs::write(&journal, starts.join("\n")).unwrap();
     let error = invoke(&dir, &["verify", "test"], false);
     assert_eq!(error.matches("started.txt").count(), 3);
@@ -973,7 +986,7 @@ fn missing_journal_excludes_every_group_and_preserves_the_survivor() {
             summary
                 .lines()
                 .skip(1)
-                .all(|r| r.contains(",0,0,NA,NA,NA,NA,") && r.contains(",2,0,2,throughput,32,"))
+                .all(|r| r.contains(",0,0,NA,NA,NA,NA,") && r.contains(",2,0,2,throughput,64,"))
         );
         assert!(!out.join(missing).exists());
         assert_eq!(fs::read(out.join(other)).unwrap(), survivor);
@@ -996,7 +1009,7 @@ fn missing_starts_still_report_corrupt_latency_in_an_excluded_group() {
     let out = run_suite(&dir, &cfg.replace(workloads, r#"workloads = ["read8"]"#));
     fs::remove_file(out.join("started.txt")).unwrap();
     // The first backend in this group has already caused exclusion.
-    let path = out.join("workers/read8-1-11-8-tl2-bounded.json.zst");
+    let path = out.join("workers/v64-read8-1-11-8-tl2-bounded.json.zst");
     let mut raw: Value = serde_json::from_slice(&support::read(&path)).unwrap();
     raw["workers"][0]["latency"]["frequency"] = json!({});
     let log = out.join("runs.jsonl");
@@ -1005,7 +1018,11 @@ fn missing_starts_still_report_corrupt_latency_in_an_excluded_group() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    support::save_details(&path, &raw, row_mut(&mut rows, "read8-1-11-8-tl2-bounded"));
+    support::save_details(
+        &path,
+        &raw,
+        row_mut(&mut rows, "v64-read8-1-11-8-tl2-bounded"),
+    );
     fs::write(
         log,
         rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
@@ -1049,7 +1066,7 @@ fn single_operation_latency_shares_all_metrics_and_hashes_across_buffer_boundari
     let out = run_suite(&dir, &cfg);
     let path = out.join("runs.jsonl");
     let mut row: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let detail = out.join("workers/read8-2-11-1-global-try.json.zst");
+    let detail = out.join("workers/v64-read8-2-11-1-global-try.json.zst");
     let mut data: Value = serde_json::from_slice(&support::read(&detail)).unwrap();
     // Worker 0 holds the lock while worker 1 exhausts its only attempt.
     for i in 0..2 {
@@ -1196,10 +1213,10 @@ fn oversized_worker_errors_retain_bounded_reasons_for_each_affected_group() {
     // Each row belongs to a different group. Exercise both errors from
     // Trial::check and an enum error formatted by serde.
     for (id, field) in [
-        ("read8-1-11-1-global-try", "run_id"),
-        ("read8-1-11-8-tl2-bounded", "backend"),
-        ("read8-1-29-1-norec-bounded", "operations"),
-        ("read8-1-29-8-global-try", "errors"),
+        ("v64-read8-1-11-1-global-try", "run_id"),
+        ("v64-read8-1-11-8-tl2-bounded", "backend"),
+        ("v64-read8-1-29-1-norec-bounded", "operations"),
+        ("v64-read8-1-29-8-global-try", "errors"),
     ] {
         let file = out.join(format!("workers/{id}.json.zst"));
         let mut raw: Value = serde_json::from_slice(&support::read(&file)).unwrap();
@@ -1244,9 +1261,9 @@ fn oversized_worker_errors_retain_bounded_reasons_for_each_affected_group() {
 
 #[test]
 fn writer_width_binds_settings_runs_details_and_pairs() {
-    let mut versions = vec![(32, 32)];
-    if cfg!(feature = "version64") {
-        versions.push((64, 64));
+    let mut versions = vec![(64, 64)];
+    if cfg!(feature = "version32") {
+        versions.push((32, 32));
     }
     for (version, width) in versions {
         let dir = directory("writer-width");
@@ -1263,8 +1280,8 @@ fn writer_width_binds_settings_runs_details_and_pairs() {
             })
             .collect::<Vec<_>>()
             .join("\n")
-            .replace("version_bits = 32", &format!("version_bits = {version}"))
-            .replace("writer_id_bits = 32", &format!("writer_id_bits = {width}"));
+            .replace("version_bits = 64", &format!("version_bits = {version}"))
+            .replace("writer_id_bits = 64", &format!("writer_id_bits = {width}"));
         let field = format!("writer_id_bits = {width}");
         for replacement in [String::new(), format!("writer_id_bits = {}", 96 - width)] {
             fs::write(dir.join("test.toml"), config.replace(&field, &replacement)).unwrap();

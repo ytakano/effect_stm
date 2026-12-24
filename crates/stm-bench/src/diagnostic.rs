@@ -1,5 +1,6 @@
 //! Host-only SPI observations. One AOT request at a time runs on each
 //! worker. No shared counter or observer hook is installed in a backend.
+use crate::input::backend;
 use crate::{
     input::{EXTENDED_R, Kind, Operation, R, W, Workload},
     measure::{Terminal, Worker},
@@ -9,7 +10,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, collections::BTreeMap, marker::PhantomData, time::Instant};
 use stm::{Attempt, Backend, ConflictReason, Counters, Fault};
-use stm_backends::{GlobalLock, Tl2};
+use stm_backends::GlobalLock;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -228,7 +229,7 @@ impl Native {
             scan_floor += blocked + prefix + prefix.saturating_sub(failures);
             ring_ceiling += blocked + prefix + if kind == Kind::Dequeue { prefix / 2 } else { 0 };
         }
-        if backend == Tl2::ID {
+        if backend == backend::TL2 {
             // A busy lock may fail before its CAS. An attempt reaching clock
             // reservation has already executed one CAS per written slot.
             let reservations = committed_updates + clock + validation;
@@ -440,7 +441,7 @@ impl Summary {
                     && read_aborts >= c.conflicts[1]
                     && c.commit_failures >= c.conflicts[2] + c.conflicts[3]
                     && (writes > 0 || c.commit_failures == 0)
-                    && (trial.backend.id != Tl2::ID || read_aborts == c.conflicts[1]),
+                    && (trial.backend.id != backend::TL2 || read_aborts == c.conflicts[1]),
                 "diagnostic conflict counts"
             );
             // check_final validates the complete terminal attempt and the
@@ -449,7 +450,7 @@ impl Summary {
                 &worker.terminal[i],
                 reads,
                 writes,
-                trial.backend.id == Tl2::ID,
+                trial.backend.id == backend::TL2,
                 short,
             )?;
             total.add(c);
@@ -620,7 +621,7 @@ mod tests {
             read_calls: 8,
             ..Default::default()
         };
-        let norec = stm_backends::Norec::ID;
+        let norec = backend::NOREC;
         native.check(norec, false, Kind::Read8, counts).unwrap();
         assert!(native.check(norec, true, Kind::Read8, counts).is_err());
         counts.aborts = 1;
@@ -705,8 +706,8 @@ mod tests {
             }
         }
         for kind in [Kind::Enqueue, Kind::Dequeue] {
-            check::<Tl2WithCounters>(Tl2::ID, kind);
-            check::<NorecWithCounters>(stm_backends::Norec::ID, kind);
+            check::<Tl2WithCounters>(backend::TL2, kind);
+            check::<NorecWithCounters>(backend::NOREC, kind);
         }
     }
 

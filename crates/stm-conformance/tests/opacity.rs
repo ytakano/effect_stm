@@ -204,7 +204,6 @@ fn after_reads(n: usize) -> impl FnMut(Event) -> bool {
 
 impl Event {
     fn version_load<B: Backend>(word: u32) -> Self {
-        #[cfg(feature = "version64")]
         if B::ID.ends_with("-64") {
             return Self::Atomic(Step::Load64(word.into()));
         }
@@ -212,7 +211,6 @@ impl Event {
     }
 
     fn version_cas<B: Backend>(old: u32) -> Self {
-        #[cfg(feature = "version64")]
         if B::ID.ends_with("-64") {
             return Self::Atomic(Step::Cas64(Ok(old.into())));
         }
@@ -220,12 +218,7 @@ impl Event {
     }
 
     fn acquired(self) -> bool {
-        match self {
-            Self::Atomic(Step::Cas(Ok(_))) => true,
-            #[cfg(feature = "version64")]
-            Self::Atomic(Step::Cas64(Ok(_))) => true,
-            _ => false,
-        }
+        matches!(self, Self::Atomic(Step::Cas(Ok(_)) | Step::Cas64(Ok(_))))
     }
 }
 
@@ -383,29 +376,27 @@ fn c07_global_without_a_shared_log() {
     concurrent::<GlobalLock>();
 }
 
-#[cfg(feature = "version64")]
+#[cfg(feature = "version32")]
 #[test]
-fn wide_contention_and_uninstrumented_readers() {
-    use stm_backends::{NorecWide, SsStmBaseWide, SsStmWide, Tl2Wide, model};
-    contention::<model::SsStmWide<Recorder>>(false, ConflictReason::Read);
-    contention::<model::SsStmBaseWide<Recorder>>(false, ConflictReason::Read);
-    concurrent::<SsStmWide>();
-    concurrent::<SsStmBaseWide>();
-    contention::<model::Tl2Wide<Recorder>>(false, ConflictReason::Read);
-    concurrent::<Tl2Wide>();
-    contention::<model::NorecWide<Recorder>>(false, ConflictReason::Begin);
-    concurrent::<NorecWide>();
-    use stm_backends::{DcotlWide, DctlWide, MultiverseWide, TwoPlsfWide};
-    contention::<model::DctlWide<Recorder>>(false, ConflictReason::Read);
-    contention::<model::DcotlWide<Recorder>>(false, ConflictReason::Read);
-    contention::<model::TwoPlsfWide<Recorder>>(false, ConflictReason::Read);
-    contention::<model::MultiverseWide<Recorder>>(false, ConflictReason::Begin);
-    concurrent::<DctlWide>();
-    concurrent::<DcotlWide>();
-    concurrent::<TwoPlsfWide>();
-    concurrent::<MultiverseWide>();
-    switching_workers::<DctlWide>();
-    switching_workers::<DcotlWide>();
+fn narrow_contention_and_uninstrumented_readers() {
+    contention::<stm_backends::v32::model::SsStm<Recorder>>(false, ConflictReason::Read);
+    contention::<stm_backends::v32::model::SsStmBase<Recorder>>(false, ConflictReason::Read);
+    concurrent::<stm_backends::v32::SsStm>();
+    concurrent::<stm_backends::v32::SsStmBase>();
+    contention::<stm_backends::v32::model::Tl2<Recorder>>(false, ConflictReason::Read);
+    concurrent::<stm_backends::v32::Tl2>();
+    contention::<stm_backends::v32::model::Norec<Recorder>>(false, ConflictReason::Begin);
+    concurrent::<stm_backends::v32::Norec>();
+    contention::<stm_backends::v32::model::Dctl<Recorder>>(false, ConflictReason::Read);
+    contention::<stm_backends::v32::model::Dcotl<Recorder>>(false, ConflictReason::Read);
+    contention::<stm_backends::v32::model::TwoPlsf<Recorder>>(false, ConflictReason::Read);
+    contention::<stm_backends::v32::model::Multiverse<Recorder>>(false, ConflictReason::Begin);
+    concurrent::<stm_backends::v32::Dctl>();
+    concurrent::<stm_backends::v32::Dcotl>();
+    concurrent::<stm_backends::v32::TwoPlsf>();
+    concurrent::<stm_backends::v32::Multiverse>();
+    switching_workers::<stm_backends::v32::Dctl>();
+    switching_workers::<stm_backends::v32::Dcotl>();
 }
 
 #[test]
@@ -781,15 +772,15 @@ fn typed_receipts_without_an_observer() {
 #[test]
 fn dctl_reader_after_a_tick_checks_a_paused_publisher_before_loading() {
     paused_publisher::<ModelDctl<Recorder>>();
-    #[cfg(feature = "version64")]
-    paused_publisher::<stm_backends::model::DctlWide<Recorder>>();
+    #[cfg(feature = "version32")]
+    paused_publisher::<stm_backends::v32::model::Dctl<Recorder>>();
 }
 
 #[test]
 fn dcotl_reader_after_a_tick_checks_a_paused_publisher_before_loading() {
     paused_publisher::<ModelDcotl<Recorder>>();
-    #[cfg(feature = "version64")]
-    paused_publisher::<stm_backends::model::DcotlWide<Recorder>>();
+    #[cfg(feature = "version32")]
+    paused_publisher::<stm_backends::v32::model::Dcotl<Recorder>>();
 }
 
 fn paused_publisher<B: Backend>() {
@@ -869,23 +860,23 @@ fn bounded_2plsf_priority_decides_between_upgraders_and_between_blind_writers() 
             if winner == 0 {
                 // Both readers are upgrading. The first one to encounter
                 // contention gets the earlier priority and keeps waiting.
-                until(&a, Event::Atomic(Step::Store(1)));
-                until(&b, Event::Atomic(Step::Store(2)));
+                until(&a, Event::Atomic(Step::Store64(1)));
+                until(&b, Event::Atomic(Step::Store64(2)));
                 // A younger writer loses immediately, without another CAS.
                 let rest = b.batch(usize::MAX);
                 assert!(
                     !rest
                         .iter()
-                        .any(|e| matches!(e, Event::Atomic(Step::Cas(_))))
+                        .any(|e| matches!(e, Event::Atomic(Step::Cas(_) | Step::Cas64(_))))
                 );
                 drop(a);
             } else {
                 // A waiting blind writer gets the earlier priority here.
                 // Its temporary reader bit forces the provisional owner
                 // to notice it and relinquish the writer word.
-                until(&b, Event::Atomic(Step::Store(1)));
+                until(&b, Event::Atomic(Step::Store64(1)));
                 until(&b, Event::Atomic(Step::FetchOr(2)));
-                until(&a, Event::Atomic(Step::Store(2)));
+                until(&a, Event::Atomic(Step::Store64(2)));
                 a.batch(usize::MAX);
                 drop(b);
             }
@@ -997,7 +988,7 @@ fn multiverse_retries_the_same_request_with_a_protected_snapshot() {
             let mut registered = false;
             loop {
                 let event = gate.next();
-                if event == Event::Atomic(Step::Cas(Ok(0))) {
+                if event == Event::Atomic(Step::Cas64(Ok(0))) {
                     registered = true;
                 }
                 if let Event::ReadOut(value) = event {

@@ -46,7 +46,7 @@ def snapshot(path, directory):
 
 
 def configuration(suite, width, mode):
-    suffix = "-64" if width == 64 else ""
+    suffix = f"-{width}"
     source = (BENCH / f"{suite}{suffix}.toml").read_text()
     if mode == "latency":
         source = source.replace('"throughput"', '"latency"').replace(
@@ -69,9 +69,9 @@ def process(binary, directory, config, cpus, log, tables):
 def conditions(manifest, digest, cpus):
     env = placement(manifest["environment"])
     build = manifest["build"]
-    if (manifest["schema_version"] != 7 or manifest["config"]["writer_id_bits"] is not None
+    if (manifest["schema_version"] != 8 or manifest["config"]["writer_id_bits"] is not None
             or not env["explicit"] or [env["control"]["id"], *(c["id"] for c in env["cpus"])] != cpus
-            or not build["version64"] or build["diagnostic"] or build["binary_sha256"] != digest):
+            or not build["version64"] or not build["version32"] or build["diagnostic"] or build["binary_sha256"] != digest):
         raise ValueError("different placement or executable")
     # Revisions and code generators may change. Keep compiler flags and TIR fixed.
     flags = [s for s in build["conditions"].splitlines() if not s.startswith("revision=")]

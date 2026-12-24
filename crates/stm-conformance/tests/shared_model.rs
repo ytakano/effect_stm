@@ -250,13 +250,13 @@ backend!(dcotl, Dcotl);
 backend!(two_plsf, TwoPlsf);
 backend!(multiverse, Multiverse);
 
-#[cfg(feature = "version64")]
-mod wide {
+#[cfg(feature = "version32")]
+mod narrow {
     use super::*;
-    backend!(tl2, Tl2Wide);
-    backend!(norec, NorecWide);
-    backend!(dctl, DctlWide);
-    backend!(dcotl, DcotlWide);
-    backend!(two_plsf, TwoPlsfWide);
-    backend!(multiverse, MultiverseWide);
+    backend!(tl2, stm_backends::v32::Tl2);
+    backend!(norec, stm_backends::v32::Norec);
+    backend!(dctl, stm_backends::v32::Dctl);
+    backend!(dcotl, stm_backends::v32::Dcotl);
+    backend!(two_plsf, stm_backends::v32::TwoPlsf);
+    backend!(multiverse, stm_backends::v32::Multiverse);
 }

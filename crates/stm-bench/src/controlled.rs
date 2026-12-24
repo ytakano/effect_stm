@@ -1,5 +1,6 @@
 //! Controlled STM versus Mutex experiment. This format has no request files
 //! on the success path and must never be decoded as a legacy suite.
+use crate::input::backend;
 use crate::{
     hash,
     input::Mode,
@@ -27,12 +28,12 @@ const STRIDE: usize = 128;
 const BUDGET: u32 = stm_workloads::explicit::batch::mix32768::K;
 const BACKENDS: [&str; 7] = [
     "global-try",
-    "tl2-bounded",
-    "norec-bounded",
-    "dctl-bounded",
-    "dcotl-bounded",
-    "2plsf-bounded",
-    "multiverse-bounded",
+    backend::TL2,
+    backend::NOREC,
+    backend::DCTL,
+    backend::DCOTL,
+    backend::TWO_PLSF,
+    backend::MULTIVERSE,
 ];
 const MUTEXES: [&str; 2] = ["mutex-single", "mutex-sharded"];
 
@@ -111,6 +112,7 @@ struct Row<H = BTreeMap<u64, u64>> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Calibration {
+    version_bits: u32,
     writer_id_bits: u32,
     counts: Vec<(Condition, usize)>,
     anchor: Option<Condition>,

@@ -169,10 +169,20 @@ mod tests {
         assert!(crate::wait_ss_stm());
         #[cfg(feature = "global-try")]
         assert!(trial::<effect_stm::backends::GlobalLock>().unwrap());
-        #[cfg(feature = "tl2-bounded")]
+        #[cfg(all(
+            feature = "tl2-bounded",
+            any(feature = "version64", not(feature = "version32"))
+        ))]
         assert!(trial::<effect_stm::backends::Tl2>().unwrap());
-        #[cfg(feature = "norec-bounded")]
+        #[cfg(all(feature = "tl2-bounded", feature = "version32"))]
+        assert!(trial::<effect_stm::backends::Tl232>().unwrap());
+        #[cfg(all(
+            feature = "norec-bounded",
+            any(feature = "version64", not(feature = "version32"))
+        ))]
         assert!(trial::<effect_stm::backends::Norec>().unwrap());
+        #[cfg(all(feature = "norec-bounded", feature = "version32"))]
+        assert!(trial::<effect_stm::backends::Norec32>().unwrap());
     }
 
     #[test]

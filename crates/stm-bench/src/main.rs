@@ -454,7 +454,9 @@ fn main() -> Result<()> {
         [cmd, ..] if matches!(cmd.as_str(), "segment" | "ordering") => ordering::command(&args),
         #[cfg(not(all(feature = "pool-evaluation", target_os = "linux")))]
         [cmd, ..] if matches!(cmd.as_str(), "segment" | "ordering") => {
-            bail!("comparison requires Linux and --features pool-evaluation,version64")
+            bail!(
+                "comparison requires Linux and --features pool-evaluation (add version32 for both widths)"
+            )
         }
         [cmd] if cmd == "writer-id-bits" => {
             println!("{}", serde_json::to_string(&writer::inventory())?);

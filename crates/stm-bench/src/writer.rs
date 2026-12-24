@@ -1,5 +1,6 @@
 //! The writer ID allocator is process-wide, shared by both algorithms and
 //! their instrumented types, but independent for each writer word width.
+use crate::input::backend;
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 use stm::Backend;
@@ -8,28 +9,27 @@ use stm_backends::*;
 // The controlled and pool protocols also dispatch WithCounters, and a
 // regular binary can aggregate results from a separate diagnostic build.
 const _: () = {
-    assert!(Dctl::WRITER_ID_BITS == 32);
-    assert!(Dcotl::WRITER_ID_BITS == 32);
-    assert!(DctlWithCounters::WRITER_ID_BITS == 32);
-    assert!(DcotlWithCounters::WRITER_ID_BITS == 32);
-    #[cfg(feature = "version64")]
+    assert!(Dctl::WRITER_ID_BITS == 64);
+    assert!(Dcotl::WRITER_ID_BITS == 64);
+    assert!(DctlWithCounters::WRITER_ID_BITS == 64);
+    assert!(DcotlWithCounters::WRITER_ID_BITS == 64);
+    #[cfg(feature = "version32")]
     {
-        let bits = DctlWide::WRITER_ID_BITS;
-        assert!(bits == 32 || bits == 64);
-        assert!(DcotlWide::WRITER_ID_BITS == bits);
-        assert!(DctlWideWithCounters::WRITER_ID_BITS == bits);
-        assert!(DcotlWideWithCounters::WRITER_ID_BITS == bits);
+        assert!(v32::Dctl::WRITER_ID_BITS == 32);
+        assert!(v32::Dcotl::WRITER_ID_BITS == 32);
+        assert!(v32::DctlWithCounters::WRITER_ID_BITS == 32);
+        assert!(v32::DcotlWithCounters::WRITER_ID_BITS == 32);
     }
 };
 
 pub fn bits(backend: &str, version: u32) -> Option<u32> {
     match (backend, version) {
-        (Dctl::ID, 32) => Some(Dctl::WRITER_ID_BITS),
-        (Dcotl::ID, 32) => Some(Dcotl::WRITER_ID_BITS),
-        #[cfg(feature = "version64")]
-        (Dctl::ID, 64) => Some(DctlWide::WRITER_ID_BITS),
-        #[cfg(feature = "version64")]
-        (Dcotl::ID, 64) => Some(DcotlWide::WRITER_ID_BITS),
+        (backend::DCTL, 64) => Some(Dctl::WRITER_ID_BITS),
+        (backend::DCOTL, 64) => Some(Dcotl::WRITER_ID_BITS),
+        #[cfg(feature = "version32")]
+        (backend::DCTL, 32) => Some(v32::Dctl::WRITER_ID_BITS),
+        #[cfg(feature = "version32")]
+        (backend::DCOTL, 32) => Some(v32::Dcotl::WRITER_ID_BITS),
         _ => None,
     }
 }
@@ -45,10 +45,10 @@ pub fn inventory() -> BTreeMap<String, u32> {
     BTreeMap::from([
         (Dctl::ID.into(), Dctl::WRITER_ID_BITS),
         (Dcotl::ID.into(), Dcotl::WRITER_ID_BITS),
-        #[cfg(feature = "version64")]
-        (DctlWide::ID.into(), DctlWide::WRITER_ID_BITS),
-        #[cfg(feature = "version64")]
-        (DcotlWide::ID.into(), DcotlWide::WRITER_ID_BITS),
+        #[cfg(feature = "version32")]
+        (v32::Dctl::ID.into(), v32::Dctl::WRITER_ID_BITS),
+        #[cfg(feature = "version32")]
+        (v32::Dcotl::ID.into(), v32::Dcotl::WRITER_ID_BITS),
     ])
 }
 
@@ -94,6 +94,26 @@ impl Budget {
         ensure!(count < max, "process-wide {bits}-bit writer ID exhaustion");
         *used = count;
         Ok(())
+    }
+}
+
+#[test]
+fn inventory_uses_the_measured_ids_for_each_compiled_width() {
+    let actual = inventory();
+    if cfg!(all(
+        feature = "diagnostic",
+        not(feature = "explicit-layout")
+    )) {
+        assert!(actual.is_empty());
+        return;
+    }
+    assert_eq!(
+        actual.len(),
+        if cfg!(feature = "version32") { 4 } else { 2 }
+    );
+    for name in ["dctl-bounded", "dcotl-bounded"] {
+        assert_eq!(actual.get(&format!("{name}-64")), Some(&64));
+        assert_eq!(actual.get(name), cfg!(feature = "version32").then_some(&32));
     }
 }
 

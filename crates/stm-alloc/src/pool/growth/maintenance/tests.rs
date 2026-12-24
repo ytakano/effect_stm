@@ -8,13 +8,6 @@ use stm_backends::{
     model::{self, SegmentFixture},
 };
 
-#[cfg(feature = "version64")]
-use stm_backends::{
-    DcotlWide, DcotlWideWithCounters, DctlWide, DctlWideWithCounters, MultiverseWide,
-    MultiverseWideWithCounters, NorecWide, NorecWideWithCounters, Tl2Wide, Tl2WideWithCounters,
-    TwoPlsfWide, TwoPlsfWideWithCounters,
-};
-
 // Compare the fixture's public projection. Backend unit tests also inspect
 // the hidden stamps, registrations, and history words.
 fn initial<B: SegmentFixture>() -> (u64, u64) {
@@ -36,16 +29,16 @@ macro_rules! additional_backends {
         $check::<DcotlWithCounters>();
         $check::<TwoPlsfWithCounters>();
         $check::<MultiverseWithCounters>();
-        #[cfg(feature = "version64")]
+        #[cfg(feature = "version32")]
         {
-            $check::<DctlWide>();
-            $check::<DcotlWide>();
-            $check::<TwoPlsfWide>();
-            $check::<MultiverseWide>();
-            $check::<DctlWideWithCounters>();
-            $check::<DcotlWideWithCounters>();
-            $check::<TwoPlsfWideWithCounters>();
-            $check::<MultiverseWideWithCounters>();
+            $check::<stm_backends::v32::Dctl>();
+            $check::<stm_backends::v32::Dcotl>();
+            $check::<stm_backends::v32::TwoPlsf>();
+            $check::<stm_backends::v32::Multiverse>();
+            $check::<stm_backends::v32::DctlWithCounters>();
+            $check::<stm_backends::v32::DcotlWithCounters>();
+            $check::<stm_backends::v32::TwoPlsfWithCounters>();
+            $check::<stm_backends::v32::MultiverseWithCounters>();
         }
     };
 }
@@ -472,10 +465,10 @@ fn first_segment_with_an_ordinary_cell_before_the_header() {
     }
     run::<Tl2>();
     run::<Norec>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        run::<Tl2Wide>();
-        run::<NorecWide>();
+        run::<stm_backends::v32::Tl2>();
+        run::<stm_backends::v32::Norec>();
     }
     additional_backends!(run);
 }
@@ -491,12 +484,12 @@ fn management_exhaustion_and_repeated_recovery() {
     run::<Norec>(None);
     run::<Tl2WithCounters>(Some((15, 1)));
     run::<NorecWithCounters>(Some((1, 0)));
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        run::<Tl2Wide>(None);
-        run::<NorecWide>(None);
-        run::<Tl2WideWithCounters>(Some((15, 1)));
-        run::<NorecWideWithCounters>(Some((1, 0)));
+        run::<stm_backends::v32::Tl2>(None);
+        run::<stm_backends::v32::Norec>(None);
+        run::<stm_backends::v32::Tl2WithCounters>(Some((15, 1)));
+        run::<stm_backends::v32::NorecWithCounters>(Some((1, 0)));
     }
     run::<Dctl>(None);
     run::<Dcotl>(None);
@@ -506,16 +499,16 @@ fn management_exhaustion_and_repeated_recovery() {
     run::<DcotlWithCounters>(Some((14, 2)));
     run::<MultiverseWithCounters>(Some((1, 22)));
     run::<TwoPlsfWithCounters>(Some((10, 0)));
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        run::<DctlWide>(None);
-        run::<DcotlWide>(None);
-        run::<MultiverseWide>(None);
-        run::<TwoPlsfWide>(None);
-        run::<DctlWideWithCounters>(Some((14, 2)));
-        run::<DcotlWideWithCounters>(Some((14, 2)));
-        run::<MultiverseWideWithCounters>(Some((1, 22)));
-        run::<TwoPlsfWideWithCounters>(Some((10, 0)));
+        run::<stm_backends::v32::Dctl>(None);
+        run::<stm_backends::v32::Dcotl>(None);
+        run::<stm_backends::v32::Multiverse>(None);
+        run::<stm_backends::v32::TwoPlsf>(None);
+        run::<stm_backends::v32::DctlWithCounters>(Some((14, 2)));
+        run::<stm_backends::v32::DcotlWithCounters>(Some((14, 2)));
+        run::<stm_backends::v32::MultiverseWithCounters>(Some((1, 22)));
+        run::<stm_backends::v32::TwoPlsfWithCounters>(Some((10, 0)));
     }
 }
 
@@ -647,10 +640,10 @@ fn inconsistent<B: SegmentFixture>() {
 fn whole_store_checks_reject_inconsistent_tables_headers_and_rights() {
     inconsistent::<Tl2>();
     inconsistent::<Norec>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        inconsistent::<Tl2Wide>();
-        inconsistent::<NorecWide>();
+        inconsistent::<stm_backends::v32::Tl2>();
+        inconsistent::<stm_backends::v32::Norec>();
     }
     additional_backends!(inconsistent);
     let mut db = fresh::<Tl2>();
@@ -784,14 +777,17 @@ fn rejection<B: SegmentFixture>(
 #[test]
 fn failed_checks_prevent_all_resets_and_retrieval() {
     rejection::<stm_backends::SsStm>(model::ss_stm_locked_cell, model::ss_stm_locked_prefix);
-    #[cfg(feature = "version64")]
-    rejection::<stm_backends::SsStmWide>(
-        model::ss_stm_wide_locked_cell,
-        model::ss_stm_wide_locked_prefix,
+    #[cfg(feature = "version32")]
+    rejection::<stm_backends::v32::SsStm>(
+        stm_backends::v32::model::ss_stm_locked_cell,
+        stm_backends::v32::model::ss_stm_locked_prefix,
     );
     rejection::<Tl2>(model::tl2_locked_cell, model::tl2_locked_prefix);
-    #[cfg(feature = "version64")]
-    rejection::<Tl2Wide>(model::tl2_wide_locked_cell, model::tl2_wide_locked_prefix);
+    #[cfg(feature = "version32")]
+    rejection::<stm_backends::v32::Tl2>(
+        stm_backends::v32::model::tl2_locked_cell,
+        stm_backends::v32::model::tl2_locked_prefix,
+    );
     rejection::<Dctl>(model::dctl_locked_cell, model::dctl_locked_prefix);
     rejection::<Dcotl>(model::dctl_locked_cell, model::dctl_locked_prefix);
     rejection::<DctlWithCounters>(model::dctl_locked_cell, model::dctl_locked_prefix);
@@ -800,33 +796,39 @@ fn failed_checks_prevent_all_resets_and_retrieval() {
     rejection::<TwoPlsfWithCounters>(model::two_plsf_locked_cell, model::two_plsf_locked_prefix);
     rejection::<Multiverse>(model::multiverse_used_cell, model::multiverse_odd_prefix);
     rejection::<MultiverseWithCounters>(model::multiverse_used_cell, model::multiverse_odd_prefix);
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        rejection::<DctlWide>(model::dctl_wide_locked_cell, model::dctl_wide_locked_prefix);
-        rejection::<DcotlWide>(model::dctl_wide_locked_cell, model::dctl_wide_locked_prefix);
-        rejection::<DctlWideWithCounters>(
-            model::dctl_wide_locked_cell,
-            model::dctl_wide_locked_prefix,
+        rejection::<stm_backends::v32::Dctl>(
+            stm_backends::v32::model::dctl_locked_cell,
+            stm_backends::v32::model::dctl_locked_prefix,
         );
-        rejection::<DcotlWideWithCounters>(
-            model::dctl_wide_locked_cell,
-            model::dctl_wide_locked_prefix,
+        rejection::<stm_backends::v32::Dcotl>(
+            stm_backends::v32::model::dctl_locked_cell,
+            stm_backends::v32::model::dctl_locked_prefix,
         );
-        rejection::<TwoPlsfWide>(
-            model::two_plsf_wide_locked_cell,
-            model::two_plsf_wide_locked_prefix,
+        rejection::<stm_backends::v32::DctlWithCounters>(
+            stm_backends::v32::model::dctl_locked_cell,
+            stm_backends::v32::model::dctl_locked_prefix,
         );
-        rejection::<TwoPlsfWideWithCounters>(
-            model::two_plsf_wide_locked_cell,
-            model::two_plsf_wide_locked_prefix,
+        rejection::<stm_backends::v32::DcotlWithCounters>(
+            stm_backends::v32::model::dctl_locked_cell,
+            stm_backends::v32::model::dctl_locked_prefix,
         );
-        rejection::<MultiverseWide>(
-            model::multiverse_wide_used_cell,
-            model::multiverse_wide_odd_prefix,
+        rejection::<stm_backends::v32::TwoPlsf>(
+            stm_backends::v32::model::two_plsf_locked_cell,
+            stm_backends::v32::model::two_plsf_locked_prefix,
         );
-        rejection::<MultiverseWideWithCounters>(
-            model::multiverse_wide_used_cell,
-            model::multiverse_wide_odd_prefix,
+        rejection::<stm_backends::v32::TwoPlsfWithCounters>(
+            stm_backends::v32::model::two_plsf_locked_cell,
+            stm_backends::v32::model::two_plsf_locked_prefix,
+        );
+        rejection::<stm_backends::v32::Multiverse>(
+            stm_backends::v32::model::multiverse_used_cell,
+            stm_backends::v32::model::multiverse_odd_prefix,
+        );
+        rejection::<stm_backends::v32::MultiverseWithCounters>(
+            stm_backends::v32::model::multiverse_used_cell,
+            stm_backends::v32::model::multiverse_odd_prefix,
         );
     }
 }
@@ -903,10 +905,10 @@ fn owner_space_includes_only_one_parked_descriptor() {
     }
     measure::<Tl2>();
     measure::<Norec>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        measure::<Tl2Wide>();
-        measure::<NorecWide>();
+        measure::<stm_backends::v32::Tl2>();
+        measure::<stm_backends::v32::Norec>();
     }
     additional_backends!(measure);
 }
@@ -1091,12 +1093,14 @@ mod writer_ids {
         recovery::<<Dcotl as FixedFixture>::Instrumented<Issuer>>();
         recovery::<<DctlWithCounters as FixedFixture>::Instrumented<Issuer>>();
         recovery::<<DcotlWithCounters as FixedFixture>::Instrumented<Issuer>>();
-        #[cfg(feature = "version64")]
+        #[cfg(feature = "version32")]
         {
-            recovery::<<DctlWide as FixedFixture>::Instrumented<Issuer>>();
-            recovery::<<DcotlWide as FixedFixture>::Instrumented<Issuer>>();
-            recovery::<<DctlWideWithCounters as FixedFixture>::Instrumented<Issuer>>();
-            recovery::<<DcotlWideWithCounters as FixedFixture>::Instrumented<Issuer>>();
+            recovery::<<stm_backends::v32::Dctl as FixedFixture>::Instrumented<Issuer>>();
+            recovery::<<stm_backends::v32::Dcotl as FixedFixture>::Instrumented<Issuer>>();
+            recovery::<<stm_backends::v32::DctlWithCounters as FixedFixture>::Instrumented<Issuer>>(
+            );
+            recovery::<<stm_backends::v32::DcotlWithCounters as FixedFixture>::Instrumented<Issuer>>(
+            );
         }
     }
 }
@@ -1127,9 +1131,9 @@ fn ss_stm_exhaustion_is_local_to_the_reservation_word() {
     }
     check::<stm_backends::SsStm>();
     check::<stm_backends::SsStmBase>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        check::<stm_backends::SsStmWide>();
-        check::<stm_backends::SsStmBaseWide>();
+        check::<stm_backends::v32::SsStm>();
+        check::<stm_backends::v32::SsStmBase>();
     }
 }

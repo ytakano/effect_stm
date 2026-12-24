@@ -19,7 +19,7 @@ def regressions(work, output, profile):
     if profile == "release":
         suites += ["pool_matrix", "segmented_matrix", "trim_history", "seglist"]
     command = ["cargo", "+stable", "test", "--locked", "-p", "stm-conformance",
-               "--features", "version64"]
+               "--features", "version32"]
     if profile == "release":
         command.append("--release")
     for suite in suites:

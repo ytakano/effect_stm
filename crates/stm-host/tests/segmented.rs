@@ -185,21 +185,24 @@ fn reject_invalid_shapes_and_unrepresentable_table_allocation() {
 
 #[test]
 fn logical_capacity_checks_the_product_and_fixed_prefix_separately() {
-    let width = usize::MAX / 32;
-    // Both widths fit a single physical segment. No segment is allocated.
+    // Leave headroom below isize::MAX for a segment of 16-byte TL2 cells.
+    // The logical capacity still reaches usize::MAX without allocating segments.
+    const SEGMENTS: usize = 64;
+    const PREFIX: usize = SEGMENTS - 1;
+    let width = usize::MAX / SEGMENTS;
     assert!(std::alloc::Layout::array::<<Tl2 as SegmentedBackend>::Cell>(width + 1).is_ok());
     assert_eq!(
-        Store::<Tl2, 0, 32>::try_new([], width + 1, &[]).err(),
+        Store::<Tl2, 0, SEGMENTS>::try_new([], width + 1, &[]).err(),
         Some(InitError::InvalidShape)
     );
     assert_eq!(
-        Store::<Tl2, 32, 32>::try_new([0; 32], width, &[]).err(),
+        Store::<Tl2, SEGMENTS, SEGMENTS>::try_new([0; SEGMENTS], width, &[]).err(),
         Some(InitError::InvalidShape)
     );
-    let db = Store::<Tl2, 31, 32>::try_new([0; 31], width, &[]).unwrap();
-    let last = db.segment(31, width - 1).unwrap();
+    let db = Store::<Tl2, PREFIX, SEGMENTS>::try_new([0; PREFIX], width, &[]).unwrap();
+    let last = db.segment(SEGMENTS - 1, width - 1).unwrap();
     assert_eq!(db.bind(last), Ok(usize::MAX - 1));
-    assert_eq!(db.segment(31, width), Err(BindError::OutOfBounds));
+    assert_eq!(db.segment(SEGMENTS - 1, width), Err(BindError::OutOfBounds));
 }
 
 #[test]
@@ -275,7 +278,7 @@ fn writeback_never_reenters_the_table_and_unlocks_before_releasing_it() {
     struct Trace;
     impl Observer for Trace {
         fn step(step: Step) {
-            if matches!(step, Step::Store(_)) {
+            if matches!(step, Step::Store(_) | Step::Store64(_)) {
                 STORES.fetch_add(1, SeqCst);
             }
             if matches!(step, Step::FetchAnd(_)) {

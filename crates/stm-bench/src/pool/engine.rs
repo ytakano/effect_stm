@@ -4,6 +4,7 @@ use super::{
     Condition, Group, Inputs, Kind, Mode, Op, Outcome, Policy, Row, Sample, Terminal, Worker,
     diagnostic,
 };
+use crate::input::backend;
 use crate::placement::pin;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -128,14 +129,14 @@ fn dispatch(job: Job<'_>, live: bool, timing: Option<&mut timing::Capture<'_>>) 
         }};
     }
     match job.group.backend.as_str() {
-        SsStm::ID => backend!(SsStm, SsStmWithCounters),
+        backend::SS_STM => backend!(SsStm, SsStmWithCounters),
         GlobalLock::ID => backend!(GlobalLock, GlobalLock),
-        Tl2::ID => backend!(Tl2, Tl2WithCounters),
-        Norec::ID => backend!(Norec, NorecWithCounters),
-        Dctl::ID => backend!(Dctl, DctlWithCounters),
-        Dcotl::ID => backend!(Dcotl, DcotlWithCounters),
-        TwoPlsf::ID => backend!(TwoPlsf, TwoPlsfWithCounters),
-        Multiverse::ID => backend!(Multiverse, MultiverseWithCounters),
+        backend::TL2 => backend!(Tl2, Tl2WithCounters),
+        backend::NOREC => backend!(Norec, NorecWithCounters),
+        backend::DCTL => backend!(Dctl, DctlWithCounters),
+        backend::DCOTL => backend!(Dcotl, DcotlWithCounters),
+        backend::TWO_PLSF => backend!(TwoPlsf, TwoPlsfWithCounters),
+        backend::MULTIVERSE => backend!(Multiverse, MultiverseWithCounters),
         _ => bail!("unknown pool backend"),
     }
 }

@@ -70,8 +70,9 @@ class TestComparison(unittest.TestCase):
             groups, _ = c.schedule(options(suite, ids=list(ids), widths=[32,64], modes=c.MODES))
             self.assertEqual(len(groups), len({c.digest(g) for g in groups}))
             self.assertEqual({g["workers"] for g in groups}, {1, 2})
-            self.assertFalse(any(g["bits"] == 64 and g["candidate"] in ("dctl","dcotl","global")
+            self.assertFalse(any(g["bits"] == 64 and g["candidate"] in ("dctl","dcotl")
                                  for g in groups))
+            self.assertEqual({g["bits"] for g in groups if g["candidate"] == "global"}, {64})
             self.assertFalse(any(g["sync"] == "parallel" and "C" in g["labels"] for g in groups))
             self.assertEqual({g["workload"] for g in groups},
                              {"sum","replace_pair","churn","grow","cancel"} if suite == "segment"

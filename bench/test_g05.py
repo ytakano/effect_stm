@@ -79,15 +79,15 @@ class AuditTest(unittest.TestCase):
         self.review = self.out / "review.md"
         self.fixture(False)
 
-    def fixture(self, diagnostic, version64=False, *, codegen=False):
-        self.widths = {} if diagnostic else {"dctl-bounded": 32, "dcotl-bounded": 32}
-        if version64 and not diagnostic:
-            self.widths.update({"dctl-bounded-64": 64, "dcotl-bounded-64": 64})
+    def fixture(self, diagnostic, version32=False, *, codegen=False):
+        self.widths = {} if diagnostic else {"dctl-bounded-64": 64, "dcotl-bounded-64": 64}
+        if version32 and not diagnostic:
+            self.widths.update({"dctl-bounded": 32, "dcotl-bounded": 32})
         self.flags = ["--diagnostic"] if diagnostic else []
         root = Path("target/diagnostic" if diagnostic else "target")
-        if version64:
-            self.flags.append("--version64")
-            root = Path("target/version64-diagnostic" if diagnostic else "target/version64")
+        if version32:
+            self.flags.append("--version32")
+            root = Path("target/version32-diagnostic" if diagnostic else "target/version32")
         if codegen:
             self.flags.append("--codegen")
             root = Path("target/codegen")
@@ -100,10 +100,10 @@ class AuditTest(unittest.TestCase):
             "profile": {"test": False, "opt_level": "3"}, "executable": str(self.exe.absolute()),
             "features": ["diagnostic"] if diagnostic else [],
         }
-        if version64:
-            self.artifact["features"].append("version64")
+        if version32:
+            self.artifact["features"].append("version32")
         self.backend = {"reason": "compiler-artifact", "target": {"name": "stm_backends"},
-                        "features": ["version64"] if version64 else []}
+                        "features": ["version32", "version64"] if version32 else ["version64"]}
         self.messages = [self.artifact, self.backend]
         if codegen:
             self.artifact["features"].append("codegen-evaluation")
@@ -122,7 +122,10 @@ class AuditTest(unittest.TestCase):
         symbols = [f"stm_bench::measure::execute::<{b}, {clock}>" for b in backends for clock in clocks]
         symbols.extend(f"stm_bench::measure::execute_{family}::<{b}, {clock}>"
                        for family in ("bit_flip", "ring", "array_sum8", "list8") for b in backends[:3] for clock in clocks)
-        if version64:
+        if not version32:
+            symbols = [s.replace("stm_backends::", "stm_backends::wide::", 1)
+                       if "GlobalLock" not in s else s for s in symbols]
+        else:
             symbols.extend([s.replace("::tl2::", "::wide::tl2::").replace("::norec::", "::wide::norec::")
                             .replace("::dctl::", "::wide::dctl::").replace("::two_plsf::", "::wide::two_plsf::")
                             .replace("::multiverse::", "::wide::multiverse::")
@@ -210,9 +213,9 @@ class AuditTest(unittest.TestCase):
             self.collect()
 
     def test_codegen_rejects_conflicting_features(self):
-        for option in ("diagnostic", "controlled", "pool", "version64"):
+        for option in ("diagnostic", "controlled", "pool", "version32"):
             with self.assertRaisesRegex(SystemExit, "codegen evaluation"):
-                g05.cargo_features(option == "diagnostic", option == "version64",
+                g05.cargo_features(option == "diagnostic", option == "version32",
                                    option == "controlled", option == "pool", codegen=True)
         self.fixture(False, codegen=True)
         self.messages[-1]["features"].append("explicit-layout")
@@ -263,7 +266,7 @@ class AuditTest(unittest.TestCase):
             (out / "symbols.txt").write_text("".join(f"{a:x} 10 t {n}\n" for a, n in rows[1:]))
             with self.assertRaisesRegex(SystemExit, "stale"):
                 g05.check_paths(out, diagnostic, pool=True)
-        with self.assertRaisesRegex(SystemExit, "32-bit"):
+        with self.assertRaisesRegex(SystemExit, "64-bit"):
             g05.cargo_features(True, True, pool=True)
         with self.assertRaisesRegex(SystemExit, "missing pool"):
             g05.check_pool(expansion(g05.TRANSACTIONS))
@@ -301,7 +304,7 @@ class AuditTest(unittest.TestCase):
             g05.check_batch(expansion(g05.TRANSACTIONS))
         with self.assertRaisesRegex(SystemExit, "invalid batch"):
             g05.check_batch(expansion(["mix32768"]))
-        with self.assertRaisesRegex(SystemExit, "32-bit"):
+        with self.assertRaisesRegex(SystemExit, "64-bit"):
             g05.cargo_features(False, True, True)
 
     def test_builds_are_separate_and_approval_is_manual(self):
@@ -347,7 +350,7 @@ class AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "writer ID"):
             self.collect()
 
-    def test_version64_requires_both_widths_and_the_matching_feature(self):
+    def test_version32_requires_both_widths_and_the_matching_feature(self):
         for diagnostic in (False, True):
             self.fixture(diagnostic, True)
             self.out = Path(f"dual-{diagnostic}")
@@ -356,7 +359,7 @@ class AuditTest(unittest.TestCase):
             self.collect()
             cmd = self.runner.call_args_list[0].args[0]
             self.assertEqual(cmd[cmd.index("--features") + 1],
-                             "diagnostic,version64" if diagnostic else "version64")
+                             "diagnostic,version32" if diagnostic else "version32")
             self.assertEqual(cmd[cmd.index("--target-dir") + 1], str(self.exe.parents[1]))
             self.assertEqual(len(self.tools["nm"].splitlines()), 25 if diagnostic else 66)
             self.review.write_text("Reviewed dual build " + g05.sha256(self.exe))

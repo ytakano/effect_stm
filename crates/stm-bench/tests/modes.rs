@@ -464,7 +464,7 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
             serde_json::from_slice(&support::read(out.join(file))).unwrap()
         };
         let m = read("manifest.json");
-        assert_eq!(m["schema_version"], 7);
+        assert_eq!(m["schema_version"], 8);
         let rules = m["expected_terminals"].as_array().unwrap();
         assert_eq!(rules.len(), 6);
         for rule in rules {
@@ -514,7 +514,7 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
             let mut row: Value = serde_json::from_str(line).unwrap();
             assert_eq!(row["workload"], "bit-flip");
             assert_eq!(row["mode"], mode);
-            assert_eq!(row["schema_version"], 7);
+            assert_eq!(row["schema_version"], 8);
             assert_eq!(row["read_cap"], 17);
             assert_eq!(row["program_hash"], "e9451923ab8fded6");
             let path = format!(
@@ -540,16 +540,18 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
             // Change one backend in each of six different groups. Recompute
             // detail hashes so the semantic checks have to detect the errors.
             match id {
-                "bit-flip-1-11-1-global-try" => {
+                "v64-bit-flip-1-11-1-global-try" => {
                     // Same bit, unchanged number of ones, wrong order.
                     let values = workers[0]["values"].as_array_mut().unwrap();
                     assert_eq!((&values[4], &values[6]), (&json!(0), &json!(1)));
                     values.swap(4, 6);
                 }
-                "bit-flip-1-11-8-tl2-bounded" => raw["final_cells"][1023] = json!(1),
-                "bit-flip-1-29-1-norec-bounded" => workers[0]["operations"][0] = json!("increment"),
-                "bit-flip-1-29-8-global-try" => workers[0]["values"][0] = json!(2),
-                "bit-flip-2-11-1-global-try" => {
+                "v64-bit-flip-1-11-8-tl2-bounded" => raw["final_cells"][1023] = json!(1),
+                "v64-bit-flip-1-29-1-norec-bounded" => {
+                    workers[0]["operations"][0] = json!("increment")
+                }
+                "v64-bit-flip-1-29-8-global-try" => workers[0]["values"][0] = json!(2),
+                "v64-bit-flip-2-11-1-global-try" => {
                     let old = workers
                         .iter_mut()
                         .flat_map(|w| w["values"].as_array_mut().unwrap())
@@ -557,7 +559,7 @@ fn bit_flip_replays_fixed_inputs_checks_old_bits_and_excludes_whole_groups() {
                         .unwrap();
                     *old = json!(1 - old.as_u64().unwrap());
                 }
-                "bit-flip-2-11-8-norec-bounded" => {
+                "v64-bit-flip-2-11-8-norec-bounded" => {
                     raw["final_cells"][0] =
                         json!(raw["final_cells"][0].as_u64().unwrap() ^ (1 << 31));
                 }
@@ -666,7 +668,7 @@ fn mixed_terminal_rules_are_operation_specific_and_rechecked_before_replay() {
     invoke(&dir, &run, true);
     let path = dir.join("out/manifest.json");
     let mut result: Value = serde_json::from_slice(&support::read(&path)).unwrap();
-    assert_eq!(result["schema_version"], 7);
+    assert_eq!(result["schema_version"], 8);
     result["expected_terminals"][0]["allowed"] = json!(["Committed", {"Failed":"WouldBlock"}]);
     fs::write(path, result.to_string()).unwrap();
     for cmd in ["verify", "summarize"] {
@@ -725,7 +727,7 @@ fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
             serde_json::from_slice(&support::read(out.join(name))).unwrap()
         };
         let m = read("manifest.json");
-        assert_eq!(m["schema_version"], 7);
+        assert_eq!(m["schema_version"], 8);
         assert_eq!(
             m["build"]["transactions"]["enqueue"],
             json!([24, "025c1439f9234247", 2, 2])
@@ -828,17 +830,17 @@ fn ring_replays_inputs_and_rejects_corruption_across_whole_groups() {
                 }
             }
             match id {
-                "ring-1-11-1-global-try" => worker["values"].as_array_mut().unwrap().swap(0, 2),
-                "ring-1-11-8-tl2-bounded" => worker["values"][1] = json!(129),
-                "ring-1-29-1-norec-bounded" => worker["operations"][0] = json!("increment"),
-                "ring-1-29-8-tl2-bounded" if DIAG => {
+                "v64-ring-1-11-1-global-try" => worker["values"].as_array_mut().unwrap().swap(0, 2),
+                "v64-ring-1-11-8-tl2-bounded" => worker["values"][1] = json!(129),
+                "v64-ring-1-29-1-norec-bounded" => worker["operations"][0] = json!("increment"),
+                "v64-ring-1-29-8-tl2-bounded" if DIAG => {
                     worker["diagnostic"]["native_by_operation"]["dequeue"]["scanned_entries"] =
                         json!(0)
                 }
-                "ring-1-29-8-tl2-bounded" => raw["final_cells"][0] = json!(0),
-                "ring-2-11-1-global-try" => raw["final_cells"][256] = json!(256),
-                "ring-2-11-8-tl2-bounded" => raw["final_cells"][1023] = json!(1),
-                "ring-2-29-1-norec-bounded" => raw["final_cells"][0] = json!(u32::MAX),
+                "v64-ring-1-29-8-tl2-bounded" => raw["final_cells"][0] = json!(0),
+                "v64-ring-2-11-1-global-try" => raw["final_cells"][256] = json!(256),
+                "v64-ring-2-11-8-tl2-bounded" => raw["final_cells"][1023] = json!(1),
+                "v64-ring-2-29-1-norec-bounded" => raw["final_cells"][0] = json!(u32::MAX),
                 _ => {
                     changed.push_str(line);
                     changed.push('\n');
@@ -981,26 +983,26 @@ fn array_sum8_replays_bases_and_rejects_corruption_across_whole_groups() {
             // Corrupt exactly one backend per group and repair every changed hash.
             let worker = &mut raw["workers"][0];
             match id {
-                "array-sum8-1-11-1-global-try" => {
+                "v64-array-sum8-1-11-1-global-try" => {
                     worker["values"].as_array_mut().unwrap().swap(0, 1)
                 }
-                "array-sum8-1-11-8-tl2-bounded" => raw["final_cells"][1023] = json!(0),
-                "array-sum8-1-29-1-norec-bounded" => worker["operations"][0] = json!("read8"),
-                "array-sum8-1-29-8-global-try" => {
-                    raw = read("workers/array-sum8-1-11-8-global-try.json.zst")
+                "v64-array-sum8-1-11-8-tl2-bounded" => raw["final_cells"][1023] = json!(0),
+                "v64-array-sum8-1-29-1-norec-bounded" => worker["operations"][0] = json!("read8"),
+                "v64-array-sum8-1-29-8-global-try" => {
+                    raw = read("workers/v64-array-sum8-1-11-8-global-try.json.zst")
                 }
-                "array-sum8-2-11-1-norec-bounded" if DIAG => {
+                "v64-array-sum8-2-11-1-norec-bounded" if DIAG => {
                     worker["diagnostic"]["native_by_operation"]["sum8"]["validations"] = json!(1);
                 }
-                "array-sum8-2-11-8-tl2-bounded" if DIAG => {
+                "v64-array-sum8-2-11-8-tl2-bounded" if DIAG => {
                     worker["diagnostic"]["native_by_operation"]["sum8"]["scanned_entries"] =
                         json!(28 * count + 1);
                 }
-                "array-sum8-2-29-8-norec-bounded" if DIAG => {
+                "v64-array-sum8-2-29-8-norec-bounded" if DIAG => {
                     worker["diagnostic"]["requests"][0]["final_read_slots"] = json!(7);
                 }
-                "array-sum8-2-11-1-norec-bounded" => worker["values"][0] = json!(0),
-                "array-sum8-2-11-8-tl2-bounded" | "array-sum8-2-29-8-norec-bounded" => {
+                "v64-array-sum8-2-11-1-norec-bounded" => worker["values"][0] = json!(0),
+                "v64-array-sum8-2-11-8-tl2-bounded" | "v64-array-sum8-2-29-8-norec-bounded" => {
                     // A successful retry would still be impossible without a writer.
                     worker["attempts"][0] = json!(2);
                     worker["conflicts"][0] = json!(1);
@@ -1086,7 +1088,7 @@ fn array_sum8_global_lock_can_starve_one_worker_but_not_both() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let file = out.join("workers/array-sum8-2-11-1-global-try.json.zst");
+    let file = out.join("workers/v64-array-sum8-2-11-1-global-try.json.zst");
     let mut data: Value = serde_json::from_slice(&support::read(&file)).unwrap();
     // Preserve one actual successful request first, then replace it too.
     let winner = usize::from(data["workers"][0]["commits"] == 0);
@@ -1222,7 +1224,7 @@ fn list8_replays_blocks_checks_separate_search_depths_and_rejects_rehashed_corru
                 _ => unreachable!(),
             } * fields["workers"].parse::<usize>().unwrap();
             assert_eq!(fields["requests"], format!("{requests}.000000000"));
-            if DIAG && fields["run_id"] == "list8-1-11-1-tl2-bounded" {
+            if DIAG && fields["run_id"] == "v64-list8-1-11-1-tl2-bounded" {
                 if fields["operation"] == "swap-front" {
                     assert_eq!(fields["search_8_hit_commits"], "NA");
                     assert_eq!(fields["scanned_entries"], "180.000000000");
@@ -1284,18 +1286,18 @@ fn list8_replays_blocks_checks_separate_search_depths_and_rejects_rehashed_corru
             assert_eq!(raw["final_cells"], json!(expected));
             let w = &mut raw["workers"][0];
             match id {
-                "list8-1-11-1-global-try" => w["values"][6] = json!(1),
-                "list8-1-11-8-norec-bounded" => w["values"][1] = json!(0),
-                "list8-1-29-1-tl2-bounded" => w["terminal"][0] = json!({"Failed":"Aborted(3)"}),
-                "list8-1-29-8-global-try" => raw["final_cells"][16] = json!(1),
-                "list8-2-11-1-global-try" => raw["final_cells"][0] = json!(0),
-                "list8-2-11-8-tl2-bounded" => raw["final_cells"][64] = json!(3),
-                "list8-2-29-8-norec-bounded" => raw["final_cells"][1023] = json!(1),
-                "list8-1-11-1-tl2-bounded" if DIAG => {
+                "v64-list8-1-11-1-global-try" => w["values"][6] = json!(1),
+                "v64-list8-1-11-8-norec-bounded" => w["values"][1] = json!(0),
+                "v64-list8-1-29-1-tl2-bounded" => w["terminal"][0] = json!({"Failed":"Aborted(3)"}),
+                "v64-list8-1-29-8-global-try" => raw["final_cells"][16] = json!(1),
+                "v64-list8-2-11-1-global-try" => raw["final_cells"][0] = json!(0),
+                "v64-list8-2-11-8-tl2-bounded" => raw["final_cells"][64] = json!(3),
+                "v64-list8-2-29-8-norec-bounded" => raw["final_cells"][1023] = json!(1),
+                "v64-list8-1-11-1-tl2-bounded" if DIAG => {
                     w["diagnostic"]["native_by_operation"]["contains8"]["scanned_entries"] =
                         json!(5086);
                 }
-                "list8-1-11-8-global-try" if DIAG => {
+                "v64-list8-1-11-8-global-try" if DIAG => {
                     // Plausible log length for key 1, but before the first swap.
                     let diag = &mut w["diagnostic"];
                     diag["requests"][0]["final_read_slots"] = json!(4);
@@ -1304,7 +1306,7 @@ fn list8_replays_blocks_checks_separate_search_depths_and_rejects_rehashed_corru
                         diag["totals"][field] = json!(diag["totals"][field].as_u64().unwrap() + 2);
                     }
                 }
-                "list8-1-11-1-norec-bounded" if DIAG => {
+                "v64-list8-1-11-1-norec-bounded" if DIAG => {
                     w["diagnostic"]["requests"][6]["final_read_slots"] = json!(16);
                 }
                 _ => {
@@ -1375,7 +1377,7 @@ fn extended_suite_excludes_entire_groups_for_foreign_build_mode_capacity_or_work
         let header = pairs.lines().next().unwrap();
         let sample = pairs
             .lines()
-            .find(|l| l.contains(",contains8,diagnostic,list8-1-11-1-global-try,"))
+            .find(|l| l.contains(",contains8,diagnostic,v64-list8-1-11-1-global-try,"))
             .unwrap();
         let row: std::collections::BTreeMap<_, _> =
             header.split(',').zip(sample.split(',')).collect();
@@ -1392,10 +1394,10 @@ fn extended_suite_excludes_entire_groups_for_foreign_build_mode_capacity_or_work
     for line in rows.lines() {
         let mut row: Value = serde_json::from_str(line).unwrap();
         match row["run_id"].as_str().unwrap() {
-            "list8-1-11-1-global-try" => row["read_cap"] = json!(16),
-            "list8-1-11-8-tl2-bounded" => row["workload"] = json!("mixed"),
-            "list8-1-29-1-norec-bounded" => row["mode"] = json!("latency"),
-            "list8-1-29-8-global-try" => row["build_id"] = json!("0".repeat(64)),
+            "v64-list8-1-11-1-global-try" => row["read_cap"] = json!(16),
+            "v64-list8-1-11-8-tl2-bounded" => row["workload"] = json!("mixed"),
+            "v64-list8-1-29-1-norec-bounded" => row["mode"] = json!("latency"),
+            "v64-list8-1-29-8-global-try" => row["build_id"] = json!("0".repeat(64)),
             _ => (),
         }
         changed.push_str(&row.to_string());
@@ -1432,25 +1434,26 @@ fn version_width_controls_planning_execution_and_revalidation() {
     let plan = |bits: u32, name: &str, ok| {
         fs::write(
             dir.join("input"),
-            source.replace("version_bits = 32", &format!("version_bits = {bits}")),
+            source.replace("version_bits = 64", &format!("version_bits = {bits}")),
         )
         .unwrap();
         invoke(&dir, &["plan", "--config", "input", "--out", name], ok);
         assert_eq!(dir.join(name).exists(), ok);
     };
     plan(16, "bad", false);
-    plan(64, "wide", cfg!(feature = "version64"));
-    if !cfg!(feature = "version64") {
+    plan(64, "wide", true);
+    plan(32, "narrow", cfg!(feature = "version32"));
+    if !cfg!(feature = "version32") {
         fs::remove_dir_all(dir).unwrap();
         return;
     }
-    plan(32, "narrow", true);
     let manifest = |name: &str| -> Value {
         serde_json::from_slice(&fs::read(dir.join(name).join("manifest.json")).unwrap()).unwrap()
     };
     let narrow = manifest("narrow");
     let wide = manifest("wide");
     assert_eq!(wide["build"]["version64"], true);
+    assert_eq!(wide["build"]["version32"], true);
     assert_eq!(wide["build_id"], narrow["build_id"]);
     assert_eq!(wide["schedule"]["inputs"], narrow["schedule"]["inputs"]);
     for backend in ["global-try", "tl2-bounded", "norec-bounded"] {

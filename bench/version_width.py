@@ -39,7 +39,7 @@ def indexed(rows, width):
             if row["mode"] == "diagnostic":
                 measured += "-diagnostic"
         writer = width if backend in WRITERS else None
-        if (key in result or row["schema_version"] != 7 or row["version_bits"] != width
+        if (key in result or row["schema_version"] != 8 or row["version_bits"] != width
                 or row["backend_version_bits"] != applied or row["writer_id_bits"] != writer
                 or row["measured_id"] != measured or row["status"] != "ok" or row["elapsed_ns"] <= 0):
             raise ValueError(f"duplicate or invalid {width}-bit result for {key}")
@@ -65,8 +65,9 @@ def verified(binary, digest, path, width):
     manifest = json.loads((path / "manifest.json").read_text())
     config = manifest["config"]
     expected = width if WRITERS.intersection(config["backends"]) else None
-    if (manifest["schema_version"] != 7 or config.pop("version_bits") != width
+    if (manifest["schema_version"] != 8 or config.pop("version_bits") != width
             or config.pop("writer_id_bits") != expected or not manifest["build"]["version64"]
+            or not manifest["build"]["version32"]
             or manifest["build"]["binary_sha256"] != digest):
         raise ValueError(f"wrong executable or width in {path}")
     with (path / "runs.jsonl").open() as rows:

@@ -6,7 +6,7 @@ fn job(workload: Workload) -> Job {
     let cpu = (0..CpuSet::MAX_CPU).find(|&n| set.is_set(n)).unwrap();
     Job {
         backend: "global-try".into(),
-        bits: 32,
+        bits: 64,
         store: "segmented".into(),
         workload,
         mode: if cfg!(feature = "diagnostic") {
@@ -21,6 +21,36 @@ fn job(workload: Workload) -> Job {
         sync: "handoff".into(),
         control: None,
     }
+}
+
+#[test]
+fn version_width_selects_the_measured_backend() -> Result<()> {
+    for backend in ["tl2-bounded", "norec-bounded"] {
+        let mut j = job(Workload::ReplacePair);
+        j.backend = backend.into();
+        let diagnostic = if cfg!(feature = "diagnostic") {
+            "-diagnostic"
+        } else {
+            ""
+        };
+        let wide = record_replay(&j)?;
+        assert_eq!(
+            wide["extra"]["backend_id"],
+            format!("{backend}-64{diagnostic}")
+        );
+        j.bits = 32;
+        if cfg!(feature = "version32") {
+            let narrow = record_replay(&j)?;
+            assert_eq!(
+                narrow["extra"]["backend_id"],
+                format!("{backend}{diagnostic}")
+            );
+            assert_eq!(narrow["input_hash"], wide["input_hash"]);
+        } else {
+            assert!(record_replay(&j).is_err());
+        }
+    }
+    Ok(())
 }
 
 #[test]

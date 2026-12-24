@@ -95,7 +95,7 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
 [版枯渇と ID 枯渇への対応](docs/rebase.md)と[両幅の検証結果](bench/exhaustion/README.md)を参照してください。
 
 [SS-STM](crates/stm-backends/README.md#固定長の-ss-stm) はセルごとに版を持ちます。
-既定は32ビットで、長時間の集中更新には `SsStmWide` を選べます。
+既定の `SsStm` では、各セルの版付きロックが64ビットです。
 [要求委譲](crates/stm-delegation/README.md)を有効にすると、
 競合した要求の残りの試行を同じストアの別ワーカーに委譲できます。
 [非同期の要求委譲](docs/async_delegation.md)では、Tokio のタスクから
@@ -104,10 +104,17 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
 
 ## 検査と計測
 
-版管理語は既定で32ビットです。64ビット atomic 対応環境では、方式の feature と
-`effect-stm/version64` を有効にすると、`Tl2` と `Tl2Wide` のようにストアごとに
-[版幅を選べます](docs/version_width.md)。区画版に対応する方式では区画版でも選べます。
-両幅とも共有値は32ビット、順序は `SeqCst` です。
+ライブラリと[基準測定](bench/README.md#版幅の選択)は64ビットの版管理語を使います。
+共有値は両幅とも1セル32ビット、メモリ順序は `SeqCst` です。
+
+| `effect-stm` の依存設定 | SS-STM の型 |
+|---|---|
+| 既定 | `SsStm`（64ビット） |
+| `features = ["version32"]` | `SsStm` と `SsStm32` |
+| `default-features = false, features = ["ss-stm", "version32"]` | `SsStm32` のみ |
+
+従来の32ビット型を使い続ける場合は `version32` を有効にし、型名に `32` を付けてください。
+従来の `SsStmWide` は `SsStm` の別名です。[版幅の選択と移行手順](docs/version_width.md)、
 [管理領域の決め方](crates/stm-host/README.md#区画の配置と管理領域の決め方)、
 [型付きリストの例と履歴の再生](crates/stm-conformance/README.md#区画をまたぐ型付きリスト)、
 [方式別のメモリ費用](crates/stm-host/README.md#型付きリストのメモリ費用)、

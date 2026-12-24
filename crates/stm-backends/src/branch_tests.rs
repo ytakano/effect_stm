@@ -163,63 +163,27 @@ fn nested_branches_retain_observations_and_reuse_capacity() {
     check::<crate::model::Global<Trace>>();
 
     macro_rules! versioned {
-        ($feature:literal, $base:ident, $diagnostic:ident, $wide:ident, $wide_diagnostic:ident) => {
-            #[cfg(feature = $feature)]
+        ($feature:literal, $base:ident, $diagnostic:ident) => {
+            #[cfg(all(feature = $feature, feature = "version32"))]
+            {
+                check::<crate::v32::$base>();
+                check::<crate::v32::$diagnostic>();
+                #[cfg(feature = "test-hooks")]
+                check::<crate::v32::model::$base<Trace>>();
+            }
+            #[cfg(all(feature = $feature, any(feature = "version64", not(feature = "version32"))))]
             {
                 check::<crate::$base>();
                 check::<crate::$diagnostic>();
                 #[cfg(feature = "test-hooks")]
                 check::<crate::model::$base<Trace>>();
-                #[cfg(feature = "version64")]
-                {
-                    check::<crate::$wide>();
-                    check::<crate::$wide_diagnostic>();
-                    #[cfg(feature = "test-hooks")]
-                    check::<crate::model::$wide<Trace>>();
-                }
             }
         };
     }
-    versioned!(
-        "tl2-bounded",
-        Tl2,
-        Tl2WithCounters,
-        Tl2Wide,
-        Tl2WideWithCounters
-    );
-    versioned!(
-        "norec-bounded",
-        Norec,
-        NorecWithCounters,
-        NorecWide,
-        NorecWideWithCounters
-    );
-    versioned!(
-        "dctl-bounded",
-        Dctl,
-        DctlWithCounters,
-        DctlWide,
-        DctlWideWithCounters
-    );
-    versioned!(
-        "dcotl-bounded",
-        Dcotl,
-        DcotlWithCounters,
-        DcotlWide,
-        DcotlWideWithCounters
-    );
-    versioned!(
-        "2plsf-bounded",
-        TwoPlsf,
-        TwoPlsfWithCounters,
-        TwoPlsfWide,
-        TwoPlsfWideWithCounters
-    );
-    versioned!(
-        "multiverse-bounded",
-        Multiverse,
-        MultiverseWithCounters,
-        MultiverseWide,
-        MultiverseWideWithCounters
-    );
+    versioned!("tl2-bounded", Tl2, Tl2WithCounters);
+    versioned!("norec-bounded", Norec, NorecWithCounters);
+    versioned!("dctl-bounded", Dctl, DctlWithCounters);
+    versioned!("dcotl-bounded", Dcotl, DcotlWithCounters);
+    versioned!("2plsf-bounded", TwoPlsf, TwoPlsfWithCounters);
+    versioned!("multiverse-bounded", Multiverse, MultiverseWithCounters);
 }

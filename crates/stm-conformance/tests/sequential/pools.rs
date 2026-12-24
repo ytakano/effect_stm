@@ -106,10 +106,10 @@ fn c09_one_node_reuse_and_rollback() {
     one::<GlobalLock>();
     one::<Tl2>();
     one::<Norec>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        one::<stm_backends::Tl2Wide>();
-        one::<stm_backends::NorecWide>();
+        one::<stm_backends::v32::Tl2>();
+        one::<stm_backends::v32::Norec>();
     }
 }
 
@@ -118,10 +118,10 @@ fn c09_four_node_free_order_and_generations() {
     four::<GlobalLock>();
     four::<Tl2>();
     four::<Norec>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        four::<stm_backends::Tl2Wide>();
-        four::<stm_backends::NorecWide>();
+        four::<stm_backends::v32::Tl2>();
+        four::<stm_backends::v32::Norec>();
     }
 }
 
@@ -205,10 +205,10 @@ fn c09_layout_with_both_links_and_sibling_regions() {
     mixed::<GlobalLock>();
     mixed::<Tl2>();
     mixed::<Norec>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        mixed::<stm_backends::Tl2Wide>();
-        mixed::<stm_backends::NorecWide>();
+        mixed::<stm_backends::v32::Tl2>();
+        mixed::<stm_backends::v32::Norec>();
     }
 }
 

@@ -60,7 +60,7 @@ fn condition(
         seed,
         backend: backend.into(),
         policies: POLICIES,
-        writer_id_bits: crate::writer::bits(backend, 32),
+        writer_id_bits: crate::writer::bits(backend, 64),
     };
 
     Ok((group, policy, inputs))

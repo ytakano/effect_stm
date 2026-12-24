@@ -18,8 +18,8 @@ def build(arch, width):
     target = f"{arch}-unknown-none"
     dest = ROOT / "target" / "or-else" / str(width)
     features = ["stm/macros", "stm-backends/all-backends"]
-    if width == 64:
-        features.append("stm-backends/version64")
+    if width == 32:
+        features.append("stm-backends/version32")
     flags = (
         "--manifest-path", ROOT / "Cargo.toml", "--locked", "--target", target,
         "-pstm", "-pstm-backends", "--no-default-features", "--features", ",".join(features),
@@ -45,7 +45,7 @@ def build(arch, width):
 def measure(arch, address, width, mode, out):
     elf = out / f"{mode}.elf"
     lib = elf.with_suffix(".a")
-    flags = ("--cfg", "wide") if width == 64 else ()
+    flags = ("--cfg", "version32") if width == 32 else ()
     run(
         "rustc", "+stable", "--edition=2024", "--target", f"{arch}-unknown-none",
         "--crate-type=staticlib", "--crate-name=or_else_probe", "-Cpanic=abort", "-O",

@@ -401,74 +401,78 @@ fn replay_global() {
     replay::<Global<Recorder>>();
 }
 
+#[cfg(feature = "version32")]
 #[test]
 fn exhaustive_ss_stm() {
-    exhaustive::<stm_backends::model::SsStm<Recorder>>();
+    exhaustive::<stm_backends::v32::model::SsStm<Recorder>>();
 }
 
+#[cfg(feature = "version32")]
 #[test]
 #[ignore = "manual replay of one line from target/stm-opacity/ss-stm.txt"]
 fn replay_ss_stm() {
-    replay::<stm_backends::model::SsStm<Recorder>>();
+    replay::<stm_backends::v32::model::SsStm<Recorder>>();
 }
 
+#[cfg(feature = "version32")]
 #[test]
 fn exhaustive_ss_stm_base() {
-    exhaustive::<stm_backends::model::SsStmBase<Recorder>>();
+    exhaustive::<stm_backends::v32::model::SsStmBase<Recorder>>();
 }
 
+#[cfg(feature = "version32")]
 #[test]
 #[ignore = "manual replay of one line from target/stm-opacity/ss-stm-base.txt"]
 fn replay_ss_stm_base() {
-    replay::<stm_backends::model::SsStmBase<Recorder>>();
+    replay::<stm_backends::v32::model::SsStmBase<Recorder>>();
 }
 
-#[cfg(feature = "version64")]
 #[test]
 fn exhaustive_wide_ss_stm() {
     exhaustive::<stm_backends::model::SsStmWide<Recorder>>();
 }
 
-#[cfg(feature = "version64")]
 #[test]
 #[ignore = "manual replay of one line from target/stm-opacity/ss-stm-64.txt"]
 fn replay_wide_ss_stm() {
     replay::<stm_backends::model::SsStmWide<Recorder>>();
 }
 
-#[cfg(feature = "version64")]
 #[test]
 fn exhaustive_wide_ss_stm_base() {
     exhaustive::<stm_backends::model::SsStmBaseWide<Recorder>>();
 }
 
-#[cfg(feature = "version64")]
 #[test]
 #[ignore = "manual replay of one line from target/stm-opacity/ss-stm-base-64.txt"]
 fn replay_wide_ss_stm_base() {
     replay::<stm_backends::model::SsStmBaseWide<Recorder>>();
 }
 
+#[cfg(feature = "version32")]
 #[test]
 fn exhaustive_tl2() {
-    exhaustive::<ModelTl2<Recorder>>();
+    exhaustive::<stm_backends::v32::model::Tl2<Recorder>>();
 }
 
+#[cfg(feature = "version32")]
 #[test]
 #[ignore = "manual replay of one line from target/stm-opacity/tl2-bounded.txt"]
 fn replay_tl2() {
-    replay::<ModelTl2<Recorder>>();
+    replay::<stm_backends::v32::model::Tl2<Recorder>>();
 }
 
+#[cfg(feature = "version32")]
 #[test]
 fn exhaustive_norec() {
-    exhaustive::<ModelNorec<Recorder>>();
+    exhaustive::<stm_backends::v32::model::Norec<Recorder>>();
 }
 
+#[cfg(feature = "version32")]
 #[test]
 #[ignore = "manual replay of one line from target/stm-opacity/norec-bounded.txt"]
 fn replay_norec() {
-    replay::<ModelNorec<Recorder>>();
+    replay::<stm_backends::v32::model::Norec<Recorder>>();
 }
 
 // Establish the initial owner and version using real, sequential requests.
@@ -534,16 +538,18 @@ impl Scenario<2> for Deferred {
     }
 }
 
+#[cfg(feature = "version32")]
 #[test]
 fn exhaustive_dctl() {
-    exhaust::<ModelDctl<Recorder>, _>("", CASES);
-    exhaust::<ModelDctl<Recorder>, _>("deferred-", DEFERRED);
+    exhaust::<stm_backends::v32::model::Dctl<Recorder>, _>("", CASES);
+    exhaust::<stm_backends::v32::model::Dctl<Recorder>, _>("deferred-", DEFERRED);
 }
 
+#[cfg(feature = "version32")]
 #[test]
 #[ignore = "manual replay of one line from target/stm-opacity/{,deferred-}dctl-bounded.txt"]
 fn replay_dctl() {
-    replay::<ModelDctl<Recorder>>();
+    replay::<stm_backends::v32::model::Dctl<Recorder>>();
 }
 
 // Worker 0 reads its own earlier version. A blind overwrite by worker 1
@@ -554,17 +560,19 @@ const OVERWRITES: &[Deferred] = &[Deferred {
     tick: false,
 }];
 
+#[cfg(feature = "version32")]
 #[test]
 fn exhaustive_dcotl() {
-    exhaust::<ModelDcotl<Recorder>, _>("", CASES);
-    exhaust::<ModelDcotl<Recorder>, _>("deferred-", DEFERRED);
-    exhaust::<ModelDcotl<Recorder>, _>("overwrite-", OVERWRITES);
+    exhaust::<stm_backends::v32::model::Dcotl<Recorder>, _>("", CASES);
+    exhaust::<stm_backends::v32::model::Dcotl<Recorder>, _>("deferred-", DEFERRED);
+    exhaust::<stm_backends::v32::model::Dcotl<Recorder>, _>("overwrite-", OVERWRITES);
 }
 
+#[cfg(feature = "version32")]
 #[test]
 #[ignore = "manual replay of one line from target/stm-opacity/{,deferred-,overwrite-}dcotl-bounded.txt"]
 fn replay_dcotl() {
-    replay::<ModelDcotl<Recorder>>();
+    replay::<stm_backends::v32::model::Dcotl<Recorder>>();
 }
 
 const LOCKS: &[Case] = &[
@@ -573,16 +581,18 @@ const LOCKS: &[Case] = &[
     Case("upgrade-priority", [0, 0], [RepeatInc, Inc]),
 ];
 
+#[cfg(feature = "version32")]
 #[test]
 fn exhaustive_2plsf() {
-    exhaust::<ModelTwoPlsf<Recorder>, _>("", CASES);
-    exhaust::<ModelTwoPlsf<Recorder>, _>("locks-", LOCKS);
+    exhaust::<stm_backends::v32::model::TwoPlsf<Recorder>, _>("", CASES);
+    exhaust::<stm_backends::v32::model::TwoPlsf<Recorder>, _>("locks-", LOCKS);
 }
 
+#[cfg(feature = "version32")]
 #[test]
 #[ignore = "manual replay of one line from target/stm-opacity/{,locks-}2plsf-bounded.txt"]
 fn replay_2plsf() {
-    replay::<ModelTwoPlsf<Recorder>>();
+    replay::<stm_backends::v32::model::TwoPlsf<Recorder>>();
 }
 
 // Worker zero has just encountered a busy sequence. Its next operation
@@ -624,59 +634,54 @@ impl Scenario<2> for Versioned {
     }
 }
 
+#[cfg(feature = "version32")]
 #[test]
 fn exhaustive_multiverse() {
-    exhaust::<ModelMultiverse<Recorder>, _>("", CASES);
-    exhaust::<ModelMultiverse<Recorder>, _>("versioned-", VERSIONED);
+    exhaust::<stm_backends::v32::model::Multiverse<Recorder>, _>("", CASES);
+    exhaust::<stm_backends::v32::model::Multiverse<Recorder>, _>("versioned-", VERSIONED);
 }
 
+#[cfg(feature = "version32")]
 #[test]
 #[ignore = "manual replay of one line from target/stm-opacity/{,versioned-}multiverse-bounded.txt"]
 fn replay_multiverse() {
-    replay::<ModelMultiverse<Recorder>>();
+    replay::<stm_backends::v32::model::Multiverse<Recorder>>();
 }
 
-#[cfg(feature = "version64")]
 #[test]
 fn exhaustive_wide_tl2() {
     exhaustive::<stm_backends::model::Tl2Wide<Recorder>>();
 }
 
-#[cfg(feature = "version64")]
 #[test]
 #[ignore = "manual replay of one line from target/stm-opacity/tl2-bounded-64.txt"]
 fn replay_wide_tl2() {
     replay::<stm_backends::model::Tl2Wide<Recorder>>();
 }
 
-#[cfg(feature = "version64")]
 #[test]
 fn exhaustive_wide_norec() {
     exhaustive::<stm_backends::model::NorecWide<Recorder>>();
 }
 
-#[cfg(feature = "version64")]
 #[test]
 #[ignore = "manual replay of one line from target/stm-opacity/norec-bounded-64.txt"]
 fn replay_wide_norec() {
     replay::<stm_backends::model::NorecWide<Recorder>>();
 }
 
-#[cfg(feature = "version64")]
 #[test]
 fn exhaustive_wide_dctl() {
     exhaust::<stm_backends::model::DctlWide<Recorder>, _>("", CASES);
     exhaust::<stm_backends::model::DctlWide<Recorder>, _>("deferred-", DEFERRED);
 }
 
-#[cfg(feature = "version64")]
 #[test]
 #[ignore = "manual replay of STM_REPLAY from target/stm-opacity"]
 fn replay_wide_dctl() {
     replay::<stm_backends::model::DctlWide<Recorder>>();
 }
 
-#[cfg(feature = "version64")]
 #[test]
 fn exhaustive_wide_dcotl() {
     exhaust::<stm_backends::model::DcotlWide<Recorder>, _>("", CASES);
@@ -684,42 +689,36 @@ fn exhaustive_wide_dcotl() {
     exhaust::<stm_backends::model::DcotlWide<Recorder>, _>("overwrite-", OVERWRITES);
 }
 
-#[cfg(feature = "version64")]
 #[test]
 #[ignore = "manual replay of STM_REPLAY from target/stm-opacity"]
 fn replay_wide_dcotl() {
     replay::<stm_backends::model::DcotlWide<Recorder>>();
 }
 
-#[cfg(feature = "version64")]
 #[test]
 fn exhaustive_wide_2plsf() {
     exhaust::<stm_backends::model::TwoPlsfWide<Recorder>, _>("", CASES);
     exhaust::<stm_backends::model::TwoPlsfWide<Recorder>, _>("locks-", LOCKS);
 }
 
-#[cfg(feature = "version64")]
 #[test]
 #[ignore = "manual replay of STM_REPLAY from target/stm-opacity"]
 fn replay_wide_2plsf() {
     replay::<stm_backends::model::TwoPlsfWide<Recorder>>();
 }
 
-#[cfg(feature = "version64")]
 #[test]
 fn exhaustive_wide_multiverse() {
     exhaust::<stm_backends::model::MultiverseWide<Recorder>, _>("", CASES);
     exhaust::<stm_backends::model::MultiverseWide<Recorder>, _>("versioned-", VERSIONED);
 }
 
-#[cfg(feature = "version64")]
 #[test]
 #[ignore = "manual replay of STM_REPLAY from target/stm-opacity"]
 fn replay_wide_multiverse() {
     replay::<stm_backends::model::MultiverseWide<Recorder>>();
 }
 
-#[cfg(feature = "version64")]
 #[test]
 fn wide_equal_low_halves_preserve_every_prefix() {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};

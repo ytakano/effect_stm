@@ -17,7 +17,7 @@ ID 64 の固定長・区画版は再検証まで WM3 の対象から外す。
 [atomic.rs](../crates/stm-backends/src/atomic.rs) と
 [32 ビットの version](../crates/stm-backends/src/lib.rs#L27)、
 [64 ビットの version](../crates/stm-backends/src/wide.rs#L83) を次のように展開する。
-`U` は AtomicU32、`V` は既定で AtomicU32、`version64` の Wide 型で AtomicU64。
+`U` は AtomicU32、`V` は現行の既定で AtomicU64、`version32` の32ビット型で AtomicU32。
 同じストアで V の幅を混ぜない。値は両幅とも U。SC は SeqCst を表す。
 
 | モデルのイベント | 共有アクセスと順序 |

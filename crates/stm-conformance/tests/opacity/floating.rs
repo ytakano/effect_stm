@@ -106,11 +106,8 @@ impl Schedule {
                     // Require two initially free cells. Priority and clock
                     // advances during conflict handling do not count.
                     for _ in 0..2 {
-                        self.until(1, |e| match e {
-                            Event::Atomic(Step::Cas(Ok(0))) => true,
-                            #[cfg(feature = "version64")]
-                            Event::Atomic(Step::Cas64(Ok(0))) => true,
-                            _ => false,
+                        self.until(1, |e| {
+                            matches!(e, Event::Atomic(Step::Cas(Ok(0)) | Step::Cas64(Ok(0))))
                         });
                     }
                 }
@@ -365,13 +362,13 @@ fn every_f64_observation_including_aborted_attempts_is_coherent() {
     schedules::<TwoPlsf<Recorder>>(LockedReads);
     schedules::<Norec<Recorder>>(Sequence);
     schedules::<Multiverse<Recorder>>(Snapshots);
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        schedules::<Tl2Wide<Recorder>>(VersionLocks);
-        schedules::<DctlWide<Recorder>>(VersionLocks);
-        schedules::<DcotlWide<Recorder>>(VersionLocks);
-        schedules::<TwoPlsfWide<Recorder>>(LockedReads);
-        schedules::<NorecWide<Recorder>>(Sequence);
-        schedules::<MultiverseWide<Recorder>>(Snapshots);
+        schedules::<stm_backends::v32::model::Tl2<Recorder>>(VersionLocks);
+        schedules::<stm_backends::v32::model::Dctl<Recorder>>(VersionLocks);
+        schedules::<stm_backends::v32::model::Dcotl<Recorder>>(VersionLocks);
+        schedules::<stm_backends::v32::model::TwoPlsf<Recorder>>(LockedReads);
+        schedules::<stm_backends::v32::model::Norec<Recorder>>(Sequence);
+        schedules::<stm_backends::v32::model::Multiverse<Recorder>>(Snapshots);
     }
 }

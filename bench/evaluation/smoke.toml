@@ -4,4 +4,5 @@ experiment = "controlled"
 smoke = true
 requests_per_worker = 16
 seed = 101
-writer_id_bits = 32
+version_bits = 64
+writer_id_bits = 64

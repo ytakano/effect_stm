@@ -23,12 +23,18 @@ pub enum Step {
     #[cfg(feature = "2plsf-bounded")]
     FetchAnd(u32),
     Store(u32),
+    #[cfg(any(
+        feature = "test-hooks",
+        feature = "version32",
+        feature = "global-try",
+        feature = "2plsf-bounded"
+    ))]
     Cas(Result<u32, u32>),
-    #[cfg(feature = "version64")]
+    #[cfg(any(feature = "version64", not(feature = "version32")))]
     Load64(u64),
-    #[cfg(feature = "version64")]
+    #[cfg(any(feature = "version64", not(feature = "version32")))]
     Store64(u64),
-    #[cfg(feature = "version64")]
+    #[cfg(any(feature = "version64", not(feature = "version32")))]
     Cas64(Result<u64, u64>),
 }
 
@@ -86,7 +92,7 @@ pub trait Observer: Send + Sync + 'static {
     /// As for `writer_ids_32`, for a separate group of wide fixtures.
     #[cfg(all(
         feature = "test-hooks",
-        feature = "version64",
+        any(feature = "version64", not(feature = "version32")),
         target_has_atomic = "64",
         any(feature = "dctl-bounded", feature = "dcotl-bounded")
     ))]
@@ -144,19 +150,31 @@ pub fn store<H: Observer>(word: &AtomicU32, value: u32) {
 /// Exclusive maintenance runs outside observed attempts. Do not call
 /// instrumentation once the first metadata word has changed.
 #[cfg(any(
-    feature = "ss-stm",
-    feature = "tl2-bounded",
-    feature = "norec-bounded",
+    all(
+        feature = "version32",
+        any(
+            feature = "ss-stm",
+            feature = "tl2-bounded",
+            feature = "norec-bounded",
+            feature = "dctl-bounded",
+            feature = "dcotl-bounded",
+            feature = "2plsf-bounded",
+            feature = "multiverse-bounded"
+        )
+    ),
     feature = "multiverse-bounded",
-    feature = "2plsf-bounded",
-    feature = "dctl-bounded",
-    feature = "dcotl-bounded"
+    all(feature = "2plsf-bounded", feature = "test-hooks")
 ))]
 #[inline]
 pub fn reset(word: &AtomicU32, value: u32) {
     word.store(value, SeqCst);
 }
 
+#[cfg(any(
+    feature = "version32",
+    feature = "global-try",
+    feature = "2plsf-bounded"
+))]
 #[inline]
 pub fn cas<H: Observer>(word: &AtomicU32, old: u32, new: u32) -> Result<u32, u32> {
     let result = word.compare_exchange(old, new, SeqCst, SeqCst);

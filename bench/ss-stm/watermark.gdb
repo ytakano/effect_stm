@@ -13,9 +13,9 @@ with open("layout.csv") as layout:
     expected = layout.read()
     layout.seek(0)
     probes = [(r["backend"], r["module"]) for r in csv.DictReader(layout)]
-backends = ["ss-stm", "ss-stm-base"]
+backends = ["ss-stm-64", "ss-stm-base-64"]
 if len(probes) == 8:
-    backends += ["ss-stm-64", "ss-stm-base-64"]
+    backends += ["ss-stm", "ss-stm-base"]
 if probes != [(b, m) for b in backends for m in ("small", "mixed")]:
     raise RuntimeError("unexpected SS-STM layout rows")
 

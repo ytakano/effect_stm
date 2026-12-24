@@ -15,6 +15,7 @@ const MAIN: &str = include_str!("../../../../bench/evaluation/main.toml");
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Smoke {
+    version_bits: u32,
     writer_id_bits: u32,
     design_version: u32,
     experiment: String,
@@ -89,7 +90,7 @@ pub(super) fn check_q(c: Condition, q: usize) -> Result<()> {
         "batch sum may overflow"
     );
     for id in BACKENDS {
-        check_counter_bound(id, 32, requests, attempts)?;
+        check_counter_bound(id, 64, requests, attempts)?;
     }
     Ok(())
 }
@@ -254,14 +255,14 @@ fn jobs(seed: u64) -> Vec<Job> {
     let stm = BACKENDS.into_iter().flat_map(|backend| {
         [1, 8].map(|a| Job {
             backend: backend.into(),
-            writer_id_bits: crate::writer::bits(backend, 32),
+            writer_id_bits: crate::writer::bits(backend, 64),
             attempts: Some(a),
         })
     });
     let all = stm
         .chain(MUTEXES.map(|backend| Job {
             backend: backend.into(),
-            writer_id_bits: crate::writer::bits(backend, 32),
+            writer_id_bits: crate::writer::bits(backend, 64),
             attempts: None,
         }))
         .collect::<Vec<_>>();
@@ -353,7 +354,8 @@ fn settings(source: &str, stage: Stage) -> Result<(usize, Vec<u64>)> {
         let s: Smoke = toml::from_str(source)?;
         ensure!(
             s.design_version == 1
-                && s.writer_id_bits == 32
+                && s.version_bits == 64
+                && s.writer_id_bits == 64
                 && s.experiment == "controlled"
                 && s.smoke
                 && s.seed > 0
@@ -371,7 +373,7 @@ fn settings(source: &str, stage: Stage) -> Result<(usize, Vec<u64>)> {
         "backends":BACKENDS,"mutex":MUTEXES,"workers":[1,2,4,7],
         "modes":["throughput","latency","diagnostic"],"diagnostic_workers":[1,7],
         "requests_per_worker":100000,"pilot_seeds":pilot,"seeds":main,"order":"williams-16",
-        "stm":{"max_attempts":[1,8],"version_bits":32,"writer_id_bits":32,"ordering":"seq_cst","backoff":"none",
+        "stm":{"max_attempts":[1,8],"version_bits":64,"writer_id_bits":64,"ordering":"seq_cst","backoff":"none",
             "cells":N,"read_cap":16,"write_cap":16,"budget_mode":"static","instruction_budget":BUDGET},
         "base":{"unique_cells":16,"iterations":0,"writes":[0,1,16],"overlap":"disjoint"},
         "overlap":{"workers":[2,4,7],"shared_request_percent":[50,100],"rw_writes":[1],"ww_writes":[1,16]},
@@ -462,8 +464,9 @@ fn matrix(
     let anchor = calibration.and_then(|a| a.anchor);
     let cases = conditions(stage, mode, anchor)?;
     if let Some(cal) = calibration {
+        ensure!(cal.version_bits == 64, "wrong calibration version width");
         ensure!(
-            cal.writer_id_bits == 32,
+            cal.writer_id_bits == 64,
             "wrong calibration writer ID width"
         );
         let allowed = conditions(Stage::Main, Mode::Throughput, anchor)?;
@@ -585,12 +588,13 @@ pub(super) fn estimate(
         });
         let q = settings(source, stage)?.0;
         Some(Calibration {
+            version_bits: 64,
             counts: conditions(Stage::Main, Mode::Throughput, anchor)?
                 .into_iter()
                 .map(|c| (c, q))
                 .collect(),
             anchor,
-            writer_id_bits: 32,
+            writer_id_bits: 64,
         })
     } else {
         calibration
@@ -785,6 +789,38 @@ mod tests {
     }
 
     #[test]
+    fn calibration_binds_both_widths() -> Result<()> {
+        let calibration = Calibration {
+            version_bits: 64,
+            writer_id_bits: 64,
+            counts: conditions(Stage::Main, Mode::Throughput, None)?
+                .into_iter()
+                .map(|c| (c, 2))
+                .collect(),
+            anchor: None,
+        };
+        let plan = |cal: &Calibration| {
+            matrix(
+                MAIN,
+                Stage::Main,
+                Mode::Throughput,
+                Some(cal),
+                DEFAULT_LATENCY_BYTES,
+            )
+        };
+        plan(&calibration)?;
+        for key in ["version_bits", "writer_id_bits"] {
+            let mut changed = serde_json::to_value(&calibration)?;
+            changed[key] = serde_json::json!(32);
+            let wrong: Calibration = serde_json::from_value(changed.clone())?;
+            assert!(plan(&wrong).is_err());
+            changed.as_object_mut().unwrap().remove(key);
+            assert!(serde_json::from_value::<Calibration>(changed).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn protocol_and_stream_replay() -> Result<()> {
         assert_eq!(
             settings(MAIN, Stage::Pilot)?,
@@ -801,14 +837,11 @@ mod tests {
             ),
         ] {
             settings(cfg, stage)?;
-            assert!(settings(&cfg.replace("writer_id_bits = 32", ""), stage).is_err());
-            assert!(
-                settings(
-                    &cfg.replace("writer_id_bits = 32", "writer_id_bits = 64"),
-                    stage
-                )
-                .is_err()
-            );
+            for key in ["version_bits", "writer_id_bits"] {
+                let field = format!("{key} = 64");
+                assert!(settings(&cfg.replace(&field, ""), stage).is_err());
+                assert!(settings(&cfg.replace(&field, &format!("{key} = 32")), stage).is_err());
+            }
         }
         let extra = Condition {
             workers: 7,

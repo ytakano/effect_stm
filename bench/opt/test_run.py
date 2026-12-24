@@ -15,7 +15,7 @@ else:
 def sample(commits=90, elapsed=100, p99="100", **changes):
     row = dict.fromkeys(run.SAME, 1)
     row.update(run_id="r", status="ok", elapsed_ns=elapsed, commits=commits, requests=100,
-               mode="throughput", version_bits=32, backend_version_bits=32, writer_id_bits=None, schema_version=7,
+               mode="throughput", version_bits=32, backend_version_bits=32, writer_id_bits=None, schema_version=8,
                backend="tl2-bounded", measured_id="tl2-bounded", workload="read8",
                input_hash="input", generator_id="old")
     row.update(changes)

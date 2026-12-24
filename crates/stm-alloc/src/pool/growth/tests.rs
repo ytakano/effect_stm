@@ -4,8 +4,6 @@ use GrowthError::*;
 use std::{sync::mpsc, time::Duration};
 const LIMIT: Duration = Duration::from_secs(5);
 use stm_backends::{Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf};
-#[cfg(feature = "version64")]
-use stm_backends::{NorecWide, Tl2Wide};
 use stm_spi::{Attempt, ConflictReason};
 
 // Use record-shaped payloads to exercise offsets beyond a single word.
@@ -357,11 +355,11 @@ fn failures_at_every_management_boundary() {
     exercise::<stm_backends::SsStm>();
     exercise::<Tl2>();
     exercise::<Norec>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        exercise::<stm_backends::SsStmWide>();
-        exercise::<Tl2Wide>();
-        exercise::<NorecWide>();
+        exercise::<stm_backends::v32::SsStm>();
+        exercise::<stm_backends::v32::Tl2>();
+        exercise::<stm_backends::v32::Norec>();
     }
     exercise::<Dctl>();
     exercise::<Dcotl>();
@@ -577,11 +575,11 @@ fn cancellation_preserves_cause_and_rejects_stale_rights() {
         recovery::<stm_backends::SsStm>(deny_history);
         recovery::<Tl2>(deny_history);
         recovery::<Norec>(deny_history);
-        #[cfg(feature = "version64")]
+        #[cfg(feature = "version32")]
         {
-            recovery::<stm_backends::SsStmWide>(deny_history);
-            recovery::<Tl2Wide>(deny_history);
-            recovery::<NorecWide>(deny_history);
+            recovery::<stm_backends::v32::SsStm>(deny_history);
+            recovery::<stm_backends::v32::Tl2>(deny_history);
+            recovery::<stm_backends::v32::Norec>(deny_history);
         }
         recovery::<Dctl>(deny_history);
         recovery::<Dcotl>(deny_history);
@@ -596,11 +594,11 @@ fn byte_and_epoch_limits_and_owner_binding() {
     limits::<stm_backends::SsStm>();
     limits::<Tl2>();
     limits::<Norec>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        limits::<stm_backends::SsStmWide>();
-        limits::<Tl2Wide>();
-        limits::<NorecWide>();
+        limits::<stm_backends::v32::SsStm>();
+        limits::<stm_backends::v32::Tl2>();
+        limits::<stm_backends::v32::Norec>();
     }
     limits::<Dctl>();
     limits::<Dcotl>();
@@ -614,11 +612,11 @@ fn private_program_bounds_are_tight() {
     instructions::<stm_backends::SsStm>();
     instructions::<Tl2>();
     instructions::<Norec>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        instructions::<stm_backends::SsStmWide>();
-        instructions::<Tl2Wide>();
-        instructions::<NorecWide>();
+        instructions::<stm_backends::v32::SsStm>();
+        instructions::<stm_backends::v32::Tl2>();
+        instructions::<stm_backends::v32::Norec>();
     }
     instructions::<Dctl>();
     instructions::<Dcotl>();
@@ -727,11 +725,11 @@ fn stopped_owner_recovers_only_the_published_prefix_after_abandoned_publication(
     stopped::<stm_backends::SsStm>();
     stopped::<Tl2>();
     stopped::<Norec>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        stopped::<stm_backends::SsStmWide>();
-        stopped::<Tl2Wide>();
-        stopped::<NorecWide>();
+        stopped::<stm_backends::v32::SsStm>();
+        stopped::<stm_backends::v32::Tl2>();
+        stopped::<stm_backends::v32::Norec>();
     }
 }
 

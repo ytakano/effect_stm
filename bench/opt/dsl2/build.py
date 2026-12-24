@@ -11,6 +11,9 @@ def build(workspace, source, probe):
     manifest = tomllib.loads((workspace / "crates/stm-workloads/Cargo.toml").read_text())
     explicit = "explicit-layout" in manifest.get("features", {})
     features = ["stm-backends/all-backends", "stm-backends/version64"]
+    dual = "version32" in tomllib.loads((workspace / "crates/stm-backends/Cargo.toml").read_text())["features"]
+    if dual:
+        features.append("stm-backends/version32")
     if explicit:
         features.append("stm-workloads/explicit-layout")
     artifacts = subprocess.check_output([
@@ -21,6 +24,8 @@ def build(workspace, source, probe):
     ], cwd=workspace, text=True)
     cmd = ["rustc", "+stable", "--edition=2024", "-O", "-Dwarnings",
            "-Crelocation-model=static", source, "-o", probe]
+    if dual:
+        cmd.extend(["--cfg", "version32"])
     if explicit:
         cmd.extend(["--cfg", "explicit_layout"])
     # The original OPT8 trees predate I27's typed fixed regions.

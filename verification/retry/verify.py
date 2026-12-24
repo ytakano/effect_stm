@@ -21,16 +21,21 @@ def build(root, arch, width):
     target = f"{arch}-unknown-none"
     dest = DEST / ("work" if root == ROOT else BASE) / str(width)
     features = ["stm/macros", "stm-backends/all-backends"]
-    if width == 64:
+    packages = ["-pstm", "-pstm-backends"]
+    runtime = {"stm", "stm-backends", "stm-spi"}
+    if root == ROOT:
+        packages.append("-peffect-stm")
+        runtime.add("effect-stm")
+        features.extend(["effect-stm/global", f"effect-stm/version{width}"])
+    elif width == 64:
         features.append("stm-backends/version64")
     flags = (
         "--manifest-path", root / "Cargo.toml", "--locked", "--target", target,
-        "-pstm", "-pstm-backends", "--features", ",".join(features),
+        *packages, "--no-default-features", "--features", ",".join(features),
     )
     tree = run("cargo", "+stable", "tree", *flags, "--edges", "normal,no-proc-macro",
                "--prefix", "none")
-    require({line.split()[0] for line in tree.splitlines() if line}
-            == {"stm", "stm-backends", "stm-spi"}, tree)
+    require({line.split()[0] for line in tree.splitlines() if line} == runtime, tree)
     run("cargo", "+stable", "build", *flags, "--release", "--target-dir", dest)
     out = dest / target / "release"
     run("clang", f"--target={target}", "-c", f"{arch}.S", "-o", out / "boot.o")
@@ -80,10 +85,13 @@ def inspect(out, rustc, dynamic=False):
 def replay(arch, address, width, toolchain, mode):
     out, rustc = toolchain
     flags = ["--cfg", "wide"] if width == 64 else []
+    if mode != "base" and width == 32:
+        flags.extend(["--cfg", "version32"])
     if mode == "waiting":
         # Use the port source against precisely these all-backend rlibs.
         port = out / "libstm_baremetal.rlib"
         run(*rustc, "--crate-name=stm_baremetal", "--crate-type=rlib",
+            "--extern", f"effect_stm={out / 'libeffect_stm.rlib'}",
             "--cfg", 'feature="global-try"', ROOT / "ports/baremetal/src/lib.rs", "-o", port)
         flags.extend(["--cfg", "waiting", "--extern", f"stm_baremetal={port}"])
     elf = out / f"{mode}.elf"

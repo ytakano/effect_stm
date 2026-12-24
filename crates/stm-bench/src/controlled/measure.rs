@@ -1,6 +1,7 @@
 //! One independent warmup and one measurement. Only the control signals
 //! and the engine itself communicate between workers in the timed interval.
 use super::{BUDGET, Condition, Group, Job, Mode, N, Request, Row, STRIDE, Worker};
+use crate::input::backend;
 use crate::{
     measure::Clock,
     placement::{self, Environment},
@@ -520,14 +521,14 @@ fn run_with(
     }
     match job.backend.as_str() {
         GlobalLock::ID => stm!(GlobalLock, GlobalLock),
-        Tl2::ID => stm!(Tl2, Tl2WithCounters),
-        Norec::ID => stm!(Norec, NorecWithCounters),
-        Dctl::ID => stm!(Dctl, DctlWithCounters),
-        Dcotl::ID => stm!(Dcotl, DcotlWithCounters),
-        TwoPlsf::ID => stm!(TwoPlsf, TwoPlsfWithCounters),
-        Multiverse::ID => stm!(Multiverse, MultiverseWithCounters),
+        backend::TL2 => stm!(Tl2, Tl2WithCounters),
+        backend::NOREC => stm!(Norec, NorecWithCounters),
+        backend::DCTL => stm!(Dctl, DctlWithCounters),
+        backend::DCOTL => stm!(Dcotl, DcotlWithCounters),
+        backend::TWO_PLSF => stm!(TwoPlsf, TwoPlsfWithCounters),
+        backend::MULTIVERSE => stm!(Multiverse, MultiverseWithCounters),
         #[cfg(not(feature = "diagnostic"))]
-        SsStm::ID if trial.timing.is_some() => stm!(SsStm, SsStm),
+        backend::SS_STM if trial.timing.is_some() => stm!(SsStm, SsStm),
         "mutex-single" => trial.dispatch::<Single>(),
         "mutex-sharded" => trial.dispatch::<Sharded>(),
         _ => bail!("unsupported controlled engine"),

@@ -517,15 +517,15 @@ macro_rules! matrix {
             with_maintenance!(Dcotl);
             with_maintenance!(TwoPlsf);
             with_maintenance!(Multiverse);
-            #[cfg(feature = "version64")]
+            #[cfg(feature = "version32")]
             {
-                with_maintenance!(stm_backends::SsStmWide);
-                with_maintenance!(stm_backends::Tl2Wide);
-                with_maintenance!(stm_backends::NorecWide);
-                with_maintenance!(stm_backends::DctlWide);
-                with_maintenance!(stm_backends::DcotlWide);
-                with_maintenance!(stm_backends::MultiverseWide);
-                with_maintenance!(stm_backends::TwoPlsfWide);
+                with_maintenance!(stm_backends::v32::SsStm);
+                with_maintenance!(stm_backends::v32::Tl2);
+                with_maintenance!(stm_backends::v32::Norec);
+                with_maintenance!(stm_backends::v32::Dctl);
+                with_maintenance!(stm_backends::v32::Dcotl);
+                with_maintenance!(stm_backends::v32::Multiverse);
+                with_maintenance!(stm_backends::v32::TwoPlsf);
             }
         }
     };

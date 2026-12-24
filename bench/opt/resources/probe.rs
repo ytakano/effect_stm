@@ -3,7 +3,11 @@
 
 use std::hint::black_box;
 use stm::{Backend, Policy};
-use stm_backends::*;
+#[cfg(version32)]
+use stm_backends::v32::{Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf};
+#[cfg(not(version32))]
+use stm_backends::{Dcotl, Dctl, GlobalLock, Multiverse, Norec, Tl2, TwoPlsf};
+use stm_backends::{DcotlWide, DctlWide, MultiverseWide, NorecWide, Tl2Wide, TwoPlsfWide};
 use stm_spi::SegmentedBackend;
 #[cfg(not(explicit_layout))]
 use stm_workloads::bank;

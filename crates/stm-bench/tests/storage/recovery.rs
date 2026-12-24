@@ -89,7 +89,7 @@ mod release {
                 .lines()
                 .find(|s| s.starts_with("backends = "))
                 .unwrap();
-            config = config.replace(old, &format!("backends = {list}]\nwriter_id_bits = 32"));
+            config = config.replace(old, &format!("backends = {list}]\nwriter_id_bits = 64"));
         }
         fs::write(path, config).unwrap();
         f.plan("store/a");
@@ -209,17 +209,17 @@ mod release {
         let log = root.join("runs.jsonl");
         let mut rows = lines(&log);
         let mut row: Value = serde_json::from_str(&rows[3]).unwrap();
-        assert_eq!(row["writer_id_bits"], 32);
+        assert_eq!(row["writer_id_bits"], 64);
         let save = |lines: &mut Vec<String>, row: &Value| {
             lines[3] = format!("{row}\n");
             fs::write(&log, lines.concat()).unwrap();
             refused(&f, "store/out", "incompatible");
         };
-        row["writer_id_bits"] = json!(64);
+        row["writer_id_bits"] = json!(32);
         save(&mut rows, &row);
         row.as_object_mut().unwrap().remove("writer_id_bits");
         save(&mut rows, &row);
-        row["writer_id_bits"] = json!(32);
+        row["writer_id_bits"] = json!(64);
         let file = root.join(format!(
             "workers/{}.json.zst",
             row["run_id"].as_str().unwrap()
@@ -337,17 +337,20 @@ mod release {
         }
     }
 
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     #[test]
     fn a_wide_resume_rejects_a_narrow_row_and_narrow_details() {
         let f = Fixture::new("mixed-width");
         synthetic_approval(&f, cfg!(feature = "diagnostic"));
+        let input = f.0.join("input");
+        let config = fs::read_to_string(&input).unwrap();
+        fs::write(
+            &input,
+            config.replace("version_bits = 64", "version_bits = 32"),
+        )
+        .unwrap();
         f.plan("store/a");
         f.invoke(STRICT_RUN, true);
-        let input = f.0.join("input");
-        let config = fs::read_to_string(&input)
-            .unwrap()
-            .replace("version_bits = 32", "version_bits = 64");
         fs::write(&input, config).unwrap();
         f.plan("store/wide");
         f.invoke(
@@ -429,7 +432,7 @@ mod release {
             let mut row: Value = serde_json::from_str(&rows[0]).unwrap();
             row[field] = match field {
                 "run_order" => json!(1),
-                "version_bits" | "backend_version_bits" | "writer_id_bits" => json!(64),
+                "version_bits" | "backend_version_bits" | "writer_id_bits" => json!(32),
                 _ => json!("other"),
             };
             fs::write(&log, format!("{row}\n{}", rows[1..].concat())).unwrap();

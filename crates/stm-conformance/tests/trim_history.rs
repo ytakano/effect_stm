@@ -159,6 +159,10 @@ trait Driver: SegmentedPolicy + Sized + Send + Sync + 'static {
     ) -> SegmentedReport<u32>;
 }
 
+fn deferred_clock<B: SegmentedBackend>() -> bool {
+    B::ID.starts_with("dctl-") || B::ID.starts_with("dcotl-")
+}
+
 fn policy() -> Policy {
     Policy::max_attempts(1)
         .unwrap()
@@ -248,4 +252,14 @@ fn trim_and_publication_on_every_layout() {
     matrix::<Dcotl<Recorder>>();
     matrix::<TwoPlsf<Recorder>>();
     matrix::<Multiverse<Recorder>>();
+    #[cfg(feature = "version32")]
+    {
+        use stm_backends::v32::model;
+        matrix::<model::Tl2<Recorder>>();
+        matrix::<model::Norec<Recorder>>();
+        matrix::<model::Dctl<Recorder>>();
+        matrix::<model::Dcotl<Recorder>>();
+        matrix::<model::TwoPlsf<Recorder>>();
+        matrix::<model::Multiverse<Recorder>>();
+    }
 }

@@ -76,11 +76,7 @@ fn snapshot<B: SegmentedBackend, M: Driver>(db: &Db<B, M>) -> Image {
         }
     };
     let k = match read() {
-        Err(Fault::Conflict(ConflictReason::Read))
-            if matches!(B::ID, "dctl-bounded" | "dcotl-bounded") =>
-        {
-            read().unwrap()
-        }
+        Err(Fault::Conflict(ConflictReason::Read)) if deferred_clock::<B>() => read().unwrap(),
         result => result.unwrap(),
     };
     let mut tx = db.begin(&mut scratch).unwrap();

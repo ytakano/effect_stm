@@ -19,7 +19,7 @@ stm.workspace = true
 [dev-dependencies]
 stm-alloc.workspace = true
 stm = { workspace = true, features = ["macros", "explicit-layout"] }
-stm-backends = { workspace = true, features = ["all-backends"] }
+stm-backends = { workspace = true, features = ["all-backends", "version64"] }
 
 [lints]
 workspace = true

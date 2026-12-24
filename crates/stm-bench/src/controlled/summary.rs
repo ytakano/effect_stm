@@ -664,9 +664,10 @@ pub(super) fn write(out: &Path, groups: &[Entry], class: &str) -> Result<()> {
         serde_json::to_writer_pretty(
             &mut file,
             &Calibration {
+                version_bits: 64,
                 counts,
                 anchor,
-                writer_id_bits: 32,
+                writer_id_bits: 64,
             },
         )?;
         file.flush()?;
@@ -789,13 +790,13 @@ mod tests {
             .flat_map(|backend| {
                 [1, 8].map(|n| Job {
                     backend: backend.into(),
-                    writer_id_bits: crate::writer::bits(backend, 32),
+                    writer_id_bits: crate::writer::bits(backend, 64),
                     attempts: Some(n),
                 })
             })
             .chain(MUTEXES.map(|backend| Job {
                 backend: backend.into(),
-                writer_id_bits: crate::writer::bits(backend, 32),
+                writer_id_bits: crate::writer::bits(backend, 64),
                 attempts: None,
             }))
             .collect();
@@ -860,6 +861,10 @@ mod tests {
         let pairs = text("paired.csv");
         let calibration: Calibration = serde_json::from_str(&text("calibration.json")).unwrap();
         fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            (calibration.version_bits, calibration.writer_id_bits),
+            (64, 64)
+        );
         assert_eq!(calibration.anchor, Some(SHARED));
         assert_eq!(pairs.lines().count(), 1 + groups.len() * 16);
         assert!(csv.contains("mutex-single_throughput_ratio,2,2,1,2,0,1.5,1.5,1.5,0"));

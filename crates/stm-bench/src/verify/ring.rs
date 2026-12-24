@@ -1,11 +1,10 @@
 //! Sequential FIFO replay and order-independent checks for concurrent runs.
+use crate::input::backend;
 use crate::{
     input::{HEAD, Input, N, Operation, RING_INITIAL, RING_LEN, TAIL},
     measure::{Measurement, Reason, Worker},
 };
 use anyhow::{Context, Result, ensure};
-use stm::Backend;
-use stm_backends::Norec;
 
 pub(super) fn check(input: &Input, data: &Measurement, mut cells: Vec<u32>) -> Result<()> {
     ensure!(data.final_cells.len() == N, "ring store length");
@@ -210,7 +209,7 @@ fn concurrent(input: &Input, data: &Measurement) -> Result<()> {
                 _ => (),
             }
         }
-        if data.backend == Norec::ID {
+        if data.backend == backend::NOREC {
             check_norec(worker, tail - RING_INITIAL - enqueues, head - dequeues)?;
         }
     }
@@ -298,7 +297,7 @@ mod tests {
             mode: Mode::Throughput,
             backend: "global-try".into(),
             measured_id: String::new(),
-            version_bits: 32,
+            version_bits: 64,
             backend_version_bits: None,
             writer_id_bits: None,
             run_id: String::new(),
@@ -306,7 +305,7 @@ mod tests {
             build_id: String::new(),
             environment_id: String::new(),
             elapsed_ns: 1,
-            layout: lookup("global-try", 32)
+            layout: lookup("global-try", 64)
                 .unwrap()
                 .layout(group, 4, 64)
                 .unwrap(),
@@ -368,7 +367,7 @@ mod tests {
 
     #[test]
     fn ring_norec_write_lock_requires_a_peer_update_after_both_cursors_wrap() {
-        let backend = lookup(Norec::ID, 32).unwrap();
+        let backend = lookup(backend::NOREC, 64).unwrap();
         for (workers, count, possible) in [
             (2, 100, false),
             (2, 512, false),
@@ -384,7 +383,7 @@ mod tests {
         }
         for count in [100, 512, 514, 1000] {
             let (input, mut data) = serialized(count);
-            data.backend = Norec::ID.into();
+            data.backend = backend::NOREC.into();
             let worker = &mut data.workers[0];
             worker.last_conflicts.insert(Reason::WriteLock, 1);
             #[cfg(feature = "diagnostic")]
@@ -421,7 +420,7 @@ mod tests {
     #[cfg(feature = "diagnostic")]
     #[test]
     fn ring_norec_successful_second_cas_needs_a_full_turn_of_peer_commits() {
-        use stm::Attempt;
+        use stm::{Attempt, Backend};
         use stm_backends::NorecWithCounters as B;
 
         // Keep an enqueue open while the peer advances both cursors

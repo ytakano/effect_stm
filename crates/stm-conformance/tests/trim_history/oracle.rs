@@ -76,7 +76,7 @@ impl State {
             saved: 0,
             budget: fixed as u64 + 3 * (bytes + 4),
             bytes,
-            deferred: matches!(B::ID, "dctl-bounded" | "dcotl-bounded"),
+            deferred: deferred_clock::<B>(),
             epoch: 0,
             table_generation: 0,
             issued: 0,

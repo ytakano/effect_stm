@@ -16,8 +16,8 @@ order = "williams-16"
 
 [stm]
 max_attempts = [1, 8]
-version_bits = 32
-writer_id_bits = 32
+version_bits = 64
+writer_id_bits = 64
 ordering = "seq_cst"
 backoff = "none"
 cells = 1024

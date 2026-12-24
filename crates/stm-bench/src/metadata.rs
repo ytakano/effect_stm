@@ -22,6 +22,7 @@ use audit::{Audit, file_sha256};
 pub struct Build {
     pub binary_sha256: String,
     diagnostic: bool,
+    version32: bool,
     version64: bool,
     conditions: String,
     pub generator_id: String,
@@ -72,7 +73,8 @@ impl Build {
         Ok(Self {
             binary_sha256,
             diagnostic: cfg!(feature = "diagnostic"),
-            version64: cfg!(feature = "version64"),
+            version32: cfg!(feature = "version32"),
+            version64: true,
             conditions,
             generator_id,
             generator_revision,
@@ -123,7 +125,7 @@ fn generator_revision_includes_nested_pool_codegen() {
     assert_eq!(env!("GENERATOR_REVISION"), digest(sources));
 }
 
-const SCHEMA_VERSION: u32 = 7;
+const SCHEMA_VERSION: u32 = 8;
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]

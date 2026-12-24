@@ -2,6 +2,7 @@
 //! Each pair of markers brackets a call on this thread. The caller's frame,
 //! the backing store and the other workers' stacks are outside the probe.
 use super::*;
+use crate::input::backend;
 use crate::pool::{POLICIES, schedule::BACKENDS};
 use std::hint::black_box;
 
@@ -87,7 +88,7 @@ pub(in crate::pool) fn run() -> Result<()> {
                     mode: Mode::Latency,
                     seed: 101,
                     backend: backend.into(),
-                    writer_id_bits: crate::writer::bits(backend, 32),
+                    writer_id_bits: crate::writer::bits(backend, 64),
                     policies: POLICIES,
                     input_hash: String::new(),
                 };
@@ -102,14 +103,14 @@ pub(in crate::pool) fn run() -> Result<()> {
                     }};
                 }
                 match backend {
-                    SsStm::ID => call!(SsStm),
+                    backend::SS_STM => call!(SsStm),
                     GlobalLock::ID => call!(GlobalLock),
-                    Tl2::ID => call!(Tl2),
-                    Norec::ID => call!(Norec),
-                    Dctl::ID => call!(Dctl),
-                    Dcotl::ID => call!(Dcotl),
-                    TwoPlsf::ID => call!(TwoPlsf),
-                    Multiverse::ID => call!(Multiverse),
+                    backend::TL2 => call!(Tl2),
+                    backend::NOREC => call!(Norec),
+                    backend::DCTL => call!(Dctl),
+                    backend::DCOTL => call!(Dcotl),
+                    backend::TWO_PLSF => call!(TwoPlsf),
+                    backend::MULTIVERSE => call!(Multiverse),
                     _ => bail!("unknown backend"),
                 }?;
             }

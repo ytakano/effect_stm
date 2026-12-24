@@ -44,7 +44,7 @@ Cargo を起動せずに両状態を照合する。記録の欠落や不一致�
 | `2plsf-segmented` | publish_segmented の成功時の writer |
 | `multiverse` | publish の最終 seq |
 
-`version64` を有効にして32・64ビット版を同じバイナリで検査する。
+`version32` を有効にして32・64ビット版を同じバイナリで検査する。
 Global に版幅はなく、2PLSF の writer は両幅とも32ビット。
 DCTL・DCOTL の [writer](../../../crates/stm-backends/src/dctl/writer.rs) は現在、版と同幅である。
 以下の旧 WM2 の結果は両幅とも ID 32 のもの。ID 64 は再検証まで WM3 から除外する。
@@ -81,14 +81,14 @@ CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=4 python3 -B verification/weak-memory/varia
 
 [extra.py](extra.py) は同じ生成器を使い、8候補を一つずつ独立に検査する。
 各プロファイルの一時コピー内で Cargo の増分ビルドを再利用する。
-どちらも `version64` を有効にし、`differential` は debug と release、
+どちらも `version32` を有効にし、`differential` は debug と release、
 `pool_matrix`・`segmented_matrix`・`trim_history`・`seglist` は release で全テストを実行する。
 候補によるテスト名の絞り込みは行わない。個別の試験が呼び出す実装には次の制限がある。
 
 - `pool_matrix` は固定長 Global・TL2・NOrec のみ。`segmented_matrix` と `seglist` は
   全方式と両幅を含む。Global は版幅と保守操作を持たない。
-- `trim_history` の通常試験は全方式の32ビット版と Global を使う。
-  `model` を必要とする全列探索と64ビット版の回収履歴はここでは検査しない。
+- `trim_history` の通常試験は両幅と Global を使う。
+  `model` を必要とする全列探索はここでは検査しない。
 - `differential` は固定長の通常要求と物理区画の seglist で全方式を呼ぶ。
   模擬バックエンドへの競合注入や Global だけの試験は他の方式に対する証拠に含めない。
 

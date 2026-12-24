@@ -9,7 +9,19 @@ use stm_workloads::{
     measured::{nodes, ring},
 };
 
-const BASELINE: [&str; 3] = ["global-try", "tl2-bounded", "norec-bounded"];
+// These names identify algorithms in configurations and comparison groups.
+// Backend::ID identifies the concrete width and instrumentation in a run.
+pub(crate) mod backend {
+    pub const TL2: &str = "tl2-bounded";
+    pub const NOREC: &str = "norec-bounded";
+    pub const DCTL: &str = "dctl-bounded";
+    pub const DCOTL: &str = "dcotl-bounded";
+    pub const TWO_PLSF: &str = "2plsf-bounded";
+    pub const MULTIVERSE: &str = "multiverse-bounded";
+    pub const SS_STM: &str = "ss-stm";
+}
+
+const BASELINE: [&str; 3] = ["global-try", backend::TL2, backend::NOREC];
 pub const N: usize = 1024;
 pub const R: usize = 16;
 pub const EXTENDED_R: usize = 17;
@@ -200,12 +212,12 @@ pub(crate) fn check_counter_bound(id: &str, bits: u32, requests: u64, attempts: 
     };
     let valid = match id {
         "global-try" => true,
-        "tl2-bounded" => attempts <= max >> 1,
-        "norec-bounded" | "ss-stm" => requests <= (max - 1) / 2,
-        "multiverse-bounded" => requests <= (max - 3) / 2,
-        "2plsf-bounded" => attempts < max,
+        backend::TL2 => attempts <= max >> 1,
+        backend::NOREC | backend::SS_STM => requests <= (max - 1) / 2,
+        backend::MULTIVERSE => requests <= (max - 3) / 2,
+        backend::TWO_PLSF => attempts < max,
         // The initial clock is 1, and MAX is reserved for readers.
-        "dctl-bounded" | "dcotl-bounded" => attempts <= max - 2,
+        backend::DCTL | backend::DCOTL => attempts <= max - 2,
         _ => anyhow::bail!("unregistered backend"),
     };
     ensure!(valid, "{id} exceeds {bits}-bit counter bound");
@@ -268,7 +280,7 @@ impl Config {
             );
             self.workers = mode.workers(available)?;
             ensure!(
-                self.version_bits == 32
+                self.version_bits == 64
                     && self.modes == [Mode::Throughput, Mode::Latency, Mode::Diagnostic]
                     && self.backends == BASELINE
                     && (self.workloads
@@ -661,6 +673,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn comparison_suites_change_only_the_word_widths() -> Result<()> {
+        for (source, comparison) in [
+            (
+                include_str!("../../../bench/smoke.toml"),
+                include_str!("../../../bench/smoke-32.toml"),
+            ),
+            (
+                include_str!("../../../bench/smoke-seven.toml"),
+                include_str!("../../../bench/smoke-seven-32.toml"),
+            ),
+            (
+                include_str!("../../../bench/smoke-extended.toml"),
+                include_str!("../../../bench/smoke-extended-32.toml"),
+            ),
+        ] {
+            let wide: Config = toml::from_str(source)?;
+            let mut narrow: Config = toml::from_str(comparison)?;
+            assert_eq!((wide.version_bits, narrow.version_bits), (64, 32));
+            wide.validate()?;
+            assert_eq!(narrow.validate().is_ok(), cfg!(feature = "version32"));
+            narrow.version_bits = 64;
+            if wide.backends.iter().any(|id| id == backend::DCTL) {
+                assert_eq!(
+                    (wide.writer_id_bits, narrow.writer_id_bits),
+                    (Some(64), Some(32))
+                );
+                narrow.writer_id_bits = Some(64);
+            }
+            assert_eq!(serde_json::to_value(narrow)?, serde_json::to_value(wide)?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn smoke_suites_change_only_the_backend_axis_and_replay_identical_inputs() {
         let base = include_str!("../../../bench/smoke.toml");
         let seven = include_str!("../../../bench/smoke-seven.toml");
@@ -673,12 +719,12 @@ mod tests {
         assert_eq!(shared(base), shared(seven));
         let backends = [
             "global-try",
-            "tl2-bounded",
-            "norec-bounded",
-            "dctl-bounded",
-            "dcotl-bounded",
-            "2plsf-bounded",
-            "multiverse-bounded",
+            backend::TL2,
+            backend::NOREC,
+            backend::DCTL,
+            backend::DCOTL,
+            backend::TWO_PLSF,
+            backend::MULTIVERSE,
         ];
         let mut inputs = std::collections::BTreeMap::new();
         for (source, count, planned) in [(base, 3, 120), (seven, 7, 280)] {
@@ -715,7 +761,7 @@ mod tests {
                     let shift = usize::from(group.seed == 29);
                     for (order, id) in group.order(&cfg) {
                         assert_eq!(id, backends[(shift + order) % count]);
-                        assert_eq!(lookup(id, 32).unwrap().id, id);
+                        assert_eq!(lookup(id, cfg.version_bits).unwrap().id, id);
                         assert!(rows.insert((
                             group.workload,
                             group.workers,
@@ -794,18 +840,18 @@ mod tests {
 fn counter_limits_include_aborts_and_initial_stamps() {
     for (bits, max) in [(32, u64::from(u32::MAX)), (64, u64::MAX)] {
         for (id, bound) in [
-            ("tl2-bounded", max >> 1),
-            ("2plsf-bounded", max - 1),
-            ("dctl-bounded", max - 2),
-            ("dcotl-bounded", max - 2),
+            (backend::TL2, max >> 1),
+            (backend::TWO_PLSF, max - 1),
+            (backend::DCTL, max - 2),
+            (backend::DCOTL, max - 2),
         ] {
             assert!(check_counter_bound(id, bits, 1, bound).is_ok());
             assert!(check_counter_bound(id, bits, 1, bound + 1).is_err());
         }
         for (id, bound) in [
-            ("norec-bounded", (max - 1) / 2),
-            ("ss-stm", (max - 1) / 2),
-            ("multiverse-bounded", (max - 3) / 2),
+            (backend::NOREC, (max - 1) / 2),
+            (backend::SS_STM, (max - 1) / 2),
+            (backend::MULTIVERSE, (max - 3) / 2),
         ] {
             assert!(check_counter_bound(id, bits, bound, max).is_ok());
             assert!(check_counter_bound(id, bits, bound + 1, max).is_err());
@@ -824,32 +870,29 @@ fn version_selection_preserves_the_attempt_limit_and_shared_id_budget() {
         cfg.max_attempts = vec![i32::MAX as u32];
         assert_eq!(
             cfg.validate().is_ok(),
-            bits == 32 || cfg!(feature = "version64")
+            bits == 64 || cfg!(feature = "version32")
         );
         cfg.max_attempts[0] += 1;
         assert!(cfg.validate().is_err());
     }
     // Isolate ID accounting from parser limits with synthetic worker counts.
-    cfg.version_bits = 32;
-    cfg.writer_id_bits = Some(32);
-    cfg.backends = vec!["dctl-bounded".into(), "dcotl-bounded".into()];
+    cfg.backends = vec![backend::DCTL.into(), backend::DCOTL.into()];
     cfg.seeds = vec![1];
-    cfg.workers = vec![1, (u32::MAX as usize / 4) - 1];
-    assert!(check_writer_ids(&cfg).is_ok());
-    cfg.workers[1] += 1;
-    assert!(check_writer_ids(&cfg).is_err());
-    cfg.backends.pop();
-    assert!(check_writer_ids(&cfg).is_ok());
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        cfg.version_bits = 64;
-        cfg.writer_id_bits = Some(stm_backends::DctlWide::WRITER_ID_BITS);
-        cfg.workers = vec![1 << 31];
-        assert_eq!(
-            check_writer_ids(&cfg).is_ok(),
-            cfg.writer_id_bits == Some(64)
-        );
+        cfg.version_bits = 32;
+        cfg.writer_id_bits = Some(32);
+        cfg.workers = vec![1, (u32::MAX as usize / 4) - 1];
+        assert!(check_writer_ids(&cfg).is_ok());
+        cfg.workers[1] += 1;
+        assert!(check_writer_ids(&cfg).is_err());
+        cfg.backends.pop();
+        assert!(check_writer_ids(&cfg).is_ok());
     }
+    cfg.version_bits = 64;
+    cfg.writer_id_bits = Some(64);
+    cfg.workers = vec![1 << 31];
+    assert!(check_writer_ids(&cfg).is_ok());
     cfg.workers = vec![1, usize::MAX];
     assert!(check_writer_ids(&cfg).is_err());
 }

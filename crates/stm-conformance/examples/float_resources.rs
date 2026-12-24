@@ -31,13 +31,13 @@ impl<const STORES: usize, const READ_LOCKS: bool> Observer for Probe<STORES, REA
     fn step(step: Step) {
         let mut w = WINDOW.get();
         match step {
-            Step::Cas(Ok(_)) => {
+            Step::Cas(Ok(_)) | Step::Cas64(Ok(_)) => {
                 w.cas += 1;
                 if !READ_LOCKS && w.cas == 1 {
                     w.first = Some(Instant::now());
                 }
             }
-            Step::Store(_) => {
+            Step::Store(_) | Step::Store64(_) => {
                 w.stores += 1;
                 if !READ_LOCKS && w.stores == STORES {
                     w.last = Some(Instant::now());

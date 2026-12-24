@@ -9,7 +9,7 @@ from statistics import mean, median
 
 WORKERS, COUNT, LIMIT = 8, 20_000, 16
 REPEATS = range(3)
-BACKENDS = ("ss-stm-base", "ss-stm", "norec-bounded")
+BACKENDS = ("ss-stm-base-64", "ss-stm-64", "norec-bounded-64")
 UPDATES = {"Hot": COUNT, "Transfer": COUNT, "Mixed": COUNT // 4,
            "Switch": COUNT - (2 * COUNT // 3 - COUNT // 3), "Multi": COUNT}
 SIZES = "store_bytes context_bytes runtime_bytes worker_bytes initial_heap_bytes registered_heap_bytes".split()

@@ -18,6 +18,11 @@
 
 リポジトリのルートで実行します。ホスト試験と、各ターゲット用のライブラリ生成を分けています。
 
+既定の `version64` および版幅指定のない構成では、Global Lock を除く各方式で
+64ビット atomic が必要です。共有値は32ビットのままです。
+32ビット版だけを選ぶには、例えば `--no-default-features --features ss-stm,version32` を指定します。
+上表の関数は両幅を有効にした場合に64ビット版を使います。
+
 ```sh
 set -eu
 manifest=ports/baremetal/Cargo.toml

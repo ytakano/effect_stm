@@ -28,7 +28,10 @@ mod two_plsf;
 #[path = "version_tests.rs"]
 mod version_tests;
 
-pub mod exports {
+#[path = "exports.rs"]
+pub mod exports;
+
+pub mod aliases {
     #[cfg(feature = "dcotl-bounded")]
     pub use super::dctl::{Dcotl as DcotlWide, DcotlWithCounters as DcotlWideWithCounters};
     #[cfg(feature = "dctl-bounded")]
@@ -181,6 +184,7 @@ fn norec_value(cell: &NorecCell) -> &core::sync::atomic::AtomicU32 {
 
 #[cfg(all(
     test,
+    feature = "version32",
     feature = "test-hooks",
     any(feature = "dctl-bounded", feature = "dcotl-bounded")
 ))]
@@ -201,13 +205,13 @@ fn writer_ids_increase_within_each_width_across_backends_and_diagnostics() {
     // Other tests may also acquire IDs between these allocations.
     let narrow = [
         #[cfg(feature = "dctl-bounded")]
-        writer::<crate::Dctl>(),
+        writer::<crate::v32::Dctl>(),
         #[cfg(feature = "dcotl-bounded")]
-        writer::<crate::Dcotl>(),
+        writer::<crate::v32::Dcotl>(),
         #[cfg(feature = "dctl-bounded")]
-        writer::<crate::DctlWithCounters>(),
+        writer::<crate::v32::DctlWithCounters>(),
         #[cfg(feature = "dcotl-bounded")]
-        writer::<crate::DcotlWithCounters>(),
+        writer::<crate::v32::DcotlWithCounters>(),
     ];
     let wide = [
         #[cfg(feature = "dctl-bounded")]
@@ -228,6 +232,7 @@ fn writer_ids_increase_within_each_width_across_backends_and_diagnostics() {
 
 #[cfg(all(
     test,
+    feature = "version32",
     feature = "test-hooks",
     any(feature = "dctl-bounded", feature = "dcotl-bounded")
 ))]
@@ -259,9 +264,9 @@ fn exhausting_one_width_never_borrows_from_the_other() {
     }
 
     #[cfg(not(feature = "dctl-bounded"))]
-    use crate::model::{Dcotl as Narrow, DcotlWide as Wide};
+    use crate::{model::DcotlWide as Wide, v32::model::Dcotl as Narrow};
     #[cfg(feature = "dctl-bounded")]
-    use crate::model::{Dctl as Narrow, DctlWide as Wide};
+    use crate::{model::DctlWide as Wide, v32::model::Dctl as Narrow};
 
     let boundary = u64::from(u32::MAX);
     assert_eq!(update::<Narrow<Private>>(), Ok(boundary - 1));

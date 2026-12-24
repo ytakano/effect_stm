@@ -93,7 +93,7 @@ class Variants(unittest.TestCase):
     def test_wrong_elf_marker_before_running_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            artifact = dict(features=["explicit-layout", "pool-evaluation", "version64"],
+            artifact = dict(features=["explicit-layout", "pool-evaluation", "version32"],
                             profile={"test": False, "opt_level": "3"})
             v.write(out / "artifact.json", artifact)
             (out / "cargo.jsonl").touch()
@@ -107,7 +107,7 @@ class Variants(unittest.TestCase):
             out = Path(tmp)
             for name in v.EVIDENCE:
                 (out / name).touch()
-            artifact = dict(features=["explicit-layout", "pool-evaluation", "version64"],
+            artifact = dict(features=["explicit-layout", "pool-evaluation", "version32"],
                             profile={"test": False, "opt_level": "1"})
             (out / "artifact.json").write_text(json.dumps(artifact))
             marker = v.pool_source({})
@@ -115,7 +115,7 @@ class Variants(unittest.TestCase):
             binary.write_bytes(b"\x7fELF" + marker.encode())
             spec = v.specification("baseline", False)
             conditions = f'revision={spec["revision"]}\nPROFILE="release"\nOPT_LEVEL="1"\n'
-            metadata = dict(conditions=conditions, version64=True, diagnostic=False,
+            metadata = dict(conditions=conditions, version64=True, version32=True, diagnostic=False,
                             binary_sha256=v.g05.sha256(binary))
             info = dict(candidate="baseline", pool_source=marker, build=metadata, build_id="d" * 64)
             record = dict(copied={}, tested={})

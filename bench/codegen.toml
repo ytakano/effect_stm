@@ -1,6 +1,6 @@
 # RQ1. The transfer and smoke stages reduce only the sample size and scope.
 backend = "tl2-bounded"
-version_bits = 32
+version_bits = 64
 ordering = "seq_cst"
 workers = 1
 max_attempts = 1

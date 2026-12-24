@@ -1,42 +1,71 @@
 # 版幅の選択と比較
 
 [バックエンドの型](../crates/stm-backends/README.md#版幅を型で選ぶ)でストアごとに管理語の幅を固定する。
-`version64` は型を追加する feature である。既定の型・共有値は32ビットのまま、順序は両幅とも `SeqCst`。
+既定は64ビット。固定長・区画版とも、共有値は1セル32ビット、メモリ順序は `SeqCst`。
 [保守](rebase.md)でも同じ幅のまま全利用者を停止する。測定中は保守しない。
 
-利用者は `effect-stm` の `features = ["version64"]` で既定方式の `effect_stm::backends::SsStmWide` を利用できる。
-固定長・区画版の [SS-STM](../crates/stm-backends/README.md#固定長の-ss-stm) は `ss-stm` で
-`SsStm` と `SsStmBase` を、`ss-stm,version64` でさらに `SsStmWide` と `SsStmBaseWide` を選べる。
-以下の既存の短縮試験とは別に、[4型の資源計測と比較](../bench/ss-stm/README.md)を行った。
+## 既存コードの移行
+
+- `SsStm`、`Tl2` などの通常名は64ビット。旧 `SsStmWide`、`Tl2Wide` はそれぞれ同じ型の別名である。
+  旧32ビット型のレイアウトや上限が必要なら、`version32` を有効にして
+  `effect_stm::backends::{SsStm32, Tl232}` などを使う。TL2 は別途 `tl2` を選択する。
+- `effect-stm` で32ビット版だけを使う場合は `default-features = false, features = ["ss-stm", "version32"]`。
+  版幅を指定せず方式だけを選ぶ場合は64ビットになる。別の依存が32ビットを要求する構成では、
+  通常名を使う側も `version64` を明示すると両幅が有効になる。型名ごとの幅は変わらない。
+- 64ビット版は64ビット atomic を必要とする。32ビット版の固定容量ストアでは32ビット atomic で動作する。
+  `alloc`、`delegation`、`std` は版幅にかかわらず64ビット atomic を必要とする。
+- 版幅が変わるとストア、作業領域、区画の型やサイズ、`Backend::ID` が変わる。
+  DCTL・DCOTL は書き手 ID も同じ幅。Global Lock に版幅はない。
+  既存の区画や作業領域を異なる幅のストアに流用しない。
+
+## 既定幅の変更によるメモリ使用量
+
+x86_64 Linux、rustc 1.99.1、release ビルドで両幅を実測した。単位はバイト。
+ストアは共有し、作業領域はワーカーごとに確保する。
+
+| 対象 | 32ビット | 64ビット |
+|---|---:|---:|
+| SS-STM と TL2 の各ストア（1,024セル） | 8,196 | 16,392 |
+| SS-STM の `Scratch<16,16>` | 656 | 912 |
+| TL2 の送金用 `Context<16,8>` | 400 | 592 |
+
+[SS-STM の計測例](../bench/ss-stm/README.md)では、`small` のスタック使用量は両幅とも
+直接実行で424バイト、`worker_run` で968バイトだった。これは特定の実行経路の観測値であり、
+大容量のログを初期化する場合も含めた上限は別途確認する。
+[TL2 の型サイズ](../bench/evaluation/resources/README.md)は `layout.csv` で確認できる。
+
+版幅は型で決まり、1試行中のログ走査、再検証、CAS の回数は幅選択によって増えない。
+セル数 N、ログ容量 R・W、ワーカー数 P に対し、固定長ストアは O(N)、作業領域の合計は
+O(P(R+W+1)) のままである。1試行の処理量の上限を T、試行上限を A とすれば、1要求は O(AT) となる。
 
 ## 同じ実行ファイルでの短縮試験
 
 [通常の収集・判定手順](../bench/README.md#証跡の収集と判定)に従い、両ビルドで別々に証跡を確認する。
-`--version64` 付きでは通常版が標準13型と拡張各5型の処理率・遅延の計66経路、
+`--version32` 付きでは通常版が標準13型と拡張各5型の処理率・遅延の計66経路、
 診断版が標準と拡張各5型の計25経路になる。Global Lock は両幅共通である。
 
 ```sh
 set -eu
 root="results/vw-$(date +%Y%m%d-%H%M%S)-$$"
 mkdir -p "$root"
-python3 -B bench/g05.py collect "$root/normal" --version64
-python3 -B bench/g05.py collect "$root/diagnostic" --diagnostic --version64
+python3 -B bench/g05.py collect "$root/normal" --version32
+python3 -B bench/g05.py collect "$root/diagnostic" --diagnostic --version32
 ```
 
 各ディレクトリにレビュー結果と対象 ELF の SHA-256 を記した `review.md` を作り、確認後に実行する。
 
 ```sh
-python3 -B bench/g05.py approve "$root/normal" "$root/normal/review.md" --version64
-python3 -B bench/g05.py approve "$root/diagnostic" "$root/diagnostic/review.md" --diagnostic --version64
+python3 -B bench/g05.py approve "$root/normal" "$root/normal/review.md" --version32
+python3 -B bench/g05.py approve "$root/diagnostic" "$root/diagnostic/review.md" --diagnostic --version32
 for mode in throughput diagnostic
 do
-  bin=target/version64/release/stm-bench
-  if [ "$mode" = diagnostic ]; then bin=target/version64-diagnostic/release/stm-bench; fi
+  bin=target/version32/release/stm-bench
+  if [ "$mode" = diagnostic ]; then bin=target/version32-diagnostic/release/stm-bench; fi
   for suite in smoke smoke-seven smoke-extended
   do
     if [ "$mode" = diagnostic ] && [ "$suite" = smoke-seven ]; then continue; fi
     prefix="$root/$mode-$suite"
-    for suffix in '' -64
+    for suffix in -32 -64
     do
       out="$prefix$suffix"
       sed "s/\"throughput\"/\"$mode\"/" "bench/$suite$suffix.toml" > "$out.toml"
@@ -45,8 +74,8 @@ do
       "$bin" summarize "$out"
       wc -l "$out/runs.jsonl"
     done
-    diff -r "$prefix/inputs" "$prefix-64/inputs"
-    python3 -B bench/version_width.py "$bin" "$prefix" "$prefix-64" > "$prefix.csv"
+    diff -r "$prefix-32/inputs" "$prefix-64/inputs"
+    python3 -B bench/version_width.py "$bin" "$prefix-32" "$prefix-64" > "$prefix.csv"
   done
 done
 ```
@@ -54,7 +83,7 @@ done
 両幅とも通常版が120・280・96行、診断版が120・96行で、全組の検査と集計に成功することを確認する。
 DCTL・DCOTL のある設定では `writer_id_bits` も版幅に合わせる。
 この2方式の比較には版と ID の両方の変更が含まれる。[ID 単独の比較](../bench/exhaustion/README.md)では版幅を64に固定する。
-形式7では両側で各型の実幅を検査し、`version_bits`・`writer_id_bits` 以外の設定、配置（周波数標本を除く）、ビルドと G05 の記録をそろえる。
+形式8では両側で各型の実幅を検査し、`version_bits`・`writer_id_bits` 以外の設定、配置（周波数標本を除く）、ビルドと G05 の記録をそろえる。
 比較スクリプトは両方を再検査し、全予定行が各出力先にそろう場合だけ比較する。親から行を継承した部分再測定は拒否する。
 同じ方式、負荷、モード、ワーカー数、試行上限、seed と実行順で、入力とプログラムを照合する。
 Global Lock を除き順に80・240・64・80・64対となる。CSV の時間比は64ビット側の経過時間を32ビット側で割る。
@@ -69,7 +98,7 @@ x86_64-unknown-linux-gnu、rustc 1.99.1、LLVM 23.1.1、標準 release。各欄�
 次の例は通常型を計測し、CSV に N=64、256、1024 と Scratch の3構成を出力する。
 
 ```sh
-cargo +stable run --locked --release -p stm-conformance --features version64 --example version_cost
+cargo +stable run --locked --release -p stm-conformance --features version32 --example version_cost
 ```
 
 | 方式 | Store<1024> | Store 整列 | 区画内の1セル | セル整列 | Scratch<16,8> | Scratch<17,8> | Tx<1024,16,8> |

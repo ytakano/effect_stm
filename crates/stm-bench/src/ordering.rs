@@ -374,6 +374,19 @@ fn release_probes_require_an_eligible_handoff() {
 }
 
 #[test]
+fn handoff_probes_still_exclude_wide_writer_ids() {
+    for backend in ["dctl-bounded", "dcotl-bounded"] {
+        let job = json!({
+            "backend": backend, "bits": 64, "workload": "transfer",
+            "mode": "throughput", "control": 0, "cpus": [1],
+            "attempts": 1, "requests": 1, "seed": 1, "sync": "handoff"
+        });
+        let error = sample(&job.to_string(), false).unwrap_err();
+        assert_eq!(error.to_string(), "WM2 excludes 64-bit writer IDs");
+    }
+}
+
+#[test]
 fn failed_trial_check_keeps_the_completed_measurement() -> Result<()> {
     let mode = if cfg!(feature = "diagnostic") {
         Mode::Diagnostic
@@ -387,7 +400,7 @@ fn failed_trial_check_keeps_the_completed_measurement() -> Result<()> {
     let manifest = Manifest::new(&source, mode, None)?;
     let group = manifest.config.groups().next().unwrap();
     let input = group.generate(manifest.config.requests_per_worker);
-    let mut backend = lookup("global-try", 32)?;
+    let mut backend = lookup("global-try", 64)?;
     backend.handoff = true;
     let trial = Trial {
         manifest: &manifest,

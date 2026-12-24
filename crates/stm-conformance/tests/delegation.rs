@@ -202,10 +202,10 @@ fn exhaustion_is_terminal_until_exclusive_rebase_and_new_registration() {
     }
     cycle::<model::SsStm<TwoUpdates>>();
     cycle::<model::SsStmBase<TwoUpdates>>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        cycle::<model::SsStmWide<TwoUpdates>>();
-        cycle::<model::SsStmBaseWide<TwoUpdates>>();
+        cycle::<stm_backends::v32::model::SsStm<TwoUpdates>>();
+        cycle::<stm_backends::v32::model::SsStmBase<TwoUpdates>>();
     }
 }
 

@@ -53,10 +53,13 @@ fn main() {
     println!("backend,writer_id_bits,phase,p50_ns,p95_ns");
     measure::<stm_backends::Dctl, Dctl<Deferred>>(stm_backends::Dctl::WRITER_ID_BITS);
     measure::<stm_backends::Dcotl, Dcotl<Deferred>>(stm_backends::Dcotl::WRITER_ID_BITS);
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        use stm_backends::{DcotlWide, DctlWide, model};
-        measure::<DctlWide, model::DctlWide<Deferred>>(DctlWide::WRITER_ID_BITS);
-        measure::<DcotlWide, model::DcotlWide<Deferred>>(DcotlWide::WRITER_ID_BITS);
+        measure::<stm_backends::v32::Dctl, stm_backends::v32::model::Dctl<Deferred>>(
+            stm_backends::v32::Dctl::WRITER_ID_BITS,
+        );
+        measure::<stm_backends::v32::Dcotl, stm_backends::v32::model::Dcotl<Deferred>>(
+            stm_backends::v32::Dcotl::WRITER_ID_BITS,
+        );
     }
 }

@@ -57,7 +57,7 @@ P ワーカーの作業領域は O(P(R+W+1))。区画版では更新時に書戻
 
 - 予防保守では、全ワーカーの要求に管理要求・再投入分も含めて、各要求の最大試行数で
   消費量を見積もる。受付を止めてから完了する試行に必要な余裕も残す。
-  例えば既定の TL2 は版0から最大 2³¹−1 回、Tl2Wide は 2⁶³−1 回予約できる。予約後の中止も含め毎秒100万回なら既定版は約36分で尽きる。
+  例えば TL2 は版0から既定の64ビット型で最大 2⁶³−1 回、32ビット型で 2³¹−1 回予約できる。予約後の中止も含め毎秒100万回なら32ビット版は約36分で尽きる。
   `stm-bench` の測定区間に保守は入れず、上限超過の可能性がある構成を事前に除外する。
 - SS-STM はセルごとに、確定した更新1回につき版を2進める。最も更新が集中するセルで
   毎秒100万回なら32ビットの 2³¹−1 回は約35分47秒、64ビットの 2⁶³−1 回は約29万年に相当する。
@@ -131,13 +131,13 @@ P ワーカーの作業領域は O(P(R+W+1))。区画版では更新時に書戻
 
 ```sh
 cargo +stable run --locked -p stm-conformance --example exhaustion
-cargo +stable test --locked -p stm-conformance --features version64 --example exhaustion --test exhaustion
-cargo +stable test --locked -p stm-alloc --features version64 --lib writer_ids::
+cargo +stable test --locked -p stm-conformance --features version32 --example exhaustion --test exhaustion
+cargo +stable test --locked -p stm-alloc --features version32 --lib writer_ids::
 ```
 
 次は固定長 TL2 の予防保守を1ワーカーで行う例。テスト用に入力と期待値を固定している。
-`stm-backends` の `tl2-bounded` と `version64` を有効にして
-`use stm_backends::Tl2Wide as Tl2;` に差し替えると64ビット型で同じ操作を実行できる。
+`stm-backends` の `tl2-bounded` と `version32` を有効にして
+`use stm_backends::Tl232 as Tl2;` に差し替えると32ビット型で同じ操作を実行できる。
 
 ```rust
 use stm::{Policy, RebaseError};
@@ -201,13 +201,13 @@ cargo +stable test --locked -p stm-conformance --test seglist --test rebase
 ## Linux ホストで費用を分けて測る
 
 [保守の実行例](../crates/stm-conformance/examples/rebase_cost.rs)は通常型、予防保守、保留なしのケースを扱う。
-固定長・区画版の6方式を両幅で実行する。32ビット版だけを測るときは `--features version64` を外す。
+固定長・区画版の6方式を両幅で実行する。64ビット版だけを測るときは `--features version32` を外す。
 両 CSV に `writer_id_bits` を出力する。対象外は空欄。引数は取らない。リポジトリのルートで実行し、出力先を実験ごとに分ける。
 
 ```sh
 set -eu
-cargo +stable test --locked -p stm-conformance --features version64 --example rebase_cost
-cargo +stable build --locked --release -p stm-conformance --features version64 --example rebase_cost
+cargo +stable test --locked -p stm-conformance --features version32 --example rebase_cost
+cargo +stable build --locked --release -p stm-conformance --features version32 --example rebase_cost
 out=$(mktemp -d)
 target/release/examples/rebase_cost >"$out/raw.csv" 2>"$out/summary.csv"
 wc -l "$out/raw.csv" "$out/summary.csv"
@@ -215,7 +215,7 @@ wc -l "$out/raw.csv" "$out/summary.csv"
 
 - 固定長6方式は N=64、4096、R=W=1。区画版6方式は N₀=14、S=64、K=2、64、
   M=16×(1+1)=32（u32、FreeList）、R=W=16。各構成で P=1、2、A=3。各条件で3回予熱した後に31回測る。
-  両幅でヘッダを除く生データ2,976行、集計96行になる。32ビット版だけなら1,488行と48行。各区間の p50・p95 は
+  両幅でヘッダを除く生データ2,976行、集計96行になる。64ビット版だけなら1,488行と48行。各区間の p50・p95 は
   ナノ秒の標本を昇順に並べた16番目・30番目（順位は切り上げ）を使う。
 - 各回、新しいストアで1セルの加算またはノードの挿入をコミットしてから、
   各ワーカーに最後の読取要求を1件ずつ束縛する。固定長はそのセル、区画版はルート経由で値を読む。

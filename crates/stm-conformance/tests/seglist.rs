@@ -153,14 +153,14 @@ fn independent_model() {
     sequential::<Dcotl>(|_| {});
     sequential::<TwoPlsf>(|_| {});
     sequential::<Multiverse>(|_| {});
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        sequential::<stm_backends::Tl2Wide>(|_| {});
-        sequential::<stm_backends::NorecWide>(|_| {});
-        sequential::<stm_backends::DctlWide>(|_| {});
-        sequential::<stm_backends::DcotlWide>(|_| {});
-        sequential::<stm_backends::TwoPlsfWide>(|_| {});
-        sequential::<stm_backends::MultiverseWide>(|_| {});
+        sequential::<stm_backends::v32::Tl2>(|_| {});
+        sequential::<stm_backends::v32::Norec>(|_| {});
+        sequential::<stm_backends::v32::Dctl>(|_| {});
+        sequential::<stm_backends::v32::Dcotl>(|_| {});
+        sequential::<stm_backends::v32::TwoPlsf>(|_| {});
+        sequential::<stm_backends::v32::Multiverse>(|_| {});
     }
 }
 
@@ -202,20 +202,20 @@ fn independent_model_with_repeated_maintenance() {
     maintained::<TwoPlsfWithCounters>(true);
     maintained::<Multiverse>(false);
     maintained::<MultiverseWithCounters>(true);
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        maintained::<stm_backends::Tl2Wide>(false);
-        maintained::<stm_backends::Tl2WideWithCounters>(true);
-        maintained::<stm_backends::NorecWide>(false);
-        maintained::<stm_backends::NorecWideWithCounters>(true);
-        maintained::<stm_backends::DctlWide>(false);
-        maintained::<stm_backends::DctlWideWithCounters>(true);
-        maintained::<stm_backends::DcotlWide>(false);
-        maintained::<stm_backends::DcotlWideWithCounters>(true);
-        maintained::<stm_backends::TwoPlsfWide>(false);
-        maintained::<stm_backends::TwoPlsfWideWithCounters>(true);
-        maintained::<stm_backends::MultiverseWide>(false);
-        maintained::<stm_backends::MultiverseWideWithCounters>(true);
+        maintained::<stm_backends::v32::Tl2>(false);
+        maintained::<stm_backends::v32::Tl2WithCounters>(true);
+        maintained::<stm_backends::v32::Norec>(false);
+        maintained::<stm_backends::v32::NorecWithCounters>(true);
+        maintained::<stm_backends::v32::Dctl>(false);
+        maintained::<stm_backends::v32::DctlWithCounters>(true);
+        maintained::<stm_backends::v32::Dcotl>(false);
+        maintained::<stm_backends::v32::DcotlWithCounters>(true);
+        maintained::<stm_backends::v32::TwoPlsf>(false);
+        maintained::<stm_backends::v32::TwoPlsfWithCounters>(true);
+        maintained::<stm_backends::v32::Multiverse>(false);
+        maintained::<stm_backends::v32::MultiverseWithCounters>(true);
     }
 }
 
@@ -327,14 +327,14 @@ fn native_workers_without_history_logging() {
     native::<Dcotl>();
     native::<TwoPlsf>();
     native::<Multiverse>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        native::<stm_backends::Tl2Wide>();
-        native::<stm_backends::NorecWide>();
-        native::<stm_backends::DctlWide>();
-        native::<stm_backends::DcotlWide>();
-        native::<stm_backends::TwoPlsfWide>();
-        native::<stm_backends::MultiverseWide>();
+        native::<stm_backends::v32::Tl2>();
+        native::<stm_backends::v32::Norec>();
+        native::<stm_backends::v32::Dctl>();
+        native::<stm_backends::v32::Dcotl>();
+        native::<stm_backends::v32::TwoPlsf>();
+        native::<stm_backends::v32::Multiverse>();
     }
 }
 
@@ -396,14 +396,14 @@ fn pair_log_limits_and_reuse() {
     limits::<Dcotl>();
     limits::<TwoPlsf>();
     limits::<Multiverse>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        limits::<stm_backends::Tl2Wide>();
-        limits::<stm_backends::NorecWide>();
-        limits::<stm_backends::DctlWide>();
-        limits::<stm_backends::DcotlWide>();
-        limits::<stm_backends::TwoPlsfWide>();
-        limits::<stm_backends::MultiverseWide>();
+        limits::<stm_backends::v32::Tl2>();
+        limits::<stm_backends::v32::Norec>();
+        limits::<stm_backends::v32::Dctl>();
+        limits::<stm_backends::v32::Dcotl>();
+        limits::<stm_backends::v32::TwoPlsf>();
+        limits::<stm_backends::v32::Multiverse>();
     }
 }
 
@@ -533,19 +533,19 @@ fn parked_publication_and_cross_segment_links_survive_rebase() {
     run::<TwoPlsfWithCounters>();
     run::<Multiverse>();
     run::<MultiverseWithCounters>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        run::<stm_backends::Tl2Wide>();
-        run::<stm_backends::Tl2WideWithCounters>();
-        run::<stm_backends::NorecWide>();
-        run::<stm_backends::NorecWideWithCounters>();
-        run::<stm_backends::DctlWide>();
-        run::<stm_backends::DctlWideWithCounters>();
-        run::<stm_backends::DcotlWide>();
-        run::<stm_backends::DcotlWideWithCounters>();
-        run::<stm_backends::TwoPlsfWide>();
-        run::<stm_backends::TwoPlsfWideWithCounters>();
-        run::<stm_backends::MultiverseWide>();
-        run::<stm_backends::MultiverseWideWithCounters>();
+        run::<stm_backends::v32::Tl2>();
+        run::<stm_backends::v32::Tl2WithCounters>();
+        run::<stm_backends::v32::Norec>();
+        run::<stm_backends::v32::NorecWithCounters>();
+        run::<stm_backends::v32::Dctl>();
+        run::<stm_backends::v32::DctlWithCounters>();
+        run::<stm_backends::v32::Dcotl>();
+        run::<stm_backends::v32::DcotlWithCounters>();
+        run::<stm_backends::v32::TwoPlsf>();
+        run::<stm_backends::v32::TwoPlsfWithCounters>();
+        run::<stm_backends::v32::Multiverse>();
+        run::<stm_backends::v32::MultiverseWithCounters>();
     }
 }

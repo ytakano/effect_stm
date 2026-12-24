@@ -103,14 +103,14 @@ fn aliases_restores_and_scratch_reuse_across_backends() {
     check::<Dcotl>();
     check::<TwoPlsf>();
     check::<Multiverse>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        check::<stm_backends::Tl2Wide>();
-        check::<stm_backends::NorecWide>();
-        check::<stm_backends::DctlWide>();
-        check::<stm_backends::DcotlWide>();
-        check::<stm_backends::TwoPlsfWide>();
-        check::<stm_backends::MultiverseWide>();
+        check::<stm_backends::v32::Tl2>();
+        check::<stm_backends::v32::Norec>();
+        check::<stm_backends::v32::Dctl>();
+        check::<stm_backends::v32::Dcotl>();
+        check::<stm_backends::v32::TwoPlsf>();
+        check::<stm_backends::v32::Multiverse>();
     }
 }
 

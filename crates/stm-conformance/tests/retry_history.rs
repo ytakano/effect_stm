@@ -357,14 +357,14 @@ macro_rules! each_backend {
             check!(model::Dcotl<Recorder>, $($case)*);
             check!(model::TwoPlsf<Recorder>, $($case)*);
             check!(model::Multiverse<Recorder>, $($case)*);
-            #[cfg(feature = "version64")]
+            #[cfg(feature = "version32")]
             {
-                check!(model::Tl2Wide<Recorder>, $($case)*);
-                check!(model::NorecWide<Recorder>, $($case)*);
-                check!(model::DctlWide<Recorder>, $($case)*);
-                check!(model::DcotlWide<Recorder>, $($case)*);
-                check!(model::TwoPlsfWide<Recorder>, $($case)*);
-                check!(model::MultiverseWide<Recorder>, $($case)*);
+                check!(stm_backends::v32::model::Tl2<Recorder>, $($case)*);
+                check!(stm_backends::v32::model::Norec<Recorder>, $($case)*);
+                check!(stm_backends::v32::model::Dctl<Recorder>, $($case)*);
+                check!(stm_backends::v32::model::Dcotl<Recorder>, $($case)*);
+                check!(stm_backends::v32::model::TwoPlsf<Recorder>, $($case)*);
+                check!(stm_backends::v32::model::Multiverse<Recorder>, $($case)*);
             }
         }
     }};

@@ -238,15 +238,15 @@ fn shortage_uses_only_growable_free_count_and_all_writes_roll_back() {
     mixed_domains::<Dcotl>();
     mixed_domains::<TwoPlsf>();
     mixed_domains::<Multiverse>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        mixed_domains::<stm_backends::SsStmWide>();
-        mixed_domains::<Tl2Wide>();
-        mixed_domains::<NorecWide>();
-        mixed_domains::<DctlWide>();
-        mixed_domains::<DcotlWide>();
-        mixed_domains::<TwoPlsfWide>();
-        mixed_domains::<MultiverseWide>();
+        mixed_domains::<stm_backends::v32::SsStm>();
+        mixed_domains::<stm_backends::v32::Tl2>();
+        mixed_domains::<stm_backends::v32::Norec>();
+        mixed_domains::<stm_backends::v32::Dctl>();
+        mixed_domains::<stm_backends::v32::Dcotl>();
+        mixed_domains::<stm_backends::v32::TwoPlsf>();
+        mixed_domains::<stm_backends::v32::Multiverse>();
     }
 }
 

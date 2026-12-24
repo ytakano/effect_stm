@@ -1,6 +1,7 @@
 //! Only the worker loop between the gate and its finish timestamp is timed.
 #[cfg(feature = "diagnostic")]
 use crate::diagnostic::{self, Measured};
+use crate::input::backend;
 use crate::{
     input::{
         EXTENDED_R, Group, HEAD, Kind, Mode, N, Operation, R, RING_INITIAL, RING_LEN, STRIDE,
@@ -149,31 +150,32 @@ impl Registration {
 pub fn lookup(id: &str, bits: u32) -> Result<Registration> {
     use Reason::*;
     ensure!(
-        bits == 32 || (bits == 64 && cfg!(feature = "version64")),
-        "unsupported version_bits {bits} (64 requires version64)"
+        bits == 64 || (bits == 32 && cfg!(feature = "version32")),
+        "unsupported version_bits {bits} (32 requires version32)"
     );
     // Select concrete types before constructing the store or starting any worker.
     // The logical name remains stable for conflict rules and comparisons.
     macro_rules! register {
-        ($base:ident, $wide:ident, $config:expr, $conflicts:expr, $updates:expr $(,)?) => {
+        ($id:ident, $base:ident, $config:expr, $conflicts:expr, $updates:expr $(,)?) => {
             match bits {
-                #[cfg(feature = "version64")]
-                64 => registration::<stm_backends::$wide>(
-                    $base::ID,
-                    Some(64),
-                    stm_backends::$wide::cell_offsets::<N>,
+                #[cfg(feature = "version32")]
+                32 => registration::<stm_backends::v32::$base>(
+                    backend::$id,
+                    Some(32),
+                    stm_backends::v32::$base::cell_offsets::<N>,
                     $config,
                     $conflicts,
                     $updates,
                 ),
-                _ => registration::<$base>(
-                    $base::ID,
-                    Some(32),
+                64 => registration::<$base>(
+                    backend::$id,
+                    Some(64),
                     $base::cell_offsets::<N>,
                     $config,
                     $conflicts,
                     $updates,
                 ),
+                _ => unreachable!("validated version width"),
             }
         };
     }
@@ -185,7 +187,7 @@ pub fn lookup(id: &str, bits: u32) -> Result<Registration> {
             &[],
         ),
         register!(
-            Tl2, Tl2Wide,
+            TL2, Tl2,
             concat!(
                 "clock (one lock bit), versioned locks in slot order, ",
                 "at most 1 strong CAS per lock and 1 for clock, 1 validation after reservation",
@@ -206,7 +208,7 @@ pub fn lookup(id: &str, bits: u32) -> Result<Registration> {
         ),
         #[cfg(any(test, not(feature = "diagnostic")))]
         register!(
-            Dctl, DctlWide,
+            DCTL, Dctl,
             concat!(
                 "clock (MAX reserved for readers), 1 CAS per lock in slot order, ",
                 "1 validation, at most 1 clock CAS on conflict, nonrecycled scratch IDs",
@@ -222,7 +224,7 @@ pub fn lookup(id: &str, bits: u32) -> Result<Registration> {
         ),
         #[cfg(any(test, not(feature = "diagnostic")))]
         register!(
-            Dcotl, DcotlWide,
+            DCOTL, Dcotl,
             concat!(
                 "clock (MAX reserved for readers), 1 CAS per lock in slot order, ",
                 "blind overwrites, 1 validation of prior stamps, at most 1 clock CAS on conflict, ",
@@ -239,7 +241,7 @@ pub fn lookup(id: &str, bits: u32) -> Result<Registration> {
         ),
         #[cfg(any(test, not(feature = "diagnostic")))]
         register!(
-            TwoPlsf, TwoPlsfWide,
+            TWO_PLSF, TwoPlsf,
             concat!(
                 "32 active slots, up to 4 admission CAS, 2 first-conflict priority CAS, ",
                 "1 lock attempt plus 4 polls, fresh priority on retry",
@@ -255,7 +257,7 @@ pub fn lookup(id: &str, bits: u32) -> Result<Registration> {
         ),
         #[cfg(any(test, not(feature = "diagnostic")))]
         register!(
-            Multiverse, MultiverseWide,
+            MULTIVERSE, Multiverse,
             concat!(
                 "even sequence starts at 2, after conflict up to 8 reader slot CAS, ",
                 "2 historical values per cell, 1 strong CAS per update",
@@ -269,7 +271,7 @@ pub fn lookup(id: &str, bits: u32) -> Result<Registration> {
             &[WriteLock, Validation],
         ),
         register!(
-            Norec, NorecWide,
+            NOREC, Norec,
             concat!(
                 "even sequence (max unsigned value minus one), at most 1 revalidation per shared read ",
                 "and 1 per update, at most 2 strong CAS per update",
@@ -298,23 +300,23 @@ pub fn lookup(id: &str, bits: u32) -> Result<Registration> {
     #[cfg(not(feature = "diagnostic"))]
     let entry = match (id, bits) {
         (GlobalLock::ID, _) => entry.baseline::<GlobalLock>(),
-        (Tl2::ID, 32) => entry.baseline::<Tl2>(),
-        #[cfg(feature = "version64")]
-        (Tl2::ID, 64) => entry.baseline::<stm_backends::Tl2Wide>(),
-        (Norec::ID, 32) => entry.baseline::<Norec>(),
-        #[cfg(feature = "version64")]
-        (Norec::ID, 64) => entry.baseline::<stm_backends::NorecWide>(),
+        (backend::TL2, 64) => entry.baseline::<Tl2>(),
+        #[cfg(feature = "version32")]
+        (backend::TL2, 32) => entry.baseline::<stm_backends::v32::Tl2>(),
+        (backend::NOREC, 64) => entry.baseline::<Norec>(),
+        #[cfg(feature = "version32")]
+        (backend::NOREC, 32) => entry.baseline::<stm_backends::v32::Norec>(),
         _ => entry,
     };
     #[cfg(feature = "diagnostic")]
     let entry = match (id, bits) {
         (GlobalLock::ID, _) => entry.baseline::<Measured<GlobalLock>>(),
-        (Tl2::ID, 32) => entry.baseline::<Measured<Tl2WithCounters>>(),
-        #[cfg(feature = "version64")]
-        (Tl2::ID, 64) => entry.baseline::<Measured<stm_backends::Tl2WideWithCounters>>(),
-        (Norec::ID, 32) => entry.baseline::<Measured<NorecWithCounters>>(),
-        #[cfg(feature = "version64")]
-        (Norec::ID, 64) => entry.baseline::<Measured<stm_backends::NorecWideWithCounters>>(),
+        (backend::TL2, 64) => entry.baseline::<Measured<Tl2WithCounters>>(),
+        #[cfg(feature = "version32")]
+        (backend::TL2, 32) => entry.baseline::<Measured<stm_backends::v32::Tl2WithCounters>>(),
+        (backend::NOREC, 64) => entry.baseline::<Measured<NorecWithCounters>>(),
+        #[cfg(feature = "version32")]
+        (backend::NOREC, 32) => entry.baseline::<Measured<stm_backends::v32::NorecWithCounters>>(),
         _ => entry,
     };
     Ok(entry)
@@ -344,7 +346,7 @@ impl Registration {
                 // restored inputs. Both cursors can wrap, but a dequeuer
                 // also saw a unique ID which cannot be written again.
                 workers > 1
-                    && !(self.id == Norec::ID
+                    && !(self.id == backend::NOREC
                         && op == Kind::Dequeue
                         && *reason == Reason::WriteLock)
                     && (!op.is_read_only() || !self.update_only_conflicts.contains(reason))
@@ -378,7 +380,7 @@ impl Registration {
             .chain(
                 self.conflicts(workload, workers, op)
                     .filter(|&reason| {
-                        if self.id == Norec::ID && workload == Workload::List8 {
+                        if self.id == backend::NOREC && workload == Workload::List8 {
                             // A second CAS follows two swaps restoring the list.
                             // A read can revalidate an empty log after a single swap.
                             return peers / 10
@@ -388,7 +390,7 @@ impl Registration {
                                     _ => 1,
                                 };
                         }
-                        !(self.id == Norec::ID
+                        !(self.id == backend::NOREC
                             && op == Kind::Enqueue
                             && reason == Reason::WriteLock
                             && !can_lose_second)
@@ -1365,7 +1367,7 @@ fn benchmark_stores_preserve_the_measured_backend_layout() {
 
 #[test]
 fn private_multiverse_layout_checks_the_last_history_word() {
-    let backend = lookup(Multiverse::ID, 32).unwrap();
+    let backend = lookup(backend::MULTIVERSE, 64).unwrap();
     let group = Group {
         workload: Workload::PrivateInc,
         workers: 2,
@@ -1382,7 +1384,14 @@ fn private_multiverse_layout_checks_the_last_history_word() {
     );
     // Every value word is still on its own line, but the tail of the
     // first cell now shares a line with the second worker's value.
-    assert!(backend.layout(group, aligned - 4, line).is_err());
+    let shifted = aligned - backend.store.alignment;
+    assert_eq!(
+        backend
+            .layout(group, shifted, line)
+            .unwrap_err()
+            .to_string(),
+        "workers share a cache line"
+    );
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1390,7 +1399,7 @@ mod ring_tests;
 
 #[test]
 fn list8_terminals_require_enough_peer_swaps() {
-    let registration = lookup(Norec::ID, 32).unwrap();
+    let registration = lookup(backend::NOREC, 64).unwrap();
     for (workers, count) in [(1, 1000), (2, 10), (2, 20), (2, 30), (4, 10)] {
         for op in [Kind::Contains8, Kind::SwapFront] {
             let allowed = registration.expected_terminals(Workload::List8, workers, op, count);

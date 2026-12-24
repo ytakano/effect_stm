@@ -10,11 +10,11 @@ publish = false
 crate-type = ["staticlib"]
 
 [features]
-version64 = ["stm-backends/version64"]
+version32 = ["stm-backends/version32"]
 
 [dependencies]
 stm = { path = "../../crates/stm", features = ["macros", "explicit-layout"] }
-stm-backends = { path = "../../crates/stm-backends", features = ["all-backends"] }
+stm-backends = { path = "../../crates/stm-backends", default-features = false, features = ["all-backends"] }
 stm-workloads = { path = "../../crates/stm-workloads" }
 
 [profile.release]

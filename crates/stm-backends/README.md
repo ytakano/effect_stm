@@ -1,13 +1,13 @@
 # STM バックエンドの選択と実装
 
 アプリケーションでは [`effect-stm` の feature](../effect-stm/README.md#バックエンドを選ぶ) で方式を選ぶ。
-例えば `tl2` で `effect_stm::backends::Tl2` が使える。以下の表は内部クレート `stm-backends` の feature と計測 ID を示す。
+例えば `tl2` で `effect_stm::backends::Tl2` が使える。以下の表は内部クレート `stm-backends` の feature と64ビット版の型を示す。
 [`pub shared`](../../docs/shared.md) から生成された `Stm` に型を渡す。
 ストア作成後は同じ方式を使い、各ワーカーが自分の `Context` を使い回す。
 最初の3方式の手順は[実装計画 §5.1〜5.4](../../plan/rust_stm_implementation_plan.md#5-各バックエンドの実装仕様)、
 試験は[履歴検査と再生](../stm-conformance/README.md)、計測は[短縮試験と G05](../../bench/README.md)を参照。
 
-| feature と計測 ID | 型 | 診断用の型 |
+| feature | 型 | 診断用の型 |
 |---|---|---|
 | `global-try` | `GlobalLock` | なし |
 | `tl2-bounded` | `Tl2` | `Tl2WithCounters` |
@@ -17,10 +17,10 @@
 | `2plsf-bounded` | `TwoPlsf` | `TwoPlsfWithCounters` |
 | `multiverse-bounded` | `Multiverse` | `MultiverseWithCounters` |
 | `ss-stm` | [`SsStm`](#固定長の-ss-stm) | `SsStmWithCounters` |
-| `ss-stm`（ID は `ss-stm-base`） | `SsStmBase` | なし |
+| `ss-stm`（ID は `ss-stm-base-64`） | `SsStmBase` | なし |
 
 `all-backends` で全方式を選べる。通常の計測では診断用の型を使わない。
-以下の語数と上限は既定の32ビット版の値である。[64ビット型](#版幅を型で選ぶ)の
+版管理語の幅 b は既定で64ビット。[32ビット版を明示的に選ぶ](#版幅を型で選ぶ)こともできる。
 [方式ごとの上限](../../plan/version_width.md#2-幅をそろえる情報)と
 [実際の配置](../../docs/version_width.md#vw3-の資源記録)も参照。
 以下の例は `stm`、`stm-workloads` と、各方式の feature を有効にした `stm-backends` を使用する。
@@ -102,7 +102,7 @@ CPU がその操作を実現するために要する命令数や実時間の上�
 
 ### 区画版の費用と保守
 
-表の語は32ビット。ストア共通欄はセル以外の方式固有の語数、右端は更新時に一時配列に保持する
+以下の表は32ビット版での語数を示す。64ビット版の版管理語と DCTL 系の書き手はそれぞれ64ビットになる。ストア共通欄はセル以外の方式固有の語数、右端は更新時に一時配列に保持する
 宛先数の理論上限である。DCTL・DCOTL の全ストア共通の ID 発行器は幅ごとに別に1語。
 
 | 方式 | 1セルの語数 | ストア共通 | ログ項目の追加情報と作業領域固有の状態 | 区画版の宛先数 |
@@ -152,15 +152,15 @@ cargo +stable test --locked -p stm-backends --no-default-features --features all
 [生成 API の境界試験](../stm-conformance/tests/rebase/cycles.rs)は通常型と診断型の両方で、
 最後の発行、次の発行の拒否、読取、保守、別要求としての再投入、上限前の保守を2周期ずつ実行する。
 各要求の結果、初回を含む試行数、競合数、確定値と、保守をまたぐ作業領域の累積診断値を照合する。
-上限4試行でも、競合以外はその試行で終了する。
+上限4試行でも、競合以外はその試行で終了する。表の b は版管理語の幅（64 または 32）である。
 
 | 方式 | 小上限 | 実上限付近の開始値 | 発行を進める操作と枯渇時の結果 |
 |---|---:|---:|---|
-| [TL2](src/tl2/tests.rs) | 2 | 2³¹−3 | 2回更新。次の更新はロックを戻し、1試行で終了 |
-| [NOrec](src/norec/tests.rs) | 4 | 2³²−6 | 2回更新。次の更新は CAS 前に1試行で終了 |
-| [Multiverse](src/multiverse/tests.rs) | 6 | 2³²−6 | 2回更新。次の更新は旧版を変更せず1試行で終了 |
-| [2PLSF](src/two_plsf/tests.rs) | 3 | 2³²−3 | 別の読者が毎回昇格を阻み、2競合後の3試行目で順位発行を拒否。非競合の更新は可能 |
-| [DCTL・DCOTL](src/dctl/rebase_tests.rs) | 3 | 2³²−3 | 2人が交代して書き、各交代で1競合。2回目の交代は2試行目で公開を拒否 |
+| [TL2](src/tl2/tests.rs) | 2 | 2ᵇ⁻¹−3 | 2回更新。次の更新はロックを戻し、1試行で終了 |
+| [NOrec](src/norec/tests.rs) | 4 | 2ᵇ−6 | 2回更新。次の更新は CAS 前に1試行で終了 |
+| [Multiverse](src/multiverse/tests.rs) | 6 | 2ᵇ−6 | 2回更新。次の更新は旧版を変更せず1試行で終了 |
+| [2PLSF](src/two_plsf/tests.rs) | 3 | 2ᵇ−3 | 別の読者が毎回昇格を阻み、2競合後の3試行目で順位発行を拒否。非競合の更新は可能 |
+| [DCTL・DCOTL](src/dctl/rebase_tests.rs) | 3 | 2ᵇ−3 | 2人が交代して書き、各交代で1競合。2回目の交代は2試行目で公開を拒否 |
 
 小上限では同じストアを使う。実幅では、全域の周回を省くため残り2回の新規ストアを周期ごとに作り、
 前の周期の全値と同じ作業領域を引き継ぐ。試験専用の `test-hooks` にある `model::FixedFixture` は
@@ -185,8 +185,8 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 ## 固定長の SS-STM
 
 [`ss-stm`](src/ss_stm.rs) で `SsStm` と比較用の `SsStmBase` を使える。
-`version64` を併用すると `SsStmWide` と `SsStmBaseWide` も選べる。
-4型とも値は `AtomicU32`、セルごとの版付きロックは通常型で `AtomicU32`、Wide 型で `AtomicU64`。
+`version32` を併用すると `SsStm32` と `SsStmBase32` も選べる。
+4型とも値は `AtomicU32`、セルごとの版付きロックは既定で `AtomicU64`、32ビット版で `AtomicU32`。
 ストア全体で共有する時計はない。4型とも区画を追加できる。
 
 - 先読みした版と読取後の版の一致とロック解除を確認してから値を渡す。
@@ -195,15 +195,15 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 - 書込ログの重複をまとめ、セル番号順にロックする。既読の更新先は読取版を CAS で照合する。
   他の既読セルは全ロック取得後に検証し、その検証開始時点に更新を直列化できる。
   途中で失敗すれば元の版で解放する。成功時は値をすべて書き戻してから、各版を2増やして解放する。
-- 同じセルを1要求で何度書いても1コミットで版の増加は2。初期値0から最大 2³¹−1 回、
-  Wide 型では 2⁶³−1 回の成功更新が可能。次は `VersionExhausted` で終了し、周回しない。
+- 同じセルを1要求で何度書いても1コミットで版の増加は2。初期値0から既定で最大 2⁶³−1 回、
+  32ビット版では 2³¹−1 回の成功更新が可能。次は `VersionExhausted` で終了し、周回しない。
   [排他的な `rebase`](../../docs/rebase.md) は全セルのロック解除を確認後、版だけを0に戻す。
 
-`SsStm` と `SsStmWide` は[対象取引](../../plan/ss_stm.md#3-ss-stm-の試行とバックオフ)に限り、
+`SsStm` と `SsStm32` は[対象取引](../../plan/ss_stm.md#3-ss-stm-の試行とバックオフ)に限り、
 実行者の競合履歴から再試行前の待機を決める。最終試行も履歴に数える。
 1試行のログ走査と検証はセル操作 T 回に対して O(T(R+W))、整列は O(W log(W+1))。
 ロック中の CAS は最大 W 回、全ロックの取得後は O(R+W)。1要求の追加スピンは最大 64(A−1) 回。
-`SsStmBase` と `SsStmBaseWide` は同じ読取・コミット手順でこの待機と履歴を省く。
+`SsStmBase` と `SsStmBase32` は同じ読取・コミット手順でこの待機と履歴を省く。
 [ホストの委譲](../stm-delegation/README.md)は4型すべてと既存7方式で選択できる。
 [ストア、作業領域とスタックの実測](../../bench/ss-stm/README.md)も参照。
 
@@ -214,7 +214,7 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 書込みのある試行ではロック取得後、最初の値を書き戻す前に宛先を最大 W 件借用する。
 試行上限 A の1要求の時間は O(A(T(R+W)+W log(W+1))) で、区画管理と委譲の待ち時間は別途かかる。
 
-診断型 `SsStmWithCounters` と `SsStmWideWithCounters` は、ロック取得の CAS 試行、
+診断型 `SsStmWithCounters` と `SsStm32WithCounters` は、ロック取得の CAS 試行、
 読取・コミット時の検証パス（空の検証も含む）、ログ探索と検証で調べた項目を数える。
 整列、書戻し、借用管理はこの走査数に含めない。通常型の作業領域には診断用カウンターを持たない。
 
@@ -257,7 +257,7 @@ fn main() -> Result<(), RebaseError> {
 ```
 
 [TL2](src/tl2.rs) はロック語の下位1ビットを占有表示に使う。
-版0から発行できる回数は最大 2³¹−1 回で、予約後の検証中止でも1回分を消費する。
+版0から発行できる回数は最大 2ᵇ⁻¹−1 回で、予約後の検証中止でも1回分を消費する。
 全ワーカーの更新要求につき最大 A 回の予約を見込んで保守間隔を決める。
 枯渇後も読取専用の試行は可能。新たな版を発行できない更新は書き戻さずロックを解放し、
 `VersionExhausted` で要求を終了する。自動保守は行わず、保守後の再投入は別要求として数える。
@@ -289,7 +289,7 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase -- --noc
 [ホスト所有者の保守](../stm-host/README.md#区画版の排他保守と再開)を使う。
 
 [NOrec](src/norec.rs) の安定したシーケンス番号は偶数で、0から2ずつ
-2³²−2 まで進む。初回 CAS に失敗して再検証が成功しても、新しい番号で
+2ᵇ−2 まで進む。初回 CAS に失敗して再検証が成功しても、新しい番号で
 次の偶数を発行できなければ2回目の CAS の前に `VersionExhausted` で要求を終了する。
 未確定の変更を破棄し、確定値とシーケンス番号を保つ。上限でも読取専用の要求は完了できる。
 
@@ -498,7 +498,7 @@ fn main() -> Result<(), Failure> {
 最後の解放まで再発行しない。ストアが異なれば同じビットを同時に使える。
 
 最初にセルのロックで競合したとき、ストアごとの時計から優先順位を取り、自分の枠で公開する。
-未割当は0。1から `u32::MAX - 1` まで順に発行し、小さいほど古く、優先度が高い。
+未割当は0。1から 2ᵇ−2 まで順に発行し、小さいほど古く、優先度が高い。
 時計の CAS は1試行に最大2回。両方に失敗すれば元の競合を返す。
 発行時に時計の最大値を読めば `VersionExhausted` で終わる。飽和後も競合しなければ実行できる。
 
@@ -662,7 +662,7 @@ fn main() -> Result<(), Failure> {
 退避先は全セル分を先に決める。満杯なら履歴も値も変えずに s に戻し、
 書き手の CAS に負けた場合と同じ `Conflict(WriteLock)` で終わる。
 全検査を通れば旧版と現在値を格納し、次の偶数を公開する。ここが更新の逐次化点となる。
-最大偶数は `u32::MAX - 1`。次の版を作れない場合は `VersionExhausted` で終了し、
+最大偶数は 2ᵇ−2。次の版を作れない場合は `VersionExhausted` で終了し、
 読取専用の試行には最後の版を残す。
 
 ### 原論文からの変更と上限
@@ -716,17 +716,24 @@ cargo +stable test --locked -p stm-backends --no-default-features --features mul
 
 ## 版幅を型で選ぶ
 
-方式の feature と `version64` を有効にすると、64ビットの atomic を持つターゲットで
-`Tl2Wide`、`NorecWide`、`DctlWide`、`DcotlWide`、`TwoPlsfWide`、`MultiverseWide`、
-`SsStmWide`、`SsStmBaseWide` を選べる。
-診断用の型には `Tl2WideWithCounters` のように `WithCounters` を付ける。
-Global Lock は版を持たないため両幅で同じ型を使う。
-通常型の ID は従来の ID に `-64`、診断型は `-64-diagnostic` を付ける。
-同じバイナリ内で `Tl2` と `Tl2Wide` を異なるストアで使える。既存型は常に32ビット。
-共有時計を持つ方式では固定部と全区画が一つの時計を共有する。排他保守の手順は版幅で変わらない。
-`version64` を有効にしても共有値とノードの世代の幅は変わらない。
+既定の `version64` では上表の型を使う。版幅の feature を両方省略しても64ビットになる。
+`Tl2Wide`、`SsStmWide` など従来の `Wide` 名は `Tl2`、`SsStm` などの別名。
+診断型にも `Tl2WithCounters` と `Tl2WideWithCounters` のように両方の名前がある。
+これらの型には64ビット atomic が必要で、非対応のターゲットではコンパイル時に拒否する。
+Global Lock は版管理語がなく、単独では64ビット atomic を必要としない。
 
-DCTL・DCOTL の `WRITER_ID_BITS` は版幅と等しい。既定型は32、Wide 型は64で、
+`version32` を追加すると、`SsStm32`、`SsStmBase32`、`Tl232`、`Norec32`、
+`Dctl32`、`Dcotl32`、`TwoPlsf32`、`Multiverse32` と、`Tl232WithCounters` などの
+診断型も使える。`stm_backends::v32::Tl2` は `Tl232` と同じ型。
+32ビット版だけを使う場合は、例えば `--no-default-features --features tl2-bounded,version32` を指定する。
+この構成では `Tl2` と `Tl2Wide` はクレート直下に公開されない。
+同一バイナリで両幅を使う場合は `version64` と `version32` を有効にし、ストアごとに型を選ぶ。
+
+計測 ID は従来どおり、方式名（`SsStmBase` は `ss-stm-base`）に64ビット版は `-64` を付ける。
+診断型は各 ID に `-diagnostic` を付ける。共有時計を持つ方式では固定部と全区画が一つの時計を共有する。
+排他保守の手順、共有値とノードの世代の幅は変わらない。
+
+DCTL・DCOTL の `WRITER_ID_BITS` は版幅と等しい。既定で64、`Dctl32` と `Dcotl32` で32となり、
 書き手・ロック語、発行器、作業領域、検証・復元用のログもこの幅になる。
 発行器は幅ごとに1個で、両方式、通常型と診断型、固定長と区画版を通じて共有する。
 異なる幅で同じ数値が出ることがある。外部での照合には幅を含める。

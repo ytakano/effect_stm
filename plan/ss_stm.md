@@ -92,13 +92,10 @@ let balance = worker.run(bank::transfer::bind(&db, 0, 1, 100)?)?;
 | `MultiKeyK3` | `MultiKeyDelegation` | 競合セルと追加候補から受付先を探す |
 | 単一キーの受付 | `SingleKeyDelegation` | 追加候補を調べず、主キーだけを使う |
 
-`stm-backends` の `ss-stm` feature で選択できる。計測用 ID は正式版を
-`ss-stm`、基本方式を `ss-stm-base` とする。過去の実験記録は書き換えず、比較時には
-リビジョン、実験時の型名と ID を併記する。旧 `ss-stm` の記録を新しい正式版として集計しない。
-
-`ss-stm` と `version64` を有効にすると、64ビット atomic 対応ターゲットでは
-`SsStmWide`（`ss-stm-64`）と `SsStmBaseWide`（`ss-stm-base-64`）も選べる。
-既定の2型は32ビットのままであり、同じプログラムでストアごとに選択できる。
+`stm-backends` の `ss-stm` feature で選択できる。既定の `SsStm` と `SsStmBase` は64ビットで、
+計測用 ID は `ss-stm-64` と `ss-stm-base-64`。旧 Wide 名はこの2型の別名とする。
+`version32` で追加する `SsStm32` と `SsStmBase32` は `ss-stm` と `ss-stm-base` を使う。
+過去の実験記録は書き換えず、比較時にはリビジョン、実験時の型名と ID を併記する。
 
 [明示レイアウトの Stm](../crates/stm-compiler/src/generate/layout.rs) の第2引数はセル数
 `const N: usize` であり、後続の引数もレイアウトと待機ポートに使う。
@@ -137,7 +134,7 @@ let balance = worker.run(bank::transfer::bind(&db, 0, 1, 100)?)?;
 
 ### 区画版と委譲
 
-SS-STM の通常型と Base、両 Wide 型は固定部と区画を一つのログで処理する。
+両幅の SS-STM と Baseは固定部と区画を一つのログで処理する。
 区画表を借り、世代を確認してから本体に入る。固定長版と同じセル別の版検査を行い、
 公開前に全宛先を解決する。後始末が終わるまで区画表を保持する。
 追加の一時領域は O(W)。排他保守では公開範囲と準備済みの区画をすべて検査してから、
@@ -154,7 +151,7 @@ SS-STM の通常型と Base、両 Wide 型は固定部と区画を一つのロ�
 
 [実験版の方式](https://github.com/ytakano/effect_stm/blob/289d90fc5050aaeb35df6af650fcd59e9e3ee6a2/crates/stm-backends/src/ss_stm.rs)
 に従い、固定ストアの各セルに値と版付きロックを持つ。共有時計は置かない。
-値は `AtomicU32`、版付きロックは既定で `AtomicU32`、Wide 型では `AtomicU64` とする。
+値は `AtomicU32`、版付きロックは既定で `AtomicU64`、32ビット型では `AtomicU32` とする。
 共有値、版、委譲の atomic 操作はすべて `SeqCst` とする。
 
 1. 仮書込みを優先して読む。既知の読取先は先に版を採取し、値を返す前に未ロックと版の一致を確かめる。
@@ -164,7 +161,7 @@ SS-STM の通常型と Base、両 Wide 型は固定部と区画を一つのロ�
 3. 全検査後に全値を書き戻し、続いて新しい偶数版で全ロックを解放する。準備途中の失敗では取得した
    ロックを元の版に戻し、仮書込みを破棄する。版を周回させず、枯渇後は排他的なリセットで回復する。
 
-初期版0から、同じセルで 2³¹−1 回、Wide 型では 2⁶³−1 回まで更新できる。
+初期版0から、同じセルで既定の64ビット型では 2⁶³−1 回、32ビット型では 2³¹−1 回まで更新できる。
 次の更新は `VersionExhausted` で終了する。保守では全ワーカーと `Runtime` の借用終了後に
 [`db.rebase()`](../docs/rebase.md#いつ止めるか) を呼ぶ。全セルの未ロックを確認してから各版を0に戻す。
 確定値は変えず、ロック検出時にはどの版も変えない。保守本体は O(N) 時間、追加 O(1) 領域。

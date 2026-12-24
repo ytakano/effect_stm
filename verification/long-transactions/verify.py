@@ -16,11 +16,11 @@ def build(arch, width):
     dest = ROOT / "target" / "long-transactions" / str(width)
     crates = ["stm", "stm-backends", "stm-workloads"]
     features = ["stm-backends/all-backends", "stm-workloads/explicit-layout"]
-    if width == 64:
-        features.append("stm-backends/version64")
+    if width == 32:
+        features.append("stm-backends/version32")
     flags = (
         "--manifest-path", ROOT / "Cargo.toml", "--locked", "--target", target,
-        "--features", ",".join(features), *(f"-p{pkg}" for pkg in crates),
+        "--no-default-features", "--features", ",".join(features), *(f"-p{pkg}" for pkg in crates),
     )
     cargo = ("cargo", "+stable")
     tree = run(*cargo, "tree", *flags, "--edges", "normal,no-proc-macro", "--prefix", "none")
@@ -37,8 +37,8 @@ def measure(arch, base, width, count, out):
     elf = prefix.with_suffix(".elf")
     lib = prefix.with_suffix(".a")
     cfg = []
-    if width == 64:
-        cfg.extend(["--cfg", "wide"])
+    if width == 32:
+        cfg.extend(["--cfg", "version32"])
     if count == 64:
         cfg.extend(["--cfg", "short"])
     run(

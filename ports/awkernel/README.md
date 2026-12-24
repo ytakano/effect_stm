@@ -15,6 +15,12 @@
 リポジトリのルートで実行します。`ss-stm`（既定）、`global-try`、`tl2-bounded`、`norec-bounded` は、
 それぞれ `stm_awkernel` から `SsStm`、`GlobalLock`、`Tl2`、`Norec` を公開します。
 
+既定の `version64` および版幅指定のない構成では、Global Lock を除く各方式で
+64ビット atomic が必要です。共有値は32ビットのままです。
+32ビット版だけを選ぶには、例えば `--no-default-features --features ss-stm,version32` を指定します。
+この場合は `SsStm32` を使います。TL2 と NOrec の32ビット版は `Tl232`、`Norec32` です。
+既定に `version32` を追加すると両幅の型が使えます。
+
 ```sh
 set -eu
 manifest=ports/awkernel/Cargo.toml

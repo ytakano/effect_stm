@@ -150,16 +150,16 @@ fn batch_commits_rejections_and_aborted_observations() {
     schedules::<TwoPlsf<Recorder>>();
     schedules::<Norec<Recorder>>();
     schedules::<Multiverse<Recorder>>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        schedules::<SsStmWide<Recorder>>();
-        schedules::<SsStmBaseWide<Recorder>>();
-        schedules::<Tl2Wide<Recorder>>();
-        schedules::<DctlWide<Recorder>>();
-        schedules::<DcotlWide<Recorder>>();
-        schedules::<TwoPlsfWide<Recorder>>();
-        schedules::<NorecWide<Recorder>>();
-        schedules::<MultiverseWide<Recorder>>();
+        schedules::<stm_backends::v32::model::SsStm<Recorder>>();
+        schedules::<stm_backends::v32::model::SsStmBase<Recorder>>();
+        schedules::<stm_backends::v32::model::Tl2<Recorder>>();
+        schedules::<stm_backends::v32::model::Dctl<Recorder>>();
+        schedules::<stm_backends::v32::model::Dcotl<Recorder>>();
+        schedules::<stm_backends::v32::model::TwoPlsf<Recorder>>();
+        schedules::<stm_backends::v32::model::Norec<Recorder>>();
+        schedules::<stm_backends::v32::model::Multiverse<Recorder>>();
     }
 }
 
@@ -167,10 +167,10 @@ fn batch_commits_rejections_and_aborted_observations() {
 fn ss_stm_uses_the_bound_read_prefix_on_every_attempt() {
     check_prefix::<SsStm<Recorder>>();
     check_prefix::<SsStmBase<Recorder>>();
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        check_prefix::<SsStmWide<Recorder>>();
-        check_prefix::<SsStmBaseWide<Recorder>>();
+        check_prefix::<stm_backends::v32::model::SsStm<Recorder>>();
+        check_prefix::<stm_backends::v32::model::SsStmBase<Recorder>>();
     }
 }
 

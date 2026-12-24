@@ -55,15 +55,15 @@ macro_rules! check {
 }
 
 check!(global, Global);
-check!(tl2, Tl2);
-check!(tl2_wide, Tl2Wide);
-check!(norec, Norec);
-check!(norec_wide, NorecWide);
-check!(dctl, Dctl);
-check!(dctl_wide, DctlWide);
-check!(dcotl, Dcotl);
-check!(dcotl_wide, DcotlWide);
-check!(two_plsf, TwoPlsf);
-check!(two_plsf_wide, TwoPlsfWide);
-check!(multiverse, Multiverse);
-check!(multiverse_wide, MultiverseWide);
+check!(tl2, Tl2Narrow);
+check!(tl2_wide, Tl2);
+check!(norec, NorecNarrow);
+check!(norec_wide, Norec);
+check!(dctl, DctlNarrow);
+check!(dctl_wide, Dctl);
+check!(dcotl, DcotlNarrow);
+check!(dcotl_wide, Dcotl);
+check!(two_plsf, TwoPlsfNarrow);
+check!(two_plsf_wide, TwoPlsf);
+check!(multiverse, MultiverseNarrow);
+check!(multiverse_wide, Multiverse);

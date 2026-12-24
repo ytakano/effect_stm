@@ -27,19 +27,10 @@ impl<const STORES: usize> Observer for Probe<STORES> {
         // can masquerade as acquisition. One blind write has no read locks.
         let mut window = CLOCK.get();
         match step {
-            Step::Cas(Ok(_)) if window.acquired.is_none() => window.acquired = Some(Instant::now()),
-            #[cfg(feature = "version64")]
-            Step::Cas64(Ok(_)) if window.acquired.is_none() => {
+            Step::Cas(Ok(_)) | Step::Cas64(Ok(_)) if window.acquired.is_none() => {
                 window.acquired = Some(Instant::now())
             }
-            Step::Store(_) => {
-                window.stores += 1;
-                if window.stores == STORES {
-                    window.released = Some(Instant::now());
-                }
-            }
-            #[cfg(feature = "version64")]
-            Step::Store64(_) => {
+            Step::Store(_) | Step::Store64(_) => {
                 window.stores += 1;
                 if window.stores == STORES {
                     window.released = Some(Instant::now());
@@ -112,15 +103,14 @@ fn main() {
     measure::<Dcotl, 3>(Some(Dcotl::WRITER_ID_BITS));
     measure::<TwoPlsf, 2>(None);
     measure::<Multiverse, 3>(None);
-    #[cfg(feature = "version64")]
+    #[cfg(feature = "version32")]
     {
-        use stm_backends::{DcotlWide, DctlWide, MultiverseWide, NorecWide, Tl2Wide, TwoPlsfWide};
-        measure::<Tl2Wide, 2>(None);
-        measure::<NorecWide, 2>(None);
-        measure::<DctlWide, 3>(Some(DctlWide::WRITER_ID_BITS));
-        measure::<DcotlWide, 3>(Some(DcotlWide::WRITER_ID_BITS));
-        measure::<TwoPlsfWide, 2>(None);
-        measure::<MultiverseWide, 3>(None);
+        measure::<stm_backends::v32::Tl2, 2>(None);
+        measure::<stm_backends::v32::Norec, 2>(None);
+        measure::<stm_backends::v32::Dctl, 3>(Some(stm_backends::v32::Dctl::WRITER_ID_BITS));
+        measure::<stm_backends::v32::Dcotl, 3>(Some(stm_backends::v32::Dcotl::WRITER_ID_BITS));
+        measure::<stm_backends::v32::TwoPlsf, 2>(None);
+        measure::<stm_backends::v32::Multiverse, 3>(None);
     }
 }
 

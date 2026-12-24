@@ -19,7 +19,7 @@
 ## M6-3e　生成コードの費用
 
 [codegen の手順](../bench/evaluation/codegen.md)と[設定](../bench/codegen.toml)を使う。
-TL2、32ビット、SeqCst、1人、試行上限1。送金、bit-flip、ring、array-sum8、list8 ごとに
+TL2、64ビット、SeqCst、1人、試行上限1。送金、bit-flip、ring、array-sum8、list8 ごとに
 生成版と手書き版を同じ入力で対にする。予熱用と計測用のストアを分け、要求ループを一括計時する。
 
 - 予備には既存の smoke（各1,000要求、5負荷 × 12対）を使う。負荷別の最遅対の壁時間を

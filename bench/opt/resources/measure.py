@@ -22,6 +22,9 @@ def build(probe):
     manifest = tomllib.loads(Path("crates/stm-workloads/Cargo.toml").read_text())
     explicit = "explicit-layout" in manifest.get("features", {})
     features = ["stm-backends/all-backends", "stm-backends/version64"]
+    dual = "version32" in tomllib.loads(Path("crates/stm-backends/Cargo.toml").read_text())["features"]
+    if dual:
+        features.append("stm-backends/version32")
     if explicit:
         features.append("stm-workloads/explicit-layout")
     artifacts = output("cargo", "+stable", "build", "--locked", "--release",
@@ -30,6 +33,8 @@ def build(probe):
                        "--message-format=json-render-diagnostics")
     args = ["rustc", "+stable", "--edition=2024", "-O", "-Dwarnings",
             "-Crelocation-model=static", HERE / "probe.rs", "-o", probe]
+    if dual:
+        args.extend(["--cfg", "version32"])
     if explicit:
         args.extend(["--cfg", "explicit_layout"])
     for item in map(json.loads, artifacts.splitlines()):

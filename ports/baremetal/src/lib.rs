@@ -8,6 +8,20 @@ use effect_stm::{
     containers::{Report, Result},
 };
 
+// Concrete entry points prefer the default width when both are linked.
+macro_rules! trial_backend {
+    ($feature:literal, $normal:ident, $narrow:ident, $selected:ident) => {
+        #[cfg(all(feature = $feature, feature = "version32", not(feature = "version64")))]
+        use effect_stm::backends::$narrow as $selected;
+        #[cfg(all(feature = $feature, any(feature = "version64", not(feature = "version32"))))]
+        use effect_stm::backends::$normal as $selected;
+    };
+}
+
+trial_backend!("ss-stm", SsStm, SsStm32, TrialSsStm);
+trial_backend!("tl2-bounded", Tl2, Tl232, TrialTl2);
+trial_backend!("norec-bounded", Norec, Norec32, TrialNorec);
+
 effect_stm::stm_module! {
     pub mod bank {
         pub shared {
@@ -53,7 +67,7 @@ pub fn trial<B: Backend>() -> Result<Trial> {
 
 #[cfg(feature = "ss-stm")]
 pub fn ss_stm() -> Result<Trial> {
-    trial::<effect_stm::backends::SsStm>()
+    trial::<TrialSsStm>()
 }
 
 #[cfg(feature = "global-try")]
@@ -63,12 +77,12 @@ pub fn global() -> Result<Trial> {
 
 #[cfg(feature = "tl2-bounded")]
 pub fn tl2() -> Result<Trial> {
-    trial::<effect_stm::backends::Tl2>()
+    trial::<TrialTl2>()
 }
 
 #[cfg(feature = "norec-bounded")]
 pub fn norec() -> Result<Trial> {
-    trial::<effect_stm::backends::Norec>()
+    trial::<TrialNorec>()
 }
 
 #[cfg(all(
@@ -121,5 +135,5 @@ pub fn wait_global() -> bool {
 /// Bare-metal smoke entry point using the default backend.
 #[cfg(feature = "ss-stm")]
 pub fn wait_ss_stm() -> bool {
-    events::trial::<effect_stm::backends::SsStm>() == Ok(true)
+    events::trial::<TrialSsStm>() == Ok(true)
 }

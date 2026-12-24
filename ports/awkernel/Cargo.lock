@@ -16,6 +16,7 @@ dependencies = [
  "stm-alloc",
  "stm-backends",
  "stm-delegation",
+ "stm-host",
 ]
 
 [[package]]
@@ -91,6 +92,15 @@ version = "0.1.0"
 dependencies = [
  "effect-stm-sync",
  "stm",
+]
+
+[[package]]
+name = "stm-host"
+version = "0.1.0"
+dependencies = [
+ "stm",
+ "stm-alloc",
+ "stm-spi",
 ]
 
 [[package]]
