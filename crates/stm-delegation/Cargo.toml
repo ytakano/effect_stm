@@ -7,11 +7,12 @@ publish.workspace = true
 
 [features]
 default = ["std"]
-std = []
+std = ["dep:stm-host"]
 # Diagnostic build for measuring the issuer's wait after a successful handoff.
 wait-timing = ["std"]
 
 [dependencies]
+stm-host = { workspace = true, optional = true }
 effect-stm-sync.workspace = true
 stm.workspace = true
 

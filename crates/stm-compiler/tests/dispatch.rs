@@ -19,6 +19,10 @@ fn mixed_signatures_use_the_largest_eligible_read_and_write_bounds() {
     assert!(rust.contains("T2(super::set::Packet"));
     assert!(rust.contains("T0(super::Pair),T2(primitive::bool)"));
     assert_eq!(rust.matches("dispatch::BoundCall").count(), 2);
+    assert_eq!(rust.matches("dispatch::AsyncCall").count(), 2);
+    assert!(rust.contains("T0(super::get::OwnedPacket)"));
+    assert!(rust.contains("T2(super::set::OwnedPacket)"));
+    assert!(!rust.contains("super::arena::OwnedPacket"));
     assert!(!rust.contains("super::arena::Packet"));
     let pool = expand("pub transaction allocate(p:Pool<8,u32>)->u32 { let q=alloc(p); 1 }");
     assert!(!pool.contains("dispatch::"));

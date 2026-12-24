@@ -15,6 +15,7 @@ global-try = ["effect-stm/global"]
 tl2-bounded = ["effect-stm/tl2"]
 norec-bounded = ["effect-stm/norec"]
 alloc = ["effect-stm/alloc"]
+delegation = ["alloc", "effect-stm/delegation"]
 
 [[example]]
 name = "growth"

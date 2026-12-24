@@ -287,8 +287,11 @@ fn shared_modules_support_dispatch_and_only_growable_ones_support_growth_dispatc
             .unwrap()
             .to_string();
         assert_eq!(code.contains("BoundCall"), shared);
+        assert_eq!(code.contains("AsyncCall"), shared);
+        assert_eq!(code.contains("AsyncWaitStore"), shared);
         assert_eq!(code.contains("into_dispatch"), shared);
-        assert_eq!(code.contains("GrowthStore"), growable);
+        assert_eq!(code.contains("dispatch :: GrowthStore"), growable);
+        assert_eq!(code.contains("AsyncGrowthStore"), growable);
         assert_eq!(code.contains("GrowableError"), growable);
     }
 }

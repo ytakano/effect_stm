@@ -7,8 +7,8 @@ pub use stm::segmented::GrowthPolicy;
 use stm::{
     NoWait, Notify, Policy, PoolOwner, RebaseError, SegmentedError, SegmentedPolicy,
     segmented::{
-        Factory, Grow, GrowthCall, Hosted, LayoutOwner, Maintain, Managed, NodeCells, Plan,
-        Recover, UserReport, WaitGrow, WaitManage, WaitResume,
+        Factory, Grow, GrowthCall, GrowthStep, Hosted, LayoutOwner, Maintain, Managed, NodeCells,
+        Plan, Recover, UserReport, WaitGrow, WaitManage, WaitResume,
     },
 };
 use stm_spi::{SegmentedBackend, SegmentedRebase};
@@ -367,6 +367,39 @@ impl<
     M: SegmentedPolicy,
 > PoolStore<B, N, S, L, T, M>
 {
+    pub(crate) fn grow_once<const R: usize, const W: usize, J: Change>(
+        &self,
+        change: J,
+        shortage: SegmentedError,
+        manager: &mut SizedManager<B, R, W>,
+        allow_addition: bool,
+    ) -> GrowthStep<GrowthStatus<'_, Self, J>> {
+        let mut counts = Counts::default();
+        let result = (|| {
+            let reserved = self.reserve_if(shortage, manager, allow_addition, change);
+            counts.add(reserved.attempts, reserved.conflicts);
+            let right = match reserved.result {
+                Err(GrowthError::AdditionLimit) => return Err(GrowthStatus::AdditionLimit),
+                Err(error) => return Err(GrowthStatus::Reserve(error)),
+                Ok(None) => return Ok(false),
+                Ok(Some(right)) => right,
+            };
+            let prepared = right.prepare(manager).map_err(|cancel| {
+                counts.add(cancel.attempts, cancel.conflicts);
+                GrowthStatus::Prepare(cancel)
+            })?;
+            let published = prepared.publish(manager);
+            counts.add(published.attempts, published.conflicts);
+            published.result.map_err(GrowthStatus::Publish)?;
+            Ok(true)
+        })();
+        GrowthStep {
+            result,
+            attempts: counts.attempts,
+            conflicts: counts.conflicts,
+        }
+    }
+
     fn grow_with<U: UserReport, const R: usize, const W: usize, J: Change>(
         &self,
         change: J,
@@ -389,28 +422,12 @@ impl<
             if resubmissions == growth.max_resubmissions {
                 break (user, ResubmissionLimit);
             }
-            let reserved =
-                self.reserve_if(shortage, manager, additions < growth.max_additions, change);
-            management_counts.add(reserved.attempts, reserved.conflicts);
-            match reserved.result {
-                Err(GrowthError::AdditionLimit) => break (user, AdditionLimit),
-                Err(error) => break (user, Reserve(error)),
-                Ok(None) => {}
-                Ok(Some(right)) => {
-                    let prepared = match right.prepare(manager) {
-                        Ok(p) => p,
-                        Err(cancel) => {
-                            management_counts.add(cancel.attempts, cancel.conflicts);
-                            break (user, Prepare(cancel));
-                        }
-                    };
-                    let published = prepared.publish(manager);
-                    management_counts.add(published.attempts, published.conflicts);
-                    if let Err(failure) = published.result {
-                        break (user, Publish(failure));
-                    }
-                    additions += 1;
-                }
+            let step = self.grow_once(change, shortage, manager, additions < growth.max_additions);
+            management_counts.attempts += step.attempts;
+            management_counts.conflicts += step.conflicts;
+            match step.result {
+                Err(status) => break (user, status),
+                Ok(added) => additions += u32::from(added),
             }
             resubmissions += 1;
         };

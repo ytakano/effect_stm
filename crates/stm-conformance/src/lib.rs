@@ -9,3 +9,6 @@ pub mod retry {}
 
 #[doc = include_str!("../../../docs/or_else.md")]
 pub mod or_else {}
+
+#[doc = include_str!("../../../docs/async_delegation.md")]
+pub mod async_delegation {}

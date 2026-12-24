@@ -135,3 +135,35 @@ effect_stm::stm_module! {
         }
     }
 }
+
+/// Task queues shared by an owned asynchronous runtime.
+#[cfg(feature = "delegation")]
+pub mod asynchronous {
+    pub use effect_stm::{WaitPolicy, delegation::AsyncRuntime};
+
+    effect_stm::stm_module! {
+        pub mod jobs {
+            pub shared {
+                urgent: Queue<u32, 8>,
+                normal: Queue<u32, 8>,
+            }
+            pub transaction take() -> u32 {
+                or_else({
+                    if urgent.len() == 0 { retry(); }
+                    urgent.pop_front()
+                }, {
+                    if normal.len() == 0 { retry(); }
+                    normal.pop_front()
+                })
+            }
+            pub transaction put(value: u32, high: bool) -> u32 {
+                if high {
+                    urgent.push_back(value);
+                    return urgent.len();
+                }
+                normal.push_back(value);
+                normal.len()
+            }
+        }
+    }
+}

@@ -1,4 +1,7 @@
-//! Synchronous delegation for generated STM calls.
+//! Synchronous and asynchronous delegation for generated STM calls.
+//!
+//! [AsyncRuntime] owns the store and uses dedicated reply wake destinations.
+//! The synchronous [Runtime] borrows the store and polls for replies.
 //!
 //! A worker tries its own transaction first. After a conflict it may delegate
 //! the remaining attempts to another worker on the same key. The leader runs
@@ -8,13 +11,12 @@
 //! waiting for a peer. A stalled leader can delay followers indefinitely.
 //!
 //! Requires 64-bit atomics and an allocator. Delegation uses sequentially
-//! consistent atomics. With `std`, registration allocates mailboxes in blocks
-//! as needed. Without `std`, construction reserves all mailboxes up front and
-//! registration uses a bounded bitmap scan. If both the delegate capacity and
-//! attempt limit exceed one, a build without `std` requires an explicit
+//! consistent atomics. Async runtimes reserve all mailboxes up front and
+//! use a separate reply port. The host port can allocate when replacing
+//! a Waker. Synchronous runtimes allocate mailboxes in blocks with `std`
+//! and reserve them up front without it. For synchronous delegation without
+//! `std`, if both capacity and attempt limit exceed one, provide an explicit
 //! [`RuntimeBuilder::yield_hook`] or [`Group::new_with_yield_hook`].
-//! Issuing and serving requests never takes the registration lock or allocates
-//! coordination storage.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -42,7 +44,10 @@ use stm::{
     dispatch::{Failure, Report},
 };
 
+mod asynchronous;
+mod handoff;
 mod runtime;
+pub use asynchronous::*;
 mod selector;
 pub use runtime::{
     AdaptiveParticipation, Delegation, MultiKeyDelegation, Runtime, RuntimeBuilder, RuntimeWorker,

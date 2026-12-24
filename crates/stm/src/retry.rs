@@ -28,6 +28,11 @@ impl WaitPolicy {
         Self { limit }
     }
 
+    /// Maximum number of fresh requests, excluding the initial submission.
+    pub const fn limit(self) -> u32 {
+        self.limit
+    }
+
     /// Upper bound on calls to begin across every request.
     pub const fn attempt_bound(self, policy: Policy) -> u64 {
         (self.limit as u64 + 1) * policy.max_attempts as u64
@@ -418,3 +423,81 @@ pub fn run_async<
 mod async_tests;
 #[cfg(test)]
 mod tests;
+
+/// A condition registration whose recheck may itself await a delegated reply.
+/// Keep the checking bit set until the executor has returned the actual reads.
+#[doc(hidden)]
+pub struct RetryWait<'a, P: WakerPort<Q>, const Q: usize> {
+    registry: &'a WaitRegistry<P, Q>,
+    handle: Option<WaitHandle<'a, P, Q>>,
+}
+
+impl<'a, P: WakerPort<Q>, const Q: usize> RetryWait<'a, P, Q> {
+    pub fn new(registry: &'a WaitRegistry<P, Q>) -> Self {
+        Self {
+            registry,
+            handle: None,
+        }
+    }
+
+    /// Retire the condition registration before unrelated management work.
+    pub fn finish(&mut self) -> Result<(), WaitError> {
+        if let Some(handle) = self.handle.take() {
+            handle.is_armed()?;
+        }
+        Ok(())
+    }
+
+    pub async fn recheck(
+        &mut self,
+        reads: Access,
+        stats: &mut WaitStats,
+        immediate: bool,
+        poisoned: impl Fn() -> bool,
+    ) -> Result<(), WaitError> {
+        let mut first_poll = true;
+        let registering = self.handle.is_none();
+        poll_fn(|cx| {
+            let first = core::mem::take(&mut first_poll);
+            let waker = cx.waker();
+            if first && registering {
+                self.handle = Some(self.registry.register_waker(waker)?);
+            }
+            let handle = self
+                .handle
+                .as_mut()
+                .expect("installed condition registration");
+            if !first || !registering {
+                // A delegated recheck may have migrated to another executor.
+                handle.register_waker(waker);
+            }
+            if poisoned() {
+                return Poll::Ready(Err(WaitError::Maintenance));
+            }
+            if !first {
+                increment(&mut stats.wakes, &mut stats.saturated);
+            } else if !registering {
+                handle.publish(reads);
+            }
+            let armed = handle.is_armed()?;
+            if registering {
+                // A registration always requires one fresh request. Do not
+                // rearm over a notification received during registration.
+                if immediate || !first {
+                    return Poll::Ready(Ok(()));
+                }
+            } else if !armed && !first {
+                return Poll::Ready(handle.rearm());
+            } else if !first {
+                increment(&mut stats.spurious, &mut stats.saturated);
+            }
+            if registering || !armed {
+                // The current poll already started a resubmission.
+                waker.wake_by_ref();
+            }
+            increment(&mut stats.suspensions, &mut stats.saturated);
+            Poll::Pending
+        })
+        .await
+    }
+}

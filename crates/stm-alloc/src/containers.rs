@@ -1,14 +1,16 @@
 //! Segmented ownership for generated container stores. The managed value
 //! consists of a payload, an owner word, and a final word for the free list.
 use crate::{
-    GrowthError, GrowthRun, Host, InitError, Management, ManagementBounds, PoolStore, SizedManager,
+    GrowthError, GrowthRun, GrowthStatus, Host, InitError, Management, ManagementBounds, PoolStore,
+    SizedManager,
 };
 use alloc::vec::Vec;
 use stm::{
     Notify, PoolOwner,
     containers::{Context, Factory, Failure, Image, Layout, Managed, Result, Shared, Storage},
     segmented::{
-        Grow, GrowthPolicy, NodeCells, UserReport, WaitGrow, WaitManage, WaitResume, header,
+        Grow, GrowthPolicy, GrowthStep, NodeCells, UserReport, WaitGrow, WaitGrowStep, WaitManage,
+        WaitResume, header,
     },
 };
 use stm_spi::{BeginError, SegmentedBackend, SegmentedStore};
@@ -224,5 +226,24 @@ impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D:
         growth: GrowthPolicy,
     ) -> Self::Output<'a, U> {
         self.pool.wait_grow(notify, request, manager, growth)
+    }
+}
+
+impl<B: SegmentedBackend, const N: usize, const S: usize, const L: u32, const D: usize, H: Notify>
+    WaitGrowStep<H> for ContainerStore<B, N, S, L, D>
+{
+    type Failure<'a>
+        = GrowthStatus<'a, Pool<B, N, S, L, D>, &'a H>
+    where
+        H: 'a;
+    fn wait_grow_once<'a, const R: usize, const W: usize>(
+        &'a self,
+        notify: &'a H,
+        shortage: stm::SegmentedError,
+        manager: &mut Self::Manager<R, W>,
+        allow_addition: bool,
+    ) -> GrowthStep<Self::Failure<'a>> {
+        self.pool
+            .grow_once(notify, shortage, manager, allow_addition)
     }
 }

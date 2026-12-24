@@ -176,6 +176,50 @@ pub trait WaitGrow<H: crate::Notify> {
     ) -> Self::Output<'a, U>;
 }
 
+/// A single synchronous management pass. Success reports whether a segment
+/// was published. A concurrent free can satisfy the shortage without one.
+#[doc(hidden)]
+#[must_use]
+pub struct GrowthStep<F> {
+    pub result: Result<bool, F>,
+    pub attempts: u128,
+    pub conflicts: u128,
+}
+
+/// Owner side of the async growth bridge. Finish publication or return the
+/// recovery right to the issuer before it can suspend again.
+#[doc(hidden)]
+pub trait WaitGrowStep<H: crate::Notify>: WaitGrow<H> {
+    type Failure<'a>
+    where
+        Self: 'a,
+        H: 'a;
+    fn wait_grow_once<'a, const R: usize, const W: usize>(
+        &'a self,
+        notify: &'a H,
+        shortage: SegmentedError,
+        manager: &mut Self::Manager<R, W>,
+        allow_addition: bool,
+    ) -> GrowthStep<Self::Failure<'a>>;
+}
+
+/// Generated bridge for issuer-side management. Only the module's opaque
+/// shortage can authorize a pass, and the owner checks its store identity.
+#[doc(hidden)]
+pub trait AsyncGrowthStore: crate::dispatch::AsyncStore {
+    type Shortage: Copy + Send + Into<SegmentedError>;
+    type Manager<const R: usize, const W: usize>;
+    type GrowthFailure<'a>
+    where
+        Self: 'a;
+    fn grow_once<'a, const R: usize, const W: usize>(
+        &'a self,
+        shortage: Self::Shortage,
+        manager: &mut Self::Manager<R, W>,
+        allow_addition: bool,
+    ) -> GrowthStep<Self::GrowthFailure<'a>>;
+}
+
 /// The generated call supplies both the bound request and its private owner.
 #[doc(hidden)]
 pub trait GrowthCall<C, const R: usize, const W: usize> {

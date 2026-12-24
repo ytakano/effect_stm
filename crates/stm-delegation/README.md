@@ -7,6 +7,10 @@
 `features = ["std"]` を指定する。
 `Runtime` の構築は明示的に行う。直接実行だけなら委譲用の領域を確保しない。
 
+非同期タスクではストアを所有する `AsyncRuntime` を使えます。
+[Tokio の実行例と Awkernel の接続手順](../../docs/async_delegation.md)を参照してください。
+以下はストアを借用する同期版 `Runtime` の説明です。
+
 ## 送金を実行する
 
 [実行できる送金例](examples/bank.rs)の `bank` は2口座に 1,000 と 500 を持つ。

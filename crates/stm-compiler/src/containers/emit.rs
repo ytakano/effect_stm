@@ -919,7 +919,7 @@ fn transaction(
                     #closed
                     self.request(cx,policy).report
                 }
-                fn request<const R:__p::usize,const W:__p::usize>(&self,cx:&mut #context,policy:#rt::Policy)->#rt::retry::Request<#report, <S::Hook as #rt::retry::Admission>::Dependency> #watch {
+                #scope fn request<const R:__p::usize,const W:__p::usize>(&self,cx:&mut #context,policy:#rt::Policy)->#rt::retry::Request<#report, <S::Hook as #rt::retry::Admission>::Dependency> #watch {
                     if policy.instruction_budget()>=K {
                         self.run_inner::<R,W,false>(cx,policy)
                     } else {

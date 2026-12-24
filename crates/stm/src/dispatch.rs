@@ -1,8 +1,12 @@
 //! Backend-independent bridge between generated store calls and host
-//! schedulers. The store borrow travels with the request. No host runtime or
-//! allocation is required to use the generated code on a bare-metal target.
+//! schedulers. Synchronous requests borrow the store. Asynchronous requests
+//! carry owned data and a checked domain ID. Neither requires a host runtime
+//! or allocation in generated code.
 
 use crate::{Backend, Error, Policy, containers};
+
+mod asynchronous;
+pub use asynchronous::{AsyncCall, AsyncHook, AsyncStore, AsyncWaitStore, Domain, rejected};
 
 /// Issuer-visible outcome, including a final conflict in both counters.
 #[must_use = "check the report's result to determine whether the transaction committed"]

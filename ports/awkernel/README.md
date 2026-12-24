@@ -113,3 +113,31 @@ do
     --features alloc
 done
 ```
+
+## 非同期の要求委譲
+
+`delegation` feature を指定すると、`asynchronous::jobs` の2キューと
+[所有型の AsyncRuntime](../../docs/async_delegation.md) を利用できます。
+64ビット atomic とアロケータを使います。タスク生成時にはストアを所有する
+ランタイムを `alloc::sync::Arc` で共有し、各タスクの中でワーカーを登録します。
+
+条件待ち用と返信用に2組の `Tasks` を用意し、それぞれ `with_waiters` と
+`reply_port` に渡してください。返信用は `max_delegates` 以上の枠を用意し、
+読取バケットは不要です。両方の通知を保持し、タスクコンテキストで両方の
+`dispatch` を実行します。担当者の優先度が低い場合、依頼元が実行権を返しても
+担当者が実行されるまで返信は届きません。優先度継承は行いません。
+
+[ホスト模擬試験](examples/wait.rs)の `task_dispatch_routes_delegated_replies_then_condition_updates`
+では、担当者の実行順を制御して加入を成立させ、返信後に条件待ちへ移り、
+通常用キューの更新で再開するまでを検査します。試験は上記の `--all-features --all-targets`
+で実行できます。ターゲット用ライブラリは次の手順で確認します。
+
+```sh
+for target in x86_64-unknown-none aarch64-unknown-none
+do
+  cargo +stable build --release --locked --manifest-path ports/awkernel/Cargo.toml \
+    --target "$target" --all-features || exit 1
+done
+```
+
+Awkernel 本体とのリンク、QEMU、実機スケジューラでの検証は未実施です。

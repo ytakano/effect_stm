@@ -266,3 +266,96 @@ mod multi_block {
         assert!(registry.is_idle());
     }
 }
+
+#[cfg(all(test, feature = "delegation", feature = "global-try"))]
+use stm_awkernel::GlobalLock;
+#[cfg(all(test, feature = "delegation", feature = "global-try"))]
+#[path = "../../../verification/async_delegation/script.rs"]
+mod script;
+
+#[cfg(all(test, feature = "delegation", feature = "global-try"))]
+#[test]
+fn task_dispatch_routes_delegated_replies_then_condition_updates() {
+    use effect_stm::delegation::Role;
+    use script::{LIMIT, OPEN, RELEASE, Script};
+    use std::{task::Waker, thread, time::Instant};
+    use stm_awkernel::asynchronous::{AsyncRuntime, jobs};
+
+    fn ready<F: Future>(f: F) -> F::Output {
+        let Poll::Ready(value) = pin!(f).poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("unexpected suspension")
+        };
+        value
+    }
+    let condition_signal = AtomicBool::new(false);
+    let reply_signal = AtomicBool::new(false);
+    let conditions =
+        Tasks::<_, _, 1>::new([Target::default()], || condition_signal.store(true, SeqCst));
+    let replies = Tasks::<_, _, 2>::new(std::array::from_fn(|_| Target::default()), || {
+        reply_signal.store(true, SeqCst)
+    });
+    let db = jobs::Stm::<Script>::new()
+        .unwrap()
+        .with_waiters(&conditions);
+    let runtime = AsyncRuntime::builder(db)
+        .max_attempts(8)
+        .max_delegates(2)
+        .reply_port(&replies)
+        .build()
+        .unwrap();
+    let db = runtime.store();
+    let mut reader = runtime.worker().unwrap();
+    let mut writer = runtime.worker().unwrap();
+    for worker in [&mut reader, &mut writer] {
+        for _ in 0..32 {
+            let _ = ready(worker.run_report_async(jobs::take::bind(db).unwrap())).unwrap();
+        }
+        assert!(worker.delegation_enabled());
+    }
+    let consumer = Arc::new(Task(Mutex::new(State::Running { need_sched: false })));
+    let waker = Waker::from(consumer.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut read = pin!(reader.run_async(
+        jobs::take::bind(db).unwrap(),
+        WaitPolicy::max_resubmissions(2)
+    ));
+    // The high-priority consumer yields on a reply so a lower-priority
+    // leader can finish and the task dispatcher can run.
+    thread::scope(|scope| {
+        let leader =
+            scope.spawn(|| ready(writer.run_report_async(jobs::take::bind(db).unwrap())).unwrap());
+        let start = Instant::now();
+        while !OPEN.load(SeqCst) {
+            assert!(start.elapsed() < LIMIT);
+            thread::yield_now();
+        }
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        consumer.pending();
+        RELEASE.store(true, SeqCst);
+        assert!(matches!(leader.join().unwrap().1, Role::Leader(_)));
+    });
+    assert!(reply_signal.swap(false, SeqCst));
+    assert!(!condition_signal.load(SeqCst));
+    assert_eq!(replies.dispatch(Location::Isr), Err(Location::Isr));
+    assert_eq!(*consumer.0.lock().unwrap(), State::Waiting);
+    assert_eq!(replies.dispatch(Location::Task), Ok(1));
+    assert_eq!(*consumer.0.lock().unwrap(), State::Runnable);
+    *consumer.0.lock().unwrap() = State::Running { need_sched: false };
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    consumer.pending();
+    let put = jobs::put::bind(db, 42, false).unwrap();
+    assert_eq!(ready(writer.run_report_async(put)).unwrap().0.result, Ok(1));
+    assert!(condition_signal.swap(false, SeqCst));
+    assert_eq!(
+        conditions.dispatch(Location::IrqsMasked),
+        Err(Location::IrqsMasked)
+    );
+    assert_eq!(conditions.dispatch(Location::Task), Ok(1));
+    assert_eq!(*consumer.0.lock().unwrap(), State::Runnable);
+    let Poll::Ready(Ok(report)) = read.as_mut().poll(&mut cx) else {
+        panic!()
+    };
+    assert_eq!(report.error, None);
+    assert_eq!(report.last.unwrap().0.result, Ok(42));
+    assert_eq!(report.stats.resubmissions, 2);
+}

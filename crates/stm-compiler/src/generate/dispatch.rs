@@ -27,8 +27,10 @@ pub(super) fn store(transactions: &[Transaction], rt: &TokenStream) -> TokenStre
     let mut reads = 0usize;
     let mut writes = 0usize;
     let mut requests = TokenStream::new();
+    let mut owned = TokenStream::new();
     let mut replies = TokenStream::new();
     let mut arms = TokenStream::new();
+    let mut async_arms = TokenStream::new();
     for (index, Transaction { name, program }) in transactions.iter().enumerate() {
         if !eligible(program) {
             continue;
@@ -38,6 +40,7 @@ pub(super) fn store(transactions: &[Transaction], rt: &TokenStream) -> TokenStre
         let tag = format_ident!("T{index}");
         let result = rust_type(program, program.result_type());
         requests.extend(quote!(#tag(super::#name::Packet<'s, B, { N }>),));
+        owned.extend(quote!(#tag(super::#name::OwnedPacket),));
         replies.extend(quote!(#tag(#result),));
         arms.extend(quote! {
             Request::#tag(packet) => match packet.into_call(&self.store, &self.watch) {
@@ -47,6 +50,16 @@ pub(super) fn store(transactions: &[Transaction], rt: &TokenStream) -> TokenStre
                 },
             },
         });
+        async_arms.extend(quote! {
+            Args::#tag(packet) => {
+                let call = packet.into_call::<B, { N }, _>(&db.store, &db.watch);
+                let result = call.request(cx, policy);
+                #rt::retry::Request {
+                    report: result.report.map(Reply::#tag),
+                    retry: <H as #rt::dispatch::AsyncHook>::access(result.retry),
+                }
+            }
+        });
     }
     if requests.is_empty() {
         return TokenStream::new();
@@ -54,6 +67,18 @@ pub(super) fn store(transactions: &[Transaction], rt: &TokenStream) -> TokenStre
     // Read-only modules need just the single lane required by the scheduler.
     let keys = if writes == 0 { quote!(1) } else { quote!(N) };
     let copy = copy_impl(format_ident!("Request"), rt);
+    let table = quote! {
+        type Backend = B;
+        type Context = super::Context<B, #reads, #writes>;
+        type Reply = Reply;
+        type Failure = #rt::Error;
+
+        fn key_count(&self) -> primitive::usize { #keys }
+        fn context(&self) -> Self::Context { Self::Context::new() }
+        fn conflict_slot(cx: &Self::Context) -> #rt::__core::option::Option<primitive::usize> {
+            cx.last_conflict_slot()
+        }
+    };
     // The verifier already bounds accesses by the physical extent of each
     // argument. Keep the full bounds even for budgets above the default.
     quote! {
@@ -66,22 +91,58 @@ pub(super) fn store(transactions: &[Transaction], rt: &TokenStream) -> TokenStre
         #[derive(#rt::__core::marker::Copy, #rt::__core::clone::Clone)]
         pub enum Reply { #replies }
 
+        #[derive(#rt::__core::marker::Copy, #rt::__core::clone::Clone)]
+        #[allow(clippy::large_enum_variant, reason = "fixed-size mailboxes cannot box arguments")]
+        pub(super) enum Args { #owned }
+        #[derive(#rt::__core::marker::Copy, #rt::__core::clone::Clone)]
+        pub struct AsyncRequest {
+            domain: primitive::u64,
+            args: Args,
+        }
+        impl AsyncRequest {
+            pub(super) fn new(domain: primitive::u64, args: Args) -> Self {
+                Self { domain, args }
+            }
+        }
+        impl<B: #rt::Backend, const N: primitive::usize, P, D, H> #rt::dispatch::AsyncStore
+            for super::Stm<B, { N }, P, D, H>
+        where
+            H: #rt::__core::marker::Sync + #rt::dispatch::AsyncHook
+                + for<'t> #rt::retry::Watch<B::Tx<'t, { N }, #reads, #writes>>,
+        {
+            type Request = AsyncRequest;
+            #table
+            fn wake_all(&self) { #rt::Notify::notify(&self.watch) }
+            fn request(
+                domain: &#rt::dispatch::Domain<Self>, cx: &mut Self::Context,
+                request: Self::Request, policy: #rt::Policy,
+            ) -> #rt::retry::Request<#rt::dispatch::Report<Self::Reply, Self::Failure>> {
+                let db = domain.store();
+                if request.domain != domain.id() {
+                    return #rt::dispatch::rejected(#rt::Error::ForeignStore);
+                }
+                if #rt::retry::Admission::closed(&db.watch) {
+                    return #rt::dispatch::rejected(#rt::Error::WouldBlock);
+                }
+                match request.args { #async_arms }
+            }
+        }
+        impl<B: #rt::Backend, const N: primitive::usize, P, D,
+             const Q: primitive::usize, T: #rt::spi::WakerPort<{ Q }>>
+            #rt::dispatch::AsyncWaitStore<T, { Q }>
+            for super::Stm<B, { N }, P, D, #rt::WaitRegistry<T, { Q }>>
+        where Self: #rt::dispatch::AsyncStore
+        {
+            fn registry(&self) -> &#rt::WaitRegistry<T, { Q }> { &self.watch }
+        }
+
         impl<'s, B: #rt::Backend, const N: primitive::usize, P, D, H> #rt::dispatch::Store
             for &'s super::Stm<B, { N }, P, D, H>
         where
             H: #rt::__core::marker::Sync + for<'t> #rt::retry::Watch<B::Tx<'t, { N }, #reads, #writes>>,
         {
-            type Backend = B;
-            type Context = super::Context<B, #reads, #writes>;
             type Request = Request<'s, B, { N }>;
-            type Reply = Reply;
-            type Failure = #rt::Error;
-
-            fn key_count(&self) -> primitive::usize { #keys }
-            fn context(&self) -> Self::Context { Self::Context::new() }
-            fn conflict_slot(cx: &Self::Context) -> #rt::__core::option::Option<primitive::usize> {
-                cx.last_conflict_slot()
-            }
+            #table
             fn run(
                 &self, cx: &mut Self::Context, request: Self::Request, policy: #rt::Policy,
             ) -> #rt::dispatch::Report<Self::Reply, Self::Failure> {
@@ -164,6 +225,15 @@ pub(super) fn call(
         .collect::<Vec<_>>();
     let slots = destinations(program);
     let copy = copy_impl(format_ident!("Packet"), rt);
+    let decode = quote! {
+        fn decode(output: super::#seal::Reply) -> Self::Output {
+            match output {
+                super::#seal::Reply::#tag(value) => value,
+                #[allow(unreachable_patterns)]
+                _ => #rt::__core::unreachable!("reply for a different transaction"),
+            }
+        }
+    };
     // Only the scheduler packet is Copy. A direct run still consumes Call.
     quote! {
         #[doc(hidden)]
@@ -183,6 +253,43 @@ pub(super) fn call(
             }
         }
 
+        #[derive(#rt::__core::marker::Copy, #rt::__core::clone::Clone)]
+        pub(super) struct OwnedPacket { #fields }
+        impl OwnedPacket {
+            pub(super) fn into_call<B: Backend, const N: primitive::usize, H>(
+                self, db: &B::Store<{ N }>, watch: H,
+            ) -> Call<'_, B, { N }, H> {
+                Call { db, watch, #(#args: self.#args,)* }
+            }
+        }
+        impl<B: Backend, const N: primitive::usize, C> Call<'_, B, { N }, C> {
+            fn prepared<T>(&self, packet: T) -> #rt::dispatch::Prepared<T> {
+                #rt::dispatch::Prepared::new(packet, WRITE_BOUND, &[#(self.#slots),*])
+            }
+        }
+        impl<B: Backend, const N: primitive::usize, P, D, H, C>
+            #rt::dispatch::AsyncCall<super::Stm<B, { N }, P, D, H>>
+            for Call<'_, B, { N }, C>
+        where
+            super::Stm<B, { N }, P, D, H>: #rt::dispatch::AsyncStore<
+                Request = super::#seal::AsyncRequest, Reply = super::#seal::Reply,
+            >,
+        {
+            type Output = #output;
+            fn prepare(
+                self, domain: &#rt::dispatch::Domain<super::Stm<B, { N }, P, D, H>>,
+            ) -> Result<#rt::dispatch::Prepared<super::#seal::AsyncRequest>, Error> {
+                if !ptr::eq(self.db, &domain.store().store) {
+                    return Err(Error::ForeignStore);
+                }
+                let packet = OwnedPacket { #(#args: self.#args,)* };
+                Ok(self.prepared(super::#seal::AsyncRequest::new(
+                    domain.id(), super::#seal::Args::#tag(packet),
+                )))
+            }
+            #decode
+        }
+
         impl<'s, B: Backend, const N: primitive::usize, P, D, H, C>
             #rt::dispatch::BoundCall<&'s super::Stm<B, { N }, P, D, H>>
             for Call<'s, B, { N }, C>
@@ -199,17 +306,9 @@ pub(super) fn call(
                     return Err(Error::ForeignStore);
                 }
                 let packet = Packet { db: self.db, #(#args: self.#args,)* };
-                Ok(#rt::dispatch::Prepared::new(
-                    super::#seal::Request::#tag(packet), WRITE_BOUND, &[#(self.#slots),*],
-                ))
+                Ok(self.prepared(super::#seal::Request::#tag(packet)))
             }
-            fn decode(output: super::#seal::Reply) -> Self::Output {
-                match output {
-                    super::#seal::Reply::#tag(value) => value,
-                    #[allow(unreachable_patterns)]
-                    _ => #rt::__core::unreachable!("reply for a different transaction"),
-                }
-            }
+            #decode
         }
     }
 }

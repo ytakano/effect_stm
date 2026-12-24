@@ -110,6 +110,7 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
     let mut requests = TokenStream::new();
     let mut replies = TokenStream::new();
     let mut arms = TokenStream::new();
+    let mut async_arms = TokenStream::new();
     // Keep order-dependent tags out of the public transaction modules.
     let mut calls = TokenStream::new();
     for (index, tx) in m.transactions.iter().enumerate() {
@@ -124,8 +125,51 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
             Args::#tag(#(#args),*) => #convert(super::#name::Call { db: request.db, #(#args,)* }
                 .run(cx, policy)).map(Reply::#tag),
         });
+        async_arms.extend(quote! {
+            Args::#tag(#(#args),*) => {
+                let result = super::#name::Call { db, #(#args,)* }.request(cx, policy);
+                #rt::retry::Request {
+                    report: #convert(result.report).map(Reply::#tag),
+                    retry: <S::Hook as #rt::dispatch::AsyncHook>::access(result.retry),
+                }
+            }
+        });
         let slots = destinations(&m.store, &tx.code);
+        let decode = quote! {
+            fn decode(output: Reply) -> Self::Output {
+                match output {
+                    Reply::#tag(value) => value,
+                    #[allow(unreachable_patterns)]
+                    _ => #rt::__core::unreachable!("reply for a different transaction"),
+                }
+            }
+        };
         calls.extend(quote! {
+            impl<S: super::__View> #rt::dispatch::AsyncCall<super::__Database<S>>
+                for super::#name::Call<'_, S>
+            where
+                super::__Database<S>: #rt::dispatch::AsyncStore<
+                    Request = AsyncRequest, Reply = Reply,
+                >,
+            {
+                type Output = #output;
+                fn prepare(
+                    self, domain: &#rt::dispatch::Domain<super::__Database<S>>,
+                ) -> __r<#rt::dispatch::Prepared<AsyncRequest>, #rt::Error> {
+                    if !#rt::__core::ptr::eq(self.db, domain.store()) {
+                        return __r::Err(#rt::Error::ForeignStore);
+                    }
+                    let request = AsyncRequest {
+                        domain: domain.id(),
+                        args: Args::#tag(#(self.#args),*),
+                    };
+                    __r::Ok(#rt::dispatch::Prepared::new(
+                        request, super::#name::WRITE_BOUND, &[#(#slots),*],
+                    ))
+                }
+                #decode
+            }
+
             impl<'a, S: super::__View> #rt::dispatch::BoundCall<&'a super::__Database<S>>
                 for super::#name::Call<'a, S>
             where
@@ -148,19 +192,27 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
                         request, super::#name::WRITE_BOUND, &[#(#slots),*],
                     ))
                 }
-                fn decode(output: Reply) -> Self::Output {
-                    match output {
-                        Reply::#tag(value) => value,
-                        #[allow(unreachable_patterns)]
-                        _ => #rt::__core::unreachable!("reply for a different transaction"),
-                    }
-                }
+                #decode
             }
         });
     }
     let attempt =
         quote!(<S::Storage as __c::Storage>::Tx<'t, { super::READ_BOUND }, { super::WRITE_BOUND }>);
     let choice = m.transactions.iter().any(|tx| !tx.branch_writes.is_empty());
+    let table = quote! {
+        type Backend = <S::Storage as __c::Storage>::Backend;
+        type Context = super::Context<Self::Backend>;
+        type Reply = Reply;
+        type Failure = #failure;
+
+        fn key_count(&self) -> __p::usize {
+            if super::WRITE_BOUND == 0 { 1 } else { super::FIXED_CELLS }
+        }
+        fn context(&self) -> Self::Context { Self::Context::new() }
+        fn conflict_slot(cx: &Self::Context) -> #rt::__core::option::Option<__p::usize> {
+            cx.last_conflict_slot() #normalize
+        }
+    };
     let branch = choice.then(|| quote!(for<'t> #attempt: #rt::BranchWrites,));
     quote! {
         mod __dispatch {
@@ -172,6 +224,12 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
             #[derive(#rt::__core::marker::Copy, #rt::__core::clone::Clone)]
             #[allow(clippy::large_enum_variant, reason = "fixed-size mailboxes cannot box replies")]
             pub enum Reply { #replies }
+
+            #[derive(#rt::__core::marker::Copy, #rt::__core::clone::Clone)]
+            pub struct AsyncRequest {
+                domain: __p::u64,
+                args: Args,
+            }
 
             pub struct Request<'a, S: super::__View> {
                 db: &'a super::__Database<S>,
@@ -185,25 +243,44 @@ pub(super) fn store(m: &Module, rt: &TokenStream) -> TokenStream {
 
             #growth
             #calls
+            impl<S: super::__View> #rt::dispatch::AsyncStore for super::__Database<S>
+            where
+                super::__Database<S>: #rt::__core::marker::Sync,
+                S::Hook: #rt::dispatch::AsyncHook + for<'t> #rt::retry::Watch<#attempt>,
+                #branch
+            {
+                type Request = AsyncRequest;
+                #table
+                fn wake_all(&self) { #rt::Notify::notify(&self.1) }
+                fn request(
+                    domain: &#rt::dispatch::Domain<Self>, cx: &mut Self::Context,
+                    request: Self::Request, policy: #rt::Policy,
+                ) -> #rt::retry::Request<#rt::dispatch::Report<Self::Reply, Self::Failure>> {
+                    let db = domain.store();
+                    if request.domain != domain.id() {
+                        return #rt::dispatch::rejected(#rt::Error::ForeignStore);
+                    }
+                    if #rt::retry::Admission::closed(&db.1) {
+                        return #rt::dispatch::rejected(#rt::Error::WouldBlock);
+                    }
+                    match request.args { #async_arms }
+                }
+            }
+            impl<S: __c::Storage, const Q: __p::usize, P: #rt::spi::WakerPort<{Q}>>
+                #rt::dispatch::AsyncWaitStore<P, {Q}> for super::__Database<super::__Waiting<S,P,{Q}>>
+            where Self: #rt::dispatch::AsyncStore
+            {
+                fn registry(&self) -> &#rt::WaitRegistry<P, {Q}> { &self.1 }
+            }
+
             impl<'a, S: super::__View> #rt::dispatch::Store for &'a super::__Database<S>
             where
                 super::__Database<S>: #rt::__core::marker::Sync,
                 for<'t> S::Hook: #rt::retry::Watch<#attempt>,
                 #branch
             {
-                type Backend = <S::Storage as __c::Storage>::Backend;
-                type Context = super::Context<Self::Backend>;
                 type Request = Request<'a, S>;
-                type Reply = Reply;
-                type Failure = #failure;
-
-                fn key_count(&self) -> __p::usize {
-                    if super::WRITE_BOUND == 0 { 1 } else { super::FIXED_CELLS }
-                }
-                fn context(&self) -> Self::Context { Self::Context::new() }
-                fn conflict_slot(cx: &Self::Context) -> #rt::__core::option::Option<__p::usize> {
-                    cx.last_conflict_slot() #normalize
-                }
+                #table
                 fn run(
                     &self, cx: &mut Self::Context, request: Self::Request, policy: #rt::Policy,
                 ) -> #rt::dispatch::Report<Self::Reply, Self::Failure> {
@@ -289,5 +366,25 @@ fn growth(rt: &TokenStream) -> TokenStream {
         }
         #plain
         #waiting
+        impl<S: super::__View> #rt::segmented::AsyncGrowthStore for super::__Database<S>
+        where
+            Self: #rt::dispatch::AsyncStore<Failure = #rt::dispatch::GrowableError<Shortage>>,
+            S::Hook: #rt::Notify,
+            S::Storage: #rt::segmented::WaitGrowStep<S::Hook>,
+        {
+            type Shortage = Shortage;
+            type Manager<const R: __p::usize, const W: __p::usize> =
+                <S::Storage as #rt::segmented::WaitGrow<S::Hook>>::Manager<R, W>;
+            type GrowthFailure<'a> =
+                <S::Storage as #rt::segmented::WaitGrowStep<S::Hook>>::Failure<'a> where Self: 'a;
+            fn grow_once<'a, const R: __p::usize, const W: __p::usize>(
+                &'a self, shortage: Self::Shortage, manager: &mut Self::Manager<R,W>,
+                allow_addition: __p::bool,
+            ) -> #rt::segmented::GrowthStep<Self::GrowthFailure<'a>> {
+                #rt::segmented::WaitGrowStep::wait_grow_once::<R,W>(
+                    &self.0, &self.1, #rt::__core::convert::Into::into(shortage), manager, allow_addition,
+                )
+            }
+        }
     }
 }

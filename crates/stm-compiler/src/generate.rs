@@ -748,7 +748,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
                 self.request(cx,policy).report
             }
 
-            fn request<const R: primitive::usize, const W: primitive::usize>(
+            pub(super) fn request<const R: primitive::usize, const W: primitive::usize>(
                 &self, cx:&mut #cx, policy:Policy,
             ) -> #runtime::retry::Request<#report, <H as #runtime::retry::Admission>::Dependency> #watch {
                 if policy.instruction_budget() >= #k {
