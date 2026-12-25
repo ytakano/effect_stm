@@ -202,6 +202,10 @@ mod pins {
     }
 
     fn check<B: SegmentedBackend>(expected: usize) {
+        check_target::<B>(expected, 2);
+    }
+
+    fn check_target<B: SegmentedBackend>(expected: usize, target: usize) {
         let store = B::init([10]);
         let cells = [20, 30, 40].map(B::init_cell);
         let mut cx = B::scratch::<3, 4>();
@@ -211,7 +215,7 @@ mod pins {
             assert_eq!(tx.read(3), Ok(40));
             tx.write(0, 101).unwrap();
             tx.write(1, 102).unwrap();
-            tx.write(2, 103).unwrap();
+            tx.write(target, 103).unwrap();
             if abort {
                 assert_eq!(tx.write(4, 104), Err(Fault::OutOfBounds));
                 tx.abort();
@@ -224,7 +228,9 @@ mod pins {
             assert!(!LATE_ACCESS.load(SeqCst));
         }
         assert_eq!(B::into_values(store), [101]);
-        assert_eq!(cells.map(B::into_value), [102, 103, 40]);
+        let mut image = [102, 30, 40];
+        image[target - 1] = 103;
+        assert_eq!(cells.map(B::into_value), image);
     }
 
     #[test]
@@ -258,8 +264,18 @@ mod pins {
             impl stm_spi::VersionGroups for Shared {
                 const NODE_HEADS: &'static [usize] = &[0, 0, 2];
             }
-            // Two logical values, plus their one common lock.
-            check::<<crate::GroupedSsStm<Shared> as model::FixedFixture>::Instrumented<Trace>>(3);
+            // The common lock reuses the first logical value's pin.
+            check::<<crate::GroupedSsStm<Shared> as model::FixedFixture>::Instrumented<Trace>>(2);
+
+            struct MissingHead;
+            impl stm_spi::VersionGroups for MissingHead {
+                const NODE_HEADS: &'static [usize] = &[0, 1, 1];
+            }
+            // Write cells 1 and 3. Head 2 needs its own pin, so the
+            // fallback resolves the two values and both locks separately.
+            check_target::<
+                <crate::GroupedSsStm<MissingHead> as model::FixedFixture>::Instrumented<Trace>,
+            >(4, 3);
         }
         versioned!(Norec, 2);
         versioned!(Dctl, 2);
