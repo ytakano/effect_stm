@@ -65,6 +65,11 @@ impl ContainerHash {
                     self.steps(body)?;
                     self.write_str(" }")?;
                 }
+                Step::Repeat { count, limit, body } => {
+                    write!(self, "Repeat {{ count: {count}, limit: {limit}, body: ")?;
+                    self.steps(body)?;
+                    self.write_str(" }")?;
+                }
                 Step::Inline { body, output } => {
                     self.write_str("Inline { body: ")?;
                     self.steps(body)?;

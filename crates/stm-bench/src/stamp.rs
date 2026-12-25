@@ -37,6 +37,8 @@ enum Fault {
     Stopped,
     Starved,
     Stm(stm::Error),
+    #[cfg(feature = "version-groups")]
+    Shared(stm::containers::Failure),
 }
 type Step<T> = std::result::Result<T, Fault>;
 
@@ -95,12 +97,31 @@ impl<S: Store<Failure = stm::Error> + Copy> Executor<'_, S> {
     }
 }
 
-macro_rules! transact {
-    ($client:expr,$meter:expr,|$db:ident| $bind:expr,|$cells:ident| $body:expr $(,)?) => {{
+// Both DSLs apply the same request limit and application-level resubmission.
+macro_rules! measured_request {
+    ($meter:expr, |$start:ident| $issue:expr) => {{
         let mut retries = 0;
         loop {
-            let start = $meter.begin()?;
-            let response = if let Executor::Mutex(lock) = &$client.engine {
+            let $start = $meter.begin()?;
+            let response = $issue;
+            $meter.record($start, &response)?;
+            match response.report.result {
+                Ok(v) => break Ok(v),
+                Err(stm::Error::RetryLimit { .. }) if retries < 16384 => {
+                    retries += 1;
+                    $meter.backoff(retries);
+                }
+                Err(stm::Error::RetryLimit { .. }) => break Err(Fault::Starved),
+                Err(e) => break Err(Fault::Stm(e)),
+            }
+        }
+    }};
+}
+
+macro_rules! transact {
+    ($client:expr,$meter:expr,|$db:ident| $bind:expr,|$cells:ident| $body:expr $(,)?) => {{
+        measured_request!($meter, |start| {
+            if let Executor::Mutex(lock) = &$client.engine {
                 let mut guard = lock.lock().map_err(|_| Fault::Invalid)?;
                 let $cells: &mut [u32] = &mut guard;
                 let output = $body;
@@ -120,18 +141,42 @@ macro_rules! transact {
                 $client
                     .engine
                     .issue($db, $bind.map_err(Fault::Stm)?, start.is_some(), BUDGET)?
-            };
-            $meter.record(start, &response)?;
-            match response.report.result {
-                Ok(v) => break Ok(v),
-                Err(stm::Error::RetryLimit { .. }) if retries < 16384 => {
-                    retries += 1;
-                    $meter.backoff(retries);
-                }
-                Err(stm::Error::RetryLimit { .. }) => break Err(Fault::Starved),
-                Err(e) => break Err(Fault::Stm(e)),
             }
-        }
+        })
+    }};
+}
+
+#[cfg(feature = "version-groups")]
+fn grouped_failure(failure: stm::containers::Failure) -> Fault {
+    Fault::Shared(failure)
+}
+
+#[cfg(feature = "version-groups")]
+macro_rules! grouped_transact {
+    ($meter:expr, $cx:expr, $budget:expr, $bind:expr $(,)?) => {{
+        measured_request!($meter, |_start| {
+            let report = $bind
+                .map_err(grouped_failure)?
+                .run($cx, policy($budget))
+                .into_dispatch();
+            let result = match report.result {
+                Ok(v) => Ok(v),
+                Err(stm::dispatch::SharedError::Stm(error)) => Err(error),
+                Err(stm::dispatch::SharedError::Container(error)) => {
+                    return Err(grouped_failure(error));
+                }
+            };
+            Response {
+                report: Report {
+                    result,
+                    attempts: report.attempts,
+                    conflicts: report.conflicts,
+                },
+                role: Role::Solo,
+                eligible: false,
+                wait: None,
+            }
+        })
     }};
 }
 
@@ -152,6 +197,8 @@ macro_rules! stamp_app {
                 "dcotl" => run_with::<Dcotl>(case, env),
                 "2plsf" => run_with::<TwoPlsf>(case, env),
                 "multiverse" => run_with::<Multiverse>(case, env),
+                #[cfg(feature = "version-groups")]
+                "ss-grouped" if matches!(case.app.as_str(), "vacation" | "intruder") => run_with::<SsStm>(case, env),
                 "ss" | "ss-single" | "ss-multi" => run_with::<SsStm>(case, env),
                 _ => bail!("unknown engine"),
             }
@@ -239,11 +286,62 @@ mod labyrinth;
 mod mt;
 mod vacation;
 
+// Both STAMP modules share entire rows without fixed exceptions. Read
+// the actual compiler output outside timing and reject a changed layout.
+#[cfg(feature = "version-groups")]
+fn group_coverage<M: stm::spi::VersionGroups, const N: usize>() -> (usize, usize) {
+    assert!(M::FIXED.is_empty());
+    let mut used = [false; N];
+    let mut groups = 0;
+    for family in M::FAMILIES {
+        assert!(family.columns.len() > 1);
+        for row in 0..family.rows {
+            for &(base, stride) in family.columns {
+                assert!(!std::mem::replace(&mut used[base + row * stride], true));
+            }
+            groups += 1;
+        }
+    }
+    (groups, used.iter().filter(|&&v| v).count())
+}
+
+#[cfg(feature = "version-groups")]
+fn run_grouped(case: &Case, env: &Env) -> Result<Row> {
+    let (mut row, coverage, expected) = match case.app.as_str() {
+        // These ports allow independent writes and have no closed shared layout.
+        "vacation" => (vacation::run(case, env)?, (0, 0), (0, 0)),
+        "intruder" => (intruder::run(case, env)?, (0, 0), (0, 0)),
+        "labyrinth" => (
+            labyrinth::grouped::run(case, env)?,
+            labyrinth::grouped::coverage(),
+            (378, 3024),
+        ),
+        "kmeans" => (
+            kmeans::grouped::run(case, env)?,
+            kmeans::grouped::coverage(),
+            (40, 680),
+        ),
+        _ => bail!("unknown application"),
+    };
+    ensure!(
+        coverage == expected,
+        "unexpected inferred groups {coverage:?}"
+    );
+    row.details["backend"] = serde_json::json!(if coverage.0 == 0 { "ss" } else { "ss-grouped" });
+    row.details["version_groups"] = serde_json::json!(coverage.0);
+    row.details["grouped_words"] = serde_json::json!(coverage.1);
+    Ok(row)
+}
+
 fn run(case: &Case, env: &Env) -> Result<Row> {
     ensure!(
         case.variant < 2 && matches!(case.workers, 1 | 3 | 5 | 7) && case.workers <= env.cpus.len(),
         "invalid dimensions"
     );
+    #[cfg(feature = "version-groups")]
+    if case.engine == "ss-grouped" {
+        return run_grouped(case, env);
+    }
     match case.app.as_str() {
         "vacation" => vacation::run(case, env),
         "kmeans" => kmeans::run(case, env),

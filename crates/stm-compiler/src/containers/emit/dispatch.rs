@@ -22,7 +22,7 @@ fn destinations(store: &Store, code: &[Step]) -> Vec<usize> {
         use Method::*;
         for step in code.iter().rev() {
             match step {
-                Step::If { body, .. } | Step::Inline { body, .. } => {
+                Step::If { body, .. } | Step::Repeat { body, .. } | Step::Inline { body, .. } => {
                     visit(store, body, direct, bases, dynamic);
                 }
                 Step::OrElse { left, right, .. } => {

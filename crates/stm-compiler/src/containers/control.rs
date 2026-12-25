@@ -137,10 +137,10 @@ impl<'a> Builder<'a> {
                 self.bind(id.clone(), r)?;
                 input.parse::<Token![;]>()?;
                 if mutable {
-                    self.unroll(input, depth, Some(&id))?;
+                    self.for_loop(input, depth, Some(&id))?;
                 }
             } else if input.peek(Token![for]) {
-                self.unroll(input, depth, None)?;
+                self.for_loop(input, depth, None)?;
             } else if input.peek(Ident) && input.peek2(Token![=]) && !input.peek2(Token![==]) {
                 let id = name(input)?;
                 if carry.take() != Some(&id) {
@@ -281,7 +281,7 @@ impl<'a> Builder<'a> {
         )
     }
 
-    fn unroll(&mut self, input: ParseStream, depth: usize, carry: Option<&Ident>) -> Result<()> {
+    fn for_loop(&mut self, input: ParseStream, depth: usize, carry: Option<&Ident>) -> Result<()> {
         if self.in_loop {
             return Err(input.error("nested loops are not supported"));
         }
@@ -292,6 +292,12 @@ impl<'a> Builder<'a> {
             return Err(input.error("loop must start at zero"));
         }
         input.parse::<Token![..]>()?;
+        if input.peek(Ident) {
+            if carry.is_some() {
+                return Err(input.error("bounded loops do not support a mutable carry"));
+            }
+            return self.bounded_loop(input, depth, index);
+        }
         let count = number(input)?;
         if !(1..=32).contains(&count) {
             return Err(input.error("expected loop bound in 1..=32"));
@@ -314,6 +320,50 @@ impl<'a> Builder<'a> {
         }
         body.parse::<TokenStream>()?;
         self.in_loop = false;
+        Ok(())
+    }
+
+    fn bounded_loop(&mut self, input: ParseStream, depth: usize, index: Ident) -> Result<()> {
+        let marker = name(input)?;
+        if marker != "bounded" {
+            return Err(Error::new(marker.span(), "expected bounded(count, MAX)"));
+        }
+        let args;
+        parenthesized!(args in input);
+        let count = self.value_expr(&args, 0, depth)?;
+        self.expect(count, WORD, marker.span())?;
+        args.parse::<Token![,]>()?;
+        let at = args.span();
+        let limit = number(&args)?;
+        if !(1..=stm_ir::repeat::MAX_ITERATIONS).contains(&limit) {
+            return Err(Error::new(at, "expected loop bound in 1..=32768"));
+        }
+        if !args.is_empty() {
+            return Err(args.error("expected end of bounded(count, MAX)"));
+        }
+
+        let body;
+        braced!(body in input);
+        let scope = self.bindings.len();
+        let base = self.types.len();
+        let outer = std::mem::take(&mut self.code);
+        self.in_loop = true;
+        self.types.push(WORD);
+        self.constants.resize(base + 1, ConstantValue::Unknown);
+        self.components += 1;
+        self.bind(index, base)?;
+        if matches!(
+            self.shared_block(&body, depth + 1, Block::Statements, None)?,
+            Flow::Exit
+        ) {
+            return Err(body.error("unconditional exit from loop body"));
+        }
+        self.in_loop = false;
+        self.leave_scope(scope);
+        self.types.truncate(base);
+        self.constants.truncate(base);
+        let body = std::mem::replace(&mut self.code, outer);
+        self.push(Step::Repeat { count, limit, body }, Ty::Unit, marker.span())?;
         Ok(())
     }
 

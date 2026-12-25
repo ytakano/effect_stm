@@ -360,6 +360,17 @@ fn hosted_begin_and_overflow_are_accounted_for_even_on_failure() {
         s.verify_shared(&[U], U, &[Param(0), scan(), scan(), Retry])
             .is_none()
     );
+    for limit in [2, 32768] {
+        let repeated = Repeat {
+            count: 0,
+            limit,
+            body: vec![scan()],
+        };
+        assert!(
+            s.verify_shared(&[U], U, &[Param(0), repeated, Return(0)])
+                .is_none()
+        );
+    }
     let choice = |exit| {
         let branches = OrElse {
             left: vec![scan(), exit],
@@ -477,4 +488,31 @@ fn small_integer_operations_preserve_width_and_require_u32_shift_counts() {
     };
     assert!(valid(128));
     assert!(!valid(130));
+}
+
+#[test]
+fn retained_loops_confine_the_index_and_reject_invalid_operands() {
+    let s = store();
+    let repeat = |limit, body| Repeat {
+        count: 0,
+        limit,
+        body,
+    };
+    let verify = |ty, step, output| s.verify_shared(&[ty], U, &[Param(0), step, Return(output)]);
+    let copy = || vec![index(0, 1), call(0, Method::Write, &[2, 1])];
+    let cost = verify(U, repeat(3, copy()), 0).unwrap();
+    assert_eq!((cost.reads, cost.writes, cost.ticks), (0, 3, 14));
+    assert_eq!(
+        cost.temp_words,
+        verify(U, repeat(1, copy()), 0).unwrap().temp_words
+    );
+    assert!(verify(U, repeat(0, copy()), 0).is_none());
+    assert!(verify(U, repeat(32769, copy()), 0).is_none());
+    assert!(verify(B, repeat(1, copy()), 0).is_none());
+    assert!(verify(U, repeat(3, copy()), 1).is_none());
+    assert!(verify(U, repeat(3, copy()), 2).is_none());
+    assert!(verify(U, repeat(3, vec![Return(1)]), 0).is_none());
+    assert!(verify(U, repeat(3, vec![repeat(1, copy())]), 0).is_none());
+    assert!(verify(U, repeat(3, vec![index(0, 1)]), 0).is_none());
+    assert!(verify(U, repeat(3, vec![index(0, 2)]), 0).is_none());
 }

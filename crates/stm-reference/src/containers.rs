@@ -642,6 +642,12 @@ pub trait Observer {
 
 impl Observer for () {}
 
+#[derive(Default, Clone, Copy)]
+struct Scope {
+    depth: usize,
+    in_loop: bool,
+}
+
 enum Exit {
     Continue,
     Return(Ty, Value),
@@ -878,8 +884,14 @@ impl<'a> Model<'a> {
         }
         let mut pending = self.clone();
         let mut regs = Vec::with_capacity(code.len());
-        let Exit::Return(_, value) =
-            pending.block(signature, code, inputs, observer, &mut regs, 0)?
+        let Exit::Return(_, value) = pending.block(
+            signature,
+            code,
+            inputs,
+            observer,
+            &mut regs,
+            Scope::default(),
+        )?
         else {
             return Err(Failure::Invalid.into());
         };
@@ -894,11 +906,15 @@ impl<'a> Model<'a> {
         inputs: &[Value],
         observer: &mut impl Observer,
         regs: &mut Vec<(Ty, Value)>,
-        depth: usize,
+        scope: Scope,
     ) -> std::result::Result<Exit, BodyExit<Failure>> {
-        if depth >= MAX_EXPRESSION_DEPTH {
+        if scope.depth >= MAX_EXPRESSION_DEPTH {
             return Err(Failure::Invalid.into());
         }
+        let nested = Scope {
+            depth: scope.depth + 1,
+            ..scope
+        };
         let defs = self.schema.definitions();
         for step in code {
             if !matches!(step, Step::Param(_)) {
@@ -1027,8 +1043,34 @@ impl<'a> Model<'a> {
                 Step::If { condition, body } => {
                     if reg(*condition)?.1.boolean()? {
                         let base = regs.len();
-                        let exit =
-                            self.block(signature, body, inputs, observer, regs, depth + 1)?;
+                        let exit = self.block(signature, body, inputs, observer, regs, nested)?;
+                        regs.truncate(base);
+                        if !matches!(exit, Exit::Continue) {
+                            return Ok(exit);
+                        }
+                    }
+                    unit
+                }
+                Step::Repeat { count, limit, body } => {
+                    if scope.in_loop
+                        || self.schema.shared_layout().is_none()
+                        || !(1..=stm_ir::repeat::MAX_ITERATIONS).contains(limit)
+                    {
+                        return Err(Failure::Invalid.into());
+                    }
+                    let count = reg(*count)?.1.word()?;
+                    if count > *limit {
+                        return Err(Failure::Stm(Fault::OutOfBounds).into());
+                    }
+                    let base = regs.len();
+                    let nested = Scope {
+                        in_loop: true,
+                        ..nested
+                    };
+                    for i in 0..count {
+                        observer.tick()?;
+                        regs.push((WORD, Value::U32(i)));
+                        let exit = self.block(signature, body, inputs, observer, regs, nested)?;
                         regs.truncate(base);
                         if !matches!(exit, Exit::Continue) {
                             return Ok(exit);
@@ -1038,7 +1080,7 @@ impl<'a> Model<'a> {
                 }
                 Step::Inline { body, output } => {
                     let base = regs.len();
-                    let exit = self.block(signature, body, inputs, observer, regs, depth + 1)?;
+                    let exit = self.block(signature, body, inputs, observer, regs, nested)?;
                     regs.truncate(base);
                     match exit {
                         Exit::Return(ty, value) if ty == *output => (ty, value),
@@ -1056,12 +1098,12 @@ impl<'a> Model<'a> {
                     let base = regs.len();
                     let entry = self.fields.clone();
                     observer.branch(BranchEvent::Enter);
-                    let mut result = self.block(signature, left, inputs, observer, regs, depth + 1);
+                    let mut result = self.block(signature, left, inputs, observer, regs, nested);
                     regs.truncate(base);
                     let selected = if matches!(result, Err(BodyExit::Retry)) {
                         self.fields.clone_from(&entry);
                         observer.branch(BranchEvent::RestoreLeft);
-                        result = self.block(signature, right, inputs, observer, regs, depth + 1);
+                        result = self.block(signature, right, inputs, observer, regs, nested);
                         regs.truncate(base);
                         BranchEvent::SelectRight
                     } else {
@@ -1118,7 +1160,7 @@ impl<'a> Model<'a> {
                             .zip(fields)
                             .map(|((_, t), v)| (Ty::Value(*t), v)),
                     );
-                    let exit = self.block(signature, arm, inputs, observer, regs, depth + 1)?;
+                    let exit = self.block(signature, arm, inputs, observer, regs, nested)?;
                     regs.truncate(base);
                     match exit {
                         Exit::Return(..) => return Ok(exit),

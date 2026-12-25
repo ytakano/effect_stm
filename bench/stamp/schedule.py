@@ -53,6 +53,23 @@ def groups() -> list[list[dict]]:
     return result
 
 
+def version_groups():
+    """Keep the direct SS-STM cases, including the three-mode timing blocks."""
+    return [[dict(c, engine="ss-grouped") for c in group if c["engine"] == "ss"]
+            for group in groups() if any(c["engine"] == "ss" for c in group)]
+
+
+def check_backend(row):
+    expected = {
+        "vacation": ("ss", 0, 0), "intruder": ("ss", 0, 0),
+        "labyrinth": ("ss-grouped", 378, 3024), "kmeans": ("ss-grouped", 40, 680),
+    }
+    details = row["details"]
+    observed = (details["backend"], details["version_groups"], details["grouped_words"])
+    if observed != expected[row["case"]["app"]]:
+        raise ValueError("wrong SS-STM version group coverage")
+
+
 def _ratio(a, b):
     return None if a is None or not b else a / b
 

@@ -425,3 +425,26 @@ fn an_early_helper_return_cannot_merge_a_skipped_write_with_its_caller() {
         &[0, 1, 1],
     );
 }
+
+#[test]
+fn retained_iterations_group_same_index_writes_only_inside_their_region() {
+    check(
+        quote! {
+            pub mod m {
+                pub shared { a: [u32; 2], b: [u32; 2], c: [u32; 2], d: u32, e: u32 }
+                pub transaction put(n: u32) -> u32 {
+                    write(d, 1);
+                    for i in 0..bounded(n, 2) {
+                        write(a[i], 1);
+                        write(b[i], 2);
+                        if i == 1 { return i; }
+                        write(c[i], 3);
+                    }
+                    write(e, 4);
+                    n
+                }
+            }
+        },
+        &[0, 1, 0, 1, 4, 5, 6, 7],
+    );
+}

@@ -5,6 +5,9 @@ use super::*;
 use std::collections::VecDeque;
 use std::ops::Range;
 
+#[cfg(feature = "version-groups")]
+pub(super) mod grouped;
+
 const INPUTS: [(&str, usize, usize); 2] = [
     (
         include_str!("../../../../bench/stamp/inputs/labyrinth/random-x32-y32-z3-n96.txt"),
@@ -356,11 +359,11 @@ impl App {
         }
     }
 
-    fn work<B: Backend>(
+    fn work(
         &self,
         id: usize,
         local: &mut Local,
-        client: &mut Client<'_, '_, B>,
+        client: &mut impl Grid,
         meter: &mut Meter,
     ) -> Result<(), Fault> {
         local.results.clear();
@@ -372,33 +375,10 @@ impl App {
         let mut routed = 0;
         let limit = self.jobs.len() as u32;
         while meter.poll() {
-            let index = transact!(
-                client,
-                meter,
-                |db| tx::pop::bind(db, db.values().at(HEAD).unwrap(), limit),
-                |cells| {
-                    let next = cells[HEAD];
-                    if next < limit {
-                        cells[HEAD] += 1;
-                    }
-                    next
-                }
-            )?;
+            let index = client.pop(meter, limit)?;
             if index == limit {
                 // A fixed slot replaces the global list of worker path vectors.
-                transact!(
-                    client,
-                    meter,
-                    |db| tx::stamp_reset::bind(
-                        db,
-                        db.values().at(PUBLISHED + id).unwrap(),
-                        routed + 1
-                    ),
-                    |cells| {
-                        cells[PUBLISHED + id] = routed + 1;
-                        0
-                    }
-                )?;
+                client.publish(meter, id, routed + 1)?;
                 break;
             }
             let index = index as usize;
@@ -414,13 +394,7 @@ impl App {
                 local.searches += 1;
                 let words = local.costs.len().div_ceil(32);
                 for i in (0..words).step_by(8) {
-                    let b = transact!(
-                        client,
-                        meter,
-                        |db| tx::copy_grid::bind(db, db.values().slice(i).unwrap()),
-                        |cells| { block(&cells[i..]) }
-                    )?;
-                    local.grid[i..i + 8].copy_from_slice(&[b.a, b.b, b.c, b.d, b.e, b.f, b.g, b.h]);
+                    local.grid[i..i + 8].copy_from_slice(&client.copy_grid(meter, i)?);
                 }
                 if !self.search(local, job)? {
                     break false;
@@ -569,19 +543,59 @@ impl Local {
     }
 }
 
-fn commit_path<B: Backend>(
-    id: usize,
-    local: &mut Local,
-    client: &mut Client<'_, '_, B>,
-    meter: &mut Meter,
-) -> Result<bool, Fault> {
-    let base = WORDS + STAGE * id;
-    let count = local.pack();
-    for i in (0..2 * count).step_by(8) {
-        let start = base + i;
-        let chunk = &local.pairs[i..i + 8];
+// Both layouts use the same transaction boundaries and worker-owned slots.
+// Candidate offsets are in eight-word blocks, relative to the staging area.
+trait Grid {
+    fn pop(&mut self, meter: &mut Meter, limit: u32) -> Step<u32>;
+    fn publish(&mut self, meter: &mut Meter, id: usize, value: u32) -> Step<()>;
+    fn copy_grid(&mut self, meter: &mut Meter, start: usize) -> Step<[u32; 8]>;
+    fn stage(&mut self, meter: &mut Meter, row: usize, chunk: &[u32]) -> Step<()>;
+    fn reserve(&mut self, meter: &mut Meter, first: usize, count: usize) -> Step<bool>;
+}
+
+impl<B: Backend> Grid for Client<'_, '_, B> {
+    fn pop(&mut self, meter: &mut Meter, limit: u32) -> Step<u32> {
         transact!(
-            client,
+            self,
+            meter,
+            |db| tx::pop::bind(db, db.values().at(HEAD).unwrap(), limit),
+            |cells| {
+                let next = cells[HEAD];
+                if next < limit {
+                    cells[HEAD] += 1;
+                }
+                next
+            }
+        )
+    }
+
+    fn publish(&mut self, meter: &mut Meter, id: usize, value: u32) -> Step<()> {
+        transact!(
+            self,
+            meter,
+            |db| tx::stamp_reset::bind(db, db.values().at(PUBLISHED + id).unwrap(), value),
+            |cells| {
+                cells[PUBLISHED + id] = value;
+                0
+            }
+        )?;
+        Ok(())
+    }
+
+    fn copy_grid(&mut self, meter: &mut Meter, start: usize) -> Step<[u32; 8]> {
+        let b = transact!(
+            self,
+            meter,
+            |db| tx::copy_grid::bind(db, db.values().slice(start).unwrap()),
+            |cells| { block(&cells[start..]) }
+        )?;
+        Ok([b.a, b.b, b.c, b.d, b.e, b.f, b.g, b.h])
+    }
+
+    fn stage(&mut self, meter: &mut Meter, row: usize, chunk: &[u32]) -> Step<()> {
+        let start = WORDS + 8 * row;
+        transact!(
+            self,
             meter,
             |db| tx::stage::bind(db, db.values().slice(start).unwrap(), block(chunk)),
             |cells| {
@@ -589,18 +603,37 @@ fn commit_path<B: Backend>(
                 0
             }
         )?;
+        Ok(())
     }
-    transact!(
-        client,
-        meter,
-        |db| tx::reserve::bind(
-            db,
-            db.values().slice(0).unwrap(),
-            db.values().slice(base).unwrap(),
-            count as u32
-        ),
-        |cells| { reserve_locked(cells, base, count) }
-    )
+
+    fn reserve(&mut self, meter: &mut Meter, first: usize, count: usize) -> Step<bool> {
+        let base = WORDS + 8 * first;
+        transact!(
+            self,
+            meter,
+            |db| tx::reserve::bind(
+                db,
+                db.values().slice(0).unwrap(),
+                db.values().slice(base).unwrap(),
+                count as u32
+            ),
+            |cells| { reserve_locked(cells, base, count) }
+        )
+    }
+}
+
+fn commit_path(
+    id: usize,
+    local: &mut Local,
+    client: &mut impl Grid,
+    meter: &mut Meter,
+) -> Step<bool> {
+    let first = (STAGE / 8) * id;
+    let count = local.pack();
+    for i in (0..2 * count).step_by(8) {
+        client.stage(meter, first + i / 8, &local.pairs[i..i + 8])?;
+    }
+    client.reserve(meter, first, count)
 }
 
 #[cfg(test)]

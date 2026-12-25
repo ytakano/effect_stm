@@ -50,9 +50,12 @@ impl ConstantValue {
     /// Control-flow joins keep their dynamic checks.
     pub fn returned(code: &[Step], registers: &[Self]) -> Self {
         if let Some((Step::Return(i), body)) = code.split_last()
-            && !body
-                .iter()
-                .any(|s| matches!(s, Step::If { .. } | Step::Match { .. }))
+            && !body.iter().any(|s| {
+                matches!(
+                    s,
+                    Step::If { .. } | Step::Match { .. } | Step::Repeat { .. }
+                )
+            })
         {
             return registers.get(*i).cloned().unwrap_or_default();
         }
@@ -134,6 +137,13 @@ pub struct Emission {
     pub branch_writes: Vec<u32>,
 }
 
+// Keep savepoints in emission order. Their sizes can only be finalized
+// after computing how many writes precede the last iteration of a loop.
+struct Savepoint {
+    parent: Option<usize>,
+    writes: Option<u32>,
+}
+
 struct Verifier<'a> {
     store: &'a Store,
     values: Values,
@@ -146,9 +156,9 @@ struct Verifier<'a> {
     stops: Path,
     retries: Path,
     cells: u32,
-    saved: u32,
-    peak_saved: u32,
-    branch_writes: Vec<u32>,
+    in_loop: bool,
+    active: Option<usize>,
+    savepoints: Vec<Savepoint>,
     arithmetic: Vec<Ty>,
 }
 
@@ -238,9 +248,9 @@ impl Store {
             stops: Path::default(),
             retries: Path::default(),
             cells,
-            saved: 0,
-            peak_saved: 0,
-            branch_writes: Vec::new(),
+            in_loop: false,
+            active: None,
+            savepoints: Vec::new(),
             arithmetic: Vec::new(),
         };
         for (i, &ty) in args.iter().enumerate() {
@@ -262,14 +272,24 @@ impl Store {
         let mut bounds = paths.0?;
         bounds.reads = bounds.reads.min(cells);
         bounds.writes = bounds.writes.min(cells);
+        let mut saved = Vec::<u32>::new();
+        let mut branch_writes = Vec::new();
+        for frame in v.savepoints {
+            branch_writes.push(frame.writes.unwrap_or(0));
+            let outer = frame.parent.map_or(0, |i| saved[i]);
+            saved.push(match frame.writes {
+                Some(writes) => outer.checked_add(BRANCH_FRAME_WORDS)?.checked_add(writes)?,
+                None => 0,
+            });
+        }
         bounds.temp_words = bounds
             .temp_words
             .checked_add(v.register_words)?
-            .checked_add(v.peak_saved)?;
+            .checked_add(saved.into_iter().max().unwrap_or(0))?;
         Some(Emission {
             bounds,
             arithmetic: v.arithmetic,
-            branch_writes: v.branch_writes,
+            branch_writes,
         })
     }
 }
@@ -335,13 +355,9 @@ impl Verifier<'_> {
         depth: usize,
     ) -> Option<Flow> {
         self.store.shared_layout()?;
-        let writes = entry.0.map_or(0, |b| b.writes.min(self.cells));
-        self.branch_writes.push(writes);
-        let saved = self.saved;
-        if entry.0.is_some() {
-            self.saved = saved.checked_add(BRANCH_FRAME_WORDS)?.checked_add(writes)?;
-            self.peak_saved = self.peak_saved.max(self.saved);
-        }
+        let parent = self.active.replace(self.savepoints.len());
+        let writes = entry.0.map(|b| b.writes.min(self.cells));
+        self.savepoints.push(Savepoint { parent, writes });
 
         // A helper installs its own return frame but keeps the retry target.
         // Only the left branch gets a new retry target. The right branch
@@ -352,10 +368,10 @@ impl Verifier<'_> {
         let mut fallback = std::mem::replace(&mut self.retries, outer);
         if let Some(bounds) = &mut fallback.0 {
             // Keep all reads and ticks up to the retry, including nested ones.
-            bounds.writes = writes;
+            bounds.writes = writes?;
         }
         let rhs = self.block(right, fallback, &mut frame, Scope::Arm(output), depth)?;
-        self.saved = saved;
+        self.active = parent;
         let mut join = Flow::Exit;
         for arm in [lhs, rhs] {
             if let Flow::Continue(normal) = arm {
@@ -366,6 +382,66 @@ impl Verifier<'_> {
             }
         }
         (output.is_some() == matches!(join, Flow::Continue(_))).then_some(join)
+    }
+
+    fn repeat(
+        &mut self,
+        body: &[Step],
+        limit: u32,
+        mut entry: Path,
+        frame: &mut Frame,
+        depth: usize,
+    ) -> Option<Path> {
+        self.store.shared_layout()?;
+        if self.in_loop || !(1..=crate::repeat::MAX_ITERATIONS).contains(&limit) {
+            return None;
+        }
+        // Analyze one iteration relative to the loop entry. A zero count
+        // always allows fallthrough, even when a helper never returns.
+        self.in_loop = true;
+        let first = self.savepoints.len();
+        let stops = std::mem::take(&mut self.stops);
+        let retries = std::mem::take(&mut self.retries);
+        let mut iteration = Frame {
+            output: frame.output,
+            ..Frame::default()
+        };
+        let start = Path(entry.0.map(|_| Bounds {
+            ticks: 1,
+            ..Bounds::default()
+        }));
+        let Flow::Continue(mut normal) =
+            self.block(body, start, &mut iteration, Scope::Branch, depth)?
+        else {
+            return None;
+        };
+        self.in_loop = false;
+        // Each exit may occur on the last iteration, after up to limit-1
+        // complete iterations. Locals and savepoints reuse the same space.
+        if let Some(cost) = normal.0 {
+            entry.append(Bounds {
+                ticks: cost.ticks.checked_mul(limit - 1)?,
+                reads: cost.reads.checked_mul(limit - 1)?,
+                writes: cost.writes.checked_mul(limit - 1)?,
+                temp_words: cost.temp_words,
+            })?;
+        }
+        if let Some(prefix) = entry.0 {
+            for point in &mut self.savepoints[first..] {
+                if let Some(writes) = &mut point.writes {
+                    *writes = writes.checked_add(prefix.writes)?.min(self.cells);
+                }
+            }
+            normal.append(prefix)?;
+            iteration.returns.append(prefix)?;
+            self.stops.append(prefix)?;
+            self.retries.append(prefix)?;
+        }
+        entry.include_path(normal);
+        frame.returns.include_path(iteration.returns);
+        self.stops.include_path(stops);
+        self.retries.include_path(retries);
+        Some(entry)
     }
 
     fn block(
@@ -443,6 +519,19 @@ impl Verifier<'_> {
                     {
                         path.include_path(normal);
                     }
+                    Ty::Unit
+                }
+                Step::Repeat {
+                    count,
+                    limit,
+                    ref body,
+                } => {
+                    self.expect(count, WORD)?;
+                    // Model the implicit index as a single, nonconstant word.
+                    self.push(step, WORD, None)?;
+                    path = self.repeat(body, limit, path, frame, depth + 1)?;
+                    self.types.pop();
+                    self.constants.pop();
                     Ty::Unit
                 }
                 Step::Inline { ref body, output } => {

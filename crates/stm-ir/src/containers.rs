@@ -472,6 +472,13 @@ pub enum Step {
         condition: usize,
         body: Vec<Step>,
     },
+    /// The body extends the outer registers with a fresh u32 index.
+    /// No body-local register escapes an iteration.
+    Repeat {
+        count: usize,
+        limit: u32,
+        body: Vec<Step>,
+    },
     Inline {
         body: Vec<Step>,
         output: Ty,

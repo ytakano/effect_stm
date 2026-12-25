@@ -5,6 +5,9 @@ use super::mt::Mt;
 use super::*;
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "version-groups")]
+pub(super) mod grouped;
+
 const INPUT: &str = include_str!("../../../../bench/stamp/inputs/random-n2048-d16-c16.txt");
 const POINTS: usize = 2048;
 const DIMS: usize = 16;
@@ -337,6 +340,138 @@ struct Local {
     published: u32,
 }
 
+trait Transactions {
+    fn contribute(
+        &mut self,
+        meter: &mut Meter,
+        index: usize,
+        cluster: usize,
+        tag: u32,
+        point: &Point,
+    ) -> Step<u32>;
+    fn claim_chunk(&mut self, meter: &mut Meter) -> Step<u32>;
+    fn publish(&mut self, meter: &mut Meter, changes: u32) -> Step<()>;
+    fn changes(&mut self, meter: &mut Meter) -> Step<u32>;
+    fn aggregate(&mut self, meter: &mut Meter, cluster: usize) -> Step<(u32, Point)>;
+    fn clear(&mut self, meter: &mut Meter, cluster: usize) -> Step<()>;
+    fn advance(&mut self, meter: &mut Meter, first_free: u32) -> Step<()>;
+}
+
+impl<B: Backend> Transactions for Client<'_, '_, B> {
+    fn contribute(
+        &mut self,
+        meter: &mut Meter,
+        index: usize,
+        cluster: usize,
+        tag: u32,
+        point: &Point,
+    ) -> Step<u32> {
+        let base = SUMS + cluster * WIDTH;
+        let member = MEMBERS + index;
+        transact!(
+            self,
+            meter,
+            |db| contribution(db, base, member, tag, *point),
+            |cells| {
+                let old = cells[member];
+                cells[member] = tag;
+                cells[base] += 1;
+                for (sum, &x) in cells[base + 1..base + WIDTH].iter_mut().zip(point) {
+                    *sum += x;
+                }
+                old
+            }
+        )
+    }
+
+    fn claim_chunk(&mut self, meter: &mut Meter) -> Step<u32> {
+        transact!(
+            self,
+            meter,
+            |db| tx::add::bind(db, db.values().at(NEXT).unwrap(), CHUNK as u32),
+            |cells| {
+                let old = cells[NEXT];
+                cells[NEXT] += CHUNK as u32;
+                old
+            }
+        )
+    }
+
+    fn publish(&mut self, meter: &mut Meter, changes: u32) -> Step<()> {
+        transact!(
+            self,
+            meter,
+            |db| tx::add::bind(db, db.values().at(DELTA).unwrap(), changes),
+            |cells| {
+                let old = cells[DELTA];
+                cells[DELTA] += changes;
+                old
+            }
+        )?;
+        Ok(())
+    }
+
+    fn changes(&mut self, meter: &mut Meter) -> Step<u32> {
+        transact!(
+            self,
+            meter,
+            |db| tx::load::bind(db, db.values().at(DELTA).unwrap()),
+            |cells| { cells[DELTA] }
+        )
+    }
+
+    fn aggregate(&mut self, meter: &mut Meter, cluster: usize) -> Step<(u32, Point)> {
+        let base = SUMS + cluster * WIDTH;
+        let row = transact!(
+            self,
+            meter,
+            |db| tx::aggregate::bind(db, db.values().slice(base).unwrap()),
+            |cells| {
+                vector(
+                    cells[base],
+                    cells[base + 1..base + WIDTH].try_into().unwrap(),
+                )
+            }
+        )?;
+        Ok(components(row))
+    }
+
+    fn clear(&mut self, meter: &mut Meter, cluster: usize) -> Step<()> {
+        let base = SUMS + cluster * WIDTH;
+        transact!(
+            self,
+            meter,
+            |db| tx::clear::bind(db, db.values().slice(base).unwrap()),
+            |cells| {
+                cells[base..base + WIDTH].fill(0);
+                0
+            }
+        )?;
+        Ok(())
+    }
+
+    fn advance(&mut self, meter: &mut Meter, first_free: u32) -> Step<()> {
+        transact!(
+            self,
+            meter,
+            |db| tx::advance::bind(
+                db,
+                db.values().at(NEXT).unwrap(),
+                db.values().at(DELTA).unwrap(),
+                db.values().at(EPOCH).unwrap(),
+                first_free
+            ),
+            |cells| {
+                cells[NEXT] = first_free;
+                cells[DELTA] = 0;
+                cells[EPOCH] += 1;
+                0
+            }
+        )?;
+        Ok(())
+    }
+}
+
 impl App {
     fn units_per_round(&self) -> usize {
         POINTS * self.passes.len()
@@ -396,13 +531,13 @@ impl App {
         }
     }
 
-    fn work<B: Backend>(
+    fn work(
         &self,
         id: usize,
         local: &mut Local,
-        client: &mut Client<'_, '_, B>,
+        client: &mut impl Transactions,
         meter: &mut Meter,
-    ) -> std::result::Result<(), Fault> {
+    ) -> Step<()> {
         if meter.round == 0 {
             local.total_iterations = 0;
             local.converged = 0;
@@ -425,22 +560,7 @@ impl App {
                     let point = &self.points[index];
                     let cluster = nearest(point, &local.centers);
                     let tag = epoch as u32 * TAG_STRIDE + cluster as u32 + 1;
-                    let base = SUMS + cluster * WIDTH;
-                    let member = MEMBERS + index;
-                    let previous = transact!(
-                        client,
-                        meter,
-                        |db| contribution(db, base, member, tag, *point),
-                        |cells| {
-                            let old = cells[member];
-                            cells[member] = tag;
-                            cells[base] += 1;
-                            for (sum, &x) in cells[base + 1..base + WIDTH].iter_mut().zip(point) {
-                                *sum += x;
-                            }
-                            old
-                        }
-                    )?;
+                    let previous = client.contribute(meter, index, cluster, tag, point)?;
                     if previous != self.previous(epoch, index) || tag != pass.members[index] {
                         return Err(Fault::Invalid);
                     }
@@ -450,53 +570,18 @@ impl App {
                 if stop == POINTS {
                     break;
                 }
-                start = transact!(
-                    client,
-                    meter,
-                    |db| tx::add::bind(db, db.values().at(NEXT).unwrap(), CHUNK as u32),
-                    |cells| {
-                        let old = cells[NEXT];
-                        cells[NEXT] += CHUNK as u32;
-                        old
-                    }
-                )? as usize;
+                start = client.claim_chunk(meter)? as usize;
             }
-            transact!(
-                client,
-                meter,
-                |db| tx::add::bind(db, db.values().at(DELTA).unwrap(), changes),
-                |cells| {
-                    let old = cells[DELTA];
-                    cells[DELTA] += changes;
-                    old
-                }
-            )?;
+            client.publish(meter, changes)?;
             local.published = changes;
             meter.sync()?;
             // No writes until all workers have built their next private centers.
-            let delta = transact!(
-                client,
-                meter,
-                |db| tx::load::bind(db, db.values().at(DELTA).unwrap()),
-                |cells| { cells[DELTA] }
-            )?;
+            let delta = client.changes(meter)?;
             if delta != pass.changes {
                 return Err(Fault::Invalid);
             }
             for (cluster, center) in local.centers.iter_mut().enumerate() {
-                let base = SUMS + cluster * WIDTH;
-                let row = transact!(
-                    client,
-                    meter,
-                    |db| tx::aggregate::bind(db, db.values().slice(base).unwrap()),
-                    |cells| {
-                        vector(
-                            cells[base],
-                            cells[base + 1..base + WIDTH].try_into().unwrap(),
-                        )
-                    }
-                )?;
-                let (count, sums) = components(row);
+                let (count, sums) = client.aggregate(meter, cluster)?;
                 if count != pass.rows[cluster][0] || sums != pass.rows[cluster][1..] {
                     return Err(Fault::Invalid);
                 }
@@ -520,34 +605,9 @@ impl App {
             }
             if id == 0 {
                 for cluster in 0..local.centers.len() {
-                    let base = SUMS + cluster * WIDTH;
-                    transact!(
-                        client,
-                        meter,
-                        |db| tx::clear::bind(db, db.values().slice(base).unwrap()),
-                        |cells| {
-                            cells[base..base + WIDTH].fill(0);
-                            0
-                        }
-                    )?;
+                    client.clear(meter, cluster)?;
                 }
-                transact!(
-                    client,
-                    meter,
-                    |db| tx::advance::bind(
-                        db,
-                        db.values().at(NEXT).unwrap(),
-                        db.values().at(DELTA).unwrap(),
-                        db.values().at(EPOCH).unwrap(),
-                        self.first_free
-                    ),
-                    |cells| {
-                        cells[NEXT] = self.first_free;
-                        cells[DELTA] = 0;
-                        cells[EPOCH] += 1;
-                        0
-                    }
-                )?;
+                client.advance(meter, self.first_free)?;
             }
             meter.sync()?;
         }

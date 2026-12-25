@@ -543,6 +543,27 @@ fn step(
                 .map(|(i, s)| step(store, pc + i, s, rt, targets, metadata));
             return quote!(tx.tick()?; if #test {#(#inner)*});
         }
+        Step::Repeat {
+            count,
+            limit,
+            ref body,
+        } => {
+            let end = reg(count);
+            let inner = body
+                .iter()
+                .enumerate()
+                .map(|(i, s)| step(store, pc + 1 + i, s, rt, targets, metadata));
+            return quote! {
+                tx.tick()?;
+                if #end > #limit {
+                    return __r::Err(__exit::Failure(__c::Failure::Stm(#rt::Fault::OutOfBounds)));
+                }
+                for #dst in 0..#end {
+                    tx.tick()?;
+                    #(#inner)*
+                }
+            };
+        }
         Step::Inline { ref body, output } => {
             let label = syn::Lifetime::new(&format!("'_helper{level}"), Span::call_site());
             let t = ty(output, store.definitions());
@@ -726,7 +747,9 @@ fn direct_words(store: &Store, op: Operation) -> Option<core::ops::Range<usize>>
 
 fn unique_write(store: &Store, code: &[Step], slot: &mut Option<usize>) -> bool {
     code.iter().all(|step| match step {
-        Step::If { body, .. } | Step::Inline { body, .. } => unique_write(store, body, slot),
+        Step::If { body, .. } | Step::Repeat { body, .. } | Step::Inline { body, .. } => {
+            unique_write(store, body, slot)
+        }
         Step::OrElse { left, right, .. } => {
             unique_write(store, left, slot) && unique_write(store, right, slot)
         }

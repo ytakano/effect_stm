@@ -295,3 +295,37 @@ fn shared_modules_support_dispatch_and_only_growable_ones_support_growth_dispatc
         assert_eq!(code.contains("GrowableError"), growable);
     }
 }
+
+#[test]
+fn bounded_loops_are_retained_and_hash_their_limits_and_bodies() {
+    let build = |limit, value| {
+        let source = module(
+            "a:[u32;4]",
+            &format!("for j in 0..bounded(i,{limit}) {{write(a[j],{value});}} i"),
+        );
+        let m = parsed(&source);
+        let t = &m.transactions[0];
+        assert!(
+            matches!(&t.code[..], [Step::Param(0), Step::Repeat { count: 0, limit: n, body }, Step::Return(0)] if *n == limit && body.len() == 2)
+        );
+        assert_eq!(t.bounds.ticks, 2 + 4 * limit);
+        assert_eq!(t.bounds.writes, limit.min(4));
+        t.program_hash(&m.store)
+    };
+    let hash = build(216, "j");
+    assert_ne!(hash, build(32768, "j"));
+    assert_ne!(hash, build(216, "i"));
+    for body in [
+        "for j in 0..bounded(i,0) {} i",
+        "for j in 0..bounded(i,32769) {} i",
+        "for j in 0..bounded(i,i) {} i",
+        "for j in 0..bounded(true,4) {} i",
+        "for j in 0..bounded(i,4) { let x=j; } x",
+        "for j in 0..bounded(i,4) {} j",
+        "for j in 0..bounded(i,4) { for k in 0..2 {} } i",
+        "let mut x=0; for j in 0..bounded(i,4) { x=j; } x",
+        "for j in 0..bounded(i,4) { return j; } i",
+    ] {
+        reject(&module("a:u32", body));
+    }
+}

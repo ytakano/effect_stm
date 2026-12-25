@@ -355,3 +355,39 @@ fn partial_end_blocks_can_use_a_list_node_freed_in_the_same_attempt() {
     }
     assert_eq!(model.used_nodes(), 61);
 }
+
+#[test]
+fn bounded_loop_charges_each_index_and_rejects_forged_nesting() {
+    struct Meter(u32);
+    impl stm_reference::containers::Observer for Meter {
+        fn tick(&mut self) -> Result<(), Failure> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+    let store = Store::shared(
+        Definitions::default(),
+        &[field(Kind::Value(WORD, None), 1, None)],
+    )
+    .unwrap();
+    let mut model = Model::new(&store).with_initial(vec![vec![U32(0)]]).unwrap();
+    let repeat = |body| Step::Repeat {
+        count: 0,
+        limit: 32768,
+        body,
+    };
+    let program = [Param(0), repeat(vec![]), Return(0)];
+    for (n, ticks) in [(0, 2), (32768, 32770)] {
+        let mut meter = Meter(0);
+        assert_eq!(
+            model.run_observed(&[WORD], &program, &[U32(n)], &mut meter),
+            Ok(U32(n))
+        );
+        assert_eq!(meter.0, ticks);
+    }
+    let nested = [Param(0), repeat(vec![repeat(vec![])]), Return(0)];
+    assert_eq!(
+        model.run(&[WORD], &nested, &[U32(1)]),
+        Err(Failure::Invalid)
+    );
+}

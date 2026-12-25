@@ -37,6 +37,21 @@ def metric(rows, name, **filters):
 
 
 class Schedule(unittest.TestCase):
+    def test_grouped_plan_and_fallback(self):
+        groups = schedule.version_groups()
+        cases = [c for g in groups for c in g]
+        self.assertEqual(len(groups), 408)
+        self.assertEqual(Counter(c["series"] for c in cases),
+                         dict(throughput=256, latency=128, impact=72))
+        self.assertEqual({c["engine"] for c in cases}, {"ss-grouped"})
+        self.assertEqual([dict(c, engine="ss") for c in cases],
+                         [c for g in schedule.groups() for c in g if c["engine"] == "ss"])
+        item = dict(case=dict(app="vacation"), details=dict(backend="ss", version_groups=0, grouped_words=0))
+        schedule.check_backend(item)
+        item["case"]["app"] = "labyrinth"
+        with self.assertRaises(ValueError):
+            schedule.check_backend(item)
+
     def test_full_plan(self):
         groups = schedule.groups()
         self.assertEqual(schedule.groups(), groups)

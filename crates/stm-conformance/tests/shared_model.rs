@@ -260,3 +260,112 @@ mod narrow {
     backend!(two_plsf, stm_backends::v32::TwoPlsf);
     backend!(multiverse, stm_backends::v32::Multiverse);
 }
+
+fixture! { BOUNDED,
+    pub mod bounded_passes {
+        pub shared { cells: [u32; 4] = [0; 4], calls: u32 = 0 }
+        fn start(n: u32) -> u32 {
+            write(calls, read(calls) + 1);
+            n
+        }
+        fn select(n: u32) -> u32 {
+            for i in 0..bounded(n, 4) {
+                if i == 1 { return i; }
+            }
+            4
+        }
+        pub transaction reserve(n: u32, base: u32) -> u32 {
+            let expected = 0;
+            for i in 0..bounded(start(n), 4) {
+                if read(cells[i]) != expected { return 0; }
+            }
+            for i in 0..bounded(n, 4) {
+                write(cells[i], base + i);
+            }
+            1
+        }
+        pub transaction selected(n: u32) -> u32 { read(cells[select(n)]) }
+        pub transaction restore(n: u32) -> u32 {
+            or_else({
+                for i in 0..bounded(n, 4) {
+                    write(cells[i], i);
+                    let v = or_else({ write(cells[i], 99); retry(); }, { read(cells[i]) });
+                    check(v < 3);
+                }
+                0
+            }, { read(cells[3]) })
+        }
+    }
+}
+
+fn passes<B: Backend>(module: &Module, metered: bool)
+where
+    for<'a> B::Tx<
+        'a,
+        { bounded_passes::CELLS },
+        { bounded_passes::READ_BOUND },
+        { bounded_passes::WRITE_BOUND },
+    >: stm::BranchWrites,
+{
+    use bounded_passes::*;
+    let mut case = Case {
+        module,
+        model: Model::new(&module.store)
+            .with_initial(vec![vec![Value::U32(0); 4], vec![Value::U32(0)]])
+            .unwrap(),
+        db: Stm::<B>::new().unwrap(),
+        cx: Context::<B>::new(),
+        metered,
+    };
+    compare!(case, bounded_passes::reserve, Ok(1), U32(0), U32(9));
+    compare!(
+        case,
+        bounded_passes::reserve,
+        Err(Failure::Stm(Fault::OutOfBounds)),
+        U32(5),
+        U32(9)
+    );
+    compare!(
+        case,
+        bounded_passes::reserve,
+        Err(Failure::Stm(Fault::Arithmetic)),
+        U32(4),
+        U32(u32::MAX - 2)
+    );
+    let call = reserve::bind(&case.db, 4, 7).unwrap();
+    let low = Policy::max_attempts(1)
+        .unwrap()
+        .with_instruction_budget(reserve::K - 1);
+    assert_eq!(
+        call.run(&mut case.cx, low).result,
+        Err(Failure::Stm(Fault::Budget))
+    );
+    compare!(case, bounded_passes::reserve, Ok(1), U32(4), U32(7));
+    compare!(case, bounded_passes::reserve, Ok(0), U32(4), U32(1));
+    compare!(case, bounded_passes::selected, Ok(8), U32(2));
+    compare!(
+        case,
+        bounded_passes::selected,
+        Err(Failure::Stm(Fault::OutOfBounds)),
+        U32(1)
+    );
+    compare!(case, bounded_passes::restore, Ok(10), U32(4));
+    let state = case.db.into_values();
+    assert_eq!((state.cells, state.calls), ([7, 8, 9, 10], 3));
+}
+
+#[test]
+fn bounded_passes_match_the_reference_and_restore_prior_iterations() {
+    let module = compile(BOUNDED.parse().unwrap()).unwrap();
+    let restore = module
+        .transactions
+        .iter()
+        .find(|t| t.name == "restore")
+        .unwrap();
+    assert_eq!(restore.branch_writes, [0, 4]);
+    for metered in [false, true] {
+        passes::<GlobalLock>(&module, metered);
+        passes::<Tl2>(&module, metered);
+        passes::<SsStm>(&module, metered);
+    }
+}

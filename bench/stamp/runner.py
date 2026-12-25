@@ -26,6 +26,7 @@ TARGET = 4 * 3600
 RESERVE = 60_000_000
 MAX_ROW = 800_000
 MAX_GROUP = 13 * MAX_ROW
+GROUPED = False
 PLAN = schedule.groups()
 TOTAL = sum(map(len, PLAN))
 
@@ -106,7 +107,7 @@ def read(path):
 
 
 def binding():
-    return dict(format="stamp-v1", cases_sha256=sha(packed(PLAN)), binary_sha256=sha(BINARY.read_bytes()),
+    return dict(format="stamp-groups-v1" if GROUPED else "stamp-v1", cases_sha256=sha(packed(PLAN)), binary_sha256=sha(BINARY.read_bytes()),
                 scripts={p.name: sha(p.read_bytes()) for p in Path(__file__).parent.glob("*.py")
                          if not p.name.startswith("test_")}, duration_ns=2_000_000_000,
                 attempts=8, version_bits=64, output_cap_bytes=CAP, target_seconds=TARGET)
@@ -120,6 +121,11 @@ def forecast(elapsed, count, measured_seconds, remaining, projected_bytes):
 
 
 def allocation_cases():
+    if GROUPED:
+        for app, workers, mode in itertools.product(schedule.APPS, schedule.WORKERS, ("none", "all", "sample")):
+            yield dict(app=app, variant=int(mode != "none"), workers=workers, engine="ss-grouped",
+                       mode=mode, series="smoke", seed=1)
+        return
     for i, (app, workers) in enumerate(itertools.product(schedule.APPS, schedule.WORKERS)):
         for j, engine in enumerate(schedule.ENGINES):
             yield dict(app=app, variant=(i+j) % 2, workers=workers, engine=engine,
@@ -139,6 +145,8 @@ def smoke():
 
 
 def diagnostic_cases():
+    if GROUPED:
+        return []
     return [dict(app=a, variant=v, workers=w, seed=101, series="diagnostic",
                  engine="tl2-diagnostic", mode="none")
             for a, v, w in itertools.product(schedule.APPS, (0, 1), (1, 7))]
@@ -158,16 +166,21 @@ def preflight():
         from .audit import audit
     else:
         from audit import audit
-    evidence = audit(BINARY)
+    evidence = audit(BINARY, grouped=GROUPED)
     probes = invoke("preflight")
     # Cover all four placements and workloads with real clock and lock checks.
     cases = [dict(app=app, variant=1, workers=w, engine=engine, mode=mode,
                   series="probe", seed=101)
              for app, w in zip(schedule.APPS, schedule.WORKERS)
              for engine, mode in zip(("mutex", "ss-multi", "norec-single"), ("none", "all", "sample"))]
+    if GROUPED:
+        cases = [dict(c, series="probe", seed=101) for c in allocation_cases()]
     checked = invoke("probe", dict(probes=probes, cases=cases))
     require([r["case"] for r in checked] == cases, "incomplete preflight")
-    diagnostics = invoke("diagnose", dict(probes=probes, cases=diagnostic_cases()))
+    if GROUPED:
+        for row in checked:
+            schedule.check_backend(row)
+    diagnostics = [] if GROUPED else invoke("diagnose", dict(probes=probes, cases=diagnostic_cases()))
     require([r["case"] for r in diagnostics] == diagnostic_cases(), "incomplete diagnostics")
     for r in diagnostics:
         r["attempt_fraction"] = sum(w["diagnostic"]["attempt_ns"] for w in r["workers"]) / sum(
@@ -189,6 +202,9 @@ def validate(record, cases, expected):
     rows = record["rows"]
     require(len({r["details"]["input_sha256"] for r in rows}) == 1, "different inputs in group")
     require([r["case"] for r in rows] == cases, "missing, reordered or foreign cases")
+    if GROUPED:
+        for row in rows:
+            schedule.check_backend(row)
     invoke("verify", [dict(probes=record["probes"], cases=cases, rows=rows)])
     return rows
 
@@ -253,7 +269,7 @@ def dedicated_preflight():
     hx90 = dedicated_check()
     checked = preflight()
     checked["hx90"] = hx90
-    checked["recording_windows"] = audit_recording(checked["probes"])
+    checked["recording_windows"] = audit_recording(checked["probes"], list(allocation_cases()) + diagnostic_cases())
     return checked
 
 
@@ -349,7 +365,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["plan", "smoke", "preflight", "run", "resume", "verify", "summarize"])
     parser.add_argument("output", nargs="?", type=Path)
+    parser.add_argument("--version-groups", action="store_true")
     args = parser.parse_args()
+    global GROUPED, PLAN, TOTAL
+    if args.version_groups:
+        GROUPED = True
+        PLAN = schedule.version_groups()
+        TOTAL = sum(map(len, PLAN))
     if args.action == "plan":
         print(f"{len(PLAN)}組 {TOTAL}件 × 2秒 = {TOTAL*2}秒、4時間目標、5 GB上限")
         print(forecast(900, 0, 0, TOTAL, TOTAL*MAX_ROW+RESERVE))

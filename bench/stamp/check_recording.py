@@ -11,9 +11,10 @@ else:
     from runner import BINARY, allocation_cases, diagnostic_cases, invoke, packed, require
 
 
-def audit_recording(probes=None):
+def audit_recording(probes=None, cases=None):
     probes = probes or invoke("preflight")
-    cases = list(allocation_cases()) + diagnostic_cases()
+    if cases is None:
+        cases = list(allocation_cases()) + diagnostic_cases()
     with tempfile.TemporaryDirectory() as tmp:
         lib, log = Path(tmp)/"recording.so", Path(tmp)/"trace"
         subprocess.run(["cc", "-DSTAMP_WINDOWS", "-shared", "-fPIC", "-O2", "-o", lib,

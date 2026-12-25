@@ -130,7 +130,7 @@ impl Analysis {
     }
 
     // Only a straight-line helper has an unambiguous return value here.
-    // The shared frontend has already unrolled fixed loops.
+    // Retained loops and their continuations have separate regions.
     fn block(&mut self, store: &Store, code: &[Step]) -> Option<(ConstantValue, usize)> {
         let defs = store.definitions();
         let base = self.types.len();
@@ -164,6 +164,19 @@ impl Analysis {
                 }
                 Step::If { ref body, .. } => {
                     self.isolated(store, body);
+                    Ty::Unit
+                }
+                Step::Repeat { ref body, .. } => {
+                    // A successful iteration can write a whole piece. Its
+                    // index is unrelated to any other loop's index.
+                    let index = self.fresh();
+                    self.numbers.push(index);
+                    self.types.push(Ty::Value(Type::U32));
+                    self.constants.push(ConstantValue::Unknown);
+                    self.isolated(store, body);
+                    self.numbers.pop();
+                    self.types.pop();
+                    self.constants.pop();
                     Ty::Unit
                 }
                 Step::Inline { ref body, output } => {
