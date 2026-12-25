@@ -1,4 +1,4 @@
-//! Run with `cargo run -p effect-stm --features version-groups --example version_groups`.
+//! Run with `cargo run -p effect-stm --example version_groups`.
 
 #![forbid(unsafe_code)]
 
@@ -29,7 +29,7 @@ stm_module! {
 }
 
 fn main() -> Result<(), Failure> {
-    let db = points::Stm::new_grouped()?;
+    let db: effect_stm::DefaultStm<points::Initial> = points::new()?;
     let mut worker = db.worker();
     for (i, x, y) in [(0, 2, 3), (1, 8, 9), (0, 4, 7)] {
         worker.add(i, x, y)?;

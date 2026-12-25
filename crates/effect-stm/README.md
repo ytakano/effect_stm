@@ -84,6 +84,36 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 既定機能を無効にするライブラリでは、他の依存が `version32` を有効にしても
 `Tl2` を使えるよう、上の例のように `version64` を明示してください。
 
+### 版共有の既定値と無効化
+
+64ビット版 SS-STM の `new()`、`with_initial(...)`、`builder()` は既定で
+[一緒に書き込む語の版を共有](../../docs/shared.md#一緒に書き込むセルで版を共有する)します。
+コンパイラが固定長の共有値と `#[growable]` のノードを調べます。
+共有できる組がないときは従来の `SsStm` を使います。条件待機と委譲でも同じ既定値です。
+
+型を明記してきたコードは、例えば `bank::Stm<SsStm>` を
+`effect_stm::DefaultStm<bank::Initial>` に変更すると、取引の追加で推論結果が変わっても
+同じ名前を使えます。直接 `bind` する場合は `bank::Context::<_>::new()` のように
+バックエンドをストアから推論できます。
+
+| 使い方 | 構築方法 |
+|---|---|
+| 既定値に従う | `bank::new()?`、`bank::with_initial(initial)?` |
+| ストア単位で各語の版を独立させる | `bank::new_ungrouped()?`、`bank::with_initial_ungrouped(initial)?` |
+| ビルダーで無効にする | `bank::builder().waiters(2).without_version_groups().build()?` |
+| 64ビット版の推論を明示する | `bank::Stm::new_grouped()?`、`bank::Stm::with_initial_grouped(initial)?`、`bank::builder().version_groups().build()?` |
+
+ビルダーでは最後の指定が有効です。予算、条件待機と委譲の設定は保持します。
+`Stm::<B>` でバックエンドを直接指定する低水準 API は従来どおりです。
+
+Cargo で一括して無効化するには、既定機能を外し、必要な機能だけを指定します。
+別の依存元が同じ `effect-stm` の `version-groups` を有効にすると Cargo が機能を統合するため、
+必ず各語を独立させたいストアには上記の明示的な無効化を使います。
+
+```toml
+effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["ss-stm", "version64"] }
+```
+
 ### 版管理語の幅を選ぶ
 
 Global Lock を除く標準型は64ビットの版管理語を使います。共有値は両幅とも `AtomicU32` です。
@@ -108,7 +138,7 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 | `delegation` | `alloc` と[同期](../stm-delegation/README.md)・[非同期](../../docs/async_delegation.md)の要求委譲。`no_std` でも `Runtime` と `AsyncRuntime` を利用可能 |
 | `version64`（既定） | [64ビット版管理](../../docs/version_width.md)の標準型と `Wide` 別名 |
 | `version32` | 32ビット版管理の型を追加 |
-| `version-groups` | [同時に書き込むセルの版を共有](../../docs/shared.md#一緒に書き込むセルで版を共有する)。固定長と `#[growable]` の `Stm::new_grouped()`、`Stm::with_initial_grouped(...)`、ビルダーの `.version_groups()` で選択 |
+| `version-groups`（既定） | [固定長と拡張ストアの版共有](#版共有の既定値と無効化)。既定の版幅が32ビットのときは明示指定でのみ64ビット版の推論を使用 |
 | `explicit-layout` | [明示レイアウト](../../docs/typed_layout.md) と領域ハンドル |
 | `free-list`、`indexed`、`bitmap`、`hierarchical-bitmap`、`worker-free-list` | 明示レイアウトの Pool の空き管理方式 |
 

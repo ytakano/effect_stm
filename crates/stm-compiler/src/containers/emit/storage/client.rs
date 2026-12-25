@@ -51,6 +51,12 @@ pub(super) fn emit(
                 pub fn new #generic (#table) -> __r<__Db<__Storage>, __client::SetupError> {
                     builder().build(#pass)
                 }
+                /// Use one version per word with the configured SS-STM width.
+                pub fn new_ungrouped #generic (#table)
+                    -> __r<__Db<__Storage<#rt::__DefaultBackend>>, __client::SetupError>
+                {
+                    builder().without_version_groups().build(#pass)
+                }
             }
         });
         let grouped = grouped.map(|backend| {
@@ -82,7 +88,7 @@ pub(super) fn emit(
         });
         quote! {
             #grouped
-            type __Storage<__B = #rt::__DefaultBackend> = #rt::alloc::__ContainerStore<
+            type __Storage<__B = __SelectedBackend> = #rt::alloc::__ContainerStore<
                 __B, FIXED_CELLS, SEGMENTS, PER_SEGMENT, #width
             >;
             #new
@@ -91,6 +97,12 @@ pub(super) fn emit(
                 -> __r<__Db<__Storage>, __client::SetupError>
             {
                 builder().with_initial(initial, #pass)
+            }
+            /// Initialize a growable store with one version per word.
+            pub fn with_initial_ungrouped #generic (initial: Initial, #table)
+                -> __r<__Db<__Storage<#rt::__DefaultBackend>>, __client::SetupError>
+            {
+                builder().without_version_groups().with_initial(initial, #pass)
             }
         }
     });
@@ -109,9 +121,8 @@ pub(super) fn emit(
     let capacities = std.then(|| quote!(waiters: __p::usize, delegates: __p::usize,));
     let unset_capacities = std.then(|| quote!(waiters: 0, delegates: 0,));
     let marker = quote!(__backend: #rt::__core::marker::PhantomData,);
+    let copy_capacities = std.then(|| quote!(waiters: self.waiters, delegates: self.delegates,));
     let select = grouped.map(|backend| {
-        let copy_capacities =
-            std.then(|| quote!(waiters: self.waiters, delegates: self.delegates,));
         quote! {
             #rt::__with_version_groups! {
                 impl<const __W: __p::bool, const __D: __p::bool, __B> __Options<__W, __D, __B> {
@@ -227,13 +238,17 @@ pub(super) fn emit(
             __Options { #marker #unset_budget #unset_capacities }
         }
         #[must_use]
-        pub struct __Options<const __W: __p::bool, const __D: __p::bool, __B = #rt::__DefaultBackend> {
+        pub struct __Options<const __W: __p::bool, const __D: __p::bool, __B = __SelectedBackend> {
             __backend: #rt::__core::marker::PhantomData<fn() -> __B>,
             #budget
             #capacities
         }
         #select
         impl<const __W: __p::bool, const __D: __p::bool, __B: __client::WorkerBackend> __Options<__W, __D, __B> {
+            /// Use one version per word while preserving budgets and services.
+            pub fn without_version_groups(self) -> __Options<__W, __D, #rt::__DefaultBackend> {
+                __Options { #marker #copy_budget #copy_capacities }
+            }
             #memory_budget
             #services
             fn __create #generic (&self, initial: Initial, #table)
@@ -273,7 +288,7 @@ impl Variant {
             (
                 quote! {
                     /// Owns this store and the workers' delegation slots.
-                    pub struct #owner<__B: __client::WorkerBackend = #rt::__DefaultBackend>(__client::delegate::Runtime<#db>) #bounds;
+                    pub struct #owner<__B: __client::WorkerBackend = __SelectedBackend>(__client::delegate::Runtime<#db>) #bounds;
                     impl<__B: __client::WorkerBackend> #owner<__B> #bounds {
                         pub fn store(&self) -> &#db { self.0.store() }
                         pub fn into_store(self) -> #db { self.0.into_store() }
@@ -324,7 +339,7 @@ impl Variant {
             let sync = methods(Mode::Wait);
             let asynchronous = methods(Mode::Async);
             quote! {
-                pub struct #view<'w, 'a, const __ASYNC: __p::bool, __B: __client::WorkerBackend = #rt::__DefaultBackend>(&'w mut #worker<'a, __B>) #bounds;
+                pub struct #view<'w, 'a, const __ASYNC: __p::bool, __B: __client::WorkerBackend = __SelectedBackend>(&'w mut #worker<'a, __B>) #bounds;
                 impl<'a, __B: __client::WorkerBackend> #worker<'a, __B> #bounds {
                     /// Allow the calling thread to park when the transaction requests a retry.
                     pub fn wait(&mut self) -> #view<'_, 'a, false, __B> { #view(self) }
@@ -337,7 +352,7 @@ impl Variant {
         });
         quote! {
             #runtime
-            pub struct #worker<'a, __B: __client::WorkerBackend = #rt::__DefaultBackend> #bounds {
+            pub struct #worker<'a, __B: __client::WorkerBackend = __SelectedBackend> #bounds {
                 db: &'a #db,
                 #manager
                 #field

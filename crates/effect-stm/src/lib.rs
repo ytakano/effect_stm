@@ -39,16 +39,19 @@
 //! The module-level constructors use SS-STM when enabled. To choose a
 //! different [backend](backends), construct `counter::Stm::<B>::new()?`.
 //!
-//! Enable `version-groups` to opt into `counter::Stm::new_grouped()?` or
-//! `counter::Stm::with_initial_grouped(initial)?` on shared stores.
-//! The compiler checks the module's transactions for words that are always
-//! written together. These words can share one versioned lock, even when
-//! read separately. If no group is found, these constructors use ordinary
-//! SS-STM. Both choices use 64-bit versions. The usual constructors keep
-//! their existing backend and version width. To name the inferred store
-//! in a type signature, use `effect_stm::GroupedStm<counter::Initial>`.
-//! When using a builder, select `builder().version_groups()` to combine
-//! inference with a growth budget, condition waiting or delegation.
+//! By default, `new()`, `with_initial(...)` and `builder()` use inferred
+//! version groups for 64-bit SS-STM. The compiler checks all transactions
+//! for words that are always written together, including words in growable
+//! nodes. If none qualify, the module uses ordinary SS-STM. Use
+//! `effect_stm::DefaultStm<counter::Initial>` in a type signature.
+//!
+//! To keep a separate version per word, use `counter::new_ungrouped()?`,
+//! `counter::with_initial_ungrouped(initial)?`, or
+//! `counter::builder().without_version_groups()`. To opt out in Cargo,
+//! disable default features and enable `ss-stm` and `version64`.
+//! With the `version-groups` feature, `Stm::new_grouped()`,
+//! `Stm::with_initial_grouped(...)` and `.version_groups()` explicitly
+//! select inference with 64-bit versions. The last builder selection wins.
 //!
 //! With SS-STM and `alloc`, mark a container `#[growable]` and use the
 //! same `new()` constructor. With `std`, use `builder().waiters(n).build()`
@@ -91,6 +94,49 @@ pub use backends::SsStm as __DefaultBackend;
 #[cfg(all(feature = "ss-stm", feature = "version32", not(feature = "version64")))]
 #[doc(hidden)]
 pub use backends::SsStm32 as __DefaultBackend;
+
+#[cfg(feature = "ss-stm")]
+#[doc(hidden)]
+pub trait __DefaultLayout {
+    type Store;
+}
+
+/// Store returned by a shared module's `new()` and `with_initial(...)`.
+///
+/// Use the generated `Initial` type, for example
+/// `effect_stm::DefaultStm<bank::Initial>`. This name stays the same across
+/// Cargo feature choices and changes to the inferred groups.
+#[cfg(feature = "ss-stm")]
+pub type DefaultStm<I> = <I as __DefaultLayout>::Store;
+
+// Resolve the target's version width and feature set before referring to
+// the backend suggested by the host compiler. A 32-bit default stays 32-bit.
+#[cfg(all(
+    feature = "version-groups",
+    any(feature = "version64", not(feature = "version32"))
+))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __select_default_backend {
+    ($inferred:ty) => {
+        $inferred
+    };
+}
+
+#[cfg(all(
+    feature = "ss-stm",
+    any(
+        not(feature = "version-groups"),
+        all(feature = "version32", not(feature = "version64"))
+    )
+))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __select_default_backend {
+    ($inferred:ty) => {
+        $crate::__DefaultBackend
+    };
+}
 
 // A workspace can enable grouping on the compiler without enabling it
 // on this facade. Resolve the constructor gate in this crate.

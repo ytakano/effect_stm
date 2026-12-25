@@ -1042,6 +1042,8 @@ fn grouped_constructors_follow_the_facade_and_initialization_contract() {
     for api in [Api::Core, Api::Worker] {
         let s = output(fields.clone(), api);
         assert!(!s.contains("new_grouped"));
+        assert!(!s.contains("new_ungrouped"));
+        assert!(!s.contains("__DefaultLayout"));
         assert!(!s.contains("with_initial_grouped"));
     }
 
@@ -1054,6 +1056,10 @@ fn grouped_constructors_follow_the_facade_and_initialization_contract() {
         visible
     );
     assert_eq!(s.contains("pubfnnew_grouped("), visible);
+    assert!(s.contains("pubfnnew_ungrouped("));
+    assert!(s.contains("pubfnwith_initial_ungrouped("));
+    assert!(s.contains("impl::renamed::__DefaultLayoutforInitial"));
+    assert_eq!(s.contains("::renamed::__select_default_backend!"), visible);
     assert_eq!(s.contains("pubfnwith_initial_grouped("), visible);
 
     let s = output(quote!(a: u32, b: u32), facade);
@@ -1070,6 +1076,9 @@ fn grouped_constructors_follow_the_facade_and_initialization_contract() {
         let s = output(growable.clone(), api);
         assert_eq!(s.contains("::renamed::__with_version_groups!"), visible);
         assert_eq!(s.contains("pubfnversion_groups("), visible);
+        assert!(s.contains("pubfnwithout_version_groups("));
+        assert!(!s.contains("pubfnnew_ungrouped("));
+        assert!(s.contains("pubfnwith_initial_ungrouped("));
         assert_eq!(s.contains("pubfnwith_initial_grouped("), visible);
         assert!(!s.contains("pubfnnew_grouped("));
         let s = output(

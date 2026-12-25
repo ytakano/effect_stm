@@ -202,6 +202,26 @@ pub(super) fn emit(
             quote!(#rt::__UngroupedBackend)
         }
     });
+    let default_layout = match api {
+        Api::WorkerWithDefault(facade) if !hosted || facade != Facade::Fixed => {
+            let backend = grouped.as_ref().map_or_else(
+                || quote!(#rt::__DefaultBackend),
+                |backend| quote!(#rt::__select_default_backend!(#backend)),
+            );
+            let db = if hosted {
+                quote!(__Db<__Storage<__SelectedBackend>>)
+            } else {
+                quote!(Stm<__SelectedBackend>)
+            };
+            quote! {
+                type __SelectedBackend = #backend;
+                impl #rt::__DefaultLayout for Initial {
+                    type Store = #db;
+                }
+            }
+        }
+        _ => TokenStream::new(),
+    };
     let client = match api {
         Api::WorkerWithDefault(facade)
             if facade == Facade::Std || (hosted && facade == Facade::Alloc) =>
@@ -243,6 +263,7 @@ pub(super) fn emit(
             }
             #(#views)*
         }
+        #default_layout
         #constructors
         #worker
         #client
@@ -382,10 +403,14 @@ fn constructors(
                     }
                 }
             });
-            let db = quote!(Stm<#rt::__DefaultBackend>);
+            let db = quote!(Stm<__SelectedBackend>);
             let new = complete.then(|| {
                 quote! {
                     pub fn new #generic (#table) -> __c::Result<#db> {
+                        Stm::new(#pass)
+                    }
+                    /// Use one version per word with the configured SS-STM width.
+                    pub fn new_ungrouped #generic (#table) -> __c::Result<Stm<#rt::__DefaultBackend>> {
                         Stm::new(#pass)
                     }
                 }
@@ -394,6 +419,12 @@ fn constructors(
                 #grouped
                 #new
                 pub fn with_initial #generic (initial: Initial, #table) -> __c::Result<#db> {
+                    Stm::with_initial(initial, #pass)
+                }
+                /// Initialize a store with one version per word.
+                pub fn with_initial_ungrouped #generic (initial: Initial, #table)
+                    -> __c::Result<Stm<#rt::__DefaultBackend>>
+                {
                     Stm::with_initial(initial, #pass)
                 }
             }

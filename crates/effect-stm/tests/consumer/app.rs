@@ -73,7 +73,23 @@ fn grow() {
     assert!(db.into_values().unwrap().events().eq([42]));
 }
 
+stm_module! {
+    pub mod totals {
+        pub shared { amount: u64 = 0 }
+        pub transaction add(n:u64) -> u64 {
+            write(amount, read(amount) + n);
+            read(amount)
+        }
+    }
+}
+
 fn main() {
+    let inferred: ledger::DefaultStm<totals::Initial> = totals::new().unwrap();
+    let _: &ledger::GroupedStm<totals::Initial> = &inferred;
+    let plain: totals::Stm<SsStm> = totals::new_ungrouped().unwrap();
+    let amount = u64::from(u32::MAX) + 1;
+    assert_eq!(inferred.worker().add(amount), Ok(amount));
+    assert_eq!(plain.worker().add(amount), Ok(amount));
     assert_eq!(SsStm::ID, "ss-stm-64");
     assert_eq!(ledger::backends::SsStmWide::ID, SsStm::ID);
     #[cfg(any(feature = "alloc", feature = "delegation", feature = "std"))]

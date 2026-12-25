@@ -101,6 +101,27 @@ fn default_budget_covers_the_verified_long_path() {
     assert!(db.into_values().pending().eq(0..32));
 }
 
+#[cfg(not(feature = "version-groups"))]
+#[test]
+fn cargo_opt_out_keeps_a_separate_version_per_word() {
+    stm_module! {
+        pub mod totals {
+            pub shared { amount: u64 = 0 }
+            pub transaction add(n:u64) -> u64 {
+                write(amount, read(amount) + n);
+                read(amount)
+            }
+        }
+    }
+    let db: effect_stm::DefaultStm<totals::Initial> = totals::new().unwrap();
+    let _: &totals::Stm<DefaultBackend> = &db;
+    for db in [db, totals::new_ungrouped().unwrap()] {
+        assert_eq!(db.worker().add(u64::MAX), Ok(u64::MAX));
+        assert_eq!(db.worker().add(1), Err(Failure::Stm(Fault::Arithmetic)));
+        assert_eq!(db.into_values().amount, u64::MAX);
+    }
+}
+
 // A fixed number of failed starts per scratch space, then a real transaction.
 // Starting the next request with a new context would repeat the failures.
 struct Contended<const FAILURES: u32>;

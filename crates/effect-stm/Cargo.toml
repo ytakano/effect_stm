@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Bounded software transactional memory with a checked transaction DSL"
 
 [features]
-default = ["ss-stm", "version64"]
+default = ["ss-stm", "version64", "version-groups"]
 alloc = ["dep:stm-alloc"]
 std = ["dep:stm-host", "delegation", "stm-delegation/std"]
 delegation = ["alloc", "dep:stm-delegation"]

@@ -46,6 +46,37 @@ fn grouped(_: &impl AsyncStore<Backend = Grouped>) {}
 fn ordinary(_: &impl AsyncStore<Backend = Wide>) {}
 
 #[test]
+fn growth_uses_the_same_default_for_all_constructors_and_can_opt_out() {
+    fn plain(_: &impl AsyncStore<Backend = effect_stm::__DefaultBackend>) {}
+    let db: effect_stm::DefaultStm<journal::Initial> = journal::new().unwrap();
+    for db in [
+        db,
+        journal::with_initial(journal::Initial::default()).unwrap(),
+        journal::builder().build().unwrap(),
+    ] {
+        #[cfg(any(feature = "version64", not(feature = "version32")))]
+        grouped(&db);
+        #[cfg(all(feature = "version32", not(feature = "version64")))]
+        plain(&db);
+        assert_eq!(db.worker().unwrap().append(ID).unwrap(), 1);
+        assert!(db.into_values().unwrap().entries().eq([ID]));
+    }
+    for db in [
+        journal::new_ungrouped().unwrap(),
+        journal::with_initial_ungrouped(journal::Initial::default()).unwrap(),
+        journal::builder()
+            .version_groups()
+            .without_version_groups()
+            .build()
+            .unwrap(),
+    ] {
+        plain(&db);
+        assert_eq!(db.worker().unwrap().append(ID).unwrap(), 1);
+        assert!(db.into_values().unwrap().entries().eq([ID]));
+    }
+}
+
+#[test]
 fn automatically_grow_across_segments_and_reuse_a_node_after_failure() {
     assert!(journal::__VersionGroups::FIXED.contains(&(2, 0)));
     assert_eq!(journal::__VersionGroups::NODE_HEADS[4], 3);
@@ -260,6 +291,45 @@ mod waiting {
         pin::pin,
         task::{Context, Poll, Waker},
     };
+
+    #[test]
+    fn changing_selection_preserves_budget_waiters_and_delegation() {
+        let plain = journal::Stm::<effect_stm::__DefaultBackend>::hosted(Host);
+        let runtime = journal::builder()
+            .memory_budget(plain.initial_bytes().unwrap())
+            .version_groups()
+            .delegation(1)
+            .waiters(1)
+            .without_version_groups()
+            .build()
+            .unwrap();
+        fn check(_: &impl AsyncStore<Backend = effect_stm::__DefaultBackend>) {}
+        check(runtime.store());
+        {
+            let mut worker = runtime.worker().unwrap();
+            assert_eq!(runtime.store().registry().port().capacity(), 1);
+            assert!(matches!(
+                worker.append(ID),
+                Err(ExecutionError::Growth(GrowthStatus::Reserve(
+                    GrowthError::ByteBudget
+                )))
+            ));
+            assert_eq!(worker.wait().start().unwrap(), 0);
+        }
+        assert_eq!(runtime.into_store().into_values().unwrap().last, 0);
+        let grouped_runtime = journal::builder()
+            .without_version_groups()
+            .waiters(1)
+            .delegation(1)
+            .version_groups()
+            .build()
+            .unwrap();
+        grouped(grouped_runtime.store());
+        assert_eq!(
+            grouped_runtime.worker().unwrap().wait().append(ID).unwrap(),
+            1
+        );
+    }
 
     #[test]
     fn cancelling_after_publication_and_during_a_wait_releases_the_worker() {
