@@ -535,3 +535,16 @@ matrix!(indexed, stm::Indexed);
 matrix!(bitmap, stm::Bitmap);
 matrix!(hierarchical, stm::HierarchicalBitmap);
 matrix!(workers, stm::WorkerFreeList<4>);
+
+#[cfg(feature = "version-groups")]
+#[test]
+fn grouped_pairs_keep_generations_across_trim_rebase_and_regrowth() {
+    // The explicit stack fixture uses [state, first, second, next, saved].
+    struct Pairs;
+    impl stm_spi::VersionGroups for Pairs {
+        const NODE_HEADS: &'static [usize] = &[0, 1, 1, 3, 4];
+    }
+    type B = stm_backends::GroupedSsStm<Pairs>;
+    cases::<B, stm::FreeList>();
+    parked::<B, stm::FreeList>();
+}

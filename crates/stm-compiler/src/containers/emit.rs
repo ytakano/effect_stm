@@ -1021,7 +1021,7 @@ fn version_groups_require_the_feature_and_a_shared_module() {
 }
 
 #[test]
-fn grouped_constructors_follow_the_fixed_facade_and_initialization_contract() {
+fn grouped_constructors_follow_the_facade_and_initialization_contract() {
     fn output(fields: TokenStream, api: Api) -> String {
         super::expand(
             quote! {
@@ -1060,7 +1060,23 @@ fn grouped_constructors_follow_the_fixed_facade_and_initialization_contract() {
     assert!(!s.contains("pubfnnew_grouped("));
     assert_eq!(s.contains("pubfnwith_initial_grouped("), visible);
 
-    let s = output(quote!(a: u32, b: u32, #[growable] q: List<u32, 3>), facade);
+    let growable = quote!(a: u32, b: u32, #[growable] q: List<u32, 3>);
+    let s = output(growable.clone(), facade);
     assert!(!s.contains("__with_version_groups"));
     assert!(!s.contains("with_initial_grouped"));
+
+    for facade in [super::Facade::Alloc, super::Facade::Std] {
+        let api = Api::WorkerWithDefault(facade);
+        let s = output(growable.clone(), api);
+        assert_eq!(s.contains("::renamed::__with_version_groups!"), visible);
+        assert_eq!(s.contains("pubfnversion_groups("), visible);
+        assert_eq!(s.contains("pubfnwith_initial_grouped("), visible);
+        assert!(!s.contains("pubfnnew_grouped("));
+        let s = output(
+            quote!(a: u32 = 1, b: u32 = 2, #[growable] q: List<u32, 3>),
+            api,
+        );
+        assert_eq!(s.contains("pubfnnew_grouped("), visible);
+        assert_eq!(s.matches("pubstruct__GrowingWorker<").count(), 1);
+    }
 }

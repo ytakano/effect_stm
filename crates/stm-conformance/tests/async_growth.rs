@@ -133,26 +133,28 @@ async fn spawned_workers_cross_a_segment_boundary_on_every_backend() {
     });
 }
 
-#[test]
-fn member_manages_the_shortage_only_after_receiving_the_leaders_reply() {
-    use std::{cell::Cell, sync::mpsc, thread, time::Duration};
+mod handoff {
+    use super::model;
+    use std::{cell::Cell, sync::mpsc, time::Duration};
 
-    // Pause the global lock fixture after a chosen CAS. The observer must
+    // Pause a lock acquisition or a read of the locked version. The observer must
     // remain infallible, including when an assertion releases the controller.
-    const TIMEOUT: Duration = Duration::from_secs(10);
-    struct Pause {
+    pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
+    pub(super) struct Pause {
         skip: usize,
         stopped: mpsc::Sender<()>,
         resume: mpsc::Receiver<()>,
     }
     thread_local! {
-        static PAUSE: Cell<Option<Pause>> = const { Cell::new(None) };
+        pub(super) static PAUSE: Cell<Option<Pause>> = const { Cell::new(None) };
     }
-    struct Gate;
+    pub(super) struct Gate;
     impl model::Observer for Gate {
         fn step(step: model::Step) {
-            if matches!(step, model::Step::Cas(_))
-                && let Some(mut pause) = PAUSE.take()
+            if matches!(
+                step,
+                model::Step::Cas(_) | model::Step::Cas64(_) | model::Step::Load64(1)
+            ) && let Some(mut pause) = PAUSE.take()
             {
                 if pause.skip > 0 {
                     pause.skip -= 1;
@@ -164,7 +166,7 @@ fn member_manages_the_shortage_only_after_receiving_the_leaders_reply() {
             }
         }
     }
-    fn gate(skip: usize) -> (Pause, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    pub(super) fn gate(skip: usize) -> (Pause, mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (stopped, waiting) = mpsc::channel();
         let (release, resume) = mpsc::channel();
         (
@@ -177,6 +179,12 @@ fn member_manages_the_shortage_only_after_receiving_the_leaders_reply() {
             release,
         )
     }
+}
+
+#[test]
+fn member_manages_the_shortage_only_after_receiving_the_leaders_reply() {
+    use handoff::*;
+    use std::thread;
     type B = model::Global<Gate>;
     let db = store!(B, HostWaitPort::new());
     let rt = AsyncRuntime::builder(db)
@@ -493,4 +501,101 @@ fn closing_after_publication_does_not_count_an_unissued_request() {
         (run.additions, run.resubmissions, run.user_counts.attempts),
         (1, 0, 1)
     );
+}
+
+#[cfg(feature = "version-groups")]
+#[test]
+fn grouped_leader_returns_a_shortage_before_the_issuer_grows() {
+    use handoff::*;
+    use std::thread;
+    use stm_backends::model::FixedFixture;
+    use stm_spi::VersionGroups;
+
+    stm::stm_module! {
+        pub mod grouped {
+            pub shared {
+                count: u64 = 0,
+                #[growable]
+                items: List<u64, 65>,
+            }
+            pub transaction hold() -> u64 {
+                write(count, 0u64);
+                read(count)
+            }
+            pub transaction append(value: u64) -> u64 {
+                write(count,read(count)+1u64);
+                items.push_back(value);
+                read(count)
+            }
+        }
+    }
+    use grouped::*;
+    type B = <stm_backends::GroupedSsStm<__VersionGroups> as FixedFixture>::Instrumented<Gate>;
+    assert_eq!(__VersionGroups::FIXED, [(0, 0), (1, 0)]);
+    assert_eq!(__VersionGroups::NODE_HEADS[4], 3);
+    let builder = Stm::<B>::hosted(Host);
+    let bytes = builder.maximum_bytes().unwrap();
+    let db = builder
+        .budget(bytes)
+        .new()
+        .unwrap()
+        .with_waiters::<1, _>(HostWaitPort::new());
+    let rt = AsyncRuntime::builder(db)
+        .max_attempts(2)
+        .max_delegates(2)
+        .build()
+        .unwrap();
+    thread::scope(|scope| {
+        let db = rt.store();
+        let append = move |value| append::bind(db, value).unwrap();
+        let (lock, locked, unlock) = gate(0);
+        let holder = scope.spawn(move || {
+            PAUSE.set(Some(lock));
+            let mut cx = grouped::Context::<B>::new();
+            assert_eq!(hold::bind(db).unwrap().run(&mut cx, policy()).result, Ok(0));
+        });
+        locked.recv_timeout(TIMEOUT).unwrap();
+        let mut leader = rt.worker().unwrap();
+        let mut member = rt.worker().unwrap();
+        for w in [&mut leader, &mut member] {
+            for _ in 0..32 {
+                let (report, _) = ready(w.run_report_async(append(1))).unwrap();
+                assert_eq!((report.attempts, report.conflicts), (2, 2));
+            }
+            assert!(w.delegation_enabled());
+        }
+        // The second observation of the odd version is inside the leader turn.
+        let (pause, elected, release) = gate(1);
+        let leader = scope.spawn(move || {
+            PAUSE.set(Some(pause));
+            let (report, role) = ready(leader.run_report_async(append(2))).unwrap();
+            assert!(matches!(role, Role::Leader(_)));
+            assert_eq!((report.attempts, report.conflicts), (2, 2));
+        });
+        elected.recv_timeout(TIMEOUT).unwrap();
+        let signal = Arc::default();
+        let value = 0x0123_4567_89ab_cdef;
+        let mut manager = Manager::<B>::new(policy()).unwrap();
+        let mut task = pin!(member.run_with_growth_async(append(value), &mut manager, GROW, NOW));
+        assert!(drive(task.as_mut(), &signal).is_pending());
+        unlock.send(()).unwrap();
+        holder.join().unwrap();
+        release.send(()).unwrap();
+        leader.join().unwrap();
+        assert!(signal.0.load(SeqCst));
+        assert_eq!(db.management().storage_info().unwrap().published, 0);
+        let Poll::Ready(Ok(run)) = drive(task.as_mut(), &signal) else {
+            panic!("issuer did not resume")
+        };
+        assert!(matches!(run.status, AsyncGrowthStatus::Complete));
+        assert_eq!((run.additions, run.resubmissions), (1, 1));
+        assert_eq!(
+            (run.user_counts.attempts, run.user_counts.conflicts),
+            (3, 1)
+        );
+        assert_eq!(run.user.last.unwrap().0.result, Ok(1));
+    });
+    let values = rt.into_store().into_values().unwrap();
+    assert_eq!(values.count, 1);
+    assert!(values.items().eq([0x0123_4567_89ab_cdef]));
 }

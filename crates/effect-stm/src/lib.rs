@@ -40,13 +40,15 @@
 //! different [backend](backends), construct `counter::Stm::<B>::new()?`.
 //!
 //! Enable `version-groups` to opt into `counter::Stm::new_grouped()?` or
-//! `counter::Stm::with_initial_grouped(initial)?` on fixed shared stores.
+//! `counter::Stm::with_initial_grouped(initial)?` on shared stores.
 //! The compiler checks the module's transactions for words that are always
 //! written together. These words can share one versioned lock, even when
 //! read separately. If no group is found, these constructors use ordinary
 //! SS-STM. Both choices use 64-bit versions. The usual constructors keep
 //! their existing backend and version width. To name the inferred store
 //! in a type signature, use `effect_stm::GroupedStm<counter::Initial>`.
+//! When using a builder, select `builder().version_groups()` to combine
+//! inference with a growth budget, condition waiting or delegation.
 //!
 //! With SS-STM and `alloc`, mark a container `#[growable]` and use the
 //! same `new()` constructor. With `std`, use `builder().waiters(n).build()`
@@ -102,7 +104,7 @@ pub trait __VersionGroupLayout {
     type Store;
 }
 
-/// The fixed store selected by a module's `new_grouped` and
+/// The store selected by a module's `new_grouped` and
 /// `with_initial_grouped` constructors.
 ///
 /// Use the generated `Initial` type as the argument, for example

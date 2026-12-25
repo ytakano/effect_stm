@@ -108,10 +108,11 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 | `delegation` | `alloc` と[同期](../stm-delegation/README.md)・[非同期](../../docs/async_delegation.md)の要求委譲。`no_std` でも `Runtime` と `AsyncRuntime` を利用可能 |
 | `version64`（既定） | [64ビット版管理](../../docs/version_width.md)の標準型と `Wide` 別名 |
 | `version32` | 32ビット版管理の型を追加 |
+| `version-groups` | [同時に書き込むセルの版を共有](../../docs/shared.md#一緒に書き込むセルで版を共有する)。固定長と `#[growable]` の `Stm::new_grouped()`、`Stm::with_initial_grouped(...)`、ビルダーの `.version_groups()` で選択 |
 | `explicit-layout` | [明示レイアウト](../../docs/typed_layout.md) と領域ハンドル |
 | `free-list`、`indexed`、`bitmap`、`hierarchical-bitmap`、`worker-free-list` | 明示レイアウトの Pool の空き管理方式 |
 
-`alloc`、`std`、`delegation`、`version64` は64ビット atomic 対応環境向けです。
+`alloc`、`std`、`delegation`、`version64`、`version-groups` は64ビット atomic 対応環境向けです。
 `alloc` だけを追加する場合は実行環境のアロケータを使います。既定の SS-STM で
 [`#[growable]` による自動拡張](../../docs/shared.md#ホストでの拡張と回復) を利用できます。
 

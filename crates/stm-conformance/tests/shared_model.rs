@@ -134,7 +134,7 @@ struct Case<'a, D, C> {
 }
 
 macro_rules! compare {
-    ($case:ident, $module:ident::$op:ident, $expected:expr $(,$kind:ident($arg:expr))*) => {{
+    ($case:ident, $module:ident::$op:ident, $expected:expr $(,$kind:ident($arg:expr))* $(=> $field:ident)?) => {{
         let tx = $case.module.transactions.iter().find(|t|t.name == stringify!($op)).unwrap();
         use $module::$op as op;
         assert_eq!(tx.program_hash(&$case.module.store), op::PROGRAM_HASH);
@@ -152,6 +152,7 @@ macro_rules! compare {
         assert_eq!(report.attempts,1);
         assert_eq!(report.result.map(Value::U32),logical,"{} {inputs:?}",tx.name);
         assert_eq!(report.result,$expected,"{} {inputs:?}",tx.name);
+        $(report.$field)?
     }};
 }
 
@@ -369,5 +370,169 @@ fn bounded_passes_match_the_reference_and_restore_prior_iterations() {
         passes::<SsStm>(&module, metered);
         #[cfg(feature = "version-groups")]
         passes::<GroupedSsStm<bounded_passes::__VersionGroups>>(&module, metered);
+    }
+}
+
+#[cfg(feature = "version-groups")]
+mod grouped_pool {
+    use super::*;
+    use stm_spi::VersionGroups;
+
+    fixture! { SOURCE,
+        pub mod work {
+            pub struct Record { id: u32, amount: u64 }
+            pub shared {
+                latest: Record = Record { id: 0, amount: 4294967296 },
+                incoming: Queue<Record, 1>,
+                #[growable] pending: List<Record, 65>,
+                #[growable] active: List<Record, 1>,
+                #[growable] fifo: Queue<Record, 2>,
+                #[growable] buffer: Deque<Record, 2>,
+                #[growable] entries: Map<u64, Record, 12>,
+                #[growable] keys: Set<u64, 12>,
+            }
+            fn amount(id: u32) -> u64 { 0x100000000u64 + cast::<u64>(id) }
+            pub transaction add(id: u32) -> u32 {
+                let item = Record { id: id, amount: amount(id) };
+                write(latest, item);
+                incoming.push_back(item);
+                incoming.move_to(pending);
+                pending.len()
+            }
+            pub transaction last() -> u32 {
+                let item = read(latest);
+                check(item.amount == amount(item.id));
+                item.id
+            }
+            pub transaction stage() -> u32 {
+                pending.move_to(active, 0, 1);
+                active.move_to(fifo, 0, 1);
+                fifo.move_to(buffer);
+                let item = buffer.peek_front();
+                check(item.amount == amount(item.id));
+                item.id
+            }
+            pub transaction save() -> u32 {
+                let item = buffer.pop_front();
+                check(entries.insert(item.amount, item));
+                check(keys.insert(item.amount));
+                entries.len()
+            }
+            pub transaction replace(id: u32, new_id: u32) -> u32 {
+                let item = Record { id: new_id, amount: amount(new_id) };
+                check(!entries.insert(amount(id), item));
+                let found = entries.get(amount(id));
+                found.id
+            }
+            pub transaction remove(id: u32, extra: u32) -> u32 {
+                let key = keys.at(0, 1);
+                check(key == amount(id));
+                keys.remove(key);
+                let item = entries.remove(key);
+                check(item.amount == amount(item.id));
+                write(latest, item);
+                item.id + extra
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_prefix_and_recycled_nodes_match_the_model_across_segments() {
+        use work::*;
+        type B = GroupedSsStmWithCounters<__VersionGroups>;
+        assert_eq!((INITIAL_SEGMENTS, SEGMENTS, PER_SEGMENT), (0, 2, 64));
+        assert_eq!(__VersionGroups::FIXED, [(0, 0), (1, 0), (2, 0)]);
+        // The first map value uses a singleton child slot and a paired suffix.
+        assert_eq!(&__VersionGroups::NODE_HEADS[5..8], [5, 6, 6]);
+        let module = compile(SOURCE.parse().unwrap()).unwrap();
+        for metered in [false, true] {
+            let builder = Stm::<B>::hosted(stm_host::Host);
+            let budget = builder.maximum_bytes().unwrap();
+            let mut case = Case {
+                module: &module,
+                model: Model::new(&module.store)
+                    .with_initial(vec![vec![Value::Struct {
+                        id: 0,
+                        fields: vec![Value::U32(0), Value::U64(1 << 32)],
+                    }]])
+                    .unwrap(),
+                db: builder.budget(budget).new().unwrap(),
+                cx: Context::<B>::new(),
+                metered,
+            };
+            let policy = Policy::max_attempts(2)
+                .unwrap()
+                .with_instruction_budget(u32::MAX);
+            let mut manager = stm_host::Manager::<B>::new(policy).unwrap();
+            for id in 1..=65 {
+                if id == 1 || id == 65 {
+                    let shortage = compare!(case, work::add, Err(Failure::PoolExhausted),
+                        U32(id) => shortage)
+                    .unwrap();
+                    compare!(case, work::last, Ok(id - 1));
+                    case.db
+                        .management()
+                        .reserve(shortage, &mut manager)
+                        .result
+                        .unwrap()
+                        .unwrap()
+                        .prepare(&mut manager)
+                        .unwrap()
+                        .publish(&mut manager)
+                        .result
+                        .unwrap();
+                    case.model.publish(1).unwrap();
+                }
+                compare!(case, work::add, Ok(id), U32(id));
+            }
+            compare!(case, work::add, Err(Failure::Full), U32(66));
+            compare!(case, work::last, Ok(65));
+
+            // Relink a live list node, then free and reuse it for blocks
+            // and pages. Keep the second segment live through tree repair.
+            for id in 1..=12 {
+                compare!(case, work::stage, Ok(id));
+                compare!(case, work::save, Ok(id));
+                if id == 1 {
+                    case.cx.take_counters().unwrap();
+                    compare!(case, work::replace, Ok(42), U32(1), U32(42));
+                    assert_eq!(case.cx.take_counters().unwrap().cas_attempts, Some(2));
+                }
+            }
+            // The first deletion merges pages before the arithmetic fault.
+            compare!(
+                case,
+                work::remove,
+                Err(Failure::Stm(Fault::Arithmetic)),
+                U32(1),
+                U32(u32::MAX)
+            );
+            compare!(case, work::last, Ok(65));
+            for id in 1..=12 {
+                compare!(
+                    case,
+                    work::remove,
+                    Ok(if id == 1 { 42 } else { id }),
+                    U32(id),
+                    U32(0)
+                );
+            }
+            assert_eq!(case.model.used_nodes(), 53);
+            let values = case.db.into_values().unwrap();
+            assert_eq!(
+                values.latest,
+                Record {
+                    id: 12,
+                    amount: (1 << 32) + 12
+                }
+            );
+            assert!(values.pending().eq((13..=65).map(|id| Record {
+                id,
+                amount: (1 << 32) + u64::from(id)
+            })));
+            assert!(values.incoming().eq([]) && values.active().eq([]));
+            assert!(values.fifo().eq([]) && values.buffer().eq([]));
+            assert!(values.entries().eq([]) && values.keys().eq([]));
+        }
     }
 }

@@ -20,6 +20,11 @@ stm_module! {
             GroupedStm { left: read(left), right: read(right) }
         }
 
+        pub transaction received() -> u32 {
+            check(read(right) != 0);
+            read(right)
+        }
+
         pub transaction transfer(amount: u32) -> u32 {
             write(left, read(left) - amount);
             write(right, read(right) + amount);
@@ -121,4 +126,48 @@ fn required_values_and_symbol_table_are_forwarded() {
     let values = db.into_values();
     assert_eq!((values.total, values.calls), (14, 3));
     assert_eq!(values.seen().next(), Some(table.id("a").unwrap()));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn fixed_builders_preserve_logical_wait_dependencies_and_wide_fallback() {
+    use std::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let db = pair::builder().waiters(1).version_groups().build().unwrap();
+    let mut reader = db.worker();
+    let mut cx = Context::from_waker(Waker::noop());
+    {
+        let mut pending = pin!(reader.wait_async().received());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(db.worker().transfer(1), Ok(9));
+        assert_eq!(pending.as_mut().poll(&mut cx), Poll::Ready(Ok(1)));
+    }
+    assert_eq!(reader.wait().received(), Ok(1));
+    assert_eq!(db.into_values().right, 1);
+
+    let rt = pair::builder()
+        .version_groups()
+        .delegation(2)
+        .waiters(1)
+        .with_initial(pair::Initial { left: 4, right: 0 })
+        .unwrap();
+    {
+        let mut reader = rt.worker().unwrap();
+        let mut pending = pin!(reader.wait_async().received());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(rt.worker().unwrap().transfer(3), Ok(1));
+        assert_eq!(pending.as_mut().poll(&mut cx), Poll::Ready(Ok(3)));
+    }
+    assert_eq!(rt.into_store().into_values().right, 3);
+
+    let rt = split::builder()
+        .delegation(1)
+        .version_groups()
+        .build()
+        .unwrap();
+    let _: &split::Stm<Wide> = rt.store();
+    assert_eq!(rt.worker().unwrap().deposit(1), Ok(11));
 }

@@ -195,15 +195,30 @@ pub(super) fn emit(
         }
     });
     let worker = (!hosted && api != Api::Core).then(|| worker(m, rt, parameters));
+    let grouped = grouping.map(|has_pairs| {
+        if has_pairs {
+            quote!(#rt::__GroupedBackend<__VersionGroups>)
+        } else {
+            quote!(#rt::__UngroupedBackend)
+        }
+    });
     let client = match api {
         Api::WorkerWithDefault(facade)
             if facade == Facade::Std || (hosted && facade == Facade::Alloc) =>
         {
-            client::emit(m, rt, facade, parameters, symbols, complete)
+            client::emit(
+                m,
+                rt,
+                facade,
+                parameters,
+                symbols,
+                complete,
+                grouped.as_ref(),
+            )
         }
         _ => TokenStream::new(),
     };
-    let constructors = constructors(m, rt, api, symbols, complete, direct, grouping);
+    let constructors = constructors(m, rt, api, symbols, complete, direct, grouped.as_ref());
     quote! {
         const _: [(); #header] = [(); #rt::segmented::header::WORDS];
         const __FIXED:__c::Layout = __c::Layout::new(#p,#c,#d);
@@ -305,7 +320,7 @@ fn constructors(
     symbols: bool,
     complete: bool,
     direct: Option<&Ident>,
-    grouping: Option<bool>,
+    grouped: Option<&TokenStream>,
 ) -> TokenStream {
     let shape = m.store.shared_layout().unwrap();
     let generic = symbols.then(|| quote!(<const __N:__p::usize>));
@@ -345,12 +360,7 @@ fn constructors(
         let shortcuts = matches!(api, Api::WorkerWithDefault(_)).then(|| {
             // Cargo can unify the host macro feature independently of this
             // facade. Let the target crate decide whether to expose the API.
-            let grouped = grouping.map(|has_pairs| {
-                let backend = if has_pairs {
-                    quote!(#rt::__GroupedBackend<__VersionGroups>)
-                } else {
-                    quote!(#rt::__UngroupedBackend)
-                };
+            let grouped = grouped.map(|backend| {
                 let new = complete.then(|| quote! {
                     /// Construct a fixed store with automatically inferred version groups.
                     pub fn new_grouped #generic (#table) -> __c::Result<Self> {
@@ -390,8 +400,7 @@ fn constructors(
         });
         let default_storage = (api == Api::WorkerWithDefault(Facade::Std)).then(|| {
             quote! {
-                type __FixedStorage<B> = #storage;
-                type __Storage = __FixedStorage<#rt::__DefaultBackend>;
+                type __Storage<B> = #storage;
             }
         });
         return quote! {

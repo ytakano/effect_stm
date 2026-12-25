@@ -28,12 +28,19 @@ pub struct VersionFamily {
 /// slot in column order. The first valid assignment wins. Ignore invalid
 /// entries and leave unassigned slots mapped to themselves. Heads name
 /// physical version slots directly and are never remapped recursively.
-/// For N store slots, visit at most the first N rows of each family.
-/// When N exceeds `u32::MAX`, use the identity mapping for the entire store.
+/// For N fixed slots, visit at most the first N rows of each family.
+/// When N exceeds `u32::MAX`, use the identity mapping for the fixed prefix.
 #[doc(hidden)]
 pub trait VersionGroups: Send + Sync + 'static {
     const FIXED: &'static [(usize, usize)] = &[];
     const FAMILIES: &'static [VersionFamily] = &[];
+
+    /// Repeated physical node layout after the fixed prefix. Empty means
+    /// one version per slot. Otherwise the length is the entire node stride,
+    /// including management words. At offset i within a node, use the given
+    /// offset directly if it is at most i, or i itself for an invalid entry.
+    /// Generated maps keep state, owner and free-list words independent.
+    const NODE_HEADS: &'static [usize] = &[];
 }
 
 /// The stage at which an attempt encountered contention.

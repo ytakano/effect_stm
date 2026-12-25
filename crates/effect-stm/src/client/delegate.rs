@@ -2,8 +2,8 @@
 
 use super::{ExecutionError, SetupError, wait_result};
 use crate::{
-    __DefaultBackend, __WORKER_ATTEMPTS, WaitPolicy,
-    alloc::{MANAGEMENT_READS, MANAGEMENT_WRITES, Manager},
+    __WORKER_ATTEMPTS, WaitPolicy,
+    alloc::{MANAGEMENT_READS, MANAGEMENT_WRITES},
     containers,
     delegation::{AsyncGrowthStatus, AsyncRuntime, AsyncWorker},
     dispatch::{AsyncCall, AsyncStore, AsyncWaitStore, GrowableError, SharedError},
@@ -62,15 +62,11 @@ pub fn grow<'a, S, C, H>(
     issuer: &mut Issuer<'a, S>,
     store: &'a S,
     mut bind: impl FnMut() -> containers::Result<C>,
-    manager: &mut Manager<__DefaultBackend>,
+    manager: &mut S::Manager<MANAGEMENT_READS, MANAGEMENT_WRITES>,
     growth: GrowthPolicy,
 ) -> Result<C::Output, ExecutionError<S::GrowthFailure<'a>>>
 where
-    S: AsyncGrowthStore<
-            Shortage = H,
-            Failure = GrowableError<H>,
-            Manager<MANAGEMENT_READS, MANAGEMENT_WRITES> = Manager<__DefaultBackend>,
-        >,
+    S: AsyncGrowthStore<Shortage = H, Failure = GrowableError<H>>,
     C: AsyncCall<S>,
 {
     let mut additions = 0;
@@ -97,17 +93,12 @@ where
 pub async fn wait_grow<'a, S, C, H>(
     issuer: &mut Issuer<'a, S>,
     call: C,
-    manager: &mut Manager<__DefaultBackend>,
+    manager: &mut S::Manager<MANAGEMENT_READS, MANAGEMENT_WRITES>,
     growth: GrowthPolicy,
     policy: WaitPolicy,
 ) -> Result<C::Output, ExecutionError<S::GrowthFailure<'a>>>
 where
-    S: AsyncWaitStore<HostWait, 0>
-        + AsyncGrowthStore<
-            Shortage = H,
-            Failure = GrowableError<H>,
-            Manager<MANAGEMENT_READS, MANAGEMENT_WRITES> = Manager<__DefaultBackend>,
-        >,
+    S: AsyncWaitStore<HostWait, 0> + AsyncGrowthStore<Shortage = H, Failure = GrowableError<H>>,
     H: Copy + Send + Into<crate::SegmentedError>,
     C: AsyncCall<S>,
 {

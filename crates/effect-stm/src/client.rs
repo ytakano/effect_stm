@@ -136,7 +136,20 @@ mod host_errors {
 }
 
 #[doc(hidden)]
-pub fn manager() -> Result<Manager<__DefaultBackend>, SetupError> {
+pub trait WorkerBackend: crate::spi::SegmentedBackend {}
+
+impl WorkerBackend for __DefaultBackend {}
+#[cfg(all(
+    feature = "version-groups",
+    feature = "version32",
+    not(feature = "version64")
+))]
+impl WorkerBackend for crate::__UngroupedBackend {}
+#[cfg(feature = "version-groups")]
+impl<M: crate::spi::VersionGroups> WorkerBackend for crate::__GroupedBackend<M> {}
+
+#[doc(hidden)]
+pub fn manager<B: WorkerBackend>() -> Result<Manager<B>, SetupError> {
     Ok(Manager::new(__WORKER_POLICY)?)
 }
 

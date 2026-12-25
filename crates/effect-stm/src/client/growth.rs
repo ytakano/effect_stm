@@ -4,11 +4,11 @@ use super::ExecutionError;
 use stm::{
     Notify,
     containers::Report,
-    segmented::{GrowthPolicy, UserReport, WaitGrowStep},
+    segmented::{GrowthPolicy, UserReport, WaitGrow, WaitGrowStep},
 };
 use stm_alloc::{MANAGEMENT_READS, MANAGEMENT_WRITES};
 
-type Manager = stm_alloc::Manager<crate::__DefaultBackend>;
+type Manager<S, H> = <S as WaitGrow<H>>::Manager<MANAGEMENT_READS, MANAGEMENT_WRITES>;
 
 // Only a completed request with a shortage can trigger management. Return
 // None when the same inputs should be resubmitted, even if a concurrent
@@ -16,13 +16,13 @@ type Manager = stm_alloc::Manager<crate::__DefaultBackend>;
 fn step<'a, S, H, T>(
     owner: &'a S,
     notify: &'a H,
-    manager: &mut Manager,
+    manager: &mut Manager<S, H>,
     remaining: &mut GrowthPolicy,
     report: Report<T>,
 ) -> Result<Option<T>, ExecutionError<S::Failure<'a>>>
 where
     H: Notify,
-    S: WaitGrowStep<H, Manager<MANAGEMENT_READS, MANAGEMENT_WRITES> = Manager>,
+    S: WaitGrowStep<H>,
 {
     let Some(shortage) = report.shortage() else {
         return report.result.map(Some).map_err(Into::into);
@@ -46,13 +46,13 @@ where
 pub fn grow<'a, S, H, T>(
     owner: &'a S,
     notify: &'a H,
-    manager: &mut Manager,
+    manager: &mut Manager<S, H>,
     mut growth: GrowthPolicy,
     mut request: impl FnMut() -> Report<T>,
 ) -> Result<T, ExecutionError<S::Failure<'a>>>
 where
     H: Notify,
-    S: WaitGrowStep<H, Manager<MANAGEMENT_READS, MANAGEMENT_WRITES> = Manager>,
+    S: WaitGrowStep<H>,
 {
     loop {
         if let Some(value) = step(owner, notify, manager, &mut growth, request())? {
@@ -82,13 +82,13 @@ fn after_wait<T, F>(
 pub fn wait_grow<'a, S, T>(
     owner: &'a S,
     registry: &'a Registry,
-    manager: &mut Manager,
+    manager: &mut Manager<S, Registry>,
     mut growth: GrowthPolicy,
     mut wait: WaitPolicy,
     mut request: impl FnMut() -> retry::Request<Report<T>>,
 ) -> Result<T, ExecutionError<S::Failure<'a>>>
 where
-    S: WaitGrowStep<Registry, Manager<MANAGEMENT_READS, MANAGEMENT_WRITES> = Manager>,
+    S: WaitGrowStep<Registry>,
 {
     loop {
         let report = retry::run_wait(registry, wait, &mut request);
@@ -103,13 +103,13 @@ where
 pub async fn wait_grow_async<'a, S, T>(
     owner: &'a S,
     registry: &'a Registry,
-    manager: &mut Manager,
+    manager: &mut Manager<S, Registry>,
     mut growth: GrowthPolicy,
     mut wait: WaitPolicy,
     mut request: impl FnMut() -> retry::Request<Report<T>>,
 ) -> Result<T, ExecutionError<S::Failure<'a>>>
 where
-    S: WaitGrowStep<Registry, Manager<MANAGEMENT_READS, MANAGEMENT_WRITES> = Manager>,
+    S: WaitGrowStep<Registry>,
 {
     use core::{future::poll_fn, task::Poll};
     loop {

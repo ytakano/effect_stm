@@ -838,3 +838,252 @@ fn colliding_hints_retain_independent_versions_and_exact_log_limits() {
     assert_eq!(B::last_conflict_slot(&scratch), Some(64));
     assert_eq!(versions(&db)[64], 6);
 }
+
+mod segmented {
+    use super::*;
+
+    // Prefix 0 is the table generation and slots 1 and 2 share a lock.
+    // Each segment has one node. Only its two payload words share a lock.
+    struct Nodes;
+    impl VersionGroups for Nodes {
+        const FIXED: &'static [(usize, usize)] = &[(2, 1)];
+        const NODE_HEADS: &'static [usize] = &[0, 1, 2, 2, 4];
+    }
+
+    type T = GroupedSsStmWithCounters<Nodes>;
+    struct Pages<'a>(&'a [[Cell; 5]]);
+    impl SegmentGuard<Cell> for Pages<'_> {
+        type Cell<'a>
+            = &'a Cell
+        where
+            Self: 'a;
+        fn cell(&self, offset: usize) -> Option<&Cell> {
+            self.0.get(offset / 5)?.get(offset % 5)
+        }
+    }
+
+    fn image(page: &[Cell; 5]) -> [(u32, u64); 5] {
+        page.each_ref()
+            .map(|c| (c.value.load(SeqCst), c.version.load(SeqCst)))
+    }
+
+    #[test]
+    fn one_lock_per_node_payload_and_fixed_group_preserves_logical_branch_entries() {
+        let db = T::init([1, 2, 3]);
+        let pages = [[4, 5, 6, 7, 8], [9, 10, 11, 12, 13]].map(|p| p.map(T::init_cell));
+        let mut scratch = T::scratch::<6, 6>();
+        let mut tx = T::begin_with_segments(&db, &mut scratch, Pages(&pages)).unwrap();
+        for slot in [1, 2, 5, 6, 10, 11] {
+            assert_eq!(tx.read(slot), Ok(slot as u32 + 1));
+        }
+        assert_eq!(tx.read(0), Err(Fault::ReadFull));
+        tx.abort();
+
+        let mut tx = T::begin_with_segments(&db, &mut scratch, Pages(&pages)).unwrap();
+        tx.write(11, 99).unwrap();
+        let mut saved = [0];
+        assert_eq!(tx.save_writes(&mut saved), Some(1));
+        tx.write(11, 88).unwrap();
+        tx.write(3, 77).unwrap();
+        assert_eq!(tx.read(10), Ok(11));
+        assert!(tx.restore_writes(&saved));
+        assert_eq!(tx.read(11), Ok(99));
+        assert_eq!(tx.read(3), Ok(4));
+        for slot in [2, 1, 6, 5] {
+            tx.write(slot, slot as u32 + 10).unwrap();
+        }
+        assert_eq!((tx.read_count(), tx.write_count()), (2, 5));
+        assert_eq!(tx.read_slot(0), Some(10));
+        assert_eq!(tx.write_slot(0), Some(11));
+        assert_eq!(tx.write_slot(1), Some(2));
+        tx.commit().unwrap();
+        let counts = T::take_counters(&mut scratch).unwrap();
+        assert_eq!(counts.cas_attempts, Some(3));
+        assert_eq!(counts.validations, Some(3 + 2 + 1));
+        assert_eq!(versions(&db), [0, 2, 0]);
+        assert_eq!(values(&db), [1, 11, 12]);
+        assert_eq!(image(&pages[0]), [(4, 0), (5, 0), (15, 2), (16, 0), (8, 0)]);
+        assert_eq!(
+            image(&pages[1]),
+            [(9, 0), (10, 0), (11, 2), (99, 0), (13, 0)]
+        );
+    }
+
+    #[test]
+    fn short_table_rejects_values_even_when_the_head_is_present() {
+        let db = T::init([1, 2, 3]);
+        let page = [4, 5, 6, 7, 8].map(T::init_cell);
+        let mut scratch = T::scratch::<3, 3>();
+        struct Prefix<'a>(&'a [Cell]);
+        impl SegmentGuard<Cell> for Prefix<'_> {
+            type Cell<'a>
+                = &'a Cell
+            where
+                Self: 'a;
+            fn cell(&self, offset: usize) -> Option<&Cell> {
+                self.0.get(offset)
+            }
+        }
+        for slot in [6, usize::MAX] {
+            let mut tx = T::begin_with_segments(&db, &mut scratch, Prefix(&page[..3])).unwrap();
+            tx.prefetch_reads(&[slot, 5]);
+            assert_eq!(tx.read(5), Ok(6));
+            tx.write(2, 55).unwrap();
+            assert_eq!(tx.read(slot), Err(Fault::OutOfBounds));
+            tx.abort();
+        }
+        let mut tx = T::begin_with_segments(&db, &mut scratch, Prefix(&page[..3])).unwrap();
+        tx.write(3, 99).unwrap();
+        assert_eq!(tx.write(6, 55), Err(Fault::OutOfBounds));
+        tx.abort();
+        assert_eq!(values(&db), [1, 2, 3]);
+        let mut tx = T::begin_with_segments(&db, &mut scratch, Prefix(&page)).unwrap();
+        assert_eq!(tx.read(3), Ok(4));
+        tx.write(6, 55).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(image(&page)[2..4], [(6, 2), (55, 0)]);
+    }
+
+    #[test]
+    fn a_stale_table_generation_invalidates_both_reads_and_updates() {
+        let db = T::init([1, 2, 3]);
+        let pages = [[5; 5].map(T::init_cell), [6; 5].map(T::init_cell)];
+        let mut scratch = T::scratch::<3, 2>();
+        let mut tx = T::begin_with_segments(&db, &mut scratch, Pages(&pages[..1])).unwrap();
+        assert_eq!(tx.read(0), Ok(1));
+        update(&db, &[(0, 2)]).unwrap();
+        assert_eq!(tx.read(6), Err(READ));
+        tx.abort();
+        assert_eq!(T::last_conflict_slot(&scratch), Some(0));
+        let mut tx = T::begin_with_segments(&db, &mut scratch, Pages(&pages)).unwrap();
+        assert_eq!(tx.read(0), Ok(2));
+        tx.write(2, 55).unwrap();
+        tx.write(11, 66).unwrap();
+        update(&db, &[(0, 3)]).unwrap();
+        assert_eq!(tx.commit(), Err(VALIDATION));
+        assert_eq!(T::last_conflict_slot(&scratch), Some(0));
+        assert_eq!(values(&db), [3, 2, 3]);
+        assert_eq!(versions(&db), [4, 0, 0]);
+        assert_eq!(image(&pages[1]), [(6, 0); 5]);
+    }
+
+    #[test]
+    fn grouped_reads_do_not_mix_snapshots_across_the_prefix_or_segments() {
+        for (first, next) in [(1, 6), (6, 2), (5, 6), (6, 11)] {
+            for hinted in [true, false] {
+                let db = T::init([1; 3]);
+                let pages = [[1; 5].map(T::init_cell), [1; 5].map(T::init_cell)];
+                let mut scratch = T::scratch::<2, 0>();
+                let mut reader = T::begin_with_segments(&db, &mut scratch, Pages(&pages)).unwrap();
+                if hinted {
+                    reader.prefetch_reads(&[first, next]);
+                }
+                assert_eq!(reader.read(first), Ok(1));
+                let mut other = T::scratch::<0, 6>();
+                let mut writer = T::begin_with_segments(&db, &mut other, Pages(&pages)).unwrap();
+                for slot in [1, 2, 5, 6, 10, 11] {
+                    writer.write(slot, 2).unwrap();
+                }
+                writer.commit().unwrap();
+                assert_eq!(reader.read(next), Err(READ));
+                assert_eq!(reader.read_count(), 1);
+                reader.abort();
+                let mut retry = T::begin_with_segments(&db, &mut scratch, Pages(&pages)).unwrap();
+                assert_eq!(retry.read(first), Ok(2));
+                assert_eq!(retry.read(next), Ok(2));
+                retry.commit().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn sibling_conflict_after_two_locks_restores_both_and_reuses_scratch() {
+        let db = T::init([1; 3]);
+        let pages = [[2; 5].map(T::init_cell), [3; 5].map(T::init_cell)];
+        let mut scratch = T::scratch::<1, 3>();
+        let mut tx = T::begin_with_segments(&db, &mut scratch, Pages(&pages)).unwrap();
+        for slot in [11, 6, 2] {
+            tx.write(slot, 4).unwrap();
+        }
+        assert_eq!(tx.read(10), Ok(3));
+        let mut other = T::scratch::<0, 1>();
+        let mut writer = T::begin_with_segments(&db, &mut other, Pages(&pages)).unwrap();
+        writer.write(10, 42).unwrap();
+        writer.commit().unwrap();
+        assert_eq!(tx.commit(), Err(LOCK));
+        assert_eq!(T::last_conflict_slot(&scratch), Some(10));
+        assert_eq!(
+            T::take_counters(&mut scratch).unwrap().cas_attempts,
+            Some(3)
+        );
+        assert_eq!(versions(&db), [0; 3]);
+        assert_eq!(values(&db), [1; 3]);
+        assert_eq!(image(&pages[0]), [(2, 0); 5]);
+        assert_eq!(image(&pages[1]), [(3, 0), (3, 0), (42, 2), (3, 0), (3, 0)]);
+        let mut tx = T::begin_with_segments(&db, &mut scratch, Pages(&pages)).unwrap();
+        tx.write(11, 9).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(image(&pages[1])[2..4], [(42, 4), (9, 0)]);
+    }
+
+    #[test]
+    fn exhausted_head_rolls_back_and_rebase_checks_unused_words_before_reset() {
+        let mut db = T::init([1; 3]);
+        let mut pages = [[2; 5].map(T::init_cell), [3; 5].map(T::init_cell)];
+        pages[1][2].version.store(u64::MAX - 1, SeqCst);
+        pages[0][2].version.store(2, SeqCst);
+        db.cells[1].version.store(4, SeqCst);
+        let mut scratch = T::scratch::<0, 3>();
+        let mut tx = T::begin_with_segments(&db, &mut scratch, Pages(&pages)).unwrap();
+        for slot in [2, 6, 11] {
+            tx.write(slot, 9).unwrap();
+        }
+        assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
+        assert_eq!(versions(&db), [0, 4, 0]);
+        assert_eq!(values(&db), [1; 3]);
+        assert_eq!(image(&pages[0])[2..4], [(2, 2), (2, 0)]);
+        assert_eq!(image(&pages[1])[2..4], [(3, u64::MAX - 1), (3, 0)]);
+        assert_eq!(
+            T::check_segment(&pages[0], true),
+            Err(RebaseError::Mismatch)
+        );
+        pages[1][3].version.store(1, SeqCst);
+        assert_eq!(T::check_segment(&pages[1], false), Err(RebaseError::Locked));
+        pages[1][3].version.store(0, SeqCst);
+        for page in &pages {
+            T::check_segment(page, false).unwrap();
+        }
+        T::rebase(&mut db).unwrap();
+        for page in &mut pages {
+            T::reset_segment(page);
+            T::check_segment(page, true).unwrap();
+        }
+        let mut tx = T::begin_with_segments(&db, &mut scratch, Pages(&pages)).unwrap();
+        for slot in [2, 6, 11] {
+            tx.write(slot, 9).unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(versions(&db), [0, 2, 0]);
+        assert_eq!(image(&pages[0])[2..4], [(2, 2), (9, 0)]);
+        assert_eq!(image(&pages[1])[2..4], [(3, 2), (9, 0)]);
+    }
+
+    #[test]
+    fn invalid_node_entries_are_local_identity_and_chains_are_not_followed() {
+        struct Bad;
+        impl VersionGroups for Bad {
+            const NODE_HEADS: &'static [usize] = &[usize::MAX, 2, 1, 2, 0];
+        }
+        type U = GroupedSsStm<Bad>;
+        let db = U::init([0; 3]);
+        let pages = [[1; 5].map(U::init_cell), [2; 5].map(U::init_cell)];
+        let mut scratch = U::scratch::<0, 5>();
+        let mut tx = U::begin_with_segments(&db, &mut scratch, Pages(&pages)).unwrap();
+        for slot in 8..13 {
+            tx.write(slot, 3).unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(image(&pages[0]), [(1, 0); 5]);
+        assert_eq!(image(&pages[1]), [(3, 2), (3, 2), (3, 2), (3, 0), (3, 0)]);
+    }
+}

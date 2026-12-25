@@ -15,6 +15,10 @@ mod hosted;
 mod pool;
 #[cfg(feature = "pool-diagnostic")]
 mod pool_diagnostic;
+// The generated inherent worker impl must name the concrete storage type.
+// The associated type of Factory alone cannot constrain its backend.
+#[doc(hidden)]
+pub use containers::ContainerStore as __ContainerStore;
 pub use hosted::*;
 use pool::PoolStore;
 pub use pool::{PoolStorage, growth::*};

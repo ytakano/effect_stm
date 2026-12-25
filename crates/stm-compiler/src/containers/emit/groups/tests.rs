@@ -300,7 +300,7 @@ fn unclassified_value_methods_disable_grouping() {
 }
 
 #[test]
-fn read_only_and_growable_layouts_need_no_table() {
+fn read_only_layouts_need_no_table() {
     check(
         quote! {
             pub mod m {
@@ -312,8 +312,8 @@ fn read_only_and_growable_layouts_need_no_table() {
     );
     let m = compile(quote! {
         pub mod m {
-            pub shared { a: u32, b: u32, #[growable] events: List<u32, 5> }
-            pub transaction put() -> u32 { write(a, 1); write(b, 2); 0 }
+            pub shared { #[growable] events: List<u64, 5> }
+            pub transaction peek() -> u64 { events.peek_front() }
         }
     })
     .unwrap();
@@ -447,4 +447,172 @@ fn retained_iterations_group_same_index_writes_only_inside_their_region() {
         },
         &[0, 1, 0, 1, 4, 5, 6, 7],
     );
+}
+
+#[test]
+fn growable_layout_preserves_prefix_groups_without_grouping_pool_metadata() {
+    let m = compile(quote! {
+        pub mod m {
+            pub shared {
+                fixed: List<u64, 3>, a: u32, b: u32,
+                #[growable] events: List<u64, 5>,
+                x: [u32; 3], y: [u32; 3],
+            }
+            pub transaction put(i: u32) -> u32 {
+                fixed.push_back(1u64);
+                write(a, 1); write(b, 2); write(x[i], 3); write(y[i], 4); events.len()
+            }
+        }
+    })
+    .unwrap();
+    let plan = infer(&m);
+    assert_eq!(plan.fixed, [(3, 3), (4, 3)]);
+    assert_eq!(plan.repeated.len(), 1);
+    assert_eq!(
+        plan.repeated[0].iter().map(|c| c.base).collect::<Vec<_>>(),
+        [8, 11]
+    );
+    assert!(plan.node_heads.is_empty());
+    assert!(emit(&m, &quote!(::stm)).1);
+}
+
+#[test]
+fn prefix_and_dynamic_groups_coexist_and_node_splits_do_not_affect_the_prefix() {
+    let module = |extra: TokenStream, push: TokenStream| {
+        compile(quote! {
+            pub mod m {
+                pub shared { a: u64, #[growable] jobs: List<u64, 4>, #extra }
+                pub transaction put() -> u32 {
+                    write(a, 1u64); jobs.push_back(2u64); #push jobs.len()
+                }
+            }
+        })
+        .unwrap()
+    };
+    let m = module(quote!(), quote!());
+    let plan = infer(&m);
+    assert_eq!(plan.fixed, [(0, 0), (1, 0)]);
+    assert_eq!(plan.node_heads, [0, 1, 2, 3, 3, 5, 6]);
+    // A single word in the same position splits the two-word list.
+    let split = module(
+        quote!(#[growable] tags: List<u32, 4>),
+        quote!(tags.push_back(1);),
+    );
+    let split_plan = infer(&split);
+    assert_eq!(split_plan.fixed, plan.fixed);
+    assert!(split_plan.node_heads.is_empty());
+    assert!(emit(&split, &quote!(::stm)).1);
+}
+
+fn node_plan(fields: TokenStream, body: TokenStream) -> Vec<usize> {
+    let m = compile(quote! {
+        pub mod m {
+            pub struct Record { x: u32, y: u64 }
+            pub shared { #fields }
+            pub transaction put(item: Record) -> u32 { #body 0 }
+        }
+    })
+    .unwrap();
+    let heads = infer(&m).node_heads;
+    let (marker, grouping) = emit(&m, &quote!(::stm));
+    assert_eq!(grouping, !heads.is_empty());
+    assert_eq!(marker.to_string().contains("NODE_HEADS"), grouping);
+    if grouping {
+        assert_eq!(heads.len(), m.store.layout().2 as usize + 3);
+        assert!(heads.iter().enumerate().any(|(i, &head)| head < i));
+        for (i, &head) in heads.iter().enumerate() {
+            assert!(head <= i);
+            assert_eq!(heads[head], head);
+        }
+    }
+    heads
+}
+
+#[test]
+fn moves_into_growable_blocks_and_lists_have_independent_item_groups() {
+    for kind in [quote!(Queue), quote!(Deque)] {
+        let heads = node_plan(
+            quote!(src: Queue<u64, 2>, #[growable] dst: #kind<u64, 3>),
+            quote!(src.push_back(1u64); src.move_to(dst);),
+        );
+        assert_eq!(heads, [0, 1, 2, 3, 4, 5, 5, 7, 7, 9, 9, 11, 12]);
+    }
+    let lists = |capacity: u32| {
+        node_plan(
+            quote!(#[growable] src: List<Record, #capacity>, #[growable] dst: List<Record, 3>),
+            quote!(src.push_front(item); src.move_to(dst, 0, 1);),
+        )
+    };
+    assert_eq!(lists(1), [0, 1, 2, 3, 3, 3, 6, 7]);
+    assert_eq!(lists(1), lists(1_000_000));
+}
+
+#[test]
+fn tree_leaf_and_internal_updates_split_the_same_physical_entry() {
+    let map = node_plan(
+        quote!(#[growable] entries: Map<u64, Record, 32>),
+        quote!(entries.insert(1u64, item); entries.remove(1u64);),
+    );
+    for i in 0..4 {
+        let k = 3 + i * 5;
+        assert_eq!(&map[k..k + 5], [k, k, k + 2, k + 3, k + 3]);
+    }
+    assert!(
+        node_plan(
+            quote!(#[growable] entries: Map<u32, u64, 32>),
+            quote!(entries.insert(1, 1u64);),
+        )
+        .is_empty()
+    );
+    let set = node_plan(
+        quote!(#[growable] keys: Set<u64, 32>),
+        quote!(keys.insert(1u64);),
+    );
+    assert_eq!(
+        set,
+        [0, 1, 2, 3, 3, 5, 6, 6, 8, 9, 9, 11, 12, 12, 14, 15, 16]
+    );
+}
+
+#[test]
+fn recycled_nodes_respect_every_owners_write_boundaries() {
+    let heads = node_plan(
+        quote! {
+            #[growable] entries: Map<u64, Record, 100>,
+            #[growable(initial=1)] queue: Queue<Record, 3>,
+            #[growable] list: List<Record, 4>,
+        },
+        quote! {
+            list.push_back(item);
+            list.pop_front();
+            queue.push_back(item);
+            entries.insert(1u64, item);
+        },
+    );
+    // The list ends in the middle of the first queue item. The queue's
+    // header also aliases the first map key. Both must split these groups.
+    assert_eq!(&heads[..8], [0, 1, 2, 3, 4, 5, 6, 6]);
+    let write = |range: std::ops::Range<usize>| {
+        for (slot, head) in heads.iter().enumerate() {
+            assert_eq!(
+                range.contains(&slot),
+                range.contains(head),
+                "{range:?} at {slot}"
+            );
+        }
+    };
+    for slot in [0, 1, 2, 3, 4, 23, 24] {
+        write(slot..slot + 1);
+    }
+    write(1..23); // allocation
+    write(3..6); // list
+    for slot in [5, 8, 11] {
+        write(slot..slot + 3);
+    }
+    for key in [3, 8, 13, 18] {
+        write(key..key + 2); // separator
+        write(key + 2..key + 3); // child
+        write(key + 2..key + 5); // replacement
+        write(key..key + 5); // copy
+    }
 }

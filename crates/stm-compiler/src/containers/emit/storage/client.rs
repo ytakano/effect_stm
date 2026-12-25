@@ -13,9 +13,9 @@ struct Variant {
 impl Variant {
     fn database(self) -> TokenStream {
         if self.wait {
-            quote!(__Database<__Waiting<__Storage, __HostWait, 0>>)
+            quote!(__Database<__Waiting<__Storage<__B>, __HostWait, 0>>)
         } else {
-            quote!(__Db<__Storage>)
+            quote!(__Db<__Storage<__B>>)
         }
     }
 
@@ -35,6 +35,7 @@ pub(super) fn emit(
     parameters: &[Vec<Ident>],
     symbols: bool,
     complete: bool,
+    grouped: Option<&TokenStream>,
 ) -> TokenStream {
     let dynamic = m.store.shared_layout().unwrap().growable;
     let std = facade == Facade::Std;
@@ -52,10 +53,38 @@ pub(super) fn emit(
                 }
             }
         });
+        let grouped = grouped.map(|backend| {
+            let db = quote!(__Db<__Storage<#backend>>);
+            let new = complete.then(|| {
+                quote! {
+                    /// Construct a growable store with automatically inferred version groups.
+                    pub fn new_grouped #generic (#table) -> __r<#db, __client::SetupError> {
+                        builder().version_groups().build(#pass)
+                    }
+                }
+            });
+            quote! {
+                #rt::__with_version_groups! {
+                    impl #rt::__VersionGroupLayout for Initial {
+                        type Store = #db;
+                    }
+                    impl Stm<#backend> {
+                        #new
+                        /// Initialize a growable store with automatically inferred version groups.
+                        pub fn with_initial_grouped #generic (initial: Initial, #table)
+                            -> __r<#db, __client::SetupError>
+                        {
+                            builder().version_groups().with_initial(initial, #pass)
+                        }
+                    }
+                }
+            }
+        });
         quote! {
-            type __Storage = <#rt::alloc::Host as __c::Factory<
-                #rt::__DefaultBackend, FIXED_CELLS, SEGMENTS, PER_SEGMENT, #width
-            >>::Store;
+            #grouped
+            type __Storage<__B = #rt::__DefaultBackend> = #rt::alloc::__ContainerStore<
+                __B, FIXED_CELLS, SEGMENTS, PER_SEGMENT, #width
+            >;
             #new
             /// Use explicit initial values and allow growth up to the layout limit.
             pub fn with_initial #generic (initial: Initial, #table)
@@ -79,28 +108,50 @@ pub(super) fn emit(
     });
     let capacities = std.then(|| quote!(waiters: __p::usize, delegates: __p::usize,));
     let unset_capacities = std.then(|| quote!(waiters: 0, delegates: 0,));
+    let marker = quote!(__backend: #rt::__core::marker::PhantomData,);
+    let select = grouped.map(|backend| {
+        let copy_capacities =
+            std.then(|| quote!(waiters: self.waiters, delegates: self.delegates,));
+        quote! {
+            #rt::__with_version_groups! {
+                impl<const __W: __p::bool, const __D: __p::bool, __B> __Options<__W, __D, __B> {
+                    /// Infer shared versions for words always written together.
+                    pub fn version_groups(self) -> __Options<__W, __D, #backend> {
+                        __Options { #marker #copy_budget #copy_capacities }
+                    }
+                }
+            }
+        }
+    });
     let ports = std.then(|| quote!(use #rt::host::HostWait as __HostWait;));
     let services = std.then(|| {
         quote! {
             /// Reserve capacity for concurrent condition waits.
-            pub fn waiters(self, waiters: __p::usize) -> __Options<true, __D> {
-                __Options { #copy_budget waiters, delegates: self.delegates }
+            pub fn waiters(self, waiters: __p::usize) -> __Options<true, __D, __B> {
+                __Options { #marker #copy_budget waiters, delegates: self.delegates }
             }
             /// Reserve worker slots for contention-driven request delegation.
-            pub fn delegation(self, delegates: __p::usize) -> __Options<__W, true> {
-                __Options { #copy_budget waiters: self.waiters, delegates }
+            pub fn delegation(self, delegates: __p::usize) -> __Options<__W, true, __B> {
+                __Options { #marker #copy_budget waiters: self.waiters, delegates }
             }
         }
     });
     let create = if grow {
         quote! {
-            let base = Stm::<#rt::__DefaultBackend>::hosted(#rt::alloc::Host);
+            let base = Stm::<__B>::hosted(#rt::alloc::Host);
             let bytes = self.budget.or_else(|| base.maximum_bytes())
                 .ok_or(__client::SetupError::BudgetOverflow)?;
             base.budget(bytes).with_initial(initial, #pass).map_err(__client::SetupError::Init)
         }
     } else {
-        quote!(Stm::<#rt::__DefaultBackend>::with_initial(initial, #pass).map_err(__client::SetupError::Initial))
+        quote!(Stm::<__B>::with_initial(initial, #pass).map_err(__client::SetupError::Initial))
+    };
+    // All supported SS-STM clients provide both log inspection and
+    // alternative-branch rollback. Share one set of worker methods across
+    // default, inferred and ordinary wide stores, even when two coincide.
+    let bounds = quote! {
+        where for<'t> <__Storage<__B> as __c::Storage>::Tx<'t, READ_BOUND, WRITE_BOUND>:
+            #rt::AttemptLog + #rt::BranchWrites
     };
     let mut variants = TokenStream::new();
     for (wait, delegate) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -133,7 +184,7 @@ pub(super) fn emit(
                 .max()
                 .unwrap_or(0);
             (
-                quote!(#owner),
+                quote!(#owner<__B>),
                 quote!(#owner(__client::delegate::runtime(db, self.delegates, #max_k)?)),
             )
         } else {
@@ -148,7 +199,7 @@ pub(super) fn emit(
             (Some(quote!(initial: Initial,)), quote!(initial))
         };
         variants.extend(quote! {
-            impl __Options<#wait, #delegate> {
+            impl<__B: __client::WorkerBackend> __Options<#wait, #delegate, __B> #bounds {
                 pub fn build #generic (self, #required #table)
                     -> __r<#output, __client::SetupError>
                 {
@@ -164,7 +215,7 @@ pub(super) fn emit(
             }
         });
         if grow || wait || delegate {
-            variants.extend(variant.worker(m, rt, parameters));
+            variants.extend(variant.worker(m, rt, parameters, &bounds));
         }
     }
     quote! {
@@ -173,18 +224,20 @@ pub(super) fn emit(
         #shortcuts
         /// Select optional services before constructing the store.
         pub fn builder() -> __Options<false, false> {
-            __Options { #unset_budget #unset_capacities }
+            __Options { #marker #unset_budget #unset_capacities }
         }
         #[must_use]
-        pub struct __Options<const __W: __p::bool, const __D: __p::bool> {
+        pub struct __Options<const __W: __p::bool, const __D: __p::bool, __B = #rt::__DefaultBackend> {
+            __backend: #rt::__core::marker::PhantomData<fn() -> __B>,
             #budget
             #capacities
         }
-        impl<const __W: __p::bool, const __D: __p::bool> __Options<__W, __D> {
+        #select
+        impl<const __W: __p::bool, const __D: __p::bool, __B: __client::WorkerBackend> __Options<__W, __D, __B> {
             #memory_budget
             #services
             fn __create #generic (&self, initial: Initial, #table)
-                -> __r<__Db<__Storage>, __client::SetupError>
+                -> __r<__Db<__Storage<__B>>, __client::SetupError>
             {
                 #create
             }
@@ -201,7 +254,13 @@ enum Mode {
 }
 
 impl Variant {
-    fn worker(self, m: &Module, rt: &TokenStream, parameters: &[Vec<Ident>]) -> TokenStream {
+    fn worker(
+        self,
+        m: &Module,
+        rt: &TokenStream,
+        parameters: &[Vec<Ident>],
+        bounds: &TokenStream,
+    ) -> TokenStream {
         let db = self.database();
         let owner = self.owner();
         let worker = match (self.delegate, self.wait) {
@@ -214,13 +273,13 @@ impl Variant {
             (
                 quote! {
                     /// Owns this store and the workers' delegation slots.
-                    pub struct #owner(__client::delegate::Runtime<#db>);
-                    impl #owner {
+                    pub struct #owner<__B: __client::WorkerBackend = #rt::__DefaultBackend>(__client::delegate::Runtime<#db>) #bounds;
+                    impl<__B: __client::WorkerBackend> #owner<__B> #bounds {
                         pub fn store(&self) -> &#db { self.0.store() }
                         pub fn into_store(self) -> #db { self.0.into_store() }
                     }
                 },
-                quote!(#owner),
+                quote!(#owner<__B>),
                 quote!(issuer: __client::delegate::Issuer<'a, #db>),
                 quote!(db: self.store(), issuer: self.0.worker()?),
             )
@@ -228,23 +287,23 @@ impl Variant {
             (
                 TokenStream::new(),
                 db.clone(),
-                quote!(cx: Context<#rt::__DefaultBackend>),
+                quote!(cx: Context<__B>),
                 quote!(db: self, cx: Context::new()),
             )
         };
         let manager = self
             .grow
-            .then(|| quote!(manager: #rt::alloc::Manager<#rt::__DefaultBackend>,));
+            .then(|| quote!(manager: #rt::alloc::Manager<__B>,));
         let manager_init = self.grow.then(|| quote!(manager: __client::manager()?,));
         let construct = quote!(#worker { #manager_init #init });
         let factory = if self.grow || self.delegate {
             quote! {
-                pub fn worker(&self) -> __r<#worker<'_>, __client::SetupError> {
+                pub fn worker(&self) -> __r<#worker<'_, __B>, __client::SetupError> {
                     __r::Ok(#construct)
                 }
             }
         } else {
-            quote!(pub fn worker(&self) -> #worker<'_> { #construct })
+            quote!(pub fn worker(&self) -> #worker<'_, __B> { #construct })
         };
         let methods = |mode| {
             m.transactions
@@ -265,26 +324,26 @@ impl Variant {
             let sync = methods(Mode::Wait);
             let asynchronous = methods(Mode::Async);
             quote! {
-                pub struct #view<'w, 'a, const __ASYNC: __p::bool>(&'w mut #worker<'a>);
-                impl<'a> #worker<'a> {
+                pub struct #view<'w, 'a, const __ASYNC: __p::bool, __B: __client::WorkerBackend = #rt::__DefaultBackend>(&'w mut #worker<'a, __B>) #bounds;
+                impl<'a, __B: __client::WorkerBackend> #worker<'a, __B> #bounds {
                     /// Allow the calling thread to park when the transaction requests a retry.
-                    pub fn wait(&mut self) -> #view<'_, 'a, false> { #view(self) }
+                    pub fn wait(&mut self) -> #view<'_, 'a, false, __B> { #view(self) }
                     /// Suspend the task when the transaction requests a retry.
-                    pub fn wait_async(&mut self) -> #view<'_, 'a, true> { #view(self) }
+                    pub fn wait_async(&mut self) -> #view<'_, 'a, true, __B> { #view(self) }
                 }
-                impl<'a> #view<'_, 'a, false> { #sync }
-                impl<'a> #view<'_, 'a, true> { #asynchronous }
+                impl<'a, __B: __client::WorkerBackend> #view<'_, 'a, false, __B> #bounds { #sync }
+                impl<'a, __B: __client::WorkerBackend> #view<'_, 'a, true, __B> #bounds { #asynchronous }
             }
         });
         quote! {
             #runtime
-            pub struct #worker<'a> {
+            pub struct #worker<'a, __B: __client::WorkerBackend = #rt::__DefaultBackend> #bounds {
                 db: &'a #db,
                 #manager
                 #field
             }
-            impl #target { #factory }
-            impl<'a> #worker<'a> { #direct }
+            impl<__B: __client::WorkerBackend> #target #bounds { #factory }
+            impl<'a, __B: __client::WorkerBackend> #worker<'a, __B> #bounds { #direct }
             #selectors
         }
     }
@@ -307,7 +366,7 @@ impl Variant {
             } else {
                 quote!(#rt::NoWait)
             };
-            quote!(__client::ExecutionError<<__Storage as #rt::segmented::WaitGrowStep<#hook>>::Failure<'a>>)
+            quote!(__client::ExecutionError<<__Storage<__B> as #rt::segmented::WaitGrowStep<#hook>>::Failure<'a>>)
         } else {
             quote!(__client::ExecutionError)
         };

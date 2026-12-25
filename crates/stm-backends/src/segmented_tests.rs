@@ -118,6 +118,13 @@ fn segmented_bounds_abort_drop_and_reuse() {
         };
     }
     versioned!("ss-stm", SsStm, SsStmWithCounters, SsStmBase);
+    #[cfg(feature = "version-groups")]
+    {
+        struct Identity;
+        impl stm_spi::VersionGroups for Identity {}
+        bounds_and_reuse::<crate::GroupedSsStm<Identity>>(false);
+        bounds_and_reuse::<crate::GroupedSsStmWithCounters<Identity>>(true);
+    }
     versioned!("tl2-bounded", Tl2, Tl2WithCounters);
     versioned!("norec-bounded", Norec, NorecWithCounters);
     versioned!("dctl-bounded", Dctl, DctlWithCounters);
@@ -245,6 +252,15 @@ mod pins {
         }
         versioned!(Tl2, 2);
         versioned!(SsStm, 2);
+        #[cfg(feature = "version-groups")]
+        {
+            struct Shared;
+            impl stm_spi::VersionGroups for Shared {
+                const NODE_HEADS: &'static [usize] = &[0, 0, 2];
+            }
+            // Two logical values, plus their one common lock.
+            check::<<crate::GroupedSsStm<Shared> as model::FixedFixture>::Instrumented<Trace>>(3);
+        }
         versioned!(Norec, 2);
         versioned!(Dctl, 2);
         versioned!(Dcotl, 2);

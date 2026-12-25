@@ -12,7 +12,8 @@
 //! For S checked steps and E written words (at most 64 per write step),
 //! the compiler keeps O(S + E) entries. It never enumerates array rows.
 //! Each signature participates once as an ordered-map insertion key.
-//! The emitted slices store only fixed assignments and column descriptors.
+//! The fixed slices store only assignments and column descriptors.
+//! A growable pool adds one relative map for all nodes (see `nodes`).
 //! The backend resolves them once during initialization. Across all
 //! families the columns are disjoint, covering at most N store words.
 
@@ -22,6 +23,7 @@ use super::{
 use std::collections::{BTreeMap, BTreeSet};
 use stm_ir::containers::ConstantValue;
 
+mod nodes;
 #[cfg(test)]
 mod tests;
 
@@ -60,6 +62,7 @@ enum Expression {
 #[derive(Default)]
 struct Analysis {
     unknown_value_method: bool,
+    writes_nodes: bool,
     region: usize,
     writes: BTreeMap<Column, Writes>,
     next: usize,
@@ -159,6 +162,8 @@ impl Analysis {
                     {
                         // Future value operations may write only part of a group.
                         self.unknown_value_method = true;
+                    } else {
+                        self.writes_nodes |= nodes::writes_data(store, op);
                     }
                     Ty::Unit
                 }
@@ -279,13 +284,11 @@ impl Family {
 struct Plan {
     fixed: Vec<(usize, usize)>,
     repeated: Vec<Vec<Column>>,
+    node_heads: Vec<usize>,
 }
 
 fn infer(m: &Module) -> Plan {
-    if m.store
-        .shared_layout()
-        .is_none_or(|layout| layout.growable.is_some())
-    {
+    if m.store.shared_layout().is_none() {
         return Plan::default();
     }
     let mut analysis = Analysis::default();
@@ -323,6 +326,9 @@ fn infer(m: &Module) -> Plan {
     }
 
     let mut plan = Plan::default();
+    if analysis.writes_nodes {
+        plan.node_heads = nodes::infer(&m.store).unwrap_or_default();
+    }
     let mut retained = BTreeSet::new();
     for family in families.into_values().filter(Family::has_pair) {
         retained.insert(family.columns[0].base);
@@ -342,14 +348,16 @@ fn infer(m: &Module) -> Plan {
 impl Plan {
     fn has_pairs(&self) -> bool {
         // A singleton exception always accompanies a retained family.
-        !self.repeated.is_empty() || !self.fixed.is_empty()
+        !self.repeated.is_empty() || !self.fixed.is_empty() || !self.node_heads.is_empty()
     }
 
     fn descriptors(&self, rt: &TokenStream) -> TokenStream {
-        // Both slices default to empty.
         if !self.has_pairs() {
             return TokenStream::new();
         }
+        let heads = &self.node_heads;
+        let nodes = (!heads.is_empty())
+            .then(|| quote!(const NODE_HEADS: &'static [__p::usize] = &[#(#heads),*];));
         let fixed = self.fixed.iter().map(|(slot, head)| quote!((#slot, #head)));
         let families = self.repeated.iter().map(|columns| {
             let rows = columns[0].rows;
@@ -365,6 +373,7 @@ impl Plan {
             }
         });
         quote! {
+            #nodes
             const FIXED: &'static [(__p::usize, __p::usize)] = &[#(#fixed),*];
             const FAMILIES: &'static [#rt::spi::VersionFamily] = &[#(#families),*];
         }

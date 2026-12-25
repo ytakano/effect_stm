@@ -50,7 +50,7 @@ fn main() -> Result<(), Failure> {
 
 ## 一緒に書き込むセルで版を共有する
 
-固定長の `pub shared` に対する直接実行で利用できる。依存する `effect-stm` に
+固定長と `#[growable]` の両方の `pub shared` に適用できる。依存する `effect-stm` に
 `features = ["version-groups"]` を追加し、ストアを作るときに
 `points::Stm::new_grouped()?` を使う。[座標を集計する例](../crates/effect-stm/examples/version_groups.rs)を次のコマンドで試せる。
 
@@ -70,9 +70,58 @@ cargo +stable run --locked -p effect-stm --features version-groups --example ver
 - `db.worker()`、取引の引数、算術の検査、失敗時の扱い、試行上限、論理セルごとのログ容量は従来と同じ。
   版を共有できる組が見つからなければ、この構築方法は通常の64ビット版 SS-STM を選ぶ。
   `new()` と `with_initial(...)` の選択は変わらない。
-- まとめる対象は値と固定長配列の語。コンテナの内部はセル別の版のままにする。
-  `#[growable]`、明示レイアウト、32ビット版、委譲用ビルダーではこの構築方法を提供しない。
-  64ビットのアトミック操作が可能なターゲットが必要になる。
+- 値と固定長配列のほか、拡張するコンテナの要素も対象になる。同じ空きノードを再利用する
+  全コンテナで、一緒に書き込むと分かる語だけをまとめる。リンク、世代、所有者、管理用の語と
+  固定コンテナ内部はセル別のまま。明示レイアウトと32ビット版には適用しない。
+- 自動拡張には `alloc`、条件待機と委譲を選ぶビルダーには `std` も有効にする。
+  ビルダーで `.version_groups()` を呼ぶ位置は、各オプションの前後のどちらでもよい。
+  `no_std` 環境で委譲するときは `delegation` 機能と明示的なポートを使う。
+
+例えば `features = ["std", "version-groups"]` で、次のストアは件数と最後の番号に1版、
+リストの各番号の2語に1版ずつを割り当てる。最初の追加時に区画を確保する。
+
+```rust
+# #[cfg(feature = "version-groups")]
+# fn main() {
+use effect_stm::prelude::*;
+
+stm_module! {
+    pub mod history {
+        pub shared {
+            count: u32 = 0,
+            last: u64 = 0,
+            #[growable]
+            events: List<u64, 65>,
+        }
+        pub transaction append(id: u64) -> u32 {
+            write(count, read(count) + 1);
+            write(last, id);
+            events.push_back(id);
+            read(count)
+        }
+        pub transaction take() -> u64 {
+            check(events.len() > 0);
+            events.pop_front()
+        }
+    }
+}
+
+let db = history::builder()
+    .version_groups()
+    .memory_budget(1024 * 1024)
+    .waiters(2)
+    .delegation(2)
+    .build().unwrap();
+let mut worker = db.worker().unwrap();
+assert_eq!(worker.append(42).unwrap(), 1);
+assert_eq!(worker.wait().take().unwrap(), 42);
+# }
+# #[cfg(not(feature = "version-groups"))]
+# fn main() {}
+```
+
+非同期の待機には `worker.wait_async().take().await` を使う。拡張の予算、失敗後の復旧、
+待機の上限については[ホストでの拡張と回復](#ホストでの拡張と回復)を参照。
 
 更新ごとのロック取得は減り得るが、読取時には版の代表を引く費用がかかる。
 [判定の根拠、費用、実測と反例](../plan/ss_version_groups.md)を参照。
