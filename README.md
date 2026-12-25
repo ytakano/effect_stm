@@ -94,12 +94,12 @@ Global Lock・TL2・NOrec・DCTL・DCOTL・2PLSF・Multiverse と SS-STM を同�
 DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` には `WriterIdExhausted` を追加してください。
 [版枯渇と ID 枯渇への対応](docs/rebase.md)と[両幅の検証結果](bench/exhaustion/README.md)を参照してください。
 
-[SS-STM](crates/stm-backends/README.md#固定長の-ss-stm) はセルごとに版を持ちます。
-既定の `SsStm` では、各セルの版付きロックが64ビットです。
+[SS-STM](crates/stm-backends/README.md#固定長の-ss-stm) は既定で64ビットの版付きロックを使います。
 固定長と `#[growable]` の両方の `pub shared` で、[一緒に書き込むセルで版を共有](docs/shared.md#一緒に書き込むセルで版を共有する)できます。
-`version-groups` 機能を有効にし、`Stm::new_grouped()` で作成すると、
-コンパイラがモジュール内の全取引とノードの再利用方法から共有範囲を決めます。
-`builder().version_groups()` で自動拡張、条件待機、要求委譲と組み合わせられます。
+`effect-stm` の既定の `new()`、`with_initial(...)`、`builder()` は全取引とノードの再利用方法から
+版の共有範囲を決めます。共有できる組がなければセル別の `SsStm` を使います。
+自動拡張、条件待機、要求委譲と組み合わせられます。
+セル別の版を指定する場合は `new_ungrouped()` または `builder().without_version_groups()` を使います。
 [拡張ストアの直接実行の評価](docs/growable_version_groups.html)では、16条件のうち通常版より
 処理率が高かったのは12条件、p99 が短かったのは13条件でした。
 [方式間の差と測定手順](plan/ss_version_groups.md#拡張ストアの評価と再現手順)も参照してください。

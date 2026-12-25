@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "group-resources"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["effect-stm/default"]
+opt-out = []
+
+[dependencies]
+effect-stm = { path = "../../../../crates/effect-stm", default-features = false, features = ["std", "ss-stm", "version64"] }
+
+[[bin]]
+name = "fixed"
+path = "fixed.rs"
+
+[[bin]]
+name = "growable"
+path = "growable.rs"

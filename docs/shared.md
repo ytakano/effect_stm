@@ -50,13 +50,23 @@ fn main() -> Result<(), Failure> {
 
 ## 一緒に書き込むセルで版を共有する
 
-固定長と `#[growable]` の両方の `pub shared` に適用できる。依存する `effect-stm` に
-`features = ["version-groups"]` を追加し、ストアを作るときに
-`points::Stm::new_grouped()?` を使う。[座標を集計する例](../crates/effect-stm/examples/version_groups.rs)を次のコマンドで試せる。
+`effect-stm` の既定機能には `version-groups` が含まれる。固定長と `#[growable]` の両方で、
+`points::new()?` や `points::with_initial(initial)?` を使えば自動的に有効になる。
+[座標を集計する例](../crates/effect-stm/examples/version_groups.rs)を次のコマンドで試せる。
 
 ```sh
-cargo +stable run --locked -p effect-stm --features version-groups --example version_groups
+cargo +stable run --locked -p effect-stm --example version_groups
 ```
+
+ストアごとに無効化するには `points::new_ungrouped()?`、`points::with_initial_ungrouped(initial)?`、
+またはビルダーの `.without_version_groups()` を使う。
+`.version_groups()` で再び有効にでき、最後に指定した方が適用される。
+従来の `Stm::new_grouped()` と `Stm::with_initial_grouped(...)` も使える。
+`points::Stm::<SsStm>::new()?` のように明示したバックエンドは変わらない。
+
+依存宣言で一括して外す場合は `default-features = false` と `features = ["ss-stm", "version64"]`
+を指定する。拡張や委譲を使う場合は以前と同じ `alloc` や `std` も指定する。
+依存グラフの別経路から同じパッケージで `version-groups` が有効になる場合はストアごとの指定を使う。
 
 この例の `add(i, x, y)` は、同じ添字の件数、X 座標の合計、Y 座標の合計を更新する。
 コンパイラは同じ行の3セルに1個の版付きロックを割り当て、異なる行の版は分ける。
@@ -64,12 +74,12 @@ cargo +stable run --locked -p effect-stm --features version-groups --example ver
 後から件数だけを変更する取引を加えれば、再コンパイル時に件数の版が独立する。
 呼び出す順序や入力値について利用者が保証する条件はない。
 
-- 実行時に初期値を渡すときは `points::Stm::with_initial_grouped(initial)?` を使う。
+- 実行時の初期値には `points::with_initial(initial)?` を使う。
   シンボル表が必要な宣言では通常と同じ位置に表も渡す。
-  ストアの型を明記するときは `effect_stm::GroupedStm<points::Initial>` を使える。
+  既定ストアの型注釈は `points::Stm<SsStm>` から `effect_stm::DefaultStm<points::Initial>` に移行する。
+  明示的に推論を選んだ場合は `effect_stm::GroupedStm<points::Initial>` を使える。
 - `db.worker()`、取引の引数、算術の検査、失敗時の扱い、試行上限、論理セルごとのログ容量は従来と同じ。
   版を共有できる組が見つからなければ、この構築方法は通常の64ビット版 SS-STM を選ぶ。
-  `new()` と `with_initial(...)` の選択は変わらない。
 - 値と固定長配列のほか、拡張するコンテナの要素も対象になる。同じ空きノードを再利用する
   全コンテナで、一緒に書き込むと分かる語だけをまとめる。リンク、世代、所有者、管理用の語と
   固定コンテナ内部はセル別のまま。明示レイアウトと32ビット版には適用しない。
@@ -77,7 +87,7 @@ cargo +stable run --locked -p effect-stm --features version-groups --example ver
   ビルダーで `.version_groups()` を呼ぶ位置は、各オプションの前後のどちらでもよい。
   `no_std` 環境で委譲するときは `delegation` 機能と明示的なポートを使う。
 
-例えば `features = ["std", "version-groups"]` で、次のストアは件数と最後の番号に1版、
+例えば `features = ["std"]` で、次のストアは件数と最後の番号に1版、
 リストの各番号の2語に1版ずつを割り当てる。最初の追加時に区画を確保する。
 
 ```rust
@@ -107,7 +117,6 @@ stm_module! {
 }
 
 let db = history::builder()
-    .version_groups()
     .memory_budget(1024 * 1024)
     .waiters(2)
     .delegation(2)

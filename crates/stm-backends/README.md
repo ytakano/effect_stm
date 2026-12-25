@@ -209,7 +209,7 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 
 ### 固定長・区画ストアでの版の共有
 
-`version-groups` を有効にすると、[共有状態 DSL の専用コンストラクター](../../docs/shared.md#一緒に書き込むセルで版を共有する)が
+`effect-stm` は既定で `version-groups` を有効にし、[共有状態 DSL のコンストラクター](../../docs/shared.md#一緒に書き込むセルで版を共有する)が
 コンパイラの解析結果に応じて `GroupedSsStm<M>` または `SsStm` を選ぶ。いずれも64ビット版。
 `GroupedSsStmWithCounters<M>` では CAS、検証回数、検証とログ探索で調べた項目数を別に取得できる。
 版の対応は生成するストア型と初期化で固定し、`rebase` でも変えない。
