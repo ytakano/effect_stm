@@ -367,5 +367,7 @@ fn bounded_passes_match_the_reference_and_restore_prior_iterations() {
         passes::<GlobalLock>(&module, metered);
         passes::<Tl2>(&module, metered);
         passes::<SsStm>(&module, metered);
+        #[cfg(feature = "version-groups")]
+        passes::<GroupedSsStm<bounded_passes::__VersionGroups>>(&module, metered);
     }
 }

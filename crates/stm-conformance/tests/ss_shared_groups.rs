@@ -457,3 +457,67 @@ fn grouped_stores_preserve_direct_read_hints_and_extend_the_snapshot() {
     exercise::<GroupedSsStmWithCounters<Identity>>(5);
     exercise::<GroupedSsStmWithCounters<mixed::__VersionGroups>>(4);
 }
+
+stm::stm_module! {
+    pub mod pass_rows {
+        pub shared {
+            left: [u32; 2] = [0; 2],
+            right: [u32; 2] = [0; 2],
+        }
+
+        pub transaction change(i: u32) -> u32 {
+            write(left[i], 3);
+            write(right[i], 4);
+            0
+        }
+
+        pub transaction scan(n: u32) -> u32 {
+            for i in 0..bounded(n, 2) {
+                if read(right[i]) != 0 { return i; }
+                write(left[i], 1);
+                write(right[i], 2);
+            }
+            n
+        }
+    }
+}
+
+#[test]
+fn a_conflict_during_a_bounded_pass_discards_earlier_rows_and_retries() {
+    struct PauseOnSecond;
+    impl Observer for PauseOnSecond {
+        fn step(step: Step) {
+            if let Step::Candidate(3, ..) = step {
+                OneUpdate::step(step);
+            }
+        }
+    }
+    use pass_rows::*;
+    type B = <GroupedSsStm<__VersionGroups> as FixedFixture>::Instrumented<PauseOnSecond>;
+    assert_eq!(heads::<__VersionGroups, 4>(), [0, 1, 0, 1]);
+    let db = Stm::<B>::new().unwrap();
+    thread::scope(|scope| {
+        let db = &db;
+        let (ready, paused) = sync_channel(1);
+        let (resume, wait) = sync_channel(1);
+        let scanner = scope.spawn(move || {
+            PAUSE.set(Some((ready, wait)));
+            let mut cx = Context::<B>::new();
+            let call = scan::bind(db, 2).unwrap();
+            let report = call.run(&mut cx, Policy::max_attempts(2).unwrap());
+            assert_eq!(
+                (report.result, report.attempts, report.conflicts),
+                (Ok(1), 2, 1)
+            );
+            assert_eq!(call.run(&mut cx, policy()).result, Ok(0));
+        });
+        paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut cx = Context::<B>::new();
+        let writer = change::bind(db, 1).unwrap().run(&mut cx, policy());
+        resume.send(()).unwrap();
+        assert_eq!(writer.result, Ok(0));
+        scanner.join().unwrap();
+    });
+    let values = db.into_values();
+    assert_eq!((values.left, values.right), ([1, 3], [2, 4]));
+}

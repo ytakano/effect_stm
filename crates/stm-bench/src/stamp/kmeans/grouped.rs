@@ -134,7 +134,12 @@ fn image(values: tx::Values) -> [u32; N] {
     cells[DELTA] = values.delta;
     cells[EPOCH] = values.epoch;
     cells[MEMBERS..SUMS].copy_from_slice(&values.members);
-    for (dest, row) in cells[SUMS..].chunks_exact_mut(WIDTH).zip(values.rows) {
+    for (dest, row) in cells[SUMS..]
+        .as_chunks_mut::<WIDTH>()
+        .0
+        .iter_mut()
+        .zip(values.rows)
+    {
         let (count, sums) = unpack(row);
         dest[0] = count;
         dest[1..].copy_from_slice(&sums);

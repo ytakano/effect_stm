@@ -1,6 +1,6 @@
 # HX90 での STAMP 4アプリケーションの評価
 
-**次の作業は HX90 の専用起動での本実験。** 通常起動での動作確認は性能結果に含めない。
+本測定には HX90 の専用起動を使う。 通常起動での動作確認は性能結果に含めない。
 [実験計画](../../plan/stamp_evaluation.md)と[予定表の生成・集計](schedule.py)を参照。
 
 ## 実行手順
@@ -40,6 +40,44 @@ bench/stamp/run.sh summarize results/stamp
 
 完了・中断いずれも [HX90 の設定と復帰の第6節](../hx90.md#6-ubuntu-の標準設定に戻す)に従って標準設定に戻す。
 再開時には同じ実行ファイル、予定表、スクリプト、OS・CPU 配置と基準時計を使う。起動ごとに校正を取り直す。
+
+## Issue #42 の自動版共有だけを測る
+
+[自動推論](../../plan/ss_version_groups.md)の評価は、過去の比較全体とは別の出力先で実行する。
+通常の実行手順と同じ専用起動、入力、最大8試行、2秒計測、時計検査、保存規則を使う。
+以下の `OLD` には過去の `72ad07f` の本測定を保存したディレクトリを指定する。
+
+```sh
+OLD=results/stamp
+OUT=results/stamp-version-groups
+bench/stamp/run.sh plan --version-groups
+bench/stamp/run.sh smoke --version-groups
+bench/stamp/run.sh run "$OUT" --version-groups
+bench/stamp/run.sh verify "$OUT" --version-groups
+python3 -B bench/ss-stm/compare_stamp.py "$OLD" "$OUT" bench/ss-stm/version-groups
+python3 -B bench/ss-stm/stamp_report.py bench/ss-stm/version-groups/comparison.csv \
+  docs/stamp_version_groups.html 72ad07f "$(git rev-parse --short HEAD)"
+```
+
+`resume`、`preflight`、`summarize` にも同じオプションを付ける。
+短縮試験は実行前の CPU マスクに物理8コアが必要で、専用起動では先頭に
+`taskset -c 0,2,4,6,8,10,12,14` を付ける。計測には実装をコミットした時点の実行ファイルを使う。
+後のリビジョンから再検証する場合は、当時のバイナリを `target/release/stm-bench` に置き、
+再ビルドを伴わない `python3 -B bench/stamp/runner.py verify "$OUT" --version-groups` を使える。
+
+- `stamp,version-groups` で `ss-grouped` だけを選ぶ。元の予定表の `ss` と同じ条件を抜き出し、
+  一括計時256行、入力1の全件遅延128行、入力1の7人で計時影響72行、合計408組456行を測る。
+  計測区間は15分12秒。委譲と TL2 診断は実行しない。記録監査は4アプリ × 4並列度 × 3モードの48区間。
+- K-means は1クラスタの件数と16座標を1版にまとめる。座標は2語ずつ `u64` に格納し、
+  各値が `u32::MAX / 2048` 以下で1点が1反復に1回だけ寄与することから、下位語の桁上がりはない。
+  Labyrinth は候補表を8語ずつまとめる。経路の二度の走査で同じ候補と格子を読むので、
+  一意な読取は最大3×216語で、ログは従来と同じ R=648、W=216 に設定する。格子はセルごとの版を使う。
+- 両者は `pub shared` の生成コードから直接実行する。リセットも行単位で、
+  K-means は2,091回、Labyrinth は602回。従来の明示レイアウトは2,731回と3,248回。
+  Vacation と Intruder はそれぞれ在庫と断片に独立書込みがあり、元の明示レイアウトを通常の SS-STM で実行する。
+  `details.backend`、`version_groups`、`grouped_words` で実際に使った方式と共有範囲を記録する。
+- 比較は入力ハッシュ、1周の仕事量、並列度、計時条件と seed を合わせる。
+  復元を除いた処理率にも DSL の呼出し経路や演算の変更が含まれる。過去との比較は移植全体の差として読む。
 
 ## 比較条件
 
