@@ -63,7 +63,11 @@ fn check_queue(replies: Vec<(u32, u32)>, workers: u32, seed: u32) -> Result<()> 
             received.push(actual);
         }
     }
-    received.sort_unstable();
+    // One producer and one consumer preserve a directly observable order.
+    // With concurrent consumers we can only check conservation here.
+    if workers != 2 {
+        received.sort_unstable();
+    }
     ensure!(sent == received && sent.len() == (workers * WAIT_CALLS / 2) as usize);
     Ok(())
 }
@@ -485,8 +489,7 @@ mod tests {
         for workers in [2, 7] {
             let mut tokens = (0..workers * WAIT_CALLS)
                 .filter(|i| producer(i / WAIT_CALLS, workers, i % WAIT_CALLS))
-                .map(|i| i + 8192)
-                .rev();
+                .map(|i| i + 8192);
             let mut replies = (0..workers * WAIT_CALLS)
                 .map(|i| {
                     let token = i + 8192;
@@ -500,6 +503,11 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(tokens.next(), None);
             check_queue(replies.clone(), workers, 1).unwrap();
+            if workers == 2 {
+                let mut reversed = replies.clone();
+                reversed[WAIT_CALLS as usize..].reverse();
+                assert!(check_queue(reversed, workers, 1).is_err());
+            }
             replies[WAIT_CALLS as usize].1 = replies[WAIT_CALLS as usize + 1].1;
             assert!(check_queue(replies, workers, 1).is_err());
         }

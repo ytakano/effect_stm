@@ -61,6 +61,7 @@ struct Stats {
     additions: u64,
     members: u64,
     leaders: u64,
+    served: u64,
     cas: u64,
     scans: u64,
     validations: u64,
@@ -79,6 +80,7 @@ impl Stats {
         self.additions += rhs.additions;
         self.members += rhs.members;
         self.leaders += rhs.leaders;
+        self.served += rhs.served;
         self.cas += rhs.cas;
         self.scans += rhs.scans;
         self.validations += rhs.validations;

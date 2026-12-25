@@ -32,6 +32,7 @@ pub const APPS: &[&str] = &[
     "fixed-head",
     "fixed-tail",
     "fixed-full",
+    "fixed-read100",
     "fixed-read95",
     "fixed-read50",
     "fixed-update2",
@@ -43,6 +44,7 @@ pub const APPS: &[&str] = &[
     "node-head",
     "node-tail",
     "node-full",
+    "node-read100",
     "node-read95",
     "node-read50",
     "node-update2",
@@ -87,7 +89,7 @@ fn measure<B: SegmentedBackend>(case: Case<'_>, mut row: Row, width: usize) -> R
     let skip = if segmented { 3 } else { 0 };
     let first = if segmented { PREFIX + skip } else { 0 };
     let reads = match name {
-        "head" | "tail" | "full" => 20,
+        "head" | "tail" | "full" | "read100" => 20,
         "read95" => 19,
         "read50" => 10,
         _ => 0,
@@ -130,6 +132,8 @@ fn measure<B: SegmentedBackend>(case: Case<'_>, mut row: Row, width: usize) -> R
                         } else {
                             0
                         };
+                        // Keep the same retry delay across both physical layouts
+                        // to isolate slot access, including the outer resubmission.
                         let mut attempt = 0;
                         loop {
                             attempt += 1;

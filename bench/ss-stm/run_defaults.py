@@ -13,14 +13,14 @@ from growable_report import ENGINES, SERIES, SEEDS, require
 from run_growable import check, digest
 
 BINARY = Path("target/release/examples/default_groups")
-KERNELS = ("head", "tail", "full", "read95", "read50", "update2", "update4", "update8",
+KERNELS = ("head", "tail", "full", "read100", "read95", "read50", "update2", "update4", "update8",
            "update17", "spread", "fallback")
 SERVICES = ("direct-hot", "delegate-hot", "direct-spread", "delegate-spread",
             "wait", "async", "wait-delegate", "async-delegate")
 APPS = {f"{p}-{k}": 1 for p in ("fixed", "node") for k in KERNELS}
 APPS.update({f"service-{p}-{k}": 2 for p in ("fixed", "grow") for k in SERVICES})
 APPS.update({"service-grow-append": 2, "service-grow-append-delegate": 2})
-FIELDS = set("calls attempts conflicts failures waits wakes resubmissions additions members leaders "
+FIELDS = set("calls attempts conflicts failures waits wakes resubmissions additions members leaders served "
              "cas scans validations management_attempts management_conflicts".split())
 
 
@@ -57,10 +57,15 @@ def validate(rows, key, ms=2000):
         require(s["attempts"] - s["conflicts"] == s["calls"] + s["resubmissions"], key)
         require(s["failures"] * 8 <= s["conflicts"], key)
         require(s["waits"] == s["wakes"] and (wait or s["waits"] == 0), key)
-        require("delegate" in app or s["members"] + s["leaders"] == 0, key)
-        require(("append" in app) == (s["additions"] > 0), key)
-        require(s["management_attempts"] >= s["management_conflicts"], key)
+        require("delegate" in app or s["members"] + s["leaders"] + s["served"] == 0, key)
+        require(s["served"] >= s["leaders"] and (wait or s["members"] == s["served"]), key)
+        if "append" in app:
+            require(s["additions"] == r["rounds"] * workers * 2, key)
+            require(s["management_attempts"] >= s["management_conflicts"] + 2 * s["additions"], key)
+        else:
+            require(s["additions"] + s["management_attempts"] + s["management_conflicts"] == 0, key)
         if service:
+            require(series != "diagnostic" or r["rounds"] == 1, key)
             n = 512 if wait else 128 if "-grow-" in app else 2048
             require(all(c == r["rounds"] * n for c in r["worker_calls"]), key)
         else:
@@ -69,7 +74,7 @@ def validate(rows, key, ms=2000):
             require(r["ns"] >= ms * 1_000_000, key)
         if series == "diagnostic" and not service:
             require(r["rounds"] == workers and s["validations"] >= s["calls"], key)
-            require((s["cas"] == 0) == (app.split("-")[-1] in ("head", "tail", "full")), key)
+            require((s["cas"] == 0) == (app.split("-")[-1] in ("head", "tail", "full", "read100")), key)
         else:
             require(s["cas"] + s["scans"] + s["validations"] == 0, key)
         if series == "latency":

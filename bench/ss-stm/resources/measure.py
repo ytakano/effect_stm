@@ -137,6 +137,7 @@ def main():
     args = parser.parse_args()
     root = args.out.resolve()
     root.mkdir(parents=True, exist_ok=False)
+    output("git", "diff", "HEAD", "--exit-code", "--quiet")
     revision = output("git", "rev-parse", "HEAD")
     metadata = dict(revision=revision, rustc=output("rustc", "+stable", "-vV"),
                     cpus=sorted(os.sched_getaffinity(0)), smoke=args.smoke)
@@ -177,6 +178,7 @@ def main():
                     json.dump(dict(timing=times[-1], binaries=[layout_rows[mode, k] for k in KINDS]), stream)
                     stream.write("\n")
                 print(times[-1], flush=True)
+    output("git", "diff", "HEAD", "--exit-code", "--quiet")
     require(output("git", "rev-parse", "HEAD") == revision, "revision changed during measurement")
     if not args.smoke:
         write(root / "builds.csv", times)

@@ -110,7 +110,12 @@ fn wait_stats<T>(s: &mut Stats, result: WaitReport<T>) -> T {
 // a leader and its members need not all report that turn after resubmission.
 fn role(s: &mut Stats, r: Role) {
     s.members += u64::from(matches!(r, Role::Member(_)));
-    s.leaders += u64::from(matches!(r, Role::Leader(_)));
+    if let Role::Leader(turns) = r {
+        s.leaders += 1;
+        for batch in turns.batches() {
+            s.served += (batch.ids().len() - 1) as u64;
+        }
+    }
 }
 
 fn attempt(s: &mut Stats, attempts: u32, conflicts: u32) {
