@@ -122,6 +122,9 @@ struct Observation {
 struct Write {
     slot: usize,
     value: u32,
+    // Side table in the 64-bit layout's padding. After planning, the i-th
+    // entry maps lock i to a value pin, independent of this write's slot.
+    release: u32,
 }
 
 // Only even versions enter the read log. During commit preparation we can
@@ -445,14 +448,23 @@ impl<
 {
     // Finish every log search before the first CAS. Link by group at
     // commit, since a read of a sibling may follow a buffered blind write.
-    fn plan_writes(&mut self) -> usize {
+    fn plan_writes(&mut self) -> (usize, bool) {
         let scratch = &mut *self.scratch;
         let locks = &mut scratch.locks[..self.write_len];
         locks.sort_unstable_by_key(|lock| lock.head);
         let mut len = 0usize;
+        let mut mapped = 0usize;
         for index in 0..locks.len() {
             let mut lock = locks[index];
-            if len != 0 && locks[len - 1].head == lock.head {
+            let duplicate = len != 0 && locks[len - 1].head == lock.head;
+            if L::SEGMENTED && lock.old != BLIND {
+                // The unstable sort can put the head after a sibling. The
+                // group still owns exactly one position in the release log.
+                scratch.writes[len - usize::from(duplicate)].release = lock.old as u32;
+                mapped += 1;
+                lock.old = BLIND;
+            }
+            if duplicate {
                 continue;
             }
             if self.seen_groups & bit(lock.head) != 0
@@ -467,7 +479,9 @@ impl<
             locks[len] = lock;
             len += 1;
         }
-        len
+        // Writes have distinct slots. A head can therefore contribute at
+        // most one pin, and equality proves every release index was set.
+        (len, mapped == len)
     }
 
     fn acquire(&mut self, index: usize) -> Result<(), Fault> {
@@ -506,8 +520,9 @@ impl<
         self.acquired = 0;
     }
 
-    fn prepare(&mut self) -> Result<(), Fault> {
-        for index in 0..self.plan_writes() {
+    fn prepare(&mut self) -> Result<bool, Fault> {
+        let (count, mapped) = self.plan_writes();
+        for index in 0..count {
             self.acquire(index)?;
         }
         // All covered observations were checked by the successful CASes.
@@ -517,7 +532,63 @@ impl<
             &self.store.cells,
             self.group_len,
             ConflictReason::Validation,
-        )
+        )?;
+        Ok(mapped)
+    }
+
+    // Keep the two full arrays out of the common segmented frame. Fixed
+    // stores can still inline the ordinary slice-based publication.
+    #[inline(never)]
+    fn publish_segmented_fallback(&mut self) -> Result<(), Fault> {
+        self.publish_separate()
+    }
+
+    #[inline]
+    fn publish_separate(&mut self) -> Result<(), Fault> {
+        // A head need not be a write destination. Resolve both logs and
+        // finish all guard lookups and dereferences before publication.
+        let writes = &self.scratch.writes[..self.write_len];
+        let locks = &self.scratch.locks[..self.acquired];
+        let values = self
+            .layout
+            .destinations::<W, _>(&self.store.cells, writes)?;
+        let heads = self.layout.destinations::<W, _>(&self.store.cells, locks)?;
+        let value = values.lookup();
+        let head = heads.lookup();
+        for (i, write) in writes.iter().enumerate() {
+            atomic::store::<H>(&value(i, write.slot).value, write.value);
+        }
+        for (i, lock) in locks.iter().enumerate() {
+            version::store::<H>(&head(i, lock.head).version, lock.old + 2);
+        }
+        self.acquired = 0;
+        Ok(())
+    }
+
+    // Give short logs a bounded frame even when the transaction reserves
+    // a large worst-case W. Both call sites establish write_len <= PINS.
+    #[inline(never)]
+    fn publish_mapped<const PINS: usize>(&mut self) -> Result<(), Fault> {
+        debug_assert!(self.write_len <= PINS);
+        let writes = &self.scratch.writes[..self.write_len];
+        let locks = &self.scratch.locks[..self.acquired];
+        let pins = self
+            .layout
+            .destinations::<PINS, _>(&self.store.cells, writes)?;
+        // Materialize all references before any store, including Deref
+        // calls on pins supplied by an external segment owner.
+        let cell = pins.lookup();
+        for (i, write) in writes.iter().enumerate() {
+            atomic::store::<H>(&cell(i, write.slot).value, write.value);
+        }
+        for (lock, index) in locks.iter().zip(writes) {
+            version::store::<H>(
+                &cell(index.release as usize, lock.head).version,
+                lock.old + 2,
+            );
+        }
+        self.acquired = 0;
+        Ok(())
     }
 }
 
@@ -669,13 +740,22 @@ impl<
             .writes
             .get_mut(self.write_len)
             .ok_or(Fault::WriteFull)?;
-        *write = Write { slot, value };
+        *write = Write {
+            slot,
+            value,
+            release: 0,
+        };
         // Until preparation, both arrays use the same active prefix.
         // Appending after a restore replaces the discarded lock entry too.
-        self.scratch.locks[self.write_len] = Lock {
-            head: self.store.head(slot),
-            old: BLIND,
+        let head = self.store.head(slot);
+        // Until planning, old carries the value pin index only for a
+        // self-represented slot. Wider logs use the general two-pin path.
+        let old = if L::SEGMENTED && W <= u32::MAX as usize && head == slot {
+            self.write_len as u64
+        } else {
+            BLIND
         };
+        self.scratch.locks[self.write_len] = Lock { head, old };
         self.seen_writes |= bit(slot);
         self.write_len += 1;
         Ok(())
@@ -685,25 +765,19 @@ impl<
         if self.write_len == 0 {
             return Ok(());
         }
-        self.prepare()?;
-        // A head need not be a write destination. Resolve both logs and
-        // finish all guard lookups and dereferences before publication.
-        let writes = &self.scratch.writes[..self.write_len];
-        let locks = &self.scratch.locks[..self.acquired];
-        let values = self
-            .layout
-            .destinations::<W, _>(&self.store.cells, writes)?;
-        let heads = self.layout.destinations::<W, _>(&self.store.cells, locks)?;
-        let value = values.lookup();
-        let head = heads.lookup();
-        for (i, write) in writes.iter().enumerate() {
-            atomic::store::<H>(&value(i, write.slot).value, write.value);
+        if self.prepare()? && L::SEGMENTED {
+            const SMALL: usize = 16;
+            return if W > SMALL && self.write_len <= SMALL {
+                self.publish_mapped::<SMALL>()
+            } else {
+                self.publish_mapped::<W>()
+            };
         }
-        for (i, lock) in locks.iter().enumerate() {
-            version::store::<H>(&head(i, lock.head).version, lock.old + 2);
+        if L::SEGMENTED {
+            self.publish_segmented_fallback()
+        } else {
+            self.publish_separate()
         }
-        self.acquired = 0;
-        Ok(())
     }
 
     fn abort(self) {}

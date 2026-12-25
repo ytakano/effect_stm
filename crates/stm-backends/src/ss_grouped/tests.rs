@@ -231,7 +231,7 @@ fn explicit_drop_restores_exactly_the_held_prefix_and_zero_sized_logs_work() {
     tx.write(3, 7).unwrap();
     tx.write(2, 8).unwrap();
     tx.write(0, 9).unwrap();
-    assert_eq!(tx.plan_writes(), 3);
+    assert_eq!(tx.plan_writes(), (3, false));
     tx.acquire(0).unwrap();
     tx.acquire(1).unwrap();
     assert_eq!(versions(&db), [1, 1, 0, 0]);
@@ -907,6 +907,86 @@ mod segmented {
             image(&pages[1]),
             [(9, 0), (10, 0), (11, 2), (99, 0), (13, 0)]
         );
+    }
+
+    #[test]
+    fn reuse_head_pins_only_when_every_lock_has_a_matching_write() {
+        struct Counting<'a>(&'a [Cell], &'a core::cell::Cell<usize>);
+        impl SegmentGuard<Cell> for Counting<'_> {
+            type Cell<'a>
+                = &'a Cell
+            where
+                Self: 'a;
+            fn cell(&self, offset: usize) -> Option<&Cell> {
+                self.1.set(self.1.get() + 1);
+                self.0.get(offset)
+            }
+        }
+
+        let db = T::init([0; 3]);
+        let cells = [0; 20].map(T::init_cell);
+        let calls = core::cell::Cell::new(0);
+        let mut scratch = T::scratch::<1, 24>();
+        // Write the sibling before its head and reverse the two nodes.
+        // The head read also forces a non-blind CAS in the middle group.
+        let mut tx = T::begin_with_segments(&db, &mut scratch, Counting(&cells, &calls)).unwrap();
+        tx.write(11, 100).unwrap();
+        tx.write(10, 101).unwrap();
+        tx.write(6, 102).unwrap();
+        tx.write(5, 103).unwrap();
+        tx.write(5, 104).unwrap();
+        assert_eq!(tx.read(7), Ok(0));
+        tx.write(7, 105).unwrap();
+        calls.set(0);
+        tx.commit().unwrap();
+        // Three acquisitions and five pins. There are no extra head pins.
+        assert_eq!(calls.get(), 3 + 5);
+        assert_eq!(cells[2].value.load(SeqCst), 104);
+        assert_eq!(cells[3].value.load(SeqCst), 102);
+        assert_eq!(cells[7].value.load(SeqCst), 101);
+        assert_eq!(cells[8].value.load(SeqCst), 100);
+        for i in [2, 4, 7] {
+            assert_eq!(cells[i].version.load(SeqCst), 2);
+        }
+        // Discard one head after saving the sibling. Stale indices from
+        // the preceding commit and from this branch must not be used.
+        let mut tx = T::begin_with_segments(&db, &mut scratch, Counting(&cells, &calls)).unwrap();
+        tx.write(6, 111).unwrap();
+        let mut saved = [0];
+        assert_eq!(tx.save_writes(&mut saved), Some(1));
+        tx.write(5, 222).unwrap();
+        assert!(tx.restore_writes(&saved));
+        tx.write(10, 333).unwrap();
+        calls.set(0);
+        tx.commit().unwrap();
+        // Two acquisitions, two value pins, two independent release pins.
+        assert_eq!(calls.get(), 2 + 2 + 2);
+        assert_eq!(cells[2].value.load(SeqCst), 104);
+        assert_eq!(cells[3].value.load(SeqCst), 111);
+        assert_eq!(cells[7].value.load(SeqCst), 333);
+        assert_eq!(cells[2].version.load(SeqCst), 4);
+        assert_eq!(cells[3].version.load(SeqCst), 0);
+        assert_eq!(cells[7].version.load(SeqCst), 4);
+    }
+
+    #[test]
+    fn mapped_publication_uses_all_pins_on_both_sides_of_the_short_log_limit() {
+        let db = T::init([0; 3]);
+        let pages = core::array::from_fn::<_, 5, _>(|_| [0; 5].map(T::init_cell));
+        let mut scratch = T::scratch::<0, 25>();
+        for n in [16, 17, 25] {
+            let mut tx = T::begin_with_segments(&db, &mut scratch, Pages(&pages)).unwrap();
+            for i in (0..n).rev() {
+                tx.write(3 + i, (100 * n + i) as u32).unwrap();
+            }
+            tx.commit().unwrap();
+            for (i, cell) in pages.iter().flatten().take(n).enumerate() {
+                assert_eq!(cell.value.load(SeqCst), (100 * n + i) as u32);
+                let count = [16, 17, 25].iter().filter(|&&m| m <= n && i < m).count();
+                let version = if i % 5 == 3 { 0 } else { 2 * count as u64 };
+                assert_eq!(cell.version.load(SeqCst), version);
+            }
+        }
     }
 
     #[test]
