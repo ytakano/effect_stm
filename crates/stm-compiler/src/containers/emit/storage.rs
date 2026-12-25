@@ -69,6 +69,7 @@ pub(super) fn emit(
     rt: &TokenStream,
     api: Api,
     parameters: &[Vec<Ident>],
+    grouping: Option<bool>,
 ) -> TokenStream {
     let store = &m.store;
     let shape = store.shared_layout().unwrap();
@@ -202,7 +203,7 @@ pub(super) fn emit(
         }
         _ => TokenStream::new(),
     };
-    let constructors = constructors(m, rt, api, symbols, complete, direct);
+    let constructors = constructors(m, rt, api, symbols, complete, direct, grouping);
     quote! {
         const _: [(); #header] = [(); #rt::segmented::header::WORDS];
         const __FIXED:__c::Layout = __c::Layout::new(#p,#c,#d);
@@ -304,6 +305,7 @@ fn constructors(
     symbols: bool,
     complete: bool,
     direct: Option<&Ident>,
+    grouping: Option<bool>,
 ) -> TokenStream {
     let shape = m.store.shared_layout().unwrap();
     let generic = symbols.then(|| quote!(<const __N:__p::usize>));
@@ -341,6 +343,35 @@ fn constructors(
             }
         });
         let shortcuts = matches!(api, Api::WorkerWithDefault(_)).then(|| {
+            // Cargo can unify the host macro feature independently of this
+            // facade. Let the target crate decide whether to expose the API.
+            let grouped = grouping.map(|has_pairs| {
+                let backend = if has_pairs {
+                    quote!(#rt::__GroupedBackend<__VersionGroups>)
+                } else {
+                    quote!(#rt::__UngroupedBackend)
+                };
+                let new = complete.then(|| quote! {
+                    /// Construct a fixed store with automatically inferred version groups.
+                    pub fn new_grouped #generic (#table) -> __c::Result<Self> {
+                        Self::new(#pass)
+                    }
+                });
+                quote! {
+                    #rt::__with_version_groups! {
+                        impl #rt::__VersionGroupLayout for Initial {
+                            type Store = Stm<#backend>;
+                        }
+                        impl Stm<#backend> {
+                            #new
+                            /// Initialize a fixed store with automatically inferred version groups.
+                            pub fn with_initial_grouped #generic (initial: Initial, #table) -> __c::Result<Self> {
+                                Self::with_initial(initial, #pass)
+                            }
+                        }
+                    }
+                }
+            });
             let db = quote!(Stm<#rt::__DefaultBackend>);
             let new = complete.then(|| {
                 quote! {
@@ -350,6 +381,7 @@ fn constructors(
                 }
             });
             quote! {
+                #grouped
                 #new
                 pub fn with_initial #generic (initial: Initial, #table) -> __c::Result<#db> {
                     Stm::with_initial(initial, #pass)

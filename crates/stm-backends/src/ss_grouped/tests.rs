@@ -1,0 +1,840 @@
+extern crate std;
+
+use super::*;
+use crate::atomic::Step;
+use core::sync::atomic::Ordering::SeqCst;
+use std::sync::LazyLock;
+use stm_spi::VersionFamily;
+
+struct Pairs;
+impl VersionGroups for Pairs {
+    const FAMILIES: &'static [VersionFamily] = &[VersionFamily {
+        rows: 2,
+        columns: &[(1, 2), (2, 2)],
+    }];
+}
+
+struct Cyclic;
+impl VersionGroups for Cyclic {
+    const FIXED: &'static [(usize, usize)] = &[(0, 2), (1, 0), (2, 0), (3, usize::MAX)];
+}
+
+struct Identity;
+impl VersionGroups for Identity {}
+
+type B = GroupedSsStmWithCounters<Pairs>;
+const READ: Fault = Fault::Conflict(ConflictReason::Read);
+const LOCK: Fault = Fault::Conflict(ConflictReason::WriteLock);
+const VALIDATION: Fault = Fault::Conflict(ConflictReason::Validation);
+
+fn versions<const N: usize, M>(db: &Store<N, M>) -> [u64; N] {
+    db.cells.each_ref().map(|cell| cell.version.load(SeqCst))
+}
+
+fn values<const N: usize, M>(db: &Store<N, M>) -> [u32; N] {
+    db.cells.each_ref().map(|cell| cell.value.load(SeqCst))
+}
+
+fn update<const N: usize, M: VersionGroups>(
+    db: &Store<N, M>,
+    writes: &[(usize, u32)],
+) -> Result<(), Fault> {
+    let mut scratch = GroupedSsStm::<M>::scratch::<0, N>();
+    let mut tx = GroupedSsStm::<M>::begin(db, &mut scratch)?;
+    for &(slot, value) in writes {
+        tx.write(slot, value)?;
+    }
+    tx.commit()
+}
+
+#[test]
+fn arbitrary_mapping_is_direct_and_bounds_checked_for_values_and_versions() {
+    type T = GroupedSsStm<Cyclic>;
+    let mut db = T::init([7, 8, 9, 10, 11]);
+    for (slot, group) in [2usize, 0, 0, 3, 4].into_iter().enumerate() {
+        assert_eq!(db.head(slot), group);
+    }
+    let mut scratch = T::scratch::<5, 5>();
+    let mut tx = T::begin(&db, &mut scratch).unwrap();
+    for i in 0..5 {
+        assert_eq!(tx.read(i), Ok(i as u32 + 7));
+        tx.write(i, 8 + i as u32).unwrap();
+    }
+    tx.commit().unwrap();
+    assert_eq!(versions(&db), [2, 0, 2, 2, 2]);
+    db.cells[4].version.store(3, SeqCst);
+    assert_eq!(T::rebase(&mut db), Err(RebaseError::Locked));
+    assert_eq!(versions(&db), [2, 0, 2, 2, 3]);
+    db.cells[4].version.store(2, SeqCst);
+    T::rebase(&mut db).unwrap();
+    assert_eq!(versions(&db), [0; 5]);
+    assert_eq!(T::take_counters(&mut scratch), None);
+    assert_eq!(T::into_values(db), [8, 9, 10, 11, 12]);
+}
+
+#[test]
+fn logical_capacity_counts_members_and_retains_reads_across_branch_restore() {
+    let db = B::init([3, 4, 5, 6, 7]);
+    let mut scratch = B::scratch::<2, 2>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.write(1, 8).unwrap();
+    assert_eq!(tx.read(1), Ok(8));
+    assert_eq!(tx.read_count(), 0);
+    let mut saved = [0];
+    assert_eq!(tx.save_writes(&mut saved), Some(1));
+    tx.write(1, 9).unwrap();
+    tx.write(2, 10).unwrap();
+    assert_eq!(tx.read(2), Ok(10));
+    assert_eq!(tx.read(3), Ok(6));
+    assert_eq!(tx.save_writes(&mut saved), None);
+    assert_eq!(saved, [8]);
+    assert!(!tx.restore_writes(&[0, 0, 0]));
+    assert!(tx.restore_writes(&saved));
+    assert_eq!(tx.read(1), Ok(8));
+    assert_eq!(tx.read(2), Ok(5));
+    assert_eq!(tx.read(2), Ok(5));
+    assert_eq!((tx.read_count(), tx.write_count()), (2, 1));
+    let log = tx.access().unwrap();
+    assert_eq!((log.read_slot(0), log.read_slot(1)), (Some(3), Some(2)));
+    assert_eq!((log.read_slot(2), log.write_slot(1)), (None, None));
+    assert_eq!(log.write_slot(0), Some(1));
+    update(&db, &[(4, 11)]).unwrap();
+    assert_eq!(tx.commit(), Err(VALIDATION));
+    assert_eq!(B::last_conflict_slot(&scratch), Some(3));
+    assert_eq!(values(&db), [3, 4, 5, 6, 11]);
+    assert_eq!(versions(&db), [0, 0, 0, 2, 0]);
+    assert_eq!(
+        B::take_counters(&mut scratch).unwrap().cas_attempts,
+        Some(1)
+    );
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(tx.read(1), Ok(4));
+    assert_eq!(tx.read(2), Ok(5));
+    assert_eq!(tx.read(1), Ok(4));
+    assert_eq!(tx.read(3), Err(Fault::ReadFull));
+    tx.abort();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.write(1, 12).unwrap();
+    tx.write(2, 13).unwrap();
+    tx.write(1, 14).unwrap();
+    assert_eq!(tx.write(3, 15), Err(Fault::WriteFull));
+    tx.abort();
+    assert_eq!(values(&db), [3, 4, 5, 6, 11]);
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.write(1, 5).unwrap();
+    tx.write(2, 7).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(B::last_conflict_slot(&scratch), None);
+    assert_eq!(B::into_values(db), [3, 5, 7, 6, 11]);
+}
+
+#[test]
+fn stale_sibling_is_never_hidden_by_an_own_lock_even_for_an_earlier_blind_write() {
+    for blind_first in [true, false] {
+        let db = B::init([0, 2, 3, 4, 5]);
+        let mut scratch = B::scratch::<1, 2>();
+        let mut tx = B::begin(&db, &mut scratch).unwrap();
+        if blind_first {
+            tx.write(2, 1).unwrap();
+        }
+        assert_eq!(tx.read(1), Ok(2));
+        if !blind_first {
+            tx.write(2, 1).unwrap();
+        }
+        tx.write(0, 9).unwrap();
+        update(&db, &[(1, 8)]).unwrap();
+        assert_eq!(tx.commit(), Err(LOCK));
+        assert_eq!(B::last_conflict_slot(&scratch), Some(1));
+        assert_eq!(versions(&db), [0, 2, 0, 0, 0]);
+        assert_eq!(values(&db), [0, 8, 3, 4, 5]);
+        assert_eq!(
+            B::take_counters(&mut scratch).unwrap().cas_attempts,
+            Some(2)
+        );
+        let mut tx = B::begin(&db, &mut scratch).unwrap();
+        tx.write(2, 7).unwrap();
+        assert_eq!(tx.read(1), Ok(8));
+        tx.commit().unwrap();
+        assert_eq!(versions(&db), [0, 4, 0, 0, 0]);
+        assert_eq!(B::into_values(db), [0, 8, 7, 4, 5]);
+    }
+}
+
+#[test]
+fn both_bit_filters_require_exact_matches_and_read_only_needs_no_final_pass() {
+    let db = B::init([2; 65]);
+    let mut scratch = B::scratch::<2, 0>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(tx.read(0), Ok(2));
+    assert_eq!(tx.read(64), Ok(2));
+    assert_eq!(tx.read_count(), 2);
+    tx.commit().unwrap();
+    let counters = B::take_counters(&mut scratch).unwrap();
+    assert_eq!(counters.validations, Some(2));
+    assert_eq!(counters.scanned_entries, Some(3));
+    assert_eq!(counters.cas_attempts, Some(0));
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(tx.read(0), Ok(2));
+    update(&db, &[(0, 3), (64, 3)]).unwrap();
+    assert_eq!(tx.read(64), Err(READ));
+    tx.abort();
+}
+
+#[test]
+fn candidate_checks_detect_changes_to_a_sibling_before_returning_the_value() {
+    static DB: LazyLock<Store<5, Pairs>> = LazyLock::new(|| B::init([1; 5]));
+    struct Race;
+    impl Observer for Race {
+        fn step(step: Step) {
+            if matches!(step, Step::Candidate(2, 1)) {
+                let _ = update(&DB, &[(1, 42)]);
+            }
+        }
+    }
+    type T = Engine<Race, Pairs, Counts>;
+    let mut scratch = T::scratch::<2, 1>();
+    let mut tx = T::begin(&DB, &mut scratch).unwrap();
+    assert_eq!(tx.read(1), Ok(1));
+    assert_eq!(tx.read(2), Err(READ));
+    assert_eq!(tx.read_count(), 1);
+    tx.abort();
+    assert_eq!(T::last_conflict_slot(&scratch), Some(1));
+    assert_eq!(versions(&DB), [0, 2, 0, 0, 0]);
+    let mut tx = B::begin(&DB, &mut scratch).unwrap();
+    assert_eq!(tx.read(1), Ok(42));
+    assert_eq!(tx.read(2), Ok(1));
+    tx.commit().unwrap();
+}
+
+#[test]
+fn a_repeat_or_sibling_must_not_mix_two_publications() {
+    for second in [1, 2, 3] {
+        let db = B::init([0, 60, 40, 40]);
+        let mut scratch = B::scratch::<2, 0>();
+        let mut tx = B::begin(&db, &mut scratch).unwrap();
+        assert_eq!(tx.read(1), Ok(60));
+        update(&db, &[(1, 30), (2, 70), (3, 70)]).unwrap();
+        assert_eq!(tx.read(second), Err(READ));
+        tx.abort();
+        let mut tx = B::begin(&db, &mut scratch).unwrap();
+        assert_eq!(tx.read(1), Ok(30));
+        assert_eq!(tx.read(2), Ok(70));
+        tx.commit().unwrap();
+    }
+}
+
+#[test]
+fn explicit_drop_restores_exactly_the_held_prefix_and_zero_sized_logs_work() {
+    let db = B::init([1, 2, 3, 4]);
+    let mut scratch = B::scratch::<0, 3>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.write(3, 7).unwrap();
+    tx.write(2, 8).unwrap();
+    tx.write(0, 9).unwrap();
+    assert_eq!(tx.plan_writes(), 3);
+    tx.acquire(0).unwrap();
+    tx.acquire(1).unwrap();
+    assert_eq!(versions(&db), [1, 1, 0, 0]);
+    assert_eq!(update(&db, &[(1, 6)]), Err(LOCK));
+    let mut other = B::scratch::<1, 0>();
+    let mut reader = B::begin(&db, &mut other).unwrap();
+    assert_eq!(reader.read(2), Err(READ));
+    assert_eq!(reader.read_count(), 0);
+    reader.abort();
+    assert_eq!(B::last_conflict_slot(&other), Some(1));
+    update(&db, &[(3, 5)]).unwrap();
+    drop(tx);
+    assert_eq!(versions(&db), [0, 0, 0, 2]);
+    assert_eq!(values(&db), [1, 2, 3, 5]);
+    assert_eq!(
+        B::take_counters(&mut scratch).unwrap().cas_attempts,
+        Some(2)
+    );
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.write(1, 42).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(B::into_values(db), [1, 42, 3, 5]);
+    let first = B::init([]);
+    let second = B::init([]);
+    assert!(!core::ptr::eq(&first, &second));
+    let mut scratch = B::scratch::<0, 0>();
+    let mut tx = B::begin(&first, &mut scratch).unwrap();
+    assert_eq!(tx.read(0), Err(Fault::OutOfBounds));
+    tx.abort();
+    let mut tx = B::begin(&second, &mut scratch).unwrap();
+    assert_eq!(tx.write(usize::MAX, 0), Err(Fault::OutOfBounds));
+    tx.abort();
+    B::begin(&first, &mut scratch).unwrap().commit().unwrap();
+}
+
+#[test]
+fn lock_order_follows_heads_and_publication_follows_final_validation() {
+    use Step::{Candidate, Cas64, Load, Load64, Store, Store64};
+    std::thread_local! {
+        static EVENTS: core::cell::RefCell<([Step;32],usize)> =
+            const { core::cell::RefCell::new(([Load(0);32],0)) };
+    }
+    struct Trace;
+    impl Observer for Trace {
+        fn step(step: Step) {
+            EVENTS.with_borrow_mut(|(events, len)| {
+                if let Some(cell) = events.get_mut(*len) {
+                    *cell = step;
+                    *len += 1;
+                }
+            });
+        }
+    }
+    struct Interleaved;
+    impl VersionGroups for Interleaved {
+        // A logical sort would split head 1 around the write to slot 3.
+        const FIXED: &'static [(usize, usize)] = &[(2, 1), (4, 1)];
+    }
+    type T = Engine<Trace, Interleaved, Counts>;
+    let db = T::init([1; 5]);
+    db.cells[1].version.store(4, SeqCst);
+    db.cells[3].version.store(8, SeqCst);
+    let mut scratch = T::scratch::<3, 3>();
+    let mut tx = T::begin(&db, &mut scratch).unwrap();
+    tx.write(3, 5).unwrap();
+    tx.write(4, 3).unwrap();
+    assert_eq!(tx.read(1), Ok(1));
+    assert_eq!(tx.read(0), Ok(1));
+    tx.write(1, 2).unwrap();
+    tx.commit().unwrap();
+    EVENTS.with_borrow(|(events, len)| {
+        let steps = &events[..*len];
+        // Validate the read-only group after taking both write locks.
+        assert_eq!(
+            &steps[..11],
+            &[
+                Load64(4),
+                Candidate(1, 1),
+                Load64(4),
+                Load64(0),
+                Load64(4),
+                Candidate(0, 1),
+                Load64(0),
+                Cas64(Ok(4)),
+                Load64(8),
+                Cas64(Ok(8)),
+                Load64(0),
+            ]
+        );
+        // The value log stays in insertion order, while releases follow heads.
+        assert_eq!(
+            &steps[11..],
+            &[Store(5), Store(3), Store(2), Store64(6), Store64(10)]
+        );
+    });
+    assert_eq!(T::into_values(db), [1, 2, 1, 5, 3]);
+}
+
+#[test]
+fn group_ceiling_is_shared_by_siblings_and_rebase_preserves_the_last_success() {
+    struct Tiny;
+    impl Observer for Tiny {
+        const COUNTER_LIMIT: u64 = 2;
+        fn step(_: Step) {}
+    }
+    type T = Engine<Tiny, Pairs, Counts>;
+    let mut db = T::init([1, 2, 3]);
+    let mut scratch = B::scratch::<2, 2>();
+    let mut tx = T::begin(&db, &mut scratch).unwrap();
+    tx.write(1, 4).unwrap();
+    tx.write(2, 6).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(versions(&db), [0, 2, 0]);
+    let mut tx = T::begin(&db, &mut scratch).unwrap();
+    tx.write(0, 9).unwrap();
+    tx.write(2, 9).unwrap();
+    assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
+    assert_eq!(versions(&db), [0, 2, 0]);
+    let mut tx = T::begin(&db, &mut scratch).unwrap();
+    assert_eq!(tx.read(1), Ok(4));
+    assert_eq!(tx.read(2), Ok(6));
+    tx.commit().unwrap();
+    T::rebase(&mut db).unwrap();
+    let mut tx = T::begin(&db, &mut scratch).unwrap();
+    assert_eq!(tx.read(2), Ok(6));
+    tx.write(2, 7).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(versions(&db), [0, 2, 0]);
+    assert_eq!(T::into_values(db), [1, 4, 7]);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn fixed_fixture_has_two_real_advances_per_group() {
+    use crate::model::FixedFixture;
+    let mut db = B::near_boundary([1; 3]);
+    update(&db, &[(1, 2), (2, 3)]).unwrap();
+    update(&db, &[(1, 3), (2, 5)]).unwrap();
+    assert_eq!(versions(&db)[1], u64::MAX - 1);
+    assert_eq!(update(&db, &[(2, 6)]), Err(Fault::VersionExhausted));
+    assert_eq!(versions(&db)[1], u64::MAX - 1);
+    assert_eq!(values(&db), [1, 3, 5]);
+    B::rebase(&mut db).unwrap();
+    update(&db, &[(2, 6)]).unwrap();
+    assert_eq!(B::into_values(db), [1, 3, 6]);
+}
+
+#[test]
+fn same_engine_counts_group_and_identity_passes_including_empty_ones() {
+    fn run<M: VersionGroups>(groups: u64) {
+        type T<M> = GroupedSsStmWithCounters<M>;
+        let db = T::<M>::init([0; 5]);
+        let mut scratch = T::<M>::scratch::<4, 4>();
+        let mut tx = T::<M>::begin(&db, &mut scratch).unwrap();
+        for slot in 1..5 {
+            assert_eq!(tx.read(slot), Ok(0));
+            tx.write(slot, 1).unwrap();
+            assert_eq!(tx.read(slot), Ok(1));
+        }
+        assert_eq!((tx.read_count(), tx.write_count()), (4, 4));
+        tx.commit().unwrap();
+        let counts = T::<M>::take_counters(&mut scratch).unwrap();
+        assert_eq!(counts.validations, Some(groups + 1));
+        assert_eq!(counts.cas_attempts, Some(groups));
+        let mut tx = T::<M>::begin(&db, &mut scratch).unwrap();
+        tx.write(0, 0).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            T::<M>::take_counters(&mut scratch),
+            Some(Counters {
+                validations: Some(1),
+                cas_attempts: Some(1),
+                scanned_entries: Some(0)
+            })
+        );
+        assert_eq!(versions(&db)[0], 2);
+        assert_eq!(T::<M>::into_values(db), [0, 1, 1, 1, 1]);
+    }
+    run::<Pairs>(2);
+    run::<Identity>(4);
+}
+
+#[test]
+fn pending_write_collisions_and_stale_bits_after_restore_require_exact_slots() {
+    let db = B::init([3; 65]);
+    let mut scratch = B::scratch::<1, 2>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.write(0, 4).unwrap();
+    let mut saved = [0];
+    assert_eq!(tx.save_writes(&mut saved), Some(1));
+    tx.write(64, 5).unwrap();
+    tx.write(0, 6).unwrap();
+    assert_eq!(tx.read(0), Ok(6));
+    assert_eq!(tx.read(64), Ok(5));
+    assert!(tx.restore_writes(&saved));
+    assert_eq!(tx.read(0), Ok(4));
+    assert_eq!(tx.read(64), Ok(3));
+    tx.write(64, 7).unwrap();
+    assert_eq!(tx.read(64), Ok(7));
+    tx.commit().unwrap();
+    let image = B::into_values(db);
+    assert_eq!((image[0], image[64]), (4, 7));
+}
+
+#[test]
+fn value_aba_invalidates_a_sibling_and_failed_read_keeps_the_log_unchanged() {
+    let db = B::init([0, 1, 2]);
+    let mut scratch = B::scratch::<2, 1>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(tx.read(1), Ok(1));
+    tx.write(0, 99).unwrap();
+    update(&db, &[(1, 9)]).unwrap();
+    update(&db, &[(1, 1)]).unwrap();
+    assert_eq!(tx.read(2), Err(READ));
+    assert_eq!(tx.read_count(), 1);
+    tx.abort();
+    assert_eq!(B::last_conflict_slot(&scratch), Some(1));
+    assert_eq!(versions(&db), [0, 4, 0]);
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(tx.read(2), Ok(2));
+    tx.commit().unwrap();
+    assert_eq!(B::into_values(db), [0, 1, 2]);
+}
+
+#[test]
+fn blind_cas_lost_after_sampling_releases_the_acquired_prefix() {
+    static DB: LazyLock<Store<5, Pairs>> = LazyLock::new(|| B::init([1; 5]));
+    struct Race;
+    impl Observer for Race {
+        fn step(step: Step) {
+            if step == Step::Load64(2) {
+                let _ = update(&DB, &[(3, 10)]);
+            }
+        }
+    }
+    type T = Engine<Race, Pairs, Counts>;
+    DB.cells[3].version.store(2, SeqCst);
+    let mut scratch = T::scratch::<0, 3>();
+    let mut tx = T::begin(&DB, &mut scratch).unwrap();
+    tx.write(1, 2).unwrap();
+    tx.write(2, 3).unwrap();
+    tx.write(4, 4).unwrap();
+    assert_eq!(tx.commit(), Err(LOCK));
+    assert_eq!(T::last_conflict_slot(&scratch), Some(3));
+    assert_eq!(values(&DB), [1, 1, 1, 10, 1]);
+    assert_eq!(versions(&DB), [0, 0, 0, 4, 0]);
+    let mut tx = T::begin(&DB, &mut scratch).unwrap();
+    tx.write(2, 3).unwrap();
+    tx.write(4, 4).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(versions(&DB), [0, 2, 0, 6, 0]);
+}
+
+#[test]
+fn zero_capacity_and_invalid_slots_publish_nothing() {
+    let db = B::init([1; 3]);
+    let mut scratch = B::scratch::<0, 0>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(tx.read(2), Err(Fault::ReadFull));
+    tx.abort();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(tx.write(2, 42), Err(Fault::WriteFull));
+    tx.abort();
+    let mut scratch = B::scratch::<1, 1>();
+    for slot in [3, usize::MAX] {
+        let mut tx = B::begin(&db, &mut scratch).unwrap();
+        tx.write(1, 2).unwrap();
+        assert_eq!(tx.read(slot), Err(Fault::OutOfBounds));
+        tx.abort();
+        let mut tx = B::begin(&db, &mut scratch).unwrap();
+        tx.write(1, 2).unwrap();
+        assert_eq!(tx.write(slot, 3), Err(Fault::OutOfBounds));
+        tx.abort();
+    }
+    assert_eq!(versions(&db), [0; 3]);
+    assert_eq!(B::into_values(db), [1; 3]);
+}
+
+#[test]
+fn malformed_descriptions_keep_the_first_valid_assignment_across_rebase() {
+    struct Overlap;
+    impl VersionGroups for Overlap {
+        const FIXED: &'static [(usize, usize)] = &[
+            (usize::MAX, 0),
+            (0, 12),
+            (0, 0),
+            (0, 2),
+            (4, 2),
+            (4, 3),
+            (6, usize::MAX),
+        ];
+        const FAMILIES: &'static [VersionFamily] = &[
+            VersionFamily {
+                rows: usize::MAX,
+                columns: &[(0, 4), (1, 4), (2, 4), (1, 4)],
+            },
+            VersionFamily {
+                rows: 1,
+                columns: &[(0, 0), (2, 0), (11, 0), (3, 0), (7, 0)],
+            },
+            VersionFamily {
+                rows: usize::MAX,
+                columns: &[(usize::MAX, usize::MAX), (12, 2)],
+            },
+        ];
+    }
+    type T = GroupedSsStm<Overlap>;
+    let mut db = T::init([1; 12]);
+    // Slot 4 points to physical head 2 even though slot 2 uses head 1.
+    let expected = [0, 1, 1, 11, 2, 5, 5, 11, 8, 8, 8, 11];
+    assert_eq!(core::array::from_fn(|i| db.head(i)), expected);
+    update(
+        &db,
+        &[(0, 3), (2, 4), (3, 5), (4, 6), (5, 7), (6, 8), (10, 9)],
+    )
+    .unwrap();
+    assert_eq!(versions(&db), [2, 2, 2, 0, 0, 2, 0, 0, 2, 0, 0, 2]);
+    T::rebase(&mut db).unwrap();
+    assert_eq!(core::array::from_fn(|i| db.head(i)), expected);
+    assert_eq!(versions(&db), [0; 12]);
+    update(&db, &[(4, 10), (7, 11)]).unwrap();
+    assert_eq!(versions(&db), [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    assert_eq!(T::into_values(db), [3, 1, 4, 5, 10, 7, 8, 11, 1, 1, 9, 1]);
+}
+
+#[test]
+fn mapping_uses_existing_cell_padding_on_wide_targets() {
+    assert_eq!(size_of::<Cell>(), 16);
+    if align_of::<AtomicVersion>() == 8 {
+        assert_eq!(
+            size_of::<Store<1024, Pairs>>(),
+            size_of::<<crate::SsStm as Backend>::Store<1024>>()
+        );
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn grouped_scratch_matches_per_cell_storage_for_reads_and_writes() {
+    fn compare<const R: usize, const W: usize>() {
+        assert_eq!(
+            size_of::<<GroupedSsStm<Pairs> as Backend>::Scratch<R, W>>(),
+            size_of::<<crate::SsStm as Backend>::Scratch<R, W>>(),
+        );
+        assert_eq!(
+            size_of::<<B as Backend>::Scratch<R, W>>(),
+            size_of::<<crate::SsStmWithCounters as Backend>::Scratch<R, W>>(),
+        );
+    }
+    compare::<17, 0>();
+    compare::<0, 17>();
+    compare::<17, 17>();
+}
+
+#[test]
+fn restore_and_scratch_reuse_replace_discarded_heads_and_covered_observations() {
+    let db = B::init([0, 1, 2, 3, 4]);
+    let mut scratch = B::scratch::<1, 2>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(tx.read(2), Ok(2));
+    tx.write(1, 8).unwrap();
+    let mut saved = [0];
+    assert_eq!(tx.save_writes(&mut saved), Some(1));
+    tx.write(2, 9).unwrap();
+    assert!(tx.restore_writes(&saved));
+    tx.write(4, 7).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(versions(&db), [0, 2, 0, 2, 0]);
+    assert_eq!(values(&db), [0, 8, 2, 3, 7]);
+
+    // The first observation was covered by CAS in the previous attempt.
+    // This time a different group must be checked during final validation.
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(tx.read(0), Ok(0));
+    tx.write(4, 6).unwrap();
+    update(&db, &[(0, 5)]).unwrap();
+    assert_eq!(tx.commit(), Err(VALIDATION));
+    assert_eq!(versions(&db), [2, 2, 0, 2, 0]);
+    assert_eq!(values(&db), [5, 8, 2, 3, 7]);
+
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.write(0, 9).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(versions(&db), [4, 2, 0, 2, 0]);
+    assert_eq!(B::into_values(db), [9, 8, 2, 3, 7]);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn head_inspection_reports_effective_mapping_and_rejects_invalid_slots() {
+    let db = B::init([3; 4]);
+    assert_eq!(db.version_head(0), Some(0));
+    assert_eq!(db.version_head(2), Some(1));
+    assert_eq!(db.version_head(3), Some(3));
+    assert_eq!(db.version_head(4), None);
+    assert_eq!(db.version_head(usize::MAX), None);
+    assert_eq!(B::init([]).version_head(0), None);
+}
+
+#[test]
+fn direct_prefix_validates_each_group_after_the_value_without_scanning_prior_groups() {
+    let db = B::init([42; 21]);
+    let mut scratch = B::scratch::<16, 0>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    let slots: [usize; 16] = core::array::from_fn(|i| i + 5);
+    tx.prefetch_reads(&slots);
+    assert_eq!(tx.read_count(), 0);
+    assert_eq!(tx.read_slot(0), None);
+    for slot in slots {
+        assert_eq!(tx.read(slot), Ok(42));
+    }
+    tx.commit().unwrap();
+    let counts = B::take_counters(&mut scratch).unwrap();
+    assert_eq!(counts.validations, Some(0));
+    assert_eq!(counts.scanned_entries, Some(0));
+}
+
+#[test]
+fn pending_repeat_and_sibling_hints_compact_the_two_prefixes_independently() {
+    let db = B::init([10, 11, 12, 13, 14, 15, 16]);
+    let mut scratch = B::scratch::<6, 1>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.prefetch_reads(&[usize::MAX, 0, 1, 1, 2, 4, 5]);
+    tx.write(0, 20).unwrap();
+    assert_eq!(tx.read(0), Ok(20));
+    assert_eq!(tx.read(1), Ok(11));
+    assert_eq!(tx.read(1), Ok(11));
+    assert_eq!(tx.read(2), Ok(12));
+    assert_eq!(tx.read(4), Ok(14));
+    assert_eq!((tx.read_count(), tx.group_len), (3, 2));
+    assert_eq!(tx.read_slot(3), None);
+    // The limit applies to the input prefix, including the invalid slot.
+    assert_eq!(tx.read(5), Ok(15));
+    assert_eq!(tx.read(3), Ok(13));
+    assert_eq!(tx.read(6), Ok(16));
+    assert_eq!(tx.read_count(), 6);
+    for (index, slot) in [1, 2, 4, 5, 3, 6].into_iter().enumerate() {
+        assert_eq!(tx.read_slot(index), Some(slot));
+    }
+    tx.commit().unwrap();
+    // Two unhinted groups and a final pass.
+    assert_eq!(B::take_counters(&mut scratch).unwrap().validations, Some(3));
+    assert_eq!(B::into_values(db), [20, 11, 12, 13, 14, 15, 16]);
+}
+
+#[test]
+fn mismatch_even_within_a_group_discards_the_remaining_old_samples() {
+    let db = B::init([1; 5]);
+    let mut scratch = B::scratch::<4, 1>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.prefetch_reads(&[1, 1, 3, 0]);
+    assert_eq!(tx.read(1), Ok(1));
+    // This unexpected sibling fills a logical slot but adds no group.
+    assert_eq!(tx.read(2), Ok(1));
+    update(&db, &[(3, 8), (0, 9)]).unwrap();
+    assert_eq!(tx.read(3), Ok(8));
+    assert_eq!(tx.read(0), Ok(9));
+    tx.commit().unwrap();
+    assert_eq!(B::take_counters(&mut scratch).unwrap().validations, Some(2));
+
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.prefetch_reads(&[0, 1]);
+    update(&db, &[(0, 21), (1, 22)]).unwrap();
+    assert_eq!(tx.read(1), Ok(22));
+    assert_eq!(tx.read(0), Ok(21));
+    tx.commit().unwrap();
+}
+
+#[test]
+fn late_prefetch_cannot_replace_an_observation_or_extend_a_stale_snapshot() {
+    for hints in [&[1, 1][..], &[1, 2], &[1, 3], &[1]] {
+        let db = B::init([0, 60, 40, 40]);
+        let mut scratch = B::scratch::<2, 1>();
+        let mut tx = B::begin(&db, &mut scratch).unwrap();
+        tx.prefetch_reads(hints);
+        assert_eq!(tx.read(1), Ok(60));
+        tx.write(0, 5).unwrap();
+        update(&db, &[(1, 30), (2, 70), (3, 70)]).unwrap();
+        let second = hints.get(1).copied().unwrap_or(3);
+        tx.prefetch_reads(&[second]);
+        assert_eq!(tx.read(second), Err(READ));
+        assert_eq!(tx.read_count(), 1);
+        tx.abort();
+        let mut retry = B::begin(&db, &mut scratch).unwrap();
+        retry.prefetch_reads(&[1, 2]);
+        assert_eq!(retry.read(1), Ok(30));
+        assert_eq!(retry.read(2), Ok(70));
+        retry.commit().unwrap();
+        assert_eq!(B::into_values(db), [0, 30, 70, 70]);
+    }
+}
+
+#[test]
+fn busy_hints_only_affect_consumed_shared_reads_and_never_use_capacity() {
+    let db = B::init([1; 3]);
+    let mut holder = B::scratch::<0, 1>();
+    let mut lock = B::begin(&db, &mut holder).unwrap();
+    lock.write(1, 8).unwrap();
+    lock.prepare().unwrap();
+
+    let mut scratch = B::scratch::<2, 1>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.prefetch_reads(&[0, 2]);
+    assert_eq!(tx.read(0), Ok(1));
+    tx.commit().unwrap();
+
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.prefetch_reads(&[2, 0]);
+    tx.write(2, 5).unwrap();
+    assert_eq!(tx.read(2), Ok(5));
+    assert_eq!(tx.read(0), Ok(1));
+    assert_eq!(tx.read_count(), 1);
+    tx.abort();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.prefetch_reads(&[0]);
+    tx.prefetch_reads(&[2]);
+    drop(lock);
+    // A sampled odd version is never a valid observation, even when the
+    // writer has since rolled back to the original even version.
+    assert_eq!(tx.read(2), Err(READ));
+    assert_eq!(tx.read_count(), 0);
+    tx.abort();
+    assert_eq!(B::last_conflict_slot(&scratch), Some(1));
+
+    let mut empty = B::scratch::<0, 0>();
+    let mut tx = B::begin(&db, &mut empty).unwrap();
+    tx.prefetch_reads(&[1, usize::MAX]);
+    assert_eq!(tx.read(1), Err(Fault::ReadFull));
+    tx.abort();
+    assert_eq!(B::into_values(db), [1; 3]);
+}
+
+#[test]
+fn a_writer_between_hint_samples_prevents_observing_the_old_prefix() {
+    static DB: LazyLock<Store<5, Pairs>> = LazyLock::new(|| B::init([0, 60, 40, 40, 0]));
+    struct Race;
+    impl Observer for Race {
+        fn step(step: Step) {
+            if step == Step::Load64(0) {
+                let _ = update(&DB, &[(1, 30), (2, 70), (3, 70)]);
+            }
+        }
+    }
+    type T = Engine<Race, Pairs, Counts>;
+    let mut scratch = T::scratch::<3, 0>();
+    let mut tx = T::begin(&DB, &mut scratch).unwrap();
+    tx.prefetch_reads(&[1, 2, 3]);
+    assert_eq!(tx.read(1), Err(READ));
+    assert_eq!(tx.read_count(), 0);
+    tx.abort();
+    assert_eq!(versions(&DB), [0, 2, 0, 2, 0]);
+    assert_eq!(T::last_conflict_slot(&scratch), Some(1));
+}
+
+#[test]
+fn hinted_sibling_uses_the_original_observation_when_its_own_hint_was_busy() {
+    use core::sync::atomic::AtomicBool;
+    static DB: LazyLock<Store<5, Pairs>> = LazyLock::new(|| B::init([1; 5]));
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    struct Race;
+    impl Observer for Race {
+        fn step(step: Step) {
+            // Simulate another writer acquiring the group between samples
+            // and rolling back without publishing before the first value.
+            match step {
+                Step::Load64(0) if !STARTED.swap(true, SeqCst) => {
+                    DB.cells[1].version.store(1, SeqCst)
+                }
+                Step::Load64(1) => DB.cells[1].version.store(0, SeqCst),
+                _ => {}
+            }
+        }
+    }
+    type T = Engine<Race, Pairs, Counts>;
+    let mut scratch = T::scratch::<2, 1>();
+    let mut tx = T::begin(&DB, &mut scratch).unwrap();
+    tx.prefetch_reads(&[1, 2]);
+    assert_eq!(tx.read(1), Ok(1));
+    assert_eq!(tx.read(2), Ok(1));
+    tx.write(2, 7).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(versions(&DB), [0, 2, 0, 0, 0]);
+    assert_eq!(values(&DB), [1, 1, 7, 1, 1]);
+}
+
+#[test]
+fn colliding_hints_retain_independent_versions_and_exact_log_limits() {
+    let db = B::init([2; 129]);
+    db.cells[64].version.store(4, SeqCst);
+    let mut scratch = B::scratch::<2, 1>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.prefetch_reads(&[0, 64, 128]);
+    assert_eq!(tx.read(0), Ok(2));
+    assert_eq!(tx.read(64), Ok(2));
+    assert_eq!(tx.read(0), Ok(2));
+    assert_eq!(tx.read(128), Err(Fault::ReadFull));
+    tx.abort();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.prefetch_reads(&[0, 64]);
+    assert_eq!(tx.read(0), Ok(2));
+    update(&db, &[(64, 3)]).unwrap();
+    assert_eq!(tx.read(64), Err(READ));
+    tx.abort();
+    assert_eq!(B::last_conflict_slot(&scratch), Some(64));
+    assert_eq!(versions(&db)[64], 6);
+}

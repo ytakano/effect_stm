@@ -1,5 +1,7 @@
 //! Generate only fixed calls selected by checked instruction variants.
 mod dispatch;
+#[cfg(feature = "version-groups")]
+mod groups;
 mod storage;
 use super::{
     Api, Binary, CheckedModule, Kind, Method, Module, Operation, Step, Store, Transaction, Ty,
@@ -193,7 +195,14 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream, api: Api) -> Token
         }
     };
     if m.shared.is_some() {
-        let api = storage::emit(m, &rt, api, &checked.parameter_names);
+        #[cfg(feature = "version-groups")]
+        let (groups, grouping) = {
+            let (marker, has_pairs) = groups::emit(m, &rt);
+            (marker, Some(has_pairs))
+        };
+        #[cfg(not(feature = "version-groups"))]
+        let (groups, grouping) = (TokenStream::new(), None);
+        let api = storage::emit(m, &rt, api, &checked.parameter_names, grouping);
         let dispatch = dispatch::store(m, &rt);
         return quote! {
             pub mod #name {
@@ -204,6 +213,7 @@ pub(super) fn module(checked: CheckedModule, rt: TokenStream, api: Api) -> Token
                 #(#codecs)*
                 #database
                 #api
+                #groups
                 #dispatch
                 #txs
             }
@@ -961,4 +971,73 @@ fn transaction(
             }
         }
     }
+}
+
+#[test]
+fn version_groups_require_the_feature_and_a_shared_module() {
+    let shared = super::generated_source(quote! {
+        pub mod m {
+            pub shared { a: u32, b: u32 }
+            pub transaction put() -> u32 { write(a, 1); write(b, 2); 0 }
+        }
+    })
+    .unwrap()
+    .to_string();
+    let explicit = super::generated_source(quote! {
+        pub mod m {
+            pub store { a: Var<u32>, b: Var<u32> }
+            pub transaction put() -> u32 { write(a, 1); write(b, 2); 0 }
+        }
+    })
+    .unwrap()
+    .to_string();
+    for marker in ["__VersionGroups", "spi :: VersionGroups", "const FAMILIES"] {
+        assert_eq!(shared.contains(marker), cfg!(feature = "version-groups"));
+        assert!(!explicit.contains(marker));
+    }
+}
+
+#[test]
+fn grouped_constructors_follow_the_fixed_facade_and_initialization_contract() {
+    fn output(fields: TokenStream, api: Api) -> String {
+        super::expand(
+            quote! {
+                pub mod m {
+                    pub shared { #fields }
+                    pub transaction put() -> u32 { write(a, 1); write(b, 2); 0 }
+                }
+            },
+            quote!(::renamed),
+            api,
+        )
+        .unwrap()
+        .to_string()
+        .replace(' ', "")
+    }
+
+    let fields = quote!(a: u32 = 0, b: u32 = 1);
+    for api in [Api::Core, Api::Worker] {
+        let s = output(fields.clone(), api);
+        assert!(!s.contains("new_grouped"));
+        assert!(!s.contains("with_initial_grouped"));
+    }
+
+    let visible = cfg!(feature = "version-groups");
+    let facade = Api::WorkerWithDefault(super::Facade::Fixed);
+    let s = output(fields, facade);
+    assert_eq!(s.contains("::renamed::__with_version_groups!"), visible);
+    assert_eq!(
+        s.contains("impl::renamed::__VersionGroupLayoutforInitial{typeStore=Stm<::renamed::__GroupedBackend<__VersionGroups>>;"),
+        visible
+    );
+    assert_eq!(s.contains("pubfnnew_grouped("), visible);
+    assert_eq!(s.contains("pubfnwith_initial_grouped("), visible);
+
+    let s = output(quote!(a: u32, b: u32), facade);
+    assert!(!s.contains("pubfnnew_grouped("));
+    assert_eq!(s.contains("pubfnwith_initial_grouped("), visible);
+
+    let s = output(quote!(a: u32, b: u32, #[growable] q: List<u32, 3>), facade);
+    assert!(!s.contains("__with_version_groups"));
+    assert!(!s.contains("with_initial_grouped"));
 }

@@ -13,6 +13,7 @@ pool-evaluation = ["explicit-layout", "dep:stm-host", "stm-workloads/free-list",
 diagnostic = ["stm-host?/pool-diagnostic"]
 version32 = ["stm-backends/version32"]
 version64 = ["stm-backends/version64"]
+version-groups = ["stm/macros", "stm/version-groups", "stm-backends/version-groups"]
 
 [dependencies]
 anyhow = "1"
@@ -34,6 +35,10 @@ workspace = true
 rustix = { version = "1", features = ["thread", "fs"] }
 stm-bench-clock = { path = "../stm-bench-clock", optional = true }
 nix = { version = "0.31", optional = true, default-features = false, features = ["mman", "resource"] }
+
+[[example]]
+name = "ss_version_groups"
+required-features = ["version-groups"]
 
 [build-dependencies]
 sha2 = "0.11"

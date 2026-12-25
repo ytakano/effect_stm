@@ -542,3 +542,45 @@ fn a_discarded_write_cannot_wake_a_waiter_and_resumption_always_starts_on_the_le
         );
     });
 }
+
+#[cfg(feature = "version-groups")]
+#[path = "support/version_groups.rs"]
+mod version_groups;
+
+#[cfg(feature = "version-groups")]
+#[test]
+fn grouped_waits_match_logical_slots_in_both_branches() {
+    use deps::*;
+    use version_groups::Grouped;
+    let port = HostWaitPort::<1>::new();
+    let db = Stm::<Grouped>::new().unwrap().with_waiters(&port);
+    assert_eq!(db.wait_buckets(), 4);
+    let mut cx = Context::<Grouped>::new();
+    let mut writer = Context::<Grouped>::new();
+    for slot in [1, 2] {
+        let call = block::bind(&db, false, true, true, false).unwrap();
+        let handle = pending!(call.poll(&mut cx, policy(), WAIT));
+        let touch = |i| touch::bind(&db, i).unwrap();
+        // Prefix and noise share versions with left and right, respectively.
+        assert_eq!(touch(0).run(&mut writer, policy()).result, Ok(0));
+        assert_eq!(
+            discard::bind(&db)
+                .unwrap()
+                .run(&mut writer, policy())
+                .result,
+            Ok(slot)
+        );
+        assert_eq!(handle.registration().is_armed(), Ok(true));
+        assert_eq!(touch(slot).run(&mut writer, policy()).result, Ok(slot));
+        assert_eq!(handle.registration().is_armed(), Ok(false));
+        let report = ready!(handle.resume());
+        assert_eq!(report.error, Some(WaitError::ResubmissionLimit));
+        assert_eq!(
+            report.last.unwrap().result,
+            Err(Failure::Stm(Fault::WouldBlock))
+        );
+        assert!(port.ticket(0).is_none());
+    }
+    let v = db.into_values();
+    assert_eq!((v.prefix, v.left, v.right, v.noise), (0, 0, 0, 2));
+}

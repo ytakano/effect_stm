@@ -438,6 +438,52 @@ fn replay_wide_ss_stm() {
     replay::<stm_backends::model::SsStmWide<Recorder>>();
 }
 
+#[cfg(feature = "version-groups")]
+#[test]
+fn exhaustive_grouped_ss_stm() {
+    exhaustive::<super::RecordedGroups>();
+}
+
+#[cfg(feature = "version-groups")]
+#[test]
+#[ignore = "manual replay of one line from target/stm-opacity/ss-stm-grouped-64.txt"]
+fn replay_grouped_ss_stm() {
+    replay::<super::RecordedGroups>();
+}
+
+#[cfg(feature = "version-groups")]
+#[test]
+fn grouped_ss_stm_replays_interrupted_reads_and_publication() {
+    let case = *CASES.iter().find(|c| c.name() == "c07-abort").unwrap();
+    let conflict = Error::RetryLimit {
+        last: ConflictReason::Read,
+    };
+    // Switch after one or both observations, or between the two stores.
+    // Derive cut points from the actual events, independent of step counts.
+    for (first, cut, expected) in [
+        (1, Event::ReadOut(Ok(60)), conflict),
+        (1, Event::ReadOut(Ok(40)), Error::Aborted(7)),
+        (0, Event::Atomic(Step::Store(30)), conflict),
+    ] {
+        let serial = run::<super::RecordedGroups, _>(case, &first.to_string(), None);
+        assert_eq!(serial.failure(case), None);
+        let at = serial
+            .trace
+            .iter()
+            .position(|&e| e == (first, cut))
+            .unwrap();
+        let prefix = format!("{}{}", &serial.choices[..=at], 1 - first);
+        let result = run::<super::RecordedGroups, _>(case, &prefix, Some(&mut Vec::new()));
+        assert_eq!(result.failure(case), None);
+        assert_eq!(result.values, [30, 70]);
+        assert_eq!(result.reports[1].result, Err(expected));
+        assert_eq!(
+            run::<super::RecordedGroups, _>(case, &result.choices, None),
+            result
+        );
+    }
+}
+
 #[test]
 fn exhaustive_wide_ss_stm_base() {
     exhaustive::<stm_backends::model::SsStmBaseWide<Recorder>>();

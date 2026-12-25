@@ -17,6 +17,7 @@ dcotl-bounded = []
 2plsf-bounded = []
 multiverse-bounded = []
 ss-stm = []
+version-groups = ["ss-stm", "version64"]
 all-backends = ["ss-stm", "global-try", "tl2-bounded", "norec-bounded", "dctl-bounded", "dcotl-bounded", "2plsf-bounded", "multiverse-bounded"]
 version64 = []
 

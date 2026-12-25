@@ -15,6 +15,27 @@ pub use log::{Entry, Log, Read, SharedRead};
 pub use segmented::{BeginError, SegmentGuard, SegmentedBackend, SegmentedRebase, SegmentedStore};
 pub use wait::*;
 
+/// In row `r`, each column `(base, stride)` names slot `base + r * stride`.
+#[doc(hidden)]
+pub struct VersionFamily {
+    pub rows: usize,
+    pub columns: &'static [(usize, usize)],
+}
+
+/// A sparse description of the immutable version mapping for one store.
+/// Apply fixed (slot, head) pairs first, including explicit self mappings.
+/// In each family row, assign the remaining slots to the first unassigned
+/// slot in column order. The first valid assignment wins. Ignore invalid
+/// entries and leave unassigned slots mapped to themselves. Heads name
+/// physical version slots directly and are never remapped recursively.
+/// For N store slots, visit at most the first N rows of each family.
+/// When N exceeds `u32::MAX`, use the identity mapping for the entire store.
+#[doc(hidden)]
+pub trait VersionGroups: Send + Sync + 'static {
+    const FIXED: &'static [(usize, usize)] = &[];
+    const FAMILIES: &'static [VersionFamily] = &[];
+}
+
 /// The stage at which an attempt encountered contention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConflictReason {

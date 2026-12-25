@@ -193,3 +193,17 @@ mod shared;
 
 #[path = "common/backoff.rs"]
 mod backoff;
+
+#[cfg(feature = "version-groups")]
+#[path = "support/version_groups.rs"]
+mod version_groups;
+
+#[cfg(feature = "version-groups")]
+#[test]
+fn c02_c03_c08_grouped_slots_keep_distinct_log_entries() -> Result<(), Error> {
+    use version_groups::Grouped;
+    aliases::<Grouped>()?;
+    zero_capacity::<Grouped>()?;
+    full_logs::<Grouped>()?;
+    nonconflicts::<Grouped>()
+}

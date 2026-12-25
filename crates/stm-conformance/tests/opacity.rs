@@ -1035,3 +1035,71 @@ mod containers;
 
 #[path = "opacity/typed_layout.rs"]
 mod typed_layout;
+
+#[cfg(feature = "version-groups")]
+#[path = "support/version_groups.rs"]
+mod version_groups;
+
+#[cfg(feature = "version-groups")]
+type RecordedGroups =
+    <version_groups::Grouped as stm_backends::model::FixedFixture>::Instrumented<Recorder>;
+
+#[cfg(feature = "version-groups")]
+#[test]
+fn c05_c06_c07_c10_grouped_slots() {
+    contention::<RecordedGroups>(false, ConflictReason::Read);
+    concurrent::<version_groups::Grouped>();
+}
+
+#[cfg(feature = "version-groups")]
+#[test]
+fn c04_grouped_retry_limit_counts_two_conflicts_on_a_locked_sibling() {
+    for limit in [2, 3] {
+        let db =
+            ops::Stm::<Observed<RecordedGroups>>::with_layout(ops::Layout::fixed([1, 1])).unwrap();
+        let mut cx = Cx::new();
+        let report = thread::scope(|s| {
+            let (hold, owner) = Gate::new();
+            let holder = s.spawn(|| owner.run(|| Skew(1).run(&db, &mut Cx::new(), 1)));
+            loop {
+                let e = hold.next();
+                if e.acquired() {
+                    break;
+                }
+                assert!(!e.terminal());
+            }
+            // The owner writes only slot 1. Inc needs slot 0 of the same group.
+            let (step, port) = Gate::new();
+            let contender = s.spawn(|| port.run(|| Inc.run(&db, &mut cx, limit)));
+            for attempt in 1..=2 {
+                loop {
+                    let e = step.next();
+                    if e.terminal() {
+                        assert_eq!(e, Event::Aborted);
+                        break;
+                    }
+                }
+                if attempt < limit {
+                    step.expect_retry();
+                }
+            }
+            drop(hold);
+            assert_eq!(holder.join().unwrap().result, Ok(1));
+            drop(step);
+            contender.join().unwrap()
+        });
+        assert_eq!((report.attempts, report.conflicts), (limit, 2));
+        if limit == 2 {
+            assert_eq!(
+                report.result,
+                Err(Error::RetryLimit {
+                    last: ConflictReason::Read
+                })
+            );
+            assert_eq!(Inc.run(&db, &mut cx, 1).result, Ok(2));
+        } else {
+            assert_eq!(report.result, Ok(2));
+        }
+        assert_eq!(db.into_values(), [2, 0]);
+    }
+}

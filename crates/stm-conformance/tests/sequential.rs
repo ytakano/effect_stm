@@ -264,3 +264,13 @@ pub mod catalog_oracle;
 
 #[path = "oracle/samples.rs"]
 mod sample_oracle;
+
+#[cfg(feature = "version-groups")]
+#[path = "support/version_groups.rs"]
+mod version_groups;
+
+#[cfg(feature = "version-groups")]
+#[test]
+fn c09_grouped_slots_match_the_array_model() -> Result<(), Error> {
+    sequential::<version_groups::Grouped>()
+}

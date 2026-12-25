@@ -207,6 +207,18 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 [ホストの委譲](../stm-delegation/README.md)は4型すべてと既存7方式で選択できる。
 [ストア、作業領域とスタックの実測](../../bench/ss-stm/README.md)も参照。
 
+### 固定長ストアでの版の共有
+
+`version-groups` を有効にすると、[共有状態 DSL の専用コンストラクター](../../docs/shared.md#一緒に書き込むセルで版を共有する)が
+コンパイラの解析結果に応じて `GroupedSsStm<M>` または `SsStm` を選ぶ。いずれも64ビット版。
+`GroupedSsStmWithCounters<M>` では CAS、検証回数、検証とログ探索で調べた項目数を別に取得できる。
+版の対応は生成するストア型と初期化で固定し、`rebase` でも変えない。
+
+1セルずつ読み書きし、既読の検証、ロック取得、解放は代表ごとに行う。
+既に観測した版を使う場合も、値を読んだ後で最初の版との一致を確認する。
+仮書込み、`or_else` の復元、選択通知、容量判定の単位は論理セルのままである。
+[推論条件、逐次化点と資源上限](../../plan/ss_version_groups.md)も参照。
+
 ## 区画版の SS-STM
 
 固定部と全区画で上記の読取・コミット手順を使う。区画版の生成コードは表の世代を含め、

@@ -283,3 +283,17 @@ fn c04_early_conflicts_report_the_last_reason_and_allow_reuse() -> Result<(), Er
 
 #[path = "transfer/shared.rs"]
 mod shared;
+
+#[cfg(feature = "version-groups")]
+#[path = "support/version_groups.rs"]
+mod version_groups;
+
+#[cfg(feature = "version-groups")]
+#[test]
+fn c01_c02_grouped_balances_keep_distinct_values_and_handles() -> Result<(), Error> {
+    use version_groups::Grouped;
+    example::<Grouped>()?;
+    transfer_budget::<Grouped>()?;
+    rollbacks::<Grouped>()?;
+    foreign_handles::<Grouped>()
+}

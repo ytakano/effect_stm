@@ -96,6 +96,10 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
 
 [SS-STM](crates/stm-backends/README.md#固定長の-ss-stm) はセルごとに版を持ちます。
 既定の `SsStm` では、各セルの版付きロックが64ビットです。
+固定長の `pub shared` では、[一緒に書き込むセルで版を共有](docs/shared.md#一緒に書き込むセルで版を共有する)できます。
+`version-groups` 機能を有効にし、`Stm::new_grouped()` で作成すると、
+コンパイラがモジュール内の全取引から共有範囲を決めます。
+
 [要求委譲](crates/stm-delegation/README.md)を有効にすると、
 競合した要求の残りの試行を同じストアの別ワーカーに委譲できます。
 [非同期の要求委譲](docs/async_delegation.md)では、Tokio のタスクから

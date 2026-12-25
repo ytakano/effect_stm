@@ -226,3 +226,9 @@ fn or_else_nested_rollback_keeps_left_observations() {
     });
     println!("or_else nested schedules={runs} prefixes={prefixes}");
 }
+
+#[cfg(feature = "version-groups")]
+#[test]
+fn grouped_record_and_queue_preserve_every_history_prefix() {
+    fixed::<super::version_groups::Grouped>();
+}

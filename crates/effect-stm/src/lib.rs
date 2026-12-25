@@ -39,6 +39,15 @@
 //! The module-level constructors use SS-STM when enabled. To choose a
 //! different [backend](backends), construct `counter::Stm::<B>::new()?`.
 //!
+//! Enable `version-groups` to opt into `counter::Stm::new_grouped()?` or
+//! `counter::Stm::with_initial_grouped(initial)?` on fixed shared stores.
+//! The compiler checks the module's transactions for words that are always
+//! written together. These words can share one versioned lock, even when
+//! read separately. If no group is found, these constructors use ordinary
+//! SS-STM. Both choices use 64-bit versions. The usual constructors keep
+//! their existing backend and version width. To name the inferred store
+//! in a type signature, use `effect_stm::GroupedStm<counter::Initial>`.
+//!
 //! With SS-STM and `alloc`, mark a container `#[growable]` and use the
 //! same `new()` constructor. With `std`, use `builder().waiters(n).build()`
 //! to enable `worker.wait().take()` and `worker.wait_async().take().await`.
@@ -80,6 +89,42 @@ pub use backends::SsStm as __DefaultBackend;
 #[cfg(all(feature = "ss-stm", feature = "version32", not(feature = "version64")))]
 #[doc(hidden)]
 pub use backends::SsStm32 as __DefaultBackend;
+
+// A workspace can enable grouping on the compiler without enabling it
+// on this facade. Resolve the constructor gate in this crate.
+#[cfg(feature = "version-groups")]
+#[doc(hidden)]
+pub use stm_backends::{GroupedSsStm as __GroupedBackend, SsStm as __UngroupedBackend};
+
+#[cfg(feature = "version-groups")]
+#[doc(hidden)]
+pub trait __VersionGroupLayout {
+    type Store;
+}
+
+/// The fixed store selected by a module's `new_grouped` and
+/// `with_initial_grouped` constructors.
+///
+/// Use the generated `Initial` type as the argument, for example
+/// `effect_stm::GroupedStm<bank::Initial>`. This name stays the same
+/// when changes to the transactions cause the compiler to select
+/// ordinary SS-STM because no words can share a version.
+#[cfg(feature = "version-groups")]
+pub type GroupedStm<I> = <I as __VersionGroupLayout>::Store;
+
+#[cfg(feature = "version-groups")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __with_version_groups {
+    ($($items:item)*) => { $($items)* };
+}
+
+#[cfg(not(feature = "version-groups"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __with_version_groups {
+    ($($tokens:tt)*) => {};
+}
 
 #[doc(hidden)]
 pub const __WORKER_ATTEMPTS: u32 = 3;

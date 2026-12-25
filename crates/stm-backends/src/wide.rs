@@ -15,6 +15,9 @@ mod multiverse;
 #[cfg(feature = "norec-bounded")]
 #[path = "norec.rs"]
 mod norec;
+#[cfg(feature = "version-groups")]
+#[path = "ss_grouped.rs"]
+mod ss_grouped;
 #[cfg(feature = "ss-stm")]
 #[path = "ss_stm.rs"]
 mod ss_stm;
@@ -42,6 +45,8 @@ pub mod aliases {
     };
     #[cfg(feature = "norec-bounded")]
     pub use super::norec::{Norec as NorecWide, NorecWithCounters as NorecWideWithCounters};
+    #[cfg(feature = "version-groups")]
+    pub use super::ss_grouped::{GroupedSsStm, GroupedSsStmWithCounters};
     #[cfg(feature = "ss-stm")]
     pub use super::ss_stm::{
         SsStm as SsStmWide, SsStmBase as SsStmBaseWide, SsStmWithCounters as SsStmWideWithCounters,

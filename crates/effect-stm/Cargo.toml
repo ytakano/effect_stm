@@ -13,6 +13,7 @@ std = ["dep:stm-host", "delegation", "stm-delegation/std"]
 delegation = ["alloc", "dep:stm-delegation"]
 
 ss-stm = ["stm-backends/ss-stm"]
+version-groups = ["ss-stm", "stm/version-groups", "stm-backends/version-groups"]
 global = ["stm-backends/global-try"]
 tl2 = ["stm-backends/tl2-bounded"]
 norec = ["stm-backends/norec-bounded"]
@@ -37,6 +38,10 @@ stm-backends.workspace = true
 stm-alloc = { workspace = true, optional = true }
 stm-host = { workspace = true, optional = true }
 stm-delegation = { workspace = true, optional = true }
+
+[[example]]
+name = "version_groups"
+required-features = ["version-groups"]
 
 [lints]
 workspace = true

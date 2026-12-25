@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+version-groups = ["stm-macros?/version-groups"]
 explicit-layout = ["stm-macros?/explicit-layout"]
 free-list = ["stm-macros?/free-list"]
 indexed = ["stm-macros?/indexed"]
