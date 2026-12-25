@@ -100,6 +100,9 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
 `version-groups` 機能を有効にし、`Stm::new_grouped()` で作成すると、
 コンパイラがモジュール内の全取引とノードの再利用方法から共有範囲を決めます。
 `builder().version_groups()` で自動拡張、条件待機、要求委譲と組み合わせられます。
+[拡張ストアの直接実行の評価](docs/growable_version_groups.html)では、16条件のうち通常版より
+処理率が高かったのは12条件、p99 が短かったのは13条件でした。
+[方式間の差と測定手順](plan/ss_version_groups.md#拡張ストアの評価と再現手順)も参照してください。
 
 [要求委譲](crates/stm-delegation/README.md)を有効にすると、
 競合した要求の残りの試行を同じストアの別ワーカーに委譲できます。
