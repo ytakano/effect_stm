@@ -129,10 +129,11 @@ Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7
 終了理由、最終状態を確認できます。[共有状態 DSL の検証記録](docs/shared_validation.md)には、新旧 API の
 資源差と短縮試験の結果を掲載しています。固定9負荷は回帰検査に使います。
 
-**次の作業は HX90 での [STAMP 4アプリの本実験](bench/stamp/README.md) です。**
-Vacation、Intruder、Labyrinth、K-means を各2入力、1・3・5・7ワーカーで実行します。
-[予定表](plan/experiment_schedule.md)は計4,648回、各2秒です。4時間を超える見込みを表示し、全条件を優先します。
-保存は5 GBまでで、要求別の生データは保存しません。
+**[HX90 での STAMP 4アプリの評価結果](docs/stamp_version_groups.html)** を掲載しています。
+[版の自動共有](plan/ss_version_groups.md)を使った K-means と Labyrinth は、各2入力、1・3・5・7ワーカーの
+全16条件で過去の SS-STM の処理率を上回りました。Intruder と Vacation はセル別の版を使います。
+[過去の4,648件](plan/experiment_schedule.md)と [今回の456件](bench/stamp/README.md)から
+[464組の比較](bench/ss-stm/version-groups/comparison.csv)を作成しました。
 [移植の差分と測定設計](plan/stamp_evaluation.md)と[時計の検査](plan/benchmark_clock.md)を参照してください。
 
 RQ4 の提案方式は、[Issue #36](https://github.com/ytakano/effect_stm/issues/36) で導入した
