@@ -100,9 +100,9 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
 版の共有範囲を決めます。共有できる組がなければセル別の `SsStm` を使います。
 自動拡張、条件待機、要求委譲と組み合わせられます。
 セル別の版を指定する場合は `new_ungrouped()` または `builder().without_version_groups()` を使います。
-[拡張ストアの直接実行の評価](docs/growable_version_groups.html)では、16条件のうち通常版より
-処理率が高かったのは12条件、p99 が短かったのは13条件でした。
-[方式間の差と測定手順](plan/ss_version_groups.md#拡張ストアの評価と再現手順)も参照してください。
+[既定化と書戻し最適化の実測](docs/default_version_groups.html)では、拡張ストアの直接実行16条件中13条件で
+通常版の処理率を上回りました。7ワーカーの定常 Deque や、2ワーカーで非同期待機と委譲を併用した List では
+p99 が延びました。[無効化を検討する条件と再現手順](bench/ss-stm/defaults.md)も参照してください。
 
 [要求委譲](crates/stm-delegation/README.md)を有効にすると、
 競合した要求の残りの試行を同じストアの別ワーカーに委譲できます。

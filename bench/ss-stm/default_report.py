@@ -176,6 +176,7 @@ def report(data, grow, folder, revision):
 <h1>版共有を既定にしたときの性能と費用</h1>
 <p>1ワーカーの拡張時に、処理率が通常版の0.95倍以上という目標を満たしたのは <strong>{hits} / 4 負荷</strong>。
 別途測ったセル操作とサービスでは全{len(data)//3}条件中{wins}条件で処理率が通常版を上回った。統計的有意性は判定していない。</p>
+<p><a href="../bench/ss-stm/defaults.md">無効化を検討する条件と測定の詳細</a></p>
 </header><nav><a href="#growth">拡張</a><a href="#cells">読取と更新</a><a href="#services">待機と委譲</a>
 <a href="#resources">資源</a><a href="#method">測定条件</a></nav>
 <h2 id="growth">区画追加を含む実アプリケーション操作</h2>
@@ -205,7 +206,7 @@ def report(data, grow, folder, revision):
 通常版はセル別の SS-STM、恒等表は同じ改良版で各語の版を独立させた対照。倍率は同一 seed の比を6組作ってから中央値を求めた。
 CAS・検証・走査は別の診断実行で測定した完了1件当たりの回数。上限は試行枠を使い切った回数を完了件数で割った値。
 Jain 指数は各人の稼働時間当たり完了件数に基づく。</p>
-<p>{links}</p><p><a href="../plan/ss_version_groups.md">実装・解釈・再現手順</a>　<a href="shared.md">既定と無効化の使い方</a></p>
+<p>{links}</p><p><a href="../bench/ss-stm/defaults.md">結果の解釈・再現手順</a>　<a href="../plan/ss_version_groups.md">実装・計算量</a>　<a href="shared.md">既定と無効化の使い方</a></p>
 <small>実装 {escape(revision)}</small></main></body></html>"""
 
 

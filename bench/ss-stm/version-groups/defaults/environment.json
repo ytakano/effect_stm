@@ -1,0 +1,21 @@
+{
+  "revision": "0e617e920bc37c6c859328b828bf9b9dbaf9784f",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 23.1.1",
+  "cpus": [
+    0,
+    2,
+    4,
+    6,
+    8,
+    10,
+    12,
+    14
+  ],
+  "smoke": false,
+  "off_fixed": "ed2bb891cea8be7c8009bf285e7b2d70278186dd66d0231fe792a69ff470d28a",
+  "off_growable": "2d5658a056f432de74cef94db95c80bb2550095669cdec58af2accaf10db7ef4",
+  "opt-out_fixed": "e0aca713b04a7abe0d9d4c44195ce77b4f888eb91254aae928b27adc4f0a2f2a",
+  "opt-out_growable": "b99c3cb5f2894a9f2f20df2735d1c8ab0b2aa70d9ace89a7a49806cef3a05435",
+  "default_fixed": "4ffba54fa991d67c0734c834aa4a1c2b03a8b55547bf6a2ea0a168c6a3a20dd9",
+  "default_growable": "149b7604a4e891d415e0991b2096cce90e84079d7f56aea63bc7fc8cfbb1c5d4"
+}
