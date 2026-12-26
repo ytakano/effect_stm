@@ -1,0 +1,49 @@
+:root{color-scheme:light;--ink:#152f3e;--muted:#455f6b;--paper:#faf9f5;--white:#fff;--teal:#00695d;--red:#a43c28;--line:#d7dfdc;--tint:#e7f2ef}
+*{box-sizing:border-box}html{scroll-padding-top:5em}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.85 system-ui,"Noto Sans CJK JP","Yu Gothic",sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+main,header>div,nav>div,footer{width:min(1160px,92%);margin:auto}
+header{background:#102f3d;color:white;border-top:6px solid #62dbc0}
+header>div{display:grid;grid-template-columns:1fr minmax(220px,32%);gap:4%;padding:48px 0;align-items:center}
+header p{max-width:42em;margin:0;color:#d8e7ea}
+header svg{width:100%;height:auto}
+.kicker,.tag{letter-spacing:.12em;line-height:1.6;font-weight:750;font-size:.8rem;color:var(--teal)}
+header .kicker{color:#84e4ca}
+h1,h2,h3,h4{line-height:1.45;letter-spacing:.015em;text-wrap:pretty}
+h1{font-size:clamp(1.8rem,4vw,3rem);margin:.32em 0}
+h2{font-size:clamp(1.4rem,3vw,1.95rem);margin:0 0 .6em}
+h3{margin:1.5em 0 .5em;font-size:1.25rem}
+a{color:var(--teal);text-underline-offset:.22em}
+a:focus-visible,summary:focus-visible,select:focus-visible{outline:3px solid #d0793e}
+nav{position:sticky;top:0;z-index:2;background:white;box-shadow:0 2px 10px #1637440d;border-bottom:1px solid var(--line)}
+nav>div{display:flex;gap:1.6rem;overflow:auto;white-space:nowrap}
+nav a{display:block;padding:.8em 0;text-decoration:none;color:var(--ink);font-size:.9rem;font-weight:650}
+nav a:hover{color:var(--teal);text-decoration:underline}
+section{margin:2.6em 0}p{margin:.65em 0}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:1em}
+article,details,.panel{padding:1.45em 1.55em;border:1px solid var(--line);border-radius:10px;background:white;min-width:0}
+article h3{margin:.35em 0;font-size:1.32em}
+.note{padding:1em 1.3em;background:var(--tint);border-inline-start:4px solid var(--teal);margin:1em 0}
+.warn{background:#fff1e8;border-color:var(--red)}
+.muted,small,footer{color:var(--muted);font-size:.9em}
+.stat{font-size:2em;letter-spacing:-.04em;line-height:1.4;font-weight:770}
+.stat span{font-size:.45em;margin-left:.6em;font-weight:500;letter-spacing:0}
+table{width:100%;border-collapse:separate;border-spacing:0;font-size:.91em;line-height:1.6;text-align:left}
+.scroll{overflow:auto;margin:1em 0;border:1px solid var(--line);border-radius:8px;max-height:70vh}
+th,td{border-bottom:1px solid var(--line);padding:.7em .9em;vertical-align:top;text-wrap:pretty}
+th{background:#e5eceb;position:sticky;top:0;z-index:1;white-space:nowrap}
+td{background:white}tr:nth-child(even) td{background:#f6f9f8}tr:last-child td{border:0}
+td:first-child{font-weight:620;min-width:7.2em}
+.numeric{white-space:nowrap;text-align:right}
+code,pre{font-family:ui-monospace,"DejaVu Sans Mono",monospace;font-size:.91em}
+code{color:#254d64;background:#edf2f2;border-radius:4px;padding:.1em .26em}
+pre{overflow:auto;padding:1.1em;border-radius:8px;background:var(--ink);color:white}
+pre code{font-size:1em;color:inherit;background:transparent}
+details{padding:0 1.35em;margin:.7em 0}
+summary{cursor:pointer;color:var(--teal);font-weight:730;font-size:1.08em;padding:1em 0}
+details[open] summary{border-bottom:1px solid var(--line);margin-bottom:1em}
+details h2{margin-top:1.6em;font-size:1.34em}
+details h3{font-size:1.16em}li{margin:.4em 0}ol,ul{padding-left:1.55em}
+select{font:inherit;color:inherit;background:white;border:1px solid #95adae;padding:.32em;border-radius:5px;min-width:0;max-width:100%}
+label{display:inline-flex;align-items:center;gap:.5em;margin:0 1em .5em 0;max-width:100%;white-space:nowrap}
+footer{margin-top:3em;padding:1em 0 3em;border-top:1px solid var(--line)}
+@media(max-width:720px){body{font-size:15px}header>div{display:block;padding:30px 0}header svg{display:none}nav>div{gap:1em}section{margin:1.8em 0}article,.panel,details{padding-inline:1em}th,td{padding:.6em}td:not(:first-child){min-width:9em}.scroll{max-height:60vh}}
+@media print{body,td,th,header,header .kicker,header p{background:white;color:#111;font-size:10pt}header>div{display:block;padding:12pt 0}header svg,nav,select,label{display:none}main{width:100%}.scroll,pre{overflow:visible;max-height:none}th{position:static}tr,article,svg{break-inside:avoid}a{color:inherit}.cards{display:block}details{border:0;padding:0}pre{white-space:pre-wrap}summary{break-after:avoid}}

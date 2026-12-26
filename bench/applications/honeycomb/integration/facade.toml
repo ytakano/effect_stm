@@ -1,0 +1,12 @@
+[package]
+name = "honeycomb"
+version = "0.12.0"
+edition = "2024"
+
+[features]
+default = ["kernels"]
+kernels = []
+
+[dependencies]
+honeycomb-core = { version = "=0.12.0", features = ["par-internals"] }
+honeycomb-kernels = "=0.12.0"

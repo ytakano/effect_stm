@@ -1,0 +1,29 @@
+--- a/applications/remesh/main.rs
++++ b/applications/remesh/main.rs
+@@ -1 +1,8 @@
++mod adapter;
++#[allow(dead_code)]
++mod effect;
++#[allow(dead_code)]
++mod mesh;
++#[allow(dead_code)]
++mod store;
+ mod cli;
+@@ -70,2 +77,5 @@
+
++    if let Some(path) = std::env::var_os("HONEYCOMB_ANCHORS") {
++        adapter::dump_anchors(&map, std::path::Path::new(&path));
++    }
+     finalize_2d(map, save);
+--- a/applications/remesh/internals.rs
++++ b/applications/remesh/internals.rs
+@@ -400,2 +400,5 @@
+         instant = Instant::now();
++        if let Ok(mode) = std::env::var("HONEYCOMB_SWAP") {
++            crate::adapter::swap_pass(map, target_length, target_tolerance, &mode);
++        } else {
+         map.par_iter_edges()
+@@ -448,2 +451,3 @@
+             });
++        }
+         prof_stop!("HCBENCH_REMESH_SWAP");

@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "app-instruments"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+stm-bench-clock = { path = "../../../crates/stm-bench-clock" }
+nix = { version = "0.31", features = ["sched", "resource", "time"], optional = true }
+
+[[bin]]
+name = "app-measure"
+required-features = ["nix"]
+path = "src/main.rs"

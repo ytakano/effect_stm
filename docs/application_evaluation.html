@@ -1,0 +1,880 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>実験計画 ｜ Honeycomb と確率的グラフ書き換え · EffectSTM</title>
+<style>:root{color-scheme:light;--ink:#152f3e;--muted:#455f6b;--paper:#faf9f5;--white:#fff;--teal:#00695d;--red:#a43c28;--line:#d7dfdc;--tint:#e7f2ef}
+*{box-sizing:border-box}html{scroll-padding-top:5em}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.85 system-ui,"Noto Sans CJK JP","Yu Gothic",sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+main,header>div,nav>div,footer{width:min(1160px,92%);margin:auto}
+header{background:#102f3d;color:white;border-top:6px solid #62dbc0}
+header>div{display:grid;grid-template-columns:1fr minmax(220px,32%);gap:4%;padding:48px 0;align-items:center}
+header p{max-width:42em;margin:0;color:#d8e7ea}
+header svg{width:100%;height:auto}
+.kicker,.tag{letter-spacing:.12em;line-height:1.6;font-weight:750;font-size:.8rem;color:var(--teal)}
+header .kicker{color:#84e4ca}
+h1,h2,h3,h4{line-height:1.45;letter-spacing:.015em;text-wrap:pretty}
+h1{font-size:clamp(1.8rem,4vw,3rem);margin:.32em 0}
+h2{font-size:clamp(1.4rem,3vw,1.95rem);margin:0 0 .6em}
+h3{margin:1.5em 0 .5em;font-size:1.25rem}
+a{color:var(--teal);text-underline-offset:.22em}
+a:focus-visible,summary:focus-visible,select:focus-visible{outline:3px solid #d0793e}
+nav{position:sticky;top:0;z-index:2;background:white;box-shadow:0 2px 10px #1637440d;border-bottom:1px solid var(--line)}
+nav>div{display:flex;gap:1.6rem;overflow:auto;white-space:nowrap}
+nav a{display:block;padding:.8em 0;text-decoration:none;color:var(--ink);font-size:.9rem;font-weight:650}
+nav a:hover{color:var(--teal);text-decoration:underline}
+section{margin:2.6em 0}p{margin:.65em 0}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:1em}
+article,details,.panel{padding:1.45em 1.55em;border:1px solid var(--line);border-radius:10px;background:white;min-width:0}
+article h3{margin:.35em 0;font-size:1.32em}
+.note{padding:1em 1.3em;background:var(--tint);border-inline-start:4px solid var(--teal);margin:1em 0}
+.warn{background:#fff1e8;border-color:var(--red)}
+.muted,small,footer{color:var(--muted);font-size:.9em}
+.stat{font-size:2em;letter-spacing:-.04em;line-height:1.4;font-weight:770}
+.stat span{font-size:.45em;margin-left:.6em;font-weight:500;letter-spacing:0}
+table{width:100%;border-collapse:separate;border-spacing:0;font-size:.91em;line-height:1.6;text-align:left}
+.scroll{overflow:auto;margin:1em 0;border:1px solid var(--line);border-radius:8px;max-height:70vh}
+th,td{border-bottom:1px solid var(--line);padding:.7em .9em;vertical-align:top;text-wrap:pretty}
+th{background:#e5eceb;position:sticky;top:0;z-index:1;white-space:nowrap}
+td{background:white}tr:nth-child(even) td{background:#f6f9f8}tr:last-child td{border:0}
+td:first-child{font-weight:620;min-width:7.2em}
+.numeric{white-space:nowrap;text-align:right}
+code,pre{font-family:ui-monospace,"DejaVu Sans Mono",monospace;font-size:.91em}
+code{color:#254d64;background:#edf2f2;border-radius:4px;padding:.1em .26em}
+pre{overflow:auto;padding:1.1em;border-radius:8px;background:var(--ink);color:white}
+pre code{font-size:1em;color:inherit;background:transparent}
+details{padding:0 1.35em;margin:.7em 0}
+summary{cursor:pointer;color:var(--teal);font-weight:730;font-size:1.08em;padding:1em 0}
+details[open] summary{border-bottom:1px solid var(--line);margin-bottom:1em}
+details h2{margin-top:1.6em;font-size:1.34em}
+details h3{font-size:1.16em}li{margin:.4em 0}ol,ul{padding-left:1.55em}
+select{font:inherit;color:inherit;background:white;border:1px solid #95adae;padding:.32em;border-radius:5px;min-width:0;max-width:100%}
+label{display:inline-flex;align-items:center;gap:.5em;margin:0 1em .5em 0;max-width:100%;white-space:nowrap}
+footer{margin-top:3em;padding:1em 0 3em;border-top:1px solid var(--line)}
+@media(max-width:720px){body{font-size:15px}header>div{display:block;padding:30px 0}header svg{display:none}nav>div{gap:1em}section{margin:1.8em 0}article,.panel,details{padding-inline:1em}th,td{padding:.6em}td:not(:first-child){min-width:9em}.scroll{max-height:60vh}}
+@media print{body,td,th,header,header .kicker,header p{background:white;color:#111;font-size:10pt}header>div{display:block;padding:12pt 0}header svg,nav,select,label{display:none}main{width:100%}.scroll,pre{overflow:visible;max-height:none}th{position:static}tr,article,svg{break-inside:avoid}a{color:inherit}.cards{display:block}details{border:0;padding:0}pre{white-space:pre-wrap}summary{break-after:avoid}}
+</style></head>
+<body id="top"><header><div><div>
+<span class="kicker">EFFECTSTM　/　RQ2　/　実験計画</span>
+<h1>メッシュの品質と<br>抽選の順序を保って測る</h1>
+<p>Honeycomb の辺反転と確率的グラフ書き換えを、同じホストで評価する。品質や確率過程を照合した上で、処理の速さ、メモリ、実装の負担を比較する。</p>
+</div>
+<svg viewBox="0 0 340 210" role="img" aria-label="四角形の対角線を入れ替える操作と、同じ意見の頂点への辺の張り替え">
+<g fill="none" stroke="#7297a0" stroke-width="2"><path d="M18 22L117 10L146 85L45 96ZM202 22L301 10L330 85L229 96Z"/>
+<path stroke="#ffa987" stroke-width="4" d="M18 22L146 85"/><path stroke="#71e4c5" stroke-width="4" d="M229 96L301 10"/>
+<path stroke="#ffa987" stroke-width="4" d="M18 195L81 136"/><path stroke="#71e4c5" stroke-width="4" d="M202 195H326"/>
+<path stroke="#ecf5f5" d="M150 52H188L180 45M150 52H188L180 59M150 164H188L180 157M150 164H188L180 171"/>
+</g><g fill="#f4f7ed">
+<circle cx="18" cy="22" r="5"/><circle cx="117" cy="10" r="5"/><circle cx="146" cy="85" r="5"/><circle cx="45" cy="96" r="5"/>
+<circle cx="202" cy="22" r="5"/><circle cx="301" cy="10" r="5"/><circle cx="330" cy="85" r="5"/><circle cx="229" cy="96" r="5"/>
+</g><g fill="#71e4c5">
+<circle cx="18" cy="195" r="10"/><circle cx="142" cy="195" r="10"/><circle cx="202" cy="195" r="10"/><circle cx="326" cy="195" r="10"/>
+</g><g fill="#ffa987"><circle cx="81" cy="136" r="10"/><circle cx="265" cy="136" r="10"/></g></svg></div></header>
+<nav aria-label="目次"><div><a href="#questions">問い</a><a href="#design">入力と配置</a><a href="#criteria">参加条件</a><a href="#protocol">計時と保存</a><a href="#specs">詳細仕様</a></div></nav>
+<main><section id="questions"><h2>何をもって比較できるとするか</h2>
+<div class="cards"><article><span class="tag">H1 → H2　/　HONEYCOMB</span><h3>同じ品質までの時間</h3>
+<p>三角形 2 枚の接続を一度に更新する。失敗時に面属性が残ることを確認し、上流のメッシュ改善工程に組み込む。</p>
+<p>候補探索、変換、再走査を含める。初めから目標を満たす入力と、走査上限で未達の入力を別に数える。</p></article>
+<article><span class="tag">G1 → G2 → G3　/　GRAPH</span><h3>同じ抽選での並列化</h3>
+<p>同じ頂点を使う候補の順序を保ち、各候補の応答と最終状態を逐次版と照合する。段階分けや同期にかかった時間も測る。</p>
+<p>外部ツールでは独立乱数を使う。単一軌道の所要時間と独立した複数軌道の処理率を別々に見る。</p></article>
+<article><span class="tag">共通　/　SS-STM</span><h3>版を共有する効果</h3>
+<p>同一バイナリで自動推論、セル別管理、恒等表を比較する。実効方式と共有群数、対象語数を残す。</p>
+<p>共有できる群がない場合は適用外。取引外で候補を固定し、競合時だけ初回を含め最大 8 試行まで同じ入力で再試行する。</p></article></div></section>
+<section id="design"><h2>入力と測定規模</h2>
+<div class="scroll"><table><thead><tr><th>対象</th><th>規模と形状</th><th>変える条件</th><th>終了条件</th></tr></thead>
+<tbody><tr><td>H1　操作</td><td>32²・128²・512² 区画<br>規則格子と内点をずらした格子</td><td>一様、中央に 80% 集中、近傍非重複</td><td>固定候補列を処理</td></tr>
+<tr><td>H2　改善</td><td>格子と留保した不規則な三角形分割 128²</td><td>上流の辺反転と SS-STM。走査ごとに候補を再生成</td><td>辺長の許容差超過量が初期の 70% 以下、または 5 走査。規則格子は初期達成</td></tr>
+<tr><td>実アプリ</td><td>上流 remesh の shape.vtk · 境界 88 点</td><td>1 コアで元の処理と SS 自動・セル別。出力地図と属性を照合</td><td>緩和・分割・縮約を含め 2 周、CMAP 出力</td></tr>
+<tr><td>G　意見</td><td>64・1,024・16,384 頂点<br>環、星に 1 辺を追加</td><td>張り替え確率 0・½・1</td><td>離散 100N 回、連続 λ = N・T = 100</td></tr>
+<tr><td>G　ポリマー</td><td>同じ 3 規模、初期は半数遊離</td><td>直鎖、左右分岐。根 1 個または N/16 個</td><td>結合・解離定数各 1、T = 100</td></tr>
+</tbody></table></div>
+<div class="cards"><article><span class="tag">予定行数　/　内部比較</span>
+<div class="scroll"><table><thead><tr><th>段階</th><th>Honeycomb</th><th>グラフ</th></tr></thead><tbody><tr><td>短縮試験</td><td>106</td><td>128</td></tr><tr><td>予備 2 回</td><td>1,236</td><td>2,880</td></tr><tr><td>本番 6 回の候補</td><td>3,804</td><td>8,640</td></tr><tr><td>遅延診断</td><td>60</td><td>192</td></tr></tbody></table></div>
+<p class="muted">予備の結果で本番への参加を決める。B の選定、逐次照合と外部比較は別に記録する。この表は予定件数を示す。</p></article>
+<article><span class="tag">CPU　/　HX90</span><h3>制御に 1 コア、測定に最大 7 コア</h3>
+<p>Ryzen 9 5900HX の SMT を無効にし、制御を CPU 0 に置く。測定用の 2、4、6、8、10、12、14 を先頭から 1・3・5・7 個使う。</p>
+<p>入力ごとに順序を巡回し、次の反復は逆順にする。1 ワーカーの逐次版を同じ入力の対照にする。</p></article></div>
+</section><section id="criteria"><h2>性能比較への参加条件</h2>
+<ol><li><b>操作の照合</b>　面属性を外した直後や再接続中に中止させる。部分更新が残らず、同じ作業領域で次の操作が成功することを調べる。</li>
+<li><b>確率の検算</b>　3 頂点の意見モデルで張り替え 1/12、模倣 1/2、無変更 5/12。最初の変化が張り替えとなる確率は 1/7、平均待ち時間は 12/7。ポリマーの例では結合が先の確率は直鎖 1/3、分岐 3/5。</li>
+<li><b>軌道の再生</b>　組の上限 B を 1・64・1,024 で試す。G2 は SS 自動の 24 組で 64 件と 1,024 件の全体時間の比を求め、中央値が 1 以上なら 1,024 件を使う。無変更も数え、適用結果、候補番号、最終状態を照合する。</li>
+<li><b>外部比較</b>　MØD・KaSim・EffectSTM の 3 モデル各 4,096 軌道で最初の変化と時刻 1 の無変化確率を検査する。18 比率の多重性を調整し、二項正確区間全体が理論値 ±0.05 に入ることを求める。</li>
+<li><b>分布の照合</b>　標本取得の予算内で各方式・入力につき 1,024 軌道を集める。時刻 1・10・100 で意見 1 の人数または遊離数の累積分布の最大差を求め、DKW 不等式と多重比較の補正による同時信頼上限を 0.22 以下とする。G3 の内部版は B = 1,024。</li></ol>
+<p class="note">不変条件違反はその比較を停止して反例を保存する。打切り、未達、適用外、精度不足を区別し、未完了の軌道を成功に数えない。</p></section>
+<section id="protocol"><h2>時間とメモリの読み方</h2>
+<div class="cards"><article><span class="tag">主指標</span><h3>全工程の経過時間</h3>
+監督側の CLOCK_MONOTONIC_RAW を使い、HPET で起動直前から終了まで測る。処理時間と初期化を分け、復元を反復間に持ち込まない。時間比は対照 ÷ 対象。入力を対応させ、中央値、四分位範囲、全測定点を保存する。</article>
+<article><span class="tag">診断</span><h3>要求の遅延とメモリ</h3>
+短い区間は別実行で TSC を使い、HPET を基準に校正する。最大常駐量と、共有ストア・候補・各ワーカーのログやスタックの上限を区別する。</article></div>
+<p>各起動は 120 秒、仮想アドレス空間は各プロセス 12 GiB を上限とする。予備は 211・223、本測定は 1009・1013・1019・1021・1031・1033 を基本 seed にする。外部方式と同時実行する軌道の seed は方式・軌道ごとにずらす。</p>
+<p>保存先は <code>results/applications/&lt;run-id&gt;/&lt;対象&gt;/</code>。予定、実績、検査記録を照合し、保存済みのデータから CSV と HTML を再生成する。<a href="../bench/applications/README.md">実行コマンドと再開方法</a></p>
+</section><section id="specs"><h2>詳細仕様と完了記録</h2>
+<p class="muted">各項目を開くと計画書の本文を読めます。リポジトリ内の関連文書へのリンクは元の配置を前提とします。</p><details id="common"><summary>共通の手順と完了条件</summary><p><strong>状態　比較用プログラムを実装し、操作と分布を照合済み。</strong>
+<a href="../docs/application_evaluation.html">実験計画 HTML</a> ｜ <a href="../bench/applications/README.md">再現手順</a> ｜ <a href="../bench/applications/verification.md">検査の記録</a></p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>対象と詳細計画</th>
+<th>研究上の問い</th>
+<th>主な比較と判定</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="#mesh">Honeycomb</a></td>
+<td>既存の Rust 製 STM を使う処理を、どこまで DSL に移せるか</td>
+<td>元の fast-stm 版と同じ品質条件を満たすまでの実時間、移植範囲、失敗時の原子性</td>
+</tr>
+<tr>
+<td><a href="#graph">確率的グラフ書き換え</a></td>
+<td>抽選の意味を保って 1 本の軌道を並列化できるか</td>
+<td>内部逐次版との軌道一致、MØD・KaSim との分布照合、同じモデル時刻までの実時間</td>
+</tr>
+<tr>
+<td>両対象の SS-STM</td>
+<td>版共有の自動推論がどの更新に効くか</td>
+<td>同じコードで自動推論とセル別の版を比較し、処理時間、競合、メモリの差を調べる</td>
+</tr>
+</tbody>
+</table></div>
+<p><a href="../plan/rust_stm_implementation_plan.md#%E7%A0%94%E7%A9%B6%E8%AA%B2%E9%A1%8C%E3%81%A8%E8%A9%95%E4%BE%A1%E6%96%B9%E6%B3%95">実装計画の研究課題</a>の RQ2 を実アプリケーションに広げる。
+<a href="../docs/stamp_version_groups.html">STAMP の既存結果</a>は別に残す。今回の測定は直接実行を対象とし、
+要求委譲の効果、リアルタイム性、Awkernel への適用はこの結果から推定しない。</p>
+<h2>実施順と完了条件</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>完了</th>
+<th>段階</th>
+<th>次に進む条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>[x]</td>
+<td><a href="../bench/applications/verification.md#%E6%BA%96%E5%82%99">準備</a></td>
+<td>上流の版、入力の利用条件、ビルド・起動方法を保存。元の実装を小入力で再実行できる</td>
+</tr>
+<tr>
+<td>[x]</td>
+<td><a href="../bench/applications/verification.md">H1・G1</a></td>
+<td>辺反転の成功・中止と、意見モデル・ポリマーの遷移を独立した期待値と照合できる</td>
+</tr>
+<tr>
+<td>[x]</td>
+<td><a href="../bench/applications/verification.md#h1-%E3%81%A8-h2">H2・G2</a></td>
+<td>Honeycomb の実処理経路と、抽選順を保つ並列実行で小規模な競合・失敗試験を通す</td>
+</tr>
+<tr>
+<td>[x]</td>
+<td><a href="../bench/applications/verification.md#g3">G3</a></td>
+<td>MØD と KaSim ごとに共通モデル、率、観測時刻、比較可能な範囲を判定する</td>
+</tr>
+<tr>
+<td>[ ]</td>
+<td>予備測定</td>
+<td>各対象で下記の計時、結果検査、打切り、再集計を短縮入力で試し、費用と本番条件を確定する</td>
+</tr>
+<tr>
+<td>[ ]</td>
+<td>本測定と報告</td>
+<td>対象ごとに予定と実績を照合し、欠測・未完了を含む比較表、図、再現手順を保存する</td>
+</tr>
+</tbody>
+</table></div>
+<p>H と G は独立に進める。縮約版のみ、外部ツールの一方のみ、共通モデルの一部のみで終わった場合は、
+達成した段階と未評価の組を明記する。性能の改善は実験完了の条件にしない。</p>
+<h2>比較時に固定する条件</h2>
+<ul>
+<li><strong>実行環境</strong>　<a href="../bench/hx90.md">HX90 の専用起動</a>を第一候補とする。制御用の物理コアを 1 個分け、
+測定側は同じ物理コア列の先頭から 1・3・5・7 コアを使う。外部ツールは子プロセスと補助スレッドを含めて配置し、実使用数を残す。
+OS、CPU、周波数、SMT、メモリ、コンパイラ、依存版、最適化、機能フラグを記録する。別マシンの結果は別表にする。</li>
+<li><strong>実装境界</strong>　外部依存はホストの比較用プログラムに閉じる。共通の論理入力と正解の定義を用意し、各ツールへの変換前後を検査する。
+DSL 本体には検証済みの操作だけを置く。候補生成、乱数、ファイル操作、外部への通知は再試行の外で行う。
+<a href="../plan/rust_stm_implementation_plan.md#6-%E6%AD%A3%E3%81%97%E3%81%95%E3%81%AE%E6%A4%9C%E6%9F%BB%E3%81%A8%E6%AF%94%E8%BC%83%E3%81%B8%E3%81%AE%E5%8F%82%E5%8A%A0%E6%9D%A1%E4%BB%B6">実装計画の第 6 節</a>の該当試験と生成物の検査を通す。</li>
+<li><strong>試行</strong>　EffectSTM は 64 ビット版、初回を含め最大 8 試行とし、競合時だけ同じ入力で再試行する。
+外部方式については<a href="../plan/rust_stm_implementation_plan.md#79-%E6%97%A2%E5%AD%98%E3%81%AErust%E8%A3%BDstm%E3%83%A9%E3%82%A4%E3%83%96%E3%83%A9%E3%83%AA%E3%81%A8%E3%81%AE%E6%80%A7%E8%83%BD%E6%AF%94%E8%BC%83">外部 STM との比較条件</a>に従い、
+試行上限、待機、失敗の意味を記録する。上限を統一できない組はアプリ全体の比較に限定し、同一試行条件の表から分ける。</li>
+<li><strong>版共有</strong>　<a href="../crates/effect-stm/README.md#%E7%89%88%E5%85%B1%E6%9C%89%E3%81%AE%E6%97%A2%E5%AE%9A%E5%80%A4%E3%81%A8%E7%84%A1%E5%8A%B9%E5%8C%96">既定と無効化</a>を同一リビジョン・同じ DSL・データ配置・初期化・候補列で測る。
+H2 で直前の更新結果から次の候補が変わる場合は同じ初期状態と生成規則で比較し、固定列の H1 と区別する。
+要求した方式、実効方式、共有群数、対象語数、セル別に戻った理由を記録する。共有群ゼロは適用外として示す。
+<a href="../plan/ss_version_groups_followup.md#%E6%AF%94%E8%BC%83%E3%81%AE%E6%BA%96%E5%82%99">恒等表を使う対照</a>を実行できる場合は追加し、版の割当とバックエンド実装の差を切り分ける。</li>
+<li><strong>順序</strong>　各性能条件で予備 2 回と本番 6 回を分ける。比較する全方式を同じ入力で 1 組とし、順序は事前に決めた巡回順とその逆順を使う。
+予備で調整した入力とは別に、未使用のメッシュとグラフ構造を本番用に確保する。性能測定の 6 回を分布照合の標本数に流用しない。</li>
+</ul>
+<h3>予備測定の規模と見積もり</h3>
+<p>下表は入力 1 種につき各反復で 1 件ずつ測る場合の規模である。方式数を掛ける前の入力条件を数えた。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>対象</th>
+<th>入力条件</th>
+<th style="text-align:right">逐次・1 コア専用の 1 方式</th>
+<th style="text-align:right">4 配置で測る 1 方式</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>H1 の競合負荷</td>
+<td>3 規模 × 2 格子 × 2 候補分布</td>
+<td style="text-align:right">96 件</td>
+<td style="text-align:right">384 件</td>
+</tr>
+<tr>
+<td>G2・G3 の社会ネットワーク（時間モデルごと）</td>
+<td>3 規模 × 2 初期構造 × 3 確率</td>
+<td style="text-align:right">144 件</td>
+<td style="text-align:right">576 件</td>
+</tr>
+<tr>
+<td>G2・G3 のポリマー</td>
+<td>3 規模 × 2 構造 × 2 根数</td>
+<td style="text-align:right">96 件</td>
+<td style="text-align:right">384 件</td>
+</tr>
+</tbody>
+</table></div>
+<p>各欄は予備 2 回と本番 6 回の合計。まず最小規模で 1 配置ずつ試し、予備で成立した条件だけを本番予定表に登録する。
+H1 の非重複列、H2 の上流入力、G2 の B の選定、G3 の分布照合と複数軌道の測定、遅延・診断は別に積算する。
+共通の実行を複数の比較に使う場合は実行 ID で重複を除く。</p>
+<h2>時間、資源、結果の読み方</h2>
+<p><a href="../plan/ss_version_groups.md#stamp-4%E3%82%A2%E3%83%97%E3%83%AA%E3%81%AE%E5%AE%9F%E6%B8%AC">STAMP の復元時間の影響</a>を踏まえ、1 入力の処理中は状態を維持する。
+同じ初期状態への復元を反復の間に行う場合は独立に計時する。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>計測</th>
+<th>区間と単位</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>全体の実時間（主指標）</td>
+<td>同一ホストの監督プロセスが起動直前から正常終了まで単調時計で測る。入力読込み、形式変換、初期化、処理、共通の最小出力を含む。ビルドと事後検査は除く</td>
+</tr>
+<tr>
+<td>処理時間</td>
+<td>初期化後から全ワーカーの終了まで。候補探索、抽選、段階分け、待機、再試行、結果の確定を含む。外部ツールで分離できなければ欠測</td>
+</tr>
+<tr>
+<td>遅延と原因の診断</td>
+<td><a href="../plan/benchmark_clock.md">時計と計時負荷の検査</a>に沿って別実行。全要求と成功要求の p50・p99、標本数、試行数、競合、上限到達、ワーカー別完了数を保存する</td>
+</tr>
+<tr>
+<td>メモリと計算量</td>
+<td>プロセス群のピークメモリの測定方法と範囲を統一する。共有ストア、候補・履歴、ワーカー別ログとスタックの上限を別記。実測値と静的な上限を分ける</td>
+</tr>
+</tbody>
+</table></div>
+<ul>
+<li>比較表の時間比は「対照の実時間 ÷ 対象の実時間」、並列高速化率は「同一方式の 1 人の時間 ÷ P 人の時間」とする。
+組ごとの比の中央値、四分位範囲、全測定点、完了組数を示す。異なる仕事量や品質の結果を一つの倍率にまとめない。
+外部ツールの独立乱数では同じ初期状態・終了条件・実行枠を対応させ、異なる軌道の処理件数も併記する。</li>
+<li>予備で各条件の時間と保存量を測り、予定行数を掛けて総予算を見積もる。メモリは同時実行するプロセス群のピークで見積もる。
+本番前に入力、方式、反復、停止条件、時間・メモリ上限、許容差、除外規則を固定する。
+時間切れ、メモリ超過、試行上限、未収束は成績に残す。完了した組だけの倍率には分母と打切り数を添える。
+不変条件違反は比較を停止して反例を保存する。時計や記録の故障で再測定するときは元の組を残す。</li>
+</ul>
+<h2>保存と再現</h2>
+<p>成果物は <code>results/applications/&lt;run-id&gt;/&lt;対象&gt;/</code> に置く。<a href="../bench/applications/README.md">実行と再集計の手順</a>を参照。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>ファイル案</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>manifest.json</code></td>
+<td>対象の版・差分、環境、依存、入力と実行ファイルのハッシュ、乱数方式、seed、実行順、上限、予定件数</td>
+</tr>
+<tr>
+<td><code>runs.jsonl</code></td>
+<td>方式・入力・配置・反復ごとの実績、処理量、時間、メモリ、終了理由、検査結果、結果ファイルへの参照</td>
+</tr>
+<tr>
+<td><code>checks/</code></td>
+<td>逐次照合、失敗再現用の候補列、分布と判定、最終状態の要約、未対応条件</td>
+</tr>
+<tr>
+<td><code>summary.csv</code>、<code>report.html</code></td>
+<td>対象別の比較表、速度と品質・分布の図、制約、実行と再集計の手順</td>
+</tr>
+</tbody>
+</table></div>
+<p>予定と実績を一意な実行 ID で突き合わせ、重複・欠落・方式違い・入力違いを検出する。
+取得できない値は <code>NA</code>、適用外と未完了は理由付きで区別する。保存済みの記録だけで表と判定を再生成して照合する。</p>
+</details><details id="mesh"><summary>Honeycomb の辺反転とメッシュ改善</summary><p><a href="#common">共通の実験手順・完了条件</a> ｜ <a href="../plan/applications02.md#21-honeycomb-%E3%81%A7%E4%B8%89%E8%A7%92%E5%BD%A2%E3%83%A1%E3%83%83%E3%82%B7%E3%83%A5%E3%81%AE%E8%BE%BA%E3%82%92%E5%8F%8D%E8%BB%A2%E3%81%99%E3%82%8B">適用先の調査</a></p>
+<p><strong>最初の目標は 2 次元三角形メッシュでの辺反転と、実際のメッシュ改善処理への組込み。</strong>
+H1 で同じ操作の費用を調べ、H2 で候補の探索や変換を含むアプリ全体の効果を調べる。<a href="../bench/applications/honeycomb/README.md">実装範囲と再現手順</a>を参照。</p>
+<h2>対象と比較の境界</h2>
+<p><a href="https://docs.rs/honeycomb-core/latest/honeycomb_core/">Honeycomb のコア</a>は <code>fast_stm</code> を <code>stm</code> として公開している。
+<a href="https://docs.rs/honeycomb-kernels/latest/honeycomb_kernels/remeshing/fn.swap_edge.html">swap_edge の API</a>と
+<a href="https://docs.rs/honeycomb-kernels/latest/src/honeycomb_kernels/remeshing/swap.rs.html">実装</a>を起点にする。
+調査時の資料は 0.12.0。実験時には上流のコミット、依存の解決結果、呼出し元、トランザクション境界を固定する。</p>
+<p>例として、三角形 ABC と ACD の共有辺 AC を BD に替える。入力の四頂点と座標を維持し、
+向き付き辺を表す dart の接続、頂点との対応、面・頂点の属性を整合させる。
+異なる曲面に属する面の組では、元の処理は面属性を取り出した後に拒否し得る。中止時に属性を失わないことを重点的に検査する。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>比較</th>
+<th>実装</th>
+<th>この比較から判断すること</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>H1 操作単体</td>
+<td>独立した逐次 Rust、単一 Mutex、fast-stm、EffectSTM の SS-STM 自動・セル別、TL2、NOrec</td>
+<td>同じ論理配置、取引境界、候補列で同期方式と版共有の費用を調べる</td>
+</tr>
+<tr>
+<td>H2 実処理</td>
+<td>元の Honeycomb と EffectSTM を組み込んだ同じ処理。SS-STM 自動・セル別を優先する</td>
+<td>入力から出力までの時間、出力品質、メモリ、移植の負担を調べる</td>
+</tr>
+</tbody>
+</table></div>
+<p>H1 で属性型や探索を簡略化した場合は差分を明記する。H2 では上流の実行例やベンチマークから
+辺反転を呼ぶ経路を特定し、候補選択、品質判定、更新、出力の各処理の置換範囲を示す。
+該当経路がなく評価用ループを新設した場合は、上流カーネルを用いた試作として報告し、既存アプリへの統合は未確認とする。</p>
+<h2>H1　辺反転の移植と照合</h2>
+<ol>
+<li>逐次版で頂点・面・属性を持つ入力と、成功・拒否の期待結果を作る。元の Honeycomb を 1 ワーカーで実行し、
+ID を正規化した後の接続と属性、失敗理由を確認する。境界辺と非三角形は上流の前提を確認し、通常の性能入力から分ける。</li>
+<li>固定容量の共有状態 DSL に dart の前後・反対側のリンク、頂点・面の対応と必要な属性を置く。
+候補の探索や幾何計算は取引外に出せるが、計算に使った可変データは取引内で読み直して前提を照合する。
+現在の辺と両面、近傍、属性を確認し、接続変更と属性更新を 1 取引で確定する。古い候補の棄却を内部競合と区別する。</li>
+<li>元の処理と同じ論理状態を一つの同期方式が所有する。fast-stm と EffectSTM の独立したコミットをまたいで
+一つの辺反転を公開しない。表現変換は全利用者が停止した境界で行い、時間と追加メモリを記録する。</li>
+<li>取引ごとの命令予算 K、読取・書込ログ容量 R・W、隣接探索の上限を入力規模と最大次数から求める。
+上限を超える入力は切り捨てず、理由と件数を残す。幾何判定の数値型、境界での丸め、同点規則は方式間で統一する。</li>
+</ol>
+<h3>入力とオラクル</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>入力案</th>
+<th>確かめること</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>三角形 2 枚と周囲の面</td>
+<td>正常な反転、曲面属性の不一致、境界、無効な辺、退化形状に対する呼出し側の判定</td>
+</tr>
+<tr>
+<td>2〜3 要求</td>
+<td>同じ辺、片方の面だけ共有、頂点のみ共有、離れた辺。並行履歴が実時間順を守るいずれかの逐次結果に対応すること</td>
+</tr>
+<tr>
+<td>32²、128²、512² 個の四角形を各 2 三角形に分割</td>
+<td>規則格子と内点をずらした格子。境界と面の向きを保ち、入力と候補列を保存する</td>
+</tr>
+</tbody>
+</table></div>
+<p>各規模で初期の内部辺数と同数の候補を用意する。全域から一様に選ぶ列と、候補の 80% を中央の面積 1/16 の領域から選ぶ列を比較する。
+候補 ID が指す端点と面を保存し、先行する変更で一致しなくなった場合も応答に含める。
+別に、近傍が重ならない候補集合を用意して最終状態の完全一致を調べる。実際の近傍重複率と拒否率も残す。</p>
+<ul>
+<li>成功時は各面が異なる 3 辺で閉じ、前後リンクが互いに逆、内部辺の反対側リンクが対称であることを調べる。
+頂点・辺・面の個数、境界、頂点座標、属性の対応を確認する。並行処理で合法な結果が複数ある場合は最終ハッシュだけで採否を決めない。</li>
+<li>面属性の取出し後、接続解除後、再接続途中、確定直前に中止・競合を注入する。中止した操作の部分更新がなく、
+他の成功分が残り、同じ作業領域で次の正常操作が成功することを検査する。読取専用の観測者も加え、途中状態の観測を調べる。</li>
+<li>要求数を成功、条件による拒否、試行上限、容量・予算などの失敗、未応答に分解する。
+高い棄却率で要求毎秒が増える場合に備え、成功反転毎秒、全要求の遅延、再試行、実際の更新数を併記する。</li>
+</ul>
+<h2>H2　メッシュ改善の全工程</h2>
+<p>H1 の入力に加え、上流の実例か利用条件を確認した非構造メッシュを最低 1 件選び、調整に使わず留保する。
+同じ入力、候補生成法、幾何制約、品質目標、最大走査回数を両実装に与える。
+走査ごとの候補生成、競合後の再探索、同期、変換を計時する。1 回の走査ごとに初期状態へ戻さない。</p>
+<ul>
+<li><strong>品質</strong>　既存の品質判定を優先する。最小角、角度の下位 5% 点、閾値未満の面数、反転・退化した面数を共通の独立検査器で求める。
+入力ごとの目標値と許容差は予備後に固定する。初期状態で目標を満たす入力は到達時間の比較から分ける。</li>
+<li><strong>性能</strong>　主指標は同じ品質目標に達した出力を得るまでの全体の実時間。最大走査数で届かなければ未達として、
+同じ走査数での品質、処理時間、反転件数を報告する。ピークメモリとワーカー数による変化も示す。</li>
+<li><strong>移植性</strong>　上流との差分を同期、データ表現、アルゴリズム、検査・変換に分類する。手書きの変更行数、DSL 定義量、
+生成コード量、対応できない属性や API、追加の上限を記録する。データ配置の差を含む H2 の結果は移植全体の効果とする。</li>
+</ul>
+<h2>成果物と判定</h2>
+<ul>
+<li>[x] <a href="../bench/applications/verification.md#h1-%E3%81%A8-h2">H1 の小入力、失敗注入、逐次再生</a>に合格し、方式ごとに処理件数が一致する。適用不能な入力と理由を保存した。</li>
+<li>[x] <a href="../bench/applications/verification.md#h1-%E3%81%A8-h2">H2 で上流の呼出し経路、組込み差分、変換費用と出力品質</a>を検査した。元の実装と同じ目標で到達・未達を判定できる。</li>
+<li>[ ] 入力別に品質と経過時間の曲線、成功反転毎秒と棄却率、メモリと版共有の適用範囲を再集計できる。</li>
+</ul>
+<p>辺の分割・縮約による領域の増減、3 次元 Delaunay 分割の長い探索は次段階とする。</p>
+</details><details id="rules"><summary>確率モデルと依存順の仕様</summary><p><a href="#graph">評価計画</a>に入力規模、MØD・KaSim との分布照合、性能の判定と完了条件をまとめた。</p>
+<p><a href="../plan/applications01.md#11-%E7%99%BA%E5%B1%95%E6%A1%88parallel-rewriting-system">並列グラフ書き換え</a>を確率的な規則に拡張する。
+目標は、<strong>同じ初期グラフと乱数列から、ワーカー数や STM 方式を変えても逐次版と同じ結果を得ること</strong>。
+最初の題材には、意見と人間関係がともに変化する社会ネットワークを使う。
+逐次版との一致に加え、<a href="#rules">MØD・KaSim との比較</a>で確率分布と実行費用を調べる。
+以下は設計時の仕様であり、<a href="../bench/applications/graph/README.md">内部版</a>と<a href="../bench/applications/external/README.md">外部版</a>に実装範囲を記録した。</p>
+<h2>1. 全体の流れ</h2>
+<ol>
+<li>グラフの型・書き換え規則・確率を定義</li>
+<li>規則を DSL 取引にして検証・Rust コード生成</li>
+<li>初期グラフ・乱数の seed・総ステップ数を設定</li>
+<li>取引外で次の書き換え候補を順に抽選</li>
+<li>依存する候補の順序を保って実行段階を決定</li>
+<li>同じ段階の候補を並列実行</li>
+<li>各取引で条件を再確認し、更新または無変更を確定</li>
+<li>候補番号順に結果を記録</li>
+<li>逐次版と照合し、グラフの変化と性能を集計</li>
+</ol>
+<p>初版では規則を既存の<a href="../docs/shared.md">共有状態 DSL</a>で手書きし、候補の抽選と実行順の決定はホストで行う。
+規則から取引と依存関係を自動生成する機能は、逐次版との一致を確認した後に検討する。</p>
+<h2>2. 逐次版で確率の意味を決める</h2>
+<p><a href="https://doi.org/10.1073/pnas.1200709109">適応的投票者モデル</a>を参考に、次の離散時間モデルを定める。
+各頂点は意見 0 または 1 を持つ。無向辺には固定の ID を付け、張り替えても ID と辺数を保つ。
+自己ループと多重辺は禁止する。辺がなければ初期状態で終了する。</p>
+<ol>
+<li>全辺から 1 本を一様に選ぶ。頂点 ID が小さい側と大きい側のどちらを行動する側 <code>a</code> とするかを等確率で決め、相手を <code>b</code> とする。</li>
+<li>確率 <code>p</code> で張り替え、確率 <code>1 − p</code> で模倣を選ぶ。張り替え先の候補 <code>c</code> は全頂点から一様に 1 回だけ選ぶ。</li>
+<li>現在のグラフに対し、次の表を上から判定する。</li>
+</ol>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>条件</th>
+<th>1 ステップの結果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>a</code> と <code>b</code> が同じ意見</td>
+<td>無変更</td>
+</tr>
+<tr>
+<td>模倣</td>
+<td><code>a</code> の意見を <code>b</code> と同じにする</td>
+</tr>
+<tr>
+<td>張り替えで、<code>c ≠ a</code>、<code>a</code> と <code>c</code> が同意見、辺 <code>a–c</code> がない</td>
+<td>辺 <code>a–b</code> を <code>a–c</code> に替える</td>
+</tr>
+<tr>
+<td>その他</td>
+<td>無変更</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>無変更も 1 ステップと数える。</strong> 異なる意見を結ぶ辺だけを抽選したり、条件を満たすまで張り替え先を引き直したりすると、遷移確率や時間の尺度が変わる。</p>
+<p>例えば、頂点 0・1・2 の意見が順に 0・1・0、辺が 0–1 のみ、<code>p = 1/2</code> とする。
+張り替えが成立するのは、頂点 0 が行動し、張り替えを選び、頂点 2 を引く場合だけである。
+したがって張り替えは <code>1/2 × 1/2 × 1/3 = 1/12</code>、模倣は <code>1/2</code>、無変更は <code>5/12</code> となる。</p>
+<h2>3. 依存する候補だけ順序を固定する</h2>
+<p>STM は複数箇所の更新を一括で確定できる。一方、先にコミットした規則を採用すると、処理時間や競合率が規則の選択に影響し得る。
+そこで抽選順を先に決め、結果を変えずに順序を入れ替えられる候補を並列に処理する。</p>
+<ol>
+<li><strong>抽選する。</strong> 逐次版と同じ順に辺 ID、向き、規則、候補頂点を生成する。模倣でも候補頂点を引いて読み捨てる。
+最大 <code>B</code> 件を一組とし、同じ辺 ID が再登場したらその直前で区切る。
+再登場した候補は次の組の先頭に残す。組の開始時に各辺の両端を読み、向きから <code>a, b</code> を決める。</li>
+<li><strong>段階を割り当てる。</strong> 模倣は <code>{a, b}</code>、張り替えは <code>{a, b, c}</code> を使用頂点とする。
+頂点ごとの最終段階を 0 で初期化し、抽選順に「使用頂点の最終段階の最大値 + 1」を割り当て、各使用頂点にその段階を記録する。</li>
+<li><strong>段階の小さい順に実行する。</strong> 同じ段階の候補を並列に実行し、全件の確定を待って次へ進む。
+各取引は辺の両端、現在の意見、必要な隣接関係を読み直す。張り替えでは辺の端点と双方向の隣接情報を一括更新する。</li>
+<li><strong>結果を公開する。</strong> 組の完了後に、更新内容と無変更の理由を番号順に出力する。途中のグラフが必要なら、記録した差分を番号順に再生する。</li>
+</ol>
+<p>例えば使用頂点が順に <code>{0,1}</code>、<code>{1,2}</code>、<code>{3,4}</code>、<code>{2,3}</code> なら、第 1 段階は候補 1 と 3、第 2 段階は候補 2、第 3 段階は候補 4 になる。
+頂点ごとの段階表と辺 ID の重複検査表を用意し、使った項目だけを組の終了時に戻せば、段階分けは 1 組あたり <code>O(B)</code> 時間で済む。
+全候補が同じ頂点を使う場合は逐次実行になる。</p>
+<p><strong>逐次版と一致する理由。</strong> 各規則が端点を変更できるのは選んだ辺だけなので、組の中で辺 ID が重複しなければ事前に読んだ端点は変わらない。
+使用頂点が重なる候補は抽選順を守る。重ならない候補は互いの判定条件も更新先も変えないため、入れ替えても結果が同じになる。
+この議論は、全体の集計値や未申告の近傍を参照する規則にはそのまま使えない。</p>
+<h2>4. 競合・失敗と検証</h2>
+<ul>
+<li><a href="../plan/rust_stm_implementation_plan.md#42-%E8%A6%81%E6%B1%82%E8%A9%A6%E8%A1%8C%E7%B5%82%E4%BA%86%E7%90%86%E7%94%B1">試行の契約</a>に従い、競合時だけ同じ入力で再試行する。乱数は引き直さない。
+モデル上の無変更は正常な戻り値で表す。試行上限到達や容量不足では実行を停止し、未完了として記録する。
+既に確定した別取引は残るため、再実行時は初期状態と同じ候補列からやり直す。</li>
+<li>まず第 2 節の例で全抽選結果を列挙する。次に、独立した逐次版と候補ごとの結果・最終グラフを照合する。
+辺 ID の再登場、同じ新規辺を作ろうとする 2 件、先行する模倣で後続の条件が変わる場合、競合後の再試行を含める。</li>
+<li>性能は逐次版、同じ段階分けを使うロック版、EffectSTM 版で比較する。候補生成と段階分けを含む毎秒ステップ数、実際の更新数、再試行数、未完了数を分ける。
+この案では事前に競合を避けるため、同期の費用が並列化の利得を上回る条件も調べる。</li>
+</ul>
+<h2>5. 研究プロジェクト案</h2>
+<p><strong>EffectGraph（仮称）</strong> は、局所的な規則とその選択確率から、再現可能な並列シミュレータを生成する研究プロジェクトとする。
+利用者が記述するのは、グラフの型、規則が適用できる条件、確率、変更内容である。次の 3 つを研究対象にする。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>テーマ</th>
+<th>成果物</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>確率モデルの定義</td>
+<td>逐次実行器、乱数列の再生機能、小規模なグラフの遷移確率表</td>
+</tr>
+<tr>
+<td>規則のコンパイル</td>
+<td>パターンから読み書きの範囲を求め、EffectSTM の取引と命令・ログ容量の上限を出力するコンパイラ</td>
+</tr>
+<tr>
+<td>並列実行と評価</td>
+<td>依存関係を守るスケジューラ、逐次版との照合器、複数の応用を同じ条件で比較できる実験環境</td>
+</tr>
+</tbody>
+</table></div>
+<p><a href="https://doi.org/10.3233/FUN-2006-74104">確率的グラフ変換の先行研究</a>を踏まえ、規則の静的解析と STM の組み合わせでどこまで並列性を引き出せるかを調べる。新規性と性能上の利点は検証課題とする。</p>
+<h2>6. 研究課題</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>問い</th>
+<th>確かめ方</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>並列化は結果に偏りを生むか</td>
+<td>抽選順を守る方式とコミット順に任せる方式を逐次版と比較する。同一乱数列での結果の一致と、複数の seed での合意率・連結成分数の分布を別々に調べる</td>
+</tr>
+<tr>
+<td>静的解析で並列性を高められるか</td>
+<td>第 3 節の頂点単位の判定と、読み取り同士の重複を許す判定で、段階数・判定費用・実行時間を比較する</td>
+</tr>
+<tr>
+<td>どんなグラフで STM が有利か</td>
+<td>頂点数、次数の偏り、張り替え確率、ワーカー数を変え、同じ候補列でロック版と各 STM 方式を比較する</td>
+</tr>
+<tr>
+<td>シミュレーション中に実行方法を変える価値はあるか</td>
+<td>グラフの分裂や集中に応じて組の大きさを変え、固定した場合と総実行時間・最大作業領域を比較する</td>
+</tr>
+</tbody>
+</table></div>
+<h2>7. 研究の進め方</h2>
+<ol>
+<li><strong>決定的な書き換え。</strong> 辺の張り替えを固定順で実行し、辺数、隣接関係の対称性、失敗時の無変更を検査する。</li>
+<li><strong>離散時間の逐次版。</strong> 第 2 節の抽選を導入し、小規模な全遷移の確率と乱数列の再現性を確認する。</li>
+<li><strong>並列化。</strong> 第 3 節の方式を実装し、逐次版との一致を確認した構成で速度と資源を測る。</li>
+<li><strong>規則の一般化。</strong> <a href="../plan/applications02.md#32-%E5%8F%96%E5%BC%95%E3%81%AE%E9%9D%99%E7%9A%84%E8%A7%A3%E6%9E%90%E3%81%A7%E5%91%A8%E6%9C%9F%E3%82%BF%E3%82%B9%E3%82%AF%E3%81%AE%E5%86%8D%E8%A9%A6%E8%A1%8C%E3%82%92%E3%81%A9%E3%81%93%E3%81%BE%E3%81%A7%E6%B8%9B%E3%82%89%E3%81%9B%E3%82%8B%E3%81%8B">取引の静的解析</a>を応用する。別の規則でも依存関係を見落とさず、手書き版と同じ結果になるかを調べる。</li>
+<li><strong>連続時間への拡張。</strong> <a href="https://www.columbia.edu/~ww2040/4701Sum07/CTMCchapter121906.pdf#page=15">一様化法</a>を候補とし、遷移率と時刻の進め方を定義する。逐次版と状態の分布、遷移までの待ち時間を比較する。</li>
+</ol>
+<p>最初の研究報告では 1〜3 と第 9 節の小規模な照合を行う。外部比較では第 2 節の候補を一定率で抽選する場合と、
+第 10 節のポリマーの結合・解離を扱う。規則ごとに任意の遷移率を与える拡張は 5 で扱う。</p>
+<h2>8. 応用例</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>分野</th>
+<th>グラフで表すもの</th>
+<th>書き換えの例</th>
+<th>観測する量</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>社会シミュレーション</td>
+<td>個人と人間関係</td>
+<td>意見の模倣、関係の張り替え</td>
+<td>合意までのステップ数、集団の分裂</td>
+</tr>
+<tr>
+<td>ネットワークの成長</td>
+<td>機器や利用者と接続</td>
+<td>頂点や辺の追加</td>
+<td>次数分布、最大連結成分の大きさ</td>
+</tr>
+<tr>
+<td>化学反応</td>
+<td>原子と結合</td>
+<td>結合の生成・切断</td>
+<td>分子の大きさの分布</td>
+</tr>
+<tr>
+<td>生体内の分子間相互作用</td>
+<td>分子と相互作用関係</td>
+<td>結合状態の変化</td>
+<td>複合体の数と構成</td>
+</tr>
+<tr>
+<td>感染症の伝播</td>
+<td>個体と接触関係</td>
+<td>個体の状態変化</td>
+<td>集団内の状態別人数の推移</td>
+</tr>
+</tbody>
+</table></div>
+<p>第 3 節の方式が直接扱うのは辺数を保つ社会シミュレーションである。ネットワークの成長では新しい辺がいつ抽選対象に入るか、連続時間のモデルでは各規則の発生率が状態にどう依存するかを先に定める。</p>
+<h2>9. 既存シミュレータとの比較</h2>
+<p>外部比較には次の 2 本を使う。第 4 節の逐次版・ロック版との比較は、同じ候補列で並列化と同期の費用を測るために残す。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>比較対象</th>
+<th>共通モデルを実装するときの確認点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://jakobandersen.github.io/mod/pymod/causality/Stochsim.html">MØD の <code>causality.Simulator</code></a></td>
+<td>グラフの種類と個数で状態を表し、必要に応じて遷移を生成する。同型な結果に至る複数の書き換えの率が正しく合算されるかを調べる</td>
+</tr>
+<tr>
+<td><a href="https://tools.kappalanguage.org/docs/KaSim-manual-master/KaSim_manual.htm">KaSim</a></td>
+<td>Kappa の規則ごとに適用箇所の数と率を確認する。接続に使うサイトの区別で、同じ張り替え先を余分に数えないようにする</td>
+</tr>
+</tbody>
+</table></div>
+<h3>共通の時間と遷移率</h3>
+<p>第 2 節の離散時間実験を維持し、外部比較用に候補の到着を率 λ のポアソン過程とする。
+頂点数を N、辺数を M とし、M &gt; 0 のとき、意見が異なる有向の端点対 (a, b) ごとに次の率を与える。</p>
+<ul>
+<li>模倣は <code>λ(1 − p) / (2M)</code>。張り替えは条件を満たす各 c について <code>λp / (2MN)</code>。
+分母の N は全頂点数で、張り替え可能な頂点数に応じて変えない。</li>
+<li>同じ状態に至る率を合算する。状態を変える全遷移の率の和を A とすると、次の変化までの待ち時間は率 A の指数分布に従う。
+M = 0 または A = 0 ならその状態を保つ。EffectSTM で無変更の候補も実行する場合は、その分も時刻を進める。</li>
+<li>第 2 節の 3 頂点の例で λ = 1 とすると、A = 7/12。最初の変化が張り替えとなる確率は 1/7、模倣は 6/7、平均待ち時間は 12/7 となる。
+この例で無変更を含む 1 回の抽選と、次の状態変化の違いを検査する。</li>
+</ul>
+<h3>比較の順序と判定</h3>
+<ol>
+<li>3 頂点の例は手計算との照合専用とする。小規模なグラフでは独立した逐次版から各状態の遷移先と率を列挙する。
+各ツールで頂点の区別、向き、対称性をそろえ、無変更、同じ遷移先への複数の適用箇所、吸収状態を検査する。</li>
+<li>固定グラフでの模倣 (p = 0) から、辺の張り替えを含む条件に進む。自己ループ・多重辺の禁止や次数の範囲を
+同等に表現できない条件は理由を残し、共通の性能比較から外す。各ツールの版とモデル定義を保存する。</li>
+<li>ツール間では独立な乱数系列を使い、同じモデル時刻での意見 1 の頂点数、異なる意見を結ぶ辺数、連結成分数の分布を比較する。
+反復数、観測時刻、分布の差の許容幅と信頼区間の求め方を本測定前に決める。候補ごとの完全一致は EffectSTM と内部逐次版の間で検査する。</li>
+<li>共通の初期状態から同じモデル時刻までの実時間と最大常駐メモリを測る。初期化、遷移生成、抽選、依存関係の計算、同期を含む全体を主指標とし、
+分離できる内訳も併記する。候補数、実際の状態変化数、ツール内部の無効イベント、STM の再試行は別々に数える。
+まず 1 コアで比較し、単一軌道の並列化と、複数の独立した軌道の並列実行を別表にする。</li>
+</ol>
+<h2>10. 直鎖・分岐ポリマーの比較案</h2>
+<p>社会ネットワークに加え、MØD・KaSim・EffectSTM で同じ結合の生成と切断を扱う。
+ここでのポリマーは接続関係だけを表す抽象モデルで、特定の材料の反応速度や立体構造は予測しない。
+<a href="https://jakobandersen.github.io/mod/graphModel/index.html">MØD のラベル付きグラフ</a>と
+<a href="https://tools.kappalanguage.org/docs/KaSim-manual-master/KaSim_manual.htm">Kappa のサイトと結合</a>で
+同じ結合位置を区別できるか、少数のユニットで先に検査する。</p>
+<h3>共通規則</h3>
+<p>総ユニット数 N のうち S 個を根とし、残りは遊離しているか、いずれかの根の木に属する。
+根は外れず、根以外は親を高々 1 個持つ。直鎖では各ユニットの子の位置を 1 個、分岐では左右を区別した 2 個とする。</p>
+<ul>
+<li><strong>結合</strong>　木に属するユニットの空き位置と遊離ユニットの組ごとに率 <code>k₊ / N</code> で結ぶ。遊離同士の結合は許さない。</li>
+<li><strong>解離</strong>　根以外の葉ごとに率 <code>k₋</code> で親から外す。木の途中の切断、木同士の結合、環化は初版の対象外とする。</li>
+<li><strong>照合</strong>　木の空き位置数 F、遊離数 U、根以外の葉数 L に対し、総遷移率は <code>k₊ F U / N + k₋ L</code>。
+N = 4、根 1 個に葉 1 個、残り 2 個が遊離、両定数が 1 のとき、直鎖は F = 1、分岐は F = 3。
+次の変化が結合となる確率は順に 1/3、3/5。左右の数え落としや重複をこの例で検査する。</li>
+</ul>
+<h3>規模と観測</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>用途</th>
+<th>入力案</th>
+<th>判定</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>遷移の照合</td>
+<td>4〜6 ユニット、根 1〜2 個</td>
+<td>各状態の遷移率、待ち時間、根と遊離分を含む総数、親子の対応、閉路がないこと</td>
+</tr>
+<tr>
+<td>直鎖の比較</td>
+<td>N = 64、1,024、16,384。根 1 個と N/16 個</td>
+<td>鎖長分布、最長鎖、遊離数、結合・解離件数</td>
+</tr>
+<tr>
+<td>分岐の比較</td>
+<td>直鎖と同じ N、根数、初期接続、遊離数</td>
+<td>木のサイズ分布、最大深さ、子が 2 個ある頂点数、最大連結成分の割合</td>
+</tr>
+</tbody>
+</table></div>
+<p>性能比較は半数を遊離とし、残りを根ごとに等長の直鎖に配分して始める。根が少ない長い鎖と多数の短い鎖で、
+同時に更新できる場所の数がどう変わるかを調べる。第 9 節の時間・メモリ測定に加え、状態変化数と再試行数を併記する。
+規模は予備測定用の候補とし、時間・メモリの上限を事前に決める。上限に達した条件も未完了として報告する。</p>
+<p>第 3 節の辺 ID に基づく段階分けは辺数の変わるポリマーには直接使えない。まず逐次版で遷移率を確認し、
+並列版では親の結合位置、子の所属、葉の判定に使う位置の依存関係を検査する。
+例えば同じ葉への子の追加とその葉の解離は順序を保つ。全体の抽選と時刻更新の費用も測定に含める。</p>
+</details><details id="graph"><summary>軌道と外部シミュレータの比較</summary><p><a href="#common">共通の実験手順・完了条件</a> ｜ <a href="#rules">逐次モデルと並列化の設計</a></p>
+<p><strong>目的は、抽選順が定める確率過程を保ったまま、1 本のシミュレーションをどこまで高速化できるかを調べること。</strong>
+モデルは意見の模倣と辺の張り替え、直鎖・分岐ポリマーの結合と解離を使う。
+<a href="../bench/applications/verification.md#g1-%E3%81%A8-g2">内部版の照合記録</a>と<a href="../bench/applications/external/README.md">外部ツールの対応範囲</a>を参照。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>段階</th>
+<th>比較するもの</th>
+<th>判定</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>G1 逐次照合</td>
+<td>手計算、独立した状態列挙器、逐次 Rust</td>
+<td>遷移先、率、無変更、吸収状態が一致する</td>
+</tr>
+<tr>
+<td>G2 並列化</td>
+<td>逐次 Rust、同じ段階分けの各並列方式</td>
+<td>同じ候補列で各結果と最終状態が一致し、段階分けを含む時間を比較できる</td>
+</tr>
+<tr>
+<td>G3 外部比較</td>
+<td>EffectSTM、MØD、KaSim</td>
+<td>共通モデルの遷移率と分布を照合し、同じモデル時刻までの費用を比較できる</td>
+</tr>
+</tbody>
+</table></div>
+<h2>G1　モデルと入力</h2>
+<p><a href="#rules">意見モデルの定義</a>と
+<a href="#rules">ポリマーの共通規則</a>を仕様とする。
+N は論理頂点数または総ユニット数。各ツールの補助頂点や結合サイトは N に含めず、実際の表現規模も記録する。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>入力</th>
+<th>小規模な照合</th>
+<th>性能入力の初期案</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>社会ネットワーク</td>
+<td>3 頂点の手計算、4〜6 頂点の道・閉路・星、全員同意見、辺なし</td>
+<td>N = 64、1,024、16,384。環と星に近い集中型を比較。張り替え確率 p = 0、1/2、1</td>
+</tr>
+<tr>
+<td>直鎖ポリマー</td>
+<td>4〜6 ユニット、根 1・2 個、空き位置 1 種類</td>
+<td>同じ 3 規模で根 1 個と N/16 個。半数を遊離、残りは等長の鎖に配分</td>
+</tr>
+<tr>
+<td>分岐ポリマー</td>
+<td>同じ小入力で左右の位置を区別し、片側・両側が埋まる場合を含める</td>
+<td>直鎖と同じ初期状態から開始。初期の子は左に置き、右にも結合可能とする</td>
+</tr>
+</tbody>
+</table></div>
+<ul>
+<li>社会ネットワークの集中型は星に葉同士の 1 辺を追加して環と同じ N 辺にする。意見は半数ずつ同じ頂点列に割り当て、
+生成 seed、中心の意見、初期の異意見間の辺数と最大次数を残す。トポロジーが変わるため競合率だけの差と解釈しない。</li>
+<li>内部の離散時間実験は社会ネットワークで 100N 回の候補抽選を初期案とする。無変更も数え、全員同意見と分裂による停止を区別する。
+外部比較は<a href="#rules">連続時間の定義</a>を使い、候補到着率 λ = N、終了時刻 T = 100 とする。
+3 頂点の手計算は λ = 1 を維持する。吸収後は状態を保持し、T までの無変更を高速に省いた場合は明記する。</li>
+<li>ポリマーは <code>k₊ = k₋ = 1</code>、T = 100 を出発点とする。根 1 個の直鎖では空き位置が常に 1 個なので、
+N を増やしても結合率は高々 1、解離率も高々 1 である。これは長い鎖の表現費用と並列化の限界を見る条件とし、
+単位時間に多くの更新を発生させる条件には根 N/16 個を使う。環化、架橋、材料固有の物性予測は対象外とする。</li>
+</ul>
+<p>独立した列挙器は小入力で全候補を試し、同じ遷移先の率を足す。内部では ID 別、外部では観測可能なラベルを保つ
+同型類別に照合する。到達状態をまとめる場合は、同じ類のどの状態からも各類への合計率が等しいことを確かめる。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>手計算する状態</th>
+<th>期待値</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>意見 0・1・0、辺 0–1、p = 1/2、λ = 1</td>
+<td>1 抽選で張り替え 1/12、模倣 1/2、無変更 5/12。次の変化が張り替えとなる確率 1/7、平均待ち時間 12/7</td>
+</tr>
+<tr>
+<td>根と葉が 1 個ずつ、遊離 2 個</td>
+<td>直鎖と分岐の総遷移率は順に 3/2 と 5/2。次の変化が結合となる確率は 1/3 と 3/5</td>
+</tr>
+</tbody>
+</table></div>
+<h2>G2　単一軌道の並列実行</h2>
+<h3>乱数と実行順</h3>
+<p>候補番号、乱数生成器と版、seed、候補・時刻用の乱数の消費順を固定する。候補番号順に時間を加算し、
+時刻 T 以下の変化だけを反映する。抽選と出力は取引外に置き、競合による再試行で抽選をやり直さない。
+連続時間では、状態を変えない候補でもモデル時刻を進める。内部の STM の再試行では進めない。</p>
+<ul>
+<li><strong>社会ネットワーク</strong>　<a href="#rules">辺 ID の再登場で区切る方式</a>を使う。
+使用頂点が重なる候補の順を保つ。隣接表の容量不足や共有管理領域の競合を、モデル上の無変更に変換しない。</li>
+<li><strong>ポリマー</strong>　各親候補に子の位置が d 個あるとする。一定率の候補生成案では、率 <code>d N k₊</code> で親・位置・子を全 <code>d N²</code> 通りから一様に、
+率 <code>N k₋</code> で解離対象を全 N ユニットから一様に選ぶ。不適格なら無変更とする。これで適格な組の率は <code>k₊ / N</code>、適格な葉の率は <code>k₋</code> になる。
+逐次版では適格な遷移だけを列挙する直接法とも率を照合し、候補の棄却費用を記録する。</li>
+<li><strong>ポリマーの依存関係</strong>　結合では親候補と子候補を使う。解離では対象とその時点の親を使う。
+組の先行候補で対象の親が変わり得るときは解離の直前で組を区切って親を読み直す。
+同じユニットを使う候補は順序を保ち、取引内で所属、結合位置、親子関係、葉の条件を再確認する。
+同じ遊離ユニットを争う結合、葉の解離とその葉への追加、解離直後の再結合を検査する。</li>
+</ul>
+<h3>対照と検査</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>方式</th>
+<th>役割</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>段階分けのない逐次 Rust</td>
+<td>同じ候補列の基準。並列化全体の損益を調べる</td>
+</tr>
+<tr>
+<td>同じ段階分けの 1 ワーカー</td>
+<td>抽選、依存判定、段階間の同期費用を分離する</td>
+</tr>
+<tr>
+<td>同じ段階分けの Mutex 版</td>
+<td>同じ規則の実行範囲を単一ロックで保護し、待機時間を含める</td>
+</tr>
+<tr>
+<td>独立な候補の直接更新</td>
+<td>非重複を保証できる入力で安全に分割し、STM を省ける場合の費用を調べる。分割や差分反映も計時する</td>
+</tr>
+<tr>
+<td>EffectSTM</td>
+<td>SS-STM の自動推論・セル別を主比較とする。TL2・NOrec は同じ規則と上限が使える場合に追加する</td>
+</tr>
+</tbody>
+</table></div>
+<p>組の最大候補数 B は 1、64、1,024 を予備で比較し、本番用の値を事前に固定する。各段階の幅、段階数、
+候補の棄却率、抽選・依存判定・実行・バリアの時間、最大作業領域を調べる。依存判定が候補あたり定数個の頂点で済む場合、
+段階分けは 1 組 O(B)、頂点ごとの最終段階表は O(N)。同じ頂点に集中すると B 段階まで直列化する。
+グラフ本体、隣接関係の探索・更新、時刻順の出力、ログ走査と再検証は別に見積もる。</p>
+<p>候補ごとの適用・無変更理由、変更した辺と属性、最終状態を逐次版と照合する。競合順に任せる実装を試す場合は
+偏りを調べる対照として別表にする。失敗時は部分更新、ロック解放、作業領域の再利用を調べ、未完了の軌道を途中から継続しない。
+性能測定では照合用の全履歴出力を分け、候補数・状態変化数・最終状態を検査する。</p>
+<h2>G3　MØD・KaSim との比較</h2>
+<p><a href="https://jakobandersen.github.io/mod/pymod/causality/Stochsim.html">MØD の確率シミュレータ</a>と
+<a href="https://tools.kappalanguage.org/docs/KaSim-manual-master/KaSim_manual.htm">KaSim の規則とイベント</a>を別々に移植・検証する。
+各ツールの規則、初期状態、観測定義、終了条件、起動方法を保存する。モデルの共通化を容易にするため、まず直鎖、次に分岐、
+最後に次数が変わる社会ネットワークを試す。</p>
+<ol>
+<li><strong>表現の検査</strong>　MØD では同型の成分の個数と規則の適用箇所数、KaSim では親・左右のサイトと規則の向きを確認する。
+同じ形の鎖が複数ある場合、同じ生成物に至る複数の適用箇所、根の解離禁止、遊離同士の結合禁止を試す。
+社会ネットワークの最大次数や多重辺禁止を同じ意味で表現できない条件は、対応するツールとの比較を保留する。</li>
+<li><strong>確率の検査</strong>　G1 の 3 ケースで最初の変化の種類と待ち時間を調べる。続いて同じモデル時刻で状態を観測する。
+観測時刻をまたぐ次のイベントは反映しない。ツールの無効イベントとモデル上の無変更、STM の中止は別々に記録する。</li>
+<li><strong>性能の比較</strong>　同じモデルを再現できた条件で、1 コアでの単一軌道を先に測る。続いて 1 軌道に複数コアを使う方式と、
+同じ総コア数で独立軌道を複数走らせる方式を分ける。前者は 1 軌道の実時間、後者は完了軌道数毎秒を主指標とする。
+生成済みの遷移を再利用する場合は初回と再利用時を分ける。CPU 時間、ピークメモリ、実際の変化数、打切りも比較する。</li>
+</ol>
+<h3>分布の判定案</h3>
+<p>内部の候補列一致と外部の分布比較を分ける。外部ではツール間で独立な乱数系列を使う。
+小入力の主判定は G1 の手計算例（意見、直鎖、分岐）について、最初の変化が張り替えまたは結合となる確率と、
+時刻 1 までに変化しない確率 <code>exp(−A)</code> とする。A は状態を変える総遷移率である。</p>
+<ul>
+<li>各ケース・各実装で独立 4,096 軌道、計 36,864 軌道を初期案とする。時刻 1 を過ぎても最初の変化まで観測し、
+その種類と時刻を同じ軌道から得る。3 実装 × 3 ケース × 2 指標の 18 比率について、
+各比率の両側二項正確信頼区間を信頼度 <code>1 − 0.05/18</code> で求める。区間全体が理論値の ±0.05 以内ならこの精度で合格、
+許容範囲から外れれば不一致、境界をまたげば判定保留とする。未完了を除いて合格にしない。</li>
+<li>より大きい入力では時刻 1・10・100 の経験分布を保存する。意見 1 の頂点数、異意見間の辺数、連結成分数、
+鎖長、分岐点数、最大深さ、遊離数をモデル別に比較する。軌道を標本単位とし、同じ軌道内の頂点や時刻を独立標本に数えない。
+主要観測量、反復数、累積分布の最大差の許容幅と区間推定法を予備後に固定し、精度不足は未判定とする。
+小入力での合格だけで大規模な軌道分布の一致を主張しない。</li>
+</ul>
+<h2>成果物と判定</h2>
+<ul>
+<li>[x] <a href="../bench/applications/verification.md#g1-%E3%81%A8-g2">G1 の入力、状態別の遷移表、手計算の照合結果</a>を保存した。無変更と吸収を区別できる。</li>
+<li>[ ] G2 の候補列を再生でき、各方式・ワーカー数で逐次版との差が 0 件。失敗注入直後の再利用も検査した。</li>
+<li>[ ] G3 の各ツールで実装可能な規則と制約、理論値と観測区間、未判定条件を示した。判定を通った組だけで性能を比較した。</li>
+<li>[ ] モデルごとに規模と実時間・メモリ、並列度と高速化率、時刻と状態の分布を再集計できる。</li>
+</ul>
+</details></section>
+</main><footer>EffectSTM　·　アプリケーション評価　　<a href="#top">先頭に戻る ↑</a></footer>
+<script>
+function reveal(){const d=document.getElementById(location.hash.slice(1));if(d&&d.tagName==='DETAILS'){d.open=true;d.scrollIntoView()}}
+addEventListener('hashchange',reveal);reveal();
+let opened=[];addEventListener('beforeprint',()=>{opened=[...document.querySelectorAll('details:not([open])')];opened.forEach(d=>d.open=true)});
+addEventListener('afterprint',()=>opened.forEach(d=>d.open=false));
+</script></body></html>

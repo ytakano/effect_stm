@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "applications"
+version = "0.12.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "applications/lib.rs"
+
+[[bin]]
+name = "remesh"
+path = "applications/remesh/main.rs"
+
+[features]
+profiling = []
+
+[dependencies]
+honeycomb = { path = "honeycomb" }
+honeycomb-core = "=0.12.0"
+honeycomb-kernels = "=0.12.0"
+effect-stm = { path = "../../../../../crates/effect-stm", features = ["tl2", "norec"] }
+serde_json = "1"
+rayon = "1.12"
+clap = { version = "4.6", features = ["derive"] }
+sha2 = "0.11"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("render", "bind-threads"))'] }

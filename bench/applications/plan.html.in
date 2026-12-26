@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>実験計画 ｜ Honeycomb と確率的グラフ書き換え · EffectSTM</title>
+<style>@STYLE@</style></head>
+<body id="top"><header><div><div>
+<span class="kicker">EFFECTSTM　/　RQ2　/　実験計画</span>
+<h1>メッシュの品質と<br>抽選の順序を保って測る</h1>
+<p>Honeycomb の辺反転と確率的グラフ書き換えを、同じホストで評価する。品質や確率過程を照合した上で、処理の速さ、メモリ、実装の負担を比較する。</p>
+</div>
+<svg viewBox="0 0 340 210" role="img" aria-label="四角形の対角線を入れ替える操作と、同じ意見の頂点への辺の張り替え">
+<g fill="none" stroke="#7297a0" stroke-width="2"><path d="M18 22L117 10L146 85L45 96ZM202 22L301 10L330 85L229 96Z"/>
+<path stroke="#ffa987" stroke-width="4" d="M18 22L146 85"/><path stroke="#71e4c5" stroke-width="4" d="M229 96L301 10"/>
+<path stroke="#ffa987" stroke-width="4" d="M18 195L81 136"/><path stroke="#71e4c5" stroke-width="4" d="M202 195H326"/>
+<path stroke="#ecf5f5" d="M150 52H188L180 45M150 52H188L180 59M150 164H188L180 157M150 164H188L180 171"/>
+</g><g fill="#f4f7ed">
+<circle cx="18" cy="22" r="5"/><circle cx="117" cy="10" r="5"/><circle cx="146" cy="85" r="5"/><circle cx="45" cy="96" r="5"/>
+<circle cx="202" cy="22" r="5"/><circle cx="301" cy="10" r="5"/><circle cx="330" cy="85" r="5"/><circle cx="229" cy="96" r="5"/>
+</g><g fill="#71e4c5">
+<circle cx="18" cy="195" r="10"/><circle cx="142" cy="195" r="10"/><circle cx="202" cy="195" r="10"/><circle cx="326" cy="195" r="10"/>
+</g><g fill="#ffa987"><circle cx="81" cy="136" r="10"/><circle cx="265" cy="136" r="10"/></g></svg></div></header>
+<nav aria-label="目次"><div><a href="#questions">問い</a><a href="#design">入力と配置</a><a href="#criteria">参加条件</a><a href="#protocol">計時と保存</a><a href="#specs">詳細仕様</a></div></nav>
+<main><section id="questions"><h2>何をもって比較できるとするか</h2>
+<div class="cards"><article><span class="tag">H1 → H2　/　HONEYCOMB</span><h3>同じ品質までの時間</h3>
+<p>三角形 2 枚の接続を一度に更新する。失敗時に面属性が残ることを確認し、上流のメッシュ改善工程に組み込む。</p>
+<p>候補探索、変換、再走査を含める。初めから目標を満たす入力と、走査上限で未達の入力を別に数える。</p></article>
+<article><span class="tag">G1 → G2 → G3　/　GRAPH</span><h3>同じ抽選での並列化</h3>
+<p>同じ頂点を使う候補の順序を保ち、各候補の応答と最終状態を逐次版と照合する。段階分けや同期にかかった時間も測る。</p>
+<p>外部ツールでは独立乱数を使う。単一軌道の所要時間と独立した複数軌道の処理率を別々に見る。</p></article>
+<article><span class="tag">共通　/　SS-STM</span><h3>版を共有する効果</h3>
+<p>同一バイナリで自動推論、セル別管理、恒等表を比較する。実効方式と共有群数、対象語数を残す。</p>
+<p>共有できる群がない場合は適用外。取引外で候補を固定し、競合時だけ初回を含め最大 8 試行まで同じ入力で再試行する。</p></article></div></section>
+<section id="design"><h2>入力と測定規模</h2>
+<div class="scroll"><table><thead><tr><th>対象</th><th>規模と形状</th><th>変える条件</th><th>終了条件</th></tr></thead>
+<tbody><tr><td>H1　操作</td><td>32²・128²・512² 区画<br>規則格子と内点をずらした格子</td><td>一様、中央に 80% 集中、近傍非重複</td><td>固定候補列を処理</td></tr>
+<tr><td>H2　改善</td><td>格子と留保した不規則な三角形分割 128²</td><td>上流の辺反転と SS-STM。走査ごとに候補を再生成</td><td>辺長の許容差超過量が初期の 70% 以下、または 5 走査。規則格子は初期達成</td></tr>
+<tr><td>実アプリ</td><td>上流 remesh の shape.vtk · 境界 88 点</td><td>1 コアで元の処理と SS 自動・セル別。出力地図と属性を照合</td><td>緩和・分割・縮約を含め 2 周、CMAP 出力</td></tr>
+<tr><td>G　意見</td><td>64・1,024・16,384 頂点<br>環、星に 1 辺を追加</td><td>張り替え確率 0・½・1</td><td>離散 100N 回、連続 λ = N・T = 100</td></tr>
+<tr><td>G　ポリマー</td><td>同じ 3 規模、初期は半数遊離</td><td>直鎖、左右分岐。根 1 個または N/16 個</td><td>結合・解離定数各 1、T = 100</td></tr>
+</tbody></table></div>
+<div class="cards"><article><span class="tag">予定行数　/　内部比較</span>
+<div class="scroll"><table><thead><tr><th>段階</th><th>Honeycomb</th><th>グラフ</th></tr></thead><tbody>@SIZES@</tbody></table></div>
+<p class="muted">予備の結果で本番への参加を決める。B の選定、逐次照合と外部比較は別に記録する。この表は予定件数を示す。</p></article>
+<article><span class="tag">CPU　/　HX90</span><h3>制御に 1 コア、測定に最大 7 コア</h3>
+<p>Ryzen 9 5900HX の SMT を無効にし、制御を CPU 0 に置く。測定用の 2、4、6、8、10、12、14 を先頭から 1・3・5・7 個使う。</p>
+<p>入力ごとに順序を巡回し、次の反復は逆順にする。1 ワーカーの逐次版を同じ入力の対照にする。</p></article></div>
+</section><section id="criteria"><h2>性能比較への参加条件</h2>
+<ol><li><b>操作の照合</b>　面属性を外した直後や再接続中に中止させる。部分更新が残らず、同じ作業領域で次の操作が成功することを調べる。</li>
+<li><b>確率の検算</b>　3 頂点の意見モデルで張り替え 1/12、模倣 1/2、無変更 5/12。最初の変化が張り替えとなる確率は 1/7、平均待ち時間は 12/7。ポリマーの例では結合が先の確率は直鎖 1/3、分岐 3/5。</li>
+<li><b>軌道の再生</b>　組の上限 B を 1・64・1,024 で試す。G2 は SS 自動の 24 組で 64 件と 1,024 件の全体時間の比を求め、中央値が 1 以上なら 1,024 件を使う。無変更も数え、適用結果、候補番号、最終状態を照合する。</li>
+<li><b>外部比較</b>　MØD・KaSim・EffectSTM の 3 モデル各 4,096 軌道で最初の変化と時刻 1 の無変化確率を検査する。18 比率の多重性を調整し、二項正確区間全体が理論値 ±0.05 に入ることを求める。</li>
+<li><b>分布の照合</b>　標本取得の予算内で各方式・入力につき 1,024 軌道を集める。時刻 1・10・100 で意見 1 の人数または遊離数の累積分布の最大差を求め、DKW 不等式と多重比較の補正による同時信頼上限を 0.22 以下とする。G3 の内部版は B = 1,024。</li></ol>
+<p class="note">不変条件違反はその比較を停止して反例を保存する。打切り、未達、適用外、精度不足を区別し、未完了の軌道を成功に数えない。</p></section>
+<section id="protocol"><h2>時間とメモリの読み方</h2>
+<div class="cards"><article><span class="tag">主指標</span><h3>全工程の経過時間</h3>
+監督側の CLOCK_MONOTONIC_RAW を使い、HPET で起動直前から終了まで測る。処理時間と初期化を分け、復元を反復間に持ち込まない。時間比は対照 ÷ 対象。入力を対応させ、中央値、四分位範囲、全測定点を保存する。</article>
+<article><span class="tag">診断</span><h3>要求の遅延とメモリ</h3>
+短い区間は別実行で TSC を使い、HPET を基準に校正する。最大常駐量と、共有ストア・候補・各ワーカーのログやスタックの上限を区別する。</article></div>
+<p>各起動は 120 秒、仮想アドレス空間は各プロセス 12 GiB を上限とする。予備は 211・223、本測定は 1009・1013・1019・1021・1031・1033 を基本 seed にする。外部方式と同時実行する軌道の seed は方式・軌道ごとにずらす。</p>
+<p>保存先は <code>results/applications/&lt;run-id&gt;/&lt;対象&gt;/</code>。予定、実績、検査記録を照合し、保存済みのデータから CSV と HTML を再生成する。<a href="../bench/applications/README.md">実行コマンドと再開方法</a></p>
+</section><section id="specs"><h2>詳細仕様と完了記録</h2>
+<p class="muted">各項目を開くと計画書の本文を読めます。リポジトリ内の関連文書へのリンクは元の配置を前提とします。</p>@SECTIONS@</section>
+</main><footer>EffectSTM　·　アプリケーション評価　　<a href="#top">先頭に戻る ↑</a></footer>
+<script>
+function reveal(){const d=document.getElementById(location.hash.slice(1));if(d&&d.tagName==='DETAILS'){d.open=true;d.scrollIntoView()}}
+addEventListener('hashchange',reveal);reveal();
+let opened=[];addEventListener('beforeprint',()=>{opened=[...document.querySelectorAll('details:not([open])')];opened.forEach(d=>d.open=true)});
+addEventListener('afterprint',()=>opened.forEach(d=>d.open=false));
+</script></body></html>

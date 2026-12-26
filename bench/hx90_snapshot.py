@@ -48,8 +48,8 @@ def cgroup_limits(group, errors):
     return limits
 
 
-def snapshot():
-    report = hx90.check()
+def snapshot(*, clocksource="tsc"):
+    report = hx90.check(clocksource=clocksource)
     errors = report["errors"]
     proc = hx90.ROOT / "proc"
     devices = hx90.ROOT / "sys"
@@ -99,8 +99,13 @@ def snapshot():
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--expect-clocksource", choices=("tsc", "hpet", "acpi_pm"), default="tsc")
+    args = parser.parse_args()
     try:
-        result = snapshot()
+        result = snapshot(clocksource=args.expect_clocksource)
     except (OSError, ValueError) as exc:
         result = {"ok": False, "errors": [str(exc)]}
     print(json.dumps(result, indent=2, sort_keys=True))
