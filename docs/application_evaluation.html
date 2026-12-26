@@ -67,13 +67,13 @@ footer{margin-top:3em;padding:1em 0 3em;border-top:1px solid var(--line)}
 </g><g fill="#71e4c5">
 <circle cx="18" cy="195" r="10"/><circle cx="142" cy="195" r="10"/><circle cx="202" cy="195" r="10"/><circle cx="326" cy="195" r="10"/>
 </g><g fill="#ffa987"><circle cx="81" cy="136" r="10"/><circle cx="265" cy="136" r="10"/></g></svg></div></header>
-<nav aria-label="目次"><div><a href="#questions">問い</a><a href="#design">入力と配置</a><a href="#criteria">参加条件</a><a href="#protocol">計時と保存</a><a href="#specs">詳細仕様</a></div></nav>
+<nav aria-label="目次"><div><a href="application_results.html">実測結果を見る →</a><a href="#questions">問い</a><a href="#design">入力と配置</a><a href="#criteria">参加条件</a><a href="#protocol">計時と保存</a><a href="#followup">追加実験</a><a href="#specs">詳細仕様</a></div></nav>
 <main><section id="questions"><h2>何をもって比較できるとするか</h2>
 <div class="cards"><article><span class="tag">H1 → H2　/　HONEYCOMB</span><h3>同じ品質までの時間</h3>
 <p>三角形 2 枚の接続を一度に更新する。失敗時に面属性が残ることを確認し、上流のメッシュ改善工程に組み込む。</p>
 <p>候補探索、変換、再走査を含める。初めから目標を満たす入力と、走査上限で未達の入力を別に数える。</p></article>
 <article><span class="tag">G1 → G2 → G3　/　GRAPH</span><h3>同じ抽選での並列化</h3>
-<p>同じ頂点を使う候補の順序を保ち、各候補の応答と最終状態を逐次版と照合する。段階分けや同期にかかった時間も測る。</p>
+<p>初期状態から終了までの 1 回のシミュレーションを「軌道」と呼ぶ。同じ頂点を使う候補の順序を保ち、各候補の応答と最終状態を逐次版と照合する。段階分けや同期も計時する。</p>
 <p>外部ツールでは独立乱数を使う。単一軌道の所要時間と独立した複数軌道の処理率を別々に見る。</p></article>
 <article><span class="tag">共通　/　SS-STM</span><h3>版を共有する効果</h3>
 <p>同一バイナリで自動推論、セル別管理、恒等表を比較する。実効方式と共有群数、対象語数を残す。</p>
@@ -82,16 +82,17 @@ footer{margin-top:3em;padding:1em 0 3em;border-top:1px solid var(--line)}
 <div class="scroll"><table><thead><tr><th>対象</th><th>規模と形状</th><th>変える条件</th><th>終了条件</th></tr></thead>
 <tbody><tr><td>H1　操作</td><td>32²・128²・512² 区画<br>規則格子と内点をずらした格子</td><td>一様、中央に 80% 集中、近傍非重複</td><td>固定候補列を処理</td></tr>
 <tr><td>H2　改善</td><td>格子と留保した不規則な三角形分割 128²</td><td>上流の辺反転と SS-STM。走査ごとに候補を再生成</td><td>辺長の許容差超過量が初期の 70% 以下、または 5 走査。規則格子は初期達成</td></tr>
-<tr><td>実アプリ</td><td>上流 remesh の shape.vtk · 境界 88 点</td><td>1 コアで元の処理と SS 自動・セル別。出力地図と属性を照合</td><td>緩和・分割・縮約を含め 2 周、CMAP 出力</td></tr>
+<tr><td>実アプリ</td><td>上流 remesh の shape.vtk · 境界 88 点</td><td>1 コアで元の処理と SS 自動・セル別。出力メッシュと属性を照合</td><td>緩和・分割・縮約を含め 2 周、CMAP 出力</td></tr>
 <tr><td>G　意見</td><td>64・1,024・16,384 頂点<br>環、星に 1 辺を追加</td><td>張り替え確率 0・½・1</td><td>離散 100N 回、連続 λ = N・T = 100</td></tr>
 <tr><td>G　ポリマー</td><td>同じ 3 規模、初期は半数遊離</td><td>直鎖、左右分岐。根 1 個または N/16 個</td><td>結合・解離定数各 1、T = 100</td></tr>
 </tbody></table></div>
 <div class="cards"><article><span class="tag">予定行数　/　内部比較</span>
-<div class="scroll"><table><thead><tr><th>段階</th><th>Honeycomb</th><th>グラフ</th></tr></thead><tbody><tr><td>短縮試験</td><td>106</td><td>128</td></tr><tr><td>予備 2 回</td><td>1,236</td><td>2,880</td></tr><tr><td>本番 6 回の候補</td><td>3,804</td><td>8,640</td></tr><tr><td>遅延診断</td><td>60</td><td>192</td></tr></tbody></table></div>
-<p class="muted">予備の結果で本番への参加を決める。B の選定、逐次照合と外部比較は別に記録する。この表は予定件数を示す。</p></article>
+<div class="scroll"><table><thead><tr><th>段階</th><th>Honeycomb</th><th>グラフ</th></tr></thead><tbody><tr><td>短縮試験</td><td>106</td><td>128</td></tr><tr><td>予備 2 回</td><td>1,236</td><td>2,880</td></tr><tr><td>本番 6 回</td><td>3,804</td><td>8,640</td></tr><tr><td>遅延診断</td><td>60</td><td>192</td></tr></tbody></table></div>
+<p class="muted">別枠で本番は上流 remesh 18 件、G3 840 件。全体で 13,302 件。候補数の選定、逐次照合と診断は本番に含めない。</p></article>
 <article><span class="tag">CPU　/　HX90</span><h3>制御に 1 コア、測定に最大 7 コア</h3>
 <p>Ryzen 9 5900HX の SMT を無効にし、制御を CPU 0 に置く。測定用の 2、4、6、8、10、12、14 を先頭から 1・3・5・7 個使う。</p>
 <p>入力ごとに順序を巡回し、次の反復は逆順にする。1 ワーカーの逐次版を同じ入力の対照にする。</p></article></div>
+<p class="note">予備 4,402 件から見積もった本番の計測時間は約 49 分、JSONL は約 40 MB。24 対の時間比の中央値が 1.010 となり、G2 の B は 1,024 に固定した。<a href="../bench/applications/verification.md#予備測定と本番条件">予備測定と本番条件</a></p>
 </section><section id="criteria"><h2>性能比較への参加条件</h2>
 <ol><li><b>操作の照合</b>　面属性を外した直後や再接続中に中止させる。部分更新が残らず、同じ作業領域で次の操作が成功することを調べる。</li>
 <li><b>確率の検算</b>　3 頂点の意見モデルで張り替え 1/12、模倣 1/2、無変更 5/12。最初の変化が張り替えとなる確率は 1/7、平均待ち時間は 12/7。ポリマーの例では結合が先の確率は直鎖 1/3、分岐 3/5。</li>
@@ -106,9 +107,17 @@ footer{margin-top:3em;padding:1em 0 3em;border-top:1px solid var(--line)}
 短い区間は別実行で TSC を使い、HPET を基準に校正する。最大常駐量と、共有ストア・候補・各ワーカーのログやスタックの上限を区別する。</article></div>
 <p>各起動は 120 秒、仮想アドレス空間は各プロセス 12 GiB を上限とする。予備は 211・223、本測定は 1009・1013・1019・1021・1031・1033 を基本 seed にする。外部方式と同時実行する軌道の seed は方式・軌道ごとにずらす。</p>
 <p>保存先は <code>results/applications/&lt;run-id&gt;/&lt;対象&gt;/</code>。予定、実績、検査記録を照合し、保存済みのデータから CSV と HTML を再生成する。<a href="../bench/applications/README.md">実行コマンドと再開方法</a></p>
+</section><section id="followup"><h2>本測定後に加えた二つの比較</h2>
+<p>下記は本測定 13,302 件の集計から分ける。入力と方式は個別の予定表に固定する。</p>
+<div class="cards"><article><span class="tag">固定された結合</span><h3>Issue #41 を同じ HX90 で追試</h3>
+<p>65,536・100 万セルの直線上に事前生成した 400 万要求を与える。左端が同じ結合の順序を保ち、各応答と全セルを照合する。元の 32 ビット版、現行 32・64 ビット版で 5 シード、全 750 件。</p>
+<p>振り分けと実行の時間、入力生成と全照合を含む時間を分ける。<a href="application_results.html#issue41">固定結合の結果</a></p></article>
+<article><span class="tag">動的な親子関係</span><h3>同一軌道の分担を変更</h3>
+<p>直鎖・分岐の 12 入力に対し、抽選・更新・記録を別コアに置く方法と、同じユニットに触れ得る候補をまとめる方法を比較する。1,024 件単位で順序を維持する。</p>
+<p>逐次照合 372 件、予備 744 件、実測 2,232 件。1 軌道に最大 7 コア。対照を含め 31 通りを同じ seed で測る。<a href="application_results.html#flow">分担を変えた結果</a></p></article></div>
 </section><section id="specs"><h2>詳細仕様と完了記録</h2>
-<p class="muted">各項目を開くと計画書の本文を読めます。リポジトリ内の関連文書へのリンクは元の配置を前提とします。</p><details id="common"><summary>共通の手順と完了条件</summary><p><strong>状態　比較用プログラムを実装し、操作と分布を照合済み。</strong>
-<a href="../docs/application_evaluation.html">実験計画 HTML</a> ｜ <a href="../bench/applications/README.md">再現手順</a> ｜ <a href="../bench/applications/verification.md">検査の記録</a></p>
+<p class="muted">各項目を開くと計画書の本文を読めます。リポジトリ内の関連文書へのリンクは元の配置を前提とします。</p><details id="common"><summary>共通の手順と完了条件</summary><p><strong>状態　HX90 の本測定 13,302 件を照合し、未達・試行上限を含め集計済み。</strong>
+<a href="../docs/application_evaluation.html">実験計画 HTML</a> ｜ <a href="../docs/application_results.html">実測結果 HTML</a> ｜ <a href="../bench/applications/README.md">再現手順</a> ｜ <a href="../bench/applications/verification.md">検査の記録</a></p>
 <div class="scroll"><table>
 <thead>
 <tr>
@@ -169,17 +178,21 @@ footer{margin-top:3em;padding:1em 0 3em;border-top:1px solid var(--line)}
 <td>MØD と KaSim ごとに共通モデル、率、観測時刻、比較可能な範囲を判定する</td>
 </tr>
 <tr>
-<td>[ ]</td>
-<td>予備測定</td>
+<td>[x]</td>
+<td><a href="../bench/applications/verification.md#%E4%BA%88%E5%82%99%E6%B8%AC%E5%AE%9A%E3%81%A8%E6%9C%AC%E7%95%AA%E6%9D%A1%E4%BB%B6">予備測定</a></td>
 <td>各対象で下記の計時、結果検査、打切り、再集計を短縮入力で試し、費用と本番条件を確定する</td>
 </tr>
 <tr>
-<td>[ ]</td>
-<td>本測定と報告</td>
+<td>[x]</td>
+<td><a href="../docs/application_results.html#replay">本測定と報告</a></td>
 <td>対象ごとに予定と実績を照合し、欠測・未完了を含む比較表、図、再現手順を保存する</td>
 </tr>
 </tbody>
 </table></div>
+<p>実行 ID の接頭辞は <code>hx90-app-02</code>。本測定後に
+<a href="../docs/application_results.html#issue41">固定結合の追試</a>と
+<a href="../docs/application_results.html#flow">動的ポリマーの分担方法の比較</a>を追加した。
+これらは本測定に合算していない。</p>
 <p>H と G は独立に進める。縮約版のみ、外部ツールの一方のみ、共通モデルの一部のみで終わった場合は、
 達成した段階と未評価の組を明記する。性能の改善は実験完了の条件にしない。</p>
 <h2>比較時に固定する条件</h2>
@@ -400,7 +413,8 @@ ID を正規化した後の接続と属性、失敗理由を確認する。境�
 <ul>
 <li>[x] <a href="../bench/applications/verification.md#h1-%E3%81%A8-h2">H1 の小入力、失敗注入、逐次再生</a>に合格し、方式ごとに処理件数が一致する。適用不能な入力と理由を保存した。</li>
 <li>[x] <a href="../bench/applications/verification.md#h1-%E3%81%A8-h2">H2 で上流の呼出し経路、組込み差分、変換費用と出力品質</a>を検査した。元の実装と同じ目標で到達・未達を判定できる。</li>
-<li>[ ] 入力別に品質と経過時間の曲線、成功反転毎秒と棄却率、メモリと版共有の適用範囲を再集計できる。</li>
+<li>[x] <a href="../docs/application_results.html#mesh">入力別の到達時間と品質</a>、成功反転毎秒と棄却率、メモリと<a href="../docs/application_results.html#versions">版共有の適用範囲</a>を再集計できる。
+<code>results/applications/hx90-app-02-full/honeycomb/</code> に走査ごとの <code>quality.csv</code> と曲線を、同じ実行 ID の <code>remesh/</code> に上流アプリの 18 回を保存した。</li>
 </ul>
 <p>辺の分割・縮約による領域の増減、3 次元 Delaunay 分割の長い探索は次段階とする。</p>
 </details><details id="rules"><summary>確率モデルと依存順の仕様</summary><p><a href="#graph">評価計画</a>に入力規模、MØD・KaSim との分布照合、性能の判定と完了条件をまとめた。</p>
@@ -866,10 +880,14 @@ N を増やしても結合率は高々 1、解離率も高々 1 である。こ�
 <h2>成果物と判定</h2>
 <ul>
 <li>[x] <a href="../bench/applications/verification.md#g1-%E3%81%A8-g2">G1 の入力、状態別の遷移表、手計算の照合結果</a>を保存した。無変更と吸収を区別できる。</li>
-<li>[ ] G2 の候補列を再生でき、各方式・ワーカー数で逐次版との差が 0 件。失敗注入直後の再利用も検査した。</li>
-<li>[ ] G3 の各ツールで実装可能な規則と制約、理論値と観測区間、未判定条件を示した。判定を通った組だけで性能を比較した。</li>
-<li>[ ] モデルごとに規模と実時間・メモリ、並列度と高速化率、時刻と状態の分布を再集計できる。</li>
+<li>[x] <a href="../bench/applications/verification.md#%E4%BA%88%E5%82%99%E6%B8%AC%E5%AE%9A%E3%81%A8%E6%9C%AC%E7%95%AA%E6%9D%A1%E4%BB%B6">G2 の候補列を再生</a>でき、各方式・ワーカー数で完了した軌道の逐次版との差が 0 件。失敗注入直後の再利用も検査した。</li>
+<li>[x] G3 の各ツールで実装可能な規則と制約、<a href="../docs/application_results.html#distribution">理論値と観測区間</a>、未判定条件を示した。<a href="../docs/application_results.html#tools">判定を通った 15 組</a>だけで性能を比較した。</li>
+<li>[x] モデルごとに規模と実時間・メモリ、<a href="../docs/application_results.html#graph">並列度と高速化率</a>、時刻と状態の分布を再集計できる。
+<code>results/applications/hx90-app-02-full/{graph,external}/</code> と <code>results/applications/g3-20261226/graph/</code> に記録を保存した。</li>
 </ul>
+<p>本測定後に、<a href="../docs/application_results.html#issue41">Issue #41 の固定結合</a>と
+<a href="../docs/application_results.html#flow">G2 ポリマーの役割分担・成分分割</a>を別に測った。
+後者は逐次確率過程と候補順の記録を保ち、組の区切りと実行方法を変更している。</p>
 </details></section>
 </main><footer>EffectSTM　·　アプリケーション評価　　<a href="#top">先頭に戻る ↑</a></footer>
 <script>

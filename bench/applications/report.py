@@ -109,6 +109,15 @@ def aggregate(rows, clocks=None, timings=True):
         measured = [p for p in group if p["status"] == "ok" or
                     (p["case"] == "h1" and p["status"] == "retry_limit")]
         entry["measured"] = len(measured)
+        # Totals over recorded requests include incomplete graph trajectories.
+        limits = [p["retry_limits"] for p in group if p.get("retry_limits") is not None]
+        entry["limit_runs"] = status["retry_limit"] if limits else None
+        entry["limit_requests"] = sum(limits) if limits else None
+        observed = [p["observed_processes"] for p in group if "observed_processes" in p]
+        if observed:
+            entry["observed_processes_min"] = min(observed)
+            entry["observed_processes_max"] = max(observed)
+            entry["rss_observations"] = sum(p.get("group_rss_mib") is not None for p in group)
         for field in ("wall_ms", "rss_mib"):
             entry["observed_"+field] = stats(p.get(field) for p in group)[0]
         for metric in METRICS:
@@ -190,7 +199,7 @@ def report(plan, rows, summary, points, curves):
         cells = [display(d), d["method"], str(n), f'{d["ok"]}/{d["planned"]}', d["measured"], d["wall_ms"],
                  d["process_ms"], d["rss_mib"], d["group_rss_mib"], d["baseline_ratio"], d["speedup_ratio"],
                  d["cell_ratio"], d["changes"], d["trajectories_s"] if target == "external" else d["changes_s"],
-                 d["rejection_pct"], d["retry_limits"], d["p99_ns"], d["groups"], d["group_words"],
+                 d["rejection_pct"], d["limit_runs"], d["limit_requests"], d["p99_ns"], d["groups"], d["group_words"],
                  d["observed_wall_ms"], d["observed_rss_mib"], d["reasons"]]
         body.append(f'<tr {attrs}>' + "".join(
             f'<td class="{"numeric" if i>1 else ""}">{number(x)}</td>' for i,x in enumerate(cells)) + "</tr>")
@@ -234,12 +243,12 @@ header>div{{grid-template-columns:1fr}}.bars{{display:grid;gap:.5em}}.bar{{displ
 <div id="plotbody" class="bars"></div>{quality}<p class="muted">棒は集計対象の中央値。— は未完了または適用外。数字は使用コア数。</p></div></section>
 <section id="grid"><h2>条件別の結果</h2><label>方式<select id="methods"><option value="">すべて</option>{''.join(f'<option>{s}</option>' for s in methods)}</select></label>
 <label><input type="checkbox" id="limit" checked>図と同じ入力だけ表示</label>
-<p class="muted">表は横にスクロールできます。末尾の観測値は未達・初期達成・上限到達も含む、記録のある実行の中央値です。</p>
-<div class="scroll"><table><thead><tr>{''.join(f'<th>{s}</th>' for s in ('入力', '方式','コア','完了','集計数','全体 ms','処理 ms','RSS MiB','群 RSS MiB','対照比','1 人比','セル別比','変更数',unit,'棄却 %','上限件数','p99 ns','群','共有語','観測 ms','観測 MiB','終了理由別件数'))}</tr></thead>
+<p class="muted">表は横にスクロールできます。上限ありは該当する実行数、上限要求計は中断までに記録した要求も含む総数です。末尾の観測値は未達・初期達成・上限到達も含む、記録のある実行の中央値です。</p>
+<div class="scroll"><table><thead><tr>{''.join(f'<th>{s}</th>' for s in ('入力', '方式','コア','完了','集計数','全体 ms','処理 ms','RSS MiB','群 RSS MiB','対照比','1 人比','セル別比','変更数',unit,'棄却 %','上限あり','上限要求計','p99 ns','群','共有語','観測 ms','観測 MiB','終了理由別件数'))}</tr></thead>
 <tbody>{''.join(body)}</tbody></table></div></section>
 <section id="method"><h2>集計方法と限界</h2>
 <p>対照は {baseline}。同じ条件・反復が両方とも正常完了した場合に、対照の時間を対象の時間で割った。1 人比は同じ方式で 1 人 ÷ P 人、セル別比はセル別 ÷ 自動。1 を超えると対象が速い。倍率の中央値、四分位点と対の数は summary.csv にある。</p>
-<p>全体は起動から終了までの RAW 単調時計。初期化、変換、最小出力、実行中の整合性確認を含む。RSS は Linux が報告した子孫のうち最大の単一プロセスのピークで、別実行の群 RSS は約 1 ms 間隔で子孫の VmRSS を合算した標本最大値。共有ページの重複と短時間のピークの見逃しを含む。処理時間、初期化時間、診断は分けて記録した。</p>
+<p>全体は起動から終了までの RAW 単調時計。初期化、変換、最小出力、実行中の整合性確認を含む。RSS は Linux が報告した子孫のうち最大の単一プロセスのピークで、別実行の群 RSS は約 1 ms 間隔で子孫の VmRSS を合算した標本最大値。共有ページを重複して数え、短いピークや一部のプロセスを観測できない場合がある。最大観測プロセス数は samples.csv の observed_processes に記録した。処理時間、初期化時間、診断は分けて記録した。</p>
 <p>H1 の競合入力では成功した反転数が異なり得る。H2 で初期達成または目標未達の場合は到達時間の比較から外した。グラフ内部では軌道を照合し、外部比較では同時に実行する独立軌道数をコア数に合わせた。外部の乱数列は実装ごとに異なる。適用外の説明と未完了点は samples.csv を参照。</p>
 <p>遅延診断の校正・検査費は全体時間に含まれる。診断と逐次照合の時間は高速化の判定に使わない。適用できない欄は — または NA。</p>
 <p>実装 <code>{escape(med["binding"]["revision"])}</code>　予定ハッシュ <code>{plan["checksum"]}</code></p>

@@ -21,6 +21,8 @@ for name in graph instruments honeycomb remesh
 do
   sha256sum -c "results/applications/audit-new/$name/evidence.sha256"
 done
+HONEYCOMB_EVAL=target/application-build/release/honeycomb-eval python3 -B bench/applications/honeycomb/check_cli.py 4
+GRAPH_EVAL=target/application-build/release/graph-eval python3 -B bench/applications/graph/check.py --cpus 2,4,6,8,10,12,14 --large
 python3 -B -m unittest discover -s bench -q
 python3 -B -m bench.applications.plan
 ```
@@ -84,7 +86,7 @@ python3 -B bench/hx90_snapshot.py --expect-clocksource hpet
 この設定は 1 件ごとの 120 秒の打切りを変更しない。
 
 ```sh
-id=hx90-app-01
+id=hx90-app-02
 for stage in smoke batch verify memory pilot full diagnostic
 do
   python3 -B -m bench.applications.campaign "$id" "$stage" replay
@@ -101,3 +103,76 @@ cmp "$dir/report.html" /tmp/graph-replay/report.html
 対照比・1 人比・セル別比の定義は各 HTML にある。NA は欠測または適用外。未完了・初期達成の各観測点も
 `samples.csv` に保存する。`summary.csv` の prob は 2 倍した整数値、時間は各列の接尾辞の単位で、
 倍率の四分位点は線形補間（inclusive）を使う。
+
+## 保存結果を開く
+
+今回の [総合結果 HTML](../../docs/application_results.html) はネットワークなしで図・表を表示できる。
+[検証記録](verification.md)に測定リビジョンと確認範囲を記載した。
+下表はローカルの `results/applications/` を起点とする。元記録はリポジトリの既定どおり Git 管理外。
+ブランチだけを取得した場合は、総合結果 HTML と計画を閲覧できる。再集計には元記録を同じ相対パスへ置く。
+
+| 保存先 | 内容 |
+|---|---|
+| `hx90-app-02-full/{honeycomb,remesh,graph,external}/` | 全 13,302 起動組。予定表、実績、環境、全点と集計 CSV、個別 HTML。Honeycomb の走査別品質曲線を含む |
+| `g3-20261226/graph/` | 分布・多重度・遷移率の判定と入力別の標本、参加表 |
+| `hx90-app-02-issue41/line/` | [#41 の元の実装と現行 2 版](issue41/README.md)、750 回 |
+| `hx90-app-02-flow/{verify,pilot,full}/` | [1 軌道の処理を分ける追加実験](flow/README.md)、全件照合 372・予備 744・実測 2,232 回 |
+| `hx90-app-02-summary/` | `runs.csv` に 18 組の照合、`comparisons.csv` に時間比・処理率と資源差、`widths.csv` に段階幅、`throughput.csv` に独立軌道の処理率比、`cdf.csv` と `waiting.csv` に分布 |
+| `hx90-app-02-evidence.tar.xz` | 使用した記録・監査資料・検査ログのアーカイブ。外部バイナリ、ターゲットディレクトリ、上流ツール一式は含まない |
+
+`bash bench/applications/replay.sh` で、今回の計画・報告・両追試の CSV と HTML を一括照合する。
+外部検査には当時の G3 環境と実行ファイル、時計の再検査には計測器が必要。
+元記録と `hx90-app-02-summary/SHA256SUMS` がある測定環境では次のコマンドで集計とアーカイブを照合できる。
+
+```sh
+set -eu
+sha256sum -c --quiet bench/applications/hx90-app-02.sha256
+python3 -B -m bench.applications.overview --verify
+python3 -B -m bench.applications.bundle --verify
+```
+
+[固定した入力と詳細表のハッシュ](hx90-app-02.sha256)で、他の測定に今回の所見が付くのを防ぐ。
+`overview` は観測記録から比較・分布・図を作り、今回の実行に対応した日本語の所見と組み合わせる。
+`bundle` は初回だけ `--verify` を外して実行し、既存のアーカイブや `hx90-app-02-summary/SHA256SUMS` を上書きしない。
+`--verify` で各ファイルとアーカイブ内の全項目を読み直す。機器名やビルド時の絶対パスなど、ホスト固有の情報を記録している。
+別の実行 ID を使う場合、対象別の HTML・CSV を再生成するコマンドは前節の `campaign ... replay` と `runner summarize` を使う。
+
+### 測定用バイナリがない場合
+
+このブランチを別の空の作業場所に展開し、リポジトリ直下の `results/applications/` に
+`hx90-app-02-evidence.tar.xz` を置く。次の手順は Linux の Python 3.12 標準ライブラリで動く。
+まず[アーカイブのハッシュ](hx90-app-02-archive.sha256)を照合し、元ファイルがあれば上書きを止める。
+
+```sh
+set -eu
+sha256sum --check bench/applications/hx90-app-02-archive.sha256
+tar --no-same-owner --keep-old-files -xJf results/applications/hx90-app-02-evidence.tar.xz
+sha256sum --check --quiet bench/applications/hx90-app-02.sha256
+python3 -B -S -m bench.applications.overview --verify
+```
+
+総合 HTML と 6 つの総合 CSV を一時ディレクトリで再生成し、保存済みのファイルとバイト単位で照合する。
+各ツールによる遷移率の再計算と TSC からの遅延の再計算は、前述の一括照合で行う。
+
+### CSV の読み方
+
+- 各集計の `limit_runs` は試行上限を 1 件以上含む実行数、`limit_requests` は中断までの該当要求数の合計。
+  通常の `retry_limits` 列は時間集計と同じ母集団の中央値で、途中で停止した G2 は含まない。
+- 群 RSS の診断は `observed_processes_min`・`observed_processes_max` で各実行中の最大観測プロセス数の範囲、
+  `rss_observations` で RSS のある実行数を確認できる。軌道ごとに複数のプロセスを使う方式もある。
+- SS 自動を基準とした比較 CSV の `*_delta` は自動 − 対照。時間・RSS の倍率は対照 ÷ 自動、
+  処理率は自動 ÷ 対照。独立軌道の処理率比は同じ方式の同時起動時 ÷ 1 本ずつ実行したとき。
+  各比は同じ初期状態と反復を使った組から求める。メモリ専用実行から時間比を作らない。
+
+## 時計の負荷と実行環境の追加検査
+
+次の検査は他の実行を止め、専用起動とビルドの完了後に実行する。CPPC の入力は本測定の予備と同じ分岐。
+空の区間は監査した graph-eval のリンクマップにある計測器を使う。追加の出力先は新しい名前にする。
+
+```sh
+set -eu
+python3 -B -m bench.applications.cppc results/applications/hx90-new-cppc.json
+python3 -B -m bench.applications.overhead --link-map results/applications/audit-new/graph/link.map \
+    --output results/applications/hx90-new-empty.json
+python3 -B -m bench.applications.overhead --verify --output results/applications/hx90-new-empty.json
+```

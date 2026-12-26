@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Honeycomb と確率的グラフ書き換えの実測結果 ｜ EffectSTM</title>
+<style>@STYLE@
+header h1{font-size:clamp(1.9em,3.6vw,2.85em)}
+header aside{border-left:1px solid #779499;padding-left:1.7em;line-height:1.65}
+header aside strong{display:block;font-size:2.1em;line-height:1.3;letter-spacing:-.02em}
+header aside span{color:#aee9dc;font-size:.88em}
+.sub{font-size:1.07em}
+td:not(:first-child){white-space:nowrap;text-align:right}
+.scroll td:first-child{min-width:9em}
+td.callout{background:#d7f2ea!important;font-weight:700}
+.details-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(255px,100%),1fr));gap:1em}
+.details-list div{border-left:2px solid #79b7ad;padding-left:1em}
+.details-list a{margin-right:1em}
+#bars{display:grid;gap:.35em;margin:1.4em 0}
+.line{display:grid;align-items:center;grid-template-columns:9em minmax(2em,1fr) 5em 3em;gap:.6em;font-size:.92em}
+.line strong,.line small{text-align:right}
+.line .track,.line .track span{display:block;position:relative;height:14px;background:#e8efee;border-radius:2px}
+.line .track span{background:#557b90}
+.line .track span.auto{background:#007560}
+.line .track i{position:absolute;top:-3px;height:20px;width:1px;background:#263e43}
+#cdf{width:100%;max-width:840px;display:block;margin:1em auto}
+#cdf text{font-size:16px;fill:#223e4a}
+#cdf-legend{text-align:center;font-weight:bold}
+[hidden]{display:none!important}
+@media(max-width:720px){header aside{border:0;padding:.9em 0 0}header aside strong{font-size:1.7em}
+.line{grid-template-columns:7.6em minmax(2em,1fr) 4.4em 2.6em;gap:.35em;font-size:.84em}.line .track,.line .track span{height:12px}#cdf text{font-size:24px}}
+@media print{header aside{border:none;padding:0}header aside span{color:#111}.scroll{overflow:auto}#bars{break-inside:avoid}}
+</style>
+</head>
+<body id="top">
+<header><div><div><span class="kicker">EFFECTSTM　/　RQ2　/　アプリケーション評価</span>
+<h1>辺反転の移植費用と<br>単一軌道の並列性能</h1>
+<p>Honeycomb の上流アプリ、合成メッシュ、確率的グラフの 3 モデルを HX90 で測定。外部比較では入力ごとに遷移率と分布を確認した。</p>
+</div><aside>@HEADLINE@</aside></div></header>
+<nav aria-label="目次"><div><a href="#answer">結論</a><a href="#explore">条件別の図</a><a href="#mesh">Honeycomb</a><a href="#graph">単一軌道</a><a href="#issue41">#41</a><a href="#flow">追加実験</a><a href="#tools">外部比較</a><a href="#distribution">分布</a><a href="#versions">版共有</a><a href="#clock">計時</a><a href="#replay">記録と再現</a><a href="application_evaluation.html">計画</a></div></nav>
+<main>
+<section id="answer"><h2>二つの問いへの回答</h2>@ANSWERS@
+<p class="muted">時間比は同じ入力・反復の対照時間 ÷ 対象時間。1 を超えると対象が速い。各条件の中央値と第 1・第 3 四分位点を示す。比較対は双方が完了した場合に限り、入力をまたいで倍率を平均しない。#41 のみ元の報告に合わせて時間中央値の比を使う。</p>
+</section>
+<section id="explore"><h2>測定条件を選んで比べる</h2>
+<div class="panel"><label>対象<select id="scope"></select></label>
+<label>入力<select id="input"></select></label>
+<label>指標<select id="metric"></select></label>
+<div id="bars"></div>
+<p id="readout" class="muted"></p>
+<p class="muted">方式名の隣の数は使用コア数。緑は SS 自動。時間は条件別の中央値で、倍率の縦線は 1 倍の位置。上限の件数は中断を含む合計。未完了分も含む測定値は下部の全測定点から確認できる。</p>
+<noscript>条件を切り替えるには JavaScript を有効にしてください。主要な数値は以下の表にあります。</noscript></div>
+</section>
+<section id="mesh"><span class="tag">HONEYCOMB　/　H1・H2</span><h2>どこまで同じメッシュを作れたか</h2>
+<p>上流 Honeycomb 0.12.0 の remesh と、上流の辺反転を呼ぶ評価ループを分けて測った。どちらも元の実装は fast-stm 0.7.1。実アプリは入力から出力までの再現性、評価ループは目標に達するまでの時間を調べる。</p>
+@MESH@
+<h3>移植に必要だった変更</h3>
+<p>手書きの取引定義は 58 行。同期と格納は取引を含む 158 行と比較用の 111 行、表現・生成・幾何判定・検査は 395 行、上流カーネル呼出しは 150 行。3 容量の取引を展開した Rust は合計 7,579 行。行数は空行・コメントを含む。</p>
+<p>上流アプリには 14 行を追加し、232 行の変換処理を組み込んだ。辺反転の前後に利用者を止め、別表現へ移してから戻す。実アプリで使えるのは f64、使用 dart 数 131,072 以下、上流の 3 種のアンカー。分割・縮約などは元の処理を引き続き使う。<a href="../bench/applications/honeycomb/README.md">実装範囲とソース</a></p>
+</section>
+<section id="graph"><span class="tag">GRAPH　/　G1・G2</span><h2>抽選結果を保つ並列化の効果</h2>
+<p>社会モデルは離散 100N 回と連続時刻 100 まで、ポリマーは連続時刻 100 まで実行した。候補の乱数は再試行の外で固定し、同じ頂点を触る候補の順序を保った。独立の逐次モデルと比較し、途中で止まった軌道を速度比から除外した。</p>
+@GRAPHS@
+<p>1 組 B 件の段階分けは O(B)、頂点表の空間は O(N)。社会モデルの辞書処理は 1 件 O(log N)。一つの頂点に集中すると B 段階まで直列化する。候補ごとに 36 バイトを順番にハッシュ化する時間も含む。<a href="../bench/applications/graph/README.md">候補の再生と計算量の根拠</a></p>
+</section>
+<section id="issue41"><span class="tag">追加実験 1　/　固定結合</span><h2>Issue #41 ではなぜ速くなったのか</h2>@ISSUE@
+<a href="#explore" data-series="#41">図でセル数・版幅・計時区間を切り替える ↑</a></section>
+<section id="flow"><span class="tag">追加実験 2　/　動的ポリマー</span><h2>同じ抽選で分担方法を変える</h2>@FLOW@
+<a href="#explore" data-series="動的ポリマー">図で規模・担当数・比較対象を切り替える ↑</a></section>
+<section id="tools"><span class="tag">MØD・KASIM　/　G3</span><h2>同じ確率過程での所要時間と処理率</h2>
+<p>外部ツールでは方式ごとに独立な乱数を使った。同じモデル・初期状態・終了時刻の実行同士を対応させる。MØD の Python 起動、KaSim のモデル生成と起動、内部版の候補ハッシュなど、実装ごとの全工程を含む。</p>
+@EXTERNAL@
+<p class="note warn">大きな社会グラフの外部比較は p=0 に限定。動的な張り替えを外部で照合できたのは 3 頂点の例。MØD 分岐は N=64 の予備で 10 秒に達した。N=16,384 の追加試験は 24 件中 21 件が 3 秒で打切り、残りも 1 標本 350 ms の取得予算を超えた。これらの条件では倍率を推定しない。</p>
+</section>
+<section id="distribution"><h2>遷移率と分布の照合</h2>
+@DISTRIBUTION@
+<div class="panel"><label>入力<select id="cdf-model"></select></label><label>観測量<select id="cdf-metric"></select></label><label>時刻<select id="cdf-time"></select></label>
+<svg viewBox="0 0 775 365" id="cdf" role="img" aria-label="経験累積分布"></svg>
+<div id="cdf-legend"></div><p class="muted" id="cdf-note"></p></div>
+<p>大規模の主指標は意見 1 の人数または遊離数。2 標本に DKW 不等式と多重比較の補正を適用し、時刻 1・10・100 ごとに累積分布の最大差の同時信頼上限が 0.22 以下かを調べた。副指標は参考値。これらの検査で全軌道分布の同一性は保証できない。</p>
+</section>
+<section id="versions"><h2>版共有の自動推論はどこに効いたか</h2>
+<p>SS 自動、セル別、恒等表を同じ取引・データ配置で比較。恒等表は全セルを別々の版に割り当て、共有群を扱うバックエンドの費用を分ける。同じ初期状態で始めても H2 の更新後の候補は変わり得る。</p>
+@VERSIONS@
+<p>共有ストアはグラフの頂点数 N または格子の区画数に対して線形。ログ容量 R、W、ワーカー P 人で作業領域は O(P(R+W))。線形ログ探索と再検証は 1 試行 O((R+W)²)、1 要求は最大 8 試行。グラフの構築用スタックは 128 MiB、合成メッシュは 2 GiB、アプリ変換用は 256 MiB を仮想予約する。予約量と実測 RSS は区別した。</p>
+</section>
+<section id="clock"><h2>時計と実行条件</h2>
+<p>全工程は監督プロセスで CLOCK_MONOTONIC_RAW を使用した。OS の clocksource は HPET。起動前と終了後に clocksource を照合し、測定区間の前後で起動 ID と設定、カーネルの時計切替記録を確認した。別実行の要求遅延はワーカーごとに TSC を HPET 基準で校正した。</p>
+@TIMING@
+<p>最大 RSS は Linux の ru_maxrss による子孫のうち最大の単一プロセスのピーク。外部比較の群 RSS は別実行で約 1 ms ごとに監督下の子孫の VmRSS を合算した最大標本。共有ページを重複して数える場合や短いピークを逃す場合がある。</p>
+</section>
+<section id="replay"><h2>検証と再現</h2>
+@REPLAY@
+<div class="details-list">@LINKS@</div>
+<h3>集計結果を再現する</h3>
+<p>同じ実行 ID の生記録と監査済みの実行物を使い、リポジトリのルートで実行する。</p>
+<pre>id=@PREFIX@
+for stage in smoke batch verify memory pilot full diagnostic
+do
+  python3 -B -m bench.applications.campaign "$id" "$stage" replay || exit 1
+done
+target/g3/mod-env/bin/python -B bench/applications/external/check.py verify results/applications/g3-20261226/graph
+python3 -B -m bench.applications.locality verify
+for stage in verify pilot full
+do
+  python3 -B -m bench.applications.pipeline "$stage" replay || exit 1
+done
+python3 -B -m bench.applications.overhead --verify
+python3 -B -m bench.applications.overview --verify
+python3 -B -m bench.applications.bundle --verify</pre>
+<p><a href="application_evaluation.html">実験計画</a>　<a href="../bench/applications/README.md">ビルドと再測定</a>　<a href="../bench/applications/verification.md">検査・レビュー記録</a>　<a href="../bench/applications/external/README.md">外部比較の再現</a></p>
+</section>
+</main><footer>EffectSTM　·　アプリケーション評価　　<a href="#top">先頭に戻る ↑</a></footer>
+<script>@EXPLORER@
+@GRAPH@
+drawBenchmarks(@TRIALS@);
+drawDistributions(@CURVES@);
+let opened=[];
+addEventListener('beforeprint',()=>{opened=[...document.querySelectorAll('details:not([open])')];opened.forEach(d=>d.open=true)});
+addEventListener('afterprint',()=>opened.forEach(d=>d.open=false));
+</script>
+</body></html>

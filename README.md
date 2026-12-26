@@ -140,6 +140,11 @@ Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7
 [464組の比較](bench/ss-stm/version-groups/comparison.csv)を作成しました。
 [移植の差分と測定設計](plan/stamp_evaluation.md)と[時計の検査](plan/benchmark_clock.md)を参照してください。
 
+**[Honeycomb と確率的グラフ書き換えの実測結果](docs/application_results.html)** では、
+上流のメッシュ改善処理、逐次版と同じ抽選結果を保つ並列化、MØD・KaSim との比較を扱います。
+[Issue #41 の追試](docs/application_results.html#issue41)と[動的ポリマーの役割分担](docs/application_results.html#flow)も掲載しています。
+[実験計画 HTML](docs/application_evaluation.html) と [検証・再集計の手順](bench/applications/README.md) を参照してください。
+
 RQ4 の提案方式は、[Issue #36](https://github.com/ytakano/effect_stm/issues/36) で導入した
 **SS-STM ＋ 適応的な参加判定 ＋ 複数キーによる要求委譲** です。
 [現在の型名](plan/ss_stm.md#2-公開名と設定の境界)は順に `SsStm`、`AdaptiveParticipation`（旧 uniform）、`MultiKeyDelegation` です。

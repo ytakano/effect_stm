@@ -1,7 +1,7 @@
 # Honeycomb と確率的グラフ書き換えの評価計画
 
-**状態　比較用プログラムを実装し、操作と分布を照合済み。**
-[実験計画 HTML](../docs/application_evaluation.html) ｜ [再現手順](../bench/applications/README.md) ｜ [検査の記録](../bench/applications/verification.md)
+**状態　HX90 の本測定 13,302 件を照合し、未達・試行上限を含め集計済み。**
+[実験計画 HTML](../docs/application_evaluation.html) ｜ [実測結果 HTML](../docs/application_results.html) ｜ [再現手順](../bench/applications/README.md) ｜ [検査の記録](../bench/applications/verification.md)
 
 | 対象と詳細計画 | 研究上の問い | 主な比較と判定 |
 |---|---|---|
@@ -21,8 +21,13 @@
 | [x] | [H1・G1](../bench/applications/verification.md) | 辺反転の成功・中止と、意見モデル・ポリマーの遷移を独立した期待値と照合できる |
 | [x] | [H2・G2](../bench/applications/verification.md#h1-と-h2) | Honeycomb の実処理経路と、抽選順を保つ並列実行で小規模な競合・失敗試験を通す |
 | [x] | [G3](../bench/applications/verification.md#g3) | MØD と KaSim ごとに共通モデル、率、観測時刻、比較可能な範囲を判定する |
-| [ ] | 予備測定 | 各対象で下記の計時、結果検査、打切り、再集計を短縮入力で試し、費用と本番条件を確定する |
-| [ ] | 本測定と報告 | 対象ごとに予定と実績を照合し、欠測・未完了を含む比較表、図、再現手順を保存する |
+| [x] | [予備測定](../bench/applications/verification.md#予備測定と本番条件) | 各対象で下記の計時、結果検査、打切り、再集計を短縮入力で試し、費用と本番条件を確定する |
+| [x] | [本測定と報告](../docs/application_results.html#replay) | 対象ごとに予定と実績を照合し、欠測・未完了を含む比較表、図、再現手順を保存する |
+
+実行 ID の接頭辞は `hx90-app-02`。本測定後に
+[固定結合の追試](../docs/application_results.html#issue41)と
+[動的ポリマーの分担方法の比較](../docs/application_results.html#flow)を追加した。
+これらは本測定に合算していない。
 
 H と G は独立に進める。縮約版のみ、外部ツールの一方のみ、共通モデルの一部のみで終わった場合は、
 達成した段階と未評価の組を明記する。性能の改善は実験完了の条件にしない。

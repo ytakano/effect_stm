@@ -188,6 +188,25 @@ class Cases(unittest.TestCase):
         self.assertEqual((result[0]["ok"],result[0]["measured"],result[0]["baseline_pairs"]), (0,1,0))
         self.assertEqual(result[0]["changes_s"], 5e8)
 
+    def test_graph_retry_totals_include_incomplete_trajectories(self):
+        d = dict(honeycomb_result(),case="branch",shape="many",method="tl2",workers=7)
+        rows = [specimen(d,20,0),specimen(dict(d,status="retry_limit",retry_limits=3),5,1)]
+        group, _ = aggregate(rows)
+        self.assertEqual((group[0]["limit_runs"],group[0]["limit_requests"]),(1,3))
+        self.assertEqual((group[0]["measured"],group[0]["wall_ms"]),(1,20/1e6))
+        group, _ = aggregate(rows[1:])
+        self.assertEqual(group[0]["limit_requests"],3)
+        self.assertIsNone(group[0]["wall_ms"])
+
+    def test_rss_observation_range_preserves_missing_data(self):
+        d = dict(honeycomb_result(),case="chain",shape="one")
+        rows = [specimen(d,20,i) for i in range(2)]
+        for row, count, rss in zip(rows, (0,1),(None,1024),strict=True):
+            row["group_rss"] = dict(max_processes=count, samples=count, max_sum_kib=rss)
+        group, _ = aggregate(rows, timings=False)
+        self.assertEqual((group[0]["rss_observations"],group[0]["group_rss_mib"]),(1,1))
+        self.assertEqual((group[0]["observed_processes_min"],group[0]["observed_processes_max"]),(0,1))
+
     def test_pair_median_not_ratio_of_medians(self):
         rows = []
         for i,(base,current) in enumerate([(20,10),(10,20),(300,100)]):

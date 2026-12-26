@@ -73,6 +73,7 @@ H1 の入力に加え、上流の実例か利用条件を確認した非構造�
 
 - [x] [H1 の小入力、失敗注入、逐次再生](../bench/applications/verification.md#h1-と-h2)に合格し、方式ごとに処理件数が一致する。適用不能な入力と理由を保存した。
 - [x] [H2 で上流の呼出し経路、組込み差分、変換費用と出力品質](../bench/applications/verification.md#h1-と-h2)を検査した。元の実装と同じ目標で到達・未達を判定できる。
-- [ ] 入力別に品質と経過時間の曲線、成功反転毎秒と棄却率、メモリと版共有の適用範囲を再集計できる。
+- [x] [入力別の到達時間と品質](../docs/application_results.html#mesh)、成功反転毎秒と棄却率、メモリと[版共有の適用範囲](../docs/application_results.html#versions)を再集計できる。
+  `results/applications/hx90-app-02-full/honeycomb/` に走査ごとの `quality.csv` と曲線を、同じ実行 ID の `remesh/` に上流アプリの 18 回を保存した。
 
 辺の分割・縮約による領域の増減、3 次元 Delaunay 分割の長い探索は次段階とする。

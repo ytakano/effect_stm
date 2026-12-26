@@ -42,7 +42,7 @@ def render():
     sizes = "".join(f'<tr><td>{name}</td>' + "".join(
         f"<td>{len(schedule(target, stage)):,}</td>" for target in ("honeycomb", "graph"))
         + "</tr>" for name, stage in [("短縮試験", "smoke"), ("予備 2 回", "pilot"),
-                                      ("本番 6 回の候補", "full"), ("遅延診断", "diagnostic")])
+                                      ("本番 6 回", "full"), ("遅延診断", "diagnostic")])
     template = (BASE / "plan.html.in").read_text()
     return (template.replace("@STYLE@", (BASE / "style.css").read_text())
             .replace("@SIZES@", sizes).replace("@SECTIONS@", sections))

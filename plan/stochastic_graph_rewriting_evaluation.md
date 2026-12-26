@@ -112,6 +112,11 @@ N は論理頂点数または総ユニット数。各ツールの補助頂点や
 ## 成果物と判定
 
 - [x] [G1 の入力、状態別の遷移表、手計算の照合結果](../bench/applications/verification.md#g1-と-g2)を保存した。無変更と吸収を区別できる。
-- [ ] G2 の候補列を再生でき、各方式・ワーカー数で逐次版との差が 0 件。失敗注入直後の再利用も検査した。
-- [ ] G3 の各ツールで実装可能な規則と制約、理論値と観測区間、未判定条件を示した。判定を通った組だけで性能を比較した。
-- [ ] モデルごとに規模と実時間・メモリ、並列度と高速化率、時刻と状態の分布を再集計できる。
+- [x] [G2 の候補列を再生](../bench/applications/verification.md#予備測定と本番条件)でき、各方式・ワーカー数で完了した軌道の逐次版との差が 0 件。失敗注入直後の再利用も検査した。
+- [x] G3 の各ツールで実装可能な規則と制約、[理論値と観測区間](../docs/application_results.html#distribution)、未判定条件を示した。[判定を通った 15 組](../docs/application_results.html#tools)だけで性能を比較した。
+- [x] モデルごとに規模と実時間・メモリ、[並列度と高速化率](../docs/application_results.html#graph)、時刻と状態の分布を再集計できる。
+  `results/applications/hx90-app-02-full/{graph,external}/` と `results/applications/g3-20261226/graph/` に記録を保存した。
+
+本測定後に、[Issue #41 の固定結合](../docs/application_results.html#issue41)と
+[G2 ポリマーの役割分担・成分分割](../docs/application_results.html#flow)を別に測った。
+後者は逐次確率過程と候補順の記録を保ち、組の区切りと実行方法を変更している。

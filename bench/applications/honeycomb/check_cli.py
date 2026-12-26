@@ -3,10 +3,11 @@
 
 import argparse
 import json
+import os
 import subprocess
 from pathlib import Path
 
-BINARY = Path(__file__).resolve().parent / "target" / "release" / "honeycomb-eval"
+BINARY = Path(os.environ.get("HONEYCOMB_EVAL", Path(__file__).resolve().parent / "target/release/honeycomb-eval"))
 METHODS = ("seq", "mutex", "fast", "ss-auto", "ss-cell", "ss-identity", "tl2", "norec", "upstream")
 
 
