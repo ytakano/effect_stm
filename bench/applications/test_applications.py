@@ -216,3 +216,29 @@ class Cases(unittest.TestCase):
         jobs = schedule("remesh","full")
         for n,index in ((0,0),(1,0),(3,3),(5,3),(18,18)):
             self.assertEqual(resume_index(jobs[:n],jobs),index)
+
+    def test_timed_segments_preserve_groups_and_bind_all_earlier_rows(self):
+        env = dict(ok=True, errors=[], clocksource="hpet")
+        def timeout(plan, i):
+            return dict(id=plan["checksum"]+f":{i}", job=plan["jobs"][i],
+                        source=["hpet", "hpet"], status="timeout", elapsed_s=121)
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(runner, "ROOT", Path(temp)),
+              patch.object(runner, "environment", return_value=env),
+              patch.object(runner, "binding", return_value={}),
+              patch.object(runner, "measure", side_effect=timeout),
+              patch.object(runner.time, "monotonic", side_effect=[0, 30, 40]),
+              patch("builtins.print")):
+            root = Path(temp)/"id"/"remesh"
+            plan_run(root, "remesh", "pilot", 1024)
+            self.assertFalse(runner.run(root, 10))
+            self.assertEqual(len(read(root, partial=True)[1]), 3)
+            self.assertFalse((root/"checks/final.json").exists())
+            self.assertTrue(runner.run(root, 10))
+            self.assertEqual(len(read(root)[1]), 6)
+            path = root/"runs.jsonl"
+            lines = path.read_text().splitlines()
+            lines[0] = encode(seal(dict(unseal(decode(lines[0])), elapsed_s=122)))
+            path.write_text("\n".join(lines)+"\n")
+            with self.assertRaisesRegex(ValueError, "changed measurement segment"):
+                read(root, partial=True)

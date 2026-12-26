@@ -206,13 +206,14 @@ def resume_index(rows, jobs):
     return length
 
 
-def run(root):
+def run(root, segment_seconds=None):
+    require(segment_seconds is None or segment_seconds > 0, "segment must be positive")
     with (ROOT / ".measurement.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        collect(root)
+        return collect(root, segment_seconds)
 
 
-def collect(root):
+def collect(root, segment_seconds=None):
     checks = root / "checks"
     require(not (checks / "final.json").exists(), "already complete")
     plan, rows = read(root, partial=True)
@@ -238,6 +239,8 @@ def collect(root):
         tmp.replace(path)
     print(root, start, "/", plan["count"], flush=True)
     seen = {}
+    end = start
+    began = time.monotonic()
     try:
         with path.open("ab") as log:
             for i in range(start, plan["count"]):
@@ -254,12 +257,23 @@ def collect(root):
                     raise
                 if (i+1) % 100 == 0:
                     print(root, i+1, "/", plan["count"], flush=True)
+                end = i+1
+                if (segment_seconds is not None and end < plan["count"]
+                        and resume_index_at_boundary(plan["jobs"], end)
+                        and time.monotonic()-began >= segment_seconds):
+                    break
     finally:
         after = environment()
         save(checks / f"after-{stamp}.json", after)
     require(fixed(after) == meta["environment"], "environment drift")
     require(meta["binding"] == binding(plan["target"]), "implementation changed")
     plan, rows = read(root, partial=True)
+    require(len(rows) == end, "progress mismatch")
+    save(checks / f"segment-{stamp}.json", dict(first=start, end=end, seconds=segment_seconds,
+                                               manifest=plan["checksum"], prefix=file_hash(path)))
+    if end < plan["count"]:
+        print(root, end, "/", plan["count"], "paused after complete group", flush=True)
+        return False
     if plan["stage"] == "diagnostic":
         save(checks / "clocks.json", clocks(rows))
     if plan["target"] == "graph":
@@ -270,6 +284,7 @@ def collect(root):
                       checks={p.name: file_hash(p) for p in checks.iterdir()}))
     save(checks / "final.json", final)
     verify(root)
+    return True
 
 
 def resume_index_at_boundary(jobs, i):
@@ -297,6 +312,9 @@ def main():
     for name in ("run", "verify", "summarize"):
         p = cmd.add_parser(name)
         p.add_argument("root", type=Path)
+        if name == "run":
+            p.add_argument("--segment-seconds", type=int,
+                           help="pause after a complete comparison group, with exit code 75")
         if name == "summarize":
             p.add_argument("--out", type=Path)
     args = parser.parse_args()
@@ -305,7 +323,8 @@ def main():
                 "invalid run id")
         plan_run(ROOT / args.run_id / args.target, args.target, args.stage, args.batch, args.eligibility)
     elif args.action == "run":
-        run(args.root)
+        if not run(args.root, args.segment_seconds):
+            raise SystemExit(75)
     elif args.action == "verify":
         verify(args.root)
     else:

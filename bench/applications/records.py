@@ -236,10 +236,29 @@ def read(root, partial=False):
     rows = []
     seen = {}
     path = root / "runs.jsonl"
+    segments = {}
+    for file in (root/"checks").glob("segment-*.json"):
+        segment = decode(file.read_text())
+        stamp = file.name.removeprefix("segment-")
+        for side in ("before-", "after-"):
+            require((file.parent/(side+stamp)).is_file(), "segment without snapshot")
+        start, end = segment["first"], segment["end"]
+        require(segment["manifest"] == plan["checksum"] and 0 <= start <= end <= plan["count"],
+                "segment does not belong to this plan")
+        for boundary in (start, end):
+            if boundary not in (0, plan["count"]):
+                jobs = plan["jobs"]
+                require(any(jobs[boundary-1][k] != jobs[boundary][k] for k in ("index","rep")),
+                        "segment inside a comparison group")
+        require(segments.setdefault(end, segment["prefix"]) == segment["prefix"], "conflicting segments")
+    prefix = hashlib.sha256()
     if path.exists():
         with path.open("rb") as fp:
             for i, line in enumerate(fp):
                 require(line.endswith(b"\n") and i < plan["count"], "truncated or extra row")
+                prefix.update(line)
+                if i+1 in segments:
+                    require(prefix.hexdigest() == segments.pop(i+1), "changed measurement segment")
                 row = unseal(decode(line))
                 job = plan["jobs"][i]
                 try:
@@ -247,6 +266,7 @@ def read(root, partial=False):
                 except (ValueError, TypeError, KeyError) as e:
                     raise ValueError(f"row {i}: {e}") from e
                 rows.append(row)
+    require(not segments, "missing measurement segment")
     if not partial:
         require(len(rows) == plan["count"], f'missing runs: {len(rows)}/{plan["count"]}')
         final = unseal(decode((root / "checks/final.json").read_text()))

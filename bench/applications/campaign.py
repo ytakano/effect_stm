@@ -165,9 +165,13 @@ def main():
     parser.add_argument("prefix")
     parser.add_argument("stage", choices=STAGES)
     parser.add_argument("action", choices=("plan", "run", "replay"))
+    parser.add_argument("--segment-seconds", type=int,
+                        help="pause after a complete comparison group, with exit code 75")
     parser.add_argument("--eligibility", type=Path,
                         default=ROOT/"g3-20261226/graph/eligibility.json")
     args = parser.parse_args()
+    if args.segment_seconds is not None and (args.action != "run" or args.segment_seconds <= 0):
+        parser.error("a positive segment duration is available only for run")
     folder = directory(args.prefix, args.stage)
     if args.action != "replay":
         prepare(args.prefix, args.stage, args.eligibility)
@@ -176,7 +180,8 @@ def main():
     for target in STAGES[args.stage]:
         path = folder/target
         if args.action == "run" and not (path/"checks/final.json").exists():
-            run(path)
+            if not run(path, args.segment_seconds):
+                raise SystemExit(75)
         replay(path, args.action == "run")
     if args.stage == "batch":
         print("selected B", selection(args.prefix), flush=True)

@@ -78,6 +78,11 @@ python3 -B bench/hx90_snapshot.py --expect-clocksource hpet
 前後の環境証跡の欠落や時計故障があれば当該測定を採用せず、元の記録を残して新しい ID で取り直す。
 進行状況は `manifest.json` の count と `runs.jsonl` の行数、`checks/final.json` の有無で確認できる。
 
+長い連続実行が難しい場合は、`run` に `--segment-seconds 180` を付ける。指定時間を過ぎた後、
+同じ入力・反復を使う比較組が完了した境界で停止する。区間ごとの前後の環境、先頭と次の行番号、
+そこまでの実績のハッシュを保存する。終了コード 75 の場合だけ同じコマンドを繰り返す。
+この設定は 1 件ごとの 120 秒の打切りを変更しない。
+
 ```sh
 id=hx90-app-01
 for stage in smoke batch verify memory pilot full diagnostic
