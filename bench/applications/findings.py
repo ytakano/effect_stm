@@ -204,7 +204,11 @@ def issue41(result):
     serial = one(old,mode="serial")
     parallel = one(old,mode="distributed",threads=7)
     central = one(old,mode="aligned",threads=7)
-    return f"""<p><a href="https://github.com/ytakano/effect_stm/issues/41#issuecomment-8033173302">Issue #41 の最後の追試</a>は
+    ordered = one(old,mode="global",threads=7)
+    return f"""<p><a href="https://github.com/ytakano/effect_stm/issues/41">Issue #41 の本文</a>にある
+4.52 倍は M5 Pro・16 スレッドで全域をランダムに更新したときの反応速度比。この実行では同じ結合の入力順を保証していない。
+診断版の 13.00 倍は区間をまたぐ反応を外した条件である。今回の比較には、境界の反応を残し、要求ごとの戻り値も逐次版と照合したデータを使った。</p>
+<p><a href="https://github.com/ytakano/effect_stm/issues/41#issuecomment-8033173302">Issue #41 の最後の追試</a>は
 100 万セル・16 ワーカーで 11.97 倍を報告している。元の実装を今回の HX90 でも動かすと、同じ区間で
 <b>{serial["total_ns"]/1e6:.2f} → {parallel["total_ns"]/1e6:.2f} ms（7 ワーカーで {parallel["total_issue_ratio"]:.2f} 倍）</b>、
 入力作成と全照合も含めて {parallel["wall_issue_ratio"]:.2f} 倍だった。
@@ -214,9 +218,12 @@ HX90 が {one(old,mode="distributed",threads=4)["total_issue_ratio"]:.2f} 倍。
 <p>直線上の A–B と B–C は、B の左右の別々のビットを操作する。A–B の要求順と B–C の要求順をそれぞれ守り、境界での同時更新を STM で保護すれば、各応答も順番どおりに再現できる。各要求は確率 ¾ で結合、¼ で切断。</p></article>
 <article><span class="tag">G2　親子が変わる分岐</span><h3>別の結合が次の判断を変える</h3>
 <p>A が根で A–B–C が鎖なら、先に B–C を外すと B が葉になり、次に A–B を外せる。順が逆なら最初の A–B は外せない。遊離ユニットを異なる親が取り合う場合も順序が効く。</p></article></div>
-<p>固定結合の 100 万セル・7 ワーカーでは、同じ担当先で振り分けを 1 人から全員に移すと、分類が
+<p>HX90 の固定結合の 100 万セル・7 ワーカーでは、全域にアクセスし同じ結合の順番を待つ方式でも
+{ordered["total_ns"]/1e6:.2f} ms（逐次比 {ordered["total_issue_ratio"]:.2f} 倍）だった。
+担当範囲を固定し、同じ担当先で振り分けを 1 人から全員に移すと、分類が
 {central["schedule_ns"]/1e6:.2f} → {parallel["schedule_ns"]/1e6:.2f} ms、分類と更新の合計が
 {central["total_ns"]/1e6:.2f} → {parallel["total_ns"]/1e6:.2f} ms に短縮した。
+競合回数の中央値は中央振り分けで {central["conflicts"]} 回、分散で {parallel["conflicts"]} 回。キャッシュ転送量は未測定。
 現行 64 ビット版は逐次の時間も長いため、倍率だけで版幅を選べない。</p>
 <details><summary>M5 Pro と HX90 の分散バッチを同じ区間で比べる</summary>
 <p>この表に限り元の報告と同じく、5 シードの逐次時間の中央値 ÷ 分散時間の中央値。
