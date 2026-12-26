@@ -2,6 +2,9 @@
 
 2026年12月22日　対象 [ytakano/effect_stm](https://github.com/ytakano/effect_stm)
 
+調査後に作成した [Honeycomb の評価計画](honeycomb_evaluation.md)と
+[確率的グラフ書き換えとの共通手順](application_evaluation.md)を参照。
+
 **最初の外部事例には Honeycomb の三角形メッシュの辺反転、Awkernel には複数の購読者への一括配信を推奨する。** 前者では既存の Rust 製 STM と同じ仕事を比較できる。後者では、複数のデータ構造を安全に組み合わせる価値と、再試行が周期タスクに及ぼす影響を測れる。最小規模の試作には Apache Ballista の実行枠予約が向く。
 
 本稿では公開実装・仕様にある処理と、そこに EffectSTM を適用するための提案を区別した。移植、ビルド、性能測定は今回の調査範囲に含めていない。以下の操作名のうち「提案」としたものは設計例である。
