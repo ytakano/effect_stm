@@ -20,13 +20,13 @@ SERVICES = ("direct-hot", "delegate-hot", "direct-spread", "delegate-spread",
 APPS = {f"{p}-{k}": 1 for p in ("fixed", "node") for k in KERNELS}
 APPS.update({f"service-{p}-{k}": 2 for p in ("fixed", "grow") for k in SERVICES})
 APPS.update({"service-grow-append": 2, "service-grow-append-delegate": 2})
-FIELDS = set("calls attempts conflicts failures waits wakes resubmissions additions members leaders served "
+FIELDS = set("calls attempts conflicts failures waiter_full waits wakes resubmissions additions members leaders served "
              "cas scans validations management_attempts management_conflicts".split())
 
 
 def batches():
     for seed in SEEDS:
-        for name, n in APPS.items():
+        for name, n in sorted(APPS.items(), key=lambda kv: -kv[1]):
             for workers in (n, 7):
                 yield name, workers, seed
 
@@ -56,7 +56,8 @@ def validate(rows, key, ms=2000):
         require(max(r["worker_ns"]) <= r["ns"] and sum(r["worker_calls"]) == s["calls"], key)
         require(s["attempts"] - s["conflicts"] == s["calls"] + s["resubmissions"], key)
         require(s["failures"] * 8 <= s["conflicts"], key)
-        require(s["waits"] == s["wakes"] and (wait or s["waits"] == 0), key)
+        require(s["waits"] == s["wakes"] and (wait or s["waits"] + s["waiter_full"] == 0), key)
+        require(s["resubmissions"] >= s["waiter_full"], key)
         require("delegate" in app or s["members"] + s["leaders"] + s["served"] == 0, key)
         require(s["served"] >= s["leaders"] and (wait or s["members"] == s["served"]), key)
         if "append" in app:

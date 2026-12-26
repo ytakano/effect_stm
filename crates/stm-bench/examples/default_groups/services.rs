@@ -94,8 +94,19 @@ fn drive<F: Future>(task: F) -> F::Output {
     }
 }
 
-fn wait_stats<T>(s: &mut Stats, result: WaitReport<T>) -> T {
-    assert_eq!(result.error, None);
+fn wait_stats<T>(s: &mut Stats, result: WaitReport<T>) -> (T, bool) {
+    let full = match result.error {
+        None => false,
+        // The bounded scan can miss a slot freed by another worker. Only
+        // reissue a failed condition check, never a successful operation.
+        Some(stm::WaitError::WaiterFull) => {
+            assert!(result.stats.retries > 0);
+            s.waiter_full += 1;
+            s.resubmissions += 1;
+            true
+        }
+        Some(e) => panic!("wait failed: {e:?}"),
+    };
     let counts = result.stats;
     assert!(!counts.saturated);
     s.attempts += counts.attempts;
@@ -103,7 +114,20 @@ fn wait_stats<T>(s: &mut Stats, result: WaitReport<T>) -> T {
     s.waits += counts.suspensions;
     s.wakes += counts.wakes;
     s.resubmissions += u64::from(counts.resubmissions);
-    result.last.unwrap()
+    (result.last.unwrap(), full)
+}
+
+fn after_wait<E: DispatchFailure + std::fmt::Debug>(
+    s: &mut Stats,
+    result: Result<u32, E>,
+    full: bool,
+) -> Option<u32> {
+    if full {
+        assert!(result.is_err());
+        None
+    } else {
+        completed(s, result)
+    }
 }
 
 // Only the final role is exposed by a condition-wait request. In particular,
@@ -273,3 +297,42 @@ fn measure<D: Send + Sync>(
 #[path = "services/cases.rs"]
 mod cases;
 pub(super) use cases::run;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_registration_accounts_for_the_aborted_request_before_reissuing() {
+        let mut stats = Stats::default();
+        let fail = WaitReport {
+            last: Some(12),
+            error: Some(stm::WaitError::WaiterFull),
+            stats: stm::WaitStats {
+                attempts: 3,
+                conflicts: 2,
+                retries: 1,
+                ..Default::default()
+            },
+        };
+        assert_eq!(wait_stats(&mut stats, fail), (12, true));
+        let done = WaitReport {
+            last: Some(21),
+            error: None,
+            stats: stm::WaitStats {
+                attempts: 1,
+                ..Default::default()
+            },
+        };
+        assert_eq!(wait_stats(&mut stats, done), (21, false));
+        assert_eq!(
+            (
+                stats.attempts,
+                stats.conflicts,
+                stats.waiter_full,
+                stats.resubmissions
+            ),
+            (4, 2, 1, 1)
+        );
+    }
+}

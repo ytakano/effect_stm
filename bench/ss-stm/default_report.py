@@ -34,10 +34,10 @@ def metrics(rows, app, workers, seed, engine):
     p50, p95, p99 = latency["percentiles"]
     # A wait call only returns the last role. Append reports each handoff,
     # including the attempt that requested another segment.
-    submissions = n + s["failures"] + (s["resubmissions"] if "append" in app else 0)
+    submissions = n + s["failures"] + s["waiter_full"] + (s["resubmissions"] if "append" in app else 0)
     return dict(rate=n * 1e9 / speed["ns"], p50_ns=p50, p95_ns=p95, p99_ns=p99,
                 conflicts=s["conflicts"] / s["attempts"], attempts=s["attempts"] / n,
-                limit_per_call=s["failures"] / n, waits=s["waits"] / n, wakes=s["wakes"] / n,
+                waiter_full=s["waiter_full"] / n, limit_per_call=s["failures"] / n, waits=s["waits"] / n, wakes=s["wakes"] / n,
                 resubmissions=s["resubmissions"] / n, member_rate=s["members"] / submissions,
                 leaders=s["leaders"] / n, served=s["served"] / n, additions=s["additions"] / speed["rounds"],
                 management_attempts=s["management_attempts"] / n,
@@ -191,7 +191,7 @@ def report(data, grow, folder, revision):
 <h3>区画内のレコード</h3>{performance(data,"node")}
 <h2 id="services">生成した取引での待機と委譲</h2>
 <p>各人の件数を固定し、成功までの再投入を含めた。各試行枠は最大8回、待機後の再投入は最大8,192回。
-公開 API の既定上限とは異なる。委譲率は観測できた役割のうち Member の割合で、待機後は最後の役割だけが分かる。
+待機枠の取得競合では未確定の要求を再投入し、件数を CSV に別記した。公開 API の既定上限とは異なる。委譲率は観測できた役割のうち Member の割合で、待機後は最後の役割だけが分かる。
 担当は観測できたリーダーが処理した他者の要求数。委譲を設定しても実際に発生しない場合がある。</p>
 <h3>固定長</h3>{performance(data,"service-fixed")}
 <h3>拡張ストア</h3>{performance(data,"service-grow")}

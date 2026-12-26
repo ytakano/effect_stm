@@ -268,17 +268,17 @@ macro_rules! wait {
                                 } else {
                                     drive(request)
                                 };
-                                let (report, r) = wait_stats(s, result.unwrap());
+                                let ((report, r), full) = wait_stats(s, result.unwrap());
                                 role(s, r);
-                                completed(s, report.result)
+                                after_wait(s, report.result, full)
                             } else {
                                 let result = if asynchronous {
                                     call.run_async(&mut cx, policy(ATTEMPTS), WAIT).await
                                 } else {
                                     call.run_wait(&mut cx, policy(ATTEMPTS), WAIT)
                                 };
-                                let report = wait_stats(s, result).into_dispatch();
-                                completed(s, report.result)
+                                let (report, full) = wait_stats(s, result);
+                                after_wait(s, report.into_dispatch().result, full)
                             };
                             if let Some(v) = value {
                                 break v;

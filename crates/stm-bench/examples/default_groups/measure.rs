@@ -55,6 +55,7 @@ struct Stats {
     attempts: u64,
     conflicts: u64,
     failures: u64,
+    waiter_full: u64,
     waits: u64,
     wakes: u64,
     resubmissions: u64,
@@ -74,6 +75,7 @@ impl Stats {
         self.attempts += rhs.attempts;
         self.conflicts += rhs.conflicts;
         self.failures += rhs.failures;
+        self.waiter_full += rhs.waiter_full;
         self.waits += rhs.waits;
         self.wakes += rhs.wakes;
         self.resubmissions += rhs.resubmissions;
@@ -167,6 +169,13 @@ impl Row {
 }
 
 pub fn main() -> Result<()> {
+    // A producer or consumer cannot finish its round if a peer panics.
+    // Reject the whole subprocess, preserving the original failure.
+    let panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        panic(info);
+        std::process::exit(1);
+    }));
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args == ["list"] {
         for (apps, n) in [(kernels::APPS, 1), (services::APPS, 2)] {
