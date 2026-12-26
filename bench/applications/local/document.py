@@ -9,7 +9,7 @@ from .matrix import CASES, STAGES, jobs
 from .report import PHASES
 
 HERE = BASE/"local"
-PAGES = {Path("plan/local_search_evaluation.md"): "protocol", HERE/"radio.md": "radio",
+PAGES = {Path("plan/local_search_evaluation.md"): "protocol", Path("plan/local_search_reuse.md"): "reuse", HERE/"radio.md": "radio",
          HERE/"routing.md": "routing", HERE/"harness.md": "harness"}
 
 FIGURE = """<svg viewBox="0 0 350 205" role="img" aria-label="同じ色の無線局の更新と、2台の経路間での顧客の交換">
@@ -86,8 +86,11 @@ def plan(out):
 {table(["段階", "無線", "配送", "計"], rows)}
 </section>
 <section id="protocol" class="paper">{markdown(Path("plan/local_search_evaluation.md"))}</section>
+<section id="reuse"><h2>追試　配送のワーカーを何ラウンド使うか</h2>
+<p class="note">本測定とは別に、直接版を中心に予備 400 件、本番 1,200 件を設定した。</p>
+{markdown(Path("plan/local_search_reuse.md"))}</section>
 <section id="methods"><h2>実装の詳細</h2>{details}</section>"""
-    links = [("#inputs", "2 つの負荷"), ("#schedule", "予定"), ("#protocol", "判定条件"), ("#methods", "実装の詳細")]
+    links = [("#inputs", "2 つの負荷"), ("#schedule", "予定"), ("#protocol", "判定条件"), ("#reuse", "配送の追試"), ("#methods", "実装の詳細")]
     html = page("実験計画", "長い取引で、ひとつの解の<br>更新は速くなるか",
                 "無線と配送の局所探索を使い、同じ判断と同じ最終状態を保ちながら、読み取りの多い更新を 7 コアまで分担する。", links, body)
     out.mkdir(parents=True, exist_ok=True)

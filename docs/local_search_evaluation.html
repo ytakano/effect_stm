@@ -78,8 +78,8 @@ footer{margin-top:3em;padding:1em 0 3em;border-top:1px solid var(--line)}
 .bar i,.bar b{position:absolute;top:50%;display:block;transform:translate(-50%,-50%)}
 .bar i{height:11px;width:11px;border-radius:50%;box-shadow:0 0 0 1px white}
 .bar b{height:20px;border-left:1.5px dashed #27384a}
-.bar strong{display:flex;align-items:baseline;gap:.5em;font-weight:620}
-.bar strong span{display:block;flex:0 0 .75em;height:.75em;border-radius:50%}
+.bar button{display:flex;align-items:baseline;gap:.5em;font-weight:620}
+.bar button span{display:block;flex:0 0 .75em;height:.75em;border-radius:50%}
 #selected,.panel>.current{margin-top:.7em}
 #checks td:last-child,#checks details td{min-width:13em}
 #all td:first-child{min-width:13em}
@@ -88,6 +88,10 @@ footer{margin-top:3em;padding:1em 0 3em;border-top:1px solid var(--line)}
 @media(max-width:870px){.plots{display:block}.plots>div+div{margin-top:1em}.plots svg{max-height:310px}.primary article{padding-inline:1.1em}}
 @media(max-width:480px){.controls{gap:0}.controls label{font-size:.92em}.bar{font-size:.81em}.plots svg{font-size:17px}.panel{padding-block:1em}.primary article h3{font-size:1em}}
 @media print{button{display:none}.panel,.cards article{break-inside:avoid}}
+.bar .line{cursor:pointer;appearance:none;background:transparent;border:0;text-align:left;font:inherit;font-weight:600;color:inherit;padding:.15em .25em;border-radius:4px}
+.bar .line:hover,.bar .line[aria-pressed=true]{background:#d9e9e8;outline:1px solid #94b9b6}
+.bar .line:focus-visible{outline:2px solid #d0793e}
+@media print{.bar button{display:flex}}
 </style></head>
 <body id="top"><header><div><div><span class="kicker">EFFECTSTM　/　局所探索　/　実験計画</span>
 <h1>長い取引で、ひとつの解の<br>更新は速くなるか</h1><p>無線と配送の局所探索を使い、同じ判断と同じ最終状態を保ちながら、読み取りの多い更新を 7 コアまで分担する。</p></div><svg viewBox="0 0 350 205" role="img" aria-label="同じ色の無線局の更新と、2台の経路間での顧客の交換">
@@ -106,7 +110,7 @@ footer{margin-top:3em;padding:1em 0 3em;border-top:1px solid var(--line)}
 <text x="88" y="159">隣接しない局</text><text x="268" y="159">重複しない車両ペア</text>
 <text x="88" y="182" fill="#84e4ca">2,048 局 / 期</text><text x="268" y="182" fill="#84e4ca">256 組 / 期</text>
 </g></svg></div></header>
-<nav aria-label="ページ内の移動"><div><a href="#inputs">2 つの負荷</a><a href="#schedule">予定</a><a href="#protocol">判定条件</a><a href="#methods">実装の詳細</a></div></nav>
+<nav aria-label="ページ内の移動"><div><a href="#inputs">2 つの負荷</a><a href="#schedule">予定</a><a href="#protocol">判定条件</a><a href="#reuse">配送の追試</a><a href="#methods">実装の詳細</a></div></nav>
 <main><section id="inputs"><div class="cards">
 <article><span class="tag">01　無線チャンネル割り当て</span><h3>近隣の再読を増やす</h3>
 <p>同じ近隣局を読みながら、各チャンネルの干渉を採点する。別の色の局を更新する前に全員が同期する。</p>
@@ -311,6 +315,36 @@ footer{margin-top:3em;padding:1em 0 3em;border-top:1px solid var(--line)}
 <li>[ ] 再集計、CSV・HTML・計画の照合</li>
 </ul>
 </section>
+<section id="reuse"><h2>追試　配送のワーカーを何ラウンド使うか</h2>
+<p class="note">本測定とは別に、直接版を中心に予備 400 件、本番 1,200 件を設定した。</p>
+<p><a href="#protocol">初回の測定</a>（<code>hx90-local-01</code>）で観測した差を受けて、再測定の前に追加した。
+旧版の 1 台 64 件の配送で、直接版の 7 ワーカーによる<strong>更新区間</strong>は逐次 Rust より短いが、
+起動などを含む<strong>処理時間</strong>は長かった。初期化と無線の計算方法を修正した新版だけを集計する。
+ワーカーを 1 回だけ起動して複数のラウンドを処理すると、処理時間や全体時間でも短縮が現れるかを調べる。</p>
+<ul>
+<li>対象は本測定と同じ 512 台の配送計画。各台 8、16、32、64、128 件 × 時間窓 12、96 の全 10 条件。
+経路長は 1 取引の重さ、ラウンド数は同じ解を更新し続ける回数として独立に変える。</li>
+<li><strong>16、64、256、1,024 ラウンド</strong>で毎回新しいプロセスを起動する。
+4,096、16,384、65,536、262,144 提案に相当する。
+1 ラウンドごとに車両を組み直す。各ラウンド間の同期を残し、ワーカーはプロセス内で 1 回だけ作る。</li>
+<li>逐次 Rust 1 人と、直接版の 1・3・5・7 人を比較する。起動費の影響を調べるための非 STM 追試である。
+同じ機材、同じ実行ファイル、同じ時間区間・検査・打切り・集計規則を使う。
+予備は 4919・4931、本番は 5003・5009・5011・5021・5023・5039 の別入力を使う。
+初期 seed は各値に 100,000 を加える。本測定の 16 ラウンドとの合算はしない。</li>
+<li>時間の経過に伴う偏りを抑えるため、同じ経路長・時間窓でラウンド数の実行順を交互に変える。
+予備・本番それぞれで 0 から数え、偶数の反復は 16 → 64 → 256 → 1,024、奇数の反復はその逆順とする。
+40 条件の番号は固定し、各条件の 5 通りの比較には本測定と同じ巡回・反転順を使う。</li>
+<li>ラウンド数を変えても、同じ seed では同じ初期状態と同じ提案列の先頭を使う。
+各長さの独立した逐次照合後に、結果をラウンド数の昇順に並べ、短い実行の費用列が次の長さの実行の先頭と一致することを確かめる。
+再集計時には <a href="../bench/applications/local/replay.py">Python の別実装</a> で最長の候補列を再生成し、
+各長さでの車両ペアと交換位置の SHA-256 を照合する。
+予備 400 起動で時間・メモリ・保存量を見積もり、本番 1,200 起動へ進む。</li>
+<li>主比較は各時間窓の <strong>64 件、7 人</strong> と同じ入力の逐次 Rust。延長した各ラウンド数で速度比が
+1 を超えたかを、更新区間・処理時間・全体時間ごとに示す。各長さの 6 入力の対ごとの比の中央値を使う。
+採択率と費用は探索が進むにつれて変わるので、ラウンド数を変えたときの差を起動費だけの効果とは解釈しない。
+候補と応答はラウンド数に比例して保持されるため、ピーク RSS も併記する。</li>
+</ul>
+</section>
 <section id="methods"><h2>実装の詳細</h2><details id="radio"><summary>無線の干渉費用と局の分割</summary><p><a href="../bench/applications/local/src/radio.rs">実装</a>では合成した干渉グラフ上で、各局が自局のチャンネルを一つ選ぶ。
 各局は更新直前の割り当てを基に候補を全て採点する。実測した電波伝搬や通信速度は扱わない。</p>
 <h2>入力と評価関数</h2>
@@ -363,7 +397,11 @@ footer{margin-top:3em;padding:1em 0 3em;border-top:1px solid var(--line)}
 </tbody>
 </table></div>
 <p><code>seq</code> は通常の配列、<code>direct</code> と <code>scan</code> は局ごとの <code>AtomicU32</code> を <code>SeqCst</code> で扱う。
-前二者は O(d+C)、<code>scan</code> は O(dC)。<code>scan</code> と DSL の<strong>近隣の採点回数</strong>は同じで、
+採点方法はコンパイル時に特殊化し、<code>seq</code> と <code>direct</code> は同じヒストグラム版
+（<code>decide::&lt;false&gt;</code>）を使う。計測用の <code>seq</code> と検査用の逐次モデルは別の型で生成し、
+初期化時に一度だけ選ぶ。<code>direct</code> と各候補で近隣を再読する <code>scan</code>（<code>decide::&lt;true&gt;</code>）は
+ワーカーの作成時に選び、候補ごとの方式判定を省く。
+<code>seq</code> と <code>direct</code> は O(d+C)、<code>scan</code> は O(dC)。<code>scan</code> と DSL の<strong>近隣の採点回数</strong>は同じで、
 ログ処理、仮書込み、整数の検査などの費用は異なる。C を増やすと読取集合の大きさを保って
 再読数が増える。同時に候補の範囲、初期割り当て、改善の頻度も変わる。</p>
 <p><code>pub shared</code> の動的反復では局所変数の値を次回に引き継げない。
@@ -384,7 +422,9 @@ footer{margin-top:3em;padding:1em 0 3em;border-top:1px solid var(--line)}
 生成器の保守的な上限は読取 8,192、書込 4,098。実際には異なるセルしかログ枠を使わないので
 <code>Context&lt;B, 129, 1&gt;</code> をワーカーごとに確保する。
 <code>read_calls</code> は表の呼出数、<code>read_words</code> は異なる語数。<code>store_bytes</code> は直接版の値配列または
-STM ストア、<code>context_bytes</code> は STM の作業領域。ジョブ列やスレッドのスタックは含まない。</li>
+STM ストア、<code>context_bytes</code> は STM の作業領域。ジョブ列やスレッドのスタックは含まない。
+STM 用の固定長配列は方式の選択後にインライン化を抑止した初期化関数で構築し、
+<code>direct</code> と <code>scan</code> の初期化時にこの配列用のスタックを確保しない。</li>
 <li>通常の SS-STM は近隣を読むたびに既読セル全体を再検証する。
 恒等表版は既読の代表を再び読むとき、記録済みの版と読取後の版を照合し、全体の再検証を省く。
 恒等表版の代表の探索や TL2 の重複探索も、最大で読取集合サイズ R = d + 1 に比例する。
@@ -529,7 +569,10 @@ DSL の動的ループでは局所変数を引き継げないため、先に交�
 最悪 O(L(r+w)) で、r は O(L)、w は 10 以下なので最悪 O(L²)。
 ロック保持中には最終検証と書戻しがあり、w が固定のため O(r+w)。
 最大試行数 A の 1 要求では最悪 O(AL²)、P 人の作業領域は O(P(R+W))。
-初期化と回収は最大長の固定配列を扱うため、ワーカーの作業領域と別に大きなスタックを使う。</p>
+STM の初期化と回収は最大長の固定配列を扱うため、ワーカーの作業領域と別に大きなスタックを使う。
+各 STM 方式の初期化は方式を選んだ後で個別の関数に入る。<code>direct</code> の起動時には
+STM の配列用にスタックの各ページを触る処理を避け、初期化時間とピーク RSS への混入を防ぐ。
+<a href="../bench/applications/local/src/routing/tests.rs">単体試験</a>では最大長の <code>direct</code> を 1 MiB のスタックで構築・回収する。</p>
 <h3>無競合時の CAS と検証回数</h3>
 <p>採用時は I = 1、棄却時は I = 0 とする。D は提案どおり交換した 2 経路が参照する距離表の添字数で、
 出発と帰庫を含む 2h 区間から同じ向き・同じ座標の組を重複除外して数える。

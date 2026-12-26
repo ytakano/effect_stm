@@ -161,14 +161,14 @@ def report(plan, rows, destination):
         return result
     items = []
     for s in summary:
-        items.append([s["width"], s["choices"] if case == "radio" else s["shape"],
+        items.append([s["width"], s["choices"] if case == "radio" else s["shape"], s["rounds"],
                       LABELS[s["method"]], s["workers"], f'{s["ok"]}/{s["total"]}',
                       *[value(s,k) for k in columns], number(s.get("changes")),
                       number(s.get("conflicts")), number(s.get("improvement_pct"))])
     headers = ["次数" if case == "radio" else "件 / 台", "候補数" if case == "radio" else "時間窓",
-               "方式", "人", "完了", *[labels[k] for k in columns], "採択", "競合", "費用削減 %"]
+               "ラウンド", "方式", "人", "完了", *[labels[k] for k in columns], "採択", "競合", "費用削減 %"]
     status = "　".join(f"{escape(k)} {v:,}" for k, v in sorted(Counter(r["status"] for r in rows).items()))
-    title = TITLES[case]+" · "+PHASES[stage]
+    title = TITLES[case]+(" · ラウンド数の追試" if "main_final" in plan["metadata"] else "")+" · "+PHASES[stage]
     note = ("処理は候補生成から全更新と同期の終了まで。全体はプロセス開始から終了まで。"
             "比は各入力で対照の処理時間を対象の処理時間で割り、1 倍を超えれば対象が速い。"
             if timing else "照合・診断と本測定を分離した。ここで得た時間を本測定の速度比に含めない。")

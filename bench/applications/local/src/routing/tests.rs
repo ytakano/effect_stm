@@ -10,6 +10,23 @@ fn with_store(test: impl FnOnce() + Send + 'static) {
 }
 
 #[test]
+fn direct_dispatch_fits_a_stack_smaller_than_the_stm_image() {
+    const STACK: usize = 1024 * 1024;
+    const { assert!(STACK < size_of::<delivery::Initial>()) }
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let p = Routing::new(MAX_VISITS, 12, 71);
+            // Keep the method dynamic, as it is when selected from the CLI.
+            let machine = p.machine(std::hint::black_box("direct"));
+            assert_eq!(machine.recover(), p.initial());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn waiting_lateness_and_return() {
     let stops = [
         Visit {

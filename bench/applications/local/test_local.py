@@ -66,6 +66,36 @@ def tmp_plan(root):
 
 
 class Validation(unittest.TestCase):
+    def test_routing_proposals_reconstructed_at_each_prefix(self):
+        from .replay import check_proposals, routing_hashes
+        # SHA-256 of the actual 256 ordered pairs in the Rust smoke input.
+        job = jobs("routing", "smoke")[0]
+        digest = "664ece5e6a375b629bc9c2b61962bfaa2d9ba8784e60f8f2c8cfdf481a6ee7bc"
+        joined = routing_hashes(7, (8, 128), {1, 2})
+        self.assertEqual(joined[8, 1], digest)
+        self.assertEqual(joined[128, 2], routing_hashes(7, (128,), {2})[128, 2])
+        check_proposals({"jobs": [job]}, {"0-0": {"jobs_hash": digest}})
+        with self.assertRaises(ValueError):
+            check_proposals({"jobs": [job]}, {"0-0": {"jobs_hash": joined[8, 2]}})
+
+    def test_dispatch_stack_regression(self):
+        assembly = """<<local_search::radio::Radio as local_search::model::Problem>::machine>:
+  sub    $0x90000,%r11
+  sub    $0x1000,%rsp
+
+<<local_search::routing::Routing as local_search::model::Problem>::machine>:
+  lea    -0x1554000(%rsp),%r11
+  sub    $0x1000,%rsp
+
+<unrelated>:
+  sub    $0x2000000,%r11
+"""
+        self.assertEqual(audit.dispatch_frames(assembly), {"radio": 0x90000, "routing": 0x1554000})
+        with self.assertRaises(ValueError):
+            audit.dispatch_frames(assembly + assembly)
+        with self.assertRaises(ValueError):
+            audit.dispatch_frames("unrecognized assembly")
+
     def setUp(self):
         self.plan = seal(make_plan("radio", "smoke", {}))
 

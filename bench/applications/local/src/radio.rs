@@ -114,17 +114,17 @@ impl Network {
         (best as u32, cost[old] - cost[best])
     }
 
-    fn decide(self, a: usize, load: impl Fn(usize) -> u32, scan: bool) -> (u32, u32) {
+    fn decide<const SCAN: bool>(self, a: usize, load: impl Fn(usize) -> u32) -> (u32, u32) {
         let old = load(a) as usize;
         let mut hist = [0u32; MAX_CHANNELS + 2];
-        if !scan {
+        if !SCAN {
             for (delta, weight) in self.links() {
                 hist[load((a + delta) % N) as usize + 1] += weight;
                 hist[load((a + N - delta) % N) as usize + 1] += weight;
             }
         }
         let score = |c: usize| {
-            if !scan {
+            if !SCAN {
                 return hist[c] + 2 * hist[c + 1] + hist[c + 2];
             }
             let mut cost = 0;
@@ -224,73 +224,77 @@ impl Problem for Radio {
     }
 
     fn serial(&self, reference: bool) -> Box<dyn Serial + '_> {
-        Box::new(Sequential {
-            net: self.net,
-            channels: self.initial(),
-            reference,
-        })
+        let net = self.net;
+        let channels = self.initial();
+        if reference {
+            Box::new(Sequential::<true> { net, channels })
+        } else {
+            Box::new(Sequential::<false> { net, channels })
+        }
     }
 
     fn machine(&self, method: &str) -> Box<dyn Machine + '_> {
-        if matches!(method, "direct" | "scan") {
-            return Box::new(Direct {
+        match method {
+            "direct" | "scan" => Box::new(Direct {
                 net: self.net,
                 channels: self.initial.iter().copied().map(AtomicU32::new).collect(),
                 scan: method == "scan",
-            });
-        }
-        let init = air::Initial {
-            channels: self.initial.as_slice().try_into().unwrap(),
-        };
-        let net = self.net;
-        match method {
-            "ss-auto" => Box::new(Transactional {
-                #[cfg(not(feature = "counts"))]
-                db: air::with_initial(init).unwrap(),
-                // One dynamic write never produces a version-sharing group.
-                #[cfg(feature = "counts")]
-                db: air::Stm::<SsStmWithCounters>::with_initial(init).unwrap(),
-                net,
-                method: "ss-auto",
             }),
-            "ss-cell" => Box::new(Transactional {
-                #[cfg(not(feature = "counts"))]
-                db: air::with_initial_ungrouped(init).unwrap(),
-                #[cfg(feature = "counts")]
-                db: air::Stm::<SsStmWithCounters>::with_initial(init).unwrap(),
-                net,
-                method: "ss-cell",
-            }),
-            "ss-identity" => Box::new(Transactional {
-                db: air::Stm::<Grouped<Identity>>::with_initial(init).unwrap(),
-                net,
-                method: "ss-identity",
-            }),
-            "tl2" => Box::new(Transactional {
-                #[cfg(not(feature = "counts"))]
-                db: air::Stm::<Tl2>::with_initial(init).unwrap(),
-                #[cfg(feature = "counts")]
-                db: air::Stm::<Tl2WithCounters>::with_initial(init).unwrap(),
-                net,
-                method: "tl2",
-            }),
+            #[cfg(not(feature = "counts"))]
+            "ss-auto" => self.transactional("ss-auto", air::with_initial),
+            #[cfg(not(feature = "counts"))]
+            "ss-cell" => self.transactional("ss-cell", air::with_initial_ungrouped),
+            // One dynamic write never produces a version-sharing group.
+            #[cfg(feature = "counts")]
+            "ss-auto" => self.transactional("ss-auto", air::Stm::<SsStmWithCounters>::with_initial),
+            #[cfg(feature = "counts")]
+            "ss-cell" => self.transactional("ss-cell", air::Stm::<SsStmWithCounters>::with_initial),
+            "ss-identity" => {
+                self.transactional("ss-identity", air::Stm::<Grouped<Identity>>::with_initial)
+            }
+            #[cfg(not(feature = "counts"))]
+            "tl2" => self.transactional("tl2", air::Stm::<Tl2>::with_initial),
+            #[cfg(feature = "counts")]
+            "tl2" => self.transactional("tl2", air::Stm::<Tl2WithCounters>::with_initial),
             _ => panic!("invalid radio method {method}"),
         }
     }
 }
 
-struct Sequential {
+impl Radio {
+    // Keep the large fixed arrays and their stack probes out of the
+    // dispatcher. Each constructor is a zero-sized function item.
+    #[inline(never)]
+    fn transactional<B: Backend>(
+        &self,
+        method: &'static str,
+        build: impl FnOnce(air::Initial) -> Result<air::Stm<B>, Failure>,
+    ) -> Box<dyn Machine>
+    where
+        for<'a> B::Tx<'a, { air::CELLS }, R, 1>: BranchWrites,
+    {
+        let init = air::Initial {
+            channels: self.initial.as_slice().try_into().unwrap(),
+        };
+        Box::new(Transactional {
+            db: build(init).unwrap(),
+            net: self.net,
+            method,
+        })
+    }
+}
+
+struct Sequential<const REFERENCE: bool> {
     net: Network,
     channels: Vec<u32>,
-    reference: bool,
 }
-impl Serial for Sequential {
+impl<const REFERENCE: bool> Serial for Sequential<REFERENCE> {
     fn step(&mut self, job: Job) -> u32 {
         let a = job.a as usize;
-        let (channel, gain) = if self.reference {
+        let (channel, gain) = if REFERENCE {
             self.net.reference(a, &self.channels)
         } else {
-            self.net.decide(a, |b| self.channels[b], false)
+            self.net.decide::<false>(a, |b| self.channels[b])
         };
         if gain > 0 {
             self.channels[a] = channel;
@@ -307,18 +311,27 @@ struct Direct {
     channels: Vec<AtomicU32>,
     scan: bool,
 }
-impl Machine for Direct {
-    fn worker(&self) -> Worker<'_> {
+impl Direct {
+    fn worker_for<const SCAN: bool>(&self) -> Worker<'_> {
         Box::new(|j| {
             let a = j.a as usize;
             let (channel, gain) = self
                 .net
-                .decide(a, |b| self.channels[b].load(SeqCst), self.scan);
+                .decide::<SCAN>(a, |b| self.channels[b].load(SeqCst));
             if gain > 0 {
                 self.channels[a].store(channel, SeqCst);
             }
             Outcome::done(gain)
         })
+    }
+}
+impl Machine for Direct {
+    fn worker(&self) -> Worker<'_> {
+        if self.scan {
+            self.worker_for::<true>()
+        } else {
+            self.worker_for::<false>()
+        }
     }
     fn recover(self: Box<Self>) -> Vec<u32> {
         self.channels

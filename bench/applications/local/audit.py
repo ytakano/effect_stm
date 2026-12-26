@@ -1,6 +1,7 @@
 """Tie a successful Cargo audit to precisely the binaries and source files examined."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -40,12 +41,29 @@ def verify(receipt):
     return proof
 
 
+def dispatch_frames(text):
+    """Keep the x86-64 stack probes of STM constructors out of the direct baseline."""
+    frames = {}
+    for case, ty in [("radio", "Radio"), ("routing", "Routing")]:
+        symbol = f"<<local_search::{case}::{ty} as local_search::model::Problem>::machine>:"
+        require(text.count(symbol) == 1, f"missing dispatcher for {case}")
+        code = text.split(symbol, 1)[1].split("\n\n", 1)[0]
+        # Include probe loops that compute the stack limit with lea. The largest
+        # adjustment is a regression check, not a stack high-water measurement.
+        amounts = re.findall(r"\bsubq?\s+\$0x([0-9a-f]+),\s*%(?:rsp|r11)\b", code)
+        amounts += re.findall(r"\bleaq?\s+-0x([0-9a-f]+)\(%rsp\),\s*%r\w+", code)
+        frames[case] = max((int(x, 16) for x in amounts), default=0)
+    return frames
+
+
 def finish(out):
     start = unseal(decode((out/"inputs.json").read_text()))
-    evidence = {}
+    evidence, frames = {}, {}
     binaries = hashes([EXE, COUNT, METER])
     for mode in ("normal", "counts"):
         directory = out/mode
+        frames[mode] = dispatch_frames((directory/"disassembly.txt").read_text())
+        require(max(frames[mode].values()) < 65536, "large stack adjustment before method selection")
         checksums = directory/"evidence.sha256"
         subprocess.run(["sha256sum", "--check", "--quiet", checksums], check=True)
         observed = {}
@@ -59,7 +77,7 @@ def finish(out):
         files = ("tests.log", "tests-dev.log", "features.txt", "tree.txt", "link.map",
                  "symbols.txt", "disassembly.txt", "forbidden.txt", "evidence.sha256")
         evidence[mode] = {name: file_hash(directory/name) for name in files}
-    receipt = seal(dict(inputs=start, binaries=binaries, evidence=evidence))
+    receipt = seal(dict(inputs=start, binaries=binaries, evidence=evidence, dispatch_adjustment=frames))
     verify(receipt)
     save(out/"audit.json", receipt)
     tmp = RECEIPT.with_suffix(".new")

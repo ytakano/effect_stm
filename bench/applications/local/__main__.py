@@ -10,7 +10,7 @@ from . import archive, runner
 from .check import same
 from .matrix import CASES, STAGES, jobs
 
-DEFAULT = "hx90-local-01"
+DEFAULT = "hx90-local-02"
 
 
 def location(prefix, case, stage):

@@ -190,6 +190,18 @@ impl Routing {
             distance: std::array::from_fn(|i| self.travel[i]),
         }
     }
+
+    // Each constructor gets a separate stack frame. Probing the large fixed
+    // arrays before dispatch would charge STM initialization to direct runs.
+    #[inline(never)]
+    fn stm_machine<B: Backend>(
+        &self,
+        name: &'static str,
+        build: impl FnOnce(delivery::Initial) -> Result<delivery::Stm<B>, Failure>,
+    ) -> Box<dyn Machine> {
+        let db = build(self.image()).unwrap();
+        Box::new(Tx(db, self.len, name))
+    }
 }
 
 impl Problem for Routing {
@@ -267,48 +279,30 @@ impl Problem for Routing {
     }
 
     fn machine(&self, method: &str) -> Box<dyn Machine + '_> {
+        #[cfg(not(feature = "counts"))]
+        let (auto, cell, identity, tl2) = (
+            delivery::with_initial,
+            delivery::with_initial_ungrouped,
+            delivery::Stm::<__GroupedBackend<Identity>>::with_initial,
+            delivery::Stm::<Tl2>::with_initial,
+        );
         #[cfg(feature = "counts")]
-        {
+        let (auto, cell, identity, tl2) = {
             use effect_stm::backends::{SsStmWithCounters, Tl2WithCounters};
             use stm_backends::GroupedSsStmWithCounters;
-            fn counted<B: Backend>(p: &Routing, name: &'static str) -> Box<dyn Machine> {
-                let db = delivery::Stm::<B>::with_initial(p.image()).unwrap();
-                Box::new(Tx(db, p.len, name))
-            }
-            match method {
-                "direct" => Box::new(Direct::new(self)),
-                "ss-auto" => {
-                    counted::<GroupedSsStmWithCounters<delivery::__VersionGroups>>(self, "ss-auto")
-                }
-                "ss-cell" => counted::<SsStmWithCounters>(self, "ss-cell"),
-                "ss-identity" => counted::<GroupedSsStmWithCounters<Identity>>(self, "ss-identity"),
-                "tl2" => counted::<Tl2WithCounters>(self, "tl2"),
-                _ => panic!("invalid routing method"),
-            }
-        }
-        #[cfg(not(feature = "counts"))]
+            (
+                delivery::Stm::<GroupedSsStmWithCounters<delivery::__VersionGroups>>::with_initial,
+                delivery::Stm::<SsStmWithCounters>::with_initial,
+                delivery::Stm::<GroupedSsStmWithCounters<Identity>>::with_initial,
+                delivery::Stm::<Tl2WithCounters>::with_initial,
+            )
+        };
         match method {
             "direct" => Box::new(Direct::new(self)),
-            "ss-auto" => Box::new(Tx(
-                delivery::with_initial(self.image()).unwrap(),
-                self.len,
-                "ss-auto",
-            )),
-            "ss-cell" => Box::new(Tx(
-                delivery::with_initial_ungrouped(self.image()).unwrap(),
-                self.len,
-                "ss-cell",
-            )),
-            "ss-identity" => Box::new(Tx(
-                delivery::Stm::<__GroupedBackend<Identity>>::with_initial(self.image()).unwrap(),
-                self.len,
-                "ss-identity",
-            )),
-            "tl2" => Box::new(Tx(
-                delivery::Stm::<Tl2>::with_initial(self.image()).unwrap(),
-                self.len,
-                "tl2",
-            )),
+            "ss-auto" => self.stm_machine("ss-auto", auto),
+            "ss-cell" => self.stm_machine("ss-cell", cell),
+            "ss-identity" => self.stm_machine("ss-identity", identity),
+            "tl2" => self.stm_machine("tl2", tl2),
             _ => panic!("invalid routing method"),
         }
     }

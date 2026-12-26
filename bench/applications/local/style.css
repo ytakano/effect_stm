@@ -26,8 +26,8 @@
 .bar i,.bar b{position:absolute;top:50%;display:block;transform:translate(-50%,-50%)}
 .bar i{height:11px;width:11px;border-radius:50%;box-shadow:0 0 0 1px white}
 .bar b{height:20px;border-left:1.5px dashed #27384a}
-.bar strong{display:flex;align-items:baseline;gap:.5em;font-weight:620}
-.bar strong span{display:block;flex:0 0 .75em;height:.75em;border-radius:50%}
+.bar button{display:flex;align-items:baseline;gap:.5em;font-weight:620}
+.bar button span{display:block;flex:0 0 .75em;height:.75em;border-radius:50%}
 #selected,.panel>.current{margin-top:.7em}
 #checks td:last-child,#checks details td{min-width:13em}
 #all td:first-child{min-width:13em}
@@ -36,3 +36,7 @@
 @media(max-width:870px){.plots{display:block}.plots>div+div{margin-top:1em}.plots svg{max-height:310px}.primary article{padding-inline:1.1em}}
 @media(max-width:480px){.controls{gap:0}.controls label{font-size:.92em}.bar{font-size:.81em}.plots svg{font-size:17px}.panel{padding-block:1em}.primary article h3{font-size:1em}}
 @media print{button{display:none}.panel,.cards article{break-inside:avoid}}
+.bar .line{cursor:pointer;appearance:none;background:transparent;border:0;text-align:left;font:inherit;font-weight:600;color:inherit;padding:.15em .25em;border-radius:4px}
+.bar .line:hover,.bar .line[aria-pressed=true]{background:#d9e9e8;outline:1px solid #94b9b6}
+.bar .line:focus-visible{outline:2px solid #d0793e}
+@media print{.bar button{display:flex}}

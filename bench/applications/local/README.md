@@ -18,12 +18,14 @@ Stable Rust、Python 3.11 以降、Linux、binutils を使う。計画 HTML の�
 ```sh
 python3 -B -m bench.applications.local plan
 python3 -B -m bench.applications.local schedule
-python3 -B -m unittest bench.applications.local.test_local
-bash bench/applications/local/audit.sh results/applications/audit-local-new
+python3 -B -m unittest bench.applications.local.test_local bench.applications.local.test_reuse
+bash bench/applications/local/audit.sh results/applications/hx90-local-new-validation/approved
 python3 -B bench/hx90.py check --expect-clocksource hpet
 ```
 
-監査の出力先には未使用のディレクトリを指定する。作成した `target/application-local/audit.json` は
+監査の出力先には未使用のディレクトリを指定する。x86-64 の逆アセンブリから方式選択関数の
+スタック調整も調べる。これは STM の初期化で使う大きな領域が直接版の呼び出しに戻っていないかを
+検出する回帰検査である。スタック全体の使用量は測っていない。作成した `target/application-local/audit.json` は
 ソース・依存・コンパイラ・設定・各実行ファイルを対応させる。監査後に変更した場合は新しくビルドする。
 測定側の CPU を使う他の作業、ビルド、試験を終了してから測定を始める。
 
@@ -46,9 +48,18 @@ do
   taskset --cpu-list 0 python3 -B -m bench.applications.local collect --prefix "$prefix" --stage "$stage"
 done
 python3 -B -m bench.applications.local report --prefix "$prefix" --recheck-clocks
+for stage in pilot full
+do
+  taskset --cpu-list 0 python3 -B -m bench.applications.local.reuse collect --prefix "$prefix" --stage "$stage"
+  python3 -B -m bench.applications.local.reuse report --prefix "$prefix" --stage "$stage"
+done
+python3 -B -m bench.applications.local overview --prefix "$prefix" --out target/local-overview
 ```
 
-`--case radio` または `--case routing` で片方だけを実行できる。
+本測定は `--case radio` または `--case routing` で片方だけを実行できる。
+[配送の追試](../../../plan/local_search_reuse.md)は、本測定の配送と同一ビルド・同一環境のまま実施する。
+別の seed と 4 通りのラウンド数を使い、`<prefix>-reuse-<stage>/routing/` に分けて保存する。
+予備と本番で独立逐次照合を行い、共通の初期状態と費用列の先頭部分の一致を検査する。
 予備完了後に各条件で完走した試行の平均実時間から本番の時間を見積もる。
 保存容量は条件ごとに一番長い記録を本番の反復数だけ保存したときの値。
 監査証跡、診断の生標本、検査記録、起動間の制御時間はこの予算の外にある。
@@ -72,9 +83,16 @@ python3 -B -m bench.applications.local report --prefix "$prefix" --recheck-clock
 `report.html` は段階別の表で、`samples.csv` が測定点、`summary.csv` が条件ごとの集計である。
 
 ```sh
-python3 -B -m bench.applications.local verify --prefix hx90-local-01
-python3 -B -m bench.applications.local report --prefix hx90-local-01 --out target/local-replay
+python3 -B -m bench.applications.local verify --prefix hx90-local-02
+python3 -B -m bench.applications.local report --prefix hx90-local-02 --out target/local-replay
+python3 -B -m bench.applications.local.reuse verify --prefix hx90-local-02 --stage full
+python3 -B -m bench.applications.local.replay --prefix hx90-local-02 --recheck-clocks --archive verify
 ```
+
+最後のコマンドは公開した測定 ID 用である。一時ディレクトリに再生成した全 14 組の CSV・HTML と
+`docs/local_search_{evaluation,results}.html` をバイト単位で照合する。
+`--archive create` で記録一式を初めてまとめる場合は、監査記録を
+`<prefix>-validation/approved/` に置く。検査ログも同梱するため、アーカイブ作成後は変更しない。
 
 保存記録からの再集計は CPU 配置や現在の実行ファイルに依存しない。
 `--recheck-clocks` を指定すると、さらに `target/application-local/release/app-measure verify` を使って
