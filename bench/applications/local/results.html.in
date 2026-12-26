@@ -1,0 +1,66 @@
+<section id="main">
+<h2>最長の取引で 1 人から 7 人に増やすと</h2>
+@INTRO@
+<div class="cards primary">@HEADLINES@</div>
+<p class="muted">各時間は 6 入力の完了分の中央値。比は同じ入力内で計算してから中央値を取ったため、表示時間同士の比とは少し異なる。カード下段だけは SS の所要時間 ÷ 逐次の所要時間で、大きいほど時間がかかる。</p>
+<div class="note"><strong>どこまでを計るか</strong>　「更新」は全員の準備後から最終応答までで、採点、採否、書込み、同期を含む。「処理」は候補生成や全ワーカーの起動・終了も含む主指標。「全体」は起動から終了までで、初期化、状態回収、検査、出力も入る。</div>
+@PRIMARY@
+<p>表の SS は同じ方法の 1 人 ÷ 7 人、直接版は逐次 Rust ÷ 直接版 7 人。大きいほど 7 人が速い。勝数は対照より短時間で完了した組、分母は双方が完了した組。</p>
+</section>
+<section id="explore">
+<h2>処理の長さと並列度を変えて比較</h2>
+<p>対象を選ぶと、下の性能・費用・読み取り・遅延の図表が連動する。どの方法も一つの解を更新する。</p>
+<noscript><p class="note">対話式の図表には JavaScript を使用する。最長条件の表と全 22 条件の概要はそのまま読める。</p></noscript>
+<div class="panel">
+<div class="controls">
+<label>負荷 <select id="family"><option value="radio">無線</option><option value="routing">配送</option></select></label>
+<label><span id="shape-label">候補</span> <select id="shape"></select></label>
+<label><span id="size-label">近隣</span> <select id="width"></select></label>
+<label>並列度 <select id="workers"><option>1</option><option>3</option><option>5</option><option selected>7</option></select> 人</label>
+</div>
+<h3 id="selected" aria-live="polite"></h3>
+<label>比較指標 <select id="metric"></select></label>
+<p class="muted" id="metric-help"></p>
+<div class="plots"><div><h4>ワーカー数による変化</h4><div id="chart"></div></div>
+<div><h4 id="at-title">選択した人数での比較</h4><div id="bars"></div></div></div>
+<div id="values"></div>
+<p class="muted">時間は小さいほど速い。高速化率は 1 倍より大きければ対象が速い。点線は 1 倍の基準。絶対量の軸が対数の場合、長さの差が値の比に対応する。表の四分位は中央値を含む線形補間で算出した。「—」は欠測または適用外。</p>
+</div>
+<details id="samples"><summary>入力別の全測定点を確認・保存</summary>
+<p>選択した人数と比較する逐次 Rust は常に 1 人。速度比の分子と分母は同じ seed の記録を使う。</p>
+<div class="controls"><label>方式 <select id="method"></select></label>
+<button type="button" id="download">この条件の全方式・全人数の CSV を保存</button></div>
+<div id="raw"></div></details></section>
+<section id="quality">
+<h2>同じ費用まで改善したか</h2>
+<p>各方式の初期状態、候補列、提案順の改善量、最終状態と各ラウンドの費用を逐次計算に照合した。改善量 0 は現状維持の判断。費用削減は初期費用に対する割合で、最適解との差を表さない。</p>
+@QUALITY@
+<div class="panel"><h3 class="current"></h3><p>各ラウンド終了時までの累積費用削減率。帯は 6 入力の最小と最大、線は中央値。</p>
+<div class="plots"><div id="progression"></div><div id="quality-table"></div></div></div>
+</section>
+<section id="logs">
+<h2>読取回数とログの走査量</h2>
+@COUNTS@
+<div class="panel"><h3 class="current"></h3><div id="count-row"></div><div id="footprint"></div>
+<p class="muted">上表は計数専用の別実行で、開始 2 ラウンド・1 人・1 入力・1 要求あたりの値。延べ読取は仮書込みからの読出しも含む。配送の異なる語数は自動・恒等表で、検証回数から距離表の重複を除いて求めた。走査数はログ検索や検証で調べた項目数。下表の固定領域は通常版での型または配列のバイト数。</p></div>
+<p>SS 自動は無線で共有できる版がなく、SS セル別と同じ実装を使う。恒等表は全セルを自分自身に割り当てる。再読時の検証の違いを調べる対照となる。配送では訪問・集計ごとの版共有が有効で、固定配列の未使用部分を含む 67,072 群、200,704 語が対象になる。</p>
+</section>
+<section id="latency"><h2>1 要求の遅延</h2>
+<p>開始 2 ラウンドの別実行。各ワーカーで同じ要求の再試行まで計り、並列実行中の全標本を合わせて p50 と p99 を求めた。バッチ間の待機は含まない。計時の負荷を差し引いていないため、短い処理の差は慎重に読む必要がある。</p>
+<div class="panel"><h3 class="current"></h3><div id="latencies"></div><p class="muted">単位は ns。診断 2 入力の値をそれぞれ示す。時計検査を通過しなかった実行の遅延は採用しない。</p></div>
+</section>
+<section id="all"><h2>全 22 条件の処理時間</h2>
+<p>逐次以外は 7 人。各比は表記した対照の時間を対象の時間で割る。SS は SS 自動。無線のセル別比は同じ実効方式を別に起動したときの差。</p>
+@GRID@
+</section>
+<section id="checks">
+<h2>検査と再現</h2>
+<p>各段階の完了数 / 予定数。試行上限、容量不足、時間切れ、時計不合格は該当する起動の件数。採点の結果、変更を見送った件数は失敗に含めない。</p>
+@STAGES@
+@SETUP@
+<p>測定は合成グラフと格子上の配送計画を使った。局間の干渉は対称で、配送では積載量、渋滞や実道路を扱わない。独立に処理できる提案を作ったため、競合の多い任意順の更新や別の機材に対する結論は出せない。</p>
+<p>測定 ID は <code>@PREFIX@</code>。<a href="local_search_evaluation.html">実験計画</a>・<a href="../bench/applications/local/README.md">ビルド、計数式、再集計</a>を参照。すべての方式で同じ入力と終了条件を使った。</p>
+<details><summary>各段階の予定表と検査記録の SHA-256</summary>@INVENTORY@</details>
+</section>
+<script id="payload" type="application/json">@DATA@</script>
+<script>@SCRIPT@</script>

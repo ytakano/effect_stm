@@ -1,0 +1,712 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>実験計画 ｜ 無線と配送の局所探索 · EffectSTM</title><style>:root{color-scheme:light;--ink:#152f3e;--muted:#455f6b;--paper:#faf9f5;--white:#fff;--teal:#00695d;--red:#a43c28;--line:#d7dfdc;--tint:#e7f2ef}
+*{box-sizing:border-box}html{scroll-padding-top:5em}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.85 system-ui,"Noto Sans CJK JP","Yu Gothic",sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+main,header>div,nav>div,footer{width:min(1160px,92%);margin:auto}
+header{background:#102f3d;color:white;border-top:6px solid #62dbc0}
+header>div{display:grid;grid-template-columns:1fr minmax(220px,32%);gap:4%;padding:48px 0;align-items:center}
+header p{max-width:42em;margin:0;color:#d8e7ea}
+header svg{width:100%;height:auto}
+.kicker,.tag{letter-spacing:.12em;line-height:1.6;font-weight:750;font-size:.8rem;color:var(--teal)}
+header .kicker{color:#84e4ca}
+h1,h2,h3,h4{line-height:1.45;letter-spacing:.015em;text-wrap:pretty}
+h1{font-size:clamp(1.8rem,4vw,3rem);margin:.32em 0}
+h2{font-size:clamp(1.4rem,3vw,1.95rem);margin:0 0 .6em}
+h3{margin:1.5em 0 .5em;font-size:1.25rem}
+a{color:var(--teal);text-underline-offset:.22em}
+a:focus-visible,summary:focus-visible,select:focus-visible{outline:3px solid #d0793e}
+nav{position:sticky;top:0;z-index:2;background:white;box-shadow:0 2px 10px #1637440d;border-bottom:1px solid var(--line)}
+nav>div{display:flex;gap:1.6rem;overflow:auto;white-space:nowrap}
+nav a{display:block;padding:.8em 0;text-decoration:none;color:var(--ink);font-size:.9rem;font-weight:650}
+nav a:hover{color:var(--teal);text-decoration:underline}
+section{margin:2.6em 0}p{margin:.65em 0}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:1em}
+article,details,.panel{padding:1.45em 1.55em;border:1px solid var(--line);border-radius:10px;background:white;min-width:0}
+article h3{margin:.35em 0;font-size:1.32em}
+.note{padding:1em 1.3em;background:var(--tint);border-inline-start:4px solid var(--teal);margin:1em 0}
+.warn{background:#fff1e8;border-color:var(--red)}
+.muted,small,footer{color:var(--muted);font-size:.9em}
+.stat{font-size:2em;letter-spacing:-.04em;line-height:1.4;font-weight:770}
+.stat span{font-size:.45em;margin-left:.6em;font-weight:500;letter-spacing:0}
+table{width:100%;border-collapse:separate;border-spacing:0;font-size:.91em;line-height:1.6;text-align:left}
+.scroll{overflow:auto;margin:1em 0;border:1px solid var(--line);border-radius:8px;max-height:70vh}
+th,td{border-bottom:1px solid var(--line);padding:.7em .9em;vertical-align:top;text-wrap:pretty}
+th{background:#e5eceb;position:sticky;top:0;z-index:1;white-space:nowrap}
+td{background:white}tr:nth-child(even) td{background:#f6f9f8}tr:last-child td{border:0}
+td:first-child{font-weight:620;min-width:7.2em}
+.numeric{white-space:nowrap;text-align:right}
+code,pre{font-family:ui-monospace,"DejaVu Sans Mono",monospace;font-size:.91em}
+code{color:#254d64;background:#edf2f2;border-radius:4px;padding:.1em .26em}
+pre{overflow:auto;padding:1.1em;border-radius:8px;background:var(--ink);color:white}
+pre code{font-size:1em;color:inherit;background:transparent}
+details{padding:0 1.35em;margin:.7em 0}
+summary{cursor:pointer;color:var(--teal);font-weight:730;font-size:1.08em;padding:1em 0}
+details[open] summary{border-bottom:1px solid var(--line);margin-bottom:1em}
+details h2{margin-top:1.6em;font-size:1.34em}
+details h3{font-size:1.16em}li{margin:.4em 0}ol,ul{padding-left:1.55em}
+select{font:inherit;color:inherit;background:white;border:1px solid #95adae;padding:.32em;border-radius:5px;min-width:0;max-width:100%}
+label{display:inline-flex;align-items:center;gap:.5em;margin:0 1em .5em 0;max-width:100%;white-space:nowrap}
+footer{margin-top:3em;padding:1em 0 3em;border-top:1px solid var(--line)}
+@media(max-width:720px){body{font-size:15px}header>div{display:block;padding:30px 0}header svg{display:none}nav>div{gap:1em}section{margin:1.8em 0}article,.panel,details{padding-inline:1em}th,td{padding:.6em}td:not(:first-child){min-width:9em}.scroll{max-height:60vh}}
+@media print{body,td,th,header,header .kicker,header p{background:white;color:#111;font-size:10pt}header>div{display:block;padding:12pt 0}header svg,nav,select,label{display:none}main{width:100%}.scroll,pre{overflow:visible;max-height:none}th{position:static}tr,article,svg{break-inside:avoid}a{color:inherit}.cards{display:block}details{border:0;padding:0}pre{white-space:pre-wrap}summary{break-after:avoid}}
+
+.paper>h2{margin-top:1.8em}.paper>h2:first-of-type{margin-top:0}
+.paper li{margin:.6em 0}
+.paper td:first-child{min-width:9.5em}.paper .scroll{max-height:none}
+.scroll table{font-variant-numeric:tabular-nums}
+.cards .stat{font-size:1.85em;line-height:1.35;padding-top:.5em}
+.cards .stat span{letter-spacing:0;display:block;font-size:.5em;margin-left:0;margin-top:.6em;color:var(--muted)}
+@media(max-width:720px){.paper table{min-width:620px}.paper td:first-child{min-width:6em}.paper>h2{margin-top:1.6em}}
+@media print{details:not([open])>:not(summary){display:block!important}}
+.primary article h3{font-size:1.1rem}
+.primary .stat{color:#08586f}
+.primary .stat span{font-size:.44em;letter-spacing:0}
+.primary dl{padding:.7em 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);font-size:.92em;line-height:2}
+.primary dl>div{display:flex;justify-content:space-between;gap:.5em}
+.primary dd{font-weight:640;margin:0;text-align:right}
+.controls{display:flex;align-items:center;gap:.55rem;flex-wrap:wrap}
+.controls label{font-weight:650;margin:0 .5em .5em 0}
+.controls button{appearance:none;border:none;border-radius:.35em;background:#00695d;color:#fff;font:inherit;font-size:.92em;padding:.65em 1em;cursor:pointer}
+.controls button:focus-visible{outline:3px solid #c36e23;outline-offset:2px}
+.plots{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,1fr);gap:2.5%;align-items:start;margin:1em 0}
+.plots .scroll{margin:0}
+.plots h4{font-size:.98em;margin:0 0 1em;color:#355463}
+.plots svg{width:100%;height:auto;fill:#214657;font-family:inherit;font-size:14px}
+.bar{display:grid;grid-template-columns:minmax(7.8em,1fr) minmax(30px,1.6fr) minmax(5.5em,1fr);align-items:center;gap:.65em;margin:.82em 0;font-size:.85em}
+.bar>span{text-align:right}
+.bar>div{position:relative;background:#d9e5e7;height:2px}
+.bar i,.bar b{position:absolute;top:50%;display:block;transform:translate(-50%,-50%)}
+.bar i{height:11px;width:11px;border-radius:50%;box-shadow:0 0 0 1px white}
+.bar b{height:20px;border-left:1.5px dashed #27384a}
+.bar strong{display:flex;align-items:baseline;gap:.5em;font-weight:620}
+.bar strong span{display:block;flex:0 0 .75em;height:.75em;border-radius:50%}
+#selected,.panel>.current{margin-top:.7em}
+#checks td:last-child,#checks details td{min-width:13em}
+#all td:first-child{min-width:13em}
+#values td:first-child,#latencies td:first-child,#count-row td:first-child,#footprint td:first-child{white-space:nowrap}
+#values td:not(:first-child),#main td:not(:first-child){white-space:nowrap}
+@media(max-width:870px){.plots{display:block}.plots>div+div{margin-top:1em}.plots svg{max-height:310px}.primary article{padding-inline:1.1em}}
+@media(max-width:480px){.controls{gap:0}.controls label{font-size:.92em}.bar{font-size:.81em}.plots svg{font-size:17px}.panel{padding-block:1em}.primary article h3{font-size:1em}}
+@media print{button{display:none}.panel,.cards article{break-inside:avoid}}
+</style></head>
+<body id="top"><header><div><div><span class="kicker">EFFECTSTM　/　局所探索　/　実験計画</span>
+<h1>長い取引で、ひとつの解の<br>更新は速くなるか</h1><p>無線と配送の局所探索を使い、同じ判断と同じ最終状態を保ちながら、読み取りの多い更新を 7 コアまで分担する。</p></div><svg viewBox="0 0 350 205" role="img" aria-label="同じ色の無線局の更新と、2台の経路間での顧客の交換">
+<g fill="none" stroke="#91acb4" stroke-width="1.8">
+<path d="M12 63L64 15L118 64L64 113Z M12 63H118M64 15V113 M64 15H166L118 64L166 113H64 M166 15V113"/>
+<path d="M193 30L245 15L282 48L338 30 M193 96L242 118L282 86L338 104" stroke-width="3"/>
+<path d="M282 48V86" stroke="#f8be86" stroke-dasharray="4 4"/>
+<path d="M276 74L282 81L288 74 M276 60L282 53L288 60" stroke="#f8be86"/>
+</g>
+<g fill="#a5c1c8"><circle cx="64" cy="15" r="7"/><circle cx="64" cy="113" r="7"/><circle cx="118" cy="64" r="7"/>
+<circle cx="245" cy="15" r="6"/><circle cx="242" cy="118" r="6"/><circle cx="338" cy="30" r="6"/><circle cx="338" cy="104" r="6"/></g>
+<g fill="#79e2c8"><circle cx="12" cy="63" r="10"/><circle cx="166" cy="15" r="10"/>
+<rect x="186" y="23" width="14" height="14"/><circle cx="282" cy="48" r="8"/></g>
+<g fill="#f8be86"><circle cx="166" cy="113" r="7"/><rect x="186" y="89" width="14" height="14"/><circle cx="282" cy="86" r="8"/></g>
+<g font-family="sans-serif" font-size="13" text-anchor="middle" fill="white">
+<text x="88" y="159">隣接しない局</text><text x="268" y="159">重複しない車両ペア</text>
+<text x="88" y="182" fill="#84e4ca">2,048 局 / 期</text><text x="268" y="182" fill="#84e4ca">256 組 / 期</text>
+</g></svg></div></header>
+<nav aria-label="ページ内の移動"><div><a href="#inputs">2 つの負荷</a><a href="#schedule">予定</a><a href="#protocol">判定条件</a><a href="#methods">実装の詳細</a></div></nav>
+<main><section id="inputs"><div class="cards">
+<article><span class="tag">01　無線チャンネル割り当て</span><h3>近隣の再読を増やす</h3>
+<p>同じ近隣局を読みながら、各チャンネルの干渉を採点する。別の色の局を更新する前に全員が同期する。</p>
+<div class="stat">129 語<span>延べ最大 8,194 読取 / 1 語更新</span></div></article>
+<article><span class="tag">02　配送経路の局所最適化</span><h3>参照する顧客を増やす</h3>
+<p>2 台の間で顧客を交換し、帰庫までの到着時刻と遅延を再計算する。次のラウンドではペアを組み直す。</p>
+<div class="stat">≤ 1,038 語<span>延べ最大 1,816 読取 / 10 語更新</span></div></article>
+</div></section>
+<section id="schedule"><h2>測定予定</h2>
+<p>1 件は 1 つの入力・方式・並列度での 1 回の起動。事前の逐次検算は含めない。</p>
+<div class="scroll"><table><thead><tr><th>段階</th><th>無線</th><th>配送</th><th>計</th></tr></thead><tbody><tr><td>短縮試験</td><td>13</td><td>11</td><td>24</td></tr><tr><td>逐次照合</td><td>84</td><td>60</td><td>144</td></tr><tr><td>予備測定</td><td>600</td><td>420</td><td>1,020</td></tr><tr><td>本測定</td><td>1,800</td><td>1,260</td><td>3,060</td></tr><tr><td>要求遅延</td><td>312</td><td>220</td><td>532</td></tr><tr><td>内部処理の計数</td><td>60</td><td>50</td><td>110</td></tr></tbody></table></div>
+</section>
+<section id="protocol" class="paper"><p><a href="local_search_evaluation.html">実験計画 HTML</a> ｜ <a href="../bench/applications/local/README.md">実施手順</a> ｜ <a href="application_results.html#flow">先行評価</a></p>
+<h2>検証する問い</h2>
+<p>依存を安価に判定でき、更新に必要な読み取りが多いとき、<strong>一つの状態を改善する時間</strong>を並列化でどこまで短くできるか。
+候補の発生だけを並列化した場合と区別するため、各ワーカーが対象の読み取り、費用計算、採否、更新を担当する。
+全員が同じ割り当て表または配送計画を更新する。別の解を並行して探索する処理率は扱わない。</p>
+<ol>
+<li>1、3、5、7 ワーカーで、同じ方式の 1 ワーカーより速くなるか。更新区間に絞った場合も見る。</li>
+<li>通常の配列だけを使う逐次 Rust と、同じ独立性を使って直接更新する並列 Rust の処理時間を上回るか。</li>
+<li><strong>異なるセル数</strong>と<strong>同じセルの再読を含む呼出数</strong>が増えたとき、版共有、検証、ログ探索と競合の費用はどう変わるか。</li>
+</ol>
+<p>主比較を最長入力の SS 自動版 7 ワーカーに置く。無線は次数 128・32 チャンネル、配送は 128 件で時間窓を 2 種とも評価する。
+ほかの長さ、並列度、方式も全て示す。方式ごとに都合の良い入力だけを選ばない。
+扱うのは合成した離散最適化問題であり、実際の電波環境、通信品質、道路事情や配車サービスの性能を推定するものではない。</p>
+<h2>入力と一回の更新</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>項目</th>
+<th>無線チャンネル割り当て</th>
+<th>配送経路の局所最適化</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>共有する解</td>
+<td>8,192 局の環状干渉グラフの割り当て</td>
+<td>512 台の訪問順と各経路の集計</td>
+</tr>
+<tr>
+<td>長さの変更</td>
+<td>近隣 d = 8、32、64、128 局 × 候補 C = 4、16、32</td>
+<td>1 台 L = 8、16、32、64、128 件 × 受付開始から期限まで 12、96</td>
+</tr>
+<tr>
+<td>1 提案</td>
+<td>近隣のチャンネルから全候補の干渉費用を採点</td>
+<td>2 台の顧客を 1 件ずつ交換し、帰庫までの両経路を再計算</td>
+</tr>
+<tr>
+<td>採否</td>
+<td>同一チャンネルと隣接チャンネルの重み付き干渉が減れば変更</td>
+<td>移動費と到着遅延の罰の和が 2 台合計で減れば交換</td>
+</tr>
+<tr>
+<td>同時に処理する単位</td>
+<td>4 色のうち 1 色の 2,048 局。同じ色には辺がない</td>
+<td>各車両を 1 回だけ含む 256 組。全員が同じ距離表を参照</td>
+</tr>
+<tr>
+<td>予備・本測定</td>
+<td>4 ラウンド、16 バッチ、32,768 提案</td>
+<td>16 ラウンド、16 バッチ、4,096 提案</td>
+</tr>
+<tr>
+<td>DSL の異なる読取語数</td>
+<td>d + 1、最大 129</td>
+<td>8(L + 1) + 6 以下、最大 1,038。距離表に重複あり</td>
+</tr>
+<tr>
+<td>DSL の延べ読取回数</td>
+<td>2 + 2dC、最大 8,194</td>
+<td>10 + 14(L + 1)、最大 1,816</td>
+</tr>
+<tr>
+<td>改善時の確定書込語数</td>
+<td>1</td>
+<td>10</td>
+</tr>
+</tbody>
+</table></div>
+<p>延べ回数には同じ試行内の仮書込みからの読出しも含める。いずれも完全に採点した 1 試行の値で、途中中止や再試行は別に記録する。
+各ラウンドの無線の色順、車両の組と訪問位置は事前に決めた乱数列で毎回作り、同じ入力を全方式に渡す。
+バッチの中では、ある提案の書込先を別の提案が読んだり書いたりしない。バッチ間は全員が完了するまで待つ。
+順序を変えると結果が変わる近隣局や同じ車両の提案は逐次に処理する。
+所定の提案数までに得た費用削減を比較し、最適解や収束は仮定しない。</p>
+<h2>比較方式</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>方式</th>
+<th>比較の目的</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>seq</code></td>
+<td>通常の配列を使う逐次 Rust。無線は近隣を一度だけ読み、重みのヒストグラムから採点する。配送は時間を前から伝播させる</td>
+</tr>
+<tr>
+<td><code>direct</code></td>
+<td>同じ計算を分担し、<code>AtomicU32</code> を <code>SeqCst</code> で読み書きする。非干渉性とバッチ間同期を利用する</td>
+</tr>
+<tr>
+<td><code>scan</code></td>
+<td>無線のみ。DSL 同様に候補ごとに近隣を走査する直接版。重みの集計による計算量の差を見分ける</td>
+</tr>
+<tr>
+<td><code>ss-auto</code></td>
+<td>SS-STM の既定コンストラクタ。無線は共有群がなくセル別に戻る。配送は訪問と集計ごとに 67,072 群、200,704 語の版を共有する</td>
+</tr>
+<tr>
+<td><code>ss-cell</code></td>
+<td>SS-STM の各セルに 1 つの版。無線では自動版と同じ実効方式の対照になる</td>
+</tr>
+<tr>
+<td><code>ss-identity</code></td>
+<td>版共有用のエンジンを使い、各語を自分自身に対応させる。割当と実装の違いを分ける</td>
+</tr>
+<tr>
+<td><code>tl2</code></td>
+<td>TL2。個々の更新先に重複がなくても、共有時計の予約時に競合し得る</td>
+</tr>
+</tbody>
+</table></div>
+<p>EffectSTM では 1 提案を 1 取引とし、採点も DSL 内で行う。無線の再読回数は候補数に比例し、
+<code>seq</code>・<code>direct</code> の計算量は O(d+C)、<code>scan</code> は O(dC)。配送の直接版は O(L)。
+ログ探索や再検証を含む STM の最悪時間は 1 試行あたりそれぞれ O(dC(d+1))、O(L²)。
+64 ビット版カウンタを使い、競合時のみ同じ候補で初回を含め最大 8 試行とする。
+無線の同点維持と配送の非改善による明示的な中止は、どちらも正常応答で改善量 0 とする。
+成功した更新数は <code>changes</code>、棄却も含めた正常応答数は <code>committed</code> と区別する。</p>
+<h2>測定前に固定する条件</h2>
+<ul>
+<li><a href="../bench/hx90.md">HX90</a> の SMT 無効の物理コアを使用する。CPU 0 を制御に残し、2、4、6、8、10、12、14 の先頭から配置する。
+逐次版は 1 人、ほかは 1・3・5・7 人。第 1 ワーカーが制御と仕事を兼ねる。初期化から同一状態を維持する。</li>
+<li><a href="../bench/applications/local/matrix.py">予定表</a>は短縮 7、逐次照合と内部計数 4013、予備 211・223、
+本番 1009・1013・1019・1021・1031・1033、遅延 3001・3011 を提案用 seed とする。
+初期状態は各 seed に 100,000 を加える。配送の時間窓だけを変えた場合、初期 ID と交換位置は同じにする。
+入力条件の番号と反復対の番号だけ方式と並列度の列を巡回し、対の後半で逆順にする。</li>
+<li>短縮は両対象の最小条件で 1 ラウンド。逐次照合は全条件 2 ラウンドで逐次・7 人を比べる。
+加えて各段階の全入力で、計時前に独立逐次実装による提案ごとの改善量・最終状態・非干渉性の検査を行う。
+初期状態、候補列、順序付き改善量、最終状態の SHA-256 と、各ラウンドの費用を比較する。
+全体費用は最後に全辺・全経路から再計算し、初期値と累積改善量からも検算する。</li>
+<li>1 実行は 120 秒、アドレス空間は 12 GiB を上限とする。予備の所要時間、最大 RSS、保存量から本測定の予算を見積もる。
+前段階の入力照合、環境、ビルドの一致を確認する。先行測定で時間切れ・容量不足が出た条件や、正常完了がない条件を同じ計画のまま本番に進めない。</li>
+<li>途中終了は理由と件数を残し、各ラウンドの完了部分まで逐次版と照合する。試行上限、容量不足、時計検査失敗、時間切れは速度比から除き、分母を示す。
+不変条件違反は反例を保存して停止する。中断時は閉じた区間だけを採用し、測定途上の区間を保存して組単位で再開する。
+先行段階と本番でビルド・入力規則・環境を混ぜない。</li>
+</ul>
+<h2>時間と判定</h2>
+<p><a href="../plan/application_evaluation.md">共通計画</a>を基に、更新の並列化を調べる追加実験では <strong>処理時間</strong> を主指標とする。
+起動から終了までの監督時間には状態回収と検査の費用が含まれ、特に配送の STM は固定領域全体の検査を伴うため、次の区間を分ける。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>指標</th>
+<th>含むもの</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>初期化</td>
+<td>入力生成、初期費用検算、各方式の状態生成</td>
+</tr>
+<tr>
+<td>処理</td>
+<td>候補生成、バッチ分け、ワーカー起動、更新、同期、再試行、応答保存、ワーカー終了</td>
+</tr>
+<tr>
+<td>更新</td>
+<td>処理の内数。全員の準備後から最終バッチの応答まで。採点、採否、書込みとバッチ間同期を含む</td>
+</tr>
+<tr>
+<td>事後検査</td>
+<td>状態回収、不変条件、費用、応答、ハッシュの計算</td>
+</tr>
+<tr>
+<td>全体</td>
+<td>監督プロセスが <code>CLOCK_MONOTONIC_RAW</code> で測る起動から終了まで。出力を含む</td>
+</tr>
+</tbody>
+</table></div>
+<p>ホストの clocksource は HPET。処理区間には Rust の <code>Instant</code> を用いる。遅延診断だけ各 CPU の RDTSCP を HPET に対して校正し、
+要求単位で再試行込みの p50・p99 を測る。時計の校正・検査記録と生の標本を保存し、時計検査合格時のみ用いる。
+診断は 1・7 人、内部計数は 1 人の別バイナリで、それぞれ探索開始から 2 ラウンドを対象にする。
+採択率が変わるため本番全体の平均とは区別する。CAS、検証、ログで調べた項目数を分けて示し、待ち時間やメモリ転送量への換算はしない。</p>
+<ul>
+<li>速度比は対照の時間 ÷ 対象の時間。<strong>1 倍を超えれば対象が速い</strong>。同一方式の 1 人比、逐次 Rust 比、同人数の直接版比を別に求める。
+自動版とセル別・恒等表の比較も同じ入力と人数で対応付ける。</li>
+<li>同じ seed の双方が完了した組だけで比を計算し、その中央値、包含的四分位、1 倍を超えた組数、全測定点を示す。
+1 倍をまたぐ場合はばらつきを明記する。6 入力は記述統計に用い、統計的な有意差や未知の入力への一般化は主張しない。</li>
+<li>費用削減率は <code>(初期費用 − 最終費用) ÷ 初期費用</code>。採択率は採択数 ÷ 提案数。目標到達率や解の最適性と区別する。</li>
+<li>プロセス全体の CPU 時間と最大 RSS は Linux の <code>RUSAGE_CHILDREN</code>、固定ストアと作業領域は Rust の型・配列のバイト数で示す。
+スタック予約量と実際のピーク RSS は区別する。</li>
+</ul>
+<h2>実施記録</h2>
+<ul>
+<li>[ ] 実装と独立レビュー、ホストとターゲットの検査</li>
+<li>[ ] 短縮試験、逐次照合、予備測定と予算確認</li>
+<li>[ ] 本測定、遅延診断、内部計数</li>
+<li>[ ] 再集計、CSV・HTML・計画の照合</li>
+</ul>
+</section>
+<section id="methods"><h2>実装の詳細</h2><details id="radio"><summary>無線の干渉費用と局の分割</summary><p><a href="../bench/applications/local/src/radio.rs">実装</a>では合成した干渉グラフ上で、各局が自局のチャンネルを一つ選ぶ。
+各局は更新直前の割り当てを基に候補を全て採点する。実測した電波伝搬や通信速度は扱わない。</p>
+<h2>入力と評価関数</h2>
+<ul>
+<li><code>--case radio --shape ring --size 8192</code> で局を番号順に環状に置く。
+<code>--width</code> は各局の次数 d（8、32、64、128）、<code>--choices</code> はチャンネル数 C（4、16、32）。
+<code>--initial-seed</code> で各局の初期値を 0 以上 C 未満から一様に生成する。</li>
+<li>各局から左右に距離 1, 2, 3, 5, 6, 7, 9, … と 4 の倍数を飛ばし、各方向 d/2 局を結ぶ。
+各方向の近い d/4 局は重み 2、残りは 1。どちらから見ても重みは同じで、自己辺と重複辺はない。</li>
+<li>チャンネル x, y の辺の費用は <code>重み × max(0, 2 − |x − y|)</code>。チャンネルの両端は隣接しない。
+全体の干渉費用は無向辺ごとに一度だけ加算する。局単位の費用は接続する全辺の和で最大 3d。</li>
+<li>現チャンネルから番号が増える順に一巡する。最小費用が同じ候補は先に見た方を採る。
+現状と同点なら維持する。更新時は変更前後の局単位の差を返し、維持なら 0 を返す。
+変わり得る辺は自局に接続するものだけなので、各更新の改善量がそのまま全体の費用の減少になる。</li>
+</ul>
+<p>1 ラウンドを 4 期に分け、局番号を 4 で割った余りが等しい 2,048 局を各期に処理する。
+<code>--seed</code> で各ラウンドの 4 色の順を決める。色内では番号順の局列を分担する。
+同じ期には隣接局がないため、他ワーカーが読む局を更新せず、全ての局を一度ずつ処理できる。
+期の間で同期し、前の期の変更を次の期で使う。停止条件は指定ラウンド数で、
+収束や大域最適性は仮定しない。任意の局が同時に更新する高競合の実験は含まない。</p>
+<h2>方式と処理量</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>方式</th>
+<th>1 局を評価する処理</th>
+<th style="text-align:right">読取呼出数</th>
+<th style="text-align:right">異なる読取語数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>seq</code>、<code>direct</code></td>
+<td>近隣の重みをチャンネル別に集計し、各候補とその両隣の和から採点</td>
+<td style="text-align:right">1 + d</td>
+<td style="text-align:right">d + 1</td>
+</tr>
+<tr>
+<td><code>scan</code></td>
+<td>候補ごとに近隣を読み直す</td>
+<td style="text-align:right">1 + dC</td>
+<td style="text-align:right">d + 1</td>
+</tr>
+<tr>
+<td><code>ss-auto</code>、<code>ss-cell</code>、<code>ss-identity</code>、<code>tl2</code></td>
+<td>1 回の DSL 取引で全候補の近隣を走査し、仮書込みも読む</td>
+<td style="text-align:right">2 + 2dC</td>
+<td style="text-align:right">d + 1</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>seq</code> は通常の配列、<code>direct</code> と <code>scan</code> は局ごとの <code>AtomicU32</code> を <code>SeqCst</code> で扱う。
+前二者は O(d+C)、<code>scan</code> は O(dC)。<code>scan</code> と DSL の<strong>近隣の採点回数</strong>は同じで、
+ログ処理、仮書込み、整数の検査などの費用は異なる。C を増やすと読取集合の大きさを保って
+再読数が増える。同時に候補の範囲、初期割り当て、改善の頻度も変わる。</p>
+<p><code>pub shared</code> の動的反復では局所変数の値を次回に引き継げない。
+そこで自局の 1 語に、上位から変更前費用 9 ビット、最良費用 9 ビット、候補番号 5 ビット、
+採点中の費用 9 ビットを仮書込みする。最大費用 384、最大番号 31 は各欄に収まる。
+同じ語を何回書いても使用する書込ログは 1 枠で、他ワーカーが途中の得点を見ることはない。</p>
+<p>1 試行が採否を返すまでに、自局の初回読取 1 回と近隣 dC 回に加え、仮書込みを dC+1 回読む。
+仮書込みは初期化と集計で dC+1 回、改善時に限り最後に選んだ番号をもう 1 回書く。
+非改善時は <a href="or_else.md"><code>or_else</code></a> の左枝の仮書込みを取り消し、読取依存を維持して
+右枝から 0 を返す。<strong>共有値に確定する変更は改善時だけ 1 語</strong>。枝の切替では再試行しない。
+1 要求は初回を含め最大 8 試行で、競合だけを再試行する。
+自局の 1 語しか更新しないため、<code>ss-auto</code> には版共有できる組がなく <code>ss-cell</code> と同じ方式になる。
+<code>ss-identity</code> は版の代表を自分自身とする表を使う対照である。</p>
+<h2>資源と検査</h2>
+<ul>
+<li>共有状態は N = 8,192 語と方式別メタデータ。隣接表は式で求める。
+<code>seq</code> と <code>direct</code> のヒストグラムは両端の番兵を含む 34 語。
+生成器の保守的な上限は読取 8,192、書込 4,098。実際には異なるセルしかログ枠を使わないので
+<code>Context&lt;B, 129, 1&gt;</code> をワーカーごとに確保する。
+<code>read_calls</code> は表の呼出数、<code>read_words</code> は異なる語数。<code>store_bytes</code> は直接版の値配列または
+STM ストア、<code>context_bytes</code> は STM の作業領域。ジョブ列やスレッドのスタックは含まない。</li>
+<li>通常の SS-STM は近隣を読むたびに既読セル全体を再検証する。
+恒等表版は既読の代表を再び読むとき、記録済みの版と読取後の版を照合し、全体の再検証を省く。
+恒等表版の代表の探索や TL2 の重複探索も、最大で読取集合サイズ R = d + 1 に比例する。
+各方式とも 1 試行の最悪時間は O(dCR)。
+改善時に自局をロックして O(R) の最終検証を行う。TL2 は共有時計の予約でも競合し得る。
+1 要求では試行上限を A として O(AdCR)、P ワーカーのログ容量は合計 P × (129 + 1) 枠。</li>
+<li><code>--verify</code> では各期の重複と読み書きの重なりを検査し、独立した逐次計算が近隣ごとに
+該当チャンネルと両隣へ費用を加算し、費用と巡回順位の組から最良候補を決める。
+各要求の改善量と最終配列を照合し、全辺から再計算した費用が初期費用から改善量を引いた値と
+一致するか確認する。<a href="../bench/applications/local/src/radio/tests.rs">単体試験</a>では最大値、環の端、同点、非改善、
+ログ不足や中止後の再利用、同じ色での並列処理も調べる。</li>
+</ul>
+<p>別ビルドの <code>counts</code> は各要求の後で方式別カウンタを読み取る。
+無競合で 1 局を処理し終えたときの回数を下表に示す。改善時は I = 1、維持時は I = 0 とする。
+検証回数は既読集合の検証処理を呼んだ回数で、最初に空の集合を検証する場合も 1 回と数える。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>方式</th>
+<th style="text-align:right">検証回数</th>
+<th style="text-align:right">CAS 回数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>通常の SS-STM（<code>ss-auto</code>、<code>ss-cell</code>）</td>
+<td style="text-align:right">1 + dC + I</td>
+<td style="text-align:right">I</td>
+</tr>
+<tr>
+<td>恒等表版（<code>ss-identity</code>）</td>
+<td style="text-align:right">1 + d + I</td>
+<td style="text-align:right">I</td>
+</tr>
+<tr>
+<td><code>tl2</code></td>
+<td style="text-align:right">I</td>
+<td style="text-align:right">2I</td>
+</tr>
+</tbody>
+</table></div>
+<p>TL2 の CAS は自局のロック取得と共有時計の予約に各 1 回使う。
+次数 8、候補 4 の試験では通常の SS-STM が改善時に検証 34 回・CAS 1 回、
+次の非改善時に検証 33 回・CAS 0 回となることを確認する。</p>
+</details><details id="routing"><summary>配送の受付時間と顧客交換</summary><p><a href="../bench/applications/local/src/routing.rs">実装</a>は 512 台が 1 つの配送計画を改善する局所探索である。
+時間窓を持つ顧客を 2 台の間で 1 件ずつ交換する。1 台の訪問件数は変えず、他の訪問先の順序を保つ。
+合成した格子上の移動、荷扱い、待機、遅延を扱う。積載量、実道路や交通の時刻変動は扱わない。
+<a href="#harness">共通の実行条件と記録</a>に CLI、計時区間、ワーカーの同期方法をまとめた。</p>
+<h2>入力と費用</h2>
+<ul>
+<li><code>--case routing --size 512 --choices 1</code> で 1 組につき 1 案を試す。
+1 台の訪問件数 L は <code>--width</code> で 8、16、32、64、128 から選ぶ。
+顧客 ID は 1 から 512L までで、座標は <code>(ID % 16, (ID / 16) % 16)</code> とする。
+同じ座標に複数の顧客がいても ID で区別する。全車の出発・帰着地点は (0, 0)。</li>
+<li><code>--initial-seed</code> で ID をシャッフルし、車両順に L 件ずつ割り当てる。
+初期の訪問位置を 0 始まりの j として、受付開始を <code>1 + 11j + U</code> とする。
+U は各顧客に 0〜15 の一様整数を引く。期限は <code>--shape tight</code> で開始から 12、
+<code>loose</code> で 96 後。交換後も時間窓は顧客に付随する。</li>
+<li>車両は時刻 0 に出発する。各区間の所要時間 d はマンハッタン距離に出発地点での荷扱い 1 を加えた値。
+前地点でのサービス開始を t とすると、次の開始時刻は <code>max(t + d, 受付開始)</code>。
+費用は帰庫を含む区間所要時間の和に、各顧客の <code>4 × max(0, 開始時刻 − 期限)</code> を加える。
+早着による待機は次の到着を遅らせる。帰庫時に時間窓の罰はない。</li>
+<li>受付開始は最大 1,413、区間は最大 129 本、d は最大 31。帰着は 5,412 以下なので、
+DSL の帰庫レコードの期限 8,192 は超えない。1 台の費用の上限は
+<code>129 × 31 + 128 × 4 × 5412</code>。2 台の和と改善量は <code>u32</code> に収まり、全体は <code>u64</code> で集計する。</li>
+</ul>
+<h2>提案と確定</h2>
+<p>各ラウンドで <code>--seed</code> から続く乱数列を使い、全車両の順列を作って隣同士を 256 組に分ける。
+それぞれの交換位置を独立に 0〜L−1 から一様に引く。全方式で同じ提案を用意し、再試行でも使い回す。
+同じラウンドで車両が重複せず、距離表だけを全員が読む。車両ごとに車庫のレコードを持つ。
+ラウンド間で同期するため、並列の処理順は各提案の採否や次のラウンドの入力に影響しない。
+指定ラウンド数で終了し、局所最適性や収束は保証しない。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>方式</th>
+<th>処理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>seq</code></td>
+<td>通常の配列で、交換位置だけを相手の顧客に置き換えて両経路を走査する</td>
+</tr>
+<tr>
+<td><code>direct</code></td>
+<td>同じ計算を分担し、各車両の状態を <code>AtomicU32</code> の <code>SeqCst</code> で直接読み書きする</td>
+</tr>
+<tr>
+<td><code>ss-auto</code>、<code>ss-cell</code>、<code>ss-identity</code>、<code>tl2</code></td>
+<td>交換、時間伝播、費用計算、採否を 1 回の <code>pub shared</code> 取引で行う</td>
+</tr>
+</tbody>
+</table></div>
+<p>各車両に帰着時刻と費用の合計を保存する。2 台の費用合計が厳密に下がるときだけ、2 件の顧客と
+2 台の経路集計を更新する。合計の差がそのまま全体の改善量になる。
+DSL の動的ループでは局所変数を引き継げないため、先に交換を仮書込みし、
+各車両の集計をゼロから各区間の開始時刻と累積費用で上書きする。非改善時は <code>abort(1)</code> で全件破棄する。
+この中止だけを改善量 0 の正常な棄却として数える。集計の <code>committed</code> は棄却を含む応答数で、
+実際に STM が更新を確定した件数は <code>changes</code>。競合時だけ初回を含む最大 8 試行まで繰り返す。
+<code>direct</code> の複数語の更新は、同じ車両を他のワーカーが途中で読めない分担に依存する。</p>
+<h2>資源と計算量</h2>
+<p>以下は論理セルを単位とする静的な見積もりである。h = L + 1 は 1 台分の帰庫を含む区間数。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>項目</th>
+<th>1 試行で最後まで走査したときの値</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>read_calls</code></td>
+<td><code>10 + 14h</code>。交換前の顧客 6 語と費用の前後 4 語、各区間で前地点 ID、次の 3 語、距離、集計 2 語を読む</td>
+</tr>
+<tr>
+<td><code>read_words</code></td>
+<td>上限 <code>8h + 6</code>。各車両で車庫の出発 ID、次の h 地点各 3 語、距離 h 語以下、集計 2 語。距離表の再訪で減る</td>
+</tr>
+<tr>
+<td>仮書込呼出数</td>
+<td><code>10 + 4h</code>。交換の 6 語、集計の初期化 4 語に加え、各区間で集計 2 語を更新する</td>
+</tr>
+<tr>
+<td><code>write_words</code></td>
+<td>採用時に 10 語を確定し、棄却時は 0 語</td>
+</tr>
+<tr>
+<td>読取・書込ログ容量 R、W</td>
+<td>生成上限 1,816、526。重複する語は 1 枠に収まるため、全長で <code>Context&lt;B, 1038, 10&gt;</code> を使う</td>
+</tr>
+</tbody>
+</table></div>
+<p>STM の固定ストアは顧客と車庫用に 512 × 130 行 × 3 語、集計に 512 × 2 語、
+距離表に 256² 語の計 266,240 語と方式別のメタデータを持つ。
+<code>ss-auto</code> は顧客・集計の行ごとに版を共有し、車庫・未使用行を含め 67,072 群、200,704 語となる。
+<code>ss-cell</code> はセル別の版、<code>ss-identity</code> は各語を自身に対応付ける表を使う。
+<code>seq</code> と <code>direct</code> は訪問先の 512L 行、集計と距離表を使い、車庫は座標 0 から計算する。
+<code>store_bytes</code> は STM ストアを含む実行用構造体または直接版の配列、<code>context_bytes</code> はワーカー 1 人の STM 作業領域。
+共通の入力・検査用配列、ジョブ列、結果列、スレッドスタックは含まない。</p>
+<p>1 案の採点は O(L)。STM では使用中の読取枠を r、書込枠を w として、1 試行のログ探索と読取再検証は
+最悪 O(L(r+w)) で、r は O(L)、w は 10 以下なので最悪 O(L²)。
+ロック保持中には最終検証と書戻しがあり、w が固定のため O(r+w)。
+最大試行数 A の 1 要求では最悪 O(AL²)、P 人の作業領域は O(P(R+W))。
+初期化と回収は最大長の固定配列を扱うため、ワーカーの作業領域と別に大きなスタックを使う。</p>
+<h3>無競合時の CAS と検証回数</h3>
+<p>採用時は I = 1、棄却時は I = 0 とする。D は提案どおり交換した 2 経路が参照する距離表の添字数で、
+出発と帰庫を含む 2h 区間から同じ向き・同じ座標の組を重複除外して数える。
+現在の実装で 1 回の試行で採否を返すとき、<code>counts</code> の検証回数は読取中の再検証と確定前の最終検証を含む。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>方式</th>
+<th style="text-align:right">CAS 試行回数</th>
+<th style="text-align:right">検証回数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ss-auto</code></td>
+<td style="text-align:right">4I</td>
+<td style="text-align:right">2h + 4 + D + I</td>
+</tr>
+<tr>
+<td><code>ss-cell</code></td>
+<td style="text-align:right">10I</td>
+<td style="text-align:right">10h + I</td>
+</tr>
+<tr>
+<td><code>ss-identity</code></td>
+<td style="text-align:right">10I</td>
+<td style="text-align:right">6h + 4 + D + I</td>
+</tr>
+<tr>
+<td><code>tl2</code></td>
+<td style="text-align:right">11I</td>
+<td style="text-align:right">I</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>ss-auto</code> と <code>ss-identity</code> は初めて読む版ごとに再検証する。各車両で h 地点が 1 地点あたり 1 版または 3 版を使い、
+さらに出発地点の ID と交換前の費用で各 1 版を使う。距離表では D 版を読む。
+<code>ss-cell</code> は同じセルを再読しても検証する。全 10 + 14h 回から、交換した 2 地点の 8 語、
+各区間での集計 4h 語、交換後費用 2 語の自己書込読取を引くと 10h 回になる。
+採用時に限り各方式が更新先の版をロックし、最終検証を 1 回行う。
+TL2 はさらに共有時計の予約 CAS が 1 回あり、車両に重複がなくても競合し得る。</p>
+<h2>検査</h2>
+<p>全実行で、全顧客 ID が 1 回ずつ登場し、時間窓が顧客台帳と一致することを検査する。
+距離表を参照せず座標から <code>u64</code> で再計算した各経路の帰着時刻と費用をキャッシュと照合する。
+初期費用から各応答の改善量を引き、最終費用と照合する。
+<code>--verify</code> では各ラウンドで全車両を一度ずつ使うことを検査し、
+交換前後の両経路を再計算する独立の逐次版と、各改善量・最終状態を突き合わせる。
+<a href="../bench/applications/local/src/routing/tests.rs">単体試験</a>は最小・最大長、同点、待機と遅延、重複や破損、
+ログ不足・予算不足・上限超過・算術失敗と作業領域の再利用を扱う。
+<code>counts</code> 有効時は L = 8、128 で、改善する交換とその逆の交換を順に行い、
+各要求の作業領域から直接取得した CAS・検証回数を上の式と照合する。</p>
+</details><details id="harness"><summary>計時、ワーカー分担と照合</summary><p><a href="../bench/applications/local/src/main.rs">CLI</a> は起動ごとに 1 条件を実行し、結果を標準出力へ JSON で 1 行書く。
+Linux の CPU 番号を <code>--cpus</code> にカンマ区切りで 1、3、5、7 個指定する。
+先頭の CPU にランチャーと第 1 ワーカーを固定し、ランチャーは処理中に待機する。
+残りの CPU にも 1 ワーカーずつ固定し、各スレッドで設定を読み戻して検査する。
+物理コアと論理 CPU の対応は実行するホストで確認する。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>引数</th>
+<th>無線チャンネル割り当て</th>
+<th>配送経路の局所最適化</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>--case</code></td>
+<td><code>radio</code></td>
+<td><code>routing</code></td>
+</tr>
+<tr>
+<td><code>--size</code></td>
+<td>8192 局</td>
+<td>512 車</td>
+</tr>
+<tr>
+<td><code>--width</code></td>
+<td>近隣局数 8、32、64、128</td>
+<td>1 車の訪問数 8、16、32、64、128</td>
+</tr>
+<tr>
+<td><code>--choices</code></td>
+<td>チャンネル数 4、16、32</td>
+<td>1</td>
+</tr>
+<tr>
+<td><code>--shape</code></td>
+<td><code>ring</code></td>
+<td><code>tight</code>、<code>loose</code></td>
+</tr>
+<tr>
+<td><code>--rounds</code></td>
+<td>1〜256</td>
+<td>1〜4096</td>
+</tr>
+<tr>
+<td>1 ラウンド</td>
+<td>2,048 件を 4 バッチ</td>
+<td>256 件を 1 バッチ</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>--seed</code> で候補列、<code>--initial-seed</code> で初期状態を指定する。どちらも符号なし 64 ビット整数。
+<code>--method</code> は通常配列による <code>seq</code>（1 人）、直接実行の <code>direct</code>、無線の全チャンネル走査 <code>scan</code>、
+STM の <code>ss-auto</code>、<code>ss-cell</code>、<code>ss-identity</code>、<code>tl2</code> から選ぶ。
+ここまでの引数は必須。通常実行にフラグは付けない。検査用に <code>--verify</code>、
+個別遅延の診断用に <code>--diagnostic</code> のいずれかを追加できる。
+別ビルドの <code>counts</code> 機能は STM の内部計数を <code>counters</code> に出力する。通常の時間比較から外す。</p>
+<h2>同期と計時</h2>
+<p><a href="../bench/applications/local/src/run.rs">共通実行部</a> が全ラウンドの候補を先に作る。各バッチ内の候補は互いに読み書きが干渉しない。
+候補数を B、人数を P として、0 始まりのワーカー i は
+<code>floor(B × i / P)</code> 以上 <code>floor(B × (i + 1) / P)</code> 未満を順に担当する。
+<a href="../bench/applications/local/src/run/workers.rs">ワーカー</a> は作業領域を持ち続け、全員が当該バッチを終えてから次へ進む。
+各ワーカーと先頭スレッドだけが所有するチャネルを使い、片側の panic で相手の待機を解除する。
+STM は初回を含めて最大 8 試行。直接・逐次版は各要求を 1 試行として数える。</p>
+<ul>
+<li><code>init_ns</code> は問題の生成、初期状態・費用の取得、ストアまたは逐次状態の構築、方式の情報取得にかかった時間。</li>
+<li>主指標の <code>process_ns</code> は全候補の生成時間 <code>generation_ns</code> と、ワーカーの準備から全員の終了までの時間の合計。
+応答の記録、同期、競合再試行を含む。バッチの事前検査、最終状態の回収、照合、ハッシュ計算、JSON 出力は区間外。</li>
+<li><code>kernel_ns</code> は <code>process_ns</code> のうち、実際の更新、競合再試行、バッチの配分と同期、応答の保存にかかる時間。
+並列版では全員が応答領域を確保して準備完了を伝えた後、先頭ワーカーが最初のバッチを渡す直前から
+最終バッチの全員の完了を確認するまでを 1 回で測る。逐次版も応答領域を確保した後の更新ループだけを測る。
+候補生成とワーカーの起動・終了は区間外で、<code>generation_ns + kernel_ns ≤ process_ns</code> となる。</li>
+<li><code>post_ns</code> はワーカー終了直後から、状態の回収、費用の再計算、応答の集計と照合、4 個のハッシュ計算を終えるまでの時間。
+<code>--verify</code> では逐次参照による再生も含む。診断結果の集計と JSON 出力は区間外。</li>
+<li>監督プロセスで測る起動から終了までの全体時間には、最終状態の回収、ハッシュ計算と JSON 出力も含まれる。
+検査・診断実行を通常の時間比較に含めない。</li>
+</ul>
+<p>総要求数を J、バッチ数を L とすると、候補と応答の記録は合計 O(J)、バッチの同期は合計 O(LP) 回の通信。
+各ワーカーの応答は最大 <code>L × ceil(B / P)</code> 件で、診断時だけ各要求に 64 ビットの時刻差を保存する。
+初期化と回収を担う第 1 ワーカーのスタック設定は通常 256 MiB、デバッグ時 512 MiB。他は各 8 MiB。
+これらはスタックの予約サイズで、実使用量は別途計測する。</p>
+<h2>照合と失敗</h2>
+<p>応答を各バッチのワーカー番号順に連結して元の候補順を復元する。
+<code>costs</code> は初期費用と各完了ラウンドまでの累積改善量から求めた費用の列。
+全実行で、独立に再計算した最終費用と <code>initial_cost - gain</code> の一致を確認する。
+<code>--verify</code> では各バッチの添字と非干渉性を事前に検査する。無線では各ラウンドに 4 色
+（局番号を 4 で割った余り）が 1 回ずつ現れ、各色の全局が番号の昇順に並ぶことも確認する。
+実行後に独立した逐次参照実装で成功した要求を同順に再生して全改善量と最終状態を照合する。</p>
+<p>ハッシュは SHA-256 の小文字 16 進表記。各整数はリトルエンディアンで連結する。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>フィールド</th>
+<th>ハッシュへの入力</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>input_hash</code>、<code>state_hash</code></td>
+<td>初期・最終の各状態を表す u32 列</td>
+</tr>
+<tr>
+<td><code>jobs_hash</code></td>
+<td>予定した各バッチの長さ u64 と、候補順に並べた 4 個の u32 値 a、b、x、y</td>
+</tr>
+<tr>
+<td><code>trace_hash</code></td>
+<td>候補順の成功応答の改善量 u32 列。改善なしの 0 を含む</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>worker_jobs</code> の総和は <code>requests</code>。応答を得た <code>committed</code> は改善ありの <code>changes</code> と
+改善なしの <code>rejected</code> の和で、アプリケーション上の完了を表す。取引内で元の状態に戻した改善なしの要求も含む。
+失敗があれば同一バッチの全応答を回収して停止する。部分実行を比較に採用しない。</p>
+<ul>
+<li>正常終了かつ <code>status=ok</code> の行を照合対象とする。方式間で実行条件と 4 個のハッシュ、目的値の推移を比較する。</li>
+<li>失敗が重なると <code>invalid</code>（不正な応答や照合失敗）、<code>capacity</code>（容量不足）、<code>retry_limit</code>（試行上限）の順で優先し、
+<code>failure</code> に原因を保存する。<code>capacity_failures</code> と <code>retry_limits</code> はそれぞれの全件を数える。
+引数の誤り、固定失敗、状態検査の panic は非ゼロ終了となる。</li>
+<li><a href="../bench/applications/local/src/run/diagnostic.rs">診断実行</a> の <code>worker_latency_ns</code> はワーカー別、要求順の ns 配列。
+成功は非負、失敗は <code>-1 - ns</code>。各要求の実行とその内部の再試行を含み、バッチ間の待機は含まない。
+<code>clocks</code> に校正・検査記録と標本数、<code>clock_checks</code> に各ワーカーの判定、<code>clock_ok</code> にコア間を含む判定を残す。
+時計検査に失敗した場合は <code>clock_failure</code> を残し、他に失敗がなければ <code>status=clock_error</code> とする。
+検査を通過した場合だけ全要求の <code>latency_ns</code> と成功分の <code>successful_latency_ns</code> を出力する。
+p50・p99 は昇順で 1 始まりの <code>ceil(標本数 × p / 100)</code> 番目。標本がなければ null。</li>
+</ul>
+</details></section></main>
+<footer><strong>EffectSTM</strong>　<a href="#top">先頭へ</a>　<a href="../bench/applications/local/README.md">実施・再集計手順</a>　<a href="application_results.html#flow">先行するグラフ更新の評価</a></footer>
+</body></html>
