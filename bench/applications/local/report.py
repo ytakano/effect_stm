@@ -12,7 +12,7 @@ from .matrix import AXES, CASES, HASHES, STM
 TITLES = {"radio": "無線チャンネル割り当て", "routing": "配送経路の局所最適化"}
 PHASES = dict(smoke="短縮試験", verify="逐次照合", pilot="予備測定", full="本測定",
               diagnostic="要求遅延", counts="内部処理の計数")
-LABELS = {"seq": "逐次 Rust", "direct": "直接更新", "scan": "全探索・直接更新",
+LABELS = {"seq": "逐次 Rust", "direct": "直接更新", "scan": "候補別走査",
           "ss-auto": "SS 自動", "ss-cell": "SS セル別", "ss-identity": "SS 恒等表", "tl2": "TL2"}
 DIMENSIONS = (*AXES, "method", "workers")
 FIXED = ("backend_id", "version_mode", "fallback", "identity", "groups", "group_words",
@@ -150,7 +150,7 @@ def report(plan, rows, destination):
     columns = (["process_ms", "speedup", "seq_x", "kernel_ms", "wall_ms", "init_ms", "post_ms", "rss_mib"]
                if timing else {"counts": ["cas_per_request", "validations_per_request", "scanned_per_request"],
                                "diagnostic": ["p50_ns", "p99_ns", "samples"]}.get(stage, []))
-    labels = {"kernel_ms": "更新 ms", "process_ms": "処理 ms", "speedup": "同方式1人比", "seq_x": "逐次比", "wall_ms": "全体 ms",
+    labels = {"kernel_ms": "更新 ms", "process_ms": "処理 ms", "speedup": "同方式1 スレッド比", "seq_x": "逐次比", "wall_ms": "全体 ms",
               "init_ms": "初期化 ms", "post_ms": "事後検査 ms", "rss_mib": "RSS MiB",
               "cas_per_request": "CAS / 件", "validations_per_request": "検証 / 件",
               "scanned_per_request": "走査項目 / 件", "p50_ns": "p50 ns", "p99_ns": "p99 ns", "samples": "標本数"}
@@ -164,9 +164,9 @@ def report(plan, rows, destination):
         items.append([s["width"], s["choices"] if case == "radio" else s["shape"], s["rounds"],
                       LABELS[s["method"]], s["workers"], f'{s["ok"]}/{s["total"]}',
                       *[value(s,k) for k in columns], number(s.get("changes")),
-                      number(s.get("conflicts")), number(s.get("improvement_pct"))])
+                      number(s.get("conflicts")), f'{s["improvement_pct"]:.4f}' if "improvement_pct" in s else "—"])
     headers = ["次数" if case == "radio" else "件 / 台", "候補数" if case == "radio" else "時間窓",
-               "ラウンド", "方式", "人", "完了", *[labels[k] for k in columns], "採択", "競合", "費用削減 %"]
+               "ラウンド", "方式", "スレッド", "完了", *[labels[k] for k in columns], "採択", "競合", "費用削減 %"]
     status = "　".join(f"{escape(k)} {v:,}" for k, v in sorted(Counter(r["status"] for r in rows).items()))
     title = TITLES[case]+(" · ラウンド数の追試" if "main_final" in plan["metadata"] else "")+" · "+PHASES[stage]
     note = ("処理は候補生成から全更新と同期の終了まで。全体はプロセス開始から終了まで。"

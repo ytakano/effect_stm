@@ -1,12 +1,33 @@
 # 1 つの解を並列で改善する実験
 
-[実験計画](../../../docs/local_search_evaluation.html) ｜ [無線の仕様](radio.md) ｜ [配送の仕様](routing.md) ｜ [計測区間](harness.md)
+[実測結果](../../../docs/local_search_results.html) ｜ [実験計画](../../../docs/local_search_evaluation.html) ｜ [検査記録](verification.md) ｜ [無線の仕様](radio.md) ｜ [配送の仕様](routing.md) ｜ [計測区間](harness.md)
 
 Rust のステップ関数、計時・検査、予定表と集計をこのディレクトリにまとめた。
 アプリケーション向けのホスト専用 Cargo ワークスペースで、依存は手元の EffectSTM、
 既存の [計時用クレート](../instruments) と [Cargo.lock](Cargo.lock) で固定したライブラリを使う。
 両入力はこのリポジトリ内で生成する。外部データとサービスは不要。
 コマンドはリポジトリのルートで実行する。
+
+## 今回の結果を読む
+
+総合 HTML はオフラインで使える。[速度比較](../../../docs/local_search_results.html#explore)で
+入力、スレッド数、横軸、時間の範囲、比較方式を選べる。
+[本測定の CSV](../../../docs/local_search_results.html#all) と [追試の CSV](../../../docs/local_search_results.html#reuse)
+はページから保存できる。抜粋した列の値は保存記録と同じ精度を保つ。主測定は全 3,060 点と 510 集計行、
+遅延は 532 点、計数は逐次照合の 22 点を除いた STM の 88 点、追試本番は全 1,200 点。
+
+リポジトリの規約に従い、元記録と検査ログはローカルの `results/applications/` に置き、Git の対象から外した。
+測定用コードは `d464fc230685b526ffe13b2a631f235052b83acc`、報告の再生成にはこの README と同じ版の集計コードを使う。
+別ホストで再集計するときは、リポジトリのルートへ `hx90-local-02-evidence.tar.xz` の内容を
+保存時の相対パスで復元し、`hx90-local-02-SHA256SUMS` とアーカイブも `results/applications/` に置く。
+時計の再判定を含めるには計時用バイナリを次のコマンドで用意する。
+
+```sh
+cargo +stable build --locked --release --bin app-measure --features nix \
+  --manifest-path bench/applications/instruments/Cargo.toml --target-dir target/application-local
+sha256sum --check --quiet results/applications/hx90-local-02-SHA256SUMS
+python3 -B -m bench.applications.local.replay --recheck-clocks --archive verify
+```
 
 ## 準備と計画
 
@@ -18,7 +39,7 @@ Stable Rust、Python 3.11 以降、Linux、binutils を使う。計画 HTML の�
 ```sh
 python3 -B -m bench.applications.local plan
 python3 -B -m bench.applications.local schedule
-python3 -B -m unittest bench.applications.local.test_local bench.applications.local.test_reuse
+python3 -B -m unittest discover -s bench -v
 bash bench/applications/local/audit.sh results/applications/hx90-local-new-validation/approved
 python3 -B bench/hx90.py check --expect-clocksource hpet
 ```
@@ -89,7 +110,7 @@ python3 -B -m bench.applications.local.reuse verify --prefix hx90-local-02 --sta
 python3 -B -m bench.applications.local.replay --prefix hx90-local-02 --recheck-clocks --archive verify
 ```
 
-最後のコマンドは公開した測定 ID 用である。一時ディレクトリに再生成した全 14 組の CSV・HTML と
+最後のコマンドは今回の測定 ID 用である。一時ディレクトリに再生成した全 14 組の CSV・HTML と
 `docs/local_search_{evaluation,results}.html` をバイト単位で照合する。
 `--archive create` で記録一式を初めてまとめる場合は、監査記録を
 `<prefix>-validation/approved/` に置く。検査ログも同梱するため、アーカイブ作成後は変更しない。
@@ -98,11 +119,12 @@ python3 -B -m bench.applications.local.replay --prefix hx90-local-02 --recheck-c
 `--recheck-clocks` を指定すると、さらに `target/application-local/release/app-measure verify` を使って
 全 TSC 記録を再判定し、保存された判定と照合する。
 
-- 時間は `process_ms` が候補生成・起動・同期・終了込み、`kernel_ms` が準備後から最終応答まで、
+- 時間は `process_ms` が候補生成・追加スレッドの起動と終了・更新と同期込み、`kernel_ms` が準備後から最終応答まで、
   `wall_ms` が起動からプロセス終了まで。`init_ms`、`generation_ms`、`post_ms` は各区間の実測。
   `setup_ms` は処理から候補生成と更新区間を差し引いた残りである。
-- `speedup` は同じ方式の 1 人、`seq_x` は逐次 Rust、`direct_x` は同人数の直接版、
-  `cell_x` と `identity_x` は同人数の SS セル別版と恒等表版が分子。分母はいずれも該当行の方式である。
+- `speedup` は同じ方式の 1 スレッド、`seq_x` は逐次 Rust、`direct_x` は同一並列度の直接版、
+  `cell_x` と `identity_x` は同一並列度の SS セル別版と恒等表版が分子。分母はいずれも該当行の方式である。
+  `auto_x` は SS 自動版、`scan_x` は無線の候補別走査による直接版が分子。
   `kernel_`、`init_process_`、`wall_` の接頭辞は区間を変えた比を示す。
 - `_q1` と `_q3` は包含的四分位、`_n` は双方が完了した組数、`_wins` は比が 1 より大きい組数。
   `retry_limit` と `capacity` は失敗した起動数、`retry_limit_requests` と `capacity_failure_requests` は

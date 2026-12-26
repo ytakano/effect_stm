@@ -145,6 +145,13 @@ Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7
 [Issue #41 の追試](docs/application_results.html#issue41)と[動的ポリマーの役割分担](docs/application_results.html#flow)も掲載しています。
 [実験計画 HTML](docs/application_evaluation.html) と [検証・再集計の手順](bench/applications/README.md) を参照してください。
 
+**[無線チャンネル割り当てと配送経路の局所最適化](docs/local_search_results.html)** では、
+同じ解の採点・採否・更新を 1・3・5・7 スレッドで実行しました。最長条件の SS-STM 自動版は
+1 スレッドから 7 スレッドで 6.11〜6.31 倍に高速化しましたが、通常の逐次 Rust より時間がかかりました。
+独立な提案を直接更新すると、同じ条件の 7 スレッドで逐次 Rust の 1.26〜2.09 倍の処理速度になりました。
+[配送のラウンド数を変えた追試](docs/local_search_results.html#reuse)、
+[実験計画](docs/local_search_evaluation.html)、[検証と再集計](bench/applications/local/README.md)も参照してください。
+
 RQ4 の提案方式は、[Issue #36](https://github.com/ytakano/effect_stm/issues/36) で導入した
 **SS-STM ＋ 適応的な参加判定 ＋ 複数キーによる要求委譲** です。
 [現在の型名](plan/ss_stm.md#2-公開名と設定の境界)は順に `SsStm`、`AdaptiveParticipation`（旧 uniform）、`MultiKeyDelegation` です。
