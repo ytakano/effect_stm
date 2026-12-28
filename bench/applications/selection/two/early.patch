@@ -1,0 +1,229 @@
+diff --git a/crates/stm-backends/src/ss_stm.rs b/crates/stm-backends/src/ss_stm.rs
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -132,7 +132,8 @@ pub struct Scratch<const R: usize, const W: usize, P, D> {
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ enum Pick {
+     Distinct,
+-    Duplicate,
++    // Active prefix length at the first successful duplicate.
++    Duplicate(usize),
+     Compact,
+     Ordered,
+ }
+@@ -733,7 +734,7 @@ impl<
+         // values, unused hints and bit collisions do not reach this state.
+         #[cfg(feature = "ss-pick")]
+         if !POSITION && repeated && self.pick == Pick::Distinct {
+-            self.pick = Pick::Duplicate;
++            self.pick = Pick::Duplicate(self.read_len);
+         }
+         if POSITION {
+             *last = actual;
+@@ -893,10 +894,20 @@ impl<
+         let prefix = self.read_len;
+         #[cfg(feature = "ss-pick")]
+         let compact = {
+-            // A restored branch keeps the read prefix and the chosen policy.
++            // The initial cursor marks the start of the first pass. Prefer
++            // compact only if more observations followed the duplicate
++            // than preceded it in that pass. Any cursor is a legal hint.
+             self.pick = match self.pick {
+-                Pick::Duplicate if self.write_len == 0 => Pick::Compact,
+-                Pick::Duplicate | Pick::Distinct => Pick::Ordered,
++                Pick::Duplicate(at)
++                    if self.write_len == 0
++                        && position < at
++                        && at <= prefix
++                        && prefix - at > at - position =>
++                {
++                    Pick::Compact
++                }
++                Pick::Duplicate(_) | Pick::Distinct => Pick::Ordered,
++                // A restored branch keeps the read prefix and the chosen policy.
+                 chosen => chosen,
+             };
+             crate::SS_COMPACT || self.pick == Pick::Compact
+diff --git a/crates/stm-backends/src/ss_stm/tests.rs b/crates/stm-backends/src/ss_stm/tests.rs
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -780,7 +780,8 @@ fn duplicated_read_links_the_actual_slot_independently_of_the_next_prediction()
+         );
+         assert_eq!(last, index);
+     }
+-    let compact = crate::SS_COMPACT || crate::SS_PICK;
++    // Only one new observation follows the duplicate, so pick stays ordered.
++    let compact = crate::SS_COMPACT;
+     assert_eq!(cursor, if compact { 3 } else { 4 });
+     tx.write_revisit(0, 7, last).unwrap();
+     assert_eq!(tx.read_revisit_at(0, &mut cursor, &mut last), Ok(7));
+@@ -798,14 +799,7 @@ fn duplicated_read_links_the_actual_slot_independently_of_the_next_prediction()
+     tx.abort();
+     let d = B::scan_details(&scratch).unwrap();
+     assert_eq!(d.position_hits, if compact { 3 } else { 2 });
+-    assert_eq!(
+-        d.link.entries,
+-        if crate::SS_ORDERED && !crate::SS_PICK {
+-            1
+-        } else {
+-            2
+-        }
+-    );
++    assert_eq!(d.link.entries, if crate::SS_ORDERED { 1 } else { 2 });
+     assert_eq!(
+         B::take_counters(&mut scratch).unwrap().cas_attempts,
+         Some(0)
+@@ -822,6 +816,61 @@ fn duplicated_read_links_the_actual_slot_independently_of_the_next_prediction()
+     assert_eq!(B::into_values(db), core::array::from_fn(|i| i as u32));
+ }
+
++#[cfg(feature = "ss-pick")]
++#[test]
++fn first_duplicate_must_leave_a_strictly_longer_suffix_in_the_pair() {
++    if !crate::SS_PICK {
++        return;
++    }
++    type B = SsStmWithCounters;
++    let db = B::init([7; 7]);
++    let mut scratch = B::scratch::<6, 1>();
++    // Each pass adds six distinct slots. The last repeat must never
++    // replace the first duplicate's prefix length.
++    for (base, duplicate, compact) in [
++        (0, 2, true),
++        (0, 3, false),
++        (1, 3, true),
++        (0, 4, false),
++        (0, 6, false),
++        (2, 2, false),
++        (3, 2, false),
++        (usize::MAX, 2, false),
++    ] {
++        let mut tx = B::begin(&db, &mut scratch).unwrap();
++        for slot in 0..6 {
++            if slot == duplicate {
++                assert_eq!(tx.read(0), Ok(7));
++            }
++            assert_eq!(tx.read(slot), Ok(7));
++        }
++        assert_eq!(tx.read(0), Ok(7));
++        let (mut cursor, mut last) = (base, usize::MAX);
++        assert_eq!(tx.read_revisit_at(5, &mut cursor, &mut last), Ok(7));
++        assert_eq!(last, 5);
++        assert_eq!(cursor, if compact { 6 } else { base.saturating_add(1) });
++        tx.write_revisit(5, 9, last).unwrap();
++        assert_eq!(
++            tx.read_revisit_at(6, &mut cursor, &mut last),
++            Err(Fault::ReadFull)
++        );
++        assert_eq!(last, usize::MAX);
++        tx.abort();
++        let d = B::scan_details(&scratch).unwrap();
++        assert_eq!(d.rereads, u64::from(compact));
++        assert_eq!(d.link.entries, if compact { 6 } else { 1 });
++        assert_eq!(
++            B::take_counters(&mut scratch).unwrap().cas_attempts,
++            Some(0)
++        );
++    }
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    assert_eq!(tx.read(5), Ok(7));
++    tx.write(6, 11).unwrap();
++    tx.commit().unwrap();
++    assert_eq!(B::into_values(db), [7, 7, 7, 7, 7, 7, 11]);
++}
++
+ #[cfg(feature = "ss-pick")]
+ #[test]
+ fn picked_compact_disables_both_write_shortcuts_and_rejects_a_stale_version() {
+@@ -830,9 +879,9 @@ fn picked_compact_disables_both_write_shortcuts_and_rejects_a_stale_version() {
+     }
+     type B = SsStmWithCounters;
+     let db = B::init([7; 66]);
+-    let mut scratch = B::scratch::<3, 16>();
++    let mut scratch = B::scratch::<6, 16>();
+     let mut tx = B::begin(&db, &mut scratch).unwrap();
+-    for slot in [0, 64, 0] {
++    for slot in [0, 64, 0, 2, 3, 4] {
+         assert_eq!(tx.read(slot), Ok(7));
+     }
+     let (mut cursor, mut last) = (0, 0);
+@@ -898,27 +947,35 @@ fn pending_writes_and_segments_keep_ordered_even_after_a_duplicate() {
+         return;
+     }
+     type B = SsStmWithCounters;
+-    let db = B::init([7, 8]);
++    let db = B::init([7, 8, 11]);
+     let cells = [[9, 10].map(B::init_cell)];
+-    let mut scratch = B::scratch::<2, 16>();
++    let mut scratch = B::scratch::<3, 16>();
+     let mut tx = B::begin(&db, &mut scratch).unwrap();
+     assert_eq!(tx.read(0), Ok(7));
+     assert_eq!(tx.read(0), Ok(7));
++    assert_eq!(tx.read(1), Ok(8));
++    assert_eq!(tx.read(2), Ok(11));
+     tx.write(1, 9).unwrap();
+-    let mut cursor = 1;
+-    assert_eq!(tx.read_revisit_at(0, &mut cursor, &mut 0), Ok(7));
++    let mut cursor = 0;
++    assert_eq!(tx.read_revisit_at(2, &mut cursor, &mut 0), Ok(11));
++    assert_eq!(cursor, 1);
+     assert!(tx.restore_writes(&[]));
+-    assert_eq!(tx.read_revisit_at(0, &mut cursor, &mut 0), Ok(7));
+-    assert_eq!(cursor, 3);
++    // The same hint with an empty write log would now favor compact.
++    cursor = 0;
++    assert_eq!(tx.read_revisit_at(2, &mut cursor, &mut 0), Ok(11));
++    assert_eq!(cursor, 1);
+     tx.commit().unwrap();
+     let mut tx = B::begin_with_segments(&db, &mut scratch, Table(&cells)).unwrap();
+-    assert_eq!(tx.read(2), Ok(9));
+-    assert_eq!(tx.read(2), Ok(9));
+-    assert_eq!(tx.read_revisit_at(2, &mut cursor, &mut 0), Ok(9));
+-    assert_eq!(cursor, 4);
++    assert_eq!(tx.read(3), Ok(9));
++    assert_eq!(tx.read(3), Ok(9));
++    assert_eq!(tx.read(0), Ok(7));
++    assert_eq!(tx.read(1), Ok(8));
++    cursor = 0;
++    assert_eq!(tx.read_revisit_at(1, &mut cursor, &mut 0), Ok(8));
++    assert_eq!(cursor, 1);
+     tx.commit().unwrap();
+     assert_eq!(B::scan_details(&scratch).unwrap().rereads, 0);
+-    assert_eq!(B::into_values(db), [7, 8]);
++    assert_eq!(B::into_values(db), [7, 8, 11]);
+ }
+
+ #[cfg(feature = "ss-ordered")]
+diff --git a/crates/stm-bench/examples/ss_search/loops.rs b/crates/stm-bench/examples/ss_search/loops.rs
+--- a/crates/stm-bench/examples/ss_search/loops.rs
++++ b/crates/stm-bench/examples/ss_search/loops.rs
+@@ -248,12 +248,15 @@ fn generated_loops_match_closed_forms_and_use_only_executed_reads() {
+     for (pattern, words) in cases() {
+         let (value, d) = pattern.diagnose(words);
+         let w = words as u64;
++        // Three observations precede the first duplicate. The eight-word
++        // case has exactly three more, so the strict comparison keeps ordered.
++        let picked = stm_backends::SS_PICK && matches!(pattern, Duplicate) && 3 * w / 4 > 6;
+         let (positions, prepared, predictions, consumed) = match pattern {
+             Single => (0, w, 0, w),
+             Twice => (w, w, 0, w),
+             Gather => (w, w, w / 2, w),
+             // A compact cursor loses only the second data slot per pair.
+-            Duplicate if SS_COMPACT || stm_backends::SS_PICK => (3 * w / 4, w, w / 2, w),
++            Duplicate if SS_COMPACT || picked => (3 * w / 4, w, w / 2, w),
+             // Otherwise the first duplicate shifts every later position.
+             Duplicate => (3, w, w / 2, w),
+             Early => (0, 0, 0, 0),
+@@ -271,11 +274,7 @@ fn generated_loops_match_closed_forms_and_use_only_executed_reads() {
+             Twice | Gather | Duplicate => w,
+             Single | Early => 0,
+         };
+-        let reused = if SS_REREAD
+-            || SS_SELECTIVE
+-            || SS_COMPACT
+-            || (stm_backends::SS_PICK && matches!(pattern, Duplicate))
+-        {
++        let reused = if SS_REREAD || SS_SELECTIVE || SS_COMPACT || picked {
+             second
+         } else {
+             d.position_hits

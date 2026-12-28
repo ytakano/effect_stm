@@ -1,0 +1,106 @@
+diff --git a/crates/stm-conformance/tests/opacity/reread.rs b/crates/stm-conformance/tests/opacity/reread.rs
+--- a/crates/stm-conformance/tests/opacity/reread.rs
++++ b/crates/stm-conformance/tests/opacity/reread.rs
+@@ -71,20 +71,27 @@ enum Stop {
+     Extended,
+     FirstKey,
+     SecondPass,
++    Duplicate,
+ }
+
+ fn race<B: Backend>(stop: Stop, new_key: u32) {
+     const INITIAL: [u32; 18] = [
+         1, 2, 0, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40, 50, 60, 70, 80, 90,
+     ];
+-    let db = tx::Stm::<Observed<B>>::with_layout(tx::Layout::fixed(INITIAL)).unwrap();
++    let mut initial = INITIAL;
++    let n = match stop {
++        Stop::Duplicate => {
++            // Keys [1, 1, 0, 3] add three distinct observations before
++            // the duplicate and four after it. Both pick policies choose compact.
++            initial[1] = 1;
++            4
++        }
++        Stop::Extending | Stop::Extended => 9,
++        _ => 2,
++    };
++    let db = tx::Stm::<Observed<B>>::with_layout(tx::Layout::fixed(initial)).unwrap();
+     let mut reader = tx::Context::<_, 18, 4>::new();
+     let mut writer = tx::Context::<_, 18, 4>::new();
+-    let n = if matches!(stop, Stop::Extending | Stop::Extended) {
+-        9
+-    } else {
+-        2
+-    };
+     let policy = Policy::max_attempts(1).unwrap();
+     let sum = |cx: &mut tx::Context<Observed<B>, 18, 4>| {
+         let keys = db.values().slice(0).unwrap();
+@@ -124,6 +131,9 @@ fn race<B: Backend>(stop: Stop, new_key: u32) {
+                 Stop::Extended => observed == 16 && event == Event::Prefetched,
+                 Stop::FirstKey => observed == 1,
+                 Stop::SecondPass => observed == 4,
++                // After eight reads and three revisits, the cursor predicts
++                // keys[2] at position 3, but data[1] is at position 1.
++                Stop::Duplicate => observed == 11 && event == Event::Read(10),
+             } {
+                 break;
+             }
+@@ -135,7 +145,25 @@ fn race<B: Backend>(stop: Stop, new_key: u32) {
+             _ => {}
+         }
+         trace.extend(b.batch(usize::MAX).into_iter().map(|e| (1, e)));
+-        trace.extend(a.batch(usize::MAX).into_iter().map(|e| (0, e)));
++        let resumed = a.batch(usize::MAX);
++        if matches!(stop, Stop::Duplicate) && stm_backends::SS_PICK {
++            // Reusing the original version on a position miss loads the
++            // new candidate directly. Ordered would first revalidate keys[0].
++            assert!(
++                matches!(
++                    resumed.as_slice(),
++                    [
++                        Event::Atomic(Step::Candidate(10, 77)),
++                        Event::Atomic(Step::Load(2) | Step::Load64(2)),
++                        Event::ReadOut(Err(stm::Fault::Conflict(ConflictReason::Read))),
++                        Event::Abort,
++                        Event::Aborted,
++                    ]
++                ),
++                "{resumed:?}"
++            );
++        }
++        trace.extend(resumed.into_iter().map(|e| (0, e)));
+         (left.join().unwrap(), right.join().unwrap())
+     });
+     assert_eq!(write.result, Ok(new_key));
+@@ -146,7 +174,7 @@ fn race<B: Backend>(stop: Stop, new_key: u32) {
+         })
+     );
+     assert_eq!((read.attempts, read.conflicts), (1, 1));
+-    let mut image = INITIAL;
++    let mut image = initial;
+     image[0] = new_key;
+     image[11] = 88;
+     image[10] = 77;
+@@ -161,7 +189,7 @@ fn race<B: Backend>(stop: Stop, new_key: u32) {
+     let cells = db.into_values();
+     assert_eq!(cells, image);
+     assert_eq!(
+-        history::failure(INITIAL, &trace, Some(cells)),
++        history::failure(initial, &trace, Some(cells)),
+         None,
+         "{stop:?}: {trace:?}"
+     );
+@@ -186,6 +214,13 @@ fn exercise<B: Backend>() {
+     }
+ }
+
++#[test]
++fn early_duplicate_rejects_a_concurrent_publish_on_a_second_pass_miss() {
++    race::<SsStm<Recorder>>(Stop::Duplicate, 2);
++    #[cfg(feature = "version32")]
++    race::<stm_backends::v32::model::SsStm<Recorder>>(Stop::Duplicate, 2);
++}
++
+ #[test]
+ fn changed_and_same_value_keys_cannot_mix_snapshots() {
+     exercise::<SsStm<Recorder>>();

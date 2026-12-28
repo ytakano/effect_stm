@@ -1,0 +1,169 @@
+diff --git a/crates/stm-backends/src/ss_stm.rs b/crates/stm-backends/src/ss_stm.rs
+index cfed1d5..c7c0b09 100644
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -772,6 +772,7 @@ impl<
+     }
+
+     #[cfg(feature = "ss-loop-prefetch")]
++    #[cfg_attr(feature = "ss-static", inline)]
+     fn prefetch_loop(&mut self, iterations: core::ops::Range<u32>, lanes: &[LoopRead]) {
+         if L::SEGMENTED
+             || self.write_len != 0
+@@ -787,6 +788,38 @@ impl<
+             }
+             self.next = 0;
+             self.end = 0;
++            #[cfg(feature = "ss-static")]
++            if let &[
++                LoopRead::Direct {
++                    base,
++                    len,
++                    start: 0,
++                    stride: 1,
++                },
++            ] = lanes
++            {
++                // A single contiguous initial run needs no address prediction
++                // or prefix validation. Both slices bound the number of hints.
++                let Some(cells) = self.store.cells.get(base..) else {
++                    return;
++                };
++                let count = len.min(usize::try_from(iterations.end).unwrap_or(usize::MAX));
++                let hints = cells.iter().zip(&mut self.scratch.reads).take(count);
++                for (i, (cell, hint)) in hints.enumerate() {
++                    let version = version::load::<H>(&cell.version);
++                    if version & LOCKED != 0 {
++                        break;
++                    }
++                    *hint = Observation {
++                        slot: base + i,
++                        version,
++                        locked: false,
++                    };
++                    self.end = i + 1;
++                    self.scratch.counts.event(|d| &mut d.loop_prepared);
++                }
++                return;
++            }
+         } else {
+             let offset = usize::try_from(iterations.start)
+                 .ok()
+diff --git a/crates/stm-backends/src/ss_stm/loop_tests.rs b/crates/stm-backends/src/ss_stm/loop_tests.rs
+index 8805351..4b9512e 100644
+--- a/crates/stm-backends/src/ss_stm/loop_tests.rs
++++ b/crates/stm-backends/src/ss_stm/loop_tests.rs
+@@ -32,6 +32,105 @@ fn update<const N: usize>(db: &Store<N>, slot: usize, value: u32) {
+     writer.commit().unwrap();
+ }
+
++#[test]
++fn contiguous_initial_hints_stop_at_each_bound_and_leave_capacity_to_actual_reads() {
++    let initial = [0, 1, 2, 3, 4];
++    let db = B::init(initial);
++    let mut scratch = B::scratch::<3, 1>();
++    for (base, len, end, count) in [
++        (usize::MAX, 2, 2, 0),
++        (5, 2, 2, 0),
++        (1, 0, 2, 0),
++        (1, 2, 0, 0),
++        (1, 2, u32::MAX, 2),
++        (1, usize::MAX, 1, 1),
++        (3, usize::MAX, u32::MAX, 2),
++        (1, usize::MAX, u32::MAX, 3),
++    ] {
++        let mut tx = B::begin(&db, &mut scratch).unwrap();
++        tx.prefetch_loop(0..end, &[direct(base, len, 0, 1)]);
++        assert_eq!((tx.next, tx.end, tx.read_count()), (0, count, 0));
++        for i in 0..count {
++            assert_eq!(tx.read(base + i), Ok(initial[base + i]));
++        }
++        tx.write(4, 99).unwrap();
++        if count == 3 {
++            assert_eq!(tx.read(0), Err(Fault::ReadFull));
++        } else {
++            assert_eq!(tx.read(0), Ok(0));
++        }
++        tx.abort();
++        let d = B::scan_details(&scratch).unwrap();
++        assert_eq!(
++            (d.loop_prepared, d.prefetched),
++            (count as u64, count as u64)
++        );
++        assert_eq!((d.predictions, d.loop_extensions), (0, 0));
++        B::take_counters(&mut scratch);
++    }
++    let mut empty = B::scratch::<0, 0>();
++    let mut tx = B::begin(&db, &mut empty).unwrap();
++    tx.prefetch_loop(0..2, &[ADDRESSES]);
++    assert_eq!(tx.end, 0);
++    assert_eq!(tx.read(0), Err(Fault::ReadFull));
++    tx.abort();
++    assert_eq!(B::into_values(db), initial);
++}
++
++#[test]
++fn contiguous_hints_stop_before_locks_and_recheck_versions_on_use() {
++    let db = B::init([0, 1, 2, 3]);
++    let lanes = [direct(1, 3, 0, 1)];
++    let mut scratch = B::scratch::<3, 1>();
++    let mut holder = B::scratch::<0, 1>();
++    let mut lock = B::begin(&db, &mut holder).unwrap();
++    lock.write(2, 20).unwrap();
++    lock.prepare().unwrap();
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    tx.prefetch_loop(0..3, &lanes);
++    tx.prefetch_loop(0..1, &[ADDRESSES]);
++    assert_eq!((tx.next, tx.end), (0, 1));
++    assert_eq!(tx.read(1), Ok(1));
++    tx.prefetch_loop(0..1, &[ADDRESSES]);
++    assert_eq!((tx.next, tx.end), (1, 1));
++    lock.abort();
++    update(&db, 1, 1);
++    tx.write(0, 9).unwrap();
++    assert_eq!(tx.read(2), Err(Fault::Conflict(ReadConflict)));
++    tx.abort();
++    assert_eq!(B::last_conflict_slot(&scratch), Some(1));
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!(
++        (d.loop_prepared, d.prefetched, d.revalidate.entries),
++        (1, 1, 1)
++    );
++    B::take_counters(&mut scratch);
++
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    tx.write(0, 9).unwrap();
++    tx.prefetch_loop(0..3, &lanes);
++    assert_eq!(tx.end, 0);
++    assert!(tx.restore_writes(&[]));
++    tx.prefetch_loop(0..3, &lanes);
++    assert_eq!(tx.read(1), Ok(1));
++    update(&db, 2, 22);
++    assert_eq!(tx.read(2), Err(Fault::Conflict(ReadConflict)));
++    tx.abort();
++    assert_eq!(B::last_conflict_slot(&scratch), Some(2));
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!(
++        (d.loop_prepared, d.prefetched, d.revalidate.calls),
++        (3, 1, 0)
++    );
++    let mut retry = B::begin(&db, &mut scratch).unwrap();
++    retry.prefetch_loop(0..3, &lanes);
++    assert_eq!(retry.read(1), Ok(1));
++    assert_eq!(retry.read(2), Ok(22));
++    assert_eq!(retry.read(3), Ok(3));
++    retry.commit().unwrap();
++    assert_eq!(B::into_values(db), [0, 1, 22, 3]);
++}
++
+ #[test]
+ fn indirect_predictions_use_the_direct_lane_in_each_row_and_stop_at_capacity() {
+     let db = B::init([0x81, 0, 10, 20]);
+@@ -199,6 +298,7 @@ fn a_loop_hint_cannot_replace_an_existing_prefix_or_run_on_segments() {
+     tx.abort();
+     let cells = [[5, 6].map(B::init_cell)];
+     let mut tx = B::begin_with_segments(&db, &mut scratch, Table(&cells)).unwrap();
++    tx.prefetch_loop(0..2, &[ADDRESSES]);
+     tx.prefetch_loop(0..1, LANES);
+     assert_eq!(tx.read(4), Ok(5));
+     assert_eq!(tx.read(5), Ok(6));

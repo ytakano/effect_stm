@@ -1,0 +1,195 @@
+{
+  "revision": "9222e2707e598448d90112991a3a90544469d4b4",
+  "build": {
+    "bayes": {
+      "flags_and_sources": [
+        "-std=gnu11",
+        "-g",
+        "-Wall",
+        "-pthread",
+        "-O3",
+        "-I../lib",
+        "-DLIST_NO_DUPLICATES",
+        "-DLEARNER_TRY_REMOVE",
+        "-DLEARNER_TRY_REVERSE",
+        "adtree.c",
+        "bayes.c",
+        "data.c",
+        "learner.c",
+        "net.c",
+        "sort.c",
+        "../lib/bitmap.c",
+        "../lib/list.c",
+        "../lib/mt19937ar.c",
+        "../lib/queue.c",
+        "../lib/random.c",
+        "../lib/thread.c",
+        "../lib/vector.c",
+        "-lm"
+      ],
+      "plain": "5cc81332fa756aa0140e3016fe2d01574fec82626a221d93260019df820f204c",
+      "traced": "140608c4bd8bb3b4f7f83d19712ba0dd87f291d20e4d03bfc311effd5d977e02"
+    },
+    "yada": {
+      "flags_and_sources": [
+        "-std=gnu11",
+        "-g",
+        "-Wall",
+        "-pthread",
+        "-O3",
+        "-I../lib",
+        "-DLIST_NO_DUPLICATES",
+        "-DMAP_USE_AVLTREE",
+        "-DSET_USE_RBTREE",
+        "coordinate.c",
+        "element.c",
+        "mesh.c",
+        "region.c",
+        "yada.c",
+        "../lib/avltree.c",
+        "../lib/heap.c",
+        "../lib/list.c",
+        "../lib/mt19937ar.c",
+        "../lib/pair.c",
+        "../lib/queue.c",
+        "../lib/random.c",
+        "../lib/rbtree.c",
+        "../lib/thread.c",
+        "../lib/vector.c",
+        "-lm"
+      ],
+      "plain": "1c44ff3b00fff7ad894cac3f28139f322f7954b2c4900c45107c7577932b4f2e",
+      "traced": "680e9cf676cd4252eba453cf3f882b8692ff307607934c8f0272635e0f1f1f8d"
+    }
+  },
+  "cases": {
+    "bayes-small": {
+      "args": [
+        "-v32",
+        "-r1024",
+        "-n2",
+        "-p20",
+        "-s0",
+        "-i2",
+        "-e2",
+        "-t1"
+      ],
+      "inputs": {},
+      "output": [
+        "Random seed                = 0",
+        "Number of vars             = 32",
+        "Number of records          = 1024",
+        "Max num parents            = 2",
+        "% chance of parent         = 20",
+        "Insert penalty             = 2",
+        "Max num edge learned / var = 2",
+        "Operation quality factor   = 1.000000",
+        "Generating data... done.",
+        "Generating adtree... done.",
+        "Learning structure...done.",
+        "Learn score  = -17168.617188",
+        "Actual score = -17166.921875"
+      ],
+      "complete": true,
+      "transactions": 479,
+      "reads": 4075,
+      "writes": 1189,
+      "sha256": "365ae06f1296df5fb73c1c2c7bee1e0b7c3bb435089d14b0e8fb21be4c737efc"
+    },
+    "bayes-large": {
+      "args": [
+        "-v32",
+        "-r4096",
+        "-n10",
+        "-p40",
+        "-i2",
+        "-e8",
+        "-s1",
+        "-t1"
+      ],
+      "inputs": {},
+      "output": [
+        "Random seed                = 1",
+        "Number of vars             = 32",
+        "Number of records          = 4096",
+        "Max num parents            = 10",
+        "% chance of parent         = 40",
+        "Insert penalty             = 2",
+        "Max num edge learned / var = 8",
+        "Operation quality factor   = 1.000000",
+        "Generating data... done.",
+        "Generating adtree... done.",
+        "Learning structure...done.",
+        "Learn score  = -66247.156250",
+        "Actual score = -64654.265625"
+      ],
+      "complete": true,
+      "transactions": 2299,
+      "reads": 65742,
+      "writes": 6415,
+      "sha256": "ed634620fa0bdc81087ab999b8f85da9feadf1654a3b0d51a7f3560312a82a6f"
+    },
+    "yada-small": {
+      "args": [
+        "-a20",
+        "-i",
+        "inputs/633.2",
+        "-t1"
+      ],
+      "inputs": {
+        "inputs/633.2.node": "0836de8256cb9d27649e46ca2a2fa88645c1c6601c7a48f214ad96c89c65fdf9",
+        "inputs/633.2.ele": "68ad3e1e768603835c5286043ff1ba1eae688f821b2c9f137fdba603460f0c1e",
+        "inputs/633.2.poly": "21b3b98e7ab4cc6db36df27ea234627eadb6193ffb6a86267549fd1aeabaa66c"
+      },
+      "output": [
+        "Angle constraint = 20.000000",
+        "Reading input... done.",
+        "Initial number of mesh elements = 1264",
+        "Initial number of bad elements  = 438",
+        "Starting triangulation... done.",
+        "Final mesh size                 = 2678",
+        "Number of elements processed    = 705",
+        "Final mesh is valid."
+      ],
+      "complete": true,
+      "transactions": 4759,
+      "reads": 233346,
+      "writes": 70451,
+      "sha256": "d1ad8fc24a18e67234b660b84380acc3b2cc0496aaeee65b782fd3a3699579c3"
+    },
+    "yada-large": {
+      "args": [
+        "-a20",
+        "-i",
+        "inputs/ttimeu10000.2",
+        "-t1"
+      ],
+      "inputs": {
+        "inputs/ttimeu10000.2.node": "65b56821810591b8875a636ad7e400888e8b3df1e3f1d40d2c07d22d0d3d2acf",
+        "inputs/ttimeu10000.2.ele": "dbd423fbd164c2137f0d14fd2bf9a02541add5562183e80eeedcae0c07111e15",
+        "inputs/ttimeu10000.2.poly": "6b52990713cf0ea58e499b59adc0734a06b2061b47ae10a86ff7e80650c8de33"
+      },
+      "output": [
+        "Angle constraint = 20.000000",
+        "Reading input... done.",
+        "Initial number of mesh elements = 19998",
+        "Initial number of bad elements  = 4897",
+        "Starting triangulation... done.",
+        "Final mesh size                 = 38772",
+        "Number of elements processed    = 9355",
+        "Final mesh is valid."
+      ],
+      "complete": true,
+      "transactions": 57453,
+      "reads": 2933323,
+      "writes": 869187,
+      "sha256": "0fc61075d8de8b046b5bda1ed0572958e090db7faa488c5b6f689529c73a5eee"
+    }
+  },
+  "compiler": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+  "driver": {
+    "trace.h": "78d507d383e4cbcc2e30da37506aef123dc773eb7d57fd8854b321bc15ae4bf3",
+    "trace.c": "ece72446f115875d4b60f3e88f2035b8fa5fba37580820715bd2cb05297f26b5",
+    "capture.py": "b2314978f15dd5b718a5a94e033e6824e0dfd45297f7d97e3d3670c6ff09d06f"
+  }
+}

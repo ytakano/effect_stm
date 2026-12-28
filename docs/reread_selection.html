@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2b が苦手な更新を補えるか | EffectSTM</title>
+<style>
+:root {
+  --ink:#122f38; --quiet:#4b626c; --teal:#006c59; --rust:#a44224;
+  --line:#cfdbda; --base:#f3f6f4; --deep:#113e42; --pale:#e0f2eb;
+  --mono:ui-monospace, "SFMono-Regular", Consolas, monospace;
+  color-scheme:light;
+}
+* {box-sizing:border-box}
+body {
+  margin:0; background:var(--base); color:var(--ink);
+  font:16px/1.7 "Noto Sans JP","Noto Sans CJK JP","Yu Gothic",Meiryo,sans-serif;
+  font-variant-numeric:tabular-nums; overflow-wrap:anywhere;
+}
+.wrap {width:min(1120px,calc(100% - 64px));margin-inline:auto}
+a {color:#006352;text-underline-offset:.22em}
+a:hover {text-decoration-thickness:2px}
+:focus-visible {outline:3px solid #d98938;outline-offset:4px}
+header {color:white;background:var(--deep)}
+nav, .line, .tools, footer .wrap {display:flex;flex-wrap:wrap;align-items:center;gap:14px}
+nav {justify-content:space-between;padding:20px 0;border-bottom:1px solid #ffffff40}
+nav b {font:700 17px var(--mono);letter-spacing:.02em}
+nav span {font-size:13px;color:#c9e2dc}
+header a {color:white}
+.hero {padding:38px 0 36px;display:grid;grid-template-columns:1.7fr 1fr;gap:52px;align-items:center}
+.eyebrow {font:600 13px/1.5 var(--mono);letter-spacing:.1em;color:var(--teal);margin:0 0 10px}
+header .eyebrow {color:#9de2c7}
+h1,h2,h3,p {margin:0}
+h1 {font-size:clamp(29px,3.35vw,44px);line-height:1.37;letter-spacing:.01em;text-wrap:balance}
+h1 span {display:inline-block}
+h2 {font-size:24px;line-height:1.5}
+h3 {font-size:18px}
+.lead {margin-top:15px;color:#dfedeb;max-width:39em}
+.verdict {border-inline-start:2px solid #97deb6;padding-left:26px}
+.verdict strong {font-size:22px;color:#b5f4d6}
+.verdict p {margin-top:8px;font-size:15px}
+figcaption,.fine,.note,small {color:var(--quiet);font-size:14px}
+.intro {display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin:24px 0 36px}
+.intro article {padding:19px 22px 20px;background:#fff;border-radius:10px;border:1px solid var(--line)}
+.intro b {display:block;font:700 clamp(26px,3vw,36px)/1.35 var(--mono);color:var(--teal);margin:.2em 0}
+.intro article:last-child b {color:var(--ink)}
+.intro p {font-size:14px;color:var(--quiet)}
+.line {justify-content:space-between;align-items:baseline;margin:18px 0 12px}
+.tabs {display:flex;flex-wrap:wrap;gap:7px;margin:16px 0}
+button,select {font:inherit;cursor:pointer;background:white;color:var(--deep)}
+button {font-size:15px;padding:8px 13px;border-radius:7px;border:1px solid #aebebd}
+button:hover {background:#e4efec}
+button[aria-pressed=true] {background:var(--deep);color:white;border-color:var(--deep)}
+select {font-size:15px;font-weight:500;min-height:39px;padding:5px 30px 5px 10px;border:1px solid #93abaa;border-radius:6px}
+label {display:grid;gap:4px;font-weight:600;font-size:13px}
+.tools {align-items:end;margin-bottom:13px}
+.tools p {margin-left:auto}
+[hidden] {display:none!important}
+.panel {border:1px solid var(--line);background:#fff;border-radius:12px;overflow:hidden}
+.settings {padding:17px 22px 14px}
+.note {max-width:70em}
+.plotHead,.row {display:grid;grid-template-columns:minmax(200px,1.2fr) minmax(210px,2fr) 104px 185px;align-items:center;gap:16px;padding:12px 22px;border-top:1px solid #dde5e3}
+.plotHead {color:var(--quiet);font-size:13px;background:#f5f8f7;font-weight:600}
+.plotHead>div:nth-child(2) {display:flex;justify-content:space-between}
+.row:hover {background:#f6faf8}
+.row strong {font-weight:600;font-size:15px}
+.label small {display:block;font-size:12px}
+.scale,.bar {position:relative;height:30px}
+.bar {background:linear-gradient(to right,#f3f6f5,#f3f6f5) center/100% 1px no-repeat}
+.base, .mark, .span {position:absolute}
+.base {width:1px;background:#819491;height:100%;top:0}
+.mark {width:12px;height:12px;top:9px;border:2px solid #fff;background:currentColor;transform:translateX(-50%);border-radius:50%;box-shadow:0 0 0 1px currentColor}
+.span {height:4px;background:currentColor;top:13px;border-radius:2px;opacity:.65}
+.neg {color:var(--rust)}
+.pos {color:var(--teal)}
+.numeric {text-align:right;font:600 17px/1.4 var(--mono)}
+.interval {font:13px/1.55 var(--mono);color:var(--quiet);text-align:right}
+.interval small {display:block;font:12px/1.55 "Noto Sans JP","Noto Sans CJK JP","Yu Gothic",sans-serif}
+.key {display:flex;gap:14px;flex-wrap:wrap;color:var(--quiet);font-size:13px;border-top:1px solid var(--line);padding:13px 22px}
+.key span {display:inline-flex;gap:7px;align-items:center}
+.dot {width:10px;height:10px;border-radius:10px;display:inline-block;background:currentColor}
+section {margin-bottom:34px}
+.explain {display:grid;grid-template-columns:repeat(2,1fr);gap:30px;margin-top:14px}
+.explain div {border-top:2px solid var(--deep);padding-top:14px}
+.explain p {font-size:15px;margin-top:8px}
+details {background:#fff;border:1px solid var(--line);border-radius:8px;padding:12px 20px;margin-block:10px}
+summary {cursor:pointer;font-weight:600}
+details p {font-size:15px;margin:12px 0 4px}
+footer {background:#e3ece8;padding:28px 0;font-size:14px}
+footer .wrap {gap:12px 25px}
+.skip {position:absolute;top:-200px;left:10px;background:white;padding:12px}
+.skip:focus {top:10px;z-index:3}
+#two table {width:100%;border-collapse:collapse;table-layout:fixed;text-align:left;font-size:14px}
+#two th,#two td {padding:8px 20px;border-top:1px solid var(--line)}
+#two thead {background:#f5f8f7;color:var(--quiet)}
+#two th:first-child {width:16%}
+#two .result {display:flex;align-items:center;gap:16px;font:600 16px/1.5 var(--mono)}
+#two .result small {font:500 14px var(--mono)}
+#two .track {flex:1;position:relative;border-top:1px solid var(--line)}
+#two .track::before,#two .track::after {content:"";position:absolute;top:0;transform:translate(-50%,-50%)}
+#two .track::before {left:40%;height:25px;border-left:1px solid var(--quiet)}
+#two .track::after {left:calc((var(--speed) - .4) * 100% / 1.5);border:5px solid;border-radius:50%}
+#two .settings p + p {margin-top:5px}
+#two details {margin:0;border:0;border-top:1px solid var(--line);border-radius:0;font-size:14px}
+@media(max-width:730px){
+  #two th,#two td {padding:8px;font-size:13px}
+  #two th:first-child {width:23%}
+  #two .result {gap:6px;font-size:14px;flex-wrap:wrap;justify-content:space-between}
+  #two .track {order:1;flex-basis:100%;margin-block:5px}
+  #two .track::before {height:14px}
+  #two .track::after {border-width:4px}
+  #two details {padding-inline:14px}
+}
+@media print {
+  #two {break-inside:avoid}
+  #two .panel {overflow:visible}
+}
+@media(max-width:930px){
+  .hero {gap:26px;grid-template-columns:1.5fr 1fr}
+  .intro {gap:10px}
+  .intro article {padding:16px}
+  .plotHead,.row {grid-template-columns:minmax(160px,1fr) minmax(115px,1.3fr) 86px 152px;gap:9px;padding-inline:16px}
+  .interval {font-size:12px}
+}
+@media(max-width:730px){
+  .wrap {width:calc(100% - 32px)}
+  nav span {font-size:12px}
+  .hero,.intro,.explain {grid-template-columns:1fr}
+  .hero {padding:24px 0;gap:18px}
+  .verdict {padding-inline-start:14px}
+  .verdict strong,h2 {font-size:20px}
+  .intro {margin:16px 0 25px}
+  .intro article {display:grid;grid-template-columns:1fr auto;align-items:center;gap:4px 12px;padding:12px 14px}
+  .intro h3 {font-size:16px}
+  .intro b {margin:0;font-size:21px}
+  .intro p {grid-column:1/-1}
+  .tabs {gap:6px}
+  .tabs button {padding:7px 9px;font-size:14px}
+  .tools {gap:8px;align-items:start}
+  .tools label,select {width:100%;min-width:0}
+  .tools p {margin-left:0}
+  .settings,.key {padding:13px 14px}
+  .plotHead {grid-template-columns:1fr;padding:9px 14px}
+  .plotHead>div:not(:nth-child(2)) {display:none}
+  .row {padding:10px 14px;grid-template-columns:1fr auto;gap:4px 9px}
+  .bar {grid-row:2;grid-column:1/-1;height:24px}
+  .span {top:10px}
+  .mark {top:6px}
+  .numeric {grid-row:1;grid-column:2}
+  .interval {grid-row:3;grid-column:1/-1;display:flex;justify-content:space-between;flex-wrap:wrap;text-align:left;gap:6px}
+  .explain {gap:18px}
+}
+#graph table {width:100%;border-collapse:collapse;table-layout:fixed;font-size:14px}
+#graph th,#graph td {padding:9px 18px;border-top:1px solid var(--line)}
+#graph th:first-child {width:24%;text-align:left}
+#graph thead {background:#f5f8f7;color:var(--quiet)}
+#graph .reading {display:grid;grid-template-columns:1fr 7ch 7ch;align-items:center;gap:14px;text-align:right;font:600 16px/1.5 var(--mono)}
+#graph .track {position:relative;border-top:1px solid var(--line)}
+#graph .track::before,#graph .track::after {content:"";position:absolute;top:0;transform:translate(-50%,-50%)}
+#graph .track::before {left:50%;height:24px;border-left:1px solid var(--quiet)}
+#graph .track::after {left:var(--point);border:5px solid;border-radius:50%}
+@media(max-width:850px){
+  #graph th,#graph td {padding:8px;font-size:13px}
+  #graph .reading {grid-template-columns:1fr 1fr;gap:6px;font-size:14px;text-align:center}
+  #graph .track {grid-column:1/-1;margin:6px}
+  #graph .track::before {height:15px}
+}
+@media(max-width:500px){
+  #graph .reading {grid-template-columns:1fr;gap:1px}
+  #graph thead span {display:block;font-size:12px}
+}
+@media print {
+  #graph {break-inside:avoid}
+  #graph .panel {overflow:visible}
+}
+</style>
+</head>
+<body>
+<a href="#plot" class="skip">比較表へ</a>
+<header>
+  <div class="wrap">
+    <nav aria-label="関連資料"><b>EffectSTM</b><span>SS-STM　/　再読と先読み</span>
+      <a href="../bench/applications/selection/README.md">実験記録</a></nav>
+    <div class="hero">
+      <div>
+        <p class="eyebrow">HX90　/　SHORT SCREENING</p>
+        <h1><span>2b が苦手な</span><span>更新を補えるか</span></h1>
+        <p class="lead">同じ配列を2周する更新で、順序を変えたり、同じセルを繰り返し指定したりすると、既読位置の予測が外れる。コンパイラと実行時の情報で2a、2b、3aを使い分けた。</p>
+      </div>
+      <div class="verdict">
+        <strong>既定は2bを維持</strong>
+        <p>2周目だけ逆順にする更新と重複する更新では、配置を変えても効果が残った。Labyrinth の主条件では追加の処理率改善を確認できなかった。</p>
+      </div>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <div class="line"><h2>2bから適応版に替えた結果</h2><span class="fine">単独の更新とアプリ全体を別々に計測</span></div>
+  <div class="intro" aria-label="主な結果">
+    <article><h3>2周目だけ逆順</h3><b>1.83倍</b><p>64件の更新で、再検証が24,512項目から8,128項目に減った。5配置の速度比の中央値。</p></article>
+    <article><h3>重複する更新</h3><b>1.40倍</b><p>32セルを2度ずつ更新。5配置の全てで2bより速く、速度比は1.35〜1.41倍だった。</p></article>
+    <article><h3>Labyrinth 全体</h3><b>−0.8%</b><p>入力1・セル別・7ワーカーの処理率の変化。STM 呼出の p99 は2.2%短縮した。初回6対。</p></article>
+  </div>
+
+  <section id="plot" aria-labelledby="chartTitle">
+    <div class="line"><h2 id="chartTitle">条件別に効果を比べる</h2>
+      <a class="fine" id="csv" href="../bench/applications/selection/data/range/layout/summary.csv">この表の CSV</a>
+    </div>
+    <div class="tabs" id="tabs" role="group" aria-label="評価の種類"></div>
+    <div class="panel">
+      <div class="settings">
+        <div class="tools">
+          <label>比較の向き<select id="pair"></select></label>
+          <label>指標<select id="metric"></select></label>
+          <p class="fine" id="status" role="status" aria-live="polite"></p>
+        </div>
+        <p class="note" id="caption"></p>
+      </div>
+      <div class="plotHead" aria-hidden="true"><div>条件</div><div><span id="axisMin"></span><b id="origin"></b><span id="axisMax"></span></div><div style="text-align:right">中央値</div><div id="rangeLabel" style="text-align:right"></div></div>
+      <div id="rows" role="list" aria-label="測定値"></div>
+      <noscript><p class="settings">条件を切り替えるには JavaScript が必要です。全ての値は<a href="../bench/applications/selection/README.md">実験記録の表</a>でも読めます。</p></noscript>
+      <div class="key"><span><i class="dot pos"></i>改善方向</span><span><i class="dot neg"></i>悪化方向</span><span>● 中央値</span><span id="legend"></span></div>
+    </div>
+  </section>
+
+  <section id="two" aria-labelledby="twoTitle">
+    <div class="line">
+      <h2 id="twoTitle">どこで重複すると2aが有利か</h2>
+      <a class="fine" href="../bench/applications/selection/two/README.md">二択の実験記録</a>
+    </div>
+    <div class="panel">
+      <div class="settings">
+        <p>昇順の64件のうち、1件だけ直前と同じセルを指定した。初版は重複があれば2aを選ぶ。追試では重複後に増えた既読項目がそれ以前より多ければ2a、それ以外は2bを選ぶ。</p>
+        <p class="fine" id="twoScale">縦線は各版と同じソースで作った2b固定（1.000倍）。点は各12対の速度比の中央値で、右ほど速い。初版と追試は別ビルドで、両者を直接比較していない。</p>
+      </div>
+      <table aria-labelledby="twoTitle" aria-describedby="twoScale">
+        <thead><tr><th scope="col">重複位置</th><th scope="col">初版・重複の有無</th><th scope="col">追試・重複の位置</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">2件目</th>
+            <td><div class="result pos"><small>2a</small><i class="track" style="--speed:1.630" aria-hidden="true"></i>1.630倍</div></td>
+            <td><div class="result pos"><small>2a</small><i class="track" style="--speed:1.757" aria-hidden="true"></i>1.757倍</div></td>
+          </tr>
+          <tr><th scope="row">17件目</th>
+            <td><div class="result pos"><small>2a</small><i class="track" style="--speed:1.288" aria-hidden="true"></i>1.288倍</div></td>
+            <td><div class="result pos"><small>2a</small><i class="track" style="--speed:1.377" aria-hidden="true"></i>1.377倍</div></td>
+          </tr>
+          <tr><th scope="row">33件目</th>
+            <td><div class="result pos"><small>2a</small><i class="track" style="--speed:1.140" aria-hidden="true"></i>1.140倍</div></td>
+            <td><div class="result neg"><small>2b</small><i class="track" style="--speed:0.851" aria-hidden="true"></i>0.851倍</div></td>
+          </tr>
+          <tr><th scope="row">49件目</th>
+            <td><div class="result neg"><small>2a</small><i class="track" style="--speed:0.908" aria-hidden="true"></i>0.908倍</div></td>
+            <td><div class="result neg"><small>2b</small><i class="track" style="--speed:0.889" aria-hidden="true"></i>0.889倍</div></td>
+          </tr>
+          <tr><th scope="row">63件目</th>
+            <td><div class="result neg"><small>2a</small><i class="track" style="--speed:0.687" aria-hidden="true"></i>0.687倍</div></td>
+            <td><div class="result neg"><small>2b</small><i class="track" style="--speed:0.968" aria-hidden="true"></i>0.968倍</div></td>
+          </tr>
+          <tr><th scope="row">64件目</th>
+            <td><div class="result neg"><small>2a</small><i class="track" style="--speed:0.673" aria-hidden="true"></i>0.673倍</div></td>
+            <td><div class="result neg"><small>2b</small><i class="track" style="--speed:0.977" aria-hidden="true"></i>0.977倍</div></td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="key">追試で2bを選んだ場合も、速度は2b固定と一致しなかった。重複のない昇順を含む合成負荷8条件で、初回6対と追加12対の両方で速度が3%を超えて低下したため、追試の方式も見送った。</p>
+      <details>
+        <summary>重複の位置で差が出る理由</summary>
+        <p>同じ順に2周読み、2周目で更新する。早い段階で重複すると、その後の読取位置の予測がずれる。2aは位置を補正できるが、重複が末尾に近いほど補正の効く範囲が狭い。2aと2bの二択では、2aに替えると2bによる書込先の探索の短縮も失う。</p>
+      </details>
+    </div>
+  </section>
+
+  <section id="graph" aria-labelledby="graphTitle">
+    <div class="line">
+      <h2 id="graphTitle">走査が減ると再生も速くなるか</h2>
+      <a class="fine" href="../bench/applications/selection/graph/README.md">Bayes と Yada の実験記録</a>
+    </div>
+    <div class="panel">
+      <div class="settings">
+        <div class="tools">
+          <label>操作列の入力
+            <select id="graphCase" disabled>
+              <option value="yada-large">Yada 大</option><option value="yada-small">Yada 小</option>
+              <option value="bayes-large">Bayes 大</option><option value="bayes-small">Bayes 小</option>
+            </select>
+          </label>
+          <p class="fine">基準は仮想境界なしの2b。位置付き2b、2a、二択には仮想境界を指定。</p>
+        </div>
+        <p>記録した操作列を1ワーカーの SS-STM で再生した。アプリ全体の性能は未測定。表は通常のコード配置で、セル番号の振り方を変えた結果。</p>
+        <p>大入力では<a href="../bench/applications/selection/graph/README.md#コード配置を変えても残る差">コード配置を変えた追試</a>でも既読版の再利用が2bより速かった。書込み短縮を併用したときの順位は入れ替わった。</p>
+      </div>
+      <table aria-labelledby="graphTitle graphCase" aria-describedby="graphScale" hidden>
+        <thead><tr><th scope="col">方式</th><th scope="col">初出順 <span>速度比・総走査</span></th><th scope="col">置換後 <span>速度比・総走査</span></th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="key" id="graphScale">縦線は1倍。点は同じブロックの時間比（基準 ÷ 各方式）8個の中央値で、右ほど速い。総走査は別の診断で数えた走査項目数の増減率で、マイナスなら減少。対照は同じ2bを別に測った。</p>
+      <noscript><p class="settings">表の表示には JavaScript が必要です。数値は実験記録から確認できます。</p></noscript>
+    </div>
+  </section>
+
+  <section aria-labelledby="why">
+    <p class="eyebrow">DIAGNOSTICS</p>
+    <h2 id="why">何が減ったのか</h2>
+    <div class="explain">
+      <div><h3>2周目の順序が変わる場合</h3>
+        <p>2bは位置が合えば既読の版を使う。2aは予測が外れ、通常の探索で同じセルを見つけた場合にもその版を使える。次の位置も補正する。2周目だけ逆順にすると既読集合の再検証が減った。仮書込みの探索は4,032項目のまま残った。</p></div>
+      <div><h3>配列を右にずらす場合</h3>
+        <p>1周の更新なので2aと読取専用の先読みは適用されない。別実験で2bに仮書込みの下限を加えると、右シフト64語の仮書込み探索は4,096項目から0になった。同じ64語の左シフトでは5配置とも速度比が1を下回った。</p></div>
+      <div><h3>読取りが長く続く場合</h3>
+        <p>読取専用で走査できる範囲の版を先に採取する。反復番号から終了位置が分かるときは、その反復までに制限する。読んだ値で止まる場合は通常の読取りで始め、継続したときだけ少しずつ先読みする。</p></div>
+      <div><h3>アプリに戻すとどうなるか</h3>
+        <p>Labyrinth の8語の読取り単体は2bの89.4 nsから適応版の67.1 nsに短縮した。アプリ全体では取引外の計算や更新、同期も行う。取引単体の試験には競合がなく、実行ファイルも異なる。単体の倍率をアプリに掛けてはいない。</p></div>
+    </div>
+  </section>
+  <section aria-labelledby="about">
+    <h2 id="about">測定の読み方</h2>
+    <details><summary>2b、静的版、適応版の違い</summary>
+      <p>対照の2bは、実際に読んだ位置を書込みとの照合に使う。書込容量が16以上なら、仮書込みの最大セル番号より大きいセルの探索も省く。静的版と適応版はこの機構を保ち、適格な2周に2aの位置補正、読取専用の列に3aから発展させた先読みを使う。</p>
+      <p>静的版は途中終了がないループの上限から選ぶ。適応版は実際の反復予定数と終了条件も使う。定数添字が8語以上等間隔に並ぶ場合は両版で先読む。仮書込みの下限を追加する実験は別に示した。</p>
+    </details>
+    <details><summary>1倍、割合、ポイントの違い</summary>
+      <p>速度比は各対で右の処理率を左の処理率で割る。一定量の処理を測ったときは左の時間を右の時間で割る。1.4倍は同じ時間に処理できる量が40%増えることを示す。p99 は右の時間を左で割るため小さい方がよい。STM の呼出には取引本体、検証、確定と内部での再試行を含む。</p>
+      <p>成功割合と上限到達率は、右から左を引いた差をポイントで示す。たとえば成功割合が60%から62%になれば +2ポイント。短い取引では処理率と p99 で判定した。</p>
+    </details>
+    <details><summary>どこまでを確認したか</summary>
+      <p>短時間選別では6対を取り、外れた条件を別の12対で確認した。処理率0.97倍以上、p99 が1.05倍以下、成功割合の低下が1ポイント以内、上限到達率の増加が1ポイント以内を目安とした。同じ2b同士の再確認でも外れた条件は保留する。</p>
+      <p>合成負荷と取引単体は初回の後に取り直した12対を表示する。線は小さい方から3番目〜10番目。配置を変えた実験では5配置それぞれで6対を測り、各配置の中央値の範囲を示す。これらの範囲は正式採用の判定には使っていない。</p>
+    </details>
+  </section>
+</main>
+<footer><div class="wrap">
+  <a href="../bench/applications/selection/README.md">結果と解釈</a>
+  <a href="../bench/applications/selection/reproduction.md">実行と再集計</a>
+  <a href="../bench/applications/selection/verification.md">検証記録</a>
+  <a href="../bench/applications/selection/data.sha256">データの SHA-256</a>
+  <a href="reread_combinations.html">以前の組合せ実験</a>
+</div></footer>
+<script type="application/json" id="measurements">{"applications":[{"suite":"stamp","app":"labyrinth","input":1,"method":"ss","workers":7,"comparison":"adaptive","pairs":6,"speed":0.9920741596531111,"speed_low":null,"speed_high":null,"p99":0.9777700590482806,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":0.999496580528602,"aa_p99":1.0,"success":-3.866617457098701e-05,"limit":-1.9902381783183687e-05},{"suite":"stamp","app":"labyrinth","input":1,"method":"ss","workers":7,"comparison":"static","pairs":6,"speed":1.0081385595917953,"speed_low":null,"speed_high":null,"p99":1.0,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":0.999496580528602,"aa_p99":1.0,"success":-8.82699486941401e-05,"limit":-1.131059230166639e-05},{"suite":"short","app":"hot-inc","input":null,"method":"ss-grouped","workers":1,"comparison":"adaptive","pairs":12,"speed":1.0314246179532436,"speed_low":0.9910858436987445,"speed_high":1.0829257440695315,"p99":1.0,"p99_low":1.0,"p99_high":1.125,"verdict":"pass","aa_pairs":12,"aa_speed":0.9974981881934861,"aa_p99":1.0,"success":0.0,"limit":0.0},{"suite":"short","app":"private-inc","input":null,"method":"ss-grouped","workers":1,"comparison":"adaptive","pairs":12,"speed":1.0470908185455214,"speed_low":1.0132799488478406,"speed_high":1.0960962471967237,"p99":1.0,"p99_low":1.0,"p99_high":1.125,"verdict":"pass","aa_pairs":12,"aa_speed":0.9998911855822876,"aa_p99":1.0,"success":0.0,"limit":0.0},{"suite":"short","app":"private-inc","input":null,"method":"ss-grouped","workers":7,"comparison":"adaptive","pairs":6,"speed":1.0756593308863172,"speed_low":null,"speed_high":null,"p99":1.0,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":12,"aa_speed":0.9880859232726004,"aa_p99":1.0,"success":0.0,"limit":0.0},{"suite":"short","app":"read8","input":null,"method":"ss-grouped","workers":1,"comparison":"adaptive","pairs":6,"speed":1.0012510877465246,"speed_low":null,"speed_high":null,"p99":1.0,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":0.9924878132198489,"aa_p99":1.0,"success":0.0,"limit":0.0},{"suite":"short","app":"read8","input":null,"method":"ss-grouped","workers":7,"comparison":"adaptive","pairs":6,"speed":1.0025126875913477,"speed_low":null,"speed_high":null,"p99":1.0,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":1.0083958616052624,"aa_p99":1.0,"success":0.0,"limit":0.0},{"suite":"stamp","app":"intruder","input":1,"method":"ss","workers":5,"comparison":"adaptive","pairs":12,"speed":0.967897981051416,"speed_low":0.9646054131854744,"speed_high":0.9715545266449475,"p99":1.0625814863102998,"p99_low":1.040868454661558,"p99_high":1.0639147802929427,"verdict":"outside","aa_pairs":12,"aa_speed":0.9997703677651646,"aa_p99":1.0,"success":0.0,"limit":0.002300038344139473},{"suite":"stamp","app":"kmeans","input":0,"method":"ss","workers":1,"comparison":"adaptive","pairs":6,"speed":1.0080834451094898,"speed_low":null,"speed_high":null,"p99":1.0,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":0.998467602776145,"aa_p99":1.0294659300184161,"success":0.0,"limit":0.0},{"suite":"stamp","app":"kmeans","input":0,"method":"ss","workers":3,"comparison":"adaptive","pairs":12,"speed":1.011938648604014,"speed_low":1.0113732952075787,"speed_high":1.014509350868651,"p99":1.0546075085324231,"p99_low":1.035754189944134,"p99_high":1.0728100113765642,"verdict":"outside","aa_pairs":12,"aa_speed":1.0012180905019163,"aa_p99":1.0,"success":0.0,"limit":-0.003940511861812674},{"suite":"stamp","app":"labyrinth","input":0,"method":"ss-grouped","workers":3,"comparison":"adaptive","pairs":6,"speed":0.9827243394992657,"speed_low":null,"speed_high":null,"p99":1.0,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":0.9973983592653863,"aa_p99":1.0,"success":0.004351873524471228,"limit":-2.6379151033720438e-05},{"suite":"stamp","app":"labyrinth","input":0,"method":"ss","workers":3,"comparison":"adaptive","pairs":6,"speed":0.9956488524963214,"speed_low":null,"speed_high":null,"p99":1.0200062519537356,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":1.010066939023686,"aa_p99":0.9801899478815448,"success":0.0026449891448233867,"limit":-5.2206468031585406e-05},{"suite":"stamp","app":"labyrinth","input":1,"method":"ss-grouped","workers":7,"comparison":"adaptive","pairs":6,"speed":0.9943479090882893,"speed_low":null,"speed_high":null,"p99":0.9841230463904739,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":0.9981463417514225,"aa_p99":1.0,"success":-9.542190482691407e-05,"limit":-0.00011758223558245646},{"suite":"short","app":"hot-inc","input":null,"method":"ss-grouped","workers":1,"comparison":"static","pairs":12,"speed":1.0396582303016824,"speed_low":1.0108707712606524,"speed_high":1.06450463207746,"p99":1.0,"p99_low":1.0,"p99_high":1.125,"verdict":"pass","aa_pairs":12,"aa_speed":0.9974981881934861,"aa_p99":1.0,"success":0.0,"limit":0.0},{"suite":"short","app":"private-inc","input":null,"method":"ss-grouped","workers":1,"comparison":"static","pairs":12,"speed":1.0389983347515188,"speed_low":0.9936047570756532,"speed_high":1.0818965832925735,"p99":1.0,"p99_low":1.0,"p99_high":1.2857142857142858,"verdict":"pass","aa_pairs":12,"aa_speed":0.9998911855822876,"aa_p99":1.0,"success":0.0,"limit":0.0},{"suite":"short","app":"private-inc","input":null,"method":"ss-grouped","workers":7,"comparison":"static","pairs":12,"speed":1.0310171591977375,"speed_low":0.9896295268503703,"speed_high":1.0624114825966064,"p99":1.0,"p99_low":1.0,"p99_high":1.125,"verdict":"pass","aa_pairs":12,"aa_speed":0.9880859232726004,"aa_p99":1.0,"success":0.0,"limit":0.0},{"suite":"short","app":"read8","input":null,"method":"ss-grouped","workers":1,"comparison":"static","pairs":6,"speed":1.0724154874289167,"speed_low":null,"speed_high":null,"p99":1.0,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":0.9924878132198489,"aa_p99":1.0,"success":0.0,"limit":0.0},{"suite":"short","app":"read8","input":null,"method":"ss-grouped","workers":7,"comparison":"static","pairs":6,"speed":1.0624773137652135,"speed_low":null,"speed_high":null,"p99":1.0,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":1.0083958616052624,"aa_p99":1.0,"success":0.0,"limit":0.0},{"suite":"stamp","app":"intruder","input":1,"method":"ss","workers":5,"comparison":"static","pairs":12,"speed":0.966658103291048,"speed_low":0.9617922215191401,"speed_high":0.9700011392676962,"p99":1.1355932203389831,"p99_low":1.1226053639846743,"p99_high":1.1460234680573664,"verdict":"outside","aa_pairs":12,"aa_speed":0.9997703677651646,"aa_p99":1.0,"success":0.0,"limit":0.0029215327865271673},{"suite":"stamp","app":"kmeans","input":0,"method":"ss","workers":1,"comparison":"static","pairs":6,"speed":1.0130271963840691,"speed_low":null,"speed_high":null,"p99":1.014732965009208,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":0.998467602776145,"aa_p99":1.0294659300184161,"success":0.0,"limit":0.0},{"suite":"stamp","app":"kmeans","input":0,"method":"ss","workers":3,"comparison":"static","pairs":6,"speed":1.0132817928094149,"speed_low":null,"speed_high":null,"p99":0.9908987485779295,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":12,"aa_speed":1.0012180905019163,"aa_p99":1.0,"success":0.0,"limit":0.0008921367955025172},{"suite":"stamp","app":"labyrinth","input":0,"method":"ss-grouped","workers":3,"comparison":"static","pairs":6,"speed":1.0000688823615878,"speed_low":null,"speed_high":null,"p99":1.0,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":0.9973983592653863,"aa_p99":1.0,"success":0.006053213280180063,"limit":-4.235591745800601e-05},{"suite":"stamp","app":"labyrinth","input":0,"method":"ss","workers":3,"comparison":"static","pairs":6,"speed":1.0161747453443981,"speed_low":null,"speed_high":null,"p99":1.0,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":1.010066939023686,"aa_p99":0.9801899478815448,"success":-0.0036145826012965055,"limit":-1.1448081787890404e-05},{"suite":"stamp","app":"labyrinth","input":1,"method":"ss-grouped","workers":7,"comparison":"static","pairs":6,"speed":0.9991749071625052,"speed_low":null,"speed_high":null,"p99":0.992061523195237,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":0.9981463417514225,"aa_p99":1.0,"success":-1.2302809268089477e-05,"limit":-0.00010800917525954459},{"suite":"stamp","app":"vacation","input":1,"method":"ss","workers":7,"comparison":"adaptive","pairs":6,"speed":0.9824751338891162,"speed_low":null,"speed_high":null,"p99":1.015180265654649,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":1.000457479301999,"aa_p99":1.0,"success":0.0,"limit":0.0},{"suite":"stamp","app":"vacation","input":1,"method":"ss","workers":7,"comparison":"static","pairs":6,"speed":1.0088881043415687,"speed_low":null,"speed_high":null,"p99":0.9921722113502935,"p99_low":null,"p99_high":null,"verdict":"pass","aa_pairs":6,"aa_speed":1.000457479301999,"aa_p99":1.0,"success":0.0,"limit":0.0}],"loops":[{"pattern":"single","words":8,"comparison":"static","pairs":12,"speed":1.1373010093872182,"speed_low":1.135125808247133,"speed_high":1.1452184281286406},{"pattern":"single","words":64,"comparison":"static","pairs":12,"speed":4.927197793899856,"speed_low":4.242482835225511,"speed_high":4.940857997848475},{"pattern":"single","words":256,"comparison":"static","pairs":12,"speed":3.4814329536213746,"speed_low":3.467037834665264,"speed_high":3.4840619396180186},{"pattern":"single","words":1024,"comparison":"static","pairs":12,"speed":3.7878068632776456,"speed_low":3.211214793288894,"speed_high":3.789812208626339},{"pattern":"twice","words":8,"comparison":"static","pairs":12,"speed":1.1623611520263353,"speed_low":1.158440406357212,"speed_high":1.1626741613912166},{"pattern":"twice","words":64,"comparison":"static","pairs":12,"speed":3.3721855893864383,"speed_low":3.3613281998482436,"speed_high":3.394567799991323},{"pattern":"twice","words":256,"comparison":"static","pairs":12,"speed":3.230062102408541,"speed_low":3.228084864639018,"speed_high":3.232166878749318},{"pattern":"twice","words":1024,"comparison":"static","pairs":12,"speed":3.7068442648312008,"speed_low":3.167555487985783,"speed_high":3.72142241976409},{"pattern":"gather","words":8,"comparison":"static","pairs":12,"speed":0.9113609633830161,"speed_low":0.9093183157529315,"speed_high":0.9131768909967193},{"pattern":"gather","words":64,"comparison":"static","pairs":12,"speed":2.132193006541674,"speed_low":2.1242775662657167,"speed_high":2.3287174079990254},{"pattern":"gather","words":256,"comparison":"static","pairs":12,"speed":3.1743488878931707,"speed_low":2.8286361030799294,"speed_high":3.1757229289934656},{"pattern":"gather","words":1024,"comparison":"static","pairs":12,"speed":3.635165920741106,"speed_low":3.222992561914646,"speed_high":3.6499330362578224},{"pattern":"duplicate","words":8,"comparison":"static","pairs":12,"speed":1.069333448813842,"speed_low":1.0654805451599891,"speed_high":1.0750560756658845},{"pattern":"duplicate","words":64,"comparison":"static","pairs":12,"speed":4.052519416659967,"speed_low":3.816580849928279,"speed_high":4.256382816971519},{"pattern":"duplicate","words":256,"comparison":"static","pairs":12,"speed":6.472971152652398,"speed_low":6.365999888988291,"speed_high":6.813226310125998},{"pattern":"duplicate","words":1024,"comparison":"static","pairs":12,"speed":7.729337230497034,"speed_low":7.71260834098606,"speed_high":8.060062365535027},{"pattern":"early","words":8,"comparison":"static","pairs":12,"speed":1.0201875217510712,"speed_low":1.0145190688390981,"speed_high":1.0500487301496302},{"pattern":"early","words":64,"comparison":"static","pairs":12,"speed":1.0159946529488617,"speed_low":1.0120780962652618,"speed_high":1.023514833755927},{"pattern":"early","words":256,"comparison":"static","pairs":12,"speed":1.0152543432857084,"speed_low":0.9938209014134348,"speed_high":1.0184020579241868},{"pattern":"early","words":1024,"comparison":"static","pairs":12,"speed":1.0140236294389093,"speed_low":1.0052257468264971,"speed_high":1.017949768423684},{"pattern":"single","words":8,"comparison":"adaptive","pairs":12,"speed":1.0048718810855382,"speed_low":0.9995540487772835,"speed_high":1.009385846753107},{"pattern":"single","words":64,"comparison":"adaptive","pairs":12,"speed":5.148285873420733,"speed_low":5.133373326250618,"speed_high":5.1846273126775495},{"pattern":"single","words":256,"comparison":"adaptive","pairs":12,"speed":3.50519510838528,"speed_low":3.499125053231353,"speed_high":3.50695158910741},{"pattern":"single","words":1024,"comparison":"adaptive","pairs":12,"speed":3.805337954953172,"speed_low":3.7957600937900744,"speed_high":3.8120549247749382},{"pattern":"twice","words":8,"comparison":"adaptive","pairs":12,"speed":1.0043340622581274,"speed_low":1.0025601344857644,"speed_high":1.0047811889184095},{"pattern":"twice","words":64,"comparison":"adaptive","pairs":12,"speed":3.220150298359246,"speed_low":3.2131273974053047,"speed_high":3.234746195352594},{"pattern":"twice","words":256,"comparison":"adaptive","pairs":12,"speed":3.2123160163763056,"speed_low":3.211535066869298,"speed_high":3.2133792391852616},{"pattern":"twice","words":1024,"comparison":"adaptive","pairs":12,"speed":3.6806974300036455,"speed_low":3.126064373693342,"speed_high":3.687668000380221},{"pattern":"gather","words":8,"comparison":"adaptive","pairs":12,"speed":0.9973915573876956,"speed_low":0.9947815793927298,"speed_high":0.9976982674580793},{"pattern":"gather","words":64,"comparison":"adaptive","pairs":12,"speed":2.1609917006943036,"speed_low":2.1530467374330473,"speed_high":2.354488562529206},{"pattern":"gather","words":256,"comparison":"adaptive","pairs":12,"speed":3.2018519306410838,"speed_low":3.1367960807298427,"speed_high":3.2031367131399184},{"pattern":"gather","words":1024,"comparison":"adaptive","pairs":12,"speed":3.6631580206580185,"speed_low":3.6607870391858452,"speed_high":3.669686198683249},{"pattern":"duplicate","words":8,"comparison":"adaptive","pairs":12,"speed":1.2341438535419114,"speed_low":1.232486003874862,"speed_high":1.2376626245342184},{"pattern":"duplicate","words":64,"comparison":"adaptive","pairs":12,"speed":3.753788266255163,"speed_low":3.5899055244335627,"speed_high":3.837374260190544},{"pattern":"duplicate","words":256,"comparison":"adaptive","pairs":12,"speed":6.361962678098273,"speed_low":4.773405372749054,"speed_high":6.5845570346915965},{"pattern":"duplicate","words":1024,"comparison":"adaptive","pairs":12,"speed":7.9695601279160515,"speed_low":7.803120166083205,"speed_high":8.473417851533322},{"pattern":"early","words":8,"comparison":"adaptive","pairs":12,"speed":0.9709168284907377,"speed_low":0.9654770066448686,"speed_high":0.9749616658590499},{"pattern":"early","words":64,"comparison":"adaptive","pairs":12,"speed":0.970870570596162,"speed_low":0.9443607325637741,"speed_high":0.9759310079677577},{"pattern":"early","words":256,"comparison":"adaptive","pairs":12,"speed":0.9705774850940081,"speed_low":0.9663313894741014,"speed_high":0.9740323533511673},{"pattern":"early","words":1024,"comparison":"adaptive","pairs":12,"speed":0.9710553307485865,"speed_low":0.9626741094109807,"speed_high":0.9731966811787903},{"pattern":"single","words":8,"comparison":"static-adaptive","pairs":12,"speed":0.8802523505689642,"speed_low":0.8761472437899661,"speed_high":0.8850203820720821},{"pattern":"single","words":64,"comparison":"static-adaptive","pairs":12,"speed":1.0436794973541959,"speed_low":1.042168481326304,"speed_high":1.0496775355680807},{"pattern":"single","words":256,"comparison":"static-adaptive","pairs":12,"speed":1.0105554464718047,"speed_low":1.0059102215403213,"speed_high":1.0146769763476133},{"pattern":"single","words":1024,"comparison":"static-adaptive","pairs":12,"speed":1.002102070782835,"speed_low":1.0017425905528372,"speed_high":1.0044937026884597},{"pattern":"twice","words":8,"comparison":"static-adaptive","pairs":12,"speed":0.8643435512336981,"speed_low":0.8638418309013682,"speed_high":0.8648308275328146},{"pattern":"twice","words":64,"comparison":"static-adaptive","pairs":12,"speed":0.9567432621132937,"speed_low":0.9547595749038527,"speed_high":0.9578875235178174},{"pattern":"twice","words":256,"comparison":"static-adaptive","pairs":12,"speed":0.9952085610881705,"speed_low":0.9912242013284022,"speed_high":0.9958682711492254},{"pattern":"twice","words":1024,"comparison":"static-adaptive","pairs":12,"speed":0.9957913262111568,"speed_low":0.9941817244500375,"speed_high":0.9961587362232353},{"pattern":"gather","words":8,"comparison":"static-adaptive","pairs":12,"speed":1.0945174717103228,"speed_low":1.0888408720569558,"speed_high":1.1004961751022373},{"pattern":"gather","words":64,"comparison":"static-adaptive","pairs":12,"speed":1.0129147449605846,"speed_low":1.0086591894192296,"speed_high":1.0169663499006008},{"pattern":"gather","words":256,"comparison":"static-adaptive","pairs":12,"speed":1.0103892641185217,"speed_low":1.0081649268117088,"speed_high":1.016098839069871},{"pattern":"gather","words":1024,"comparison":"static-adaptive","pairs":12,"speed":1.0068560253915313,"speed_low":1.0026937910971596,"speed_high":1.0200660104707948},{"pattern":"duplicate","words":8,"comparison":"static-adaptive","pairs":12,"speed":1.1532780791805535,"speed_low":1.1492920612294901,"speed_high":1.1684857882456896},{"pattern":"duplicate","words":64,"comparison":"static-adaptive","pairs":12,"speed":0.9028001474232843,"speed_low":0.9014538458919863,"speed_high":0.998851673438167},{"pattern":"duplicate","words":256,"comparison":"static-adaptive","pairs":12,"speed":1.0014573366231345,"speed_low":0.6745839099941393,"speed_high":1.0038846244454043},{"pattern":"duplicate","words":1024,"comparison":"static-adaptive","pairs":12,"speed":0.868201175659178,"speed_low":0.600998625844306,"speed_high":1.0116542847098817},{"pattern":"early","words":8,"comparison":"static-adaptive","pairs":12,"speed":0.9551590793762482,"speed_low":0.9484300942009399,"speed_high":0.956542748960733},{"pattern":"early","words":64,"comparison":"static-adaptive","pairs":12,"speed":0.956595763166323,"speed_low":0.9529293610048432,"speed_high":0.9643241019652596},{"pattern":"early","words":256,"comparison":"static-adaptive","pairs":12,"speed":0.9546546961104481,"speed_low":0.9519665094869947,"speed_high":0.9591465035894708},{"pattern":"early","words":1024,"comparison":"static-adaptive","pairs":12,"speed":0.9562096470552847,"speed_low":0.9511022467606229,"speed_high":0.9600954095768359}],"patterns":[{"case":"ascending","n":64,"stop":64,"comparison":"static","pairs":12,"speed":0.9955815623810309,"speed_low":0.9910826022072501,"speed_high":1.1432489486362714},{"case":"descending","n":64,"stop":64,"comparison":"static","pairs":12,"speed":0.9447448141221557,"speed_low":0.8638172556234571,"speed_high":0.9495204837787677},{"case":"shuffled","n":64,"stop":64,"comparison":"static","pairs":12,"speed":0.9485224348770122,"speed_low":0.8487834146559107,"speed_high":0.9518792120956203},{"case":"duplicate","n":64,"stop":64,"comparison":"static","pairs":12,"speed":1.333162660491479,"speed_low":1.3125776451984748,"speed_high":1.4462441376086685},{"case":"sparse","n":64,"stop":64,"comparison":"static","pairs":12,"speed":2.1786167532793463,"speed_low":2.0483984100912576,"speed_high":2.224994381018017},{"case":"alternating","n":64,"stop":64,"comparison":"static","pairs":12,"speed":1.190049955585208,"speed_low":1.1644929493836478,"speed_high":1.3131606911137168},{"case":"scan","n":1,"stop":64,"comparison":"static","pairs":12,"speed":0.9907055964369336,"speed_low":0.9611986648663343,"speed_high":1.031692037975047},{"case":"scan","n":8,"stop":64,"comparison":"static","pairs":12,"speed":0.9652884080458631,"speed_low":0.9581219619799938,"speed_high":0.9746826964497726},{"case":"scan","n":15,"stop":64,"comparison":"static","pairs":12,"speed":0.9355057760610268,"speed_low":0.9332329172155485,"speed_high":0.9381133899350089},{"case":"scan","n":16,"stop":64,"comparison":"static","pairs":12,"speed":0.9393380616121929,"speed_low":0.9390424066748875,"speed_high":0.9461113440689654},{"case":"scan","n":17,"stop":64,"comparison":"static","pairs":12,"speed":0.9429761786972131,"speed_low":0.9392277948831371,"speed_high":0.9529599284679904},{"case":"scan","n":64,"stop":64,"comparison":"static","pairs":12,"speed":0.9734125399675853,"speed_low":0.9706350192842229,"speed_high":0.9751785167098698},{"case":"scan-break","n":64,"stop":0,"comparison":"static","pairs":12,"speed":1.0084199161736749,"speed_low":0.9812336568646084,"speed_high":1.0320298054274148},{"case":"scan-break","n":64,"stop":1,"comparison":"static","pairs":12,"speed":0.9905633987450919,"speed_low":0.9561942475713325,"speed_high":1.001949227717133},{"case":"scan-break","n":64,"stop":16,"comparison":"static","pairs":12,"speed":0.9407928042583593,"speed_low":0.9404212735363271,"speed_high":0.9410803666015493},{"case":"reverse","n":64,"stop":64,"comparison":"static","pairs":12,"speed":1.7561493173302465,"speed_low":1.7437515508219648,"speed_high":1.7856566914667662},{"case":"reverse-duplicate","n":64,"stop":64,"comparison":"static","pairs":12,"speed":1.5358372867964667,"speed_low":1.5042257026736114,"speed_high":1.6510893808252654},{"case":"scan-break","n":64,"stop":7,"comparison":"static","pairs":12,"speed":0.9503136056970501,"speed_low":0.9484709366331094,"speed_high":0.9572189887419752},{"case":"scan-break","n":64,"stop":8,"comparison":"static","pairs":12,"speed":0.945669250133214,"speed_low":0.9434661411725088,"speed_high":0.9514605768274365},{"case":"scan-break","n":64,"stop":15,"comparison":"static","pairs":12,"speed":0.9394864944497914,"speed_low":0.9370808377103489,"speed_high":0.943476748487968},{"case":"scan-break","n":64,"stop":31,"comparison":"static","pairs":12,"speed":0.9498659995411105,"speed_low":0.9453927346645816,"speed_high":0.9576266193045513},{"case":"scan-break","n":64,"stop":32,"comparison":"static","pairs":12,"speed":0.9593914826850203,"speed_low":0.9544282062044492,"speed_high":0.9632623819909891},{"case":"ascending","n":64,"stop":64,"comparison":"adaptive","pairs":12,"speed":0.9934860591042235,"speed_low":0.9875282199328442,"speed_high":1.143429403452375},{"case":"descending","n":64,"stop":64,"comparison":"adaptive","pairs":12,"speed":0.98958725023346,"speed_low":0.9834934196245307,"speed_high":0.9925781367430397},{"case":"shuffled","n":64,"stop":64,"comparison":"adaptive","pairs":12,"speed":0.9867015108814257,"speed_low":0.9777505046706714,"speed_high":0.9941721082649729},{"case":"duplicate","n":64,"stop":64,"comparison":"adaptive","pairs":12,"speed":1.3555016661371257,"speed_low":1.3071090067066542,"speed_high":1.5117512271419453},{"case":"sparse","n":64,"stop":64,"comparison":"adaptive","pairs":12,"speed":2.1760126882143616,"speed_low":2.0446170800371366,"speed_high":2.233807927255552},{"case":"alternating","n":64,"stop":64,"comparison":"adaptive","pairs":12,"speed":1.180274729040807,"speed_low":1.1495117230500922,"speed_high":1.3181511463648534},{"case":"scan","n":1,"stop":64,"comparison":"adaptive","pairs":12,"speed":0.9712232313525063,"speed_low":0.9452126285857567,"speed_high":1.0026556558260968},{"case":"scan","n":8,"stop":64,"comparison":"adaptive","pairs":12,"speed":1.025449500556312,"speed_low":1.0236588218703078,"speed_high":1.0311642422078937},{"case":"scan","n":15,"stop":64,"comparison":"adaptive","pairs":12,"speed":0.9993091020458047,"speed_low":0.9973176960721368,"speed_high":1.0724662144217116},{"case":"scan","n":16,"stop":64,"comparison":"adaptive","pairs":12,"speed":1.678494193401938,"speed_low":1.6761048477713685,"speed_high":1.739164418942413},{"case":"scan","n":17,"stop":64,"comparison":"adaptive","pairs":12,"speed":1.7434758604765574,"speed_low":1.7370113286269617,"speed_high":1.804345792206577},{"case":"scan","n":64,"stop":64,"comparison":"adaptive","pairs":12,"speed":5.139019469425371,"speed_low":5.091515632079746,"speed_high":5.1539715259040415},{"case":"scan-break","n":64,"stop":0,"comparison":"adaptive","pairs":12,"speed":0.9918914799494707,"speed_low":0.9761701210649273,"speed_high":1.0000391280263432},{"case":"scan-break","n":64,"stop":1,"comparison":"adaptive","pairs":12,"speed":0.9703605912177496,"speed_low":0.9494574825168404,"speed_high":0.980785066727806},{"case":"scan-break","n":64,"stop":16,"comparison":"adaptive","pairs":12,"speed":1.6612776199437582,"speed_low":1.6553651818883273,"speed_high":1.7598168411768929},{"case":"reverse","n":64,"stop":64,"comparison":"adaptive","pairs":12,"speed":1.7876598789028975,"speed_low":1.769532262363033,"speed_high":1.7998782852198163},{"case":"reverse-duplicate","n":64,"stop":64,"comparison":"adaptive","pairs":12,"speed":1.710483456107367,"speed_low":1.640489722814455,"speed_high":1.7191414501745517},{"case":"scan-break","n":64,"stop":7,"comparison":"adaptive","pairs":12,"speed":1.0248539500109093,"speed_low":1.0212516407262486,"speed_high":1.0394232276120696},{"case":"scan-break","n":64,"stop":8,"comparison":"adaptive","pairs":12,"speed":1.0293818259427325,"speed_low":1.0176541697538044,"speed_high":1.0429609407640374},{"case":"scan-break","n":64,"stop":15,"comparison":"adaptive","pairs":12,"speed":1.6824237126527728,"speed_low":1.663794485200222,"speed_high":1.6960750473925512},{"case":"scan-break","n":64,"stop":31,"comparison":"adaptive","pairs":12,"speed":2.7239649720212995,"speed_low":2.7110256466687206,"speed_high":2.768414778406434},{"case":"scan-break","n":64,"stop":32,"comparison":"adaptive","pairs":12,"speed":2.7732646326750556,"speed_low":2.7483401070379463,"speed_high":2.845582351848343},{"case":"ascending","n":64,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":1.0027708366708346,"speed_low":0.9990845986661009,"speed_high":1.1397210900406252},{"case":"descending","n":64,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":1.0464980504781427,"speed_low":1.0413100242937285,"speed_high":1.0535862623816061},{"case":"shuffled","n":64,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":1.0373312412679212,"speed_low":1.0349975616159532,"speed_high":1.0394871263799663},{"case":"duplicate","n":64,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":1.0227519667456053,"speed_low":0.9933414961059915,"speed_high":1.1355483293116566},{"case":"sparse","n":64,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":0.9966974714389969,"speed_low":0.9108242655103215,"speed_high":1.0399522991674799},{"case":"alternating","n":64,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":1.002975098333793,"speed_low":0.9947375035153995,"speed_high":1.008586455121398},{"case":"scan","n":1,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":0.9984327111595634,"speed_low":0.9250926966790477,"speed_high":1.033578847261099},{"case":"scan","n":8,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":1.0559034903708358,"speed_low":1.043058757147674,"speed_high":1.1470917132836087},{"case":"scan","n":15,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":1.1017879643621773,"speed_low":1.064466397081447,"speed_high":1.142516601597056},{"case":"scan","n":16,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":1.7969717072462683,"speed_low":1.7856154489741922,"speed_high":1.8076327265238141},{"case":"scan","n":17,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":1.8585403255257735,"speed_low":1.8428772067378674,"speed_high":1.9943351405130276},{"case":"scan","n":64,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":5.268500044635518,"speed_low":5.225013731052563,"speed_high":5.32239521410104},{"case":"scan-break","n":64,"stop":0,"comparison":"static-adaptive","pairs":12,"speed":0.9779250206484318,"speed_low":0.9209547179193376,"speed_high":1.02881932484633},{"case":"scan-break","n":64,"stop":1,"comparison":"static-adaptive","pairs":12,"speed":0.93649416727739,"speed_low":0.8917096248155737,"speed_high":0.9615148967174416},{"case":"scan-break","n":64,"stop":16,"comparison":"static-adaptive","pairs":12,"speed":1.7558982679953106,"speed_low":1.7428472610478987,"speed_high":1.9512128309432826},{"case":"reverse","n":64,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":1.022497120202393,"speed_low":1.0150833225258522,"speed_high":1.1104974863375467},{"case":"reverse-duplicate","n":64,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":1.0800936456744283,"speed_low":1.0212133977866018,"speed_high":1.143126793642993},{"case":"scan-break","n":64,"stop":7,"comparison":"static-adaptive","pairs":12,"speed":1.0768539185551256,"speed_low":1.0560939066472435,"speed_high":1.145607679893612},{"case":"scan-break","n":64,"stop":8,"comparison":"static-adaptive","pairs":12,"speed":1.07500115123699,"speed_low":1.0650698559858889,"speed_high":1.0960974093979814},{"case":"scan-break","n":64,"stop":15,"comparison":"static-adaptive","pairs":12,"speed":1.7850735741915296,"speed_low":1.7326453269042312,"speed_high":1.812790043468445},{"case":"scan-break","n":64,"stop":31,"comparison":"static-adaptive","pairs":12,"speed":2.858986608087849,"speed_low":2.820571583874599,"speed_high":2.9705518436030687},{"case":"scan-break","n":64,"stop":32,"comparison":"static-adaptive","pairs":12,"speed":2.894640964012287,"speed_low":2.889485755451742,"speed_high":3.0249241698228087}],"stops":[{"case":"unique","n":512,"stop":512,"comparison":"static","pairs":12,"speed":1.0003719332854022,"speed_low":0.9996047616348962,"speed_high":1.001896448129958},{"case":"first","n":512,"stop":512,"comparison":"static","pairs":12,"speed":1.0258582040654005,"speed_low":0.9987178948519484,"speed_high":1.177516859043995},{"case":"late","n":512,"stop":512,"comparison":"static","pairs":12,"speed":1.0023532416253824,"speed_low":0.8121821442955455,"speed_high":1.0702680922311023},{"case":"pairs","n":512,"stop":512,"comparison":"static","pairs":12,"speed":1.0022851518168228,"speed_low":0.9898652184232424,"speed_high":1.0687290964378515},{"case":"break","n":512,"stop":0,"comparison":"static","pairs":12,"speed":1.000791371865147,"speed_low":0.9393668741482818,"speed_high":1.1333059078392589},{"case":"break","n":512,"stop":1,"comparison":"static","pairs":12,"speed":1.001381181872083,"speed_low":0.995793410378864,"speed_high":1.0085155350978137},{"case":"break","n":512,"stop":4,"comparison":"static","pairs":12,"speed":1.000450720978646,"speed_low":0.9983800356469483,"speed_high":1.0041439546900097},{"case":"break","n":512,"stop":8,"comparison":"static","pairs":12,"speed":0.9990003664090514,"speed_low":0.9925881221704843,"speed_high":1.083736069634535},{"case":"break","n":512,"stop":16,"comparison":"static","pairs":12,"speed":1.0136022809358285,"speed_low":0.9895077813432828,"speed_high":1.041525395682386},{"case":"break","n":512,"stop":32,"comparison":"static","pairs":12,"speed":0.9981622581878749,"speed_low":0.9447030576031447,"speed_high":1.054950285707091},{"case":"break","n":512,"stop":64,"comparison":"static","pairs":12,"speed":0.9666237966003426,"speed_low":0.852956447528353,"speed_high":1.0348269420288192},{"case":"unique","n":512,"stop":512,"comparison":"adaptive","pairs":12,"speed":3.171611490289809,"speed_low":3.1676728437320016,"speed_high":3.7375840626780668},{"case":"first","n":512,"stop":512,"comparison":"adaptive","pairs":12,"speed":3.1583262127600733,"speed_low":3.148367215300046,"speed_high":3.168843079770095},{"case":"late","n":512,"stop":512,"comparison":"adaptive","pairs":12,"speed":3.7341982351283116,"speed_low":3.7257478273202604,"speed_high":4.621906206802871},{"case":"pairs","n":512,"stop":512,"comparison":"adaptive","pairs":12,"speed":3.6420770104549476,"speed_low":3.631033512710517,"speed_high":3.649079162562387},{"case":"break","n":512,"stop":0,"comparison":"adaptive","pairs":12,"speed":0.9881735058847114,"speed_low":0.9698133918770582,"speed_high":1.0060855153943205},{"case":"break","n":512,"stop":1,"comparison":"adaptive","pairs":12,"speed":0.9848230386840935,"speed_low":0.9774995640595953,"speed_high":0.9920083830676487},{"case":"break","n":512,"stop":4,"comparison":"adaptive","pairs":12,"speed":0.9829187645104458,"speed_low":0.978967110573547,"speed_high":0.9855294247739806},{"case":"break","n":512,"stop":8,"comparison":"adaptive","pairs":12,"speed":0.9741252261186054,"speed_low":0.903541930809636,"speed_high":0.9820050604928523},{"case":"break","n":512,"stop":16,"comparison":"adaptive","pairs":12,"speed":0.9940796313725764,"speed_low":0.9834418290348013,"speed_high":1.0257706059423353},{"case":"break","n":512,"stop":32,"comparison":"adaptive","pairs":12,"speed":1.7482548448548307,"speed_low":1.737544529725399,"speed_high":1.7558364387747003},{"case":"break","n":512,"stop":64,"comparison":"adaptive","pairs":12,"speed":2.951443642561533,"speed_low":2.9248155328133687,"speed_high":2.9582135606243516},{"case":"unique","n":512,"stop":512,"comparison":"static-adaptive","pairs":12,"speed":3.1713851499336156,"speed_low":3.169621867410452,"speed_high":3.7320248852356177},{"case":"first","n":512,"stop":512,"comparison":"static-adaptive","pairs":12,"speed":3.1585717821050885,"speed_low":3.1553634194878306,"speed_high":3.716628828998442},{"case":"late","n":512,"stop":512,"comparison":"static-adaptive","pairs":12,"speed":3.7434504426287387,"speed_low":3.6704594040216705,"speed_high":4.037125569031583},{"case":"pairs","n":512,"stop":512,"comparison":"static-adaptive","pairs":12,"speed":3.644779728743035,"speed_low":3.638929863485607,"speed_high":3.658368907031112},{"case":"break","n":512,"stop":0,"comparison":"static-adaptive","pairs":12,"speed":0.9852031658745588,"speed_low":0.9193851911953307,"speed_high":1.0152870789046955},{"case":"break","n":512,"stop":1,"comparison":"static-adaptive","pairs":12,"speed":0.9829442618624747,"speed_low":0.9797311403658138,"speed_high":0.9978057325983235},{"case":"break","n":512,"stop":4,"comparison":"static-adaptive","pairs":12,"speed":0.9855393196327018,"speed_low":0.9751057555097511,"speed_high":0.9864299075389826},{"case":"break","n":512,"stop":8,"comparison":"static-adaptive","pairs":12,"speed":0.9764317283644309,"speed_low":0.9107367171809385,"speed_high":0.9815930085129505},{"case":"break","n":512,"stop":16,"comparison":"static-adaptive","pairs":12,"speed":1.006510483574688,"speed_low":0.9910732239890845,"speed_high":1.0266721070930507},{"case":"break","n":512,"stop":32,"comparison":"static-adaptive","pairs":12,"speed":1.7602879461963576,"speed_low":1.7501508721540024,"speed_high":1.8611136014793868},{"case":"break","n":512,"stop":64,"comparison":"static-adaptive","pairs":12,"speed":2.7840970081373166,"speed_low":2.5178502335772963,"speed_high":3.0386707184244934}],"mixed":[{"words":8,"workers":1,"comparison":"static","pairs":12,"speed":1.1339879772344172,"speed_low":1.1164247737508197,"speed_high":1.1382767639573341,"limit_delta":0.0,"conflict_delta":0.0},{"words":8,"workers":7,"comparison":"static","pairs":12,"speed":1.1314657145975182,"speed_low":1.111110942048311,"speed_high":1.1514325462841042,"limit_delta":-0.10729288585134998,"conflict_delta":-0.09493617697091589},{"words":64,"workers":1,"comparison":"static","pairs":12,"speed":4.5602362944462875,"speed_low":4.548992217569284,"speed_high":4.567929738922913,"limit_delta":0.0,"conflict_delta":0.0},{"words":64,"workers":7,"comparison":"static","pairs":12,"speed":3.443150084107293,"speed_low":3.371990294795179,"speed_high":3.4522427823718993,"limit_delta":-0.01969609590475564,"conflict_delta":-0.10460946783339999},{"words":256,"workers":1,"comparison":"static","pairs":12,"speed":3.090838293113722,"speed_low":3.0839960982314105,"speed_high":3.0935009817074937,"limit_delta":0.0,"conflict_delta":0.0},{"words":256,"workers":7,"comparison":"static","pairs":12,"speed":3.18098385572282,"speed_low":3.152325913896574,"speed_high":3.274533393804347,"limit_delta":-0.0028368968852444986,"conflict_delta":-0.04967236888742453},{"words":6,"workers":1,"comparison":"static","pairs":12,"speed":1.0454109072352653,"speed_low":1.0415413213442934,"speed_high":1.050364776577331,"limit_delta":0.0,"conflict_delta":0.0},{"words":6,"workers":7,"comparison":"static","pairs":12,"speed":1.0556019612910363,"speed_low":1.0398494889032182,"speed_high":1.088936627167655,"limit_delta":-0.08830400699706623,"conflict_delta":-0.06874947539781062},{"words":8,"workers":1,"comparison":"adaptive","pairs":12,"speed":1.1151244002556395,"speed_low":1.1132205815171918,"speed_high":1.1361092592338227,"limit_delta":0.0,"conflict_delta":0.0},{"words":8,"workers":7,"comparison":"adaptive","pairs":12,"speed":1.144598246244509,"speed_low":1.1043521292020864,"speed_high":1.1988526257313243,"limit_delta":-0.1186765223894946,"conflict_delta":-0.09866133700630214},{"words":64,"workers":1,"comparison":"adaptive","pairs":12,"speed":4.388139674033697,"speed_low":4.371791085208417,"speed_high":4.39724107977413,"limit_delta":0.0,"conflict_delta":0.0},{"words":64,"workers":7,"comparison":"adaptive","pairs":12,"speed":3.436741492957707,"speed_low":3.401768822747728,"speed_high":3.529754499567528,"limit_delta":-0.01700508032346592,"conflict_delta":-0.08758785731894883},{"words":256,"workers":1,"comparison":"adaptive","pairs":12,"speed":3.078236193865786,"speed_low":3.0767915852661236,"speed_high":3.0820036135812234,"limit_delta":0.0,"conflict_delta":0.0},{"words":256,"workers":7,"comparison":"adaptive","pairs":12,"speed":3.2439499220302555,"speed_low":3.2011532612987716,"speed_high":3.28780481778875,"limit_delta":-0.002670654960050497,"conflict_delta":-0.05006320204138783},{"words":6,"workers":1,"comparison":"adaptive","pairs":12,"speed":0.9752307185569448,"speed_low":0.964970789110141,"speed_high":0.980635395835501,"limit_delta":0.0,"conflict_delta":0.0},{"words":6,"workers":7,"comparison":"adaptive","pairs":12,"speed":0.9894998464416797,"speed_low":0.9337093164337664,"speed_high":1.0374287788767151,"limit_delta":0.005490232410461482,"conflict_delta":0.0035547493612465564},{"words":8,"workers":1,"comparison":"static-adaptive","pairs":12,"speed":0.9998163922820704,"speed_low":0.9872472487582179,"speed_high":1.0040621798032947,"limit_delta":0.0,"conflict_delta":0.0},{"words":8,"workers":7,"comparison":"static-adaptive","pairs":12,"speed":1.0003968252054813,"speed_low":0.9720252803234489,"speed_high":1.0268823945851016,"limit_delta":0.006033024530777739,"conflict_delta":0.007495411275834529},{"words":64,"workers":1,"comparison":"static-adaptive","pairs":12,"speed":0.9606992665168002,"speed_low":0.9585155705845594,"speed_high":0.9619466724241766,"limit_delta":0.0,"conflict_delta":0.0},{"words":64,"workers":7,"comparison":"static-adaptive","pairs":12,"speed":1.0010341627681243,"speed_low":0.9800455031322647,"speed_high":1.0189273957249725,"limit_delta":0.0034130417388103787,"conflict_delta":0.017709624848451733},{"words":256,"workers":1,"comparison":"static-adaptive","pairs":12,"speed":0.9957061348090416,"speed_low":0.9943796245131901,"speed_high":0.9971959544645281,"limit_delta":0.0,"conflict_delta":0.0},{"words":256,"workers":7,"comparison":"static-adaptive","pairs":12,"speed":1.0070219539591763,"speed_low":0.996856200460369,"speed_high":1.0295777434496807,"limit_delta":1.1423075491850093e-05,"conflict_delta":-0.007721259516970211},{"words":6,"workers":1,"comparison":"static-adaptive","pairs":12,"speed":0.9137329890257302,"speed_low":0.908091825659435,"speed_high":0.9304140361554403,"limit_delta":0.0,"conflict_delta":0.0},{"words":6,"workers":7,"comparison":"static-adaptive","pairs":12,"speed":0.8981821214032353,"speed_low":0.8619161826255726,"speed_high":0.9728852883698288,"limit_delta":0.11546191640230766,"conflict_delta":0.08572620955566335}],"transactions":[{"case":"copy_grid","n":8,"stop":27,"comparison":"ordered-aa","pairs":12,"speed":1.003881973045912,"speed_low":0.9926650541262618,"speed_high":1.0065941654060195},{"case":"aggregate","n":17,"stop":40,"comparison":"ordered-aa","pairs":12,"speed":0.9994936026382839,"speed_low":0.9901314427086818,"speed_high":1.003196519009788},{"case":"load","n":1,"stop":3,"comparison":"ordered-aa","pairs":12,"speed":0.995169712042981,"speed_low":0.9628567581943033,"speed_high":1.0057874378891865},{"case":"copy_grid","n":8,"stop":27,"comparison":"static","pairs":12,"speed":1.3088112664247125,"speed_low":1.0803205927370931,"speed_high":1.3403461902472127},{"case":"aggregate","n":17,"stop":40,"comparison":"static","pairs":12,"speed":1.5527356341022773,"speed_low":1.5446372164740936,"speed_high":1.556190407046696},{"case":"load","n":1,"stop":3,"comparison":"static","pairs":12,"speed":0.9824960657103363,"speed_low":0.9691102820751643,"speed_high":0.9899947711915338},{"case":"copy_grid","n":8,"stop":27,"comparison":"adaptive","pairs":12,"speed":1.3364194959073572,"speed_low":1.3251917510954587,"speed_high":1.349623253387703},{"case":"aggregate","n":17,"stop":40,"comparison":"adaptive","pairs":12,"speed":1.5523513676246976,"speed_low":1.5464451122088083,"speed_high":1.5558079617323022},{"case":"load","n":1,"stop":3,"comparison":"adaptive","pairs":12,"speed":0.9842106876361284,"speed_low":0.9479254449590033,"speed_high":1.0269363988674538},{"case":"copy_grid","n":8,"stop":27,"comparison":"static-adaptive","pairs":12,"speed":1.0109476527653327,"speed_low":0.8332047354314244,"speed_high":1.211159897567407},{"case":"aggregate","n":17,"stop":40,"comparison":"static-adaptive","pairs":12,"speed":1.0036217315282068,"speed_low":0.9991096335662838,"speed_high":1.04125397768561},{"case":"load","n":1,"stop":3,"comparison":"static-adaptive","pairs":12,"speed":1.0049898362323346,"speed_low":0.9492922611085544,"speed_high":1.0461860562327014}],"range":[{"case":"insert","n":8,"stop":8,"comparison":"ordered-vs-adaptive","pairs":12,"speed":1.0114211714205692,"speed_low":0.9949558774954399,"speed_high":1.0351796214356928},{"case":"delete","n":8,"stop":8,"comparison":"ordered-vs-adaptive","pairs":12,"speed":0.9888815010450136,"speed_low":0.9155830131402937,"speed_high":1.035820918445063},{"case":"insert","n":14,"stop":14,"comparison":"ordered-vs-adaptive","pairs":12,"speed":0.9855909546433361,"speed_low":0.9584315172690642,"speed_high":1.0054252412927467},{"case":"delete","n":14,"stop":14,"comparison":"ordered-vs-adaptive","pairs":12,"speed":0.9334592852524775,"speed_low":0.9223451461996276,"speed_high":0.9354506211078423},{"case":"insert","n":15,"stop":15,"comparison":"ordered-vs-adaptive","pairs":12,"speed":1.050642099530915,"speed_low":1.0386166921029818,"speed_high":1.0584037307305396},{"case":"delete","n":15,"stop":15,"comparison":"ordered-vs-adaptive","pairs":12,"speed":0.9394167766056554,"speed_low":0.9336264316041474,"speed_high":0.9435962421696248},{"case":"insert","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":12,"speed":1.2764054850690694,"speed_low":1.2710214257763155,"speed_high":1.2883177469446263},{"case":"delete","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":12,"speed":1.0181754728837293,"speed_low":1.0033895517597213,"speed_high":1.0273798135237158},{"case":"insert","n":216,"stop":216,"comparison":"ordered-vs-adaptive","pairs":12,"speed":1.0510528903113672,"speed_low":1.0498227749510969,"speed_high":1.0521450831900268},{"case":"delete","n":216,"stop":216,"comparison":"ordered-vs-adaptive","pairs":12,"speed":1.0106906062995966,"speed_low":1.0089547805783217,"speed_high":1.0117874665687272},{"case":"ascending","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":12,"speed":0.997239339520203,"speed_low":0.9944714788379333,"speed_high":0.9997362476609439},{"case":"descending","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":12,"speed":0.993701170129309,"speed_low":0.9904051719833672,"speed_high":0.996367960937689},{"case":"shuffled","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":12,"speed":0.9956831170339646,"speed_low":0.989873130665009,"speed_high":0.9984991447498234},{"case":"duplicate","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":12,"speed":1.45107066589892,"speed_low":1.3736587989600835,"speed_high":1.6103474401065825},{"case":"reverse","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":12,"speed":1.7534725788850551,"speed_low":1.7122922750090952,"speed_high":1.7996936370352579},{"case":"reverse-duplicate","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":12,"speed":1.6201867756184116,"speed_low":1.4754614341401249,"speed_high":1.6629872846913245},{"case":"insert","n":8,"stop":8,"comparison":"ordered-vs-range","pairs":12,"speed":0.9986229267855675,"speed_low":0.9807444293604287,"speed_high":1.0227768296662187},{"case":"delete","n":8,"stop":8,"comparison":"ordered-vs-range","pairs":12,"speed":1.0106251120567182,"speed_low":0.9613281144108341,"speed_high":1.0480385249414121},{"case":"insert","n":14,"stop":14,"comparison":"ordered-vs-range","pairs":12,"speed":0.9816333143137133,"speed_low":0.9637874828549372,"speed_high":1.0005217434193032},{"case":"delete","n":14,"stop":14,"comparison":"ordered-vs-range","pairs":12,"speed":0.9261976562690819,"speed_low":0.9183435248536875,"speed_high":0.9331419126372794},{"case":"insert","n":15,"stop":15,"comparison":"ordered-vs-range","pairs":12,"speed":1.1984134698627025,"speed_low":1.1614366766207398,"speed_high":1.241083012375476},{"case":"delete","n":15,"stop":15,"comparison":"ordered-vs-range","pairs":12,"speed":0.9552032578881662,"speed_low":0.9364325244020001,"speed_high":0.9723821638405501},{"case":"insert","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":12,"speed":1.564197667491005,"speed_low":1.5595877232806363,"speed_high":1.5804224613812983},{"case":"delete","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":12,"speed":0.8867773367589221,"speed_low":0.8810960409635856,"speed_high":0.890795440438064},{"case":"insert","n":216,"stop":216,"comparison":"ordered-vs-range","pairs":12,"speed":1.4593881045886383,"speed_low":1.354624279058982,"speed_high":1.589473524843589},{"case":"delete","n":216,"stop":216,"comparison":"ordered-vs-range","pairs":12,"speed":0.8495435464549957,"speed_low":0.8487388986775034,"speed_high":0.8505789657162254},{"case":"ascending","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":12,"speed":0.9945745000527197,"speed_low":0.9861793526730074,"speed_high":0.9950128669675534},{"case":"descending","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":12,"speed":1.1277586492109148,"speed_low":1.1227477514270356,"speed_high":1.2568724734517893},{"case":"shuffled","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":12,"speed":0.9948628754476487,"speed_low":0.9907009677860562,"speed_high":1.0013976647259075},{"case":"duplicate","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":12,"speed":0.9430119874864747,"speed_low":0.8633486911123427,"speed_high":1.0333949101383308},{"case":"reverse","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":12,"speed":1.0731716232337383,"speed_low":1.0691632717080988,"speed_high":1.0893791661822765},{"case":"reverse-duplicate","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":12,"speed":1.0883826288378944,"speed_low":1.004325823954278,"speed_high":1.1428975190251227},{"case":"insert","n":8,"stop":8,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":1.0021864347461713,"speed_low":0.9897358808255908,"speed_high":1.0337491099965905},{"case":"delete","n":8,"stop":8,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":1.0780416510717734,"speed_low":1.0376182019882192,"speed_high":1.120428512219779},{"case":"insert","n":14,"stop":14,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":1.019104028277669,"speed_low":0.9941720770412374,"speed_high":1.0608730821657189},{"case":"delete","n":14,"stop":14,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":1.0682011994565679,"speed_low":1.0632713929927422,"speed_high":1.0710737360968703},{"case":"insert","n":15,"stop":15,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":1.1139567412960227,"speed_low":1.107820769470247,"speed_high":1.122438114594847},{"case":"delete","n":15,"stop":15,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":0.9267034069042697,"speed_low":0.9139274354307388,"speed_high":0.9495760352128731},{"case":"insert","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":1.4036690934226588,"speed_low":1.3966311676992917,"speed_high":1.4105306427647522},{"case":"delete","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":0.9842726558707926,"speed_low":0.8730729155176091,"speed_high":1.0023982900579655},{"case":"insert","n":216,"stop":216,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":1.5599988592610634,"speed_low":1.3903627001958414,"speed_high":1.5613055302182532},{"case":"delete","n":216,"stop":216,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":0.8219742574019381,"speed_low":0.8205309825221839,"speed_high":0.8259316552773305},{"case":"ascending","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":0.9947174092896502,"speed_low":0.9870008591788462,"speed_high":0.9972525889413955},{"case":"descending","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":1.125706096695589,"speed_low":1.0029704269863324,"speed_high":1.1296280382760593},{"case":"shuffled","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":0.9961031734777985,"speed_low":0.990365689918008,"speed_high":1.0025826072018518},{"case":"duplicate","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":1.016665301176643,"speed_low":0.9141007875021306,"speed_high":1.0585035527448683},{"case":"reverse","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":1.1879560414274566,"speed_low":1.152371281186342,"speed_high":1.1889132650520988},{"case":"reverse-duplicate","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":12,"speed":1.036190116180475,"speed_low":1.002125424016489,"speed_high":1.0439880592905433},{"case":"insert","n":8,"stop":8,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":0.9984853925625656,"speed_low":0.9661579271539267,"speed_high":1.0217228160104765},{"case":"delete","n":8,"stop":8,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":1.057524082314202,"speed_low":0.9780275389565767,"speed_high":1.0960418126510554},{"case":"insert","n":14,"stop":14,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":0.9811240581945482,"speed_low":0.9704727185455574,"speed_high":0.994707277879153},{"case":"delete","n":14,"stop":14,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":0.9907138872219733,"speed_low":0.9818945973032166,"speed_high":0.9976685822385688},{"case":"insert","n":15,"stop":15,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":1.1788158760243042,"speed_low":1.1611904572895435,"speed_high":1.2052005775142363},{"case":"delete","n":15,"stop":15,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":0.8697061857717323,"speed_low":0.8604382959529652,"speed_high":0.9012689039934149},{"case":"insert","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":1.788659372908138,"speed_low":1.7780753008985049,"speed_high":1.7971514072745058},{"case":"delete","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":0.9103159861903897,"speed_low":0.8836514864265442,"speed_high":1.0086203811410093},{"case":"insert","n":216,"stop":216,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":1.5469680932875545,"speed_low":1.4567948026138329,"speed_high":1.638945288864589},{"case":"delete","n":216,"stop":216,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":0.8314619052501195,"speed_low":0.829714986685149,"speed_high":0.8350906499841946},{"case":"ascending","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":0.99474982843397,"speed_low":0.9857305430013811,"speed_high":0.9998859353577433},{"case":"descending","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":1.0013013281715821,"speed_low":0.9918384159708736,"speed_high":1.120956390462515},{"case":"shuffled","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":0.9951689096353242,"speed_low":0.9914159115379597,"speed_high":0.9988918064150464},{"case":"duplicate","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":1.580733207380148,"speed_low":1.4060110394622867,"speed_high":1.6052012405939091},{"case":"reverse","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":2.0374746661294645,"speed_low":2.0304481746595826,"speed_high":2.0754301813002187},{"case":"reverse-duplicate","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":12,"speed":1.6503710473879816,"speed_low":1.552869791905815,"speed_high":1.6953743461808268}],"layout":[{"case":"insert","n":8,"stop":8,"comparison":"ordered-vs-adaptive","pairs":6,"speed":0.9989757234607577,"speed_low":0.9678083523718672,"speed_high":1.014168703964095},{"case":"delete","n":8,"stop":8,"comparison":"ordered-vs-adaptive","pairs":6,"speed":0.9900886462351937,"speed_low":0.9373236607691735,"speed_high":1.0385373105377307},{"case":"insert","n":14,"stop":14,"comparison":"ordered-vs-adaptive","pairs":6,"speed":1.013053375382812,"speed_low":0.981433755172946,"speed_high":1.050415534084106},{"case":"delete","n":14,"stop":14,"comparison":"ordered-vs-adaptive","pairs":6,"speed":1.0007774435656573,"speed_low":0.9628989960771583,"speed_high":1.0026158406374994},{"case":"insert","n":15,"stop":15,"comparison":"ordered-vs-adaptive","pairs":6,"speed":1.0002846109780583,"speed_low":0.9922962720923941,"speed_high":1.0413506296730919},{"case":"delete","n":15,"stop":15,"comparison":"ordered-vs-adaptive","pairs":6,"speed":1.015902821279008,"speed_low":0.9966241556862678,"speed_high":1.0518588050548283},{"case":"insert","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":6,"speed":1.0049179855319363,"speed_low":0.8392410375464112,"speed_high":1.1011799318692872},{"case":"delete","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":6,"speed":1.0225297786314584,"speed_low":0.8936275820983766,"speed_high":1.1264862798027209},{"case":"insert","n":216,"stop":216,"comparison":"ordered-vs-adaptive","pairs":6,"speed":0.9965372805019632,"speed_low":0.88756624513801,"speed_high":1.108143730629151},{"case":"delete","n":216,"stop":216,"comparison":"ordered-vs-adaptive","pairs":6,"speed":0.96959398614557,"speed_low":0.8561620871015321,"speed_high":1.1808816253422645},{"case":"ascending","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":6,"speed":0.9967025362094755,"speed_low":0.9561653534245149,"speed_high":1.0862202950275626},{"case":"descending","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":6,"speed":0.9980795599983249,"speed_low":0.8953770985792054,"speed_high":1.0023058784587517},{"case":"shuffled","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":6,"speed":0.97117402451272,"speed_low":0.903616505089946,"speed_high":1.0043129304779606},{"case":"duplicate","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":6,"speed":1.3993419526495843,"speed_low":1.3502016526643361,"speed_high":1.41418324707645},{"case":"reverse","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":6,"speed":1.825222370250298,"speed_low":1.7600812236864547,"speed_high":1.9404355435139489},{"case":"reverse-duplicate","n":64,"stop":64,"comparison":"ordered-vs-adaptive","pairs":6,"speed":1.592416103916746,"speed_low":1.5295873095424148,"speed_high":1.722932779371559},{"case":"insert","n":8,"stop":8,"comparison":"ordered-vs-range","pairs":6,"speed":0.9959407817762902,"speed_low":0.9900163626168395,"speed_high":1.0445132434089457},{"case":"delete","n":8,"stop":8,"comparison":"ordered-vs-range","pairs":6,"speed":1.0524292786826832,"speed_low":0.9083277373306055,"speed_high":1.0689541846300705},{"case":"insert","n":14,"stop":14,"comparison":"ordered-vs-range","pairs":6,"speed":0.9906713904163862,"speed_low":0.9116927455026242,"speed_high":1.0109637796203181},{"case":"delete","n":14,"stop":14,"comparison":"ordered-vs-range","pairs":6,"speed":0.9954891005617448,"speed_low":0.9313567002497123,"speed_high":1.0412463149130176},{"case":"insert","n":15,"stop":15,"comparison":"ordered-vs-range","pairs":6,"speed":1.1757950613006014,"speed_low":1.1182602000752753,"speed_high":1.1943080935388757},{"case":"delete","n":15,"stop":15,"comparison":"ordered-vs-range","pairs":6,"speed":1.0119701963856005,"speed_low":0.9462677853200507,"speed_high":1.041654056713024},{"case":"insert","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":6,"speed":1.418647660395506,"speed_low":1.411067821829722,"speed_high":1.5676102539185393},{"case":"delete","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":6,"speed":0.8741725007118262,"speed_low":0.8539717742564665,"speed_high":0.9988748757246557},{"case":"insert","n":216,"stop":216,"comparison":"ordered-vs-range","pairs":6,"speed":1.6047042960036024,"speed_low":1.3650823148392583,"speed_high":1.7849585157977894},{"case":"delete","n":216,"stop":216,"comparison":"ordered-vs-range","pairs":6,"speed":0.8682647520944439,"speed_low":0.8229359230977035,"speed_high":1.114367153486302},{"case":"ascending","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":6,"speed":0.9994529435369635,"speed_low":0.9827570389707387,"speed_high":1.143581943743773},{"case":"descending","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":6,"speed":1.189911351038766,"speed_low":1.117900833873754,"speed_high":1.2162218748414506},{"case":"shuffled","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":6,"speed":0.9682906011131176,"speed_low":0.9447543633006164,"speed_high":1.0366209278717633},{"case":"duplicate","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":6,"speed":1.0240501785514395,"speed_low":0.9252602907653911,"speed_high":1.0593540699444401},{"case":"reverse","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":6,"speed":0.981985381905585,"speed_low":0.9636960219859725,"speed_high":1.0443396395972626},{"case":"reverse-duplicate","n":64,"stop":64,"comparison":"ordered-vs-range","pairs":6,"speed":1.0200902555044418,"speed_low":0.9824160938693762,"speed_high":1.0595257813275927},{"case":"insert","n":8,"stop":8,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":0.9900501047538652,"speed_low":0.9614666994232756,"speed_high":1.0311053254954254},{"case":"delete","n":8,"stop":8,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":0.9927064624555091,"speed_low":0.9808086303276717,"speed_high":1.043359108776329},{"case":"insert","n":14,"stop":14,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":0.9503262050100165,"speed_low":0.9140882467277438,"speed_high":0.9697690738693754},{"case":"delete","n":14,"stop":14,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":1.0048274213337685,"speed_low":0.968555556099222,"speed_high":1.0762721560750443},{"case":"insert","n":15,"stop":15,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":1.1859642228584943,"speed_low":1.149768558931734,"speed_high":1.4437665926373615},{"case":"delete","n":15,"stop":15,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":1.0018643455052216,"speed_low":0.9642817044850085,"speed_high":1.0248096665819588},{"case":"insert","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":1.348058923871153,"speed_low":1.2431465562325505,"speed_high":1.473927305009696},{"case":"delete","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":0.9897591356460638,"speed_low":0.8750167380575014,"speed_high":0.9994920570356423},{"case":"insert","n":216,"stop":216,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":1.6233655655299335,"speed_low":1.3365059805881225,"speed_high":1.7916961643300668},{"case":"delete","n":216,"stop":216,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":0.9915845801915151,"speed_low":0.84187213799531,"speed_high":1.1731912543762015},{"case":"ascending","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":0.9896118251254875,"speed_low":0.8569889461851491,"speed_high":1.0368053427081665},{"case":"descending","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":1.2059515356524877,"speed_low":0.9863630528383924,"speed_high":1.31572661792561},{"case":"shuffled","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":1.0208742882053494,"speed_low":0.9568015795337366,"speed_high":1.0226364037116031},{"case":"duplicate","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":1.000109973965276,"speed_low":0.9371640327951521,"speed_high":1.0954086037033879},{"case":"reverse","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":1.1434971629831994,"speed_low":1.0107500087521926,"speed_high":1.2445397911582874},{"case":"reverse-duplicate","n":64,"stop":64,"comparison":"adaptive-vs-adaptive-range","pairs":6,"speed":1.0398446693364103,"speed_low":0.9154579030751847,"speed_high":1.0726917058651728},{"case":"insert","n":8,"stop":8,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":0.9772439932205739,"speed_low":0.9707630244709351,"speed_high":1.0180626074043126},{"case":"delete","n":8,"stop":8,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":0.9689521683333326,"speed_low":0.9368601730033956,"speed_high":1.029169157393978},{"case":"insert","n":14,"stop":14,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":0.979188847117956,"speed_low":0.9335642236600737,"speed_high":1.0081473195593036},{"case":"delete","n":14,"stop":14,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":0.9802874875213246,"speed_low":0.9613166635101333,"speed_high":1.0741228218490653},{"case":"insert","n":15,"stop":15,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":1.1928098640350298,"speed_low":1.1568220439954457,"speed_high":1.251579607032667},{"case":"delete","n":15,"stop":15,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":1.0233928673371766,"speed_low":0.9808936289487873,"speed_high":1.0714389482441584},{"case":"insert","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":1.4274181746644476,"speed_low":1.2242111257118262,"speed_high":1.556276735540857},{"case":"delete","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":0.8911715969014264,"speed_low":0.8690102764577838,"speed_high":1.0500216329846266},{"case":"insert","n":216,"stop":216,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":1.612894831497444,"speed_low":1.3320599995735547,"speed_high":1.739053113423763},{"case":"delete","n":216,"stop":216,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":0.850188736729485,"speed_low":0.8411065040849155,"speed_high":1.0259769767214715},{"case":"ascending","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":0.9939797978509235,"speed_low":0.9655958695192244,"speed_high":1.0342162548714886},{"case":"descending","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":1.212460932294945,"speed_low":0.9896810522807065,"speed_high":1.2740641253275748},{"case":"shuffled","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":0.9932336312295185,"speed_low":0.934853544124145,"speed_high":1.026366291417338},{"case":"duplicate","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":1.3459994370660966,"speed_low":1.3279325297565112,"speed_high":1.4825599617750655},{"case":"reverse","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":2.150189621699287,"speed_low":1.8466611406132154,"speed_high":2.24088458938309},{"case":"reverse-duplicate","n":64,"stop":64,"comparison":"ordered-vs-adaptive-range","pairs":6,"speed":1.6472448257377725,"speed_low":1.5155603486025435,"speed_high":1.6914079314104924}]}</script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const data = JSON.parse(byId("measurements").textContent);
+const groups = {
+  layout: ["配置を変えて比較", "range/layout/summary", "更新順とシフトを5通りのリンク配置で確認した。各配置で左右を交互に6対測り、配置ごとの中央値を比較する。"],
+  range: ["更新順とシフト", "range/patterns", "同じソースから作った4構成を比較する。右シフトは配列の途中への挿入、左シフトは削除。シフトでは移動語数に1を足した値が書込容量になる。"],
+  patterns: ["更新と途中終了", "contiguous/patterns", "64件の間接更新と、同じ取引への入力で読取回数や停止位置を変えた場合。停止の判定に使う語も読む。"],
+  stops: ["値に依存する終了", "contiguous/stops/patterns", "512件を予定し、添字で指定した値が0なら終了する。各件で2語を読む。先読み開始は16件を通常どおり読んだ後。終了する位置は先に分からない。"],
+  loops: ["読取ループ", "contiguous/loops", "語数は1周の予定読取量。間接参照では添字も1語として数え、先頭で終了する場合は2語だけ読む。"],
+  mixed: ["読取りと更新の混在", "contiguous/extra/mixed", "15回の読取りと1回の交換を繰り返す。速度比は成功件数毎秒の比。8語は定数添字の列、それ以外は長さを入力するループ。"],
+  transactions: ["取引単体", "contiguous/transactions/transactions", "実アプリの DSL を取り出し、競合のない1ワーカーで測定した。出力の照合は計時外。1語の load は方式が働かない対照。"],
+  applications: ["STAMP と短い取引", "contiguous/decisions", "主条件と回帰11条件、Vacation の短時間選別。各行の判断は全指標と同じ2b同士の比較を使う。短い取引では割合の差を表示しない。"]
+};
+const comparisons = {
+  "adaptive":"2b → 適応版", "static":"2b → 静的版", "static-adaptive":"静的版 → 適応版",
+  "ordered-aa":"2b → 同じ2b", "ordered-vs-adaptive":"2b → 適応版",
+  "ordered-vs-range":"2b → 2b＋下限", "adaptive-vs-adaptive-range":"適応版 → 適応版＋下限",
+  "ordered-vs-adaptive-range":"2b → 適応版＋下限"
+};
+const metrics = {speed:"速度比", p99:"STM 呼出 p99 比", success:"成功割合差", limit:"上限到達率差",
+  aa_speed:"同じ2b同士の速度比", aa_p99:"同じ2b同士の p99 比", limit_delta:"上限到達率差", conflict_delta:"競合率差"};
+const names = {labyrinth:"Labyrinth", kmeans:"K-means", intruder:"Intruder", vacation:"Vacation",
+  single:"連続・1周", twice:"連続・2周", gather:"間接参照・2周", duplicate:"重複あり", early:"先頭で終了",
+  ascending:"両周とも昇順", descending:"両周とも降順", shuffled:"両周とも同じ無作為順",
+  reverse:"2周目だけ逆順", "reverse-duplicate":"重複あり・2周目は逆順", alternating:"重複の有無を交互に変更",
+  sparse:"2か所で重複", insert:"右シフト", delete:"左シフト", scan:"停止条件あり・完走", "scan-break":"途中終了"};
+const order = ["reverse","reverse-duplicate","duplicate","sparse","alternating","ascending","descending","shuffled","scan","scan-break","insert","delete"];
+const verdict = {pass:"目安内",outside:"目安外",hold:"保留"};
+function label(row) {
+  if (row.suite) {
+    const name = (names[row.app] || row.app)+(row.input===null?"":"　入力"+row.input);
+    return [name, (row.method==="ss"?"セル別":"版共有")+" ・ "+row.workers+"ワーカー"];
+  }
+  if (row.pattern) return [names[row.pattern],row.words+"語"];
+  if (row.workers) return [row.words+"語 ・ "+row.workers+"ワーカー",row.words===8?"定数添字の列":"長さを指定"];
+  const key = row.case;
+  if (current==="stops") {
+    const shape={unique:"重複なし", first:"先頭に重複", late:"後半に重複", pairs:"2件ずつ重複"};
+    return key==="break"?[(row.stop+1)+"件目で終了",2*(row.stop+1)+"語を読む"]:[shape[key],"512件を完走"];
+  }
+  if (["load","aggregate","copy_grid"].includes(key)) return [key,(key==="copy_grid"?"Labyrinth":"K-means")+" ・ "+row.n+"語"];
+  if (key==="scan") return [row.n+"語を読む",names[key]];
+  if (key==="scan-break") return [(row.stop+1)+"語目で終了","64語の予定"];
+  if (["insert","delete"].includes(key)) return [names[key]+" ・ "+row.n+"語","書込容量 "+(row.n+1)];
+  return [names[key],row.n+"件の更新"];
+}
+function el(tag,cls,text) {
+  const e=document.createElement(tag);
+  if (cls) e.className=cls;
+  if (text!==undefined) e.textContent=text;
+  return e;
+}
+let current="layout";
+const tabs=byId("tabs"), pair=byId("pair"), metric=byId("metric");
+function draw() {
+  const k=metric.value;
+  const diff=["success","limit","limit_delta","conflict_delta"].includes(k);
+  const lower=diff?k!=="success":k.endsWith("p99");
+  const aa=k.startsWith("aa_"), layout=current==="layout";
+  const list=data[current].filter(r=>r.comparison===pair.value && !(diff && r.suite==="short"));
+  if (layout || ["patterns","range"].includes(current)) list.sort((a,b)=>order.indexOf(a.case)-order.indexOf(b.case) || a.n-b.n || a.stop-b.stop);
+  if (current==="applications") list.sort((a,b)=>(a.app==="labyrinth"&&a.method==="ss"&&a.input===1 ? -1:0)-(b.app==="labyrinth"&&b.method==="ss"&&b.input===1 ? -1:0));
+  const point = n => (n>0?"+":"")+(100*n).toFixed(n!==0 && Math.abs(n)<.00005?3:2).replace("-","−")+" pt";
+  const fmt = n => diff ? point(n) : n.toFixed(n!==1 && Math.abs(n-1)<.0005?4:3)+"×";
+  const magnitude = n => diff?n:Math.log2(n);
+  const max = Math.max(diff ? .001 : .02,...list.flatMap(r=>[r[k],r[k+"_low"],r[k+"_high"]].filter(Number.isFinite).map(n=>Math.abs(magnitude(n)))))*1.08;
+  const position=n=>50+50*magnitude(n)/max;
+  const nodes=byId("rows");
+  nodes.replaceChildren();
+  for (const r of list) {
+    const val=r[k], lo=r[k+"_low"], hi=r[k+"_high"];
+    const tone=magnitude(val)===0?"":(lower?val<(diff?0:1):val>(diff?0:1))?"pos":"neg";
+    const row=el("div","row"), title=el("div","label"), [name,more]=label(r);
+    row.setAttribute("role","listitem");
+    title.append(el("strong","",name),el("small","",more));
+    const plot=el("div","bar "+tone), base=el("span","base");
+    base.style.left="50%";
+    plot.setAttribute("aria-hidden","true");
+    plot.append(base);
+    const range=Number.isFinite(lo)&&Number.isFinite(hi);
+    if (range) {
+      const line=el("span","span");
+      line.style.left=position(lo)+"%";
+      line.style.width=(position(hi)-position(lo))+"%";
+      plot.append(line);
+    }
+    const dot=el("span","mark");
+    dot.style.left=position(val)+"%";
+    plot.append(dot);
+    const n=aa?r.aa_pairs:r.pairs;
+    const box=el("div","interval",range?fmt(lo).replace("×","")+" – "+fmt(hi):n+"対");
+    let detail=layout?"5配置 × 6対":"再確認";
+    if (r.verdict) {
+      const decision=aa?(r.verdict==="hold"?"対照が目安外":"対照は目安内"):verdict[r.verdict];
+      detail=decision+" ・ "+(n===12?"再確認":"初回");
+    }
+    box.append(el("small","",detail));
+    row.append(title,plot,el("div","numeric "+tone,fmt(val)),box);
+    nodes.append(row);
+  }
+  byId("axisMin").textContent=fmt(diff?-max:2**(-max));
+  byId("axisMax").textContent=fmt(diff?max:2**max);
+  byId("origin").textContent=diff?"差なし":"1倍";
+  byId("status").textContent=list.length+"条件 ・ "+(lower?"小さいほど良い":"大きいほど良い");
+  byId("rangeLabel").textContent=layout?"最小〜最大":diff||aa?"測定数と判定":"範囲または測定数";
+  const note=layout?"線は5配置の範囲":aa||diff?"各対から求めた中央値":"線は12対の3〜10番目";
+  byId("legend").textContent=note+" ・ "+(diff?"pt はポイント":"横軸は対数目盛");
+}
+function switchTo(group) {
+  const prev=pair.value;
+  current=group;
+  for (const btn of tabs.children) btn.setAttribute("aria-pressed",String(btn.dataset.group===group));
+  const [title,source,caption]=groups[group];
+  byId("csv").href="../bench/applications/selection/data/"+source+".csv";
+  byId("csv").setAttribute("aria-label",title+"の CSV");
+  byId("caption").textContent=caption;
+  const candidates=Object.keys(comparisons).filter(id=>data[group].some(r=>r.comparison===id));
+  pair.replaceChildren(...candidates.map(key=>new Option(comparisons[key],key)));
+  const same=candidates.find(key=>comparisons[key]===comparisons[prev]);
+  if(same) pair.value=same;
+  const options=Object.keys(metrics).filter(id=>id in data[group][0]);
+  metric.replaceChildren(...options.map(key=>new Option(metrics[key],key)));
+  draw();
+}
+for(const [key,[title]] of Object.entries(groups)) {
+  const btn=el("button","",title);
+  btn.type="button";
+  btn.dataset.group=key;
+  btn.addEventListener("click",()=>switchTo(key));
+  tabs.append(btn);
+}
+pair.addEventListener("change",draw);
+metric.addEventListener("change",draw);
+switchTo(current);
+</script>
+<script type="application/json" id="graphData">{"bayes-small.dense":{"position":[0.993464735507813,-1.4710881725747134],"compact":[0.9872822239273462,13.768272707605773],"pick":[0.963506870170064,-1.4710881725747134],"reuse":[1.0509361765135672,-11.808882158420126],"link":[0.9926374876828052,-11.237135704793399],"reuse_link":[1.0229234200401376,-23.046017863213525],"control":[0.9937491984976917,0.0]},"bayes-small.permuted":{"position":[1.0154545600077032,-1.3093469769488915],"compact":[1.0420685834231893,1.2598338559718325],"pick":[1.0017992333295136,-1.3093469769488915],"reuse":[1.0896412461460419,-10.51053529185234],"link":[1.0267279646433285,-10.001650437365901],"reuse_link":[1.059267225739065,-20.512185729218242],"control":[1.0055106136925431,0.0]},"bayes-large.dense":{"position":[1.018262514071553,-1.3012015298799535],"compact":[1.0095794147365051,2.2931740652333765],"pick":[1.0592333613408642,-1.3012015298799535],"reuse":[1.333595566643477,-24.074358245759598],"link":[0.9817436924528605,-2.051958022696479],"reuse_link":[1.3012919669811411,-26.126316268456076],"control":[1.0006023412937863,0.0]},"bayes-large.permuted":{"position":[1.0248501241102081,-1.2591650161986332],"compact":[1.0518606897809777,-1.0115011233176001],"pick":[1.068829482596092,-1.2591650161986332],"reuse":[1.3250142064286683,-23.296613932885755],"link":[1.002990720918267,-1.9856676291534177],"reuse_link":[1.3073918818495218,-25.282281562039174],"control":[1.0024149285199906,0.0]},"yada-small.dense":{"position":[1.1127220022458983,-7.2603859216319195],"compact":[1.19173165087278,-8.14775716529334],"pick":[1.1946897949963766,-7.440222209422622],"reuse":[1.483756999849434,-22.79217713857256],"link":[1.0240073248459742,-7.303255563225821],"reuse_link":[1.33292556488573,-30.09543270179838],"control":[1.0010932575073104,0.0]},"yada-small.permuted":{"position":[1.1238195714294092,-6.296438823268496],"compact":[1.2966068047574153,-20.34279802322981],"pick":[1.2777730747340679,-16.639720422604757],"reuse":[1.412111829648158,-19.76610479816812],"link":[1.0110528567017678,-6.333616747222541],"reuse_link":[1.2711647385733147,-26.099721545390658],"control":[0.9989133150302594,0.0]},"yada-large.dense":{"position":[1.1166005833823072,-7.460648638807866],"compact":[1.2147809322354104,-8.814539227542648],"pick":[1.212242200623911,-8.1605624937405],"reuse":[1.5001731691786568,-23.12327551008678],"link":[1.0224323285610086,-7.531912186449143],"reuse_link":[1.3440933544618863,-30.655187696535922],"control":[1.0021658171951096,0.0]},"yada-large.permuted":{"position":[1.142939426320136,-6.480277936231706],"compact":[1.3343868888559367,-20.796815644799242],"pick":[1.324307535064952,-18.999346944305785],"reuse":[1.4432379304379452,-20.084748572929175],"link":[1.0242710300978217,-6.542177057580912],"reuse_link":[1.2962292187639084,-26.626925630510087],"control":[1.0018133939226943,0.0]}}</script>
+<script>
+(() => {
+  const values = JSON.parse(document.getElementById("graphData").textContent);
+  const select = document.getElementById("graphCase");
+  const table = document.querySelector("#graph table");
+  const methods = {position:"位置付き2b", compact:"2a", pick:"二択（初版）", reuse:"既読版の再利用",
+                   link:"読んだ直後の書込み短縮", reuse_link:"再利用と書込み短縮の併用", control:"同じ2b同士の対照"};
+  if (!Object.keys(values).length) return;
+  const extent = Math.max(.01, ...Object.values(values).flatMap(group =>
+    Object.values(group).map(([speed]) => Math.abs(speed - 1))));
+  function drawGraph() {
+    const body = table.tBodies[0];
+    body.replaceChildren();
+    for (const [method, label] of Object.entries(methods)) {
+      const row = body.insertRow();
+      const heading = document.createElement("th");
+      heading.scope = "row";
+      heading.textContent = label;
+      row.append(heading);
+      for (const mapping of ["dense", "permuted"]) {
+        const [speed, scans] = values[select.value + "." + mapping][method];
+        const cell = row.insertCell();
+        cell.innerHTML = '<div class="reading"><i class="track" aria-hidden="true"></i><span></span><span></span></div>';
+        const [track, ratio, change] = cell.firstChild.children;
+        ratio.textContent = speed.toFixed(3) + "倍";
+        change.textContent = (scans > 0 ? "+" : "") + scans.toFixed(1) + "%";
+        ratio.className = speed > 1 ? "pos" : speed < 1 ? "neg" : "";
+        change.className = scans < 0 ? "pos" : scans > 0 ? "neg" : "";
+        track.classList.add(ratio.className || "neutral");
+        track.style.setProperty("--point", (50 + 45 * (speed - 1) / extent) + "%");
+      }
+    }
+  }
+  select.addEventListener("change", drawGraph);
+  drawGraph();
+  select.disabled = table.hidden = false;
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,39 @@
+--- a/bench/applications/reread/quick.py
++++ b/bench/applications/reread/quick.py
+@@ -98,7 +98,7 @@
+
+ def check_input(inputs, row):
+     c, details = row["case"], row["details"]
+-    key = c["app"], c["variant"], c["seed"] if c["app"] == "intruder" else None
++    key = c["app"], c["variant"], c["seed"] if c["app"] in ("vacation", "intruder") else None
+     value = details["input_sha256"], details["units_per_round"]
+     require(inputs.setdefault(key, value) == value, "input changed across modes or conditions")
+
+--- a/bench/applications/reread/test_quick.py
++++ b/bench/applications/reread/test_quick.py
+@@ -420,6 +420,25 @@
+             self.collect("guard")
+         self.assertFalse(self.calls["preflight"])
+
++    def test_seeded_and_fixed_inputs_across_conditions(self):
++        for app in ("vacation", "intruder", "labyrinth", "kmeans"):
++            with self.subTest(app=app):
++                inputs = {}
++                case = dict(app=app, variant=1, seed=1)
++                details = dict(input_sha256="a"*64, units_per_round=64)
++                q.check_input(inputs, dict(case=case, details=details))
++                other = dict(case, seed=2)
++                changed = dict(details, input_sha256="b"*64)
++                if app in ("vacation", "intruder"):
++                    q.check_input(inputs, dict(case=other, details=changed))
++                else:
++                    q.check_input(inputs, dict(case=other, details=details))
++                    with self.assertRaisesRegex(ValueError, "input changed"):
++                        q.check_input(inputs, dict(case=other, details=changed))
++                for bad in (changed, dict(details, units_per_round=65)):
++                    with self.assertRaisesRegex(ValueError, "input changed"):
++                        q.check_input(inputs, dict(case=case, details=bad))
++
+     def test_bad_input_even_if_pair_matches(self):
+         self.collect()
+         path = self.directory/"group-001.gz"

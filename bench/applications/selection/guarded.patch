@@ -1,0 +1,610 @@
+diff --git a/bench/applications/reread/controls.py b/bench/applications/reread/controls.py
+index 59afc6c..5d5fd5c 100644
+--- a/bench/applications/reread/controls.py
++++ b/bench/applications/reread/controls.py
+@@ -52,7 +52,8 @@ def model(pattern, words, variant):
+     slots, seen = {}, set()
+     for cycle in range(1 + int(twice)):
+         cursor = 0
+-        compact = cycle and (variant == "static" or (variant == "adaptive" and len(slots) < len(one)))
++        # Both guarded policies compact every eligible read-only pair.
++        compact = cycle and selection
+         for slot in one[:2] if early else one:
+             position = slots.get(slot)
+             prior = position is not None
+diff --git a/crates/stm-backends/src/ss_stm.rs b/crates/stm-backends/src/ss_stm.rs
+index 467e1ea..1b66e30 100644
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -787,21 +787,17 @@ impl<
+             }
+             self.next = 0;
+             self.end = 0;
+-        } else if crate::SS_STATIC
+-            && iterations.start == 1
+-            && self.next == 0
+-            && self.end == 0
+-            && self.read_len == lanes.len()
+-        {
+-            // A deferred scan read one full, distinct row normally. Keep
+-            // its observations and validate them after sampling the batch.
+-            self.next = self.read_len;
+-            self.end = self.read_len;
+         } else {
+             let offset = usize::try_from(iterations.start)
+                 .ok()
+                 .and_then(|start| start.checked_mul(lanes.len()));
+-            if self.read_len == 0
++            if crate::SS_STATIC && self.next == 0 && self.end == 0 && offset == Some(self.read_len)
++            {
++                // A deferred scan read a full prefix of distinct rows normally.
++                // Keep all observations and validate them after sampling.
++                self.next = self.read_len;
++                self.end = self.read_len;
++            } else if self.read_len == 0
+                 || self.read_len > self.next
+                 || self.next != self.end
+                 || offset != Some(self.next)
+diff --git a/crates/stm-backends/src/ss_stm/loop_tests.rs b/crates/stm-backends/src/ss_stm/loop_tests.rs
+index 242945a..1aae46c 100644
+--- a/crates/stm-backends/src/ss_stm/loop_tests.rs
++++ b/crates/stm-backends/src/ss_stm/loop_tests.rs
+@@ -296,6 +296,52 @@ fn deferred_batch_needs_a_distinct_row_without_pending_writes_or_unused_hints()
+     assert_eq!(B::into_values(db), [1, 0, 10, 20]);
+ }
+
++#[cfg(feature = "ss-static")]
++#[test]
++fn deferred_rows_require_the_full_prefix_and_validate_it_even_for_a_partial_batch() {
++    let lanes = [direct(0, 12, 0, 2), direct(0, 12, 1, 2)];
++    let db = B::init([7; 12]);
++    let mut scratch = B::scratch::<9, 1>();
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    for slot in [0, 1, 2, 3, 4, 5, 6, 0] {
++        assert_eq!(tx.read(slot), Ok(7));
++    }
++    tx.prefetch_loop(4..6, &lanes);
++    assert_eq!((tx.next, tx.end), (0, 0));
++    assert_eq!(tx.read(7), Ok(7));
++    tx.prefetch_loop(3..6, &lanes);
++    tx.prefetch_loop((u32::MAX - 1)..u32::MAX, &lanes);
++    assert_eq!((tx.next, tx.end), (0, 0));
++    update(&db, 7, 7);
++    tx.prefetch_loop(4..6, &lanes);
++    assert_eq!((tx.next, tx.end), (8, 8));
++    tx.write(9, 99).unwrap();
++    assert_eq!(tx.read(8), Err(Fault::Conflict(ReadConflict)));
++    tx.abort();
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!(
++        (d.loop_prepared, d.loop_extensions, d.prefetched),
++        (1, 1, 0)
++    );
++    assert_eq!(B::last_conflict_slot(&scratch), Some(7));
++    B::take_counters(&mut scratch);
++
++    let mut retry = B::begin(&db, &mut scratch).unwrap();
++    for slot in 0..8 {
++        assert_eq!(retry.read(slot), Ok(7));
++    }
++    retry.prefetch_loop(8..12, &[direct(0, 12, 0, 1)]);
++    assert_eq!(retry.read(8), Ok(7));
++    retry.commit().unwrap();
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!(
++        (d.loop_prepared, d.loop_extensions, d.prefetched),
++        (1, 1, 1)
++    );
++    assert_eq!(d.revalidate.entries, 28 + 8);
++    assert_eq!(B::into_values(db), [7; 12]);
++}
++
+ #[test]
+ fn a_failed_partial_extension_is_invisible_until_a_real_read() {
+     for (deferred, stop) in [(false, true), (false, false), (true, true), (true, false)] {
+diff --git a/crates/stm-compiler/src/generate/prefetch.rs b/crates/stm-compiler/src/generate/prefetch.rs
+index df50323..25efe4c 100644
+--- a/crates/stm-compiler/src/generate/prefetch.rs
++++ b/crates/stm-compiler/src/generate/prefetch.rs
+@@ -16,7 +16,7 @@ pub(super) struct Plan {
+
+ impl Plan {
+     // Return the setup after the count check and the optional per-iteration
+-    // hook. Keep the lane array outside the loop, including for short tails.
++    // hook. Breakable scans can finish without preparing a single lane.
+     pub(super) fn emit(
+         self,
+         body: &Repeat,
+@@ -49,23 +49,21 @@ impl Plan {
+             };
+             return (setup, TokenStream::new());
+         };
++        // Start automatic scans with about eight ordinary words. Test the
++        // boundary before the dynamic threshold or materializing the lanes.
+         let start = if self.automatic.is_some() {
+-            quote!(if B::STATIC_LOOPS { 1u32 } else { 0u32 })
++            let guard = (8 / lanes.len()).max(1) as u32;
++            quote!(if B::STATIC_LOOPS { #guard } else { 0u32 })
+         } else {
+             quote!(0u32)
+         };
+-        let setup = quote! {
+-            let _prefetch = #enabled;
+-            let _lanes: &[_] = if _prefetch { &[#(#lanes),*] } else { &[] };
+-            let mut _prefetch_end = #start;
+-        };
+-        // Automatic selection reads row zero normally, even for a short
+-        // scan. Both start points preserve the boundaries b, 2b, 4b, ...
++        let setup = quote!(let mut _prefetch_end = #start;);
++        // Preserve boundaries b, 2b, 4b, ... for either starting point.
+         let extend = quote! {
+-            if _prefetch && #index == _prefetch_end {
++            if #index == _prefetch_end && #enabled {
+                 let _end = __cmp::max(#index.saturating_mul(2u32), #batch);
+                 _prefetch_end = __cmp::min(#count, _end);
+-                Attempt::prefetch_loop(_tx, #index.._prefetch_end, _lanes);
++                Attempt::prefetch_loop(_tx, #index.._prefetch_end, &[#(#lanes),*]);
+             }
+         };
+         (setup, extend)
+diff --git a/crates/stm-compiler/src/generate/revisit.rs b/crates/stm-compiler/src/generate/revisit.rs
+index 59e15c7..3dd2129 100644
+--- a/crates/stm-compiler/src/generate/revisit.rs
++++ b/crates/stm-compiler/src/generate/revisit.rs
+@@ -16,29 +16,28 @@ pub(super) enum Cursor {
+
+ pub(super) struct SecondPass {
+     pub(super) name: Ident,
+-    static_compact: bool,
+-    // A completed straight-line first pass issued exactly count * arity reads.
+-    arity: Option<usize>,
++    compact: Compact,
++}
++
++enum Compact {
++    Never,
++    Always,
++    // The first pass issued exactly count * arity reads before an update.
++    CheckDuplicates { arity: usize },
+ }
+
+ impl SecondPass {
+     pub(super) fn can_compact(&self) -> bool {
+-        self.static_compact || self.arity.is_some()
++        !matches!(self.compact, Compact::Never)
+     }
+
+     pub(super) fn selection(&self, count: &TokenStream) -> TokenStream {
+-        if !self.can_compact() {
+-            return TokenStream::new();
+-        }
+-        let Some(arity) = self.arity else {
+-            return quote!(let _compact = B::STATIC_LOOPS && !B::ADAPTIVE_LOOPS;);
++        let arity = match self.compact {
++            Compact::Never => return TokenStream::new(),
++            Compact::Always => return quote!(let _compact = B::STATIC_LOOPS;),
++            Compact::CheckDuplicates { arity } => arity,
+         };
+         let name = &self.name;
+-        let fallback = if self.static_compact {
+-            quote!(B::STATIC_LOOPS)
+-        } else {
+-            quote!(false)
+-        };
+         // Count was already checked against the verified repeat limit.
+         // Failure to establish the delta leaves the ordinary cursor in use.
+         quote! {
+@@ -47,7 +46,7 @@ impl SecondPass {
+                     .zip((#count as primitive::usize).checked_mul(#arity))
+                     .is_some_and(|(added, reads)| added < reads)
+             } else {
+-                #fallback
++                B::STATIC_LOOPS
+             };
+         }
+     }
+@@ -83,7 +82,7 @@ pub(super) fn cursors(program: &VerifiedProgram) -> BTreeMap<usize, Cursor> {
+         return cursors;
+     }
+     let fixed = !program.arguments().iter().any(|arg| arg.is_segmented());
+-    let static_compact = fixed && program.effects().write_bound() == 0;
++    let read_only = program.effects().write_bound() == 0;
+     let ops = program.instructions();
+     let mut previous: Option<usize> = None;
+     let mut pc = 0;
+@@ -100,19 +99,20 @@ pub(super) fn cursors(program: &VerifiedProgram) -> BTreeMap<usize, Cursor> {
+                     cursors.insert(first, Cursor::Save(name.clone()));
+                     // A break can truncate the pass and a write can hide a read.
+                     // Neither is evidence of duplicate slots in the input.
+-                    let regular = fixed
+-                        && bodies[first]
+-                            .steps
+-                            .iter()
+-                            .all(|step| matches!(step, Step::Let(..) | Step::Call { .. }));
+-                    cursors.insert(
+-                        body,
+-                        Cursor::Use(SecondPass {
+-                            name,
+-                            static_compact,
+-                            arity: regular.then_some(order.len()),
+-                        }),
+-                    );
++                    let compact = if !fixed {
++                        Compact::Never
++                    } else if read_only {
++                        Compact::Always
++                    } else if bodies[first]
++                        .steps
++                        .iter()
++                        .all(|step| matches!(step, Step::Let(..) | Step::Call { .. }))
++                    {
++                        Compact::CheckDuplicates { arity: order.len() }
++                    } else {
++                        Compact::Never
++                    };
++                    cursors.insert(body, Cursor::Use(SecondPass { name, compact }));
+                     previous = None;
+                 }
+             }
+diff --git a/crates/stm-compiler/tests/repeat_codegen.rs b/crates/stm-compiler/tests/repeat_codegen.rs
+index 8f5560c..8ba83c2 100644
+--- a/crates/stm-compiler/tests/repeat_codegen.rs
++++ b/crates/stm-compiler/tests/repeat_codegen.rs
+@@ -91,17 +91,15 @@ fn two_pass_indirect_scan_marks_only_the_second_pass() {
+     let mut tail = rust.as_str();
+     for expected in [
+         "if _count > 48u32",
+-        "let _prefetch = B :: PREFETCH_LOOPS && ! METERED && ! B :: STATIC_LOOPS && _count > 0u32",
+-        "if _prefetch { &",
+-        "Direct { base : self . _arg0 , len : 96usize , start : 0u32 , stride : 2u32 }",
+-        "Direct { base : self . _arg0 , len : 96usize , start : 1u32 , stride : 2u32 }",
+-        "Indirect { base : self . _arg1 , len : 48usize , source : 0usize , mask : 4294967295u32 }",
+         "let mut _prefetch_end = 0u32",
+         "for _index0",
+-        "if _prefetch && _index0 == _prefetch_end",
++        "if _index0 == _prefetch_end && B :: PREFETCH_LOOPS && ! METERED && ! B :: STATIC_LOOPS && _count > 0u32",
+         "__cmp :: max (_index0 . saturating_mul (2u32) , 5u32)",
+         "__cmp :: min (_count , _end)",
+-        "Attempt :: prefetch_loop (_tx , _index0 .. _prefetch_end , _lanes)",
++        "Attempt :: prefetch_loop (_tx , _index0 .. _prefetch_end , &",
++        "Direct { base : self . _arg0 , len : 96usize , start : 0u32 , stride : 2u32 }",
++        "Direct { base : self . _arg0 , len : 96usize , start : 1u32 , stride : 2u32 }",
++        "Indirect { base : self . _arg1 , len : 48usize , source : 0usize , mask : 4294967295u32 }",
+         "checked_mul",
+         "if index >= 96u32",
+         "Attempt :: read",
+@@ -112,6 +110,7 @@ fn two_pass_indirect_scan_marks_only_the_second_pass() {
+             .1;
+     }
+     assert_eq!(rust.matches("read_prefix_len").count(), 1);
++    assert!(!rust.contains("read_compact_at"));
+     assert_eq!(rust.matches("& mut _cursor0").count(), 3);
+     assert!(rust.find("let mut _cursor0").unwrap() < rust.find("for _index0").unwrap());
+     let (_, second) = rust.rsplit_once("for _index0").unwrap();
+@@ -229,6 +228,10 @@ fn automatic_prefetch_defers_breakable_scans_even_in_one_batch() {
+     assert!(rust.contains("! B :: ADAPTIVE_LOOPS || _count >= 16u32"));
+     assert!(rust.contains("__cmp :: max (_index0 . saturating_mul (2u32) , 16u32)"));
+     assert_eq!(rust.matches("LoopRead :: Direct").count(), 1);
++    assert!(
++        rust.find("if _index0 == _prefetch_end").unwrap()
++            < rust.find("LoopRead :: Direct").unwrap()
++    );
+     let (fixed, _) = body(&source.replace("bounded(n,64)", "64"));
+     assert!(fixed.contains("__cmp :: min (64u32 , _end)"));
+     for one_batch in [
+@@ -237,7 +240,7 @@ fn automatic_prefetch_defers_breakable_scans_even_in_one_batch() {
+     ] {
+         let (rust, _) = body(&one_batch);
+         assert!(
+-            rust.contains("let mut _prefetch_end = if B :: STATIC_LOOPS { 1u32 } else { 0u32 }")
++            rust.contains("let mut _prefetch_end = if B :: STATIC_LOOPS { 8u32 } else { 0u32 }")
+         );
+         assert!(rust.contains("Attempt :: prefetch_loop (_tx , _index0 .. _prefetch_end"));
+     }
+@@ -248,7 +251,12 @@ fn automatic_prefetch_defers_breakable_scans_even_in_one_batch() {
+         "let v=read(a[i])",
+         &format!("let v=0{}", "+read(a[i])".repeat(16)),
+     ));
++    assert!(full.contains("let mut _prefetch_end = if B :: STATIC_LOOPS { 1u32 } else { 0u32 }"));
+     assert!(full.contains("__cmp :: max (_index0 . saturating_mul (2u32) , 1u32)"));
++    let (three, _) =
++        body(&source.replace("let v=read(a[i])", "let v=read(a[i])+read(a[i])+read(a[i])"));
++    assert!(three.contains("let mut _prefetch_end = if B :: STATIC_LOOPS { 2u32 } else { 0u32 }"));
++    assert!(three.contains("__cmp :: max (_index0 . saturating_mul (2u32) , 5u32)"));
+ }
+
+ #[test]
+@@ -263,24 +271,25 @@ fn position_hints_require_matching_ranges_order_and_scope() {
+     let (matched, _) = body(source);
+     assert_eq!(matched.matches("read_revisit_next").count(), 2);
+     assert_eq!(matched.matches("read_compact_at").count(), 2);
+-    assert!(matched.contains("else { B :: STATIC_LOOPS }"));
+-    assert_eq!(
+-        matched
+-            .matches("let _compact = if B :: ADAPTIVE_LOOPS")
+-            .count(),
+-        1
+-    );
+-    assert!(matched.contains("checked_sub (_cursor0)"));
+-    assert!(matched.contains("checked_mul (2usize)"));
+-    assert!(matched.contains("added < reads"));
++    assert!(matched.contains("let _compact = B :: STATIC_LOOPS ;"));
++    assert_eq!(matched.matches("read_prefix_len").count(), 1);
++    assert!(!matched.contains("checked_sub (_cursor0)"));
+     let (first, second) = matched.rsplit_once("for _index0").unwrap();
+     assert!(first.contains("let _compact"));
+     assert!(!second.contains("read_prefix_len"));
+     let (update, _) =
+         body(&source.replace("y=y+read(a[j])", "let v=read(a[j]); write(a[j],v); y=y+v"));
+     assert!(update.contains("! B :: STATIC_LOOPS && _count > 0u32"));
+-    assert!(update.contains("let _compact = if B :: ADAPTIVE_LOOPS"));
+-    assert!(update.contains("else { false }"));
++    assert_eq!(
++        update
++            .matches("let _compact = if B :: ADAPTIVE_LOOPS")
++            .count(),
++        1
++    );
++    assert!(update.contains("checked_sub (_cursor0)"));
++    assert!(update.contains("checked_mul (2usize)"));
++    assert!(update.contains("added < reads"));
++    assert!(update.contains("else { B :: STATIC_LOOPS }"));
+     let (_, compact) = update.split_once("Attempt :: read_compact_at").unwrap();
+     assert!(
+         compact
+@@ -322,7 +331,7 @@ fn irregular_first_pass_or_segmented_store_does_not_measure_duplicates() {
+         x+y
+     }";
+     let (early, _) = body(&source.replace("x=x+", "if i==1 { break; } x=x+"));
+-    assert!(early.contains("let _compact = B :: STATIC_LOOPS && ! B :: ADAPTIVE_LOOPS"));
++    assert!(early.contains("let _compact = B :: STATIC_LOOPS ;"));
+     assert_eq!(early.matches("read_prefix_len").count(), 1);
+     for changed in [
+         source.replace("x=x+", "write(a[i],x); x=x+"),
+@@ -381,10 +390,15 @@ fn consecutive_passes_use_disjoint_cursors_and_skip_mixed_reads() {
+         w
+     }";
+     let (rust, _) = body(source);
+-    assert_eq!(rust.matches("read_prefix_len").count(), 4);
++    assert_eq!(rust.matches("read_prefix_len").count(), 2);
++    let (updating, _) = body(&source.replace(
++        "w=w+read(a[i]);",
++        "let item=read(a[i]); write(a[i],item); w=w+item;",
++    ));
++    assert_eq!(updating.matches("read_prefix_len").count(), 4);
+     for cursor in ["_cursor0", "_cursor2"] {
+         assert_eq!(rust.matches(&format!("& mut {cursor}")).count(), 2);
+-        assert!(rust.contains(&format!("checked_sub ({cursor})")));
++        assert!(updating.contains(&format!("checked_sub ({cursor})")));
+     }
+     let (mixed, _) = body(&source.replace("read(a[i])", "read(a[i])+read(v)"));
+     assert!(!mixed.contains("read_prefix_len"));
+diff --git a/crates/stm-conformance/tests/opacity/reread.rs b/crates/stm-conformance/tests/opacity/reread.rs
+index 1e18436..cef7e4f 100644
+--- a/crates/stm-conformance/tests/opacity/reread.rs
++++ b/crates/stm-conformance/tests/opacity/reread.rs
+@@ -69,6 +69,7 @@ enum Stop {
+     Prediction,
+     Prepared,
+     Deferred,
++    Guarded,
+     Duplicate,
+     Straight,
+     Extending,
+@@ -127,7 +128,8 @@ fn race<B: Backend>(stop: Stop, new_key: u32) {
+             if match stop {
+                 Stop::Prediction => event == Event::Atomic(Step::Load(1)),
+                 Stop::Prepared => event == Event::Prefetched,
+-                Stop::Deferred => observed == 2 && event == Event::Prefetch,
++                Stop::Deferred => observed == 8 && event == Event::Prefetch,
++                Stop::Guarded => observed == 8 && event == Event::Prefetched,
+                 // All 18 reads, then key 0, data 1, key 1. The next data 1
+                 // must check its retained version despite a position miss.
+                 Stop::Duplicate => observed == 21,
+@@ -189,6 +191,7 @@ fn exercise<B: Backend>() {
+             race::<B>(Stop::Prepared, key);
+             if B::STATIC_LOOPS {
+                 race::<B>(Stop::Deferred, key);
++                race::<B>(Stop::Guarded, key);
+             }
+             // Change both an already observed address and the next chunk.
+             // Without revalidation this could admit a mixed snapshot.
+diff --git a/crates/stm-conformance/tests/ss_reread.rs b/crates/stm-conformance/tests/ss_reread.rs
+index d5a5f04..e15288b 100644
+--- a/crates/stm-conformance/tests/ss_reread.rs
++++ b/crates/stm-conformance/tests/ss_reread.rs
+@@ -67,14 +67,25 @@ stm::stm_module! {
+             first + second
+         }
+
+-        pub transaction update(keys: Array<8, u32>, table: Array<8, u32>, n: u32, add: u32) -> u32 {
++        pub transaction guarded(keys: Array<8, u32>, table: Array<8, u32>, n: u32) -> u32 {
++            let mut sum = 0;
++            for i in 0..bounded(n, 8) {
++                let key = read(keys[i]);
++                let value = read(table[key]);
++                if value == 0 { break; }
++                sum = sum + value;
++            }
++            sum
++        }
++
++        pub transaction update(keys: Array<8, u32>, table: Array<8, u32>, n: u32, add: u32, mask: u32) -> u32 {
+             let mut first = 0;
+             for i in 0..bounded(n, 8) {
+                 first = first + read(table[read(keys[i])]);
+             }
+             let mut done = 0;
+             for i in 0..bounded(n, 8) {
+-                let key = read(keys[i]);
++                let key = read(keys[i]) & mask;
+                 write(table[key], read(table[key]) + add);
+                 done = done + 1;
+             }
+@@ -370,6 +381,8 @@ fn a_scan_that_can_break_grows_only_after_consuming_a_complete_prefix() {
+     for (consumed, prepared, extensions, entries) in [
+         (1, 16, 0, 0),
+         (2, 16, 0, 0),
++        (8, 16, 0, 0),
++        (9, 16, 0, 0),
+         (16, 16, 0, 0),
+         (17, 32, 1, 16),
+         (32, 32, 1, 16),
+@@ -383,7 +396,7 @@ fn a_scan_that_can_break_grows_only_after_consuming_a_complete_prefix() {
+         let mut cx = tx::Context::<_, 65, 0>::new();
+         let call = || tx::until_zero::bind(&db, db.values().slice(0).unwrap(), 65).unwrap();
+         let n = consumed as u64;
+-        if consumed <= 2 {
++        if consumed <= 9 {
+             // A short actual path may finish under the metered policy.
+             let metered = policy().with_instruction_budget(tx::until_zero::K - 1);
+             assert_eq!(call().run(&mut cx, metered).result, Ok(n as u32 - 1));
+@@ -395,14 +408,21 @@ fn a_scan_that_can_break_grows_only_after_consuming_a_complete_prefix() {
+         let d = cx.scan_details().unwrap();
+         assert_eq!(d.slot_first, n);
+         if SS_STATIC {
+-            let extended = u64::from(n > 1);
++            let ordinary = n.min(8);
++            let extended = u64::from(n > 8);
+             let total = extensions + extended;
+             assert_eq!(
+                 (d.prefetched, d.loop_prepared),
+-                (n - 1, (prepared - 1) * extended)
++                (n - ordinary, (prepared - 8) * extended)
++            );
++            assert_eq!(
++                (d.loop_extensions, d.revalidate.calls),
++                (total, total + ordinary)
++            );
++            assert_eq!(
++                d.revalidate.entries,
++                entries + 8 * extended + ordinary * (ordinary - 1) / 2
+             );
+-            assert_eq!((d.loop_extensions, d.revalidate.calls), (total, total + 1));
+-            assert_eq!(d.revalidate.entries, entries + extended);
+         } else if SS_LOOP_PREFETCH {
+             assert_eq!((d.prefetched, d.loop_prepared), (n, prepared));
+             assert_eq!(
+@@ -422,7 +442,7 @@ fn a_scan_that_can_break_grows_only_after_consuming_a_complete_prefix() {
+ }
+
+ #[test]
+-fn second_pass_selection_uses_the_first_pass_even_if_indices_change() {
++fn read_only_pairs_always_correct_the_cursor_even_if_indices_change() {
+     for duplicate in [false, true] {
+         let mut initial = INITIAL;
+         initial[..4].copy_from_slice(&[2, if duplicate { 2 } else { 6 }, 3, 1]);
+@@ -455,10 +475,10 @@ fn second_pass_selection_uses_the_first_pass_even_if_indices_change() {
+                 // The mask forces the second destination to repeat even for
+                 // a distinct first pass. Only the compact cursor misses key 2
+                 // in that case. With duplicates it realigns on that key.
+-                let hits = match (duplicate, SS_STATIC, SS_ADAPTIVE) {
++                let hits = match (duplicate, SS_STATIC) {
+                     _ if !SS_POSITION => 0,
+-                    (true, false, _) => 3,
+-                    (false, true, false) => 6,
++                    (true, false) => 3,
++                    (false, true) => 6,
+                     _ => 7,
+                 };
+                 assert_eq!(d.position_hits, hits);
+@@ -485,6 +505,7 @@ fn updating_pairs_keep_write_positions_and_reuse_the_log_after_failure() {
+                 db.values().slice(8).unwrap(),
+                 8,
+                 add,
++                u32::MAX,
+             )
+             .unwrap()
+         };
+@@ -501,7 +522,7 @@ fn updating_pairs_keep_write_positions_and_reuse_the_log_after_failure() {
+         assert_eq!(request(1).run(&mut cx, policy()).result, Ok(sum + 8));
+         let d = cx.scan_details().unwrap();
+         assert_eq!(d.loop_prepared, if LEGACY_PREFETCH { 16 } else { 0 });
+-        let hits = match (duplicate, SS_ADAPTIVE) {
++        let hits = match (duplicate, SS_STATIC) {
+             _ if !SS_POSITION => 0,
+             (false, _) => 16,
+             (true, false) => 3,
+@@ -593,3 +614,82 @@ fn straight_prefix_does_not_mask_an_earlier_fault_or_claim_the_dynamic_tail() {
+     assert_eq!(call(0, 1).run(&mut cx, policy()).result, Ok(10));
+     assert_eq!(db.into_values(), initial);
+ }
++
++#[test]
++fn an_indirect_guard_requires_distinct_observations_in_the_first_four_rows() {
++    for duplicate in [false, true] {
++        let mut initial = INITIAL;
++        if duplicate {
++            initial[1] = initial[0];
++        }
++        let db = tx::Stm::<B>::with_layout(tx::Layout::fixed(initial)).unwrap();
++        let mut cx = tx::Context::<_, 16, 0>::new();
++        for n in [4, 5, 7, 8] {
++            let request = tx::guarded::bind(
++                &db,
++                db.values().slice(0).unwrap(),
++                db.values().slice(8).unwrap(),
++                n,
++            )
++            .unwrap();
++            let expected = initial[..n as usize]
++                .iter()
++                .map(|&key| initial[8 + key as usize])
++                .sum();
++            assert_eq!(request.run(&mut cx, policy()).result, Ok(expected));
++            let d = cx.scan_details().unwrap();
++            let guarded = SS_STATIC && !duplicate && n > 4 && (!SS_ADAPTIVE || n == 8);
++            let prepared = if LEGACY_PREFETCH {
++                n * 2
++            } else if guarded {
++                (n - 4) * 2
++            } else {
++                0
++            };
++            let words = u64::from(prepared);
++            assert_eq!(
++                (d.loop_prepared, d.prefetched, d.predictions),
++                (words, words, words / 2)
++            );
++            assert_eq!(d.loop_extensions, u64::from(guarded));
++            cx.take_counters().unwrap();
++        }
++        assert_eq!(db.into_values(), initial);
++    }
++}
++
++#[test]
++fn distinct_first_pass_suppresses_only_adaptive_update_correction() {
++    let mut initial = INITIAL;
++    initial[..4].copy_from_slice(&[2, 6, 3, 1]);
++    let db = tx::Stm::<B>::with_layout(tx::Layout::fixed(initial)).unwrap();
++    let mut cx = tx::Context::<_, 8, 3>::new();
++    // The mask changes key 6 to 2 only on the second pass. Reading the
++    // pending write at index 1 makes a compact cursor miss the next key.
++    let request = tx::update::bind(
++        &db,
++        db.values().slice(0).unwrap(),
++        db.values().slice(8).unwrap(),
++        4,
++        1,
++        3,
++    )
++    .unwrap();
++    assert_eq!(request.run(&mut cx, policy()).result, Ok(64));
++    let d = cx.scan_details().unwrap();
++    let hits = if !SS_POSITION {
++        0
++    } else if SS_STATIC && !SS_ADAPTIVE {
++        6
++    } else {
++        7
++    };
++    assert_eq!(d.position_hits, hits);
++    if SS_ORDERED {
++        assert_eq!(d.link.entries, 3);
++    }
++    initial[10] += 2;
++    initial[11] += 1;
++    initial[9] += 1;
++    assert_eq!(db.into_values(), initial);
++}

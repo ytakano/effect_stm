@@ -1,0 +1,951 @@
+diff --git a/crates/stm-backends/src/ss_stm.rs b/crates/stm-backends/src/ss_stm.rs
+index 1b66e30..cfed1d5 100644
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -791,12 +791,18 @@ impl<
+             let offset = usize::try_from(iterations.start)
+                 .ok()
+                 .and_then(|start| start.checked_mul(lanes.len()));
+-            if crate::SS_STATIC && self.next == 0 && self.end == 0 && offset == Some(self.read_len)
++            if crate::SS_STATIC
++                && self.next == 0
++                && self.end == 0
++                && self.read_len != 0
++                && let Some(start) = offset
++                && self.read_len <= start
++                && start < R
+             {
+-                // A deferred scan read a full prefix of distinct rows normally.
+-                // Keep all observations and validate them after sampling.
+-                self.next = self.read_len;
+-                self.end = self.read_len;
++                // Duplicates leave a gap after the retained observations.
++                // Only the active prefix and the new hint range are readable.
++                self.next = start;
++                self.end = start;
+             } else if self.read_len == 0
+                 || self.read_len > self.next
+                 || self.next != self.end
+diff --git a/crates/stm-backends/src/ss_stm/loop_tests.rs b/crates/stm-backends/src/ss_stm/loop_tests.rs
+index 1aae46c..8805351 100644
+--- a/crates/stm-backends/src/ss_stm/loop_tests.rs
++++ b/crates/stm-backends/src/ss_stm/loop_tests.rs
+@@ -250,14 +250,13 @@ fn extension_uses_consumed_positions_but_validates_only_distinct_observations()
+
+ #[cfg(feature = "ss-static")]
+ #[test]
+-fn deferred_batch_needs_a_distinct_row_without_pending_writes_or_unused_hints() {
++fn deferred_batch_needs_reads_without_pending_writes_or_unused_hints() {
+     let db = B::init([1, 0, 10, 20]);
+     let mut scratch = B::scratch::<4, 1>();
+     let mut tx = B::begin(&db, &mut scratch).unwrap();
+-    assert_eq!(tx.read(0), Ok(1));
+-    assert_eq!(tx.read(0), Ok(1));
+     tx.prefetch_loop(1..2, LANES);
+     assert_eq!((tx.next, tx.end), (0, 0));
++    assert_eq!(tx.read(0), Ok(1));
+     assert_eq!(tx.read(3), Ok(20));
+     tx.write(2, 11).unwrap();
+     tx.prefetch_loop(1..2, LANES);
+@@ -298,7 +297,7 @@ fn deferred_batch_needs_a_distinct_row_without_pending_writes_or_unused_hints()
+
+ #[cfg(feature = "ss-static")]
+ #[test]
+-fn deferred_rows_require_the_full_prefix_and_validate_it_even_for_a_partial_batch() {
++fn deferred_rows_validate_the_distinct_prefix_even_for_a_partial_batch() {
+     let lanes = [direct(0, 12, 0, 2), direct(0, 12, 1, 2)];
+     let db = B::init([7; 12]);
+     let mut scratch = B::scratch::<9, 1>();
+@@ -306,13 +305,12 @@ fn deferred_rows_require_the_full_prefix_and_validate_it_even_for_a_partial_batc
+     for slot in [0, 1, 2, 3, 4, 5, 6, 0] {
+         assert_eq!(tx.read(slot), Ok(7));
+     }
+-    tx.prefetch_loop(4..6, &lanes);
+-    assert_eq!((tx.next, tx.end), (0, 0));
+-    assert_eq!(tx.read(7), Ok(7));
+     tx.prefetch_loop(3..6, &lanes);
++    tx.prefetch_loop(9..10, &[direct(0, 12, 0, 1)]);
++    tx.prefetch_loop(5..6, &lanes);
+     tx.prefetch_loop((u32::MAX - 1)..u32::MAX, &lanes);
+     assert_eq!((tx.next, tx.end), (0, 0));
+-    update(&db, 7, 7);
++    update(&db, 6, 7);
+     tx.prefetch_loop(4..6, &lanes);
+     assert_eq!((tx.next, tx.end), (8, 8));
+     tx.write(9, 99).unwrap();
+@@ -323,7 +321,7 @@ fn deferred_rows_require_the_full_prefix_and_validate_it_even_for_a_partial_batc
+         (d.loop_prepared, d.loop_extensions, d.prefetched),
+         (1, 1, 0)
+     );
+-    assert_eq!(B::last_conflict_slot(&scratch), Some(7));
++    assert_eq!(B::last_conflict_slot(&scratch), Some(6));
+     B::take_counters(&mut scratch);
+
+     let mut retry = B::begin(&db, &mut scratch).unwrap();
+@@ -342,6 +340,60 @@ fn deferred_rows_require_the_full_prefix_and_validate_it_even_for_a_partial_batc
+     assert_eq!(B::into_values(db), [7; 12]);
+ }
+
++#[cfg(feature = "ss-static")]
++#[test]
++fn deferred_duplicates_skip_stale_slots_and_revalidate_compacted_reads_on_extension() {
++    let db = B::init([0, 0, 1, 2, 7, 8, 9]);
++    let lanes = [
++        direct(0, 4, 0, 1),
++        Indirect {
++            base: 4,
++            len: 3,
++            source: 0,
++            mask: u32::MAX,
++        },
++    ];
++    let mut scratch = B::scratch::<8, 1>();
++    let mut prior = B::begin(&db, &mut scratch).unwrap();
++    for slot in [0, 4, 1, 2] {
++        prior.read(slot).unwrap();
++    }
++    prior.abort();
++    B::take_counters(&mut scratch);
++    update(&db, 2, 1);
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    for slot in [0, 4, 1, 4] {
++        tx.read(slot).unwrap();
++    }
++    tx.prefetch_loop(2..3, &lanes);
++    assert_eq!((tx.read_count(), tx.next, tx.end), (3, 4, 6));
++    assert_eq!(tx.read_slot(3), None);
++    // The stale entry at position 3 has the correct slot but an old version.
++    let (mut cursor, mut last) = (3, usize::MAX);
++    assert_eq!(tx.read_compact_at(2, &mut cursor, &mut last), Ok(1));
++    assert_eq!((cursor, last), (3, 3));
++    assert_eq!(tx.read(5), Ok(8));
++    assert_eq!((tx.read_count(), tx.next, tx.end), (5, 6, 6));
++    update(&db, 5, 80);
++    tx.prefetch_loop(3..4, &lanes);
++    assert_eq!((tx.next, tx.end), (6, 6));
++    tx.write(6, 90).unwrap();
++    assert_eq!(tx.read(3), Err(Fault::Conflict(ReadConflict)));
++    tx.abort();
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!(
++        (d.loop_extensions, d.loop_prepared, d.prefetched),
++        (2, 4, 2)
++    );
++    assert_eq!(d.position_hits, 0);
++    assert_eq!(B::last_conflict_slot(&scratch), Some(5));
++    let mut retry = B::begin(&db, &mut scratch).unwrap();
++    assert_eq!(retry.read(5), Ok(80));
++    assert_eq!(retry.read(6), Ok(9));
++    retry.commit().unwrap();
++    assert_eq!(B::into_values(db), [0, 0, 1, 2, 7, 80, 9]);
++}
++
+ #[test]
+ fn a_failed_partial_extension_is_invisible_until_a_real_read() {
+     for (deferred, stop) in [(false, true), (false, false), (true, true), (true, false)] {
+diff --git a/crates/stm-compiler/src/generate/prefetch.rs b/crates/stm-compiler/src/generate/prefetch.rs
+index 25efe4c..d4f356c 100644
+--- a/crates/stm-compiler/src/generate/prefetch.rs
++++ b/crates/stm-compiler/src/generate/prefetch.rs
+@@ -3,67 +3,114 @@ use super::{READ_PREFIX, argument};
+ use proc_macro2::{Ident, TokenStream};
+ use quote::quote;
+ use stm_ir::{
+-    Argument, Expression, Instruction, Type, Value, VerifiedProgram,
++    Argument, CompareOp, Expression, Instruction, Type, Value, VerifiedProgram,
+     repeat::{Repeat, Step},
+ };
+
+ pub(super) struct Plan {
+     lanes: Vec<TokenStream>,
+-    first_batch: Option<u32>,
+-    // Minimum iterations to reach 16 words, if the static plan qualifies.
+-    automatic: Option<u32>,
++    max_count: u32,
++    read_only: bool,
++    // Empty for an unconditional scan, unknown if any break is data-dependent.
++    stops: Option<Vec<TokenStream>>,
+ }
+
+ impl Plan {
+     // Return the setup after the count check and the optional per-iteration
+-    // hook. Breakable scans can finish without preparing a single lane.
++    // hook. Never change the count or the break checks in the actual loop.
+     pub(super) fn emit(
+         self,
+         body: &Repeat,
+         count: &TokenStream,
+         index: &Ident,
+     ) -> (TokenStream, TokenStream) {
++        let k = self.lanes.len() as u32;
+         let lanes = self.lanes;
+-        // Test the word threshold without multiplying the dynamic count.
+-        let legacy_min = u32::from(lanes.len() == 1);
++        let lanes = quote!(&[#(#lanes),*]);
++        let min = 16u32.div_ceil(k);
++        let automatic = self.read_only && self.max_count >= min;
++        let legacy_min = u32::from(k == 1);
+         let legacy = body
+             .count
+             .is_some()
+             .then(|| quote!(&& #count > #legacy_min));
+-        let enabled = match self.automatic {
+-            None => quote!(B::PREFETCH_LOOPS && !METERED && !B::STATIC_LOOPS #legacy),
+-            Some(min) if body.count.is_some() => quote!(
+-                B::PREFETCH_LOOPS && !METERED && if B::STATIC_LOOPS {
++        let legacy_only = quote!(B::PREFETCH_LOOPS && !METERED && !B::STATIC_LOOPS #legacy);
++
++        if self.stops.as_ref().is_some_and(Vec::is_empty) {
++            let enabled = if !automatic {
++                legacy_only
++            } else if body.count.is_some() {
++                quote!(B::PREFETCH_LOOPS && !METERED && if B::STATIC_LOOPS {
+                     !B::ADAPTIVE_LOOPS || #count >= #min
+                 } else {
+                     #count > #legacy_min
+-                }
+-            ),
+-            Some(_) => quote!(B::PREFETCH_LOOPS && !METERED),
+-        };
+-        let Some(batch) = self.first_batch else {
+-            let setup = quote! {
+-                if #enabled {
+-                    Attempt::prefetch_loop(_tx, 0u32..#count, &[#(#lanes),*]);
+-                }
++                })
++            } else {
++                quote!(B::PREFETCH_LOOPS && !METERED)
+             };
++            return (
++                quote! {
++                    if #enabled { Attempt::prefetch_loop(_tx, 0u32..#count, #lanes); }
++                },
++                TokenStream::new(),
++            );
++        }
++
++        // All reads precede any break, including those in the stopping row.
++        let mut setup = TokenStream::new();
++        if automatic && let Some(stops) = &self.stops {
++            setup.extend(quote! {
++                if B::PREFETCH_LOOPS && !METERED && B::ADAPTIVE_LOOPS {
++                    let _planned = #count;
++                    #(let _planned = __cmp::min(_planned, (#stops).saturating_add(1u32));)*
++                    if _planned >= #min {
++                        Attempt::prefetch_loop(_tx, 0u32.._planned, #lanes);
++                    }
++                }
++            });
++        }
++
++        let batch = READ_PREFIX as u32 / k;
++        if self.max_count <= batch {
++            setup.extend(quote! {
++                if #legacy_only { Attempt::prefetch_loop(_tx, 0u32..#count, #lanes); }
++            });
+             return (setup, TokenStream::new());
+-        };
+-        // Start automatic scans with about eight ordinary words. Test the
+-        // boundary before the dynamic threshold or materializing the lanes.
+-        let start = if self.automatic.is_some() {
+-            let guard = (8 / lanes.len()).max(1) as u32;
+-            quote!(if B::STATIC_LOOPS { #guard } else { 0u32 })
++        }
++
++        // For unknown exits first read about 32 words normally. Start with
++        // about four speculative words, then double the width at each boundary.
++        let guard = (32 / k).max(1);
++        let (enabled, next) = if automatic && self.stops.is_none() && self.max_count > guard {
++            let width = (4 / k).max(1);
++            setup.extend(quote! {
++                let mut _prefetch_end = if B::ADAPTIVE_LOOPS { #guard } else { 0u32 };
++                let mut _width = #width;
++            });
++            (
++                quote!(B::PREFETCH_LOOPS && !METERED && (B::ADAPTIVE_LOOPS || (!B::STATIC_LOOPS #legacy))),
++                quote! {
++                    if B::ADAPTIVE_LOOPS {
++                        let _next = #index.saturating_add(_width);
++                        _width = _width.saturating_mul(2u32);
++                        _next
++                    } else {
++                        __cmp::max(#index.saturating_mul(2u32), #batch)
++                    }
++                },
++            )
+         } else {
+-            quote!(0u32)
++            setup.extend(quote!(let mut _prefetch_end = 0u32;));
++            (
++                legacy_only,
++                quote!(__cmp::max(#index.saturating_mul(2u32), #batch)),
++            )
+         };
+-        let setup = quote!(let mut _prefetch_end = #start;);
+-        // Preserve boundaries b, 2b, 4b, ... for either starting point.
+         let extend = quote! {
+             if #index == _prefetch_end && #enabled {
+-                let _end = __cmp::max(#index.saturating_mul(2u32), #batch);
++                let _end = #next;
+                 _prefetch_end = __cmp::min(#count, _end);
+-                Attempt::prefetch_loop(_tx, #index.._prefetch_end, &[#(#lanes),*]);
++                Attempt::prefetch_loop(_tx, #index.._prefetch_end, #lanes);
+             }
+         };
+         (setup, extend)
+@@ -138,6 +185,7 @@ enum Origin {
+     Direct { start: u32, stride: u32 },
+     Indirect { source: usize, mask: u32 },
+     Slot(usize, Value),
++    Stop(Value),
+     Unknown,
+ }
+
+@@ -201,12 +249,12 @@ pub(super) fn first_loop(program: &VerifiedProgram, runtime: &TokenStream) -> Op
+     use Origin::*;
+     let mut origins = vec![Unknown; body.steps.len()];
+     let mut lanes = Vec::new();
+-    let mut saw_break = false;
++    let mut breaks = Vec::new();
+     for step in &body.steps {
+         let (dst, expr) = match *step {
+             Step::Let(dst, expr) => (dst, expr),
+-            Step::BreakIf(_) => {
+-                saw_break = true;
++            Step::BreakIf(condition) => {
++                breaks.push(condition);
+                 continue;
+             }
+             Step::Call { .. } => continue, // Verified pure and left unknown.
+@@ -223,8 +271,12 @@ pub(super) fn first_loop(program: &VerifiedProgram, runtime: &TokenStream) -> Op
+         origins[dst] = match expr {
+             Expression::Read(_) => return None,
+             Expression::Resolve(arg, index) => Slot(arg, index),
++            Expression::Compare(CompareOp::Eq, a, b) | Expression::Equal(a, b) => match (a, b) {
++                (Value::Scalar(0), stop) | (stop, Value::Scalar(0)) => Stop(stop),
++                _ => Unknown,
++            },
+             Expression::ReadAt(reg) => {
+-                if saw_break || lanes.len() == READ_PREFIX {
++                if !breaks.is_empty() || lanes.len() == READ_PREFIX {
+                     return None;
+                 }
+                 let Slot(arg, index) = origins[reg] else {
+@@ -266,13 +318,28 @@ pub(super) fn first_loop(program: &VerifiedProgram, runtime: &TokenStream) -> Op
+     if lanes.is_empty() || max_count <= u32::from(lanes.len() == 1) {
+         return None;
+     }
+-    let batch = (READ_PREFIX / lanes.len()) as u32;
+-    let min = 16u32.div_ceil(lanes.len() as u32);
+-    let automatic = (program.effects().write_bound() == 0 && max_count >= min).then_some(min);
+-    let first_batch = (saw_break && (max_count > batch || automatic.is_some())).then_some(batch);
++    // Use the SSA definition of every condition. A carry, a computed
++    // register or a different predicate makes the stopping row unknown.
++    let stops = breaks
++        .into_iter()
++        .map(|test| {
++            let Value::Register(r) = test else {
++                return None;
++            };
++            let Stop(stop) = origins[r] else { return None };
++            let outer = match stop {
++                Value::Scalar(i @ 2..) => body.captures[i - 2],
++                Value::Constant(_) => stop,
++                _ => return None,
++            };
++            matches!(outer, Value::Constant(_) | Value::Scalar(_))
++                .then(|| super::value(program, outer))
++        })
++        .collect();
+     Some(Plan {
+         lanes,
+-        first_batch,
+-        automatic,
++        max_count,
++        read_only: program.effects().write_bound() == 0,
++        stops,
+     })
+ }
+diff --git a/crates/stm-compiler/src/generate/repeat.rs b/crates/stm-compiler/src/generate/repeat.rs
+index 480caf9..53abe78 100644
+--- a/crates/stm-compiler/src/generate/repeat.rs
++++ b/crates/stm-compiler/src/generate/repeat.rs
+@@ -109,7 +109,6 @@ fn loop_expression(
+         }
+     };
+
+-    let selection = hints.cursor.map(|pass| pass.selection(&count));
+     let (prefetch, extend) = hints
+         .prefetch
+         .map(|plan| plan.emit(body, &count, &index))
+@@ -134,7 +133,6 @@ fn loop_expression(
+     let mutable = update.is_some().then(|| quote!(mut));
+     quote!({
+         #check
+-        #selection
+         #prefetch
+         let #mutable #carry: primitive::u32 = #initial;
+         #locals
+@@ -203,7 +201,7 @@ impl Frame<'_> {
+                 } else {
+                     quote!(Attempt::read_revisit_next(_tx, #reg, &mut #cursor)?)
+                 };
+-                if !pass.can_compact() {
++                if !pass.compact {
+                     return ordinary;
+                 }
+                 let last = if save_position {
+@@ -211,7 +209,7 @@ impl Frame<'_> {
+                 } else {
+                     quote!(0)
+                 };
+-                quote!(if _compact {
++                quote!(if B::STATIC_LOOPS {
+                     Attempt::read_compact_at(_tx, #reg, &mut #cursor, &mut #last)?
+                 } else {
+                     #ordinary
+diff --git a/crates/stm-compiler/src/generate/revisit.rs b/crates/stm-compiler/src/generate/revisit.rs
+index 3dd2129..cd50668 100644
+--- a/crates/stm-compiler/src/generate/revisit.rs
++++ b/crates/stm-compiler/src/generate/revisit.rs
+@@ -16,40 +16,7 @@ pub(super) enum Cursor {
+
+ pub(super) struct SecondPass {
+     pub(super) name: Ident,
+-    compact: Compact,
+-}
+-
+-enum Compact {
+-    Never,
+-    Always,
+-    // The first pass issued exactly count * arity reads before an update.
+-    CheckDuplicates { arity: usize },
+-}
+-
+-impl SecondPass {
+-    pub(super) fn can_compact(&self) -> bool {
+-        !matches!(self.compact, Compact::Never)
+-    }
+-
+-    pub(super) fn selection(&self, count: &TokenStream) -> TokenStream {
+-        let arity = match self.compact {
+-            Compact::Never => return TokenStream::new(),
+-            Compact::Always => return quote!(let _compact = B::STATIC_LOOPS;),
+-            Compact::CheckDuplicates { arity } => arity,
+-        };
+-        let name = &self.name;
+-        // Count was already checked against the verified repeat limit.
+-        // Failure to establish the delta leaves the ordinary cursor in use.
+-        quote! {
+-            let _compact = if B::ADAPTIVE_LOOPS {
+-                Attempt::read_prefix_len(_tx).checked_sub(#name)
+-                    .zip((#count as primitive::usize).checked_mul(#arity))
+-                    .is_some_and(|(added, reads)| added < reads)
+-            } else {
+-                B::STATIC_LOOPS
+-            };
+-        }
+-    }
++    pub(super) compact: bool,
+ }
+
+ // Each continuing iteration runs the whole straight-line sequence. A break
+@@ -93,25 +60,18 @@ pub(super) fn cursors(program: &VerifiedProgram) -> BTreeMap<usize, Cursor> {
+                     && bodies[first].limit == bodies[body].limit
+                     && bodies[first].count == bodies[body].count
+                     && let Some(order) = read_order(program, first)
+-                    && read_order(program, body).as_ref() == Some(&order)
++                    && read_order(program, body) == Some(order)
+                 {
+                     let name = format_ident!("_cursor{first}");
+                     cursors.insert(first, Cursor::Save(name.clone()));
+-                    // A break can truncate the pass and a write can hide a read.
+-                    // Neither is evidence of duplicate slots in the input.
+-                    let compact = if !fixed {
+-                        Compact::Never
+-                    } else if read_only {
+-                        Compact::Always
+-                    } else if bodies[first]
+-                        .steps
+-                        .iter()
+-                        .all(|step| matches!(step, Step::Let(..) | Step::Call { .. }))
+-                    {
+-                        Compact::CheckDuplicates { arity: order.len() }
+-                    } else {
+-                        Compact::Never
+-                    };
++                    // Update pairs need a complete read-only first pass.
++                    // The second pass can still have different indices.
++                    let compact = fixed
++                        && (read_only
++                            || bodies[first]
++                                .steps
++                                .iter()
++                                .all(|step| matches!(step, Step::Let(..) | Step::Call { .. })));
+                     cursors.insert(body, Cursor::Use(SecondPass { name, compact }));
+                     previous = None;
+                 }
+diff --git a/crates/stm-compiler/tests/repeat_codegen.rs b/crates/stm-compiler/tests/repeat_codegen.rs
+index 8ba83c2..bcd0539 100644
+--- a/crates/stm-compiler/tests/repeat_codegen.rs
++++ b/crates/stm-compiler/tests/repeat_codegen.rs
+@@ -214,7 +214,7 @@ fn prefetch_requires_a_nontrivial_bounded_initial_scan() {
+ }
+
+ #[test]
+-fn automatic_prefetch_defers_breakable_scans_even_in_one_batch() {
++fn unknown_exit_waits_for_a_long_prefix_then_doubles_the_batch_width() {
+     let source = "pub transaction t(a:Array<64,u32>,n:u32)->u32 {
+         let mut x=0;
+         for i in 0..bounded(n,64) {
+@@ -225,7 +225,10 @@ fn automatic_prefetch_defers_breakable_scans_even_in_one_batch() {
+         x
+     }";
+     let (rust, _) = body(source);
+-    assert!(rust.contains("! B :: ADAPTIVE_LOOPS || _count >= 16u32"));
++    assert!(rust.contains("if B :: ADAPTIVE_LOOPS { 32u32 } else { 0u32 }"));
++    assert!(rust.contains("let mut _width = 4u32"));
++    assert!(rust.contains("_index0 . saturating_add (_width)"));
++    assert!(rust.contains("_width . saturating_mul (2u32)"));
+     assert!(rust.contains("__cmp :: max (_index0 . saturating_mul (2u32) , 16u32)"));
+     assert_eq!(rust.matches("LoopRead :: Direct").count(), 1);
+     assert!(
+@@ -234,29 +237,47 @@ fn automatic_prefetch_defers_breakable_scans_even_in_one_batch() {
+     );
+     let (fixed, _) = body(&source.replace("bounded(n,64)", "64"));
+     assert!(fixed.contains("__cmp :: min (64u32 , _end)"));
+-    for one_batch in [
+-        source.replace("bounded(n,64)", "bounded(n,16)"),
+-        source.replace("bounded(n,64)", "bounded(16,64)"),
+-    ] {
+-        let (rust, _) = body(&one_batch);
+-        assert!(
+-            rust.contains("let mut _prefetch_end = if B :: STATIC_LOOPS { 8u32 } else { 0u32 }")
+-        );
+-        assert!(rust.contains("Attempt :: prefetch_loop (_tx , _index0 .. _prefetch_end"));
++    for short in ["bounded(n,16)", "bounded(16,64)", "bounded(n,32)"] {
++        let (rust, _) = body(&source.replace("bounded(n,64)", short));
++        assert!(!rust.contains("B :: ADAPTIVE_LOOPS"));
++        assert!(rust.contains("! B :: STATIC_LOOPS"));
++    }
++    for (k, guard, width) in [(2, 16, 2), (3, 10, 1), (16, 2, 1)] {
++        let (rust, _) = body(&source.replace(
++            "let v=read(a[i])",
++            &format!("let v=0{}", "+read(a[i])".repeat(k)),
++        ));
++        assert!(rust.contains(&format!(
++            "if B :: ADAPTIVE_LOOPS {{ {guard}u32 }} else {{ 0u32 }}"
++        )));
++        assert!(rust.contains(&format!("let mut _width = {width}u32")));
++    }
++}
++
++#[test]
++fn only_known_index_equalities_can_bound_the_initial_batch() {
++    let source = "pub transaction t(a:Array<64,u32>,n:u32,stop:u32)->u32 {
++        let mut x=0;
++        for i in 0..bounded(n,64) {
++            let v=read(a[i]);
++            if i==stop { break; }
++            if 42==i { break; }
++            x=x+v;
++        }
++        x
++    }";
++    let (rust, _) = body(source);
++    assert_eq!(rust.matches("saturating_add (1u32)").count(), 2);
++    assert!(rust.contains("if _planned >= 16u32"));
++    assert!(rust.contains("Attempt :: prefetch_loop (_tx , 0u32 .. _planned"));
++    assert!(rust.find("if _count > 64u32").unwrap() < rust.find("let _planned").unwrap());
++    assert_eq!(rust.matches("break ;").count(), 2);
++    assert!(rust.contains("for _index0 in 0u32 .. _count"));
++    for unknown in ["i==v", "x==i", "stop==v", "i<stop", "i+1==stop"] {
++        let (rust, _) = body(&source.replace("i==stop", unknown));
++        assert!(!rust.contains("_planned"), "{unknown}");
++        assert!(rust.contains("let mut _width = 4u32"));
+     }
+-    let (full_scan, _) = body(&source.replace("if v==0 { break; }", ""));
+-    assert!(full_scan.contains("Attempt :: prefetch_loop (_tx , 0u32 .. _count , &"));
+-    assert!(!full_scan.contains("_prefetch_end"));
+-    let (full, _) = body(&source.replace(
+-        "let v=read(a[i])",
+-        &format!("let v=0{}", "+read(a[i])".repeat(16)),
+-    ));
+-    assert!(full.contains("let mut _prefetch_end = if B :: STATIC_LOOPS { 1u32 } else { 0u32 }"));
+-    assert!(full.contains("__cmp :: max (_index0 . saturating_mul (2u32) , 1u32)"));
+-    let (three, _) =
+-        body(&source.replace("let v=read(a[i])", "let v=read(a[i])+read(a[i])+read(a[i])"));
+-    assert!(three.contains("let mut _prefetch_end = if B :: STATIC_LOOPS { 2u32 } else { 0u32 }"));
+-    assert!(three.contains("__cmp :: max (_index0 . saturating_mul (2u32) , 5u32)"));
+ }
+
+ #[test]
+@@ -271,25 +292,17 @@ fn position_hints_require_matching_ranges_order_and_scope() {
+     let (matched, _) = body(source);
+     assert_eq!(matched.matches("read_revisit_next").count(), 2);
+     assert_eq!(matched.matches("read_compact_at").count(), 2);
+-    assert!(matched.contains("let _compact = B :: STATIC_LOOPS ;"));
++    assert!(matched.contains("if B :: STATIC_LOOPS { Attempt :: read_compact_at"));
+     assert_eq!(matched.matches("read_prefix_len").count(), 1);
+     assert!(!matched.contains("checked_sub (_cursor0)"));
+-    let (first, second) = matched.rsplit_once("for _index0").unwrap();
+-    assert!(first.contains("let _compact"));
++    let (_, second) = matched.rsplit_once("for _index0").unwrap();
+     assert!(!second.contains("read_prefix_len"));
+     let (update, _) =
+         body(&source.replace("y=y+read(a[j])", "let v=read(a[j]); write(a[j],v); y=y+v"));
+     assert!(update.contains("! B :: STATIC_LOOPS && _count > 0u32"));
+-    assert_eq!(
+-        update
+-            .matches("let _compact = if B :: ADAPTIVE_LOOPS")
+-            .count(),
+-        1
+-    );
+-    assert!(update.contains("checked_sub (_cursor0)"));
+-    assert!(update.contains("checked_mul (2usize)"));
+-    assert!(update.contains("added < reads"));
+-    assert!(update.contains("else { B :: STATIC_LOOPS }"));
++    assert_eq!(update.matches("read_prefix_len").count(), 1);
++    assert!(!update.contains("checked_sub (_cursor0)"));
++    assert!(update.contains("if B :: STATIC_LOOPS { Attempt :: read_compact_at"));
+     let (_, compact) = update.split_once("Attempt :: read_compact_at").unwrap();
+     assert!(
+         compact
+@@ -331,7 +344,7 @@ fn irregular_first_pass_or_segmented_store_does_not_measure_duplicates() {
+         x+y
+     }";
+     let (early, _) = body(&source.replace("x=x+", "if i==1 { break; } x=x+"));
+-    assert!(early.contains("let _compact = B :: STATIC_LOOPS ;"));
++    assert!(early.contains("if B :: STATIC_LOOPS { Attempt :: read_compact_at"));
+     assert_eq!(early.matches("read_prefix_len").count(), 1);
+     for changed in [
+         source.replace("x=x+", "write(a[i],x); x=x+"),
+@@ -395,10 +408,10 @@ fn consecutive_passes_use_disjoint_cursors_and_skip_mixed_reads() {
+         "w=w+read(a[i]);",
+         "let item=read(a[i]); write(a[i],item); w=w+item;",
+     ));
+-    assert_eq!(updating.matches("read_prefix_len").count(), 4);
++    assert_eq!(updating.matches("read_prefix_len").count(), 2);
+     for cursor in ["_cursor0", "_cursor2"] {
+         assert_eq!(rust.matches(&format!("& mut {cursor}")).count(), 2);
+-        assert!(updating.contains(&format!("checked_sub ({cursor})")));
++        assert_eq!(updating.matches(&format!("& mut {cursor}")).count(), 2);
+     }
+     let (mixed, _) = body(&source.replace("read(a[i])", "read(a[i])+read(v)"));
+     assert!(!mixed.contains("read_prefix_len"));
+diff --git a/crates/stm-conformance/tests/opacity/reread.rs b/crates/stm-conformance/tests/opacity/reread.rs
+index cef7e4f..8a579da 100644
+--- a/crates/stm-conformance/tests/opacity/reread.rs
++++ b/crates/stm-conformance/tests/opacity/reread.rs
+@@ -22,6 +22,17 @@ stm::stm_module! {
+             first + second
+         }
+
++        pub transaction guarded(keys: Array<18, u32>, data: Array<9, u32>) -> u32 {
++            let mut total = 0;
++            for i in 0..18 {
++                let key = read(keys[i]);
++                let value = read(data[key]);
++                if value == 0 { break; }
++                total = total + value;
++            }
++            total
++        }
++
+         pub transaction sum_all(keys: Array<9, u32>, data: Array<9, u32>, n: u32) -> u32 {
+             let mut first = 0;
+             for i in 0..bounded(n, 9) {
+@@ -79,25 +90,32 @@ enum Stop {
+ }
+
+ fn race<B: Backend>(stop: Stop, new_key: u32) {
+-    let mut initial: [u32; 18] = [
++    let mut initial: [u32; 36] = [
+         1, 0, 2, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40, 50, 60, 70, 80, 90,
++        // The guarded scan repeats all eight data slots before entering
++        // row 16. The writer changes both observed data 1 and unseen data 8.
++        1, 0, 2, 3, 4, 5, 6, 7, 1, 0, 2, 3, 4, 5, 6, 7, 8, 0,
+     ];
+     if matches!(stop, Stop::Duplicate) {
+         initial[1] = initial[0];
+     }
+     let db = tx::Stm::<Observed<B>>::with_layout(tx::Layout::fixed(initial)).unwrap();
+-    let mut reader = tx::Context::<_, 18, 4>::new();
+-    let mut writer = tx::Context::<_, 18, 4>::new();
++    let mut reader = tx::Context::<_, 36, 4>::new();
++    let mut writer = tx::Context::<_, 36, 4>::new();
+     let n = if matches!(stop, Stop::FirstKey | Stop::SecondPass) {
+         2
+     } else {
+         9
+     };
+     let policy = Policy::max_attempts(1).unwrap();
+-    let sum = |cx: &mut tx::Context<Observed<B>, 18, 4>| {
++    let sum = |cx: &mut tx::Context<Observed<B>, 36, 4>| {
+         let keys = db.values().slice(0).unwrap();
+         let data = db.values().slice(9).unwrap();
+-        if matches!(stop, Stop::Straight) {
++        if matches!(stop, Stop::Deferred | Stop::Guarded) {
++            tx::guarded::bind(&db, db.values().slice(18).unwrap(), data)
++                .unwrap()
++                .run(cx, policy)
++        } else if matches!(stop, Stop::Straight) {
+             tx::flat::bind(&db, data).unwrap().run(cx, policy)
+         } else if matches!(stop, Stop::Prediction | Stop::Prepared | Stop::Duplicate) {
+             tx::sum_all::bind(&db, keys, data, n)
+@@ -128,8 +146,8 @@ fn race<B: Backend>(stop: Stop, new_key: u32) {
+             if match stop {
+                 Stop::Prediction => event == Event::Atomic(Step::Load(1)),
+                 Stop::Prepared => event == Event::Prefetched,
+-                Stop::Deferred => observed == 8 && event == Event::Prefetch,
+-                Stop::Guarded => observed == 8 && event == Event::Prefetched,
++                Stop::Deferred => observed == 32 && event == Event::Prefetch,
++                Stop::Guarded => observed == 32 && event == Event::Prefetched,
+                 // All 18 reads, then key 0, data 1, key 1. The next data 1
+                 // must check its retained version despite a position miss.
+                 Stop::Duplicate => observed == 21,
+@@ -162,7 +180,9 @@ fn race<B: Backend>(stop: Stop, new_key: u32) {
+     image[9] = 88;
+     image[10] = 77;
+     image[17] = 99;
+-    let expected = if matches!(stop, Stop::Straight) {
++    let expected = if matches!(stop, Stop::Deferred | Stop::Guarded) {
++        image[18..].iter().map(|&k| image[9 + k as usize]).sum()
++    } else if matches!(stop, Stop::Straight) {
+         image[9..17].iter().sum()
+     } else {
+         2 * image[..n as usize]
+@@ -189,14 +209,13 @@ fn exercise<B: Backend>() {
+         if B::PREFETCH_LOOPS {
+             race::<B>(Stop::Prediction, key);
+             race::<B>(Stop::Prepared, key);
+-            if B::STATIC_LOOPS {
++            if B::ADAPTIVE_LOOPS {
+                 race::<B>(Stop::Deferred, key);
+                 race::<B>(Stop::Guarded, key);
++            } else if !B::STATIC_LOOPS {
++                race::<B>(Stop::Extending, key);
++                race::<B>(Stop::Extended, key);
+             }
+-            // Change both an already observed address and the next chunk.
+-            // Without revalidation this could admit a mixed snapshot.
+-            race::<B>(Stop::Extending, key);
+-            race::<B>(Stop::Extended, key);
+         }
+         race::<B>(Stop::Duplicate, key);
+         race::<B>(Stop::FirstKey, key);
+diff --git a/crates/stm-conformance/tests/ss_reread.rs b/crates/stm-conformance/tests/ss_reread.rs
+index e15288b..9817725 100644
+--- a/crates/stm-conformance/tests/ss_reread.rs
++++ b/crates/stm-conformance/tests/ss_reread.rs
+@@ -67,9 +67,20 @@ stm::stm_module! {
+             first + second
+         }
+
+-        pub transaction guarded(keys: Array<8, u32>, table: Array<8, u32>, n: u32) -> u32 {
++        pub transaction bounded_scan(a: Array<65, u32>, n: u32, stop: u32, other: u32) -> u32 {
+             let mut sum = 0;
+-            for i in 0..bounded(n, 8) {
++            for i in 0..bounded(n, 65) {
++                let item = read(a[i]);
++                if i == stop { break; }
++                if other == i { break; }
++                sum = sum + item;
++            }
++            sum
++        }
++
++        pub transaction guarded(keys: Array<48, u32>, table: Array<48, u32>, n: u32) -> u32 {
++            let mut sum = 0;
++            for i in 0..bounded(n, 48) {
+                 let key = read(keys[i]);
+                 let value = read(table[key]);
+                 if value == 0 { break; }
+@@ -387,6 +398,12 @@ fn a_scan_that_can_break_grows_only_after_consuming_a_complete_prefix() {
+         (17, 32, 1, 16),
+         (32, 32, 1, 16),
+         (33, 64, 2, 48),
++        (36, 64, 2, 48),
++        (37, 64, 2, 48),
++        (44, 64, 2, 48),
++        (45, 64, 2, 48),
++        (60, 64, 2, 48),
++        (61, 64, 2, 48),
+         (64, 64, 2, 48),
+         (65, 65, 3, 112),
+     ] {
+@@ -396,7 +413,7 @@ fn a_scan_that_can_break_grows_only_after_consuming_a_complete_prefix() {
+         let mut cx = tx::Context::<_, 65, 0>::new();
+         let call = || tx::until_zero::bind(&db, db.values().slice(0).unwrap(), 65).unwrap();
+         let n = consumed as u64;
+-        if consumed <= 9 {
++        if consumed <= 33 {
+             // A short actual path may finish under the metered policy.
+             let metered = policy().with_instruction_budget(tx::until_zero::K - 1);
+             assert_eq!(call().run(&mut cx, metered).result, Ok(n as u32 - 1));
+@@ -407,23 +424,25 @@ fn a_scan_that_can_break_grows_only_after_consuming_a_complete_prefix() {
+         assert_eq!(call().run(&mut cx, full).result, Ok(n as u32 - 1));
+         let d = cx.scan_details().unwrap();
+         assert_eq!(d.slot_first, n);
+-        if SS_STATIC {
+-            let ordinary = n.min(8);
+-            let extended = u64::from(n > 8);
+-            let total = extensions + extended;
+-            assert_eq!(
+-                (d.prefetched, d.loop_prepared),
+-                (n - ordinary, (prepared - 8) * extended)
+-            );
++        if SS_ADAPTIVE {
++            let ordinary = n.min(32);
++            let (end, calls, checked) = match n {
++                0..=32 => (32, 0, 0),
++                33..=36 => (36, 1, 32),
++                37..=44 => (44, 2, 32 + 36),
++                45..=60 => (60, 3, 32 + 36 + 44),
++                _ => (65, 4, 32 + 36 + 44 + 60),
++            };
++            assert_eq!((d.prefetched, d.loop_prepared), (n - ordinary, end - 32));
+             assert_eq!(
+                 (d.loop_extensions, d.revalidate.calls),
+-                (total, total + ordinary)
++                (calls, calls + ordinary)
+             );
+             assert_eq!(
+                 d.revalidate.entries,
+-                entries + 8 * extended + ordinary * (ordinary - 1) / 2
++                checked + ordinary * (ordinary - 1) / 2
+             );
+-        } else if SS_LOOP_PREFETCH {
++        } else if LEGACY_PREFETCH {
+             assert_eq!((d.prefetched, d.loop_prepared), (n, prepared));
+             assert_eq!(
+                 (d.loop_extensions, d.revalidate.calls),
+@@ -616,42 +635,90 @@ fn straight_prefix_does_not_mask_an_earlier_fault_or_claim_the_dynamic_tail() {
+ }
+
+ #[test]
+-fn an_indirect_guard_requires_distinct_observations_in_the_first_four_rows() {
++fn a_known_exit_includes_the_stop_row_and_saturates_at_the_count() {
++    let db = tx::Stm::<B>::with_layout(tx::Layout::fixed([1; 65])).unwrap();
++    let full = policy().with_instruction_budget(tx::bounded_scan::K);
++    let mut cx = tx::Context::<_, 65, 0>::new();
++    let call = |n, stop, other| {
++        tx::bounded_scan::bind(&db, db.values().slice(0).unwrap(), n, stop, other).unwrap()
++    };
++    assert_eq!(
++        call(66, 0, 0).run(&mut cx, full).result,
++        Err(Error::OutOfBounds)
++    );
++    assert_eq!(cx.scan_details().unwrap().loop_prepared, 0);
++    cx.take_counters().unwrap();
++    for (n, stop, other, reads, sum) in [
++        (0, 0, 0, 0, 0),
++        (65, 0, 16, 1, 0),
++        (65, 14, 16, 15, 14),
++        (65, 15, 16, 16, 15),
++        (65, 64, 16, 17, 16),
++        (16, 16, 16, 16, 16),
++        (65, u32::MAX, u32::MAX, 65, 65),
++    ] {
++        let report = call(n, stop, other).run(&mut cx, full);
++        assert_eq!(report.result, Ok(sum));
++        let d = cx.scan_details().unwrap();
++        assert_eq!(d.slot_first, reads);
++        if !LEGACY_PREFETCH {
++            let prepared = if SS_ADAPTIVE && reads >= 16 { reads } else { 0 };
++            assert_eq!(
++                (d.loop_prepared, d.prefetched, d.loop_extensions),
++                (prepared, prepared, 0)
++            );
++        }
++        cx.take_counters().unwrap();
++    }
++    let metered = policy().with_instruction_budget(tx::bounded_scan::K - 1);
++    assert_eq!(call(65, 17, 64).run(&mut cx, metered).result, Ok(17));
++    assert_eq!(cx.scan_details().unwrap().loop_prepared, 0);
++    assert_eq!(db.into_values(), [1; 65]);
++}
++
++#[test]
++fn indirect_scans_extend_after_a_prefix_with_or_without_duplicates() {
++    let full = policy().with_instruction_budget(tx::guarded::K);
+     for duplicate in [false, true] {
+-        let mut initial = INITIAL;
+-        if duplicate {
+-            initial[1] = initial[0];
++        let mut initial = [1; 96];
++        for (i, key) in initial[..48].iter_mut().enumerate() {
++            *key = if duplicate { i as u32 % 8 } else { i as u32 };
+         }
+         let db = tx::Stm::<B>::with_layout(tx::Layout::fixed(initial)).unwrap();
+-        let mut cx = tx::Context::<_, 16, 0>::new();
+-        for n in [4, 5, 7, 8] {
++        let mut cx = tx::Context::<_, 96, 0>::new();
++        for n in [8, 16, 17, 18, 19, 22, 23, 30, 31, 46, 47, 48] {
+             let request = tx::guarded::bind(
+                 &db,
+                 db.values().slice(0).unwrap(),
+-                db.values().slice(8).unwrap(),
++                db.values().slice(48).unwrap(),
+                 n,
+             )
+             .unwrap();
+-            let expected = initial[..n as usize]
+-                .iter()
+-                .map(|&key| initial[8 + key as usize])
+-                .sum();
+-            assert_eq!(request.run(&mut cx, policy()).result, Ok(expected));
++            assert_eq!(request.run(&mut cx, full).result, Ok(n));
+             let d = cx.scan_details().unwrap();
+-            let guarded = SS_STATIC && !duplicate && n > 4 && (!SS_ADAPTIVE || n == 8);
+-            let prepared = if LEGACY_PREFETCH {
+-                n * 2
+-            } else if guarded {
+-                (n - 4) * 2
++            let rows = u64::from(n);
++            let (words, extensions) = if LEGACY_PREFETCH {
++                (
++                    rows * 2,
++                    [8, 16, 32].iter().filter(|&&i| i < n).count() as u64,
++                )
++            } else if SS_ADAPTIVE {
++                (
++                    rows.saturating_sub(16) * 2,
++                    [16, 18, 22, 30, 46].iter().filter(|&&i| i < n).count() as u64,
++                )
+             } else {
+-                0
++                (0, 0)
+             };
+-            let words = u64::from(prepared);
++            assert_eq!(
++                d.slot_first,
++                rows + if duplicate { rows.min(8) } else { rows }
++            );
+             assert_eq!(
+                 (d.loop_prepared, d.prefetched, d.predictions),
+                 (words, words, words / 2)
+             );
+-            assert_eq!(d.loop_extensions, u64::from(guarded));
++            assert_eq!(d.loop_extensions, extensions);
+             cx.take_counters().unwrap();
+         }
+         assert_eq!(db.into_values(), initial);
+@@ -659,7 +726,7 @@ fn an_indirect_guard_requires_distinct_observations_in_the_first_four_rows() {
+ }
+
+ #[test]
+-fn distinct_first_pass_suppresses_only_adaptive_update_correction() {
++fn distinct_first_pass_still_corrects_later_update_positions() {
+     let mut initial = INITIAL;
+     initial[..4].copy_from_slice(&[2, 6, 3, 1]);
+     let db = tx::Stm::<B>::with_layout(tx::Layout::fixed(initial)).unwrap();
+@@ -679,7 +746,7 @@ fn distinct_first_pass_suppresses_only_adaptive_update_correction() {
+     let d = cx.scan_details().unwrap();
+     let hits = if !SS_POSITION {
+         0
+-    } else if SS_STATIC && !SS_ADAPTIVE {
++    } else if SS_STATIC {
+         6
+     } else {
+         7

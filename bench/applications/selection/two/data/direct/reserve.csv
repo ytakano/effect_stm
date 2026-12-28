@@ -1,0 +1,9 @@
+block,side,variant,units,success,reroutes,successful_words,finalize_entries,group_entries,group_filtered,group_hints,link_entries,loop_extensions,loop_prepared,pending_entries,position_hits,predictions,prefetched,rereads,revalidate_calls,revalidate_entries,scanned_entries,slot_entries,slot_filtered,slot_hints,slot_hits
+6-ordered-to-compact,left,ordered,64,63,18,1065,3195,0,0,0,1124,0,0,0,3372,0,0,3372,5654,207175,304210,92716,0,0,3372
+6-ordered-to-compact,right,compact,64,63,20,1064,3192,0,0,0,45420,0,0,55906,3528,0,0,3528,5671,210831,413121,97772,0,0,3528
+6-ordered-to-compact-ordered,left,ordered,64,64,35,1103,3309,0,0,0,1147,0,0,0,3450,0,0,3450,6667,240661,355036,109919,0,0,3450
+6-ordered-to-compact-ordered,right,compact-ordered,64,63,21,1063,3189,0,0,0,1154,0,0,0,3471,0,0,3471,5775,218341,327070,104386,0,0,3471
+12-ordered-to-compact,left,ordered,64,63,17,1065,3195,0,0,0,1133,0,0,0,3402,0,0,3402,5303,203092,303972,96552,0,0,3402
+12-ordered-to-compact,right,compact,64,63,21,1068,3204,0,0,0,46293,0,0,57108,3669,0,0,3669,6319,243734,465273,114934,0,0,3669
+12-ordered-to-compact-ordered,left,ordered,64,63,20,1063,3189,0,0,0,1107,0,0,0,3321,0,0,3321,5845,219423,324180,100461,0,0,3321
+12-ordered-to-compact-ordered,right,compact-ordered,64,63,18,1065,3195,0,0,0,1068,0,0,0,3207,0,0,3207,5303,185256,272235,82716,0,0,3207

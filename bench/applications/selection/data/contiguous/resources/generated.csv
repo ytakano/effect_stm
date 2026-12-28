@@ -1,0 +1,13 @@
+variant,adaptive,capacity,index,lane_bytes,ordered,pattern,position,prefetch,reread,scratch_bytes,selective,static,store_bytes,value,writes,touched_bytes,fill_a5,fill_5a,touched_bytes_ratio,store_bytes_ratio,scratch_bytes_ratio
+ordered,False,1024,none,32,True,single,True,False,False,24592,False,False,16392,524800,0,49560,49560,49560,1.0,1.0,1.0
+ordered,False,1024,none,32,True,twice,True,False,False,24592,False,False,16392,1049600,0,49608,49608,49608,1.0,1.0,1.0
+ordered,False,1024,none,32,True,gather,True,False,False,24592,False,False,16392,262656,0,49656,49656,49656,1.0,1.0,1.0
+ordered,False,1024,none,32,True,early,True,False,False,24592,False,False,16392,130816,0,49608,49608,49608,1.0,1.0,1.0
+static,False,1024,none,32,True,single,True,True,False,24592,False,True,16392,524800,0,49576,49576,49576,1.0003228410008072,1.0,1.0
+static,False,1024,none,32,True,twice,True,True,False,24592,False,True,16392,1049600,0,49644,49644,49644,1.0007256894049348,1.0,1.0
+static,False,1024,none,32,True,gather,True,True,False,24592,False,True,16392,262656,0,49724,49724,49724,1.0013694216207507,1.0,1.0
+static,False,1024,none,32,True,early,True,True,False,24592,False,True,16392,130816,0,49608,49608,49608,1.0,1.0,1.0
+adaptive,True,1024,none,32,True,single,True,True,False,24592,False,True,16392,524800,0,49576,49576,49576,1.0003228410008072,1.0,1.0
+adaptive,True,1024,none,32,True,twice,True,True,False,24592,False,True,16392,1049600,0,49644,49644,49644,1.0007256894049348,1.0,1.0
+adaptive,True,1024,none,32,True,gather,True,True,False,24592,False,True,16392,262656,0,49740,49740,49740,1.0016916384726922,1.0,1.0
+adaptive,True,1024,none,32,True,early,True,True,False,24592,False,True,16392,130816,0,49708,49708,49708,1.0020158039025964,1.0,1.0
