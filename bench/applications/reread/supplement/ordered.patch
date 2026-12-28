@@ -1,0 +1,521 @@
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -750,6 +750,110 @@
+     let mut expected = [1; 129];
+     expected[128] = 7;
+     assert_eq!(B::into_values(db), expected);
++}
++
++#[cfg(feature = "ss-position")]
++#[test]
++fn increasing_destinations_skip_pending_scans_and_link_once_per_write() {
++    type B = SsStmWithCounters;
++    let db = B::init([0; 17]);
++    let mut scratch = B::scratch::<16, 16>();
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    for slot in 0..16 {
++        assert_eq!(tx.read(slot), Ok(0));
++    }
++    let mut cursor = 0;
++    for slot in 0..16 {
++        assert_eq!(tx.read_revisit_next(slot, &mut cursor), Ok(0));
++        tx.write_revisit(slot, 1, cursor - 1).unwrap();
++    }
++    // Equality with the maximum must still find the last pending entry.
++    tx.write(15, 2).unwrap();
++    assert_eq!(tx.read_revisit_next(15, &mut cursor), Ok(2));
++    assert_eq!(tx.write_revisit(16, 3, 0), Err(Fault::WriteFull));
++    assert_eq!(tx.write_revisit(17, 3, 0), Err(Fault::OutOfBounds));
++    tx.abort();
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!((d.pending.calls, d.pending.entries), (51, 32));
++    assert_eq!((d.link.calls, d.link.entries), (16, 16));
++    assert_eq!(d.position_hits, 16);
++    let counts = B::take_counters(&mut scratch).unwrap();
++    assert_eq!(counts.scanned_entries, Some(d.scanned_entries()));
++    assert_eq!(counts.cas_attempts, Some(0));
++    assert_eq!(versions(&db), [0; 17]);
++
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    tx.write(4, 7).unwrap();
++    tx.write_revisit(0, 8, usize::MAX).unwrap();
++    let mut saved = [0; 2];
++    assert_eq!(tx.save_writes(&mut saved), Some(2));
++    tx.write(10, 9).unwrap();
++    tx.write_revisit(4, 10, 0).unwrap();
++    assert!(tx.restore_writes(&saved));
++    assert_eq!(tx.read(10), Ok(0));
++    assert_eq!(tx.read(4), Ok(7));
++    assert_eq!(tx.read(0), Ok(8));
++    assert!(tx.restore_writes(&[]));
++    tx.write(0, 11).unwrap();
++    assert_eq!(tx.read(1), Ok(0));
++    tx.commit().unwrap();
++    // Only the out-of-order insert, overwrite and two pending reads scan.
++    assert_eq!(
++        B::scan_details(&scratch).unwrap().pending.entries,
++        1 + 1 + 1 + 2
++    );
++    let mut expected = [0; 17];
++    expected[0] = 11;
++    assert_eq!(B::into_values(db), expected);
++}
++
++#[cfg(feature = "ss-position")]
++#[test]
++fn write_positions_check_identity_and_active_prefix_before_linking() {
++    type B = SsStmWithCounters;
++    for (position, entries) in [(1, 1), (0, 3), (2, 2), (usize::MAX, 2)] {
++        let db = B::init([0; 65]);
++        let mut scratch = B::scratch::<2, 16>();
++        let mut tx = B::begin(&db, &mut scratch).unwrap();
++        assert_eq!(tx.read(0), Ok(0));
++        assert_eq!(tx.read(64), Ok(0));
++        tx.write(0, 5).unwrap();
++        tx.write_revisit(64, 6, position).unwrap();
++        tx.write_revisit(64, 7, 0).unwrap();
++        assert_eq!(tx.read(64), Ok(7));
++        let mut peer = B::scratch::<0, 1>();
++        let mut writer = B::begin(&db, &mut peer).unwrap();
++        writer.write(64, 1).unwrap();
++        writer.commit().unwrap();
++        assert_eq!(tx.commit(), Err(Fault::Conflict(WriteLock)));
++        assert_eq!(B::last_conflict_slot(&scratch), Some(64));
++        assert_eq!(versions(&db)[0], 0);
++        let d = B::scan_details(&scratch).unwrap();
++        assert_eq!((d.link.calls, d.link.entries), (2, 1 + entries));
++        assert_eq!(
++            B::take_counters(&mut scratch).unwrap().cas_attempts,
++            Some(2)
++        );
++
++        // Slot 64 collides with 0 in the mask. Neither the stale entry nor
++        // an unused prefetch at position 1 can turn a blind write into a CAS
++        // against an earlier version.
++        for prefetch in [false, true] {
++            let mut retry = B::begin(&db, &mut scratch).unwrap();
++            if prefetch {
++                retry.prefetch_reads(&[0, 64]);
++            }
++            assert_eq!(retry.read(0), Ok(0));
++            let mut writer = B::begin(&db, &mut peer).unwrap();
++            writer.write(64, 2).unwrap();
++            writer.commit().unwrap();
++            retry.write_revisit(64, 3, 1).unwrap();
++            retry.commit().unwrap();
++        }
++        let mut expected = [0; 65];
++        expected[64] = 3;
++        assert_eq!(B::into_values(db), expected);
++    }
+ }
+
+ #[cfg(feature = "ss-position")]
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -144,6 +144,9 @@
+     scratch: &'a mut Scratch<R, W, P, D>,
+     read_len: usize,
+     write_len: usize,
++    // Zero for the empty prefix. A matching bound still requires a lookup.
++    #[cfg(feature = "ss-position")]
++    max_write_slot: usize,
+     seen: u64,
+     // Unused hints occupy reads[next..end]. Consuming a duplicate or
+     // pending write can leave a gap after the active read prefix.
+@@ -277,6 +280,8 @@
+             scratch,
+             read_len: 0,
+             write_len: 0,
++            #[cfg(feature = "ss-position")]
++            max_write_slot: 0,
+             seen: 0,
+             next: 0,
+             end: 0,
+@@ -544,6 +549,78 @@
+         }
+     }
+
++    // For short logs the extra comparison can cost more than a scan.
++    #[cfg(feature = "ss-position")]
++    const TRACK_MAX: bool = W >= 16;
++
++    #[inline]
++    fn may_have_write(&self, slot: usize) -> bool {
++        #[cfg(feature = "ss-position")]
++        if Self::TRACK_MAX {
++            return slot <= self.max_write_slot;
++        }
++        let _ = slot;
++        true
++    }
++
++    fn write_cell<const POSITION: bool>(
++        &mut self,
++        slot: usize,
++        value: u32,
++        position: usize,
++    ) -> Result<(), Fault> {
++        self.layout.get(&self.store.cells, slot)?;
++        self.scratch.counts.call(|d| &mut d.pending);
++        if self.may_have_write(slot)
++            && let Some(write) = self.scratch.writes[..self.write_len].iter_mut().find(|w| {
++                self.scratch.counts.entry(|d| &mut d.pending);
++                w.slot == slot
++            })
++        {
++            write.value = value;
++            return Ok(());
++        }
++        let write = self
++            .scratch
++            .writes
++            .get_mut(self.write_len)
++            .ok_or(Fault::WriteFull)?;
++        // A pending blind write cannot subsequently enter the read set.
++        let bit = 1u64.wrapping_shl(slot as u32);
++        self.scratch.counts.call(|d| &mut d.link);
++        let read = if self.seen & bit == 0 {
++            usize::MAX
++        } else if POSITION
++            && position < self.read_len
++            && self.scratch.reads.get(position).is_some_and(|r| {
++                self.scratch.counts.entry(|d| &mut d.link);
++                r.slot == slot
++            })
++        {
++            position
++        } else {
++            self.scratch.reads[..self.read_len]
++                .iter()
++                .position(|r| {
++                    self.scratch.counts.entry(|d| &mut d.link);
++                    r.slot == slot
++                })
++                .unwrap_or(usize::MAX)
++        };
++        *write = Write {
++            slot,
++            value,
++            read,
++            old: 0,
++        };
++        #[cfg(feature = "ss-position")]
++        if Self::TRACK_MAX {
++            self.max_write_slot = self.max_write_slot.max(slot);
++        }
++        self.write_len += 1;
++        Ok(())
++    }
++
+     // Specialize at the call site so ordinary reads need no runtime policy check.
+     #[inline]
+     fn read_cell<const REREAD: bool, const POSITION: bool>(
+@@ -554,10 +631,12 @@
+         let cell = self.layout.get(&self.store.cells, slot)?;
+         let hinted = self.next < self.end && self.scratch.reads[self.next].slot == slot;
+         self.scratch.counts.call(|d| &mut d.pending);
+-        if let Some(write) = self.scratch.writes[..self.write_len].iter().find(|w| {
+-            self.scratch.counts.entry(|d| &mut d.pending);
+-            w.slot == slot
+-        }) {
++        if self.may_have_write(slot)
++            && let Some(write) = self.scratch.writes[..self.write_len].iter().find(|w| {
++                self.scratch.counts.entry(|d| &mut d.pending);
++                w.slot == slot
++            })
++        {
+             self.next += usize::from(hinted);
+             return Ok(write.value);
+         }
+@@ -754,43 +833,15 @@
+         self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, true>(slot, position)
+     }
+
++    #[inline]
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+-        self.layout.get(&self.store.cells, slot)?;
+-        self.scratch.counts.call(|d| &mut d.pending);
+-        if let Some(write) = self.scratch.writes[..self.write_len].iter_mut().find(|w| {
+-            self.scratch.counts.entry(|d| &mut d.pending);
+-            w.slot == slot
+-        }) {
+-            write.value = value;
+-            return Ok(());
+-        }
+-        let write = self
+-            .scratch
+-            .writes
+-            .get_mut(self.write_len)
+-            .ok_or(Fault::WriteFull)?;
+-        // A pending blind write cannot subsequently enter the read set.
+-        let bit = 1u64.wrapping_shl(slot as u32);
+-        self.scratch.counts.call(|d| &mut d.link);
+-        let read = if self.seen & bit == 0 {
+-            usize::MAX
+-        } else {
+-            self.scratch.reads[..self.read_len]
+-                .iter()
+-                .position(|r| {
+-                    self.scratch.counts.entry(|d| &mut d.link);
+-                    r.slot == slot
+-                })
+-                .unwrap_or(usize::MAX)
+-        };
+-        *write = Write {
+-            slot,
+-            value,
+-            read,
+-            old: 0,
+-        };
+-        self.write_len += 1;
+-        Ok(())
++        self.write_cell::<false>(slot, value, 0)
++    }
++
++    #[cfg(feature = "ss-position")]
++    #[inline]
++    fn write_revisit(&mut self, slot: usize, value: u32, position: usize) -> Result<(), Fault> {
++        self.write_cell::<true>(slot, value, position)
+     }
+
+     fn commit(mut self) -> Result<(), Fault> {
+@@ -886,8 +937,16 @@
+         if saved.len() > self.write_len {
+             return false;
+         }
++        #[cfg(feature = "ss-position")]
++        if Self::TRACK_MAX {
++            self.max_write_slot = 0;
++        }
+         for (write, &value) in self.scratch.writes.iter_mut().zip(saved) {
+             write.value = value;
++            #[cfg(feature = "ss-position")]
++            if Self::TRACK_MAX {
++                self.max_write_slot = self.max_write_slot.max(write.slot);
++            }
+         }
+         self.write_len = saved.len();
+         true
+--- a/crates/stm-bench/src/stamp/labyrinth.rs
++++ b/crates/stm-bench/src/stamp/labyrinth.rs
+@@ -889,8 +889,12 @@
+             if SS_POSITION { 2 * 12 } else { 2 * 78 }
+         );
+         assert_eq!(stats["group_entries"], 0);
+-        assert_eq!(stats["link_entries"], 2 * (3 + 6 + 9 + 12));
+-        assert_eq!(stats["pending_entries"], 2 * 4 * (1 + 2 + 3));
++        // Each destination follows its matching read. The grid words
++        // increase and all pair slots lie above the last pending word.
++        let links = if SS_POSITION { 4 } else { 3 + 6 + 9 + 12 };
++        let pending = if SS_POSITION { 0 } else { 4 * (1 + 2 + 3) };
++        assert_eq!(stats["link_entries"], 2 * links);
++        assert_eq!(stats["pending_entries"], 2 * pending);
+         assert_eq!(stats["finalize_entries"], 2 * 12);
+         assert_eq!(stats["revalidate_calls"], 2 * scans.revalidate.calls);
+         assert_eq!(stats["revalidate_entries"], 2 * scans.revalidate.entries);
+--- a/crates/stm-compiler/src/generate/repeat.rs
++++ b/crates/stm-compiler/src/generate/repeat.rs
+@@ -222,6 +222,7 @@
+
+     fn steps(&self, steps: &[Step], reads: &mut revisit::Reads) -> TokenStream {
+         let mut code = TokenStream::new();
++        let mut last_read_cursor = None;
+         for step in steps {
+             // Calls and nested loops charge only inside the callee or loop.
+             if !matches!(step, Step::Call { .. } | Step::Repeat { .. }) {
+@@ -233,6 +234,9 @@
+                 Step::Let(dst, expr) => {
+                     let slot = self.allocation.slot(*dst);
+                     let dest = self.slot(slot);
++                    if matches!(expr, Expression::ReadAt(_)) {
++                        last_read_cursor = self.cursor;
++                    }
+                     let revisit = reads.record(*dst, *expr);
+                     let rhs = self.rhs(*expr, self.allocation.types()[slot], revisit);
+                     quote!(#dest = #rhs;)
+@@ -249,7 +253,13 @@
+                 }
+                 Step::WriteAt(r, v) => {
+                     let (slot, v) = (self.register(*r), self.operand(*v));
+-                    quote!(Attempt::write(_tx, #slot, #v)?;)
++                    if let Some(cursor) = last_read_cursor {
++                        // Writes do not advance the read cursor. A different
++                        // destination or shifted log can make this hint miss.
++                        quote!(Attempt::write_revisit(_tx, #slot, #v, #cursor.saturating_sub(1usize))?;)
++                    } else {
++                        quote!(Attempt::write(_tx, #slot, #v)?;)
++                    }
+                 }
+                 Step::BreakIf(condition) => {
+                     let test = self.operand(*condition);
+--- a/crates/stm-compiler/tests/repeat_codegen.rs
++++ b/crates/stm-compiler/tests/repeat_codegen.rs
+@@ -111,6 +111,8 @@
+     assert!(rust.find("let mut _cursor0").unwrap() < rust.find("for _index0").unwrap());
+     let (_, second) = rust.rsplit_once("for _index0").unwrap();
+     assert_eq!(second.matches("read_revisit_next").count(), 3);
++    assert_eq!(second.matches("Attempt :: write_revisit").count(), 1);
++    assert!(second.contains("_cursor0 . saturating_sub (1usize)"));
+     // Count checks and verified steps still charge once per metered site.
+     assert_eq!(
+         rust.matches("state . charge").count(),
+@@ -257,6 +259,28 @@
+         assert!(!rust.contains("read_revisit_next"), "{changed}");
+         assert!(rust.contains("read_revisit"), "{changed}");
+     }
++}
++
++#[test]
++fn only_second_pass_array_writes_after_a_read_receive_a_position() {
++    let source = "pub transaction t(a:Array<32,u32>,n:u32,m:u32)->u32 {
++        let mut x=0;
++        for i in 0..bounded(n,32) { let v=read(a[i]); write(a[i],x); x=x+v; }
++        let mut y=x;
++        for j in 0..bounded(n,32) { write(a[j],y); let v=read(a[j]); write(a[j],v); y=y+v; }
++        y
++    }";
++    let (rust, _) = body(source);
++    assert_eq!(rust.matches("Attempt :: write (").count(), 2);
++    let (_, after_read) = rust.split_once("Attempt :: read_revisit_next").unwrap();
++    assert_eq!(after_read.matches("Attempt :: write_revisit").count(), 1);
++    assert_eq!(
++        rust.matches("_cursor0 . saturating_sub (1usize)").count(),
++        1
++    );
++    let (unpaired, _) = body(&source.replace("j in 0..bounded(n,32)", "j in 0..bounded(m,32)"));
++    assert_eq!(unpaired.matches("Attempt :: write (").count(), 3);
++    assert!(!unpaired.contains("write_revisit"));
+ }
+
+ #[test]
+--- a/crates/stm-conformance/tests/opacity/observe.rs
++++ b/crates/stm-conformance/tests/opacity/observe.rs
+@@ -208,6 +208,13 @@
+         result
+     }
+
++    fn write_revisit(&mut self, slot: usize, value: u32, position: usize) -> Result<(), Fault> {
++        emit(Event::Write(slot, value));
++        let result = self.0.write_revisit(slot, value, position);
++        emit(Event::Wrote(result));
++        result
++    }
++
+     fn commit(self) -> Result<(), Fault> {
+         emit(Event::Commit);
+         let result = self.0.commit();
+--- a/crates/stm-conformance/tests/opacity/reread.rs
++++ b/crates/stm-conformance/tests/opacity/reread.rs
+@@ -20,6 +20,19 @@
+                 second = second + read(data[key]);
+             }
+             first + second
++        }
++
++        pub transaction increment(data: Array<9, u32>, n: u32) -> u32 {
++            let mut sum = 0;
++            for i in 0..bounded(n, 9) {
++                sum = sum + read(data[i]);
++            }
++            let mut done = 0;
++            for i in 0..bounded(n, 9) {
++                write(data[i], read(data[i]) + 1);
++                done = done + 1;
++            }
++            sum + done
+         }
+
+         pub transaction publish(keys: Array<9, u32>, data: Array<9, u32>, key: u32) -> u32 {
+@@ -151,3 +164,74 @@
+     #[cfg(feature = "version32")]
+     exercise::<stm_backends::v32::model::SsStm<Recorder>>();
+ }
++
++fn commit_race<B: Backend>() {
++    const INITIAL: [u32; 19] = [
++        0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100,
++    ];
++    let db = tx::Stm::<Observed<B>>::with_layout(tx::Layout::fixed(INITIAL)).unwrap();
++    let mut first = tx::Context::<_, 4, 16>::new();
++    let mut second = tx::Context::<_, 4, 16>::new();
++    let policy = Policy::max_attempts(1).unwrap();
++    let increment =
++        |base, n| tx::increment::bind(&db, db.values().slice(base).unwrap(), n).unwrap();
++    let mut trace = Vec::new();
++    let (lost, won) = thread::scope(|scope| {
++        let (a, left) = Gate::new();
++        let (b, right) = Gate::new();
++        let both = scope.spawn(|| left.run(|| increment(9, 2).run(&mut first, policy)));
++        let one = scope.spawn(|| right.run(|| increment(10, 1).run(&mut second, policy)));
++        // After acquiring slot 9, let the competitor publish slot 10.
++        loop {
++            let event = a.next();
++            trace.push((0, event));
++            if matches!(event, Event::Atomic(Step::Cas(Ok(0)) | Step::Cas64(Ok(0)))) {
++                break;
++            }
++            assert!(!event.terminal(), "missed first lock: {trace:?}");
++        }
++        trace.extend(b.batch(usize::MAX).into_iter().map(|e| (1, e)));
++        trace.extend(a.batch(usize::MAX).into_iter().map(|e| (0, e)));
++        (both.join().unwrap(), one.join().unwrap())
++    });
++    assert_eq!(won.result, Ok(21));
++    assert_eq!(
++        lost.result,
++        Err(Error::RetryLimit {
++            last: ConflictReason::WriteLock
++        })
++    );
++    assert_eq!((lost.attempts, lost.conflicts), (1, 1));
++    assert!(trace.iter().any(|event| matches!(
++        event,
++        (0, Event::Atomic(Step::Cas(Err(2)) | Step::Cas64(Err(2))))
++    )));
++    // Reusing both contexts for a read of both destinations also checks
++    // that the first lock was released and no tentative value escaped.
++    for cx in [&mut first, &mut second] {
++        let sum = tx::sum::bind(
++            &db,
++            db.values().slice(0).unwrap(),
++            db.values().slice(9).unwrap(),
++            2,
++        )
++        .unwrap();
++        assert_eq!(sum.run(cx, policy).result, Ok(2 * (10 + 21)));
++    }
++    let cells = db.into_values();
++    let mut expected = INITIAL;
++    expected[10] = 21;
++    assert_eq!(cells, expected);
++    assert_eq!(
++        history::failure(INITIAL, &trace, Some(cells)),
++        None,
++        "{trace:?}"
++    );
++}
++
++#[test]
++fn second_pass_writes_cas_against_the_retained_version_and_release_earlier_locks() {
++    commit_race::<SsStm<Recorder>>();
++    #[cfg(feature = "version32")]
++    commit_race::<stm_backends::v32::model::SsStm<Recorder>>();
++}
+--- a/crates/stm-spi/src/lib.rs
++++ b/crates/stm-spi/src/lib.rs
+@@ -438,6 +438,14 @@
+     /// [`Fault::OutOfBounds`] for any slot outside the store without panicking.
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault>;
+
++    /// Buffers a write with a predicted position of an earlier shared read.
++    /// All positions are valid hints. Check the active prefix and slot before
++    /// using a match, and preserve all [`Self::write`] guarantees on a miss.
++    #[inline]
++    fn write_revisit(&mut self, slot: usize, value: u32, _position: usize) -> Result<(), Fault> {
++        self.write(slot, value)
++    }
++
+     /// Publishes all writes atomically or discards them all on failure.
+     /// Complete all fallible checks before writing the first shared value.
+     /// Only bounded, infallible stores and releases may follow that point.

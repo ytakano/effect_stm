@@ -1,6 +1,7 @@
 """Run, resume and replay complete STAMP comparison groups on Linux."""
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import gzip
 import hashlib
@@ -8,6 +9,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -29,6 +31,22 @@ MAX_GROUP = 13 * MAX_ROW
 GROUPED = False
 PLAN = schedule.groups()
 TOTAL = sum(map(len, PLAN))
+MEASUREMENT_LOCK = Path("results/applications/.measurement.lock")
+PASS_FDS = ()
+
+
+@contextmanager
+def measurement_lock():
+    """Share the application lock with all timed children, even if Python exits."""
+    global PASS_FDS
+    MEASUREMENT_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with MEASUREMENT_LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        PASS_FDS = (lock.fileno(),)
+        try:
+            yield
+        finally:
+            PASS_FDS = ()
 
 
 def packed(data):
@@ -50,9 +68,9 @@ class MeasurementError(RuntimeError):
         self.observations = observations
 
 
-def invoke(command, data=None):
-    p = subprocess.run([BINARY, "stamp", command], input=packed(data),
-                       capture_output=True, timeout=300, check=False)
+def invoke(command, data=None, *, binary=None):
+    p = subprocess.run([binary or BINARY, "stamp", command], input=packed(data),
+                       capture_output=True, timeout=300, check=False, pass_fds=PASS_FDS)
     if p.returncode:
         raise MeasurementError(f"{command} exited {p.returncode} " + p.stderr.decode(errors="replace")[:2048],
                                json.loads(p.stdout) if command == "group" and p.stdout else [])
@@ -107,10 +125,19 @@ def read(path):
 
 
 def binding():
-    return dict(format="stamp-groups-v1" if GROUPED else "stamp-v1", cases_sha256=sha(packed(PLAN)), binary_sha256=sha(BINARY.read_bytes()),
+    return dict(format="stamp-groups-v1" if GROUPED else "stamp-v2", cases_sha256=sha(packed(PLAN)), binary_sha256=sha(BINARY.read_bytes()),
                 scripts={p.name: sha(p.read_bytes()) for p in Path(__file__).parent.glob("*.py")
                          if not p.name.startswith("test_")}, duration_ns=2_000_000_000,
                 attempts=8, version_bits=64, output_cap_bytes=CAP, target_seconds=TARGET)
+
+
+def original_scripts(revision):
+    """Replay a committed v1 archive without changing its recorded script set."""
+    require(re.fullmatch("[0-9a-f]{40}", revision), "invalid archive revision")
+    names = subprocess.check_output(["git", "ls-tree", "--name-only", revision + ":bench/stamp"],
+                                    text=True).splitlines()
+    return {name: sha(subprocess.check_output(["git", "show", revision + ":bench/stamp/" + name]))
+            for name in names if name.endswith(".py") and not name.startswith("test_")}
 
 
 def forecast(elapsed, count, measured_seconds, remaining, projected_bytes):
@@ -202,8 +229,8 @@ def validate(record, cases, expected):
     rows = record["rows"]
     require(len({r["details"]["input_sha256"] for r in rows}) == 1, "different inputs in group")
     require([r["case"] for r in rows] == cases, "missing, reordered or foreign cases")
-    if GROUPED:
-        for row in rows:
+    for row in rows:
+        if GROUPED or (row["case"]["engine"] == "ss" and expected.get("format") != "stamp-v1"):
             schedule.check_backend(row)
     invoke("verify", [dict(probes=record["probes"], cases=cases, rows=rows)])
     return rows
@@ -269,7 +296,8 @@ def dedicated_preflight():
     hx90 = dedicated_check()
     checked = preflight()
     checked["hx90"] = hx90
-    checked["recording_windows"] = audit_recording(checked["probes"], list(allocation_cases()) + diagnostic_cases())
+    checked["recording_windows"] = audit_recording(checked["probes"], list(allocation_cases()) + diagnostic_cases(),
+                                                   pass_fds=PASS_FDS)
     return checked
 
 
@@ -292,6 +320,11 @@ def execute(root, op):
             seal(manifest, dict(binding=expected, revision=revision, plan=PLAN, start=start,
                                 preflight=checked))
         meta = read(manifest)
+        if op in ("verify", "summarize"):
+            if meta["binding"]["scripts"] != expected["scripts"]:
+                expected["scripts"] = original_scripts(meta["revision"])
+                if not GROUPED and meta["binding"]["format"] == "stamp-v1":
+                    expected["format"] = "stamp-v1"
         expected["environment"] = meta["binding"]["environment"]
         require(meta["binding"] == expected and meta["plan"] == PLAN, "manifest mismatch")
         first = meta["preflight"]
@@ -376,9 +409,11 @@ def main():
         print(f"{len(PLAN)}組 {TOTAL}件 × 2秒 = {TOTAL*2}秒、4時間目標、5 GB上限")
         print(forecast(900, 0, 0, TOTAL, TOTAL*MAX_ROW+RESERVE))
     elif args.action == "smoke":
-        smoke()
+        with measurement_lock():
+            smoke()
     elif args.action == "preflight":
-        preflight()
+        with measurement_lock():
+            preflight()
     else:
         if args.output is None:
             parser.error("output directory required")
@@ -386,7 +421,10 @@ def main():
             args.output.mkdir(parents=True, exist_ok=True)
         if args.action in ("run", "resume"):
             os.sched_setaffinity(0, {0})
-        execute(args.output, args.action)
+            with measurement_lock():
+                execute(args.output, args.action)
+        else:
+            execute(args.output, args.action)
 
 
 if __name__ == "__main__":

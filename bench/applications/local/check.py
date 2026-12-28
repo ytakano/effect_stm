@@ -2,7 +2,8 @@
 import re
 
 from ..records import digest, integer, require
-from .matrix import HASHES, INVARIANTS, STM, block
+from .matrix import HASHES, INVARIANTS, SS_VARIANTS, STM, block
+from .routing_oracle import distances
 
 
 def same(actual, expected, reason):
@@ -14,12 +15,85 @@ def select(row, keys):
     return {k: row[k] for k in keys}
 
 
-def check_backend(spec, data, count):
+SCAN_KINDS = ("slot", "group", "pending", "link", "revalidate", "finalize")
+SCAN_FIELDS = {"rereads", *(kind+"_"+field for kind in SCAN_KINDS for field in ("calls", "entries")),
+               *(kind+"_"+field for kind in ("slot", "group")
+                 for field in ("hits", "first", "collisions", "filtered", "hints"))}
+
+
+def check_scans(data, grouped, reread, index):
+    cs = data["counters"]
+    scans = cs["scans"]
+    require(isinstance(scans, dict) and scans.keys() == SCAN_FIELDS
+            and all(integer(v) for v in scans.values()), "missing or invalid scan counts")
+    require(sum(scans[k+"_entries"] for k in SCAN_KINDS) == cs["scanned_entries"],
+            "scan totals differ")
+    require(scans["revalidate_calls"] + scans["finalize_calls"] == cs["validations"],
+            "validation totals differ")
+    for kind in ("slot", "group"):
+        hits, first, collisions, filtered, hints, calls, entries = (
+            scans[kind+"_"+k] for k in ("hits", "first", "collisions", "filtered", "hints", "calls", "entries"))
+        require(hits+first == calls and collisions+filtered <= first and hints <= hits
+                and hits+collisions <= entries <= calls*(data["read_bound"]+1),
+                "bad "+kind+" lookup accounting")
+        if index in (kind, "both", "hints"):
+            require(collisions+filtered == first, "missing indexed negatives")
+        else:
+            require(filtered == 0, "unexpected indexed negative")
+        if index != "hints":
+            require(hints == 0, "unexpected position hint")
+    if data["status"] != "ok":
+        return
+    n, changed, width = data["requests"], data["changes"], data["width"]
+    if data["case"] == "radio":
+        shared = (1+width*data["choices"])*n
+        slots = groups = (1+width)*n
+        pending = shared*3+changed
+        links = changed if grouped else n
+        passes = slots if grouped or reread else shared
+        expected_entries = (width+1)*(width*n//2 + passes-slots)
+        require(scans["revalidate_entries"] == expected_entries
+                and scans["finalize_entries"] == (width+1)*changed, "radio validation scans")
+    else:
+        h = width+1
+        oracle = distances(width, data["shape"], data["rounds"], data["initial_seed"], data["seed"])
+        require(oracle.trace == data["trace_hash"], "routing decisions differ from distance oracle")
+        shared = 10*h*n
+        slots = (6*h+4)*n+oracle.distinct
+        base = (2 if data["method"] == "ss-auto" else 6)*h+4
+        groups = base*n+oracle.distinct
+        require(scans["finalize_entries"] == base*changed+oracle.accepted, "routing final scans")
+        if grouped or reread:
+            # Sum (base+D)*(base+D-1)/2 over all proposals.
+            entries = n*base*(base-1)//2 + base*oracle.distinct + oracle.triangles
+            require(scans["revalidate_entries"] == entries, "routing validation scans")
+        pending = (20+18*h)*n
+        links = cs["cas_attempts"] if grouped else 10*n
+        passes = groups if grouped or reread else shared
+    expected = dict(slot_calls=shared, slot_first=slots, group_calls=shared if grouped else 0,
+                    group_first=groups if grouped else 0, pending_calls=pending, link_calls=links,
+                    revalidate_calls=passes, finalize_calls=changed,
+                    rereads=shared-slots if reread and not grouped else 0)
+    same(select(scans, expected), expected, "unexpected SS reads, writes or validation passes")
+
+
+def check_backend(spec, data, count, expected_variant):
     method = spec["method"]
     radio = spec["case"] == "radio"
     grouped = method == "ss-auto" and not radio
     identity = method == "ss-identity"
     width, channels = spec["width"], spec["choices"]
+    variant = data.get("ss_variant")
+    if expected_variant is not None:
+        require(variant == expected_variant, "wrong SS build")
+    if "ss_variant" in data:
+        require(isinstance(variant, str) and variant in SS_VARIANTS, "unknown SS variant")
+        reread, index = SS_VARIANTS[variant]
+        if radio or not (grouped or identity):
+            index = "none"
+        require(data.get("ss_index_effective") == index, "wrong effective SS index")
+    else:
+        require("ss_index_effective" not in data, "missing SS build")
     mode, backend = "NA", method
     if method.startswith("ss-"):
         backend = "ss-stm-grouped-64" if grouped or identity else "ss-stm-64"
@@ -55,12 +129,19 @@ def check_backend(spec, data, count):
                 "bad counters")
         expected = data["requests"] if method in STM else 0
         require(cs["requests"] == expected, "wrong number of counter records")
+        detailed = variant is not None and method.startswith("ss-")
+        require(("scans" in cs) == detailed, "wrong diagnostic scan format")
+        if detailed:
+            check_scans(data, grouped or identity, reread, index)
         if data["status"] == "ok" and method in STM:
             writes = 1 if radio else (4 if grouped else 10)
             require(cs["cas_attempts"] == data["changes"]*(writes+int(method == "tl2")), "bad CAS count")
             require(cs["scanned_entries"] > 0, "missing scan counts")
             if method == "tl2":
                 require(cs["validations"] == data["changes"], "bad TL2 validation count")
+            elif detailed:
+                # Both CAS and the separate read/commit validation counts have been checked.
+                return
             elif radio:
                 reads = 1+width*(1 if identity else channels)
                 require(cs["validations"] == reads*expected+data["changes"], "bad radio validations")
@@ -117,7 +198,7 @@ def check_diagnostic(data):
                 "invalid clock result accepted")
 
 
-def check_result(spec, data, count=False):
+def check_result(spec, data, count=False, expected_variant=None):
     same(select(data, spec), spec, "wrong measured input, method, seeds or placement")
     status = data["status"]
     require(status in {"ok", "capacity", "retry_limit", "clock_error"}
@@ -166,7 +247,7 @@ def check_result(spec, data, count=False):
             and data["gain"] >= data["changes"] and bool(data["gain"]) == bool(data["changes"]),
             "objective mismatch")
     require(status != "clock_error" or spec["diagnostic"], "unexpected clock failure")
-    check_backend(spec, data, count)
+    check_backend(spec, data, count, expected_variant)
     check_diagnostic(data)
 
 
@@ -190,7 +271,7 @@ def check_prefix(row, ref):
         same(select(d, INVARIANTS), ref, "serial reference mismatch")
 
 
-def check_row(plan, index, row, paired):
+def check_row(plan, index, row, paired, expected_variant=None):
     job = plan["jobs"][index]
     require(row["id"] == f'{plan["checksum"]}:{index}' and row["source"] == ["hpet", "hpet"],
             "wrong run id or clock source")
@@ -207,7 +288,11 @@ def check_row(plan, index, row, paired):
                                                      "end_raw_ns"))
             and m["wall_ns"] == m["end_raw_ns"]-m["start_raw_ns"] and
             1.001*m["wall_ns"] >= d["process_ns"]+d["init_ns"]+d["post_ns"], "bad resource readings")
-    check_result(job["spec"], d, plan["stage"] == "counts")
+    planned = plan.get("metadata", {}).get("ss_variant")
+    if planned is not None:
+        require(expected_variant is None or expected_variant == planned, "SS build conflicts with plan")
+        expected_variant = planned
+    check_result(job["spec"], d, plan["stage"] == "counts", expected_variant)
     if d.get("clock_ok"):
         check_interval(d, m)
     if d["committed"] == d["requests"]:

@@ -43,6 +43,10 @@ name = "ss_version_groups"
 required-features = ["version-groups"]
 
 [[example]]
+name = "ss_search"
+required-features = ["version-groups", "explicit-layout"]
+
+[[example]]
 name = "growable_groups"
 required-features = ["growable-groups"]
 

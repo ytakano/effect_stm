@@ -22,6 +22,16 @@ struct Case {
     mode: String,
     series: String,
     seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pair: Option<PairId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct PairId {
+    comparison: String,
+    number: u8,
+    side: String,
 }
 
 struct Env {
@@ -268,13 +278,16 @@ macro_rules! stamp_app {
                 )?
             };
             if case.engine == "mutex" {
-                app.verify(&lock.into_inner().unwrap(), &locals, complete)?;
+                app.verify(&lock.into_inner().unwrap(), &locals, complete)
             } else {
-                app.verify(&db.into_values(), &locals, complete)?;
-            }
+                app.verify(&db.into_values(), &locals, complete)
+            }.context("application verification")?;
             row.details = ($details)(&locals);
             $(row.details["input_sha256"]=serde_json::Value::String(app.$hash());)?
             row.details["units_per_round"] = serde_json::json!(app.units_per_round());
+            if matches!(case.engine.as_str(), "ss" | "ss-grouped") {
+                row.details["reset_calls"] = serde_json::json!($n);
+            }
             Ok(row)
         }
     };
@@ -327,10 +340,49 @@ fn run_grouped(case: &Case, env: &Env) -> Result<Row> {
         coverage == expected,
         "unexpected inferred groups {coverage:?}"
     );
-    row.details["backend"] = serde_json::json!(if coverage.0 == 0 { "ss" } else { "ss-grouped" });
-    row.details["version_groups"] = serde_json::json!(coverage.0);
-    row.details["grouped_words"] = serde_json::json!(coverage.1);
+    record_backend(&mut row.details, coverage);
     Ok(row)
+}
+
+fn record_backend(d: &mut serde_json::Value, (groups, words): (usize, usize)) {
+    use serde_json::json;
+    d["backend"] = json!(if groups == 0 { "ss" } else { "ss-grouped" });
+    d["version_groups"] = json!(groups);
+    d["grouped_words"] = json!(words);
+    d["build_reread"] = json!(stm_backends::SS_REREAD);
+    d["build_selective"] = json!(stm_backends::SS_SELECTIVE);
+    d["build_position"] = json!(stm_backends::SS_POSITION);
+    d["build_prefetch"] = json!(stm_backends::SS_LOOP_PREFETCH);
+    d["build_index"] = json!(stm_backends::SS_INDEX);
+    d["reread"] = json!(groups == 0 && stm_backends::SS_REREAD);
+    d["selective"] = json!(groups == 0 && stm_backends::SS_SELECTIVE);
+    d["position"] = json!(groups == 0 && stm_backends::SS_POSITION);
+    d["prefetch"] = json!(groups == 0 && stm_backends::SS_LOOP_PREFETCH);
+    if d.get("index").is_none() {
+        d["index"] = json!("none");
+    }
+    d["source_sha256"] = json!(env!("STAMP_SOURCE"));
+}
+
+#[test]
+fn selective_reads_follow_the_effective_backend() {
+    let mut details = serde_json::json!({});
+    record_backend(&mut details, (0, 0));
+    assert_eq!(details["backend"], "ss");
+    assert_eq!(details["build_selective"], stm_backends::SS_SELECTIVE);
+    assert_eq!(details["build_position"], stm_backends::SS_POSITION);
+    assert_eq!(details["build_prefetch"], stm_backends::SS_LOOP_PREFETCH);
+    assert_eq!(details["selective"], stm_backends::SS_SELECTIVE);
+    assert_eq!(details["position"], stm_backends::SS_POSITION);
+    assert_eq!(details["prefetch"], stm_backends::SS_LOOP_PREFETCH);
+    record_backend(&mut details, (1, 2));
+    assert_eq!(details["backend"], "ss-grouped");
+    assert_eq!(details["build_selective"], stm_backends::SS_SELECTIVE);
+    assert_eq!(details["build_position"], stm_backends::SS_POSITION);
+    assert_eq!(details["build_prefetch"], stm_backends::SS_LOOP_PREFETCH);
+    assert_eq!(details["selective"], false);
+    assert_eq!(details["position"], false);
+    assert_eq!(details["prefetch"], false);
 }
 
 fn run(case: &Case, env: &Env) -> Result<Row> {
@@ -338,17 +390,30 @@ fn run(case: &Case, env: &Env) -> Result<Row> {
         case.variant < 2 && matches!(case.workers, 1 | 3 | 5 | 7) && case.workers <= env.cpus.len(),
         "invalid dimensions"
     );
+    if case.series == "reserve-diagnostic" {
+        ensure!(
+            env.duration == 0
+                && case.app == "labyrinth"
+                && matches!(case.engine.as_str(), "ss" | "ss-grouped"),
+            "invalid reserve diagnostic"
+        );
+    }
     #[cfg(feature = "version-groups")]
     if case.engine == "ss-grouped" {
         return run_grouped(case, env);
     }
-    match case.app.as_str() {
+    let mut row = match case.app.as_str() {
+        "labyrinth" if case.series == "reserve-diagnostic" => labyrinth::diagnostic(case, env),
         "vacation" => vacation::run(case, env),
         "kmeans" => kmeans::run(case, env),
         "intruder" => intruder::run(case, env),
         "labyrinth" => labyrinth::run(case, env),
         _ => bail!("unknown application"),
+    }?;
+    if case.engine == "ss" {
+        record_backend(&mut row.details, (0, 0));
     }
+    Ok(row)
 }
 use crate::{
     controlled::timing::{
@@ -359,6 +424,7 @@ use crate::{
 };
 use stm_bench_clock::Config;
 const DURATION: u64 = 2_000_000_000;
+const PROBE_DURATION: u64 = 150_000_000;
 #[derive(Serialize, Deserialize)]
 struct Probes {
     hardware: Environment,
@@ -381,8 +447,21 @@ fn output(value: impl Serialize) -> Result<()> {
 }
 pub(super) fn command(args: &[String]) -> Result<()> {
     let [op] = args else {
-        bail!("stamp preflight|group|verify|smoke|probe")
+        bail!("stamp identity|preflight|group|verify|smoke|probe|diagnose|audit")
     };
+    if op == "identity" {
+        return output(serde_json::json!({
+            "build": include_str!(concat!(env!("OUT_DIR"), "/build.txt")),
+            "source_sha256": env!("STAMP_SOURCE"),
+            "generator_sha256": env!("GENERATOR_REVISION"),
+            "version_groups": cfg!(feature = "version-groups"),
+            "reread": stm_backends::SS_REREAD,
+            "selective": stm_backends::SS_SELECTIVE,
+            "position": stm_backends::SS_POSITION,
+            "prefetch": stm_backends::SS_LOOP_PREFETCH,
+            "index": stm_backends::SS_INDEX,
+        }));
+    }
     let op = op.clone();
     thread::Builder::new()
         .stack_size(256 << 20)
@@ -407,7 +486,12 @@ pub(super) fn command(args: &[String]) -> Result<()> {
                                 .all(|s| s == &probes.session.before.source),
                             "row clocksource mismatch"
                         );
-                        row.check(&probes.session.cal, DURATION)?;
+                        let duration = match case.series.as_str() {
+                            "reserve-diagnostic" => 0,
+                            "probe" => PROBE_DURATION,
+                            _ => DURATION,
+                        };
+                        row.check(&probes.session.cal, duration)?;
                     }
                 }
                 return Ok(());
@@ -443,16 +527,18 @@ pub(super) fn command(args: &[String]) -> Result<()> {
             }
             if op == "audit" {
                 let Group { probes, cases, .. } = input()?;
-                let env = Env {
+                let mut env = Env {
                     cpus,
                     cal: probes.session.cal,
                     duration: 120_000_000,
                 };
-                let mut env = env;
                 for case in cases {
-                    if case.engine == "tl2-diagnostic" {
-                        env.duration = 0;
-                    }
+                    env.duration =
+                        if case.engine == "tl2-diagnostic" || case.series == "reserve-diagnostic" {
+                            0
+                        } else {
+                            120_000_000
+                        };
                     run(&case, &env).with_context(|| format!("{case:?}"))?;
                 }
                 return Ok(());
@@ -487,7 +573,7 @@ pub(super) fn command(args: &[String]) -> Result<()> {
                 cpus,
                 cal: session.cal,
                 duration: match op.as_str() {
-                    "probe" => 150_000_000,
+                    "probe" => PROBE_DURATION,
                     "diagnose" => 0,
                     _ => DURATION,
                 },

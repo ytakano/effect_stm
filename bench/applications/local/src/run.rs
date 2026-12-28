@@ -106,7 +106,17 @@ fn evaluate(c: &Config, problem: &dyn Problem, start: Instant) -> Value {
     let trace_hash = hex(audit.trace);
     let state_hash = state_hash(&state);
     let post = post.elapsed();
+    let indexed = data["backend_id"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with("ss-stm-grouped-")
+        && stm_backends::ss_use_index(
+            data["read_bound"].as_u64().unwrap() as usize,
+            data["write_bound"].as_u64().unwrap() as usize,
+        );
     let fields = json!({
+        "ss_variant":variant(),
+        "ss_index_effective":if indexed { stm_backends::SS_INDEX } else { "none" },
         "case":c.case,"size":c.size,"width":c.width,"choices":c.choices,
         "shape":c.shape,"rounds":c.rounds,"method":c.method,"cpus":c.cpus,
         "workers":c.cpus.len(),"seed":c.seed,"initial_seed":c.initial_seed,

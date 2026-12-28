@@ -1,0 +1,3 @@
+side,mode,success,loop_prepared,loop_extensions,prefetched,predictions,revalidate_calls,revalidate_entries,slot_hits,scanned_entries
+left,off,63,0,0,0,0,12873,726580,4544,1201362
+right,on,63,7859,395,7618,2623,5574,403628,4489,891090

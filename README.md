@@ -140,6 +140,19 @@ Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7
 [464組の比較](bench/ss-stm/version-groups/comparison.csv)を作成しました。
 [移植の差分と測定設計](plan/stamp_evaluation.md)と[時計の検査](plan/benchmark_clock.md)を参照してください。
 
+**[SS-STM の再読とログ探索を STAMP で評価した結果](docs/local_search_optimization.html)** では、
+同じ方式の現行版と試作を24対ずつ比較しました。Labyrinth の入力1・7ワーカーでは、
+セル別版で再読時の全体再検証を省くと処理率は1.184倍、版共有版で長いログに索引を付けると0.943倍でした。
+STAMP 48条件と短い取引12条件で両案に回帰があり、既定の動作を維持しています。
+[判定条件](bench/applications/optimization/scope.md)と[再集計の手順](bench/applications/optimization/README.md)を掲載しています。
+
+**[セル別 SS-STM の再読とループ先読みの評価結果](docs/reread_optimization.html)** では、
+Labyrinth の入力1・7ワーカーで、選択的な再読が既定版の1.139倍になりました。
+全60条件のうち10条件で回帰したため既定設定を維持しました。
+[開発用の選別](bench/applications/reread/screening.md)では、位置照合とループ先読み、追加の3試作を調べました。
+同じ実行ファイルで2反復目以降の先読みをオンにすると、同じ主条件でオフ時の1.160倍になりました。
+[設計と計算量](plan/reread_optimization.md)と[検証・再現の手順](bench/applications/reread/README.md)を掲載しています。
+
 **[Honeycomb と確率的グラフ書き換えの実測結果](docs/application_results.html)** では、
 上流のメッシュ改善処理、逐次版と同じ抽選結果を保つ並列化、MØD・KaSim との比較を扱います。
 [Issue #41 の追試](docs/application_results.html#issue41)と[動的ポリマーの役割分担](docs/application_results.html#flow)も掲載しています。

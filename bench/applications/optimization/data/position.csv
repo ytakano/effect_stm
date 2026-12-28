@@ -1,0 +1,3 @@
+comparison,side,engine,input_sha256,scope,successful,sum_m,slot_linear,slot_checked,group_linear,group_checked,linear_total,slot_only_total,checked_total,saved,slot_hint_bytes,both_hint_bytes
+aa,left,ss,59d1bd23c3507cc4243e6f30812e96656f3c1ca03ba3d1052b3d3af9ef71fcae,success_second_pass_model,62,1079,122034,3237,0,0,122034,3237,3237,118797,1296,1296
+aa,left,ss-grouped,59d1bd23c3507cc4243e6f30812e96656f3c1ca03ba3d1052b3d3af9ef71fcae,success_second_pass_model,63,1072,117465,3216,46325,3216,163790,49541,6432,157358,1296,2592

@@ -16,6 +16,8 @@ PILOT = (101, 102)
 MAIN = tuple(range(1, 7))
 ORDERS = tuple(permutations(("none", "all", "sample")))
 AXES = ("app", "variant", "workers", "series", "phase", "engine", "mode")
+READ_FEATURES = {"selective": "ss-selective", "position": "ss-position", "prefetch": "ss-loop-prefetch"}
+COMPARISONS = ("aa", "reread", "index", "combined", *READ_FEATURES)
 
 
 def _rotate(engines, index):
@@ -65,9 +67,71 @@ def check_backend(row):
         "labyrinth": ("ss-grouped", 378, 3024), "kmeans": ("ss-grouped", 40, 680),
     }
     details = row["details"]
-    observed = (details["backend"], details["version_groups"], details["grouped_words"])
-    if observed != expected[row["case"]["app"]]:
+    observed = (details.get("backend"), details.get("version_groups"), details.get("grouped_words"))
+    case = row["case"]
+    engine = case.get("engine", "ss-grouped")
+    if engine not in ("ss", "ss-grouped"):
+        raise ValueError("not a direct SS-STM case")
+    target = ("ss", 0, 0) if engine == "ss" else expected[case["app"]]
+    if observed != target:
         raise ValueError("wrong SS-STM version group coverage")
+
+
+def paired_groups(comparison, pairs):
+    """The first 12 repetitions are an exact prefix of the full 24."""
+    if comparison not in COMPARISONS or pairs not in (12, 24):
+        raise ValueError("unknown paired comparison or stage")
+    configurations = [(app, "ss") for app in APPS] + [
+        (app, "ss-grouped") for app in ("labyrinth", "kmeans")]
+    groups = []
+    for number in range(1, pairs + 1):
+        for (app, engine), variant, workers, mode in product(configurations, (0, 1), WORKERS, ("none", "all")):
+            case = dict(app=app, engine=engine, variant=variant, workers=workers,
+                        mode=mode, series="throughput" if mode == "none" else "latency", seed=number)
+            order = ("left", "right") if (len(groups) + number) % 2 else ("right", "left")
+            groups.append([dict(case, pair=dict(comparison=comparison, number=number, side=side))
+                           for side in order])
+    return groups
+
+
+def paired_csv(groups, rows):
+    """Keep raw per-pair aggregates, never pool work across modes or inputs."""
+    output = io.StringIO()
+    writer = None
+    seen = set()
+    for cases, batch in zip(groups, rows, strict=True):
+        if [row["case"] for row in batch] != cases:
+            raise ValueError("missing, duplicate or reordered STAMP side")
+        case = cases[0]
+        pair = case["pair"]
+        axes = {k: case[k] for k in ("app", "variant", "workers", "engine", "mode", "seed")}
+        axes.update(comparison=pair["comparison"], pair=pair["number"])
+        key = tuple(axes.values())
+        if key in seen:
+            raise ValueError("duplicate STAMP pair")
+        seen.add(key)
+        values = {row["case"]["pair"]["side"]: _metrics(row) for row in batch}
+        left, right = values["left"], values["right"]
+        details = batch[0]["details"]
+        axes.update(first=pair["side"], input_sha256=details["input_sha256"],
+                    units_per_round=details["units_per_round"], reset_calls=details["reset_calls"],
+                    backend=details["backend"], version_groups=details["version_groups"],
+                    grouped_words=details["grouped_words"])
+        for side in ("left", "right"):
+            for name in ("rate", "completed_round_rate", "success_rate", "units", "success",
+                         "success_fraction", "calls", "conflict_fraction", "retries", "limit_fraction",
+                         "attempts", "conflicts", "limits", "rounds", "reset_ns", "all_n",
+                         "all_p99_ns", "detail_searches", "detail_reroutes"):
+                axes[f"{side}_{name}"] = values[side].get(name)
+        axes.update(rate_ratio=_ratio(right["rate"], left["rate"]),
+                    p99_ratio=_ratio(right["all_p99_ns"], left["all_p99_ns"]),
+                    success_delta=_delta(right["success_fraction"], left["success_fraction"]),
+                    limit_delta=_delta(right["limit_fraction"], left["limit_fraction"]))
+        if writer is None:
+            writer = csv.DictWriter(output, fieldnames=tuple(axes), lineterminator="\n")
+            writer.writeheader()
+        writer.writerow(axes)
+    return output.getvalue()
 
 
 def _ratio(a, b):

@@ -1,0 +1,120 @@
+/* Additions to the application reports' shared stylesheet. */
+:root{--hold:#795202;--blue:#275982;--violet:#73508c}
+main,header>div,nav>div,footer{width:min(1210px,92%)}
+header>div{grid-template-columns:minmax(0,1fr) minmax(275px,30%);padding-block:2.6em}
+header p{max-width:45em}
+h1 span{display:inline-block}
+header .key{border-left:1px solid #436571;padding-left:1.7em;display:grid;gap:.9em}
+.key div{display:flex;align-items:center;justify-content:space-between;gap:1em}
+.key b{font-size:1.22em}
+.key small{color:#a7c9d3;display:block}
+.key .badge{font-size:.95em}
+section{margin-block:3.6em}
+h2 .tag{font-size:.45em;display:block;margin-bottom:.45em}
+h2+p,.reading{max-width:62em}
+strong{font-weight:740}
+nav a:focus-visible,.scroll:focus-visible,button:focus-visible{outline:3px solid #da7721;outline-offset:-3px}
+nav a:hover{box-shadow:inset 0 -3px var(--teal);text-decoration:none}
+.skip{position:absolute;top:-10em;background:white;padding:1em;z-index:3}
+.skip:focus{top:0}
+.badge{display:inline-block;color:var(--teal);background:#e0f5ea;font-size:.87em;font-weight:750;
+  border-radius:.4em;padding:.09em .58em;white-space:nowrap}
+.reject{color:#943821;background:#fee7de}.hold{color:var(--hold);background:#fff1c8}
+.cards article h3{display:flex;justify-content:space-between;align-items:center;gap:.6em;margin-top:0}
+.cards article p{margin-bottom:.3em}
+.method{display:flex;gap:.4em 1.2em;flex-wrap:wrap;color:var(--muted);font-size:.94em}
+figure{margin:1.3em 0}
+figcaption{font-weight:730;margin-bottom:1em}
+.study-row{display:grid;grid-template-columns:22% minmax(10em,1fr) 11em 5em;align-items:center;
+  grid-template-areas:"name graph value decision";gap:.35em 1.1em;padding-block:.65em}
+.study-row+.study-row{border-top:1px solid var(--line)}
+.study-row .series{grid-area:name}
+.study-row .scale,.study-row svg{grid-area:graph}
+.study-row .result{grid-area:value}
+.study-row .badge{grid-area:decision;justify-self:end}
+.forest .scale{position:relative;height:2em;font-size:.82em;color:var(--muted)}
+.scale span{position:absolute;transform:translateX(-50%);white-space:nowrap}
+.forest .series{line-height:1.5;color:var(--ink);font-size:.96em}
+.series small{display:block}
+.forest .result{text-align:right;line-height:1.4}
+.result strong{display:block;font-size:1.28em}
+.result small{white-space:nowrap}
+.forest svg{width:100%;height:56px;display:block}
+.legend{display:flex;flex-wrap:wrap;gap:.3em 1.2em;font-size:.89em;margin:.5em 0}
+.legend span{white-space:nowrap;display:inline-flex;gap:.45em;align-items:center}
+.swatch{width:1.1em;height:.75em;display:inline-block;border-radius:2px}
+.matrix table{border-spacing:2px;border-collapse:separate}
+.matrix th,.matrix td{text-align:center;line-height:1.45;min-width:5.5rem;padding:.42em .52em}
+.matrix thead{position:sticky;top:0;z-index:1}
+.matrix th{position:static;white-space:nowrap}
+.matrix thead th:first-child[rowspan]{position:sticky;left:0;z-index:1}
+.matrix tbody th{position:sticky;left:0;text-align:left;background:white}
+.matrix tbody td:nth-child(6){border-left:3px solid white}
+.matrix td span{font-weight:700}
+.matrix .cell-hold{background:#fff2cd;color:#6d4d02}
+.matrix .cell-reject{background:#fce5d9;color:#7a2d1c}
+.matrix .cell-pass{background:#e2f3ed;color:#125b50}
+.matrix small{color:inherit}
+.distribution{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1em}
+.distribution article{display:flex;flex-direction:column;justify-content:space-between}
+.distribution svg{display:block;width:100%;height:auto}
+.distribution text{fill:var(--muted);font-size:13px}
+.distribution h3{margin-top:0}
+.section-link{color:var(--teal);font-weight:650;text-decoration:none}
+.toolbar{display:flex;align-items:flex-end;flex-wrap:wrap;gap:.6em .8em;padding-top:.8em}
+.toolbar label{display:grid;gap:.1em;font-size:.8em;font-weight:640;color:var(--muted);margin:0}
+.toolbar select{font-size:1.12em;font-weight:500;color:var(--ink);height:2.5em}
+.toolbar output{margin-left:auto;align-self:flex-end;color:var(--muted);font-size:.87em;padding-bottom:.32em}
+button{font:inherit;line-height:inherit;color:inherit;background:transparent;border:none;cursor:pointer;padding:0}
+.clear{color:var(--teal);font-size:.89em;text-decoration:underline;text-underline-offset:.28em;min-height:2.5em;padding:.35em}
+th button{font-weight:690}th button::after{content:" ↕";color:#58707b}
+th[aria-sort] button{color:var(--teal);text-decoration:underline;text-underline-offset:.25em}
+th[aria-sort=ascending] button::after{content:" ↑"}th[aria-sort=descending] button::after{content:" ↓"}
+.scroll{background:white;margin-top:.85em;max-height:62vh}
+.scroll.matrix{max-height:83vh}
+.compact-axis{display:none}
+th,td{padding:.65em .88em}
+td{white-space:nowrap;vertical-align:middle}
+td:first-child{min-width:0}
+td small{display:block;font-size:.88em}
+tr:hover td{background:#e7f4ef}
+.data-links{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(15em,100%),1fr));gap:.6em 1.1em;margin:1em 0}
+.data-links a{display:block;font-weight:680}
+.data-links span{font-weight:430;color:var(--muted);font-size:.9em;display:block}
+.line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}
+@media(max-width:850px){
+  .study-row{grid-template-columns:1fr auto auto;gap:.2em 1em;
+    grid-template-areas:"name value decision" "graph graph graph"}
+  .forest svg{height:40px}
+  .distribution{grid-template-columns:1fr}
+  .result strong{font-size:1.12em}
+}
+@media(max-width:720px){
+  h1 span{display:block}
+  header .key{border:0;border-top:1px solid #436571;margin-top:1.4em;padding:1em 0 0}
+  section{margin-block:2.4em}
+  td:not(:first-child){min-width:0}
+  .toolbar output{margin-left:0}
+  .matrix tbody th{white-space:normal;min-width:7rem}
+  .explorer .axis{display:none}
+  .explorer .compact-axis{display:table-cell;position:sticky;left:0;white-space:normal;
+    text-align:left;min-width:8.7em;max-width:10.5em;box-shadow:1px 0 var(--line);font-size:.92em}
+  .explorer th.compact-axis{z-index:2;top:0}
+  .compact-axis small{word-break:keep-all;overflow-wrap:normal}
+  .study-row{gap:.25em .45em}
+  .forest .series{font-size:.9em}
+  .forest .result small{font-size:.78em}
+  .forest .badge{font-size:.75em}
+}
+@media(max-width:410px){
+  .study-row{grid-template-columns:1fr auto;grid-template-areas:"name value" "decision value" "graph graph"}
+  .forest .badge{justify-self:start}
+}
+@media print{
+  header .key,.toolbar,.explorer,.skip{display:none}
+  .forest,.matrix,.badge,svg,.swatch{print-color-adjust:exact}
+  th,td{padding:.3em;font-size:8pt}
+  .scroll{max-height:none;overflow:visible}
+  .panel{break-inside:avoid}
+  section{margin-block:1.5em}
+}

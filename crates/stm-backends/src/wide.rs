@@ -46,7 +46,9 @@ pub mod aliases {
     #[cfg(feature = "norec-bounded")]
     pub use super::norec::{Norec as NorecWide, NorecWithCounters as NorecWideWithCounters};
     #[cfg(feature = "version-groups")]
-    pub use super::ss_grouped::{GroupedSsStm, GroupedSsStmWithCounters};
+    pub use super::ss_grouped::{
+        GroupedSsStm, GroupedSsStmFor, GroupedSsStmWithCounters, GroupedSsStmWithCountersFor,
+    };
     #[cfg(feature = "ss-stm")]
     pub use super::ss_stm::{
         SsStm as SsStmWide, SsStmBase as SsStmBaseWide, SsStmWithCounters as SsStmWideWithCounters,

@@ -79,6 +79,75 @@ python3 -B bench/ss-stm/stamp_report.py bench/ss-stm/version-groups/comparison.c
 - 比較は入力ハッシュ、1周の仕事量、並列度、計時条件と seed を合わせる。
   復元を除いた処理率にも DSL の呼出し経路や演算の変更が含まれる。過去との比較は移植全体の差として読む。
 
+## 再読・索引の対比較
+
+[実測結果](../../docs/local_search_optimization.html#stamp) ｜ [今回の判定条件](../applications/optimization/scope.md) ｜ [短い取引を含む採取と再集計](../applications/optimization/README.md)
+
+後続の[セル別版の再読改善](../applications/reread/README.md)では、
+`--candidate selective`、`--candidate position`、`--candidate prefetch` も使える。
+各比較で効いている機能、ログの照合、再読、ループ先読みと延長検証を予約診断で調べる。
+通常の計時には診断のカウンタを含めない。
+
+以下は STAMP だけを個別に動かす例。今回の60条件を再現するときは、上の採取手順で
+短い取引と STAMP の双方を含む A/A 12対の記録を確定してから追測の要否を判断する。
+
+[最適化計画の第4節](../../plan/local_search_optimization.md#4-stamp-の-4-アプリケーションで効果と回帰を確認する)
+の実験には [paired.py](paired.py) を使う。通常の STAMP 予定表とは保存先を分ける。
+同じソースとツールチェーンでビルドし、実行ファイルとリンクマップを組で保存する。
+[合成負荷での選定](../applications/optimization/selection.md)に合わせ、位置ヒント付きの案を使う。
+
+```sh
+cargo +stable build --release --locked -p stm-bench --bin stm-bench --target-dir target/stamp-base --features stamp,version-groups
+cargo +stable build --release --locked -p stm-bench --bin stm-bench --target-dir target/stamp-read --features stamp,version-groups,stm-backends/ss-reread
+cargo +stable build --release --locked -p stm-bench --bin stm-bench --target-dir target/stamp-index --features stamp,version-groups,stm-backends/ss-index
+A=target/stamp-base/release/stm-bench
+R=target/stamp-read/release/stm-bench
+I=target/stamp-index/release/stm-bench
+python3 -B bench/stamp/paired.py plan --candidate aa --pairs 24
+taskset -c 0,2,4,6,8,10,12,14 python3 -B bench/stamp/paired.py smoke --candidate reread --left "$A" --right "$R"
+taskset -c 0,2,4,6,8,10,12,14 python3 -B bench/stamp/paired.py smoke --candidate index --left "$A" --right "$I"
+```
+
+索引の比較では `ss-index`（両表と位置ヒント）を要求する。部分構成は合成負荷の探索に限る。
+短縮試験では各実行ファイルで96条件と
+Vacation・Intruder の版共有指定時の切替2件、Labyrinth 診断2件を各1周検査する。
+専用起動と CPU 設定は[HX90 の手順](../hx90.md)に従い、基準時計を HPET にして以下を CPU 0 から実行する。
+計測実行中は `results/applications/.measurement.lock` を子プロセスも保持し、他の実験との同時起動を防ぐ。
+
+```sh
+python3 -B bench/stamp/paired.py run results/stamp-aa --candidate aa --left "$A" --pairs 12
+# A/A の精度が足りないときだけ、同じ保存先の先頭12対を残して24対まで追加する。
+python3 -B bench/stamp/paired.py resume results/stamp-aa --candidate aa --left "$A" --pairs 24
+# n は採否に使う A/A の対数にそろえる。
+n=24
+python3 -B bench/stamp/paired.py run results/stamp-reread --candidate reread --left "$A" --right "$R" --pairs "$n"
+python3 -B bench/stamp/paired.py run results/stamp-index --candidate index --left "$A" --right "$I" --pairs "$n"
+python3 -B bench/stamp/paired.py verify results/stamp-index --candidate index --left "$A" --right "$I" --pairs "$n"
+python3 -B bench/stamp/paired.py summarize results/stamp-index --candidate index --left "$A" --right "$I" --pairs "$n"
+```
+
+- `aa` は左右に同じ現行版を使う。`reread` と `index` はそれぞれ単独の機能を有効にした右側を使う。
+  両案が単独で採用基準を満たした場合のみ、両機能を有効にして `combined` を別の保存先で実行する。
+  A/A と A/B はどちらも左右を別プロセスで実行する。中断時には同じ引数で `run` を `resume` に変える。
+  起動時に時計を校正し、時計検査で一時的な誤差や検査間隔超過を検出した場合だけ再校正して対を1度取り直す。
+- `ss` を4本、`ss-grouped` を Labyrinth と K-means に使う。各2入力・4並列度で48条件。
+  処理率（`none`）と全件遅延（`all`）を別に各2秒測る。対番号を seed とし、各条件の左右の順を交互にする。
+  Labyrinth と K-means は seed にかかわらず同じ入力を繰り返す。復元も同じ DSL と単位を左右で使う。
+  最大24対で4,608行、計測区間は合計9,216秒。初回に5 GB上限のうち3,746,400,000バイト分の余裕を確認する。
+- `manifest.gz` は24対までの予定表、実行 ID、左右の版と SHA-256、環境設定を保持する。
+  HEAD に加え、Rust ソース・マニフェスト・固定入力のダイジェストをビルドに埋め込み、実行前に現在の内容と照合する。
+  事前検査では実行ファイルごとに release 検査、52区間の記録監査、50件の時計付き短縮測定と2件の診断を行う。
+  `preflight-*.gz` に監査・短縮試験結果を保存し、最大96組ごとに `window-*.gz` で
+  各組のファイル、事前検査と前後の HX90 記録を照合する。中断などで区間を確認できない場合は、
+  `resume` でその区間の記録を別名で残して取り直す。時計以外の測定失敗は `failed-*.gz` に残し、
+  同じ実行 ID での再開・検証・集計を停止する。
+- `paired.csv` と `paired-12.csv` または `paired-24.csv` は条件・モード・対ごとの集計。
+  比は右÷左、差は右−左で、割合は0から1の値を使う。全件 p99 は復元を除く取引呼出しごとの ns。
+  再探索数には期限後に完了した処理も含む。`diagnostics.json` は Labyrinth の入力1・7人の別実行。
+  `reserve.m[i]` は格子の異なる i 語を変更した配線成功数で、確定した経路から再検査する。
+  `rereads`、`slot_filtered`、`group_filtered`、`slot_hints`、`group_hints` は
+  予熱を除いた1周で、再試行や再探索も含む全 `reserve` 中に各最適化を適用できた回数を示す。
+
 ## 比較条件
 
 [Vacation](vacation.md)、[Intruder](intruder.md)、[Labyrinth](labyrinth.md)、[K-means](kmeans.md)

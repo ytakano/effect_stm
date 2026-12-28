@@ -39,6 +39,18 @@ def estimate(prefix):
     return result
 
 
+def scan_breakdown(data):
+    """One flat CSV row from a checked, successful SS diagnostic observation."""
+    require(data["status"] == "ok" and data["method"].startswith("ss-"), "not a successful SS sample")
+    row = select(data, (*DIMENSIONS, "seed", "initial_seed", *HASHES, "ss_variant", "ss_index_effective",
+                        "backend_id", "version_mode", "groups", "group_words", "changes", "requests"))
+    cs = data["counters"]
+    totals = {**select(cs, ("cas_attempts", "validations", "scanned_entries")), **cs["scans"]}
+    row.update(totals)
+    row.update({name+"_per_request": n/data["requests"] for name, n in totals.items()})
+    return row
+
+
 def point(row):
     spec = row["job"]["spec"]
     p = dict(select(spec, DIMENSIONS), rep=row["job"]["rep"], seed=spec["seed"],
@@ -146,6 +158,11 @@ def report(plan, rows, destination):
     destination.mkdir(exist_ok=True, parents=True)
     write_csv(destination/"samples.csv", points)
     write_csv(destination/"summary.csv", summary)
+    if stage == "counts":
+        scans = [scan_breakdown(row["data"]) for row in rows if row["status"] == "ok"
+                 and "scans" in row["data"]["counters"]]
+        if scans:
+            write_csv(destination/"scans.csv", scans)
     timing = stage in ("full", "pilot")
     columns = (["process_ms", "speedup", "seq_x", "kernel_ms", "wall_ms", "init_ms", "post_ms", "rss_mib"]
                if timing else {"counts": ["cas_per_request", "validations_per_request", "scanned_per_request"],

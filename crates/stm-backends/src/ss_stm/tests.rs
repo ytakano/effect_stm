@@ -3,6 +3,10 @@ use crate::atomic::Step;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use stm_spi::ConflictReason::{Read as ReadConflict, Validation, WriteLock};
 
+#[cfg(feature = "ss-loop-prefetch")]
+#[path = "loop_tests.rs"]
+mod loop_tests;
+
 #[test]
 fn layout_audit_addresses_match_the_actual_store() {
     use core::ptr::from_ref;
@@ -668,10 +672,344 @@ fn segment_validation_detects_stale_overlap_and_tracks_costs() {
         assert_eq!(versions(&store), [0]);
         let counts = B::take_counters(&mut cx).unwrap();
         assert_eq!(counts.cas_attempts, Some([1, 2, 0][i]));
-        assert_eq!(counts.validations, Some([2, 1, 2][i]));
-        assert_eq!(counts.scanned_entries, Some([1, 2, 3][i]));
+        let skipped = u64::from(crate::SS_REREAD && reason == ReadConflict);
+        assert_eq!(counts.validations, Some([2, 1, 2][i] - skipped));
+        assert_eq!(counts.scanned_entries, Some([1, 2, 3][i] - skipped));
         assert_eq!(B::take_counters(&mut cx).unwrap().cas_attempts, Some(0));
     }
     assert_eq!(B::into_values(store), [0]);
     assert_eq!(cells.map(|s| s.map(B::into_value)), [[1, 5]]);
+}
+
+#[derive(Clone, Copy)]
+enum ReadPath {
+    Ordinary,
+    Revisit,
+    Position(usize),
+}
+
+impl ReadPath {
+    const CASES: [Self; 5] = [
+        Self::Ordinary,
+        Self::Revisit,
+        Self::Position(0),
+        Self::Position(1),
+        Self::Position(usize::MAX),
+    ];
+
+    fn read(self, tx: &mut impl Attempt, slot: usize) -> Result<u32, Fault> {
+        match self {
+            Self::Ordinary => tx.read(slot),
+            Self::Revisit => tx.read_revisit(slot),
+            Self::Position(mut cursor) => tx.read_revisit_next(slot, &mut cursor),
+        }
+    }
+
+    fn reuses_first(self) -> bool {
+        crate::SS_REREAD
+            || (crate::SS_SELECTIVE && !matches!(self, Self::Ordinary))
+            || (crate::SS_POSITION && matches!(self, Self::Position(0)))
+    }
+}
+
+#[test]
+fn revisit_requires_an_exact_active_slot_even_when_the_mask_collides() {
+    type B = SsStmWithCounters;
+    let db = B::init([1; 129]);
+    db.cells[64].version.store(4, SeqCst);
+    let mut scratch = B::scratch::<2, 1>();
+    for (slot, fault) in [(128, Fault::ReadFull), (usize::MAX, Fault::OutOfBounds)] {
+        let mut tx = B::begin(&db, &mut scratch).unwrap();
+        assert_eq!(tx.read(0), Ok(1));
+        // Slots 0, 64 and 128 share a bit but have independent versions.
+        assert_eq!(tx.read_revisit(64), Ok(1));
+        assert_eq!(tx.read_slot(1), Some(64));
+        assert_eq!(tx.read_revisit(64), Ok(1));
+        tx.write(1, 9).unwrap();
+        assert_eq!(tx.read_revisit(1), Ok(9));
+        assert_eq!(tx.read_revisit(slot), Err(fault));
+        assert_eq!(tx.read_count(), 2);
+        tx.abort();
+        assert_eq!(B::last_conflict_slot(&scratch), None);
+        let d = B::scan_details(&scratch).unwrap();
+        assert_eq!(
+            d.rereads,
+            u64::from(crate::SS_REREAD || crate::SS_SELECTIVE)
+        );
+        assert_eq!(d.revalidate.calls, 3 - d.rereads);
+        assert_eq!(
+            B::take_counters(&mut scratch).unwrap().cas_attempts,
+            Some(0)
+        );
+    }
+    let mut next = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(next.read_revisit(1), Ok(1));
+    assert_eq!(next.read_revisit(128), Ok(1));
+    next.write(128, 7).unwrap();
+    next.commit().unwrap();
+    let mut expected = [1; 129];
+    expected[128] = 7;
+    assert_eq!(B::into_values(db), expected);
+}
+
+#[cfg(feature = "ss-position")]
+#[test]
+fn ordered_cursor_advances_through_pending_reads_and_falls_back_on_misses() {
+    type B = SsStmWithCounters;
+    let db = B::init(core::array::from_fn::<_, 129, _>(|i| i as u32));
+    db.cells[64].version.store(4, SeqCst);
+    let mut scratch = B::scratch::<3, 1>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(tx.read(1), Ok(1));
+    let mut cursor = tx.read_prefix_len();
+    assert_eq!(cursor, 1);
+    assert_eq!(tx.read(0), Ok(0));
+    assert_eq!(tx.read(64), Ok(64));
+    tx.write(0, 7).unwrap();
+    assert_eq!(tx.read_revisit_next(0, &mut cursor), Ok(7));
+    assert_eq!(tx.read_revisit_next(64, &mut cursor), Ok(64));
+    assert_eq!(cursor, 3);
+    // The duplicate goes beyond the prefix. A wrong in-range position
+    // collides in the mask but must not supply slot 0's version for 64.
+    assert_eq!(tx.read_revisit_next(64, &mut cursor), Ok(64));
+    cursor = 1;
+    assert_eq!(tx.read_revisit_next(64, &mut cursor), Ok(64));
+    cursor = usize::MAX;
+    assert_eq!(tx.read_revisit_next(64, &mut cursor), Ok(64));
+    assert_eq!(cursor, usize::MAX);
+    cursor = 1;
+    assert_eq!(tx.read_revisit_next(128, &mut cursor), Err(Fault::ReadFull));
+    assert_eq!(cursor, 2);
+    tx.abort();
+    let d = B::scan_details(&scratch).unwrap();
+    assert_eq!(
+        (d.position_hits, d.slot_hints, d.slot_collisions),
+        (1, 0, 2)
+    );
+    // Initial collision, hit, three duplicates, then a failed new read.
+    assert_eq!(d.slot.entries, 2 + 1 + 3 + 4 + 3 + 4);
+    assert_eq!(
+        d.rereads,
+        if crate::SS_REREAD || crate::SS_SELECTIVE {
+            4
+        } else {
+            1
+        }
+    );
+    let counts = B::take_counters(&mut scratch).unwrap();
+    assert_eq!(counts.scanned_entries, Some(d.scanned_entries()));
+    assert_eq!(counts.cas_attempts, Some(0));
+
+    // The stale slot 64 at position 2 is outside the new active prefix.
+    let mut next = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(next.read_revisit_next(64, &mut cursor), Ok(64));
+    assert_eq!(next.read_prefix_len(), 1);
+    assert_eq!(next.read(0), Ok(0));
+    next.commit().unwrap();
+    assert_eq!(B::scan_details(&scratch).unwrap().position_hits, 0);
+    assert_eq!(B::into_values(db), core::array::from_fn(|i| i as u32));
+}
+
+#[cfg(feature = "ss-position")]
+#[test]
+fn positions_ignore_prefetch_tail_and_retain_dependencies_after_branch_restore() {
+    type B = SsStmWithCounters;
+    let db = B::init([10, 20, 30]);
+    let mut scratch = B::scratch::<2, 2>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.prefetch_reads(&[0, 1]);
+    let mut cursor = tx.read_prefix_len();
+    assert_eq!(cursor, 0);
+    assert_eq!(tx.read_revisit_next(0, &mut cursor), Ok(10));
+    assert_eq!(tx.read_slot(0), Some(0));
+    tx.write(2, 31).unwrap();
+    let mut saved = [0];
+    assert_eq!(tx.save_writes(&mut saved), Some(1));
+    assert_eq!(tx.read_revisit_next(1, &mut cursor), Ok(20));
+    tx.write(1, 21).unwrap();
+    assert!(tx.restore_writes(&saved));
+    assert_eq!(tx.read_prefix_len(), 2);
+    cursor = 1;
+    assert_eq!(tx.read_revisit_next(1, &mut cursor), Ok(20));
+    let mut other = B::scratch::<0, 1>();
+    let mut writer = B::begin(&db, &mut other).unwrap();
+    writer.write(1, 22).unwrap();
+    writer.commit().unwrap();
+    assert_eq!(tx.commit(), Err(Fault::Conflict(Validation)));
+    assert_eq!(versions(&db), [0, 2, 0]);
+    assert_eq!(B::last_conflict_slot(&scratch), Some(1));
+    let d = B::scan_details(&scratch).unwrap();
+    assert_eq!(
+        (d.position_hits, d.slot.entries, d.revalidate.calls),
+        (1, 1, 0)
+    );
+    let mut next = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(next.read(1), Ok(22));
+    next.write(2, 32).unwrap();
+    next.commit().unwrap();
+    assert_eq!(B::into_values(db), [10, 22, 32]);
+}
+
+#[test]
+fn rereading_x_can_keep_the_old_snapshot_but_must_not_extend_it_past_y() {
+    fn check(action: u8, path: ReadPath) {
+        type B = SsStmWithCounters;
+        let db = B::init([1, 2, 3]);
+        let mut scratch = B::scratch::<3, 1>();
+        let mut tx = B::begin(&db, &mut scratch).unwrap();
+        assert_eq!(tx.read(0), Ok(1));
+        assert_eq!(tx.read(1), Ok(2));
+
+        let mut other = B::scratch::<0, 1>();
+        let mut writer = B::begin(&db, &mut other).unwrap();
+        writer.write(1, 22).unwrap();
+        writer.commit().unwrap();
+
+        let reuse = path.reuses_first();
+        let x = path.read(&mut tx, 0);
+        if !reuse {
+            assert_eq!(x, Err(Fault::Conflict(ReadConflict)));
+            tx.abort();
+        } else {
+            assert_eq!(x, Ok(1));
+            match action {
+                0 => tx.commit().unwrap(),
+                1 => {
+                    // Even a marked read must validate when the slot is new.
+                    assert_eq!(path.read(&mut tx, 2), Err(Fault::Conflict(ReadConflict)));
+                    tx.abort();
+                }
+                _ => {
+                    tx.write(0, 11).unwrap();
+                    assert_eq!(tx.commit(), Err(Fault::Conflict(Validation)));
+                }
+            }
+        }
+        assert_eq!(versions(&db), [0, 2, 0]);
+        let success = reuse && action == 0;
+        assert_eq!(B::last_conflict_slot(&scratch), (!success).then_some(1));
+        let details = B::scan_details(&scratch).unwrap();
+        assert_eq!(details.rereads, u64::from(reuse));
+        assert_eq!(
+            B::take_counters(&mut scratch).unwrap().scanned_entries,
+            Some(details.scanned_entries())
+        );
+        let mut next = B::begin(&db, &mut scratch).unwrap();
+        assert_eq!(next.read(1), Ok(22));
+        next.commit().unwrap();
+        assert_eq!(B::into_values(db), [1, 22, 3]);
+    }
+    for action in 0..3 {
+        for path in ReadPath::CASES {
+            check(action, path);
+        }
+    }
+}
+
+#[test]
+fn a_reread_rejects_a_lock_and_an_unchanged_value_at_a_new_version() {
+    fn check(publish: bool, path: ReadPath) {
+        let store = SsStm::init([7]);
+        let mut scratch = SsStm::scratch::<1, 0>();
+        let mut tx = SsStm::begin(&store, &mut scratch).unwrap();
+        assert_eq!(tx.read(0), Ok(7));
+        let mut other = SsStm::scratch::<0, 1>();
+        let mut writer = SsStm::begin(&store, &mut other).unwrap();
+        writer.write(0, 7).unwrap();
+        if publish {
+            writer.commit().unwrap();
+            assert_eq!(path.read(&mut tx, 0), Err(Fault::Conflict(ReadConflict)));
+        } else {
+            writer.prepare().unwrap();
+            assert_eq!(path.read(&mut tx, 0), Err(Fault::Conflict(ReadConflict)));
+            writer.abort();
+        }
+        tx.abort();
+        assert_eq!(SsStm::last_conflict_slot(&scratch), Some(0));
+        assert_eq!(versions(&store), [if publish { 2 } else { 0 }]);
+        let mut next = SsStm::begin(&store, &mut scratch).unwrap();
+        assert_eq!(next.read(0), Ok(7));
+        next.commit().unwrap();
+        assert_eq!(SsStm::into_values(store), [7]);
+    }
+    for publish in [false, true] {
+        for path in ReadPath::CASES {
+            check(publish, path);
+        }
+    }
+}
+
+#[test]
+fn mismatched_prefetch_on_reread_discards_the_tail_and_keeps_pending_priority() {
+    for path in ReadPath::CASES {
+        check_prefetch_on_reread(path);
+    }
+}
+
+fn check_prefetch_on_reread(path: ReadPath) {
+    type B = SsStmWithCounters;
+    let db = B::init([1, 2]);
+    let mut scratch = B::scratch::<3, 1>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.prefetch_reads(&[0, 0, 1]);
+    assert_eq!(tx.read(0), Ok(1));
+    assert_eq!(path.read(&mut tx, 0), Ok(1));
+    let mut other = B::scratch::<0, 1>();
+    let mut writer = B::begin(&db, &mut other).unwrap();
+    writer.write(1, 3).unwrap();
+    writer.commit().unwrap();
+    assert_eq!(path.read(&mut tx, 0), Ok(1));
+    assert_eq!(tx.read(1), Ok(3));
+    tx.write(0, 4).unwrap();
+    assert_eq!(path.read(&mut tx, 0), Ok(4));
+    tx.commit().unwrap();
+    let d = B::scan_details(&scratch).unwrap();
+    assert_eq!((d.slot_hits, d.slot_first, d.slot.calls), (2, 2, 4));
+    assert_eq!(d.rereads, u64::from(path.reuses_first()));
+    assert_eq!(d.revalidate.calls, 2 - d.rereads);
+    assert_eq!((d.finalize.calls, d.finalize.entries), (1, 2));
+    assert_eq!((d.pending.calls, d.pending.entries), (6, 1));
+    assert_eq!((d.link.calls, d.link.entries), (1, 1));
+    let counts = B::take_counters(&mut scratch).unwrap();
+    assert_eq!(counts.cas_attempts, Some(1));
+    assert_eq!(counts.scanned_entries, Some(d.scanned_entries()));
+    assert_eq!(B::into_values(db), [4, 3]);
+}
+
+#[test]
+fn failed_attempt_and_retry_share_totals_until_the_request_resets_them() {
+    type B = SsStmWithCounters;
+    let db = B::init([1; 65]);
+    let mut scratch = B::scratch::<2, 1>();
+    let mut other = B::scratch::<0, 1>();
+    for attempt in 0..2 {
+        let mut tx = B::begin(&db, &mut scratch).unwrap();
+        assert_eq!(tx.read(0), Ok(1));
+        assert_eq!(tx.read(64), Ok(1 + attempt));
+        tx.write(0, 3).unwrap();
+        if attempt == 0 {
+            let mut writer = B::begin(&db, &mut other).unwrap();
+            writer.write(64, 2).unwrap();
+            writer.commit().unwrap();
+            assert_eq!(tx.commit(), Err(Fault::Conflict(Validation)));
+            assert_eq!(versions(&db)[0], 0);
+            assert_eq!(B::scan_details(&scratch).unwrap().slot.calls, 2);
+        } else {
+            tx.commit().unwrap();
+        }
+    }
+    let d = B::scan_details(&scratch).unwrap();
+    assert_eq!((d.slot.calls, d.slot.entries, d.slot_collisions), (4, 2, 2));
+    assert_eq!((d.link.calls, d.link.entries), (2, 2));
+    assert_eq!((d.revalidate.calls, d.revalidate.entries), (4, 2));
+    assert_eq!((d.finalize.calls, d.finalize.entries), (2, 4));
+    let totals = B::take_counters(&mut scratch).unwrap();
+    assert_eq!(totals.scanned_entries, Some(10));
+    assert_eq!(totals.scanned_entries, Some(d.scanned_entries()));
+    assert_eq!(totals.validations, Some(6));
+    assert_eq!(totals.cas_attempts, Some(2));
+    assert_eq!(B::scan_details(&scratch), Some(Default::default()));
+    assert_eq!(SsStm::scan_details(&SsStm::scratch::<2, 1>()), None);
+    let values = B::into_values(db);
+    assert_eq!((values[0], values[64]), (3, 2));
 }

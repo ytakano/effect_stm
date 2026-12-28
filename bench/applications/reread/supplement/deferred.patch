@@ -1,0 +1,676 @@
+--- a/crates/stm-backends/src/ss_stm/loop_tests.rs
++++ b/crates/stm-backends/src/ss_stm/loop_tests.rs
+@@ -247,12 +247,55 @@
+ }
+
+ #[test]
++fn deferred_hints_require_a_full_distinct_row_and_fall_back_on_a_miss() {
++    let db = B::init([1, 0, 10, 20]);
++    let mut scratch = B::scratch::<4, 1>();
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    assert_eq!(tx.read(0), Ok(1));
++    assert_eq!(tx.read(0), Ok(1));
++    tx.prefetch_loop(1..2, LANES);
++    assert_eq!((tx.next, tx.end), (0, 0));
++    assert_eq!(tx.read(3), Ok(20));
++    tx.prefetch_loop(2..3, &[direct(0, 4, 0, 1)]);
++    tx.prefetch_loop(1..2, &[ADDRESSES]);
++    tx.write(2, 11).unwrap();
++    tx.prefetch_loop(1..2, LANES);
++    assert_eq!((tx.next, tx.end), (0, 0));
++    assert!(tx.restore_writes(&[]));
++    tx.prefetch_loop(1..2, LANES);
++    assert_eq!((tx.next, tx.end), (2, 4));
++    assert_eq!((tx.read_slot(0), tx.read_slot(1)), (Some(0), Some(3)));
++    assert_eq!(tx.read_slot(2), None);
++    // The next read bypasses slot 1. Its stale hint must be discarded.
++    update(&db, 1, 1);
++    assert_eq!(tx.read(2), Ok(10));
++    assert_eq!(tx.end, 0);
++    tx.prefetch_loop(1..2, LANES);
++    assert_eq!(tx.read(1), Ok(1));
++    assert_eq!(tx.read_count(), 4);
++    tx.commit().unwrap();
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!(
++        (
++            d.loop_extensions,
++            d.loop_prepared,
++            d.predictions,
++            d.prefetched
++        ),
++        (1, 2, 1, 0)
++    );
++    assert_eq!(B::into_values(db), [1, 1, 10, 20]);
++}
++
++#[test]
+ fn a_failed_partial_extension_is_invisible_until_a_real_read() {
+-    for stop in [true, false] {
++    for (deferred, stop) in [(false, true), (false, false), (true, true), (true, false)] {
+         let db = B::init([1, 0, 10, 20]);
+         let mut scratch = B::scratch::<3, 1>();
+         let mut tx = B::begin(&db, &mut scratch).unwrap();
+-        tx.prefetch_loop(0..1, LANES);
++        if !deferred {
++            tx.prefetch_loop(0..1, LANES);
++        }
+         assert_eq!(tx.read(0), Ok(1));
+         assert_eq!(tx.read(3), Ok(20));
+         update(&db, 3, 20);
+@@ -270,12 +313,14 @@
+             assert_eq!(B::last_conflict_slot(&scratch), Some(3));
+         }
+         let d = B::scan_details(&scratch).unwrap();
++        let hinted = if deferred { 0 } else { 2 };
+         assert_eq!(
+             (d.loop_extensions, d.loop_prepared, d.prefetched),
+-            (1, 3, 2)
++            (1, hinted + 1, hinted)
+         );
+-        assert_eq!(d.revalidate.calls, if stop { 1 } else { 2 });
+-        assert_eq!(d.revalidate.entries, 2 * d.revalidate.calls);
++        let validations = if stop { 1 } else { 2 };
++        assert_eq!(d.revalidate.calls, validations + 2 * u64::from(deferred));
++        assert_eq!(d.revalidate.entries, 2 * validations + u64::from(deferred));
+         let counts = B::take_counters(&mut scratch).unwrap();
+         assert_eq!(counts.validations, Some(d.revalidate.calls));
+         assert_eq!(counts.scanned_entries, Some(d.scanned_entries()));
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -695,6 +695,15 @@
+             }
+             self.next = 0;
+             self.end = 0;
++        } else if iterations.start == 1
++            && self.next == 0
++            && self.end == 0
++            && self.read_len == lanes.len()
++        {
++            // A breakable scan reads one complete, distinct row normally.
++            // Reserve its observations and validate them after sampling.
++            self.next = self.read_len;
++            self.end = self.read_len;
+         } else {
+             let offset = usize::try_from(iterations.start)
+                 .ok()
+--- a/crates/stm-bench/examples/ss_search/loops.rs
++++ b/crates/stm-bench/examples/ss_search/loops.rs
+@@ -251,11 +251,11 @@
+             Gather => (w, w, w / 2, w),
+             // The first repeated data slot shifts every later position.
+             Duplicate => (3, w, w / 2, w),
+-            Early => (0, w.min(16), w.min(16) / 2, 2),
++            Early => (0, 0, 0, 0),
+         };
+         assert_eq!(d.position_hits, if SS_POSITION { positions } else { 0 });
+         assert_eq!(d.loop_prepared, if SS_LOOP_PREFETCH { prepared } else { 0 });
+-        // Only Early has a break, and it never reaches a second batch.
++        // Early stops before the first batch. Other scans use one batch.
+         assert_eq!(d.loop_extensions, 0);
+         assert_eq!(
+             d.predictions,
+@@ -281,7 +281,7 @@
+         };
+         assert_eq!(d.rereads, first_reused + reused);
+         assert_eq!(d.revalidate.calls + d.rereads + d.prefetched, d.slot.calls);
+-        let first_entries = if SS_LOOP_PREFETCH {
++        let first_entries = if SS_LOOP_PREFETCH && !matches!(pattern, Early) {
+             0
+         } else {
+             // Each duplicate data read follows three new slots per pair.
+--- a/crates/stm-bench/src/stamp/labyrinth.rs
++++ b/crates/stm-bench/src/stamp/labyrinth.rs
+@@ -799,13 +799,13 @@
+         assert_eq!(checked_scans(scans, cx.take_counters()), Ok(Some(scans)));
+         assert_eq!((scans.slot_first, scans.slot_hits), (30, 30));
+         let prefetch = u64::from(SS_LOOP_PREFETCH);
+-        assert_eq!(scans.loop_extensions, prefetch);
+-        assert_eq!(scans.loop_prepared, 30 * prefetch);
+-        assert_eq!(scans.predictions, 10 * prefetch);
+-        assert_eq!(scans.prefetched, 30 * prefetch);
+-        // Two batches of five triples validate the first 15 reads once.
++        assert_eq!(scans.loop_extensions, 2 * prefetch);
++        assert_eq!(scans.loop_prepared, 27 * prefetch);
++        assert_eq!(scans.predictions, 9 * prefetch);
++        assert_eq!(scans.prefetched, 27 * prefetch);
++        // The first triple validates 0 + 1 + 2 entries. Batches validate 3 and 15.
+         // Without prefetch the first pass inspects 0 + ... + 29 entries.
+-        let (calls, entries) = if SS_LOOP_PREFETCH { (1, 15) } else { (30, 435) };
++        let (calls, entries) = if SS_LOOP_PREFETCH { (5, 21) } else { (30, 435) };
+         let second = u64::from(!(SS_REREAD || SS_SELECTIVE || SS_POSITION));
+         assert_eq!(scans.revalidate.calls, calls + 30 * second);
+         assert_eq!(scans.revalidate.entries, entries + 900 * second);
+@@ -818,7 +818,7 @@
+         local.reserve.as_mut().unwrap().add_scans(&scans);
+         assert_eq!(
+             App::details(&[local])["reserve"]["loop_extensions"],
+-            prefetch
++            2 * prefetch
+         );
+     }
+
+@@ -852,16 +852,15 @@
+         assert_eq!(scans.rereads, if reuse { 12 } else { 0 });
+         assert_eq!(scans.slot_hits, 12);
+         assert_eq!(scans.position_hits, if SS_POSITION { 12 } else { 0 });
+-        assert_eq!(scans.loop_prepared, if SS_LOOP_PREFETCH { 12 } else { 0 });
+-        assert_eq!(scans.loop_extensions, 0);
+-        assert_eq!(scans.predictions, if SS_LOOP_PREFETCH { 4 } else { 0 });
++        assert_eq!(scans.loop_prepared, if SS_LOOP_PREFETCH { 9 } else { 0 });
++        assert_eq!(scans.loop_extensions, u64::from(SS_LOOP_PREFETCH));
++        assert_eq!(scans.predictions, if SS_LOOP_PREFETCH { 3 } else { 0 });
+         assert_eq!(scans.prefetched, scans.loop_prepared);
+-        // First visits validate prefixes of lengths 0..12. The second
+-        // pass validates the entire log on each read unless it reuses it.
+-        let first = u64::from(!SS_LOOP_PREFETCH);
++        // With prefetch only the first triple and its extension validate.
++        let (calls, entries) = if SS_LOOP_PREFETCH { (4, 6) } else { (12, 66) };
+         let second = u64::from(!reuse);
+-        assert_eq!(scans.revalidate.calls, 12 * (first + second));
+-        assert_eq!(scans.revalidate.entries, 66 * first + 144 * second);
++        assert_eq!(scans.revalidate.calls, calls + 12 * second);
++        assert_eq!(scans.revalidate.entries, entries + 144 * second);
+         let counters = cx.take_counters().unwrap();
+         assert_eq!(checked_scans(scans, Some(counters)), Ok(Some(scans)));
+         let mut invalid = counters;
+@@ -902,9 +901,14 @@
+         let declined = cx.scan_details().unwrap();
+         assert_eq!(declined.rereads, 0);
+         assert_eq!(declined.position_hits, 0);
+-        assert_eq!(declined.loop_prepared, scans.loop_prepared);
+-        assert_eq!(declined.predictions, scans.predictions);
+-        assert_eq!(declined.prefetched, if SS_LOOP_PREFETCH { 3 } else { 0 });
++        assert_eq!(declined.loop_prepared, 0);
++        assert_eq!(declined.loop_extensions, 0);
++        assert_eq!(declined.predictions, 0);
++        assert_eq!(declined.prefetched, 0);
++        assert_eq!(
++            (declined.revalidate.calls, declined.revalidate.entries),
++            (3, 3)
++        );
+     }
+
+     #[test]
+--- a/crates/stm-compiler/src/generate/prefetch.rs
++++ b/crates/stm-compiler/src/generate/prefetch.rs
+@@ -14,7 +14,7 @@
+
+ impl Plan {
+     // Return the setup after the count check and the optional per-iteration
+-    // hook. Keep the lane array outside the loop, including for short tails.
++    // hook. For breakable scans, materialize lanes only at batch boundaries.
+     pub(super) fn emit(
+         self,
+         body: &Repeat,
+@@ -22,30 +22,26 @@
+         index: &Ident,
+     ) -> (TokenStream, TokenStream) {
+         let lanes = self.lanes;
+-        // Test the word threshold without multiplying the dynamic count.
+-        let threshold = u32::from(lanes.len() == 1);
+-        let enough = body.count.is_some().then(|| quote!(&& #count > #threshold));
+-        let enabled = quote!(B::PREFETCH_LOOPS && !METERED #enough);
+         let Some(batch) = self.first_batch else {
++            // Test the word threshold without multiplying the dynamic count.
++            let threshold = u32::from(lanes.len() == 1);
++            let enough = body.count.is_some().then(|| quote!(&& #count > #threshold));
+             let setup = quote! {
+-                if #enabled {
++                if B::PREFETCH_LOOPS && !METERED #enough {
+                     Attempt::prefetch_loop(_tx, 0u32..#count, &[#(#lanes),*]);
+                 }
+             };
+             return (setup, TokenStream::new());
+         };
+-        let setup = quote! {
+-            let _prefetch = #enabled;
+-            let _lanes: &[_] = if _prefetch { &[#(#lanes),*] } else { &[] };
+-            let mut _prefetch_end = 0u32;
+-        };
+-        // At zero prepare one batch. Each subsequent boundary doubles the
+-        // covered prefix, but only when execution actually reaches it.
++        // Read the first row normally. Reaching index one implies that at
++        // least two iterations were requested and the first did not break.
++        let setup = quote!(let mut _prefetch_end = 1u32;);
+         let extend = quote! {
+-            if _prefetch && #index == _prefetch_end {
+-                let _width = __cmp::max(#index, #batch);
+-                _prefetch_end = __cmp::min(#count, #index.saturating_add(_width));
+-                Attempt::prefetch_loop(_tx, #index.._prefetch_end, _lanes);
++            if B::PREFETCH_LOOPS && !METERED && #index == _prefetch_end {
++                // Preserve the original boundaries b, 2b, 4b, ... even for b=1.
++                let _end = __cmp::max(#index.saturating_mul(2u32), #batch);
++                _prefetch_end = __cmp::min(#count, _end);
++                Attempt::prefetch_loop(_tx, #index.._prefetch_end, &[#(#lanes),*]);
+             }
+         };
+         (setup, extend)
+@@ -182,10 +178,10 @@
+         Some(Value::Constant(n)) => n.min(body.limit),
+         _ => body.limit,
+     };
+-    if lanes.is_empty() || max_count <= u32::from(lanes.len() == 1) {
++    if lanes.is_empty() || max_count <= u32::from(saw_break || lanes.len() == 1) {
+         return None;
+     }
+     let batch = (READ_PREFIX / lanes.len()) as u32;
+-    let first_batch = (saw_break && max_count > batch).then_some(batch);
++    let first_batch = saw_break.then_some(batch);
+     Some(Plan { lanes, first_batch })
+ }
+--- a/crates/stm-compiler/tests/repeat_codegen.rs
++++ b/crates/stm-compiler/tests/repeat_codegen.rs
+@@ -86,17 +86,15 @@
+     let mut tail = rust.as_str();
+     for expected in [
+         "if _count > 48u32",
+-        "let _prefetch = B :: PREFETCH_LOOPS && ! METERED && _count > 0u32",
+-        "if _prefetch { &",
++        "let mut _prefetch_end = 1u32",
++        "for _index0",
++        "if B :: PREFETCH_LOOPS && ! METERED && _index0 == _prefetch_end",
++        "__cmp :: max (_index0 . saturating_mul (2u32) , 5u32)",
++        "__cmp :: min (_count , _end)",
++        "Attempt :: prefetch_loop (_tx , _index0 .. _prefetch_end , &",
+         "Direct { base : self . _arg0 , len : 96usize , start : 0u32 , stride : 2u32 }",
+         "Direct { base : self . _arg0 , len : 96usize , start : 1u32 , stride : 2u32 }",
+         "Indirect { base : self . _arg1 , len : 48usize , source : 0usize , mask : 4294967295u32 }",
+-        "let mut _prefetch_end = 0u32",
+-        "for _index0",
+-        "if _prefetch && _index0 == _prefetch_end",
+-        "__cmp :: max (_index0 , 5u32)",
+-        "__cmp :: min (_count , _index0 . saturating_add (_width))",
+-        "Attempt :: prefetch_loop (_tx , _index0 .. _prefetch_end , _lanes)",
+         "checked_mul",
+         "if index >= 96u32",
+         "Attempt :: read",
+@@ -140,9 +138,15 @@
+     }";
+     let (rust, _) = body(source);
+     assert_eq!(rust.matches("prefetch_loop").count(), 1);
+-    // Both lanes fit for all eight iterations, even if the scan can break.
+-    assert!(rust.contains("Attempt :: prefetch_loop (_tx , 0u32 .. _count , &"));
+-    assert!(!rust.contains("_prefetch_end"));
++    // Even scans that fit in a single batch defer until the second row.
++    assert!(rust.contains("let mut _prefetch_end = 1u32"));
++    assert!(rust.contains("Attempt :: prefetch_loop (_tx , _index0 .. _prefetch_end , &"));
++    assert!(rust.contains("__cmp :: max (_index0 . saturating_mul (2u32) , 8u32)"));
++    assert!(
++        !body(&source.replace("bounded(n,8)", "bounded(n,1)"))
++            .0
++            .contains("prefetch_loop")
++    );
+     assert!(
+         rust.contains(
+             "Direct { base : self . _arg0 , len : 8usize , start : 0u32 , stride : 1u32 }"
+@@ -196,7 +200,7 @@
+ }
+
+ #[test]
+-fn only_long_scans_with_an_early_exit_extend_the_prefetch_range() {
++fn breakable_scans_defer_prefetch_and_preserve_doubling_boundaries() {
+     let source = "pub transaction t(a:Array<64,u32>,n:u32)->u32 {
+         let mut x=0;
+         for i in 0..bounded(n,64) {
+@@ -207,25 +211,27 @@
+         x
+     }";
+     let (rust, _) = body(source);
+-    assert!(rust.contains("let _prefetch = B :: PREFETCH_LOOPS && ! METERED && _count > 1u32"));
+-    assert!(rust.contains("__cmp :: max (_index0 , 16u32)"));
++    assert!(rust.contains("if B :: PREFETCH_LOOPS && ! METERED && _index0 == _prefetch_end"));
++    assert!(rust.contains("__cmp :: max (_index0 . saturating_mul (2u32) , 16u32)"));
+     assert_eq!(rust.matches("LoopRead :: Direct").count(), 1);
+     let (fixed, _) = body(&source.replace("bounded(n,64)", "64"));
+-    assert!(fixed.contains("__cmp :: min (64u32 , _index0 . saturating_add (_width))"));
++    assert!(fixed.contains("__cmp :: min (64u32 , _end)"));
+     for one_batch in [
+         source.replace("bounded(n,64)", "bounded(n,16)"),
+         source.replace("bounded(n,64)", "bounded(16,64)"),
+-        source.replace("if v==0 { break; }", ""),
+     ] {
+         let (rust, _) = body(&one_batch);
+-        assert!(rust.contains("Attempt :: prefetch_loop (_tx , 0u32 .. _count , &"));
+-        assert!(!rust.contains("_prefetch_end"));
+-    }
++        assert!(rust.contains("let mut _prefetch_end = 1u32"));
++        assert!(rust.contains("Attempt :: prefetch_loop (_tx , _index0 .. _prefetch_end , &"));
++    }
++    let (unconditional, _) = body(&source.replace("if v==0 { break; }", ""));
++    assert!(unconditional.contains("Attempt :: prefetch_loop (_tx , 0u32 .. _count , &"));
++    assert!(!unconditional.contains("_prefetch_end"));
+     let (full, _) = body(&source.replace(
+         "let v=read(a[i])",
+         &format!("let v=0{}", "+read(a[i])".repeat(16)),
+     ));
+-    assert!(full.contains("__cmp :: max (_index0 , 1u32)"));
++    assert!(full.contains("__cmp :: max (_index0 . saturating_mul (2u32) , 1u32)"));
+ }
+
+ #[test]
+--- a/crates/stm-conformance/tests/opacity/reread.rs
++++ b/crates/stm-conformance/tests/opacity/reread.rs
+@@ -22,9 +22,24 @@
+             first + second
+         }
+
++        pub transaction sum_all(keys: Array<9, u32>, data: Array<9, u32>, n: u32) -> u32 {
++            let mut first = 0;
++            for i in 0..bounded(n, 9) {
++                let key = read(keys[i]);
++                let value = read(data[key]);
++                first = first + value;
++            }
++            let mut second = 0;
++            for i in 0..bounded(n, 9) {
++                let key = read(keys[i]);
++                second = second + read(data[key]);
++            }
++            first + second
++        }
++
+         pub transaction publish(keys: Array<9, u32>, data: Array<9, u32>, key: u32) -> u32 {
+             write(keys[0], key);
+-            write(data[0], 88);
++            write(data[2], 88);
+             write(data[1], 77);
+             write(data[8], 99);
+             key
+@@ -36,6 +51,9 @@
+ enum Stop {
+     Prediction,
+     Prepared,
++    Deferring,
++    DeferredPrediction,
++    Deferred,
+     Extending,
+     Extended,
+     FirstKey,
+@@ -44,7 +62,7 @@
+
+ fn race<B: Backend>(stop: Stop, new_key: u32) {
+     const INITIAL: [u32; 18] = [
+-        1, 0, 2, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40, 50, 60, 70, 80, 90,
++        1, 2, 0, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40, 50, 60, 70, 80, 90,
+     ];
+     let db = tx::Stm::<Observed<B>>::with_layout(tx::Layout::fixed(INITIAL)).unwrap();
+     let mut reader = tx::Context::<_, 18, 4>::new();
+@@ -55,14 +73,16 @@
+         2
+     };
+     let policy = Policy::max_attempts(1).unwrap();
+-    let sum = || {
+-        tx::sum::bind(
+-            &db,
+-            db.values().slice(0).unwrap(),
+-            db.values().slice(9).unwrap(),
+-            n,
+-        )
+-        .unwrap()
++    let sum = |cx: &mut tx::Context<Observed<B>, 18, 4>| {
++        let keys = db.values().slice(0).unwrap();
++        let data = db.values().slice(9).unwrap();
++        if matches!(stop, Stop::Prediction | Stop::Prepared) {
++            tx::sum_all::bind(&db, keys, data, n)
++                .unwrap()
++                .run(cx, policy)
++        } else {
++            tx::sum::bind(&db, keys, data, n).unwrap().run(cx, policy)
++        }
+     };
+     let publish = tx::publish::bind(
+         &db,
+@@ -75,7 +95,7 @@
+     let (read, write) = thread::scope(|scope| {
+         let (a, first) = Gate::new();
+         let (b, second) = Gate::new();
+-        let left = scope.spawn(|| first.run(|| sum().run(&mut reader, policy)));
++        let left = scope.spawn(|| first.run(|| sum(&mut reader)));
+         let right = scope.spawn(|| second.run(|| publish.run(&mut writer, policy)));
+         let mut observed = 0;
+         loop {
+@@ -84,7 +104,9 @@
+             observed += usize::from(matches!(event, Event::ReadOut(Ok(_))));
+             if match stop {
+                 Stop::Prediction => event == Event::Atomic(Step::Load(1)),
+-                Stop::Prepared => event == Event::Prefetched,
++                Stop::Prepared | Stop::Deferred => event == Event::Prefetched,
++                Stop::Deferring => event == Event::Prefetch,
++                Stop::DeferredPrediction => event == Event::Atomic(Step::Load(2)),
+                 Stop::Extending => observed == 16 && event == Event::Prefetch,
+                 Stop::Extended => observed == 16 && event == Event::Prefetched,
+                 Stop::FirstKey => observed == 1,
+@@ -94,8 +116,10 @@
+             }
+             assert!(!event.terminal(), "missed {stop:?}: {trace:?}");
+         }
+-        if matches!(stop, Stop::Prediction | Stop::Prepared) {
+-            assert_eq!(observed, 0);
++        match stop {
++            Stop::Prediction | Stop::Prepared => assert_eq!(observed, 0),
++            Stop::Deferring | Stop::DeferredPrediction | Stop::Deferred => assert_eq!(observed, 2),
++            _ => {}
+         }
+         trace.extend(b.batch(usize::MAX).into_iter().map(|e| (1, e)));
+         trace.extend(a.batch(usize::MAX).into_iter().map(|e| (0, e)));
+@@ -111,7 +135,7 @@
+     assert_eq!((read.attempts, read.conflicts), (1, 1));
+     let mut image = INITIAL;
+     image[0] = new_key;
+-    image[9] = 88;
++    image[11] = 88;
+     image[10] = 77;
+     image[17] = 99;
+     let expected = 2 * image[..n as usize]
+@@ -119,7 +143,7 @@
+         .map(|&k| image[9 + k as usize])
+         .sum::<u32>();
+     for cx in [&mut reader, &mut writer] {
+-        assert_eq!(sum().run(cx, policy).result, Ok(expected));
++        assert_eq!(sum(cx).result, Ok(expected));
+     }
+     let cells = db.into_values();
+     assert_eq!(cells, image);
+@@ -131,10 +155,14 @@
+ }
+
+ fn exercise<B: Backend>() {
+-    for key in [0, 1] {
++    for key in [1, 2] {
+         if B::PREFETCH_LOOPS {
+             race::<B>(Stop::Prediction, key);
+             race::<B>(Stop::Prepared, key);
++            // Exercise the transition from ordinary reads to the first batch.
++            race::<B>(Stop::Deferring, key);
++            race::<B>(Stop::DeferredPrediction, key);
++            race::<B>(Stop::Deferred, key);
+             // Change both an already observed address and the next chunk.
+             // Without revalidation this could admit a mixed snapshot.
+             race::<B>(Stop::Extending, key);
+--- a/crates/stm-conformance/tests/ss_reread.rs
++++ b/crates/stm-conformance/tests/ss_reread.rs
+@@ -20,6 +20,17 @@
+                 sum = sum + value;
+             }
+             sum
++        }
++
++        pub transaction indirect(keys: Array<8, u32>, table: Array<8, u32>, n: u32) -> u32 {
++            let mut sum = 0;
++            for i in 0..bounded(n, 8) {
++                let key = read(keys[i]);
++                let value = read(table[key]);
++                if value == 0 { break; }
++                sum = sum + value;
++            }
++            sum + read(table[6])
+         }
+
+         pub transaction change(keys: Array<8, u32>, table: Array<8, u32>, n: u32, add: u32) -> u32 {
+@@ -115,15 +126,19 @@
+             0
+         }
+     );
+-    let prefetched = if SS_LOOP_PREFETCH { 8 } else { 0 };
++    let prefetched = if SS_LOOP_PREFETCH { 6 } else { 0 };
+     assert_eq!(
+         (d.loop_prepared, d.predictions, d.prefetched),
+         (prefetched, prefetched / 2, prefetched)
+     );
+-    assert_eq!(d.revalidate.calls, 16 - d.rereads - d.prefetched);
++    assert_eq!(d.loop_extensions, u64::from(SS_LOOP_PREFETCH));
++    assert_eq!(
++        d.revalidate.calls,
++        16 - d.rereads - d.prefetched + d.loop_extensions
++    );
+     assert_eq!(
+         d.revalidate.entries,
+-        (8 - d.rereads) * 8 + if SS_LOOP_PREFETCH { 0 } else { 28 }
++        (8 - d.rereads) * 8 + if SS_LOOP_PREFETCH { 3 } else { 28 }
+     );
+     assert_eq!(d.finalize.calls, 1);
+     let counters = cx.take_counters().unwrap();
+@@ -227,7 +242,7 @@
+ }
+
+ #[test]
+-fn an_unused_prediction_cannot_raise_an_index_error_or_claim_capacity() {
++fn exiting_in_the_first_row_never_predicts_an_unused_index() {
+     let mut initial = INITIAL;
+     initial[10] = 0;
+     initial[1] = u32::MAX;
+@@ -248,25 +263,59 @@
+         let d = cx.scan_details().unwrap();
+         let reads = if n == 0 { 0 } else { 2 };
+         assert_eq!(d.slot_first, reads);
+-        assert_eq!(d.prefetched, if SS_LOOP_PREFETCH { reads } else { 0 });
+-        if SS_LOOP_PREFETCH && n == 8 {
+-            assert_eq!((d.loop_prepared, d.predictions), (3, 2));
+-        }
++        assert_eq!((d.loop_prepared, d.predictions, d.prefetched), (0, 0, 0));
++        assert_eq!(d.loop_extensions, 0);
++        assert_eq!(
++            (d.revalidate.calls, d.revalidate.entries),
++            (reads, reads / 2)
++        );
+         cx.take_counters().unwrap();
+     }
++    assert_eq!(db.into_values(), initial);
++}
++
++#[test]
++fn a_partial_prediction_after_the_first_row_is_neither_a_fault_nor_a_dependency() {
++    let mut initial = INITIAL;
++    initial[12] = 0;
++    initial[2] = u32::MAX;
++    let db = tx::Stm::<B>::with_layout(tx::Layout::fixed(initial)).unwrap();
++    let mut cx = tx::Context::<_, 6, 0>::new();
++    // The second row ends the loop. The unused, invalid third index must
++    // not prevent the final independent access from returning its value.
++    let request = tx::indirect::bind(
++        &db,
++        db.values().slice(0).unwrap(),
++        db.values().slice(8).unwrap(),
++        8,
++    )
++    .unwrap();
++    let report = request.run(&mut cx, policy());
++    assert_eq!(report.result, Ok(42));
++    assert_eq!((report.attempts, report.conflicts), (1, 0));
++    let d = cx.scan_details().unwrap();
++    assert_eq!(d.slot_first, 5);
++    let enabled = u64::from(SS_LOOP_PREFETCH);
++    assert_eq!(
++        (d.loop_prepared, d.predictions, d.prefetched),
++        (3 * enabled, 2 * enabled, 2 * enabled)
++    );
++    assert_eq!(d.loop_extensions, enabled);
++    assert_eq!(d.revalidate.entries, if SS_LOOP_PREFETCH { 7 } else { 10 });
+     assert_eq!(db.into_values(), initial);
+ }
+
+ #[test]
+ fn a_scan_that_can_break_grows_only_after_consuming_a_complete_prefix() {
+     for (consumed, prepared, extensions, entries) in [
+-        (1, 16, 0, 0),
+-        (16, 16, 0, 0),
+-        (17, 32, 1, 16),
+-        (32, 32, 1, 16),
+-        (33, 64, 2, 48),
+-        (64, 64, 2, 48),
+-        (65, 65, 3, 112),
++        (1, 0, 0, 0),
++        (2, 15, 1, 1),
++        (16, 15, 1, 1),
++        (17, 31, 2, 17),
++        (32, 31, 2, 17),
++        (33, 63, 3, 49),
++        (64, 63, 3, 49),
++        (65, 64, 4, 113),
+     ] {
+         let mut initial = [1; 65];
+         initial[consumed - 1] = 0;
+@@ -274,10 +323,10 @@
+         let mut cx = tx::Context::<_, 65, 0>::new();
+         let call = || tx::until_zero::bind(&db, db.values().slice(0).unwrap(), 65).unwrap();
+         let n = consumed as u64;
+-        if consumed == 1 {
++        if consumed <= 2 {
+             // A short actual path may finish under the metered policy.
+             let metered = policy().with_instruction_budget(tx::until_zero::K - 1);
+-            assert_eq!(call().run(&mut cx, metered).result, Ok(0));
++            assert_eq!(call().run(&mut cx, metered).result, Ok(n as u32 - 1));
+             assert_eq!(cx.scan_details().unwrap().loop_prepared, 0);
+             cx.take_counters().unwrap();
+         }
+@@ -286,10 +335,10 @@
+         let d = cx.scan_details().unwrap();
+         assert_eq!(d.slot_first, n);
+         if SS_LOOP_PREFETCH {
+-            assert_eq!((d.prefetched, d.loop_prepared), (n, prepared));
++            assert_eq!((d.prefetched, d.loop_prepared), (n - 1, prepared));
+             assert_eq!(
+                 (d.loop_extensions, d.revalidate.calls),
+-                (extensions, extensions)
++                (extensions, extensions + 1)
+             );
+             assert_eq!(d.revalidate.entries, entries);
+         } else {
+--- a/bench/applications/reread/controls.py
++++ b/bench/applications/reread/controls.py
+@@ -43,9 +43,9 @@
+     stats = dict(slot_first=0, slot_hits=0, slot_entries=0, position_hits=0, rereads=0,
+                  loop_prepared=0, loop_extensions=0, predictions=0, prefetched=0, revalidate_entries=0,
+                  revalidate_calls=0)
+-    if variant == "prefetch":
+-        prepared = min(words, 16) if early else words
+-        stats.update(loop_prepared=prepared, predictions=prepared//2 if gather else 0)
++    prefetch = variant == "prefetch" and not early
++    if prefetch:
++        stats.update(loop_prepared=words, predictions=words//2 if gather else 0)
+     slots, seen = {}, set()
+     for cycle in range(1 + int(twice)):
+         for i, slot in enumerate(one[:2] if early else one):
+@@ -60,7 +60,7 @@
+                 stats["position_hits"] += 1
+             elif slot % 64 in seen:
+                 stats["slot_entries"] += position+1 if prior else len(slots)
+-            if variant == "prefetch" and not cycle:
++            if prefetch and not cycle:
+                 stats["prefetched"] += 1
+             elif prior and (hit or variant == "reread" or (variant == "selective" and cycle)):
+                 stats["rereads"] += 1
+--- a/bench/applications/reread/test_reread.py
++++ b/bench/applications/reread/test_reread.py
+@@ -46,7 +46,9 @@
+         for n in (8, 1024):
+             row = controls.model("early", n, "prefetch")
+             self.assertEqual((row["value"], row["slot_first"], row["loop_prepared"], row["prefetched"],
+-                              row["predictions"]), (0, 2, min(n, 16), 2, min(n, 16)//2))
++                              row["predictions"], row["loop_extensions"]), (0, 2, 0, 0, 0, 0))
++            self.assertEqual((row["revalidate_calls"], row["revalidate_entries"]), (2, 1))
++            self.assertEqual(row, controls.model("early", n, "baseline"))
+         rows = [dict(controls.model(*case, "prefetch"), elapsed_ns=1, reread=False, index="none",
+                      selective=False, position=False, prefetch=True) for case in controls.CASES]
+         controls.check("prefetch", rows)

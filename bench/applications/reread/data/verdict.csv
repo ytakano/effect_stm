@@ -1,0 +1,2 @@
+comparison,decision,required,passed,held,rejected,within_resource_target,max_scratch_bytes_ratio,max_touched_bytes_ratio,max_store_bytes_ratio,max_text_bytes_ratio
+selective,reject,60,46,4,10,True,1.0,1.0007099751508697,1.0,1.0021313883599798

@@ -357,6 +357,10 @@ impl<B: Backend, const R: usize, const W: usize> Context<B, R, W> {
     pub fn new() -> Self {
         Self(B::scratch())
     }
+    /// Read the optional scan breakdown before resetting the counters.
+    pub fn scan_details(&self) -> Option<crate::spi::ScanDetails> {
+        B::scan_details(&self.0)
+    }
     pub fn take_counters(&mut self) -> Option<crate::Counters> {
         B::take_counters(&mut self.0)
     }

@@ -132,7 +132,7 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
     let owner = quote!(#runtime::PoolOwner<Pool=#shape>);
     let k = program.longest_path() as u32;
     let result = rust_type(program, program.result_type());
-    let body = body(program);
+    let body = body(program, None);
     let cx = quote!(super::Context<O::Backend, {R}, {W}>);
     let report = quote!(SegmentedReport<#result>);
     let attempt = quote!(O::Tx<'t, { R }, { W }>);

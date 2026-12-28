@@ -8,6 +8,41 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+/// Try reusing the original version on every cell read.
+pub const SS_REREAD: bool = cfg!(feature = "ss-reread");
+/// Try reusing the original version on reads marked as possible revisits.
+pub const SS_SELECTIVE: bool = cfg!(feature = "ss-selective");
+/// Probe a candidate position in the cell read log on ordered revisits.
+pub const SS_POSITION: bool = cfg!(feature = "ss-position");
+/// Prepare an ordered prefix of version hints for fixed-store loops.
+pub const SS_LOOP_PREFETCH: bool = cfg!(feature = "ss-loop-prefetch");
+/// Experimental grouped index selected for long logs in this build.
+pub const SS_INDEX: &str = match (
+    cfg!(feature = "ss-index-slot"),
+    cfg!(feature = "ss-index-group"),
+    cfg!(feature = "ss-index"),
+) {
+    (_, _, true) => "hints",
+    (true, true, _) => "both",
+    (true, false, _) => "slot",
+    (false, true, _) => "group",
+    _ => "none",
+};
+
+/// Select the experimental grouped index using the 64-bit target profile.
+/// The log arrays occupy 24 bytes per read and 32 per write on that profile.
+/// Require at least 256 read slots and limit both tables with position hints
+/// (2,048 bytes) to 10% of the log arrays. Partial variants use the same
+/// threshold. This estimate does not bound overhead on narrower targets.
+pub const fn ss_use_index(read_capacity: usize, write_capacity: usize) -> bool {
+    cfg!(any(feature = "ss-index-slot", feature = "ss-index-group"))
+        && read_capacity >= 256
+        && read_capacity
+            .saturating_mul(24)
+            .saturating_add(write_capacity.saturating_mul(32))
+            >= 10 * 2048
+}
+
 #[cfg(all(
     any(feature = "version64", not(feature = "version32")),
     not(target_has_atomic = "64"),

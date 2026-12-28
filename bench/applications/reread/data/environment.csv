@@ -1,0 +1,5 @@
+comparison,suite,pairs,windows,processes,worker_cpus,boot,kernel,clocksource,pswpin,pswpout,worker_device_irqs,worker_other_irqs,worker_softirqs,tctl_min_mC,tctl_max_mC,tctl_missing
+aa,stamp,24,24,4608,"2,4,6,8,10,12,14",ba027c28-2f4c-457b-a23a-854fef4fb82f,6.8.0-155-generic,hpet,34,0,160437,3964783,227374,44750,69625,0
+aa,short,24,24,1152,"2,4,6,8,10,12,14",ba027c28-2f4c-457b-a23a-854fef4fb82f,6.8.0-155-generic,hpet,0,0,1262,39933,2204,38000,56750,0
+selective,stamp,24,24,4608,"2,4,6,8,10,12,14",ba027c28-2f4c-457b-a23a-854fef4fb82f,6.8.0-155-generic,hpet,142,0,75174,4062086,130765,45875,73375,0
+selective,short,24,24,1152,"2,4,6,8,10,12,14",ba027c28-2f4c-457b-a23a-854fef4fb82f,6.8.0-155-generic,hpet,0,0,2301,38830,3429,46500,54250,0

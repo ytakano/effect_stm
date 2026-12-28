@@ -1,0 +1,402 @@
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -686,15 +686,19 @@
+     Ordinary,
+     Revisit,
+     Position(usize),
++    Compact(usize),
+ }
+
+ impl ReadPath {
+-    const CASES: [Self; 5] = [
++    const CASES: [Self; 8] = [
+         Self::Ordinary,
+         Self::Revisit,
+         Self::Position(0),
+         Self::Position(1),
+         Self::Position(usize::MAX),
++        Self::Compact(0),
++        Self::Compact(1),
++        Self::Compact(usize::MAX),
+     ];
+
+     fn read(self, tx: &mut impl Attempt, slot: usize) -> Result<u32, Fault> {
+@@ -702,13 +706,14 @@
+             Self::Ordinary => tx.read(slot),
+             Self::Revisit => tx.read_revisit(slot),
+             Self::Position(mut cursor) => tx.read_revisit_next(slot, &mut cursor),
++            Self::Compact(mut cursor) => tx.read_revisit_compact(slot, &mut cursor),
+         }
+     }
+
+     fn reuses_first(self) -> bool {
+         crate::SS_REREAD
+             || (crate::SS_SELECTIVE && !matches!(self, Self::Ordinary))
+-            || (crate::SS_POSITION && matches!(self, Self::Position(0)))
++            || (crate::SS_POSITION && matches!(self, Self::Position(0) | Self::Compact(_)))
+     }
+ }
+
+@@ -812,6 +817,57 @@
+
+ #[cfg(feature = "ss-position")]
+ #[test]
++fn compact_cursor_follows_the_active_prefix_without_revisiting_duplicates() {
++    type B = SsStmWithCounters;
++    let db = B::init(core::array::from_fn::<_, 129, _>(|i| i as u32));
++    db.cells[64].version.store(4, SeqCst);
++    let mut scratch = B::scratch::<4, 1>();
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    assert_eq!(tx.read(1), Ok(1));
++    let mut cursor = tx.read_prefix_len();
++    for slot in [0, 64, 2] {
++        assert_eq!(tx.read(slot), Ok(slot as u32));
++    }
++    // A mask collision and a wrong in-range position require one scan.
++    assert_eq!(tx.read_revisit_compact(64, &mut cursor), Ok(64));
++    assert_eq!(cursor, 3);
++    // Neither the earlier slot nor a pending read should move the cursor.
++    assert_eq!(tx.read_revisit_compact(0, &mut cursor), Ok(0));
++    assert_eq!(cursor, 3);
++    tx.write(0, 7).unwrap();
++    assert_eq!(tx.read_revisit_compact(0, &mut cursor), Ok(7));
++    assert_eq!(cursor, 3);
++    assert_eq!(tx.read_revisit_compact(2, &mut cursor), Ok(2));
++    assert_eq!(cursor, 4);
++    cursor = usize::MAX;
++    assert_eq!(tx.read_revisit_compact(64, &mut cursor), Ok(64));
++    assert_eq!(cursor, usize::MAX);
++    assert_eq!(
++        tx.read_revisit_compact(128, &mut cursor),
++        Err(Fault::ReadFull)
++    );
++    tx.abort();
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!((d.position_hits, d.rereads, d.revalidate.calls), (1, 4, 4));
++    // First-pass collision, two in-range misses, direct hit, two full-prefix probes.
++    assert_eq!(d.slot.entries, 2 + (1 + 3) + (1 + 2) + 1 + 3 + 4);
++    assert_eq!(
++        B::take_counters(&mut scratch).unwrap().cas_attempts,
++        Some(0)
++    );
++
++    let mut next = B::begin(&db, &mut scratch).unwrap();
++    cursor = 2;
++    assert_eq!(next.read_revisit_compact(64, &mut cursor), Ok(64));
++    assert_eq!(next.read_prefix_len(), 1);
++    next.commit().unwrap();
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!((d.position_hits, d.rereads, d.revalidate.calls), (0, 0, 1));
++    assert_eq!(B::into_values(db), core::array::from_fn(|i| i as u32));
++}
++
++#[cfg(feature = "ss-position")]
++#[test]
+ fn positions_ignore_prefetch_tail_and_retain_dependencies_after_branch_restore() {
+     type B = SsStmWithCounters;
+     let db = B::init([10, 20, 30]);
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -549,7 +549,7 @@
+     fn read_cell<const REREAD: bool, const POSITION: bool>(
+         &mut self,
+         slot: usize,
+-        position: usize,
++        cursor: &mut usize,
+     ) -> Result<u32, Fault> {
+         let cell = self.layout.get(&self.store.cells, slot)?;
+         let hinted = self.next < self.end && self.scratch.reads[self.next].slot == slot;
+@@ -568,6 +568,7 @@
+         // Only the active prefix contains observations. Prefetch entries
+         // and stale entries from previous attempts must never match.
+         let mut reuse = REREAD;
++        let position = *cursor;
+         let prior = if POSITION
+             && position < self.read_len
+             && let Some(read) = self.scratch.reads.get(position).filter(|r| {
+@@ -575,13 +576,24 @@
+                 r.slot == slot
+             }) {
+             self.scratch.counts.event(|d| &mut d.position_hits);
++            *cursor = position + 1;
+             reuse = true;
+             Some(read)
+         } else if positive {
+-            self.scratch.reads[..self.read_len].iter().find(|r| {
+-                self.scratch.counts.entry(|d| &mut d.slot);
+-                r.slot == slot
+-            })
++            self.scratch.reads[..self.read_len]
++                .iter()
++                .enumerate()
++                .find(|(_, r)| {
++                    self.scratch.counts.entry(|d| &mut d.slot);
++                    r.slot == slot
++                })
++                .map(|(i, read)| {
++                    if POSITION {
++                        // A duplicate behind the cursor consumes no new entry.
++                        *cursor = position.max(i + 1);
++                    }
++                    read
++                })
+         } else {
+             None
+         };
+@@ -732,12 +744,12 @@
+
+     #[inline]
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+-        self.read_cell::<{ crate::SS_REREAD }, false>(slot, 0)
++        self.read_cell::<{ crate::SS_REREAD }, false>(slot, &mut 0)
+     }
+
+     #[inline]
+     fn read_revisit(&mut self, slot: usize) -> Result<u32, Fault> {
+-        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, false>(slot, 0)
++        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, false>(slot, &mut 0)
+     }
+
+     #[cfg(feature = "ss-position")]
+@@ -749,9 +761,16 @@
+     #[cfg(feature = "ss-position")]
+     #[inline]
+     fn read_revisit_next(&mut self, slot: usize, cursor: &mut usize) -> Result<u32, Fault> {
+-        let position = *cursor;
++        // Preserve the original per-call advance even for pending reads.
++        let mut position = *cursor;
+         *cursor = position.saturating_add(1);
+-        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, true>(slot, position)
++        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, true>(slot, &mut position)
++    }
++
++    #[cfg(feature = "ss-position")]
++    #[inline]
++    fn read_revisit_compact(&mut self, slot: usize, cursor: &mut usize) -> Result<u32, Fault> {
++        self.read_cell::<true, true>(slot, cursor)
+     }
+
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+--- a/crates/stm-bench/examples/ss_search/loops.rs
++++ b/crates/stm-bench/examples/ss_search/loops.rs
+@@ -249,8 +249,8 @@
+             Single => (0, w, 0, w),
+             Twice => (w, w, 0, w),
+             Gather => (w, w, w / 2, w),
+-            // The first repeated data slot shifts every later position.
+-            Duplicate => (3, w, w / 2, w),
++            // Each key pair shares a data slot. Only the duplicate misses.
++            Duplicate => (3 * w / 4, w, w / 2, w),
+             Early => (0, w.min(16), w.min(16) / 2, 2),
+         };
+         assert_eq!(d.position_hits, if SS_POSITION { positions } else { 0 });
+@@ -266,10 +266,10 @@
+             Twice | Gather | Duplicate => w,
+             Single | Early => 0,
+         };
+-        let reused = if SS_REREAD || SS_SELECTIVE {
++        let reused = if SS_REREAD || SS_SELECTIVE || SS_POSITION {
+             second
+         } else {
+-            d.position_hits
++            0
+         };
+         // A repeated key on the first pass is not statically known. The
+         // all-read variant can still reuse it when no prefetch is present.
+--- a/crates/stm-compiler/src/generate/repeat.rs
++++ b/crates/stm-compiler/src/generate/repeat.rs
+@@ -193,7 +193,7 @@
+             Expression::ReadAt(r) => {
+                 let reg = self.register(r);
+                 if let Some(cursor) = self.cursor {
+-                    quote!(Attempt::read_revisit_next(_tx, #reg, &mut #cursor)?)
++                    quote!(Attempt::read_revisit_compact(_tx, #reg, &mut #cursor)?)
+                 } else {
+                     revisit::read(revisit, quote!(#reg))
+                 }
+--- a/crates/stm-compiler/tests/repeat_codegen.rs
++++ b/crates/stm-compiler/tests/repeat_codegen.rs
+@@ -18,7 +18,7 @@
+     rust.split("Attempt :: ")
+         .skip(1)
+         .filter_map(|call| call.split_whitespace().next())
+-        .filter(|method| matches!(*method, "read" | "read_revisit" | "read_revisit_next"))
++        .filter(|method| matches!(*method, "read" | "read_revisit" | "read_revisit_compact"))
+         .collect()
+ }
+
+@@ -76,9 +76,9 @@
+             "read",
+             "read",
+             "read",
+-            "read_revisit_next",
+-            "read_revisit_next",
+-            "read_revisit_next"
++            "read_revisit_compact",
++            "read_revisit_compact",
++            "read_revisit_compact"
+         ]
+     );
+     assert_eq!(rust.matches("if index >=").count(), 7);
+@@ -110,7 +110,7 @@
+     assert_eq!(rust.matches("& mut _cursor0").count(), 3);
+     assert!(rust.find("let mut _cursor0").unwrap() < rust.find("for _index0").unwrap());
+     let (_, second) = rust.rsplit_once("for _index0").unwrap();
+-    assert_eq!(second.matches("read_revisit_next").count(), 3);
++    assert_eq!(second.matches("read_revisit_compact").count(), 3);
+     // Count checks and verified steps still charge once per metered site.
+     assert_eq!(
+         rust.matches("state . charge").count(),
+@@ -151,7 +151,7 @@
+     assert!(rust.contains(
+         "Indirect { base : self . _arg1 , len : 8usize , source : 0usize , mask : 4294967295u32 }"
+     ));
+-    assert_eq!(rust.matches("read_revisit_next").count(), 2);
++    assert_eq!(rust.matches("read_revisit_compact").count(), 2);
+     let (masked, _) = body(&source.replace(
+         "let key=read(keys[i]);",
+         "let unused=read(data[i]); let key=read(keys[i]) & 7;",
+@@ -238,7 +238,7 @@
+         x+y
+     }";
+     let (matched, _) = body(source);
+-    assert_eq!(matched.matches("read_revisit_next").count(), 2);
++    assert_eq!(matched.matches("read_revisit_compact").count(), 2);
+     for changed in [
+         source.replace("j in 0..bounded(n,32)", "j in 0..bounded(m,32)"),
+         source.replace("j in 0..bounded(n,32)", "j in 0..bounded(n,31)"),
+@@ -254,7 +254,7 @@
+     ] {
+         let (rust, _) = body(&changed);
+         assert!(!rust.contains("read_prefix_len"), "{changed}");
+-        assert!(!rust.contains("read_revisit_next"), "{changed}");
++        assert!(!rust.contains("read_revisit_compact"), "{changed}");
+         assert!(rust.contains("read_revisit"), "{changed}");
+     }
+ }
+@@ -278,7 +278,7 @@
+     assert_eq!(rust.matches("& mut _cursor2").count(), 1);
+     let (mixed, _) = body(&source.replace("read(a[i])", "read(a[i])+read(v)"));
+     assert!(!mixed.contains("read_prefix_len"));
+-    assert!(!mixed.contains("read_revisit_next"));
++    assert!(!mixed.contains("read_revisit_compact"));
+ }
+
+ #[test]
+--- a/crates/stm-conformance/tests/opacity/observe.rs
++++ b/crates/stm-conformance/tests/opacity/observe.rs
+@@ -201,6 +201,13 @@
+         result
+     }
+
++    fn read_revisit_compact(&mut self, slot: usize, cursor: &mut usize) -> Result<u32, Fault> {
++        emit(Event::Read(slot));
++        let result = self.0.read_revisit_compact(slot, cursor);
++        emit(Event::ReadOut(result));
++        result
++    }
++
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+         emit(Event::Write(slot, value));
+         let result = self.0.write(slot, value);
+--- a/crates/stm-conformance/tests/ss_reread.rs
++++ b/crates/stm-conformance/tests/ss_reread.rs
+@@ -137,7 +137,7 @@
+ }
+
+ #[test]
+-fn duplicate_keys_shift_the_cursor_and_buffered_values_still_win() {
++fn duplicate_keys_preserve_the_cursor_and_buffered_values_still_win() {
+     let mut initial = INITIAL;
+     initial[1] = initial[0];
+     let db = tx::Stm::<B>::with_layout(tx::Layout::fixed(initial)).unwrap();
+@@ -153,9 +153,9 @@
+     assert_eq!(request.run(&mut cx, policy()).result, Ok(66));
+     let d = cx.scan_details().unwrap();
+     // The second access to the repeated destination reads its pending write.
+-    // After that, positions are wrong until the end of the second pass.
++    // It consumes no log entry, leaving all seven shared reads aligned.
+     assert_eq!((d.slot_first, d.slot_hits), (7, 8));
+-    assert_eq!(d.position_hits, if SS_POSITION { 3 } else { 0 });
++    assert_eq!(d.position_hits, if SS_POSITION { 7 } else { 0 });
+     let mut expected = initial;
+     expected[10] += 4;
+     expected[15] += 2;
+--- a/crates/stm-spi/src/lib.rs
++++ b/crates/stm-spi/src/lib.rs
+@@ -432,6 +432,15 @@
+         self.read_revisit(slot)
+     }
+
++    /// Reads a possible revisit in a sequence with duplicate slots. A backend
++    /// may advance the hint past the matching active log entry instead of
++    /// advancing once per call. All cursor values are valid hints, and the
++    /// same guarantees as [`Self::read_revisit`] apply even on a miss.
++    #[inline]
++    fn read_revisit_compact(&mut self, slot: usize, cursor: &mut usize) -> Result<u32, Fault> {
++        self.read_revisit_next(slot, cursor)
++    }
++
+     /// Buffers a write, replacing any earlier write to this slot while
+     /// retaining the obligation to validate any earlier shared read.
+     /// Return [`Fault::WriteFull`] for a new slot beyond capacity and
+--- a/bench/applications/reread/controls.py
++++ b/bench/applications/reread/controls.py
+@@ -48,12 +48,16 @@
+         stats.update(loop_prepared=prepared, predictions=prepared//2 if gather else 0)
+     slots, seen = {}, set()
+     for cycle in range(1 + int(twice)):
+-        for i, slot in enumerate(one[:2] if early else one):
++        cursor = 0
++        for slot in (one[:2] if early else one):
+             position = slots.get(slot)
+             prior = position is not None
+             stats["slot_hits" if prior else "slot_first"] += 1
+-            predict = variant == "position" and cycle and i < len(slots)
+-            hit = predict and position == i
++            compact = variant == "position" and cycle
++            predict = compact and cursor < len(slots)
++            hit = predict and position == cursor
++            if compact and prior:
++                cursor = max(cursor, position + 1)
+             if predict:
+                 stats["slot_entries"] += 1
+             if hit:
+@@ -62,7 +66,7 @@
+                 stats["slot_entries"] += position+1 if prior else len(slots)
+             if variant == "prefetch" and not cycle:
+                 stats["prefetched"] += 1
+-            elif prior and (hit or variant == "reread" or (variant == "selective" and cycle)):
++            elif prior and (compact or variant == "reread" or (variant == "selective" and cycle)):
+                 stats["rereads"] += 1
+             else:
+                 stats["revalidate_entries"] += len(slots)
+--- a/bench/applications/reread/sites.rs
++++ b/bench/applications/reread/sites.rs
+@@ -56,7 +56,7 @@
+             };
+             let plain = count("read");
+             let sel = count("read_revisit");
+-            let pos = count("read_revisit_next");
++            let pos = count("read_revisit_compact");
+             let pref = count("prefetch_loop");
+             println!("{app},{name},{plain},{sel},{pos},{pref}");
+             let expected = match (app, name.as_str()) {
+--- a/bench/applications/reread/test_reread.py
++++ b/bench/applications/reread/test_reread.py
+@@ -35,12 +35,12 @@
+             self.assertEqual((row["value"], row["slot_entries"], row["revalidate_entries"]),
+                              (72, probes, visits))
+         # Reads of [0,512,1,512,2,513,3,513] leave only six observations.
+-        # The fourth read and every subsequent prediction miss the position.
+-        for option, reuses, visits in (("baseline", 0, 72), ("selective", 8, 24), ("position", 3, 54),
++        # Only the two duplicate data reads miss the position.
++        for option, reuses, visits in (("baseline", 0, 72), ("selective", 8, 24), ("position", 8, 24),
+                                        ("prefetch", 0, 48), ("reread", 10, 15)):
+             row = controls.model("duplicate", 8, option)
+             self.assertEqual((row["slot_hits"], row["rereads"], row["revalidate_entries"],
+-                              row["position_hits"]), (10, reuses, visits, 3 if option == "position" else 0))
++                              row["position_hits"]), (10, reuses, visits, 6 if option == "position" else 0))
+
+     def test_early_exit_and_diagnostic_tampering(self):
+         for n in (8, 1024):

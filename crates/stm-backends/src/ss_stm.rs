@@ -5,9 +5,11 @@
 
 use super::version::{self, AtomicVersion, Version};
 use crate::atomic::{self, Native, Observer};
-use crate::diagnostics::{Counts, Diagnostics};
+use crate::diagnostics::ss::{Counts, Diagnostics, validation};
 use crate::layout::{Destinations, Layout, Segments, Slot};
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
+#[cfg(feature = "ss-loop-prefetch")]
+use stm_spi::LoopRead;
 use stm_spi::{
     Attempt, AttemptAccess, AttemptLog, AttemptOutcome, Backend, BranchWrites, ConflictReason,
     Fault, Rebase, RebaseError,
@@ -157,6 +159,7 @@ impl<H: Observer, P: Backoff, D: Diagnostics> Backend for Bounded<H, P, D> {
         P::ID
     };
     const PREFETCH_READS: bool = true;
+    const PREFETCH_LOOPS: bool = crate::SS_LOOP_PREFETCH;
     const RETRY_BACKOFF: bool = P::ENABLED;
     type Store<const N: usize> = Store<N>;
     type Scratch<const R: usize, const W: usize> = Scratch<R, W, P, D>;
@@ -181,6 +184,12 @@ impl<H: Observer, P: Backoff, D: Diagnostics> Backend for Bounded<H, P, D> {
             reads: [Observation::default(); R],
             writes: [Write::default(); W],
         }
+    }
+
+    fn scan_details<const R: usize, const W: usize>(
+        scratch: &Self::Scratch<R, W>,
+    ) -> Option<stm_spi::ScanDetails> {
+        scratch.counts.snapshot()
     }
 
     fn take_counters<const R: usize, const W: usize>(
@@ -432,8 +441,9 @@ impl<
         reason: ConflictReason,
     ) -> Result<(), Fault> {
         scratch.counts.validation();
+        scratch.counts.call(validation(reason));
         for read in &scratch.reads[..read_len] {
-            scratch.counts.scan();
+            scratch.counts.entry(validation(reason));
             if !read.locked
                 && version::load::<H>(&layout.get(&store.cells, read.slot)?.version) != read.version
             {
@@ -456,6 +466,173 @@ impl<
             );
         }
         self.acquired = 0;
+    }
+
+    #[cfg(feature = "ss-loop-prefetch")]
+    fn predict_slot(
+        &mut self,
+        iteration: u32,
+        row_start: usize,
+        lanes: &[LoopRead],
+        lane: LoopRead,
+    ) -> Option<usize> {
+        let (base, len, index) = match lane {
+            LoopRead::Direct {
+                base,
+                len,
+                start,
+                stride,
+            } => (
+                base,
+                len,
+                start.checked_add(stride.checked_mul(iteration)?)?,
+            ),
+            LoopRead::Indirect {
+                base,
+                len,
+                source,
+                mask,
+            } => {
+                if !matches!(lanes.get(source), Some(LoopRead::Direct { .. })) {
+                    return None;
+                }
+                // The current row holds only earlier, successfully prepared lanes.
+                // Use the tentative value only for address prediction. The body
+                // will still load and validate the source before using its value.
+                let read = self.scratch.reads[row_start..self.end].get(source)?;
+                let cell = self.store.cells.get(read.slot)?;
+                let value = atomic::load::<H>(&cell.value);
+                self.scratch.counts.event(|d| &mut d.predictions);
+                (base, len, value & mask)
+            }
+        };
+        let index = usize::try_from(index).ok()?;
+        if index >= len {
+            return None;
+        }
+        base.checked_add(index)
+    }
+
+    // Keep early returns inside this helper. A partial batch needs the
+    // same validation as a full batch when extending an existing snapshot.
+    #[cfg(feature = "ss-loop-prefetch")]
+    fn prepare_loop_range(&mut self, iterations: core::ops::Range<u32>, lanes: &[LoopRead]) {
+        for iteration in iterations {
+            let row_start = self.end;
+            for &lane in lanes {
+                if self.end == R {
+                    return;
+                }
+                let Some(slot) = self.predict_slot(iteration, row_start, lanes, lane) else {
+                    return;
+                };
+                let Some(cell) = self.store.cells.get(slot) else {
+                    return;
+                };
+                let version = version::load::<H>(&cell.version);
+                if version & LOCKED != 0 {
+                    return;
+                }
+                self.scratch.reads[self.end] = Observation {
+                    slot,
+                    version,
+                    locked: false,
+                };
+                self.end += 1;
+                self.scratch.counts.event(|d| &mut d.loop_prepared);
+            }
+        }
+    }
+
+    // Specialize at the call site so ordinary reads need no runtime policy check.
+    #[inline]
+    fn read_cell<const REREAD: bool, const POSITION: bool>(
+        &mut self,
+        slot: usize,
+        position: usize,
+    ) -> Result<u32, Fault> {
+        let cell = self.layout.get(&self.store.cells, slot)?;
+        let hinted = self.next < self.end && self.scratch.reads[self.next].slot == slot;
+        self.scratch.counts.call(|d| &mut d.pending);
+        if let Some(write) = self.scratch.writes[..self.write_len].iter().find(|w| {
+            self.scratch.counts.entry(|d| &mut d.pending);
+            w.slot == slot
+        }) {
+            self.next += usize::from(hinted);
+            return Ok(write.value);
+        }
+        // A clear bit proves absence. On a collision check the actual slot.
+        let bit = 1u64.wrapping_shl(slot as u32);
+        self.scratch.counts.call(|d| &mut d.slot);
+        let positive = self.seen & bit != 0;
+        // Only the active prefix contains observations. Prefetch entries
+        // and stale entries from previous attempts must never match.
+        let mut reuse = REREAD;
+        let prior = if POSITION
+            && position < self.read_len
+            && let Some(read) = self.scratch.reads.get(position).filter(|r| {
+                self.scratch.counts.entry(|d| &mut d.slot);
+                r.slot == slot
+            }) {
+            self.scratch.counts.event(|d| &mut d.position_hits);
+            reuse = true;
+            Some(read)
+        } else if positive {
+            self.scratch.reads[..self.read_len].iter().find(|r| {
+                self.scratch.counts.entry(|d| &mut d.slot);
+                r.slot == slot
+            })
+        } else {
+            None
+        };
+        let repeated = prior.is_some();
+        self.scratch.counts.slot_result(repeated, positive);
+        if self.read_len == R && !repeated {
+            return Err(Fault::ReadFull);
+        }
+        let version = if hinted {
+            self.scratch.reads[self.next].version
+        } else if reuse && let Some(prior) = prior {
+            // No snapshot extension: the original version spans the earlier
+            // common point and must still match after loading the value.
+            // A mismatched prefetch invalidates the entire remaining tail.
+            self.end = 0;
+            self.scratch.counts.event(|d| &mut d.rereads);
+            prior.version
+        } else {
+            // Even reads with pending writes must span this new version load.
+            self.end = 0;
+            let version = version::load::<H>(&cell.version);
+            Self::validate(
+                &self.layout,
+                self.store,
+                self.scratch,
+                self.read_len,
+                ConflictReason::Read,
+            )?;
+            version
+        };
+        let value = atomic::candidate::<H>(slot, &cell.value);
+        if version & LOCKED != 0 || version::load::<H>(&cell.version) != version {
+            self.scratch.conflict = slot;
+            return Err(Fault::Conflict(ConflictReason::Read));
+        }
+        if D::ENABLED && hinted {
+            self.scratch.counts.event(|d| &mut d.prefetched);
+        }
+        if !repeated {
+            if !hinted || self.read_len != self.next {
+                self.scratch.reads[self.read_len] = Observation {
+                    slot,
+                    version,
+                    locked: false,
+                };
+            }
+            self.read_len += 1;
+            self.seen |= bit;
+        }
+        self.next += usize::from(hinted);
+        Ok(value)
     }
 }
 
@@ -502,66 +679,86 @@ impl<
         }
     }
 
-    #[inline]
-    fn read(&mut self, slot: usize) -> Result<u32, Fault> {
-        let cell = self.layout.get(&self.store.cells, slot)?;
-        let hinted = self.next < self.end && self.scratch.reads[self.next].slot == slot;
-        if let Some(write) = self.scratch.writes[..self.write_len].iter().find(|w| {
-            self.scratch.counts.scan();
-            w.slot == slot
-        }) {
-            self.next += usize::from(hinted);
-            return Ok(write.value);
+    #[cfg(feature = "ss-loop-prefetch")]
+    fn prefetch_loop(&mut self, iterations: core::ops::Range<u32>, lanes: &[LoopRead]) {
+        if L::SEGMENTED
+            || self.write_len != 0
+            || self.next < self.end
+            || lanes.is_empty()
+            || iterations.is_empty()
+        {
+            return;
         }
-        // A clear bit proves absence. On a collision check the actual slot.
-        let bit = 1u64.wrapping_shl(slot as u32);
-        let repeated = self.seen & bit != 0
-            && self.scratch.reads[..self.read_len].iter().any(|r| {
-                self.scratch.counts.scan();
-                r.slot == slot
-            });
-        if self.read_len == R && !repeated {
-            return Err(Fault::ReadFull);
-        }
-        let version = if hinted {
-            self.scratch.reads[self.next].version
-        } else {
-            // Even reads with pending writes must span this new version load.
+        if iterations.start == 0 {
+            if self.read_len != 0 {
+                return;
+            }
+            self.next = 0;
             self.end = 0;
-            let version = version::load::<H>(&cell.version);
-            Self::validate(
+        } else {
+            let offset = usize::try_from(iterations.start)
+                .ok()
+                .and_then(|start| start.checked_mul(lanes.len()));
+            if self.read_len == 0
+                || self.read_len > self.next
+                || self.next != self.end
+                || offset != Some(self.next)
+            {
+                return;
+            }
+        }
+
+        self.prepare_loop_range(iterations, lanes);
+        if self.read_len != 0 && self.end > self.next {
+            // Every successful new read must span the end of this batch.
+            // Recheck the old observations after sampling all new versions.
+            let conflict = self.scratch.conflict;
+            self.scratch.counts.event(|d| &mut d.loop_extensions);
+            if Self::validate(
                 &self.layout,
                 self.store,
                 self.scratch,
                 self.read_len,
                 ConflictReason::Read,
-            )?;
-            version
-        };
-        let value = atomic::candidate::<H>(slot, &cell.value);
-        if version & LOCKED != 0 || version::load::<H>(&cell.version) != version {
-            self.scratch.conflict = slot;
-            return Err(Fault::Conflict(ConflictReason::Read));
-        }
-        if !repeated {
-            if !hinted || self.read_len != self.next {
-                self.scratch.reads[self.read_len] = Observation {
-                    slot,
-                    version,
-                    locked: false,
-                };
+            )
+            .is_err()
+            {
+                // A speculative failure must not decide the body's outcome.
+                self.scratch.conflict = conflict;
+                self.end = self.next;
             }
-            self.read_len += 1;
-            self.seen |= bit;
         }
-        self.next += usize::from(hinted);
-        Ok(value)
+    }
+
+    #[inline]
+    fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+        self.read_cell::<{ crate::SS_REREAD }, false>(slot, 0)
+    }
+
+    #[inline]
+    fn read_revisit(&mut self, slot: usize) -> Result<u32, Fault> {
+        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, false>(slot, 0)
+    }
+
+    #[cfg(feature = "ss-position")]
+    #[inline]
+    fn read_prefix_len(&self) -> usize {
+        self.read_len
+    }
+
+    #[cfg(feature = "ss-position")]
+    #[inline]
+    fn read_revisit_next(&mut self, slot: usize, cursor: &mut usize) -> Result<u32, Fault> {
+        let position = *cursor;
+        *cursor = position.saturating_add(1);
+        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, true>(slot, position)
     }
 
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
         self.layout.get(&self.store.cells, slot)?;
+        self.scratch.counts.call(|d| &mut d.pending);
         if let Some(write) = self.scratch.writes[..self.write_len].iter_mut().find(|w| {
-            self.scratch.counts.scan();
+            self.scratch.counts.entry(|d| &mut d.pending);
             w.slot == slot
         }) {
             write.value = value;
@@ -574,13 +771,14 @@ impl<
             .ok_or(Fault::WriteFull)?;
         // A pending blind write cannot subsequently enter the read set.
         let bit = 1u64.wrapping_shl(slot as u32);
+        self.scratch.counts.call(|d| &mut d.link);
         let read = if self.seen & bit == 0 {
             usize::MAX
         } else {
             self.scratch.reads[..self.read_len]
                 .iter()
                 .position(|r| {
-                    self.scratch.counts.scan();
+                    self.scratch.counts.entry(|d| &mut d.link);
                     r.slot == slot
                 })
                 .unwrap_or(usize::MAX)

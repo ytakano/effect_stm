@@ -22,7 +22,8 @@ impl VersionGroups for Cyclic {
 struct Identity;
 impl VersionGroups for Identity {}
 
-type B = GroupedSsStmWithCounters<Pairs>;
+// Exercise the compiled index configuration even in tiny fixtures.
+type B = GroupedSsStmWithCountersFor<Pairs, true>;
 const READ: Fault = Fault::Conflict(ConflictReason::Read);
 const LOCK: Fault = Fault::Conflict(ConflictReason::WriteLock);
 const VALIDATION: Fault = Fault::Conflict(ConflictReason::Validation);
@@ -162,6 +163,7 @@ fn stale_sibling_is_never_hidden_by_an_own_lock_even_for_an_earlier_blind_write(
 
 #[test]
 fn both_bit_filters_require_exact_matches_and_read_only_needs_no_final_pass() {
+    type B = GroupedSsStmWithCounters<Pairs>;
     let db = B::init([2; 65]);
     let mut scratch = B::scratch::<2, 0>();
     let mut tx = B::begin(&db, &mut scratch).unwrap();
@@ -191,7 +193,7 @@ fn candidate_checks_detect_changes_to_a_sibling_before_returning_the_value() {
             }
         }
     }
-    type T = Engine<Race, Pairs, Counts>;
+    type T = Engine<Race, Pairs, Counts, index::Selected<true>>;
     let mut scratch = T::scratch::<2, 1>();
     let mut tx = T::begin(&DB, &mut scratch).unwrap();
     assert_eq!(tx.read(1), Ok(1));
@@ -290,7 +292,7 @@ fn lock_order_follows_heads_and_publication_follows_final_validation() {
         // A logical sort would split head 1 around the write to slot 3.
         const FIXED: &'static [(usize, usize)] = &[(2, 1), (4, 1)];
     }
-    type T = Engine<Trace, Interleaved, Counts>;
+    type T = Engine<Trace, Interleaved, Counts, index::Selected<true>>;
     let db = T::init([1; 5]);
     db.cells[1].version.store(4, SeqCst);
     db.cells[3].version.store(8, SeqCst);
@@ -337,7 +339,7 @@ fn group_ceiling_is_shared_by_siblings_and_rebase_preserves_the_last_success() {
         const COUNTER_LIMIT: u64 = 2;
         fn step(_: Step) {}
     }
-    type T = Engine<Tiny, Pairs, Counts>;
+    type T = Engine<Tiny, Pairs, Counts, index::Selected<true>>;
     let mut db = T::init([1, 2, 3]);
     let mut scratch = B::scratch::<2, 2>();
     let mut tx = T::begin(&db, &mut scratch).unwrap();
@@ -467,7 +469,7 @@ fn blind_cas_lost_after_sampling_releases_the_acquired_prefix() {
             }
         }
     }
-    type T = Engine<Race, Pairs, Counts>;
+    type T = Engine<Race, Pairs, Counts, index::Selected<true>>;
     DB.cells[3].version.store(2, SeqCst);
     let mut scratch = T::scratch::<0, 3>();
     let mut tx = T::begin(&DB, &mut scratch).unwrap();
@@ -577,7 +579,7 @@ fn grouped_scratch_matches_per_cell_storage_for_reads_and_writes() {
             size_of::<<crate::SsStm as Backend>::Scratch<R, W>>(),
         );
         assert_eq!(
-            size_of::<<B as Backend>::Scratch<R, W>>(),
+            size_of::<<GroupedSsStmWithCounters<Pairs> as Backend>::Scratch<R, W>>(),
             size_of::<<crate::SsStmWithCounters as Backend>::Scratch<R, W>>(),
         );
     }
@@ -775,7 +777,7 @@ fn a_writer_between_hint_samples_prevents_observing_the_old_prefix() {
             }
         }
     }
-    type T = Engine<Race, Pairs, Counts>;
+    type T = Engine<Race, Pairs, Counts, index::Selected<true>>;
     let mut scratch = T::scratch::<3, 0>();
     let mut tx = T::begin(&DB, &mut scratch).unwrap();
     tx.prefetch_reads(&[1, 2, 3]);
@@ -805,7 +807,7 @@ fn hinted_sibling_uses_the_original_observation_when_its_own_hint_was_busy() {
             }
         }
     }
-    type T = Engine<Race, Pairs, Counts>;
+    type T = Engine<Race, Pairs, Counts, index::Selected<true>>;
     let mut scratch = T::scratch::<2, 1>();
     let mut tx = T::begin(&DB, &mut scratch).unwrap();
     tx.prefetch_reads(&[1, 2]);
@@ -850,7 +852,7 @@ mod segmented {
         const NODE_HEADS: &'static [usize] = &[0, 1, 2, 2, 4];
     }
 
-    type T = GroupedSsStmWithCounters<Nodes>;
+    type T = GroupedSsStmWithCountersFor<Nodes, true>;
     struct Pages<'a>(&'a [[Cell; 5]]);
     impl SegmentGuard<Cell> for Pages<'_> {
         type Cell<'a>
@@ -1166,4 +1168,176 @@ mod segmented {
         assert_eq!(image(&pages[0]), [(1, 0); 5]);
         assert_eq!(image(&pages[1]), [(3, 2), (3, 2), (3, 2), (3, 0), (3, 0)]);
     }
+}
+
+#[test]
+fn only_the_long_grouped_profile_allocates_index_storage() {
+    type Short = GroupedSsStmFor<Pairs, false>;
+    type Long = GroupedSsStmFor<Pairs, true>;
+    let base = size_of::<<GroupedSsStm<Pairs> as Backend>::Scratch<256, 4>>();
+    let tables = usize::from(cfg!(feature = "ss-index-slot"))
+        + usize::from(cfg!(feature = "ss-index-group"));
+    let bytes = if cfg!(feature = "ss-index") {
+        1024
+    } else {
+        512
+    };
+    assert_eq!(size_of::<<Short as Backend>::Scratch<256, 4>>(), base);
+    assert_eq!(
+        size_of::<<Long as Backend>::Scratch<256, 4>>(),
+        base + tables * bytes
+    );
+    assert_eq!(
+        size_of::<<Long as Backend>::Store<32>>(),
+        size_of::<<Short as Backend>::Store<32>>()
+    );
+    assert_eq!(Long::scan_details(&Long::scratch::<0, 0>()), None);
+}
+
+#[test]
+fn grouped_index_requires_both_read_capacity_and_room_for_the_full_hint_tables() {
+    let enabled = cfg!(any(feature = "ss-index-slot", feature = "ss-index-group"));
+    for (reads, writes) in [(853, 0), (255, 512), (255, usize::MAX), (256, 447)] {
+        assert!(!crate::ss_use_index(reads, writes));
+    }
+    for (reads, writes) in [
+        (854, 0),
+        (256, 512),
+        (256, 448),
+        (usize::MAX, 0),
+        (256, usize::MAX),
+        (usize::MAX / 24, 1),
+    ] {
+        assert_eq!(crate::ss_use_index(reads, writes), enabled);
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn grouped_log_sizes_match_the_index_selection_profile() {
+    assert_eq!(size_of::<usize>() + size_of::<Observation>(), 24);
+    assert_eq!(size_of::<Write>() + size_of::<Lock>(), 32);
+    type Selected = GroupedSsStmFor<Pairs, { crate::ss_use_index(256, 448) }>;
+    let base = size_of::<<GroupedSsStm<Pairs> as Backend>::Scratch<256, 448>>();
+    let selected = size_of::<<Selected as Backend>::Scratch<256, 448>>();
+    assert_eq!(
+        base - size_of::<<GroupedSsStm<Pairs> as Backend>::Scratch<0, 0>>(),
+        20_480
+    );
+    assert!((selected - base) * 10 <= 20_480);
+}
+
+#[test]
+fn index_covers_only_consumed_reads_and_survives_branch_restore_until_next_attempt() {
+    let db = B::init([10, 11, 12, 13, 14]);
+    let mut scratch = B::scratch::<2, 1>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    tx.prefetch_reads(&[1, 3]);
+    assert_eq!(tx.read(1), Ok(11));
+    tx.write(2, 42).unwrap();
+    assert_eq!(tx.read(2), Ok(42));
+    assert!(tx.restore_writes(&[]));
+    assert_eq!(tx.read(1), Ok(11));
+    assert_eq!(tx.read(3), Ok(13));
+    assert_eq!(tx.read(2), Err(Fault::ReadFull));
+    tx.abort();
+    assert_eq!(values(&db), [10, 11, 12, 13, 14]);
+    let d = B::scan_details(&scratch).unwrap();
+    assert_eq!((d.slot.calls, d.slot_hits, d.slot_first), (4, 1, 3));
+    assert_eq!((d.group.calls, d.group_hits, d.group_first), (3, 1, 2));
+    assert_eq!((d.slot_collisions, d.group_collisions), (0, 0));
+    assert_eq!(
+        d.slot_filtered,
+        3 * u64::from(cfg!(feature = "ss-index-slot"))
+    );
+    assert_eq!(
+        d.group_filtered,
+        2 * u64::from(cfg!(feature = "ss-index-group"))
+    );
+    assert_eq!(d.slot_hints, u64::from(cfg!(feature = "ss-index")));
+    assert_eq!(d.group_hints, u64::from(cfg!(feature = "ss-index")));
+    assert_eq!(
+        B::take_counters(&mut scratch).unwrap().scanned_entries,
+        Some(d.scanned_entries())
+    );
+    assert_eq!(B::scan_details(&scratch), Some(Default::default()));
+
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(tx.read(1), Ok(11));
+    assert_eq!(tx.read(2), Ok(12));
+    tx.write(1, 21).unwrap();
+    tx.write(1, 22).unwrap();
+    tx.commit().unwrap();
+    let d = B::scan_details(&scratch).unwrap();
+    assert_eq!(
+        (d.slot_hits, d.slot_collisions, d.group_collisions),
+        (0, 0, 0)
+    );
+    assert_eq!((d.slot_first, d.group_first, d.group_hits), (2, 1, 1));
+    assert_eq!((d.link.calls, d.link.entries), (1, 1));
+    assert_eq!((d.pending.calls, d.pending.entries), (4, 1));
+    assert_eq!((d.revalidate.calls, d.finalize.calls), (1, 1));
+    let totals = B::take_counters(&mut scratch).unwrap();
+    assert_eq!(totals.scanned_entries, Some(d.scanned_entries()));
+    assert_eq!(totals.cas_attempts, Some(1));
+    assert_eq!(B::into_values(db), [10, 22, 12, 13, 14]);
+}
+
+#[test]
+fn long_indexed_reads_and_revisits_preserve_group_validation_and_cas_counts() {
+    type T = GroupedSsStmWithCountersFor<Identity, true>;
+    let db = T::init(core::array::from_fn::<_, 256, _>(|i| i as u32));
+    let mut scratch = T::scratch::<256, 4>();
+    for write in [false, true] {
+        let mut tx = T::begin(&db, &mut scratch).unwrap();
+        for i in (0..256).chain((0..256).rev()) {
+            assert_eq!(tx.read(i), Ok(i as u32));
+        }
+        if write {
+            for i in [194, 65, 1, 129] {
+                tx.write(i, 15).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let d = T::scan_details(&scratch).unwrap();
+        assert_eq!(
+            (d.slot_first, d.slot_hits, d.group_first, d.group_hits),
+            (256, 256, 256, 256)
+        );
+        assert_eq!(d.revalidate.entries, 256 * 255 / 2);
+        assert_eq!(d.finalize.entries, 256 * u64::from(write));
+        for (enabled, collisions, filtered, hints) in [
+            (
+                cfg!(feature = "ss-index-slot"),
+                d.slot_collisions,
+                d.slot_filtered,
+                d.slot_hints,
+            ),
+            (
+                cfg!(feature = "ss-index-group"),
+                d.group_collisions,
+                d.group_filtered,
+                d.group_hints,
+            ),
+        ] {
+            if enabled {
+                assert_eq!(collisions + filtered, 256);
+                assert!(filtered > 64);
+            } else {
+                assert_eq!((collisions, filtered), (192, 0));
+            }
+            assert_eq!(hints > 0, cfg!(feature = "ss-index"));
+        }
+        let totals = T::take_counters(&mut scratch).unwrap();
+        assert_eq!(totals.scanned_entries, Some(d.scanned_entries()));
+        assert_eq!(totals.validations, Some(256 + u64::from(write)));
+        assert_eq!(totals.cas_attempts, Some(4 * u64::from(write)));
+    }
+    assert_eq!(
+        T::into_values(db),
+        core::array::from_fn(|i| match i {
+            194 | 65 | 1 | 129 => 15,
+            _ => i as u32,
+        })
+    );
 }

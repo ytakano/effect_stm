@@ -56,8 +56,6 @@ stm_module! {
 
 use crate::model::*;
 use delivery::{Summary, Visit};
-#[cfg(not(feature = "counts"))]
-use effect_stm::__GroupedBackend;
 use effect_stm::prelude::*;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
@@ -279,24 +277,22 @@ impl Problem for Routing {
     }
 
     fn machine(&self, method: &str) -> Box<dyn Machine + '_> {
+        type Engine<M> = Grouped<M, { stm_backends::ss_use_index(R, W) }>;
         #[cfg(not(feature = "counts"))]
-        let (auto, cell, identity, tl2) = (
-            delivery::with_initial,
+        let (cell, tl2) = (
             delivery::with_initial_ungrouped,
-            delivery::Stm::<__GroupedBackend<Identity>>::with_initial,
             delivery::Stm::<Tl2>::with_initial,
         );
         #[cfg(feature = "counts")]
-        let (auto, cell, identity, tl2) = {
+        let (cell, tl2) = {
             use effect_stm::backends::{SsStmWithCounters, Tl2WithCounters};
-            use stm_backends::GroupedSsStmWithCounters;
             (
-                delivery::Stm::<GroupedSsStmWithCounters<delivery::__VersionGroups>>::with_initial,
                 delivery::Stm::<SsStmWithCounters>::with_initial,
-                delivery::Stm::<GroupedSsStmWithCounters<Identity>>::with_initial,
                 delivery::Stm::<Tl2WithCounters>::with_initial,
             )
         };
+        let auto = delivery::Stm::<Engine<delivery::__VersionGroups>>::with_initial;
+        let identity = delivery::Stm::<Engine<Identity>>::with_initial;
         match method {
             "direct" => Box::new(Direct::new(self)),
             "ss-auto" => self.stm_machine("ss-auto", auto),
@@ -489,7 +485,7 @@ impl<B: Backend> Machine for Tx<B> {
                 .unwrap();
             let outcome = call.run(&mut cx, policy);
             #[cfg(feature = "counts")]
-            crate::model::record(cx.take_counters().unwrap());
+            record(cx.scan_details(), cx.take_counters().unwrap());
             decision(outcome.into())
         })
     }

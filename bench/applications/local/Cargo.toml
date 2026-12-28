@@ -8,7 +8,12 @@ license = "MIT"
 publish = false
 
 [features]
-counts = ["dep:stm-backends"]
+counts = []
+ss-reread = ["stm-backends/ss-reread"]
+ss-index-slot = ["stm-backends/ss-index-slot"]
+ss-index-group = ["stm-backends/ss-index-group"]
+ss-index-both = ["stm-backends/ss-index-both"]
+ss-index = ["stm-backends/ss-index"]
 
 [dependencies]
 app-instruments = { path = "../instruments" }
@@ -16,4 +21,4 @@ effect-stm = { path = "../../../crates/effect-stm", features = ["tl2"] }
 nix = { version = "0.31", features = ["sched"] }
 serde_json = "1"
 sha2 = "0.11"
-stm-backends = { path = "../../../crates/stm-backends", features = ["version-groups"], optional = true }
+stm-backends = { path = "../../../crates/stm-backends", features = ["version-groups"] }

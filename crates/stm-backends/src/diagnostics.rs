@@ -18,13 +18,14 @@ impl Diagnostics for () {
 }
 
 #[derive(Default)]
-pub struct Counts {
+pub struct Counts<T = ()> {
+    _detail: T,
     cas: u64,
     validations: u64,
     scans: u64,
 }
 
-impl Diagnostics for Counts {
+impl<T: Default + Send + Sync + 'static> Diagnostics for Counts<T> {
     const ENABLED: bool = true;
 
     #[inline]
@@ -49,5 +50,92 @@ impl Diagnostics for Counts {
             validations: Some(counts.validations),
             scanned_entries: Some(counts.scans),
         })
+    }
+}
+
+#[cfg(feature = "ss-stm")]
+pub mod ss {
+    use stm_spi::{ConflictReason, ScanCount, ScanDetails};
+
+    pub type Counts = super::Counts<ScanDetails>;
+
+    #[inline]
+    fn increment(n: &mut u64) {
+        *n = n.saturating_add(1);
+    }
+
+    pub trait Diagnostics: super::Diagnostics {
+        fn snapshot(&self) -> Option<ScanDetails> {
+            None
+        }
+
+        fn detail(&mut self, _update: impl FnOnce(&mut ScanDetails)) {}
+
+        #[inline]
+        fn call(&mut self, site: impl FnOnce(&mut ScanDetails) -> &mut ScanCount) {
+            self.detail(|d| increment(&mut site(d).calls));
+        }
+
+        #[inline]
+        fn entry(&mut self, site: impl FnOnce(&mut ScanDetails) -> &mut ScanCount) {
+            self.scan();
+            self.detail(|d| increment(&mut site(d).entries));
+        }
+
+        #[inline]
+        fn slot_result(&mut self, hit: bool, positive: bool) {
+            self.detail(|d| {
+                if hit {
+                    increment(&mut d.slot_hits);
+                } else {
+                    increment(&mut d.slot_first);
+                    if positive {
+                        increment(&mut d.slot_collisions);
+                    }
+                }
+            });
+        }
+
+        #[cfg(feature = "version-groups")]
+        #[inline]
+        fn group_result(&mut self, hit: bool, positive: bool) {
+            self.detail(|d| {
+                if hit {
+                    increment(&mut d.group_hits);
+                } else {
+                    increment(&mut d.group_first);
+                    if positive {
+                        increment(&mut d.group_collisions);
+                    }
+                }
+            });
+        }
+
+        #[inline]
+        fn event(&mut self, field: impl FnOnce(&mut ScanDetails) -> &mut u64) {
+            self.detail(|d| increment(field(d)));
+        }
+    }
+
+    pub fn validation(reason: ConflictReason) -> impl FnOnce(&mut ScanDetails) -> &mut ScanCount {
+        move |d| {
+            if reason == ConflictReason::Read {
+                &mut d.revalidate
+            } else {
+                &mut d.finalize
+            }
+        }
+    }
+
+    impl Diagnostics for () {}
+    impl Diagnostics for Counts {
+        fn snapshot(&self) -> Option<ScanDetails> {
+            Some(self._detail)
+        }
+
+        #[inline]
+        fn detail(&mut self, update: impl FnOnce(&mut ScanDetails)) {
+            update(&mut self._detail);
+        }
     }
 }

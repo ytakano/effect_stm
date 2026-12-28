@@ -81,3 +81,33 @@ STM は初回を含めて最大 8 試行。直接・逐次版は各要求を 1 �
   時計検査に失敗した場合は `clock_failure` を残し、他に失敗がなければ `status=clock_error` とする。
   検査を通過した場合だけ全要求の `latency_ns` と成功分の `successful_latency_ns` を出力する。
   p50・p99 は昇順で 1 始まりの `ceil(標本数 × p / 100)` 番目。標本がなければ null。
+
+## SS-STM の走査内訳
+
+[最適化計画](../../../plan/local_search_optimization.md)の新しい測定行は、通常版と計数版の両方で
+`ss_variant` にビルド時の選択、`ss_index_effective` に実際の表の構成を記録する。
+既定は `baseline`。Cargo 機能 `ss-reread` は `reread`、`ss-index` は `index`、併用は `combined`。
+表だけの試作には `ss-index-slot`、`ss-index-group`、`ss-index-both` を使う。
+実効値は `none`、`slot`、`group`、`both`、`hints` のいずれかで、
+セル別版と短い読取ログでは表を使わない。版共有版は R ≥ 256 かつ 24R + 32W ≥ 20,480 のときに表を使う。
+[対比較の手順](../optimization/README.md)を参照。版の共有範囲は `groups` と `group_words` に残す。
+[検査器](check.py)に `expected_variant` を渡すと欠落や取り違えも拒否する。
+旧形式の記録は元の検証回数の式で再検査できる。
+
+`counts` を加えたビルドでは SS の各要求で `scanned_entries` と
+[6 箇所の計数](src/model/metrics.rs)の合計を照合してから集計する。
+`counters.scans` の `slot` は論理セル、`group` は版の代表、`pending` は仮書込み、
+`link` は書込先の対応付け、`revalidate` は読取中の検証、`finalize` は最終検証を指す。
+`_calls` は空のログやマスクによる不在判定も含む呼出数、`_entries` は位置ヒントの照合も含む走査項目数。
+`_hits` は既読、`_first` は初見、`_collisions` はマスクが陽性だった初見、
+`_filtered` は大きな表で不在と分かった数、`_hints` は位置ヒントの命中数。
+`rereads` はセル別版で全体再検証を省いた再読数。新形式の計数結果では
+[集計器](report.py)が合計と要求あたりの値を `scans.csv` に出力する。
+
+競合のない成功要求では、改善を採用した場合を I = 1、棄却した場合を I = 0 とする。
+無線の検証回数はセル別で `1 + dC + I`、再読省略時と恒等表で `1 + d + I`、CAS はいずれも I 回。
+配送は帰庫を含む区間数を h、交換案の異なる距離表添字数を D とし、
+自動版の検証回数は `2h + 4 + D + I`、恒等表と再読を省いたセル別版は `6h + 4 + D + I`、
+従来のセル別版は `10h + I`。CAS は自動版で 4I 回、他の SS では 10I 回。
+[独立した逐次計算](routing_oracle.py)で初期状態と提案列を復元し、棄却案も含めて D を求め、
+各改善量のハッシュ、初見数、検証回数、確定時に調べた項目数を照合する。

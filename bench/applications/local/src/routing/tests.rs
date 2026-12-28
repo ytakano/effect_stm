@@ -222,7 +222,7 @@ fn partial_exchange_failure_and_reuse() {
 #[test]
 fn cas_and_validation_counts_for_improvement_and_rejection() {
     use effect_stm::backends::{SsStmWithCounters, Tl2WithCounters};
-    use stm_backends::GroupedSsStmWithCounters;
+    type Counted<M> = Grouped<M, { stm_backends::ss_use_index(R, W) }>;
 
     fn arcs(plan: &Plan, j: Job) -> u64 {
         let mut seen = std::collections::BTreeSet::new();
@@ -252,7 +252,27 @@ fn cas_and_validation_counts_for_improvement_and_rejection() {
                 delivery::exchange::bind(&db, j.a, j.b, u, v, p.len as u32 + 1, EMPTY).unwrap();
             let outcome = decision(call.run(&mut cx, policy).into());
             assert_eq!(outcome, Outcome::done(expected), "{}", B::ID);
+            let details = cx.scan_details();
             let c = cx.take_counters().unwrap();
+            if let Some(s) = details {
+                assert_eq!(cx.scan_details().unwrap(), Default::default());
+                assert_eq!(c.scanned_entries, Some(s.scanned_entries()));
+                assert_eq!(s.finalize.calls, u64::from(expected > 0));
+                assert_eq!(s.revalidate.calls, validations);
+                assert_eq!(s.slot.calls, 10 * (p.len as u64 + 1));
+                if s.group.calls > 0 {
+                    assert_eq!(s.group_first, validations);
+                    assert_eq!(s.revalidate.entries, validations * (validations - 1) / 2);
+                    if stm_backends::ss_use_index(R, W) {
+                        assert!(s.slot_filtered + s.group_filtered > 0);
+                    }
+                } else if stm_backends::SS_REREAD {
+                    assert_eq!(s.slot_first, validations);
+                    assert_eq!(s.rereads, s.slot_hits);
+                }
+            } else {
+                assert_eq!(B::ID, Tl2WithCounters::ID);
+            }
             let committed = u64::from(expected > 0);
             assert_eq!(c.cas_attempts, Some(cas * committed), "{}", B::ID);
             assert_eq!(c.validations, Some(validations + committed), "{}", B::ID);
@@ -272,15 +292,14 @@ fn cas_and_validation_counts_for_improvement_and_rejection() {
                 .unwrap();
             let h = len as u64 + 1;
             let d = [arcs(&oracle, j), arcs(&p.start, j)];
-            check::<GroupedSsStmWithCounters<delivery::__VersionGroups>>(
-                &p,
-                j,
-                gain,
-                4,
-                d.map(|n| 2 * h + 4 + n),
-            );
-            check::<SsStmWithCounters>(&p, j, gain, 10, [10 * h; 2]);
-            check::<GroupedSsStmWithCounters<Identity>>(&p, j, gain, 10, d.map(|n| 6 * h + 4 + n));
+            check::<Counted<delivery::__VersionGroups>>(&p, j, gain, 4, d.map(|n| 2 * h + 4 + n));
+            let reads = if stm_backends::SS_REREAD {
+                d.map(|n| 6 * h + 4 + n)
+            } else {
+                [10 * h; 2]
+            };
+            check::<SsStmWithCounters>(&p, j, gain, 10, reads);
+            check::<Counted<Identity>>(&p, j, gain, 10, d.map(|n| 6 * h + 4 + n));
             check::<Tl2WithCounters>(&p, j, gain, 11, [0; 2]);
         }
     });

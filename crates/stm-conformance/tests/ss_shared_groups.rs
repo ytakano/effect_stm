@@ -11,7 +11,7 @@ use std::{
 };
 use stm::{Backend, BranchWrites, ConflictReason, Fault, Policy, containers::Failure};
 use stm_backends::{
-    GroupedSsStm, GroupedSsStmWithCounters, SsStm, SsStmWithCounters,
+    GroupedSsStm, GroupedSsStmWithCounters, GroupedSsStmWithCountersFor, SsStm, SsStmWithCounters,
     model::{FixedFixture, Observer, Step},
 };
 use stm_spi::VersionGroups;
@@ -471,6 +471,13 @@ stm::stm_module! {
             0
         }
 
+        pub transaction add(i: u32, delta: u32) -> u32 {
+            let old = read(right[i]) + read(left[i]);
+            write(left[i], delta);
+            write(right[i], read(right[i]) + delta);
+            old
+        }
+
         pub transaction scan(n: u32) -> u32 {
             for i in 0..bounded(n, 2) {
                 if read(right[i]) != 0 { return i; }
@@ -480,6 +487,39 @@ stm::stm_module! {
             n
         }
     }
+}
+
+#[test]
+fn overflow_after_a_reread_preserves_both_words_and_resets_diagnostics() {
+    use pass_rows::*;
+    fn exercise<B: Backend>(grouped: bool) {
+        let db = Stm::<B>::new().unwrap();
+        let mut cx = Context::<B>::new();
+        let policy = Policy::max_attempts(2).unwrap();
+        assert_eq!(
+            change::bind(&db, 0).unwrap().run(&mut cx, policy).result,
+            Ok(0)
+        );
+        cx.take_counters().unwrap();
+        let call = add::bind(&db, 0, u32::MAX).unwrap();
+        let report = call.run(&mut cx, policy);
+        assert_eq!(report.result, Err(Failure::Stm(Fault::Arithmetic)));
+        assert_eq!((report.attempts, report.conflicts), (1, 0));
+        let d = cx.scan_details().unwrap();
+        assert_eq!((d.slot_first, d.slot_hits), (2, 1));
+        assert_eq!(d.rereads, u64::from(!grouped && stm_backends::SS_REREAD));
+        assert_eq!(d.group_hits, if grouped { 2 } else { 0 });
+        let totals = cx.take_counters().unwrap();
+        assert_eq!(totals.scanned_entries, Some(d.scanned_entries()));
+        assert_eq!(totals.cas_attempts, Some(0));
+        assert_eq!(cx.scan_details(), Some(Default::default()));
+        let next = add::bind(&db, 0, 2).unwrap();
+        assert_eq!(next.run_metered(&mut cx, policy).result, Ok(7));
+        let final_values = db.into_values();
+        assert_eq!((final_values.left, final_values.right), ([2, 0], [6, 0]));
+    }
+    exercise::<SsStmWithCounters>(false);
+    exercise::<GroupedSsStmWithCountersFor<__VersionGroups, true>>(true);
 }
 
 #[test]
@@ -493,7 +533,8 @@ fn a_conflict_during_a_bounded_pass_discards_earlier_rows_and_retries() {
         }
     }
     use pass_rows::*;
-    type B = <GroupedSsStm<__VersionGroups> as FixedFixture>::Instrumented<PauseOnSecond>;
+    type Counted = GroupedSsStmWithCountersFor<__VersionGroups, true>;
+    type B = <Counted as FixedFixture>::Instrumented<PauseOnSecond>;
     assert_eq!(heads::<__VersionGroups, 4>(), [0, 1, 0, 1]);
     let db = Stm::<B>::new().unwrap();
     thread::scope(|scope| {
@@ -509,6 +550,15 @@ fn a_conflict_during_a_bounded_pass_discards_earlier_rows_and_retries() {
                 (report.result, report.attempts, report.conflicts),
                 (Ok(1), 2, 1)
             );
+            let d = cx.scan_details().unwrap();
+            assert_eq!((d.slot_first, d.group_first), (4, 4));
+            assert_eq!((d.slot_hits, d.group_hits), (0, 0));
+            assert_eq!((d.slot_collisions, d.group_collisions), (0, 0));
+            assert_eq!(
+                cx.take_counters().unwrap().scanned_entries,
+                Some(d.scanned_entries())
+            );
+            assert_eq!(cx.scan_details(), Some(Default::default()));
             assert_eq!(call.run(&mut cx, policy()).result, Ok(0));
         });
         paused.recv_timeout(Duration::from_secs(10)).unwrap();

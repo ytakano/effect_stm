@@ -1,0 +1,156 @@
+:root {
+  color-scheme: light;
+  --ink: #122d38;
+  --quiet: #506674;
+  --ink2: #0e3941;
+  --teal: #006851;
+  --rust: #9f3621;
+  --ochre: #865500;
+  --line: #d2dfdf;
+  --paper: #f4f7f6;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+* { box-sizing: border-box }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 16px/1.8 "Noto Sans JP","Noto Sans CJK JP","Yu Gothic",Meiryo,sans-serif;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+main, .wrap { width: min(calc(100% - 64px), 1160px); margin: auto }
+a { color: #006358; text-decoration-thickness: 1px; text-underline-offset: .2em }
+a:hover { text-decoration-thickness: 2px }
+:focus-visible { outline: 3px solid #d68816; outline-offset: 3px }
+.skip { position: absolute; top: -100px; background: #fff; padding: .8rem }
+.skip:focus { top: 0; z-index: 3 }
+header { color: #fff; background: var(--ink2); padding: 28px 0 44px }
+.mast, nav .wrap, .footline, .flexline {
+  display: flex; gap: 16px; align-items: center; justify-content: space-between; flex-wrap: wrap
+}
+.mast { color: #d2ebe4; padding-bottom: 21px; border-bottom: 1px solid #4d6c70; font-size: .88rem }
+.mast a { color: white }
+.brand { font: 700 1.02rem var(--mono); letter-spacing: .03em }
+h1, h2, h3, p { margin: 0 }
+h1 { font-size: clamp(1.8rem, 3.4vw, 3.1rem); letter-spacing: -.035em; margin: 28px 0 14px; line-height: 1.35 }
+header p { max-width: 56em; color: #e8f5f3; font-size: 1.04rem }
+.eyebrow, .num, .run { font-family: var(--mono); font-size: .85rem; letter-spacing: .04em }
+.eyebrow { display: block; color: #90e6cc; margin-bottom: 10px; font-weight: bold }
+nav { background: #fff; border-bottom: 1px solid var(--line) }
+nav .wrap { justify-content: flex-start; gap: 6px 30px; padding: 13px 0 }
+nav a { font-size: .92rem; text-decoration: none; font-weight: 650; padding: 2px 0 }
+nav a:hover { text-decoration: underline }
+section { scroll-margin-top: 12px; margin-top: 44px }
+h2 { font-size: clamp(1.36rem, 2.3vw, 1.85rem); line-height: 1.5; margin-bottom: 12px; letter-spacing: -.018em }
+h2 .num { color: var(--teal); vertical-align: .18em; margin-right: 13px; border-top: 2px solid; padding-top: 4px }
+h3 { margin: 25px 0 8px; font-size: 1.1rem; line-height: 1.55 }
+p { max-width: 65em }
+p + p { margin-top: .6rem }
+.note, figcaption, .muted { color: var(--quiet); font-size: .9rem }
+.note, figcaption { margin-top: 12px }
+strong { color: #0e5148 }
+code { font: .9em var(--mono); background: #e2ebe9; padding: 2px 4px; border-radius: 3px }
+.box, .scroll, details {
+  background: #fff; border: 1px solid var(--line); border-radius: 10px; margin-top: 18px
+}
+.box { padding: 22px 25px }
+.box > h3:first-child { margin-top: 0 }
+.grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 18px }
+figure { margin: 0 }
+.axis, .bar { position: relative; height: 25px; font: .77rem var(--mono); color: var(--quiet) }
+.axis { margin: 21px 0 0; border-top: 1px solid #b7c7c8 }
+.axis span { position: absolute; top: 6px; transform: translateX(-50%) }
+.axis span:first-child { transform: none }
+.axis span:last-child { transform: translateX(-100%) }
+.bar { background: #f1f5f5; margin-top: 4px; border-radius: 3px }
+.bar i { position: absolute; height: 7px; top: 9px; min-width: 2px; border-radius: 3px; background: #398f87 }
+.bar b { position: absolute; width: 11px; height: 11px; margin-left: -5.5px; border-radius: 50%; top: 7px; background: #113b4b }
+.bar .threshold, .bar .parity { position: absolute; height: 100%; width: 0; border-left: 2px dashed #af632f }
+.bar .parity { border-left: 1px solid #8ea7ac }
+.plot { margin-top: 13px }
+.plot .flexline { gap: 0 12px; font-size: .91rem; font-weight: 550 }
+.interval { white-space: nowrap; font: .86rem var(--mono) }
+.interval small { font-size: .8rem; color: var(--quiet) }
+.scroll { max-width: 100%; overflow: auto; scroll-padding-left: 8rem }
+table { width: 100%; border-spacing: 0; font-size: .91rem; white-space: nowrap; line-height: 1.62 }
+caption { font-size: .96rem; font-weight: 650; text-align: left; padding: 14px; white-space: normal }
+th, td { padding: 10px 13px; border-bottom: 1px solid #e2eaea; text-align: right }
+th { color: var(--ink); background: #edf3f2; font-weight: 600 }
+thead th { font-size: .84rem; vertical-align: bottom }
+th:first-child, td:first-child, .left { text-align: left }
+tbody tr:last-child > * { border-bottom: none }
+tbody th { background: white }
+tbody tr:hover > * { background: #ecf8f4 }
+.sticky th:first-child { position: sticky; z-index: 1; left: 0; border-right: 1px solid #dae3e1 }
+.badge { display: inline-block; padding: 2px .56em; font-weight: 650; font-size: .83rem; border-radius: 4px }
+.pass { color: var(--teal); background: #def2ea }
+.hold { color: var(--ochre); background: #fff1cf }
+.reject { color: var(--rust); background: #ffebe4 }
+.badnum { color: var(--rust); font-weight: 700 }
+.callout { margin-top: 18px; padding: 13px 20px; background: #e4f2ec; border-left: 4px solid var(--teal) }
+ol, ul { padding-left: 1.45rem; margin: 12px 0 }
+li + li { margin-top: .55rem }
+form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end }
+label { display: grid; gap: 3px; color: var(--quiet); font-size: .84rem; font-weight: 600 }
+select, button {
+  border: 1px solid #91a8a7; border-radius: 5px; min-height: 41px; padding: 7px 9px;
+  color: var(--ink); font: inherit; font-size: .92rem; line-height: 1.4; background: #fff
+}
+button { cursor: pointer; border-color: var(--teal); color: var(--teal); font-weight: 600 }
+button:hover { background: #e5f3ef }
+#count { display: block; color: var(--teal); font-weight: 650; margin-top: 12px }
+#matrix { max-height: 75vh; margin-top: 8px }
+#matrix thead th { position: sticky; top: 0; z-index: 2 }
+#matrix thead th:first-child { z-index: 3 }
+#matrix small { display: block }
+#matrix .muted { font-size: .79rem; font-weight: 400 }
+#matrix .metric { font: .88rem/1.6 var(--mono) }
+#matrix .metric small { font-size: .75rem }
+#matrix .primary { border-left: 4px solid var(--teal) }
+#matrix tr:not([hidden]):hover .primary { background: #e4f2ec }
+input[type=range] { width: 100%; accent-color: #006851 }
+.range { margin-top: 12px; grid-template-columns: auto 1fr; align-items: center; gap: 14px; font-size: 1rem }
+#words-label { min-width: 8em; color: var(--teal) }
+.rules li { margin-bottom: 8px }
+summary { cursor: pointer; color: #005f53; font-weight: 650; padding: 14px 18px }
+details[open] { padding: 0 18px 18px }
+details[open] summary { padding-inline: 0 }
+footer { margin-top: 48px; border-top: 1px solid var(--line); padding: 24px 0 42px; font-size: .9rem }
+.files { display: flex; flex-wrap: wrap; gap: 8px 18px; padding-top: 12px; font-size: .9rem }
+[hidden] { display: none !important }
+@media (max-width: 950px) {
+  .grid { grid-template-columns: minmax(0,1fr); gap: 0 }
+  main, .wrap { width: min(calc(100% - 40px), 780px) }
+  nav .wrap { gap: 4px 22px }
+}
+@media (max-width: 620px) {
+  main, .wrap { width: calc(100% - 30px) }
+  header { padding: 22px 0 26px }
+  .mast { gap: 8px; padding-bottom: 16px }
+  h1 { margin-top: 24px }
+  header p { font-size: .97rem }
+  nav .wrap { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px 10px }
+  nav a { font-size: .84rem }
+  section { margin-top: 31px }
+  .box { padding: 16px 14px }
+  .plot .flexline { font-size: .85rem }
+  .interval { font-size: .79rem }
+  .interval small { font-size: .73rem }
+  th, td { padding: 9px 10px; font-size: .83rem }
+  .range { grid-template-columns: 1fr; gap: 5px }
+  form label { flex: 1 1 42%; min-width: 0 }
+  form select { width: 100%; min-width: 0 }
+  .sticky th:first-child { position: static }
+  #matrix th:first-child { max-width: 8rem; white-space: normal }
+}
+@media print {
+  body { background: white; font-size: 10pt }
+  main, .wrap { width: 100% }
+  .scroll, #matrix { overflow: visible; max-height: none }
+  nav, form, .skip, .range input { display: none }
+  section { break-inside: auto }
+  tr, .plot, h2, h3 { break-inside: avoid }
+  th, td, #matrix .metric, #matrix .metric small { white-space: normal; font-size: 7pt; padding: 2px }
+  .sticky th:first-child, #matrix thead th { position: static }
+}

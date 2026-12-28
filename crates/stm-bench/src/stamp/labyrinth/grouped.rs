@@ -97,12 +97,14 @@ const _: () = assert!(
         && tx::stage::K <= BUDGET
 );
 
-type Engine = stm_backends::GroupedSsStm<tx::__VersionGroups>;
+const INDEX: bool = stm_backends::ss_use_index(3 * WORDS, WORDS);
+type Engine = stm_backends::GroupedSsStmFor<tx::__VersionGroups, INDEX>;
+type CountedEngine = stm_backends::GroupedSsStmWithCountersFor<tx::__VersionGroups, INDEX>;
 
 // The compiler sums both passes. Each pass uses the same two candidate
 // words and grid word per pair. Repeated logical reads share a log slot,
 // so even a full-length path fits the original R=648, W=216 capacities.
-type Scratch = tx::Context<Engine, { 3 * WORDS }, WORDS>;
+type Scratch<B = Engine> = tx::Context<B, { 3 * WORDS }, WORDS>;
 
 pub(in crate::stamp) fn coverage() -> (usize, usize) {
     super::super::group_coverage::<tx::__VersionGroups, { tx::FIXED_CELLS }>()
@@ -127,12 +129,20 @@ fn candidate(words: &[u32]) -> tx::Block {
     }
 }
 
-struct Shared<'a> {
-    db: &'a tx::Stm<Engine>,
-    cx: Scratch,
+struct Shared<'a, B: Backend> {
+    db: &'a tx::Stm<B>,
+    cx: Scratch<B>,
 }
 
-impl Grid for Shared<'_> {
+impl<B: Backend> Grid for Shared<'_, B> {
+    #[inline]
+    fn take_scans(&mut self) -> Step<Option<ScanDetails>> {
+        let Some(details) = self.cx.scan_details() else {
+            return Ok(None);
+        };
+        checked_scans(details, self.cx.take_counters())
+    }
+
     fn pop(&mut self, meter: &mut Meter, limit: u32) -> Step<u32> {
         grouped_transact!(meter, &mut self.cx, BUDGET, tx::pop::bind(self.db, limit))
     }
@@ -177,8 +187,8 @@ impl Grid for Shared<'_> {
     }
 }
 
-fn reset(db: &tx::Stm<Engine>, grid: &[u32; WORDS], meter: &mut Meter) -> Step<()> {
-    let mut cx = Scratch::new();
+fn reset<B: Backend>(db: &tx::Stm<B>, grid: &[u32; WORDS], meter: &mut Meter) -> Step<()> {
+    let mut cx = Scratch::<B>::new();
     macro_rules! restore {
         ($call:expr) => {
             $call
@@ -207,9 +217,17 @@ fn reset(db: &tx::Stm<Engine>, grid: &[u32; WORDS], meter: &mut Meter) -> Step<(
 }
 
 pub(in crate::stamp) fn run(case: &Case, env: &Env) -> Result<Row> {
+    if case.series == "reserve-diagnostic" {
+        run_with::<CountedEngine>(case, env)
+    } else {
+        run_with::<Engine>(case, env)
+    }
+}
+
+fn run_with<B: Backend>(case: &Case, env: &Env) -> Result<Row> {
     let app = App::new(case)?;
-    let db = tx::Stm::<Engine>::with_initial(initial(app.blocked))
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let db =
+        tx::Stm::<B>::with_initial(initial(app.blocked)).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let (mut row, locals, complete) = measure(
         case,
         env,
@@ -217,7 +235,7 @@ pub(in crate::stamp) fn run(case: &Case, env: &Env) -> Result<Row> {
             Ok((
                 Shared {
                     db: &db,
-                    cx: Scratch::new(),
+                    cx: Scratch::<B>::new(),
                 },
                 app.local(id),
             ))
@@ -232,9 +250,16 @@ pub(in crate::stamp) fn run(case: &Case, env: &Env) -> Result<Row> {
     cells[..WORDS].copy_from_slice(&values.grid);
     cells[HEAD] = values.head;
     cells[PUBLISHED..].copy_from_slice(&values.published);
-    app.verify(&cells, &locals, complete)?;
+    app.verify(&cells, &locals, complete)
+        .context("application verification")?;
     row.details = App::details(&locals);
     row.details["units_per_round"] = serde_json::json!(app.units_per_round());
+    row.details["reset_calls"] = serde_json::json!(WORDS + ROWS + 1 + WORKERS);
+    row.details["index"] = serde_json::json!(if INDEX {
+        stm_backends::SS_INDEX
+    } else {
+        "none"
+    });
     Ok(row)
 }
 
@@ -242,14 +267,12 @@ pub(in crate::stamp) fn run(case: &Case, env: &Env) -> Result<Row> {
 mod tests {
     use super::*;
     use stm::containers::Failure;
-    use stm_backends::GroupedSsStmWithCounters;
 
     #[test]
     fn staging_locks_one_version_per_block_and_preserves_all_words() {
-        type Counted = GroupedSsStmWithCounters<tx::__VersionGroups>;
         assert_eq!(coverage(), (ROWS, WORKERS * STAGE));
-        let db = tx::Stm::<Counted>::with_initial(initial([0; WORDS])).unwrap();
-        let mut cx = tx::Context::<Counted>::new();
+        let db = tx::Stm::<CountedEngine>::with_initial(initial([0; WORDS])).unwrap();
+        let mut cx = Scratch::<CountedEngine>::new();
         let row = (ROWS - 1) as u32;
         let data = candidate(&[0, 1, 5, 2, 6, 4, 215, 0x8000_0000]);
         let put = tx::stage::bind(&db, row, data).unwrap();
@@ -262,7 +285,20 @@ mod tests {
         );
         let reserve = tx::reserve::bind(&db, row, 4).unwrap();
         assert_eq!(reserve.run(&mut cx, policy(BUDGET)).result, Ok(true));
-        assert_eq!(cx.take_counters().unwrap().cas_attempts, Some(4));
+        let scans = cx.scan_details().unwrap();
+        assert_eq!(scans.slot_hits, 12);
+        assert_eq!(
+            scans.slot_filtered > 0,
+            matches!(stm_backends::SS_INDEX, "slot" | "both" | "hints")
+        );
+        assert_eq!(
+            scans.group_filtered > 0,
+            matches!(stm_backends::SS_INDEX, "group" | "both" | "hints")
+        );
+        assert_eq!(scans.slot_hints > 0, stm_backends::SS_INDEX == "hints");
+        let counters = cx.take_counters().unwrap();
+        assert_eq!(counters.cas_attempts, Some(4));
+        assert_eq!(checked_scans(scans, Some(counters)), Ok(Some(scans)));
         let mut grid = [0; WORDS];
         grid[0] = 1;
         grid[5] = 2;

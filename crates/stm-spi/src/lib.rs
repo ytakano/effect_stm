@@ -124,6 +124,70 @@ pub struct Counters {
     pub scanned_entries: Option<u64>,
 }
 
+/// A call includes empty logs and negative filter results. Entries count
+/// inspected log items, including failed comparisons and checked hints.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScanCount {
+    pub calls: u64,
+    pub entries: u64,
+}
+
+/// Optional breakdown of log scans, accumulated over the same attempts as
+/// [`Counters`]. Slot and group calls count hits plus first visits. A first
+/// visit includes a lookup that fails a later capacity or version check.
+/// Collisions are first visits with a positive mask. Filtered counts only
+/// negative answers from the large index. Hints count exact position hits.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScanDetails {
+    /// Shared reads looking for an existing logical slot.
+    pub slot: ScanCount,
+    /// Shared reads looking for an observed version group.
+    pub group: ScanCount,
+    /// Reads and writes probing the tentative writes.
+    pub pending: ScanCount,
+    /// Matching write destinations to retained observations.
+    pub link: ScanCount,
+    /// Validation while extending the snapshot.
+    pub revalidate: ScanCount,
+    /// Validation after acquiring the write locks.
+    pub finalize: ScanCount,
+    pub slot_hits: u64,
+    pub slot_first: u64,
+    pub slot_collisions: u64,
+    pub slot_filtered: u64,
+    pub slot_hints: u64,
+    /// Exact cell matches at caller-supplied positions in the active read log.
+    pub position_hits: u64,
+    pub group_hits: u64,
+    pub group_first: u64,
+    pub group_collisions: u64,
+    pub group_filtered: u64,
+    pub group_hints: u64,
+    /// Cell rereads using a retained version without a prefetch or full pass.
+    pub rereads: u64,
+    /// Versions prepared for a loop, including hints never consumed.
+    pub loop_prepared: u64,
+    /// Validation passes for loop extensions, including discarded batches.
+    pub loop_extensions: u64,
+    /// Internal value loads for predicting indirect loop addresses.
+    pub predictions: u64,
+    /// Successful shared reads checked against a matching prefetched version.
+    pub prefetched: u64,
+}
+
+impl ScanDetails {
+    /// Compare with the independent total from [`Backend::take_counters`].
+    pub fn scanned_entries(&self) -> u64 {
+        self.slot
+            .entries
+            .saturating_add(self.group.entries)
+            .saturating_add(self.pending.entries)
+            .saturating_add(self.link.entries)
+            .saturating_add(self.revalidate.entries)
+            .saturating_add(self.finalize.entries)
+    }
+}
+
 /// A trusted implementation of the STM protocol.
 ///
 /// Shared values use `AtomicU32`. All atomic accesses to values and metadata
@@ -149,6 +213,8 @@ pub trait Backend: Sized + Send + Sync + 'static {
     const ID: &'static str;
     /// Request optional direct-read hints on fixed stores.
     const PREFETCH_READS: bool = false;
+    /// Request optional loop hints on fixed stores.
+    const PREFETCH_LOOPS: bool = false;
     /// Request completion and retry hooks for short fixed-store updates.
     const RETRY_BACKOFF: bool = false;
     /// The store must have nonzero size even for zero cells so that references
@@ -217,6 +283,14 @@ pub trait Backend: Sized + Send + Sync + 'static {
     ) {
     }
 
+    /// Snapshot the optional scan breakdown before [`Self::take_counters`]
+    /// resets both it and the totals. This call does not reset anything.
+    fn scan_details<const R: usize, const W: usize>(
+        _scratch: &Self::Scratch<R, W>,
+    ) -> Option<ScanDetails> {
+        None
+    }
+
     /// Returns accumulated measurements and resets supported counters to zero.
     /// Include failed starts, aborts, successful commits and failed commits.
     /// Starting a new attempt must preserve the totals since the last reset.
@@ -270,6 +344,27 @@ pub trait Rebase: Backend {
     fn rebase<const N: usize>(store: &mut Self::Store<N>) -> Result<(), RebaseError>;
 }
 
+/// One possible read in each iteration, relative to a region of `len` slots
+/// at `base`. These hints are untrusted and do not describe dependencies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoopRead {
+    /// At iteration `i`, predict the index `start + stride * i` in u32.
+    Direct {
+        base: usize,
+        len: usize,
+        start: u32,
+        stride: u32,
+    },
+    /// Predict an index from the value of an earlier direct lane in this
+    /// iteration, selected by its zero-based position, and apply `mask`.
+    Indirect {
+        base: usize,
+        len: usize,
+        source: usize,
+        mask: u32,
+    },
+}
+
 /// A single live attempt. Implementations must prevent duplication of the
 /// guard. The caller commits only after a successful body and aborts on any
 /// body failure, including read and write errors.
@@ -299,11 +394,43 @@ pub trait Attempt: Sized {
     /// Never expose values, charge capacity or fail because of a hint.
     fn prefetch_reads(&mut self, _slots: &[usize]) {}
 
+    /// Optionally prepare version hints in iteration and lane order. A range
+    /// may extend a previously consumed batch. Preserve a common snapshot
+    /// across batches. Bound work by read capacity and ignore invalid hints.
+    /// Never expose predicted values, add dependencies, or change the
+    /// checks required for actual reads.
+    fn prefetch_loop(&mut self, _iterations: core::ops::Range<u32>, _lanes: &[LoopRead]) {}
+
     /// Reads the latest pending write first, without using read capacity.
     /// Shared reads count distinct slots and must remain mutually consistent.
     /// Return [`Fault::ReadFull`] for a new shared read beyond capacity and
     /// [`Fault::OutOfBounds`] for any slot outside the store without panicking.
     fn read(&mut self, slot: usize) -> Result<u32, Fault>;
+
+    /// Reads a slot that may already have been read in this attempt.
+    /// The hint may be wrong. All [`Self::read`] guarantees still apply,
+    /// including pending write priority and consistency on a first read.
+    #[inline]
+    fn read_revisit(&mut self, slot: usize) -> Result<u32, Fault> {
+        self.read(slot)
+    }
+
+    /// Capture the active read prefix before a sequence of reads. Backends
+    /// that ignore position hints need not track the prefix.
+    #[inline]
+    fn read_prefix_len(&self) -> usize {
+        0
+    }
+
+    /// Reads a possible revisit in sequence, starting at [`Self::read_prefix_len`].
+    /// Backends using positions advance the cursor once per call (including
+    /// pending reads), saturating on overflow. All cursor values are valid
+    /// hints. Check the active log length and slot before reusing a position.
+    /// The same guarantees as [`Self::read_revisit`] apply on a miss.
+    #[inline]
+    fn read_revisit_next(&mut self, slot: usize, _cursor: &mut usize) -> Result<u32, Fault> {
+        self.read_revisit(slot)
+    }
 
     /// Buffers a write, replacing any earlier write to this slot while
     /// retaining the obligation to validate any earlier shared read.

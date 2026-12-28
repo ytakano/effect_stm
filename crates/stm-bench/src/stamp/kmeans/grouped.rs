@@ -82,7 +82,8 @@ const _: () = assert!(
         && tx::reset_member::K <= BUDGET
 );
 
-type Grouped = stm_backends::GroupedSsStm<tx::__VersionGroups>;
+const INDEX: bool = stm_backends::ss_use_index(tx::READ_BOUND, tx::WRITE_BOUND);
+type Grouped = stm_backends::GroupedSsStmFor<tx::__VersionGroups, INDEX>;
 
 pub(in crate::stamp) fn coverage() -> (usize, usize) {
     super::super::group_coverage::<tx::__VersionGroups, { tx::FIXED_CELLS }>()
@@ -273,9 +274,16 @@ pub(in crate::stamp) fn run(case: &Case, env: &Env) -> Result<Row> {
         |id, local, client, meter| app.work(id, local, client, meter),
         |meter| reset(&db, app.first_free, meter),
     )?;
-    app.verify(&image(db.into_values()), &locals, complete)?;
+    app.verify(&image(db.into_values()), &locals, complete)
+        .context("application verification")?;
     row.details = App::details(&locals);
     row.details["units_per_round"] = serde_json::json!(app.units_per_round());
+    row.details["reset_calls"] = serde_json::json!(3 + POINTS + MAX_CLUSTERS);
+    row.details["index"] = serde_json::json!(if INDEX {
+        stm_backends::SS_INDEX
+    } else {
+        "none"
+    });
     Ok(row)
 }
 

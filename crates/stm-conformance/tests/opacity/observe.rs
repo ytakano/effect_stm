@@ -115,6 +115,7 @@ mod branches;
 impl<B: Backend> Backend for Observed<B> {
     const ID: &'static str = B::ID;
     const PREFETCH_READS: bool = B::PREFETCH_READS;
+    const PREFETCH_LOOPS: bool = B::PREFETCH_LOOPS;
     const RETRY_BACKOFF: bool = B::RETRY_BACKOFF;
     fn record_attempt<const R: usize, const W: usize>(
         scratch: &mut Self::Scratch<R, W>,
@@ -169,9 +170,33 @@ impl<T: Attempt> Attempt for Tx<T> {
         emit(Event::Prefetched);
     }
 
+    fn prefetch_loop(&mut self, iterations: core::ops::Range<u32>, lanes: &[stm_spi::LoopRead]) {
+        emit(Event::Prefetch);
+        self.0.prefetch_loop(iterations, lanes);
+        emit(Event::Prefetched);
+    }
+
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
         emit(Event::Read(slot));
         let result = self.0.read(slot);
+        emit(Event::ReadOut(result));
+        result
+    }
+
+    fn read_revisit(&mut self, slot: usize) -> Result<u32, Fault> {
+        emit(Event::Read(slot));
+        let result = self.0.read_revisit(slot);
+        emit(Event::ReadOut(result));
+        result
+    }
+
+    fn read_prefix_len(&self) -> usize {
+        self.0.read_prefix_len()
+    }
+
+    fn read_revisit_next(&mut self, slot: usize, cursor: &mut usize) -> Result<u32, Fault> {
+        emit(Event::Read(slot));
+        let result = self.0.read_revisit_next(slot, cursor);
         emit(Event::ReadOut(result));
         result
     }

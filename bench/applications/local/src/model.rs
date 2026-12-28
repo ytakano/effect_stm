@@ -6,38 +6,31 @@ use effect_stm::{
 };
 use serde_json::{Value, json};
 
-// Only the separate counter executable includes these atomics. Each invocation
-// runs exactly one problem. Workers have joined before the totals are read.
 #[cfg(feature = "counts")]
-mod metrics {
-    use super::*;
-    use effect_stm::spi::Counters;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-    static REQUESTS: AtomicU64 = AtomicU64::new(0);
-    static CAS: AtomicU64 = AtomicU64::new(0);
-    static VALIDATIONS: AtomicU64 = AtomicU64::new(0);
-    static SCANS: AtomicU64 = AtomicU64::new(0);
-
-    pub fn record(counts: Counters) {
-        REQUESTS.fetch_add(1, Relaxed);
-        CAS.fetch_add(counts.cas_attempts.unwrap(), Relaxed);
-        VALIDATIONS.fetch_add(counts.validations.unwrap(), Relaxed);
-        SCANS.fetch_add(counts.scanned_entries.unwrap(), Relaxed);
-    }
-
-    pub fn with_counts(mut result: Value) -> Value {
-        result["counters"] = json!({
-            "requests": REQUESTS.load(Relaxed),
-            "cas_attempts": CAS.load(Relaxed),
-            "validations": VALIDATIONS.load(Relaxed),
-            "scanned_entries": SCANS.load(Relaxed),
-        });
-        result
-    }
-}
+mod metrics;
 #[cfg(feature = "counts")]
 pub use metrics::{record, with_counts};
+
+#[cfg(not(feature = "counts"))]
+pub use stm_backends::GroupedSsStmFor as Grouped;
+#[cfg(feature = "counts")]
+pub use stm_backends::GroupedSsStmWithCountersFor as Grouped;
+
+pub fn variant() -> &'static str {
+    match (stm_backends::SS_REREAD, stm_backends::SS_INDEX) {
+        (false, "none") => "baseline",
+        (true, "none") => "reread",
+        (false, "hints") => "index",
+        (true, "hints") => "combined",
+        (false, "slot") => "index-slot",
+        (false, "group") => "index-group",
+        (false, "both") => "index-both",
+        (true, "slot") => "combined-slot",
+        (true, "group") => "combined-group",
+        (true, "both") => "combined-both",
+        _ => unreachable!(),
+    }
+}
 
 pub struct Identity;
 impl VersionGroups for Identity {}

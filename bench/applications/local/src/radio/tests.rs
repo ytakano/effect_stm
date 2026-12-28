@@ -174,14 +174,43 @@ fn provisional_writes_take_no_lock_on_rejection() {
         let policy = Policy::max_attempts(8)
             .unwrap()
             .with_instruction_budget(air::tune::K);
-        let call = air::tune::bind(&db, 0, 8, 4).unwrap();
-        for (gain, locks) in [(24, 1), (0, 0)] {
+        let bad = air::tune::bind(&db, 0, 128, 32).unwrap();
+        assert_eq!(
+            bad.run(&mut cx, policy.with_instruction_budget(100)).result,
+            Err(Failure::Stm(Fault::Budget))
+        );
+        let failed = cx.scan_details().unwrap();
+        assert!(failed.pending.calls > 0);
+        assert_eq!(failed.finalize.calls, 0);
+        assert_eq!(
+            cx.take_counters().unwrap().scanned_entries,
+            Some(failed.scanned_entries())
+        );
+        assert_eq!(cx.scan_details().unwrap(), Default::default());
+
+        let call = air::tune::bind(&db, 0, 128, 32).unwrap();
+        for (gain, locks) in [(384, 1), (0, 0)] {
             assert_eq!(call.run(&mut cx, policy).result, Ok(gain));
+            let s = cx.scan_details().unwrap();
             let counters = cx.take_counters().unwrap();
+            assert_eq!(cx.scan_details().unwrap(), Default::default());
+            assert_eq!(counters.scanned_entries, Some(s.scanned_entries()));
+            assert_eq!(s.slot_first, 129);
+            assert_eq!(s.slot_hits, 128 * 31);
+            assert_eq!(s.finalize.calls, locks);
+            assert_eq!(s.finalize.entries, 129 * locks);
+            let repeats = if stm_backends::SS_REREAD {
+                0
+            } else {
+                s.slot_hits
+            };
+            assert_eq!(s.rereads, s.slot_hits - repeats);
+            assert_eq!(s.revalidate.calls, 129 + repeats);
+            assert_eq!(s.revalidate.entries, 129 * (64 + repeats));
             assert_eq!(counters.cas_attempts, Some(locks));
             // Neither reading back the tentative word nor rolling back
             // the left branch creates a snapshot validation pass.
-            assert_eq!(counters.validations, Some(1 + 8 * 4 + locks));
+            assert_eq!(counters.validations, Some(129 + repeats + locks));
         }
         assert_eq!(db.into_values().channels[0], 3);
     });

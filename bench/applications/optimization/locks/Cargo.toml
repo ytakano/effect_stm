@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "ss-lock-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+ss-reread = ["stm-backends/ss-reread"]
+ss-index = ["stm-backends/ss-index"]
+
+[dependencies]
+stm-spi = { path = "../../../../crates/stm-spi" }
+stm-backends = { path = "../../../../crates/stm-backends", default-features = false, features = ["version-groups", "test-hooks", "version64"] }

@@ -10,9 +10,9 @@ from unittest.mock import patch
 
 from ..records import digest, encode, file_hash, seal
 from . import archive, audit, runner
-from .check import check_interval, check_prefix, check_result, check_row, quantiles, select
+from .check import SCAN_FIELDS, check_interval, check_prefix, check_result, check_row, check_scans, quantiles, select
 from .matrix import CASES, HASHES, INVARIANTS, STM, jobs, make_plan
-from .report import summarize
+from .report import scan_breakdown, summarize
 
 
 def trial(plan, i, duration=5000):
@@ -28,6 +28,8 @@ def trial(plan, i, duration=5000):
              requests=count, committed=count, batches=b, capacity_failures=0, retry_limits=0,
              worker_jobs=[b*(2048*(k+1)//n - 2048*k//n) for k in range(n)],
              backend_id=method, version_mode="NA", identity=False, fallback=None, groups=0, group_words=0)
+    if "ss_variant" in plan["metadata"]:
+        d.update(ss_variant=plan["metadata"]["ss_variant"], ss_index_effective="none")
     d.update({name: digest(name) for name in HASHES})
     if method in STM:
         d.update(read_calls=66, read_words=9, write_words=1, read_bound=129, write_bound=1,
@@ -296,6 +298,74 @@ class Replay(unittest.TestCase):
             child.communicate(timeout=10)
         with path.open("a") as other:
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_variants_and_scans(self):
+        for variant, repeats in (("baseline", 24), ("index", 24), ("reread", 0), ("combined", 0)):
+            plan = seal(make_plan("radio", "counts", {"ss_variant": variant}))
+            row = trial(plan, 1)
+            d = row["data"]
+            n = d["requests"]
+            scans = dict.fromkeys(SCAN_FIELDS, 0)
+            scans.update(slot_calls=33*n, slot_first=9*n, slot_hits=24*n, slot_entries=132*n,
+                         pending_calls=99*n+1, pending_entries=97*n+1, link_calls=n, link_entries=n,
+                         revalidate_calls=(9+repeats)*n, revalidate_entries=(36+9*repeats)*n,
+                         finalize_calls=1, finalize_entries=9, rereads=(24-repeats)*n)
+            d["backend_id"] += "-diagnostic"
+            d["counters"] = dict(cas_attempts=1, requests=n, scans=scans, validations=(9+repeats)*n+1,
+                                 scanned_entries=sum(v for k, v in scans.items() if k.endswith("_entries")))
+            check_row(plan, 1, row, {})
+            csv = scan_breakdown(d)
+            self.assertEqual(csv["rereads_per_request"], 24-repeats)
+            with self.assertRaises(ValueError):
+                check_result(row["job"]["spec"], d, True, "index" if variant != "index" else "baseline")
+            for target, key, bad in [(d, "ss_index_effective", "hints"), (d, "ss_variant", "other"),
+                                     (scans, "link_entries", n+1), (scans, "group_first", True),
+                                     (scans, "slot_hints", 1), (scans, "rereads", n),
+                                     (scans, "finalize_calls", 0), (scans, "slot_first", 1)]:
+                original = target[key]
+                target[key] = bad
+                with self.subTest(variant=variant, key=key), self.assertRaises(ValueError):
+                    check_row(plan, 1, row, {})
+                target[key] = original
+            del d["counters"]["scans"]
+            with self.assertRaises(ValueError):
+                check_row(plan, 1, row, {})
+            del d["ss_variant"], d["ss_index_effective"]
+            with self.assertRaises(ValueError):
+                check_row(plan, 1, row, {})
+
+    def test_distance_oracle_includes_rejected_proposals(self):
+        from .routing_oracle import distances
+        # Cross-checked with the original 512-request tight-window run.
+        replay = distances(8, "tight", 2, 104013, 4013)
+        self.assertEqual((replay.distinct, replay.trace),
+                         (9212, "8f3f7c568d56a8935225f968ea506b2d4aef50bc09f7c5a5739f8e44aa9b8781"))
+
+    def test_grouped_distance_count_cannot_be_inferred_from_bad_validations(self):
+        from .routing_oracle import distances
+        replay = distances(8, "tight", 1, 104013, 4013)
+        scans = dict.fromkeys(SCAN_FIELDS, 0)
+        scans.update(slot_calls=23040, slot_first=19454, slot_hits=3586, slot_entries=489791,
+                     slot_collisions=6814, group_calls=23040, group_first=10238, group_hits=12802,
+                     group_entries=330311, group_collisions=2483, pending_calls=46592,
+                     pending_entries=193340, link_calls=176, link_entries=440,
+                     revalidate_calls=10238, revalidate_entries=199602,
+                     finalize_calls=44, finalize_entries=1760)
+        cs = dict(scans=scans, scanned_entries=1215244, cas_attempts=176, validations=10282)
+        d = dict(case="routing", shape="tight", width=8, rounds=1, initial_seed=104013, seed=4013,
+                 method="ss-auto", trace_hash=replay.trace, counters=cs, requests=256, changes=44,
+                 status="ok", read_bound=1038)
+        check_scans(d, True, False, "none")
+        with self.assertRaises(ValueError):
+            check_scans(d, True, False, "hints")
+        # A self-consistent but incorrect D, still within the original 1..2h range.
+        for kind in ("slot", "group"):
+            scans[kind+"_first"] -= 1
+            scans[kind+"_hits"] += 1
+        scans["revalidate_calls"] -= 1
+        cs["validations"] -= 1
+        with self.assertRaises(ValueError):
+            check_scans(d, True, False, "none")
 
     def test_bad_counter_totals(self):
         plan = seal(make_plan("radio", "counts", {}))

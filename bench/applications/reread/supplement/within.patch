@@ -1,0 +1,95 @@
+--- a/crates/stm-backends/src/lib.rs
++++ b/crates/stm-backends/src/lib.rs
+@@ -16,6 +16,11 @@
+ pub const SS_POSITION: bool = cfg!(feature = "ss-position");
+ /// Prepare an ordered prefix of version hints for fixed-store loops.
+ pub const SS_LOOP_PREFETCH: bool = cfg!(feature = "ss-loop-prefetch");
++/// Experimental STAMP switch, set once before starting any workers.
++#[cfg(feature = "ss-stm")]
++#[doc(hidden)]
++pub static SS_DIAGNOSTIC_LOOP: core::sync::atomic::AtomicBool =
++    core::sync::atomic::AtomicBool::new(true);
+ /// Experimental grouped index selected for long logs in this build.
+ pub const SS_INDEX: &str = match (
+     cfg!(feature = "ss-index-slot"),
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -681,6 +681,9 @@
+
+     #[cfg(feature = "ss-loop-prefetch")]
+     fn prefetch_loop(&mut self, iterations: core::ops::Range<u32>, lanes: &[LoopRead]) {
++        if !crate::SS_DIAGNOSTIC_LOOP.load(core::sync::atomic::Ordering::SeqCst) {
++            return;
++        }
+         if L::SEGMENTED
+             || self.write_len != 0
+             || self.next < self.end
+--- a/crates/stm-bench/src/stamp.rs
++++ b/crates/stm-bench/src/stamp.rs
+@@ -1,6 +1,7 @@
+ //! Fixed-input STAMP ports. The controller only exchanges whole comparison groups.
+ use anyhow::{Context, Result, bail, ensure};
+ use serde::{Deserialize, Serialize};
++use std::sync::atomic::Ordering::SeqCst;
+ use std::{sync::Mutex, thread};
+ use stm::{
+     Backend,
+@@ -386,6 +387,15 @@
+ }
+
+ fn run(case: &Case, env: &Env) -> Result<Row> {
++    let mut row = run_case(case, env)?;
++    if stm_backends::SS_LOOP_PREFETCH {
++        row.details["diagnostic_loop"] =
++            serde_json::json!(stm_backends::SS_DIAGNOSTIC_LOOP.load(SeqCst));
++    }
++    Ok(row)
++}
++
++fn run_case(case: &Case, env: &Env) -> Result<Row> {
+     ensure!(
+         case.variant < 2 && matches!(case.workers, 1 | 3 | 5 | 7) && case.workers <= env.cpus.len(),
+         "invalid dimensions"
+@@ -445,7 +455,29 @@
+ fn output(value: impl Serialize) -> Result<()> {
+     Ok(serde_json::to_writer(std::io::stdout().lock(), &value)?)
+ }
++fn parse_diagnostic_loop(value: Option<&std::ffi::OsStr>) -> Result<bool> {
++    match value {
++        None => Ok(true),
++        Some(v) if v == "on" => Ok(true),
++        Some(v) if v == "off" => Ok(false),
++        _ => bail!("EFFECT_STM_DIAGNOSTIC_LOOP must be on or off"),
++    }
++}
++
++#[test]
++fn diagnostic_loop_defaults_to_on_and_rejects_unknown_modes() {
++    assert!(parse_diagnostic_loop(None).unwrap());
++    assert!(parse_diagnostic_loop(Some("on".as_ref())).unwrap());
++    assert!(!parse_diagnostic_loop(Some("off".as_ref())).unwrap());
++    assert!(parse_diagnostic_loop(Some("".as_ref())).is_err());
++    assert!(parse_diagnostic_loop(Some("1".as_ref())).is_err());
++}
++
+ pub(super) fn command(args: &[String]) -> Result<()> {
++    if stm_backends::SS_LOOP_PREFETCH {
++        let value = std::env::var_os("EFFECT_STM_DIAGNOSTIC_LOOP");
++        stm_backends::SS_DIAGNOSTIC_LOOP.store(parse_diagnostic_loop(value.as_deref())?, SeqCst);
++    }
+     let [op] = args else {
+         bail!("stamp identity|preflight|group|verify|smoke|probe|diagnose|audit")
+     };
+@@ -480,6 +512,12 @@
+                     ensure!(rows.len() == cases.len(), "missing rows");
+                     for (case, row) in cases.iter().zip(rows) {
+                         ensure!(&row.case == case, "case mismatch");
++                        if stm_backends::SS_LOOP_PREFETCH {
++                            ensure!(
++                                row.details["diagnostic_loop"].is_boolean(),
++                                "invalid diagnostic_loop"
++                            );
++                        }
+                         ensure!(
+                             row.sources
+                                 .iter()

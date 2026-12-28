@@ -8,7 +8,7 @@ use super::{
     version::{self, AtomicVersion},
 };
 use crate::atomic::{self, Native, Observer};
-use crate::diagnostics::{Counts, Diagnostics};
+use crate::diagnostics::ss::{Counts, Diagnostics, validation};
 use crate::layout::{Destinations, Layout, Segments, Slot};
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{
@@ -31,8 +31,19 @@ pub type GroupedSsStm<M> = Engine<Native, M, ()>;
 /// lookups and validation.
 pub type GroupedSsStmWithCounters<M> = Engine<Native, M, Counts>;
 
+/// Select the experimental index for a long read log. For ordinary use, pass
+/// `{ stm_backends::ss_use_index(R, W) }` for concrete log capacities.
+pub type GroupedSsStmFor<M, const LONG: bool> = Engine<Native, M, (), index::Selected<LONG>>;
+/// Instrumented counterpart of [`GroupedSsStmFor`].
+pub type GroupedSsStmWithCountersFor<M, const LONG: bool> =
+    Engine<Native, M, Counts, index::Selected<LONG>>;
+
+#[path = "ss_grouped/index.rs"]
+mod index;
+use index::Indexes;
+
 #[doc(hidden)]
-pub struct Engine<H, M, D>(PhantomData<(H, M, D)>);
+pub struct Engine<H, M, D, I = ()>(PhantomData<(H, M, D, I)>);
 
 #[repr(C)]
 pub struct Cell {
@@ -151,7 +162,8 @@ impl Slot for Lock {
     }
 }
 
-pub struct Scratch<const R: usize, const W: usize, D> {
+pub struct Scratch<const R: usize, const W: usize, D, I> {
+    indexes: I,
     counts: D,
     history: History,
     conflict: usize,
@@ -169,11 +181,12 @@ pub struct Tx<
     H: Observer,
     M: VersionGroups,
     D: Diagnostics,
+    I: Indexes,
     L: Layout<Cell> = (),
 > {
     layout: L,
     store: &'a Store<N, M>,
-    scratch: &'a mut Scratch<R, W, D>,
+    scratch: &'a mut Scratch<R, W, D, I>,
     observer: PhantomData<H>,
     read_len: usize,
     group_len: usize,
@@ -190,13 +203,13 @@ pub struct Tx<
     acquired: usize,
 }
 
-impl<H: Observer, M: VersionGroups, D: Diagnostics> Backend for Engine<H, M, D> {
+impl<H: Observer, M: VersionGroups, D: Diagnostics, I: Indexes> Backend for Engine<H, M, D, I> {
     const ID: &'static str = backend_id!("ss-stm-grouped", u64, D::ENABLED);
     const PREFETCH_READS: bool = true;
     const RETRY_BACKOFF: bool = true;
     type Store<const N: usize> = Store<N, M>;
-    type Scratch<const R: usize, const W: usize> = Scratch<R, W, D>;
-    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, M, D>;
+    type Scratch<const R: usize, const W: usize> = Scratch<R, W, D, I>;
+    type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, M, D, I>;
 
     fn init<const N: usize>(initial: [u32; N]) -> Self::Store<N> {
         let mut store = Store {
@@ -214,6 +227,7 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> Backend for Engine<H, M, D> 
 
     fn scratch<const R: usize, const W: usize>() -> Self::Scratch<R, W> {
         Scratch {
+            indexes: I::default(),
             counts: D::default(),
             history: History::default(),
             conflict: usize::MAX,
@@ -222,6 +236,12 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> Backend for Engine<H, M, D> 
             writes: [Write::default(); W],
             locks: [Lock::default(); W],
         }
+    }
+
+    fn scan_details<const R: usize, const W: usize>(
+        scratch: &Self::Scratch<R, W>,
+    ) -> Option<stm_spi::ScanDetails> {
+        scratch.counts.snapshot()
     }
 
     fn take_counters<const R: usize, const W: usize>(
@@ -261,7 +281,9 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> Backend for Engine<H, M, D> 
     }
 }
 
-impl<H: Observer, M: VersionGroups, D: Diagnostics> SegmentedBackend for Engine<H, M, D> {
+impl<H: Observer, M: VersionGroups, D: Diagnostics, I: Indexes> SegmentedBackend
+    for Engine<H, M, D, I>
+{
     type Cell = Cell;
     fn init_cell(value: u32) -> Cell {
         Cell {
@@ -276,7 +298,7 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> SegmentedBackend for Engine<
     }
 
     type SegmentTx<'a, const N: usize, const R: usize, const W: usize, G: SegmentGuard<Cell>> =
-        Tx<'a, N, R, W, H, M, D, Segments<G>>;
+        Tx<'a, N, R, W, H, M, D, I, Segments<G>>;
 
     fn begin_with_segments<
         'a,
@@ -286,7 +308,7 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> SegmentedBackend for Engine<
         G: SegmentGuard<Cell>,
     >(
         store: &'a Store<N, M>,
-        scratch: &'a mut Scratch<R, W, D>,
+        scratch: &'a mut Scratch<R, W, D, I>,
         guard: G,
     ) -> Result<Self::SegmentTx<'a, N, R, W, G>, Fault> {
         Ok(Tx::begin(store, scratch, Segments(guard)))
@@ -301,11 +323,13 @@ impl<
     H: Observer,
     M: VersionGroups,
     D: Diagnostics,
+    I: Indexes,
     L: Layout<Cell>,
-> Tx<'a, N, R, W, H, M, D, L>
+> Tx<'a, N, R, W, H, M, D, I, L>
 {
-    fn begin(store: &'a Store<N, M>, scratch: &'a mut Scratch<R, W, D>, layout: L) -> Self {
+    fn begin(store: &'a Store<N, M>, scratch: &'a mut Scratch<R, W, D, I>, layout: L) -> Self {
         scratch.conflict = usize::MAX;
+        scratch.indexes.clear();
         Self {
             layout,
             store,
@@ -324,7 +348,7 @@ impl<
     }
 }
 
-impl<H: Observer, M: VersionGroups, D: Diagnostics> Rebase for Engine<H, M, D> {
+impl<H: Observer, M: VersionGroups, D: Diagnostics, I: Indexes> Rebase for Engine<H, M, D, I> {
     fn rebase<const N: usize>(store: &mut Self::Store<N>) -> Result<(), RebaseError> {
         Self::check_segment(&store.cells, false)?;
         Self::reset_segment(&mut store.cells);
@@ -332,7 +356,9 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> Rebase for Engine<H, M, D> {
     }
 }
 
-impl<H: Observer, M: VersionGroups, D: Diagnostics> SegmentedRebase for Engine<H, M, D> {
+impl<H: Observer, M: VersionGroups, D: Diagnostics, I: Indexes> SegmentedRebase
+    for Engine<H, M, D, I>
+{
     fn fixed_word<const N: usize>(store: &mut Store<N, M>, slot: usize) -> Option<u32> {
         Some(atomic::load::<Native>(&store.cells.get(slot)?.value))
     }
@@ -360,8 +386,10 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> SegmentedRebase for Engine<H
 }
 
 #[cfg(feature = "test-hooks")]
-impl<H: Observer, M: VersionGroups, D: Diagnostics> crate::model::FixedFixture for Engine<H, M, D> {
-    type Instrumented<T: Observer> = Engine<T, M, D>;
+impl<H: Observer, M: VersionGroups, D: Diagnostics, I: Indexes> crate::model::FixedFixture
+    for Engine<H, M, D, I>
+{
+    type Instrumented<T: Observer> = Engine<T, M, D, I>;
 
     fn near_boundary<const N: usize>(initial: [u32; N]) -> Self::Store<N> {
         let store = Self::init(initial);
@@ -373,8 +401,8 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> crate::model::FixedFixture f
 }
 
 #[cfg(feature = "test-hooks")]
-impl<H: Observer, M: VersionGroups, D: Diagnostics> crate::model::SegmentFixture
-    for Engine<H, M, D>
+impl<H: Observer, M: VersionGroups, D: Diagnostics, I: Indexes> crate::model::SegmentFixture
+    for Engine<H, M, D, I>
 {
     fn near_limit<const N: usize>(initial: [u32; N]) -> Store<N, M> {
         <Self as crate::model::FixedFixture>::near_boundary(initial)
@@ -397,7 +425,7 @@ fn bit(slot: usize) -> u64 {
     1u64.wrapping_shl(slot as u32)
 }
 
-impl<const R: usize, const W: usize, D: Diagnostics> Scratch<R, W, D> {
+impl<const R: usize, const W: usize, D: Diagnostics, I: Indexes> Scratch<R, W, D, I> {
     fn conflict(&mut self, head: usize, reason: ConflictReason) -> Fault {
         self.conflict = head;
         Fault::Conflict(reason)
@@ -411,8 +439,9 @@ impl<const R: usize, const W: usize, D: Diagnostics> Scratch<R, W, D> {
         reason: ConflictReason,
     ) -> Result<(), Fault> {
         self.counts.validation();
+        self.counts.call(validation(reason));
         for entry in &self.groups[..group_len] {
-            self.counts.scan();
+            self.counts.entry(validation(reason));
             if entry.old != COVERED
                 && version::load::<H>(&layout.get(fixed, entry.head)?.version) != entry.old
             {
@@ -426,11 +455,12 @@ impl<const R: usize, const W: usize, D: Diagnostics> Scratch<R, W, D> {
     // branch restore may leave extra bits, so check the active prefix.
     #[inline]
     fn pending(&mut self, slot: usize, seen_writes: u64, write_len: usize) -> Option<&mut Write> {
+        self.counts.call(|d| &mut d.pending);
         if seen_writes & bit(slot) == 0 {
             return None;
         }
         self.writes[..write_len].iter_mut().find(|write| {
-            self.counts.scan();
+            self.counts.entry(|d| &mut d.pending);
             write.slot == slot
         })
     }
@@ -443,8 +473,9 @@ impl<
     H: Observer,
     M: VersionGroups,
     D: Diagnostics,
+    I: Indexes,
     L: Layout<Cell>,
-> Tx<'_, N, R, W, H, M, D, L>
+> Tx<'_, N, R, W, H, M, D, I, L>
 {
     // Finish every log search before the first CAS. Link by group at
     // commit, since a read of a sibling may follow a buffered blind write.
@@ -467,9 +498,10 @@ impl<
             if duplicate {
                 continue;
             }
+            scratch.counts.call(|d| &mut d.link);
             if self.seen_groups & bit(lock.head) != 0
                 && let Some(group) = scratch.groups[..self.group_len].iter_mut().find(|group| {
-                    scratch.counts.scan();
+                    scratch.counts.entry(|d| &mut d.link);
                     group.head == lock.head
                 })
             {
@@ -599,8 +631,9 @@ impl<
     H: Observer,
     M: VersionGroups,
     D: Diagnostics,
+    I: Indexes,
     L: Layout<Cell>,
-> Drop for Tx<'_, N, R, W, H, M, D, L>
+> Drop for Tx<'_, N, R, W, H, M, D, I, L>
 {
     fn drop(&mut self) {
         if self.acquired != 0 {
@@ -616,8 +649,9 @@ impl<
     H: Observer,
     M: VersionGroups,
     D: Diagnostics,
+    I: Indexes,
     L: Layout<Cell>,
-> Attempt for Tx<'_, N, R, W, H, M, D, L>
+> Attempt for Tx<'_, N, R, W, H, M, D, I, L>
 {
     fn prefetch_reads(&mut self, slots: &[usize]) {
         if self.read_len != 0 {
@@ -662,11 +696,15 @@ impl<
         let scratch = &mut *self.scratch;
         // Both bit sets are negative filters only. Even a new member of an
         // already observed group consumes one logical read entry.
-        let duplicate = self.seen_slots & bit(slot) != 0
-            && scratch.reads[..self.read_len].iter().any(|&read| {
-                scratch.counts.scan();
-                read == slot
-            });
+        let duplicate = index::find::<false, _>(
+            &scratch.reads[..self.read_len],
+            slot,
+            self.seen_slots,
+            scratch.indexes.slot().as_deref(),
+            &mut scratch.counts,
+            |&read| read,
+        )
+        .is_some();
         if self.read_len == R && !duplicate {
             return Err(Fault::ReadFull);
         }
@@ -676,17 +714,15 @@ impl<
             .then(|| self.layout.get(&self.store.cells, group))
             .transpose()?;
         let head = other.as_deref().unwrap_or(&cell);
-        let prior = if self.seen_groups & bit(group) == 0 {
-            None
-        } else {
-            scratch.groups[..self.group_len]
-                .iter()
-                .find(|entry| {
-                    scratch.counts.scan();
-                    entry.head == group
-                })
-                .map(|entry| entry.old)
-        };
+        let prior = index::find::<true, _>(
+            &scratch.groups[..self.group_len],
+            group,
+            self.seen_groups,
+            scratch.indexes.group().as_deref(),
+            &mut scratch.counts,
+            |entry| entry.head,
+        )
+        .map(|entry| entry.old);
         let old = if let Some(old) = prior {
             // Keep the original version even for a hinted sibling. A later
             // hint may have sampled the same group while it was locked.
@@ -717,13 +753,20 @@ impl<
         }
         if prior.is_none() {
             self.scratch.groups[self.group_len] = Observation { head: group, old };
+            if let Some(table) = self.scratch.indexes.group() {
+                table.record(group, self.group_len);
+            }
             self.group_len += 1;
             self.seen_groups |= bit(group);
         }
         if !duplicate {
             self.scratch.reads[self.read_len] = slot;
+            if let Some(table) = self.scratch.indexes.slot() {
+                table.record(slot, self.read_len);
+            } else {
+                self.seen_slots |= bit(slot);
+            }
             self.read_len += 1;
-            self.seen_slots |= bit(slot);
         }
         Ok(value)
     }
@@ -790,8 +833,9 @@ impl<
     H: Observer,
     M: VersionGroups,
     D: Diagnostics,
+    I: Indexes,
     L: Layout<Cell>,
-> AttemptAccess for Tx<'_, N, R, W, H, M, D, L>
+> AttemptAccess for Tx<'_, N, R, W, H, M, D, I, L>
 {
     fn read_slot(&self, index: usize) -> Option<usize> {
         self.scratch.reads[..self.read_len].get(index).copied()
@@ -810,8 +854,9 @@ impl<
     H: Observer,
     M: VersionGroups,
     D: Diagnostics,
+    I: Indexes,
     L: Layout<Cell>,
-> AttemptLog for Tx<'_, N, R, W, H, M, D, L>
+> AttemptLog for Tx<'_, N, R, W, H, M, D, I, L>
 {
     fn read_count(&self) -> usize {
         self.read_len
@@ -831,8 +876,9 @@ impl<
     H: Observer,
     M: VersionGroups,
     D: Diagnostics,
+    I: Indexes,
     L: Layout<Cell>,
-> BranchWrites for Tx<'_, N, R, W, H, M, D, L>
+> BranchWrites for Tx<'_, N, R, W, H, M, D, I, L>
 {
     fn save_writes(&self, dst: &mut [u32]) -> Option<usize> {
         let dst = dst.get_mut(..self.write_len)?;

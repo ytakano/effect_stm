@@ -22,7 +22,8 @@ def binding():
     receipt = decode(audit.RECEIPT.read_text())
     audit.verify(receipt)
     inputs = [BASE / name for name in ("matrix.py", "runner.py", "records.py")]
-    inputs += [HERE / name for name in ("matrix.py", "runner.py", "check.py", "archive.py", "__main__.py")]
+    inputs += [HERE / name for name in ("matrix.py", "runner.py", "check.py", "routing_oracle.py",
+                                        "archive.py", "__main__.py")]
     inputs += [Path("bench/hx90.py"), Path("bench/hx90_snapshot.py")]
     return dict(sha256=audit.hashes(inputs), audit=receipt, python=sys.version,
                 revision=capture("git", "rev-parse", "HEAD"), host=os.uname().nodename,
@@ -68,7 +69,7 @@ def plan_run(root, stage, fd):
     checks = root/"checks"
     checks.mkdir(parents=True)
     save(checks/"reference.json", refs)
-    meta = dict(run=root.parent.name, prior=prior, binding=before, environment=env,
+    meta = dict(run=root.parent.name, prior=prior, binding=before, environment=env, ss_variant="baseline",
                 reference=file_hash(checks/"reference.json"),
                 timer="Instant/hpet and CLOCK_MONOTONIC_RAW/hpet",
                 latency="RDTSCP calibrated against HPET",
@@ -79,17 +80,20 @@ def plan_run(root, stage, fd):
     archive.manifest(root)
 
 
-def measure(plan, i, fd):
+def measure(plan, i, fd, *, executable=None, meter=METER):
     job = plan["jobs"][i]
     spec = job["spec"]
     row = dict(id=f'{plan["checksum"]}:{i}', job=job, source=[source()])
     require(row["source"] == ["hpet"], "clock changed")
     with tempfile.TemporaryDirectory(dir="target") as directory:
         path = Path(directory).resolve()/"stdout"
-        command = dict(args=argv(spec, plan["stage"] == "counts"), cpus=spec["cpus"], out=str(path))
+        args = argv(spec, plan["stage"] == "counts")
+        if executable is not None:
+            args[0] = str(executable)
+        command = dict(args=args, cpus=spec["cpus"], out=str(path))
         request = encode(dict(commands=[command], limit=LIMITS["address_space_mib"] << 20))
         start = time.monotonic()
-        proc = subprocess.Popen([METER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        proc = subprocess.Popen([meter], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, start_new_session=True, text=True, pass_fds=(fd,))
         try:
             output, err = proc.communicate(request, timeout=LIMITS["seconds"])

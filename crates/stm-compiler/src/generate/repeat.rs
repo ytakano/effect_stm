@@ -1,5 +1,5 @@
 //! Lower verified repetitions to Rust loops with statically allocated locals.
-use super::{argument, expression, literal, rust_type, value};
+use super::{argument, expression, literal, prefetch, revisit, rust_type, value};
 use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 use std::collections::BTreeSet;
@@ -38,10 +38,11 @@ pub(super) fn helpers(program: &VerifiedProgram) -> TokenStream {
                 program,
                 allocation: helper.allocation(),
                 depth: 0,
+                cursor: None,
                 inputs: params.clone().map(|arg| quote!(#arg)).collect(),
             };
             let locals = frame.locals();
-            let steps = frame.steps(helper.steps());
+            let steps = frame.steps(helper.steps(), &mut revisit::Reads::default());
             let result = frame.operand(helper.result());
             let lint = (helper.arity() >= 7).then(|| quote!(#[allow(clippy::too_many_arguments)]));
             quote! {
@@ -59,12 +60,25 @@ pub(super) fn helpers(program: &VerifiedProgram) -> TokenStream {
         .collect()
 }
 
-pub(super) fn emit(program: &VerifiedProgram, id: usize) -> TokenStream {
+#[derive(Default)]
+pub(super) struct Hints<'a> {
+    pub(super) cursor: Option<&'a Ident>,
+    pub(super) prefetch: Option<prefetch::Plan>,
+}
+
+pub(super) fn emit(
+    program: &VerifiedProgram,
+    id: usize,
+    reads: &mut revisit::Reads,
+    hints: Hints<'_>,
+) -> TokenStream {
     loop_expression(
         program,
         &program.repeats().bodies[id],
         program.allocation(id),
         0,
+        reads,
+        hints,
         |v| value(program, v),
     )
 }
@@ -74,6 +88,8 @@ fn loop_expression(
     body: &Repeat,
     allocation: &Allocation,
     depth: usize,
+    reads: &mut revisit::Reads,
+    hints: Hints<'_>,
     outer: impl Fn(Value) -> TokenStream,
 ) -> TokenStream {
     let index = format_ident!("_index{depth}");
@@ -93,6 +109,10 @@ fn loop_expression(
         }
     };
 
+    let (prefetch, extend) = hints
+        .prefetch
+        .map(|plan| plan.emit(body, &count, &index))
+        .unwrap_or_default();
     // Captures name stable outer operands directly. Distinct names at each
     // depth keep parent locals visible until the nested RHS completes.
     let mut inputs = vec![quote!(#index), quote!(#carry)];
@@ -101,10 +121,11 @@ fn loop_expression(
         program,
         allocation,
         depth,
+        cursor: hints.cursor,
         inputs,
     };
     let locals = frame.locals();
-    let steps = frame.steps(&body.steps);
+    let steps = reads.in_repeat(body, |local| frame.steps(&body.steps, local));
     let update = (body.next != Value::Scalar(1)).then(|| {
         let next = frame.operand(body.next);
         quote!(#carry = #next;)
@@ -112,9 +133,11 @@ fn loop_expression(
     let mutable = update.is_some().then(|| quote!(mut));
     quote!({
         #check
+        #prefetch
         let #mutable #carry: primitive::u32 = #initial;
         #locals
         for #index in 0u32..#count {
+            #extend
             #steps
             #update
         }
@@ -126,6 +149,7 @@ struct Frame<'a> {
     program: &'a VerifiedProgram,
     allocation: &'a Allocation,
     depth: usize,
+    cursor: Option<&'a Ident>,
     inputs: Vec<TokenStream>,
 }
 
@@ -162,13 +186,17 @@ impl Frame<'_> {
             .collect()
     }
 
-    fn rhs(&self, expr: Expression, ty: Type) -> TokenStream {
+    fn rhs(&self, expr: Expression, ty: Type, revisit: bool) -> TokenStream {
         let operand = |v| self.operand(v);
         match expr {
             // Local slots can only address u32 arrays, never node references.
             Expression::ReadAt(r) => {
                 let reg = self.register(r);
-                quote!(Attempt::read(_tx, #reg)?)
+                if let Some(cursor) = self.cursor {
+                    quote!(Attempt::read_revisit_next(_tx, #reg, &mut #cursor)?)
+                } else {
+                    revisit::read(revisit, quote!(#reg))
+                }
             }
             // A reused destination can be either operand. Use the primitive
             // operations directly without rewriting or reordering operands.
@@ -187,11 +215,12 @@ impl Frame<'_> {
                 ty,
                 &rust_type(self.program, ty),
                 operand,
+                revisit,
             ),
         }
     }
 
-    fn steps(&self, steps: &[Step]) -> TokenStream {
+    fn steps(&self, steps: &[Step], reads: &mut revisit::Reads) -> TokenStream {
         let mut code = TokenStream::new();
         for step in steps {
             // Calls and nested loops charge only inside the callee or loop.
@@ -204,7 +233,8 @@ impl Frame<'_> {
                 Step::Let(dst, expr) => {
                     let slot = self.allocation.slot(*dst);
                     let dest = self.slot(slot);
-                    let rhs = self.rhs(*expr, self.allocation.types()[slot]);
+                    let revisit = reads.record(*dst, *expr);
+                    let rhs = self.rhs(*expr, self.allocation.types()[slot], revisit);
                     quote!(#dest = #rhs;)
                 }
                 Step::Call { dst, helper, args } => {
@@ -232,6 +262,8 @@ impl Frame<'_> {
                         body,
                         self.allocation.nested(*dst),
                         self.depth + 1,
+                        reads,
+                        Hints::default(),
                         |v| self.operand(v),
                     );
                     quote!(#dest = #nested;)

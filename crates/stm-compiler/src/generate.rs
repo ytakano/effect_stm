@@ -206,7 +206,9 @@ pub(super) fn declaration(
 
 mod dispatch;
 mod layout;
+mod prefetch;
 mod repeat;
+mod revisit;
 
 fn emit(
     Module {
@@ -314,6 +316,11 @@ fn emit(
             impl<B: #runtime::Backend, const R: #usize, const W: #usize> Context<B, { R }, { W }> {
                 pub fn new() -> Self {
                     Self { scratch: B::scratch() }
+                }
+
+                /// Read the optional scan breakdown before resetting the counters.
+                pub fn scan_details(&self) -> #runtime::__core::option::Option<#runtime::spi::ScanDetails> {
+                    B::scan_details(&self.scratch)
                 }
 
                 pub fn take_counters(&mut self) -> #runtime::__core::option::Option<#runtime::Counters> {
@@ -740,7 +747,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
     let k = program.longest_path() as u32;
     let constants = bounds(program);
     let result = rust_type(program, program.result_type());
-    let body = body(program);
+    let body = body(program, prefetch::first_loop(program, runtime));
     let (hints, finish) = attempt_hooks(program);
     let cx = quote!(super::Context<B,{R},{W}>);
     let report = quote!(Report<#result>);
@@ -922,6 +929,7 @@ fn expression(
     t: Type,
     ty: &TokenStream,
     value: impl Fn(Value) -> TokenStream,
+    revisit: bool,
 ) -> TokenStream {
     let checked = |a, b, op: TokenStream| {
         let (a, b) = (value(a), value(b));
@@ -1014,7 +1022,7 @@ fn expression(
                     code
                 })
             } else {
-                quote!(Attempt::read(_tx,#reg)?)
+                revisit::read(revisit, quote!(#reg))
             }
         }
         Expression::SameAt(a, b) => {
@@ -1023,7 +1031,7 @@ fn expression(
         }
         Expression::Read(i) => {
             let arg = argument(i);
-            quote!(Attempt::read(_tx, self.#arg)?)
+            revisit::read(revisit, quote!(self.#arg))
         }
         Expression::SameSlot(a, b) => {
             let (a, b) = (argument(a), argument(b));
@@ -1132,7 +1140,7 @@ fn bind_result(program: &VerifiedProgram, dst: usize, result: Type) -> TokenStre
 
 // Verification guarantees properly nested forward branches. Build one Rust
 // block per branch, including when several branches share a join point.
-fn body(program: &VerifiedProgram) -> TokenStream {
+fn body(program: &VerifiedProgram, mut prefetch: Option<prefetch::Plan>) -> TokenStream {
     let value = |v| value(program, v);
     enum Block {
         Branch(TokenStream),
@@ -1146,6 +1154,8 @@ fn body(program: &VerifiedProgram) -> TokenStream {
     let mut blocks = Vec::new();
     let mut labels: Vec<syn::Lifetime> = Vec::new();
     let mut code = repeat::helpers(program);
+    let mut reads = revisit::Reads::default();
+    let cursors = revisit::cursors(program);
     for pc in 0..=program.instructions().len() {
         while matches!(blocks.last(), Some((end, _, _)) if *end == pc) {
             let (_, condition, mut parent): (_, _, TokenStream) = blocks.pop().unwrap();
@@ -1224,7 +1234,19 @@ fn body(program: &VerifiedProgram) -> TokenStream {
         match op {
             Instruction::Repeat { dst, body } => {
                 let reg = register(dst);
-                let expr = repeat::emit(program, body);
+                let cursor = match cursors.get(&body) {
+                    Some(revisit::Cursor::Save(name)) => {
+                        code.extend(quote!(let mut #name = Attempt::read_prefix_len(_tx);));
+                        None
+                    }
+                    Some(revisit::Cursor::Use(name)) => Some(name),
+                    None => None,
+                };
+                let hints = repeat::Hints {
+                    cursor,
+                    prefetch: prefetch.take(),
+                };
+                let expr = repeat::emit(program, body, &mut reads, hints);
                 code.extend(quote!(let #reg: primitive::u32 = #expr;));
             }
             Instruction::Reserve { .. } => {}
@@ -1269,7 +1291,8 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             Instruction::Let(dst, expr) => {
                 let reg = register(dst);
                 let ty = rust_type(program, program.registers()[dst]);
-                let expr = expression(program, expr, program.registers()[dst], &ty, value);
+                let revisit = reads.record(dst, expr);
+                let expr = expression(program, expr, program.registers()[dst], &ty, value, revisit);
                 code.extend(quote!(let #reg: #ty = #expr;));
             }
             Instruction::Free(..) => unreachable!("verified pool expansion"),

@@ -4,6 +4,7 @@
 use super::*;
 use std::collections::VecDeque;
 use std::ops::Range;
+use stm::spi::{Counters, ScanDetails};
 
 #[cfg(feature = "version-groups")]
 pub(super) mod grouped;
@@ -91,6 +92,10 @@ stm::stm_module! {
 
 stamp_app!(tx, N, App::details);
 
+pub(super) fn diagnostic(case: &Case, env: &Env) -> Result<Row> {
+    run_with::<stm_backends::SsStmWithCounters>(case, env)
+}
+
 fn block(words: &[u32]) -> tx::Block {
     tx::Block {
         a: words[0],
@@ -128,6 +133,7 @@ struct App {
     dims: [usize; 3],
     blocked: [u32; WORDS],
     jobs: Vec<Pair>,
+    diagnostic: bool,
 }
 
 struct Local {
@@ -140,6 +146,53 @@ struct Local {
     results: Vec<(usize, Range<usize>)>,
     searches: u64,
     reroutes: u64,
+    reserve: Option<Box<ReserveStats>>,
+}
+
+// One complete round only. The histogram counts successful reservations.
+// The scan counters include every reserve attempt, even retries and reroutes.
+#[repr(align(128))]
+struct ReserveStats {
+    successful: [u64; WORDS + 1],
+    scans: ScanDetails,
+}
+
+impl ReserveStats {
+    fn new() -> Self {
+        Self {
+            successful: [0; WORDS + 1],
+            scans: ScanDetails::default(),
+        }
+    }
+
+    fn add(&mut self, other: &Self) {
+        for (total, n) in self.successful.iter_mut().zip(&other.successful) {
+            *total += n;
+        }
+        self.add_scans(&other.scans);
+    }
+
+    fn add_scans(&mut self, scans: &ScanDetails) {
+        let total = &mut self.scans;
+        total.rereads += scans.rereads;
+        total.slot_filtered += scans.slot_filtered;
+        total.group_filtered += scans.group_filtered;
+        total.slot_hints += scans.slot_hints;
+        total.group_hints += scans.group_hints;
+        total.slot.entries += scans.slot.entries;
+        total.slot_hits += scans.slot_hits;
+        total.position_hits += scans.position_hits;
+        total.loop_prepared += scans.loop_prepared;
+        total.loop_extensions += scans.loop_extensions;
+        total.predictions += scans.predictions;
+        total.prefetched += scans.prefetched;
+        total.group.entries += scans.group.entries;
+        total.revalidate.entries += scans.revalidate.entries;
+        total.revalidate.calls += scans.revalidate.calls;
+        total.link.entries += scans.link.entries;
+        total.pending.entries += scans.pending.entries;
+        total.finalize.entries += scans.finalize.entries;
+    }
 }
 
 fn bit(index: usize) -> u32 {
@@ -162,7 +215,9 @@ impl App {
             (1..=WORKERS).contains(&case.workers),
             "Labyrinth worker bound"
         );
-        Self::input(case.variant)
+        let mut app = Self::input(case.variant)?;
+        app.diagnostic = case.series == "reserve-diagnostic";
+        Ok(app)
     }
 
     fn input(variant: usize) -> Result<Self> {
@@ -180,6 +235,7 @@ impl App {
             dims: [0; 3],
             blocked: [0; WORDS],
             jobs: Vec::new(),
+            diagnostic: false,
         };
         for line in source
             .lines()
@@ -263,6 +319,7 @@ impl App {
             results: workspace(self.jobs.len(), (usize::MAX, 0..0)),
             searches: 0,
             reroutes: 0,
+            reserve: self.diagnostic.then(|| Box::new(ReserveStats::new())),
         }
     }
 
@@ -371,6 +428,10 @@ impl App {
         if meter.round == 0 {
             local.searches = 0;
             local.reroutes = 0;
+            if let Some(stats) = local.reserve.as_deref_mut() {
+                *stats = ReserveStats::new();
+                std::hint::black_box(stats);
+            }
         }
         let mut routed = 0;
         let limit = self.jobs.len() as u32;
@@ -419,14 +480,44 @@ impl App {
         let size = locals[0].costs.len();
         let (source, _, requests) = INPUTS[usize::from(size == 48 * 48 * 3)];
         let finished = locals.iter().map(|l| l.results.len()).sum::<usize>();
-        serde_json::json!({
+        let mut details = serde_json::json!({
             "input_sha256": crate::digest(source),
             "requests_per_round": requests,
             "unfinished_in_last_round": requests - finished,
             "no_route_in_last_round": locals.iter().flat_map(|l| &l.results).filter(|(_, range)|range.is_empty()).count(),
             "searches": locals.iter().map(|l| l.searches).sum::<u64>(),
             "reroutes": locals.iter().map(|l| l.reroutes).sum::<u64>(),
-        })
+        });
+        if locals[0].reserve.is_some() {
+            let mut total = ReserveStats::new();
+            for l in locals {
+                total.add(l.reserve.as_ref().unwrap());
+            }
+            let scans = total.scans;
+            details["reserve"] = serde_json::json!({
+                "m": total.successful.as_slice(),
+                "rereads": scans.rereads,
+                "slot_filtered": scans.slot_filtered,
+                "group_filtered": scans.group_filtered,
+                "slot_hints": scans.slot_hints,
+                "group_hints": scans.group_hints,
+                "slot_entries": scans.slot.entries,
+                "slot_hits": scans.slot_hits,
+                "position_hits": scans.position_hits,
+                "loop_prepared": scans.loop_prepared,
+                "loop_extensions": scans.loop_extensions,
+                "predictions": scans.predictions,
+                "prefetched": scans.prefetched,
+                "group_entries": scans.group.entries,
+                "revalidate_entries": scans.revalidate.entries,
+                "revalidate_calls": scans.revalidate.calls,
+                "link_entries": scans.link.entries,
+                "pending_entries": scans.pending.entries,
+                "finalize_entries": scans.finalize.entries,
+                "scanned_entries": scans.scanned_entries(),
+            });
+        }
+        details
     }
 
     fn verify(&self, values: &[u32], locals: &[Local], complete: bool) -> Result<()> {
@@ -445,6 +536,7 @@ impl App {
         );
         for (worker, local) in locals.iter().enumerate() {
             let mut routed = 0;
+            let mut lengths = [0u64; WORDS + 1];
             for (i, range) in &local.results {
                 ensure!(
                     *i < next && !seen[*i],
@@ -461,6 +553,7 @@ impl App {
                     continue;
                 }
                 routed += 1;
+                let mut touched = [false; WORDS];
                 ensure!(
                     path.first() == Some(&job.dst) && path.last() == Some(&job.src),
                     "incorrect Labyrinth endpoints"
@@ -471,13 +564,21 @@ impl App {
                         "Labyrinth interior blocked or overlapping"
                     );
                     grid[p / 32] |= bit(p);
+                    touched[p / 32] = true;
                 }
+                lengths[touched.iter().filter(|&&v| v).count()] += 1;
                 for edge in path.windows(2) {
                     ensure!(
                         distance_squared(self.dims, edge[0], edge[1]) == 1,
                         "disconnected Labyrinth path"
                     );
                 }
+            }
+            if let Some(stats) = &local.reserve {
+                ensure!(
+                    complete && lengths == stats.successful,
+                    "reserve histogram mismatch"
+                );
             }
             let published = values[PUBLISHED + worker];
             ensure!(
@@ -543,9 +644,24 @@ impl Local {
     }
 }
 
+fn checked_scans(details: ScanDetails, counters: Option<Counters>) -> Step<Option<ScanDetails>> {
+    let counters = counters.ok_or(Fault::Invalid)?;
+    let validations = details
+        .revalidate
+        .calls
+        .saturating_add(details.finalize.calls);
+    if counters.scanned_entries != Some(details.scanned_entries())
+        || counters.validations != Some(validations)
+    {
+        return Err(Fault::Invalid);
+    }
+    Ok(Some(details))
+}
+
 // Both layouts use the same transaction boundaries and worker-owned slots.
 // Candidate offsets are in eight-word blocks, relative to the staging area.
 trait Grid {
+    fn take_scans(&mut self) -> Step<Option<ScanDetails>>;
     fn pop(&mut self, meter: &mut Meter, limit: u32) -> Step<u32>;
     fn publish(&mut self, meter: &mut Meter, id: usize, value: u32) -> Step<()>;
     fn copy_grid(&mut self, meter: &mut Meter, start: usize) -> Step<[u32; 8]>;
@@ -554,6 +670,17 @@ trait Grid {
 }
 
 impl<B: Backend> Grid for Client<'_, '_, B> {
+    #[inline]
+    fn take_scans(&mut self) -> Step<Option<ScanDetails>> {
+        let Executor::Direct(cx) = &mut self.engine else {
+            return Ok(None);
+        };
+        let Some(details) = cx.scan_details() else {
+            return Ok(None);
+        };
+        checked_scans(details, cx.take_counters())
+    }
+
     fn pop(&mut self, meter: &mut Meter, limit: u32) -> Step<u32> {
         transact!(
             self,
@@ -633,12 +760,173 @@ fn commit_path(
     for i in (0..2 * count).step_by(8) {
         client.stage(meter, first + i / 8, &local.pairs[i..i + 8])?;
     }
-    client.reserve(meter, first, count)
+    // The ordinary backend specializes both take_scans calls to None.
+    client.take_scans()?;
+    let accepted = client.reserve(meter, first, count)?;
+    if let Some(scans) = client.take_scans()? {
+        let stats = local.reserve.as_deref_mut().ok_or(Fault::Invalid)?;
+        stats.successful[count] += u64::from(accepted);
+        stats.add_scans(&scans);
+    }
+    Ok(accepted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserve_extends_the_prefetch_after_five_complete_triples() {
+        use stm_backends::{
+            SS_LOOP_PREFETCH, SS_POSITION, SS_REREAD, SS_SELECTIVE, SsStmWithCounters,
+        };
+        let mut cells = [0; N];
+        for i in 0..10 {
+            cells[WORDS + 2 * i] = i as u32;
+            cells[WORDS + 2 * i + 1] = 1;
+        }
+        let db = tx::Stm::<SsStmWithCounters>::with_layout(tx::Layout::fixed(cells)).unwrap();
+        let mut cx = tx::Context::<_, 30, 10>::new();
+        let reserve = tx::reserve::bind(
+            &db,
+            db.values().slice(0).unwrap(),
+            db.values().slice(WORDS).unwrap(),
+            10,
+        )
+        .unwrap();
+        assert_eq!(reserve.run(&mut cx, policy(BUDGET)).result, Ok(true));
+        let scans = cx.scan_details().unwrap();
+        assert_eq!(checked_scans(scans, cx.take_counters()), Ok(Some(scans)));
+        assert_eq!((scans.slot_first, scans.slot_hits), (30, 30));
+        let prefetch = u64::from(SS_LOOP_PREFETCH);
+        assert_eq!(scans.loop_extensions, prefetch);
+        assert_eq!(scans.loop_prepared, 30 * prefetch);
+        assert_eq!(scans.predictions, 10 * prefetch);
+        assert_eq!(scans.prefetched, 30 * prefetch);
+        // Two batches of five triples validate the first 15 reads once.
+        // Without prefetch the first pass inspects 0 + ... + 29 entries.
+        let (calls, entries) = if SS_LOOP_PREFETCH { (1, 15) } else { (30, 435) };
+        let second = u64::from(!(SS_REREAD || SS_SELECTIVE || SS_POSITION));
+        assert_eq!(scans.revalidate.calls, calls + 30 * second);
+        assert_eq!(scans.revalidate.entries, entries + 900 * second);
+        cells[..10].fill(1);
+        assert_eq!(db.into_values(), cells);
+
+        let mut app = App::parse("d 4 1 1\np 0 0 0 3 0 0").unwrap();
+        app.diagnostic = true;
+        let mut local = app.local(0);
+        local.reserve.as_mut().unwrap().add_scans(&scans);
+        assert_eq!(
+            App::details(&[local])["reserve"]["loop_extensions"],
+            prefetch
+        );
+    }
+
+    #[test]
+    fn reserve_counts_three_repeated_reads_per_distinct_grid_word() {
+        use stm_backends::{
+            SS_LOOP_PREFETCH, SS_POSITION, SS_REREAD, SS_SELECTIVE, SsStmWithCounters,
+        };
+        let mut cells = [0; N];
+        cells[WORDS..WORDS + 8].copy_from_slice(&[0, 1, 5, 2, 6, 4, 215, 8]);
+        let db = tx::Stm::<SsStmWithCounters>::with_layout(tx::Layout::fixed(cells)).unwrap();
+        let mut cx = tx::Context::<_, { 3 * WORDS }, WORDS>::new();
+        let reserve = |count| {
+            tx::reserve::bind(
+                &db,
+                db.values().slice(0).unwrap(),
+                db.values().slice(WORDS).unwrap(),
+                count,
+            )
+            .unwrap()
+        };
+        assert_eq!(reserve(0).run(&mut cx, policy(BUDGET)).result, Ok(true));
+        assert_eq!(
+            reserve(217).run(&mut cx, policy(BUDGET)).result,
+            Err(stm::Error::OutOfBounds)
+        );
+        assert_eq!(cx.scan_details(), Some(ScanDetails::default()));
+        assert_eq!(reserve(4).run(&mut cx, policy(BUDGET)).result, Ok(true));
+        let scans = cx.scan_details().unwrap();
+        let reuse = SS_REREAD || SS_SELECTIVE || SS_POSITION;
+        assert_eq!(scans.rereads, if reuse { 12 } else { 0 });
+        assert_eq!(scans.slot_hits, 12);
+        assert_eq!(scans.position_hits, if SS_POSITION { 12 } else { 0 });
+        assert_eq!(scans.loop_prepared, if SS_LOOP_PREFETCH { 12 } else { 0 });
+        assert_eq!(scans.loop_extensions, 0);
+        assert_eq!(scans.predictions, if SS_LOOP_PREFETCH { 4 } else { 0 });
+        assert_eq!(scans.prefetched, scans.loop_prepared);
+        // First visits validate prefixes of lengths 0..12. The second
+        // pass validates the entire log on each read unless it reuses it.
+        let first = u64::from(!SS_LOOP_PREFETCH);
+        let second = u64::from(!reuse);
+        assert_eq!(scans.revalidate.calls, 12 * (first + second));
+        assert_eq!(scans.revalidate.entries, 66 * first + 144 * second);
+        let counters = cx.take_counters().unwrap();
+        assert_eq!(checked_scans(scans, Some(counters)), Ok(Some(scans)));
+        let mut invalid = counters;
+        invalid.scanned_entries = Some(0);
+        assert_eq!(checked_scans(scans, Some(invalid)), Err(Fault::Invalid));
+        invalid = counters;
+        invalid.validations = Some(0);
+        assert_eq!(checked_scans(scans, Some(invalid)), Err(Fault::Invalid));
+
+        let mut app = App::parse("d 4 1 1\np 0 0 0 3 0 0").unwrap();
+        app.diagnostic = true;
+        let mut locals = [app.local(0), app.local(1)];
+        for local in &mut locals {
+            local.reserve.as_mut().unwrap().add_scans(&scans);
+        }
+        let details = App::details(&locals);
+        let stats = &details["reserve"];
+        assert_eq!(stats["slot_hits"], 24);
+        assert_eq!(stats["position_hits"], 2 * scans.position_hits);
+        assert_eq!(stats["loop_prepared"], 2 * scans.loop_prepared);
+        assert_eq!(stats["predictions"], 2 * scans.predictions);
+        assert_eq!(stats["prefetched"], 2 * scans.prefetched);
+        assert_eq!(
+            stats["slot_entries"],
+            if SS_POSITION { 2 * 12 } else { 2 * 78 }
+        );
+        assert_eq!(stats["group_entries"], 0);
+        assert_eq!(stats["link_entries"], 2 * (3 + 6 + 9 + 12));
+        assert_eq!(stats["pending_entries"], 2 * 4 * (1 + 2 + 3));
+        assert_eq!(stats["finalize_entries"], 2 * 12);
+        assert_eq!(stats["revalidate_calls"], 2 * scans.revalidate.calls);
+        assert_eq!(stats["revalidate_entries"], 2 * scans.revalidate.entries);
+        assert_eq!(
+            stats["scanned_entries"],
+            2 * counters.scanned_entries.unwrap()
+        );
+        assert_eq!(reserve(4).run(&mut cx, policy(BUDGET)).result, Ok(false));
+        let declined = cx.scan_details().unwrap();
+        assert_eq!(declined.rereads, 0);
+        assert_eq!(declined.position_hits, 0);
+        assert_eq!(declined.loop_prepared, scans.loop_prepared);
+        assert_eq!(declined.predictions, scans.predictions);
+        assert_eq!(declined.prefetched, if SS_LOOP_PREFETCH { 3 } else { 0 });
+    }
+
+    #[test]
+    fn reconstructed_paths_validate_distinct_words_and_exclude_endpoints() {
+        let mut app = App::parse("d 4 1 1\np 0 0 0 3 0 0").unwrap();
+        app.diagnostic = true;
+        let mut local = app.local(0);
+        local.points.extend([3, 2, 1, 0]);
+        local.results.push((0, 0..4));
+        let mut cells = app.initial();
+        cells[0] |= bit(1) | bit(2);
+        cells[HEAD] = 1;
+        cells[PUBLISHED] = 2;
+        assert!(
+            app.verify(&cells, std::slice::from_ref(&local), true)
+                .is_err()
+        );
+        local.reserve.as_mut().unwrap().successful[1] = 1;
+        app.verify(&cells, std::slice::from_ref(&local), true)
+            .unwrap();
+        assert_eq!(App::details(&[local])["reserve"]["m"][1], 1);
+    }
 
     #[test]
     fn sequential_routes_match_original_c_grids() {

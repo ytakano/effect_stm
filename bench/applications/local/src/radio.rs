@@ -1,14 +1,10 @@
 //! Weighted co-channel and adjacent-channel interference on a ring.
 use crate::model::*;
-#[cfg(not(feature = "counts"))]
-use effect_stm::__GroupedBackend as Grouped;
 #[cfg(feature = "counts")]
 use effect_stm::backends::{SsStmWithCounters, Tl2WithCounters};
 use effect_stm::{BranchWrites, prelude::*};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-#[cfg(feature = "counts")]
-use stm_backends::GroupedSsStmWithCounters as Grouped;
 
 const N: usize = 8192;
 const MAX_DEGREE: usize = 128;
@@ -249,9 +245,10 @@ impl Problem for Radio {
             "ss-auto" => self.transactional("ss-auto", air::Stm::<SsStmWithCounters>::with_initial),
             #[cfg(feature = "counts")]
             "ss-cell" => self.transactional("ss-cell", air::Stm::<SsStmWithCounters>::with_initial),
-            "ss-identity" => {
-                self.transactional("ss-identity", air::Stm::<Grouped<Identity>>::with_initial)
-            }
+            "ss-identity" => self.transactional(
+                "ss-identity",
+                air::Stm::<Grouped<Identity, { stm_backends::ss_use_index(R, 1) }>>::with_initial,
+            ),
             #[cfg(not(feature = "counts"))]
             "tl2" => self.transactional("tl2", air::Stm::<Tl2>::with_initial),
             #[cfg(feature = "counts")]
@@ -371,7 +368,7 @@ where
                     .unwrap()
                     .run(&mut cx, policy);
             #[cfg(feature = "counts")]
-            record(cx.take_counters().unwrap());
+            record(cx.scan_details(), cx.take_counters().unwrap());
             report.into()
         })
     }

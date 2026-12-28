@@ -83,7 +83,7 @@ def _entries(data, pattern, names):
     return found
 
 
-def _check(tree, link, symbols, assembly, grouped=False):
+def _check(tree, link, symbols, assembly, grouped=False, indexed=False):
     for kind, data in (("tree", tree), ("map", link), ("nm", symbols), ("objdump", assembly)):
         _clean(kind, data)
     required = {b"stm-bench", b"stm", b"stm-spi", b"stm-backends", b"stm-delegation"}
@@ -96,9 +96,11 @@ def _check(tree, link, symbols, assembly, grouped=False):
     if grouped:
         for app, transactions in (("kmeans", ("contribute", "clear")), ("labyrinth", ("stage", "reserve"))):
             module = f"stm_bench::stamp::{app}::grouped::tx::"
+            base = f"ss_grouped::Engine<stm_backends::atomic::Native, {module}__VersionGroups, ()"
+            tails = (", stm_backends::wide::ss_grouped::index::Tables>",) if indexed and app == "labyrinth" else (">", ", ()>")
             for tx in transactions:
                 matches = {entry for entry in emitted if entry.startswith(f"<{module}{tx}::Call<".encode())
-                           and f"ss_grouped::Engine<stm_backends::atomic::Native, {module}__VersionGroups, ()>".encode() in entry}
+                           and any((base + tail).encode() in entry for tail in tails)}
                 if not matches:
                     raise RuntimeError(f"missing inferred SS-STM code for {app} {tx}")
                 names.update(matches)
@@ -139,7 +141,7 @@ def _run(*command, cwd=ROOT):
     return completed.stdout
 
 
-def audit(binary: Path, *, grouped=False) -> dict:
+def audit(binary: Path, *, grouped=False, extra_features=()) -> dict:
     """Return hashes and checked coverage or raise RuntimeError before measurement."""
     try:
         binary = binary.resolve(strict=True)
@@ -147,12 +149,13 @@ def audit(binary: Path, *, grouped=False) -> dict:
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
         evidence = {
             "tree": _run("cargo", "+stable", "tree", "--locked", "-p", "stm-bench",
-                         "--features", "stamp,version-groups" if grouped else "stamp", "--edges", "normal,no-proc-macro", "--prefix", "none"),
+                         "--features", ",".join(["stamp,version-groups" if grouped else "stamp", *extra_features]),
+                         "--edges", "normal,no-proc-macro", "--prefix", "none"),
             "link": link.read_bytes(),
             "symbols": _run("nm", "-nSC", "--defined-only", "--", binary.name, cwd=binary.parent),
             "assembly": _run("objdump", "-dC", "--no-show-raw-insn", "--", binary.name, cwd=binary.parent),
         }
-        coverage = _check(**evidence, grouped=grouped)
+        coverage = _check(**evidence, grouped=grouped, indexed=any("ss-index" in f for f in extra_features))
         if grouped:
             coverage["grouped_apps"] = 2
         if digest != hashlib.sha256(binary.read_bytes()).hexdigest() or link.read_bytes() != evidence["link"]:

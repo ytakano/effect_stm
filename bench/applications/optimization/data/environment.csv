@@ -1,0 +1,8 @@
+comparison,suite,pairs,windows,processes,worker_cpus,boot,kernel,clocksource,pswpin,pswpout,worker_device_irqs,worker_other_irqs,worker_softirqs,tctl_min_mC,tctl_max_mC,tctl_missing
+aa,stamp,24,24,4608,"2,4,6,8,10,12,14",ba027c28-2f4c-457b-a23a-854fef4fb82f,6.8.0-155-generic,hpet,11,0,180758,4379987,244120,39500,74125,0
+aa,short,24,24,1152,"2,4,6,8,10,12,14",ba027c28-2f4c-457b-a23a-854fef4fb82f,6.8.0-155-generic,hpet,0,0,2912,38088,3926,32875,62625,0
+reread,stamp,24,24,4608,"2,4,6,8,10,12,14",ba027c28-2f4c-457b-a23a-854fef4fb82f,6.8.0-155-generic,hpet,1,0,180664,3950726,241574,44375,74875,0
+reread,short,24,24,1152,"2,4,6,8,10,12,14",ba027c28-2f4c-457b-a23a-854fef4fb82f,6.8.0-155-generic,hpet,0,0,2181,40141,3082,44375,53625,0
+index,stamp,24,24,4608,"2,4,6,8,10,12,14",ba027c28-2f4c-457b-a23a-854fef4fb82f,6.8.0-155-generic,hpet,61,0,169104,3989129,231593,45375,73625,0
+index,short,24,24,1152,"2,4,6,8,10,12,14",ba027c28-2f4c-457b-a23a-854fef4fb82f,6.8.0-155-generic,hpet,0,0,2232,38619,3179,44375,53000,0
+quiet,stamp,12,12,2304,"2,4,6,8,10,12,14",ba027c28-2f4c-457b-a23a-854fef4fb82f,6.8.0-155-generic,hpet,0,0,82516,1993387,113633,40500,72125,0

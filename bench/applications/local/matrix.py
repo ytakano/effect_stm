@@ -14,6 +14,13 @@ INVARIANTS = (*HASHES, "initial_cost", "final_cost", "costs", "gain", "changes",
 TRIALS = {**SEEDS, "counts": [4013]}
 ROUNDS = {"radio": 4, "routing": 16}
 SCHEMA = 1
+# Existing manifests predate explicit SS build metadata.
+SS_VARIANTS = {
+    "baseline": (False, "none"), "reread": (True, "none"),
+    "index": (False, "hints"), "combined": (True, "hints"),
+    **{prefix+"-"+mode: (prefix == "combined", mode)
+       for prefix in ("index", "combined") for mode in ("slot", "group", "both")},
+}
 
 
 def instances(case, stage):
@@ -63,5 +70,7 @@ def block(job):
 
 def make_plan(case, stage, metadata):
     rows = jobs(case, stage)
-    return dict(schema=SCHEMA, case=case, stage=stage, metadata=metadata, limits=LIMITS,
+    if "ss_variant" in metadata:
+        require(metadata["ss_variant"] in SS_VARIANTS, "unknown SS build")
+    return dict(schema=2 if "ss_variant" in metadata else SCHEMA, case=case, stage=stage, metadata=metadata, limits=LIMITS,
                 count=len(rows), jobs=rows)

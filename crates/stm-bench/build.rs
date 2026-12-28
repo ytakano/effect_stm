@@ -57,6 +57,49 @@ fn main() {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     );
+    if env::var_os("CARGO_FEATURE_STAMP").is_some() {
+        // Keep this list in sync with bench/stamp/paired.py. A revision
+        // alone cannot distinguish local changes to the measured code.
+        let mut sources = Sha256::new();
+        for file in [
+            "../../Cargo.toml",
+            "../../Cargo.lock",
+            "build.rs",
+            "../../bench/stamp/inputs/intruder-signatures.txt",
+            "../../bench/stamp/inputs/random-n2048-d16-c16.txt",
+            "../../bench/stamp/inputs/labyrinth/random-x32-y32-z3-n96.txt",
+            "../../bench/stamp/inputs/labyrinth/random-x48-y48-z3-n64.txt",
+        ] {
+            println!("cargo:rerun-if-changed={file}");
+            sources.update(fs::read(file).unwrap());
+        }
+        for root in [
+            ".",
+            "../stm-bench-clock",
+            "../stm-backends",
+            "../stm-spi",
+            "../stm",
+            "../stm-delegation",
+            "../stm-host",
+            "../stm-alloc",
+            "../effect-stm-sync",
+            "../stm-workloads",
+            "../stm-compiler",
+            "../stm-macros",
+            "../stm-ir",
+        ] {
+            println!("cargo:rerun-if-changed={root}/Cargo.toml");
+            println!("cargo:rerun-if-changed={root}/src");
+            sources.update(fs::read(format!("{root}/Cargo.toml")).unwrap());
+            hash_sources(Path::new(&format!("{root}/src")), &mut sources);
+        }
+        let digest = sources
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        println!("cargo:rustc-env=STAMP_SOURCE={digest}");
+    }
     if env::var_os("CARGO_FEATURE_POOL_EVALUATION").is_some() {
         let mut sources = Sha256::new();
         for path in [

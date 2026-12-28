@@ -760,6 +760,32 @@ STM は初回を含めて最大 8 試行。直接・逐次版は各要求を 1 �
 検査を通過した場合だけ全要求の <code>latency_ns</code> と成功分の <code>successful_latency_ns</code> を出力する。
 p50・p99 は昇順で 1 始まりの <code>ceil(標本数 × p / 100)</code> 番目。標本がなければ null。</li>
 </ul>
+<h2>SS-STM の走査内訳</h2>
+<p><a href="../plan/local_search_optimization.md">最適化計画</a>の新しい測定行は、通常版と計数版の両方で
+<code>ss_variant</code> にビルド時の選択、<code>ss_index_effective</code> に実際の表の構成を記録する。
+既定は <code>baseline</code>。Cargo 機能 <code>ss-reread</code> は <code>reread</code>、<code>ss-index</code> は <code>index</code>、併用は <code>combined</code>。
+表だけの試作には <code>ss-index-slot</code>、<code>ss-index-group</code>、<code>ss-index-both</code> を使う。
+実効値は <code>none</code>、<code>slot</code>、<code>group</code>、<code>both</code>、<code>hints</code> のいずれかで、
+セル別版と短い読取ログでは表を使わない。版共有版は R ≥ 256 かつ 24R + 32W ≥ 20,480 のときに表を使う。
+<a href="../bench/applications/optimization/README.md">対比較の手順</a>を参照。版の共有範囲は <code>groups</code> と <code>group_words</code> に残す。
+<a href="../bench/applications/local/check.py">検査器</a>に <code>expected_variant</code> を渡すと欠落や取り違えも拒否する。
+旧形式の記録は元の検証回数の式で再検査できる。</p>
+<p><code>counts</code> を加えたビルドでは SS の各要求で <code>scanned_entries</code> と
+<a href="../bench/applications/local/src/model/metrics.rs">6 箇所の計数</a>の合計を照合してから集計する。
+<code>counters.scans</code> の <code>slot</code> は論理セル、<code>group</code> は版の代表、<code>pending</code> は仮書込み、
+<code>link</code> は書込先の対応付け、<code>revalidate</code> は読取中の検証、<code>finalize</code> は最終検証を指す。
+<code>_calls</code> は空のログやマスクによる不在判定も含む呼出数、<code>_entries</code> は位置ヒントの照合も含む走査項目数。
+<code>_hits</code> は既読、<code>_first</code> は初見、<code>_collisions</code> はマスクが陽性だった初見、
+<code>_filtered</code> は大きな表で不在と分かった数、<code>_hints</code> は位置ヒントの命中数。
+<code>rereads</code> はセル別版で全体再検証を省いた再読数。新形式の計数結果では
+<a href="../bench/applications/local/report.py">集計器</a>が合計と要求あたりの値を <code>scans.csv</code> に出力する。</p>
+<p>競合のない成功要求では、改善を採用した場合を I = 1、棄却した場合を I = 0 とする。
+無線の検証回数はセル別で <code>1 + dC + I</code>、再読省略時と恒等表で <code>1 + d + I</code>、CAS はいずれも I 回。
+配送は帰庫を含む区間数を h、交換案の異なる距離表添字数を D とし、
+自動版の検証回数は <code>2h + 4 + D + I</code>、恒等表と再読を省いたセル別版は <code>6h + 4 + D + I</code>、
+従来のセル別版は <code>10h + I</code>。CAS は自動版で 4I 回、他の SS では 10I 回。
+<a href="../bench/applications/local/routing_oracle.py">独立した逐次計算</a>で初期状態と提案列を復元し、棄却案も含めて D を求め、
+各改善量のハッシュ、初見数、検証回数、確定時に調べた項目数を照合する。</p>
 </details></section></main>
 <footer><strong>EffectSTM</strong>　<a href="#top">先頭へ</a>　<a href="../bench/applications/local/README.md">実施・再集計手順</a>　<a href="application_results.html#flow">先行するグラフ更新の評価</a></footer>
 </body></html>
