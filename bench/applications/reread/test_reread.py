@@ -14,6 +14,9 @@ from . import build, controls, experiment
 class ReadCosts(unittest.TestCase):
     def test_balance_and_scope(self):
         self.assertEqual(build.COMPARISONS, ("aa", "selective", "position", "prefetch", "reread"))
+        self.assertEqual(build.FEATURES["ordered"], ["stm-backends/ss-ordered"])
+        self.assertIn("ordered", build.SCREEN)
+        self.assertNotIn("ordered", build.VARIANTS)
         schedule = list(controls.schedule())
         self.assertEqual(len(schedule), 50)
         for seat in range(5):
@@ -48,7 +51,7 @@ class ReadCosts(unittest.TestCase):
             self.assertEqual((row["value"], row["slot_first"], row["loop_prepared"], row["prefetched"],
                               row["predictions"]), (0, 2, min(n, 16), 2, min(n, 16)//2))
         rows = [dict(controls.model(*case, "prefetch"), elapsed_ns=1, reread=False, index="none",
-                     selective=False, position=False, prefetch=True) for case in controls.CASES]
+                     selective=False, position=False, prefetch=True, ordered=False) for case in controls.CASES]
         controls.check("prefetch", rows)
         for field, value in (("loop_prepared", 1024), ("prefetched", True), ("value", 1),
                              ("prefetch", False), ("elapsed_ns", 0)):
@@ -61,10 +64,10 @@ class ReadCosts(unittest.TestCase):
         main = dict(suite="stamp", app="labyrinth", input=1, workers=7, method="ss",
                     speed_low=1.05, speed_high=1.1, p99_low=0.7, p99_high=1.05,
                     success_low=-.01, success_high=.01, limit_low=0, limit_high=.01)
-        counters = dict(rereads=3, position_hits=3, predictions=1, loop_prepared=3, prefetched=3)
+        counters = dict(rereads=3, position_hits=3, predictions=1, loop_prepared=3, prefetched=3, link_entries=1)
         for key, name in (("selective", "rereads"), ("position", "position_hits"),
                           ("prefetch", "predictions"), ("prefetch", "prefetched"),
-                          ("prefetch", "loop_prepared")):
+                          ("prefetch", "loop_prepared"), ("ordered", "link_entries"), ("ordered", "position_hits")):
             d = dict(right={"ss": dict(reserve=counters.copy())})
             self.assertTrue(aggregate.usable(main, key, d))
             self.assertEqual(stats.decide(main, main, key)["decision"], stats.PASS)

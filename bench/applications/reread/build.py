@@ -15,13 +15,15 @@ HERE = BASE/"reread"
 PROTOCOL = HERE/"protocol.md"
 FEATURES = {"baseline": [], **{name: ["stm-backends/"+key] for name, key in
                                (*schedule.READ_FEATURES.items(), ("reread", "ss-reread"))}}
-VARIANTS = tuple(FEATURES)
+# The published five-way schedule and its CPU assignments stay fixed.
+VARIANTS = ("baseline", "selective", "position", "prefetch", "reread")
 COMPARISONS = ("aa", *VARIANTS[1:])
+SCREEN = (*VARIANTS[1:], "ordered")
 PROGRAMS = ("stm-bench", "ss_search")
 
 
 def options(root):
-    return dict(run=root.name, features=FEATURES, order=list(COMPARISONS),
+    return dict(run=root.name, features={v: FEATURES[v] for v in VARIANTS}, order=list(COMPARISONS),
                 protocol=file_hash(PROTOCOL), source=file_hash(root/"source.json"))
 
 
@@ -123,7 +125,8 @@ def build(root):
 def verify(root):
     programs = binaries(root, complete=True)
     identities = {}
-    for variant, features in FEATURES.items():
+    for variant in VARIANTS:
+        features = FEATURES[variant]
         directory = root/"bin"/variant
         binary = directory/"stm-bench"
         record = unseal(decode((directory/"build.json").read_bytes()))

@@ -15,11 +15,15 @@ from ..records import decode, encode, file_hash, seal, unseal
 from . import quick as q, screen_results, trial
 
 
+def flags(name):
+    return dict(selective=False, position=name == "ordered", ordered=name == "ordered", prefetch=name == "prefetch")
+
+
 class Screening(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.directory = self.root/"sample"
-        for name in ("baseline", "prefetch"):
+        for name in ("baseline", "prefetch", "ordered"):
             path = self.root/"bin"/name
             path.mkdir(parents=True)
             for program in ("stm-bench", "ss_search"):
@@ -41,9 +45,10 @@ class Screening(unittest.TestCase):
         archive.write_bytes(b"fixture")
         source = self.root/"source.json"
         source.write_text(encode(seal(dict(archive=file_hash(archive)))))
-        for name in ("baseline", "prefetch"):
+        for name in ("baseline", "prefetch", "ordered"):
             path = self.root/"bin"/name
-            build = dict(variant=name, source=file_hash(source), identity=q.stamp.identity(path/"stm-bench"),
+            build = dict(variant=name, features=q.FEATURES[name], source=file_hash(source),
+                         identity=q.stamp.identity(path/"stm-bench"),
                          artifacts={p.name: file_hash(p) for p in path.iterdir()})
             (path/"build.json").write_text(encode(seal(build)))
         self.calls.clear()
@@ -65,16 +70,16 @@ class Screening(unittest.TestCase):
         data = dict(work=spec["work"], workers=n, calls=n*calls, done=n*calls, elapsed_ns=end-start,
                     engine="ss-stm-grouped-64", records=records, final_values=values, latency=latency,
                     p99_ns=1 if latency else None, index="none", reread=False,
-                    selective=False, position=False, prefetch=job["variant"] == "prefetch")
+                    **flags(job["variant"]))
         return dict(job=job, id=f'{plan["checksum"]}:{i}', code=0, error="", data=data, start=start, end=end)
 
     def invoke(self, command, data=None, *, binary):
         self.calls[command] += 1
-        candidate = binary.parent.name == "prefetch"
+        options = flags(binary.parent.name)
+        candidate = any(options.values())
         if command == "identity":
             return dict(build='PROFILE="release"', source_sha256="a"*64, generator_sha256="b"*64,
-                        version_groups=True, reread=False, index="none", selective=False, position=False,
-                        prefetch=candidate)
+                        version_groups=True, reread=False, index="none", **options)
         if command == "verify":
             self.assertEqual(data[0]["cases"], [row["case"] for row in data[0]["rows"]])
             return
@@ -90,8 +95,8 @@ class Screening(unittest.TestCase):
                        grouped_words=3024 if grouped else 0, source_sha256="a"*64, input_sha256="c"*64,
                        units_per_round=64, reset_calls=q.stamp.RESETS[case["engine"]][case["app"]],
                        index="none", build_index="none", reread=False, build_reread=False,
-                       prefetch=candidate and not grouped, build_prefetch=candidate,
-                       position=False, build_position=False, selective=False, build_selective=False)
+                       **{"build_"+k: v for k, v in options.items()},
+                       **{k: v and not grouped for k, v in options.items()})
         counts = dict(units=64, success=48+candidate, calls=128, limits=int(candidate))
         if command == "diagnose":
             counts.update(rounds=1, success=64)
@@ -99,8 +104,11 @@ class Screening(unittest.TestCase):
                                    "revalidate_calls position_hits prefetched predictions loop_prepared "
                                    "loop_extensions scanned_entries slot_entries group_entries link_entries "
                                    "pending_entries revalidate_entries finalize_entries").split(), 0)
-            if candidate:
+            if options["prefetch"]:
                 stats.update(loop_prepared=1, predictions=1, prefetched=1)
+            if options["ordered"]:
+                stats.update(slot_entries=3, slot_hits=3, rereads=3, position_hits=3,
+                             link_entries=1, scanned_entries=4)
             details.update(searches=64, reroutes=0, reserve=dict(stats, m=[64]+[0]*216))
         else:
             self.assertEqual(command, "probe" if case["series"] == "probe" else "group")
@@ -146,6 +154,41 @@ class Screening(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "foreign"):
             q.process(self.root, self.directory)
 
+    def test_ordered_scaling_and_reservation_scan_checks(self):
+        rows = self.collect("scaling", "ordered")
+        self.assertEqual(Counter(r["workers"] for r in rows), {"1": 2, "3": 2, "5": 2, "7": 2})
+        self.assertTrue(all((r["app"], r["input"], r["method"]) == ("labyrinth", "1", "ss") for r in rows))
+        q.process(self.root, self.directory)
+        path = self.directory/"reserve-right.gz"
+        for field in ("pending_entries", "link_entries"):
+            with self.subTest(field=field):
+                rows = r.read(path)
+                stats = rows[0]["details"]["reserve"]
+                stats.update(pending_entries=0, link_entries=1, scanned_entries=5)
+                stats[field] += 1
+                r.seal(path, rows)
+                r.seal(self.directory/"complete.gz", q.receipt(self.directory))
+                with self.assertRaisesRegex(ValueError, "ordered write scans"):
+                    q.process(self.root, self.directory)
+
+    def test_ordered_confirmation_subset_replays_both_suites(self):
+        only = ["stamp:labyrinth:0:ss:3", "short:read8:-:ss-grouped:1"]
+        for invalid in ([], [only[0]] * 2, ["stamp:labyrinth:1:ss:3"], ["unknown"]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "subset"):
+                q.plans("ordered", "guard", 2, False, only=invalid)
+        q.run(self.root, self.directory, stage="guard", comparison="ordered", pairs=2, long=False, only=only)
+        with (self.directory/"pairs.csv").open() as fp:
+            rows = list(csv.DictReader(fp))
+        self.assertEqual(Counter(r["app"] for r in rows), {"labyrinth": 2, "read8": 2})
+        self.assertTrue(all(r["comparison"] == "ordered" for r in rows))
+        q.process(self.root, self.directory)
+        meta = self.root/"bin/ordered/build.json"
+        build = unseal(decode(meta.read_bytes()))
+        build["features"] = ["stm-backends/ss-position"]
+        meta.write_text(encode(seal(build)))
+        with self.assertRaisesRegex(ValueError, "foreign release"):
+            q.process(self.root, self.directory)
+
     def test_long_guard_and_short_clocks(self):
         rows = self.collect("guard", "aa", long=True)
         self.assertEqual(Counter(row["suite"] for row in rows), {"stamp": 12, "short": 10})
@@ -173,7 +216,7 @@ class Screening(unittest.TestCase):
         self.assertLess(q.conditions("confirm"), q.conditions("guard"))
         q.process(self.root, self.directory)
 
-    def synthetic(self):
+    def synthetic(self, candidate="prefetch"):
         self.enterContext(patch.object(trial, "print"))
         self.enterContext(patch.object(trial.controls, "environment", return_value=self.env))
         order = []
@@ -181,14 +224,14 @@ class Screening(unittest.TestCase):
         def loops(args, *, stdout, **kwargs):
             name = args[-2].parent.name
             order.append(name)
-            for row in trial.expectations("prefetch")[name]:
-                value = dict(row, reread=False, index="none", selective=False, position=False,
-                             prefetch=name == "prefetch", elapsed_ns=row["reps"]*(8 if name == "baseline" else 4))
+            for row in trial.expectations(candidate)[name]:
+                value = dict(row, reread=False, index="none", **flags(name),
+                             elapsed_ns=row["reps"]*(8 if name == "baseline" else 4))
                 stdout.write((encode(value)+"\n").encode())
 
         with patch.object(trial.subprocess, "run", side_effect=loops):
-            trial.collect(self.root, "prefetch", self.directory, 2)
-        self.assertEqual(order, ["baseline", "prefetch", "prefetch", "baseline"])
+            trial.collect(self.root, candidate, self.directory, 2)
+        self.assertEqual(order, ["baseline", candidate, candidate, "baseline"])
         trial.verify(self.root, self.directory)
 
     def test_replay_rejects_changed_control_summary_and_model(self):
@@ -205,6 +248,13 @@ class Screening(unittest.TestCase):
         trial.control.write(path, rows)
         with self.assertRaisesRegex(ValueError, "changed control summary"):
             trial.verify(self.root, self.directory, archived_model=model)
+
+    def test_ordered_loop_replay_preserves_position_model_and_checks_both_flags(self):
+        self.synthetic("ordered")
+        self.assertEqual(trial.expectations("ordered")["ordered"], trial.expectations("position")["position"])
+        for key in ("ordered", "position"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "wrong SS read"):
+                paired.check_options(dict(flags("ordered"), index="none", reread=False, **{key: False}), "ordered")
 
     def test_control_stats_and_return_value_checked_separately(self):
         self.synthetic()

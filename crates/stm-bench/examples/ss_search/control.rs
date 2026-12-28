@@ -4,8 +4,8 @@ use serde_json::json;
 use std::{hint::black_box, time::Instant};
 use stm::spi::{Attempt, Backend, LoopRead, VersionFamily, VersionGroups};
 use stm_backends::{
-    GroupedSsStmFor, GroupedSsStmWithCountersFor, SS_INDEX, SS_LOOP_PREFETCH, SS_POSITION,
-    SS_REREAD, SS_SELECTIVE, SsStm, SsStmWithCounters, ss_use_index,
+    GroupedSsStmFor, GroupedSsStmWithCountersFor, SS_INDEX, SS_LOOP_PREFETCH, SS_ORDERED,
+    SS_POSITION, SS_REREAD, SS_SELECTIVE, SsStm, SsStmWithCounters, ss_use_index,
 };
 
 const N: usize = 64 * 1024;
@@ -121,7 +121,8 @@ fn trial<B: Backend, D: Backend, const R: usize, const W: usize>(
                     "{}",
                     json!({
                         "engine": B::ID, "index": SS_INDEX, "reread": SS_REREAD,
-                        "selective": SS_SELECTIVE, "position": SS_POSITION, "prefetch": SS_LOOP_PREFETCH,
+                        "selective": SS_SELECTIVE, "position": SS_POSITION,
+                        "prefetch": SS_LOOP_PREFETCH, "ordered": SS_ORDERED,
                         "pattern": pattern, "words": words, "groups": groups, "passes": count,
                         "capacity": R, "writes": W, "scratch_bytes": size_of_val(&cx), "sum": expected,
                         "empty_reps": empty_reps, "empty_ns": empty_ns, "reps": reps, "elapsed_ns": elapsed,
@@ -214,7 +215,8 @@ fn footprint<B: Backend, const R: usize, const W: usize>() {
         "{}",
         json!({
             "engine": B::ID, "index": SS_INDEX, "reread": SS_REREAD,
-            "selective": SS_SELECTIVE, "position": SS_POSITION, "prefetch": SS_LOOP_PREFETCH,
+            "selective": SS_SELECTIVE, "position": SS_POSITION,
+            "prefetch": SS_LOOP_PREFETCH, "ordered": SS_ORDERED,
             "capacity": R, "writes": W,
             "store_bytes": size_of::<B::Store<2048>>(), "scratch_bytes": size_of::<B::Scratch<R,W>>(),
             "tx_bytes": size_of::<B::Tx<'static,2048,R,W>>()

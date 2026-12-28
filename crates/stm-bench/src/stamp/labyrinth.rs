@@ -798,6 +798,13 @@ mod tests {
         let scans = cx.scan_details().unwrap();
         assert_eq!(checked_scans(scans, cx.take_counters()), Ok(Some(scans)));
         assert_eq!((scans.slot_first, scans.slot_hits), (30, 30));
+        // At W = 10 the position can still link each write to its read,
+        // but all three reads and the write scan the pending prefix.
+        assert_eq!(
+            scans.link.entries,
+            if stm_backends::SS_ORDERED { 10 } else { 3 * 55 }
+        );
+        assert_eq!(scans.pending.entries, 4 * 45);
         let prefetch = u64::from(SS_LOOP_PREFETCH);
         assert_eq!(scans.loop_extensions, prefetch);
         assert_eq!(scans.loop_prepared, 30 * prefetch);
@@ -889,8 +896,15 @@ mod tests {
             if SS_POSITION { 2 * 12 } else { 2 * 78 }
         );
         assert_eq!(stats["group_entries"], 0);
-        assert_eq!(stats["link_entries"], 2 * (3 + 6 + 9 + 12));
-        assert_eq!(stats["pending_entries"], 2 * 4 * (1 + 2 + 3));
+        // Each destination follows its matching read. The grid words
+        // increase and all pair slots lie above the last pending word.
+        let (links, pending) = if stm_backends::SS_ORDERED {
+            (4, 0)
+        } else {
+            (3 + 6 + 9 + 12, 4 * (1 + 2 + 3))
+        };
+        assert_eq!(stats["link_entries"], 2 * links);
+        assert_eq!(stats["pending_entries"], 2 * pending);
         assert_eq!(stats["finalize_entries"], 2 * 12);
         assert_eq!(stats["revalidate_calls"], 2 * scans.revalidate.calls);
         assert_eq!(stats["revalidate_entries"], 2 * scans.revalidate.entries);

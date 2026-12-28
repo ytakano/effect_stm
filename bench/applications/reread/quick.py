@@ -13,10 +13,12 @@ from ..optimization import aggregate, paired, short, stats
 from ..optimization.environment import check_probes, stamp_interval
 from ..records import decode, digest, file_hash, require, seal, unseal
 from ..runner import environment
-from .build import COMPARISONS
+from .build import FEATURES, SCREEN
 
+COMPARISONS = ("aa", *SCREEN)
 STAMP = {
     "main": {("labyrinth", 1, "ss", 7)},
+    "scaling": {("labyrinth", 1, "ss", n) for n in schedule.WORKERS},
     "short": set(),
     "confirm": {("kmeans", 0, "ss", 3)},
     "guard": {("intruder", 1, "ss", 5), ("kmeans", 0, "ss", 1), ("kmeans", 0, "ss", 3),
@@ -36,23 +38,31 @@ def short_cases(stage):
     return set()
 
 
-def conditions(stage):
-    return ({("stamp", *key) for key in STAMP[stage]} |
-            {("short", name, None, "ss-grouped", n) for name, n in short_cases(stage)})
+def conditions(stage, only=None):
+    scope = ({("stamp", *key) for key in STAMP[stage]} |
+             {("short", name, None, "ss-grouped", n) for name, n in short_cases(stage)})
+    if only is None:
+        return scope
+    require(isinstance(only, list) and only, "invalid confirmation subset")
+    selected = {key for key in scope if ":".join("-" if k is None else str(k) for k in key) in only}
+    require(len(selected) == len(only), "invalid confirmation subset")
+    return selected
 
 
-def plans(comparison, stage, pairs, long):
+def plans(comparison, stage, pairs, long, only=None):
     require(comparison in COMPARISONS and stage in STAMP and pairs in PAIRS and type(long) is bool,
             "invalid screening plan")
+    scope = conditions(stage, only)
+    stamp_cases = {k[1:] for k in scope if k[0] == "stamp"}
     groups, blocks = [], {}
     for cases in schedule.paired_groups(comparison, 12):
         c = cases[0]
         if c["pair"]["number"] > pairs:
             break
-        if (c["app"], c["variant"], c["engine"], c["workers"]) in STAMP[stage]:
+        if (c["app"], c["variant"], c["engine"], c["workers"]) in stamp_cases:
             groups.append(cases if long else [dict(case, series="probe") for case in cases])
-    require(len(groups) == 2*pairs*len(STAMP[stage]), "missing STAMP group")
-    selected = short_cases(stage)
+    require(len(groups) == 2*pairs*len(stamp_cases), "missing STAMP group")
+    selected = {(k[1], k[4]) for k in scope if k[0] == "short"}
     if selected:
         for name, box in islice(short.schedule(comparison, 12), pairs):
             plan = unseal(box)
@@ -73,7 +83,7 @@ def binaries(paths, comparison, guard):
         path = paths[side]
         meta = unseal(decode(path.with_name("build.json").read_bytes()))
         require(meta["source"] == file_hash(source) and meta["variant"] == variant
-                and meta["identity"] == builds[side]
+                and meta["features"] == FEATURES[variant] and meta["identity"] == builds[side]
                 and meta["artifacts"]["stm-bench"] == builds[side]["binary_sha256"],
                 "foreign release or source")
         if guard:
@@ -150,11 +160,11 @@ def add_stamp(samples, rows):
         data["p99"] = stats.ratio(b["latency"]["all"]["p99"], a["latency"]["all"]["p99"])
 
 
-def report(samples, comparison, stage, pairs):
+def report(samples, comparison, stage, pairs, only=None):
     stream = io.StringIO()
     writer = csv.writer(stream, lineterminator="\n")
     writer.writerow(("comparison", "stage", *stats.KEY, "pair", "first", *METRICS))
-    require(samples.keys() == conditions(stage), "wrong screening conditions")
+    require(samples.keys() == conditions(stage, only), "wrong screening conditions")
     summaries = []
     for key, trials in sorted(samples.items()):
         require(sorted(trials) == list(range(pairs)), "incomplete pair series")
@@ -200,7 +210,7 @@ def process(root, directory, options=None):
                    hx90=settings, plan=digest([options, groups, blocks]))
     inputs, samples = {}, defaultdict(lambda: defaultdict(dict))
     previous = 0
-    if stage == "main":
+    if stage in ("main", "scaling"):
         previous = reserve(directory, paths, binding, probes, inputs, collect)
     for index, cases in enumerate(groups):
         path = directory/f"group-{index:03d}.gz"
@@ -226,7 +236,7 @@ def process(root, directory, options=None):
         r.seal(directory/"after.gz", environment())
         require(binaries(paths, comparison, bool(blocks)) == builds, "changed binaries")
     require(stamp.fixed(r.read(directory/"after.gz")) == settings, "changed HX90 settings")
-    data, summaries = report(samples, comparison, stage, options["pairs"])
+    data, summaries = report(samples, comparison, stage, options["pairs"], options.get("only"))
     if collect:
         r.publish(directory/"pairs.csv", data)
         r.seal(directory/"complete.gz", receipt(directory))
@@ -263,11 +273,15 @@ def main():
         command.add_argument("directory", type=Path)
     start.add_argument("--candidate", choices=COMPARISONS, required=True)
     start.add_argument("--stage", choices=STAMP, default="main")
+    start.add_argument("--only", action="append", metavar="SUITE:APP:INPUT:METHOD:WORKERS",
+                       help="select a condition from this stage, e.g. stamp:labyrinth:1:ss:3 or "
+                            "short:read8:-:ss-grouped:1 (repeatable)")
     start.add_argument("--pairs", type=int, choices=PAIRS, default=6)
     start.add_argument("--long", action="store_true", help="measure STAMP for 2 s instead of 150 ms")
     args = parser.parse_args()
     if args.action == "run":
-        run(args.root, args.directory, comparison=args.candidate, stage=args.stage, pairs=args.pairs, long=args.long)
+        run(args.root, args.directory, comparison=args.candidate, stage=args.stage, pairs=args.pairs,
+            long=args.long, only=args.only)
     else:
         process(args.root, args.directory)
 

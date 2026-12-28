@@ -50,7 +50,7 @@ def expectations(candidate):
 def replay(root, directory, *, archived_model=None):
     meta = unseal(decode((directory/"complete.json").read_bytes()))
     candidate, pairs = meta["binding"]["candidate"], meta["pairs"]
-    require(candidate in build.VARIANTS[1:] and pairs in quick.PAIRS
+    require(candidate in build.SCREEN and pairs in quick.PAIRS
             and meta["binding"] == binding(root, candidate, archived_model),
             "changed model, paired binaries or source")
     expected = meta["expected"]
@@ -123,7 +123,7 @@ def main():
     for command in (compile_pair, loops, check):
         command.add_argument("root", type=Path)
     for command in (compile_pair, loops):
-        command.add_argument("--candidate", choices=build.VARIANTS[1:], required=True)
+        command.add_argument("--candidate", choices=build.SCREEN, required=True)
     for command in (loops, check):
         command.add_argument("directory", type=Path)
     loops.add_argument("--pairs", type=int, default=6, choices=quick.PAIRS)

@@ -127,8 +127,7 @@ def checked_stamp(root, comparison, pairs, *, directory=None, paths_used=None):
             for row in group:
                 case, details = row["case"], row["details"]
                 key = case["app"], case["engine"], case["pair"]["side"]
-                setting = next((k for k in ("reread", *stamp_plan.READ_FEATURES)
-                                if details[k]), details["index"])
+                setting = stamp_plan.read_variant(details) or ("reread" if details["reread"] else details["index"])
                 require(paths_used.setdefault(key, setting) == setting, "inconsistent effective SS setting")
     data = stamp_plan.paired_csv(plan, checked[:len(plan)])
     require(data.encode() == (directory/f"paired-{pairs}.csv").read_bytes(), "changed STAMP paired summary")
@@ -188,8 +187,9 @@ def usable(row, candidate, diagnostics):
     counters = diagnostics["right"][row["method"]]["reserve"]
     if candidate in ("reread", "selective"):
         return counters["rereads"] > 0
-    if candidate == "position":
-        return counters["position_hits"] == counters["rereads"] > 0
+    if candidate in ("position", "ordered"):
+        return (counters["position_hits"] == counters["rereads"] > 0 and
+                (candidate == "position" or counters["link_entries"] > 0))
     if candidate == "prefetch":
         return all(counters[field] > 0 for field in ("loop_prepared", "predictions", "prefetched"))
     return all(counters[field] > 0 for field in ("slot_filtered", "group_filtered", "slot_hints", "group_hints"))

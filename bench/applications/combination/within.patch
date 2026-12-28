@@ -1,0 +1,1003 @@
+--- a/crates/stm-backends/src/lib.rs
++++ b/crates/stm-backends/src/lib.rs
+@@ -20,6 +20,62 @@
+ pub const SS_ORDERED: bool = cfg!(feature = "ss-ordered");
+ /// Prepare an ordered prefix of version hints for fixed-store loops.
+ pub const SS_LOOP_PREFETCH: bool = cfg!(feature = "ss-loop-prefetch");
++/// Diagnostic switch for comparing the five STAMP modes in one binary.
++#[doc(hidden)]
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct DiagnosticCombination(u32);
++
++static COMBINATION: core::sync::atomic::AtomicU32 =
++    core::sync::atomic::AtomicU32::new(DiagnosticCombination::ABC.0);
++
++impl DiagnosticCombination {
++    pub const ENABLED: bool = SS_COMPACT && SS_ORDERED && SS_LOOP_PREFETCH;
++    const COMPACT: u32 = 1;
++    const ORDERED: u32 = 2;
++    const PREFETCH: u32 = 4;
++    #[cfg(feature = "ss-position")]
++    const POSITION: u32 = Self::COMPACT | Self::ORDERED;
++    pub const ABC: Self = Self(Self::COMPACT | Self::ORDERED | Self::PREFETCH);
++    const MODES: [(&'static str, Self); 5] = [
++        ("off", Self(0)),
++        ("bc", Self(Self::ORDERED | Self::PREFETCH)),
++        ("ab", Self(Self::COMPACT | Self::ORDERED)),
++        ("ac", Self(Self::COMPACT | Self::PREFETCH)),
++        ("abc", Self::ABC),
++    ];
++
++    pub fn parse(value: &str) -> Option<Self> {
++        Self::MODES
++            .iter()
++            .find(|(name, _)| *name == value)
++            .map(|&(_, mode)| mode)
++    }
++
++    pub fn name(self) -> &'static str {
++        Self::MODES
++            .iter()
++            .find(|(_, mode)| *mode == self)
++            .unwrap()
++            .0
++    }
++
++    /// Called once by the STAMP command before starting workers.
++    pub fn select(self) {
++        if Self::ENABLED {
++            COMBINATION.store(self.0, core::sync::atomic::Ordering::SeqCst);
++        }
++    }
++
++    #[inline]
++    pub fn current() -> Self {
++        if Self::ENABLED {
++            Self(COMBINATION.load(core::sync::atomic::Ordering::SeqCst))
++        } else {
++            Self::ABC
++        }
++    }
++}
++
+ /// Experimental grouped index selected for long logs in this build.
+ pub const SS_INDEX: &str = match (
+     cfg!(feature = "ss-index-slot"),
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -4,6 +4,8 @@
+ //! overlap matched at CAS and all remaining observations still match.
+
+ use super::version::{self, AtomicVersion, Version};
++#[cfg(any(feature = "ss-position", feature = "ss-loop-prefetch"))]
++use crate::DiagnosticCombination;
+ use crate::atomic::{self, Native, Observer};
+ use crate::diagnostics::ss::{Counts, Diagnostics, validation};
+ use crate::layout::{Destinations, Layout, Segments, Slot};
+@@ -147,6 +149,12 @@
+     // Zero for the empty prefix. A matching bound still requires a lookup.
+     #[cfg(feature = "ss-ordered")]
+     max_write_slot: usize,
++    #[cfg(all(
++        feature = "ss-compact",
++        feature = "ss-ordered",
++        feature = "ss-loop-prefetch"
++    ))]
++    combination: DiagnosticCombination,
+     seen: u64,
+     // Unused hints occupy reads[next..end]. Consuming a duplicate or
+     // pending write can leave a gap after the active read prefix.
+@@ -282,6 +290,12 @@
+             write_len: 0,
+             #[cfg(feature = "ss-ordered")]
+             max_write_slot: 0,
++            #[cfg(all(
++                feature = "ss-compact",
++                feature = "ss-ordered",
++                feature = "ss-loop-prefetch"
++            ))]
++            combination: DiagnosticCombination::current(),
+             seen: 0,
+             next: 0,
+             end: 0,
+@@ -549,14 +563,39 @@
+         }
+     }
+
++    // Partial builds use their original compile-time switches.
++    #[cfg(any(feature = "ss-position", feature = "ss-loop-prefetch"))]
++    #[inline]
++    fn combination(&self) -> DiagnosticCombination {
++        #[cfg(all(
++            feature = "ss-compact",
++            feature = "ss-ordered",
++            feature = "ss-loop-prefetch"
++        ))]
++        {
++            self.combination
++        }
++        #[cfg(not(all(
++            feature = "ss-compact",
++            feature = "ss-ordered",
++            feature = "ss-loop-prefetch"
++        )))]
++        {
++            DiagnosticCombination::ABC
++        }
++    }
++
+     // For short logs the extra comparison can cost more than a scan.
+     #[cfg(feature = "ss-ordered")]
+-    const TRACK_MAX: bool = W >= 16;
++    #[inline]
++    fn track_max(&self) -> bool {
++        W >= 16 && self.combination().0 & DiagnosticCombination::ORDERED != 0
++    }
+
+     #[inline]
+     fn may_have_write(&self, slot: usize) -> bool {
+         #[cfg(feature = "ss-ordered")]
+-        if Self::TRACK_MAX {
++        if self.track_max() {
+             return slot <= self.max_write_slot;
+         }
+         let _ = slot;
+@@ -614,7 +653,7 @@
+             old: 0,
+         };
+         #[cfg(feature = "ss-ordered")]
+-        if Self::TRACK_MAX {
++        if self.track_max() {
+             self.max_write_slot = self.max_write_slot.max(slot);
+         }
+         self.write_len += 1;
+@@ -623,11 +662,12 @@
+
+     // Specialize at the call site so ordinary reads need no runtime policy check.
+     #[inline]
+-    fn read_cell<const REREAD: bool, const POSITION: bool>(
++    fn read_cell<const POSITION: bool>(
+         &mut self,
+         slot: usize,
+         position: usize,
+         last: &mut usize,
++        mut reuse: bool,
+     ) -> Result<u32, Fault> {
+         *last = usize::MAX;
+         let cell = self.layout.get(&self.store.cells, slot)?;
+@@ -648,7 +688,6 @@
+         let positive = self.seen & bit != 0;
+         // Only the active prefix contains observations. Prefetch entries
+         // and stale entries from previous attempts must never match.
+-        let mut reuse = REREAD;
+         let prior = if POSITION
+             && position < self.read_len
+             && let Some(read) = self.scratch.reads.get(position).filter(|r| {
+@@ -769,7 +808,8 @@
+
+     #[cfg(feature = "ss-loop-prefetch")]
+     fn prefetch_loop(&mut self, iterations: core::ops::Range<u32>, lanes: &[LoopRead]) {
+-        if L::SEGMENTED
++        if self.combination().0 & DiagnosticCombination::PREFETCH == 0
++            || L::SEGMENTED
+             || self.write_len != 0
+             || self.next < self.end
+             || lanes.is_empty()
+@@ -829,26 +869,38 @@
+
+     #[inline]
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+-        self.read_cell::<{ crate::SS_REREAD }, false>(slot, 0, &mut 0)
++        self.read_cell::<false>(slot, 0, &mut 0, crate::SS_REREAD)
+     }
+
+     #[inline]
+     fn read_revisit(&mut self, slot: usize) -> Result<u32, Fault> {
+-        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, false>(slot, 0, &mut 0)
++        self.read_cell::<false>(slot, 0, &mut 0, crate::SS_REREAD || crate::SS_SELECTIVE)
+     }
+
+     #[cfg(feature = "ss-position")]
+     #[inline]
+     fn read_prefix_len(&self) -> usize {
+-        self.read_len
++        if self.combination().0 & DiagnosticCombination::POSITION == 0 {
++            0
++        } else {
++            self.read_len
++        }
+     }
+
+     #[cfg(feature = "ss-position")]
+     #[inline]
+     fn read_revisit_next(&mut self, slot: usize, cursor: &mut usize) -> Result<u32, Fault> {
++        if self.combination().0 & DiagnosticCombination::POSITION == 0 {
++            return self.read_revisit(slot);
++        }
+         let position = *cursor;
+         *cursor = position.saturating_add(1);
+-        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, true>(slot, position, &mut 0)
++        self.read_cell::<true>(
++            slot,
++            position,
++            &mut 0,
++            crate::SS_REREAD || crate::SS_SELECTIVE,
++        )
+     }
+
+     #[cfg(any(feature = "ss-compact", feature = "ss-ordered"))]
+@@ -859,13 +911,21 @@
+         cursor: &mut usize,
+         last: &mut usize,
+     ) -> Result<u32, Fault> {
++        let mode = self.combination();
++        if mode.0 & DiagnosticCombination::POSITION == 0 {
++            *last = usize::MAX;
++            return self.read_revisit(slot);
++        }
++        let compact = crate::SS_COMPACT && mode.0 & DiagnosticCombination::COMPACT != 0;
+         let position = *cursor;
+         let prefix = self.read_len;
+-        let result = self
+-            .read_cell::<{ crate::SS_COMPACT || crate::SS_REREAD || crate::SS_SELECTIVE }, true>(
+-                slot, position, last,
+-            );
+-        if !crate::SS_COMPACT {
++        let result = self.read_cell::<true>(
++            slot,
++            position,
++            last,
++            compact || crate::SS_REREAD || crate::SS_SELECTIVE,
++        );
++        if !compact {
+             *cursor = position.saturating_add(1);
+         } else if *last < prefix {
+             // Advance only past an existing observation. A duplicate behind
+@@ -883,6 +943,9 @@
+     #[cfg(feature = "ss-ordered")]
+     #[inline]
+     fn write_revisit(&mut self, slot: usize, value: u32, position: usize) -> Result<(), Fault> {
++        if self.combination().0 & DiagnosticCombination::ORDERED == 0 {
++            return self.write(slot, value);
++        }
+         self.write_cell::<true>(slot, value, position)
+     }
+
+@@ -980,13 +1043,15 @@
+             return false;
+         }
+         #[cfg(feature = "ss-ordered")]
+-        if Self::TRACK_MAX {
++        let track_max = self.track_max();
++        #[cfg(feature = "ss-ordered")]
++        if track_max {
+             self.max_write_slot = 0;
+         }
+         for (write, &value) in self.scratch.writes.iter_mut().zip(saved) {
+             write.value = value;
+             #[cfg(feature = "ss-ordered")]
+-            if Self::TRACK_MAX {
++            if track_max {
+                 self.max_write_slot = self.max_write_slot.max(write.slot);
+             }
+         }
+--- /dev/null
++++ b/crates/stm-backends/tests/diagnostic_combination.rs
+@@ -0,0 +1,119 @@
++//! Keep changes to the process-wide switch isolated from other test binaries.
++#![forbid(unsafe_code)]
++#![cfg(all(
++    feature = "ss-compact",
++    feature = "ss-ordered",
++    feature = "ss-loop-prefetch"
++))]
++
++#[cfg(all(feature = "version32", not(feature = "version64")))]
++use stm_backends::SsStm32WithCounters as B;
++#[cfg(any(feature = "version64", not(feature = "version32")))]
++use stm_backends::SsStmWithCounters as B;
++use stm_backends::{DiagnosticCombination as Mode, SS_REREAD, SS_SELECTIVE};
++use stm_spi::{Attempt, Backend, BranchWrites, ConflictReason, Fault, LoopRead};
++
++#[test]
++fn each_attempt_keeps_its_initial_mode_across_reads_rollback_and_commit() {
++    assert_eq!(Mode::current().name(), "abc");
++    for name in ["off", "bc", "ab", "ac", "abc"] {
++        let mode = Mode::parse(name).unwrap();
++        let compact = name.contains('a');
++        let ordered = name.contains('b');
++        let prefetch = name.contains('c');
++        let db = B::init([10, 20, 30, 40]);
++        let mut scratch = B::scratch::<4, 16>();
++        mode.select();
++        let mut tx = B::begin(&db, &mut scratch).unwrap();
++        // A second load in any operation would now observe another mode.
++        Mode::parse(if name == "off" { "abc" } else { "off" })
++            .unwrap()
++            .select();
++        assert_eq!(tx.read(0), Ok(10));
++        tx.prefetch_loop(
++            1..4,
++            &[LoopRead::Direct {
++                base: 0,
++                len: 4,
++                start: 0,
++                stride: 1,
++            }],
++        );
++        for slot in 1..4 {
++            assert_eq!(tx.read(slot), Ok(10 * (slot as u32 + 1)));
++        }
++        let mut cursor = 0;
++        let mut last = 0;
++        for slot in [0, 1, 0, 2] {
++            assert_eq!(
++                tx.read_revisit_at(slot, &mut cursor, &mut last),
++                Ok(10 * (slot as u32 + 1))
++            );
++            assert_eq!(last, if name == "off" { usize::MAX } else { slot });
++        }
++        tx.write_revisit(2, 31, last).unwrap();
++        let mut saved = [0];
++        assert_eq!(tx.save_writes(&mut saved), Some(1));
++        assert_eq!(tx.read_revisit_at(3, &mut cursor, &mut last), Ok(40));
++        assert_eq!(
++            cursor,
++            if compact {
++                4
++            } else if ordered {
++                5
++            } else {
++                0
++            }
++        );
++        tx.write_revisit(3, 41, last).unwrap();
++        assert_eq!(tx.read(3), Ok(41));
++        assert!(tx.restore_writes(&saved));
++        assert_eq!(tx.read(3), Ok(40));
++        assert_eq!(tx.read(2), Ok(31));
++        tx.write_revisit(3, 42, last).unwrap();
++        tx.commit().unwrap();
++        let d = B::scan_details(&scratch).unwrap();
++        assert_eq!(
++            d.position_hits,
++            if compact {
++                4
++            } else if ordered {
++                2
++            } else {
++                0
++            }
++        );
++        // The repeated 0 misses its predicted position. Compact mode still
++        // reuses all five versions, while bc alone only hits the first two.
++        // The ordinary read of slot 3 after rollback is a sixth shared revisit.
++        let paired = if compact || SS_SELECTIVE || SS_REREAD {
++            5
++        } else if ordered {
++            2
++        } else {
++            0
++        };
++        assert_eq!(d.rereads, paired + u64::from(SS_REREAD), "{name}");
++        assert_eq!(d.loop_prepared, if prefetch { 3 } else { 0 });
++        assert_eq!(d.prefetched, d.loop_prepared);
++        assert_eq!(d.link.entries, if ordered { 3 } else { 3 + 4 + 4 });
++        assert_eq!(d.pending.entries, if ordered { 3 } else { 7 });
++
++        mode.select();
++        let mut tx = B::begin(&db, &mut scratch).unwrap();
++        assert_eq!(tx.read(2), Ok(31));
++        assert_eq!(tx.read(3), Ok(42));
++        tx.write_revisit(2, 32, 0).unwrap();
++        tx.write_revisit(3, 43, 1).unwrap();
++        let mut peer = B::scratch::<0, 1>();
++        let mut writer = B::begin(&db, &mut peer).unwrap();
++        writer.write(3, 44).unwrap();
++        writer.commit().unwrap();
++        assert_eq!(tx.commit(), Err(Fault::Conflict(ConflictReason::WriteLock)));
++        let mut retry = B::begin(&db, &mut scratch).unwrap();
++        assert_eq!(retry.read(2), Ok(31));
++        assert_eq!(retry.read(3), Ok(44));
++        retry.commit().unwrap();
++        assert_eq!(B::into_values(db), [10, 20, 31, 44]);
++    }
++}
+--- a/crates/stm-bench/src/stamp.rs
++++ b/crates/stm-bench/src/stamp.rs
+@@ -6,6 +6,7 @@
+     Backend,
+     dispatch::{BoundCall, Report, Store},
+ };
++use stm_backends::DiagnosticCombination;
+ use stm_bench_clock::{Calibration, Monitor, Trace};
+ use stm_delegation::{MultiKeyDelegation, Role, Runtime, RuntimeWorker, SingleKeyDelegation};
+ mod diagnose;
+@@ -398,6 +399,15 @@
+ }
+
+ fn run(case: &Case, env: &Env) -> Result<Row> {
++    let mut row = run_case(case, env)?;
++    if DiagnosticCombination::ENABLED {
++        row.details["diagnostic_combination"] =
++            serde_json::json!(DiagnosticCombination::current().name());
++    }
++    Ok(row)
++}
++
++fn run_case(case: &Case, env: &Env) -> Result<Row> {
+     ensure!(
+         case.variant < 2 && matches!(case.workers, 1 | 3 | 5 | 7) && case.workers <= env.cpus.len(),
+         "invalid dimensions"
+@@ -457,7 +467,33 @@
+ fn output(value: impl Serialize) -> Result<()> {
+     Ok(serde_json::to_writer(std::io::stdout().lock(), &value)?)
+ }
++
++fn parse_combination(value: Option<&std::ffi::OsStr>) -> Result<DiagnosticCombination> {
++    let Some(value) = value else {
++        return Ok(DiagnosticCombination::ABC);
++    };
++    value
++        .to_str()
++        .and_then(DiagnosticCombination::parse)
++        .context("EFFECT_STM_COMBINATION must be off, bc, ab, ac or abc")
++}
++
++#[test]
++fn diagnostic_combination_defaults_to_abc_and_rejects_invalid_modes() {
++    assert_eq!(parse_combination(None).unwrap().name(), "abc");
++    for mode in ["off", "bc", "ab", "ac", "abc"] {
++        assert_eq!(parse_combination(Some(mode.as_ref())).unwrap().name(), mode);
++    }
++    for mode in ["", "a", "ba", "on", "ABC", "abc "] {
++        assert!(parse_combination(Some(mode.as_ref())).is_err());
++    }
++}
++
+ pub(super) fn command(args: &[String]) -> Result<()> {
++    if DiagnosticCombination::ENABLED {
++        let value = std::env::var_os("EFFECT_STM_COMBINATION");
++        parse_combination(value.as_deref())?.select();
++    }
+     let [op] = args else {
+         bail!("stamp identity|preflight|group|verify|smoke|probe|diagnose|audit")
+     };
+@@ -494,6 +530,15 @@
+                     ensure!(rows.len() == cases.len(), "missing rows");
+                     for (case, row) in cases.iter().zip(rows) {
+                         ensure!(&row.case == case, "case mismatch");
++                        if DiagnosticCombination::ENABLED {
++                            ensure!(
++                                row.details["diagnostic_combination"]
++                                    .as_str()
++                                    .and_then(DiagnosticCombination::parse)
++                                    .is_some(),
++                                "invalid diagnostic_combination"
++                            );
++                        }
+                         ensure!(
+                             row.sources
+                                 .iter()
+--- a/bench/applications/reread/test_within.py
++++ b/bench/applications/reread/test_within.py
+@@ -6,7 +6,7 @@
+ from unittest.mock import patch
+
+ from bench.stamp import runner as r
+-from ..records import decode, encode, file_hash, seal, unseal
++from ..records import decode, file_hash, unseal
+ from . import test_quick, within as w
+
+
+@@ -16,82 +16,145 @@
+         self.addCleanup(fixture.doCleanups)
+         fixture.setUp()
+         self.root, self.directory = fixture.root, fixture.directory
+-        self.binary = self.root/"bin/prefetch/stm-bench"
+-        path = self.binary.with_name("build.json")
+-        info = unseal(decode(path.read_bytes()))
+-        info["features"] = w.build.FEATURES["prefetch"]
+-        path.write_text(encode(seal(info)))
++        self.binary = self.root/"bin/compact-ordered-prefetch/stm-bench"
++        self.left = "off"
+         self.enterContext(patch.object(w.subprocess, "run", side_effect=self.child))
+
+     def child(self, args, *, env, input, pass_fds, **kwargs):
+         self.assertTrue(pass_fds and pass_fds == r.PASS_FDS)
+         self.assertEqual(args[:2], [self.binary, "stamp"])
+         request = decode(input)
+-        side = request["cases"][0]["pair"]["side"]
+-        on = side == "right"
+-        self.assertEqual(env["EFFECT_STM_DIAGNOSTIC_LOOP"], "on" if on else "off")
++        [case] = request["cases"]
++        side = case["pair"]["side"]
++        mode = self.left if side == "left" else "abc"
++        self.assertEqual(env["EFFECT_STM_COMBINATION"], mode)
++        self.assertEqual(case["pair"]["comparison"], "diagnostic-combination")
+         [row] = self.fixture.invoke(args[-1], request, binary=self.binary)
+-        row["details"]["diagnostic_loop"] = on
++        row["details"]["diagnostic_combination"] = mode
+         if args[-1] == "diagnose":
+             counters = row["details"]["reserve"]
+-            counters.update(dict.fromkeys(w.LOOP, int(on)), revalidate_calls=1)
+-        elif not on:
+-            row["rate"] = row["latency"]["all"]["p99"] = 100
++            hits = 384 if mode != "off" else 0
++            link, pending = (128, 0) if "b" in mode else (576, 256)
++            counters.update(dict.fromkeys(w.LOOP, int("c" in mode)), revalidate_calls=1,
++                            m=[0, 0, 64]+[0]*214, slot_entries=384, slot_hits=384, position_hits=hits,
++                            rereads=hits, link_entries=link, pending_entries=pending,
++                            scanned_entries=384+link+pending)
++        elif case["mode"] == "all":
++            row["latency"]["all"]["p99"] = 100 if side == "left" else 90
++            row.update(rate=777, success_rate=555)
++            row["counts"].update(success=70, units=96)
++        elif side == "left":
++            row.update(rate=100, success_rate=72.5)
+             row["counts"].update(success=48, limits=0)
++        else:
++            row["success_rate"] = 91.5
+         return CompletedProcess(args, 0, r.packed([row]))
+
+-    def test_run_and_replay(self):
+-        before = os.getenv("EFFECT_STM_DIAGNOSTIC_LOOP")
+-        w.run(self.root, self.directory)
+-        self.assertEqual(os.getenv("EFFECT_STM_DIAGNOSTIC_LOOP"), before)
++    def check_results(self):
++        conditions = [("labyrinth", "1", "ss", "7"), ("labyrinth", "0", "ss", "3")]
++        if self.left in ("off", "abc"):
++            conditions.extend([("intruder", "1", "ss", "5"), ("kmeans", "0", "ss", "3"),
++                               ("labyrinth", "1", "ss-grouped", "7")])
++        n = 6*len(conditions)
+         calls = self.fixture.calls
+-        self.assertEqual((calls["diagnose"], calls["probe"], calls["group"]), (2, 48, 48))
++        self.assertEqual((calls["diagnose"], calls["probe"], calls["group"]), (2, 4*n, 0))
+         with (self.directory/"pairs.csv").open() as stream:
+             rows = list(csv.DictReader(stream))
+-        self.assertEqual(len(rows), 24)
++        self.assertEqual(len(rows), n)
+         for i, row in enumerate(rows):
+-            self.assertEqual((row["app"], row["input"], row["workers"], row["stamp_ms"]),
+-                             (("labyrinth", "1", "7", "150"), ("labyrinth", "0", "3", "150"),
+-                              ("kmeans", "0", "3", "2000"))[min(i//6, 2)])
++            self.assertEqual((row["app"], row["input"], row["method"], row["workers"]), conditions[i//6])
++            self.assertEqual((row["stamp_ms"], row["pair"]), ("150", str(i%6+1)))
++            self.assertEqual((row["left_mode"], row["right_mode"]), (self.left, "abc"))
+             order = ("right", "left") if i % 2 else ("left", "right")
+             self.assertEqual((row["first"], row["p99_first"]), order)
+             self.assertEqual([float(row[k]) for k in w.quick.METRICS], [1.2, .9, 1/64, 1/128])
+             self.assertEqual((row["left_p99_ns"], row["right_p99_ns"]), ("100", "90"))
++            for side, expected in (("left", [100, 72.5, 48, 64]), ("right", [120, 91.5, 49, 64])):
++                self.assertEqual([float(row[side+"_"+k]) for k in w.TOTALS], expected)
+         with (self.directory/"reserve.csv").open() as stream:
+-            self.assertEqual([row["prefetched"] for row in csv.DictReader(stream)], ["0", "1"])
++            checks = list(csv.DictReader(stream))
++        for row, mode in zip(checks, (self.left, "abc"), strict=True):
++            self.assertEqual(row["mode"], mode)
++            self.assertEqual(int(row["prefetched"]), int("c" in mode))
++            self.assertEqual(int(row["position_hits"]), 0 if mode == "off" else 384)
++            self.assertEqual(int(row["pending_entries"]), 0 if "b" in mode else 256)
++            self.assertEqual(int(row["link_entries"]), 128 if "b" in mode else 576)
+         manifest = unseal(decode((self.directory/"within.json").read_bytes()))
++        self.assertEqual(manifest["modes"], dict(left=self.left, right="abc"))
+         self.assertEqual(manifest["complete"], file_hash(self.directory/"complete.gz"))
+-        self.assertEqual(manifest["outputs"]["pairs.csv"], file_hash(self.directory/"pairs.csv"))
++        for name in ("pairs.csv", "reserve.csv"):
++            self.assertEqual(manifest["outputs"][name], file_hash(self.directory/name))
+         calls.clear()
+-        self.fixture.snapshot.side_effect = AssertionError("live replay")
+-        w.process(self.root, self.directory)
+-        self.assertEqual(calls, {"identity": 1, "verify": 49})
+-        (self.directory/"pairs.csv").write_text("changed")
+-        with self.assertRaisesRegex(ValueError, "changed diagnostic"):
+-            w.process(self.root, self.directory)
++        with patch.object(w.quick, "environment", side_effect=AssertionError("live replay")):
++            w.process(self.root, self.directory, self.left)
++        self.assertEqual(calls, {"identity": 1, "verify": 1+2*n})
++
++    def test_run_and_replay(self):
++        before = os.getenv("EFFECT_STM_COMBINATION")
++        for left in ("off", "ab", "ac", "bc", "abc"):
++            with self.subTest(left=left):
++                self.left, self.directory = left, self.root/left
++                self.fixture.calls.clear()
++                w.run(self.root, self.directory, left)
++                self.assertEqual(os.getenv("EFFECT_STM_COMBINATION"), before)
++                self.check_results()
++                wrong = {"off": "abc", "abc": "off", "ab": "ac"}.get(left, "ab")
++                with self.assertRaisesRegex(ValueError, "foreign comparison"):
++                    w.process(self.root, self.directory, wrong)
++                (self.directory/"pairs.csv").write_text("changed")
++                with self.assertRaisesRegex(ValueError, "changed diagnostic"):
++                    w.process(self.root, self.directory, left)
++
++    def reseal(self, path, record):
++        r.seal(path, record)
++        receipt = w.quick.receipt(self.directory)
++        del receipt["within.json"]
++        r.seal(self.directory/"complete.gz", receipt)
+
+     def test_invalid_evidence(self):
+-        w.run(self.root, self.directory)
+-        raw = self.directory
+-        path = raw/"reserve.gz"
++        w.run(self.root, self.directory, self.left)
++        path = self.directory/"reserve.gz"
+         record = r.read(path)
+-        for side, key, value, reason in [(0, "diagnostic_loop", 0, "diagnostic_loop"),
+-                                         (1, "diagnostic_loop", False, "diagnostic_loop"),
+-                                         (0, "build_prefetch", False, "read setting"),
+-                                         (0, "predictions", 1, "loop activity"),
+-                                         (1, "loop_extensions", 0, "loop activity")]:
+-            with self.subTest(side=side, key=key):
++        for side, changes, reason in [
++            (0, dict(diagnostic_combination=0), "diagnostic_combination"),
++            (1, dict(diagnostic_combination="ab"), "diagnostic_combination"),
++            (0, dict(build_prefetch=False), "read setting"),
++            (0, dict(ordered=False), "read setting"),
++            (0, dict(predictions=1), "loop prefetch"),
++            (1, dict(loop_extensions=0), "loop activity"),
++            (0, dict(position_hits=384, rereads=384), "unexpected position hits"),
++            (1, dict(position_hits=383, rereads=383), "position miss"),
++            (0, dict(pending_entries=0, scanned_entries=960), "unexpected write scans"),
++            (0, dict(link_entries=0, scanned_entries=640), "unexpected write scans"),
++            (1, dict(pending_entries=1, scanned_entries=513), "ordered write scans"),
++            (1, dict(link_entries=129, scanned_entries=513), "ordered write scans"),
++        ]:
++            with self.subTest(side=side, changes=changes):
+                 details = record["rows"][side]["details"]
+-                with patch.dict(details["reserve"] if key in w.LOOP else details, {key: value}):
+-                    r.seal(path, record)
+-                receipt = w.quick.receipt(raw)
+-                del receipt["within.json"]
+-                r.seal(raw/"complete.gz", receipt)
++                with patch.dict(details if changes.keys() <= details.keys() else details["reserve"], changes):
++                    self.reseal(path, record)
+                 with self.assertRaisesRegex(ValueError, reason):
+-                    w.process(self.root, self.directory)
++                    w.process(self.root, self.directory, self.left)
+         r.seal(path, record)
+         with self.assertRaisesRegex(ValueError, "changed diagnostic"):
+-            w.process(self.root, self.directory)
++            w.process(self.root, self.directory, self.left)
++
++    def test_timed_mode_and_raw_totals(self):
++        self.left = "ac"
++        w.run(self.root, self.directory, self.left)
++        path = self.directory/"group-000.gz"
++        record = r.read(path)
++        row = record["rows"][0]
++        with self.assertRaisesRegex(ValueError, "unexpected diagnostic combination"):
++            w.stamp.check_row(row, record["binding"]["builds"]["left"])
++        with patch.dict(row["details"], diagnostic_combination="abc"):
++            self.reseal(path, record)
++        with self.assertRaisesRegex(ValueError, "diagnostic_combination"):
++            w.process(self.root, self.directory, self.left)
++        with patch.dict(row, success_rate=50):
++            self.reseal(path, record)
++        with self.assertRaisesRegex(ValueError, "changed diagnostic output"):
++            w.process(self.root, self.directory, self.left)
+
+     def test_binary_changed_during_child(self):
+         def replace(*args, **kwargs):
+@@ -100,16 +163,16 @@
+             return child
+
+         with patch.object(w.subprocess, "run", side_effect=replace), self.assertRaisesRegex(ValueError, "binary"):
+-            w.run(self.root, self.directory)
++            w.run(self.root, self.directory, self.left)
+         self.assertTrue((self.directory/"failed.gz").exists())
+         self.assertFalse((self.directory/"within.json").exists())
+         with self.assertRaises(FileExistsError):
+-            w.run(self.root, self.directory)
++            w.run(self.root, self.directory, self.left)
+
+     def test_missing_manifest_and_changed_source(self):
+         self.directory.mkdir()
+         with self.assertRaisesRegex(ValueError, "incomplete diagnostic"):
+-            w.process(self.root, self.directory)
++            w.process(self.root, self.directory, self.left)
+         (self.root/"source.tar.gz").write_bytes(b"changed")
+         with self.assertRaisesRegex(ValueError, "source"):
+-            w.process(self.root, self.directory)
++            w.process(self.root, self.directory, self.left)
+--- a/bench/applications/reread/within.py
++++ b/bench/applications/reread/within.py
+@@ -1,4 +1,4 @@
+-"""Development diagnostic for loop prefetch off/on within one instrumented release."""
++"""Compare runtime combinations within one instrumented STAMP release."""
+ import argparse
+ from collections import defaultdict
+ import csv
+@@ -12,23 +12,35 @@
+ from ..records import decode, digest, file_hash, require, seal, unseal
+ from . import build, quick
+
++# Keep the historical plan available only for the published tables.
+ COMPARISON = "diagnostic-loop"
+ MODES = {"left": "off", "right": "on"}
+ CASES = {("labyrinth", 1, "ss", 7): (150, 6), ("labyrinth", 0, "ss", 3): (150, 6),
+          ("kmeans", 0, "ss", 3): (2000, 12)}
+ LOOP = ("loop_prepared", "loop_extensions", "prefetched", "predictions")
+-
+-
+-def plan():
++VARIANT = "compact-ordered-prefetch"
++PRIMARY = (("labyrinth", 1, "ss", 7), ("labyrinth", 0, "ss", 3))
++GUARDS = (("intruder", 1, "ss", 5), ("kmeans", 0, "ss", 3), ("labyrinth", 1, "ss-grouped", 7))
++TOTALS = ("rate", "success_rate", "success", "units")
++
++
++def conditions(left):
++    require(left in stamp.LEFT_MODES, "invalid left mode")
++    return dict.fromkeys(PRIMARY + (GUARDS if left in ("off", "abc") else ()), (150, 6))
++
++
++def plan(left=None):
++    scope = CASES if left is None else conditions(left)
++    comparison = COMPARISON if left is None else stamp.DIAGNOSTIC
+     [reserve] = [case for case in stamp.diagnostics() if case["engine"] == "ss"]
+-    groups = [[dict(reserve, pair=dict(comparison=COMPARISON, number=1, side=s)) for s in stamp.SIDES]]
+-    for cases in schedule.paired_groups("prefetch", 12):
++    groups = [[dict(reserve, pair=dict(comparison=comparison, number=1, side=s)) for s in stamp.SIDES]]
++    for cases in schedule.paired_groups("prefetch" if left is None else VARIANT, 12):
+         c = cases[0]
+-        ms, pairs = CASES.get((c["app"], c["variant"], c["engine"], c["workers"]), (0, 0))
++        ms, pairs = scope.get((c["app"], c["variant"], c["engine"], c["workers"]), (0, 0))
+         if c["pair"]["number"] <= pairs:
+-            groups.append([dict(case, pair=dict(case["pair"], comparison=COMPARISON),
++            groups.append([dict(case, pair=dict(case["pair"], comparison=comparison),
+                                 series="probe" if ms == 150 else case["series"]) for case in cases])
+-    require(len(groups) == 49, "incomplete diagnostic plan")
++    require(len(groups) == 1 + 2*sum(n for _, n in scope.values()), "incomplete diagnostic plan")
+     return groups
+
+
+@@ -38,7 +50,7 @@
+     meta = unseal(decode(path.read_bytes()))
+     require(saved["archive"] == file_hash(root/"source.tar.gz") and meta["source"] == file_hash(source),
+             "changed diagnostic source")
+-    require(meta["variant"] == "prefetch" and meta["features"] == build.FEATURES["prefetch"]
++    require(meta["variant"] == VARIANT and meta["features"] == build.FEATURES[VARIANT]
+             and meta["artifacts"]["stm-bench"] == file_hash(binary), "foreign diagnostic release")
+     identity = stamp.identity(binary)
+     require(meta["identity"] == identity and stamp.features(identity) == meta["features"]
+@@ -52,10 +64,10 @@
+     try:
+         for case in cases:
+             side = case["pair"]["side"]
+-            op = {"reserve-diagnostic": "diagnose", "probe": "probe"}.get(case["series"], "group")
++            op = {"reserve-diagnostic": "diagnose", "probe": "probe"}[case["series"]]
+             require(file_hash(binary) == expected, "changed STAMP binary")
+             p = subprocess.run([binary, "stamp", op], input=r.packed(dict(probes=probes, cases=[case])),
+-                               env=dict(os.environ, EFFECT_STM_DIAGNOSTIC_LOOP=MODES[side]),
++                               env=dict(os.environ, EFFECT_STM_COMBINATION=binding["modes"][side]),
+                                pass_fds=r.PASS_FDS, capture_output=True, timeout=300)
+             require(file_hash(binary) == expected, "changed STAMP binary")
+             record["hashes"].append(expected)
+@@ -69,21 +81,28 @@
+         r.seal(path, record)
+
+
+-def diagnostics(rows):
++def diagnostics(rows, modes):
+     result = []
+     for row in rows:
+         side = row["case"]["pair"]["side"]
+-        counters = row["details"]["reserve"]
+-        require(all((counters[k] > 0) == (side == "right") for k in LOOP), "unexpected loop activity")
+-        result.append(dict(side=side, mode=MODES[side], success=row["counts"]["success"],
++        counters, mode = row["details"]["reserve"], modes[side]
++        require(all((counters[k] > 0) == ("c" in mode) for k in LOOP), "unexpected loop activity")
++        require((counters["position_hits"] > 0) == ("a" in mode or "b" in mode),
++                "unexpected position activity")
++        require(counters["link_entries"] > 0 and (counters["pending_entries"] == 0) == ("b" in mode),
++                "unexpected write scans")
++        result.append(dict(side=side, mode=mode, success=row["counts"]["success"],
+                            **{k: counters[k] for k in (*LOOP, "revalidate_calls", "revalidate_entries",
+-                                                      "slot_hits", "scanned_entries")}))
++                                                      "slot_hits", "scanned_entries", "pending_entries",
++                                                      "link_entries", "position_hits")}))
+     return result
+
+
+-def pairs(samples):
++def pairs(samples, modes):
+     result = []
+-    for axes, (ms, count) in CASES.items():
++    scope = conditions(modes["left"])
++    require(samples.keys() == {("stamp", *axes) for axes in scope}, "wrong diagnostic conditions")
++    for axes, (ms, count) in scope.items():
+         key = ("stamp", *axes)
+         require(sorted(samples[key]) == list(range(count)), "missing pair")
+         for rep in range(count):
+@@ -92,7 +111,9 @@
+                     and data["speed"] > 0 and data["p99"] > 0, "missing measurement")
+             result.append(dict(zip(stats.KEY, key, strict=True), stamp_ms=ms, pair=rep+1,
+                                first=data["first"], **{k: data[k] for k in quick.METRICS},
+-                               p99_first=data["p99_first"], left_p99_ns=data["left"], right_p99_ns=data["right"]))
++                               p99_first=data["p99_first"], left_p99_ns=data["left"], right_p99_ns=data["right"],
++                               left_mode=modes["left"], right_mode=modes["right"],
++                               **{s+"_"+k: data[s+"_"+k] for s in stamp.SIDES for k in TOTALS}))
+     return result
+
+
+@@ -104,9 +125,10 @@
+     return stream.getvalue().encode()
+
+
+-def process(root, directory, collect=False):
+-    binary = root/"bin/prefetch/stm-bench"
+-    groups = plan()
++def process(root, directory, left, collect=False):
++    binary = root/"bin"/VARIANT/"stm-bench"
++    modes = dict(left=left, right="abc")
++    groups = plan(left)
+     info = release(root, binary)
+     if collect:
+         r.seal(directory/"before.gz", quick.environment())
+@@ -122,7 +144,7 @@
+     probes = r.read(directory/"clock.gz")
+     stamp.check_clock(probes, settings)
+     quick.check_probes(probes, settings)
+-    binding = dict(comparison=COMPARISON, modes=MODES, release=info, plan=digest(groups),
++    binding = dict(comparison=stamp.DIAGNOSTIC, modes=modes, release=info, plan=digest([modes, groups]),
+                    builds=dict.fromkeys(stamp.SIDES, info["identity"]), hx90=settings,
+                    environment=r.environment(probes))
+     samples, inputs, previous = defaultdict(lambda: defaultdict(dict)), {}, 0
+@@ -133,32 +155,34 @@
+         record = r.read(path)
+         require(record["probes"] == probes, "different clock calibration")
+         rows = stamp.validate(record, cases, binding, binary)
+-        for row in rows:
+-            require(row["details"].get("diagnostic_loop") is (row["case"]["pair"]["side"] == "right"),
+-                    "wrong diagnostic_loop mode")
+         previous = quick.check_times(rows, previous)
+         quick.check_input(inputs, rows[0])
+         if not index:
+-            reserve = diagnostics(rows)
++            reserve = diagnostics(rows, modes)
+             continue
+         quick.add_stamp(samples, rows)
+         c = cases[0]
++        key = ("stamp", c["app"], c["variant"], c["engine"], c["workers"])
++        data = samples[key][c["pair"]["number"]-1]
+         if c["mode"] == "all":
+-            key = ("stamp", c["app"], c["variant"], c["engine"], c["workers"])
+-            data = samples[key][c["pair"]["number"]-1]
+             data["p99_first"] = c["pair"]["side"]
+             for row in rows:
+                 data[row["case"]["pair"]["side"]] = row["latency"]["all"]["p99"]
++        else:
++            for row in rows:
++                side = row["case"]["pair"]["side"]
++                for k in TOTALS:
++                    data[side+"_"+k] = row[k] if k in ("rate", "success_rate") else row["counts"][k]
+     if collect:
+         r.seal(directory/"after.gz", quick.environment())
+         require(release(root, binary) == info, "changed diagnostic build")
+     require(stamp.fixed(r.read(directory/"after.gz")) == settings, "changed HX90 settings")
+-    outputs = {"pairs.csv": table(pairs(samples)), "reserve.csv": table(reserve)}
++    outputs = {"pairs.csv": table(pairs(samples, modes)), "reserve.csv": table(reserve)}
+     if collect:
+         for name, data in outputs.items():
+             r.publish(directory/name, data)
+         r.seal(directory/"complete.gz", quick.receipt(directory))
+-    manifest = seal(dict(comparison=COMPARISON, modes=MODES, release=info, plan=binding["plan"],
++    manifest = seal(dict(comparison=stamp.DIAGNOSTIC, modes=modes, release=info, plan=binding["plan"],
+                          complete=file_hash(directory/"complete.gz"), outputs={k: r.sha(v) for k, v in outputs.items()}))
+     if collect:
+         r.publish(directory/"within.json", r.packed(manifest) + b"\n")
+@@ -167,12 +191,12 @@
+                 all((directory/k).read_bytes() == data for k, data in outputs.items()), "changed diagnostic output")
+
+
+-def run(root, directory):
++def run(root, directory, left):
+     require(os.sched_getaffinity(0) == {0}, "pin the controller to CPU 0")
+     with r.measurement_lock():
+         directory.mkdir(parents=True)
+         try:
+-            process(root, directory, collect=True)
++            process(root, directory, left, collect=True)
+         except (Exception, KeyboardInterrupt) as error:
+             r.seal(directory/"failed.gz", dict(error=repr(error)))
+             raise
+@@ -183,9 +207,11 @@
+     parser.add_argument("action", choices=("run", "replay"))
+     parser.add_argument("root", type=Path)
+     parser.add_argument("directory", type=Path)
++    parser.add_argument("--left", choices=stamp.LEFT_MODES, required=True)
+     args = parser.parse_args()
+-    (run if args.action == "run" else process)(args.root, args.directory)
+-    print(COMPARISON, "off/on, 24 pairs", args.directory)
++    (run if args.action == "run" else process)(args.root, args.directory, args.left)
++    count = sum(n for _, n in conditions(args.left).values())
++    print(stamp.DIAGNOSTIC, f"{args.left}/abc, {count} pairs", args.directory)
+
+
+ if __name__ == "__main__":
+--- a/bench/stamp/paired.py
++++ b/bench/stamp/paired.py
+@@ -19,6 +19,8 @@
+
+ require = r.require
+ SIDES = ("left", "right")
++DIAGNOSTIC = "diagnostic-combination"
++LEFT_MODES = ("off", "ab", "ac", "bc", "abc")
+ WINDOW_SIZE = 96
+ INDEX_FEATURE = {"slot": "ss-index-slot", "group": "ss-index-group",
+                  "both": "ss-index-both", "hints": "ss-index"}
+@@ -98,7 +100,7 @@
+     require(build["source_sha256"] == source_digest(), "different Rust sources")
+
+
+-def check_row(row, build):
++def check_row(row, build, combination=None):
+     case = row["case"]
+     details = row["details"]
+     schedule.check_backend(row)
+@@ -111,6 +113,17 @@
+     for name in schedule.READ_FEATURES:
+         require(details.get("build_" + name) is build[name] and
+                 details.get(name) is (build[name] and backend == "ss"), "wrong read setting")
++    # The normal flags identify compiled features and backend coverage.
++    # Only this diagnostic can suppress a compiled option at runtime.
++    position, ordered, prefetch = details["position"], details["ordered"], details["prefetch"]
++    if combination is None:
++        require("diagnostic_combination" not in details, "unexpected diagnostic combination")
++    else:
++        require(combination in LEFT_MODES and details.get("diagnostic_combination") == combination,
++                "wrong diagnostic_combination mode")
++        position = position and ("a" in combination or "b" in combination)
++        ordered = ordered and "b" in combination
++        prefetch = prefetch and "c" in combination
+     indexed = backend == "ss-grouped" and app == "labyrinth"
+     require(details["index"] == (build["index"] if indexed else "none"), "wrong index setting")
+     require(re.fullmatch("[0-9a-f]{64}", details["input_sha256"]) and details["units_per_round"] > 0,
+@@ -131,11 +144,10 @@
+         require(sum(stats[k] for k in scans) == stats["scanned_entries"], "incorrect scan total")
+         require(stats["position_hits"] <= stats["rereads"] <= stats["slot_hits"] <= stats["slot_entries"],
+                 "inconsistent hit counts")
+-        require(details["position"] or stats["position_hits"] == 0, "unexpected position hits")
++        require(position or stats["position_hits"] == 0, "unexpected position hits")
+         require(stats["prefetched"] <= stats["loop_prepared"] and
+                 stats["loop_extensions"] <= stats["revalidate_calls"] and
+-                (details["prefetch"] or not (stats["loop_prepared"] or stats["predictions"]
+-                                               or stats["loop_extensions"])),
++                (prefetch or not (stats["loop_prepared"] or stats["predictions"] or stats["loop_extensions"])),
+                 "unexpected loop prefetch")
+         require(details["reread"] or details["selective"] or stats["rereads"] == stats["position_hits"],
+                 "unexpected rereads")
+@@ -144,13 +156,13 @@
+             # reservations can only add comparisons to the successful ones.
+             words = 3 * sum(i * n for i, n in enumerate(stats["m"]))
+             require(stats["slot_hits"] >= words, "missing repeated reads in successful reservations")
+-            if details["ordered"]:
++            if ordered:
+                 # pack() emits ascending grid words below the pair array.
+                 # Each write follows three hits, even on a retried attempt.
+                 require(stats["pending_entries"] == 0 and
+                         words <= 3 * stats["link_entries"] <= stats["slot_hits"],
+                         "unexpected ordered write scans")
+-            require(not details["position"] or stats["position_hits"] == stats["slot_hits"],
++            require(not position or stats["position_hits"] == stats["slot_hits"],
+                     "unexpected position miss")
+             require(not (details["reread"] or details["selective"]) or stats["rereads"] == stats["slot_hits"],
+                     "missed a repeated read in the second pass")
+@@ -179,8 +191,13 @@
+             "different STAMP comparison")
+     builds = [expected["builds"][case["pair"]["side"]] for case in cases]
+     require(record["hashes"] == [b["binary_sha256"] for b in builds], "swapped binary")
++    modes = {}
++    if expected["comparison"] == DIAGNOSTIC:
++        modes = expected["modes"]
++        require(modes["left"] in LEFT_MODES and modes["right"] == "abc" and builds[0] == builds[1],
++                "invalid diagnostic comparison")
+     for row, build in zip(rows, builds, strict=True):
+-        check_row(row, build)
++        check_row(row, build, modes.get(row["case"]["pair"]["side"]))
+         require(row["sources"] == ["hpet", "hpet"], "row clock changed")
+         require(row["counts"]["units"] > 0 and row["rate"] > 0, "empty STAMP result")
+         if row["case"]["mode"] == "all":

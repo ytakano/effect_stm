@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from bench.stamp.schedule import READ_FEATURES
+from bench.stamp.schedule import READ_FEATURES, READ_OPTIONS
 from ..local import audit, check, matrix, runner
 from ..records import BASE, decode, encode, file_hash, fixed, require, seal, unseal
 from ..runner import ROOT, environment, save
@@ -138,7 +138,7 @@ def short(root, plan, i, fd):
 def check_options(data, variant):
     expected = matrix.SS_VARIANTS["baseline" if variant in READ_FEATURES else variant]
     require((data["reread"], data["index"]) == expected and
-            all(data.get(name) is (variant == name) for name in READ_FEATURES),
+            all(data.get(name) is (name in READ_OPTIONS.get(variant, ())) for name in READ_FEATURES),
             "wrong SS read options")
 
 

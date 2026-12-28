@@ -29,7 +29,7 @@ def schedule():
 
 def model(pattern, words, variant):
     """Use a position dictionary in place of the implementation's log scans."""
-    require((pattern, words) in CASES and variant in build.VARIANTS, "unknown control")
+    require((pattern, words) in CASES and variant in build.FEATURES, "unknown control")
     gather = pattern in ("gather", "duplicate", "early")
     twice = pattern in ("twice", "gather", "duplicate")
     early = pattern == "early"
@@ -52,7 +52,7 @@ def model(pattern, words, variant):
             position = slots.get(slot)
             prior = position is not None
             stats["slot_hits" if prior else "slot_first"] += 1
-            predict = variant == "position" and cycle and i < len(slots)
+            predict = variant in ("position", "ordered") and cycle and i < len(slots)
             hit = predict and position == i
             if predict:
                 stats["slot_entries"] += 1

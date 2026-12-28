@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::{io::BufRead, sync::mpsc, thread};
 use stm::{Backend, Policy, containers::Failure, spi::VersionGroups};
 use stm_backends::{
-    GroupedSsStmFor, SS_INDEX, SS_LOOP_PREFETCH, SS_POSITION, SS_REREAD, SS_SELECTIVE, SsStm,
-    ss_use_index,
+    GroupedSsStmFor, SS_INDEX, SS_LOOP_PREFETCH, SS_ORDERED, SS_POSITION, SS_REREAD, SS_SELECTIVE,
+    SsStm, ss_use_index,
 };
 use stm_bench_clock::{Calibration, Config, Monitor, Trace, check_traces, raw_ns};
 use stm_workloads::bank;
@@ -52,6 +52,8 @@ struct ResultRow {
     position: bool,
     #[serde(default)]
     prefetch: bool,
+    #[serde(default)]
+    ordered: bool,
     index: String,
     latency: bool,
     calls: usize,
@@ -210,6 +212,7 @@ fn execute<B: Backend, const TIMED: bool>(work: Work, n: usize) -> Result<Result
         selective: SS_SELECTIVE,
         position: SS_POSITION,
         prefetch: SS_LOOP_PREFETCH,
+        ordered: SS_ORDERED,
         index: SS_INDEX.to_owned(),
         latency: TIMED,
         calls: n * CALLS,
@@ -298,12 +301,14 @@ fn short_rows_preserve_build_flags_and_read_older_records() {
         "elapsed_ns": 1, "p99_ns": null, "final_values": [], "records": []
     }))
     .unwrap();
-    assert!(!row.selective && !row.position && !row.prefetch);
+    assert!(!row.selective && !row.position && !row.prefetch && !row.ordered);
     row.selective = true;
     row.position = true;
     row.prefetch = true;
+    row.ordered = true;
     let encoded = serde_json::to_value(row).unwrap();
     assert_eq!(encoded["selective"], true);
     assert_eq!(encoded["position"], true);
     assert_eq!(encoded["prefetch"], true);
+    assert_eq!(encoded["ordered"], true);
 }

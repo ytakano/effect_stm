@@ -142,6 +142,19 @@ class ShortLedger(unittest.TestCase):
             short.measure(self.root, "index", 12, 7)
         self.assertEqual(self.run_row.call_count, 1)
 
+    def test_full_cli_only_accepts_comparisons_with_manifests(self):
+        with patch.object(short, "replay", return_value=[]) as replay:
+            for name in ("aa", "reread", "index", "selective", "position", "prefetch"):
+                with self.subTest(name=name), patch("sys.argv", ["short", "verify", str(self.root), name]):
+                    short.main()
+                    replay.assert_called_with(self.root, name, 12)
+            replay.reset_mock()
+            with patch("sys.argv", ["short", "verify", str(self.root), "ordered"]), patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as exc:
+                    short.main()
+                self.assertEqual(exc.exception.code, 2)
+            replay.assert_not_called()
+
     def test_controller_and_shared_lock_are_required(self):
         with patch.object(short, "ROOT", self.root), patch.object(short, "measure") as measure, \
                 patch("sys.argv", ["short", "run", str(self.root), "aa"]), \

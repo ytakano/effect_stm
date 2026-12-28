@@ -55,6 +55,11 @@ def read(source=DATA):
     return meta, data
 
 
+def archived_options(row, variant):
+    # Only the published tables predate the ordered flag.
+    paired.check_options({"ordered": False, **row}, variant)
+
+
 def same_binary(source):
     info = unseal(decode((source/"within.json").read_bytes()))
     require(info["comparison"] == within.COMPARISON and info["modes"] == within.MODES
@@ -119,7 +124,7 @@ def development(meta, source=EXTRA):
         require(variant == run["comparison"] in build.COMPARISONS and run["seconds"] > 0
                 and (name in prototypes) == bool(run["patch"]), "wrong development build")
         for row in (r for r in data["reserve"] if r["id"] == run["id"]):
-            paired.check_options(row, "baseline" if row["side"] == "left" or variant == "aa" else variant)
+            archived_options(row, "baseline" if row["side"] == "left" or variant == "aa" else variant)
             require(row["candidate"] == run["candidate"] and row["engine"] == "ss" and
                     row["comparison"] == variant and row["stamp_ms"] == run["stamp_ms"] and
                     row["scanned_entries"] == sum(row[k+"_entries"] for k in
@@ -150,7 +155,7 @@ def check_resources(data):
         for (variant, *key), row in by_key.items():
             base = by_key["baseline", *key]
             if table != "code":
-                paired.check_options(row, variant)
+                archived_options(row, variant)
                 require(row["touched_bytes"] == max(row["fill_a5"], row["fill_5a"]), "incorrect stack depth")
             for k, value in row.items():
                 if k.endswith("_ratio"):
@@ -176,7 +181,7 @@ def check_diagnostics(data):
                 row = diagnostic(data, case, side, engine)
                 hashes.add(row["input_sha256"])
                 effective = case if side == "right" and engine == "ss" and case != "aa" else "baseline"
-                paired.check_options(row, effective)
+                archived_options(row, effective)
                 counts = [row[f"m{i}"] for i in range(217)]
                 require(all(type(n) is int and 0 <= n <= 64 for n in counts)
                         and 0 < sum(counts) == row["successful"] <= 64, "bad reservation histogram")

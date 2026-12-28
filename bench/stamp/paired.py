@@ -71,7 +71,7 @@ def check_builds(comparison, builds):
         require(left[key] == right[key], f"different {key}")
     require(not left["reread"] and left["index"] == "none", "left must be the baseline")
     for name in schedule.READ_FEATURES:
-        require(left.get(name) is False and right.get(name) is (name == comparison),
+        require(left.get(name) is False and right.get(name) is (name in schedule.READ_OPTIONS.get(comparison, ())),
                 "wrong candidate read options")
     profile = "hints" if comparison in ("index", "combined") else "none"
     require(right["reread"] == (comparison in ("reread", "combined")) and
@@ -144,6 +144,12 @@ def check_row(row, build):
             # reservations can only add comparisons to the successful ones.
             words = 3 * sum(i * n for i, n in enumerate(stats["m"]))
             require(stats["slot_hits"] >= words, "missing repeated reads in successful reservations")
+            if details["ordered"]:
+                # Packed grid slots increase and precede every pair-array slot.
+                # Each attempted write follows three hits, including on retries.
+                require(stats["pending_entries"] == 0 and
+                        words <= 3 * stats["link_entries"] <= stats["slot_hits"],
+                        "unexpected ordered write scans")
             require(not details["position"] or stats["position_hits"] == stats["slot_hits"],
                     "unexpected position miss")
             require(not (details["reread"] or details["selective"]) or stats["rereads"] == stats["slot_hits"],
@@ -235,7 +241,10 @@ def fixed(report):
 
 
 def features(build):
-    result = ["stm-backends/" + feature for name, feature in schedule.READ_FEATURES.items() if build[name]]
+    candidate = schedule.read_variant(build)
+    if candidate:
+        return ["stm-backends/" + schedule.READ_FEATURES[candidate]]
+    result = []
     if build["reread"]:
         result.append("stm-backends/ss-reread")
     if build["index"] != "none":

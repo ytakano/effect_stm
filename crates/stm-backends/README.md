@@ -207,7 +207,12 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 [ホストの委譲](../stm-delegation/README.md)は4型すべてと既存7方式で選択できる。
 [ストア、作業領域とスタックの実測](../../bench/ss-stm/README.md)も参照。
 
-### セル別版の再読の実験設定
+### セル別版の再読と書込み
+
+[`effect-stm`](../effect-stm/README.md#セル別-ss-stm-のログ探索) は `ss-ordered`（2b）を既定で有効にする。
+低水準の `stm-backends` から使う場合は `ss-ordered` を明示する。依存する `ss-position` と
+`ss-stm` も有効になる。固定・区画、32・64ビット版のセル別ログに適用する。
+版を共有する方式には適用しない。
 
 `ss-selective` は [`Attempt::read_revisit`](../stm-spi/src/lib.rs) で再読候補として指定された読取だけを対象にする。
 `ss-reread` は通常の `read` も対象にし、両機能を併用しても全読取が対象となる。どちらも既定では無効。
@@ -218,10 +223,20 @@ cargo +stable test --locked -p stm-conformance --test visibility rebase
 [途中観測の整合性と計算量](../../plan/ss_stm.md#再読と長いログの実験設定)も参照。
 
 `ss-position` は独立に選べる。1周目の直前に `read_prefix_len` で有効なログ長を記録し、
-2周目に `read_revisit_next` を呼ぶたび、仮書込みからの読取も含めて位置を1つ進める。
+2周目に `read_revisit_next` または `read_revisit_at` を呼ぶたび、仮書込みからの読取も含めて予測位置を1つ進める。
 現在位置が有効なログ内でセル番号が一致すれば、線形探索を1回の照合で置き換え、上記の再読手順を使う。
 重複などで位置が外れたら `read_revisit` と同じ手順に戻る。作業領域に位置の配列は追加しない。
 診断の `position_hits` は位置が一致した件数、`slot.entries` は位置照合と線形探索で調べた項目数を示す。
+
+`ss-ordered` は2周目の同じ反復で配列書込みが続く場合、`read_revisit_at` から
+実際に読めたログ位置を受け取る。予測位置とずれても、`write_revisit` が有効範囲とセル番号を
+照合してから既読版に対応付ける。仮書込みの値を読んだ場合や読取失敗時の位置は `usize::MAX`。
+無効な位置や異なる書込先では通常の探索を使い、古い版に基づく更新の検出を保つ。
+
+また、書込容量 W が16以上なら、仮書込みの最大セル番号を超えるセルの探索を省く。
+等しい場合は探索する。これはループの有無にかかわらず有効で、書込ログの復元時に最大番号も復元する。
+試行状態に `usize` 1個を加える。ストアと作業領域の容量、ロック取得後の処理は変えない。
+[安全性と最悪計算量](../../plan/ss_stm.md#書込先の照合と仮書込みの最大番号)も参照。
 
 `ss-loop-prefetch` は固定ストアでループの先読みを有効にする。読取・書込ログが空で未消費の先読みが
 ないときに開始し、反復順に最大 R 語の版を読取ログの空き領域へ記録する。各反復で `Direct` は

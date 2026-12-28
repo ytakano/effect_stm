@@ -6,7 +6,8 @@ use serde_json::json;
 use std::{hint::black_box, time::Instant};
 use stm::{Backend, Policy, Report, spi::ScanDetails};
 use stm_backends::{
-    SS_INDEX, SS_LOOP_PREFETCH, SS_POSITION, SS_REREAD, SS_SELECTIVE, SsStm, SsStmWithCounters,
+    SS_INDEX, SS_LOOP_PREFETCH, SS_ORDERED, SS_POSITION, SS_REREAD, SS_SELECTIVE, SsStm,
+    SsStmWithCounters,
 };
 
 const N: usize = 1024;
@@ -187,7 +188,7 @@ pub fn run() {
             "{}",
             json!({
                 "reread": SS_REREAD, "index": SS_INDEX, "selective": SS_SELECTIVE,
-                "position": SS_POSITION, "prefetch": SS_LOOP_PREFETCH,
+                "position": SS_POSITION, "prefetch": SS_LOOP_PREFETCH, "ordered": SS_ORDERED,
                 "pattern": pattern, "words": words, "reps": reps, "elapsed_ns": elapsed, "value": value,
                 "slot_first": d.slot_first, "slot_hits": d.slot_hits, "slot_entries": d.slot.entries,
                 "position_hits": d.position_hits, "rereads": d.rereads, "loop_prepared": d.loop_prepared,
@@ -229,7 +230,7 @@ pub fn resources() {
             "{}",
             json!({
                 "reread": SS_REREAD, "index": SS_INDEX, "selective": SS_SELECTIVE,
-                "position": SS_POSITION, "prefetch": SS_LOOP_PREFETCH,
+                "position": SS_POSITION, "prefetch": SS_LOOP_PREFETCH, "ordered": SS_ORDERED,
                 "pattern": pattern, "capacity": N, "writes": 0,
                 "store_bytes": size_of::<tx::Stm<SsStm, N>>(),
                 "scratch_bytes": size_of::<tx::Context<SsStm, N, 0>>(),

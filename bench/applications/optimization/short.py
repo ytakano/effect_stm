@@ -196,10 +196,13 @@ def measure(root, comparison, pairs, fd, import_prefix=False):
 
 
 def main():
+    from ..reread import build as readers
+    # quick.py shares the scheduler, but only these comparisons have full manifests.
+    comparisons = tuple(dict.fromkeys((*paired.COMPARISONS, *readers.COMPARISONS)))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("run", "verify"))
     parser.add_argument("root", type=Path)
-    parser.add_argument("comparison", choices=paired.SHORT_COMPARISONS)
+    parser.add_argument("comparison", choices=comparisons)
     parser.add_argument("--pairs", choices=(12, 24), default=12, type=int)
     parser.add_argument("--import-prefix", action="store_true")
     args = parser.parse_args()

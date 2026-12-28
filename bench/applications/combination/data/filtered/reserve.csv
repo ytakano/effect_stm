@@ -1,0 +1,5 @@
+block,side,variant,units,success,reroutes,successful_words,finalize_entries,group_entries,group_filtered,group_hints,link_entries,loop_extensions,loop_prepared,pending_entries,position_hits,predictions,prefetched,rereads,revalidate_calls,revalidate_entries,scanned_entries,slot_entries,slot_filtered,slot_hints,slot_hits
+main-aa,left,baseline,64,63,22,1065,3195,0,0,0,57897,0,0,71978,0,0,0,0,12809,732690,1214510,348750,0,0,4636
+main-aa,right,baseline,64,63,21,1066,3198,0,0,0,56778,0,0,70455,0,0,0,0,12818,733883,1217059,352745,0,0,4617
+main-compact-ordered-prefetch,left,baseline,64,64,30,1099,3297,0,0,0,55725,0,0,69042,0,0,0,0,11889,653717,1086694,304913,0,0,4462
+main-compact-ordered-prefetch,right,compact-ordered-prefetch,64,63,19,1065,3195,0,0,0,1174,260,4720,0,3534,1574,4526,3534,659,9934,102750,88447,0,0,3534

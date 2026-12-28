@@ -144,6 +144,9 @@ pub struct Tx<
     scratch: &'a mut Scratch<R, W, P, D>,
     read_len: usize,
     write_len: usize,
+    // Zero for the empty prefix. A matching bound still requires a lookup.
+    #[cfg(feature = "ss-ordered")]
+    max_write_slot: usize,
     seen: u64,
     // Unused hints occupy reads[next..end]. Consuming a duplicate or
     // pending write can leave a gap after the active read prefix.
@@ -277,6 +280,8 @@ impl<
             scratch,
             read_len: 0,
             write_len: 0,
+            #[cfg(feature = "ss-ordered")]
+            max_write_slot: 0,
             seen: 0,
             next: 0,
             end: 0,
@@ -544,20 +549,96 @@ impl<
         }
     }
 
+    // For short logs the extra comparison can cost more than a scan.
+    #[cfg(feature = "ss-ordered")]
+    const TRACK_MAX: bool = W >= 16;
+
+    #[inline]
+    fn may_have_write(&self, slot: usize) -> bool {
+        #[cfg(feature = "ss-ordered")]
+        if Self::TRACK_MAX {
+            return slot <= self.max_write_slot;
+        }
+        let _ = slot;
+        true
+    }
+
+    fn write_cell<const POSITION: bool>(
+        &mut self,
+        slot: usize,
+        value: u32,
+        position: usize,
+    ) -> Result<(), Fault> {
+        self.layout.get(&self.store.cells, slot)?;
+        self.scratch.counts.call(|d| &mut d.pending);
+        if self.may_have_write(slot)
+            && let Some(write) = self.scratch.writes[..self.write_len].iter_mut().find(|w| {
+                self.scratch.counts.entry(|d| &mut d.pending);
+                w.slot == slot
+            })
+        {
+            write.value = value;
+            return Ok(());
+        }
+        let write = self
+            .scratch
+            .writes
+            .get_mut(self.write_len)
+            .ok_or(Fault::WriteFull)?;
+        // A pending blind write cannot subsequently enter the read set.
+        let bit = 1u64.wrapping_shl(slot as u32);
+        self.scratch.counts.call(|d| &mut d.link);
+        let read = if self.seen & bit == 0 {
+            usize::MAX
+        } else if POSITION
+            && position < self.read_len
+            && self.scratch.reads.get(position).is_some_and(|r| {
+                self.scratch.counts.entry(|d| &mut d.link);
+                r.slot == slot
+            })
+        {
+            position
+        } else {
+            self.scratch.reads[..self.read_len]
+                .iter()
+                .position(|r| {
+                    self.scratch.counts.entry(|d| &mut d.link);
+                    r.slot == slot
+                })
+                .unwrap_or(usize::MAX)
+        };
+        *write = Write {
+            slot,
+            value,
+            read,
+            old: 0,
+        };
+        #[cfg(feature = "ss-ordered")]
+        if Self::TRACK_MAX {
+            self.max_write_slot = self.max_write_slot.max(slot);
+        }
+        self.write_len += 1;
+        Ok(())
+    }
+
     // Specialize at the call site so ordinary reads need no runtime policy check.
     #[inline]
     fn read_cell<const REREAD: bool, const POSITION: bool>(
         &mut self,
         slot: usize,
         position: usize,
+        last: &mut usize,
     ) -> Result<u32, Fault> {
+        *last = usize::MAX;
         let cell = self.layout.get(&self.store.cells, slot)?;
         let hinted = self.next < self.end && self.scratch.reads[self.next].slot == slot;
         self.scratch.counts.call(|d| &mut d.pending);
-        if let Some(write) = self.scratch.writes[..self.write_len].iter().find(|w| {
-            self.scratch.counts.entry(|d| &mut d.pending);
-            w.slot == slot
-        }) {
+        if self.may_have_write(slot)
+            && let Some(write) = self.scratch.writes[..self.write_len].iter().find(|w| {
+                self.scratch.counts.entry(|d| &mut d.pending);
+                w.slot == slot
+            })
+        {
             self.next += usize::from(hinted);
             return Ok(write.value);
         }
@@ -576,23 +657,27 @@ impl<
             }) {
             self.scratch.counts.event(|d| &mut d.position_hits);
             reuse = true;
-            Some(read)
+            Some((position, read))
         } else if positive {
-            self.scratch.reads[..self.read_len].iter().find(|r| {
-                self.scratch.counts.entry(|d| &mut d.slot);
-                r.slot == slot
-            })
+            self.scratch.reads[..self.read_len]
+                .iter()
+                .enumerate()
+                .find(|(_, r)| {
+                    self.scratch.counts.entry(|d| &mut d.slot);
+                    r.slot == slot
+                })
         } else {
             None
         };
         let repeated = prior.is_some();
+        let actual = prior.map_or(self.read_len, |(index, _)| index);
         self.scratch.counts.slot_result(repeated, positive);
         if self.read_len == R && !repeated {
             return Err(Fault::ReadFull);
         }
         let version = if hinted {
             self.scratch.reads[self.next].version
-        } else if reuse && let Some(prior) = prior {
+        } else if reuse && let Some((_, prior)) = prior {
             // No snapshot extension: the original version spans the earlier
             // common point and must still match after loading the value.
             // A mismatched prefetch invalidates the entire remaining tail.
@@ -619,6 +704,11 @@ impl<
         }
         if D::ENABLED && hinted {
             self.scratch.counts.event(|d| &mut d.prefetched);
+        }
+        // The cursor advances even on a miss. Only the actual observation
+        // can predict a later write's position in the retained prefix.
+        if POSITION && crate::SS_ORDERED {
+            *last = actual;
         }
         if !repeated {
             if !hinted || self.read_len != self.next {
@@ -732,12 +822,12 @@ impl<
 
     #[inline]
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
-        self.read_cell::<{ crate::SS_REREAD }, false>(slot, 0)
+        self.read_cell::<{ crate::SS_REREAD }, false>(slot, 0, &mut 0)
     }
 
     #[inline]
     fn read_revisit(&mut self, slot: usize) -> Result<u32, Fault> {
-        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, false>(slot, 0)
+        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, false>(slot, 0, &mut 0)
     }
 
     #[cfg(feature = "ss-position")]
@@ -749,48 +839,31 @@ impl<
     #[cfg(feature = "ss-position")]
     #[inline]
     fn read_revisit_next(&mut self, slot: usize, cursor: &mut usize) -> Result<u32, Fault> {
-        let position = *cursor;
-        *cursor = position.saturating_add(1);
-        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, true>(slot, position)
+        self.read_revisit_at(slot, cursor, &mut 0)
     }
 
+    #[cfg(feature = "ss-position")]
+    #[inline]
+    fn read_revisit_at(
+        &mut self,
+        slot: usize,
+        cursor: &mut usize,
+        last: &mut usize,
+    ) -> Result<u32, Fault> {
+        let position = *cursor;
+        *cursor = position.saturating_add(1);
+        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, true>(slot, position, last)
+    }
+
+    #[inline]
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
-        self.layout.get(&self.store.cells, slot)?;
-        self.scratch.counts.call(|d| &mut d.pending);
-        if let Some(write) = self.scratch.writes[..self.write_len].iter_mut().find(|w| {
-            self.scratch.counts.entry(|d| &mut d.pending);
-            w.slot == slot
-        }) {
-            write.value = value;
-            return Ok(());
-        }
-        let write = self
-            .scratch
-            .writes
-            .get_mut(self.write_len)
-            .ok_or(Fault::WriteFull)?;
-        // A pending blind write cannot subsequently enter the read set.
-        let bit = 1u64.wrapping_shl(slot as u32);
-        self.scratch.counts.call(|d| &mut d.link);
-        let read = if self.seen & bit == 0 {
-            usize::MAX
-        } else {
-            self.scratch.reads[..self.read_len]
-                .iter()
-                .position(|r| {
-                    self.scratch.counts.entry(|d| &mut d.link);
-                    r.slot == slot
-                })
-                .unwrap_or(usize::MAX)
-        };
-        *write = Write {
-            slot,
-            value,
-            read,
-            old: 0,
-        };
-        self.write_len += 1;
-        Ok(())
+        self.write_cell::<false>(slot, value, 0)
+    }
+
+    #[cfg(feature = "ss-ordered")]
+    #[inline]
+    fn write_revisit(&mut self, slot: usize, value: u32, position: usize) -> Result<(), Fault> {
+        self.write_cell::<true>(slot, value, position)
     }
 
     fn commit(mut self) -> Result<(), Fault> {
@@ -886,8 +959,16 @@ impl<
         if saved.len() > self.write_len {
             return false;
         }
+        #[cfg(feature = "ss-ordered")]
+        if Self::TRACK_MAX {
+            self.max_write_slot = 0;
+        }
         for (write, &value) in self.scratch.writes.iter_mut().zip(saved) {
             write.value = value;
+            #[cfg(feature = "ss-ordered")]
+            if Self::TRACK_MAX {
+                self.max_write_slot = self.max_write_slot.max(write.slot);
+            }
         }
         self.write_len = saved.len();
         true

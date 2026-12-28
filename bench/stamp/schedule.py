@@ -16,8 +16,23 @@ PILOT = (101, 102)
 MAIN = tuple(range(1, 7))
 ORDERS = tuple(permutations(("none", "all", "sample")))
 AXES = ("app", "variant", "workers", "series", "phase", "engine", "mode")
-READ_FEATURES = {"selective": "ss-selective", "position": "ss-position", "prefetch": "ss-loop-prefetch"}
+READ_FEATURES = {"selective": "ss-selective", "position": "ss-position", "prefetch": "ss-loop-prefetch",
+                 "ordered": "ss-ordered"}
+# Select one Cargo feature. ss-ordered also enables ss-position in the binary.
+READ_OPTIONS = {name: {name} for name in READ_FEATURES}
+READ_OPTIONS["ordered"] = {"position", "ordered"}
 COMPARISONS = ("aa", "reread", "index", "combined", *READ_FEATURES)
+
+
+def read_variant(flags):
+    """Recover the independent read candidate from compiled or effective flags."""
+    active = {name for name in READ_FEATURES if flags[name]}
+    if not active:
+        return None
+    for name, options in READ_OPTIONS.items():
+        if options == active and not flags["reread"] and flags["index"] == "none":
+            return name
+    raise ValueError("invalid SS read combination")
 
 
 def _rotate(engines, index):

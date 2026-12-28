@@ -18,7 +18,12 @@ fn read_sites(rust: &str) -> Vec<&str> {
     rust.split("Attempt :: ")
         .skip(1)
         .filter_map(|call| call.split_whitespace().next())
-        .filter(|method| matches!(*method, "read" | "read_revisit" | "read_revisit_next"))
+        .filter(|method| {
+            matches!(
+                *method,
+                "read" | "read_revisit" | "read_revisit_next" | "read_revisit_at"
+            )
+        })
         .collect()
 }
 
@@ -76,9 +81,9 @@ fn two_pass_indirect_scan_marks_only_the_second_pass() {
             "read",
             "read",
             "read",
-            "read_revisit_next",
-            "read_revisit_next",
-            "read_revisit_next"
+            "read_revisit_at",
+            "read_revisit_at",
+            "read_revisit_at"
         ]
     );
     assert_eq!(rust.matches("if index >=").count(), 7);
@@ -110,7 +115,13 @@ fn two_pass_indirect_scan_marks_only_the_second_pass() {
     assert_eq!(rust.matches("& mut _cursor0").count(), 3);
     assert!(rust.find("let mut _cursor0").unwrap() < rust.find("for _index0").unwrap());
     let (_, second) = rust.rsplit_once("for _index0").unwrap();
-    assert_eq!(second.matches("read_revisit_next").count(), 3);
+    assert_eq!(second.matches("let mut _last_read").count(), 1);
+    assert_eq!(
+        second.matches("& mut _cursor0 , & mut _last_read").count(),
+        3
+    );
+    assert_eq!(second.matches("Attempt :: write_revisit").count(), 1);
+    assert!(second.contains(" , _last_read)"));
     // Count checks and verified steps still charge once per metered site.
     assert_eq!(
         rust.matches("state . charge").count(),
@@ -151,7 +162,7 @@ fn prefetch_uses_only_a_previous_direct_lane_as_an_indirect_source() {
     assert!(rust.contains(
         "Indirect { base : self . _arg1 , len : 8usize , source : 0usize , mask : 4294967295u32 }"
     ));
-    assert_eq!(rust.matches("read_revisit_next").count(), 2);
+    assert_eq!(rust.matches("read_revisit_at").count(), 2);
     let (masked, _) = body(&source.replace(
         "let key=read(keys[i]);",
         "let unused=read(data[i]); let key=read(keys[i]) & 7;",
@@ -239,6 +250,7 @@ fn position_hints_require_matching_ranges_order_and_scope() {
     }";
     let (matched, _) = body(source);
     assert_eq!(matched.matches("read_revisit_next").count(), 2);
+    assert!(!matched.contains("_last_read"));
     for changed in [
         source.replace("j in 0..bounded(n,32)", "j in 0..bounded(m,32)"),
         source.replace("j in 0..bounded(n,32)", "j in 0..bounded(n,31)"),
@@ -255,8 +267,40 @@ fn position_hints_require_matching_ranges_order_and_scope() {
         let (rust, _) = body(&changed);
         assert!(!rust.contains("read_prefix_len"), "{changed}");
         assert!(!rust.contains("read_revisit_next"), "{changed}");
+        assert!(!rust.contains("read_revisit_at"), "{changed}");
         assert!(rust.contains("read_revisit"), "{changed}");
     }
+}
+
+#[test]
+fn only_second_pass_array_writes_after_a_read_receive_a_position() {
+    let source = "pub transaction t(a:Array<32,u32>,p:Var<u32>,n:u32,m:u32)->u32 {
+        let mut x=0;
+        for i in 0..bounded(n,32) { let v=read(a[i]); write(a[i],x); x=x+v; }
+        let mut y=x;
+        for j in 0..bounded(n,32) {
+            write(a[j],y);
+            let v=read(a[j]);
+            write(p,v);
+            write(a[j],v);
+            y=y+v;
+        }
+        y
+    }";
+    let (rust, _) = body(source);
+    let (before, after) = rust.split_once("Attempt :: read_revisit_at").unwrap();
+    assert_eq!(before.matches("Attempt :: write (").count(), 2);
+    assert!(after.contains("Attempt :: write (_tx , self . _arg1"));
+    assert_eq!(after.matches("Attempt :: write_revisit").count(), 1);
+    assert_eq!(rust.matches(" , _last_read)").count(), 1);
+    let (unpaired, _) = body(&source.replace("j in 0..bounded(n,32)", "j in 0..bounded(m,32)"));
+    assert_eq!(unpaired.matches("Attempt :: write (").count(), 4);
+    assert!(!unpaired.contains("write_revisit"));
+    assert!(!unpaired.contains("_last_read"));
+    let (early_only, _) = body(&source.replace("write(a[j],v);", ""));
+    assert!(early_only.contains("read_revisit_next"));
+    assert!(!early_only.contains("_last_read"));
+    assert!(!early_only.contains("write_revisit"));
 }
 
 #[test]

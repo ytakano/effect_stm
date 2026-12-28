@@ -201,9 +201,28 @@ impl<T: Attempt> Attempt for Tx<T> {
         result
     }
 
+    fn read_revisit_at(
+        &mut self,
+        slot: usize,
+        cursor: &mut usize,
+        last: &mut usize,
+    ) -> Result<u32, Fault> {
+        emit(Event::Read(slot));
+        let result = self.0.read_revisit_at(slot, cursor, last);
+        emit(Event::ReadOut(result));
+        result
+    }
+
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
         emit(Event::Write(slot, value));
         let result = self.0.write(slot, value);
+        emit(Event::Wrote(result));
+        result
+    }
+
+    fn write_revisit(&mut self, slot: usize, value: u32, position: usize) -> Result<(), Fault> {
+        emit(Event::Write(slot, value));
+        let result = self.0.write_revisit(slot, value, position);
         emit(Event::Wrote(result));
         result
     }

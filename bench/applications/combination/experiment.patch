@@ -1,0 +1,2359 @@
+--- a/crates/stm-backends/Cargo.toml
++++ b/crates/stm-backends/Cargo.toml
+@@ -21,6 +21,8 @@
+ ss-reread = ["ss-stm"]
+ ss-selective = ["ss-stm"]
+ ss-position = ["ss-stm"]
++ss-compact = ["ss-position"]
++ss-ordered = ["ss-position"]
+ ss-loop-prefetch = ["ss-stm"]
+ ss-index-slot = ["version-groups"]
+ ss-index-group = ["version-groups"]
+--- a/crates/stm-backends/src/lib.rs
++++ b/crates/stm-backends/src/lib.rs
+@@ -14,6 +14,10 @@
+ pub const SS_SELECTIVE: bool = cfg!(feature = "ss-selective");
+ /// Probe a candidate position in the cell read log on ordered revisits.
+ pub const SS_POSITION: bool = cfg!(feature = "ss-position");
++/// Keep the next read prediction aligned across duplicate slots.
++pub const SS_COMPACT: bool = cfg!(feature = "ss-compact");
++/// Link writes to matching observations and skip impossible pending hits.
++pub const SS_ORDERED: bool = cfg!(feature = "ss-ordered");
+ /// Prepare an ordered prefix of version hints for fixed-store loops.
+ pub const SS_LOOP_PREFETCH: bool = cfg!(feature = "ss-loop-prefetch");
+ /// Experimental grouped index selected for long logs in this build.
+--- a/crates/stm-backends/src/ss_stm/loop_tests.rs
++++ b/crates/stm-backends/src/ss_stm/loop_tests.rs
+@@ -247,12 +247,55 @@
+ }
+
+ #[test]
++fn deferred_hints_require_a_full_distinct_row_and_fall_back_on_a_miss() {
++    let db = B::init([1, 0, 10, 20]);
++    let mut scratch = B::scratch::<4, 1>();
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    assert_eq!(tx.read(0), Ok(1));
++    assert_eq!(tx.read(0), Ok(1));
++    tx.prefetch_loop(1..2, LANES);
++    assert_eq!((tx.next, tx.end), (0, 0));
++    assert_eq!(tx.read(3), Ok(20));
++    tx.prefetch_loop(2..3, &[direct(0, 4, 0, 1)]);
++    tx.prefetch_loop(1..2, &[ADDRESSES]);
++    tx.write(2, 11).unwrap();
++    tx.prefetch_loop(1..2, LANES);
++    assert_eq!((tx.next, tx.end), (0, 0));
++    assert!(tx.restore_writes(&[]));
++    tx.prefetch_loop(1..2, LANES);
++    assert_eq!((tx.next, tx.end), (2, 4));
++    assert_eq!((tx.read_slot(0), tx.read_slot(1)), (Some(0), Some(3)));
++    assert_eq!(tx.read_slot(2), None);
++    // The next read bypasses slot 1. Its stale hint must be discarded.
++    update(&db, 1, 1);
++    assert_eq!(tx.read(2), Ok(10));
++    assert_eq!(tx.end, 0);
++    tx.prefetch_loop(1..2, LANES);
++    assert_eq!(tx.read(1), Ok(1));
++    assert_eq!(tx.read_count(), 4);
++    tx.commit().unwrap();
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!(
++        (
++            d.loop_extensions,
++            d.loop_prepared,
++            d.predictions,
++            d.prefetched
++        ),
++        (1, 2, 1, 0)
++    );
++    assert_eq!(B::into_values(db), [1, 1, 10, 20]);
++}
++
++#[test]
+ fn a_failed_partial_extension_is_invisible_until_a_real_read() {
+-    for stop in [true, false] {
++    for (deferred, stop) in [(false, true), (false, false), (true, true), (true, false)] {
+         let db = B::init([1, 0, 10, 20]);
+         let mut scratch = B::scratch::<3, 1>();
+         let mut tx = B::begin(&db, &mut scratch).unwrap();
+-        tx.prefetch_loop(0..1, LANES);
++        if !deferred {
++            tx.prefetch_loop(0..1, LANES);
++        }
+         assert_eq!(tx.read(0), Ok(1));
+         assert_eq!(tx.read(3), Ok(20));
+         update(&db, 3, 20);
+@@ -270,12 +313,14 @@
+             assert_eq!(B::last_conflict_slot(&scratch), Some(3));
+         }
+         let d = B::scan_details(&scratch).unwrap();
++        let hinted = if deferred { 0 } else { 2 };
+         assert_eq!(
+             (d.loop_extensions, d.loop_prepared, d.prefetched),
+-            (1, 3, 2)
++            (1, hinted + 1, hinted)
+         );
+-        assert_eq!(d.revalidate.calls, if stop { 1 } else { 2 });
+-        assert_eq!(d.revalidate.entries, 2 * d.revalidate.calls);
++        let validations = if stop { 1 } else { 2 };
++        assert_eq!(d.revalidate.calls, validations + 2 * u64::from(deferred));
++        assert_eq!(d.revalidate.entries, 2 * validations + u64::from(deferred));
+         let counts = B::take_counters(&mut scratch).unwrap();
+         assert_eq!(counts.validations, Some(d.revalidate.calls));
+         assert_eq!(counts.scanned_entries, Some(d.scanned_entries()));
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -686,15 +686,19 @@
+     Ordinary,
+     Revisit,
+     Position(usize),
++    Paired(usize),
+ }
+
+ impl ReadPath {
+-    const CASES: [Self; 5] = [
++    const CASES: [Self; 8] = [
+         Self::Ordinary,
+         Self::Revisit,
+         Self::Position(0),
+         Self::Position(1),
+         Self::Position(usize::MAX),
++        Self::Paired(0),
++        Self::Paired(1),
++        Self::Paired(usize::MAX),
+     ];
+
+     fn read(self, tx: &mut impl Attempt, slot: usize) -> Result<u32, Fault> {
+@@ -702,13 +706,15 @@
+             Self::Ordinary => tx.read(slot),
+             Self::Revisit => tx.read_revisit(slot),
+             Self::Position(mut cursor) => tx.read_revisit_next(slot, &mut cursor),
++            Self::Paired(mut cursor) => tx.read_revisit_at(slot, &mut cursor, &mut 0),
+         }
+     }
+
+     fn reuses_first(self) -> bool {
+         crate::SS_REREAD
+             || (crate::SS_SELECTIVE && !matches!(self, Self::Ordinary))
+-            || (crate::SS_POSITION && matches!(self, Self::Position(0)))
++            || (crate::SS_POSITION && matches!(self, Self::Position(0) | Self::Paired(0)))
++            || (crate::SS_COMPACT && matches!(self, Self::Paired(_)))
+     }
+ }
+
+@@ -750,6 +756,166 @@
+     let mut expected = [1; 129];
+     expected[128] = 7;
+     assert_eq!(B::into_values(db), expected);
++}
++
++#[cfg(any(feature = "ss-compact", feature = "ss-ordered"))]
++#[test]
++fn duplicated_read_links_the_actual_slot_independently_of_the_next_prediction() {
++    type B = SsStmWithCounters;
++    let db = B::init(core::array::from_fn::<_, 129, _>(|i| i as u32));
++    db.cells[64].version.store(4, SeqCst);
++    let mut scratch = B::scratch::<4, 16>();
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    assert_eq!(tx.read(2), Ok(2));
++    let mut cursor = tx.read_prefix_len();
++    for slot in [0, 64, 0, 1] {
++        assert_eq!(tx.read(slot), Ok(slot as u32));
++    }
++    let mut last = usize::MAX;
++    // A and B collide in the mask. The second A is behind the prediction.
++    for (slot, index) in [(0, 1), (64, 2), (0, 1)] {
++        assert_eq!(
++            tx.read_revisit_at(slot, &mut cursor, &mut last),
++            Ok(slot as u32)
++        );
++        assert_eq!(last, index);
++    }
++    assert_eq!(cursor, if crate::SS_COMPACT { 3 } else { 4 });
++    tx.write_revisit(0, 7, last).unwrap();
++    assert_eq!(tx.read_revisit_at(0, &mut cursor, &mut last), Ok(7));
++    assert_eq!(last, usize::MAX);
++    assert_eq!(tx.read_revisit_at(1, &mut cursor, &mut last), Ok(1));
++    assert_eq!((cursor, last), (if crate::SS_COMPACT { 4 } else { 6 }, 3));
++    cursor = usize::MAX;
++    assert_eq!(tx.read_revisit_at(64, &mut cursor, &mut last), Ok(64));
++    assert_eq!((cursor, last), (usize::MAX, 2));
++    assert_eq!(
++        tx.read_revisit_at(128, &mut cursor, &mut last),
++        Err(Fault::ReadFull)
++    );
++    assert_eq!(last, usize::MAX);
++    tx.abort();
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!(d.position_hits, if crate::SS_COMPACT { 3 } else { 2 });
++    assert_eq!(d.link.entries, if crate::SS_ORDERED { 1 } else { 2 });
++    assert_eq!(
++        B::take_counters(&mut scratch).unwrap().cas_attempts,
++        Some(0)
++    );
++
++    let mut retry = B::begin(&db, &mut scratch).unwrap();
++    cursor = 2;
++    retry.prefetch_reads(&[64, 1]);
++    assert_eq!(retry.read_revisit_at(64, &mut cursor, &mut last), Ok(64));
++    assert_eq!(last, 0);
++    assert_eq!(retry.read_prefix_len(), 1);
++    retry.commit().unwrap();
++    assert_eq!(B::scan_details(&scratch).unwrap().position_hits, 0);
++    assert_eq!(B::into_values(db), core::array::from_fn(|i| i as u32));
++}
++
++#[cfg(feature = "ss-ordered")]
++#[test]
++fn increasing_destinations_skip_pending_scans_and_link_once_per_write() {
++    type B = SsStmWithCounters;
++    let db = B::init([0; 17]);
++    let mut scratch = B::scratch::<16, 16>();
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    for slot in 0..16 {
++        assert_eq!(tx.read(slot), Ok(0));
++    }
++    let mut cursor = 0;
++    for slot in 0..16 {
++        assert_eq!(tx.read_revisit_next(slot, &mut cursor), Ok(0));
++        tx.write_revisit(slot, 1, cursor - 1).unwrap();
++    }
++    // Equality with the maximum must still find the last pending entry.
++    tx.write(15, 2).unwrap();
++    assert_eq!(tx.read_revisit_next(15, &mut cursor), Ok(2));
++    assert_eq!(tx.write_revisit(16, 3, 0), Err(Fault::WriteFull));
++    assert_eq!(tx.write_revisit(17, 3, 0), Err(Fault::OutOfBounds));
++    tx.abort();
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!((d.pending.calls, d.pending.entries), (51, 32));
++    assert_eq!((d.link.calls, d.link.entries), (16, 16));
++    assert_eq!(d.position_hits, 16);
++    let counts = B::take_counters(&mut scratch).unwrap();
++    assert_eq!(counts.scanned_entries, Some(d.scanned_entries()));
++    assert_eq!(counts.cas_attempts, Some(0));
++    assert_eq!(versions(&db), [0; 17]);
++
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    tx.write(4, 7).unwrap();
++    tx.write_revisit(0, 8, usize::MAX).unwrap();
++    let mut saved = [0; 2];
++    assert_eq!(tx.save_writes(&mut saved), Some(2));
++    tx.write(10, 9).unwrap();
++    tx.write_revisit(4, 10, 0).unwrap();
++    assert!(tx.restore_writes(&saved));
++    assert_eq!(tx.read(10), Ok(0));
++    assert_eq!(tx.read(4), Ok(7));
++    assert_eq!(tx.read(0), Ok(8));
++    assert!(tx.restore_writes(&[]));
++    tx.write(0, 11).unwrap();
++    assert_eq!(tx.read(1), Ok(0));
++    tx.commit().unwrap();
++    // Only the out-of-order insert, overwrite and two pending reads scan.
++    assert_eq!(
++        B::scan_details(&scratch).unwrap().pending.entries,
++        1 + 1 + 1 + 2
++    );
++    let mut expected = [0; 17];
++    expected[0] = 11;
++    assert_eq!(B::into_values(db), expected);
++}
++
++#[cfg(feature = "ss-ordered")]
++#[test]
++fn write_positions_check_identity_and_active_prefix_before_linking() {
++    type B = SsStmWithCounters;
++    for (position, entries) in [(1, 1), (0, 3), (2, 2), (usize::MAX, 2)] {
++        let db = B::init([0; 65]);
++        let mut scratch = B::scratch::<2, 16>();
++        let mut tx = B::begin(&db, &mut scratch).unwrap();
++        assert_eq!(tx.read(0), Ok(0));
++        assert_eq!(tx.read(64), Ok(0));
++        tx.write(0, 5).unwrap();
++        tx.write_revisit(64, 6, position).unwrap();
++        tx.write_revisit(64, 7, 0).unwrap();
++        assert_eq!(tx.read(64), Ok(7));
++        let mut peer = B::scratch::<0, 1>();
++        let mut writer = B::begin(&db, &mut peer).unwrap();
++        writer.write(64, 1).unwrap();
++        writer.commit().unwrap();
++        assert_eq!(tx.commit(), Err(Fault::Conflict(WriteLock)));
++        assert_eq!(B::last_conflict_slot(&scratch), Some(64));
++        assert_eq!(versions(&db)[0], 0);
++        let d = B::scan_details(&scratch).unwrap();
++        assert_eq!((d.link.calls, d.link.entries), (2, 1 + entries));
++        assert_eq!(
++            B::take_counters(&mut scratch).unwrap().cas_attempts,
++            Some(2)
++        );
++
++        // Slot 64 collides with 0 in the mask. Neither the stale entry nor
++        // an unused prefetch at position 1 can turn a blind write into a CAS
++        // against an earlier version.
++        for prefetch in [false, true] {
++            let mut retry = B::begin(&db, &mut scratch).unwrap();
++            if prefetch {
++                retry.prefetch_reads(&[0, 64]);
++            }
++            assert_eq!(retry.read(0), Ok(0));
++            let mut writer = B::begin(&db, &mut peer).unwrap();
++            writer.write(64, 2).unwrap();
++            writer.commit().unwrap();
++            retry.write_revisit(64, 3, 1).unwrap();
++            retry.commit().unwrap();
++        }
++        let mut expected = [0; 65];
++        expected[64] = 3;
++        assert_eq!(B::into_values(db), expected);
++    }
+ }
+
+ #[cfg(feature = "ss-position")]
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -144,6 +144,9 @@
+     scratch: &'a mut Scratch<R, W, P, D>,
+     read_len: usize,
+     write_len: usize,
++    // Zero for the empty prefix. A matching bound still requires a lookup.
++    #[cfg(feature = "ss-ordered")]
++    max_write_slot: usize,
+     seen: u64,
+     // Unused hints occupy reads[next..end]. Consuming a duplicate or
+     // pending write can leave a gap after the active read prefix.
+@@ -277,6 +280,8 @@
+             scratch,
+             read_len: 0,
+             write_len: 0,
++            #[cfg(feature = "ss-ordered")]
++            max_write_slot: 0,
+             seen: 0,
+             next: 0,
+             end: 0,
+@@ -544,20 +549,96 @@
+         }
+     }
+
++    // For short logs the extra comparison can cost more than a scan.
++    #[cfg(feature = "ss-ordered")]
++    const TRACK_MAX: bool = W >= 16;
++
++    #[inline]
++    fn may_have_write(&self, slot: usize) -> bool {
++        #[cfg(feature = "ss-ordered")]
++        if Self::TRACK_MAX {
++            return slot <= self.max_write_slot;
++        }
++        let _ = slot;
++        true
++    }
++
++    fn write_cell<const POSITION: bool>(
++        &mut self,
++        slot: usize,
++        value: u32,
++        position: usize,
++    ) -> Result<(), Fault> {
++        self.layout.get(&self.store.cells, slot)?;
++        self.scratch.counts.call(|d| &mut d.pending);
++        if self.may_have_write(slot)
++            && let Some(write) = self.scratch.writes[..self.write_len].iter_mut().find(|w| {
++                self.scratch.counts.entry(|d| &mut d.pending);
++                w.slot == slot
++            })
++        {
++            write.value = value;
++            return Ok(());
++        }
++        let write = self
++            .scratch
++            .writes
++            .get_mut(self.write_len)
++            .ok_or(Fault::WriteFull)?;
++        // A pending blind write cannot subsequently enter the read set.
++        let bit = 1u64.wrapping_shl(slot as u32);
++        self.scratch.counts.call(|d| &mut d.link);
++        let read = if self.seen & bit == 0 {
++            usize::MAX
++        } else if POSITION
++            && position < self.read_len
++            && self.scratch.reads.get(position).is_some_and(|r| {
++                self.scratch.counts.entry(|d| &mut d.link);
++                r.slot == slot
++            })
++        {
++            position
++        } else {
++            self.scratch.reads[..self.read_len]
++                .iter()
++                .position(|r| {
++                    self.scratch.counts.entry(|d| &mut d.link);
++                    r.slot == slot
++                })
++                .unwrap_or(usize::MAX)
++        };
++        *write = Write {
++            slot,
++            value,
++            read,
++            old: 0,
++        };
++        #[cfg(feature = "ss-ordered")]
++        if Self::TRACK_MAX {
++            self.max_write_slot = self.max_write_slot.max(slot);
++        }
++        self.write_len += 1;
++        Ok(())
++    }
++
+     // Specialize at the call site so ordinary reads need no runtime policy check.
+     #[inline]
+     fn read_cell<const REREAD: bool, const POSITION: bool>(
+         &mut self,
+         slot: usize,
+         position: usize,
++        last: &mut usize,
+     ) -> Result<u32, Fault> {
++        *last = usize::MAX;
+         let cell = self.layout.get(&self.store.cells, slot)?;
+         let hinted = self.next < self.end && self.scratch.reads[self.next].slot == slot;
+         self.scratch.counts.call(|d| &mut d.pending);
+-        if let Some(write) = self.scratch.writes[..self.write_len].iter().find(|w| {
+-            self.scratch.counts.entry(|d| &mut d.pending);
+-            w.slot == slot
+-        }) {
++        if self.may_have_write(slot)
++            && let Some(write) = self.scratch.writes[..self.write_len].iter().find(|w| {
++                self.scratch.counts.entry(|d| &mut d.pending);
++                w.slot == slot
++            })
++        {
+             self.next += usize::from(hinted);
+             return Ok(write.value);
+         }
+@@ -576,23 +657,27 @@
+             }) {
+             self.scratch.counts.event(|d| &mut d.position_hits);
+             reuse = true;
+-            Some(read)
++            Some((position, read))
+         } else if positive {
+-            self.scratch.reads[..self.read_len].iter().find(|r| {
+-                self.scratch.counts.entry(|d| &mut d.slot);
+-                r.slot == slot
+-            })
++            self.scratch.reads[..self.read_len]
++                .iter()
++                .enumerate()
++                .find(|(_, r)| {
++                    self.scratch.counts.entry(|d| &mut d.slot);
++                    r.slot == slot
++                })
+         } else {
+             None
+         };
+         let repeated = prior.is_some();
++        let actual = prior.map_or(self.read_len, |(index, _)| index);
+         self.scratch.counts.slot_result(repeated, positive);
+         if self.read_len == R && !repeated {
+             return Err(Fault::ReadFull);
+         }
+         let version = if hinted {
+             self.scratch.reads[self.next].version
+-        } else if reuse && let Some(prior) = prior {
++        } else if reuse && let Some((_, prior)) = prior {
+             // No snapshot extension: the original version spans the earlier
+             // common point and must still match after loading the value.
+             // A mismatched prefetch invalidates the entire remaining tail.
+@@ -620,6 +705,9 @@
+         if D::ENABLED && hinted {
+             self.scratch.counts.event(|d| &mut d.prefetched);
+         }
++        if POSITION {
++            *last = actual;
++        }
+         if !repeated {
+             if !hinted || self.read_len != self.next {
+                 self.scratch.reads[self.read_len] = Observation {
+@@ -695,6 +783,15 @@
+             }
+             self.next = 0;
+             self.end = 0;
++        } else if iterations.start == 1
++            && self.next == 0
++            && self.end == 0
++            && self.read_len == lanes.len()
++        {
++            // A breakable scan reads one complete, distinct row normally.
++            // Reserve its observations and validate them after sampling.
++            self.next = self.read_len;
++            self.end = self.read_len;
+         } else {
+             let offset = usize::try_from(iterations.start)
+                 .ok()
+@@ -732,12 +829,12 @@
+
+     #[inline]
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+-        self.read_cell::<{ crate::SS_REREAD }, false>(slot, 0)
++        self.read_cell::<{ crate::SS_REREAD }, false>(slot, 0, &mut 0)
+     }
+
+     #[inline]
+     fn read_revisit(&mut self, slot: usize) -> Result<u32, Fault> {
+-        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, false>(slot, 0)
++        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, false>(slot, 0, &mut 0)
+     }
+
+     #[cfg(feature = "ss-position")]
+@@ -751,46 +848,42 @@
+     fn read_revisit_next(&mut self, slot: usize, cursor: &mut usize) -> Result<u32, Fault> {
+         let position = *cursor;
+         *cursor = position.saturating_add(1);
+-        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, true>(slot, position)
+-    }
+-
++        self.read_cell::<{ crate::SS_REREAD || crate::SS_SELECTIVE }, true>(slot, position, &mut 0)
++    }
++
++    #[cfg(any(feature = "ss-compact", feature = "ss-ordered"))]
++    #[inline]
++    fn read_revisit_at(
++        &mut self,
++        slot: usize,
++        cursor: &mut usize,
++        last: &mut usize,
++    ) -> Result<u32, Fault> {
++        let position = *cursor;
++        let prefix = self.read_len;
++        let result = self
++            .read_cell::<{ crate::SS_COMPACT || crate::SS_REREAD || crate::SS_SELECTIVE }, true>(
++                slot, position, last,
++            );
++        if !crate::SS_COMPACT {
++            *cursor = position.saturating_add(1);
++        } else if *last < prefix {
++            // Advance only past an existing observation. A duplicate behind
++            // the cursor still supplies its own position to the next write.
++            *cursor = position.max(*last + 1);
++        }
++        result
++    }
++
++    #[inline]
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+-        self.layout.get(&self.store.cells, slot)?;
+-        self.scratch.counts.call(|d| &mut d.pending);
+-        if let Some(write) = self.scratch.writes[..self.write_len].iter_mut().find(|w| {
+-            self.scratch.counts.entry(|d| &mut d.pending);
+-            w.slot == slot
+-        }) {
+-            write.value = value;
+-            return Ok(());
+-        }
+-        let write = self
+-            .scratch
+-            .writes
+-            .get_mut(self.write_len)
+-            .ok_or(Fault::WriteFull)?;
+-        // A pending blind write cannot subsequently enter the read set.
+-        let bit = 1u64.wrapping_shl(slot as u32);
+-        self.scratch.counts.call(|d| &mut d.link);
+-        let read = if self.seen & bit == 0 {
+-            usize::MAX
+-        } else {
+-            self.scratch.reads[..self.read_len]
+-                .iter()
+-                .position(|r| {
+-                    self.scratch.counts.entry(|d| &mut d.link);
+-                    r.slot == slot
+-                })
+-                .unwrap_or(usize::MAX)
+-        };
+-        *write = Write {
+-            slot,
+-            value,
+-            read,
+-            old: 0,
+-        };
+-        self.write_len += 1;
+-        Ok(())
++        self.write_cell::<false>(slot, value, 0)
++    }
++
++    #[cfg(feature = "ss-ordered")]
++    #[inline]
++    fn write_revisit(&mut self, slot: usize, value: u32, position: usize) -> Result<(), Fault> {
++        self.write_cell::<true>(slot, value, position)
+     }
+
+     fn commit(mut self) -> Result<(), Fault> {
+@@ -886,8 +979,16 @@
+         if saved.len() > self.write_len {
+             return false;
+         }
++        #[cfg(feature = "ss-ordered")]
++        if Self::TRACK_MAX {
++            self.max_write_slot = 0;
++        }
+         for (write, &value) in self.scratch.writes.iter_mut().zip(saved) {
+             write.value = value;
++            #[cfg(feature = "ss-ordered")]
++            if Self::TRACK_MAX {
++                self.max_write_slot = self.max_write_slot.max(write.slot);
++            }
+         }
+         self.write_len = saved.len();
+         true
+--- a/crates/stm-bench/examples/ss_search/control.rs
++++ b/crates/stm-bench/examples/ss_search/control.rs
+@@ -4,8 +4,8 @@
+ use std::{hint::black_box, time::Instant};
+ use stm::spi::{Attempt, Backend, LoopRead, VersionFamily, VersionGroups};
+ use stm_backends::{
+-    GroupedSsStmFor, GroupedSsStmWithCountersFor, SS_INDEX, SS_LOOP_PREFETCH, SS_POSITION,
+-    SS_REREAD, SS_SELECTIVE, SsStm, SsStmWithCounters, ss_use_index,
++    GroupedSsStmFor, GroupedSsStmWithCountersFor, SS_COMPACT, SS_INDEX, SS_LOOP_PREFETCH,
++    SS_ORDERED, SS_POSITION, SS_REREAD, SS_SELECTIVE, SsStm, SsStmWithCounters, ss_use_index,
+ };
+
+ const N: usize = 64 * 1024;
+@@ -122,6 +122,7 @@
+                     json!({
+                         "engine": B::ID, "index": SS_INDEX, "reread": SS_REREAD,
+                         "selective": SS_SELECTIVE, "position": SS_POSITION, "prefetch": SS_LOOP_PREFETCH,
++                        "compact": SS_COMPACT, "ordered": SS_ORDERED,
+                         "pattern": pattern, "words": words, "groups": groups, "passes": count,
+                         "capacity": R, "writes": W, "scratch_bytes": size_of_val(&cx), "sum": expected,
+                         "empty_reps": empty_reps, "empty_ns": empty_ns, "reps": reps, "elapsed_ns": elapsed,
+@@ -215,6 +216,7 @@
+         json!({
+             "engine": B::ID, "index": SS_INDEX, "reread": SS_REREAD,
+             "selective": SS_SELECTIVE, "position": SS_POSITION, "prefetch": SS_LOOP_PREFETCH,
++            "compact": SS_COMPACT, "ordered": SS_ORDERED,
+             "capacity": R, "writes": W,
+             "store_bytes": size_of::<B::Store<2048>>(), "scratch_bytes": size_of::<B::Scratch<R,W>>(),
+             "tx_bytes": size_of::<B::Tx<'static,2048,R,W>>()
+--- a/crates/stm-bench/examples/ss_search/loops.rs
++++ b/crates/stm-bench/examples/ss_search/loops.rs
+@@ -6,7 +6,8 @@
+ use std::{hint::black_box, time::Instant};
+ use stm::{Backend, Policy, Report, spi::ScanDetails};
+ use stm_backends::{
+-    SS_INDEX, SS_LOOP_PREFETCH, SS_POSITION, SS_REREAD, SS_SELECTIVE, SsStm, SsStmWithCounters,
++    SS_COMPACT, SS_INDEX, SS_LOOP_PREFETCH, SS_ORDERED, SS_POSITION, SS_REREAD, SS_SELECTIVE,
++    SsStm, SsStmWithCounters,
+ };
+
+ const N: usize = 1024;
+@@ -188,6 +189,7 @@
+             json!({
+                 "reread": SS_REREAD, "index": SS_INDEX, "selective": SS_SELECTIVE,
+                 "position": SS_POSITION, "prefetch": SS_LOOP_PREFETCH,
++                "compact": SS_COMPACT, "ordered": SS_ORDERED,
+                 "pattern": pattern, "words": words, "reps": reps, "elapsed_ns": elapsed, "value": value,
+                 "slot_first": d.slot_first, "slot_hits": d.slot_hits, "slot_entries": d.slot.entries,
+                 "position_hits": d.position_hits, "rereads": d.rereads, "loop_prepared": d.loop_prepared,
+@@ -230,6 +232,7 @@
+             json!({
+                 "reread": SS_REREAD, "index": SS_INDEX, "selective": SS_SELECTIVE,
+                 "position": SS_POSITION, "prefetch": SS_LOOP_PREFETCH,
++                "compact": SS_COMPACT, "ordered": SS_ORDERED,
+                 "pattern": pattern, "capacity": N, "writes": 0,
+                 "store_bytes": size_of::<tx::Stm<SsStm, N>>(),
+                 "scratch_bytes": size_of::<tx::Context<SsStm, N, 0>>(),
+@@ -249,13 +252,15 @@
+             Single => (0, w, 0, w),
+             Twice => (w, w, 0, w),
+             Gather => (w, w, w / 2, w),
+-            // The first repeated data slot shifts every later position.
++            // A compact cursor loses only the second data slot per pair.
++            Duplicate if SS_COMPACT => (3 * w / 4, w, w / 2, w),
++            // Otherwise the first duplicate shifts every later position.
+             Duplicate => (3, w, w / 2, w),
+-            Early => (0, w.min(16), w.min(16) / 2, 2),
++            Early => (0, 0, 0, 0),
+         };
+         assert_eq!(d.position_hits, if SS_POSITION { positions } else { 0 });
+         assert_eq!(d.loop_prepared, if SS_LOOP_PREFETCH { prepared } else { 0 });
+-        // Only Early has a break, and it never reaches a second batch.
++        // Early stops before the first batch. Other scans use one batch.
+         assert_eq!(d.loop_extensions, 0);
+         assert_eq!(
+             d.predictions,
+@@ -266,7 +271,7 @@
+             Twice | Gather | Duplicate => w,
+             Single | Early => 0,
+         };
+-        let reused = if SS_REREAD || SS_SELECTIVE {
++        let reused = if SS_REREAD || SS_SELECTIVE || SS_COMPACT {
+             second
+         } else {
+             d.position_hits
+@@ -281,7 +286,7 @@
+         };
+         assert_eq!(d.rereads, first_reused + reused);
+         assert_eq!(d.revalidate.calls + d.rereads + d.prefetched, d.slot.calls);
+-        let first_entries = if SS_LOOP_PREFETCH {
++        let first_entries = if SS_LOOP_PREFETCH && !matches!(pattern, Early) {
+             0
+         } else {
+             // Each duplicate data read follows three new slots per pair.
+--- a/crates/stm-bench/examples/ss_search/short.rs
++++ b/crates/stm-bench/examples/ss_search/short.rs
+@@ -5,8 +5,8 @@
+ use std::{io::BufRead, sync::mpsc, thread};
+ use stm::{Backend, Policy, containers::Failure, spi::VersionGroups};
+ use stm_backends::{
+-    GroupedSsStmFor, SS_INDEX, SS_LOOP_PREFETCH, SS_POSITION, SS_REREAD, SS_SELECTIVE, SsStm,
+-    ss_use_index,
++    GroupedSsStmFor, SS_COMPACT, SS_INDEX, SS_LOOP_PREFETCH, SS_ORDERED, SS_POSITION, SS_REREAD,
++    SS_SELECTIVE, SsStm, ss_use_index,
+ };
+ use stm_bench_clock::{Calibration, Config, Monitor, Trace, check_traces, raw_ns};
+ use stm_workloads::bank;
+@@ -52,6 +52,10 @@
+     position: bool,
+     #[serde(default)]
+     prefetch: bool,
++    #[serde(default)]
++    compact: bool,
++    #[serde(default)]
++    ordered: bool,
+     index: String,
+     latency: bool,
+     calls: usize,
+@@ -210,6 +214,8 @@
+         selective: SS_SELECTIVE,
+         position: SS_POSITION,
+         prefetch: SS_LOOP_PREFETCH,
++        compact: SS_COMPACT,
++        ordered: SS_ORDERED,
+         index: SS_INDEX.to_owned(),
+         latency: TIMED,
+         calls: n * CALLS,
+@@ -298,12 +304,16 @@
+         "elapsed_ns": 1, "p99_ns": null, "final_values": [], "records": []
+     }))
+     .unwrap();
+-    assert!(!row.selective && !row.position && !row.prefetch);
++    assert!(!row.selective && !row.position && !row.prefetch && !row.compact && !row.ordered);
+     row.selective = true;
+     row.position = true;
+     row.prefetch = true;
++    row.compact = true;
++    row.ordered = true;
+     let encoded = serde_json::to_value(row).unwrap();
+     assert_eq!(encoded["selective"], true);
+     assert_eq!(encoded["position"], true);
+     assert_eq!(encoded["prefetch"], true);
+-}
++    assert_eq!(encoded["compact"], true);
++    assert_eq!(encoded["ordered"], true);
++}
+--- a/crates/stm-bench/src/stamp/labyrinth.rs
++++ b/crates/stm-bench/src/stamp/labyrinth.rs
+@@ -799,13 +799,13 @@
+         assert_eq!(checked_scans(scans, cx.take_counters()), Ok(Some(scans)));
+         assert_eq!((scans.slot_first, scans.slot_hits), (30, 30));
+         let prefetch = u64::from(SS_LOOP_PREFETCH);
+-        assert_eq!(scans.loop_extensions, prefetch);
+-        assert_eq!(scans.loop_prepared, 30 * prefetch);
+-        assert_eq!(scans.predictions, 10 * prefetch);
+-        assert_eq!(scans.prefetched, 30 * prefetch);
+-        // Two batches of five triples validate the first 15 reads once.
++        assert_eq!(scans.loop_extensions, 2 * prefetch);
++        assert_eq!(scans.loop_prepared, 27 * prefetch);
++        assert_eq!(scans.predictions, 9 * prefetch);
++        assert_eq!(scans.prefetched, 27 * prefetch);
++        // The first triple validates 0 + 1 + 2 entries. Batches validate 3 and 15.
+         // Without prefetch the first pass inspects 0 + ... + 29 entries.
+-        let (calls, entries) = if SS_LOOP_PREFETCH { (1, 15) } else { (30, 435) };
++        let (calls, entries) = if SS_LOOP_PREFETCH { (5, 21) } else { (30, 435) };
+         let second = u64::from(!(SS_REREAD || SS_SELECTIVE || SS_POSITION));
+         assert_eq!(scans.revalidate.calls, calls + 30 * second);
+         assert_eq!(scans.revalidate.entries, entries + 900 * second);
+@@ -818,7 +818,7 @@
+         local.reserve.as_mut().unwrap().add_scans(&scans);
+         assert_eq!(
+             App::details(&[local])["reserve"]["loop_extensions"],
+-            prefetch
++            2 * prefetch
+         );
+     }
+
+@@ -852,16 +852,15 @@
+         assert_eq!(scans.rereads, if reuse { 12 } else { 0 });
+         assert_eq!(scans.slot_hits, 12);
+         assert_eq!(scans.position_hits, if SS_POSITION { 12 } else { 0 });
+-        assert_eq!(scans.loop_prepared, if SS_LOOP_PREFETCH { 12 } else { 0 });
+-        assert_eq!(scans.loop_extensions, 0);
+-        assert_eq!(scans.predictions, if SS_LOOP_PREFETCH { 4 } else { 0 });
++        assert_eq!(scans.loop_prepared, if SS_LOOP_PREFETCH { 9 } else { 0 });
++        assert_eq!(scans.loop_extensions, u64::from(SS_LOOP_PREFETCH));
++        assert_eq!(scans.predictions, if SS_LOOP_PREFETCH { 3 } else { 0 });
+         assert_eq!(scans.prefetched, scans.loop_prepared);
+-        // First visits validate prefixes of lengths 0..12. The second
+-        // pass validates the entire log on each read unless it reuses it.
+-        let first = u64::from(!SS_LOOP_PREFETCH);
++        // With prefetch only the first triple and its extension validate.
++        let (calls, entries) = if SS_LOOP_PREFETCH { (4, 6) } else { (12, 66) };
+         let second = u64::from(!reuse);
+-        assert_eq!(scans.revalidate.calls, 12 * (first + second));
+-        assert_eq!(scans.revalidate.entries, 66 * first + 144 * second);
++        assert_eq!(scans.revalidate.calls, calls + 12 * second);
++        assert_eq!(scans.revalidate.entries, entries + 144 * second);
+         let counters = cx.take_counters().unwrap();
+         assert_eq!(checked_scans(scans, Some(counters)), Ok(Some(scans)));
+         let mut invalid = counters;
+@@ -889,8 +888,15 @@
+             if SS_POSITION { 2 * 12 } else { 2 * 78 }
+         );
+         assert_eq!(stats["group_entries"], 0);
+-        assert_eq!(stats["link_entries"], 2 * (3 + 6 + 9 + 12));
+-        assert_eq!(stats["pending_entries"], 2 * 4 * (1 + 2 + 3));
++        // Each destination follows its matching read. The grid words
++        // increase and all pair slots lie above the last pending word.
++        let (links, pending) = if stm_backends::SS_ORDERED {
++            (4, 0)
++        } else {
++            (3 + 6 + 9 + 12, 4 * (1 + 2 + 3))
++        };
++        assert_eq!(stats["link_entries"], 2 * links);
++        assert_eq!(stats["pending_entries"], 2 * pending);
+         assert_eq!(stats["finalize_entries"], 2 * 12);
+         assert_eq!(stats["revalidate_calls"], 2 * scans.revalidate.calls);
+         assert_eq!(stats["revalidate_entries"], 2 * scans.revalidate.entries);
+@@ -902,9 +908,14 @@
+         let declined = cx.scan_details().unwrap();
+         assert_eq!(declined.rereads, 0);
+         assert_eq!(declined.position_hits, 0);
+-        assert_eq!(declined.loop_prepared, scans.loop_prepared);
+-        assert_eq!(declined.predictions, scans.predictions);
+-        assert_eq!(declined.prefetched, if SS_LOOP_PREFETCH { 3 } else { 0 });
++        assert_eq!(declined.loop_prepared, 0);
++        assert_eq!(declined.loop_extensions, 0);
++        assert_eq!(declined.predictions, 0);
++        assert_eq!(declined.prefetched, 0);
++        assert_eq!(
++            (declined.revalidate.calls, declined.revalidate.entries),
++            (3, 3)
++        );
+     }
+
+     #[test]
+--- a/crates/stm-bench/src/stamp.rs
++++ b/crates/stm-bench/src/stamp.rs
+@@ -353,11 +353,15 @@
+     d["build_selective"] = json!(stm_backends::SS_SELECTIVE);
+     d["build_position"] = json!(stm_backends::SS_POSITION);
+     d["build_prefetch"] = json!(stm_backends::SS_LOOP_PREFETCH);
++    d["build_compact"] = json!(stm_backends::SS_COMPACT);
++    d["build_ordered"] = json!(stm_backends::SS_ORDERED);
+     d["build_index"] = json!(stm_backends::SS_INDEX);
+     d["reread"] = json!(groups == 0 && stm_backends::SS_REREAD);
+     d["selective"] = json!(groups == 0 && stm_backends::SS_SELECTIVE);
+     d["position"] = json!(groups == 0 && stm_backends::SS_POSITION);
+     d["prefetch"] = json!(groups == 0 && stm_backends::SS_LOOP_PREFETCH);
++    d["compact"] = json!(groups == 0 && stm_backends::SS_COMPACT);
++    d["ordered"] = json!(groups == 0 && stm_backends::SS_ORDERED);
+     if d.get("index").is_none() {
+         d["index"] = json!("none");
+     }
+@@ -372,17 +376,25 @@
+     assert_eq!(details["build_selective"], stm_backends::SS_SELECTIVE);
+     assert_eq!(details["build_position"], stm_backends::SS_POSITION);
+     assert_eq!(details["build_prefetch"], stm_backends::SS_LOOP_PREFETCH);
++    assert_eq!(details["build_compact"], stm_backends::SS_COMPACT);
++    assert_eq!(details["build_ordered"], stm_backends::SS_ORDERED);
+     assert_eq!(details["selective"], stm_backends::SS_SELECTIVE);
+     assert_eq!(details["position"], stm_backends::SS_POSITION);
+     assert_eq!(details["prefetch"], stm_backends::SS_LOOP_PREFETCH);
++    assert_eq!(details["compact"], stm_backends::SS_COMPACT);
++    assert_eq!(details["ordered"], stm_backends::SS_ORDERED);
+     record_backend(&mut details, (1, 2));
+     assert_eq!(details["backend"], "ss-grouped");
+     assert_eq!(details["build_selective"], stm_backends::SS_SELECTIVE);
+     assert_eq!(details["build_position"], stm_backends::SS_POSITION);
+     assert_eq!(details["build_prefetch"], stm_backends::SS_LOOP_PREFETCH);
++    assert_eq!(details["build_compact"], stm_backends::SS_COMPACT);
++    assert_eq!(details["build_ordered"], stm_backends::SS_ORDERED);
+     assert_eq!(details["selective"], false);
+     assert_eq!(details["position"], false);
+     assert_eq!(details["prefetch"], false);
++    assert_eq!(details["compact"], false);
++    assert_eq!(details["ordered"], false);
+ }
+
+ fn run(case: &Case, env: &Env) -> Result<Row> {
+@@ -459,6 +471,8 @@
+             "selective": stm_backends::SS_SELECTIVE,
+             "position": stm_backends::SS_POSITION,
+             "prefetch": stm_backends::SS_LOOP_PREFETCH,
++            "compact": stm_backends::SS_COMPACT,
++            "ordered": stm_backends::SS_ORDERED,
+             "index": stm_backends::SS_INDEX,
+         }));
+     }
+--- a/crates/stm-compiler/src/generate/prefetch.rs
++++ b/crates/stm-compiler/src/generate/prefetch.rs
+@@ -14,7 +14,7 @@
+
+ impl Plan {
+     // Return the setup after the count check and the optional per-iteration
+-    // hook. Keep the lane array outside the loop, including for short tails.
++    // hook. For breakable scans, materialize lanes only at batch boundaries.
+     pub(super) fn emit(
+         self,
+         body: &Repeat,
+@@ -22,30 +22,26 @@
+         index: &Ident,
+     ) -> (TokenStream, TokenStream) {
+         let lanes = self.lanes;
+-        // Test the word threshold without multiplying the dynamic count.
+-        let threshold = u32::from(lanes.len() == 1);
+-        let enough = body.count.is_some().then(|| quote!(&& #count > #threshold));
+-        let enabled = quote!(B::PREFETCH_LOOPS && !METERED #enough);
+         let Some(batch) = self.first_batch else {
++            // Test the word threshold without multiplying the dynamic count.
++            let threshold = u32::from(lanes.len() == 1);
++            let enough = body.count.is_some().then(|| quote!(&& #count > #threshold));
+             let setup = quote! {
+-                if #enabled {
++                if B::PREFETCH_LOOPS && !METERED #enough {
+                     Attempt::prefetch_loop(_tx, 0u32..#count, &[#(#lanes),*]);
+                 }
+             };
+             return (setup, TokenStream::new());
+         };
+-        let setup = quote! {
+-            let _prefetch = #enabled;
+-            let _lanes: &[_] = if _prefetch { &[#(#lanes),*] } else { &[] };
+-            let mut _prefetch_end = 0u32;
+-        };
+-        // At zero prepare one batch. Each subsequent boundary doubles the
+-        // covered prefix, but only when execution actually reaches it.
++        // Read the first row normally. Reaching index one implies that at
++        // least two iterations were requested and the first did not break.
++        let setup = quote!(let mut _prefetch_end = 1u32;);
+         let extend = quote! {
+-            if _prefetch && #index == _prefetch_end {
+-                let _width = __cmp::max(#index, #batch);
+-                _prefetch_end = __cmp::min(#count, #index.saturating_add(_width));
+-                Attempt::prefetch_loop(_tx, #index.._prefetch_end, _lanes);
++            if B::PREFETCH_LOOPS && !METERED && #index == _prefetch_end {
++                // Preserve the original boundaries b, 2b, 4b, ... even for b=1.
++                let _end = __cmp::max(#index.saturating_mul(2u32), #batch);
++                _prefetch_end = __cmp::min(#count, _end);
++                Attempt::prefetch_loop(_tx, #index.._prefetch_end, &[#(#lanes),*]);
+             }
+         };
+         (setup, extend)
+@@ -182,10 +178,10 @@
+         Some(Value::Constant(n)) => n.min(body.limit),
+         _ => body.limit,
+     };
+-    if lanes.is_empty() || max_count <= u32::from(lanes.len() == 1) {
++    if lanes.is_empty() || max_count <= u32::from(saw_break || lanes.len() == 1) {
+         return None;
+     }
+     let batch = (READ_PREFIX / lanes.len()) as u32;
+-    let first_batch = (saw_break && max_count > batch).then_some(batch);
++    let first_batch = saw_break.then_some(batch);
+     Some(Plan { lanes, first_batch })
+ }
+--- a/crates/stm-compiler/src/generate/repeat.rs
++++ b/crates/stm-compiler/src/generate/repeat.rs
+@@ -125,6 +125,9 @@
+         inputs,
+     };
+     let locals = frame.locals();
++    let last = hints
++        .cursor
++        .map(|_| quote!(let mut _last_read = primitive::usize::MAX;));
+     let steps = reads.in_repeat(body, |local| frame.steps(&body.steps, local));
+     let update = (body.next != Value::Scalar(1)).then(|| {
+         let next = frame.operand(body.next);
+@@ -138,6 +141,7 @@
+         #locals
+         for #index in 0u32..#count {
+             #extend
++            #last
+             #steps
+             #update
+         }
+@@ -193,7 +197,7 @@
+             Expression::ReadAt(r) => {
+                 let reg = self.register(r);
+                 if let Some(cursor) = self.cursor {
+-                    quote!(Attempt::read_revisit_next(_tx, #reg, &mut #cursor)?)
++                    quote!(Attempt::read_revisit_at(_tx, #reg, &mut #cursor, &mut _last_read)?)
+                 } else {
+                     revisit::read(revisit, quote!(#reg))
+                 }
+@@ -222,6 +226,7 @@
+
+     fn steps(&self, steps: &[Step], reads: &mut revisit::Reads) -> TokenStream {
+         let mut code = TokenStream::new();
++        let mut has_read_position = false;
+         for step in steps {
+             // Calls and nested loops charge only inside the callee or loop.
+             if !matches!(step, Step::Call { .. } | Step::Repeat { .. }) {
+@@ -233,6 +238,9 @@
+                 Step::Let(dst, expr) => {
+                     let slot = self.allocation.slot(*dst);
+                     let dest = self.slot(slot);
++                    if matches!(expr, Expression::ReadAt(_)) {
++                        has_read_position = self.cursor.is_some();
++                    }
+                     let revisit = reads.record(*dst, *expr);
+                     let rhs = self.rhs(*expr, self.allocation.types()[slot], revisit);
+                     quote!(#dest = #rhs;)
+@@ -249,7 +257,12 @@
+                 }
+                 Step::WriteAt(r, v) => {
+                     let (slot, v) = (self.register(*r), self.operand(*v));
+-                    quote!(Attempt::write(_tx, #slot, #v)?;)
++                    if has_read_position {
++                        // A duplicate can be far behind the next prediction.
++                        quote!(Attempt::write_revisit(_tx, #slot, #v, _last_read)?;)
++                    } else {
++                        quote!(Attempt::write(_tx, #slot, #v)?;)
++                    }
+                 }
+                 Step::BreakIf(condition) => {
+                     let test = self.operand(*condition);
+--- a/crates/stm-compiler/tests/repeat_codegen.rs
++++ b/crates/stm-compiler/tests/repeat_codegen.rs
+@@ -18,7 +18,7 @@
+     rust.split("Attempt :: ")
+         .skip(1)
+         .filter_map(|call| call.split_whitespace().next())
+-        .filter(|method| matches!(*method, "read" | "read_revisit" | "read_revisit_next"))
++        .filter(|method| matches!(*method, "read" | "read_revisit" | "read_revisit_at"))
+         .collect()
+ }
+
+@@ -76,9 +76,9 @@
+             "read",
+             "read",
+             "read",
+-            "read_revisit_next",
+-            "read_revisit_next",
+-            "read_revisit_next"
++            "read_revisit_at",
++            "read_revisit_at",
++            "read_revisit_at"
+         ]
+     );
+     assert_eq!(rust.matches("if index >=").count(), 7);
+@@ -86,17 +86,15 @@
+     let mut tail = rust.as_str();
+     for expected in [
+         "if _count > 48u32",
+-        "let _prefetch = B :: PREFETCH_LOOPS && ! METERED && _count > 0u32",
+-        "if _prefetch { &",
++        "let mut _prefetch_end = 1u32",
++        "for _index0",
++        "if B :: PREFETCH_LOOPS && ! METERED && _index0 == _prefetch_end",
++        "__cmp :: max (_index0 . saturating_mul (2u32) , 5u32)",
++        "__cmp :: min (_count , _end)",
++        "Attempt :: prefetch_loop (_tx , _index0 .. _prefetch_end , &",
+         "Direct { base : self . _arg0 , len : 96usize , start : 0u32 , stride : 2u32 }",
+         "Direct { base : self . _arg0 , len : 96usize , start : 1u32 , stride : 2u32 }",
+         "Indirect { base : self . _arg1 , len : 48usize , source : 0usize , mask : 4294967295u32 }",
+-        "let mut _prefetch_end = 0u32",
+-        "for _index0",
+-        "if _prefetch && _index0 == _prefetch_end",
+-        "__cmp :: max (_index0 , 5u32)",
+-        "__cmp :: min (_count , _index0 . saturating_add (_width))",
+-        "Attempt :: prefetch_loop (_tx , _index0 .. _prefetch_end , _lanes)",
+         "checked_mul",
+         "if index >= 96u32",
+         "Attempt :: read",
+@@ -110,7 +108,9 @@
+     assert_eq!(rust.matches("& mut _cursor0").count(), 3);
+     assert!(rust.find("let mut _cursor0").unwrap() < rust.find("for _index0").unwrap());
+     let (_, second) = rust.rsplit_once("for _index0").unwrap();
+-    assert_eq!(second.matches("read_revisit_next").count(), 3);
++    assert_eq!(second.matches("read_revisit_at").count(), 3);
++    assert_eq!(second.matches("Attempt :: write_revisit").count(), 1);
++    assert!(second.contains(" , _last_read)"));
+     // Count checks and verified steps still charge once per metered site.
+     assert_eq!(
+         rust.matches("state . charge").count(),
+@@ -140,9 +140,15 @@
+     }";
+     let (rust, _) = body(source);
+     assert_eq!(rust.matches("prefetch_loop").count(), 1);
+-    // Both lanes fit for all eight iterations, even if the scan can break.
+-    assert!(rust.contains("Attempt :: prefetch_loop (_tx , 0u32 .. _count , &"));
+-    assert!(!rust.contains("_prefetch_end"));
++    // Even scans that fit in a single batch defer until the second row.
++    assert!(rust.contains("let mut _prefetch_end = 1u32"));
++    assert!(rust.contains("Attempt :: prefetch_loop (_tx , _index0 .. _prefetch_end , &"));
++    assert!(rust.contains("__cmp :: max (_index0 . saturating_mul (2u32) , 8u32)"));
++    assert!(
++        !body(&source.replace("bounded(n,8)", "bounded(n,1)"))
++            .0
++            .contains("prefetch_loop")
++    );
+     assert!(
+         rust.contains(
+             "Direct { base : self . _arg0 , len : 8usize , start : 0u32 , stride : 1u32 }"
+@@ -151,7 +157,7 @@
+     assert!(rust.contains(
+         "Indirect { base : self . _arg1 , len : 8usize , source : 0usize , mask : 4294967295u32 }"
+     ));
+-    assert_eq!(rust.matches("read_revisit_next").count(), 2);
++    assert_eq!(rust.matches("read_revisit_at").count(), 2);
+     let (masked, _) = body(&source.replace(
+         "let key=read(keys[i]);",
+         "let unused=read(data[i]); let key=read(keys[i]) & 7;",
+@@ -196,7 +202,7 @@
+ }
+
+ #[test]
+-fn only_long_scans_with_an_early_exit_extend_the_prefetch_range() {
++fn breakable_scans_defer_prefetch_and_preserve_doubling_boundaries() {
+     let source = "pub transaction t(a:Array<64,u32>,n:u32)->u32 {
+         let mut x=0;
+         for i in 0..bounded(n,64) {
+@@ -207,25 +213,27 @@
+         x
+     }";
+     let (rust, _) = body(source);
+-    assert!(rust.contains("let _prefetch = B :: PREFETCH_LOOPS && ! METERED && _count > 1u32"));
+-    assert!(rust.contains("__cmp :: max (_index0 , 16u32)"));
++    assert!(rust.contains("if B :: PREFETCH_LOOPS && ! METERED && _index0 == _prefetch_end"));
++    assert!(rust.contains("__cmp :: max (_index0 . saturating_mul (2u32) , 16u32)"));
+     assert_eq!(rust.matches("LoopRead :: Direct").count(), 1);
+     let (fixed, _) = body(&source.replace("bounded(n,64)", "64"));
+-    assert!(fixed.contains("__cmp :: min (64u32 , _index0 . saturating_add (_width))"));
++    assert!(fixed.contains("__cmp :: min (64u32 , _end)"));
+     for one_batch in [
+         source.replace("bounded(n,64)", "bounded(n,16)"),
+         source.replace("bounded(n,64)", "bounded(16,64)"),
+-        source.replace("if v==0 { break; }", ""),
+     ] {
+         let (rust, _) = body(&one_batch);
+-        assert!(rust.contains("Attempt :: prefetch_loop (_tx , 0u32 .. _count , &"));
+-        assert!(!rust.contains("_prefetch_end"));
+-    }
++        assert!(rust.contains("let mut _prefetch_end = 1u32"));
++        assert!(rust.contains("Attempt :: prefetch_loop (_tx , _index0 .. _prefetch_end , &"));
++    }
++    let (unconditional, _) = body(&source.replace("if v==0 { break; }", ""));
++    assert!(unconditional.contains("Attempt :: prefetch_loop (_tx , 0u32 .. _count , &"));
++    assert!(!unconditional.contains("_prefetch_end"));
+     let (full, _) = body(&source.replace(
+         "let v=read(a[i])",
+         &format!("let v=0{}", "+read(a[i])".repeat(16)),
+     ));
+-    assert!(full.contains("__cmp :: max (_index0 , 1u32)"));
++    assert!(full.contains("__cmp :: max (_index0 . saturating_mul (2u32) , 1u32)"));
+ }
+
+ #[test]
+@@ -238,7 +246,7 @@
+         x+y
+     }";
+     let (matched, _) = body(source);
+-    assert_eq!(matched.matches("read_revisit_next").count(), 2);
++    assert_eq!(matched.matches("read_revisit_at").count(), 2);
+     for changed in [
+         source.replace("j in 0..bounded(n,32)", "j in 0..bounded(m,32)"),
+         source.replace("j in 0..bounded(n,32)", "j in 0..bounded(n,31)"),
+@@ -254,9 +262,28 @@
+     ] {
+         let (rust, _) = body(&changed);
+         assert!(!rust.contains("read_prefix_len"), "{changed}");
+-        assert!(!rust.contains("read_revisit_next"), "{changed}");
++        assert!(!rust.contains("read_revisit_at"), "{changed}");
+         assert!(rust.contains("read_revisit"), "{changed}");
+     }
++}
++
++#[test]
++fn only_second_pass_array_writes_after_a_read_receive_a_position() {
++    let source = "pub transaction t(a:Array<32,u32>,n:u32,m:u32)->u32 {
++        let mut x=0;
++        for i in 0..bounded(n,32) { let v=read(a[i]); write(a[i],x); x=x+v; }
++        let mut y=x;
++        for j in 0..bounded(n,32) { write(a[j],y); let v=read(a[j]); write(a[j],v); y=y+v; }
++        y
++    }";
++    let (rust, _) = body(source);
++    assert_eq!(rust.matches("Attempt :: write (").count(), 2);
++    let (_, after_read) = rust.split_once("Attempt :: read_revisit_at").unwrap();
++    assert_eq!(after_read.matches("Attempt :: write_revisit").count(), 1);
++    assert_eq!(rust.matches(" , _last_read)").count(), 1);
++    let (unpaired, _) = body(&source.replace("j in 0..bounded(n,32)", "j in 0..bounded(m,32)"));
++    assert_eq!(unpaired.matches("Attempt :: write (").count(), 3);
++    assert!(!unpaired.contains("write_revisit"));
+ }
+
+ #[test]
+@@ -278,7 +305,7 @@
+     assert_eq!(rust.matches("& mut _cursor2").count(), 1);
+     let (mixed, _) = body(&source.replace("read(a[i])", "read(a[i])+read(v)"));
+     assert!(!mixed.contains("read_prefix_len"));
+-    assert!(!mixed.contains("read_revisit_next"));
++    assert!(!mixed.contains("read_revisit_at"));
+ }
+
+ #[test]
+--- a/crates/stm-conformance/tests/opacity/observe.rs
++++ b/crates/stm-conformance/tests/opacity/observe.rs
+@@ -201,9 +201,28 @@
+         result
+     }
+
++    fn read_revisit_at(
++        &mut self,
++        slot: usize,
++        cursor: &mut usize,
++        last: &mut usize,
++    ) -> Result<u32, Fault> {
++        emit(Event::Read(slot));
++        let result = self.0.read_revisit_at(slot, cursor, last);
++        emit(Event::ReadOut(result));
++        result
++    }
++
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+         emit(Event::Write(slot, value));
+         let result = self.0.write(slot, value);
++        emit(Event::Wrote(result));
++        result
++    }
++
++    fn write_revisit(&mut self, slot: usize, value: u32, position: usize) -> Result<(), Fault> {
++        emit(Event::Write(slot, value));
++        let result = self.0.write_revisit(slot, value, position);
+         emit(Event::Wrote(result));
+         result
+     }
+--- a/crates/stm-conformance/tests/opacity/reread.rs
++++ b/crates/stm-conformance/tests/opacity/reread.rs
+@@ -22,9 +22,37 @@
+             first + second
+         }
+
++        pub transaction sum_all(keys: Array<9, u32>, data: Array<9, u32>, n: u32) -> u32 {
++            let mut first = 0;
++            for i in 0..bounded(n, 9) {
++                let key = read(keys[i]);
++                let value = read(data[key]);
++                first = first + value;
++            }
++            let mut second = 0;
++            for i in 0..bounded(n, 9) {
++                let key = read(keys[i]);
++                second = second + read(data[key]);
++            }
++            first + second
++        }
++
++        pub transaction increment(data: Array<9, u32>, n: u32) -> u32 {
++            let mut sum = 0;
++            for i in 0..bounded(n, 9) {
++                sum = sum + read(data[i]);
++            }
++            let mut done = 0;
++            for i in 0..bounded(n, 9) {
++                write(data[i], read(data[i]) + 1);
++                done = done + 1;
++            }
++            sum + done
++        }
++
+         pub transaction publish(keys: Array<9, u32>, data: Array<9, u32>, key: u32) -> u32 {
+             write(keys[0], key);
+-            write(data[0], 88);
++            write(data[2], 88);
+             write(data[1], 77);
+             write(data[8], 99);
+             key
+@@ -36,6 +64,9 @@
+ enum Stop {
+     Prediction,
+     Prepared,
++    Deferring,
++    DeferredPrediction,
++    Deferred,
+     Extending,
+     Extended,
+     FirstKey,
+@@ -44,7 +75,7 @@
+
+ fn race<B: Backend>(stop: Stop, new_key: u32) {
+     const INITIAL: [u32; 18] = [
+-        1, 0, 2, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40, 50, 60, 70, 80, 90,
++        1, 2, 0, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40, 50, 60, 70, 80, 90,
+     ];
+     let db = tx::Stm::<Observed<B>>::with_layout(tx::Layout::fixed(INITIAL)).unwrap();
+     let mut reader = tx::Context::<_, 18, 4>::new();
+@@ -55,14 +86,16 @@
+         2
+     };
+     let policy = Policy::max_attempts(1).unwrap();
+-    let sum = || {
+-        tx::sum::bind(
+-            &db,
+-            db.values().slice(0).unwrap(),
+-            db.values().slice(9).unwrap(),
+-            n,
+-        )
+-        .unwrap()
++    let sum = |cx: &mut tx::Context<Observed<B>, 18, 4>| {
++        let keys = db.values().slice(0).unwrap();
++        let data = db.values().slice(9).unwrap();
++        if matches!(stop, Stop::Prediction | Stop::Prepared) {
++            tx::sum_all::bind(&db, keys, data, n)
++                .unwrap()
++                .run(cx, policy)
++        } else {
++            tx::sum::bind(&db, keys, data, n).unwrap().run(cx, policy)
++        }
+     };
+     let publish = tx::publish::bind(
+         &db,
+@@ -75,7 +108,7 @@
+     let (read, write) = thread::scope(|scope| {
+         let (a, first) = Gate::new();
+         let (b, second) = Gate::new();
+-        let left = scope.spawn(|| first.run(|| sum().run(&mut reader, policy)));
++        let left = scope.spawn(|| first.run(|| sum(&mut reader)));
+         let right = scope.spawn(|| second.run(|| publish.run(&mut writer, policy)));
+         let mut observed = 0;
+         loop {
+@@ -84,7 +117,9 @@
+             observed += usize::from(matches!(event, Event::ReadOut(Ok(_))));
+             if match stop {
+                 Stop::Prediction => event == Event::Atomic(Step::Load(1)),
+-                Stop::Prepared => event == Event::Prefetched,
++                Stop::Prepared | Stop::Deferred => event == Event::Prefetched,
++                Stop::Deferring => event == Event::Prefetch,
++                Stop::DeferredPrediction => event == Event::Atomic(Step::Load(2)),
+                 Stop::Extending => observed == 16 && event == Event::Prefetch,
+                 Stop::Extended => observed == 16 && event == Event::Prefetched,
+                 Stop::FirstKey => observed == 1,
+@@ -94,8 +129,10 @@
+             }
+             assert!(!event.terminal(), "missed {stop:?}: {trace:?}");
+         }
+-        if matches!(stop, Stop::Prediction | Stop::Prepared) {
+-            assert_eq!(observed, 0);
++        match stop {
++            Stop::Prediction | Stop::Prepared => assert_eq!(observed, 0),
++            Stop::Deferring | Stop::DeferredPrediction | Stop::Deferred => assert_eq!(observed, 2),
++            _ => {}
+         }
+         trace.extend(b.batch(usize::MAX).into_iter().map(|e| (1, e)));
+         trace.extend(a.batch(usize::MAX).into_iter().map(|e| (0, e)));
+@@ -111,7 +148,7 @@
+     assert_eq!((read.attempts, read.conflicts), (1, 1));
+     let mut image = INITIAL;
+     image[0] = new_key;
+-    image[9] = 88;
++    image[11] = 88;
+     image[10] = 77;
+     image[17] = 99;
+     let expected = 2 * image[..n as usize]
+@@ -119,7 +156,7 @@
+         .map(|&k| image[9 + k as usize])
+         .sum::<u32>();
+     for cx in [&mut reader, &mut writer] {
+-        assert_eq!(sum().run(cx, policy).result, Ok(expected));
++        assert_eq!(sum(cx).result, Ok(expected));
+     }
+     let cells = db.into_values();
+     assert_eq!(cells, image);
+@@ -131,10 +168,14 @@
+ }
+
+ fn exercise<B: Backend>() {
+-    for key in [0, 1] {
++    for key in [1, 2] {
+         if B::PREFETCH_LOOPS {
+             race::<B>(Stop::Prediction, key);
+             race::<B>(Stop::Prepared, key);
++            // Exercise the transition from ordinary reads to the first batch.
++            race::<B>(Stop::Deferring, key);
++            race::<B>(Stop::DeferredPrediction, key);
++            race::<B>(Stop::Deferred, key);
+             // Change both an already observed address and the next chunk.
+             // Without revalidation this could admit a mixed snapshot.
+             race::<B>(Stop::Extending, key);
+@@ -151,3 +192,74 @@
+     #[cfg(feature = "version32")]
+     exercise::<stm_backends::v32::model::SsStm<Recorder>>();
+ }
++
++fn commit_race<B: Backend>() {
++    const INITIAL: [u32; 19] = [
++        0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100,
++    ];
++    let db = tx::Stm::<Observed<B>>::with_layout(tx::Layout::fixed(INITIAL)).unwrap();
++    let mut first = tx::Context::<_, 4, 16>::new();
++    let mut second = tx::Context::<_, 4, 16>::new();
++    let policy = Policy::max_attempts(1).unwrap();
++    let increment =
++        |base, n| tx::increment::bind(&db, db.values().slice(base).unwrap(), n).unwrap();
++    let mut trace = Vec::new();
++    let (lost, won) = thread::scope(|scope| {
++        let (a, left) = Gate::new();
++        let (b, right) = Gate::new();
++        let both = scope.spawn(|| left.run(|| increment(9, 2).run(&mut first, policy)));
++        let one = scope.spawn(|| right.run(|| increment(10, 1).run(&mut second, policy)));
++        // After acquiring slot 9, let the competitor publish slot 10.
++        loop {
++            let event = a.next();
++            trace.push((0, event));
++            if matches!(event, Event::Atomic(Step::Cas(Ok(0)) | Step::Cas64(Ok(0)))) {
++                break;
++            }
++            assert!(!event.terminal(), "missed first lock: {trace:?}");
++        }
++        trace.extend(b.batch(usize::MAX).into_iter().map(|e| (1, e)));
++        trace.extend(a.batch(usize::MAX).into_iter().map(|e| (0, e)));
++        (both.join().unwrap(), one.join().unwrap())
++    });
++    assert_eq!(won.result, Ok(21));
++    assert_eq!(
++        lost.result,
++        Err(Error::RetryLimit {
++            last: ConflictReason::WriteLock
++        })
++    );
++    assert_eq!((lost.attempts, lost.conflicts), (1, 1));
++    assert!(trace.iter().any(|event| matches!(
++        event,
++        (0, Event::Atomic(Step::Cas(Err(2)) | Step::Cas64(Err(2))))
++    )));
++    // Reusing both contexts for a read of both destinations also checks
++    // that the first lock was released and no tentative value escaped.
++    for cx in [&mut first, &mut second] {
++        let sum = tx::sum::bind(
++            &db,
++            db.values().slice(0).unwrap(),
++            db.values().slice(9).unwrap(),
++            2,
++        )
++        .unwrap();
++        assert_eq!(sum.run(cx, policy).result, Ok(2 * (10 + 21)));
++    }
++    let cells = db.into_values();
++    let mut expected = INITIAL;
++    expected[10] = 21;
++    assert_eq!(cells, expected);
++    assert_eq!(
++        history::failure(INITIAL, &trace, Some(cells)),
++        None,
++        "{trace:?}"
++    );
++}
++
++#[test]
++fn second_pass_writes_cas_against_the_retained_version_and_release_earlier_locks() {
++    commit_race::<SsStm<Recorder>>();
++    #[cfg(feature = "version32")]
++    commit_race::<stm_backends::v32::model::SsStm<Recorder>>();
++}
+--- a/crates/stm-conformance/tests/ss_reread.rs
++++ b/crates/stm-conformance/tests/ss_reread.rs
+@@ -3,7 +3,8 @@
+
+ use stm::{Error, Policy};
+ use stm_backends::{
+-    SS_LOOP_PREFETCH, SS_POSITION, SS_REREAD, SS_SELECTIVE, SsStmWithCounters as B,
++    SS_COMPACT, SS_LOOP_PREFETCH, SS_ORDERED, SS_POSITION, SS_REREAD, SS_SELECTIVE,
++    SsStmWithCounters as B,
+ };
+
+ stm::stm_module! {
+@@ -20,6 +21,17 @@
+                 sum = sum + value;
+             }
+             sum
++        }
++
++        pub transaction indirect(keys: Array<8, u32>, table: Array<8, u32>, n: u32) -> u32 {
++            let mut sum = 0;
++            for i in 0..bounded(n, 8) {
++                let key = read(keys[i]);
++                let value = read(table[key]);
++                if value == 0 { break; }
++                sum = sum + value;
++            }
++            sum + read(table[6])
+         }
+
+         pub transaction change(keys: Array<8, u32>, table: Array<8, u32>, n: u32, add: u32) -> u32 {
+@@ -115,15 +127,19 @@
+             0
+         }
+     );
+-    let prefetched = if SS_LOOP_PREFETCH { 8 } else { 0 };
++    let prefetched = if SS_LOOP_PREFETCH { 6 } else { 0 };
+     assert_eq!(
+         (d.loop_prepared, d.predictions, d.prefetched),
+         (prefetched, prefetched / 2, prefetched)
+     );
+-    assert_eq!(d.revalidate.calls, 16 - d.rereads - d.prefetched);
++    assert_eq!(d.loop_extensions, u64::from(SS_LOOP_PREFETCH));
++    assert_eq!(
++        d.revalidate.calls,
++        16 - d.rereads - d.prefetched + d.loop_extensions
++    );
+     assert_eq!(
+         d.revalidate.entries,
+-        (8 - d.rereads) * 8 + if SS_LOOP_PREFETCH { 0 } else { 28 }
++        (8 - d.rereads) * 8 + if SS_LOOP_PREFETCH { 3 } else { 28 }
+     );
+     assert_eq!(d.finalize.calls, 1);
+     let counters = cx.take_counters().unwrap();
+@@ -137,7 +153,7 @@
+ }
+
+ #[test]
+-fn duplicate_keys_shift_the_cursor_and_buffered_values_still_win() {
++fn duplicate_keys_respect_the_cursor_policy_and_buffered_values_still_win() {
+     let mut initial = INITIAL;
+     initial[1] = initial[0];
+     let db = tx::Stm::<B>::with_layout(tx::Layout::fixed(initial)).unwrap();
+@@ -153,9 +169,19 @@
+     assert_eq!(request.run(&mut cx, policy()).result, Ok(66));
+     let d = cx.scan_details().unwrap();
+     // The second access to the repeated destination reads its pending write.
+-    // After that, positions are wrong until the end of the second pass.
++    // Only a compact cursor stays aligned across that pending read.
+     assert_eq!((d.slot_first, d.slot_hits), (7, 8));
+-    assert_eq!(d.position_hits, if SS_POSITION { 3 } else { 0 });
++    assert_eq!(
++        d.position_hits,
++        if SS_COMPACT {
++            7
++        } else if SS_POSITION {
++            3
++        } else {
++            0
++        }
++    );
++    assert_eq!(d.link.entries, if SS_ORDERED { 3 } else { 2 + 5 + 7 });
+     let mut expected = initial;
+     expected[10] += 4;
+     expected[15] += 2;
+@@ -227,7 +253,7 @@
+ }
+
+ #[test]
+-fn an_unused_prediction_cannot_raise_an_index_error_or_claim_capacity() {
++fn exiting_in_the_first_row_never_predicts_an_unused_index() {
+     let mut initial = INITIAL;
+     initial[10] = 0;
+     initial[1] = u32::MAX;
+@@ -248,25 +274,59 @@
+         let d = cx.scan_details().unwrap();
+         let reads = if n == 0 { 0 } else { 2 };
+         assert_eq!(d.slot_first, reads);
+-        assert_eq!(d.prefetched, if SS_LOOP_PREFETCH { reads } else { 0 });
+-        if SS_LOOP_PREFETCH && n == 8 {
+-            assert_eq!((d.loop_prepared, d.predictions), (3, 2));
+-        }
++        assert_eq!((d.loop_prepared, d.predictions, d.prefetched), (0, 0, 0));
++        assert_eq!(d.loop_extensions, 0);
++        assert_eq!(
++            (d.revalidate.calls, d.revalidate.entries),
++            (reads, reads / 2)
++        );
+         cx.take_counters().unwrap();
+     }
++    assert_eq!(db.into_values(), initial);
++}
++
++#[test]
++fn a_partial_prediction_after_the_first_row_is_neither_a_fault_nor_a_dependency() {
++    let mut initial = INITIAL;
++    initial[12] = 0;
++    initial[2] = u32::MAX;
++    let db = tx::Stm::<B>::with_layout(tx::Layout::fixed(initial)).unwrap();
++    let mut cx = tx::Context::<_, 6, 0>::new();
++    // The second row ends the loop. The unused, invalid third index must
++    // not prevent the final independent access from returning its value.
++    let request = tx::indirect::bind(
++        &db,
++        db.values().slice(0).unwrap(),
++        db.values().slice(8).unwrap(),
++        8,
++    )
++    .unwrap();
++    let report = request.run(&mut cx, policy());
++    assert_eq!(report.result, Ok(42));
++    assert_eq!((report.attempts, report.conflicts), (1, 0));
++    let d = cx.scan_details().unwrap();
++    assert_eq!(d.slot_first, 5);
++    let enabled = u64::from(SS_LOOP_PREFETCH);
++    assert_eq!(
++        (d.loop_prepared, d.predictions, d.prefetched),
++        (3 * enabled, 2 * enabled, 2 * enabled)
++    );
++    assert_eq!(d.loop_extensions, enabled);
++    assert_eq!(d.revalidate.entries, if SS_LOOP_PREFETCH { 7 } else { 10 });
+     assert_eq!(db.into_values(), initial);
+ }
+
+ #[test]
+ fn a_scan_that_can_break_grows_only_after_consuming_a_complete_prefix() {
+     for (consumed, prepared, extensions, entries) in [
+-        (1, 16, 0, 0),
+-        (16, 16, 0, 0),
+-        (17, 32, 1, 16),
+-        (32, 32, 1, 16),
+-        (33, 64, 2, 48),
+-        (64, 64, 2, 48),
+-        (65, 65, 3, 112),
++        (1, 0, 0, 0),
++        (2, 15, 1, 1),
++        (16, 15, 1, 1),
++        (17, 31, 2, 17),
++        (32, 31, 2, 17),
++        (33, 63, 3, 49),
++        (64, 63, 3, 49),
++        (65, 64, 4, 113),
+     ] {
+         let mut initial = [1; 65];
+         initial[consumed - 1] = 0;
+@@ -274,10 +334,10 @@
+         let mut cx = tx::Context::<_, 65, 0>::new();
+         let call = || tx::until_zero::bind(&db, db.values().slice(0).unwrap(), 65).unwrap();
+         let n = consumed as u64;
+-        if consumed == 1 {
++        if consumed <= 2 {
+             // A short actual path may finish under the metered policy.
+             let metered = policy().with_instruction_budget(tx::until_zero::K - 1);
+-            assert_eq!(call().run(&mut cx, metered).result, Ok(0));
++            assert_eq!(call().run(&mut cx, metered).result, Ok(n as u32 - 1));
+             assert_eq!(cx.scan_details().unwrap().loop_prepared, 0);
+             cx.take_counters().unwrap();
+         }
+@@ -286,10 +346,10 @@
+         let d = cx.scan_details().unwrap();
+         assert_eq!(d.slot_first, n);
+         if SS_LOOP_PREFETCH {
+-            assert_eq!((d.prefetched, d.loop_prepared), (n, prepared));
++            assert_eq!((d.prefetched, d.loop_prepared), (n - 1, prepared));
+             assert_eq!(
+                 (d.loop_extensions, d.revalidate.calls),
+-                (extensions, extensions)
++                (extensions, extensions + 1)
+             );
+             assert_eq!(d.revalidate.entries, entries);
+         } else {
+--- a/crates/stm-spi/src/lib.rs
++++ b/crates/stm-spi/src/lib.rs
+@@ -432,12 +432,36 @@
+         self.read_revisit(slot)
+     }
+
++    /// Reads a possible revisit and optionally returns its active log position
++    /// in `last` for a subsequent [`Self::write_revisit`]. Use `usize::MAX`
++    /// when no position is available. The next prediction in `cursor` may
++    /// skip duplicates. Both hints are independent and may be wrong.
++    /// All [`Self::read_revisit`] guarantees still apply.
++    #[inline]
++    fn read_revisit_at(
++        &mut self,
++        slot: usize,
++        cursor: &mut usize,
++        last: &mut usize,
++    ) -> Result<u32, Fault> {
++        *last = usize::MAX;
++        self.read_revisit_next(slot, cursor)
++    }
++
+     /// Buffers a write, replacing any earlier write to this slot while
+     /// retaining the obligation to validate any earlier shared read.
+     /// Return [`Fault::WriteFull`] for a new slot beyond capacity and
+     /// [`Fault::OutOfBounds`] for any slot outside the store without panicking.
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault>;
+
++    /// Buffers a write with a predicted position of an earlier shared read.
++    /// All positions are valid hints. Check the active prefix and slot before
++    /// using a match, and preserve all [`Self::write`] guarantees on a miss.
++    #[inline]
++    fn write_revisit(&mut self, slot: usize, value: u32, _position: usize) -> Result<(), Fault> {
++        self.write(slot, value)
++    }
++
+     /// Publishes all writes atomically or discards them all on failure.
+     /// Complete all fallible checks before writing the first shared value.
+     /// Only bounded, infallible stores and releases may follow that point.
+--- a/bench/applications/optimization/aggregate.py
++++ b/bench/applications/optimization/aggregate.py
+@@ -188,10 +188,14 @@
+     counters = diagnostics["right"][row["method"]]["reserve"]
+     if candidate in ("reread", "selective"):
+         return counters["rereads"] > 0
+-    if candidate == "position":
+-        return counters["position_hits"] == counters["rereads"] > 0
+-    if candidate == "prefetch":
+-        return all(counters[field] > 0 for field in ("loop_prepared", "predictions", "prefetched"))
++    if candidate in stamp_plan.READ_OPTIONS:
++        options = stamp_plan.READ_OPTIONS[candidate]
++        if "position" in options and not counters["position_hits"] == counters["rereads"] > 0:
++            return False
++        if "ordered" in options and counters["link_entries"] == 0:
++            return False
++        return "prefetch" not in options or all(
++            counters[field] > 0 for field in ("loop_prepared", "predictions", "prefetched"))
+     return all(counters[field] > 0 for field in ("slot_filtered", "group_filtered", "slot_hints", "group_hints"))
+
+
+--- a/bench/applications/optimization/paired.py
++++ b/bench/applications/optimization/paired.py
+@@ -8,7 +8,7 @@
+ import sys
+ import time
+
+-from bench.stamp.schedule import READ_FEATURES
++from bench.stamp.schedule import READ_FEATURES, READ_OPTIONS
+ from ..local import audit, check, matrix, runner
+ from ..records import BASE, decode, encode, file_hash, fixed, require, seal, unseal
+ from ..runner import ROOT, environment, save
+@@ -16,7 +16,7 @@
+
+ VARIANTS = ("baseline", "reread", "index")
+ COMPARISONS = ("aa", "reread", "index")
+-SHORT_COMPARISONS = (*COMPARISONS, *READ_FEATURES)
++SHORT_COMPARISONS = (*COMPARISONS, *READ_OPTIONS)
+ PREPARE = ("smoke", "verify", "counts", "pilot")
+ MEASURE = ("short", "full", "diagnostic")
+ SEEDS = dict(full=5003, diagnostic=6007)
+@@ -37,7 +37,7 @@
+     """Prefixes are invariant under extending the experiment from 12 pairs to 24."""
+     require(comparison in ("prepare", *SHORT_COMPARISONS) and pairs in (12, 24), "unknown plan")
+     prepare = comparison == "prepare"
+-    stages = ("short",) if comparison in READ_FEATURES else MEASURE
++    stages = ("short",) if comparison in READ_OPTIONS else MEASURE
+     for stage in PREPARE if prepare else stages:
+         for rep in range(len(matrix.TRIALS[stage]) if prepare else pairs):
+             if stage == "short":
+@@ -136,9 +136,9 @@
+
+
+ def check_options(data, variant):
+-    expected = matrix.SS_VARIANTS["baseline" if variant in READ_FEATURES else variant]
++    expected = matrix.SS_VARIANTS["baseline" if variant in READ_OPTIONS else variant]
+     require((data["reread"], data["index"]) == expected and
+-            all(data.get(name) is (variant == name) for name in READ_FEATURES),
++            all(data.get(name) is (name in READ_OPTIONS.get(variant, ())) for name in READ_FEATURES),
+             "wrong SS read options")
+
+
+--- a/bench/applications/optimization/stats.py
++++ b/bench/applications/optimization/stats.py
+@@ -2,7 +2,7 @@
+ import math
+ from statistics import median, quantiles
+
+-from bench.stamp.schedule import READ_FEATURES
++from bench.stamp.schedule import READ_OPTIONS
+ from ..records import require
+
+ # One-based lower rank. The upper rank is n + 1 - k.
+@@ -19,7 +19,7 @@
+ SHORT = {("short", load, None, method, n)
+          for load in ("read8", "private-inc", "hot-inc") for method in ("ss", "ss-grouped") for n in (1, 7)}
+ CONDITIONS = STAMP | SHORT
+-PRIMARY_METHOD = {"reread": "ss", "index": "ss-grouped", **dict.fromkeys(READ_FEATURES, "ss")}
++PRIMARY_METHOD = {"reread": "ss", "index": "ss-grouped", **dict.fromkeys(READ_OPTIONS, "ss")}
+
+
+ def identity(row):
+--- a/bench/applications/reread/build.py
++++ b/bench/applications/reread/build.py
+@@ -13,15 +13,18 @@
+
+ HERE = BASE/"reread"
+ PROTOCOL = HERE/"protocol.md"
+-FEATURES = {"baseline": [], **{name: ["stm-backends/"+key] for name, key in
+-                               (*schedule.READ_FEATURES.items(), ("reread", "ss-reread"))}}
+-VARIANTS = tuple(FEATURES)
++FEATURES = {"baseline": [], "reread": ["stm-backends/ss-reread"]}
++FEATURES.update({name: ["stm-backends/" + schedule.READ_FEATURES[key] for key in options]
++                 for name, options in schedule.READ_OPTIONS.items()})
++SCREEN = (*schedule.READ_OPTIONS, "reread")
++# Keep the original full experiment and its CPU allocation fixed.
++VARIANTS = ("baseline", "selective", "position", "prefetch", "reread")
+ COMPARISONS = ("aa", *VARIANTS[1:])
+ PROGRAMS = ("stm-bench", "ss_search")
+
+
+ def options(root):
+-    return dict(run=root.name, features=FEATURES, order=list(COMPARISONS),
++    return dict(run=root.name, features={v: FEATURES[v] for v in VARIANTS}, order=list(COMPARISONS),
+                 protocol=file_hash(PROTOCOL), source=file_hash(root/"source.json"))
+
+
+@@ -123,7 +126,8 @@
+ def verify(root):
+     programs = binaries(root, complete=True)
+     identities = {}
+-    for variant, features in FEATURES.items():
++    for variant in VARIANTS:
++        features = FEATURES[variant]
+         directory = root/"bin"/variant
+         binary = directory/"stm-bench"
+         record = unseal(decode((directory/"build.json").read_bytes()))
+--- a/bench/applications/reread/controls.py
++++ b/bench/applications/reread/controls.py
+@@ -29,7 +29,7 @@
+
+ def model(pattern, words, variant):
+     """Use a position dictionary in place of the implementation's log scans."""
+-    require((pattern, words) in CASES and variant in build.VARIANTS, "unknown control")
++    require((pattern, words) in CASES and variant in build.FEATURES, "unknown control")
+     gather = pattern in ("gather", "duplicate", "early")
+     twice = pattern in ("twice", "gather", "duplicate")
+     early = pattern == "early"
+@@ -43,26 +43,32 @@
+     stats = dict(slot_first=0, slot_hits=0, slot_entries=0, position_hits=0, rereads=0,
+                  loop_prepared=0, loop_extensions=0, predictions=0, prefetched=0, revalidate_entries=0,
+                  revalidate_calls=0)
+-    if variant == "prefetch":
+-        prepared = min(words, 16) if early else words
+-        stats.update(loop_prepared=prepared, predictions=prepared//2 if gather else 0)
++    options = build.schedule.READ_OPTIONS.get(variant, ())
++    prefetch = "prefetch" in options and not early
++    if prefetch:
++        stats.update(loop_prepared=words, predictions=words//2 if gather else 0)
+     slots, seen = {}, set()
+     for cycle in range(1 + int(twice)):
++        cursor = 0
++        compact = cycle and "compact" in options
+         for i, slot in enumerate(one[:2] if early else one):
+             position = slots.get(slot)
+             prior = position is not None
+             stats["slot_hits" if prior else "slot_first"] += 1
+-            predict = variant == "position" and cycle and i < len(slots)
+-            hit = predict and position == i
++            hint = cursor if compact else i
++            predict = "position" in options and cycle and hint < len(slots)
++            hit = predict and position == hint
++            if compact and prior:
++                cursor = max(cursor, position + 1)
+             if predict:
+                 stats["slot_entries"] += 1
+             if hit:
+                 stats["position_hits"] += 1
+             elif slot % 64 in seen:
+                 stats["slot_entries"] += position+1 if prior else len(slots)
+-            if variant == "prefetch" and not cycle:
++            if prefetch and not cycle:
+                 stats["prefetched"] += 1
+-            elif prior and (hit or variant == "reread" or (variant == "selective" and cycle)):
++            elif prior and (hit or compact or variant == "reread" or (variant == "selective" and cycle)):
+                 stats["rereads"] += 1
+             else:
+                 stats["revalidate_entries"] += len(slots)
+--- a/bench/applications/reread/quick.py
++++ b/bench/applications/reread/quick.py
+@@ -13,7 +13,9 @@
+ from ..optimization.environment import check_probes, stamp_interval
+ from ..records import decode, digest, file_hash, require, seal, unseal
+ from ..runner import environment
+-from .build import COMPARISONS
++from .build import FEATURES, SCREEN
++
++COMPARISONS = ("aa", *SCREEN)
+
+ STAMP = {
+     "main": {("labyrinth", 1, "ss", 7)},
+@@ -36,23 +38,32 @@
+     return set()
+
+
+-def conditions(stage):
+-    return ({("stamp", *key) for key in STAMP[stage]} |
++def conditions(stage, only=None):
++    scope = ({("stamp", *key) for key in STAMP[stage]} |
+             {("short", name, None, "ss-grouped", n) for name, n in short_cases(stage)})
+-
+-
+-def plans(comparison, stage, pairs, long):
++    if only is None:
++        return scope
++    subset = {tuple(key) for key in only}
++    require(subset and subset <= scope and len(subset) == len(only), "invalid confirmation subset")
++    return subset
++
++
++def plans(comparison, stage, pairs, long, left="baseline", only=None):
+     require(comparison in COMPARISONS and stage in STAMP and pairs in PAIRS and type(long) is bool,
+             "invalid screening plan")
++    require(left == "baseline" or (left in SCREEN and stage == "main" and
++            comparison not in ("aa", left)), "invalid active control")
++    scope = conditions(stage, only)
++    cases_stamp = {k[1:] for k in scope if k[0] == "stamp"}
+     groups, blocks = [], {}
+     for cases in schedule.paired_groups(comparison, 12):
+         c = cases[0]
+         if c["pair"]["number"] > pairs:
+             break
+-        if (c["app"], c["variant"], c["engine"], c["workers"]) in STAMP[stage]:
++        if (c["app"], c["variant"], c["engine"], c["workers"]) in cases_stamp:
+             groups.append(cases if long else [dict(case, series="probe") for case in cases])
+-    require(len(groups) == 2*pairs*len(STAMP[stage]), "missing STAMP group")
+-    selected = short_cases(stage)
++    require(len(groups) == 2*pairs*len(cases_stamp), "missing STAMP group")
++    selected = {(k[1], k[4]) for k in scope if k[0] == "short"}
+     if selected:
+         for name, box in islice(short.schedule(comparison, 12), pairs):
+             plan = unseal(box)
+@@ -73,13 +84,26 @@
+         path = paths[side]
+         meta = unseal(decode(path.with_name("build.json").read_bytes()))
+         require(meta["source"] == file_hash(source) and meta["variant"] == variant
+-                and meta["identity"] == builds[side]
++                and meta["features"] == FEATURES[variant] and meta["identity"] == builds[side]
+                 and meta["artifacts"]["stm-bench"] == builds[side]["binary_sha256"],
+                 "foreign release or source")
+         if guard:
+             builds[side]["short_sha256"] = file_hash(path.with_name("ss_search"))
+             require(meta["artifacts"]["ss_search"] == builds[side]["short_sha256"], "foreign short binary")
+     return builds
++
++
++def compare_builds(root, comparison, guard, left):
++    paths = {s: root/"bin"/v/"stm-bench" for s, v in paired.order(comparison, False)}
++    builds = binaries(paths, comparison, guard)
++    if left != "baseline":
++        # Bind each active side independently to the exact same baseline.
++        other = binaries(dict(left=paths["left"], right=root/"bin"/left/"stm-bench"), left, guard)
++        require(other["left"] == builds["left"] and
++                other["right"]["binary_sha256"] != builds["right"]["binary_sha256"], "bad direct comparison")
++        paths["left"] = root/"bin"/left/"stm-bench"
++        builds["left"] = other["right"]
++    return paths, builds
+
+
+ def check_input(inputs, row):
+@@ -150,11 +174,11 @@
+         data["p99"] = stats.ratio(b["latency"]["all"]["p99"], a["latency"]["all"]["p99"])
+
+
+-def report(samples, comparison, stage, pairs):
++def report(samples, comparison, stage, pairs, only=None):
+     stream = io.StringIO()
+     writer = csv.writer(stream, lineterminator="\n")
+     writer.writerow(("comparison", "stage", *stats.KEY, "pair", "first", *METRICS))
+-    require(samples.keys() == conditions(stage), "wrong screening conditions")
++    require(samples.keys() == conditions(stage, only), "wrong screening conditions")
+     summaries = []
+     for key, trials in sorted(samples.items()):
+         require(sorted(trials) == list(range(pairs)), "incomplete pair series")
+@@ -186,8 +210,8 @@
+         options = r.read(directory/"options.gz")
+     groups, blocks = plans(**options)
+     comparison, stage = options["comparison"], options["stage"]
+-    paths = {s: root/"bin"/v/"stm-bench" for s, v in paired.order(comparison, False)}
+-    builds = binaries(paths, comparison, bool(blocks))
++    left = options.get("left", "baseline")
++    paths, builds = compare_builds(root, comparison, bool(blocks), left)
+     if collect:
+         r.seal(directory/"before.gz", environment())
+     settings = stamp.fixed(r.read(directory/"before.gz"))
+@@ -224,9 +248,9 @@
+         aggregate.shorts(samples, rows, plan["rep"])
+     if collect:
+         r.seal(directory/"after.gz", environment())
+-        require(binaries(paths, comparison, bool(blocks)) == builds, "changed binaries")
++        require(compare_builds(root, comparison, bool(blocks), left) == (paths, builds), "changed binaries")
+     require(stamp.fixed(r.read(directory/"after.gz")) == settings, "changed HX90 settings")
+-    data, summaries = report(samples, comparison, stage, options["pairs"])
++    data, summaries = report(samples, comparison, stage, options["pairs"], options.get("only"))
+     if collect:
+         r.publish(directory/"pairs.csv", data)
+         r.seal(directory/"complete.gz", receipt(directory))
+--- a/bench/applications/reread/sites.rs
++++ b/bench/applications/reread/sites.rs
+@@ -56,8 +56,10 @@
+             };
+             let plain = count("read");
+             let sel = count("read_revisit");
+-            let pos = count("read_revisit_next");
++            let pos = count("read_revisit_at") + count("read_revisit_next");
+             let pref = count("prefetch_loop");
++            let writes = count("write_revisit");
++            assert_eq!(writes, usize::from(app == "labyrinth" && name == "reserve"));
+             println!("{app},{name},{plain},{sel},{pos},{pref}");
+             let expected = match (app, name.as_str()) {
+                 ("vacation", "reserve") => (2, 0, 0),
+--- a/bench/applications/reread/tables.py
++++ b/bench/applications/reread/tables.py
+@@ -53,6 +53,11 @@
+         data[table] = rows
+     validate(meta, data)
+     return meta, data
++
++
++def archived_options(row, variant):
++    # Only the historical CSV tables predate these two build flags.
++    paired.check_options({"compact": False, "ordered": False, **row}, variant)
+
+
+ def same_binary(source):
+@@ -119,7 +124,7 @@
+         require(variant == run["comparison"] in build.COMPARISONS and run["seconds"] > 0
+                 and (name in prototypes) == bool(run["patch"]), "wrong development build")
+         for row in (r for r in data["reserve"] if r["id"] == run["id"]):
+-            paired.check_options(row, "baseline" if row["side"] == "left" or variant == "aa" else variant)
++            archived_options(row, "baseline" if row["side"] == "left" or variant == "aa" else variant)
+             require(row["candidate"] == run["candidate"] and row["engine"] == "ss" and
+                     row["comparison"] == variant and row["stamp_ms"] == run["stamp_ms"] and
+                     row["scanned_entries"] == sum(row[k+"_entries"] for k in
+@@ -150,7 +155,7 @@
+         for (variant, *key), row in by_key.items():
+             base = by_key["baseline", *key]
+             if table != "code":
+-                paired.check_options(row, variant)
++                archived_options(row, variant)
+                 require(row["touched_bytes"] == max(row["fill_a5"], row["fill_5a"]), "incorrect stack depth")
+             for k, value in row.items():
+                 if k.endswith("_ratio"):
+@@ -160,6 +165,11 @@
+         for variant in build.VARIANTS:
+             row = document.one(data["loops"], pattern=key[0], words=key[1], variant=variant)
+             model = controls.model(*key, variant)
++            if variant == "prefetch" and key[0] == "early":
++                # The published experiment prepared its first batch before the exit.
++                prepared = min(key[1], 16)
++                model.update(loop_prepared=prepared, predictions=prepared//2, prefetched=2,
++                             revalidate_calls=0, revalidate_entries=0)
+             require(all(row[k] == v for k, v in model.items()) and row["samples"] == 10 and row["ns"] > 0
+                     and 0 < row["q1"] <= row["speed"] <= row["q3"], "wrong generated control")
+
+@@ -176,7 +186,7 @@
+                 row = diagnostic(data, case, side, engine)
+                 hashes.add(row["input_sha256"])
+                 effective = case if side == "right" and engine == "ss" and case != "aa" else "baseline"
+-                paired.check_options(row, effective)
++                archived_options(row, effective)
+                 counts = [row[f"m{i}"] for i in range(217)]
+                 require(all(type(n) is int and 0 <= n <= 64 for n in counts)
+                         and 0 < sum(counts) == row["successful"] <= 64, "bad reservation histogram")
+--- a/bench/applications/reread/test_quick.py
++++ b/bench/applications/reread/test_quick.py
+@@ -15,11 +15,19 @@
+ from . import quick as q, screen_results, trial
+
+
++TRIPLE = "compact-ordered-prefetch"
++
++
++def flags(name):
++    return dict(selective=False, position=name == TRIPLE, compact=name == TRIPLE,
++                ordered=name == TRIPLE, prefetch=name in ("prefetch", TRIPLE))
++
++
+ class Screening(unittest.TestCase):
+     def setUp(self):
+         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+         self.directory = self.root/"sample"
+-        for name in ("baseline", "prefetch"):
++        for name in ("baseline", "prefetch", TRIPLE):
+             path = self.root/"bin"/name
+             path.mkdir(parents=True)
+             for program in ("stm-bench", "ss_search"):
+@@ -41,9 +49,9 @@
+         archive.write_bytes(b"fixture")
+         source = self.root/"source.json"
+         source.write_text(encode(seal(dict(archive=file_hash(archive)))))
+-        for name in ("baseline", "prefetch"):
++        for name in ("baseline", "prefetch", TRIPLE):
+             path = self.root/"bin"/name
+-            build = dict(variant=name, source=file_hash(source), identity=q.stamp.identity(path/"stm-bench"),
++            build = dict(variant=name, features=q.FEATURES[name], source=file_hash(source), identity=q.stamp.identity(path/"stm-bench"),
+                          artifacts={p.name: file_hash(p) for p in path.iterdir()})
+             (path/"build.json").write_text(encode(seal(build)))
+         self.calls.clear()
+@@ -65,16 +73,16 @@
+         data = dict(work=spec["work"], workers=n, calls=n*calls, done=n*calls, elapsed_ns=end-start,
+                     engine="ss-stm-grouped-64", records=records, final_values=values, latency=latency,
+                     p99_ns=1 if latency else None, index="none", reread=False,
+-                    selective=False, position=False, prefetch=job["variant"] == "prefetch")
++                    **flags(job["variant"]))
+         return dict(job=job, id=f'{plan["checksum"]}:{i}', code=0, error="", data=data, start=start, end=end)
+
+     def invoke(self, command, data=None, *, binary):
+         self.calls[command] += 1
+-        candidate = binary.parent.name == "prefetch"
++        options = flags(binary.parent.name)
++        candidate = options["prefetch"]
+         if command == "identity":
+             return dict(build='PROFILE="release"', source_sha256="a"*64, generator_sha256="b"*64,
+-                        version_groups=True, reread=False, index="none", selective=False, position=False,
+-                        prefetch=candidate)
++                        version_groups=True, reread=False, index="none", **options)
+         if command == "verify":
+             self.assertEqual(data[0]["cases"], [row["case"] for row in data[0]["rows"]])
+             return
+@@ -90,8 +98,8 @@
+                        grouped_words=3024 if grouped else 0, source_sha256="a"*64, input_sha256="c"*64,
+                        units_per_round=64, reset_calls=q.stamp.RESETS[case["engine"]][case["app"]],
+                        index="none", build_index="none", reread=False, build_reread=False,
+-                       prefetch=candidate and not grouped, build_prefetch=candidate,
+-                       position=False, build_position=False, selective=False, build_selective=False)
++                       **{"build_" + k: v for k, v in options.items()},
++                       **{k: v and not grouped for k, v in options.items()})
+         counts = dict(units=64, success=48+candidate, calls=128, limits=int(candidate))
+         if command == "diagnose":
+             counts.update(rounds=1, success=64)
+@@ -101,6 +109,10 @@
+                                    "pending_entries revalidate_entries finalize_entries").split(), 0)
+             if candidate:
+                 stats.update(loop_prepared=1, predictions=1, prefetched=1)
++            if options["position"]:
++                # A retried second pass can record two hits without a write.
++                stats.update(position_hits=5, rereads=5, slot_hits=5, slot_entries=5,
++                             link_entries=1, scanned_entries=6)
+             details.update(searches=64, reroutes=0, reserve=dict(stats, m=[64]+[0]*216))
+         else:
+             self.assertEqual(command, "probe" if case["series"] == "probe" else "group")
+@@ -131,6 +143,27 @@
+             with self.assertRaises(ValueError):
+                 q.plans("aa", "main", invalid, False)
+
++    def test_isolated_confirmation_and_active_left(self):
++        only = [["short", "read8", None, "ss-grouped", 1], ["stamp", "kmeans", 0, "ss", 3]]
++        plan = dict(comparison=TRIPLE, stage="guard", pairs=2, long=True, only=only)
++        groups, blocks = q.plans(**plan)
++        self.assertEqual((len(groups), len(blocks)), (4, 2))
++        self.assertTrue(all(len(plan["jobs"]) == 4 for plan in blocks.values()))
++        with self.assertRaises(ValueError):
++            q.plans(**plan, left="prefetch")
++        with self.assertRaises(ValueError):
++            q.plans(TRIPLE, "guard", 2, False, only=only*2)
++        with self.assertRaises(ValueError):
++            q.plans(TRIPLE, "main", 2, False, only=only)
++        q.run(self.root, self.directory, comparison=TRIPLE, left="prefetch",
++              stage="main", pairs=2, long=False)
++        q.process(self.root, self.directory)
++        records = r.read(self.directory/"group-000.gz")
++        self.assertEqual(records["binding"]["builds"]["left"]["prefetch"], True)
++        self.assertNotEqual(records["hashes"][0], records["hashes"][1])
++        with self.assertRaises(ValueError):
++            q.plans(TRIPLE, "main", 2, False, left=TRIPLE)
++
+     def test_main_ratios_and_replay(self):
+         rows = self.collect()
+         self.assertEqual(self.calls["probe"], 8)
+@@ -173,7 +206,27 @@
+         self.assertLess(q.conditions("confirm"), q.conditions("guard"))
+         q.process(self.root, self.directory)
+
+-    def synthetic(self):
++    def test_combined_collection_and_replay(self):
++        for stage in ("main", "guard", "short"):
++            self.directory = self.root/stage
++            self.collect(stage, TRIPLE)
++            q.process(self.root, self.directory)
++        self.directory = self.root/"micro"
++        self.synthetic(TRIPLE)
++
++    def test_ordered_replay_rejects_extra_link_scan(self):
++        self.collect("main", TRIPLE)
++        path = self.directory/"reserve-right.gz"
++        rows = r.read(path)
++        counters = rows[0]["details"]["reserve"]
++        counters["scanned_entries"] += 1
++        counters["link_entries"] += 1
++        r.seal(path, rows)
++        r.seal(self.directory/"complete.gz", q.receipt(self.directory))
++        with self.assertRaisesRegex(ValueError, "ordered write scans"):
++            q.process(self.root, self.directory)
++
++    def synthetic(self, comparison="prefetch"):
+         self.enterContext(patch.object(trial, "print"))
+         self.enterContext(patch.object(trial.controls, "environment", return_value=self.env))
+         order = []
+@@ -181,14 +234,14 @@
+         def loops(args, *, stdout, **kwargs):
+             name = args[-2].parent.name
+             order.append(name)
+-            for row in trial.expectations("prefetch")[name]:
+-                value = dict(row, reread=False, index="none", selective=False, position=False,
+-                             prefetch=name == "prefetch", elapsed_ns=row["reps"]*(8 if name == "baseline" else 4))
++            for row in trial.expectations(comparison)[name]:
++                value = dict(row, reread=False, index="none", **flags(name),
++                             elapsed_ns=row["reps"]*(8 if name == "baseline" else 4))
+                 stdout.write((encode(value)+"\n").encode())
+
+         with patch.object(trial.subprocess, "run", side_effect=loops):
+-            trial.collect(self.root, "prefetch", self.directory, 2)
+-        self.assertEqual(order, ["baseline", "prefetch", "prefetch", "baseline"])
++            trial.collect(self.root, comparison, self.directory, 2)
++        self.assertEqual(order, ["baseline", comparison, comparison, "baseline"])
+         trial.verify(self.root, self.directory)
+
+     def test_replay_rejects_changed_control_summary_and_model(self):
+--- a/bench/applications/reread/test_reread.py
++++ b/bench/applications/reread/test_reread.py
+@@ -42,13 +42,42 @@
+             self.assertEqual((row["slot_hits"], row["rereads"], row["revalidate_entries"],
+                               row["position_hits"]), (10, reuses, visits, 3 if option == "position" else 0))
+
++    def test_compact_cursor_and_prefetch_are_independent(self):
++        for variant in ("compact", "ordered", "compact-ordered", "compact-prefetch",
++                        "ordered-prefetch", "compact-ordered-prefetch", "position-prefetch"):
++            with self.subTest(variant=variant):
++                compact = "compact" in variant
++                ordered = "ordered" in variant
++                prefetch = "prefetch" in variant
++                flags = dict(position=True, prefetch=prefetch, compact=compact, ordered=ordered)
++                self.assertEqual(build.FEATURES[variant], [
++                    "stm-backends/ss-" + ("loop-prefetch" if k == "prefetch" else k)
++                    for k, active in flags.items() if active])
++                rows = [dict(controls.model(*case, variant), elapsed_ns=1, reread=False,
++                             index="none", selective=False, **flags) for case in controls.CASES]
++                controls.check(variant, rows)
++                for field, value in flags.items():
++                    with self.assertRaises(ValueError):
++                        controls.check(variant, [{**rows[0], field: not value}, *rows[1:]])
++                duplicate = controls.model("duplicate", 8, variant)
++                self.assertEqual(duplicate["position_hits"], 6 if compact else 3)
++                self.assertEqual(duplicate["rereads"], 8 if compact else 3)
++                self.assertEqual(duplicate["revalidate_entries"],
++                                 (0 if prefetch else 24) + (0 if compact else 30))
++                self.assertEqual(duplicate["prefetched"], 8 if prefetch else 0)
++                self.assertEqual(duplicate["predictions"], 4 if prefetch else 0)
++                self.assertEqual(controls.model("early", 1024, variant),
++                                 controls.model("early", 1024, "baseline"))
++
+     def test_early_exit_and_diagnostic_tampering(self):
+         for n in (8, 1024):
+             row = controls.model("early", n, "prefetch")
+             self.assertEqual((row["value"], row["slot_first"], row["loop_prepared"], row["prefetched"],
+-                              row["predictions"]), (0, 2, min(n, 16), 2, min(n, 16)//2))
++                              row["predictions"], row["loop_extensions"]), (0, 2, 0, 0, 0, 0))
++            self.assertEqual((row["revalidate_calls"], row["revalidate_entries"]), (2, 1))
++            self.assertEqual(row, controls.model("early", n, "baseline"))
+         rows = [dict(controls.model(*case, "prefetch"), elapsed_ns=1, reread=False, index="none",
+-                     selective=False, position=False, prefetch=True) for case in controls.CASES]
++                     selective=False, position=False, prefetch=True, compact=False, ordered=False) for case in controls.CASES]
+         controls.check("prefetch", rows)
+         for field, value in (("loop_prepared", 1024), ("prefetched", True), ("value", 1),
+                              ("prefetch", False), ("elapsed_ns", 0)):
+@@ -61,10 +90,11 @@
+         main = dict(suite="stamp", app="labyrinth", input=1, workers=7, method="ss",
+                     speed_low=1.05, speed_high=1.1, p99_low=0.7, p99_high=1.05,
+                     success_low=-.01, success_high=.01, limit_low=0, limit_high=.01)
+-        counters = dict(rereads=3, position_hits=3, predictions=1, loop_prepared=3, prefetched=3)
++        counters = dict(link_entries=1, rereads=3, position_hits=3, predictions=1, loop_prepared=3, prefetched=3)
+         for key, name in (("selective", "rereads"), ("position", "position_hits"),
+                           ("prefetch", "predictions"), ("prefetch", "prefetched"),
+-                          ("prefetch", "loop_prepared")):
++                          ("prefetch", "loop_prepared"), ("compact-ordered-prefetch", "predictions"),
++                          ("compact-ordered-prefetch", "position_hits"), ("ordered", "link_entries")):
+             d = dict(right={"ss": dict(reserve=counters.copy())})
+             self.assertTrue(aggregate.usable(main, key, d))
+             self.assertEqual(stats.decide(main, main, key)["decision"], stats.PASS)
+--- a/bench/applications/reread/trial.py
++++ b/bench/applications/reread/trial.py
+@@ -50,7 +50,7 @@
+ def replay(root, directory, *, archived_model=None):
+     meta = unseal(decode((directory/"complete.json").read_bytes()))
+     candidate, pairs = meta["binding"]["candidate"], meta["pairs"]
+-    require(candidate in build.VARIANTS[1:] and pairs in quick.PAIRS
++    require(candidate in build.SCREEN and pairs in quick.PAIRS
+             and meta["binding"] == binding(root, candidate, archived_model),
+             "changed model, paired binaries or source")
+     expected = meta["expected"]
+@@ -123,7 +123,7 @@
+     for command in (compile_pair, loops, check):
+         command.add_argument("root", type=Path)
+     for command in (compile_pair, loops):
+-        command.add_argument("--candidate", choices=build.VARIANTS[1:], required=True)
++        command.add_argument("--candidate", choices=build.SCREEN, required=True)
+     for command in (loops, check):
+         command.add_argument("directory", type=Path)
+     loops.add_argument("--pairs", type=int, default=6, choices=quick.PAIRS)
+--- a/bench/stamp/paired.py
++++ b/bench/stamp/paired.py
+@@ -71,7 +71,7 @@
+         require(left[key] == right[key], f"different {key}")
+     require(not left["reread"] and left["index"] == "none", "left must be the baseline")
+     for name in schedule.READ_FEATURES:
+-        require(left.get(name) is False and right.get(name) is (name == comparison),
++        require(left.get(name) is False and right.get(name) is (name in schedule.READ_OPTIONS.get(comparison, ())),
+                 "wrong candidate read options")
+     profile = "hints" if comparison in ("index", "combined") else "none"
+     require(right["reread"] == (comparison in ("reread", "combined")) and
+@@ -144,6 +144,12 @@
+             # reservations can only add comparisons to the successful ones.
+             words = 3 * sum(i * n for i, n in enumerate(stats["m"]))
+             require(stats["slot_hits"] >= words, "missing repeated reads in successful reservations")
++            if details["ordered"]:
++                # pack() emits ascending grid words below the pair array.
++                # Each write follows three hits, even on a retried attempt.
++                require(stats["pending_entries"] == 0 and
++                        words <= 3 * stats["link_entries"] <= stats["slot_hits"],
++                        "unexpected ordered write scans")
+             require(not details["position"] or stats["position_hits"] == stats["slot_hits"],
+                     "unexpected position miss")
+             require(not (details["reread"] or details["selective"]) or stats["rereads"] == stats["slot_hits"],
+--- a/bench/stamp/schedule.py
++++ b/bench/stamp/schedule.py
+@@ -16,8 +16,21 @@
+ MAIN = tuple(range(1, 7))
+ ORDERS = tuple(permutations(("none", "all", "sample")))
+ AXES = ("app", "variant", "workers", "series", "phase", "engine", "mode")
+-READ_FEATURES = {"selective": "ss-selective", "position": "ss-position", "prefetch": "ss-loop-prefetch"}
+-COMPARISONS = ("aa", "reread", "index", "combined", *READ_FEATURES)
++READ_FEATURES = {"selective": "ss-selective", "position": "ss-position", "prefetch": "ss-loop-prefetch",
++                 "compact": "ss-compact", "ordered": "ss-ordered"}
++READ_OPTIONS = {
++    "selective": ("selective",),
++    "position": ("position",),
++    "prefetch": ("prefetch",),
++    "compact": ("position", "compact"),
++    "ordered": ("position", "ordered"),
++    "compact-ordered": ("position", "compact", "ordered"),
++    "compact-prefetch": ("position", "prefetch", "compact"),
++    "ordered-prefetch": ("position", "prefetch", "ordered"),
++    "compact-ordered-prefetch": ("position", "prefetch", "compact", "ordered"),
++    "position-prefetch": ("position", "prefetch"),
++}
++COMPARISONS = ("aa", "reread", "index", "combined", *READ_OPTIONS)
+
+
+ def _rotate(engines, index):
+--- a/bench/stamp/test_paired.py
++++ b/bench/stamp/test_paired.py
+@@ -87,21 +87,21 @@
+                     p.check_builds(candidate, self.builds)
+
+     def test_cell_read_options_cannot_be_silently_combined_or_relabelled(self):
+-        for key, feature in schedule.READ_FEATURES.items():
++        for key, options in schedule.READ_OPTIONS.items():
+             with self.subTest(key=key):
+                 right = self.builds["right"]
+                 right.update(reread=False, **dict.fromkeys(schedule.READ_FEATURES, False))
+-                right[key] = True
++                right.update(dict.fromkeys(options, True))
+                 p.check_builds(key, self.builds)
+-                self.assertEqual(p.features(right), ["stm-backends/" + feature])
++                self.assertEqual(p.features(right), ["stm-backends/" + schedule.READ_FEATURES[k] for k in options])
+                 cases = schedule.paired_groups(key, 12)[0]
+                 row = self.rows(cases)[1]
+                 row["details"].update(build_reread=False, reread=False)
+                 p.check_row(row, right)
+-                row["details"][key] = False
++                row["details"][options[-1]] = False
+                 with self.assertRaisesRegex(ValueError, "read setting"):
+                     p.check_row(row, right)
+-                right[next(k for k in schedule.READ_FEATURES if k != key)] = True
++                right[next(k for k in schedule.READ_FEATURES if k not in options)] = True
+                 with self.assertRaisesRegex(ValueError, "candidate"):
+                     p.check_builds(key, self.builds)
+

@@ -7,6 +7,10 @@
 無線と配送の実行ファイルはビルド・採取ともに使わない。今回の実行 ID は `reread-01`。
 新たな測定には未使用の名前を使う。リポジトリ直下で実行する。
 
+その後に行った[組合せの比較](../combination/README.md)と
+[`effect-stm` に採用した2bの測定](ordered/README.md)は別の実験である。
+現行の `ss-ordered` を比較する場合は[採用版の再現手順](ordered/reproduction.md)を参照。
+
 ## 測定前に確認すること
 
 Stable Rust、Python 3.11 以降、Linux x86-64、binutils、strace、GDB、C コンパイラを使う。
@@ -51,6 +55,8 @@ python3 -B -m "$M.quick" replay "$D" "$D/quick/$v-guard"
 
 [2a](supplement/compact.patch) と [2b](supplement/ordered.patch) は `position`、
 [3a](supplement/deferred.patch) は `prefetch` を使う。各パッチは単独で適用する。
+当時の2bは `cursor - 1` を使う。現行の `ss-ordered` と区別し、
+単独試作の再現には採用前のコミットを使う。
 例では2aの別コピーを作り、同梱の診断モデルを使って合成負荷まで実行する。
 参照元の Git リビジョンはビルドの識別に使う。計時中は別コピーを含めて他の測定を実行しない。
 
@@ -58,9 +64,7 @@ python3 -B -m "$M.quick" replay "$D" "$D/quick/$v-guard"
 (
   set -eu
   work=$(mktemp -d)
-  git ls-files -z --cached --others --exclude-standard -- \
-    AGENTS.md README.md Cargo.toml Cargo.lock verification scripts docs crates plan bench |
-    tar --null -T - -cf - | tar -xf - -C "$work"
+  git archive bd2575055cd80296212a2f55c2787bf7563ef5cb | tar -xf - -C "$work"
   gitdir=$(git rev-parse --absolute-git-dir)
   D="$PWD/results/compact-new"
   cd "$work"
@@ -73,8 +77,9 @@ python3 -B -m "$M.quick" replay "$D" "$D/quick/$v-guard"
 )
 ```
 
-2b では読取専用の合成負荷に加え、[予約に似た2周の SPI 操作](ordered_probe.rs)を
+当時の2b では読取専用の合成負荷に加え、隔離コピーの `ordered_probe.rs` で予約に似た2周の SPI 操作を
 昇順と逆順で検査した。時間は測らず、全セルの確定値、CAS と走査の項目数を確認する。
+現行の[診断プログラム](ordered_probe.rs)は2周目だけを逆順にする場合も含み、出力列も異なる。
 次は上の例でパッチを `ordered.patch`、保存先の末尾を `ordered-new` に変え、
 その別コピー内でビルド後に実行する例。先頭行を除いた[出力表](supplement/ordered-probe.csv)と照合できる。
 
@@ -152,7 +157,8 @@ rustc +stable --edition 2024 -D warnings -L "dependency=$L" --extern "stm_compil
 target/check-reread-sites
 ```
 
-`selective` は `read_revisit`、`position` は `read_revisit_next` の箇所数。
+`selective` は `read_revisit`、`position` は位置を使う読取の箇所数。
+評価時は `read_revisit_next`、2b の採用後はこれと `read_revisit_at` の合計を数える。
 後者も選択的な再読の対象で、位置照合を使うかは別の機能で決まる。
 どちらも `ss-reread` を有効にすると通常の `read` と同様に再読対象になる。
 これは[生成時の箇所数](supplement/sites.csv)であり、実際の命中や総実行回数は診断で調べる。
@@ -251,22 +257,31 @@ done
 
 ### 途中集計と開発用の再生
 
-次はリポジトリ直下で、当時の実行ディレクトリを使う手順。位置照合の正式な完了記録は作成しない。
+次はリポジトリ直下から、当時の集計コードと実行ディレクトリを使う手順。
+採用前の記録に `ss-ordered` の有無を示す列がないため、採用前のコミットを展開する。
+位置照合の正式な完了記録は作成しない。
 `partial` は STAMP の先頭12対と短い取引24対を検査する。`screen_results` は各実行を再生し、
 試作パッチを一時領域に適用してソースとモデルを照合し、合成負荷の元記録から CSV を復元する。
 候補固有のモデル自体の再計算は上記の隔離コピー内で `trial replay` を使う。
 
 ```sh
-D=results/reread-01
-M=bench.applications.reread
-work=$(mktemp -d)
-python3 -B -m "$M.partial" "$D" --out "$work/prefix"
-python3 -B -m "$M.screen_results" "$D" --out "$work/screen"
-python3 -B -m "$M.within" replay "$D/dev/within" "$D/dev/within/contrast"
-for file in "$work"/prefix/*; do cmp "$file" "bench/applications/reread/supplement/$(basename "$file")" || exit 1; done
-for file in "$work"/screen/*; do cmp "$file" "bench/applications/reread/supplement/screen/$(basename "$file")" || exit 1; done
-python3 -B -m "$M.evidence" "$D" --verify
-sha256sum -c --quiet results/reread-01-SHA256SUMS
+(
+  set -eu
+  D=results/reread-01
+  M=bench.applications.reread
+  work=$(mktemp -d)
+  git archive bd2575055cd80296212a2f55c2787bf7563ef5cb | tar -xf - -C "$work"
+  ln -s "$PWD/results" "$work/results"
+  cd "$work"
+  unset PYTHONPATH
+  python3 -B -m "$M.partial" "$D" --out "$work/prefix"
+  python3 -B -m "$M.screen_results" "$D" --out "$work/screen"
+  python3 -B -m "$M.within" replay "$D/dev/within" "$D/dev/within/contrast"
+  for file in "$work"/prefix/*; do cmp "$file" "bench/applications/reread/supplement/$(basename "$file")"; done
+  for file in "$work"/screen/*; do cmp "$file" "bench/applications/reread/supplement/screen/$(basename "$file")"; done
+  python3 -B -m "$M.evidence" "$D" --verify
+  sha256sum -c --quiet results/reread-01-SHA256SUMS
+)
 ```
 
 公開表だけからもレポートを復元できる。こちらには計測マシンも生の記録も不要。

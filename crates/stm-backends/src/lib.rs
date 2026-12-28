@@ -14,6 +14,8 @@ pub const SS_REREAD: bool = cfg!(feature = "ss-reread");
 pub const SS_SELECTIVE: bool = cfg!(feature = "ss-selective");
 /// Probe a candidate position in the cell read log on ordered revisits.
 pub const SS_POSITION: bool = cfg!(feature = "ss-position");
+/// Link writes to matching observations and skip impossible pending hits.
+pub const SS_ORDERED: bool = cfg!(feature = "ss-ordered");
 /// Prepare an ordered prefix of version hints for fixed-store loops.
 pub const SS_LOOP_PREFETCH: bool = cfg!(feature = "ss-loop-prefetch");
 /// Experimental grouped index selected for long logs in this build.

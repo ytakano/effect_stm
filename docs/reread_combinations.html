@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SS-STM の再読最適化を組み合わせる | EffectSTM</title>
+<style>:root {
+  color-scheme: light;
+  --ink: #122d38;
+  --quiet: #506674;
+  --ink2: #0e3941;
+  --teal: #006851;
+  --rust: #9f3621;
+  --ochre: #865500;
+  --line: #d2dfdf;
+  --paper: #f4f7f6;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+* { box-sizing: border-box }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 16px/1.8 "Noto Sans JP","Noto Sans CJK JP","Yu Gothic",Meiryo,sans-serif;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+main, .wrap { width: min(calc(100% - 64px), 1160px); margin: auto }
+a { color: #006358; text-decoration-thickness: 1px; text-underline-offset: .2em }
+a:hover { text-decoration-thickness: 2px }
+:focus-visible { outline: 3px solid #d68816; outline-offset: 3px }
+.skip { position: absolute; top: -100px; background: #fff; padding: .8rem }
+.skip:focus { top: 0; z-index: 3 }
+header { color: #fff; background: var(--ink2); padding: 28px 0 44px }
+.mast, nav .wrap, .footline, .flexline {
+  display: flex; gap: 16px; align-items: center; justify-content: space-between; flex-wrap: wrap
+}
+.mast { color: #d2ebe4; padding-bottom: 21px; border-bottom: 1px solid #4d6c70; font-size: .88rem }
+.mast a { color: white }
+.brand { font: 700 1.02rem var(--mono); letter-spacing: .03em }
+h1, h2, h3, p { margin: 0 }
+h1 { font-size: clamp(1.8rem, 3.4vw, 3.1rem); letter-spacing: -.035em; margin: 28px 0 14px; line-height: 1.35 }
+header p { max-width: 56em; color: #e8f5f3; font-size: 1.04rem }
+.eyebrow, .num, .run { font-family: var(--mono); font-size: .85rem; letter-spacing: .04em }
+.eyebrow { display: block; color: #90e6cc; margin-bottom: 10px; font-weight: bold }
+nav { background: #fff; border-bottom: 1px solid var(--line) }
+nav .wrap { justify-content: flex-start; gap: 6px 30px; padding: 13px 0 }
+nav a { font-size: .92rem; text-decoration: none; font-weight: 650; padding: 2px 0 }
+nav a:hover { text-decoration: underline }
+section { scroll-margin-top: 12px; margin-top: 44px }
+h2 { font-size: clamp(1.36rem, 2.3vw, 1.85rem); line-height: 1.5; margin-bottom: 12px; letter-spacing: -.018em }
+h2 .num { color: var(--teal); vertical-align: .18em; margin-right: 13px; border-top: 2px solid; padding-top: 4px }
+h3 { margin: 25px 0 8px; font-size: 1.1rem; line-height: 1.55 }
+p { max-width: 65em }
+p + p { margin-top: .6rem }
+.note, figcaption, .muted { color: var(--quiet); font-size: .9rem }
+.note, figcaption { margin-top: 12px }
+strong { color: #0e5148 }
+code { font: .9em var(--mono); background: #e2ebe9; padding: 2px 4px; border-radius: 3px }
+.box, .scroll, details {
+  background: #fff; border: 1px solid var(--line); border-radius: 10px; margin-top: 18px
+}
+.box { padding: 22px 25px }
+.box > h3:first-child { margin-top: 0 }
+.grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 18px }
+figure { margin: 0 }
+.axis, .bar { position: relative; height: 25px; font: .77rem var(--mono); color: var(--quiet) }
+.axis { margin: 21px 0 0; border-top: 1px solid #b7c7c8 }
+.axis span { position: absolute; top: 6px; transform: translateX(-50%) }
+.axis span:first-child { transform: none }
+.axis span:last-child { transform: translateX(-100%) }
+.bar { background: #f1f5f5; margin-top: 4px; border-radius: 3px }
+.bar i { position: absolute; height: 7px; top: 9px; min-width: 2px; border-radius: 3px; background: #398f87 }
+.bar b { position: absolute; width: 11px; height: 11px; margin-left: -5.5px; border-radius: 50%; top: 7px; background: #113b4b }
+.bar .threshold, .bar .parity { position: absolute; height: 100%; width: 0; border-left: 2px dashed #af632f }
+.bar .parity { border-left: 1px solid #8ea7ac }
+.plot { margin-top: 13px }
+.plot .flexline { gap: 0 12px; font-size: .91rem; font-weight: 550 }
+.interval { white-space: nowrap; font: .86rem var(--mono) }
+.interval small { font-size: .8rem; color: var(--quiet) }
+.scroll { max-width: 100%; overflow: auto; scroll-padding-left: 8rem }
+table { width: 100%; border-spacing: 0; font-size: .91rem; white-space: nowrap; line-height: 1.62 }
+caption { font-size: .96rem; font-weight: 650; text-align: left; padding: 14px; white-space: normal }
+th, td { padding: 10px 13px; border-bottom: 1px solid #e2eaea; text-align: right }
+th { color: var(--ink); background: #edf3f2; font-weight: 600 }
+thead th { font-size: .84rem; vertical-align: bottom }
+th:first-child, td:first-child, .left { text-align: left }
+tbody tr:last-child > * { border-bottom: none }
+tbody th { background: white }
+tbody tr:hover > * { background: #ecf8f4 }
+.sticky th:first-child { position: sticky; z-index: 1; left: 0; border-right: 1px solid #dae3e1 }
+.badge { display: inline-block; padding: 2px .56em; font-weight: 650; font-size: .83rem; border-radius: 4px }
+.pass { color: var(--teal); background: #def2ea }
+.hold { color: var(--ochre); background: #fff1cf }
+.reject { color: var(--rust); background: #ffebe4 }
+.badnum { color: var(--rust); font-weight: 700 }
+.callout { margin-top: 18px; padding: 13px 20px; background: #e4f2ec; border-left: 4px solid var(--teal) }
+ol, ul { padding-left: 1.45rem; margin: 12px 0 }
+li + li { margin-top: .55rem }
+form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end }
+label { display: grid; gap: 3px; color: var(--quiet); font-size: .84rem; font-weight: 600 }
+select, button {
+  border: 1px solid #91a8a7; border-radius: 5px; min-height: 41px; padding: 7px 9px;
+  color: var(--ink); font: inherit; font-size: .92rem; line-height: 1.4; background: #fff
+}
+button { cursor: pointer; border-color: var(--teal); color: var(--teal); font-weight: 600 }
+button:hover { background: #e5f3ef }
+#count { display: block; color: var(--teal); font-weight: 650; margin-top: 12px }
+#matrix { max-height: 75vh; margin-top: 8px }
+#matrix thead th { position: sticky; top: 0; z-index: 2 }
+#matrix thead th:first-child { z-index: 3 }
+#matrix small { display: block }
+#matrix .muted { font-size: .79rem; font-weight: 400 }
+#matrix .metric { font: .88rem/1.6 var(--mono) }
+#matrix .metric small { font-size: .75rem }
+#matrix .primary { border-left: 4px solid var(--teal) }
+#matrix tr:not([hidden]):hover .primary { background: #e4f2ec }
+input[type=range] { width: 100%; accent-color: #006851 }
+.range { margin-top: 12px; grid-template-columns: auto 1fr; align-items: center; gap: 14px; font-size: 1rem }
+#words-label { min-width: 8em; color: var(--teal) }
+.rules li { margin-bottom: 8px }
+summary { cursor: pointer; color: #005f53; font-weight: 650; padding: 14px 18px }
+details[open] { padding: 0 18px 18px }
+details[open] summary { padding-inline: 0 }
+footer { margin-top: 48px; border-top: 1px solid var(--line); padding: 24px 0 42px; font-size: .9rem }
+.files { display: flex; flex-wrap: wrap; gap: 8px 18px; padding-top: 12px; font-size: .9rem }
+[hidden] { display: none !important }
+@media (max-width: 950px) {
+  .grid { grid-template-columns: minmax(0,1fr); gap: 0 }
+  main, .wrap { width: min(calc(100% - 40px), 780px) }
+  nav .wrap { gap: 4px 22px }
+}
+@media (max-width: 620px) {
+  main, .wrap { width: calc(100% - 30px) }
+  header { padding: 22px 0 26px }
+  .mast { gap: 8px; padding-bottom: 16px }
+  h1 { margin-top: 24px }
+  header p { font-size: .97rem }
+  nav .wrap { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px 10px }
+  nav a { font-size: .84rem }
+  section { margin-top: 31px }
+  .box { padding: 16px 14px }
+  .plot .flexline { font-size: .85rem }
+  .interval { font-size: .79rem }
+  .interval small { font-size: .73rem }
+  th, td { padding: 9px 10px; font-size: .83rem }
+  .range { grid-template-columns: 1fr; gap: 5px }
+  form label { flex: 1 1 42%; min-width: 0 }
+  form select { width: 100%; min-width: 0 }
+  .sticky th:first-child { position: static }
+  #matrix th:first-child { max-width: 8rem; white-space: normal }
+}
+@media print {
+  body { background: white; font-size: 10pt }
+  main, .wrap { width: 100% }
+  .scroll, #matrix { overflow: visible; max-height: none }
+  nav, form, .skip, .range input { display: none }
+  section { break-inside: auto }
+  tr, .plot, h2, h3 { break-inside: avoid }
+  th, td, #matrix .metric, #matrix .metric small { white-space: normal; font-size: 7pt; padding: 2px }
+  .sticky th:first-child, #matrix thead th { position: static }
+}
+
+h1 span { display: inline-block }
+header p { text-wrap: balance }
+.key { display: flex; gap: 1rem 4.5rem; margin: 1.4rem 0 0; flex-wrap: wrap }
+.key dt { color: #d2ebe4; font-size: .88rem }
+.key dd { font: bold 2.1rem/1.3 var(--mono); color: #94f1d5; margin: .2rem 0 0 }
+.key dd span { font: 500 1rem sans-serif; margin-left: .3em }
+.axis span { white-space: nowrap }
+.note a { overflow-wrap: anywhere }
+@media (max-width: 620px) {
+  header p { text-wrap: pretty }
+  .key { justify-content: space-between; column-gap: .4rem }
+  .key dt { font-size: .76rem }
+  .key dd { font-size: 1.45rem }
+  .key dd span { font-size: .8rem }
+}
+</style></head>
+<body><a class="skip" href="#results">本文へ</a>
+<header><div class="wrap">
+<div class="mast"><span class="brand">EffectSTM　/　SS-STM</span><span>2026年12月28日　開発用の短時間評価</span>
+<a href="reread_optimization.html">前回の単独評価へ</a></div>
+<h1><span>SS-STM の再読最適化を</span><span>組み合わせる</span></h1>
+<p>3案を併用すると Labyrinth の主条件で処理率と p99 が改善した。
+4通りの組合せすべてで Intruder の処理率と別の迷路での経路確保率が下がったため、併用を見送った。</p>
+<dl class="key"><div><dt>3案併用の処理率</dt><dd>+14.7<span>%</span></dd></div>
+<div><dt>3案併用の p99</dt><dd>−79.2<span>%</span></dd></div>
+<div><dt>全条件へ進んだ案</dt><dd>0<span>／ 4 通り</span></dd></div></dl></div></header>
+<nav aria-label="このページの内容"><div class="wrap"><a href="#results">4通りの比較</a>
+<a href="#quality">経路確保率</a><a href="#synthetic">合成負荷</a><a href="#filter">既読ビット</a><a href="#within">同一バイナリ</a>
+<a href="#all">条件別の判定</a><a href="#method">測定方法</a></div></nav>
+<main>
+<section id="results"><h2><span class="num">01</span>主条件の処理率と p99</h2>
+<p class="note">この報告の「既定」は実験時の基準版を指す。実験後に
+<a href="../plan/reread_optimization.md#採用した2b">2b 単独を採用</a>した。
+STM 呼出の p99 は取引本体、検証、確定や呼出内の再試行を含む。
+呼出外の経路探索や、試行上限後にアプリが再投入するまでの時間は含めない。</p>
+<p>併用4通りで処理率比の中央値が最大だったのは2a＋2b、p99 比が最小だったのは2b＋3a。
+どちらも2位と測定範囲が重なる。主条件は Labyrinth 入力1、セルごとに版を持つ SS-STM、7ワーカー。
+処理率には経路を確保できなかった依頼も含む。p99 は全 STM 呼出の所要時間の99パーセンタイルを表す。
+STAMP ではヒストグラムから推定する。</p>
+<ul><li><strong>2a　重複後の位置補正</strong>　再登場したセルの直後で予測位置を補正し、既読版を再利用する。</li>
+<li><strong>2b　書込み探索の短縮</strong>　直前の読取位置で書込先を照合し、仮書込みがないと分かる探索も省く。</li>
+<li><strong>3a　途中終了に対応した先読み</strong>　途中終了し得るループでは第2反復から版をまとめて採取する。</li></ul>
+<p class="note">2a と2b は同じ読取列を持つ二つのループで既読位置を確認する処理 P を共有する。
+負荷名やワーカー数による切替はない。<a href="../plan/reread_optimization.md">設計と計算量</a></p>
+<div class="grid"><figure class="box"><h3>処理率比　大きいほど速い</h3><div class="axis" aria-hidden="true"><span style="left:0.0%">1.00</span><span style="left:33.33333333333336%">1.10</span><span style="left:66.66666666666664%">1.20</span><span style="left:100.0%">1.30</span></div><div class="plot"><div class="flexline"><span>2a＋2b＋3a</span>
+<span class="interval">1.147 <small>（1.133〜1.175）</small></span>
+</div><div class="bar" aria-hidden="true"><i style="left:44.244%;width:14.000%"></i>
+<b style="left:48.850%"></b></div></div><div class="plot"><div class="flexline"><span>2a＋2b</span>
+<span class="interval">1.220 <small>（1.212〜1.227）</small></span>
+</div><div class="bar" aria-hidden="true"><i style="left:70.646%;width:5.065%"></i>
+<b style="left:73.484%"></b></div></div><div class="plot"><div class="flexline"><span>2a＋3a</span>
+<span class="interval">1.213 <small>（1.199〜1.235）</small></span>
+</div><div class="bar" aria-hidden="true"><i style="left:66.334%;width:12.164%"></i>
+<b style="left:71.067%"></b></div></div><div class="plot"><div class="flexline"><span>2b＋3a</span>
+<span class="interval">1.138 <small>（1.116〜1.163）</small></span>
+</div><div class="bar" aria-hidden="true"><i style="left:38.592%;width:15.828%"></i>
+<b style="left:46.163%"></b></div></div></figure><figure class="box"><h3>全取引 p99 比　小さいほど短い</h3><div class="axis" aria-hidden="true"><span style="left:0.0%">0.00</span><span style="left:25.0%">0.25</span><span style="left:50.0%">0.50</span><span style="left:75.0%">0.75</span><span style="left:100.0%">1.00</span></div><div class="plot"><div class="flexline"><span>2a＋2b＋3a</span>
+<span class="interval">0.208 <small>（0.204〜0.212）</small></span>
+</div><div class="bar" aria-hidden="true"><i style="left:20.443%;width:0.772%"></i>
+<b style="left:20.822%"></b></div></div><div class="plot"><div class="flexline"><span>2a＋2b</span>
+<span class="interval">0.411 <small>（0.400〜0.417）</small></span>
+</div><div class="bar" aria-hidden="true"><i style="left:39.991%;width:1.667%"></i>
+<b style="left:41.116%"></b></div></div><div class="plot"><div class="flexline"><span>2a＋3a</span>
+<span class="interval">0.273 <small>（0.273〜0.283）</small></span>
+</div><div class="bar" aria-hidden="true"><i style="left:27.262%;width:1.029%"></i>
+<b style="left:27.304%"></b></div></div><div class="plot"><div class="flexline"><span>2b＋3a</span>
+<span class="interval">0.204 <small>（0.200〜0.212）</small></span>
+</div><div class="bar" aria-hidden="true"><i style="left:19.989%;width:1.226%"></i>
+<b style="left:20.359%"></b></div></div></figure></div>
+<p class="note">点は既定版に対する6対の比の中央値。線と括弧は最小〜最大。横軸の範囲は指標ごとに異なる。</p>
+<div class="scroll" tabindex="0"><table class="sticky"><caption>主条件は6対、共通する見送り条件は別の12対で再確認</caption><thead><tr><th scope="col">構成</th><th scope="col">主条件の処理率比</th><th scope="col">主条件の p99 比</th><th scope="col">Intruder の処理率比</th><th scope="col">入力0の経路確保率差 pt</th><th scope="col">目安を外れた数</th></tr></thead><tbody><tr><th scope="row">2a＋2b＋3a</th><td>1.147</td><td>0.208</td><td>0.954</td><td>-1.24</td><td>2 / 12</td></tr>
+<tr><th scope="row">2a＋2b</th><td>1.220</td><td>0.411</td><td>0.965</td><td>-1.30</td><td>4 / 12</td></tr>
+<tr><th scope="row">2a＋3a</th><td>1.213</td><td>0.273</td><td>0.964</td><td>-1.68</td><td>4 / 12</td></tr>
+<tr><th scope="row">2b＋3a</th><td>1.138</td><td>0.204</td><td>0.957</td><td>-1.31</td><td>2 / 12</td></tr>
+<tr><th scope="row">既定同士</th><td>1.001</td><td>1.009</td><td>1.000</td><td>+0.08</td><td>—</td></tr></tbody></table></div>
+<p class="note">Intruder は入力1・セル別・5ワーカー。入力0は Labyrinth・セル別・3ワーカー。
+目安を外れた数は主条件1件と回帰確認11件の合計に対する件数。</p>
+<h3>各2案から3案へ、何が変わるか</h3>
+<p>2a＋2b に3aを加えると、p99 は約半分になる一方で、処理率は5.9%下がった。
+依頼あたりの再探索と取引呼出も増えている。個々の長い取引の短縮だけから、依頼全体の処理率は予測できない。</p>
+<div class="scroll" tabindex="0"><table class="sticky"><caption>3案併用 ÷ 各2案。Labyrinth 入力1・セル別・7ワーカーで直接測った各6対</caption><thead><tr><th scope="col">比較元</th><th scope="col">処理率比</th><th scope="col">p99 比</th><th scope="col">確保率差 pt</th><th scope="col">再探索数 / 依頼</th><th scope="col">取引呼出数 / 依頼</th></tr></thead><tbody><tr><th scope="row">2a＋2b</th><td>0.941</td><td>0.511</td><td>+0.635</td><td>0.307 → 0.395</td><td>44.5 → 47.5</td></tr>
+<tr><th scope="row">2a＋3a</th><td>0.936</td><td>0.763</td><td>+0.587</td><td>0.340 → 0.399</td><td>45.6 → 47.7</td></tr>
+<tr><th scope="row">2b＋3a</th><td>1.010</td><td>1.023</td><td>-0.053</td><td>0.402 → 0.392</td><td>47.8 → 47.4</td></tr></tbody></table></div>
+<p class="note">右の2列は各側の中央値。予約に使う格子語は昇順に重複排除されており、
+2b＋3a に2aを加える比較では、重複補正が効く状況はほとんどない。</p>
+<details><summary>P、単独構成、既定同士を含む主条件の比較</summary><div class="scroll" tabindex="0"><table class="sticky"><caption>各構成 ÷ 同じソースから作った既定版。構成ごとに新しい対を測定</caption><thead><tr><th scope="col">構成</th><th scope="col">処理率比</th><th scope="col">p99 比</th><th scope="col">確保率差 pt</th><th scope="col">上限到達率差 pt</th></tr></thead><tbody><tr><th scope="row">既定同士</th><td>1.001</td><td>1.009</td><td>+0.001</td><td>+0.002</td></tr>
+<tr><th scope="row">P</th><td>1.211</td><td>0.527</td><td>+0.003</td><td>+0.071</td></tr>
+<tr><th scope="row">2a</th><td>1.214</td><td>0.491</td><td>+0.001</td><td>+0.068</td></tr>
+<tr><th scope="row">2b</th><td>1.234</td><td>0.413</td><td>+0.051</td><td>+0.042</td></tr>
+<tr><th scope="row">3a</th><td>1.158</td><td>0.862</td><td>+0.009</td><td>+0.020</td></tr>
+<tr><th scope="row">P＋3a</th><td>1.227</td><td>0.282</td><td>+0.111</td><td>+0.001</td></tr>
+<tr><th scope="row">2a＋2b</th><td>1.220</td><td>0.411</td><td>+0.030</td><td>+0.037</td></tr>
+<tr><th scope="row">2a＋3a</th><td>1.213</td><td>0.273</td><td>+0.144</td><td>-0.012</td></tr>
+<tr><th scope="row">2b＋3a</th><td>1.138</td><td>0.204</td><td>+0.656</td><td>+0.035</td></tr>
+<tr><th scope="row">2a＋2b＋3a</th><td>1.147</td><td>0.208</td><td>+0.644</td><td>+0.041</td></tr></tbody></table></div>
+<p class="note">旧試作と異なり、今回は2b単独でも実際の読取位置を渡す。主条件だけで測った対照構成には合否を付けていない。</p></details>
+</section>
+<section id="quality"><h2><span class="num">02</span>毎秒の経路確保数と、依頼ごとの確保率</h2>
+<p>入力0では毎秒の確保件数が14.0%増えたが、確保できた依頼の割合は1.24ポイント低下した。
+同じ時間に完了した依頼の中で、経路を確保できなかった割合が増えている。</p>
+<div class="scroll" tabindex="0"><table class="sticky"><caption>セル別 Labyrinth の3案併用。入力1は7ワーカー、入力0は3ワーカー</caption><thead><tr><th scope="col">入力・構成</th><th scope="col">全依頼 / 秒</th><th scope="col">確保 / 秒</th><th scope="col">確保率</th><th scope="col">p99 ns</th><th scope="col">確保 / 秒の比</th><th scope="col">確保率差 pt</th></tr></thead><tbody><tr><th scope="row">入力1　既定</th><td>73,703</td><td>72,553</td><td>98.44%</td><td>6,911</td><td>—</td><td>—</td></tr>
+<tr><th scope="row">入力1　3案併用</th><td>84,586</td><td>83,812</td><td>99.09%</td><td>1,439</td><td>1.154</td><td>+0.64</td></tr>
+<tr><th scope="row">入力0　既定</th><td>94,285</td><td>57,885</td><td>61.41%</td><td>8,703</td><td>—</td><td>—</td></tr>
+<tr><th scope="row">入力0　3案併用</th><td>109,733</td><td>66,042</td><td>60.21%</td><td>1,695</td><td>1.140</td><td>-1.24</td></tr></tbody></table></div>
+<p class="note">各側の絶対値はそれぞれの中央値。比と差はそれぞれの対で求めてから中央値を取るため、表示した絶対値からの計算とは一致しないことがある。</p>
+<div class="callout">ここでの成功は「経路を確保した依頼」。STM のコミット成功率とは区別する。
+先に確保した経路は後の探索を制約する。並列では完了順序によって結果が変わり得る。
+診断用の1ワーカー・1周では全5モードが入力0で96件中60件、入力1で64件中64件を確保した。</div>
+<p class="note">入力0の3案併用は、12対中の昇順3〜10番で確保率差が−1.52〜−0.87ポイント。
+目安の−1ポイントをまたぐ。Intruder の処理率比は同じ範囲が0.950〜0.954倍で、目安の0.97倍を下回った。</p>
+<details><summary>測定の先後で結果が変わるか</summary><div class="scroll" tabindex="0"><table class="sticky"><caption>再確認の処理率比と確保率差を実行順に分けた中央値。目安未満は各対を数えたもの</caption><thead><tr><th scope="col">構成</th><th scope="col">Intruder 左先</th><th scope="col">右先</th><th scope="col">0.97未満</th><th scope="col">入力0 左先 pt</th><th scope="col">右先 pt</th><th scope="col">−1 pt 未満</th></tr></thead><tbody><tr><th scope="row">2a＋2b＋3a</th><td>0.952</td><td>0.954</td><td>12 / 12</td><td>-0.961</td><td>-1.276</td><td>9 / 12</td></tr>
+<tr><th scope="row">2a＋2b</th><td>0.965</td><td>0.965</td><td>11 / 12</td><td>-1.219</td><td>-1.295</td><td>8 / 12</td></tr>
+<tr><th scope="row">2a＋3a</th><td>0.964</td><td>0.964</td><td>12 / 12</td><td>-1.682</td><td>-1.657</td><td>12 / 12</td></tr>
+<tr><th scope="row">2b＋3a</th><td>0.955</td><td>0.957</td><td>12 / 12</td><td>-1.295</td><td>-1.314</td><td>10 / 12</td></tr>
+<tr><th scope="row">既定同士</th><td>1.000</td><td>1.000</td><td>0 / 12</td><td>+0.101</td><td>+0.039</td><td>0 / 12</td></tr></tbody></table></div>
+<p class="note">左は既定版、右は各候補。既定同士では両方に同じ実行ファイルを使った。
+Intruder では各組合せとも左右どちらを先に測っても中央値が0.97倍を下回った。
+入力0の3案併用は左先で−0.96ポイント、右先で−1.28ポイントと境界をまたいだ。
+各順序は6対ずつで、この内訳は追加の診断に限る。</p></details>
+</section>
+<section id="synthetic"><h2><span class="num">03</span>重複、書込順序、途中終了を分けて調べる</h2>
+<p>1ワーカーで、キーとその参照先を2周読み、2周目に更新する。
+非連続の重複を含むとき、2b＋3a に2aを足すと、位置の命中は5回から96回、
+再検証は8,823項目から87項目になった。速度比は3.376倍だった。</p>
+<div class="scroll" tabindex="0"><table class="sticky"><caption>間接更新64回。3案併用と各比較元の速度比、既定から3案併用への走査項目数の変化</caption><thead><tr><th scope="col">更新順序</th><th scope="col">対既定</th><th scope="col">対2a＋2b</th><th scope="col">対2a＋3a</th><th scope="col">対2b＋3a</th><th scope="col">再検証</th><th scope="col">仮書込み</th><th scope="col">既読との対応</th></tr></thead><tbody><tr><th scope="row">昇順</th><td>8.336</td><td>2.426</td><td>2.290</td><td>0.991</td><td>24,512 → 115</td><td>6,048 → 0</td><td>4,160 → 64</td></tr>
+<tr><th scope="row">降順</th><td>5.146</td><td>1.780</td><td>1.492</td><td>1.005</td><td>24,512 → 115</td><td>6,048 → 4,032</td><td>4,160 → 64</td></tr>
+<tr><th scope="row">シャッフル</th><td>5.094</td><td>1.940</td><td>1.487</td><td>0.993</td><td>24,512 → 115</td><td>6,048 → 3,948</td><td>4,160 → 64</td></tr>
+<tr><th scope="row">非連続の重複</th><td>5.054</td><td>2.167</td><td>1.363</td><td>3.376</td><td>15,392 → 87</td><td>3,088 → 1,056</td><td>1,536 → 32</td></tr>
+<tr><th scope="row">初周のみ打切り</th><td>1.368</td><td>1.021</td><td>1.193</td><td>0.879</td><td>8,132 → 8,128</td><td>6,048 → 0</td><td>4,160 → 64</td></tr></tbody></table></div>
+<p class="note">各6対。初周のみ打切りでも2周目の更新は64回行う。
+降順では2bの省略が効かない参照先が残る。昇順と降順は共に64回の CAS、非連続の重複では32回。
+診断は計時とは別の1要求で行った。</p>
+<details><summary>読取専用の5パターンと4サイズ</summary><div class="scroll" tabindex="0"><table class="sticky"><caption>読取専用。3案併用と既定版の速度比</caption><thead><tr><th scope="col">パターン</th><th scope="col">8語</th><th scope="col">64語</th><th scope="col">256語</th><th scope="col">1,024語</th></tr></thead><tbody><tr><th scope="row">1周</th><td>0.881</td><td>3.823</td><td>3.316</td><td>3.736</td></tr>
+<tr><th scope="row">2周</th><td>1.204</td><td>8.300</td><td>8.229</td><td>9.924</td></tr>
+<tr><th scope="row">間接参照</th><td>1.114</td><td>5.894</td><td>8.287</td><td>9.136</td></tr>
+<tr><th scope="row">重複あり</th><td>1.011</td><td>4.160</td><td>6.217</td><td>7.753</td></tr>
+<tr><th scope="row">初回で打切り</th><td>0.963</td><td>0.967</td><td>0.955</td><td>0.960</td></tr></tbody></table></div>
+<p class="note">打切り条件では最初の反復で終了する。1,024語を指定しても全ては読まない。
+3a はこの条件で版を先取りしないが、境界の判定などは残る。</p></details>
+<h3>初周が短いと、次の予測位置をどう動かすべきか</h3>
+<p>元の2aでは新規追加だけが続くと、同じ既読位置を繰り返し照合する。
+ログの末尾で新規追加に合わせて位置を進めると、打切り後に125項目を省けた。
+ところが追加直後に同じセルを再読すると、元の位置命中が失われ、2,080項目多く調べた。
+既読ビットが0のときだけ照合を省く方法では、打切り後に62項目を省き、直後の再読も維持できた。</p>
+<div class="scroll" tabindex="0"><table class="sticky"><caption>初周の打切り後に予測が外れる場合の追加診断。元の3案併用との速度比と読取ログの探索項目数</caption><thead><tr><th scope="col">条件</th><th scope="col">元版同士</th><th scope="col">末尾を進める</th><th scope="col">ビットで除外</th><th scope="col">元版の項目</th><th scope="col">末尾の項目</th><th scope="col">除外の項目</th></tr></thead><tbody><tr><th scope="row">昇順</th><td>1.000</td><td>1.006</td><td>1.037</td><td>4,224</td><td>4,224</td><td>4,224</td></tr>
+<tr><th scope="row">降順</th><td>1.001</td><td>1.079</td><td>1.099</td><td>6,240</td><td>6,240</td><td>6,240</td></tr>
+<tr><th scope="row">シャッフル</th><td>1.002</td><td>1.088</td><td>1.111</td><td>5,638</td><td>5,638</td><td>5,638</td></tr>
+<tr><th scope="row">非連続の重複</th><td>1.009</td><td>1.005</td><td>1.073</td><td>3,136</td><td>3,136</td><td>3,136</td></tr>
+<tr><th scope="row">初周のみ打切り</th><td>1.001</td><td>1.058</td><td>1.032</td><td>4,223</td><td>4,098</td><td>4,161</td></tr>
+<tr><th scope="row">追加直後の再読</th><td>1.000</td><td>0.675</td><td>1.201</td><td>131</td><td>2,211</td><td>131</td></tr></tbody></table></div>
+<p class="callout">末尾を進めた版は打切り後の更新で1.058倍、追加直後の再読で0.675倍。
+ビットで除外した版はそれぞれ1.032倍、1.201倍だった。走査項目数が同じ負荷でも速度差があるため、
+削減した項目数だけに原因を絞ることはできない。</p>
+<p class="note">各12対。追加直後の再読は、65セルを1個ずつ2回読む反例。上記5条件とは別の読取専用処理。
+既読記録は64ビットで、全ビットが立つと照合を省けない。
+<a href="../bench/applications/combination/tail.md">追加診断の条件</a></p>
+<h3 id="filter">既読ビットで除外する案を同じ基準で選別する</h3>
+<p>合成6条件すべてで元の3案併用を上回ったため、既定版とこの候補を新たにビルドして測った。
+主条件で処理率は15.5%上がり、p99 は81.0%下がった。
+再確認でも Intruder の処理率と入力0の経路確保率が目安を外れた。
+版共有の Labyrinth でも処理率が下がり、p99 が14.3%と25.7%上がった。<strong>この変更も見送った。</strong></p>
+<div class="scroll" tabindex="0"><table class="sticky"><caption>既読ビットで除外した3案併用 ÷ 新しい既定版。主条件と再確認した5条件</caption><thead><tr><th scope="col">負荷・入力</th><th scope="col">方式</th><th scope="col">ワーカー</th><th scope="col">対</th><th scope="col">処理率比</th><th scope="col">p99 比</th><th scope="col">成功差 pt</th><th scope="col">外れた目安</th></tr></thead><tbody><tr><th scope="row">Labyrinth 1</th><td>セル別</td><td>7</td><td>6</td><td>1.155</td><td>0.190</td><td>+0.76</td><td>範囲内</td></tr>
+<tr><th scope="row">private-inc</th><td>版共有</td><td>1</td><td>12</td><td>1.002</td><td>1.000</td><td>—</td><td>範囲内</td></tr>
+<tr><th scope="row">Intruder 1</th><td>セル別</td><td>5</td><td>12</td><td>0.963</td><td>1.000</td><td>+0.00</td><td><span class="badge reject">処理率</span></td></tr>
+<tr><th scope="row">Labyrinth 0</th><td>セル別</td><td>3</td><td>12</td><td>1.162</td><td>0.187</td><td>-1.41</td><td><span class="badge reject">成功割合</span></td></tr>
+<tr><th scope="row">Labyrinth 0</th><td>版共有</td><td>3</td><td>12</td><td>0.968</td><td>1.143</td><td>+1.06</td><td><span class="badge reject">処理率・p99</span></td></tr>
+<tr><th scope="row">Labyrinth 1</th><td>版共有</td><td>7</td><td>12</td><td>0.963</td><td>1.257</td><td>+0.00</td><td><span class="badge reject">処理率・p99</span></td></tr></tbody></table></div>
+<p class="note">初回は既定同士と既定対候補で各12条件、計144対。再確認は各5条件、計120対。
+private-inc は初回0.9699倍で、再確認では目安を満たした。元の3案併用と直接比べたのは合成6条件だけである。
+<a href="../bench/applications/combination/filtered.md">追加選別の手順</a> · <a href="../bench/applications/combination/data/filtered/decisions.csv">全12条件</a></p>
+</section>
+<section id="within"><h2><span class="num">04</span>ビルドを変えずに機能だけ切り替える</h2>
+<p>Intruder は位置照合とループ先読みの生成箇所がなく、書込容量も7である。
+それでも別ビルドでは、処理を振り分ける関数の大きさが既定の9,040バイトから各併用版の694バイトに変わった。
+機能そのものの影響を調べるため、一つの実行ファイルを使ってプロセスごとにモードを変えた。</p>
+<p><strong>全無効から3案併用に切り替えると、主条件では処理率1.160倍、p99 は0.207倍。
+Intruder は処理率0.9997倍で、別ビルドの低下を再現しなかった。</strong>
+入力0では経路確保率が0.925ポイント下がった。初回の選別には別ビルドの結果をそのまま使った。</p>
+<p>同じ2a＋2bに3aを加えても、セル別 Labyrinth の処理率比は入力1・7ワーカーで0.925、
+入力0・3ワーカーで1.033と方向が変わった。両条件とも p99 は約半分になった。
+この2条件は入力とワーカー数が同時に違うため、どちらの影響かは分からない。</p>
+<div class="scroll" tabindex="0"><table class="sticky"><caption>同じ診断バイナリの3案併用 ÷ 左のモード。1実行150 ms、各6対</caption><thead><tr><th scope="col">比較元</th><th scope="col">負荷・入力</th><th scope="col">方式</th><th scope="col">ワーカー</th><th scope="col">処理率比</th><th scope="col">p99 比</th><th scope="col">成功差 pt</th></tr></thead><tbody><tr><th scope="row">3案併用同士</th><td>Labyrinth 1</td><td>セル別</td><td>7</td><td>0.996</td><td>1.011</td><td>-0.003</td></tr>
+<tr><th scope="row">3案併用同士</th><td>Labyrinth 0</td><td>セル別</td><td>3</td><td>0.999</td><td>0.991</td><td>+0.079</td></tr>
+<tr><th scope="row">3案併用同士</th><td>Intruder 1</td><td>セル別</td><td>5</td><td>1.000</td><td>1.000</td><td>+0.000</td></tr>
+<tr><th scope="row">3案併用同士</th><td>K-means 0</td><td>セル別</td><td>3</td><td>0.999</td><td>1.000</td><td>+0.000</td></tr>
+<tr><th scope="row">3案併用同士</th><td>Labyrinth 1</td><td>版共有</td><td>7</td><td>1.000</td><td>1.000</td><td>-0.017</td></tr>
+<tr><th scope="row">全無効</th><td>Labyrinth 1</td><td>セル別</td><td>7</td><td>1.160</td><td>0.207</td><td>+0.614</td></tr>
+<tr><th scope="row">全無効</th><td>Labyrinth 0</td><td>セル別</td><td>3</td><td>1.163</td><td>0.197</td><td>-0.925</td></tr>
+<tr><th scope="row">全無効</th><td>Intruder 1</td><td>セル別</td><td>5</td><td>1.000</td><td>1.000</td><td>+0.000</td></tr>
+<tr><th scope="row">全無効</th><td>K-means 0</td><td>セル別</td><td>3</td><td>1.089</td><td>0.845</td><td>+0.000</td></tr>
+<tr><th scope="row">全無効</th><td>Labyrinth 1</td><td>版共有</td><td>7</td><td>1.002</td><td>1.008</td><td>+0.002</td></tr>
+<tr><th scope="row">2b＋3a</th><td>Labyrinth 1</td><td>セル別</td><td>7</td><td>1.003</td><td>1.011</td><td>-0.077</td></tr>
+<tr><th scope="row">2b＋3a</th><td>Labyrinth 0</td><td>セル別</td><td>3</td><td>1.004</td><td>1.000</td><td>-0.222</td></tr>
+<tr><th scope="row">2a＋2b</th><td>Labyrinth 1</td><td>セル別</td><td>7</td><td>0.925</td><td>0.489</td><td>+0.662</td></tr>
+<tr><th scope="row">2a＋2b</th><td>Labyrinth 0</td><td>セル別</td><td>3</td><td>1.033</td><td>0.519</td><td>-0.129</td></tr>
+<tr><th scope="row">2a＋3a</th><td>Labyrinth 1</td><td>セル別</td><td>7</td><td>0.931</td><td>0.724</td><td>+0.543</td></tr>
+<tr><th scope="row">2a＋3a</th><td>Labyrinth 0</td><td>セル別</td><td>3</td><td>1.016</td><td>0.658</td><td>+0.190</td></tr></tbody></table></div>
+<p class="note">全無効でも各試行の設定読取や生成済みの境界判定は残る。
+Intruder と版共有 Labyrinth は最適化の該当箇所がない対照。ただし2bを含む別ビルドでは、
+書込容量が16未満でもセル別の試行状態に最大番号用のフィールドが加わる。
+K-means は書込容量18で2bの一部が働き得る。
+配置やインライン化の影響をこの実験で個別に定量化することはできない。</p>
+</section>
+<section id="all"><h2><span class="num">05</span>どの条件で選別の目安を外れたか</h2>
+<p>初回に目安を外れた13件のうち、再確認でも12件が残った。いずれの組合せも全条件への採否は変わらなかった。
+初回に既定同士と候補の両方で範囲内だった条件は再確認していないため、見逃し率は分からない。</p>
+<p>各行には選別に使った測定を表示する。12対の行は再確認のみで、最初の6対は
+<a href="../bench/applications/combination/data/medians.csv">全比較の集計表</a>に別に残した。
+処理率と p99 は候補÷既定。成功割合と試行上限到達率は候補から既定を引いた差で、
+単位はパーセントポイント（pt）。短い取引は処理率と p99 だけで選別した。</p>
+<div class="box" id="controls" hidden><form id="filters"><label>組合せ<select name="candidate"><option value="">すべて</option><option value="compact-ordered-prefetch">2a＋2b＋3a</option><option value="compact-ordered">2a＋2b</option><option value="compact-prefetch">2a＋3a</option><option value="ordered-prefetch">2b＋3a</option></select></label><label>負荷<select name="app"><option value="">すべて</option><option value="intruder">Intruder</option><option value="kmeans">K-means</option><option value="labyrinth">Labyrinth</option><option value="read8">read8</option><option value="hot-inc">hot-inc</option><option value="private-inc">private-inc</option></select></label><label>選別<select name="status"><option value="">すべて</option><option value="stop">見送り条件</option><option value="advance">範囲内</option></select></label><button type="reset">絞り込みを解除</button></form><output id="count" aria-live="polite"></output></div><div class="scroll" tabindex="0" id="matrix"><table class="sticky"><caption>選別に使った48件。12対の下段は小さい順に3〜10番の範囲</caption><thead><tr><th scope="col">組合せ</th><th scope="col">負荷・入力</th><th scope="col">方式</th><th scope="col">ワーカー</th><th scope="col">対</th><th scope="col">処理率比</th><th scope="col">p99 比</th><th scope="col">成功差 pt</th><th scope="col">上限差 pt</th><th scope="col">外れた目安</th></tr></thead><tbody><tr data-candidate="compact-ordered-prefetch" data-app="labyrinth" data-status="advance"><th scope="row">2a＋2b＋3a</th><td>Labyrinth 1</td><td>セル別</td><td>7</td><td>6</td><td><span class="metric">1.147</span></td><td><span class="metric">0.208</span></td><td><span class="metric">+0.644</span></td><td><span class="metric">+0.041</span></td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered-prefetch" data-app="hot-inc" data-status="advance"><th scope="row">2a＋2b＋3a</th><td>hot-inc</td><td>版共有</td><td>1</td><td>6</td><td><span class="metric">0.978</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered-prefetch" data-app="private-inc" data-status="advance"><th scope="row">2a＋2b＋3a</th><td>private-inc</td><td>版共有</td><td>1</td><td>6</td><td><span class="metric">0.971</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered-prefetch" data-app="private-inc" data-status="advance"><th scope="row">2a＋2b＋3a</th><td>private-inc</td><td>版共有</td><td>7</td><td>12</td><td><span class="metric">0.979<small>0.944〜1.009</small></span></td><td><span class="metric">1.000<small>1.000〜1.125</small></span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered-prefetch" data-app="read8" data-status="advance"><th scope="row">2a＋2b＋3a</th><td>read8</td><td>版共有</td><td>1</td><td>6</td><td><span class="metric">1.010</span></td><td><span class="metric">0.933</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered-prefetch" data-app="read8" data-status="advance"><th scope="row">2a＋2b＋3a</th><td>read8</td><td>版共有</td><td>7</td><td>6</td><td><span class="metric">1.001</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered-prefetch" data-app="intruder" data-status="stop"><th scope="row">2a＋2b＋3a</th><td>Intruder 1</td><td>セル別</td><td>5</td><td>12</td><td><span class="metric badnum">0.954<small>0.950〜0.954</small></span></td><td><span class="metric">0.980<small>0.979〜1.000</small></span></td><td><span class="metric">+0.000<small>+0.000〜+0.000</small></span></td><td><span class="metric">-0.038<small>-0.043〜-0.032</small></span></td><td><span class="badge reject">処理率</span></td></tr>
+<tr data-candidate="compact-ordered-prefetch" data-app="kmeans" data-status="advance"><th scope="row">2a＋2b＋3a</th><td>K-means 0</td><td>セル別</td><td>1</td><td>6</td><td><span class="metric">1.101</span></td><td><span class="metric">0.850</span></td><td><span class="metric">+0.000</span></td><td><span class="metric">+0.000</span></td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered-prefetch" data-app="kmeans" data-status="advance"><th scope="row">2a＋2b＋3a</th><td>K-means 0</td><td>セル別</td><td>3</td><td>6</td><td><span class="metric">1.101</span></td><td><span class="metric">0.794</span></td><td><span class="metric">+0.000</span></td><td><span class="metric">+0.297</span></td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered-prefetch" data-app="labyrinth" data-status="stop"><th scope="row">2a＋2b＋3a</th><td>Labyrinth 0</td><td>セル別</td><td>3</td><td>12</td><td><span class="metric">1.163<small>1.160〜1.168</small></span></td><td><span class="metric">0.195<small>0.193〜0.195</small></span></td><td><span class="metric badnum">-1.242<small>-1.518〜-0.870</small></span></td><td><span class="metric">-0.095<small>-0.099〜-0.092</small></span></td><td><span class="badge reject">成功割合</span></td></tr>
+<tr data-candidate="compact-ordered-prefetch" data-app="labyrinth" data-status="advance"><th scope="row">2a＋2b＋3a</th><td>Labyrinth 0</td><td>版共有</td><td>3</td><td>6</td><td><span class="metric">0.995</span></td><td><span class="metric">0.955</span></td><td><span class="metric">+0.548</span></td><td><span class="metric">+0.005</span></td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered-prefetch" data-app="labyrinth" data-status="advance"><th scope="row">2a＋2b＋3a</th><td>Labyrinth 1</td><td>版共有</td><td>7</td><td>6</td><td><span class="metric">1.004</span></td><td><span class="metric">0.981</span></td><td><span class="metric">+0.006</span></td><td><span class="metric">-0.000</span></td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered" data-app="labyrinth" data-status="advance"><th scope="row">2a＋2b</th><td>Labyrinth 1</td><td>セル別</td><td>7</td><td>6</td><td><span class="metric">1.220</span></td><td><span class="metric">0.411</span></td><td><span class="metric">+0.030</span></td><td><span class="metric">+0.037</span></td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered" data-app="hot-inc" data-status="advance"><th scope="row">2a＋2b</th><td>hot-inc</td><td>版共有</td><td>1</td><td>6</td><td><span class="metric">1.006</span></td><td><span class="metric">0.944</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered" data-app="private-inc" data-status="advance"><th scope="row">2a＋2b</th><td>private-inc</td><td>版共有</td><td>1</td><td>6</td><td><span class="metric">1.020</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered" data-app="private-inc" data-status="advance"><th scope="row">2a＋2b</th><td>private-inc</td><td>版共有</td><td>7</td><td>6</td><td><span class="metric">1.030</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered" data-app="read8" data-status="advance"><th scope="row">2a＋2b</th><td>read8</td><td>版共有</td><td>1</td><td>6</td><td><span class="metric">1.042</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered" data-app="read8" data-status="advance"><th scope="row">2a＋2b</th><td>read8</td><td>版共有</td><td>7</td><td>6</td><td><span class="metric">1.024</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered" data-app="intruder" data-status="stop"><th scope="row">2a＋2b</th><td>Intruder 1</td><td>セル別</td><td>5</td><td>12</td><td><span class="metric badnum">0.965<small>0.964〜0.967</small></span></td><td><span class="metric">0.969<small>0.959〜0.979</small></span></td><td><span class="metric">+0.000<small>+0.000〜+0.000</small></span></td><td><span class="metric">-0.010<small>-0.026〜+0.001</small></span></td><td><span class="badge reject">処理率</span></td></tr>
+<tr data-candidate="compact-ordered" data-app="kmeans" data-status="advance"><th scope="row">2a＋2b</th><td>K-means 0</td><td>セル別</td><td>1</td><td>6</td><td><span class="metric">1.084</span></td><td><span class="metric">0.875</span></td><td><span class="metric">+0.000</span></td><td><span class="metric">+0.000</span></td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered" data-app="kmeans" data-status="advance"><th scope="row">2a＋2b</th><td>K-means 0</td><td>セル別</td><td>3</td><td>6</td><td><span class="metric">1.080</span></td><td><span class="metric">0.868</span></td><td><span class="metric">+0.000</span></td><td><span class="metric">-0.145</span></td><td>範囲内</td></tr>
+<tr data-candidate="compact-ordered" data-app="labyrinth" data-status="stop"><th scope="row">2a＋2b</th><td>Labyrinth 0</td><td>セル別</td><td>3</td><td>12</td><td><span class="metric">1.126<small>1.120〜1.129</small></span></td><td><span class="metric">0.375<small>0.368〜0.375</small></span></td><td><span class="metric badnum">-1.295<small>-1.478〜-0.996</small></span></td><td><span class="metric">-0.022<small>-0.024〜-0.016</small></span></td><td><span class="badge reject">成功割合</span></td></tr>
+<tr data-candidate="compact-ordered" data-app="labyrinth" data-status="stop"><th scope="row">2a＋2b</th><td>Labyrinth 0</td><td>版共有</td><td>3</td><td>12</td><td><span class="metric badnum">0.963<small>0.962〜0.966</small></span></td><td><span class="metric badnum">1.088<small>1.059〜1.088</small></span></td><td><span class="metric">+0.669<small>+0.595〜+0.990</small></span></td><td><span class="metric">+0.001<small>+0.001〜+0.002</small></span></td><td><span class="badge reject">処理率・p99</span></td></tr>
+<tr data-candidate="compact-ordered" data-app="labyrinth" data-status="stop"><th scope="row">2a＋2b</th><td>Labyrinth 1</td><td>版共有</td><td>7</td><td>12</td><td><span class="metric badnum">0.968<small>0.964〜0.969</small></span></td><td><span class="metric badnum">1.193<small>1.185〜1.222</small></span></td><td><span class="metric">-0.005<small>-0.007〜+0.000</small></span></td><td><span class="metric">-0.009<small>-0.012〜-0.007</small></span></td><td><span class="badge reject">処理率・p99</span></td></tr>
+<tr data-candidate="compact-prefetch" data-app="labyrinth" data-status="advance"><th scope="row">2a＋3a</th><td>Labyrinth 1</td><td>セル別</td><td>7</td><td>6</td><td><span class="metric">1.213</span></td><td><span class="metric">0.273</span></td><td><span class="metric">+0.144</span></td><td><span class="metric">-0.012</span></td><td>範囲内</td></tr>
+<tr data-candidate="compact-prefetch" data-app="hot-inc" data-status="advance"><th scope="row">2a＋3a</th><td>hot-inc</td><td>版共有</td><td>1</td><td>6</td><td><span class="metric">0.998</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-prefetch" data-app="private-inc" data-status="advance"><th scope="row">2a＋3a</th><td>private-inc</td><td>版共有</td><td>1</td><td>6</td><td><span class="metric">0.976</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-prefetch" data-app="private-inc" data-status="advance"><th scope="row">2a＋3a</th><td>private-inc</td><td>版共有</td><td>7</td><td>6</td><td><span class="metric">1.007</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-prefetch" data-app="read8" data-status="advance"><th scope="row">2a＋3a</th><td>read8</td><td>版共有</td><td>1</td><td>6</td><td><span class="metric">0.997</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-prefetch" data-app="read8" data-status="advance"><th scope="row">2a＋3a</th><td>read8</td><td>版共有</td><td>7</td><td>6</td><td><span class="metric">1.001</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="compact-prefetch" data-app="intruder" data-status="stop"><th scope="row">2a＋3a</th><td>Intruder 1</td><td>セル別</td><td>5</td><td>12</td><td><span class="metric badnum">0.964<small>0.963〜0.966</small></span></td><td><span class="metric">1.000<small>0.980〜1.000</small></span></td><td><span class="metric">+0.000<small>+0.000〜+0.000</small></span></td><td><span class="metric">-0.024<small>-0.028〜-0.013</small></span></td><td><span class="badge reject">処理率</span></td></tr>
+<tr data-candidate="compact-prefetch" data-app="kmeans" data-status="advance"><th scope="row">2a＋3a</th><td>K-means 0</td><td>セル別</td><td>1</td><td>6</td><td><span class="metric">1.026</span></td><td><span class="metric">0.950</span></td><td><span class="metric">+0.000</span></td><td><span class="metric">+0.000</span></td><td>範囲内</td></tr>
+<tr data-candidate="compact-prefetch" data-app="kmeans" data-status="advance"><th scope="row">2a＋3a</th><td>K-means 0</td><td>セル別</td><td>3</td><td>6</td><td><span class="metric">1.023</span></td><td><span class="metric">1.029</span></td><td><span class="metric">+0.000</span></td><td><span class="metric">-0.400</span></td><td>範囲内</td></tr>
+<tr data-candidate="compact-prefetch" data-app="labyrinth" data-status="stop"><th scope="row">2a＋3a</th><td>Labyrinth 0</td><td>セル別</td><td>3</td><td>12</td><td><span class="metric">1.152<small>1.151〜1.155</small></span></td><td><span class="metric">0.287<small>0.287〜0.287</small></span></td><td><span class="metric badnum">-1.682<small>-1.747〜-1.478</small></span></td><td><span class="metric">-0.094<small>-0.097〜-0.091</small></span></td><td><span class="badge reject">成功割合</span></td></tr>
+<tr data-candidate="compact-prefetch" data-app="labyrinth" data-status="stop"><th scope="row">2a＋3a</th><td>Labyrinth 0</td><td>版共有</td><td>3</td><td>12</td><td><span class="metric badnum">0.966<small>0.963〜0.969</small></span></td><td><span class="metric badnum">1.059<small>1.059〜1.088</small></span></td><td><span class="metric">+1.115<small>+0.999〜+1.410</small></span></td><td><span class="metric">-0.002<small>-0.003〜-0.001</small></span></td><td><span class="badge reject">処理率・p99</span></td></tr>
+<tr data-candidate="compact-prefetch" data-app="labyrinth" data-status="stop"><th scope="row">2a＋3a</th><td>Labyrinth 1</td><td>版共有</td><td>7</td><td>12</td><td><span class="metric badnum">0.969<small>0.967〜0.972</small></span></td><td><span class="metric badnum">1.222<small>1.200〜1.222</small></span></td><td><span class="metric">+0.001<small>-0.001〜+0.003</small></span></td><td><span class="metric">-0.011<small>-0.016〜-0.007</small></span></td><td><span class="badge reject">処理率・p99</span></td></tr>
+<tr data-candidate="ordered-prefetch" data-app="labyrinth" data-status="advance"><th scope="row">2b＋3a</th><td>Labyrinth 1</td><td>セル別</td><td>7</td><td>6</td><td><span class="metric">1.138</span></td><td><span class="metric">0.204</span></td><td><span class="metric">+0.656</span></td><td><span class="metric">+0.035</span></td><td>範囲内</td></tr>
+<tr data-candidate="ordered-prefetch" data-app="hot-inc" data-status="advance"><th scope="row">2b＋3a</th><td>hot-inc</td><td>版共有</td><td>1</td><td>6</td><td><span class="metric">0.994</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="ordered-prefetch" data-app="private-inc" data-status="advance"><th scope="row">2b＋3a</th><td>private-inc</td><td>版共有</td><td>1</td><td>6</td><td><span class="metric">0.982</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="ordered-prefetch" data-app="private-inc" data-status="advance"><th scope="row">2b＋3a</th><td>private-inc</td><td>版共有</td><td>7</td><td>6</td><td><span class="metric">0.993</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="ordered-prefetch" data-app="read8" data-status="advance"><th scope="row">2b＋3a</th><td>read8</td><td>版共有</td><td>1</td><td>6</td><td><span class="metric">0.982</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="ordered-prefetch" data-app="read8" data-status="advance"><th scope="row">2b＋3a</th><td>read8</td><td>版共有</td><td>7</td><td>6</td><td><span class="metric">0.977</span></td><td><span class="metric">1.000</span></td><td>—</td><td>—</td><td>範囲内</td></tr>
+<tr data-candidate="ordered-prefetch" data-app="intruder" data-status="stop"><th scope="row">2b＋3a</th><td>Intruder 1</td><td>セル別</td><td>5</td><td>12</td><td><span class="metric badnum">0.957<small>0.955〜0.958</small></span></td><td><span class="metric">0.939<small>0.939〜0.939</small></span></td><td><span class="metric">+0.000<small>+0.000〜+0.000</small></span></td><td><span class="metric">-0.077<small>-0.079〜-0.068</small></span></td><td><span class="badge reject">処理率</span></td></tr>
+<tr data-candidate="ordered-prefetch" data-app="kmeans" data-status="advance"><th scope="row">2b＋3a</th><td>K-means 0</td><td>セル別</td><td>1</td><td>6</td><td><span class="metric">1.120</span></td><td><span class="metric">0.825</span></td><td><span class="metric">+0.000</span></td><td><span class="metric">+0.000</span></td><td>範囲内</td></tr>
+<tr data-candidate="ordered-prefetch" data-app="kmeans" data-status="advance"><th scope="row">2b＋3a</th><td>K-means 0</td><td>セル別</td><td>3</td><td>6</td><td><span class="metric">1.119</span></td><td><span class="metric">0.890</span></td><td><span class="metric">+0.000</span></td><td><span class="metric">-0.520</span></td><td>範囲内</td></tr>
+<tr data-candidate="ordered-prefetch" data-app="labyrinth" data-status="stop"><th scope="row">2b＋3a</th><td>Labyrinth 0</td><td>セル別</td><td>3</td><td>12</td><td><span class="metric">1.161<small>1.154〜1.163</small></span></td><td><span class="metric">0.191<small>0.191〜0.191</small></span></td><td><span class="metric badnum">-1.314<small>-1.448〜-1.068</small></span></td><td><span class="metric">-0.094<small>-0.097〜-0.090</small></span></td><td><span class="badge reject">成功割合</span></td></tr>
+<tr data-candidate="ordered-prefetch" data-app="labyrinth" data-status="advance"><th scope="row">2b＋3a</th><td>Labyrinth 0</td><td>版共有</td><td>3</td><td>6</td><td><span class="metric">1.009</span></td><td><span class="metric">1.000</span></td><td><span class="metric">-0.646</span></td><td><span class="metric">-0.004</span></td><td>範囲内</td></tr>
+<tr data-candidate="ordered-prefetch" data-app="labyrinth" data-status="advance"><th scope="row">2b＋3a</th><td>Labyrinth 1</td><td>版共有</td><td>7</td><td>6</td><td><span class="metric">0.996</span></td><td><span class="metric">1.009</span></td><td><span class="metric">+0.001</span></td><td><span class="metric">+0.011</span></td><td>範囲内</td></tr></tbody></table></div>
+<p class="note">短い取引は1セル1群。表示の丸め前に判定した。3案併用の private-inc・7ワーカーは
+初回0.911倍から再確認0.979倍に戻り、既定同士の再確認は0.973倍だった。</p>
+</section>
+<section id="method"><h2><span class="num">06</span>測定方法と再現用の記録</h2>
+<ol class="rules"><li>Ryzen 9 5900HX の HX90 で測定。制御は CPU 0、実行は CPU 2〜14 の偶数番号。
+共有操作は SeqCst、版は64ビット、1要求の上限は初回を含め8試行。STAMP の基準時計は HPET。</li>
+<li>初回は左右の順を交替して各6対。STAMP は1実行150 ms、短い取引はワーカーあたり20万要求。
+処理率と全取引の p99 は別に測る。STAMP の p99 は全件を数え、該当する階級の上端と実測最大値の小さい方を使う。
+短い取引では全件から順位にあたる値を選ぶ。</li>
+<li>処理率比は主条件で1.05以上、他で0.97以上、p99 比は1.05以下を目安とした。
+STAMP は成功割合が−1ポイント以上、上限到達率が＋1ポイント以下という目安も設けた。</li>
+<li>既定同士または既定対候補で目安を外れた条件を両比較とも新たな12対で再確認し、STAMP は各2秒に延ばした。
+既定同士の再確認が目安を外れた場合は保留する。各2案と3案の直接比較は寄与を調べるための6対で終えた。
+初回と再確認は合算せず、中央値で選別した。3〜10番の範囲はばらつきの参考であり、
+複数条件や繰り返しの選別について補正していない。</li></ol>
+<p>全60条件での正式評価は行っていない。同じ実行ファイルによる診断と初周打切りの追加実験は、
+選別を終えた後に行った。無線と配送は今回の測定対象から外した。</p>
+<details><summary>メモリ使用量と実行ファイルの大きさ</summary><div class="scroll" tabindex="0"><table class="sticky"><caption>セル別の SS-STM で測ったバイト数。固定プローブは読取容量648、書込容量216</caption><thead><tr><th scope="col">対象</th><th scope="col">既定</th><th scope="col">3案併用</th><th scope="col">増減</th></tr></thead><tbody><tr><th scope="row">共有ストア</th><td>32,776</td><td>32,776</td><td>+0</td></tr>
+<tr><th scope="row">ワーカーごとの作業領域</th><td>22,480</td><td>22,480</td><td>+0</td></tr>
+<tr><th scope="row">試行状態</th><td>64</td><td>72</td><td>+8</td></tr>
+<tr><th scope="row">固定プローブのスタック</th><td>45,072</td><td>45,124</td><td>+52</td></tr>
+<tr><th scope="row">1,024語の間接読取のスタック</th><td>49,640</td><td>49,764</td><td>+124</td></tr>
+<tr><th scope="row">実行ファイルの .text</th><td>9,489,991</td><td>9,523,271</td><td>+33,280</td></tr></tbody></table></div>
+<p class="note">スタックは GDB で観測した高水位。プローブ自身の処理を含み、最悪値の保証には使えない。
+10構成、4種類のログ容量、2方式の対応する条件で、ストアと作業領域の大きさは変わらなかった。
+<a href="../bench/applications/combination/data/resources/footprint.csv">全構成の測定値</a></p></details>
+<div class="files"><a href="../bench/applications/combination/README.md">実装と再現手順</a><a href="../bench/applications/combination/protocol.md">選別の基準</a>
+<a href="../bench/applications/combination/verification.md">検証記録</a>
+<a href="../bench/applications/combination/data/pairs.csv">最初の比較624対</a><a href="../bench/applications/combination/data/decisions.csv">条件別の判定</a>
+<a href="../bench/applications/combination/data/stamp.csv">STAMP の絶対値</a><a href="../bench/applications/combination/data/updates.csv">間接更新</a>
+<a href="../bench/applications/combination/data/within/pairs.csv">切替の96対</a><a href="../bench/applications/combination/data/tail.csv">末尾の追加実験</a>
+<a href="../bench/applications/combination/data/filtered/pairs.csv">既読ビットの264対</a><a href="../bench/applications/combination/data.sha256">集計表の SHA-256</a></div>
+</section>
+</main>
+<footer><div class="wrap footline"><span class="run">EffectSTM / ss-combination-01</span>
+<a href="#results">4通りの比較に戻る</a></div></footer>
+<script>
+(() => {
+  "use strict";
+  const form = document.getElementById("filters");
+  const rows = Array.from(document.querySelectorAll("#matrix tbody tr"));
+  const count = document.getElementById("count");
+  function apply() {
+    const fields = Array.from(form.querySelectorAll("select"));
+    let n = 0;
+    for (const row of rows) {
+      row.hidden = fields.some(f => f.value && row.dataset[f.name] !== f.value);
+      if (!row.hidden) n++;
+    }
+    count.textContent = n ? n + " 件を表示 ／ 全 " + rows.length + " 件" : "該当する条件はありません";
+  }
+  form.addEventListener("change", apply);
+  form.addEventListener("reset", () => queueMicrotask(apply));
+  document.getElementById("controls").hidden = false;
+  apply();
+})();
+</script></body></html>

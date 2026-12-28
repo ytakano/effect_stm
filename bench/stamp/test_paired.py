@@ -91,7 +91,7 @@ class Paired(unittest.TestCase):
             with self.subTest(key=key):
                 right = self.builds["right"]
                 right.update(reread=False, **dict.fromkeys(schedule.READ_FEATURES, False))
-                right[key] = True
+                right.update(dict.fromkeys(schedule.READ_OPTIONS[key], True))
                 p.check_builds(key, self.builds)
                 self.assertEqual(p.features(right), ["stm-backends/" + feature])
                 cases = schedule.paired_groups(key, 12)[0]
@@ -101,9 +101,24 @@ class Paired(unittest.TestCase):
                 row["details"][key] = False
                 with self.assertRaisesRegex(ValueError, "read setting"):
                     p.check_row(row, right)
-                right[next(k for k in schedule.READ_FEATURES if k != key)] = True
+                right[next(k for k in schedule.READ_FEATURES if not right[k])] = True
                 with self.assertRaisesRegex(ValueError, "candidate"):
                     p.check_builds(key, self.builds)
+
+    def test_ordered_requires_position_and_only_its_own_cargo_feature(self):
+        right = self.builds["right"]
+        right.update(reread=False, ordered=True, position=True)
+        self.assertEqual(p.features(right), ["stm-backends/ss-ordered"])
+        with self.assertRaisesRegex(ValueError, "candidate"):
+            p.check_builds("position", self.builds)
+        for bad in (dict(position=False), dict(selective=True), dict(prefetch=True),
+                    dict(reread=True), dict(index="hints")):
+            with self.subTest(bad=bad):
+                candidate = dict(right, **bad)
+                with self.assertRaises(ValueError):
+                    p.features(candidate)
+                with self.assertRaises(ValueError):
+                    p.check_builds("ordered", dict(self.builds, right=candidate))
 
     def test_strict_side_hash_input_reset_and_effective_path(self):
         cases = self.cases

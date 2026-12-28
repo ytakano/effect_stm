@@ -353,11 +353,13 @@ fn record_backend(d: &mut serde_json::Value, (groups, words): (usize, usize)) {
     d["build_selective"] = json!(stm_backends::SS_SELECTIVE);
     d["build_position"] = json!(stm_backends::SS_POSITION);
     d["build_prefetch"] = json!(stm_backends::SS_LOOP_PREFETCH);
+    d["build_ordered"] = json!(stm_backends::SS_ORDERED);
     d["build_index"] = json!(stm_backends::SS_INDEX);
     d["reread"] = json!(groups == 0 && stm_backends::SS_REREAD);
     d["selective"] = json!(groups == 0 && stm_backends::SS_SELECTIVE);
     d["position"] = json!(groups == 0 && stm_backends::SS_POSITION);
     d["prefetch"] = json!(groups == 0 && stm_backends::SS_LOOP_PREFETCH);
+    d["ordered"] = json!(groups == 0 && stm_backends::SS_ORDERED);
     if d.get("index").is_none() {
         d["index"] = json!("none");
     }
@@ -372,17 +374,21 @@ fn selective_reads_follow_the_effective_backend() {
     assert_eq!(details["build_selective"], stm_backends::SS_SELECTIVE);
     assert_eq!(details["build_position"], stm_backends::SS_POSITION);
     assert_eq!(details["build_prefetch"], stm_backends::SS_LOOP_PREFETCH);
+    assert_eq!(details["build_ordered"], stm_backends::SS_ORDERED);
     assert_eq!(details["selective"], stm_backends::SS_SELECTIVE);
     assert_eq!(details["position"], stm_backends::SS_POSITION);
     assert_eq!(details["prefetch"], stm_backends::SS_LOOP_PREFETCH);
+    assert_eq!(details["ordered"], stm_backends::SS_ORDERED);
     record_backend(&mut details, (1, 2));
     assert_eq!(details["backend"], "ss-grouped");
     assert_eq!(details["build_selective"], stm_backends::SS_SELECTIVE);
     assert_eq!(details["build_position"], stm_backends::SS_POSITION);
     assert_eq!(details["build_prefetch"], stm_backends::SS_LOOP_PREFETCH);
+    assert_eq!(details["build_ordered"], stm_backends::SS_ORDERED);
     assert_eq!(details["selective"], false);
     assert_eq!(details["position"], false);
     assert_eq!(details["prefetch"], false);
+    assert_eq!(details["ordered"], false);
 }
 
 fn run(case: &Case, env: &Env) -> Result<Row> {
@@ -459,6 +465,7 @@ pub(super) fn command(args: &[String]) -> Result<()> {
             "selective": stm_backends::SS_SELECTIVE,
             "position": stm_backends::SS_POSITION,
             "prefetch": stm_backends::SS_LOOP_PREFETCH,
+            "ordered": stm_backends::SS_ORDERED,
             "index": stm_backends::SS_INDEX,
         }));
     }

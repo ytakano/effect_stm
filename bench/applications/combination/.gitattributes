@@ -1,0 +1,3 @@
+# The final empty line is context in a measured unified diff. Trimming it
+# corrupts the last hunk. The applied source is checked by git apply.
+experiment.patch whitespace=-blank-at-eof

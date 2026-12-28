@@ -56,8 +56,10 @@ fn main() {
             };
             let plain = count("read");
             let sel = count("read_revisit");
-            let pos = count("read_revisit_next");
+            let pos = count("read_revisit_at") + count("read_revisit_next");
             let pref = count("prefetch_loop");
+            let writes = count("write_revisit");
+            assert_eq!(writes, usize::from(app == "labyrinth" && name == "reserve"));
             println!("{app},{name},{plain},{sel},{pos},{pref}");
             let expected = match (app, name.as_str()) {
                 ("vacation", "reserve") => (2, 0, 0),

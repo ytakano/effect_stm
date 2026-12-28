@@ -432,11 +432,36 @@ pub trait Attempt: Sized {
         self.read_revisit(slot)
     }
 
+    /// Like [`Self::read_revisit_next`], optionally reporting the actual
+    /// position of this shared read in the active log for [`Self::write_revisit`].
+    /// Always overwrite `last`. Set it to `usize::MAX` on error, on a pending
+    /// write hit, or when no position is available. A duplicate can be far
+    /// behind the prediction in `cursor`.
+    #[inline]
+    fn read_revisit_at(
+        &mut self,
+        slot: usize,
+        cursor: &mut usize,
+        last: &mut usize,
+    ) -> Result<u32, Fault> {
+        *last = usize::MAX;
+        self.read_revisit_next(slot, cursor)
+    }
+
     /// Buffers a write, replacing any earlier write to this slot while
     /// retaining the obligation to validate any earlier shared read.
     /// Return [`Fault::WriteFull`] for a new slot beyond capacity and
     /// [`Fault::OutOfBounds`] for any slot outside the store without panicking.
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault>;
+
+    /// Buffers a write with a hint about an earlier shared read. Accept any
+    /// position, including `usize::MAX`. Check the active read prefix and slot
+    /// before using the hint. All [`Self::write`] guarantees apply on both hits
+    /// and misses.
+    #[inline]
+    fn write_revisit(&mut self, slot: usize, value: u32, _position: usize) -> Result<(), Fault> {
+        self.write(slot, value)
+    }
 
     /// Publishes all writes atomically or discards them all on failure.
     /// Complete all fallible checks before writing the first shared value.

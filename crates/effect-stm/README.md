@@ -84,6 +84,26 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 既定機能を無効にするライブラリでは、他の依存が `version32` を有効にしても
 `Tl2` を使えるよう、上の例のように `version64` を明示してください。
 
+### セル別 SS-STM のログ探索
+
+既定の `ss-ordered` はセル別 SS-STM で、同じ順序で配列を読む2つのループのうち、
+2周目の読取と書込みでログ位置を照合します。重複や途中終了で位置がずれても、
+有効な範囲とセル番号が一致する場合にだけその項目を使います。
+書込容量が16以上の取引では、仮書込み済みの最大セル番号より大きい番号の探索も省きます。
+どちらもワーカー数や入力に依存する設定は不要です。
+
+版共有の自動選択は従来どおりです。実際に版を共有するストアは独自のログを使います。
+セル別の探索だけを以前の設定に戻すには、次のように指定します。
+
+```toml
+effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["ss-stm", "version64", "version-groups"] }
+```
+
+別の依存元で同じバックエンドの `ss-ordered` を有効にすると Cargo が機能を統合します。
+既定機能を外して2bを使う場合は、必要な版幅と `ss-ordered` を指定してください。
+`ss-ordered` は `ss-stm` を含みます。
+[ログ探索と検証の詳細](../stm-backends/README.md#セル別版の再読と書込み)も参照してください。
+
 ### 版共有の既定値と無効化
 
 64ビット版 SS-STM の `new()`、`with_initial(...)`、`builder()` は既定で
@@ -106,12 +126,13 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 ビルダーでは最後の指定が有効です。予算、条件待機と委譲の設定は保持します。
 `Stm::<B>` でバックエンドを直接指定する低水準 API は従来どおりです。
 
-Cargo で一括して無効化するには、既定機能を外し、必要な機能だけを指定します。
+Cargo で版共有を一括して無効化するには、既定機能を外し、必要な機能だけを指定します。
+下の例ではセル別版の `ss-ordered` を維持します。
 別の依存元が同じ `effect-stm` の `version-groups` を有効にすると Cargo が機能を統合するため、
 必ず各語を独立させたいストアには上記の明示的な無効化を使います。
 
 ```toml
-effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["ss-stm", "version64"] }
+effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["ss-ordered", "version64"] }
 ```
 
 ### 版管理語の幅を選ぶ

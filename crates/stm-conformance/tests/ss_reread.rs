@@ -3,7 +3,7 @@
 
 use stm::{Error, Policy};
 use stm_backends::{
-    SS_LOOP_PREFETCH, SS_POSITION, SS_REREAD, SS_SELECTIVE, SsStmWithCounters as B,
+    SS_LOOP_PREFETCH, SS_ORDERED, SS_POSITION, SS_REREAD, SS_SELECTIVE, SsStmWithCounters as B,
 };
 
 stm::stm_module! {
@@ -81,7 +81,7 @@ fn aliases_need_one_entry_even_on_a_predicted_first_read() {
 #[test]
 fn failed_second_pass_discards_pending_writes_and_reuses_the_same_log() {
     let db = tx::Stm::<B>::with_layout(tx::Layout::fixed(INITIAL)).unwrap();
-    let mut cx = tx::Context::<_, 8, 4>::new();
+    let mut cx = tx::Context::<_, 10, 4>::new();
     let call = |n, delta| {
         tx::change::bind(
             &db,
@@ -94,7 +94,8 @@ fn failed_second_pass_discards_pending_writes_and_reuses_the_same_log() {
     };
     for (n, delta, fault) in [
         (9, 0, Error::OutOfBounds),
-        (5, 1, Error::ReadFull),
+        (6, 1, Error::ReadFull),
+        (5, 1, Error::WriteFull),
         (4, u32::MAX - 13, Error::Arithmetic),
     ] {
         let report = call(n, delta).run(&mut cx, policy());
@@ -156,11 +157,56 @@ fn duplicate_keys_shift_the_cursor_and_buffered_values_still_win() {
     // After that, positions are wrong until the end of the second pass.
     assert_eq!((d.slot_first, d.slot_hits), (7, 8));
     assert_eq!(d.position_hits, if SS_POSITION { 3 } else { 0 });
+    // Even the two later misses report the actual positions for linking.
+    assert_eq!(d.link.entries, if SS_ORDERED { 3 } else { 2 + 5 + 7 });
     let mut expected = initial;
     expected[10] += 4;
     expected[15] += 2;
     expected[8] += 2;
     assert_eq!(db.into_values(), expected);
+}
+
+#[test]
+fn pending_scans_depend_on_write_capacity_and_destination_order() {
+    // Each iteration visits the key, reads the table and writes the table.
+    // Without a shortcut all three operations scan every previous write.
+    const PER_ACCESS: u64 = 1 + 2 + 3;
+    const FULL: u64 = 3 * PER_ACCESS;
+
+    fn check<const W: usize>(keys: [u32; 4], ordered_scans: u64) {
+        let mut initial = INITIAL;
+        initial[3] = 3;
+        initial[8..12].copy_from_slice(&keys);
+        let db = tx::Stm::<B>::with_layout(tx::Layout::fixed(initial)).unwrap();
+        let mut cx = tx::Context::<_, 8, W>::new();
+        // Keep keys above every destination so only descending table accesses
+        // require a pending scan once the maximum slot is tracked.
+        let call = tx::change::bind(
+            &db,
+            db.values().slice(8).unwrap(),
+            db.values().slice(0).unwrap(),
+            4,
+            1,
+        )
+        .unwrap();
+        assert_eq!(call.run(&mut cx, policy()).result, Ok(20));
+        let scans = cx.scan_details().unwrap();
+        assert_eq!(
+            scans.pending.entries,
+            if SS_ORDERED { ordered_scans } else { FULL }
+        );
+        assert_eq!(
+            scans.link.entries,
+            if SS_ORDERED { 4 } else { 2 + 4 + 6 + 8 }
+        );
+        for word in &mut initial[..4] {
+            *word += 1;
+        }
+        assert_eq!(db.into_values(), initial);
+    }
+    check::<15>([0, 1, 2, 3], FULL);
+    check::<16>([0, 1, 2, 3], 0);
+    check::<16>([3, 2, 1, 0], 2 * PER_ACCESS);
 }
 
 #[test]
@@ -188,6 +234,8 @@ fn an_early_exit_can_turn_a_predicted_revisit_into_a_new_observation() {
     let d = cx.scan_details().unwrap();
     assert_eq!((d.slot_first, d.slot_hits), (6, 4));
     assert_eq!(d.position_hits, if SS_POSITION { 4 } else { 0 });
+    // The third destination is a new observation on the second pass.
+    assert_eq!(d.link.entries, if SS_ORDERED { 3 } else { 2 + 4 + 6 });
     let mut expected = initial;
     for i in [2, 4, 7] {
         expected[8 + i] += 1;

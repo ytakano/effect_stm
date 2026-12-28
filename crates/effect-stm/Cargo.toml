@@ -7,12 +7,13 @@ publish.workspace = true
 description = "Bounded software transactional memory with a checked transaction DSL"
 
 [features]
-default = ["ss-stm", "version64", "version-groups"]
+default = ["ss-stm", "ss-ordered", "version64", "version-groups"]
 alloc = ["dep:stm-alloc"]
 std = ["dep:stm-host", "delegation", "stm-delegation/std"]
 delegation = ["alloc", "dep:stm-delegation"]
 
 ss-stm = ["stm-backends/ss-stm"]
+ss-ordered = ["ss-stm", "stm-backends/ss-ordered"]
 version-groups = ["ss-stm", "stm/version-groups", "stm-backends/version-groups"]
 global = ["stm-backends/global-try"]
 tl2 = ["stm-backends/tl2-bounded"]

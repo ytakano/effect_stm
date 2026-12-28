@@ -104,6 +104,10 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
 通常版の処理率を上回りました。7ワーカーの定常 Deque や、2ワーカーで非同期待機と委譲を併用した List では
 p99 が延びました。[無効化を検討する条件と再現手順](bench/ss-stm/defaults.md)も参照してください。
 
+`effect-stm` はセル別 SS-STM で、既読位置を書込みでも照合する
+[`ss-ordered`（2b）](crates/effect-stm/README.md#セル別-ss-stm-のログ探索)を既定で有効にします。
+版共有の推論や既存の取引 API の使い方は変わりません。
+
 [要求委譲](crates/stm-delegation/README.md)を有効にすると、
 競合した要求の残りの試行を同じストアの別ワーカーに委譲できます。
 [非同期の要求委譲](docs/async_delegation.md)では、Tokio のタスクから
@@ -143,15 +147,28 @@ Linux の短縮試験では、[既存3方式の120行](bench/smoke.toml)、[全7
 **[SS-STM の再読とログ探索を STAMP で評価した結果](docs/local_search_optimization.html)** では、
 同じ方式の現行版と試作を24対ずつ比較しました。Labyrinth の入力1・7ワーカーでは、
 セル別版で再読時の全体再検証を省くと処理率は1.184倍、版共有版で長いログに索引を付けると0.943倍でした。
-STAMP 48条件と短い取引12条件で両案に回帰があり、既定の動作を維持しています。
+STAMP 48条件と短い取引12条件で両案に回帰があり、この2案の既定化を見送りました。
 [判定条件](bench/applications/optimization/scope.md)と[再集計の手順](bench/applications/optimization/README.md)を掲載しています。
 
 **[セル別 SS-STM の再読とループ先読みの評価結果](docs/reread_optimization.html)** では、
 Labyrinth の入力1・7ワーカーで、選択的な再読が既定版の1.139倍になりました。
-全60条件のうち10条件で回帰したため既定設定を維持しました。
+全60条件のうち10条件で回帰したため、選択的な再読の既定化を見送りました。
 [開発用の選別](bench/applications/reread/screening.md)では、位置照合とループ先読み、追加の3試作を調べました。
 同じ実行ファイルで2反復目以降の先読みをオンにすると、同じ主条件でオフ時の1.160倍になりました。
 [設計と計算量](plan/reread_optimization.md)と[検証・再現の手順](bench/applications/reread/README.md)を掲載しています。
+
+**[セル別 SS-STM に採用した2bの短時間評価](bench/applications/reread/ordered/README.md)** では、
+Labyrinth 入力1・7ワーカーで旧設定に比べて処理率が22.2%向上し、STM 呼出の p99 が58.5%短縮しました。
+並列効率の差は+6.60ポイントです。主条件と過去の回帰11条件のうち、8条件が目安内でした。
+セル別の入力0で経路確保率が下がり、版共有の2条件で処理率と p99 が悪化しました。短い取引の1条件は判断を保留しました。
+
+**[採用前に追加3案を組み合わせた短時間評価](docs/reread_combinations.html)** では、
+重複後の位置補正、書込み探索の短縮、途中終了に対応した先読みを組み合わせました。
+Labyrinth 入力1・7ワーカーでの3案併用は、既定版に対して処理率が1.147倍、全取引の p99 が0.208倍でした。
+併用4通りとも Intruder の処理率と Labyrinth 入力0の経路確保率が選別の目安を外れ、全条件への展開を見送りました。
+同じ主条件で2b単独の処理率は1.234倍、STM 呼出の p99 は0.413倍でした。
+この p99 は取引本体と呼出内の再試行を含みます。
+[実験用の差分と測定手順](bench/applications/combination/README.md)を掲載しています。
 
 **[Honeycomb と確率的グラフ書き換えの実測結果](docs/application_results.html)** では、
 上流のメッシュ改善処理、逐次版と同じ抽選結果を保つ並列化、MØD・KaSim との比較を扱います。

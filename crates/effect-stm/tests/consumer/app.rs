@@ -83,7 +83,33 @@ stm_module! {
     }
 }
 
+fn check_write_position() {
+    use ledger::{Attempt, backends::SsStmWithCounters as B};
+
+    let db = B::init([3, 7]);
+    let mut scratch = B::scratch::<2, 1>();
+    let mut tx = B::begin(&db, &mut scratch).unwrap();
+    assert_eq!(tx.read(0), Ok(3));
+    assert_eq!(tx.read(1), Ok(7));
+    let mut cursor = 1;
+    let mut last = usize::MAX;
+    assert_eq!(tx.read_revisit_at(1, &mut cursor, &mut last), Ok(7));
+    tx.write_revisit(1, 8, last).unwrap();
+    tx.commit().unwrap();
+    // The default build probes the matching entry directly. The explicit
+    // feature set without ss-ordered searches from the start of the log.
+    let scans = B::scan_details(&scratch).unwrap();
+    let expected = if cfg!(feature = "default") {
+        (1, 1)
+    } else {
+        (0, 2)
+    };
+    assert_eq!((scans.position_hits, scans.link.entries), expected);
+    assert_eq!(B::into_values(db), [3, 8]);
+}
+
 fn main() {
+    check_write_position();
     let inferred: ledger::DefaultStm<totals::Initial> = totals::new().unwrap();
     let _: &ledger::GroupedStm<totals::Initial> = &inferred;
     let plain: totals::Stm<SsStm> = totals::new_ungrouped().unwrap();

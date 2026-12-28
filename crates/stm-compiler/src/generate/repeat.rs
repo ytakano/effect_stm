@@ -186,14 +186,18 @@ impl Frame<'_> {
             .collect()
     }
 
-    fn rhs(&self, expr: Expression, ty: Type, revisit: bool) -> TokenStream {
+    fn rhs(&self, expr: Expression, ty: Type, revisit: bool, save_position: bool) -> TokenStream {
         let operand = |v| self.operand(v);
         match expr {
             // Local slots can only address u32 arrays, never node references.
             Expression::ReadAt(r) => {
                 let reg = self.register(r);
                 if let Some(cursor) = self.cursor {
-                    quote!(Attempt::read_revisit_next(_tx, #reg, &mut #cursor)?)
+                    if save_position {
+                        quote!(Attempt::read_revisit_at(_tx, #reg, &mut #cursor, &mut _last_read)?)
+                    } else {
+                        quote!(Attempt::read_revisit_next(_tx, #reg, &mut #cursor)?)
+                    }
                 } else {
                     revisit::read(revisit, quote!(#reg))
                 }
@@ -222,7 +226,15 @@ impl Frame<'_> {
 
     fn steps(&self, steps: &[Step], reads: &mut revisit::Reads) -> TokenStream {
         let mut code = TokenStream::new();
-        for step in steps {
+        // Only a paired second pass with a later array write needs a position.
+        // The next prediction can be far ahead of the actual read on duplicates.
+        let last_write = self.cursor.and_then(|_| {
+            steps
+                .iter()
+                .rposition(|step| matches!(step, Step::WriteAt(..)))
+        });
+        let mut has_position = false;
+        for (index, step) in steps.iter().enumerate() {
             // Calls and nested loops charge only inside the callee or loop.
             if !matches!(step, Step::Call { .. } | Step::Repeat { .. }) {
                 code.extend(quote!(if METERED {
@@ -234,8 +246,14 @@ impl Frame<'_> {
                     let slot = self.allocation.slot(*dst);
                     let dest = self.slot(slot);
                     let revisit = reads.record(*dst, *expr);
-                    let rhs = self.rhs(*expr, self.allocation.types()[slot], revisit);
-                    quote!(#dest = #rhs;)
+                    let save_position = matches!(expr, Expression::ReadAt(_))
+                        && last_write.is_some_and(|end| index < end);
+                    let init = (save_position && !has_position)
+                        .then(|| quote!(let mut _last_read = primitive::usize::MAX;));
+                    has_position |= save_position;
+                    let rhs =
+                        self.rhs(*expr, self.allocation.types()[slot], revisit, save_position);
+                    quote!(#init #dest = #rhs;)
                 }
                 Step::Call { dst, helper, args } => {
                     let dest = self.register(*dst);
@@ -249,7 +267,11 @@ impl Frame<'_> {
                 }
                 Step::WriteAt(r, v) => {
                     let (slot, v) = (self.register(*r), self.operand(*v));
-                    quote!(Attempt::write(_tx, #slot, #v)?;)
+                    if has_position {
+                        quote!(Attempt::write_revisit(_tx, #slot, #v, _last_read)?;)
+                    } else {
+                        quote!(Attempt::write(_tx, #slot, #v)?;)
+                    }
                 }
                 Step::BreakIf(condition) => {
                     let test = self.operand(*condition);

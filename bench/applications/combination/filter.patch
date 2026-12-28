@@ -1,0 +1,69 @@
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -755,6 +755,56 @@
+     next.commit().unwrap();
+     let mut expected = [1; 129];
+     expected[128] = 7;
++    assert_eq!(B::into_values(db), expected);
++}
++
++#[cfg(feature = "ss-compact")]
++#[test]
++fn clear_seen_bits_skip_position_probes_but_collisions_still_check_identity() {
++    type B = SsStmWithCounters;
++    let db = B::init(core::array::from_fn::<_, 65, _>(|i| i as u32));
++    db.cells[64].version.store(4, SeqCst);
++    let mut scratch = B::scratch::<3, 1>();
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    let (mut cursor, mut last) = (0, usize::MAX);
++    assert_eq!(tx.read(0), Ok(0));
++    // Slot 64 shares a bit with slot 0, but has a different version.
++    assert_eq!(tx.read_revisit_at(64, &mut cursor, &mut last), Ok(64));
++    assert_eq!((cursor, last), (0, 1));
++    assert_eq!(tx.read_revisit_at(64, &mut cursor, &mut last), Ok(64));
++    assert_eq!((cursor, last), (2, 1));
++    // A tail insertion leaves the prediction ready for an immediate repeat.
++    assert_eq!(tx.read_revisit_at(1, &mut cursor, &mut last), Ok(1));
++    assert_eq!((cursor, last), (2, 2));
++    assert_eq!(tx.read_revisit_at(1, &mut cursor, &mut last), Ok(1));
++    assert_eq!((cursor, last), (3, 2));
++    tx.write_revisit(1, 7, last).unwrap();
++    cursor = 0;
++    assert_eq!(
++        tx.read_revisit_at(2, &mut cursor, &mut last),
++        Err(Fault::ReadFull)
++    );
++    assert_eq!(last, usize::MAX);
++    tx.abort();
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!((d.slot_collisions, d.position_hits, d.rereads), (1, 1, 2));
++    // Two misses with fallback, one hit, no probe on the failed fresh read.
++    assert_eq!(d.slot.entries, (1 + 1) + (1 + 2) + 1);
++    assert_eq!(
++        B::take_counters(&mut scratch).unwrap().cas_attempts,
++        Some(0)
++    );
++
++    let mut retry = B::begin(&db, &mut scratch).unwrap();
++    assert_eq!(retry.read(0), Ok(0));
++    // The previous attempt's bit for slot 1 must not trigger a probe.
++    assert_eq!(retry.read_revisit_at(1, &mut cursor, &mut last), Ok(1));
++    assert_eq!((cursor, last), (0, 1));
++    retry.write_revisit(1, 8, last).unwrap();
++    retry.commit().unwrap();
++    assert_eq!(B::scan_details(&scratch).unwrap().slot.entries, 0);
++    let mut expected = core::array::from_fn(|i| i as u32);
++    expected[1] = 8;
+     assert_eq!(B::into_values(db), expected);
+ }
+
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -650,6 +650,7 @@
+         // and stale entries from previous attempts must never match.
+         let mut reuse = REREAD;
+         let prior = if POSITION
++            && positive
+             && position < self.read_len
+             && let Some(read) = self.scratch.reads.get(position).filter(|r| {
+                 self.scratch.counts.entry(|d| &mut d.slot);

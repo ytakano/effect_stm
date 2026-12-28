@@ -19,11 +19,12 @@ name = "consumer"
 version = "0.0.0"
 edition = "2024"
 [features]
+default = ["ledger/default"]
 alloc = ["ledger/alloc"]
 delegation = ["ledger/delegation"]
 std = ["ledger/std"]
 [dependencies]
-ledger = {{ package = "effect-stm", path = {:?} }}
+ledger = {{ package = "effect-stm", path = {:?}, default-features = false }}
 "#,
             env!("CARGO_MANIFEST_DIR")
         ),
@@ -31,7 +32,14 @@ ledger = {{ package = "effect-stm", path = {:?} }}
     .unwrap();
     fs::write(root.join("src/main.rs"), include_str!("consumer/app.rs")).unwrap();
 
-    let mut builds = vec![&[][..]];
+    let mut builds = vec![
+        &[][..],
+        &[
+            "--no-default-features",
+            "--features",
+            "ledger/ss-stm,ledger/version64,ledger/version-groups",
+        ],
+    ];
     if cfg!(feature = "alloc") {
         builds.push(&["--features", "alloc"]);
     }

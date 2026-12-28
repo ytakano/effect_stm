@@ -1,0 +1,7 @@
+source,variant,ss_position,ss_ordered,ss_loop_prefetch,m,pending_entries,link_entries,slot_entries,revalidate_entries,finalize_entries,position_hits,rereads,loop_prepared,prefetched,cas_attempts,scanned_entries
+combination,baseline,0,0,0,64,4096,2080,0,2016,64,0,0,0,0,65,8256
+combination,compact,1,0,0,64,4096,2080,0,2016,64,0,0,0,0,65,8256
+combination,ordered,1,1,0,64,4096,2080,0,2016,64,0,0,0,0,65,8256
+combination,prefetch,0,0,1,64,4096,2080,0,2016,64,0,0,0,0,65,8256
+main,baseline,0,0,0,64,4096,2080,0,2016,64,0,0,0,0,65,8256
+main,ordered,1,1,0,64,4096,2080,0,2016,64,0,0,0,0,65,8256
