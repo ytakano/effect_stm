@@ -5,7 +5,7 @@
 
 use super::version::{self, AtomicVersion, Version};
 use crate::atomic::{self, Native, Observer};
-use crate::diagnostics::{Counts, Diagnostics};
+use crate::diagnostics::ss::{Counts, Diagnostics, validation};
 use crate::layout::{Destinations, Layout, Segments, Slot};
 use core::{marker::PhantomData, sync::atomic::AtomicU32};
 use stm_spi::{
@@ -142,6 +142,13 @@ pub struct Tx<
     scratch: &'a mut Scratch<R, W, P, D>,
     read_len: usize,
     write_len: usize,
+    // Zero for the empty prefix. A matching bound still requires a lookup.
+    #[cfg(feature = "ss-ordered")]
+    max_write_slot: usize,
+    #[cfg(test)]
+    used_first: bool,
+    #[cfg(all(test, feature = "ss-pair-ro"))]
+    used_pair: bool,
     seen: u64,
     // Unused hints occupy reads[next..end]. Consuming a duplicate or
     // pending write can leave a gap after the active read prefix.
@@ -181,6 +188,12 @@ impl<H: Observer, P: Backoff, D: Diagnostics> Backend for Bounded<H, P, D> {
             reads: [Observation::default(); R],
             writes: [Write::default(); W],
         }
+    }
+
+    fn scan_details<const R: usize, const W: usize>(
+        scratch: &Self::Scratch<R, W>,
+    ) -> Option<stm_spi::ScanDetails> {
+        scratch.counts.snapshot()
     }
 
     fn take_counters<const R: usize, const W: usize>(
@@ -268,6 +281,12 @@ impl<
             scratch,
             read_len: 0,
             write_len: 0,
+            #[cfg(feature = "ss-ordered")]
+            max_write_slot: 0,
+            #[cfg(test)]
+            used_first: false,
+            #[cfg(all(test, feature = "ss-pair-ro"))]
+            used_pair: false,
             seen: 0,
             next: 0,
             end: 0,
@@ -415,26 +434,27 @@ impl<
                 read.locked = true;
             }
         }
-        Self::validate(
-            &self.layout,
-            self.store,
-            self.scratch,
-            self.read_len,
-            ConflictReason::Validation,
-        )
+        Self::validate::<false>(&self.layout, self.store, self.scratch, self.read_len)
     }
 
-    fn validate(
+    fn validate<const READING: bool>(
         layout: &L,
         store: &Store<N>,
         scratch: &mut Scratch<R, W, P, D>,
         read_len: usize,
-        reason: ConflictReason,
     ) -> Result<(), Fault> {
+        let reason = if READING {
+            ConflictReason::Read
+        } else {
+            ConflictReason::Validation
+        };
         scratch.counts.validation();
+        scratch.counts.call(validation(reason));
         for read in &scratch.reads[..read_len] {
-            scratch.counts.scan();
-            if !read.locked
+            scratch.counts.entry(validation(reason));
+            // Only prepare sets locked, after a successful CAS. Read-time
+            // validation can check every observation, even a pending write.
+            if ((READING && cfg!(feature = "ss-pair-ro") && !L::SEGMENTED) || !read.locked)
                 && version::load::<H>(&layout.get(&store.cells, read.slot)?.version) != read.version
             {
                 scratch.conflict = read.slot;
@@ -456,6 +476,227 @@ impl<
             );
         }
         self.acquired = 0;
+    }
+
+    // For short logs the extra comparison can cost more than a scan.
+    #[cfg(feature = "ss-ordered")]
+    const TRACK_MAX: bool = !L::SEGMENTED && W >= 16;
+
+    #[inline]
+    fn may_have_write(&self, slot: usize) -> bool {
+        #[cfg(feature = "ss-ordered")]
+        if Self::TRACK_MAX {
+            return slot <= self.max_write_slot;
+        }
+        let _ = slot;
+        true
+    }
+
+    fn write_cell<const POSITION: bool>(
+        &mut self,
+        slot: usize,
+        value: u32,
+        position: usize,
+    ) -> Result<(), Fault> {
+        self.layout.get(&self.store.cells, slot)?;
+        self.scratch.counts.call(|d| &mut d.pending);
+        if self.may_have_write(slot)
+            && let Some(write) = self.scratch.writes[..self.write_len].iter_mut().find(|w| {
+                self.scratch.counts.entry(|d| &mut d.pending);
+                w.slot == slot
+            })
+        {
+            write.value = value;
+            return Ok(());
+        }
+        let write = self
+            .scratch
+            .writes
+            .get_mut(self.write_len)
+            .ok_or(Fault::WriteFull)?;
+        // A pending blind write cannot subsequently enter the read set.
+        let bit = 1u64.wrapping_shl(slot as u32);
+        self.scratch.counts.call(|d| &mut d.link);
+        let read = if self.seen & bit == 0 {
+            usize::MAX
+        } else if POSITION
+            && position < self.read_len
+            && self.scratch.reads.get(position).is_some_and(|r| {
+                self.scratch.counts.entry(|d| &mut d.link);
+                r.slot == slot
+            })
+        {
+            position
+        } else {
+            self.scratch.reads[..self.read_len]
+                .iter()
+                .position(|r| {
+                    self.scratch.counts.entry(|d| &mut d.link);
+                    r.slot == slot
+                })
+                .unwrap_or(usize::MAX)
+        };
+        *write = Write {
+            slot,
+            value,
+            read,
+            old: 0,
+        };
+        #[cfg(feature = "ss-ordered")]
+        if Self::TRACK_MAX {
+            self.max_write_slot = self.max_write_slot.max(slot);
+        }
+        self.write_len += 1;
+        Ok(())
+    }
+
+    #[cfg(feature = "ss-pair-ro")]
+    #[cold]
+    #[inline(never)]
+    fn write_after_hint_miss(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        self.write(slot, value)
+    }
+
+    #[cfg(feature = "ss-pair-ro")]
+    #[cold]
+    #[inline(never)]
+    fn read_after_hint_miss(&mut self, slot: usize) -> Result<u32, Fault> {
+        self.read(slot)
+    }
+
+    #[cfg(feature = "ss-pair-ro")]
+    // No live reads, writes or hints. Count the empty lookups and validation
+    // just as read_cell does, without searching stale scratch entries.
+    #[inline]
+    fn read_first(&mut self, slot: usize) -> Result<u32, Fault> {
+        #[cfg(test)]
+        {
+            self.used_first = true;
+        }
+        let cell = self.layout.get(&self.store.cells, slot)?;
+        self.scratch.counts.call(|d| &mut d.pending);
+        self.scratch.counts.call(|d| &mut d.slot);
+        self.scratch.counts.slot_result(false, false);
+        let first = self.scratch.reads.first_mut().ok_or(Fault::ReadFull)?;
+
+        // Consuming hints via pending writes can leave next nonzero after
+        // branch restoration. A fresh sample drops the tail, not the cursor.
+        self.end = 0;
+        let version = version::load::<H>(&cell.version);
+        self.scratch.counts.validation();
+        self.scratch.counts.call(validation(ConflictReason::Read));
+        let value = atomic::candidate::<H>(slot, &cell.value);
+        if version & LOCKED != 0 || version::load::<H>(&cell.version) != version {
+            self.scratch.conflict = slot;
+            return Err(Fault::Conflict(ConflictReason::Read));
+        }
+        *first = Observation {
+            slot,
+            version,
+            locked: false,
+        };
+        self.read_len = 1;
+        self.seen = 1u64.wrapping_shl(slot as u32);
+        Ok(value)
+    }
+
+    #[inline]
+    fn read_cell<const POSITION: bool>(
+        &mut self,
+        slot: usize,
+        position: usize,
+        last: &mut usize,
+    ) -> Result<u32, Fault> {
+        *last = usize::MAX;
+        let cell = self.layout.get(&self.store.cells, slot)?;
+        let hinted = self.next < self.end && self.scratch.reads[self.next].slot == slot;
+        self.scratch.counts.call(|d| &mut d.pending);
+        if self.may_have_write(slot)
+            && let Some(write) = self.scratch.writes[..self.write_len].iter().find(|w| {
+                self.scratch.counts.entry(|d| &mut d.pending);
+                w.slot == slot
+            })
+        {
+            self.next += usize::from(hinted);
+            return Ok(write.value);
+        }
+        // A clear bit proves absence. On a collision check the actual slot.
+        let bit = 1u64.wrapping_shl(slot as u32);
+        self.scratch.counts.call(|d| &mut d.slot);
+        let positive = self.seen & bit != 0;
+        // Only the active prefix contains observations. Prefetch entries
+        // and stale entries from previous attempts must never match.
+        let mut reuse = cfg!(feature = "ss-pair-ro") && !L::SEGMENTED;
+        let prior = if POSITION
+            && position < self.read_len
+            && let Some(read) = self.scratch.reads.get(position).filter(|r| {
+                self.scratch.counts.entry(|d| &mut d.slot);
+                r.slot == slot
+            }) {
+            self.scratch.counts.event(|d| &mut d.position_hits);
+            reuse = true;
+            Some((position, read))
+        } else if positive {
+            self.scratch.reads[..self.read_len]
+                .iter()
+                .enumerate()
+                .find(|(_, r)| {
+                    self.scratch.counts.entry(|d| &mut d.slot);
+                    r.slot == slot
+                })
+        } else {
+            None
+        };
+        let repeated = prior.is_some();
+        let actual = prior.map_or(self.read_len, |(index, _)| index);
+        self.scratch.counts.slot_result(repeated, positive);
+        if self.read_len == R && !repeated {
+            return Err(Fault::ReadFull);
+        }
+        let version = if hinted {
+            self.scratch.reads[self.next].version
+        } else if let Some((_, prior)) = prior
+            && reuse
+        {
+            // No snapshot extension: the original version spans the earlier
+            // common point and must still match after loading the value.
+            // A mismatched prefetch invalidates the entire remaining tail.
+            self.end = 0;
+            self.scratch.counts.event(|d| &mut d.rereads);
+            prior.version
+        } else {
+            // Even reads with pending writes must span this new version load.
+            self.end = 0;
+            let version = version::load::<H>(&cell.version);
+            Self::validate::<true>(&self.layout, self.store, self.scratch, self.read_len)?;
+            version
+        };
+        let value = atomic::candidate::<H>(slot, &cell.value);
+        if version & LOCKED != 0 || version::load::<H>(&cell.version) != version {
+            self.scratch.conflict = slot;
+            return Err(Fault::Conflict(ConflictReason::Read));
+        }
+        if D::ENABLED && hinted {
+            self.scratch.counts.event(|d| &mut d.prefetched);
+        }
+        // The cursor advances even on a miss. Only the actual observation
+        // can predict a later write's position in the retained prefix.
+        if POSITION && cfg!(feature = "ss-ordered") {
+            *last = actual;
+        }
+        if !repeated {
+            if !hinted || self.read_len != self.next {
+                self.scratch.reads[self.read_len] = Observation {
+                    slot,
+                    version,
+                    locked: false,
+                };
+            }
+            self.read_len += 1;
+            self.seen |= bit;
+        }
+        self.next += usize::from(hinted);
+        Ok(value)
     }
 }
 
@@ -504,95 +745,97 @@ impl<
 
     #[inline]
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
-        let cell = self.layout.get(&self.store.cells, slot)?;
-        let hinted = self.next < self.end && self.scratch.reads[self.next].slot == slot;
-        if let Some(write) = self.scratch.writes[..self.write_len].iter().find(|w| {
-            self.scratch.counts.scan();
-            w.slot == slot
-        }) {
-            self.next += usize::from(hinted);
-            return Ok(write.value);
-        }
-        // A clear bit proves absence. On a collision check the actual slot.
-        let bit = 1u64.wrapping_shl(slot as u32);
-        let repeated = self.seen & bit != 0
-            && self.scratch.reads[..self.read_len].iter().any(|r| {
-                self.scratch.counts.scan();
-                r.slot == slot
-            });
-        if self.read_len == R && !repeated {
-            return Err(Fault::ReadFull);
-        }
-        let version = if hinted {
-            self.scratch.reads[self.next].version
-        } else {
-            // Even reads with pending writes must span this new version load.
-            self.end = 0;
-            let version = version::load::<H>(&cell.version);
-            Self::validate(
-                &self.layout,
-                self.store,
-                self.scratch,
-                self.read_len,
-                ConflictReason::Read,
-            )?;
-            version
-        };
-        let value = atomic::candidate::<H>(slot, &cell.value);
-        if version & LOCKED != 0 || version::load::<H>(&cell.version) != version {
-            self.scratch.conflict = slot;
-            return Err(Fault::Conflict(ConflictReason::Read));
-        }
-        if !repeated {
-            if !hinted || self.read_len != self.next {
-                self.scratch.reads[self.read_len] = Observation {
-                    slot,
-                    version,
-                    locked: false,
-                };
-            }
-            self.read_len += 1;
-            self.seen |= bit;
-        }
-        self.next += usize::from(hinted);
-        Ok(value)
+        self.read_cell::<false>(slot, 0, &mut 0)
     }
 
-    fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
-        self.layout.get(&self.store.cells, slot)?;
-        if let Some(write) = self.scratch.writes[..self.write_len].iter_mut().find(|w| {
-            self.scratch.counts.scan();
-            w.slot == slot
-        }) {
-            write.value = value;
-            return Ok(());
+    #[cfg(feature = "ss-pair-ro")]
+    #[inline(always)]
+    fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
+        if L::SEGMENTED {
+            return self.read(slot);
         }
-        let write = self
-            .scratch
-            .writes
-            .get_mut(self.write_len)
-            .ok_or(Fault::WriteFull)?;
-        // A pending blind write cannot subsequently enter the read set.
-        let bit = 1u64.wrapping_shl(slot as u32);
-        let read = if self.seen & bit == 0 {
-            usize::MAX
+        if self.read_len == 0 && self.write_len == 0 && self.next >= self.end {
+            self.read_first(slot)
         } else {
-            self.scratch.reads[..self.read_len]
-                .iter()
-                .position(|r| {
-                    self.scratch.counts.scan();
-                    r.slot == slot
-                })
-                .unwrap_or(usize::MAX)
-        };
-        *write = Write {
+            self.read_after_hint_miss(slot)
+        }
+    }
+
+    #[cfg(feature = "ss-position")]
+    #[inline]
+    fn read_prefix_len(&self) -> usize {
+        self.read_len
+    }
+
+    #[cfg(feature = "ss-position")]
+    #[inline]
+    fn read_revisit_next(&mut self, slot: usize, cursor: &mut usize) -> Result<u32, Fault> {
+        self.read_revisit_at(slot, cursor, &mut 0)
+    }
+
+    #[cfg(feature = "ss-position")]
+    #[inline]
+    fn read_revisit_at(
+        &mut self,
+        slot: usize,
+        cursor: &mut usize,
+        last: &mut usize,
+    ) -> Result<u32, Fault> {
+        let position = *cursor;
+        *cursor = position.saturating_add(1);
+        if L::SEGMENTED {
+            *last = usize::MAX;
+            return self.read(slot);
+        }
+        self.read_cell::<true>(slot, position, last)
+    }
+
+    #[inline]
+    fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        self.write_cell::<false>(slot, value, 0)
+    }
+
+    #[cfg(feature = "ss-pair-ro")]
+    #[inline(always)]
+    fn write_after_single(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        if L::SEGMENTED {
+            return self.write(slot, value);
+        }
+        if self.read_len != 1 || self.write_len != 0 || slot >= N || W == 0 {
+            return self.write_after_hint_miss(slot, value);
+        }
+        // Count the checked hint even if write_cell has to search again.
+        // Only the active read prefix contains validated observations.
+        self.scratch.counts.entry(|d| &mut d.link);
+        if self.scratch.reads[0].slot != slot {
+            return self.write_after_hint_miss(slot, value);
+        }
+        self.scratch.counts.call(|d| &mut d.pending);
+        self.scratch.counts.call(|d| &mut d.link);
+        self.scratch.writes[0] = Write {
             slot,
             value,
-            read,
+            read: 0,
             old: 0,
         };
-        self.write_len += 1;
+        if Self::TRACK_MAX {
+            self.max_write_slot = slot;
+        }
+        self.write_len = 1;
+        #[cfg(test)]
+        {
+            self.used_pair = true;
+        }
         Ok(())
+    }
+
+    #[cfg(feature = "ss-ordered")]
+    #[inline]
+    fn write_revisit(&mut self, slot: usize, value: u32, position: usize) -> Result<(), Fault> {
+        if L::SEGMENTED {
+            return self.write(slot, value);
+        }
+        self.write_cell::<true>(slot, value, position)
     }
 
     fn commit(mut self) -> Result<(), Fault> {
@@ -617,6 +860,15 @@ impl<
         }
         self.acquired = 0;
         Ok(())
+    }
+
+    #[cfg(feature = "ss-pair-ro")]
+    #[inline(always)]
+    fn commit_read_only(self) -> Result<(), Fault> {
+        if !L::SEGMENTED && self.write_len == 0 {
+            return Ok(());
+        }
+        self.commit()
     }
 
     fn abort(mut self) {
@@ -688,8 +940,16 @@ impl<
         if saved.len() > self.write_len {
             return false;
         }
+        #[cfg(feature = "ss-ordered")]
+        if Self::TRACK_MAX {
+            self.max_write_slot = 0;
+        }
         for (write, &value) in self.scratch.writes.iter_mut().zip(saved) {
             write.value = value;
+            #[cfg(feature = "ss-ordered")]
+            if Self::TRACK_MAX {
+                self.max_write_slot = self.max_write_slot.max(write.slot);
+            }
         }
         self.write_len = saved.len();
         true

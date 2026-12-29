@@ -124,6 +124,53 @@ pub struct Counters {
     pub scanned_entries: Option<u64>,
 }
 
+/// A call includes empty logs and negative filter results. Entries count
+/// inspected log items, including failed comparisons and checked hints.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScanCount {
+    pub calls: u64,
+    pub entries: u64,
+}
+
+/// Optional breakdown of log scans, accumulated over the same attempts as
+/// [`Counters`]. Slot calls count hits plus first visits. A first
+/// visit includes a lookup that fails a later capacity or version check.
+/// Collisions are first visits with a positive mask.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScanDetails {
+    /// Shared reads looking for an existing logical slot.
+    pub slot: ScanCount,
+    /// Reads and writes probing the tentative writes.
+    pub pending: ScanCount,
+    /// Matching write destinations to retained observations.
+    pub link: ScanCount,
+    /// Validation while extending the snapshot.
+    pub revalidate: ScanCount,
+    /// Validation after acquiring the write locks.
+    pub finalize: ScanCount,
+    pub slot_hits: u64,
+    pub slot_first: u64,
+    pub slot_collisions: u64,
+    /// Exact cell matches at caller-supplied positions in the active read log.
+    pub position_hits: u64,
+    /// Cell rereads using a retained version without a prefetch or full pass.
+    pub rereads: u64,
+    /// Successful shared reads checked against a matching prefetched version.
+    pub prefetched: u64,
+}
+
+impl ScanDetails {
+    /// Compare with the independent total from [`Backend::take_counters`].
+    pub fn scanned_entries(&self) -> u64 {
+        self.slot
+            .entries
+            .saturating_add(self.pending.entries)
+            .saturating_add(self.link.entries)
+            .saturating_add(self.revalidate.entries)
+            .saturating_add(self.finalize.entries)
+    }
+}
+
 /// A trusted implementation of the STM protocol.
 ///
 /// Shared values use `AtomicU32`. All atomic accesses to values and metadata
@@ -217,6 +264,14 @@ pub trait Backend: Sized + Send + Sync + 'static {
     ) {
     }
 
+    /// Snapshot the optional scan breakdown before [`Self::take_counters`]
+    /// resets both it and the totals. This call does not reset anything.
+    fn scan_details<const R: usize, const W: usize>(
+        _scratch: &Self::Scratch<R, W>,
+    ) -> Option<ScanDetails> {
+        None
+    }
+
     /// Returns accumulated measurements and resets supported counters to zero.
     /// Include failed starts, aborts, successful commits and failed commits.
     /// Starting a new attempt must preserve the totals since the last reset.
@@ -305,17 +360,82 @@ pub trait Attempt: Sized {
     /// [`Fault::OutOfBounds`] for any slot outside the store without panicking.
     fn read(&mut self, slot: usize) -> Result<u32, Fault>;
 
+    /// Reads a slot expected to be the only read in this attempt.
+    /// The hint may be wrong. All [`Self::read`] guarantees apply even
+    /// when other reads or writes precede or follow this call.
+    #[inline]
+    fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
+        self.read(slot)
+    }
+
+    /// Capture the active read prefix before a sequence of reads. Backends
+    /// that ignore position hints need not track the prefix.
+    #[inline]
+    fn read_prefix_len(&self) -> usize {
+        0
+    }
+
+    /// Reads a possible revisit in sequence, starting at [`Self::read_prefix_len`].
+    /// Backends using positions advance the cursor once per call (including
+    /// pending reads), saturating on overflow. All cursor values are valid
+    /// hints. Check the active log length and slot before reusing a position.
+    /// The same guarantees as [`Self::read`] apply on a miss.
+    #[inline]
+    fn read_revisit_next(&mut self, slot: usize, _cursor: &mut usize) -> Result<u32, Fault> {
+        self.read(slot)
+    }
+
+    /// Like [`Self::read_revisit_next`], optionally reporting the actual
+    /// position of this shared read in the active log for [`Self::write_revisit`].
+    /// Always overwrite `last`. Set it to `usize::MAX` on error, on a pending
+    /// write hit, or when no position is available. A duplicate can be far
+    /// behind the prediction in `cursor`.
+    #[inline]
+    fn read_revisit_at(
+        &mut self,
+        slot: usize,
+        cursor: &mut usize,
+        last: &mut usize,
+    ) -> Result<u32, Fault> {
+        *last = usize::MAX;
+        self.read_revisit_next(slot, cursor)
+    }
+
     /// Buffers a write, replacing any earlier write to this slot while
     /// retaining the obligation to validate any earlier shared read.
     /// Return [`Fault::WriteFull`] for a new slot beyond capacity and
     /// [`Fault::OutOfBounds`] for any slot outside the store without panicking.
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault>;
 
+    /// Buffers a write expected to follow a single read. The slot may
+    /// differ, and any number of reads or writes may precede or follow
+    /// this call. All [`Self::write`] guarantees apply.
+    #[inline]
+    fn write_after_single(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        self.write(slot, value)
+    }
+
+    /// Buffers a write with a hint about an earlier shared read. Accept any
+    /// position, including `usize::MAX`. Check the active read prefix and slot
+    /// before using the hint. All [`Self::write`] guarantees apply on both hits
+    /// and misses.
+    #[inline]
+    fn write_revisit(&mut self, slot: usize, value: u32, _position: usize) -> Result<(), Fault> {
+        self.write(slot, value)
+    }
+
     /// Publishes all writes atomically or discards them all on failure.
     /// Complete all fallible checks before writing the first shared value.
     /// Only bounded, infallible stores and releases may follow that point.
     /// A read-only success consumes no update version.
     fn commit(self) -> Result<(), Fault>;
+
+    /// Commits an attempt expected to have no pending writes. The hint may
+    /// be wrong. All [`Self::commit`] guarantees apply even with pending writes.
+    #[inline]
+    fn commit_read_only(self) -> Result<(), Fault> {
+        self.commit()
+    }
 
     /// Discards all pending writes without changing shared values.
     fn abort(self);

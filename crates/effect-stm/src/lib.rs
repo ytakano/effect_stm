@@ -48,7 +48,11 @@
 //! To keep a separate version per word, use `counter::new_ungrouped()?`,
 //! `counter::with_initial_ungrouped(initial)?`, or
 //! `counter::builder().without_version_groups()`. To opt out in Cargo,
-//! disable default features and enable `ss-stm` and `version64`.
+//! disable default features and enable `ss-pair-ro` and `version64`.
+//! The default `ss-pair-ro` feature optimizes repeated reads and single
+//! word updates on fixed per-cell stores, including conditional updates
+//! to the same `Var<u32>`. For the original log search, enable `ss-stm`
+//! instead. Other dependencies can enable these features transitively.
 //! With the `version-groups` feature, `Stm::new_grouped()`,
 //! `Stm::with_initial_grouped(...)` and `.version_groups()` explicitly
 //! select inference with 64-bit versions. The last builder selection wins.

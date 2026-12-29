@@ -25,7 +25,31 @@ pub struct Port {
     pending: Vec<Event>,
 }
 
+// Record generated dispatch separately from the logical history. A hint
+// must still look like an ordinary read, write or commit to the checker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Hint {
+    Single,
+    Pair,
+    Commit,
+    ReadOnly,
+}
+
+pub(super) fn dispatch<T>(run: impl FnOnce() -> T) -> (T, Vec<Hint>) {
+    assert!(HINTS.replace(Some(Vec::new())).is_none());
+    (run(), HINTS.take().unwrap())
+}
+
+fn hint(hint: Hint) {
+    HINTS.with_borrow_mut(|list| {
+        if let Some(list) = list {
+            list.push(hint);
+        }
+    });
+}
+
 thread_local! {
+    static HINTS: RefCell<Option<Vec<Hint>>> = const { RefCell::new(None) };
     static PORT: RefCell<Option<Port>> = const { RefCell::new(None) };
 }
 
@@ -170,24 +194,52 @@ impl<T: Attempt> Attempt for Tx<T> {
     }
 
     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
-        emit(Event::Read(slot));
-        let result = self.0.read(slot);
-        emit(Event::ReadOut(result));
-        result
+        self.observe_read(slot, |tx| tx.read(slot))
+    }
+
+    fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
+        hint(Hint::Single);
+        self.observe_read(slot, |tx| tx.read_single(slot))
+    }
+
+    fn read_prefix_len(&self) -> usize {
+        self.0.read_prefix_len()
+    }
+
+    fn read_revisit_next(&mut self, slot: usize, cursor: &mut usize) -> Result<u32, Fault> {
+        self.observe_read(slot, |tx| tx.read_revisit_next(slot, cursor))
+    }
+
+    fn read_revisit_at(
+        &mut self,
+        slot: usize,
+        cursor: &mut usize,
+        last: &mut usize,
+    ) -> Result<u32, Fault> {
+        self.observe_read(slot, |tx| tx.read_revisit_at(slot, cursor, last))
     }
 
     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
-        emit(Event::Write(slot, value));
-        let result = self.0.write(slot, value);
-        emit(Event::Wrote(result));
-        result
+        self.observe_write(slot, value, |tx| tx.write(slot, value))
+    }
+
+    fn write_after_single(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        hint(Hint::Pair);
+        self.observe_write(slot, value, |tx| tx.write_after_single(slot, value))
+    }
+
+    fn write_revisit(&mut self, slot: usize, value: u32, position: usize) -> Result<(), Fault> {
+        self.observe_write(slot, value, |tx| tx.write_revisit(slot, value, position))
     }
 
     fn commit(self) -> Result<(), Fault> {
-        emit(Event::Commit);
-        let result = self.0.commit();
-        emit(Event::Committed(result));
-        result
+        hint(Hint::Commit);
+        self.observe_commit(T::commit)
+    }
+
+    fn commit_read_only(self) -> Result<(), Fault> {
+        hint(Hint::ReadOnly);
+        self.observe_commit(T::commit_read_only)
     }
 
     fn abort(self) {
@@ -197,9 +249,40 @@ impl<T: Attempt> Attempt for Tx<T> {
     }
 }
 
+impl<T> Tx<T> {
+    fn observe_read(
+        &mut self,
+        slot: usize,
+        read: impl FnOnce(&mut T) -> Result<u32, Fault>,
+    ) -> Result<u32, Fault> {
+        emit(Event::Read(slot));
+        let result = read(&mut self.0);
+        emit(Event::ReadOut(result));
+        result
+    }
+
+    fn observe_write(
+        &mut self,
+        slot: usize,
+        value: u32,
+        write: impl FnOnce(&mut T) -> Result<(), Fault>,
+    ) -> Result<(), Fault> {
+        emit(Event::Write(slot, value));
+        let result = write(&mut self.0);
+        emit(Event::Wrote(result));
+        result
+    }
+
+    fn observe_commit(self, commit: impl FnOnce(T) -> Result<(), Fault>) -> Result<(), Fault> {
+        emit(Event::Commit);
+        let result = commit(self.0);
+        emit(Event::Committed(result));
+        result
+    }
+}
+
 /// Record one unscheduled request on the current thread, with no other
 /// worker admitted. The ordinary observer flushes at its terminal response.
-#[cfg(feature = "model")]
 pub(super) fn capture<T>(request: impl FnOnce() -> T) -> (T, Vec<Event>) {
     let (gate, mut port) = Gate::new();
     port.limit = usize::MAX;

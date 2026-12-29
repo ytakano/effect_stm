@@ -576,8 +576,9 @@ fn grouped_scratch_matches_per_cell_storage_for_reads_and_writes() {
             size_of::<<GroupedSsStm<Pairs> as Backend>::Scratch<R, W>>(),
             size_of::<<crate::SsStm as Backend>::Scratch<R, W>>(),
         );
+        // Only the per-cell diagnostic backend stores a scan breakdown.
         assert_eq!(
-            size_of::<<B as Backend>::Scratch<R, W>>(),
+            size_of::<<B as Backend>::Scratch<R, W>>() + size_of::<stm_spi::ScanDetails>(),
             size_of::<<crate::SsStmWithCounters as Backend>::Scratch<R, W>>(),
         );
     }

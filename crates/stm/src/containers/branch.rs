@@ -57,6 +57,7 @@ mod tests {
         log: Log<2, 2>,
         invalid_len: bool,
         selections: usize,
+        paired: usize,
     }
 
     impl Attempt for Probe {
@@ -68,6 +69,14 @@ mod tests {
         }
         fn write(&mut self, slot: usize, value: u32) -> core::result::Result<(), Fault> {
             self.log.write(slot, value, ())
+        }
+        fn write_after_single(
+            &mut self,
+            slot: usize,
+            value: u32,
+        ) -> core::result::Result<(), Fault> {
+            self.paired += 1;
+            self.write(slot, value)
         }
         fn commit(self) -> core::result::Result<(), Fault> {
             Ok(())
@@ -92,6 +101,43 @@ mod tests {
 
     const PRIMARY: Layout = Layout::new(32, 8, 2);
     const FIXED: Layout = Layout::new(4, 1, 3);
+
+    #[test]
+    fn default_single_read_charges_once_even_on_pending_reads_and_failures() -> Result<()> {
+        let mut probe = Probe::default();
+        let mut tx = Tx::<_, true>::new(&mut probe, PRIMARY, 5);
+        tx.write(1, 42)?;
+        assert_eq!(tx.read_single(1), Ok(42));
+        assert_eq!(tx.read_single(2), Ok(0));
+        assert_eq!(tx.read_single(3), Ok(0));
+        assert_eq!(tx.read_single(4), Err(Failure::Stm(Fault::ReadFull)));
+        assert_eq!(tx.read_single(1), Err(Failure::Stm(Fault::Budget)));
+        assert_eq!(probe.log.reads().len(), 2);
+        let mut tx = Tx::<_, false>::new(&mut probe, PRIMARY, 0);
+        assert_eq!(tx.read_single(1), Ok(42));
+        Ok(())
+    }
+
+    #[test]
+    fn paired_write_charges_once_before_dispatch_even_after_restoration() -> Result<()> {
+        let mut probe = Probe::default();
+        let mut tx = Tx::<_, true>::new(&mut probe, PRIMARY, 2);
+        let saved = tx.save_branch(&mut [])?;
+        assert_eq!(tx.read_single(1), Ok(0));
+        tx.write_after_single(1, 7)?;
+        tx.restore_branch(&saved)?;
+        assert_eq!(
+            tx.write_after_single(1, 9),
+            Err(Failure::Stm(Fault::Budget))
+        );
+        assert_eq!(probe.paired, 1);
+        let mut tx = Tx::<_, false>::new(&mut probe, PRIMARY, 0);
+        assert_eq!(tx.read(1), Ok(0));
+        tx.write_after_single(1, 10)?;
+        assert_eq!(tx.read(1), Ok(10));
+        assert_eq!(probe.paired, 2);
+        Ok(())
+    }
 
     #[test]
     fn restore_pool_selection_and_initial_free_without_refunding_budget() -> Result<()> {

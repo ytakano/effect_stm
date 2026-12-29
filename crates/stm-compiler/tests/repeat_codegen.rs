@@ -15,6 +15,136 @@ fn body(source: &str) -> (String, usize) {
 }
 
 #[test]
+fn two_pass_indirect_scan_marks_only_the_second_pass() {
+    let (rust, ordinary) = body(
+        "pub transaction t(a:Array<96,u32>,b:Array<48,u32>,n:u32)->bool {
+            let mut checked=0;
+            for i in 0..bounded(n,48) {
+                let key=read(a[i*2]);
+                let mask=read(a[i*2+1]);
+                if !((read(b[key]) & mask) == 0) { break; }
+                checked=checked+1;
+            }
+            if !(checked == n) { return false; }
+            let mut done=0;
+            for i in 0..bounded(n,48) {
+                let key=read(a[i*2]);
+                let mask=read(a[i*2+1]);
+                write(b[key],read(b[key]) | mask);
+                done=done+1;
+            }
+            done==n
+        }",
+    );
+    let (first, second) = rust.rsplit_once("for _index0").unwrap();
+    assert_eq!(first.matches("Attempt :: read (").count(), 3);
+    assert!(!first.contains("read_revisit"));
+    assert_eq!(second.matches("Attempt :: read_revisit_at").count(), 3);
+    assert_eq!(rust.matches("if index >=").count(), 7);
+    assert_eq!(rust.matches("read_prefix_len").count(), 1);
+    assert_eq!(rust.matches("& mut _cursor0").count(), 3);
+    assert!(rust.find("let mut _cursor0").unwrap() < rust.find("for _index0").unwrap());
+    assert_eq!(second.matches("let mut _last_read").count(), 1);
+    assert_eq!(
+        second.matches("& mut _cursor0 , & mut _last_read").count(),
+        3
+    );
+    assert_eq!(second.matches("Attempt :: write_revisit").count(), 1);
+    assert!(second.contains(" , _last_read)"));
+    // Count checks and verified steps still charge once per metered site.
+    assert_eq!(
+        rust.matches("state . charge").count(),
+        ordinary + 2 + 14 + 13
+    );
+}
+
+#[test]
+fn position_hints_require_matching_ranges_order_and_scope() {
+    let source = "pub transaction t(a:Array<32,u32>,b:Array<32,u32>,n:u32,m:u32)->u32 {
+        let mut x=0;
+        for i in 0..bounded(n,32) { x=x+read(a[i])+read(b[i]); }
+        let mut y=0;
+        for j in 0..bounded(n,32) { y=y+read(a[j])+read(b[j]); }
+        x+y
+    }";
+    let (matched, _) = body(source);
+    assert_eq!(matched.matches("read_revisit_next").count(), 2);
+    assert!(!matched.contains("_last_read"));
+    for changed in [
+        source.replace("j in 0..bounded(n,32)", "j in 0..bounded(m,32)"),
+        source.replace("j in 0..bounded(n,32)", "j in 0..bounded(n,31)"),
+        source.replace("read(a[j])+read(b[j])", "read(b[j])+read(a[j])"),
+        source.replace("+read(b[j])", ""),
+        source.replace("let mut y", "if n==m { write(a[0],x); } let mut y"),
+        source
+            .replace("let mut y", "if n==m { let mut y")
+            .replace("x+y", "return x+y; } x"),
+        source
+            .replace("let mut x", "if n==m { let mut x")
+            .replace("x+y", "return x+y; } 0"),
+    ] {
+        let (rust, _) = body(&changed);
+        assert!(!rust.contains("read_prefix_len"), "{changed}");
+        assert!(!rust.contains("read_revisit_next"), "{changed}");
+        assert!(!rust.contains("read_revisit_at"), "{changed}");
+        assert!(!rust.contains("write_revisit"), "{changed}");
+    }
+}
+
+#[test]
+fn only_second_pass_array_writes_after_a_read_receive_a_position() {
+    let source = "pub transaction t(a:Array<32,u32>,p:Var<u32>,n:u32,m:u32)->u32 {
+        let mut x=0;
+        for i in 0..bounded(n,32) { let v=read(a[i]); write(a[i],x); x=x+v; }
+        let mut y=x;
+        for j in 0..bounded(n,32) {
+            write(a[j],y);
+            let v=read(a[j]);
+            write(p,v);
+            write(a[j],v);
+            y=y+v;
+        }
+        y
+    }";
+    let (rust, _) = body(source);
+    let (before, after) = rust.split_once("Attempt :: read_revisit_at").unwrap();
+    assert_eq!(before.matches("Attempt :: write (").count(), 2);
+    assert!(after.contains("Attempt :: write (_tx , self . _arg1"));
+    assert_eq!(after.matches("Attempt :: write_revisit").count(), 1);
+    assert_eq!(rust.matches(" , _last_read)").count(), 1);
+    let (unpaired, _) = body(&source.replace("j in 0..bounded(n,32)", "j in 0..bounded(m,32)"));
+    assert_eq!(unpaired.matches("Attempt :: write (").count(), 4);
+    assert!(!unpaired.contains("write_revisit"));
+    assert!(!unpaired.contains("_last_read"));
+    let (early_only, _) = body(&source.replace("write(a[j],v);", ""));
+    assert!(early_only.contains("read_revisit_next"));
+    assert!(!early_only.contains("_last_read"));
+    assert!(!early_only.contains("write_revisit"));
+}
+
+#[test]
+fn consecutive_passes_use_disjoint_cursors_and_skip_mixed_reads() {
+    let source = "pub transaction t(a:Array<32,u32>,v:Var<u32>,n:u32)->u32 {
+        let mut x=0;
+        for i in 0..bounded(n,32) { x=x+read(a[i]); }
+        let mut y=x;
+        for i in 0..bounded(n,32) { y=y+read(a[i]); }
+        let mut z=y;
+        for i in 0..bounded(n,32) { z=z+read(a[i]); }
+        let mut w=z;
+        for i in 0..bounded(n,32) { w=w+read(a[i]); }
+        w
+    }";
+    let (rust, _) = body(source);
+    assert_eq!(rust.matches("read_prefix_len").count(), 2);
+    assert_eq!(rust.matches("& mut _cursor0").count(), 1);
+    assert_eq!(rust.matches("& mut _cursor2").count(), 1);
+    let (mixed, _) = body(&source.replace("read(a[i])", "read(a[i])+read(v)"));
+    assert!(!mixed.contains("read_prefix_len"));
+    assert!(!mixed.contains("read_revisit_next"));
+}
+
+#[test]
 fn a_long_chain_reuses_one_local_and_keeps_every_budget_check() {
     let emit = |iterations| {
         let expression = " + 1".repeat(90);

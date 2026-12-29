@@ -204,9 +204,12 @@ pub(super) fn declaration(
     }
 }
 
+mod access;
 mod dispatch;
 mod layout;
 mod repeat;
+mod revisit;
+pub(crate) use access::WordAccess;
 
 fn emit(
     Module {
@@ -742,6 +745,11 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
     let result = rust_type(program, program.result_type());
     let body = body(program);
     let (hints, finish) = attempt_hooks(program);
+    let commit = if program.effects().write_bound() == 0 {
+        quote!(commit_read_only)
+    } else {
+        quote!(commit)
+    };
     let cx = quote!(super::Context<B,{R},{W}>);
     let report = quote!(Report<#result>);
     let attempt = quote!(B::Tx<'t, { N }, { R }, { W }>);
@@ -792,7 +800,7 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
                         Ok(mut tx) => {
                             let before=#runtime::retry::Watch::reads(&self.watch,&tx);
                             match self.body::<{ METERED }>(&mut tx, &mut state) {
-                                Ok(value) => #runtime::retry::Watch::commit(&self.watch,tx).map(|()| value),
+                                Ok(value) => #runtime::retry::Watch::#commit(&self.watch,tx).map(|()| value),
                                 Err(exit) => {
                                     if let BodyExit::Retry=exit {
                                         retry=Some(#runtime::retry::Watch::dependency(&self.watch,&tx,before));
@@ -922,6 +930,7 @@ fn expression(
     t: Type,
     ty: &TokenStream,
     value: impl Fn(Value) -> TokenStream,
+    access: WordAccess,
 ) -> TokenStream {
     let checked = |a, b, op: TokenStream| {
         let (a, b) = (value(a), value(b));
@@ -1014,7 +1023,8 @@ fn expression(
                     code
                 })
             } else {
-                quote!(Attempt::read(_tx,#reg)?)
+                let read = access.read();
+                quote!(Attempt::#read(_tx,#reg)?)
             }
         }
         Expression::SameAt(a, b) => {
@@ -1023,7 +1033,8 @@ fn expression(
         }
         Expression::Read(i) => {
             let arg = argument(i);
-            quote!(Attempt::read(_tx, self.#arg)?)
+            let read = access.read();
+            quote!(Attempt::#read(_tx, self.#arg)?)
         }
         Expression::SameSlot(a, b) => {
             let (a, b) = (argument(a), argument(b));
@@ -1146,6 +1157,8 @@ fn body(program: &VerifiedProgram) -> TokenStream {
     let mut blocks = Vec::new();
     let mut labels: Vec<syn::Lifetime> = Vec::new();
     let mut code = repeat::helpers(program);
+    let cursors = revisit::cursors(program);
+    let access = WordAccess::for_program(program);
     for pc in 0..=program.instructions().len() {
         while matches!(blocks.last(), Some((end, _, _)) if *end == pc) {
             let (_, condition, mut parent): (_, _, TokenStream) = blocks.pop().unwrap();
@@ -1224,7 +1237,15 @@ fn body(program: &VerifiedProgram) -> TokenStream {
         match op {
             Instruction::Repeat { dst, body } => {
                 let reg = register(dst);
-                let expr = repeat::emit(program, body);
+                let cursor = match cursors.get(body).and_then(Option::as_ref) {
+                    Some(revisit::Cursor::Save(name)) => {
+                        code.extend(quote!(let mut #name = Attempt::read_prefix_len(_tx);));
+                        None
+                    }
+                    Some(revisit::Cursor::Use(name)) => Some(name),
+                    None => None,
+                };
+                let expr = repeat::emit(program, body, cursor);
                 code.extend(quote!(let #reg: primitive::u32 = #expr;));
             }
             Instruction::Reserve { .. } => {}
@@ -1269,7 +1290,7 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             Instruction::Let(dst, expr) => {
                 let reg = register(dst);
                 let ty = rust_type(program, program.registers()[dst]);
-                let expr = expression(program, expr, program.registers()[dst], &ty, value);
+                let expr = expression(program, expr, program.registers()[dst], &ty, value, access);
                 code.extend(quote!(let #reg: #ty = #expr;));
             }
             Instruction::Free(..) => unreachable!("verified pool expansion"),
@@ -1282,7 +1303,8 @@ fn body(program: &VerifiedProgram) -> TokenStream {
             }
             Instruction::Write(i, v) => {
                 let (arg, v) = (argument(i), value(v));
-                code.extend(quote!(Attempt::write(_tx, self.#arg, #v)?;));
+                let write = access.write();
+                code.extend(quote!(Attempt::#write(_tx, self.#arg, #v)?;));
             }
             Instruction::Inline { dst, end } | Instruction::TypedInline { dst, end, .. } => {
                 labels.push(syn::Lifetime::new(

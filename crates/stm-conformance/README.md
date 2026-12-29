@@ -43,6 +43,19 @@ cargo +stable test --locked -p stm-bench --test cli
 
 ## SS-STM と要求委譲
 
+[既読位置](tests/ss_reread.rs) と [競合履歴](tests/opacity/ss_hints.rs) の試験は、
+既定の [pair-ro](../../plan/ss_stm.md#固定長セル別版のログ探索) を使う。
+2周目の別名と順序の変化、同じセルと別セルへの書込み、同値の再公開、読み取った後の競合、
+再試行時の書込み省略、失敗後のロックと作業領域の再利用を検査する。
+書込み先が異なる場合も、必要な予算と1不足する予算で検査する。履歴検査は決めた交代順を対象にする。
+
+```sh
+cargo +stable test --locked -p stm-conformance --features version32,version64,version-groups --test ss_reread --test ss_shared_groups
+cargo +stable test --locked -p stm-conformance --features model,version32,version64,version-groups --test opacity ss_hints:: -- --skip exhaustive_
+cargo +stable test --locked -p stm-backends --no-default-features --features ss-pair-ro,version32,version64
+cargo +stable test --locked -p stm-compiler --test word_access --test repeat_codegen
+```
+
 [バックエンド単体](../stm-backends/src/ss_stm/tests.rs)で先読み、ログ容量、ロック失敗、検証、解放、
 版枯渇と保守を検査する。[バックオフ](tests/common/backoff.rs)では経路長、読取接頭辞、書込上限、
 予算、競合後の呼出順を確認する。固定長の比較用の一覧には `SsStm` と `SsStmBase` を加え、

@@ -64,8 +64,10 @@ cargo +stable run --locked -p effect-stm --example version_groups
 従来の `Stm::new_grouped()` と `Stm::with_initial_grouped(...)` も使える。
 `points::Stm::<SsStm>::new()?` のように明示したバックエンドは変わらない。
 
-依存宣言で一括して外す場合は `default-features = false` と `features = ["ss-stm", "version64"]`
-を指定する。拡張や委譲を使う場合は以前と同じ `alloc` や `std` も指定する。
+版共有だけを依存宣言で一括して外す場合は `default-features = false` と
+`features = ["ss-pair-ro", "version64"]` を指定する。
+[従来のセル別探索に戻す方法](../crates/effect-stm/README.md#セル別-ss-stm-のログ探索)も参照。
+拡張や委譲を使う場合は以前と同じ `alloc` や `std` も指定する。
 依存グラフの別経路から同じパッケージで `version-groups` が有効になる場合はストアごとの指定を使う。
 
 この例の `add(i, x, y)` は、同じ添字の件数、X 座標の合計、Y 座標の合計を更新する。

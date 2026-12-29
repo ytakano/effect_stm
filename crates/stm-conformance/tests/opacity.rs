@@ -37,6 +37,8 @@ mod observe;
 mod replay;
 #[path = "opacity/shared.rs"]
 mod shared;
+#[path = "opacity/ss_hints.rs"]
+mod ss_hints;
 
 use history::Event;
 use observe::{Gate, Observed, Recorder};
@@ -56,6 +58,12 @@ stm::stm_module! {
             let n = read(x) + 1;
             write(x, n);
             n
+        }
+
+        pub transaction reserve(x: Var<u32>) -> u32 {
+            let left = read(x);
+            if left != 0 { write(x, left - 1); }
+            left
         }
 
         pub transaction repeat_inc(x: Var<u32>) -> u32 {

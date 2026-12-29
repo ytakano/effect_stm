@@ -84,6 +84,36 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 既定機能を無効にするライブラリでは、他の依存が `version32` を有効にしても
 `Tl2` を使えるよう、上の例のように `version64` を明示してください。
 
+### セル別 SS-STM のログ探索
+
+既定の `ss-pair-ro` は固定長のセル別 SS-STM でログ探索を短縮します。
+取引の書き換えや実行時の設定は不要です。上の `increment` のような
+`pub shared` の直線的な更新に加え、明示レイアウトで `Var<u32>` を1回読み、
+条件が成立したときだけ同じ引数に書き戻す取引が対象です。
+複数の読取りや書込み、残ったループ、途中の返却がある取引ではこの対応付けを行いません。
+書込みを飛ばした場合も通常の確定を使います。
+
+配列の添字が異なる場合や、既読・仮書込み・先読みの状態が想定と異なる場合は通常の探索に戻ります。
+別の取引が先に更新すると、確定時の競合を受けて同じ入力で読み直し、書込みが不要になることもあります。
+処理率が上がっても、競合時に試行上限に達する割合が増えることがあります。
+外側で再投入しないアプリケーションでは、`RetryLimit` の件数を含めて
+[成功率と遅延](../../bench/ss-stm/pair_ro/README.md)を確認してください。
+
+| 既定機能を外したときの feature | 固定長のセル別 SS-STM |
+|---|---|
+| `ss-pair-ro` | 2b に加え、既読版の再検査、読取り専用確定と単一セル更新の短縮 |
+| `ss-ordered` | 2b のみ。対応する反復で既読位置を照合し、仮書込み先の最大番号を使って探索を省略 |
+| `ss-stm` | 従来のログ探索 |
+
+各設定に必要な版幅を指定します。版共有の推論を維持して従来の探索に戻す例です。
+
+```toml
+effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["ss-stm", "version64", "version-groups"] }
+```
+
+Cargo が他の依存元の feature を統合すると、短縮が再び有効になる場合があります。
+区画版と版を共有するストアでは従来の探索を維持します。
+
 ### 版共有の既定値と無効化
 
 64ビット版 SS-STM の `new()`、`with_initial(...)`、`builder()` は既定で
@@ -107,11 +137,12 @@ effect-stm = { path = "../crates/effect-stm", default-features = false, features
 `Stm::<B>` でバックエンドを直接指定する低水準 API は従来どおりです。
 
 Cargo で一括して無効化するには、既定機能を外し、必要な機能だけを指定します。
+次の例はセル別のログ探索の短縮を維持します。
 別の依存元が同じ `effect-stm` の `version-groups` を有効にすると Cargo が機能を統合するため、
 必ず各語を独立させたいストアには上記の明示的な無効化を使います。
 
 ```toml
-effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["ss-stm", "version64"] }
+effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["ss-pair-ro", "version64"] }
 ```
 
 ### 版管理語の幅を選ぶ
@@ -126,7 +157,7 @@ Global Lock を除く標準型は64ビットの版管理語を使います。共
 `SsStm` は公開されません。
 
 ```toml
-effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["ss-stm", "version32"] }
+effect-stm = { path = "../crates/effect-stm", default-features = false, features = ["ss-pair-ro", "version32"] }
 ```
 
 ## 実行環境と追加機能

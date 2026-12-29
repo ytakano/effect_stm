@@ -100,6 +100,10 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
 版の共有範囲を決めます。共有できる組がなければセル別の `SsStm` を使います。
 自動拡張、条件待機、要求委譲と組み合わせられます。
 セル別の版を指定する場合は `new_ungrouped()` または `builder().without_version_groups()` を使います。
+固定長のセル別 SS-STM では、[既定の `ss-pair-ro`](crates/effect-stm/README.md#セル別-ss-stm-のログ探索) が
+既読ログの探索と同一セルへの条件付き更新を自動で短縮します。
+[単一 Mutex と比較した処理率、試行上限到達割合と p99](bench/ss-stm/pair_ro/README.md)も参照してください。
+
 [既定化と書戻し最適化の実測](docs/default_version_groups.html)では、拡張ストアの直接実行16条件中13条件で
 通常版の処理率を上回りました。7ワーカーの定常 Deque や、2ワーカーで非同期待機と委譲を併用した List では
 p99 が延びました。[無効化を検討する条件と再現手順](bench/ss-stm/defaults.md)も参照してください。
@@ -119,7 +123,7 @@ p99 が延びました。[無効化を検討する条件と再現手順](bench/s
 |---|---|
 | 既定 | `SsStm`（64ビット） |
 | `features = ["version32"]` | `SsStm` と `SsStm32` |
-| `default-features = false, features = ["ss-stm", "version32"]` | `SsStm32` のみ |
+| `default-features = false, features = ["ss-pair-ro", "version32"]` | `SsStm32` のみ |
 
 従来の32ビット型を使い続ける場合は `version32` を有効にし、型名に `32` を付けてください。
 従来の `SsStmWide` は `SsStm` の別名です。[版幅の選択と移行手順](docs/version_width.md)、

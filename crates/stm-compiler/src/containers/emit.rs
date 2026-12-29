@@ -6,6 +6,7 @@ mod storage;
 use super::{
     Api, Binary, CheckedModule, Kind, Method, Module, Operation, Step, Store, Transaction, Ty,
 };
+use crate::generate::WordAccess;
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote};
 use stm_ir::{Definitions, Type, TypeDef, containers::scalar_words};
@@ -337,7 +338,12 @@ fn value_location(store: &Store, op: Operation) -> (usize, Ty) {
     (field.base as usize + offset, target)
 }
 
-fn value_access(store: &Store, op: Operation, args: &[TokenStream]) -> TokenStream {
+fn value_access(
+    store: &Store,
+    op: Operation,
+    args: &[TokenStream],
+    access: WordAccess,
+) -> TokenStream {
     let Kind::Value(item, count) = store.fields()[op.field].kind else {
         unreachable!()
     };
@@ -354,19 +360,21 @@ fn value_access(store: &Store, op: Operation, args: &[TokenStream]) -> TokenStre
     if matches!(op.method, Method::Write | Method::WriteField(_)) {
         let value = args.last().unwrap();
         if target == super::WORD {
-            quote!(tx.write(#slot,#value)?)
+            let write = access.write();
+            quote!(tx.#write(#slot,#value)?)
         } else {
             let high = (target == Ty::Value(Type::F64)).then(|| quote!(tx.tick()?;));
             quote!({#high tx.store::<#t>(#slot,#value)?})
         }
     } else if target == super::WORD {
-        quote!(tx.read(#slot)?)
+        let read = access.read();
+        quote!(tx.#read(#slot)?)
     } else {
         quote!(tx.load::<#t>(#slot)?)
     }
 }
 
-fn call(store: &Store, op: Operation, operands: &[usize]) -> TokenStream {
+fn call(store: &Store, op: Operation, operands: &[usize], access: WordAccess) -> TokenStream {
     use Method::*;
     let mut args = operands
         .iter()
@@ -378,12 +386,15 @@ fn call(store: &Store, op: Operation, operands: &[usize]) -> TokenStream {
     let field = store.fields()[op.field];
     let base = field.base as usize;
     if matches!(field.kind, Kind::Value(..)) {
-        return value_access(store, op, &args);
+        return value_access(store, op, &args, access);
     }
     let region = select(store, op.field);
     let method = ident(match op.method {
         ReadField(_) | WriteField(_) => unreachable!(),
-        Read => return quote!(tx.read(#base)?),
+        Read => {
+            let read = access.read();
+            return quote!(tx.#read(#base)?);
+        }
         Write => return quote!(tx.write(#base,#(#args),*)?),
         Len => "len",
         PushBack => "push_back",
@@ -456,6 +467,7 @@ impl Targets<'_> {
 }
 
 struct Metadata<'a> {
+    access: WordAccess,
     arithmetic: std::vec::IntoIter<Ty>,
     branch_writes: std::slice::Iter<'a, u32>,
 }
@@ -483,7 +495,7 @@ fn step(
             return quote!(let #dst=self.#a;);
         }
         Step::Literal(v) => crate::generate::literal(v, quote!(__p)),
-        Step::Call(op, ref operands) => call(store, op, operands),
+        Step::Call(op, ref operands) => call(store, op, operands, metadata.access),
         Step::Index { field, index } => {
             let Kind::Value(_, Some(n)) = store.fields()[field].kind else {
                 unreachable!()
@@ -821,6 +833,49 @@ fn attempt_hooks(tx: &Transaction, store: &Store, rt: &TokenStream) -> (TokenStr
     (quote!(#hints), finish)
 }
 
+// Nested calls and control flow disqualify the entire transaction, so
+// these methods can only be selected for a single straight-line read.
+fn word_access(tx: &Transaction, store: &Store, shared: bool) -> WordAccess {
+    let mut found = false;
+    // The log bound is capped at the store size. Count actual operations
+    // so repeated writes to a one-cell store still disable the write hint.
+    let mut writes = 0usize;
+    for step in &tx.code {
+        match step {
+            Step::Call(op, _) => {
+                if !matches!(
+                    store.fields()[op.field].kind,
+                    Kind::Var | Kind::Value(super::WORD, _)
+                ) {
+                    return WordAccess::Ordinary;
+                }
+                match op.method {
+                    Method::Read if !found => found = true,
+                    Method::Write if found => writes += 1,
+                    _ => return WordAccess::Ordinary,
+                }
+            }
+            Step::Param(_)
+            | Step::Literal(_)
+            | Step::Binary(..)
+            | Step::Not(_)
+            | Step::Neg(_)
+            | Step::Cast(..)
+            | Step::Index { .. } => {}
+            Step::Return(_) if found => {}
+            _ => return WordAccess::Ordinary,
+        }
+    }
+    if !found {
+        WordAccess::Ordinary
+    } else if shared && writes == 1 {
+        // The two indices can differ. The backend checks the actual slots.
+        WordAccess::Pair
+    } else {
+        WordAccess::Single
+    }
+}
+
 fn transaction(
     tx: &Transaction,
     store: &Store,
@@ -846,6 +901,7 @@ fn transaction(
     // Walk verified operations in emission order, including the canonical
     // variant order of a match regardless of the source order of its arms.
     let mut metadata = Metadata {
+        access: word_access(tx, store, shared),
         arithmetic: arithmetic.into_iter(),
         branch_writes: tx.branch_writes.iter(),
     };
@@ -860,6 +916,11 @@ fn transaction(
     let k = tx.bounds.ticks;
     let reads = tx.bounds.reads;
     let writes = tx.bounds.writes;
+    let commit = if shared && writes == 0 {
+        ident("commit_read_only")
+    } else {
+        ident("commit")
+    };
     let temp = tx.bounds.temp_words;
     let hash = tx.program_hash(store);
     let (hints, finish) = attempt_hooks(tx, store, rt);
@@ -928,7 +989,7 @@ fn transaction(
                                 #hints
                                 let mut tx=__c::Tx::<_,M>::begin(&mut attempt,db,policy);
                                 match self.body(&mut tx){
-                                    __r::Ok(value)=>#rt::retry::Watch::commit(&self.db.1,attempt).map(|()|value).map_err(__c::Failure::Stm),
+                                    __r::Ok(value)=>#rt::retry::Watch::#commit(&self.db.1,attempt).map(|()|value).map_err(__c::Failure::Stm),
                                     __r::Err(exit)=>{
                                         if exit==__exit::Failure(__c::Failure::PoolExhausted){shortage=tx.shortage(db.owner_id());}
                                         if let __exit::Retry=exit {

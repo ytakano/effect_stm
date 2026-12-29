@@ -48,8 +48,8 @@ def cgroup_limits(group, errors):
     return limits
 
 
-def snapshot():
-    report = hx90.check()
+def snapshot(*, clocksource="tsc"):
+    report = hx90.check(clocksource=clocksource)
     errors = report["errors"]
     proc = hx90.ROOT / "proc"
     devices = hx90.ROOT / "sys"

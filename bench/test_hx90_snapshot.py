@@ -13,7 +13,8 @@ class SnapshotTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(record.hx90, "ROOT", self.root))
-        self.enterContext(patch.object(record.hx90, "check", side_effect=lambda: {"errors": []}))
+        self.check = self.enterContext(patch.object(
+            record.hx90, "check", side_effect=lambda **kwargs: {"errors": []}))
         self.write("proc/self/cgroup", "0::/parent/bench")
         self.write("sys/fs/cgroup/parent/bench/cpu.max", "max 100000")
         self.write("sys/fs/cgroup/cpuset.cpus.effective", "0,2,4,6,8,10,12,14")
@@ -28,6 +29,10 @@ class SnapshotTest(unittest.TestCase):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(value + "\n")
+
+    def test_independent_clocksource(self):
+        record.snapshot(clocksource="hpet")
+        self.check.assert_called_once_with(clocksource="hpet")
 
     def test_inherited_cpuset_and_optional_sensor(self):
         report = record.snapshot()
@@ -50,7 +55,7 @@ class SnapshotTest(unittest.TestCase):
             self.assertTrue(any(reason in error for error in report["errors"]))
 
     def test_setup_errors_are_preserved(self):
-        record.hx90.check.side_effect = lambda: {"errors": ["wrong clocksource"]}
+        record.hx90.check.side_effect = lambda **kwargs: {"errors": ["wrong clocksource"]}
         self.assertFalse(record.snapshot()["ok"])
         self.write("proc/self/cgroup", "0::/../unknown")
         with self.assertRaises(ValueError):
