@@ -9,6 +9,7 @@ struct Port {
     registrations: Cell<usize>,
     live: Cell<bool>,
     in_attempt: Cell<bool>,
+    read_only_hint: Cell<bool>,
     interrupt: Cell<Option<WaitInterrupt>>,
     parks: Cell<usize>,
     park_error: Cell<Option<WaitInterrupt>>,
@@ -332,6 +333,10 @@ impl Attempt for Tx<'_> {
         self.port.in_attempt.set(false);
         self.outcome
     }
+    fn commit_read_only(self) -> Result<(), Fault> {
+        self.port.read_only_hint.set(true);
+        self.commit()
+    }
     fn abort(self) {
         self.port.in_attempt.set(false);
     }
@@ -432,7 +437,27 @@ fn completed_update_wins_over_a_late_interruption() {
 }
 
 #[test]
+fn no_wait_forwards_the_read_only_hint_through_references() {
+    let port = Port::default();
+    let outcome = Err(Fault::Conflict(ConflictReason::Validation));
+    port.in_attempt.set(true);
+    let tx = Tx {
+        port: &port,
+        writes: 1,
+        outcome,
+    };
+    assert_eq!(Watch::commit_read_only(&&NoWait, tx), outcome);
+    assert!(port.read_only_hint.get());
+    assert!(!port.in_attempt.get());
+}
+
+#[test]
 fn only_successful_writes_notify_after_release() {
+    check_notifications(false);
+    check_notifications(true);
+}
+
+fn check_notifications(hinted: bool) {
     let registry = WaitRegistry::try_with_cells(Port::default(), Some(8)).unwrap();
     let mut handle = registry.register().unwrap();
     let port = registry.port();
@@ -459,7 +484,13 @@ fn only_successful_writes_notify_after_release() {
         };
         assert_eq!(Watch::reads(&&registry, &tx), 1);
         assert_eq!(Watch::reads(&NoWait, &tx), 0);
-        assert_eq!(Watch::commit(&&registry, tx), outcome);
+        let result = if hinted {
+            Watch::commit_read_only(&&registry, tx)
+        } else {
+            Watch::commit(&&registry, tx)
+        };
+        assert_eq!(result, outcome);
+        assert!(!port.read_only_hint.get());
         assert_eq!(handle.is_armed(), Ok(armed));
     }
 }

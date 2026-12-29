@@ -3,6 +3,17 @@ use crate::atomic::Step;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use stm_spi::ConflictReason::{Read as ReadConflict, Validation, WriteLock};
 
+#[path = "read_tests.rs"]
+mod read_tests;
+
+#[cfg(feature = "ss-position")]
+#[path = "position_tests.rs"]
+mod position_tests;
+
+#[cfg(feature = "ss-pair-ro")]
+#[path = "pair_tests.rs"]
+mod pair_tests;
+
 #[test]
 fn layout_audit_addresses_match_the_actual_store() {
     use core::ptr::from_ref;

@@ -83,7 +83,22 @@ stm_module! {
     }
 }
 
+// Use an independent dependency graph so a workspace neighbour cannot
+// accidentally enable the default read path for this test.
+fn default_read_path() {
+    use ledger::{backends::SsStmWithCounters as B, spi::Attempt};
+
+    let store = B::init([5]);
+    let mut scratch = B::scratch::<1, 1>();
+    let mut tx = B::begin(&store, &mut scratch).unwrap();
+    assert_eq!(tx.read(0), Ok(5));
+    assert_eq!(tx.read(0), Ok(5));
+    tx.commit().unwrap();
+    assert_eq!(B::scan_details(&scratch).unwrap().rereads, 1);
+}
+
 fn main() {
+    default_read_path();
     let inferred: ledger::DefaultStm<totals::Initial> = totals::new().unwrap();
     let _: &ledger::GroupedStm<totals::Initial> = &inferred;
     let plain: totals::Stm<SsStm> = totals::new_ungrouped().unwrap();

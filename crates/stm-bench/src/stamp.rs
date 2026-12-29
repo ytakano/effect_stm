@@ -359,6 +359,49 @@ use crate::{
 };
 use stm_bench_clock::Config;
 const DURATION: u64 = 2_000_000_000;
+const PROBE_DURATION: u64 = 150_000_000;
+
+fn series_duration(series: &str) -> u64 {
+    if series == "probe" {
+        PROBE_DURATION
+    } else {
+        DURATION
+    }
+}
+
+fn collection_duration(op: &str, cases: &[Case]) -> Result<u64> {
+    let duration = match op {
+        "probe" => PROBE_DURATION,
+        "group" => DURATION,
+        "diagnose" => return Ok(0),
+        _ => bail!("unknown stamp command"),
+    };
+    ensure!(
+        cases.iter().all(|c| series_duration(&c.series) == duration),
+        "probe series and command must agree"
+    );
+    Ok(duration)
+}
+
+#[test]
+fn collected_series_replay_with_the_same_deadline() {
+    let mut case = Case {
+        app: "intruder".into(),
+        variant: 0,
+        workers: 1,
+        engine: "ss".into(),
+        mode: "all".into(),
+        series: "probe".into(),
+        seed: 1,
+    };
+    let duration = |op, case: &Case| collection_duration(op, std::slice::from_ref(case));
+    assert_eq!(duration("probe", &case).unwrap(), 150_000_000);
+    assert!(duration("group", &case).is_err());
+    case.series = "latency".into();
+    assert!(duration("probe", &case).is_err());
+    assert_eq!(duration("group", &case).unwrap(), 2_000_000_000);
+}
+
 #[derive(Serialize, Deserialize)]
 struct Probes {
     hardware: Environment,
@@ -407,7 +450,7 @@ pub(super) fn command(args: &[String]) -> Result<()> {
                                 .all(|s| s == &probes.session.before.source),
                             "row clocksource mismatch"
                         );
-                        row.check(&probes.session.cal, DURATION)?;
+                        row.check(&probes.session.cal, series_duration(&case.series))?;
                     }
                 }
                 return Ok(());
@@ -471,11 +514,8 @@ pub(super) fn command(args: &[String]) -> Result<()> {
                         .collect::<Result<Vec<_>>>()?,
                 );
             }
-            ensure!(
-                matches!(op.as_str(), "group" | "probe" | "diagnose"),
-                "unknown stamp command"
-            );
             let Group { probes, cases, .. } = input()?;
+            let duration = collection_duration(&op, &cases)?;
             ensure!(
                 hardware.placement_id()? == probes.hardware.placement_id()?,
                 "placement changed"
@@ -486,11 +526,7 @@ pub(super) fn command(args: &[String]) -> Result<()> {
             let env = Env {
                 cpus,
                 cal: session.cal,
-                duration: match op.as_str() {
-                    "probe" => 150_000_000,
-                    "diagnose" => 0,
-                    _ => DURATION,
-                },
+                duration,
             };
             let mut rows = Vec::new();
             let result = (|| -> Result<()> {

@@ -1,0 +1,15 @@
+stage,app,transaction,read_single,read_leading,write_after_single,write,commit,commit_read_only
+conditional,intruder,stamp_reset,0,0,0,1,1,0
+conditional,intruder,capture,1,0,1,0,1,0
+conditional,intruder,assemble,0,0,0,7,1,0
+conditional,intruder,take,0,0,0,1,1,0
+conditional,intruder,consumed,1,0,0,0,0,1
+conditional,labyrinth,stamp_reset,0,0,0,1,1,0
+conditional,labyrinth,pop,1,0,1,0,1,0
+conditional,labyrinth,copy_grid,0,0,0,0,0,1
+conditional,labyrinth,stage,0,0,0,8,1,0
+conditional,labyrinth,reserve,0,0,0,0,1,0
+conditional,vacation,stamp_reset,0,0,0,1,1,0
+conditional,vacation,reserve,0,0,0,3,1,0
+conditional,vacation,cancel,0,0,0,3,1,0
+conditional,vacation,update,0,0,0,8,1,0

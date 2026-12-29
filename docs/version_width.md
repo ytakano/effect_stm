@@ -9,7 +9,8 @@
 - `SsStm`、`Tl2` などの通常名は64ビット。旧 `SsStmWide`、`Tl2Wide` はそれぞれ同じ型の別名である。
   旧32ビット型のレイアウトや上限が必要なら、`version32` を有効にして
   `effect_stm::backends::{SsStm32, Tl232}` などを使う。TL2 は別途 `tl2` を選択する。
-- `effect-stm` で32ビット版だけを使う場合は `default-features = false, features = ["ss-stm", "version32"]`。
+- `effect-stm` で32ビット版だけを使う場合は `default-features = false, features = ["ss-pair-ro", "version32"]`。
+  [従来の探索](../crates/effect-stm/README.md#セル別-ss-stm-のログ探索)には `ss-stm` を選べる。
   版幅を指定せず方式だけを選ぶ場合は64ビットになる。別の依存が32ビットを要求する構成では、
   通常名を使う側も `version64` を明示すると両幅が有効になる。型名ごとの幅は変わらない。
 - 64ビット版は64ビット atomic を必要とする。32ビット版の固定容量ストアでは32ビット atomic で動作する。

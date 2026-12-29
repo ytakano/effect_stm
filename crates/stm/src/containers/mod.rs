@@ -130,9 +130,19 @@ impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
         Ok(self.raw.read(slot)?)
     }
     #[inline]
+    pub fn read_single(&mut self, slot: usize) -> Result<u32> {
+        self.tick()?;
+        Ok(self.raw.read_single(slot)?)
+    }
+    #[inline]
     pub fn write(&mut self, slot: usize, v: u32) -> Result<()> {
         self.tick()?;
         Ok(self.raw.write(slot, v)?)
+    }
+    #[inline]
+    pub fn write_after_single(&mut self, slot: usize, v: u32) -> Result<()> {
+        self.tick()?;
+        Ok(self.raw.write_after_single(slot, v)?)
     }
     pub fn load<T: Codec>(&mut self, slot: usize) -> Result<T> {
         let mut data = [0; 64];

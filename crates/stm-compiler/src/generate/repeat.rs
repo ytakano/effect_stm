@@ -1,5 +1,5 @@
 //! Lower verified repetitions to Rust loops with statically allocated locals.
-use super::{argument, expression, literal, rust_type, value};
+use super::{WordAccess, argument, expression, literal, rust_type, value};
 use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 use std::collections::BTreeSet;
@@ -38,6 +38,7 @@ pub(super) fn helpers(program: &VerifiedProgram) -> TokenStream {
                 program,
                 allocation: helper.allocation(),
                 depth: 0,
+                cursor: None,
                 inputs: params.clone().map(|arg| quote!(#arg)).collect(),
             };
             let locals = frame.locals();
@@ -59,12 +60,13 @@ pub(super) fn helpers(program: &VerifiedProgram) -> TokenStream {
         .collect()
 }
 
-pub(super) fn emit(program: &VerifiedProgram, id: usize) -> TokenStream {
+pub(super) fn emit(program: &VerifiedProgram, id: usize, cursor: Option<&Ident>) -> TokenStream {
     loop_expression(
         program,
         &program.repeats().bodies[id],
         program.allocation(id),
         0,
+        cursor,
         |v| value(program, v),
     )
 }
@@ -74,6 +76,7 @@ fn loop_expression(
     body: &Repeat,
     allocation: &Allocation,
     depth: usize,
+    cursor: Option<&Ident>,
     outer: impl Fn(Value) -> TokenStream,
 ) -> TokenStream {
     let index = format_ident!("_index{depth}");
@@ -101,6 +104,7 @@ fn loop_expression(
         program,
         allocation,
         depth,
+        cursor,
         inputs,
     };
     let locals = frame.locals();
@@ -126,6 +130,7 @@ struct Frame<'a> {
     program: &'a VerifiedProgram,
     allocation: &'a Allocation,
     depth: usize,
+    cursor: Option<&'a Ident>,
     inputs: Vec<TokenStream>,
 }
 
@@ -162,13 +167,21 @@ impl Frame<'_> {
             .collect()
     }
 
-    fn rhs(&self, expr: Expression, ty: Type) -> TokenStream {
+    fn rhs(&self, expr: Expression, ty: Type, save_position: bool) -> TokenStream {
         let operand = |v| self.operand(v);
         match expr {
             // Local slots can only address u32 arrays, never node references.
             Expression::ReadAt(r) => {
                 let reg = self.register(r);
-                quote!(Attempt::read(_tx, #reg)?)
+                if let Some(cursor) = self.cursor {
+                    if save_position {
+                        quote!(Attempt::read_revisit_at(_tx, #reg, &mut #cursor, &mut _last_read)?)
+                    } else {
+                        quote!(Attempt::read_revisit_next(_tx, #reg, &mut #cursor)?)
+                    }
+                } else {
+                    quote!(Attempt::read(_tx, #reg)?)
+                }
             }
             // A reused destination can be either operand. Use the primitive
             // operations directly without rewriting or reordering operands.
@@ -187,13 +200,22 @@ impl Frame<'_> {
                 ty,
                 &rust_type(self.program, ty),
                 operand,
+                WordAccess::Ordinary,
             ),
         }
     }
 
     fn steps(&self, steps: &[Step]) -> TokenStream {
         let mut code = TokenStream::new();
-        for step in steps {
+        // Only a paired second pass with a later array write needs a position.
+        // The next prediction can be far ahead of the actual read on duplicates.
+        let last_write = self.cursor.and_then(|_| {
+            steps
+                .iter()
+                .rposition(|step| matches!(step, Step::WriteAt(..)))
+        });
+        let mut has_position = false;
+        for (index, step) in steps.iter().enumerate() {
             // Calls and nested loops charge only inside the callee or loop.
             if !matches!(step, Step::Call { .. } | Step::Repeat { .. }) {
                 code.extend(quote!(if METERED {
@@ -204,8 +226,13 @@ impl Frame<'_> {
                 Step::Let(dst, expr) => {
                     let slot = self.allocation.slot(*dst);
                     let dest = self.slot(slot);
-                    let rhs = self.rhs(*expr, self.allocation.types()[slot]);
-                    quote!(#dest = #rhs;)
+                    let save_position = matches!(expr, Expression::ReadAt(_))
+                        && last_write.is_some_and(|end| index < end);
+                    let init = (save_position && !has_position)
+                        .then(|| quote!(let mut _last_read = primitive::usize::MAX;));
+                    has_position |= save_position;
+                    let rhs = self.rhs(*expr, self.allocation.types()[slot], save_position);
+                    quote!(#init #dest = #rhs;)
                 }
                 Step::Call { dst, helper, args } => {
                     let dest = self.register(*dst);
@@ -219,7 +246,11 @@ impl Frame<'_> {
                 }
                 Step::WriteAt(r, v) => {
                     let (slot, v) = (self.register(*r), self.operand(*v));
-                    quote!(Attempt::write(_tx, #slot, #v)?;)
+                    if has_position {
+                        quote!(Attempt::write_revisit(_tx, #slot, #v, _last_read)?;)
+                    } else {
+                        quote!(Attempt::write(_tx, #slot, #v)?;)
+                    }
                 }
                 Step::BreakIf(condition) => {
                     let test = self.operand(*condition);
@@ -232,6 +263,7 @@ impl Frame<'_> {
                         body,
                         self.allocation.nested(*dst),
                         self.depth + 1,
+                        None,
                         |v| self.operand(v),
                     );
                     quote!(#dest = #nested;)

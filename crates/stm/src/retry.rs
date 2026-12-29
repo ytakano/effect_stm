@@ -106,6 +106,12 @@ pub trait Watch<A: Attempt>: Admission {
     fn reads(&self, tx: &A) -> usize;
     fn dependency(&self, tx: &A, initial: usize) -> Self::Dependency;
     fn commit(&self, tx: A) -> Result<(), Fault>;
+
+    /// Preserve write notifications even if the read-only hint is wrong.
+    #[inline]
+    fn commit_read_only(&self, tx: A) -> Result<(), Fault> {
+        self.commit(tx)
+    }
 }
 
 impl Admission for NoWait {
@@ -131,6 +137,11 @@ impl<A: Attempt> Watch<A> for NoWait {
     #[inline]
     fn commit(&self, tx: A) -> Result<(), Fault> {
         tx.commit()
+    }
+
+    #[inline]
+    fn commit_read_only(&self, tx: A) -> Result<(), Fault> {
+        tx.commit_read_only()
     }
 }
 
@@ -187,6 +198,11 @@ impl<A: Attempt, H: Watch<A> + ?Sized> Watch<A> for &H {
     #[inline]
     fn commit(&self, tx: A) -> Result<(), Fault> {
         H::commit(self, tx)
+    }
+
+    #[inline]
+    fn commit_read_only(&self, tx: A) -> Result<(), Fault> {
+        H::commit_read_only(self, tx)
     }
 }
 

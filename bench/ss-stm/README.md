@@ -7,6 +7,9 @@
 集計器は `ss-stm-base-64`、`ss-stm-64`、`norec-bounded-64` を検査する。
 以下の保存済み32ビット測定は当時のリビジョンの集計器で再生する。
 
+[セル別 SS-STM のログ探索と条件付き更新](pair_ro/README.md) には、後続の Issue #44 で行った
+2b・pair-ro・単一 Mutex の比較と、版共有への影響をまとめた。
+
 ## 結果の読み方
 
 2026年12月24日（JST）、[計測コード 4de1cdf](https://github.com/ytakano/effect_stm/commit/4de1cdf6bed2886890767d55c508cd6af5441e58)
