@@ -1,0 +1,429 @@
+diff --git a/bench/applications/first_read/dependent.py b/bench/applications/first_read/dependent.py
+index a90719d..6ab5240 100644
+--- a/bench/applications/first_read/dependent.py
++++ b/bench/applications/first_read/dependent.py
+@@ -34,5 +34,5 @@ def columns(case):
+
+
+-def diagnostics(case, reuse):
++def diagnostics(case, reuse, tail):
+     """Replay logical addresses, including the modulo-64 filter and positional predictions."""
+     reads, writes, seen = [], [], set()
+@@ -40,8 +40,9 @@ def diagnostics(case, reuse):
+              revalidate=0, revalidate_calls=0, loop_prepared=0, loop_extensions=0, prefetched=0)
+
+-    def pending(slot):
++    def pending(slot, reading):
+         # Each case appends new write addresses in ascending order.
+         if writes and slot <= writes[-1]:
+-            for address in writes:
++            order = writes[-1:] + writes[:-1] if reading and tail else writes
++            for address in order:
+                 d["pending"] += 1
+                 if address == slot:
+@@ -50,5 +51,5 @@ def diagnostics(case, reuse):
+
+     def read(slot, position=None):
+-        if pending(slot):
++        if pending(slot, True):
+             return
+         predicted = position is not None and position < len(reads)
+@@ -70,5 +71,5 @@ def diagnostics(case, reuse):
+
+     def write(slot):
+-        if not pending(slot):
++        if not pending(slot, False):
+             # Updates carry the exact preceding read position. Blind output
+             # writes can collide with a key but never have a read dependency.
+@@ -110,10 +111,10 @@ def expected(case, arm, timed):
+                requests=requests, checksum=checksum)
+     if not timed:
+-        row.update(diagnostics(case, arm != "ordered"))
++        row.update(diagnostics(case, arm != "ordered", arm == "tail"))
+     return row
+
+
+ def check(rows, arm, timed):
+-    require(arm in design.ARMS["leading"] and len(rows) == len(CASES), "invalid dependent series")
++    require(arm in design.ARMS["combine"] and len(rows) == len(CASES), "invalid dependent series")
+     for row, case in zip(rows, CASES, strict=True):
+         ref = expected(case, arm, timed)
+diff --git a/bench/applications/first_read/series.py b/bench/applications/first_read/series.py
+index aa89c97..d8e8dec 100644
+--- a/bench/applications/first_read/series.py
++++ b/bench/applications/first_read/series.py
+@@ -1,3 +1,3 @@
+-"""Straight-line reads and dependent probes with tight and oversized logs."""
++"""Straight-line reads, dependent probes and pending-write lookup positions."""
+ import argparse
+ from collections import defaultdict
+@@ -22,9 +22,12 @@ WORKER = 6
+ EXTERNS = ("stm", "stm_backends")
+ BUILD = "read_series.build.json"
+-ARMS = design.ARMS["leading"]
++ARMS = design.ARMS["combine"]
+ SIZES = {2: 200000, 4: 150000, 8: 80000, 16: 40000}
+ CASES = [(n, r, m) for n, r in [*((n, 16) for n in SIZES), (8, 64)]
+          for m in ((n-1, 0, 3) if n == 8 else (n-1, 0))]
+-ALL_CASES = [*CASES, *dependent.CASES]
++LOG_CASES = [(f"log-{kind}-{n}", n, start, mask) for n in (4, 64)
++             for kind, start, mask in (("first", 1, 0), ("middle", 1+n//2, 0), ("last", n, 0),
++                                       ("cycle", 1, n-1), ("miss", 0, 0))]
++ALL_CASES = [*CASES, *dependent.CASES, *LOG_CASES]
+
+
+@@ -106,4 +109,32 @@ def checksum(n, m, requests):
+
+
++def log_expected(case, arm, timed):
++    name, n, start, mask = case
++    requests = 1000 if timed else 1
++    # The value in each written cell grows by 65 per request. Cell 0 stays at 7.
++    final = [7] + [65 * requests + slot for slot in range(1, n+1)] + [0] * (64-n)
++    reads = [start + i % (mask+1) for i in range(64)]
++    checksum = sum(7 * requests if slot == 0 else requests * (65 + slot + final[slot]) // 2
++                   for slot in reads)
++    row = dict(case=name, writes=n, reads=64, start=start, mask=mask, read_cap=64, write_cap=64,
++               cells=65, trial=arm, mode="time" if timed else "diag", requests=requests,
++               checksum=checksum, final_values=final)
++    if not timed:
++        # Ascending writes all bypass the scan. Each read probes one permutation
++        # of the live log up to and including the match, or the full log on a miss.
++        order = list(range(1, n+1))
++        if arm == "tail":
++            order.insert(0, order.pop())
++        pending = sum(order.index(slot)+1 if slot else n for slot in reads)
++        shared = reads.count(0)
++        first = int(shared > 0)
++        hits = shared - first
++        rereads = hits if arm != "ordered" else 0
++        row.update(pending=pending, slot_first=first, slot_hits=hits, slot=hits, rereads=rereads,
++                   revalidate=hits-rereads, revalidate_calls=shared-rereads, finalize=first,
++                   cas_attempts=n, scanned_entries=pending+hits+hits-rereads+first)
++    return row
++
++
+ def check(rows, arm, timed):
+     require(arm in ARMS and len(rows) == len(ALL_CASES), "invalid series")
+@@ -124,5 +155,12 @@ def check(rows, arm, timed):
+                             revalidate_entries=distinct*(distinct-1)//2+extra, cas_attempts=0, prefetched=0)
+         require(encode(expected) == encode(row), f"wrong series row {row}")
+-    dependent.check(rows[len(CASES):], arm, timed)
++    dependent.check(rows[len(CASES):-len(LOG_CASES)], arm, timed)
++    for row, case in zip(rows[-len(LOG_CASES):], LOG_CASES, strict=True):
++        expected = log_expected(case, arm, timed)
++        require(isinstance(row, dict), "invalid log row")
++        if timed:
++            require(integer(row.get("elapsed_ns")) and row["elapsed_ns"] > 0, "invalid duration")
++            expected.update(elapsed_ns=row["elapsed_ns"])
++        require(encode(expected) == encode(row), f"wrong log row {row}")
+
+
+@@ -133,5 +171,5 @@ def jobs():
+         for j in range(3):
+             i = (b+j) % len(design.LAYOUTS)
+-            for arm in design.arms_order("leading", b, i):
++            for arm in design.arms_order("combine", b, i):
+                 yield dict(layout=design.LAYOUTS[i], arm=arm, mode="time", block=b+1)
+
+@@ -159,4 +197,7 @@ def report(samples):
+             n, r, m = case
+             columns = dict(case="straight", reads=n, read_cap=r, write_cap=8, mask=m, period=m+1)
++        elif case in LOG_CASES:
++            name, _, _, m = case
++            columns = dict(case=name, reads=64, read_cap=64, write_cap=64, mask=m, period=m+1)
+         else:
+             columns = dependent.columns(case)
+@@ -173,5 +214,5 @@ def identity(root):
+     require(unseal(record) == linked_build(root), "series build changed")
+     for layout in design.LAYOUTS:
+-        release.checked(root/layout, "leading")
++        release.checked(root/layout, "combine")
+     return record
+
+diff --git a/bench/applications/first_read/series.rs b/bench/applications/first_read/series.rs
+index 1349664..1d7d955 100644
+--- a/bench/applications/first_read/series.rs
++++ b/bench/applications/first_read/series.rs
+@@ -1,3 +1,3 @@
+-//! Straight-line fixed-store reads and the original dependent controls.
++//! Straight-line reads, dependent controls and pending-write lookup positions.
+ #![forbid(unsafe_code)]
+
+@@ -149,4 +149,127 @@ fn measure<B: Backend, const R: usize>(
+ }
+
++stm::stm_module! {
++    pub mod log_tx {
++        pub transaction probe(
++            a: Array<65, u32>, n: u32, start: u32, mask: u32, base: u32
++        ) -> u32 {
++            let mut current = base;
++            for i in 0..bounded(n, 64) {
++                let value = current + 1;
++                write(a[i + 1], value);
++                current = value;
++            }
++            let mut sum = 0;
++            for i in 0..bounded(64, 64) {
++                sum = sum + read(a[start + (i & mask)]);
++            }
++            sum
++        }
++    }
++}
++
++// Every position uses the same code, capacities and request-dependent values.
++// Cell zero is absent from the log but below its maximum, even for n = 4.
++#[inline(never)]
++fn log_batch<B: Backend>(
++    n: u32,
++    start: u32,
++    mask: u32,
++    requests: u32,
++    timed: bool,
++) -> (u64, u128, [u32; 65], log_tx::Context<B, 64, 64>) {
++    assert!(matches!(n, 4 | 64) && start <= n && mask <= n - start);
++    assert!(mask == 0 || (start == 1 && mask == n - 1));
++    assert!((1..=1_000).contains(&requests));
++    let mut cells = [0; 65];
++    cells[0] = 7;
++    let db = log_tx::Stm::<B>::with_layout(log_tx::Layout::fixed(cells)).unwrap();
++    let mut cx = log_tx::Context::<B, 64, 64>::new();
++    let policy = Policy::max_attempts(1)
++        .unwrap()
++        .with_instruction_budget(log_tx::probe::K);
++    let mut reports = Vec::new();
++    reports.resize_with(requests as usize, || None);
++    let clock = timed.then(Instant::now);
++    for (i, report) in reports.iter_mut().enumerate() {
++        let base = 65 * (i as u32 + 1);
++        let call = log_tx::probe::bind(&db, db.values().array(), n, start, mask, base).unwrap();
++        *report = Some(black_box(call).run(&mut cx, policy));
++    }
++    let elapsed = clock.map_or(0, |t| t.elapsed().as_nanos());
++    let mut checksum = 0;
++    for (i, report) in reports.into_iter().enumerate() {
++        let report = report.unwrap();
++        assert_eq!((report.attempts, report.conflicts), (1, 0));
++        let value = report.result.unwrap();
++        // Complete cycles have mean offset mask/2, including constant indices.
++        let expected = if start == 0 {
++            64 * cells[0]
++        } else {
++            64 * (65 * (i as u32 + 1) + start) + 32 * mask
++        };
++        assert_eq!(value, expected);
++        checksum += u64::from(value);
++    }
++    for slot in 1..=n {
++        cells[slot as usize] = 65 * requests + slot;
++    }
++    let final_values = db.into_values();
++    assert_eq!(final_values, cells);
++    (checksum, elapsed, final_values, cx)
++}
++
++fn log_positions<B: Backend>(trial: &str, diag: bool) {
++    let mode = if diag { "diag" } else { "time" };
++    let requests = if diag { 1 } else { 1_000 };
++    for n in [4, 64] {
++        for (kind, start, mask) in [
++            ("first", 1, 0),
++            ("middle", n / 2 + 1, 0),
++            ("last", n, 0),
++            ("cycle", 1, n - 1),
++            ("miss", 0, 0),
++        ] {
++            if !diag {
++                log_batch::<B>(n, start, mask, 128, false);
++            }
++            let (checksum, elapsed, final_values, mut cx) =
++                log_batch::<B>(n, start, mask, requests, !diag);
++            let metrics = if diag {
++                let d = cx.scan_details().unwrap();
++                let stats = cx.take_counters().unwrap();
++                assert_eq!(stats.scanned_entries, Some(d.scanned_entries()));
++                assert_eq!(
++                    stats.validations,
++                    Some(d.revalidate.calls + d.finalize.calls)
++                );
++                assert_eq!(d.pending.calls, u64::from(n + 64));
++                assert_eq!(d.link.entries, 0);
++                assert_eq!(d.prefetched, 0);
++                assert_eq!(d.finalize.calls, 1);
++                format!(
++                    r#""pending":{},"slot_first":{},"slot_hits":{},"slot":{},"rereads":{},"revalidate":{},"revalidate_calls":{},"finalize":{},"cas_attempts":{},"scanned_entries":{}"#,
++                    d.pending.entries,
++                    d.slot_first,
++                    d.slot_hits,
++                    d.slot.entries,
++                    d.rereads,
++                    d.revalidate.entries,
++                    d.revalidate.calls,
++                    d.finalize.entries,
++                    stats.cas_attempts.unwrap(),
++                    d.scanned_entries()
++                )
++            } else {
++                assert!(elapsed > 0);
++                format!(r#""elapsed_ns":{elapsed}"#)
++            };
++            println!(
++                r#"{{"case":"log-{kind}-{n}","writes":{n},"reads":64,"start":{start},"mask":{mask},"read_cap":64,"write_cap":64,"cells":65,"trial":"{trial}","mode":"{mode}","requests":{requests},"checksum":{checksum},"final_values":{final_values:?},{metrics}}}"#
++            );
++        }
++    }
++}
++
+ fn series<B: Backend>(trial: &str, diag: bool, reuse: bool) {
+     macro_rules! probe {
+@@ -168,4 +291,5 @@ fn series<B: Backend>(trial: &str, diag: bool, reuse: bool) {
+     probe!(sum8, 8, 64, 80_000);
+     dependent::run::<B>(trial, diag);
++    log_positions::<B>(trial, diag);
+ }
+
+@@ -201,9 +325,9 @@ fn main() -> Result<(), &'static str> {
+         "ordered" => dispatch!(false, false),
+         "matched" => dispatch!(true, false),
+-        "single" => dispatch!(true, true),
+-        "leading" => dispatch!(true, true, true),
+-        "split" => dispatch!(true, true, false, true),
+         "wide" => dispatch!(true, true, true, true),
+-        _ => return Err("expected ordered, matched, single, leading, split or wide"),
++        "joint" => dispatch!(true, true, false, true, true),
++        "both" => dispatch!(true, true, true, true, true),
++        "tail" => dispatch!(true, true, true, true, true, true),
++        _ => return Err("expected ordered, matched, wide, joint, both or tail"),
+     }
+     Ok(())
+diff --git a/bench/applications/first_read/test_dependent.py b/bench/applications/first_read/test_dependent.py
+index b0be527..7ee6222 100644
+--- a/bench/applications/first_read/test_dependent.py
++++ b/bench/applications/first_read/test_dependent.py
+@@ -9,9 +9,12 @@ class Dependent(unittest.TestCase):
+         # Pinned independently from reuse/data/single-probes/diagnostics.csv.
+         # In the duplicate case, 65 of 128 revisits hit a position prediction.
+-        for arm in design.ARMS["leading"]:
++        for arm in design.ARMS["combine"]:
+             rows = [dependent.expected(case, arm, False) for case in dependent.CASES]
+             dependent.check(rows, arm, False)
+             self.assertEqual([r["position_hits"] for r in rows], [0, 0, 0, 128, 65])
+-            self.assertEqual([r["pending"] for r in rows], [0, 0, 4096, 0, 1056])
++            # In pending-64 only the 64 hits move to the front. All misses
++            # still scan 0 + ... + 63 entries. Duplicates visit a full cycle.
++            pending = 2080 if arm == "tail" else 4096
++            self.assertEqual([r["pending"] for r in rows], [0, 0, pending, 0, 1056])
+             self.assertEqual([r["cas_attempts"] for r in rows], [0, 0, 64, 64, 32])
+             self.assertEqual([r["checksum"] for r in rows], [1, 1, 1, 4160, 2144])
+@@ -22,5 +25,5 @@ class Dependent(unittest.TestCase):
+                                             (128, 128, 8128, 12544), (65, 159, 10112, 15967)])
+             else:
+-                self.assertEqual(observed, [(0, 8, 28, 28), (4, 4, 6, 16), (32, 32, 496, 5680),
++                self.assertEqual(observed, [(0, 8, 28, 28), (4, 4, 6, 16), (32, 32, 496, 1584 + pending),
+                                             (128, 128, 8128, 12544), (128, 96, 4560, 10415)])
+
+@@ -44,5 +47,5 @@ class Dependent(unittest.TestCase):
+                 dependent.check(invalid, "wide", False)
+         with self.assertRaises(ValueError):
+-            dependent.check(rows, "split", False)
++            dependent.check(rows, "both", False)
+         with self.assertRaises(ValueError):
+             dependent.check(rows, "wide", True)
+@@ -51,2 +54,8 @@ class Dependent(unittest.TestCase):
+             with self.subTest(change=change), self.assertRaises(ValueError):
+                 dependent.check([*rows[:-1], dict(rows[-1], **change)], "wide", False)
++
++    def test_tail_rejects_original_pending_search_even_with_consistent_total(self):
++        rows = [dependent.expected(c, "tail", False) for c in dependent.CASES]
++        rows[2].update(pending=4096, scanned_entries=5680)
++        with self.assertRaises(ValueError):
++            dependent.check(rows, "tail", False)
+diff --git a/bench/applications/first_read/test_series.py b/bench/applications/first_read/test_series.py
+index 3bef47f..9d8d1c3 100644
+--- a/bench/applications/first_read/test_series.py
++++ b/bench/applications/first_read/test_series.py
+@@ -22,5 +22,6 @@ def diagnostic(arm):
+                           final_values=list(range(1, 17)), prefetched=0, link_entries=0,
+                           cas_attempts=0, revalidate_entries=revalidated))
+-    return cases + [dependent.expected(case, arm, False) for case in dependent.CASES]
++    cases.extend(dependent.expected(case, arm, False) for case in dependent.CASES)
++    return cases + [series.log_expected(case, arm, False) for case in series.LOG_CASES]
+
+
+@@ -32,6 +33,8 @@ def timed(arm):
+                   elapsed_ns=duration)
+              for n, r, m in series.CASES for count in (series.SIZES[n],)]
+-    return cases + [dict(dependent.expected(case, arm, True), elapsed_ns=duration)
+-                    for case in dependent.CASES]
++    cases.extend(dict(dependent.expected(case, arm, True), elapsed_ns=duration)
++                 for case in dependent.CASES)
++    return cases + [dict(series.log_expected(case, arm, True), elapsed_ns=duration)
++                    for case in series.LOG_CASES]
+
+
+@@ -44,5 +47,5 @@ class Series(unittest.TestCase):
+             cases = diagnostic(arm)
+             series.check(cases, arm, False)
+-            self.assertEqual(len(cases), 17)
++            self.assertEqual(len(cases), 27)
+             with self.assertRaises(ValueError):
+                 series.check(cases[:-1], arm, False)
+@@ -54,12 +57,45 @@ class Series(unittest.TestCase):
+                 series.check(cases, arm, False)
+
++    def test_log_search_costs_and_results(self):
++        self.assertEqual(series.ARMS, ("ordered", "matched", "wide", "joint", "both", "tail"))
++        for arm in series.ARMS:
++            rows = diagnostic(arm)[17:]
++            self.assertEqual([r["pending"] for r in rows],
++                             [128, 256, 64, 160, 256, 128, 2176, 64, 2080, 4096] if arm == "tail"
++                             else [64, 192, 256, 160, 256, 64, 2112, 4096, 2080, 4096])
++            self.assertEqual([r["checksum"] for r in rows],
++                             [4224, 4352, 4416, 4320, 448, 4224, 6272, 8256, 6240, 448])
++            self.assertEqual(rows[-1]["scanned_entries"], 4223 if arm == "ordered" else 4160)
++        rows = timed("tail")[17:]
++        self.assertEqual([r["requests"] for r in rows], [1000]*10)
++        self.assertEqual(rows[2]["final_values"], [7, 65001, 65002, 65003, 65004] + [0]*60)
++        self.assertEqual(rows[-1]["final_values"], [7, *range(65001, 65065)])
++        self.assertEqual(rows[-1]["checksum"], 448000)
++        self.assertEqual(rows[-2]["checksum"], sum(64*65*i + 2080 for i in range(1, 1001)))
++
++    def test_wrong_search_order_misses_and_committed_values(self):
++        rows = diagnostic("tail")
++        for i, edit in ((17, dict(pending=64, scanned_entries=64)), (18, dict(start=2)),
++                        (24, dict(pending=4096, scanned_entries=4096)), (25, dict(mask=0)),
++                        (26, dict(pending=0, scanned_entries=64)), (26, dict(rereads=0))):
++            modified = rows.copy()
++            modified[i] = dict(rows[i], **edit)
++            with self.subTest(i=i, edit=edit), self.assertRaises(ValueError):
++                series.check(modified, "tail", False)
++        rows = timed("both")
++        for edit in (dict(final_values=rows[17]["final_values"]), dict(checksum=448),
++                     dict(elapsed_ns=True), dict(requests=999), dict(pending=4096)):
++            with self.subTest(edit=edit), self.assertRaises(ValueError):
++                series.check([*rows[:-1], dict(rows[-1], **edit)], "both", True)
++
+     def test_report_pairs_all_cases(self):
+         rows = {(a, mode): make(a) for a in series.ARMS for mode, make in
+                 (("diag", diagnostic), ("time", timed))}
+-        samples = [dict(job=j, start=i*200, end=(i+1)*200, rows=rows[j["arm"], j["mode"]])
++        samples = [dict(job=j, start=i*300, end=(i+1)*300, rows=rows[j["arm"], j["mode"]])
+                    for i, j in enumerate(series.jobs())]
+         records = list(csv.DictReader(series.report(samples).decode().splitlines()))
+-        self.assertEqual(len(records), 3*17*15)
+-        self.assertEqual({row["case"] for row in records}, {"straight", *(c.case for c in dependent.CASES)})
++        self.assertEqual(len(records), 3*27*15)
++        self.assertEqual({row["case"] for row in records},
++                         {"straight", *(c.case for c in dependent.CASES), *(c[0] for c in series.LOG_CASES)})
+         for row in records:
+             self.assertEqual(int(row["n"]), 12)
+@@ -68,4 +104,7 @@ class Series(unittest.TestCase):
+                 self.assertEqual(int(row["period"]), int(row["mask"])+1)
+                 self.assertEqual(row["write_cap"], "8")
++            elif row["case"].startswith("log-"):
++                self.assertEqual(int(row["period"]), int(row["mask"])+1)
++                self.assertEqual((row["read_cap"], row["write_cap"], row["reads"]), ("64",)*3)
+             else:
+                 self.assertEqual(row["mask"], "")

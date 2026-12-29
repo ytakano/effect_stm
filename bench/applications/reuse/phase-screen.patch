@@ -1,0 +1,184 @@
+diff --git a/bench/stamp/schedule.py b/bench/stamp/schedule.py
+index 8d19b4e..5e2ca98 100644
+--- a/bench/stamp/schedule.py
++++ b/bench/stamp/schedule.py
+@@ -21,25 +21,24 @@ READ_FEATURES = {"selective": "ss-selective", "position": "ss-position", "prefet
+ # Select one Cargo feature. ss-ordered also enables ss-position in the binary.
+ READ_OPTIONS = {name: {name} for name in READ_FEATURES}
+ READ_OPTIONS["ordered"] = {"position", "ordered"}
+-REUSE = {"ordered-aa": ("ordered", "ordered"), "always": ("ordered", "always"),
+-         "capacity": ("ordered", "capacity"), "prefix": ("ordered", "prefix"),
+-         "always-capacity": ("always", "capacity"), "always-prefix": ("always", "prefix"),
+-         "capacity-prefix": ("capacity", "prefix")}
++REUSE = {"ordered-aa": ("ordered", "ordered"), "phase": ("ordered", "phase"),
++         "matched": ("ordered", "matched"), "plain": ("ordered", "plain"),
++         "phase-matched": ("phase", "matched"), "phase-plain": ("phase", "plain"),
++         "matched-plain": ("matched", "plain")}
+ REUSE_FEATURES = {"ordered": ["stm-backends/ss-ordered"],
+-                  "always": ["stm-backends/ss-ordered", "stm-backends/ss-reread"],
+-                  "capacity": ["stm-backends/ss-reuse-capacity"],
+-                  "prefix": ["stm-backends/ss-reuse-prefix"]}
++                  "phase": ["stm-backends/ss-read-phase"],
++                  "matched": ["stm-backends/ss-reuse-match"],
++                  "plain": ["stm-backends/ss-reuse-plain"]}
+ COMPARISONS = ("aa", "reread", "index", "combined", *READ_FEATURES, *REUSE)
+
+
+ def reuse_variant(flags):
+     mode = flags["reuse"]
+-    if (flags["reuse_min"] != 16 or mode not in ("off", "capacity", "prefix")
+-            or flags["index"] != "none" or type(flags["reread"]) is not bool
+-            or (flags["reread"] and mode != "off")
++    if (flags["reuse_min"] != 16 or mode not in ("off", "phase", "matched", "plain")
++            or flags["index"] != "none" or flags["reread"] is not False
+             or any(flags[k] is not (k in READ_OPTIONS["ordered"]) for k in READ_FEATURES)):
+         raise ValueError("invalid ordered reuse build")
+-    return "always" if flags["reread"] else "ordered" if mode == "off" else mode
++    return "ordered" if mode == "off" else mode
+
+
+ def read_variant(flags):
+diff --git a/bench/applications/reuse/screen.py b/bench/applications/reuse/screen.py
+index a14d7f3..6e0bfda 100644
+--- a/bench/applications/reuse/screen.py
++++ b/bench/applications/reuse/screen.py
+@@ -16,8 +16,8 @@ from bench.applications.reread import build, quick
+ from bench.applications.runner import save
+ from bench.stamp import paired, runner, schedule
+
+-LIVE = Path(__file__).resolve().parents[3]
+-CPUS = {"ordered": "2", "always": "4", "capacity": "6", "prefix": "8"}
++LIVE = Path(os.environ.get("REUSE_ROOT", Path(__file__).resolve().parents[3])).resolve()
++CPUS = {"ordered": "2", "phase": "4", "matched": "6", "plain": "8"}
+ STAGES = ("main", "guard", "vacation")
+
+
+diff --git a/bench/applications/reuse/test_screen.py b/bench/applications/reuse/test_screen.py
+index 6b39454..628394f 100644
+--- a/bench/applications/reuse/test_screen.py
++++ b/bench/applications/reuse/test_screen.py
+@@ -7,8 +7,10 @@ from unittest.mock import patch
+ from bench.applications.reread import test_quick
+
+ if __package__:
++    from . import probe
+     from . import screen as s
+ else:
++    import probe
+     import screen as s
+
+
+@@ -19,14 +21,14 @@ class Decisions(unittest.TestCase):
+                         workers=7, method="ss", pairs=n, misses=missed,
+                         speed=.9 if missed else 1, p99=1, success=0, limit=0)
+
+-        rows = [result("ordered-aa", 6, "speed"), result("capacity", 6, "")]
++        rows = [result("ordered-aa", 6, "speed"), result("matched", 6, "")]
+         self.assertEqual({r["status"] for r in s.decisions(rows)}, {"recheck"})
+-        rows.extend([result("ordered-aa", 12, "speed"), result("capacity", 12, "")])
++        rows.extend([result("ordered-aa", 12, "speed"), result("matched", 12, "")])
+         self.assertEqual({r["status"] for r in s.decisions(rows)}, {"hold"})
+         rows[2] = result("ordered-aa", 12, "")
+         self.assertEqual({r["status"] for r in s.decisions(rows)}, {"maintained"})
+-        rows[3] = result("capacity", 12, "speed")
+-        [candidate] = [r for r in s.decisions(rows) if r["comparison"] == "capacity"]
++        rows[3] = result("matched", 12, "speed")
++        [candidate] = [r for r in s.decisions(rows) if r["comparison"] == "matched"]
+         self.assertEqual((candidate["status"], candidate["speed"]), ("miss", .9))
+         with self.assertRaisesRegex(ValueError, "duplicate"):
+             list(s.decisions(rows+rows))
+@@ -40,8 +42,8 @@ class Decisions(unittest.TestCase):
+
+
+ def flags(name):
+-    return dict(test_quick.flags("ordered"), reread=name == "always", reuse_min=16,
+-                reuse=name if name in ("capacity", "prefix") else "off", index="none")
++    return dict(test_quick.flags("ordered"), reread=False, reuse_min=16,
++                reuse="off" if name == "ordered" else name, index="none")
+
+
+ @unittest.skipUnless(hasattr(s.schedule, "REUSE"), "requires the isolated reuse patch")
+@@ -107,6 +109,13 @@ class Screen(unittest.TestCase):
+         return row
+
+     def test_configuration_and_scope(self):
++        self.assertEqual(set(s.CPUS), {"ordered", "phase", "matched", "plain"})
++        for name in s.CPUS:
++            self.assertEqual(s.paired.features(flags(name)), ["stm-backends/" + probe.FEATURES[name]])
++            with self.assertRaises(ValueError):
++                s.schedule.reuse_variant(dict(flags(name), reread=True))
++        self.assertEqual(set(s.schedule.REUSE), {"ordered-aa", "phase", "matched", "plain",
++                                                "phase-matched", "phase-plain", "matched-plain"})
+         for name, (left, right) in s.schedule.REUSE.items():
+             with self.subTest(name=name):
+                 groups, blocks = s.quick.plans(name, "guard", 6, False)
+@@ -115,30 +124,28 @@ class Screen(unittest.TestCase):
+                 self.assertEqual(len(jobs), 20)
+                 self.assertEqual([j["variant"] for j in jobs[:4]], [left, right, right, left])
+                 self.assertTrue(all(j["spec"]["engine"] == "ss-grouped" for j in jobs))
+-        self.assertEqual(s.paired.features(flags("always")),
+-                         ["stm-backends/ss-ordered", "stm-backends/ss-reread"])
+         for bad in (dict(position=False), dict(prefetch=True), dict(reuse_min=15),
+-                    dict(reuse="static"), dict(reread=True)):
++                    dict(reuse="capacity"), dict(reuse="prefix"), dict(reread=0)):
+             with self.assertRaises(ValueError):
+-                s.schedule.reuse_variant(dict(flags("prefix"), **bad))
++                s.schedule.reuse_variant(dict(flags("plain"), **bad))
+         with self.assertRaises(ValueError):
+-            s.quick.plans("prefix", "guard", 12, False, ["short:read8:-:ss:1"])
++            s.quick.plans("plain", "guard", 12, False, ["short:read8:-:ss:1"])
+
+     def test_grouped_stamp_policy_and_configuration_mismatch(self):
+-        binary = self.root/"bin/prefix/stm-bench"
++        binary = self.root/"bin/plain/stm-bench"
+         info = s.paired.identity(binary)
+-        case = s.quick.plans("prefix", "guard", 6, False, ["stamp:labyrinth:1:ss-grouped:7"])[0][0][1]
++        case = s.quick.plans("plain", "guard", 6, False, ["stamp:labyrinth:1:ss-grouped:7"])[0][0][1]
+         with s.runner.measurement_lock():
+             [row] = self.invoke("probe", dict(cases=[case]), binary=binary)
+         s.paired.check_row(row, info)
+-        for bad in (dict(build_reuse="off"), dict(reuse="prefix"), dict(reuse_min=17),
++        for bad in (dict(build_reuse="off"), dict(reuse="plain"), dict(reuse_min=17),
+                     dict(ordered=True), dict(reread=True)):
+             changed = dict(row, details=dict(row["details"], **bad))
+             with self.assertRaises(ValueError):
+                 s.paired.check_row(changed, info)
+-        other = s.paired.identity(self.root/"bin/always/stm-bench")
++        other = s.paired.identity(self.root/"bin/phase/stm-bench")
+         with self.assertRaises(ValueError):
+-            s.paired.check_builds("capacity-prefix", dict(left=other, right=info))
++            s.paired.check_builds("matched-plain", dict(left=other, right=info))
+
+     def test_failed_smoke_preserves_affinity_and_does_not_authorize_measurement(self):
+         s.paired.smoke.side_effect = ValueError("bad round")
+@@ -162,7 +169,7 @@ class Screen(unittest.TestCase):
+         self.assertEqual(s.paired.smoke.call_count, 4)
+         self.assertEqual(self.affinity, {0})
+         self.command("verify")
+-        (self.root/"bin/always/ss_search").write_text("swapped")
++        (self.root/"bin/phase/ss_search").write_text("swapped")
+         with self.assertRaisesRegex(ValueError, "wrong release"):
+             self.command("verify")
+
+@@ -174,17 +181,17 @@ class Screen(unittest.TestCase):
+             return row
+         with patch.object(s.quick.paired, "run_row", side_effect=wrong), self.assertRaisesRegex(
+                 ValueError, "short reuse"):
+-            self.command("quick", "always-prefix", "guard", "bad", "--only", "short:read8:-:ss-grouped:1")
++            self.command("quick", "phase-plain", "guard", "bad", "--only", "short:read8:-:ss-grouped:1")
+         self.assertTrue((self.root/"bad/failed.gz").is_file())
+         self.assertFalse((self.root/"bad/complete.gz").exists())
+
+     def test_replay_and_export(self):
+         self.command("preflight")
+         self.command("quick", "ordered-aa", "main", "aa")
+-        self.command("quick", "prefix", "main", "ab")
+-        self.command("quick", "capacity-prefix", "guard", "guard", "--pairs", 12,
++        self.command("quick", "plain", "main", "ab")
++        self.command("quick", "matched-plain", "guard", "guard", "--pairs", 12,
+                      "--only", "short:private-inc:-:ss-grouped:7", "--only", "stamp:labyrinth:1:ss-grouped:7")
+-        self.command("quick", "always", "vacation", "vacation")
++        self.command("quick", "phase", "vacation", "vacation")
+         out = self.root.parent/"tables"
+         self.command("export", "aa", "ab", "guard", "vacation", "--out", out)
+         def read(name):

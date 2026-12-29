@@ -1,0 +1,184 @@
+diff --git a/crates/stm-backends/src/exports.rs b/crates/stm-backends/src/exports.rs
+index 1028b94..a611f03 100644
+--- a/crates/stm-backends/src/exports.rs
++++ b/crates/stm-backends/src/exports.rs
+@@ -46,7 +46,8 @@ pub mod model {
+         const TAIL: bool = false,
+         const EARLY: bool = false,
++        const BOUND: bool = false,
+     > = super::super::ss_stm::Bounded<
+         H,
+-        super::super::ss_stm::History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY>,
++        super::super::ss_stm::History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY, BOUND>,
+     >;
+     #[cfg(feature = "tl2-bounded")]
+diff --git a/crates/stm-conformance/tests/opacity/observe.rs b/crates/stm-conformance/tests/opacity/observe.rs
+index 711eda8..fe26f3d 100644
+--- a/crates/stm-conformance/tests/opacity/observe.rs
++++ b/crates/stm-conformance/tests/opacity/observe.rs
+@@ -28,4 +28,7 @@ pub struct Port {
+ thread_local! {
+     static PORT: RefCell<Option<Port>> = const { RefCell::new(None) };
++    // Record dispatch separately so both commit paths use the same history events.
++    #[cfg(feature = "first-study-model")]
++    pub(super) static READ_ONLY_HINT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+ }
+
+@@ -245,4 +248,15 @@ impl<T: Attempt> Attempt for Tx<T> {
+         emit(Event::Commit);
+         let result = self.0.commit();
++        #[cfg(feature = "first-study-model")]
++        READ_ONLY_HINT.set(Some(false));
++        emit(Event::Committed(result));
++        result
++    }
++
++    fn commit_read_only(self) -> Result<(), Fault> {
++        emit(Event::Commit);
++        let result = self.0.commit_read_only();
++        #[cfg(feature = "first-study-model")]
++        READ_ONLY_HINT.set(Some(true));
+         emit(Event::Committed(result));
+         result
+diff --git a/crates/stm-conformance/tests/opacity.rs b/crates/stm-conformance/tests/opacity.rs
+index b25c818..c170ef4 100644
+--- a/crates/stm-conformance/tests/opacity.rs
++++ b/crates/stm-conformance/tests/opacity.rs
+@@ -649,5 +649,9 @@ mod first_study {
+         let report = thread::scope(|scope| {
+             let (gate, port) = Gate::new();
+-            let reader = scope.spawn(|| port.run(|| Sum(false).run(&db, &mut cx, 1)));
++            let reader = scope.spawn(|| {
++                let report = port.run(|| Sum(false).run(&db, &mut cx, 1));
++                assert_eq!(observe::READ_ONLY_HINT.take(), Some(true));
++                report
++            });
+             let mut trace = pause_at_commit(&gate);
+             let reads = trace.iter().filter_map(|(_, event)| match event {
+@@ -659,4 +663,5 @@ mod first_study {
+             // Only the snapshot before the increment has a sum of 100.
+             let (writer, events) = observe::capture(|| Inc.run(&db, &mut Cx::new(), 1));
++            assert_eq!(observe::READ_ONLY_HINT.take(), Some(false));
+             assert_eq!(writer, success(1));
+             trace.extend(events.into_iter().map(|e| (1, e)));
+@@ -673,4 +678,101 @@ mod first_study {
+     }
+
++    fn metered_read_only<B: Backend>() {
++        use stm_workloads::explicit::loops::{Context, Layout, Stm, find8};
++
++        // A match at index zero takes seven instructions, including the return.
++        const FIRST_HIT: u32 = 7;
++        const { assert!(FIRST_HIT < find8::K && find8::WRITE_BOUND == 0) };
++        let initial = [4, 6, 8, 6, 9, 10, 11, 12];
++        let db = Stm::<Observed<B>>::with_layout(Layout::fixed::<u32, 8>(initial)).unwrap();
++        let mut cx = Context::<_, 8, 0>::new();
++        for (budget, result) in [(FIRST_HIT - 1, Err(Error::Budget)), (FIRST_HIT, Ok(0))] {
++            let call = find8::bind(&db, db.values().slice(0).unwrap(), initial[0]).unwrap();
++            let policy = Policy::max_attempts(1)
++                .unwrap()
++                .with_instruction_budget(budget);
++            observe::READ_ONLY_HINT.set(None);
++            let (report, events) = observe::capture(|| call.run(&mut cx, policy));
++            assert_eq!(
++                report,
++                Report {
++                    result,
++                    attempts: 1,
++                    conflicts: 0
++                }
++            );
++            assert!(events.contains(&Event::ReadOut(Ok(initial[0]))));
++            check_read_only_end(&events, budget == FIRST_HIT);
++        }
++        assert_eq!(db.into_values(), initial);
++    }
++
++    fn check_read_only_end(events: &[Event], committed: bool) {
++        if committed {
++            assert_eq!(observe::READ_ONLY_HINT.take(), Some(true));
++            assert!(events.ends_with(&[Event::Commit, Event::Committed(Ok(()))]));
++        } else {
++            assert_eq!(observe::READ_ONLY_HINT.take(), None);
++            assert!(
++                !events
++                    .iter()
++                    .any(|e| matches!(e, Event::Commit | Event::Committed(_)))
++            );
++            assert!(events.ends_with(&[Event::Abort, Event::Aborted]));
++        }
++    }
++
++    fn shared_read_only<B: Backend>() {
++        use stm::containers::Failure;
++        use stm_workloads::bank::{Context, Initial, Stm, increment, read8};
++
++        const { assert!(read8::WRITE_BOUND == 0 && increment::WRITE_BOUND > 0) };
++        let mut values = std::array::from_fn(|i| i as u32 + 1);
++        let db = Stm::<Observed<B>>::with_initial(Initial { values }).unwrap();
++        let mut cx = Context::<Observed<B>>::new();
++        let policy = Policy::max_attempts(1).unwrap();
++        let read = read8::bind(&db, 0, 1, 2, 3, 4, 5, 6, 7).unwrap();
++        // Cut the return, then retry the same input with both budget paths.
++        for (budget, metered, expected) in [
++            (read8::K - 1, false, Err(Failure::Stm(Fault::Budget))),
++            (read8::K, true, Ok(36)),
++            (read8::K, false, Ok(36)),
++        ] {
++            let p = policy.with_instruction_budget(budget);
++            observe::READ_ONLY_HINT.set(None);
++            let (report, events) = observe::capture(|| {
++                if metered {
++                    read.run_metered(&mut cx, p)
++                } else {
++                    read.run(&mut cx, p)
++                }
++            });
++            assert_eq!(
++                (report.result, report.attempts, report.conflicts),
++                (expected, 1, 0)
++            );
++            let reads = events.iter().filter_map(|event| match event {
++                Event::ReadOut(Ok(value)) => Some(*value),
++                _ => None,
++            });
++            assert!(reads.eq(values[..8].iter().copied()), "{events:?}");
++            check_read_only_end(&events, budget == read8::K);
++        }
++
++        // The same context must still publish an update through ordinary commit.
++        let update = increment::bind(&db, 0).unwrap();
++        observe::READ_ONLY_HINT.set(None);
++        let (report, events) = observe::capture(|| update.run(&mut cx, policy));
++        assert_eq!(
++            (report.result, report.attempts, report.conflicts),
++            (Ok(2), 1, 0)
++        );
++        assert_eq!(observe::READ_ONLY_HINT.take(), Some(false));
++        assert!(events.contains(&Event::Commit));
++        assert_eq!(events.last(), Some(&Event::Committed(Ok(()))));
++        values[0] = 2;
++        assert_eq!(db.into_values().values, values);
++    }
++
+     macro_rules! trials {
+         ($run:ident; $($name:ident => ($($flag:literal),+)),+ $(,)?) => {$(
+@@ -708,4 +810,18 @@ mod first_study {
+         early     => (true, true, true, true, false, false, true),
+         early_one => (true, true, true, true, true,  false, true),
++        bound     => (true, true, true, true, false, false, false, true),
++        bound_one => (true, true, true, true, true,  false, false, true),
++    }
++
++    trials! {
++        metered_read_only;
++        bound_metered     => (true, true, true, true, false, false, false, true),
++        bound_one_metered => (true, true, true, true, true,  false, false, true),
++    }
++
++    trials! {
++        shared_read_only;
++        bound_shared     => (true, true, true, true, false, false, false, true),
++        bound_one_shared => (true, true, true, true, true,  false, false, true),
+     }
+ }

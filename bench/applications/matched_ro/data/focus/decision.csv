@@ -1,0 +1,25 @@
+suite,app,variant,workers,status,qualifying,layout,left,right,n,speed,p99,success,limit,speed_ok,p99_ok,success_ok,limit_ok,within_bounds
+stamp,intruder,0,5,eligible,ordered matched-ro pair-ro,normal,ordered,matched-ro,12,1.0239992914786284,0.9636156907333713,0.0,-0.0007766597470412579,True,True,True,True,True
+stamp,intruder,0,5,eligible,ordered matched-ro pair-ro,normal,ordered,pair-ro,12,1.042627485089366,0.9636156907333713,0.0,-0.0002983883455134843,True,True,True,True,True
+stamp,intruder,0,5,eligible,ordered matched-ro pair-ro,layout17,ordered,matched-ro,12,1.0277150547543452,0.9636156907333713,0.0,-0.0015040998233726496,True,True,True,True,True
+stamp,intruder,0,5,eligible,ordered matched-ro pair-ro,layout17,ordered,pair-ro,12,1.0376742635530947,0.9642657733109995,0.0,0.0005188138801492467,True,True,True,True,True
+stamp,intruder,0,5,eligible,ordered matched-ro pair-ro,layout43,ordered,matched-ro,12,1.0208607965865528,0.9636156907333713,0.0,-0.00015237640040915605,True,True,True,True,True
+stamp,intruder,0,5,eligible,ordered matched-ro pair-ro,layout43,ordered,pair-ro,12,1.0384464949403054,0.9814707585408222,0.0,0.0011047925879911589,True,True,True,True,True
+stamp,intruder,0,7,eligible,ordered matched-ro pair-ro,normal,ordered,matched-ro,12,1.0222119754131402,0.9545346909779777,0.0,-0.0006448530520522834,True,True,True,True,True
+stamp,intruder,0,7,eligible,ordered matched-ro pair-ro,normal,ordered,pair-ro,12,1.0515264055555122,0.9545346909779777,0.0,0.003514550865830918,True,True,True,True,True
+stamp,intruder,0,7,eligible,ordered matched-ro pair-ro,layout17,ordered,matched-ro,12,1.0259112013431524,0.9471382520796449,0.0,-0.0013172945684558617,True,True,True,True,True
+stamp,intruder,0,7,eligible,ordered matched-ro pair-ro,layout17,ordered,pair-ro,12,1.0494222377866165,0.9621122424816482,0.0,0.0035790176215178254,True,True,True,True,True
+stamp,intruder,0,7,eligible,ordered matched-ro pair-ro,layout43,ordered,matched-ro,12,1.0206198175281964,0.9545346909779777,0.0,-0.0007435682662381467,True,True,True,True,True
+stamp,intruder,0,7,eligible,ordered matched-ro pair-ro,layout43,ordered,pair-ro,12,1.047986333379035,0.9679899483314871,0.0,0.004000193200869336,True,True,True,True,True
+stamp,intruder,1,5,eligible,ordered matched-ro pair-ro,normal,ordered,matched-ro,12,1.0126702421410896,0.9591315453384419,0.0,-0.00022010775094343408,True,True,True,True,True
+stamp,intruder,1,5,eligible,ordered matched-ro pair-ro,normal,ordered,pair-ro,12,1.0538463995747238,0.9386973180076629,0.0,0.002514458513112687,True,True,True,True,True
+stamp,intruder,1,5,eligible,ordered matched-ro pair-ro,layout17,ordered,matched-ro,12,1.01267412596042,0.9380579158486815,0.0,-0.00028106674469269315,True,True,True,True,True
+stamp,intruder,1,5,eligible,ordered matched-ro pair-ro,layout17,ordered,pair-ro,12,1.0463089681238555,0.9374185136897001,0.0,0.0026821483587860535,True,True,True,True,True
+stamp,intruder,1,5,eligible,ordered matched-ro pair-ro,layout43,ordered,matched-ro,12,1.010058137276033,0.9564625850340136,0.0,2.2826389809463598e-06,True,True,True,True,True
+stamp,intruder,1,5,eligible,ordered matched-ro pair-ro,layout43,ordered,pair-ro,12,1.0462410984091632,0.9129251700680272,0.0,0.002869162209959314,True,True,True,True,True
+stamp,intruder,1,7,eligible,ordered matched-ro pair-ro,normal,ordered,matched-ro,12,1.0134291853136908,0.9803801348865726,0.0,-0.0008018339577034724,True,True,True,True,True
+stamp,intruder,1,7,eligible,ordered matched-ro pair-ro,normal,ordered,pair-ro,12,1.0988943718201774,0.882280809319436,0.0,0.00745761770707522,True,True,True,True,True
+stamp,intruder,1,7,eligible,ordered matched-ro pair-ro,layout17,ordered,matched-ro,12,1.0171811839837699,0.9799874921826142,0.0,-0.0011945778753823832,True,True,True,True,True
+stamp,intruder,1,7,eligible,ordered matched-ro pair-ro,layout17,ordered,pair-ro,12,1.0942486420105775,0.8911091351162533,0.0,0.007050061301982775,True,True,True,True,True
+stamp,intruder,1,7,eligible,ordered matched-ro pair-ro,layout43,ordered,matched-ro,12,1.0119128653393492,0.9795788130185067,0.0,-0.0009000661386348005,True,True,True,True,True
+stamp,intruder,1,7,eligible,ordered matched-ro pair-ro,layout43,ordered,pair-ro,12,1.0960942304463157,0.8786989156033624,0.0,0.0076588644420038385,True,True,True,True,True

@@ -1,0 +1,135 @@
+diff --git a/bench/applications/first_read/eligibility.py b/bench/applications/first_read/eligibility.py
+index 97d2b59..6e2781c 100644
+--- a/bench/applications/first_read/eligibility.py
++++ b/bench/applications/first_read/eligibility.py
+@@ -1,14 +1,14 @@
+-"""Apply the predeclared Mutex criteria to complete STAMP and parallel replay blocks."""
++"""Apply the predeclared Mutex criteria to the six STAMP confirmation conditions."""
+ import argparse
+ from collections import defaultdict
+ from fractions import Fraction
+ import gzip
++from itertools import combinations
+ from pathlib import Path
+
+ from ..records import decode, require, unseal
+ from . import run, stamp_mutex, tables
+ from .design import LAYOUTS
+-from .shared_graph import capture, driver
+
+ DATA = Path(__file__).resolve().parent / "data"
+ BLOCKS = 12
+@@ -43,7 +43,7 @@ def _stamp(directory):
+                 case, counts, details = row["case"], row["counts"], row["details"]
+                 run.input_check(seen, dict(case, suite="stamp"), details)
+                 group = cases[case["app"], case["variant"], case["workers"]]
+-                sample = group[layout, arm, case["seed"]]
++                sample = group[layout, arm, case["seed"] - stamp_mutex.SEED_OFFSET]
+                 if case["mode"] == "all":
+                     sample["p99"] = row["latency"]["all"]["p99"]
+                 else:
+@@ -54,27 +54,6 @@ def _stamp(directory):
+     return cases
+
+
+-def _graph(directory):
+-    driver.verify(directory)
+-    data = unseal(decode(gzip.decompress((directory / "samples.json.gz").read_bytes())))
+-    config = data["config"]
+-    expected = {f"{case}-w{n}" for case in capture.CASES for n in capture.WORKERS}
+-    require(config["layouts"] == list(LAYOUTS) and config["blocks"] == BLOCKS
+-            and config["rounds"].keys() == expected, "incomplete parallel replay plan")
+-    cases = defaultdict(lambda: defaultdict(dict))
+-    for record in data["samples"]:
+-        job, row = record["job"], record["row"]
+-        app, variant, _ = job["case"].split("-")
+-        arm = job["arm"]
+-        sample = cases[app, variant, row["workers"]][job["layout"], arm, job["block"]]
+-        if job["mode"] == "all":
+-            sample["p99"] = row["p99_ns"]
+-        else:
+-            # The verifier requires all requests to succeed. Replays have no restoration phase.
+-            sample.update(_throughput(row, arm, Fraction(row["successful"], row["elapsed_ns"]), 1))
+-    return cases
+-
+-
+ def _compare(samples, layout, left, right):
+     pairs = [(samples[layout, left, b], samples[layout, right, b]) for b in range(1, BLOCKS+1)]
+
+@@ -123,16 +102,14 @@ def classify(workers, comparisons):
+
+ def summarize(data=DATA):
+     conditions, comparisons = [], []
+-    for suite, arms, cases in (("stamp", stamp_mutex.ARMS, _stamp(data / "stamp-mutex")),
+-                               ("shared-graph", driver.ARMS, _graph(data / "shared-graph"))):
+-        for (app, variant, workers), samples in sorted(cases.items()):
+-            axes = dict(suite=suite, app=app, variant=str(variant), workers=workers)
+-            rows = [dict(axes, **_compare(samples, layout, left, right))
+-                    for left in ("mutex", "ordered") for right in arms[1:] if left != right
+-                    for layout in LAYOUTS]
+-            status, qualifying = classify(workers, rows)
+-            conditions.append(dict(axes, status=status, qualifying=qualifying))
+-            comparisons.extend(rows)
++    for (app, variant, workers), samples in sorted(_stamp(data / "stamp-mutex").items()):
++        axes = dict(suite="stamp", app=app, variant=str(variant), workers=workers)
++        rows = [dict(axes, **_compare(samples, layout, left, right))
++                for left, right in combinations(stamp_mutex.ARMS, 2)
++                for layout in LAYOUTS]
++        status, qualifying = classify(workers, rows)
++        conditions.append(dict(axes, status=status, qualifying=qualifying))
++        comparisons.extend(rows)
+     return conditions, comparisons
+
+
+diff --git a/bench/applications/first_read/stamp_mutex.py b/bench/applications/first_read/stamp_mutex.py
+index d0bddc3..86cff2e 100644
+--- a/bench/applications/first_read/stamp_mutex.py
++++ b/bench/applications/first_read/stamp_mutex.py
+@@ -20,10 +20,12 @@ from ..runner import environment as snapshot
+ from . import batch, design, observe, release, run
+
+ ARMS = ("mutex", "ordered", "matched", "matched-ro")
+-APPS = tuple(dict.fromkeys([
+-    *((app, v, n) for app, v, engine, n in design.APPS if engine == "ss"),
+-    *((app, v, n) for v in (1, 0) for n in reversed(schedule.WORKERS) for app in schedule.APPS),
+-]))
++APPS = (
++    ("labyrinth", 1, 7), ("intruder", 0, 7), ("intruder", 1, 7),
++    ("vacation", 0, 7), ("vacation", 1, 7), ("vacation", 1, 3),
++)
++FORMAT = "stamp-mutex-confirm-v1"
++SEED_OFFSET = 12
+ PROBE_NS = 150_000_000
+ FIELDS = ("layout", "app", "variant", "workers", "arm", "metric", "blocks", "n",
+           "mutex", "stm", "median", "low", "high", "wins")
+@@ -36,9 +38,10 @@ def plans(blocks):
+     for b in range(blocks):
+         start = b * len(APPS) // blocks
+         for offset, mode in enumerate(("none", "all")):
+-            order = [labels[a] for a in design.arms_order("isolated", b, offset)]
++            order = [labels[a] for a in design.arms_order("isolated", b, offset+1)]
+             specs = [dict(suite="stamp", app=app, variant=v, workers=n, engine="ss",
+-                          seed=b+1, series="probe", mode=mode) for app, v, n in APPS[start:] + APPS[:start]]
++                          seed=b+SEED_OFFSET+1, series="probe", mode=mode)
++                     for app, v, n in APPS[start:] + APPS[:start]]
+             yield dict(block=b+1, order=order, specs=specs)
+
+
+@@ -229,7 +232,7 @@ def summarize(layout, blocks, table):
+ def walk(header, exchange, root=None):
+     blocks, build = header["blocks"], header["build"]
+     observe._ordered(build)
+-    require(header["layout"] in design.LAYOUTS and header["format"] == "stamp-mutex-v1"
++    require(header["layout"] in design.LAYOUTS and header["format"] == FORMAT
+             and header["schedule"] == digest(list(plans(blocks)))
+             and all(re.fullmatch("[0-9a-f]{64}", s) for s in
+                     (build["binary_sha256"], build["source_sha256"], header["release"])), "wrong experiment")
+@@ -300,7 +303,7 @@ def process(directory, root, source, blocks=None):
+     info = checked(root, source) if root else None
+     if collect:
+         directory.mkdir(parents=True)
+-        header = dict(format="stamp-mutex-v1", layout=root.name, blocks=blocks, build=info["build"],
++        header = dict(format=FORMAT, layout=root.name, blocks=blocks, build=info["build"],
+                       release=digest(info), schedule=digest(list(plans(blocks))), scripts=scripts(),
+                       before=snapshot(), probes=runner.invoke("preflight", binary=root/"bin/ordered/stm-bench"))
+         runner.seal(directory/"header.gz", header)

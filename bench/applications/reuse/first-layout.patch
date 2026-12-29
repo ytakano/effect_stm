@@ -1,0 +1,82 @@
+diff --git a/bench/applications/reuse/short_layout.py b/bench/applications/reuse/short_layout.py
+--- a/bench/applications/reuse/short_layout.py
++++ b/bench/applications/reuse/short_layout.py
+@@ -20,4 +20,5 @@
+ CASES = ("hot-inc", "private-inc", "read8")
+-VARIANTS = ("ordered", "phase", "matched", "control")
+-PAIRS = (("ordered", "control"), ("ordered", "phase"), ("ordered", "matched"), ("phase", "matched"))
++VARIANTS = ("ordered", "matched", "first", "control")
++BINARY = dict(ordered="ordered", matched="matched", first="matched", control="ordered")
++PAIRS = (("ordered", "control"), ("ordered", "matched"), ("ordered", "first"), ("matched", "first"))
+ COLUMNS = ("layout", "case", "block", "order", "retries", "left", "right", "first", "left_ns", "right_ns", "speed")
+@@ -110,2 +111,6 @@
+
++def release(build, layout, name):
++    return (build / "first" if name == "first" else build) / layout
++
++
+ def identity(build, modules):
+@@ -113,3 +118,3 @@
+                 sources={m.__name__: file_hash(m.__file__) for m in modules},
+-                binaries={layout: {v: file_hash(build / layout / "bin" / v / "ss_search")
++                binaries={layout: {v: file_hash(release(build, layout, v) / "bin" / BINARY[v] / "ss_search")
+                                    for v in VARIANTS[:-1]} for layout in LAYOUTS})
+@@ -118,3 +123,3 @@
+ def trial(layout, case, block, order, name):
+-    binary = "ordered" if name == "control" else name
++    binary = BINARY[name]
+     comparison = "ordered-aa" if binary == "ordered" else binary
+@@ -123,3 +128,3 @@
+             for side, v in (("left", "ordered"), ("right", binary))]
+-    plan = seal(dict(stage="short", comparison=comparison, layout=layout, order=order, jobs=jobs))
++    plan = seal(dict(stage="short", comparison=comparison, layout=layout, order=order, label=name, jobs=jobs))
+     return plan, int(name != "ordered")
+@@ -136,3 +141,3 @@
+                 plan, i = trial(layout, case, block, order, name)
+-                row = paired.short(build / layout, plan, i, fd)
++                row = paired.short(release(build, layout, name), plan, i, fd)
+                 raw.write(encode(dict(layout=layout, case=case, block=block, retry=retry,
+@@ -145,3 +150,4 @@
+             if valid:
+-                verified[layout].extend(rows.values())
++                for name, row in rows.items():
++                    verified[release(build, layout, name)].append(row)
+                 yield retry, {v: r["data"]["elapsed_ns"] for v, r in rows.items()}
+@@ -150,4 +156,4 @@
+             raise ValueError("too many clock failures")
+-    for layout, rows in verified.items():
+-        paired.verify_clocks(build / layout, dict(stage="short", jobs=[r["job"] for r in rows]), rows)
++    for root, rows in verified.items():
++        paired.verify_clocks(root, dict(stage="short", jobs=[r["job"] for r in rows]), rows)
+
+diff --git a/bench/applications/reuse/test_short_layout.py b/bench/applications/reuse/test_short_layout.py
+--- a/bench/applications/reuse/test_short_layout.py
++++ b/bench/applications/reuse/test_short_layout.py
+@@ -31,3 +31,4 @@
+             for variant in s.VARIANTS[:-1]:
+-                path = root / layout / "bin" / variant
++                path = (root / "first" / layout / "bin/matched" if variant == "first"
++                        else root / layout / "bin" / variant)
+                 path.mkdir(parents=True)
+@@ -53,3 +54,5 @@
+             mode = "off" if variant == "ordered" else variant
+-            ns = {"ordered": 100, "phase": 80, "matched": 120}[variant]
++            name = (folder / "bin" / variant / "ss_search").read_text()
++            self.assertTrue(name.startswith("ordered" if plan["label"] == "control" else plan["label"]))
++            ns = 80 if folder.parent == root / "first" else {"ordered": 100, "matched": 120}[variant]
+             worker = dict(cpu=2, done=200000, conflicts=0, attempts=200000, start=start, end=start+ns)
+@@ -66,3 +69,8 @@
+             s.run(root, output)
+-        self.assertEqual((calls, verify.call_count), (772, 4))
++        self.assertEqual((calls, verify.call_count), (772, 8))
++        for call in verify.call_args_list:
++            folder, _, group = call.args
++            separate = folder.parent == root / "first"
++            self.assertEqual(len(group), 48 if separate else 144)
++            self.assertTrue(all((r["data"]["elapsed_ns"] == 80) == separate for r in group))
+         builds = s.decode((output / "provenance.json").read_bytes())["binaries"]
+@@ -75,3 +83,3 @@
+         ratios = {(r["left"], r["right"]): (float(r["speed"]), int(r["wins"])) for r in rows}
+-        self.assertEqual(ratios, dict(zip(s.PAIRS, [(1, 0), (1.25, 16), (5/6, 0), (2/3, 0)], strict=True)))
++        self.assertEqual(ratios, dict(zip(s.PAIRS, [(1, 0), (5/6, 0), (1.25, 16), (1.5, 16)], strict=True)))
+         raw = output / "raw.jsonl"

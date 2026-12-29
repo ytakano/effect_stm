@@ -1,0 +1,75 @@
+diff --git a/bench/applications/first_read/dependent.rs b/bench/applications/first_read/dependent.rs
+--- a/bench/applications/first_read/dependent.rs
++++ b/bench/applications/first_read/dependent.rs
+@@ -4,5 +4,4 @@
+ use std::{hint::black_box, time::Instant};
+ use stm::{Backend, Policy};
+-use stm_backends::{SS_ORDERED, SS_REREAD, SS_REUSE_MIN, SS_REUSE_MODE, SsStm, SsStmWithCounters};
+
+ const M: usize = 64;
+@@ -133,9 +132,17 @@
+ }
+
+-fn measure<const R: usize>(diag: bool, kind: &'static str, n: usize, period: usize, count: usize) {
++fn measure<B: Backend, const R: usize>(
++    trial: &str,
++    diag: bool,
++    kind: &'static str,
++    n: usize,
++    period: usize,
++    count: usize,
++) {
++    let mode = if diag { "diag" } else { "time" };
+     let case = Case { kind, n, period };
+     let requests = if diag { 1 } else { count };
+     let (checksum, metrics) = if diag {
+-        let (sum, _, mut cx) = case.run::<SsStmWithCounters, R>(requests, false);
++        let (sum, _, mut cx) = case.run::<B, R>(requests, false);
+         let d = cx.scan_details().unwrap();
+         let stats = cx.take_counters().unwrap();
+@@ -165,36 +172,18 @@
+         (sum, fields)
+     } else {
+-        case.run::<SsStm, R>(128, false);
+-        let (sum, elapsed, _) = case.run::<SsStm, R>(requests, true);
++        case.run::<B, R>(128, false);
++        let (sum, elapsed, _) = case.run::<B, R>(requests, true);
+         (sum, format!(r#""elapsed_ns":{elapsed}"#))
+     };
+     println!(
+-        r#"{{"case":"{kind}-{n}","n":{n},"period":{period},"read_cap":{R},"ordered":{SS_ORDERED},"reread":{SS_REREAD},"reuse_mode":"{SS_REUSE_MODE}","reuse_min":{SS_REUSE_MIN},"requests":{requests},"checksum":{checksum},{metrics}}}"#
++        r#"{{"case":"{kind}-{n}","n":{n},"period":{period},"read_cap":{R},"write_cap":{M},"cells":{N},"trial":"{trial}","mode":"{mode}","requests":{requests},"checksum":{checksum},{metrics}}}"#
+     );
+ }
+
+-fn main() -> Result<(), &'static str> {
+-    let diag = match std::env::args().nth(1).as_deref() {
+-        Some("diag") => true,
+-        Some("time") => false,
+-        _ => return Err("expected time or diag"),
+-    };
+-    for kind in ["unique", "cycle"] {
+-        let divisor = if kind == "unique" { 1 } else { 2 };
+-        measure::<8>(diag, kind, 8, 8 / divisor, 60_000);
+-        measure::<15>(diag, kind, 15, 15 / divisor, 30_000);
+-        measure::<16>(diag, kind, 16, 16 / divisor, 30_000);
+-        measure::<64>(diag, kind, 64, 64 / divisor, 3_000);
+-    }
+-    measure::<64>(diag, "wide-unique", 8, 8, 60_000);
+-    measure::<64>(diag, "wide-cycle", 8, 4, 60_000);
+-    measure::<16>(diag, "tail", 16, 15, 30_000);
+-    measure::<17>(diag, "tail", 17, 16, 30_000);
+-    measure::<64>(diag, "tail", 64, 63, 3_000);
+-    measure::<64>(diag, "few", 64, 4, 9_000);
+-    measure::<64>(diag, "exact", 64, 16, 6_000);
+-    measure::<64>(diag, "pending", 64, 32, 1_500);
+-    measure::<128>(diag, "ascending", 64, 64, 600);
+-    measure::<128>(diag, "duplicate", 64, 32, 600);
+-    Ok(())
++pub(super) fn run<B: Backend>(trial: &str, diag: bool) {
++    measure::<B, 64>(trial, diag, "wide-unique", 8, 8, 60_000);
++    measure::<B, 64>(trial, diag, "wide-cycle", 8, 4, 60_000);
++    measure::<B, 64>(trial, diag, "pending", 64, 32, 1_500);
++    measure::<B, 128>(trial, diag, "ascending", 64, 64, 600);
++    measure::<B, 128>(trial, diag, "duplicate", 64, 32, 600);
+ }

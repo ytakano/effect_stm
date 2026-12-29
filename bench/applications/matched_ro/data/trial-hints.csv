@@ -1,0 +1,15 @@
+stage,app,transaction,read_single,read_leading,write_after_single,write,commit,commit_read_only
+trial,intruder,stamp_reset,0,0,0,1,1,0
+trial,intruder,capture,0,1,0,1,1,0
+trial,intruder,assemble,0,1,0,7,1,0
+trial,intruder,take,0,0,0,1,1,0
+trial,intruder,consumed,1,0,0,0,0,1
+trial,labyrinth,stamp_reset,0,0,0,1,1,0
+trial,labyrinth,pop,0,1,0,1,1,0
+trial,labyrinth,copy_grid,0,1,0,0,0,1
+trial,labyrinth,stage,0,0,0,8,1,0
+trial,labyrinth,reserve,0,0,0,0,1,0
+trial,vacation,stamp_reset,0,0,0,1,1,0
+trial,vacation,reserve,0,0,0,3,1,0
+trial,vacation,cancel,0,1,0,3,1,0
+trial,vacation,update,0,0,0,8,1,0

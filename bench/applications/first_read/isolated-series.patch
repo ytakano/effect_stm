@@ -1,0 +1,253 @@
+diff --git a/bench/applications/first_read/dependent.py b/bench/applications/first_read/dependent.py
+index bc6b392..403417f 100644
+--- a/bench/applications/first_read/dependent.py
++++ b/bench/applications/first_read/dependent.py
+@@ -34,5 +34,5 @@ def columns(case):
+
+
+-def diagnostics(case, reuse, tail):
++def diagnostics(case, reuse):
+     """Replay logical addresses, including the modulo-64 filter and positional predictions."""
+     reads, writes, seen = [], [], set()
+@@ -40,9 +40,8 @@ def diagnostics(case, reuse, tail):
+              revalidate=0, revalidate_calls=0, loop_prepared=0, loop_extensions=0, prefetched=0)
+
+-    def pending(slot, reading):
++    def pending(slot):
+         # Each case appends new write addresses in ascending order.
+         if writes and slot <= writes[-1]:
+-            order = writes[-1:] + writes[:-1] if reading and tail else writes
+-            for address in order:
++            for address in writes:
+                 d["pending"] += 1
+                 if address == slot:
+@@ -51,5 +50,5 @@ def diagnostics(case, reuse, tail):
+
+     def read(slot, position=None):
+-        if pending(slot, True):
++        if pending(slot):
+             return
+         predicted = position is not None and position < len(reads)
+@@ -71,5 +70,5 @@ def diagnostics(case, reuse, tail):
+
+     def write(slot):
+-        if not pending(slot, False):
++        if not pending(slot):
+             # Updates carry the exact preceding read position. Blind output
+             # writes can collide with a key but never have a read dependency.
+@@ -111,10 +110,10 @@ def expected(case, arm, timed):
+                requests=requests, checksum=checksum)
+     if not timed:
+-        row.update(diagnostics(case, arm != "ordered", arm == "tail"))
++        row.update(diagnostics(case, arm in ("matched", "matched-ro")))
+     return row
+
+
+ def check(rows, arm, timed):
+-    require(arm in design.ARMS["bound"] and len(rows) == len(CASES), "invalid dependent series")
++    require(arm in design.ARMS["isolated"] and len(rows) == len(CASES), "invalid dependent series")
+     for row, case in zip(rows, CASES, strict=True):
+         ref = expected(case, arm, timed)
+diff --git a/bench/applications/first_read/series.py b/bench/applications/first_read/series.py
+index 5b8f3f8..1e199b3 100644
+--- a/bench/applications/first_read/series.py
++++ b/bench/applications/first_read/series.py
+@@ -22,5 +22,5 @@ WORKER = 6
+ EXTERNS = ("stm", "stm_backends")
+ BUILD = "read_series.build.json"
+-ARMS = design.ARMS["bound"]
++ARMS = design.ARMS["isolated"]
+ SIZES = {2: 200000, 4: 150000, 8: 80000, 16: 40000}
+ CASES = [(n, r, m) for n, r in [*((n, 16) for n in SIZES), (8, 64)]
+@@ -121,14 +121,11 @@ def log_expected(case, arm, timed):
+                checksum=checksum, final_values=final)
+     if not timed:
+-        # Ascending writes all bypass the scan. Each read probes one permutation
+-        # of the live log up to and including the match, or the full log on a miss.
+-        order = list(range(1, n+1))
+-        if arm == "tail":
+-            order.insert(0, order.pop())
+-        pending = sum(order.index(slot)+1 if slot else n for slot in reads)
++        # Ascending writes bypass the scan. The one-based slot is the number
++        # of probes including the match. Slot zero misses the entire log.
++        pending = sum(slot if slot else n for slot in reads)
+         shared = reads.count(0)
+         first = int(shared > 0)
+         hits = shared - first
+-        rereads = hits if arm != "ordered" else 0
++        rereads = hits if arm in ("matched", "matched-ro") else 0
+         row.update(pending=pending, slot_first=first, slot_hits=hits, slot=hits, rereads=rereads,
+                    revalidate=hits-rereads, revalidate_calls=shared-rereads, finalize=first,
+@@ -150,5 +147,5 @@ def check(rows, arm, timed):
+             distinct = m+1
+             hits = n-distinct
+-            rereads = 0 if arm == "ordered" else hits
++            rereads = hits if arm in ("matched", "matched-ro") else 0
+             extra = distinct*(hits-rereads)
+             expected.update(slot_first=distinct, slot_hits=hits, rereads=rereads, link_entries=0,
+@@ -171,5 +168,5 @@ def jobs():
+         for j in range(3):
+             i = (b+j) % len(design.LAYOUTS)
+-            for arm in design.arms_order("bound", b, i):
++            for arm in design.arms_order("isolated", b, i):
+                 yield dict(layout=design.LAYOUTS[i], arm=arm, mode="time", block=b+1)
+
+@@ -214,5 +211,5 @@ def identity(root):
+     require(unseal(record) == linked_build(root), "series build changed")
+     for layout in design.LAYOUTS:
+-        release.checked(root/layout, "bound")
++        release.checked(root/layout, "isolated")
+     return record
+
+diff --git a/bench/applications/first_read/series.rs b/bench/applications/first_read/series.rs
+index 1dfb088..25b0360 100644
+--- a/bench/applications/first_read/series.rs
++++ b/bench/applications/first_read/series.rs
+@@ -324,10 +324,8 @@ fn main() -> Result<(), &'static str> {
+     match trial.as_str() {
+         "ordered" => dispatch!(false, false),
+-        "wide" => dispatch!(true, true, true, true),
+-        "both" => dispatch!(true, true, true, true, true),
+-        "early-one" => dispatch!(true, true, true, true, true, false, true),
+-        "bound" => dispatch!(true, true, true, true, false, false, false, true),
+-        "bound-one" => dispatch!(true, true, true, true, true, false, false, true),
+-        _ => return Err("expected ordered, wide, both, early-one, bound or bound-one"),
++        "matched" => dispatch!(true, false),
++        "ordered-ro" => dispatch!(false, false, false, false, false, false, false, true),
++        "matched-ro" => dispatch!(true, false, false, false, false, false, false, true),
++        _ => return Err("expected ordered, matched, ordered-ro or matched-ro"),
+     }
+     Ok(())
+diff --git a/bench/applications/first_read/test_dependent.py b/bench/applications/first_read/test_dependent.py
+index ee150c3..a2b17aa 100644
+--- a/bench/applications/first_read/test_dependent.py
++++ b/bench/applications/first_read/test_dependent.py
+@@ -9,5 +9,5 @@ class Dependent(unittest.TestCase):
+         # Pinned independently from reuse/data/single-probes/diagnostics.csv.
+         # In the duplicate case, 65 of 128 revisits hit a position prediction.
+-        for arm in design.ARMS["bound"]:
++        for arm in design.ARMS["isolated"]:
+             rows = [dependent.expected(case, arm, False) for case in dependent.CASES]
+             dependent.check(rows, arm, False)
+@@ -18,5 +18,5 @@ class Dependent(unittest.TestCase):
+             observed = [(r["rereads"], r["revalidate_calls"], r["revalidate"], r["scanned_entries"])
+                         for r in rows]
+-            if arm == "ordered":
++            if arm in ("ordered", "ordered-ro"):
+                 self.assertEqual(observed, [(0, 8, 28, 28), (0, 8, 22, 32), (0, 64, 1520, 6704),
+                                             (128, 128, 8128, 12544), (65, 159, 10112, 15967)])
+@@ -39,22 +39,21 @@ class Dependent(unittest.TestCase):
+
+     def test_dropped_reordered_or_inconsistent_diagnostics(self):
+-        rows = [dependent.expected(c, "wide", False) for c in dependent.CASES]
++        rows = [dependent.expected(c, "matched", False) for c in dependent.CASES]
+         for invalid in (rows[1:], rows[::-1], [*rows[:-1], rows[0]]):
+             with self.assertRaises(ValueError):
+-                dependent.check(invalid, "wide", False)
++                dependent.check(invalid, "matched", False)
+         with self.assertRaises(ValueError):
+-            dependent.check(rows, "both", False)
++            dependent.check(rows, "matched-ro", False)
+         with self.assertRaises(ValueError):
+-            dependent.check(rows, "wide", True)
++            dependent.check(rows, "matched", True)
+         for change in (dict(rereads=65), dict(slot_first=128), dict(prefetched=False),
+                        dict(revalidate=4561, scanned_entries=10416), dict(period=64), dict(elapsed_ns=1)):
+             with self.subTest(change=change), self.assertRaises(ValueError):
+-                dependent.check([*rows[:-1], dict(rows[-1], **change)], "wide", False)
++                dependent.check([*rows[:-1], dict(rows[-1], **change)], "matched", False)
+
+-    def test_bound_rejects_tail_search_even_with_consistent_total(self):
+-        rows = [dependent.expected(c, "tail", False) for c in dependent.CASES]
+-        self.assertEqual(rows[2]["pending"], 2080)
++    def test_isolated_rejects_tail_search_even_with_consistent_total(self):
++        rows = [dependent.expected(c, "matched-ro", False) for c in dependent.CASES]
++        # Trying the newest pending write first saves 2,016 scans in pending-64.
++        rows[2].update(pending=2080, scanned_entries=rows[2]["scanned_entries"]-2016)
+         with self.assertRaises(ValueError):
+-            dependent.check(rows, "tail", False)
+-        with self.assertRaises(ValueError):
+-            dependent.check([dict(row, trial="bound") for row in rows], "bound", False)
++            dependent.check(rows, "matched-ro", False)
+diff --git a/bench/applications/first_read/test_series.py b/bench/applications/first_read/test_series.py
+index becd561..0bd2746 100644
+--- a/bench/applications/first_read/test_series.py
++++ b/bench/applications/first_read/test_series.py
+@@ -16,5 +16,5 @@ def diagnostic(arm):
+         distinct = m+1
+         hits = n-distinct
+-        rereads = hits if arm != "ordered" else 0
++        rereads = hits if arm not in ("ordered", "ordered-ro") else 0
+         revalidated = sum(min(i, distinct) for i in range(n - rereads))
+         cases.append(dict(trial=arm, mode="diag", n=n, read_cap=r, write_cap=8, mask=m,
+@@ -66,17 +66,28 @@ class Series(unittest.TestCase):
+         actual = {label: "".join(flags[x.strip()] for x in args.split(",")).ljust(8, "0")
+                   for label, args in dispatch}
+-        self.assertEqual(actual, {"ordered": "00000000", "wide": "11110000", "both": "11111000",
+-                                  "early-one": "11111010", "bound": "11110001", "bound-one": "11111001"})
++        self.assertEqual(actual, {"ordered": "00000000", "matched": "10000000",
++                                  "ordered-ro": "00000001", "matched-ro": "10000001"})
++
++    def test_read_only_hint_preserves_diagnostic_counts(self):
++        for arm in ("ordered", "matched"):
++            rows = diagnostic(arm)
++            hinted = [dict(row, trial=arm+"-ro") for row in rows]
++            series.check(hinted, arm+"-ro", False)
++
++    def test_reject_previous_trials(self):
++        rows = diagnostic("matched")
++        for arm in ("wide", "both", "early-one", "bound", "bound-one", "tail"):
++            with self.subTest(arm=arm), self.assertRaises(ValueError):
++                series.check([dict(row, trial=arm) for row in rows], arm, False)
+
+     def test_log_search_costs_and_results(self):
+-        for arm in (*series.ARMS, "tail"):
++        for arm in series.ARMS:
+             rows = diagnostic(arm)[17:]
+             self.assertEqual([r["pending"] for r in rows],
+-                             [128, 256, 64, 160, 256, 128, 2176, 64, 2080, 4096] if arm == "tail"
+-                             else [64, 192, 256, 160, 256, 64, 2112, 4096, 2080, 4096])
++                             [64, 192, 256, 160, 256, 64, 2112, 4096, 2080, 4096])
+             self.assertEqual([r["checksum"] for r in rows],
+                              [4224, 4352, 4416, 4320, 448, 4224, 6272, 8256, 6240, 448])
+-            self.assertEqual(rows[-1]["scanned_entries"], 4223 if arm == "ordered" else 4160)
+-        rows = timed("early-one")[17:]
++            self.assertEqual(rows[-1]["scanned_entries"], 4223 if arm in ("ordered", "ordered-ro") else 4160)
++        rows = timed("matched-ro")[17:]
+         self.assertEqual([r["requests"] for r in rows], [1000]*10)
+         self.assertEqual(rows[2]["final_values"], [7, 65001, 65002, 65003, 65004] + [0]*60)
+@@ -86,5 +97,5 @@ class Series(unittest.TestCase):
+
+     def test_wrong_search_order_misses_and_committed_values(self):
+-        rows = diagnostic("early-one")
++        rows = diagnostic("matched-ro")
+         for i, edit in ((17, dict(pending=128, scanned_entries=128)), (18, dict(start=2)),
+                         (24, dict(pending=64, scanned_entries=64)), (25, dict(mask=0)),
+@@ -93,10 +104,10 @@ class Series(unittest.TestCase):
+             modified[i] = dict(rows[i], **edit)
+             with self.subTest(i=i, edit=edit), self.assertRaises(ValueError):
+-                series.check(modified, "early-one", False)
+-        rows = timed("both")
++                series.check(modified, "matched-ro", False)
++        rows = timed("matched")
+         for edit in (dict(final_values=rows[17]["final_values"]), dict(checksum=448),
+                      dict(elapsed_ns=True), dict(requests=999), dict(pending=4096)):
+             with self.subTest(edit=edit), self.assertRaises(ValueError):
+-                series.check([*rows[:-1], dict(rows[-1], **edit)], "both", True)
++                series.check([*rows[:-1], dict(rows[-1], **edit)], "matched", True)
+
+     def test_report_pairs_all_cases(self):
+@@ -106,5 +117,5 @@ class Series(unittest.TestCase):
+                    for i, j in enumerate(series.jobs())]
+         records = list(csv.DictReader(series.report(samples).decode().splitlines()))
+-        self.assertEqual(len(records), 3*27*15)
++        self.assertEqual(len(records), 3*27*6)
+         self.assertEqual({row["case"] for row in records},
+                          {"straight", *(c.case for c in dependent.CASES), *(c[0] for c in series.LOG_CASES)})
+@@ -133,5 +144,5 @@ class Series(unittest.TestCase):
+     def test_schedule_has_distinct_cells_and_arms(self):
+         jobs = list(series.jobs())
+-        self.assertEqual(len(jobs), 13*3*6)
++        self.assertEqual(len(jobs), 13*3*4)
+         self.assertEqual(len({(j["block"], j["arm"], j["layout"]) for j in jobs}), len(jobs))
+         for j in jobs:

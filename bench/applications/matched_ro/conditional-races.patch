@@ -1,0 +1,191 @@
+diff --git a/crates/stm-conformance/tests/opacity/observe.rs b/crates/stm-conformance/tests/opacity/observe.rs
+--- a/crates/stm-conformance/tests/opacity/observe.rs
++++ b/crates/stm-conformance/tests/opacity/observe.rs
+@@ -29,6 +29,8 @@
+     static PORT: RefCell<Option<Port>> = const { RefCell::new(None) };
+     // Record dispatch separately so both commit paths use the same history events.
+     #[cfg(feature = "first-study-model")]
++    pub(super) static SINGLE_HINTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++    #[cfg(feature = "first-study-model")]
+     pub(super) static WRITE_HINTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+     #[cfg(feature = "first-study-model")]
+     pub(super) static READ_ONLY_HINT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+@@ -190,6 +192,8 @@
+
+     fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
+         emit(Event::Read(slot));
++        #[cfg(feature = "first-study-model")]
++        SINGLE_HINTS.set(SINGLE_HINTS.get() + 1);
+         let result = self.0.read_single(slot);
+         emit(Event::ReadOut(result));
+         result
+diff --git a/crates/stm-conformance/tests/opacity.rs b/crates/stm-conformance/tests/opacity.rs
+--- a/crates/stm-conformance/tests/opacity.rs
++++ b/crates/stm-conformance/tests/opacity.rs
+@@ -60,6 +60,12 @@
+             n
+         }
+
++        pub transaction reserve(x: Var<u32>) -> u32 {
++            let left = read(x);
++            if left != 0 { write(x, left - 1); }
++            left
++        }
++
+         // The branch ends the prefetch prefix after the leading read.
+         pub transaction guarded_inc(x: Var<u32>) -> u32 {
+             if read(x) == 0 { abort(9); }
+@@ -1005,6 +1011,153 @@
+         paired_split_ro => (true, true, false, true, false, false, false, true),
+         paired_pair_ro  => (true, true, false, true, false, false, false, true, true),
+     }
++
++    fn last_slot<B: Backend>(limit: u32) {
++        const INITIAL: [u32; 2] = [1, 90];
++        let db = ops::Stm::<Observed<B>>::with_layout(ops::Layout::fixed(INITIAL)).unwrap();
++        let mut cx = Cx::new();
++        let reserve = || ops::reserve::bind(&db, db.values().at(0).unwrap()).unwrap();
++        let once = Policy::max_attempts(1).unwrap();
++        let reason = ConflictReason::WriteLock;
++        let report = thread::scope(|scope| {
++            let (gate, port) = Gate::new();
++            let worker = scope.spawn(|| {
++                let policy = Policy::max_attempts(limit).unwrap();
++                let report = port.run(|| reserve().run(&mut cx, policy));
++                assert_eq!(observe::SINGLE_HINTS.take(), limit);
++                assert_eq!(observe::WRITE_HINTS.take(), 1);
++                assert_eq!(observe::READ_ONLY_HINT.take(), Some(false));
++                report
++            });
++            let mut trace = pause_at_commit(&gate);
++            assert!(trace.ends_with(&[
++                (0, Event::ReadOut(Ok(1))),
++                (0, Event::Write(0, 0)),
++                (0, Event::Wrote(Ok(()))),
++                (0, Event::Commit),
++            ]));
++            let (won, events) = observe::capture(|| reserve().run(&mut Cx::new(), once));
++            assert_eq!((won.result, won.attempts, won.conflicts), (Ok(1), 1, 0));
++            trace.extend(events.into_iter().map(|e| (1, e)));
++            for event in [
++                failed_cas::<B>(),
++                Event::Committed(Err(Fault::Conflict(reason))),
++            ] {
++                assert_eq!(gate.next(), event);
++                trace.push((0, event));
++            }
++            assert_eq!(history::failure(INITIAL, &trace, Some([0, 90])), None);
++            if limit == 2 {
++                gate.expect_retry();
++                // The last reservation is gone. Re-read it on the retry and
++                // skip the write, even though the first attempt staged one.
++                assert_eq!(
++                    gate.batch(usize::MAX),
++                    [
++                        Event::Began(Ok(())),
++                        Event::Read(0),
++                        Event::version_load::<B>(2),
++                        Event::Atomic(Step::Candidate(0, 0)),
++                        Event::version_load::<B>(2),
++                        Event::ReadOut(Ok(0)),
++                        Event::Commit,
++                        Event::Committed(Ok(())),
++                    ]
++                );
++            }
++            drop(gate);
++            worker.join().unwrap()
++        });
++        let result = if limit == 1 {
++            Err(Error::RetryLimit { last: reason })
++        } else {
++            Ok(0)
++        };
++        assert_eq!(
++            (report.result, report.attempts, report.conflicts),
++            (result, limit, 1)
++        );
++
++        // With no slots left, the shorter path fits below K. The static
++        // write bound still requires ordinary commit, with no write hint.
++        observe::SINGLE_HINTS.set(0);
++        observe::WRITE_HINTS.set(0);
++        observe::READ_ONLY_HINT.set(None);
++        let short = once.with_instruction_budget(ops::reserve::K - 1);
++        let (empty, skipped) = observe::capture(|| reserve().run(&mut cx, short));
++        assert_eq!(
++            (empty.result, empty.attempts, empty.conflicts),
++            (Ok(0), 1, 0)
++        );
++        assert_eq!(observe::SINGLE_HINTS.take(), 1);
++        assert_eq!(observe::WRITE_HINTS.take(), 0);
++        assert_eq!(observe::READ_ONLY_HINT.take(), Some(false));
++        assert!(skipped.ends_with(&[
++            Event::ReadOut(Ok(0)),
++            Event::Commit,
++            Event::Committed(Ok(())),
++        ]));
++
++        // A duplicate publication of zero would still advance the version.
++        let (next, events) = observe::capture(|| Inc.run(&db, &mut cx, 1));
++        assert_eq!((next.result, next.attempts, next.conflicts), (Ok(1), 1, 0));
++        assert!(events.contains(&Event::version_cas::<B>(2)));
++        let mut trace: Vec<_> = skipped.into_iter().map(|e| (0, e)).collect();
++        trace.extend(events.into_iter().map(|e| (1, e)));
++        let values = db.into_values();
++        assert_eq!(values, INITIAL);
++        assert_eq!(history::failure([0, 90], &trace, Some(values)), None);
++    }
++
++    fn conditional<B: Backend>() {
++        last_slot::<B>(1);
++        last_slot::<B>(2);
++
++        // The taken branch uses the full budget. Cutting the final return
++        // must discard the tentative write and preserve the initial version.
++        use ops::reserve;
++        let db = ops::Stm::<Observed<B>>::with_layout(ops::Layout::fixed([1, 90])).unwrap();
++        let mut cx = Cx::new();
++        let once = Policy::max_attempts(1).unwrap();
++        let mut trace = Vec::new();
++        for (id, budget, result) in [
++            (0, reserve::K - 1, Err(Error::Budget)),
++            (1, reserve::K, Ok(1)),
++        ] {
++            observe::SINGLE_HINTS.set(0);
++            observe::WRITE_HINTS.set(0);
++            let call = reserve::bind(&db, db.values().at(0).unwrap()).unwrap();
++            let (report, events) =
++                observe::capture(|| call.run(&mut cx, once.with_instruction_budget(budget)));
++            assert_eq!(
++                (report.result, report.attempts, report.conflicts),
++                (result, 1, 0)
++            );
++            assert_eq!(observe::SINGLE_HINTS.take(), 1);
++            assert_eq!(observe::WRITE_HINTS.take(), 1);
++            assert!(events.contains(&Event::ReadOut(Ok(1))));
++            if id == 0 {
++                assert!(events.ends_with(&[
++                    Event::Write(0, 0),
++                    Event::Wrote(Ok(())),
++                    Event::Abort,
++                    Event::Aborted,
++                ]));
++            } else {
++                assert!(events.contains(&Event::version_cas::<B>(0)));
++            }
++            trace.extend(events.into_iter().map(|e| (id, e)));
++        }
++        let values = db.into_values();
++        assert_eq!(values, [0, 90]);
++        assert_eq!(history::failure([1, 90], &trace, Some(values)), None);
++    }
++
++    trials! {
++        conditional;
++        conditional_split_ro => (true, true, false, true, false, false, false, true),
++        conditional_pair_ro  => (true, true, false, true, false, false, false, true, true),
++    }
+ }
+
+ #[test]

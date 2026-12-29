@@ -1,0 +1,96 @@
+diff --git a/bench/applications/first_read/dependent.py b/bench/applications/first_read/dependent.py
+index 87c6a32..bc6b392 100644
+--- a/bench/applications/first_read/dependent.py
++++ b/bench/applications/first_read/dependent.py
+@@ -116,5 +116,5 @@ def expected(case, arm, timed):
+
+ def check(rows, arm, timed):
+-    require(arm in design.ARMS["early"] and len(rows) == len(CASES), "invalid dependent series")
++    require(arm in design.ARMS["bound"] and len(rows) == len(CASES), "invalid dependent series")
+     for row, case in zip(rows, CASES, strict=True):
+         ref = expected(case, arm, timed)
+diff --git a/bench/applications/first_read/series.py b/bench/applications/first_read/series.py
+index 0502637..5b8f3f8 100644
+--- a/bench/applications/first_read/series.py
++++ b/bench/applications/first_read/series.py
+@@ -22,5 +22,5 @@ WORKER = 6
+ EXTERNS = ("stm", "stm_backends")
+ BUILD = "read_series.build.json"
+-ARMS = design.ARMS["early"]
++ARMS = design.ARMS["bound"]
+ SIZES = {2: 200000, 4: 150000, 8: 80000, 16: 40000}
+ CASES = [(n, r, m) for n, r in [*((n, 16) for n in SIZES), (8, 64)]
+@@ -171,5 +171,5 @@ def jobs():
+         for j in range(3):
+             i = (b+j) % len(design.LAYOUTS)
+-            for arm in design.arms_order("early", b, i):
++            for arm in design.arms_order("bound", b, i):
+                 yield dict(layout=design.LAYOUTS[i], arm=arm, mode="time", block=b+1)
+
+@@ -214,5 +214,5 @@ def identity(root):
+     require(unseal(record) == linked_build(root), "series build changed")
+     for layout in design.LAYOUTS:
+-        release.checked(root/layout, "early")
++        release.checked(root/layout, "bound")
+     return record
+
+diff --git a/bench/applications/first_read/series.rs b/bench/applications/first_read/series.rs
+index a9fb1e2..1dfb088 100644
+--- a/bench/applications/first_read/series.rs
++++ b/bench/applications/first_read/series.rs
+@@ -324,10 +324,10 @@ fn main() -> Result<(), &'static str> {
+     match trial.as_str() {
+         "ordered" => dispatch!(false, false),
+-        "matched" => dispatch!(true, false),
+         "wide" => dispatch!(true, true, true, true),
+         "both" => dispatch!(true, true, true, true, true),
+-        "early" => dispatch!(true, true, true, true, false, false, true),
+         "early-one" => dispatch!(true, true, true, true, true, false, true),
+-        _ => return Err("expected ordered, matched, wide, both, early or early-one"),
++        "bound" => dispatch!(true, true, true, true, false, false, false, true),
++        "bound-one" => dispatch!(true, true, true, true, true, false, false, true),
++        _ => return Err("expected ordered, wide, both, early-one, bound or bound-one"),
+     }
+     Ok(())
+diff --git a/bench/applications/first_read/test_dependent.py b/bench/applications/first_read/test_dependent.py
+index 6721ded..ee150c3 100644
+--- a/bench/applications/first_read/test_dependent.py
++++ b/bench/applications/first_read/test_dependent.py
+@@ -9,5 +9,5 @@ class Dependent(unittest.TestCase):
+         # Pinned independently from reuse/data/single-probes/diagnostics.csv.
+         # In the duplicate case, 65 of 128 revisits hit a position prediction.
+-        for arm in design.ARMS["early"]:
++        for arm in design.ARMS["bound"]:
+             rows = [dependent.expected(case, arm, False) for case in dependent.CASES]
+             dependent.check(rows, arm, False)
+@@ -52,5 +52,5 @@ class Dependent(unittest.TestCase):
+                 dependent.check([*rows[:-1], dict(rows[-1], **change)], "wide", False)
+
+-    def test_early_rejects_tail_search_even_with_consistent_total(self):
++    def test_bound_rejects_tail_search_even_with_consistent_total(self):
+         rows = [dependent.expected(c, "tail", False) for c in dependent.CASES]
+         self.assertEqual(rows[2]["pending"], 2080)
+@@ -58,3 +58,3 @@ class Dependent(unittest.TestCase):
+             dependent.check(rows, "tail", False)
+         with self.assertRaises(ValueError):
+-            dependent.check([dict(row, trial="early") for row in rows], "early", False)
++            dependent.check([dict(row, trial="bound") for row in rows], "bound", False)
+diff --git a/bench/applications/first_read/test_series.py b/bench/applications/first_read/test_series.py
+index d1bf2c1..becd561 100644
+--- a/bench/applications/first_read/test_series.py
++++ b/bench/applications/first_read/test_series.py
+@@ -62,10 +62,10 @@ class Series(unittest.TestCase):
+         dispatch = re.findall(r'"([a-z-]+)"\s*=>\s*dispatch!\(([^)]+)\)', source)
+         self.assertEqual(tuple(label for label, _ in dispatch), series.ARMS)
+-        # REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY. Omitted flags default to false.
++        # REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY, BOUND. Omitted flags default to false.
+         flags = {"false": "0", "true": "1"}
+-        actual = {label: "".join(flags[x.strip()] for x in args.split(",")).ljust(7, "0")
++        actual = {label: "".join(flags[x.strip()] for x in args.split(",")).ljust(8, "0")
+                   for label, args in dispatch}
+-        self.assertEqual(actual, {"ordered": "0000000", "matched": "1000000", "wide": "1111000",
+-                                  "both": "1111100", "early": "1111001", "early-one": "1111101"})
++        self.assertEqual(actual, {"ordered": "00000000", "wide": "11110000", "both": "11111000",
++                                  "early-one": "11111010", "bound": "11110001", "bound-one": "11111001"})
+
+     def test_log_search_costs_and_results(self):

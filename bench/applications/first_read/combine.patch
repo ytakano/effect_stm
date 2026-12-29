@@ -1,0 +1,415 @@
+diff --git a/crates/stm-backends/src/ss_stm/tests.rs b/crates/stm-backends/src/ss_stm/tests.rs
+index 6f26494..db59902 100644
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -1372,4 +1372,104 @@ fn duplicated_read_links_the_actual_slot_independently_of_the_next_prediction()
+ }
+
++#[cfg(feature = "ss-ordered")]
++mod tail_tests {
++    use super::*;
++    use crate::segmented_tests::Table;
++
++    type Counted<const TAIL: bool> = TrialSsWithCounters<true, true, true, true, true, TAIL>;
++
++    #[test]
++    fn only_large_fixed_logs_probe_the_tail_before_the_remaining_prefix() {
++        fn run<const W: usize, const TAIL: bool>(comparisons: [u64; 5]) {
++            let store = Counted::<TAIL>::init([0, 1, 2, 3, 4, 5]);
++            let mut cx = Counted::<TAIL>::scratch::<3, W>();
++            let mut tx = Counted::<TAIL>::begin(&store, &mut cx).unwrap();
++            assert_eq!(tx.read(0), Ok(0));
++            tx.write(4, 40).unwrap();
++            assert_eq!(tx.read(4), Ok(40));
++            assert_eq!(tx.read(1), Ok(1));
++            tx.write(2, 20).unwrap();
++            tx.write(3, 30).unwrap();
++            tx.write(2, 21).unwrap();
++            // The two single-entry reads and the three write scans cost 2 + 1 + 2 + 2.
++            let mut prev = tx.scratch.counts.snapshot().unwrap().pending;
++            assert_eq!((prev.calls, prev.entries), (7, 7));
++            let probes = [(3, 30), (4, 40), (2, 21), (1, 1), (5, 5)];
++            for ((slot, value), n) in probes.into_iter().zip(comparisons) {
++                assert_eq!(tx.read(slot), Ok(value));
++                let now = tx.scratch.counts.snapshot().unwrap().pending;
++                assert_eq!((now.calls - prev.calls, now.entries - prev.entries), (1, n));
++                prev = now;
++            }
++            assert_eq!((tx.read_count(), tx.write_count()), (3, 3));
++            tx.commit().unwrap();
++            assert_eq!(versions(&store), [0, 0, 2, 2, 2, 0]);
++            assert_eq!(Counted::<TAIL>::into_values(store), [0, 1, 21, 30, 40, 5]);
++        }
++        run::<15, true>([3, 1, 2, 3, 3]);
++        run::<16, false>([3, 1, 2, 3, 0]);
++        run::<16, true>([1, 2, 3, 3, 0]);
++        run::<17, true>([1, 2, 3, 3, 0]);
++
++        type B = Counted<true>;
++        let store = B::init([0]);
++        let cells = [[1, 2].map(B::init_cell)];
++        let mut cx = B::scratch::<0, 16>();
++        let mut tx = B::begin_with_segments(&store, &mut cx, Table(&cells)).unwrap();
++        tx.write(0, 10).unwrap();
++        tx.write(1, 11).unwrap();
++        assert_eq!(tx.read(1), Ok(11));
++        tx.abort();
++        let d = B::scan_details(&cx).unwrap();
++        assert_eq!((d.pending.calls, d.pending.entries), (3, 2));
++    }
++
++    #[test]
++    fn restored_writes_consume_matching_hints_and_preserve_the_next_conflict() {
++        fn run<B: Backend>()
++        where
++            for<'a> B::Tx<'a, 3, 3, 16>: BranchWrites + AttemptLog,
++        {
++            let store = B::init([10, 20, 30]);
++            let mut cx = B::scratch::<3, 16>();
++            let mut tx = B::begin(&store, &mut cx).unwrap();
++            tx.prefetch_reads(&[2, 0, 1]);
++            tx.write(0, 11).unwrap();
++            tx.write(2, 31).unwrap();
++            let mut saved = [0; 2];
++            assert_eq!(tx.save_writes(&mut saved), Some(2));
++            tx.write(2, 32).unwrap();
++            tx.write(1, 99).unwrap();
++            assert!(tx.restore_writes(&saved));
++            let (mut cursor, mut last) = (0, 0);
++            assert_eq!(tx.read_revisit_at(2, &mut cursor, &mut last), Ok(31));
++            assert_eq!((cursor, last), (1, usize::MAX));
++            assert_eq!(tx.read(0), Ok(11));
++            assert_eq!(tx.read_leading(2), Ok(31));
++            assert_eq!((tx.read_count(), tx.write_count()), (0, 2));
++
++            // The unmatched read above must leave the last hint intact.
++            let mut peer = B::scratch::<0, 1>();
++            let mut writer = B::begin(&store, &mut peer).unwrap();
++            writer.write(1, 22).unwrap();
++            writer.commit().unwrap();
++            assert_eq!(tx.read(1), Err(Fault::Conflict(ReadConflict)));
++            tx.abort();
++            assert_eq!(B::last_conflict_slot(&cx), Some(1));
++
++            let mut retry = B::begin(&store, &mut cx).unwrap();
++            assert_eq!(retry.read(0), Ok(10));
++            assert_eq!(retry.read(2), Ok(30));
++            assert_eq!(retry.read(1), Ok(22));
++            retry.write(2, 33).unwrap();
++            retry.commit().unwrap();
++            assert_eq!(B::last_conflict_slot(&cx), None);
++            assert_eq!(B::into_values(store), [10, 22, 33]);
++        }
++        run::<TrialSs<true, true, true, true, true>>();
++        run::<TrialSs<true, true, true, true, true, true>>();
++    }
++}
++
+ #[cfg(feature = "ss-ordered")]
+ #[test]
+diff --git a/crates/stm-backends/src/ss_stm.rs b/crates/stm-backends/src/ss_stm.rs
+index beec0bb..a8a7230 100644
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -39,4 +39,5 @@ pub type SsStmWithCounters = Bounded<Native, History, Counts>;
+ /// SPLIT isolates fallback code for enabled first-read hints.
+ /// ONE specializes commit for one active read and its linked write.
++/// TAIL checks the last pending write first on reads at write capacity 16 or more.
+ /// Use ss-ordered alone to isolate these switches from feature overrides.
+ #[cfg(feature = "ss-ordered")]
+@@ -47,5 +48,6 @@ pub type TrialSs<
+     const SPLIT: bool = false,
+     const ONE: bool = false,
+-> = Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE>>;
++    const TAIL: bool = false,
++> = Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL>>;
+
+ /// Same trial policy with the standard SS-STM diagnostic counters.
+@@ -57,5 +59,6 @@ pub type TrialSsWithCounters<
+     const SPLIT: bool = false,
+     const ONE: bool = false,
+-> = Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE>, Counts>;
++    const TAIL: bool = false,
++> = Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL>, Counts>;
+
+ pub struct Bounded<H, P, D = ()>(PhantomData<(H, P, D)>);
+@@ -69,4 +72,5 @@ pub trait Backoff: Default + Send + Sync + 'static {
+     const SPLIT: bool = false;
+     const ONE: bool = false;
++    const TAIL: bool = false;
+     fn record(&mut self, outcome: AttemptOutcome);
+     fn spins(&self, reason: ConflictReason, conflicts: u32) -> u32;
+@@ -90,8 +94,15 @@ pub struct History<
+     const SPLIT: bool = false,
+     const ONE: bool = false,
++    const TAIL: bool = false,
+ >(u8);
+
+-impl<const REUSE: bool, const FIRST: bool, const LEADING: bool, const SPLIT: bool, const ONE: bool>
+-    Backoff for History<REUSE, FIRST, LEADING, SPLIT, ONE>
++impl<
++    const REUSE: bool,
++    const FIRST: bool,
++    const LEADING: bool,
++    const SPLIT: bool,
++    const ONE: bool,
++    const TAIL: bool,
++> Backoff for History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL>
+ {
+     const ID: &'static str = backend_id!("ss-stm", Version, false);
+@@ -102,4 +113,5 @@ impl<const REUSE: bool, const FIRST: bool, const LEADING: bool, const SPLIT: boo
+     const SPLIT: bool = SPLIT;
+     const ONE: bool = ONE;
++    const TAIL: bool = TAIL;
+
+     fn record(&mut self, outcome: AttemptOutcome) {
+@@ -136,6 +148,12 @@ pub struct Store<const N: usize> {
+ }
+
+-impl<const REUSE: bool, const FIRST: bool, const LEADING: bool, const SPLIT: bool, const ONE: bool>
+-    Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE>>
++impl<
++    const REUSE: bool,
++    const FIRST: bool,
++    const LEADING: bool,
++    const SPLIT: bool,
++    const ONE: bool,
++    const TAIL: bool,
++> Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL>>
+ {
+     /// Byte offsets of the value and version used by the benchmark layout audit.
+@@ -670,6 +688,5 @@ impl<
+
+     // For short logs the extra comparison can cost more than a scan.
+-    #[cfg(feature = "ss-ordered")]
+-    const TRACK_MAX: bool = W >= 16;
++    const TRACK_MAX: bool = cfg!(feature = "ss-ordered") && W >= 16;
+
+     #[inline]
+@@ -828,12 +845,21 @@ impl<
+         let hinted = self.next < self.end && self.scratch.reads[self.next].slot == slot;
+         self.scratch.counts.call(|d| &mut d.pending);
+-        if self.may_have_write(slot)
+-            && let Some(write) = self.scratch.writes[..self.write_len].iter().find(|w| {
++        if self.may_have_write(slot) {
++            let mut writes = self.scratch.writes[..self.write_len].iter();
++            let mut matches = |w: &&Write| {
+                 self.scratch.counts.entry(|d| &mut d.pending);
+                 w.slot == slot
+-            })
+-        {
+-            self.next += usize::from(hinted);
+-            return Ok(write.value);
++            };
++            // Each slot occurs once. Removing the tail from the iterator
++            // leaves the rest in insertion order even when the probe misses.
++            let tail = if P::TAIL && !L::SEGMENTED && Self::TRACK_MAX {
++                writes.next_back().filter(&mut matches)
++            } else {
++                None
++            };
++            if let Some(write) = tail.or_else(|| writes.find(matches)) {
++                self.next += usize::from(hinted);
++                return Ok(write.value);
++            }
+         }
+         // A clear bit proves absence. On a collision check the actual slot.
+diff --git a/crates/stm-bench/examples/ss_search/short.rs b/crates/stm-bench/examples/ss_search/short.rs
+index b155ff8..950883f 100644
+--- a/crates/stm-bench/examples/ss_search/short.rs
++++ b/crates/stm-bench/examples/ss_search/short.rs
+@@ -495,5 +495,5 @@ fn verify_short_trial_labels_and_read_one() {
+         "index": "none", "latency": false, "calls": CALLS, "done": CALLS,
+         "elapsed_ns": 1, "p99_ns": null, "final_values": [], "records": [],
+-        "trial": "solo", "effective_trial": "solo", "build_reuse": "off",
++        "trial": "ordered", "effective_trial": "ordered", "build_reuse": "off",
+         "reuse_min": stm_backends::SS_REUSE_MIN, "reuse": "off",
+         "ordered": true, "effective_ordered": true, "position": true
+@@ -503,16 +503,20 @@ fn verify_short_trial_labels_and_read_one() {
+     assert_eq!(initial(row.work)[7], 7);
+     check_trial(&row, None).unwrap();
+-    check_trial(&row, Some(Trial::Solo)).unwrap();
+-    assert!(check_trial(&row, Some(Trial::Compact)).is_err());
++    check_trial(&row, Some(Trial::Ordered)).unwrap();
++    assert!(check_trial(&row, Some(Trial::Wide)).is_err());
+     row.reuse = "matched".into();
+     assert!(check_trial(&row, None).is_err());
+-    row.trial = Some(Trial::Compact);
+-    assert!(check_trial(&row, None).is_err());
+-    row.effective_trial = Some("compact".into());
+-    check_trial(&row, None).unwrap();
+-    row.trial = Some(Trial::Joint);
+-    assert!(check_trial(&row, None).is_err());
+-    row.effective_trial = Some("joint".into());
+-    check_trial(&row, Some(Trial::Joint)).unwrap();
++    for (trial, label) in [
++        (Trial::Matched, "matched"),
++        (Trial::Wide, "wide"),
++        (Trial::Joint, "joint"),
++        (Trial::Both, "both"),
++        (Trial::Tail, "tail"),
++    ] {
++        row.trial = Some(trial);
++        assert!(check_trial(&row, None).is_err());
++        row.effective_trial = Some(label.into());
++        check_trial(&row, Some(trial)).unwrap();
++    }
+     row.engine = Grouped::ID.into();
+     assert!(check_trial(&row, None).is_err());
+@@ -520,5 +524,5 @@ fn verify_short_trial_labels_and_read_one() {
+     row.reuse = "off".into();
+     row.effective_ordered = false;
+-    check_trial(&row, Some(Trial::Joint)).unwrap();
++    check_trial(&row, Some(Trial::Tail)).unwrap();
+     row.build_reuse = "matched".into();
+     assert!(check_trial(&row, None).is_err());
+diff --git a/crates/stm-bench/src/first_study.rs b/crates/stm-bench/src/first_study.rs
+index 3622111..aae86fd 100644
+--- a/crates/stm-bench/src/first_study.rs
++++ b/crates/stm-bench/src/first_study.rs
+@@ -1,3 +1,3 @@
+-//! Shared selection and labels for the fixed-store one-cell commit study.
++//! Shared selection and labels for the fixed-store first-read and commit study.
+ use anyhow::{Result, ensure};
+ use serde::{Deserialize, Serialize};
+@@ -11,8 +11,8 @@ pub(crate) enum Trial {
+     Ordered,
+     Matched,
+-    Solo,
+-    Compact,
+-    Split,
++    Wide,
+     Joint,
++    Both,
++    Tail,
+ }
+
+@@ -42,8 +42,8 @@ impl Trial {
+             "ordered" => Ok(Self::Ordered),
+             "matched" => Ok(Self::Matched),
+-            "solo" => Ok(Self::Solo),
+-            "compact" => Ok(Self::Compact),
+-            "split" => Ok(Self::Split),
++            "wide" => Ok(Self::Wide),
+             "joint" => Ok(Self::Joint),
++            "both" => Ok(Self::Both),
++            "tail" => Ok(Self::Tail),
+             _ => anyhow::bail!("invalid EFFECT_STM_TRIAL {value:?}"),
+         }
+@@ -57,18 +57,13 @@ impl Trial {
+             Self::Ordered => "ordered",
+             Self::Matched => "matched",
+-            Self::Solo => "solo",
+-            Self::Compact => "compact",
+-            Self::Split => "split",
++            Self::Wide => "wide",
+             Self::Joint => "joint",
++            Self::Both => "both",
++            Self::Tail => "tail",
+         }
+     }
+
+     pub(crate) fn reuse(self, grouped: bool) -> &'static str {
+-        if !grouped
+-            && matches!(
+-                self,
+-                Self::Matched | Self::Compact | Self::Split | Self::Joint
+-            )
+-        {
++        if !grouped && self != Self::Ordered {
+             "matched"
+         } else {
+@@ -86,8 +81,8 @@ macro_rules! dispatch {
+             Trial::Ordered => $run::<TrialSs<false, false>>($($arg),+),
+             Trial::Matched => $run::<TrialSs<true, false>>($($arg),+),
+-            Trial::Solo => $run::<TrialSs<false, false, false, false, true>>($($arg),+),
+-            Trial::Compact => $run::<TrialSs<true, false, false, false, true>>($($arg),+),
+-            Trial::Split => $run::<TrialSs<true, true, false, true>>($($arg),+),
++            Trial::Wide => $run::<TrialSs<true, true, true, true>>($($arg),+),
+             Trial::Joint => $run::<TrialSs<true, true, false, true, true>>($($arg),+),
++            Trial::Both => $run::<TrialSs<true, true, true, true, true>>($($arg),+),
++            Trial::Tail => $run::<TrialSs<true, true, true, true, true, true>>($($arg),+),
+         }
+     }};
+@@ -106,21 +101,21 @@ fn each_label_selects_its_backend_and_grouped_controls_are_off() {
+         ("matched", TypeId::of::<TrialSs<true, false>>(), "matched"),
+         (
+-            "solo",
+-            TypeId::of::<TrialSs<false, false, false, false, true>>(),
+-            "off",
++            "wide",
++            TypeId::of::<TrialSs<true, true, true, true>>(),
++            "matched",
+         ),
+         (
+-            "compact",
+-            TypeId::of::<TrialSs<true, false, false, false, true>>(),
++            "joint",
++            TypeId::of::<TrialSs<true, true, false, true, true>>(),
+             "matched",
+         ),
+         (
+-            "split",
+-            TypeId::of::<TrialSs<true, true, false, true>>(),
++            "both",
++            TypeId::of::<TrialSs<true, true, true, true, true>>(),
+             "matched",
+         ),
+         (
+-            "joint",
+-            TypeId::of::<TrialSs<true, true, false, true, true>>(),
++            "tail",
++            TypeId::of::<TrialSs<true, true, true, true, true, true>>(),
+             "matched",
+         ),
+@@ -137,14 +132,17 @@ fn each_label_selects_its_backend_and_grouped_controls_are_off() {
+         "",
+         "off",
+-        "Solo",
+-        "solo ",
++        "Wide",
++        "wide ",
+         "phase",
+-        "ordered,solo",
++        "ordered,wide",
+         "fast",
+         "single",
+         "leading",
+-        "wide",
++        "solo",
++        "compact",
++        "split",
+     ] {
+         assert!(Trial::parse(bad).is_err());
++        assert!(serde_json::from_value::<Trial>(bad.into()).is_err());
+     }
+ }
+diff --git a/crates/stm-bench/src/stamp.rs b/crates/stm-bench/src/stamp.rs
+index f63361a..dfb9d77 100644
+--- a/crates/stm-bench/src/stamp.rs
++++ b/crates/stm-bench/src/stamp.rs
+@@ -729,7 +729,10 @@ fn trial_metadata_requires_the_actual_backend_and_supported_application() {
+             assert!(check_trial(&case, &details, Some(Trial::Joint)).is_err());
+             for (trial, label, reuse) in [
+-                (Trial::Solo, "solo", "off"),
+-                (Trial::Compact, "compact", "matched"),
++                (Trial::Ordered, "ordered", "off"),
++                (Trial::Matched, "matched", "matched"),
++                (Trial::Wide, "wide", "matched"),
+                 (Trial::Joint, "joint", "matched"),
++                (Trial::Both, "both", "matched"),
++                (Trial::Tail, "tail", "matched"),
+             ] {
+                 record_trial(&mut details, trial, grouped);
+@@ -742,5 +745,10 @@ fn trial_metadata_requires_the_actual_backend_and_supported_application() {
+                 check_trial(&case, &details, Some(trial)).unwrap();
+                 check_trial(&case, &details, None).unwrap();
+-                assert!(check_trial(&case, &details, Some(Trial::Split)).is_err());
++                let other = if trial == Trial::Tail {
++                    Trial::Both
++                } else {
++                    Trial::Tail
++                };
++                assert!(check_trial(&case, &details, Some(other)).is_err());
+             }
+             for field in [

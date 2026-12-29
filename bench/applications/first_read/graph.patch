@@ -1,0 +1,94 @@
+--- a/bench/applications/selection/graph/replay.rs
++++ b/bench/applications/first_read/read_graph.rs
+@@ -2,6 +2,9 @@
+ #![forbid(unsafe_code)]
+
++use sha2::{Digest, Sha256};
+ use std::{fs::File, io::Read, time::Instant};
+-use stm_backends::{SS_COMPACT, SS_ORDERED, SS_PICK, SS_REREAD, SsStm, SsStmWithCounters};
++use stm_backends::{SS_ORDERED, TrialSs, TrialSsWithCounters};
++#[cfg(test)]
++use stm_backends::{SsStm, SsStmWithCounters};
+ use stm_spi::{Attempt, Backend};
+
+@@ -16,5 +19,6 @@
+ const MARKED: u8 = 1;
+ const LINKED: u8 = 2;
+-const ALLOW_LINKED: bool = SS_ORDERED && !SS_PICK && !SS_COMPACT;
++#[cfg(test)]
++const ALLOW_LINKED: bool = SS_ORDERED;
+
+ struct Op {
+@@ -126,5 +130,5 @@
+         let positioned = MODE == LINKED || (MODE == MARKED && i >= record.split);
+         if op.write {
+-            if !SS_COMPACT && positioned && previous_read == slot {
++            if positioned && previous_read == slot {
+                 tx.write_revisit(slot, op.value, last)
+             } else {
+@@ -222,4 +226,5 @@
+ }
+
++#[cfg(test)]
+ fn dispatch<const MODE: u8>(trace: &Trace, diag: bool, rounds: usize) -> Result<String, String> {
+     if diag {
+@@ -232,14 +237,17 @@
+ fn main() -> Result<(), String> {
+     let args: Vec<_> = std::env::args_os().skip(1).collect();
+-    let [file, mode, kind, count] = args.as_slice() else {
+-        return Err("usage: replay FILE normal|marked|linked diag|time ROUNDS".into());
++    let [file, arm, kind, count] = args.as_slice() else {
++        return Err("usage: read_graph FILE ordered|matched|both|tail diag|time ROUNDS".into());
+     };
+-    let mode = mode.to_str().ok_or("invalid mode")?;
+-    let measure = match mode {
+-        "normal" => dispatch::<NORMAL>,
+-        "marked" => dispatch::<MARKED>,
+-        "linked" if ALLOW_LINKED => dispatch::<LINKED>,
+-        _ => return Err("invalid or unsupported mode".into()),
+-    };
++    if !SS_ORDERED
++        || stm_backends::SS_REREAD
++        || stm_backends::SS_SELECTIVE
++        || stm_backends::SS_LOOP_PREFETCH
++        || stm_backends::SS_REUSE_MODE != "off"
++        || stm_backends::SS_INDEX != "none"
++    {
++        return Err("expected ss-ordered without other SS experiments".into());
++    }
++    let arm = arm.to_str().ok_or("invalid arm")?;
+     let rounds = count
+         .to_str()
+@@ -259,10 +267,30 @@
+         .map_err(|e| e.to_string())?;
+     let trace = parse(&bytes)?;
++    let hash: String = Sha256::digest(&bytes)
++        .iter()
++        .map(|b| format!("{b:02x}"))
++        .collect();
+     drop(bytes);
+-    let metrics = measure(&trace, diag, rounds)?;
++    macro_rules! measure {
++        ($($flag:literal),+) => {
++            if diag {
++                run::<TrialSsWithCounters<$($flag),+>, NORMAL>(&trace, true, rounds)
++            } else {
++                run::<TrialSs<$($flag),+>, NORMAL>(&trace, false, rounds)
++            }
++        };
++    }
++    let metrics = match arm {
++        "ordered" => measure!(false, false),
++        "matched" => measure!(true, false),
++        "both" => measure!(true, true, true, true, true),
++        "tail" => measure!(true, true, true, true, true, true),
++        _ => return Err("invalid arm".into()),
++    }?;
++    let mode = if diag { "diag" } else { "time" };
+     let transactions = trace.transactions.len();
+     let checksum = trace.checksum;
+     println!(
+-        r#"{{"ordered":{SS_ORDERED},"compact":{SS_COMPACT},"pick":{SS_PICK},"reread":{SS_REREAD},"mode":"{mode}","transactions":{transactions},"rounds":{rounds},"checksum":{checksum},{metrics}}}"#
++        r#"{{"trial":"{arm}","input_sha256":"{hash}","mode":"{mode}","transactions":{transactions},"rounds":{rounds},"checksum":{checksum},{metrics}}}"#
+     );
+     Ok(())

@@ -1,0 +1,643 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>初読と1セル更新のコスト | EffectSTM</title>
+<style>
+:root {
+  --ink:#112b45; --muted:#506478; --line:#d6dfdf; --paper:#f8f8f4;
+  --a:#056f70; --b:#ad491c; --c:#5753a1;
+  --mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+  font:16px/1.65 "Noto Sans JP","Noto Sans CJK JP","Yu Gothic",Meiryo,sans-serif;
+  background:var(--paper); color:var(--ink); font-variant-numeric:tabular-nums
+}
+* {box-sizing:border-box}
+body,p,h1,h2,h3,dl,dd {margin:0}
+.wrap {width:min(1120px,calc(100% - 64px)); margin:auto}
+a {color:var(--a); text-underline-offset:4px}
+a:hover {text-decoration-thickness:2px}
+:focus-visible {outline:3px solid #ce7307; outline-offset:3px; z-index:3; position:relative}
+nav {display:flex; align-items:center; justify-content:space-between; padding:16px 0; border-bottom:1px solid var(--line)}
+nav strong {font:700 1rem var(--mono); display:flex; gap:10px; align-items:center}
+nav a {font-size:.86rem; margin-left:1.25rem}
+header {padding:24px 0}
+h1 {font-size:clamp(1.7rem,3.1vw,2.6rem); line-height:1.3; letter-spacing:.015em; margin:5px 0 10px}
+header p,.note,footer {color:var(--muted)}
+.eyebrow {color:var(--a); font:700 .8rem/1.5 var(--mono); letter-spacing:.08em}
+.shortcuts {display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px}
+.shortcuts a {padding:6px 12px; border:1px solid #a9c7c5; border-radius:5px; background:white;
+              font-size:.86rem; font-weight:600; text-decoration:none; scroll-margin-top:14px}
+.shortcuts a:hover {background:#e1f0ee; text-decoration:underline}
+.shortcuts a[aria-current] {background:var(--a); border-color:var(--a); color:white}
+.controls {background:var(--ink); color:white; padding:20px 24px; display:grid; align-items:center;
+           grid-template-columns:1fr 1fr 2fr; gap:20px; border-radius:10px 10px 0 0}
+label {font-size:.85rem; color:#dce7ef; font-weight:600; min-width:0}
+select,button {font:inherit; color:var(--ink); cursor:pointer; border:1px solid #9aabb9; background:white; min-height:42px}
+select {font-weight:600; padding:6px 10px; border-radius:5px; font-size:.96rem; max-width:100%; min-width:0}
+select:hover {border-color:var(--a)}
+label select {display:block; margin-top:5px; width:100%}
+.controls select {border:0}
+dl {display:grid; grid-template-columns:auto 1fr; gap:5px 12px; align-items:baseline; font-size:.87rem}
+dt {font:700 .95rem var(--mono); color:#94e1ce}
+.panel {background:white; border:1px solid var(--line); border-top:0; border-radius:0 0 10px 10px}
+.tools,.caption {display:flex; gap:12px 18px; align-items:center; flex-wrap:wrap}
+.tools {padding:20px 24px 12px}
+.switch {display:flex}
+button {padding:6px 15px; font-size:.9rem; font-weight:600}
+button:first-child {border-radius:5px 0 0 5px}
+button:last-child {border-radius:0 5px 5px 0; margin-left:-1px}
+button:hover {background:#e1f0ee}
+button[aria-pressed=true] {background:var(--a); border-color:var(--a); color:white}
+.caption {justify-content:space-between; font-size:.83rem; color:var(--muted); padding:0 24px 14px}
+.key {display:inline-block; vertical-align:middle; width:34px; height:3px; background:var(--ink); margin-right:8px}
+.key:before {content:""; display:block; width:9px; height:9px; background:inherit; border-radius:50%; margin:-3px auto}
+.grid {display:grid; grid-template-columns:21% 1fr repeat(3,14%); align-items:center; text-align:right; padding:0 24px}
+.legend {background:#ebf0f2; color:var(--muted); font-size:.85rem; font-weight:600; padding-block:9px; position:sticky; top:0; z-index:2}
+.first {text-align:left}
+.scale,.plot {margin:0 14px; position:relative}
+.scale {display:flex; justify-content:space-between; font:normal .83rem var(--mono)}
+.scale b {position:absolute; left:50%; transform:translateX(-50%)}
+.l0 {--color:var(--a)}
+.l1 {--color:var(--b)}
+.l2 {--color:var(--c)}
+.shape {display:inline-block; width:9px; height:9px; background:var(--color); margin-right:8px}
+.l0 .shape {border-radius:50%}
+.l1 .shape {transform:rotate(45deg)}
+details {border-top:1px solid var(--line)}
+summary {cursor:pointer; list-style:none; font-size:.95rem; scroll-margin-top:4rem}
+summary::-webkit-details-marker {display:none}
+summary:hover,details[open] {background:#f3f8f8}
+summary .first {position:relative; padding:8px 0 8px 22px; font-weight:600}
+summary .first:before {content:""; position:absolute; left:2px; top:calc(50% - 5px); width:7px; height:7px;
+                       border:solid var(--muted); border-width:0 2px 2px 0; transform:rotate(-45deg)}
+details[open] summary .first:before {transform:rotate(45deg)}
+small {display:block; font-size:.78rem; font-weight:400; color:var(--muted)}
+.plot {display:grid; gap:6px; padding:10px 0}
+.plot:before,.plot:after {content:""; position:absolute; inset:0 50% 0 0; border-right:1px solid #7b909d}
+.plot:after {inset:0 25%; border-inline:1px dashed #dbe4e7}
+.track {height:9px; position:relative; z-index:1}
+.track .shape {position:absolute; top:0; left:calc(var(--mid) - 4.5px)}
+.track:before {content:""; position:absolute; left:var(--lo); right:calc(100% - var(--hi)); height:3px; top:3px; background:var(--color); opacity:.65}
+.value {font:700 1.01rem/1.45 var(--mono); color:var(--color); overflow-wrap:anywhere}
+.missing {color:var(--muted); font-size:.8rem}
+.value small {font-size:.84rem; margin-top:2px}
+.mobile {display:none}
+.sr {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap}
+table {width:calc(100% - 48px); margin:0 auto 14px; border-collapse:collapse; text-align:right; font-size:.88rem}
+th,td {padding:5px 8px; border-top:1px solid var(--line)}
+th:first-child {text-align:left}
+thead {color:var(--muted)}
+caption {text-align:left; font-weight:600; padding:4px 8px}
+.note {padding:14px 24px; font-size:.85rem; border-top:1px solid var(--line)}
+section {padding:32px 0 26px}
+h2 {font-size:1.35rem}
+#eligibility {scroll-margin-top:12px}
+#eligibility .tools {justify-content:space-between; padding:0 0 12px}
+#eligibility label {display:flex; gap:8px; align-items:center; color:var(--ink); cursor:pointer; min-height:42px}
+#eligibility input {margin:0; width:1.2rem; height:1.2rem; accent-color:var(--a)}
+#eligibility p {font-size:.9rem; color:var(--muted); margin-bottom:10px}
+#eligibility #eligibilitySummary {background:#e1f0ee; border-left:4px solid var(--a); padding:12px 16px;
+                                 font-size:1rem; color:var(--ink); line-height:1.8}
+#eligibility details {border:1px solid var(--line); border-radius:8px; padding:0 12px; margin-top:8px}
+#eligibility .first {display:block}
+#choiceTable {margin:0 0 12px}
+.results {overflow:auto; background:white; border:1px solid var(--line); border-radius:8px; margin-top:14px}
+.results table {width:100%; margin:0; white-space:nowrap}
+.results caption {padding:10px; font-size:1rem; white-space:normal}
+.results thead {background:#ebf0f2}
+.results th,.results td {padding:6px 10px}
+.results tbody th {position:sticky; left:0; background:white; box-shadow:1px 0 var(--line)}
+.results tbody tr:hover > * {background:#f3f8f8}
+.results .eligible {color:var(--a); font-weight:700}
+.results .hold {color:var(--b)}
+.notes {display:grid; grid-template-columns:1fr 1fr; gap:20px 36px; margin-top:14px}
+h3 {font-size:1rem; margin-bottom:5px}
+.notes p {font-size:.92rem; color:#3d5367; line-height:1.8}
+footer {padding:16px 0 26px; border-top:1px solid var(--line); font-size:.84rem}
+@media (max-width:1150px) {
+  .controls {grid-template-columns:1fr 1fr; gap:12px 20px}
+  dl {grid-column:1/-1}
+}
+@media (max-width:990px) {
+  .grid {grid-template-columns:24% 1fr repeat(3,15%)}
+  .value {font-size:.92rem}
+}
+@media (max-width:760px) {
+  #eligibility .results:before {content:"↔ 表を左右にスクロールできます"; display:block; position:sticky; left:0;
+                                padding:6px 10px; font-size:.8rem; color:var(--a); background:#e1f0ee}
+  .wrap {width:calc(100% - 28px)}
+  nav a {margin-left:10px}
+  nav strong {font-size:.9rem; gap:6px}
+  header {padding:19px 0}
+  header p {font-size:.94rem}
+  .controls,.tools,.caption,.note {padding-inline:14px}
+  .controls,.notes {grid-template-columns:1fr}
+  .controls {padding-block:14px}
+  label {display:grid; grid-template-columns:5em minmax(0,1fr); align-items:center}
+  label select {margin:0}
+  dl {font-size:.8rem}
+  dt {font-size:.85rem}
+  .tools {padding-top:14px; gap:10px}
+  .switch,.tools select {width:100%}
+  button {flex:1}
+  .caption {gap:3px; font-size:.78rem}
+  .grid {grid-template-columns:repeat(6,minmax(0,1fr)); padding-inline:12px; text-align:center}
+  .first {grid-column:1/4; font-size:.84rem}
+  .scale,.plot {grid-column:4/7; margin:0 6px}
+  .scale {font-size:.74rem}
+  .legend .layout {display:none}
+  .value {grid-column:span 2; padding:2px 0 9px; font-size:clamp(.74rem,3.4vw,.92rem)}
+  .value small {font-size:.8rem}
+  .mobile {display:block; font:500 .74rem/1.6 sans-serif; color:var(--muted)}
+  .shape {margin-right:5px}
+  table {width:calc(100% - 16px); font-size:.75rem}
+  th,td {padding:5px 2px}
+  .notes {gap:16px}
+}
+@media (max-width:410px) {
+  nav a {font-size:.75rem; margin-left:6px}
+  nav svg {display:none}
+  .first,select {font-size:.82rem}
+  summary .first {padding-left:17px}
+  .first small {font-size:.7rem}
+}
+@media (max-width:370px) {
+  nav {flex-wrap:wrap; gap:8px}
+  label {display:block}
+  label select {margin-top:4px}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav aria-label="資料">
+  <strong><svg aria-hidden="true" width="30" height="23" viewBox="0 0 30 23">
+    <path stroke="#056f70" stroke-width="3" d="M0 4h18"/><circle fill="#056f70" cx="12" cy="4" r="4"/>
+    <path stroke="#ad491c" stroke-width="3" d="M10 12h20"/><path fill="#ad491c" d="M22 7l5 5-5 5-5-5z"/>
+    <path stroke="#5753a1" stroke-width="3" d="M2 20h17"/><path fill="#5753a1" d="M5 16h7v7H5z"/>
+  </svg>EffectSTM</strong>
+  <div><a href="../bench/applications/first_read/README.md">実験結果</a><a href="#method">図の読み方</a><a href="../bench/applications/first_read/reproduction.md">再現手順</a></div>
+</nav>
+<main>
+<header>
+  <div class="eyebrow">SS-STM　/　短時間の比較実験</div>
+  <h1>初読と1セル更新のコスト</h1>
+  <p>命令数が減ると、処理も速くなるか。コードの配置を変えた3通りで、同じ実行ファイル内の2方式を比べます。</p>
+</header>
+<noscript>比較図の表示には JavaScript を有効にしてください。測定データはこのファイルに含まれています。</noscript>
+<div class="shortcuts" role="group" aria-label="注目の比較">
+  <a id="read-only" href="#read-only">1セルの読取り</a>
+  <a id="read-eight" href="#read-eight">8セルの読取り</a>
+  <a id="update" href="#update">1セルの更新</a>
+  <a id="labyrinth" href="#labyrinth">Labyrinth</a>
+  <a id="contention" href="#contention">7ワーカーの競合</a>
+  <a id="bayes" href="#bayes">Bayes の再生</a>
+  <a id="yada" href="#yada">Yada の再生</a>
+  <a id="graph-mutex" href="#graph-mutex">Mutex と比較・1ワーカー再生</a>
+  <a id="stamp-mutex" href="#stamp-mutex">Mutex と比較・4アプリ</a>
+  <a id="shared-graph" href="#shared-graph">Mutex と比較・並列再生</a>
+  <a href="#eligibility">採否に使う条件の一覧</a>
+</div>
+<div class="controls">
+  <label>実験<select id="study"></select></label>
+  <label>方式の比較<select id="pair" aria-label="基準から比較先"></select></label>
+  <dl id="arms"></dl>
+</div>
+<div class="panel">
+  <p class="note" id="graphScope" hidden>
+    <strong>Bayes と Yada の共有操作列を1ワーカーで再生し、確定を含む処理率だけを比べます。</strong>
+    セルの同一性を保つのは取引内だけです。この試験ではアプリ全体の性能、並列実行時の性能、p99、matched-ro は測っていません。初読のヒントは使いません。
+    <a id="graphReport" href="../bench/applications/first_read/graph.md">再生結果と測定範囲</a>
+  </p>
+  <p class="note" id="stampScope" hidden>
+    <strong>同じマシンで STAMP の4アプリ全体を実行し、Mutex を基準に SS-STM の増減を示します。</strong>
+    処理率と成功件数毎秒には復元時間を含めます。完了周の処理率は復元時間と未完了の周を除きます。
+    p99 は別の実行で測った全呼出の遅延です。
+  </p>
+  <p class="note" id="sharedScope" hidden>
+    <strong>Bayes と Yada の実行から記録した共有操作列だけを、ワーカーごとに再生します。</strong>
+    入力は small と large、ワーカー数は1・3・5・7です。処理率は成功取引数を全体の経過時間で割り、全呼出の p99 は別に測ります。
+    書込みがないことを静的に保証できないため、matched-ro は含めません。
+  </p>
+  <p class="note" id="mutexScope" hidden>
+    <span id="replayPair"></span>各行を開くと両方式の中央値を確認できます。変化率はブロックごとの比から求めます。
+    <a href="../bench/applications/first_read/mutex.md">Mutex との比較条件と結果</a>
+  </p>
+  <div class="tools">
+    <div role="group" class="switch" aria-label="表示の切り替え">
+      <button type="button" id="byCase" aria-pressed="true">負荷を選ぶ</button>
+      <button type="button" id="byMetric" aria-pressed="false">指標を選ぶ</button>
+    </div>
+    <select id="selection"></select>
+  </div>
+  <div class="caption">
+    <span><span class="key"></span>点は中央値、線は12ブロックの第3〜10順位</span>
+    <span>各行を開くと区間の両端とブロック数を確認できます。</span>
+  </div>
+  <div id="status" class="sr" role="status"></div>
+  <div id="chart"></div>
+  <p class="note" id="note"></p>
+</div>
+<section id="eligibility" tabindex="-1">
+  <div class="tools">
+    <h2>採否に使う条件の一覧</h2>
+    <label><input id="withReset" type="checkbox">4アプリの初期状態への復元時間を含める</label>
+    <select id="baseline" aria-label="一覧の速度比の基準">
+      <option value="mutex">速度比の基準　Mutex</option>
+      <option value="ordered">速度比の基準　2b（ordered）</option>
+    </select>
+  </div>
+  <p id="eligibilitySummary" role="status"></p>
+  <p>4アプリは既定で復元を除いた完了周を使います。復元込みにすると未完了の周で処理した分も含めて速度比と判定を更新します。並列再生の結果は変わりません。</p>
+  <p>判定表の上段は速度比の中央値の範囲（3配置）です。1倍を超えると基準より高速です。下段は競合を観測したブロック数の3配置中の最小値です。</p>
+  <details>
+    <summary><span class="first">最適化の採否を検討する条件の選び方</span></summary>
+    <p><strong>候補</strong>には、次の条件をすべて満たした方式名を示します。表の基準を切り替えても、判定には Mutex 比を丸めずに使います。</p>
+    <p><strong>速度</strong>　全配置で中央値が1.03倍を超え、2配置以上で12対の小さい順の第3順位も1倍を超えること。</p>
+    <p><strong>成功割合と競合</strong>　全配置で成功割合の低下が1ポイント以内で、12ブロック中6ブロック以上で競合を観測したこと。</p>
+    <p>全方式・全配置で中央値が1.03倍以下なら<strong>対象外</strong>、それ以外で候補が決まらない場合は<strong>保留</strong>です。12対に満たない配置を含む速度比は欠測とし、Mutex 比に欠測があれば保留します。1ワーカーは費用を調べる<strong>対照</strong>です。
+      <a href="../bench/applications/first_read/mutex.md">判定基準の詳細</a></p>
+  </details>
+  <details id="workerChoice">
+    <summary><span class="first">探索的な補足　方式ごとにワーカー数を選ぶとどうなるか</span></summary>
+    <p>この比較は採否の判定に使いません。復元時間の設定に合わせて、各配置・方式で前半6組の処理率の中央値が最も高い人数を1・3・5・7人から選びます。同率なら少人数を優先します。</p>
+    <p>上段は後半6組の同じシード同士で求めた速度比の中央値の範囲（3配置）。下段は選んだ人数を基準 → 比較先の順に示し、配置で異なる組を「 / 」で区切ります。</p>
+    <div id="choiceTable" class="results" role="region" aria-label="ワーカー数を選んだ比較" tabindex="0"></div>
+  </details>
+  <div id="results"></div>
+</section>
+<section id="method">
+  <h2>図の読み方</h2>
+  <div class="notes">
+    <div><h3>左右の符号と順位</h3>
+      <p>各ブロックで比較先を基準で割り、増減を％で示します。成功割合、復元時間の割合、試行上限への到達割合は、比較先から基準を引いた差をパーセントポイント（pt）で示します。左は減少、右は増加。12個の値を小さい順に並べ、6番目と7番目の平均を点で示します。増減の件数に同値は含みません。</p></div>
+    <div><h3>処理率と全呼出の p99</h3>
+      <p>短い取引は1ワーカーあたり20万要求、試行上限は8回です。処理率は成功した要求数を全体の経過時間で割ります。STAMP の4アプリの選別では各条件150 msで、ワーカーごとに処理単位数を経過時間で割って合計します。成功割合の分母は処理単位数、上限到達割合の分母は STM 呼出数です。取引本体と再試行を含む全呼出の p99 は別の実行で測り、短い取引では標本値、4アプリではヒストグラムの区間上端を示します。</p></div>
+    <div><h3>配置と版共有の対照</h3>
+      <p>通常の配置と、同じオブジェクトを LLD で並べ替えた配置（種17・43）を分けて集計します。版共有の対照ではどの方式名でも同じ処理を実行します。短い取引の対照はグループ表が空で、各セルが別の版を持ちます。1ワーカーでは「同じセルを更新」（hot-inc）と「各自のセルを更新」（private-inc）は同じセルを更新します。</p></div>
+    <div><h3>CPU カウンタ（PMU）</h3>
+      <p>短い取引の1ワーカーだけで、計時実験と分けて測ります。下段の差は、各ブロックで求めた1呼出あたりの計数差の中央値です。全件が成功しています。ユーザー空間での結果の検査や一部の同期も含むため、増減だけから速度差の原因は特定できません。</p></div>
+  </div>
+</section>
+</main>
+<footer>Ryzen 9 5900HX　/　Linux x86-64　/　HPET　　<a href="../bench/applications/first_read/protocol.md">測定方針と判定の目安</a></footer>
+</div>
+<script type="application/json" id="data">@@FIRST_READ_DATA@@</script>
+<script>
+"use strict";
+const get = id => document.getElementById(id);
+const {studies, layouts, conditions, choices} = JSON.parse(get("data").textContent);
+const experiments = {
+  single: ["単一読取り", "matched", "single"],
+  leading: ["先頭への拡張", "single", "leading"],
+  compact: ["確定の短縮", "matched", "compact"],
+  combine: ["初読と確定の組合せ", "wide", "both"],
+  early: ["読取り専用の確定", "both", "early-one"],
+  bound: ["書込上限による選択", "ordered", "bound-one"],
+  isolated: ["既読処理と確定", "matched", "matched-ro"],
+  graph: ["共有操作列の再生", "ordered", "matched", "speed"],
+  "graph-mutex": ["1ワーカー再生と Mutex", "mutex", "matched", "speed"],
+  "stamp-mutex": ["4アプリと Mutex", "mutex", "matched-ro", "round_rate"],
+  "shared-graph": ["並列再生と Mutex", "mutex", "matched", "speed"]
+};
+const arms = {
+  mutex: "取引ごとに共通の Mutex を取得して処理",
+  ordered: "既定の2b。書込先の照合と仮書込みの探索を短縮",
+  fast: "2b で、共有読取りが1回と分かる場合に初読を短縮",
+  matched: "2b で読取り中の自己ロック判定を省き、一致する既読版を再利用",
+  single: "matched で、共有読取りが1回と分かる場合に初読を短縮",
+  leading: "single の初読短縮を複数読取りなどの先頭にも適用",
+  split: "matched で単一読取りを短縮し、ヒントが外れた場合の処理を別関数に分離",
+  wide: "leading でヒントが外れた場合の処理を別関数に分離",
+  solo: "2b で既読の同じ1セルへの更新の確定を短縮",
+  compact: "matched で既読の同じ1セルへの更新の確定を短縮",
+  joint: "split で既読の同じ1セルへの更新の確定を短縮",
+  both: "wide で既読の同じ1セルへの更新の確定を短縮",
+  tail: "both で書込容量が16以上の固定ストアを読むとき、有効な仮書込ログの末尾1件を先に照合",
+  early: "wide で書込みがなければ呼出し側で確定し、書込みがあれば別関数で確定",
+  "early-one": "both で書込みがなければ呼出し側で確定し、書込みがあれば別関数で確定",
+  bound: "wide で書込上限が0と静的に分かる通常の取引だけを呼出し側で確定",
+  "bound-one": "both で書込上限が0と静的に分かる通常の取引だけを呼出し側で確定",
+  "ordered-ro": "2b で書込み上限が0の取引だけ確定を短縮",
+  "matched-ro": "matched で書込み上限が0の取引だけ確定を短縮"
+};
+const metrics = {
+  speed: ["処理率", "増加", "%", "ns/取引"],
+  rate: ["処理率（復元込み）", "増加", "%", "件/秒"],
+  success_rate: ["成功件数毎秒（復元込み）", "増加", "%", "件/秒"],
+  round_rate: ["完了周の処理率（復元除外）", "増加", "%", "件/秒"],
+  p99: ["全呼出の p99", "減少", "%", "ns"],
+  success_fraction: ["成功割合", "増加", "pt", "%"],
+  reset_fraction: ["復元時間の割合", "減少", "pt", "%"],
+  success: ["成功割合", "増加", "pt"],
+  limit: ["上限到達割合", "減少", "pt"],
+  cycles: ["サイクル数", "減少", "%"],
+  instructions: ["命令数", "減少", "%"],
+  branches: ["分岐数", "減少", "%"]
+};
+const apps = {kmeans:"K-means", labyrinth:"Labyrinth", intruder:"Intruder", vacation:"Vacation",
+              bayes:"Bayes", yada:"Yada"};
+const workloads = {
+  read1: "1セルの読取り", read8: "8セルの読取り",
+  "hot-inc": "同じセルを更新", "private-inc": "各自のセルを更新"
+};
+const shortcuts = new Map([
+  ["read-only", ["isolated", "ordered", "ordered-ro", {work:"read1", workers:1}]],
+  ["read-eight", ["isolated", "ordered", "matched-ro", {work:"read8", workers:1}]],
+  ["update", ["single", "matched", "single", {work:"hot-inc", workers:1}]],
+  ["labyrinth", ["isolated", "ordered", "matched-ro", {app:"labyrinth", variant:1, workers:7}]],
+  ["contention", ["combine", "wide", "both", {work:"hot-inc", workers:7}]],
+  ["bayes", ["graph", "ordered", "matched", {app:"bayes"}]],
+  ["yada", ["graph", "ordered", "matched", {app:"yada"}]],
+  ["graph-mutex", ["graph-mutex", "mutex", "matched", {}]],
+  ["stamp-mutex", ["stamp-mutex", "mutex", "matched-ro", {}]],
+  ["shared-graph", ["shared-graph", "mutex", "matched", {}]]
+]);
+const study = get("study"), pair = get("pair"), selection = get("selection");
+let byCase = true, chosenCase = 0, chosenMetric = "speed";
+
+function el(tag, cls, ...children) {
+  const node = document.createElement(tag);
+  node.className = cls;
+  node.append(...children);
+  return node;
+}
+
+function caseName(spec) {
+  if (spec.suite === "shared-graph")
+    return [apps[spec.app] + " " + spec.size, spec.workers + "ワーカー・共有操作列"];
+  if (spec.suite === "graph") {
+    const size = {small:"小", large:"大"}[spec.size];
+    const mapping = {dense:"密", permuted:"置換"}[spec.mapping];
+    return [apps[spec.app] + " " + size, "1ワーカー・セル番号 " + mapping];
+  }
+  const name = spec.suite === "short" ? workloads[spec.work] : apps[spec.app] + " 入力" + spec.variant;
+  const group = spec.engine === "ss" ? "セル別" : "版共有対照";
+  return [name, spec.workers + "ワーカー・" + group];
+}
+
+function matches(spec, condition) {
+  return spec.engine === "ss" && Object.entries(condition).every(([key,value]) => spec[key] === value);
+}
+
+function openShortcut(id) {
+  const [name,left,right,condition] = shortcuts.get(id);
+  study.value = studies.findIndex(s => s.name === name);
+  chosenCase = studies[study.value].cases.findIndex(s => matches(s, condition));
+  setup([left, right]);
+}
+
+function setup(target) {
+  const current = studies[study.value];
+  const defaultMetric = experiments[current.name][3];
+  get("graphScope").hidden = current.cases[0].suite !== "graph";
+  get("graphReport").hidden = current.name !== "graph";
+  get("stampScope").hidden = current.name !== "stamp-mutex";
+  get("sharedScope").hidden = current.name !== "shared-graph";
+  get("mutexScope").hidden = !current.name.endsWith("-mutex") && current.name !== "shared-graph";
+  if (target || defaultMetric) byCase = !defaultMetric;
+  if (defaultMetric) chosenMetric = defaultMetric;
+  const [left,right] = target ?? experiments[current.name].slice(1);
+  pair.replaceChildren(...current.pairs.map((p,i) => new Option(p.left + " → " + p.right, i)));
+  pair.value = current.pairs.findIndex(p => p.left === left && p.right === right);
+  choose();
+}
+
+function choose() {
+  const current = studies[study.value];
+  const available = Object.keys(metrics).filter(key => current.pairs[pair.value].rows.some(row => row[key]));
+  if (!available.includes(chosenMetric)) chosenMetric = available[0];
+  get("byCase").setAttribute("aria-pressed", byCase);
+  get("byMetric").setAttribute("aria-pressed", !byCase);
+  selection.setAttribute("aria-label", byCase ? "負荷とワーカー数" : "指標");
+  const options = byCase
+    ? current.cases.map((s,i) => new Option(caseName(s).join("　"), i))
+    : available.map(key => new Option(metrics[key][0], key));
+  selection.replaceChildren(...options);
+  selection.value = byCase ? chosenCase : chosenMetric;
+  draw();
+}
+
+function signed(value) {
+  if (value === 0) return "0";
+  const x = Math.abs(value);
+  const number = x < .001 || x >= 100000 ? x.toExponential(1) : x.toFixed(x < .1 ? 3 : x >= 1000 ? 1 : 2);
+  return (value > 0 ? "+" : "−") + number;
+}
+
+function rowTitle(key, spec) {
+  if (!byCase) return caseName(spec);
+  const [name, direction] = metrics[key];
+  return [name, ["cycles","instructions","branches"].includes(key) ? "PMU" :
+    (direction === "増加" ? "増加が望ましい" : "減少が望ましい")];
+}
+
+function label(i) {
+  return el("span", "layout l" + i, el("span","shape"), layouts[i]);
+}
+
+function absoluteTable(key, spec, samples, left, right) {
+  const rate = key === "speed" && spec.suite === "shared-graph";
+  const unit = rate ? "取引/秒" : metrics[key][3];
+  const title = key === "speed" && !rate ? "1取引あたりの時間" : metrics[key][0];
+  const caption = el("caption", "", title + "の中央値（" + unit + "）");
+  const head = el("tr", "", ...["配置", left, right].map(s => el("th","",s)));
+  const body = el("tbody", "");
+  const format = x => (unit === "%" ? 100 * x : x).toLocaleString("ja-JP", {maximumSignificantDigits:5});
+  samples.forEach((sample, i) => {
+    const cells = Array.isArray(sample) ? sample.slice(4).map(format) : ["—","—"];
+    body.append(el("tr", "", el("th","",layouts[i]), ...cells.map(s => el("td","",s))));
+  });
+  return el("table", "", caption, el("thead","",head), body);
+}
+
+function comparison(key, spec, samples, bound, left, right) {
+  const [title, subtitle] = rowTitle(key, spec);
+  const [,direction,unit] = metrics[key];
+  const plot = el("span", "plot");
+  plot.setAttribute("aria-hidden", "true");
+  const summary = el("summary", "grid", el("span", "first", title, el("small", "", subtitle)), plot);
+  const head = el("tr", "", ...["配置","第3位","第10位",direction+"した数"].map(s => el("th","",s)));
+  const body = el("tbody", "");
+  const position = x => (50 + 50*x/bound) + "%";
+  samples.forEach((sample, i) => {
+    const mobile = el("span","mobile",label(i));
+    mobile.setAttribute("aria-hidden","true");
+    const value = el("span", "value l"+i, mobile, el("span","sr",layouts[i]+" "));
+    summary.append(value);
+    if (!Array.isArray(sample)) {
+      plot.append(el("span", "track"));
+      value.append(el("span", "missing", "有効 " + sample.n + "対"));
+      body.append(el("tr", "", el("th","",layouts[i]), ...["—","—","—"].map(s => el("td","",s))));
+      return;
+    }
+    const [mid,low,high,count] = sample;
+    const track = el("span", "track l"+i, el("span","shape"));
+    for (const [name,x] of [["mid",mid],["lo",low],["hi",high]]) {
+      track.style.setProperty("--" + name, position(x));
+    }
+    plot.append(track);
+    value.append(signed(mid)+unit);
+    if (sample.length === 5) value.append(el("small","", "差 " + signed(sample[4])));
+    body.append(el("tr", "", el("th","",layouts[i]), el("td","",signed(low)+unit),
+      el("td","",signed(high)+unit), el("td","",count+" / 12")));
+  });
+  const details = el("details", "", summary, el("table","",el("thead","",head),body));
+  if (samples.some(s => s.length === 6)) details.append(absoluteTable(key, spec, samples, left, right));
+  return details;
+}
+
+function draw() {
+  const current = studies[study.value];
+  const replay = current.cases[0].suite === "graph";
+  const {left,right,rows} = current.pairs[pair.value];
+  const defaultMetric = experiments[current.name][3];
+  const active = defaultMetric ? !byCase && chosenMetric === defaultMetric : byCase;
+  for (const [id,[name,a,b,condition]] of shortcuts) {
+    if (active && current.name === name && left === a && right === b && matches(current.cases[chosenCase], condition))
+      get(id).setAttribute("aria-current", "true");
+    else get(id).removeAttribute("aria-current");
+  }
+  get("replayPair").textContent = replay
+    ? "Mutex を含む実行ファイルで、" + left + " を基準に " + right + " の処理率の増減を示します。" : "";
+  const describe = name => replay && name === "both"
+    ? "matched で既読の同じ1セルへの更新の確定を短縮" : arms[name];
+  get("arms").replaceChildren(...[left,right].flatMap(name => [el("dt","",name),el("dd","",describe(name))]));
+  const entries = [];
+  rows.forEach((row, i) => {
+    if (byCase && i !== chosenCase) return;
+    for (const key of byCase ? Object.keys(metrics) : [chosenMetric]) {
+      if (row[key]) entries.push([key,current.cases[i],row[key]]);
+    }
+  });
+  if (replay && !byCase) {
+    const app = current.cases[chosenCase].app;
+    entries.sort(([,a],[,b]) => (b.app === app) - (a.app === app));
+  }
+  const samples = entries.flatMap(([, ,values]) => values);
+  const max = Math.max(0, ...samples.filter(Array.isArray).flatMap(([,lo,hi]) => [Math.abs(lo), Math.abs(hi)]));
+  const power = 10 ** Math.floor(Math.log10(max || 1));
+  const bound = Number(([1,2,5,10].find(f => f*power >= max) * power).toPrecision(7));
+  const scale = el("span","scale", el("span","","−"+bound),el("b","","0"),el("span","","+"+bound));
+  const legend = el("div","grid legend", el("span","first",byCase ? "指標" : "負荷と条件"),scale,
+    ...layouts.map((_,i) => label(i)));
+  get("chart").replaceChildren(legend, ...entries.map(args => comparison(...args,bound,left,right)));
+  const hasCounters = samples.some(s => s.length === 5);
+  let note = byCase ? "割合はポイント差（pt）、ほかは変化率（%）です。"
+    : metrics[chosenMetric][0] + "の" + metrics[chosenMetric][1] + "したブロック数を各行に示します。";
+  if (hasCounters) note += "PMU は1ワーカーの短い取引で測定し、下段に1呼出あたりの差を示します。";
+  if (replay) note = "密と置換は同じ入力のセル番号を変えたものです。入力と番号付けごとに処理率の変化（%）を示します。";
+  else if (current.name === "shared-graph") note = "処理率は増加、p99 は減少したブロックを数えます。1ワーカーは競合のない対照です。";
+  else if (current.name === "stamp-mutex") {
+    note = "成功割合と復元時間の割合は SS-STM から Mutex を引いた差（pt）、ほかは変化率（%）です。";
+    if (samples.some(s => !Array.isArray(s))) note += "有効な対が12組未満の配置は、対の数だけを表示します。";
+  }
+  else if (byCase && !hasCounters) note += "この条件では PMU を測定していません。";
+  get("note").textContent = note;
+  get("status").textContent = left + " から " + right + "、" + selection.selectedOptions[0].text + "、" + entries.length + "行";
+}
+
+function drawChoices(base, names, scope) {
+  const metric = get("withReset").checked ? "rate" : "speed";
+  const baseline = base === "mutex" ? "Mutex" : "2b";
+  const caption = el("caption", "", baseline + " 基準の速度比と人数" + scope);
+  const head = el("tr", "", el("th", "", "アプリ・入力"),
+    ...names.map(name => el("th", "", name === "ordered" ? "2b" : name)));
+  const body = el("tbody", "");
+  for (const row of choices) {
+    const tr = el("tr", "", el("th", "", apps[row.app] + " " + row.variant));
+    for (const name of names) {
+      const {range, workers} = row[metric][base][name];
+      const pairs = workers.map(pair => pair.join(" → ")).join(" / ");
+      tr.append(el("td", "", range.map(x => x.toFixed(3)).join("〜") + "倍", el("small", "", pairs)));
+    }
+    body.append(tr);
+  }
+  get("choiceTable").replaceChildren(el("table", "", caption, el("thead", "", head), body));
+}
+
+function drawConditions() {
+  const base = get("baseline").value;
+  const labels = {eligible:"候補", excluded:"対象外", hold:"保留", control:"対照"};
+  const armName = name => name === "ordered" ? "2b" : name;
+  const results = get("results");
+  const summary = {};
+  results.replaceChildren();
+  for (const [suite, title] of [["stamp", "STAMP 4アプリ全体"], ["shared-graph", "Bayes・Yada の共有操作列の並列再生"]]) {
+    const reset = suite === "stamp" && get("withReset").checked;
+    const rows = conditions.filter(row => row.suite === suite)
+      .map(row => reset ? {...row, ...row.restored} : row);
+    if (!rows.length) continue;
+    const parallel = rows.filter(row => row.workers > 1);
+    summary[suite] = parallel.length + "条件中" + parallel.filter(row => row.status === "eligible").length + "件";
+    const names = ["ordered","matched","matched-ro"].filter(name => name !== base && rows[0].values[name]);
+    const counts = Object.entries(labels).map(([key,label]) =>
+      label + " " + rows.filter(row => row.status === key).length);
+    const scope = suite === "stamp" ? (reset ? "（復元込み）" : "（復元除外）") : "";
+    if (suite === "stamp") drawChoices(base, names, scope);
+    const caption = el("caption", "", title + scope, el("small", "", counts.join("　")));
+    const head = el("tr", "", ...["アプリ・入力", "判定", ...names.map(armName)].map(s => el("th","",s)));
+    const body = el("tbody", "");
+    for (const row of rows) {
+      const status = el("td", row.status, labels[row.status]);
+      if (row.qualifying)
+        for (const name of row.qualifying.split(" ")) status.append(el("small", "", armName(name)));
+      const condition = el("th", "", apps[row.app] + " " + row.variant, el("small", "", row.workers + "ワーカー"));
+      const tr = el("tr", "", condition, status);
+      for (const name of names) {
+        const entry = row.values[name], range = entry[base];
+        const ratio = range ? range.map(x => x.toFixed(3)).join("〜") + "倍" : "欠測";
+        tr.append(el("td", "", ratio, el("small", "", "競合 " + entry.conflicts + " / 12")));
+      }
+      body.append(tr);
+    }
+    const region = el("div", "results", el("table", "", caption, el("thead", "", head), body));
+    region.tabIndex = 0;
+    region.setAttribute("role", "region");
+    region.setAttribute("aria-label", title + "の判定一覧");
+    results.append(region);
+  }
+  const reset = get("withReset").checked;
+  const metric = reset ? "rate" : "speed";
+  const faster = choices.filter(row => row[metric].mutex["matched-ro"].range[0] > 1.03).length;
+  get("eligibilitySummary").replaceChildren(
+    el("strong", "", "要約は常に Mutex 比です。"),
+    "並列条件の候補は4アプリ" + (reset ? "（復元込み）" : "（復元除外）") + "で" + summary.stamp +
+      "、Bayes・Yada の並列再生で" + summary["shared-graph"] + "です。",
+    "参考比較で方式ごとに人数を選び直すと、matched-ro が全配置で Mutex より3%超速いのは" +
+      choices.length + "入力中" + faster + "件です。");
+}
+get("baseline").addEventListener("change", drawConditions);
+get("withReset").addEventListener("change", drawConditions);
+drawConditions();
+study.addEventListener("change", () => { chosenCase = 0; setup(); });
+pair.addEventListener("change", draw);
+selection.addEventListener("change", () => {
+  if (byCase) chosenCase = Number(selection.value);
+  else chosenMetric = selection.value;
+  draw();
+});
+get("byCase").addEventListener("click", () => { byCase = true; choose(); });
+get("byMetric").addEventListener("click", () => { byCase = false; choose(); });
+study.replaceChildren(...studies.map(({name},i) => {
+  const prefix = name.endsWith("-mutex") || name === "shared-graph" ? "" : name + "　";
+  return new Option(prefix + experiments[name][0], i);
+}));
+function navigate() {
+  const id = location.hash.slice(1) || "read-only";
+  if (shortcuts.has(id)) openShortcut(id);
+}
+for (const id of shortcuts.keys()) {
+  get(id).addEventListener("click", event => {
+    // Following the current fragment again does not fire hashchange.
+    if (location.hash === "#" + id && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey)
+      openShortcut(id);
+  });
+}
+window.addEventListener("hashchange", navigate);
+if (location.hash && !shortcuts.has(location.hash.slice(1))) openShortcut("read-only");
+else navigate();
+</script>
+</body>
+</html>

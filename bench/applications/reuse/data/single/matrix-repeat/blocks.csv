@@ -1,0 +1,3 @@
+block,stage,comparison,left,right,pairs,start,end,seconds,environment,receipt
+recheck-ordered-aa,matrix-short,ordered-aa,ordered,ordered,12,2026-12-28T21:17:21.079351+00:00,2026-12-28T21:18:53.985055+00:00,92.905704,86b489cde448a7f8f77aefb38b73b617c6857a84eea3be74abb13ef24ab61467,87302e1cb92d1e01934a70aeff94227afcb2825d4818f85633b01335a76e2e18
+recheck-matched,matrix-short,matched,ordered,matched,12,2026-12-28T21:15:46.765682+00:00,2026-12-28T21:17:20.243535+00:00,93.477853,86b489cde448a7f8f77aefb38b73b617c6857a84eea3be74abb13ef24ab61467,050c0b6b2b92e843a91218ede722ad6ee57e88acf861a6e822888b56a5393221

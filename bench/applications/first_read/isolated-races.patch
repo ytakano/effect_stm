@@ -1,0 +1,22 @@
+diff --git a/crates/stm-conformance/tests/opacity.rs b/crates/stm-conformance/tests/opacity.rs
+index c170ef4..8aeede1 100644
+--- a/crates/stm-conformance/tests/opacity.rs
++++ b/crates/stm-conformance/tests/opacity.rs
+@@ -826,2 +826,17 @@ mod first_study {
+     }
++
++    fn exercise_isolated<B: Backend>() {
++        exercise_early::<B>();
++        metered_read_only::<B>();
++        shared_read_only::<B>();
++    }
++
++    trials! {
++        exercise_isolated;
++        // All four receive the hint. Only the RO variants specialize commit_read_only.
++        isolated_ordered    => (false, false),
++        isolated_matched    => (true,  false),
++        isolated_ordered_ro => (false, false, false, false, false, false, false, true),
++        isolated_matched_ro => (true,  false, false, false, false, false, false, true),
++    }
+ }

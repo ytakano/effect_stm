@@ -1,0 +1,555 @@
+diff --git a/crates/stm-backends/src/ss_stm/tests.rs b/crates/stm-backends/src/ss_stm/tests.rs
+index c883b30..6a12a51 100644
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -67,4 +67,9 @@ mod trials {
+         tx.commit().unwrap();
+         let d = B::<REUSE, FIRST>::scan_details(&scratch).unwrap();
++        assert_eq!((d.reads, d.read_single, d.read_leading), (2, 2, 0));
++        assert_eq!(
++            (d.read_first, d.read_after_hint_miss),
++            (u64::from(FIRST), 0)
++        );
+         assert_eq!((d.slot_first, d.slot_hits), (1, 1));
+         assert_eq!(d.rereads, u64::from(REUSE));
+@@ -143,5 +148,9 @@ mod trials {
+             assert_eq!(versions(&store), [2, 0]);
+             assert_eq!(B::<FIRST, LEADING>::into_values(store), [11, 20]);
+-            B::<FIRST, LEADING>::scan_details(&cx).unwrap()
++            let d = B::<FIRST, LEADING>::scan_details(&cx).unwrap();
++            assert_eq!((d.reads, d.read_single, d.read_leading), (3, 0, 2));
++            assert_eq!(d.read_first, u64::from(LEADING));
++            assert_eq!(d.read_after_hint_miss, 0);
++            stm_spi::ScanDetails { read_first: 0, ..d }
+         }
+         let d = run::<true, true>();
+@@ -202,5 +211,13 @@ mod trials {
+             assert_eq!(B::<L, S>::last_conflict_slot(&cx), None);
+             assert_eq!(B::<L, S>::into_values(store), [30, 70]);
+-            B::<L, S>::scan_details(&cx).unwrap()
++            let d = B::<L, S>::scan_details(&cx).unwrap();
++            assert_eq!((d.reads, d.read_single, d.read_leading), (8, 4, 3));
++            assert_eq!(d.read_first, 1 + u64::from(L));
++            assert_eq!(d.read_after_hint_miss, u64::from(S) * (2 + u64::from(L)));
++            stm_spi::ScanDetails {
++                read_first: 0,
++                read_after_hint_miss: 0,
++                ..d
++            }
+         }
+         let d = run::<false, false>();
+@@ -338,4 +355,5 @@ fn first_read_preserves_fault_order_observer_steps_and_empty_scans() {
+     assert_eq!(B::last_conflict_slot(&empty), None);
+     let d = B::scan_details(&empty).unwrap();
++    assert_eq!((d.reads, d.read_single), (2, 2));
+     assert_eq!((d.pending.calls, d.slot.calls, d.slot_first), (1, 1, 1));
+     assert_eq!((d.revalidate.calls, d.scanned_entries()), (0, 0));
+@@ -1817,4 +1835,46 @@ fn check_prefetch_on_reread(path: ReadPath) {
+ }
+
++#[test]
++fn commit_counters_classify_the_surviving_logs() {
++    type B = SsStmWithCounters;
++    let db = B::init([1, 2]);
++    let mut cx = B::scratch::<1, 2>();
++    let mut tx = B::begin(&db, &mut cx).unwrap();
++    tx.write(0, 9).unwrap();
++    tx.abort();
++
++    let mut tx = B::begin(&db, &mut cx).unwrap();
++    tx.write(0, 9).unwrap();
++    assert!(tx.restore_writes(&[]));
++    tx.commit().unwrap();
++
++    let mut tx = B::begin(&db, &mut cx).unwrap();
++    assert_eq!(tx.read(0), Ok(1));
++    tx.write(0, 7).unwrap();
++    tx.write(0, 8).unwrap();
++    tx.commit().unwrap();
++
++    // A stale linked observation must not turn a blind write into an update.
++    let mut tx = B::begin(&db, &mut cx).unwrap();
++    tx.write(0, 3).unwrap();
++    assert_eq!(tx.read(0), Ok(3));
++    tx.commit().unwrap();
++
++    let mut tx = B::begin(&db, &mut cx).unwrap();
++    assert_eq!(tx.read(0), Ok(3));
++    tx.write(1, 4).unwrap();
++    tx.commit().unwrap();
++
++    let mut tx = B::begin(&db, &mut cx).unwrap();
++    assert_eq!(tx.read(0), Ok(3));
++    tx.write(0, 5).unwrap();
++    tx.write(1, 6).unwrap();
++    tx.commit().unwrap();
++    let d = B::scan_details(&cx).unwrap();
++    assert_eq!((d.commit_calls, d.commit_read_only), (5, 1));
++    assert_eq!((d.commit_one_write, d.commit_update), (3, 1));
++    assert_eq!(B::into_values(db), [5, 6]);
++}
++
+ #[test]
+ fn failed_attempt_and_retry_share_totals_until_the_request_resets_them() {
+@@ -1840,4 +1900,6 @@ fn failed_attempt_and_retry_share_totals_until_the_request_resets_them() {
+     }
+     let d = B::scan_details(&scratch).unwrap();
++    assert_eq!((d.commit_calls, d.commit_read_only), (2, 0));
++    assert_eq!((d.commit_one_write, d.commit_update), (2, 0));
+     assert_eq!((d.slot.calls, d.slot.entries, d.slot_collisions), (4, 2, 2));
+     assert_eq!((d.link.calls, d.link.entries), (2, 2));
+diff --git a/crates/stm-backends/src/ss_stm.rs b/crates/stm-backends/src/ss_stm.rs
+index 2ba54f2..0b53452 100644
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -712,4 +712,5 @@ impl<
+     #[inline(never)]
+     fn read_after_hint_miss(&mut self, slot: usize) -> Result<u32, Fault> {
++        self.scratch.counts.event(|d| &mut d.read_after_hint_miss);
+         #[cfg(test)]
+         {
+@@ -723,4 +724,6 @@ impl<
+     #[inline]
+     fn read_first(&mut self, slot: usize) -> Result<u32, Fault> {
++        self.scratch.counts.event(|d| &mut d.reads);
++        self.scratch.counts.event(|d| &mut d.read_first);
+         #[cfg(test)]
+         {
+@@ -761,4 +764,5 @@ impl<
+         last: &mut usize,
+     ) -> Result<u32, Fault> {
++        self.scratch.counts.event(|d| &mut d.reads);
+         *last = usize::MAX;
+         let cell = self.layout.get(&self.store.cells, slot)?;
+@@ -961,4 +965,5 @@ impl<
+     #[inline]
+     fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
++        self.scratch.counts.event(|d| &mut d.read_single);
+         if P::SPLIT && P::FIRST && !L::SEGMENTED {
+             return self.read_split(slot);
+@@ -972,4 +977,5 @@ impl<
+     #[inline]
+     fn read_leading(&mut self, slot: usize) -> Result<u32, Fault> {
++        self.scratch.counts.event(|d| &mut d.read_leading);
+         if P::SPLIT && P::LEADING && !L::SEGMENTED {
+             return self.read_split(slot);
+@@ -1023,7 +1029,20 @@ impl<
+
+     fn commit(mut self) -> Result<(), Fault> {
++        self.scratch.counts.event(|d| &mut d.commit_calls);
+         if self.write_len == 0 {
++            self.scratch.counts.event(|d| &mut d.commit_read_only);
+             return Ok(());
+         }
++        if D::ENABLED && self.write_len == 1 {
++            self.scratch.counts.event(|d| &mut d.commit_one_write);
++            if self.read_len == 1
++                && let (Some(write), Some(read)) =
++                    (self.scratch.writes.first(), self.scratch.reads.first())
++                && write.read == 0
++                && write.slot == read.slot
++            {
++                self.scratch.counts.event(|d| &mut d.commit_update);
++            }
++        }
+         if let Err(fault) = self.prepare() {
+             self.rollback();
+diff --git a/crates/stm-bench/src/first_study.rs b/crates/stm-bench/src/first_study.rs
+index 41f4f23..e95e73c 100644
+--- a/crates/stm-bench/src/first_study.rs
++++ b/crates/stm-bench/src/first_study.rs
+@@ -81,9 +81,12 @@ impl Trial {
+ }
+
+-// Dispatch once, outside the timed worker code. Each runner takes a backend type.
++// Keep the short benchmark on the original backend. Only STAMP uses counters.
+ macro_rules! dispatch {
+     ($trial:expr, $run:ident, $($arg:expr),+ $(,)?) => {{
++        $crate::first_study::dispatch!(@with TrialSs, $trial, $run, $($arg),+)
++    }};
++    (@with $backend:ident, $trial:expr, $run:ident, $($arg:expr),+ $(,)?) => {{
+         use $crate::first_study::Trial;
+-        use stm_backends::TrialSs;
++        use stm_backends::$backend as TrialSs;
+         match $trial {
+             Trial::Ordered => $run::<TrialSs<false, false>>($($arg),+),
+diff --git a/crates/stm-bench/src/main.rs b/crates/stm-bench/src/main.rs
+index e84e6c6..1e1ec6e 100644
+--- a/crates/stm-bench/src/main.rs
++++ b/crates/stm-bench/src/main.rs
+@@ -430,4 +430,9 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
+ fn main() -> Result<()> {
+     let args = env::args().skip(1).collect::<Vec<_>>();
++    #[cfg(feature = "first-study")]
++    ensure!(
++        matches!(args.as_slice(), [cmd, op] if cmd == "stamp" && matches!(op.as_str(), "identity" | "smoke")),
++        "first-read counters require untimed STAMP diagnostics"
++    );
+     if env::var_os("EFFECT_STM_TRIAL").is_some() {
+         ensure!(
+diff --git a/crates/stm-bench/src/stamp/labyrinth.rs b/crates/stm-bench/src/stamp/labyrinth.rs
+index dd8a66a..55ab7fd 100644
+--- a/crates/stm-bench/src/stamp/labyrinth.rs
++++ b/crates/stm-bench/src/stamp/labyrinth.rs
+@@ -645,5 +645,8 @@ impl Local {
+ }
+
+-fn checked_scans(details: ScanDetails, counters: Option<Counters>) -> Step<Option<ScanDetails>> {
++pub(super) fn checked_scans(
++    details: ScanDetails,
++    counters: Option<Counters>,
++) -> Step<Option<ScanDetails>> {
+     let counters = counters.ok_or(Fault::Invalid)?;
+     let validations = details
+@@ -761,5 +764,9 @@ fn commit_path(
+         client.stage(meter, first + i / 8, &local.pairs[i..i + 8])?;
+     }
+-    // The ordinary backend specializes both take_scans calls to None.
++    // Only the reserve diagnostic owns these drains. Other runs may need
++    // all scans from the entire round, including staging and reservation.
++    if local.reserve.is_none() {
++        return client.reserve(meter, first, count);
++    }
+     client.take_scans()?;
+     let accepted = client.reserve(meter, first, count)?;
+@@ -849,11 +856,19 @@ mod tests {
+         };
+         assert_eq!(reserve(0).run(&mut cx, policy(BUDGET)).result, Ok(true));
++        let empty = ScanDetails {
++            commit_calls: 1,
++            commit_read_only: 1,
++            ..ScanDetails::default()
++        };
++        assert_eq!(cx.scan_details(), Some(empty));
+         assert_eq!(
+             reserve(217).run(&mut cx, policy(BUDGET)).result,
+             Err(stm::Error::OutOfBounds)
+         );
+-        assert_eq!(cx.scan_details(), Some(ScanDetails::default()));
++        assert_eq!(cx.scan_details(), Some(empty));
+         assert_eq!(reserve(4).run(&mut cx, policy(BUDGET)).result, Ok(true));
+         let scans = cx.scan_details().unwrap();
++        assert_eq!((scans.commit_calls, scans.commit_read_only), (2, 1));
++        assert_eq!((scans.commit_one_write, scans.commit_update), (0, 0));
+         let reuse = SS_REREAD || SS_SELECTIVE || SS_POSITION;
+         assert_eq!(scans.rereads, if reuse { 12 } else { 0 });
+@@ -915,4 +930,5 @@ mod tests {
+         assert_eq!(reserve(4).run(&mut cx, policy(BUDGET)).result, Ok(false));
+         let declined = cx.scan_details().unwrap();
++        assert_eq!((declined.commit_calls, declined.commit_read_only), (1, 1));
+         assert_eq!(declined.rereads, 0);
+         assert_eq!(declined.position_hits, 0);
+diff --git a/crates/stm-bench/src/stamp/vacation.rs b/crates/stm-bench/src/stamp/vacation.rs
+index c25572f..8568cc5 100644
+--- a/crates/stm-bench/src/stamp/vacation.rs
++++ b/crates/stm-bench/src/stamp/vacation.rs
+@@ -146,5 +146,5 @@ stm::stm_module! {
+ }
+
+-stamp_app!(tx, N, App::details, input_hash);
++stamp_app!(tx, N, App::details, record_input);
+
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -225,5 +225,5 @@ fn initial_tables() -> Vec<u32> {
+
+ impl App {
+-    fn input_hash(&self) -> String {
++    fn record_input(&self, details: &mut serde_json::Value) {
+         use sha2::{Digest, Sha256};
+         let mut h = Sha256::new();
+@@ -245,5 +245,15 @@ impl App {
+             }
+         }
+-        crate::hex(h.finalize())
++        details["input_sha256"] = serde_json::Value::String(crate::hex(h.finalize()));
++        #[cfg(feature = "first-study")]
++        {
++            // Include requests for customers who were already deleted.
++            let deletes = self
++                .requests
++                .iter()
++                .filter(|r| matches!(r, Request::Delete { .. }))
++                .count();
++            details["delete_requests"] = serde_json::json!(deletes);
++        }
+     }
+     fn units_per_round(&self) -> usize {
+@@ -796,4 +806,5 @@ mod tests {
+             app.requests[0] = book;
+             let mut cells = app.image.clone();
++            let mut local = app.local(0);
+             for (i, expected) in [140 * 256 + 2, 0, 2, 140 * 256 + 3, 0, 3, 90 * 256 + 1]
+                 .into_iter()
+@@ -802,5 +813,11 @@ mod tests {
+                 assert_eq!(execute(&app, &db, &mut cx, i), Ok(expected), "request {i}");
+                 assert_eq!(app.locked(&mut cells, i), expected);
++                local.record(app.requests[i], expected);
+             }
++            let mut details = App::details(&[local]);
++            app.record_input(&mut details);
++            assert_eq!(details["customers_deleted"], 1);
++            #[cfg(feature = "first-study")]
++            assert_eq!(details["delete_requests"], 2);
+             assert!(cells == db.into_values());
+             assert_eq!(cells[RECEIPT], 90);
+diff --git a/crates/stm-bench/src/stamp.rs b/crates/stm-bench/src/stamp.rs
+index 7647a2c..72d4669 100644
+--- a/crates/stm-bench/src/stamp.rs
++++ b/crates/stm-bench/src/stamp.rs
+@@ -196,5 +196,5 @@ macro_rules! grouped_transact {
+
+ macro_rules! stamp_app {
+-    ($tx:ident,$n:ident,$details:expr $(,$hash:ident)?) => {
++    ($tx:ident,$n:ident,$details:expr $(,$record_input:ident)?) => {
+         struct Client<'a, 'db, B: Backend> {
+             db: &'db $tx::Stm<B, $n>,
+@@ -205,5 +205,5 @@ macro_rules! stamp_app {
+             if let Some(trial) = env.trial {
+                 ensure!(case.engine == "ss", "expected a per-cell trial");
+-                return crate::first_study::dispatch!(trial, run_with, case, env);
++                return crate::first_study::dispatch!(@with TrialSsWithCounters, trial, run_with, case, env);
+             }
+             use stm_backends::*;
+@@ -230,4 +230,12 @@ macro_rules! stamp_app {
+                 .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+             let lock = Mutex::new(initial.to_vec());
++            #[cfg(feature = "first-study")]
++            fn capacities<B: Backend, const R: usize, const W: usize>(
++                _: &$tx::Context<B, R, W>,
++            ) -> (usize, usize) {
++                (R, W)
++            }
++            #[cfg(feature = "first-study")]
++            let activity = Mutex::new(None);
+             let (mut row, locals, complete) = {
+                 let runtime = || {
+@@ -263,5 +271,21 @@ macro_rules! stamp_app {
+                         Ok((Client { db: &db, engine }, app.local(id)))
+                     },
+-                    |id, local, client, meter| app.work(id, local, client, meter),
++                    |id, local, client, meter| {
++                        app.work(id, local, client, meter)?;
++                        #[cfg(feature = "first-study")]
++                        if case.series == "first-counts" {
++                            let Executor::Direct(cx) = &mut client.engine else {
++                                return Err(Fault::Invalid);
++                            };
++                            // Drain after both rounds. Reset uses a separate context,
++                            // so the second snapshot replaces exactly the warmup.
++                            let scans = cx.scan_details().ok_or(Fault::Invalid)?;
++                            let counters = cx.take_counters().ok_or(Fault::Invalid)?;
++                            labyrinth::checked_scans(scans, Some(counters))?;
++                            *activity.lock().map_err(|_| Fault::Invalid)? =
++                                Some((capacities(cx), scans, counters));
++                        }
++                        Ok(())
++                    },
+                     |meter| {
+                         if case.engine == "mutex" {
+@@ -293,5 +317,13 @@ macro_rules! stamp_app {
+             }.context("application verification")?;
+             row.details = ($details)(&locals);
+-            $(row.details["input_sha256"]=serde_json::Value::String(app.$hash());)?
++            #[cfg(feature = "first-study")]
++            if case.series == "first-counts" {
++                ensure!(complete && locals.len() == 1, "incomplete diagnostic");
++                let (caps, scans, counters) = activity.into_inner()
++                    .map_err(|_| anyhow::anyhow!("poisoned counters"))?
++                    .context("missing counters")?;
++                row.details["activity"] = first_activity(caps, scans, counters)?;
++            }
++            $(app.$record_input(&mut row.details);)?
+             row.details["units_per_round"] = serde_json::json!(app.units_per_round());
+             if matches!(case.engine.as_str(), "ss" | "ss-grouped") {
+@@ -412,4 +444,68 @@ fn selective_reads_follow_the_effective_backend() {
+ }
+
++#[cfg(feature = "first-study")]
++fn first_activity(
++    (r, w): (usize, usize),
++    d: stm::spi::ScanDetails,
++    t: stm::spi::Counters,
++) -> Result<serde_json::Value> {
++    let hints = d.read_single.checked_add(d.read_leading).context("hints")?;
++    let paths = d
++        .read_first
++        .checked_add(d.read_after_hint_miss)
++        .context("hint paths")?;
++    let writes = d
++        .commit_calls
++        .checked_sub(d.commit_read_only)
++        .context("excess read-only commits")?;
++    ensure!(
++        paths <= hints
++            && hints <= d.reads
++            && d.slot.calls <= d.reads
++            && d.slot_first.checked_add(d.slot_hits) == Some(d.slot.calls)
++            && d.read_first <= d.slot_first
++            && d.rereads <= d.slot_hits
++            && d.commit_update <= d.commit_one_write
++            && d.commit_one_write <= writes
++            && t.cas_attempts.is_some(),
++        "inconsistent first-read counters"
++    );
++    Ok(serde_json::json!({
++        "reads": d.reads, "read_single": d.read_single, "read_leading": d.read_leading,
++        "read_first": d.read_first, "read_after_hint_miss": d.read_after_hint_miss,
++        "commit_calls": d.commit_calls, "commit_read_only": d.commit_read_only,
++        "commit_one_write": d.commit_one_write, "commit_update": d.commit_update,
++        "read_cap": r, "write_cap": w, "slot_calls": d.slot.calls,
++        "slot_first": d.slot_first, "slot_hits": d.slot_hits,
++        "position_hits": d.position_hits, "rereads": d.rereads,
++        "slot_entries": d.slot.entries, "pending_entries": d.pending.entries,
++        "link_entries": d.link.entries, "revalidate_calls": d.revalidate.calls,
++        "revalidate_entries": d.revalidate.entries, "finalize_calls": d.finalize.calls,
++        "finalize_entries": d.finalize.entries, "prefetched": d.prefetched,
++        "cas_attempts": t.cas_attempts, "scanned_entries": t.scanned_entries,
++        "validations": t.validations
++    }))
++}
++
++#[cfg(feature = "first-study")]
++fn check_count_cases(duration: u64, cases: &[Case], trial: Option<Trial>) -> Result<()> {
++    ensure!(
++        trial.is_some_and(|t| t != Trial::Fast),
++        "select ordered, matched, single, leading, split or wide"
++    );
++    ensure!(
++        duration == 0
++            && !cases.is_empty()
++            && cases.iter().all(|c| c.engine == "ss"
++                && c.workers == 1
++                && c.mode == "none"
++                && c.series == "first-counts"
++                && c.variant < 2
++                && trial_coverage(c).is_ok()),
++        "one complete round of direct cell SS-STM required"
++    );
++    Ok(())
++}
++
+ #[cfg(feature = "first-study")]
+ fn trial_coverage(case: &Case) -> Result<(usize, usize)> {
+@@ -638,4 +734,6 @@ pub(super) fn command(args: &[String]) -> Result<()> {
+             if op == "smoke" {
+                 let (duration, cases): (u64, Vec<Case>) = input()?;
++                #[cfg(feature = "first-study")]
++                check_count_cases(duration, &cases, trial)?;
+                 let env = Env {
+                     #[cfg(feature = "first-study")]
+@@ -701,4 +799,88 @@ pub(super) fn command(args: &[String]) -> Result<()> {
+ }
+
++#[cfg(all(test, feature = "first-study"))]
++#[test]
++fn first_counts_reject_timing_and_unrelated_runs() {
++    let mut cases = [Case {
++        app: "labyrinth".into(),
++        variant: 1,
++        workers: 1,
++        engine: "ss".into(),
++        mode: "none".into(),
++        series: "first-counts".into(),
++        seed: 1,
++        pair: None,
++    }];
++    let trial = Some(Trial::Wide);
++    check_count_cases(0, &cases, trial).unwrap();
++    assert!(check_count_cases(1, &cases, trial).is_err());
++    assert!(check_count_cases(0, &cases, None).is_err());
++    assert!(check_count_cases(0, &cases, Some(Trial::Fast)).is_err());
++    cases[0].workers = 3;
++    assert!(check_count_cases(0, &cases, trial).is_err());
++    cases[0].workers = 1;
++    cases[0].mode = "all".into();
++    assert!(check_count_cases(0, &cases, trial).is_err());
++    cases[0].mode = "none".into();
++    cases[0].engine = "ss-grouped".into();
++    assert!(check_count_cases(0, &cases, trial).is_err());
++    cases[0].engine = "ss".into();
++    cases[0].series = "reserve-diagnostic".into();
++    assert!(check_count_cases(0, &cases, trial).is_err());
++}
++
++#[cfg(all(test, feature = "first-study"))]
++#[test]
++fn first_counts_separate_hints_and_paths_across_trials() {
++    fn count<B: Backend>(_: ()) -> serde_json::Value {
++        use stm::Attempt;
++        let db = B::init([42]);
++        let mut cx = B::scratch::<1, 1>();
++        let mut warm = B::begin(&db, &mut cx).unwrap();
++        assert_eq!(warm.read_single(0), Ok(42));
++        warm.commit().unwrap();
++        B::take_counters(&mut cx).unwrap();
++
++        let mut tx = B::begin(&db, &mut cx).unwrap();
++        assert_eq!(tx.read_single(0), Ok(42));
++        tx.commit().unwrap();
++        let mut tx = B::begin(&db, &mut cx).unwrap();
++        assert_eq!(tx.read_leading(0), Ok(42));
++        tx.write(0, 43).unwrap();
++        assert_eq!(tx.read_single(0), Ok(43));
++        assert_eq!(tx.read_leading(0), Ok(43));
++        tx.commit().unwrap();
++        let scans = B::scan_details(&cx).unwrap();
++        let counters = B::take_counters(&mut cx).unwrap();
++        labyrinth::checked_scans(scans, Some(counters)).unwrap();
++        assert_eq!(B::into_values(db), [43]);
++        first_activity((1, 1), scans, counters).unwrap()
++    }
++    if stm_backends::SS_REUSE_MODE != "off" {
++        return;
++    }
++    for (trial, first, misses) in [
++        (Trial::Ordered, 0, 0),
++        (Trial::Matched, 0, 0),
++        (Trial::Single, 1, 0),
++        (Trial::Leading, 2, 0),
++        (Trial::Split, 1, 1),
++        (Trial::Wide, 2, 2),
++    ] {
++        let d = crate::first_study::dispatch!(@with TrialSsWithCounters, trial, count, ());
++        assert_eq!(d["reads"], 4);
++        assert_eq!(d["slot_calls"], 2);
++        assert_eq!(d["read_single"], 2);
++        assert_eq!(d["read_leading"], 2);
++        assert_eq!(d["read_first"], first);
++        assert_eq!(d["read_after_hint_miss"], misses);
++        assert_eq!(d["commit_calls"], 2);
++        assert_eq!(d["commit_read_only"], 1);
++        assert_eq!(d["commit_one_write"], 1);
++        assert_eq!(d["commit_update"], 1);
++        assert_eq!(d["cas_attempts"], 1);
++    }
++}
++
+ #[cfg(all(test, feature = "first-study"))]
+ #[test]
+diff --git a/crates/stm-spi/src/lib.rs b/crates/stm-spi/src/lib.rs
+index 49ec01d..e32f338 100644
+--- a/crates/stm-spi/src/lib.rs
++++ b/crates/stm-spi/src/lib.rs
+@@ -140,4 +140,22 @@ pub struct ScanCount {
+ #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+ pub struct ScanDetails {
++    /// Cell reads, including failed requests and tentative-write hits.
++    pub reads: u64,
++    /// Single-read hints, even if the specialization is disabled.
++    pub read_single: u64,
++    /// Leading-read hints, even if the specialization is disabled.
++    pub read_leading: u64,
++    /// Entries into the empty-log first-read path.
++    pub read_first: u64,
++    /// Entries into the cold fallback for split hints.
++    pub read_after_hint_miss: u64,
++    /// Commit entries, including attempts that fail during preparation.
++    pub commit_calls: u64,
++    /// Commits entered with no remaining writes.
++    pub commit_read_only: u64,
++    /// Commits entered with one remaining write, including updates.
++    pub commit_one_write: u64,
++    /// One-write commits linked to the sole observed cell.
++    pub commit_update: u64,
+     /// Shared reads looking for an existing logical slot.
+     pub slot: ScanCount,

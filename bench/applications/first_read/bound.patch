@@ -1,0 +1,533 @@
+diff --git a/crates/stm/src/retry/tests.rs b/crates/stm/src/retry/tests.rs
+index 7d747b9..603ded8 100644
+--- a/crates/stm/src/retry/tests.rs
++++ b/crates/stm/src/retry/tests.rs
+@@ -10,4 +10,5 @@ struct Port {
+     live: Cell<bool>,
+     in_attempt: Cell<bool>,
++    read_only_hint: Cell<bool>,
+     interrupt: Cell<Option<WaitInterrupt>>,
+     parks: Cell<usize>,
+@@ -333,4 +334,8 @@ impl Attempt for Tx<'_> {
+         self.outcome
+     }
++    fn commit_read_only(self) -> Result<(), Fault> {
++        self.port.read_only_hint.set(true);
++        self.commit()
++    }
+     fn abort(self) {
+         self.port.in_attempt.set(false);
+@@ -432,6 +437,26 @@ fn completed_update_wins_over_a_late_interruption() {
+ }
+
++#[test]
++fn no_wait_forwards_the_read_only_hint_through_references() {
++    let port = Port::default();
++    let outcome = Err(Fault::Conflict(ConflictReason::Validation));
++    port.in_attempt.set(true);
++    let tx = Tx {
++        port: &port,
++        writes: 1,
++        outcome,
++    };
++    assert_eq!(Watch::commit_read_only(&&NoWait, tx), outcome);
++    assert!(port.read_only_hint.get());
++    assert!(!port.in_attempt.get());
++}
++
+ #[test]
+ fn only_successful_writes_notify_after_release() {
++    check_notifications(false);
++    check_notifications(true);
++}
++
++fn check_notifications(hinted: bool) {
+     let registry = WaitRegistry::try_with_cells(Port::default(), Some(8)).unwrap();
+     let mut handle = registry.register().unwrap();
+@@ -460,5 +485,11 @@ fn only_successful_writes_notify_after_release() {
+         assert_eq!(Watch::reads(&&registry, &tx), 1);
+         assert_eq!(Watch::reads(&NoWait, &tx), 0);
+-        assert_eq!(Watch::commit(&&registry, tx), outcome);
++        let result = if hinted {
++            Watch::commit_read_only(&&registry, tx)
++        } else {
++            Watch::commit(&&registry, tx)
++        };
++        assert_eq!(result, outcome);
++        assert!(!port.read_only_hint.get());
+         assert_eq!(handle.is_armed(), Ok(armed));
+     }
+diff --git a/crates/stm/src/retry.rs b/crates/stm/src/retry.rs
+index 7d7158b..8edf04e 100644
+--- a/crates/stm/src/retry.rs
++++ b/crates/stm/src/retry.rs
+@@ -107,4 +107,10 @@ pub trait Watch<A: Attempt>: Admission {
+     fn dependency(&self, tx: &A, initial: usize) -> Self::Dependency;
+     fn commit(&self, tx: A) -> Result<(), Fault>;
++
++    /// Preserve write notifications even if the read-only hint is wrong.
++    #[inline]
++    fn commit_read_only(&self, tx: A) -> Result<(), Fault> {
++        self.commit(tx)
++    }
+ }
+
+@@ -133,4 +139,9 @@ impl<A: Attempt> Watch<A> for NoWait {
+         tx.commit()
+     }
++
++    #[inline]
++    fn commit_read_only(&self, tx: A) -> Result<(), Fault> {
++        tx.commit_read_only()
++    }
+ }
+
+@@ -189,4 +200,9 @@ impl<A: Attempt, H: Watch<A> + ?Sized> Watch<A> for &H {
+         H::commit(self, tx)
+     }
++
++    #[inline]
++    fn commit_read_only(&self, tx: A) -> Result<(), Fault> {
++        H::commit_read_only(self, tx)
++    }
+ }
+
+diff --git a/crates/stm-backends/src/ss_stm/tests.rs b/crates/stm-backends/src/ss_stm/tests.rs
+index b992104..adbce56 100644
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -1458,4 +1458,90 @@ mod early_tests {
+ }
+
++#[cfg(feature = "ss-ordered")]
++mod bound_tests {
++    use super::*;
++    use crate::segmented_tests::Table;
++
++    type Bound<const ONE: bool> = TrialSs<true, true, true, true, ONE, false, false, true>;
++    type Counted<const ONE: bool> =
++        TrialSsWithCounters<true, true, true, true, ONE, false, false, true>;
++
++    #[test]
++    fn read_only_hint_preserves_the_snapshot_at_zero_write_capacity() {
++        fn run<const ONE: bool>() {
++            let store = Counted::<ONE>::init([10, 20]);
++            let mut cx = Counted::<ONE>::scratch::<1, 0>();
++            let mut tx = Counted::<ONE>::begin(&store, &mut cx).unwrap();
++            assert_eq!(tx.read_single(0), Ok(10));
++            replace_pair(&store);
++            tx.commit_read_only().unwrap();
++            assert_eq!(Counted::<ONE>::scan_details(&cx).unwrap().finalize.calls, 0);
++            assert_eq!(
++                Counted::<ONE>::take_counters(&mut cx).unwrap().cas_attempts,
++                Some(0)
++            );
++            assert_eq!(versions(&store), [2, 2]);
++            assert_eq!(Counted::<ONE>::into_values(store), [30, 70]);
++        }
++        run::<false>();
++        run::<true>();
++    }
++
++    #[test]
++    fn incorrect_hint_rolls_back_partial_locking_and_allows_reuse() {
++        fn run<const ONE: bool>() {
++            let store = Bound::<ONE>::init([10, 20]);
++            let mut cx = Bound::<ONE>::scratch::<1, 2>();
++            let mut peer = SsStm::scratch::<0, 1>();
++            let mut writer = SsStm::begin(&store, &mut peer).unwrap();
++            writer.write(1, 70).unwrap();
++            writer.prepare().unwrap();
++            let mut tx = Bound::<ONE>::begin(&store, &mut cx).unwrap();
++            tx.write(0, 90).unwrap();
++            tx.write(1, 99).unwrap();
++            assert_eq!(tx.commit_read_only(), Err(Fault::Conflict(WriteLock)));
++            assert_eq!(Bound::<ONE>::last_conflict_slot(&cx), Some(1));
++            assert_eq!(versions(&store), [0, 1]);
++            assert_eq!(
++                store.cells.each_ref().map(|c| c.value.load(SeqCst)),
++                [10, 20]
++            );
++            writer.abort();
++
++            let mut tx = Bound::<ONE>::begin(&store, &mut cx).unwrap();
++            assert_eq!(tx.read_single(0), Ok(10));
++            tx.write(0, 11).unwrap();
++            tx.commit_read_only().unwrap();
++            assert_eq!(Bound::<ONE>::last_conflict_slot(&cx), None);
++            let mut reader = Bound::<ONE>::begin(&store, &mut cx).unwrap();
++            assert_eq!(reader.read_single(0), Ok(11));
++            reader.commit_read_only().unwrap();
++            assert_eq!(versions(&store), [2, 0]);
++            assert_eq!(Bound::<ONE>::into_values(store), [11, 20]);
++        }
++        run::<false>();
++        run::<true>();
++    }
++
++    #[test]
++    fn segmented_commit_handles_empty_and_nonempty_logs_with_the_hint() {
++        type B = Counted<true>;
++        let store = B::init([10]);
++        let cells = [[20, 30].map(B::init_cell)];
++        let mut cx = B::scratch::<1, 2>();
++        let mut tx = B::begin_with_segments(&store, &mut cx, Table(&cells)).unwrap();
++        assert_eq!(tx.read(1), Ok(20));
++        tx.commit_read_only().unwrap();
++        assert_eq!(B::scan_details(&cx).unwrap().finalize.calls, 0);
++        let mut tx = B::begin_with_segments(&store, &mut cx, Table(&cells)).unwrap();
++        tx.write(0, 11).unwrap();
++        tx.write(1, 21).unwrap();
++        tx.commit_read_only().unwrap();
++        assert_eq!(B::scan_details(&cx).unwrap().finalize.calls, 1);
++        assert_eq!(B::into_values(store), [11]);
++        assert_eq!(cells[0][0].value.load(SeqCst), 21);
++    }
++}
++
+ #[cfg(feature = "ss-ordered")]
+ mod tail_tests {
+diff --git a/crates/stm-backends/src/ss_stm.rs b/crates/stm-backends/src/ss_stm.rs
+index b8b6b0b..0266c1d 100644
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -41,4 +41,5 @@ pub type SsStmWithCounters = Bounded<Native, History, Counts>;
+ /// TAIL checks the last pending write first on reads at write capacity 16 or more.
+ /// EARLY inlines the read-only return at the fixed-store commit call site.
++/// BOUND inlines the empty-log check only for a read-only commit hint.
+ /// Use ss-ordered alone to isolate these switches from feature overrides.
+ #[cfg(feature = "ss-ordered")]
+@@ -51,5 +52,6 @@ pub type TrialSs<
+     const TAIL: bool = false,
+     const EARLY: bool = false,
+-> = Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY>>;
++    const BOUND: bool = false,
++> = Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY, BOUND>>;
+
+ /// Same trial policy with the standard SS-STM diagnostic counters.
+@@ -63,5 +65,6 @@ pub type TrialSsWithCounters<
+     const TAIL: bool = false,
+     const EARLY: bool = false,
+-> = Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY>, Counts>;
++    const BOUND: bool = false,
++> = Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY, BOUND>, Counts>;
+
+ pub struct Bounded<H, P, D = ()>(PhantomData<(H, P, D)>);
+@@ -77,4 +80,5 @@ pub trait Backoff: Default + Send + Sync + 'static {
+     const TAIL: bool = false;
+     const EARLY: bool = false;
++    const BOUND: bool = false;
+     fn record(&mut self, outcome: AttemptOutcome);
+     fn spins(&self, reason: ConflictReason, conflicts: u32) -> u32;
+@@ -100,4 +104,5 @@ pub struct History<
+     const TAIL: bool = false,
+     const EARLY: bool = false,
++    const BOUND: bool = false,
+ >(u8);
+
+@@ -110,5 +115,6 @@ impl<
+     const TAIL: bool,
+     const EARLY: bool,
+-> Backoff for History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY>
++    const BOUND: bool,
++> Backoff for History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY, BOUND>
+ {
+     const ID: &'static str = backend_id!("ss-stm", Version, false);
+@@ -121,4 +127,5 @@ impl<
+     const TAIL: bool = TAIL;
+     const EARLY: bool = EARLY;
++    const BOUND: bool = BOUND;
+
+     fn record(&mut self, outcome: AttemptOutcome) {
+@@ -163,5 +170,6 @@ impl<
+     const TAIL: bool,
+     const EARLY: bool,
+-> Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY>>
++    const BOUND: bool,
++> Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY, BOUND>>
+ {
+     /// Byte offsets of the value and version used by the benchmark layout audit.
+@@ -1162,4 +1170,12 @@ impl<
+     }
+
++    #[inline(always)]
++    fn commit_read_only(self) -> Result<(), Fault> {
++        if P::BOUND && !L::SEGMENTED && self.write_len == 0 {
++            return Ok(());
++        }
++        self.commit()
++    }
++
+     fn abort(mut self) {
+         self.rollback();
+diff --git a/crates/stm-bench/examples/ss_search/short.rs b/crates/stm-bench/examples/ss_search/short.rs
+index 64c3be8..d338e05 100644
+--- a/crates/stm-bench/examples/ss_search/short.rs
++++ b/crates/stm-bench/examples/ss_search/short.rs
+@@ -508,9 +508,9 @@ fn verify_short_trial_labels_and_read_one() {
+     assert!(check_trial(&row, None).is_err());
+     for (trial, label) in [
+-        (Trial::Matched, "matched"),
+         (Trial::Wide, "wide"),
+         (Trial::Both, "both"),
+-        (Trial::Early, "early"),
+         (Trial::EarlyOne, "early-one"),
++        (Trial::Bound, "bound"),
++        (Trial::BoundOne, "bound-one"),
+     ] {
+         row.trial = Some(trial);
+@@ -524,5 +524,5 @@ fn verify_short_trial_labels_and_read_one() {
+     row.reuse = "off".into();
+     row.effective_ordered = false;
+-    check_trial(&row, Some(Trial::EarlyOne)).unwrap();
++    check_trial(&row, Some(Trial::BoundOne)).unwrap();
+     row.build_reuse = "matched".into();
+     assert!(check_trial(&row, None).is_err());
+diff --git a/crates/stm-bench/src/first_study.rs b/crates/stm-bench/src/first_study.rs
+index acea35f..f5ad109 100644
+--- a/crates/stm-bench/src/first_study.rs
++++ b/crates/stm-bench/src/first_study.rs
+@@ -10,9 +10,9 @@ use stm_backends::{
+ pub(crate) enum Trial {
+     Ordered,
+-    Matched,
+     Wide,
+     Both,
+-    Early,
+     EarlyOne,
++    Bound,
++    BoundOne,
+ }
+
+@@ -41,9 +41,9 @@ impl Trial {
+         match value {
+             "ordered" => Ok(Self::Ordered),
+-            "matched" => Ok(Self::Matched),
+             "wide" => Ok(Self::Wide),
+             "both" => Ok(Self::Both),
+-            "early" => Ok(Self::Early),
+             "early-one" => Ok(Self::EarlyOne),
++            "bound" => Ok(Self::Bound),
++            "bound-one" => Ok(Self::BoundOne),
+             _ => anyhow::bail!("invalid EFFECT_STM_TRIAL {value:?}"),
+         }
+@@ -56,9 +56,9 @@ impl Trial {
+         match self {
+             Self::Ordered => "ordered",
+-            Self::Matched => "matched",
+             Self::Wide => "wide",
+             Self::Both => "both",
+-            Self::Early => "early",
+             Self::EarlyOne => "early-one",
++            Self::Bound => "bound",
++            Self::BoundOne => "bound-one",
+         }
+     }
+@@ -80,9 +80,9 @@ macro_rules! dispatch {
+         match $trial {
+             Trial::Ordered => $run::<TrialSs<false, false>>($($arg),+),
+-            Trial::Matched => $run::<TrialSs<true, false>>($($arg),+),
+             Trial::Wide => $run::<TrialSs<true, true, true, true>>($($arg),+),
+             Trial::Both => $run::<TrialSs<true, true, true, true, true>>($($arg),+),
+-            Trial::Early => $run::<TrialSs<true, true, true, true, false, false, true>>($($arg),+),
+             Trial::EarlyOne => $run::<TrialSs<true, true, true, true, true, false, true>>($($arg),+),
++            Trial::Bound => $run::<TrialSs<true, true, true, true, false, false, false, true>>($($arg),+),
++            Trial::BoundOne => $run::<TrialSs<true, true, true, true, true, false, false, true>>($($arg),+),
+         }
+     }};
+@@ -99,5 +99,4 @@ fn each_label_selects_its_backend_and_grouped_controls_are_off() {
+     for (label, id, reuse) in [
+         ("ordered", TypeId::of::<TrialSs<false, false>>(), "off"),
+-        ("matched", TypeId::of::<TrialSs<true, false>>(), "matched"),
+         (
+             "wide",
+@@ -111,11 +110,16 @@ fn each_label_selects_its_backend_and_grouped_controls_are_off() {
+         ),
+         (
+-            "early",
+-            TypeId::of::<TrialSs<true, true, true, true, false, false, true>>(),
++            "early-one",
++            TypeId::of::<TrialSs<true, true, true, true, true, false, true>>(),
+             "matched",
+         ),
+         (
+-            "early-one",
+-            TypeId::of::<TrialSs<true, true, true, true, true, false, true>>(),
++            "bound",
++            TypeId::of::<TrialSs<true, true, true, true, false, false, false, true>>(),
++            "matched",
++        ),
++        (
++            "bound-one",
++            TypeId::of::<TrialSs<true, true, true, true, true, false, false, true>>(),
+             "matched",
+         ),
+@@ -148,4 +152,8 @@ fn each_label_selects_its_backend_and_grouped_controls_are_off() {
+         "joint",
+         "tail",
++        "matched",
++        "early",
++        "boundone",
++        "bound_one",
+         "earlyone",
+         "early_one",
+diff --git a/crates/stm-bench/src/stamp.rs b/crates/stm-bench/src/stamp.rs
+index f723a60..bea2a31 100644
+--- a/crates/stm-bench/src/stamp.rs
++++ b/crates/stm-bench/src/stamp.rs
+@@ -730,9 +730,9 @@ fn trial_metadata_requires_the_actual_backend_and_supported_application() {
+             for (trial, label, reuse) in [
+                 (Trial::Ordered, "ordered", "off"),
+-                (Trial::Matched, "matched", "matched"),
+                 (Trial::Wide, "wide", "matched"),
+                 (Trial::Both, "both", "matched"),
+-                (Trial::Early, "early", "matched"),
+                 (Trial::EarlyOne, "early-one", "matched"),
++                (Trial::Bound, "bound", "matched"),
++                (Trial::BoundOne, "bound-one", "matched"),
+             ] {
+                 record_trial(&mut details, trial, grouped);
+@@ -746,5 +746,5 @@ fn trial_metadata_requires_the_actual_backend_and_supported_application() {
+                 check_trial(&case, &details, None).unwrap();
+                 let other = if trial == Trial::EarlyOne {
+-                    Trial::Early
++                    Trial::BoundOne
+                 } else {
+                     Trial::EarlyOne
+diff --git a/crates/stm-compiler/src/containers/emit.rs b/crates/stm-compiler/src/containers/emit.rs
+index 9197cb2..42e6e54 100644
+--- a/crates/stm-compiler/src/containers/emit.rs
++++ b/crates/stm-compiler/src/containers/emit.rs
+@@ -918,4 +918,9 @@ fn transaction(
+     let reads = tx.bounds.reads;
+     let writes = tx.bounds.writes;
++    let commit = if shared && writes == 0 {
++        ident("commit_read_only")
++    } else {
++        ident("commit")
++    };
+     let temp = tx.bounds.temp_words;
+     let hash = tx.program_hash(store);
+@@ -985,5 +990,5 @@ fn transaction(
+                                 let mut tx=__c::Tx::<_,M>::begin(&mut attempt,db,policy);
+                                 match self.body(&mut tx){
+-                                    __r::Ok(value)=>#rt::retry::Watch::commit(&self.db.1,attempt).map(|()|value).map_err(__c::Failure::Stm),
++                                    __r::Ok(value)=>#rt::retry::Watch::#commit(&self.db.1,attempt).map(|()|value).map_err(__c::Failure::Stm),
+                                     __r::Err(exit)=>{
+                                         if exit==__exit::Failure(__c::Failure::PoolExhausted){shortage=tx.shortage(db.owner_id());}
+@@ -1053,4 +1058,27 @@ fn transaction(
+ }
+
++#[test]
++fn read_only_commit_requires_shared_syntax_and_a_zero_write_bound() {
++    let shared = "pub shared { x:u32 }";
++    for (declaration, body, hinted) in [
++        (shared, "read(x)", true),
++        (shared, "write(x,1); 0", false),
++        (shared, "if read(x)==0 {write(x,1);} 0", false),
++        ("pub store { x:Var<u32> }", "read(x)", false),
++    ] {
++        let source = format!("pub mod m {{ {declaration} pub transaction t()->u32 {{ {body} }} }}");
++        let code = super::generated_source(source.parse().unwrap())
++            .unwrap()
++            .to_string()
++            .replace(' ', "");
++        assert_eq!(
++            code.contains("Watch::commit_read_only("),
++            hinted,
++            "{source}"
++        );
++        assert_eq!(code.contains("Watch::commit("), !hinted, "{source}");
++    }
++}
++
+ #[test]
+ fn shared_hints_distinguish_single_leading_and_prefetched_reads() {
+diff --git a/crates/stm-compiler/src/generate.rs b/crates/stm-compiler/src/generate.rs
+index f6e99af..6eb63af 100644
+--- a/crates/stm-compiler/src/generate.rs
++++ b/crates/stm-compiler/src/generate.rs
+@@ -749,4 +749,9 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
+     let result = rust_type(program, program.result_type());
+     let (hints, finish) = attempt_hooks(program);
++    let commit = if program.effects().write_bound() == 0 {
++        quote!(commit_read_only)
++    } else {
++        quote!(commit)
++    };
+     let body = body(
+         program,
+@@ -804,5 +809,5 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
+                             let before=#runtime::retry::Watch::reads(&self.watch,&tx);
+                             match self.body::<{ METERED }>(&mut tx, &mut state) {
+-                                Ok(value) => #runtime::retry::Watch::commit(&self.watch,tx).map(|()| value),
++                                Ok(value) => #runtime::retry::Watch::#commit(&self.watch,tx).map(|()| value),
+                                 Err(exit) => {
+                                     if let BodyExit::Retry=exit {
+@@ -991,4 +996,24 @@ fn leading_read(program: &VerifiedProgram) -> Option<usize> {
+ }
+
++#[test]
++fn read_only_commit_requires_a_zero_write_bound() {
++    for (body, read_only) in [
++        ("7", true),
++        ("read(x)", true),
++        ("write(x,1); 0", false),
++        ("if read(x)==0 {write(x,1);} 0", false),
++    ] {
++        let source = format!("pub mod m {{ pub transaction t(x:Var<u32>)->u32 {{ {body} }} }}");
++        let module = crate::compile(source.parse().unwrap()).unwrap();
++        let code = generated_source(&module).to_string().replace(' ', "");
++        assert_eq!(
++            code.contains("Watch::commit_read_only("),
++            read_only,
++            "{body}"
++        );
++        assert_eq!(code.contains("Watch::commit("), !read_only, "{body}");
++    }
++}
++
+ #[test]
+ fn single_read_requires_one_direct_access_before_any_write() {
+diff --git a/crates/stm-spi/src/lib.rs b/crates/stm-spi/src/lib.rs
+index 49ec01d..743b852 100644
+--- a/crates/stm-spi/src/lib.rs
++++ b/crates/stm-spi/src/lib.rs
+@@ -486,4 +486,11 @@ pub trait Attempt: Sized {
+     fn commit(self) -> Result<(), Fault>;
+
++    /// Commits an attempt expected to have no pending writes. The hint may
++    /// be wrong. All [`Self::commit`] guarantees apply even with pending writes.
++    #[inline]
++    fn commit_read_only(self) -> Result<(), Fault> {
++        self.commit()
++    }
++
+     /// Discards all pending writes without changing shared values.
+     fn abort(self);
+diff --git a/crates/stm-spi/tests/revisit.rs b/crates/stm-spi/tests/revisit.rs
+index 4714bb4..c9fc85f 100644
+--- a/crates/stm-spi/tests/revisit.rs
++++ b/crates/stm-spi/tests/revisit.rs
+@@ -20,5 +20,5 @@ impl Attempt for CursorOnly {
+
+     fn commit(self) -> Result<(), Fault> {
+-        Ok(())
++        Err(Fault::Conflict(stm_spi::ConflictReason::Validation))
+     }
+
+@@ -26,4 +26,14 @@ impl Attempt for CursorOnly {
+ }
+
++#[test]
++fn default_read_only_hint_propagates_commit_failure() {
++    let mut tx = CursorOnly([4, 8]);
++    tx.write(0, 7).unwrap();
++    assert_eq!(
++        tx.commit_read_only(),
++        Err(Fault::Conflict(stm_spi::ConflictReason::Validation))
++    );
++}
++
+ #[test]
+ fn default_hints_preserve_cursor_and_write_dispatch_and_clear_stale_positions() {

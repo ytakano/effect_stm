@@ -1,0 +1,27 @@
+--- a/bench/applications/first_read/stamp_mutex.py
++++ b/bench/applications/first_read/stamp_mutex.py
+@@ -24,13 +24,8 @@
+     *((app, v, n) for app, v, engine, n in design.APPS if engine == "ss"),
+     *((app, v, n) for v in (1, 0) for n in reversed(schedule.WORKERS) for app in schedule.APPS),
+ ]))
+-CANDIDATES = ("pair-ro", "split-ro")
+-SUITES = {
+-    "pilot": (4, 0, (("labyrinth", 1, 7), ("intruder", 1, 7), ("vacation", 1, 7))),
+-    "active": (12, 12, (("labyrinth", 1, 7),
+-                       *(("intruder", v, n) for v in (0, 1) for n in (5, 7)),
+-                       *(("vacation", v, n) for v in (0, 1) for n in (3, 5, 7)))),
+-}
++CANDIDATES = ("pair-ro",)
++SUITES = {"isolate": (12, 36, (("intruder", 1, 7),))}
+ FORMAT = "stamp-mutex-updates-v1"
+ PROBE_NS = 150_000_000
+ FIELDS = ("layout", "app", "variant", "workers", "arm", "metric", "blocks", "n",
+@@ -40,7 +35,7 @@
+
+ def arms(candidate):
+     require(candidate in CANDIDATES, "unknown candidate")
+-    return ("mutex", "ordered", "matched-ro", candidate)
++    return ("mutex", "matched-ro", "split-ro", candidate)
+
+
+ def plans(candidate, suite):

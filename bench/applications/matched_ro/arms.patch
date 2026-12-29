@@ -1,0 +1,160 @@
+diff --git a/crates/stm-bench/src/first_study.rs b/crates/stm-bench/src/first_study.rs
+--- a/crates/stm-bench/src/first_study.rs
++++ b/crates/stm-bench/src/first_study.rs
+@@ -10,7 +10,7 @@
+ pub(crate) enum Trial {
+     Ordered,
+-    Matched,
+-    OrderedRo,
+     MatchedRo,
++    SplitRo,
++    PairRo,
+ }
+
+@@ -39,7 +39,7 @@
+         match value {
+             "ordered" => Ok(Self::Ordered),
+-            "matched" => Ok(Self::Matched),
+-            "ordered-ro" => Ok(Self::OrderedRo),
+             "matched-ro" => Ok(Self::MatchedRo),
++            "split-ro" => Ok(Self::SplitRo),
++            "pair-ro" => Ok(Self::PairRo),
+             _ => anyhow::bail!("invalid EFFECT_STM_TRIAL {value:?}"),
+         }
+@@ -52,12 +52,12 @@
+         match self {
+             Self::Ordered => "ordered",
+-            Self::Matched => "matched",
+-            Self::OrderedRo => "ordered-ro",
+             Self::MatchedRo => "matched-ro",
++            Self::SplitRo => "split-ro",
++            Self::PairRo => "pair-ro",
+         }
+     }
+
+     pub(crate) fn reuse(self, grouped: bool) -> &'static str {
+-        if !grouped && matches!(self, Self::Matched | Self::MatchedRo) {
++        if !grouped && matches!(self, Self::MatchedRo | Self::SplitRo | Self::PairRo) {
+             "matched"
+         } else {
+@@ -74,7 +74,7 @@
+         match $trial {
+             Trial::Ordered => $run::<TrialSs<false, false>>($($arg),+),
+-            Trial::Matched => $run::<TrialSs<true, false>>($($arg),+),
+-            Trial::OrderedRo => $run::<TrialSs<false, false, false, false, false, false, false, true>>($($arg),+),
+             Trial::MatchedRo => $run::<TrialSs<true, false, false, false, false, false, false, true>>($($arg),+),
++            Trial::SplitRo => $run::<TrialSs<true, true, false, true, false, false, false, true>>($($arg),+),
++            Trial::PairRo => $run::<TrialSs<true, true, false, true, false, false, false, true, true>>($($arg),+),
+         }
+     }};
+@@ -91,13 +91,17 @@
+     for (label, id, reuse) in [
+         ("ordered", TypeId::of::<TrialSs<false, false>>(), "off"),
+-        ("matched", TypeId::of::<TrialSs<true, false>>(), "matched"),
+-        (
+-            "ordered-ro",
+-            TypeId::of::<TrialSs<false, false, false, false, false, false, false, true>>(),
+-            "off",
+-        ),
+         (
+             "matched-ro",
+             TypeId::of::<TrialSs<true, false, false, false, false, false, false, true>>(),
++            "matched",
++        ),
++        (
++            "split-ro",
++            TypeId::of::<TrialSs<true, true, false, true, false, false, false, true>>(),
++            "matched",
++        ),
++        (
++            "pair-ro",
++            TypeId::of::<TrialSs<true, true, false, true, false, false, false, true, true>>(),
+             "matched",
+         ),
+@@ -135,4 +139,8 @@
+         "bound",
+         "bound-one",
++        "matched",
++        "ordered-ro",
++        "split_ro",
++        "pair_ro",
+         "ordered_ro",
+         "matched_ro",
+diff --git a/crates/stm-bench/examples/ss_search/short.rs b/crates/stm-bench/examples/ss_search/short.rs
+--- a/crates/stm-bench/examples/ss_search/short.rs
++++ b/crates/stm-bench/examples/ss_search/short.rs
+@@ -643,11 +643,11 @@
+     check_trial(&row, None).unwrap();
+     check_trial(&row, Some(Trial::Ordered)).unwrap();
+-    assert!(check_trial(&row, Some(Trial::Matched)).is_err());
++    assert!(check_trial(&row, Some(Trial::PairRo)).is_err());
+     row.reuse = "matched".into();
+     assert!(check_trial(&row, None).is_err());
+     for (trial, label, reuse) in [
+-        (Trial::Matched, "matched", "matched"),
+-        (Trial::OrderedRo, "ordered-ro", "off"),
+         (Trial::MatchedRo, "matched-ro", "matched"),
++        (Trial::SplitRo, "split-ro", "matched"),
++        (Trial::PairRo, "pair-ro", "matched"),
+     ] {
+         row.reuse = reuse.into();
+@@ -662,5 +662,5 @@
+     row.reuse = "off".into();
+     row.effective_ordered = false;
+-    check_trial(&row, Some(Trial::MatchedRo)).unwrap();
++    check_trial(&row, Some(Trial::PairRo)).unwrap();
+     row.build_reuse = "matched".into();
+     assert!(check_trial(&row, None).is_err());
+diff --git a/crates/stm-bench/src/stamp.rs b/crates/stm-bench/src/stamp.rs
+--- a/crates/stm-bench/src/stamp.rs
++++ b/crates/stm-bench/src/stamp.rs
+@@ -727,10 +727,10 @@
+             record_backend(&mut details, trial_coverage(&case).unwrap());
+             check_trial(&case, &details, None).unwrap();
+-            assert!(check_trial(&case, &details, Some(Trial::Matched)).is_err());
++            assert!(check_trial(&case, &details, Some(Trial::PairRo)).is_err());
+             for (trial, label, reuse) in [
+                 (Trial::Ordered, "ordered", "off"),
+-                (Trial::Matched, "matched", "matched"),
+-                (Trial::OrderedRo, "ordered-ro", "off"),
+                 (Trial::MatchedRo, "matched-ro", "matched"),
++                (Trial::SplitRo, "split-ro", "matched"),
++                (Trial::PairRo, "pair-ro", "matched"),
+             ] {
+                 record_trial(&mut details, trial, grouped);
+@@ -744,5 +744,5 @@
+                 check_trial(&case, &details, None).unwrap();
+                 let other = if trial == Trial::MatchedRo {
+-                    Trial::Matched
++                    Trial::SplitRo
+                 } else {
+                     Trial::MatchedRo
+diff --git a/bench/applications/first_read/design.py b/bench/applications/first_read/design.py
+--- a/bench/applications/first_read/design.py
++++ b/bench/applications/first_read/design.py
+@@ -13,4 +13,5 @@
+     "bound": ("ordered", "wide", "both", "early-one", "bound", "bound-one"),
+     "isolated": ("ordered", "matched", "ordered-ro", "matched-ro"),
++    "updates": ("ordered", "matched-ro", "split-ro", "pair-ro"),
+ }
+ LAYOUTS = ("normal", "layout17", "layout43")
+diff --git a/bench/applications/first_read/release.py b/bench/applications/first_read/release.py
+--- a/bench/applications/first_read/release.py
++++ b/bench/applications/first_read/release.py
+@@ -32,4 +32,6 @@
+     "ordered-ro": "<false, false, false, false, false, false, false, true>",
+     "matched-ro": "<true, false, false, false, false, false, false, true>",
++    "split-ro": "<true, true, false, true, false, false, false, true>",
++    "pair-ro": "<true, true, false, true, false, false, false, true, true>",
+ }
+
+diff --git a/bench/applications/first_read/observe.py b/bench/applications/first_read/observe.py
+--- a/bench/applications/first_read/observe.py
++++ b/bench/applications/first_read/observe.py
+@@ -96,5 +96,5 @@
+     reuse = "matched" if effective in (
+         "matched", "single", "leading", "split", "wide", "compact", "joint", "both", "tail",
+-        "early", "early-one", "bound", "bound-one", "matched-ro",
++        "early", "early-one", "bound", "bound-one", "matched-ro", "split-ro", "pair-ro",
+     ) else "off"
+     _ordered(build)

@@ -1,0 +1,13 @@
+suite,app,variant,workers,status,qualifying,layout,left,right,n,speed,p99,success,limit,speed_ok,p99_ok,success_ok,limit_ok,within_bounds
+stamp,labyrinth,1,7,eligible,ordered matched-ro pair-ro,normal,ordered,matched-ro,12,1.0005150102728753,0.8477743798844716,0.00042081811735395245,-4.871389989663577e-05,True,True,True,True,True
+stamp,labyrinth,1,7,eligible,ordered matched-ro pair-ro,normal,ordered,pair-ro,12,0.9964710056855466,0.8477743798844716,0.0005385456917737139,9.453426372221393e-05,True,True,True,True,True
+stamp,labyrinth,1,7,eligible,ordered matched-ro pair-ro,layout17,ordered,matched-ro,12,1.0015976929171602,0.8042813455657493,0.0006226430096237573,6.816845826241647e-05,True,True,True,True,True
+stamp,labyrinth,1,7,eligible,ordered matched-ro pair-ro,layout17,ordered,pair-ro,12,1.0015735592641088,0.8042813455657493,0.0006166045627661967,2.691125558813417e-06,True,True,True,True,True
+stamp,labyrinth,1,7,eligible,ordered matched-ro pair-ro,layout43,ordered,matched-ro,12,1.0029980763550819,0.8477743798844716,0.00044769952978362883,0.00012156391348313545,True,True,True,True,True
+stamp,labyrinth,1,7,eligible,ordered matched-ro pair-ro,layout43,ordered,pair-ro,12,1.0012407138872539,0.8477743798844716,0.0004916533695706381,-6.558202608127986e-05,True,True,True,True,True
+stamp,vacation,0,7,eligible,ordered matched-ro pair-ro,normal,ordered,matched-ro,12,1.0200713438362128,0.9801312667549995,0.0,0.0,True,True,True,True,True
+stamp,vacation,0,7,eligible,ordered matched-ro pair-ro,normal,ordered,pair-ro,12,1.0272960956392159,0.9228915662650602,0.0,0.0,True,True,True,True,True
+stamp,vacation,0,7,eligible,ordered matched-ro pair-ro,layout17,ordered,matched-ro,12,1.0224499533310443,0.9903614457831325,0.0,0.0,True,True,True,True,True
+stamp,vacation,0,7,eligible,ordered matched-ro pair-ro,layout17,ordered,pair-ro,12,1.0253036766178798,1.0,0.0,0.0,True,True,True,True,True
+stamp,vacation,0,7,eligible,ordered matched-ro pair-ro,layout43,ordered,matched-ro,12,1.0186588317076728,1.0,0.0,0.0,True,True,True,True,True
+stamp,vacation,0,7,eligible,ordered matched-ro pair-ro,layout43,ordered,pair-ro,12,1.0192895565391324,0.9903614457831325,0.0,0.0,True,True,True,True,True

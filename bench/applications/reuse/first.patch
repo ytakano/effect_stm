@@ -1,0 +1,196 @@
+diff --git a/crates/stm-backends/src/ss_stm/tests.rs b/crates/stm-backends/src/ss_stm/tests.rs
+index 36926b3..7b89c35 100644
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -38,4 +38,138 @@ fn replace_pair(store: &Store<2>) {
+ }
+
++#[test]
++fn first_read_preserves_fault_order_observer_steps_and_empty_scans() {
++    use super::version::Load;
++    struct Trace;
++    static INDEX: AtomicUsize = AtomicUsize::new(0);
++    static MISMATCH: AtomicBool = AtomicBool::new(false);
++    const EXPECTED: &[Step] = &[
++        Load(3),
++        Step::Candidate(1, 20),
++        Load(2),
++        Step::Candidate(1, 20),
++        Load(2),
++    ];
++    impl Observer for Trace {
++        fn step(step: Step) {
++            if EXPECTED.get(INDEX.fetch_add(1, SeqCst)) != Some(&step) {
++                MISMATCH.store(true, SeqCst);
++            }
++        }
++    }
++    type B = Bounded<Trace, History, Counts>;
++    let store = B::init([10, 20]);
++    store.cells[1].version.store(2, SeqCst);
++    let mut peer = SsStm::scratch::<0, 1>();
++    let mut writer = SsStm::begin(&store, &mut peer).unwrap();
++    writer.write(1, 21).unwrap();
++    writer.prepare().unwrap();
++
++    let mut empty = B::scratch::<0, 0>();
++    let mut tx = B::begin(&store, &mut empty).unwrap();
++    assert_eq!(tx.read(usize::MAX), Err(Fault::OutOfBounds));
++    assert_eq!(tx.read(1), Err(Fault::ReadFull));
++    tx.abort();
++    assert_eq!(INDEX.load(SeqCst), 0);
++    assert_eq!(B::last_conflict_slot(&empty), None);
++    let d = B::scan_details(&empty).unwrap();
++    assert_eq!((d.pending.calls, d.slot.calls, d.slot_first), (1, 1, 1));
++    assert_eq!((d.revalidate.calls, d.scanned_entries()), (0, 0));
++
++    let mut scratch = B::scratch::<1, 0>();
++    let mut tx = B::begin(&store, &mut scratch).unwrap();
++    assert_eq!(tx.read(1), Err(Fault::Conflict(ReadConflict)));
++    assert_eq!((tx.read_count(), tx.seen), (0, 0));
++    tx.abort();
++    assert_eq!(B::last_conflict_slot(&scratch), Some(1));
++    assert_eq!(INDEX.load(SeqCst), 2);
++    writer.abort();
++
++    let mut retry = B::begin(&store, &mut scratch).unwrap();
++    assert_eq!(retry.read(1), Ok(20));
++    assert_eq!((retry.read_slot(0), retry.seen), (Some(1), 2));
++    retry.commit().unwrap();
++    assert_eq!(B::last_conflict_slot(&scratch), None);
++    assert_eq!(INDEX.load(SeqCst), EXPECTED.len());
++    assert!(!MISMATCH.load(SeqCst));
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!((d.pending.calls, d.slot.calls, d.slot_first), (2, 2, 2));
++    assert_eq!((d.revalidate.calls, d.scanned_entries()), (2, 0));
++    assert_eq!(B::take_counters(&mut scratch).unwrap().validations, Some(2));
++    assert_eq!(versions(&store), [0, 2]);
++    assert_eq!(B::into_values(store), [10, 20]);
++}
++
++#[test]
++fn first_read_rejects_a_commit_after_loading_the_candidate() {
++    static STORE: Store<1> = Store {
++        cells: [Cell {
++            value: AtomicU32::new(10),
++            version: AtomicVersion::new(0),
++        }],
++        _identity: 0,
++    };
++    struct Race;
++    impl Observer for Race {
++        fn step(step: Step) {
++            if step == Step::Candidate(0, 10) {
++                // Use the native backend so the writer cannot reenter this hook.
++                let mut peer = SsStm::scratch::<0, 1>();
++                let _ = SsStm::begin(&STORE, &mut peer).and_then(|mut writer| {
++                    writer.write(0, 11)?;
++                    writer.commit()
++                });
++            }
++        }
++    }
++    type B = Bounded<Race, History>;
++    let mut scratch = B::scratch::<1, 1>();
++    let mut tx = B::begin(&STORE, &mut scratch).unwrap();
++    assert_eq!(tx.read(0), Err(Fault::Conflict(ReadConflict)));
++    assert_eq!((tx.read_count(), tx.write_count(), tx.seen), (0, 0, 0));
++    tx.abort();
++    assert_eq!(B::last_conflict_slot(&scratch), Some(0));
++    assert_eq!(versions(&STORE), [2]);
++    assert_eq!(STORE.cells[0].value.load(SeqCst), 11);
++
++    let mut retry = B::begin(&STORE, &mut scratch).unwrap();
++    assert_eq!(retry.read(0), Ok(11));
++    assert_eq!(retry.read_slot(0), Some(0));
++    retry.write(0, 12).unwrap();
++    retry.commit().unwrap();
++    assert_eq!(B::last_conflict_slot(&scratch), None);
++    assert_eq!(versions(&STORE), [4]);
++    assert_eq!(STORE.cells[0].value.load(SeqCst), 12);
++}
++
++#[test]
++fn first_shared_read_after_restoring_writes_respects_remaining_hints() {
++    let store = SsStm::init([60, 40]);
++    let mut scratch = SsStm::scratch::<2, 1>();
++    for remaining in [true, false] {
++        let mut tx = SsStm::begin(&store, &mut scratch).unwrap();
++        tx.prefetch_reads(if remaining { &[0, 1] } else { &[0] });
++        tx.write(0, 99).unwrap();
++        assert_eq!(tx.read(0), Ok(99));
++        assert!(tx.restore_writes(&[]));
++        assert_eq!((tx.read_count(), tx.write_count(), tx.next), (0, 0, 1));
++        replace_pair(&store);
++        if remaining {
++            assert_eq!(tx.read(1), Err(Fault::Conflict(ReadConflict)));
++            assert_eq!((tx.next, tx.end), (1, 2));
++            tx.abort();
++        } else {
++            assert_eq!(tx.read(1), Ok(70));
++            assert_eq!((tx.next, tx.end), (1, 0));
++            assert_eq!(tx.scratch.reads[0].version, 4);
++            tx.write(1, 71).unwrap();
++            assert_eq!(tx.scratch.writes[0].read, 0);
++            tx.commit().unwrap();
++        }
++    }
++    assert_eq!(versions(&store), [4, 6]);
++    assert_eq!(SsStm::into_values(store), [30, 71]);
++}
++
+ #[test]
+ fn ordered_prefetch_reads_versions_only_and_locks_from_observed_versions() {
+diff --git a/crates/stm-backends/src/ss_stm.rs b/crates/stm-backends/src/ss_stm.rs
+index 1502547..d0ecb41 100644
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -644,4 +644,35 @@ impl<
+     }
+
++    // No live reads, writes or hints. Count the empty lookups and validation
++    // just as read_cell does, without searching stale scratch entries.
++    #[inline]
++    fn read_first(&mut self, slot: usize) -> Result<u32, Fault> {
++        let cell = self.layout.get(&self.store.cells, slot)?;
++        self.scratch.counts.call(|d| &mut d.pending);
++        self.scratch.counts.call(|d| &mut d.slot);
++        self.scratch.counts.slot_result(false, false);
++        let first = self.scratch.reads.first_mut().ok_or(Fault::ReadFull)?;
++
++        // Consuming hints via pending writes can leave next nonzero after
++        // branch restoration. A fresh sample drops the tail, not the cursor.
++        self.end = 0;
++        let version = version::load::<H>(&cell.version);
++        self.scratch.counts.validation();
++        self.scratch.counts.call(validation(ConflictReason::Read));
++        let value = atomic::candidate::<H>(slot, &cell.value);
++        if version & LOCKED != 0 || version::load::<H>(&cell.version) != version {
++            self.scratch.conflict = slot;
++            return Err(Fault::Conflict(ConflictReason::Read));
++        }
++        *first = Observation {
++            slot,
++            version,
++            locked: false,
++        };
++        self.read_len = 1;
++        self.seen = 1u64.wrapping_shl(slot as u32);
++        Ok(value)
++    }
++
+     #[inline]
+     fn read_cell<const REREAD: bool, const POSITION: bool>(
+@@ -846,4 +877,12 @@ impl<
+     #[inline]
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
++        if matches!(crate::SS_REUSE, ReuseMode::Matched)
++            && !L::SEGMENTED
++            && self.read_len == 0
++            && self.write_len == 0
++            && self.next >= self.end
++        {
++            return self.read_first(slot);
++        }
+         self.read_cell::<{ crate::SS_REREAD }, false>(slot, 0, &mut 0)
+     }

@@ -1,0 +1,245 @@
+diff --git a/bench/applications/reuse/short_layout.py b/bench/applications/reuse/short_layout.py
+index d928beb..34b874f 100644
+--- a/bench/applications/reuse/short_layout.py
++++ b/bench/applications/reuse/short_layout.py
+@@ -1,3 +1,3 @@
+-"""One-worker throughput across relinks, independent of the regression matrix."""
++"""Compare one-worker throughput across two copies of each executable."""
+ import argparse
+ from collections import defaultdict
+@@ -17,12 +17,13 @@ else:
+ from bench.applications.records import decode, encode, file_hash, fixed, require, seal, unseal
+
+-LAYOUTS = ("original", "normal", "layout17", "layout43")
+ CASES = ("hot-inc", "private-inc", "read8")
+-VARIANTS = ("ordered", "generated", "single", "control")
+-BINARY = dict(ordered="ordered", generated="ordered", single="matched", control="ordered")
+-PAIRS = (("ordered", "control"), ("ordered", "generated"), ("ordered", "single"), ("generated", "single"))
++VARIANTS = ("screen-ordered", "screen-single", "matrix-ordered", "matrix-single")
++BINARY = {v: "ordered" if v.endswith("-ordered") else "matched" for v in VARIANTS}
++PAIRS = (("screen-ordered", "screen-single"), ("matrix-ordered", "matrix-single"),
++         ("screen-ordered", "matrix-ordered"), ("screen-single", "matrix-single"),
++         ("screen-ordered", "matrix-single"), ("matrix-ordered", "screen-single"))
+ COLUMNS = ("layout", "case", "block", "order", "retries", "left", "right", "first", "left_ns", "right_ns", "speed")
+ SUMMARY = ("layout", "case", "left", "right", "speed", "wins")
+-SETTINGS = dict(controller=0, cpu=2, workers=1, calls=200_000, mode="none", blocks=16)
++SETTINGS = dict(controller=0, cpu=2, workers=1, calls=200_000, mode="none", blocks=32)
+ ENGINES = {"ss": "ss-stm-64", "ss-grouped": "ss-stm-grouped-64"}
+
+@@ -30,9 +31,8 @@ ENGINES = {"ss": "ss-stm-64", "ss-grouped": "ss-stm-grouped-64"}
+ def schedule():
+     forward = [tuple(VARIANTS[(i + k) % 4] for i in (0, 1, 3, 2)) for k in range(4)]
+-    for block, order in enumerate((forward + [o[::-1] for o in forward]) * 2):
+-        i, j = block % len(LAYOUTS), block % len(CASES)
+-        for layout in LAYOUTS[i:] + LAYOUTS[:i]:
+-            for case in CASES[j:] + CASES[:j]:
+-                yield layout, case, block, order
++    for block, order in enumerate((forward + [o[::-1] for o in forward]) * 4):
++        j = block % len(CASES)
++        for case in CASES[j:] + CASES[:j]:
++            yield "normal", case, block, order
+
+
+@@ -89,10 +89,15 @@ def from_raw(path, engine):
+
+ def check_builds(builds):
+-    require(set(builds) == set(LAYOUTS) and builds["original"] == builds["normal"], "wrong normal relink")
+-    for hashes in builds.values():
+-        require(set(hashes) == set(VARIANTS[:-1]) and len(set(hashes.values())) == 3
+-                and all(re.fullmatch("[0-9a-f]{64}", h) for h in hashes.values()), "wrong binary hashes")
+-    for variant in VARIANTS[:-1]:
+-        require(len({builds[k][variant] for k in LAYOUTS[1:]}) == 3, "duplicate layout")
++    require(set(builds) == set(VARIANTS), "wrong copies")
++    hashes = {}
++    for name, item in builds.items():
++        digest = item["sha256"]
++        require(re.fullmatch("[0-9a-f]{64}", digest) and hashes.setdefault(BINARY[name], digest) == digest,
++                "different binary copies")
++        require(all(type(item[k]) is int and item[k] >= 0 for k in ("device", "inode", "path_bytes"))
++                and item["path_bytes"] > 0, "invalid file identity")
++    require(len(set(hashes.values())) == 2, "identical variants")
++    require(len({(v["device"], v["inode"]) for v in builds.values()}) == 4, "shared inode")
++    require(len({v["path_bytes"] for v in builds.values()}) == 1, "different path lengths")
+
+
+@@ -113,13 +118,13 @@ def check(output, engine):
+
+
+-def release(build, layout, name):
+-    return (build / name if name in ("generated", "single") else build) / layout
+-
+-
+ def identity(build, modules, engine):
++    binaries = {}
++    for name, folder in build.items():
++        path = folder / "bin" / BINARY[name] / "ss_search"
++        stat = path.stat()
++        binaries[name] = dict(sha256=file_hash(path), device=stat.st_dev, inode=stat.st_ino,
++                              path_bytes=len(os.fsencode(path)))
+     return dict(settings=dict(SETTINGS, engine=engine), driver=file_hash(__file__),
+-                sources={m.__name__: file_hash(m.__file__) for m in modules},
+-                binaries={layout: {v: file_hash(release(build, layout, v) / "bin" / BINARY[v] / "ss_search")
+-                                   for v in VARIANTS[:-1]} for layout in LAYOUTS})
++                sources={m.__name__: file_hash(m.__file__) for m in modules}, binaries=binaries)
+
+
+@@ -131,5 +136,5 @@ def trial(layout, case, block, order, name, engine):
+             for side, v in (("left", "ordered"), ("right", binary))]
+     plan = seal(dict(stage="short", comparison=comparison, layout=layout, order=order, label=name, jobs=jobs))
+-    return plan, int(name != "ordered")
++    return plan, int(binary != "ordered")
+
+
+@@ -143,5 +148,5 @@ def collect(build, raw, paired, fd, engine):
+                 require(os.sched_getaffinity(0) == {0}, "pin controller to CPU 0")
+                 plan, i = trial(layout, case, block, order, name, engine)
+-                row = paired.short(release(build, layout, name), plan, i, fd)
++                row = paired.short(build[name], plan, i, fd)
+                 raw.write(encode(dict(layout=layout, case=case, block=block, retry=retry,
+                                       variant=name, row=row)) + "\n")
+@@ -153,5 +158,5 @@ def collect(build, raw, paired, fd, engine):
+             if valid:
+                 for name, row in rows.items():
+-                    verified[release(build, layout, name)].append(row)
++                    verified[build[name]].append(row)
+                 yield retry, {v: r["data"]["elapsed_ns"] for v, r in rows.items()}
+                 break
+@@ -162,5 +167,5 @@ def collect(build, raw, paired, fd, engine):
+
+
+-def run(build, output, engine):
++def run(screen_root, matrix_root, output, engine):
+     from bench.applications.optimization import paired
+     from bench.stamp import runner, schedule as stamp
+@@ -172,4 +177,6 @@ def run(build, output, engine):
+             "run with the phase screen source on PYTHONPATH")
+     runner.MEASUREMENT_LOCK = Path(os.environ["REUSE_ROOT"]).resolve() / "results/applications/.measurement.lock"
++    roots = dict(screen=screen_root.resolve(), matrix=matrix_root.resolve())
++    build = {name: roots[name.split("-")[0]] for name in VARIANTS}
+     modules = paired, runner, stamp, confirm
+     with runner.measurement_lock():
+@@ -194,5 +201,6 @@ if __name__ == "__main__":
+     commands = parser.add_subparsers(dest="command", required=True)
+     live = commands.add_parser("run")
+-    live.add_argument("build", type=Path)
++    live.add_argument("screen_root", type=Path)
++    live.add_argument("matrix_root", type=Path)
+     for command in (live, commands.add_parser("check")):
+         command.add_argument("output", type=Path)
+@@ -200,5 +208,5 @@ if __name__ == "__main__":
+     args = parser.parse_args()
+     if args.command == "run":
+-        run(args.build, args.output, args.engine)
++        run(args.screen_root, args.matrix_root, args.output, args.engine)
+     else:
+         check(args.output, args.engine)
+diff --git a/bench/applications/reuse/test_short_layout.py b/bench/applications/reuse/test_short_layout.py
+index 3d54c11..ec83153 100644
+--- a/bench/applications/reuse/test_short_layout.py
++++ b/bench/applications/reuse/test_short_layout.py
+@@ -1,3 +1,3 @@
+-"""Exercise the short relink comparison with mock workers and a private lock."""
++"""Exercise the executable copy comparison with mock workers and a private lock."""
+ from collections import Counter
+ import csv
+@@ -23,6 +23,6 @@ class Layout(unittest.TestCase):
+             neighbors.update((layout, case, a, b) for a, b in zip(order, order[1:]))
+         for counts in (positions, neighbors):
+-            self.assertEqual(set(counts.values()), {4})
+-        self.assertEqual((len(positions), len(neighbors)), (192, 144))
++            self.assertEqual(set(counts.values()), {8})
++        self.assertEqual((len(positions), len(neighbors)), (48, 36))
+
+     def test_mock_run_and_replay(self):
+@@ -33,15 +33,14 @@ class Layout(unittest.TestCase):
+
+     def check_mock(self, engine):
+-        root = Path(self.enterContext(TemporaryDirectory()))
++        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+         cell = engine == "ss"
+         other = "ss-grouped" if cell else "ss"
+-        times = {root: 100, root / "generated": 120, root / "single": 80}
+-        for layout in s.LAYOUTS:
+-            for variant in s.VARIANTS[:-1]:
+-                path = (root / "single" / layout / "bin/matched" if variant == "single"
+-                        else root / "generated" / layout / "bin/ordered" if variant == "generated"
+-                        else root / layout / "bin/ordered")
++        screen, matrix = root / "screen", root / "matrix"
++        times = {screen: {"ordered": 100, "matched": 80}, matrix: {"ordered": 120, "matched": 90}}
++        for folder in times:
++            for variant in ("ordered", "matched"):
++                path = folder / "bin" / variant
+                 path.mkdir(parents=True)
+-                (path / "ss_search").write_text(variant + ("normal" if layout == "original" else layout))
++                (path / "ss_search").write_text(variant)
+         output = root / "output"
+         self.enterContext(patch.dict(s.os.environ, REUSE_ROOT=str(root)))
+@@ -61,12 +60,9 @@ class Layout(unittest.TestCase):
+             job = plan["jobs"][i]
+             self.assertEqual(job["spec"]["engine"], engine)
+-            if plan["label"] == "generated":
+-                self.assertEqual((plan["comparison"], i, job["side"]), ("ordered-aa", 1, "right"))
+             work, variant = job["spec"]["work"], job["variant"]
+             start = calls * 1000
+             mode = "off" if variant == "ordered" else variant
+-            name = (folder / "bin" / variant / "ss_search").read_text()
+-            self.assertTrue(name.startswith("ordered" if plan["label"] == "control" else plan["label"]))
+-            ns = times[folder.parent]
++            self.assertEqual(plan["label"], folder.name + ("-ordered" if variant == "ordered" else "-single"))
++            ns = times[folder][variant]
+             worker = dict(cpu=2, done=200000, conflicts=0, attempts=200000, start=start, end=start+ns)
+             values = list(range(1024)) if work == "read8" else [200000]+[0]*1023
+@@ -80,24 +76,34 @@ class Layout(unittest.TestCase):
+
+         with patch.object(paired, "short", side_effect=short):
+-            s.run(root, output, engine)
+-        self.assertEqual((calls, verify.call_count), (772, 12))
++            s.run(screen, matrix, output, engine)
++        self.assertEqual((calls, verify.call_count), (388, 2))
+         for call in verify.call_args_list:
+             folder, _, group = call.args
+-            self.assertEqual(len(group), 96 if folder.parent == root else 48)
+-            self.assertTrue(all(r["data"]["elapsed_ns"] == times[folder.parent] for r in group))
++            self.assertEqual(len(group), 192)
++            self.assertTrue(all(r["data"]["elapsed_ns"] == times[folder][r["job"]["variant"]] for r in group))
+         builds = s.decode((output / "provenance.json").read_bytes())["binaries"]
+-        builds["layout17"]["ordered"] = builds["normal"]["ordered"]
+-        with self.assertRaisesRegex(ValueError, "duplicate layout"):
+-            s.check_builds(builds)
++        for label, item in builds.items():
++            path = (screen if label.startswith("screen") else matrix) / "bin" / s.BINARY[label] / "ss_search"
++            self.assertEqual((item["device"], item["inode"], item["path_bytes"]),
++                             (path.stat().st_dev, path.stat().st_ino, len(s.os.fsencode(path))))
++        for change in (dict(sha256="a"*64), dict(path_bytes=1), builds["screen-ordered"]):
++            with patch.dict(builds["matrix-ordered"], change), self.assertRaises(ValueError):
++                s.check_builds(builds)
++        with self.assertRaisesRegex(ValueError, "identical variants"):
++            s.check_builds({k: dict(v, sha256="b"*64) for k, v in builds.items()})
+         with (output / "medians.csv").open() as stream:
+             rows = list(csv.DictReader(stream))
+-        self.assertEqual(len(rows), 48)
+-        expected = {("ordered", "control"): (1, 0), ("ordered", "generated"): (5/6, 0),
+-                    ("ordered", "single"): (1.25, 16), ("generated", "single"): (1.5, 16)}
++        self.assertEqual(len(rows), 18)
++        expected = {("screen-ordered", "screen-single"): (1.25, 32),
++                    ("matrix-ordered", "matrix-single"): (4/3, 32),
++                    ("screen-ordered", "matrix-ordered"): (5/6, 0),
++                    ("screen-single", "matrix-single"): (8/9, 0),
++                    ("screen-ordered", "matrix-single"): (10/9, 32),
++                    ("matrix-ordered", "screen-single"): (1.5, 32)}
+         ratios = {(r["layout"], r["case"], r["left"], r["right"]): (float(r["speed"]), int(r["wins"]))
+                   for r in rows}
+         self.assertEqual(len(ratios), len(rows), "duplicate median")
+-        self.assertEqual(ratios, {(layout, case, *pair): values for layout in s.LAYOUTS
+-                                  for case in s.CASES for pair, values in expected.items()})
++        self.assertEqual(ratios, {("normal", case, *pair): values for case in s.CASES
++                                  for pair, values in expected.items()})
+         raw = output / "raw.jsonl"
+         with self.assertRaisesRegex(ValueError, "wrong raw trial"):
+@@ -112,5 +118,5 @@ class Layout(unittest.TestCase):
+             s.check(output, other)
+         csv_path = output / "blocks.csv"
+-        csv_path.write_bytes(csv_path.read_bytes().replace(b"control", b"ordered", 1))
++        csv_path.write_bytes(csv_path.read_bytes().replace(b"screen", b"matrix", 1))
+         with self.assertRaises(ValueError):
+             s.check(output, engine)

@@ -1,0 +1,207 @@
+{
+  "build": {
+    "sources": {
+      "probe": "4b9b20f699bd0e0deab9bce96747e628bd513ffe28dc9c6442ea812e35fac020",
+      "script": "9969904c1c2a894c608c89d64c3b2bd8f8f021a45d7cdefd9921738e22e2ed98",
+      "reference": "e9b586a6bf392d2a527d71ad0d35e6c021dd5a7468c3de101db2fc044a179744",
+      "replay.rs": "18a03d3669a07964f07bd46d2e1a0cbce0bbea14746d33b6f66153075bfd2255",
+      "trials.py": "0f5c9e9ad62642ca6c4836462005899467bd3889b75161cf48236409e7d9fe09"
+    },
+    "features": {
+      "ordered": "ss-ordered",
+      "always": "ss-ordered,ss-reread",
+      "capacity": "ss-reuse-capacity",
+      "prefix": "ss-reuse-prefix"
+    },
+    "seed": 17,
+    "backend": "728a8bca1c96d27187927faddb439b3e745534acf78bffe02556d951ca5177f4",
+    "lib": "b575c65faec57703a21ce20b8d5cee3ce148384d1a6fbe281aad19cbf52917a1",
+    "lock": "50aa55242e6467166460a28c014f2c36356b5ed73107b5487d90e4ebff1d48a3",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 23.1.1\n",
+    "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+    "binaries": {
+      "probe-ordered": "80f7885ba58df184cde34b79ba9b7bd121ed574735a867de76ae6234594ab1bd",
+      "probe-always": "89f50fc5b5db0625794dcf57f5ea5564c352d33dd15b605445aedb95d04dadeb",
+      "probe-capacity": "ca61d3a7ceafaf779b975eeafab93a97061196e01aa6064f917970d26b7fc500",
+      "probe-prefix": "28bb9b8ef892eeab53950afa61daaf7838fa34911a43558cd9b3a9703863b7ec",
+      "replay-ordered": "3cdec08aa4df849340d98320729bcce8ab0cfd4a85279ae53bdf30c702376d80",
+      "replay-always": "7c4a161cceef5337e9a6d176a86efe84601da7a31fd5d2c3faf37f5251a1f7a4",
+      "replay-capacity": "6645195521d696c8174b11274665f7d1fa8c9373434753679a05b3e10fe225c3",
+      "replay-prefix": "101ff7a978136fbeef2290094ec7b1867d0fca203a5d0fb35c105a234206b8c9"
+    }
+  },
+  "build_sha256": "9b5efb45c3f8ded59bab7de233384d959bf9a0880b93870a870d3316520c91c8",
+  "prefix": {
+    "bayes-small.dense": {
+      "rereads": 38,
+      "saved": 873
+    },
+    "bayes-small.permuted": {
+      "rereads": 38,
+      "saved": 873
+    },
+    "bayes-large.dense": {
+      "rereads": 7245,
+      "saved": 476745
+    },
+    "bayes-large.permuted": {
+      "rereads": 7245,
+      "saved": 476745
+    },
+    "yada-small.dense": {
+      "rereads": 71334,
+      "saved": 5291807
+    },
+    "yada-small.permuted": {
+      "rereads": 71334,
+      "saved": 5291807
+    },
+    "yada-large.dense": {
+      "rereads": 902305,
+      "saved": 66653301
+    },
+    "yada-large.permuted": {
+      "rereads": 902305,
+      "saved": 66653301
+    }
+  },
+  "inputs": {
+    "bayes-small.dense": {
+      "sha256": "1456224ec754ec43b8bc4e065ba975d4ef545adc27af597782987d3dd0d96367",
+      "source_sha256": "365ae06f1296df5fb73c1c2c7bee1e0b7c3bb435089d14b0e8fb21be4c737efc",
+      "transactions": 479,
+      "slot_first": 2694,
+      "slot_hits": 602,
+      "revalidate": 19282,
+      "saved": 3821,
+      "finalize": 2089,
+      "cas_attempts": 921,
+      "checksum": 12676271,
+      "suffix_rereads": 135,
+      "suffix_saved": 879,
+      "initial_2a": 0,
+      "initial_saved": 0
+    },
+    "bayes-small.permuted": {
+      "sha256": "95b5a6dbd9e5289e2bd95ff93a95e972e955d15afc4c29e3d4a667dfaff95588",
+      "source_sha256": "365ae06f1296df5fb73c1c2c7bee1e0b7c3bb435089d14b0e8fb21be4c737efc",
+      "transactions": 479,
+      "slot_first": 2694,
+      "slot_hits": 602,
+      "revalidate": 19282,
+      "saved": 3821,
+      "finalize": 2089,
+      "cas_attempts": 921,
+      "checksum": 12676271,
+      "suffix_rereads": 135,
+      "suffix_saved": 879,
+      "initial_2a": 0,
+      "initial_saved": 0
+    },
+    "bayes-large.dense": {
+      "sha256": "eb5d149a358038e9311810c6596b09d301b870195b0f320b3b50e47f25c6c24d",
+      "source_sha256": "ed634620fa0bdc81087ab999b8f85da9feadf1654a3b0d51a7f3560312a82a6f",
+      "transactions": 2299,
+      "slot_first": 34504,
+      "slot_hits": 9984,
+      "revalidate": 1336947,
+      "saved": 497324,
+      "finalize": 24774,
+      "cas_attempts": 4883,
+      "checksum": 1316169394,
+      "suffix_rereads": 1160,
+      "suffix_saved": 32784,
+      "initial_2a": 0,
+      "initial_saved": 0
+    },
+    "bayes-large.permuted": {
+      "sha256": "e8b825e8ce2897e36f03bb8f778310ef98bfac707786cfb377d5e08b24232c95",
+      "source_sha256": "ed634620fa0bdc81087ab999b8f85da9feadf1654a3b0d51a7f3560312a82a6f",
+      "transactions": 2299,
+      "slot_first": 34504,
+      "slot_hits": 9984,
+      "revalidate": 1336947,
+      "saved": 497324,
+      "finalize": 24774,
+      "cas_attempts": 4883,
+      "checksum": 1316252421,
+      "suffix_rereads": 1160,
+      "suffix_saved": 32784,
+      "initial_2a": 0,
+      "initial_saved": 0
+    },
+    "yada-small.dense": {
+      "sha256": "8ddd3793d460fae8a20cf5f427d02f29eebd2e1e1b4714a91af8cda03bbb05c1",
+      "source_sha256": "d1ad8fc24a18e67234b660b84380acc3b2cc0496aaeee65b782fd3a3699579c3",
+      "transactions": 4759,
+      "slot_first": 89136,
+      "slot_hits": 77106,
+      "revalidate": 9646880,
+      "saved": 5334169,
+      "finalize": 87814,
+      "cas_attempts": 47904,
+      "checksum": 31482814895,
+      "suffix_rereads": 69340,
+      "suffix_saved": 5235490,
+      "initial_2a": 527,
+      "initial_saved": 3943503
+    },
+    "yada-small.permuted": {
+      "sha256": "0091f89f83d5ba8f6e60732a240438d5137038f306244a415d5d2a8411090c8b",
+      "source_sha256": "d1ad8fc24a18e67234b660b84380acc3b2cc0496aaeee65b782fd3a3699579c3",
+      "transactions": 4759,
+      "slot_first": 89136,
+      "slot_hits": 77106,
+      "revalidate": 9646880,
+      "saved": 5334169,
+      "finalize": 87814,
+      "cas_attempts": 47904,
+      "checksum": 31482860280,
+      "suffix_rereads": 69340,
+      "suffix_saved": 5235490,
+      "initial_2a": 527,
+      "initial_saved": 3943503
+    },
+    "yada-large.dense": {
+      "sha256": "811f2264ee7d14c784438cb52b5d4b8627ad96bd12f6f24f8e2824f0a6f11445",
+      "source_sha256": "0fc61075d8de8b046b5bda1ed0572958e090db7faa488c5b6f689529c73a5eee",
+      "transactions": 57453,
+      "slot_first": 1157771,
+      "slot_hits": 961319,
+      "revalidate": 122844158,
+      "saved": 67103481,
+      "finalize": 1143077,
+      "cas_attempts": 582338,
+      "checksum": 4893527150671,
+      "suffix_rereads": 874792,
+      "suffix_saved": 65941424,
+      "initial_2a": 8544,
+      "initial_saved": 58412645
+    },
+    "yada-large.permuted": {
+      "sha256": "9739d4d84fabfa232acd844541c1c1b0ec79f69294603ef92ecb0557855444b2",
+      "source_sha256": "0fc61075d8de8b046b5bda1ed0572958e090db7faa488c5b6f689529c73a5eee",
+      "transactions": 57453,
+      "slot_first": 1157771,
+      "slot_hits": 961319,
+      "revalidate": 122844158,
+      "saved": 67103481,
+      "finalize": 1143077,
+      "cas_attempts": 582338,
+      "checksum": 4893527152824,
+      "suffix_rereads": 874792,
+      "suffix_saved": 65941424,
+      "initial_2a": 8544,
+      "initial_saved": 58412645
+    }
+  },
+  "inputs_sha256": "ddc0d10a2ab3439187f93d9f937d534f7b82f04ff5f333fa1299f7d5a384004a",
+  "cpu": 6,
+  "driver": "e3cc06245d343b9d5746c4812ffed4031f0e0ae1b0182e3c98d6ad63fc80f098",
+  "tables": {
+    "diagnostics.csv": "1a70d82af73da3ab7e78bec7414ce246e94c39b8b143b885f17a8932cab1fdbb",
+    "blocks.csv": "1c14cddbc8e99663dfbf7683e4219c3c98899bfe6c2abd53e1b14e3c36698c74",
+    "medians.csv": "fa61e62b0110ebf8d37dd4ff0bffaca5332a7480f402f2e43bd8b8606ebd92a7"
+  },
+  "checksum": "925f17b00c70dfe0e26ae507f3b468a5fde4860bfa5324f51d1a3d221fbad814"
+}

@@ -1,0 +1,302 @@
+diff --git a/bench/applications/reuse/first_probe.py b/bench/applications/reuse/first_probe.py
+index 6ad2ca0..b256317 100644
+--- a/bench/applications/reuse/first_probe.py
++++ b/bench/applications/reuse/first_probe.py
+@@ -1,4 +1,4 @@
+-"""Isolate the extra empty-log branch against the published phase probes."""
++"""Isolate the static single-read path against the published phase probes."""
+ import argparse
+ from collections import defaultdict
+ from contextlib import contextmanager
+@@ -10,16 +10,22 @@ from pathlib import Path
+ import re
+ from statistics import median
+
+-if __package__:
+-    from . import confirm, measure
+-else:
+-    import confirm
+-    import measure
++import confirm
++import measure
+
+ SEEDS = dict(zip(confirm.LAYOUTS, (None, 17, 43), strict=True))
+-BINARY = dict(ordered="ordered", matched="matched", first="matched", control="ordered")
++BINARY = dict(ordered="ordered", matched="matched", single="matched", control="ordered")
+ FEATURES = dict(matched="ss-reuse-match")
+-BACKEND = "5f1532df30edf0017a0a0e9362ba9517cbc3deaabcac59fce7086d7e96bd74d9"
++PRODUCTION = {
++    "crates/stm-backends/src/ss_stm.rs": "0b4cf0f9e395849ec284f2c843baa85fa5d57b4b8491ed40c371241a8f016a2e",
++    "crates/stm-compiler/src/containers/emit.rs": "897c8a421442657de92f513d8904affeb27c45dfae9a074fa8365c5fd2641d6c",
++    "crates/stm-compiler/src/generate.rs": "65c06ac80a71f7e11a7418ebf9c772a66697c3be77793f12bd7c534663547c23",
++    "crates/stm-compiler/src/generate/repeat.rs": "8e2a78d5406e9a0b76e34774de4f061ff267151b85639855da6c31839fc79e95",
++    "crates/stm-spi/src/lib.rs": "69fcc44e310fbe44d60f1a31519bd80ac7a87f0b70d678ffec617cd815722545",
++    "crates/stm/src/containers/mod.rs": "306c6e13c8c75e63f0b95c89f494d0daced18f904a15e12b9f1a08c0c25496a2",
++}
++BACKEND = PRODUCTION["crates/stm-backends/src/ss_stm.rs"]
++LIB = "crates/stm-backends/src/lib.rs"
+ LABELS = ("layout", "case", "mapping", "variant")
+ DIAG = ("layout", *measure.TABLES["diagnostics.csv"])
+ TIME = (*LABELS, "block", "order", "rounds", "checksum", "elapsed_ns", "speed", "matched_speed")
+@@ -28,7 +34,7 @@ digest, unique = measure.probe.digest, measure.probe.unique
+
+
+ @contextmanager
+-def first_only(probe):
++def single_only(probe):
+     original = probe.FEATURES
+     try:
+         probe.FEATURES = FEATURES
+@@ -40,49 +46,53 @@ def first_only(probe):
+ def source_info(source, refs):
+     probe = confirm.driver(source, refs).probe
+     old = refs["normal"]["build"]
+-    if (digest(source / "crates/stm-backends/src/ss_stm.rs") != BACKEND
++    hashes = {path: digest(source / path) for path in PRODUCTION}
++    if (hashes != PRODUCTION
+             or probe.sources() != old["sources"] or probe.FEATURES != old["features"]
+-            or digest(source / "crates/stm-backends/src/lib.rs") != old["lib"]
++            or digest(source / LIB) != PRODUCTION.get(LIB, old["lib"])
+             or digest(source / "Cargo.lock") != old["lock"]):
+-        raise ValueError("wrong first source")
+-    return probe
++        raise ValueError("wrong single source")
++    return probe, hashes
+
+
+ def validate(layout, info, refs):
+     old = refs[layout]["build"]
+     phase = {h for ref in refs.values() for h in ref["build"]["binaries"].values()}
+     binaries = info["binaries"]
+-    if (info != dict(old, features=FEATURES, backend=BACKEND, binaries=binaries)
++    if (info != dict(old, features=FEATURES, backend=BACKEND, binaries=binaries,
++                     lib=PRODUCTION.get(LIB, old["lib"]), production=PRODUCTION)
+             or BACKEND == old["backend"] or not phase.isdisjoint(binaries.values())
+             or info["seed"] != SEEDS[layout] or set(binaries) != {"probe-matched", "replay-matched"}
+             or any(not re.fullmatch("[0-9a-f]{64}", h) for h in binaries.values())):
+-        raise ValueError(f"{layout}: foreign first build")
++        raise ValueError(f"{layout}: foreign single build")
+
+
+ def build(source, output, refs, layout=None):
+-    probe = source_info(source, refs)
+-    with first_only(probe):
++    probe, hashes = source_info(source, refs)
++    with single_only(probe):
+         for name in [layout] if layout else SEEDS:
+             folder = output / name
+             probe.build(source, folder, SEEDS[name])
+             info = json.loads((folder / "build.json").read_bytes(), object_pairs_hook=unique)
++            info["production"] = hashes
+             validate(name, info, refs)
++            (folder / "build.json").write_bytes(confirm.encode(info))
+     source_info(source, refs)
+
+
+-def preflight(source, first, old, inputs, refs):
+-    probe = source_info(source, refs)
++def preflight(source, single, old, inputs, refs):
++    probe, _ = source_info(source, refs)
+     builds = {}
+     for layout in SEEDS:
+         ref = refs[layout]
+         baseline = probe.preflight(old[layout], inputs)
+         if any(ref[k] != v for k, v in baseline.items()):
+             raise ValueError(f"{layout}: changed phase build or inputs")
+-        with first_only(probe):
+-            saved = probe.preflight(first / layout, inputs)
++        with single_only(probe):
++            saved = probe.preflight(single / layout, inputs)
+         validate(layout, saved["build"], refs)
+         if saved["build_sha256"] != sha256(confirm.encode(saved["build"])).hexdigest():
+-            raise ValueError("changed first manifest")
++            raise ValueError("changed single manifest")
+         builds[layout] = saved["build"]
+     return probe, builds
+
+@@ -159,8 +169,8 @@ def manifest(builds, refs, tables):
+     for layout, info in builds.items():
+         validate(layout, info, refs)
+     if set(builds) != set(SEEDS) or len({h for b in builds.values() for h in b["binaries"].values()}) != 6:
+-        raise ValueError("missing or duplicate first build")
+-    record = dict(cpu=6, driver=digest(Path(__file__)), first=builds,
++        raise ValueError("missing or duplicate single build")
++    record = dict(cpu=6, driver=digest(Path(__file__)), single=builds,
+                   phase={k: sha256(confirm.encode(v)).hexdigest() for k, v in refs.items()},
+                   tables={name: sha256(data).hexdigest() for name, data in tables.items()})
+     return confirm.encode(dict(record, checksum=sha256(confirm.encode(record)).hexdigest()))
+@@ -169,7 +179,7 @@ def manifest(builds, refs, tables):
+ def check(output, reference=confirm.REFERENCE):
+     refs = confirm.references(reference)
+     saved = (output / "provenance.json").read_bytes()
+-    builds = json.loads(saved, object_pairs_hook=unique)["first"]
++    builds = json.loads(saved, object_pairs_hook=unique).get("single", {})
+     expected = templates(reference, refs)
+     with (output / "blocks.csv").open() as stream:
+         reader = csv.DictReader(stream)
+@@ -186,22 +196,22 @@ def check(output, reference=confirm.REFERENCE):
+         tables = collect(expected, replay)
+     if (saved != manifest(builds, refs, tables)
+             or any((output / name).read_bytes() != data for name, data in tables.items())):
+-        raise ValueError("changed first probe tables or provenance")
++        raise ValueError("changed single probe tables or provenance")
+
+
+-def run(source, first, old, inputs, output, reference=confirm.REFERENCE):
++def run(source, single, old, inputs, output, reference=confirm.REFERENCE):
+     confirm.pin_check()
+     confirm.LOCK.parent.mkdir(parents=True, exist_ok=True)
+     with confirm.LOCK.open("a") as lock:
+         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+         refs = confirm.references(reference)
+-        probe, builds = preflight(source, first, old, inputs, refs)
++        probe, builds = preflight(source, single, old, inputs, refs)
+         before = manifest(builds, refs, {})
+         output.mkdir(parents=True)
+
+         def invoke(layout, cases, mapping, variant, diag):
+             confirm.pin_check()
+-            folder = first / layout if variant == "first" else old[layout]
++            folder = single / layout if variant == "single" else old[layout]
+             binary = BINARY[variant]
+             if mapping == "synthetic":
+                 return probe.synthetic(folder, binary, diag)
+@@ -209,7 +219,7 @@ def run(source, first, old, inputs, output, reference=confirm.REFERENCE):
+
+         tables = collect(templates(reference, refs), invoke)
+         confirm.pin_check()
+-        if manifest(preflight(source, first, old, inputs, refs)[1], refs, {}) != before:
++        if manifest(preflight(source, single, old, inputs, refs)[1], refs, {}) != before:
+             raise ValueError("changed source or builds")
+     for name, data in tables.items():
+         (output / name).write_bytes(data)
+@@ -220,24 +230,24 @@ def run(source, first, old, inputs, output, reference=confirm.REFERENCE):
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     commands = parser.add_subparsers(dest="command", required=True)
+-    compile_first = commands.add_parser("build")
++    compile_single = commands.add_parser("build")
+     live = commands.add_parser("run")
+     offline = commands.add_parser("check")
+-    for command in (compile_first, live, offline):
++    for command in (compile_single, live, offline):
+         command.add_argument("--reference", type=Path, default=confirm.REFERENCE)
+         if command is not offline:
+             command.add_argument("source", type=Path)
+-            command.add_argument("first", type=Path)
+-    compile_first.add_argument("--layout", choices=SEEDS)
++            command.add_argument("single", type=Path)
++    compile_single.add_argument("--layout", choices=SEEDS)
+     live.add_argument("phase", nargs=3, type=Path)
+     live.add_argument("inputs", type=Path)
+     for command in (live, offline):
+         command.add_argument("output", type=Path)
+     args = parser.parse_args()
+     if args.command == "build":
+-        build(args.source, args.first, confirm.references(args.reference), args.layout)
++        build(args.source, args.single, confirm.references(args.reference), args.layout)
+     elif args.command == "run":
+-        run(args.source, args.first, dict(zip(SEEDS, args.phase, strict=True)), args.inputs, args.output, args.reference)
++        run(args.source, args.single, dict(zip(SEEDS, args.phase, strict=True)), args.inputs, args.output, args.reference)
+     else:
+         check(args.output, args.reference)
+
+diff --git a/bench/applications/reuse/test_first_probe.py b/bench/applications/reuse/test_first_probe.py
+index 74cce11..f3986f8 100644
+--- a/bench/applications/reuse/test_first_probe.py
++++ b/bench/applications/reuse/test_first_probe.py
+@@ -13,7 +13,7 @@ else:
+     import first_probe as p
+
+
+-class First(unittest.TestCase):
++class Single(unittest.TestCase):
+     def setUp(self):
+         root = Path(self.enterContext(TemporaryDirectory()))
+         self.first, self.output = root / "build", root / "results"
+@@ -26,7 +26,7 @@ class First(unittest.TestCase):
+         self.enterContext(patch.object(p.confirm, "LOCK", root / "lock"))
+         self.enterContext(patch.object(p.confirm, "pin_check"))
+         self.source_info = p.source_info
+-        self.enterContext(patch.object(p, "source_info", return_value=self.probe))
++        self.enterContext(patch.object(p, "source_info", return_value=(self.probe, p.PRODUCTION.copy())))
+         p.build(None, self.first, self.refs)
+
+     def build(self, source, folder, seed):
+@@ -34,8 +34,9 @@ class First(unittest.TestCase):
+         folder.mkdir(parents=True)
+         binaries = {key: sha256(f"{key}/{seed}".encode()).hexdigest()
+                     for key in ("probe-matched", "replay-matched")}
+-        build = dict(self.refs[folder.name]["build"], binaries=binaries,
+-                     features=self.probe.FEATURES, backend=p.BACKEND)
++        old = self.refs[folder.name]["build"]
++        build = dict(old, binaries=binaries, features=self.probe.FEATURES,
++                     backend=p.BACKEND, lib=p.PRODUCTION.get(p.LIB, old["lib"]))
+         (folder / "build.json").write_bytes(p.confirm.encode(build))
+
+     def preflight(self, folder, inputs):
+@@ -65,12 +66,12 @@ class First(unittest.TestCase):
+             rows = list(csv.DictReader(stream))
+         self.assertEqual(len(rows), 3*26*4)
+         for row in rows:
+-            if row["variant"] == "first":
++            if row["variant"] == "single":
+                 self.assertEqual((row["speed"], row["matched_speed"], row["wins"], row["matched_wins"]),
+                                  ("2.0", "1.5", "8", "8"))
+         path = self.output / "blocks.csv"
+-        path.write_bytes(path.read_bytes().replace(b"first", b"matched", 1))
+-        with self.assertRaisesRegex(ValueError, "changed first"):
++        path.write_bytes(path.read_bytes().replace(b"single", b"matched", 1))
++        with self.assertRaisesRegex(ValueError, "changed single"):
+             p.check(self.output)
+
+     def test_median_of_paired_ratios(self):
+@@ -84,7 +85,7 @@ class First(unittest.TestCase):
+         p.run(None, self.first, self.old, None, self.output)
+         with (self.output / "medians.csv").open() as stream:
+             [row] = [r for r in csv.DictReader(stream) if r["layout"] == "normal"
+-                     and r["variant"] == "first" and r["case"] == p.confirm.CASES[0]]
++                     and r["variant"] == "single" and r["case"] == p.confirm.CASES[0]]
+         # Ratios of medians would be 100/62.5 and 75/62.5.
+         self.assertEqual((row["speed"], row["matched_speed"], row["wins"], row["matched_wins"]),
+                          ("2.5", "1.875", "4", "4"))
+@@ -92,20 +93,33 @@ class First(unittest.TestCase):
+     def test_wrong_source_and_swapped_builds(self):
+         old = self.refs["normal"]["build"]
+         self.probe.sources = lambda: old["sources"]
++        files = {p.LIB: old["lib"], "Cargo.lock": old["lock"], **p.PRODUCTION}
+         with (patch.object(p.confirm, "driver", return_value=SimpleNamespace(probe=self.probe)),
+-              patch.object(p, "digest", side_effect=["a"*64, old["lib"], old["lock"]]),
+-              self.assertRaisesRegex(ValueError, "wrong first source")):
+-            self.source_info(self.first, self.refs)
++              patch.object(p, "digest", side_effect=lambda path: files[str(path.relative_to(self.first))])):
++            self.assertEqual(self.source_info(self.first, self.refs), (self.probe, p.PRODUCTION))
++            for path in p.PRODUCTION:
++                with patch.dict(files, {path: "a"*64}), self.assertRaisesRegex(ValueError, "wrong single source"):
++                    self.source_info(self.first, self.refs)
+         _, builds = p.preflight(None, self.first, self.old, None, self.refs)
+         p.manifest(builds, self.refs, {})
++        for info in builds.values():
++            self.assertEqual(info["production"], p.PRODUCTION)
++        for key in p.PRODUCTION:
++            with (patch.dict(builds["normal"]["production"], {key: "a"*64}),
++                  self.assertRaisesRegex(ValueError, "foreign single build")):
++                p.manifest(builds, self.refs, {})
++        raw = builds["normal"].copy()
++        del raw["production"]
++        with self.assertRaisesRegex(ValueError, "foreign single build"):
++            p.manifest(dict(builds, normal=raw), self.refs, {})
+         for backend in (old["backend"], "a"*64):
+             changed = {k: dict(b, backend=backend) for k, b in builds.items()}
+-            with self.assertRaisesRegex(ValueError, "foreign first build"):
++            with self.assertRaisesRegex(ValueError, "foreign single build"):
+                 p.manifest(changed, self.refs, {})
+-        with self.assertRaisesRegex(ValueError, "foreign first build"):
++        with self.assertRaisesRegex(ValueError, "foreign single build"):
+             p.manifest(dict(builds, layout17=builds["layout43"], layout43=builds["layout17"]), self.refs, {})
+         builds["normal"]["binaries"]["probe-matched"] = self.refs["layout17"]["build"]["binaries"]["probe-matched"]
+-        with self.assertRaisesRegex(ValueError, "foreign first build"):
++        with self.assertRaisesRegex(ValueError, "foreign single build"):
+             p.manifest(builds, self.refs, {})
+
+     def test_wrong_diagnostics(self):

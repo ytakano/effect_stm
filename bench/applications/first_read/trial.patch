@@ -1,0 +1,960 @@
+diff --git a/crates/stm-backends/src/exports.rs b/crates/stm-backends/src/exports.rs
+index fa74934..db57cc9 100644
+--- a/crates/stm-backends/src/exports.rs
++++ b/crates/stm-backends/src/exports.rs
+@@ -11,4 +11,6 @@ pub use super::norec::{Norec, NorecWithCounters};
+ #[cfg(feature = "ss-stm")]
+ pub use super::ss_stm::{SsStm, SsStmBase, SsStmWithCounters};
++#[cfg(feature = "ss-ordered")]
++pub use super::ss_stm::{TrialSs, TrialSsWithCounters};
+ #[cfg(feature = "tl2-bounded")]
+ pub use super::tl2::{Tl2, Tl2WithCounters};
+diff --git a/crates/stm-backends/src/ss_stm/tests.rs b/crates/stm-backends/src/ss_stm/tests.rs
+index b47b946..87fc317 100644
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -38,4 +38,88 @@ fn replace_pair(store: &Store<2>) {
+ }
+
++#[cfg(all(
++    feature = "ss-ordered",
++    not(any(
++        feature = "ss-reread",
++        feature = "ss-selective",
++        feature = "ss-loop-prefetch",
++        feature = "ss-read-phase",
++        feature = "ss-reuse-prefix",
++        feature = "ss-reuse-capacity"
++    ))
++))]
++mod trials {
++    use super::*;
++
++    fn check<const REUSE: bool, const FIRST: bool>() {
++        type B<const R: bool, const F: bool> = TrialSsWithCounters<R, F>;
++        assert_eq!(TrialSs::<REUSE, FIRST>::ID, SsStm::ID);
++        assert_eq!(B::<REUSE, FIRST>::ID, SsStmWithCounters::ID);
++        assert_eq!(TrialSs::<REUSE, FIRST>::RETRY_BACKOFF, SsStm::RETRY_BACKOFF);
++        let store = B::<REUSE, FIRST>::init([10, 20]);
++        let mut scratch = B::<REUSE, FIRST>::scratch::<2, 1>();
++        let mut tx = B::<REUSE, FIRST>::begin(&store, &mut scratch).unwrap();
++        assert_eq!(tx.read_single(0), Ok(10));
++        assert_eq!(tx.used_first, FIRST);
++        assert_eq!(tx.read_single(0), Ok(10));
++        assert_eq!(tx.read_count(), 1);
++        tx.write(0, 11).unwrap();
++        tx.commit().unwrap();
++        let d = B::<REUSE, FIRST>::scan_details(&scratch).unwrap();
++        assert_eq!((d.slot_first, d.slot_hits), (1, 1));
++        assert_eq!(d.rereads, u64::from(REUSE));
++        assert_eq!(d.revalidate.calls, 2 - d.rereads);
++        assert_eq!(d.revalidate.entries, 1 - d.rereads);
++        assert_eq!((d.finalize.calls, d.finalize.entries), (1, 1));
++        assert_eq!(versions(&store), [2, 0]);
++
++        // A wrong single-read hint cannot bypass a pending write or a
++        // prefetched version, even when there are no live reads.
++        let mut cx = TrialSs::<REUSE, FIRST>::scratch::<2, 1>();
++        let mut tx = TrialSs::<REUSE, FIRST>::begin(&store, &mut cx).unwrap();
++        tx.write(1, 90).unwrap();
++        assert_eq!(tx.read_single(1), Ok(90));
++        assert!(tx.restore_writes(&[]));
++        tx.prefetch_reads(&[0]);
++        replace_pair(&store);
++        assert_eq!(tx.read_single(0), Err(Fault::Conflict(ReadConflict)));
++        assert!(!tx.used_first);
++        tx.abort();
++        assert_eq!(TrialSs::<REUSE, FIRST>::last_conflict_slot(&cx), Some(0));
++
++        // A read after an ordinary read must retain the dependency on it.
++        // A failed final validation also restores a lock acquired for slot 1.
++        let mut tx = TrialSs::<REUSE, FIRST>::begin(&store, &mut cx).unwrap();
++        assert_eq!(tx.read(0), Ok(30));
++        assert_eq!(tx.read_single(1), Ok(70));
++        assert!(!tx.used_first);
++        tx.write(1, 91).unwrap();
++        let mut peer = SsStm::scratch::<0, 1>();
++        let mut writer = SsStm::begin(&store, &mut peer).unwrap();
++        writer.write(0, 31).unwrap();
++        writer.commit().unwrap();
++        assert_eq!(tx.commit(), Err(Fault::Conflict(Validation)));
++        assert_eq!(versions(&store), [6, 2]);
++        assert_eq!(store.cells[1].value.load(SeqCst), 70);
++
++        let mut retry = TrialSs::<REUSE, FIRST>::begin(&store, &mut cx).unwrap();
++        assert_eq!(retry.read_single(1), Ok(70));
++        assert_eq!(retry.used_first, FIRST);
++        retry.write(1, 71).unwrap();
++        retry.commit().unwrap();
++        assert_eq!(TrialSs::<REUSE, FIRST>::last_conflict_slot(&cx), None);
++        assert_eq!(versions(&store), [6, 4]);
++        assert_eq!(TrialSs::<REUSE, FIRST>::into_values(store), [31, 71]);
++    }
++
++    #[test]
++    fn single_and_reuse_are_independent_and_preserve_validation() {
++        check::<false, false>();
++        check::<false, true>();
++        check::<true, false>();
++        check::<true, true>();
++    }
++}
++
+ #[test]
+ fn first_read_preserves_fault_order_observer_steps_and_empty_scans() {
+@@ -88,4 +172,5 @@ fn first_read_preserves_fault_order_observer_steps_and_empty_scans() {
+     let mut retry = B::begin(&store, &mut scratch).unwrap();
+     assert_eq!(retry.read_single(1), Ok(20));
++    assert_eq!(retry.used_first, crate::SS_REUSE_MODE == "matched");
+     assert_eq!((retry.read_slot(0), retry.seen), (Some(1), 2));
+     retry.commit().unwrap();
+diff --git a/crates/stm-backends/src/ss_stm.rs b/crates/stm-backends/src/ss_stm.rs
+index 3a3bc89..1954c23 100644
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -33,4 +33,16 @@ pub type SsStmBase = Bounded<Native, ()>;
+ pub type SsStmWithCounters = Bounded<Native, History, Counts>;
+
++/// Fixed-store 2b with independent, compile-time read specializations.
++/// REUSE adds read-phase validation and reuse on exact matches.
++/// FIRST adds the empty-log fast path only for a single-read hint.
++/// Use ss-ordered alone to isolate these switches from feature overrides.
++#[cfg(feature = "ss-ordered")]
++pub type TrialSs<const REUSE: bool, const FIRST: bool> = Bounded<Native, History<REUSE, FIRST>>;
++
++/// Same read policy with the standard SS-STM diagnostic counters.
++#[cfg(feature = "ss-ordered")]
++pub type TrialSsWithCounters<const REUSE: bool, const FIRST: bool> =
++    Bounded<Native, History<REUSE, FIRST>, Counts>;
++
+ pub struct Bounded<H, P, D = ()>(PhantomData<(H, P, D)>);
+
+@@ -38,4 +50,6 @@ pub trait Backoff: Default + Send + Sync + 'static {
+     const ID: &'static str;
+     const ENABLED: bool;
++    const REUSE: bool = false;
++    const FIRST: bool = false;
+     fn record(&mut self, outcome: AttemptOutcome);
+     fn spins(&self, reason: ConflictReason, conflicts: u32) -> u32;
+@@ -51,10 +65,13 @@ impl Backoff for () {
+ }
+
++// Carry the trial configuration in the type only, preserving history layout.
+ #[derive(Default)]
+-pub struct History(u8);
++pub struct History<const REUSE: bool = false, const FIRST: bool = false>(u8);
+
+-impl Backoff for History {
++impl<const REUSE: bool, const FIRST: bool> Backoff for History<REUSE, FIRST> {
+     const ID: &'static str = backend_id!("ss-stm", Version, false);
+     const ENABLED: bool = true;
++    const REUSE: bool = REUSE;
++    const FIRST: bool = FIRST;
+
+     fn record(&mut self, outcome: AttemptOutcome) {
+@@ -91,5 +108,5 @@ pub struct Store<const N: usize> {
+ }
+
+-impl SsStm {
++impl<const REUSE: bool, const FIRST: bool> Bounded<Native, History<REUSE, FIRST>> {
+     /// Byte offsets of the value and version used by the benchmark layout audit.
+     pub fn cell_offsets<const N: usize>(slot: usize) -> Option<(usize, Option<usize>)> {
+@@ -140,5 +157,5 @@ pub struct Tx<
+     const W: usize,
+     H: Observer,
+-    P,
++    P: Backoff,
+     D: Diagnostics,
+     L: Layout<Cell> = (),
+@@ -159,4 +176,6 @@ pub struct Tx<
+     end: usize,
+     acquired: usize,
++    #[cfg(test)]
++    used_first: bool,
+ }
+
+@@ -272,5 +291,5 @@ impl<
+     const W: usize,
+     H: Observer,
+-    P,
++    P: Backoff,
+     D: Diagnostics,
+     L: Layout<Cell>,
+@@ -292,4 +311,6 @@ impl<
+             end: 0,
+             acquired: 0,
++            #[cfg(test)]
++            used_first: false,
+         }
+     }
+@@ -399,5 +420,5 @@ impl<
+     const W: usize,
+     H: Observer,
+-    P,
++    P: Backoff,
+     D: Diagnostics,
+     L: Layout<Cell>,
+@@ -444,5 +465,5 @@ impl<
+     }
+
+-    fn validate<const CHECK_ALL: bool>(
++    fn validate<const READING: bool>(
+         layout: &L,
+         store: &Store<N>,
+@@ -457,5 +478,5 @@ impl<
+             // Only prepare sets locked, after a successful CAS. Read-time
+             // validation can check every observation, even a pending write.
+-            if ((CHECK_ALL && !L::SEGMENTED) || !read.locked)
++            if ((READING && (READ_PHASE || P::REUSE) && !L::SEGMENTED) || !read.locked)
+                 && version::load::<H>(&layout.get(&store.cells, read.slot)?.version) != read.version
+             {
+@@ -633,13 +654,14 @@ impl<
+     fn reuse_match<const POSITION: bool>(&self) -> bool {
+         !L::SEGMENTED
+-            && match crate::SS_REUSE {
+-                ReuseMode::Off | ReuseMode::Phase => false,
+-                ReuseMode::Matched => true,
+-                ReuseMode::Plain => !POSITION,
+-                ReuseMode::Capacity => R >= crate::SS_REUSE_MIN,
+-                ReuseMode::Prefix => {
+-                    R >= crate::SS_REUSE_MIN && self.read_len >= crate::SS_REUSE_MIN
+-                }
+-            }
++            && (P::REUSE
++                || match crate::SS_REUSE {
++                    ReuseMode::Off | ReuseMode::Phase => false,
++                    ReuseMode::Matched => true,
++                    ReuseMode::Plain => !POSITION,
++                    ReuseMode::Capacity => R >= crate::SS_REUSE_MIN,
++                    ReuseMode::Prefix => {
++                        R >= crate::SS_REUSE_MIN && self.read_len >= crate::SS_REUSE_MIN
++                    }
++                })
+     }
+
+@@ -648,4 +670,8 @@ impl<
+     #[inline]
+     fn read_first(&mut self, slot: usize) -> Result<u32, Fault> {
++        #[cfg(test)]
++        {
++            self.used_first = true;
++        }
+         let cell = self.layout.get(&self.store.cells, slot)?;
+         self.scratch.counts.call(|d| &mut d.pending);
+@@ -743,5 +769,5 @@ impl<
+             self.end = 0;
+             let version = version::load::<H>(&cell.version);
+-            Self::validate::<READ_PHASE>(
++            Self::validate::<true>(
+                 &self.layout,
+                 self.store,
+@@ -786,5 +812,5 @@ impl<
+     const W: usize,
+     H: Observer,
+-    P,
++    P: Backoff,
+     D: Diagnostics,
+     L: Layout<Cell>,
+@@ -801,5 +827,5 @@ impl<
+     const W: usize,
+     H: Observer,
+-    P,
++    P: Backoff,
+     D: Diagnostics,
+     L: Layout<Cell>,
+@@ -859,5 +885,5 @@ impl<
+             let conflict = self.scratch.conflict;
+             self.scratch.counts.event(|d| &mut d.loop_extensions);
+-            if Self::validate::<READ_PHASE>(
++            if Self::validate::<true>(
+                 &self.layout,
+                 self.store,
+@@ -882,5 +908,5 @@ impl<
+     #[inline]
+     fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
+-        if matches!(crate::SS_REUSE, ReuseMode::Matched)
++        if (P::FIRST || matches!(crate::SS_REUSE, ReuseMode::Matched))
+             && !L::SEGMENTED
+             && self.read_len == 0
+@@ -968,5 +994,5 @@ impl<
+     const W: usize,
+     H: Observer,
+-    P,
++    P: Backoff,
+     D: Diagnostics,
+     L: Layout<Cell>,
+@@ -990,5 +1016,5 @@ impl<
+     const W: usize,
+     H: Observer,
+-    P,
++    P: Backoff,
+     D: Diagnostics,
+     L: Layout<Cell>,
+@@ -1011,5 +1037,5 @@ impl<
+     const W: usize,
+     H: Observer,
+-    P,
++    P: Backoff,
+     D: Diagnostics,
+     L: Layout<Cell>,
+diff --git a/crates/stm-bench/Cargo.toml b/crates/stm-bench/Cargo.toml
+index d93d2e9..9d97d96 100644
+--- a/crates/stm-bench/Cargo.toml
++++ b/crates/stm-bench/Cargo.toml
+@@ -7,4 +7,5 @@ publish.workspace = true
+
+ [features]
++first-study = ["stamp", "version-groups", "stm-backends/ss-ordered"]
+ stamp = ["explicit-layout", "stm/macros", "dep:stm-delegation", "stm-delegation/wait-timing"]
+ codegen-evaluation = ["dep:stm-compiler", "dep:syn", "dep:quote"]
+diff --git a/crates/stm-bench/examples/ss_search/short.rs b/crates/stm-bench/examples/ss_search/short.rs
+index 76639b6..53b36a8 100644
+--- a/crates/stm-bench/examples/ss_search/short.rs
++++ b/crates/stm-bench/examples/ss_search/short.rs
+@@ -1,3 +1,5 @@
+ //! Fixed-length DSL requests for the short and contended controls.
++#[cfg(feature = "first-study")]
++use crate::first_study::Trial;
+ use anyhow::{Result, ensure};
+ use rustix::thread::{CpuSet, sched_getaffinity, sched_getcpu, sched_setaffinity};
+@@ -22,4 +24,5 @@ impl VersionGroups for Separate {}
+ #[serde(rename_all = "kebab-case")]
+ enum Work {
++    Read1,
+     Read8,
+     PrivateInc,
+@@ -61,4 +64,10 @@ struct ResultRow {
+     #[serde(default)]
+     reuse: String,
++    #[cfg(feature = "first-study")]
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    trial: Option<Trial>,
++    #[cfg(feature = "first-study")]
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    effective_trial: Option<String>,
+     #[serde(default)]
+     effective_reread: bool,
+@@ -76,5 +85,5 @@ struct ResultRow {
+
+ fn initial(work: Work) -> [u32; 1024] {
+-    if work == Work::Read8 {
++    if matches!(work, Work::Read1 | Work::Read8) {
+         std::array::from_fn(|i| i as u32)
+     } else {
+@@ -96,4 +105,60 @@ fn setup(cpu: usize) -> Result<(Calibration, Monitor)> {
+ }
+
++#[cfg(feature = "first-study")]
++struct Perf {
++    ctl: std::fs::File,
++    ack: std::fs::File,
++}
++
++#[cfg(feature = "first-study")]
++impl Perf {
++    fn open() -> Result<Option<Self>> {
++        use std::{fs::File, os::unix::fs::FileTypeExt, path::PathBuf};
++        let Some(dir) = std::env::var_os("FIRST_PERF_DIR").map(PathBuf::from) else {
++            return Ok(None);
++        };
++        ensure!(dir.is_absolute(), "FIRST_PERF_DIR must be absolute");
++        let ctl = dir.join("ctl");
++        let ack = dir.join("ack");
++        ensure!(
++            ctl.metadata()?.file_type().is_fifo() && ack.metadata()?.file_type().is_fifo(),
++            "perf control requires two FIFOs"
++        );
++        Ok(Some(Self {
++            ctl: File::options().write(true).open(ctl)?,
++            ack: File::open(ack)?,
++        }))
++    }
++
++    fn send(&mut self, command: &[u8]) -> Result<()> {
++        use std::io::Write;
++        self.ctl.write_all(command)?;
++        Self::acknowledge(&mut self.ack, command == b"disable\n")
++    }
++
++    fn acknowledge(mut ack: impl std::io::Read, second: bool) -> Result<()> {
++        // Some perf versions include a trailing NUL in each reply.
++        let mut reply = [0; 4];
++        ack.read_exact(&mut reply[..1])?;
++        let start = usize::from(!second || reply[0] != 0);
++        ack.read_exact(&mut reply[start..])?;
++        ensure!(&reply == b"ack\n", "unexpected perf acknowledgement");
++        Ok(())
++    }
++}
++
++#[cfg(all(test, feature = "first-study"))]
++#[test]
++fn perf_requires_both_acknowledgements_and_accepts_a_trailing_nul() {
++    for mut replies in [&b"ack\nack\n"[..], &b"ack\n\0ack\n\0"[..]] {
++        Perf::acknowledge(&mut replies, false).unwrap();
++        Perf::acknowledge(&mut replies, true).unwrap();
++    }
++    for bad in [&b""[..], &b"ack"[..], &b"bad\n"[..], &b"\0ack\n"[..]] {
++        assert!(Perf::acknowledge(bad, false).is_err());
++    }
++    assert!(Perf::acknowledge(&b"\0bad\n"[..], true).is_err());
++}
++
+ fn execute<B: Backend, const TIMED: bool>(work: Work, n: usize) -> Result<ResultRow> {
+     let db = bank::Stm::<B>::with_initial(bank::Initial {
+@@ -113,4 +178,11 @@ fn execute<B: Backend, const TIMED: bool>(work: Work, n: usize) -> Result<Result
+                     let cpu = (id + 1) * 2;
+                     let preparation = setup(cpu);
++                    #[cfg(feature = "first-study")]
++                    let mut perf = None;
++                    #[cfg(feature = "first-study")]
++                    let preparation = preparation.and_then(|ready| {
++                        perf = Perf::open()?;
++                        Ok(ready)
++                    });
+                     let mut samples = vec![0; if TIMED { CALLS } else { 0 }];
+                     std::hint::black_box(&mut samples[..]);
+@@ -129,4 +201,8 @@ fn execute<B: Backend, const TIMED: bool>(work: Work, n: usize) -> Result<Result
+                     let (calibration, mut clock) = preparation?;
+                     gate.recv()?;
++                    #[cfg(feature = "first-study")]
++                    if let Some(perf) = &mut perf {
++                        perf.send(b"enable\n")?;
++                    }
+                     clock.start();
+                     let start = raw_ns();
+@@ -137,4 +213,7 @@ fn execute<B: Backend, const TIMED: bool>(work: Work, n: usize) -> Result<Result
+                         let stamp = if TIMED { clock.stamp() } else { 0 };
+                         let report = match work {
++                            Work::Read1 => {
++                                bank::read_one::bind(db, 7).unwrap().run(&mut cx, policy)
++                            }
+                             Work::Read8 => bank::read8::bind(db, 0, 1, 2, 3, 4, 5, 6, 7)
+                                 .unwrap()
+@@ -159,6 +238,8 @@ fn execute<B: Backend, const TIMED: bool>(work: Work, n: usize) -> Result<Result
+                         match report.result {
+                             Ok(value) => {
+-                                if work == Work::Read8 {
+-                                    ensure!(value == 28);
++                                match work {
++                                    Work::Read1 => ensure!(value == 7),
++                                    Work::Read8 => ensure!(value == 28),
++                                    _ => {}
+                                 }
+                                 done += 1;
+@@ -172,4 +253,8 @@ fn execute<B: Backend, const TIMED: bool>(work: Work, n: usize) -> Result<Result
+                     let end = raw_ns();
+                     clock.finish(CALLS);
++                    #[cfg(feature = "first-study")]
++                    if let Some(perf) = &mut perf {
++                        perf.send(b"disable\n")?;
++                    }
+                     let mut trace = clock.into_trace();
+                     trace.set_batch(start, end);
+@@ -232,4 +317,8 @@ fn execute<B: Backend, const TIMED: bool>(work: Work, n: usize) -> Result<Result
+         }
+         .to_owned(),
++        #[cfg(feature = "first-study")]
++        trial: None,
++        #[cfg(feature = "first-study")]
++        effective_trial: None,
+         effective_reread: B::ID == SsStm::ID && SS_REREAD,
+         effective_ordered: B::ID == SsStm::ID && SS_ORDERED,
+@@ -277,5 +366,5 @@ fn check(row: &ResultRow) -> Result<()> {
+             Work::HotInc => expected[0] += w.done as u32,
+             Work::PrivateInc => expected[id * 16] = w.done as u32,
+-            Work::Read8 => {}
++            Work::Read1 | Work::Read8 => {}
+         }
+         total += w.done;
+@@ -289,4 +378,41 @@ fn check(row: &ResultRow) -> Result<()> {
+ }
+
++type Grouped = GroupedSsStmFor<Separate, { ss_use_index(READ, WRITE) }>;
++
++fn run_with<B: Backend>(work: Work, n: usize, mode: &str) -> Result<ResultRow> {
++    match mode {
++        "none" => execute::<B, false>(work, n),
++        "all" => execute::<B, true>(work, n),
++        _ => anyhow::bail!("invalid mode"),
++    }
++}
++
++#[cfg(feature = "first-study")]
++fn check_trial(row: &ResultRow, requested: Option<Trial>) -> Result<()> {
++    ensure!(requested.is_none() || row.trial == requested, "wrong trial");
++    let Some(trial) = row.trial else {
++        ensure!(row.effective_trial.is_none(), "missing trial");
++        return Ok(());
++    };
++    let grouped = row.engine == Grouped::ID;
++    ensure!(grouped || row.engine == SsStm::ID, "unknown trial backend");
++    ensure!(
++        row.effective_trial.as_deref() == Some(trial.effective(grouped))
++            && row.reuse == trial.reuse(grouped)
++            && row.build_reuse == "off"
++            && row.reuse_min == stm_backends::SS_REUSE_MIN
++            && row.ordered
++            && row.position
++            && row.effective_ordered != grouped
++            && !row.prefetch
++            && !row.selective
++            && !row.reread
++            && !row.effective_reread
++            && row.index == "none",
++        "inconsistent trial metadata"
++    );
++    Ok(())
++}
++
+ pub fn run(args: &[String]) -> Result<()> {
+     ensure!(args.len() == 4, "supply workload, workers, engine, mode");
+@@ -294,11 +420,34 @@ pub fn run(args: &[String]) -> Result<()> {
+     let n: usize = args[1].parse()?;
+     ensure!(matches!(n, 1 | 7));
+-    type Grouped = GroupedSsStmFor<Separate, { ss_use_index(READ, WRITE) }>;
+-    let row = match (args[2].as_str(), args[3].as_str()) {
+-        ("ss", "none") => execute::<SsStm, false>(work, n)?,
+-        ("ss", "all") => execute::<SsStm, true>(work, n)?,
+-        ("ss-grouped", "none") => execute::<Grouped, false>(work, n)?,
+-        ("ss-grouped", "all") => execute::<Grouped, true>(work, n)?,
+-        _ => anyhow::bail!("invalid engine or mode"),
++    let mode = args[3].as_str();
++    #[cfg(feature = "first-study")]
++    let requested = Trial::requested()?;
++    #[cfg(feature = "first-study")]
++    if std::env::var_os("FIRST_PERF_DIR").is_some() {
++        ensure!(
++            requested.is_some() && n == 1 && mode == "none",
++            "FIRST_PERF_DIR requires a trial, one worker and mode none"
++        );
++    }
++    let row = match args[2].as_str() {
++        #[cfg(feature = "first-study")]
++        "ss" if requested.is_some() => {
++            crate::first_study::dispatch!(requested.unwrap(), run_with, work, n, mode)?
++        }
++        "ss" => run_with::<SsStm>(work, n, mode)?,
++        "ss-grouped" => run_with::<Grouped>(work, n, mode)?,
++        _ => anyhow::bail!("invalid engine"),
++    };
++    #[cfg(feature = "first-study")]
++    let row = {
++        let mut row = row;
++        if let Some(trial) = requested {
++            let grouped = args[2] == "ss-grouped";
++            row.trial = Some(trial);
++            row.effective_trial = Some(trial.effective(grouped).into());
++            row.reuse = trial.reuse(grouped).into();
++        }
++        check_trial(&row, requested)?;
++        row
+     };
+     println!("{}", serde_json::to_string(&row)?);
+@@ -307,6 +456,11 @@ pub fn run(args: &[String]) -> Result<()> {
+
+ pub fn verify() -> Result<()> {
++    #[cfg(feature = "first-study")]
++    let requested = Trial::requested()?;
+     for line in std::io::stdin().lock().lines() {
+-        check(&serde_json::from_str(&line?)?)?;
++        let row = serde_json::from_str(&line?)?;
++        #[cfg(feature = "first-study")]
++        check_trial(&row, requested)?;
++        check(&row)?;
+         println!("ok");
+     }
+@@ -333,2 +487,38 @@ fn short_rows_preserve_build_flags_and_read_older_records() {
+     assert_eq!(encoded["ordered"], true);
+ }
++
++#[cfg(all(test, feature = "first-study"))]
++#[test]
++fn verify_short_trial_labels_and_read_one() {
++    let mut row: ResultRow = serde_json::from_value(serde_json::json!({
++        "work": "read1", "workers": 1, "engine": SsStm::ID, "reread": false,
++        "index": "none", "latency": false, "calls": CALLS, "done": CALLS,
++        "elapsed_ns": 1, "p99_ns": null, "final_values": [], "records": [],
++        "trial": "fast", "effective_trial": "fast", "build_reuse": "off",
++        "reuse_min": stm_backends::SS_REUSE_MIN, "reuse": "off",
++        "ordered": true, "effective_ordered": true, "position": true
++    }))
++    .unwrap();
++    assert!(row.work == Work::Read1);
++    assert_eq!(initial(row.work)[7], 7);
++    check_trial(&row, None).unwrap();
++    check_trial(&row, Some(Trial::Fast)).unwrap();
++    assert!(check_trial(&row, Some(Trial::Single)).is_err());
++    row.reuse = "matched".into();
++    assert!(check_trial(&row, None).is_err());
++    row.trial = Some(Trial::Single);
++    assert!(check_trial(&row, None).is_err());
++    row.effective_trial = Some("single".into());
++    check_trial(&row, None).unwrap();
++    row.engine = Grouped::ID.into();
++    assert!(check_trial(&row, None).is_err());
++    row.effective_trial = Some("off".into());
++    row.reuse = "off".into();
++    row.effective_ordered = false;
++    check_trial(&row, Some(Trial::Single)).unwrap();
++    row.build_reuse = "matched".into();
++    assert!(check_trial(&row, None).is_err());
++    row.build_reuse = "off".into();
++    row.effective_trial = None;
++    assert!(check_trial(&row, None).is_err());
++}
+diff --git a/crates/stm-bench/examples/ss_search.rs b/crates/stm-bench/examples/ss_search.rs
+index 49a4e5c..0372fd5 100644
+--- a/crates/stm-bench/examples/ss_search.rs
++++ b/crates/stm-bench/examples/ss_search.rs
+@@ -5,4 +5,7 @@
+ #[path = "ss_search/control.rs"]
+ mod control;
++#[cfg(all(feature = "first-study", target_os = "linux"))]
++#[path = "../src/first_study.rs"]
++mod first_study;
+ #[cfg(target_os = "linux")]
+ #[path = "ss_search/loops.rs"]
+@@ -15,4 +18,17 @@ mod short;
+ fn main() -> anyhow::Result<()> {
+     let args: Vec<_> = std::env::args().skip(1).collect();
++    if std::env::var_os("FIRST_PERF_DIR").is_some() {
++        anyhow::ensure!(
++            cfg!(feature = "first-study") && args.first().is_some_and(|s| s == "short"),
++            "FIRST_PERF_DIR requires first-study and short"
++        );
++    }
++    if std::env::var_os("EFFECT_STM_TRIAL").is_some() {
++        anyhow::ensure!(
++            cfg!(feature = "first-study")
++                && matches!(args.first().map(String::as_str), Some("short" | "verify")),
++            "EFFECT_STM_TRIAL requires first-study and short or verify"
++        );
++    }
+     match args.first().map(String::as_str) {
+         Some("control" | "resources" | "loop-resources") if args.len() == 1 => {
+diff --git a/crates/stm-bench/src/first_study.rs b/crates/stm-bench/src/first_study.rs
+new file mode 100644
+index 0000000..dc1567d
+--- /dev/null
++++ b/crates/stm-bench/src/first_study.rs
+@@ -0,0 +1,108 @@
++//! Shared selection and labels for the fixed-store single-read study.
++use anyhow::{Result, ensure};
++use serde::{Deserialize, Serialize};
++use stm_backends::{
++    SS_INDEX, SS_LOOP_PREFETCH, SS_ORDERED, SS_POSITION, SS_REREAD, SS_REUSE_MODE, SS_SELECTIVE,
++};
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub(crate) enum Trial {
++    Ordered,
++    Fast,
++    Matched,
++    Single,
++}
++
++impl Trial {
++    pub(crate) fn requested() -> Result<Option<Self>> {
++        match std::env::var("EFFECT_STM_TRIAL") {
++            Err(std::env::VarError::NotPresent) => Ok(None),
++            value => {
++                let trial = Self::parse(&value?)?;
++                ensure!(
++                    SS_ORDERED
++                        && SS_POSITION
++                        && !SS_REREAD
++                        && !SS_SELECTIVE
++                        && !SS_LOOP_PREFETCH
++                        && SS_INDEX == "none"
++                        && SS_REUSE_MODE == "off",
++                    "EFFECT_STM_TRIAL requires ss-ordered without other SS experiments"
++                );
++                Ok(Some(trial))
++            }
++        }
++    }
++
++    fn parse(value: &str) -> Result<Self> {
++        match value {
++            "ordered" => Ok(Self::Ordered),
++            "fast" => Ok(Self::Fast),
++            "matched" => Ok(Self::Matched),
++            "single" => Ok(Self::Single),
++            _ => anyhow::bail!("invalid EFFECT_STM_TRIAL {value:?}"),
++        }
++    }
++
++    pub(crate) fn effective(self, grouped: bool) -> &'static str {
++        if grouped {
++            return "off";
++        }
++        match self {
++            Self::Ordered => "ordered",
++            Self::Fast => "fast",
++            Self::Matched => "matched",
++            Self::Single => "single",
++        }
++    }
++
++    pub(crate) fn reuse(self, grouped: bool) -> &'static str {
++        if !grouped && matches!(self, Self::Matched | Self::Single) {
++            "matched"
++        } else {
++            "off"
++        }
++    }
++}
++
++// Dispatch once, outside the timed worker code. Each runner takes a backend type.
++macro_rules! dispatch {
++    ($trial:expr, $run:ident, $($arg:expr),+ $(,)?) => {{
++        use $crate::first_study::Trial;
++        use stm_backends::TrialSs;
++        match $trial {
++            Trial::Ordered => $run::<TrialSs<false, false>>($($arg),+),
++            Trial::Fast => $run::<TrialSs<false, true>>($($arg),+),
++            Trial::Matched => $run::<TrialSs<true, false>>($($arg),+),
++            Trial::Single => $run::<TrialSs<true, true>>($($arg),+),
++        }
++    }};
++}
++pub(crate) use dispatch;
++
++#[test]
++fn each_label_selects_its_backend_and_grouped_controls_are_off() {
++    use std::any::TypeId;
++    use stm_backends::TrialSs;
++    fn identify<B: 'static>(_: ()) -> TypeId {
++        TypeId::of::<B>()
++    }
++    for (label, id, reuse) in [
++        ("ordered", TypeId::of::<TrialSs<false, false>>(), "off"),
++        ("fast", TypeId::of::<TrialSs<false, true>>(), "off"),
++        ("matched", TypeId::of::<TrialSs<true, false>>(), "matched"),
++        ("single", TypeId::of::<TrialSs<true, true>>(), "matched"),
++    ] {
++        let trial = Trial::parse(label).unwrap();
++        assert_eq!(dispatch!(trial, identify, ()), id);
++        assert_eq!(serde_json::to_value(trial).unwrap(), label);
++        assert_eq!(trial.effective(false), label);
++        assert_eq!(trial.reuse(false), reuse);
++        assert_eq!(trial.effective(true), "off");
++        assert_eq!(trial.reuse(true), "off");
++    }
++    for bad in ["", "off", "Single", "single ", "phase", "ordered,fast"] {
++        assert!(Trial::parse(bad).is_err());
++    }
++}
+diff --git a/crates/stm-bench/src/main.rs b/crates/stm-bench/src/main.rs
+index 2d9a800..e84e6c6 100644
+--- a/crates/stm-bench/src/main.rs
++++ b/crates/stm-bench/src/main.rs
+@@ -14,4 +14,6 @@ mod details;
+ mod diagnostic;
+ mod estimate;
++#[cfg(all(feature = "first-study", target_os = "linux"))]
++mod first_study;
+ mod input;
+ mod journal;
+@@ -428,4 +430,10 @@ fn inspect(out: &Path, cmd: &str, destination: Option<&Path>) -> Result<()> {
+ fn main() -> Result<()> {
+     let args = env::args().skip(1).collect::<Vec<_>>();
++    if env::var_os("EFFECT_STM_TRIAL").is_some() {
++        ensure!(
++            cfg!(feature = "first-study") && args.first().is_some_and(|s| s == "stamp"),
++            "EFFECT_STM_TRIAL requires first-study and stamp"
++        );
++    }
+     #[cfg(all(feature = "pool-evaluation", target_os = "linux"))]
+     ordering::check_candidate(option_env!("STM_COMPARISON_ID"), &args)?;
+diff --git a/crates/stm-bench/src/stamp.rs b/crates/stm-bench/src/stamp.rs
+index 80980a9..7647a2c 100644
+--- a/crates/stm-bench/src/stamp.rs
++++ b/crates/stm-bench/src/stamp.rs
+@@ -1,3 +1,5 @@
+ //! Fixed-input STAMP ports. The controller only exchanges whole comparison groups.
++#[cfg(feature = "first-study")]
++use crate::first_study::Trial;
+ use anyhow::{Context, Result, bail, ensure};
+ use serde::{Deserialize, Serialize};
+@@ -36,4 +38,6 @@ struct PairId {
+
+ struct Env {
++    #[cfg(feature = "first-study")]
++    trial: Option<Trial>,
+     cpus: Vec<usize>,
+     cal: Vec<Calibration>,
+@@ -198,4 +202,9 @@ macro_rules! stamp_app {
+         }
+         pub(super) fn run(case: &Case, env: &Env) -> Result<Row> {
++            #[cfg(feature = "first-study")]
++            if let Some(trial) = env.trial {
++                ensure!(case.engine == "ss", "expected a per-cell trial");
++                return crate::first_study::dispatch!(trial, run_with, case, env);
++            }
+             use stm_backends::*;
+             match case.engine.as_str() {
+@@ -403,5 +412,62 @@ fn selective_reads_follow_the_effective_backend() {
+ }
+
++#[cfg(feature = "first-study")]
++fn trial_coverage(case: &Case) -> Result<(usize, usize)> {
++    ensure!(
++        case.series != "reserve-diagnostic",
++        "diagnostics do not run trials"
++    );
++    match (case.engine.as_str(), case.app.as_str()) {
++        ("ss", "kmeans" | "labyrinth" | "vacation" | "intruder") => Ok((0, 0)),
++        ("ss-grouped", "kmeans") => Ok((40, 680)),
++        ("ss-grouped", "labyrinth") => Ok((378, 3024)),
++        _ => bail!("trial requires ss or a real grouped backend"),
++    }
++}
++
++#[cfg(feature = "first-study")]
++fn record_trial(details: &mut serde_json::Value, trial: Trial, grouped: bool) {
++    details["trial"] = serde_json::json!(trial);
++    details["effective_trial"] = serde_json::json!(trial.effective(grouped));
++    details["reuse"] = serde_json::json!(trial.reuse(grouped));
++}
++
++#[cfg(feature = "first-study")]
++fn check_trial(case: &Case, details: &serde_json::Value, requested: Option<Trial>) -> Result<()> {
++    let Some(value) = details.get("trial") else {
++        ensure!(
++            requested.is_none() && details.get("effective_trial").is_none(),
++            "missing trial"
++        );
++        return Ok(());
++    };
++    let trial: Trial = serde_json::from_value(value.clone())?;
++    ensure!(requested.is_none_or(|t| t == trial), "wrong trial");
++    let coverage = trial_coverage(case)?;
++    let mut expected = serde_json::json!({});
++    record_backend(&mut expected, coverage);
++    record_trial(&mut expected, trial, coverage.0 != 0);
++    for (key, value) in expected.as_object().unwrap() {
++        ensure!(
++            details.get(key) == Some(value),
++            "inconsistent trial field {key}"
++        );
++    }
++    Ok(())
++}
++
+ fn run(case: &Case, env: &Env) -> Result<Row> {
++    #[cfg(feature = "first-study")]
++    if let Some(trial) = env.trial {
++        let (groups, _) = trial_coverage(case)?;
++        let mut row = run_case(case, env)?;
++        record_trial(&mut row.details, trial, groups != 0);
++        check_trial(case, &row.details, Some(trial))?;
++        return Ok(row);
++    }
++    run_case(case, env)
++}
++
++fn run_case(case: &Case, env: &Env) -> Result<Row> {
+     ensure!(
+         case.variant < 2 && matches!(case.workers, 1 | 3 | 5 | 7) && case.workers <= env.cpus.len(),
+@@ -467,4 +533,6 @@ pub(super) fn command(args: &[String]) -> Result<()> {
+         bail!("stamp identity|preflight|group|verify|smoke|probe|diagnose|audit")
+     };
++    #[cfg(feature = "first-study")]
++    let trial = Trial::requested()?;
+     if op == "identity" {
+         return output(serde_json::json!({
+@@ -501,4 +569,6 @@ pub(super) fn command(args: &[String]) -> Result<()> {
+                     for (case, row) in cases.iter().zip(rows) {
+                         ensure!(&row.case == case, "case mismatch");
++                        #[cfg(feature = "first-study")]
++                        check_trial(case, &row.details, trial)?;
+                         ensure!(
+                             row.sources
+@@ -549,4 +619,6 @@ pub(super) fn command(args: &[String]) -> Result<()> {
+                 let Group { probes, cases, .. } = input()?;
+                 let mut env = Env {
++                    #[cfg(feature = "first-study")]
++                    trial,
+                     cpus,
+                     cal: probes.session.cal,
+@@ -567,4 +639,6 @@ pub(super) fn command(args: &[String]) -> Result<()> {
+                 let (duration, cases): (u64, Vec<Case>) = input()?;
+                 let env = Env {
++                    #[cfg(feature = "first-study")]
++                    trial,
+                     cpus,
+                     cal: vec![],
+@@ -591,4 +665,6 @@ pub(super) fn command(args: &[String]) -> Result<()> {
+             session.before.compare(&Evidence::capture(), Source::Tsc)?;
+             let env = Env {
++                #[cfg(feature = "first-study")]
++                trial,
+                 cpus,
+                 cal: session.cal,
+@@ -624,2 +700,63 @@ pub(super) fn command(args: &[String]) -> Result<()> {
+         .map_err(|_| anyhow::anyhow!("STAMP control panic"))?
+ }
++
++#[cfg(all(test, feature = "first-study"))]
++#[test]
++fn trial_metadata_requires_the_actual_backend_and_supported_application() {
++    use serde_json::json;
++    let mut case = Case {
++        app: "kmeans".into(),
++        variant: 0,
++        workers: 1,
++        engine: "ss".into(),
++        mode: "none".into(),
++        series: "probe".into(),
++        seed: 0,
++        pair: None,
++    };
++    for app in ["kmeans", "labyrinth", "intruder", "vacation"] {
++        case.app = app.into();
++        for engine in ["ss", "ss-grouped"] {
++            case.engine = engine.into();
++            let grouped = engine == "ss-grouped";
++            if grouped && matches!(app, "intruder" | "vacation") {
++                assert!(trial_coverage(&case).is_err());
++                continue;
++            }
++            let mut details = json!({});
++            record_backend(&mut details, trial_coverage(&case).unwrap());
++            check_trial(&case, &details, None).unwrap();
++            assert!(check_trial(&case, &details, Some(Trial::Single)).is_err());
++            record_trial(&mut details, Trial::Single, grouped);
++            assert_eq!(details["trial"], "single");
++            assert_eq!(
++                details["effective_trial"],
++                if grouped { "off" } else { "single" }
++            );
++            assert_eq!(details["reuse"], if grouped { "off" } else { "matched" });
++            check_trial(&case, &details, Some(Trial::Single)).unwrap();
++            check_trial(&case, &details, None).unwrap();
++            assert!(check_trial(&case, &details, Some(Trial::Fast)).is_err());
++            for field in [
++                "backend",
++                "trial",
++                "effective_trial",
++                "reuse",
++                "build_reuse",
++                "version_groups",
++            ] {
++                let mut broken = details.clone();
++                broken.as_object_mut().unwrap().remove(field);
++                assert!(check_trial(&case, &broken, None).is_err(), "{field}");
++            }
++        }
++    }
++    case.app = "labyrinth".into();
++    for engine in ["ss-multi", "ss-single", "tl2", "mutex"] {
++        case.engine = engine.into();
++        assert!(trial_coverage(&case).is_err());
++    }
++    case.engine = "ss".into();
++    case.series = "reserve-diagnostic".into();
++    assert!(trial_coverage(&case).is_err());
++}

@@ -1,0 +1,747 @@
+diff --git a/bench/applications/first_read/position.py b/bench/applications/first_read/position.py
+index 7137ae5..b20b16a 100644
+--- a/bench/applications/first_read/position.py
++++ b/bench/applications/first_read/position.py
+@@ -1,4 +1,4 @@
+-"""Measure ordered and bound at independently varied read-function offsets."""
++"""Measure ordered and matched-ro at independently varied timed log_tx::probe offsets."""
+ import argparse
+ from collections import defaultdict
+ import gzip
+@@ -14,7 +14,7 @@ from ..records import decode, encode, file_hash, fixed, integer, require, seal,
+ from . import series, tables
+
+
+-ARMS = ("ordered", "bound")
++ARMS = ("ordered", "matched-ro")
+ GRID = list(product(range(4), repeat=2))
+ # Each quartet uses each level once on each axis. Translating by (2, 2)
+ # reverses the order, so complementary shifts cancel linear order effects.
+@@ -29,12 +29,13 @@ def jobs():
+             a, b = (i+x) % 4, (j+y) % 4
+             for arm in (ARMS if (block+a+b) % 2 == 0 else ARMS[::-1]):
+                 yield dict(block=block, mode="time" if block else "diag", arm=arm,
+-                           ordered_offset=a*16, bound_offset=b*16)
++                           ordered_offset=a*16, matched_ro_offset=b*16)
+
+
+ def check_stage():
+-    require("bound" in series.ARMS and len(series.ALL_CASES) == 27 and len(series.LOG_CASES) == 10,
+-            "prepare the bound series before measuring or replaying")
++    require(series.ARMS == ("ordered", "matched", "ordered-ro", "matched-ro")
++            and len(series.ALL_CASES) == 27 and len(series.LOG_CASES) == 10,
++            "prepare the isolated series before measuring or replaying")
+
+
+ def report(samples):
+@@ -53,21 +54,21 @@ def report(samples):
+             continue
+         require(sum(row["elapsed_ns"] for row in rows) <= end-start, "elapsed times outside process")
+         for row in rows[-len(series.LOG_CASES):]:
+-            key = job["ordered_offset"], job["bound_offset"], row["case"], job["block"]
++            key = job["ordered_offset"], job["matched_ro_offset"], row["case"], job["block"]
+             times[key][job["arm"]] = row["elapsed_ns"], row["requests"]
+
+     comparisons, blocks = [], []
+     for (a, b), (name, *_) in product(GRID, series.LOG_CASES):
+-        fields = dict(ordered_offset=16*a, bound_offset=16*b, case=name)
++        fields = dict(ordered_offset=16*a, matched_ro_offset=16*b, case=name)
+         pairs = []
+         for block in range(1, 13):
+             (left, n), (right, m) = (times[16*a, 16*b, name, block][arm] for arm in ARMS)
+             require(n == m, "different request counts")
+-            pairs.append(dict(**fields, block=block, ordered_ns=left/n, bound_ns=right/m, speed=left/right))
++            pairs.append(dict(**fields, block=block, ordered_ns=left/n, matched_ro_ns=right/m, speed=left/right))
+         blocks.extend(pairs)
+         speeds = [pair["speed"] for pair in pairs]
+         summary = dict(**fields, n=len(pairs), ordered_ns=median(p["ordered_ns"] for p in pairs),
+-                       bound_ns=median(p["bound_ns"] for p in pairs))
++                       matched_ro_ns=median(p["matched_ro_ns"] for p in pairs))
+         tables._estimate(summary, "speed", speeds)
+         summary["speed_wins"] = sum(v > 1 for v in speeds)
+         comparisons.append(summary)
+@@ -104,7 +105,7 @@ def collect(root, output):
+     fixed(before)
+     samples = []
+     for job in jobs():
+-        a, b = job["ordered_offset"], job["bound_offset"]
++        a, b = job["ordered_offset"], job["matched_ro_offset"]
+         exe = position_link.binary(root, a, b)
+         require(file_hash(exe) == position_link.expected_hash(build, a, b), "position binary changed")
+         start = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+diff --git a/bench/applications/first_read/position_link.py b/bench/applications/first_read/position_link.py
+index 10bdcfb..2b16915 100644
+--- a/bench/applications/first_read/position_link.py
++++ b/bench/applications/first_read/position_link.py
+@@ -1,4 +1,4 @@
+-"""Relink the bound read_series with two independently positioned log searches."""
++"""Move just the ordered and matched-ro timed log probes in the isolated series."""
+ import argparse
+ import hashlib
+ from itertools import product
+@@ -13,11 +13,23 @@ from . import calls, design, release, series
+
+ OFFSETS = (0, 16, 32, 48)
+ PAIRS = tuple(product(OFFSETS, repeat=2))
+-SIZES = {"ordered": 764, "bound": 789}
++ARMS = design.ARMS["isolated"]
++MOVED = ("ordered", "matched-ro")
++SLOT = 3072
++CALLER_SIZE = 2629
++FINISH_SIZE = 1139
++SIZES = {"ordered": 764, "matched-ro": 789}
++# LLVM merged each pair of reads into the indicated specialization.
++READ_OWNER = {"ordered": "ordered-ro", "matched-ro": "matched"}
++READ_GROUP = {"ordered": "ordered", "ordered-ro": "ordered",
++              "matched": "matched-ro", "matched-ro": "matched-ro"}
++# Indices in the sequence of direct calls and RIP-relative references.
++READ_SITES = (3, 9)
++FINISH_SITES = (4, 11)
+ LOOP_OFFSET = 128
+ # cmp [r11+rcx+0x608],rsi / je hit / add rcx,32 / cmp r8,rcx / jne loop
+ LOOPS = {arm: bytes.fromhex(f"4939b40b08060000 0f84 {disp} 4883c120 4939c8 75e9")
+-         for arm, disp in (("ordered", "84010000"), ("bound", "0d010000"))}
++         for arm, disp in (("ordered", "84010000"), ("matched-ro", "0d010000"))}
+ BUILD = "position.json"
+ WRAPPER = """#!/bin/sh
+ exec python3 -B -m bench.applications.first_read.position_link _link "$0" "$@"
+@@ -59,99 +71,137 @@ def destination(pc, raw):
+     return pc + len(raw) + int.from_bytes(raw[-4:], "little", signed=True)
+
+
+-def targets(exe, entries):
+-    """Follow both direct read calls per timed probe, excluding diagnostic specializations."""
+-    ss = "stm_backends::wide::ss_stm::"
+-    common = f"stm_backends::atomic::Native, {ss}History"
+-    found, caller_sha256 = {}, {}
+-    for arm in design.ARMS["bound"]:
+-        name = (f"<series::log_tx::probe::Call<{ss}Bounded<{common}{release.HISTORY[arm]}>, "
+-                "65>>::run::<64, 64>")
+-        callers = [(pc, size) for pc, symbols in entries.items() for size, n in symbols if n == name]
+-        require(len(callers) == 1, f"missing or ambiguous timed {arm} probe")
+-        reads = []
+-        normalized = bytearray()
+-        for pc, raw, op, _ in instructions(exe, *callers[0]):
+-            normalized.extend(raw)
+-            if op not in ("call", "callq") or raw[0] != 0xe8:
+-                continue
+-            addr = destination(pc, raw)
+-            symbols = entries.get(addr, ())
+-            if not any(n.endswith("::read") for _, n in symbols):
+-                continue
+-            require(len(symbols) == 1, "ambiguous read")
+-            size, symbol = symbols[0]
+-            require(symbol.startswith(f"<{ss}Tx<65, 64, 64, {common}")
+-                    and symbol.endswith(", ()> as stm_spi::Attempt>::read"), "wrong read target")
+-            # Preserve every byte of the caller except the two rel32 fields
+-            # that must change when the read target moves.
+-            require(len(raw) == 5, "unexpected direct call encoding")
+-            normalized[-4:] = bytes(4)
+-            reads.append((addr, size))
+-        group = "ordered" if arm == "ordered" else "bound"
+-        require(len(reads) == 2 and reads[0] == reads[1] == found.setdefault(group, reads[0])
+-                and reads[0][1] == SIZES[group], f"unexpected {arm} call sites")
+-        caller_sha256[arm] = sha(normalized)
+-    return found, caller_sha256
+-
+-
+-def inspect_read(exe, arm, address, size):
++def function(entries, name, size):
++    matches = [pc for pc, symbols in entries.items() for _, symbol in symbols if symbol == name]
++    require(len(matches) == 1 and entries[matches[0]] == [(size, name)],
++            f"missing, ambiguous or wrong-sized {name}")
++    return matches[0]
++
++
++def inspect_body(exe, address, size, *, read=None, caller=False):
+     code = bytearray()
+     normalized = bytearray()
+     refs = []
+     for pc, raw, op, operand in instructions(exe, address, size):
+         code.extend(raw)
+-        # The cold error paths use six pairs of LEA and indirect CALL. Keep
+-        # opcodes and registers, and compare the actual targets independently.
+-        if "%rip" in operand:
+-            require(raw[:-4] in (b"\x48\x8d\x0d", b"\x48\x8d\x15", b"\xff\x15"),
+-                    f"unrecognized RIP-relative {op}")
++        direct = op in ("call", "callq") and raw[0] == 0xe8
++        if direct or "%rip" in operand:
++            # All audited references end in a signed 32-bit displacement.
++            # Keep the opcode, register selection, and all local branch bytes.
++            if direct:
++                require(len(raw) == 5, "unexpected direct call encoding")
++            else:
++                require(raw[:-4] in (b"\x48\x8d\x0d", b"\x48\x8d\x15", b"\x48\x8d\x3d",
++                                     b"\x4c\x8d\x05", b"\xff\x15"), f"unrecognized RIP-relative {op}")
++            if caller and len(refs) in (*READ_SITES, *FINISH_SITES):
++                require(direct, "expected direct read or finish call")
+             refs.append(destination(pc, raw))
+             raw = raw[:-4] + bytes(4)
+         normalized.extend(raw)
+-    loop = code[LOOP_OFFSET:LOOP_OFFSET+len(LOOPS[arm])]
+-    require(loop == LOOPS[arm] and len(refs) == 12, f"unexpected {arm} loop or references")
+-    return dict(address=address, size=size, sha256=sha(code), normalized=sha(normalized), rip_targets=refs,
+-                loop_offset=LOOP_OFFSET, loop_size=len(loop), loop_sha256=sha(loop))
++    body = dict(address=address, size=size, sha256=sha(code), normalized=sha(normalized), targets=refs)
++    if read is not None:
++        loop = code[LOOP_OFFSET:LOOP_OFFSET+len(LOOPS[read])]
++        require(loop == LOOPS[read], f"unexpected {read} loop")
++        body.update(loop_offset=LOOP_OFFSET, loop_size=len(loop), loop_sha256=sha(loop))
++    return body
++
++
++def targets(exe, entries, names):
++    ss = "stm_backends::wide::ss_stm::"
++    common = f"stm_backends::atomic::Native, {ss}History"
++    tx = f"<{ss}Tx<65, 64, 64, {common}"
++    callers, reads, finishes = {}, {}, {}
++    for group, owner in READ_OWNER.items():
++        name = f"{tx}{release.HISTORY[owner]}, ()> as stm_spi::Attempt>::read"
++        addr = function(entries, name, SIZES[group])
++        reads[group] = inspect_body(exe, addr, SIZES[group], read=group)
++    for arm in ARMS:
++        history = release.HISTORY[arm]
++        addr = function(entries, f"{tx}{history}, ()>>::finish", FINISH_SIZE)
++        finishes[arm] = inspect_body(exe, addr, FINISH_SIZE)
++        name = f"<series::log_tx::probe::Call<{ss}Bounded<{common}{history}>, 65>>::run::<64, 64>"
++        addr = function(entries, name, CALLER_SIZE)
++        raw = names.get(addr, ())
++        require(len(raw) == 1 and raw[0][0] == CALLER_SIZE and re.fullmatch(r"_R\w+", raw[0][1]),
++                "invalid input section name")
++        callers[arm] = dict(symbol=raw[0][1], **inspect_body(exe, addr, CALLER_SIZE, caller=True))
++    check_targets(callers, reads, finishes)
++    return callers, reads, finishes
++
++
++def check_targets(callers, reads, finishes):
++    for arm, caller in callers.items():
++        refs = caller["targets"]
++        for callee, sites in ((reads[READ_GROUP[arm]], READ_SITES), (finishes[arm], FINISH_SITES)):
++            addr = callee["address"]
++            require(len(refs) == 19 and refs.count(addr) == 2 and all(refs[i] == addr for i in sites),
++                    f"unexpected {arm} call sites")
+
+
+ def inspect(exe):
+     entries = calls.symbols(subprocess.check_output(["nm", "-nSC", "--defined-only", exe]))
+-    reads, caller_sha256 = targets(exe, entries)
+     raw = subprocess.check_output(["nm", "-nS", "--defined-only", exe])
+-    names = calls.symbols(raw)
+-    result = {}
+-    for arm, (pc, size) in reads.items():
+-        (_, symbol), = names[pc]
+-        require(re.fullmatch(r"_R\w+", symbol), "invalid input section name")
+-        result[arm] = dict(symbol=symbol, **inspect_read(exe, arm, pc, size))
+-    moved = {r["symbol"].encode() for r in result.values()}
++    callers, reads, finishes = targets(exe, entries, calls.symbols(raw))
++    moved = {callers[arm]["symbol"].encode() for arm in MOVED}
+     others = [line for line in raw.splitlines() if line.split()[-1] not in moved]
+     require(len(moved) == 2 and len(others)+2 == len(raw.splitlines()), "ambiguous symbols")
+     headers = subprocess.check_output(["objdump", "-h", exe], text=True)
+     sections = re.findall(r"^\s*\d+\s+\.probe\s+([0-9a-f]+)\s+([0-9a-f]+)", headers, re.M)
+     if sections:
+-        require(len(sections) == 1 and int(sections[0][0], 16) == 2048, "wrong probe section")
++        require(len(sections) == 1 and int(sections[0][0], 16) == 2*SLOT, "wrong probe section")
+     return dict(sha256=file_hash(exe), other_symbols=sha(b"\n".join(sorted(others))),
+-                base=int(sections[0][1], 16) if sections else None, reads=result,
+-                caller_sha256=caller_sha256)
++                base=int(sections[0][1], 16) if sections else None, callers=callers,
++                reads=reads, finishes=finishes)
+
+
+ def script(control, a, b):
+-    ordered, bound = (control["reads"][arm]["symbol"] for arm in SIZES)
++    ordered, matched_ro = (control["callers"][arm]["symbol"] for arm in MOVED)
+     return f"""SECTIONS {{
+   .probe : ALIGN(64) {{
+     __probe_start = .;
+     . += {a};
+     KEEP(*(.text.{ordered}))
+-    . = __probe_start + 1024 + {b};
+-    KEEP(*(.text.{bound}))
+-    . = __probe_start + 2048;
++    . = __probe_start + {SLOT} + {b};
++    KEEP(*(.text.{matched_ro}))
++    . = __probe_start + {2*SLOT};
+   }}
+ }} INSERT AFTER .text;
+ """
+
+
++def check_body(body, size, count, extra=()):
++    require(set(body) == {"address", "size", "sha256", "normalized", "targets", *extra}
++            and integer(body["address"]) and body["address"] > 0
++            and integer(body["size"]) and body["size"] == size
++            and series.sha256(body["sha256"]) and series.sha256(body["normalized"])
++            and isinstance(body["targets"], list) and len(body["targets"]) == count
++            and all(integer(t) and t > 0 for t in body["targets"]), "invalid function body")
++
++
++def check_functions(layout, control):
++    callers, reads, finishes = layout["callers"], layout["reads"], layout["finishes"]
++    require(set(callers) == set(finishes) == set(ARMS) and set(reads) == set(SIZES),
++            "wrong timed functions")
++    for arm, read in reads.items():
++        check_body(read, SIZES[arm], 12, ("loop_offset", "loop_size", "loop_sha256"))
++        require(read["normalized"] == control["reads"][arm]["normalized"]
++                and integer(read["loop_offset"]) and read["loop_offset"] == LOOP_OFFSET
++                and integer(read["loop_size"]) and read["loop_size"] == len(LOOPS[arm])
++                and read["loop_sha256"] == sha(LOOPS[arm]), f"wrong {arm} read body or loop")
++    for arm, caller in callers.items():
++        check_body(caller, CALLER_SIZE, 19, ("symbol",))
++        check_body(finishes[arm], FINISH_SIZE, 23)
++        require(re.fullmatch(r"_R\w+", caller["symbol"])
++                and caller["symbol"] == control["callers"][arm]["symbol"]
++                and caller["normalized"] == control["callers"]["ordered"]["normalized"]
++                and finishes[arm]["normalized"] == control["finishes"]["ordered"]["normalized"],
++                f"wrong {arm} caller or finish")
++    bodies = [*callers.values(), *reads.values(), *finishes.values()]
++    require(len({c["symbol"] for c in callers.values()}) == len(ARMS)
++            and len({b["address"] for b in bodies}) == len(bodies), "duplicate timed function")
++    check_targets(callers, reads, finishes)
++
++
+ def check_build(build):
+     require(set(build) == {"release", "inputs_before", "inputs_after", "control", "layouts"},
+             "unexpected position metadata")
+@@ -167,36 +217,24 @@ def check_build(build):
+     require(integer(base) and base > 0 and base % 64 == 0, "invalid probe alignment")
+     hashes, same_position = set(), {}
+     for pair, layout in [(None, control), *((p, layouts[key(*p)]) for p in PAIRS)]:
+-        require(set(layout) == {"sha256", "other_symbols", "base", "reads", "caller_sha256"}
++        require(set(layout) == {"sha256", "other_symbols", "base", "callers", "reads", "finishes"}
+                 and series.sha256(layout["sha256"]) and layout["sha256"] not in hashes
+-                and series.sha256(layout["other_symbols"]) and set(layout["reads"]) == set(SIZES),
+-                "invalid or duplicate layout")
+-        require(isinstance(layout["caller_sha256"], dict)
+-                and set(layout["caller_sha256"]) == set(design.ARMS["bound"])
+-                and all(map(series.sha256, layout["caller_sha256"].values())), "invalid caller hashes")
++                and series.sha256(layout["other_symbols"]), "invalid or duplicate layout")
+         hashes.add(layout["sha256"])
+-        if pair:
+-            require(integer(layout["base"]) and layout["base"] == base
+-                    and layout["other_symbols"] == first["other_symbols"], "surrounding symbols moved")
+-            require(layout["caller_sha256"] == first["caller_sha256"], "timed probe caller changed")
+-        for i, (arm, size) in enumerate(SIZES.items()):
+-            r, ref = layout["reads"][arm], control["reads"][arm]
+-            require(set(r) == {"symbol", "address", "size", "sha256", "normalized", "rip_targets",
+-                               "loop_offset", "loop_size", "loop_sha256"}
+-                    and integer(r["address"]) and r["address"] > 0
+-                    and integer(r["size"]) and r["size"] == size
+-                    and re.fullmatch(r"_R\w+", r["symbol"]) and r["symbol"] == ref["symbol"]
+-                    and series.sha256(r["sha256"]) and series.sha256(r["normalized"])
+-                    and r["normalized"] == ref["normalized"] and len(r["rip_targets"]) == 12
+-                    and all(map(integer, r["rip_targets"])) and integer(r["loop_offset"])
+-                    and r["loop_offset"] == LOOP_OFFSET and integer(r["loop_size"])
+-                    and r["loop_size"] == len(LOOPS[arm]) and r["loop_sha256"] == sha(LOOPS[arm]),
+-                    f"wrong {arm} read body or loop")
+-            if pair:
+-                require(r["address"] == base + i*1024 + pair[i]
+-                        and r["rip_targets"] == first["reads"][arm]["rip_targets"]
+-                        and same_position.setdefault((arm, pair[i]), r["sha256"]) == r["sha256"],
+-                        f"incorrect {arm} position or relocation")
++        check_functions(layout, control)
++        if pair is None:
++            continue
++        require(integer(layout["base"]) and layout["base"] == base
++                and layout["other_symbols"] == first["other_symbols"], "surrounding symbols moved")
++        require(layout["reads"] == first["reads"] and layout["finishes"] == first["finishes"]
++                and all(layout["callers"][arm] == first["callers"][arm] for arm in ARMS if arm not in MOVED),
++                "fixed timed function changed")
++        for i, arm in enumerate(MOVED):
++            caller = layout["callers"][arm]
++            require(caller["address"] == base + i*SLOT + pair[i]
++                    and caller["targets"] == first["callers"][arm]["targets"]
++                    and same_position.setdefault((arm, pair[i]), caller["sha256"]) == caller["sha256"],
++                    f"incorrect {arm} position or relocation")
+
+
+ def link(root, args):
+@@ -211,7 +249,7 @@ def link(root, args):
+     before = list(map(file_hash, objects))
+     require(any(p.suffix == ".o" for p in objects) and before == expected["inputs"], "link inputs changed")
+     subprocess.run(["cc", *args], check=True)
+-    require(file_hash(exe) == expected["outputs"]["normal"], "normal link differs from bound release")
++    require(file_hash(exe) == expected["outputs"]["normal"], "normal link differs from isolated release")
+     control = inspect(exe)
+     layouts = {}
+     for a, b in PAIRS:
+@@ -257,13 +295,13 @@ def compile_positions(root, source):
+         command += ["--extern", f"{name}={lib}"]
+     subprocess.run([*command, "-C", f"linker={wrapper}", series.HERE/"series.rs",
+                     "-o", root/"read_series"], check=True)
+-    require(identity(root)["release"] == record == series.identity(source), "bound release changed")
++    require(identity(root)["release"] == record == series.identity(source), "isolated release changed")
+
+
+ def verify(root, source=None):
+     build = identity(root)
+     if source is not None:
+-        require(series.identity(source) == build["release"], "wrong bound release")
++        require(series.identity(source) == build["release"], "wrong isolated release")
+     require(inspect(root/"read_series") == build["control"], "wrong normal link audit")
+     for pair in PAIRS:
+         require(inspect(binary(root, *pair)) == build["layouts"][key(*pair)], "wrong position audit")
+@@ -285,7 +323,7 @@ def main():
+         compile_positions(root, source)
+     else:
+         verify(root, source)
+-    print("Verified normal link and 16 read_series positions")
++    print("Verified normal link and 16 timed caller positions")
+
+
+ if __name__ == "__main__":
+diff --git a/bench/applications/first_read/test_position.py b/bench/applications/first_read/test_position.py
+index dea9abf..d4731cf 100644
+--- a/bench/applications/first_read/test_position.py
++++ b/bench/applications/first_read/test_position.py
+@@ -1,4 +1,4 @@
+-"""Balance, paired timing and replay of the read-function placement experiment."""
++"""Balance, paired timing and replay of the caller placement experiment."""
+ from collections import Counter, defaultdict
+ import csv
+ import gzip
+@@ -21,9 +21,9 @@ class Position(unittest.TestCase):
+             for index, (left, right) in enumerate(zip(group[::2], group[1::2])):
+                 self.assertEqual(left["block"], block)
+                 self.assertEqual(left["mode"], "time" if block else "diag")
+-                self.assertEqual({left["arm"], right["arm"]}, {"ordered", "bound"})
++                self.assertEqual({left["arm"], right["arm"]}, {"ordered", "matched-ro"})
+                 self.assertEqual(left, dict(right, arm=left["arm"]))
+-                pair = left["ordered_offset"], left["bound_offset"]
++                pair = left["ordered_offset"], left["matched_ro_offset"]
+                 seen.add(pair)
+                 if block:
+                     places[pair].append(index+1)
+@@ -36,25 +36,21 @@ class Position(unittest.TestCase):
+         for axis in (0, 1):
+             self.assertEqual(sorted(Counter(k[axis] for k, v in places.items() if 1 in v).values()), [3]*4)
+
++    def test_reject_previous_stage(self):
++        with patch.object(series, "ARMS", ("ordered", "wide", "both", "early-one", "bound", "bound-one")):
++            with self.assertRaisesRegex(ValueError, "isolated series"):
++                position.check_stage()
++
+     def test_paired_report(self):
+-        # Use the full diagnostic and timed schemas when run in the prepared tree.
+-        if "bound" in series.ARMS:
+-            rows = {(arm, mode): make(arm) for arm in position.ARMS
+-                    for mode, make in (("time", test_series.timed), ("diag", test_series.diagnostic))}
+-        else:
+-            cases = [(f"log-{k}-{n}",) for n in (4, 64) for k in ("first", "middle", "last", "cycle", "miss")]
+-            self.enterContext(patch.object(series, "LOG_CASES", cases, create=True))
+-            self.enterContext(patch.object(position, "check_stage"))
+-            self.enterContext(patch.object(series, "check"))
+-            rows = {(arm, mode): [dict(case=name, requests=1000) for name, in cases]
+-                    for arm in position.ARMS for mode in ("time", "diag")}
++        rows = {(arm, mode): make(arm) for arm in position.ARMS
++                for mode, make in (("time", test_series.timed), ("diag", test_series.diagnostic))}
+         samples = []
+         for i, job in enumerate(position.jobs()):
+             arm, block = job["arm"], job["block"]
+             data = rows[arm, job["mode"]]
+             if block:
+-                ns = 1000 * (block**2 + job["ordered_offset"] if arm == "ordered" else block + job["bound_offset"])
+-                a, b = job["ordered_offset"], job["bound_offset"]
++                a, b = job["ordered_offset"], job["matched_ro_offset"]
++                ns = 1000 * (block**2 + a if arm == "ordered" else block + b)
+                 special = 1000 * (200 - 2*a + b if arm == "ordered" else 200 + a - 2*b)
+                 data = [dict(row, elapsed_ns=special if row.get("case") == "log-first-4" else ns) for row in data]
+             samples.append(dict(job=job, rows=data, start=i*10**7, end=(i+1)*10**7))
+@@ -62,10 +58,12 @@ class Position(unittest.TestCase):
+         comparisons, blocks = (list(csv.DictReader(tables[name].decode().splitlines()))
+                                for name in ("comparisons.csv", "blocks.csv"))
+         self.assertEqual((len(comparisons), len(blocks)), (160, 1920))
+-        primary = next(row for row in comparisons if row["case"] == "log-last-64"
+-                       and row["ordered_offset"] == row["bound_offset"] == "0")
++        self.assertEqual({row["case"] for row in comparisons},
++                         {f"log-{kind}-{n}" for kind in ("first", "middle", "last", "cycle", "miss") for n in (4, 64)})
++        primary = next(row for row in comparisons if row["case"] == "log-middle-4"
++                       and row["ordered_offset"] == row["matched_ro_offset"] == "0")
+         self.assertEqual([float(primary[k]) for k in ("speed", "speed_low", "speed_high", "speed_wins",
+-                                                     "ordered_ns", "bound_ns")], [6.5, 3, 10, 11, 42.5, 6.5])
++                                                     "ordered_ns", "matched_ro_ns")], [6.5, 3, 10, 11, 42.5, 6.5])
+         contrasts = list(csv.DictReader(tables["contrasts.csv"].decode().splitlines()))
+         keys = ("case", "moved", "measured", "fixed_offset", "offset")
+         self.assertEqual(len(contrasts), 480)
+@@ -90,8 +88,15 @@ class Position(unittest.TestCase):
+             if row["case"] == "log-first-4":
+                 continue
+             self.assertEqual(float(row["ordered_ns"]), int(row["block"])**2 + int(row["ordered_offset"]))
+-            self.assertEqual(float(row["bound_ns"]), int(row["block"]) + int(row["bound_offset"]))
++            self.assertEqual(float(row["matched_ro_ns"]), int(row["block"]) + int(row["matched_ro_offset"]))
++        for index, case in ((0, 0), (1, 18), (32, 23)):
++            sample = samples[index]
++            changed = sample["rows"].copy()
++            changed[case] = dict(changed[case], checksum=changed[case]["checksum"] + 1)
++            with self.assertRaises(ValueError):
++                position.report([*samples[:index], dict(sample, rows=changed), *samples[index+1:]])
+         for invalid in (samples[1:], [samples[0], *samples], [dict(samples[0], end=0), *samples[1:]],
++                        [dict(samples[0], job=dict(samples[0]["job"], matched_ro_offset=16)), *samples[1:]],
+                         [samples[0], dict(samples[1], start=1), *samples[2:]],
+                         [*samples[:32], dict(samples[32], end=samples[32]["start"]+1), *samples[33:]]):
+             with self.assertRaises(ValueError):
+@@ -102,7 +107,6 @@ class Position(unittest.TestCase):
+         out = root/"record"
+         env = dict(ok=True, errors=[], product="HX90", boot="private-boot", kernel="6.1", affinity=[0],
+                    clocksource="hpet", isolated=series.hx90.WORKERS, smt_active="0", policies={"6": series.hx90.TARGET})
+-        self.enterContext(patch.object(position, "check_stage"))
+         link = self.enterContext(patch(__package__+".position_link", create=True))
+         release = position.seal({"source": "a"*64})
+         link.identity.return_value = {"release": release}
+diff --git a/bench/applications/first_read/test_position_link.py b/bench/applications/first_read/test_position_link.py
+index 73cae1f..8032300 100644
+--- a/bench/applications/first_read/test_position_link.py
++++ b/bench/applications/first_read/test_position_link.py
+@@ -6,21 +6,32 @@ import unittest
+ from unittest.mock import patch
+
+ from ..records import digest, encode, file_hash, seal
+-from . import design, position_link as link, release, series
++from . import position_link as link, release, series
++
++
++def body(pc, size, count, kind):
++    return dict(address=pc, size=size, sha256=digest(pc), normalized=digest(kind),
++                targets=list(range(100, 100+count)))
+
+
+ def layout(a, b, control=False):
+     label = "normal" if control else link.key(a, b)
+     base = 4096 if control else 12288
+-    reads = {}
+-    for i, (arm, offset) in enumerate((("ordered", a), ("bound", b))):
+-        pc = base+1024*i+offset
+-        reads[arm] = dict(symbol="_R"+arm, address=pc, size=link.SIZES[arm], sha256=digest(pc),
+-                          normalized=digest(arm), rip_targets=list(range(12)), loop_offset=128,
++    callers, reads, finishes = {}, {}, {}
++    for i, (arm, size) in enumerate(link.SIZES.items()):
++        reads[arm] = dict(**body(50000+1024*i, size, 12, arm), loop_offset=128,
+                           loop_size=23, loop_sha256=link.sha(link.LOOPS[arm]))
++    for i, arm in enumerate(link.ARMS):
++        pc = {"ordered": base+a, "matched-ro": base+3072+b}.get(arm, 30000+i*3072)
++        finishes[arm] = body(60000+2048*i, 1139, 23, "finish")
++        caller = dict(**body(pc, 2629, 19, "probe"), symbol=f"_Rprobe{i}")
++        for j in (3, 9):
++            caller["targets"][j] = reads[link.READ_GROUP[arm]]["address"]
++        for j in (4, 11):
++            caller["targets"][j] = finishes[arm]["address"]
++        callers[arm] = caller
+     return dict(base=None if control else base, other_symbols=digest(base),
+-                sha256=link.sha(label.encode()), reads=reads,
+-                caller_sha256={arm: digest([base, arm]) for arm in design.ARMS["bound"]})
++                sha256=link.sha(label.encode()), reads=reads, callers=callers, finishes=finishes)
+
+
+ def fixture():
+@@ -50,8 +61,8 @@ class PositionLink(unittest.TestCase):
+             lambda r: r["inputs_before"].clear(),
+             lambda r: r["inputs_after"].clear(),
+             lambda r: r["control"].update(sha256=digest("different")),
+-            lambda r: r["control"]["caller_sha256"].pop("wide"),
+-            lambda r: r["layouts"]["0-0"]["caller_sha256"].update(bound=digest("changed")),
++            lambda r: r["control"]["callers"].pop("matched"),
++            lambda r: r["layouts"]["0-0"]["callers"]["ordered-ro"].update(sha256=digest("changed")),
+             lambda r: r["layouts"]["16-32"].update(base=12352),
+             lambda r: r["layouts"]["16-32"].update(other_symbols=digest("moved")),
+             lambda r: r["layouts"]["16-32"].update(sha256=r["layouts"]["32-16"]["sha256"]),
+@@ -60,14 +71,35 @@ class PositionLink(unittest.TestCase):
+             change(bad)
+             with self.assertRaises(ValueError):
+                 link.check_build(bad)
+-        for field, value in dict(address=12336, size=765, loop_offset=192, loop_size=22,
+-                                 symbol="_Rother", sha256=digest(0), normalized=digest(1),
+-                                 loop_sha256=digest(2), rip_targets=[1]*12).items():
++        for kind, arm, fields in (
++            ("callers", "ordered", dict(address=12336, size=2628, symbol="_Rother",
++                                        sha256=digest(1), normalized=digest(2))),
++            ("callers", "matched-ro", dict(address=12320, size=2630, sha256=digest(3))),
++            ("finishes", "ordered", dict(address=40000, size=1138, normalized=digest(4))),
++            ("finishes", "matched", dict(sha256=digest(5))),
++            ("reads", "ordered", dict(address=40000, size=765, loop_offset=192,
++                                      loop_size=22, loop_sha256=digest(6), sha256=digest(7))),
++            ("reads", "matched-ro", dict(address=40000, normalized=digest(8))),
++        ):
++            for field, value in fields.items():
++                bad = deepcopy(build)
++                bad["layouts"]["16-32"][kind][arm][field] = value
++                with self.subTest(kind=kind, arm=arm, field=field), self.assertRaises(ValueError):
++                    link.check_build(bad)
++        for site in (0, 3, 4, 7, 9, 11, 18):
+             bad = deepcopy(build)
+-            bad["layouts"]["16-32"]["reads"]["ordered"][field] = value
+-            with self.subTest(field=field), self.assertRaises(ValueError):
++            bad["layouts"]["16-32"]["callers"]["ordered"]["targets"][site] += 1
++            with self.subTest(site=site), self.assertRaises(ValueError):
+                 link.check_build(bad)
+
++    def test_targets_must_match_even_if_every_layout_agrees(self):
++        for site in (3, 4, 9, 11):
++            build = fixture()
++            for item in build["layouts"].values():
++                item["callers"]["matched-ro"]["targets"][site] = item["callers"]["ordered"]["targets"][site]
++            with self.subTest(site=site), self.assertRaisesRegex(ValueError, "call sites"):
++                link.check_build(build)
++
+     def test_link_rejects_different_control_before_first_position(self):
+         with tempfile.TemporaryDirectory() as tmp:
+             root = Path(tmp)
+@@ -104,7 +136,14 @@ class PositionLink(unittest.TestCase):
+                 else:
+                     script = exe.with_suffix(".ld")
+                     self.assertEqual(command[-4:], ["-Xlinker", "-T", "-Xlinker", script])
+-                    self.assertEqual(script.read_text().count("KEEP("), 2)
++                    text = script.read_text()
++                    self.assertEqual(text.count("KEEP("), 2)
++                    self.assertIn("KEEP(*(.text._Rprobe0))", text)
++                    self.assertIn("KEEP(*(.text._Rprobe3))", text)
++                    a, b = exe.parent.name.split("-")
++                    self.assertIn(f". += {a};", text)
++                    self.assertIn(f". = __probe_start + 3072 + {b};", text)
++                    self.assertIn(". = __probe_start + 6144;", text)
+                     exe.write_text(exe.parent.name)
+
+             def inspect(exe):
+@@ -124,66 +163,93 @@ class PositionLink(unittest.TestCase):
+                 with self.assertRaisesRegex(ValueError, "script"):
+                     link.identity(root)
+
+-    def test_candidate_calls_must_share_one_timed_read(self):
+-        entries = {}
++    def test_only_exact_timed_specializations_qualify(self):
++        sample = layout(0, 0)
++        entries, names, bodies = {}, {}, {}
+         ss = "stm_backends::wide::ss_stm::"
+         common = f"stm_backends::atomic::Native, {ss}History"
+-        for i, arm in enumerate(design.ARMS["bound"]):
+-            name = f"<series::log_tx::probe::Call<{ss}Bounded<{common}{release.HISTORY[arm]}>, 65>>::run::<64, 64>"
+-            entries[100*i+100] = [(16, name)]
+-        for address, arm, size in ((1000, "ordered", 764), (2000, "wide", 789), (3000, "both", 789)):
+-            name = f"<{ss}Tx<65, 64, 64, {common}{release.HISTORY[arm]}, ()> as stm_spi::Attempt>::read"
+-            entries[address] = [(size, name)]
+-
+-        def instructions(exe, address, size):
+-            target = 1000 if address == 100 else 2000
+-            if exe == "moved" and address != 100:
+-                target = 3000
+-            if exe == "split" and address == 600:
+-                target = 3000
+-            for pc in (address, address+5):
+-                yield pc, b"\xe8"+(target-pc-5).to_bytes(4, "little"), "call", ""
+-
+-            yield address+10, b"\x90", "nop", ""
+-            # A non-read direct call must retain its entire displacement.
+-            extra = 8 if exe == "other" else 7
+-            yield address+11, b"\xe8"+extra.to_bytes(4, "little"), "call", ""
+-
+-        with patch.object(link, "instructions", instructions):
+-            targets, hashes = link.targets("ok", entries)
+-            self.assertEqual(targets, {"ordered": (1000, 764), "bound": (2000, 789)})
+-            expected = link.sha(bytes.fromhex("e800000000 e800000000 90 e807000000"))
+-            self.assertEqual(hashes, dict.fromkeys(design.ARMS["bound"], expected))
+-            self.assertEqual(link.targets("moved", entries)[1], hashes)
+-            self.assertNotEqual(link.targets("other", entries)[1], hashes)
+-            with self.assertRaises(ValueError):
+-                link.targets("split", entries)
+-            entries[2000].append((789, "alias"))
+-            with self.assertRaises(ValueError):
+-                link.targets("ok", entries)
++        tx = f"<{ss}Tx<65, 64, 64, {common}"
++
++        def add(body, name):
++            pc = body["address"]
++            entries[pc] = [(body["size"], name)]
++            bodies[pc] = body
++            if "symbol" in body:
++                names[pc] = [(body["size"], body["symbol"])]
++
++        for arm in link.ARMS:
++            history = release.HISTORY[arm]
++            name = f"<series::log_tx::probe::Call<{ss}Bounded<{common}{history}>, 65>>::run::<64, 64>"
++            add(sample["callers"][arm], name)
++            add(sample["finishes"][arm], f"{tx}{history}, ()>>::finish")
++        for group, owner in (("ordered", "ordered-ro"), ("matched-ro", "matched")):
++            add(sample["reads"][group], f"{tx}{release.HISTORY[owner]}, ()> as stm_spi::Attempt>::read")
++
++        def inspect_body(exe, pc, size, **kwargs):
++            return {k: v for k, v in bodies[pc].items() if k != "symbol"}
++
++        with patch.object(link, "inspect_body", inspect_body):
++            self.assertEqual(link.targets("exe", entries, names),
++                             (sample["callers"], sample["reads"], sample["finishes"]))
++            for pc, [(size, name)] in entries.items():
++                for wrong in ([(size, name+" diagnostic")], [(size+1, name)], [(size, name), (size, "alias")]):
++                    with self.subTest(pc=pc, wrong=wrong), self.assertRaises(ValueError):
++                        link.targets("exe", {**entries, pc: wrong}, names)
++
++    def test_only_moved_symbols_excluded_from_address_digest(self):
++        sample = layout(0, 0)
++        functions = sample["callers"], sample["reads"], sample["finishes"]
++
++        def inspect(probe0=12288, probe3=15360, other=30000, section="1800"):
++            raw = (f"{probe0:x} a45 t _Rprobe0\n{probe3:x} a45 t _Rprobe3\n"
++                   f"{other:x} a45 t _Rprobe1\n").encode()
++            headers = f"  9 .probe {section} 00003000"
++            with (patch.object(link, "targets", return_value=functions),
++                  patch.object(link, "file_hash", return_value=digest(0)),
++                  patch.object(link.subprocess, "check_output", side_effect=[b"", raw, headers])):
++                return link.inspect("exe")
++
++        original = inspect()
++        self.assertEqual(original["base"], 12288)
++        self.assertEqual(inspect(12304, 15408)["other_symbols"], original["other_symbols"])
++        self.assertNotEqual(inspect(other=30100)["other_symbols"], original["other_symbols"])
++        with self.assertRaisesRegex(ValueError, "probe section"):
++            inspect(section="17ff")
+
+     def test_disassembly_and_relative_operands(self):
+         def disassembly(pc):
+             rows = []
+-            for raw in [bytes(128), link.LOOPS["ordered"]]:
+-                rows.append(f"{pc:x}: {raw.hex(' ')} nop")
+-                pc += len(raw)
+-            for _ in range(12):
+-                displacement = (300-pc-6).to_bytes(4, "little", signed=True)
+-                rows.append(f"{pc:x}: ff 15 {displacement.hex(' ')} call *0x0(%rip)")
+-                pc += 6
++            for prefix, op, dest in (("e8", "call", 300), ("48 8d 0d", "lea 0x0(%rip),%rcx", 128),
++                                     ("ff 15", "call *0x0(%rip)", 600)):
++                prefix = bytes.fromhex(prefix)
++                end = pc+len(prefix)+4
++                raw = prefix+(dest-end).to_bytes(4, "little", signed=True)
++                rows.append(f"{pc:x}: {raw.hex(' ')} {op}")
++                pc = end
++            rows.append(f"{pc:x}: 75 e9 jne 0x0")
+             return "\n".join(rows)
+
+         with patch.object(link.subprocess, "check_output") as objdump:
+             objdump.return_value = disassembly(128)
+-            original = link.inspect_read("exe", "ordered", 128, 223)
++            original = link.inspect_body("exe", 128, 20)
+             objdump.return_value = disassembly(512)
+-            moved = link.inspect_read("exe", "ordered", 512, 223)
++            moved = link.inspect_body("exe", 512, 20)
+             self.assertNotEqual(original["sha256"], moved["sha256"])
+             self.assertEqual(original["normalized"], moved["normalized"])
+-            self.assertEqual(moved["rip_targets"], [300]*12)
+-            for start, size in ((511, 223), (512, 224)):
++            self.assertEqual(moved["normalized"], link.sha(bytes.fromhex(
++                "e800000000 488d0d00000000 ff1500000000 75e9")))
++            self.assertEqual(moved["targets"], [300, 128, 600])
++            for start, size in ((511, 20), (512, 21)):
+                 with self.assertRaises(ValueError):
+-                    link.inspect_read("exe", "ordered", start, size)
+-            with self.assertRaises(ValueError):
+-                link.inspect_read("exe", "bound", 512, 223)
++                    link.inspect_body("exe", start, size)
++            objdump.return_value = disassembly(512).replace("48 8d", "48 8b")
++            with self.assertRaisesRegex(ValueError, "RIP-relative"):
++                link.inspect_body("exe", 512, 20)
++
++    def test_read_loop_bytes(self):
++        code = bytes(128)+link.LOOPS["ordered"]
++        with patch.object(link, "instructions", return_value=[(512, code, "nop", "")]):
++            read = link.inspect_body("exe", 512, len(code), read="ordered")
++            self.assertEqual(read["loop_size"], 23)
++            with self.assertRaisesRegex(ValueError, "loop"):
++                link.inspect_body("exe", 512, len(code), read="matched-ro")

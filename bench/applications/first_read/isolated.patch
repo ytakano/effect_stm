@@ -1,0 +1,174 @@
+diff --git a/crates/stm-bench/examples/ss_search/short.rs b/crates/stm-bench/examples/ss_search/short.rs
+index d338e05..30822fd 100644
+--- a/crates/stm-bench/examples/ss_search/short.rs
++++ b/crates/stm-bench/examples/ss_search/short.rs
+@@ -504,14 +504,13 @@ fn verify_short_trial_labels_and_read_one() {
+     check_trial(&row, None).unwrap();
+     check_trial(&row, Some(Trial::Ordered)).unwrap();
+-    assert!(check_trial(&row, Some(Trial::Wide)).is_err());
++    assert!(check_trial(&row, Some(Trial::Matched)).is_err());
+     row.reuse = "matched".into();
+     assert!(check_trial(&row, None).is_err());
+-    for (trial, label) in [
+-        (Trial::Wide, "wide"),
+-        (Trial::Both, "both"),
+-        (Trial::EarlyOne, "early-one"),
+-        (Trial::Bound, "bound"),
+-        (Trial::BoundOne, "bound-one"),
++    for (trial, label, reuse) in [
++        (Trial::Matched, "matched", "matched"),
++        (Trial::OrderedRo, "ordered-ro", "off"),
++        (Trial::MatchedRo, "matched-ro", "matched"),
+     ] {
++        row.reuse = reuse.into();
+         row.trial = Some(trial);
+         assert!(check_trial(&row, None).is_err());
+@@ -524,5 +523,5 @@ fn verify_short_trial_labels_and_read_one() {
+     row.reuse = "off".into();
+     row.effective_ordered = false;
+-    check_trial(&row, Some(Trial::BoundOne)).unwrap();
++    check_trial(&row, Some(Trial::MatchedRo)).unwrap();
+     row.build_reuse = "matched".into();
+     assert!(check_trial(&row, None).is_err());
+diff --git a/crates/stm-bench/src/first_study.rs b/crates/stm-bench/src/first_study.rs
+index f5ad109..3a549a4 100644
+--- a/crates/stm-bench/src/first_study.rs
++++ b/crates/stm-bench/src/first_study.rs
+@@ -10,9 +10,7 @@ use stm_backends::{
+ pub(crate) enum Trial {
+     Ordered,
+-    Wide,
+-    Both,
+-    EarlyOne,
+-    Bound,
+-    BoundOne,
++    Matched,
++    OrderedRo,
++    MatchedRo,
+ }
+
+@@ -41,9 +39,7 @@ impl Trial {
+         match value {
+             "ordered" => Ok(Self::Ordered),
+-            "wide" => Ok(Self::Wide),
+-            "both" => Ok(Self::Both),
+-            "early-one" => Ok(Self::EarlyOne),
+-            "bound" => Ok(Self::Bound),
+-            "bound-one" => Ok(Self::BoundOne),
++            "matched" => Ok(Self::Matched),
++            "ordered-ro" => Ok(Self::OrderedRo),
++            "matched-ro" => Ok(Self::MatchedRo),
+             _ => anyhow::bail!("invalid EFFECT_STM_TRIAL {value:?}"),
+         }
+@@ -56,14 +52,12 @@ impl Trial {
+         match self {
+             Self::Ordered => "ordered",
+-            Self::Wide => "wide",
+-            Self::Both => "both",
+-            Self::EarlyOne => "early-one",
+-            Self::Bound => "bound",
+-            Self::BoundOne => "bound-one",
++            Self::Matched => "matched",
++            Self::OrderedRo => "ordered-ro",
++            Self::MatchedRo => "matched-ro",
+         }
+     }
+
+     pub(crate) fn reuse(self, grouped: bool) -> &'static str {
+-        if !grouped && self != Self::Ordered {
++        if !grouped && matches!(self, Self::Matched | Self::MatchedRo) {
+             "matched"
+         } else {
+@@ -80,9 +74,7 @@ macro_rules! dispatch {
+         match $trial {
+             Trial::Ordered => $run::<TrialSs<false, false>>($($arg),+),
+-            Trial::Wide => $run::<TrialSs<true, true, true, true>>($($arg),+),
+-            Trial::Both => $run::<TrialSs<true, true, true, true, true>>($($arg),+),
+-            Trial::EarlyOne => $run::<TrialSs<true, true, true, true, true, false, true>>($($arg),+),
+-            Trial::Bound => $run::<TrialSs<true, true, true, true, false, false, false, true>>($($arg),+),
+-            Trial::BoundOne => $run::<TrialSs<true, true, true, true, true, false, false, true>>($($arg),+),
++            Trial::Matched => $run::<TrialSs<true, false>>($($arg),+),
++            Trial::OrderedRo => $run::<TrialSs<false, false, false, false, false, false, false, true>>($($arg),+),
++            Trial::MatchedRo => $run::<TrialSs<true, false, false, false, false, false, false, true>>($($arg),+),
+         }
+     }};
+@@ -99,27 +91,13 @@ fn each_label_selects_its_backend_and_grouped_controls_are_off() {
+     for (label, id, reuse) in [
+         ("ordered", TypeId::of::<TrialSs<false, false>>(), "off"),
++        ("matched", TypeId::of::<TrialSs<true, false>>(), "matched"),
+         (
+-            "wide",
+-            TypeId::of::<TrialSs<true, true, true, true>>(),
+-            "matched",
+-        ),
+-        (
+-            "both",
+-            TypeId::of::<TrialSs<true, true, true, true, true>>(),
+-            "matched",
+-        ),
+-        (
+-            "early-one",
+-            TypeId::of::<TrialSs<true, true, true, true, true, false, true>>(),
+-            "matched",
+-        ),
+-        (
+-            "bound",
+-            TypeId::of::<TrialSs<true, true, true, true, false, false, false, true>>(),
+-            "matched",
++            "ordered-ro",
++            TypeId::of::<TrialSs<false, false, false, false, false, false, false, true>>(),
++            "off",
+         ),
+         (
+-            "bound-one",
+-            TypeId::of::<TrialSs<true, true, true, true, true, false, false, true>>(),
++            "matched-ro",
++            TypeId::of::<TrialSs<true, false, false, false, false, false, false, true>>(),
+             "matched",
+         ),
+@@ -152,5 +130,11 @@ fn each_label_selects_its_backend_and_grouped_controls_are_off() {
+         "joint",
+         "tail",
+-        "matched",
++        "wide",
++        "both",
++        "early-one",
++        "bound",
++        "bound-one",
++        "ordered_ro",
++        "matched_ro",
+         "early",
+         "boundone",
+diff --git a/crates/stm-bench/src/stamp.rs b/crates/stm-bench/src/stamp.rs
+index bea2a31..70769aa 100644
+--- a/crates/stm-bench/src/stamp.rs
++++ b/crates/stm-bench/src/stamp.rs
+@@ -727,12 +727,10 @@ fn trial_metadata_requires_the_actual_backend_and_supported_application() {
+             record_backend(&mut details, trial_coverage(&case).unwrap());
+             check_trial(&case, &details, None).unwrap();
+-            assert!(check_trial(&case, &details, Some(Trial::Both)).is_err());
++            assert!(check_trial(&case, &details, Some(Trial::Matched)).is_err());
+             for (trial, label, reuse) in [
+                 (Trial::Ordered, "ordered", "off"),
+-                (Trial::Wide, "wide", "matched"),
+-                (Trial::Both, "both", "matched"),
+-                (Trial::EarlyOne, "early-one", "matched"),
+-                (Trial::Bound, "bound", "matched"),
+-                (Trial::BoundOne, "bound-one", "matched"),
++                (Trial::Matched, "matched", "matched"),
++                (Trial::OrderedRo, "ordered-ro", "off"),
++                (Trial::MatchedRo, "matched-ro", "matched"),
+             ] {
+                 record_trial(&mut details, trial, grouped);
+@@ -745,8 +743,8 @@ fn trial_metadata_requires_the_actual_backend_and_supported_application() {
+                 check_trial(&case, &details, Some(trial)).unwrap();
+                 check_trial(&case, &details, None).unwrap();
+-                let other = if trial == Trial::EarlyOne {
+-                    Trial::BoundOne
++                let other = if trial == Trial::MatchedRo {
++                    Trial::Matched
+                 } else {
+-                    Trial::EarlyOne
++                    Trial::MatchedRo
+                 };
+                 assert!(check_trial(&case, &details, Some(other)).is_err());

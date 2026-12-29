@@ -1,0 +1,260 @@
+diff --git a/bench/applications/reuse/short_layout.py b/bench/applications/reuse/short_layout.py
+index 99457e3..d928beb 100644
+--- a/bench/applications/reuse/short_layout.py
++++ b/bench/applications/reuse/short_layout.py
+@@ -18,12 +18,13 @@ from bench.applications.records import decode, encode, file_hash, fixed, require
+
+ LAYOUTS = ("original", "normal", "layout17", "layout43")
+ CASES = ("hot-inc", "private-inc", "read8")
+-VARIANTS = ("ordered", "matched", "single", "control")
+-BINARY = dict(ordered="ordered", matched="matched", single="matched", control="ordered")
+-PAIRS = (("ordered", "control"), ("ordered", "matched"), ("ordered", "single"), ("matched", "single"))
++VARIANTS = ("ordered", "generated", "single", "control")
++BINARY = dict(ordered="ordered", generated="ordered", single="matched", control="ordered")
++PAIRS = (("ordered", "control"), ("ordered", "generated"), ("ordered", "single"), ("generated", "single"))
+ COLUMNS = ("layout", "case", "block", "order", "retries", "left", "right", "first", "left_ns", "right_ns", "speed")
+ SUMMARY = ("layout", "case", "left", "right", "speed", "wins")
+-SETTINGS = dict(controller=0, cpu=2, workers=1, calls=200_000, engine="ss", mode="none", blocks=16)
++SETTINGS = dict(controller=0, cpu=2, workers=1, calls=200_000, mode="none", blocks=16)
++ENGINES = {"ss": "ss-stm-64", "ss-grouped": "ss-stm-grouped-64"}
+
+
+ def schedule():
+@@ -61,7 +62,7 @@ def from_csv(path):
+             yield int(row["retries"]), times
+
+
+-def from_raw(path):
++def from_raw(path, engine):
+     end = 0
+     with path.open() as stream:
+         for layout, case, block, order in schedule():
+@@ -70,9 +71,10 @@ def from_raw(path):
+                 for name in order:
+                     item = decode(next(stream, ""))
+                     row = item.pop("row")
+-                    plan, i = trial(layout, case, block, order, name)
++                    plan, i = trial(layout, case, block, order, name, engine)
+                     require(item == dict(layout=layout, case=case, block=block, retry=retry, variant=name)
+                             and row["job"] == plan["jobs"][i] and row["id"] == f'{plan["checksum"]}:{i}'
++                            and (not row["data"] or row["data"]["engine"] == ENGINES[engine])
+                             and end <= row["start"] < row["end"], "wrong raw trial")
+                     end = row["end"]
+                     if row["code"] == 0:
+@@ -94,12 +96,13 @@ def check_builds(builds):
+         require(len({builds[k][variant] for k in LAYOUTS[1:]}) == 3, "duplicate layout")
+
+
+-def check(output):
++def check(output, engine):
+     record = unseal(decode((output / "provenance.json").read_bytes()))
+-    require(record["settings"] == SETTINGS and record["driver"] == file_hash(__file__), "wrong study")
++    require(engine in ENGINES and record["settings"] == dict(SETTINGS, engine=engine)
++            and record["driver"] == file_hash(__file__), "wrong study")
+     check_builds(record["binaries"])
+     raw = output / "raw.jsonl"
+-    expected = tables(from_raw(raw) if raw.exists() else from_csv(output / "blocks.csv"))
++    expected = tables(from_raw(raw, engine) if raw.exists() else from_csv(output / "blocks.csv"))
+     for name, data in expected.items():
+         require((output / name).read_bytes() == data, f"changed {name}")
+     require(set(record["files"]) == {*expected, "raw.jsonl"}, "wrong file list")
+@@ -110,27 +113,27 @@ def check(output):
+
+
+ def release(build, layout, name):
+-    return (build / "single" if name == "single" else build) / layout
++    return (build / name if name in ("generated", "single") else build) / layout
+
+
+-def identity(build, modules):
+-    return dict(settings=SETTINGS, driver=file_hash(__file__),
++def identity(build, modules, engine):
++    return dict(settings=dict(SETTINGS, engine=engine), driver=file_hash(__file__),
+                 sources={m.__name__: file_hash(m.__file__) for m in modules},
+                 binaries={layout: {v: file_hash(release(build, layout, v) / "bin" / BINARY[v] / "ss_search")
+                                    for v in VARIANTS[:-1]} for layout in LAYOUTS})
+
+
+-def trial(layout, case, block, order, name):
++def trial(layout, case, block, order, name, engine):
+     binary = BINARY[name]
+     comparison = "ordered-aa" if binary == "ordered" else binary
+-    spec = dict(work=case, engine="ss", mode="none", workers=1)
++    spec = dict(work=case, engine=engine, mode="none", workers=1)
+     jobs = [dict(side=side, variant=v, rep=block, spec=spec)
+             for side, v in (("left", "ordered"), ("right", binary))]
+     plan = seal(dict(stage="short", comparison=comparison, layout=layout, order=order, label=name, jobs=jobs))
+     return plan, int(name != "ordered")
+
+
+-def collect(build, raw, paired, fd):
++def collect(build, raw, paired, fd, engine):
+     verified = defaultdict(list)
+     end = 0
+     for layout, case, block, order in schedule():
+@@ -138,7 +141,7 @@ def collect(build, raw, paired, fd):
+             rows, valid = {}, True
+             for name in order:
+                 require(os.sched_getaffinity(0) == {0}, "pin controller to CPU 0")
+-                plan, i = trial(layout, case, block, order, name)
++                plan, i = trial(layout, case, block, order, name, engine)
+                 row = paired.short(release(build, layout, name), plan, i, fd)
+                 raw.write(encode(dict(layout=layout, case=case, block=block, retry=retry,
+                                       variant=name, row=row)) + "\n")
+@@ -158,31 +161,32 @@ def collect(build, raw, paired, fd):
+         paired.verify_clocks(root, dict(stage="short", jobs=[r["job"] for r in rows]), rows)
+
+
+-def run(build, output):
++def run(build, output, engine):
+     from bench.applications.optimization import paired
+     from bench.stamp import runner, schedule as stamp
+
+     require(Path(paired.__file__).resolve() == Path.cwd() / "bench/applications/optimization/paired.py"
+             and getattr(stamp, "REUSE", {}).get("matched") == ("ordered", "matched")
++            and engine in ENGINES and paired.ENGINES[engine] == ENGINES[engine]
+             and paired.CALLS == SETTINGS["calls"] and paired.matrix.CPUS[0] == SETTINGS["cpu"],
+             "run with the phase screen source on PYTHONPATH")
+     runner.MEASUREMENT_LOCK = Path(os.environ["REUSE_ROOT"]).resolve() / "results/applications/.measurement.lock"
+     modules = paired, runner, stamp, confirm
+     with runner.measurement_lock():
+-        before = identity(build, modules)
++        before = identity(build, modules, engine)
+         check_builds(before["binaries"])
+         settings = fixed(paired.environment())
+         output.mkdir(parents=True)
+         with (output / "raw.jsonl").open("x") as raw:
+-            results = tables(collect(build, raw, paired, runner.PASS_FDS[0]))
++            results = tables(collect(build, raw, paired, runner.PASS_FDS[0], engine))
+         require(fixed(paired.environment()) == settings and os.sched_getaffinity(0) == {0}
+-                and identity(build, modules) == before, "changed environment, source or binary")
++                and identity(build, modules, engine) == before, "changed environment, source or binary")
+     for name, data in results.items():
+         (output / name).write_bytes(data)
+     files = {name: file_hash(output / name) for name in (*results, "raw.jsonl")}
+     record = seal(dict(before, environment=settings, files=files))
+     (output / "provenance.json").write_text(encode(record) + "\n")
+-    check(output)
++    check(output, engine)
+
+
+ if __name__ == "__main__":
+@@ -190,10 +194,11 @@ if __name__ == "__main__":
+     commands = parser.add_subparsers(dest="command", required=True)
+     live = commands.add_parser("run")
+     live.add_argument("build", type=Path)
+-    live.add_argument("output", type=Path)
+-    commands.add_parser("check").add_argument("output", type=Path)
++    for command in (live, commands.add_parser("check")):
++        command.add_argument("output", type=Path)
++        command.add_argument("--engine", choices=ENGINES, required=True)
+     args = parser.parse_args()
+     if args.command == "run":
+-        run(args.build, args.output)
++        run(args.build, args.output, args.engine)
+     else:
+-        check(args.output)
++        check(args.output, args.engine)
+diff --git a/bench/applications/reuse/test_short_layout.py b/bench/applications/reuse/test_short_layout.py
+index aceffa7..3d54c11 100644
+--- a/bench/applications/reuse/test_short_layout.py
++++ b/bench/applications/reuse/test_short_layout.py
+@@ -26,11 +26,21 @@ class Layout(unittest.TestCase):
+         self.assertEqual((len(positions), len(neighbors)), (192, 144))
+
+     def test_mock_run_and_replay(self):
++        self.check_mock("ss")
++
++    def test_grouped_run_and_replay(self):
++        self.check_mock("ss-grouped")
++
++    def check_mock(self, engine):
+         root = Path(self.enterContext(TemporaryDirectory()))
++        cell = engine == "ss"
++        other = "ss-grouped" if cell else "ss"
++        times = {root: 100, root / "generated": 120, root / "single": 80}
+         for layout in s.LAYOUTS:
+             for variant in s.VARIANTS[:-1]:
+                 path = (root / "single" / layout / "bin/matched" if variant == "single"
+-                        else root / layout / "bin" / variant)
++                        else root / "generated" / layout / "bin/ordered" if variant == "generated"
++                        else root / layout / "bin/ordered")
+                 path.mkdir(parents=True)
+                 (path / "ss_search").write_text(variant + ("normal" if layout == "original" else layout))
+         output = root / "output"
+@@ -49,30 +59,32 @@ class Layout(unittest.TestCase):
+             self.assertEqual(runner.PASS_FDS, (fd,))
+             calls += 1
+             job = plan["jobs"][i]
++            self.assertEqual(job["spec"]["engine"], engine)
++            if plan["label"] == "generated":
++                self.assertEqual((plan["comparison"], i, job["side"]), ("ordered-aa", 1, "right"))
+             work, variant = job["spec"]["work"], job["variant"]
+             start = calls * 1000
+             mode = "off" if variant == "ordered" else variant
+             name = (folder / "bin" / variant / "ss_search").read_text()
+             self.assertTrue(name.startswith("ordered" if plan["label"] == "control" else plan["label"]))
+-            ns = 80 if folder.parent == root / "single" else {"ordered": 100, "matched": 120}[variant]
++            ns = times[folder.parent]
+             worker = dict(cpu=2, done=200000, conflicts=0, attempts=200000, start=start, end=start+ns)
+             values = list(range(1024)) if work == "read8" else [200000]+[0]*1023
+-            data = dict(records=[worker], engine="ss-stm-64", work=work, workers=1, latency=False,
++            data = dict(records=[worker], engine=paired.ENGINES[engine], work=work, workers=1, latency=False,
+                         elapsed_ns=ns, calls=200000, done=200000, final_values=values, p99_ns=None,
+                         ordered=True, position=True, selective=False, prefetch=False, reread=False,
+-                        index="none", reuse=mode, build_reuse=mode, reuse_min=16, effective_ordered=True,
+-                        effective_reread=False)
++                        index="none", reuse=mode if cell else "off", build_reuse=mode, reuse_min=16,
++                        effective_ordered=cell, effective_reread=False)
+             return dict(job=job, id=f'{plan["checksum"]}:{i}', start=start, end=start+ns, data=data,
+                         code=int(calls == 1), error="Error: uncheckable: clock" if calls == 1 else "")
+
+         with patch.object(paired, "short", side_effect=short):
+-            s.run(root, output)
+-        self.assertEqual((calls, verify.call_count), (772, 8))
++            s.run(root, output, engine)
++        self.assertEqual((calls, verify.call_count), (772, 12))
+         for call in verify.call_args_list:
+             folder, _, group = call.args
+-            separate = folder.parent == root / "single"
+-            self.assertEqual(len(group), 48 if separate else 144)
+-            self.assertTrue(all((r["data"]["elapsed_ns"] == 80) == separate for r in group))
++            self.assertEqual(len(group), 96 if folder.parent == root else 48)
++            self.assertTrue(all(r["data"]["elapsed_ns"] == times[folder.parent] for r in group))
+         builds = s.decode((output / "provenance.json").read_bytes())["binaries"]
+         builds["layout17"]["ordered"] = builds["normal"]["ordered"]
+         with self.assertRaisesRegex(ValueError, "duplicate layout"):
+@@ -80,19 +92,28 @@ class Layout(unittest.TestCase):
+         with (output / "medians.csv").open() as stream:
+             rows = list(csv.DictReader(stream))
+         self.assertEqual(len(rows), 48)
+-        ratios = {(r["left"], r["right"]): (float(r["speed"]), int(r["wins"])) for r in rows}
+-        self.assertEqual(ratios, dict(zip(s.PAIRS, [(1, 0), (5/6, 0), (1.25, 16), (1.5, 16)], strict=True)))
++        expected = {("ordered", "control"): (1, 0), ("ordered", "generated"): (5/6, 0),
++                    ("ordered", "single"): (1.25, 16), ("generated", "single"): (1.5, 16)}
++        ratios = {(r["layout"], r["case"], r["left"], r["right"]): (float(r["speed"]), int(r["wins"]))
++                  for r in rows}
++        self.assertEqual(len(ratios), len(rows), "duplicate median")
++        self.assertEqual(ratios, {(layout, case, *pair): values for layout in s.LAYOUTS
++                                  for case in s.CASES for pair, values in expected.items()})
+         raw = output / "raw.jsonl"
++        with self.assertRaisesRegex(ValueError, "wrong raw trial"):
++            list(s.from_raw(raw, other))
+         with raw.open("a") as stream:
+             stream.write("changed")
+         with self.assertRaises(ValueError):
+-            s.check(output)
++            s.check(output, engine)
+         raw.unlink()
+-        s.check(output)
++        s.check(output, engine)
++        with self.assertRaisesRegex(ValueError, "wrong study"):
++            s.check(output, other)
+         csv_path = output / "blocks.csv"
+         csv_path.write_bytes(csv_path.read_bytes().replace(b"control", b"ordered", 1))
+         with self.assertRaises(ValueError):
+-            s.check(output)
++            s.check(output, engine)
+
+
+ if __name__ == "__main__":

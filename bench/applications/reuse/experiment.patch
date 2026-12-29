@@ -1,0 +1,715 @@
+diff --git a/bench/applications/optimization/paired.py b/bench/applications/optimization/paired.py
+index 5274b5e..8926e3f 100644
+--- a/bench/applications/optimization/paired.py
++++ b/bench/applications/optimization/paired.py
+@@ -8,7 +8,7 @@ import subprocess
+ import sys
+ import time
+
+-from bench.stamp.schedule import READ_FEATURES, READ_OPTIONS
++from bench.stamp.schedule import READ_FEATURES, READ_OPTIONS, REUSE, reuse_variant
+ from ..local import audit, check, matrix, runner
+ from ..records import BASE, decode, encode, file_hash, fixed, require, seal, unseal
+ from ..runner import ROOT, environment, save
+@@ -16,7 +16,7 @@ from . import build
+
+ VARIANTS = ("baseline", "reread", "index")
+ COMPARISONS = ("aa", "reread", "index")
+-SHORT_COMPARISONS = (*COMPARISONS, *READ_FEATURES)
++SHORT_COMPARISONS = (*COMPARISONS, *READ_FEATURES, *REUSE)
+ PREPARE = ("smoke", "verify", "counts", "pilot")
+ MEASURE = ("short", "full", "diagnostic")
+ SEEDS = dict(full=5003, diagnostic=6007)
+@@ -28,6 +28,8 @@ CALLS = 200_000
+ def order(comparison, flip):
+     if comparison == "prepare":
+         sides = [(name, name) for name in VARIANTS]
++    elif comparison in REUSE:
++        sides = list(zip(("left", "right"), REUSE[comparison], strict=True))
+     else:
+         sides = [("left", "baseline"), ("right", "baseline" if comparison == "aa" else comparison)]
+     return sides[::-1] if flip else sides
+@@ -37,7 +39,7 @@ def schedule(comparison, pairs):
+     """Prefixes are invariant under extending the experiment from 12 pairs to 24."""
+     require(comparison in ("prepare", *SHORT_COMPARISONS) and pairs in (12, 24), "unknown plan")
+     prepare = comparison == "prepare"
+-    stages = ("short",) if comparison in READ_FEATURES else MEASURE
++    stages = ("short",) if comparison in READ_FEATURES or comparison in REUSE else MEASURE
+     for stage in PREPARE if prepare else stages:
+         for rep in range(len(matrix.TRIALS[stage]) if prepare else pairs):
+             if stage == "short":
+@@ -153,7 +155,14 @@ def check_short(plan, i, row):
+         return False
+     require(d["engine"] == ENGINES[s["engine"]] and d["work"] == s["work"]
+             and d["workers"] == s["workers"] and d["latency"] is (s["mode"] == "all"), "wrong short build")
+-    check_options(d, job["variant"])
++    if plan["comparison"] in REUSE:
++        cell = s["engine"] == "ss"
++        require(reuse_variant(dict(d, reuse=d["build_reuse"])) == job["variant"]
++                and d["reuse"] == (d["build_reuse"] if cell else "off")
++                and d["effective_reread"] is (cell and d["reread"])
++                and d["effective_ordered"] is cell, "wrong short reuse settings")
++    else:
++        check_options(d, job["variant"])
+     workers = d["records"]
+     n = s["workers"]
+     require(len(workers) == n and d["calls"] == n * CALLS and d["done"] == sum(w["done"] for w in workers),
+diff --git a/bench/applications/reread/build.py b/bench/applications/reread/build.py
+index 3515310..3f4b443 100644
+--- a/bench/applications/reread/build.py
++++ b/bench/applications/reread/build.py
+@@ -15,6 +15,7 @@ HERE = BASE/"reread"
+ PROTOCOL = HERE/"protocol.md"
+ FEATURES = {"baseline": [], **{name: ["stm-backends/"+key] for name, key in
+                                (*schedule.READ_FEATURES.items(), ("reread", "ss-reread"))}}
++FEATURES.update(schedule.REUSE_FEATURES)
+ # The published five-way schedule and its CPU assignments stay fixed.
+ VARIANTS = ("baseline", "selective", "position", "prefetch", "reread")
+ COMPARISONS = ("aa", *VARIANTS[1:])
+diff --git a/bench/applications/reread/quick.py b/bench/applications/reread/quick.py
+index 9bf7084..726c118 100644
+--- a/bench/applications/reread/quick.py
++++ b/bench/applications/reread/quick.py
+@@ -15,8 +15,9 @@ from ..records import decode, digest, file_hash, require, seal, unseal
+ from ..runner import environment
+ from .build import FEATURES, SCREEN
+
+-COMPARISONS = ("aa", *SCREEN)
++COMPARISONS = ("aa", *SCREEN, *schedule.REUSE)
+ STAMP = {
++    "vacation": {("vacation", 1, "ss", 7)},
+     "main": {("labyrinth", 1, "ss", 7)},
+     "scaling": {("labyrinth", 1, "ss", n) for n in schedule.WORKERS},
+     "short": set(),
+@@ -124,8 +125,13 @@ def reserve(directory, paths, binding, probes, inputs, collect):
+         diagnostics[side] = {"ss": rows[0]["details"]}
+     comparison = binding["comparison"]
+     primary = dict(suite="stamp", app="labyrinth", input=1, method="ss", workers=7)
+-    require(comparison == "aa" or aggregate.usable(primary, comparison, diagnostics),
+-            "missing evidence of the selected read optimization")
++    if comparison in schedule.REUSE:
++        for side in stamp.SIDES:
++            require(aggregate.usable(primary, "ordered", {"right": diagnostics[side]}),
++                    "missing ordered reservation path")
++    else:
++        require(comparison == "aa" or aggregate.usable(primary, comparison, diagnostics),
++                "missing evidence of the selected read optimization")
+     return previous
+
+
+@@ -153,11 +159,17 @@ def add_stamp(samples, rows):
+     sides = {row["case"]["pair"]["side"]: row for row in rows}
+     a, b = sides["left"], sides["right"]
+     if timed:
++        for side, row in sides.items():
++            data[side+"_rate"] = row["rate"]
++            for key in ("units", "success", "calls", "limits", "attempts", "conflicts"):
++                data[side+"_"+key] = row["counts"].get(key)
++            data[side+"_input_sha256"] = row["details"]["input_sha256"]
+         data.update(first=c["pair"]["side"], speed=stats.ratio(b["rate"], a["rate"]),
+                     success=stats.fraction_delta(b["counts"], a["counts"], "success", "units"),
+                     limit=stats.fraction_delta(b["counts"], a["counts"], "limits", "calls"))
+     else:
+-        data["p99"] = stats.ratio(b["latency"]["all"]["p99"], a["latency"]["all"]["p99"])
++        aggregate.latency(data, a["latency"]["all"]["p99"], b["latency"]["all"]["p99"],
++                          a["counts"]["calls"], b["counts"]["calls"])
+
+
+ def report(samples, comparison, stage, pairs, only=None):
+@@ -208,6 +220,8 @@ def process(root, directory, options=None):
+     check_probes(probes, settings)
+     binding = dict(comparison=comparison, builds=builds, environment=r.environment(probes),
+                    hx90=settings, plan=digest([options, groups, blocks]))
++    if comparison in schedule.REUSE:
++        binding["preflight"] = file_hash(root/"preflight.json")
+     inputs, samples = {}, defaultdict(lambda: defaultdict(dict))
+     previous = 0
+     if stage in ("main", "scaling"):
+@@ -245,6 +259,7 @@ def process(root, directory, options=None):
+     print(comparison, stage, f'{options["pairs"]} pairs, medians')
+     for row in summaries:
+         print(*row)
++    return samples
+
+
+ def run(root, directory, **options):
+diff --git a/bench/stamp/paired.py b/bench/stamp/paired.py
+index 8160bb0..32f7a22 100644
+--- a/bench/stamp/paired.py
++++ b/bench/stamp/paired.py
+@@ -69,6 +69,12 @@ def check_builds(comparison, builds):
+     left, right = (builds[side] for side in SIDES)
+     for key in ("source_sha256", "generator_sha256", "build"):
+         require(left[key] == right[key], f"different {key}")
++    if comparison in schedule.REUSE:
++        require(tuple(map(schedule.reuse_variant, (left, right))) == schedule.REUSE[comparison],
++                "wrong reuse variants")
++        require((left["binary_sha256"] == right["binary_sha256"]) == (comparison == "ordered-aa"),
++                "wrong reuse binary identity")
++        return
+     require(not left["reread"] and left["index"] == "none", "left must be the baseline")
+     for name in schedule.READ_FEATURES:
+         require(left.get(name) is False and right.get(name) is (name in schedule.READ_OPTIONS.get(comparison, ())),
+@@ -107,7 +113,11 @@ def check_row(row, build):
+     require(details["build_reread"] == build["reread"] and details["build_index"] == build["index"],
+             "different compiled configuration")
+     require(details["reset_calls"] == RESETS[backend][app], "different reset unit")
+-    require(details["reread"] == (build["reread"] and backend == "ss"), "wrong reread setting")
++    if "reuse" in build:
++        require(details["build_reuse"] == build["reuse"] and details["reuse_min"] == build["reuse_min"]
++                and details["reuse"] == (build["reuse"] if backend == "ss" else "off"),
++                "different compiled or effective reuse policy")
++    require(details["reread"] is (build["reread"] and backend == "ss"), "wrong reread setting")
+     for name in schedule.READ_FEATURES:
+         require(details.get("build_" + name) is build[name] and
+                 details.get(name) is (build[name] and backend == "ss"), "wrong read setting")
+@@ -241,6 +251,8 @@ def fixed(report):
+
+
+ def features(build):
++    if build.get("ordered") and "reuse" in build:
++        return schedule.REUSE_FEATURES[schedule.reuse_variant(build)]
+     candidate = schedule.read_variant(build)
+     if candidate:
+         return ["stm-backends/" + schedule.READ_FEATURES[candidate]]
+diff --git a/bench/stamp/schedule.py b/bench/stamp/schedule.py
+index 7b9b823..8d19b4e 100644
+--- a/bench/stamp/schedule.py
++++ b/bench/stamp/schedule.py
+@@ -21,7 +21,25 @@ READ_FEATURES = {"selective": "ss-selective", "position": "ss-position", "prefet
+ # Select one Cargo feature. ss-ordered also enables ss-position in the binary.
+ READ_OPTIONS = {name: {name} for name in READ_FEATURES}
+ READ_OPTIONS["ordered"] = {"position", "ordered"}
+-COMPARISONS = ("aa", "reread", "index", "combined", *READ_FEATURES)
++REUSE = {"ordered-aa": ("ordered", "ordered"), "always": ("ordered", "always"),
++         "capacity": ("ordered", "capacity"), "prefix": ("ordered", "prefix"),
++         "always-capacity": ("always", "capacity"), "always-prefix": ("always", "prefix"),
++         "capacity-prefix": ("capacity", "prefix")}
++REUSE_FEATURES = {"ordered": ["stm-backends/ss-ordered"],
++                  "always": ["stm-backends/ss-ordered", "stm-backends/ss-reread"],
++                  "capacity": ["stm-backends/ss-reuse-capacity"],
++                  "prefix": ["stm-backends/ss-reuse-prefix"]}
++COMPARISONS = ("aa", "reread", "index", "combined", *READ_FEATURES, *REUSE)
++
++
++def reuse_variant(flags):
++    mode = flags["reuse"]
++    if (flags["reuse_min"] != 16 or mode not in ("off", "capacity", "prefix")
++            or flags["index"] != "none" or type(flags["reread"]) is not bool
++            or (flags["reread"] and mode != "off")
++            or any(flags[k] is not (k in READ_OPTIONS["ordered"]) for k in READ_FEATURES)):
++        raise ValueError("invalid ordered reuse build")
++    return "always" if flags["reread"] else "ordered" if mode == "off" else mode
+
+
+ def read_variant(flags):
+diff --git a/crates/stm-backends/Cargo.toml b/crates/stm-backends/Cargo.toml
+index 9350bdf..19d8f72 100644
+--- a/crates/stm-backends/Cargo.toml
++++ b/crates/stm-backends/Cargo.toml
+@@ -22,6 +22,8 @@ ss-reread = ["ss-stm"]
+ ss-selective = ["ss-stm"]
+ ss-position = ["ss-stm"]
+ ss-ordered = ["ss-position"]
++ss-reuse-capacity = ["ss-ordered"]
++ss-reuse-prefix = ["ss-ordered"]
+ ss-loop-prefetch = ["ss-stm"]
+ ss-index-slot = ["version-groups"]
+ ss-index-group = ["version-groups"]
+diff --git a/crates/stm-backends/src/layout.rs b/crates/stm-backends/src/layout.rs
+index 38e4f6b..66a1139 100644
+--- a/crates/stm-backends/src/layout.rs
++++ b/crates/stm-backends/src/layout.rs
+@@ -26,11 +26,7 @@ impl<M> Slot for Entry<M> {
+ }
+
+ pub trait Layout<C> {
+-    #[cfg(any(
+-        feature = "2plsf-bounded",
+-        feature = "version-groups",
+-        feature = "ss-loop-prefetch"
+-    ))]
++    #[cfg(any(feature = "2plsf-bounded", feature = "ss-stm"))]
+     const SEGMENTED: bool;
+
+     fn get<'a>(&'a self, fixed: &'a [C], slot: usize)
+@@ -56,11 +52,7 @@ impl<C> Destinations<C> for &[C] {
+ }
+
+ impl<C> Layout<C> for () {
+-    #[cfg(any(
+-        feature = "2plsf-bounded",
+-        feature = "version-groups",
+-        feature = "ss-loop-prefetch"
+-    ))]
++    #[cfg(any(feature = "2plsf-bounded", feature = "ss-stm"))]
+     const SEGMENTED: bool = false;
+
+     #[inline]
+@@ -115,11 +107,7 @@ impl<C, P: Deref<Target = C>, const W: usize> Destinations<C> for [Option<P>; W]
+ }
+
+ impl<C, G: SegmentGuard<C>> Layout<C> for Segments<G> {
+-    #[cfg(any(
+-        feature = "2plsf-bounded",
+-        feature = "version-groups",
+-        feature = "ss-loop-prefetch"
+-    ))]
++    #[cfg(any(feature = "2plsf-bounded", feature = "ss-stm"))]
+     const SEGMENTED: bool = true;
+
+     #[inline]
+diff --git a/crates/stm-backends/src/lib.rs b/crates/stm-backends/src/lib.rs
+index 2eefc88..0981c72 100644
+--- a/crates/stm-backends/src/lib.rs
++++ b/crates/stm-backends/src/lib.rs
+@@ -16,6 +16,16 @@ pub const SS_SELECTIVE: bool = cfg!(feature = "ss-selective");
+ pub const SS_POSITION: bool = cfg!(feature = "ss-position");
+ /// Link writes to matching observations and skip impossible pending hits.
+ pub const SS_ORDERED: bool = cfg!(feature = "ss-ordered");
++/// Selected fixed-store reuse experiment, even when ss-reread overrides it.
++pub const SS_REUSE_MODE: &str = if cfg!(feature = "ss-reuse-prefix") {
++    "prefix"
++} else if cfg!(feature = "ss-reuse-capacity") {
++    "capacity"
++} else {
++    "off"
++};
++/// Minimum read capacity, also the minimum active log length in prefix mode.
++pub const SS_REUSE_MIN: usize = 16;
+ /// Prepare an ordered prefix of version hints for fixed-store loops.
+ pub const SS_LOOP_PREFETCH: bool = cfg!(feature = "ss-loop-prefetch");
+ /// Experimental grouped index selected for long logs in this build.
+diff --git a/crates/stm-backends/src/ss_stm/tests.rs b/crates/stm-backends/src/ss_stm/tests.rs
+index 9419c8c..be40ebd 100644
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -724,6 +724,112 @@ impl ReadPath {
+     }
+ }
+
++#[test]
++fn reuse_threshold_counts_distinct_observations_and_preserves_explicit_revisits() {
++    fn check<const R: usize>(len: usize, capacity: bool, prefix: bool) {
++        type B = SsStmWithCounters;
++        let db = B::init([7; 17]);
++        let mut scratch = B::scratch::<R, 0>();
++        let automatic = match crate::SS_REUSE_MODE {
++            "prefix" => prefix,
++            "capacity" => capacity,
++            "off" => false,
++            _ => panic!("unknown reuse mode"),
++        };
++        for path in ReadPath::CASES {
++            let mut tx = B::begin(&db, &mut scratch).unwrap();
++            for i in 0..len {
++                assert_eq!(tx.read(i), Ok(7));
++            }
++            for _ in 0..3 {
++                assert_eq!(path.read(&mut tx, 0), Ok(7));
++            }
++            assert_eq!(tx.read_count(), len);
++            tx.commit().unwrap();
++            let d = B::scan_details(&scratch).unwrap();
++            assert_eq!(
++                d.rereads,
++                if automatic || path.reuses_first() {
++                    3
++                } else {
++                    0
++                }
++            );
++            let n = len as u64;
++            assert_eq!(d.revalidate.calls, n + 3 - d.rereads);
++            assert_eq!(d.revalidate.entries, n * (n - 1) / 2 + n * (3 - d.rereads));
++            B::take_counters(&mut scratch).unwrap();
++        }
++    }
++    assert_eq!(crate::SS_REUSE_MIN, 16);
++    check::<15>(15, false, false);
++    check::<16>(15, true, false);
++    check::<16>(16, true, true);
++    check::<17>(16, true, true);
++    check::<17>(17, true, true);
++    check::<256>(2, true, false);
++}
++
++#[test]
++fn automatic_reuse_excludes_both_parts_of_a_segmented_store() {
++    use crate::segmented_tests::Table;
++    type B = SsStmWithCounters;
++    let db = B::init([1; 15]);
++    let cells = [[2, 3].map(B::init_cell)];
++    let mut scratch = B::scratch::<16, 0>();
++    let mut tx = B::begin_with_segments(&db, &mut scratch, Table(&cells)).unwrap();
++    for i in 0..15 {
++        assert_eq!(tx.read(i), Ok(1));
++    }
++    assert_eq!(tx.read(15), Ok(2));
++    assert_eq!(tx.read(0), Ok(1));
++    assert_eq!(tx.read(15), Ok(2));
++    tx.commit().unwrap();
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!(d.rereads, if crate::SS_REREAD { 2 } else { 0 });
++    assert_eq!(d.revalidate.calls, 18 - d.rereads);
++}
++
++#[cfg(feature = "ss-ordered")]
++#[test]
++fn long_prefix_reuse_obeys_hints_and_links_only_the_exact_live_slot() {
++    type B = SsStmWithCounters;
++    let db = B::init(core::array::from_fn::<_, 129, _>(|i| i as u32));
++    db.cells[64].version.store(4, SeqCst);
++    let mut scratch = B::scratch::<18, 16>();
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    let mut hints = core::array::from_fn::<_, 18, _>(|i| i);
++    hints[16] = 0;
++    hints[17] = 128;
++    tx.prefetch_reads(&hints);
++    for i in 0..16 {
++        assert_eq!(tx.read(i), Ok(i as u32));
++    }
++    assert_eq!(tx.read(0), Ok(0));
++    // A failed position prediction drops the remaining hint, even on reuse.
++    let mut cursor = 1;
++    let mut last = usize::MAX;
++    assert_eq!(tx.read_revisit_at(0, &mut cursor, &mut last), Ok(0));
++    assert_eq!(last, 0);
++    // Neither the bit for 0 nor the unused hint for 128 denotes a live read.
++    assert_eq!(tx.read(128), Ok(128));
++    assert_eq!(tx.read(64), Ok(64));
++    assert_eq!(tx.read_revisit_at(64, &mut cursor, &mut last), Ok(64));
++    assert_eq!(last, 17);
++    tx.write_revisit(64, 9, last).unwrap();
++    assert_eq!(tx.read_revisit_at(64, &mut cursor, &mut last), Ok(9));
++    assert_eq!(last, usize::MAX);
++    tx.commit().unwrap();
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!((d.slot_first, d.slot_hits, d.slot_collisions), (18, 3, 2));
++    assert_eq!((d.prefetched, d.position_hits, d.link.entries), (17, 0, 1));
++    let reuse = crate::SS_REREAD || crate::SS_SELECTIVE || crate::SS_REUSE_MODE != "off";
++    assert_eq!(d.rereads, if reuse { 2 } else { 0 });
++    assert_eq!(d.revalidate.calls, 4 - d.rereads);
++    assert_eq!(versions(&db)[64], 6);
++    assert_eq!(B::into_values(db)[64], 9);
++}
++
+ #[test]
+ fn revisit_requires_an_exact_active_slot_even_when_the_mask_collides() {
+     type B = SsStmWithCounters;
+@@ -1078,20 +1184,25 @@ fn positions_ignore_prefetch_tail_and_retain_dependencies_after_branch_restore()
+
+ #[test]
+ fn rereading_x_can_keep_the_old_snapshot_but_must_not_extend_it_past_y() {
+-    fn check(action: u8, path: ReadPath) {
++    fn check<const R: usize>(action: u8, path: ReadPath, automatic: bool) {
+         type B = SsStmWithCounters;
+-        let db = B::init([1, 2, 3]);
+-        let mut scratch = B::scratch::<3, 1>();
++        let mut image = [0; R];
++        image[..3].copy_from_slice(&[1, 2, 3]);
++        let db = B::init(image);
++        let mut scratch = B::scratch::<R, 1>();
+         let mut tx = B::begin(&db, &mut scratch).unwrap();
+         assert_eq!(tx.read(0), Ok(1));
+         assert_eq!(tx.read(1), Ok(2));
++        for i in 3..R {
++            assert_eq!(tx.read(i), Ok(0));
++        }
+
+         let mut other = B::scratch::<0, 1>();
+         let mut writer = B::begin(&db, &mut other).unwrap();
+         writer.write(1, 22).unwrap();
+         writer.commit().unwrap();
+
+-        let reuse = path.reuses_first();
++        let reuse = path.reuses_first() || automatic;
+         let x = path.read(&mut tx, 0);
+         if !reuse {
+             assert_eq!(x, Err(Fault::Conflict(ReadConflict)));
+@@ -1111,7 +1222,9 @@ fn rereading_x_can_keep_the_old_snapshot_but_must_not_extend_it_past_y() {
+                 }
+             }
+         }
+-        assert_eq!(versions(&db), [0, 2, 0]);
++        let mut expected = [0; R];
++        expected[1] = 2;
++        assert_eq!(versions(&db), expected);
+         let success = reuse && action == 0;
+         assert_eq!(B::last_conflict_slot(&scratch), (!success).then_some(1));
+         let details = B::scan_details(&scratch).unwrap();
+@@ -1123,22 +1236,26 @@ fn rereading_x_can_keep_the_old_snapshot_but_must_not_extend_it_past_y() {
+         let mut next = B::begin(&db, &mut scratch).unwrap();
+         assert_eq!(next.read(1), Ok(22));
+         next.commit().unwrap();
+-        assert_eq!(B::into_values(db), [1, 22, 3]);
++        image[1] = 22;
++        assert_eq!(B::into_values(db), image);
+     }
+     for action in 0..3 {
+         for path in ReadPath::CASES {
+-            check(action, path);
++            check::<3>(action, path, false);
++            check::<17>(action, path, crate::SS_REUSE_MODE != "off");
+         }
+     }
+ }
+
+ #[test]
+ fn a_reread_rejects_a_lock_and_an_unchanged_value_at_a_new_version() {
+-    fn check(publish: bool, path: ReadPath) {
+-        let store = SsStm::init([7]);
+-        let mut scratch = SsStm::scratch::<1, 0>();
++    fn check<const R: usize>(publish: bool, path: ReadPath) {
++        let store = SsStm::init([7; R]);
++        let mut scratch = SsStm::scratch::<R, 0>();
+         let mut tx = SsStm::begin(&store, &mut scratch).unwrap();
+-        assert_eq!(tx.read(0), Ok(7));
++        for i in 0..R {
++            assert_eq!(tx.read(i), Ok(7));
++        }
+         let mut other = SsStm::scratch::<0, 1>();
+         let mut writer = SsStm::begin(&store, &mut other).unwrap();
+         writer.write(0, 7).unwrap();
+@@ -1152,15 +1269,18 @@ fn a_reread_rejects_a_lock_and_an_unchanged_value_at_a_new_version() {
+         }
+         tx.abort();
+         assert_eq!(SsStm::last_conflict_slot(&scratch), Some(0));
+-        assert_eq!(versions(&store), [if publish { 2 } else { 0 }]);
++        let mut expected = [0; R];
++        expected[0] = if publish { 2 } else { 0 };
++        assert_eq!(versions(&store), expected);
+         let mut next = SsStm::begin(&store, &mut scratch).unwrap();
+         assert_eq!(next.read(0), Ok(7));
+         next.commit().unwrap();
+-        assert_eq!(SsStm::into_values(store), [7]);
++        assert_eq!(SsStm::into_values(store), [7; R]);
+     }
+     for publish in [false, true] {
+         for path in ReadPath::CASES {
+-            check(publish, path);
++            check::<1>(publish, path);
++            check::<16>(publish, path);
+         }
+     }
+ }
+diff --git a/crates/stm-backends/src/ss_stm.rs b/crates/stm-backends/src/ss_stm.rs
+index 90802ab..c44fc38 100644
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -621,7 +621,18 @@ impl<
+         Ok(())
+     }
+
+-    // Specialize at the call site so ordinary reads need no runtime policy check.
++    // Only prefix mode needs a runtime test, and only on a real log hit.
++    #[inline]
++    fn reuse_match(&self) -> bool {
++        !L::SEGMENTED
++            && R >= crate::SS_REUSE_MIN
++            && if cfg!(feature = "ss-reuse-prefix") {
++                self.read_len >= crate::SS_REUSE_MIN
++            } else {
++                cfg!(feature = "ss-reuse-capacity")
++            }
++    }
++
+     #[inline]
+     fn read_cell<const REREAD: bool, const POSITION: bool>(
+         &mut self,
+@@ -677,7 +688,9 @@ impl<
+         }
+         let version = if hinted {
+             self.scratch.reads[self.next].version
+-        } else if reuse && let Some((_, prior)) = prior {
++        } else if let Some((_, prior)) = prior
++            && (reuse || self.reuse_match())
++        {
+             // No snapshot extension: the original version spans the earlier
+             // common point and must still match after loading the value.
+             // A mismatched prefetch invalidates the entire remaining tail.
+diff --git a/crates/stm-bench/examples/ss_search/short.rs b/crates/stm-bench/examples/ss_search/short.rs
+index c8023ab..76639b6 100644
+--- a/crates/stm-bench/examples/ss_search/short.rs
++++ b/crates/stm-bench/examples/ss_search/short.rs
+@@ -54,6 +54,16 @@ struct ResultRow {
+     prefetch: bool,
+     #[serde(default)]
+     ordered: bool,
++    #[serde(default)]
++    build_reuse: String,
++    #[serde(default)]
++    reuse_min: usize,
++    #[serde(default)]
++    reuse: String,
++    #[serde(default)]
++    effective_reread: bool,
++    #[serde(default)]
++    effective_ordered: bool,
+     index: String,
+     latency: bool,
+     calls: usize,
+@@ -213,6 +223,16 @@ fn execute<B: Backend, const TIMED: bool>(work: Work, n: usize) -> Result<Result
+         position: SS_POSITION,
+         prefetch: SS_LOOP_PREFETCH,
+         ordered: SS_ORDERED,
++        build_reuse: stm_backends::SS_REUSE_MODE.to_owned(),
++        reuse_min: stm_backends::SS_REUSE_MIN,
++        reuse: if B::ID == SsStm::ID {
++            stm_backends::SS_REUSE_MODE
++        } else {
++            "off"
++        }
++        .to_owned(),
++        effective_reread: B::ID == SsStm::ID && SS_REREAD,
++        effective_ordered: B::ID == SsStm::ID && SS_ORDERED,
+         index: SS_INDEX.to_owned(),
+         latency: TIMED,
+         calls: n * CALLS,
+diff --git a/crates/stm-bench/src/stamp.rs b/crates/stm-bench/src/stamp.rs
+index f2ad939..80980a9 100644
+--- a/crates/stm-bench/src/stamp.rs
++++ b/crates/stm-bench/src/stamp.rs
+@@ -353,6 +353,13 @@ fn record_backend(d: &mut serde_json::Value, (groups, words): (usize, usize)) {
+     d["build_selective"] = json!(stm_backends::SS_SELECTIVE);
+     d["build_position"] = json!(stm_backends::SS_POSITION);
+     d["build_prefetch"] = json!(stm_backends::SS_LOOP_PREFETCH);
++    d["build_reuse"] = json!(stm_backends::SS_REUSE_MODE);
++    d["reuse_min"] = json!(stm_backends::SS_REUSE_MIN);
++    d["reuse"] = json!(if groups == 0 {
++        stm_backends::SS_REUSE_MODE
++    } else {
++        "off"
++    });
+     d["build_ordered"] = json!(stm_backends::SS_ORDERED);
+     d["build_index"] = json!(stm_backends::SS_INDEX);
+     d["reread"] = json!(groups == 0 && stm_backends::SS_REREAD);
+@@ -379,6 +386,7 @@ fn selective_reads_follow_the_effective_backend() {
+     assert_eq!(details["position"], stm_backends::SS_POSITION);
+     assert_eq!(details["prefetch"], stm_backends::SS_LOOP_PREFETCH);
+     assert_eq!(details["ordered"], stm_backends::SS_ORDERED);
++    assert_eq!(details["reuse"], stm_backends::SS_REUSE_MODE);
+     record_backend(&mut details, (1, 2));
+     assert_eq!(details["backend"], "ss-grouped");
+     assert_eq!(details["build_selective"], stm_backends::SS_SELECTIVE);
+@@ -389,6 +397,9 @@ fn selective_reads_follow_the_effective_backend() {
+     assert_eq!(details["position"], false);
+     assert_eq!(details["prefetch"], false);
+     assert_eq!(details["ordered"], false);
++    assert_eq!(details["build_reuse"], stm_backends::SS_REUSE_MODE);
++    assert_eq!(details["reuse_min"], stm_backends::SS_REUSE_MIN);
++    assert_eq!(details["reuse"], "off");
+ }
+
+ fn run(case: &Case, env: &Env) -> Result<Row> {
+@@ -466,6 +477,8 @@ pub(super) fn command(args: &[String]) -> Result<()> {
+             "position": stm_backends::SS_POSITION,
+             "prefetch": stm_backends::SS_LOOP_PREFETCH,
+             "ordered": stm_backends::SS_ORDERED,
++            "reuse": stm_backends::SS_REUSE_MODE,
++            "reuse_min": stm_backends::SS_REUSE_MIN,
+             "index": stm_backends::SS_INDEX,
+         }));
+     }
+diff --git a/crates/stm-conformance/tests/ss_reread.rs b/crates/stm-conformance/tests/ss_reread.rs
+index 6eac2e4..9fcb095 100644
+--- a/crates/stm-conformance/tests/ss_reread.rs
++++ b/crates/stm-conformance/tests/ss_reread.rs
+@@ -12,6 +12,20 @@ stm::stm_module! {
+             read(a[i]) + read(b[i]) + read(a[i])
+         }
+
++        pub transaction capture(a: Array<17, u32>, b: Array<1, u32>, n: u32) -> u32 {
++            let mut sum = 0;
++            for i in 0..bounded(n, 16) {
++                sum = sum + read(a[i]);
++            }
++            write(a[16], sum);
++            sum + read(b[0])
++        }
++
++        pub transaction set_first(a: Array<17, u32>) -> u32 {
++            write(a[0], 5);
++            0
++        }
++
+         pub transaction until_zero(a: Array<65, u32>, n: u32) -> u32 {
+             let mut sum = 0;
+             for i in 0..bounded(n, 65) {
+@@ -49,6 +63,76 @@ fn policy() -> Policy {
+     Policy::max_attempts(2).unwrap()
+ }
+
++#[test]
++fn a_write_during_an_unmarked_reread_retries_with_fresh_values() {
++    use std::{
++        cell::Cell,
++        sync::mpsc::{Receiver, SyncSender, sync_channel},
++        thread,
++        time::Duration,
++    };
++    use stm_backends::model::{FixedFixture, Observer, Step};
++
++    thread_local! {
++        static SEEN: Cell<bool> = const { Cell::new(false) };
++        static PAUSE: Cell<Option<(SyncSender<()>, Receiver<()>)>> = const { Cell::new(None) };
++    }
++    struct PauseOnReread;
++    impl Observer for PauseOnReread {
++        fn step(step: Step) {
++            if let Step::Candidate(0, _) = step
++                && SEEN.replace(true)
++                && let Some((ready, resume)) = PAUSE.take()
++            {
++                let _ = ready.try_send(());
++                let _ = resume.recv_timeout(Duration::from_secs(10));
++            }
++        }
++    }
++
++    type Backend = <B as FixedFixture>::Instrumented<PauseOnReread>;
++    let db = tx::Stm::<Backend>::with_layout(tx::Layout::fixed([1; 17])).unwrap();
++    thread::scope(|scope| {
++        let db = &db;
++        let (ready, paused) = sync_channel(1);
++        let (resume, wait) = sync_channel(1);
++        let reader = scope.spawn(move || {
++            PAUSE.set(Some((ready, wait)));
++            let mut cx = tx::Context::<_, 16, 1>::new();
++            // Different array arguments alias at runtime, outside a paired loop.
++            let call = tx::capture::bind(
++                db,
++                db.values().slice(0).unwrap(),
++                db.values().slice(0).unwrap(),
++                16,
++            )
++            .unwrap();
++            let report = call.run(&mut cx, policy());
++            assert_eq!(
++                (report.result, report.attempts, report.conflicts),
++                (Ok(25), 2, 1)
++            );
++            let d = cx.scan_details().unwrap();
++            assert_eq!((d.slot_first, d.slot_hits, d.position_hits), (32, 2, 0));
++            let reuse = SS_REREAD || stm_backends::SS_REUSE_MODE != "off";
++            assert_eq!(d.rereads, if reuse { 2 } else { 0 });
++            assert_eq!(cx.take_counters().unwrap().cas_attempts, Some(1));
++        });
++        paused.recv_timeout(Duration::from_secs(10)).unwrap();
++        let mut cx = tx::Context::<_, 0, 1>::new();
++        let update = tx::set_first::bind(db, db.values().slice(0).unwrap())
++            .unwrap()
++            .run(&mut cx, policy());
++        resume.send(()).unwrap();
++        assert_eq!(update.result, Ok(0));
++        reader.join().unwrap();
++    });
++    let mut expected = [1; 17];
++    expected[0] = 5;
++    expected[16] = 20;
++    assert_eq!(db.into_values(), expected);
++}
++
+ #[test]
+ fn aliases_need_one_entry_even_on_a_predicted_first_read() {
+     let db = tx::Stm::<B>::with_layout(tx::Layout::fixed(INITIAL)).unwrap();

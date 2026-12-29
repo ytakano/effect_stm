@@ -1,0 +1,10 @@
+--- a/bench/applications/first_read/stamp_mutex.py
++++ b/bench/applications/first_read/stamp_mutex.py
+@@ -26,6 +26,7 @@
+ ]))
+ CANDIDATES = ("pair-ro", "split-ro")
+ SUITES = {
++    "recheck": (12, 24, (("labyrinth", 1, 7), ("vacation", 0, 7))),
+     "pilot": (4, 0, (("labyrinth", 1, 7), ("intruder", 1, 7), ("vacation", 1, 7))),
+     "active": (12, 12, (("labyrinth", 1, 7),
+                        *(("intruder", v, n) for v in (0, 1) for n in (5, 7)),

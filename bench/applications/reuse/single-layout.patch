@@ -1,0 +1,37 @@
+diff --git a/bench/applications/reuse/short_layout.py b/bench/applications/reuse/short_layout.py
+index b0abdf5..99457e3 100644
+--- a/bench/applications/reuse/short_layout.py
++++ b/bench/applications/reuse/short_layout.py
+@@ -20,5 +20,5 @@ LAYOUTS = ("original", "normal", "layout17", "layout43")
+ CASES = ("hot-inc", "private-inc", "read8")
+-VARIANTS = ("ordered", "matched", "first", "control")
+-BINARY = dict(ordered="ordered", matched="matched", first="matched", control="ordered")
+-PAIRS = (("ordered", "control"), ("ordered", "matched"), ("ordered", "first"), ("matched", "first"))
++VARIANTS = ("ordered", "matched", "single", "control")
++BINARY = dict(ordered="ordered", matched="matched", single="matched", control="ordered")
++PAIRS = (("ordered", "control"), ("ordered", "matched"), ("ordered", "single"), ("matched", "single"))
+ COLUMNS = ("layout", "case", "block", "order", "retries", "left", "right", "first", "left_ns", "right_ns", "speed")
+@@ -112,3 +112,3 @@ def check(output):
+ def release(build, layout, name):
+-    return (build / "first" if name == "first" else build) / layout
++    return (build / "single" if name == "single" else build) / layout
+
+diff --git a/bench/applications/reuse/test_short_layout.py b/bench/applications/reuse/test_short_layout.py
+index 45ddc50..aceffa7 100644
+--- a/bench/applications/reuse/test_short_layout.py
++++ b/bench/applications/reuse/test_short_layout.py
+@@ -31,3 +31,3 @@ class Layout(unittest.TestCase):
+             for variant in s.VARIANTS[:-1]:
+-                path = (root / "first" / layout / "bin/matched" if variant == "first"
++                path = (root / "single" / layout / "bin/matched" if variant == "single"
+                         else root / layout / "bin" / variant)
+@@ -56,3 +56,3 @@ class Layout(unittest.TestCase):
+             self.assertTrue(name.startswith("ordered" if plan["label"] == "control" else plan["label"]))
+-            ns = 80 if folder.parent == root / "first" else {"ordered": 100, "matched": 120}[variant]
++            ns = 80 if folder.parent == root / "single" else {"ordered": 100, "matched": 120}[variant]
+             worker = dict(cpu=2, done=200000, conflicts=0, attempts=200000, start=start, end=start+ns)
+@@ -72,3 +72,3 @@ class Layout(unittest.TestCase):
+             folder, _, group = call.args
+-            separate = folder.parent == root / "first"
++            separate = folder.parent == root / "single"
+             self.assertEqual(len(group), 48 if separate else 144)

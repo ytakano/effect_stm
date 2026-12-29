@@ -1,0 +1,28 @@
+diff --git a/bench/applications/first_read/design.py b/bench/applications/first_read/design.py
+--- a/bench/applications/first_read/design.py
++++ b/bench/applications/first_read/design.py
+@@ -63,4 +63,14 @@
+     require(study in ARMS and blocks in (len(ARMS[study]), 12, 24), "unknown experiment")
+     cases = conditions(stage)
++    if study == "updates" and stage != "screen":
++        workloads = (("private-inc", 7), ("private-inc", 1), ("read8", 1),
++                     ("read8", 7), ("read1", 1), ("hot-inc", 1))
++        if stage == "pilot":
++            workloads = workloads[:1]
++        elif stage == "pmu":
++            workloads = [(w, n) for w, n in workloads if n == 1]
++        elif stage == "contend":
++            workloads = (("hot-inc", 7),)
++        cases = [dict(suite="short", work=w, workers=n, engine="ss") for w, n in workloads]
+     modes = ("none",) if stage == "pmu" else ("none", "all")
+     for b in range(blocks):
+diff --git a/bench/applications/first_read/bundle.py b/bench/applications/first_read/bundle.py
+--- a/bench/applications/first_read/bundle.py
++++ b/bench/applications/first_read/bundle.py
+@@ -14,4 +14,6 @@
+ def timing_stages(study):
+     require(study in design.ARMS, "unknown experiment")
++    if study == "updates":
++        return ("synth", "contend")
+     if study in ("compact", "combine", "early", "bound", "isolated"):
+         return ("synth", "screen", "contend")

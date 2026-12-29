@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>関数の配置と短い更新 | EffectSTM</title>
+<style>
+:root {--ink:#112b45; --muted:#506478; --line:#d6dfdf; --a:#056f70; --b:#ad491c;
+  font:16px/1.65 "Noto Sans JP","Noto Sans CJK JP","Yu Gothic",Meiryo,sans-serif;
+  color:var(--ink); background:#f8f8f4; font-variant-numeric:tabular-nums}
+* {box-sizing:border-box}
+body {width:min(1080px,94%); margin:0 auto 4rem}
+nav, .row, .controls {display:flex; gap:12px 20px; align-items:center; flex-wrap:wrap}
+nav, .row {justify-content:space-between}
+nav {padding:16px 0; border-bottom:1px solid var(--line)}
+nav strong, small {font:700 .95rem ui-monospace,monospace}
+small {color:var(--a); letter-spacing:.08em}
+a {color:var(--a); text-underline-offset:4px}
+nav a, .row a {font-size:.9rem}
+header {margin:28px 0 18px}
+#findings {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr)); gap:10px}
+#findings a {background:white; border-left:4px solid var(--a); padding:10px 14px; color:var(--ink);
+  text-decoration:none; font-size:.92rem}
+#findings :is(a[href="#focus"],a[href="#request"]) {grid-column:1/-1; border-color:#5753a1}
+#findings b {color:var(--a); text-decoration:underline; text-underline-offset:3px}
+#findings a:hover b {text-decoration-thickness:2px}
+#findings strong {display:block; margin:3px 0; font-size:1.05rem}
+#findings a[href="#request"] strong {display:flex; flex-wrap:wrap; gap:0 2em}
+#findings span {white-space:nowrap}
+#findings em {display:block; color:var(--muted); font-style:normal; font-size:.86rem}
+h1,h2,h3,p {margin:0}
+h1 {font-size:clamp(1.6rem,4vw,2.55rem); line-height:1.4; margin:5px 0 12px}
+h2 {font-size:clamp(1.25rem,3vw,1.65rem)}
+h3 {font-size:1rem; text-align:center}
+p {color:var(--muted); margin:8px 0 12px}
+section {margin-top:32px; scroll-margin-top:1em}
+.panel {background:white; border:1px solid var(--line); border-radius:10px; overflow:hidden}
+.controls {background:var(--ink); color:white; padding:16px 20px}
+label {font-size:.87rem; font-weight:600; flex:1; min-width:min(205px,100%)}
+select,button {font:inherit; color:var(--ink); border:0; border-radius:5px; cursor:pointer}
+select {display:block; background:white; padding:7px; min-height:42px; margin-top:4px; width:100%; font-size:.96rem}
+:focus-visible {outline:3px solid #de7c00; outline-offset:2px}
+.grids {display:grid; grid-template-columns:1fr 1fr; gap:14px 30px; padding:16px}
+table {width:100%; border-collapse:collapse; white-space:nowrap; text-align:right; font-size:.93rem}
+th,td {padding:10px 12px; border-bottom:1px solid var(--line)}
+thead {background:#edf3f3}
+thead {color:var(--muted); font-size:.84rem}
+th:first-child {text-align:left}
+.grid {border-collapse:separate; border-spacing:5px; table-layout:fixed}
+.grid th, .grid td {padding:0; text-align:center; border:0}
+.grid th {font-size:.83rem; color:var(--muted); width:16%}
+.grid button {display:block; width:100%; min-height:54px; font-weight:700; font-size:clamp(.76rem,1.6vw,1rem)}
+.grid button[aria-pressed=true], .grid button:hover {box-shadow:inset 0 0 0 2px var(--ink)}
+.scale {display:flex; justify-content:space-between; width:min(210px,100%); font-size:.82rem}
+.legend {margin-left:auto; min-width:180px}
+.bar {height:9px; border-radius:2px; background:linear-gradient(90deg,#ed9870,#f6f8f7,#63c8bd)}
+.scroll {overflow:auto}
+.summary {background:#edf3f3; padding:12px 18px; font-size:.93rem; font-weight:600}
+.counts {display:flex; flex-wrap:wrap; gap:0 1em}
+.counts span {white-space:nowrap}
+.good {color:var(--a)}
+.bad {color:var(--b)}
+.note {font-size:.88rem}
+.open {display:flex; gap:16px; flex-wrap:wrap}
+.compact table {table-layout:fixed; text-align:center}
+.compact td,.compact th {padding:3px; text-align:center; font-size:clamp(.74rem,2.8vw,.93rem)}
+.compact th:first-child {width:20%; text-align:center}
+.compact button {width:100%; min-height:32px; background:#edf3f3; font-weight:600}
+.compact button[aria-pressed=true],.compact button:hover {color:white; background:var(--ink)}
+.compact .good {background:#d4f1e9; font-weight:700}
+.compact .bad {background:#ffe2d3; font-weight:700}
+.compact .extra td,.compact .extra th {border-top:2px solid var(--ink)}
+.compact tfoot {background:#edf3f3}
+.compact tfoot td {padding:7px 2px}
+#request table {table-layout:fixed; white-space:normal}
+#request th,#request td {padding:8px 5px}
+#request th:first-child {width:18%}
+@media(max-width:780px) {
+  .grids {grid-template-columns:1fr; padding:12px 5px}
+  .controls {padding:12px}
+  .legend {margin:0; width:100%}
+  .grid button {font-size:clamp(.7rem,3.35vw,1rem); min-height:45px; padding:0}
+  th,td {padding:8px}
+  .scroll th:first-child {position:sticky; left:0; background:#edf3f3}
+}
+@media(max-width:600px) {
+  .counts {flex-basis:100%}
+  #request table {font-size:.8rem}
+  #request th,#request td {padding:6px 3px}
+  #request td:last-child span {display:block}
+  :is(#stamp,#focus,#isolate) table {table-layout:fixed; min-width:22.25rem; font-size:.84rem; line-height:1.5}
+  :is(#stamp,#focus,#isolate) th,:is(#stamp,#focus,#isolate) td {padding:7px 4px}
+  :is(#stamp,#focus,#isolate) th:first-child {width:26%; white-space:normal; word-break:keep-all}
+  :is(#stamp,#focus,#isolate) th:nth-child(2) {width:17%}
+  :is(#stamp,#focus,#isolate) th:nth-child(3) {width:25%}
+  :is(#stamp,#focus,#isolate) td:last-child span {display:block}
+}
+</style>
+</head>
+<body>
+<nav><strong>EffectSTM</strong><div class="open">
+<a href="../bench/applications/matched_ro/README.md">研究概要</a>
+<a href="../bench/applications/matched_ro/diagnosis.md">配置の診断</a>
+<a href="../bench/applications/matched_ro/short.md">短い取引の結果</a>
+<a href="../bench/applications/matched_ro/conditional.md">条件付き更新</a>
+<a href="../bench/applications/matched_ro/protocol.md">実験計画</a></div></nav>
+<header>
+<small>SS-STM / matched-ro</small>
+<h1>関数の配置で遅くなる短い更新を、どう改善するか</h1>
+<div id="findings"></div>
+<p>7人が別々のセルを各20万回更新した。既定の 2b（ordered）と、既読セルの版を再利用し読取り専用の確定を短縮する matched-ro を比べる。この更新では再読も読取り専用の確定もない。</p>
+<p>まず従来の matched-ro の低下を診断する。追試では単一セルの初読を短縮する split-ro と、さらに書込みヒントでログ探索を省く pair-ro を追加し、配置を変えても低下を抑えられるか調べる。</p>
+<div class="open" id="links"><a href="#position">従来方式の診断 ↓</a></div>
+</header>
+<noscript>表と図の表示には JavaScript を有効にしてください。</noscript>
+<main>
+<section id="position">
+<div class="row"><h2>従来方式の診断　位置をそろえた16配置</h2><div class="open">
+<a href="../bench/applications/matched_ro/data/placement/comparisons.csv">初回 CSV</a>
+<a href="../bench/applications/matched_ro/data/placement-repeat/comparisons.csv">再測定 CSV</a></div></div>
+<p>関数の先頭アドレスを64で割った余りを両方式でそろえた。行は実行（run）、列は読取り（read_single）、確定（finish）は行と列の排他的論理和。マスを選ぶと両回の詳細を確認できる。</p>
+<div class="panel">
+<div class="controls">
+<label>matched-ro の 2b 比<select id="gridMetric">
+<option value="speed">全員の処理率</option><option value="worker_speed">ワーカー所要時間の中央値から求めた速度</option>
+</select></label>
+<div class="legend"><div class="scale"><span>低下</span><span>向上</span></div>
+<div class="bar"></div><div class="scale"><span>−15% 以下</span><span>0</span><span>+15% 以上</span></div></div>
+</div>
+<div class="grids" id="grids"></div>
+<div id="detail" aria-live="polite"></div>
+</div>
+<p class="note">全員の処理率は全ワーカーを覆う時間から、1人分の速度は7人の所要時間の中央値から求めた。方式別の値は各12回の中央値。変化率は同じブロック内で求めた比の中央値なので、方式別の中央値から計算した値と異なることがある。</p>
+<p>色の濃さは変化の大きさを表す。3関数の位置が連動するため、この図だけで個々の関数の効果や低下の原因は特定できない。</p>
+</section>
+</main>
+<script type="application/json" id="data">@@MATCHED_RO_DATA@@</script>
+<script>
+"use strict";
+const get = id => document.getElementById(id);
+const data = JSON.parse(get("data").textContent);
+const offsets = [0,16,32,48], rounds = ["初回","再測定"];
+const layoutName = {normal:"通常",layout17:"配置17",layout43:"配置43"};
+const workload = {"private-inc":"私有セル更新","hot-inc":"同一セル更新",read1:"1セル読取り",read8:"8セル読取り"};
+const point = key => ["success","limit"].includes(key);
+const more = key => !["p99","limit"].includes(key);
+function delta(value,key) {
+  return (value - (point(key) ? 0 : 1)) * 100;
+}
+function change(value,key) {
+  const d = delta(value,key);
+  const sign = d > 0 ? "+" : d < 0 ? "−" : "";
+  const size = d && Math.abs(d) < .005 ? Math.abs(d).toPrecision(2) : Math.abs(d).toFixed(2);
+  return sign + size + (point(key) ? " pt" : "%");
+}
+function outcome(value,key) {
+  const d = delta(value,key) * (more(key) ? 1 : -1);
+  return d > 0 ? "good" : d < 0 ? "bad" : "";
+}
+function estimate(values,key) {
+  const band = values.low == null ? "—" : change(values.low,key)+" 〜 <span>"+change(values.high,key)+"</span>";
+  return '<td><strong class="'+outcome(values.median,key)+'">'+change(values.median,key)+'</strong></td><td>'+band+'</td>';
+}
+function table(header,rows) {
+  return '<div class="scroll" tabindex="0"><table><thead><tr>'+header.map(t=>'<th scope="col">'+t+'</th>').join("")+
+    '</tr></thead><tbody>'+rows+'</tbody></table></div>';
+}
+function tint(value) {
+  const scale = Math.min(1,Math.abs(value-1)/.15);
+  const target = value < 1 ? [237,152,112] : [99,200,189];
+  return 'rgb('+[246,248,247].map((v,i)=>Math.round(v+(target[i]-v)*scale)).join(",")+')';
+}
+let selected = "oa-0-0-0";
+function inspect(name) {
+  selected = name;
+  const [,run,read,finish] = name.split("-");
+  const key = get("gridMetric").value;
+  for (const button of get("grids").querySelectorAll("button")) {
+    button.setAttribute("aria-pressed",button.dataset.name === name);
+  }
+  const rate = value => (value/1e6).toFixed(2);
+  const rows = data.grids.map((grid,i)=>{
+    const v = grid[name][key];
+    return '<tr><th scope="row">'+rounds[i]+'</th>'+estimate(v,key)+
+      '<td>'+v.wins+' / 12</td><td>'+rate(v.ordered)+'</td><td>'+rate(v.matched_ro)+'</td></tr>';
+  });
+  get("detail").innerHTML = '<div class="summary">run '+run+'　read_single '+read+'　finish '+finish+
+    '　｜　'+(key==="speed"?"全員":"1人分")+'・百万件/秒</div>'+
+    table(["測定","変化率","第3〜10順位","向上した対","2b","matched-ro"],rows.join(""));
+}
+function drawGrids() {
+  const key = get("gridMetric").value;
+  get("grids").innerHTML = data.grids.map((grid,i)=>{
+    const cells = offsets.map(a=>'<tr><th scope="row">'+a+'</th>'+offsets.map(b=>{
+      const name = 'oa-'+a+'-'+b+'-'+(a^b);
+      const value = grid[name][key].median;
+      return '<td><button data-name="'+name+'" style="background:'+tint(value)+'" aria-label="'+rounds[i]+
+        ' 実行'+a+' 読取り'+b+' '+change(value,key)+'">'+change(value,key)+'</button></td>';
+    }).join("")+'</tr>').join("");
+    return '<div><h3>'+rounds[i]+'</h3><table class="grid"><tr><th>行＼列</th>'+
+      offsets.map(b=>'<th scope="col">'+b+'</th>').join("")+'</tr>'+cells+'</table></div>';
+  }).join("");
+  inspect(selected);
+}
+get("gridMetric").onchange = drawGrids;
+get("grids").onclick = e => { if (e.target.dataset.name) inspect(e.target.dataset.name); };
+drawGrids();
+function caseName(c) {
+  const [app,v,w] = c;
+  return w ? app+' 入力'+v+'・'+w+'人' : workload[app]+'・'+v+'人';
+}
+function options(items) {
+  return Object.entries(items).map(([key,label])=>'<option value="'+key+'">'+label+'</option>').join("");
+}
+function requestVerdict(rows) {
+  const ratios = rows.map(r=>r.values.request);
+  if (ratios.every(v=>v.median<1) && ratios.filter(v=>v.high<1).length>=2) return "短縮を支持";
+  if (ratios.every(v=>v.median>1) && ratios.filter(v=>v.low>1).length>=2) return "増加を支持";
+  return "判定保留";
+}
+function findings({robust,stamp,focus,request}) {
+  const links = [];
+  if (robust) {
+    const totals = robust.map(run=>{
+      const rows = Object.values(run);
+      return rows.filter(row=>row["pair-ro"].speed.median > 1).length+"/"+rows.length;
+    });
+    const worst = Math.min(...Object.values(robust[1]).map(row=>row["matched-ro"].speed.median));
+    links.push(`<a href="#robust"><b>7人の私有セル更新・別ビルド ↓</b>
+      <strong>pair-ro が 2b より高速　<span>初回 ${totals[0]}、追試 ${totals[1]} 配置</span></strong>
+      <em>配置別の処理率比の中央値。追試の matched-ro は最悪配置で 2b 比 ${change(worst,"speed")}。</em></a>`);
+  }
+  const vs2b = study=>(study || []).filter(r=>r.pair[0]==="ordered" && r.pair[1]==="pair-ro");
+  const rows = vs2b(stamp);
+  if (rows.length) {
+    const count = key=>rows.filter(r=>outcome(r.values[key].median,key)==="good").length+"/"+rows.length;
+    links.push(`<a href="#stamp"><b>STAMP 主実験・pair-ro の 2b 比 ↓</b>
+      <strong><span>処理率向上 ${count("speed")}</span>　<span>p99 短縮 ${count("p99")}</span></strong>
+      <em>入力・人数・配置別の中央値。処理率は復元を除く。主実験の3アプリでは書込みヒントの対象なし。</em></a>`);
+  }
+  const extra = vs2b(focus);
+  if (extra.length) {
+    const range = key=>{
+      const values = extra.map(r=>r.values[key].median);
+      return change(Math.min(...values),key)+" 〜 "+change(Math.max(...values),key);
+    };
+    const shorter = extra.filter(r=>r.values.p99.median < 1).length;
+    const longer = extra.filter(r=>r.values.p99.median > 1).length;
+    links.push(`<a href="#focus"><b>Intruder 別ビルド　<span>pair-ro の 2b 比 ↓</span></b>
+      <strong>復元を除く処理率 <span>${range("speed")}</span>　<span>p99 短縮 ${shorter} 件・悪化 ${longer} 件</span></strong>
+      <em>条件付き更新に書込みヒントを追加。入力・人数・配置別の ${extra.length} 件の中央値で、上限到達割合の 2b との差は ${range("limit")}。</em></a>`);
+  }
+  const timed = vs2b(request);
+  if (timed.length) {
+    const ranges = [0,1].map(i=>{
+      const values = timed.filter(r=>r.case[1]===i).map(r=>r.values.request.median);
+      const low = change(Math.min(...values),"p99"), high = change(Math.max(...values),"p99");
+      return `<span>入力${i}　${low===high ? low : low+" 〜 "+high}</span>`;
+    });
+    links.push(`<a href="#request"><b>Intruder 要求 p99　<span>pair-ro の 2b 比 ↓</span></b>
+      <strong>${ranges.join("")}</strong>
+      <em>7人で再投入を含めて計時。入力別の変化幅は、このビルドでの3配置の中央値の範囲。小さな差にはヒストグラムの刻みも影響する。</em></a>`);
+  }
+  return links.join("");
+}
+get("findings").innerHTML = findings(data);
+function robustness() {
+  const runs = data.robust;
+  const layouts = Object.keys(runs[0]), arms = Object.keys(runs[0].normal);
+  const label = k => layoutName[k] || "種"+k.slice(6);
+  get("links").insertAdjacentHTML("beforeend",'<a href="#robust">11配置の追試 ↓</a>');
+  const panel = document.createElement("section");
+  panel.id = "robust";
+  panel.innerHTML = `
+    <div class="row"><h2>低下は再現するか　11配置の追試</h2><div class="open">
+    <a href="../bench/applications/matched_ro/data/robust/comparisons.csv">初回 CSV</a>
+    <a href="../bench/applications/matched_ro/data/robust-repeat/comparisons.csv">追試 CSV</a></div></div>
+    <p>7人の私有セル更新だけを別ビルドで調べた。通常・配置17・配置43を対照に、関数の並びを変える種1〜8を追加した。同じ実行ファイルで初回と追試を測り、他の実験とは分けて集計した。</p>
+    <div class="panel"><div class="controls">
+    <label>測定<select><option value="0">初回</option><option value="1">追試</option></select></label>
+    <label>2b 比の中央値<select><option value="speed">全員の処理率</option><option value="worker_speed">ワーカー所要時間の中央値から求めた速度</option></select></label></div>
+    <div class="summary"><span class="bad">橙は3%超の低下</span>　<span class="good">緑は3%超の向上</span>　配置名を選ぶと両回の詳細を表示</div>
+    <div class="compact"></div><div aria-live="polite"></div></div>
+    <p class="note">最悪配置は11配置中で中央値が最も低い配置。±3% は差の大きさの目安。順位は12対を小さい順に並べたもの。個別呼出しの p99 はこの追試では測っていない。</p>`;
+  document.querySelector("main").append(panel);
+  const [round,metric] = panel.querySelectorAll("select");
+  const matrix = panel.querySelector(".compact");
+  const detail = panel.querySelector("[aria-live]");
+  let selected = "normal";
+  function inspectLayout(layout) {
+    selected = layout;
+    for (const button of matrix.querySelectorAll("button")) {
+      button.setAttribute("aria-pressed",button.dataset.layout === layout);
+    }
+    const key = metric.value;
+    const rows = arms.map(arm=>'<tr><th scope="row">'+arm+'</th>'+runs.map(run=>{
+      const v = run[layout][arm][key];
+      return estimate(v,key)+'<td>'+v.wins+'/12</td>';
+    }).join("")+'</tr>').join("");
+    detail.innerHTML = '<div class="summary">'+label(layout)+'　両回の 2b 比</div>'+
+      table(["方式","初回","第3〜10順位","向上","追試","第3〜10順位","向上"],rows);
+  }
+  function draw() {
+    const run = runs[round.value], key = metric.value;
+    const median = (layout,arm)=>run[layout][arm][key].median;
+    const rows = layouts.map(layout=>{
+      const cells = arms.map(arm=>{
+        const value = median(layout,arm);
+        const color = value < .97 ? "bad" : value > 1.03 ? "good" : "";
+        return '<td class="'+color+'">'+change(value,key)+'</td>';
+      });
+      return '<tr class="'+(layout==="layout1"?"extra":"")+'"><th scope="row"><button data-layout="'+layout+'">'+
+        label(layout)+'</button></th>'+cells.join("")+'</tr>';
+    });
+    const worst = arms.map(arm=>{
+      const k = layouts.reduce((a,b)=>median(a,arm)<=median(b,arm)?a:b);
+      return '<td>'+label(k)+'<br><strong>'+change(median(k,arm),key)+'</strong></td>';
+    });
+    matrix.innerHTML = '<table><thead><tr><th>配置</th>'+arms.map(a=>'<th scope="col">'+a+'</th>').join("")+
+      '</tr></thead><tbody>'+rows.join("")+'</tbody><tfoot><tr><th>最悪配置</th>'+worst.join("")+'</tr></tfoot></table>';
+    inspectLayout(selected);
+  }
+  matrix.onclick = e => { if (e.target.dataset.layout) inspectLayout(e.target.dataset.layout); };
+  round.onchange = metric.onchange = draw;
+  draw();
+}
+if (data.robust) robustness();
+function compare(id,title,description,path) {
+  const rows = data[id];
+  if (!rows) return;
+  const stamp = id !== "updates";
+  const metrics = {speed:stamp?"処理率（復元除外）":"成功処理率",
+    ...(stamp?{rate:"処理率（復元込み）",success_rate:"成功処理率（復元込み）"}:{}),
+    p99:"全呼出しの p99",success:"成功割合",limit:"上限到達割合"};
+  const pairs = {}, cases = {"all":"全条件"};
+  for (const row of rows) {
+    pairs[row.pair] = row.pair.map(arm=>arm==="ordered"?"2b":arm).join(" → ");
+    cases[row.case] = caseName(row.case);
+  }
+  get("links").insertAdjacentHTML("beforeend",'<a href="#'+id+'">'+title+' ↓</a>');
+  const panel = document.createElement("section");
+  panel.id = id;
+  panel.innerHTML = '<div class="row"><h2>'+title+'</h2><a href="../bench/applications/matched_ro/data/'+path+
+    '/comparisons.csv">比較 CSV</a></div><p>'+description+'</p><div class="panel">'+
+    '<div class="controls"><label>基準 → 比較対象<select>'+options(pairs)+'</select></label>'+
+    '<label>指標<select></select></label><label>入力・人数<select>'+options(cases)+'</select></label></div>'+
+    '<div aria-live="polite"></div></div>'+
+    '<p class="note">ブロックごとに右の方式を左と比較し、12対の中央値を表示。処理率と p99 は変化率（%）、成功割合と上限到達割合は差（pt、パーセントポイント）。'+
+    (stamp?'「—」は順位の収録なし。Mutex との比較には上限到達割合がない。':'改善した対には同値を含めない。')+
+    ' 改善・悪化は中央値の増減を指し、採否を表さない。p99 は取引本体、1呼出し内の再試行、確定または中止までを含む。外側の再投入は含まない。</p>';
+  document.querySelector("main").append(panel);
+  const [pair,metric,filter] = panel.querySelectorAll("select");
+  const result = panel.querySelector("[aria-live]");
+  function draw() {
+    const key = metric.value;
+    const selectedRows = rows.filter(r=>String(r.pair)===pair.value &&
+      (filter.value==="all" || String(r.case)===filter.value));
+    const count = {good:0,bad:0,"":0};
+    const body = selectedRows.map(r=>{
+      const values = r.values[key];
+      count[outcome(values.median,key)]++;
+      return '<tr><th scope="row">'+caseName(r.case)+'</th><td>'+layoutName[r.layout]+'</td>'+
+        estimate(values,key)+(stamp?"":'<td>'+values.wins+' / 12</td>')+'</tr>';
+    }).join("");
+    const header = ["条件","配置",point(key)?"差":"変化率","第3〜10順位"];
+    if (!stamp) header.push("改善した対");
+    result.innerHTML = '<div class="summary counts">'+metrics[key]+'は'+(more(key)?"高い":"低い")+
+      'ほど良い<div class="counts"><span class="good">改善 '+count.good+'</span><span class="bad">悪化 '+count.bad+
+      '</span><span>同値 '+count[""]+' 行</span></div></div>'+table(header,body);
+  }
+  function changePair() {
+    const previous = metric.value;
+    const available = rows.find(r=>String(r.pair)===pair.value).values;
+    metric.innerHTML = options(Object.fromEntries(Object.entries(metrics).filter(([k])=>k in available)));
+    if (previous in available) metric.value = previous;
+    draw();
+  }
+  pair.value = id === "isolate" ? "matched-ro,split-ro" :
+    "ordered,pair-ro" in pairs ? "ordered,pair-ro" : "ordered,split-ro";
+  pair.onchange = changePair;
+  metric.onchange = filter.onchange = draw;
+  changePair();
+}
+compare("updates","合成負荷","通常・配置17・配置43で、更新の低下を抑えつつ読取りの利点を保てたか確認する。同一セル更新では処理率と成功割合を併せて見る。","updates");
+compare("stamp","STAMP 主実験の選抜条件","Mutex 比で選別した条件で各配置の 2b 比を確認する。目安は処理率の低下が3%以内、p99 の増加が5%以内、成功割合と上限到達割合の悪化が各1ポイント以内。復元を除く処理率は完了した周で計算した。初期状態に戻す時間も含める場合は復元込みの指標を選ぶ。Intruder と Labyrinth の一部の取引に書込みヒントを広げた結果は、<a href='../bench/applications/matched_ro/conditional.md'>条件付き更新の追加検証</a>を参照。","active/eligibility");
+compare("focus","Intruder の追加確認","主実験とは別のビルドで、パケット番号を条件付きで更新する取引にも書込みヒントを付けた。種25〜36を使い、各入力・人数で3配置を比べる。処理率には外側の再投入を含む。呼出し内の上限到達は要求の失敗とは限らないが、上限到達割合の増加が1ポイントを超えた条件では安定した改善とは扱わない。","focus/eligibility");
+compare("isolate","Intruder の短縮ごとの比較","同じ追加ビルドで入力1・7人を種37〜48で測った。初読の短縮は matched-ro → split-ro、書込みの短縮は split-ro → pair-ro で比べる。各指標で3配置とも改善し、さらに2配置以上で処理率なら第3順位がプラス、p99 なら第10順位がマイナスになることを寄与の目安とする。別の測定と組み合わせて 2b 比は推定しない。","isolate/eligibility");
+function requestPanel(rows) {
+  const pairs = {};
+  for (const row of rows) pairs[row.pair] = row.pair.map(a=>a==="ordered"?"2b":a).join(" → ");
+  get("links").insertAdjacentHTML("beforeend",'<a href="#request">再投入を含む遅延 ↓</a>');
+  const panel = document.createElement("section");
+  panel.id = "request";
+  panel.innerHTML = `
+    <div class="row"><h2>Intruder　再投入を含めても短くなるか</h2><div class="open">
+    <a href="../bench/applications/matched_ro/data/request/requests.csv">要求 CSV</a>
+    <a href="../bench/applications/matched_ro/data/request/eligibility/comparisons.csv">比較 CSV</a></div></div>
+    <p>7人で入力0・1を測った。p99 は時間の短い順に並べたときの99%地点。計測器を変えた別ビルドで、同じ配置・同じ種（49〜60）の方式間だけを比較する。</p>
+    <p><b>呼出し</b>は取引本体と内部の再試行を含め、確定または上限到達までを1件とする。<b>要求</b>は初回の呼出しから確定までが1件。上限到達後の待機、再投入、途中の計測・集計も含む。パケット全体の処理時間とは異なる。</p>
+    <p>期限内の最後の集計までに確定した要求が対象。終了時に未完了の要求は含まない。</p>
+    <div class="panel"><div class="controls">
+    <label>基準 → 比較対象<select>${options(pairs)}</select></label>
+    <label>表示<select><option value="latency">全呼出しと要求の p99</option>
+    <option value="committed">確定した呼出しと要求の p99</option>
+    <option value="times">要求 p99 の時間と短縮した対</option>
+    <option value="context">処理率と上限到達割合</option></select></label></div>
+    <div aria-live="polite"></div></div>
+    <p class="note">変化率はブロックごとに右の方式を左で割り、12対の中央値から求めた。要求 p99 が3配置とも中央値で短く、うち2配置以上で第10順位も短ければ短縮を支持する。増加は第3順位で同様に判定し、それ以外は保留する。小さな差にはヒストグラムの刻みも影響する。</p>`;
+  document.querySelector("main").append(panel);
+  const [pair,mode] = panel.querySelectorAll("select");
+  const result = panel.querySelector("[aria-live]");
+  pair.value = "ordered,pair-ro";
+  function draw() {
+    const times = mode.value==="times", context = mode.value==="context";
+    const committed = mode.value==="committed";
+    const headers = times ? ["配置","基準 (ns)","対象 (ns)","短縮 / 同値"] :
+      context ? ["配置","処理率","上限差<br>個別計時なし","上限差<br>全件計時"] :
+      ["配置",committed?"確定した<br>呼出し p99":"全呼出し p99","要求 p99","要求の<br>第3〜10順位"];
+    const note = times ? "方式別の時間は各12回の中央値。短縮と同値の対数は各12対の内訳。" :
+      context ? "処理率は個別計時なし・復元を除く。上限差は上限に達した呼出しの割合の差（pt）。Mutex 比では対象外。":
+      "全件計時での変化率。マイナスは短縮、プラスは増加。";
+    const cell = (v,k)=>v ? `<td class="${outcome(v.median,k)}">${change(v.median,k)}</td>` : "<td>—</td>";
+    result.innerHTML = '<div class="summary">'+note+'</div>'+[0,1].map(input=>{
+      const group = rows.filter(r=>String(r.pair)===pair.value && r.case[1]===input);
+      const body = group.map(({layout,values:v})=>{
+        const q = v.request;
+        const cells = times ? `<td>${q.left}</td><td>${q.right}</td><td>${q.wins} / ${q.ties}</td>` :
+          context ? cell(v.speed,"speed")+cell(v.limit,"limit")+cell(v.timed_limit,"limit") :
+          cell(committed?v.committed:v.p99,"p99")+estimate(q,"p99");
+        return `<tr><th scope="row">${layoutName[layout]}</th>${cells}</tr>`;
+      }).join("");
+      return `<h3 class="summary">入力${input}・7人　要求 p99　${requestVerdict(group)}</h3>`+table(headers,body);
+    }).join("");
+  }
+  pair.onchange = mode.onchange = draw;
+  draw();
+}
+if (data.request) requestPanel(data.request);
+</script>
+</body>
+</html>

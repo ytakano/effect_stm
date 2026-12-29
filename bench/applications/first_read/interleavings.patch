@@ -1,0 +1,243 @@
+diff --git a/crates/stm-backends/src/exports.rs b/crates/stm-backends/src/exports.rs
+index db57cc9..a52e37e 100644
+--- a/crates/stm-backends/src/exports.rs
++++ b/crates/stm-backends/src/exports.rs
+@@ -36,4 +36,16 @@ pub mod model {
+     #[cfg(feature = "ss-stm")]
+     pub type SsStmBase<H> = super::super::ss_stm::Bounded<H, ()>;
++    #[cfg(feature = "ss-ordered")]
++    pub type TrialSs<
++        H,
++        const REUSE: bool,
++        const FIRST: bool,
++        const LEADING: bool = false,
++        const SPLIT: bool = false,
++        const ONE: bool = false,
++    > = super::super::ss_stm::Bounded<
++        H,
++        super::super::ss_stm::History<REUSE, FIRST, LEADING, SPLIT, ONE>,
++    >;
+     #[cfg(feature = "tl2-bounded")]
+     pub type Tl2<H> = super::super::tl2::Bounded<H, ()>;
+diff --git a/crates/stm-conformance/Cargo.toml b/crates/stm-conformance/Cargo.toml
+index cf1701b..e15fac9 100644
+--- a/crates/stm-conformance/Cargo.toml
++++ b/crates/stm-conformance/Cargo.toml
+@@ -11,4 +11,5 @@ version32 = ["stm-backends/version32"]
+ version-groups = ["stm/version-groups", "stm-backends/version-groups", "stm-compiler/version-groups", "effect-stm/version-groups"]
+ model = []
++first-study-model = ["model", "stm-backends/ss-ordered"]
+ # Repeat the complete C09 matrix on stores of over 3,000 cells.
+ wide = []
+diff --git a/crates/stm-conformance/tests/opacity/observe.rs b/crates/stm-conformance/tests/opacity/observe.rs
+index 3db8974..711eda8 100644
+--- a/crates/stm-conformance/tests/opacity/observe.rs
++++ b/crates/stm-conformance/tests/opacity/observe.rs
+@@ -184,4 +184,18 @@ impl<T: Attempt> Attempt for Tx<T> {
+     }
+
++    fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
++        emit(Event::Read(slot));
++        let result = self.0.read_single(slot);
++        emit(Event::ReadOut(result));
++        result
++    }
++
++    fn read_leading(&mut self, slot: usize) -> Result<u32, Fault> {
++        emit(Event::Read(slot));
++        let result = self.0.read_leading(slot);
++        emit(Event::ReadOut(result));
++        result
++    }
++
+     fn read_revisit(&mut self, slot: usize) -> Result<u32, Fault> {
+         emit(Event::Read(slot));
+diff --git a/crates/stm-conformance/tests/opacity.rs b/crates/stm-conformance/tests/opacity.rs
+index db0755d..86afd67 100644
+--- a/crates/stm-conformance/tests/opacity.rs
++++ b/crates/stm-conformance/tests/opacity.rs
+@@ -61,4 +61,12 @@ stm::stm_module! {
+         }
+
++        // The branch ends the prefetch prefix after the leading read.
++        pub transaction guarded_inc(x: Var<u32>) -> u32 {
++            if read(x) == 0 { abort(9); }
++            let n = read(x) + 1;
++            write(x, n);
++            n
++        }
++
+         pub transaction repeat_inc(x: Var<u32>) -> u32 {
+             let old = read(x);
+@@ -408,4 +416,171 @@ fn c05_c06_c07_c10_ss_stm() {
+ }
+
++#[cfg(feature = "first-study-model")]
++mod first_study {
++    use super::*;
++    use stm::Fault;
++
++    #[derive(Clone, Copy)]
++    enum Pause {
++        Single,
++        Leading,
++        Commit,
++    }
++
++    fn stale<B: Backend>(pause: Pause, limit: u32) {
++        const INITIAL: [u32; 2] = [10, 90];
++        let db = ops::Stm::<Observed<B>>::with_layout(ops::Layout::fixed(INITIAL)).unwrap();
++        let mut cx = Cx::new();
++        let guarded = || ops::guarded_inc::bind(&db, db.values().at(0).unwrap()).unwrap();
++        let reason = match pause {
++            Pause::Commit => ConflictReason::WriteLock,
++            _ => ConflictReason::Read,
++        };
++        let report = thread::scope(|scope| {
++            let (gate, port) = Gate::new();
++            let worker = scope.spawn(|| {
++                port.run(|| match pause {
++                    Pause::Single => Inc.run(&db, &mut cx, limit),
++                    Pause::Leading => guarded().run(&mut cx, Policy::max_attempts(limit).unwrap()),
++                    Pause::Commit => RepeatInc.run(&db, &mut cx, limit),
++                })
++            });
++            let mut trace = Vec::new();
++            let stop = match pause {
++                Pause::Commit => Event::Commit,
++                _ => Event::Atomic(Step::Candidate(0, 10)),
++            };
++            loop {
++                let event = gate.next();
++                trace.push((0, event));
++                if event == stop {
++                    break;
++                }
++                assert!(!event.terminal(), "missed {stop:?}: {trace:?}");
++            }
++            if matches!(pause, Pause::Commit) {
++                assert!(trace.ends_with(&[
++                    (0, Event::ReadOut(Ok(10))),
++                    (0, Event::Write(0, 11)),
++                    (0, Event::Wrote(Ok(()))),
++                    (0, Event::Commit),
++                ]));
++            } else {
++                assert!(trace.ends_with(&[
++                    (0, Event::Read(0)),
++                    (0, Event::version_load::<B>(0)),
++                    (0, stop),
++                ]));
++            }
++
++            // A distinct winning value makes any stale publication observable.
++            let (winner, events) = observe::capture(|| Publish(40).run(&db, &mut Cx::new(), 1));
++            Publish(40).check(&winner);
++            assert_eq!(winner.result, Ok(40));
++            trace.extend(events.into_iter().map(|e| (1, e)));
++            let fault = Fault::Conflict(reason);
++            let failed = match pause {
++                Pause::Commit => {
++                    let cas = if B::ID.ends_with("-64") {
++                        Step::Cas64(Err(2))
++                    } else {
++                        Step::Cas(Err(2))
++                    };
++                    vec![Event::Atomic(cas), Event::Committed(Err(fault))]
++                }
++                _ => vec![
++                    Event::version_load::<B>(2),
++                    Event::ReadOut(Err(fault)),
++                    Event::Abort,
++                    Event::Aborted,
++                ],
++            };
++            for expected in failed {
++                assert_eq!(gate.next(), expected);
++                trace.push((0, expected));
++            }
++            assert_eq!(history::failure(INITIAL, &trace, Some([40, 60])), None);
++            if limit == 2 {
++                gate.expect_retry();
++                let retry = gate.batch(usize::MAX);
++                let unlock = if B::ID.ends_with("-64") {
++                    Step::Store64(4)
++                } else {
++                    Step::Store(4)
++                };
++                assert!(
++                    retry.ends_with(&[
++                        Event::Commit,
++                        Event::version_cas::<B>(2),
++                        Event::Atomic(Step::Store(41)),
++                        Event::Atomic(unlock),
++                        Event::Committed(Ok(())),
++                    ]),
++                    "{retry:?}"
++                );
++            }
++            drop(gate);
++            worker.join().unwrap()
++        });
++        let result = if limit == 1 {
++            Err(Error::RetryLimit { last: reason })
++        } else {
++            Ok(41)
++        };
++        assert_eq!(
++            report,
++            Report {
++                result,
++                attempts: limit,
++                conflicts: 1
++            }
++        );
++        // Reuse the loser's context immediately and verify both cells.
++        let next = 40 + limit;
++        let reused = guarded().run(&mut cx, Policy::max_attempts(1).unwrap());
++        assert_eq!(
++            reused,
++            Report {
++                result: Ok(next),
++                attempts: 1,
++                conflicts: 0
++            }
++        );
++        assert_eq!(db.into_values(), [next, 60]);
++    }
++
++    fn exercise<B: Backend>() {
++        contention::<B>(false, ConflictReason::Read);
++        stale::<B>(Pause::Single, 1);
++        stale::<B>(Pause::Leading, 1);
++        stale::<B>(Pause::Commit, 1);
++        stale::<B>(Pause::Commit, 2);
++    }
++
++    macro_rules! trials {
++        ($($name:ident => ($($flag:literal),+)),+ $(,)?) => {$(
++            #[test]
++            fn $name() {
++                exercise::<stm_backends::model::TrialSs<Recorder, $($flag),+>>();
++                #[cfg(feature = "version32")]
++                exercise::<stm_backends::v32::model::TrialSs<Recorder, $($flag),+>>();
++            }
++        )+};
++    }
++
++    trials! {
++        // Reuse, single, leading, split fallback, one-cell commit.
++        fast    => (false, true,  false, false, false),
++        matched => (true,  false, false, false, false),
++        single  => (true,  true,  false, false, false),
++        leading => (true,  true,  true,  false, false),
++        split   => (true,  true,  false, true,  false),
++        wide    => (true,  true,  true,  true,  false),
++        solo    => (false, false, false, false, true),
++        compact => (true,  false, false, false, true),
++        joint   => (true,  true,  false, true,  true),
++    }
++}
++
+ #[test]
+ fn c07_ss_stm_without_a_shared_log() {

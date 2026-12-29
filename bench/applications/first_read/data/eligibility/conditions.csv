@@ -1,0 +1,49 @@
+suite,app,variant,workers,status,qualifying
+stamp,intruder,0,1,control,
+stamp,intruder,0,3,excluded,
+stamp,intruder,0,5,eligible,ordered matched matched-ro
+stamp,intruder,0,7,eligible,ordered matched matched-ro
+stamp,intruder,1,1,control,
+stamp,intruder,1,3,excluded,
+stamp,intruder,1,5,eligible,ordered matched matched-ro
+stamp,intruder,1,7,eligible,ordered matched matched-ro
+stamp,kmeans,0,1,control,
+stamp,kmeans,0,3,excluded,
+stamp,kmeans,0,5,excluded,
+stamp,kmeans,0,7,excluded,
+stamp,kmeans,1,1,control,
+stamp,kmeans,1,3,excluded,
+stamp,kmeans,1,5,excluded,
+stamp,kmeans,1,7,excluded,
+stamp,labyrinth,0,1,control,
+stamp,labyrinth,0,3,excluded,
+stamp,labyrinth,0,5,excluded,
+stamp,labyrinth,0,7,excluded,
+stamp,labyrinth,1,1,control,
+stamp,labyrinth,1,3,excluded,
+stamp,labyrinth,1,5,excluded,
+stamp,labyrinth,1,7,eligible,ordered matched matched-ro
+stamp,vacation,0,1,control,
+stamp,vacation,0,3,eligible,ordered matched matched-ro
+stamp,vacation,0,5,eligible,ordered matched matched-ro
+stamp,vacation,0,7,eligible,ordered matched matched-ro
+stamp,vacation,1,1,control,
+stamp,vacation,1,3,eligible,ordered matched matched-ro
+stamp,vacation,1,5,eligible,ordered matched matched-ro
+stamp,vacation,1,7,eligible,ordered matched matched-ro
+shared-graph,bayes,large,1,control,
+shared-graph,bayes,large,3,excluded,
+shared-graph,bayes,large,5,excluded,
+shared-graph,bayes,large,7,excluded,
+shared-graph,bayes,small,1,control,
+shared-graph,bayes,small,3,excluded,
+shared-graph,bayes,small,5,excluded,
+shared-graph,bayes,small,7,excluded,
+shared-graph,yada,large,1,control,
+shared-graph,yada,large,3,excluded,
+shared-graph,yada,large,5,excluded,
+shared-graph,yada,large,7,excluded,
+shared-graph,yada,small,1,control,
+shared-graph,yada,small,3,excluded,
+shared-graph,yada,small,5,excluded,
+shared-graph,yada,small,7,excluded,

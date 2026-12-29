@@ -1,0 +1,923 @@
+diff --git a/crates/stm/src/containers/branch.rs b/crates/stm/src/containers/branch.rs
+index fc717f8..63c9350 100644
+--- a/crates/stm/src/containers/branch.rs
++++ b/crates/stm/src/containers/branch.rs
+@@ -94,4 +94,21 @@ mod tests {
+     const FIXED: Layout = Layout::new(4, 1, 3);
+
++    #[test]
++    fn default_leading_hint_obeys_pending_writes_capacity_and_budget() -> Result<()> {
++        let mut probe = Probe::default();
++        let mut tx = Tx::<_, true>::new(&mut probe, PRIMARY, 6);
++        tx.write(1, 42)?;
++        assert_eq!(tx.read_leading(1), Ok(42));
++        assert_eq!(tx.read(2), Ok(0));
++        assert_eq!(tx.read_leading(2), Ok(0));
++        assert_eq!(tx.read_leading(3), Ok(0));
++        assert_eq!(tx.read_leading(4), Err(Failure::Stm(Fault::ReadFull)));
++        assert_eq!(tx.read_leading(1), Err(Failure::Stm(Fault::Budget)));
++        assert_eq!(probe.log.reads().len(), 2);
++        let mut tx = Tx::<_, false>::new(&mut probe, PRIMARY, 0);
++        assert_eq!(tx.read_leading(1), Ok(42));
++        Ok(())
++    }
++
+     #[test]
+     fn restore_pool_selection_and_initial_free_without_refunding_budget() -> Result<()> {
+diff --git a/crates/stm/src/containers/mod.rs b/crates/stm/src/containers/mod.rs
+index 4070a04..915986c 100644
+--- a/crates/stm/src/containers/mod.rs
++++ b/crates/stm/src/containers/mod.rs
+@@ -136,4 +136,9 @@ impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
+     }
+     #[inline]
++    pub fn read_leading(&mut self, slot: usize) -> Result<u32> {
++        self.tick()?;
++        Ok(self.raw.read_leading(slot)?)
++    }
++    #[inline]
+     pub fn write(&mut self, slot: usize, v: u32) -> Result<()> {
+         self.tick()?;
+diff --git a/crates/stm-backends/src/ss_stm/tests.rs b/crates/stm-backends/src/ss_stm/tests.rs
+index 87fc317..c883b30 100644
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -120,4 +120,184 @@ mod trials {
+         check::<true, true>();
+     }
++
++    #[test]
++    fn leading_and_single_use_distinct_hints_and_preserve_the_read_prefix() {
++        fn run<const FIRST: bool, const LEADING: bool>() -> stm_spi::ScanDetails {
++            type B<const F: bool, const L: bool> = TrialSsWithCounters<true, F, L>;
++            let store = B::<FIRST, LEADING>::init([10, 20]);
++            let mut cx = B::<FIRST, LEADING>::scratch::<2, 1>();
++            let mut tx = B::<FIRST, LEADING>::begin(&store, &mut cx).unwrap();
++            assert_eq!(tx.read_single(1), Ok(20));
++            assert_eq!(tx.used_first, FIRST);
++            tx.abort();
++            B::<FIRST, LEADING>::take_counters(&mut cx).unwrap();
++
++            let mut tx = B::<FIRST, LEADING>::begin(&store, &mut cx).unwrap();
++            assert_eq!(tx.read_leading(0), Ok(10));
++            assert_eq!(tx.used_first, LEADING);
++            assert_eq!(tx.read(1), Ok(20));
++            assert_eq!(tx.read_leading(0), Ok(10));
++            assert_eq!((tx.read_slot(0), tx.read_slot(1)), (Some(0), Some(1)));
++            tx.write(0, 11).unwrap();
++            tx.commit().unwrap();
++            assert_eq!(versions(&store), [2, 0]);
++            assert_eq!(B::<FIRST, LEADING>::into_values(store), [11, 20]);
++            B::<FIRST, LEADING>::scan_details(&cx).unwrap()
++        }
++        let d = run::<true, true>();
++        assert_eq!(d, run::<true, false>());
++        assert_eq!(d, run::<false, true>());
++        assert_eq!((d.slot_first, d.slot_hits, d.rereads), (2, 1, 1));
++        assert_eq!((d.revalidate.calls, d.revalidate.entries), (2, 1));
++        assert_eq!((d.finalize.calls, d.finalize.entries), (1, 2));
++    }
++
++    type Leading = TrialSs<true, true, true>;
++
++    #[test]
++    fn split_isolates_only_misses_of_enabled_fixed_store_hints() {
++        use crate::segmented_tests::Table;
++        type B<const L: bool, const S: bool> = TrialSsWithCounters<true, true, L, S>;
++        fn run<const L: bool, const S: bool>() -> stm_spi::ScanDetails {
++            let store = B::<L, S>::init([10, 20]);
++            let mut cx = B::<L, S>::scratch::<2, 1>();
++            let mut tx = B::<L, S>::begin(&store, &mut cx).unwrap();
++            assert_eq!(tx.read_single(0), Ok(10));
++            assert!(tx.used_first);
++            assert!(!tx.used_cold_fallback);
++            assert_eq!(tx.read(1), Ok(20));
++            assert!(!tx.used_cold_fallback);
++            assert_eq!(tx.read_single(0), Ok(10));
++            assert_eq!(tx.used_cold_fallback, S);
++            assert_eq!(tx.read_count(), 2);
++            tx.commit().unwrap();
++
++            let mut tx = B::<L, S>::begin(&store, &mut cx).unwrap();
++            assert_eq!(tx.read_leading(0), Ok(10));
++            assert_eq!(tx.used_first, L);
++            assert!(!tx.used_cold_fallback);
++            tx.write(1, 90).unwrap();
++            assert_eq!(tx.read_leading(1), Ok(90));
++            assert_eq!(tx.used_cold_fallback, S && L);
++            assert_eq!(tx.read_count(), 1);
++            tx.abort();
++            assert_eq!(versions(&store), [0, 0]);
++
++            let mut tx = B::<L, S>::begin(&store, &mut cx).unwrap();
++            tx.prefetch_reads(&[1]);
++            replace_pair(&store);
++            assert_eq!(tx.read_single(1), Err(Fault::Conflict(ReadConflict)));
++            assert_eq!(tx.used_cold_fallback, S);
++            assert!(!tx.used_first);
++            assert_eq!(tx.read_count(), 0);
++            tx.abort();
++            assert_eq!(B::<L, S>::last_conflict_slot(&cx), Some(1));
++
++            let cells = [[11, 12].map(B::<L, S>::init_cell)];
++            let mut tx = B::<L, S>::begin_with_segments(&store, &mut cx, Table(&cells)).unwrap();
++            assert_eq!(tx.read_single(1), Ok(70));
++            assert_eq!(tx.read_leading(2), Ok(11));
++            assert!(!tx.used_first && !tx.used_cold_fallback);
++            tx.commit().unwrap();
++            assert_eq!(B::<L, S>::last_conflict_slot(&cx), None);
++            assert_eq!(B::<L, S>::into_values(store), [30, 70]);
++            B::<L, S>::scan_details(&cx).unwrap()
++        }
++        let d = run::<false, false>();
++        assert_eq!(d, run::<true, false>());
++        assert_eq!(d, run::<false, true>());
++        assert_eq!(d, run::<true, true>());
++        assert_eq!(d.rereads, 1);
++    }
++
++    #[test]
++    fn leading_checks_bounds_and_prefers_writes_even_with_no_read_space() {
++        let store = Leading::init([7]);
++        let mut cx = Leading::scratch::<0, 1>();
++        let mut tx = Leading::begin(&store, &mut cx).unwrap();
++        assert_eq!(tx.read_leading(usize::MAX), Err(Fault::OutOfBounds));
++        assert_eq!(tx.read_leading(0), Err(Fault::ReadFull));
++        assert!(tx.used_first);
++        tx.abort();
++        assert_eq!(Leading::last_conflict_slot(&cx), None);
++        let mut tx = Leading::begin(&store, &mut cx).unwrap();
++        tx.write(0, 9).unwrap();
++        assert_eq!(tx.read_leading(0), Ok(9));
++        assert_eq!(tx.read_count(), 0);
++        assert!(!tx.used_first);
++        tx.abort();
++        assert_eq!(versions(&store), [0]);
++        assert_eq!(Leading::into_values(store), [7]);
++    }
++
++    #[test]
++    fn leading_respects_locks_live_hints_and_snapshot_extension_after_retry() {
++        let store = Leading::init([10, 20]);
++        let mut cx = Leading::scratch::<2, 1>();
++        let mut peer = SsStm::scratch::<0, 1>();
++        let mut writer = SsStm::begin(&store, &mut peer).unwrap();
++        writer.write(0, 90).unwrap();
++        writer.prepare().unwrap();
++        let mut tx = Leading::begin(&store, &mut cx).unwrap();
++        assert_eq!(tx.read_leading(0), Err(Fault::Conflict(ReadConflict)));
++        assert!(tx.used_first);
++        assert_eq!((tx.read_count(), tx.seen), (0, 0));
++        tx.abort();
++        writer.abort();
++        assert_eq!(Leading::last_conflict_slot(&cx), Some(0));
++        assert_eq!(versions(&store), [0, 0]);
++
++        let mut tx = Leading::begin(&store, &mut cx).unwrap();
++        tx.prefetch_reads(&[1]);
++        replace_pair(&store);
++        assert_eq!(tx.read_leading(1), Err(Fault::Conflict(ReadConflict)));
++        assert!(!tx.used_first);
++        assert_eq!(tx.read_count(), 0);
++        tx.abort();
++        assert_eq!(Leading::last_conflict_slot(&cx), Some(1));
++
++        let mut tx = Leading::begin(&store, &mut cx).unwrap();
++        assert_eq!(tx.read_leading(0), Ok(30));
++        let mut writer = SsStm::begin(&store, &mut peer).unwrap();
++        writer.write(0, 31).unwrap();
++        writer.commit().unwrap();
++        assert_eq!(tx.read_leading(1), Err(Fault::Conflict(ReadConflict)));
++        assert_eq!((tx.read_count(), tx.read_slot(0)), (1, Some(0)));
++        tx.abort();
++        assert_eq!(Leading::last_conflict_slot(&cx), Some(0));
++
++        let mut tx = Leading::begin(&store, &mut cx).unwrap();
++        assert_eq!(tx.read_leading(0), Ok(31));
++        assert_eq!(tx.read(1), Ok(70));
++        tx.write(1, 71).unwrap();
++        tx.commit().unwrap();
++        assert_eq!(Leading::last_conflict_slot(&cx), None);
++        assert_eq!(versions(&store), [4, 4]);
++        assert_eq!(Leading::into_values(store), [31, 71]);
++    }
++
++    #[test]
++    fn leading_never_shortens_segmented_reads() {
++        use crate::segmented_tests::Table;
++        let store = Leading::init([10]);
++        let cells = [[20, 30].map(Leading::init_cell)];
++        let mut cx = Leading::scratch::<1, 0>();
++        for (slot, value) in [(0, 10), (1, 20)] {
++            let mut tx = Leading::begin_with_segments(&store, &mut cx, Table(&cells)).unwrap();
++            assert_eq!(tx.read_leading(slot), Ok(value));
++            assert!(!tx.used_first);
++            tx.commit().unwrap();
++        }
++    }
++}
++
++#[test]
++fn native_features_do_not_enable_the_leading_specialization() {
++    let store = SsStm::init([10]);
++    let mut cx = SsStm::scratch::<1, 0>();
++    let mut tx = SsStm::begin(&store, &mut cx).unwrap();
++    assert_eq!(tx.read_leading(0), Ok(10));
++    assert!(!tx.used_first);
++    tx.commit().unwrap();
+ }
+
+@@ -188,18 +368,23 @@ fn first_read_preserves_fault_order_observer_steps_and_empty_scans() {
+ #[test]
+ fn first_read_rejects_a_commit_after_loading_the_candidate() {
+-    static STORE: Store<1> = Store {
+-        cells: [Cell {
+-            value: AtomicU32::new(10),
+-            version: AtomicVersion::new(0),
+-        }],
+-        _identity: 0,
+-    };
+-    struct Race;
+-    impl Observer for Race {
++    // Each observer publishes to its own store, without resetting versions.
++    static STORES: [Store<1>; 3] = [const {
++        Store {
++            cells: [Cell {
++                value: AtomicU32::new(10),
++                version: AtomicVersion::new(0),
++            }],
++            _identity: 0,
++        }
++    }; 3];
++    struct Race<const I: usize>;
++    impl<const I: usize> Observer for Race<I> {
+         fn step(step: Step) {
+-            if step == Step::Candidate(0, 10) {
++            if step == Step::Candidate(0, 10)
++                && let Some(store) = STORES.get(I)
++            {
+                 // Use the native backend so the writer cannot reenter this hook.
+                 let mut peer = SsStm::scratch::<0, 1>();
+-                let _ = SsStm::begin(&STORE, &mut peer).and_then(|mut writer| {
++                let _ = SsStm::begin(store, &mut peer).and_then(|mut writer| {
+                     writer.write(0, 11)?;
+                     writer.commit()
+@@ -208,22 +393,36 @@ fn first_read_rejects_a_commit_after_loading_the_candidate() {
+         }
+     }
+-    type B = Bounded<Race, History>;
+-    let mut scratch = B::scratch::<1, 1>();
+-    let mut tx = B::begin(&STORE, &mut scratch).unwrap();
+-    assert_eq!(tx.read_single(0), Err(Fault::Conflict(ReadConflict)));
+-    assert_eq!((tx.read_count(), tx.write_count(), tx.seen), (0, 0, 0));
+-    tx.abort();
+-    assert_eq!(B::last_conflict_slot(&scratch), Some(0));
+-    assert_eq!(versions(&STORE), [2]);
+-    assert_eq!(STORE.cells[0].value.load(SeqCst), 11);
+-
+-    let mut retry = B::begin(&STORE, &mut scratch).unwrap();
+-    assert_eq!(retry.read_single(0), Ok(11));
+-    assert_eq!(retry.read_slot(0), Some(0));
+-    retry.write(0, 12).unwrap();
+-    retry.commit().unwrap();
+-    assert_eq!(B::last_conflict_slot(&scratch), None);
+-    assert_eq!(versions(&STORE), [4]);
+-    assert_eq!(STORE.cells[0].value.load(SeqCst), 12);
++    fn check<const I: usize, P: Backoff>(path: ReadPath, shortened: bool) {
++        type B<const I: usize, P> = Bounded<Race<I>, P>;
++        let store = &STORES[I];
++        let mut scratch = B::<I, P>::scratch::<1, 1>();
++        let mut tx = B::<I, P>::begin(store, &mut scratch).unwrap();
++        assert_eq!(path.read(&mut tx, 0), Err(Fault::Conflict(ReadConflict)));
++        assert_eq!(tx.used_first, shortened);
++        assert!(!tx.used_cold_fallback);
++        assert_eq!((tx.read_count(), tx.write_count(), tx.seen), (0, 0, 0));
++        assert_eq!(tx.read_slot(0), None);
++        tx.abort();
++        assert_eq!(B::<I, P>::last_conflict_slot(&scratch), Some(0));
++        assert_eq!(versions(store), [2]);
++        assert_eq!(store.cells[0].value.load(SeqCst), 11);
++
++        let mut retry = B::<I, P>::begin(store, &mut scratch).unwrap();
++        assert_eq!(path.read(&mut retry, 0), Ok(11));
++        assert_eq!(retry.used_first, shortened);
++        assert!(!retry.used_cold_fallback);
++        assert_eq!(retry.read_slot(0), Some(0));
++        retry.write(0, 12).unwrap();
++        retry.commit().unwrap();
++        assert_eq!(B::<I, P>::last_conflict_slot(&scratch), None);
++        assert_eq!(versions(store), [4]);
++        assert_eq!(store.cells[0].value.load(SeqCst), 12);
++    }
++    check::<0, History>(ReadPath::Single, crate::SS_REUSE_MODE == "matched");
++    #[cfg(feature = "ss-ordered")]
++    {
++        check::<1, History<true, true, false, true>>(ReadPath::Single, true);
++        check::<2, History<true, true, true, true>>(ReadPath::Leading, true);
++    }
+ }
+
+@@ -922,4 +1121,5 @@ enum ReadPath {
+     Ordinary,
+     Single,
++    Leading,
+     Revisit,
+     Position(usize),
+@@ -928,7 +1128,8 @@ enum ReadPath {
+
+ impl ReadPath {
+-    const CASES: [Self; 9] = [
++    const CASES: [Self; 10] = [
+         Self::Ordinary,
+         Self::Single,
++        Self::Leading,
+         Self::Revisit,
+         Self::Position(0),
+@@ -944,4 +1145,5 @@ impl ReadPath {
+             Self::Ordinary => tx.read(slot),
+             Self::Single => tx.read_single(slot),
++            Self::Leading => tx.read_leading(slot),
+             Self::Revisit => tx.read_revisit(slot),
+             Self::Position(mut cursor) => tx.read_revisit_next(slot, &mut cursor),
+@@ -959,5 +1161,6 @@ impl ReadPath {
+     fn reuses_first(self, capacity: bool, prefix: bool) -> bool {
+         crate::SS_REREAD
+-            || (crate::SS_SELECTIVE && !matches!(self, Self::Ordinary | Self::Single))
++            || (crate::SS_SELECTIVE
++                && !matches!(self, Self::Ordinary | Self::Single | Self::Leading))
+             || (crate::SS_POSITION && matches!(self, Self::Position(0) | Self::Paired(0)))
+             || match crate::SS_REUSE_MODE {
+@@ -965,5 +1168,8 @@ impl ReadPath {
+                 "capacity" => capacity,
+                 "matched" => true,
+-                "plain" => matches!(self, Self::Ordinary | Self::Single | Self::Revisit),
++                "plain" => matches!(
++                    self,
++                    Self::Ordinary | Self::Single | Self::Leading | Self::Revisit
++                ),
+                 "off" | "phase" => false,
+                 _ => panic!("unknown reuse mode"),
+diff --git a/crates/stm-backends/src/ss_stm.rs b/crates/stm-backends/src/ss_stm.rs
+index 1954c23..2ba54f2 100644
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -36,12 +36,23 @@ pub type SsStmWithCounters = Bounded<Native, History, Counts>;
+ /// REUSE adds read-phase validation and reuse on exact matches.
+ /// FIRST adds the empty-log fast path only for a single-read hint.
++/// LEADING enables the same fast path for the initial read of a longer body.
++/// SPLIT isolates fallback code for enabled first-read hints.
+ /// Use ss-ordered alone to isolate these switches from feature overrides.
+ #[cfg(feature = "ss-ordered")]
+-pub type TrialSs<const REUSE: bool, const FIRST: bool> = Bounded<Native, History<REUSE, FIRST>>;
++pub type TrialSs<
++    const REUSE: bool,
++    const FIRST: bool,
++    const LEADING: bool = false,
++    const SPLIT: bool = false,
++> = Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT>>;
+
+ /// Same read policy with the standard SS-STM diagnostic counters.
+ #[cfg(feature = "ss-ordered")]
+-pub type TrialSsWithCounters<const REUSE: bool, const FIRST: bool> =
+-    Bounded<Native, History<REUSE, FIRST>, Counts>;
++pub type TrialSsWithCounters<
++    const REUSE: bool,
++    const FIRST: bool,
++    const LEADING: bool = false,
++    const SPLIT: bool = false,
++> = Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT>, Counts>;
+
+ pub struct Bounded<H, P, D = ()>(PhantomData<(H, P, D)>);
+@@ -52,4 +63,6 @@ pub trait Backoff: Default + Send + Sync + 'static {
+     const REUSE: bool = false;
+     const FIRST: bool = false;
++    const LEADING: bool = false;
++    const SPLIT: bool = false;
+     fn record(&mut self, outcome: AttemptOutcome);
+     fn spins(&self, reason: ConflictReason, conflicts: u32) -> u32;
+@@ -67,11 +80,20 @@ impl Backoff for () {
+ // Carry the trial configuration in the type only, preserving history layout.
+ #[derive(Default)]
+-pub struct History<const REUSE: bool = false, const FIRST: bool = false>(u8);
+-
+-impl<const REUSE: bool, const FIRST: bool> Backoff for History<REUSE, FIRST> {
++pub struct History<
++    const REUSE: bool = false,
++    const FIRST: bool = false,
++    const LEADING: bool = false,
++    const SPLIT: bool = false,
++>(u8);
++
++impl<const REUSE: bool, const FIRST: bool, const LEADING: bool, const SPLIT: bool> Backoff
++    for History<REUSE, FIRST, LEADING, SPLIT>
++{
+     const ID: &'static str = backend_id!("ss-stm", Version, false);
+     const ENABLED: bool = true;
+     const REUSE: bool = REUSE;
+     const FIRST: bool = FIRST;
++    const LEADING: bool = LEADING;
++    const SPLIT: bool = SPLIT;
+
+     fn record(&mut self, outcome: AttemptOutcome) {
+@@ -108,5 +130,7 @@ pub struct Store<const N: usize> {
+ }
+
+-impl<const REUSE: bool, const FIRST: bool> Bounded<Native, History<REUSE, FIRST>> {
++impl<const REUSE: bool, const FIRST: bool, const LEADING: bool, const SPLIT: bool>
++    Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT>>
++{
+     /// Byte offsets of the value and version used by the benchmark layout audit.
+     pub fn cell_offsets<const N: usize>(slot: usize) -> Option<(usize, Option<usize>)> {
+@@ -178,4 +202,6 @@ pub struct Tx<
+     #[cfg(test)]
+     used_first: bool,
++    #[cfg(test)]
++    used_cold_fallback: bool,
+ }
+
+@@ -313,4 +339,6 @@ impl<
+             #[cfg(test)]
+             used_first: false,
++            #[cfg(test)]
++            used_cold_fallback: false,
+         }
+     }
+@@ -666,4 +694,29 @@ impl<
+     }
+
++    #[inline]
++    fn can_read_first(&self) -> bool {
++        !L::SEGMENTED && self.read_len == 0 && self.write_len == 0 && self.next >= self.end
++    }
++
++    // Only a specialized fixed-store hint can make the ordinary read rare.
++    #[inline(always)]
++    fn read_split(&mut self, slot: usize) -> Result<u32, Fault> {
++        if self.can_read_first() {
++            self.read_first(slot)
++        } else {
++            self.read_after_hint_miss(slot)
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn read_after_hint_miss(&mut self, slot: usize) -> Result<u32, Fault> {
++        #[cfg(test)]
++        {
++            self.used_cold_fallback = true;
++        }
++        self.read(slot)
++    }
++
+     // No live reads, writes or hints. Count the empty lookups and validation
+     // just as read_cell does, without searching stale scratch entries.
+@@ -908,10 +961,19 @@ impl<
+     #[inline]
+     fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
+-        if (P::FIRST || matches!(crate::SS_REUSE, ReuseMode::Matched))
+-            && !L::SEGMENTED
+-            && self.read_len == 0
+-            && self.write_len == 0
+-            && self.next >= self.end
+-        {
++        if P::SPLIT && P::FIRST && !L::SEGMENTED {
++            return self.read_split(slot);
++        }
++        if (P::FIRST || matches!(crate::SS_REUSE, ReuseMode::Matched)) && self.can_read_first() {
++            return self.read_first(slot);
++        }
++        self.read(slot)
++    }
++
++    #[inline]
++    fn read_leading(&mut self, slot: usize) -> Result<u32, Fault> {
++        if P::SPLIT && P::LEADING && !L::SEGMENTED {
++            return self.read_split(slot);
++        }
++        if P::LEADING && self.can_read_first() {
+             return self.read_first(slot);
+         }
+diff --git a/crates/stm-bench/src/first_study.rs b/crates/stm-bench/src/first_study.rs
+index dc1567d..41f4f23 100644
+--- a/crates/stm-bench/src/first_study.rs
++++ b/crates/stm-bench/src/first_study.rs
+@@ -1,3 +1,3 @@
+-//! Shared selection and labels for the fixed-store single-read study.
++//! Shared selection and labels for the fixed-store first-read study.
+ use anyhow::{Result, ensure};
+ use serde::{Deserialize, Serialize};
+@@ -13,4 +13,7 @@ pub(crate) enum Trial {
+     Matched,
+     Single,
++    Leading,
++    Split,
++    Wide,
+ }
+
+@@ -42,4 +45,7 @@ impl Trial {
+             "matched" => Ok(Self::Matched),
+             "single" => Ok(Self::Single),
++            "leading" => Ok(Self::Leading),
++            "split" => Ok(Self::Split),
++            "wide" => Ok(Self::Wide),
+             _ => anyhow::bail!("invalid EFFECT_STM_TRIAL {value:?}"),
+         }
+@@ -55,9 +61,17 @@ impl Trial {
+             Self::Matched => "matched",
+             Self::Single => "single",
++            Self::Leading => "leading",
++            Self::Split => "split",
++            Self::Wide => "wide",
+         }
+     }
+
+     pub(crate) fn reuse(self, grouped: bool) -> &'static str {
+-        if !grouped && matches!(self, Self::Matched | Self::Single) {
++        if !grouped
++            && matches!(
++                self,
++                Self::Matched | Self::Single | Self::Leading | Self::Split | Self::Wide
++            )
++        {
+             "matched"
+         } else {
+@@ -77,4 +91,7 @@ macro_rules! dispatch {
+             Trial::Matched => $run::<TrialSs<true, false>>($($arg),+),
+             Trial::Single => $run::<TrialSs<true, true>>($($arg),+),
++            Trial::Leading => $run::<TrialSs<true, true, true>>($($arg),+),
++            Trial::Split => $run::<TrialSs<true, true, false, true>>($($arg),+),
++            Trial::Wide => $run::<TrialSs<true, true, true, true>>($($arg),+),
+         }
+     }};
+@@ -94,4 +111,19 @@ fn each_label_selects_its_backend_and_grouped_controls_are_off() {
+         ("matched", TypeId::of::<TrialSs<true, false>>(), "matched"),
+         ("single", TypeId::of::<TrialSs<true, true>>(), "matched"),
++        (
++            "leading",
++            TypeId::of::<TrialSs<true, true, true>>(),
++            "matched",
++        ),
++        (
++            "split",
++            TypeId::of::<TrialSs<true, true, false, true>>(),
++            "matched",
++        ),
++        (
++            "wide",
++            TypeId::of::<TrialSs<true, true, true, true>>(),
++            "matched",
++        ),
+     ] {
+         let trial = Trial::parse(label).unwrap();
+diff --git a/crates/stm-compiler/src/containers/emit.rs b/crates/stm-compiler/src/containers/emit.rs
+index a387868..9197cb2 100644
+--- a/crates/stm-compiler/src/containers/emit.rs
++++ b/crates/stm-compiler/src/containers/emit.rs
+@@ -457,5 +457,6 @@ impl Targets<'_> {
+
+ struct Metadata<'a> {
+-    read: Ident,
++    ordinary_read: Ident,
++    first_call_read: Option<Ident>,
+     arithmetic: std::vec::IntoIter<Ty>,
+     branch_writes: std::slice::Iter<'a, u32>,
+@@ -485,5 +486,11 @@ fn step(
+         }
+         Step::Literal(v) => crate::generate::literal(v, quote!(__p)),
+-        Step::Call(op, ref operands) => call(store, op, operands, &metadata.read),
++        Step::Call(op, ref operands) => {
++            // The hint belongs only to the first call. Nested blocks can
++            // reuse outer register numbers, so consume it in emission order.
++            let hint = metadata.first_call_read.take();
++            let read = hint.as_ref().unwrap_or(&metadata.ordinary_read);
++            call(store, op, operands, read)
++        }
+         Step::Index { field, index } => {
+             let Kind::Value(_, Some(n)) = store.fields()[field].kind else {
+@@ -765,5 +772,9 @@ fn unique_write(store: &Store, code: &[Step], slot: &mut Option<usize>) -> bool
+ }
+
+-fn attempt_hooks(tx: &Transaction, store: &Store, rt: &TokenStream) -> (TokenStream, TokenStream) {
++fn attempt_hooks(
++    tx: &Transaction,
++    store: &Store,
++    rt: &TokenStream,
++) -> (Option<TokenStream>, TokenStream) {
+     use crate::generate::READ_PREFIX;
+     let mut slots = Vec::new();
+@@ -820,12 +831,12 @@ fn attempt_hooks(tx: &Transaction, store: &Store, rt: &TokenStream) -> (TokenStr
+         ordinary
+     };
+-    (quote!(#hints), finish)
++    (hints, finish)
+ }
+
+-// The shared dialect has its own verified steps. Only direct u32 accesses
+-// in a straight-line body can use the single-read hint.
+-fn single_read(tx: &Transaction, store: &Store) -> bool {
++// A straight-line prefix can establish the first access even if the
++// remaining steps rule out the stronger single-read hint.
++fn first_call_read(tx: &Transaction, store: &Store, prefetch_reads: bool) -> Option<Ident> {
+     let mut found = false;
+-    for step in &tx.code {
++    let single = tx.code.iter().all(|step| {
+         match step {
+             Step::Call(op, _) => {
+@@ -848,10 +859,19 @@ fn single_read(tx: &Transaction, store: &Store) -> bool {
+             | Step::Neg(_)
+             | Step::Cast(..)
+-            | Step::Index { .. }
+-            | Step::Return(_) => {}
++            | Step::Index { .. } => {}
++            Step::Return(_) if found => {}
+             _ => return false,
+         }
++        true
++    });
++    if !found {
++        None
++    } else if single {
++        Some(ident("read_single"))
++    } else if !prefetch_reads {
++        Some(ident("read_leading"))
++    } else {
++        None
+     }
+-    found
+ }
+
+@@ -880,10 +900,8 @@ fn transaction(
+     // Walk verified operations in emission order, including the canonical
+     // variant order of a match regardless of the source order of its arms.
++    let (hints, finish) = attempt_hooks(tx, store, rt);
+     let mut metadata = Metadata {
+-        read: ident(if single_read(tx, store) {
+-            "read_single"
+-        } else {
+-            "read"
+-        }),
++        ordinary_read: ident("read"),
++        first_call_read: first_call_read(tx, store, hints.is_some()),
+         arithmetic: arithmetic.into_iter(),
+         branch_writes: tx.branch_writes.iter(),
+@@ -902,5 +920,4 @@ fn transaction(
+     let temp = tx.bounds.temp_words;
+     let hash = tx.program_hash(store);
+-    let (hints, finish) = attempt_hooks(tx, store, rt);
+     let context = quote!(__c::Context<<S::Storage as __c::Storage>::Backend,R,W>);
+     let report = quote!(__c::Report<#output>);
+@@ -1037,8 +1054,10 @@ fn transaction(
+
+ #[test]
+-fn shared_single_read_selects_increment_and_leaves_multiple_reads_ordinary() {
++fn shared_hints_distinguish_single_leading_and_prefetched_reads() {
+     let emit = |transaction: &str| {
+         let source = format!(
+-            "pub mod m {{ pub shared {{ values:[u32;1024], x:u32 }} pub transaction {transaction} }}"
++            "pub mod m {{ pub shared {{ values:[u32;1024], x:u32, wide:u64 }}
++                fn helper()->u32 {{read(x)}}
++                pub transaction {transaction} }}"
+         );
+         super::generated_source(source.parse().unwrap())
+@@ -1055,4 +1074,5 @@ fn shared_single_read_selects_increment_and_leaves_multiple_reads_ordinary() {
+     );
+     assert_eq!(increment.matches("tx.read_single(").count(), 1);
++    assert!(!increment.contains("read_leading"));
+     assert_eq!(increment.matches("tx.read(").count(), 0);
+     assert_eq!(increment.matches("tx.write(").count(), 1);
+@@ -1064,13 +1084,33 @@ fn shared_single_read_selects_increment_and_leaves_multiple_reads_ordinary() {
+     );
+     assert_eq!(read8.matches("tx.read_single(").count(), 0);
+-    assert_eq!(read8.matches("tx.read(").count(), 8);
++    assert_eq!(read8.matches("tx.read_leading(").count(), 1);
++    assert_eq!(read8.matches("tx.read(").count(), 7);
++    assert!(read8.find("tx.read_leading(").unwrap() < read8.find("tx.read(").unwrap());
+     let get = emit("get()->u32 {read(x)}");
+     assert_eq!(get.matches("tx.read_single(").count(), 1);
++    for tx in [
++        "get(i:u32)->u32 {let j=i+1;read(values[j])+read(values[j])}",
++        "get(i:u32)->u32 {read(values[i])+read(x)}",
++        "get()->u32 {let mut s=0;for i in 0..8 {s=s+read(values[i]);}s}",
++        "get(i:u32)->u32 {let v=read(x);if v==0 {return read(values[i]);} read(x)}",
++        "get(n:u32)->u32 {let v=read(x);for i in 0..bounded(n,8) {write(values[i],read(x));}v}",
++    ] {
++        let code = emit(tx);
++        assert_eq!(code.matches("tx.read_leading(").count(), 1, "{tx}");
++        assert!(code.find("tx.read_leading(").unwrap() < code.find("tx.read(").unwrap());
++        assert!(!code.contains("read_single"), "{tx}");
++    }
++    assert!(emit("get()->u32 {read(x)+read(x)}").contains("prefetch_reads"));
+     for tx in [
+         "get()->u32 {read(x)+read(x)}",
+         "get()->u32 {write(x,1);read(x)}",
+-        "get()->u32 {let mut s=0;for i in 0..8 {s=s+read(values[i]);}s}",
++        "get()->u32 {let v=read(wide);read(x)}",
++        "get()->u32 {helper()+read(values[0])}",
++        "get(i:u32)->u32 {if i==0 {return read(x);}read(values[i])}",
++        "get(n:u32)->u32 {for i in 0..bounded(n,8) {write(values[i],read(x));}read(x)}",
+     ] {
+-        assert!(!emit(tx).contains("read_single"), "{tx}");
++        let code = emit(tx);
++        assert!(!code.contains("read_single"), "{tx}");
++        assert!(!code.contains("read_leading"), "{tx}");
+     }
+ }
+diff --git a/crates/stm-compiler/src/generate/segmented.rs b/crates/stm-compiler/src/generate/segmented.rs
+index 4590c1f..015ff51 100644
+--- a/crates/stm-compiler/src/generate/segmented.rs
++++ b/crates/stm-compiler/src/generate/segmented.rs
+@@ -133,5 +133,5 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
+     let k = program.longest_path() as u32;
+     let result = rust_type(program, program.result_type());
+-    let body = body(program, None);
++    let body = body(program, None, false);
+     let cx = quote!(super::Context<O::Backend, {R}, {W}>);
+     let report = quote!(SegmentedReport<#result>);
+diff --git a/crates/stm-compiler/src/generate.rs b/crates/stm-compiler/src/generate.rs
+index 439dd14..f6e99af 100644
+--- a/crates/stm-compiler/src/generate.rs
++++ b/crates/stm-compiler/src/generate.rs
+@@ -659,5 +659,5 @@ pub(crate) const READ_PREFIX: usize = 16;
+ // Hints never evaluate an index, branch, or user computation early. Keep
+ // duplicates: the limit counts instructions, including aliases.
+-fn attempt_hooks(program: &VerifiedProgram) -> (TokenStream, TokenStream) {
++fn attempt_hooks(program: &VerifiedProgram) -> (Option<TokenStream>, TokenStream) {
+     let mut slots = Vec::new();
+     for op in program.instructions() {
+@@ -727,5 +727,5 @@ fn attempt_hooks(program: &VerifiedProgram) -> (TokenStream, TokenStream) {
+         quote!(state.finish(outcome))
+     };
+-    (quote!(#hints), finish)
++    (hints, finish)
+ }
+
+@@ -748,6 +748,10 @@ fn specialization(program: &VerifiedProgram, runtime: &TokenStream) -> TokenStre
+     let constants = bounds(program);
+     let result = rust_type(program, program.result_type());
+-    let body = body(program, prefetch::first_loop(program, runtime));
+     let (hints, finish) = attempt_hooks(program);
++    let body = body(
++        program,
++        prefetch::first_loop(program, runtime),
++        hints.is_some(),
++    );
+     let cx = quote!(super::Context<B,{R},{W}>);
+     let report = quote!(Report<#result>);
+@@ -959,4 +963,32 @@ fn single_read(program: &VerifiedProgram) -> bool {
+ }
+
++// Stop at the first non-scalar operation other than resolving a u32 array
++// index. In particular, never descend into a branch, helper, or loop.
++fn leading_read(program: &VerifiedProgram) -> Option<usize> {
++    for (pc, &op) in program.instructions().iter().enumerate() {
++        if program.node_operation(pc).is_some() {
++            return None;
++        }
++        let Instruction::Let(dst, expr) = op else {
++            return None;
++        };
++        match expr {
++            Expression::Read(_) => return Some(pc),
++            Expression::ReadAt(slot) => {
++                let Type::Slot(arg) = program.outer_registers()[slot] else {
++                    return None;
++                };
++                return matches!(program.arguments()[arg], Argument::Array(_, Type::U32))
++                    .then_some(pc);
++            }
++            Expression::Resolve(arg, _)
++                if matches!(program.arguments()[arg], Argument::Array(_, Type::U32)) => {}
++            _ if program.outer_registers()[dst].is_scalar() => {}
++            _ => return None,
++        }
++    }
++    None
++}
++
+ #[test]
+ fn single_read_requires_one_direct_access_before_any_write() {
+@@ -981,9 +1013,13 @@ fn single_read_requires_one_direct_access_before_any_write() {
+         "(x:Var<u64>,y:Var<u32>)->u32 {let n=read(x);read(y)}",
+         "(a:Arena<3,u32>)->bool {is_null(read(a.root))}",
+-        "(a:Arena<3,u32>,x:Var<u32>)->u32 {let n=read(x);write(a.root,null(a));n}",
+         "(p:Pool<3,u32>,x:Var<u32>)->u32 {let n=alloc(p);read(x)}",
+     ] {
+-        assert!(!emit(tx).contains("read_single"), "{tx}");
++        let code = emit(tx);
++        assert!(!code.contains("read_single"), "{tx}");
++        assert!(!code.contains("read_leading"), "{tx}");
+     }
++    let code = emit("(a:Arena<3,u32>,x:Var<u32>)->u32 {let n=read(x);write(a.root,null(a));n}");
++    assert!(!code.contains("read_single"));
++    assert_eq!(code.matches("Attempt::read_leading(").count(), 1);
+ }
+
+@@ -1205,5 +1241,9 @@ fn bind_result(program: &VerifiedProgram, dst: usize, result: Type) -> TokenStre
+ // Verification guarantees properly nested forward branches. Build one Rust
+ // block per branch, including when several branches share a join point.
+-fn body(program: &VerifiedProgram, mut prefetch: Option<prefetch::Plan>) -> TokenStream {
++fn body(
++    program: &VerifiedProgram,
++    mut prefetch: Option<prefetch::Plan>,
++    prefetch_reads: bool,
++) -> TokenStream {
+     let value = |v| value(program, v);
+     enum Block {
+@@ -1222,4 +1262,9 @@ fn body(program: &VerifiedProgram, mut prefetch: Option<prefetch::Plan>) -> Toke
+     let cursors = revisit::cursors(program);
+     let single = single_read(program);
++    let leading = if single || prefetch_reads || prefetch.is_some() {
++        None
++    } else {
++        leading_read(program)
++    };
+     for pc in 0..=program.instructions().len() {
+         while matches!(blocks.last(), Some((end, _, _)) if *end == pc) {
+@@ -1361,4 +1406,6 @@ fn body(program: &VerifiedProgram, mut prefetch: Option<prefetch::Plan>) -> Toke
+                     if single {
+                         quote!(Attempt::read_single(_tx, #slot)?)
++                    } else if leading == Some(pc) {
++                        quote!(Attempt::read_leading(_tx, #slot)?)
+                     } else {
+                         revisit::read(revisit, slot)
+diff --git a/crates/stm-compiler/tests/repeat_codegen.rs b/crates/stm-compiler/tests/repeat_codegen.rs
+index 936cbf1..38a2cd8 100644
+--- a/crates/stm-compiler/tests/repeat_codegen.rs
++++ b/crates/stm-compiler/tests/repeat_codegen.rs
+@@ -22,5 +22,10 @@ fn read_sites(rust: &str) -> Vec<&str> {
+             matches!(
+                 *method,
+-                "read" | "read_revisit" | "read_revisit_next" | "read_revisit_at"
++                "read"
++                    | "read_single"
++                    | "read_leading"
++                    | "read_revisit"
++                    | "read_revisit_next"
++                    | "read_revisit_at"
+             )
+         })
+@@ -28,4 +33,40 @@ fn read_sites(rust: &str) -> Vec<&str> {
+ }
+
++#[test]
++fn leading_read_changes_only_the_first_unprefetched_direct_site() {
++    let emit = |code: &str| {
++        body(&format!(
++            "pub transaction t(a:Array<8,u32>,x:Var<u32>,i:u32)->u32 {{ {code} }}"
++        ))
++    };
++    let (rust, ordinary) = emit("let j=i+1; read(a[j])+read(a[j])+read(x)");
++    assert_eq!(read_sites(&rust), ["read_leading", "read_revisit", "read"]);
++    assert_eq!(rust.matches("state . charge").count(), ordinary);
++    let (rust, _) = emit(
++        "read(a[0])+read(a[1])+read(a[2])+read(a[3])
++         +read(a[4])+read(a[5])+read(a[6])+read(a[7])",
++    );
++    let sites = read_sites(&rust);
++    assert_eq!(sites[0], "read_leading");
++    assert_eq!(&sites[1..], ["read"; 7]);
++    let (rust, _) = emit("let v=read(x); if v==0 {return read(a[i]);} read(x)");
++    assert_eq!(read_sites(&rust), ["read_leading", "read", "read_revisit"]);
++    let (rust, _) = emit("let mut s=read(x);for j in 0..bounded(i,8){s=s+read(a[j]);}s");
++    assert_eq!(read_sites(&rust), ["read_leading", "read"]);
++    assert_eq!(read_sites(&emit("read(a[i])").0), ["read_single"]);
++    let (rust, _) = emit("read(x)+read(x)");
++    assert!(rust.contains("Attempt :: prefetch_reads"));
++    assert_eq!(read_sites(&rust), ["read", "read_revisit"]);
++    for code in [
++        "write(x,1);read(a[i])",
++        "if i==0 {return read(x);} read(a[i])",
++        "let mut s=0;for j in 0..bounded(i,8){s=s+read(a[j]);}s+read(x)",
++    ] {
++        let (rust, _) = emit(code);
++        assert!(!rust.contains("read_leading"), "{code}");
++        assert!(!rust.contains("read_single"), "{code}");
++    }
++}
++
+ #[test]
+ fn direct_reads_distinguish_arguments_and_index_operands() {
+@@ -89,4 +130,5 @@ fn two_pass_indirect_scan_marks_only_the_second_pass() {
+     assert_eq!(rust.matches("if index >=").count(), 7);
+     assert_eq!(rust.matches("Attempt :: prefetch_loop").count(), 1);
++    assert!(!rust.contains("read_leading"));
+     let mut tail = rust.as_str();
+     for expected in [
+diff --git a/crates/stm-spi/src/lib.rs b/crates/stm-spi/src/lib.rs
+index 66497cf..49ec01d 100644
+--- a/crates/stm-spi/src/lib.rs
++++ b/crates/stm-spi/src/lib.rs
+@@ -416,4 +416,12 @@ pub trait Attempt: Sized {
+     }
+
++    /// Reads a slot expected to be the first access in this attempt.
++    /// Further reads may follow. All [`Self::read`] guarantees apply even
++    /// with prior reads, pending writes, or unconsumed prefetch hints.
++    #[inline]
++    fn read_leading(&mut self, slot: usize) -> Result<u32, Fault> {
++        self.read(slot)
++    }
++
+     /// Reads a slot that may already have been read in this attempt.
+     /// The hint may be wrong. All [`Self::read`] guarantees still apply,

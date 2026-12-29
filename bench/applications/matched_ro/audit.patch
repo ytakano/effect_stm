@@ -1,0 +1,51 @@
+diff --git a/bench/stamp/audit.py b/bench/stamp/audit.py
+--- a/bench/stamp/audit.py
++++ b/bench/stamp/audit.py
+@@ -84,4 +84,23 @@
+
+
++def _update_aliases():
++    """Only these two Call::run pairs may share a disassembly label."""
++    flags = "true, true, false, true, false, false, false, true"
++    base = "stm_backends::wide::ss_stm::Bounded<stm_backends::atomic::Native, stm_backends::wide::ss_stm::History"
++    backends = (f"{base}<{flags}>>", f"{base}<{flags}, true>>")
++    if not set(backends).issubset(BACKENDS):
++        return {}
++    aliases = {}
++    for app, tx in (("intruder", "consumed"), ("kmeans", "load")):
++        size, r, w, _ = LAYOUTS[app]
++        split, pair = (
++            (f"<stm_bench::stamp::{app}::tx::{tx}::Call<{backend}, {size}, &stm::wait::NoWait>>"
++             f"::run::<{r}, {w}>").encode()
++            for backend in backends
++        )
++        aliases[split], aliases[pair] = pair, split
++    return aliases
++
++
+ def _check(tree, link, symbols, assembly, grouped=False, indexed=False):
+     for kind, data in (("tree", tree), ("map", link), ("nm", symbols), ("objdump", assembly)):
+@@ -93,4 +112,8 @@
+     emitted.update(re.sub(rb" \(\.llvm\.[0-9]+\)$", b"", m[3])
+                    for m in LLD.finditer(link) if b"::Call<" in m[3])
++    # These functions are out of line in the updates build. Keep both Store
++    # edges mandatory even if both symbol tables lose the same name.
++    aliases = _update_aliases()
++    emitted.update(aliases)
+     names, edges = _expected(emitted)
+     if grouped:
+@@ -130,8 +153,12 @@
+             if any(entries[target][0] not in calls for target in edges[name]):
+                 raise RuntimeError(f"missing direct transaction call in {name!r}")
+-    if seen != names:
+-        raise RuntimeError(f"missing STAMP disassembly {min(names - seen)!r}")
++    # objdump can print just one spelling of a folded body. Both names
++    # already passed the nm/map comparison and both direct calls above.
++    for name in names - seen:
++        other = aliases.get(name)
++        if other not in seen or entries[other] != entries[name]:
++            raise RuntimeError(f"missing STAMP disassembly {name!r}")
+     return {"entries": len(entries), "direct_calls": sum(map(len, edges.values()))}
+
+
+ def _run(*command, cwd=ROOT):

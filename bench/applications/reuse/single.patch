@@ -1,0 +1,437 @@
+diff --git a/crates/stm-backends/src/ss_stm.rs b/crates/stm-backends/src/ss_stm.rs
+index d0ecb41..3a3bc89 100644
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -877,4 +877,9 @@ impl<
+     #[inline]
+     fn read(&mut self, slot: usize) -> Result<u32, Fault> {
++        self.read_cell::<{ crate::SS_REREAD }, false>(slot, 0, &mut 0)
++    }
++
++    #[inline]
++    fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
+         if matches!(crate::SS_REUSE, ReuseMode::Matched)
+             && !L::SEGMENTED
+@@ -885,5 +890,5 @@ impl<
+             return self.read_first(slot);
+         }
+-        self.read_cell::<{ crate::SS_REREAD }, false>(slot, 0, &mut 0)
++        self.read(slot)
+     }
+
+diff --git a/crates/stm-backends/src/ss_stm/tests.rs b/crates/stm-backends/src/ss_stm/tests.rs
+index 7b89c35..b47b946 100644
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -68,6 +68,6 @@ fn first_read_preserves_fault_order_observer_steps_and_empty_scans() {
+     let mut empty = B::scratch::<0, 0>();
+     let mut tx = B::begin(&store, &mut empty).unwrap();
+-    assert_eq!(tx.read(usize::MAX), Err(Fault::OutOfBounds));
+-    assert_eq!(tx.read(1), Err(Fault::ReadFull));
++    assert_eq!(tx.read_single(usize::MAX), Err(Fault::OutOfBounds));
++    assert_eq!(tx.read_single(1), Err(Fault::ReadFull));
+     tx.abort();
+     assert_eq!(INDEX.load(SeqCst), 0);
+@@ -79,5 +79,5 @@ fn first_read_preserves_fault_order_observer_steps_and_empty_scans() {
+     let mut scratch = B::scratch::<1, 0>();
+     let mut tx = B::begin(&store, &mut scratch).unwrap();
+-    assert_eq!(tx.read(1), Err(Fault::Conflict(ReadConflict)));
++    assert_eq!(tx.read_single(1), Err(Fault::Conflict(ReadConflict)));
+     assert_eq!((tx.read_count(), tx.seen), (0, 0));
+     tx.abort();
+@@ -87,5 +87,5 @@ fn first_read_preserves_fault_order_observer_steps_and_empty_scans() {
+
+     let mut retry = B::begin(&store, &mut scratch).unwrap();
+-    assert_eq!(retry.read(1), Ok(20));
++    assert_eq!(retry.read_single(1), Ok(20));
+     assert_eq!((retry.read_slot(0), retry.seen), (Some(1), 2));
+     retry.commit().unwrap();
+@@ -126,5 +126,5 @@ fn first_read_rejects_a_commit_after_loading_the_candidate() {
+     let mut scratch = B::scratch::<1, 1>();
+     let mut tx = B::begin(&STORE, &mut scratch).unwrap();
+-    assert_eq!(tx.read(0), Err(Fault::Conflict(ReadConflict)));
++    assert_eq!(tx.read_single(0), Err(Fault::Conflict(ReadConflict)));
+     assert_eq!((tx.read_count(), tx.write_count(), tx.seen), (0, 0, 0));
+     tx.abort();
+@@ -134,5 +134,5 @@ fn first_read_rejects_a_commit_after_loading_the_candidate() {
+
+     let mut retry = B::begin(&STORE, &mut scratch).unwrap();
+-    assert_eq!(retry.read(0), Ok(11));
++    assert_eq!(retry.read_single(0), Ok(11));
+     assert_eq!(retry.read_slot(0), Some(0));
+     retry.write(0, 12).unwrap();
+@@ -151,14 +151,14 @@ fn first_shared_read_after_restoring_writes_respects_remaining_hints() {
+         tx.prefetch_reads(if remaining { &[0, 1] } else { &[0] });
+         tx.write(0, 99).unwrap();
+-        assert_eq!(tx.read(0), Ok(99));
++        assert_eq!(tx.read_single(0), Ok(99));
+         assert!(tx.restore_writes(&[]));
+         assert_eq!((tx.read_count(), tx.write_count(), tx.next), (0, 0, 1));
+         replace_pair(&store);
+         if remaining {
+-            assert_eq!(tx.read(1), Err(Fault::Conflict(ReadConflict)));
++            assert_eq!(tx.read_single(1), Err(Fault::Conflict(ReadConflict)));
+             assert_eq!((tx.next, tx.end), (1, 2));
+             tx.abort();
+         } else {
+-            assert_eq!(tx.read(1), Ok(70));
++            assert_eq!(tx.read_single(1), Ok(70));
+             assert_eq!((tx.next, tx.end), (1, 0));
+             assert_eq!(tx.scratch.reads[0].version, 4);
+@@ -172,4 +172,21 @@ fn first_shared_read_after_restoring_writes_respects_remaining_hints() {
+ }
+
++#[test]
++fn incorrect_single_hint_respects_a_pending_write_without_read_capacity() {
++    let store = SsStm::init([60, 40]);
++    let mut scratch = SsStm::scratch::<0, 1>();
++    let mut tx = SsStm::begin(&store, &mut scratch).unwrap();
++    tx.write(0, 99).unwrap();
++    assert_eq!(tx.read_single(0), Ok(99));
++    assert_eq!(tx.read_single(1), Err(Fault::ReadFull));
++    assert_eq!(tx.read_count(), 0);
++    tx.abort();
++    assert_eq!(versions(&store), [0, 0]);
++    let mut retry = SsStm::begin(&store, &mut scratch).unwrap();
++    retry.write(1, 42).unwrap();
++    retry.commit().unwrap();
++    assert_eq!(SsStm::into_values(store), [60, 42]);
++}
++
+ #[test]
+ fn ordered_prefetch_reads_versions_only_and_locks_from_observed_versions() {
+@@ -819,4 +836,5 @@ fn segment_validation_detects_stale_overlap_and_tracks_costs() {
+ enum ReadPath {
+     Ordinary,
++    Single,
+     Revisit,
+     Position(usize),
+@@ -825,6 +843,7 @@ enum ReadPath {
+
+ impl ReadPath {
+-    const CASES: [Self; 8] = [
++    const CASES: [Self; 9] = [
+         Self::Ordinary,
++        Self::Single,
+         Self::Revisit,
+         Self::Position(0),
+@@ -839,4 +858,5 @@ impl ReadPath {
+         match self {
+             Self::Ordinary => tx.read(slot),
++            Self::Single => tx.read_single(slot),
+             Self::Revisit => tx.read_revisit(slot),
+             Self::Position(mut cursor) => tx.read_revisit_next(slot, &mut cursor),
+@@ -854,5 +874,5 @@ impl ReadPath {
+     fn reuses_first(self, capacity: bool, prefix: bool) -> bool {
+         crate::SS_REREAD
+-            || (crate::SS_SELECTIVE && !matches!(self, Self::Ordinary))
++            || (crate::SS_SELECTIVE && !matches!(self, Self::Ordinary | Self::Single))
+             || (crate::SS_POSITION && matches!(self, Self::Position(0) | Self::Paired(0)))
+             || match crate::SS_REUSE_MODE {
+@@ -860,5 +880,5 @@ impl ReadPath {
+                 "capacity" => capacity,
+                 "matched" => true,
+-                "plain" => matches!(self, Self::Ordinary | Self::Revisit),
++                "plain" => matches!(self, Self::Ordinary | Self::Single | Self::Revisit),
+                 "off" | "phase" => false,
+                 _ => panic!("unknown reuse mode"),
+diff --git a/crates/stm-compiler/src/containers/emit.rs b/crates/stm-compiler/src/containers/emit.rs
+index 835a1a8..a387868 100644
+--- a/crates/stm-compiler/src/containers/emit.rs
++++ b/crates/stm-compiler/src/containers/emit.rs
+@@ -338,5 +338,5 @@ fn value_location(store: &Store, op: Operation) -> (usize, Ty) {
+ }
+
+-fn value_access(store: &Store, op: Operation, args: &[TokenStream]) -> TokenStream {
++fn value_access(store: &Store, op: Operation, args: &[TokenStream], read: &Ident) -> TokenStream {
+     let Kind::Value(item, count) = store.fields()[op.field].kind else {
+         unreachable!()
+@@ -361,5 +361,5 @@ fn value_access(store: &Store, op: Operation, args: &[TokenStream]) -> TokenStre
+         }
+     } else if target == super::WORD {
+-        quote!(tx.read(#slot)?)
++        quote!(tx.#read(#slot)?)
+     } else {
+         quote!(tx.load::<#t>(#slot)?)
+@@ -367,5 +367,5 @@ fn value_access(store: &Store, op: Operation, args: &[TokenStream]) -> TokenStre
+ }
+
+-fn call(store: &Store, op: Operation, operands: &[usize]) -> TokenStream {
++fn call(store: &Store, op: Operation, operands: &[usize], read: &Ident) -> TokenStream {
+     use Method::*;
+     let mut args = operands
+@@ -379,10 +379,10 @@ fn call(store: &Store, op: Operation, operands: &[usize]) -> TokenStream {
+     let base = field.base as usize;
+     if matches!(field.kind, Kind::Value(..)) {
+-        return value_access(store, op, &args);
++        return value_access(store, op, &args, read);
+     }
+     let region = select(store, op.field);
+     let method = ident(match op.method {
+         ReadField(_) | WriteField(_) => unreachable!(),
+-        Read => return quote!(tx.read(#base)?),
++        Read => return quote!(tx.#read(#base)?),
+         Write => return quote!(tx.write(#base,#(#args),*)?),
+         Len => "len",
+@@ -457,4 +457,5 @@ impl Targets<'_> {
+
+ struct Metadata<'a> {
++    read: Ident,
+     arithmetic: std::vec::IntoIter<Ty>,
+     branch_writes: std::slice::Iter<'a, u32>,
+@@ -484,5 +485,5 @@ fn step(
+         }
+         Step::Literal(v) => crate::generate::literal(v, quote!(__p)),
+-        Step::Call(op, ref operands) => call(store, op, operands),
++        Step::Call(op, ref operands) => call(store, op, operands, &metadata.read),
+         Step::Index { field, index } => {
+             let Kind::Value(_, Some(n)) = store.fields()[field].kind else {
+@@ -822,4 +823,37 @@ fn attempt_hooks(tx: &Transaction, store: &Store, rt: &TokenStream) -> (TokenStr
+ }
+
++// The shared dialect has its own verified steps. Only direct u32 accesses
++// in a straight-line body can use the single-read hint.
++fn single_read(tx: &Transaction, store: &Store) -> bool {
++    let mut found = false;
++    for step in &tx.code {
++        match step {
++            Step::Call(op, _) => {
++                if !matches!(
++                    store.fields()[op.field].kind,
++                    Kind::Var | Kind::Value(super::WORD, _)
++                ) {
++                    return false;
++                }
++                match op.method {
++                    Method::Read if !found => found = true,
++                    Method::Write if found => {}
++                    _ => return false,
++                }
++            }
++            Step::Param(_)
++            | Step::Literal(_)
++            | Step::Binary(..)
++            | Step::Not(_)
++            | Step::Neg(_)
++            | Step::Cast(..)
++            | Step::Index { .. }
++            | Step::Return(_) => {}
++            _ => return false,
++        }
++    }
++    found
++}
++
+ fn transaction(
+     tx: &Transaction,
+@@ -847,4 +881,9 @@ fn transaction(
+     // variant order of a match regardless of the source order of its arms.
+     let mut metadata = Metadata {
++        read: ident(if single_read(tx, store) {
++            "read_single"
++        } else {
++            "read"
++        }),
+         arithmetic: arithmetic.into_iter(),
+         branch_writes: tx.branch_writes.iter(),
+@@ -997,4 +1036,44 @@ fn transaction(
+ }
+
++#[test]
++fn shared_single_read_selects_increment_and_leaves_multiple_reads_ordinary() {
++    let emit = |transaction: &str| {
++        let source = format!(
++            "pub mod m {{ pub shared {{ values:[u32;1024], x:u32 }} pub transaction {transaction} }}"
++        );
++        super::generated_source(source.parse().unwrap())
++            .unwrap()
++            .to_string()
++            .replace(' ', "")
++    };
++    let increment = emit(
++        "increment(cell:u32)->u32 {
++            let next=read(values[cell])+1;
++            write(values[cell],next);
++            next
++        }",
++    );
++    assert_eq!(increment.matches("tx.read_single(").count(), 1);
++    assert_eq!(increment.matches("tx.read(").count(), 0);
++    assert_eq!(increment.matches("tx.write(").count(), 1);
++    let read8 = emit(
++        "read8(a:u32,b:u32,c:u32,d:u32,e:u32,f:u32,g:u32,h:u32)->u32 {
++            read(values[a])+read(values[b])+read(values[c])+read(values[d])
++                +read(values[e])+read(values[f])+read(values[g])+read(values[h])
++        }",
++    );
++    assert_eq!(read8.matches("tx.read_single(").count(), 0);
++    assert_eq!(read8.matches("tx.read(").count(), 8);
++    let get = emit("get()->u32 {read(x)}");
++    assert_eq!(get.matches("tx.read_single(").count(), 1);
++    for tx in [
++        "get()->u32 {read(x)+read(x)}",
++        "get()->u32 {write(x,1);read(x)}",
++        "get()->u32 {let mut s=0;for i in 0..8 {s=s+read(values[i]);}s}",
++    ] {
++        assert!(!emit(tx).contains("read_single"), "{tx}");
++    }
++}
++
+ #[test]
+ fn version_groups_require_the_feature_and_a_shared_module() {
+diff --git a/crates/stm-compiler/src/generate.rs b/crates/stm-compiler/src/generate.rs
+index 483fe94..439dd14 100644
+--- a/crates/stm-compiler/src/generate.rs
++++ b/crates/stm-compiler/src/generate.rs
+@@ -924,4 +924,68 @@ pub(super) fn float_neg(t: Type, ty: &TokenStream, operand: TokenStream) -> Toke
+ }
+
++// Count sites, not distinct arguments: two reads of one Var have a bound
++// of one. Restrict the hint to straight-line code with no hidden accesses.
++fn single_read(program: &VerifiedProgram) -> bool {
++    let mut found = false;
++    for (pc, &op) in program.instructions().iter().enumerate() {
++        // This table includes both node and pool expansions.
++        if program.node_operation(pc).is_some() {
++            return false;
++        }
++        match op {
++            Instruction::Let(_, Expression::Read(_)) if !found => found = true,
++            Instruction::Let(_, Expression::ReadAt(slot)) if !found => {
++                let Type::Slot(arg) = program.outer_registers()[slot] else {
++                    return false;
++                };
++                if !matches!(program.arguments()[arg], Argument::Array(_, Type::U32)) {
++                    return false;
++                }
++                found = true;
++            }
++            Instruction::Let(_, Expression::Read(_) | Expression::ReadAt(_)) => return false,
++            Instruction::Write(..) | Instruction::WriteAt(..) if found => {}
++            Instruction::Let(dst, _) => {
++                let ty = program.outer_registers()[dst];
++                if !ty.is_scalar() && !matches!(ty, Type::Slot(_)) {
++                    return false;
++                }
++            }
++            Instruction::Return(_) => {}
++            _ => return false,
++        }
++    }
++    found
++}
++
++#[test]
++fn single_read_requires_one_direct_access_before_any_write() {
++    let emit = |transaction: &str| {
++        let source = format!("pub mod m {{ pub transaction t{transaction} }}");
++        let module = crate::compile(source.parse().unwrap()).unwrap();
++        generated_source(&module).to_string().replace(' ', "")
++    };
++    for tx in [
++        "(x:Var<u32>)->u32 {read(x)}",
++        "(a:Array<8,u32>,i:u32)->u32 {let n=read(a[i])+1;write(a[i],n);n}",
++    ] {
++        assert_eq!(emit(tx).matches("Attempt::read_single(").count(), 1, "{tx}");
++    }
++    let repeated = emit("(x:Var<u32>)->u32 {read(x)+read(x)}");
++    assert_eq!(repeated.matches("Attempt::read(").count(), 1);
++    assert_eq!(repeated.matches("Attempt::read_revisit(").count(), 1);
++    for tx in [
++        "(x:Var<u32>)->u32 {write(x,1);read(x)}",
++        "(a:Array<8,u32>)->u32 {write(a[0],1);read(a[1])}",
++        "(a:Array<8,u32>,n:u32)->u32 {let mut s=0;for i in 0..bounded(n,8){s=s+read(a[i]);}s}",
++        "(x:Var<u64>,y:Var<u32>)->u32 {let n=read(x);read(y)}",
++        "(a:Arena<3,u32>)->bool {is_null(read(a.root))}",
++        "(a:Arena<3,u32>,x:Var<u32>)->u32 {let n=read(x);write(a.root,null(a));n}",
++        "(p:Pool<3,u32>,x:Var<u32>)->u32 {let n=alloc(p);read(x)}",
++    ] {
++        assert!(!emit(tx).contains("read_single"), "{tx}");
++    }
++}
++
+ fn expression(
+     program: &VerifiedProgram,
+@@ -930,5 +994,5 @@ fn expression(
+     ty: &TokenStream,
+     value: impl Fn(Value) -> TokenStream,
+-    revisit: bool,
++    read: impl Fn(TokenStream) -> TokenStream,
+ ) -> TokenStream {
+     let checked = |a, b, op: TokenStream| {
+@@ -1023,5 +1087,5 @@ fn expression(
+                 })
+             } else {
+-                revisit::read(revisit, quote!(#reg))
++                read(quote!(#reg))
+             }
+         }
+@@ -1032,5 +1096,5 @@ fn expression(
+         Expression::Read(i) => {
+             let arg = argument(i);
+-            revisit::read(revisit, quote!(self.#arg))
++            read(quote!(self.#arg))
+         }
+         Expression::SameSlot(a, b) => {
+@@ -1157,4 +1221,5 @@ fn body(program: &VerifiedProgram, mut prefetch: Option<prefetch::Plan>) -> Toke
+     let mut reads = revisit::Reads::default();
+     let cursors = revisit::cursors(program);
++    let single = single_read(program);
+     for pc in 0..=program.instructions().len() {
+         while matches!(blocks.last(), Some((end, _, _)) if *end == pc) {
+@@ -1293,5 +1358,12 @@ fn body(program: &VerifiedProgram, mut prefetch: Option<prefetch::Plan>) -> Toke
+                 let ty = rust_type(program, program.registers()[dst]);
+                 let revisit = reads.record(dst, expr);
+-                let expr = expression(program, expr, program.registers()[dst], &ty, value, revisit);
++                let read = |slot| {
++                    if single {
++                        quote!(Attempt::read_single(_tx, #slot)?)
++                    } else {
++                        revisit::read(revisit, slot)
++                    }
++                };
++                let expr = expression(program, expr, program.registers()[dst], &ty, value, read);
+                 code.extend(quote!(let #reg: #ty = #expr;));
+             }
+diff --git a/crates/stm-compiler/src/generate/repeat.rs b/crates/stm-compiler/src/generate/repeat.rs
+index 148222f..d5d2398 100644
+--- a/crates/stm-compiler/src/generate/repeat.rs
++++ b/crates/stm-compiler/src/generate/repeat.rs
+@@ -220,5 +220,5 @@ impl Frame<'_> {
+                 &rust_type(self.program, ty),
+                 operand,
+-                revisit,
++                |slot| revisit::read(revisit, slot),
+             ),
+         }
+diff --git a/crates/stm-spi/src/lib.rs b/crates/stm-spi/src/lib.rs
+index 53e6193..66497cf 100644
+--- a/crates/stm-spi/src/lib.rs
++++ b/crates/stm-spi/src/lib.rs
+@@ -408,4 +408,12 @@ pub trait Attempt: Sized {
+     fn read(&mut self, slot: usize) -> Result<u32, Fault>;
+
++    /// Reads a slot expected to be the only read in this attempt.
++    /// The hint may be wrong. All [`Self::read`] guarantees apply even
++    /// when other reads or writes precede or follow this call.
++    #[inline]
++    fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
++        self.read(slot)
++    }
++
+     /// Reads a slot that may already have been read in this attempt.
+     /// The hint may be wrong. All [`Self::read`] guarantees still apply,
+diff --git a/crates/stm/src/containers/mod.rs b/crates/stm/src/containers/mod.rs
+index d9f2087..4070a04 100644
+--- a/crates/stm/src/containers/mod.rs
++++ b/crates/stm/src/containers/mod.rs
+@@ -131,4 +131,9 @@ impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
+     }
+     #[inline]
++    pub fn read_single(&mut self, slot: usize) -> Result<u32> {
++        self.tick()?;
++        Ok(self.raw.read_single(slot)?)
++    }
++    #[inline]
+     pub fn write(&mut self, slot: usize, v: u32) -> Result<()> {
+         self.tick()?;

@@ -1,0 +1,112 @@
+diff --git a/crates/stm-backends/src/exports.rs b/crates/stm-backends/src/exports.rs
+index 54b39c0..1028b94 100644
+--- a/crates/stm-backends/src/exports.rs
++++ b/crates/stm-backends/src/exports.rs
+@@ -44,9 +44,10 @@ pub mod model {
+         const SPLIT: bool = false,
+         const ONE: bool = false,
+         const TAIL: bool = false,
++        const EARLY: bool = false,
+     > = super::super::ss_stm::Bounded<
+         H,
+-        super::super::ss_stm::History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL>,
++        super::super::ss_stm::History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY>,
+     >;
+     #[cfg(feature = "tl2-bounded")]
+     pub type Tl2<H> = super::super::tl2::Bounded<H, ()>;
+diff --git a/crates/stm-conformance/tests/opacity.rs b/crates/stm-conformance/tests/opacity.rs
+index 87767b9..b25c818 100644
+--- a/crates/stm-conformance/tests/opacity.rs
++++ b/crates/stm-conformance/tests/opacity.rs
+@@ -568,6 +568,18 @@ mod first_study {
+         stale::<B>(Pause::Commit, 2);
+     }
+
++    fn pause_at_commit(gate: &Gate) -> Vec<(usize, Event)> {
++        let mut trace = Vec::new();
++        loop {
++            let event = gate.next();
++            trace.push((0, event));
++            if event == Event::Commit {
++                return trace;
++            }
++            assert!(!event.terminal(), "{trace:?}");
++        }
++    }
++
+     fn exercise_with_pending<B: Backend>() {
+         exercise::<B>();
+         const INITIAL: [u32; 2] = [10, 90];
+@@ -580,15 +592,7 @@ mod first_study {
+         let report = thread::scope(|scope| {
+             let (gate, port) = Gate::new();
+             let worker = scope.spawn(|| port.run(|| pair().run(&mut cx, policy)));
+-            let mut trace = Vec::new();
+-            loop {
+-                let event = gate.next();
+-                trace.push((0, event));
+-                if event == Event::Commit {
+-                    break;
+-                }
+-                assert!(!event.terminal(), "{trace:?}");
+-            }
++            let mut trace = pause_at_commit(&gate);
+             // Both pending reads must complete without touching shared memory.
+             assert!(trace.ends_with(&[
+                 (0, Event::Read(1)),
+@@ -632,6 +636,42 @@ mod first_study {
+         assert_eq!(db.into_values(), [61, 62]);
+     }
+
++    fn exercise_early<B: Backend>() {
++        exercise_with_pending::<B>();
++        const INITIAL: [u32; 2] = [0, 100];
++        let db = ops::Stm::<Observed<B>>::with_layout(ops::Layout::fixed(INITIAL)).unwrap();
++        let mut cx = Cx::new();
++        let success = |value| Report {
++            result: Ok(value),
++            attempts: 1,
++            conflicts: 0,
++        };
++        let report = thread::scope(|scope| {
++            let (gate, port) = Gate::new();
++            let reader = scope.spawn(|| port.run(|| Sum(false).run(&db, &mut cx, 1)));
++            let mut trace = pause_at_commit(&gate);
++            let reads = trace.iter().filter_map(|(_, event)| match event {
++                Event::ReadOut(Ok(value)) => Some(*value),
++                _ => None,
++            });
++            assert!(reads.eq(INITIAL), "{trace:?}");
++
++            // Only the snapshot before the increment has a sum of 100.
++            let (writer, events) = observe::capture(|| Inc.run(&db, &mut Cx::new(), 1));
++            assert_eq!(writer, success(1));
++            trace.extend(events.into_iter().map(|e| (1, e)));
++            let end = gate.batch(usize::MAX);
++            assert_eq!(end, [Event::Committed(Ok(()))]);
++            trace.extend(end.into_iter().map(|e| (0, e)));
++            assert_eq!(history::failure(INITIAL, &trace, Some([1, 100])), None);
++            reader.join().unwrap()
++        });
++        assert_eq!(report, success(100));
++        // The reader's scratch must accept a write based on the new value.
++        assert_eq!(Inc.run(&db, &mut cx, 1), success(2));
++        assert_eq!(db.into_values(), [2, 100]);
++    }
++
+     macro_rules! trials {
+         ($run:ident; $($name:ident => ($($flag:literal),+)),+ $(,)?) => {$(
+             #[test]
+@@ -662,6 +702,12 @@ mod first_study {
+         both => (true, true, true, true, true),
+         tail => (true, true, true, true, true, true),
+     }
++
++    trials! {
++        exercise_early;
++        early     => (true, true, true, true, false, false, true),
++        early_one => (true, true, true, true, true,  false, true),
++    }
+ }
+
+ #[test]

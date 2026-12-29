@@ -1,0 +1,4 @@
+app,variant,workers,control,speed_wins,speed_1pct,p99_wins,p99_1pct,speed_ok,p99_ok,success_ok,limit_ok,follow_up
+intruder,1,7,False,3,3,3,3,True,True,True,True,True
+labyrinth,1,7,False,2,1,0,0,True,True,True,True,False
+vacation,1,7,True,2,0,2,2,True,True,True,True,False

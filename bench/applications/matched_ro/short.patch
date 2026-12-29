@@ -1,0 +1,237 @@
+diff --git a/bench/applications/first_read/short_mutex.py b/bench/applications/first_read/short_mutex.py
+--- a/bench/applications/first_read/short_mutex.py
++++ b/bench/applications/first_read/short_mutex.py
+@@ -1,26 +1,19 @@
+ """Pair SS-STM with one blocking mutex on three fixed seven-worker workloads."""
+ import argparse
+-from contextlib import chdir
+ import gzip
+-from itertools import product
++from itertools import combinations, product
+ import os
+ from pathlib import Path
+-import shutil
+ from statistics import median
+ import subprocess
+ import time
+
+-from bench.stamp import paired, runner
++from bench.stamp import runner
+ from ..optimization import environment
+ from ..records import decode, digest, encode, file_hash, fixed, integer, require, seal, unseal
+ from ..runner import environment as snapshot, source
+-from . import calls, design, observe, series, tables
+-from .stamp_mutex import ARMS
+-
+-
+-HERE = Path(__file__).resolve().parent
+-BUILD = "ss_search.build.json"
+-EXTERNS = ("anyhow", "rustix", "serde", "serde_json", "stm", "stm_backends",
+-           "stm_bench_clock", "stm_workloads")
++from . import design, observe, release, series, stamp_mutex, tables
++
++
+ WORKS = ("hot-inc", "private-inc", "read8")
+ BLOCKS = 12
+@@ -29,78 +22,38 @@
+
+
+-def inputs(base, source):
+-    info = calls.verified(base/"normal", "isolated")
+-    with chdir(source):
+-        require(paired.source_digest() == info["build"]["source_sha256"], "wrong isolated source")
+-    example = source/"crates/stm-bench/examples/ss_search"
+-    patch = HERE/"short_mutex.patch"
+-    original = subprocess.check_output(["patch", "-s", "--batch", "--fuzz=0", "-R", "-o", "-",
+-                                        example/"short.rs", patch])
+-    modules = {p.name: file_hash(p) for p in example.glob("*.rs")}
+-    require(dict(modules, **{"short.rs": runner.sha(original)}) == info["meta"]["rust"]
+-            and file_hash(example.with_suffix(".rs")) == info["meta"]["example"], "wrong short source")
+-    require(subprocess.check_output(["rustc", "+stable", "-Vv"]) == (base/"rustc.txt").read_bytes(),
+-            "different rustc")
+-    linked = decode((base/"ss_search.json").read_bytes())
+-    libs = {}
+-    for name in EXTERNS:
+-        lib, = (base/"build/release/deps").glob(f"lib{name}-*.rlib")
+-        libs[name] = file_hash(lib)
+-        require(libs[name] in linked["inputs"], f"wrong isolated {name}")
+-    return dict(base=info["build"], source=modules["short.rs"], patch=file_hash(patch),
+-                linker=file_hash(HERE/"link.py"), libraries=libs)
+-
+-
+ def check_build(build):
+-    observe._ordered(build["base"])
+-    link = build["link"]
+-    require(build["linker"] == file_hash(HERE/"link.py") and build["patch"] == file_hash(HERE/"short_mutex.patch")
+-            and series.sha256(build["source"]) and series.sha256(build["base"]["source_sha256"])
+-            and set(build["libraries"]) == set(EXTERNS) and all(map(series.sha256, link["inputs"]))
+-            and set(build["libraries"].values()) <= set(link["inputs"])
+-            and set(link["outputs"]) == set(design.LAYOUTS) and all(map(series.sha256, link["outputs"].values()))
+-            and len(set(link["outputs"].values())) == len(design.LAYOUTS), "wrong short build")
++    layouts = set(design.LAYOUTS)
++    require(build["study"] == "updates" and set(build["layouts"]) == layouts
++            and series.sha256(build["links"]), "wrong updates release")
++    common = build["base"]
++    observe._ordered(common)
++    require(series.sha256(common["source_sha256"]) and series.sha256(common["generator_sha256"]),
++            "wrong updates source")
++    for field in ("binary_sha256", "short_sha256", "release"):
++        hashes = [info[field] for info in build["layouts"].values()]
++        require(all(map(series.sha256, hashes)) and len(set(hashes)) == len(layouts), "wrong layout hashes")
+
+
+ def identity(root):
+-    build = unseal(decode((root/BUILD).read_bytes()))
++    layouts = {}
++    for layout in design.LAYOUTS:
++        info = release.checked(root/layout, "updates")
++        base = info["build"].copy()
++        layouts[layout] = dict(release=digest(info), binary_sha256=base.pop("binary_sha256"),
++                               short_sha256=base.pop("short_sha256"))
++        links = digest(info["meta"]["links"])
++        if layout == design.LAYOUTS[0]:
++            build = dict(study="updates", base=base, links=links, layouts=layouts)
++        require(base == build["base"] and links == build["links"], "different releases across layouts")
+     check_build(build)
+-    require(build["link"] == decode((root/"ss_search.json").read_bytes())
+-            and build["linker"] == file_hash(root/"cc")
+-            and build["link"]["outputs"]["normal"] == file_hash(root/"build/ss_search"), "changed release")
+-    for layout, sha in build["link"]["outputs"].items():
+-        require(file_hash(root/layout/"bin/ordered/ss_search") == sha, "changed short binary")
+     return build
+
+
+-def compile_short(root, base, source):
+-    require(not root.is_relative_to(base), "keep the isolated release intact")
+-    before = inputs(base, source)
+-    root.mkdir(parents=True)
+-    (root/"build").mkdir()
+-    shutil.copyfile(HERE/"link.py", root/"cc")
+-    (root/"cc").chmod(0o755)
+-    deps = base/"build/release/deps"
+-    cmd = ["rustc", "+stable", "--edition=2024", "-O", "--cfg", 'feature="first-study"',
+-           "-L", f"dependency={deps}", source/"crates/stm-bench/examples/ss_search.rs"]
+-    for name in EXTERNS:
+-        lib, = deps.glob(f"lib{name}-*.rlib")
+-        cmd += ["--extern", f"{name}={lib}"]
+-    test = root/"build/test_short"
+-    subprocess.run([*cmd, "--test", "-o", test], check=True)
+-    subprocess.run([test], check=True)
+-    subprocess.run([*cmd, "-C", f"linker={root/'cc'}", "-o", root/"build/ss_search"], check=True)
+-    require(before == inputs(base, source), "short inputs changed")
+-    build = dict(before, link=decode((root/"ss_search.json").read_bytes()))
+-    (root/BUILD).write_text(encode(seal(build)) + "\n")
+-    identity(root)
+-
+-
+-def plans():
+-    labels = dict(zip(design.ARMS["isolated"], ARMS, strict=True))
++def plans(candidate):
++    labels = dict(zip(design.ARMS["updates"], stamp_mutex.arms(candidate), strict=True))
+     for b in range(BLOCKS):
+         for j, k in product(range(len(WORKS)), range(len(design.LAYOUTS))):
+             work, layout = (j+b) % len(WORKS), (k+b) % len(design.LAYOUTS)
+-            order = [labels[a] for a in design.arms_order("isolated", b, work+layout)]
++            order = [labels[a] for a in design.arms_order("updates", b, work+layout)]
+             yield dict(block=b+1, layout=design.LAYOUTS[layout], work=WORKS[work], order=order)
+
+@@ -186,7 +139,7 @@
+
+
+-def summarize(table):
++def summarize(table, candidate):
+     rows = []
+-    pairs = [(a, b) for i, a in enumerate(ARMS[:2]) for b in ARMS[i+1:]]
++    pairs = combinations(stamp_mutex.arms(candidate), 2)
+     for layout, work, (left, right) in product(design.LAYOUTS, WORKS, pairs):
+         row = dict(layout=layout, work=work, workers=N, left=left, right=right, n=BLOCKS)
+@@ -207,7 +160,7 @@
+
+
+-def walk(build, exchange, root=None):
++def walk(build, candidate, exchange, root=None):
+     table, intervals = {}, []
+-    for i, plan in enumerate(plans()):
++    for i, plan in enumerate(plans(candidate)):
+         layout, work = plan["layout"], plan["work"]
+         binary = root/layout/"bin/ordered/ss_search" if root else None
+@@ -240,5 +193,5 @@
+         else:
+             raise RuntimeError("persistent clock failures")
+-    return summarize(table), intervals
++    return summarize(table, candidate), intervals
+
+
+@@ -261,5 +214,5 @@
+
+
+-def collect(directory, root):
++def collect(directory, root, candidate):
+     require(os.sched_getaffinity(0) == {0}, "pin controller to CPU 0")
+     require("FIRST_PERF_DIR" not in os.environ and "EFFECT_STM_TRIAL" not in os.environ, "unset trial flags")
+@@ -271,5 +224,5 @@
+
+     def exchange(i, retry, arm, work, binary):
+-        sha = build["link"]["outputs"][binary.parents[2].name]
++        sha = build["layouts"][binary.parents[2].name]["short_sha256"]
+         require(file_hash(binary) == sha, "binary changed")
+         label = [i, retry, arm]
+@@ -289,10 +242,11 @@
+
+     try:
+-        summary, intervals = walk(build, exchange, root)
++        summary, intervals = walk(build, candidate, exchange, root)
+     finally:
+         after = snapshot()
+         runner.seal(directory/"after.gz", after)
+     require(identity(root) == build and controller == file_hash(__file__), "release or controller changed")
+-    data = seal(dict(build=build, schedule=digest(list(plans())), controller=controller, samples=samples,
++    data = seal(dict(build=build, candidate=candidate, schedule=digest(list(plans(candidate))),
++                     controller=controller, samples=samples,
+                      environment=evidence(before, after, intervals), before=digest(before), after=digest(after)))
+     runner.publish(directory/"samples.json.gz", gzip.compress(runner.packed(data), mtime=0))
+@@ -304,5 +258,6 @@
+     build, samples = data["build"], iter(enumerate(data["samples"]))
+     check_build(build)
+-    require(data["schedule"] == digest(list(plans())) and series.sha256(data["controller"]),
++    candidate = data["candidate"]
++    require(data["schedule"] == digest(list(plans(candidate))) and series.sha256(data["controller"]),
+             "different short schedule")
+     if root:
+@@ -321,5 +276,5 @@
+         return record["raw"]
+
+-    summary, intervals = walk(build, exchange, root)
++    summary, intervals = walk(build, candidate, exchange, root)
+     env = data["environment"]
+     require(next(samples, None) is None and env["comparison"] == "short-mutex" and env["suite"] == "short"
+@@ -337,24 +292,19 @@
+     cli = argparse.ArgumentParser(description=__doc__)
+     commands = cli.add_subparsers(required=True, dest="operation")
+-    for name in ("build", "collect", "verify"):
++    for name in ("collect", "verify"):
+         command = commands.add_parser(name)
+         command.add_argument("directory", type=Path)
+-        if name == "build":
+-            command.add_argument("--base", type=Path, required=True)
+-            command.add_argument("--source", type=Path, required=True)
+-        else:
+-            command.add_argument("--release", type=Path, required=name == "collect")
++        command.add_argument("--release", type=Path, required=name == "collect")
++        if name == "collect":
++            command.add_argument("--candidate", choices=stamp_mutex.CANDIDATES, required=True)
+     args = cli.parse_args()
+-    if args.operation == "build":
+-        compile_short(args.directory.resolve(), args.base.resolve(), args.source.resolve())
+-        return
+     if args.operation == "collect":
+         if "STM_STUDY_ROOT" in os.environ:
+             runner.MEASUREMENT_LOCK = Path(os.environ["STM_STUDY_ROOT"]).resolve()/runner.MEASUREMENT_LOCK
+         with runner.measurement_lock():
+-            collect(args.directory, args.release.resolve())
++            collect(args.directory, args.release.resolve(), args.candidate)
+     verify(args.directory, args.release)
+
+
+ if __name__ == "__main__":
+     main()

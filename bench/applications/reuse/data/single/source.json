@@ -1,0 +1,16 @@
+{
+  "backend": "0b4cf0f9e395849ec284f2c843baa85fa5d57b4b8491ed40c371241a8f016a2e",
+  "patch": "d607400a54497281da6efd4d9cc396e595d04f0adaadaee3f9474d97bbf764d8",
+  "driver": "13469bac234b33a4b503f6d5394162de546be622166411d8ab4a55c201e56d6e",
+  "driver_patch": "2cc4717a1d452826273cd3f7508456fd713f67d1420561d6426f7b2d2616364b",
+  "production": {
+    "crates/stm-backends/src/ss_stm.rs": "0b4cf0f9e395849ec284f2c843baa85fa5d57b4b8491ed40c371241a8f016a2e",
+    "crates/stm-compiler/src/containers/emit.rs": "897c8a421442657de92f513d8904affeb27c45dfae9a074fa8365c5fd2641d6c",
+    "crates/stm-compiler/src/generate.rs": "65c06ac80a71f7e11a7418ebf9c772a66697c3be77793f12bd7c534663547c23",
+    "crates/stm-compiler/src/generate/repeat.rs": "8e2a78d5406e9a0b76e34774de4f061ff267151b85639855da6c31839fc79e95",
+    "crates/stm-spi/src/lib.rs": "69fcc44e310fbe44d60f1a31519bd80ac7a87f0b70d678ffec617cd815722545",
+    "crates/stm/src/containers/mod.rs": "306c6e13c8c75e63f0b95c89f494d0daced18f904a15e12b9f1a08c0c25496a2"
+  },
+  "probe_patch": "3bb4d8a667fb53feb866e845cdd2c6639e5e6b78a3388d517978c9b1cc7a714c",
+  "link": "26d0a94f0eae28d9d8da9b7771d91c99009abc9ee7abe917b8f832e4d2ccd397"
+}

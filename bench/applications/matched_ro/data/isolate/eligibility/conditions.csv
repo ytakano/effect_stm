@@ -1,0 +1,2 @@
+suite,app,variant,workers,status,qualifying
+stamp,intruder,1,7,eligible,matched-ro split-ro pair-ro

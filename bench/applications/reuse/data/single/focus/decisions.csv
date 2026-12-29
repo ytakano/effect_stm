@@ -1,0 +1,4 @@
+stage,comparison,suite,app,input,method,workers,pairs,aa_misses,misses,aa_precise,candidate_interval,median_status,interval_status
+matrix-stamp,matched,stamp,labyrinth,1,ss,7,12,,,True,pass,pass,pass
+matrix-stamp,matched,stamp,vacation,0,ss,7,12,,,True,pass,pass,pass
+matrix-stamp,matched,stamp,vacation,1,ss,7,12,,,True,pass,pass,pass

@@ -1,0 +1,5 @@
+suite,app,variant,workers,status,qualifying
+stamp,intruder,0,5,eligible,ordered matched-ro pair-ro
+stamp,intruder,0,7,eligible,ordered matched-ro pair-ro
+stamp,intruder,1,5,eligible,ordered matched-ro pair-ro
+stamp,intruder,1,7,eligible,ordered matched-ro pair-ro

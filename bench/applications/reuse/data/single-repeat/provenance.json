@@ -1,0 +1,107 @@
+{
+  "cpu": 6,
+  "driver": "a03cd69b023414d2d99e7c73d04221193138e4c60360ee99ec617e4ef0d86040",
+  "single": {
+    "normal": {
+      "sources": {
+        "probe": "4b9b20f699bd0e0deab9bce96747e628bd513ffe28dc9c6442ea812e35fac020",
+        "script": "fa419d7b6cb8195a400b24301755119f1ac81dc140b0fed53b639579e541836b",
+        "reference": "e9b586a6bf392d2a527d71ad0d35e6c021dd5a7468c3de101db2fc044a179744",
+        "replay.rs": "18a03d3669a07964f07bd46d2e1a0cbce0bbea14746d33b6f66153075bfd2255",
+        "trials.py": "0f5c9e9ad62642ca6c4836462005899467bd3889b75161cf48236409e7d9fe09"
+      },
+      "features": {
+        "matched": "ss-reuse-match"
+      },
+      "seed": null,
+      "backend": "0b4cf0f9e395849ec284f2c843baa85fa5d57b4b8491ed40c371241a8f016a2e",
+      "lib": "5d8264907a40db309bf70e8803715871359f6136783b230a97d5ea612c728373",
+      "lock": "50aa55242e6467166460a28c014f2c36356b5ed73107b5487d90e4ebff1d48a3",
+      "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 23.1.1\n",
+      "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+      "binaries": {
+        "probe-matched": "7dbe157330b1fbc0814cca9e108e50b7babdf02906ce336a8147088be1fd15fc",
+        "replay-matched": "1dfde53b3d62e4254fa407df30620f7da4bf4d7892dbf4c8adee92afd984154d"
+      },
+      "production": {
+        "crates/stm-backends/src/ss_stm.rs": "0b4cf0f9e395849ec284f2c843baa85fa5d57b4b8491ed40c371241a8f016a2e",
+        "crates/stm-compiler/src/containers/emit.rs": "897c8a421442657de92f513d8904affeb27c45dfae9a074fa8365c5fd2641d6c",
+        "crates/stm-compiler/src/generate.rs": "65c06ac80a71f7e11a7418ebf9c772a66697c3be77793f12bd7c534663547c23",
+        "crates/stm-compiler/src/generate/repeat.rs": "8e2a78d5406e9a0b76e34774de4f061ff267151b85639855da6c31839fc79e95",
+        "crates/stm-spi/src/lib.rs": "69fcc44e310fbe44d60f1a31519bd80ac7a87f0b70d678ffec617cd815722545",
+        "crates/stm/src/containers/mod.rs": "306c6e13c8c75e63f0b95c89f494d0daced18f904a15e12b9f1a08c0c25496a2"
+      }
+    },
+    "layout17": {
+      "sources": {
+        "probe": "4b9b20f699bd0e0deab9bce96747e628bd513ffe28dc9c6442ea812e35fac020",
+        "script": "fa419d7b6cb8195a400b24301755119f1ac81dc140b0fed53b639579e541836b",
+        "reference": "e9b586a6bf392d2a527d71ad0d35e6c021dd5a7468c3de101db2fc044a179744",
+        "replay.rs": "18a03d3669a07964f07bd46d2e1a0cbce0bbea14746d33b6f66153075bfd2255",
+        "trials.py": "0f5c9e9ad62642ca6c4836462005899467bd3889b75161cf48236409e7d9fe09"
+      },
+      "features": {
+        "matched": "ss-reuse-match"
+      },
+      "seed": 17,
+      "backend": "0b4cf0f9e395849ec284f2c843baa85fa5d57b4b8491ed40c371241a8f016a2e",
+      "lib": "5d8264907a40db309bf70e8803715871359f6136783b230a97d5ea612c728373",
+      "lock": "50aa55242e6467166460a28c014f2c36356b5ed73107b5487d90e4ebff1d48a3",
+      "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 23.1.1\n",
+      "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+      "binaries": {
+        "probe-matched": "e9b992c3f48b62de35af12634dde40f6f0e78d8fb0d549ce1c88616c091ed3b9",
+        "replay-matched": "13b5b0d3ce1f8daca59316100245c5f5746c29f730d678be0417e528a4ccd9e2"
+      },
+      "production": {
+        "crates/stm-backends/src/ss_stm.rs": "0b4cf0f9e395849ec284f2c843baa85fa5d57b4b8491ed40c371241a8f016a2e",
+        "crates/stm-compiler/src/containers/emit.rs": "897c8a421442657de92f513d8904affeb27c45dfae9a074fa8365c5fd2641d6c",
+        "crates/stm-compiler/src/generate.rs": "65c06ac80a71f7e11a7418ebf9c772a66697c3be77793f12bd7c534663547c23",
+        "crates/stm-compiler/src/generate/repeat.rs": "8e2a78d5406e9a0b76e34774de4f061ff267151b85639855da6c31839fc79e95",
+        "crates/stm-spi/src/lib.rs": "69fcc44e310fbe44d60f1a31519bd80ac7a87f0b70d678ffec617cd815722545",
+        "crates/stm/src/containers/mod.rs": "306c6e13c8c75e63f0b95c89f494d0daced18f904a15e12b9f1a08c0c25496a2"
+      }
+    },
+    "layout43": {
+      "sources": {
+        "probe": "4b9b20f699bd0e0deab9bce96747e628bd513ffe28dc9c6442ea812e35fac020",
+        "script": "fa419d7b6cb8195a400b24301755119f1ac81dc140b0fed53b639579e541836b",
+        "reference": "e9b586a6bf392d2a527d71ad0d35e6c021dd5a7468c3de101db2fc044a179744",
+        "replay.rs": "18a03d3669a07964f07bd46d2e1a0cbce0bbea14746d33b6f66153075bfd2255",
+        "trials.py": "0f5c9e9ad62642ca6c4836462005899467bd3889b75161cf48236409e7d9fe09"
+      },
+      "features": {
+        "matched": "ss-reuse-match"
+      },
+      "seed": 43,
+      "backend": "0b4cf0f9e395849ec284f2c843baa85fa5d57b4b8491ed40c371241a8f016a2e",
+      "lib": "5d8264907a40db309bf70e8803715871359f6136783b230a97d5ea612c728373",
+      "lock": "50aa55242e6467166460a28c014f2c36356b5ed73107b5487d90e4ebff1d48a3",
+      "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 23.1.1\n",
+      "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+      "binaries": {
+        "probe-matched": "c75e7d564b3c7544188531e0b70a47a530251c375dade74cfa75b34964ae1d20",
+        "replay-matched": "20d41930ac5be4c36460da116b22976e7e0b6e6ae4cbfccbc14e319b41bcf737"
+      },
+      "production": {
+        "crates/stm-backends/src/ss_stm.rs": "0b4cf0f9e395849ec284f2c843baa85fa5d57b4b8491ed40c371241a8f016a2e",
+        "crates/stm-compiler/src/containers/emit.rs": "897c8a421442657de92f513d8904affeb27c45dfae9a074fa8365c5fd2641d6c",
+        "crates/stm-compiler/src/generate.rs": "65c06ac80a71f7e11a7418ebf9c772a66697c3be77793f12bd7c534663547c23",
+        "crates/stm-compiler/src/generate/repeat.rs": "8e2a78d5406e9a0b76e34774de4f061ff267151b85639855da6c31839fc79e95",
+        "crates/stm-spi/src/lib.rs": "69fcc44e310fbe44d60f1a31519bd80ac7a87f0b70d678ffec617cd815722545",
+        "crates/stm/src/containers/mod.rs": "306c6e13c8c75e63f0b95c89f494d0daced18f904a15e12b9f1a08c0c25496a2"
+      }
+    }
+  },
+  "phase": {
+    "normal": "7e6cc373cf33ab40f8b4241be20c1e863a223d30c1f3ea6f5deb5a75a433c262",
+    "layout17": "316aae93ac3c96b0bb1177aef47cee7dde9657e1363d902c7bfbc1a36a0c4f73",
+    "layout43": "3abf9c94335b598dc1082af0a12b5aae1ae50ba2afb0ed89765e745dbb77f144"
+  },
+  "tables": {
+    "blocks.csv": "b30348c2c798ca15597fa5ef1db890e243f0e166044840fa3bd062f2ca70add1",
+    "diagnostics.csv": "32a018c73d91110fa27b193b4465bb63095e51a7b7aadb20dc8b51b3a243a3ee",
+    "medians.csv": "e2a1e6a77770182184d16a8fb6ff8eeaaf5348c946c33aa6eea43c3683dacd29"
+  },
+  "checksum": "bfba0146881d62c637a4681f50bc2a7126c8f87dd938a3fef32625e5cb6bbf18"
+}

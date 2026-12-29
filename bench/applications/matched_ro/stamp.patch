@@ -1,0 +1,256 @@
+diff --git a/bench/applications/first_read/stamp_mutex.py b/bench/applications/first_read/stamp_mutex.py
+--- a/bench/applications/first_read/stamp_mutex.py
++++ b/bench/applications/first_read/stamp_mutex.py
+@@ -1,3 +1,3 @@
+-"""Compare the isolated SS-STM trials and the STAMP transaction mutex in one executable."""
++"""Compare SS-STM update trials and the STAMP transaction mutex in one executable."""
+
+ import argparse
+@@ -25,4 +25,12 @@
+     *((app, v, n) for v in (1, 0) for n in reversed(schedule.WORKERS) for app in schedule.APPS),
+ ]))
++CANDIDATES = ("pair-ro", "split-ro")
++SUITES = {
++    "pilot": (4, 0, (("labyrinth", 1, 7), ("intruder", 1, 7), ("vacation", 1, 7))),
++    "active": (12, 12, (("labyrinth", 1, 7),
++                       *(("intruder", v, n) for v in (0, 1) for n in (5, 7)),
++                       *(("vacation", v, n) for v in (0, 1) for n in (3, 5, 7)))),
++}
++FORMAT = "stamp-mutex-updates-v1"
+ PROBE_NS = 150_000_000
+ FIELDS = ("layout", "app", "variant", "workers", "arm", "metric", "blocks", "n",
+@@ -31,18 +39,25 @@
+
+
+-def plans(blocks):
+-    require(integer(blocks) and blocks in (4, 12), "invalid block count")
+-    labels = dict(zip(design.ARMS["isolated"], ARMS, strict=True))
++def arms(candidate):
++    require(candidate in CANDIDATES, "unknown candidate")
++    return ("mutex", "ordered", "matched-ro", candidate)
++
++
++def plans(candidate, suite):
++    require(suite in SUITES, "unknown suite")
++    blocks, seed_offset, apps = SUITES[suite]
++    labels = dict(zip(design.ARMS["updates"], arms(candidate), strict=True))
+     for b in range(blocks):
+-        start = b * len(APPS) // blocks
++        start = b * len(apps) // blocks
+         for offset, mode in enumerate(("none", "all")):
+-            order = [labels[a] for a in design.arms_order("isolated", b, offset)]
++            order = [labels[a] for a in design.arms_order("updates", b, offset+1)]
+             specs = [dict(suite="stamp", app=app, variant=v, workers=n, engine="ss",
+-                          seed=b+1, series="probe", mode=mode) for app, v, n in APPS[start:] + APPS[:start]]
++                          seed=b+seed_offset+1, series="probe", mode=mode)
++                     for app, v, n in apps[start:] + apps[:start]]
+             yield dict(block=b+1, order=order, specs=specs)
+
+
+ def cases(specs, arm):
+-    require(arm in ARMS, "unknown arm")
++    require(arm in ("mutex", *design.ARMS["updates"]), "unknown arm")
+     jobs = batch._cases(specs, "ordered" if arm == "mutex" else arm)
+     return [dict(c, engine="mutex") for c in jobs] if arm == "mutex" else jobs
+@@ -207,8 +222,8 @@
+
+
+-def summarize(layout, blocks, table):
++def summarize(layout, blocks, table, candidate):
+     pairs = defaultdict(list)
+     for block in table:
+-        for arm in ARMS[1:]:
++        for arm in arms(candidate)[1:]:
+             for left, right in zip(block["mutex"], block[arm], strict=True):
+                 case = left["case"]
+@@ -230,10 +245,13 @@
+     blocks, build = header["blocks"], header["build"]
+     observe._ordered(build)
+-    require(header["layout"] in design.LAYOUTS and header["format"] == "stamp-mutex-v1"
+-            and header["schedule"] == digest(list(plans(blocks)))
++    candidate, suite = header["candidate"], header["suite"]
++    schedule = list(plans(candidate, suite))
++    require(integer(blocks) and blocks == SUITES[suite][0], "wrong block count")
++    require(header["layout"] in design.LAYOUTS and header["format"] == FORMAT
++            and header["schedule"] == digest(schedule)
+             and all(re.fullmatch("[0-9a-f]{64}", s) for s in
+                     (build["binary_sha256"], build["source_sha256"], header["release"])), "wrong experiment")
+     table, intervals, seen = [], [], {}
+-    for index, plan in enumerate(plans(blocks)):
++    for index, plan in enumerate(schedule):
+         for retry in range(10):
+             block = {}
+@@ -255,5 +273,5 @@
+         if root:
+             print(header["layout"], f"{index+1}/{2*blocks}", retry, "clock retries", flush=True)
+-    return summarize(header["layout"], blocks, table), intervals
++    return summarize(header["layout"], blocks, table, candidate), intervals
+
+
+@@ -289,5 +307,5 @@
+     # Release metadata and the embedded source digest refer to the patched tree.
+     with chdir(source):
+-        return release.checked(root, "isolated")
++        return release.checked(root, "updates")
+
+
+@@ -296,11 +314,14 @@
+
+
+-def process(directory, root, source, blocks=None):
+-    collect = blocks is not None
++def process(directory, root, source, candidate=None, suite=None):
++    collect = candidate is not None
+     info = checked(root, source) if root else None
+     if collect:
++        schedule = list(plans(candidate, suite))
++        blocks = SUITES[suite][0]
+         directory.mkdir(parents=True)
+-        header = dict(format="stamp-mutex-v1", layout=root.name, blocks=blocks, build=info["build"],
+-                      release=digest(info), schedule=digest(list(plans(blocks))), scripts=scripts(),
++        header = dict(format=FORMAT, candidate=candidate, suite=suite,
++                      layout=root.name, blocks=blocks, build=info["build"],
++                      release=digest(info), schedule=digest(schedule), scripts=scripts(),
+                       before=snapshot(), probes=runner.invoke("preflight", binary=root/"bin/ordered/stm-bench"))
+         runner.seal(directory/"header.gz", header)
+@@ -366,7 +387,8 @@
+     for parser in (collect, verify):
+         parser.add_argument("path", type=Path)
+-        parser.add_argument("--release", type=Path, required=parser is collect, help="isolated layout directory")
+-        parser.add_argument("--source", type=Path, default=Path("target/ss-first-study/isolated"))
+-    collect.add_argument("--blocks", type=int, choices=(4, 12), default=12)
++        parser.add_argument("--release", type=Path, required=parser is collect, help="updates layout directory")
++        parser.add_argument("--source", type=Path, default=Path.cwd())
++    collect.add_argument("--candidate", choices=CANDIDATES, required=True)
++    collect.add_argument("--suite", choices=SUITES, required=True)
+     verify.add_argument("--csv", type=Path, help="check a separately distributed CSV")
+     args = cli.parse_args()
+@@ -379,5 +401,5 @@
+             runner.MEASUREMENT_LOCK = Path(os.environ["STM_STUDY_ROOT"]).resolve()/runner.MEASUREMENT_LOCK
+         with runner.measurement_lock():
+-            process(args.path, root, args.source, args.blocks)
++            process(args.path, root, args.source, args.candidate, args.suite)
+     else:
+         if args.path.is_file():
+diff --git a/bench/applications/first_read/eligibility.py b/bench/applications/first_read/eligibility.py
+--- a/bench/applications/first_read/eligibility.py
++++ b/bench/applications/first_read/eligibility.py
+@@ -1,7 +1,8 @@
+-"""Apply the predeclared Mutex criteria to complete STAMP and parallel replay blocks."""
++"""Apply the predeclared Mutex criteria to the STAMP update trials."""
+ import argparse
+ from collections import defaultdict
+ from fractions import Fraction
+ import gzip
++from itertools import combinations
+ from pathlib import Path
+
+@@ -9,5 +10,4 @@
+ from . import run, stamp_mutex, tables
+ from .design import LAYOUTS
+-from .shared_graph import capture, driver
+
+ DATA = Path(__file__).resolve().parent / "data"
+@@ -24,5 +24,6 @@
+
+ def _stamp(directory):
+-    cases = {case: defaultdict(dict) for case in stamp_mutex.APPS}
++    cases = defaultdict(lambda: defaultdict(dict))
++    experiment, binaries = None, set()
+     seen = {}
+     for layout in LAYOUTS:
+@@ -32,5 +33,14 @@
+         data = unseal(decode(gzip.decompress(path.read_bytes())))
+         header = data["header"]
+-        require(header["layout"] == layout and header["blocks"] == BLOCKS, "wrong STAMP layout or blocks")
++        candidate, suite = header["candidate"], header["suite"]
++        blocks, offset, _ = stamp_mutex.SUITES[suite]
++        build = header["build"]
++        common = {k: v for k, v in build.items() if k not in ("binary_sha256", "short_sha256")}
++        identity = candidate, suite, common, header["scripts"]
++        if experiment is None:
++            experiment = identity
++        require(header["layout"] == layout and experiment == identity
++                and build["binary_sha256"] not in binaries, "mixed STAMP layouts, builds or schedules")
++        binaries.add(build["binary_sha256"])
+         # verified_summary checks that each index ends with a complete successful retry.
+         # Discard every arm from earlier retries, even if that arm itself succeeded.
+@@ -44,5 +54,5 @@
+                 run.input_check(seen, dict(case, suite="stamp"), details)
+                 group = cases[case["app"], case["variant"], case["workers"]]
+-                sample = group[layout, arm, case["seed"]]
++                sample = group[layout, arm, case["seed"] - offset]
+                 if case["mode"] == "all":
+                     sample["p99"] = row["latency"]["all"]["p99"]
+@@ -52,30 +62,9 @@
+                     sample.update(_throughput(counts, arm, speed, Fraction(counts["success"], counts["units"]),
+                                               row["rate"], row["success_rate"]))
+-    return cases
++    return cases, stamp_mutex.arms(candidate), blocks
+
+
+-def _graph(directory):
+-    driver.verify(directory)
+-    data = unseal(decode(gzip.decompress((directory / "samples.json.gz").read_bytes())))
+-    config = data["config"]
+-    expected = {f"{case}-w{n}" for case in capture.CASES for n in capture.WORKERS}
+-    require(config["layouts"] == list(LAYOUTS) and config["blocks"] == BLOCKS
+-            and config["rounds"].keys() == expected, "incomplete parallel replay plan")
+-    cases = defaultdict(lambda: defaultdict(dict))
+-    for record in data["samples"]:
+-        job, row = record["job"], record["row"]
+-        app, variant, _ = job["case"].split("-")
+-        arm = job["arm"]
+-        sample = cases[app, variant, row["workers"]][job["layout"], arm, job["block"]]
+-        if job["mode"] == "all":
+-            sample["p99"] = row["p99_ns"]
+-        else:
+-            # The verifier requires all requests to succeed. Replays have no restoration phase.
+-            sample.update(_throughput(row, arm, Fraction(row["successful"], row["elapsed_ns"]), 1))
+-    return cases
+-
+-
+-def _compare(samples, layout, left, right):
+-    pairs = [(samples[layout, left, b], samples[layout, right, b]) for b in range(1, BLOCKS+1)]
++def _compare(samples, layout, left, right, blocks=BLOCKS):
++    pairs = [(samples[layout, left, b], samples[layout, right, b]) for b in range(1, blocks+1)]
+
+     def stats(metric):
+@@ -124,14 +113,13 @@
+ def summarize(data=DATA):
+     conditions, comparisons = [], []
+-    for suite, arms, cases in (("stamp", stamp_mutex.ARMS, _stamp(data / "stamp-mutex")),
+-                               ("shared-graph", driver.ARMS, _graph(data / "shared-graph"))):
+-        for (app, variant, workers), samples in sorted(cases.items()):
+-            axes = dict(suite=suite, app=app, variant=str(variant), workers=workers)
+-            rows = [dict(axes, **_compare(samples, layout, left, right))
+-                    for left in ("mutex", "ordered") for right in arms[1:] if left != right
+-                    for layout in LAYOUTS]
+-            status, qualifying = classify(workers, rows)
+-            conditions.append(dict(axes, status=status, qualifying=qualifying))
+-            comparisons.extend(rows)
++    cases, arms, blocks = _stamp(data / "stamp-mutex")
++    for (app, variant, workers), samples in sorted(cases.items()):
++        axes = dict(suite="stamp", app=app, variant=str(variant), workers=workers)
++        rows = [dict(axes, **_compare(samples, layout, left, right, blocks))
++                for left, right in combinations(arms, 2)
++                for layout in LAYOUTS]
++        status, qualifying = classify(workers, rows) if blocks == BLOCKS else ("pilot", "")
++        conditions.append(dict(axes, status=status, qualifying=qualifying))
++        comparisons.extend(rows)
+     return conditions, comparisons
+
+@@ -146,10 +134,11 @@
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--data", type=Path, default=DATA)
+     parser.add_argument("--out", type=Path, help="write both CSVs to a new directory instead of checking them")
+     args = parser.parse_args()
+     if args.out is None:
+-        verified()
++        verified(args.data)
+     else:
+-        reports = summarize()
++        reports = summarize(args.data)
+         args.out.mkdir(parents=True)
+         for name, rows in zip(FILES, reports, strict=True):

@@ -1,0 +1,636 @@
+diff --git a/crates/stm-backends/src/ss_stm.rs b/crates/stm-backends/src/ss_stm.rs
+index 0266c1d..08a880b 100644
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -41,6 +41,7 @@ pub type SsStmWithCounters = Bounded<Native, History, Counts>;
+ /// TAIL checks the last pending write first on reads at write capacity 16 or more.
+ /// EARLY inlines the read-only return at the fixed-store commit call site.
+ /// BOUND inlines the empty-log check only for a read-only commit hint.
++/// PAIR links a hinted first write directly to the sole matching read.
+ /// Use ss-ordered alone to isolate these switches from feature overrides.
+ #[cfg(feature = "ss-ordered")]
+ pub type TrialSs<
+@@ -52,7 +53,8 @@ pub type TrialSs<
+     const TAIL: bool = false,
+     const EARLY: bool = false,
+     const BOUND: bool = false,
+-> = Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY, BOUND>>;
++    const PAIR: bool = false,
++> = Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY, BOUND, PAIR>>;
+
+ /// Same trial policy with the standard SS-STM diagnostic counters.
+ #[cfg(feature = "ss-ordered")]
+@@ -65,7 +67,8 @@ pub type TrialSsWithCounters<
+     const TAIL: bool = false,
+     const EARLY: bool = false,
+     const BOUND: bool = false,
+-> = Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY, BOUND>, Counts>;
++    const PAIR: bool = false,
++> = Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY, BOUND, PAIR>, Counts>;
+
+ pub struct Bounded<H, P, D = ()>(PhantomData<(H, P, D)>);
+
+@@ -80,6 +83,7 @@ pub trait Backoff: Default + Send + Sync + 'static {
+     const TAIL: bool = false;
+     const EARLY: bool = false;
+     const BOUND: bool = false;
++    const PAIR: bool = false;
+     fn record(&mut self, outcome: AttemptOutcome);
+     fn spins(&self, reason: ConflictReason, conflicts: u32) -> u32;
+ }
+@@ -104,6 +108,7 @@ pub struct History<
+     const TAIL: bool = false,
+     const EARLY: bool = false,
+     const BOUND: bool = false,
++    const PAIR: bool = false,
+ >(u8);
+
+ impl<
+@@ -115,7 +120,8 @@ impl<
+     const TAIL: bool,
+     const EARLY: bool,
+     const BOUND: bool,
+-> Backoff for History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY, BOUND>
++    const PAIR: bool,
++> Backoff for History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY, BOUND, PAIR>
+ {
+     const ID: &'static str = backend_id!("ss-stm", Version, false);
+     const ENABLED: bool = true;
+@@ -127,6 +133,7 @@ impl<
+     const TAIL: bool = TAIL;
+     const EARLY: bool = EARLY;
+     const BOUND: bool = BOUND;
++    const PAIR: bool = PAIR;
+
+     fn record(&mut self, outcome: AttemptOutcome) {
+         match outcome {
+@@ -170,7 +177,8 @@ impl<
+     const TAIL: bool,
+     const EARLY: bool,
+     const BOUND: bool,
+-> Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY, BOUND>>
++    const PAIR: bool,
++> Bounded<Native, History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL, EARLY, BOUND, PAIR>>
+ {
+     /// Byte offsets of the value and version used by the benchmark layout audit.
+     pub fn cell_offsets<const N: usize>(slot: usize) -> Option<(usize, Option<usize>)> {
+@@ -243,6 +251,8 @@ pub struct Tx<
+     used_first: bool,
+     #[cfg(test)]
+     used_cold_fallback: bool,
++    #[cfg(all(test, feature = "ss-ordered"))]
++    used_pair: bool,
+ }
+
+ impl<H: Observer, P: Backoff, D: Diagnostics> Backend for Bounded<H, P, D> {
+@@ -380,6 +390,8 @@ impl<
+             used_first: false,
+             #[cfg(test)]
+             used_cold_fallback: false,
++            #[cfg(all(test, feature = "ss-ordered"))]
++            used_pair: false,
+         }
+     }
+ }
+@@ -808,6 +820,13 @@ impl<
+         Ok(())
+     }
+
++    #[cfg(feature = "ss-ordered")]
++    #[cold]
++    #[inline(never)]
++    fn write_after_hint_miss(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
++        self.write(slot, value)
++    }
++
+     // Only prefix mode needs a runtime test, and only on a real log hit.
+     #[inline]
+     fn reuse_match<const POSITION: bool>(&self) -> bool {
+@@ -1155,6 +1174,40 @@ impl<
+         self.write_cell::<false>(slot, value, 0)
+     }
+
++    #[cfg(feature = "ss-ordered")]
++    #[inline(always)]
++    fn write_after_single(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
++        if !P::PAIR || L::SEGMENTED {
++            return self.write(slot, value);
++        }
++        if self.read_len != 1 || self.write_len != 0 || slot >= N || W == 0 {
++            return self.write_after_hint_miss(slot, value);
++        }
++        // Count the checked hint even if write_cell has to search again.
++        // Only the active read prefix contains validated observations.
++        self.scratch.counts.entry(|d| &mut d.link);
++        if self.scratch.reads[0].slot != slot {
++            return self.write_after_hint_miss(slot, value);
++        }
++        self.scratch.counts.call(|d| &mut d.pending);
++        self.scratch.counts.call(|d| &mut d.link);
++        self.scratch.writes[0] = Write {
++            slot,
++            value,
++            read: 0,
++            old: 0,
++        };
++        if Self::TRACK_MAX {
++            self.max_write_slot = slot;
++        }
++        self.write_len = 1;
++        #[cfg(test)]
++        {
++            self.used_pair = true;
++        }
++        Ok(())
++    }
++
+     #[cfg(feature = "ss-ordered")]
+     #[inline]
+     fn write_revisit(&mut self, slot: usize, value: u32, position: usize) -> Result<(), Fault> {
+diff --git a/crates/stm-backends/src/ss_stm/pair_tests.rs b/crates/stm-backends/src/ss_stm/pair_tests.rs
+new file mode 100644
+index 0000000..fdfa259
+--- /dev/null
++++ b/crates/stm-backends/src/ss_stm/pair_tests.rs
+@@ -0,0 +1,177 @@
++use super::*;
++use crate::segmented_tests::Table;
++use stm_spi::ScanDetails;
++
++type Counted<const PAIR: bool> =
++    TrialSsWithCounters<true, true, false, true, false, false, false, true, PAIR>;
++type Pair = TrialSs<true, true, false, true, false, false, false, true, true>;
++
++#[test]
++fn pair_preserves_the_read_version_and_normal_commit_diagnostics() {
++    fn exercise<const PAIR: bool>() -> (ScanDetails, Counters) {
++        type B<const P: bool> = Counted<P>;
++        let mut store = B::<PAIR>::init([10, 20]);
++        let mut cx = B::<PAIR>::scratch::<1, 1>();
++        let mut other = Pair::scratch::<0, 1>();
++        let mut tx = B::<PAIR>::begin(&store, &mut cx).unwrap();
++        assert_eq!(tx.read_single(1), Ok(20));
++        let mut peer = Pair::begin(&store, &mut other).unwrap();
++        peer.write(1, 20).unwrap();
++        peer.commit().unwrap();
++        tx.write_after_single(1, 21).unwrap();
++        assert_eq!(tx.used_pair, PAIR);
++        assert_eq!(tx.scratch.writes[0].read, 0);
++        assert!(!tx.can_commit_one());
++        assert_eq!(tx.commit(), Err(Fault::Conflict(WriteLock)));
++        assert_eq!(B::<PAIR>::last_conflict_slot(&cx), Some(1));
++        assert_eq!(versions(&store), [0, 2]);
++
++        store.cells[1].version.store(Version::MAX - 1, SeqCst);
++        let mut tx = B::<PAIR>::begin(&store, &mut cx).unwrap();
++        assert_eq!(tx.read_single(1), Ok(20));
++        tx.write_after_single(1, 22).unwrap();
++        assert_eq!(tx.commit(), Err(Fault::VersionExhausted));
++        assert_eq!(versions(&store), [0, Version::MAX - 1]);
++        assert_eq!(B::<PAIR>::last_conflict_slot(&cx), None);
++
++        B::<PAIR>::rebase(&mut store).unwrap();
++        let mut tx = B::<PAIR>::begin(&store, &mut cx).unwrap();
++        assert_eq!(tx.read_single(1), Ok(20));
++        tx.write_after_single(1, 23).unwrap();
++        tx.commit().unwrap();
++        assert_eq!(versions(&store), [0, 2]);
++        assert_eq!(B::<PAIR>::into_values(store), [10, 23]);
++        (
++            B::<PAIR>::scan_details(&cx).unwrap(),
++            B::<PAIR>::take_counters(&mut cx).unwrap(),
++        )
++    }
++
++    let (d, totals) = exercise::<true>();
++    assert_eq!((d, totals), exercise::<false>());
++    assert_eq!((d.link.calls, d.link.entries), (3, 3));
++    assert_eq!((d.pending.calls, d.pending.entries), (6, 0));
++    assert_eq!(totals.cas_attempts, Some(3));
++    assert_eq!(totals.scanned_entries, Some(d.scanned_entries()));
++}
++
++#[test]
++fn pair_keeps_the_maximum_and_restores_empty_and_nonempty_branches() {
++    let store = Pair::init([10, 20, 30]);
++    let mut cx = Pair::scratch::<2, 16>();
++    let mut tx = Pair::begin(&store, &mut cx).unwrap();
++    assert_eq!(tx.read_single(1), Ok(20));
++    tx.write_after_single(1, 21).unwrap();
++    assert!(tx.used_pair);
++    assert_eq!(tx.read(1), Ok(21));
++    let mut saved = [0];
++    assert_eq!(tx.save_writes(&mut saved), Some(1));
++    tx.write_after_single(1, 22).unwrap();
++    tx.write_after_single(2, 33).unwrap();
++    assert_eq!(tx.write_count(), 2);
++    assert_eq!(tx.read(1), Ok(22));
++    assert_eq!(tx.read(2), Ok(33));
++    assert!(tx.restore_writes(&saved));
++    assert_eq!(tx.max_write_slot, 1);
++    assert_eq!(tx.read(1), Ok(21));
++    assert!(tx.restore_writes(&[]));
++    assert_eq!(tx.max_write_slot, 0);
++    assert_eq!(tx.read(1), Ok(20));
++    tx.write_after_single(1, 23).unwrap();
++    assert_eq!(tx.read(1), Ok(23));
++    tx.commit().unwrap();
++    assert_eq!(Pair::into_values(store), [10, 23, 30]);
++}
++
++#[test]
++fn pair_misses_count_checked_slots_and_keep_all_dependencies() {
++    type B = Counted<true>;
++    let store = B::init([0; 65]);
++    let mut cx = B::scratch::<2, 2>();
++    let mut tx = B::begin(&store, &mut cx).unwrap();
++    assert_eq!(tx.read_single(0), Ok(0));
++    // Slot 64 collides with slot 0 in the membership mask.
++    tx.write_after_single(64, 41).unwrap();
++    assert!(!tx.used_pair);
++    assert_eq!(tx.scratch.writes[0].read, usize::MAX);
++    tx.abort();
++    let d = B::scan_details(&cx).unwrap();
++    assert_eq!((d.link.calls, d.link.entries), (1, 2));
++    assert_eq!(
++        B::take_counters(&mut cx).unwrap().scanned_entries,
++        Some(d.scanned_entries())
++    );
++
++    let mut tx = B::begin(&store, &mut cx).unwrap();
++    assert_eq!(tx.read(64), Ok(0));
++    assert_eq!(tx.read(0), Ok(0));
++    tx.write_after_single(0, 42).unwrap();
++    assert!(!tx.used_pair);
++    assert_eq!(tx.scratch.writes[0].read, 1);
++    let mut other = Pair::scratch::<0, 1>();
++    let mut peer = Pair::begin(&store, &mut other).unwrap();
++    peer.write(64, 3).unwrap();
++    peer.commit().unwrap();
++    assert_eq!(tx.commit(), Err(Fault::Conflict(Validation)));
++    assert_eq!(B::last_conflict_slot(&cx), Some(64));
++    assert_eq!(versions(&store)[0], 0);
++
++    // Neither a stale read nor an unconsumed prefetch is a dependency.
++    let mut tx = B::begin(&store, &mut cx).unwrap();
++    tx.prefetch_reads(&[64]);
++    tx.write_after_single(64, 4).unwrap();
++    assert!(!tx.used_pair);
++    assert_eq!(tx.scratch.writes[0].read, usize::MAX);
++    tx.commit().unwrap();
++    let mut expected = [0; 65];
++    expected[64] = 4;
++    assert_eq!(B::into_values(store), expected);
++}
++
++#[test]
++fn pair_rejects_invalid_slots_before_capacity_and_can_overwrite_when_full() {
++    let store = Pair::init([10, 20]);
++    let mut empty = Pair::scratch::<1, 0>();
++    let mut tx = Pair::begin(&store, &mut empty).unwrap();
++    assert_eq!(tx.read_single(0), Ok(10));
++    assert_eq!(
++        tx.write_after_single(usize::MAX, 9),
++        Err(Fault::OutOfBounds)
++    );
++    assert_eq!(tx.write_after_single(0, 9), Err(Fault::WriteFull));
++    assert_eq!(tx.write_count(), 0);
++    tx.abort();
++    assert_eq!(versions(&store), [0, 0]);
++    Pair::begin(&store, &mut empty).unwrap().commit().unwrap();
++
++    let mut cx = Pair::scratch::<1, 1>();
++    let mut tx = Pair::begin(&store, &mut cx).unwrap();
++    assert_eq!(tx.read_single(0), Ok(10));
++    tx.write_after_single(0, 11).unwrap();
++    tx.write_after_single(0, 12).unwrap();
++    assert_eq!(tx.read(0), Ok(12));
++    assert_eq!(tx.write_after_single(1, 23), Err(Fault::WriteFull));
++    assert_eq!(tx.write_after_single(2, 23), Err(Fault::OutOfBounds));
++    tx.abort();
++    let mut tx = Pair::begin(&store, &mut cx).unwrap();
++    assert_eq!(tx.read_single(0), Ok(10));
++    tx.write_after_single(0, 13).unwrap();
++    tx.commit().unwrap();
++    assert_eq!(Pair::into_values(store), [13, 20]);
++}
++
++#[test]
++fn pair_ignores_hints_for_both_parts_of_segmented_stores() {
++    let store = Pair::init([10]);
++    let cells = [[20, 30].map(Pair::init_cell)];
++    let mut cx = Pair::scratch::<1, 1>();
++    for (slot, value) in [(0, 10), (1, 20)] {
++        let mut tx = Pair::begin_with_segments(&store, &mut cx, Table(&cells)).unwrap();
++        assert_eq!(tx.read_single(slot), Ok(value));
++        tx.write_after_single(slot, value + 1).unwrap();
++        assert!(!tx.used_pair);
++        tx.commit().unwrap();
++    }
++    assert_eq!(Pair::into_values(store), [11]);
++    assert_eq!(cells[0][0].value.load(SeqCst), 21);
++}
+diff --git a/crates/stm-backends/src/ss_stm/tests.rs b/crates/stm-backends/src/ss_stm/tests.rs
+index adbce56..2825f94 100644
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -11,6 +11,10 @@ mod loop_tests;
+ #[path = "one_tests.rs"]
+ mod one_tests;
+
++#[cfg(feature = "ss-ordered")]
++#[path = "pair_tests.rs"]
++mod pair_tests;
++
+ #[test]
+ fn layout_audit_addresses_match_the_actual_store() {
+     use core::ptr::from_ref;
+diff --git a/crates/stm-compiler/src/containers/emit.rs b/crates/stm-compiler/src/containers/emit.rs
+index 42e6e54..5573ef9 100644
+--- a/crates/stm-compiler/src/containers/emit.rs
++++ b/crates/stm-compiler/src/containers/emit.rs
+@@ -337,7 +337,13 @@ fn value_location(store: &Store, op: Operation) -> (usize, Ty) {
+     (field.base as usize + offset, target)
+ }
+
+-fn value_access(store: &Store, op: Operation, args: &[TokenStream], read: &Ident) -> TokenStream {
++fn value_access(
++    store: &Store,
++    op: Operation,
++    args: &[TokenStream],
++    read: &Ident,
++    write: &Ident,
++) -> TokenStream {
+     let Kind::Value(item, count) = store.fields()[op.field].kind else {
+         unreachable!()
+     };
+@@ -354,7 +360,7 @@ fn value_access(store: &Store, op: Operation, args: &[TokenStream], read: &Ident
+     if matches!(op.method, Method::Write | Method::WriteField(_)) {
+         let value = args.last().unwrap();
+         if target == super::WORD {
+-            quote!(tx.write(#slot,#value)?)
++            quote!(tx.#write(#slot,#value)?)
+         } else {
+             let high = (target == Ty::Value(Type::F64)).then(|| quote!(tx.tick()?;));
+             quote!({#high tx.store::<#t>(#slot,#value)?})
+@@ -366,7 +372,13 @@ fn value_access(store: &Store, op: Operation, args: &[TokenStream], read: &Ident
+     }
+ }
+
+-fn call(store: &Store, op: Operation, operands: &[usize], read: &Ident) -> TokenStream {
++fn call(
++    store: &Store,
++    op: Operation,
++    operands: &[usize],
++    read: &Ident,
++    write: &Ident,
++) -> TokenStream {
+     use Method::*;
+     let mut args = operands
+         .iter()
+@@ -378,7 +390,7 @@ fn call(store: &Store, op: Operation, operands: &[usize], read: &Ident) -> Token
+     let field = store.fields()[op.field];
+     let base = field.base as usize;
+     if matches!(field.kind, Kind::Value(..)) {
+-        return value_access(store, op, &args, read);
++        return value_access(store, op, &args, read, write);
+     }
+     let region = select(store, op.field);
+     let method = ident(match op.method {
+@@ -458,6 +470,7 @@ impl Targets<'_> {
+ struct Metadata<'a> {
+     ordinary_read: Ident,
+     first_call_read: Option<Ident>,
++    write: Ident,
+     arithmetic: std::vec::IntoIter<Ty>,
+     branch_writes: std::slice::Iter<'a, u32>,
+ }
+@@ -490,7 +503,7 @@ fn step(
+             // reuse outer register numbers, so consume it in emission order.
+             let hint = metadata.first_call_read.take();
+             let read = hint.as_ref().unwrap_or(&metadata.ordinary_read);
+-            call(store, op, operands, read)
++            call(store, op, operands, read, &metadata.write)
+         }
+         Step::Index { field, index } => {
+             let Kind::Value(_, Some(n)) = store.fields()[field].kind else {
+@@ -835,8 +848,16 @@ fn attempt_hooks(
+
+ // A straight-line prefix can establish the first access even if the
+ // remaining steps rule out the stronger single-read hint.
+-fn first_call_read(tx: &Transaction, store: &Store, prefetch_reads: bool) -> Option<Ident> {
++fn access_methods(
++    tx: &Transaction,
++    store: &Store,
++    prefetch_reads: bool,
++    shared: bool,
++) -> (Option<Ident>, Ident) {
+     let mut found = false;
++    // The log bound is capped at the store size. Count actual operations
++    // so repeated writes to a one-cell store still disable the write hint.
++    let mut writes = 0usize;
+     let single = tx.code.iter().all(|step| {
+         match step {
+             Step::Call(op, _) => {
+@@ -848,7 +869,7 @@ fn first_call_read(tx: &Transaction, store: &Store, prefetch_reads: bool) -> Opt
+                 }
+                 match op.method {
+                     Method::Read if !found => found = true,
+-                    Method::Write if found => {}
++                    Method::Write if found => writes += 1,
+                     _ => return false,
+                 }
+             }
+@@ -864,7 +885,7 @@ fn first_call_read(tx: &Transaction, store: &Store, prefetch_reads: bool) -> Opt
+         }
+         true
+     });
+-    if !found {
++    let first_call_read = if !found {
+         None
+     } else if single {
+         Some(ident("read_single"))
+@@ -872,7 +893,15 @@ fn first_call_read(tx: &Transaction, store: &Store, prefetch_reads: bool) -> Opt
+         Some(ident("read_leading"))
+     } else {
+         None
+-    }
++    };
++    // A single-read body is straight-line and permits only word writes
++    // after the read. Their addresses may still depend on different inputs.
++    let write = if shared && single && writes == 1 {
++        ident("write_after_single")
++    } else {
++        ident("write")
++    };
++    (first_call_read, write)
+ }
+
+ fn transaction(
+@@ -900,9 +929,11 @@ fn transaction(
+     // Walk verified operations in emission order, including the canonical
+     // variant order of a match regardless of the source order of its arms.
+     let (hints, finish) = attempt_hooks(tx, store, rt);
++    let (first_call_read, write) = access_methods(tx, store, hints.is_some(), shared);
+     let mut metadata = Metadata {
+         ordinary_read: ident("read"),
+-        first_call_read: first_call_read(tx, store, hints.is_some()),
++        first_call_read,
++        write,
+         arithmetic: arithmetic.into_iter(),
+         branch_writes: tx.branch_writes.iter(),
+     };
+@@ -1080,6 +1111,25 @@ fn read_only_commit_requires_shared_syntax_and_a_zero_write_bound() {
+     }
+ }
+
++#[test]
++fn pair_hint_requires_one_write_operation_in_a_shared_module() {
++    for (declaration, body, writes) in [
++        ("pub store { x:Var<u32> }", "write(x,v);", 1),
++        ("pub shared { x:u32 }", "write(x,v);write(x,2);", 2),
++    ] {
++        let source = format!(
++            "pub mod m {{ {declaration} pub transaction t()->u32 {{ let v=read(x); {body} v }} }}"
++        );
++        let code = super::generated_source(source.parse().unwrap())
++            .unwrap()
++            .to_string()
++            .replace(' ', "");
++        assert!(code.contains("tx.read_single("), "{source}");
++        assert_eq!(code.matches("tx.write(").count(), writes, "{source}");
++        assert!(!code.contains("write_after_single"), "{source}");
++    }
++}
++
+ #[test]
+ fn shared_hints_distinguish_single_leading_and_prefetched_reads() {
+     let emit = |transaction: &str| {
+@@ -1103,7 +1153,22 @@ fn shared_hints_distinguish_single_leading_and_prefetched_reads() {
+     assert_eq!(increment.matches("tx.read_single(").count(), 1);
+     assert!(!increment.contains("read_leading"));
+     assert_eq!(increment.matches("tx.read(").count(), 0);
+-    assert_eq!(increment.matches("tx.write(").count(), 1);
++    assert_eq!(increment.matches("tx.write_after_single(").count(), 1);
++    assert!(!increment.contains("tx.write("));
++    let copy = emit("copy(i:u32,j:u32)->u32 {let v=read(values[i]);write(values[j],v);v}");
++    assert!(copy.find("tx.read_single(").unwrap() < copy.find("tx.write_after_single(").unwrap());
++    for tx in [
++        "put()->u32 {write(x,1);0}",
++        "put()->u32 {write(x,1);read(x)}",
++        "put()->u32 {let v=read(x);write(x,v);write(x,2);v}",
++        "put()->u32 {let v=read(x)+read(x);write(x,v);v}",
++        "put()->u32 {let v=read(x);if v==1 {write(x,2);}v}",
++        "put()->u32 {let v=helper();write(x,v);v}",
++    ] {
++        let code = emit(tx);
++        assert!(code.contains("tx.write("), "{tx}");
++        assert!(!code.contains("write_after_single"), "{tx}");
++    }
+     let read8 = emit(
+         "read8(a:u32,b:u32,c:u32,d:u32,e:u32,f:u32,g:u32,h:u32)->u32 {
+             read(values[a])+read(values[b])+read(values[c])+read(values[d])
+diff --git a/crates/stm-spi/src/lib.rs b/crates/stm-spi/src/lib.rs
+index 743b852..240504f 100644
+--- a/crates/stm-spi/src/lib.rs
++++ b/crates/stm-spi/src/lib.rs
+@@ -470,6 +470,14 @@ pub trait Attempt: Sized {
+     /// [`Fault::OutOfBounds`] for any slot outside the store without panicking.
+     fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault>;
+
++    /// Buffers a write expected to follow a single read. The slot may
++    /// differ, and any number of reads or writes may precede or follow
++    /// this call. All [`Self::write`] guarantees apply.
++    #[inline]
++    fn write_after_single(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
++        self.write(slot, value)
++    }
++
+     /// Buffers a write with a hint about an earlier shared read. Accept any
+     /// position, including `usize::MAX`. Check the active read prefix and slot
+     /// before using the hint. All [`Self::write`] guarantees apply on both hits
+diff --git a/crates/stm-spi/tests/revisit.rs b/crates/stm-spi/tests/revisit.rs
+index c9fc85f..c3baaf2 100644
+--- a/crates/stm-spi/tests/revisit.rs
++++ b/crates/stm-spi/tests/revisit.rs
+@@ -46,6 +46,9 @@ fn default_hints_preserve_cursor_and_write_dispatch_and_clear_stale_positions()
+     tx.write_revisit(1, 16, 0).unwrap();
+     assert_eq!(tx.0, [4, 16]);
+     assert_eq!(tx.write_revisit(2, 0, 1), Err(Fault::OutOfBounds));
++    tx.write_after_single(0, 17).unwrap();
++    assert_eq!(tx.write_after_single(2, 0), Err(Fault::OutOfBounds));
++    assert_eq!(tx.0, [17, 16]);
+     tx.abort();
+
+     let mut tx = CursorOnly([4, 8]);
+diff --git a/crates/stm/src/containers/branch.rs b/crates/stm/src/containers/branch.rs
+index 63c9350..07245bf 100644
+--- a/crates/stm/src/containers/branch.rs
++++ b/crates/stm/src/containers/branch.rs
+@@ -57,6 +57,7 @@ mod tests {
+         log: Log<2, 2>,
+         invalid_len: bool,
+         selections: usize,
++        paired: usize,
+     }
+
+     impl Attempt for Probe {
+@@ -69,6 +70,14 @@ mod tests {
+         fn write(&mut self, slot: usize, value: u32) -> core::result::Result<(), Fault> {
+             self.log.write(slot, value, ())
+         }
++        fn write_after_single(
++            &mut self,
++            slot: usize,
++            value: u32,
++        ) -> core::result::Result<(), Fault> {
++            self.paired += 1;
++            self.write(slot, value)
++        }
+         fn commit(self) -> core::result::Result<(), Fault> {
+             Ok(())
+         }
+@@ -110,6 +119,27 @@ mod tests {
+         Ok(())
+     }
+
++    #[test]
++    fn paired_write_charges_once_before_dispatch_even_after_restoration() -> Result<()> {
++        let mut probe = Probe::default();
++        let mut tx = Tx::<_, true>::new(&mut probe, PRIMARY, 2);
++        let saved = tx.save_branch(&mut [])?;
++        assert_eq!(tx.read_single(1), Ok(0));
++        tx.write_after_single(1, 7)?;
++        tx.restore_branch(&saved)?;
++        assert_eq!(
++            tx.write_after_single(1, 9),
++            Err(Failure::Stm(Fault::Budget))
++        );
++        assert_eq!(probe.paired, 1);
++        let mut tx = Tx::<_, false>::new(&mut probe, PRIMARY, 0);
++        assert_eq!(tx.read(1), Ok(0));
++        tx.write_after_single(1, 10)?;
++        assert_eq!(tx.read(1), Ok(10));
++        assert_eq!(probe.paired, 2);
++        Ok(())
++    }
++
+     #[test]
+     fn restore_pool_selection_and_initial_free_without_refunding_budget() -> Result<()> {
+         let mut probe = Probe::default();
+diff --git a/crates/stm/src/containers/mod.rs b/crates/stm/src/containers/mod.rs
+index 915986c..dc8d3bd 100644
+--- a/crates/stm/src/containers/mod.rs
++++ b/crates/stm/src/containers/mod.rs
+@@ -144,6 +144,11 @@ impl<'a, A: Attempt, const M: bool> Tx<'a, A, M> {
+         self.tick()?;
+         Ok(self.raw.write(slot, v)?)
+     }
++    #[inline]
++    pub fn write_after_single(&mut self, slot: usize, v: u32) -> Result<()> {
++        self.tick()?;
++        Ok(self.raw.write_after_single(slot, v)?)
++    }
+     pub fn load<T: Codec>(&mut self, slot: usize) -> Result<T> {
+         let mut data = [0; 64];
+         let words = data.get_mut(..T::WORDS).ok_or(Failure::Invalid)?;

@@ -1,0 +1,111 @@
+diff --git a/crates/stm-bench/src/stamp.rs b/crates/stm-bench/src/stamp.rs
+--- a/crates/stm-bench/src/stamp.rs
++++ b/crates/stm-bench/src/stamp.rs
+@@ -209,7 +209,8 @@
+                 "multiverse" => run_with::<Multiverse>(case, env),
+                 #[cfg(feature = "version-groups")]
+                 "ss-grouped" if matches!(case.app.as_str(), "vacation" | "intruder") => run_with::<SsStm>(case, env),
+-                "ss" | "ss-single" | "ss-multi" => run_with::<SsStm>(case, env),
++                "ss" => run_with::<SsStmWithCounters>(case, env),
++                "ss-single" | "ss-multi" => run_with::<SsStm>(case, env),
+                 _ => bail!("unknown engine"),
+             }
+         }
+@@ -220,6 +221,12 @@
+             let db = $tx::Stm::<B>::with_layout($tx::Layout::fixed(initial))
+                 .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+             let lock = Mutex::new(initial.to_vec());
++            fn capacities<B: Backend, const R: usize, const W: usize>(
++                _: &$tx::Context<B, R, W>,
++            ) -> (usize, usize) {
++                (R, W)
++            }
++            let activity = Mutex::new(None);
+             let (mut row, locals, complete) = {
+                 let runtime = || {
+                     Runtime::builder(&db)
+@@ -253,7 +260,26 @@
+                         };
+                         Ok((Client { db: &db, engine }, app.local(id)))
+                     },
+-                    |id, local, client, meter| app.work(id, local, client, meter),
++                    |id, local, client, meter| {
++                        app.work(id, local, client, meter)?;
++                        if case.series == "reuse-activity" {
++                            let Executor::Direct(cx) = &mut client.engine else {
++                                return Err(Fault::Invalid);
++                            };
++                            // Drain each round. The measured round replaces warmup.
++                            // The intervening reset has its own context.
++                            let scans = cx.scan_details().ok_or(Fault::Invalid)?;
++                            let counters = cx.take_counters().ok_or(Fault::Invalid)?;
++                            if counters.scanned_entries != Some(scans.scanned_entries())
++                                || counters.validations != Some(scans.revalidate.calls + scans.finalize.calls)
++                            {
++                                return Err(Fault::Invalid);
++                            }
++                            *activity.lock().map_err(|_| Fault::Invalid)? =
++                                Some((capacities(cx), scans, counters));
++                        }
++                        Ok(())
++                    },
+                     |meter| {
+                         if case.engine == "mutex" {
+                             lock.lock()
+@@ -283,6 +309,21 @@
+                 app.verify(&db.into_values(), &locals, complete)
+             }.context("application verification")?;
+             row.details = ($details)(&locals);
++            if case.series == "reuse-activity" {
++                ensure!(complete && locals.len() == 1, "incomplete diagnostic");
++                let ((r, w), d, t) = activity.into_inner().unwrap().context("missing counters")?;
++                row.details["activity"] = serde_json::json!({
++                    "read_cap": r, "write_cap": w, "slot_calls": d.slot.calls,
++                    "slot_first": d.slot_first, "slot_hits": d.slot_hits,
++                    "position_hits": d.position_hits, "rereads": d.rereads,
++                    "slot_entries": d.slot.entries, "pending_entries": d.pending.entries,
++                    "link_entries": d.link.entries, "revalidate_calls": d.revalidate.calls,
++                    "revalidate_entries": d.revalidate.entries, "finalize_calls": d.finalize.calls,
++                    "finalize_entries": d.finalize.entries, "prefetched": d.prefetched,
++                    "cas_attempts": t.cas_attempts, "scanned_entries": t.scanned_entries,
++                    "validations": t.validations
++                });
++            }
+             $(row.details["input_sha256"]=serde_json::Value::String(app.$hash());)?
+             row.details["units_per_round"] = serde_json::json!(app.units_per_round());
+             if matches!(case.engine.as_str(), "ss" | "ss-grouped") {
+@@ -482,6 +523,7 @@
+             "index": stm_backends::SS_INDEX,
+         }));
+     }
++    ensure!(op == "smoke", "activity binary is for untimed diagnostics only");
+     let op = op.clone();
+     thread::Builder::new()
+         .stack_size(256 << 20)
+@@ -565,6 +607,11 @@
+             }
+             if op == "smoke" {
+                 let (duration, cases): (u64, Vec<Case>) = input()?;
++                ensure!(
++                    duration == 0 && cases.iter().all(|c| c.engine == "ss"
++                        && c.workers == 1 && c.mode == "none" && c.series == "reuse-activity"),
++                    "one complete round of direct cell SS-STM required"
++                );
+                 let env = Env {
+                     cpus,
+                     cal: vec![],
+diff --git a/crates/stm-bench/src/stamp/labyrinth.rs b/crates/stm-bench/src/stamp/labyrinth.rs
+--- a/crates/stm-bench/src/stamp/labyrinth.rs
++++ b/crates/stm-bench/src/stamp/labyrinth.rs
+@@ -760,7 +760,10 @@
+     for i in (0..2 * count).step_by(8) {
+         client.stage(meter, first + i / 8, &local.pairs[i..i + 8])?;
+     }
+-    // The ordinary backend specializes both take_scans calls to None.
++    // Keep the whole-round counters intact outside reserve-only diagnostics.
++    if local.reserve.is_none() {
++        return client.reserve(meter, first, count);
++    }
+     client.take_scans()?;
+     let accepted = client.reserve(meter, first, count)?;
+     if let Some(scans) = client.take_scans()? {

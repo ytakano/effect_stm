@@ -1,0 +1,46 @@
+--- a/bench/applications/first_read/stamp_mutex.py
++++ b/bench/applications/first_read/stamp_mutex.py
+@@ -24,14 +24,9 @@
+     *((app, v, n) for app, v, engine, n in design.APPS if engine == "ss"),
+     *((app, v, n) for v in (1, 0) for n in reversed(schedule.WORKERS) for app in schedule.APPS),
+ ]))
+-CANDIDATES = ("pair-ro", "split-ro")
+-SUITES = {
+-    "pilot": (4, 0, (("labyrinth", 1, 7), ("intruder", 1, 7), ("vacation", 1, 7))),
+-    "active": (12, 12, (("labyrinth", 1, 7),
+-                       *(("intruder", v, n) for v in (0, 1) for n in (5, 7)),
+-                       *(("vacation", v, n) for v in (0, 1) for n in (3, 5, 7)))),
+-}
+-FORMAT = "stamp-mutex-updates-v1"
++CANDIDATES = ("pair-ro",)
++SUITES = {"request": (12, 48, (("intruder", 0, 7), ("intruder", 1, 7)))}
++FORMAT = "stamp-mutex-request-v1"
+ PROBE_NS = 150_000_000
+ FIELDS = ("layout", "app", "variant", "workers", "arm", "metric", "blocks", "n",
+           "mutex", "stm", "median", "low", "high", "wins")
+@@ -82,7 +77,10 @@
+ def check_latency(row):
+     c = row["counts"]
+     timed = row["case"]["mode"] == "all"
+-    for kind, count in (("all", c["calls"]), ("committed", c["calls"]-c["limits"]), ("reply", 0)):
++    committed = c["calls"] - c["limits"]
++    counts = dict(all=c["calls"], committed=committed, request=committed, reply=0)
++    require(committed > 0 and row["latency"].keys() == counts.keys(), "wrong request coverage")
++    for kind, count in counts.items():
+         record = row["latency"][kind]
+         require(integer(record["n"]) and record["n"] == (count if timed else 0), "wrong sample count")
+         quantiles = [record[k] for k in ("p50", "p95", "p99", "max")]
+@@ -97,7 +95,12 @@
+             mask = (1 << max(0, value.bit_length()-6)) - 1
+             require(value == record["max"] or value & mask == mask, "wrong histogram bound")
+     if timed:
+-        require(row["latency"]["all"]["p99"] > 0, "invalid whole-call p99")
++        latency = row["latency"]
++        require(latency["all"]["p99"] > 0 and latency["committed"]["p99"] > 0, "invalid call p99")
++        require(all(latency["request"][k] >= latency["committed"][k]
++                    for k in ("p50", "p95", "p99", "max", "mean")), "request shorter than committed call")
++        if not c["limits"] or row["case"]["engine"] == "mutex":
++            require(latency["all"] == latency["committed"] == latency["request"], "different latency without limits")
+
+
+ def check_row(row, arm, build, seen):

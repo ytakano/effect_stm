@@ -1,0 +1,122 @@
+{
+  "cpu": 6,
+  "mapping": "permuted",
+  "sources": {
+    "extra.py": "d8794448acb1f22dd7eb521bb1a51a0d0ef37ae14e39ca2bda1987b6a8927521",
+    "confirm.py": "421e505fd39162478db67fe91f66268ef3cc2bf1d807d54ff13d26f6df267b67",
+    "measure.py": "e3cc06245d343b9d5746c4812ffed4031f0e0ae1b0182e3c98d6ad63fc80f098",
+    "sensitivity.csv": "1b5e86c46b037949fa9d00d4ddba9c81b5e0397b064e89211e34a8134f415083",
+    "encode.py": "cc93ce4d3fe67b4dff203c22f2c79991a1f21f209586ea5ae100dfc4cf99438f",
+    "profile_access.py": "b2a99bc0d1e212ae38473acf085167272136c3ddb3a3c0cd62fc415cdbd09bd7",
+    "trials.py": "0f5c9e9ad62642ca6c4836462005899467bd3889b75161cf48236409e7d9fe09"
+  },
+  "phase": {
+    "normal": "4d20c06a6dab77ec13ea188b58c5728d569dc6efb0f5035aadd5a5dae521e011",
+    "layout17": "2b40a38b2d3832a4029bf893d383248f6143b412908377e2a0bd36cb11f88aa4",
+    "layout43": "01b40a17578b39b9dcb7000b479e38842a7f9dcbb2d09065c8d58e3d2d7389f0"
+  },
+  "inputs": {
+    "bayes-large-s2": {
+      "sha256": "e36a5339c8a3859d1d0bebefa63a410f7e68a7e433cd58977623a943b8d2fcb2",
+      "source_sha256": "d85bc749bc32deb52aca9a6879ebc1a90a86783315ad9166119b228ed27e50f6",
+      "transactions": 1939,
+      "slot_first": 25918,
+      "slot_hits": 6803,
+      "revalidate": 811946,
+      "saved": 270177,
+      "finalize": 18567,
+      "cas_attempts": 4117,
+      "checksum": 731411401,
+      "suffix_rereads": 859,
+      "suffix_saved": 22159,
+      "initial_2a": 0,
+      "initial_saved": 0
+    },
+    "bayes-large-s3": {
+      "sha256": "2d9301528463c79dbbc2a77bf72ae51342db9bd9bef07331704a694d252aaf2d",
+      "source_sha256": "8b587032d1b7603d63e3d010b348a62ef6b5cc8006f62f2799077f82006d2f53",
+      "transactions": 2087,
+      "slot_first": 30376,
+      "slot_hits": 8529,
+      "revalidate": 932032,
+      "saved": 325172,
+      "finalize": 22143,
+      "cas_attempts": 4597,
+      "checksum": 1037701720,
+      "suffix_rereads": 977,
+      "suffix_saved": 27422,
+      "initial_2a": 0,
+      "initial_saved": 0
+    },
+    "bayes-large-s4": {
+      "sha256": "0b2ee8a2edcaa80d70b6390489e3ce45a3df3093759cdcbf3db7b31ac2aaf8e2",
+      "source_sha256": "c3f83b495d7bfe2010ca411a98fbee67151770983035bdfa8c1c8de7a52859ab",
+      "transactions": 2093,
+      "slot_first": 29396,
+      "slot_hits": 8279,
+      "revalidate": 954903,
+      "saved": 333348,
+      "finalize": 20729,
+      "cas_attempts": 4467,
+      "checksum": 956623870,
+      "suffix_rereads": 972,
+      "suffix_saved": 26896,
+      "initial_2a": 0,
+      "initial_saved": 0
+    },
+    "bayes-large-s5": {
+      "sha256": "9e2ce6e515d4f1760cbb4fa77f7f34988277e3f95f77bb448893a905fde9a51f",
+      "source_sha256": "0305f3c370e01e8d984e51696a832df8617cb9f2fe84fff193c5dfbf4037ae8b",
+      "transactions": 2250,
+      "slot_first": 33706,
+      "slot_hits": 9638,
+      "revalidate": 1128435,
+      "saved": 403596,
+      "finalize": 23525,
+      "cas_attempts": 4895,
+      "checksum": 1239124616,
+      "suffix_rereads": 964,
+      "suffix_saved": 29204,
+      "initial_2a": 0,
+      "initial_saved": 0
+    },
+    "yada-large-a15": {
+      "sha256": "11b0a0653a61c541c20a9fa05108283e09953b34a566beb78fe7ac11bcb69e48",
+      "source_sha256": "ee1032fcf2bc5fdb2cf6f321775522e9f4037297fcca92c87313aaa0c1c33ea1",
+      "transactions": 29432,
+      "slot_first": 630269,
+      "slot_hits": 558319,
+      "revalidate": 71973707,
+      "saved": 40455952,
+      "finalize": 623146,
+      "cas_attempts": 321855,
+      "checksum": 1529674047052,
+      "suffix_rereads": 512357,
+      "suffix_saved": 39809156,
+      "initial_2a": 4325,
+      "initial_saved": 32902584
+    },
+    "yada-large-a25": {
+      "sha256": "f9b22378e5063bf8722d25b49d7e74ff7379387312ba4ffbcb693e6636dcccb2",
+      "source_sha256": "de366b477ac5a0640d3c1f855ad1e3fbce2136cab87f5c61814bf0190968f5d1",
+      "transactions": 112588,
+      "slot_first": 2129419,
+      "slot_hits": 1658501,
+      "revalidate": 206170533,
+      "saved": 109157260,
+      "finalize": 2099529,
+      "cas_attempts": 1056740,
+      "checksum": 15744465855680,
+      "suffix_rereads": 1494542,
+      "suffix_saved": 107115834,
+      "initial_2a": 16663,
+      "initial_saved": 98495258
+    }
+  },
+  "tables": {
+    "diagnostics.csv": "0a8dc366a5f1cdedf8a2a78356db1673948923f49406ba02309d136793ac5678",
+    "blocks.csv": "61cee8b7740311e161b554a58c147b3fe3d06cd7ca6cfc69ddbf54b27189f850",
+    "medians.csv": "cbc5abe36af8a403c81f751a3f06d0ef0a35301878d4e298944b56c6a1c72a13"
+  },
+  "checksum": "215d29f833cc3bfb7ad021f84b453da80542afdda138b9cc80d696ab152ada70"
+}

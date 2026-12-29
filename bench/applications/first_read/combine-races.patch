@@ -1,0 +1,192 @@
+diff --git a/crates/stm-backends/src/exports.rs b/crates/stm-backends/src/exports.rs
+index a52e37e..54b39c0 100644
+--- a/crates/stm-backends/src/exports.rs
++++ b/crates/stm-backends/src/exports.rs
+@@ -43,9 +43,10 @@ pub mod model {
+         const LEADING: bool = false,
+         const SPLIT: bool = false,
+         const ONE: bool = false,
++        const TAIL: bool = false,
+     > = super::super::ss_stm::Bounded<
+         H,
+-        super::super::ss_stm::History<REUSE, FIRST, LEADING, SPLIT, ONE>,
++        super::super::ss_stm::History<REUSE, FIRST, LEADING, SPLIT, ONE, TAIL>,
+     >;
+     #[cfg(feature = "tl2-bounded")]
+     pub type Tl2<H> = super::super::tl2::Bounded<H, ()>;
+diff --git a/crates/stm-conformance/tests/opacity.rs b/crates/stm-conformance/tests/opacity.rs
+index 86afd67..87767b9 100644
+--- a/crates/stm-conformance/tests/opacity.rs
++++ b/crates/stm-conformance/tests/opacity.rs
+@@ -89,6 +89,13 @@ stm::stm_module! {
+             left
+         }
+
++        pub transaction pending_pair(x: Var<u32>, y: Var<u32>) -> u32 {
++            let old = read(y);
++            write(x, old + 1);
++            write(y, old + 2);
++            read(y) * 100 + read(x)
++        }
++
+         pub transaction sum(x: Var<u32>, y: Var<u32>, cancel: u32) -> u32 {
+             let total = read(x) + read(y);
+             // Detect a mixed snapshot even on the explicit abort path.
+@@ -427,6 +434,22 @@ mod first_study {
+         Commit,
+     }
+
++    fn failed_cas<B: Backend>() -> Event {
++        Event::Atomic(if B::ID.ends_with("-64") {
++            Step::Cas64(Err(2))
++        } else {
++            Step::Cas(Err(2))
++        })
++    }
++
++    fn unlock<B: Backend>(version: u32) -> Event {
++        Event::Atomic(if B::ID.ends_with("-64") {
++            Step::Store64(version.into())
++        } else {
++            Step::Store(version)
++        })
++    }
++
+     fn stale<B: Backend>(pause: Pause, limit: u32) {
+         const INITIAL: [u32; 2] = [10, 90];
+         let db = ops::Stm::<Observed<B>>::with_layout(ops::Layout::fixed(INITIAL)).unwrap();
+@@ -480,14 +503,7 @@ mod first_study {
+             trace.extend(events.into_iter().map(|e| (1, e)));
+             let fault = Fault::Conflict(reason);
+             let failed = match pause {
+-                Pause::Commit => {
+-                    let cas = if B::ID.ends_with("-64") {
+-                        Step::Cas64(Err(2))
+-                    } else {
+-                        Step::Cas(Err(2))
+-                    };
+-                    vec![Event::Atomic(cas), Event::Committed(Err(fault))]
+-                }
++                Pause::Commit => vec![failed_cas::<B>(), Event::Committed(Err(fault))],
+                 _ => vec![
+                     Event::version_load::<B>(2),
+                     Event::ReadOut(Err(fault)),
+@@ -503,17 +519,12 @@ mod first_study {
+             if limit == 2 {
+                 gate.expect_retry();
+                 let retry = gate.batch(usize::MAX);
+-                let unlock = if B::ID.ends_with("-64") {
+-                    Step::Store64(4)
+-                } else {
+-                    Step::Store(4)
+-                };
+                 assert!(
+                     retry.ends_with(&[
+                         Event::Commit,
+                         Event::version_cas::<B>(2),
+                         Event::Atomic(Step::Store(41)),
+-                        Event::Atomic(unlock),
++                        unlock::<B>(4),
+                         Event::Committed(Ok(())),
+                     ]),
+                     "{retry:?}"
+@@ -557,18 +568,83 @@ mod first_study {
+         stale::<B>(Pause::Commit, 2);
+     }
+
++    fn exercise_with_pending<B: Backend>() {
++        exercise::<B>();
++        const INITIAL: [u32; 2] = [10, 90];
++        let db = ops::Stm::<Observed<B>>::with_layout(ops::Layout::fixed(INITIAL)).unwrap();
++        let mut cx = ops::Context::<_, 2, 16>::new();
++        let var = |i| db.values().at(i).unwrap();
++        let pair = || ops::pending_pair::bind(&db, var(0), var(1)).unwrap();
++        let policy = Policy::max_attempts(1).unwrap();
++        let reason = ConflictReason::WriteLock;
++        let report = thread::scope(|scope| {
++            let (gate, port) = Gate::new();
++            let worker = scope.spawn(|| port.run(|| pair().run(&mut cx, policy)));
++            let mut trace = Vec::new();
++            loop {
++                let event = gate.next();
++                trace.push((0, event));
++                if event == Event::Commit {
++                    break;
++                }
++                assert!(!event.terminal(), "{trace:?}");
++            }
++            // Both pending reads must complete without touching shared memory.
++            assert!(trace.ends_with(&[
++                (0, Event::Read(1)),
++                (0, Event::ReadOut(Ok(92))),
++                (0, Event::Read(0)),
++                (0, Event::ReadOut(Ok(91))),
++                (0, Event::Commit),
++            ]));
++            let (winner, events) = observe::capture(|| Publish(40).run(&db, &mut Cx::new(), 1));
++            assert_eq!(winner.result, Ok(40));
++            trace.extend(events.into_iter().map(|e| (1, e)));
++            // Slot 0 is blind. Slot 1 still depends on the old version.
++            let end = gate.batch(usize::MAX);
++            assert_eq!(
++                end,
++                [
++                    Event::version_load::<B>(2),
++                    Event::version_cas::<B>(2),
++                    failed_cas::<B>(),
++                    unlock::<B>(2),
++                    Event::Committed(Err(Fault::Conflict(reason))),
++                ]
++            );
++            trace.extend(end.into_iter().map(|e| (0, e)));
++            assert_eq!(history::failure(INITIAL, &trace, Some([40, 60])), None);
++            worker.join().unwrap()
++        });
++        assert_eq!(
++            report,
++            Report {
++                result: Err(Error::RetryLimit { last: reason }),
++                attempts: 1,
++                conflicts: 1,
++            }
++        );
++        // Read both winning values, then reuse the failed context to update them.
++        for (i, expected) in [40, 60].into_iter().enumerate() {
++            assert_eq!(Skew(i).run(&db, &mut Cx::new(), 1).result, Ok(expected));
++        }
++        assert_eq!(pair().run(&mut cx, policy).result, Ok(6261));
++        assert_eq!(db.into_values(), [61, 62]);
++    }
++
+     macro_rules! trials {
+-        ($($name:ident => ($($flag:literal),+)),+ $(,)?) => {$(
++        ($run:ident; $($name:ident => ($($flag:literal),+)),+ $(,)?) => {$(
+             #[test]
+             fn $name() {
+-                exercise::<stm_backends::model::TrialSs<Recorder, $($flag),+>>();
++                $run::<stm_backends::model::TrialSs<Recorder, $($flag),+>>();
+                 #[cfg(feature = "version32")]
+-                exercise::<stm_backends::v32::model::TrialSs<Recorder, $($flag),+>>();
++                $run::<stm_backends::v32::model::TrialSs<Recorder, $($flag),+>>();
+             }
+         )+};
+     }
+
+     trials! {
++        exercise;
+         // Reuse, single, leading, split fallback, one-cell commit.
+         fast    => (false, true,  false, false, false),
+         matched => (true,  false, false, false, false),
+@@ -580,6 +656,12 @@ mod first_study {
+         compact => (true,  false, false, false, true),
+         joint   => (true,  true,  false, true,  true),
+     }
++
++    trials! {
++        exercise_with_pending;
++        both => (true, true, true, true, true),
++        tail => (true, true, true, true, true, true),
++    }
+ }
+
+ #[test]

@@ -1,0 +1,200 @@
+diff --git a/bench/applications/reread/quick.py b/bench/applications/reread/quick.py
+--- a/bench/applications/reread/quick.py
++++ b/bench/applications/reread/quick.py
+@@ -18,2 +18,4 @@
+ COMPARISONS = ("aa", *SCREEN, *schedule.REUSE)
++MATRIX = {"matrix-short": stats.SHORT, "matrix-stamp": stats.STAMP}
++MATRIX_COMPARISONS = ("ordered-aa", "matched")
+ STAMP = {
+@@ -42,4 +44,8 @@
+ def conditions(stage, only=None):
+-    scope = ({("stamp", *key) for key in STAMP[stage]} |
+-             {("short", name, None, "ss-grouped", n) for name, n in short_cases(stage)})
++    if stage in MATRIX:
++        require(stage != "matrix-short" or only is None, "short matrix must be complete")
++        scope = MATRIX[stage]
++    else:
++        scope = ({("stamp", *key) for key in STAMP[stage]} |
++                 {("short", name, None, "ss-grouped", n) for name, n in short_cases(stage)})
+     if only is None:
+@@ -53,4 +59,8 @@
+ def plans(comparison, stage, pairs, long, only=None):
+-    require(comparison in COMPARISONS and stage in STAMP and pairs in PAIRS and type(long) is bool,
+-            "invalid screening plan")
++    if stage in MATRIX:
++        require(comparison in MATRIX_COMPARISONS and pairs == 12 and long is (stage == "matrix-stamp"),
++                "invalid matrix plan")
++    else:
++        require(comparison in COMPARISONS and stage in STAMP and pairs in PAIRS and type(long) is bool,
++                "invalid screening plan")
+     scope = conditions(stage, only)
+@@ -65,3 +75,3 @@
+     require(len(groups) == 2*pairs*len(stamp_cases), "missing STAMP group")
+-    selected = {(k[1], k[4]) for k in scope if k[0] == "short"}
++    selected = {(k[1], k[3], k[4]) for k in scope if k[0] == "short"}
+     if selected:
+@@ -69,4 +79,4 @@
+             plan = unseal(box)
+-            plan["jobs"] = [j for j in plan["jobs"] if j["spec"]["engine"] == "ss-grouped"
+-                            and (j["spec"]["work"], j["spec"]["workers"]) in selected]
++            plan["jobs"] = [j for j in plan["jobs"]
++                            if (j["spec"]["work"], j["spec"]["engine"], j["spec"]["workers"]) in selected]
+             require(len(plan["jobs"]) == 4*len(selected), "missing short jobs")
+@@ -201,3 +211,3 @@
+
+-def process(root, directory, options=None):
++def process(root, directory, options=None, *, inputs=None):
+     collect = options is not None
+@@ -224,3 +234,5 @@
+         binding["preflight"] = file_hash(root/"preflight.json")
+-    inputs, samples = {}, defaultdict(lambda: defaultdict(dict))
++    if inputs is None:
++        inputs = {}
++    samples = defaultdict(lambda: defaultdict(dict))
+     previous = 0
+diff --git a/bench/applications/reuse/screen.py b/bench/applications/reuse/screen.py
+--- a/bench/applications/reuse/screen.py
++++ b/bench/applications/reuse/screen.py
+@@ -20,3 +20,3 @@
+ CPUS = {"ordered": "2", "phase": "4", "matched": "6", "plain": "8"}
+-STAGES = ("main", "guard", "vacation")
++STAGES = ("main", "guard", "vacation", *quick.MATRIX)
+
+@@ -131,3 +131,3 @@
+
+-def decisions(rows):
++def decisions(rows, complete=False):
+     groups = {}
+@@ -139,3 +139,21 @@
+         trials[label] = row
++    matrix = {stage in quick.MATRIX for stage, _ in groups}
++    require(len(matrix) <= 1, "mixed screening and matrix data")
+     for (stage, key), trials in groups.items():
++        if stage in quick.MATRIX:
++            expected = [(name, 12) for name in quick.MATRIX_COMPARISONS]
++            require(key in quick.MATRIX[stage] and trials.keys() <= set(expected), "wrong matrix data")
++            if trials.keys() != set(expected):
++                require(not complete, "incomplete matrix comparisons")
++                continue
++            aa, ab = (trials[label] for label in expected)
++            interval = stats.combine(stats.classify(ab[k+"_low"], ab[k+"_high"], *stats.GUARDS[k])
++                                     for k in stats.metrics(ab))
++            precise = stats.precision(aa)
++            yield dict(stage=stage, comparison=ab["comparison"], **dict(zip(stats.KEY, key, strict=True)),
++                       pairs=12, aa_misses=aa["misses"], misses=ab["misses"],
++                       aa_precise=precise, candidate_interval=interval,
++                       median_status="hold" if aa["misses"] else "reject" if ab["misses"] else "pass",
++                       interval_status=interval if precise else "hold")
++            continue
+         aa = "ordered-aa"
+@@ -161,6 +179,7 @@
+
+-def replay(root, directory, tables):
++def replay(root, directory, tables, inputs):
+     opts = runner.read(directory/"options.gz")
+     stage, name, n = opts["stage"], opts["comparison"], opts["pairs"]
+-    require(stage in STAGES and name in schedule.REUSE and n in (6, 12) and opts["long"] is False,
++    require(stage in STAGES and name in schedule.REUSE and n in (6, 12)
++            and opts["long"] is (stage == "matrix-stamp"),
+             "foreign screening options")
+@@ -182,3 +201,3 @@
+             require(first["side"] == side != second["side"], "wrong short mode order")
+-    samples = quick.process(root, directory)
++    samples = quick.process(root, directory, inputs=inputs if stage in quick.MATRIX else None)
+     left, right = schedule.REUSE[name]
+@@ -203,5 +222,5 @@
+ def report(root, directories, saved, out):
+-    tables = defaultdict(list)
++    tables, inputs = defaultdict(list), {}
+     for path in directories:
+-        replay(root, path, tables)
++        replay(root, path, tables, inputs)
+     times = sorted((datetime.fromisoformat(r["start"]), datetime.fromisoformat(r["end"]))
+@@ -211,5 +230,5 @@
+             and len({r["environment"] for r in tables["blocks"]}) <= 1, "inconsistent measurement windows")
+-    tables["decisions"] = list(decisions(tables["medians"]))
++    tables["decisions"] = list(decisions(tables["medians"], complete=out is not None))
+     for row in tables["decisions"]:
+-        if row["status"] != "maintained":
++        if row.get("status", "maintained") != "maintained":
+             key = ":".join("-" if k is None else str(k) for k in stats.identity(row))
+@@ -267,3 +286,3 @@
+         quick.run(root, block(args.directory), comparison=args.comparison, stage=args.stage, pairs=args.pairs,
+-                  long=False, only=args.only)
++                  long=args.stage == "matrix-stamp", only=args.only)
+         return
+diff --git a/bench/applications/reuse/test_screen.py b/bench/applications/reuse/test_screen.py
+--- a/bench/applications/reuse/test_screen.py
++++ b/bench/applications/reuse/test_screen.py
+@@ -96,3 +96,3 @@
+             return dict(result, **options)
+-        if command in ("probe", "diagnose"):
++        if command in ("probe", "diagnose", "group"):
+             d = result[0]["details"]
+@@ -106,6 +106,64 @@
+         opts = flags(row["job"]["variant"])
+-        row["data"].update(opts, build_reuse=opts["reuse"], reuse="off",
+-                           effective_reread=False, effective_ordered=False)
++        spec = row["job"]["spec"]
++        cell = spec["engine"] == "ss"
++        row["data"].update(opts, build_reuse=opts["reuse"], reuse=opts["reuse"] if cell else "off",
++                           engine=s.quick.paired.ENGINES[spec["engine"]],
++                           effective_reread=False, effective_ordered=cell)
++        if spec["work"] == "hot-inc":
++            row["data"]["final_values"] = [row["data"]["done"]] + [0]*1023
+         return row
+
++    def test_matrix_scope_and_precision(self):
++        groups, blocks = s.quick.plans("matched", "matrix-stamp", 12, True)
++        self.assertEqual((len(groups), blocks), (48*24, {}))
++        self.assertEqual({a["series"] for a, _ in groups}, {"throughput", "latency"})
++        case = "stamp:labyrinth:1:ss:7"
++        for args in (("phase", "matrix-short", 12, False), ("ordered-aa", "matrix-short", 6, False),
++                     ("matched", "matrix-stamp", 12, False), ("matched", "matrix-short", 12, True),
++                     ("matched", "matrix-short", 12, False, ["short:read8:-:ss:1"]),
++                     ("matched", "matrix-stamp", 12, True, [case, case])):
++            with self.assertRaises(ValueError):
++                s.quick.plans(*args)
++        aa = dict(stage="matrix-short", comparison="ordered-aa", suite="short", app="read8", input=None,
++                  method="ss", workers=1, pairs=12, misses="", speed_low=1, speed_high=1, p99_low=1, p99_high=1)
++        ab = dict(aa, comparison="matched", speed_low=.94)
++        [row] = s.decisions([aa, ab], complete=True)
++        self.assertEqual((row["median_status"], row["interval_status"]), ("pass", "hold"))
++        for bad in ([aa, aa], [aa, dict(ab, workers=7)], [aa, dict(ab, stage="guard")]):
++            with self.assertRaises(ValueError):
++                list(s.decisions(bad, complete=True))
++
++    def test_matrix_replay_and_export(self):
++        self.command("preflight")
++        only = ["--only", "stamp:labyrinth:1:ss:7", "--only", "stamp:labyrinth:0:ss-grouped:3"]
++        for name in ("ordered-aa", "matched"):
++            self.command("quick", name, "matrix-short", name, "--pairs", 12)
++            self.command("quick", name, "matrix-stamp", name+"-s", "--pairs", 12, *only)
++        self.command("verify", "ordered-aa-s")
++        out = self.root.parent/"tables"
++        with self.assertRaisesRegex(ValueError, "incomplete matrix"):
++            self.command("export", "ordered-aa-s", "--out", out)
++        self.command("export", "ordered-aa", "matched", "ordered-aa-s", "matched-s", "--out", out)
++        self.assertFalse((out/"reserve.csv").exists())
++        with (out/"pairs.csv").open() as source:
++            self.assertEqual(len(list(csv.DictReader(source))), 14*24)
++        with (out/"decisions.csv").open() as source:
++            rows = list(csv.DictReader(source))
++        self.assertEqual(len(rows), 14)
++        self.assertTrue(all(r["median_status"] == r["interval_status"] == "pass" for r in rows))
++
++    def test_matrix_checks_inputs_across_blocks(self):
++        self.command("preflight")
++        def changed(command, data=None, *, binary):
++            result = self.invoke(command, data, binary=binary)
++            if command == "group":
++                result[0]["details"]["input_sha256"] = "a"*64
++            return result
++        args = ["--pairs", 12, "--only", "stamp:labyrinth:1:ss:7"]
++        self.command("quick", "ordered-aa", "matrix-stamp", "aa", *args)
++        with patch.object(s.runner, "invoke", side_effect=changed):
++            self.command("quick", "matched", "matrix-stamp", "ab", *args)
++        with self.assertRaisesRegex(ValueError, "input changed"):
++            self.command("verify", "aa", "ab")
++
+     def test_configuration_and_scope(self):

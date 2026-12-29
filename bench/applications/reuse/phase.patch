@@ -1,0 +1,791 @@
+diff --git a/bench/applications/reuse/measure.py b/bench/applications/reuse/measure.py
+index ed5aa5a..fbdeda4 100644
+--- a/bench/applications/reuse/measure.py
++++ b/bench/applications/reuse/measure.py
+@@ -16,7 +16,8 @@ else:
+
+
+ VARIANTS = (*probe.FEATURES, "control")
+-BASES = {"ordered": "speed", "always": "always_speed", "capacity": "capacity_speed"}
++BASES = {"ordered": "speed", "always": "always_speed",
++         "phase": "phase_speed", "matched": "matched_speed"}
+ CONFIG = ("ordered", "reread", "reuse_mode", "reuse_min", "checksum")
+ SYNTHETIC = ("case", "n", "period", "read_cap", "requests")
+ GRAPH = ("mode", "pick", "compact", "transactions", "rounds")
+@@ -26,13 +27,14 @@ TABLES = {
+     "blocks.csv": (*COLUMNS, "block", "order", "elapsed_ns", "ns", *BASES.values()),
+     "medians.csv": ("case", "mapping", "variant", "ns", "speed", "speed_min", "speed_max", "wins",
+                     "always_speed", "always_min", "always_max", "always_wins",
+-                    "capacity_speed", "capacity_min", "capacity_max", "capacity_wins"),
++                    "phase_speed", "phase_min", "phase_max", "phase_wins",
++                    "matched_speed", "matched_min", "matched_max", "matched_wins"),
+ }
+
+
+ def orders():
+     # Every position and every directed adjacent pair occurs twice.
+-    rotations = [tuple(VARIANTS[(i + k) % 5] for i in (0, 1, 4, 2, 3)) for k in range(5)]
++    rotations = [tuple(VARIANTS[(i + k) % 6] for i in (0, 1, 5, 2, 4, 3)) for k in range(6)]
+     return rotations + [r[::-1] for r in rotations]
+
+
+@@ -51,9 +53,11 @@ def compare(case, mapping, rows, dense):
+                 raise ValueError(f"{case} {variant}: inconsistent mappings")
+     if mapping == "dense":
+         dense[case] = rows
+-    if mapping != "synthetic" and any(rows["always"][k] != rows["capacity"][k]
+-                                      for k in probe.COUNTERS):
+-        raise ValueError(f"{case}.{mapping}: capacity differs from always")
++    for candidate, reference in (("phase", "ordered"), ("matched", "always"), ("plain", "always")):
++        if candidate == "plain" and case == "duplicate-64":
++            continue
++        if any(rows[candidate][k] != rows[reference][k] for k in probe.COUNTERS):
++            raise ValueError(f"{case}.{mapping}: {candidate} differs from {reference}")
+
+
+ def summarize(samples):
+@@ -175,7 +179,6 @@ def check(output):
+             or record["build_sha256"] != sha256(encode(record["build"])).hexdigest()
+             or record["inputs"] != reference["inputs"]
+             or record["inputs_sha256"] != reference["inputs_sha256"]
+-            or record["prefix"].keys() != record["inputs"].keys()
+             or type(record["cpu"]) is not int or record["cpu"] < 0):
+         raise ValueError("inconsistent provenance")
+     data = {name: (output / name).read_bytes() for name in TABLES}
+@@ -196,8 +199,7 @@ def check(output):
+             if mapping == "synthetic":
+                 probe.check_synthetic(raw, case, binary, diag)
+             else:
+-                prefix = record["prefix"][f"{case}.{mapping}"]
+-                probe.check_graph(raw, case, mapping, binary, diag, prefix)
++                probe.check_graph(raw, case, mapping, binary, diag)
+             rows.append(raw)
+         return rows
+
+diff --git a/bench/applications/reuse/probe.py b/bench/applications/reuse/probe.py
+index ffe469f..b92f60c 100644
+--- a/bench/applications/reuse/probe.py
++++ b/bench/applications/reuse/probe.py
+@@ -19,7 +19,7 @@ else:
+ digest, unique = trials.digest, trials.unique
+ ROUNDS, CONDITIONS, COUNTERS = trials.ROUNDS, trials.CONDITIONS, trials.COUNTERS
+ FEATURES = dict(ordered="ss-ordered", always="ss-ordered,ss-reread",
+-                capacity="ss-reuse-capacity", prefix="ss-reuse-prefix")
++                phase="ss-read-phase", matched="ss-reuse-match", plain="ss-reuse-plain")
+ PROGRAMS = ("probe", "replay")
+ REFERENCE = trials.HERE / "data/provenance.json"
+
+@@ -35,6 +35,17 @@ def adapt_replay():
+         ("SS_COMPACT, SS_ORDERED, SS_PICK,", "SS_ORDERED, SS_REUSE_MODE, SS_REUSE_MIN,"),
+         ("const N: usize", "const SS_PICK: bool = false;\nconst SS_COMPACT: bool = false;\nconst N: usize"),
+         ('"mode":"{mode}"', '"reuse_mode":"{SS_REUSE_MODE}","reuse_min":{SS_REUSE_MIN},"mode":"{mode}"'),
++        ("assert_eq!(linked.revalidate, expected.revalidate);",
++         """if SS_REUSE_MODE == "plain" {
++            // NORMAL reuses all four revisits. LINKED misses every prediction
++            // and revalidates prefixes of lengths 3, 3, 2 and 2.
++            assert_eq!(expected.rereads, 4);
++            assert_eq!((expected.revalidate.calls, expected.revalidate.entries), (8, 7));
++            expected.rereads = 0;
++            expected.revalidate.calls = 12;
++            expected.revalidate.entries = 17;
++        }
++        assert_eq!(linked.revalidate, expected.revalidate);"""),
+     ]
+     for old, new in edits:
+         if code.count(old) != 1:
+@@ -106,8 +117,8 @@ CASES = {
+
+
+ @cache
+-def prefix_counts(path):
+-    """Count fallback hits with at least 16 observations in a pinned input."""
++def graph_counts(path):
++    """Count all shared revisits and the validation work they can avoid."""
+     words = array("I")
+     words.frombytes(path.read_bytes())
+     if sys.byteorder != "little":
+@@ -128,7 +139,7 @@ def prefix_counts(path):
+             if word & (1 << 31):
+                 written.add(word ^ (1 << 31))
+             elif word not in written:
+-                if word in seen and len(seen) >= 16:
++                if word in seen:
+                     reused += 1
+                     saved += len(seen)
+                 seen.add(word)
+@@ -148,14 +159,13 @@ def preflight(build_dir, inputs_dir):
+     published = json.loads(REFERENCE.read_bytes(), object_pairs_hook=unique)
+     if digest(inputs_dir / "inputs.json") != published["inputs_sha256"]:
+         raise ValueError("changed graph inputs")
+-    prefix = {}
+     for name, expected in published["inputs"].items():
+         path = inputs_dir / f"{name}.bin"
+         if digest(path) != expected["sha256"]:
+             raise ValueError(f"changed graph trace {name}")
+-        reused, saved = prefix_counts(path.resolve())
+-        prefix[name] = dict(rereads=reused, saved=saved)
+-    return dict(build=build_info, build_sha256=digest(manifest), prefix=prefix,
++        if graph_counts(path.resolve()) != (expected["slot_hits"], expected["saved"]):
++            raise ValueError(f"inconsistent graph revisits {name}")
++    return dict(build=build_info, build_sha256=digest(manifest),
+                 inputs=published["inputs"], inputs_sha256=published["inputs_sha256"])
+
+
+@@ -163,7 +173,7 @@ def check(row, ref, variant, diag):
+     if variant not in FEATURES:
+         raise ValueError("invalid variant")
+     ref.update(ordered=True, reread=variant == "always", reuse_min=16,
+-               reuse_mode=variant if variant in ("capacity", "prefix") else "off")
++               reuse_mode=variant if variant in ("phase", "matched", "plain") else "off")
+     metrics = COUNTERS if diag else {"elapsed_ns"}
+     if (not isinstance(row, dict) or row.keys() != ref.keys() | metrics
+             or any(type(row[k]) is not type(v) or row[k] != v for k, v in ref.items())
+@@ -187,20 +197,21 @@ def check_synthetic(row, case, variant, diag):
+                     checksum=checksum), variant, diag)
+     if not diag:
+         return
+-    # In both updates all unpredicted revisits see at least 64 observations.
+-    reuse = (variant == "always" or (variant == "capacity" and cap >= 16)
+-             or (variant == "prefix" and p >= 16))
++    reuse = variant in ("always", "matched", "plain")
+     first = n + p if update else p
+     hits = 2 * n if update else n - p
+     positions = min(2 * p + 1, 2 * n) if update else 0
+-    reused = hits if reuse else positions
++    # Plain reuses ordinary reads but excludes failed position predictions.
++    # Only lap two predicts. Its first key after the unique pairs still hits.
++    misses = max(0, n - p - 1) if update else 0
++    reused = hits - (misses if variant == "plain" else 0) if reuse else positions
+     revalidate = first * (first - 1) // 2
++    if not reuse or variant == "plain":
++        revalidate += misses * first
+     if not reuse:
+         if update:
+-            # A duplicate follows a fresh key on lap one. On lap two only
+-            # the first key after the unique pairs is still in position.
++            # A duplicate follows a fresh key on lap one.
+             revalidate += sum(p + i + 1 for i in range(p, n))
+-            revalidate += max(0, n - p - 1) * first
+         else:
+             revalidate += (n - p) * p
+     if update:
+@@ -236,7 +247,7 @@ def synthetic(build_dir, variant, diag):
+     return rows
+
+
+-def check_graph(row, case, mapping, variant, diag, prefix=None):
++def check_graph(row, case, mapping, variant, diag):
+     name = f"{case}.{mapping}"
+     expected = json.loads(REFERENCE.read_bytes(), object_pairs_hook=unique)["inputs"][name]
+     rounds = 1 if diag else ROUNDS[case]
+@@ -244,29 +255,21 @@ def check_graph(row, case, mapping, variant, diag, prefix=None):
+                     transactions=expected["transactions"], checksum=expected["checksum"]),
+           variant, diag)
+     if diag:
+-        rules = {"ordered": "baseline", "always": "reuse", "capacity": "reuse", "prefix": "prefix"}
+-        trials.check_diag(row, expected, rules[variant])
++        rule = "baseline" if variant in ("ordered", "phase") else "reuse"
++        trials.check_diag(row, expected, rule)
+         if row["position_hits"]:
+             raise ValueError("normal replay used a position prediction")
+-        if variant == "prefix":
+-            actual = dict(rereads=row["rereads"], saved=expected["revalidate"] - row["revalidate"])
+-            if actual != prefix:
+-                raise ValueError(f"{name}: wrong prefix reuse")
+
+
+ def graph(build_dir, inputs_dir, variant, case, mapping, diag):
+     if variant not in FEATURES or (case, mapping) not in CONDITIONS:
+         raise ValueError("invalid replay condition")
+     path = inputs_dir / f"{case}.{mapping}.bin"
+-    prefix = None
+-    if diag and variant == "prefix":
+-        reused, saved = prefix_counts(path.resolve())
+-        prefix = dict(rereads=reused, saved=saved)
+     rounds = 1 if diag else ROUNDS[case]
+     raw = subprocess.check_output([build_dir / f"replay-{variant}", path,
+                                    "normal", "diag" if diag else "time", str(rounds)])
+     row = json.loads(raw, object_pairs_hook=unique)
+-    check_graph(row, case, mapping, variant, diag, prefix)
++    check_graph(row, case, mapping, variant, diag)
+     return row
+
+
+diff --git a/bench/applications/reuse/test_measure.py b/bench/applications/reuse/test_measure.py
+index 6e4a424..08069e6 100644
+--- a/bench/applications/reuse/test_measure.py
++++ b/bench/applications/reuse/test_measure.py
+@@ -20,10 +20,11 @@ probe = measure.probe
+
+ class MeasurementTests(unittest.TestCase):
+     def test_balance(self):
+-        variants = ("ordered", "always", "capacity", "prefix", "control")
++        variants = ("ordered", "always", "phase", "matched", "plain", "control")
+         orders = measure.orders()
+-        self.assertEqual(orders[0], ("ordered", "always", "control", "capacity", "prefix"))
+-        self.assertEqual(len(orders), 10)
++        self.assertEqual(orders[0], ("ordered", "always", "control", "phase", "plain", "matched"))
++        self.assertEqual(len(orders), 12)
++        self.assertEqual(orders[6:], [order[::-1] for order in orders[:6]])
+         for order in orders:
+             self.assertCountEqual(order, variants)
+         for position in zip(*orders, strict=True):
+@@ -35,7 +36,6 @@ class MeasurementTests(unittest.TestCase):
+         ref = json.loads(probe.REFERENCE.read_bytes())
+         build = dict(sources=probe.sources(), features=probe.FEATURES, seed=None)
+         record = dict(inputs=ref["inputs"], inputs_sha256=ref["inputs_sha256"],
+-                      prefix=dict.fromkeys(ref["inputs"], dict(rereads=0, saved=0)),
+                       build=build, build_sha256=sha256(measure.encode(build)).hexdigest())
+         calls = Counter()
+
+@@ -44,9 +44,9 @@ class MeasurementTests(unittest.TestCase):
+             diag = "diag" in command
+             index = calls[tuple(command)]
+             calls[tuple(command)] += 1
+-            reused = variant in ("capacity", "always")
++            reused = variant in ("always", "matched", "plain")
+             common = dict(ordered=True, reread=variant == "always", reuse_min=16,
+-                          reuse_mode=variant if variant in ("prefix", "capacity") else "off")
++                          reuse_mode="off" if variant in ("ordered", "always") else variant)
+             if program == "replay":
+                 trace = ref["inputs"][command[1].stem]
+                 row = dict(common, mode="normal", pick=False, compact=False, rounds=int(command[-1]),
+@@ -70,7 +70,7 @@ class MeasurementTests(unittest.TestCase):
+                 if diag:
+                     row.update(dict.fromkeys(probe.COUNTERS, 0))
+                     hits = n - p
+-                    rereads = hits if variant == "always" else 0
++                    rereads = hits if reused else 0
+                     scans = p * (p - 1) // 2 + p * (hits - rereads)
+                     slot = 10 if hits else 0
+                     row.update(slot_first=p, slot_hits=hits, slot=slot, rereads=rereads,
+@@ -78,21 +78,20 @@ class MeasurementTests(unittest.TestCase):
+                                scanned_entries=slot + scans)
+                 else:
+                     times = dict(ordered=(100, 180, 200), always=(50, 100, 200),
+-                                 capacity=(70, 220, 320), prefix=(100, 250, 200))
++                                 phase=(70, 220, 320), matched=(200, 50, 100), plain=(100, 250, 200))
+                     block = index // 2 if variant == "ordered" else index
+-                    ns = times[variant][0 if block < 3 else 1 if block < 7 else 2]
++                    ns = times[variant][block // 4]
+                     row["elapsed_ns"] = ns * requests
+                 rows.append(json.dumps(row))
+             return "\n".join(rows).encode()
+
+         with (patch.object(probe, "preflight", side_effect=lambda *_: record.copy()),
+-              patch.object(probe, "prefix_counts", return_value=(0, 0)),
+               patch.object(probe.subprocess, "check_output", side_effect=invoke),
+               patch.object(measure.os, "sched_getaffinity", return_value={10})):
+             measure.run(Path("build"), Path("inputs"), output)
+-        self.assertEqual(calls[Path("build/probe-ordered"), "time"], 20)
+-        self.assertEqual(calls[Path("build/probe-capacity"), "diag"], 1)
+-        self.assertEqual(sum(calls.values()), 3 * 5 * 11)
++        self.assertEqual(calls[Path("build/probe-ordered"), "time"], 24)
++        self.assertEqual(calls[Path("build/probe-matched"), "diag"], 1)
++        self.assertEqual(sum(calls.values()), 3 * 6 * 13)
+
+     def test_paired_medians_and_offline_checks(self):
+         cases = {k: probe.CASES[k] for k in ("unique-8", "cycle-8")}
+@@ -102,20 +101,23 @@ class MeasurementTests(unittest.TestCase):
+             self.run_mock(output)
+             with (output / "medians.csv").open() as stream:
+                 rows = list(csv.DictReader(stream))
+-            self.assertEqual(len(rows), 4 * 5)
++            self.assertEqual(len(rows), 4 * 6)
+             for row in rows:
+                 if row["mapping"] != "synthetic":
+                     self.assertEqual(float(row["ns"]), 101)
+-                elif row["variant"] == "prefix":
++                elif row["variant"] == "plain":
+                     # The ratio of the two medians would be 180 / 200.
+                     self.assertEqual(float(row["ns"]), 200)
+                     self.assertEqual(float(row["speed"]), 1)
+                     self.assertEqual(float(row["always_speed"]), 0.5)
+-                    self.assertEqual(float(row["capacity_speed"]), 0.88)
+-                    self.assertEqual(int(row["capacity_wins"]), 3)
++                    self.assertEqual(float(row["phase_speed"]), 0.88)
++                    self.assertEqual(int(row["phase_wins"]), 4)
++                    self.assertEqual(float(row["matched_speed"]), 0.5)
++                    self.assertEqual(int(row["matched_wins"]), 4)
+             for table, key in (("diagnostics", "rereads"), ("blocks", "checksum"),
+                                ("blocks", "order"), ("blocks", "elapsed_ns"),
+-                               ("blocks", "ordered"), ("medians", "wins")):
++                               ("blocks", "ordered"), ("medians", "wins"),
++                               ("blocks", "phase_speed"), ("medians", "matched_speed")):
+                 with self.subTest(table=table, key=key):
+                     self.corrupt(output, table, key)
+
+diff --git a/bench/applications/reuse/test_probe.py b/bench/applications/reuse/test_probe.py
+index 9e8e60f..589a32c 100644
+--- a/bench/applications/reuse/test_probe.py
++++ b/bench/applications/reuse/test_probe.py
+@@ -36,7 +36,7 @@ class Probe(unittest.TestCase):
+         reference.start()
+         self.addCleanup(reference.stop)
+
+-    def test_pinned_inputs_build_and_prefix(self):
++    def test_pinned_inputs_build_and_revisits(self):
+         for program in probe.PROGRAMS:
+             for variant in probe.FEATURES:
+                 (self.root / f"{program}-{variant}").write_text(variant)
+@@ -44,21 +44,22 @@ class Probe(unittest.TestCase):
+         record = dict(sources=probe.sources(), features=probe.FEATURES, binaries=probe.hashes(self.root))
+         (self.root / "build.json").write_text(json.dumps(record))
+         info = probe.preflight(self.root, self.root)
+-        self.assertEqual(info["prefix"]["bayes-small.dense"], dict(rereads=2, saved=33))
++        self.assertEqual(probe.graph_counts(self.trace), (3, 48))
++        self.assertEqual(info["inputs"]["bayes-small.dense"]["saved"], 48)
+         self.trace.write_bytes(b"")
+         with self.assertRaisesRegex(ValueError, "changed graph"):
+             probe.preflight(self.root, self.root)
+-        (self.root / "probe-prefix").write_text("wrong binary")
++        (self.root / "probe-plain").write_text("wrong binary")
+         with self.assertRaisesRegex(ValueError, "changed build"):
+             probe.preflight(self.root, self.root)
+
+-    def test_graph_prefix_and_time(self):
+-        args = (self.root, self.root, "prefix", "bayes-small", "dense")
+-        base = dict(ordered=True, reread=False, reuse_min=16, reuse_mode="prefix",
++    def test_graph_plain_and_time(self):
++        args = (self.root, self.root, "plain", "bayes-small", "dense")
++        base = dict(ordered=True, reread=False, reuse_min=16, reuse_mode="plain",
+                     pick=False, compact=False, mode="normal", transactions=2, checksum=35)
+         diag = dict(base, rounds=1, slot_first=18, slot_hits=3, slot=5, pending=1, link=1,
+-                    position_hits=0, rereads=2, revalidate=151, revalidate_calls=19, finalize=17,
+-                    cas_attempts=1, scanned_entries=175, loop_prepared=0, loop_extensions=0, prefetched=0)
++                    position_hits=0, rereads=3, revalidate=136, revalidate_calls=18, finalize=17,
++                    cas_attempts=1, scanned_entries=160, loop_prepared=0, loop_extensions=0, prefetched=0)
+         timed = dict(base, rounds=512, elapsed_ns=17)
+         with patch.object(probe.subprocess, "check_output") as run:
+             for row, diagnostic in ((diag, True), (timed, False)):
+@@ -66,8 +67,8 @@ class Probe(unittest.TestCase):
+                 self.assertEqual(probe.graph(*args, diagnostic), row)
+                 self.assertEqual(run.call_args.args[0][2:], ["normal", "diag" if diagnostic else "time",
+                                                             str(row["rounds"])])
+-            for change in [dict(revalidate=150, scanned_entries=174), dict(position_hits=1),
+-                           dict(reuse_mode="capacity"), dict(reuse_min=15), dict(scanned_entries=174)]:
++            for change in [dict(revalidate=135, scanned_entries=159), dict(position_hits=1),
++                           dict(reuse_mode="matched"), dict(reuse_min=15), dict(scanned_entries=159)]:
+                 run.return_value = json.dumps({**diag, **change})
+                 with self.assertRaises(ValueError):
+                     probe.graph(*args, True)
+@@ -77,14 +78,14 @@ class Probe(unittest.TestCase):
+                 with self.assertRaises(ValueError):
+                     probe.graph(*args, False)
+
+-    def test_capacity_and_prefix_boundaries(self):
++    def test_ordinary_revisits(self):
+         for case, n, p in (("tail-16", 16, 15), ("tail-17", 17, 16)):
+             for variant in probe.FEATURES:
+-                reuse = int(variant in ("capacity", "always") or (variant == "prefix" and p == 16))
++                reuse = int(variant in ("always", "matched", "plain"))
+                 entries = p * (p - 1) // 2 + p * (1 - reuse)
+                 row = dict.fromkeys(probe.COUNTERS, 0)
+                 row.update(case=case, ordered=True, reread=variant == "always", reuse_min=16,
+-                           reuse_mode=variant if variant in ("capacity", "prefix") else "off",
++                           reuse_mode="off" if variant in ("ordered", "always") else variant,
+                            n=n, period=p, read_cap=n, requests=1, checksum=2, slot_first=p,
+                            slot_hits=1, slot=1, rereads=reuse, revalidate=entries,
+                            revalidate_calls=n - reuse, scanned_entries=entries + 1)
+@@ -93,6 +94,21 @@ class Probe(unittest.TestCase):
+                     with self.subTest(key=key, variant=variant), self.assertRaises(ValueError):
+                         probe.check_synthetic({**row, key: row[key] + 1}, case, variant, True)
+
++    def test_position_misses_in_second_lap(self):
++        row = dict(case="duplicate-64", ordered=True, reread=False, reuse_min=16, n=64,
++                   period=32, read_cap=128, requests=1, checksum=2144, slot_first=96,
++                   slot_hits=128, slot=4671, position_hits=65, pending=1056, link=32,
++                   finalize=96, loop_prepared=0, loop_extensions=0, prefetched=0, cas_attempts=32)
++        for variant, reused, entries, scans in (("phase", 65, 10112, 15967),
++                                                ("plain", 97, 7536, 13391),
++                                                ("matched", 128, 4560, 10415)):
++            row.update(reuse_mode=variant, rereads=reused, revalidate=entries,
++                       revalidate_calls=224 - reused, scanned_entries=scans)
++            probe.check_synthetic(row, "duplicate-64", variant, True)
++            wrong = "phase" if variant == "plain" else "plain"
++            with self.assertRaisesRegex(ValueError, "inconsistent diagnostics"):
++                probe.check_synthetic(dict(row, reuse_mode=wrong), "duplicate-64", wrong, True)
++
+     def test_synthetic_missing_or_duplicate_rows(self):
+         row = dict(case="unique-8", ordered=True, reread=False, reuse_mode="off", reuse_min=16,
+                    n=8, period=8, read_cap=8, requests=60000, checksum=60000, elapsed_ns=99)
+diff --git a/crates/stm-backends/Cargo.toml b/crates/stm-backends/Cargo.toml
+index 19d8f72..1c6e6ad 100644
+--- a/crates/stm-backends/Cargo.toml
++++ b/crates/stm-backends/Cargo.toml
+@@ -24,6 +24,9 @@ ss-position = ["ss-stm"]
+ ss-ordered = ["ss-position"]
+ ss-reuse-capacity = ["ss-ordered"]
+ ss-reuse-prefix = ["ss-ordered"]
++ss-read-phase = ["ss-ordered"]
++ss-reuse-match = ["ss-read-phase"]
++ss-reuse-plain = ["ss-read-phase"]
+ ss-loop-prefetch = ["ss-stm"]
+ ss-index-slot = ["version-groups"]
+ ss-index-group = ["version-groups"]
+diff --git a/crates/stm-backends/src/lib.rs b/crates/stm-backends/src/lib.rs
+index 0981c72..3d7a335 100644
+--- a/crates/stm-backends/src/lib.rs
++++ b/crates/stm-backends/src/lib.rs
+@@ -16,15 +16,41 @@ pub const SS_SELECTIVE: bool = cfg!(feature = "ss-selective");
+ pub const SS_POSITION: bool = cfg!(feature = "ss-position");
+ /// Link writes to matching observations and skip impossible pending hits.
+ pub const SS_ORDERED: bool = cfg!(feature = "ss-ordered");
+-/// Selected fixed-store reuse experiment, even when ss-reread overrides it.
+-pub const SS_REUSE_MODE: &str = if cfg!(feature = "ss-reuse-prefix") {
+-    "prefix"
++
++enum ReuseMode {
++    Off,
++    Capacity,
++    Prefix,
++    Phase,
++    Matched,
++    Plain,
++}
++
++// Preserve the threshold experiments when Cargo unifies features.
++const SS_REUSE: ReuseMode = if cfg!(feature = "ss-reuse-prefix") {
++    ReuseMode::Prefix
+ } else if cfg!(feature = "ss-reuse-capacity") {
+-    "capacity"
++    ReuseMode::Capacity
++} else if cfg!(feature = "ss-reuse-match") {
++    ReuseMode::Matched
++} else if cfg!(feature = "ss-reuse-plain") {
++    ReuseMode::Plain
++} else if cfg!(feature = "ss-read-phase") {
++    ReuseMode::Phase
+ } else {
+-    "off"
++    ReuseMode::Off
++};
++
++/// Selected fixed-store reuse experiment, even when ss-reread overrides it.
++pub const SS_REUSE_MODE: &str = match SS_REUSE {
++    ReuseMode::Off => "off",
++    ReuseMode::Capacity => "capacity",
++    ReuseMode::Prefix => "prefix",
++    ReuseMode::Phase => "phase",
++    ReuseMode::Matched => "matched",
++    ReuseMode::Plain => "plain",
+ };
+-/// Minimum read capacity, also the minimum active log length in prefix mode.
++/// Threshold for capacity and prefix modes only.
+ pub const SS_REUSE_MIN: usize = 16;
+ /// Prepare an ordered prefix of version hints for fixed-store loops.
+ pub const SS_LOOP_PREFETCH: bool = cfg!(feature = "ss-loop-prefetch");
+diff --git a/crates/stm-backends/src/ss_stm/tests.rs b/crates/stm-backends/src/ss_stm/tests.rs
+index be40ebd..36926b3 100644
+--- a/crates/stm-backends/src/ss_stm/tests.rs
++++ b/crates/stm-backends/src/ss_stm/tests.rs
+@@ -717,10 +717,18 @@ impl ReadPath {
+         }
+     }
+
+-    fn reuses_first(self) -> bool {
++    fn reuses_first(self, capacity: bool, prefix: bool) -> bool {
+         crate::SS_REREAD
+             || (crate::SS_SELECTIVE && !matches!(self, Self::Ordinary))
+             || (crate::SS_POSITION && matches!(self, Self::Position(0) | Self::Paired(0)))
++            || match crate::SS_REUSE_MODE {
++                "prefix" => prefix,
++                "capacity" => capacity,
++                "matched" => true,
++                "plain" => matches!(self, Self::Ordinary | Self::Revisit),
++                "off" | "phase" => false,
++                _ => panic!("unknown reuse mode"),
++            }
+     }
+ }
+
+@@ -730,12 +738,6 @@ fn reuse_threshold_counts_distinct_observations_and_preserves_explicit_revisits(
+         type B = SsStmWithCounters;
+         let db = B::init([7; 17]);
+         let mut scratch = B::scratch::<R, 0>();
+-        let automatic = match crate::SS_REUSE_MODE {
+-            "prefix" => prefix,
+-            "capacity" => capacity,
+-            "off" => false,
+-            _ => panic!("unknown reuse mode"),
+-        };
+         for path in ReadPath::CASES {
+             let mut tx = B::begin(&db, &mut scratch).unwrap();
+             for i in 0..len {
+@@ -747,14 +749,8 @@ fn reuse_threshold_counts_distinct_observations_and_preserves_explicit_revisits(
+             assert_eq!(tx.read_count(), len);
+             tx.commit().unwrap();
+             let d = B::scan_details(&scratch).unwrap();
+-            assert_eq!(
+-                d.rereads,
+-                if automatic || path.reuses_first() {
+-                    3
+-                } else {
+-                    0
+-                }
+-            );
++            let reuse = path.reuses_first(capacity, prefix);
++            assert_eq!(d.rereads, if reuse { 3 } else { 0 });
+             let n = len as u64;
+             assert_eq!(d.revalidate.calls, n + 3 - d.rereads);
+             assert_eq!(d.revalidate.entries, n * (n - 1) / 2 + n * (3 - d.rereads));
+@@ -823,7 +819,7 @@ fn long_prefix_reuse_obeys_hints_and_links_only_the_exact_live_slot() {
+     let d = B::scan_details(&scratch).unwrap();
+     assert_eq!((d.slot_first, d.slot_hits, d.slot_collisions), (18, 3, 2));
+     assert_eq!((d.prefetched, d.position_hits, d.link.entries), (17, 0, 1));
+-    let reuse = crate::SS_REREAD || crate::SS_SELECTIVE || crate::SS_REUSE_MODE != "off";
++    let reuse = ReadPath::Paired(1).reuses_first(true, true);
+     assert_eq!(d.rereads, if reuse { 2 } else { 0 });
+     assert_eq!(d.revalidate.calls, 4 - d.rereads);
+     assert_eq!(versions(&db)[64], 6);
+@@ -852,7 +848,7 @@ fn revisit_requires_an_exact_active_slot_even_when_the_mask_collides() {
+         let d = B::scan_details(&scratch).unwrap();
+         assert_eq!(
+             d.rereads,
+-            u64::from(crate::SS_REREAD || crate::SS_SELECTIVE)
++            u64::from(ReadPath::Revisit.reuses_first(false, false))
+         );
+         assert_eq!(d.revalidate.calls, 3 - d.rereads);
+         assert_eq!(
+@@ -1122,7 +1118,7 @@ fn ordered_cursor_advances_through_pending_reads_and_falls_back_on_misses() {
+     assert_eq!(d.slot.entries, 2 + 1 + 3 + 4 + 3 + 4);
+     assert_eq!(
+         d.rereads,
+-        if crate::SS_REREAD || crate::SS_SELECTIVE {
++        if ReadPath::Position(1).reuses_first(false, false) {
+             4
+         } else {
+             1
+@@ -1182,9 +1178,62 @@ fn positions_ignore_prefetch_tail_and_retain_dependencies_after_branch_restore()
+     assert_eq!(B::into_values(db), [10, 22, 32]);
+ }
+
++#[test]
++fn only_final_validation_can_skip_the_observation_checked_by_cas() {
++    type B = SsStmWithCounters;
++    let db = B::init([10, 20]);
++    let mut scratch = B::scratch::<2, 1>();
++    let mut peer = B::scratch::<0, 1>();
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    assert_eq!(tx.read(0), Ok(10));
++    tx.write(0, 11).unwrap();
++    assert_eq!(tx.read(1), Ok(20));
++    let mut writer = B::begin(&db, &mut peer).unwrap();
++    writer.write(1, 21).unwrap();
++    writer.commit().unwrap();
++    // The CAS on 0 succeeds. Validation must skip that lock, reject the
++    // stale observation of 1, and release 0 without publishing 11.
++    assert_eq!(tx.commit(), Err(Fault::Conflict(Validation)));
++    assert_eq!(B::last_conflict_slot(&scratch), Some(1));
++    assert_eq!(versions(&db), [0, 2]);
++    assert!(scratch.reads[0].locked);
++    let d = B::scan_details(&scratch).unwrap();
++    assert_eq!((d.revalidate.entries, d.finalize.entries), (1, 2));
++    assert_eq!(
++        B::take_counters(&mut scratch).unwrap().cas_attempts,
++        Some(1)
++    );
++
++    // Reusing a prefetched entry must not retain the previous lock flag.
++    let mut tx = B::begin(&db, &mut scratch).unwrap();
++    tx.prefetch_reads(&[0]);
++    assert_eq!(tx.read(0), Ok(10));
++    assert!(!tx.scratch.reads[0].locked);
++    tx.write(0, 12).unwrap();
++    let mut writer = B::begin(&db, &mut peer).unwrap();
++    writer.write(0, 13).unwrap();
++    writer.commit().unwrap();
++    assert_eq!(tx.read(1), Err(Fault::Conflict(ReadConflict)));
++    tx.abort();
++    assert_eq!(B::last_conflict_slot(&scratch), Some(0));
++    assert_eq!(versions(&db), [2, 2]);
++    assert_eq!(
++        B::take_counters(&mut scratch).unwrap().cas_attempts,
++        Some(0)
++    );
++
++    let mut retry = B::begin(&db, &mut scratch).unwrap();
++    assert_eq!(retry.read(0), Ok(13));
++    assert_eq!(retry.read(1), Ok(21));
++    retry.write(0, 14).unwrap();
++    retry.commit().unwrap();
++    assert_eq!(versions(&db), [4, 2]);
++    assert_eq!(B::into_values(db), [14, 21]);
++}
++
+ #[test]
+ fn rereading_x_can_keep_the_old_snapshot_but_must_not_extend_it_past_y() {
+-    fn check<const R: usize>(action: u8, path: ReadPath, automatic: bool) {
++    fn check<const R: usize>(action: u8, path: ReadPath, long: bool) {
+         type B = SsStmWithCounters;
+         let mut image = [0; R];
+         image[..3].copy_from_slice(&[1, 2, 3]);
+@@ -1202,7 +1251,7 @@ fn rereading_x_can_keep_the_old_snapshot_but_must_not_extend_it_past_y() {
+         writer.write(1, 22).unwrap();
+         writer.commit().unwrap();
+
+-        let reuse = path.reuses_first() || automatic;
++        let reuse = path.reuses_first(long, long);
+         let x = path.read(&mut tx, 0);
+         if !reuse {
+             assert_eq!(x, Err(Fault::Conflict(ReadConflict)));
+@@ -1242,7 +1291,7 @@ fn rereading_x_can_keep_the_old_snapshot_but_must_not_extend_it_past_y() {
+     for action in 0..3 {
+         for path in ReadPath::CASES {
+             check::<3>(action, path, false);
+-            check::<17>(action, path, crate::SS_REUSE_MODE != "off");
++            check::<17>(action, path, true);
+         }
+     }
+ }
+@@ -1311,7 +1360,7 @@ fn check_prefetch_on_reread(path: ReadPath) {
+     tx.commit().unwrap();
+     let d = B::scan_details(&scratch).unwrap();
+     assert_eq!((d.slot_hits, d.slot_first, d.slot.calls), (2, 2, 4));
+-    assert_eq!(d.rereads, u64::from(path.reuses_first()));
++    assert_eq!(d.rereads, u64::from(path.reuses_first(false, false)));
+     assert_eq!(d.revalidate.calls, 2 - d.rereads);
+     assert_eq!((d.finalize.calls, d.finalize.entries), (1, 2));
+     assert_eq!((d.pending.calls, d.pending.entries), (6, 1));
+diff --git a/crates/stm-backends/src/ss_stm.rs b/crates/stm-backends/src/ss_stm.rs
+index c44fc38..1502547 100644
+--- a/crates/stm-backends/src/ss_stm.rs
++++ b/crates/stm-backends/src/ss_stm.rs
+@@ -4,6 +4,7 @@
+ //! overlap matched at CAS and all remaining observations still match.
+
+ use super::version::{self, AtomicVersion, Version};
++use crate::ReuseMode;
+ use crate::atomic::{self, Native, Observer};
+ use crate::diagnostics::ss::{Counts, Diagnostics, validation};
+ use crate::layout::{Destinations, Layout, Segments, Slot};
+@@ -17,6 +18,10 @@ use stm_spi::{
+ use stm_spi::{Counters, SegmentGuard, SegmentedBackend, SegmentedRebase};
+
+ const LOCKED: Version = 1;
++const READ_PHASE: bool = matches!(
++    crate::SS_REUSE,
++    ReuseMode::Phase | ReuseMode::Matched | ReuseMode::Plain
++);
+
+ /// STM with per-cell versioned locks and worker-local retry delays.
+ pub type SsStm = Bounded<Native, History>;
+@@ -429,7 +434,7 @@ impl<
+                 read.locked = true;
+             }
+         }
+-        Self::validate(
++        Self::validate::<false>(
+             &self.layout,
+             self.store,
+             self.scratch,
+@@ -438,7 +443,7 @@ impl<
+         )
+     }
+
+-    fn validate(
++    fn validate<const CHECK_ALL: bool>(
+         layout: &L,
+         store: &Store<N>,
+         scratch: &mut Scratch<R, W, P, D>,
+@@ -449,7 +454,9 @@ impl<
+         scratch.counts.call(validation(reason));
+         for read in &scratch.reads[..read_len] {
+             scratch.counts.entry(validation(reason));
+-            if !read.locked
++            // Only prepare sets locked, after a successful CAS. Read-time
++            // validation can check every observation, even a pending write.
++            if ((CHECK_ALL && !L::SEGMENTED) || !read.locked)
+                 && version::load::<H>(&layout.get(&store.cells, read.slot)?.version) != read.version
+             {
+                 scratch.conflict = read.slot;
+@@ -623,13 +630,16 @@ impl<
+
+     // Only prefix mode needs a runtime test, and only on a real log hit.
+     #[inline]
+-    fn reuse_match(&self) -> bool {
++    fn reuse_match<const POSITION: bool>(&self) -> bool {
+         !L::SEGMENTED
+-            && R >= crate::SS_REUSE_MIN
+-            && if cfg!(feature = "ss-reuse-prefix") {
+-                self.read_len >= crate::SS_REUSE_MIN
+-            } else {
+-                cfg!(feature = "ss-reuse-capacity")
++            && match crate::SS_REUSE {
++                ReuseMode::Off | ReuseMode::Phase => false,
++                ReuseMode::Matched => true,
++                ReuseMode::Plain => !POSITION,
++                ReuseMode::Capacity => R >= crate::SS_REUSE_MIN,
++                ReuseMode::Prefix => {
++                    R >= crate::SS_REUSE_MIN && self.read_len >= crate::SS_REUSE_MIN
++                }
+             }
+     }
+
+@@ -689,7 +699,7 @@ impl<
+         let version = if hinted {
+             self.scratch.reads[self.next].version
+         } else if let Some((_, prior)) = prior
+-            && (reuse || self.reuse_match())
++            && (reuse || self.reuse_match::<POSITION>())
+         {
+             // No snapshot extension: the original version spans the earlier
+             // common point and must still match after loading the value.
+@@ -701,7 +711,7 @@ impl<
+             // Even reads with pending writes must span this new version load.
+             self.end = 0;
+             let version = version::load::<H>(&cell.version);
+-            Self::validate(
++            Self::validate::<READ_PHASE>(
+                 &self.layout,
+                 self.store,
+                 self.scratch,
+@@ -817,7 +827,7 @@ impl<
+             // Recheck the old observations after sampling all new versions.
+             let conflict = self.scratch.conflict;
+             self.scratch.counts.event(|d| &mut d.loop_extensions);
+-            if Self::validate(
++            if Self::validate::<READ_PHASE>(
+                 &self.layout,
+                 self.store,
+                 self.scratch,
+diff --git a/crates/stm-conformance/tests/ss_reread.rs b/crates/stm-conformance/tests/ss_reread.rs
+index 9fcb095..8692eb0 100644
+--- a/crates/stm-conformance/tests/ss_reread.rs
++++ b/crates/stm-conformance/tests/ss_reread.rs
+@@ -114,7 +114,7 @@ fn a_write_during_an_unmarked_reread_retries_with_fresh_values() {
+             );
+             let d = cx.scan_details().unwrap();
+             assert_eq!((d.slot_first, d.slot_hits, d.position_hits), (32, 2, 0));
+-            let reuse = SS_REREAD || stm_backends::SS_REUSE_MODE != "off";
++            let reuse = SS_REREAD || !matches!(stm_backends::SS_REUSE_MODE, "off" | "phase");
+             assert_eq!(d.rereads, if reuse { 2 } else { 0 });
+             assert_eq!(cx.take_counters().unwrap().cas_attempts, Some(1));
+         });
+@@ -154,9 +154,10 @@ fn aliases_need_one_entry_even_on_a_predicted_first_read() {
+     let d = cx.scan_details().unwrap();
+     assert_eq!((d.slot_first, d.slot_hits), (1, 2));
+     // Only the third access repeats an argument. The second alias is dynamic.
++    let reuse = SS_REREAD || matches!(stm_backends::SS_REUSE_MODE, "matched" | "plain");
+     assert_eq!(
+         d.rereads,
+-        u64::from(SS_REREAD) + u64::from(SS_REREAD || SS_SELECTIVE)
++        u64::from(reuse) + u64::from(reuse || SS_SELECTIVE)
+     );
+     assert_eq!(d.revalidate.calls, 3 - d.rereads);
+     assert_eq!(db.into_values(), INITIAL);
+diff --git a/crates/stm-conformance/tests/ss_shared_groups.rs b/crates/stm-conformance/tests/ss_shared_groups.rs
+index 2ca1f75..7215f88 100644
+--- a/crates/stm-conformance/tests/ss_shared_groups.rs
++++ b/crates/stm-conformance/tests/ss_shared_groups.rs
+@@ -507,7 +507,9 @@ fn overflow_after_a_reread_preserves_both_words_and_resets_diagnostics() {
+         assert_eq!((report.attempts, report.conflicts), (1, 0));
+         let d = cx.scan_details().unwrap();
+         assert_eq!((d.slot_first, d.slot_hits), (2, 1));
+-        assert_eq!(d.rereads, u64::from(!grouped && stm_backends::SS_REREAD));
++        let reuse =
++            stm_backends::SS_REREAD || matches!(stm_backends::SS_REUSE_MODE, "matched" | "plain");
++        assert_eq!(d.rereads, u64::from(!grouped && reuse));
+         assert_eq!(d.group_hits, if grouped { 2 } else { 0 });
+         let totals = cx.take_counters().unwrap();
+         assert_eq!(totals.scanned_entries, Some(d.scanned_entries()));

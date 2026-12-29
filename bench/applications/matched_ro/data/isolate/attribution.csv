@@ -1,0 +1,7 @@
+left,right,metric,median_min,median_max,wins,strong,favorable
+matched-ro,split-ro,speed,1.0688095343405237,1.0759050090246614,3,3,True
+matched-ro,split-ro,p99,0.8957654723127035,0.9183152520740268,3,3,True
+matched-ro,pair-ro,speed,1.0747729174812615,1.0838981614814365,3,3,True
+matched-ro,pair-ro,p99,0.8957654723127035,0.9183152520740268,3,3,True
+split-ro,pair-ro,speed,1.0059298719099574,1.0100066678024753,3,3,True
+split-ro,pair-ro,p99,1.0,1.0,0,0,False

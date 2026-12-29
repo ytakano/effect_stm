@@ -1,0 +1,13 @@
+stage,comparison,suite,app,input,method,workers,pairs,aa_misses,misses,aa_precise,candidate_interval,median_status,interval_status
+matrix-short,matched,short,hot-inc,,ss,1,12,,,False,pass,pass,hold
+matrix-short,matched,short,hot-inc,,ss,7,12,,,True,hold,pass,hold
+matrix-short,matched,short,hot-inc,,ss-grouped,1,12,p99,,False,hold,hold,hold
+matrix-short,matched,short,hot-inc,,ss-grouped,7,12,,,True,pass,pass,pass
+matrix-short,matched,short,private-inc,,ss,1,12,,,True,pass,pass,pass
+matrix-short,matched,short,private-inc,,ss,7,12,,,False,hold,pass,hold
+matrix-short,matched,short,private-inc,,ss-grouped,1,12,,,True,hold,pass,hold
+matrix-short,matched,short,private-inc,,ss-grouped,7,12,,,False,hold,pass,hold
+matrix-short,matched,short,read8,,ss,1,12,,,False,hold,pass,hold
+matrix-short,matched,short,read8,,ss,7,12,,,False,pass,pass,hold
+matrix-short,matched,short,read8,,ss-grouped,1,12,,,False,pass,pass,hold
+matrix-short,matched,short,read8,,ss-grouped,7,12,,,True,pass,pass,pass

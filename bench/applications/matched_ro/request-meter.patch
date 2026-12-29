@@ -1,0 +1,290 @@
+--- a/crates/stm-bench/src/stamp/measure.rs
++++ b/crates/stm-bench/src/stamp/measure.rs
+@@ -120,6 +120,7 @@
+     ns: u64,
+     ok: bool,
+     wait: Option<u64>,
++    request_ns: Option<u64>,
+ }
+
+ #[repr(align(128))]
+@@ -136,9 +137,10 @@
+     salt: u64,
+     bad_clock: bool,
+     polling: usize,
++    request_start: Option<u64>,
+     pending: [Sample; BLOCK],
+     used: usize,
+-    hist: [Histogram; 3],
++    hist: [Histogram; 4],
+ }
+ impl Meter {
+     pub fn backoff(&mut self, retries: u32) {
+@@ -181,6 +183,9 @@
+                 if let Some(ns) = s.wait {
+                     self.hist[2].push(ns);
+                 }
++                if let Some(ns) = s.request_ns {
++                    self.hist[3].push(ns);
++                }
+             }
+         }
+         if now >= self.deadline {
+@@ -241,20 +246,44 @@
+                 && (i & 7) == (crate::input::SplitMix64(self.salt ^ (i >> 3)).next_u64() & 7));
+         Ok(sample.then(|| self.stamp()))
+     }
++    fn elapsed_ns(&mut self, start: u64, end: u64) -> Step<u64> {
++        if self.start != 0
++            && let Some(c) = &mut self.clock
++        {
++            Ok(c.elapsed_ns(start, end))
++        } else {
++            end.checked_sub(start).ok_or(Fault::Invalid)
++        }
++    }
+     pub fn record<T>(&mut self, start: Option<u64>, r: &Response<T>) -> Step<()> {
+         if let Some(t) = start {
+             let end = self.stamp();
+-            let ns = if self.start != 0
+-                && let Some(c) = &mut self.clock
+-            {
+-                c.elapsed_ns(t, end)
++            let ns = self.elapsed_ns(t, end)?;
++            // Resubmissions stay on this worker, even across checkpoints.
++            // Sampled calls cannot identify both endpoints of every request.
++            let request_ns = if self.mode == 1 {
++                match &r.report.result {
++                    Ok(_) => Some(match self.request_start.take() {
++                        Some(first) => self.elapsed_ns(first, end)?,
++                        None => ns,
++                    }),
++                    Err(stm::Error::RetryLimit { .. }) => {
++                        self.request_start.get_or_insert(t);
++                        None
++                    }
++                    Err(_) => {
++                        self.request_start = None;
++                        None
++                    }
++                }
+             } else {
+-                end.checked_sub(t).ok_or(Fault::Invalid)?
++                None
+             };
+             self.pending[self.used] = Sample {
+                 ns,
+                 ok: r.report.result.is_ok(),
+                 wait: r.wait,
++                request_ns,
+             };
+             self.used += 1;
+         }
+@@ -405,7 +434,7 @@
+             };
+         }
+         ensure!(self.latency["all"]["n"] == samples, "sample coverage");
+-        for key in ["all", "committed", "reply"] {
++        for key in ["all", "committed", "reply", "request"] {
+             let item = &self.latency[key];
+             let n = item["n"].as_u64().context("missing samples")?;
+             ensure!(n <= samples, "sample count");
+@@ -424,9 +453,19 @@
+             ensure!(
+                 self.latency["all"]["n"] == counts.calls
+                     && self.latency["committed"]["n"] == counts.calls - counts.limits
+-                    && self.latency["reply"]["n"] == counts.members,
++                    && self.latency["reply"]["n"] == counts.members
++                    && self.latency["request"]["n"] == counts.calls - counts.limits,
+                 "missing latency"
+             );
++            if self.case.engine == "mutex" {
++                ensure!(
++                    self.latency["request"] == self.latency["committed"]
++                        && self.latency["request"] == self.latency["all"],
++                    "mutex latency mismatch"
++                );
++            }
++        } else {
++            ensure!(self.latency["request"]["n"] == 0, "partial request timing");
+         }
+         Ok(())
+     }
+@@ -462,7 +501,7 @@
+         details: Value::Null,
+     };
+     let mut locals = Vec::new();
+-    let mut hist: [Histogram; 3] = std::array::from_fn(|_| Histogram::new());
++    let mut hist: [Histogram; 4] = std::array::from_fn(|_| Histogram::new());
+     thread::scope(|scope| -> Result<()> {
+         let mut handles = Vec::with_capacity(case.workers);
+         let guard = Guard(&gate);
+@@ -487,6 +526,7 @@
+                         salt: case.seed ^ ((id as u64) << 32),
+                         bad_clock: false,
+                         polling: 0,
++                        request_start: None,
+                         pending: [Sample::default(); BLOCK],
+                         used: 0,
+                         hist: std::array::from_fn(|_| Histogram::new()),
+@@ -506,6 +546,7 @@
+                     m.saved = Counts::default();
+                     m.current = Counts::default();
+                     m.used = 0;
++                    m.request_start = None;
+                     m.end = 0;
+                     m.polling = 0;
+                     gate.ready.fetch_add(1, SeqCst);
+@@ -640,8 +681,10 @@
+         Ok(())
+     })?;
+     (row.counts, row.rate, row.success_rate, row.jain) = row.totals()?;
+-    row.latency =
+-        json!({"all":hist[0].stats(),"committed":hist[1].stats(),"reply":hist[2].stats()});
++    row.latency = json!({
++        "all": hist[0].stats(), "committed": hist[1].stats(),
++        "reply": hist[2].stats(), "request": hist[3].stats(),
++    });
+     Ok((row, locals, env.duration == 0))
+ }
+
+@@ -665,9 +708,8 @@
+         assert_eq!(h.n, 101);
+     }
+
+-    #[test]
+-    fn expired_block_is_not_counted_and_capacity_never_wraps() {
+-        let mut m = Meter {
++    fn meter(mode: u8) -> Meter {
++        Meter {
+             gate: Arc::new(Gate::default()),
+             clock: None,
+             start: 1,
+@@ -676,24 +718,112 @@
+             current: Counts::default(),
+             saved: Counts::default(),
+             round: 0,
+-            mode: 1,
++            mode,
+             salt: 4,
+             bad_clock: false,
+             polling: 0,
++            request_start: None,
+             pending: [Sample::default(); BLOCK],
+             used: 0,
+             hist: std::array::from_fn(|_| Histogram::new()),
+-        };
+-        let success = Response {
++        }
++    }
++
++    fn success(attempts: u32) -> Response<()> {
++        Response {
+             report: Report {
+                 result: Ok(()),
+-                attempts: 2,
+-                conflicts: 1,
++                attempts,
++                conflicts: attempts.saturating_sub(1),
+             },
+             role: Role::Solo,
+             eligible: false,
+             wait: None,
+-        };
++        }
++    }
++
++    fn limit() -> Response<()> {
++        Response {
++            report: Report {
++                result: Err(stm::Error::RetryLimit {
++                    last: stm::ConflictReason::Validation,
++                }),
++                attempts: 8,
++                conflicts: 8,
++            },
++            ..success(1)
++        }
++    }
++
++    #[test]
++    fn request_uses_first_start_across_limits_and_checkpoint() {
++        let mut m = meter(1);
++        let committed = success(2);
++        for _ in 0..BLOCK - 1 {
++            let start = m.begin().unwrap();
++            m.record(start, &committed).unwrap();
++        }
++        // Give the first call a distinct start even on a coarse RAW clock.
++        let first = m.begin().unwrap().unwrap().saturating_sub(1000);
++        m.record(Some(first), &limit()).unwrap();
++        assert_eq!(m.saved.calls, BLOCK as u64);
++        assert_eq!(m.saved.limits, 1);
++        assert_eq!(m.hist[3].n, m.saved.calls - 1);
++        m.backoff(1);
++        let second = m.begin().unwrap();
++        m.record(second, &limit()).unwrap();
++        m.backoff(2);
++        let last = m.begin().unwrap().unwrap();
++        m.record(Some(last), &committed).unwrap();
++        assert_eq!(m.hist[3].n, m.saved.calls - 1);
++        let direct = m.begin().unwrap();
++        m.record(direct, &committed).unwrap();
++        m.checkpoint();
++        assert_eq!(m.saved.limits, 2);
++        assert_eq!(m.hist[0].n, m.saved.calls);
++        assert_eq!(m.hist[1].n, m.saved.calls - 2);
++        assert_eq!(m.hist[3].n, m.saved.calls - 2);
++        assert_eq!(m.hist[3].total, m.hist[1].total + u128::from(last - first));
++    }
++
++    #[test]
++    fn drained_commit_does_not_count_an_unfinished_request() {
++        let mut m = meter(1);
++        let start = m.begin().unwrap();
++        m.record(start, &limit()).unwrap();
++        m.checkpoint();
++        m.deadline = 1;
++        let start = m.begin().unwrap();
++        m.record(start, &success(1)).unwrap();
++        m.checkpoint();
++        assert_eq!(m.saved.calls, 1);
++        assert_eq!(m.saved.limits, 1);
++        assert_eq!(m.current.calls, 2);
++        assert_eq!(m.hist[0].n, 1);
++        assert_eq!(m.hist[1].n, 0);
++        assert_eq!(m.hist[3].n, 0);
++    }
++
++    #[test]
++    fn partial_timing_never_reports_requests() {
++        for mode in [0, 8] {
++            let mut m = meter(mode);
++            for _ in 0..BLOCK / 2 {
++                let start = m.begin().unwrap();
++                m.record(start, &limit()).unwrap();
++                let start = m.begin().unwrap();
++                m.record(start, &success(1)).unwrap();
++            }
++            assert_eq!(m.hist[0].n, if mode == 0 { 0 } else { BLOCK as u64 / 8 });
++            assert_eq!(m.hist[3].n, 0);
++            assert_eq!(m.request_start, None);
++        }
++    }
++
++    #[test]
++    fn expired_block_is_not_counted_and_capacity_never_wraps() {
++        let mut m = meter(1);
++        let success = success(0);
+         for _ in 0..BLOCK {
+             let start = m.begin().unwrap();
+             m.record(start, &success).unwrap();
+@@ -708,6 +838,8 @@
+         assert_eq!(m.hist[0].n, m.saved.calls);
+         assert_eq!(m.hist[1].n, m.saved.calls);
+         assert_eq!(m.hist[2].n, 0);
++        assert_eq!(m.hist[3].stats(), m.hist[1].stats());
++        assert_eq!(m.hist[3].stats(), m.hist[0].stats());
+         m.current.calls = LIMIT;
+         assert_eq!(m.begin(), Err(Fault::Capacity));
+     }

@@ -174,6 +174,54 @@ Labyrinth 入力1・セル別・7ワーカーでの適応版は処理率が0.8%�
 STAMP 原版の共有アクセスだけを記録し、SS-STM で再生しました。
 [1ワーカーでの比較図](docs/reread_selection.html#graph)で、既読版の再利用と書込先の探索短縮の効果を確認できます。
 
+[既読版を自動で使う実験](bench/applications/reuse/README.md)では、2bの書込み短縮を保ち、
+同じセルを見つけたときの版の再利用と、読取り中の検証の変更を別々に測りました。
+単一読取りだけを静的に選んで初読も短縮する試作では、Bayes と Yada の大入力の共有操作列を
+1ワーカーで再生すると、再測定でも2bの1.45〜1.60倍の速度でした。
+版共有の1セル更新で処理率の低下を再現したため、既定は2bを維持しています。
+[3通りのコード配置での比較図](docs/reread_reuse.html)では、入力ごとの速度比と省けた再検証の項目数を見られます。
+
+[初読と確定の比較](bench/applications/first_read/README.md)では、同じ実行ファイルで方式を選び、
+CPU カウンタで実行した命令数とサイクル数も測りました。
+2bに読取り専用の確定短縮を加えると、[1セル読取り](docs/first_read.html#read-only)の処理率は
+41.13〜52.52%向上し、p99 は80 nsから70 nsに下がりました。
+既読処理の変更も加えると[8セル読取り](docs/first_read.html#read-eight)で13.40〜14.54%向上しました。
+いずれも1ワーカーの短い取引での結果です。[同じセルを繰り返し読む条件での低下](bench/applications/first_read/series.md#同じ4方式の追試)
+も再現しました。
+[Bayes](docs/first_read.html#bayes) と [Yada](docs/first_read.html#yada) は、
+共有操作列を1ワーカーで再生した[4方式の比較](bench/applications/first_read/graph.md)を掲載しています。
+
+[競合時の Mutex との比較](bench/applications/first_read/mutex.md)では、1・3・5・7ワーカーで
+Labyrinth、K-means、Intruder、Vacation を実行し、Bayes と Yada の共有操作列も
+[並列に再生](docs/first_read.html#shared-graph)しました。
+復元を除く処理率で STM が優位だったのは、4アプリの並列24条件中11件、共有操作の並列再生12条件中0件でした。
+この11条件では、既読版の利用と読取り専用の確定短縮を併用した matched-ro で、
+3配置とも2bから処理率が上がりました（0.48〜6.07%）。
+[条件別の図](docs/first_read.html#eligibility)では、速度比の基準を Mutex と2bから選び、
+初期状態の復元を含めた場合も確認できます。
+[方式別にワーカー数を選ぶ](bench/applications/first_read/mutex.md#方式ごとにワーカー数を選ぶとどうなるか)と、
+4アプリの8入力で3配置とも Mutex より3%超速いのは、復元を除けば4入力、含めれば1入力でした。
+これは2b、matched、matched-ro に共通です。
+一方、[ワーカー別のセルを更新する合成負荷](bench/applications/first_read/mutex.md#私有セルの更新で低下が再現するか)で、
+matched-ro は2bより最大10.83%遅くなりました。既定は2bです。
+
+[matched-ro の追加実験](bench/applications/matched_ro/README.md)では、単一読取りの後に
+そのセルに書き戻すとき、書込みログと既読ログを直接結び付ける pair-ro を試しました。
+[7ワーカーの私有セル更新](docs/matched_ro.html#robust)で、別ビルドの11配置とも
+初回と追試の両方で処理率が2bを上回りました。
+[競合のある11条件×3配置](docs/matched_ro.html#stamp)では、2b比で処理率が32組で向上し、
+呼出し p99 は30組で短縮しました。ここでの処理率は初期状態への復元を除きます。
+主実験の3アプリでは書込み短縮の対象がなく、matched-ro との差は小さくなりました。
+[条件付きの更新まで対象を広げた検証](bench/applications/matched_ro/conditional.md)は別のビルドです。
+[Intruder 入力1・7ワーカー](docs/matched_ro.html#focus)では、処理率が2bより9.42〜9.89%高く、
+呼出し p99 が10.89〜12.13%短くなりました。復元を含む処理率は単一 Mutex の1.21倍前後でした。
+[初読と書込みを分けて測る](docs/matched_ro.html#isolate)と、
+matched-ro からの改善の大半は初読の短縮で得られました。
+8試行の上限に達した呼出しの割合は2bから最大0.77ポイント増えています。
+[再投入を含む要求 p99](docs/matched_ro.html#request) を別ビルドで測ると、
+同じ入力1・7ワーカーの全36対で2bより短く、配置別の中央値で11.71〜14.04%短縮しました。
+既定は2bのままです。
+
 **[採用前に追加3案を組み合わせた短時間評価](docs/reread_combinations.html)** では、
 重複後の位置補正、書込み探索の短縮、途中終了に対応した先読みを組み合わせました。
 Labyrinth 入力1・7ワーカーでの3案併用は、既定版に対して処理率が1.147倍、全取引の p99 が0.208倍でした。

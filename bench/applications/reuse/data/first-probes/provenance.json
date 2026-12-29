@@ -1,0 +1,83 @@
+{
+  "cpu": 6,
+  "driver": "a3d2301c4dc7593daa6d2e3cd32714b9247593e6026885697e2baaa479bbd407",
+  "first": {
+    "normal": {
+      "sources": {
+        "probe": "4b9b20f699bd0e0deab9bce96747e628bd513ffe28dc9c6442ea812e35fac020",
+        "script": "fa419d7b6cb8195a400b24301755119f1ac81dc140b0fed53b639579e541836b",
+        "reference": "e9b586a6bf392d2a527d71ad0d35e6c021dd5a7468c3de101db2fc044a179744",
+        "replay.rs": "18a03d3669a07964f07bd46d2e1a0cbce0bbea14746d33b6f66153075bfd2255",
+        "trials.py": "0f5c9e9ad62642ca6c4836462005899467bd3889b75161cf48236409e7d9fe09"
+      },
+      "features": {
+        "matched": "ss-reuse-match"
+      },
+      "seed": null,
+      "backend": "5f1532df30edf0017a0a0e9362ba9517cbc3deaabcac59fce7086d7e96bd74d9",
+      "lib": "5d8264907a40db309bf70e8803715871359f6136783b230a97d5ea612c728373",
+      "lock": "50aa55242e6467166460a28c014f2c36356b5ed73107b5487d90e4ebff1d48a3",
+      "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 23.1.1\n",
+      "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+      "binaries": {
+        "probe-matched": "8d1d4d81cd297baf648fc9f3de4387c63347ef021427ac6eb412d78120b1410d",
+        "replay-matched": "a58e28627416ea09b3322488b1791f7d36da2688e9f82573c9a74752ff8fca22"
+      }
+    },
+    "layout17": {
+      "sources": {
+        "probe": "4b9b20f699bd0e0deab9bce96747e628bd513ffe28dc9c6442ea812e35fac020",
+        "script": "fa419d7b6cb8195a400b24301755119f1ac81dc140b0fed53b639579e541836b",
+        "reference": "e9b586a6bf392d2a527d71ad0d35e6c021dd5a7468c3de101db2fc044a179744",
+        "replay.rs": "18a03d3669a07964f07bd46d2e1a0cbce0bbea14746d33b6f66153075bfd2255",
+        "trials.py": "0f5c9e9ad62642ca6c4836462005899467bd3889b75161cf48236409e7d9fe09"
+      },
+      "features": {
+        "matched": "ss-reuse-match"
+      },
+      "seed": 17,
+      "backend": "5f1532df30edf0017a0a0e9362ba9517cbc3deaabcac59fce7086d7e96bd74d9",
+      "lib": "5d8264907a40db309bf70e8803715871359f6136783b230a97d5ea612c728373",
+      "lock": "50aa55242e6467166460a28c014f2c36356b5ed73107b5487d90e4ebff1d48a3",
+      "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 23.1.1\n",
+      "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+      "binaries": {
+        "probe-matched": "5fe74cc2f7f880e39448a0f194c5b46db54d95e64a53411d5f9041c21acbb6e0",
+        "replay-matched": "02327d512fd5f3c3e9ae5d9151bb00c78d1ee00d7f58be2aac9d16b4abd3e926"
+      }
+    },
+    "layout43": {
+      "sources": {
+        "probe": "4b9b20f699bd0e0deab9bce96747e628bd513ffe28dc9c6442ea812e35fac020",
+        "script": "fa419d7b6cb8195a400b24301755119f1ac81dc140b0fed53b639579e541836b",
+        "reference": "e9b586a6bf392d2a527d71ad0d35e6c021dd5a7468c3de101db2fc044a179744",
+        "replay.rs": "18a03d3669a07964f07bd46d2e1a0cbce0bbea14746d33b6f66153075bfd2255",
+        "trials.py": "0f5c9e9ad62642ca6c4836462005899467bd3889b75161cf48236409e7d9fe09"
+      },
+      "features": {
+        "matched": "ss-reuse-match"
+      },
+      "seed": 43,
+      "backend": "5f1532df30edf0017a0a0e9362ba9517cbc3deaabcac59fce7086d7e96bd74d9",
+      "lib": "5d8264907a40db309bf70e8803715871359f6136783b230a97d5ea612c728373",
+      "lock": "50aa55242e6467166460a28c014f2c36356b5ed73107b5487d90e4ebff1d48a3",
+      "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 23.1.1\n",
+      "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+      "binaries": {
+        "probe-matched": "d5090067be43ab8afa2d43cf375deedf5212e0723639bdc9bb882b5239be0914",
+        "replay-matched": "626bf1073a6850aac8f031aaa92e758a44fbb91b3f99f2c10dd54309aecd90af"
+      }
+    }
+  },
+  "phase": {
+    "normal": "7e6cc373cf33ab40f8b4241be20c1e863a223d30c1f3ea6f5deb5a75a433c262",
+    "layout17": "316aae93ac3c96b0bb1177aef47cee7dde9657e1363d902c7bfbc1a36a0c4f73",
+    "layout43": "3abf9c94335b598dc1082af0a12b5aae1ae50ba2afb0ed89765e745dbb77f144"
+  },
+  "tables": {
+    "blocks.csv": "beddb9e951beeb450c379c131bc40d729287434609340affb93bccaf9cab1671",
+    "diagnostics.csv": "999e05b2f77150e4be9e73254be9dee61dbae51d23b4747fa2d841292f797f8f",
+    "medians.csv": "b52bb7bb28d99597a5fbfeffef66b432117ffaee6c8dab776c9bad6a8a4ac2c1"
+  },
+  "checksum": "081caa870ce96d3dba5715cb907d28b4cb4f0ce292e8241381fec446d85af173"
+}

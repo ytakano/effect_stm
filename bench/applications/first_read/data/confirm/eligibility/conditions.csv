@@ -1,0 +1,7 @@
+suite,app,variant,workers,status,qualifying
+stamp,intruder,0,7,eligible,ordered matched matched-ro
+stamp,intruder,1,7,eligible,ordered matched matched-ro
+stamp,labyrinth,1,7,eligible,ordered matched matched-ro
+stamp,vacation,0,7,eligible,ordered matched matched-ro
+stamp,vacation,1,3,eligible,ordered matched matched-ro
+stamp,vacation,1,7,eligible,ordered matched matched-ro
