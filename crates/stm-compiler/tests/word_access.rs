@@ -15,6 +15,57 @@ fn container(declaration: &str, body: &str) -> String {
         .replace(' ', "")
 }
 
+const BACKEND: &str = "<<S::Storageas__c::Storage>::Backendas::stm::Backend>";
+
+fn assert_shared_commit(code: &str, read_only: bool) {
+    let expected = usize::from(read_only);
+    assert_eq!(code.matches("Watch::commit(").count(), 1);
+    assert_eq!(code.matches("Watch::commit_read_only(").count(), expected);
+    assert_eq!(code.matches("Attempt::begin_read_only(").count(), expected);
+    assert_eq!(code.matches("::READ_ONLY_HINT").count(), 2 * expected);
+    if read_only {
+        assert!(code.contains(&format!(
+            "if{BACKEND}::READ_ONLY_HINT&&<S::Storageas__c::Storage>::FIXED_CELLS.is_some(){{\
+                ::stm::Attempt::begin_read_only("
+        )));
+        assert!(code.contains(&format!(
+            "if{BACKEND}::READ_ONLY_HINT{{\
+                ::stm::retry::Watch::commit_read_only(&self.db.1,attempt)\
+            }}else{{\
+                ::stm::retry::Watch::commit(&self.db.1,attempt)\
+            }}"
+        )));
+    }
+}
+
+// Both arms of each word operation must use the same slot and value.
+// A single read can be followed by ordinary writes even with the hint on.
+fn assert_word_branches(code: &str, writes: usize, paired: bool) {
+    let guard = format!("if{BACKEND}::SINGLE_WORD_HINT{{");
+    assert_eq!(code.matches(&guard).count(), 1 + writes);
+    for (i, branch) in code.split(&guard).skip(1).enumerate() {
+        let (hinted, rest) = branch.split_once("}else{").unwrap();
+        let (ordinary, _) = rest.split_once('}').unwrap();
+        let (fast, fallback) = match (i, paired) {
+            (0, _) => ("tx.read_single(", "tx.read("),
+            (_, true) => ("tx.write_after_single(", "tx.write("),
+            (_, false) => ("tx.write(", "tx.write("),
+        };
+        let args = hinted.strip_prefix(fast).unwrap();
+        assert_eq!(ordinary, format!("{fallback}{args}"));
+    }
+    assert_eq!(code.matches("tx.read_single(").count(), 1);
+    assert_eq!(code.matches("tx.read(").count(), 1);
+    assert_eq!(
+        code.matches("tx.write_after_single(").count(),
+        usize::from(paired)
+    );
+    assert_eq!(
+        code.matches("tx.write(").count(),
+        if paired { 1 } else { 2 * writes }
+    );
+}
+
 #[test]
 fn read_only_commit_requires_a_zero_write_bound_and_supported_syntax() {
     for (body, read_only) in [
@@ -23,17 +74,14 @@ fn read_only_commit_requires_a_zero_write_bound_and_supported_syntax() {
         ("write(x,1); 0", false),
         ("if read(x)==0 {write(x,1);} 0", false),
     ] {
-        for code in [
-            direct(&format!("(x:Var<u32>)->u32 {{ {body} }}")),
-            container("pub shared { x:u32 }", body),
-        ] {
-            assert_eq!(
-                code.contains("Watch::commit_read_only("),
-                read_only,
-                "{body}"
-            );
-            assert_eq!(code.contains("Watch::commit("), !read_only, "{body}");
-        }
+        let code = direct(&format!("(x:Var<u32>)->u32 {{ {body} }}"));
+        assert_eq!(
+            code.contains("Watch::commit_read_only("),
+            read_only,
+            "{body}"
+        );
+        assert_eq!(code.contains("Watch::commit("), !read_only, "{body}");
+        assert_shared_commit(&container("pub shared { x:u32 }", body), read_only);
     }
     let store = container("pub store { x:Var<u32> }", "read(x)");
     assert!(store.contains("Watch::commit("));
@@ -57,13 +105,7 @@ fn shared_single_and_pair_hints_count_operations_even_when_log_bounds_are_capped
         container(indexed, "let v=read(a[i]);write(a[i],v);v"),
         container(indexed, "let v=read(a[i]);write(a[j],v);v"),
     ] {
-        assert_eq!(code.matches("tx.read_single(").count(), 1);
-        assert_eq!(code.matches("tx.write_after_single(").count(), 1);
-        assert!(
-            code.find("tx.read_single(").unwrap() < code.find("tx.write_after_single(").unwrap()
-        );
-        assert!(!code.contains("tx.read("));
-        assert!(!code.contains("tx.write("));
+        assert_word_branches(&code, 1, true);
     }
     for (declaration, body, writes) in [
         (one, "read(x)", 0),
@@ -71,9 +113,7 @@ fn shared_single_and_pair_hints_count_operations_even_when_log_bounds_are_capped
         ("pub store { x:Var<u32> }", "let v=read(x);write(x,v);v", 1),
     ] {
         let code = container(declaration, body);
-        assert_eq!(code.matches("tx.read_single(").count(), 1, "{body}");
-        assert_eq!(code.matches("tx.write(").count(), writes, "{body}");
-        assert!(!code.contains("write_after_single"), "{body}");
+        assert_word_branches(&code, writes, false);
     }
 }
 
@@ -83,15 +123,14 @@ fn wait_guards_preserve_single_reads_and_paired_updates() {
         for update in [false, true] {
             let write = if update { "write(x,v-1);" } else { "" };
             let body = format!("let v=read(x);{guard}{write}v");
-            for code in [
-                direct(&format!("(x:Var<u32>)->u32 {{ {body} }}")),
-                container("pub shared { x:u32 }", &body),
-            ] {
-                assert_eq!(code.matches("read_single(").count(), 1, "{body}");
-                assert_eq!(code.contains("write_after_single("), update, "{body}");
-                assert_eq!(code.contains("Watch::commit_read_only("), !update, "{body}");
-                assert_eq!(code.contains("Watch::commit("), update, "{body}");
-            }
+            let code = direct(&format!("(x:Var<u32>)->u32 {{ {body} }}"));
+            assert_eq!(code.matches("read_single(").count(), 1, "{body}");
+            assert_eq!(code.contains("write_after_single("), update, "{body}");
+            assert_eq!(code.contains("Watch::commit_read_only("), !update, "{body}");
+            assert_eq!(code.contains("Watch::commit("), update, "{body}");
+            let shared = container("pub shared { x:u32 }", &body);
+            assert_word_branches(&shared, usize::from(update), update);
+            assert_shared_commit(&shared, !update);
         }
     }
 }
@@ -108,10 +147,8 @@ fn shared_optional_word_updates_keep_the_ordinary_commit_on_both_paths() {
             "let v=read(a[i]);if v==0 {retry();}if v<j {let n=v+1;write(a[i],n);}v",
         ] {
             let code = container(declaration, body);
-            assert_eq!(code.matches("tx.read_single(").count(), 1, "{body}");
-            assert_eq!(code.matches("tx.write_after_single(").count(), 1, "{body}");
-            assert!(code.contains("Watch::commit("), "{body}");
-            assert!(!code.contains("Watch::commit_read_only("), "{body}");
+            assert_word_branches(&code, 1, true);
+            assert_shared_commit(&code, false);
         }
     }
 }
@@ -138,6 +175,7 @@ fn shared_hints_exclude_hidden_accesses_and_control_flow() {
         "for k in 0..bounded(i,8) {write(a[k],read(x));}0",
     ] {
         let code = container(declaration, body);
+        assert!(!code.contains("::SINGLE_WORD_HINT"), "{body}");
         assert!(!code.contains("read_single"), "{body}");
         assert!(!code.contains("write_after_single"), "{body}");
     }
