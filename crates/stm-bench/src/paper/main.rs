@@ -99,6 +99,7 @@ impl<S: Store<Failure = SharedError> + Copy> Engine<'_, S> {
                 m.delegation(
                     before,
                     $w.delegation_enabled(),
+                    $w.last_call_eligible(),
                     role,
                     $w.last_alternate_join(),
                     $w.last_reply_wait(),
@@ -326,11 +327,16 @@ fn main() -> Result<()> {
     let stack = if cfg!(debug_assertions) {
         12usize << 30
     } else {
-        match case.app.as_str() {
-            "vacation" | "yada" => 3usize << 30,
-            "intruder" | "genome" | "ssca2" => 768 << 20,
-            _ => 256 << 20,
-        }
+        // The immutable fixed-store frames are largest on Multiverse.
+        // Include separate headroom for construction, extraction and checks.
+        let mib = match (case.app.as_str(), case.engine.as_str()) {
+            ("vacation" | "yada", "mv") => 1792,
+            ("vacation" | "yada", _) => 896,
+            ("intruder" | "genome" | "ssca2", "mv") => 576,
+            ("intruder" | "genome" | "ssca2", _) => 288,
+            _ => 48,
+        };
+        mib << 20
     };
     let spec = json!({"app":case.app,"mode":case.mode,"engine":case.engine,"workers":case.workers,
         "smoke":case.smoke,"audit":case.audit,"timeout":case.timeout});

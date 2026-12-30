@@ -20,10 +20,16 @@ pub(super) fn calibrate() -> Result<()> {
                 monitor.finish(pairs.len());
                 monitor.into_trace().check(&cal, pairs.len())?;
                 pairs.sort_unstable();
+                let mut instant = [0u64; 4096];
+                for x in &mut instant {
+                    *x = std::time::Instant::now().elapsed().as_nanos() as u64;
+                }
+                instant.sort_unstable();
                 Ok((
                     cal,
                     json!({"cpu":cpu,"n":pairs.len(),"min":pairs[0],
-            "median":(pairs[2047]+pairs[2048]) as f64/2.0,"max":pairs[4095]}),
+            "median":(pairs[2047]+pairs[2048]) as f64/2.0,"max":pairs[4095],
+            "instant_median":(instant[2047]+instant[2048]) as f64/2.0}),
                 ))
             })
         })

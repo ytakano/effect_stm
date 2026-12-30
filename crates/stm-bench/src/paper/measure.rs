@@ -74,6 +74,7 @@ struct Counts {
     limits: u64,
     resubmitted: u64,
     exhausted: u64,
+    active: u64,
     eligible: u64,
     leaders: u64,
     members: u64,
@@ -211,12 +212,14 @@ impl Meter {
         &mut self,
         before: bool,
         after: bool,
+        eligible: bool,
         role: Role,
         alternate: Option<bool>,
         wait: Option<Duration>,
     ) {
         let c = &mut self.counts;
-        c.eligible += u64::from(before);
+        c.active += u64::from(before);
+        c.eligible += u64::from(eligible);
         c.entered += u64::from(!before && after);
         c.exited += u64::from(before && !after);
         c.alternate_cas += u64::from(alternate.is_some());

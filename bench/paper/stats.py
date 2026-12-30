@@ -116,12 +116,19 @@ def counters(rows, engine, mode):
              attempts_per_completion=ratio(result["attempts"], result["completed"]),
              unfinished_rate=ratio(result["exhausted"], result["requests"]))
     if engine in ("single", "multi"):
-        for col in ("eligible", "leaders", "members"):
+        for col in ("active", "eligible", "leaders", "members"):
             c[col+"_rate"] = ratio(result[col], result["calls"])
         c["alternate_rate"] = ratio(result["alternate_join"], result["alternate_cas"])
         c["group_size"] = ratio(result["followers"]+result["batches"], result["batches"])
         if mode == "tx":
             c["mean_wait_ns"] = ratio(result["wait_ns"], result["waits"])
+        else:
+            for key in ("wait_ns", "waits"):
+                c.pop(key, None)
+    else:
+        for key in ("active", "eligible", "leaders", "members", "entered", "exited",
+                    "alternate_cas", "alternate_join", "batches", "followers", "wait_ns", "waits"):
+            c.pop(key, None)
     return c
 
 

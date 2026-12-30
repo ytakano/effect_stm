@@ -56,9 +56,12 @@ class Tests(unittest.TestCase):
 
     def test_denominators(self):
         w = dict(requests=10, completed=10, calls=12, limits=2, hit_limit=1, members=2,
-                 eligible=3, leaders=1, batches=1, followers=2, alternate_cas=2, alternate_join=1)
+                 active=6, eligible=3, leaders=1, batches=1, followers=2, alternate_cas=2, alternate_join=1)
         r = counters([{"workers": [w, w]}], "multi", "tx")
         self.assertEqual((r["limit_rate"], r["eligible_rate"], r["members_rate"]), (.1, .25, 1/6))
         self.assertEqual((r["alternate_rate"], r["group_size"]), (.5, 3))
+        self.assertEqual(r["active_rate"], .5)
+        self.assertNotIn("wait_ns", counters([{"workers": [w]}], "multi", "task"))
+        self.assertNotIn("eligible", counters([{"workers": [w]}], "ss", "tx"))
         self.assertIsNone(r["mean_wait_ns"])
         self.assertNotIn("limit_rate", counters([{"workers": [w]}], "mutex", "task"))
