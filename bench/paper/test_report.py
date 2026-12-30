@@ -1,0 +1,67 @@
+import csv
+import gzip
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from .report import export, summarize
+from .schedule import schedule
+from .test_stats import row
+
+
+class Reporting(unittest.TestCase):
+    @staticmethod
+    def observation(item):
+        # This fixture starts after validation. No files enter a results directory.
+        phase = item["phase"]
+        elapsed = 1 if phase == "warm" else 100*item["rep"]
+        if item["engine"] == "mutex":
+            elapsed *= 2
+        sample = row(elapsed, elapsed)
+        sample.update(workers=[dict(requests=2, completed=2)], details=dict(units=1, success=1),
+                      input_sha256=item["app"], case=item, status="complete", layout={},
+                      resident_vm_bytes=4096, control_stack_bytes=2048)
+        return dict(item=item, ordinal=item["index"], row=sample, utc="", session="", wall_ns=5000)
+
+    def test_exclusions_paired_comparisons_and_replay(self):
+        records = {i: self.observation(item) for i, item in enumerate(schedule("study"))}
+        invalid = {}
+        for i, rec in records.items():
+            t = rec["item"]
+            if (t["phase"], t["figure"], t["app"], t["workers"]) != ("study", 2, "bayes", 7):
+                continue
+            if t["engine"] == "mutex" and t["rep"] == 1:
+                rec["row"]["status"] = "exhausted"
+            if t["engine"] == "ss" and t["rep"] == 2:
+                rec["row"]["status"] = "timeout"
+            if t["engine"] == "ss" and t["rep"] == 36:
+                invalid[i] = ["uncheckable: wide"]
+        out = summarize(records, invalid, "study")
+        self.assertEqual(len(out["summary.csv"]), 336)
+        self.assertEqual(len(out["observations.csv.gz"]), 13104)
+        ss = next(x for x in out["summary.csv"] if
+                  (x["app"], x["figure"], x["workers"], x["engine"]) == ("bayes", 2, 7, "ss"))
+        self.assertEqual((ss["retakes"], ss["incomplete"], ss["complete"]), (1, 1, 35))
+        self.assertEqual((ss["n"], ss["minimum"], ss["median"]), (35, 100, 1900))
+        self.assertEqual((ss["requests"], ss["partial_requests"]), (70, 2))
+        paired = next(x for x in out["comparisons.csv"] if x["contrast"] == "mutex_over_ss"
+                      and x["app"] == "bayes" and x["workers"] == 7)
+        self.assertEqual((paired["pairs"], paired["speedup"]), (34, 2))
+        scale = next(x for x in out["comparisons.csv"] if x["contrast"] == "scaling"
+                     and x["app"] == "bayes" and x["workers"] == 7 and x["engine"] == "ss")
+        self.assertEqual((scale["pairs"], scale["efficiency"]), (35, 1/7))
+        self.assertTrue(all(x["n"] == 72 for x in out["summary.csv"] if x["mode"] == "tx"))
+
+    def test_csv_check(self):
+        with TemporaryDirectory() as td:
+            folder = Path(td)
+            table = {"obs.csv.gz": [dict(id="abc", count=2), dict(id="def", detail=[1, 2])]}
+            export(table, folder)
+            export(table, folder, True)
+            with gzip.open(folder/"obs.csv.gz", "rt") as src:
+                rows = list(csv.DictReader(src))
+                self.assertEqual(rows[0]["count"], "2")
+                self.assertEqual(rows[1]["detail"], "[1,2]")
+            table["obs.csv.gz"][0]["count"] = 1
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                export(table, folder, True)
