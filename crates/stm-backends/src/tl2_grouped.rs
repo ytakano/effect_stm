@@ -240,7 +240,11 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, M: VersionGrou
         let limit = version::limit::<H>(limit);
         let wv = tl2::reserve::<H>(&self.store.clock, limit, counts)? << 1;
         counts.validation();
-        if !self.access.validate_pair(log, counts, locks[0].old)? {
+        if !self.access.validate_pair(log, counts, |(), counts| {
+            // The saved version is in the separate physical lock plan.
+            counts.scan();
+            locks[0].old
+        })? {
             for read in log.reads() {
                 counts.scan();
                 counts.count(|d| &mut d.rechecked_versions);

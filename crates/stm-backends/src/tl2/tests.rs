@@ -481,6 +481,49 @@ fn diagnostics_include_failed_lookups_aborts_and_reuse_until_taken() {
 }
 
 #[test]
+fn pair_scans_include_checked_misses_and_only_inspected_entries() {
+    let store = Tl2WithCounters::init([1, 2]);
+    let mut scratch = Tl2WithCounters::scratch::<1, 1>();
+    let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+    assert_eq!(tx.read_single(0), Ok(1));
+    tx.write_after_single(0, 3).unwrap();
+    tx.commit().unwrap();
+    // One read at write time, then a read and a write at validation.
+    assert_eq!(
+        Tl2WithCounters::take_counters(&mut scratch),
+        counts(2, 1, 3)
+    );
+
+    let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+    assert_eq!(tx.read_single(0), Ok(3));
+    tx.write_after_single(1, 4).unwrap();
+    tx.commit().unwrap();
+    // One mismatched hint and one ordinary read-set entry.
+    assert_eq!(
+        Tl2WithCounters::take_counters(&mut scratch),
+        counts(2, 1, 2)
+    );
+
+    let mut tx = Tl2WithCounters::begin(&store, &mut scratch).unwrap();
+    assert_eq!(tx.read_single(0), Ok(3));
+    tx.write_after_single(0, 5).unwrap();
+    update(&store, 0, 6).unwrap();
+    assert_eq!(tx.commit(), Err(Fault::Conflict(Validation)));
+    assert_eq!(
+        Tl2WithCounters::take_counters(&mut scratch),
+        counts(2, 1, 3)
+    );
+    state(&store, &scratch, 4, [6, 4], [6, 4]);
+
+    let mut full = Tl2WithCounters::scratch::<1, 0>();
+    let mut tx = Tl2WithCounters::begin(&store, &mut full).unwrap();
+    assert_eq!(tx.read_single(0), Ok(6));
+    assert_eq!(tx.write_after_single(0, 7), Err(Fault::WriteFull));
+    tx.abort();
+    assert_eq!(Tl2WithCounters::take_counters(&mut full), counts(0, 0, 0));
+}
+
+#[test]
 fn bounds_drop_and_forgotten_guards_cannot_transfer_old_entries() {
     let store = Tl2::init([10, 20]);
     let mut scratch = Tl2::scratch::<1, 1>();

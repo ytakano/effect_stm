@@ -157,7 +157,7 @@ impl Access {
         if matches!(self, Self::Snapshot(_) | Self::LoggedReadOnly) {
             return Err(Fault::WriteFull);
         }
-        if SINGLE && log.write_pair(slot, value, T::default()) {
+        if SINGLE && log.write_pair_with_scan(slot, value, T::default(), || counts.scan()) {
             *self = Self::Pair;
             counts.count(|d| &mut d.single_writes);
             return Ok(());
@@ -167,19 +167,29 @@ impl Access {
     }
 
     #[inline]
-    pub(super) fn validate_pair<const R: usize, const W: usize, T: Copy + Default>(
+    pub(super) fn validate_pair<
+        const R: usize,
+        const W: usize,
+        T: Copy + Default,
+        D: Diagnostics,
+    >(
         self,
         log: &Log<R, W, Version, T>,
-        counts: &mut impl Diagnostics,
-        old: Version,
+        counts: &mut D,
+        saved: impl FnOnce(T, &mut D) -> Version,
     ) -> Result<bool, Fault> {
         if self == Self::Pair
             && let ([read], [write]) = (log.reads(), log.writes())
-            && read.slot == write.slot
         {
+            // The direct comparison inspects one entry in each log.
+            counts.scan();
+            counts.scan();
+            if read.slot != write.slot {
+                return Ok(false);
+            }
             counts.count(|d| &mut d.self_validations);
             counts.count(|d| &mut d.rechecked_versions);
-            if old != read.metadata {
+            if saved(write.metadata, counts) != read.metadata {
                 return Err(Fault::Conflict(ConflictReason::Validation));
             }
             return Ok(true);
@@ -194,8 +204,9 @@ pub type Tl2 = Bounded<Native, ()>;
 
 /// Diagnostic variant. Counts all CAS attempts, post-reservation validation
 /// passes, and entries examined in log lookups and read-set validation
-/// (including ownership searches). Sorting and fixed store/release passes
-/// are excluded. Counts saturate at u64::MAX and reset on take_counters.
+/// (including checked hints and ownership searches). Sorting and fixed
+/// store/release passes are excluded. Counts saturate at u64::MAX and
+/// reset on take_counters.
 pub type Tl2WithCounters = Bounded<Native, Counts>;
 
 pub struct Bounded<H, D>(PhantomData<(H, D)>);
@@ -489,10 +500,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
 
         let wv = reserve::<H>(&self.store.clock, limit, counts)?;
         counts.validation();
-        if self
-            .access
-            .validate_pair(log, counts, log.writes()[0].metadata)?
-        {
+        if self.access.validate_pair(log, counts, |old, _| old)? {
             return Ok(wv << 1);
         }
         for read in log.reads() {

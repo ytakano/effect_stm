@@ -183,7 +183,23 @@ impl<const R: usize, const W: usize, RM: Copy + Default, WM: Copy + Default> Log
     /// Append the first write only for an exact read-modify-write pair.
     #[inline]
     pub fn write_pair(&mut self, slot: usize, value: u32, metadata: WM) -> bool {
-        if self.write_len != 0 || self.read_len != 1 || self.reads[0].slot != slot || W == 0 {
+        self.write_pair_with_scan(slot, value, metadata, || {})
+    }
+
+    /// Report the exact read entry checked, including a mismatched hint.
+    #[inline]
+    pub fn write_pair_with_scan(
+        &mut self,
+        slot: usize,
+        value: u32,
+        metadata: WM,
+        scan: impl FnOnce(),
+    ) -> bool {
+        if self.write_len != 0 || self.read_len != 1 || W == 0 {
+            return false;
+        }
+        scan();
+        if self.reads[0].slot != slot {
             return false;
         }
         self.writes[0] = Entry {

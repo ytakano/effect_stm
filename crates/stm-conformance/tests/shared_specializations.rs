@@ -81,10 +81,14 @@ fn matrix<B: Backend>(tl2: bool, pf: bool, ro: bool, rw: bool) {
     );
     assert_eq!(counts.self_validations, u64::from(tl2 && rw));
     assert_eq!(counts.read_registrations, 1);
-    assert_eq!(
-        cx.take_counters().unwrap().cas_attempts,
-        Some(if tl2 { 2 } else { 1 })
-    );
+    let totals = cx.take_counters().unwrap();
+    assert_eq!(totals.cas_attempts, Some(if tl2 { 2 } else { 1 }));
+    if tl2 {
+        // The ordinary self-lock path probes the read and the owner.
+        // RW checks the hint too, plus a separate lock entry when grouped.
+        let extra = u64::from(rw) + u64::from(rw && B::ID.contains("grouped"));
+        assert_eq!(totals.scanned_entries, Some(2 + extra));
+    }
 
     // A dynamic destination can be different. A fast read does not
     // authorize a fast write, nor removal of the validation obligation.
@@ -96,6 +100,10 @@ fn matrix<B: Backend>(tl2: bool, pf: bool, ro: bool, rw: bool) {
     );
     assert_eq!((counts.single_writes, counts.self_validations), (0, 0));
     assert_eq!(counts.rechecked_versions, 1);
+    if tl2 {
+        let scans = cx.take_counters().unwrap().scanned_entries;
+        assert_eq!(scans, Some(1 + u64::from(rw)));
+    }
     assert_eq!(
         change(1, 0, u32::MAX, &mut cx),
         Err(Failure::Stm(Fault::Arithmetic))
