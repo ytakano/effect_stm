@@ -24,9 +24,15 @@ mod ss_stm;
 #[cfg(feature = "tl2-bounded")]
 #[path = "tl2.rs"]
 mod tl2;
+#[cfg(all(feature = "tl2-bounded", feature = "version-groups"))]
+#[path = "tl2_grouped.rs"]
+mod tl2_grouped;
 #[cfg(feature = "2plsf-bounded")]
 #[path = "two_plsf.rs"]
 mod two_plsf;
+#[cfg(feature = "version-groups")]
+#[path = "version_groups.rs"]
+mod version_groups;
 #[cfg(test)]
 #[path = "version_tests.rs"]
 mod version_tests;
@@ -53,6 +59,8 @@ pub mod aliases {
     };
     #[cfg(feature = "tl2-bounded")]
     pub use super::tl2::{Tl2 as Tl2Wide, Tl2WithCounters as Tl2WideWithCounters};
+    #[cfg(all(feature = "tl2-bounded", feature = "version-groups"))]
+    pub use super::tl2_grouped::{GroupedTl2, GroupedTl2WithCounters};
     #[cfg(feature = "2plsf-bounded")]
     pub use super::two_plsf::{
         TwoPlsf as TwoPlsfWide, TwoPlsfWithCounters as TwoPlsfWideWithCounters,

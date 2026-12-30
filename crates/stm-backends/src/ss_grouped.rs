@@ -3,14 +3,17 @@
 //! Logical logs retain distinct slots even when their observations share a
 //! version. Only the group directory participates in revalidation.
 
+#[cfg(test)]
+use super::version::AtomicVersion;
 use super::{
     ss_stm::{Backoff, History},
-    version::{self, AtomicVersion},
+    version,
+    version_groups::{Cell, Store},
 };
 use crate::atomic::{self, Native, Observer};
 use crate::diagnostics::{Counts, Diagnostics};
 use crate::layout::{Destinations, Layout, Segments, Slot};
-use core::{marker::PhantomData, sync::atomic::AtomicU32};
+use core::marker::PhantomData;
 use stm_spi::{
     Attempt, AttemptAccess, AttemptLog, AttemptOutcome, Backend, BranchWrites, ConflictReason,
     Counters, Fault, Rebase, RebaseError, SegmentGuard, SegmentedBackend, SegmentedRebase,
@@ -18,7 +21,6 @@ use stm_spi::{
 };
 
 const LOCKED: u64 = 1;
-const UNASSIGNED: u32 = u32::MAX;
 
 /// Fixed and segmented SS-STM using one 64-bit versioned lock per group in `M`.
 /// Values and logical log capacities remain per slot. Each group advances
@@ -33,84 +35,6 @@ pub type GroupedSsStmWithCounters<M> = Engine<Native, M, Counts>;
 
 #[doc(hidden)]
 pub struct Engine<H, M, D>(PhantomData<(H, M, D)>);
-
-#[repr(C)]
-pub struct Cell {
-    version: AtomicVersion,
-    value: AtomicU32,
-    // Initialized before sharing. Uses the padding after the 32-bit value.
-    head: u32,
-}
-
-pub struct Store<const N: usize, M> {
-    cells: [Cell; N],
-    // Distinguish simultaneously live zero-cell stores.
-    _identity: u8,
-    // Keep the map invariant even for marker types with subtyping.
-    map: PhantomData<fn(M) -> M>,
-}
-
-impl<const N: usize, M: VersionGroups> Store<N, M> {
-    fn assign_heads(&mut self) {
-        // Reserve the sentinel even for explicit self assignments. If the
-        // indices cannot fit, the fixed prefix keeps the identity mapping.
-        if N > u32::MAX as usize {
-            return;
-        }
-        for &(slot, head) in M::FIXED {
-            if head < N
-                && let Some(cell) = self.cells.get_mut(slot)
-                && cell.head == UNASSIGNED
-            {
-                cell.head = head as u32;
-            }
-        }
-        for family in M::FAMILIES {
-            for row in 0..family.rows.min(N) {
-                let mut head = UNASSIGNED;
-                for &(base, stride) in family.columns {
-                    let Some(slot) = row.checked_mul(stride).and_then(|i| base.checked_add(i))
-                    else {
-                        continue;
-                    };
-                    if let Some(cell) = self.cells.get_mut(slot)
-                        && cell.head == UNASSIGNED
-                    {
-                        if head == UNASSIGNED {
-                            head = slot as u32;
-                        }
-                        cell.head = head;
-                    }
-                }
-            }
-        }
-    }
-
-    // The caller has checked the logical slot. Read exactly one physical
-    // head, even for cyclic or overlapping descriptions.
-    #[inline]
-    fn head(&self, slot: usize) -> usize {
-        if slot >= N {
-            // Subtract only within this node. Even a malformed descriptor
-            // cannot move a head past the slot or into the fixed prefix.
-            if M::NODE_HEADS.is_empty() {
-                return slot;
-            }
-            let offset = (slot - N) % M::NODE_HEADS.len();
-            return slot - offset.saturating_sub(M::NODE_HEADS[offset]);
-        }
-        match self.cells[slot].head {
-            UNASSIGNED => slot,
-            index => index as usize,
-        }
-    }
-
-    /// Inspect the effective physical version slot for a logical value.
-    #[cfg(feature = "test-hooks")]
-    pub fn version_head(&self, slot: usize) -> Option<usize> {
-        (slot < N).then(|| self.head(slot))
-    }
-}
 
 #[derive(Clone, Copy, Default)]
 struct Observation {
@@ -201,13 +125,7 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> Backend for Engine<H, M, D> 
     type Tx<'a, const N: usize, const R: usize, const W: usize> = Tx<'a, N, R, W, H, M, D>;
 
     fn init<const N: usize>(initial: [u32; N]) -> Self::Store<N> {
-        let mut store = Store {
-            cells: initial.map(Self::init_cell),
-            _identity: 0,
-            map: PhantomData,
-        };
-        store.assign_heads();
-        store
+        Store::new(initial)
     }
 
     fn into_values<const N: usize>(store: Self::Store<N>) -> [u32; N] {
@@ -266,11 +184,7 @@ impl<H: Observer, M: VersionGroups, D: Diagnostics> Backend for Engine<H, M, D> 
 impl<H: Observer, M: VersionGroups, D: Diagnostics> SegmentedBackend for Engine<H, M, D> {
     type Cell = Cell;
     fn init_cell(value: u32) -> Cell {
-        Cell {
-            value: AtomicU32::new(value),
-            version: AtomicVersion::new(0),
-            head: UNASSIGNED,
-        }
+        Cell::new(value)
     }
 
     fn into_value(cell: Cell) -> u32 {

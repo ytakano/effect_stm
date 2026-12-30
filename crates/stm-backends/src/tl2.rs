@@ -15,7 +15,56 @@ use stm_spi::{Attempt, Backend, ConflictReason, Counters, Fault, Log, Read, Reba
 use stm_spi::{SegmentGuard, SegmentedBackend, SegmentedRebase};
 
 const LOCKED: Version = 1;
-const MAX_VERSION: Version = Version::MAX >> 1;
+pub(super) const MAX_VERSION: Version = Version::MAX >> 1;
+
+#[inline]
+pub(super) fn sample<H: Observer>(
+    slot: usize,
+    value: &AtomicU32,
+    lock: &AtomicVersion,
+    rv: Version,
+) -> Result<(u32, Version), Fault> {
+    let before = version::load::<H>(lock);
+    let value = atomic::candidate::<H>(slot, value);
+    let after = version::load::<H>(lock);
+    if before != after || before & LOCKED != 0 || (before >> 1) > rv {
+        return Err(Fault::Conflict(ConflictReason::Read));
+    }
+    Ok((value, before))
+}
+
+#[inline]
+pub(super) fn acquire<H: Observer>(
+    lock: &AtomicVersion,
+    counts: &mut impl Diagnostics,
+) -> Result<Version, Fault> {
+    let old = version::load::<H>(lock);
+    if old & LOCKED != 0 {
+        return Err(Fault::Conflict(ConflictReason::WriteLock));
+    }
+    counts.cas();
+    version::cas::<H>(lock, old, old | LOCKED)
+        .map_err(|_| Fault::Conflict(ConflictReason::WriteLock))
+}
+
+// The clock is unencoded. Even a later validation failure consumes
+// this reservation, preventing reuse of a snapshot timestamp.
+#[inline]
+pub(super) fn reserve<H: Observer>(
+    clock: &AtomicVersion,
+    limit: Version,
+    counts: &mut impl Diagnostics,
+) -> Result<Version, Fault> {
+    let current = version::load::<H>(clock);
+    if current >= limit {
+        return Err(Fault::VersionExhausted);
+    }
+    let wv = current + 1;
+    counts.cas();
+    version::cas::<H>(clock, current, wv)
+        .map_err(|_| Fault::Conflict(ConflictReason::ClockReservation))?;
+    Ok(wv)
+}
 
 /// One strong CAS per available write lock and one per clock reservation.
 /// A busy lock, a lost CAS or a failed check ends the attempt immediately.
@@ -294,29 +343,11 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         let Scratch { log, counts } = &mut *self.scratch;
         for (slot, saved) in log.sorted_write_metadata() {
             let lock = &self.layout.get(&self.store.cells, slot)?.lock;
-            let old = version::load::<H>(lock);
-            if old & LOCKED != 0 {
-                return Err(Fault::Conflict(ConflictReason::WriteLock));
-            }
-            counts.cas();
-            version::cas::<H>(lock, old, old | LOCKED)
-                .map_err(|_| Fault::Conflict(ConflictReason::WriteLock))?;
-            *saved = old;
+            *saved = acquire::<H>(lock, counts)?;
             self.acquired += 1;
         }
 
-        // The clock is unencoded. Even a later validation failure consumes
-        // this reservation, preventing reuse of a snapshot timestamp.
-        let clock = &self.store.clock;
-        let current = version::load::<H>(clock);
-        if current >= limit {
-            return Err(Fault::VersionExhausted);
-        }
-        let wv = current + 1;
-        counts.cas();
-        version::cas::<H>(clock, current, wv)
-            .map_err(|_| Fault::Conflict(ConflictReason::ClockReservation))?;
-
+        let wv = reserve::<H>(&self.store.clock, limit, counts)?;
         counts.validation();
         for read in log.reads() {
             counts.scan();
@@ -389,12 +420,7 @@ impl<const N: usize, const R: usize, const W: usize, H: Observer, D: Diagnostics
         match log.read_with_scan(slot, || counts.scan())? {
             Read::Pending(value) => Ok(value),
             Read::Shared(observation) => {
-                let before = version::load::<H>(&cell.lock);
-                let value = atomic::candidate::<H>(slot, &cell.value);
-                let after = version::load::<H>(&cell.lock);
-                if before != after || before & LOCKED != 0 || (before >> 1) > self.rv {
-                    return Err(Fault::Conflict(ConflictReason::Read));
-                }
+                let (value, before) = sample::<H>(slot, &cell.value, &cell.lock, self.rv)?;
                 observation.record(value, before)
             }
         }

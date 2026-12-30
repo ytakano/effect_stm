@@ -493,31 +493,37 @@ fn a_conflict_during_a_bounded_pass_discards_earlier_rows_and_retries() {
         }
     }
     use pass_rows::*;
-    type B = <GroupedSsStm<__VersionGroups> as FixedFixture>::Instrumented<PauseOnSecond>;
     assert_eq!(heads::<__VersionGroups, 4>(), [0, 1, 0, 1]);
-    let db = Stm::<B>::new().unwrap();
-    thread::scope(|scope| {
-        let db = &db;
-        let (ready, paused) = sync_channel(1);
-        let (resume, wait) = sync_channel(1);
-        let scanner = scope.spawn(move || {
-            PAUSE.set(Some((ready, wait)));
+    exercise::<<GroupedSsStm<__VersionGroups> as FixedFixture>::Instrumented<PauseOnSecond>>();
+    exercise::<
+        <stm_backends::GroupedTl2<__VersionGroups> as FixedFixture>::Instrumented<PauseOnSecond>,
+    >();
+
+    fn exercise<B: Backend>() {
+        let db = Stm::<B>::new().unwrap();
+        thread::scope(|scope| {
+            let db = &db;
+            let (ready, paused) = sync_channel(1);
+            let (resume, wait) = sync_channel(1);
+            let scanner = scope.spawn(move || {
+                PAUSE.set(Some((ready, wait)));
+                let mut cx = Context::<B>::new();
+                let call = scan::bind(db, 2).unwrap();
+                let report = call.run(&mut cx, Policy::max_attempts(2).unwrap());
+                assert_eq!(
+                    (report.result, report.attempts, report.conflicts),
+                    (Ok(1), 2, 1)
+                );
+                assert_eq!(call.run(&mut cx, policy()).result, Ok(0));
+            });
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
             let mut cx = Context::<B>::new();
-            let call = scan::bind(db, 2).unwrap();
-            let report = call.run(&mut cx, Policy::max_attempts(2).unwrap());
-            assert_eq!(
-                (report.result, report.attempts, report.conflicts),
-                (Ok(1), 2, 1)
-            );
-            assert_eq!(call.run(&mut cx, policy()).result, Ok(0));
+            let writer = change::bind(db, 1).unwrap().run(&mut cx, policy());
+            resume.send(()).unwrap();
+            assert_eq!(writer.result, Ok(0));
+            scanner.join().unwrap();
         });
-        paused.recv_timeout(Duration::from_secs(10)).unwrap();
-        let mut cx = Context::<B>::new();
-        let writer = change::bind(db, 1).unwrap().run(&mut cx, policy());
-        resume.send(()).unwrap();
-        assert_eq!(writer.result, Ok(0));
-        scanner.join().unwrap();
-    });
-    let values = db.into_values();
-    assert_eq!((values.left, values.right), ([1, 3], [2, 4]));
+        let values = db.into_values();
+        assert_eq!((values.left, values.right), ([1, 3], [2, 4]));
+    }
 }
