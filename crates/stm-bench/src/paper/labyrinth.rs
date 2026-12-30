@@ -64,16 +64,19 @@ stm::stm_module! {
 
         // Validate the entire candidate before writing even the first word.
         pub transaction reserve(first: u32, count: u32) -> bool {
+            local { checked: Vec<u32, 1024> }
             for i in 0..bounded(count, 1024) {
                 let run = run_at(first, i);
                 let word = run >> 16;
                 let mask = (0xffffffff >> ((run >> 5) & 31)) << (run & 31);
                 if (read(grid[word]) & mask) != 0 { return false; }
+                checked.push(run);
             }
             for i in 0..bounded(count, 1024) {
-                let run = run_at(first, i);
+                let run = checked.get(i);
                 let word = run >> 16;
                 let mask = (0xffffffff >> ((run >> 5) & 31)) << (run & 31);
+                // Other runs in this word may have been written by this attempt.
                 write(grid[word], read(grid[word]) | mask);
             }
             true
@@ -82,6 +85,8 @@ stm::stm_module! {
 }
 
 const ROWS: usize = WORKERS * STAGE / 4;
+const _: () = assert!(tx::LOCAL_WORDS == STAGE + 1);
+const _: () = assert!(tx::READ_BOUND == 3072 && tx::WRITE_BOUND == 1024);
 const EMPTY: tx::Block = tx::Block {
     a: 0,
     b: 0,
@@ -121,6 +126,7 @@ struct Local {
     results: Vec<(usize, Range<usize>)>,
     searches: u64,
     reroutes: u64,
+    stage_requests: u64,
     largest: usize,
 }
 
@@ -246,6 +252,7 @@ impl App {
             results,
             searches: 0,
             reroutes: 0,
+            stage_requests: 0,
             largest: 0,
         }
     }
@@ -486,9 +493,16 @@ impl App {
         let searches = locals.iter().map(|l| l.searches).sum::<u64>();
         let reroutes = locals.iter().map(|l| l.reroutes).sum::<u64>();
         ensure!(searches == self.jobs.len() as u64 + reroutes);
+        let request_counts = json!({
+            "pop": next + locals.len(),
+            "copy_grid": searches * size.div_ceil(32 * 8) as u64,
+            "stage": locals.iter().map(|l| l.stage_requests).sum::<u64>(),
+            "reserve": searches - declined.len() as u64,
+            "publish": locals.len(),
+        });
         Ok(
             json!({"units":next,"success":next-declined.len(),"no_route":declined.len(),
-            "searches":searches,"reroutes":reroutes,
+            "searches":searches,"reroutes":reroutes,"request_counts":request_counts,
             "path_points":locals.iter().map(|l|l.points.len()).sum::<usize>(),
             "max_candidate_runs":locals.iter().map(|l|l.largest).max()}),
         )
@@ -543,6 +557,7 @@ impl Local {
             }
         }
         self.largest = self.largest.max(count);
+        self.stage_requests += count.div_ceil(4) as u64;
         Ok(count)
     }
 }
@@ -694,6 +709,7 @@ mod tests {
                 local.searches += 1;
                 if app.search(&mut local, job, || Ok(())).unwrap() {
                     successes += 1;
+                    local.pack().unwrap();
                     for &p in &local.path[1..local.path.len() - 1] {
                         assert_eq!(labels[p], 0);
                         labels[p] = successes + 1;
@@ -707,8 +723,67 @@ mod tests {
             assert_eq!(successes, routed);
             assert_eq!(hex(Sha256::digest(&labels)), digest);
             cells.published[0] = u32::from(successes) + 1;
-            app.verify(&cells, &[local]).unwrap();
+            let details = app.verify(&cells, &[local]).unwrap();
+            let counts = &details["request_counts"];
+            assert_eq!(counts["pop"], app.jobs.len() + 1);
+            assert_eq!(counts["publish"], 1);
+            assert_eq!(counts["reserve"], routed);
+            assert_eq!(
+                counts["copy_grid"],
+                app.jobs.len() * labels.len().div_ceil(256)
+            );
+            assert!(counts["stage"].as_u64().unwrap() >= u64::from(routed));
         }
+    }
+
+    #[test]
+    fn full_candidate_reuses_the_context_and_combines_disjoint_runs() {
+        // The production grid and the backend's store exceed the default test stack.
+        thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let first = ROWS - STAGE / 4;
+                let mut initial = App::parse(SMALL).unwrap().initial();
+                initial.grid.fill(0);
+                for (i, block) in initial.candidates[first..].iter_mut().enumerate() {
+                    let run = (i as u32) << 16 | (31 << 5);
+                    *block = candidate(&[run, run | 2, run | 4, run | 31]);
+                }
+                // Another issuer's candidate conflicts only on the last bit.
+                initial.candidates.copy_within(first.., 0);
+                let end = STAGE / 4 - 1;
+                initial.candidates[end].d -= 1;
+                initial.grid[end] = bit(30);
+                let mut expected = initial.grid;
+                assert!(!reserve(&mut expected, &initial.candidates, STAGE).unwrap());
+                assert_eq!(expected, initial.grid);
+                assert!(reserve(&mut expected, &initial.candidates[first..], STAGE).unwrap());
+                assert!(expected[..end].iter().all(|&v| v == 0x8000_0015));
+                assert_eq!(expected[end], 0xc000_0015);
+
+                let db = tx::Stm::<stm_backends::Tl2>::with_initial(initial).unwrap();
+                let mut cx = tx::Context::<stm_backends::Tl2>::new();
+                let policy = stm::Policy::max_attempts(1)
+                    .unwrap()
+                    .with_instruction_budget(tx::reserve::K);
+                let mut issue = |first: usize, count| {
+                    tx::reserve::bind(&db, first as u32, count)
+                        .unwrap()
+                        .run(&mut cx, policy)
+                        .result
+                };
+                assert_eq!(
+                    issue(0, STAGE as u32 + 1),
+                    Err(stm::containers::Failure::Stm(stm::Fault::OutOfBounds))
+                );
+                assert_eq!(issue(0, STAGE as u32), Ok(false));
+                assert_eq!(issue(0, 0), Ok(true));
+                assert_eq!(issue(first, STAGE as u32), Ok(true));
+                assert_eq!(db.into_values().grid, expected);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
