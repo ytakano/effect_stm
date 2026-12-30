@@ -122,7 +122,9 @@ def inspect(root, binary=None, *, complete=True, retain=True):
             sessions[session] = data
         row, item = rec["row"], rec["item"]
         require(rec["attempt"] == len(invalid[index])+1 <= 4, "retake bound")
-        validate(row, specification(item, m), m["stage"] == "diagnostic")
+        validate(row, specification(item, m), m["stage"] == "diagnostic",
+                 initial_series=m.get("build", {}).get("binary") ==
+                 "e5c8899f905dba8b3f495f748120a1582ad78b60333736f6c4cb2ff062bc8a67")
         remember(hashes, row)
         check_decision(item, row)
         if row["status"] == "environment":

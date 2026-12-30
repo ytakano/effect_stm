@@ -7,9 +7,11 @@ from .stats import histogram, require
 BACKENDS = {"gl": "global-try", "mutex": "mutex", "2plsf": "2plsf-bounded-64",
             "mv": "multiverse-bounded-64", "dctl": "dctl-bounded-64",
             "dcotl": "dcotl-bounded-64", "norec": "norec-bounded-64"}
-COUNT_KEYS = set(("requests completed calls attempts conflicts hit_limit limits resubmitted "
+BASE_COUNTS = set(("requests completed calls attempts conflicts hit_limit limits resubmitted "
                   "exhausted active eligible leaders members entered exited alternate_cas alternate_join "
                   "batches followers waits wait_ns").split())
+LIMIT_REASONS = ("limit_begin", "limit_read", "limit_validation", "limit_write", "limit_clock")
+COUNT_KEYS = BASE_COUNTS | set(LIMIT_REASONS) | {"max_calls"}
 
 
 def features(engine):
@@ -72,7 +74,7 @@ def configuration(row, engine, diagnostic):
     require(layout["id"] == expected, f"expected {expected}, got {layout['id']}")
 
 
-def validate(row, spec, diagnostic=False):
+def validate(row, spec, diagnostic=False, *, initial_series=False):
     require(row["case"] == spec, "different request")
     engine = spec["engine"]
     configuration(row, engine, diagnostic)
@@ -95,8 +97,9 @@ def validate(row, spec, diagnostic=False):
             (status == "timeout") == (row["elapsed_ns"] >= spec["timeout"]*10**9),
             "timeout classification")
     counts = Counter()
+    fields = BASE_COUNTS if initial_series else COUNT_KEYS
     for w in row["workers"]:
-        require(w.keys() == COUNT_KEYS and all(type(x) is int and 0 <= x < 2**64
+        require(w.keys() == fields and all(type(x) is int and 0 <= x < 2**64
                                               for x in w.values()), "invalid counters")
         n, c = w["requests"], w["calls"]
         require(n == w["completed"] + w["exhausted"] and n <= 2**32, "missing completion")
@@ -111,6 +114,16 @@ def validate(row, spec, diagnostic=False):
                     and w["limits"] == w["resubmitted"] + w["exhausted"]
                     and c + 1023 * w["limits"] <= w["attempts"] <= 1024 * c
                     and w["attempts"] == w["conflicts"] + w["completed"], "attempt budget")
+            if not initial_series:
+                maximum = w["max_calls"]
+                require(sum(w[reason] for reason in LIMIT_REASONS) == limits, "limit reasons")
+                if not h:
+                    require(maximum == int(n > 0), "unexpected repeated call")
+                elif e:
+                    require(maximum == 1024, "missing exhausted call")
+                else:
+                    require(2 <= maximum <= 1024 and maximum-1+h-1 <= limits <= h*(maximum-1),
+                            "invalid maximum calls per request")
         require(w["members"] + w["leaders"] <= w["eligible"] <= w["active"] <= c
                 and w["leaders"] <= w["batches"] <= 3 * w["leaders"]
                 and w["batches"] <= w["followers"] <= 6 * w["batches"]

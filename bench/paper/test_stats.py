@@ -65,3 +65,5 @@ class Tests(unittest.TestCase):
         self.assertNotIn("eligible", counters([{"workers": [w]}], "ss", "tx"))
         self.assertIsNone(r["mean_wait_ns"])
         self.assertNotIn("limit_rate", counters([{"workers": [w]}], "mutex", "task"))
+        result = counters([{"workers": [dict(w, max_calls=2), dict(w, max_calls=3)]}], "ss", "tx")
+        self.assertEqual(result["max_calls"], 3)

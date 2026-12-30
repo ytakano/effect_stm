@@ -27,7 +27,7 @@ class Journal(unittest.TestCase):
         sid = sha(packed(session))
         save(self.root/"sessions"/f"{sid}.gz", session)
         w = dict.fromkeys(COUNT_KEYS, 0)
-        w.update(requests=1, completed=1, calls=1, attempts=1)
+        w.update(requests=1, completed=1, calls=1, attempts=1, max_calls=1)
         self.round = dict(ordinal=0, series=series, session=sid, attempt=1, item=first,
                           row=dict(row(*range(1, 8)), workers=[w.copy() for _ in range(7)],
                                    status="complete", work_status="complete", diagnostics=[],
@@ -86,7 +86,8 @@ class Journal(unittest.TestCase):
     def test_resubmission_exhaustion_and_no_partial_sample(self):
         r = self.round["row"]
         r.update(row(*range(1, 7)), status="exhausted", work_status="exhausted")
-        r["workers"][0].update(completed=0, calls=1024, attempts=2**20, conflicts=2**20,
+        r["workers"][0].update(completed=0, calls=1024, max_calls=1024, limit_begin=1024,
+                                attempts=2**20, conflicts=2**20,
                                 limits=1024, hit_limit=1, resubmitted=1023, exhausted=1)
         self.assertEqual(validate(r, r["case"])["completed"], 6)
         r["workers"][0].update(calls=1, attempts=1024, conflicts=1024, limits=1, resubmitted=0)
@@ -128,6 +129,12 @@ class Journal(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "attempt budget"):
             validate(r, r["case"])
         w["hit_limit"] = 1
+        with self.assertRaisesRegex(ValueError, "limit reasons"):
+            validate(r, r["case"])
+        w["limit_write"] = 1
+        with self.assertRaisesRegex(ValueError, "maximum"):
+            validate(r, r["case"])
+        w["max_calls"] = 2
         self.assertEqual(validate(r, r["case"])["hit_limit"], 1)
 
     def test_watchdog_new_warnings_and_truncated_history(self):

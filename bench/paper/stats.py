@@ -111,6 +111,8 @@ def counters(rows, engine, mode):
     c = dict(result)
     if engine == "mutex":
         return {k: c[k] for k in ("requests", "completed") if k in c}
+    if "max_calls" in c:
+        c["max_calls"] = max(w["max_calls"] for row in rows for w in row["workers"])
     c.update(limit_rate=ratio(result["hit_limit"], result["requests"]),
              conflict_rate=ratio(result["conflicts"], result["attempts"]),
              attempts_per_completion=ratio(result["attempts"], result["completed"]),
