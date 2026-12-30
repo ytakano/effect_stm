@@ -29,6 +29,10 @@ class Reporting(unittest.TestCase):
         invalid = {}
         for i, rec in records.items():
             t = rec["item"]
+            if (t["phase"], t["figure"], t["app"], t["workers"], t["engine"], t["rep"]) == (
+                    "warm", 2, "bayes", 7, "ss", 1):
+                rec["row"]["status"] = "exhausted"
+                invalid[i] = ["inconsistent: skew"]
             if (t["phase"], t["figure"], t["app"], t["workers"]) != ("study", 2, "bayes", 7):
                 continue
             if t["engine"] == "mutex" and t["rep"] == 1:
@@ -39,13 +43,17 @@ class Reporting(unittest.TestCase):
                 invalid[i] = ["uncheckable: wide"]
         out = summarize(records, invalid, "study")
         self.assertEqual(len(out["summary.csv"]), 336)
-        self.assertEqual(len(out["incomplete-workers.csv"]), 2)
+        self.assertEqual(len(out["incomplete-workers.csv"]), 3)
         self.assertEqual({v["status"] for v in out["incomplete-workers.csv"]},
                          {"timeout", "exhausted"})
         self.assertEqual(len(out["observations.csv.gz"]), 13104)
         ss = next(x for x in out["summary.csv"] if
                   (x["app"], x["figure"], x["workers"], x["engine"]) == ("bayes", 2, 7, "ss"))
         self.assertEqual((ss["retakes"], ss["incomplete"], ss["complete"]), (1, 1, 35))
+        self.assertEqual(ss["completion_rate"], 35/36)
+        self.assertEqual((ss["warm_planned"], ss["warm_complete"], ss["warm_incomplete"]), (3, 2, 1))
+        self.assertEqual(ss["warm_environment"], 1)
+        self.assertEqual(ss["warm_excluded"], {"inconsistent: skew": 1, "exhausted": 1})
         self.assertEqual((ss["n"], ss["minimum"], ss["median"]), (35, 100, 1900))
         self.assertEqual((ss["requests"], ss["partial_requests"]), (70, 2))
         paired = next(x for x in out["comparisons.csv"] if x["contrast"] == "mutex_over_ss"

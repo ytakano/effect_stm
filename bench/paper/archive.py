@@ -236,8 +236,9 @@ def check_decision(item, row):
         require(row.get("work_status") == "complete" and "uncovered RAW interval" not in reason
                 and reason.startswith(("uncheckable:", "inconsistent:", "reference:"))
                 and "Capacity" not in reason, "investigate environment or clock capacity")
-    elif item["phase"] == "warm":
-        require(row["status"] == "complete", "incomplete warm-up, stop before the study")
+    else:
+        require(row["status"] in ("complete", "exhausted", "timeout"),
+                f"unrecognized {item['phase']} decision")
 
 
 def inspect(root, binary=None, *, complete=True, retain=True):

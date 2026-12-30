@@ -57,6 +57,8 @@ def contrasts(f, e, p):
 
 def summarize(records, invalid, phase):
     eligible = defaultdict(dict)
+    warm = defaultdict(dict)
+    warm_errors = defaultdict(list)
     valid = defaultdict(dict)
     medians = defaultdict(dict)
     interruptions = defaultdict(list)
@@ -85,8 +87,12 @@ def summarize(records, invalid, phase):
         else:
             failures.extend(dict(id=item["id"], ordinal=rec["ordinal"], status=row["status"],
                                  issuer=j, **w) for j, w in enumerate(row["workers"]))
-        if item["phase"] != phase:
+        if item["phase"] == "warm":
+            require(phase == "study" and item["rep"] not in warm[k], "unexpected warm-up")
+            warm[k][item["rep"]] = row["status"]
+            warm_errors[k].extend(errors)
             continue
+        require(item["phase"] == phase, "wrong phase")
         rep = item["rep"]
         require(rep not in eligible[k], "duplicate repetition")
         eligible[k][rep] = row
@@ -118,6 +124,14 @@ def summarize(records, invalid, phase):
                            environment=len(interruptions[k]), retakes=len(interruptions[k]),
                            excluded=dict(reasons), input_sha256=input_hashes[a],
                            **pooled(rows, mode(f)), **counters(rows, e, mode(f)), **layouts[k])
+                if phase == "study":
+                    require(set(warm[k]) == {1, 2, 3}, "missing warm-up")
+                    counts = Counter(warm[k].values())
+                    finished = counts.pop("complete", 0)
+                    counts.update(warm_errors[k])
+                    row.update(warm_planned=3, warm_complete=finished, warm_incomplete=3-finished,
+                               warm_environment=len(warm_errors[k]), warm_excluded=dict(counts),
+                               completion_rate=len(rows)/scheduled)
                 if lost:
                     row.update({"partial_"+name: count
                                 for name, count in counters(lost, e, mode(f)).items()})

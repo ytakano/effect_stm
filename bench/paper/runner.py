@@ -107,24 +107,31 @@ def frequencies(before, after):
 
 
 def decide(records):
-    """Freeze common time limits and two panel orders using only valid pilot runs."""
+    """Consider every valid duration for limits and only completions for layout."""
     limits, medians = {}, defaultdict(list)
-    for rec in records.values():
-        row, item = rec["row"], rec["item"]
-        require(item["phase"] == "pilot" and row["status"] == "complete", "pilot incomplete")
+    incomplete = []
+    plan = schedule("pilot")
+    require(set(records) == set(range(len(plan))), "missing pilot decisions")
+    for index, item in enumerate(plan):
+        rec = records[index]
+        row = rec["row"]
+        require(rec["item"] == item and row["status"] in ("complete", "exhausted", "timeout")
+                and row["elapsed_ns"] > 0, "invalid pilot decision")
         key = item["app"] + "-" + item["mode"]
         limits[key] = max(limits.get(key, 300), (10*row["elapsed_ns"]+SECOND-1)//SECOND)
-        if item["figure"] in (1, 2):
+        if row["status"] != "complete":
+            incomplete.append(dict(id=item["id"], status=row["status"], elapsed_ns=row["elapsed_ns"]))
+        elif item["figure"] in (1, 2):
             medians[key].append(pooled([row], item["mode"])["median"])
     require(len(limits) == 16 and max(limits.values()) <= 6500, "unsupported timeout")
     orders = {}
     for mode in ("tx", "task"):
-        expected = 9 if mode == "tx" else 8
-        require(all(len(medians[a+"-"+mode]) == expected for a in APPS), "pilot layout coverage")
+        counts = {a: len(medians[a+"-"+mode]) for a in APPS}
+        require(all(counts.values()), "pilot layout coverage")
         values = {a: median(medians[a+"-"+mode]) for a in APPS}
         order = sorted(APPS, key=values.get)
-        orders[mode] = dict(medians=values, rows=[order[:4], order[4:]])
-    return dict(timeouts=limits, panels=orders)
+        orders[mode] = dict(medians=values, completed=counts, rows=[order[:4], order[4:]])
+    return dict(timeouts=limits, panels=orders, pilot_incomplete=incomplete)
 
 
 def freeze(base):

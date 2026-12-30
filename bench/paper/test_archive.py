@@ -332,7 +332,7 @@ class Journal(JournalFixture):
         with self.assertRaisesRegex(ValueError, "counters"):
             validate(r, r["case"])
 
-    def test_stop_on_failed_end_and_warmup(self):
+    def test_stop_on_failed_end_but_keep_incomplete_warmup(self):
         self.append(self.round)
         self.assertIsNone(inspect(self.root, complete=False, retain=False)[1][0])
         save(self.root/"end"/(self.round["session"]+".gz"),
@@ -340,8 +340,9 @@ class Journal(JournalFixture):
         with self.assertRaisesRegex(ValueError, "postflight"):
             self.resume()
         for status in ("timeout", "exhausted"):
-            with self.assertRaisesRegex(ValueError, "warm-up"):
-                check_decision({"phase": "warm"}, {"status": status})
+            check_decision({"phase": "warm"}, {"status": status})
+        with self.assertRaisesRegex(ValueError, "unrecognized warm"):
+            check_decision({"phase": "warm"}, {"status": "skipped"})
         with self.assertRaisesRegex(ValueError, "investigate"):
             check_decision(self.round["item"], dict(status="environment",
                                                     clock_error="uncheckable: Capacity"))
@@ -390,8 +391,22 @@ class Journal(JournalFixture):
         self.assertEqual(d["timeouts"]["genome-tx"], 301)
         self.assertEqual(d["timeouts"]["genome-task"], 300)
         self.assertEqual(d["panels"]["tx"]["rows"][0][0], "genome")
-        first["row"]["status"] = "timeout"
-        with self.assertRaisesRegex(ValueError, "incomplete"):
+        self.assertEqual(d["pilot_incomplete"], [])
+        self.assertEqual(d["panels"]["tx"]["completed"]["genome"], 9)
+        first["row"]["status"] = "exhausted"
+        d = decide(records)
+        self.assertEqual(d["timeouts"]["genome-tx"], 301)
+        self.assertEqual(d["pilot_incomplete"], [dict(id=first["item"]["id"], status="exhausted",
+                                                      elapsed_ns=30_000_000_001)])
+        self.assertEqual(d["panels"]["tx"]["completed"]["genome"], 8)
+        self.assertEqual(d["panels"]["tx"]["medians"]["genome"], 5.5)
+        with self.assertRaisesRegex(ValueError, "missing pilot"):
+            decide({i: r for i, r in records.items() if i})
+        with self.assertRaisesRegex(ValueError, "invalid pilot"):
+            decide(records | {0: records[1]})
+        for i in range(1, 9):
+            records[i]["row"]["status"] = "timeout"
+        with self.assertRaisesRegex(ValueError, "layout coverage"):
             decide(records)
 
     def test_cumulative_cppc(self):
