@@ -256,7 +256,7 @@ impl App {
     ) -> Step<()> {
         loop {
             let mut graph = [0; 32];
-            for (j, chunk) in graph.chunks_exact_mut(4).enumerate() {
+            for (j, chunk) in graph.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let i = j * 4;
                 let rows = transact!(client, meter, |db| tx::rows::bind(db, i as u32), |s| {
                     tx::Rows {

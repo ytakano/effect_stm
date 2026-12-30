@@ -98,12 +98,40 @@ fn generate(scale: u32) -> Vec<u64> {
     edges
 }
 
-fn digest(edges: &[u64]) -> String {
-    let mut hasher = Sha256::new();
-    for &e in edges {
-        hasher.update(e.to_le_bytes());
+const EDGES_SHA: &str = "6be86e77b20097debd3dadccb64cc90e167ba1910c977e3fbba8889f94fbfe7e";
+const SMOKE_SHA: &str = "dcddad18257d2d721b631dc2fd075530becffbea816e6813e7bd51d259b5b72e";
+
+fn canonical(scale: u32) -> Vec<u8> {
+    let edges = generate(scale);
+    let mut bytes = Vec::with_capacity(edges.len() * 8);
+    for e in edges {
+        bytes.extend_from_slice(&e.to_le_bytes());
     }
-    hex(hasher.finalize())
+    bytes
+}
+
+fn input(smoke: bool) -> Result<Vec<u8>> {
+    if smoke {
+        return Ok(canonical(12));
+    }
+    let path = std::path::Path::new("target/paper-stamp/ssca2-20.le");
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let bytes = canonical(20);
+            ensure!(
+                hex(Sha256::digest(&bytes)) == EDGES_SHA,
+                "SSCA2 generator drift"
+            );
+            if path.parent().is_some_and(|p| p.is_dir()) {
+                let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+                std::fs::write(&tmp, &bytes)?;
+                std::fs::rename(tmp, path)?;
+            }
+            Ok(bytes)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 struct App {
@@ -130,12 +158,18 @@ struct Local {
 impl App {
     fn new(case: &Case) -> Result<Self> {
         let scale = if case.smoke { 12 } else { 20 };
-        let edges = generate(scale);
-        let hash = digest(&edges);
+        let bytes = input(case.smoke)?;
+        let hash = hex(Sha256::digest(&bytes));
+        ensure!(
+            hash == if case.smoke { SMOKE_SHA } else { EDGES_SHA },
+            "SSCA2 edge hash mismatch"
+        );
+        let edges = bytes.as_chunks::<8>().0;
         ensure!(edges.len() < (u32::MAX as usize) / case.workers);
         let mut offsets = vec![0usize; (1 << scale) + 1];
         let mut targets = Vec::with_capacity(edges.len());
-        for edge in edges {
+        for bytes in edges {
+            let edge = u64::from_le_bytes(*bytes);
             offsets[(edge >> 32) as usize + 1] += 1;
             targets.push(edge as u32);
         }
@@ -253,23 +287,39 @@ impl App {
         ensure!(state.vertices as usize == n);
         // A link is uniquely identified by (worker, offset). Mark every
         // published edge, then check the marks against the input independently.
-        let mut seen: Vec<_> = locals.iter().map(|l| vec![false; l.directed]).collect();
-        for v in 0..n {
-            let mut link = state.head[v];
-            let mut degree = 0;
-            while link != NO_EDGE {
-                let id = link as usize % self.workers;
-                let k = link as usize / self.workers;
-                ensure!(k < locals[id].directed && !seen[id][k]);
-                let edge = locals[id].outgoing[k];
-                ensure!(edge.target as usize == v);
-                seen[id][k] = true;
-                link = edge.previous;
-                degree += 1;
+        let mut seen: Vec<_> = locals.iter().map(|l| vec![0u8; l.directed]).collect();
+        // Interleave independent chains to avoid serial memory latency.
+        for base in (0..n).step_by(32) {
+            let mut links = [NO_EDGE; 32];
+            links.copy_from_slice(&state.head[base..base + 32]);
+            let mut degrees = [0u32; 32];
+            let mut pending = u32::MAX;
+            while pending != 0 {
+                let mut remaining = pending;
+                while remaining != 0 {
+                    let i = remaining.trailing_zeros() as usize;
+                    remaining &= remaining - 1;
+                    let link = links[i];
+                    if link == NO_EDGE {
+                        ensure!(degrees[i] == state.degree[base + i]);
+                        implied += degrees[i] as usize;
+                        pending &= !(1 << i);
+                        continue;
+                    }
+                    let id = link as usize % self.workers;
+                    let k = link as usize / self.workers;
+                    ensure!(k < locals[id].directed && seen[id][k] == 0);
+                    let edge = locals[id].outgoing[k];
+                    ensure!(edge.target as usize == base + i);
+                    seen[id][k] = 1;
+                    links[i] = edge.previous;
+                    degrees[i] += 1;
+                }
             }
-            ensure!(degree == state.degree[v]);
-            implied += degree as usize;
         }
+        // Hash one membership byte per directed edge in canonical order.
+        // Expected hashes come from an independent scan of the C generator.
+        let mut membership = Sha256::new();
         for (id, local) in locals.iter().enumerate() {
             for (i, src) in self.range(id).enumerate() {
                 let mut k = local.offsets[i];
@@ -281,13 +331,22 @@ impl App {
                     ensure!(k < local.directed);
                     let edge = local.outgoing[k];
                     ensure!(edge.target == v && edge.raw as usize == self.offsets[src] + j);
-                    ensure!(seen[id][k] != self.row(v as usize).contains(&(src as u32)));
                     k += 1;
                 }
                 ensure!(k == local.offsets[i + 1]);
             }
             directed += local.directed;
+            membership.update(&seen[id]);
         }
+        let expected = if n == MAX {
+            "ad214c837938f6bc36ee696971a50003fbc234a4815ff7599355a4c5b91fe9f4"
+        } else {
+            "cf72d57c4a2e0dcad3f59d5c3565e93fb9415ef024be1cc6928b79c3d90559e4"
+        };
+        ensure!(
+            hex(membership.finalize()) == expected,
+            "SSCA2 implied edges differ from C oracle"
+        );
         ensure!(
             state.directed as usize == directed
                 && implied == locals.iter().map(|l| l.implied).sum::<usize>()
@@ -302,10 +361,7 @@ impl App {
 
 #[test]
 fn sequential_generator_matches_original_c_endpoints() {
-    let edges = generate(12);
-    assert_eq!(edges.len(), 30115);
-    assert_eq!(
-        digest(&edges),
-        "dcddad18257d2d721b631dc2fd075530becffbea816e6813e7bd51d259b5b72e"
-    );
+    let bytes = canonical(12);
+    assert_eq!(bytes.len(), 30115 * 8);
+    assert_eq!(hex(Sha256::digest(&bytes)), SMOKE_SHA);
 }
