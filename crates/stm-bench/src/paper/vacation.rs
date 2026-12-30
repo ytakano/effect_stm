@@ -5,111 +5,157 @@ use super::*;
 const ROWS: usize = 1_048_576;
 const REQUESTS: usize = 4_194_304;
 const RANGE: usize = 629_146;
-const CANCEL_KEYS: usize = 2_700_000;
+const INLINE_KEYS: usize = 36;
+const OVERFLOW_KEYS: usize = 2_048;
+const _: () = assert!(3 * RANGE <= 1 << 21);
 const ID_MASK: u32 = (1 << 21) - 1;
 const ACTIVE: u32 = 1 << 31;
 const NONE: u32 = u32::MAX;
 const BLOCK: u32 = 1 << 20;
 
-stm::stm_module! {
-    pub mod tx {
-        pub struct Account { mask: u64, bill: u32 }
-        pub struct Updates { a:u32, b:u32, c:u32, d:u32 }
-        pub shared {
-            stock: [u32; 1887438],
-            customers: [Account; 629146],
-            cancel_keys: [u32; 2700000],
-            changes: [u32; 7],
-            selected: [u32; 21],
-        }
+// The tests instantiate the exact same transactions with smaller tables.
+macro_rules! vacation_transactions {
+    ($items:tt, $accounts:tt, $overflow:tt) => {
+        stm::stm_module! {
+            pub mod tx {
+                pub struct Account { mask: u64, bill: u32 }
+                pub struct Updates { a:u32, b:u32, c:u32, d:u32 }
+                pub struct CancelKeys {
+                    a: u64, b: u64, c: u64, d: u64, e: u64, f: u64,
+                    g: u64, h: u64, i: u64, j: u64, k: u64, l: u64
+                }
+                pub shared {
+                    stock: [u32; $items],
+                    customers: [Account; $accounts],
+                    cancel_keys: [u32; $overflow],
+                    changes: [u32; 7],
+                    selected: [u32; 21],
+                }
 
-        fn better(slot:u32,token:u32)->u32 {
-            if token >= 0x80000000 { return token; }
-            let old = read(selected[slot]);
-            if (read(stock[token & 2097151]) & 127) > (read(stock[old & 2097151]) & 127) { return token; }
-            old
-        }
+                fn better(slot:u32,token:u32)->u32 {
+                    if token >= 0x80000000 { return token; }
+                    let old = read(selected[slot]);
+                    if (read(stock[token & 2097151]) & 127) > (read(stock[old & 2097151]) & 127) { return token; }
+                    old
+                }
 
-        pub transaction reserve(id:u32,base:u32,count:u32,groups:u32,q:Updates)->u32 {
-            for j in 0..bounded(count,4) {
-                let item = operation(q,j);
-                let slot = base + ((item >> 27) & 3);
-                write(selected[slot], better(slot,item));
-            }
-            let before = read(customers[id].bill);
-            for i in 0..bounded(groups,3) {
-                let token = read(selected[base+i]);
-                let key = token & 2097151;
-                let entry = read(stock[key]);
-                let price = entry & 127;
-                if price > 0 {
-                    let old = read(customers[id]);
-                    let bit = 1u64 << ((token >> 21) & 63);
-                    let registered = old.bill | 0x80000000;
-                    write(customers[id].bill, registered);
-                    if (entry & 0xfffff) >= 128 {
-                        if (old.mask & bit) == 0u64 {
-                            write(stock[key], entry - 128);
-                            write(customers[id].mask, old.mask | bit);
-                            write(customers[id].bill, registered + price * 256 + 1);
+                pub transaction reserve(id:u32,base:u32,count:u32,groups:u32,q:Updates)->u32 {
+                    for j in 0..bounded(count,4) {
+                        let item = operation(q,j);
+                        let slot = base + ((item >> 27) & 3);
+                        write(selected[slot], better(slot,item));
+                    }
+                    let before = read(customers[id].bill);
+                    for i in 0..bounded(groups,3) {
+                        let token = read(selected[base+i]);
+                        let key = token & 2097151;
+                        let entry = read(stock[key]);
+                        let price = entry & 127;
+                        if price > 0 {
+                            let old = read(customers[id]);
+                            let bit = 1u64 << ((token >> 21) & 63);
+                            let registered = old.bill | 0x80000000;
+                            write(customers[id].bill, registered);
+                            if (entry & 0xfffff) >= 128 {
+                                if (old.mask & bit) == 0u64 {
+                                    write(stock[key], entry - 128);
+                                    write(customers[id].mask, old.mask | bit);
+                                    write(customers[id].bill, registered + price * 256 + 1);
+                                }
+                            }
                         }
                     }
+                    read(customers[id].bill) - before
+                }
+
+                fn packed_word(keys: CancelKeys, word: u32) -> u64 {
+                    if word == 0 { return keys.a; }
+                    if word == 1 { return keys.b; }
+                    if word == 2 { return keys.c; }
+                    if word == 3 { return keys.d; }
+                    if word == 4 { return keys.e; }
+                    if word == 5 { return keys.f; }
+                    if word == 6 { return keys.g; }
+                    if word == 7 { return keys.h; }
+                    if word == 8 { return keys.i; }
+                    if word == 9 { return keys.j; }
+                    if word == 10 { return keys.k; }
+                    keys.l
+                }
+
+                fn inline_count(count: u32) -> u32 {
+                    if count > 36 { return 36; }
+                    count
+                }
+
+                pub transaction cancel(id: u32, start: u32, count: u32, keys: CancelKeys) -> u32 {
+                    let old = read(customers[id]);
+                    let bill = old.bill;
+                    if bill == 0 { return 0; }
+                    let mask = old.mask;
+                    if mask != 0u64 {
+                        let n = inline_count(count);
+                        for i in 0..bounded(n, 36) {
+                            if (mask & (1u64 << i)) != 0u64 {
+                                let packed = packed_word(keys, i / 3);
+                                let key = cast::<u32>((packed >> ((i % 3) * 21)) & 2097151u64);
+                                write(stock[key], read(stock[key]) + 128);
+                            }
+                        }
+                        for i in 0..bounded(count - n, 28) {
+                            if (mask & (1u64 << (36 + i))) != 0u64 {
+                                let key = read(cancel_keys[start+i]);
+                                write(stock[key], read(stock[key]) + 128);
+                            }
+                        }
+                    }
+                    write(customers[id].mask, 0u64);
+                    write(customers[id].bill, 0);
+                    (bill & 0x7fffffff) + 1
+                }
+
+                fn operation(q:Updates,i:u32)->u32 {
+                    if i==0 { return q.a; }
+                    if i==1 { return q.b; }
+                    if i==2 { return q.c; }
+                    q.d
+                }
+
+                fn update_item(key:u32,price:u32)->u32 {
+                    let old=read(stock[key]);
+                    if price != 0 {
+                        write(stock[key],(old & 0xffffff80) + 1048576 + 12800 + price);
+                        return 1;
+                    }
+                    if old == 0 { return 0; }
+                    let available = (old >> 7) & 8191;
+                    let total = old >> 20;
+                    if key / 629146 == 1 {
+                        if available != total * 100 { return 0; }
+                        write(stock[key],0);
+                        return 1;
+                    }
+                    if available < 100 { return 0; }
+                    if total == 1 { write(stock[key],0); return 1; }
+                    write(stock[key],old - 1048576 - 12800);
+                    1
+                }
+
+                pub transaction update(id:u32,count:u32,q:Updates)->u32 {
+                    write(changes[id],0);
+                    for i in 0..bounded(count,4) {
+                        let token=operation(q,i);
+                        let changed=update_item(token & 2097151,token >> 21);
+                        write(changes[id],read(changes[id])+changed);
+                    }
+                    read(changes[id])
                 }
             }
-            read(customers[id].bill) - before
         }
-
-        pub transaction cancel(id:u32,start:u32,count:u32)->u32 {
-            let old = read(customers[id]);
-            if old.bill == 0 { return 0; }
-            for i in 0..bounded(count,64) {
-                if (old.mask & (1u64 << i)) != 0u64 {
-                    let key = read(cancel_keys[start+i]);
-                    write(stock[key], read(stock[key]) + 128);
-                }
-            }
-            write(customers[id],Account {mask:0u64,bill:0});
-            (old.bill & 0x7fffffff) + 1
-        }
-
-        fn operation(q:Updates,i:u32)->u32 {
-            if i==0 { return q.a; }
-            if i==1 { return q.b; }
-            if i==2 { return q.c; }
-            q.d
-        }
-
-        fn update_item(key:u32,price:u32)->u32 {
-            let old=read(stock[key]);
-            if price != 0 {
-                write(stock[key],(old & 0xffffff80) + 1048576 + 12800 + price);
-                return 1;
-            }
-            if old == 0 { return 0; }
-            let available = (old >> 7) & 8191;
-            let total = old >> 20;
-            if key / 629146 == 1 {
-                if available != total * 100 { return 0; }
-                write(stock[key],0);
-                return 1;
-            }
-            if available < 100 { return 0; }
-            if total == 1 { write(stock[key],0); return 1; }
-            write(stock[key],old - 1048576 - 12800);
-            1
-        }
-
-        pub transaction update(id:u32,count:u32,q:Updates)->u32 {
-            write(changes[id],0);
-            for i in 0..bounded(count,4) {
-                let token=operation(q,i);
-                let changed=update_item(token & 2097151,token >> 21);
-                write(changes[id],read(changes[id])+changed);
-            }
-            read(changes[id])
-        }
-    }
+    };
 }
+vacation_transactions!(1887438, 629146, 2048);
+const _: () = assert!(tx::READ_BOUND == 95 && tx::WRITE_BOUND == 67);
 
 paper_app!(stock, customers, cancel_keys, changes, selected);
 
@@ -137,12 +183,60 @@ struct Index {
     delete: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
+struct Cancellation {
+    start: u32,
+    count: u32,
+    keys: tx::CancelKeys,
+}
+
+impl Cancellation {
+    fn prepare(candidates: &[u32], overflow: &mut Vec<u32>) -> Result<Self> {
+        ensure!(candidates.len() <= 64, "Vacation reservation mask overflow");
+        ensure!(
+            candidates.iter().all(|&key| (key as usize) < 3 * RANGE),
+            "Vacation resource key out of range"
+        );
+        let (head, tail) = candidates.split_at(candidates.len().min(INLINE_KEYS));
+        let start = overflow.len();
+        ensure!(
+            start + tail.len() <= OVERFLOW_KEYS,
+            "Vacation cancellation table overflow"
+        );
+        let mut words = [0u64; INLINE_KEYS / 3];
+        for (i, &key) in head.iter().enumerate() {
+            words[i / 3] |= u64::from(key) << (21 * (i % 3));
+        }
+        let [a, b, c, d, e, f, g, h, i, j, k, l] = words;
+        overflow.extend_from_slice(tail);
+        Ok(Self {
+            start: start as u32,
+            count: candidates.len() as u32,
+            keys: tx::CancelKeys {
+                a,
+                b,
+                c,
+                d,
+                e,
+                f,
+                g,
+                h,
+                i,
+                j,
+                k,
+                l,
+            },
+        })
+    }
+}
+
 struct App {
     stock: Vec<u32>,
     requests: Vec<Request>,
     accounts: Vec<Index>,
     keys: Vec<u32>,
     cancel_keys: Vec<u32>,
+    cancellations: Vec<Cancellation>,
     workers: usize,
     hash: String,
 }
@@ -304,23 +398,25 @@ impl App {
                 }
             }
         }
-        let mut cancel_keys = Vec::with_capacity(CANCEL_KEYS.min(total));
+        let mut cancel_keys = Vec::with_capacity(OVERFLOW_KEYS);
+        let mut cancellations =
+            Vec::with_capacity(accounts.iter().filter(|a| a.delete.is_some()).count());
         for account in &mut accounts {
             if account.delete.is_some() {
-                account.delete = Some(cancel_keys.len());
-                cancel_keys.extend_from_slice(&keys[account.first..account.first + account.count]);
+                let candidates = keys
+                    .get(account.first..account.first + account.count)
+                    .context("Vacation cancellation index out of range")?;
+                account.delete = Some(cancellations.len());
+                cancellations.push(Cancellation::prepare(candidates, &mut cancel_keys)?);
             }
         }
-        ensure!(
-            cancel_keys.len() <= CANCEL_KEYS,
-            "Vacation cancellation table overflow"
-        );
         Ok(Self {
             stock,
             requests: prefault(requests),
             accounts: prefault(accounts),
             keys: prefault(keys),
             cancel_keys,
+            cancellations,
             workers: case.workers,
             hash: hex(digest.finalize()),
         })
@@ -337,7 +433,7 @@ impl App {
                 mask: 0,
                 bill: ACTIVE,
             }; RANGE],
-            cancel_keys: [0; CANCEL_KEYS],
+            cancel_keys: [0; OVERFLOW_KEYS],
             selected: [0; 21],
             changes: [0; 7],
         };
@@ -387,17 +483,17 @@ impl App {
                 }
                 Request::Delete { id } => {
                     let index = &self.accounts[id as usize];
-                    let start = index.delete.ok_or(Fault::Invalid)?;
-                    let count = index.count;
+                    let arg = self.cancellations[index.delete.ok_or(Fault::Invalid)?];
                     transact!(
                         client,
                         meter,
-                        |db| tx::cancel::bind(db, id, start as u32, count as u32),
+                        |db| tx::cancel::bind(db, id, arg.start, arg.count, arg.keys),
                         |s| {
                             cancel(
                                 &mut s.stock,
                                 &mut s.customers[id as usize],
-                                &s.cancel_keys[start..start + count],
+                                arg,
+                                &s.cancel_keys,
                             )?
                         }
                     )
@@ -470,7 +566,7 @@ impl App {
             json!({"units":self.requests.len(),"success":locals.iter().map(|l|l.success).sum::<usize>(),
             "booked":sum(|l|l.booked),"charged":sum(|l|l.charged),"deleted":sum(|l|l.deleted),
             "canceled":sum(|l|l.canceled),"paid_bills":sum(|l|l.bills),"updates":sum(|l|l.updates),
-            "remaining_bookings":bookings,"remaining_value":revenue,"cancel_keys":self.cancel_keys.len(),
+            "remaining_bookings":bookings,"remaining_value":revenue,"cancel_keys":self.cancellations.iter().map(|c| c.count as usize).sum::<usize>(),
             "max_slots":self.accounts.iter().map(|a|a.count).max()}),
         )
     }
@@ -524,15 +620,44 @@ fn book(
     Ok(result)
 }
 
-fn cancel(stock: &mut [u32], customer: &mut tx::Account, keys: &[u32]) -> Step<u32> {
+fn cancel(
+    stock: &mut [u32],
+    customer: &mut tx::Account,
+    arg: Cancellation,
+    overflow: &[u32],
+) -> Step<u32> {
     let row = *customer;
     if row.bill == 0 {
         return Ok(0);
     }
+    if row.mask == 0 {
+        *customer = tx::Account { mask: 0, bill: 0 };
+        return Ok((row.bill & !ACTIVE) + 1);
+    }
     let mut pending = [(0, 0); 64];
     let mut changed = 0;
-    for (i, &key) in keys.iter().enumerate() {
+    let tx::CancelKeys {
+        a,
+        b,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        i,
+        j,
+        k,
+        l,
+    } = arg.keys;
+    let words = [a, b, c, d, e, f, g, h, i, j, k, l];
+    for i in 0..arg.count as usize {
         if row.mask & (1u64 << i) != 0 {
+            let key = if i < INLINE_KEYS {
+                (words[i / 3] >> (21 * (i % 3))) as u32 & ID_MASK
+            } else {
+                overflow[arg.start as usize + i - INLINE_KEYS]
+            };
             pending[changed] = (
                 key as usize,
                 stock[key as usize]
@@ -594,6 +719,204 @@ fn update(stock: &mut [u32], tokens: &[u32]) -> Step<u32> {
 mod tests {
     use super::*;
 
+    mod small {
+        vacation_transactions!(128, 1, 64);
+    }
+
+    fn test_keys(keys: tx::CancelKeys) -> small::tx::CancelKeys {
+        let tx::CancelKeys {
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            g,
+            h,
+            i,
+            j,
+            k,
+            l,
+        } = keys;
+        small::tx::CancelKeys {
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            g,
+            h,
+            i,
+            j,
+            k,
+            l,
+        }
+    }
+
+    #[test]
+    fn cancellation_matches_the_original_key_list_and_rolls_back_a_final_overflow() {
+        use small::tx as test;
+        use stm_backends::Tl2;
+        let policy = stm::Policy::max_attempts(1)
+            .unwrap()
+            .with_instruction_budget(u32::MAX);
+        for count in [0usize, 1, 35, 36, 37, 55, 64] {
+            let keys: Vec<_> = (0..count as u32).map(|i| (17 * i + 11) % 127).collect();
+            let mut tail = vec![127; 3];
+            let arg = Cancellation::prepare(&keys, &mut tail).unwrap();
+            assert_eq!(arg.start, 3);
+            assert_eq!(&tail[3..], &keys[count.min(INLINE_KEYS)..]);
+            let all = ((1u128 << count) - 1) as u64;
+            for mask in [all, all & 0x8040_1018_0000_0001, 0] {
+                let bill = ACTIVE + mask.count_ones() * (70 * 256 + 1);
+                let mut account = tx::Account { mask, bill };
+                let mut stock = [BLOCK + 99 * 128 + 70; 128];
+                // The extra key can force the last stock addition to overflow.
+                stock[127] = u32::MAX;
+                let mut expected = stock;
+                for (i, &key) in keys.iter().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        expected[key as usize] += 128;
+                    }
+                }
+                let bad = if count == 64 && mask == u64::MAX {
+                    let mut invalid = keys.clone();
+                    invalid[63] = 127;
+                    Some(Cancellation::prepare(&invalid, &mut tail).unwrap())
+                } else {
+                    None
+                };
+                let mut cancel_keys = [127; 64];
+                cancel_keys[..tail.len()].copy_from_slice(&tail);
+                let db = test::Stm::<Tl2>::with_initial(test::Initial {
+                    stock,
+                    customers: [test::Account { mask, bill }],
+                    cancel_keys,
+                    changes: [0; 7],
+                    selected: [0; 21],
+                })
+                .unwrap();
+                let mut cx = test::Context::<Tl2>::new();
+                let mut issue = |a: Cancellation| {
+                    test::cancel::bind(&db, 0, a.start, a.count, test_keys(a.keys))
+                        .unwrap()
+                        .run(&mut cx, policy)
+                        .result
+                };
+                if let Some(invalid) = bad {
+                    let before = (stock, account);
+                    assert_eq!(
+                        cancel(&mut stock, &mut account, invalid, &tail),
+                        Err(Fault::Capacity)
+                    );
+                    assert_eq!((stock, account), before);
+                    assert_eq!(
+                        issue(invalid),
+                        Err(stm::containers::Failure::Stm(stm::Fault::Arithmetic))
+                    );
+                }
+                let result = (bill & !ACTIVE) + 1;
+                assert_eq!(issue(arg), Ok(result));
+                assert_eq!(cancel(&mut stock, &mut account, arg, &tail), Ok(result));
+                assert_eq!(issue(arg), Ok(0));
+                assert_eq!(stock, expected);
+                assert_eq!(account, tx::Account { mask: 0, bill: 0 });
+                let state = db.into_values();
+                assert_eq!(state.stock, expected);
+                assert_eq!(state.customers[0], test::Account { mask: 0, bill: 0 });
+                assert_eq!(state.cancel_keys, cancel_keys);
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_table_rejects_unrepresentable_input_before_append() {
+        let mut tail = vec![1; OVERFLOW_KEYS - 1];
+        let mut keys = [0; 37];
+        keys[35] = 3 * RANGE as u32 - 1;
+        keys[36] = 7;
+        let arg = Cancellation::prepare(&keys, &mut tail).unwrap();
+        assert_eq!(arg.keys.l >> 42, u64::from(keys[35]));
+        assert_eq!(tail.len(), OVERFLOW_KEYS);
+        assert_eq!(tail.last(), Some(&7));
+        assert!(Cancellation::prepare(&keys, &mut tail).is_err());
+        assert!(Cancellation::prepare(&[0; 65], &mut tail).is_err());
+        assert!(Cancellation::prepare(&[3 * RANGE as u32], &mut tail).is_err());
+        assert_eq!(tail.len(), OVERFLOW_KEYS);
+    }
+
+    #[test]
+    #[ignore = "explicit full-size sequential comparison with the original cancellation table"]
+    fn full_input_matches_original_vacation_results() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let case: Case = serde_json::from_value(
+                    json!({"app":"vacation","workers":1,"mode":"task","engine":"mutex"}),
+                )
+                .unwrap();
+                let app = App::new(&case).unwrap();
+                assert_eq!(
+                    app.hash,
+                    "9e359ce1b8e328c6441f61a2d411c1e8aa59353cdcac1c4a8ed2ae55b484d58c"
+                );
+                let mut s = app.initial();
+                let mut local = app.local(0);
+                for &request in &app.requests {
+                    let response = match request {
+                        Request::Book {
+                            id,
+                            count,
+                            groups,
+                            tokens,
+                        } => book(
+                            &mut s.stock,
+                            &mut s.customers[id as usize],
+                            &mut s.selected[..3],
+                            &tokens[..count as usize],
+                            groups as usize,
+                        ),
+                        Request::Update { count, tokens } => {
+                            update(&mut s.stock, &tokens[..count as usize])
+                        }
+                        Request::Delete { id } => {
+                            let index = &app.accounts[id as usize];
+                            let arg = app.cancellations[index.delete.unwrap()];
+                            cancel(
+                                &mut s.stock,
+                                &mut s.customers[id as usize],
+                                arg,
+                                &s.cancel_keys,
+                            )
+                        }
+                    }
+                    .unwrap();
+                    local.record(request, response);
+                }
+                assert_eq!(
+                    app.verify(&s, &[local]).unwrap(),
+                    json!({
+                        "booked":6721257,"cancel_keys":2673177,"canceled":1006946,
+                        "charged":489681750,"deleted":200280,"max_slots":55,
+                        "paid_bills":73359420,"remaining_bookings":5714311,
+                        "remaining_value":416322330,"success":4161789,
+                        "units":4194304,"updates":435573
+                    })
+                );
+                assert_eq!(app.cancel_keys.len(), 1847);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn cancel_short(stock: &mut [u32], customer: &mut tx::Account, keys: &[u32]) -> Step<u32> {
+        let mut overflow = Vec::new();
+        let arg = Cancellation::prepare(keys, &mut overflow).unwrap();
+        cancel(stock, customer, arg, &overflow)
+    }
+
     #[test]
     fn ties_duplicates_sold_out_and_price_changes() {
         let mut stock = [BLOCK + 12800 + 70, BLOCK + 12800 + 70, BLOCK + 90];
@@ -616,11 +939,14 @@ mod tests {
         );
         assert_eq!(update(&mut stock, &[90 << 21]).unwrap(), 1);
         assert_eq!(
-            cancel(&mut stock, &mut account, &[0, 1, 2]).unwrap(),
+            cancel_short(&mut stock, &mut account, &[0, 1, 2]).unwrap(),
             70 * 256 + 2
         );
         assert_eq!(stock[0], 2 * BLOCK + 25600 + 90);
-        assert_eq!(cancel(&mut stock, &mut account, &[0, 1, 2]).unwrap(), 0);
+        assert_eq!(
+            cancel_short(&mut stock, &mut account, &[0, 1, 2]).unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -640,14 +966,14 @@ mod tests {
         };
         let before = stock;
         assert!(matches!(
-            cancel(&mut stock, &mut account, &[0, 1]),
+            cancel_short(&mut stock, &mut account, &[0, 1]),
             Err(Fault::Capacity)
         ));
         assert_eq!(stock, before);
         assert_eq!(account.mask, 3);
         stock[1] = BLOCK + 99 * 128 + 80;
         assert_eq!(
-            cancel(&mut stock, &mut account, &[0, 1]).unwrap(),
+            cancel_short(&mut stock, &mut account, &[0, 1]).unwrap(),
             130 * 256 + 3
         );
         assert_eq!(account.mask, 0);
