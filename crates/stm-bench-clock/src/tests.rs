@@ -325,3 +325,11 @@ fn periodic_capacity_and_missing_check_are_detected() {
     t.accepted += 1;
     rejects(t.check(&c, MAX_POINTS), "capacity");
 }
+
+#[test]
+fn invalid_monitor_capacity_is_rejected_before_opening_a_reader() {
+    let c = calibration(1, 0);
+    for n in [0, 1, MAX_POINTS + 1, usize::MAX] {
+        rejects(Monitor::with_points(&c, n).map(drop), "capacity");
+    }
+}
