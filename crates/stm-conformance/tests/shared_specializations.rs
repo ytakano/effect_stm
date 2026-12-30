@@ -161,6 +161,35 @@ fn shared_executor_selects_independent_paths_and_preserves_failures() {
     }
 }
 
+#[test]
+fn private_search_context_reports_aborted_and_committed_read_only_work() {
+    use stm_workloads::search::{Context, Stm, distance};
+    fn check<B: Backend>(tl2: bool, ro: bool) {
+        let db = Stm::<B>::new().unwrap();
+        let mut cx = Context::<B>::new();
+        let p = policy().with_instruction_budget(distance::K);
+        // One vertex in the unfinished search, then the four reachable vertices.
+        let partial = distance::bind(&db, 0, 3, 1).unwrap().run(&mut cx, p);
+        assert_eq!(partial.result, Err(Failure::Limit));
+        let full = distance::bind(&db, 0, 3, 4).unwrap().run(&mut cx, p);
+        assert_eq!(full.result, Ok(2));
+        let d = cx.specialization_details().unwrap();
+        assert_eq!(d.attempts, 2);
+        assert_eq!(d.read_only, u64::from(ro) * (1 + u64::from(tl2)));
+        assert_eq!(d.unlogged_reads, 5 * u64::from(ro && tl2));
+        assert_eq!(d.read_registrations + d.unlogged_reads, 5);
+        assert_eq!(cx.take_counters().unwrap().cas_attempts, Some(0));
+        assert_eq!(
+            cx.specialization_details(),
+            Some(SpecializationDetails::default())
+        );
+    }
+    check::<Specialized<SsStmWithCounters, false, false, false>>(false, false);
+    check::<Specialized<SsStmWithCounters, true, true, true>>(false, true);
+    check::<Specialized<Tl2WithCounters, false, false, false>>(true, false);
+    check::<Specialized<Tl2WithCounters, false, true, true>>(true, true);
+}
+
 fn races<B: Backend>()
 where
     for<'a> B::Tx<'a, 2, 2, 2>: AttemptLog,
