@@ -2,9 +2,11 @@
 import argparse
 from collections import Counter, defaultdict
 import csv
+import fcntl
 import gzip
 import io
 import json
+import os
 from pathlib import Path
 import re
 from statistics import median
@@ -13,7 +15,7 @@ import tomllib
 from .archive import inspect, packed, read, sha
 from .audit import executable
 from .inputs import digest
-from .schedule import APPS, FIGURES, mode
+from .schedule import APPS, FIGURES, mode, schedule
 from .stats import counters, diagnostics, paired, pooled, ratio, repetition_ratios, require
 
 
@@ -191,6 +193,15 @@ def environment(root, m, records):
     return files
 
 
+def check_freeze(m, pilot, decision, hashes):
+    require(decision["inputs"] == hashes and decision["schedule"] == sha(packed(schedule("study")))
+            and decision["pilot"] == sha(packed(pilot))
+            and decision["build"] == pilot["build"]["binary"], "different pilot or inputs")
+    if m["stage"] != "pilot":
+        require(m["freeze"] == sha(packed(decision)) and m["timeouts"] == decision["timeouts"],
+                "decisions differ")
+
+
 def reconstruct(base, stage):
     root = base/stage
     binary = executable(stage == "diagnostic")
@@ -201,14 +212,18 @@ def reconstruct(base, stage):
     tables.update(environment(root, m, records))
     if stage in ("pilot", "study", "diagnostic"):
         decision = read(base/"freeze.gz")
-        require(decision["inputs"] == hashes, "inputs differ from pilot")
-        if stage != "pilot":
-            require(m["freeze"] == sha(packed(decision)), "decisions differ")
+        pilot = m if stage == "pilot" else read(base/"pilot"/"manifest.gz")
+        check_freeze(m, pilot, decision, hashes)
+        if stage == "pilot":
+            from .runner import decide
+            for field, value in decide(records).items():
+                require(decision[field] == value, f"wrong pilot {field}")
         tables["decision.json"] = decision
     return tables
 
 
 def export(tables, directory, check=False):
+    checked = {}
     if not check:
         directory.mkdir(parents=True, exist_ok=True)
     for name, table in tables.items():
@@ -223,9 +238,20 @@ def export(tables, directory, check=False):
             require(data == path.read_bytes(), f"recomputation mismatch {path}")
         else:
             temp = path.with_suffix(path.suffix+".partial")
-            temp.write_bytes(data)
+            with temp.open("wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
             temp.replace(path)
-        print(f"{name} {len(table)} {sha(data)}", flush=True)
+        checked[name] = sha(data)
+        print(f"{name} {len(table)} {checked[name]}", flush=True)
+    if not check:
+        fd = os.open(directory, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return checked
 
 
 def main():
@@ -235,7 +261,9 @@ def main():
     cli.add_argument("destination", type=Path)
     cli.add_argument("--check", action="store_true")
     args = cli.parse_args()
-    export(reconstruct(args.base, args.stage), args.destination, args.check)
+    with open("target/paper/measurement.lock", "a") as locked:
+        fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        export(reconstruct(args.base, args.stage), args.destination, args.check)
 
 
 if __name__ == "__main__":

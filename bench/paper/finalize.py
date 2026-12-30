@@ -43,8 +43,7 @@ def finish(base, stage, published, verify=False):
         require(not verify, "not yet finalized")
         before = inventory(root)
         tables = reconstruct(base, stage)
-        export(tables, published, check=True)
-        files = {name: digest(published/name) for name in tables}
+        files = export(tables, published, check=True)
         paths = temporary(root)
         require(before == inventory(root), "journal changed during verification")
         save(seal, dict(stage=stage, files=files, evidence=before, histograms=len(paths)))

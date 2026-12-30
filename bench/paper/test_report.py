@@ -4,7 +4,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from .report import export, package_lines, summarize
+from .archive import packed, sha
+from .report import check_freeze, export, package_lines, summarize
 from .schedule import schedule
 from .test_stats import row
 
@@ -59,12 +60,27 @@ class Reporting(unittest.TestCase):
         self.assertEqual(package_lines(s),
                          ["├── stm-macros (proc-macro) (crates/stm-macros) version-groups"])
 
+    def test_same_inputs_do_not_allow_a_foreign_pilot(self):
+        m = dict(stage="pilot", build=dict(binary="hash"))
+        hashes = {"bayes": "a"}
+        decision = dict(inputs=hashes, schedule=sha(packed(schedule("study"))), pilot=sha(packed(m)),
+                        build="hash", timeouts={"bayes-tx": 300})
+        check_freeze(m, m, decision, hashes)
+        for k in ("build", "pilot", "schedule"):
+            with self.assertRaisesRegex(ValueError, "different pilot"):
+                check_freeze(m, m, decision | {k: "wrong"}, hashes)
+        study = dict(stage="study", freeze=sha(packed(decision)), timeouts=decision["timeouts"])
+        check_freeze(study, m, decision, hashes)
+        with self.assertRaisesRegex(ValueError, "decisions differ"):
+            check_freeze(study | dict(timeouts={}), m, decision, hashes)
+
     def test_csv_check(self):
         with TemporaryDirectory() as td:
             folder = Path(td)
             table = {"obs.csv.gz": [dict(id="abc", count=2), dict(id="def", detail=[1, 2])]}
-            export(table, folder)
-            export(table, folder, True)
+            expected = export(table, folder)
+            self.assertEqual(expected, {"obs.csv.gz": sha((folder/"obs.csv.gz").read_bytes())})
+            self.assertEqual(export(table, folder, True), expected)
             with gzip.open(folder/"obs.csv.gz", "rt") as src:
                 rows = list(csv.DictReader(src))
                 self.assertEqual(rows[0]["count"], "2")
