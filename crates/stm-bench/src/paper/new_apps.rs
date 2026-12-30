@@ -1,1 +1,1 @@
-apps!(bayes, genome);
+apps!(bayes, genome, ssca2);
