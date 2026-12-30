@@ -1,0 +1,270 @@
+"""Generate publication tables exclusively from the released summaries."""
+import argparse
+import csv
+import gzip
+import json
+import math
+from collections import defaultdict
+from pathlib import Path
+
+from .schedule import APPS, FIGURES, NAMES, schedule
+from .stats import ratio, require
+
+NA = r"\na"
+
+
+def csv_rows(path):
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", newline="", encoding="utf-8") as src:
+        yield from csv.DictReader(src)
+
+
+def key(row):
+    return int(row["figure"]), row["app"], row["engine"], int(row["workers"])
+
+
+def by_key(path, comparison=False):
+    data = {}
+    for row in csv_rows(path):
+        k = key(row)
+        if comparison:
+            k += (row["contrast"],)
+        require(k not in data, f"duplicate table row {k}")
+        data[k] = row
+    return data
+
+
+def number(s):
+    if s in ("", None):
+        return None
+    x = float(s)
+    require(math.isfinite(x) and x >= 0, "invalid value")
+    return x
+
+
+def fmt(s, digits=2, factor=1):
+    v = number(s)
+    if v is None:
+        return NA
+    x = v * factor
+    unit = 10**-digits
+    if 0 < x < unit:
+        return f"$<{unit:.{digits}f}$"
+    return f"{x:.{digits}f}"
+
+
+def count(s):
+    return NA if s in ("", None) else f"{int(s):,}"
+
+
+def pct(s):
+    return fmt(s, 1, 100)
+
+
+def us(s):
+    return fmt(s, 3, .001)
+
+
+def tabular(header, rows, *, left=1, groups=0, bands=()):
+    n = len(header)
+    spec = "l"*left+"r"*(n-left)
+    lines = [r"\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}"+spec+r"@{}}", r"\toprule"]
+    if bands:
+        require(sum(size for size, _ in bands) == n-left, "column grouping")
+        labels, rules, pos = [""]*left, [], left+1
+        for size, label in bands:
+            labels.append(rf"\multicolumn{{{size}}}{{c}}{{{label}}}")
+            rules.append(rf"\cmidrule(lr){{{pos}-{pos+size-1}}}")
+            pos += size
+        lines.extend([" & ".join(labels)+r" \\", "".join(rules)])
+    lines.extend([" & ".join(header)+r" \\", r"\midrule"])
+    for i, row in enumerate(rows):
+        require(len(row) == n, "column count")
+        if i and groups and i % groups == 0:
+            lines.append(r"\addlinespace[2pt]")
+        lines.append(" & ".join(row)+r" \\")
+    return "\n".join([*lines, r"\bottomrule", r"\end{tabular*}", ""])
+
+
+def checked_inputs(data):
+    study = data/"study"
+    diag = data/"diagnostic"
+    env = json.loads((study/"environment.json").read_text())
+    diagnostic = json.loads((diag/"environment.json").read_text())
+    require(env["stage"] == "study" and diagnostic["stage"] == "diagnostic"
+            and env["revision"] == diagnostic["revision"] and env["binary"] != diagnostic["binary"],
+            "wrong study or diagnostic build")
+    decision = json.loads((study/"decision.json").read_text())
+    require(decision["build"] == env["binary"] and decision["schedule"] == env["schedule_sha256"]
+            and decision == json.loads((diag/"decision.json").read_text()),
+            "decisions do not match")
+    main = by_key(study/"summary.csv")
+    pairs = by_key(study/"comparisons.csv", comparison=True)
+    details = by_key(diag/"diagnostics.csv")
+    grid = {(f, a, e, p) for f, cases in FIGURES.items() for a in APPS for e, p in cases}
+    require(set(main) == grid and set(details) == {k for k in grid if k[0] in (6, 7)},
+            "wrong study grid")
+    valid = defaultdict(list)
+    for item, row in zip(schedule("study"), csv_rows(study/"observations.csv.gz"), strict=True):
+        require(row["id"] == item["id"] and key(row) == key(item)
+                and row["phase"] == item["phase"] and row["input_sha256"] == decision["inputs"][item["app"]],
+                "different schedule or inputs")
+        if row["phase"] == "study" and row["status"] == "complete":
+            valid[key(row)].append(int(row["requests"]))
+    for k, r in main.items():
+        n = len(valid[k])
+        require(int(r["planned"]) == n+int(r["incomplete"]) == 36 and int(r["complete"]) == n
+                and r["input_sha256"] == decision["inputs"][k[1]]
+                and (not n or sum(valid[k]) == int(r["requests"])), f"inconsistent totals {k}")
+    return main, pairs, details, valid
+
+
+def application_tables(main, pairs, valid):
+    traits, latency, memory, relative = [], [], [], []
+    for a in APPS:
+        name = NAMES[a]
+        ss, lock = (main[1, a, e, 7] for e in ("ss", "mutex"))
+        counts = valid[1, a, "ss", 7]
+        traits.append([name, count(ss["cells"]), count(ss["reads"]), count(ss["writes"]),
+                       count(min(counts, default=None)), count(max(counts, default=None)),
+                       count(ss.get("success_min")), count(ss.get("success_max"))])
+        latency.append([name, *(us(r.get(c)) for r in (ss, lock) for c in ("median", "p99", "p999")),
+                        fmt(ss.get("conflict_rate"), 2, 100), fmt(ss.get("attempts_per_completion"), 3),
+                        fmt(ss.get("limit_rate"), 1, 10**6)])
+        # All ratios have SS in the numerator. A value below one favors SS.
+        relative.append([name, *(fmt(pairs[1, a, e, p, "ss_over_engine"]["speedup"])
+                                 for e, p in FIGURES[1] if e != "ss")])
+        grouped, tl = (main[3, a, e, 7] for e in ("ss", "tl2"))
+        for c in ("groups", "covered", "reserved_bytes", "active_bytes", "active_reduction"):
+            require(ss[c] == grouped[c] == tl[c], f"different VG inference in {a}")
+        memory.append([name, *(count(grouped[c]) for c in
+                                ("groups", "covered", "reserved_bytes", "active_bytes")),
+                       fmt(grouped["active_reduction"], 2, 100),
+                       *(fmt(pairs[3, a, e, 7, "vg"]["speedup"], 3) for e in ("ss", "tl2"))])
+    return {
+        "traits": tabular(["アプリ", "共有セル", "$R$", "$W$", "要求最小", "要求最大",
+                           "成功最小", "成功最大"], traits),
+        "latency": tabular(["アプリ", "50", "99", "99.9", "50", "99", "99.9",
+                            r"競合\%", "試行", "上限"], latency,
+                           bands=((3, "SS-STM"), (3, "Mutex"), (3, "SS-STM"))),
+        "relative": tabular(["アプリ", "GL", "TL2", "NOrec", "DCTL", "DCOTL", "2PLSF", "MV",
+                             "Mutex"], relative),
+        "versions": tabular(["アプリ", "群数", "対象セル", "予約 B", "使用 B", r"削減\%", "SS", "TL2"],
+                             memory),
+    }
+
+
+def scaling_tables(main, pairs):
+    scaling, paired = [], []
+    for a in APPS:
+        for e in ("ss", "mutex"):
+            row = [NAMES[a] if e == "ss" else "", "SS" if e == "ss" else "Mutex"]
+            row.extend(fmt(main[2, a, e, p].get("median"), 2, 1e-6) for p in (1, 3, 5, 7))
+            for p in (3, 5, 7):
+                s = pairs[2, a, e, p, "scaling"]
+                row.extend([fmt(s["speedup"]), pct(s["efficiency"])])
+            scaling.append(row)
+        comparison = [pairs[2, a, "ss", p, "mutex_over_ss"] for p in (1, 3, 5, 7)]
+        last = comparison[-1]
+        paired.append([NAMES[a], *(fmt(r["speedup"], 3) for r in comparison),
+                       *(fmt(last[c], 3) for c in ("ratio_q1", "ratio_median", "ratio_q3")),
+                       f'{last["faster"]}/{last["ratio_pairs"]}'])
+    return {
+        "scaling": tabular(["アプリ", "方式", "$T_1$", "$T_3$", "$T_5$", "$T_7$",
+                            "$S_3$", "$E_3$", "$S_5$", "$E_5$", "$S_7$", "$E_7$"],
+                           scaling, left=2, groups=2,
+                           bands=((4, "完了時間 (ms)"), (2, "3並列"), (2, "5並列"), (2, "7並列"))),
+        "paired": tabular(["アプリ", "$p{=}1$", "$p{=}3$", "$p{=}5$", "$p{=}7$",
+                           "$Q_1$", "中央値", "$Q_3$", "SS短縮"], paired,
+                          bands=((4, "中央値の比"), (4, "7並列の反復別の比"))),
+    }
+
+
+def delegation_tables(main, pairs):
+    participation, outcome = [], []
+    for a in APPS:
+        name = NAMES[a]
+        for e in ("single", "multi"):
+            r = main[4, a, e, 7]
+            participation.append([name if e == "single" else "", e.title(),
+                                  *(pct(r.get(c+"_rate")) for c in
+                                    ("active", "eligible", "leaders", "members")),
+                                  count(r.get("entered")), count(r.get("exited")),
+                                  pct(r.get("alternate_rate")), fmt(r.get("group_size")),
+                                  us(r.get("mean_wait_ns"))])
+        t = [main[4, a, e, 7] for e in ("ss", "single", "multi")]
+        outcome.append([name, *(us(r.get("median")) for r in t), *(us(r.get("p99")) for r in t),
+                        *(fmt(pairs[5, a, e, 7, "direct_over_policy"]["speedup"], 3)
+                          for e in ("single", "multi")),
+                        fmt(pairs[5, a, "multi", 7, "single_over_multi"]["speedup"], 3)])
+    return {
+        "delegates": tabular(["アプリ", "構成", "参加", "可能", "担当", "加入", "開始", "退出",
+                              "追加", "組", "待ち"], participation, left=2, groups=2),
+        "handoff": tabular(["アプリ", "D", "S", "M", "D", "S", "M",
+                            "D/S", "D/M", "S/M"], outcome,
+                           bands=((3, "中央値"), (3, "p99"), (3, "完了時間比"))),
+    }
+
+
+def per_attempt(r, c):
+    return fmt(ratio(int(r[c]), int(r["attempts"])), 3)
+
+
+def specialization_tables(main, pairs, details):
+    speed, limit, application, work = [], [], [], []
+    for a in APPS:
+        name = NAMES[a]
+        speed.append([name, *(fmt(pairs[f, a, e, p, "specialization"]["speedup"], 3)
+                              for f in (6, 7) for e, p in FIGURES[f] if not e.endswith("-base"))])
+        limit.append([name, *(fmt(main[6, a, e, p].get("limit_rate"), 1, 10**6)
+                              for e, p in FIGURES[6])])
+        for family, e in (("SS", "ss-all"), ("TL2", "tl2-both")):
+            d = details[6, a, e, 7]
+            base = details[6, a, e.split("-")[0]+"-base", 7]
+            first = [name if family == "SS" else "", family]
+            application.append([*first, pct(d["pf_per_attempt"]) if family == "SS" else NA,
+                                pct(d["ro_per_attempt"]), pct(d["read_hit_rate"]),
+                                pct(d["write_hit_rate"]), per_attempt(d, "prefetched_words"),
+                                per_attempt(d, "unlogged_reads"), per_attempt(d, "self_validations")])
+            work.append([*first, *(per_attempt(r, c) for c in
+                                   ("rechecked_versions", "scans", "read_registrations")
+                                   for r in (base, d))])
+    return {
+        "speed": tabular(["アプリ", "PF", "RO", "RW", "両", "全", "RO", "RW", "両", "両", "全", "両"],
+                         speed, bands=((5, "SS-STM (7)"), (3, "TL2 (7)"), (2, "SS (1)"),
+                                       (1, "TL2 (1)"))),
+        "limit": tabular(["アプリ", "Base", "PF", "RO", "RW", "両", "全", "Base", "RO", "RW", "両"],
+                         limit, bands=((6, "SS-STM"), (4, "TL2"))),
+        "hits": tabular(["アプリ", "方式", "PF", "RO", "単読", "単書", "先読み語", "登録省略",
+                         "自己照合"], application, left=2, groups=2),
+        "work": tabular(["アプリ", "方式", "Base", "+", "Base", "+", "Base", "+"],
+                        work, left=2, groups=2,
+                        bands=((2, "既読版再検証"), (2, "ログ探索"), (2, "読取り登録"))),
+    }
+
+
+def render(data):
+    main, pairs, details, valid = checked_inputs(data)
+    return (application_tables(main, pairs, valid) | scaling_tables(main, pairs)
+            | delegation_tables(main, pairs) | specialization_tables(main, pairs, details))
+
+
+def run():
+    cli = argparse.ArgumentParser()
+    cli.add_argument("data", type=Path)
+    cli.add_argument("output", type=Path)
+    cli.add_argument("--check", action="store_true")
+    args = cli.parse_args()
+    tables = render(args.data)
+    if not args.check:
+        args.output.mkdir(parents=True, exist_ok=True)
+    for name, tex in tables.items():
+        path = args.output/(name+".tex")
+        if args.check:
+            require(path.read_text() == tex, f"different table {name}")
+        else:
+            path.write_text(tex)
+
+
+if __name__ == "__main__":
+    run()
