@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import subprocess
 from collections import defaultdict
 from pathlib import Path
@@ -21,8 +22,18 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def publish(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.parent.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        sync_directory(path.parent.parent)
     with NamedTemporaryFile(dir=path.parent, delete=False, prefix=".partial-") as tmp:
         tmp.write(data)
         tmp.flush()
@@ -32,11 +43,7 @@ def publish(path, data):
         os.link(tmp_path, path)
     finally:
         tmp_path.unlink()
-    fd = os.open(path.parent, os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    sync_directory(path.parent)
 
 
 def save(path, record):
@@ -54,21 +61,78 @@ def timing_summary(row):
     return (pooled([row], row["case"]["mode"]) if row["status"] == "complete" else {})
 
 
-def record_round(root, rec):
-    """Keep permanent clock evidence independent of disposable histograms."""
+def journal_files(root, folder):
+    directory = root/folder
+    require(not directory.is_symlink(), f"linked {folder} directory")
+    if not directory.exists():
+        return []
+    # Only the hard link to the canonical name commits a journal entry.
+    paths = []
+    for path in directory.iterdir():
+        if re.fullmatch(r"\.partial-[\w-]+", path.name):
+            continue
+        require(re.fullmatch(r"[0-9]{6}\.gz", path.name) and not path.is_symlink()
+                and path.is_file(), f"invalid {folder} file")
+        paths.append(path)
+    return sorted(paths)
+
+
+def pending_file(root):
+    # Only one issuer publishes rounds under the measurement lock.
+    paths = journal_files(root, "pending")
+    require(len(paths) <= 1, "multiple pending decisions")
+    return paths[0] if paths else None
+
+
+def split_round(rec):
     row = rec["row"]
     summary = timing_summary(row)
     h = row["hist"].copy()
     bins = h.pop("bins")
+    require("digest" not in h and "summary" not in rec and bool(bins) == bool(h["n"]),
+            "invalid unsplit round")
     if bins:
         h["digest"] = sha(packed(bins))
-        temp = root/"histograms"/(h["digest"]+".gz")
-        if temp.exists():
-            require(packed(read(temp)) == packed(bins), "different histogram under the same name")
-        else:
-            save(temp, bins)
-    save(root/"rounds"/f'{rec["ordinal"]:06}.gz',
-         rec | dict(row=row | dict(hist=h), summary=summary))
+    return rec | dict(row=row | dict(hist=h), summary=summary), bins
+
+
+def finish_pending(root, pending, permanent, bins):
+    """Publish both parts durably before forgetting the full decision."""
+    path = root/"rounds"/pending.name
+    digest = permanent["row"]["hist"]["digest"]
+    temp = root/"histograms"/(digest+".gz")
+    for part in (path, temp):
+        require(not part.parent.is_symlink() and not part.is_symlink(), "linked journal file")
+    if path.exists():
+        require(packed(read(path)) == packed(permanent), "different existing round")
+        require(temp.exists(), "missing published histogram")
+        sync_directory(path.parent)
+    if temp.exists():
+        require(packed(read(temp)) == packed(bins), "different histogram under the same name")
+        sync_directory(temp.parent)
+    else:
+        save(temp, bins)
+    if not path.exists():
+        save(path, permanent)
+    pending.unlink()
+    sync_directory(pending.parent)
+
+
+def record_round(root, rec):
+    """Journal the full decision before publishing a disposable histogram."""
+    ordinal = rec["ordinal"]
+    require(type(ordinal) is int and 0 <= ordinal < 10**6, "invalid ordinal")
+    name = f"{ordinal:06}.gz"
+    require(not (root/"seal.gz").exists(), "finalized series")
+    require(pending_file(root) is None, "unresolved pending decision")
+    require(not (root/"rounds"/name).exists(), "round already exists")
+    permanent, bins = split_round(rec)
+    if not bins:
+        save(root/"rounds"/name, permanent)
+        return
+    pending = root/"pending"/name
+    save(pending, rec)
+    finish_pending(root, pending, permanent, bins)
 
 
 def restore_round(root, rec):
@@ -178,25 +242,50 @@ def check_decision(item, row):
 
 def inspect(root, binary=None, *, complete=True, retain=True):
     """Only a committed prefix is legal. Keep all invalid attempts."""
+    require(pending_file(root) is None, "unresolved pending decision")
+    return _inspect(root, binary, read(root/"manifest.gz"), complete, retain, None)
+
+
+def resume(root, binary, manifest):
+    """Only the runner holding the measurement lock may complete publication."""
+    pending = pending_file(root)
+    if not (root/"manifest.gz").exists():
+        require(pending is None, "pending decision without manifest")
+        save(root/"manifest.gz", manifest)
+    m = read(root/"manifest.gz")
+    require(packed(m) == packed(manifest), "changed campaign")
+    require(pending is None or m.get("format") == 2, "unsupported pending format")
+    return _inspect(root, binary, m, False, False, pending)
+
+
+def _inspect(root, binary, m, complete, retain, pending):
     require(not (root/"seal.gz").exists(), "finalized series, use the published tables")
-    m = read(root / "manifest.gz")
     plan = schedule(m["stage"])
     require(m["plan"] == plan, "different schedule")
     series = sha(packed(m))
     hashes = dict(m["inputs"])
     sessions = {}
     records, invalid = {}, defaultdict(list)
-    paths = sorted((root / "rounds").glob("*.gz"))
+    histograms = set()
+    paths = journal_files(root, "rounds")
+    if pending is not None:
+        # A crash may also leave the last round fully published. Compare it
+        # against the pending decision before removing the latter.
+        if paths and paths[-1].name == pending.name:
+            paths.pop()
+        paths.append(pending)
     batch, batch_bytes = [], 0
     invalid_session = None
     for ordinal, path in enumerate(paths):
         rec = read(path)
-        require(rec["ordinal"] == ordinal and path.name == f"{ordinal:06}.gz",
+        require(type(rec["ordinal"]) is int and rec["ordinal"] == ordinal
+                and path.name == f"{ordinal:06}.gz",
                 "missing or duplicate execution")
         index = len(records)
         require(index < len(plan) and rec["item"] == plan[index]
                 and rec["series"] == series, "different measurement")
         session = rec["session"]
+        require(re.fullmatch("[0-9a-f]{64}", session), "invalid session name")
         require(session != invalid_session, "missing recalibration")
         if session not in sessions:
             data = read(root / "sessions" / f"{session}.gz")
@@ -210,13 +299,24 @@ def inspect(root, binary=None, *, complete=True, retain=True):
                         "failed session postflight")
             sessions[session] = data
         row, item = rec["row"], rec["item"]
-        if m.get("format") == 2:
+        if path == pending:
+            permanent, bins = split_round(rec)
+            require(bins, "pending decision without histogram")
+            histograms.add(permanent["row"]["hist"]["digest"]+".gz")
+        elif m.get("format") == 2:
+            if "digest" in row["hist"]:
+                histograms.add(row["hist"]["digest"]+".gz")
             restore_round(root, rec)
-        require(rec["attempt"] == len(invalid[index])+1 <= 4, "retake bound")
+        require(type(rec["attempt"]) is int and rec["attempt"] == len(invalid[index])+1 <= 4,
+                "retake bound")
         validate(row, specification(item, m), m["stage"] == "diagnostic",
                  initial_series=m.get("build", {}).get("binary") ==
                  "e5c8899f905dba8b3f495f748120a1582ad78b60333736f6c4cb2ff062bc8a67")
         remember(hashes, row)
+        if path == pending:
+            # Preserve even terminal decisions before applying retake rules.
+            sync_directory(pending.parent)
+            finish_pending(root, pending, permanent, bins)
         check_decision(item, row)
         if row["status"] == "environment":
             invalid[index].append(row["clock_error"])
@@ -235,6 +335,12 @@ def inspect(root, binary=None, *, complete=True, retain=True):
         records[index] = rec if retain else None
     if binary:
         replay(binary, batch)
+    if m.get("format") == 2:
+        directory = root/"histograms"
+        require(not directory.is_symlink(), "linked histogram directory")
+        for path in directory.glob("*.gz"):
+            require(not path.is_symlink() and path.name in histograms,
+                    f"unrecognized histogram {path}")
     if complete:
         require(len(records) == len(plan), f"incomplete: {len(records)}/{len(plan)}")
     return m, records, invalid, hashes

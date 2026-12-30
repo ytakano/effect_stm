@@ -15,7 +15,7 @@ import time
 
 from bench import hx90, hx90_snapshot
 from . import inputs
-from .archive import (check_decision, inspect, packed, read, record_round, remember, save, sha,
+from .archive import (check_decision, inspect, packed, read, record_round, remember, resume, save, sha,
                       specification)
 from .audit import command, executable, identity
 from .schedule import APPS, schedule
@@ -182,11 +182,7 @@ def setup(base, stage):
         m.update(inputs=settings["inputs"], timeouts=settings["timeouts"], freeze=sha(packed(settings)))
     elif stage == "smoke":
         m["timeouts"] = {a+"-"+mode: 300 for a in APPS for mode in ("task", "tx")}
-    root = base/stage
-    if not (root/"manifest.gz").exists():
-        save(root/"manifest.gz", m)
-    previous, records, invalid, hashes = inspect(root, binary, complete=False, retain=False)
-    require(previous == m, "changed campaign")
+    _, records, invalid, hashes = resume(base/stage, binary, m)
     return binary, m, records, invalid, hashes
 
 

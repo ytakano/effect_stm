@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from . import runner
+from . import archive, runner
 from .archive import (check_decision, clock_summary, inspect, packed, read, record_round,
                       restore_round, save, sha, specification)
 from .runner import KernelMonitor, decide, frequencies, health
@@ -15,12 +15,17 @@ from .test_stats import row
 from .verify import COUNT_KEYS, full_size, validate
 
 
-class Journal(unittest.TestCase):
+class JournalFixture(unittest.TestCase):
+    version = 1
+
     def setUp(self):
         td = TemporaryDirectory()
         self.addCleanup(td.cleanup)
         self.root = Path(td.name)
         m = dict(stage="smoke", plan=schedule("smoke"), timeouts={}, inputs={})
+        if self.version == 2:
+            m["format"] = 2
+        self.manifest = m
         first = m["plan"][0]
         self.assertEqual(first["engine"], "dcotl")
         save(self.root/"manifest.gz", m)
@@ -39,6 +44,163 @@ class Journal(unittest.TestCase):
                                    layout=dict(id="dcotl-bounded-64", cells=4, store_bytes=48,
                                                reads=2, writes=1, pf=False, ro=False, rw=False)))
 
+
+class Recovery(JournalFixture):
+    version = 2
+
+    def setUp(self):
+        super().setUp()
+        self.pending = self.root/"pending"/"000000.gz"
+        self.published = self.root/"rounds"/"000000.gz"
+
+    def recover(self):
+        return archive.resume(self.root, None, self.manifest)
+
+    def test_no_histogram_until_pending_is_durable(self):
+        with patch.object(archive, "save", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                record_round(self.root, self.round)
+        self.assertFalse((self.root/"histograms").exists())
+        self.assertFalse(self.published.exists())
+        self.assertEqual(self.recover()[1], {})
+
+    def test_crashes_after_each_publication_and_idempotent_recovery(self):
+        def interrupt(path, data):
+            save(path, data)
+            raise InterruptedError(path.parent.name)
+
+        with patch.object(archive, "save", side_effect=interrupt):
+            with self.assertRaisesRegex(InterruptedError, "pending"):
+                record_round(self.root, self.round)
+            self.assertEqual(packed(read(self.pending)), packed(self.round))
+            self.assertFalse((self.root/"histograms").exists())
+            with self.assertRaisesRegex(ValueError, "unresolved"):
+                inspect(self.root, complete=False)
+            with self.assertRaisesRegex(InterruptedError, "histograms"):
+                self.recover()
+            self.assertFalse(self.published.exists())
+            with self.assertRaisesRegex(InterruptedError, "rounds"):
+                self.recover()
+            original = self.published.read_bytes()
+            with self.assertRaisesRegex(ValueError, "unresolved"):
+                inspect(self.root, complete=False)
+
+        for _ in range(2):
+            self.assertEqual(self.recover()[1], {0: None})
+            self.assertFalse(self.pending.exists())
+            self.assertEqual(self.published.read_bytes(), original)
+        self.assertEqual(len(list((self.root/"histograms").glob("*.gz"))), 1)
+        restored = inspect(self.root, complete=False)[1][0]
+        self.assertEqual(packed(restored["row"]["hist"]), packed(self.round["row"]["hist"]))
+
+    def test_recover_invalid_measurement_before_retake(self):
+        invalid = deepcopy(self.round)
+        invalid["row"].update(status="environment", clock_error="uncheckable: wide")
+        save(self.pending, invalid)
+        _, records, failed, _ = self.recover()
+        self.assertEqual(records, {})
+        self.assertEqual(failed[0], ["uncheckable: wide"])
+        original = self.published.read_bytes()
+        session = dict(series=self.round["series"], calibration=[], watchdog="new")
+        sid = sha(packed(session))
+        save(self.root/"sessions"/f"{sid}.gz", session)
+        retry = self.round | dict(ordinal=1, attempt=2, session=sid)
+        retry["row"].update(row(*range(2, 9)))
+        save(self.pending.with_name("000001.gz"), retry)
+        _, records, failed, _ = self.recover()
+        self.assertEqual(records, {0: None})
+        self.assertEqual(failed[0], ["uncheckable: wide"])
+        self.assertEqual(self.published.read_bytes(), original)
+        self.assertEqual(len(list((self.root/"histograms").glob("*.gz"))), 2)
+
+    def test_recover_terminal_decision_without_automatic_retake(self):
+        self.round["row"].update(status="environment", clock_error="postflight changed")
+        save(self.pending, self.round)
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "investigate"):
+                self.recover()
+            self.assertFalse(self.pending.exists())
+            self.assertEqual(read(self.published)["row"]["clock_error"], "postflight changed")
+
+    def test_timeout_with_samples_survives_publication_failure(self):
+        self.round["row"].update(status="timeout", work_status="timeout",
+                                 elapsed_ns=3600*10**9)
+        save(self.pending, self.round)
+        self.assertEqual(self.recover()[1], {0: None})
+        self.assertFalse(self.pending.exists())
+        restored = inspect(self.root, complete=False)[1][0]
+        self.assertEqual(restored["summary"], {})
+        self.assertEqual(restored["row"]["status"], "timeout")
+        self.assertEqual(restored["row"]["hist"]["n"], 7)
+
+    def test_wrong_manifest_filename_ordinal_or_series_cannot_publish(self):
+        save(self.pending, self.round)
+        with self.assertRaisesRegex(ValueError, "changed campaign"):
+            archive.resume(self.root, None, self.manifest | dict(inputs={"new": "hash"}))
+        self.assertTrue(self.pending.exists())
+        self.pending.unlink()
+        for name, override, error in [
+                ("0.gz", {}, "invalid pending file"),
+                ("000001.gz", {"ordinal": 1}, "missing or duplicate"),
+                ("000000.gz", {"ordinal": False}, "missing or duplicate"),
+                ("000000.gz", {"series": "0"*64}, "different measurement"),
+                ("000000.gz", {"item": self.manifest["plan"][1]}, "different measurement"),
+                ("000000.gz", {"session": "../other"}, "invalid session"),
+                ("000000.gz", {"attempt": 2}, "retake bound")]:
+            with self.subTest(name=name, error=error):
+                path = self.pending.with_name(name)
+                save(path, self.round | override)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.recover()
+                self.assertFalse(self.published.exists())
+                self.assertFalse((self.root/"histograms").exists())
+                path.unlink()
+
+    def test_corrupt_or_conflicting_publication_is_not_replaced(self):
+        record_round(self.root, self.round)
+        original = self.published.read_bytes()
+        save(self.pending, self.round | dict(wall_ns=9))
+        with self.assertRaisesRegex(ValueError, "different existing round"):
+            self.recover()
+        self.assertEqual(self.published.read_bytes(), original)
+        self.pending.unlink()
+        save(self.pending, self.round)
+        temp, = (self.root/"histograms").glob("*.gz")
+        temp.unlink()
+        save(temp, [[1, 7]])
+        with self.assertRaisesRegex(ValueError, "different histogram"):
+            self.recover()
+        self.assertEqual(read(temp), [[1, 7]])
+        raw = gzip.decompress(self.pending.read_bytes())
+        self.pending.write_bytes(gzip.compress(raw+b" "))
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            self.recover()
+        self.assertTrue(self.pending.exists())
+        self.assertEqual(self.published.read_bytes(), original)
+
+    def test_multiple_pending_decisions_or_a_damaged_committed_round_block_recovery(self):
+        record_round(self.root, self.round)
+        save(self.pending, self.round)
+        duplicate = self.pending.with_name("000001.gz")
+        save(duplicate, self.round | dict(ordinal=1))
+        with self.assertRaisesRegex(ValueError, "multiple pending"):
+            self.recover()
+        duplicate.unlink()
+        raw = gzip.decompress(self.published.read_bytes())
+        self.published.write_bytes(gzip.compress(raw+b" "))
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            self.recover()
+        self.assertTrue(self.pending.exists())
+
+    def test_unknown_histogram_is_never_discarded(self):
+        extra = self.root/"histograms"/"unexpected.gz"
+        save(extra, [[0, 1]])
+        with self.assertRaisesRegex(ValueError, "unrecognized histogram"):
+            self.recover()
+        self.assertEqual(read(extra), [[0, 1]])
+
+
+class Journal(JournalFixture):
     def append(self, rec):
         save(self.root/"rounds"/f'{rec["ordinal"]:06}.gz', rec)
 
