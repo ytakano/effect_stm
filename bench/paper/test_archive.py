@@ -12,7 +12,7 @@ from .archive import (check_decision, clock_summary, inspect, packed, read, reco
 from .runner import KernelMonitor, decide, frequencies, health
 from .schedule import schedule
 from .test_stats import row
-from .verify import COUNT_KEYS, full_size, validate
+from .verify import COUNT_KEYS, full_size, labyrinth_requests, validate
 
 
 class JournalFixture(unittest.TestCase):
@@ -475,3 +475,27 @@ class Journal(JournalFixture):
                                                bad=0, min_angle=14.9)))
         self.assertFalse(full_size("kmeans", dict(units=65536, points=65536, counts=[65536],
                                                  clusters=15, changes=[1])))
+
+    def test_labyrinth_distinguishes_grid_copies_from_reservations_and_transfers(self):
+        for smoke, jobs, copies in [(True, 96, 12), (False, 512, 7168)]:
+            d = dict(units=jobs, searches=jobs+3, reroutes=3, success=jobs-2, no_route=2,
+                     max_candidate_runs=9)
+            kinds = dict(pop=jobs+7, copy_grid=(jobs+3)*copies, stage=2*jobs, reserve=jobs+1,
+                         publish=7)
+            total = sum(kinds.values())
+            # The previous binary had a higher read bound and no per-kind breakdown.
+            labyrinth_requests(d, 7, smoke, total, 4096)
+            with self.assertRaisesRegex(ValueError, "request counts"):
+                labyrinth_requests(d, 7, smoke, total, 3072)
+            d["request_counts"] = kinds
+            labyrinth_requests(d, 7, smoke, total, 3072)
+            for bad in [dict(kinds, reserve=jobs, stage=2*jobs+1), dict(kinds, copy_grid=copies),
+                        dict(kinds, publish=7.0), dict(kinds, extra=0)]:
+                with self.assertRaisesRegex(ValueError, "request counts"):
+                    labyrinth_requests(dict(d, request_counts=bad), 7, smoke, total, 3072)
+            with self.assertRaisesRegex(ValueError, "transfers"):
+                labyrinth_requests(d, 7, smoke, total - 2*jobs + 2, 3072)
+            with self.assertRaisesRegex(ValueError, "transfers"):
+                labyrinth_requests(d, 7, smoke, total + jobs + 4, 3072)
+            with self.assertRaisesRegex(ValueError, "invalid Labyrinth work"):
+                labyrinth_requests(dict(d, searches=jobs+2), 7, smoke, total, 3072)

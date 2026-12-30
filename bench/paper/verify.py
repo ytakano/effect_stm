@@ -46,6 +46,30 @@ def full_size(app, d):
     return False
 
 
+def labyrinth_requests(details, workers, smoke, requests, reads):
+    """Reconstruct the fixed request counts and bound the variable path transfers."""
+    jobs, copies = (96, 12) if smoke else (512, 7168)
+    n = details["searches"]
+    largest = details["max_candidate_runs"]
+    require(all(type(details[k]) is int and details[k] >= 0 for k in
+                ("units", "searches", "reroutes", "success", "no_route", "max_candidate_runs"))
+            and details["units"] == details["success"] + details["no_route"] == jobs
+            and jobs <= n == jobs + details["reroutes"] <= jobs**2 and largest <= 1024,
+            "invalid Labyrinth work")
+    # Each worker also observes the empty queue once and publishes once.
+    known = dict(pop=jobs+workers, copy_grid=n*copies, reserve=n-details["no_route"],
+                 publish=workers)
+    blocks = requests - sum(known.values())
+    most = (largest + 3)//4
+    require(most <= blocks <= known["reserve"]*most, "invalid Labyrinth transfers")
+    if "request_counts" not in details and reads == 4096:
+        # Archived two-pass binaries predate the private candidate buffer.
+        return
+    reported = details.get("request_counts")
+    require(isinstance(reported, dict) and all(type(x) is int for x in reported.values())
+            and reported == dict(known, stage=blocks), "incorrect Labyrinth request counts")
+
+
 def configuration(row, engine, diagnostic):
     layout = row["layout"]
     require(row["diagnostic_build"] is diagnostic, "wrong binary type")
@@ -146,6 +170,9 @@ def validate(row, spec, diagnostic=False, *, initial_series=False):
         require(counts["requests"] > 0 and d["units"] > 0 and 0 <= d["success"] <= d["units"]+extra,
                 "inconsistent workload")
         require(spec["smoke"] or full_size(spec["app"], d), "incomplete ++ input")
+        if spec["app"] == "labyrinth":
+            labyrinth_requests(d, spec["workers"], spec["smoke"], counts["requests"],
+                               row["layout"]["reads"])
     histogram(row["hist"])
     require(row["hist"]["n"] == (counts["completed"] if tx else 0), "latency coverage")
     require(len(row["diagnostics"]) == (spec["workers"] if diagnostic else 0),
