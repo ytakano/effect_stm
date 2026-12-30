@@ -199,10 +199,127 @@ fn main() -> Result<(), Failure> {
   第2引数には1〜32,768の整数リテラルを指定する。ループに入るたびに `u32` 式 `count` を一度評価し、
   0なら本体を実行せず、上限を超えると `Failure::Stm(Fault::OutOfBounds)` で試行全体を中止する。
   各反復の添字 `i` は0から始まる `u32` で、本体内の変数とともにその反復でのみ使える。
-  動的回数では `let mut` による値の引継ぎや `break` は使えない。固定・動的とも反復は入れ子にできない。
   本体の `if` から `return` すると、その取引または補助関数が終了する。
   [2回の走査と早期終了の例](../crates/stm-conformance/tests/shared_model.rs)では、全件を確認してから書き込む。
-  動的回数の本体は一度だけ生成し、命令予算には入口で1、各反復で添字の1と本体の費用を上限回数まで含める。
+
+### 反復間で値を引き継ぐ
+
+直前の `let mut` で引継ぎ変数を1個宣言し、継続する反復の末尾で必ず1回代入する。
+動的反復では型は `u32` に限る。0回なら初期値のまま、競合で再試行すると初期化からやり直す。
+`if 条件 { break; }` は最も内側の動的反復を抜ける。その反復の末尾の代入を行わず、
+現在の引継ぎ値とそれまでの仮書込みを保ってループの後へ進む。後で取引を中止すれば仮書込みも破棄する。
+
+```rust
+use effect_stm::prelude::*;
+
+stm_module! {
+    pub mod chain {
+        pub shared { prev: [u32; 5] = [0, 0, 1, 2, 3] }
+        pub transaction ancestor(end: u32, distance: u32) -> u32 {
+            let mut cursor = end;
+            for i in 0..bounded(distance, 32768) {
+                if cursor == 0 { break; }
+                cursor = read(prev[cursor]);
+            }
+            cursor
+        }
+    }
+}
+
+fn main() -> Result<(), Failure> {
+    let db = chain::new()?;
+    let mut worker = db.worker();
+    assert_eq!(worker.ancestor(4, 0)?, 4);
+    assert_eq!(worker.ancestor(4, 2)?, 2);
+    assert_eq!(worker.ancestor(4, 32768)?, 0);
+    Ok(())
+}
+```
+
+固定×固定、固定×動的、動的×固定、動的×動的のいずれも2段まで入れ子にできる。
+固定反復は展開後も取引全体で静的な命令数256、レジスタの成分数64の範囲に収める。
+例えば固定32回の中に固定32回を置くと、添字だけで命令数の上限を超える。
+添字と引継ぎ変数には別々の名前を付ける。内側に入るたびに初期値と回数を評価する。
+`break` は固定反復の本体からは使えず、補助関数や `or_else` の枝をまたいで外側に出ることもできない。
+[主鎖と隣接サイトの走査](../crates/stm-conformance/tests/shared_loops.rs)では内側が終了しても外側は続く。
+
+動的反復の本体と一時領域は反復間で再利用する。命令予算には入口の1、各反復の添字の1と本体の費用を
+上限回数まで含める。`break` の判定は条件式に加えて1を使う。引継ぎの代入は右辺の費用だけを使う。
+`K`、`READ_BOUND`、`WRITE_BOUND` は早く終了することを仮定せず内側の上限も含めて検査する。
+
+### 試行だけに使う作業領域
+
+取引の先頭に `local { 名前: 型, ... }` を1回だけ置ける。次の例は始点からたどれる頂点を数える。
+0、1、2 は閉路を構成し、3 は孤立している。同じ頂点を二度キューに入れない。
+
+```rust
+use effect_stm::prelude::*;
+
+stm_module! {
+    pub mod graph {
+        pub shared { edges: [u32; 4] = [6, 5, 3, 0] }
+        pub transaction reachable(start: u32, limit: u32) -> u32 {
+            local { queue: Queue<u32, 4>, visited: BitSet<4> }
+            visited.insert(start);
+            queue.push_back(start);
+            let mut count = 0;
+            for i in 0..bounded(limit, 4) {
+                if queue.is_empty() { break; }
+                let row = read(edges[queue.pop_front()]);
+                for j in 0..4 {
+                    if (row & (1 << j)) != 0 {
+                        if visited.insert(j) { queue.push_back(j); }
+                    }
+                }
+                count = count + 1;
+            }
+            count
+        }
+    }
+}
+
+fn main() -> Result<(), Failure> {
+    let db = graph::new()?;
+    let mut worker = db.worker();
+    assert_eq!(graph::LOCAL_WORDS, 7);
+    assert_eq!(worker.reachable(0, 2), Err(Failure::Limit));
+    assert_eq!(worker.reachable(0, 4)?, 3);
+    assert_eq!(worker.reachable(3, 1)?, 1);
+    Ok(())
+}
+```
+
+すべて固定容量で、`N` は正の整数リテラル。1語は4バイトである。次表の固定費は各試行の
+初期化と、必要なら成功直前の残件検査の分で、入口でまとめて命令予算から差し引く。
+
+| 型 | 操作 | 語数 | 固定費 |
+|---|---|---:|---:|
+| `Queue<u32, N>` | `push_back(x)`、`pop_front()`、`len()`、`is_empty()`、`clear()` | N + 2 | 3 |
+| `Stack<u32, N>` | `push(x)`、`pop()`、`len()`、`is_empty()`、`clear()` | N + 1 | 2 |
+| `Vec<u32, N>` | Stack の操作と `get(i)`、`set(i, x)` | N + 1 | 1 |
+| `[u32; N]` | `get(i)`、`set(i, x)`、`len()` | N | N |
+| `BitSet<N>` | `contains(i)`、`insert(i)`、`remove(i)` | ⌈N/32⌉ | ⌈N/32⌉ |
+
+- 各操作は引数の評価に加えて1を使い、共有の読取・書込ログには記録しない。
+  添字、値、長さは `u32`。ビット番号は0から始まり、`insert` と `remove` は値が変化したときに `true` を返す。
+  共有グラフには引き続き `read` と `write` を使う。自身の仮書込みを読め、他ワーカーの更新は通常どおり検証される。
+- キューとスタックは未処理の作業を表す。通常終了でも早期 `return` でも、要素が残れば
+  `Failure::Limit` で試行を中止する。到達を確認して探索を打ち切る場合は明示的に `clear()` する。
+  結果の ID 列をためる `Vec` は非空でも終了できる。
+- 容量を超える追加は `Failure::Full`、空からの取り出しは `Failure::Empty`、
+  範囲外は `Failure::Stm(Fault::OutOfBounds)`。配列は当初から長さ N で全要素が0、
+  `Vec` は空から始まり `get` と `set` の添字は現在の長さ未満に限る。
+- 1取引で最大32個、合計65,536語まで使える。`local` を使うモジュールでは取引ごとの `LOCAL_WORDS` の最大値がモジュールの
+  `LOCAL_WORDS` である。これだけの領域をワーカーの `Context` に埋め込む。
+  スタックに置く場合は、ログ、アラインメント、関数の一時領域も含めてサイズを確認する。
+- 物理領域は再利用し、論理状態は競合、明示中止、条件待ち、委譲を含め毎試行で初期化する。
+  長さで無効化した要素は物理的には消去しない。作業領域の配列は非公開で、
+  ローカルな容器自身や内部参照を引数、共有値、戻り値にすることはできない。
+  操作結果の値は取引内で使える。`or_else` は補助関数を介した場合も `local` と同じ取引では使えない。
+
+[辺を削除した後の到達判定](../crates/stm-conformance/tests/shared_search.rs)、
+[最短距離の計算・連結成分の付け替え](../crates/stm-workloads/src/search.rs)、
+[初期化時間とピークメモリの実測](shared_search_validation.md)も参照。
 
 ## 8・16ビット整数
 
@@ -589,6 +706,8 @@ assert_eq!((run.user.result, run.user.role), (Ok(1), Role::Solo));
 - `Context<B>` の読取・書込容量はモジュール内でそれぞれ最大の `READ_BOUND` と `WRITE_BOUND`。
   ワーカー数 P に対するログ領域は O(P×(R+W))。計測などで `Context<B,R,W>` と明記するときは、
   実行する全取引の上限を満たすことを確認する。管理取引には `growth_bounds()`、`trim_bounds(k)` を使う。
+- `local` があれば、上記のログとは別に全ワーカーで 4×P×`LOCAL_WORDS` バイトの配列を持つ。
+  [型ごとの語数と初期化費用](#試行だけに使う作業領域)を参照。
 - 直接実行の `worker()` は各取引の `K`、委譲版はモジュール内の最大 `K` を命令予算にする。`Policy::max_attempts` の命令予算は初期値が256で、
   取引の `K` 以上なら逐次の残量検査を省き、未満なら実行経路に従って消費する。
   `run_metered` は常に残量を検査する。`TEMP_WORDS` は値変換、レジスタ、分岐の退避領域の保守的な語数で、

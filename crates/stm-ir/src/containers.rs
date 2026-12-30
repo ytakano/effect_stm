@@ -2,7 +2,9 @@
 //! A field is identified by its declaration index. No instruction accepts a
 //! raw offset or a runtime field handle.
 use crate::{CompareOp, Comparison, Definitions, MAX_CELLS, Type, Value};
+mod local;
 mod shared;
+pub use local::{Local, LocalLayout, LocalMethod, MAX_LOCAL_WORDS};
 mod verify;
 pub use crate::hash::container_program_hash as program_hash;
 pub use shared::{Shared, SharedLayout};
@@ -452,6 +454,20 @@ impl Binary {
 #[derive(Debug)]
 pub enum Step {
     Param(usize),
+    /// The only legal position is immediately after all transaction parameters.
+    LocalDecl(Vec<Local>),
+    /// Local identifiers are declaration ordinals, independent of SSA registers.
+    LocalOp {
+        local: usize,
+        method: LocalMethod,
+        operand: Option<usize>,
+    },
+    /// Mutate an existing element after evaluating index and value in order.
+    LocalSet {
+        local: usize,
+        index: usize,
+        value: usize,
+    },
     Literal(Value),
     Call(Operation, Vec<usize>),
     Binary(Binary, usize, usize),
@@ -479,6 +495,18 @@ pub enum Step {
         limit: u32,
         body: Vec<Step>,
     },
+    /// Extend the outer registers with the current u32 carry, then the
+    /// u32 index. Read initial outside the loop, next at body fallthrough.
+    /// The result reuses the carry register, even for zero iterations.
+    RepeatCarry {
+        count: usize,
+        limit: u32,
+        initial: usize,
+        next: usize,
+        body: Vec<Step>,
+    },
+    /// Leave the innermost loop without taking its back edge.
+    BreakIf(usize),
     Inline {
         body: Vec<Step>,
         output: Ty,
@@ -506,4 +534,14 @@ pub enum Step {
     Abort(usize),
     Retry,
     Return(usize),
+}
+
+impl Step {
+    /// Source registers of the initial and next values of a retained carry.
+    pub fn carry(&self) -> Option<(usize, usize)> {
+        match *self {
+            Self::RepeatCarry { initial, next, .. } => Some((initial, next)),
+            _ => None,
+        }
+    }
 }
