@@ -1,1 +1,1 @@
-apps!(intruder, kmeans, labyrinth);
+apps!(intruder, kmeans, labyrinth, vacation);
