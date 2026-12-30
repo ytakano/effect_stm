@@ -1,0 +1,58 @@
+import unittest
+from collections import Counter
+from .stats import counters, histogram, index, interval, paired, pooled
+
+
+def row(*ns):
+    bins = Counter(index(t) for t in ns)
+    return {"hist": dict(n=len(ns), sum=sum(ns), min=min(ns, default=None),
+                         max=max(ns, default=None), bins=sorted(bins.items())),
+            "elapsed_ns": max(ns, default=1)}
+
+
+class Tests(unittest.TestCase):
+    def test_all_bit_boundaries(self):
+        for exponent in range(64):
+            for x in (2**exponent-1, 2**exponent, 2**(exponent+1)-1):
+                i = index(x)
+                a, b = interval(i)
+                self.assertLessEqual(a, x)
+                self.assertLessEqual(x, b)
+                self.assertEqual(index(a), i)
+                self.assertEqual(index(b), i)
+                self.assertLessEqual(b-a, a/256)
+        self.assertEqual(interval(index(511)), (511, 511))
+        self.assertEqual(interval(index(513)), (512, 513))
+
+    def test_tukey_outliers_and_type_7(self):
+        for mode in ("tx", "task"):
+            s = pooled([row(x) for x in [1, 2, 3, 4, 100]], mode)
+            self.assertEqual((s["q1"], s["median"], s["q3"]), (2, 3, 4))
+            self.assertEqual((s["lower"], s["upper"], s["outliers"]), (1, 4, 1))
+            self.assertEqual((s["mean"], s["p95"]), (22, 80.8))
+        self.assertEqual(pooled([row(1, 2, 3, 4)], "tx")["q1"], 1.75)
+        self.assertEqual(pooled([row(513)], "tx")["median"], 513)
+
+    def test_weighted_pooling_and_unpaired_loss(self):
+        a = {1: row(1, 1, 1, 1), 2: row(99), 3: row(80, 80)}
+        b = {1: row(2), 2: row(2), 4: row(4)}
+        self.assertEqual(paired(a, b, "tx")["speedup"], .5)
+        self.assertEqual(paired(a, b, "task")["speedup"], 25)
+        self.assertEqual(paired(a, b, "tx")["pairs"], 2)
+        self.assertIsNone(paired({}, b, "task")["speedup"])
+        self.assertNotIn("median", pooled([row()], "tx"))
+
+    def test_reject_corruption(self):
+        h = row(20, 50)["hist"]
+        for change in (dict(n=4), dict(sum=0), dict(min=12), dict(bins=[(20, 1), (20, 1)])):
+            with self.assertRaises(ValueError):
+                histogram(h | change)
+
+    def test_denominators(self):
+        w = dict(requests=10, completed=10, calls=12, limits=2, hit_limit=1, members=2,
+                 eligible=3, leaders=1, batches=1, followers=2, alternate_cas=2, alternate_join=1)
+        r = counters([{"workers": [w, w]}], "multi", "tx")
+        self.assertEqual((r["limit_rate"], r["eligible_rate"], r["members_rate"]), (.1, .25, 1/6))
+        self.assertEqual((r["alternate_rate"], r["group_size"]), (.5, 3))
+        self.assertIsNone(r["mean_wait_ns"])
+        self.assertNotIn("limit_rate", counters([{"workers": [w]}], "mutex", "task"))
