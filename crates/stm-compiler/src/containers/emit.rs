@@ -833,14 +833,28 @@ fn attempt_hooks(tx: &Transaction, store: &Store, rt: &TokenStream) -> (TokenStr
     (quote!(#hints), finish)
 }
 
-// Nested calls and control flow disqualify the entire transaction, so
-// these methods can only be selected for a single straight-line read.
+fn word_setup(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::Param(_)
+            | Step::Literal(_)
+            | Step::Binary(..)
+            | Step::Not(_)
+            | Step::Neg(_)
+            | Step::Cast(..)
+            | Step::Index { .. }
+    )
+}
+
+// A guard may end the attempt. One non-nested branch can skip the only
+// write. Reject all other branches, loops and nested calls.
 fn word_access(tx: &Transaction, store: &Store, shared: bool) -> WordAccess {
     let mut found = false;
+    let mut conditional = false;
     // The log bound is capped at the store size. Count actual operations
     // so repeated writes to a one-cell store still disable the write hint.
     let mut writes = 0usize;
-    for step in &tx.code {
+    for (index, step) in tx.code.iter().enumerate() {
         match step {
             Step::Call(op, _) => {
                 if !matches!(
@@ -851,18 +865,28 @@ fn word_access(tx: &Transaction, store: &Store, shared: bool) -> WordAccess {
                 }
                 match op.method {
                     Method::Read if !found => found = true,
-                    Method::Write if found => writes += 1,
+                    Method::Write if found && !conditional => writes += 1,
                     _ => return WordAccess::Ordinary,
                 }
             }
-            Step::Param(_)
-            | Step::Literal(_)
-            | Step::Binary(..)
-            | Step::Not(_)
-            | Step::Neg(_)
-            | Step::Cast(..)
-            | Step::Index { .. } => {}
-            Step::Return(_) if found => {}
+            _ if word_setup(step) => {}
+            Step::Check(_) if shared && found => {}
+            Step::If { body, .. }
+                if shared && found && matches!(body.as_slice(), [Step::Retry]) => {}
+            Step::If { body, .. } if shared && found && writes == 0 => {
+                let mut effects = body.iter().filter(|step| !word_setup(step));
+                let (Some(Step::Call(op, _)), None) = (effects.next(), effects.next()) else {
+                    return WordAccess::Ordinary;
+                };
+                if !matches!(op.method, Method::Write)
+                    || !matches!(store.fields()[op.field].kind, Kind::Value(super::WORD, _))
+                {
+                    return WordAccess::Ordinary;
+                }
+                conditional = true;
+                writes = 1;
+            }
+            Step::Return(_) if found && index + 1 == tx.code.len() => {}
             _ => return WordAccess::Ordinary,
         }
     }

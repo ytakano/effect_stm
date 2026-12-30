@@ -454,7 +454,7 @@ impl<
             scratch.counts.entry(validation(reason));
             // Only prepare sets locked, after a successful CAS. Read-time
             // validation can check every observation, even a pending write.
-            if ((READING && cfg!(feature = "ss-pair-ro") && !L::SEGMENTED) || !read.locked)
+            if ((READING && cfg!(feature = "ss-pair-ro")) || !read.locked)
                 && version::load::<H>(&layout.get(&store.cells, read.slot)?.version) != read.version
             {
                 scratch.conflict = read.slot;
@@ -478,9 +478,35 @@ impl<
         self.acquired = 0;
     }
 
+    // Keep the W-sized pin arrays out of single-write segmented commits.
+    #[cfg(feature = "ss-pair-ro")]
+    #[inline(never)]
+    fn publish_many(&mut self) -> Result<(), Fault> {
+        self.publish::<W>()
+    }
+
+    #[inline]
+    fn publish<const PINS: usize>(&mut self) -> Result<(), Fault> {
+        debug_assert!(self.write_len <= PINS);
+        // All indices and increments were checked before publication.
+        let writes = &self.scratch.writes[..self.write_len];
+        let pins = self
+            .layout
+            .destinations::<PINS, _>(&self.store.cells, writes)?;
+        let cell = pins.lookup();
+        for (i, write) in writes.iter().enumerate() {
+            atomic::store::<H>(&cell(i, write.slot).value, write.value);
+        }
+        for (i, write) in writes.iter().enumerate() {
+            version::store::<H>(&cell(i, write.slot).version, write.old + 2);
+        }
+        self.acquired = 0;
+        Ok(())
+    }
+
     // For short logs the extra comparison can cost more than a scan.
     #[cfg(feature = "ss-ordered")]
-    const TRACK_MAX: bool = !L::SEGMENTED && W >= 16;
+    const TRACK_MAX: bool = (!L::SEGMENTED || cfg!(feature = "ss-pair-ro")) && W >= 16;
 
     #[inline]
     fn may_have_write(&self, slot: usize) -> bool {
@@ -565,10 +591,10 @@ impl<
     }
 
     #[cfg(feature = "ss-pair-ro")]
-    // No live reads, writes or hints. Count the empty lookups and validation
-    // just as read_cell does, without searching stale scratch entries.
+    // No pending writes or hints. The slot is absent from the active prefix,
+    // which can contain one observation made by the segment owner.
     #[inline]
-    fn read_first(&mut self, slot: usize) -> Result<u32, Fault> {
+    fn read_first<const PRIOR: usize>(&mut self, slot: usize) -> Result<u32, Fault> {
         #[cfg(test)]
         {
             self.used_first = true;
@@ -577,26 +603,33 @@ impl<
         self.scratch.counts.call(|d| &mut d.pending);
         self.scratch.counts.call(|d| &mut d.slot);
         self.scratch.counts.slot_result(false, false);
-        let first = self.scratch.reads.first_mut().ok_or(Fault::ReadFull)?;
+        if PRIOR >= R {
+            return Err(Fault::ReadFull);
+        }
 
         // Consuming hints via pending writes can leave next nonzero after
         // branch restoration. A fresh sample drops the tail, not the cursor.
         self.end = 0;
         let version = version::load::<H>(&cell.version);
-        self.scratch.counts.validation();
-        self.scratch.counts.call(validation(ConflictReason::Read));
+        if PRIOR == 0 {
+            self.scratch.counts.validation();
+            self.scratch.counts.call(validation(ConflictReason::Read));
+        } else {
+            Self::validate::<true>(&self.layout, self.store, self.scratch, PRIOR)?;
+        }
         let value = atomic::candidate::<H>(slot, &cell.value);
         if version & LOCKED != 0 || version::load::<H>(&cell.version) != version {
             self.scratch.conflict = slot;
             return Err(Fault::Conflict(ConflictReason::Read));
         }
-        *first = Observation {
+        self.scratch.reads[PRIOR] = Observation {
             slot,
             version,
             locked: false,
         };
-        self.read_len = 1;
-        self.seen = 1u64.wrapping_shl(slot as u32);
+        self.read_len = PRIOR + 1;
+        let bit = 1u64.wrapping_shl(slot as u32);
+        self.seen = if PRIOR == 0 { bit } else { self.seen | bit };
         Ok(value)
     }
 
@@ -626,7 +659,7 @@ impl<
         let positive = self.seen & bit != 0;
         // Only the active prefix contains observations. Prefetch entries
         // and stale entries from previous attempts must never match.
-        let mut reuse = cfg!(feature = "ss-pair-ro") && !L::SEGMENTED;
+        let mut reuse = cfg!(feature = "ss-pair-ro");
         let prior = if POSITION
             && position < self.read_len
             && let Some(read) = self.scratch.reads.get(position).filter(|r| {
@@ -751,14 +784,19 @@ impl<
     #[cfg(feature = "ss-pair-ro")]
     #[inline(always)]
     fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
-        if L::SEGMENTED {
-            return self.read(slot);
+        if self.write_len == 0 && self.next >= self.end {
+            if self.read_len == 0 {
+                return self.read_first::<0>(slot);
+            }
+            // A segment owner commonly reads the table generation first.
+            // Keep and validate any such read, and resolve aliases and
+            // membership-mask collisions through the ordinary path.
+            if L::SEGMENTED && self.read_len == 1 && self.seen & 1u64.wrapping_shl(slot as u32) == 0
+            {
+                return self.read_first::<1>(slot);
+            }
         }
-        if self.read_len == 0 && self.write_len == 0 && self.next >= self.end {
-            self.read_first(slot)
-        } else {
-            self.read_after_hint_miss(slot)
-        }
+        self.read_after_hint_miss(slot)
     }
 
     #[cfg(feature = "ss-position")]
@@ -783,7 +821,7 @@ impl<
     ) -> Result<u32, Fault> {
         let position = *cursor;
         *cursor = position.saturating_add(1);
-        if L::SEGMENTED {
+        if L::SEGMENTED && !cfg!(feature = "ss-pair-ro") {
             *last = usize::MAX;
             return self.read(slot);
         }
@@ -798,16 +836,19 @@ impl<
     #[cfg(feature = "ss-pair-ro")]
     #[inline(always)]
     fn write_after_single(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
-        if L::SEGMENTED {
-            return self.write(slot, value);
-        }
-        if self.read_len != 1 || self.write_len != 0 || slot >= N || W == 0 {
+        if self.write_len != 0 || (!L::SEGMENTED && slot >= N) || W == 0 {
             return self.write_after_hint_miss(slot, value);
         }
+        let read = match self.read_len {
+            1 => 0,
+            2 if L::SEGMENTED => 1,
+            _ => return self.write_after_hint_miss(slot, value),
+        };
         // Count the checked hint even if write_cell has to search again.
-        // Only the active read prefix contains validated observations.
+        // An exact active observation also proves accessibility: the
+        // segment guard keeps that logical slot pinned through cleanup.
         self.scratch.counts.entry(|d| &mut d.link);
-        if self.scratch.reads[0].slot != slot {
+        if self.scratch.reads[read].slot != slot {
             return self.write_after_hint_miss(slot, value);
         }
         self.scratch.counts.call(|d| &mut d.pending);
@@ -815,7 +856,7 @@ impl<
         self.scratch.writes[0] = Write {
             slot,
             value,
-            read: 0,
+            read,
             old: 0,
         };
         if Self::TRACK_MAX {
@@ -832,7 +873,7 @@ impl<
     #[cfg(feature = "ss-ordered")]
     #[inline]
     fn write_revisit(&mut self, slot: usize, value: u32, position: usize) -> Result<(), Fault> {
-        if L::SEGMENTED {
+        if L::SEGMENTED && !cfg!(feature = "ss-pair-ro") {
             return self.write(slot, value);
         }
         self.write_cell::<true>(slot, value, position)
@@ -846,26 +887,21 @@ impl<
             self.rollback();
             return Err(fault);
         }
-        // All indices and increments were checked before publication.
-        let writes = &self.scratch.writes[..self.write_len];
-        let pins = self
-            .layout
-            .destinations::<W, _>(&self.store.cells, writes)?;
-        let cell = pins.lookup();
-        for (i, write) in writes.iter().enumerate() {
-            atomic::store::<H>(&cell(i, write.slot).value, write.value);
+        #[cfg(feature = "ss-pair-ro")]
+        if L::SEGMENTED && W > 1 {
+            return if self.write_len == 1 {
+                self.publish::<1>()
+            } else {
+                self.publish_many()
+            };
         }
-        for (i, write) in writes.iter().enumerate() {
-            version::store::<H>(&cell(i, write.slot).version, write.old + 2);
-        }
-        self.acquired = 0;
-        Ok(())
+        self.publish::<W>()
     }
 
     #[cfg(feature = "ss-pair-ro")]
     #[inline(always)]
     fn commit_read_only(self) -> Result<(), Fault> {
-        if !L::SEGMENTED && self.write_len == 0 {
+        if self.write_len == 0 {
             return Ok(());
         }
         self.commit()

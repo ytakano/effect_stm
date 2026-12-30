@@ -16,6 +16,15 @@ pub trait SegmentWatch<O: SegmentedStore, const R: usize, const W: usize>: Admis
     fn commit<'a>(&self, tx: O::Tx<'a, R, W>) -> Result<(), Fault>
     where
         O: 'a;
+
+    /// Existing owners keep their normal commit and notification protocol.
+    #[inline]
+    fn commit_read_only<'a>(&self, tx: O::Tx<'a, R, W>) -> Result<(), Fault>
+    where
+        O: 'a,
+    {
+        self.commit(tx)
+    }
 }
 
 impl<O: SegmentedStore, const R: usize, const W: usize> SegmentWatch<O, R, W> for NoWait {
@@ -41,6 +50,14 @@ impl<O: SegmentedStore, const R: usize, const W: usize> SegmentWatch<O, R, W> fo
         O: 'a,
     {
         Watch::commit(self, tx)
+    }
+
+    #[inline]
+    fn commit_read_only<'a>(&self, tx: O::Tx<'a, R, W>) -> Result<(), Fault>
+    where
+        O: 'a,
+    {
+        Watch::commit_read_only(self, tx)
     }
 }
 
@@ -72,5 +89,13 @@ where
         O: 'a,
     {
         Watch::commit(self, tx)
+    }
+
+    #[inline]
+    fn commit_read_only<'a>(&self, tx: O::Tx<'a, R, W>) -> Result<(), Fault>
+    where
+        O: 'a,
+    {
+        Watch::commit_read_only(self, tx)
     }
 }

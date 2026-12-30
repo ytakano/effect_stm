@@ -178,6 +178,8 @@ pub struct Tx<
     read_len: usize,
     group_len: usize,
     write_len: usize,
+    #[cfg(test)]
+    used_single: bool,
     seen_slots: u64,
     seen_groups: u64,
     seen_writes: u64,
@@ -314,6 +316,8 @@ impl<
             read_len: 0,
             group_len: 0,
             write_len: 0,
+            #[cfg(test)]
+            used_single: false,
             seen_slots: 0,
             seen_groups: 0,
             seen_writes: 0,
@@ -617,34 +621,18 @@ impl<
     M: VersionGroups,
     D: Diagnostics,
     L: Layout<Cell>,
-> Attempt for Tx<'_, N, R, W, H, M, D, L>
+> Tx<'_, N, R, W, H, M, D, L>
 {
-    fn prefetch_reads(&mut self, slots: &[usize]) {
-        if self.read_len != 0 {
-            return;
-        }
-        self.next_hint = 0;
-        self.hint_end = 0;
-        for &slot in slots.iter().take(R) {
-            if self.layout.get(&self.store.cells, slot).is_ok() {
-                let head = self.store.head(slot);
-                let Ok(cell) = self.layout.get(&self.store.cells, head) else {
-                    continue;
-                };
-                self.scratch.reads[self.hint_end] = slot;
-                self.scratch.groups[self.hint_end] = Observation {
-                    head,
-                    old: version::load::<H>(&cell.version),
-                };
-                self.hint_end += 1;
-            }
-        }
-    }
-
     #[inline]
-    fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+    fn read_cell<const SINGLE: bool>(
+        &mut self,
+        slot: usize,
+        position: Option<usize>,
+        last: &mut usize,
+    ) -> Result<u32, Fault> {
+        *last = usize::MAX;
         let cell = self.layout.get(&self.store.cells, slot)?;
-        let hint = if self.next_hint == self.hint_end {
+        let hint = if SINGLE || self.next_hint == self.hint_end {
             None
         } else if self.scratch.reads[self.next_hint] == slot {
             let hint = self.scratch.groups[self.next_hint];
@@ -656,18 +644,30 @@ impl<
             self.next_hint = self.hint_end;
             None
         };
-        if let Some(write) = self.scratch.pending(slot, self.seen_writes, self.write_len) {
+        if !SINGLE && let Some(write) = self.scratch.pending(slot, self.seen_writes, self.write_len)
+        {
             return Ok(write.value);
         }
         let scratch = &mut *self.scratch;
         // Both bit sets are negative filters only. Even a new member of an
         // already observed group consumes one logical read entry.
-        let duplicate = self.seen_slots & bit(slot) != 0
-            && scratch.reads[..self.read_len].iter().any(|&read| {
+        let reads = &scratch.reads[..self.read_len];
+        let duplicate = if SINGLE || self.seen_slots & bit(slot) == 0 {
+            None
+        } else if let Some(i) = position
+            && reads.get(i).is_some_and(|&read| {
                 scratch.counts.scan();
                 read == slot
-            });
-        if self.read_len == R && !duplicate {
+            })
+        {
+            Some(i)
+        } else {
+            reads.iter().position(|&read| {
+                scratch.counts.scan();
+                read == slot
+            })
+        };
+        if self.read_len == R && duplicate.is_none() {
             return Err(Fault::ReadFull);
         }
         let group = hint.map_or_else(|| self.store.head(slot), |hint| hint.head);
@@ -679,13 +679,32 @@ impl<
         let prior = if self.seen_groups & bit(group) == 0 {
             None
         } else {
-            scratch.groups[..self.group_len]
-                .iter()
-                .find(|entry| {
-                    scratch.counts.scan();
-                    entry.head == group
-                })
-                .map(|entry| entry.old)
+            let groups = &scratch.groups[..self.group_len];
+            let mut matches = |entry: &&Observation| {
+                scratch.counts.scan();
+                entry.head == group
+            };
+            // A logical index only predicts a group index: siblings compact
+            // the directory independently. Never use an unchecked version.
+            let entry = if cfg!(feature = "ss-pair-ro") {
+                if let Some(i) = duplicate {
+                    groups
+                        .get(i)
+                        .filter(&mut matches)
+                        .or_else(|| groups.iter().find(matches))
+                } else {
+                    // Adjacent words often share the newest group. On a miss,
+                    // keep early observations near the front of the search.
+                    groups.split_last().and_then(|(last, rest)| {
+                        Some(last)
+                            .filter(&mut matches)
+                            .or_else(|| rest.iter().find(matches))
+                    })
+                }
+            } else {
+                groups.iter().find(matches)
+            };
+            entry.map(|entry| entry.old)
         };
         let old = if let Some(old) = prior {
             // Keep the original version even for a hinted sibling. A later
@@ -720,7 +739,8 @@ impl<
             self.group_len += 1;
             self.seen_groups |= bit(group);
         }
-        if !duplicate {
+        *last = duplicate.unwrap_or(self.read_len);
+        if duplicate.is_none() {
             self.scratch.reads[self.read_len] = slot;
             self.read_len += 1;
             self.seen_slots |= bit(slot);
@@ -729,12 +749,16 @@ impl<
     }
 
     #[inline]
-    fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
-        self.layout.get(&self.store.cells, slot)?;
+    fn write_checked(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
         if let Some(write) = self.scratch.pending(slot, self.seen_writes, self.write_len) {
             write.value = value;
             return Ok(());
         }
+        self.append_write(slot, value)
+    }
+
+    #[inline]
+    fn append_write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
         let write = self
             .scratch
             .writes
@@ -761,13 +785,148 @@ impl<
         Ok(())
     }
 
+    // Only a matching active logical read proves the value slot accessible
+    // for the lifetime of this guard. A sibling or an unused hint cannot.
+    #[cfg(feature = "ss-pair-ro")]
+    #[inline]
+    fn observed(&mut self, slot: usize, position: usize) -> bool {
+        self.scratch.reads[..self.read_len]
+            .get(position)
+            .is_some_and(|&read| {
+                self.scratch.counts.scan();
+                read == slot
+            })
+    }
+}
+
+impl<
+    const N: usize,
+    const R: usize,
+    const W: usize,
+    H: Observer,
+    M: VersionGroups,
+    D: Diagnostics,
+    L: Layout<Cell>,
+> Attempt for Tx<'_, N, R, W, H, M, D, L>
+{
+    fn prefetch_reads(&mut self, slots: &[usize]) {
+        if self.read_len != 0 {
+            return;
+        }
+        self.next_hint = 0;
+        self.hint_end = 0;
+        for &slot in slots.iter().take(R) {
+            if self.layout.get(&self.store.cells, slot).is_ok() {
+                let head = self.store.head(slot);
+                let Ok(cell) = self.layout.get(&self.store.cells, head) else {
+                    continue;
+                };
+                self.scratch.reads[self.hint_end] = slot;
+                self.scratch.groups[self.hint_end] = Observation {
+                    head,
+                    old: version::load::<H>(&cell.version),
+                };
+                self.hint_end += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn read(&mut self, slot: usize) -> Result<u32, Fault> {
+        self.read_cell::<false>(slot, None, &mut 0)
+    }
+
+    #[cfg(feature = "ss-pair-ro")]
+    #[inline]
+    fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
+        // Even if the owner read the table generation, a new logical slot
+        // can share its group. Keep the directory lookup and validation.
+        if self.write_len == 0
+            && self.next_hint == self.hint_end
+            && (self.read_len == 0
+                || (L::SEGMENTED && self.read_len == 1 && self.seen_slots & bit(slot) == 0))
+        {
+            #[cfg(test)]
+            {
+                self.used_single = true;
+            }
+            self.read_cell::<true>(slot, None, &mut 0)
+        } else {
+            self.read(slot)
+        }
+    }
+
+    #[cfg(feature = "ss-pair-ro")]
+    #[inline]
+    fn read_prefix_len(&self) -> usize {
+        self.read_len
+    }
+
+    #[cfg(feature = "ss-pair-ro")]
+    #[inline]
+    fn read_revisit_next(&mut self, slot: usize, cursor: &mut usize) -> Result<u32, Fault> {
+        self.read_revisit_at(slot, cursor, &mut 0)
+    }
+
+    #[cfg(feature = "ss-pair-ro")]
+    #[inline]
+    fn read_revisit_at(
+        &mut self,
+        slot: usize,
+        cursor: &mut usize,
+        last: &mut usize,
+    ) -> Result<u32, Fault> {
+        let position = *cursor;
+        *cursor = position.saturating_add(1);
+        self.read_cell::<false>(slot, Some(position), last)
+    }
+
+    #[inline]
+    fn write(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        self.layout.get(&self.store.cells, slot)?;
+        self.write_checked(slot, value)
+    }
+
+    #[cfg(feature = "ss-pair-ro")]
+    #[inline]
+    fn write_after_single(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        if self.write_len == 0
+            && (self.read_len == 1 || (L::SEGMENTED && self.read_len == 2))
+            && self.observed(slot, self.read_len - 1)
+        {
+            return self.append_write(slot, value);
+        }
+        self.write(slot, value)
+    }
+
+    #[cfg(feature = "ss-pair-ro")]
+    #[inline]
+    fn write_revisit(&mut self, slot: usize, value: u32, position: usize) -> Result<(), Fault> {
+        if self.observed(slot, position) {
+            self.write_checked(slot, value)
+        } else {
+            self.write(slot, value)
+        }
+    }
+
+    #[cfg(feature = "ss-pair-ro")]
+    #[inline(always)]
+    fn commit_read_only(self) -> Result<(), Fault> {
+        if self.write_len == 0 {
+            return Ok(());
+        }
+        self.commit()
+    }
+
     fn commit(mut self) -> Result<(), Fault> {
         if self.write_len == 0 {
             return Ok(());
         }
         if self.prepare()? && L::SEGMENTED {
             const SMALL: usize = 16;
-            return if W > SMALL && self.write_len <= SMALL {
+            return if cfg!(feature = "ss-pair-ro") && W > 1 && self.write_len == 1 {
+                self.publish_mapped::<1>()
+            } else if W > SMALL && self.write_len <= SMALL {
                 self.publish_mapped::<SMALL>()
             } else {
                 self.publish_mapped::<W>()

@@ -200,7 +200,7 @@ impl ReadPath {
 }
 
 #[test]
-fn automatic_reuse_excludes_both_parts_of_a_segmented_store() {
+fn automatic_reuse_covers_both_parts_of_a_segmented_store_only_with_pair_ro() {
     use crate::segmented_tests::Table;
     type B = SsStmWithCounters;
     let db = B::init([1; 15]);
@@ -215,7 +215,7 @@ fn automatic_reuse_excludes_both_parts_of_a_segmented_store() {
     assert_eq!(tx.read(15), Ok(2));
     tx.commit().unwrap();
     let d = B::scan_details(&scratch).unwrap();
-    assert_eq!(d.rereads, 0);
+    assert_eq!(d.rereads, if cfg!(feature = "ss-pair-ro") { 2 } else { 0 });
     assert_eq!(d.revalidate.calls, 18 - d.rereads);
 }
 

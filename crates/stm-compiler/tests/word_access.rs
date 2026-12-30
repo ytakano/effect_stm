@@ -39,7 +39,13 @@ fn read_only_commit_requires_a_zero_write_bound_and_supported_syntax() {
     assert!(store.contains("Watch::commit("));
     assert!(!store.contains("commit_read_only"));
     let segmented = direct("(p:SegmentedPool<2,3,u32>,x:Var<u32>)->u32 {read(x)}");
-    assert!(!segmented.contains("commit_read_only"));
+    assert!(segmented.contains("::commit_read_only(&self.watch,tx)"));
+    let update = direct(
+        "(p:SegmentedPool<2,3,u32>,x:Var<u32>)->u32 {let n=read(x);check(n>0);write(x,n-1);n}",
+    );
+    assert!(update.contains("Attempt::write_after_single("));
+    assert!(update.contains("::commit(&self.watch,tx)"));
+    assert!(!update.contains("commit_read_only"));
 }
 
 #[test]
@@ -72,12 +78,60 @@ fn shared_single_and_pair_hints_count_operations_even_when_log_bounds_are_capped
 }
 
 #[test]
+fn wait_guards_preserve_single_reads_and_paired_updates() {
+    for guard in ["check(v>0);", "if v==0 {retry();}"] {
+        for update in [false, true] {
+            let write = if update { "write(x,v-1);" } else { "" };
+            let body = format!("let v=read(x);{guard}{write}v");
+            for code in [
+                direct(&format!("(x:Var<u32>)->u32 {{ {body} }}")),
+                container("pub shared { x:u32 }", &body),
+            ] {
+                assert_eq!(code.matches("read_single(").count(), 1, "{body}");
+                assert_eq!(code.contains("write_after_single("), update, "{body}");
+                assert_eq!(code.contains("Watch::commit_read_only("), !update, "{body}");
+                assert_eq!(code.contains("Watch::commit("), update, "{body}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_optional_word_updates_keep_the_ordinary_commit_on_both_paths() {
+    for declaration in [
+        "pub shared { x:u32, a:[u32;8] }",
+        "pub shared { x:u32, a:[u32;8], #[growable] q:Queue<u32,2> }",
+    ] {
+        for body in [
+            "let v=read(x);if v<j {write(x,v+1);}v",
+            "let v=read(a[i]);check(v>0);if v<j {write(a[j],v+1);}v",
+            "let v=read(a[i]);if v==0 {retry();}if v<j {let n=v+1;write(a[i],n);}v",
+        ] {
+            let code = container(declaration, body);
+            assert_eq!(code.matches("tx.read_single(").count(), 1, "{body}");
+            assert_eq!(code.matches("tx.write_after_single(").count(), 1, "{body}");
+            assert!(code.contains("Watch::commit("), "{body}");
+            assert!(!code.contains("Watch::commit_read_only("), "{body}");
+        }
+    }
+}
+
+#[test]
 fn shared_hints_exclude_hidden_accesses_and_control_flow() {
     let declaration = "pub shared { x:u32, a:[u32;8], wide:u64 } fn helper()->u32 { read(x) }";
     for body in [
         "write(x,1);read(x)",
         "let v=read(x)+read(x);write(x,v);v",
-        "let v=read(x);if v==1 {write(x,2);}v",
+        "let v=read(x);if v==1 {write(x,2);}write(x,3);v",
+        "let v=read(x);if v==1 {write(x,2);write(x,3);}v",
+        "let v=read(x);if v==1 {write(x,2);}if v==2 {write(x,3);}v",
+        "let v=read(x);if v==1 {if i==0 {write(x,2);}}v",
+        "let v=read(x);if v==1 {write(x,helper());}v",
+        "let v=read(x);if v==1 {write(wide,2u64);}v",
+        "let v=read(x);if v==1 {return v;}write(x,2);v",
+        "let v=read(x);if v==1 {write(x,2);retry();}write(x,3);v",
+        "let v=read(x);check(read(x)>0);write(x,v);v",
+        "let v=read(x);or_else({check(v>0);v},{2})",
         "let v=helper();write(x,v);v",
         "let v=read(wide);read(x)",
         "read(a[i])+read(a[j])",
@@ -142,10 +196,12 @@ fn direct_pair_requires_one_read_and_one_optional_write_to_the_same_var() {
         "(x:Var<u64>)->u64 {let n=read(x);write(x,n);n}",
         "(x:Var<u32>)->u32 {let n=read(x);if n==0 {if n<2 {write(x,n);}}n}",
         "(x:Var<u32>)->u32 {let n=read(x);if n==0 {return n;}write(x,n);n}",
+        "(x:Var<u32>)->u32 {let n=read(x);if n==0 {write(x,2);retry();}write(x,n);n}",
+        "(x:Var<u32>)->u32 {let n=read(x);check(read(x)>0);write(x,n);n}",
         "(x:Var<u32>)->u32 {let n=read(x);if n==0 {let m=n+1;}write(x,n);n}",
         "(x:Var<u32>,i:u32)->u32 {if i==1 {let n=read(x);write(x,n);}i}",
         "(p:Pool<3,u32>,x:Var<u32>)->u32 {let a=alloc(p);let n=read(x);write(x,n);n}",
-        "(p:SegmentedPool<2,3,u32>,x:Var<u32>)->u32 {let n=read(x);write(x,n);n}",
+        "(p:SegmentedPool<2,3,u32>,x:Var<u32>)->u32 {let a=alloc(p);let n=read(x);write(x,n);n}",
     ] {
         assert!(!direct(tx).contains("write_after_single"), "{tx}");
     }

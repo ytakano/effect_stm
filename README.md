@@ -100,9 +100,10 @@ DCTL・DCOTL の書き手 ID 幅は版幅と同じです。網羅的な `match` 
 版の共有範囲を決めます。共有できる組がなければセル別の `SsStm` を使います。
 自動拡張、条件待機、要求委譲と組み合わせられます。
 セル別の版を指定する場合は `new_ungrouped()` または `builder().without_version_groups()` を使います。
-固定長のセル別 SS-STM では、[既定の `ss-pair-ro`](crates/effect-stm/README.md#セル別-ss-stm-のログ探索) が
-既読ログの探索と同一セルへの条件付き更新を自動で短縮します。
-[単一 Mutex と比較した処理率、試行上限到達割合と p99](bench/ss-stm/pair_ro/README.md)も参照してください。
+[既定の `ss-pair-ro`](crates/effect-stm/README.md#セル別-ss-stm-のログ探索) は
+固定長と `#[growable]` の両方で既読ログの探索、単語単位の更新、読取り専用の確定を短縮します。
+条件待機、要求委譲、版共有を併用できます。
+[固定長のセル別版と単一 Mutex の比較](bench/ss-stm/pair_ro/README.md)も参照してください。
 
 [既定化と書戻し最適化の実測](docs/default_version_groups.html)では、拡張ストアの直接実行16条件中13条件で
 通常版の処理率を上回りました。7ワーカーの定常 Deque や、2ワーカーで非同期待機と委譲を併用した List では

@@ -117,6 +117,64 @@ impl Wake for Signal {
     }
 }
 
+stm_module! {
+    pub mod permits {
+        pub shared { counts: [u32; 2] = [0, 0] }
+        pub transaction available(i: u32) -> u32 {
+            let n = read(counts[i]);
+            check(n > 0);
+            n
+        }
+        pub transaction take(i: u32) -> u32 {
+            let n = read(counts[i]);
+            if n == 0 { retry(); }
+            write(counts[i], n - 1);
+            n
+        }
+        pub transaction give(i: u32) -> u32 {
+            let n = read(counts[i]) + 1;
+            write(counts[i], n);
+            n
+        }
+    }
+}
+
+#[test]
+fn delegated_guarded_words_wake_only_on_the_requested_index_and_reuse_the_slot() {
+    let db = permits::builder().waiters(1).delegation(2).build().unwrap();
+    let signal = Arc::new(Signal::default());
+    let waker = signal.clone().into();
+    let mut cx = Context::from_waker(&waker);
+    {
+        let mut reader = db.worker().unwrap();
+        let mut writer = db.worker().unwrap();
+        {
+            let mut task = pin!(async { reader.wait_async().available(1).await });
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(writer.give(0), Ok(1));
+            assert_eq!(writer.available(0), Ok(1));
+            assert!(!signal.0.load(SeqCst));
+            assert_eq!(writer.give(1), Ok(1));
+            assert!(signal.0.swap(false, SeqCst));
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Ready(Ok(1))));
+        }
+        assert_eq!(reader.take(1), Ok(1));
+        {
+            let mut cancelled = pin!(async { reader.wait_async().take(1).await });
+            assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(db.store().registry().port().ticket(0).is_none());
+        let mut task = pin!(async { reader.wait_async().take(1).await });
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(writer.take(0), Ok(1));
+        assert!(!signal.0.load(SeqCst));
+        assert_eq!(writer.give(1), Ok(1));
+        assert!(signal.0.load(SeqCst));
+        assert!(matches!(task.as_mut().poll(&mut cx), Poll::Ready(Ok(1))));
+    }
+    assert_eq!(db.into_store().into_values().counts, [0, 0]);
+}
+
 #[test]
 fn waiting_workers_distinguish_condition_slots_and_reply_slots() {
     let db = jobs::builder().waiters(1).delegation(2).build().unwrap();
@@ -147,6 +205,111 @@ fn waiting_workers_distinguish_condition_slots_and_reply_slots() {
         assert_eq!(writer.wait().take().unwrap(), 7);
     }
     assert!(db.into_store().into_values().pending().eq([]));
+}
+
+#[cfg(feature = "version-groups")]
+stm_module! {
+    pub mod mailbox {
+        pub shared {
+            permits: u32 = 0,
+            #[growable]
+            entries: List<u64, 65>,
+        }
+        pub transaction append(id: u64) -> u32 {
+            entries.push_back(id);
+            entries.len()
+        }
+        pub transaction available() -> u32 {
+            let n = read(permits);
+            check(n > 0);
+            n
+        }
+        pub transaction give(limit: u32) -> u32 {
+            let n = read(permits);
+            if n < limit { write(permits, n + 1); }
+            n
+        }
+        pub transaction take() -> u32 {
+            let n = read(permits);
+            if n == 0 { retry(); }
+            write(permits, n - 1);
+            n
+        }
+    }
+}
+
+#[cfg(feature = "version-groups")]
+#[test]
+fn growth_broadcast_rechecks_the_guard_and_keeps_the_original_wait_registration() {
+    use effect_stm::{dispatch::AsyncStore, spi::VersionGroups};
+    const ID: u64 = 1 << 35;
+    assert_eq!(mailbox::__VersionGroups::NODE_HEADS[4], 3);
+    fn backend<B: Backend>(_: &impl AsyncStore<Backend = B>) {}
+    macro_rules! exercise {
+        ($mode:ident, $backend:ty) => {{
+            let rt = mailbox::builder()
+                .$mode()
+                .delegation(2)
+                .waiters(1)
+                .build()
+                .unwrap();
+            backend::<$backend>(rt.store());
+            assert_eq!(rt.store().wait_buckets(), 0);
+            let signal = Arc::new(Signal::default());
+            let waker = signal.clone().into();
+            let mut cx = Context::from_waker(&waker);
+            {
+                let mut reader = rt.worker().unwrap();
+                let mut writer = rt.worker().unwrap();
+                {
+                    let mut task = pin!(reader.wait_async().available());
+                    assert!(task.as_mut().poll(&mut cx).is_pending());
+                    assert!(rt.store().registry().port().ticket(0).is_some());
+                    assert_eq!(writer.give(0).unwrap(), 0);
+                    assert!(!signal.0.load(SeqCst));
+                    // Growth wakes every waiter. The guard must still be false.
+                    assert_eq!(writer.append(ID).unwrap(), 1);
+                    assert_eq!(rt.store().management().storage_info().unwrap().published, 1);
+                    assert!(signal.0.swap(false, SeqCst));
+                    assert!(task.as_mut().poll(&mut cx).is_pending());
+                    assert!(rt.store().registry().port().ticket(0).is_some());
+                    assert_eq!(writer.give(1).unwrap(), 0);
+                    assert!(signal.0.swap(false, SeqCst));
+                    assert!(matches!(task.as_mut().poll(&mut cx), Poll::Ready(Ok(1))));
+                }
+                assert_eq!(reader.take().unwrap(), 1);
+                {
+                    let mut task = pin!(reader.wait_async().take());
+                    assert!(task.as_mut().poll(&mut cx).is_pending());
+                    let ticket = rt.store().registry().port().ticket(0).unwrap();
+                    assert_eq!(writer.append(ID + 1).unwrap(), 2);
+                    assert!(signal.0.swap(false, SeqCst));
+                    assert!(task.as_mut().poll(&mut cx).is_pending());
+                    // The original ticket still identifies the rearmed waiter.
+                    assert!(ticket.cancel());
+                    assert!(signal.0.swap(false, SeqCst));
+                    assert!(matches!(
+                        task.as_mut().poll(&mut cx),
+                        Poll::Ready(Err(ExecutionError::Wait(WaitError::Cancelled)))
+                    ));
+                }
+                assert!(rt.store().registry().port().ticket(0).is_none());
+                let mut task = pin!(reader.wait_async().take());
+                assert!(task.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(writer.give(1).unwrap(), 0);
+                assert!(signal.0.load(SeqCst));
+                assert!(matches!(task.as_mut().poll(&mut cx), Poll::Ready(Ok(1))));
+            }
+            let values = rt.into_store().into_values().unwrap();
+            assert_eq!(values.permits, 0);
+            assert!(values.entries().eq([ID, ID + 1]));
+        }};
+    }
+    exercise!(
+        version_groups,
+        stm_backends::GroupedSsStm<mailbox::__VersionGroups>
+    );
+    exercise!(without_version_groups, effect_stm::__DefaultBackend);
 }
 
 stm_module! {

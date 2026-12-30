@@ -474,9 +474,15 @@ fn check_notifications(hinted: bool) {
     tx.abort();
     handle.publish(reads);
     let conflict = Err(Fault::Conflict(ConflictReason::Validation));
-    for (writes, outcome, armed) in [(0, Ok(()), true), (1, conflict, true), (1, Ok(()), false)] {
+    for (writes, outcome, armed) in [
+        (0, Ok(()), true),
+        (0, conflict, true),
+        (1, conflict, true),
+        (1, Ok(()), false),
+    ] {
         let port = registry.port();
         port.in_attempt.set(true);
+        port.read_only_hint.set(false);
         let tx = Tx {
             port,
             writes,
@@ -490,7 +496,8 @@ fn check_notifications(hinted: bool) {
             Watch::commit(&&registry, tx)
         };
         assert_eq!(result, outcome);
-        assert!(!port.read_only_hint.get());
+        assert_eq!(port.read_only_hint.get(), hinted && writes == 0);
+        assert!(!port.in_attempt.get());
         assert_eq!(handle.is_armed(), Ok(armed));
     }
 }

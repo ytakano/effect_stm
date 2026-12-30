@@ -41,6 +41,12 @@ stm_module! {
             urgent.len() + normal.len()
         }
         pub transaction touch() -> u32 { write(marker, read(marker) + 1); read(marker) }
+        pub transaction guarded_touch() -> u32 {
+            let n = read(marker);
+            check(n > 0);
+            write(marker, n + 1);
+            n + 1
+        }
         pub transaction constant() -> u32 { check(false); 0 }
         pub transaction observe() -> u32 { read(marker) }
     }
@@ -216,6 +222,7 @@ async fn errors_do_not_consume_later_requests_or_conflate_wait_and_stm_failures(
     }
 }
 
+#[derive(Clone, Copy)]
 enum Scenario {
     Retry,
     Close,
@@ -227,15 +234,19 @@ enum Scenario {
 async fn delegated_reply_wait_recovery_and_maintenance() {
     use Scenario::*;
     for scenario in [Retry, Close, Abandon, Receive] {
-        OPEN.store(false, SeqCst);
-        RELEASE.store(false, SeqCst);
-        handoff(scenario).await;
+        handoff::<Script>(scenario).await;
+        handoff::<Script<SsStm>>(scenario).await;
     }
 }
 
-async fn handoff(scenario: Scenario) {
+async fn handoff<B: Backend>(scenario: Scenario)
+where
+    for<'a> Tx<'a, B>: AttemptLog + BranchWrites,
+{
+    OPEN.store(false, SeqCst);
+    RELEASE.store(false, SeqCst);
     let port = HostWait::with_capacity(1).unwrap();
-    let db = jobs::Stm::<Script>::new().unwrap().with_waiters(port);
+    let db = jobs::Stm::<B>::new().unwrap().with_waiters(port);
     let rt = Arc::new(
         AsyncRuntime::builder(db)
             .max_attempts(8)
@@ -271,7 +282,8 @@ async fn handoff(scenario: Scenario) {
     .await
     .unwrap();
     if matches!(scenario, Scenario::Abandon | Scenario::Receive) {
-        let call = jobs::touch::bind(rt.store()).unwrap();
+        // The member's one-word update must observe the leader's commit.
+        let call = jobs::guarded_touch::bind(rt.store()).unwrap();
         let mut future = Box::pin(member.run_report_async(call));
         tokio::select! {
             biased;
@@ -292,6 +304,7 @@ async fn handoff(scenario: Scenario) {
             RELEASE.store(true, SeqCst);
             let (report, role) = timeout(LIMIT, future).await.unwrap().unwrap();
             assert!(matches!(role, Role::Member(_)));
+            assert_eq!((report.attempts, report.conflicts), (2, 1));
             assert_eq!(report.result, Ok(2));
         }
         let (own, role) = timeout(LIMIT, leader).await.unwrap().unwrap();

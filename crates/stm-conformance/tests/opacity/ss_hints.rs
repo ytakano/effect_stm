@@ -11,6 +11,19 @@ use super::{
 use stm::{Fault, containers::Failure};
 use stm_backends::model::SsStm;
 
+#[cfg(feature = "version-groups")]
+struct Siblings;
+#[cfg(feature = "version-groups")]
+impl stm_spi::VersionGroups for Siblings {
+    // Slot zero uses a different physical head. Slot 64 is independent.
+    const FIXED: &'static [(usize, usize)] = &[(0, 1)];
+}
+#[cfg(feature = "version-groups")]
+type Grouped =
+    <stm_backends::GroupedSsStm<Siblings> as stm_backends::model::FixedFixture>::Instrumented<
+        Recorder,
+    >;
+
 #[path = "reread.rs"]
 mod reread;
 
@@ -46,18 +59,23 @@ fn unlock<B: Backend>(version: u32) -> Event {
     })
 }
 
-struct Race {
+pub(super) struct Race {
     before: Vec<Event>,
     winner: Vec<Event>,
     after: Vec<Event>,
     retry: Vec<Event>,
-    hints: Vec<Hint>,
+    pub(super) hints: Vec<Hint>,
 }
 
 impl Race {
     // The history checker takes two attempts. Pair the winner with each
     // attempt in turn, preserving the real-time order of the retry.
-    fn check<const N: usize>(&self, initial: [u32; N], won: [u32; N], final_values: [u32; N]) {
+    pub(super) fn check<const N: usize>(
+        &self,
+        initial: [u32; N],
+        won: [u32; N],
+        final_values: [u32; N],
+    ) {
         let mut trace = Vec::new();
         trace.extend(self.before.iter().map(|&e| (0, e)));
         trace.extend(self.winner.iter().map(|&e| (1, e)));
@@ -81,7 +99,7 @@ impl Race {
     }
 }
 
-fn race<T: Send>(
+pub(super) fn race<T: Send>(
     stop: Event,
     limit: u32,
     run: impl FnOnce() -> T + Send,
@@ -433,6 +451,8 @@ fn pair_aliases_and_conditional_writes_retry_with_fresh_values() {
         }
     }
     check::<SsStm<Recorder>>();
+    #[cfg(feature = "version-groups")]
+    check::<Grouped>();
     #[cfg(feature = "version32")]
     check::<stm_backends::v32::model::SsStm<Recorder>>();
 }
@@ -446,6 +466,8 @@ fn budget_exhaustion_after_a_paired_write_preserves_values_and_versions() {
         conditional_budget::<B>();
     }
     check::<SsStm<Recorder>>();
+    #[cfg(feature = "version-groups")]
+    check::<Grouped>();
     #[cfg(feature = "version32")]
     check::<stm_backends::v32::model::SsStm<Recorder>>();
 }
@@ -454,6 +476,11 @@ fn budget_exhaustion_after_a_paired_write_preserves_values_and_versions() {
 fn single_reads_reject_stale_candidates_and_read_only_commits_keep_the_snapshot() {
     snapshots::<SsStm<Recorder>>();
     stale_candidate::<SsStm<Recorder>>();
+    #[cfg(feature = "version-groups")]
+    {
+        snapshots::<Grouped>();
+        stale_candidate::<Grouped>();
+    }
     #[cfg(feature = "version32")]
     {
         snapshots::<stm_backends::v32::model::SsStm<Recorder>>();

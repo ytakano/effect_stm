@@ -154,6 +154,11 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
             .unwrap(),
     );
     let observer = quote!(#runtime::retry::SegmentWatch::<O,{R},{W}>);
+    let commit = if program.effects().write_bound() == 0 {
+        quote!(commit_read_only)
+    } else {
+        quote!(commit)
+    };
     let watch = quote!(where H: #runtime::retry::SegmentWatch<O,{R},{W}>);
     let run = quote! {
         if #runtime::retry::Admission::closed(&self.watch) {
@@ -205,7 +210,7 @@ fn specialization(program: &VerifiedProgram, pool: Argument, runtime: &TokenStre
                         Ok(mut tx) => {
                             let before=#observer::reads(&self.watch,&tx);
                             match self.body::<{METERED}>(&mut tx,&mut state,&mut terminal,_owner) {
-                                Ok(value) => #observer::commit(&self.watch,tx).map(|()| value),
+                                Ok(value) => #observer::#commit(&self.watch,tx).map(|()| value),
                                 Err(exit) => {
                                     if let BodyExit::Retry=exit {
                                         retry=Option::Some(#observer::dependency(&self.watch,&tx,before));

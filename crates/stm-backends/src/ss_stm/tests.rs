@@ -679,8 +679,9 @@ fn segment_validation_detects_stale_overlap_and_tracks_costs() {
         assert_eq!(versions(&store), [0]);
         let counts = B::take_counters(&mut cx).unwrap();
         assert_eq!(counts.cas_attempts, Some([1, 2, 0][i]));
-        assert_eq!(counts.validations, Some([2, 1, 2][i]));
-        assert_eq!(counts.scanned_entries, Some([1, 2, 3][i]));
+        let reused = u64::from(reason == ReadConflict && cfg!(feature = "ss-pair-ro"));
+        assert_eq!(counts.validations, Some([2, 1, 2][i] - reused));
+        assert_eq!(counts.scanned_entries, Some([1, 2, 3][i] - reused));
         assert_eq!(B::take_counters(&mut cx).unwrap().cas_attempts, Some(0));
     }
     assert_eq!(B::into_values(store), [0]);

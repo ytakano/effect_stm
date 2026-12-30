@@ -164,7 +164,7 @@ fn pair_rejects_invalid_slots_before_capacity_and_can_overwrite_when_full() {
 }
 
 #[test]
-fn pair_ignores_hints_for_both_parts_of_segmented_stores() {
+fn pair_uses_hints_for_both_parts_of_segmented_stores() {
     let store = SsStm::init([10]);
     let cells = [[20, 30].map(SsStm::init_cell)];
     let mut cx = SsStm::scratch::<1, 1>();
@@ -172,9 +172,99 @@ fn pair_ignores_hints_for_both_parts_of_segmented_stores() {
         let mut tx = SsStm::begin_with_segments(&store, &mut cx, Table(&cells)).unwrap();
         assert_eq!(tx.read_single(slot), Ok(value));
         tx.write_after_single(slot, value + 1).unwrap();
-        assert!(!tx.used_first && !tx.used_pair);
+        assert!(tx.used_first && tx.used_pair);
         tx.commit().unwrap();
     }
     assert_eq!(SsStm::into_values(store), [11]);
     assert_eq!(cells[0][0].value.load(SeqCst), 21);
+}
+
+#[test]
+fn segmented_pair_keeps_the_prior_observation_through_read_and_commit() {
+    // Slot zero models the table generation read by the owner before the body.
+    let store = SsStm::init([0, 10]);
+    let cells = [[20, 30].map(SsStm::init_cell)];
+    let mut cx = SsStm::scratch::<2, 16>();
+    let mut other = SsStm::scratch::<0, 1>();
+    for slot in [1, 2] {
+        let mut tx = SsStm::begin_with_segments(&store, &mut cx, Table(&cells)).unwrap();
+        let generation = tx.read(0).unwrap();
+        let mut peer = SsStm::begin(&store, &mut other).unwrap();
+        peer.write(0, generation + 1).unwrap();
+        peer.commit().unwrap();
+        assert_eq!(tx.read_single(slot), Err(Fault::Conflict(ReadConflict)));
+        assert!(tx.used_first);
+        assert_eq!(tx.read_count(), 1);
+        tx.abort();
+        assert_eq!(SsStm::last_conflict_slot(&cx), Some(0));
+
+        let mut tx = SsStm::begin_with_segments(&store, &mut cx, Table(&cells)).unwrap();
+        assert_eq!(tx.read(0), Ok(generation + 1));
+        let value = tx.read_single(slot).unwrap();
+        assert_eq!((tx.read_slot(0), tx.read_slot(1)), (Some(0), Some(slot)));
+        tx.write_after_single(slot, value + 1).unwrap();
+        assert!(tx.used_first && tx.used_pair);
+        assert_eq!(tx.scratch.writes[0].read, 1);
+        assert_eq!(tx.max_write_slot, slot);
+        assert_eq!(tx.read_single(slot), Ok(value + 1));
+        let mut peer = SsStm::begin(&store, &mut other).unwrap();
+        peer.write(0, generation + 2).unwrap();
+        peer.commit().unwrap();
+        assert_eq!(tx.commit_read_only(), Err(Fault::Conflict(Validation)));
+        assert_eq!(SsStm::last_conflict_slot(&cx), Some(0));
+
+        let mut retry = SsStm::begin_with_segments(&store, &mut cx, Table(&cells)).unwrap();
+        assert_eq!(retry.read(0), Ok(generation + 2));
+        assert_eq!(retry.read_single(slot), Ok(value));
+        retry.write_after_single(slot, value + 2).unwrap();
+        retry.commit().unwrap();
+    }
+    assert_eq!(versions(&store), [8, 2]);
+    assert_eq!(cells[0][0].version.load(SeqCst), 2);
+    assert_eq!(SsStm::into_values(store), [4, 12]);
+    assert_eq!(cells.map(|s| s.map(SsStm::into_value)), [[22, 30]]);
+}
+
+#[test]
+fn segmented_wrong_hints_respect_aliases_bounds_and_the_pinned_table() {
+    let store = SsStm::init([1]);
+    let cells = [[20, 30], [40, 50]].map(|s| s.map(SsStm::init_cell));
+    let mut short = SsStm::scratch::<1, 0>();
+    let mut tx = SsStm::begin_with_segments(&store, &mut short, Table(&cells[..1])).unwrap();
+    assert_eq!(tx.read(1), Ok(20));
+    assert_eq!(tx.read_single(1), Ok(20));
+    assert_eq!(tx.read_count(), 1);
+    assert_eq!(tx.read_single(2), Err(Fault::ReadFull));
+    tx.abort();
+    for (slot, fault) in [(1, Fault::WriteFull), (3, Fault::OutOfBounds)] {
+        let mut tx = SsStm::begin_with_segments(&store, &mut short, Table(&cells[..1])).unwrap();
+        assert_eq!(tx.read_single(1), Ok(20));
+        assert_eq!(tx.write_after_single(slot, 9), Err(fault));
+        tx.abort();
+    }
+
+    let mut cx = SsStm::scratch::<2, 1>();
+    let mut tx = SsStm::begin_with_segments(&store, &mut cx, Table(&cells)).unwrap();
+    assert_eq!(tx.read(3), Ok(40));
+    assert_eq!(tx.read_single(0), Ok(1));
+    tx.write_after_single(3, 41).unwrap();
+    assert!(!tx.used_pair);
+    assert_eq!(tx.scratch.writes[0].read, 0);
+    tx.commit().unwrap();
+    let mut tx = SsStm::begin_with_segments(&store, &mut cx, Table(&cells[..1])).unwrap();
+    assert_eq!(tx.read(0), Ok(1));
+    assert_eq!(tx.read_single(3), Err(Fault::OutOfBounds));
+    tx.abort();
+    let mut tx = SsStm::begin_with_segments(&store, &mut cx, Table(&cells[..1])).unwrap();
+    assert_eq!(tx.read(0), Ok(1));
+    assert_eq!(tx.write_after_single(3, 42), Err(Fault::OutOfBounds));
+    tx.abort();
+    let mut tx = SsStm::begin_with_segments(&store, &mut cx, Table(&cells)).unwrap();
+    assert_eq!(tx.read_single(3), Ok(41));
+    tx.commit_read_only().unwrap();
+    assert_eq!(SsStm::into_values(store), [1]);
+    assert_eq!(
+        cells.map(|s| s.map(SsStm::into_value)),
+        [[20, 30], [41, 50]]
+    );
 }

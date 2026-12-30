@@ -173,6 +173,16 @@ impl<P: WaitPort<Q>, const Q: usize, A: AttemptLog> Watch<A> for WaitRegistry<P,
         self.notify_writes(writes);
         Ok(())
     }
+
+    #[inline]
+    fn commit_read_only(&self, tx: A) -> Result<(), Fault> {
+        if tx.write_count() == 0 {
+            tx.commit_read_only()
+        } else {
+            // A stale hint must still deliver the final write set on success.
+            self.commit(tx)
+        }
+    }
 }
 
 impl<H: Admission + ?Sized> Admission for &H {

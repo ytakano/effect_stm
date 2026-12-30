@@ -49,11 +49,21 @@ cargo +stable test --locked -p stm-bench --test cli
 再試行時の書込み省略、失敗後のロックと作業領域の再利用を検査する。
 書込み先が異なる場合も、必要な予算と1不足する予算で検査する。履歴検査は決めた交代順を対象にする。
 
+[`ss-pair-ro` の区画版と版共有](../../plan/ss_stm.md#区画版待機版共有のログ探索)では、
+[区画表を保持した試行](tests/opacity/segmented/instrument.rs)からも実際のヒントを転送する。
+競合した試行と再試行、予算不足での中止、読取り専用の確定と区画表の解放を履歴で照合する。
+[自動拡張と条件待機](../effect-stm/tests/delegated.rs)では、区画を追加して起床しても
+条件が偽なら再び待つこと、キャンセル後に枠を再利用できることを版共有の有無ごとに検査する。
+[委譲先での更新](tests/async_delegation.rs)は加入を強制し、Global Lock と SS-STM の両方で検査する。
+
 ```sh
 cargo +stable test --locked -p stm-conformance --features version32,version64,version-groups --test ss_reread --test ss_shared_groups
 cargo +stable test --locked -p stm-conformance --features model,version32,version64,version-groups --test opacity ss_hints:: -- --skip exhaustive_
-cargo +stable test --locked -p stm-backends --no-default-features --features ss-pair-ro,version32,version64
+cargo +stable test --locked -p stm-conformance --features model,version32,version64,version-groups --test opacity generated_segmented_pair_ -- --skip exhaustive_
+cargo +stable test --locked -p stm-backends --no-default-features --features ss-pair-ro,version32,version64,version-groups
 cargo +stable test --locked -p stm-compiler --test word_access --test repeat_codegen
+cargo +stable test --locked -p effect-stm --features std --test delegated
+cargo +stable test --locked -p stm-conformance --test async_delegation
 ```
 
 [バックエンド単体](../stm-backends/src/ss_stm/tests.rs)で先読み、ログ容量、ロック失敗、検証、解放、

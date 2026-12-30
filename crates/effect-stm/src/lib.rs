@@ -49,9 +49,10 @@
 //! `counter::with_initial_ungrouped(initial)?`, or
 //! `counter::builder().without_version_groups()`. To opt out in Cargo,
 //! disable default features and enable `ss-pair-ro` and `version64`.
-//! The default `ss-pair-ro` feature optimizes repeated reads and single
-//! word updates on fixed per-cell stores, including conditional updates
-//! to the same `Var<u32>`. For the original log search, enable `ss-stm`
+//! The default `ss-pair-ro` feature optimizes repeated reads, single-word
+//! updates and read-only commits on fixed and growable SS-STM stores.
+//! It works with version groups, condition waits and delegation.
+//! For the original log search, enable `ss-stm`
 //! instead. Other dependencies can enable these features transitively.
 //! With the `version-groups` feature, `Stm::new_grouped()`,
 //! `Stm::with_initial_grouped(...)` and `.version_groups()` explicitly

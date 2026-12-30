@@ -40,7 +40,7 @@ pub(super) fn dispatch<T>(run: impl FnOnce() -> T) -> (T, Vec<Hint>) {
     (run(), HINTS.take().unwrap())
 }
 
-fn hint(hint: Hint) {
+pub(super) fn hint(hint: Hint) {
     HINTS.with_borrow_mut(|list| {
         if let Some(list) = list {
             list.push(hint);

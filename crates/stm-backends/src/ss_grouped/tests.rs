@@ -1168,3 +1168,6 @@ mod segmented {
         assert_eq!(image(&pages[1]), [(3, 2), (3, 2), (3, 2), (3, 0), (3, 0)]);
     }
 }
+
+#[path = "hint_tests.rs"]
+mod hint_tests;

@@ -37,8 +37,23 @@ impl WordAccess {
     }
 }
 
+// Recognize both instructions of an exact `if condition { retry(); }`.
+// A guard can end the attempt but cannot add or skip an access on success.
+fn wait_guard(ops: &[Instruction], pc: usize) -> bool {
+    match ops[pc] {
+        Instruction::Check(_) => true,
+        Instruction::If { end, .. } => {
+            end == pc + 2 && matches!(ops.get(pc + 1), Some(Instruction::Retry))
+        }
+        Instruction::Retry if pc > 0 => {
+            matches!(ops[pc - 1], Instruction::If { end, .. } if end == pc + 1)
+        }
+        _ => false,
+    }
+}
+
 // Count sites, not distinct arguments: two reads of one Var have a bound
-// of one. Restrict the hint to straight-line code with no hidden accesses.
+// of one. Reject hidden accesses and all branches except wait guards.
 fn single_read(program: &VerifiedProgram) -> bool {
     let mut found = false;
     for (pc, &op) in program.instructions().iter().enumerate() {
@@ -66,6 +81,7 @@ fn single_read(program: &VerifiedProgram) -> bool {
                 }
             }
             Instruction::Return(_) => {}
+            _ if found && wait_guard(program.instructions(), pc) => {}
             _ => return false,
         }
     }
@@ -73,13 +89,13 @@ fn single_read(program: &VerifiedProgram) -> bool {
 }
 
 // Count sites, since multiple accesses to the same argument share a bound.
-// The only branch allowed skips the write, never the read or final return.
+// In addition to wait guards, one branch can skip the write.
 fn direct_pair(program: &VerifiedProgram) -> bool {
     use Expression::*;
     let Some((Instruction::Return(_), body)) = program.instructions().split_last() else {
         return false;
     };
-    if !program.result_type().is_scalar() || program.arguments().iter().any(|a| a.is_segmented()) {
+    if !program.result_type().is_scalar() {
         return false;
     }
     let mut read = None;
@@ -95,6 +111,7 @@ fn direct_pair(program: &VerifiedProgram) -> bool {
             {
                 read = Some(i);
             }
+            _ if read.is_some() && !written && branch_end.is_none() && wait_guard(body, pc) => {}
             Instruction::If { end, .. } if read.is_some() && !written && branch_end.is_none() => {
                 branch_end = Some(end);
             }

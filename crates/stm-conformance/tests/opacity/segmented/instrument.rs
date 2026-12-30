@@ -2,7 +2,7 @@
 //! response is delayed until the provisional segment has been recovered
 //! or installed and the actual table guard has been released.
 use super::*;
-use crate::observe::{Tx, capture, emit};
+use crate::observe::{Hint, Tx, capture, emit, hint};
 use std::{cell::Cell, sync::mpsc, time::Duration};
 use stm::Backend;
 type Pause = (mpsc::Sender<()>, mpsc::Receiver<()>);
@@ -87,28 +87,64 @@ impl<B: SegmentedBackend> SegmentedBackend for Observed<B> {
 }
 
 impl<T: Attempt> Attempt for Live<T> {
+    fn prefetch_reads(&mut self, slots: &[usize]) {
+        self.0.prefetch_reads(slots);
+    }
     fn read(&mut self, s: usize) -> Result<u32, Fault> {
         self.0.read(s)
+    }
+    fn read_single(&mut self, slot: usize) -> Result<u32, Fault> {
+        self.0.read_single(slot)
+    }
+    fn read_prefix_len(&self) -> usize {
+        self.0.read_prefix_len()
+    }
+    fn read_revisit_next(&mut self, slot: usize, cursor: &mut usize) -> Result<u32, Fault> {
+        self.0.read_revisit_next(slot, cursor)
+    }
+    fn read_revisit_at(
+        &mut self,
+        slot: usize,
+        cursor: &mut usize,
+        last: &mut usize,
+    ) -> Result<u32, Fault> {
+        self.0.read_revisit_at(slot, cursor, last)
     }
     fn write(&mut self, s: usize, v: u32) -> Result<(), Fault> {
         self.0.write(s, v)
     }
+    fn write_after_single(&mut self, slot: usize, value: u32) -> Result<(), Fault> {
+        self.0.write_after_single(slot, value)
+    }
+    fn write_revisit(&mut self, slot: usize, value: u32, position: usize) -> Result<(), Fault> {
+        self.0.write_revisit(slot, value, position)
+    }
     fn commit(self) -> Result<(), Fault> {
+        self.finish(Hint::Commit, T::commit)
+    }
+    fn commit_read_only(self) -> Result<(), Fault> {
+        self.finish(Hint::ReadOnly, T::commit_read_only)
+    }
+    fn abort(self) {
+        emit(Event::Abort);
+        self.0.0.abort();
+        end(Event::Aborted);
+    }
+}
+
+impl<T: Attempt> Live<T> {
+    fn finish(self, mode: Hint, commit: impl FnOnce(T) -> Result<(), Fault>) -> Result<(), Fault> {
+        hint(mode);
         emit(Event::Commit);
         let tx = self.0.0;
         let result = if FAIL.get() {
             tx.abort();
             Err(Fault::Conflict(ConflictReason::Validation))
         } else {
-            tx.commit()
+            commit(tx)
         };
         end(Event::Committed(result));
         result
-    }
-    fn abort(self) {
-        emit(Event::Abort);
-        self.0.0.abort();
-        end(Event::Aborted);
     }
 }
 
@@ -433,5 +469,109 @@ impl<B: stm_spi::SegmentedRebase> stm_spi::SegmentedRebase for Observed<B> {
 
     fn reset_segment(cells: &mut [B::Cell]) {
         B::reset_segment(cells)
+    }
+}
+
+stm::stm_module! {
+    pub mod guarded {
+        pub layout Storage {
+            markers: Fixed<2,u32>,
+            nodes: SegmentedPool<1,1,u32,FreeList>,
+        }
+        pub transaction add(p:SegmentedPool<1,1,u32>, x:Var<u32>) -> u32 {
+            let n=read(x);
+            check(n>0);
+            write(x,n+1);
+            n+1
+        }
+        pub transaction get(p:SegmentedPool<1,1,u32>, x:Var<u32>) -> u32 {
+            let n=read(x);
+            if n==0 {retry();}
+            n
+        }
+    }
+}
+
+#[test]
+fn generated_segmented_pair_retries_and_read_only_dispatch_releases_the_table() {
+    use crate::{observe::dispatch, ss_hints::race};
+    use Hint::*;
+    use guarded::*;
+    fn check<B: stm_spi::SegmentedRebase>() {
+        let mut db =
+            Stm::<Observed<B>>::with_layout(stm_host::segmented(Storage::new([10, 20]))).unwrap();
+        let mut cx = guarded::Context::<Observed<B>, 2, 1>::new();
+        let add = || add::bind(&db, db.nodes(), db.markers().at(1).unwrap()).unwrap();
+        let once = Policy::max_attempts(1).unwrap();
+        let (report, recorded) = race(
+            Event::Commit,
+            2,
+            || {
+                READER.set(true);
+                add().run(&mut cx, Policy::max_attempts(2).unwrap())
+            },
+            || {
+                let mut peer = guarded::Context::<Observed<B>, 2, 1>::new();
+                assert_eq!(request(false, || add().run(&mut peer, once)).result, Ok(21));
+            },
+        );
+        assert_eq!(
+            (report.result, report.attempts, report.conflicts),
+            (Ok(22), 2, 1)
+        );
+        assert_eq!(recorded.hints, [Single, Pair, Commit].repeat(2));
+        // The trace accesses only marker 1 and table generation 15.
+        let image = |value| {
+            let mut cells = [0; 16];
+            cells[..2].copy_from_slice(&[10, value]);
+            cells
+        };
+        recorded.check(image(20), image(21), image(22));
+
+        let short = once.with_instruction_budget(add::K - 1);
+        let ((failed, aborted), hints) =
+            dispatch(|| capture(|| request(false, || add().run(&mut cx, short))));
+        assert_eq!(failed.result, Err(SegmentedError::Stm(Error::Budget)));
+        assert_eq!(hints, [Single, Pair]);
+        assert!(aborted.ends_with(&[Event::Abort, Event::TableReleased(false), Event::Aborted]));
+        let get = || get::bind(&db, db.nodes(), db.markers().at(1).unwrap()).unwrap();
+        for fail in [true, false] {
+            let ((report, events), hints) =
+                dispatch(|| capture(|| request(fail, || get().run(&mut cx, once))));
+            assert_eq!(hints, [Single, ReadOnly]);
+            assert_eq!(
+                report.result,
+                if fail {
+                    Err(SegmentedError::Stm(Error::RetryLimit {
+                        last: ConflictReason::Validation,
+                    }))
+                } else {
+                    Ok(22)
+                }
+            );
+            assert!(events.contains(&Event::TableReleased(!fail)));
+            let trace: Vec<_> = aborted
+                .iter()
+                .copied()
+                .map(|e| (0, e))
+                .chain(events.into_iter().map(|e| (1, e)))
+                .collect();
+            assert_eq!(history::failure(image(22), &trace, Some(image(22))), None);
+        }
+        // Exclusive maintenance also checks the owner's real table borrows.
+        db.rebase().unwrap();
+        assert_eq!(db.into_values().unwrap().markers, [10, 22]);
+    }
+
+    check::<SsStm<Recorder>>();
+    #[cfg(feature = "version32")]
+    check::<stm_backends::v32::model::SsStm<Recorder>>();
+    #[cfg(feature = "version-groups")]
+    {
+        struct Siblings;
+        impl stm_spi::VersionGroups for Siblings {
+            const FIXED: &'static [(usize, usize)] = &[(1, 0)];
+        }
+        check::<<stm_backends::GroupedSsStm<Siblings> as stm_backends::model::FixedFixture>::Instrumented<Recorder>>();
     }
 }

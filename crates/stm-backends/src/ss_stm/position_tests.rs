@@ -172,14 +172,16 @@ fn short_logs_still_scan_pending_writes_but_use_the_read_position() {
 }
 
 #[test]
-fn segmented_hints_preserve_full_scans_and_snapshot_extension() {
+fn segmented_revisits_use_positions_only_with_pair_ro_and_validate_new_reads() {
     use crate::segmented_tests::Table;
     type B = SsStmWithCounters;
     let db = B::init([1]);
     let cells = [[2, 3].map(B::init_cell)];
-    let mut scratch = B::scratch::<2, 16>();
+    let mut scratch = B::scratch::<3, 16>();
     let mut tx = B::begin_with_segments(&db, &mut scratch, Table(&cells)).unwrap();
     assert_eq!(tx.read_single(0), Ok(1));
+    let optimized = cfg!(feature = "ss-pair-ro");
+    assert_eq!(tx.used_first, optimized);
     assert_eq!(tx.read(1), Ok(2));
     tx.write_revisit(0, 4, 0).unwrap();
     tx.write_revisit(1, 5, 1).unwrap();
@@ -191,19 +193,25 @@ fn segmented_hints_preserve_full_scans_and_snapshot_extension() {
     let mut writer = B::begin(&db, &mut other).unwrap();
     writer.write(0, 7).unwrap();
     writer.commit().unwrap();
-    // Even an exact position must detect the change to a different slot.
+    // Reusing a validated observation can keep the old snapshot. Extending
+    // the snapshot must detect the concurrent change to a different slot.
     cursor = 1;
     last = 1;
-    assert_eq!(
-        tx.read_revisit_at(1, &mut cursor, &mut last),
-        Err(Fault::Conflict(ReadConflict))
-    );
-    assert_eq!((cursor, last), (2, usize::MAX));
+    let revisit = tx.read_revisit_at(1, &mut cursor, &mut last);
+    if optimized {
+        assert_eq!(revisit, Ok(2));
+        assert_eq!((cursor, last), (2, 1));
+        assert_eq!(tx.read(2), Err(Fault::Conflict(ReadConflict)));
+    } else {
+        assert_eq!(revisit, Err(Fault::Conflict(ReadConflict)));
+        assert_eq!((cursor, last), (2, usize::MAX));
+    }
     tx.abort();
     assert_eq!(B::last_conflict_slot(&scratch), Some(0));
     let d = B::scan_details(&scratch).unwrap();
-    assert_eq!((d.position_hits, d.rereads), (0, 0));
-    assert_eq!((d.pending.entries, d.link.entries), (3, 3));
+    let hits = u64::from(optimized);
+    assert_eq!((d.position_hits, d.rereads), (hits, hits));
+    assert_eq!((d.pending.entries, d.link.entries), (3 - hits, 3 - hits));
     assert_eq!((d.revalidate.calls, d.revalidate.entries), (3, 2));
 
     let mut retry = B::begin_with_segments(&db, &mut scratch, Table(&cells)).unwrap();
@@ -212,7 +220,7 @@ fn segmented_hints_preserve_full_scans_and_snapshot_extension() {
     cursor = 1;
     last = 1;
     assert_eq!(retry.read_revisit_at(1, &mut cursor, &mut last), Ok(2));
-    assert_eq!((cursor, last), (2, usize::MAX));
+    assert_eq!((cursor, last), (2, if optimized { 1 } else { usize::MAX }));
     retry.commit_read_only().unwrap();
     assert_eq!(B::into_values(db), [7]);
     assert_eq!(cells.map(|s| s.map(B::into_value)), [[2, 3]]);
