@@ -6,7 +6,9 @@ import gzip
 import io
 import json
 from pathlib import Path
+import re
 from statistics import median
+import tomllib
 
 from .archive import inspect, packed, read, sha
 from .audit import executable
@@ -134,18 +136,31 @@ def summarize(records, invalid, phase):
             "observations.csv.gz": each, "quality.csv.gz": workload}
 
 
+def package_lines(tree):
+    """Cargo tree includes absolute workspace locations even with --prefix none."""
+    return [re.sub(r"\(/[^()]*?/crates/", "(crates/", line).rstrip()
+            for line in tree.splitlines()]
+
+
 def environment(root, m, records):
     audit = read(root.parent/("diagnostic-audit.gz" if m["stage"] == "diagnostic"
                               else "normal-audit.gz"))
     require(sha(packed(audit)) == m["audit"] and audit["build"] == m["build"], "wrong audit")
     settings = m["build"].copy()
     # Avoid publishing local paths, host names, and kernel session IDs.
-    settings["features_sha256"] = sha(settings.pop("features").encode())
-    settings["runtime_sha256"] = sha(settings.pop("runtime").encode())
+    for key in ("features", "runtime"):
+        tree = settings.pop(key)
+        settings[key+"_sha256"] = sha(tree.encode())
+        settings[key+"_tree"] = package_lines(tree)
+    settings["target_cpu"] = settings.pop("cpu")
+    settings["manifest_sha256"] = sha(packed(m))
+    manifest = Path("Cargo.toml").read_bytes()
+    require(sha(manifest) == settings["cargo_toml"], "changed profile source")
+    settings["profile_settings"] = tomllib.loads(manifest.decode())["profile"]["paper"]
     summaries, clocks = [], []
     for path in sorted((root/"sessions").glob("*.gz")):
         s = read(path)
-        require(sha(packed(s)) == path.stem and s["series"] == sha(packed(m)), "bad clock session")
+        require(sha(packed(s)) == path.stem and s["series"] == settings["manifest_sha256"], "bad clock session")
         before = s["before"]
         end = root/"end"/path.name
         after = read(end)["after"] if end.exists() else None
@@ -158,7 +173,8 @@ def environment(root, m, records):
         for c, pair in zip(s["calibration"], s["pair_ns"], strict=True):
             require(c["cpu"] == pair["cpu"], "clock cost CPU")
             clocks.append(dict(session=path.stem, hz=c["hz"], **pair))
-    settings.update(cpu=m["cpu"], schedule_sha256=sha(packed(m["plan"])),
+    settings.update(cpu=m["cpu"], controller=m.get("controller"),
+                    schedule_sha256=sha(packed(m["plan"])),
                     stage=m["stage"], python=m["python"], input_files=m["input_files"],
                     source=m["source"], timeouts=m["timeouts"], sessions=summaries,
                     audit={k: audit[k] for k in ("symbols", "recording")})

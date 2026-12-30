@@ -147,6 +147,14 @@ def freeze(base):
     print(json.dumps(settings, indent=2, sort_keys=True))
 
 
+def controller():
+    paths = [Path("bench/paper", mod+".py") for mod in
+             ("archive", "audit", "inputs", "runner", "schedule", "stats", "verify")]
+    paths.extend(map(Path, ("bench/hx90.py", "bench/hx90_snapshot.py", "bench/stamp/audit.py",
+                            "bench/evaluation/recording.c")))
+    return {str(path): inputs.digest(path) for path in paths}
+
+
 def setup(base, stage):
     diagnostic = stage == "diagnostic"
     binary = executable(diagnostic)
@@ -158,6 +166,7 @@ def setup(base, stage):
     inputs.verify()
     machine = check()
     m = dict(format=2, stage=stage, build=build, audit=sha(packed(audit)), cpu=machine,
+             controller=controller(),
              plan=schedule(stage), inputs={}, timeouts={}, python=platform.python_version(),
              source=inputs.REVISION, input_files=inputs.FILES)
     if stage in ("study", "diagnostic"):
@@ -168,7 +177,8 @@ def setup(base, stage):
                 and settings["build"] == pilot["build"]["binary"]
                 and (pilot["build"]["revision"] == build["revision"] if diagnostic
                      else pilot["build"] == build)
-                and pilot["cpu"] == machine, "different pilot settings")
+                and pilot["controller"] == m["controller"] and pilot["cpu"] == machine,
+                "different pilot settings")
         m.update(inputs=settings["inputs"], timeouts=settings["timeouts"], freeze=sha(packed(settings)))
     elif stage == "smoke":
         m["timeouts"] = {a+"-"+mode: 300 for a in APPS for mode in ("task", "tx")}
@@ -274,6 +284,7 @@ def run(base, stage, limit, progress):
         if sid:
             finish(root, sid, data)
     require(identity(stage == "diagnostic", binary) == m["build"], "binary changed")
+    require(controller() == m["controller"], "controller changed")
     inputs.verify()
 
 

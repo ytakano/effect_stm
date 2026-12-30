@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from .report import export, summarize
+from .report import export, package_lines, summarize
 from .schedule import schedule
 from .test_stats import row
 
@@ -53,6 +53,11 @@ class Reporting(unittest.TestCase):
                      and x["app"] == "bayes" and x["workers"] == 7 and x["engine"] == "ss")
         self.assertEqual((scale["pairs"], scale["efficiency"]), (35, 1/7))
         self.assertTrue(all(x["n"] == 72 for x in out["summary.csv"] if x["mode"] == "tx"))
+
+    def test_cargo_tree_has_features_and_relative_paths(self):
+        s = "├── stm-macros (proc-macro) (/absolute/path/crates/stm-macros) version-groups  "
+        self.assertEqual(package_lines(s),
+                         ["├── stm-macros (proc-macro) (crates/stm-macros) version-groups"])
 
     def test_csv_check(self):
         with TemporaryDirectory() as td:
