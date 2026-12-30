@@ -1,0 +1,182 @@
+"""Paper executable and separate allocation/file tracing audits (Linux/glibc)."""
+import argparse
+import json
+import os
+import re
+import resource
+import subprocess
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+from bench.stamp.audit import INSTRUCTION, LABEL, LLD, NM, _clean
+
+from .archive import evidence, packed, replay, save, sha
+from .inputs import digest
+from .schedule import APPS, schedule
+from .stats import require
+from .verify import validate
+
+BUILD = Path("target/paper")
+
+
+def executable(diagnostic):
+    return (BUILD / ("current-diagnostic" if diagnostic else "current-normal")).resolve(strict=True) / "paper"
+
+
+def command(*args):
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE).stdout
+
+
+def identity(diagnostic):
+    binary = executable(diagnostic)
+    d = binary.parent
+    subprocess.run(["sha256sum", "--check", "--status", "SHA256SUMS"], cwd=d, check=True)
+    revision = (d / "revision").read_text().strip()
+    require(re.fullmatch(r"[a-f0-9]{40}", revision), "missing revision")
+    command("git", "diff", "--exit-code", "--quiet", revision, "--", "crates",
+            "Cargo.toml", "Cargo.lock", "bench/paper/build.sh")
+    features = (d / "features.txt").read_text()
+    require(all(s in features for s in ("ss-pair-ro", "version-groups", "wait-timing"))
+            and "explicit-layout" not in features
+            and ("diagnostic" in features.splitlines()[0]) == diagnostic, "wrong feature closure")
+    return dict(binary=digest(binary), lock=digest(Path("Cargo.lock")),
+                revision=revision, target="x86_64-unknown-linux-gnu", cpu="znver3",
+                profile="paper", cargo=command("cargo", "+stable", "-V").decode().strip(),
+                rustc=command("rustc", "+stable", "-Vv").decode(), features=features,
+                runtime=(d / "runtime.txt").read_text(), map=digest(d / "paper.map"),
+                build=digest(Path("bench/paper/build.sh")), cargo_toml=digest(Path("Cargo.toml")))
+
+
+def inspect_symbols(binary):
+    link = binary.with_suffix(".map").read_bytes()
+    tree = (binary.parent / "runtime.txt").read_bytes()
+    nm = command("nm", "-nSC", "--defined-only", binary)
+    asm = command("objdump", "-dC", "--no-show-raw-insn", binary)
+    for kind, data in (("tree", tree), ("map", link), ("nm", nm), ("objdump", asm)):
+        _clean(kind, data)
+    require({b"stm-bench", b"stm", b"stm-spi", b"stm-backends", b"stm-delegation",
+             b"stm-bench-clock"} <= set(re.findall(rb"^(\S+) v[0-9]", tree, re.M)), "runtime")
+    entries, runs, dispatch = {}, Counter(), Counter()
+    flags = {a: set() for a in APPS}
+    for entry in NM.finditer(nm):
+        name = entry[3]
+        m = re.match(rb"<?&?paper::(?:new_apps|existing)::(\w+)::", name)
+        if not m:
+            continue
+        app = m[1].decode()
+        if b"::run_with::<" in name and name.endswith(b">>"):
+            runs[app] += 1
+            opts = re.search(rb"((?:true|false), (?:true|false), (?:true|false))>>$", name)
+            require(opts, f"unexpected entry {name}")
+            family = next((k for k in ("tl2", "ss_stm") if f"::{k}::".encode() in name), None)
+            if family:
+                flags[app].add((family, opts[1]))
+        elif name.endswith(b" as stm::dispatch::Store>::run"):
+            dispatch[app] += 1
+        else:
+            continue
+        loc = int(entry[1], 16), int(entry[2], 16)
+        require(name not in entries and all(loc), "duplicate or empty symbol")
+        entries[name] = loc
+    expected = {("ss_stm", f"{pf}, {ro}, {rw}".lower().encode())
+                for pf in (True, False) for ro in (True, False) for rw in (True, False)
+                if not pf or ro == rw}
+    expected.update(("tl2", f"false, {ro}, {rw}".lower().encode())
+                    for ro in (True, False) for rw in (True, False))
+    for a in APPS:
+        # ThinLTO may merge equivalent transaction dispatchers, e.g. PF
+        # on an application with no statically prefetchable reads.
+        require(runs[a] in (16, 18) and flags[a] == expected and dispatch[a] >= 8,
+                f"missing engine for {a}: {runs[a]}, {len(flags[a])}, {dispatch[a]}")
+    mapped = {}
+    for entry in LLD.finditer(link):
+        name = re.sub(rb" \(\.llvm\.[0-9]+\)$", b"", entry[3])
+        if name in entries:
+            require(name not in mapped, "duplicate map symbol")
+            mapped[name] = int(entry[1], 16), int(entry[2], 16)
+    require(mapped == entries, "inconsistent nm and link map")
+    labels = set()
+    for label in LABEL.finditer(asm):
+        if label[2] in entries:
+            addr = entries[label[2]][0]
+            inst = INSTRUCTION.match(asm, label.end()+1)
+            require(addr == int(label[1], 16) and inst and int(inst[1], 16) == addr,
+                    "disassembly label mismatch")
+            labels.add(label[2])
+    require(labels == set(entries), "missing disassembly")
+    fences = re.findall(rb"\bmfence\s+[0-9a-f]+:\s+rdtscp\s+[0-9a-f]+:\s+lfence\b", asm)
+    require(fences and len(fences) == asm.count(b"\trdtscp"), "unordered TSC read")
+    calls = set(int(x, 16) for x in re.findall(rb"\bcallq?\s+([0-9a-f]+) <", asm))
+    targets = [addr for name, (addr, _) in entries.items() if b"::Store>::run" in name]
+    require(targets and all(addr in calls for addr in targets), "missing direct dispatch call")
+    return dict(nm=sha(nm), assembly=sha(asm), entries=runs, dispatchers=dispatch,
+                runtime=sha(tree), map=sha(link),
+                directly_called=len(targets), tsc_sequences=len(fences))
+
+
+def recording(binary, diagnostic):
+    calibration = json.loads(command(binary, "calibrate"))["calibration"]
+    cases = {}
+    for item in schedule("diagnostic" if diagnostic else "smoke"):
+        spec = dict(app=item["app"], engine=item["engine"], workers=item["workers"],
+                    mode="task" if diagnostic else item["mode"], smoke=True, audit=True, timeout=300)
+        cases[packed(spec)] = spec
+    with tempfile.TemporaryDirectory() as temp:
+        lib = Path(temp) / "recording.so"
+        log = Path(temp) / "trace"
+        command("cc", "-DSTAMP_WINDOWS", "-shared", "-fPIC", "-O2", "-o", lib,
+                "bench/evaluation/recording.c")
+        env = dict(os.environ, MALLOC_ARENA_MAX="1", LC_ALL="C")
+        for i, spec in enumerate(cases.values()):
+            data = packed(dict(spec, calibration=calibration))
+            # Stop only at monitored syscalls. Stopping CLOCK_MONOTONIC_RAW
+            # in ptrace would itself widen the HPET read brackets.
+            p = subprocess.run(["strace", "--seccomp-bpf", "-f", "-qq", "-e",
+                                "trace=%file,%desc,%memory,getrusage",
+                                "-o", log, "-E", f"LD_PRELOAD={lib}", "-E", "I19_WINDOWS=1",
+                                "-E", "COMPARISON_AUDIT=1", binary], input=data, env=env,
+                               capture_output=True, timeout=360)
+            require(p.returncode == 0 and b"comparison-audit-ok" in p.stderr,
+                    f"recording audit {spec}: {p.returncode}, {p.stderr[-500:]!r}")
+            row = json.loads(p.stdout)
+            validate(row, spec, diagnostic)
+            require(row["status"] == "complete", f"audit {spec}: {row['clock_error']}")
+            replay(binary, [evidence(row, calibration)])
+            active, windows = False, 0
+            for line in log.read_text().splitlines():
+                if "mlockall(MCL_CURRENT)" in line and "= 0" in line:
+                    require(not active, "nested mlockall")
+                    active = True
+                elif "munlockall()" in line and "= 0" in line:
+                    require(active, "unexpected unlock")
+                    windows += 1
+                    active = False
+                elif active or "getrusage(" in line:
+                    raise ValueError(f"unexpected syscall in {spec}: {line[:200]}")
+            require(windows == 1 and not active, "missing window")
+            if (i+1) % 20 == 0:
+                print(f"{binary}: {i+1}/{len(cases)} recording windows", flush=True)
+        p = subprocess.run([binary], input=data, capture_output=True, env=env,
+                           preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_MEMLOCK, (0, 0)))
+        require(p.returncode and not p.stdout and b"RLIMIT_MEMLOCK" in p.stderr, "mlock rejection")
+    return dict(windows=len(cases), cases=sha(b"\n".join(cases)), lock_rejection=True)
+
+
+def audit(root, diagnostic):
+    binary = executable(diagnostic)
+    before = identity(diagnostic)
+    symbols = inspect_symbols(binary)
+    windows = recording(binary, diagnostic)
+    require(identity(diagnostic) == before, "binary changed during audit")
+    save(root / ("diagnostic-audit.gz" if diagnostic else "normal-audit.gz"),
+         dict(build=before, symbols=symbols, recording=windows))
+    print(symbols, windows)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--diagnostic", action="store_true")
+    args = parser.parse_args()
+    audit(args.root, args.diagnostic)
