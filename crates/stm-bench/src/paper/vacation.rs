@@ -28,26 +28,25 @@ macro_rules! vacation_transactions {
                     stock: [u32; $items],
                     customers: [Account; $accounts],
                     cancel_keys: [u32; $overflow],
-                    changes: [u32; 7],
-                    selected: [u32; 21],
                 }
 
-                fn better(slot:u32,token:u32)->u32 {
+                fn better(old:u32,token:u32)->u32 {
                     if token >= 0x80000000 { return token; }
-                    let old = read(selected[slot]);
                     if (read(stock[token & 2097151]) & 127) > (read(stock[old & 2097151]) & 127) { return token; }
                     old
                 }
 
-                pub transaction reserve(id:u32,base:u32,count:u32,groups:u32,q:Updates)->u32 {
+                pub transaction reserve(id:u32,count:u32,groups:u32,q:Updates)->u32 {
+                    local { winners: [u32; 3] }
                     for j in 0..bounded(count,4) {
                         let item = operation(q,j);
-                        let slot = base + ((item >> 27) & 3);
-                        write(selected[slot], better(slot,item));
+                        let slot = (item >> 27) & 3;
+                        let best = better(winners.get(slot), item);
+                        winners.set(slot, best);
                     }
                     let before = read(customers[id].bill);
                     for i in 0..bounded(groups,3) {
-                        let token = read(selected[base+i]);
+                        let token = winners.get(i);
                         let key = token & 2097151;
                         let entry = read(stock[key]);
                         let price = entry & 127;
@@ -141,14 +140,14 @@ macro_rules! vacation_transactions {
                     1
                 }
 
-                pub transaction update(id:u32,count:u32,q:Updates)->u32 {
-                    write(changes[id],0);
+                pub transaction update(count:u32,q:Updates)->u32 {
+                    let mut changes = 0;
                     for i in 0..bounded(count,4) {
                         let token=operation(q,i);
                         let changed=update_item(token & 2097151,token >> 21);
-                        write(changes[id],read(changes[id])+changed);
+                        changes = changes + changed;
                     }
-                    read(changes[id])
+                    changes
                 }
             }
         }
@@ -157,7 +156,7 @@ macro_rules! vacation_transactions {
 vacation_transactions!(1887438, 629146, 2048);
 const _: () = assert!(tx::READ_BOUND == 95 && tx::WRITE_BOUND == 67);
 
-paper_app!(stock, customers, cancel_keys, changes, selected);
+paper_app!(stock, customers, cancel_keys);
 
 #[derive(Clone, Copy)]
 enum Request {
@@ -434,8 +433,6 @@ impl App {
                 bill: ACTIVE,
             }; RANGE],
             cancel_keys: [0; OVERFLOW_KEYS],
-            selected: [0; 21],
-            changes: [0; 7],
         };
         for kind in 0..3 {
             state.stock[kind * RANGE..(kind + 1) * RANGE]
@@ -465,16 +462,14 @@ impl App {
                     tokens,
                 } => {
                     let q = arguments(tokens);
-                    let base = worker * 3;
                     transact!(
                         client,
                         meter,
-                        |db| tx::reserve::bind(db, id, base as u32, count, groups, q),
+                        |db| tx::reserve::bind(db, id, count, groups, q),
                         |s| {
                             book(
                                 &mut s.stock,
                                 &mut s.customers[id as usize],
-                                &mut s.selected[base..base + 3],
                                 &tokens[..count as usize],
                                 groups as usize,
                             )?
@@ -500,16 +495,9 @@ impl App {
                 }
                 Request::Update { count, tokens } => {
                     let q = arguments(tokens);
-                    transact!(
-                        client,
-                        meter,
-                        |db| tx::update::bind(db, worker as u32, count, q),
-                        |s| {
-                            let changed = update(&mut s.stock, &tokens[..count as usize])?;
-                            s.changes[worker] = changed;
-                            changed
-                        }
-                    )
+                    transact!(client, meter, |db| tx::update::bind(db, count, q), |s| {
+                        update(&mut s.stock, &tokens[..count as usize])?
+                    })
                 }
             }?;
             local.record(request, response);
@@ -574,13 +562,7 @@ impl App {
 
 // Stage checked arithmetic before modifying the global mutex image. All
 // indices and group boundaries have been validated by input construction.
-fn book(
-    stock: &mut [u32],
-    customer: &mut tx::Account,
-    selected: &mut [u32],
-    tokens: &[u32],
-    groups: usize,
-) -> Step<u32> {
+fn book(stock: &mut [u32], customer: &mut tx::Account, tokens: &[u32], groups: usize) -> Step<u32> {
     let mut winners = [0u32; 3];
     let price = |token: u32| stock[(token & ID_MASK) as usize] & 127;
     for &token in tokens {
@@ -612,7 +594,6 @@ fn book(
         }
     }
     let result = account.bill.checked_sub(before).ok_or(Fault::Invalid)?;
-    selected[..groups].copy_from_slice(&winners[..groups]);
     for &(key, value) in &pending[..changed] {
         stock[key] = value;
     }
@@ -723,6 +704,161 @@ mod tests {
         vacation_transactions!(128, 1, 64);
     }
 
+    use stm::{Attempt, containers::Failure};
+    use stm_backends::Tl2;
+
+    #[test]
+    fn generated_resource_bounds_match_the_paper_layout() {
+        assert_eq!((tx::FIXED_CELLS, tx::LOCAL_WORDS), (3_776_924, 3));
+        use tx::{cancel, reserve, update};
+        assert_eq!(
+            (reserve::K, reserve::READ_BOUND, reserve::WRITE_BOUND),
+            (347, 22, 15)
+        );
+        assert_eq!(
+            (update::K, update::READ_BOUND, update::WRITE_BOUND),
+            (219, 4, 4)
+        );
+        assert_eq!(
+            (cancel::K, cancel::READ_BOUND, cancel::WRITE_BOUND),
+            (2820, 95, 67)
+        );
+    }
+
+    // Abort at the first commit per worker, after all tentative writes.
+    struct RetryOnce;
+    struct RetryTx<'a, T>(T, &'a mut bool);
+
+    impl Backend for RetryOnce {
+        const ID: &'static str = "vacation-retry-once";
+        type Store<const N: usize> = <Tl2 as Backend>::Store<N>;
+        type Scratch<const R: usize, const W: usize> = (<Tl2 as Backend>::Scratch<R, W>, bool);
+        type Tx<'a, const N: usize, const R: usize, const W: usize> =
+            RetryTx<'a, <Tl2 as Backend>::Tx<'a, N, R, W>>;
+
+        fn init<const N: usize>(values: [u32; N]) -> Self::Store<N> {
+            Tl2::init(values)
+        }
+        fn into_values<const N: usize>(store: Self::Store<N>) -> [u32; N] {
+            Tl2::into_values(store)
+        }
+        fn scratch<const R: usize, const W: usize>() -> Self::Scratch<R, W> {
+            (Tl2::scratch(), true)
+        }
+        fn begin<'a, const N: usize, const R: usize, const W: usize>(
+            store: &'a Self::Store<N>,
+            scratch: &'a mut Self::Scratch<R, W>,
+        ) -> Result<Self::Tx<'a, N, R, W>, stm::Fault> {
+            Ok(RetryTx(Tl2::begin(store, &mut scratch.0)?, &mut scratch.1))
+        }
+    }
+
+    impl<T: Attempt> Attempt for RetryTx<'_, T> {
+        fn read(&mut self, i: usize) -> Result<u32, stm::Fault> {
+            self.0.read(i)
+        }
+        fn write(&mut self, i: usize, value: u32) -> Result<(), stm::Fault> {
+            self.0.write(i, value)
+        }
+        fn commit(self) -> Result<(), stm::Fault> {
+            if std::mem::take(self.1) {
+                self.0.abort();
+                return Err(stm::Fault::Conflict(stm::spi::ConflictReason::Validation));
+            }
+            self.0.commit()
+        }
+        fn abort(self) {
+            self.0.abort()
+        }
+    }
+
+    fn on_small_table<B: Backend>(conflicts: u32) {
+        use small::tx as test;
+        let mut stock = [0; 128];
+        stock[..5].copy_from_slice(&[
+            BLOCK + 12800 + 70,
+            BLOCK + 12800 + 70,
+            BLOCK + 90,
+            BLOCK + 12800 + 60,
+            BLOCK + 12800 + 50,
+        ]);
+        stock[127] = u32::MAX;
+        let mut account = tx::Account { mask: 0, bill: 0 };
+        let db = test::Stm::<B>::with_initial(test::Initial {
+            stock,
+            customers: [test::Account { mask: 0, bill: 0 }],
+            cancel_keys: [0; 64],
+        })
+        .unwrap();
+        let policy = stm::Policy::max_attempts(2).unwrap();
+        let args = |[a, b, c, d]: [u32; 4]| test::Updates { a, b, c, d };
+        let mut cx = test::Context::<B>::new();
+        let mut reserve = |tokens, count, groups| {
+            test::reserve::bind(&db, 0, count, groups, args(tokens))
+                .unwrap()
+                .run(&mut cx, policy.with_instruction_budget(test::reserve::K))
+        };
+        let second = ACTIVE | (1 << 27) | (3 << 21) | 3;
+        let third = ACTIVE | (2 << 27) | (63 << 21) | 4;
+        // The third winner is invalid only after the first two reservations.
+        let bad = reserve([ACTIVE, second, third | 128, 0], 3, 3);
+        assert_eq!(bad.result, Err(Failure::Stm(stm::Fault::OutOfBounds)));
+        assert_eq!(bad.attempts, 1);
+        let tie = [ACTIVE, (1 << 21) | 1, second, third];
+        let sold_out = [ACTIVE | (1 << 21) | 1, (2 << 21) | 2, 0, 0];
+        for (tokens, count, groups, value, retries) in [
+            (tie, 4, 3, ACTIVE + 180 * 256 + 3, conflicts),
+            (tie, 4, 3, 0, 0),
+            (sold_out, 2, 1, 0, 0),
+        ] {
+            let report = reserve(tokens, count, groups);
+            assert_eq!(report.result, Ok(value));
+            assert_eq!((report.attempts, report.conflicts), (1 + retries, retries));
+            assert_eq!(
+                book(
+                    &mut stock,
+                    &mut account,
+                    &tokens[..count as usize],
+                    groups as usize
+                ),
+                Ok(value)
+            );
+        }
+        assert_eq!(account.mask, (1 << 63) | 9);
+
+        let mut cx = test::Context::<B>::new();
+        let mut issue = |tokens, count| {
+            test::update::bind(&db, count, args(tokens))
+                .unwrap()
+                .run(&mut cx, policy.with_instruction_budget(test::update::K))
+        };
+        let bad = issue([(50 << 21) | 5, (90 << 21) | 127, 0, 0], 2);
+        assert_eq!(bad.result, Err(Failure::Stm(stm::Fault::Arithmetic)));
+        assert_eq!(bad.attempts, 1);
+        let repeated = [(50 << 21) | 5, 5, 5, (80 << 21) | 5];
+        let report = issue(repeated, 4);
+        assert_eq!(report.result, Ok(3));
+        assert_eq!(
+            (report.attempts, report.conflicts),
+            (1 + conflicts, conflicts)
+        );
+        assert_eq!(update(&mut stock, &repeated), Ok(3));
+        assert_eq!(issue([6; 4], 1).result, Ok(0));
+        let state = db.into_values();
+        assert_eq!(state.stock, stock);
+        assert_eq!(
+            (state.customers[0].mask, state.customers[0].bill),
+            (account.mask, account.bill)
+        );
+    }
+
+    #[test]
+    fn reserve_and_update_reuse_scratch_after_failure_and_retry() {
+        on_small_table::<Tl2>(0);
+        on_small_table::<stm_backends::SsStm>(0);
+        on_small_table::<RetryOnce>(1);
+    }
+
     fn test_keys(keys: tx::CancelKeys) -> small::tx::CancelKeys {
         let tx::CancelKeys {
             a,
@@ -757,7 +893,6 @@ mod tests {
     #[test]
     fn cancellation_matches_the_original_key_list_and_rolls_back_a_final_overflow() {
         use small::tx as test;
-        use stm_backends::Tl2;
         let policy = stm::Policy::max_attempts(1)
             .unwrap()
             .with_instruction_budget(u32::MAX);
@@ -793,8 +928,6 @@ mod tests {
                     stock,
                     customers: [test::Account { mask, bill }],
                     cancel_keys,
-                    changes: [0; 7],
-                    selected: [0; 21],
                 })
                 .unwrap();
                 let mut cx = test::Context::<Tl2>::new();
@@ -873,7 +1006,6 @@ mod tests {
                         } => book(
                             &mut s.stock,
                             &mut s.customers[id as usize],
-                            &mut s.selected[..3],
                             &tokens[..count as usize],
                             groups as usize,
                         ),
@@ -921,22 +1053,15 @@ mod tests {
     fn ties_duplicates_sold_out_and_price_changes() {
         let mut stock = [BLOCK + 12800 + 70, BLOCK + 12800 + 70, BLOCK + 90];
         let mut account = tx::Account { mask: 0, bill: 0 };
-        let mut selected = [0; 3];
         let same_price = [ACTIVE, (1 << 21) | 1];
         assert_eq!(
-            book(&mut stock, &mut account, &mut selected, &same_price, 1).unwrap(),
+            book(&mut stock, &mut account, &same_price, 1).unwrap(),
             ACTIVE + 70 * 256 + 1
         );
         assert_eq!(account.mask, 1);
-        assert_eq!(
-            book(&mut stock, &mut account, &mut selected, &same_price, 1).unwrap(),
-            0
-        );
+        assert_eq!(book(&mut stock, &mut account, &same_price, 1).unwrap(), 0);
         let sold_out = [ACTIVE | (1 << 21) | 1, (2 << 21) | 2];
-        assert_eq!(
-            book(&mut stock, &mut account, &mut selected, &sold_out, 1).unwrap(),
-            0
-        );
+        assert_eq!(book(&mut stock, &mut account, &sold_out, 1).unwrap(), 0);
         assert_eq!(update(&mut stock, &[90 << 21]).unwrap(), 1);
         assert_eq!(
             cancel_short(&mut stock, &mut account, &[0, 1, 2]).unwrap(),
