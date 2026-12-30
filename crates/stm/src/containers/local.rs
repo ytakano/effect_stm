@@ -42,6 +42,22 @@ impl<B: Backend, const R: usize, const W: usize, const L: usize> LocalContext<B,
     }
 }
 
+fn capacity(words: &[u32], header: usize) -> Result<u32> {
+    words
+        .len()
+        .checked_sub(header)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .ok_or(Failure::Invalid)
+}
+
+fn checked_index(index: u32, len: u32) -> Result<usize> {
+    if index >= len {
+        return Err(Fault::OutOfBounds.into());
+    }
+    Ok(index as usize)
+}
+
 /// A FIFO whose length and head precede its ring of values. Only a push
 /// can make a slot readable after initialization or a clear.
 #[doc(hidden)]
@@ -50,16 +66,8 @@ pub struct LocalQueue<'a> {
 }
 
 impl<'a> LocalQueue<'a> {
-    fn capacity(words: &[u32]) -> Result<usize> {
-        words
-            .len()
-            .checked_sub(2)
-            .filter(|&n| n > 0 && n <= u32::MAX as usize)
-            .ok_or(Failure::Invalid)
-    }
-
     pub fn new(words: &'a mut [u32]) -> Result<Self> {
-        Self::capacity(words)?;
+        capacity(words, 2)?;
         let mut queue = Self { words };
         queue.clear()?;
         Ok(queue)
@@ -114,13 +122,111 @@ impl<'a> LocalQueue<'a> {
 
     /// Check the queue after the body returns, including early returns.
     pub fn finish(words: &[u32]) -> Result<()> {
-        let capacity = Self::capacity(words)? as u32;
+        let capacity = capacity(words, 2)?;
         if words[0] > capacity || words[1] >= capacity {
             return Err(Failure::Invalid);
         }
         if words[0] != 0 {
             return Err(Failure::Limit);
         }
+        Ok(())
+    }
+}
+
+/// Vectors and stacks share a length word followed by their elements.
+/// Only the initialized prefix is accessible, even through indexed writes.
+#[doc(hidden)]
+pub struct LocalVec<'a> {
+    words: &'a mut [u32],
+}
+
+impl<'a> LocalVec<'a> {
+    pub fn new(words: &'a mut [u32]) -> Result<Self> {
+        capacity(words, 1)?;
+        words[0] = 0;
+        Ok(Self { words })
+    }
+
+    pub fn len(&self) -> Result<u32> {
+        Ok(self.words[0])
+    }
+
+    pub fn is_empty(&self) -> Result<bool> {
+        Ok(self.len()? == 0)
+    }
+
+    pub fn clear(&mut self) -> Result<()> {
+        self.words[0] = 0;
+        Ok(())
+    }
+
+    pub fn push(&mut self, value: u32) -> Result<()> {
+        let len = self.len()? as usize;
+        if len == self.words.len() - 1 {
+            return Err(Failure::Full);
+        }
+        self.words[1 + len] = value;
+        self.words[0] += 1;
+        Ok(())
+    }
+
+    pub fn pop(&mut self) -> Result<u32> {
+        let len = self.len()?;
+        self.words[0] = len.checked_sub(1).ok_or(Failure::Empty)?;
+        Ok(self.words[len as usize])
+    }
+
+    pub fn get(&self, index: u32) -> Result<u32> {
+        Ok(self.words[1 + checked_index(index, self.len()?)?])
+    }
+
+    pub fn set(&mut self, index: u32, value: u32) -> Result<()> {
+        let slot = 1 + checked_index(index, self.len()?)?;
+        self.words[slot] = value;
+        Ok(())
+    }
+
+    /// Only stacks represent pending work that must be drained or cleared.
+    pub fn finish(words: &[u32]) -> Result<()> {
+        let capacity = capacity(words, 1)?;
+        if words[0] > capacity {
+            return Err(Failure::Invalid);
+        }
+        if words[0] != 0 {
+            return Err(Failure::Limit);
+        }
+        Ok(())
+    }
+}
+
+/// All positions are immediately readable in a freshly zeroed array.
+#[doc(hidden)]
+pub struct LocalArray<'a> {
+    words: &'a mut [u32],
+}
+
+impl<'a> LocalArray<'a> {
+    pub fn new(words: &'a mut [u32]) -> Result<Self> {
+        capacity(words, 0)?;
+        words.fill(0);
+        Ok(Self { words })
+    }
+
+    pub fn len(&self) -> Result<u32> {
+        Ok(self.words.len() as u32)
+    }
+
+    pub fn is_empty(&self) -> Result<bool> {
+        Ok(self.words.is_empty())
+    }
+
+    pub fn get(&self, index: u32) -> Result<u32> {
+        Ok(self.words[checked_index(index, self.len()?)?])
+    }
+
+    pub fn set(&mut self, index: u32, value: u32) -> Result<()> {
+        let slot = checked_index(index, self.len()?)?;
+        self.words[slot] = value;
         Ok(())
     }
 }
@@ -167,6 +273,8 @@ impl<'a> LocalBitSet<'a> {
     }
 }
 
+const _: () = assert!(size_of::<LocalVec<'_>>() <= 4 * size_of::<u32>());
+const _: () = assert!(size_of::<LocalArray<'_>>() <= 4 * size_of::<u32>());
 const _: () = assert!(size_of::<LocalQueue<'_>>() <= 4 * size_of::<u32>());
 const _: () = assert!(size_of::<LocalBitSet<'_>>() <= 6 * size_of::<u32>());
 
@@ -188,6 +296,15 @@ mod tests {
             ));
             assert_eq!(LocalQueue::finish(&words[..n]), Err(Failure::Invalid));
         }
+        for n in 0..=1 {
+            assert!(matches!(
+                LocalVec::new(&mut words[..n]),
+                Err(Failure::Invalid)
+            ));
+            assert_eq!(LocalVec::finish(&words[..n]), Err(Failure::Invalid));
+        }
+        assert_eq!(LocalVec::finish(&words), Err(Failure::Invalid));
+        assert!(matches!(LocalArray::new(&mut []), Err(Failure::Invalid)));
         for (n, bits) in [(0, 0), (0, 1), (1, 33), (2, 32), (2, u32::MAX)] {
             assert!(matches!(
                 LocalBitSet::new(&mut words[..n], bits),
@@ -239,6 +356,78 @@ mod tests {
         queue.push_back(11)?;
         assert_eq!(queue.pop_front()?, 11);
         LocalQueue::finish(&words)
+    }
+
+    #[test]
+    fn vector_access_is_limited_to_the_live_prefix() -> Result<()> {
+        let mut words = [u32::MAX; 4];
+        let mut values = LocalVec::new(&mut words)?;
+        let bounds = Failure::Stm(Fault::OutOfBounds);
+        for index in 0..3 {
+            assert_eq!(values.len()?, index);
+            assert_eq!(values.get(index), Err(bounds));
+            assert_eq!(values.set(index, 0), Err(bounds));
+            values.push(index)?;
+            assert_eq!(values.get(index)?, index);
+        }
+        assert_eq!(values.push(10), Err(Failure::Full));
+        assert_eq!(values.get(u32::MAX), Err(bounds));
+        assert_eq!(values.set(u32::MAX, 10), Err(bounds));
+        values.set(1, 11)?;
+        assert_eq!(values.pop()?, 2);
+        assert_eq!(values.get(2), Err(bounds));
+        assert_eq!(values.set(2, 12), Err(bounds));
+        assert_eq!(values.pop()?, 11);
+        assert_eq!(values.pop()?, 0);
+        assert_eq!(values.pop(), Err(Failure::Empty));
+        LocalVec::finish(&words)
+    }
+
+    #[test]
+    fn stack_reuse_and_clear_hide_pending_work() -> Result<()> {
+        let mut words = [0; 2];
+        let mut stack = LocalVec::new(&mut words)?;
+        stack.push(42)?;
+        assert_eq!(stack.push(43), Err(Failure::Full));
+        assert_eq!(LocalVec::finish(&words), Err(Failure::Limit));
+
+        let mut stack = LocalVec::new(&mut words)?;
+        assert!(stack.is_empty()?);
+        assert_eq!(stack.pop(), Err(Failure::Empty));
+        assert_eq!(stack.get(0), Err(Failure::Stm(Fault::OutOfBounds)));
+        stack.push(7)?;
+        stack.clear()?;
+        assert_eq!(stack.pop(), Err(Failure::Empty));
+        assert_eq!(words, [0, 7]);
+        LocalVec::finish(&words)
+    }
+
+    #[test]
+    fn array_resets_all_positions_and_rejects_out_of_range_writes() -> Result<()> {
+        let mut words = [u32::MAX; 3];
+        let bounds = Failure::Stm(Fault::OutOfBounds);
+        for len in [1, 3] {
+            let slice = &mut words[..len as usize];
+            let mut array = LocalArray::new(slice)?;
+            assert!(!array.is_empty()?);
+            assert_eq!(array.len()?, len);
+            for i in 0..len {
+                assert_eq!(array.get(i)?, 0);
+                array.set(i, i + 1)?;
+            }
+            for i in [len, u32::MAX] {
+                assert_eq!(array.get(i), Err(bounds));
+                assert_eq!(array.set(i, 99), Err(bounds));
+            }
+            for i in 0..len {
+                assert_eq!(array.get(i)?, i + 1);
+            }
+            let array = LocalArray::new(slice)?;
+            for i in 0..len {
+                assert_eq!(array.get(i)?, 0);
+            }
+        }
+        Ok(())
     }
 
     #[test]
