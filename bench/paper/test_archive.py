@@ -493,8 +493,33 @@ class Journal(JournalFixture):
                         dict(kinds, publish=7.0), dict(kinds, extra=0)]:
                 with self.assertRaisesRegex(ValueError, "request counts"):
                     labyrinth_requests(dict(d, request_counts=bad), 7, smoke, total, 3072)
+            # Three rejected paths and at least one winner need a block each.
+            # One of these four paths needs three blocks for nine runs.
+            for staged in [0, 2, 3, 4, 5]:
+                with self.assertRaisesRegex(ValueError, "transfers"):
+                    labyrinth_requests(dict(d, request_counts=dict(kinds, stage=staged)),
+                                       7, smoke, total - 2*jobs + staged, 3072)
+            labyrinth_requests(dict(d, request_counts=dict(kinds, stage=6)), 7, smoke,
+                               total - 2*jobs + 6, 3072)
+            # With three workers a single winner can invalidate at most two paths.
+            small = dict(kinds, pop=jobs+3, publish=3, stage=6)
             with self.assertRaisesRegex(ValueError, "transfers"):
-                labyrinth_requests(d, 7, smoke, total - 2*jobs + 2, 3072)
+                labyrinth_requests(dict(d, request_counts=small), 3, smoke,
+                                   sum(small.values()), 3072)
+            small["stage"] = 7
+            labyrinth_requests(dict(d, request_counts=small), 3, smoke, sum(small.values()), 3072)
+            empty = dict(pop=jobs+1, copy_grid=jobs*copies, reserve=0, stage=0, publish=1)
+            labyrinth_requests(dict(d, searches=jobs, reroutes=0, success=0, no_route=jobs,
+                                     max_candidate_runs=0, request_counts=empty), 1, smoke,
+                               sum(empty.values()), 3072)
+            with self.assertRaisesRegex(ValueError, "transfers"):
+                labyrinth_requests(dict(d, max_candidate_runs=0,
+                                         request_counts=dict(kinds, stage=0)),
+                                   7, smoke, total - 2*jobs, 3072)
+            with self.assertRaisesRegex(ValueError, "invalid Labyrinth work"):
+                labyrinth_requests(d, 1, smoke, total-12, 3072)
+            with self.assertRaisesRegex(ValueError, "invalid Labyrinth work"):
+                labyrinth_requests(dict(d, success=1, no_route=jobs-1), 3, smoke, total, 3072)
             with self.assertRaisesRegex(ValueError, "transfers"):
                 labyrinth_requests(d, 7, smoke, total + jobs + 4, 3072)
             with self.assertRaisesRegex(ValueError, "invalid Labyrinth work"):

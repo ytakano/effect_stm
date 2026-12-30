@@ -51,17 +51,23 @@ def labyrinth_requests(details, workers, smoke, requests, reads):
     jobs, copies = (96, 12) if smoke else (512, 7168)
     n = details["searches"]
     largest = details["max_candidate_runs"]
+    retries = details["reroutes"]
     require(all(type(details[k]) is int and details[k] >= 0 for k in
                 ("units", "searches", "reroutes", "success", "no_route", "max_candidate_runs"))
             and details["units"] == details["success"] + details["no_route"] == jobs
-            and jobs <= n == jobs + details["reroutes"] <= jobs**2 and largest <= 1024,
+            and jobs <= n == jobs + retries <= jobs**2 and largest <= 1024
+            and workers >= 1 and retries <= details["success"]*(workers-1),
             "invalid Labyrinth work")
     # Each worker also observes the empty queue once and publishes once.
     known = dict(pop=jobs+workers, copy_grid=n*copies, reserve=n-details["no_route"],
                  publish=workers)
     blocks = requests - sum(known.values())
     most = (largest + 3)//4
-    require(most <= blocks <= known["reserve"]*most, "invalid Labyrinth transfers")
+    # A rejection needs both a nonempty candidate and a newly occupied cell.
+    # A winning path can invalidate at most one search per other worker.
+    winners = (retries+workers-2)//(workers-1) if retries else 0
+    minimum = most + max(0, retries + winners - 1)
+    require(minimum <= blocks <= known["reserve"]*most, "invalid Labyrinth transfers")
     if "request_counts" not in details and reads == 4096:
         # Archived two-pass binaries predate the private candidate buffer.
         return
