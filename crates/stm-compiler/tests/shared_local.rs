@@ -25,7 +25,14 @@ fn declarations_are_checked_before_emission() {
     for (spec, message) in [
         ("", "at least one"),
         ("q:Queue<u64,1>", "must be u32"),
-        ("q:Stack<u32,1>", "Queue<u32, N>"),
+        ("q:Deque<u32,1>", "Queue<u32, N>"),
+        ("q:Stack<u64,1>", "must be u32"),
+        ("q:Vec<u32,0>", "positive"),
+        ("q:Stack<u32,0>", "positive"),
+        ("q:[bool;1]", "must be u32"),
+        ("q:[u32;0]", "positive"),
+        ("q:Vec<u32,4294967295>", "4294967296 words"),
+        ("q:[u32;65535],v:Stack<u32,1>", "65537 words"),
         ("q:BitSet<0>", "positive"),
         ("q:Queue<u32,0>", "positive"),
         ("q:Queue<u32,4294967295>", "4294967297 words"),
@@ -93,6 +100,23 @@ fn operations_are_lexical_and_cannot_be_aliased_or_rolled_back() {
     }
     parsed("local {q:Queue<u32,1>} q.push_back(i); helper(q.pop_front())");
     parsed("let local=i; local");
+    for (statement, message) in [
+        ("s.get(i)", "invalid local"),
+        ("s.set(i,1); i", "requires a local Vec or array"),
+        ("v.push(true); i", "operand type"),
+        ("v.set(i,true); i", "operand type"),
+        ("v.set(false,i); i", "operand type"),
+        ("v.set(i,i,i); i", "expected set"),
+        ("a.push(i); i", "invalid local"),
+        ("a.clear(); i", "invalid local"),
+        ("a.get(1u64)", "operand type"),
+        ("let n=a.set(i,i); n", "expected a value"),
+    ] {
+        reject(
+            &format!("local {{s:Stack<u32,1>,v:Vec<u32,2>,a:[u32;2]}} {statement}"),
+            message,
+        );
+    }
 }
 
 #[test]
@@ -117,4 +141,20 @@ fn hashes_use_positions_capacities_and_methods_but_not_local_names() {
         .unwrap()
         .to_string();
     assert!(!original.contains("LocalContext") && !original.contains("parts ("));
+}
+
+#[test]
+fn mixed_layout_charges_resets_and_preserves_operand_order() {
+    let prefix = "local { q:Queue<u32,8>, s:Stack<u32,3>, v:Vec<u32,9>, a:[u32;33], b:BitSet<33> }";
+    let checked = parsed(&format!("{prefix} a.set(i,i); a.get(i)"));
+    let tx = &checked.transactions[0];
+    assert_eq!(tx.local_words, 10 + 4 + 10 + 33 + 2);
+    // One set, one get and a return after all reset and finish charges.
+    assert_eq!(tx.bounds.ticks, 3 + 2 + 1 + 33 + 2 + 3);
+    assert_eq!((tx.bounds.reads, tx.bounds.writes), (0, 0));
+    let hash = |args: &str| {
+        let m = parsed(&format!("{prefix} let n=1; a.set({args}); a.get(i)"));
+        m.transactions[0].program_hash(&m.store)
+    };
+    assert_ne!(hash("i,n"), hash("n,i"));
 }

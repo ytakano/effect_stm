@@ -957,6 +957,20 @@ impl<'a> Model<'a> {
                     self.scratch = locals.iter().map(Scratch::new).collect();
                     unit
                 }
+                Step::LocalSet {
+                    local,
+                    index,
+                    value,
+                } => {
+                    if scope.in_helper {
+                        return Err(Failure::Invalid.into());
+                    }
+                    self.scratch
+                        .get_mut(*local)
+                        .ok_or(Failure::Invalid)?
+                        .set(reg(*index)?.1.word()?, reg(*value)?.1.word()?)?;
+                    unit
+                }
                 Step::LocalOp {
                     local,
                     method,

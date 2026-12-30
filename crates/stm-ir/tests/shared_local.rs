@@ -44,6 +44,46 @@ fn verifier_rechecks_the_declaration_prefix_methods_and_visibility() {
         vec![Step::LocalDecl(vec![])],
         vec![Step::LocalDecl(vec![Local::Queue(0)])],
         vec![Step::LocalDecl(vec![Local::BitSet(0)])],
+        vec![Step::LocalDecl(vec![Local::Stack(0)])],
+        vec![Step::LocalDecl(vec![Local::Vec(0)])],
+        vec![Step::LocalDecl(vec![Local::Array(0)])],
+        vec![Step::LocalDecl(vec![Local::Stack(u32::MAX)])],
+        vec![
+            Step::LocalDecl(vec![Local::Stack(1)]),
+            literal(),
+            Step::LocalSet {
+                local: 0,
+                index: 1,
+                value: 1,
+            },
+        ],
+        vec![
+            Step::LocalDecl(vec![Local::Vec(1)]),
+            literal(),
+            Step::LocalSet {
+                local: 1,
+                index: 1,
+                value: 1,
+            },
+        ],
+        vec![
+            Step::LocalDecl(vec![Local::Array(1)]),
+            literal(),
+            Step::LocalSet {
+                local: 0,
+                index: 0,
+                value: 1,
+            },
+        ],
+        vec![
+            Step::LocalDecl(vec![Local::Array(1)]),
+            literal(),
+            Step::LocalSet {
+                local: 0,
+                index: 1,
+                value: 2,
+            },
+        ],
         vec![Step::LocalDecl(vec![Local::Queue(u32::MAX)])],
         vec![Step::LocalDecl(vec![Local::Queue(33000); 2])],
         vec![Step::LocalDecl(vec![Local::BitSet(1); 33])],

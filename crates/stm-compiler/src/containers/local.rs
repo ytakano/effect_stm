@@ -6,6 +6,58 @@ use stm_ir::{
     containers::{Local, LocalLayout, LocalMethod, MAX_LOCAL_WORDS},
 };
 
+fn capacity(input: ParseStream) -> Result<u32> {
+    let at = input.span();
+    let n = number(input)?;
+    if n == 0 {
+        return Err(Error::new(at, "local capacity must be positive"));
+    }
+    Ok(n)
+}
+
+fn element(input: ParseStream) -> Result<()> {
+    let item = name(input)?;
+    if item != "u32" {
+        return Err(Error::new(item.span(), "local elements must be u32"));
+    }
+    Ok(())
+}
+
+fn shape(input: ParseStream) -> Result<Local> {
+    if input.peek(syn::token::Bracket) {
+        let array;
+        syn::bracketed!(array in input);
+        element(&array)?;
+        array.parse::<Token![;]>()?;
+        let n = capacity(&array)?;
+        if !array.is_empty() {
+            return Err(array.error("expected [u32; N]"));
+        }
+        return Ok(Local::Array(n));
+    }
+    let kind = name(input)?;
+    let constructor: fn(u32) -> Local = match kind.to_string().as_str() {
+        "Queue" => Local::Queue,
+        "BitSet" => Local::BitSet,
+        "Stack" => Local::Stack,
+        "Vec" => Local::Vec,
+        _ => {
+            return Err(Error::new(
+                kind.span(),
+                "expected local Queue<u32, N>, Stack<u32, N>, Vec<u32, N>, BitSet<N> or [u32; N]",
+            ));
+        }
+    };
+    input.parse::<Token![<]>()?;
+    if kind != "BitSet" {
+        element(input)?;
+        input.parse::<Token![,]>()?;
+    }
+    let n = capacity(input)?;
+    input.parse::<Token![>]>()?;
+    Ok(constructor(n))
+}
+
 impl Builder<'_> {
     pub(super) fn starts_local(&self, input: ParseStream) -> bool {
         input.peek(kw::local)
@@ -37,7 +89,7 @@ impl Builder<'_> {
                 || text.starts_with("__")
                 || matches!(
                     text.as_str(),
-                    "local" | "BitSet" | "cast" | "bounded" | "or_else"
+                    "local" | "BitSet" | "Stack" | "Vec" | "cast" | "bounded" | "or_else"
                 )
                 || self.locals.contains_key(&id)
                 || self.scratch.contains_key(&id)
@@ -51,32 +103,7 @@ impl Builder<'_> {
                 return Err(Error::new(id.span(), "duplicate or reserved local name"));
             }
             declarations.parse::<Token![:]>()?;
-            let kind = name(&declarations)?;
-            if kind != "Queue" && kind != "BitSet" {
-                return Err(Error::new(
-                    kind.span(),
-                    "expected local Queue<u32, N> or BitSet<N>",
-                ));
-            }
-            declarations.parse::<Token![<]>()?;
-            if kind == "Queue" {
-                let item = name(&declarations)?;
-                if item != "u32" {
-                    return Err(Error::new(item.span(), "local queue elements must be u32"));
-                }
-                declarations.parse::<Token![,]>()?;
-            }
-            let at = declarations.span();
-            let capacity = number(&declarations)?;
-            if capacity == 0 {
-                return Err(Error::new(at, "local capacity must be positive"));
-            }
-            declarations.parse::<Token![>]>()?;
-            let local = if kind == "Queue" {
-                Local::Queue(capacity)
-            } else {
-                Local::BitSet(capacity)
-            };
+            let local = shape(&declarations)?;
             self.scratch.insert(id, (locals.len(), local));
             locals.push(local);
             if !declarations.is_empty() {
@@ -110,11 +137,39 @@ impl Builder<'_> {
         }
         input.parse::<Token![.]>()?;
         let op = name(input)?;
+        let args;
+        parenthesized!(args in input);
+        if op == "set" {
+            if !kind.indexed() {
+                return Err(Error::new(op.span(), "set requires a local Vec or array"));
+            }
+            let index = self.value_expr(&args, 0, depth)?;
+            self.expect(index, WORD, op.span())?;
+            args.parse::<Token![,]>()?;
+            let value = self.value_expr(&args, 0, depth)?;
+            self.expect(value, WORD, op.span())?;
+            args.parse::<Option<Token![,]>>()?;
+            if !args.is_empty() {
+                return Err(args.error("expected set(index, value)"));
+            }
+            return self.push(
+                Step::LocalSet {
+                    local,
+                    index,
+                    value,
+                },
+                Ty::Unit,
+                op.span(),
+            );
+        }
         use LocalMethod::*;
         let method = match op.to_string().as_str() {
             "push_back" => PushBack,
             "pop_front" => PopFront,
             "len" => Len,
+            "push" => Push,
+            "pop" => Pop,
+            "get" => Get,
             "is_empty" => IsEmpty,
             "clear" => Clear,
             "contains" => Contains,
@@ -122,8 +177,6 @@ impl Builder<'_> {
             "remove" => Remove,
             _ => return Err(Error::new(op.span(), "unknown local operation")),
         };
-        let args;
-        parenthesized!(args in input);
         let operand = if args.is_empty() {
             None
         } else {

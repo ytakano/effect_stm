@@ -462,6 +462,12 @@ pub enum Step {
         method: LocalMethod,
         operand: Option<usize>,
     },
+    /// Mutate an existing element after evaluating index and value in order.
+    LocalSet {
+        local: usize,
+        index: usize,
+        value: usize,
+    },
     Literal(Value),
     Call(Operation, Vec<usize>),
     Binary(Binary, usize, usize),

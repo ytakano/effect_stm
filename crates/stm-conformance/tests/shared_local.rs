@@ -66,6 +66,29 @@ fixture! {
             }
             sum
         }
+        pub transaction collect(i: u32, mode: u32) -> u32 {
+            local { stack: Stack<u32, 2>, ids: Vec<u32, 2>, table: [u32; 3] }
+            check(stack.is_empty());
+            check(ids.is_empty());
+            check(table.get(2) == 0);
+            check(table.len() == 3);
+            stack.push(i);
+            stack.push(2);
+            check(stack.len() == 2);
+            table.set(stack.pop(), i);
+            ids.push(table.get(2));
+            if mode == 1 { return i; }
+            if mode == 2 { ids.set(1, i); }
+            if mode == 3 { table.set(3, i); }
+            if mode == 4 { ids.clear(); return ids.get(0); }
+            if mode == 5 { stack.push(1); stack.push(2); }
+            if mode == 6 { stack.clear(); return stack.pop(); }
+            if mode == 7 { ids.push(1); ids.push(2); }
+            ids.push(stack.pop() + 1);
+            ids.set(0, ids.pop());
+            check(ids.len() == 1);
+            ids.get(0)
+        }
     }
 }
 
@@ -199,4 +222,63 @@ fn failures_discard_staged_writes_and_never_leak_frontiers() {
         );
     }
     assert_eq!(db.into_values().last, before);
+}
+
+#[test]
+fn stack_requires_completion_while_vector_results_and_array_writes_are_private() {
+    use Value::U32;
+    use attempt::{Context, Stm, collect as op};
+    let module = stm_compiler::containers::compile(SOURCE.parse().unwrap()).unwrap();
+    let tx = module
+        .transactions
+        .iter()
+        .find(|t| t.name == "collect")
+        .unwrap();
+    let mut model = Model::new(&module.store)
+        .with_initial(vec![vec![U32(0)]])
+        .unwrap();
+    assert_eq!(
+        (op::READ_BOUND, op::WRITE_BOUND, op::LOCAL_WORDS),
+        (0, 0, 9)
+    );
+    assert_eq!(op::PROGRAM_HASH, tx.program_hash(&module.store));
+    let db = Stm::<SsStm>::new().unwrap();
+    let mut cx = Context::<SsStm, 0, 0>::new();
+    let policy = policy(op::K);
+    for (mode, fault, logical) in [
+        (1, Failure::Limit, LogicalFailure::Limit),
+        (
+            2,
+            Failure::Stm(Fault::OutOfBounds),
+            LogicalFailure::Stm(Fault::OutOfBounds),
+        ),
+        (
+            3,
+            Failure::Stm(Fault::OutOfBounds),
+            LogicalFailure::Stm(Fault::OutOfBounds),
+        ),
+        (
+            4,
+            Failure::Stm(Fault::OutOfBounds),
+            LogicalFailure::Stm(Fault::OutOfBounds),
+        ),
+        (5, Failure::Full, LogicalFailure::Full),
+        (6, Failure::Empty, LogicalFailure::Empty),
+        (7, Failure::Full, LogicalFailure::Full),
+    ] {
+        let failed = op::bind(&db, 99, mode).unwrap();
+        assert_eq!(failed.run(&mut cx, policy).result, Err(fault));
+        assert_eq!(failed.run_metered(&mut cx, policy).result, Err(fault));
+        assert_eq!(
+            model.run(&tx.args, &tx.code, &[U32(99), U32(mode)]),
+            Err(logical)
+        );
+        let ok = op::bind(&db, mode, 0).unwrap();
+        assert_eq!(ok.run(&mut cx, policy).result, Ok(mode + 1));
+        assert_eq!(ok.run_metered(&mut cx, policy).result, Ok(mode + 1));
+        assert_eq!(
+            model.run(&tx.args, &tx.code, &[U32(mode), U32(0)]),
+            Ok(U32(mode + 1))
+        );
+    }
 }

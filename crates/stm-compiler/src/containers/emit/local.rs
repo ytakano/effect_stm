@@ -2,7 +2,7 @@
 use super::*;
 use stm_ir::containers::{Local, LocalLayout, LocalMethod};
 
-fn view(index: usize) -> Ident {
+pub(super) fn view(index: usize) -> Ident {
     format_ident!("__local{index}")
 }
 
@@ -15,6 +15,8 @@ pub(super) fn declare(locals: &[Local]) -> TokenStream {
         let words = local.words() as usize;
         let new = match local {
             Local::Queue(_) => quote!(__c::LocalQueue::new(__slice)),
+            Local::Stack(_) | Local::Vec(_) => quote!(__c::LocalVec::new(__slice)),
+            Local::Array(_) => quote!(__c::LocalArray::new(__slice)),
             Local::BitSet(n) => quote!(__c::LocalBitSet::new(__slice, #n)),
         };
         quote! {
@@ -35,6 +37,9 @@ pub(super) fn operation(index: usize, method: LocalMethod, operand: Option<usize
     let method = match method {
         LocalMethod::PushBack => ident("push_back"),
         LocalMethod::PopFront => ident("pop_front"),
+        LocalMethod::Push => ident("push"),
+        LocalMethod::Pop => ident("pop"),
+        LocalMethod::Get => ident("get"),
         LocalMethod::Len => ident("len"),
         LocalMethod::IsEmpty => ident("is_empty"),
         LocalMethod::Clear => ident("clear"),
@@ -55,8 +60,14 @@ pub(super) fn invoke(tx: &Transaction) -> TokenStream {
     let mut checks = TokenStream::new();
     for local in locals {
         let end = offset + local.words() as usize;
-        if let Local::Queue(_) = local {
-            checks.extend(quote!(__c::LocalQueue::finish(&__words[#offset..#end])?;));
+        match local {
+            Local::Queue(_) => {
+                checks.extend(quote!(__c::LocalQueue::finish(&__words[#offset..#end])?;))
+            }
+            Local::Stack(_) => {
+                checks.extend(quote!(__c::LocalVec::finish(&__words[#offset..#end])?;))
+            }
+            Local::Vec(_) | Local::Array(_) | Local::BitSet(_) => {}
         }
         offset = end;
     }

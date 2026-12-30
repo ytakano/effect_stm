@@ -504,6 +504,16 @@ fn step(
             return quote!(let #dst=self.#a;);
         }
         Step::LocalDecl(ref locals) => return local::declare(locals),
+        Step::LocalSet {
+            local,
+            index,
+            value,
+        } => {
+            let name = local::view(local);
+            let index = reg(index);
+            let value = reg(value);
+            quote!(#name.set(#index, #value)?)
+        }
         Step::LocalOp {
             local,
             method,

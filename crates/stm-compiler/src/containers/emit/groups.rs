@@ -258,6 +258,7 @@ impl Analysis {
                 | Step::Index { .. }
                 | Step::Return(_)
                 | Step::LocalDecl(_)
+                | Step::LocalSet { .. }
                 | Step::LocalOp { .. } => Ty::Unit,
             };
             self.numbers.push(number);

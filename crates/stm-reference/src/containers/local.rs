@@ -7,6 +7,9 @@ use stm_ir::containers::{Local, LocalMethod};
 pub(super) enum Scratch {
     Queue(u32, VecDeque<u32>),
     BitSet(u32, BTreeSet<u32>),
+    Stack(u32, Vec<u32>),
+    Vector(u32, Vec<u32>),
+    Array(Vec<u32>),
 }
 
 impl Scratch {
@@ -14,11 +17,25 @@ impl Scratch {
         match *local {
             Local::Queue(n) => Self::Queue(n, VecDeque::new()),
             Local::BitSet(n) => Self::BitSet(n, BTreeSet::new()),
+            Local::Stack(n) => Self::Stack(n, Vec::new()),
+            Local::Vec(n) => Self::Vector(n, Vec::new()),
+            Local::Array(n) => Self::Array(vec![0; n as usize]),
         }
     }
 
     pub(super) fn pending(&self) -> bool {
         matches!(self, Self::Queue(_, queue) if !queue.is_empty())
+            || matches!(self, Self::Stack(_, stack) if !stack.is_empty())
+    }
+
+    pub(super) fn set(&mut self, index: u32, value: u32) -> Result<()> {
+        let (Self::Vector(_, values) | Self::Array(values)) = self else {
+            return Err(Failure::Invalid);
+        };
+        *values
+            .get_mut(index as usize)
+            .ok_or(Failure::Stm(Fault::OutOfBounds))? = value;
+        Ok(())
     }
 
     pub(super) fn apply(&mut self, method: LocalMethod, arg: Option<u32>) -> Result<(Ty, Value)> {
@@ -39,6 +56,32 @@ impl Scratch {
             (Self::Queue(_, queue), Clear, None) => {
                 queue.clear();
                 (Ty::Unit, Value::Unit)
+            }
+            (Self::Stack(n, values) | Self::Vector(n, values), Push, Some(value)) => {
+                if values.len() >= *n as usize {
+                    return Err(Failure::Full);
+                }
+                values.push(value);
+                (Ty::Unit, Value::Unit)
+            }
+            (Self::Stack(_, values) | Self::Vector(_, values), Pop, None) => {
+                (WORD, Value::U32(values.pop().ok_or(Failure::Empty)?))
+            }
+            (Self::Stack(_, values) | Self::Vector(_, values), Clear, None) => {
+                values.clear();
+                (Ty::Unit, Value::Unit)
+            }
+            (Self::Stack(_, values) | Self::Vector(_, values), IsEmpty, None) => {
+                (BOOL, Value::Bool(values.is_empty()))
+            }
+            (Self::Stack(_, values) | Self::Vector(_, values) | Self::Array(values), Len, None) => {
+                (WORD, Value::U32(values.len() as u32))
+            }
+            (Self::Vector(_, values) | Self::Array(values), Get, Some(index)) => {
+                let value = values
+                    .get(index as usize)
+                    .ok_or(Failure::Stm(Fault::OutOfBounds))?;
+                (WORD, Value::U32(*value))
             }
             (Self::BitSet(capacity, set), Contains | Insert | Remove, Some(bit)) => {
                 if bit >= *capacity {

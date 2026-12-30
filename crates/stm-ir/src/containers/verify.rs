@@ -517,6 +517,15 @@ impl Verifier<'_> {
                     };
                     self.locals.get(local)?.verify(method, ty)?
                 }
+                Step::LocalSet {
+                    local,
+                    index,
+                    value,
+                } => {
+                    self.expect(index, WORD)?;
+                    self.expect(value, WORD)?;
+                    self.locals.get(local)?.indexed().then_some(Ty::Unit)?
+                }
                 Step::Index { field, index } => {
                     self.expect(index, WORD)?;
                     let Kind::Value(_, Some(n)) = self.store.fields.get(field)?.kind else {
