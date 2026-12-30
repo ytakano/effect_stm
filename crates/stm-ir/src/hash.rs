@@ -70,6 +70,20 @@ impl ContainerHash {
                     self.steps(body)?;
                     self.write_str(" }")?;
                 }
+                Step::RepeatCarry {
+                    count,
+                    limit,
+                    initial,
+                    next,
+                    body,
+                } => {
+                    write!(
+                        self,
+                        "RepeatCarry {{ count: {count}, limit: {limit}, initial: {initial}, next: {next}, body: "
+                    )?;
+                    self.steps(body)?;
+                    self.write_str(" }")?;
+                }
                 Step::Inline { body, output } => {
                     self.write_str("Inline { body: ")?;
                     self.steps(body)?;

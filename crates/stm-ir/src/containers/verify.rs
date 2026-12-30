@@ -53,7 +53,10 @@ impl ConstantValue {
             && !body.iter().any(|s| {
                 matches!(
                     s,
-                    Step::If { .. } | Step::Match { .. } | Step::Repeat { .. }
+                    Step::If { .. }
+                        | Step::Match { .. }
+                        | Step::Repeat { .. }
+                        | Step::RepeatCarry { .. }
                 )
             })
         {
@@ -156,7 +159,7 @@ struct Verifier<'a> {
     stops: Path,
     retries: Path,
     cells: u32,
-    in_loop: bool,
+    loop_depth: usize,
     active: Option<usize>,
     savepoints: Vec<Savepoint>,
     arithmetic: Vec<Ty>,
@@ -187,6 +190,9 @@ struct Frame {
     // None bars a return across an alternative, including in if/match.
     output: Option<Ty>,
     returns: Path,
+    // Only an iteration can receive breaks. Functions and alternatives
+    // start a new frame, so neither can break out of its caller's loop.
+    breaks: Option<Path>,
     constant: ConstantValue,
 }
 
@@ -194,6 +200,7 @@ enum Scope {
     Function,
     Branch,
     Arm(Option<Ty>),
+    Iteration(Option<usize>),
 }
 
 enum Flow {
@@ -248,7 +255,7 @@ impl Store {
             stops: Path::default(),
             retries: Path::default(),
             cells,
-            in_loop: false,
+            loop_depth: 0,
             active: None,
             savepoints: Vec::new(),
             arithmetic: Vec::new(),
@@ -388,22 +395,26 @@ impl Verifier<'_> {
         &mut self,
         body: &[Step],
         limit: u32,
+        next: Option<usize>,
         mut entry: Path,
         frame: &mut Frame,
         depth: usize,
     ) -> Option<Path> {
         self.store.shared_layout()?;
-        if self.in_loop || !(1..=crate::repeat::MAX_ITERATIONS).contains(&limit) {
+        if self.loop_depth >= crate::repeat::MAX_DEPTH
+            || !(1..=crate::repeat::MAX_ITERATIONS).contains(&limit)
+        {
             return None;
         }
         // Analyze one iteration relative to the loop entry. A zero count
         // always allows fallthrough, even when a helper never returns.
-        self.in_loop = true;
+        self.loop_depth += 1;
         let first = self.savepoints.len();
         let stops = std::mem::take(&mut self.stops);
         let retries = std::mem::take(&mut self.retries);
         let mut iteration = Frame {
             output: frame.output,
+            breaks: Some(Path::default()),
             ..Frame::default()
         };
         let start = Path(entry.0.map(|_| Bounds {
@@ -411,11 +422,11 @@ impl Verifier<'_> {
             ..Bounds::default()
         }));
         let Flow::Continue(mut normal) =
-            self.block(body, start, &mut iteration, Scope::Branch, depth)?
+            self.block(body, start, &mut iteration, Scope::Iteration(next), depth)?
         else {
             return None;
         };
-        self.in_loop = false;
+        self.loop_depth -= 1;
         // Each exit may occur on the last iteration, after up to limit-1
         // complete iterations. Locals and savepoints reuse the same space.
         if let Some(cost) = normal.0 {
@@ -426,6 +437,9 @@ impl Verifier<'_> {
                 temp_words: cost.temp_words,
             })?;
         }
+        // A break reaches the continuation but cannot start another
+        // iteration, so include it only after scaling the back edge.
+        normal.include_path(iteration.breaks?);
         if let Some(prefix) = entry.0 {
             for point in &mut self.savepoints[first..] {
                 if let Some(writes) = &mut point.writes {
@@ -525,13 +539,35 @@ impl Verifier<'_> {
                     count,
                     limit,
                     ref body,
+                }
+                | Step::RepeatCarry {
+                    count,
+                    limit,
+                    ref body,
+                    ..
                 } => {
                     self.expect(count, WORD)?;
+                    let base = self.types.len();
+                    let next = if let Some((initial, next)) = step.carry() {
+                        self.expect(initial, WORD)?;
+                        // The result slot, charged below, also holds the
+                        // current carry. It is not a constant in the body.
+                        self.types.push(WORD);
+                        self.constants.push(ConstantValue::Unknown);
+                        Some(next)
+                    } else {
+                        None
+                    };
                     // Model the implicit index as a single, nonconstant word.
                     self.push(step, WORD, None)?;
-                    path = self.repeat(body, limit, path, frame, depth + 1)?;
-                    self.types.pop();
-                    self.constants.pop();
+                    path = self.repeat(body, limit, next, path, frame, depth + 1)?;
+                    self.types.truncate(base);
+                    self.constants.truncate(base);
+                    if next.is_some() { WORD } else { Ty::Unit }
+                }
+                Step::BreakIf(condition) => {
+                    self.expect(condition, BOOL)?;
+                    frame.breaks.as_mut()?.include_path(path);
                     Ty::Unit
                 }
                 Step::Inline { ref body, output } => {
@@ -636,11 +672,14 @@ impl Verifier<'_> {
         if matches!(scope, Scope::Function) {
             frame.constant = ConstantValue::returned(code, &self.constants);
         }
+        if let Scope::Iteration(Some(next)) = scope {
+            self.expect(next, WORD)?;
+        }
         self.types.truncate(base);
         self.constants.truncate(base);
         match (flow, scope) {
             (Some(flow), _) => Some(flow),
-            (None, Scope::Branch) => Some(Flow::Continue(path)),
+            (None, Scope::Branch | Scope::Iteration(_)) => Some(Flow::Continue(path)),
             _ => None,
         }
     }

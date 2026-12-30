@@ -559,22 +559,49 @@ fn step(
             count,
             limit,
             ref body,
+        }
+        | Step::RepeatCarry {
+            count,
+            limit,
+            ref body,
+            ..
         } => {
             let end = reg(count);
+            let carry = s.carry();
+            let index_pc = pc + usize::from(carry.is_some());
+            let index = reg(index_pc);
+            let (init, update) = match carry {
+                Some((initial, next)) => {
+                    let initial = reg(initial);
+                    if next == pc {
+                        (quote!(let #dst = #initial;), TokenStream::new())
+                    } else {
+                        let next = reg(next);
+                        (quote!(let mut #dst = #initial;), quote!(#dst = #next;))
+                    }
+                }
+                None => Default::default(),
+            };
             let inner = body
                 .iter()
                 .enumerate()
-                .map(|(i, s)| step(store, pc + 1 + i, s, rt, targets, metadata));
+                .map(|(i, s)| step(store, index_pc + 1 + i, s, rt, targets, metadata));
             return quote! {
                 tx.tick()?;
                 if #end > #limit {
                     return __r::Err(__exit::Failure(__c::Failure::Stm(#rt::Fault::OutOfBounds)));
                 }
-                for #dst in 0..#end {
+                #init
+                for #index in 0..#end {
                     tx.tick()?;
                     #(#inner)*
+                    #update
                 }
             };
+        }
+        Step::BreakIf(condition) => {
+            let test = reg(condition);
+            return quote!(tx.tick()?; if #test { break; });
         }
         Step::Inline { ref body, output } => {
             let label = syn::Lifetime::new(&format!("'_helper{level}"), Span::call_site());
@@ -759,9 +786,10 @@ fn direct_words(store: &Store, op: Operation) -> Option<core::ops::Range<usize>>
 
 fn unique_write(store: &Store, code: &[Step], slot: &mut Option<usize>) -> bool {
     code.iter().all(|step| match step {
-        Step::If { body, .. } | Step::Repeat { body, .. } | Step::Inline { body, .. } => {
-            unique_write(store, body, slot)
-        }
+        Step::If { body, .. }
+        | Step::Repeat { body, .. }
+        | Step::RepeatCarry { body, .. }
+        | Step::Inline { body, .. } => unique_write(store, body, slot),
         Step::OrElse { left, right, .. } => {
             unique_write(store, left, slot) && unique_write(store, right, slot)
         }

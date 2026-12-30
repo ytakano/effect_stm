@@ -450,6 +450,31 @@ fn retained_iterations_group_same_index_writes_only_inside_their_region() {
 }
 
 #[test]
+fn carried_indices_are_dynamic_and_break_can_publish_a_prefix() {
+    check(
+        quote! {
+            pub mod m {
+                pub shared { a: [u32; 2], b: [u32; 2], c: [u32; 2], d: [u32; 2], e: [u32; 2] }
+                pub transaction put(n: u32) -> u32 {
+                    let mut row = 0;
+                    for i in 0..bounded(n, 2) {
+                        write(a[row], 1);
+                        write(b[row], 2);
+                        write(c[0], 3);
+                        if i == 1 { break; }
+                        write(d[row], 4);
+                        row = row + 1;
+                    }
+                    write(e[row], 5);
+                    row
+                }
+            }
+        },
+        &[0, 1, 0, 1, 4, 5, 6, 7, 8, 9],
+    );
+}
+
+#[test]
 fn growable_layout_preserves_prefix_groups_without_grouping_pool_metadata() {
     let m = compile(quote! {
         pub mod m {

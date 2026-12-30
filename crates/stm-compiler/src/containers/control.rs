@@ -141,6 +141,8 @@ impl<'a> Builder<'a> {
                 }
             } else if input.peek(Token![for]) {
                 self.for_loop(input, depth, None)?;
+            } else if input.peek(Token![break]) {
+                return Err(input.error("expected if condition { break; } inside a bounded loop"));
             } else if input.peek(Ident) && input.peek2(Token![=]) && !input.peek2(Token![==]) {
                 let id = name(input)?;
                 if carry.take() != Some(&id) {
@@ -160,6 +162,18 @@ impl<'a> Builder<'a> {
                 self.expect(condition, BOOL, span)?;
                 let branch;
                 braced!(branch in input);
+                if branch.peek(Token![break]) {
+                    if !self.can_break {
+                        return Err(branch.error("break requires an enclosing bounded loop in this function or alternative"));
+                    }
+                    branch.parse::<Token![break]>()?;
+                    branch.parse::<Token![;]>()?;
+                    if !branch.is_empty() {
+                        return Err(branch.error("unreachable instruction after break"));
+                    }
+                    self.push(Step::BreakIf(condition), Ty::Unit, span)?;
+                    continue;
+                }
                 let scope = self.bindings.len();
                 let base = self.types.len();
                 let outer = std::mem::take(&mut self.code);
@@ -242,6 +256,7 @@ impl<'a> Builder<'a> {
         let mut output = None;
         let outer = std::mem::take(&mut self.code);
         let enclosing = std::mem::replace(&mut self.in_alternative, true);
+        let can_break = std::mem::take(&mut self.can_break);
         let mut branch = || -> Result<Vec<Step>> {
             let body;
             let braces = braced!(body in args);
@@ -269,6 +284,7 @@ impl<'a> Builder<'a> {
             return Err(args.error("or_else expects two blocks"));
         }
         self.in_alternative = enclosing;
+        self.can_break = can_break;
         self.code = outer;
         self.push(
             Step::OrElse {
@@ -282,8 +298,8 @@ impl<'a> Builder<'a> {
     }
 
     fn for_loop(&mut self, input: ParseStream, depth: usize, carry: Option<&Ident>) -> Result<()> {
-        if self.in_loop {
-            return Err(input.error("nested loops are not supported"));
+        if self.loop_depth >= stm_ir::repeat::MAX_DEPTH {
+            return Err(input.error("at most two nested loops are supported"));
         }
         input.parse::<Token![for]>()?;
         let index = name(input)?;
@@ -293,10 +309,7 @@ impl<'a> Builder<'a> {
         }
         input.parse::<Token![..]>()?;
         if input.peek(Ident) {
-            if carry.is_some() {
-                return Err(input.error("bounded loops do not support a mutable carry"));
-            }
-            return self.bounded_loop(input, depth, index);
+            return self.bounded_loop(input, depth, index, carry);
         }
         let count = number(input)?;
         if !(1..=32).contains(&count) {
@@ -305,7 +318,8 @@ impl<'a> Builder<'a> {
         let body;
         braced!(body in input);
         let scope = self.bindings.len();
-        self.in_loop = true;
+        self.loop_depth += 1;
+        let can_break = std::mem::take(&mut self.can_break);
         for i in 0..count {
             let r = self.push(Step::Literal(Value::Constant(i)), WORD, index.span())?;
             self.bind(index.clone(), r)?;
@@ -319,11 +333,18 @@ impl<'a> Builder<'a> {
             self.leave_scope(scope);
         }
         body.parse::<TokenStream>()?;
-        self.in_loop = false;
+        self.can_break = can_break;
+        self.loop_depth -= 1;
         Ok(())
     }
 
-    fn bounded_loop(&mut self, input: ParseStream, depth: usize, index: Ident) -> Result<()> {
+    fn bounded_loop(
+        &mut self,
+        input: ParseStream,
+        depth: usize,
+        index: Ident,
+        carry: Option<&Ident>,
+    ) -> Result<()> {
         let marker = name(input)?;
         if marker != "bounded" {
             return Err(Error::new(marker.span(), "expected bounded(count, MAX)"));
@@ -347,23 +368,56 @@ impl<'a> Builder<'a> {
         let scope = self.bindings.len();
         let base = self.types.len();
         let outer = std::mem::take(&mut self.code);
-        self.in_loop = true;
+        self.loop_depth += 1;
+        let can_break = std::mem::replace(&mut self.can_break, true);
+        // The mutable binding gets a private register. Other names that
+        // alias its initial value must keep referring to the original.
+        let initial = if let Some(id) = carry {
+            let initial = self.locals[id];
+            if self.types[initial] != WORD {
+                return Err(Error::new(id.span(), "bounded loop carry must be u32"));
+            }
+            self.locals.insert(id.clone(), base);
+            self.types.push(WORD);
+            Some(initial)
+        } else {
+            None
+        };
+        let index_reg = self.types.len();
         self.types.push(WORD);
-        self.constants.resize(base + 1, ConstantValue::Unknown);
+        self.constants
+            .resize(self.types.len(), ConstantValue::Unknown);
         self.components += 1;
-        self.bind(index, base)?;
+        self.bind(index, index_reg)?;
         if matches!(
-            self.shared_block(&body, depth + 1, Block::Statements, None)?,
+            self.shared_block(&body, depth + 1, Block::Statements, carry)?,
             Flow::Exit
         ) {
             return Err(body.error("unconditional exit from loop body"));
         }
-        self.in_loop = false;
+        self.can_break = can_break;
+        self.loop_depth -= 1;
         self.leave_scope(scope);
         self.types.truncate(base);
         self.constants.truncate(base);
         let body = std::mem::replace(&mut self.code, outer);
-        self.push(Step::Repeat { count, limit, body }, Ty::Unit, marker.span())?;
+        if let Some((id, initial)) = carry.zip(initial) {
+            let next = self.locals[id];
+            let result = self.push(
+                Step::RepeatCarry {
+                    count,
+                    limit,
+                    initial,
+                    next,
+                    body,
+                },
+                WORD,
+                marker.span(),
+            )?;
+            self.locals.insert(id.clone(), result);
+        } else {
+            self.push(Step::Repeat { count, limit, body }, Ty::Unit, marker.span())?;
+        }
         Ok(())
     }
 
@@ -401,9 +455,11 @@ impl<'a> Builder<'a> {
             self.bind(param, r)?;
         }
         let enclosing = std::mem::replace(&mut self.in_alternative, false);
+        let can_break = std::mem::take(&mut self.can_break);
         (|body: ParseStream| self.shared_block(body, depth, Block::Function, None))
             .parse2(f.body.clone())?;
         self.in_alternative = enclosing;
+        self.can_break = can_break;
         self.output = output;
         let body = std::mem::replace(&mut self.code, outer);
         let result = ConstantValue::returned(&body, &self.constants);

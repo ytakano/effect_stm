@@ -171,18 +171,26 @@ impl Analysis {
                     self.isolated(store, body);
                     Ty::Unit
                 }
-                Step::Repeat { ref body, .. } => {
-                    // A successful iteration can write a whole piece. Its
-                    // index is unrelated to any other loop's index.
-                    let index = self.fresh();
-                    self.numbers.push(index);
-                    self.types.push(Ty::Value(Type::U32));
-                    self.constants.push(ConstantValue::Unknown);
+                Step::Repeat { ref body, .. } | Step::RepeatCarry { ref body, .. } => {
+                    // The carry need not equal its initializer or its value
+                    // at loop exit. Neither it nor the index is constant.
+                    let outer = self.types.len();
+                    let carried = step.carry().is_some();
+                    for _ in 0..=usize::from(carried) {
+                        let fresh = self.fresh();
+                        self.numbers.push(fresh);
+                        self.types.push(Ty::Value(Type::U32));
+                        self.constants.push(ConstantValue::Unknown);
+                    }
                     self.isolated(store, body);
-                    self.numbers.pop();
-                    self.types.pop();
-                    self.constants.pop();
-                    Ty::Unit
+                    self.numbers.truncate(outer);
+                    self.types.truncate(outer);
+                    self.constants.truncate(outer);
+                    if carried {
+                        Ty::Value(Type::U32)
+                    } else {
+                        Ty::Unit
+                    }
                 }
                 Step::Inline { ref body, output } => {
                     // The helper's prefix always runs. Its suffix need
@@ -224,6 +232,7 @@ impl Analysis {
                 }
                 Step::Guard(..)
                 | Step::Check(_)
+                | Step::BreakIf(_)
                 | Step::Retry
                 | Step::Abort(_)
                 | Step::Yield(_) => {

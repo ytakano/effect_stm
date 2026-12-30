@@ -479,6 +479,18 @@ pub enum Step {
         limit: u32,
         body: Vec<Step>,
     },
+    /// Extend the outer registers with the current u32 carry, then the
+    /// u32 index. Read initial outside the loop, next at body fallthrough.
+    /// The result reuses the carry register, even for zero iterations.
+    RepeatCarry {
+        count: usize,
+        limit: u32,
+        initial: usize,
+        next: usize,
+        body: Vec<Step>,
+    },
+    /// Leave the innermost loop without taking its back edge.
+    BreakIf(usize),
     Inline {
         body: Vec<Step>,
         output: Ty,
@@ -506,4 +518,14 @@ pub enum Step {
     Abort(usize),
     Retry,
     Return(usize),
+}
+
+impl Step {
+    /// Source registers of the initial and next values of a retained carry.
+    pub fn carry(&self) -> Option<(usize, usize)> {
+        match *self {
+            Self::RepeatCarry { initial, next, .. } => Some((initial, next)),
+            _ => None,
+        }
+    }
 }
