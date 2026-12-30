@@ -1,0 +1,8 @@
+id,ordinal,status,issuer,active,alternate_cas,alternate_join,attempts,batches,calls,completed,conflicts,eligible,entered,exhausted,exited,followers,hit_limit,leaders,limit_begin,limit_clock,limit_read,limit_validation,limit_write,limits,max_calls,members,requests,resubmitted,wait_ns,waits
+pilot-f1-vacation-norec-p7-r01,15,exhausted,0,0,0,0,37331507,0,430511,425920,36905587,0,0,0,0,0,2898,0,4446,0,0,143,2,4591,138,0,425920,4591,0,0
+pilot-f1-vacation-norec-p7-r01,15,exhausted,1,0,0,0,35446952,0,427299,422080,35024872,0,0,0,0,0,2385,0,5072,0,0,145,2,5219,996,0,422080,5219,0,0
+pilot-f1-vacation-norec-p7-r01,15,exhausted,2,0,0,0,38351709,0,465343,460864,37890845,0,0,0,0,0,2780,0,4319,0,0,160,0,4479,170,0,460864,4479,0,0
+pilot-f1-vacation-norec-p7-r01,15,exhausted,3,0,0,0,35533299,0,521389,517248,35016051,0,0,0,0,0,1886,0,4031,0,0,110,0,4141,384,0,517248,4141,0,0
+pilot-f1-vacation-norec-p7-r01,15,exhausted,4,0,0,0,36597875,0,471665,466944,36130931,0,0,0,0,0,2781,0,4595,0,0,125,1,4721,474,0,466944,4721,0,0
+pilot-f1-vacation-norec-p7-r01,15,exhausted,5,0,0,0,27512768,0,524834,521728,26991040,0,0,1,0,0,687,0,3026,0,0,80,0,3106,1024,0,521729,3105,0,0
+pilot-f1-vacation-norec-p7-r01,15,exhausted,6,0,0,0,29267941,0,580277,577280,28690661,0,0,0,0,0,1434,0,2907,0,0,90,0,2997,172,0,577280,2997,0,0
