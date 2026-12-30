@@ -1,0 +1,125 @@
+"""Append-only round journal with deterministic recovery and trace replay."""
+import gzip
+import hashlib
+import json
+import os
+import subprocess
+from collections import defaultdict
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from .schedule import schedule
+from .stats import require
+from .verify import validate
+
+
+def packed(value):
+    return json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":")).encode()
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def publish(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False, prefix=".partial-") as tmp:
+        tmp.write(data)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    tmp_path = Path(tmp.name)
+    try:
+        os.link(tmp_path, path)
+    finally:
+        tmp_path.unlink()
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save(path, record):
+    raw = packed(record)
+    publish(path, gzip.compress(sha(raw).encode() + b"\n" + raw, compresslevel=3, mtime=0))
+
+
+def read(path):
+    signature, body = gzip.decompress(path.read_bytes()).split(b"\n", 1)
+    require(signature.decode() == sha(body), f"digest mismatch {path}")
+    return json.loads(body)
+
+
+def specification(item, manifest):
+    stage = manifest["stage"]
+    return dict(app=item["app"], engine=item["engine"], workers=item["workers"],
+                mode="task" if stage == "diagnostic" else item["mode"],
+                smoke=stage == "smoke", audit=False,
+                timeout=manifest["timeouts"].get(item["app"]+"-"+item["mode"], 3600))
+
+
+def remember(hashes, row):
+    app = row["case"]["app"]
+    digest = row["input_sha256"]
+    require(hashes.setdefault(app, digest) == digest, f"input changed: {app}")
+
+
+def evidence(row, calibration):
+    requests = [1]
+    if row["case"]["mode"] == "tx":
+        requests.extend(w["requests"] for w in row["workers"])
+    return dict(calibration=calibration, requests=requests, traces=row["traces"],
+                control_ticks=row["control_ticks"], elapsed_ns=row["elapsed_ns"])
+
+
+def replay(binary, batch):
+    if batch:
+        subprocess.run([binary, "replay"], input=b"".join(packed(e)+b"\n" for e in batch),
+                       check=True)
+        batch.clear()
+
+
+def inspect(root, binary=None, *, complete=True):
+    """Only a committed prefix is legal. Keep all invalid attempts."""
+    m = read(root / "manifest.gz")
+    plan = schedule(m["stage"])
+    require(m["plan"] == plan, "different schedule")
+    series = sha(packed(m))
+    hashes = dict(m["inputs"])
+    sessions = {}
+    records, invalid = {}, defaultdict(list)
+    paths = sorted((root / "rounds").glob("*.gz"))
+    batch = []
+    invalid_session = None
+    for ordinal, path in enumerate(paths):
+        rec = read(path)
+        require(rec["ordinal"] == ordinal and path.name == f"{ordinal:06}.gz",
+                "missing or duplicate execution")
+        index = len(records)
+        require(index < len(plan) and rec["item"] == plan[index]
+                and rec["series"] == series, "different measurement")
+        session = rec["session"]
+        require(session != invalid_session, "missing recalibration")
+        if session not in sessions:
+            data = read(root / "sessions" / f"{session}.gz")
+            require(sha(packed(data)) == session and data["series"] == series, "wrong session")
+            sessions[session] = data
+        row, item = rec["row"], rec["item"]
+        require(rec["attempt"] == len(invalid[index])+1 <= 4, "retake bound")
+        validate(row, specification(item, m), m["stage"] == "diagnostic")
+        remember(hashes, row)
+        if row["status"] == "environment":
+            invalid[index].append(row["clock_error"])
+            invalid_session = session
+            continue
+        if binary and row["traces"]:
+            batch.append(evidence(row, sessions[session]["calibration"]))
+            if len(batch) == 64:
+                replay(binary, batch)
+        row.pop("traces")
+        records[index] = rec
+    if binary:
+        replay(binary, batch)
+    if complete:
+        require(len(records) == len(plan), f"incomplete: {len(records)}/{len(plan)}")
+    return m, records, invalid, hashes
