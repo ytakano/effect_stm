@@ -599,6 +599,8 @@ impl<A: Adapter<E>, E: Failure> Group<A, E> {
             #[cfg(feature = "wait-timing")]
             alternate: None,
             #[cfg(feature = "wait-timing")]
+            last_call_eligible: false,
+            #[cfg(feature = "wait-timing")]
             time_reply: true,
         })
     }
@@ -691,6 +693,8 @@ pub struct Worker<'a, A: Adapter<E>, E: Failure = Error> {
     reply_wait: Option<std::time::Duration>,
     #[cfg(feature = "wait-timing")]
     alternate: Option<bool>,
+    #[cfg(feature = "wait-timing")]
+    last_call_eligible: bool,
     #[cfg(feature = "wait-timing")]
     time_reply: bool,
 }
@@ -825,6 +829,10 @@ impl<A: Adapter<E>, E: Failure> Worker<'_, A, E> {
         } else {
             None
         };
+        #[cfg(feature = "wait-timing")]
+        {
+            self.last_call_eligible = key.is_some();
+        }
         let Some(key) = key else {
             let policy = group.policy(group.limit);
             return (group.adapter.run(cx, request, policy), Role::Solo);

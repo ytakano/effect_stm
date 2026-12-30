@@ -179,12 +179,15 @@ fn handoff(old: u32, budget: u32, expected: Result<bool, SharedError>, balance: 
         assert!(YIELDED.swap(false, SeqCst));
         #[cfg(feature = "wait-timing")]
         {
+            assert!(member.last_call_eligible());
+            assert!(leader.last_call_eligible());
             assert_eq!(member.last_reply_wait().is_some(), old == 12);
             assert_eq!(leader.last_reply_wait(), None);
             assert_eq!(
                 member.run_report(current::bind(&other).unwrap()),
                 Err(Error::ForeignStore)
             );
+            assert!(member.last_call_eligible());
             assert_eq!(member.last_reply_wait().is_some(), old == 12);
         }
         // Exactly one completed request per issuer. Reads always stay local.
@@ -194,7 +197,10 @@ fn handoff(old: u32, budget: u32, expected: Result<bool, SharedError>, balance: 
                 let (report, role) = issuer.run_report(current::bind(&db).unwrap()).unwrap();
                 assert_eq!((report.result, role), (Ok(balance), Role::Solo));
                 #[cfg(feature = "wait-timing")]
-                assert_eq!(issuer.last_reply_wait(), None);
+                {
+                    assert!(!issuer.last_call_eligible());
+                    assert_eq!(issuer.last_reply_wait(), None);
+                }
             }
             assert!(!issuer.delegation_enabled());
         }

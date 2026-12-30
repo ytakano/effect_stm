@@ -260,6 +260,14 @@ impl<S: Store, D: Delegation> RuntimeWorker<'_, S, D> {
         self.worker.alternate
     }
 
+    /// Whether this worker's last issued call had delegation enabled and
+    /// a valid lane key, even if the first attempt succeeded. Initially
+    /// false. A rejected foreign call leaves this observation unchanged.
+    #[cfg(feature = "wait-timing")]
+    pub fn last_call_eligible(&self) -> bool {
+        self.worker.last_call_eligible
+    }
+
     /// Return the committed value or the store-specific terminal error.
     /// Preparation errors are converted from [`Error`] into that same type.
     ///

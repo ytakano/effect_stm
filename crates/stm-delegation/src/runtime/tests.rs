@@ -163,6 +163,34 @@ fn selector_observes_only_its_own_completions_including_reads_and_failures() {
     assert_eq!(worker.context.last(), Some(&(Op::Retry, policy(8))));
 }
 
+#[cfg(feature = "wait-timing")]
+#[test]
+fn eligibility_records_the_issuers_decision_before_retry_and_history_updates() {
+    let db = Db(4);
+    let runtime = builder(&db).build().unwrap();
+    let mut worker = runtime.worker().unwrap();
+    worker.set_reply_timing(false);
+    assert!(!worker.last_call_eligible());
+    for _ in 0..32 {
+        assert_eq!(worker.run(Call(&db, Op::Exhaust)), Err(LIMIT));
+    }
+    assert!(worker.delegation_enabled());
+    assert!(!worker.last_call_eligible());
+
+    for keys in [&[][..], &[db.0][..]] {
+        assert_eq!(worker.run(Call(&db, Op::Abort)), Err(Error::Aborted(7)));
+        assert!(worker.last_call_eligible());
+        let request = Prepared::new(Op::Retry, 1, keys);
+        let (report, role) = worker.issue::<Call<'_>>(request);
+        assert_eq!(
+            (report.result, report.attempts, role),
+            (Ok(43), 1, Role::Solo)
+        );
+        assert!(!worker.last_call_eligible());
+        assert!(worker.delegation_enabled());
+    }
+}
+
 #[test]
 fn generated_adapter_keeps_all_candidates_and_uses_the_conflict_hint() {
     let db = Db(4);
