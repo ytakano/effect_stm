@@ -122,6 +122,58 @@ class Recovery(JournalFixture):
             self.assertFalse(self.pending.exists())
             self.assertEqual(read(self.published)["row"]["clock_error"], "postflight changed")
 
+    def test_gap_review_is_explicit_bound_to_one_round_and_requires_recalibration(self):
+        reason = "uncheckable: CPU 4 requests 1..2 uncovered RAW interval 210000000 ns"
+        self.round["row"].update(status="environment", clock_error=reason,
+                                 traces=[{} for _ in range(8)], control_ticks=[0, 100])
+        record_round(self.root, self.round)
+        rec = read(self.published)
+        with self.assertRaisesRegex(ValueError, "investigate"):
+            self.recover()
+        note = archive.review_note(rec, "Clock check missing during one request, HPET verified.")
+        reviews = self.root/"reviews"
+        save(reviews/self.published.name, note)
+        self.assertEqual(self.recover()[2], {0: [reason]})
+        with patch("subprocess.run") as call:
+            call.return_value.returncode = 1
+            call.return_value.stderr = b"Error: different rejection"
+            with self.assertRaisesRegex(ValueError, "reproduced"):
+                archive.resume(self.root, "mock", self.manifest)
+            call.return_value.stderr = ("Error: "+reason+"\n").encode()
+            self.assertEqual(archive.resume(self.root, "mock", self.manifest)[2], {0: [reason]})
+        save(reviews/"000001.gz", note)
+        with self.assertRaisesRegex(ValueError, "orphan"):
+            self.recover()
+        (reviews/"000001.gz").unlink()
+        self.published.unlink()
+        save(self.published, rec | dict(utc="changed"))
+        with self.assertRaisesRegex(ValueError, "different clock review"):
+            self.recover()
+        self.published.unlink()
+        save(self.published, rec)
+        retry = self.round | dict(ordinal=1, attempt=2)
+        record_round(self.root, retry)
+        with self.assertRaisesRegex(ValueError, "recalibration"):
+            self.recover()
+
+    def test_review_cannot_replace_a_normal_outcome_or_capacity_failure(self):
+        rec = self.round
+        rec["row"]["traces"] = [{}]
+        for status in ("timeout", "exhausted", "complete"):
+            rec["row"]["status"] = status
+            with self.assertRaisesRegex(ValueError, "ineligible"):
+                archive.review_note(rec, "slow observation")
+        for reason in ("uncheckable: Capacity", "uncheckable: capacity", "postflight changed"):
+            rec["row"].update(status="environment", work_status="exhausted", clock_error=reason)
+            with self.assertRaisesRegex(ValueError, "investigate"):
+                archive.review_note(rec, "invalid")
+        rec["row"]["clock_error"] = "inconsistent: clock drift"
+        self.assertEqual(archive.review_note(rec, "reviewed")["work_status"], "exhausted")
+        with self.assertRaisesRegex(ValueError, "ineligible"):
+            archive.review_note(rec, "    ")
+        with self.assertRaisesRegex(ValueError, "ineligible"):
+            archive.review_note(rec | dict(attempt=4), "reviewed")
+
     def test_timeout_with_samples_survives_publication_failure(self):
         self.round["row"].update(status="timeout", work_status="timeout",
                                  elapsed_ns=3600*10**9)

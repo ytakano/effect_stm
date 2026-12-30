@@ -15,8 +15,8 @@ import time
 
 from bench import hx90, hx90_snapshot
 from . import inputs
-from .archive import (check_decision, inspect, packed, read, record_round, remember, resume, save, sha,
-                      specification)
+from .archive import (check_decision, confirm_review, inspect, journal_files, packed, pending_file,
+                      read, record_round, remember, resume, review_note, save, sha, specification)
 from .audit import command, executable, identity
 from .schedule import APPS, schedule
 from .stats import pooled, require
@@ -221,6 +221,31 @@ def execute(binary, spec, session_data):
     return json.loads(p.stdout)
 
 
+def review(base, stage, ordinal, diagnosis):
+    """Record a diagnosis without starting a measurement or changing an outcome."""
+    root = base/stage
+    require(not (root/"seal.gz").exists() and pending_file(root) is None
+            and not journal_files(root, "failure"), "closed or unresolved journal")
+    paths = journal_files(root, "rounds")
+    require(paths and paths[-1].name == f"{ordinal:06}.gz", "review only the last attempt")
+    m = read(root/"manifest.gz")
+    binary = executable(stage == "diagnostic")
+    require(m["stage"] == stage and m["build"] == identity(stage == "diagnostic", binary)
+            and m["controller"] == controller() and m["cpu"] == check(), "different campaign")
+    inputs.verify()
+    rec = read(paths[-1])
+    note = review_note(rec, diagnosis)
+    require(rec["ordinal"] == ordinal and rec["series"] == sha(packed(m))
+            and re.fullmatch("[0-9a-f]{64}", rec["session"]), "wrong review target")
+    session_path = rec["session"]+".gz"
+    data = read(root/"sessions"/session_path)
+    require(sha(packed(data)) == rec["session"] and data["series"] == rec["series"]
+            and health(kernel_log()) == data["watchdog"], "clock session changed")
+    confirm_review(binary, rec, data["calibration"])
+    save(root/"reviews"/paths[-1].name, note)
+    print(json.dumps(note, ensure_ascii=False))
+
+
 def run(base, stage, limit, progress):
     root = base/stage
     binary, m, records, invalid, hashes = setup(base, stage)
@@ -297,12 +322,18 @@ def main():
     cli.add_argument("root", type=Path)
     cli.add_argument("--limit", type=int, help="stop after this many new decisions")
     cli.add_argument("--progress", type=int, default=10)
+    cli.add_argument("--review", type=int, metavar="ORDINAL", help="record a clock diagnosis and stop")
+    cli.add_argument("--diagnosis", help="reason for the rejected clock interval and recovery checks")
     opts = cli.parse_args()
     require((opts.limit is None or opts.limit > 0) and opts.progress > 0, "invalid limit")
     opts.root.mkdir(exist_ok=True, parents=True)
     with open("target/paper/measurement.lock", "a") as locked:
         fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if opts.stage == "freeze":
+        if opts.review is not None or opts.diagnosis is not None:
+            require(opts.review is not None and opts.diagnosis and opts.stage != "freeze"
+                    and opts.limit is None, "supply --review and --diagnosis for a measurement stage")
+            review(opts.root, opts.stage, opts.review, opts.diagnosis)
+        elif opts.stage == "freeze":
             freeze(opts.root)
         else:
             run(opts.root, opts.stage, opts.limit, opts.progress)

@@ -201,6 +201,9 @@ def environment(root, m, records):
                     source=m["source"], timeouts=m["timeouts"], sessions=summaries,
                     audit={k: audit[k] for k in ("symbols", "recording")})
     files = {"environment.json": settings, "clocks.csv": clocks}
+    reviews = [read(path) for path in sorted((root/"reviews").glob("*.gz"))]
+    if reviews:
+        files["clock-reviews.csv"] = reviews
     if m["stage"] == "pilot":
         feedback = []
         for rec in records.values():

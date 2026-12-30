@@ -12,7 +12,7 @@ from .stats import require
 def inventory(root):
     """Bind the seal to every permanent local record, including rejected rounds."""
     paths = [root/"manifest.gz"]
-    for folder in ("rounds", "sessions", "end", "failure"):
+    for folder in ("rounds", "sessions", "end", "failure", "reviews"):
         paths.extend(sorted((root/folder).glob("*.gz")))
     return {str(p.relative_to(root)): digest(p) for p in paths}
 

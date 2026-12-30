@@ -230,15 +230,39 @@ def replay(binary, batch):
         batch.clear()
 
 
-def check_decision(item, row):
+def manual_review(row):
+    """Require a diagnosis for a missing interval or a coincident workload failure."""
+    return row.get("work_status") != "complete" or "uncovered RAW interval" in row["clock_error"]
+
+
+def check_decision(item, row, *, reviewed=False):
     if row["status"] == "environment":
         reason = row["clock_error"]
-        require(row.get("work_status") == "complete" and "uncovered RAW interval" not in reason
+        require(reviewed == manual_review(row)
                 and reason.startswith(("uncheckable:", "inconsistent:", "reference:"))
-                and "Capacity" not in reason, "investigate environment or clock capacity")
+                and "capacity" not in reason.lower(), "investigate environment or clock capacity")
     else:
-        require(row["status"] in ("complete", "exhausted", "timeout"),
+        require(not reviewed and row["status"] in ("complete", "exhausted", "timeout"),
                 f"unrecognized {item['phase']} decision")
+
+
+def review_note(rec, reason):
+    """Bind the diagnosis to one immutable, clock-invalid round before restoring its bins."""
+    row = rec["row"]
+    require(row["status"] == "environment" and rec["attempt"] < 4 and row["traces"]
+            and isinstance(reason, str) and reason.strip() and len(reason) <= 1024,
+            "ineligible clock review")
+    check_decision(rec["item"], row, reviewed=True)
+    return dict(ordinal=rec["ordinal"], id=rec["item"]["id"], round_sha256=sha(packed(rec)),
+                clock_error=row["clock_error"], work_status=row["work_status"], diagnosis=reason)
+
+
+def confirm_review(binary, rec, calibration):
+    """Only a reproducible clock rejection can justify a retake."""
+    result = subprocess.run([binary, "replay"], input=packed(evidence(rec["row"], calibration))+b"\n",
+                            capture_output=True, timeout=60)
+    require(result.returncode == 1 and result.stderr.decode().strip() == "Error: "+rec["row"]["clock_error"],
+            "clock rejection could not be reproduced")
 
 
 def inspect(root, binary=None, *, complete=True, retain=True):
@@ -269,6 +293,7 @@ def _inspect(root, binary, m, complete, retain, pending):
     records, invalid = {}, defaultdict(list)
     histograms = set()
     paths = journal_files(root, "rounds")
+    reviews = {p.name: p for p in journal_files(root, "reviews")}
     if pending is not None:
         # A crash may also leave the last round fully published. Compare it
         # against the pending decision before removing the latter.
@@ -300,6 +325,13 @@ def _inspect(root, binary, m, complete, retain, pending):
                         "failed session postflight")
             sessions[session] = data
         row, item = rec["row"], rec["item"]
+        reviewed = path.name in reviews
+        if reviewed:
+            note = read(reviews.pop(path.name))
+            require(path != pending and note == review_note(rec, note["diagnosis"]),
+                    "different clock review")
+            if binary:
+                confirm_review(binary, rec, sessions[session]["calibration"])
         if path == pending:
             permanent, bins = split_round(rec)
             require(bins, "pending decision without histogram")
@@ -318,7 +350,7 @@ def _inspect(root, binary, m, complete, retain, pending):
             # Preserve even terminal decisions before applying retake rules.
             sync_directory(pending.parent)
             finish_pending(root, pending, permanent, bins)
-        check_decision(item, row)
+        check_decision(item, row, reviewed=reviewed)
         if row["status"] == "environment":
             invalid[index].append(row["clock_error"])
             invalid_session = session
@@ -334,6 +366,7 @@ def _inspect(root, binary, m, complete, retain, pending):
         if retain and traces and m.get("format") == 2:
             rec["clock"] = clock_summary(traces, sessions[session]["calibration"])
         records[index] = rec if retain else None
+    require(not reviews, "orphan clock review")
     if binary:
         replay(binary, batch)
     if m.get("format") == 2:
