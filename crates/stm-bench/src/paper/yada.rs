@@ -8,57 +8,69 @@ const QUEUE: usize = 524_288;
 const NONE: u32 = u32::MAX;
 const WIDTH: usize = 64;
 
-stm::stm_module! {
-    pub mod tx {
-        pub shared {
-            retired:[u32;6291456],
-            queue:[u32;524288],
-            top:u32,
-            cursor:u32,
-            scratch:[u32;896],
-        }
-        pub transaction take() -> u32 {
-            let n=read(top);
-            if n==0 { return 4294967295; }
-            write(top,n-1);
-            read(queue[n-1])
-        }
-        pub transaction push(x:u32) -> u32 {
-            let n=read(top);
-            write(queue[n],x);
-            write(top,n+1);
-            n
-        }
-        pub transaction replacement(x:u32) -> u32 { read(retired[x]) }
-        pub transaction reserve(n:u32) -> u32 {
-            let base=read(cursor);
-            let limit=base+n;
-            check(limit<=6291456);
-            write(cursor,limit);
-            base
-        }
-        pub transaction stage(slot:u32,a:u32,b:u32,c:u32,d:u32,e:u32,f:u32,g:u32,h:u32) -> u32 {
-            write(scratch[slot],a);
-            write(scratch[slot+1],b);
-            write(scratch[slot+2],c);
-            write(scratch[slot+3],d);
-            write(scratch[slot+4],e);
-            write(scratch[slot+5],f);
-            write(scratch[slot+6],g);
-            write(scratch[slot+7],h);
-            0
-        }
-        pub transaction replace(slot:u32, total:u32, old:u32, batch:u32) -> bool {
-            for i in 0..bounded(total,128) {
-                if read(retired[read(scratch[slot+i])])!=0 { return false; }
+// Keep the same transactions and cavity limits in the small test store.
+macro_rules! yada_transactions {
+    ($faces:tt, $queue:tt) => {
+        stm::stm_module! {
+            pub mod tx {
+                pub shared {
+                    retired:[u32;$faces],
+                    queue:[u32;$queue],
+                    top:u32,
+                    cursor:u32,
+                    scratch:[u32;896],
+                }
+                pub transaction take() -> u32 {
+                    let n=read(top);
+                    if n==0 { return 4294967295; }
+                    write(top,n-1);
+                    read(queue[n-1])
+                }
+                pub transaction push(x:u32) -> u32 {
+                    let n=read(top);
+                    write(queue[n],x);
+                    write(top,n+1);
+                    n
+                }
+                pub transaction replacement(x:u32) -> u32 { read(retired[x]) }
+                pub transaction reserve(n:u32) -> u32 {
+                    let base=read(cursor);
+                    let limit=base+n;
+                    check(limit<=$faces);
+                    write(cursor,limit);
+                    base
+                }
+                pub transaction stage(slot:u32,a:u32,b:u32,c:u32,d:u32,e:u32,f:u32,g:u32,h:u32) -> u32 {
+                    write(scratch[slot],a);
+                    write(scratch[slot+1],b);
+                    write(scratch[slot+2],c);
+                    write(scratch[slot+3],d);
+                    write(scratch[slot+4],e);
+                    write(scratch[slot+5],f);
+                    write(scratch[slot+6],g);
+                    write(scratch[slot+7],h);
+                    0
+                }
+                pub transaction replace(slot:u32, total:u32, old:u32, batch:u32) -> bool {
+                    local { checked: Vec<u32, 64> }
+                    for i in 0..bounded(total,128) {
+                        let id = read(scratch[slot+i]);
+                        if read(retired[id])!=0 { return false; }
+                        // Border IDs participate in validation only.
+                        if i < old { checked.push(id); }
+                    }
+                    for i in 0..bounded(old,64) {
+                        write(retired[checked.get(i)],batch);
+                    }
+                    true
+                }
             }
-            for i in 0..bounded(old,64) {
-                write(retired[read(scratch[slot+i])],batch);
-            }
-            true
         }
-    }
+    };
 }
+yada_transactions!(6291456, 524288);
+const _: () = assert!(tx::LOCAL_WORDS == WIDTH + 1);
+const _: () = assert!(tx::READ_BOUND == 256 && tx::WRITE_BOUND == 64);
 paper_app!(retired, queue, top, cursor, scratch);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -671,4 +683,54 @@ fn circumcircle_and_edges() {
     assert!(f.contains(a));
     assert!(!f.contains(Point { x: 3., y: 2. }));
     assert_eq!(Face::new([a, b, a]).center, Point { x: 1., y: 0. });
+}
+
+#[cfg(test)]
+mod tests {
+    use stm::containers::Failure;
+    use stm_backends::Tl2;
+
+    yada_transactions!(256, 8);
+
+    #[test]
+    fn replace_checks_the_last_border_and_reuses_only_validated_interior_ids() {
+        let mut retired = [0; 256];
+        retired[127] = 1;
+        let mut scratch = [0; 896];
+        let last = scratch.len() - 128;
+        for i in 0..128 {
+            scratch[i] = i as u32;
+            scratch[last + i] = (255 - i) as u32;
+        }
+        let db = tx::Stm::<Tl2>::with_initial(tx::Initial {
+            retired,
+            scratch,
+            queue: [0; 8],
+            top: 0,
+            cursor: 0,
+        })
+        .unwrap();
+        let mut cx = tx::Context::<Tl2>::new();
+        let policy = stm::Policy::max_attempts(1)
+            .unwrap()
+            .with_instruction_budget(tx::replace::K);
+        let mut issue = |slot: usize, total, old| {
+            tx::replace::bind(&db, slot as u32, total, old, 42)
+                .unwrap()
+                .run(&mut cx, policy)
+                .result
+        };
+        assert_eq!(issue(0, 128, 64), Ok(false));
+        let bounds = Err(Failure::Stm(stm::Fault::OutOfBounds));
+        assert_eq!(issue(last, 129, 64), bounds);
+        assert_eq!(issue(last, 128, 65), Err(Failure::Full));
+        // A missing validated ID must abort even after a tentative write.
+        assert_eq!(issue(last, 1, 2), bounds);
+        assert_eq!(issue(last, 128, 64), Ok(true));
+        assert_eq!(issue(last, 128, 64), Ok(false));
+        retired[192..].fill(42);
+        let values = db.into_values();
+        assert_eq!(values.retired, retired);
+        assert_eq!(values.scratch, scratch);
+    }
 }
