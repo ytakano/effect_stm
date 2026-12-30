@@ -158,7 +158,16 @@ def diagnostics(row):
     for worker in row["diagnostics"]:
         require(all(type(x) is int and x >= 0 for x in worker.values()), "missing diagnostic")
         totals.update(worker)
-    return {**totals, "pf_per_attempt": ratio(totals["prefetches"], totals["attempts"]),
+    require(totals["prefetches"] <= totals["prefetched_words"] <= 16*totals["prefetches"]
+            and max(totals["prefetches"], totals["read_only"]) <= totals["attempts"],
+            "prefix or read-only accounting")
+    for op in ("read", "write"):
+        require(totals[f"single_{op}s"] <= totals[f"single_{op}_hints"] <= totals["attempts"],
+                "single-word accounting")
+    per_attempt = {k+"_per_attempt": ratio(totals[k], totals["attempts"]) for k in
+                   ("single_reads", "single_writes", "scans", "read_registrations",
+                    "rechecked_versions")}
+    return {**totals, **per_attempt, "pf_per_attempt": ratio(totals["prefetches"], totals["attempts"]),
             "ro_per_attempt": ratio(totals["read_only"], totals["attempts"]),
             "read_hit_rate": ratio(totals["single_reads"], totals["single_read_hints"]),
             "write_hit_rate": ratio(totals["single_writes"], totals["single_write_hints"])}

@@ -1,6 +1,6 @@
 import unittest
 from collections import Counter
-from .stats import counters, histogram, index, interval, paired, pooled, repetition_ratios
+from .stats import counters, diagnostics, histogram, index, interval, paired, pooled, repetition_ratios
 
 
 def row(*ns):
@@ -41,6 +41,20 @@ class Tests(unittest.TestCase):
         self.assertEqual(paired(a, b, "tx")["pairs"], 2)
         self.assertIsNone(paired({}, b, "task")["speedup"])
         self.assertNotIn("median", pooled([row()], "tx"))
+
+    def test_hit_rates_and_per_attempt_rates_have_distinct_denominators(self):
+        first = dict(attempts=6, single_read_hints=3, single_reads=2, prefetches=2,
+                     prefetched_words=32, read_only=3, scans=36)
+        other = dict(attempts=4, single_read_hints=1, single_reads=1, scans=4)
+        d = diagnostics(dict(diagnostics=[first, other]))
+        self.assertEqual(d["single_reads_per_attempt"], .3)
+        self.assertEqual(d["read_hit_rate"], .75)
+        self.assertEqual(d["scans_per_attempt"], 4)
+        self.assertIsNone(d["write_hit_rate"])
+        self.assertEqual(d["single_writes_per_attempt"], 0)
+        for change in (dict(single_reads=4), dict(prefetched_words=33), dict(read_only=7)):
+            with self.assertRaisesRegex(ValueError, "accounting"):
+                diagnostics(dict(diagnostics=[first | change]))
 
     def test_repetition_spread_excludes_unpaired_and_zero_denominators(self):
         a = {1: 4, 2: 10, 3: 10, 4: 3, 5: 2, 6: None}

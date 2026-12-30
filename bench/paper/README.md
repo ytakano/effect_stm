@@ -130,6 +130,9 @@ python3 -B -m bench.paper.report study "$run" "$out/study" --check
   取引時間ではそれぞれの要求を統合して中央値を計算する。反復間の変動は各対の中央値の比を使い、
   `ratio_q1/median/q3` と、対象の方が短い・等しい・長い対の件数を別に記録する。
   `diagnostics.csv` は別実行の試行数、PF・RO・RW の計数、版の再検証、ログ探索と登録。
+  `single_reads_per_attempt` と `single_writes_per_attempt` は各高速経路を通った回数を全試行数で割る。
+  `read_hit_rate` と `write_hit_rate` は単一語向けの関数が呼ばれた回数を分母にする。
+  RO は SS-STM で確定時、TL2 で開始時に数えるため、中止した試行の扱いが異なる。
 - 専用機に残すセッション情報、校正、時計検査の各読取り、反復別判定と計数は
   `$run/<stage>/` 以下にある。要求1件ごとの時間列は保存しない。記録を検査して公表用ファイルが
   固まった後だけ次を実行する。再集計とのバイト一致を確認し、恒久記録と公表ファイルの
